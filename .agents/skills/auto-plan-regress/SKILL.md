@@ -45,15 +45,21 @@ Do not restore a per-plan stacked-tier habit or use this skill for repairs.
 
 ## Due check (trigger)
 
-Read `docs/plans/.last-batch-regression.json` on the default branch. A
-missing or unparseable receipt counts as due. Due when either holds:
+Read `docs/plans/.last-batch-regression.json` on the default branch. Check
+default-branch history after its `covered_commit` and the repository's
+archived delivery records. The automatic batch is due when either event
+occurred in that window:
 
-1. A plan id divisible by 5 landed after the receipt's
-   `last_covered_plan_id` (use `docs/plans/archive/` + git log since the
-   receipt's `covered_commit` to enumerate), or
-2. More than 48h elapsed since `timestamp` with at least one merge — plan
-   or L0 `fix-*` — after it. The time rule is the safety net: L0 fixes do
-   not consume plan ids and must not defer the gate indefinitely.
+1. A Plan with an ID divisible by 10 was delivered.
+2. A named milestone, such as completion of the AV roadmap, was reached.
+   Verify completion in the roadmap or delivery record and identify the
+   default-branch commit that covers it.
+
+Use the commit window so Plans delivered out of numeric order are included.
+If the receipt is unusable, recover the last covered commit from recorded
+batch evidence if available. Otherwise evaluate the current delivery or
+milestone from verified evidence. Multiple qualifying events in the same
+window share one batch run.
 
 [merge](../auto-plan-merge/SKILL.md) performs this check after `cleaned`
 and hands over to this skill; the user may invoke `/auto-plan:regress`
@@ -120,8 +126,10 @@ truth for the next due check; its git history is the regression log):
 ```
 
 `last_covered_plan_id` = the highest plan id landed at run time (0 when
-none). Record the actual leg names, selected groups and execution receipt paths, exclusions/pending, source/dependency/config/input
-identity, and per-leg timings. Selection-only or incomplete work must not
+none). Record the triggering Plan IDs or named milestones and their
+completion commits, the actual leg names, selected groups, execution receipt
+paths, exclusions/pending, source/dependency/config/input identity, and
+per-leg timings. Selection-only or incomplete work must not
 advance the covered receipt as if the queue passed. Report triage actions.
 
 Sibling repos may adopt the same receipt pattern with their own full gate;
