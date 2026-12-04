@@ -57,15 +57,19 @@ git branch -d <name>              # 删掉对应的开发分支
 
 ### 与 plan 流程的分工
 
-计划文档是共享流程状态，不走 worktree：`/auto-plan:new` 的草稿与各阶段的状态
-标记（`[✅]`、frontmatter）都写在主检出的 `docs/plans/` 上。只有代码/产品改动
-进 worktree。四阶段职责拆分见 `/auto-plan:{new,work,review,merge}` 技能说明：
-work 建 `plan-<NNN>-dev` 并在其中干活 → review 在其中复验 → merge 先把分支
-合回 main 并删掉 worktree + 分支，再做沉淀与归档。
+先用 `/auto-plan:design` 讨论涉及长期设计或多个交付切片的需求，维护 Design 与
+Roadmap。设计明确的局部变更可以直接用 `/auto-plan:new`。路线记录 Plan 的顺序与
+前置，Plan 自包含实施、测试设计、验收和跟踪。长期设计、路线、计划、正式复审和
+交付报告统称 Specs，逐步采用 `docs/designs/`、`docs/roadmaps/`、`docs/plans/`、
+`docs/reviews/`、`docs/reports/`。仍被当前产品和在途计划引用的现行规范，按已有
+路径办理，等来源与工具迁移后再迁。
 
-整链委托给一个 agent 时用 `/auto-plan-goal`（goal 会话，例如
-`/goal 用 /auto-plan-goal 完成计划 NNN`）：它按计划状态与 §9 收据逐段加载
-work/review/merge 技能并自动续跑，修复轮上限与停下条件见该技能。它与 relay
-`plan` 流是互斥入口——同一计划不得两处同时驱动；计划文件仍只在主检出上由
-单一写者更新。
+调度模型读 Roadmap 与 Plan 的真实状态，直接调用
+`/auto-plan:{work,review,merge}`。默认按路线依次交付，依赖和写入范围独立的工作
+可在各自 worktree 并行。每个 Plan 由单一调度者推进并在主检出的 `docs/plans/`
+维护共享草稿和进度。既有 Relay 持有的 Plan 交接写入权后再接手。
+`/auto-plan-goal` 是单 Plan 的便捷入口。
 
+代码和实质文档改动进专用 worktree。work 建 `plan-<NNN>-dev` 并在其中实施，
+review 在同一树的已提交基线上复验。merge 核验快进落地后，发布正式交付报告、
+回标关联状态并归档 Plan，然后执行受保护的 worktree 和产物清理。
