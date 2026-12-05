@@ -1,0 +1,281 @@
+// front/ace/src/back/api.at — Checked ACE backend contract for Auto Musk.
+
+pub type HealthRes {
+    ok bool
+    error str
+}
+
+pub type PlanItem {
+    id str
+    seq int
+    filename str
+    status str
+    feature_name str
+}
+
+pub type PlanListRes {
+    ok bool
+    items List<PlanItem>
+    error str
+}
+
+pub type PlanDocRes {
+    ok bool
+    seq int
+    id str
+    feature_name str
+    status str
+    body str
+    error str
+}
+
+pub type RecordItem {
+    slug str
+    title str
+}
+
+pub type RecordListRes {
+    ok bool
+    items List<RecordItem>
+    error str
+}
+
+pub type RecordDocRes {
+    ok bool
+    slug str
+    title str
+    body str
+    error str
+}
+
+pub type OpRes {
+    ok bool
+    slug str
+    error str
+}
+
+fn daemon_base() str {
+    let ov = Env.get("AUTO_MUSK_DAEMON")
+    if ov != "" {
+        return ov
+    }
+    let port = Env.get("MUSK_SERVE_PORT")
+    if port != "" {
+        return "http://127.0.0.1:" + port
+    }
+    return "http://127.0.0.1:17201"
+}
+
+fn quote_json(s str) str {
+    var escaped = s.replace("\\", "\\\\")
+    escaped = escaped.replace("\"", "\\\"")
+    escaped = escaped.replace("\n", "\\n")
+    escaped = escaped.replace("\r", "\\r")
+    escaped = escaped.replace("\t", "\\t")
+    return "\"" + escaped + "\""
+}
+
+fn unquote(s str) str {
+    if s == "null" {
+        return ""
+    }
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+        let inner = s.substr(1, s.len() - 2)
+        var out = inner.replace("\\n", "\n")
+        out = out.replace("\\r", "\r")
+        out = out.replace("\\t", "\t")
+        out = out.replace("\\\"", "\"")
+        out = out.replace("\\\\", "\\")
+        return out
+    }
+    return s
+}
+
+fn extract_error(body str, fallback str) str {
+    if body != "" && json.type_of(body) == "object" {
+        let e = unquote(json.get(body, "error"))
+        if e != "" {
+            return e
+        }
+    }
+    if body != "" {
+        return body
+    }
+    return fallback
+}
+
+#[api(method = "GET", path = "/api/daemonHealth")]
+pub fn daemonHealth() HealthRes {
+    let res = http.get(daemon_base() + "/api/health")
+    let st = res.status()
+    if st >= 200 && st < 300 {
+        return HealthRes { ok: true, error: "" }
+    }
+    return HealthRes { ok: false, error: "daemon unreachable" }
+}
+
+#[api(method = "GET", path = "/api/listPlans")]
+pub fn listPlans() PlanListRes {
+    let res = http.get(daemon_base() + "/api/plans")
+    let st = res.status()
+    let body = res.body()
+    if st < 200 || st >= 300 {
+        return PlanListRes { ok: false, items: [], error: extract_error(body, "failed to list plans") }
+    }
+    if json.type_of(body) != "object" {
+        return PlanListRes { ok: false, items: [], error: "invalid plans response" }
+    }
+    let arr = json.get(body, "plans")
+    var out List<PlanItem> = []
+    if json.type_of(arr) == "array" {
+        let n = json.len(arr)
+        var i = 0
+        loop {
+            if i >= n {
+                break
+            }
+            let item = json.get_at(arr, i)
+            if json.type_of(item) == "object" {
+                let seq_s = json.get(item, "seq")
+                out.push(PlanItem {
+                    id: unquote(json.get(item, "id")),
+                    seq: seq_s.to_int(),
+                    filename: unquote(json.get(item, "filename")),
+                    status: unquote(json.get(item, "status")),
+                    feature_name: unquote(json.get(item, "feature_name")),
+                })
+            }
+            i = i + 1
+        }
+    }
+    return PlanListRes { ok: true, items: out, error: "" }
+}
+
+#[api(method = "GET", path = "/api/readPlan")]
+pub fn readPlan(seq int) PlanDocRes {
+    if seq <= 0 {
+        return PlanDocRes { ok: false, seq: 0, id: "", feature_name: "", status: "", body: "", error: "invalid plan seq" }
+    }
+    let res = http.get(daemon_base() + "/api/plans/" + seq.to_str())
+    let st = res.status()
+    let body = res.body()
+    if st < 200 || st >= 300 {
+        return PlanDocRes { ok: false, seq: seq, id: "", feature_name: "", status: "", body: "", error: extract_error(body, "plan not found (" + st.to_str() + ")") }
+    }
+    if json.type_of(body) != "object" {
+        return PlanDocRes { ok: false, seq: seq, id: "", feature_name: "", status: "", body: "", error: "invalid plan response" }
+    }
+    return PlanDocRes {
+        ok: true,
+        seq: json.get(body, "seq").to_int(),
+        id: unquote(json.get(body, "id")),
+        feature_name: unquote(json.get(body, "feature_name")),
+        status: unquote(json.get(body, "status")),
+        body: unquote(json.get(body, "content")),
+        error: "",
+    }
+}
+
+#[api(method = "GET", path = "/api/listRecords")]
+pub fn listRecords() RecordListRes {
+    let res = http.get(daemon_base() + "/api/forge/wiki/default/pages")
+    let st = res.status()
+    let body = res.body()
+    if st < 200 || st >= 300 {
+        return RecordListRes { ok: false, items: [], error: extract_error(body, "failed to list records") }
+    }
+    if json.type_of(body) != "object" {
+        return RecordListRes { ok: false, items: [], error: "invalid records response" }
+    }
+    let arr = json.get(body, "pages")
+    var out List<RecordItem> = []
+    if json.type_of(arr) == "array" {
+        let n = json.len(arr)
+        var i = 0
+        loop {
+            if i >= n {
+                break
+            }
+            let item = json.get_at(arr, i)
+            if json.type_of(item) == "object" {
+                out.push(RecordItem {
+                    slug: unquote(json.get(item, "slug")),
+                    title: unquote(json.get(item, "title")),
+                })
+            }
+            i = i + 1
+        }
+    }
+    return RecordListRes { ok: true, items: out, error: "" }
+}
+
+#[api(method = "GET", path = "/api/readRecord")]
+pub fn readRecord(slug str) RecordDocRes {
+    if slug == "" {
+        return RecordDocRes { ok: false, slug: "", title: "", body: "", error: "slug cannot be empty" }
+    }
+    let res = http.get(daemon_base() + "/api/forge/wiki/default/page/" + slug)
+    let st = res.status()
+    let body = res.body()
+    if st < 200 || st >= 300 {
+        return RecordDocRes { ok: false, slug: slug, title: "", body: "", error: extract_error(body, "record not found (" + st.to_str() + ")") }
+    }
+    if json.type_of(body) != "object" {
+        return RecordDocRes { ok: false, slug: slug, title: "", body: "", error: "invalid record response" }
+    }
+    let page = json.get(body, "page")
+    if json.type_of(page) != "object" {
+        return RecordDocRes { ok: false, slug: slug, title: "", body: "", error: "missing page object" }
+    }
+    return RecordDocRes {
+        ok: true,
+        slug: unquote(json.get(page, "slug")),
+        title: unquote(json.get(page, "title")),
+        body: unquote(json.get(page, "content")),
+        error: "",
+    }
+}
+
+#[api(method = "POST", path = "/api/createRecord")]
+pub fn createRecord(slug str, title str, body str) OpRes {
+    if slug == "" || title == "" {
+        return OpRes { ok: false, slug: slug, error: "slug and title are required" }
+    }
+    let payload = "{\"slug\":" + quote_json(slug) + ",\"title\":" + quote_json(title) + ",\"content\":" + quote_json(body) + "}"
+    let res = http.post(daemon_base() + "/api/forge/wiki/default/pages", payload)
+    let st = res.status()
+    let rbody = res.body()
+    if st < 200 || st >= 300 {
+        return OpRes { ok: false, slug: slug, error: extract_error(rbody, "create record failed (" + st.to_str() + ")") }
+    }
+    return OpRes { ok: true, slug: slug, error: "" }
+}
+
+#[api(method = "POST", path = "/api/saveRecord")]
+pub fn saveRecord(slug str, title str, body str) OpRes {
+    if slug == "" || title == "" {
+        return OpRes { ok: false, slug: slug, error: "slug and title are required" }
+    }
+    let payload = "{\"title\":" + quote_json(title) + ",\"content\":" + quote_json(body) + "}"
+    let res = http.put(daemon_base() + "/api/forge/wiki/default/page/" + slug, payload)
+    let st = res.status()
+    let rbody = res.body()
+    if st < 200 || st >= 300 {
+        return OpRes { ok: false, slug: slug, error: extract_error(rbody, "save record failed (" + st.to_str() + ")") }
+    }
+    return OpRes { ok: true, slug: slug, error: "" }
+}
+
+#[api(method = "POST", path = "/api/deleteRecord")]
+pub fn deleteRecord(slug str) OpRes {
+    if slug == "" {
+        return OpRes { ok: false, slug: "", error: "slug cannot be empty" }
+    }
+    let res = http.delete(daemon_base() + "/api/forge/wiki/default/page/" + slug)
+    let st = res.status()
+    let rbody = res.body()
+    if st < 200 || st >= 300 {
+        return OpRes { ok: false, slug: slug, error: extract_error(rbody, "delete record failed (" + st.to_str() + ")") }
+    }
+    return OpRes { ok: true, slug: slug, error: "" }
+}

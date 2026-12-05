@@ -259,3 +259,18 @@ The next step is to make the existing workflow reliably automated while preservi
 策略完整候选(官方族 family/mode)整体接管。主题主合同:auto-os
 `docs/plans/`(PLAN-061,061-external-workspaces-theme-adoption);宿主策略
 规范:auto-os `docs/specs/shell/host-theme-policy-and-delivery.md`。
+
+## ACE Desktop Package Acceptance (auto-os PLAN-064 B-A02)
+
+Build the Rust daemon once:
+
+```sh
+cargo build --manifest-path backend/Cargo.toml --release --bin musk
+```
+
+Run the isolated ACE acceptance suite (never touches production plans or config; uses ephemeral `MUSK_SERVE_PORT`, `--workdir`, `MUSK_CONFIG_DIR`, and `AUTOOS_HOME`):
+
+```sh
+AUTO_UI_TOOL_BIN=D:/autostack/plan-artifacts/plan-064/auto-os/build/debug/auto-ui-tool.exe python -m unittest discover -s tests -p ace_acceptance.py -v
+```
+

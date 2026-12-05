@@ -1,0 +1,320 @@
+// front/ace/src/front/app.at — ACE desktop entry for Auto Musk.
+
+use themes.themes: Auto
+use back.api: PlanItem, RecordItem, daemonHealth, listPlans, readPlan, listRecords, readRecord, createRecord, saveRecord, deleteRecord
+
+widget App {
+    model {
+        var connected bool = false
+        var status_msg str = "Connecting..."
+        var last_error str = ""
+        var plans List<PlanItem> = []
+        var plan_count int = 0
+        var active_plan_seq int = 0
+        var active_plan_id str = ""
+        var active_plan_title str = ""
+        var active_plan_status str = ""
+        var active_plan_body str = ""
+        var records List<RecordItem> = []
+        var record_count int = 0
+        var new_slug_draft str = ""
+        var active_slug str = ""
+        var active_title str = ""
+        var active_body str = ""
+        var dirty bool = false
+        var save_count int = 0
+        var reconnect_count int = 0
+    }
+
+    msg Msg {
+        Init,
+        Reconnect,
+        RefreshAll,
+        OpenPlan(int),
+        SetNewSlugDraft(str),
+        CreateRecord(str),
+        OpenRecord(str),
+        EditTitle(str),
+        EditBody(str),
+        SaveRecord,
+        DeleteRecord(str)
+    }
+
+    design {
+        theme: "Auto"
+        mode: "dark"
+    }
+
+    view {
+        row (style: "h-full w-full flex flex-row bg-background text-foreground") {
+            col (style: "w-[280px] h-full flex flex-col gap-3 p-3 border-r border-border bg-card") {
+                row (style: "flex flex-row items-center justify-between") {
+                    text (text: "Auto Musk", style: "text-base font-semibold text-foreground") {}
+                    button (text: "Reconnect", style: "px-2 py-1 text-xs rounded border border-border bg-background text-foreground") {
+                        onclick: .Reconnect
+                    }
+                }
+                text (text: if .connected { "Connected" } else { "Disconnected" }, style: "text-xs text-muted-foreground") {}
+                if .last_error != "" {
+                    text (text: .last_error, style: "text-xs text-destructive") {}
+                }
+                text (text: "Plans (" + .plan_count.to_str() + ")", style: "text-xs font-semibold text-muted-foreground") {}
+                col (style: "flex flex-col gap-1 max-h-[180px] overflow-auto") {
+                    for p in .plans {
+                        button (text: p.id + " - " + p.feature_name, style: "text-left text-xs px-2 py-1 rounded hover:bg-accent text-foreground") {
+                            onclick: .OpenPlan(p.seq)
+                        }
+                    }
+                }
+                row (style: "flex flex-row gap-2") {
+                    input (placeholder: "record-slug", value: .new_slug_draft, style: "flex-1 px-2 py-1 text-xs rounded border border-border bg-background text-foreground") {
+                        oninput: .SetNewSlugDraft
+                    }
+                    button (text: "+ Record", style: "px-2 py-1 text-xs rounded bg-primary text-primary-foreground") {
+                        onclick: .CreateRecord(.new_slug_draft)
+                    }
+                }
+                text (text: "Records (" + .record_count.to_str() + ")", style: "text-xs font-semibold text-muted-foreground") {}
+                col (style: "flex-1 flex flex-col gap-1 overflow-auto") {
+                    for r in .records {
+                        button (text: r.title + " (" + r.slug + ")", style: "text-left text-xs px-2 py-1 rounded hover:bg-accent text-foreground") {
+                            onclick: .OpenRecord(r.slug)
+                        }
+                    }
+                }
+            }
+            col (style: "flex-1 h-full flex flex-col gap-3 p-4") {
+                row (style: "flex flex-row items-center justify-between border-b border-border pb-2") {
+                    text (text: if .active_slug != "" { "Record: " + .active_slug } else if .active_plan_id != "" { "Plan: " + .active_plan_id } else { "No selection" }, style: "text-sm font-medium text-foreground") {}
+                    row (style: "flex flex-row gap-2 items-center") {
+                        text (text: .status_msg, style: "text-xs text-muted-foreground") {}
+                        button (text: "Save", style: "px-3 py-1 text-xs rounded bg-primary text-primary-foreground") {
+                            onclick: .SaveRecord
+                        }
+                    }
+                }
+                if .active_plan_id != "" {
+                    col (style: "flex flex-col gap-1 p-2 rounded border border-border bg-card") {
+                        text (text: .active_plan_id + ": " + .active_plan_title + " [" + .active_plan_status + "]", style: "text-xs font-semibold text-foreground") {}
+                        text (text: .active_plan_body, style: "text-xs text-muted-foreground") {}
+                    }
+                }
+                input (placeholder: "Record title", value: .active_title, style: "px-3 py-2 text-base font-semibold rounded border border-border bg-background text-foreground") {
+                    oninput: .EditTitle
+                }
+                textarea (placeholder: "Record markdown content...", value: .active_body, style: "flex-1 p-3 text-sm rounded border border-border bg-background text-foreground") {
+                    oninput: .EditBody
+                }
+            }
+        }
+    }
+
+    on {
+        .Init -> {
+            var h = daemonHealth().await
+            if !h.ok {
+                .connected = false
+                .last_error = h.error
+                .status_msg = "Backend offline"
+            } else {
+                .connected = true
+                .last_error = ""
+                .status_msg = "Ready"
+                var pl = listPlans().await
+                if pl.ok {
+                    .plans = pl.items
+                    .plan_count = pl.items.len()
+                } else {
+                    .last_error = pl.error
+                }
+                var rl = listRecords().await
+                if rl.ok {
+                    .records = rl.items
+                    .record_count = rl.items.len()
+                } else {
+                    .last_error = rl.error
+                }
+            }
+        }
+
+        .Reconnect -> {
+            var h = daemonHealth().await
+            if !h.ok {
+                .connected = false
+                .last_error = h.error
+                .status_msg = "Reconnect failed"
+            } else {
+                .connected = true
+                .last_error = ""
+                .reconnect_count = .reconnect_count + 1
+                .status_msg = "Reconnected"
+                var pl = listPlans().await
+                if pl.ok {
+                    .plans = pl.items
+                    .plan_count = pl.items.len()
+                } else {
+                    .last_error = pl.error
+                }
+                var rl = listRecords().await
+                if rl.ok {
+                    .records = rl.items
+                    .record_count = rl.items.len()
+                } else {
+                    .last_error = rl.error
+                }
+                if .active_slug != "" {
+                    var doc = readRecord(.active_slug).await
+                    if doc.ok {
+                        .active_title = doc.title
+                        .active_body = doc.body
+                        .dirty = false
+                    }
+                }
+            }
+        }
+
+        .RefreshAll -> {
+            var h = daemonHealth().await
+            if !h.ok {
+                .connected = false
+                .last_error = h.error
+                .status_msg = "Backend offline"
+            } else {
+                .connected = true
+                .last_error = ""
+                var pl = listPlans().await
+                if pl.ok {
+                    .plans = pl.items
+                    .plan_count = pl.items.len()
+                } else {
+                    .last_error = pl.error
+                }
+                var rl = listRecords().await
+                if rl.ok {
+                    .records = rl.items
+                    .record_count = rl.items.len()
+                } else {
+                    .last_error = rl.error
+                }
+                .status_msg = "Refreshed"
+            }
+        }
+
+        .OpenPlan(seq) -> {
+            var p = readPlan(seq).await
+            if !p.ok {
+                .last_error = p.error
+                .status_msg = "Open plan failed"
+            } else {
+                .last_error = ""
+                .active_plan_seq = p.seq
+                .active_plan_id = p.id
+                .active_plan_title = p.feature_name
+                .active_plan_status = p.status
+                .active_plan_body = p.body
+                .status_msg = "Loaded " + p.id
+            }
+        }
+
+        .SetNewSlugDraft(v) -> {
+            .new_slug_draft = v
+        }
+
+        .CreateRecord(slug) -> {
+            if slug == "" {
+                .last_error = "slug cannot be empty"
+            } else {
+                let title = slug
+                let content = "# " + slug + "\n\nCreated in Auto Musk ACE.\n"
+                var res = createRecord(slug, title, content).await
+                if !res.ok {
+                    .last_error = res.error
+                    .status_msg = "Create failed"
+                } else {
+                    .last_error = ""
+                    .new_slug_draft = ""
+                    .active_slug = slug
+                    .active_title = title
+                    .active_body = content
+                    .dirty = false
+                    .status_msg = "Created " + slug
+                    var rl = listRecords().await
+                    if rl.ok {
+                        .records = rl.items
+                        .record_count = rl.items.len()
+                    }
+                }
+            }
+        }
+
+        .OpenRecord(slug) -> {
+            var doc = readRecord(slug).await
+            if !doc.ok {
+                .last_error = doc.error
+                .status_msg = "Open record failed"
+            } else {
+                .last_error = ""
+                .active_slug = doc.slug
+                .active_title = doc.title
+                .active_body = doc.body
+                .dirty = false
+                .status_msg = "Opened " + doc.slug
+            }
+        }
+
+        .EditTitle(v) -> {
+            .active_title = v
+            .dirty = true
+        }
+
+        .EditBody(v) -> {
+            .active_body = v
+            .dirty = true
+        }
+
+        .SaveRecord -> {
+            if .active_slug == "" {
+                .last_error = "no active record"
+                .status_msg = "Save rejected"
+            } else {
+                var res = saveRecord(.active_slug, .active_title, .active_body).await
+                if !res.ok {
+                    .last_error = res.error
+                    .status_msg = "Save failed"
+                } else {
+                    .last_error = ""
+                    .dirty = false
+                    .save_count = .save_count + 1
+                    .status_msg = "Saved " + .active_slug
+                    var rl = listRecords().await
+                    if rl.ok {
+                        .records = rl.items
+                        .record_count = rl.items.len()
+                    }
+                }
+            }
+        }
+
+        .DeleteRecord(slug) -> {
+            var res = deleteRecord(slug).await
+            if !res.ok {
+                .last_error = res.error
+                .status_msg = "Delete failed"
+            } else {
+                .last_error = ""
+                if .active_slug == slug {
+                    .active_slug = ""
+                    .active_title = ""
+                    .active_body = ""
+                    .dirty = false
+                }
+                .status_msg = "Deleted " + slug
+                var rl = listRecords().await
+                if rl.ok {
+                    .records = rl.items
+                    .record_count = rl.items.len()
+                }
+            }
+        }
+    }
+}
