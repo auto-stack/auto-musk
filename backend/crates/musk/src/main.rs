@@ -211,14 +211,10 @@ fn main() {
                     Arc::new(NoDaemonClient)
                 }
             };
-            // PLAN-044 Phase 1: MUSK_BACKEND=vm 切 AutoVM 后端（桥接形态,
-            // 路由/handler 跑 .at,数据 extern 经宿主闭包——见 vm_backend.rs）。
+            // PLAN-987 (D-984-10): AutoVM HTTP backend retired; explicit MUSK_BACKEND=vm refuses by name.
             if std::env::var("MUSK_BACKEND").as_deref() == Ok("vm") {
-                if let Err(e) = musk::vm_backend::serve(&addr, client) {
-                    eprintln!("musk vm server: {e}");
-                    std::process::exit(1);
-                }
-                return;
+                eprintln!("musk.backend/vm-retired: legacy AutoVM backend is retired in PLAN-987; remove MUSK_BACKEND=vm");
+                std::process::exit(1);
             }
             let rt = tokio::runtime::Runtime::new().expect("failed to start tokio runtime");
             if let Err(e) = rt.block_on(musk::server::serve(&addr, client)) {

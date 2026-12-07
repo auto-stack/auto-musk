@@ -17,7 +17,7 @@ pub mod relay;
 pub mod server;
 
 // PLAN-044 Phase 1: VM 后端桥接（MUSK_BACKEND=vm 时 serve 走 AutoVM）。
-pub mod vm_backend;
+// PLAN-987 (D-984-10): `vm_backend` retired.
 pub mod spec_tools;
 pub mod specs;
 pub mod spec_documents;
