@@ -4030,7 +4030,7 @@ mod chat_run_assemble_tests {
 type SerdeJson = serde_json::Value;
 
 fn canvas_vm_response(status: u16, content_type: &str, body: Vec<u8>) -> Result<i64, String> {
-    Ok(auto_lang::vm::ffi::stdlib::insert_http_response(
+    Ok(auto_lang::host_runtime::http_shims::insert_http_response(
         status,
         vec![("Content-Type".to_string(), content_type.to_string())],
         body,

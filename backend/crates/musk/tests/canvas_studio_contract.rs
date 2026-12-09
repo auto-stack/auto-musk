@@ -641,7 +641,7 @@ fn present_host_call(
     let bv: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
     let handle = musk::auto_generated::extern_impl::canvas_present_host(&st, qv, bv).unwrap();
     let (status, _headers, body) =
-        auto_lang::vm::ffi::stdlib::lookup_http_response(handle as u64).unwrap();
+        auto_lang::host_runtime::http_shims::lookup_http_response(handle as u64).unwrap();
     (status, serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
 }
 
