@@ -4,8 +4,8 @@ status: drafting
 feature_name: APE 工具扩展与原生 headless 闭环
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-10
-plan_revision: 1
+updated_at: 2026-12-10T18:52:10+08:00
+plan_revision: 2
 current_step: 0
 total_steps: 6
 supersedes_spec_components: []
@@ -21,6 +21,8 @@ touched_goals:
 ## 0. 变更摘要
 
 通过真实 APE 包运行两个可替换的 Auto 工具实现，串联原生 CLI、流式模型、权限、会话日志与重启恢复。输出 M1 的可复现进程与资源证据。
+
+r2 先验证包声明准入和公开 ABC 执行链，定义有证据的阻塞分支。实际 APE 产品接线在公开路径签收后开始。
 
 ## 1. 目标
 
@@ -38,7 +40,7 @@ touched_goals:
 
 ## 4. 需求分析与背景调查
 
-集成前置为 109 的 tool-call/取消契约与 110 的磁盘验收。APE 探针可先当独立研究执行，不并行修改公共内核。auto-lang 已交付 `ApeHostSdk::open`、`ExtensionRegistry::register` 与按宿主安装。源码中 `compile_text_str_abc` 为公开编译函数，`TextStrCodeProvider` 的 load/call 仍是 crate 内部。现有 `DiffProviderRunner` 的公开接口承载编辑器领域语义，独立 Musk 应核对通用桥接可行性。
+集成前置为 109 的 tool-call/取消契约与 110 的磁盘验收。APE 探针可在独立目录先执行。auto-lang 的 `ApeHostSdk::open`、`ExtensionRegistry::register` 与宿主安装已公开。`compile_text_str_abc` 是公开编译函数，`TextStrCodeProvider` 的 load/call 在 crate 内部，`DiffProviderRunner` 的公开输入输出属于编辑器领域。进一步核实 `crates/auto-ape/src/pkg.rs::Contribution::verify_decl` 还有固定扩展点清单，当前未列 `harness.tool/v1`。仅注册同名宿主扩展点不能使 manifest 通过 `pack_apepkg`。公开接入要分别验证包声明和有界 ABC 执行。
 
 范围为 auto-musk 新包、夹具与测试。发现上游新接口需求时提交最小复现与依赖，另立 auto-lang 切片。Musk 的验收通过真实 ABC 运行闭合。
 
@@ -46,9 +48,36 @@ touched_goals:
 
 ## 5. 详细设计
 
-宿主检验贡献点、负载、声明 schema、标识和版本。模型只看当前获准且在 step 快照内的工具及参数形状。实际调用前复查身份、授权与版本，并在进入 AV 前校验输入。候选执行边界为 `main(input str) str`，以有界 JSON 输入输出表达纯工具调用。返回体和错误做结构化规范化并对齐 call ID。插件仅收到该调用 data 和有限的燃料/内存/取消条件，宿主文件、进程、网络和密钥接口不可访问。两个不同包通过相同逻辑工具名对外公开，profile 选择时须显式选择一个有效提供方。冲突配置在步启动前诊断。
+### T-01 公开执行探针
 
-工具调用只使用 109/110 的同一结算链。首版安装本地、显式授权的包，冷启动按需激活。撤权后实际分派要求失效。版本快照、输入字节、结果字节与失败原因有界可观测。覆盖真实包目录、声明、已授权代次和 ABC 哈希，保证不是宿主夹具替执行。
+新增独立验证程序 `harness/probes/ape-public/`，自身只依赖公开 API，不修改 auto-lang 或 108–110 的共享运行时。准备阶段以如下入口生成/编译探针和两份 APE 包，签收时记录确切依赖提交、feature `auto-ape/av`、命令和产物哈希。实例运行只读取准备结果。
+
+```powershell
+cargo build --offline --manifest-path harness/probes/ape-public/Cargo.toml --target-dir <scratch>/target
+<scratch>/target/debug/musk-ape-public-probe.exe prepare --out <scratch>/packages
+<scratch>/target/debug/musk-ape-public-probe.exe verify --root <scratch>/home --packages <scratch>/packages
+```
+
+准备 A/B 的 Auto 源分别返回下列结果（B 将 `M1-A` 改为 `M1-B`），输入始终使用 109 的 `{"text":"你好"}`。
+
+```at
+fn main(input str) str { return "{\"text\":\"M1-A\"}" }
+```
+
+| 阶段 | 公开入口与检查 | 预期结果或交接 |
+|---|---|---|
+| 真实生成 | `auto_ape::av::compile_text_str_abc` 分别编译 A/B，记录源与 ABC 的 SHA-256 | 不同源对应不同字节。准备阶段可借公开 AV 核验与执行入口单独验证已生成的 `str → str`，该结果只证明字节码执行 |
+| 新点准入 | 给 manifest 使用 `ape.plugin/v2`、host `musk-harness`、point `harness.tool/v1`、`payload=abc`，经 `ExtensionRegistry::register` 与 `pack_apepkg` 验证。A/B 使用不同 package ID `musk-probe-a`、`musk-probe-b`，贡献 ID 均为 `probe`，选择键为 `.musk-probe-a` 和 `.musk-probe-b` | 在当前白名单上预期得到 `Error::Compatibility("harness.tool/v1")`。记录首次拒绝、原始诊断和最小 manifest。另用已支持的 `tool.command/v1` 做打包、安装与目录读取对照，只证明现有包 API 可用 |
+| 安装/取回 | 新点获支持后，用 `ApeHostSdk::open` 注册允许 ABC 的宿主点。`sideload` 后分别调用 `revoke`、`authorize`，通过 `select_contribution` 核对每次的目录状态和拒绝。授权后按点和独立选择键取回，检查 package ID、贡献 ID、活动代次和 digest。`PackageStore::read_contribution_payload` 读取已安装字节 | 取回的包、代次和哈希与准备证据一致。撤权返回拒绝且不可获得可执行贡献。重开同一 host 后仍能区分 A 与 B |
+| 真实执行 | 已准入的字节经过公开的受限加载/执行路径，例如经公开的 `ace_av_core` 有界解码、所有者/签名验证和文本执行，经复审确认能维持 §5 的宿主隔离。新进程依次实测 A/B、非法载荷、撤权后分派 | 分别输出 `{"text":"M1-A"}`、`{"text":"M1-B"}`，负控执行数 0。必须使用从已安装包读取的字节，记录调用次数、预算和类型检查证据 |
+
+`verify` 只在四阶段的正例和拒绝判据都满足时退出 0。当前源码的预期分支为 `ape_public_path_blocked`、退出 3，并输出失败阶段和可复现输入。负责人以这份收据安排上游清单/公开接入切片，再冻结实际消费的 auto-lang 版本。用已支持点的对照或直接 AV 执行成功，不能关闭新点验收，也不能作为 T-02 的开工凭证。
+
+### 工具选择与分派边界
+
+模型侧工具名为 `probe`，输入 schema 为 `{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}`，返回 JSON 对象含必需的字符串 `text`。profile 对同一逻辑名显式选择唯一 `(package_id, contribution_id, selector)`。即使 APE 将新安装的包标为已授权，Musk 仍要求显式绑定才会公布工具。步快照绑定 package ID、贡献 ID、版本、活动代次、digest 和 schema。同名多提供方在步启动前报告 `tool_provider_conflict`。fixture 是本地开发包，包文件完整性必查，签名策略由隔离宿主 profile 显式选择。
+
+工具调用使用 109/110 的同一结算链。在 AV 分派准入时重读授权及活动代次，并与快照和摘要比较。撤权提交在这次重读之前时返回 `tool_revoked`，变更代次返回 `tool_generation_changed`，执行计数仍为 0。已有准入的调用使用所固定版本及宿主取消令牌。未授权返回 `tool_not_authorized`，参数或结果不符合 schema 分别返回 `bad_tool_args` 或 `bad_tool_result`。参数和结果各限 64 KiB。fixture 默认 AV fuel 250000 步、32 层调用帧、1 MiB slot、250 ms 执行预算，资源耗尽归 `tool_budget_exhausted`。由 T-01 逐一确认公开适配能设置这些限制。闭包 profile 入口为 `main(input str) str`，插件只持有本次参数，禁用宿主导入、外部导入、全局和初始化。预算失败、取消和坏结果按 109 的唯一调用结果结算。
 
 ### 规范增量
 
@@ -63,36 +92,37 @@ touched_goals:
 
 | 用例 | 真实入口与区分证据 | AC / owner_stage |
 |---|---|---|
-| V-01 | 用 Auto 编译两个工具包，独立 home 通过新 Musk 安装、授权和选用。捕获实际出站 tool schema、AV 执行计数和第二模型请求。替换包但保持相同 prompt、逻辑工具名和脚本，断言第二请求从 A 的结果切为 B 的结果 | AC-01 / work |
-| V-02 | 注入错版、错误宿主、损坏包内容、未授权、重复工具名与无效参数，检查拒绝发生的真实阶段与执行体计数。步开始后撤权或者取消时，尚未分派的调用不得执行 | AC-02 / work |
+| V-01 | 先记录公开探针的 A/B 真实生成、安装、取回、执行或具名阻塞。完整验收再通过新 Musk 独立 home 安装、授权及切换 A/B，比较实际 schema、AV 执行计数与第二模型请求。两次仅变更 provider | AC-01 / work |
+| V-02 | 注入错版、错误宿主、损坏包内容、未授权、重复工具名与无效参数，检查拒绝阶段与执行计数。步快照后设置握手，让撤权提交或取消先于分派准入，断言执行仍为 0 | AC-02 / work |
 | V-03 | 受控插件耗尽预算或返回超限/错误结果，在真实 AV 路径观察有界结算。重复 call ID 和旧冻结包不能被另一个执行实例代替。不提交模型可见的部分结果 | AC-03 / work |
 | V-04 | 启动新 CLI 进程，完成两次模型请求、关闭，再从同一 home/session 启动下一进程。跨进程检查成功记录、工具结算、第二次请求和续跑历史。采用 110 的中断复放用例验证已完成的工具不重跑 | AC-03、04 / work、review |
-| V-05 | 独立发行件用固定 fixture 做前台进程树采样，记录冷启动/首事件、峰值、产物/依赖字节与长历史恢复。记录 DSH/Pi 的版本、相同工作量或未必可比的原因。使用已有 DSH 基准作查证入口，每项缺失明示 | AC-04 / work、review |
+| V-05 | 用预制 CLI、同一 loopback fixture、固定 150 个已结算无工具轮次（1050 条历史事件）做单独测量。准备阶段生成并校验同一份日志 fixture。连续五次使用新进程和新运行目录，记录首次事件、进程树峰值工作集、产物及依赖字节、`inspect` 恢复耗时和 OS 缓存条件，保留逐次样本。可比的 DSH/Pi 记录版本与任务口径，缺失项明示 | AC-04 / work、review |
 
-全部未执行。回执保留包摘要、执行计数、申请/撤销事件、两次模型请求、续跑、命令及测量原始样本。对照不具备时可报告 M1 原生数据，产品性能对照仍由 M3 收口。
+全部待执行。显式准备包括编译 CLI、生成 ABC、打包和绑定产物。新增普通用例及包装器各在 10 秒内完成，记录实际时间。V-05 用单独的测量入口运行、独立计时，日常功能验证不重复采样。回执保留包摘要、授权/撤权、AV 计数、实际第二请求、续跑和原始测量样本。产品性能对照由 M3 收口。
 
 ## 7. 验收标准
 
-- [ ] AC-01 同一原生产物对两个真实受检 ABC 包执行不同结果，CLI 和模型请求证据同时存在。
+- [ ] AC-01 新点公开执行路径已签收，同一原生产物对两个真实受检、已安装的 ABC 包执行出不同结果，CLI 和第二次模型请求均可查。
 - [ ] AC-02 安装、参数和执行阶段各自的拒绝条件可分辨，权限和版本验证约束实际分派。
 - [ ] AC-03 受控超限、取消及重启产生确定结算。模型历史反映唯一结果。
 - [ ] AC-04 M1 闭环和初始资源测试可重放，明确可比对照、数值和缺失项。
 
 ## 8. 执行步骤
 
-计划 worktree `D:/autostack/.wt/musk-111/auto-musk`，分支 `plan-111-dev`。开工时登记 T-01–T-06。
+计划 worktree `D:/autostack/.wt/musk-111/auto-musk`，分支 `plan-111-dev`。开工时登记任务、派工、前置与 V 编号。Flash 为 DeepSeek Flash，先定型由负责人或资深工程师处理，独立复审使用不同于实施的上下文。
 
-- [ ] T-01 实证当前 APE 公开入口、ABC 实际字节和工具 ABI。记录允许的调用面与预算。缺公开能力则交上游复现和依赖（owner_stage: work，V-01、02）。
-- [ ] T-02 依赖 T-01 和 109，接线包准入、权限与工具注册，交付两个可替换包及构建入口（owner_stage: work，V-01–03）。
-- [ ] T-03 依赖 110 和 T-02，执行完整端到端和进程重启，保留真实会话/模型证据（owner_stage: work，V-01–04）。
-- [ ] T-04 以独立二进制执行 M1 最小资源基准，包括可比对照与尚未取得的数据（owner_stage: work，V-05）。
-- [ ] T-05 独立复验两个包、宿主权限、调用次数、重启与可重放测量（owner_stage: review，AC-01–04）。
-- [ ] T-06 验证模块 Spec 与冻结产物落地，汇总 M1 回执和后续未立项能力（owner_stage: merge，SD-01、02）。
+- [ ] T-01 派工=Flash 先执行 §5 的隔离探针，先定型人签收声明准入、公开执行及预算/权限接口。可与 108–110 并行做探针。若当前清单或公开能力缺失，交上游最小复现和依赖，保留 T-02 等待（owner_stage: work，V-01、02）。
+- [ ] T-02 派工=Flash，前置 T-01 全链通过和 109。通过版本化接口接线包准入、代次、权限、工具注册与 A/B 测试包（owner_stage: work，V-01–03）。
+- [ ] T-03 派工=Flash，前置 110 和 T-02。执行完整端到端、进程恢复和第二次模型请求比较，保留原始证据（owner_stage: work，V-01–04）。
+- [ ] T-04 派工=Flash，前置 T-03。以独立测量入口记录五次单进程样本和可比对照口径（owner_stage: work，V-05）。
+- [ ] T-05 派工=独立复审，前置 T-04。优先复查宿主隔离、代次与撤权负控、真实 AV 执行、重启和测量可重放性（owner_stage: review，AC-01–04）。
+- [ ] T-06 派工=合入负责人，前置 T-05。验证模块 Spec 与冻结产物快进落地，汇总 M1 回执、依赖版本和后续候选项（owner_stage: merge，SD-01、02）。
 
 ## 9. 复审记录
 
 - stage: new，PLAN-111 r1，outcome: pass，next: work after PLAN-109 and PLAN-110，T-01 的独立探针可提前。证据基于设计、DSH 固定基线与 APE 当前 API 走读。
+- stage: new，PLAN-111 r2，outcome: pass，next: work T-01 独立探针。依据用户确认的开工审计修复范围、r1 锚定提交 `0914286`、APE 包声明清单与本次 §5–8。当前已知清单缺口的动态结果待留证。
 
 ## 10. 待澄清事项
 
-T-01 由 work 确认 Auto 工具公开执行入口。若窄桥无法通过当前公开或可稳定复用的 API 构建，交类似 `str → str` 的最小工作样本、工具异常与跨宿主验证建议给上游，再接回 M1。M1 结论至少要求真实 APE 路径和第二次模型请求。
+T-01 定型人确认上游采用受支持的新点准入与有界公开执行链。当前 APE 清单缺口要以最小 manifest 的实际拒绝留证。若需变更 auto-lang，由独立上游切片处理，待新版本在 §5 四阶段复跑通过后才能派 T-02。M1 的验收要求真实 APE 执行路径和实际第二次模型请求。

@@ -4,8 +4,8 @@ status: drafting
 feature_name: 原生 Harness 启动、profile 与服务生命周期
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-10
-plan_revision: 1
+updated_at: 2026-12-10T18:52:10+08:00
+plan_revision: 2
 current_step: 0
 total_steps: 5
 supersedes_spec_components: []
@@ -20,6 +20,8 @@ touched_goals:
 ## 0. 变更摘要
 
 建立独立 `harness/` 源包和可执行的 Windows 原生 CLI，交付启动和配置解析、受检服务组装及释放。后继计划从这个入口接入模型、日志和 APE。
+
+r2 将已验证的多模块构建路径作为首选，补齐命令、配置样例、启动正反例和逐项派工。
 
 ## 1. 目标
 
@@ -39,13 +41,54 @@ touched_goals:
 
 [设计 §1–3](../designs/014-native-harness.md) · [M1 路线](../roadmaps/native-harness.md#m1--windows-原生-headless-闭环) · [DSH 组装源码](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/boot/app-boot/src/profile.ts)
 
-设计基线时 `backend/Cargo.toml` 只有旧 Musk 成员，`front/ace/pac.at` 面向既有 UI。旧 Rust `serve` 使用当前服务和工作区约定。当前机器 `auto build --help` 支持 `-d`、`--scene core`、`-r rust`。`auto trans --help` 暴露单文件转译。已有帮助信息尚未证明新 CLI 的多模块原生链接。源级调查和计划起草已获授权，实施由后续 work 发起，只写 auto-musk。Windows 为本计划验证平台。
+设计基线时 `backend/Cargo.toml` 只有旧 Musk 成员，`front/ace/pac.at` 面向既有 UI。旧 Rust `serve` 使用当前服务和工作区约定。r1 复核在当前机器以 `auto rust main.at` 生成两个 Auto 模块，记录 A2R 派发 1 次、旧路径 0 次，经 `rustc` 链接后从与源码无关的目录运行，退出 0 并输出 `value:42`。该证据覆盖多模块标量程序，上游用例位于 auto-man 的 `crates/auto/tests/plan982_rust_multifile_cli.rs`。CLI 参数、结构数据、错误传递和宿主桥接由 T-01 继续验证。实施只写 auto-musk，验收平台为 Windows。
 
 ## 5. 详细设计
 
-开发期命令约定为 `musk-next --help` 与 `musk-next --home <dir> --profile <name> [--overlay <file>] inspect-config`。首版 profile 分三层，内置、用户具名 profile、显式 overlay。按稳定 ID 整条替换。配置解码后检查版本、未知必需字段、重复、缺失依赖和环，错误发生时激活计数为零。有效配置输出来源和实现 ID，并遮蔽秘密值。
+### 构建入口与探针
 
-成功启动后按逆拓扑顺序停止。中间激活失败只释放此前成功启动的实例，每个实例释放一次。退出码与结构化诊断区分无效配置、编译/平台缺口和启动失败。headless 运行期进程不寻找旧 Musk 配置或监听端口。`inspect-config` 输出解析结果，不激活服务。生命周期用真实构建产物的受控测试入口验证。
+先在新的临时工程目录写入两个文件。该探针采用上游多模块入口，真实应用的构建脚本在 T-01 补齐宿主桥后冻结。
+
+```at
+// main.at
+use util.twice
+fn main() int { return twice(21) }
+```
+
+```at
+// util.at
+pub fn twice(n int) int { return n * 2 }
+```
+
+```powershell
+$env:AUTO_ACE_RUST = 'ace'
+$env:AUTO_ACE_RUST_PROOF = Join-Path (Get-Location) 'proof.json'
+Remove-Item Env:AUTO_ACE_CANDIDATE, Env:AUTO_ACE_SCRIPT_SYS -ErrorAction SilentlyContinue
+auto rust main.at
+rustc --edition 2021 rust/src/main.rs -o native-probe.exe
+```
+
+在探针专用子进程设置上面的环境，逐条检查退出码。断言 `proof.json` 的 `engine=a2r`、`a2r_dispatches>=1`、`legacy_dispatches=0`。复制产物到独立目录后执行，应退出 0 且 stdout 为 `value:42`。把 `twice(21)` 改为 `twice(22)`，重新生成并验证 `value:44`，使旧产物无法蒙混通过。
+
+随后同一构建链编译最小 CLI 桥接探针。传入字符串 `你好` 和数值 `21`，断言它们经宿主参数接口到达 Auto，结构化输出包含 `{"text":"你好","value":42}`。缺参数应返回 `bad_args`、退出 2。T-01 交付完整 argv、Auto 二进制版本/哈希、编译特性、生成文件、链接命令、产物哈希和原始输出。若生产 CLI 需要 Cargo 宿主壳，记录其最小依赖及 `.at` 变更可观察的负控。桥接缺口经最小复现交定型人，T-02 以确认的构建入口为前置。
+
+### Profile 与启动入口
+
+`musk-next --help` 退出 0。`musk-next --home <dir> --profile <name> [--overlay <file>] inspect-config` 输出一个经脱敏的有效配置 JSON。Windows 默认独立根为 `%LOCALAPPDATA%/AutoMuskNext`，验收一律传显式 `--home`。配置依次读发行内置、`<home>/profiles/<name>.at` 与显式 overlay。Atom 文件以 `schema`、`services` 表达，服务项以 `id`、`provider`、`requires`、`settings` 为字段。集成测试内置三个具名 fixture 服务，真实 CLI 和 fixture 使用同一解析、准入和启动路径。例如下面的 profile 包含两个服务覆盖项。
+
+```at
+schema: "musk.profile/v1"
+services: [
+  { id: "B", provider: "test.service", requires: ["A"], settings: { label: "profile", token_env: "MUSK_FIXTURE_KEY" } },
+  { id: "C", provider: "test.service", requires: ["B"], settings: { label: "third" } }
+]
+```
+
+内置为 A、B、C 的依赖链。overlay 只提供 B 的完整条目，`requires=["A"]`、`settings={label:"overlay"}`。期望 B 的 `source` 为 `overlay`、`provider` 为 `test.service`，旧 `token_env` 不出现在 B 的有效配置中。无 overlay 时，有效配置可以保留 `token_env` 的引用名，输出始终不包含测试秘密的值。重复 ID 只在同层拒绝。坏 schema、未知必需字段、缺少依赖和依赖环均退出 2，错误 JSON 提供 `code` 与 `id` 或环成员。固定代码分别为 `bad_schema`、`unknown_field`、`duplicate_id`、`missing_dependency`、`dependency_cycle`。
+
+`inspect-config` 的启动计数始终为零。使用同一个原生测试构建执行 `musk-next --home <dir> --profile <name> [--overlay <file>] start --once` 验证实际激活路径。该子命令组装、发出 `host.ready`、立即正常关闭并退出，供 109 共用的宿主入口验证。fixture 记录单次实例的 `start:<id>`、`fail:<id>`、`stop:<id>`，每个事件为一行，观察同一套服务组装器的实际调用。失败时 stderr 输出单条诊断 JSON。
+
+成功日志的固定顺序为 `start:A,start:B,start:C,host.ready,stop:C,stop:B,stop:A,host.closed`，退出 0。让 B 的 fixture 准备失败，日志为 `start:A,fail:B,stop:A`，没有 ready 或 C 的记录，退出 1，诊断 `service_start_failed` 且 `id=B`。失败的 B 负责回收自己尚未交给宿主的资源，fixture 在进程退出前断言资源计数归零，避免依赖 Windows 进程退出时的清理。无效依赖图在任何 `start` 之前退出 2。程序退出后以子进程和监听端口记录验证前台启动未留下资源，旧 Musk 的配置/会话根由前后名单和摘要验证。
 
 ### 规范增量
 
@@ -60,12 +103,12 @@ touched_goals:
 
 | 用例 | 入口、检查和反例 | AC / owner_stage |
 |---|---|---|
-| V-01 | T-01 首试 `auto build -d harness --scene core -r rust`。需要时走已证实的 Auto 生成加 Cargo 入口。冻结完整构建命令、工具链和产物哈希，将可执行文件放入仓外临时目录，由清理过 Auto、Node 和 daemon 环境的子进程执行 `--help` 与 `inspect-config`。在临时验证副本变更一项 Auto 配置行为并重新生成，观察独立产物的输出确实改变 | AC-01 / work |
-| V-02 | 执行 `inspect-config`，同一 ID 三层选择第三层整条值，一层内重复、未知必需字段、缺服务和依赖环分别报确定性错误。以保留旧字段的深合并为负控，证明整条替换 | AC-02 / work |
-| V-03 | 原生测试入口启动 A→B→C，成功关闭顺序 C→B→A。让 B 准备失败，观察 A 释放一次、C 未启动、无进程残留。录入无效图验证无任何准备记录 | AC-03 / work |
+| V-01 | 按 §5 真正生成、独立链接和执行双模块探针，比较 42/44 和生成证明。另跑 Unicode 参数、结构化结果、错误退出样例。将 CLI 产物放到仓外、没有 Auto/Node/daemon 依赖的验证环境执行约定命令 | AC-01 / work |
+| V-02 | 执行 §5 的 `inspect-config`，检查 B 整条覆盖、无落入旧 token 字段、来源、无秘密值和零启动。坏 schema 等五类各自验证退出码与诊断字段 | AC-02 / work |
+| V-03 | 运行 §5 的 `start --once`，分别断言成功、B 准备失败和无效图的确切事件顺序、退出码、无重复释放、无残留进程和监听端口 | AC-03 / work |
 | V-04 | 以显式隔离目录执行新旧命令的无模型冒烟，比较旧配置/会话根前后快照，检查新程序未开启监听。复核固定产物身份与原始结果 | AC-04 / review |
 
-所有用例未执行。脚本由 T-04 固定为仓内可重放入口。
+V-01 的双模块 `42` 对照在 r1 复核中实测通过，其他 r2 用例待执行。构建、生成、冷链接及负控重生成走显式准备/构建验证入口，普通用例只消费已绑定来源和哈希的二进制。由 T-04 提交独立的可重放命令和逐例计时，按现有规约每个新增普通用例（含包装器）不超过 10 秒。
 
 ## 7. 验收标准
 
@@ -76,18 +119,19 @@ touched_goals:
 
 ## 8. 执行步骤
 
-计划 worktree `D:/autostack/.wt/musk-108/auto-musk`，分支 `plan-108-dev`。工作开始时将 T-01–T-05 登记到可用的任务跟踪器。
+计划 worktree `D:/autostack/.wt/musk-108/auto-musk`，分支 `plan-108-dev`。开工时把每个任务的派工、前置、V 编号和证据位置登记到可用的任务跟踪器。Flash 指可交给 DeepSeek Flash，先定型指项目负责人或资深工程师确认接口和判据，独立复审使用不同于实施的复审上下文。
 
-- [ ] T-01 校验 Auto 标量、结构数据、错误传递和 CLI I/O 的原生构建链，冻结生成/链接命令与最小回执（owner_stage: work，V-01）。
-- [ ] T-02 依赖 T-01，建立新包、参数和独立配置入口，完成 profile 校验与脱敏输出（owner_stage: work，V-01、02）。
-- [ ] T-03 依赖 T-02，接上显式服务依赖与逆序释放，提交可注入准备失败的原生用例（owner_stage: work，V-03）。
-- [ ] T-04 依赖 T-03，提供一个构建、隔离执行和复核环境的可重放入口，记录使用方法（owner_stage: work，V-01–04）。
-- [ ] T-05 依赖 T-04，独立复验固定提交、原生产物、负控和现行规范差异（owner_stage: review，AC-01–04）。
+- [ ] T-01 派工=Flash 可直接执行探针，先定型人签收桥接。按 §5 跑 42/44、参数/返回与错误正反例，交原生构建入口和命令回执。须新增上游行为时交最小复现（owner_stage: work，V-01）。
+- [ ] T-02 派工=Flash，前置 T-01 的桥接回执。建立 `harness/` 包和独立配置根，实现 §5 命令、profile 校验及脱敏输出（owner_stage: work，V-01、02）。
+- [ ] T-03 派工=Flash，前置 T-02。实现共享 host 启动/释放和 `start --once`，以同一二进制验证三条时序（owner_stage: work，V-03）。
+- [ ] T-04 派工=Flash，前置 T-03。提交独立准备与验收入口，记录隔离证据、逐例时间及产物 SHA-256（owner_stage: work，V-01–04）。
+- [ ] T-05 派工=独立复审，前置 T-04。用固定提交重跑构建来源正反例、启动时序和旧根隔离，核对现行规范差异（owner_stage: review，AC-01–04）。
 
 ## 9. 复审记录
 
 - stage: new，PLAN-108 r1，outcome: pass，next: work。依据设计 §1–3、M1 和上述 DSH 冻结提交。当前记录只证明计划可开工。
+- stage: new，PLAN-108 r2，outcome: pass，next: work T-01。依据用户确认的开工审计修复范围、r1 锚定提交 `0914286` 与本次 §5–8。先签收构建与宿主桥接回执，再交下游任务。
 
 ## 10. 待澄清事项
 
-T-01 由 work 确定实际多模块构建入口。如果 Auto → Rust 支持的接口无法形成独立产物，提交最小复现、已尝试入口和候选边界，请求明确的上游切片。依赖该产物的工作以 V-01 回执为开工条件。
+T-01 的执行人先跑已证实的多模块入口。结构数据、参数或错误经桥传递不成立时，定型人依据最小复现确认可支持的宿主方案或产生上游依赖。T-02 及 109 以签收的 V-01 回执为前置。
