@@ -11,7 +11,7 @@
 
 **第 1 轮（reviewed_commit `a1e63a9`）：needs_fix**。AC-01/03/04 以本会话实测证据成立；AC-02 的五固定拒绝码、整条覆盖、脱敏与零激活均实测成立，但存在 1 个 S2 在契约内缺陷（F-1：解析器接受 `007` 等前导零裸整数并原样输出，stdout 不再是有效 JSON，违反冻结规范的无条件承诺）与 3 个 S3 规范精度缺陷。全部可复现、修复面小；不涉及其它 AC 的证据继续有效。
 
-**当前结论见文末[终审第 3 轮](#终审第-3-轮--修复核验repair-round-2)（reviewed_commit `880ddf1`）：needs_fix**（R3-F-A：新键作用域机制对合法文档产生误拒）。
+**当前结论见文末[终审第 4 轮](#终审第-4-轮--修复核验repair-round-3)（reviewed_commit `60d1deb`）：pass**（第 1–3 轮全部发现收口，重复键判据双向成立；merge 仅余显式收口门）。
 
 ## AC → 证据对照
 
@@ -97,7 +97,8 @@
 
 - 2026-12-10 第 1 轮终审（`0a3a2ad`，reviewed_commit `a1e63a9`）：needs_fix，发现 F-1（S2）与 F-2…F-6。
 - 2026-12-10 第 2 轮终审（见下节，reviewed_commit `2b24dff`）：needs_fix，遗留 R2-F-A（S2）与 R2-F-B…R2-F-D。
-- 2026-12-10 第 3 轮终审（见文末，reviewed_commit `880ddf1`）：needs_fix，R2-F-A/B/C/D 收口，但新键作用域机制引入合法输入误拒（R3-F-A，S2）。
+- 2026-12-10 第 3 轮终审（见下节，reviewed_commit `880ddf1`）：needs_fix，R2-F-A/B/C/D 收口，但新键作用域机制引入合法输入误拒（R3-F-A，S2）。
+- 2026-12-10 第 4 轮终审（见文末，reviewed_commit `60d1deb`）：pass，R3-F-A 收口，双向判据与全部对照成立，无新发现。
 
 ---
 
@@ -194,3 +195,39 @@
 修复轮（R3-F-A）→ Plan §9 追加本轮回执 → merge 门：冻结文档差异核验（规范当前文本与行为一致，第 1–3 轮全部发现均已在规范落账；无未决规范偏差）、wt-guard、ff-only、M1 状态行、归档链接、正式交付报告、worktree/scratch 清理。
 
 ---
+
+# 终审第 4 轮 · 修复核验（repair round 3）
+
+- 范围：修复提交 `60d1deb`（"truncate the key scope on object exit"），针对 R3-F-A；对既有 AC 做回归复验。连续两次终审失败后的 §9 诊断表已按规约落账（单一不变量"重复键只在该对象内判定，既不漏拒也不误拒"、先前只测单方向的判据缺陷、红→绿对照用例），本轮按诊断双向复验。
+- worktree/分支不变；**reviewed_commit `60d1deb`**（`f94f320` 之上仅一个修复提交，树干净，实现零改动）。修复仅触 `parse.at`（`pop_scope` 裁剪）与测试（新增合法对照用例），无规范改动——规范文本自 `880ddf1` 起即为现行契约。
+- 复审人同前三轮；限制同前。
+
+## 双向判据复验（R3-F-A 收口判定）
+
+`pop_scope` 现将 `keys` 裁回 `marks` 栈顶，嵌套对象的键不再泄漏进外层判重。22 项探针断言全部通过（`ALL_OK`），两类方向同时成立：
+
+- **接受向（10/10）**：R3-F-A 三例原样复放（顶层 `schema` 在含同名 settings 键的 `services` 之后；服务 `requires`/`id` 在含同名键的 `settings` 之后）全部 exit 0；r3i/r3m/r3k/r3l 对照全过；套件新例 `test_v02_same_key_name_at_different_nesting_levels_is_valid`（4 文档）通过；更深的 **三级同名链**（顶层 `schema` 后置 + 两个服务各自 settings 含 `requires`/`id`/`provider`/`schema` 同名键）接受；兄弟服务同 settings 键、settings 键名 `services` 接受。
+- **拒绝向（9/9 + 2 生命周期）**：R2-F-A 两例复放均 `bad_schema`（field=schema / field=id）；`-0` 仍拒；顶层 `schema` 重复且值不同（`services` 之后）→ `bad_schema field=schema`；服务字段重复在 settings **之前**（`id`/`id`）与 settings **之后**（`settings`/`settings`）均拒；层内跨服务重复与 overlay 层内重复 → `duplicate_id`；overlay 跨层整条替换合法（exit 0）。生命周期回归：成功序 `start:A,B,C,host.ready,stop:C,B,A,host.closed` 逐行精确、`fail:B` 退出 1 且 stderr 恰一行、同输入输出逐字节相同。
+
+## 本轮实测命令与计时（占容如实记录）
+
+- 占用检查：自开工起 **连续约 10 分钟、每 55s 有界轮询 10 次，他人 cargo/rustc/nextest 恒为 3–12 个进程**（与 work 侧"等待 30 分钟后放弃"一致）。按 work 交接（本复审运行即权威计时证据、work 已停其后台等待、无同工作树并发构建），在**逐次记录占用的负载窗口**内执行；以下计时均标注当时占用，负载会拉长墙钟但不影响用例结构。
+- `python harness/prepare.py`：**90.565s**（起 10 个他人进程；work 负载自测 42.6s；同为构建阶段计时，非用例）。产物 sha256 `059b0ed03bec609af69c775cd5217c24f0def9874a6348d0cced5a74f6d002ba`（822272 字节；与 work 的 `e02dcfa7…` 不同属已知 rustc 非字节可复现，provenance 绑定本次运行身份，源同 `60d1deb`）。proof `engine=a2r, a2r_dispatches=1, legacy_dispatches=0`；42/44 探针冷链接 `value:42`/`value:44`、哈希互异。
+- 套件（18 例）三次全绿 **18/18**：unittest **1.476s（4 进程）/ 3.960s（12 进程）/ 3.514s（11 进程）**（墙钟 1.745/4.351/4.162s）。逐例最大 **0.531s**（v04，run1）；重载下 v01_standalone 1.123s、malformed_documents 0.542s（run3）——全部远低于 10s 门。新对照用例 0.052s。
+- 反例探针 22 项断言（单次 <1s）；陈旧负控重跑：改副本源/损坏副本 exe → **18/18 具名失败**（`stale preparation (src/profile/parse.at)` / `(build/musk-next.exe)`）；旧根聚合哈希全程不变（`4921b81e…7077`，2091 文件）。
+
+## 本轮发现
+
+无新增缺陷。两条 S4 备注沿袭前轮且不变：二进制哈希随构建变化（provenance 机制覆盖）；`setting_list` 失败路径早退未 `pop_scope`（失败后解析即中止，无实际影响）。
+
+## 回归复验
+
+套件 18/18 ×3（含前四轮全部用例与本轮新对照）；复审复放覆盖第 1–3 轮全部反例方向：五码、五退出码、整条覆盖、秘密掩蔽（设置值与 stderr 诊断）、`--help` 位置无关、子命令后选项拒绝、成功/失败时序、无效图先拒、无残留进程/监听、陈旧检测、旧根隔离——与第 3 轮结论一致，无回归。
+
+## 结论（第 4 轮）
+
+**pass**。R3-F-A 收口且双向判据（合法对照 10 例 + 拒绝对照 9 例）同时成立；第 1–3 轮全部发现（F-1…F-6、R2-F-A…D、R3-F-A）均实测闭合，无新发现、无回归。AC-01–04 以本会话实测证据成立。
+
+### 冻结文档差异（merge 携带）
+
+现行契约 = `docs/specs/modules/harness-host.md`（`880ddf1` 定稿，`60d1deb` 未改）。经四轮复审核对的要点：命令面（`--help` 任意位置 exit 0、子命令后仅 `--once`/`--help`）、profile 方言（前导零与 `-0` 数字记号、未知转义、字符串内控制字符、同对象重复键均 `bad_schema`；`\"`/`\`/`\n`/`\t`/`\r` 合法；键为 ASCII 标识符）、输出序=组合位置序而激活序=依赖序、整值脱敏限字符串设置值与诊断字段、诊断码全集（五固定码 + `bad_args`/`profile_not_found`/`overlay_not_found`/`fixture_resource_leak`，退出 0/1/2/3/70）——均与实测一致，规范与 Design §3 构建入口段、相对链接在第 1 轮已核验且后续未改。merge 门照旧：M1 路线状态行、归档链接、正式交付报告、wt-guard/ff-only、worktree 与 scratch 清理。
