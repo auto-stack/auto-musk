@@ -1,6 +1,6 @@
 # PLAN-108 终审 · 原生 Harness 启动、profile 与服务生命周期
 
-- Plan：[108-native-harness-host](../../plans/archived/108-native-harness-host.md)，`plan_revision: 2`，`status: execution_done`（`updated_at 2026-12-10T22:40+08:00`）
+- Plan：[108-native-harness-host](../plans/archived/108-native-harness-host.md)，`plan_revision: 2`，`status: execution_done`（`updated_at 2026-12-10T22:40+08:00`）
 - review_scope：**final**（T-05，owner_stage=review）
 - 复审人：独立终审 agent（ZCode CLI 独立复审上下文，非实现会话；实现会话的内部检查不能替代本终审）。限制：不得修改实现文件、不得触碰主检出、不得制造 junction/symlink、不得 push；trap→退出 70 路径仅静态核实未实际触发；T-01 桥接探针（`你好`/21 → `{"text":"你好","value":42}`）按 Plan §9 回执作为复用证据，未在本会话重放（最终产物的 Unicode argv 已另行实测，见 CE-14）。
 - worktree：`D:/autostack/.wt/musk-108/auto-musk`，分支 `plan-108-dev`，基线 `ff1c8a4`。第 1 轮 reviewed_commit `a1e63a9`；第 2 轮（修复后）reviewed_commit `2b24dff`。每轮复审全程树干净，实现零改动（各轮自查了 path/branch/HEAD/status）。
