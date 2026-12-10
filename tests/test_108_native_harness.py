@@ -257,9 +257,12 @@ class TestNativeHarness(HarnessCase):
         proc = self.run_next("inspect-config")
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(self.diagnostic(proc)["code"], "bad_args")
-        proc = self.run_next("--home", str(self.home), "--profile", "dev", "start")
+        proc = self.run_next("--home", str(self.home), "--profile", "dev", "start", "--bogus")
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(self.diagnostic(proc)["code"], "bad_args")
+        proc = self.run_next("inspect-config", "--help")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("inspect-config", proc.stdout)
 
     def test_v02_malformed_documents_are_refused(self):
         cases = {
@@ -273,6 +276,13 @@ class TestNativeHarness(HarnessCase):
             "duplicate_service_field": ("bad_schema", profile('{ id: "X", id: "Y", provider: "p" }')),
             "duplicate_top_level_key": ("bad_schema", 'schema: "musk.profile/v1"\nschema: "x"\n'
                                                            'services: []\n'),
+            "duplicate_after_nested_object": ("bad_schema", 'schema: "musk.profile/v1"\n'
+                                                         'services: [ { id: "X", provider: "p" } ]\n'
+                                                         'schema: "musk.profile/v1"\n'),
+            "duplicate_field_after_nested_object": ("bad_schema", profile(
+                '{ id: "X", provider: "p", settings: { a: "1" }, id: "Y" }')),
+            "negative_zero": ("bad_schema", profile('{ id: "X", provider: "p", '
+                                                        'settings: { z: -0 } }')),
             "unknown_top_level_field": ("unknown_field", 'schema: "musk.profile/v1"\nservices: []\n'
                                                            'extra: 1\n'),
         }

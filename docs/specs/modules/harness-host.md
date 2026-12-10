@@ -27,7 +27,7 @@ musk-next --home <dir> --profile <name> [--overlay <file>] inspect-config
 musk-next --home <dir> --profile <name> [--overlay <file>] start --once
 ```
 
-- 全局选项必须在子命令之前：子命令之后只接受 `start` 的 `--once`，其余一律
+- 全局选项必须在子命令之前：子命令之后只接受 `--help` 与 `start` 的 `--once`，其余一律
   `bad_args`。`--home` 缺省为 `%LOCALAPPDATA%/AutoMuskNext`（验收一律
   显式传入）。`start` 本阶段只支持 `--once`。
 - 成功输出走 stdout：`inspect-config` 恰好一行有效配置 JSON，`start --once` 无输出。
@@ -74,7 +74,7 @@ services: [
   组合位置序（内置在前，后层新 id 追加），不是激活顺序。stdout 始终是恰好一行
   合法 JSON。相同输入逐字节相同。
 - 脱敏：`*_env` 设置只输出引用名，从不解析进配置。这些环境变量的当前值按整值相等
-  比对，出现在设置值或诊断 JSON 的 `id`/`field`/`missing`/`cycle` 中时替换为 `***`；
+  比对，出现在字符串类型的设置值或诊断 JSON 的 `id`/`field`/`missing`/`cycle` 中时替换为 `***`；
   仅包含该值的标识符不受影响，短秘密不会破坏输出。
 - `inspect-config` 永不激活服务：不写事件日志，不取得实例资源。
 
