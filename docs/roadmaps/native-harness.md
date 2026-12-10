@@ -10,7 +10,7 @@
 
 | 切片 | 前置 | 状态 | 交付验证 |
 |---|---|---|---|
-| 原生启动与 profile | 当前仓和可执行的 Auto/Rust 工具链 | 起草 [PLAN-108](../plans/108-native-harness-host.md) | 可独立运行的编译产物，确定性配置组装，启动失败回收与隔离旧版 |
+| 原生启动与 profile | 当前仓和可执行的 Auto/Rust 工具链 | 已交付 [PLAN-108](../plans/archived/108-native-harness-host.md)（[规范](../specs/modules/harness-host.md)） | 可独立运行的编译产物，确定性配置组装，启动失败回收与隔离旧版 |
 | 流式模型与默认循环 | 108 的实际构建入口、服务合同及产物 | 起草 [PLAN-109](../plans/109-native-harness-agent-loop.md) | CLI 进程对同一个模型端口成功、取消、失败结算。步骤事件和第二请求可追踪 |
 | 会话日志与恢复 | 109 的已提交事件与请求投影合同 | 起草 [PLAN-110](../plans/110-native-harness-session-store.md) | 重启回放、崩溃恢复、互斥写者、工作区与格式拒绝，结果不重跑 |
 | APE 工具与完整闭环 | 109 的工具调用边界、110 的持久日志 | 起草 [PLAN-111](../plans/111-native-harness-ape-tools.md) | 两个可替换的真实 ABC 包，时序、权限、预算与重启证据，全链本地基准 |
