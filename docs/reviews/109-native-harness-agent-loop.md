@@ -9,7 +9,7 @@
 
 ## 结论
 
-**needs_fix**（reviewed_commit `24e85a5`）。四条 AC 的验收证据全部以本会话亲手执行成立（AC-01–04 详见表），20 个新增用例 4 轮全绿、逐例最慢 4.719 s，T-05 规定的三项复放（完整参数无 DONE 负控、经控制入口的真实取消、第二请求重建）全部独立复验通过，自设的 10 项区分性反例中 8 项符合契约。但存在 **1 个 S2 契约内缺陷（F-1：宿主 I/O 服务的 chunked 解码按单次 socket 读独立解析，任何跨读边界的 chunked 块自第二读起整段丢字节，30 057 字节合法流只送达 3 937 字节，终态误报 `stream_truncated`）**，规范明文声称支持 "identity 与 chunked"，已提交的 chunked 用例因分块与读边界恰好对齐而未暴露；另有 1 个 S3 规范精度缺口（F-2：`[DONE]` 之后的数据帧被静默忽略，而规范 `bad_stream_frame` 条件字面含 "finish 之后还有数据帧"）与 1 个 S4 用法边界（F-3：`--max-steps ""` 被当作未提供）。修复面小且局部（`io_service.rs` 的 body 缓冲跨读保持），不影响本会话已取得的其余证据；修复轮须回放 CE-F 与现有 chunked/identity 对照。
+**needs_fix**（reviewed_commit `24e85a5`；**当前结论见文末[修复轮 1 复审](#修复轮-1-复审repair-round-1)（reviewed_commit `c1212cb`）：仍 needs_fix——F-1 修复不完整，chunked 剩余字节数未跟踪**）。四条 AC 的验收证据全部以本会话亲手执行成立（AC-01–04 详见表），20 个新增用例 4 轮全绿、逐例最慢 4.719 s，T-05 规定的三项复放（完整参数无 DONE 负控、经控制入口的真实取消、第二请求重建）全部独立复验通过，自设的 10 项区分性反例中 8 项符合契约。但存在 **1 个 S2 契约内缺陷（F-1：宿主 I/O 服务的 chunked 解码按单次 socket 读独立解析，任何跨读边界的 chunked 块自第二读起整段丢字节，30 057 字节合法流只送达 3 937 字节，终态误报 `stream_truncated`）**，规范明文声称支持 "identity 与 chunked"，已提交的 chunked 用例因分块与读边界恰好对齐而未暴露；另有 1 个 S3 规范精度缺口（F-2：`[DONE]` 之后的数据帧被静默忽略，而规范 `bad_stream_frame` 条件字面含 "finish 之后还有数据帧"）与 1 个 S4 用法边界（F-3：`--max-steps ""` 被当作未提供）。修复面小且局部（`io_service.rs` 的 body 缓冲跨读保持），不影响本会话已取得的其余证据；修复轮须回放 CE-F 与现有 chunked/identity 对照。
 
 ## AC → 证据对照
 
@@ -78,3 +78,78 @@
 ## 复审身份与 limits
 
 独立终审 agent（ZCode CLI，GLM 承载的独立上下文；与实现会话无共享状态）。**未复核/复用项**：work 的 4 项判据灵敏度负控（改源不重准备、突变工具结果）按 §9 回执复用，本轮未重做；运行时特性微基准（char_at 8K/32K 计时、栈溢出阈值）复用 T-01 探针回执；控制台控制信号入口仅代码走查（Plan/spec 明文如此约定）；"cancel 落在 tool/call 提交与分派之间" 为构造性核验（见反例表末行）；`localhost` 字面量解析只取首个地址、无回退——未运行时验证（验收路径为 `127.0.0.1` 字面量）；停滞连接无界挂起为代码路径结论（未实际挂起复放）。除上述外，本文全部证据为本会话亲手执行。
+
+---
+
+# 修复轮 1 复审（repair round 1）
+
+- 范围：修复提交 `c1212cb`（"fix(harness): keep chunked state across socket reads and tolerate slow response heads"），针对第 1 轮 F-1…F-3 与备注①②④⑤；对既有 AC 做回归复验。`git log 24e85a5..c1212cb` 恰一个修复提交（work 提及的 `d597ce0` 仅差误提交的 .pyc、已 amend 不在历史），树除未跟踪 `tests/__pycache__/` 外干净，实现零改动。
+- **reviewed_commit `c1212cb53fa9965894ff8e433a23fd98d62ec019`**。复审人同第 1 轮（独立终审上下文），限制同前（不改实现、不触碰主检出、无 junction/symlink、不 push）。本轮新限制：对抗性输入由复审自写的 raw socket fixture 驱动（`plan-artifacts/plan-109/review/ce_109_r2.py`，逐字节时序可复现；首轮的 ce_109.py 复放沿用）。
+- 依赖身份（本会话实测）：工具链同第 1 轮；`musk-next.exe` sha256 **`eb72d9c75e840cb81ba56be0e3c841d7b600d8779345b365ae7254af31818443`**（1 515 008 字节）——与 work 回执逐字节相同；provenance 全部来源哈希与 `c1212cb` 提交源相符（无陈旧，prepare 未重跑、按规约复用绑定产物）。
+
+## 修复逐项核验（第 1 轮 → 本轮实测）
+
+| 项 | 声称 | 本会话实测 | 判定 |
+|---|---|---|---|
+| F-1 | ChunkDecoder 改为跨读状态机；size 行/块跨读重组；截断仍发布已到字节；坏 size 行/块 >4 MiB/size 行 >4096 以 `io` 结束 | **部分成立**。size 行跨读重组成立（R2-1 十六进制内拆分、R2-2 CR/LF 间拆分、R2-4 带扩展均 95 字节精确、exit 0）；30 KB 单块 CE-F 复放 **exit 0 完成、content 30000 字符**（首轮 exit 1）；R2-7 截断块 50/512 字节仍全数发布后 `stream_truncated`（不发明数据）；R2-10 坏 size 行 → `io`（CLI `stream_io_error`）✅。**但状态机不跟踪块内剩余字节数**：`size` 从不递减，`take = size.min(held.len())` 在块的**数据本体**跨读且尾部与后续分帧/后块粘在同一读取时，把分帧与下一块的字节吞进数据（**R1-F-A**，见下）。已提交的 `test_v02_large_blocks_cross_socket_reads` 只覆盖单块流——溢出字节落在 `[DONE]` 之后被 SSE 层忽略，故测试通过而缺陷仍在 | **部分成立，引入残留 S2** |
+| （work 自查新缺陷） | `read_head` 把 25 ms 读超时当 I/O 错误，慢对端在负载下误报 `stream_io_error` | R2-9：响应头拆两写、间隔 60 ms（>25 ms 超时）→ exit 0 完成；`WouldBlock/TimedOut → continue` 修复生效，且能解释 work 报告的负载下 503 例误报 `stream_io_error` | ✅ 修复成立 |
+| F-2 | 规范缩句为 "finish 与 `[DONE]` 之间还有数据帧（`[DONE]` 之后的字节不属于流，忽略）"，实现不变 | CE-B 复放：stop 流 + `[DONE]` + 一帧数据 → exit 0 completed，与缩句后规范逐字一致。**判定：可接受**——与 SSE 语义及实现的有意设计（"流止于 [DONE]"）一致，缩句后的规范句精确无歧义；非契约变更，无需 revision | ✅（接受规范对齐） |
+| F-3 | `--max-steps ""` → `bad_args field=--max-steps` | CE-H 复放 exit 2 `{"code":"bad_args","field":"--max-steps"}`；套件 `test_config_failures` 新增空串子例 ✓（`has_max_steps` 标志修复） | ✅ |
+| 备注①② | 删重复 `GENERATED_PATHS`、死代码 `stop_reverse` | diff 确认删除；`prepare.py`/`fixture.at` 编译与行为不变（两套件全绿） | ✅ |
+| 备注④⑤ | 已知限制补 ctl/cancel 残留与无读取期限 | 规范 diff 确认两条均已落账，与 CE-C 实测及代码一致 | ✅ |
+| 备注③ | argv 含字面 `run` 即启动 I/O 服务，维持原状 | 接受（无契约可见影响）；`stream_io_error` 仍未列入规范失败代码表（R1-F-C，见发现表） | ✅（接受） |
+
+## 本轮实测命令与计时（占用如实记录）
+
+- 占用：开工时他方 2–4 个 cargo/rustc/nextest 进程，55 s 有界轮询 + 10 s 粒度 until 循环等待至归零后开工；以下计时均为空窗。
+- `python tests/test_109_agent_loop.py`：**4 次全部 21/21 OK**（总 16.854s / 17.606s 及另两次；逐例最慢 `test_v03_output_limit_assistant_text` **3.497s / 4.263s**，`…text_under_the_limit` 2.715/2.780s，新例 `test_v02_large_blocks_cross_socket_reads` **0.935s**）——全部 ≤10s 门。
+- `python tests/test_108_native_harness.py`：**18/18 OK**（1.547s）。
+- 复审探针 `ce_109_r2.py`（14 例，单例 ≤0.5s）+ 首轮 `ce_109.py` 关键例复放 + R2-3 时序 66 次重复（见 R1-F-B）。
+
+**负载下 ≥10 s 的判定**：work 在他方 cargo 批次（约 50–57% CPU）下 `test_v03_output_limit_assistant_text` 10.7–12.2 s、空窗复跑 4.151/3.896 s；本会话空窗实测 3.497/4.263s。**判定：可接受的负载失真，非用例固有超限，不要求修改**——该用例的固有成本是 256 KiB 文本的逐事件解码（约 60 个 4.5 KB 帧），空窗下稳定在 3–4.3 s，与首轮一致；10 s 门按"逐例实际耗时"评估，负载导致的墙钟拉伸按第 1 轮先例如实记录并以空窗复测为准。维持 test-discipline 的既有结论：不隐藏负载样本、不以此为通过依据。
+
+## 复审自有反例（第 2 轮新增，期望 vs 实际）
+
+| ID | 输入/设置 | 期望 | 实际 |
+|---|---|---|---|
+| R2-1 | size 行十六进制内拆分（`5f` → `5` \| `f\r\n`），50 ms 写间隔 | 完整重组，95 字节精确发布，exit 0 | 一致 |
+| R2-2 | size 行 CR/LF 间拆分（`5f\r` \| `\n`） | 同上 | 一致 |
+| R2-3 | 单块 95 字节、数据差 1 字节跨界，尾与 `\r\n0\r\n\r\n` 同读 | 95 字节精确、正常完成 | **溢出**：多数运行发布 102 字节（7 个分帧字节被吞进数据，因落在 `[DONE]` 后而侥幸不可见）；偶发合并读取时 95 字节正确 |
+| R2-4 | size 行带扩展（`; ext=1; t`） | 扩展容忍、正常完成 | 一致 |
+| R2-5 | 两块连在同一读取到达 | 两块依次解码、正常完成 | 一致 |
+| R2-6 | 零块后随 trailer 字段 | 完成（trailer 静默丢弃） | 一致（建议规范脚注，S4） |
+| R2-7 | 声明 512、只送 50 字节后 EOF | 已到 50 字节仍发布，终态 `stream_truncated` | 一致（published=50，不发明数据） |
+| R2-8 | 零块后跟垃圾字节 | 完成并忽略垃圾 | 一致 |
+| R2-9 | 响应头拆两写、间隔 60 ms（>25 ms 读超时） | 完成而非 `stream_io_error` | 一致（read_head 修复成立） |
+| R2-10 | size 行非十六进制（`zz\r\n`） | 流以 `io` 结束 | 一致（CLI `stream_io_error`，退出 1） |
+| **R2-11** | 块 1（79 B）数据第 20 字节处跨读，尾部与块 2 的 size 行及数据同读（250 ms 强制分离） | 两块依次重组（共 174 字节），content="AABB"，exit 0 | **R1-F-A**：exit 1 `stream_io_error`，仅发布 20/174 字节，end=`io` |
+| **R2-12** | 块 1 差 1 字节，尾与块 2 同读（250 ms 分离） | 同上（79+95 字节，content="AABB"） | **R1-F-A**：exit 1 `stream_io_error`，仅发布 78 字节，end=`io` |
+| CE-F 复放 | 30 KB 单块 chunked（首轮 F-1 原样） | 正常完成 | 一致：exit 0，content 30000 字符，发布 30101 字节=全部 SSE 字节 |
+| CE-B 复放 | `[DONE]` 后一帧数据（identity） | 缩句后规范：忽略、完成 | 一致（exit 0） |
+| CE-H 复放 | `--max-steps ""` | `bad_args` | 一致（exit 2，field=--max-steps） |
+| 取消/关闭回收 | 套件 V-04 ×4（外部 `ctl/cancel`）+ 每个 http 用例的 `.close` 路径 | <2 s 释放、130、迟到帧零提交 | 一致（0.159s 级，断言齐全） |
+| R1-F-B | 单块差 1 字节时序的一次性运行：解码侧发布恰 95 字节（单 chunk、end=eof、内容完整含 `[DONE]`）而 CLI 终态 `stream_truncated` | 完整流应完成 | **未复现**：针对性 66 次重复（含 40+20 次狩猎）0 次；机制未定位，如实登记为待观察项 |
+
+## 本轮发现
+
+| ID | 严重度 | 违反的判据 | 复现输入 | 期望 / 实际 | 位置 |
+|---|---|---|---|---|---|
+| R1-F-A | **S2（blocking，F-1 残留）** | 修复自带的规范句（harness-run-loop.md 平台接缝节）："一次 socket 读取的字节……块或 size 行跨读须重组"——跨读重组须保持载荷字节精确；已发布流出现非载荷字节即为违反 | R2-11/R2-12（块数据跨读 + 尾部与后续分帧/后块同读，250 ms 写间隔强制读边界）；辅助证据 R2-3 的 102/95 溢出与解码器 Python 转写模拟 | 块数据跨读时按**剩余字节数**截取（R2-11 应发布 174 字节、content="AABB"、exit 0）/ 实测 `size` 从不递减，`take=size.min(held.len())` 以**原始块大小**截取，越界吞并 `\r\n`、下一 size 行乃至下一块数据，流损坏（`io`/`stream_io_error` 或静默数据污染——后者仅因越界字节恰在 `[DONE]` 后被忽略而未暴露于已提交测试） | `harness/host/io_service.rs` `ChunkDecoder::push`（`self.size = Some(size)` 后永不递减；`take == size` 才清状态）。最小修复：把 `size` 语义改为**剩余字节数**（`take` 后 `self.size = Some(size - take)`，归零转入 after_data），修复后回放 R2-11、R2-12、R2-3、CE-F、`test_v02_large_blocks…`、CRLF/chunked 用例与两套件 |
+| R1-F-B | S4（未复现观察，非确认缺陷） | —— | 单块差 1 字节时序（0.05/0 s 间隔）10 次中出现 1 次：解码侧恰发布完整 95 字节（单 chunk、end=`eof`）而 CLI 终态 `stream_truncated` | 完整流应完成 / 实测 1 次偏离；66 次针对性重复（含两次狩猎循环）未再现，机制未定位 | 观察/轮询交界（`io_service.rs` 与 `bridge.at` 的 chunk/end 发布-轮询次序）；登记为修复轮 2 的伴随观察：修复 R1-F-A 时以同一 harness 监视 `exit!=0 ∧ published==完整载荷` 组合，若再现即定位 |
+| R1-F-C | S4 | 规范失败代码表缺 `stream_io_error`（该码现可由畸形 chunked 分帧输入确定性到达，R2-10） | `zz\r\nhello\r\n0\r\n\r\n` | 规范表应含 `stream_io_error`（条件：传输读错误/坏分帧致流以 `io` 结束）/ 实测表无此码 | `docs/specs/modules/harness-run-loop.md` §失败代码；随 R1-F-A 修复轮一并落账 |
+| R1-F-D | S4 | 非缺陷记录 | —— | ① 零块后的 trailer 字段被静默丢弃（RFC 9112 允许，建议规范脚注）；② `leftover()` 的"截断残留发布"分支实际不可达（push 总是即时发布已到数据字节，循环出口时 `size.is_some() ⇒ held` 为空）——无害死代码，可删或留注释；③ 已提交 `test_v02_large_blocks_cross_socket_reads` 对剩余字节计数不敏感（溢出字节落在 `[DONE]` 后），修复轮应补一个"跨读块 + 后续块"形状的用例（R2-11 即模板） | `harness/host/io_service.rs`、规范、`tests/test_109_agent_loop.py` |
+
+## 回归复验（第 1 轮已过 AC）
+
+109 套件 21/21 ×4、108 套件 18/18 ×1：V-01/V-02（第二请求=已提交 request/prepared、与 §5 样例语义相等）、V-03 全部负控与界限、V-04 取消回收均与首轮结论一致，无回归。首轮反例中不受 F-1 影响的 CE-A/C/E/G/I/J 本轮套件或复放路径继续成立。
+
+## 结论（修复轮 1）
+
+**needs_fix**。第 1 轮 F-2（规范缩句，判定可接受）、F-3 与备注①②④⑤全部收口；work 自查的 read_head 超时缺陷修复成立（R2-9）；负载下 ≥10 s 判定为环境失真（空窗 3.5–4.3 s，不要求改）。但 F-1 的修复只覆盖了 size 行/块起点跨读，**未跟踪块内剩余字节数**（R1-F-A，S2）：块数据跨读且尾部与后续分帧同读时分帧与下一块字节被吞进数据，R2-11/R2-12 确定性复现（`stream_io_error`、发布 20/78 字节而非 174），已提交新用例因溢出字节落在 `[DONE]` 后而对该不变量不敏感。修复面小（`size` 改为剩余计数），其余本会话证据继续有效。另登记 R1-F-C（规范补 `stream_io_error`）与 R1-F-B（未复现的一次性截断观察）随修复轮处理。
+
+## 剩余收口门（merge 所有，更新）
+
+1. **修复轮 2（work）**：R1-F-A（剩余字节计数）+ R1-F-C（规范失败表补 `stream_io_error`，可并手 trailer 脚注）；修复须回放 R2-11/R2-12/R2-3/CE-F 与套件全量，并按 R1-F-B 的观察条件监视；首轮其余证据沿用。
+2. Plan §9 增补终审与修复轮 `stage: review` 回执（调度者在主检出办理）。
+3. rebase 后 `wt-guard.ps1` clean、`--ff-only` 快进合回、worktree 与分支清理、组目录删除。
+4. M1 路线归档路径落地、正式交付报告、scratch（`plan-artifacts/plan-109/review`）清理。
