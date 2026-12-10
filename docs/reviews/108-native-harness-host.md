@@ -3,13 +3,15 @@
 - Plan：[108-native-harness-host](../../plans/108-native-harness-host.md)，`plan_revision: 2`，`status: execution_done`（`updated_at 2026-12-10T22:40+08:00`）
 - review_scope：**final**（T-05，owner_stage=review）
 - 复审人：独立终审 agent（ZCode CLI 独立复审上下文，非实现会话；实现会话的内部检查不能替代本终审）。限制：不得修改实现文件、不得触碰主检出、不得制造 junction/symlink、不得 push；trap→退出 70 路径仅静态核实未实际触发；T-01 桥接探针（`你好`/21 → `{"text":"你好","value":42}`）按 Plan §9 回执作为复用证据，未在本会话重放（最终产物的 Unicode argv 已另行实测，见 CE-14）。
-- worktree：`D:/autostack/.wt/musk-108/auto-musk`，分支 `plan-108-dev`，基线 `ff1c8a4`，**reviewed_commit `a1e63a9`**（复审全程树干净，实现零改动；复审自查了 path/branch/HEAD/status）。
+- worktree：`D:/autostack/.wt/musk-108/auto-musk`，分支 `plan-108-dev`，基线 `ff1c8a4`。第 1 轮 reviewed_commit `a1e63a9`；第 2 轮（修复后）reviewed_commit `2b24dff`。每轮复审全程树干净，实现零改动（各轮自查了 path/branch/HEAD/status）。
 - 语义基线：Plan r2 §5–§8；交付规范 `docs/specs/modules/harness-host.md`（SD-01、SD-02）与 Design §3 构建入口段均随 `a1e63a9` 入库。
 - 依赖身份（本会话实测）：`auto 0.1.0+plan-890-verified-r7-t19-176-g5ad481d-dirty`，sha256 `ce22a3463e6c1548b47bcd7d37b8c03cfc232857c66f4e3c330478d1f35dcb37`（`D:/autostack/auto-man/target/debug/auto.exe`，`ace-candidate`）；`rustc 1.98.0 (88d9e12ae 2026-08-18)`。与 T-04 回执一致。
 
 ## 结论
 
-**needs_fix**。AC-01/03/04 以本会话实测证据成立；AC-02 的五固定拒绝码、整条覆盖、脱敏与零激活均实测成立，但存在 1 个 S2 在契约内缺陷（F-1：解析器接受 `007` 等前导零裸整数并原样输出，stdout 不再是有效 JSON，违反冻结规范的无条件承诺）与 3 个 S3 规范精度缺陷。全部可复现、修复面小；不涉及其它 AC 的证据继续有效。
+**第 1 轮（reviewed_commit `a1e63a9`）：needs_fix**。AC-01/03/04 以本会话实测证据成立；AC-02 的五固定拒绝码、整条覆盖、脱敏与零激活均实测成立，但存在 1 个 S2 在契约内缺陷（F-1：解析器接受 `007` 等前导零裸整数并原样输出，stdout 不再是有效 JSON，违反冻结规范的无条件承诺）与 3 个 S3 规范精度缺陷。全部可复现、修复面小；不涉及其它 AC 的证据继续有效。
+
+**当前结论见文末[终审第 2 轮](#终审第-2-轮--修复核验repair-round-1)（reviewed_commit `2b24dff`）：needs_fix**（R2-F-A）。
 
 ## AC → 证据对照
 
@@ -93,4 +95,56 @@
 
 ## 复核历史
 
-- 本文档为 PLAN-108 首次终审记录；此前无终审轮次。
+- 2026-12-10 第 1 轮终审（`0a3a2ad`，reviewed_commit `a1e63a9`）：needs_fix，发现 F-1（S2）与 F-2…F-6。
+- 2026-12-10 第 2 轮终审（见下节，reviewed_commit `2b24dff`）：needs_fix，遗留 R2-F-A（S2）与 R2-F-B…R2-F-D。
+
+---
+
+# 终审第 2 轮 · 修复核验（repair round 1）
+
+- 范围：修复提交 `2b24dff`（"tighten profile dialect, whole-value secret masking and option order"），针对第 1 轮 F-1…F-6；其余 AC 证据做回归复验。
+- worktree/分支不变；**reviewed_commit `2b24dff`**（`0a3a2ad` 复审提交之上仅一个修复提交，树干净，实现零改动）。
+- 复审人同第 1 轮（独立终审上下文），限制同前：不改实现、不触碰主检出、无 symlink、不 push；trap→70 仍仅静态核实（`--overlay` 指向目录实测为优雅的 `bad_schema/exit 2`，未触达 trap）。
+
+## 修复逐项核验（第 1 轮 → 本轮实测）
+
+| 项 | 声称 | 本会话实测 | 判定 |
+|---|---|---|---|
+| F-1 | 前导零/`-0` 记号 `bad_schema`，stdout 恒为合法 JSON | `007`→`bad_schema field=value`，`-00` 同；`0`/`2`/`-3` 等规范整数仍接受；已接受输入的 stdout 均通过 `json.loads`。**但裸 `-0` 仍按整数接受**（raw stdout `{"z":-0}`，合法 JSON）——新规范句"带前导零**或单独 `-0`** 的数字记号…均为 `bad_schema`"与实现不符（R2-F-B） | 部分成立 |
+| F-4 | 未知转义、字符串内裸控制字符、三级重复键均为 `bad_schema` | 未知转义 `\q`、`\d` 实测拒绝；套件新增 7 例（含未闭合字符串的裸换行、相邻重复键）全过；合法转义 `\"`、`\\` 实测接受且 JSON 正确回环（`{"q":"a\"b","s":"c\\d"}`）。**但嵌套对象隔开的重复键漏检**（R2-F-A，见下） | 部分成立 |
+| F-3 | 诊断 JSON 按 `id`/`field`/`missing`/`cycle` 整值掩蔽 | `MUSK_FIXTURE_KEY=ZZZ` + `token_env` 引用 + `requires:["ZZZ"]` → `"missing":"***"`；`MUSK_FIXTURE_KEY=B` + `MUSK_FIXTURE_FAIL=B` → `{"code":"service_start_failed","id":"***"}`。掩蔽集合取自三层全部 `*_env` 引用（先于 compose 收集） | ✅ |
+| F-5 | 整值相等掩蔽，短秘密不再破坏标识符 | 秘密 `A`：套件新例通过；复审复测 id/requires 完好；`note` 值等于秘密 → `"***"`（r2m） | ✅ |
+| F-2 | 规范改为"输出序=组合位置序，激活序=依赖序，二者不同" | 与第 1 轮 CE-09 实测（显示 [A,B,C,X,Y] / 激活 A,B,C,Y,X）一致；规范 §准入补句明示差异 | ✅ |
+| F-6 | 删 `restricted`；子命令后旗帜拒绝；计时证据恒写 | `inspect-config --home …` → `bad_args field=--home`；`run_next` 无 `restricted`；`TestCoexistence.tearDownClass` 委托使 v04 计时落盘（本轮三份 timings JSON 均含 v04）。**`--help` 在子命令后仍 exit 0**，与新规范句"子命令之后只接受 `start` 的 `--once`"字面不符（R2-F-C） | 基本成立 |
+
+新增合成的（非请求的）核验：settings 键含 `.`/`-`、裸词含 `-`（`abc-def`）均按字符串/键接受（符合"其余词按字符串输出"）；非 ASCII 键名 `标签` → `bad_schema`（边界，规范未承诺，实现以 ASCII 标识符为准）；Unicode 值、CRLF、注释、整条覆盖、五固定码、成功/失败时序（含 `fail:A` 边沿：事件恰 `['fail:A']`）全部复测通过——**未发现已接受输入被新规误拒**（`\/` 转义被拒是新方言明文规定的从严项，非回归）。
+
+## 本轮实测命令与计时
+
+- 占用检查：开工前识别到他人 cargo/rustc（含 1GB rustc），有界轮询等待至空窗；`prepare.py` 与三次套件均在 0–2 个残留进程的低载窗口执行。
+- `python harness/prepare.py`：**50.31s**，exit 0（全空闲；T-04 报 55.5s、第 1 轮 58.4s，一致）。产物 `musk-next.exe` sha256 `8a0f5c3f643537563c99fd4fe2ba17ba30a3311f1e4db41925547594ebf07941`（817664 字节），proof `engine=a2r, a2r_dispatches=1, legacy_dispatches=0`，42/44 探针冷链接 `value:42`/`value:44` 且哈希不同。
+- 套件 `python -I tests/test_108_native_harness.py -v`（17 例）三次全绿：unittest 总时 **1.301s / 1.210s / 1.130s**（墙钟 1.603/1.396/1.322s），与 work 声称的 1.158/1.218/1.151s 相符。逐例最大 **0.467s**（v04，run1），其余 0.007–0.233s；新 4 例 0.008–0.095s。全部远低于 10s 门。
+- 反例探针约 20 项（单次 <1s）；陈旧负控重跑：改副本源 → 17/17 具名失败（`stale preparation (src/profile/parse.at)`），损坏副本 exe → 17/17 失败。
+- v04 新元数据快照（目录项 + `st_size`+`st_mtime_ns`，不读内容）：单例 0.32–0.467s。**判定：对 AC-04 的"旧根不变"仍充分**——实测能捕获常规内容改写、新增/删除条目；仅对"同尺寸+同 mtime 恢复"的对抗性改写不敏感（scratch 目录演示，未触碰真实旧根），该威胁不在 musk-next 误写旧根的风险模型内；边界如实记录。work 称内容哈希在负载下 39s/21s，与本轮第 1 轮实测的 24.7/26.2s 负载失真同量级，改元数据摘要是对 10s 门的合理工程取舍。
+- 旧根隔离：全程前后聚合哈希一致（`4921b81e…7077`，2091 文件），覆盖 prepare、三次套件、全部反例。
+
+## 本轮发现
+
+| ID | 严重度 | 违反的判据 | 复现输入 | 期望 / 实际 | 位置 |
+|---|---|---|---|---|---|
+| R2-F-A | **S2** | 修复自带的冻结规范句：`bad_schema`："同一对象内的重复键（含顶层重复）" | ① `schema:…`、非空 `services:[{…}]`、再 `schema:"musk.profile/v1"`（顶层重复）；② `{ id:"X", provider:"p", settings:{a:"1"}, id:"Y" }`（服务字段重复） | 均应 `bad_schema` / 实测均 **exit 0 静默接受**（后者有效 id 变为 "Y"）。根因：`Scanner.reset_keys()` 在解析 `service`/`settings` 嵌套对象时**清空了外层已见键表**，嵌套对象之后出现的重复键不再命中；套件新例的重复键都相邻或在嵌套之前，故全绿未暴露 | `harness/src/profile/parse.at`（`reset_keys`/`unique_key` 调用点） |
+| R2-F-B | S3 | 规范："带前导零或单独 `-0` 的数字记号…均为 `bad_schema`" | `settings: { z: -0 }` | 应 `bad_schema` / 实测按规范整数接受，raw 输出 `{"z":-0}`（仍是合法 JSON，F-1 核心承诺未破）。收口二选一：代码补 `-0` 拒绝，或规范删去"`-0`" | `parse.at` `is_int_token`；规范 §profile 文档 |
+| R2-F-C | S4 | 规范："子命令之后只接受 `start` 的 `--once`，其余一律 `bad_args`" | `… inspect-config --help` | 字面上应 `bad_args` / 实测 exit 0 打印用法。`--help` 的位置无关处理是保留的可用性例外，规范句需补"（`--help` 除外）"或代码收紧 | `main.at` 参数循环；规范 §命令 |
+| R2-F-D | S4 | 规范脱敏句："环境变量当前值按整值相等比对，出现在设置值…中时替换为 `***`" | `MUSK_FIXTURE_KEY=2` + `retries: 2`（int/bool 走原样输出路径，不经 `masked`） | 严格读规范应掩蔽 / 实测 `"retries":2` 原样。极端巧合输入，无泄漏方向风险；可在规范补一句"整值掩蔽适用于字符串值" | `json.at` `effective_json`、规范 §有效配置 |
+
+## 回归复验（第 1 轮已过 AC）
+
+套件 17/17（原 13 例全保留且全过）；复审复放：基线 profile、CRLF、Unicode 值、五码、整条覆盖、`fail:A`/`fail:B` 边沿、成功时序逐行精确、无效图先拒、无残留进程/监听、旧根隔离——全部与第 1 轮结论一致。**AC-01/03/04 无回归；AC-02 除 R2-F-A/B 外无回归。**
+
+## 结论（第 2 轮）
+
+**needs_fix**。第 1 轮 F-1/F-3/F-5/F-6 与 F-2 的规范订正经实测收口；F-4 修复不完整：`reset_keys` 的键表清空使"嵌套对象隔开的重复键"漏检（R2-F-A，S2，违反修复自带的冻结规范句，两个确定性反例）。修复面小（键表按层级保存/恢复或改用每层独立键栈），并建议顺手收口 R2-F-B/C/D 三个规范精度项。其余证据继续有效。
+
+## 剩余收口门（不变）
+
+修复轮（R2-F-A + 建议同轮 R2-F-B/C）→ Plan §9 追加本轮回执 → merge 门（wt-guard、ff-only、M1 状态行、归档链接、报告、worktree/scratch 清理）。
