@@ -2,7 +2,7 @@
 plan_id: PLAN-108
 status: archived
 completion_kind: delivered
-cleanup_state: pending
+cleanup_state: cleaned
 feature_name: 原生 Harness 启动、profile 与服务生命周期
 author: [Codex]
 created_at: 2026-12-10
@@ -172,6 +172,8 @@ V-01 的双模块 `42` 对照在 r1 复核中实测通过，其他 r2 用例待�
 - merge 门：M1 路线状态行与归档链接、交付报告、wt-guard/ff-only、worktree 与 scratch 清理。
 
 - stage: merge，PLAN-108 r2，checkpoint: landed + archived。实现与文档经 rebase（无变化，`60d1deb` 仍为 reviewed_commit）后 `wt-guard` clean，`git merge --ff-only plan-108-dev` 快进落地于 `60935d5`（含交付提交 `a1e63a9`、修复 `2b24dff`/`880ddf1`/`60d1deb`、复审 `0a3a2ad`/`db6621f`/`f94f320`/`4103b0a`、报告与路线状态 `60935d5`）。落地前在 worktree 重跑套件 18/18 OK（负载机器，8.162s）。规范 `docs/specs/modules/harness-host.md` 与设计 §3 构建入口段随实现落地，报告见 [交付报告](../../reports/108-native-harness-host.md)。
+
+- stage: merge，PLAN-108 r2，checkpoint: cleaned（delivered）。`plan-108-dev` 已确认为主干祖先后删除；worktree `D:/autostack/.wt/musk-108/auto-musk` 移除前 `wt-guard` clean，组目录已空并删除；暂存区 `D:/autostack/plan-artifacts/plan-108/`（探针、冒烟、证据、复审探针，31MB）移除前 `wt-guard` clean，已整目录删除并在保留登记表登记为 `deleted-at-merge`，无未解决问题持有。main 上仅保留原有无关未跟踪项（`.agents/`、`1`、`tests/__pycache__/`），未触碰。
 
 ## 10. 待澄清事项
 
