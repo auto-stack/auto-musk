@@ -176,6 +176,7 @@ V-04 的活动流在收到首个实时增量后用 fixture 专用控制入口触
 - stage: work（修复轮 2），PLAN-109 r3，outcome: execution_done，next: review。提交 `f95eadd`：按剩余字节数截取；用例改为大块之后 10 ms 再发独立结束帧的敏感形状（两种编码）；规范补 `stream_io_error` 与 trailer 说明；文件发布失败时重试，不再静默丢分片（R1-F-B 的候选机制，未证实）。
 - stage: review（修复轮 2 复审，末轮），PLAN-109 r3，outcome: pass，next: merge。reviewed_commit `f95eadd`（复审提交 `aade53e`，仅文档）。R1-F-A 字节精确收口（R2-11/12/3、CE-F 及三个连续块各差 1 字节等新对抗例），旧产物红、新产物绿；`test_109` 21/21 OK ×4（最慢 4.230 s）、`test_108` 18/18 OK（1.439 s）。随 pass 记录的非阻塞限制：R1-F-B 的一次性截断未解释未复现；发布永久失败仍静默放弃；`.end` 原因相对进程结束有竞态（只影响原因文本）。
 - stage: merge，PLAN-109 r3，checkpoint: landed + canonical_verified。rebase 前后 `wt-guard` 均 clean；`git rebase main` 后 `git range-diff` 六个补丁逐条等价（`24e85a5→62e1bdb`、`9a904e8→75a03ab`、`c1212cb→57b3f57`、`ba03349→a28ac06`、`f95eadd→ca63aa5`、`aade53e→ce2f7cf`）；`git merge --ff-only plan-109-dev` 快进落地到 `ce2f7cf`（交付提交 `62e1bdb`、修复 `57b3f57`、`ca63aa5`）。落地后的 `harness/` 与 `f95eadd` 逐字节相同，落地树上复跑 `test_109` 21/21 OK（17.460 s）、`test_108` 18/18 OK（1.397 s）。规范 `harness-run-loop.md`、`harness-host.md`、设计 014 与路线行即冻结的文档增量，无额外改动。
+- stage: merge，PLAN-109 r3，checkpoint: cleaned（delivered）。`plan-109-dev` 已确认为主分支祖先后删除；worktree `D:/autostack/.wt/musk-109/auto-musk` 移除前 `wt-guard` clean，树内只剩测试运行留下的 Python 缓存；组目录已空并删除；暂存区 `D:/autostack/plan-artifacts/plan-109`（1 753 个文件，约 22 MiB，全部为本计划会话产生）在证据折叠进本文件、复审记录与交付报告后整目录删除，并登记到保留登记表。无持有项。
 
 ## 10. 待澄清事项
 
