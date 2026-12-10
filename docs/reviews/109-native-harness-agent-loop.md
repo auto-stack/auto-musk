@@ -1,6 +1,6 @@
 # PLAN-109 终审 · 流式模型与 Agent 循环
 
-- Plan：[109-native-harness-agent-loop](../plans/109-native-harness-agent-loop.md)，`plan_revision: 3`，`status: execution_done`（r3 已在主检出以 `87a8209` "docs(plan): record PLAN-109 work completion" 落账）
+- Plan：[109-native-harness-agent-loop](../plans/archived/109-native-harness-agent-loop.md)，`plan_revision: 3`，`status: execution_done`（r3 已在主检出以 `87a8209` "docs(plan): record PLAN-109 work completion" 落账）
 - review_scope：**final**（T-05，owner_stage=review）
 - 复审人：独立终审 agent（ZCode CLI 独立上下文，非实现会话；实现会话的内部检查不能替代本终审）。限制：只读实现与规范，不得修改实现/测试/规范/Plan；不触碰主检出；任何位置不得制造 junction/symlink（全程已核验 worktree 无 ReparsePoint）；不 push、不 merge、不 rebase。未复核项如实列于[文末](#limits)。临时复放件在 `D:/autostack/plan-artifacts/plan-109/review/`（scratch，可复现输入均已内联于本文）。
 - worktree：`D:/autostack/.wt/musk-109/auto-musk`，分支 `plan-109-dev`，基线 `ef47c0e`，**reviewed_commit `24e85a5bf6fb88e60640142d0a8a225837f3684c`**（`24e85a5` "feat(harness): add the agent turn loop and streaming model providers (PLAN-109)"）。`git log ef47c0e..HEAD` 恰一个实现提交；全程树仅含未跟踪的 `tests/__pycache__/`（历次运行 PY 缓存，非实现改动），实现零改动。
