@@ -293,6 +293,27 @@ class TestNativeHarness(HarnessCase):
                 self.assertEqual(proc.returncode, 2, proc.stderr)
                 self.assertEqual(self.diagnostic(proc)["code"], code)
 
+    def test_v02_same_key_name_at_different_nesting_levels_is_valid(self):
+        # Accepted controls for the per-object duplicate check: a key of the
+        # enclosing object that appears after a nested object holding a key
+        # of the same name must not be mistaken for a repeat.
+        cases = {
+            "top_schema_after_services": 'services: [ { id: "X", provider: "test.service", '
+                                         'settings: { schema: "x" } } ]\nschema: "musk.profile/v1"\n',
+            "requires_after_settings": profile('{ id: "X", provider: "test.service", '
+                                              'settings: { requires: "x" }, requires: ["A"] }'),
+            "id_after_settings": profile('{ provider: "test.service", settings: { id: "x" }, '
+                                         'id: "X" }'),
+            "second_service_repeats_keys": profile('{ id: "X", provider: "p", settings: { a: "1" } }, '
+                                                   '{ id: "Y", provider: "p", settings: { a: "2" } }'),
+        }
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                self.write_profile("case", text)
+                proc = self.inspect("case")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                json.loads(proc.stdout)
+
     def test_v02_short_secret_keeps_identifiers_intact(self):
         self.write_profile("dev", PROFILE_DEV)
         proc = self.inspect("dev", env_overrides={"MUSK_FIXTURE_KEY": "A"})
