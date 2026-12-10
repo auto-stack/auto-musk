@@ -2,6 +2,8 @@
 
 [English](README.md) | [简体中文](README.zh.md)
 
+Follow work on the native general-purpose harness in the [architecture design](docs/designs/014-native-harness.md) and [delivery roadmap](docs/roadmaps/native-harness.md).
+
 Auto Musk is an Auto-language coding agent built around a **Plan + Spec development workflow**. A Plan carries one change from analysis through implementation and verification; Specs preserve the project's accumulated knowledge for future work.
 
 The successor to auto-forge, Auto Musk combines interactive coding with staged agent orchestration. Roles, skills, and backing models are configurable through the AutoStack ecosystem. The Plan-based method has been used for more than 500 development plans in [auto-lang](../auto-lang); this is practical experience with a human-supervised workflow, rather than a claim of unattended completion.

@@ -2,6 +2,8 @@
 
 [English](README.md) | [简体中文](README.zh.md)
 
+新版原生通用 Harness 的研发入口见[架构设计](docs/designs/014-native-harness.md)和[交付路线](docs/roadmaps/native-harness.md)。
+
 Auto Musk 是一个使用 Auto 语言构建、以 **“计划 + 规范”双流程**驱动开发的 Coding Agent。Plan 承载一次变更的分析、实施和验证；Spec 沉淀项目知识，为后续开发提供依据。
 
 作为 auto-forge 的继任者，Auto Musk 将交互式编程与分阶段 Agent 编排结合起来，通过 AutoStack 的配置体系选择角色、技能和背后的模型。这套计划驱动方法已在 [auto-lang](../auto-lang) 中用于 500 多个开发计划，积累了有人参与管理的实际工程经验；这并不意味着这些计划已经可以无人值守地完成。

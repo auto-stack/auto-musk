@@ -2,6 +2,8 @@
 
 > 本 spec 基于 2026-08-14 全量代码扫描（后端 Rust + 双前端 + codegen），从代码提炼而非从文档推导。
 
+新版通用 Harness 的目标、上游基线和交付状态见[设计 014](../designs/014-native-harness.md)与[交付路线](../roadmaps/native-harness.md)。本页记录现有产品的基线。
+
 ## 定位
 
 auto-musk 是 Forge 继任者——Rust 后端的 AI 编码 agent。既是 CLI（`musk run/chat`）也是 HTTP 服务（`musk serve` :8080），经 auto-ai-daemon（aaid）代理调 LLM，工具在进程内本地执行。
