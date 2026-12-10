@@ -81,9 +81,6 @@ def check_sse_twins() -> None:
             raise PrepareError(f"{rel}: missing hex twin {twin.name}")
         if twin.read_text(encoding="utf-8").strip() != raw.read_bytes().hex():
             raise PrepareError(f"{rel}: hex twin does not match the SSE bytes; regenerate it")
-GENERATED_PATHS = ["main.rs", "generated.rs", "a2x_runtime.rs"]
-
-
 class PrepareError(RuntimeError):
     pass
 

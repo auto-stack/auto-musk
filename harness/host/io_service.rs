@@ -130,7 +130,12 @@ fn read_head(stream: &mut TcpStream, cancel: &Cancel) -> Result<(Vec<u8>, Respon
         if cancel.is_set() {
             return Err("cancelled".to_string());
         }
-        let n = stream.read(&mut buf).map_err(|_| "io".to_string())?;
+        // A read timeout is not an error: the peer may be slow to answer.
+        let n = match stream.read(&mut buf) {
+            Ok(n) => n,
+            Err(ref e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => continue,
+            Err(_) => return Err("io".to_string()),
+        };
         if n == 0 {
             return Err("io".to_string());
         }
@@ -168,36 +173,6 @@ fn read_request(http_dir: &Path, id: &str) -> Result<(String, Vec<u8>), String> 
 }
 
 /// Decode a chunked body in place; returns (decoded, complete).
-fn dechunk(body: &[u8]) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < body.len() {
-        let line_end = match body[at..].windows(2).position(|w| w == b"\r\n") {
-            Some(i) => at + i,
-            None => break,
-        };
-        let size_text = String::from_utf8_lossy(&body[at..line_end]);
-        let size_text = size_text.split(';').next().unwrap_or("").trim().to_string();
-        let size = match usize::from_str_radix(&size_text, 16) {
-            Ok(v) => v,
-            Err(_) => return (out, false),
-        };
-        at = line_end + 2;
-        if size == 0 {
-            return (out, true);
-        }
-        if at + size > body.len() {
-            if at < body.len() {
-                out.extend_from_slice(&body[at..]);
-            }
-            return (out, false);
-        }
-        out.extend_from_slice(&body[at..at + size]);
-        at += size + 2;
-    }
-    (out, false)
-}
-
 fn serve_stream(http_dir: PathBuf, id: String, cancel: Cancel, streams: Arc<Streams>) {
     let end = |reason: &str| {
         publish(&http_dir.join(format!("{id}.end")), reason.as_bytes());
@@ -250,6 +225,8 @@ fn serve_stream(http_dir: PathBuf, id: String, cancel: Cancel, streams: Arc<Stre
         let _ = stream.shutdown(Shutdown::Both);
         return end("status");
     }
+    // Body bytes outlive one socket read: a chunked block or its size line
+    // can be split across reads.
     let mut pending = raw.split_off(head.body_at);
     let mut decoder = ChunkDecoder::new(head.chunked);
     let mut chunk_index = 0u32;
@@ -257,16 +234,26 @@ fn serve_stream(http_dir: PathBuf, id: String, cancel: Cancel, streams: Arc<Stre
     let mut reason = String::from("eof");
     loop {
         if !pending.is_empty() {
-            let piece = std::mem::take(&mut pending);
-            let (decoded, _) = decoder.push(&piece);
-            // Small pieces keep the hex text short: the Auto reader indexes
-            // text by character, which is a sequential scan in the runtime.
-            for part in decoded.chunks(CHUNK_PIECE) {
-                publish(
-                    &http_dir.join(format!("{id}.{chunk_index}.chunk")),
-                    hex(part).as_bytes(),
-                );
-                chunk_index += 1;
+            pending = match decoder.push(pending) {
+                Ok(decoded) => {
+                    // Small pieces keep the hex text short: the Auto reader
+                    // indexes text by character, a sequential scan there.
+                    for part in decoded.chunks(CHUNK_PIECE) {
+                        publish(
+                            &http_dir.join(format!("{id}.{chunk_index}.chunk")),
+                            hex(part).as_bytes(),
+                        );
+                        chunk_index += 1;
+                    }
+                    Vec::new()
+                }
+                Err(()) => {
+                    reason = String::from("io");
+                    Vec::new()
+                }
+            };
+            if reason == "io" {
+                break;
             }
         }
         if decoder.finished {
@@ -281,7 +268,13 @@ fn serve_stream(http_dir: PathBuf, id: String, cancel: Cancel, streams: Arc<Stre
         }
         match stream.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => pending = buf[..n].to_vec(),
+            Ok(n) => {
+                if decoder.chunked {
+                    pending.extend_from_slice(&buf[..n]);
+                } else {
+                    pending = buf[..n].to_vec();
+                }
+            }
             Err(ref e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(_) => {
                 if cancel.is_set() {
@@ -293,28 +286,113 @@ fn serve_stream(http_dir: PathBuf, id: String, cancel: Cancel, streams: Arc<Stre
             }
         }
     }
+    if !decoder.finished {
+        // A truncated stream still hands the protocol layer every byte read.
+        let rest = decoder.leftover().to_vec();
+        for part in rest.chunks(CHUNK_PIECE) {
+            publish(
+                &http_dir.join(format!("{id}.{chunk_index}.chunk")),
+                hex(part).as_bytes(),
+            );
+            chunk_index += 1;
+        }
+    }
     let _ = stream.shutdown(Shutdown::Both);
     end(&reason);
 }
 
 /// Identity for a plain body; chunked transfer-coding is decoded per RFC 9112.
+/// The decoder keeps bytes that do not yet form complete blocks, so a block
+/// or its size line may be split across socket reads.
 struct ChunkDecoder {
     chunked: bool,
     finished: bool,
+    held: Vec<u8>,
+    size: Option<usize>,
+    after_data: bool,
 }
+
+/// Largest block the decoder holds while waiting for its tail.
+const MAX_HELD: usize = 4 * 1024 * 1024;
+/// Largest tolerated size line (with extensions).
+const MAX_SIZE_LINE: usize = 4096;
 
 impl ChunkDecoder {
     fn new(chunked: bool) -> Self {
-        Self { chunked, finished: false }
+        Self { chunked, finished: false, held: Vec::new(), size: None, after_data: false }
     }
 
-    fn push(&mut self, piece: &[u8]) -> (Vec<u8>, bool) {
+    /// Consumes `piece` together with earlier held bytes and returns the
+    /// decoded body bytes. `Err` means a malformed or oversized block.
+    fn push(&mut self, mut piece: Vec<u8>) -> Result<Vec<u8>, ()> {
         if !self.chunked {
-            return (piece.to_vec(), false);
+            return Ok(piece);
         }
-        let (out, complete) = dechunk(piece);
-        self.finished = complete;
-        (out, true)
+        self.held.append(&mut piece);
+        let mut out = Vec::new();
+        loop {
+            if self.after_data {
+                if self.held.len() < 2 {
+                    break;
+                }
+                if self.held[..2] != *b"\r\n" {
+                    return Err(());
+                }
+                self.held.drain(..2);
+                self.after_data = false;
+            }
+            let size = match self.size {
+                Some(size) => size,
+                None => {
+                    let line_end = match self.held.windows(2).position(|w| w == b"\r\n") {
+                        Some(i) => i,
+                        None => {
+                            if self.held.len() > MAX_SIZE_LINE {
+                                return Err(());
+                            }
+                            break;
+                        }
+                    };
+                    let line = String::from_utf8_lossy(&self.held[..line_end]).to_string();
+                    let digits = line.split(';').next().unwrap_or("").trim().to_string();
+                    let size = match usize::from_str_radix(&digits, 16) {
+                        Ok(v) => v,
+                        Err(_) => return Err(()),
+                    };
+                    self.held.drain(..line_end + 2);
+                    if size == 0 {
+                        self.finished = true;
+                        self.held.clear();
+                        break;
+                    }
+                    if size > MAX_HELD {
+                        return Err(());
+                    }
+                    self.size = Some(size);
+                    size
+                }
+            };
+            if self.held.is_empty() {
+                break;
+            }
+            let take = size.min(self.held.len());
+            out.extend_from_slice(&self.held[..take]);
+            self.held.drain(..take);
+            if take == size {
+                self.size = None;
+                self.after_data = true;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Body bytes of a block whose tail never arrived.
+    fn leftover(&self) -> &[u8] {
+        if self.size.is_some() {
+            &self.held
+        } else {
+            &[]
+        }
     }
 }
 

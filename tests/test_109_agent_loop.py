@@ -380,6 +380,20 @@ class Protocol(LoopCase):
         self.assertEqual(events[4]["data"]["tool_calls"][0]["function"]["arguments"], "{\"text\":\"你好\"}")
         self.assertEqual(self.server.state.requests[1]["body"]["messages"], EXPECTED_MESSAGES)
 
+    def test_v02_large_blocks_cross_socket_reads(self):
+        """AC-02: a block larger than one socket read arrives whole, chunked and identity."""
+        text = "x" * 30000
+        step1 = sse(frame(json.dumps({"content": text}), '"stop"'), b"[DONE]")
+        for chunked in (True, False):
+            with self.subTest(chunked=chunked):
+                self.start_server({"chunked": chunked, "stream": [(step1, 0)]})
+                self.write_profile("http", "http", {"url": self.server.url})
+                proc = self.run_next("http")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                events = self.committed(self.events(proc))
+                self.assertEqual(events[-1]["data"], {"outcome": "completed", "requests": 1, "dispatches": 0})
+                self.assertEqual(self.assistant(proc)["content"], text)
+
     def test_v02_multi_data_lines_are_joined(self):
         """AC-02: several data lines of one event form one JSON document."""
         text = FINAL_FRAME
@@ -658,7 +672,7 @@ class Negative(LoopCase):
         # Usage errors.
         for extra, field in ((["--max-steps", "0"], "--max-steps"), (["--max-steps", "x"], "--max-steps"),
                              (["--max-steps"], "--max-steps"), (["--bogus"], "--bogus"),
-                             (["--max-steps"], "--max-steps")):
+                             (["--max-steps"], "--max-steps"), (["--max-steps", ""], "--max-steps")):
             with self.subTest(extra=extra):
                 proc = self.run_next("http", "x", *extra)
                 self.assertEqual(proc.returncode, 2)

@@ -140,7 +140,7 @@ CR 与 LF 之间或参数分片边界被拆开发送时先重组。LF 与 CRLF �
 
 | 代码 | 条件 |
 |---|---|
-| `bad_stream_frame` | 非法 JSON、无效 UTF-8、空或多个 choice、choice `index` 非 0、分片缺 `index`/首片身份、与已归并身份冲突、`type` 非 `function`、finish 之后还有数据帧、`tool_calls` 与 `finish_reason` 不一致 |
+| `bad_stream_frame` | 非法 JSON、无效 UTF-8、空或多个 choice、choice `index` 非 0、分片缺 `index`/首片身份、与已归并身份冲突、`type` 非 `function`、finish 与 `[DONE]` 之间还有数据帧（`[DONE]` 之后的字节不属于流，忽略）、`tool_calls` 与 `finish_reason` 不一致 |
 | `duplicate_tool_call_id` | 不同 `index` 使用同一 ID |
 | `bad_tool_args` | 拼接后的参数不是合法 JSON 对象；或不符合工具 schema；此时 assistant 消息已提交，调用不分派 |
 | `unsupported_finish_reason` | 其他 `finish_reason` |
@@ -213,6 +213,9 @@ schema 为 `{"type":"object","properties":{"text":{"type":"string"}},"required":
 - 传输每个分片是一次文件发布，约 1 ms；128 字节的分片大小是发布次数与十六进制解码
   成本之间的折中。
 - 只有 loopback HTTP/1.1（identity 与 chunked），没有 TLS、代理、重试和真实供应商验收。
+- 对端连上后既不发字节也不断开时没有读取期限：驱动会一直等待，直到调用方取消。
+- 调用方接管运行目录时，目录里残留的 `ctl/cancel` 会让新进程立即取消；`http/` 在启动时清空，
+  `ctl/` 归调用方所有。
 - 模型凭据与真实模型质量留待 M2。
 
 ## 与 PLAN-108 的关系
