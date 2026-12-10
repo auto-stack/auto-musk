@@ -1,0 +1,156 @@
+// PLAN-108: `musk-next` — the native harness entry.
+//
+// argv -> explicit flags -> profile layers -> admission -> command.
+// `inspect-config` only renders (never activates); `start --once` drives the
+// shared lifecycle and returns its exit code. Business rules live here and
+// in `profile.*`; the Rust host shell only maps the returned code.
+
+use std.process.args
+use std.env.get
+use std.file.exists
+use std.file.read_text
+use std.path.join
+use profile.parse: parse, empty_layer, Layer
+use profile.effective: compose
+use profile.validate: validate
+use profile.json: effective_json, error_json, secret_values, redact
+use profile.builtin: builtin_text
+use host.fixture: start_once
+
+fn usage() Str {
+    return `musk-next — native Auto Musk harness
+
+Usage:
+  musk-next --help
+  musk-next --home <dir> --profile <name> [--overlay <file>] inspect-config
+  musk-next --home <dir> --profile <name> [--overlay <file>] start --once
+`
+}
+
+fn fail(code Str, arg Str) int {
+    eprint(error_json(code.clone(), "", arg.clone(), "", List<Str>.new()))
+    return 2
+}
+
+fn load_layer(path Str) Layer {
+    return parse(read_text(path.clone()))
+}
+
+fn main() int {
+    let a = args()
+    var home = ""
+    var profile = ""
+    var overlay = ""
+    var sub = ""
+    var once = false
+    var bad_arg = ""
+    var i = 1
+    while i < a.len() {
+        let arg = a.get(i).clone()
+        if (arg == "--help" || arg == "-h") {
+            print(usage())
+            return 0
+        }
+        if (arg == "--home") {
+            i = i + 1
+            if (i >= a.len()) {
+                return fail("bad_args", "--home")
+            }
+            home = a.get(i).clone()
+            i = i + 1
+            continue
+        }
+        if (arg == "--profile") {
+            i = i + 1
+            if (i >= a.len()) {
+                return fail("bad_args", "--profile")
+            }
+            profile = a.get(i).clone()
+            i = i + 1
+            continue
+        }
+        if (arg == "--overlay") {
+            i = i + 1
+            if (i >= a.len()) {
+                return fail("bad_args", "--overlay")
+            }
+            overlay = a.get(i).clone()
+            i = i + 1
+            continue
+        }
+        if (arg == "--once") {
+            once = true
+            i = i + 1
+            continue
+        }
+        if (arg == "inspect-config") {
+            sub = "inspect-config"
+            i = i + 1
+            continue
+        }
+        if (arg == "start") {
+            sub = "start"
+            i = i + 1
+            continue
+        }
+        bad_arg = arg.move
+        break
+    }
+    if (bad_arg != "") {
+        return fail("bad_args", bad_arg.move)
+    }
+
+    if (sub == "") {
+        return fail("bad_args", "command")
+    }
+    if (home == "") {
+        let local = get("LOCALAPPDATA")
+        if (local.len() > 0) {
+            home = join(local.clone(), "AutoMuskNext")
+        }
+    }
+    if (home == "") {
+        return fail("bad_args", "--home")
+    }
+    if (profile == "") {
+        return fail("bad_args", "--profile")
+    }
+    if (sub == "start" && !once) {
+        return fail("bad_args", "--once")
+    }
+
+    let builtin_layer = parse(builtin_text())
+    let profile_path = join(home.clone(), join("profiles", profile.clone() + ".at"))
+    if (!exists(profile_path.clone())) {
+        eprint(error_json("profile_not_found", profile.clone(), "", "", List<Str>.new()))
+        return 2
+    }
+    let profile_layer = load_layer(profile_path)
+    var overlay_layer = empty_layer()
+    if (overlay.len() > 0) {
+        if (!exists(overlay.clone())) {
+            eprint(error_json("overlay_not_found", "", "", "", List<Str>.new()))
+            return 2
+        }
+        overlay_layer = load_layer(overlay)
+    }
+
+    let composed = compose(builtin_layer, profile_layer, overlay_layer)
+    if (composed.code != "") {
+        eprint(error_json(composed.code.clone(), composed.id.clone(), composed.field.clone(), "", List<Str>.new()))
+        return 2
+    }
+    let admitted = validate(composed.services)
+    if (admitted.code != "") {
+        eprint(error_json(admitted.code.clone(), admitted.id.clone(), "", admitted.missing.clone(), admitted.cycle))
+        return 2
+    }
+
+    if (sub == "inspect-config") {
+        let document = effective_json(composed.services, composed.sources)
+        let secrets = secret_values(composed.services)
+        print(redact(document, secrets))
+        return 0
+    }
+    return start_once(composed.services, admitted.order)
+}

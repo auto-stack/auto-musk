@@ -1,0 +1,176 @@
+// PLAN-108: dependency admission and deterministic activation order.
+//
+// Missing targets are refused before activation (`missing_dependency`), and
+// cycles are refused with their actual member chain (`dependency_cycle`).
+// Otherwise a Kahn topological sort yields the start order; ties break by
+// the composed list position, so the same config always produces the same
+// order (and the reverse order is the only valid shutdown order).
+
+use profile.model: Service
+
+pub type Validation {
+    code Str
+    id Str
+    missing Str
+    cycle List<Str>
+    order List<Str>
+}
+
+fn index_of(services List<Service>, id Str) int {
+    var i = 0
+    while i < services.len() {
+        if (services.get(i).id == id) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+pub fn validate(services List<Service>) Validation {
+    var empty = List<Str>.new()
+    var i = 0
+    while i < services.len() {
+        let svc = services.get(i).clone()
+        var r = 0
+        while r < svc.requires.len() {
+            let req = svc.requires.get(r).clone()
+            if (index_of(services, req.clone()) < 0) {
+                return Validation {
+                    code: "missing_dependency"
+                    id: svc.id.clone()
+                    missing: req
+                    cycle: empty
+                    order: empty
+                }
+            }
+            r = r + 1
+        }
+        i = i + 1
+    }
+
+    var indeg = List<int>.new()
+    var done = List<bool>.new()
+    i = 0
+    while i < services.len() {
+        indeg.push(services.get(i).requires.len())
+        done.push(false)
+        i = i + 1
+    }
+
+    var order = List<Str>.new()
+    var added = 0
+    while true {
+        var pick = -1
+        var k = 0
+        while k < services.len() {
+            if (!done.get(k) && indeg.get(k) == 0) {
+                pick = k
+                break
+            }
+            k = k + 1
+        }
+        if (pick < 0) {
+            break
+        }
+        done.set(pick, true)
+        var picked_id = services.get(pick).id.clone()
+        order.push(picked_id.move)
+        added = added + 1
+        var d = 0
+        while d < services.len() {
+            if (!done.get(d)) {
+                var rr = 0
+                while rr < services.get(d).requires.len() {
+                    if (services.get(d).requires.get(rr) == services.get(pick).id) {
+                        indeg.set(d, indeg.get(d) - 1)
+                    }
+                    rr = rr + 1
+                }
+            }
+            d = d + 1
+        }
+    }
+
+    if (added < services.len()) {
+        let cyc = find_cycle(services, done)
+        var first = ""
+        if (cyc.len() > 0) {
+            first = cyc.get(0).clone()
+        }
+        return Validation {
+            code: "dependency_cycle"
+            id: first
+            missing: ""
+            cycle: cyc
+            order: empty
+        }
+    }
+    return Validation {
+        code: ""
+        id: ""
+        missing: ""
+        cycle: empty
+        order: order
+    }
+}
+
+// Follow the first not-yet-ordered requirement from a remaining node until a
+// node repeats; that repeated suffix is the cycle actually present.
+fn find_cycle(services List<Service>, done List<bool>) List<Str> {
+    var path = List<Str>.new()
+    var start = -1
+    var i = 0
+    while i < services.len() {
+        if (!done.get(i)) {
+            start = i
+            break
+        }
+        i = i + 1
+    }
+    if (start < 0) {
+        return path
+    }
+    var cur = start
+    var guard = 0
+    while guard <= services.len() {
+        var cid = services.get(cur).id.clone()
+        var found = -1
+        var p = 0
+        while p < path.len() {
+            if (path.get(p) == cid) {
+                found = p
+                break
+            }
+            p = p + 1
+        }
+        if (found >= 0) {
+            var out = List<Str>.new()
+            var q = found
+            while q < path.len() {
+                out.push(path.get(q).clone())
+                q = q + 1
+            }
+            out.push(cid.move)
+            return out
+        }
+        path.push(services.get(cur).id.clone())
+        var next = -1
+        var rr = 0
+        while rr < services.get(cur).requires.len() {
+            let req = services.get(cur).requires.get(rr).clone()
+            let ri = index_of(services, req.clone())
+            if (ri >= 0 && !done.get(ri)) {
+                next = ri
+                break
+            }
+            rr = rr + 1
+        }
+        if (next < 0) {
+            return path
+        }
+        cur = next
+        guard = guard + 1
+    }
+    return path
+}

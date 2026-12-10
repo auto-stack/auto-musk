@@ -1,0 +1,99 @@
+// PLAN-108: the named fixture service provider and the shared host
+// lifecycle.
+//
+// `test.service` is the one provider this slice registers. Preparing it
+// acquires exactly one instance resource; a prepared instance is handed to
+// the host and released by its matching stop. A failing prepare releases
+// its own partial resource and the host rolls back already-started services
+// in reverse order. The resource counter is checked before exit instead of
+// relying on process teardown, so a leak is observable (distinct exit 3).
+//
+// Events are appended one per line to `MUSK_FIXTURE_LOG` when set:
+// `start:<id>`, `fail:<id>`, `stop:<id>`, `host.ready`, `host.closed`.
+
+use std.env.get
+use std.file.append_text
+use profile.model: Service, Setting
+use profile.text.has_token
+use profile.json.error_json
+
+fn emit(log_path Str, line Str) void {
+    if (log_path.len() > 0) {
+        let _written = append_text(log_path.clone(), line.clone() + "\n")
+    }
+}
+
+fn find_service(services List<Service>, id Str) Service {
+    var i = 0
+    while i < services.len() {
+        if (services.get(i).id == id) {
+            return services.get(i).clone()
+        }
+        i = i + 1
+    }
+    return Service {
+        id: id.clone()
+        provider: ""
+        requires: List<Str>.new()
+        settings: List<Setting>.new()
+    }
+}
+
+fn stop_reverse(log_path Str, resources List<int>, started List<Str>) void {
+    var r = started.len() - 1
+    while r >= 0 {
+        let id = started.get(r).clone()
+        resources.set(0, resources.get(0) - 1)
+        emit(log_path.clone(), "stop:" + id)
+        r = r - 1
+    }
+}
+
+pub fn start_once(services List<Service>, order List<Str>) int {
+    let log_path = get("MUSK_FIXTURE_LOG")
+    let fail_spec = get("MUSK_FIXTURE_FAIL")
+    var resources = List<int>.new()
+    resources.push(0)
+    var started = List<Str>.new()
+    var failed = ""
+    var i = 0
+    while i < order.len() {
+        let id = order.get(i).clone()
+        let svc = find_service(services, id)
+        // Preparing an instance acquires its resource first.
+        resources.set(0, resources.get(0) + 1)
+        var bad = has_token(fail_spec.clone(), id.clone())
+        if (svc.provider != "test.service") {
+            bad = true
+        }
+        if (bad) {
+            // The failing instance releases only what it acquired itself.
+            resources.set(0, resources.get(0) - 1)
+            emit(log_path.clone(), "fail:" + id)
+            failed = id
+            break
+        }
+        emit(log_path.clone(), "start:" + id)
+        started.push(id.move)
+        i = i + 1
+    }
+
+    if (failed != "") {
+        stop_reverse(log_path.clone(), resources, started)
+        if (resources.get(0) != 0) {
+            eprint(error_json("fixture_resource_leak", failed.clone(), "", "", List<Str>.new()))
+            return 3
+        }
+        eprint(error_json("service_start_failed", failed.clone(), "", "", List<Str>.new()))
+        return 1
+    }
+
+    emit(log_path.clone(), "host.ready")
+    stop_reverse(log_path, resources, started)
+    emit(log_path.clone(), "host.closed")
+    if (resources.get(0) != 0) {
+        eprint(error_json("fixture_resource_leak", "", "", "", List<Str>.new()))
+        return 3
+    }
+    return 0
+}

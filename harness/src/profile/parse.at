@@ -1,0 +1,583 @@
+// PLAN-108: the profile document scanner and parser.
+//
+// Accepted dialect (an intentional subset of Atom static data — the same
+// shape the plan freezes in §5):
+//
+//   schema: "musk.profile/v1"
+//   services: [ { id: "A", provider: "test.service", requires: ["B"],
+//                 settings: { label: "x", retries: 2, live: true } } ]
+//
+// Rules: `//` and `#` line comments, optional commas between members,
+// optional trailing commas. Unknown document/service fields are refused by
+// name (`unknown_field`); structural failures are `bad_schema`. Every entry
+// must carry `id` and `provider`.
+
+use std.bytes.utf8_len
+use std.bytes.byte_of
+use std.bytes.decode_utf8
+use profile.model: Service, Setting
+use profile.text.cp_at
+use profile.text.slice_chars
+
+pub type Layer {
+    code Str
+    field Str
+    schema Str
+    services List<Service>
+}
+
+type Scanner {
+    s Str
+    pos int
+    code Str
+    field Str
+
+    mut fn fail(code Str, field Str) void {
+        if (self.code == "") {
+            self.code = code.clone()
+            self.field = field.clone()
+        }
+    }
+
+    fn failed() bool {
+        return self.code != ""
+    }
+
+    fn at_end() bool {
+        return self.pos >= self.s.len()
+    }
+
+    fn cp() int {
+        return cp_at(self.s, self.pos)
+    }
+
+    mut fn at(code int) bool {
+        if (self.at_end()) {
+            return false
+        }
+        return self.cp() == code
+    }
+
+    mut fn take(code int) bool {
+        if (self.at_end()) {
+            return false
+        }
+        if (self.cp() != code) {
+            return false
+        }
+        self.pos = self.pos + 1
+        return true
+    }
+
+    mut fn skip_ws() void {
+        while true {
+            if (self.at_end()) {
+                break
+            }
+            let c = self.cp()
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                self.pos = self.pos + 1
+                continue
+            }
+            if (c == 47) {
+                if (self.pos + 1 < self.s.len() && cp_at(self.s, self.pos + 1) == 47) {
+                    while true {
+                        if (self.at_end()) {
+                            break
+                        }
+                        let c2 = self.cp()
+                        self.pos = self.pos + 1
+                        if (c2 == 10) {
+                            break
+                        }
+                    }
+                    continue
+                }
+            }
+            if (c == 35) {
+                while true {
+                    if (self.at_end()) {
+                        break
+                    }
+                    let c3 = self.cp()
+                    self.pos = self.pos + 1
+                    if (c3 == 10) {
+                        break
+                    }
+                }
+                continue
+            }
+            break
+        }
+    }
+
+    mut fn ident() Str {
+        let start = self.pos
+        if (self.at_end()) {
+            return ""
+        }
+        if (!is_ident_start(self.cp())) {
+            return ""
+        }
+        self.pos = self.pos + 1
+        while true {
+            if (self.at_end()) {
+                break
+            }
+            if (!is_ident_char(self.cp())) {
+                break
+            }
+            self.pos = self.pos + 1
+        }
+        return slice_chars(self.s, start, self.pos)
+    }
+
+    mut fn string() Str {
+        if (!self.take(34)) {
+            self.fail("bad_schema", "string")
+            return ""
+        }
+        var bytes = List<int>.new()
+        var out = ""
+        while true {
+            if (self.at_end()) {
+                self.fail("bad_schema", "string")
+                break
+            }
+            let c = self.cp()
+            if (c == 34) {
+                self.pos = self.pos + 1
+                let dec = decode_bytes(bytes)
+                var text = ""
+                is dec {
+                    Some(v) -> { text = v }
+                    None -> { self.fail("bad_schema", "string") }
+                }
+                out = text
+                break
+            }
+            if (c == 92) {
+                self.pos = self.pos + 1
+                if (self.at_end()) {
+                    self.fail("bad_schema", "string")
+                    break
+                }
+                let e = self.cp()
+                self.pos = self.pos + 1
+                var mapped = e
+                if (e == 110) { mapped = 10 }
+                if (e == 116) { mapped = 9 }
+                if (e == 114) { mapped = 13 }
+                push_char(bytes, mapped)
+                continue
+            }
+            push_char(bytes, c)
+            self.pos = self.pos + 1
+        }
+        return out
+    }
+
+    mut fn bare() Str {
+        let start = self.pos
+        while true {
+            if (self.at_end()) {
+                break
+            }
+            let c = self.cp()
+            if (c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 10 || c == 13) {
+                break
+            }
+            self.pos = self.pos + 1
+        }
+        if (self.pos == start) {
+            self.fail("bad_schema", "value")
+            return ""
+        }
+        return slice_chars(self.s, start, self.pos)
+    }
+
+    mut fn scalar() Setting {
+        if (self.at(34)) {
+            let v = self.string()
+            return Setting { key: "", value: v, kind: "str" }
+        }
+        let tok = self.bare()
+        if (self.failed()) {
+            return Setting { key: "", value: "", kind: "str" }
+        }
+        if (tok == "true" || tok == "false") {
+            return Setting { key: "", value: tok, kind: "bool" }
+        }
+        if (is_int_token(tok)) {
+            return Setting { key: "", value: tok, kind: "int" }
+        }
+        return Setting { key: "", value: tok, kind: "str" }
+    }
+
+    mut fn string_list() List<Str> {
+        var out = List<Str>.new()
+        if (!self.take(91)) {
+            self.fail("bad_schema", "requires")
+            return out
+        }
+        self.skip_ws()
+        if (self.take(93)) {
+            return out
+        }
+        while true {
+            self.skip_ws()
+            if (!self.at(34)) {
+                self.fail("bad_schema", "requires")
+                break
+            }
+            let v = self.string()
+            if (self.failed()) {
+                break
+            }
+            out.push(v.move)
+            self.skip_ws()
+            var stop = false
+            if (self.take(44)) {
+                self.skip_ws()
+                if (self.at(93)) {
+                    stop = true
+                }
+            } else {
+                stop = true
+            }
+            if (stop) {
+                break
+            }
+        }
+        if (self.failed()) {
+            return out
+        }
+        self.skip_ws()
+        if (!self.take(93)) {
+            self.fail("bad_schema", "requires")
+        }
+        return out
+    }
+
+    mut fn setting_list() List<Setting> {
+        var out = List<Setting>.new()
+        if (!self.take(123)) {
+            self.fail("bad_schema", "settings")
+            return out
+        }
+        self.skip_ws()
+        if (self.take(125)) {
+            return out
+        }
+        while true {
+            self.skip_ws()
+            let key = self.ident()
+            if (self.failed()) {
+                break
+            }
+            if (key == "") {
+                self.fail("bad_schema", "settings")
+                break
+            }
+            self.skip_ws()
+            if (!self.take(58)) {
+                self.fail("bad_schema", key)
+                break
+            }
+            self.skip_ws()
+            let val = self.scalar()
+            if (self.failed()) {
+                break
+            }
+            out.push(Setting { key: key, value: val.value.clone(), kind: val.kind.clone() })
+            self.skip_ws()
+            var stop = false
+            if (self.take(44)) {
+                self.skip_ws()
+                if (self.at(125)) {
+                    stop = true
+                }
+            } else {
+                stop = true
+            }
+            if (stop) {
+                break
+            }
+        }
+        if (self.failed()) {
+            return out
+        }
+        self.skip_ws()
+        if (!self.take(125)) {
+            self.fail("bad_schema", "settings")
+        }
+        return out
+    }
+
+    mut fn service() Service {
+        var out = Service {
+            id: ""
+            provider: ""
+            requires: List<Str>.new()
+            settings: List<Setting>.new()
+        }
+        if (!self.take(123)) {
+            self.fail("bad_schema", "service")
+            return out
+        }
+        self.skip_ws()
+        if (self.take(125)) {
+            self.fail("unknown_field", "id")
+            return out
+        }
+        while true {
+            self.skip_ws()
+            let key = self.ident()
+            if (self.failed()) {
+                break
+            }
+            if (key == "") {
+                self.fail("bad_schema", "service")
+                break
+            }
+            self.skip_ws()
+            if (!self.take(58)) {
+                self.fail("bad_schema", key)
+                break
+            }
+            self.skip_ws()
+            if (key == "id") {
+                out.id = self.string()
+            }
+            if (key == "provider") {
+                out.provider = self.string()
+            }
+            if (key == "requires") {
+                out.requires = self.string_list()
+            }
+            if (key == "settings") {
+                out.settings = self.setting_list()
+            }
+            if (key != "id" && key != "provider" && key != "requires" && key != "settings") {
+                self.fail("unknown_field", key)
+                break
+            }
+            if (self.failed()) {
+                break
+            }
+            self.skip_ws()
+            var stop = false
+            if (self.take(44)) {
+                self.skip_ws()
+                if (self.at(125)) {
+                    stop = true
+                }
+            } else {
+                stop = true
+            }
+            if (stop) {
+                break
+            }
+        }
+        if (self.failed()) {
+            return out
+        }
+        self.skip_ws()
+        if (!self.take(125)) {
+            self.fail("bad_schema", "service")
+            return out
+        }
+        if (out.id == "") {
+            self.fail("unknown_field", "id")
+        }
+        if (out.provider == "") {
+            self.fail("unknown_field", "provider")
+        }
+        return out
+    }
+
+    mut fn service_list() List<Service> {
+        var out = List<Service>.new()
+        if (!self.take(91)) {
+            self.fail("bad_schema", "services")
+            return out
+        }
+        self.skip_ws()
+        if (self.take(93)) {
+            return out
+        }
+        while true {
+            self.skip_ws()
+            let svc = self.service()
+            if (self.failed()) {
+                break
+            }
+            out.push(svc.move)
+            self.skip_ws()
+            var stop = false
+            if (self.take(44)) {
+                self.skip_ws()
+                if (self.at(93)) {
+                    stop = true
+                }
+            } else {
+                stop = true
+            }
+            if (stop) {
+                break
+            }
+        }
+        if (self.failed()) {
+            return out
+        }
+        self.skip_ws()
+        if (!self.take(93)) {
+            self.fail("bad_schema", "services")
+        }
+        return out
+    }
+}
+
+fn is_ident_start(c int) bool {
+    if (c >= 65 && c <= 90) {
+        return true
+    }
+    if (c >= 97 && c <= 122) {
+        return true
+    }
+    return c == 95
+}
+
+fn is_ident_char(c int) bool {
+    if (is_ident_start(c)) {
+        return true
+    }
+    if (c >= 48 && c <= 57) {
+        return true
+    }
+    return c == 46 || c == 45
+}
+
+fn is_int_token(tok Str) bool {
+    if (tok.len() == 0) {
+        return false
+    }
+    var start = 0
+    if (cp_at(tok, 0) == 45) {
+        if (tok.len() == 1) {
+            return false
+        }
+        start = 1
+    }
+    var i = start
+    while i < tok.len() {
+        let c = cp_at(tok, i)
+        if (c < 48 || c > 57) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn decode_bytes(bytes List<int>) ?Str {
+    return decode_utf8(bytes)
+}
+
+fn push_char(out List<int>, cp int) void {
+    let n = utf8_len(cp)
+    var k = 0
+    while k < n {
+        out.push(byte_of(cp, k))
+        k = k + 1
+    }
+}
+
+pub fn parse(text Str) Layer {
+    var sc = Scanner { s: text, pos: 0, code: "", field: "" }
+    var schema = ""
+    var services = List<Service>.new()
+    var seen_schema = false
+    var seen_services = false
+    while true {
+        sc.skip_ws()
+        if (sc.at_end()) {
+            break
+        }
+        let key = sc.ident()
+        if (sc.failed()) {
+            break
+        }
+        if (key == "") {
+            sc.fail("bad_schema", "document")
+            break
+        }
+        sc.skip_ws()
+        if (!sc.take(58)) {
+            sc.fail("bad_schema", key)
+            break
+        }
+        sc.skip_ws()
+        if (key == "schema") {
+            schema = sc.string()
+            seen_schema = true
+        }
+        if (key == "services") {
+            services = sc.service_list()
+            seen_services = true
+        }
+        if (key != "schema" && key != "services") {
+            sc.fail("unknown_field", key)
+            break
+        }
+        if (sc.failed()) {
+            break
+        }
+        sc.skip_ws()
+        if (sc.take(44)) {
+            sc.skip_ws()
+        }
+    }
+    if (!sc.failed()) {
+        if (!seen_schema || !seen_services) {
+            sc.fail("bad_schema", "document")
+        }
+    }
+    if (!sc.failed()) {
+        if (schema != "musk.profile/v1") {
+            sc.fail("bad_schema", "schema")
+        }
+    }
+    return Layer {
+        code: sc.code.clone()
+        field: sc.field.clone()
+        schema: schema
+        services: services
+    }
+}
+
+pub fn empty_layer() Layer {
+    return Layer {
+        code: ""
+        field: ""
+        schema: "musk.profile/v1"
+        services: List<Service>.new()
+    }
+}
+
+// Per-layer duplicate detection: the same id may be replaced by a later
+// layer, but listing it twice inside one layer is refused.
+pub fn find_duplicate(services List<Service>) Str {
+    var i = 0
+    while i < services.len() {
+        var j = i + 1
+        while j < services.len() {
+            if (services.get(i).id == services.get(j).id) {
+                return services.get(i).id.clone()
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return ""
+}

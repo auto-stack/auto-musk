@@ -63,6 +63,8 @@ CLI / AutoUI 桌面 / 后续嵌入端
 
 计划路径以 Auto `.at` 为源，优先验证 Auto → Rust 生成与原生链接。Rust 只承载需要的 I/O、平台锁、HTTP、消息编解码与 APE 桥接。编译器具体入口、现行 stdlib 能力和支持目标由 PLAN-108 的实际独立产物定型。代码生成物可重新产生，真实的 Agent 状态机和配置选择在 Auto 源中定义。
 
+PLAN-108 定型的实际入口：`python harness/prepare.py` 运行 `auto rust src/main.at`（`AUTO_ACE_RUST=ace`，多模块 A2R 包车道，入口所在目录为工程根，模块 id 取自相对路径），生成 `rust/src/{main.rs,generated.rs,a2x_runtime.rs}`；随后 `rustc --edition 2021 host/main.rs` 直接链接成独立的 `musk-next.exe`，无 Cargo 工作区和外部 crate。Auto 源通过 `std.process`、`std.file`、`std.env`、`std.json` 使用生成的平台运行时，手写 Rust 只有退出码壳。后继计划沿用这条构建链，现行命令与 profile 契约见 [harness host 规范](../specs/modules/harness-host.md)。
+
 ## 4. 轮次、会话与恢复
 
 1. `Turn` 对应一次接纳的用户输入，包含一个或多个 `Step`。`Step` 对应已准备的模型请求及其工具结果。首版每步一次模型尝试，超限或失败以明确终态结束。
