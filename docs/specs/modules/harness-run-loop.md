@@ -149,6 +149,7 @@ CR 与 LF 之间或参数分片边界被拆开发送时先重组。LF 与 CRLF �
 | `unknown_tool` | assistant 声明了未公布的工具（assistant 消息已提交，不分派） |
 | `step_limit` | 结算完当前 step 后已达步数上限，下一请求被拦截；不打开新的 step |
 | `http_error` | 非 2xx 响应 |
+| `stream_io_error` | 连接中断或读写出错；chunked 分帧畸形（大小行非法、超过 4 MiB 的块、块尾不是 CRLF） |
 | `connect_failed`、`bad_url` | 连接被拒；URL 不是 loopback `http://` |
 | `script_exhausted`、`script_unreadable` | 脚本化提供方缺少该步的回放文件；文件不是十六进制 |
 
@@ -213,6 +214,7 @@ schema 为 `{"type":"object","properties":{"text":{"type":"string"}},"required":
 - 传输每个分片是一次文件发布，约 1 ms；128 字节的分片大小是发布次数与十六进制解码
   成本之间的折中。
 - 只有 loopback HTTP/1.1（identity 与 chunked），没有 TLS、代理、重试和真实供应商验收。
+  chunked 的 trailer 被丢弃；流在终止块之前断开时，已读到的块内字节照常交给协议层。
 - 对端连上后既不发字节也不断开时没有读取期限：驱动会一直等待，直到调用方取消。
 - 调用方接管运行目录时，目录里残留的 `ctl/cancel` 会让新进程立即取消；`http/` 在启动时清空，
   `ctl/` 归调用方所有。

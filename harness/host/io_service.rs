@@ -72,11 +72,16 @@ impl Streams {
 /// only reader is this process (the Auto driver polls the final name), so
 /// the write is not flushed to disk: a rename is the visibility barrier.
 fn publish(path: &Path, content: &[u8]) {
-    let tmp = path.with_extension("tmp");
-    if tmp.write_all_and_sync(content).is_err() {
-        return;
+    // A reader or a scanner may hold the temporary file for a moment; a
+    // dropped chunk would reach the protocol layer as lost bytes.
+    for _ in 0..16 {
+        let tmp = path.with_extension("tmp");
+        if tmp.write_all_and_sync(content).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        std::thread::sleep(Duration::from_millis(2));
     }
-    let _ = std::fs::rename(&tmp, path);
 }
 
 trait PublishWrite {
@@ -378,6 +383,8 @@ impl ChunkDecoder {
             let take = size.min(self.held.len());
             out.extend_from_slice(&self.held[..take]);
             self.held.drain(..take);
+            // What is left of this block may arrive in a later read.
+            self.size = Some(size - take);
             if take == size {
                 self.size = None;
                 self.after_data = true;

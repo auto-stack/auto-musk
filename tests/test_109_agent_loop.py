@@ -383,16 +383,18 @@ class Protocol(LoopCase):
     def test_v02_large_blocks_cross_socket_reads(self):
         """AC-02: a block larger than one socket read arrives whole, chunked and identity."""
         text = "x" * 30000
-        step1 = sse(frame(json.dumps({"content": text}), '"stop"'), b"[DONE]")
+        # The large block spans socket reads; the frames after it are further blocks.
+        step1 = [(sse(frame(json.dumps({"content": text})), ), 0),
+                 (sse(frame('{"content":"完成"}', '"stop"'), b"[DONE]"), 0.01)]
         for chunked in (True, False):
             with self.subTest(chunked=chunked):
-                self.start_server({"chunked": chunked, "stream": [(step1, 0)]})
+                self.start_server({"chunked": chunked, "stream": step1})
                 self.write_profile("http", "http", {"url": self.server.url})
                 proc = self.run_next("http")
                 self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                 events = self.committed(self.events(proc))
                 self.assertEqual(events[-1]["data"], {"outcome": "completed", "requests": 1, "dispatches": 0})
-                self.assertEqual(self.assistant(proc)["content"], text)
+                self.assertEqual(self.assistant(proc)["content"], text + "完成")
 
     def test_v02_multi_data_lines_are_joined(self):
         """AC-02: several data lines of one event form one JSON document."""
