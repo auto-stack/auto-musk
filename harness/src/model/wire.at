@@ -1,0 +1,1197 @@
+// PLAN-109: the wire JSON reader and the chat-completion chunk shape.
+//
+// The A2R language face keeps method-bearing types inside their module, so
+// `Reader` is private and the public surface is a set of functions: strict
+// JSON validation by kind, generic object-member access, and the one frame
+// shape the streaming protocol uses. Everything is indexed by character
+// (`Str::char_at`), never by byte offset; strings are decoded through
+// UTF-8 bytes so `\uXXXX` (with surrogate pairs) round-trips.
+//
+// Kinds: -1 invalid, 0 null, 1 false, 2 true, 3 number, 4 string, 5 array,
+// 6 object. Nesting deeper than 64 levels is rejected rather than risking
+// the native stack.
+
+use std.bytes.utf8_len
+use std.bytes.byte_of
+use std.bytes.decode_utf8
+use profile.text.cp_at
+use profile.text.push_cp
+use std.json.json_str
+
+
+fn decode(bytes List<int>) Str {
+    var out = ""
+    let dec = decode_utf8(bytes)
+    is dec {
+        Some(v) -> { out = v }
+        None -> {}
+    }
+    return out
+}
+
+fn hex_digit(cp int) int {
+    if (cp >= 48 && cp <= 57) {
+        return cp - 48
+    }
+    if (cp >= 97 && cp <= 102) {
+        return cp - 87
+    }
+    if (cp >= 65 && cp <= 70) {
+        return cp - 55
+    }
+    return -1
+}
+
+type Reader {
+    s Str
+    size int
+    pos int
+    err bool
+    depth int
+
+    fn at_end() bool {
+        return self.pos >= self.size
+    }
+
+    fn cp() int {
+        if (self.at_end()) {
+            return -1
+        }
+        return cp_at(self.s, self.pos)
+    }
+
+    mut fn fail() void {
+        self.err = true
+    }
+
+    fn at(code int) bool {
+        if (self.at_end()) {
+            return false
+        }
+        return self.cp() == code
+    }
+
+    mut fn take(code int) bool {
+        if (!self.at(code)) {
+            return false
+        }
+        self.pos = self.pos + 1
+        return true
+    }
+
+    mut fn skip_ws() void {
+        while true {
+            if (self.at_end()) {
+                break
+            }
+            let c = self.cp()
+            if (c == 32 || c == 9 || c == 10 || c == 13) {
+                self.pos = self.pos + 1
+                continue
+            }
+            break
+        }
+    }
+
+    mut fn hex4() int {
+        var v = 0
+        var k = 0
+        while k < 4 {
+            if (self.at_end()) {
+                self.fail()
+                return 0
+            }
+            let d = hex_digit(self.cp())
+            if (d < 0) {
+                self.fail()
+                return 0
+            }
+            v = v * 16 + d
+            self.pos = self.pos + 1
+            k = k + 1
+        }
+        return v
+    }
+
+    // Positioned on the opening quote; consumes the whole literal.
+    //
+    // Text is indexed by character in this language face (a sequential scan
+    // in the runtime), so a long literal is not walked character by
+    // character: when it holds no escape, the closing quote and the absence
+    // of raw control characters are established with `find` (linear), and
+    // the literal is sliced out. Short literals and escaped ones use the
+    // per-character path, which decodes every escape.
+    mut fn string() Str {
+        if (!self.take(34)) {
+            self.fail()
+            return ""
+        }
+        let close = self.s.find("\"", self.pos)
+        if (close < 0) {
+            self.fail()
+            return ""
+        }
+        let first_escape = self.s.find("\\", self.pos)
+        if (close - self.pos > 256 && (first_escape < 0 || first_escape > close)) {
+            if (has_raw_control(self.s, self.pos, close)) {
+                self.fail()
+                return ""
+            }
+            let plain = self.s.slice(self.pos, close).to_string()
+            self.pos = close + 1
+            return plain
+        }
+        var bytes = List<int>.new()
+        while true {
+            if (self.at_end()) {
+                self.fail()
+                break
+            }
+            let c = self.cp()
+            if (c == 34) {
+                self.pos = self.pos + 1
+                break
+            }
+            if (c == 92) {
+                self.pos = self.pos + 1
+                if (self.at_end()) {
+                    self.fail()
+                    break
+                }
+                let e = self.cp()
+                self.pos = self.pos + 1
+                if (e == 117) {
+                    let cp1 = self.hex4()
+                    if (self.err) {
+                        break
+                    }
+                    var full = cp1
+                    if (cp1 >= 55296 && cp1 <= 56319) {
+                        // A high surrogate must be followed by a low one.
+                        if (!self.at(92)) {
+                            self.fail()
+                            break
+                        }
+                        if (cp_at(self.s, self.pos + 1) != 117) {
+                            self.fail()
+                            break
+                        }
+                        self.pos = self.pos + 2
+                        let cp2 = self.hex4()
+                        if (self.err) {
+                            break
+                        }
+                        if (cp2 < 56320 || cp2 > 57343) {
+                            self.fail()
+                            break
+                        }
+                        full = 65536 + (cp1 - 55296) * 1024 + (cp2 - 56320)
+                    } else {
+                        if (cp1 >= 56320 && cp1 <= 57343) {
+                            self.fail()
+                            break
+                        }
+                    }
+                    push_cp(bytes, full)
+                    continue
+                }
+                if (e != 34 && e != 92 && e != 47 && e != 98 && e != 102 && e != 110 && e != 114 && e != 116) {
+                    self.fail()
+                    break
+                }
+                var mapped = e
+                if (e == 98) { mapped = 8 }
+                if (e == 102) { mapped = 12 }
+                if (e == 110) { mapped = 10 }
+                if (e == 114) { mapped = 13 }
+                if (e == 116) { mapped = 9 }
+                push_cp(bytes, mapped)
+                continue
+            }
+            if (c < 32) {
+                // Raw control characters are not JSON string content.
+                self.fail()
+                break
+            }
+            push_cp(bytes, c)
+            self.pos = self.pos + 1
+        }
+        if (self.err) {
+            return ""
+        }
+        return decode(bytes)
+    }
+
+    mut fn digits() bool {
+        var any = false
+        while true {
+            if (self.at_end()) {
+                break
+            }
+            let c = self.cp()
+            if (c < 48 || c > 57) {
+                break
+            }
+            self.pos = self.pos + 1
+            any = true
+        }
+        return any
+    }
+
+    mut fn number() bool {
+        self.take(45)
+        // "0" alone, or digits without a leading zero ("01" is not JSON).
+        if (!self.take(48)) {
+            if (!self.digits()) {
+                self.fail()
+                return false
+            }
+        }
+        if (self.take(46)) {
+            if (!self.digits()) {
+                self.fail()
+                return false
+            }
+        }
+        if (self.at(101) || self.at(69)) {
+            self.pos = self.pos + 1
+            if (!self.take(43)) {
+                let _minus = self.take(45)
+            }
+            if (!self.digits()) {
+                self.fail()
+                return false
+            }
+        }
+        return true
+    }
+
+    // Parses one value and returns its kind (-1 on error).
+    mut fn value() int {
+        self.skip_ws()
+        if (self.at_end()) {
+            self.fail()
+            return -1
+        }
+        let c = self.cp()
+        if (c == 123) {
+            return self.object()
+        }
+        if (c == 91) {
+            return self.array()
+        }
+        if (c == 34) {
+            let _text = self.string()
+            if (self.err) {
+                return -1
+            }
+            return 4
+        }
+        if (self.at(110)) {
+            if (self.size - self.pos >= 4 && self.s.slice(self.pos, self.pos + 4) == "null") {
+                self.pos = self.pos + 4
+                return 0
+            }
+            self.fail()
+            return -1
+        }
+        if (self.at(116)) {
+            if (self.size - self.pos >= 4 && self.s.slice(self.pos, self.pos + 4) == "true") {
+                self.pos = self.pos + 4
+                return 2
+            }
+            self.fail()
+            return -1
+        }
+        if (self.at(102)) {
+            if (self.size - self.pos >= 5 && self.s.slice(self.pos, self.pos + 5) == "false") {
+                self.pos = self.pos + 5
+                return 1
+            }
+            self.fail()
+            return -1
+        }
+        if (self.number()) {
+            return 3
+        }
+        return -1
+    }
+
+    mut fn array() int {
+        self.pos = self.pos + 1
+        self.depth = self.depth + 1
+        if (self.depth > 64) {
+            self.fail()
+            return -1
+        }
+        self.skip_ws()
+        if (self.take(93)) {
+            self.depth = self.depth - 1
+            return 5
+        }
+        while true {
+            let _kind = self.value()
+            if (self.err) {
+                break
+            }
+            self.skip_ws()
+            if (self.take(44)) {
+                continue
+            }
+            if (self.take(93)) {
+                break
+            }
+            self.fail()
+            break
+        }
+        self.depth = self.depth - 1
+        if (self.err) {
+            return -1
+        }
+        return 5
+    }
+
+    // Positioned on `{`; applies `visit(key)` per member through the caller.
+    mut fn object() int {
+        self.pos = self.pos + 1
+        self.depth = self.depth + 1
+        if (self.depth > 64) {
+            self.fail()
+            return -1
+        }
+        self.skip_ws()
+        if (self.take(125)) {
+            self.depth = self.depth - 1
+            return 6
+        }
+        while true {
+            self.skip_ws()
+            if (!self.at(34)) {
+                self.fail()
+                break
+            }
+            let _key = self.string()
+            if (self.err) {
+                break
+            }
+            self.skip_ws()
+            if (!self.take(58)) {
+                self.fail()
+                break
+            }
+            let _kind = self.value()
+            if (self.err) {
+                break
+            }
+            self.skip_ws()
+            if (self.take(44)) {
+                continue
+            }
+            if (self.take(125)) {
+                break
+            }
+            self.fail()
+            break
+        }
+        self.depth = self.depth - 1
+        if (self.err) {
+            return -1
+        }
+        return 6
+    }
+
+    // One object member: the key is consumed, the reader stops on the value.
+    // Returns "" on a malformed member (with `err` set).
+    mut fn member_key() Str {
+        self.skip_ws()
+        if (!self.at(34)) {
+            self.fail()
+            return ""
+        }
+        let key = self.string()
+        if (self.err) {
+            return ""
+        }
+        self.skip_ws()
+        if (!self.take(58)) {
+            self.fail()
+            return ""
+        }
+        self.skip_ws()
+        return key
+    }
+
+    // The `function` object of one tool-call fragment.
+    mut fn tool_function(frag CallFrag) CallFrag {
+        var cur = frag
+        if (!self.take(123)) {
+            self.fail()
+            return cur
+        }
+        self.skip_ws()
+        if (self.take(125)) {
+            return cur
+        }
+        while true {
+            let key = self.member_key()
+            if (self.err) {
+                return cur
+            }
+            if (key == "name" || key == "arguments") {
+                if (self.at(110)) {
+                    let _none = self.value()
+                    if (self.err) {
+                        return cur
+                    }
+                } else {
+                    if (!self.at(34)) {
+                        self.fail()
+                        return cur
+                    }
+                    let text = self.string()
+                    if (key == "name") {
+                        cur.name = text.move
+                        cur.has_name = true
+                    } else {
+                        cur.args = text.move
+                        cur.has_args = true
+                    }
+                }
+            } else {
+                let _skipped = self.value()
+            }
+            if (self.err) {
+                return cur
+            }
+            self.skip_ws()
+            if (self.take(44)) {
+                continue
+            }
+            if (self.take(125)) {
+                break
+            }
+            self.fail()
+            break
+        }
+        return cur
+    }
+
+    // One element of `delta.tool_calls`.
+    mut fn tool_call(calls List<CallFrag>) bool {
+        if (!self.take(123)) {
+            return false
+        }
+        self.skip_ws()
+        var frag = new_call_frag()
+        var have_index = false
+        if (self.take(125)) {
+            return false
+        }
+        while true {
+            let key = self.member_key()
+            if (self.err) {
+                return false
+            }
+            if (key == "index") {
+                var neg = false
+                if (self.take(45)) {
+                    neg = true
+                }
+                var v = 0
+                var any = false
+                while true {
+                    if (self.at_end()) {
+                        break
+                    }
+                    let c = self.cp()
+                    if (c < 48 || c > 57) {
+                        break
+                    }
+                    v = v * 10 + (c - 48)
+                    self.pos = self.pos + 1
+                    any = true
+                }
+                // A plain integer only; a fraction, an exponent or a
+                // non-number cannot be merged and makes the frame invalid.
+                if (!any || self.at(46) || self.at(101) || self.at(69)) {
+                    return false
+                }
+                if (neg) {
+                    v = -v
+                }
+                if (v < 0 || v > 63) {
+                    return false
+                }
+                frag.index = v
+                have_index = true
+            } else {
+                if (key == "id" || key == "type") {
+                    if (self.at(110)) {
+                        let _none = self.value()
+                        if (self.err) {
+                            return false
+                        }
+                    } else {
+                        if (!self.at(34)) {
+                            return false
+                        }
+                        let text = self.string()
+                        if (key == "id") {
+                            frag.id = text.move
+                            frag.has_id = true
+                        } else {
+                            if (text != "function") {
+                                frag.bad_type = true
+                            }
+                        }
+                    }
+                } else {
+                    if (key == "function") {
+                        self.skip_ws()
+                        frag = self.tool_function(frag)
+                        if (self.err) {
+                            return false
+                        }
+                    } else {
+                        let _skipped = self.value()
+                    }
+                }
+            }
+            if (self.err) {
+                return false
+            }
+            self.skip_ws()
+            if (self.take(44)) {
+                continue
+            }
+            if (self.take(125)) {
+                break
+            }
+            self.fail()
+            break
+        }
+        if (self.err) {
+            return false
+        }
+        if (!have_index) {
+            return false
+        }
+        calls.push(frag.move)
+        return true
+    }
+
+    // The `delta` object of one choice.
+    mut fn delta(texts List<Str>, calls List<CallFrag>) bool {
+        if (!self.take(123)) {
+            return false
+        }
+        self.skip_ws()
+        if (self.take(125)) {
+            return true
+        }
+        while true {
+            let key = self.member_key()
+            if (self.err) {
+                return false
+            }
+            if (key == "content") {
+                if (self.at(110)) {
+                    let _none = self.value()
+                    if (self.err) {
+                        return false
+                    }
+                } else {
+                    if (!self.at(34)) {
+                        return false
+                    }
+                    texts.push(self.string())
+                }
+            } else {
+                if (key == "tool_calls") {
+                    if (!self.take(91)) {
+                        return false
+                    }
+                    self.skip_ws()
+                    // An empty list carries nothing; otherwise elements
+                    // end with the closing bracket.
+                    if (!self.take(93)) {
+                        while true {
+                            if (!self.tool_call(calls)) {
+                                return false
+                            }
+                            self.skip_ws()
+                            if (self.take(44)) {
+                                continue
+                            }
+                            if (self.take(93)) {
+                                break
+                            }
+                            self.fail()
+                            break
+                        }
+                        if (self.err) {
+                            return false
+                        }
+                    }
+                } else {
+                    let _skipped = self.value()
+                }
+            }
+            if (self.err) {
+                return false
+            }
+            self.skip_ws()
+            if (self.take(44)) {
+                continue
+            }
+            if (self.take(125)) {
+                break
+            }
+            self.fail()
+            break
+        }
+        if (self.err) {
+            return false
+        }
+        return true
+    }
+
+    // One whole streamed chunk; see `parse_chunk`.
+    mut fn chunk(texts List<Str>, calls List<CallFrag>, finish List<Str>) bool {
+        if (!self.take(123)) {
+            return false
+        }
+        self.skip_ws()
+        if (self.take(125)) {
+            return false
+        }
+        var saw_choices = false
+        while true {
+            let key = self.member_key()
+            if (self.err) {
+                return false
+            }
+            if (key == "choices") {
+                saw_choices = true
+                if (!self.take(91)) {
+                    return false
+                }
+                self.skip_ws()
+                if (!self.take(123)) {
+                    return false
+                }
+                self.skip_ws()
+                if (self.take(125)) {
+                    return false
+                }
+                while true {
+                    let ckey = self.member_key()
+                    if (self.err) {
+                        return false
+                    }
+                    if (ckey == "index") {
+                        // Exactly the single choice `0`.
+                        if (!self.take(48)) {
+                            return false
+                        }
+                        self.skip_ws()
+                        if (!self.at(44) && !self.at(125)) {
+                            return false
+                        }
+                    } else {
+                        if (ckey == "delta") {
+                            if (!self.delta(texts, calls)) {
+                                return false
+                            }
+                        } else {
+                            if (ckey == "finish_reason") {
+                                if (self.at(110)) {
+                                    let _none = self.value()
+                                    if (self.err) {
+                                        return false
+                                    }
+                                } else {
+                                    if (!self.at(34)) {
+                                        return false
+                                    }
+                                    finish.push(self.string())
+                                }
+                            } else {
+                                let _skipped = self.value()
+                            }
+                        }
+                    }
+                    if (self.err) {
+                        return false
+                    }
+                    self.skip_ws()
+                    if (self.take(44)) {
+                        continue
+                    }
+                    if (self.take(125)) {
+                        break
+                    }
+                    self.fail()
+                    break
+                }
+                if (self.err) {
+                    return false
+                }
+                self.skip_ws()
+                // A second choice is outside the single-choice contract.
+                if (!self.take(93)) {
+                    return false
+                }
+            } else {
+                let _skipped = self.value()
+            }
+            if (self.err) {
+                return false
+            }
+            self.skip_ws()
+            if (self.take(44)) {
+                continue
+            }
+            if (self.take(125)) {
+                break
+            }
+            self.fail()
+            break
+        }
+        if (self.err) {
+            return false
+        }
+        self.skip_ws()
+        if (!self.at_end()) {
+            return false
+        }
+        return saw_choices
+    }
+}
+
+// Is there a raw control character (U+0000..U+001F) among characters
+// [lo, hi) of `s`? Each candidate is located with `find`.
+pub fn has_raw_control(s Str, lo int, hi int) bool {
+    var cp = 0
+    while cp < 32 {
+        var one = List<int>.new()
+        one.push(cp)
+        var needle = ""
+        let dec = decode_utf8(one)
+        is dec {
+            Some(v) -> { needle = v }
+            None -> {}
+        }
+        let p = s.find(needle, lo)
+        if (p >= 0 && p < hi) {
+            return true
+        }
+        cp = cp + 1
+    }
+    return false
+}
+
+// The one-character text of a control code point.
+fn control_text(cp int) Str {
+    var one = List<int>.new()
+    one.push(cp)
+    var needle = ""
+    let dec = decode_utf8(one)
+    is dec {
+        Some(v) -> { needle = v }
+        None -> {}
+    }
+    return needle
+}
+
+// Is there a control character other than tab, newline and carriage return
+// in the first `n` characters of `s`? Those are rare, so they are only
+// searched for once a string is known to hold one.
+fn has_rare_control(s Str, n int) bool {
+    var cp = 0
+    while cp < 32 {
+        if (cp != 9 && cp != 10 && cp != 13) {
+            let p = s.find(control_text(cp), 0)
+            if (p >= 0 && p < n) {
+                return true
+            }
+        }
+        cp = cp + 1
+    }
+    return false
+}
+
+// The escape sequence for one character that needs one.
+fn escape_of(cp int) Str {
+    if (cp == 34) {
+        return "\\\""
+    }
+    if (cp == 92) {
+        return "\\\\"
+    }
+    if (cp == 10) {
+        return "\\n"
+    }
+    if (cp == 13) {
+        return "\\r"
+    }
+    if (cp == 9) {
+        return "\\t"
+    }
+    if (cp == 8) {
+        return "\\b"
+    }
+    if (cp == 12) {
+        return "\\f"
+    }
+    let digits = "0123456789abcdef"
+    let hi = digits.slice(cp / 16, cp / 16 + 1).to_string()
+    let lo = digits.slice(cp % 16, cp % 16 + 1).to_string()
+    return "\\u00" + hi + lo
+}
+
+// The nearest occurrence of `needle` at or after `lo`, if before `best`.
+fn nearest(s Str, needle Str, lo int, best int) int {
+    let p = s.find(needle, lo)
+    if (p >= 0 && p < best) {
+        return p
+    }
+    return best
+}
+
+// The JSON string literal for `s` (quotes included). The standard escaper
+// recurses per character and overflows the native stack after a few hundred
+// characters, so escaping is done here in segments: `find` locates the next
+// character that needs an escape, the plain text before it is sliced out
+// and the escape is appended. Cost is linear per segment.
+pub fn json_text(s Str) Str {
+    let n = s.len()
+    var out = "\""
+    var i = 0
+    let rare = has_rare_control(s, n)
+    var running = true
+    while running {
+        if (i >= n) {
+            running = false
+        } else {
+            var k = n
+            k = nearest(s, "\"", i, k)
+            k = nearest(s, "\\", i, k)
+            k = nearest(s, "\n", i, k)
+            k = nearest(s, "\r", i, k)
+            k = nearest(s, "\t", i, k)
+            if (rare) {
+                var cp = 0
+                while cp < 32 {
+                    if (cp != 9 && cp != 10 && cp != 13) {
+                        k = nearest(s, control_text(cp), i, k)
+                    }
+                    cp = cp + 1
+                }
+            }
+            if (k > i) {
+                out = out + s.slice(i, k)
+            }
+            if (k < n) {
+                out = out + escape_of(s.char_at(k).to_codepoint())
+            }
+            i = k + 1
+        }
+    }
+    return out + "\""
+}
+
+fn reader(text Str) Reader {
+    var r = Reader { s: text, size: 0, pos: 0, err: false, depth: 0 }
+    r.size = r.s.len()
+    return r
+}
+
+// One tool-call fragment of a streamed chunk. `index` is the merge key;
+// `id`/`name` arrive on the first fragment and may be omitted or repeated
+// afterwards; `arguments` pieces are concatenated in arrival order.
+pub type CallFrag {
+    index int
+    id Str
+    has_id bool
+    name Str
+    has_name bool
+    args Str
+    has_args bool
+    bad_type bool
+}
+
+pub fn new_call_frag() CallFrag {
+    return CallFrag {
+        index: 0
+        id: ""
+        has_id: false
+        name: ""
+        has_name: false
+        args: ""
+        has_args: false
+        bad_type: false
+    }
+}
+
+// Parses one streamed chat-completion chunk into three caller-owned lists:
+// `texts` receives the content pieces, `calls` the tool-call fragments in
+// arrival order and `finish` the finish reason (at most one). Lists are the
+// cross-module mutable cell of this language face, so the result reaches
+// the caller even though the reader only borrows them.
+pub fn parse_chunk(data Str, texts List<Str>, calls List<CallFrag>, finish List<Str>) bool {
+    var r = reader(data)
+    return r.chunk(texts, calls, finish)
+}
+
+// Kind of the single JSON value in `text`; trailing content is an error.
+pub fn kind_of(text Str) int {
+    var r = reader(text)
+    let kind = r.value()
+    if (r.err) {
+        return -1
+    }
+    r.skip_ws()
+    if (!r.at_end()) {
+        return -1
+    }
+    return kind
+}
+
+pub fn is_object(text Str) bool {
+    return kind_of(text) == 6
+}
+
+// Kind of `member` of the top-level object; -1 when absent or malformed.
+pub fn member_kind(text Str, key Str) int {
+    var r = reader(text)
+    if (!r.take(123)) {
+        return -1
+    }
+    r.skip_ws()
+    if (r.take(125)) {
+        return -1
+    }
+    while true {
+        r.skip_ws()
+        if (!r.at(34)) {
+            return -1
+        }
+        let name = r.string()
+        if (r.err) {
+            return -1
+        }
+        r.skip_ws()
+        if (!r.take(58)) {
+            return -1
+        }
+        if (name == key) {
+            return r.value()
+        }
+        let _skipped = r.value()
+        if (r.err) {
+            return -1
+        }
+        r.skip_ws()
+        if (r.take(44)) {
+            continue
+        }
+        break
+    }
+return 0
+}
+
+// String value of `member`; "" when absent, null or not a string. Use
+// `member_kind` first when absence matters.
+pub fn member_string(text Str, key Str) Str {
+    var r = reader(text)
+    if (!r.take(123)) {
+        return ""
+    }
+    r.skip_ws()
+    if (r.take(125)) {
+        return ""
+    }
+    while true {
+        r.skip_ws()
+        if (!r.at(34)) {
+            return ""
+        }
+        let name = r.string()
+        if (r.err) {
+            return ""
+        }
+        r.skip_ws()
+        if (!r.take(58)) {
+            return ""
+        }
+        if (name == key) {
+            r.skip_ws()
+            if (!r.at(34)) {
+                return ""
+            }
+            return r.string()
+        }
+        let _skipped = r.value()
+        if (r.err) {
+            return ""
+        }
+        r.skip_ws()
+        if (r.take(44)) {
+            continue
+        }
+        break
+    }
+return ""
+}
+
+// Number value of `member` when it is an integer in signed 32-bit range.
+pub fn member_int(text Str, key Str, found List<bool>) int {
+    found.set(0, false)
+    var r = reader(text)
+    if (!r.take(123)) {
+        return 0
+    }
+    r.skip_ws()
+    if (r.take(125)) {
+        return 0
+    }
+    while true {
+        r.skip_ws()
+        if (!r.at(34)) {
+            return 0
+        }
+        let name = r.string()
+        if (r.err) {
+            return 0
+        }
+        r.skip_ws()
+        if (!r.take(58)) {
+            return 0
+        }
+        if (name == key) {
+            r.skip_ws()
+            var neg = false
+            if (r.take(45)) {
+                neg = true
+            }
+            var v = 0
+            var any = false
+            while true {
+                if (r.at_end()) {
+                    break
+                }
+                let c = r.cp()
+                if (c < 48 || c > 57) {
+                    break
+                }
+                v = v * 10 + (c - 48)
+                r.pos = r.pos + 1
+                any = true
+            }
+            // Only plain integers are read; a fraction or exponent is not one.
+            if (!any || r.at(46) || r.at(101) || r.at(69)) {
+                return 0
+            }
+            found.set(0, true)
+            if (neg) {
+                return -v
+            }
+            return v
+        }
+        let _skipped = r.value()
+        if (r.err) {
+            return 0
+        }
+        r.skip_ws()
+        if (r.take(44)) {
+            continue
+        }
+        break
+    }
+return 0
+}
+
+// Raw JSON text of `member` of the top-level object ("" when absent). The
+// text is a verbatim slice, so callers reuse only what they rendered.
+pub fn member_raw(text Str, key Str) Str {
+    var r = reader(text)
+    if (!r.take(123)) {
+        return ""
+    }
+    r.skip_ws()
+    if (r.take(125)) {
+        return ""
+    }
+    while true {
+        r.skip_ws()
+        if (!r.at(34)) {
+            return ""
+        }
+        let name = r.string()
+        if (r.err) {
+            return ""
+        }
+        r.skip_ws()
+        if (!r.take(58)) {
+            return ""
+        }
+        r.skip_ws()
+        let start = r.pos
+        let _kind = r.value()
+        if (r.err) {
+            return ""
+        }
+        if (name == key) {
+            return text.slice(start, r.pos).to_string()
+        }
+        r.skip_ws()
+        if (r.take(44)) {
+            continue
+        }
+        break
+    }
+return ""
+}
+
+// Number of members of the top-level object; -1 when `text` is not one.
+pub fn member_count(text Str) int {
+    if (kind_of(text) != 6) {
+        return -1
+    }
+    var r = reader(text)
+    var n = 0
+    if (!r.take(123)) {
+        return -1
+    }
+    var open = true
+    while open {
+        r.skip_ws()
+        if (r.take(125)) {
+            open = false
+        } else {
+            if (!r.at(34)) {
+                return -1
+            }
+            let _name = r.string()
+            if (r.err) {
+                return -1
+            }
+            r.skip_ws()
+            if (!r.take(58)) {
+                return -1
+            }
+            let _kind = r.value()
+            if (r.err) {
+                return -1
+            }
+            n = n + 1
+            r.skip_ws()
+            let more = r.take(44)
+            if (!more) {
+                r.skip_ws()
+            }
+        }
+    }
+    return n
+}

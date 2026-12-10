@@ -1,0 +1,168 @@
+// PLAN-109: the two model providers behind one stream contract.
+//
+// Both take the immutable request body of a step and return the accumulated
+// stream (`Acc`): the scripted provider replays a recorded SSE fixture from
+// `step-<n>.sse.hex`, the HTTP provider performs the real request through
+// the host I/O service. They share the splitter, the accumulator and the
+// realtime publication, so the loop cannot tell them apart.
+//
+// Transport end reasons become failure codes here: a cancelled token is
+// `cancelled`, a stream that did not end with `[DONE]` is
+// `stream_truncated`, a non-2xx status is `http_error`.
+
+use std.file.exists
+use std.path.join
+use host.bridge: HttpStream, http_open, http_poll, http_close, cancel_requested, available, read_bytes_file
+use model.stream: Acc, new_acc, sse_push, acc_apply, acc_finish
+use session.memory: realtime_line
+
+pub type Provider {
+    name Str
+    url Str
+    script_dir Str
+}
+
+fn sub(bytes List<int>, lo int, hi int) List<int> {
+    var out = List<int>.new()
+    var i = lo
+    while i < hi {
+        let item = bytes.get(i)
+        out.push(item)
+        i = i + 1
+    }
+    return out
+}
+
+// Pushes bytes through the splitter and accumulator, then publishes the
+// realtime pieces produced so far (`live_shown` counts what was printed).
+fn feed(acc Acc, bytes List<int>, state List<int>, buf List<int>, ev List<int>, turn int, step int, live_shown List<int>) Acc {
+    var out = acc
+    let events = sse_push(state, buf, ev, bytes)
+    var i = 0
+    while i < events.len() {
+        out = acc_apply(out, events.get(i).clone())
+        if (out.code != "") {
+            return out
+        }
+        i = i + 1
+    }
+    while live_shown.get(0) < out.live.len() {
+        let piece = out.live.get(live_shown.get(0)).clone()
+        print(realtime_line("assistant/delta", turn, step, piece))
+        live_shown.set(0, live_shown.get(0) + 1)
+    }
+    return out
+}
+
+fn feed_all(acc Acc, bytes List<int>, piece_size int, state List<int>, buf List<int>, ev List<int>, turn int, step int, live_shown List<int>) Acc {
+    var out = acc
+    var at = 0
+    while at < bytes.len() {
+        var end = at + piece_size
+        if (end > bytes.len()) {
+            end = bytes.len()
+        }
+        let piece = sub(bytes, at, end)
+        out = feed(out, piece, state, buf, ev, turn, step, live_shown)
+        if (out.code != "") {
+            return out
+        }
+        at = end
+    }
+    return out
+}
+
+fn scripted(prov Provider, request_index int, acc Acc, state List<int>, buf List<int>, ev List<int>, turn int, step int, live_shown List<int>) Acc {
+    let path = join(prov.script_dir, "step-" + request_index.to_string() + ".sse.hex")
+    if (!exists(path)) {
+        var out = acc
+        out.code = "script_exhausted"
+        return out
+    }
+    let bytes = read_bytes_file(path)
+    if (bytes.len() == 0) {
+        var out = acc
+        out.code = "script_unreadable"
+        return out
+    }
+    // Small fixed pieces cross multi-byte characters, CR/LF and argument
+    // fragment boundaries, so the splitter is exercised on every replay.
+    return feed_all(acc, bytes, 7, state, buf, ev, turn, step, live_shown)
+}
+
+fn http(prov Provider, body Str, acc Acc, state List<int>, buf List<int>, ev List<int>, turn int, step int, live_shown List<int>) Acc {
+    var out = acc
+    if (!available()) {
+        out.code = "transport_unavailable"
+        return out
+    }
+    var stream = http_open(prov.url, body)
+    var reason = "eof"
+    while true {
+        stream = http_poll(stream)
+        if (stream.ended) {
+            reason = stream.reason
+            break
+        }
+        if (cancel_requested()) {
+            break
+        }
+        if (stream.bytes.len() > 0) {
+            let bytes = stream.bytes
+            out = feed(out, bytes, state, buf, ev, turn, step, live_shown)
+            if (out.code != "") {
+                http_close(stream)
+                return out
+            }
+        }
+        if (out.done) {
+            break
+        }
+    }
+    http_close(stream)
+    let cancelled = cancel_requested() || reason == "cancelled"
+    out = acc_finish(out, cancelled)
+    if (cancelled && out.code != "") {
+        out.code = "cancelled"
+        return out
+    }
+    if (out.code == "stream_truncated" && reason != "eof") {
+        // The transport stopped for its own reason, not a truncated body.
+        if (reason.find("http_", 0) == 0) {
+            out.code = "http_error"
+        }
+        if (reason == "io") {
+            out.code = "stream_io_error"
+        }
+        if (reason == "refused") {
+            out.code = "connect_failed"
+        }
+        if (reason == "bad_request") {
+            out.code = "bad_url"
+        }
+    }
+    return out
+}
+
+// Runs the model request `body` (the `request_index`-th of the turn).
+pub fn run_stream(prov Provider, request_index int, body Str, turn int, step int) Acc {
+    var state = List<int>.new()
+    state.push(0)
+    state.push(0)
+    state.push(0)
+    state.push(0)
+    var buf = List<int>.new()
+    var ev = List<int>.new()
+    var live_shown = List<int>.new()
+    live_shown.push(0)
+    let acc = new_acc()
+    if (prov.name == "model.script") {
+        return scripted(prov, request_index, acc, state, buf, ev, turn, step, live_shown)
+    }
+    if (prov.name == "model.http") {
+        return http(prov, body, acc, state, buf, ev, turn, step, live_shown)
+    }
+    var out = acc
+    out.code = "unknown_provider"
+    return out
+}

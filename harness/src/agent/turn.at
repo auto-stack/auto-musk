@@ -1,0 +1,191 @@
+// PLAN-109: the default turn driver.
+//
+// One accepted user input is one turn of serial steps. A step freezes its
+// request (provider, model, tool schemas, history position), commits the
+// facts that rebuild it, streams one model attempt and settles it: either a
+// final assistant message, or tool calls that are committed, dispatched
+// serially and committed with results before the next request. One attempt
+// per step; a failure or the step limit ends the turn with a stable code.
+//
+// Boundaries of the cancel token: before a step starts and before each
+// tool call is committed. A committed `tool/call` always runs and gets its
+// `tool/result` in the same process; realtime pieces are never committed.
+//
+// Exit codes: 0 completed, 130 cancelled, 1 provider/protocol/budget
+// failure. `bad_input` is refused by the caller before a turn opens.
+
+use host.bridge: cancel_requested
+use model.stream: Acc, Call
+use model.provider: Provider, run_stream
+use session.memory: Store, commit, messages_json, last_seq
+use model.wire: json_text
+use tools.probe: has_tool, definitions_json, args_ok, execute
+
+pub type RunConfig {
+    model Str
+    system_prompt Str
+    max_steps int
+    with_tools bool
+}
+
+fn text_or_null(acc Acc) Str {
+    if (acc.calls.len() == 0) {
+        return json_text(acc.text.clone())
+    }
+    if (acc.text.len() == 0) {
+        return "null"
+    }
+    return json_text(acc.text.clone())
+}
+
+fn assistant_payload(acc Acc) Str {
+    var out = "{\"content\":" + text_or_null(acc) + ",\"tool_calls\":["
+    var i = 0
+    while i < acc.calls.len() {
+        let call = acc.calls.get(i).clone()
+        if (i > 0) {
+            out = out + ","
+        }
+        out = out + "{\"id\":" + json_text(call.id.clone())
+        out = out + ",\"type\":\"function\",\"function\":{\"name\":" + json_text(call.name.clone())
+        out = out + ",\"arguments\":" + json_text(call.args.clone()) + "}}"
+        i = i + 1
+    }
+    return out + "]}"
+}
+
+fn request_body(cfg RunConfig, store Store) Str {
+    let tools = definitions_json(cfg.with_tools)
+    var out = "{\"model\":" + json_text(cfg.model)
+    out = out + ",\"messages\":" + messages_json(store, cfg.system_prompt)
+    out = out + ",\"stream\":true"
+    if (tools.len() > 0) {
+        out = out + ",\"tools\":" + tools
+    }
+    return out + "}"
+}
+
+fn prepared_payload(prov Provider, cfg RunConfig, store Store, body Str) Str {
+    let tools = definitions_json(cfg.with_tools)
+    var tools_text = tools
+    if (tools_text.len() == 0) {
+        tools_text = "[]"
+    }
+    var out = "{\"provider\":" + json_text(prov.name)
+    out = out + ",\"model\":" + json_text(cfg.model)
+    out = out + ",\"history_seq\":" + last_seq(store).to_string()
+    out = out + ",\"system_prompt\":" + json_text(cfg.system_prompt)
+    out = out + ",\"tools\":" + tools_text
+    out = out + ",\"request\":" + json_text(body) + "}"
+    return out
+}
+
+fn settle_code(acc Acc) Str {
+    return acc.code
+}
+
+pub fn run_turn(input Str, cfg RunConfig, prov Provider, store Store) int {
+    var s = store
+    let turn = 1
+    var step = 0
+    var requests = 0
+    var dispatches = 0
+    var outcome = ""
+    var code = ""
+    s = commit(s, "turn/start", turn, -1, "{}")
+    s = commit(s, "user/message", turn, -1, "{\"content\":" + json_text(input) + "}")
+    while true {
+        if (cancel_requested()) {
+            outcome = "cancelled"
+            code = "cancelled"
+            break
+        }
+        if (step >= cfg.max_steps) {
+            // The next request is refused before any step is opened.
+            outcome = "failed"
+            code = "step_limit"
+            break
+        }
+        step = step + 1
+        s = commit(s, "step/start", turn, step, "{}")
+        let body = request_body(cfg, s)
+        let prepared = prepared_payload(prov, cfg, s, body)
+        s = commit(s, "request/prepared", turn, step, prepared)
+        requests = requests + 1
+        let acc = run_stream(prov, requests, body, turn, step)
+        if (acc.code != "") {
+            let failed = acc.code == "cancelled"
+            if (failed) {
+                outcome = "cancelled"
+                code = "cancelled"
+                s = commit(s, "step/end", turn, step, "{\"outcome\":\"cancelled\",\"code\":\"cancelled\"}")
+            } else {
+                outcome = "failed"
+                code = settle_code(acc)
+                s = commit(s, "step/end", turn, step, "{\"outcome\":\"failed\",\"code\":" + json_text(code) + "}")
+            }
+            break
+        }
+        s = commit(s, "assistant/message", turn, step, assistant_payload(acc))
+        if (acc.calls.len() == 0) {
+            s = commit(s, "step/end", turn, step, "{\"outcome\":\"completed\"}")
+            outcome = "completed"
+            break
+        }
+        var failed_code = ""
+        var cancelled = false
+        var i = 0
+        while i < acc.calls.len() {
+            if (cancel_requested()) {
+                cancelled = true
+                break
+            }
+            let call = acc.calls.get(i).clone()
+            // Without a tool service no tool is published, so every call is unknown.
+            if (!cfg.with_tools || !has_tool(call.name.clone())) {
+                failed_code = "unknown_tool"
+                break
+            }
+            if (!args_ok(call.args)) {
+                failed_code = "bad_tool_args"
+                break
+            }
+            var intent = "{\"call_id\":" + json_text(call.id.clone()) + ",\"name\":" + json_text(call.name.clone())
+            intent = intent + ",\"arguments\":" + json_text(call.args.clone()) + "}"
+            s = commit(s, "tool/call", turn, step, intent)
+            // The intent is committed: the call runs exactly once.
+            let result = execute(call.name, call.args)
+            dispatches = dispatches + 1
+            var settled = "{\"call_id\":" + json_text(call.id.clone()) + ",\"name\":" + json_text(call.name.clone())
+            settled = settled + ",\"content\":" + json_text(result) + "}"
+            s = commit(s, "tool/result", turn, step, settled)
+            i = i + 1
+        }
+        if (cancelled) {
+            outcome = "cancelled"
+            code = "cancelled"
+            s = commit(s, "step/end", turn, step, "{\"outcome\":\"cancelled\",\"code\":\"cancelled\"}")
+            break
+        }
+        if (failed_code != "") {
+            outcome = "failed"
+            code = failed_code
+            s = commit(s, "step/end", turn, step, "{\"outcome\":\"failed\",\"code\":" + json_text(failed_code) + "}")
+            break
+        }
+        s = commit(s, "step/end", turn, step, "{\"outcome\":\"completed\"}")
+    }
+    var end = "{\"outcome\":" + json_text(outcome)
+    if (code != "") {
+        end = end + ",\"code\":" + json_text(code)
+    }
+    end = end + ",\"requests\":" + requests.to_string() + ",\"dispatches\":" + dispatches.to_string() + "}"
+    s = commit(s, "turn/end", turn, -1, end)
+    if (outcome == "completed") {
+        return 0
+    }
+    if (outcome == "cancelled") {
+        return 130
+    }
+    return 1
+}

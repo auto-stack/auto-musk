@@ -2,8 +2,10 @@
 //
 // argv -> explicit flags -> profile layers -> admission -> command.
 // `inspect-config` only renders (never activates); `start --once` drives the
-// shared lifecycle and returns its exit code. Business rules live here and
-// in `profile.*`; the Rust host shell only maps the returned code.
+// shared lifecycle and returns its exit code. `run --json <prompt>` (PLAN-109)
+// holds that lifecycle around one agent turn and prints versioned JSONL
+// events. Business rules live here and in the stage modules; the Rust host
+// shell maps the returned code and, for `run`, provides the host I/O service.
 
 use std.process.args
 use std.env.get
@@ -16,6 +18,7 @@ use profile.validate: validate
 use profile.json: effective_json, error_json, secret_values, collect_secrets
 use profile.builtin: builtin_text
 use host.fixture: start_once
+use host.run: run_once
 
 fn usage() Str {
     return `musk-next — native Auto Musk harness
@@ -24,6 +27,8 @@ Usage:
   musk-next --help
   musk-next --home <dir> --profile <name> [--overlay <file>] inspect-config
   musk-next --home <dir> --profile <name> [--overlay <file>] start --once
+  musk-next --home <dir> --profile <name> [--overlay <file>]
+            run [--json] [--max-steps <n>] <prompt>
 `
 }
 
@@ -43,6 +48,9 @@ fn main() int {
     var overlay = ""
     var sub = ""
     var once = false
+    var prompt = ""
+    var has_prompt = false
+    var max_steps_text = ""
     var bad_arg = ""
     var i = 1
     while i < a.len() {
@@ -50,6 +58,29 @@ fn main() int {
         if (arg == "--help" || arg == "-h") {
             print(usage())
             return 0
+        }
+        if (sub == "run") {
+            if (arg == "--json") {
+                i = i + 1
+                continue
+            }
+            if (arg == "--max-steps") {
+                i = i + 1
+                if (i >= a.len()) {
+                    return fail("bad_args", "--max-steps")
+                }
+                max_steps_text = a.get(i).clone()
+                i = i + 1
+                continue
+            }
+            if (!has_prompt) {
+                prompt = arg.move
+                has_prompt = true
+                i = i + 1
+                continue
+            }
+            bad_arg = arg.move
+            break
         }
         if (sub != "" && arg != "--once" && arg != "--help") {
             bad_arg = arg.move
@@ -92,6 +123,11 @@ fn main() int {
             i = i + 1
             continue
         }
+        if (arg == "run") {
+            sub = "run"
+            i = i + 1
+            continue
+        }
         if (arg == "start") {
             sub = "start"
             i = i + 1
@@ -121,6 +157,31 @@ fn main() int {
     }
     if (sub == "start" && !once) {
         return fail("bad_args", "--once")
+    }
+    if (sub == "run" && !has_prompt) {
+        return fail("bad_args", "prompt")
+    }
+    var max_steps = 0
+    if (max_steps_text.len() > 0) {
+        var m = 0
+        var bad_number = false
+        while m < max_steps_text.len() {
+            let d = max_steps_text.char_at(m).to_codepoint()
+            if (d < 48 || d > 57) {
+                bad_number = true
+            }
+            m = m + 1
+        }
+        // A plain decimal integer above zero, without a leading zero.
+        if (bad_number || max_steps_text.char_at(0).to_codepoint() == 48) {
+            return fail("bad_args", "--max-steps")
+        }
+        m = 0
+        while m < max_steps_text.len() {
+            let d = max_steps_text.char_at(m).to_codepoint()
+            max_steps = max_steps * 10 + (d - 48)
+            m = m + 1
+        }
     }
 
     let builtin_layer = parse(builtin_text())
@@ -157,6 +218,9 @@ fn main() int {
     if (sub == "inspect-config") {
         print(effective_json(composed.services, composed.sources, secrets))
         return 0
+    }
+    if (sub == "run") {
+        return run_once(composed.services, admitted.order, secrets, prompt, max_steps)
     }
     return start_once(composed.services, admitted.order, secrets)
 }

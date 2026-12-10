@@ -1,0 +1,379 @@
+// PLAN-109: the SSE byte splitter and the stream accumulator.
+//
+// The splitter works on bytes so a frame split inside a multi-byte UTF-8
+// sequence or between CR and LF is reassembled before anything is decoded.
+// An event is dispatched only at a blank line; then — and only then — its
+// data is decoded as UTF-8 and handed to the JSON layer. Comments (`:`) and
+// non-`data` fields are dropped, several `data:` lines of one event are
+// joined with `\n`, LF and CRLF are both line ends, and a lone CR is data.
+// Bytes that cannot become an event (a line or an event over the frame
+// limit) are drained without being kept, so the limits are decided before
+// anything large is held or parsed.
+//
+// The accumulator applies parsed chunks to one model request: text pieces,
+// tool-call fragments merged by `index`, the finish reason and `[DONE]`.
+// Realtime pieces go to `live` (published with `seq: null`); nothing here is
+// a committed fact.
+//
+// Limits, all `output_limit` and measured on the wire bytes of the events
+// that carry the content (the runtime indexes text by character, so exact
+// payload bytes are not recounted): one SSE event 64 KiB; events carrying
+// tool calls 64 KiB per request; events carrying assistant text 256 KiB per
+// request. Being wire bytes, both cumulative limits are conservative.
+
+use std.bytes.decode_utf8
+use model.wire: CallFrag, parse_chunk, is_object, json_text
+
+pub fn event_limit() int {
+    return 65536
+}
+
+pub fn args_limit() int {
+    return 65536
+}
+
+pub fn text_limit() int {
+    return 262144
+}
+
+pub type SseEvent {
+    data Str
+    bad_utf8 bool
+    oversized bool
+    bytes int
+}
+
+fn decode(bytes List<int>) Str {
+    var out = ""
+    if (bytes.len() == 0) {
+        return out
+    }
+    let dec = decode_utf8(bytes)
+    is dec {
+        Some(v) -> { out = v }
+        None -> {}
+    }
+    return out
+}
+
+// `state` holds the splitter's flags as integers (lists are the one
+// cross-module mutable cell this language face offers):
+//   0 the event has a data line, 1 the event is over the frame limit,
+//   2 the current line is over the limit and is being drained,
+//   3 data bytes of the event in progress
+// `buf` is the pending line, `ev` the data bytes of the event in progress.
+// Returns the events completed by this push.
+pub fn sse_push(state List<int>, buf List<int>, ev List<int>, bytes List<int>) List<SseEvent> {
+    var out = List<SseEvent>.new()
+    var i = 0
+    let count = bytes.len()
+    while i < count {
+        let b = bytes.get(i)
+        i = i + 1
+        if (state.get(2) == 1) {
+            // Draining a line that can no longer become an event.
+            if (b == 10) {
+                state.set(2, 0)
+            }
+            continue
+        }
+        if (b == 10) {
+            // The line is buf[0..n); a trailing CR belongs to the line end.
+            var n = buf.len()
+            if (n > 0) {
+                let last = buf.get(n - 1)
+                if (last == 13) {
+                    n = n - 1
+                }
+            }
+            if (n == 0) {
+                // Blank line: dispatch the event in progress.
+                if (state.get(0) == 1 || state.get(1) == 1) {
+                    var piece = SseEvent { data: "", bad_utf8: false, oversized: false, bytes: 0 }
+                    piece.bytes = state.get(3)
+                    if (state.get(1) == 1) {
+                        piece.oversized = true
+                    } else {
+                        let text = decode(ev)
+                        let empty = text.len() == 0
+                        piece.data = text.move
+                        if (empty) {
+                            piece.bad_utf8 = true
+                        }
+                    }
+                    out.push(piece.move)
+                }
+                ev.clear()
+                state.set(0, 0)
+                state.set(1, 0)
+                state.set(3, 0)
+            } else {
+                // `data:` field? ("data" ":" [one space] value)
+                var is_data = false
+                if (n >= 5) {
+                    let c0 = buf.get(0)
+                    let c1 = buf.get(1)
+                    let c2 = buf.get(2)
+                    let c3 = buf.get(3)
+                    let c4 = buf.get(4)
+                    if (c0 == 100 && c1 == 97 && c2 == 116 && c3 == 97 && c4 == 58) {
+                        is_data = true
+                    }
+                }
+                if (is_data) {
+                    var start = 5
+                    if (n > 5) {
+                        let c5 = buf.get(5)
+                        if (c5 == 32) {
+                            start = 6
+                        }
+                    }
+                    let value_len = n - start
+                    let held = state.get(3) + value_len
+                    if (state.get(1) == 0 && held > event_limit()) {
+                        state.set(1, 1)
+                        ev.clear()
+                    }
+                    if (state.get(1) == 0) {
+                        if (state.get(0) == 1) {
+                            ev.push(10)
+                        }
+                        var k = start
+                        while k < n {
+                            let item = buf.get(k)
+                            ev.push(item)
+                            k = k + 1
+                        }
+                    }
+                    state.set(3, held)
+                    state.set(0, 1)
+                }
+            }
+            buf.clear()
+            continue
+        }
+        if (buf.len() >= event_limit()) {
+            // One line beyond the frame limit: keep draining, keep nothing.
+            state.set(1, 1)
+            state.set(2, 1)
+            buf.clear()
+            continue
+        }
+        buf.push(b)
+    }
+    return out
+}
+
+// A merged tool call of the current request.
+pub type Call {
+    index int
+    id Str
+    name Str
+    args Str
+    args_bytes int
+}
+
+pub fn new_call(index int, id Str, name Str) Call {
+    return Call { index: index, id: id, name: name, args: "", args_bytes: 0 }
+}
+
+// Everything one model request accumulated. `code` is the first failure
+// code ("" while the stream is well-formed); once set nothing is applied.
+pub type Acc {
+    text Str
+    text_bytes int
+    calls List<Call>
+    args_bytes int
+    finish Str
+    has_finish bool
+    done bool
+    code Str
+    live List<Str>
+}
+
+pub fn new_acc() Acc {
+    return Acc {
+        text: ""
+        text_bytes: 0
+        calls: List<Call>.new()
+        args_bytes: 0
+        finish: ""
+        has_finish: false
+        done: false
+        code: ""
+        live: List<Str>.new()
+    }
+}
+
+fn first_text(items List<Str>) Str {
+    if (items.len() == 0) {
+        return ""
+    }
+    return items.get(0).clone()
+}
+
+fn find_call(calls List<Call>, index int) int {
+    var i = 0
+    while i < calls.len() {
+        if (calls.get(i).index == index) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Applies one complete SSE event to the accumulator.
+pub fn acc_apply(a Acc, ev SseEvent) Acc {
+    var acc = a
+    if (acc.code != "") {
+        return acc
+    }
+    // Bytes after [DONE] are not part of the stream.
+    if (acc.done) {
+        return acc
+    }
+    if (ev.oversized) {
+        acc.code = "output_limit"
+        return acc
+    }
+    if (ev.bad_utf8) {
+        acc.code = "bad_stream_frame"
+        return acc
+    }
+    let data = ev.data
+    if (data == "[DONE]") {
+        acc.done = true
+        return acc
+    }
+    if (acc.has_finish) {
+        // A data frame after the finish reason contradicts the stream.
+        acc.code = "bad_stream_frame"
+        return acc
+    }
+    var texts = List<Str>.new()
+    var calls = List<CallFrag>.new()
+    var finish = List<Str>.new()
+    if (!parse_chunk(data, texts, calls, finish)) {
+        acc.code = "bad_stream_frame"
+        return acc
+    }
+    if (texts.len() > 0 && acc.text_bytes + ev.bytes > text_limit()) {
+        acc.code = "output_limit"
+        return acc
+    }
+    if (calls.len() > 0 && acc.args_bytes + ev.bytes > args_limit()) {
+        acc.code = "output_limit"
+        return acc
+    }
+    var t = 0
+    while t < texts.len() {
+        let piece_text = texts.get(t).clone()
+        let merged = acc.text + piece_text
+        acc.text = merged
+        let piece = "{\"text\":" + json_text(piece_text) + "}"
+        acc.live.push(piece.move)
+        t = t + 1
+    }
+    if (texts.len() > 0) {
+        acc.text_bytes = acc.text_bytes + ev.bytes
+    }
+    var i = 0
+    while i < calls.len() {
+        let frag = calls.get(i).clone()
+        var pos = find_call(acc.calls, frag.index)
+        if (pos < 0) {
+            // The first fragment carries the identity of the call.
+            if (!frag.has_id || !frag.has_name || frag.id.len() == 0 || frag.name.len() == 0) {
+                acc.code = "bad_stream_frame"
+                return acc
+            }
+            var dup = false
+            var j = 0
+            while j < acc.calls.len() {
+                if (acc.calls.get(j).id == frag.id) {
+                    dup = true
+                }
+                j = j + 1
+            }
+            if (dup) {
+                acc.code = "duplicate_tool_call_id"
+                return acc
+            }
+            let fresh = new_call(frag.index, frag.id.clone(), frag.name.clone())
+            acc.calls.push(fresh.move)
+            pos = acc.calls.len() - 1
+        } else {
+            let cur = acc.calls.get(pos).clone()
+            if ((frag.has_id && frag.id != cur.id) || (frag.has_name && frag.name != cur.name)) {
+                acc.code = "bad_stream_frame"
+                return acc
+            }
+        }
+        if (frag.bad_type) {
+            acc.code = "bad_stream_frame"
+            return acc
+        }
+        if (frag.has_args) {
+            let cur = acc.calls.get(pos).clone()
+            let merged = cur.args + frag.args
+            var next = cur
+            next.args = merged
+            acc.calls.set(pos, next.move)
+            let updated = acc.calls.get(pos).clone()
+            let piece = "{\"call_id\":" + json_text(updated.id.clone()) + ",\"arguments_delta\":" + json_text(frag.args.clone()) + "}"
+            acc.live.push(piece.move)
+        }
+        i = i + 1
+    }
+    if (calls.len() > 0) {
+        acc.args_bytes = acc.args_bytes + ev.bytes
+    }
+    if (finish.len() > 0) {
+        acc.finish = first_text(finish)
+        acc.has_finish = true
+    }
+    return acc
+}
+
+// Closes the request at the end of the transport: classifies what the
+// stream delivered before anything is committed or dispatched.
+pub fn acc_finish(a Acc, cancelled bool) Acc {
+    var acc = a
+    if (acc.code != "") {
+        return acc
+    }
+    if (cancelled) {
+        acc.code = "cancelled"
+        return acc
+    }
+    if (!acc.done || !acc.has_finish) {
+        // EOF (or an unfinished stream) without finish + [DONE].
+        acc.code = "stream_truncated"
+        return acc
+    }
+    if (acc.finish == "stop") {
+        if (acc.calls.len() > 0) {
+            acc.code = "bad_stream_frame"
+        }
+        return acc
+    }
+    if (acc.finish == "tool_calls") {
+        if (acc.calls.len() == 0) {
+            acc.code = "bad_stream_frame"
+            return acc
+        }
+        var i = 0
+        while i < acc.calls.len() {
+            let call = acc.calls.get(i).clone()
+            if (!is_object(call.args.clone())) {
+                acc.code = "bad_tool_args"
+                return acc
+            }
+            i = i + 1
+        }
+        return acc
+    }
+    acc.code = "unsupported_finish_reason"
+    return acc
+}

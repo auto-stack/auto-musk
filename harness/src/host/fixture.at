@@ -1,7 +1,8 @@
 // PLAN-108: the named fixture service provider and the shared host
-// lifecycle.
+// lifecycle. PLAN-109 splits it into `start_all` / `stop_all` so `run` can
+// hold the same lifecycle around a turn.
 //
-// `test.service` is the one provider this slice registers. Preparing it
+// Preparing a service
 // acquires exactly one instance resource; a prepared instance is handed to
 // the host and released by its matching stop. A failing prepare releases
 // its own partial resource and the host rolls back already-started services
@@ -17,7 +18,7 @@ use profile.model: Service, Setting
 use profile.text.has_token
 use profile.json.error_json
 
-fn emit(log_path Str, line Str) void {
+pub fn emit(log_path Str, line Str) void {
     if (log_path.len() > 0) {
         let _written = append_text(log_path.clone(), line.clone() + "\n")
     }
@@ -49,37 +50,65 @@ fn stop_reverse(log_path Str, resources List<int>, started List<Str>) void {
     }
 }
 
-pub fn start_once(services List<Service>, order List<Str>, secrets List<Str>) int {
+// Registered providers. `test.service` is the PLAN-108 lifecycle fixture;
+// the run providers are the PLAN-109 model, session and test-tool services.
+// An unregistered provider fails its prepare.
+pub fn known_provider(provider Str) bool {
+    if (provider == "test.service" || provider == "session.memory") {
+        return true
+    }
+    if (provider == "tools.probe" || provider == "model.script") {
+        return true
+    }
+    return provider == "model.http"
+}
+
+// Starts `order` in sequence. Preparing an instance acquires one resource
+// and hands it to the host; a failing prepare releases only its own.
+// Returns the failed id, or "" once every instance is started.
+pub fn start_all(services List<Service>, order List<Str>, resources List<int>, started List<Str>) Str {
     let log_path = get("MUSK_FIXTURE_LOG")
     let fail_spec = get("MUSK_FIXTURE_FAIL")
-    var resources = List<int>.new()
-    resources.push(0)
-    var started = List<Str>.new()
-    var failed = ""
     var i = 0
     while i < order.len() {
         let id = order.get(i).clone()
         let svc = find_service(services, id)
-        // Preparing an instance acquires its resource first.
         resources.set(0, resources.get(0) + 1)
         var bad = has_token(fail_spec.clone(), id.clone())
-        if (svc.provider != "test.service") {
+        if (!known_provider(svc.provider.clone())) {
             bad = true
         }
         if (bad) {
-            // The failing instance releases only what it acquired itself.
             resources.set(0, resources.get(0) - 1)
             emit(log_path.clone(), "fail:" + id)
-            failed = id
-            break
+            return id
         }
         emit(log_path.clone(), "start:" + id)
         started.push(id.move)
         i = i + 1
     }
+    return ""
+}
 
+// Releases started instances in reverse order; each gives back its resource.
+pub fn stop_all(resources List<int>, started List<Str>) void {
+    let log_path = get("MUSK_FIXTURE_LOG")
+    var r = started.len() - 1
+    while r >= 0 {
+        let id = started.get(r).clone()
+        resources.set(0, resources.get(0) - 1)
+        emit(log_path.clone(), "stop:" + id)
+        r = r - 1
+    }
+}
+
+pub fn start_once(services List<Service>, order List<Str>, secrets List<Str>) int {
+    var resources = List<int>.new()
+    resources.push(0)
+    var started = List<Str>.new()
+    let failed = start_all(services, order, resources, started)
     if (failed != "") {
-        stop_reverse(log_path.clone(), resources, started)
+        stop_all(resources, started)
         if (resources.get(0) != 0) {
             eprint(error_json("fixture_resource_leak", failed.clone(), "", "", List<Str>.new(), secrets))
             return 3
@@ -88,9 +117,9 @@ pub fn start_once(services List<Service>, order List<Str>, secrets List<Str>) in
         return 1
     }
 
-    emit(log_path.clone(), "host.ready")
-    stop_reverse(log_path, resources, started)
-    emit(log_path.clone(), "host.closed")
+    emit(get("MUSK_FIXTURE_LOG"), "host.ready")
+    stop_all(resources, started)
+    emit(get("MUSK_FIXTURE_LOG"), "host.closed")
     if (resources.get(0) != 0) {
         eprint(error_json("fixture_resource_leak", "", "", "", List<Str>.new(), secrets))
         return 3

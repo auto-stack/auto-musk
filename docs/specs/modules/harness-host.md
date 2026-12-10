@@ -25,7 +25,11 @@
 musk-next --help                                                        # 退出 0
 musk-next --home <dir> --profile <name> [--overlay <file>] inspect-config
 musk-next --home <dir> --profile <name> [--overlay <file>] start --once
+musk-next --home <dir> --profile <name> [--overlay <file>] run [--json] [--max-steps <n>] <prompt>
 ```
+
+`run`（PLAN-109）沿用本文的 profile 方言、准入和生命周期，在一个 turn 周围持有同一
+生命周期；它的参数、事件、模型协议和失败终态见 [harness run loop](harness-run-loop.md)。
 
 - 全局选项必须在子命令之前：子命令之后只接受 `--help` 与 `start` 的 `--once`，其余一律
   `bad_args`。`--home` 缺省为 `%LOCALAPPDATA%/AutoMuskNext`（验收一律
@@ -90,7 +94,9 @@ services: [
 | `missing_dependency` | `requires` 指向有效配置中不存在的 id | `id`（依赖方）、`missing` |
 | `dependency_cycle` | 依赖图有环 | `cycle`（实际环成员，首尾相同） |
 
-本阶段唯一注册的提供者是 `test.service`。激活顺序是依赖序（同层按组合位置），与
+PLAN-108 唯一注册的提供者是 `test.service`；PLAN-109 起为 `run` 另注册
+`session.memory`、`tools.probe`、`model.script`、`model.http`（见 [harness run loop](harness-run-loop.md)），
+未注册的提供者准备失败。激活顺序是依赖序（同层按组合位置），与
 `inspect-config` 的输出顺序不同。`start --once` 按准入给出的依赖序
 逐个准备实例：
 
@@ -103,7 +109,8 @@ services: [
   `fixture_resource_leak` 并退出 3——不依赖进程退出来兜底。
 - 事件一行一条，追加到 `MUSK_FIXTURE_LOG`（未设置时不写）。`MUSK_FIXTURE_FAIL`
   是逗号分隔的 id 列表，令对应 fixture 的准备失败。
-- 前台运行不派生子进程、不监听端口。
+- 前台运行不派生子进程、不监听端口。`run` 另持有宿主 I/O 服务的工作线程，只发起
+  loopback 的出站连接。
 
 ## 与旧版并存
 

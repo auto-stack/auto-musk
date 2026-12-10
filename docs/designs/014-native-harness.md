@@ -65,6 +65,8 @@ CLI / AutoUI 桌面 / 后续嵌入端
 
 PLAN-108 定型的实际入口：`python harness/prepare.py` 运行 `auto rust src/main.at`（`AUTO_ACE_RUST=ace`，多模块 A2R 包车道，入口所在目录为工程根，模块 id 取自相对路径），生成 `rust/src/{main.rs,generated.rs,a2x_runtime.rs}`；随后 `rustc --edition 2021 host/main.rs` 直接链接成独立的 `musk-next.exe`，无 Cargo 工作区和外部 crate。Auto 源通过 `std.process`、`std.file`、`std.env`、`std.json` 使用生成的平台运行时，手写 Rust 只有退出码壳。后继计划沿用这条构建链，现行命令与 profile 契约见 [harness host 规范](../specs/modules/harness-host.md)。
 
+PLAN-109 定型的平台接缝：该链上 Auto 源可用的是文件、环境、时钟、控制台和基础 JSON；`std.net` 未装配、`std.http` 符号缺失，没有线程、文件锁与同步，用户源的内联 Rust 也不被 profile 接受。HTTP 传输与取消令牌因此由手写 Rust 的宿主 I/O 服务承载，Auto 驱动通过运行目录内的请求/响应文件与之交换字节；循环、协议、事件和已提交事实仍全部在 Auto 源。Auto→Rust 链路公开这些能力后，应以直接绑定替换该接缝。实测的运行时特性（按字符索引是顺序扫描、工作预算与线程栈）和现行契约见 [harness run loop 规范](../specs/modules/harness-run-loop.md)。
+
 ## 4. 轮次、会话与恢复
 
 1. `Turn` 对应一次接纳的用户输入，包含一个或多个 `Step`。`Step` 对应已准备的模型请求及其工具结果。首版每步一次模型尝试，超限或失败以明确终态结束。

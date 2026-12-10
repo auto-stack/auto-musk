@@ -1,0 +1,109 @@
+// PLAN-109: the in-memory session store and the CLI event envelope.
+//
+// The store is the list of committed facts in commit order. `commit` is the
+// single publication boundary: the line is appended first and reaches
+// stdout only afterwards, so an event the CLI printed is always in the
+// log. The disk store of PLAN-110 adds write + sync ahead of the same
+// publication and keeps this projection.
+//
+// Envelope: `{"v":1,"seq":N,"event":…,"turn":T,"step":S,"data":{…}}`.
+// `seq` starts at 1 and has no gaps; a turn-level event carries
+// `"step":null` (pass -1). Realtime pieces are not committed facts: they
+// are published with `"seq":null` and never enter the store.
+//
+// Projection: the model request is rebuilt from committed events only —
+// `user/message`, `assistant/message`, `tool/result` — in commit order.
+
+use model.wire: member_string, member_raw, member_kind, json_text
+
+pub type Store {
+    lines List<Str>
+    names List<Str>
+    next_seq int
+}
+
+pub fn new_store() Store {
+    return Store {
+        lines: List<Str>.new()
+        names: List<Str>.new()
+        next_seq: 1
+    }
+}
+
+pub fn envelope(seq_text Str, name Str, turn int, step int, payload Str) Str {
+    var out = "{\"v\":1,\"seq\":" + seq_text
+    out = out + ",\"event\":" + json_text(name)
+    out = out + ",\"turn\":" + turn.to_string()
+    if (step < 0) {
+        out = out + ",\"step\":null"
+    } else {
+        out = out + ",\"step\":" + step.to_string()
+    }
+    out = out + ",\"data\":" + payload + "}"
+    return out
+}
+
+pub fn realtime_line(name Str, turn int, step int, piece Str) Str {
+    return envelope("null", name, turn, step, piece)
+}
+
+// Appends the committed fact, then publishes it.
+pub fn commit(s Store, name Str, turn int, step int, payload Str) Store {
+    var out = s
+    let line = envelope(out.next_seq.to_string(), name, turn, step, payload)
+    out.lines.push(line.clone())
+    let stored = name.clone()
+    out.names.push(stored.move)
+    out.next_seq = out.next_seq + 1
+    print(line)
+    return out
+}
+
+pub fn last_seq(s Store) int {
+    return s.next_seq - 1
+}
+
+// The `messages` array of the next model request.
+pub fn messages_json(s Store, system_prompt Str) Str {
+    var out = "["
+    var i = 0
+    var first = true
+    if (system_prompt.len() > 0) {
+        out = out + "{\"role\":\"system\",\"content\":" + json_text(system_prompt) + "}"
+        first = false
+    }
+    while i < s.lines.len() {
+        let name = s.names.get(i).clone()
+        let line = s.lines.get(i).clone()
+        let payload = member_raw(line, "data")
+        var item = ""
+        if (name == "user/message") {
+            item = "{\"role\":\"user\",\"content\":" + json_text(member_string(payload, "content")) + "}"
+        }
+        if (name == "assistant/message") {
+            let calls = member_raw(payload, "tool_calls")
+            var content = "null"
+            if (member_kind(payload, "content") == 4) {
+                content = member_raw(payload, "content")
+            }
+            item = "{\"role\":\"assistant\",\"content\":" + content
+            if (calls != "[]") {
+                item = item + ",\"tool_calls\":" + calls
+            }
+            item = item + "}"
+        }
+        if (name == "tool/result") {
+            item = "{\"role\":\"tool\",\"tool_call_id\":" + json_text(member_string(payload, "call_id"))
+            item = item + ",\"content\":" + json_text(member_string(payload, "content")) + "}"
+        }
+        if (item != "") {
+            if (!first) {
+                out = out + ","
+            }
+            out = out + item
+            first = false
+        }
+        i = i + 1
+    }
+    return out + "]"
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PLAN-108 explicit preparation entry for the `musk-next` native harness.
+"""PLAN-108/109 explicit preparation entry for the `musk-next` native harness.
 
 This is the build stage, not a daily test: it runs the Auto -> Rust generator,
 cold-links the binary and binds every input/output identity in
@@ -11,6 +11,7 @@ Steps (Windows):
   2. assert the A2R proof (engine=a2r, >=1 dispatch, 0 legacy)
   3. ``rustc --edition 2021 host/main.rs -o build/musk-next.exe``
   4. build the 42/44 two-module probes (negative control for stale output)
+     and check the PLAN-109 SSE fixtures against their hex twins
   5. write provenance: tool versions, hashes, commands, raw outputs
 
 Usage: python harness/prepare.py [--auto <auto.exe>] [--rustc <rustc>]
@@ -44,6 +45,7 @@ PROBE_UTIL = "pub fn twice(n int) int { return n * 2 }\n"
 SOURCE_PATHS = [
     "pac.at",
     "host/main.rs",
+    "host/io_service.rs",
     "src/main.at",
     "src/profile/builtin.at",
     "src/profile/effective.at",
@@ -53,7 +55,32 @@ SOURCE_PATHS = [
     "src/profile/text.at",
     "src/profile/validate.at",
     "src/host/fixture.at",
+    "src/host/run.at",
+    "src/host/bridge.at",
+    "src/agent/turn.at",
+    "src/model/wire.at",
+    "src/model/stream.at",
+    "src/model/provider.at",
+    "src/session/memory.at",
+    "src/tools/probe.at",
+    "fixtures/plan109/step-1.sse",
+    "fixtures/plan109/step-2.sse",
 ]
+GENERATED_PATHS = ["main.rs", "generated.rs", "a2x_runtime.rs"]
+
+# Versioned model fixtures: the scripted provider replays the hex twin of
+# each raw SSE file, so the two must describe the same bytes.
+SSE_FIXTURES = ["fixtures/plan109/step-1.sse", "fixtures/plan109/step-2.sse"]
+
+
+def check_sse_twins() -> None:
+    for rel in SSE_FIXTURES:
+        raw = HARNESS / rel
+        twin = raw.with_name(raw.name + ".hex")
+        if not twin.is_file():
+            raise PrepareError(f"{rel}: missing hex twin {twin.name}")
+        if twin.read_text(encoding="utf-8").strip() != raw.read_bytes().hex():
+            raise PrepareError(f"{rel}: hex twin does not match the SSE bytes; regenerate it")
 GENERATED_PATHS = ["main.rs", "generated.rs", "a2x_runtime.rs"]
 
 
@@ -175,6 +202,7 @@ def main() -> int:
             raise PrepareError(f"generator did not write {missing}")
         link_cmd = link(args.rustc, HARNESS / "host" / "main.rs", EXE, HARNESS, base, "musk-next")
         probes = build_probes(auto, base, BUILD / "probes")
+        check_sse_twins()
     except PrepareError as exc:
         print(f"prepare: {exc}", file=sys.stderr)
         return 1
@@ -188,7 +216,7 @@ def main() -> int:
         sources[rel] = sha256_file(path)
     provenance = {
         "schema": "musk.harness.provenance/1",
-        "plan": "PLAN-108",
+        "plan": "PLAN-109",
         "auto": {"path": str(auto), "sha256": sha256_file(auto),
                  "version": version.stdout.strip()},
         "rustc": {"command": args.rustc, "version": rustc_version.stdout.strip()},

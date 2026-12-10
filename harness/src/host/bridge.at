@@ -1,0 +1,137 @@
+// PLAN-109: the Auto side of the host I/O service.
+//
+// The service itself is handwritten Rust (`harness/host/io_service.rs`):
+// sockets, the shared cancel token and the console control signal. This
+// module is the only Auto code that talks to it, through published files in
+// the run directory the shell exports as `MUSK_NEXT_RUN_DIR`:
+//
+//   http/<id>.body, http/<id>.req     one request (body first, then marker)
+//   http/<id>.<k>.chunk               hex text of one socket read
+//   http/<id>.error, http/<id>.end    a non-2xx status; why the stream ended
+//   ctl/cancelled                     the shared cancel token, once observed
+//
+// Every read is a complete published file, so partial bytes never reach the
+// protocol layer. Without a run directory (the entry ran without the host
+// shell) `available()` is false and the HTTP provider reports that.
+
+use std.env.get
+use std.file.exists
+use std.file.read_text
+use std.file.write_text
+use std.path.join
+use std.time.now_ms
+use std.time.sleep_ms
+use profile.text.cp_at
+
+pub fn available() bool {
+    return get("MUSK_NEXT_RUN_DIR").len() > 0
+}
+
+pub fn cancel_requested() bool {
+    let root = get("MUSK_NEXT_RUN_DIR")
+    if (root.len() == 0) {
+        return false
+    }
+    return exists(join(root, join("ctl", "cancelled")))
+}
+
+fn hex_val(cp int) int {
+    if (cp >= 48 && cp <= 57) {
+        return cp - 48
+    }
+    if (cp >= 97 && cp <= 102) {
+        return cp - 87
+    }
+    return -1
+}
+
+// Hex text -> bytes. An empty list means "nothing published" or "not hex".
+pub fn bytes_of_hex(text Str) List<int> {
+    var out = List<int>.new()
+    var i = 0
+    let size = text.len()
+    while i + 1 < size {
+        let hi = hex_val(cp_at(text, i))
+        let lo = hex_val(cp_at(text, i + 1))
+        if (hi < 0 || lo < 0) {
+            return List<int>.new()
+        }
+        out.push(hi * 16 + lo)
+        i = i + 2
+    }
+    return out
+}
+
+pub fn read_bytes_file(path Str) List<int> {
+    if (!exists(path)) {
+        return List<int>.new()
+    }
+    let text = read_text(path)
+    return bytes_of_hex(text.trim())
+}
+
+// One open HTTP stream. `poll` returns the next state: either a published
+// chunk of bytes, or `ended` with the service's reason.
+pub type HttpStream {
+    dir Str
+    id Str
+    next int
+    ended bool
+    reason Str
+    bytes List<int>
+}
+
+pub fn http_open(url Str, body Str) HttpStream {
+    let root = get("MUSK_NEXT_RUN_DIR")
+    let dir = join(root, "http")
+    let id = "r" + now_ms().to_string() + "-" + root.len().to_string()
+    let _written = write_text(join(dir, id + ".body"), body)
+    let _marked = write_text(join(dir, id + ".req"), url + "\n")
+    return HttpStream {
+        dir: dir
+        id: id
+        next: 0
+        ended: false
+        reason: ""
+        bytes: List<int>.new()
+    }
+}
+
+pub fn http_poll(s HttpStream) HttpStream {
+    var out = s
+    // Each poll starts without bytes: a poll that finds nothing new must
+    // not hand the previous chunk to the protocol layer a second time.
+    out.bytes = List<int>.new()
+    if (out.ended) {
+        return out
+    }
+    let base = join(out.dir, out.id)
+    let chunk = base + "." + out.next.to_string() + ".chunk"
+    if (exists(chunk)) {
+        out.bytes = read_bytes_file(chunk)
+        out.next = out.next + 1
+        return out
+    }
+    let err = base + ".error"
+    if (exists(err)) {
+        out.ended = true
+        let status = read_text(err)
+        let reason = "http_" + status.trim()
+        out.reason = reason.move
+        return out
+    }
+    let end = base + ".end"
+    if (exists(end)) {
+        out.ended = true
+        let why = read_text(end)
+        out.reason = why.trim()
+        return out
+    }
+    sleep_ms(1)
+    return out
+}
+
+// Release the connection before its natural end (after `[DONE]`).
+pub fn http_close(s HttpStream) void {
+    let _closed = write_text(join(s.dir, s.id + ".close"), "1")
+}

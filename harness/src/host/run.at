@@ -1,0 +1,177 @@
+// PLAN-109: the `run` command — host lifecycle around one turn.
+//
+// `run` activates the admitted services with the PLAN-108 lifecycle (prepare
+// in dependency order, release in reverse, resource count checked before
+// exit), wires the run services into the driver between `host.ready` and
+// the release, and maps the turn's terminal state to an exit code.
+//
+// Run services are selected by provider, exactly one each of a model
+// provider (`model.script` | `model.http`) and `session.memory`; a
+// `tools.probe` service publishes the test tool. Missing or duplicated
+// entries are configuration failures (exit 2) and are reported before the
+// turn opens, so no model request is made.
+
+use std.env.get
+use profile.model: Service, Setting
+use host.fixture: emit, start_all, stop_all
+use profile.json: error_json
+use agent.turn: RunConfig, run_turn
+use model.provider: Provider
+use session.memory: new_store
+
+fn setting(svc Service, key Str) Str {
+    var i = 0
+    while i < svc.settings.len() {
+        let st = svc.settings.get(i).clone()
+        if (st.key == key) {
+            return st.value
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn parse_int(text Str, fallback int) int {
+    if (text.len() == 0) {
+        return fallback
+    }
+    var v = 0
+    var i = 0
+    while i < text.len() {
+        let c = text.char_at(i).to_codepoint()
+        if (c < 48 || c > 57) {
+            return fallback
+        }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+fn find_by_providers(services List<Service>, a Str, b Str, found List<int>) Service {
+    // Returns the single service whose provider is `a` or `b`; `found`
+    // counts the matches so the caller can reject zero or several.
+    found.set(0, 0)
+    var picked = Service {
+        id: ""
+        provider: ""
+        requires: List<Str>.new()
+        settings: List<Setting>.new()
+    }
+    var i = 0
+    while i < services.len() {
+        let svc = services.get(i).clone()
+        if (svc.provider == a || (b.len() > 0 && svc.provider == b.clone())) {
+            found.set(0, found.get(0) + 1)
+            picked = svc
+        }
+        i = i + 1
+    }
+    return picked
+}
+
+fn count_provider(services List<Service>, provider Str) int {
+    var n = 0
+    var i = 0
+    while i < services.len() {
+        if (services.get(i).provider.clone() == provider) {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn blank(text Str) bool {
+    var i = 0
+    while i < text.len() {
+        let c = text.char_at(i).to_codepoint()
+        if (c != 32 && c != 9 && c != 10 && c != 13) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn run_once(services List<Service>, order List<Str>, secrets List<Str>, input Str, max_steps_override int) int {
+    var resources = List<int>.new()
+    resources.push(0)
+    var started = List<Str>.new()
+    let failed = start_all(services, order, resources, started)
+    if (failed != "") {
+        stop_all(resources, started)
+        if (resources.get(0) != 0) {
+            eprint(error_json("fixture_resource_leak", failed.clone(), "", "", List<Str>.new(), secrets))
+            return 3
+        }
+        eprint(error_json("service_start_failed", failed.clone(), "", "", List<Str>.new(), secrets))
+        return 1
+    }
+    emit(get("MUSK_FIXTURE_LOG"), "host.ready")
+
+    var code = 0
+    if (blank(input)) {
+        // Refused before the turn opens: no request is made.
+        eprint(error_json("bad_input", "", "prompt", "", List<Str>.new(), secrets))
+        code = 2
+    } else {
+        var found = List<int>.new()
+        found.push(0)
+        let model = find_by_providers(services, "model.script", "model.http", found)
+        let model_count = found.get(0)
+        let session_count = count_provider(services, "session.memory")
+        var config_code = ""
+        var config_id = ""
+        if (model_count == 0) {
+            config_code = "missing_run_service"
+            config_id = "model"
+        }
+        if (model_count > 1) {
+            config_code = "duplicate_run_service"
+            config_id = "model"
+        }
+        if (session_count == 0 && config_code == "") {
+            config_code = "missing_run_service"
+            config_id = "session"
+        }
+        if (session_count > 1 && config_code == "") {
+            config_code = "duplicate_run_service"
+            config_id = "session"
+        }
+        if (config_code != "") {
+            eprint(error_json(config_code, config_id, "", "", List<Str>.new(), secrets))
+            code = 2
+        } else {
+            var max_steps = parse_int(setting(model, "max_steps"), 8)
+            if (max_steps_override > 0) {
+                max_steps = max_steps_override
+            }
+            let cfg = RunConfig {
+                model: setting(model, "model")
+                system_prompt: setting(model, "system_prompt")
+                max_steps: max_steps
+                with_tools: count_provider(services, "tools.probe") > 0
+            }
+            var fixed = cfg
+            if (fixed.model.len() == 0) {
+                fixed.model = "fixture-model"
+            }
+            let prov = Provider {
+                name: model.provider
+                url: setting(model, "url")
+                script_dir: setting(model, "script_dir")
+            }
+            let store = new_store()
+            code = run_turn(input, fixed, prov, store)
+        }
+    }
+
+    stop_all(resources, started)
+    emit(get("MUSK_FIXTURE_LOG"), "host.closed")
+    if (resources.get(0) != 0) {
+        eprint(error_json("fixture_resource_leak", "", "", "", List<Str>.new(), secrets))
+        return 3
+    }
+    return code
+}
