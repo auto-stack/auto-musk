@@ -9,7 +9,7 @@
 
 ## 结论
 
-**needs_fix**（reviewed_commit `24e85a5`；**当前结论见文末[修复轮 1 复审](#修复轮-1-复审repair-round-1)（reviewed_commit `c1212cb`）：仍 needs_fix——F-1 修复不完整，chunked 剩余字节数未跟踪**）。四条 AC 的验收证据全部以本会话亲手执行成立（AC-01–04 详见表），20 个新增用例 4 轮全绿、逐例最慢 4.719 s，T-05 规定的三项复放（完整参数无 DONE 负控、经控制入口的真实取消、第二请求重建）全部独立复验通过，自设的 10 项区分性反例中 8 项符合契约。但存在 **1 个 S2 契约内缺陷（F-1：宿主 I/O 服务的 chunked 解码按单次 socket 读独立解析，任何跨读边界的 chunked 块自第二读起整段丢字节，30 057 字节合法流只送达 3 937 字节，终态误报 `stream_truncated`）**，规范明文声称支持 "identity 与 chunked"，已提交的 chunked 用例因分块与读边界恰好对齐而未暴露；另有 1 个 S3 规范精度缺口（F-2：`[DONE]` 之后的数据帧被静默忽略，而规范 `bad_stream_frame` 条件字面含 "finish 之后还有数据帧"）与 1 个 S4 用法边界（F-3：`--max-steps ""` 被当作未提供）。修复面小且局部（`io_service.rs` 的 body 缓冲跨读保持），不影响本会话已取得的其余证据；修复轮须回放 CE-F 与现有 chunked/identity 对照。
+**needs_fix**（reviewed_commit `24e85a5`；**当前结论见文末[修复轮 2 复审](#修复轮-2-复审repair-round-2末轮)（reviewed_commit `f95eadd`）：pass——F-1 系以字节精确判据收口，仅余非阻塞 standing limits**）。四条 AC 的验收证据全部以本会话亲手执行成立（AC-01–04 详见表），20 个新增用例 4 轮全绿、逐例最慢 4.719 s，T-05 规定的三项复放（完整参数无 DONE 负控、经控制入口的真实取消、第二请求重建）全部独立复验通过，自设的 10 项区分性反例中 8 项符合契约。但存在 **1 个 S2 契约内缺陷（F-1：宿主 I/O 服务的 chunked 解码按单次 socket 读独立解析，任何跨读边界的 chunked 块自第二读起整段丢字节，30 057 字节合法流只送达 3 937 字节，终态误报 `stream_truncated`）**，规范明文声称支持 "identity 与 chunked"，已提交的 chunked 用例因分块与读边界恰好对齐而未暴露；另有 1 个 S3 规范精度缺口（F-2：`[DONE]` 之后的数据帧被静默忽略，而规范 `bad_stream_frame` 条件字面含 "finish 之后还有数据帧"）与 1 个 S4 用法边界（F-3：`--max-steps ""` 被当作未提供）。修复面小且局部（`io_service.rs` 的 body 缓冲跨读保持），不影响本会话已取得的其余证据；修复轮须回放 CE-F 与现有 chunked/identity 对照。
 
 ## AC → 证据对照
 
@@ -153,3 +153,44 @@
 2. Plan §9 增补终审与修复轮 `stage: review` 回执（调度者在主检出办理）。
 3. rebase 后 `wt-guard.ps1` clean、`--ff-only` 快进合回、worktree 与分支清理、组目录删除。
 4. M1 路线归档路径落地、正式交付报告、scratch（`plan-artifacts/plan-109/review`）清理。
+
+---
+
+# 修复轮 2 复审（repair round 2，末轮）
+
+- 范围：修复提交 `f95eadd`（"count down a split chunked block and retry a contested publish"），针对 R1-F-A（S2）、R1-F-C、R1-F-D③ 与 R1-F-B 的候选机制；对既有 AC 做回归复验。`git log c1212cb..f95eadd` 恰一个修复提交，树除未跟踪 `tests/__pycache__/` 外干净，实现零改动。
+- **reviewed_commit `f95eadd2c83f16eb8a948b75ee371e1580e404fe`**。复审人同前两轮（独立终审上下文），限制同前；对抗输入仍由 `plan-artifacts/plan-109/review/ce_109_r2.py`（本轮新增 N3 系列）驱动。
+- 依赖身份（本会话实测）：工具链同前；`musk-next.exe` sha256 **`df5c745133f9aa16d5b37665259fff08a57cc733ba14af4a1d4fae26b02f9fad`**（1 516 544 字节）——与 work 回执逐字节相同；provenance 与 `f95eadd` 提交源相符，无陈旧（prepare 未重跑、按规约复用绑定产物）。
+
+## 修复逐项核验（修复轮 1 → 本轮实测）
+
+| 项 | 声称 | 本会话实测 | 判定 |
+|---|---|---|---|
+| R1-F-A | `push` 对跨读块按剩余字节数截取（`self.size = Some(size - take)`） | **全部复放转绿且字节精确**：R2-11 → exit 0、content "AABB"、发布 **174 = b1+b2 精确**（修复轮 1 为 20 字节/`io`）；R2-12 → exit 0、174 精确（原 78/`io`）；R2-3（单块差 1 字节）→ 发布 **95 精确**（原 102 溢出）；CE-F → 发布 **30094 = SSE 体长精确**（原 30101，7 字节溢出消失）、content 30000 字符。新对抗例：N3-1b 三个连续块各"差 1 字节"跨读（150 ms 强制分离读）→ exit 0、content "AABBCC"、发布 253 精确；N3-2b 块尾 CRLF 与下一 size 行+下一块同读 → 同；N3-3 拆分块尾与两个后继块同读 → 发布 269 精确；N3-4/R2-7 截断块 → 已到字节照常发布（50）、终态 `stream_truncated`。判据灵敏度跨二进制成立：同一 R2-11/12 在 `c1212cb` 产物上红、在 `f95eadd` 产物上绿 | ✅ **收口** |
+| R1-F-C | 规范失败表补 `stream_io_error` | 规范 diff 落账："连接中断或读写出错；chunked 分帧畸形（大小行非法、超过 4 MiB 的块、块尾不是 CRLF）"——三个条件均在解码器中有对应实现且 R2-10 实测吻合；同处补记 "trailer 丢弃、终止块前断开时已读块内字节照常交付"（R2-6/R2-7 实测一致） | ✅ 收口 |
+| R1-F-D③ | `test_v02_large_blocks_cross_socket_reads` 改为敏感形状 | 30 KB content 块（跨读）+ 10 ms 后独立的 stop 帧 + `[DONE]`（各自成块），chunked 与 identity 双路，断言 content = 30000×"x"+"完成"——旧解码器在该形状下必然损坏第二块 size 行（R2-11 同形已证红），新形状 institutionalize 了倒计时不变量；套件 4 轮全绿（1.022/1.017/… s） | ✅ |
+| R1-F-B | publish 竞争丢失假设：`publish()` 失败曾静默返回丢 chunk；现重试 16 次 × 2 ms、尝试间删除 tmp | 机制审查见下节。**判定：作为同类危害（静默丢 chunk）的加固成立，但与首轮记录的观察证据不符**——那次观察中 chunk 文件在（95 字节完整、end=eof）而 CLI 终态 `stream_truncated`；publish 丢弃只会让 chunk 缺席，不会让已发布的完整 chunk 误报截断。故 **R1-F-B 仍为未复现的未解释观察**（work 25+25 次、本会话 66 次 + 本轮套件/探针数十次均 0 复现），如实记为 standing limit，不作为缺陷 | ✅ 加固成立；观察项保持 open |
+
+## publish 重试的风险审查（work 请求项）
+
+- **顺序**：`serve_stream` 单线程顺序发布 chunk k、k+1…；重试只推迟同线程的后续发布，Auto 侧按递增 index 轮询、只有见到 k 才读 k——不可能乱序。`.end` 恒在全部 chunk 之后发布。
+- **关停**：重试上界 16×2 ms ≈ 32 ms/次，且 cancel/stop 在每次发布之间检查；`finish()` join worker 的额外等待有界。病态上界（64 KiB 事件 = 512 chunk 且每次发布都竞争满 32 ms）≈ 16 s 延迟——需要外部扫描器持续占用每一个 tmp 文件才成立，实际不可达；不构成挂起。
+- **永久失败的 Auto 侧视角**：16 次全败后 `publish` 仍静默放弃 → chunk k 永不出现 → Auto 停在 k 轮询（无 `.error`/`.end`），运行挂起直至调用方取消——与修复前相同的残余失效模式，仅概率降低 16×。**S4 建议**（不阻塞）：放弃时改为结束流并以 `io` 原因发布 `.end`，让 CLI 得到 `stream_io_error` 而非无限等待。tmp 每次尝试由 `File::create` 截断、写后即关、改名前已闭合，attempt 间 `remove_file`——无句柄泄漏。
+- **顺带观察（S4，外观性）**：`.end` 原因相对进程结束存在竞态——若 Auto 在服务线程观察到 `.close` 之前完成并退出，`finish()` 置位取消令牌，`end` 文件会记 `cancelled` 而非 `eof`（N3-1 首轮实测命中一次）。事件流与退出码不受影响（契约在 CLI 侧），`.end` 是传输侧诊断；如后续有消费者依赖 `.end` 原因再立任务。
+
+## 本轮实测命令与计时（占用如实记录）
+
+- 占用：开工时他方 4–6 个 cargo/rustc/nextest，10 s 粒度有界 until 循环等待至归零后开工；计时均为空窗。
+- `python tests/test_109_agent_loop.py`：**4 次全部 21/21 OK**（总 17.150s / 17.688s 及另两次；逐例最慢 `…assistant_text` **3.978s / 4.230s**，`…text_under_the_limit` 2.881/2.997s，新形状 `test_v02_large_blocks_cross_socket_reads` **1.022s**）——全部 ≤10s 门。
+- `python tests/test_108_native_harness.py`：**18/18 OK**（1.439s）。
+- 探针 19 例（R2-1…12 + CE-F/B/H + N3 系列，含修正后的 N3-1b/N3-2b）：单例 ≤0.55s，全部符合上表。
+
+## 结论（修复轮 2，末轮）
+
+**pass**（reviewed_commit `f95eadd`）。R1-F-A 以字节精确判据收口（跨二进制红→绿：R2-11/12 在 `c1212cb` 产物失败、在 `f95eadd` 产物通过，且新增发布总量=载荷精确核对）；R1-F-C 规范落账与实现一致；R1-F-D③ 测试形状不再不敏感；publish 重试经风险审查无乱序/挂起/句柄问题。AC-01–04 以本会话四轮套件与探针证据成立，无回归。**随 pass 一并记录的 standing limits（均非阻塞）**：① R1-F-B 一次性观察仍未解释、未复现（work 50 次、本会话 ≥66 次 0 复现）——publish 加固属同类危害的合理防御但不解释该证据，若再现以 Auto 侧轮询决策日志为首要定位手段；② publish 永久失败仍静默（建议改为以 `io` 收束，见上）；③ `.end` 原因的完成/取消竞态（外观性）；④ `leftover()` 不可达分支保留。AC-02 的 chunked 支持声明自此以跨读对抗证据成立。
+
+## 剩余收口门（merge 所有）
+
+1. Plan §9 增补终审与两轮修复 `stage: review` 回执（调度者在主检出办理）。
+2. rebase 后 `wt-guard.ps1` clean、`--ff-only` 快进合回、worktree 与分支清理、组目录删除。
+3. M1 路线归档路径落地、正式交付报告、scratch（`plan-artifacts/plan-109/review`）清理。
