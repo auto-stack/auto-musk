@@ -194,18 +194,12 @@ fn skill_snapshot_missing_source_hard_fails() {
     assert!(musk::relay::plan_contract::snapshot_plan_skills(td.path()).is_err());
 }
 
-/// 真源技能指纹（AC-01 live 证据）：从仓内 .agents/skills 快照——四份内容
+/// 真源技能指纹（AC-01 live 证据）：从 auto-ai 技能包快照——四份内容
 /// 存在、hash 与磁盘字节一致、mid-run 二次快照稳定。
 #[test]
 #[serial]
 fn real_skill_snapshot_matches_disk_bytes() {
-    // 构建期仓库根：backend/crates/musk → 上三级 = 仓根。
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("..");
-    let src = repo.join(".agents").join("skills");
-    assert!(src.is_dir(), "vendored skills must exist at {}", src.display());
+    let src = musk::relay::plan_contract::plan_skills_source_root().expect("auto-ai skills");
     let snap = musk::relay::plan_contract::snapshot_plan_skills(&src).expect("snapshot ok");
     for name in musk::relay::plan_contract::PLAN_SKILLS {
         let entry = &snap.skills[name];
@@ -216,6 +210,33 @@ fn real_skill_snapshot_matches_disk_bytes() {
     // 快照幂等：重跑一致（中途技能不变则 hash 不变）。
     let snap2 = musk::relay::plan_contract::snapshot_plan_skills(&src).unwrap();
     assert_eq!(snap.hashes(), snap2.hashes());
+}
+
+#[test]
+fn serve_syncs_all_auto_ai_skills_and_support_files() {
+    let config = tempfile::tempdir().unwrap();
+    musk::builtin_skills::sync_builtin_skills(config.path());
+    let src = auto_ai_agent::skill::auto_plan_skills_dir();
+    let installed = config.path().join("skills");
+    for package in std::fs::read_dir(src).unwrap() {
+        let package = package.unwrap();
+        let name = package.file_name();
+        if !name.to_string_lossy().starts_with("auto-plan-") {
+            continue;
+        }
+        let file = package.path().join("SKILL.md");
+        assert_eq!(
+            std::fs::read(file).unwrap(),
+            std::fs::read(installed.join(name).join("SKILL.md")).unwrap()
+        );
+    }
+    assert_eq!(std::fs::read_dir(&installed).unwrap().count(), 7);
+    assert!(installed
+        .join("auto-plan-work/references/test-discipline.md")
+        .is_file());
+    assert!(installed
+        .join("auto-plan-merge/scripts/artifact_retention.py")
+        .is_file());
 }
 
 /// 相位模板消费冻结技能：完整快照 → 技能全文+hash 注入；空快照 → 阻断

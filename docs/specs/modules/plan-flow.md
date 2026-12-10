@@ -111,14 +111,13 @@ spec-impact 三字段）是四职业协作的唯一契约：advisor 产出 §0-�
 
 ## 产品内技能自带与轮次续跑（PLAN-092 SD-03/04）
 
-**技能真源与分发**：auto-plan 四技能（new/work/review/merge）以仓内
-`.agents/skills/` 为单一维护点（与 ZCode 侧同文件）；`musk serve` 启动
-序列（`builtin_skills::sync_builtin_skills`）把四技能**幂等**同步到
-`<config_dir>/skills/auto-plan-*/`（内容相同跳过、不同覆盖——真源单一
-策略；源解析 `MUSK_SKILLS_DIR` env → CWD → 构建期仓根，缺源 warn 不阻断
-serve）。产品 agent 侧无需额外拾取机制：`build_agent_from_mode` **每次
-run 重建 agent 即重扫**技能目录（`MUSK_CONFIG_DIR` 覆盖时经
-`autoos_skills_dir` 与分发目标单源），serve 同步的新技能下一次运行即可见。
+**技能真源与分发**由 auto-ai 的
+[`.agents/skills/`](https://github.com/auto-stack/auto-ai/tree/main/.agents/skills)
+维护。`musk serve` 将七个技能幂等同步到 `<config_dir>/skills/`，
+内容相同则跳过，内容变化则覆盖。启动分发与 Plan 阶段快照共用源解析顺序，
+先使用有效的 `MUSK_SKILLS_DIR` 显式覆盖，再使用构建依赖的 auto-ai 技能目录。
+缺源时 serve 告警，Plan 阶段快照返回错误。`build_agent_from_mode` 每次重建
+agent 都重新扫描用户技能目录，`MUSK_CONFIG_DIR` 同时覆盖分发和扫描目标。
 
 **会话侧整链编排（auto-plan-goal）**：四相位技能各自以 handoff 收尾，默认由
 用户逐段点名下一步；`auto-plan-goal` 把「work → review → 有限修复 → merge」
@@ -126,10 +125,8 @@ run 重建 agent 即重扫**技能目录（`MUSK_CONFIG_DIR` 覆盖时经
 /auto-plan-goal 完成计划 NNN` 目标即可跑完整链。约束：每阶段仍以 skill 工具
 加载对应相位技能全文执行——编排技能不复制、不弱化相位纪律，只决定何时与
 是否；它与 relay `plan` 流（`PlanControl` 单写者路由）是**互斥入口**，同一
-计划不得同时由 relay run 与会话编排驱动（双写计划文件）。它不参与相位快照
-注入与 serve 分发（`plan_contract::PLAN_SKILLS` 与 `BUILTIN_SKILLS` 仍为四件）
-——产品内会话已有 relay 自动路由，goal 编排面向直接加载 `.agents/skills` 的
-宿主会话（如 DSH）。
+计划不得同时由 relay run 与会话编排驱动（双写计划文件）。serve 分发包含
+`auto-plan-goal`，Plan 阶段快照只冻结 new、work、review、merge 四个阶段技能。
 
 **技能驱动的轮次续跑契约**：agent 经 skill 工具加载技能内容后，轮次必须
 续跑至产出或显式报错——静默中断（无后续块、无 write、无错误）即缺陷。

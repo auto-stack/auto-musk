@@ -73,7 +73,6 @@ export async function runDemo({ runId, autoExe, muskExe, ports, aaidUrl, rounds,
     runRoot, ports, muskExe, autoExe,
     workspaceDir: repoDir, projectDir: root, aaidUrl,
     extraServeEnv: {
-      MUSK_SKILLS_DIR: path.join(root, '.agents', 'skills'),
       MUSK_PLAN_WORKTREE_ROOT: wtRoot,
       // 65536（t12-real-08 实证:32768 下 execute 相位 coder 两次截断→
       // 续做预算尽响亮停;部署吞吐旋钮,非有界修复上限,随收据记录）

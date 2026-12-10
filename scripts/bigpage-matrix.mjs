@@ -66,7 +66,7 @@ let vmPid = null, vmDied = false, cleaningUp = false;
 try {
   const serve = spawn(MUSK_EXE, ["serve", "--workdir", workdir], {
     cwd: workdir, env: { ...process.env, MUSK_SERVE_PORT: String(PORT), MUSK_CONFIG_DIR: home,
-      MUSK_SKILLS_DIR: path.join(REPO, ".agents", "skills"), MUSK_PLAN_MAX_TOKENS: "65536",
+      MUSK_PLAN_MAX_TOKENS: "65536",
       AAID_URL: "http://127.0.0.1:17654", AUTO_EXE: AUTO_EXE, RUST_MIN_STACK: "16777216" },
     stdio: ["ignore", "ignore", "ignore"], shell: false });
   procs.push(serve.pid);

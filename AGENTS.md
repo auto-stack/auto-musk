@@ -57,6 +57,8 @@ git branch -d <name>              # 删掉对应的开发分支
 
 ### 与 plan 流程的分工
 
+auto-plan 技能由 auto-ai 仓库的 `.agents/skills/` 维护。
+
 先用 `/auto-plan:design` 讨论涉及长期设计或多个交付切片的需求，维护 Design 与
 Roadmap。设计明确的局部变更可以直接用 `/auto-plan:new`。路线记录 Plan 的顺序与
 前置，Plan 自包含实施、测试设计、验收和跟踪。长期设计、路线、计划、正式复审和

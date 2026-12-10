@@ -75,7 +75,7 @@ impl SkillSnapshot {
 }
 
 /// Snapshot the four auto-plan skills from a trusted source root (the
-/// repository's `.agents/skills/`). Missing or unreadable skills are hard
+/// auto-ai package or explicit override). Missing or unreadable skills are hard
 /// failures — the product plan flow must never silently run on a stale
 /// inline template (§5.1).
 pub fn snapshot_plan_skills(source_root: &Path) -> Result<SkillSnapshot, String> {
@@ -110,33 +110,10 @@ pub fn snapshot_plan_skills(source_root: &Path) -> Result<SkillSnapshot, String>
     Ok(SkillSnapshot { skills })
 }
 
-/// Resolve the trusted skills source root using the same chain as
-/// `builtin_skills::skills_source_root` (env → CWD → build-time repo root),
-/// kept as a separate function so the contract module does not depend on
-/// serve-time sync state.
+/// Use the same source as serve-time distribution, independently of sync state.
 pub fn plan_skills_source_root() -> Result<std::path::PathBuf, String> {
-    if let Ok(dir) = std::env::var("MUSK_SKILLS_DIR") {
-        let p = std::path::PathBuf::from(dir);
-        if p.is_dir() {
-            return Ok(p);
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let p = cwd.join(".agents").join("skills");
-        if p.is_dir() {
-            return Ok(p);
-        }
-    }
-    let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("..")
-        .join(".agents")
-        .join("skills");
-    if p.is_dir() {
-        return Ok(p);
-    }
-    Err("plan skills source root not found (MUSK_SKILLS_DIR / CWD / build-time repo)".into())
+    crate::builtin_skills::skills_source_root()
+        .ok_or_else(|| "plan skills source root not found (MUSK_SKILLS_DIR / auto-ai)".into())
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

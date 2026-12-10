@@ -1,13 +1,11 @@
-//! PLAN-092 T-03: auto-plan 技能产品自带——musk 为真源，serve 为分发点。
+//! Legacy Musk distribution of the auto-plan skills owned by auto-ai.
 //!
-//! 产品内 agent（aaid）只扫 `<config>/autoos/skills/`（全局技能目录）；
-//! 仓内 `.agents/skills/auto-plan-*` 是 ZCode 侧与产品的单一维护点。serve
-//! 启动时把内置技能幂等同步过去：目标存在且内容相同则跳过，不同则覆盖
-//! （真源单一策略，PLAN-092 §10-3 默认）。源目录缺失仅 warn 不阻断 serve。
+//! Serve syncs the package into the user skills directory scanned by the agent.
+//! Unchanged files are skipped. Missing sources are reported without blocking serve.
 
 use std::path::{Path, PathBuf};
 
-/// Vendored 技能名（仓内 `.agents/skills/` 真源，缺一即 warn）。
+/// The skills distributed by the legacy serve entry point.
 const BUILTIN_SKILLS: [&str; 7] = [
     "auto-plan-design",
     "auto-plan-new",
@@ -18,33 +16,18 @@ const BUILTIN_SKILLS: [&str; 7] = [
     "auto-plan-regress",
 ];
 
-/// 解析 vendored 技能源根：`MUSK_SKILLS_DIR` env → 运行 CWD `.agents/skills`
-/// → 构建期仓库（CARGO_MANIFEST_DIR 回溯仓根；exe 异地运行时兜底）。
-fn skills_source_root() -> Option<PathBuf> {
+/// Resolve an explicit override or the auto-ai package used by this build.
+pub(crate) fn skills_source_root() -> Option<PathBuf> {
     if let Ok(dir) = std::env::var("MUSK_SKILLS_DIR") {
         let p = PathBuf::from(dir);
         if p.is_dir() {
             return Some(p);
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        let p = cwd.join(".agents").join("skills");
-        if p.is_dir() {
-            return Some(p);
-        }
-    }
-    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("..")
-        .join(".agents")
-        .join("skills")
+    auto_ai_agent::skill::auto_plan_skills_dir()
         .canonicalize()
-        .ok();
-    match p {
-        Some(p) if p.is_dir() => Some(p),
-        _ => None,
-    }
+        .ok()
+        .filter(|path| path.is_dir())
 }
 
 /// 递归比较拷贝：内容相同跳过，不同/缺失覆盖。返回实际写入文件数。
@@ -90,7 +73,7 @@ pub fn sync_builtin_skills(config_dir: &Path) {
     let src_root = match skills_source_root() {
         Some(p) => p,
         None => {
-            tracing::warn!("builtin skills source not found (.agents/skills) — sync skipped");
+            tracing::warn!("auto-plan skills not found (MUSK_SKILLS_DIR / auto-ai) — sync skipped");
             return;
         }
     };

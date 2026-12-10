@@ -9,8 +9,8 @@
 //   L3  账本损坏 → 交付在 refresh 处响亮 blocked：run 失败、计划不归档、
 //       收据无 delivered（不把故障当通过）。
 //
-// 隔离：每场景独立临时演示仓（真 git init）+ MUSK_CONFIG_DIR /
-// MUSK_SKILLS_DIR / MUSK_PLAN_WORKTREE_ROOT 全部指向临时目录 + 独占端口
+// 隔离：每场景独立临时演示仓（真 git init）+ 临时 MUSK_CONFIG_DIR /
+// MUSK_PLAN_WORKTREE_ROOT + 独占端口。技能使用构建依赖的 auto-ai 包
 // （默认 18080 起探测）+ owned serve 进程（退出即收）。不触碰 8080 共享
 // serve、不清空既有 tmp/demo 目录。
 //
@@ -101,7 +101,6 @@ async function startScenario(tag) {
   fs.mkdirSync(cfg); fs.mkdirSync(wtRoot);
   const env = {
     MUSK_CONFIG_DIR: cfg,
-    MUSK_SKILLS_DIR: path.join(ROOT, '.agents', 'skills'),
     MUSK_PLAN_WORKTREE_ROOT: wtRoot,
     // 部署配置：live 相位输出预算（thinking 模型单响应消耗大；16384
     // 在 execute 相位两次截断实录）。有效值随收据记录。
