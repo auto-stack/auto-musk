@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-109
-status: drafting
+status: execution_done
 feature_name: 原生 Agent 循环与流式模型接口
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-10T18:52:10+08:00
-plan_revision: 2
-current_step: 0
+updated_at: 2026-12-11T12:40:00+08:00
+plan_revision: 3
+current_step: 4
 total_steps: 5
 supersedes_spec_components: []
 new_spec_components:
@@ -110,25 +110,64 @@ V-04 的活动流在收到首个实时增量后用 fixture 专用控制入口触
 
 ## 7. 验收标准
 
-- [ ] AC-01 实际 CLI 能用同一模型契约切换脚本化模型和真实 HTTP/SSE 适配器。
-- [ ] AC-02 一次工具步骤后真实第二请求从已结算历史重建，模型协议与 CLI 事件相符。
-- [ ] AC-03 无效、失败和有界退出的每项负控能区分终态，无重复分派。
-- [ ] AC-04 进行中的请求可取消和回收，已提交事实与实时分片有明确边界。
+- [x] AC-01 实际 CLI 能用同一模型契约切换脚本化模型和真实 HTTP/SSE 适配器。（work：`test_v01_same_contract_script_and_http`）
+- [x] AC-02 一次工具步骤后真实第二请求从已结算历史重建，模型协议与 CLI 事件相符。（work：`test_v02_lf_fixture_second_request_and_event_order`、`test_v02_crlf_byte_splits_comments_and_chunked`）
+- [x] AC-03 无效、失败和有界退出的每项负控能区分终态，无重复分派。（work：`Negative` 12 例）
+- [x] AC-04 进行中的请求可取消和回收，已提交事实与实时分片有明确边界。（work：`test_v04_cancel_releases_the_stream`；独立复审待 T-05）
 
 ## 8. 执行步骤
 
 计划 worktree `D:/autostack/.wt/musk-109/auto-musk`，分支 `plan-109-dev`。开工时登记任务、派工、前置与 V 编号。Flash 为 DeepSeek Flash，先定型由负责人或资深工程师处理，独立复审使用不同于实施的上下文。
 
-- [ ] T-01 派工=先定型，前置 108 实际入口。负责人将 §5 信封、模型请求、内存 Store 和同一取消入口对应到冻结的实现文件/fixture，发现不一致在 T-02 之前处理（owner_stage: work，V-01–04）。
-- [ ] T-02 派工=Flash，前置 T-01。实现脚本化适配器、HTTP/SSE 桥和版本化请求/响应 fixture，验证 UTF-8/CRLF 切分、结束帧和参数合并（owner_stage: work，V-01–03）。
-- [ ] T-03 派工=Flash，前置 T-01、T-02 接口。实现 Auto TurnDriver 的准备、结算、限额和取消，绑定 110/111 消费的事件及调用身份（owner_stage: work，V-02–04）。
-- [ ] T-04 派工=Flash，前置 T-02、T-03。执行真实 CLI 和四类用例，记录第二次请求、实际取消及产物身份（owner_stage: work，V-01–04）。
+- [x] T-01 派工=先定型，前置 108 实际入口。负责人将 §5 信封、模型请求、内存 Store 和同一取消入口对应到冻结的实现文件/fixture，发现不一致在 T-02 之前处理（owner_stage: work，V-01–04）。
+- [x] T-02 派工=Flash，前置 T-01。实现脚本化适配器、HTTP/SSE 桥和版本化请求/响应 fixture，验证 UTF-8/CRLF 切分、结束帧和参数合并（owner_stage: work，V-01–03）。
+- [x] T-03 派工=Flash，前置 T-01、T-02 接口。实现 Auto TurnDriver 的准备、结算、限额和取消，绑定 110/111 消费的事件及调用身份（owner_stage: work，V-02–04）。
+- [x] T-04 派工=Flash，前置 T-02、T-03。执行真实 CLI 和四类用例，记录第二次请求、实际取消及产物身份（owner_stage: work，V-01–04）。
 - [ ] T-05 派工=独立复审，前置 T-04。复跑完整参数但无 DONE 的负控及真实取消，复查第二次请求并向 110/111 交付冻结提交（owner_stage: review，AC-01–04）。
 
 ## 9. 复审记录
 
 - stage: new，PLAN-109 r1，outcome: pass，next: work after PLAN-108。依据设计 §3–4、M1 和 DSH 冻结源码。实现证据待补。
 - stage: new，PLAN-109 r2，outcome: pass，next: work T-01 after PLAN-108。依据用户确认的开工审计修复范围、r1 锚定提交 `0914286` 和本次 §5–8。T-01 签收后将 T-02–04 交 Flash。
+- stage: work，PLAN-109 r3，outcome: execution_done，next: review T-05。实现提交 `24e85a5`，worktree `D:/autostack/.wt/musk-109/auto-musk`，分支 `plan-109-dev`，基线 `ef47c0e`。未修改任何依赖仓；Auto `auto 0.1.0+plan-890-verified-r7-t19-176-g5ad481d-dirty`（sha256 `ce22a346…`）、`rustc 1.98.0`；A2R 证明 `engine=a2r, a2r_dispatches=1, legacy_dispatches=0`，17 个模块。§5 的事件与协议语义未变。
+
+**T-01 核实结论（实现落点的等效本地修正，现行契约见 [harness run loop](../../specs/modules/harness-run-loop.md)）**
+
+- 108 构建链上 Auto 源可用的是 `std.file`、`std.env`、`std.time.sleep_ms`、`std.json.json_str` 与控制台；`std.net` 为 `module-missing`、`std.http` 为 `module-symbol` 缺失，没有线程、异步、文件锁与同步，用户源的 `#[rs]` 内联 Rust 不被 profile 接受（探针：`D:/autostack/plan-artifacts/plan-109/probe2`、`probe4`）。
+- 设计 §3 允许 Rust 承载 HTTP I/O，但没有 Auto→Rust 的调用通道。落点：手写 Rust 宿主 I/O 服务（`harness/host/io_service.rs`：loopback HTTP、共享取消令牌、控制台控制信号），Auto 驱动经运行目录内的请求/响应文件与之交换字节（`harness/src/host/bridge.at`）。循环、SSE 解析、事件信封、投影与已提交事实全部在 Auto 源。登记为上游工具链契约缺口。
+- 受控取消入口：控制文件 `<run>/ctl/cancel` 与控制台控制信号共用一个令牌；验收使用控制文件，控制台入口只做代码走查。
+- 运行时特性（实测，`probe2`）：`char_at` 为顺序扫描（8K 字符 324 ms、32K 字符 6.1 s），`split` 与标准 `json_str` 同为每段线性；`Str::len` 每次计数；列表上限 65 536 个元素；缺省工作预算约 400 万次调用；标准转义器按字符递归，约一千个带转义的字符即溢出 1 MiB 主线程栈。应对：宿主壳把缺省 `A2X_RT_BUDGET` 设为 2^30、Auto 入口跑在 64 MiB 栈的线程上、Windows 定时器分辨率 1 ms；长字符串的切片、无转义字面量和 JSON 转义改为按段 `find` 的线性路径；输出上限在字节层判定。
+- 语言面约束（决定模块形态）：带方法的类型不能是 `pub`，私有类型不能出现在 `pub fn` 签名里；结构体按值移动、跨模块不可变借用（`.mut` 在包面之外）；列表是唯一的跨模块可变单元；`list.get(i)` 的结果要先绑定再 `push`；`while true` 循环体不能以 `return` 结尾、其后的语句须可达；空块与丢弃的可变调用结果不可靠。
+
+**实施要点**
+
+- `harness/src/agent/turn.at`（默认循环）、`model/wire.at`（JSON 读取器与分片形状）、`model/stream.at`（SSE 字节切分与累加器）、`model/provider.at`（脚本化与 HTTP 提供方）、`session/memory.at`（内存 Store、先提交后发布、投影）、`tools/probe.at`、`host/run.at`（生命周期）、`host/bridge.at`。`host/fixture.at` 拆出 `start_all`/`stop_all`，`start --once` 行为不变。
+- 版本化 fixture `harness/fixtures/plan109/step-{1,2}.sse` 及十六进制副本，准备入口校验一致；`prepare.py` 的来源清单绑定全部新文件。
+- 规范增量：`docs/specs/modules/harness-run-loop.md`（SD-01 命令、信封、模型协议；SD-02 步骤、结算、投影、取消），`harness-host.md` 补 `run` 与注册提供者，设计 014 §3 记录平台接缝，路线回标 M1。
+- 字节上限按携带相应内容的 SSE 事件的 `data` 字节计（运行时按字符索引，不重算载荷字节），是保守值。
+
+**本会话实际运行的测试**
+
+| 范围 | 结果 | 准备/构建 | 执行 |
+|---|---|---|---|
+| `python harness/prepare.py`（构建阶段，不计入用例） | 退出 0，`musk-next.exe` sha256 `42282361…ad9ba83`（1 511 424 字节） | 47.2 s | — |
+| `python tests/test_109_agent_loop.py`，提交 `24e85a5` 的来源，连续 3 次 | 20/20 OK ×3 | 复用 | 21.5 / 16.5 / 17.0 s |
+| `python tests/test_108_native_harness.py`，同一产物 | 18/18 OK | 复用 | 1.4 s |
+| 判据灵敏度 | 通过 | 两次额外准备各约 50 s | 改源后不重准备 → 20/20 具名 preparation failure；工具结果突变为 `M1-B` 并重准备 → V-02 两例失败；还原后 20/20 |
+
+新增 20 个用例，全部 ≤10 s。最慢五个：`test_v03_output_limit_assistant_text` 4.106 s、`…text_under_the_limit` 3.005 s、`…single_frame_and_arguments` 2.518 s、`test_v03_unsupported_finish_reason` 2.440 s、`…under_the_frame_limit` 1.617 s；其余 ≤0.69 s，`test_v04_cancel_releases_the_stream` 0.10 s。各用例断言的是行为与判据（第二请求的 messages 与 §5 样例语义相等、服务端实际收到的请求等于已提交的 `request/prepared`、取消后 2 s 内连接释放且无已提交 assistant 消息），不只是用例名。
+
+保留的失败记录：文本上限用例最初用 270×1000 与 1000×256 字节的帧，单例 10.7 s 超门限；拆成四个用例并改为 60×4500 后最大 4.1 s。带 60 000 字符转义参数的用例在修复线程栈前以 0xC00000FD 崩溃，改为 4 000 字符并修复后通过。
+
+**V-02 抓到并修复的缺陷**：`http_poll` 在没有新分片的轮询里保留了上一次的 `bytes`，驱动把同一分片重复喂给解析器；无延迟的用例恰好没有触发，带 20 ms 间隔的 CRLF/分片用例稳定复现。修复后每次轮询先清空字节。
+
+**剩余限制（见规范“已知限制”）**
+
+- 带转义的长字面量仍逐字符解码：4 000 字符约 0.7 s，20 000 字符约 13.6 s。
+- 传输每个分片是一次文件发布（约 1 ms）；256 KiB 文本上限的判定约 3–4 s。
+- 只有 loopback HTTP/1.1，没有 TLS、代理、重试和真实供应商验收。
+- 控制台控制信号入口没有运行时用例。
+- 待 review/merge 的门：T-05 独立复审（重放完整参数但无 DONE 的负控与真实取消，复查第二请求）；合入后归档并清理 worktree。
 
 ## 10. 待澄清事项
 
