@@ -11,7 +11,7 @@
 
 **第 1 轮（reviewed_commit `a1e63a9`）：needs_fix**。AC-01/03/04 以本会话实测证据成立；AC-02 的五固定拒绝码、整条覆盖、脱敏与零激活均实测成立，但存在 1 个 S2 在契约内缺陷（F-1：解析器接受 `007` 等前导零裸整数并原样输出，stdout 不再是有效 JSON，违反冻结规范的无条件承诺）与 3 个 S3 规范精度缺陷。全部可复现、修复面小；不涉及其它 AC 的证据继续有效。
 
-**当前结论见文末[终审第 2 轮](#终审第-2-轮--修复核验repair-round-1)（reviewed_commit `2b24dff`）：needs_fix**（R2-F-A）。
+**当前结论见文末[终审第 3 轮](#终审第-3-轮--修复核验repair-round-2)（reviewed_commit `880ddf1`）：needs_fix**（R3-F-A：新键作用域机制对合法文档产生误拒）。
 
 ## AC → 证据对照
 
@@ -97,6 +97,7 @@
 
 - 2026-12-10 第 1 轮终审（`0a3a2ad`，reviewed_commit `a1e63a9`）：needs_fix，发现 F-1（S2）与 F-2…F-6。
 - 2026-12-10 第 2 轮终审（见下节，reviewed_commit `2b24dff`）：needs_fix，遗留 R2-F-A（S2）与 R2-F-B…R2-F-D。
+- 2026-12-10 第 3 轮终审（见文末，reviewed_commit `880ddf1`）：needs_fix，R2-F-A/B/C/D 收口，但新键作用域机制引入合法输入误拒（R3-F-A，S2）。
 
 ---
 
@@ -148,3 +149,48 @@
 ## 剩余收口门（不变）
 
 修复轮（R2-F-A + 建议同轮 R2-F-B/C）→ Plan §9 追加本轮回执 → merge 门（wt-guard、ff-only、M1 状态行、归档链接、报告、worktree/scratch 清理）。
+
+---
+
+# 终审第 3 轮 · 修复核验（repair round 2）
+
+- 范围：修复提交 `880ddf1`（"scope duplicate-key checks per object and align the spec"），针对 R2-F-A…D；对既有 AC 做回归复验。
+- worktree/分支不变；**reviewed_commit `880ddf1`**（`db6621f` 之上仅一个修复提交，树干净，实现零改动）。
+- 复审人同前两轮；限制同前（不改实现、不触碰主检出、无 symlink、不 push；trap→70 仍仅静态核实）。
+
+## 修复逐项核验（第 2 轮 → 本轮实测）
+
+| 项 | 声称 | 本会话实测 | 判定 |
+|---|---|---|---|
+| R2-F-A | `push_scope`/`pop_scope` 键作用域：两例重复键改为 `bad_schema`，且不误伤合法输入 | 两例复放均 `bad_schema`（r3a `field=schema`、r3b `field=id`）✅。**但机制换了一类缺陷**：`pop_scope` 只弹标记不裁剪键表，内层键残留于共享 `keys`，外层检查（文档层 `lo=0`、服务层 `lo=服务标记`）会命中残留键，对**合法文档误报重复**（R3-F-A，见下） | 部分成立，引入回归 |
+| R2-F-B | 裸 `-0` → `bad_schema` | `-0`→`bad_schema field=value` ✅；边界 `-5`、`0` 仍接受（`{"a":-5,"b":0}`），`-01` 拒绝 ✅ | ✅ |
+| R2-F-C | 规范对齐：`--help` 任意位置 exit 0 | 规范改为"子命令之后只接受 `--help` 与 `start` 的 `--once`"；实测 `inspect-config --help`、`--help` 前置均 exit 0 usage，`start --bogus` → `bad_args field=--bogus`。**判定：可接受**——`--help` 位置无关是合理可用性例外，现已明文 | ✅（接受规范对齐） |
+| R2-F-D | 规范对齐：掩蔽适用于字符串类型设置值 | 规范加"字符串类型的"；与实测 int 原样输出一致。**判定：可接受**——`*_env` 引用秘密与小整数字面量相撞属构造性输入，"原拼写保留"本就要求 int 原样；如后续要求覆盖，再立任务 | ✅（接受规范对齐） |
+
+## 本轮实测命令与计时
+
+- 占用检查：识别到他人 cargo/rustc（3–6 进程），有界轮询至空窗后开工；prepare 与三次套件均在 0–6 个残留进程的低载窗口执行。
+- `python harness/prepare.py`：**72.153s**，exit 0（空闲窗口；work 报 65.0s，同为空闲量级，波动属机器状态）。产物 sha256 `953c90ec64d89f0478a50aa71dc7615aede0761a11fba31f3ba8c2d6cbb99664`（821248 字节，与 work 报告尺寸一致；哈希不同属已知 rustc 非字节可复现，provenance 绑定本次运行身份，源同 `880ddf1`）。proof `engine=a2r, a2r_dispatches=1, legacy_dispatches=0`；42/44 探针冷链接 `value:42`/`value:44`、哈希互异。
+- 套件三次全绿 **17/17**：unittest **1.775s / 1.509s / 1.464s**（墙钟 2.011/1.696/1.711s），逐例最大 **0.596s**（v04），新子例并入 `test_v02_malformed_documents_are_refused`（0.061–0.137s）；与 work 报告（17/17，最大 0.759s）一致。全部远低于 10s 门。
+- 反例探针约 25 项（单次 <1s）；陈旧负控重跑：改副本源/损坏副本 exe → **17/17 具名失败**；旧根聚合哈希全程不变（`4921b81e…7077`，2091 文件）。
+
+## 本轮发现
+
+| ID | 严重度 | 违反的判据 | 复现输入 | 期望 / 实际 | 位置 |
+|---|---|---|---|---|---|
+| R3-F-A | **S2** | 合法控制必须保持接受（验收契约基线）；规范 §profile 文档未规定顶层键顺序、settings 键为任意标识符——三类**合法文档被误拒** | ① `services:[{id,provider,settings:{schema:"x"}}] schema:"musk.profile/v1"`（顶层首个 `schema` 在 `services` 之后）；② `{ id:"X", provider:"p", settings:{ requires:"x" }, requires:["A"] }`（服务首个 `requires` 在 settings 之后）；③ `{ provider:"p", settings:{ id:"x" }, id:"X" }`（首个 `id` 在 settings 之后） | 三者均为有效文档，应 exit 0 / 实测均 `bad_schema`（field=schema / requires / id）。根因：`pop_scope` 只弹 `marks` 栈顶，不把 `keys` 裁回标记处，内层键残留，外层 `unique_key` 从 `lo=0`（文档层）或 `lo=服务标记`（服务层）扫到残留键即误判重复。对照证据：无同名冲突的同形文档（r3i）、冲突键先于嵌套对象出现（r3m）均正常接受，证明触发条件即"外层键出现在同名内层键之后" | `harness/src/profile/parse.at`（`pop_scope` 应将 `keys` 裁剪回 `marks` 栈顶长度） |
+| R3-备注 | S4 | 非缺陷记录 | —— | ① 二进制哈希随构建变化（已知的 rustc 非字节可复现，provenance 机制覆盖）；② `setting_list` 失败路径早退时未 `pop_scope`，但失败后解析即中止，无后续 `unique_key` 读到悬空标记，无实际影响 | `parse.at` |
+
+## 回归复验
+
+套件 17/17 ×3（含全部前轮用例与三个新子例、`start --bogus`、子命令后 `--help`）；复审复放：成功/失败时序逐行精确（`start:A,B,C,host.ready,stop:C,B,A,host.closed`）、层内重复 `duplicate_id`、overlay 层内重复/跨层替换、`-5/0/-01/007` 数字边界、五码与退出码、陈旧负控、旧根隔离——与第 2 轮结论一致，无回归。**R2-F-A 的两例已真实收口；R3-F-A 是新机制引入的新缺陷，非旧缺口复现。**
+
+## 结论（第 3 轮）
+
+**needs_fix**。R2-F-A/B/C/D 全部收口（C/D 以规范对齐方式收口，本轮判定可接受、无需改码）；但替换键作用域机制时引入 **R3-F-A（S2）：合法文档因残留键被误拒**，违反"合法控制保持接受"的验收基线，三个确定性反例。修复方向明确且极小：`pop_scope` 将 `keys` 裁剪回 `marks` 栈顶（等价于按对象真正的键集合判重）。修复后须回放：R3-F-A 三例、R2-F-A 两例、r3i/r3m/r3k/r3l 对照、陈旧负控；其余证据继续有效。
+
+## 剩余收口门（不变）
+
+修复轮（R3-F-A）→ Plan §9 追加本轮回执 → merge 门：冻结文档差异核验（规范当前文本与行为一致，第 1–3 轮全部发现均已在规范落账；无未决规范偏差）、wt-guard、ff-only、M1 状态行、归档链接、正式交付报告、worktree/scratch 清理。
+
+---
