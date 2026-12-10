@@ -13,7 +13,7 @@ use std.path.join
 use profile.parse: parse, empty_layer, Layer
 use profile.effective: compose
 use profile.validate: validate
-use profile.json: effective_json, error_json, secret_values, redact
+use profile.json: effective_json, error_json, secret_values, collect_secrets
 use profile.builtin: builtin_text
 use host.fixture: start_once
 
@@ -28,7 +28,7 @@ Usage:
 }
 
 fn fail(code Str, arg Str) int {
-    eprint(error_json(code.clone(), "", arg.clone(), "", List<Str>.new()))
+    eprint(error_json(code.clone(), "", arg.clone(), "", List<Str>.new(), List<Str>.new()))
     return 2
 }
 
@@ -50,6 +50,10 @@ fn main() int {
         if (arg == "--help" || arg == "-h") {
             print(usage())
             return 0
+        }
+        if (sub != "" && arg != "--once") {
+            bad_arg = arg.move
+            break
         }
         if (arg == "--home") {
             i = i + 1
@@ -122,35 +126,37 @@ fn main() int {
     let builtin_layer = parse(builtin_text())
     let profile_path = join(home.clone(), join("profiles", profile.clone() + ".at"))
     if (!exists(profile_path.clone())) {
-        eprint(error_json("profile_not_found", profile.clone(), "", "", List<Str>.new()))
+        eprint(error_json("profile_not_found", profile.clone(), "", "", List<Str>.new(), List<Str>.new()))
         return 2
     }
     let profile_layer = load_layer(profile_path)
     var overlay_layer = empty_layer()
     if (overlay.len() > 0) {
         if (!exists(overlay.clone())) {
-            eprint(error_json("overlay_not_found", "", "", "", List<Str>.new()))
+            eprint(error_json("overlay_not_found", "", "", "", List<Str>.new(), List<Str>.new()))
             return 2
         }
         overlay_layer = load_layer(overlay)
     }
 
+    var secrets = List<Str>.new()
+    collect_secrets(secrets, secret_values(builtin_layer.services))
+    collect_secrets(secrets, secret_values(profile_layer.services))
+    collect_secrets(secrets, secret_values(overlay_layer.services))
     let composed = compose(builtin_layer, profile_layer, overlay_layer)
     if (composed.code != "") {
-        eprint(error_json(composed.code.clone(), composed.id.clone(), composed.field.clone(), "", List<Str>.new()))
+        eprint(error_json(composed.code.clone(), composed.id.clone(), composed.field.clone(), "", List<Str>.new(), secrets))
         return 2
     }
     let admitted = validate(composed.services)
     if (admitted.code != "") {
-        eprint(error_json(admitted.code.clone(), admitted.id.clone(), "", admitted.missing.clone(), admitted.cycle))
+        eprint(error_json(admitted.code.clone(), admitted.id.clone(), "", admitted.missing.clone(), admitted.cycle, secrets))
         return 2
     }
 
     if (sub == "inspect-config") {
-        let document = effective_json(composed.services, composed.sources)
-        let secrets = secret_values(composed.services)
-        print(redact(document, secrets))
+        print(effective_json(composed.services, composed.sources, secrets))
         return 0
     }
-    return start_once(composed.services, admitted.order)
+    return start_once(composed.services, admitted.order, secrets)
 }

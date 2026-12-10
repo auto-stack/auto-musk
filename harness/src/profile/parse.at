@@ -31,6 +31,26 @@ type Scanner {
     pos int
     code Str
     field Str
+    keys List<Str>
+
+    mut fn reset_keys() void {
+        self.keys = List<Str>.new()
+    }
+
+    // A key may appear once per object; a repeat is refused by name.
+    mut fn unique_key(key Str) bool {
+        var i = 0
+        while i < self.keys.len() {
+            let existing = self.keys.get(i).clone()
+            if (existing == key) {
+                self.fail("bad_schema", key)
+                return false
+            }
+            i = i + 1
+        }
+        self.keys.push(key.clone())
+        return true
+    }
 
     mut fn fail(code Str, field Str) void {
         if (self.code == "") {
@@ -164,12 +184,20 @@ type Scanner {
                 }
                 let e = self.cp()
                 self.pos = self.pos + 1
+                if (e != 110 && e != 116 && e != 114 && e != 34 && e != 92) {
+                    self.fail("bad_schema", "string")
+                    break
+                }
                 var mapped = e
                 if (e == 110) { mapped = 10 }
                 if (e == 116) { mapped = 9 }
                 if (e == 114) { mapped = 13 }
                 push_char(bytes, mapped)
                 continue
+            }
+            if (c < 32) {
+                self.fail("bad_schema", "string")
+                break
             }
             push_char(bytes, c)
             self.pos = self.pos + 1
@@ -210,6 +238,10 @@ type Scanner {
         }
         if (is_int_token(tok)) {
             return Setting { key: "", value: tok, kind: "int" }
+        }
+        if (is_digits_token(tok)) {
+            self.fail("bad_schema", "value")
+            return Setting { key: "", value: "", kind: "str" }
         }
         return Setting { key: "", value: tok, kind: "str" }
     }
@@ -265,6 +297,7 @@ type Scanner {
             self.fail("bad_schema", "settings")
             return out
         }
+        self.reset_keys()
         self.skip_ws()
         if (self.take(125)) {
             return out
@@ -282,6 +315,9 @@ type Scanner {
             self.skip_ws()
             if (!self.take(58)) {
                 self.fail("bad_schema", key)
+                break
+            }
+            if (!self.unique_key(key.clone())) {
                 break
             }
             self.skip_ws()
@@ -325,6 +361,7 @@ type Scanner {
             self.fail("bad_schema", "service")
             return out
         }
+        self.reset_keys()
         self.skip_ws()
         if (self.take(125)) {
             self.fail("unknown_field", "id")
@@ -343,6 +380,9 @@ type Scanner {
             self.skip_ws()
             if (!self.take(58)) {
                 self.fail("bad_schema", key)
+                break
+            }
+            if (!self.unique_key(key.clone())) {
                 break
             }
             self.skip_ws()
@@ -469,6 +509,29 @@ fn is_int_token(tok Str) bool {
         }
         start = 1
     }
+    if (tok.len() - start > 1 && cp_at(tok, start) == 48) {
+        return false
+    }
+    var i = start
+    while i < tok.len() {
+        let c = cp_at(tok, i)
+        if (c < 48 || c > 57) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Digits with an optional sign that are not a canonical integer.
+fn is_digits_token(tok Str) bool {
+    var start = 0
+    if (cp_at(tok, 0) == 45) {
+        start = 1
+    }
+    if (start >= tok.len()) {
+        return false
+    }
     var i = start
     while i < tok.len() {
         let c = cp_at(tok, i)
@@ -494,7 +557,8 @@ fn push_char(out List<int>, cp int) void {
 }
 
 pub fn parse(text Str) Layer {
-    var sc = Scanner { s: text, pos: 0, code: "", field: "" }
+    var sc = Scanner { s: text, pos: 0, code: "", field: "", keys: List<Str>.new() }
+    sc.reset_keys()
     var schema = ""
     var services = List<Service>.new()
     var seen_schema = false
@@ -515,6 +579,9 @@ pub fn parse(text Str) Layer {
         sc.skip_ws()
         if (!sc.take(58)) {
             sc.fail("bad_schema", key)
+            break
+        }
+        if (!sc.unique_key(key.clone())) {
             break
         }
         sc.skip_ws()

@@ -1,26 +1,38 @@
 // PLAN-108: effective-configuration and diagnostic JSON.
 //
 // The effective document is rendered by hand (stable field order, no map
-// iteration) so repeated runs are byte-identical. Secrets named by a
-// `*_env` setting are read from the environment and masked in every output
-// path; the reference name itself stays visible.
+// iteration) so repeated runs are byte-identical. Secrets named by a `*_env`
+// setting are read from the environment and masked wherever a value is
+// printed; the reference name itself stays visible.
 
 use std.json.json_str
 use std.env.get
 use profile.model: Service
-use profile.text.replace_all
 use profile.text.slice_chars
 
-pub fn error_json(code Str, id Str, field Str, missing Str, cycle List<Str>) Str {
+// A value equal to a referenced secret is replaced as a whole; identifiers
+// that merely contain a short secret stay intact.
+fn masked(text Str, secrets List<Str>) Str {
+    var i = 0
+    while i < secrets.len() {
+        if (secrets.get(i) == text) {
+            return "***"
+        }
+        i = i + 1
+    }
+    return text.clone()
+}
+
+pub fn error_json(code Str, id Str, field Str, missing Str, cycle List<Str>, secrets List<Str>) Str {
     var out = "{\"code\":" + json_str(code.clone())
     if (id.len() > 0) {
-        out = out + ",\"id\":" + json_str(id.clone())
+        out = out + ",\"id\":" + json_str(masked(id.clone(), secrets))
     }
     if (field.len() > 0) {
-        out = out + ",\"field\":" + json_str(field.clone())
+        out = out + ",\"field\":" + json_str(masked(field.clone(), secrets))
     }
     if (missing.len() > 0) {
-        out = out + ",\"missing\":" + json_str(missing.clone())
+        out = out + ",\"missing\":" + json_str(masked(missing.clone(), secrets))
     }
     if (cycle.len() > 0) {
         out = out + ",\"cycle\":["
@@ -29,7 +41,7 @@ pub fn error_json(code Str, id Str, field Str, missing Str, cycle List<Str>) Str
             if (i > 0) {
                 out = out + ","
             }
-            out = out + json_str(cycle.get(i).clone())
+            out = out + json_str(masked(cycle.get(i).clone(), secrets))
             i = i + 1
         }
         out = out + "]"
@@ -37,7 +49,7 @@ pub fn error_json(code Str, id Str, field Str, missing Str, cycle List<Str>) Str
     return out + "}"
 }
 
-pub fn effective_json(services List<Service>, sources List<Str>) Str {
+pub fn effective_json(services List<Service>, sources List<Str>, secrets List<Str>) Str {
     var out = "{\"schema\":\"musk.profile/v1\",\"services\":["
     var i = 0
     while i < services.len() {
@@ -67,7 +79,7 @@ pub fn effective_json(services List<Service>, sources List<Str>) Str {
             if (st.kind == "int" || st.kind == "bool") {
                 out = out + st.value.clone()
             } else {
-                out = out + json_str(st.value.clone())
+                out = out + json_str(masked(st.value.clone(), secrets))
             }
             k = k + 1
         }
@@ -88,8 +100,8 @@ fn ends_with(s Str, suffix Str) bool {
     return tail == suffix
 }
 
-// Environment values referenced by `*_env` settings; values are read only to
-// be masked, never printed.
+// Values of environment variables referenced by `*_env` settings; read only
+// to be masked, never printed.
 pub fn secret_values(services List<Service>) List<Str> {
     var out = List<Str>.new()
     var i = 0
@@ -99,12 +111,9 @@ pub fn secret_values(services List<Service>) List<Str> {
         while k < svc.settings.len() {
             let st = svc.settings.get(k).clone()
             if (ends_with(st.key.clone(), "_env")) {
-                let name = st.value.clone()
-                if (name.len() > 0) {
-                    let v = get(name)
-                    if (v.len() > 0) {
-                        out.push(v.move)
-                    }
+                let v = get(st.value.clone())
+                if (v.len() > 0) {
+                    out.push(v.move)
                 }
             }
             k = k + 1
@@ -114,15 +123,10 @@ pub fn secret_values(services List<Service>) List<Str> {
     return out
 }
 
-pub fn redact(text Str, secrets List<Str>) Str {
-    var out = text.clone()
+pub fn collect_secrets(dst List<Str>, src List<Str>) void {
     var i = 0
-    while i < secrets.len() {
-        let sec = secrets.get(i).clone()
-        if (sec.len() > 0) {
-            out = replace_all(out, sec, "***")
-        }
+    while i < src.len() {
+        dst.push(src.get(i).clone())
         i = i + 1
     }
-    return out
 }

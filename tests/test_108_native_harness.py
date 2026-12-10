@@ -116,12 +116,9 @@ class HarnessCase(TimedCase):
         return path
 
     def run_next(self, *args: str, env_overrides: dict[str, str] | None = None,
-                 restricted: bool = False) -> subprocess.CompletedProcess:
+                 ) -> subprocess.CompletedProcess:
         env = {k: v for k, v in os.environ.items()
                if not k.upper().startswith(("AUTO_", "MUSK_"))}
-        if restricted:
-            windows = pathlib.Path(env.get("SystemRoot", r"C:\Windows"))
-            env["PATH"] = str(windows / "System32")
         if env_overrides:
             env.update(env_overrides)
         return subprocess.run([str(self.exe)] + list(args), cwd=str(self.tmp), env=env,
@@ -264,6 +261,52 @@ class TestNativeHarness(HarnessCase):
         self.assertEqual(proc.returncode, 2)
         self.assertEqual(self.diagnostic(proc)["code"], "bad_args")
 
+    def test_v02_malformed_documents_are_refused(self):
+        cases = {
+            "leading_zero_int": ("bad_schema", profile('{ id: "X", provider: "p", '
+                                                       'settings: { port: 007 } }')),
+            "unknown_escape": ("bad_schema", profile('{ id: "X", provider: "p", '
+                                                          'settings: { a: "b\\qc" } }')),
+            "raw_newline_in_string": ("bad_schema", 'schema: "musk.profile/v1"\nservices: [ { id: "a'),
+            "duplicate_setting_key": ("bad_schema", profile('{ id: "X", provider: "p", '
+                                                                'settings: { a: "1", a: "2" } }')),
+            "duplicate_service_field": ("bad_schema", profile('{ id: "X", id: "Y", provider: "p" }')),
+            "duplicate_top_level_key": ("bad_schema", 'schema: "musk.profile/v1"\nschema: "x"\n'
+                                                           'services: []\n'),
+            "unknown_top_level_field": ("unknown_field", 'schema: "musk.profile/v1"\nservices: []\n'
+                                                           'extra: 1\n'),
+        }
+        for name, (code, text) in cases.items():
+            with self.subTest(case=name):
+                self.write_profile("case", text)
+                proc = self.inspect("case")
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertEqual(self.diagnostic(proc)["code"], code)
+
+    def test_v02_short_secret_keeps_identifiers_intact(self):
+        self.write_profile("dev", PROFILE_DEV)
+        proc = self.inspect("dev", env_overrides={"MUSK_FIXTURE_KEY": "A"})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        document = json.loads(proc.stdout)
+        self.assertEqual(document["services"][0]["id"], "A")
+        self.assertEqual(document["services"][2]["requires"], ["B"])
+        self.assertNotIn("A", document["services"][1]["settings"].values())
+
+    def test_v02_diagnostics_mask_secrets(self):
+        self.write_profile("leak", profile(
+            '{ id: "X", provider: "test.service", requires: ["ZZZ"], '
+            'settings: { token_env: "MUSK_FIXTURE_KEY" } }'))
+        proc = self.inspect("leak", env_overrides={"MUSK_FIXTURE_KEY": "ZZZ"})
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(self.diagnostic(proc)["missing"], "***")
+        self.assertNotIn("ZZZ", proc.stdout + proc.stderr)
+
+    def test_v02_flag_after_subcommand_is_usage_error(self):
+        self.write_profile("dev", PROFILE_DEV)
+        proc = self.run_next("inspect-config", "--home", str(self.home), "--profile", "dev")
+        self.assertEqual(proc.returncode, 2)
+        self.assertEqual(self.diagnostic(proc)["code"], "bad_args")
+
     # -- V-03 / AC-03 ------------------------------------------------------
     def test_v03_success_sequence_and_reverse_release(self):
         self.write_profile("dev", PROFILE_DEV)
@@ -321,22 +364,36 @@ class TestNativeHarness(HarnessCase):
 class TestCoexistence(HarnessCase):
     """V-04 / AC-04: the old Musk roots are read-only inputs here."""
 
+    @classmethod
+    def tearDownClass(cls):
+        TestNativeHarness.tearDownClass()
+
+
     OLD_ROOT = pathlib.Path.home() / ".config" / "autoos"
 
     def snapshot(self) -> dict:
-        if not self.OLD_ROOT.is_dir():
+        """Name list + metadata digest of the old root. Directory-entry stats
+        only: no file is opened, so the cost does not depend on antivirus or
+        cold-cache reads of a large tree."""
+        override = os.environ.get("AUTOOS_HOME")
+        root = pathlib.Path(override) if override else self.OLD_ROOT
+        if not root.is_dir():
             return {}
-        names = os.environ.get("AUTOOS_HOME")
-        root = pathlib.Path(names) if names else self.OLD_ROOT
         snapshot = {}
-        for path in sorted(root.rglob("*")):
-            rel = str(path.relative_to(root))
-            if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
-                snapshot[rel] = "link"
-            elif path.is_dir():
-                snapshot[rel] = "dir"
-            else:
-                snapshot[rel] = sha256_file(path)
+        stack = [root]
+        while stack:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    path = pathlib.Path(entry.path)
+                    rel = str(path.relative_to(root))
+                    stat = entry.stat(follow_symlinks=False)
+                    if entry.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+                        snapshot[rel] = "link"
+                    elif entry.is_dir(follow_symlinks=False):
+                        snapshot[rel] = "dir"
+                        stack.append(path)
+                    else:
+                        snapshot[rel] = (stat.st_size, stat.st_mtime_ns)
         return snapshot
 
     def test_v04_old_roots_untouched_and_no_listener(self):

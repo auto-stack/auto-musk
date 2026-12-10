@@ -27,7 +27,8 @@ musk-next --home <dir> --profile <name> [--overlay <file>] inspect-config
 musk-next --home <dir> --profile <name> [--overlay <file>] start --once
 ```
 
-- 全局选项在子命令之前；`--home` 缺省为 `%LOCALAPPDATA%/AutoMuskNext`（验收一律
+- 全局选项必须在子命令之前：子命令之后只接受 `start` 的 `--once`，其余一律
+  `bad_args`。`--home` 缺省为 `%LOCALAPPDATA%/AutoMuskNext`（验收一律
   显式传入）。`start` 本阶段只支持 `--once`。
 - 成功输出走 stdout：`inspect-config` 恰好一行有效配置 JSON，`start --once` 无输出。
 - 失败输出走 stderr：恰好一行诊断 JSON，含 `code`，按类附带 `id`、`field`、
@@ -55,8 +56,11 @@ services: [
   未知字段名或缺失必需字段为 `unknown_field`（`field` 为字段名）。
 - `requires` 是字符串数组；`settings` 是标量对象，值可带引号或写成裸
   整数/`true`/`false`，输出按原拼写类型保留、键序保留。
-- 支持 `//` 与 `#` 行注释、成员间可选逗号和尾逗号。结构错误、未闭合字符串、
-  非法值均为 `bad_schema`。
+- 支持 `//` 与 `#` 行注释、成员间可选逗号和尾逗号。
+- 严格拒绝，均为 `bad_schema`：结构错误、未闭合字符串、字符串内的原始控制字符、
+  双引号、反斜杠、`n`、`t`、`r` 之外的转义、同一对象内的重复键（含顶层重复）、
+  带前导零或单独 `-0` 的数字记号（如 `007`）。裸记号只允许规范整数、
+  `true`/`false` 或不含分隔符的词；其余词按字符串输出。
 
 ## 有效配置（SD-01）
 
@@ -66,10 +70,12 @@ services: [
 
 - 重复 `id` 只在同一层内拒绝：`duplicate_id`，`id` 为重复的标识；跨层替换合法。
 - `inspect-config` 输出 `{"schema":…,"services":[{"id","provider","requires",
-  "settings","source"}…]}`，`source` ∈ `builtin`/`profile`/`overlay`，顺序即激活
-  顺序（依赖序，同层按组合位置）。相同输入逐字节相同。
-- 脱敏：`*_env` 设置只输出引用名，从不解析进配置；这些环境变量的当前值若出现在
-  任何输出位置，一律替换为 `***`。
+  "settings","source"}…]}`，`source` ∈ `builtin`/`profile`/`overlay`。顺序是
+  组合位置序（内置在前，后层新 id 追加），不是激活顺序。stdout 始终是恰好一行
+  合法 JSON。相同输入逐字节相同。
+- 脱敏：`*_env` 设置只输出引用名，从不解析进配置。这些环境变量的当前值按整值相等
+  比对，出现在设置值或诊断 JSON 的 `id`/`field`/`missing`/`cycle` 中时替换为 `***`；
+  仅包含该值的标识符不受影响，短秘密不会破坏输出。
 - `inspect-config` 永不激活服务：不写事件日志，不取得实例资源。
 
 ## 准入与生命周期（SD-02）
@@ -84,7 +90,8 @@ services: [
 | `missing_dependency` | `requires` 指向有效配置中不存在的 id | `id`（依赖方）、`missing` |
 | `dependency_cycle` | 依赖图有环 | `cycle`（实际环成员，首尾相同） |
 
-本阶段唯一注册的提供者是 `test.service`。`start --once` 按准入给出的依赖序
+本阶段唯一注册的提供者是 `test.service`。激活顺序是依赖序（同层按组合位置），与
+`inspect-config` 的输出顺序不同。`start --once` 按准入给出的依赖序
 逐个准备实例：
 
 - 准备成功写 `start:<id>`；准备失败写 `fail:<id>`，随后已启动的实例按**逆序**
