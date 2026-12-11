@@ -1,13 +1,12 @@
 ---
 plan_id: PLAN-111
-status: blocked
-completion_kind: partial
+status: executing
 feature_name: APE 工具扩展与原生 headless 闭环
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-12T09:00:00+08:00
-plan_revision: 3
-current_step: 1
+updated_at: 2026-12-12T12:30:00+08:00
+plan_revision: 4
+current_step: 3
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components:
@@ -147,6 +146,9 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 - 上游已立计划草稿：auto-lang [PLAN-1333](../../../../auto-lang/docs/plans/1333-ape-harness-tool-point.md)（`drafting`，L1）。按 auto-lang 的工作约定，L1 计划执行前须用户确认；确认并合入后，本计划在新 worktree 里先修探针的安装代次期望，再重跑四阶段，通过后派 T-02。
 - stage: review（T-01 增量复审），PLAN-111 r3，review_scope: phase，outcome: pass。探针安装代次期望的修正 `76cd927`：读上游 `store.rs` 确认代次就是目录修订计数（`apply_with` 每条命令加 1），空 home 里两次安装依次为 1 和 2；写死 1 和 2 比相对关系更强，没有削弱任何检查。复审员自己重跑了通过分支（退出 0、四阶段全过）和阻塞分支（套件 3/3 OK，最慢 1.459 s）。
 - stage: merge（T-01 修正），PLAN-111 r3，checkpoint: landed + cleaned（partial）。`76cd927` 与复审提交 `c9f2726` 快进落地，落地后套件 3/3 OK；worktree 与分支已清理。上游 auto-lang PLAN-1333 已由用户确认执行，正在实现；合入后在本计划重跑四阶段。
+- 上游已交付：auto-lang PLAN-1333 于 2026-12-12 由用户确认后执行，独立终审 `pass`，快进合回 master（代码 `b5b5ae729d`，规范 `350840fa60`，复审 `c1444c0af6`，归档 `904477ff90`）。本计划消费的依赖版本是 auto-lang `c1444c0af6` 及之后的 master。它放行了 `harness.tool/v1`：常量、声明白名单、候选准入与再导出，共四处，外加测试与规范说明。
+- T-01 重跑与后续任务在新 worktree `D:/autostack/.wt/musk-111/auto-musk`（分支 `plan-111-dev`，基线 `708e1f2`）里进行。
+- 负责人对 T-02 的落点决定：harness 的二进制不用 Cargo，链接不了 auto-ape 的 crate，所以 APE 侧做成一个并排的旁路进程（Cargo 工程 `harness/ape-host/`，路径依赖与探针相同），由宿主壳在 profile 选中 APE 工具时启动，经运行目录里的请求/应答文件提供服务，与 PLAN-110 的日志服务同一套接法。安装、授权、步快照、分派准入时的权限与代次复查、有界执行都在旁路进程里；Auto 源承载 profile 选择、工具公布、结算链与已提交事实。这是本计划 §3 没有预见的平台接缝，与 109、110 的接缝同类。
 
 ## 10. 待澄清事项
 
