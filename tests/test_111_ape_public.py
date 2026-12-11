@@ -20,12 +20,19 @@ stale inputs, and the cases here re-check those bindings against the files.
 Default locations can be overridden with `MUSK_APE_PUBLIC_PROBE` and
 `MUSK_APE_PUBLIC_PACKAGES`.
 
-Expected outcome on the current upstream: `verify` exits 3 with the named block
-`ape_public_path_blocked` at stage `new_point_admission` and the raw diagnostic
-`Error::Compatibility("harness.tool/v1")`; the `tool.command/v1` control and the
-stage-1 bytecode execution must have succeeded inside that receipt. Should the
-upstream whitelist ever admit the point, the full four-stage pass receipt is
-accepted instead — anything else fails.
+Expected outcome, decided by the upstream the probe was built against: since
+auto-lang PLAN-1333 (commit `b5b5ae729d817535ca14157203bb02dff2cbd9f2`, which
+admits `harness.tool/v1`) the full four-stage **pass** receipt is REQUIRED —
+`verify` exits 0 with every stage ok. On an upstream older than that commit
+the required outcome is instead the named block `ape_public_path_blocked` at
+stage `new_point_admission` with the raw diagnostic
+`Error::Compatibility("harness.tool/v1")`. The suite resolves which branch is
+required by reading the upstream commit recorded in the receipt and checking
+its ancestry over the admitting commit with `git merge-base --is-ancestor`
+against the auto-lang checkout; when ancestry cannot be determined the case
+fails with a clear message instead of silently accepting either branch. The
+`tool.command/v1` control and the stage-1 bytecode execution must have
+succeeded inside every receipt. Anything else fails.
 
 Run:  python tests/test_111_ape_public.py -v
 """
@@ -66,6 +73,40 @@ CONTROL_POINT = "tool.command/v1"
 HOST_ID = "musk-harness"
 BLOCK_DEBUG_PREFIX = "Compatibility("
 APEPKG_MAGIC = b"APEPKG\x00\x02"
+# The upstream commit that admitted the point (auto-lang PLAN-1333). A probe
+# built against this commit or a descendant MUST produce the pass branch.
+UPSTREAM_REPO = pathlib.Path("D:/autostack/auto-lang")
+ADMIT_COMMIT = "b5b5ae729d817535ca14157203bb02dff2cbd9f2"
+
+
+def upstream_requires_pass(test: unittest.TestCase, receipt_commit: str) -> bool:
+    """True when the receipt's upstream commit admits `harness.tool/v1`.
+
+    Ancestor-or-equal of ADMIT_COMMIT means the point is admitted and the
+    pass branch is required. Not an ancestor means an older upstream and the
+    named block is required. Anything undeterminable fails the case with a
+    clear message — it never defaults to accepting both branches.
+    """
+    if not UPSTREAM_REPO.is_dir():
+        test.fail(f"upstream auto-lang checkout missing: {UPSTREAM_REPO}")
+    for commit, label in ((ADMIT_COMMIT, "the admitting commit"),
+                          (receipt_commit, "the receipt's upstream commit")):
+        proc = subprocess.run(
+            ["git", "-C", str(UPSTREAM_REPO), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+            capture_output=True)
+        if proc.returncode != 0:
+            test.fail(f"cannot resolve {label} ({commit}) in {UPSTREAM_REPO}: "
+                      f"{proc.stderr.decode(errors='replace').strip()}")
+    proc = subprocess.run(
+        ["git", "-C", str(UPSTREAM_REPO), "merge-base", "--is-ancestor",
+         ADMIT_COMMIT, receipt_commit], capture_output=True)
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:
+        return False
+    test.fail(f"ancestry of {receipt_commit} over the admitting commit is "
+              f"undeterminable in {UPSTREAM_REPO}: "
+              f"{proc.stderr.decode(errors='replace').strip()}")
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -152,7 +193,7 @@ class ProbeCase(TimedCase):
 class Receipt(ProbeCase):
 
     def test_v01_verify_reports_the_expected_public_path_outcome(self):
-        """The probe's verdict matches exactly one of the two contract branches."""
+        """The probe's verdict matches exactly the branch the upstream requires."""
         code, receipt, file_text = self.verify()
         stages = receipt["stages"]
         outcome = receipt["outcome"]
@@ -165,18 +206,38 @@ class Receipt(ProbeCase):
         # The receipt file carries the same JSON document as stdout.
         self.assertEqual(json.loads(file_text), receipt)
 
+        # Which branch the contract requires is decided by the upstream the
+        # probe recorded, not accepted loosely: at/after the admitting commit
+        # the pass branch is mandatory, a regression to the block fails here.
+        requires_pass = upstream_requires_pass(self, receipt["upstream"]["commit"])
+        if requires_pass and outcome != "pass":
+            self.fail(f"upstream {receipt['upstream']['commit']} admits "
+                      f"{TOOL_POINT} (at/after {ADMIT_COMMIT}) but the probe did "
+                      f"not pass: outcome={outcome} failing_stage="
+                      f"{receipt['failing_stage']} diagnostic={receipt['diagnostic_debug']}")
+        if not requires_pass and outcome != "ape_public_path_blocked":
+            self.fail(f"upstream {receipt['upstream']['commit']} predates "
+                      f"{ADMIT_COMMIT}, so the named block is required, got "
+                      f"outcome={outcome}")
+
         if outcome == "pass":
             # Full-chain branch: every stage and every rejection criterion.
             self.assertEqual(code, 0, f"pass must exit 0, got {code}")
             for stage in ("real_generation", "new_point_admission",
                           "install_retrieve", "real_execution", "tool_command_control"):
                 self.assertTrue(stages[stage], f"pass receipt missing stage {stage}")
+            # Admission itself must have actually accepted both packages.
+            for key in ("pack_a", "pack_b"):
+                self.assertTrue(stages["new_point_admission"][key]["ok"],
+                                f"{key} unexpectedly rejected on an admitting upstream")
             self.assertEqual(stages["real_execution"]["a"]["output"], '{"text":"M1-A"}')
             self.assertEqual(stages["real_execution"]["b"]["output"], '{"text":"M1-B"}')
             self.assertEqual(stages["real_execution"]["executions"],
                              {"musk-probe-a": 1, "musk-probe-b": 1})
             self.assertTrue(stages["real_execution"]["invalid_payload"]["ok"])
             self.assertTrue(stages["real_execution"]["dispatch_after_revoke"]["ok"])
+            self.assertTrue(stages["install_retrieve"]["fresh"]["a"]["payload_matches_prepared"])
+            self.assertTrue(stages["install_retrieve"]["fresh"]["b"]["payload_matches_prepared"])
             return
 
         # Blocked branch: exactly the named block, nothing else.
@@ -276,12 +337,20 @@ class Artifacts(ProbeCase):
         self.assertIn(f'point: "{CONTROL_POINT}"',
                       (PACKAGES / prepared["manifests"][PACKAGE_CONTROL]["path"]).read_text(
                           encoding="utf-8"))
-        # The recorded pack attempts are the expected named rejection.
+        # The recorded pack attempts match the branch the upstream requires:
+        # rejected with the named diagnostic before the admitting commit,
+        # successful afterwards.
+        requires_pass = upstream_requires_pass(self, prepared["upstream"]["commit"])
         for package in (PACKAGE_A, PACKAGE_B):
             attempt = prepared["pack_attempts"][package]
-            self.assertFalse(attempt["ok"])
-            self.assertTrue(attempt["error_debug"].startswith(BLOCK_DEBUG_PREFIX))
-            self.assertIn(TOOL_POINT, attempt["error_debug"])
+            if requires_pass:
+                self.assertTrue(attempt["ok"],
+                                f"{package} pack rejected on an admitting upstream: "
+                                f"{attempt.get('error_debug')}")
+            else:
+                self.assertFalse(attempt["ok"])
+                self.assertTrue(attempt["error_debug"].startswith(BLOCK_DEBUG_PREFIX))
+                self.assertIn(TOOL_POINT, attempt["error_debug"])
         # The control .apepkg is independently well-formed and carries the
         # prepared ABC bytes (sha256 from the archive header, checked here).
         control_path = PACKAGES / prepared["packages"][PACKAGE_CONTROL]["path"]
