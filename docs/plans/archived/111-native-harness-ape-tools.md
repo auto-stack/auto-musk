@@ -194,6 +194,7 @@ V-05 的五个样本（单独的测量入口 `tests/measure_111_closure.py`，15
 - 随 pass 记录的非阻塞项：分派准入表缺一条可观察路径——快照之后篡改已安装的字节，分派以 `ape_integrity` 结算（上游先做完整性校验），而不是表里的 `tool_generation_changed`；行为上是安全的（执行数 0）；`install` 对已存在的同一包 ID 不比对磁盘上的包文件与已安装字节；`bad_tool_config`（退出 2）没有入库的用例，复审员自己验证过。
 - stage: merge（T-06），PLAN-111 r6，checkpoint: landed + canonical_verified + archived。rebase 前后 `wt-guard` 均 clean；`git range-diff` 六个补丁逐条等价（`cac8ca9→08fbe45`、`15f05de→1dcba43`、`dc4dfba→1cc5230`、`3b62d5b→1e773c9`、`11efa89→accd550`、`26a79ef→9297823`）；`git merge --ff-only plan-111-dev` 快进落地到 `9297823`。落地后的 `harness/` 与 `tests/` 同通过复审的提交逐字节相同，落地树上复跑五套：`test_111_ape_tools` 16/16 OK、`test_111_ape_public` 3/3 OK、`test_110` 14/14 OK、`test_109` 21/21 OK、`test_108` 18/18 OK（机器有负载，`test_111_ape_tools` 整套 14.6 s，逐例门限以复审的空窗测量为准）。规范 `harness-ape-tools.md` 及交叉引用即冻结的文档增量。
 - M1 回执：实际 ABI 为 APE 包声明 `ape.plugin/v2`、扩展点 `harness.tool/v1`、载荷 ABC、入口 `main(input str) str`；执行能力为公开的有界路径，预算 250000 步、32 层调用帧、1 MiB slot、250 ms；依赖版本 auto-lang `dd91f308`（自放行提交 `b5b5ae729d` 起 `crates/` 逐字节未变）。测量样本见[交付报告](../../reports/111-native-harness-ape-tools.md)。后续候选：签名策略、真实供应商模型、Linux 分支、单行 1 MiB 与日志总量的上限。
+- stage: merge，PLAN-111 r6，checkpoint: cleaned（delivered）。`plan-111-dev` 已确认为主分支祖先后删除；worktree 移除前 `wt-guard` clean，树内只剩测试运行留下的 Python 缓存；组目录已空并删除；暂存区 `D:/autostack/plan-artifacts/plan-111` 在测量样本与各项收据折叠进本文件和交付报告后整目录删除，具名持有 `PLAN-111-APE-PUBLIC-PATH` 随之释放，登记表已更新。日常运行前要先跑 `python harness/prepare.py`（它会重建旁路进程与测试包），探针按其 README 单独准备。
 
 ## 10. 待澄清事项
 
