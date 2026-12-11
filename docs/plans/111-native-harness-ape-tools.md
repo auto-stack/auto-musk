@@ -5,7 +5,7 @@ completion_kind: partial
 feature_name: APE 工具扩展与原生 headless 闭环
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-11T22:10:00+08:00
+updated_at: 2026-12-12T09:00:00+08:00
 plan_revision: 3
 current_step: 1
 total_steps: 6
@@ -145,6 +145,8 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 - 副本上四阶段通过的证据：A 输出 `{"text":"M1-A"}`、B 输出 `{"text":"M1-B"}`（各 5 步）；撤销 A 后取回被拒（`ape.permission: plugin musk-probe-a is revoked`）而 B 不受影响；重开同一宿主仍能区分 A 与 B；非法载荷被拒（`abc.decode.checksum`），执行数 0；撤权后分派被挡，执行计数不变。
 - 探针自身的一处错误（只在副本里修了，未入库）：安装代次是目录的修订计数，第二次全新安装得到 2 而不是 1。上游放行后重跑四阶段之前要先改探针这一处。
 - 上游已立计划草稿：auto-lang [PLAN-1333](../../../../auto-lang/docs/plans/1333-ape-harness-tool-point.md)（`drafting`，L1）。按 auto-lang 的工作约定，L1 计划执行前须用户确认；确认并合入后，本计划在新 worktree 里先修探针的安装代次期望，再重跑四阶段，通过后派 T-02。
+- stage: review（T-01 增量复审），PLAN-111 r3，review_scope: phase，outcome: pass。探针安装代次期望的修正 `76cd927`：读上游 `store.rs` 确认代次就是目录修订计数（`apply_with` 每条命令加 1），空 home 里两次安装依次为 1 和 2；写死 1 和 2 比相对关系更强，没有削弱任何检查。复审员自己重跑了通过分支（退出 0、四阶段全过）和阻塞分支（套件 3/3 OK，最慢 1.459 s）。
+- stage: merge（T-01 修正），PLAN-111 r3，checkpoint: landed + cleaned（partial）。`76cd927` 与复审提交 `c9f2726` 快进落地，落地后套件 3/3 OK；worktree 与分支已清理。上游 auto-lang PLAN-1333 已由用户确认执行，正在实现；合入后在本计划重跑四阶段。
 
 ## 10. 待澄清事项
 
