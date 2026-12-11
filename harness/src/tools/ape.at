@@ -1,0 +1,266 @@
+// PLAN-111: the Auto side of the APE tool sidecar (`harness/ape-host/`).
+//
+// The sidecar is handwritten Rust linking the auto-lang APE crates; this
+// module is the only Auto code that talks to it, through files in the run
+// directory — the same request/answer protocol as the session journal:
+//
+//   ape/<op>.req, ape/<op>.ack   one operation and its answer (`ok ...` or
+//                                `err <code>`)
+//   ape/<op>.body                the dispatch input (the call arguments)
+//
+// Operations: open, install, authorize, revoke, select, dispatch, stats.
+// The host shell starts the sidecar when the first request file appears,
+// so a profile without a `tools.ape` service never starts one.
+//
+// The step snapshot is the `select` answer: package id, contribution id,
+// version, active generation, digest and payload hash. Dispatch re-reads
+// authorization/generation/digest inside the sidecar (admission) before
+// executing the installed bytes with the fixture budgets, and every
+// execution start bumps `<ape-home>/executions/<pkg>` on disk — the
+// external evidence of the effect.
+//
+// Failure codes this module produces, and how the driver settles them:
+//   ape_*    (sidecar unreachable, install/lifecycle rejections,
+//            malformed snapshot) fail the turn before any dispatch;
+//   tool_*   (tool_not_authorized, tool_provider_conflict, tool_revoked,
+//            tool_generation_changed, tool_bad_payload,
+//            tool_budget_exhausted, tool_cancelled, tool_failed) settle as
+//            the single result content {"code":"<code>"};
+//   tool_binding_mismatch / tool_version_mismatch (profile binding checks
+//            on the snapshot) fail the step before any model request;
+//   bad_tool_result (output not a JSON object with a string `text`, or
+//            over 64 KiB) settles as the single result content.
+//
+// The park hook (`MUSK_TEST_STOP=before-ape-dispatch`) sits between the
+// step snapshot and the dispatch request: the driver publishes the
+// handshake file (snapshot included) and waits for `<handshake>.release`
+// or the process kill, so a test can commit a revoke or a cancel first.
+
+use std.env.get
+use std.file.exists
+use std.file.read_text
+use std.file.write_text
+use std.path.join
+use std.time.now_ms
+use std.time.sleep_ms
+use model.wire: is_object, member_int, member_kind, member_string, json_text
+
+// The bound tool of one profile. `version` is the optional pin; "" means
+// any version. `package_file` is the optional `.apepkg` to install at the
+// first snapshot; "" means the package must already be installed.
+// `snapshot` holds the current step snapshot JSON.
+pub type ApeSel {
+    active bool
+    home Str
+    selector Str
+    package Str
+    contribution Str
+    version Str
+    package_file Str
+    snapshot Str
+}
+
+pub fn empty_sel() ApeSel {
+    return ApeSel {
+        active: false
+        home: ""
+        selector: ""
+        package: ""
+        contribution: ""
+        version: ""
+        package_file: ""
+        snapshot: ""
+    }
+}
+
+// True when the acceptance asked for the between-snapshot-and-dispatch park.
+pub fn park_requested() bool {
+    return get("MUSK_TEST_STOP") == "before-ape-dispatch"
+}
+
+fn ape_dir() Str {
+    return join(get("MUSK_NEXT_RUN_DIR"), "ape")
+}
+
+fn safe_file(text Str) Str {
+    var out = ""
+    var i = 0
+    while i < text.len() {
+        let c = text.char_at(i).to_codepoint()
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if (plain || c == 46 || c == 45 || c == 95) {
+            out = out + text.slice(i, i + 1).to_string()
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn write_request(kind Str, key Str, req Str, body Str) Str {
+    let dir = ape_dir()
+    let id = "a" + kind + "-" + safe_file(key) + "-" + now_ms().to_string()
+    if (body.len() > 0) {
+        let _written = write_text(join(dir, id + ".body"), body)
+    }
+    // The request is complete once its line end is on disk.
+    let _marked = write_text(join(dir, id + ".req"), req + "\n")
+    return id
+}
+
+pub fn ok_answer(answer Str) bool {
+    return answer.find("ok", 0) == 0
+}
+
+pub fn fail_code(answer Str) Str {
+    if (answer.find("err ", 0) == 0) {
+        return answer.slice(4, answer.len()).to_string().trim()
+    }
+    return "ape_unavailable"
+}
+
+// Sends one operation and returns its answer. The sidecar serves within
+// milliseconds; a missing answer after the bound means it never started.
+fn call(kind Str, key Str, req Str, body Str) Str {
+    if (get("MUSK_NEXT_RUN_DIR").len() == 0) {
+        return "err ape_unavailable"
+    }
+    let dir = ape_dir()
+    let id = write_request(kind, key, req, body)
+    let ack = join(dir, id + ".ack")
+    var waited = 0
+    while !exists(ack) {
+        sleep_ms(1)
+        waited = waited + 1
+        if (waited > 5000) {
+            return "err ape_unavailable"
+        }
+    }
+    return read_text(ack).trim()
+}
+
+// The step snapshot: open the host, install the bound package when the
+// profile carries one, select by the selector and validate the explicit
+// binding (package id, contribution id, optional version pin). Returns the
+// snapshot JSON, or "" with the failure code in `failed`.
+pub fn step_snapshot(sel ApeSel, failed List<Str>) Str {
+    let open = call("open", "home", "open|" + sel.home, "")
+    if (!ok_answer(open.clone())) {
+        let code = fail_code(open)
+        failed.set(0, code.move)
+        return ""
+    }
+    if (sel.package_file.len() > 0) {
+        let inst = call("install", sel.package.clone(), "install|" + sel.package + "|" + sel.package_file, "")
+        if (!ok_answer(inst.clone())) {
+            let code = fail_code(inst)
+            failed.set(0, code.move)
+            return ""
+        }
+    }
+    let answer = call("select", sel.selector.clone(), "select|" + sel.selector, "")
+    if (!ok_answer(answer.clone())) {
+        let code = fail_code(answer)
+        failed.set(0, code.move)
+        return ""
+    }
+    // The answer is `ok <json>`; the members live in the JSON part.
+    let body = answer.slice(3, answer.len()).to_string().trim()
+    let pkg = member_string(body.clone(), "package_id")
+    let contrib = member_string(body.clone(), "contribution_id")
+    if (pkg != sel.package || contrib != sel.contribution) {
+        let mismatch = "tool_binding_mismatch"
+        failed.set(0, mismatch.move)
+        return ""
+    }
+    if (sel.version.len() > 0) {
+        let version = member_string(body, "version")
+        if (version != sel.version) {
+            let pin = "tool_version_mismatch"
+            failed.set(0, pin.move)
+            return ""
+        }
+    }
+    return body
+}
+
+// The dispatch of one committed call: admission (authorization, generation,
+// digest re-read) and bounded execution happen inside the sidecar; here the
+// answer is validated against the tool result contract. The ack is
+// `ok <output_len>`; the raw output arrives in `<op>.out`, so an oversized
+// result is refused by its length before any JSON decoding happens.
+// Returns the result content, or "" with the failure code in `failed`.
+pub fn dispatch(sel ApeSel, snapshot Str, args Str, failed List<Str>) Str {
+    var found = List<bool>.new()
+    found.push(false)
+    let generation = member_int(snapshot.clone(), "generation", found)
+    let digest = member_string(snapshot.clone(), "digest")
+    if (!found.get(0) || digest.len() == 0) {
+        let bad = "ape_bad_snapshot"
+        failed.set(0, bad.move)
+        return ""
+    }
+    var req = "dispatch|" + sel.selector + "|" + generation.to_string() + "|" + digest
+    let id = write_request("dispatch", sel.selector.clone(), req.move, args)
+    let ack_path = join(ape_dir(), id + ".ack")
+    var waited = 0
+    while !exists(ack_path) {
+        sleep_ms(1)
+        waited = waited + 1
+        if (waited > 5000) {
+            let gone = "ape_unavailable"
+            failed.set(0, gone.move)
+            return ""
+        }
+    }
+    let answer = read_text(ack_path).trim()
+    if (!ok_answer(answer.clone())) {
+        // Tool-level codes from the sidecar (bad_tool_result for an output
+        // over the 64 KiB byte cap, tool_* admission/execution outcomes)
+        // settle as the single result content in the driver.
+        let code = fail_code(answer)
+        failed.set(0, code.move)
+        return ""
+    }
+    let out = join(ape_dir(), id + ".out")
+    if (!exists(out)) {
+        let missing_out = "ape_unavailable"
+        failed.set(0, missing_out.move)
+        return ""
+    }
+    let output = read_text(out)
+    if (output.len() > 65536) {
+        let oversized = "bad_tool_result"
+        failed.set(0, oversized.move)
+        return ""
+    }
+    if (!is_object(output.clone()) || member_kind(output.clone(), "text") != 4) {
+        let nonconforming = "bad_tool_result"
+        failed.set(0, nonconforming.move)
+        return ""
+    }
+    return output
+}
+
+// Announce the park point and wait for the release file (or the kill).
+// The handshake carries the step snapshot the test ordered a revoke or a
+// cancel against.
+pub fn park(point Str, snapshot Str) {
+    let handshake = get("MUSK_TEST_HANDSHAKE")
+    if (handshake.len() == 0) {
+        return
+    }
+    var note = "{\"point\":" + json_text(point.clone())
+    note = note + ",\"snapshot\":" + snapshot + "}"
+    let _written = write_text(handshake, note)
+    let release = handshake + ".release"
+    var waited = 0
+    while !exists(release) {
+        sleep_ms(20)
+        waited = waited + 1
+        if (waited > 200000000) {
+            return
+        }
+    }
+}

@@ -16,6 +16,15 @@
 // before it answers, and the acceptance can park the process at three
 // named points of the dispatch (`MUSK_TEST_STOP`) for a hard kill.
 //
+// PLAN-111 (APE tools): when the profile publishes an APE tool
+// (`tools.ape`), every step takes the sidecar's snapshot first (install,
+// select, binding/version checks) and dispatches committed calls through
+// it: admission re-reads authorization/generation/digest against the
+// snapshot, the installed bytes run through the bounded public AV path,
+// and every execution start is counted on disk. Tool-level rejections
+// settle as the single result content {"code":...}; the acceptance park
+// `before-ape-dispatch` sits between the snapshot and the dispatch.
+//
 // A failed journal sync latches the store: the driver checks it after every
 // commit on a path that leads to a model request or a tool dispatch and
 // stops with exit 1 without any further request or dispatch. No `turn/end`
@@ -33,6 +42,7 @@ use session.memory: Store, commit, messages_json, last_seq
 use session.disk: disk_tool, disk_park, ok_answer
 use model.wire: json_text
 use tools.probe: has_tool, definitions_json, args_ok, execute
+use tools.ape: ApeSel, dispatch, park, park_requested, step_snapshot
 
 pub type RunConfig {
     model Str
@@ -97,7 +107,7 @@ fn settle_code(acc Acc) Str {
     return acc.code
 }
 
-pub fn run_turn(input Str, cfg RunConfig, prov Provider, store Store) int {
+pub fn run_turn(input Str, cfg RunConfig, prov Provider, store Store, ape ApeSel) int {
     var s = store
     let turn = s.last_turn + 1
     var step = 0
@@ -124,6 +134,28 @@ pub fn run_turn(input Str, cfg RunConfig, prov Provider, store Store) int {
         }
         step = step + 1
         s = commit(s, "step/start", turn, step, "{}")
+        // PLAN-111: with an APE tool published, the step first freezes the
+        // contribution identity — package, contribution, version, active
+        // generation, digest, payload hash — before the model request. A
+        // snapshot failure (unauthorized package, binding or version pin
+        // mismatch, install rejection) fails the step before any request.
+        var snapshot = ""
+        if (ape.active) {
+            var sfail = List<Str>.new()
+            sfail.push("")
+            snapshot = step_snapshot(ape, sfail)
+            if (sfail.get(0).len() > 0) {
+                outcome = "failed"
+                code = sfail.get(0).clone()
+                s = commit(s, "step/end", turn, step, "{\"outcome\":\"failed\",\"code\":" + json_text(code.clone()) + "}")
+                break
+            }
+            // Acceptance hook: park between the snapshot and the dispatch
+            // admission, so a revoke or a cancel can be committed first.
+            if (park_requested()) {
+                park("before-ape-dispatch", snapshot.clone())
+            }
+        }
         let body = request_body(cfg, s)
         let prepared = prepared_payload(prov, cfg, s, body)
         s = commit(s, "request/prepared", turn, step, prepared)
@@ -178,12 +210,32 @@ pub fn run_turn(input Str, cfg RunConfig, prov Provider, store Store) int {
             if (s.failed.len() > 0) {
                 return 1
             }
-            // The intent is committed: the call runs exactly once. With the
-            // disk store the effect is the host service's counted fixture
-            // tool; the stop points park before the effect, after the
-            // synced effect and after the synced result, in that order.
+            // The intent is committed: the call runs exactly once. With an
+            // APE tool the dispatch goes through the sidecar: admission
+            // re-reads authorization/generation/digest against the step
+            // snapshot, executes the installed bytes with the fixture
+            // budgets, and the result is validated here. Tool-level
+            // rejections settle as the single result content; only a dead
+            // sidecar fails the turn. With the disk store the effect is the
+            // host service's counted fixture tool; the stop points park
+            // before the effect, after the synced effect and after the
+            // synced result, in that order.
             var result = ""
-            if (s.disk) {
+            if (ape.active) {
+                var dfail = List<Str>.new()
+                dfail.push("")
+                let out = dispatch(ape, snapshot.clone(), call.args.clone(), dfail)
+                let dcode = dfail.get(0).clone()
+                if (dcode == "ape_unavailable" || dcode == "ape_bad_snapshot") {
+                    failed_code = dcode
+                    break
+                }
+                if (dcode.len() > 0) {
+                    result = "{\"code\":" + json_text(dcode) + "}"
+                } else {
+                    result = out
+                }
+            } else if (s.disk) {
                 if (s.park == "before-dispatch") {
                     disk_park("before-dispatch", turn, step, call.id.clone())
                 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PLAN-108/109/110 explicit preparation entry for the `musk-next` native harness.
+"""PLAN-108..111 explicit preparation entry for the `musk-next` native harness.
 
 This is the build stage, not a daily test: it runs the Auto -> Rust generator,
 cold-links the binary and binds every input/output identity in
@@ -12,7 +12,17 @@ Steps (Windows):
   3. ``rustc --edition 2021 host/main.rs -o build/musk-next.exe``
   4. build the 42/44 two-module probes (negative control for stale output)
      and check the PLAN-109 SSE fixtures against their hex twins
-  5. write provenance: tool versions, hashes, commands, raw outputs
+  5. PLAN-111: build the APE tool sidecar with Cargo (``--offline --locked``,
+     shared scratch target) and run its ``prepare`` subcommand to generate
+     the A/B packages and the negative variants; bind the sidecar binary
+     hash, the upstream auto-lang commit and the package hashes in
+     provenance so tests refuse a stale sidecar
+  6. write provenance: tool versions, hashes, commands, raw outputs
+
+The sidecar target directory and its packages live OUTSIDE this repository
+(``D:/autostack/plan-artifacts/plan-111/``), so nothing build-related is
+committed. The T-01 probe (``harness/probes/ape-public/``) keeps its own
+separate build command documented in its README.
 
 Usage: python harness/prepare.py [--auto <auto.exe>] [--rustc <rustc>]
 Env:   AUTO_BIN, RUSTC (same as the flags), AUTO_ACE_RUST (default "ace").
@@ -37,6 +47,11 @@ EXE = BUILD / "musk-next.exe"
 PROOF = BUILD / "a2r-proof.json"
 PROVENANCE = BUILD / "provenance.json"
 DEFAULT_AUTO = pathlib.Path(r"D:\autostack\auto-man\target\debug\auto.exe")
+# PLAN-111: the APE tool sidecar. Scratch scope outside any checkout.
+PLAN_ARTIFACTS = pathlib.Path(r"D:/autostack/plan-artifacts/plan-111")
+SIDE_TARGET = PLAN_ARTIFACTS / "target"
+SIDE_EXE = SIDE_TARGET / "debug" / "musk-ape-tools.exe"
+SIDE_PACKAGES = PLAN_ARTIFACTS / "ape-packages"
 
 PROBE_MAIN = "use util.twice\nfn main() int { return twice({n}) " + "}\n"
 PROBE_UTIL = "pub fn twice(n int) int { return n * 2 }\n"
@@ -65,6 +80,10 @@ SOURCE_PATHS = [
     "src/session/memory.at",
     "src/session/disk.at",
     "src/tools/probe.at",
+    "src/tools/ape.at",
+    "ape-host/Cargo.toml",
+    "ape-host/Cargo.lock",
+    "ape-host/src/main.rs",
     "fixtures/plan109/step-1.sse",
     "fixtures/plan109/step-2.sse",
 ]
@@ -179,6 +198,55 @@ def build_probes(auto: pathlib.Path, env: dict[str, str], scratch: pathlib.Path)
     return probes
 
 
+def build_sidecar() -> dict:
+    """PLAN-111: build the APE tool sidecar (Cargo, offline, locked) and run
+    its ``prepare`` subcommand. The binary lands in the shared scratch target
+    outside any checkout; the packages and the sidecar receipt land in the
+    scratch packages directory. Everything is re-bound into provenance so
+    the acceptance refuses a stale sidecar or stale packages."""
+    if shutil.which("cargo") is None:
+        raise PrepareError("cargo not found on PATH; the sidecar build stage requires it")
+    started = time.perf_counter()
+    cmd = ["cargo", "build", "--offline", "--locked",
+           "--manifest-path", str(HARNESS / "ape-host" / "Cargo.toml"),
+           "--target-dir", str(SIDE_TARGET)]
+    proc = run(cmd, HARNESS, dict(os.environ))
+    if proc.returncode != 0 or not SIDE_EXE.is_file():
+        raise PrepareError(
+            f"sidecar cargo build failed (exit {proc.returncode})\n{proc.stdout[-2000:]}\n{proc.stderr[-4000:]}")
+    prep_cmd = [str(SIDE_EXE), "prepare", "--out", str(SIDE_PACKAGES)]
+    prep = run(prep_cmd, HARNESS, dict(os.environ))
+    if prep.returncode != 0:
+        raise PrepareError(
+            f"sidecar prepare failed (exit {prep.returncode})\n{prep.stdout}{prep.stderr}")
+    receipt_path = SIDE_PACKAGES / "ape-tools.json"
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PrepareError(f"sidecar receipt unreadable: {exc}") from exc
+    if receipt.get("sidecar_binary_sha256") != sha256_file(SIDE_EXE):
+        raise PrepareError("sidecar receipt does not bind the built binary")
+    packages = receipt.get("packages", {})
+    for package, record in packages.items():
+        path = SIDE_PACKAGES / record.get("path", "")
+        if sha256_file(path) != record.get("sha256"):
+            raise PrepareError(f"sidecar package {package} does not match its receipt hash")
+    return {
+        "exe": str(SIDE_EXE),
+        "exe_sha256": sha256_file(SIDE_EXE),
+        "exe_size": SIDE_EXE.stat().st_size,
+        "build_command": cmd,
+        "prepare_command": prep_cmd,
+        "packages_dir": str(SIDE_PACKAGES),
+        "receipt": str(receipt_path),
+        "upstream_commit": receipt.get("upstream", {}).get("commit", ""),
+        "upstream_crate_dirty_files": receipt.get("upstream", {}).get("crate_dirty_files", []),
+        "point": receipt.get("point", ""),
+        "packages": {name: record.get("sha256") for name, record in packages.items()},
+        "elapsed_seconds": round(time.perf_counter() - started, 3),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--auto", default=os.environ.get("AUTO_BIN", str(DEFAULT_AUTO)))
@@ -202,6 +270,7 @@ def main() -> int:
         link_cmd = link(args.rustc, HARNESS / "host" / "main.rs", EXE, HARNESS, base, "musk-next")
         probes = build_probes(auto, base, BUILD / "probes")
         check_sse_twins()
+        sidecar = build_sidecar()
     except PrepareError as exc:
         print(f"prepare: {exc}", file=sys.stderr)
         return 1
@@ -215,7 +284,7 @@ def main() -> int:
         sources[rel] = sha256_file(path)
     provenance = {
         "schema": "musk.harness.provenance/1",
-        "plan": "PLAN-110",
+        "plan": "PLAN-111",
         "auto": {"path": str(auto), "sha256": sha256_file(auto),
                  "version": version.stdout.strip()},
         "rustc": {"command": args.rustc, "version": rustc_version.stdout.strip()},
@@ -226,12 +295,14 @@ def main() -> int:
         "binary": {"path": "build/musk-next.exe", "sha256": sha256_file(EXE),
                    "size": EXE.stat().st_size, "command": link_cmd},
         "probes": probes,
+        "sidecar": sidecar,
         "elapsed_seconds": round(time.perf_counter() - started, 3),
     }
     PROVENANCE.write_text(json.dumps(provenance, indent=2, ensure_ascii=False) + "\n",
                           encoding="utf-8", newline="\n")
     print(f"prepare: musk-next.exe sha256 {provenance['binary']['sha256']} "
           f"({provenance['binary']['size']} bytes, {provenance['elapsed_seconds']}s)")
+    print(f"prepare: sidecar sha256 {sidecar['exe_sha256']} upstream {sidecar['upstream_commit']}")
     print(f"prepare: provenance -> {PROVENANCE}")
     return 0
 

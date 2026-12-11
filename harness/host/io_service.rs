@@ -459,6 +459,10 @@ pub struct IoService {
     cancelled: Arc<AtomicBool>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     watcher: Option<JoinHandle<()>>,
+    /// The APE tool sidecar, spawned lazily on the first request file in
+    /// `<run>/ape/` and killed here. `None` when the profile never talked
+    /// to it or `MUSK_APE_TOOLS_EXE` was not set.
+    sidecar: Arc<Mutex<Option<std::process::Child>>>,
 }
 
 impl IoService {
@@ -482,6 +486,7 @@ impl IoService {
         let _ = std::fs::create_dir_all(dir.join("http"));
         let _ = std::fs::create_dir_all(dir.join("ctl"));
         let _ = std::fs::create_dir_all(dir.join("session"));
+        let _ = std::fs::create_dir_all(dir.join("ape"));
         // The request area belongs to one process: a directory handed over
         // by a caller may still hold the requests of an earlier run, and
         // those must never be sent again.
@@ -490,13 +495,15 @@ impl IoService {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        if let Ok(entries) = std::fs::read_dir(dir.join("session")) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    let _ = std::fs::remove_dir_all(&path);
-                } else {
-                    let _ = std::fs::remove_file(path);
+        for area in ["session", "ape"] {
+            if let Ok(entries) = std::fs::read_dir(dir.join(area)) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let _ = std::fs::remove_dir_all(&path);
+                    } else {
+                        let _ = std::fs::remove_file(path);
+                    }
                 }
             }
         }
@@ -510,6 +517,7 @@ impl IoService {
         let cancelled = Arc::new(AtomicBool::new(false));
         let streams = Arc::new(Streams::default());
         let cancel = Cancel { flag: cancelled.clone() };
+        let sidecar: Arc<Mutex<Option<std::process::Child>>> = Arc::default();
 
         let workers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
         let watcher = {
@@ -518,12 +526,14 @@ impl IoService {
             let streams = streams.clone();
             let cancel = cancel.clone();
             let workers = workers.clone();
-            std::thread::spawn(move || watcher_loop(dir, stop, cancel, streams, workers))
+            let sidecar = sidecar.clone();
+            std::thread::spawn(move || watcher_loop(dir, stop, cancel, streams, workers, sidecar))
         };
-        IoService { dir, own_dir, stop, cancelled, workers, watcher: Some(watcher) }
+        IoService { dir, own_dir, stop, cancelled, workers, watcher: Some(watcher), sidecar }
     }
 
-    /// Stop the watcher, release every stream and join the workers.
+    /// Stop the watcher, release every stream, kill the sidecar and join
+    /// the workers.
     pub fn finish(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.cancelled.store(true, Ordering::SeqCst);
@@ -534,11 +544,43 @@ impl IoService {
         for handle in joined {
             let _ = handle.join();
         }
+        if let Some(child) = self.sidecar.lock().expect("sidecar registry").as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if self.own_dir {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
         set_timer_resolution(false);
     }
+}
+
+/// Spawns the APE tool sidecar the first time a request file appears in
+/// `<run>/ape/` — that is, exactly when a profile selected a `tools.ape`
+/// service. The path comes from `MUSK_APE_TOOLS_EXE` (the caller binds the
+/// prepared binary); without it the Auto driver's calls time out and the
+/// turn fails with `ape_unavailable`. The child inherits this process's
+/// environment, so the `MUSK_TEST_APE_*` hooks reach it unchanged.
+fn ensure_sidecar(
+    dir: &Path,
+    sidecar: &Arc<Mutex<Option<std::process::Child>>>,
+) {
+    let mut guard = sidecar.lock().expect("sidecar registry");
+    if guard.is_some() {
+        return;
+    }
+    let Some(exe) = std::env::var_os("MUSK_APE_TOOLS_EXE").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let child = std::process::Command::new(exe)
+        .arg("--run-dir")
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok();
+    *guard = child;
 }
 
 fn watcher_loop(
@@ -547,10 +589,12 @@ fn watcher_loop(
     cancel: Cancel,
     streams: Arc<Streams>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    sidecar: Arc<Mutex<Option<std::process::Child>>>,
 ) {
     let http_dir = dir.join("http");
     let ctl_dir = dir.join("ctl");
     let session_dir = dir.join("session");
+    let ape_dir = dir.join("ape");
     let _ = std::fs::create_dir_all(&session_dir);
     let sessions = crate::session_service::SessionService::new();
     let mut served: Vec<String> = Vec::new();
@@ -590,6 +634,18 @@ fn watcher_loop(
                     }
                 }
             }
+        }
+        // APE operations belong to the sidecar process; the host shell only
+        // starts it once the first request file shows up.
+        let ape_requests = std::fs::read_dir(&ape_dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().ends_with(".req"))
+            })
+            .unwrap_or(false);
+        if ape_requests {
+            ensure_sidecar(&dir, &sidecar);
         }
         if stop.load(Ordering::SeqCst) {
             streams.release_all();

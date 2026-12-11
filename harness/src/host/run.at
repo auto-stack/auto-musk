@@ -7,10 +7,14 @@
 // the release, and maps the turn's terminal state to an exit code.
 //
 // Run services are selected by provider, exactly one each of a model
-// provider (`model.script` | `model.http`) and `session.memory`; a
-// `tools.probe` service publishes the test tool. Missing or duplicated
+// provider (`model.script` | `model.http`) and `session.memory`; a tool is
+// published when exactly one tool service exists — the in-host `tools.probe`
+// or the APE sidecar bound by a `tools.ape` service. Missing or duplicated
 // entries are configuration failures (exit 2) and are reported before the
-// turn opens, so no model request is made.
+// turn opens, so no model request is made. Two tool providers for the same
+// logical name report `tool_provider_conflict`; a `tools.ape` service with a
+// missing setting or a signature policy other than `none` reports
+// `bad_tool_config` with the service id and the setting name.
 //
 // PLAN-110: with `--session <id>` the turn runs on the disk journal of
 // that session (`--new-session` creates it); a storage rejection is a
@@ -20,6 +24,7 @@
 // journal frame is a complete valid header.
 
 use std.env.get
+use std.path.join
 use profile.model: Service, Setting
 use host.fixture: emit, start_all, stop_all
 use profile.json: error_json
@@ -27,6 +32,7 @@ use agent.turn: RunConfig, run_turn
 use model.provider: Provider
 use session.memory: new_store, open_store, read_journal
 use session.disk: disk_list, ok_answer, fail_code
+use tools.ape: ApeSel, empty_sel
 
 fn setting(svc Service, key Str) Str {
     var i = 0
@@ -130,8 +136,11 @@ pub fn run_once(services List<Service>, order List<Str>, secrets List<Str>, inpu
         let model = find_by_providers(services, "model.script", "model.http", found)
         let model_count = found.get(0)
         let session_count = count_provider(services, "session.memory")
+        let probe_count = count_provider(services, "tools.probe")
+        let ape_count = count_provider(services, "tools.ape")
         var config_code = ""
         var config_id = ""
+        var config_field = ""
         if (model_count == 0) {
             config_code = "missing_run_service"
             config_id = "model"
@@ -148,8 +157,53 @@ pub fn run_once(services List<Service>, order List<Str>, secrets List<Str>, inpu
             config_code = "duplicate_run_service"
             config_id = "session"
         }
+        // PLAN-111: the logical tool name `probe` is provided by exactly one
+        // service — the in-host `tools.probe` or the APE sidecar `tools.ape`.
+        if (probe_count + ape_count > 1 && config_code == "") {
+            config_code = "tool_provider_conflict"
+            config_id = "tools"
+        }
+        var ape = empty_sel()
+        if (ape_count == 1 && config_code == "") {
+            var found_ape = List<int>.new()
+            found_ape.push(0)
+            let ape_svc = find_by_providers(services, "tools.ape", "", found_ape)
+            var missing = ""
+            if (setting(ape_svc, "package").len() == 0) {
+                missing = "package"
+            }
+            if (missing.len() == 0 && setting(ape_svc, "contribution").len() == 0) {
+                missing = "contribution"
+            }
+            if (missing.len() == 0 && setting(ape_svc, "selector").len() == 0) {
+                missing = "selector"
+            }
+            if (missing.len() == 0 && setting(ape_svc, "signature").len() == 0) {
+                missing = "signature"
+            }
+            if (missing.len() > 0) {
+                config_code = "bad_tool_config"
+                config_id = ape_svc.id.clone()
+                config_field = missing.move
+            } else if (setting(ape_svc, "signature") != "none") {
+                config_code = "bad_tool_config"
+                config_id = ape_svc.id.clone()
+                config_field = "signature"
+            } else {
+                ape = ApeSel {
+                    active: true
+                    home: join(home.clone(), "ape")
+                    selector: setting(ape_svc, "selector")
+                    package: setting(ape_svc, "package")
+                    contribution: setting(ape_svc, "contribution")
+                    version: setting(ape_svc, "version")
+                    package_file: setting(ape_svc, "package_file")
+                    snapshot: ""
+                }
+            }
+        }
         if (config_code != "") {
-            eprint(error_json(config_code, config_id, "", "", List<Str>.new(), secrets))
+            eprint(error_json(config_code, config_id, config_field, "", List<Str>.new(), secrets))
             code = 2
         } else {
             var max_steps = parse_int(setting(model, "max_steps"), 8)
@@ -160,7 +214,7 @@ pub fn run_once(services List<Service>, order List<Str>, secrets List<Str>, inpu
                 model: setting(model, "model")
                 system_prompt: setting(model, "system_prompt")
                 max_steps: max_steps
-                with_tools: count_provider(services, "tools.probe") > 0
+                with_tools: probe_count + ape_count > 0
             }
             var fixed = cfg
             if (fixed.model.len() == 0) {
@@ -185,7 +239,7 @@ pub fn run_once(services List<Service>, order List<Str>, secrets List<Str>, inpu
                 }
             }
             if (turn_ok) {
-                code = run_turn(input, fixed, prov, store)
+                code = run_turn(input, fixed, prov, store, ape)
             }
         }
     }
