@@ -156,7 +156,18 @@ class SessionCase(base.LoopCase):
             handshake.unlink()
         proc = self.spawn(tag, *run_args,
                           extra_env={"MUSK_TEST_STOP": stop_point, "MUSK_TEST_HANDSHAKE": str(handshake)})
-        return proc, self.wait_handshake(handshake, proc, 5.0)
+        try:
+            return proc, self.wait_handshake(handshake, proc, 5.0)
+        except BaseException:
+            # A child that missed its handshake must never survive the case:
+            # it parks forever and would leak into every coexistence check.
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+            raise
 
     # -- journal helpers ----------------------------------------------------
     def journal(self, session_id: str) -> pathlib.Path:
