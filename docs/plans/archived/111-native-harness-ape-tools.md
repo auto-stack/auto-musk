@@ -1,12 +1,14 @@
 ---
 plan_id: PLAN-111
-status: execution_done
+status: archived
+completion_kind: delivered
+cleanup_state: cleaned
 feature_name: APE 工具扩展与原生 headless 闭环
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-12T17:40:00+08:00
-plan_revision: 5
-current_step: 4
+updated_at: 2026-12-12T21:10:00+08:00
+plan_revision: 6
+current_step: 6
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components:
@@ -44,7 +46,7 @@ r2 先验证包声明准入和公开 ABC 执行链，定义有证据的阻塞分
 
 范围为 auto-musk 新包、夹具与测试。发现上游新接口需求时提交最小复现与依赖，另立 auto-lang 切片。Musk 的验收通过真实 ABC 运行闭合。
 
-[设计 §5–6](../designs/014-native-harness.md#5-ape-承接-dsh-扩展能力) · [M1 路线](../roadmaps/native-harness.md#m1--windows-原生-headless-闭环) · [DSH 工具流水线](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/tool-execution-pipeline.zh.md)
+[设计 §5–6](../../designs/014-native-harness.md#5-ape-承接-dsh-扩展能力) · [M1 路线](../../roadmaps/native-harness.md#m1--windows-原生-headless-闭环) · [DSH 工具流水线](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/docs/tool-execution-pipeline.zh.md)
 
 ## 5. 详细设计
 
@@ -115,8 +117,8 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 - [x] T-02 派工=Flash，前置 T-01 全链通过和 109。通过版本化接口接线包准入、代次、权限、工具注册与 A/B 测试包（owner_stage: work，V-01–03）。
 - [x] T-03 派工=Flash，前置 110 和 T-02。执行完整端到端、进程恢复和第二次模型请求比较，保留原始证据（owner_stage: work，V-01–04）。
 - [x] T-04 派工=Flash，前置 T-03。以独立测量入口记录五次单进程样本和可比对照口径（owner_stage: work，V-05）。
-- [ ] T-05 派工=独立复审，前置 T-04。优先复查宿主隔离、代次与撤权负控、真实 AV 执行、重启和测量可重放性（owner_stage: review，AC-01–04）。
-- [ ] T-06 派工=合入负责人，前置 T-05。验证模块 Spec 与冻结产物快进落地，汇总 M1 回执、依赖版本和后续候选项（owner_stage: merge，SD-01、02）。
+- [x] T-05 派工=独立复审，前置 T-04。优先复查宿主隔离、代次与撤权负控、真实 AV 执行、重启和测量可重放性（owner_stage: review，AC-01–04）。
+- [x] T-06 派工=合入负责人，前置 T-05。验证模块 Spec 与冻结产物快进落地，汇总 M1 回执、依赖版本和后续候选项（owner_stage: merge，SD-01、02）。
 
 ## 9. 复审记录
 
@@ -136,14 +138,14 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 **实测**：`cargo build --offline` 冷构建 74 s、增量 7.1 s。`tests/test_111_ape_public.py` 3 个用例，连续 4 次 3/3 OK，V-01 为 1.62 / 1.35 / 1.18 / 1.13 s，V-02 约 1.13 s，V-03 约 0.006 s（机器上始终有其他计划的 cargo 任务）。该套件不构建，只消费准备结果并拒绝陈旧的探针二进制。108–110 的套件未在本次改动上重跑：改动只新增 `harness/probes/` 与一个测试文件，且新 worktree 里没有准备好的 `musk-next.exe`。
 
 **另记**：`TextStrCodeProvider` 为 `pub(crate)`，与 §4 的判断一致；真实执行阶段走公开的 `ace-av-core` 有界路径，宿主侧的准入检查由宿主承担。Cargo 的路径依赖不能取环境变量，`Cargo.toml` 固定指向 auto-lang 主检出，解析规则写在 README，运行时收据会重新记录上游提交与 `crates/` 的状态。
-- stage: review（T-01 阶段复审），PLAN-111 r3，review_scope: phase，outcome: pass，next: 落地 T-01 切片，计划保持 blocked。reviewed_commit `9f2fad8`（复审提交 `3959632`，仅文档）。独立复审 agent 在分离上下文执行：在上游当前提交 `fe20b6f5` 上重读白名单、重新 `prepare` 与 `verify`，收据与 work 的逐字节相同（仅上游动态字段不同）；探针打的是真实的 `pack_apepkg`；把提交的源对着固定的路径重新编译，证明只用了公开 API；6 项摘要与 §9 一致；篡改载荷、`prepare.json` 与探针二进制的回放都被具名拒绝；套件 3 轮 3/3 OK（最慢 1.288 s）。见[阶段复审记录](../reviews/111-native-harness-ape-tools.md)。
+- stage: review（T-01 阶段复审），PLAN-111 r3，review_scope: phase，outcome: pass，next: 落地 T-01 切片，计划保持 blocked。reviewed_commit `9f2fad8`（复审提交 `3959632`，仅文档）。独立复审 agent 在分离上下文执行：在上游当前提交 `fe20b6f5` 上重读白名单、重新 `prepare` 与 `verify`，收据与 work 的逐字节相同（仅上游动态字段不同）；探针打的是真实的 `pack_apepkg`；把提交的源对着固定的路径重新编译，证明只用了公开 API；6 项摘要与 §9 一致；篡改载荷、`prepare.json` 与探针二进制的回放都被具名拒绝；套件 3 轮 3/3 OK（最慢 1.288 s）。见[阶段复审记录](../../reviews/111-native-harness-ape-tools.md)。
 - 随 pass 记录的非阻塞项：README 称收据的 stdout 与文件逐字节相同，实际差 `println!` 的一个尾换行；`Cargo.toml` 的注释钉着过期的上游提交号（运行时收据会重新记录真实提交）；套件的计时表在失败轮也打印 `OK`（仅外观）。
 - stage: merge（T-01 切片），PLAN-111 r3，checkpoint: landed + cleaned（partial）。rebase 前后 `wt-guard` 均 clean；`git range-diff` 三个补丁逐条等价（`519fd6e→1607cb9`、`9f2fad8→2cb70a4`、`3959632→788bce6`）；`git merge --ff-only plan-111-dev` 快进落地到 `788bce6`。落地后在主检出复跑 `tests/test_111_ape_public.py` 3/3 OK。harness 构建链与基线逐字节相同。分支与 worktree 已清理；暂存区 `D:/autostack/plan-artifacts/plan-111` 作为具名持有保留（准备好的两份包、`prepare.json` 与 cargo 目标目录），因为日常套件只消费准备结果，上游新版本到来时也要在同一位置复跑四阶段；释放条件是 PLAN-111 交付。
 - 上游缺口定性（隔离实验，未改任何仓库）：把 auto-lang `697edee1` 的整棵树导出到 `plan-artifacts/plan-111/what-if/` 的副本里，只在副本上改，探针的副本指向它。只加白名单还不够：`pack_apepkg` 过了声明校验，接着在 `crates/auto-ape/src/store.rs` 的 `admit_candidate_for_point`（约 1254 行，打包与 `sideload` 都会调用）被拒，原始诊断为 `Code("unsupported profile, host import or module state")`——未知的点落进了语法高亮提供方那条路径，要求 `main(input str) []int` 入口，`str → str` 的模块永远过不了。两处都是机械性缺口，改完后 `verify` 退出 0、四个阶段全部通过，不需要设计决定。
 - 上游切片需要改的最小集合（副本上已验证）：`crates/auto-ape/src/host_sdk.rs` 增加常量 `HARNESS_TOOL_POINT = "harness.tool/v1"`；`pkg.rs` 白名单加入该常量；`store.rs` 的 `admit_candidate_for_point` 把该点并入 `COMMAND_POINT || TOOL_COMMAND_POINT` 那一支（`Payload::Source | Payload::Abc => Ok(())`）；`lib.rs` 的再导出加上该常量。应补的测试在 `crates/auto-ape/src/tests.rs`（该文件没有枚举白名单的用例，现有未知点拒绝用例不受影响）；文档涉及 `docs/specs/ace-migration/ape-host.md`。`CURRENT_HOST_API = (1,0,0)` 是否随新点递增留给上游判断。可选的更严格做法是用 crate 私有的 `TextStrCodeProvider::load` 校验 ABC，而不是直接放行。
 - 副本上四阶段通过的证据：A 输出 `{"text":"M1-A"}`、B 输出 `{"text":"M1-B"}`（各 5 步）；撤销 A 后取回被拒（`ape.permission: plugin musk-probe-a is revoked`）而 B 不受影响；重开同一宿主仍能区分 A 与 B；非法载荷被拒（`abc.decode.checksum`），执行数 0；撤权后分派被挡，执行计数不变。
 - 探针自身的一处错误（只在副本里修了，未入库）：安装代次是目录的修订计数，第二次全新安装得到 2 而不是 1。上游放行后重跑四阶段之前要先改探针这一处。
-- 上游已立计划草稿：auto-lang [PLAN-1333](../../../../auto-lang/docs/plans/1333-ape-harness-tool-point.md)（`drafting`，L1）。按 auto-lang 的工作约定，L1 计划执行前须用户确认；确认并合入后，本计划在新 worktree 里先修探针的安装代次期望，再重跑四阶段，通过后派 T-02。
+- 上游已立计划草稿：auto-lang [PLAN-1333](../../../../auto-lang/docs/plans/archive/1333-ape-harness-tool-point.md)（`drafting`，L1）。按 auto-lang 的工作约定，L1 计划执行前须用户确认；确认并合入后，本计划在新 worktree 里先修探针的安装代次期望，再重跑四阶段，通过后派 T-02。
 - stage: review（T-01 增量复审），PLAN-111 r3，review_scope: phase，outcome: pass。探针安装代次期望的修正 `76cd927`：读上游 `store.rs` 确认代次就是目录修订计数（`apply_with` 每条命令加 1），空 home 里两次安装依次为 1 和 2；写死 1 和 2 比相对关系更强，没有削弱任何检查。复审员自己重跑了通过分支（退出 0、四阶段全过）和阻塞分支（套件 3/3 OK，最慢 1.459 s）。
 - stage: merge（T-01 修正），PLAN-111 r3，checkpoint: landed + cleaned（partial）。`76cd927` 与复审提交 `c9f2726` 快进落地，落地后套件 3/3 OK；worktree 与分支已清理。上游 auto-lang PLAN-1333 已由用户确认执行，正在实现；合入后在本计划重跑四阶段。
 - 上游已交付：auto-lang PLAN-1333 于 2026-12-12 由用户确认后执行，独立终审 `pass`，快进合回 master（代码 `b5b5ae729d`，规范 `350840fa60`，复审 `c1444c0af6`，归档 `904477ff90`）。本计划消费的依赖版本是 auto-lang `c1444c0af6` 及之后的 master。它放行了 `harness.tool/v1`：常量、声明白名单、候选准入与再导出，共四处，外加测试与规范说明。
@@ -188,6 +190,10 @@ V-05 的五个样本（单独的测量入口 `tests/measure_111_closure.py`，15
 - 预算耗尽的做法与 V-03“受控插件耗尽预算”的字面不同。
 - 重复 call ID 的语义（再执行一次）是否符合 V-03 的原意。
 - 上游 master 在实现期间前进了多次：旁路进程绑定 `dd91f308`，探针收据记录 `d76215c954`；两者都在运行时重新记录上游身份。
+- stage: review（终审，T-05），PLAN-111 r5，review_scope: final，outcome: pass，next: merge T-06。reviewed_commit `11efa89`（复审提交 `26a79ef`，仅文档）。独立终审 agent 在分离上下文执行：`test_111_ape_tools` 16/16 OK ×3（最慢 1.194 s）、`test_111_ape_public` 3/3、`test_110` 14/14、`test_109` 21/21、`test_108` 18/18；自己跑了一次测量入口（42.75 s，5 个真实样本）并把保存的一轮样本与原始文件逐项核对；12 组、54 项自设反例全部符合契约，包括：不是 `str -> str` 的 ABC 被不透明地安装、分派时以 `tool_bad_payload` 结算且执行数 0；不用停点、靠 2 s 的模型延迟让撤销先于分派准入，得到 `tool_revoked`；旁路进程被杀后 turn 以 `ape_unavailable` 失败且不重启；宿主被杀时旁路进程随 Job Object 回收；陈旧或畸形的 `ape/*.req` 不会卡住服务。8 个计划外落点全部裁定为可接受的本地落点，没有未经批准的契约变更。见[终审记录](../../reviews/111-native-harness-ape-tools.md)。
+- 随 pass 记录的非阻塞项：分派准入表缺一条可观察路径——快照之后篡改已安装的字节，分派以 `ape_integrity` 结算（上游先做完整性校验），而不是表里的 `tool_generation_changed`；行为上是安全的（执行数 0）；`install` 对已存在的同一包 ID 不比对磁盘上的包文件与已安装字节；`bad_tool_config`（退出 2）没有入库的用例，复审员自己验证过。
+- stage: merge（T-06），PLAN-111 r6，checkpoint: landed + canonical_verified + archived。rebase 前后 `wt-guard` 均 clean；`git range-diff` 六个补丁逐条等价（`cac8ca9→08fbe45`、`15f05de→1dcba43`、`dc4dfba→1cc5230`、`3b62d5b→1e773c9`、`11efa89→accd550`、`26a79ef→9297823`）；`git merge --ff-only plan-111-dev` 快进落地到 `9297823`。落地后的 `harness/` 与 `tests/` 同通过复审的提交逐字节相同，落地树上复跑五套：`test_111_ape_tools` 16/16 OK、`test_111_ape_public` 3/3 OK、`test_110` 14/14 OK、`test_109` 21/21 OK、`test_108` 18/18 OK（机器有负载，`test_111_ape_tools` 整套 14.6 s，逐例门限以复审的空窗测量为准）。规范 `harness-ape-tools.md` 及交叉引用即冻结的文档增量。
+- M1 回执：实际 ABI 为 APE 包声明 `ape.plugin/v2`、扩展点 `harness.tool/v1`、载荷 ABC、入口 `main(input str) str`；执行能力为公开的有界路径，预算 250000 步、32 层调用帧、1 MiB slot、250 ms；依赖版本 auto-lang `dd91f308`（自放行提交 `b5b5ae729d` 起 `crates/` 逐字节未变）。测量样本见[交付报告](../../reports/111-native-harness-ape-tools.md)。后续候选：签名策略、真实供应商模型、Linux 分支、单行 1 MiB 与日志总量的上限。
 
 ## 10. 待澄清事项
 
