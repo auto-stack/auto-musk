@@ -5,7 +5,7 @@ completion_kind: partial
 feature_name: APE 工具扩展与原生 headless 闭环
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-11T20:20:00+08:00
+updated_at: 2026-12-11T21:30:00+08:00
 plan_revision: 3
 current_step: 1
 total_steps: 6
@@ -140,6 +140,10 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 - stage: review（T-01 阶段复审），PLAN-111 r3，review_scope: phase，outcome: pass，next: 落地 T-01 切片，计划保持 blocked。reviewed_commit `9f2fad8`（复审提交 `3959632`，仅文档）。独立复审 agent 在分离上下文执行：在上游当前提交 `fe20b6f5` 上重读白名单、重新 `prepare` 与 `verify`，收据与 work 的逐字节相同（仅上游动态字段不同）；探针打的是真实的 `pack_apepkg`；把提交的源对着固定的路径重新编译，证明只用了公开 API；6 项摘要与 §9 一致；篡改载荷、`prepare.json` 与探针二进制的回放都被具名拒绝；套件 3 轮 3/3 OK（最慢 1.288 s）。见[阶段复审记录](../reviews/111-native-harness-ape-tools.md)。
 - 随 pass 记录的非阻塞项：README 称收据的 stdout 与文件逐字节相同，实际差 `println!` 的一个尾换行；`Cargo.toml` 的注释钉着过期的上游提交号（运行时收据会重新记录真实提交）；套件的计时表在失败轮也打印 `OK`（仅外观）。
 - stage: merge（T-01 切片），PLAN-111 r3，checkpoint: landed + cleaned（partial）。rebase 前后 `wt-guard` 均 clean；`git range-diff` 三个补丁逐条等价（`519fd6e→1607cb9`、`9f2fad8→2cb70a4`、`3959632→788bce6`）；`git merge --ff-only plan-111-dev` 快进落地到 `788bce6`。落地后在主检出复跑 `tests/test_111_ape_public.py` 3/3 OK。harness 构建链与基线逐字节相同。分支与 worktree 已清理；暂存区 `D:/autostack/plan-artifacts/plan-111` 作为具名持有保留（准备好的两份包、`prepare.json` 与 cargo 目标目录），因为日常套件只消费准备结果，上游新版本到来时也要在同一位置复跑四阶段；释放条件是 PLAN-111 交付。
+- 上游缺口定性（隔离实验，未改任何仓库）：把 auto-lang `697edee1` 的整棵树导出到 `plan-artifacts/plan-111/what-if/` 的副本里，只在副本上改，探针的副本指向它。只加白名单还不够：`pack_apepkg` 过了声明校验，接着在 `crates/auto-ape/src/store.rs` 的 `admit_candidate_for_point`（约 1254 行，打包与 `sideload` 都会调用）被拒，原始诊断为 `Code("unsupported profile, host import or module state")`——未知的点落进了语法高亮提供方那条路径，要求 `main(input str) []int` 入口，`str → str` 的模块永远过不了。两处都是机械性缺口，改完后 `verify` 退出 0、四个阶段全部通过，不需要设计决定。
+- 上游切片需要改的最小集合（副本上已验证）：`crates/auto-ape/src/host_sdk.rs` 增加常量 `HARNESS_TOOL_POINT = "harness.tool/v1"`；`pkg.rs` 白名单加入该常量；`store.rs` 的 `admit_candidate_for_point` 把该点并入 `COMMAND_POINT || TOOL_COMMAND_POINT` 那一支（`Payload::Source | Payload::Abc => Ok(())`）；`lib.rs` 的再导出加上该常量。应补的测试在 `crates/auto-ape/src/tests.rs`（该文件没有枚举白名单的用例，现有未知点拒绝用例不受影响）；文档涉及 `docs/specs/ace-migration/ape-host.md`。`CURRENT_HOST_API = (1,0,0)` 是否随新点递增留给上游判断。可选的更严格做法是用 crate 私有的 `TextStrCodeProvider::load` 校验 ABC，而不是直接放行。
+- 副本上四阶段通过的证据：A 输出 `{"text":"M1-A"}`、B 输出 `{"text":"M1-B"}`（各 5 步）；撤销 A 后取回被拒（`ape.permission: plugin musk-probe-a is revoked`）而 B 不受影响；重开同一宿主仍能区分 A 与 B；非法载荷被拒（`abc.decode.checksum`），执行数 0；撤权后分派被挡，执行计数不变。
+- 探针自身的一处错误（只在副本里修了，未入库）：安装代次是目录的修订计数，第二次全新安装得到 2 而不是 1。上游放行后重跑四阶段之前要先改探针这一处。
 
 ## 10. 待澄清事项
 
