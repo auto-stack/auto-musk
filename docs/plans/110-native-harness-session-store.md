@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-110
-status: drafting
+status: execution_done
 feature_name: 原生会话日志、独占写租约与恢复
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-10T18:52:10+08:00
-plan_revision: 2
-current_step: 0
+updated_at: 2026-12-11T16:40:00+08:00
+plan_revision: 3
+current_step: 4
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components:
@@ -95,19 +95,19 @@ fixture 工具对会话、turn、step、call ID 在独立文件中累加外部�
 
 ## 7. 验收标准
 
-- [ ] AC-01 新进程从已提交磁盘事实重建请求并正常续跑，旧 session 数据独立。
-- [ ] AC-02 只读和可写恢复对合法、未知格式、损坏和半条记录给出相应结果，必要的诊断留档。
-- [ ] AC-03 同一会话单写者，工作区绑定和坏写处理在真实子进程证据中成立。
-- [ ] AC-04 三个真实强杀停点均能恢复。执行前为 0，执行后未落结果为 1，结果同步后为 1。恢复不得增加次数，模型历史应分别收到未知、未知、已提交的结果，重复恢复保持唯一结果。
+- [x] AC-01 新进程从已提交磁盘事实重建请求并正常续跑，旧 session 数据独立。
+- [x] AC-02 只读和可写恢复对合法、未知格式、损坏和半条记录给出相应结果，必要的诊断留档。
+- [x] AC-03 同一会话单写者，工作区绑定和坏写处理在真实子进程证据中成立。
+- [x] AC-04 三个真实强杀停点均能恢复。执行前为 0，执行后未落结果为 1，结果同步后为 1。恢复不得增加次数，模型历史应分别收到未知、未知、已提交的结果，重复恢复保持唯一结果。
 
 ## 8. 执行步骤
 
 计划 worktree `D:/autostack/.wt/musk-110/auto-musk`，分支 `plan-110-dev`。开工时登记任务、派工、前置与 V 编号。Flash 为 DeepSeek Flash，先定型由负责人或资深工程师处理，独立复审使用不同于实施的上下文。
 
-- [ ] T-01 派工=先定型，前置 109。负责人以独立小探针验证 Windows 共享/独占租约、同步和进程握手，冻结 v1 编码、正反样本与三窗状态表。真实 Store 的三个强杀停点由 T-04 验证（owner_stage: work，V-02–04）。
-- [ ] T-02 派工=Flash，前置 T-01。实现磁盘 Store、帧校验、只读、CLI 选择、租约接线及同步失败分类（owner_stage: work，V-01–03）。
-- [ ] T-03 派工=先定型人确认恢复状态表，Flash 按签收结果实施，前置 T-02。接线半行恢复与结果未知，核对关闭事件顺序、中途中断后及重复恢复的行为（owner_stage: work，V-02–04）。
-- [ ] T-04 派工=Flash，前置 T-01、T-03。建立 fixture 握手与子进程控制入口，执行三个停点，冻结外部计数和实际后续请求证据（owner_stage: work，V-01–05）。
+- [x] T-01 派工=先定型，前置 109。负责人以独立小探针验证 Windows 共享/独占租约、同步和进程握手，冻结 v1 编码、正反样本与三窗状态表。真实 Store 的三个强杀停点由 T-04 验证（owner_stage: work，V-02–04）。
+- [x] T-02 派工=Flash，前置 T-01。实现磁盘 Store、帧校验、只读、CLI 选择、租约接线及同步失败分类（owner_stage: work，V-01–03）。
+- [x] T-03 派工=先定型人确认恢复状态表，Flash 按签收结果实施，前置 T-02。接线半行恢复与结果未知，核对关闭事件顺序、中途中断后及重复恢复的行为（owner_stage: work，V-02–04）。
+- [x] T-04 派工=Flash，前置 T-01、T-03。建立 fixture 握手与子进程控制入口，执行三个停点，冻结外部计数和实际后续请求证据（owner_stage: work，V-01–05）。
 - [ ] T-05 派工=独立复审，前置 T-04。重点在冻结提交重放 after-effect、after-result-sync、同步失败及竞争，检查外部计数和实际下一请求（owner_stage: review，AC-01–04）。
 - [ ] T-06 派工=合入负责人，前置 T-05。核验 v1 模块 Spec 快进、回标 M1 并传递 111 的复验入口和原始证据（owner_stage: merge，SD-01、02）。
 
@@ -115,6 +115,43 @@ fixture 工具对会话、turn、step、call ID 在独立文件中累加外部�
 
 - stage: new，PLAN-110 r1，outcome: pass，next: work after PLAN-109。当前证据是设计、M1 与 DSH V4 的参考源码，实际 Musk v1 尚未实现。
 - stage: new，PLAN-110 r2，outcome: pass，next: work T-01 after PLAN-109。依据用户确认的开工审计修复范围、r1 锚定提交 `0914286` 和本次 §5–8。小模型实施从已签收的编码、锁与停点证据开始。
+
+- stage: work，PLAN-110 r3，outcome: execution_done，next: review T-05。worktree `D:/autostack/.wt/musk-110/auto-musk`，分支 `plan-110-dev`，基线 `5fc3440`，提交 `e435364`（实现）、`c29dfce`（验收套件）、`14f9b8b`（规范）、`527c8c5`、`111639a`（套件稳健性）、`a9e3b7e`（规范补诊断先后）。未修改任何依赖仓；Auto `auto 0.1.0+plan-890-verified-r7-t19-176-g5ad481d-dirty`、`rustc 1.98.0`；`musk-next.exe` sha256 `c76b1ed0…ac73397e`（1 864 192 字节），来源与提交树逐项相符。
+
+**T-01 核实结论**
+
+- Windows 租约探针（`plan-artifacts/plan-110/probe_lock.rs`）：`LockFileEx` 独占与共享互斥、共享与共享并存、持有者被强杀后锁随句柄释放、显式解锁后可再取，均符合 §5。服务对稳定的 `journal.lock` 取非阻塞锁，写者独占、`inspect` 共享，不删锁文件。
+- 落点：日志服务用手写 Rust（`harness/host/session_service.rs`：OS 锁、写入并同步、CRC-32C、帧校验、夹具工具的外部计数、停点握手），Auto 驱动经运行目录内的请求/应答文件调用它（`harness/src/session/disk.at`）。记录格式、恢复选择、错误合同、投影和已提交事实全在 Auto 源。与 PLAN-109 的平台接缝同类，同为上游工具链契约缺口。
+- 帧编码：`{"body":<原始 JSON>,"crc32c":"八位小写十六进制"}\n`，CRC-32C（Castagnoli，反射，初值与异或 FFFFFFFF）覆盖 `body` 原始字节；§5 示例行经独立实现复算为 `7b214188`，与计划一致。夹具工具的外部计数在 `sessions/<id>/effects/<turn>.<step>.<call_id>`，写入并同步后才返回结果。
+
+**计划文本之外的两个落点**
+
+- 创建与续跑分开：`--session <id>` 只接管已存在的会话（`session_not_found`），`--session <id> --new-session` 创建（`session_exists`）。§5 只规定了接管失败码，没有规定首次创建的入口。
+- 工作区是进程的规范化当前目录。`inspect` 输出已提交事件信封（合法前缀）；`list` 只报告头部属于当前工作区的会话。
+
+**实测（`tests/test_110_session_store.py`，14 个用例）**
+
+机器自始至终有其他计划的 cargo 任务，没有空窗；每轮记录占用，最慢用例 1.170 s，远低于门限，负载不改变任何结论。
+
+| 范围 | 结果 | 准备/执行 |
+|---|---|---|
+| `python harness/prepare.py`（末次，对应提交树） | 退出 0 | 72.8 s |
+| `test_110`，连续 3 次（占用进程 5 / 6 / 8，CPU 44% / 54%） | 14/14 OK ×3 | 7.633 / 7.759 / 6.705 s |
+| `test_109`，同一产物（占用 7，CPU 62%） | 21/21 OK | 18.958 s |
+| `test_108`，同一产物（占用 9，CPU 80%） | 18/18 OK | 2.692 s |
+
+三个强杀停点各自的握手、外部计数与续跑后下一请求里的 tool 消息：before-dispatch 为 0 / `{"code":"tool_outcome_unknown"}`，after-effect 为 1 / `{"code":"tool_outcome_unknown"}`，after-result-sync 为 1 / `{"text":"M1-A"}`；第三个进程再次接管时不追加任何旧调用的结果，计数不变。
+
+**实现中发现并修掉的问题**
+
+- 负责人先写的服务初稿在执行 agent 手里修了 6 处：`stop` 分支的返回类型、历史发布跳过第 1 条、`list` 读整本日志且空 home 产出非法 JSON、`session/hist` 目录未创建、新会话的事件计数下溢、复用运行目录时陈旧请求被再次服务。
+- 执行 agent 自己的实现错误 4 处（工具请求的字段格式、`open` 的出参列表被预填、恢复时 `next_seq` 没有前进、`list` 的应答被当作 `ok` 行解析），均由套件抓出。
+
+**随 execution_done 交复审的未决项**
+
+- 停点用例的一个罕见抖动：约 30 次运行里有 2 次，被停在停点的子进程在停住之前以退出码 1 结束（stderr 为空）。补充子进程 stdout 的诊断提交之后约 30 次未再出现，三次正式运行里也没有；机制未定位。
+- 租约先于内容检查：写者持锁期间，另一个工作区的续跑得到 `session_busy` 而不是 `session_workspace_mismatch`。已写进规范，V-03 的不匹配检查在强杀之后做。
+- 同步失败后不再有 `turn/end`：提交通道已经不可信，运行以退出 1 和一条 stderr 诊断结束。
 
 ## 10. 待澄清事项
 
