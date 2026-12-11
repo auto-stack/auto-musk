@@ -3,7 +3,8 @@
 > PLAN-109 定型（设计 [014 §3–4](../../designs/014-native-harness.md)）。本文是 `musk-next run`
 > 的现行契约：命令与退出码、CLI 事件信封、流式模型协议子集、步骤与工具结算、请求投影、
 > 取消和失败终态，以及宿主 I/O 服务这一平台接缝。启动、profile 方言与生命周期见
-> [harness host](harness-host.md)；磁盘会话与 APE 工具由 PLAN-110/111 另立规范。
+> [harness host](harness-host.md)；磁盘会话日志、写租约与恢复见
+> [harness session store](harness-session-store.md)，APE 工具由 PLAN-111 另立规范。
 > 实现锚点：`harness/src/agent/turn.at`、`harness/src/model/{wire,stream,provider}.at`、
 > `harness/src/session/memory.at`、`harness/src/tools/probe.at`、`harness/src/host/{run,bridge}.at`、
 > `harness/host/io_service.rs`。
@@ -17,7 +18,7 @@
 | 模型协议 | `src/model/wire.at`（JSON 读取器与 chat-completion 分片形状）、`src/model/stream.at`（SSE 字节切分与累加器）、`src/model/provider.at`（脚本化与 HTTP 两个提供方） |
 | 内存会话 | `src/session/memory.at`：已提交事件表、信封、发布边界、请求投影 |
 | 测试工具 | `src/tools/probe.at`：schema、参数校验与固定结果 |
-| 宿主 I/O 服务 | `host/io_service.rs`（手写 Rust）：loopback HTTP、取消令牌、控制台控制信号；`src/host/bridge.at` 是唯一与它交换数据的 Auto 代码 |
+| 宿主 I/O 服务 | `host/io_service.rs`（手写 Rust）：loopback HTTP、取消令牌、控制台控制信号；`src/host/bridge.at` 是唯一与它交换数据的 Auto 代码。会话日志服务（`host/session_service.rs`）同属这条接缝，见 [harness session store](harness-session-store.md) |
 
 循环、协议、事件和全部已提交事实都在 Auto 源。Rust 只承载这条构建链上 Auto 源够不着的
 平台 I/O。
@@ -53,15 +54,19 @@ PLAN-108 的构建链（`auto rust` → `rustc`，无 Cargo、无外部 crate）
 ## 命令
 
 ```text
-musk-next --home <dir> --profile <name> [--overlay <file>] run [--json] [--max-steps <n>] <prompt>
+musk-next --home <dir> --profile <name> [--overlay <file>] run [--json] [--max-steps <n>] [--session <id> [--new-session]] <prompt>
 ```
 
-- 全局选项在子命令之前。`run` 之后只接受 `--json`、`--max-steps <n>` 和恰好一个位置参数
-  （用户输入）；输出恒为 JSONL，`--json` 是显式形式。其他一律 `bad_args`（退出 2，
-  `field` 为出错的选项或 `prompt`）。`--max-steps` 必须是无前导零的正十进制整数。
+- 全局选项在子命令之前。`run` 之后只接受 `--json`、`--max-steps <n>`、`--session <id>`、
+  `--new-session` 和恰好一个位置参数（用户输入）；输出恒为 JSONL，`--json` 是显式形式。
+  其他一律 `bad_args`（退出 2，`field` 为出错的选项或 `prompt`）。`--max-steps` 必须是无
+  前导零的正十进制整数。
+- `--session <id>`（PLAN-110）把本 turn 换到磁盘会话日志上运行：`--new-session` 创建新会话
+  （已存在则 `session_exists`），否则续跑本工作区已存在的会话（缺失 `session_not_found`）。
+  会话 id、租约、格式拒绝与存储退出码见 [harness session store](harness-session-store.md)。
 - 退出码：**0** 有效运行完成；**2** 输入或配置失败；**1** 提供方、协议或预算失败，以及
-  服务启动失败；**130** 取消；**3** 资源计数未归零；**70** Auto trap；**71** Auto 入口
-  线程 panic。
+  服务启动失败和存储/会话拒绝（`session_sync_failed` 等）；**130** 取消；**3** 资源计数
+  未归零；**70** Auto trap；**71** Auto 入口线程 panic。
 - stdout 每行一个 JSON 事件，诊断只走 stderr。输入或配置失败时 stdout 为空。
 
 **输入与配置失败（退出 2，不打开 turn，模型请求数为 0）**
@@ -226,4 +231,6 @@ schema 为 `{"type":"object","properties":{"text":{"type":"string"}},"required":
 （`tests/test_108_native_harness.py`）继续在同一个产物上通过。新增验收套件
 `tests/test_109_agent_loop.py` 只消费 `harness/prepare.py` 绑定的产物与
 `harness/fixtures/plan109/` 的版本化 fixture（`step-1.sse`、`step-2.sse` 及其十六进制副本，
-准备入口校验两者一致）。
+准备入口校验两者一致）。PLAN-110 的磁盘会话验收套件
+`tests/test_110_session_store.py` 消费同一产物，契约见
+[harness session store](harness-session-store.md)。

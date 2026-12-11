@@ -12,7 +12,7 @@
 |---|---|
 | 源包 | `harness/`：`pac.at`、`src/main.at`（入口）、`src/profile/`（文档模型、扫描、组合、准入、JSON）、`src/host/`（fixture 提供者与生命周期） |
 | 构建入口 | `python harness/prepare.py`：`auto rust src/main.at`（A2R 包车道，写 `harness/rust/src/`）→ `rustc --edition 2021 host/main.rs -o build/musk-next.exe` → `build/provenance.json` |
-| 平台桥 | A2R 生成的 `a2x_runtime.rs` 承担 argv、环境、文件和控制台 I/O；手写 Rust 只有 `host/main.rs`（把 Auto 入口的整数结果映射为进程退出码，trap 输出 `{"code":"trap","name":…}` 并退出 70） |
+| 平台桥 | A2R 生成的 `a2x_runtime.rs` 承担 argv、环境、文件和控制台 I/O；手写 Rust 有 `host/main.rs`（把 Auto 入口的整数结果映射为进程退出码，trap 输出 `{"code":"trap","name":…}` 并退出 70）、`host/io_service.rs` 与 `host/session_service.rs`（宿主 I/O 与会话日志服务，见 [harness run loop](harness-run-loop.md) 与 [harness session store](harness-session-store.md)） |
 | 规则 | profile 方言、整条覆盖、依赖准入、激活顺序、资源计数全部在 Auto 源 |
 
 `harness/rust/` 与 `harness/build/` 是再生产物，不入库。依赖只有 `rustc` 与
@@ -25,19 +25,27 @@
 musk-next --help                                                        # 退出 0
 musk-next --home <dir> --profile <name> [--overlay <file>] inspect-config
 musk-next --home <dir> --profile <name> [--overlay <file>] start --once
-musk-next --home <dir> --profile <name> [--overlay <file>] run [--json] [--max-steps <n>] <prompt>
+musk-next --home <dir> --profile <name> [--overlay <file>]
+          run [--json] [--max-steps <n>] [--session <id> [--new-session]] <prompt>
+musk-next --home <dir> inspect <id>
+musk-next --home <dir> list
 ```
 
 `run`（PLAN-109）沿用本文的 profile 方言、准入和生命周期，在一个 turn 周围持有同一
 生命周期；它的参数、事件、模型协议和失败终态见 [harness run loop](harness-run-loop.md)。
+`run --session`、`inspect <id>` 与 `list`（PLAN-110）读写磁盘会话日志，契约见
+[harness session store](harness-session-store.md)。
 
-- 全局选项必须在子命令之前：子命令之后只接受 `--help` 与 `start` 的 `--once`，其余一律
-  `bad_args`。`--home` 缺省为 `%LOCALAPPDATA%/AutoMuskNext`（验收一律
-  显式传入）。`start` 本阶段只支持 `--once`。
-- 成功输出走 stdout：`inspect-config` 恰好一行有效配置 JSON，`start --once` 无输出。
+- 全局选项必须在子命令之前：子命令之后只接受 `--help`、`run`/`start` 的各自选项、
+  `start` 的 `--once` 和 `inspect` 的位置参数（会话 id），其余一律 `bad_args`。
+  `--profile` 只有 `run`、`inspect-config` 与 `start` 需要；`inspect`/`list` 只需
+  `--home`。`--home` 缺省为 `%LOCALAPPDATA%/AutoMuskNext`（验收一律显式传入）。
+  `start` 本阶段只支持 `--once`。
+- 成功输出走 stdout：`inspect-config` 恰好一行有效配置 JSON，`start --once` 无输出，
+  `inspect` 每行一个已提交事件，`list` 恰好一行 JSON 数组。
 - 失败输出走 stderr：恰好一行诊断 JSON，含 `code`，按类附带 `id`、`field`、
-  `missing` 或 `cycle`。退出码：0 成功；1 启动失败；2 用法、文档或准入拒绝；
-  3 fixture 资源计数未归零；70 Auto trap。
+  `missing` 或 `cycle`。退出码：0 成功；1 启动失败与存储/会话拒绝（`session_*`，
+  见 session store 规范）；2 用法、文档或准入拒绝；3 fixture 资源计数未归零；70 Auto trap。
 - 用法错误统一 `bad_args`（`field` 为出错的选项或 `command`）。具名 profile 文件
   不存在为 `profile_not_found`（`id` 为 profile 名），overlay 路径不存在为
   `overlay_not_found`。
