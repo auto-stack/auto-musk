@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-111
-status: executing
+status: execution_done
 feature_name: APE 工具扩展与原生 headless 闭环
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-12T12:30:00+08:00
-plan_revision: 4
-current_step: 3
+updated_at: 2026-12-12T17:40:00+08:00
+plan_revision: 5
+current_step: 4
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components:
@@ -102,19 +102,19 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 
 ## 7. 验收标准
 
-- [ ] AC-01 新点公开执行路径已签收，同一原生产物对两个真实受检、已安装的 ABC 包执行出不同结果，CLI 和第二次模型请求均可查。
-- [ ] AC-02 安装、参数和执行阶段各自的拒绝条件可分辨，权限和版本验证约束实际分派。
-- [ ] AC-03 受控超限、取消及重启产生确定结算。模型历史反映唯一结果。
-- [ ] AC-04 M1 闭环和初始资源测试可重放，明确可比对照、数值和缺失项。
+- [x] AC-01 新点公开执行路径已签收，同一原生产物对两个真实受检、已安装的 ABC 包执行出不同结果，CLI 和第二次模型请求均可查。
+- [x] AC-02 安装、参数和执行阶段各自的拒绝条件可分辨，权限和版本验证约束实际分派。
+- [x] AC-03 受控超限、取消及重启产生确定结算。模型历史反映唯一结果。
+- [x] AC-04 M1 闭环和初始资源测试可重放，明确可比对照、数值和缺失项。
 
 ## 8. 执行步骤
 
 计划 worktree `D:/autostack/.wt/musk-111/auto-musk`，分支 `plan-111-dev`。开工时登记任务、派工、前置与 V 编号。Flash 为 DeepSeek Flash，先定型由负责人或资深工程师处理，独立复审使用不同于实施的上下文。
 
 - [x] T-01 派工=Flash 先执行 §5 的隔离探针，先定型人签收声明准入、公开执行及预算/权限接口。可与 108–110 并行做探针。若当前清单或公开能力缺失，交上游最小复现和依赖，保留 T-02 等待（owner_stage: work，V-01、02）。
-- [ ] T-02 派工=Flash，前置 T-01 全链通过和 109。通过版本化接口接线包准入、代次、权限、工具注册与 A/B 测试包（owner_stage: work，V-01–03）。
-- [ ] T-03 派工=Flash，前置 110 和 T-02。执行完整端到端、进程恢复和第二次模型请求比较，保留原始证据（owner_stage: work，V-01–04）。
-- [ ] T-04 派工=Flash，前置 T-03。以独立测量入口记录五次单进程样本和可比对照口径（owner_stage: work，V-05）。
+- [x] T-02 派工=Flash，前置 T-01 全链通过和 109。通过版本化接口接线包准入、代次、权限、工具注册与 A/B 测试包（owner_stage: work，V-01–03）。
+- [x] T-03 派工=Flash，前置 110 和 T-02。执行完整端到端、进程恢复和第二次模型请求比较，保留原始证据（owner_stage: work，V-01–04）。
+- [x] T-04 派工=Flash，前置 T-03。以独立测量入口记录五次单进程样本和可比对照口径（owner_stage: work，V-05）。
 - [ ] T-05 派工=独立复审，前置 T-04。优先复查宿主隔离、代次与撤权负控、真实 AV 执行、重启和测量可重放性（owner_stage: review，AC-01–04）。
 - [ ] T-06 派工=合入负责人，前置 T-05。验证模块 Spec 与冻结产物快进落地，汇总 M1 回执、依赖版本和后续候选项（owner_stage: merge，SD-01、02）。
 
@@ -149,6 +149,45 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 - 上游已交付：auto-lang PLAN-1333 于 2026-12-12 由用户确认后执行，独立终审 `pass`，快进合回 master（代码 `b5b5ae729d`，规范 `350840fa60`，复审 `c1444c0af6`，归档 `904477ff90`）。本计划消费的依赖版本是 auto-lang `c1444c0af6` 及之后的 master。它放行了 `harness.tool/v1`：常量、声明白名单、候选准入与再导出，共四处，外加测试与规范说明。
 - T-01 重跑与后续任务在新 worktree `D:/autostack/.wt/musk-111/auto-musk`（分支 `plan-111-dev`，基线 `708e1f2`）里进行。
 - 负责人对 T-02 的落点决定：harness 的二进制不用 Cargo，链接不了 auto-ape 的 crate，所以 APE 侧做成一个并排的旁路进程（Cargo 工程 `harness/ape-host/`，路径依赖与探针相同），由宿主壳在 profile 选中 APE 工具时启动，经运行目录里的请求/应答文件提供服务，与 PLAN-110 的日志服务同一套接法。安装、授权、步快照、分派准入时的权限与代次复查、有界执行都在旁路进程里；Auto 源承载 profile 选择、工具公布、结算链与已提交事实。这是本计划 §3 没有预见的平台接缝，与 109、110 的接缝同类。
+- stage: work（T-01 重跑与 T-02–04），PLAN-111 r5，outcome: execution_done，next: review T-05。worktree `D:/autostack/.wt/musk-111/auto-musk`，分支 `plan-111-dev`，基线 `708e1f2`。提交：`cac8ca9`（探针套件在上游已放行时要求通过分支）、`15f05de`（旁路进程、准备阶段、profile 服务、Auto 侧接线）、`dc4dfba`（第二个停点与旁路进程的随宿主退出）、`3b62d5b`（验收套件与测量入口）、`11efa89`（规范与交叉引用）。未修改 auto-lang；auto `auto 0.1.0+plan-890-verified-r7-t19-176-g5ad481d-dirty`、rustc/cargo 1.98.0。`musk-next.exe` sha256 `42c5706b…`（2 068 992 字节），`musk-ape-tools.exe` sha256 `161ff73f…`（37 816 320 字节），`musk-ape-public-probe.exe` sha256 `9547789f…`。
+
+**T-01 重跑**
+
+探针对着 auto-lang 主检出重建，`verify` 退出 0、`pass`：四个阶段与对照全部通过，执行数各 1，安装代次 1 与 2，收据绑定的上游提交是 `d76215c954`（`crates/` 干净）。日常套件 3 轮 3/3 OK，最慢 2.049 s；现在它用 `git merge-base --is-ancestor` 判断上游是否已含 `b5b5ae729d`，已含却退回阻塞分支时用例失败，判断不了祖先关系时也失败并说明原因。探针 README 里“当前上游预期阻塞”的说法已更正。
+
+**实现落点**
+
+- 旁路进程 `harness/ape-host/`（Cargo，路径依赖 `auto-ape`（feature `av`）与 `ace-av-core`），操作为 `open`、`install`、`authorize`、`revoke`、`select`（返回步快照）、`dispatch`（分派准入时重读权限与活动代次，再做有界执行）、`stats`。与宿主之间是运行目录里的 `ape/<op>.req` → `ape/<op>.ack`，请求的行结束符落盘后才被服务。
+- `harness/prepare.py` 增加一步：离线构建旁路进程，把它的摘要和上游提交写进 provenance；测试因此拒绝陈旧的旁路二进制。
+- profile 服务 `tools.ape`：设置 `package`、`contribution`、`selector`、`package_file`（可选）、`version`（可选的版本钉）、`signature`（必填）。Auto 侧 `harness/src/tools/ape.at` 是唯一与旁路进程交谈的模块；`agent/turn.at` 在步开始时取快照，分派时经旁路进程，结算链与 109、110 相同。
+
+**计划文本之外的落点（均写进了规范）**
+
+- 预算耗尽没有用“会循环的受控插件”：上游的文本入口只接受单返回体的源。预算耗尽是在真实准入、真实执行的字节上，用宿主一侧的 `MUSK_TEST_APE_FUEL` 覆盖观察到的。
+- 错误码分两类：`ape_*` 是安装与基础设施错误，终止 turn；`tool_*` 是工具层错误，作为该调用唯一的结果内容 `{"code":…}` 结算，turn 继续。快照时未授权是 `tool_not_authorized`；快照时已授权、分派准入时被撤是 `tool_revoked`。
+- `tool_provider_conflict` 是配置拒绝（退出 2），比计划写的“步启动前报告”更严：0 个请求、0 次执行。
+- 签名策略只有 `none` 被准入。上游的 `sideload` 不校验签名；完整性靠包的摘要链与 ABC 的所有者校验。版本钉是唯一可观察的“错版”拒绝，因为版本不符的包在上游照样能打包和安装。
+- 停点握手在驱动一侧：`before-ape-dispatch` 之外另加了 `after-ape-commit`。
+- 64 KiB 结果上限在旁路进程里按字节判定：Auto 运行时对文件读取有 65 536 字节的上限，超限输出不越过接缝。
+- “旧冻结包不能被另一个执行实例代替”落成三条：不做结果缓存（重复的 call ID 会再执行一次）；续跑时不重跑已结算的调用；准入时重查代次与摘要。
+
+**实测**（机器上始终有其他计划的 cargo 任务；完整准备 42–115 s）
+
+| 范围 | 结果 | 执行 |
+|---|---|---|
+| `tests/test_111_ape_tools.py`，连续 3 次 | 16/16 OK ×3 | 最慢用例 1.612 s |
+| `tests/test_111_ape_public.py`，连续 3 次 | 3/3 OK ×3 | 最慢 2.049 s |
+| `tests/test_108_native_harness.py` | 18/18 OK | 约 1.9 s |
+| `tests/test_109_agent_loop.py` | 21/21 OK | 约 20 s |
+| `tests/test_110_session_store.py` | 14/14 OK | 约 7 s |
+
+V-05 的五个样本（单独的测量入口 `tests/measure_111_closure.py`，150 个已结算的无工具轮次、1050 条历史事件、163 917 字节的日志，新进程与新运行目录）：首个事件 0.90–1.29 s，整轮 6.3–21.1 s（较空的一轮是 6.6–9.8 s），进程树峰值工作集 13.9–14.3 MB，`inspect` 恢复 0.767 s。可比的 DSH 记录是另一种工作负载，Pi 没有可复用的基准，缺失项在测量入口的输出里列明。两轮的原始样本保留在 `plan-artifacts/plan-111/measure-111/`。
+
+**随 execution_done 交复审的项**
+
+- 预算耗尽的做法与 V-03“受控插件耗尽预算”的字面不同。
+- 重复 call ID 的语义（再执行一次）是否符合 V-03 的原意。
+- 上游 master 在实现期间前进了多次：旁路进程绑定 `dd91f308`，探针收据记录 `d76215c954`；两者都在运行时重新记录上游身份。
 
 ## 10. 待澄清事项
 
