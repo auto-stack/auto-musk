@@ -5,7 +5,7 @@ completion_kind: partial
 feature_name: APE 工具扩展与原生 headless 闭环
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-11T21:30:00+08:00
+updated_at: 2026-12-11T22:10:00+08:00
 plan_revision: 3
 current_step: 1
 total_steps: 6
@@ -144,6 +144,7 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 - 上游切片需要改的最小集合（副本上已验证）：`crates/auto-ape/src/host_sdk.rs` 增加常量 `HARNESS_TOOL_POINT = "harness.tool/v1"`；`pkg.rs` 白名单加入该常量；`store.rs` 的 `admit_candidate_for_point` 把该点并入 `COMMAND_POINT || TOOL_COMMAND_POINT` 那一支（`Payload::Source | Payload::Abc => Ok(())`）；`lib.rs` 的再导出加上该常量。应补的测试在 `crates/auto-ape/src/tests.rs`（该文件没有枚举白名单的用例，现有未知点拒绝用例不受影响）；文档涉及 `docs/specs/ace-migration/ape-host.md`。`CURRENT_HOST_API = (1,0,0)` 是否随新点递增留给上游判断。可选的更严格做法是用 crate 私有的 `TextStrCodeProvider::load` 校验 ABC，而不是直接放行。
 - 副本上四阶段通过的证据：A 输出 `{"text":"M1-A"}`、B 输出 `{"text":"M1-B"}`（各 5 步）；撤销 A 后取回被拒（`ape.permission: plugin musk-probe-a is revoked`）而 B 不受影响；重开同一宿主仍能区分 A 与 B；非法载荷被拒（`abc.decode.checksum`），执行数 0；撤权后分派被挡，执行计数不变。
 - 探针自身的一处错误（只在副本里修了，未入库）：安装代次是目录的修订计数，第二次全新安装得到 2 而不是 1。上游放行后重跑四阶段之前要先改探针这一处。
+- 上游已立计划草稿：auto-lang [PLAN-1333](../../../../auto-lang/docs/plans/1333-ape-harness-tool-point.md)（`drafting`，L1）。按 auto-lang 的工作约定，L1 计划执行前须用户确认；确认并合入后，本计划在新 worktree 里先修探针的安装代次期望，再重跑四阶段，通过后派 T-02。
 
 ## 10. 待澄清事项
 
