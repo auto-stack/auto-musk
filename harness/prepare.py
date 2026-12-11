@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PLAN-108/109 explicit preparation entry for the `musk-next` native harness.
+"""PLAN-108/109/110 explicit preparation entry for the `musk-next` native harness.
 
 This is the build stage, not a daily test: it runs the Auto -> Rust generator,
 cold-links the binary and binds every input/output identity in
@@ -46,6 +46,7 @@ SOURCE_PATHS = [
     "pac.at",
     "host/main.rs",
     "host/io_service.rs",
+    "host/session_service.rs",
     "src/main.at",
     "src/profile/builtin.at",
     "src/profile/effective.at",
@@ -62,6 +63,7 @@ SOURCE_PATHS = [
     "src/model/stream.at",
     "src/model/provider.at",
     "src/session/memory.at",
+    "src/session/disk.at",
     "src/tools/probe.at",
     "fixtures/plan109/step-1.sse",
     "fixtures/plan109/step-2.sse",
@@ -213,7 +215,7 @@ def main() -> int:
         sources[rel] = sha256_file(path)
     provenance = {
         "schema": "musk.harness.provenance/1",
-        "plan": "PLAN-109",
+        "plan": "PLAN-110",
         "auto": {"path": str(auto), "sha256": sha256_file(auto),
                  "version": version.stdout.strip()},
         "rustc": {"command": args.rustc, "version": rustc_version.stdout.strip()},

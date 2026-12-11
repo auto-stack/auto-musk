@@ -1,10 +1,11 @@
-// PLAN-109: the in-memory session store and the CLI event envelope.
+// PLAN-109/110: the session store and the CLI event envelope.
 //
 // The store is the list of committed facts in commit order. `commit` is the
 // single publication boundary: the line is appended first and reaches
 // stdout only afterwards, so an event the CLI printed is always in the
-// log. The disk store of PLAN-110 adds write + sync ahead of the same
-// publication and keeps this projection.
+// log. With the disk store the append is the host journal service's write
+// + sync; without it the append is the in-memory list (the default
+// experimental store).
 //
 // Envelope: `{"v":1,"seq":N,"event":…,"turn":T,"step":S,"data":{…}}`.
 // `seq` starts at 1 and has no gaps; a turn-level event carries
@@ -13,13 +14,31 @@
 //
 // Projection: the model request is rebuilt from committed events only —
 // `user/message`, `assistant/message`, `tool/result` — in commit order.
+//
+// PLAN-110: a failed disk append latches `failed`. Every later commit is a
+// no-op, the driver stops before the next model request or tool dispatch,
+// and the run ends without `turn/end`: the journal keeps its complete
+// valid prefix and the next process recovers from exactly that prefix.
+// `open_store` rebuilds the store from a previous process's journal and
+// appends the recovery events of an interrupted turn.
 
-use model.wire: member_string, member_raw, member_kind, json_text
+use std.env.get
+use model.wire: member_string, member_raw, member_kind, member_int, json_text
+use profile.json: error_json
+use session.disk: disk_open, disk_append, disk_park, history_line, ok_answer, fail_code, open_ints
 
 pub type Store {
     lines List<Str>
     names List<Str>
     next_seq int
+    // Disk store: every commit goes through the journal service.
+    disk bool
+    id Str
+    // First storage rejection of this process; "" while commits work.
+    failed Str
+    // The acceptance stop point (`MUSK_TEST_STOP`), parked by the driver.
+    park Str
+    last_turn int
 }
 
 pub fn new_store() Store {
@@ -27,6 +46,11 @@ pub fn new_store() Store {
         lines: List<Str>.new()
         names: List<Str>.new()
         next_seq: 1
+        disk: false
+        id: ""
+        failed: ""
+        park: ""
+        last_turn: 0
     }
 }
 
@@ -47,10 +71,28 @@ pub fn realtime_line(name Str, turn int, step int, piece Str) Str {
     return envelope("null", name, turn, step, piece)
 }
 
-// Appends the committed fact, then publishes it.
+// Appends the committed fact, then publishes it. On the disk store the
+// append is the service's write + sync; only a synced line is printed and
+// kept. The `after-result-sync` stop point parks between the two, so the
+// CLI never sees a confirmation for a line the journal already holds.
 pub fn commit(s Store, name Str, turn int, step int, payload Str) Store {
     var out = s
+    if (out.failed.len() > 0) {
+        return out
+    }
     let line = envelope(out.next_seq.to_string(), name, turn, step, payload)
+    if (out.disk) {
+        let answer = disk_append(out.next_seq, line.clone())
+        if (!ok_answer(answer.clone())) {
+            let code = fail_code(answer)
+            out.failed = code.move
+            eprint(error_json(out.failed.clone(), out.id.clone(), "", "", List<Str>.new(), List<Str>.new()))
+            return out
+        }
+        if (name == "tool/result" && out.park == "after-result-sync") {
+            disk_park("after-result-sync", turn, step, member_string(payload.clone(), "call_id"))
+        }
+    }
     out.lines.push(line.clone())
     let stored = name.clone()
     out.names.push(stored.move)
@@ -106,4 +148,355 @@ pub fn messages_json(s Store, system_prompt Str) Str {
         i = i + 1
     }
     return out + "]"
+}
+
+// ---- PLAN-110: resume from the journal and recovery ----------------------
+
+// The payload of a recovery `tool/result`: the outcome of the call could
+// not be observed, so the pairing carries the unknown-outcome code.
+fn unknown_result(cid Str, cname Str) Str {
+    let content = "{\"code\":\"tool_outcome_unknown\"}"
+    var out = "{\"call_id\":" + json_text(cid.clone())
+    out = out + ",\"name\":" + json_text(cname.clone())
+    out = out + ",\"content\":" + json_text(content) + "}"
+    return out
+}
+
+// The payload of a recovery `tool/result` for a call the assistant declared
+// but whose intent was never committed: nothing was dispatched.
+fn not_dispatched_result(cid Str, cname Str) Str {
+    let content = "{\"code\":\"tool_not_dispatched\"}"
+    var out = "{\"call_id\":" + json_text(cid.clone())
+    out = out + ",\"name\":" + json_text(cname.clone())
+    out = out + ",\"content\":" + json_text(content) + "}"
+    return out
+}
+
+fn has_str(items List<Str>, want Str) bool {
+    var i = 0
+    var found = false
+    while i < items.len() {
+        let item = items.get(i).clone()
+        if (item == want) {
+            found = true
+        }
+        i = i + 1
+    }
+    return found
+}
+
+// One JSON string starting at `start` (on the opening quote), decoded into
+// `out`; returns the index after the closing quote, -1 on malformed input.
+// Our serializer escapes only `" \ \n \r \t` and control characters, so a
+// `\u` sequence cannot appear in the values scanned here; other escapes
+// are copied through verbatim. Text is indexed by character.
+fn scan_json_string(text Str, start int, out List<Str>) int {
+    if (start >= text.len()) {
+        return -1
+    }
+    if (text.char_at(start).to_codepoint() != 34) {
+        return -1
+    }
+    var i = start + 1
+    var value = ""
+    var closed = -1
+    while closed < 0 {
+        if (i >= text.len()) {
+            closed = -2
+        } else {
+            let c = text.char_at(i).to_codepoint()
+            if (c == 34) {
+                closed = i + 1
+            } else {
+                if (c == 92) {
+                    if (i + 1 >= text.len()) {
+                        closed = -2
+                    } else {
+                        let e = text.char_at(i + 1).to_codepoint()
+                        if (e == 34) {
+                            value = value + "\""
+                        }
+                        if (e == 92) {
+                            value = value + "\\"
+                        }
+                        if (e == 47) {
+                            value = value + "/"
+                        }
+                        if (e == 110) {
+                            value = value + "\n"
+                        }
+                        if (e == 114) {
+                            value = value + "\r"
+                        }
+                        if (e == 116) {
+                            value = value + "\t"
+                        }
+                        i = i + 1
+                    }
+                } else {
+                    value = value + text.slice(i, i + 1).to_string()
+                }
+                i = i + 1
+            }
+        }
+    }
+    if (closed < 0) {
+        return -1
+    }
+    out.push(value.move)
+    return closed
+}
+
+// The tool calls an `assistant/message` payload declares, in declaration
+// order, as parallel (id, name, step) lists. Our serializer writes each
+// call as `{"id":"…","type":"function","function":{"name":"…",…}}`; a
+// find-scan is acceptable for the recovery pairing (PLAN-109 fact).
+fn declared_calls(payload Str, ids List<Str>, names List<Str>, steps List<int>, step int) void {
+    let calls = member_raw(payload.clone(), "tool_calls")
+    if (calls.len() == 0 || calls == "[]") {
+        return
+    }
+    var at = 0
+    var scanning = true
+    while scanning {
+        let id_key = calls.find("\"id\":", at)
+        var advance = -1
+        if (id_key >= 0) {
+            var one_id = List<Str>.new()
+            let after_id = scan_json_string(calls.clone(), id_key + 5, one_id)
+            if (after_id >= 0) {
+                let name_key = calls.find("\"name\":", after_id)
+                if (name_key >= 0) {
+                    var one_name = List<Str>.new()
+                    let after_name = scan_json_string(calls.clone(), name_key + 7, one_name)
+                    if (after_name >= 0) {
+                        let id0 = one_id.get(0).clone()
+                        let name0 = one_name.get(0).clone()
+                        ids.push(id0.move)
+                        names.push(name0.move)
+                        steps.push(step)
+                        advance = after_name
+                    }
+                }
+            }
+        }
+        if (advance >= 0) {
+            at = advance
+        } else {
+            scanning = false
+        }
+    }
+}
+
+// Recovery of an interrupted turn: appends the pairings the journal is
+// still missing and closes the open step and turn. History is never
+// re-dispatched. A cleanly ended journal — its last `turn/start` is
+// followed by a `turn/end` — gets nothing, so resuming again appends
+// nothing for the old calls.
+pub fn recover(s Store) Store {
+    var out = s
+    var start_at = -1
+    var i = 0
+    while i < out.names.len() {
+        let name = out.names.get(i).clone()
+        if (name == "turn/start") {
+            start_at = i
+        }
+        if (name == "turn/end") {
+            start_at = -1
+        }
+        i = i + 1
+    }
+    if (start_at < 0) {
+        return out
+    }
+    let start_line = out.lines.get(start_at).clone()
+    var tfound = List<bool>.new()
+    tfound.push(false)
+    let turn = member_int(start_line, "turn", tfound)
+    var requests = 0
+    var dispatches = 0
+    var open_step = -1
+    var call_ids = List<Str>.new()
+    var call_keys = List<Str>.new()
+    var call_names = List<Str>.new()
+    var call_steps = List<int>.new()
+    var call_settled = List<bool>.new()
+    var dec_ids = List<Str>.new()
+    var dec_names = List<Str>.new()
+    var dec_steps = List<int>.new()
+    var j = start_at + 1
+    while j < out.names.len() {
+        let name = out.names.get(j).clone()
+        let line = out.lines.get(j).clone()
+        var sfound = List<bool>.new()
+        sfound.push(false)
+        if (name == "step/start") {
+            open_step = member_int(line.clone(), "step", sfound)
+        }
+        if (name == "step/end") {
+            open_step = -1
+        }
+        if (name == "request/prepared") {
+            requests = requests + 1
+        }
+        if (name == "tool/call") {
+            dispatches = dispatches + 1
+            let payload = member_raw(line.clone(), "data")
+            let cid = member_string(payload.clone(), "call_id")
+            let cname = member_string(payload, "name")
+            let st = member_int(line, "step", sfound)
+            let key = cid.clone() + "|" + st.to_string()
+            call_ids.push(cid.move)
+            call_keys.push(key.move)
+            call_names.push(cname.move)
+            call_steps.push(st)
+            call_settled.push(false)
+        }
+        if (name == "tool/result") {
+            let payload = member_raw(line.clone(), "data")
+            let cid = member_string(payload, "call_id")
+            let st = member_int(line, "step", sfound)
+            let key = cid + "|" + st.to_string()
+            var k = 0
+            while k < call_keys.len() {
+                let have = call_keys.get(k).clone()
+                let settled = call_settled.get(k)
+                if (have == key && !settled) {
+                    call_settled.set(k, true)
+                }
+                k = k + 1
+            }
+        }
+        if (name == "assistant/message") {
+            let payload = member_raw(line.clone(), "data")
+            let st = member_int(line, "step", sfound)
+            declared_calls(payload, dec_ids, dec_names, dec_steps, st)
+        }
+        j = j + 1
+    }
+    // Committed intents without a result: the outcome of the effect is
+    // unknown, and recovery never runs the call again.
+    var k = 0
+    while k < call_keys.len() {
+        let settled = call_settled.get(k)
+        if (!settled) {
+            let cid = call_ids.get(k).clone()
+            let cname = call_names.get(k).clone()
+            let cst = call_steps.get(k)
+            out = commit(out, "tool/result", turn, cst, unknown_result(cid, cname))
+        }
+        k = k + 1
+    }
+    // Declared calls whose intent was never committed: nothing dispatched.
+    var d = 0
+    while d < dec_ids.len() {
+        let did = dec_ids.get(d).clone()
+        let dst = dec_steps.get(d)
+        let key = did + "|" + dst.to_string()
+        if (!has_str(call_keys, key)) {
+            let dname = dec_names.get(d).clone()
+            out = commit(out, "tool/result", turn, dst, not_dispatched_result(did, dname))
+        }
+        d = d + 1
+    }
+    if (open_step >= 0) {
+        out = commit(out, "step/end", turn, open_step, "{\"outcome\":\"failed\",\"code\":\"interrupted\"}")
+    }
+    var end = "{\"outcome\":\"failed\",\"code\":\"interrupted\",\"requests\":" + requests.to_string()
+    end = end + ",\"dispatches\":" + dispatches.to_string() + "}"
+    out = commit(out, "turn/end", turn, -1, end)
+    return out
+}
+
+// The events 1..last_seq of the opened journal, as the service published
+// them. The driver-side re-check binds each published line to its number.
+fn load_events(s Store, last_seq int, failed_out List<Str>) Store {
+    var out = s
+    var i = 1
+    var loading = true
+    while loading {
+        if (i > last_seq) {
+            loading = false
+        } else {
+            let line = history_line(i)
+            var found = List<bool>.new()
+            found.push(false)
+            let seq = member_int(line.clone(), "seq", found)
+            if (!found.get(0) || seq != i) {
+                let code = "session_bad_seq"
+                failed_out.set(0, code.move)
+                loading = false
+            } else {
+                out.lines.push(line.clone())
+                let name = member_string(line, "event")
+                out.names.push(name.move)
+                out.next_seq = out.next_seq + 1
+                i = i + 1
+            }
+        }
+    }
+    return out
+}
+
+// Opens the disk session of `id` (creating it when `create` is set) and
+// rebuilds the store from the journal, including the recovery events of an
+// interrupted turn; the new turn of the driver is `last_turn + 1`.
+// `failed_out.get(0)` is "" on success, else the storage rejection code
+// the caller reports and exits 1 with.
+pub fn open_store(home Str, id Str, create bool, failed_out List<Str>) Store {
+    var s = new_store()
+    s.disk = true
+    s.id = id.clone()
+    s.park = get("MUSK_TEST_STOP")
+    var mode = "resume"
+    if (create) {
+        mode = "create"
+    }
+    let answer = disk_open(home, id, mode)
+    var ints = List<int>.new()
+    ints.push(0)
+    ints.push(0)
+    if (!open_ints(answer.clone(), ints)) {
+        let code = fail_code(answer)
+        failed_out.set(0, code.move)
+        return s
+    }
+    s.last_turn = ints.get(1)
+    let last_seq = ints.get(0)
+    let code = failed_out.get(0).clone()
+    if (code.len() == 0) {
+        s = load_events(s, last_seq, failed_out)
+    }
+    let code2 = failed_out.get(0).clone()
+    if (code2.len() == 0) {
+        s = recover(s)
+    }
+    return s
+}
+
+// The committed events of one session for `inspect`: one envelope per
+// line, the valid prefix. `failed_out.get(0)` is "" or the rejection code.
+pub fn read_journal(home Str, id Str, failed_out List<Str>, out List<Str>) void {
+    let answer = disk_open(home, id, "inspect")
+    var ints = List<int>.new()
+    ints.push(0)
+    ints.push(0)
+    if (!open_ints(answer.clone(), ints)) {
+        let code = fail_code(answer)
+        failed_out.set(0, code.move)
+        return
+    }
+    let last_seq = ints.get(0)
+    var i = 1
+    var loading = true
+    while loading {
+        if (i > last_seq) {
+            loading = false
+        } else {
+            let line = history_line(i)
+            out.push(line.move)
+            i = i + 1
+        }
+    }
 }

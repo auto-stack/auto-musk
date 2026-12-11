@@ -1,11 +1,14 @@
-// PLAN-108: `musk-next` — the native harness entry.
+// PLAN-108/110: `musk-next` — the native harness entry.
 //
 // argv -> explicit flags -> profile layers -> admission -> command.
 // `inspect-config` only renders (never activates); `start --once` drives the
 // shared lifecycle and returns its exit code. `run --json <prompt>` (PLAN-109)
 // holds that lifecycle around one agent turn and prints versioned JSONL
-// events. Business rules live here and in the stage modules; the Rust host
-// shell maps the returned code and, for `run`, provides the host I/O service.
+// events; with `--session <id>` it runs on the disk journal of that session
+// (PLAN-110). `inspect <id>` and `list` read the disk journal without any
+// profile. Business rules live here and in the stage modules; the Rust host
+// shell maps the returned code and, for `run`/`inspect`/`list`, provides the
+// host I/O service.
 
 use std.process.args
 use std.env.get
@@ -18,7 +21,7 @@ use profile.validate: validate
 use profile.json: effective_json, error_json, secret_values, collect_secrets
 use profile.builtin: builtin_text
 use host.fixture: start_once
-use host.run: run_once
+use host.run: run_once, inspect_command, list_command
 
 fn usage() Str {
     return `musk-next — native Auto Musk harness
@@ -28,13 +31,36 @@ Usage:
   musk-next --home <dir> --profile <name> [--overlay <file>] inspect-config
   musk-next --home <dir> --profile <name> [--overlay <file>] start --once
   musk-next --home <dir> --profile <name> [--overlay <file>]
-            run [--json] [--max-steps <n>] <prompt>
+            run [--json] [--max-steps <n>] [--session <id> [--new-session]] <prompt>
+  musk-next --home <dir> inspect <id>
+  musk-next --home <dir> list
 `
 }
 
 fn fail(code Str, arg Str) int {
     eprint(error_json(code.clone(), "", arg.clone(), "", List<Str>.new(), List<Str>.new()))
     return 2
+}
+
+// A session id is non-empty ASCII letters, digits, `_` and `-`, at most 64
+// characters; path separators or escapes never parse as one.
+fn valid_session_id(id Str) bool {
+    if (id.len() == 0 || id.len() > 64) {
+        return false
+    }
+    var i = 0
+    var ok = true
+    while ok && i < id.len() {
+        let c = id.char_at(i).to_codepoint()
+        let digit = c >= 48 && c <= 57
+        let upper = c >= 65 && c <= 90
+        let lower = c >= 97 && c <= 122
+        if (!digit && !upper && !lower && c != 95 && c != 45) {
+            ok = false
+        }
+        i = i + 1
+    }
+    return ok
 }
 
 fn load_layer(path Str) Layer {
@@ -52,6 +78,11 @@ fn main() int {
     var has_prompt = false
     var max_steps_text = ""
     var has_max_steps = false
+    var session_id = ""
+    var has_session = false
+    var new_session = false
+    var inspect_id = ""
+    var has_inspect_id = false
     var bad_arg = ""
     var i = 1
     while i < a.len() {
@@ -75,6 +106,21 @@ fn main() int {
                 i = i + 1
                 continue
             }
+            if (arg == "--session") {
+                i = i + 1
+                if (i >= a.len()) {
+                    return fail("bad_args", "--session")
+                }
+                session_id = a.get(i).clone()
+                has_session = true
+                i = i + 1
+                continue
+            }
+            if (arg == "--new-session") {
+                new_session = true
+                i = i + 1
+                continue
+            }
             if (!has_prompt) {
                 prompt = arg.move
                 has_prompt = true
@@ -83,6 +129,12 @@ fn main() int {
             }
             bad_arg = arg.move
             break
+        }
+        if (sub == "inspect" && !has_inspect_id) {
+            inspect_id = arg.move
+            has_inspect_id = true
+            i = i + 1
+            continue
         }
         if (sub != "" && arg != "--once" && arg != "--help") {
             bad_arg = arg.move
@@ -135,6 +187,16 @@ fn main() int {
             i = i + 1
             continue
         }
+        if (arg == "inspect") {
+            sub = "inspect"
+            i = i + 1
+            continue
+        }
+        if (arg == "list") {
+            sub = "list"
+            i = i + 1
+            continue
+        }
         bad_arg = arg.move
         break
     }
@@ -145,6 +207,20 @@ fn main() int {
     if (sub == "") {
         return fail("bad_args", "command")
     }
+    if (has_session && !valid_session_id(session_id)) {
+        return fail("bad_args", "--session")
+    }
+    if (new_session && !has_session) {
+        return fail("bad_args", "--new-session")
+    }
+    if (sub == "inspect") {
+        if (!has_inspect_id) {
+            return fail("bad_args", "session")
+        }
+        if (!valid_session_id(inspect_id)) {
+            return fail("bad_args", "session")
+        }
+    }
     if (home == "") {
         let local = get("LOCALAPPDATA")
         if (local.len() > 0) {
@@ -154,7 +230,7 @@ fn main() int {
     if (home == "") {
         return fail("bad_args", "--home")
     }
-    if (profile == "") {
+    if ((sub == "run" || sub == "inspect-config" || sub == "start") && profile == "") {
         return fail("bad_args", "--profile")
     }
     if (sub == "start" && !once) {
@@ -187,6 +263,15 @@ fn main() int {
             max_steps = max_steps * 10 + (d - 48)
             m = m + 1
         }
+    }
+
+    // The session commands read the journal through the host I/O service
+    // and never load a profile.
+    if (sub == "inspect") {
+        return inspect_command(home, inspect_id, List<Str>.new())
+    }
+    if (sub == "list") {
+        return list_command(home, List<Str>.new())
     }
 
     let builtin_layer = parse(builtin_text())
@@ -225,7 +310,7 @@ fn main() int {
         return 0
     }
     if (sub == "run") {
-        return run_once(composed.services, admitted.order, secrets, prompt, max_steps)
+        return run_once(composed.services, admitted.order, secrets, prompt, max_steps, home, session_id, new_session)
     }
     return start_once(composed.services, admitted.order, secrets)
 }

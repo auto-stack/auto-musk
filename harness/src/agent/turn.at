@@ -1,4 +1,4 @@
-// PLAN-109: the default turn driver.
+// PLAN-109/110: the default turn driver.
 //
 // One accepted user input is one turn of serial steps. A step freezes its
 // request (provider, model, tool schemas, history position), commits the
@@ -11,13 +11,26 @@
 // tool call is committed. A committed `tool/call` always runs and gets its
 // `tool/result` in the same process; realtime pieces are never committed.
 //
+// PLAN-110 (disk store): the tool effect of a session run is the host
+// journal service's fixture tool, whose external effect count is synced
+// before it answers, and the acceptance can park the process at three
+// named points of the dispatch (`MUSK_TEST_STOP`) for a hard kill.
+//
+// A failed journal sync latches the store: the driver checks it after every
+// commit on a path that leads to a model request or a tool dispatch and
+// stops with exit 1 without any further request or dispatch. No `turn/end`
+// is possible once a sync fails — the journal keeps the complete valid
+// prefix and the next process recovers from it.
+//
 // Exit codes: 0 completed, 130 cancelled, 1 provider/protocol/budget
-// failure. `bad_input` is refused by the caller before a turn opens.
+// failure or storage failure. `bad_input` is refused by the caller before
+// a turn opens.
 
 use host.bridge: cancel_requested
 use model.stream: Acc, Call
 use model.provider: Provider, run_stream
 use session.memory: Store, commit, messages_json, last_seq
+use session.disk: disk_tool, disk_park, ok_answer
 use model.wire: json_text
 use tools.probe: has_tool, definitions_json, args_ok, execute
 
@@ -86,7 +99,7 @@ fn settle_code(acc Acc) Str {
 
 pub fn run_turn(input Str, cfg RunConfig, prov Provider, store Store) int {
     var s = store
-    let turn = 1
+    let turn = s.last_turn + 1
     var step = 0
     var requests = 0
     var dispatches = 0
@@ -94,6 +107,9 @@ pub fn run_turn(input Str, cfg RunConfig, prov Provider, store Store) int {
     var code = ""
     s = commit(s, "turn/start", turn, -1, "{}")
     s = commit(s, "user/message", turn, -1, "{\"content\":" + json_text(input) + "}")
+    if (s.failed.len() > 0) {
+        return 1
+    }
     while true {
         if (cancel_requested()) {
             outcome = "cancelled"
@@ -111,6 +127,9 @@ pub fn run_turn(input Str, cfg RunConfig, prov Provider, store Store) int {
         let body = request_body(cfg, s)
         let prepared = prepared_payload(prov, cfg, s, body)
         s = commit(s, "request/prepared", turn, step, prepared)
+        if (s.failed.len() > 0) {
+            return 1
+        }
         requests = requests + 1
         let acc = run_stream(prov, requests, body, turn, step)
         if (acc.code != "") {
@@ -127,6 +146,9 @@ pub fn run_turn(input Str, cfg RunConfig, prov Provider, store Store) int {
             break
         }
         s = commit(s, "assistant/message", turn, step, assistant_payload(acc))
+        if (s.failed.len() > 0) {
+            return 1
+        }
         if (acc.calls.len() == 0) {
             s = commit(s, "step/end", turn, step, "{\"outcome\":\"completed\"}")
             outcome = "completed"
@@ -153,12 +175,37 @@ pub fn run_turn(input Str, cfg RunConfig, prov Provider, store Store) int {
             var intent = "{\"call_id\":" + json_text(call.id.clone()) + ",\"name\":" + json_text(call.name.clone())
             intent = intent + ",\"arguments\":" + json_text(call.args.clone()) + "}"
             s = commit(s, "tool/call", turn, step, intent)
-            // The intent is committed: the call runs exactly once.
-            let result = execute(call.name, call.args)
+            if (s.failed.len() > 0) {
+                return 1
+            }
+            // The intent is committed: the call runs exactly once. With the
+            // disk store the effect is the host service's counted fixture
+            // tool; the stop points park before the effect, after the
+            // synced effect and after the synced result, in that order.
+            var result = ""
+            if (s.disk) {
+                if (s.park == "before-dispatch") {
+                    disk_park("before-dispatch", turn, step, call.id.clone())
+                }
+                let answer = disk_tool(turn, step, call.id.clone())
+                if (!ok_answer(answer.clone())) {
+                    failed_code = "session_io_failed"
+                    break
+                }
+                result = answer.slice(3, answer.len()).to_string().trim()
+                if (s.park == "after-effect") {
+                    disk_park("after-effect", turn, step, call.id.clone())
+                }
+            } else {
+                result = execute(call.name, call.args)
+            }
             dispatches = dispatches + 1
             var settled = "{\"call_id\":" + json_text(call.id.clone()) + ",\"name\":" + json_text(call.name.clone())
             settled = settled + ",\"content\":" + json_text(result) + "}"
             s = commit(s, "tool/result", turn, step, settled)
+            if (s.failed.len() > 0) {
+                return 1
+            }
             i = i + 1
         }
         if (cancelled) {
@@ -175,12 +222,18 @@ pub fn run_turn(input Str, cfg RunConfig, prov Provider, store Store) int {
         }
         s = commit(s, "step/end", turn, step, "{\"outcome\":\"completed\"}")
     }
+    if (s.failed.len() > 0) {
+        return 1
+    }
     var end = "{\"outcome\":" + json_text(outcome)
     if (code != "") {
         end = end + ",\"code\":" + json_text(code)
     }
     end = end + ",\"requests\":" + requests.to_string() + ",\"dispatches\":" + dispatches.to_string() + "}"
     s = commit(s, "turn/end", turn, -1, end)
+    if (s.failed.len() > 0) {
+        return 1
+    }
     if (outcome == "completed") {
         return 0
     }

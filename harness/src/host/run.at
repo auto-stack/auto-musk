@@ -1,4 +1,5 @@
-// PLAN-109: the `run` command — host lifecycle around one turn.
+// PLAN-109/110: the `run` command — host lifecycle around one turn — and
+// the session commands `inspect`/`list` of the disk journal.
 //
 // `run` activates the admitted services with the PLAN-108 lifecycle (prepare
 // in dependency order, release in reverse, resource count checked before
@@ -10,6 +11,13 @@
 // `tools.probe` service publishes the test tool. Missing or duplicated
 // entries are configuration failures (exit 2) and are reported before the
 // turn opens, so no model request is made.
+//
+// PLAN-110: with `--session <id>` the turn runs on the disk journal of
+// that session (`--new-session` creates it); a storage rejection is a
+// single-line stderr diagnostic and exits 1, reported after `host.ready`
+// and before any model request. `inspect <id>` prints the full valid
+// history under a shared lease; `list` prints the sessions whose first
+// journal frame is a complete valid header.
 
 use std.env.get
 use profile.model: Service, Setting
@@ -17,7 +25,8 @@ use host.fixture: emit, start_all, stop_all
 use profile.json: error_json
 use agent.turn: RunConfig, run_turn
 use model.provider: Provider
-use session.memory: new_store
+use session.memory: new_store, open_store, read_journal
+use session.disk: disk_list, ok_answer, fail_code
 
 fn setting(svc Service, key Str) Str {
     var i = 0
@@ -94,7 +103,7 @@ fn blank(text Str) bool {
     return true
 }
 
-pub fn run_once(services List<Service>, order List<Str>, secrets List<Str>, input Str, max_steps_override int) int {
+pub fn run_once(services List<Service>, order List<Str>, secrets List<Str>, input Str, max_steps_override int, home Str, session_id Str, new_session bool) int {
     var resources = List<int>.new()
     resources.push(0)
     var started = List<Str>.new()
@@ -162,8 +171,22 @@ pub fn run_once(services List<Service>, order List<Str>, secrets List<Str>, inpu
                 url: setting(model, "url")
                 script_dir: setting(model, "script_dir")
             }
-            let store = new_store()
-            code = run_turn(input, fixed, prov, store)
+            var store = new_store()
+            var turn_ok = true
+            if (session_id.len() > 0) {
+                var failed = List<Str>.new()
+                failed.push("")
+                store = open_store(home, session_id.clone(), new_session, failed)
+                let open_code = failed.get(0).clone()
+                if (open_code.len() > 0) {
+                    eprint(error_json(open_code, session_id.clone(), "", "", List<Str>.new(), secrets))
+                    turn_ok = false
+                    code = 1
+                }
+            }
+            if (turn_ok) {
+                code = run_turn(input, fixed, prov, store)
+            }
         }
     }
 
@@ -174,4 +197,42 @@ pub fn run_once(services List<Service>, order List<Str>, secrets List<Str>, inpu
         return 3
     }
     return code
+}
+
+// PLAN-110: `inspect <id>` — the full valid history of one session under a
+// shared lease, one committed event per line on stdout. A storage
+// rejection (`session_busy`, `session_bad_frame`, …) is one stderr
+// diagnostic and exits 1, with the journal bytes untouched.
+pub fn inspect_command(home Str, id Str, secrets List<Str>) int {
+    var failed = List<Str>.new()
+    failed.push("")
+    var lines = List<Str>.new()
+    read_journal(home, id.clone(), failed, lines)
+    let code = failed.get(0).clone()
+    if (code.len() > 0) {
+        eprint(error_json(code, id, "", "", List<Str>.new(), secrets))
+        return 1
+    }
+    var i = 0
+    while i < lines.len() {
+        print(lines.get(i).clone())
+        i = i + 1
+    }
+    return 0
+}
+
+// PLAN-110: `list` — the sessions of this workspace whose first journal
+// frame is a complete valid header, as one JSON array. Only the first
+// frame of each journal is read, so a corrupt later line does not fail the
+// listing (the full read of `inspect` does). The service answers `list`
+// with the array itself, not an `ok` frame; anything else is an error.
+pub fn list_command(home Str, secrets List<Str>) int {
+    let answer = disk_list(home)
+    if (answer.find("[", 0) != 0) {
+        let code = fail_code(answer)
+        eprint(error_json(code, "", "", "", List<Str>.new(), secrets))
+        return 1
+    }
+    print(answer)
+    return 0
 }

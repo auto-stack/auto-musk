@@ -1,0 +1,168 @@
+// PLAN-110: the Auto side of the disk session journal service.
+//
+// The service itself is handwritten Rust (`harness/host/session_service.rs`):
+// the OS lock of the journal, write + sync, the frame checksum and the
+// fixture tool's external effect count. This module is the only Auto code
+// that talks to it, through files in the run directory:
+//
+//   session/<op>.req, session/<op>.ack   one operation and its answer
+//   session/<op>.body                    the event line of an `append`
+//   session/hist/<seq>                   committed event <seq> after `open`
+//
+// An answer starts with `ok` or `err <code>`. `stop` has no answer: the
+// acceptance kills the process at that point.
+
+use std.env.get
+use std.file.exists
+use std.file.read_text
+use std.file.write_text
+use std.path.join
+use std.time.now_ms
+use std.time.sleep_ms
+
+fn session_dir() Str {
+    return join(get("MUSK_NEXT_RUN_DIR"), "session")
+}
+
+// Only characters that are safe in a Windows file name; the request key
+// may hold `|` (the stop request splits on it), so the file id maps it.
+fn safe_file(text Str) Str {
+    var out = ""
+    var i = 0
+    while i < text.len() {
+        let c = text.char_at(i).to_codepoint()
+        let plain = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        if (plain || c == 46 || c == 45 || c == 95) {
+            out = out + text.slice(i, i + 1).to_string()
+        } else {
+            out = out + "_"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn write_request(kind Str, key Str, req Str, body Str) Str {
+    let dir = session_dir()
+    // The file id must stay unique even for two operations inside the same
+    // millisecond; every call waits for its answer, so the key of the same
+    // kind never repeats in flight.
+    let id = "o" + kind + "-" + safe_file(key) + "-" + now_ms().to_string()
+    if (body.len() > 0) {
+        let _written = write_text(join(dir, id + ".body"), body)
+    }
+    // The request is complete once its line end is on disk.
+    let _marked = write_text(join(dir, id + ".req"), req + "\n")
+    return id
+}
+
+// True when the answer is a success (`ok …`).
+pub fn ok_answer(answer Str) bool {
+    return answer.find("ok", 0) == 0
+}
+
+// The `err <code>` code of a failed answer; anything unparsable means the
+// service was unreachable.
+pub fn fail_code(answer Str) Str {
+    if (answer.find("err ", 0) == 0) {
+        return answer.slice(4, answer.len()).to_string().trim()
+    }
+    return "session_unavailable"
+}
+
+fn decimal(text Str) int {
+    var v = 0
+    var i = 0
+    while i < text.len() {
+        let c = text.char_at(i).to_codepoint()
+        if (c < 48 || c > 57) {
+            return -1
+        }
+        v = v * 10 + (c - 48)
+        i = i + 1
+    }
+    return v
+}
+
+// The two integers of an `open` answer (`ok <last_seq> <last_turn>`) into
+// the two slots of `out`; false when the answer is not one.
+pub fn open_ints(answer Str, out List<int>) bool {
+    if (!ok_answer(answer.clone())) {
+        return false
+    }
+    let rest = answer.slice(3, answer.len()).to_string().trim()
+    let sp = rest.find(" ", 0)
+    if (sp < 0) {
+        return false
+    }
+    let a = decimal(rest.slice(0, sp).to_string().trim())
+    let b = decimal(rest.slice(sp + 1, rest.len()).to_string().trim())
+    if (a < 0 || b < 0) {
+        return false
+    }
+    out.set(0, a)
+    out.set(1, b)
+    return true
+}
+
+// Sends one operation and returns its answer.
+pub fn call(kind Str, key Str, req Str, body Str) Str {
+    if (get("MUSK_NEXT_RUN_DIR").len() == 0) {
+        return "err session_unavailable"
+    }
+    let dir = session_dir()
+    let id = write_request(kind, key, req, body)
+    let ack = join(dir, id + ".ack")
+    var waited = 0
+    while !exists(ack) {
+        sleep_ms(1)
+        waited = waited + 1
+        if (waited > 30000) {
+            return "err session_unavailable"
+        }
+    }
+    return read_text(ack).trim()
+}
+
+// `open`: mode is `create`, `resume` (a writer) or `inspect` (a reader).
+pub fn disk_open(home Str, id Str, mode Str) Str {
+    return call("open", mode + id, "open|" + home + "|" + id + "|" + mode, "")
+}
+
+// Appends committed event `seq`; the answer arrives after the sync.
+pub fn disk_append(seq int, line Str) Str {
+    return call("append", seq.to_string(), "append|" + seq.to_string(), line)
+}
+
+// The fixture tool: its effect is counted outside the process before it answers.
+pub fn disk_tool(turn int, step int, call_id Str) Str {
+    let key = turn.to_string() + "." + step.to_string() + "." + call_id
+    let req = "tool|" + turn.to_string() + "|" + step.to_string() + "|" + call_id
+    return call("tool", key, req, "")
+}
+
+// Announce a stop point and wait: the acceptance kills the process here.
+pub fn disk_park(point Str, turn int, step int, call_id Str) void {
+    let handshake = get("MUSK_TEST_HANDSHAKE")
+    let key = turn.to_string() + "|" + step.to_string() + "|" + call_id
+    let _sent = write_request("stop", key, "stop|" + point + "|" + handshake + "|" + key, "")
+    var waited = 0
+    while waited < 2000000000 {
+        sleep_ms(100)
+        waited = waited + 1
+    }
+}
+
+pub fn disk_list(home Str) Str {
+    return call("list", "home", "list|" + home, "")
+}
+
+// The read-accounting answer of the last operation (`inspect`, `list`).
+pub fn disk_last_read() Str {
+    return read_text(join(session_dir(), "last_read")).trim()
+}
+
+// Committing event `seq` of the opened journal, as the service published it.
+pub fn history_line(seq int) Str {
+    return read_text(join(join(session_dir(), "hist"), seq.to_string())).trim()
+}

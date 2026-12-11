@@ -41,8 +41,8 @@ const READ_CHUNK: usize = 16 * 1024;
 const CHUNK_PIECE: usize = 128;
 
 #[derive(Clone)]
-struct Cancel {
-    flag: Arc<AtomicBool>,
+pub struct Cancel {
+    pub flag: Arc<AtomicBool>,
 }
 
 impl Cancel {
@@ -71,7 +71,7 @@ impl Streams {
 /// Publish a file atomically: write beside the target, then rename. The
 /// only reader is this process (the Auto driver polls the final name), so
 /// the write is not flushed to disk: a rename is the visibility barrier.
-fn publish(path: &Path, content: &[u8]) {
+pub fn publish(path: &Path, content: &[u8]) {
     // A reader or a scanner may hold the temporary file for a moment; a
     // dropped chunk would reach the protocol layer as lost bytes.
     for _ in 0..16 {
@@ -481,12 +481,23 @@ impl IoService {
         );
         let _ = std::fs::create_dir_all(dir.join("http"));
         let _ = std::fs::create_dir_all(dir.join("ctl"));
+        let _ = std::fs::create_dir_all(dir.join("session"));
         // The request area belongs to one process: a directory handed over
         // by a caller may still hold the requests of an earlier run, and
         // those must never be sent again.
         if let Ok(entries) = std::fs::read_dir(dir.join("http")) {
             for entry in entries.flatten() {
                 let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(dir.join("session")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(path);
+                }
             }
         }
         let _ = std::fs::remove_file(dir.join("ctl").join("cancelled"));
@@ -539,6 +550,9 @@ fn watcher_loop(
 ) {
     let http_dir = dir.join("http");
     let ctl_dir = dir.join("ctl");
+    let session_dir = dir.join("session");
+    let _ = std::fs::create_dir_all(&session_dir);
+    let sessions = crate::session_service::SessionService::new();
     let mut served: Vec<String> = Vec::new();
     loop {
         if !cancel.is_set() && (ctl_dir.join("cancel").exists() || ctrl_flag().load(Ordering::SeqCst)) {
@@ -559,6 +573,20 @@ fn watcher_loop(
                             move || serve_stream(http_dir, id.to_string(), cancel, streams)
                         });
                         workers.lock().expect("worker registry").push(handle);
+                    }
+                }
+            }
+        }
+        // Session operations are served in line: each one is short, and the
+        // Auto driver waits for its answer file.
+        if let Ok(entries) = std::fs::read_dir(&session_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if let Some(op) = name.strip_suffix(".req").map(str::to_string) {
+                    if !served.iter().any(|s| s == &op) {
+                        if sessions.serve(&dir, &op) {
+                            served.push(op);
+                        }
                     }
                 }
             }

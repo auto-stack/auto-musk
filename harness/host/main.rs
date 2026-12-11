@@ -20,6 +20,8 @@ mod generated;
 
 #[path = "io_service.rs"]
 mod io_service;
+#[path = "session_service.rs"]
+mod session_service;
 
 /// Work budget of the generated runtime, in work units (4 per call). The
 /// runtime default (16 Mi units, about four million calls) is sized for
@@ -52,7 +54,7 @@ fn main() {
         // SAFETY: set before any other thread reads the environment.
         unsafe { std::env::set_var("A2X_RT_BUDGET", RUNTIME_WORK_BUDGET) };
     }
-    let wants_io = std::env::args().any(|arg| arg == "run");
+    let wants_io = std::env::args().any(|a| a == "run" || a == "inspect" || a == "list");
     let mut service = if wants_io { Some(io_service::IoService::start()) } else { None };
     let entry = std::thread::Builder::new()
         .stack_size(AUTO_STACK)
