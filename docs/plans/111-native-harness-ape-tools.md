@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-111
-status: drafting
+status: blocked
 feature_name: APE 工具扩展与原生 headless 闭环
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-10T18:52:10+08:00
-plan_revision: 2
-current_step: 0
+updated_at: 2026-12-11T19:30:00+08:00
+plan_revision: 3
+current_step: 1
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components:
@@ -111,7 +111,7 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 
 计划 worktree `D:/autostack/.wt/musk-111/auto-musk`，分支 `plan-111-dev`。开工时登记任务、派工、前置与 V 编号。Flash 为 DeepSeek Flash，先定型由负责人或资深工程师处理，独立复审使用不同于实施的上下文。
 
-- [ ] T-01 派工=Flash 先执行 §5 的隔离探针，先定型人签收声明准入、公开执行及预算/权限接口。可与 108–110 并行做探针。若当前清单或公开能力缺失，交上游最小复现和依赖，保留 T-02 等待（owner_stage: work，V-01、02）。
+- [x] T-01 派工=Flash 先执行 §5 的隔离探针，先定型人签收声明准入、公开执行及预算/权限接口。可与 108–110 并行做探针。若当前清单或公开能力缺失，交上游最小复现和依赖，保留 T-02 等待（owner_stage: work，V-01、02）。
 - [ ] T-02 派工=Flash，前置 T-01 全链通过和 109。通过版本化接口接线包准入、代次、权限、工具注册与 A/B 测试包（owner_stage: work，V-01–03）。
 - [ ] T-03 派工=Flash，前置 110 和 T-02。执行完整端到端、进程恢复和第二次模型请求比较，保留原始证据（owner_stage: work，V-01–04）。
 - [ ] T-04 派工=Flash，前置 T-03。以独立测量入口记录五次单进程样本和可比对照口径（owner_stage: work，V-05）。
@@ -122,6 +122,21 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 
 - stage: new，PLAN-111 r1，outcome: pass，next: work after PLAN-109 and PLAN-110，T-01 的独立探针可提前。证据基于设计、DSH 固定基线与 APE 当前 API 走读。
 - stage: new，PLAN-111 r2，outcome: pass，next: work T-01 独立探针。依据用户确认的开工审计修复范围、r1 锚定提交 `0914286`、APE 包声明清单与本次 §5–8。当前已知清单缺口的动态结果待留证。
+- stage: work（T-01），PLAN-111 r3，outcome: blocked，next: 上游 auto-lang 切片；T-02–T-06 保持等待。worktree `D:/autostack/.wt/musk-111/auto-musk`，分支 `plan-111-dev`，基线 `854867b`，提交 `519fd6e`（探针）与 `9f2fad8`（日常套件）。探针 `harness/probes/ape-public/` 只依赖公开 API：`auto-ape 0.1.0`（feature `av`）与 `ace-av-core 0.1.0`，按路径指向 `D:/autostack/auto-lang/crates/`。未修改 auto-lang，未改动 108–110 的共享运行时，`harness/prepare.py` 未动。
+
+**阻塞收据（§5 预期分支）**
+
+- 上游身份：auto-lang `971b5bd9`（准备与验证时），会话结束为 `fe20b6f5`，两者之间 `crates/` 无差异且每次检查都干净；rustc/cargo 1.98.0；`cargo build --offline` 可用，已提交锁文件。
+- 白名单原文在 `crates/auto-ape/src/pkg.rs:53-73`，第 74 行拒绝：`SYNTAX`、`OUTLINE`、`COMMAND`、`DIAGNOSTICS`、`ACTION`、`UI_PANEL`、`UI_STATUS`、`UI_SETTINGS`、`UI_EDITOR_TAB`、`LANG_INTELLIGENCE`、`LANG_LSP`、`PROCESS_TASK`、`DIFF_FILTER`、`DIFF_PROVIDER`、`SYNTAX_V2`、`FOLDING`、`DECORATION`、`TOOL_COMMAND` 各点，**不含 `harness.tool/v1`**。宿主侧 `ExtensionRegistry::register` 对该点成功，只有打包器拒绝。
+- 探针 `verify` 退出 3，收据 `ape_public_path_blocked`，`failing_stage: new_point_admission`，原始诊断 `Compatibility("harness.tool/v1")`（显示为 `ape.compatibility: harness.tool/v1`），内嵌最小 manifest（`ape.plugin/v2`、host `musk-harness`、点 `harness.tool/v1`、包 `musk-probe-a`、贡献 `probe`、选择键 `.musk-probe-a`）。
+- 四阶段里已成立的部分：真实生成通过（A/B 经公开 `compile_text_str_abc` 分别得到 `{"text":"M1-A"}` 与 `{"text":"M1-B"}`，各 5 步）；已支持的 `tool.command/v1` 对照通过（打包、安装、目录读取，重打包摘要与准备时相同）。安装/取回与真实执行两个阶段因准入被拒而没有运行，记为未验证。
+- 摘要：源 A `ca865e23…`、B `55e040be…`（各 55 字节）；ABC A `3ddb7af6…`、B `ab89f0fe…`（各 267 字节）；对照包 `a69a8986…`（1 086 字节）；探针二进制 `1c9546ab…`（37 913 088 字节）。
+- 按 §5 的规定：对照点与直接 AV 执行成功不关闭新点验收，也不作为 T-02 的开工凭证。下一步是上游把 `harness.tool/v1` 加入清单并提供有界公开执行入口；新版本在四阶段复跑通过之前，T-02 不派工。
+
+**实测**：`cargo build --offline` 冷构建 74 s、增量 7.1 s。`tests/test_111_ape_public.py` 3 个用例，连续 4 次 3/3 OK，V-01 为 1.62 / 1.35 / 1.18 / 1.13 s，V-02 约 1.13 s，V-03 约 0.006 s（机器上始终有其他计划的 cargo 任务）。该套件不构建，只消费准备结果并拒绝陈旧的探针二进制。108–110 的套件未在本次改动上重跑：改动只新增 `harness/probes/` 与一个测试文件，且新 worktree 里没有准备好的 `musk-next.exe`。
+
+**另记**：`TextStrCodeProvider` 为 `pub(crate)`，与 §4 的判断一致；真实执行阶段走公开的 `ace-av-core` 有界路径，宿主侧的准入检查由宿主承担。Cargo 的路径依赖不能取环境变量，`Cargo.toml` 固定指向 auto-lang 主检出，解析规则写在 README，运行时收据会重新记录上游提交与 `crates/` 的状态。
+
 
 ## 10. 待澄清事项
 
