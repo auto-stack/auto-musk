@@ -144,7 +144,9 @@ class SessionCase(base.LoopCase):
             if path.exists():
                 return json.loads(path.read_text(encoding="utf-8"))
             if proc.poll() is not None:
-                self.fail(f"child exited early (rc={proc.returncode}): {proc.stderr.read()}")
+                out = proc.stdout.read() if proc.stdout else ""
+                err = proc.stderr.read() if proc.stderr else ""
+                self.fail(f"child exited early (rc={proc.returncode}): {err}{out}")
             time.sleep(0.02)
         self.fail(f"handshake never appeared at {path}")
 
