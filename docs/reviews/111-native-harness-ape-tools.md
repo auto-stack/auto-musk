@@ -120,3 +120,17 @@
 ## 复审身份与 limits
 
 独立 phase 复审 agent（ZCode CLI，GLM 承载的独立上下文；与实现会话无共享状态）。**未复核/复用项**：work 会话的 4 次套件运行计时（1.62/1.35/1.18/1.13 s）按 §9 回执复用（本轮 3 次独立重跑同量级，方向一致）；冷构建 74 s 申报未复跑（本轮在更重负载下 91 s 实测同量级）。除上述外，本文全部证据为本会话亲手执行；上游身份三提交的 `crates/` 等价性、白名单内容、打包器拒绝链、确定性（4 打包同摘要）、六项摘要绑定、五项篡改反例、缺失准备场景均为本轮直测。反例输入已内联于本文，可逐字复现（scratch `D:/autostack/plan-artifacts/plan-111/review/` 为其可执行形式，merge 时随 scratch 一并清理）。
+
+## T-01 增量复审 · 安装代次修正（`76cd927`）
+
+- 增量范围：分支自主检出 `b50098d` 重开（前切片已随 `788bce6` 快进落地，含本文 v1），HEAD **`76cd92754ee886294a7cdf98b87be8096f98c47c`**（"fix(probe): expect the catalog revision as the install generation"）。`git diff b50098d..76cd927` 恰 2 个文件 **+6/−2**：`src/main.rs` 在 `fresh_ok` 判据加注释并把 `fresh_b` 期望 1→2；`README.md` 的 `install_retrieve` 行改为「fresh-install generations follow the store's catalog-revision order（空 home 首装 1、次装 2）」。树净；复审全程无实现写入，上游只读（`crates/` 每次检查都干净）。
+- **代次语义（上游亲手读证）**：`PackageStore::apply_with`（`crates/auto-ape/src/store.rs:977`）取 `generation = catalog.revision.checked_add(1)`（1000-1003），Install/Update/Rollback/Authorize/Revoke 各命令把 `record.generation = generation`，收尾 `catalog.revision = generation`（1156）——即 **generation 就是目录修订计数，每条命令恰好 +1**；`ApeHostSdk::sideload`（`host_sdk.rs:142`）经 `sideload_apepkg`（`marketplace.rs:213-219`）恰好一次 `apply_with(Install)`；`select_contribution`（`store.rs:732`）返回 `record.generation`（746）。空 home 序列：装 A→1、装 B→2（B 的安装不改 A 的记录）——`fresh_a==1 && fresh_b==2` 与语义精确相符；本会话实测同一序列里 revoke A→3、authorize A→4，B 在 A 撤权期间保持 2，重开后 4/2（相对判据全保持）。
+- **绝对值 vs 相对值**：探针可达路径每次 `verify` 都用全新 home（套件每例 mkdtemp），计数从 0 起，绝对值确定。绝对 1/2 实为「起点锚 + 增量」双重判据，**强于**纯相对 `b==a+1`：后者会放过脏 home（如 a=5,b=6）而掩盖复用误用；home 复用时绝对判据响亮失败（对已装包 Install 报 Conflict 或代次不符→stage failed），**不会假通过**。与 store 计数语义的耦合是有意的、且已写进代码注释与 README——上游若改语义，探针在 pass 分支响亮失败，这正是探针应有的行为。维持现状即可，无需改相对式。
+- **是否弱化检查**：否。旧 `1 && 1` 在真实 store 语义下**不可能满足**（第二次安装必然使 revision+1），是使 pass 分支不可达的死判据而非更严的判据；新判据严格更正确，其余合取项零改动，blocked 分支不经过阶段 3/4、完全未受影响（套件 `assertIsNone(install_retrieve/real_execution)` 原样）。
+- **README 措辞**：现文准确；且正确地把 generation 从「与准备证据相符」的清单里移出（它是运行时计数器，不是准备产物）。
+- **本会话实测（除注明外均为亲手执行）**：
+  - **pass 分支（本会话自己的重放，非复用）**：用 what-if scratch 二进制向 review scratch 的**全新目录** `prepare`（0.778 s）+ `verify` → **exit 0、`outcome: pass`**，fresh 代次 a=1/b=2、A/B 输出 `M1-A`/`M1-B`、执行计数 1/1、非法载荷被拒（0 执行）、撤权后分派被挡（exec_b=1）、对照阶段 repack 相符；收据与 work 存档（`what-if/pass-proof/home/ape_public_receipt.json`，其代次同为 1/2）**仅差二进制 sha 字段**。what-if 副本源与提交源 diff 仅为文档化重定向（`AUTO_LANG_ROOT`→scratch 副本、钉住基提交 `697edee1`、收据多一字段）；三个 scratch-only 上游改动与 §9 记录一致（`pkg.rs` 白名单臂、`host_sdk.rs:15` 常量、`store.rs` `admit_candidate_for_point` 臂）。what-if 二进制为 work 所建，但其行为被本会话按已移植源语义实证（陈旧的修正前二进制会在 1/2 判据上失败）。
+  - **blocked 分支（当前上游）**：复审自建提交源二进制 `0bec7928…`（dev profile，82 s）+ 全新 prepare → 套件 3/3 OK、2.197 s（V-01 1.064/V-02 1.074/V-03 0.004，占用 0）；另有 work 重绑二进制 `2230ebe4…`（与 scratch `prepare.json` 绑定相符）的三轮 3/3 OK：3.002/2.360/2.669 s，最慢例 **1.459 s**，每轮占用实测 0。控制包四次独立打包仍为 `a69a8986…`。
+  - **上游时效**：`crates/` 在 what-if 基 `697edee1`、prepare 时 `5d1e15b8`、复审期间 HEAD `41b086c9`（"docs(plan-1333): confirm execution…"）与我构建时 `c96ee56d` 之间**逐字节相同**——what-if 结论对当前上游 `crates/` 仍然成立；上游仓全程无写入。
+- **发现**：0 阻塞，无新增 S4。备注：work 的 what-if 二进制与重绑的 blocked 分支二进制均为 work 所建，本会话以「自建提交源二进制 + 全新 prepare + 套件」与「what-if 全新 prepare+verify 行为实证」双通道独立覆盖，不依赖其内部正确性的假设。
+- **增量结论**：**pass**（phase 维持，绑定 `76cd927`）。该修正使 §9 预告的「重跑四阶段前先修探针代次期望」就位：上游 PLAN-1333 落地后即可在同一 scratch 位置复跑四阶段；本判定不解除 Plan 的 blocked 状态，T-02 仍待四阶段全通过后派工。
