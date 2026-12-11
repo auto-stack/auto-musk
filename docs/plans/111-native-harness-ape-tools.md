@@ -1,10 +1,11 @@
 ---
 plan_id: PLAN-111
 status: blocked
+completion_kind: partial
 feature_name: APE 工具扩展与原生 headless 闭环
 author: [Codex]
 created_at: 2026-12-10
-updated_at: 2026-12-11T19:30:00+08:00
+updated_at: 2026-12-11T20:20:00+08:00
 plan_revision: 3
 current_step: 1
 total_steps: 6
@@ -127,7 +128,7 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 **阻塞收据（§5 预期分支）**
 
 - 上游身份：auto-lang `971b5bd9`（准备与验证时），会话结束为 `fe20b6f5`，两者之间 `crates/` 无差异且每次检查都干净；rustc/cargo 1.98.0；`cargo build --offline` 可用，已提交锁文件。
-- 白名单原文在 `crates/auto-ape/src/pkg.rs:53-73`，第 74 行拒绝：`SYNTAX`、`OUTLINE`、`COMMAND`、`DIAGNOSTICS`、`ACTION`、`UI_PANEL`、`UI_STATUS`、`UI_SETTINGS`、`UI_EDITOR_TAB`、`LANG_INTELLIGENCE`、`LANG_LSP`、`PROCESS_TASK`、`DIFF_FILTER`、`DIFF_PROVIDER`、`SYNTAX_V2`、`FOLDING`、`DECORATION`、`TOOL_COMMAND` 各点，**不含 `harness.tool/v1`**。宿主侧 `ExtensionRegistry::register` 对该点成功，只有打包器拒绝。
+- 白名单原文在 `crates/auto-ape/src/pkg.rs:53-72`，第 74 行拒绝：`SYNTAX`、`OUTLINE`、`COMMAND`、`DIAGNOSTICS`、`ACTION`、`UI_PANEL`、`UI_STATUS`、`UI_SETTINGS`、`UI_EDITOR_TAB`、`LANG_INTELLIGENCE`、`LANG_LSP`、`PROCESS_TASK`、`DIFF_FILTER`、`DIFF_PROVIDER`、`SYNTAX_V2`、`FOLDING`、`DECORATION`、`TOOL_COMMAND` 各点，**不含 `harness.tool/v1`**。宿主侧 `ExtensionRegistry::register` 对该点成功，只有打包器拒绝。
 - 探针 `verify` 退出 3，收据 `ape_public_path_blocked`，`failing_stage: new_point_admission`，原始诊断 `Compatibility("harness.tool/v1")`（显示为 `ape.compatibility: harness.tool/v1`），内嵌最小 manifest（`ape.plugin/v2`、host `musk-harness`、点 `harness.tool/v1`、包 `musk-probe-a`、贡献 `probe`、选择键 `.musk-probe-a`）。
 - 四阶段里已成立的部分：真实生成通过（A/B 经公开 `compile_text_str_abc` 分别得到 `{"text":"M1-A"}` 与 `{"text":"M1-B"}`，各 5 步）；已支持的 `tool.command/v1` 对照通过（打包、安装、目录读取，重打包摘要与准备时相同）。安装/取回与真实执行两个阶段因准入被拒而没有运行，记为未验证。
 - 摘要：源 A `ca865e23…`、B `55e040be…`（各 55 字节）；ABC A `3ddb7af6…`、B `ab89f0fe…`（各 267 字节）；对照包 `a69a8986…`（1 086 字节）；探针二进制 `1c9546ab…`（37 913 088 字节）。
@@ -136,7 +137,9 @@ fn main(input str) str { return "{\"text\":\"M1-A\"}" }
 **实测**：`cargo build --offline` 冷构建 74 s、增量 7.1 s。`tests/test_111_ape_public.py` 3 个用例，连续 4 次 3/3 OK，V-01 为 1.62 / 1.35 / 1.18 / 1.13 s，V-02 约 1.13 s，V-03 约 0.006 s（机器上始终有其他计划的 cargo 任务）。该套件不构建，只消费准备结果并拒绝陈旧的探针二进制。108–110 的套件未在本次改动上重跑：改动只新增 `harness/probes/` 与一个测试文件，且新 worktree 里没有准备好的 `musk-next.exe`。
 
 **另记**：`TextStrCodeProvider` 为 `pub(crate)`，与 §4 的判断一致；真实执行阶段走公开的 `ace-av-core` 有界路径，宿主侧的准入检查由宿主承担。Cargo 的路径依赖不能取环境变量，`Cargo.toml` 固定指向 auto-lang 主检出，解析规则写在 README，运行时收据会重新记录上游提交与 `crates/` 的状态。
-
+- stage: review（T-01 阶段复审），PLAN-111 r3，review_scope: phase，outcome: pass，next: 落地 T-01 切片，计划保持 blocked。reviewed_commit `9f2fad8`（复审提交 `3959632`，仅文档）。独立复审 agent 在分离上下文执行：在上游当前提交 `fe20b6f5` 上重读白名单、重新 `prepare` 与 `verify`，收据与 work 的逐字节相同（仅上游动态字段不同）；探针打的是真实的 `pack_apepkg`；把提交的源对着固定的路径重新编译，证明只用了公开 API；6 项摘要与 §9 一致；篡改载荷、`prepare.json` 与探针二进制的回放都被具名拒绝；套件 3 轮 3/3 OK（最慢 1.288 s）。见[阶段复审记录](../../reviews/111-native-harness-ape-tools.md)。
+- 随 pass 记录的非阻塞项：README 称收据的 stdout 与文件逐字节相同，实际差 `println!` 的一个尾换行；`Cargo.toml` 的注释钉着过期的上游提交号（运行时收据会重新记录真实提交）；套件的计时表在失败轮也打印 `OK`（仅外观）。
+- stage: merge（T-01 切片），PLAN-111 r3，checkpoint: landed + cleaned（partial）。rebase 前后 `wt-guard` 均 clean；`git range-diff` 三个补丁逐条等价（`519fd6e→1607cb9`、`9f2fad8→2cb70a4`、`3959632→788bce6`）；`git merge --ff-only plan-111-dev` 快进落地到 `788bce6`。落地后在主检出复跑 `tests/test_111_ape_public.py` 3/3 OK。harness 构建链与基线逐字节相同。分支与 worktree 已清理；暂存区 `D:/autostack/plan-artifacts/plan-111` 作为具名持有保留（准备好的两份包、`prepare.json` 与 cargo 目标目录），因为日常套件只消费准备结果，上游新版本到来时也要在同一位置复跑四阶段；释放条件是 PLAN-111 交付。
 
 ## 10. 待澄清事项
 
