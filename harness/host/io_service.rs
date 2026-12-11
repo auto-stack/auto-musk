@@ -459,10 +459,11 @@ pub struct IoService {
     cancelled: Arc<AtomicBool>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
     watcher: Option<JoinHandle<()>>,
-    /// The APE tool sidecar, spawned lazily on the first request file in
-    /// `<run>/ape/` and killed here. `None` when the profile never talked
-    /// to it or `MUSK_APE_TOOLS_EXE` was not set.
-    sidecar: Arc<Mutex<Option<std::process::Child>>>,
+    /// The APE tool sidecar with its kill-on-close job (Windows), spawned
+    /// lazily on the first request file in `<run>/ape/` and killed here.
+    /// `None` when the profile never talked to it or `MUSK_APE_TOOLS_EXE`
+    /// was not set.
+    sidecar: Arc<Mutex<Option<(std::process::Child, Option<sidecar_job::SidecarJob>)>>>,
 }
 
 impl IoService {
@@ -517,7 +518,8 @@ impl IoService {
         let cancelled = Arc::new(AtomicBool::new(false));
         let streams = Arc::new(Streams::default());
         let cancel = Cancel { flag: cancelled.clone() };
-        let sidecar: Arc<Mutex<Option<std::process::Child>>> = Arc::default();
+        let sidecar: Arc<Mutex<Option<(std::process::Child, Option<sidecar_job::SidecarJob>)>>> =
+            Arc::default();
 
         let workers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
         let watcher = {
@@ -544,7 +546,7 @@ impl IoService {
         for handle in joined {
             let _ = handle.join();
         }
-        if let Some(child) = self.sidecar.lock().expect("sidecar registry").as_mut() {
+        if let Some((child, _job)) = self.sidecar.lock().expect("sidecar registry").as_mut() {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -560,10 +562,78 @@ impl IoService {
 /// service. The path comes from `MUSK_APE_TOOLS_EXE` (the caller binds the
 /// prepared binary); without it the Auto driver's calls time out and the
 /// turn fails with `ape_unavailable`. The child inherits this process's
-/// environment, so the `MUSK_TEST_APE_*` hooks reach it unchanged.
+/// environment, so the `MUSK_TEST_APE_*` hooks reach it unchanged. On
+/// Windows the child joins a kill-on-close Job Object: a killed or exited
+/// harness never leaves the sidecar behind (the sidecar also exits by
+/// itself after a long idle period as a second janitor).
+#[cfg(windows)]
+mod sidecar_job {
+    pub struct SidecarJob {
+        handle: *mut core::ffi::c_void,
+    }
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOBOBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut core::ffi::c_void, name: *const u16) -> *mut core::ffi::c_void;
+        fn SetInformationJobObject(job: *mut core::ffi::c_void, class: u32, info: *mut u8, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut core::ffi::c_void, proc: *mut core::ffi::c_void) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    impl SidecarJob {
+        /// A job that terminates every process in it when the last handle
+        /// (this process's) closes — normal exit and kill alike.
+        pub fn new() -> Option<SidecarJob> {
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                // JOBOBJECT_EXTENDED_LIMIT_INFORMATION, zeroed except the
+                // LimitFlags (offset 16: two LARGE_INTEGERs first).
+                let mut info = [0u8; 144];
+                info[16..20].copy_from_slice(&JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.to_ne_bytes());
+                let ok = SetInformationJobObject(
+                    handle,
+                    JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                    info.as_mut_ptr(),
+                    info.len() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(handle);
+                    return None;
+                }
+                Some(SidecarJob { handle })
+            }
+        }
+
+        pub fn assign(&self, child: &std::process::Child) -> bool {
+            use std::os::windows::io::AsRawHandle;
+            unsafe {
+                AssignProcessToJobObject(self.handle, child.as_raw_handle() as *mut core::ffi::c_void) != 0
+            }
+        }
+    }
+
+    impl Drop for SidecarJob {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    // The job handle is only used through kernel32 calls; the ownership
+    // stays inside the mutex, so moving the wrapper between threads is safe.
+    unsafe impl Send for SidecarJob {}
+}
+
 fn ensure_sidecar(
     dir: &Path,
-    sidecar: &Arc<Mutex<Option<std::process::Child>>>,
+    sidecar: &Arc<Mutex<Option<(std::process::Child, Option<sidecar_job::SidecarJob>)>>>,
 ) {
     let mut guard = sidecar.lock().expect("sidecar registry");
     if guard.is_some() {
@@ -580,7 +650,14 @@ fn ensure_sidecar(
         .stderr(std::process::Stdio::null())
         .spawn()
         .ok();
-    *guard = child;
+    let Some(child) = child else {
+        return;
+    };
+    #[cfg(windows)]
+    let job = sidecar_job::SidecarJob::new().filter(|job| job.assign(&child));
+    #[cfg(not(windows))]
+    let job: Option<()> = None;
+    *guard = Some((child, job));
 }
 
 fn watcher_loop(
@@ -589,7 +666,7 @@ fn watcher_loop(
     cancel: Cancel,
     streams: Arc<Streams>,
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    sidecar: Arc<Mutex<Option<std::process::Child>>>,
+    sidecar: Arc<Mutex<Option<(std::process::Child, Option<sidecar_job::SidecarJob>)>>>,
 ) {
     let http_dir = dir.join("http");
     let ctl_dir = dir.join("ctl");
