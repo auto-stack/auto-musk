@@ -849,8 +849,12 @@ fn stage_install_retrieve(
         && fresh_b["digest_matches_prepared"].as_bool() == Some(true)
         && fresh_a["payload_matches_prepared"].as_bool() == Some(true)
         && fresh_b["payload_matches_prepared"].as_bool() == Some(true)
+        // `generation` is the store's catalog revision counter (store.rs
+        // apply_with bumps it per command), so the first fresh install in an
+        // empty home gets 1 and the second gets 2 — not 1 for both. Expect the
+        // monotonic install order instead.
         && fresh_a["generation"].as_u64() == Some(1)
-        && fresh_b["generation"].as_u64() == Some(1);
+        && fresh_b["generation"].as_u64() == Some(2);
     if !fresh_ok {
         return Err(VerifyExit::failed(
             STAGE_INSTALL,
