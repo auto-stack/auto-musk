@@ -1,5 +1,7 @@
 # PLAN-111 阶段复审 · T-01 公开执行探针（具名阻塞）
 
+> **当前最高结论**：见文末[「终审（T-05）」](#终审t-05)节——**pass**（reviewed_commit `11efa89`，PLAN-111 r5）。本文上方各节是 T-01 切片的 phase 复审与增量复审记录，按其各自被审提交保持不变。
+
 - Plan：[111-native-harness-ape-tools](../plans/111-native-harness-ape-tools.md)，`plan_revision: 3`，`status: blocked`（§5 T-01 为契约，§9 载 work 回执；T-02–T-06 保持等待）
 - review_scope：**phase**（绑定被审提交；本切片落库**不等于交付本 Plan**——M1 验收仍要求真实 APE 执行路径与第二次模型请求，AC-01–04 全部未勾）
 - 复审人：独立 phase 复审 agent（ZCode CLI 独立上下文，非实现会话；实现会话的内部检查不能替代本复审）。限制：只读实现与规范，唯一写入是本文档及其文档提交；不修改实现/测试/Plan；上游 `D:/autostack/auto-lang` 严格只读（他人未提交改动在场）；任何位置不制造 junction/symlink（全程 ReparsePoint 扫描为零）；不 push、不 merge、不 rebase；scratch 仅在 `D:/autostack/plan-artifacts/plan-111/review/`，可复现输入均内联于本文。
@@ -134,3 +136,111 @@
   - **上游时效**：`crates/` 在 what-if 基 `697edee1`、prepare 时 `5d1e15b8`、复审期间 HEAD `41b086c9`（"docs(plan-1333): confirm execution…"）与我构建时 `c96ee56d` 之间**逐字节相同**——what-if 结论对当前上游 `crates/` 仍然成立；上游仓全程无写入。
 - **发现**：0 阻塞，无新增 S4。备注：work 的 what-if 二进制与重绑的 blocked 分支二进制均为 work 所建，本会话以「自建提交源二进制 + 全新 prepare + 套件」与「what-if 全新 prepare+verify 行为实证」双通道独立覆盖，不依赖其内部正确性的假设。
 - **增量结论**：**pass**（phase 维持，绑定 `76cd927`）。该修正使 §9 预告的「重跑四阶段前先修探针代次期望」就位：上游 PLAN-1333 落地后即可在同一 scratch 位置复跑四阶段；本判定不解除 Plan 的 blocked 状态，T-02 仍待四阶段全通过后派工。
+
+---
+
+## 终审（T-05）
+
+- Plan：[111-native-harness-ape-tools](../plans/111-native-harness-ape-tools.md)，`plan_revision: 5`，`status: execution_done`（§5 契约 = T-01 表格 + 「工具选择与分派边界」 + SD-01/02；§6 V-01–05；§7 AC-01–04；§9 载 work 回执与八项在途偏差）
+- review_scope：**final**（T-05，owner_stage=review）
+- 复审人：独立终审 agent（ZCode CLI 独立上下文，GLM 承载；非实现会话，与 T-01 phase 复审亦非同一会话；实现会话的内部检查不能替代本终审）。限制：只读实现与规范，不修改实现/测试/规范/Plan；唯一写入是本文（含文顶结论指针一行）及其文档提交；`D:/autostack/auto-musk` 主检出与 `D:/autostack/auto-lang` 严格只读（他人未提交改动在场）；两仓都不使用 `git stash`；任何位置不制造 junction/symlink（全程 ReparsePoint 扫描为零）；不 push、不 merge、不 rebase；scratch 仅在 `D:/autostack/plan-artifacts/plan-111/review/final/`（`ce_111.py` 12 组反例台与 `evil-pkg` Rust 辅助为其可执行形式，可复现输入均内联于本文）。
+- worktree：`D:/autostack/.wt/musk-111/auto-musk`，分支 `plan-111-dev`，基线 `708e1f2`，**reviewed_commit `11efa896c6fa7f664192e27428d8a0ee8912b5b4`**。`git log 708e1f2..HEAD` 恰 5 个提交（`cac8ca9` 探针套件要求通过分支、`15f05de` 侧车+接缝+prepare+profile+Auto 接线、`dc4dfba` 第二停点+随宿主退出、`3b62d5b` 验收套件+测量入口、`11efa89` 规范+交叉引用），`git diff 708e1f2..HEAD --stat` 恰 20 文件 +4613/−59；复审全程树仅含未跟踪 `tests/__pycache__/`（`harness/rust/`、`harness/build/` 为忽略的再生产物），实现零改动。
+- 探针与 108–110 未动证明：`git diff 708e1f2..HEAD -- harness/probes/ape-public/src/` **为空**（探针源逐字节相同，仅 README、Cargo.toml 注释与套件分支收紧）；`tests/test_108_native_harness.py`、`tests/test_109_agent_loop.py`、`tests/test_110_session_store.py` 三套件在同一产物上回归全绿（见计时表）——既有行为未被本计划改变。
+- 语义基线：Plan r5 §5（T-01 表格、工具选择与分派边界）、§6 V-01–05、§7 AC-01–04、§9 work 回执与八项偏差；交付规范 `docs/specs/modules/harness-ape-tools.md`（随 `11efa89` 入库）；另触 `harness-run-loop.md`、`harness-host.md`、`harness-session-store.md`、Design 014 §5、M1 路线行。
+- 依赖身份（本会话实测，读自 `harness/build/provenance.json` 并与提交源逐一哈希比对）：`auto 0.1.0+plan-890-verified-r7-t19-176-g5ad481d-dirty`（sha256 `ce22a346…f35dcb37`）、`rustc/cargo 1.98.0 (797e8a9bc / 88d9e12ae 2026-08-18)`、`musk-next.exe` sha256 **`42c5706b2330c22c…be17765f`**（2 068 992 字节）、侧车 `musk-ape-tools.exe` sha256 **`161ff73f2933c9e8…e7f6ca`**（37 816 320 字节）、探针 `musk-ape-public-probe.exe` sha256 **`9547789f1463e082…`**（37 944 832 字节）——三者与 work 回执逐字节相同。provenance 绑定的 28 个来源哈希与本提交树**全部相符**（`prepare.py` 未重跑，按规约复用绑定产物）；`ape-tools.json`（侧车 prepare 收据）与 provenance 的 `sidecar` 段逐字段一致。Python 3.14。
+- **上游依赖身份（关键复核，本会话 git 只读核验）**：auto-lang 主检出 HEAD **恰为 `dd91f3083ded5cb46e327ebbee5a06419989e0b1`** —— 与侧车构建时 provenance/`ape-tools.json` 记录的提交**相同**；`git status --porcelain -- crates/` 为空（dirty 列表 `[]` 属实；工作区脏项全在 `docs/` 与未跟踪 `rust/`，均不在 `crates/`）。`git diff d76215c954..HEAD -- crates/` 与 `git diff b5b5ae729d817..HEAD -- crates/` **均为空**，且两提交都是 HEAD 的祖先——探针收据提交、上游放行提交与当前 master 在侧车消费的整个 crate 闭包（`auto-ape`、`ace-av-core` 及其依赖）上**逐字节相同**，已构建侧车编译的正是 master 现在的内容，**无需重建重跑**。`harness.tool/v1` 白名单（`pkg.rs:73`）、`admit_candidate_for_point` 命令类臂、`digest()`=SHA-256（`store.rs:1232`）、`select_contribution` 的 `Conflict`/`Permission`/`generation` 语义（`store.rs:732-760`）均亲手读过，与侧车用法一致。路径钉风险如实记录：Cargo 路径依赖静态钉在 `D:/autostack/auto-lang`，新鲜检出/依赖迁址时构建会快速而具名地失败（收据每次重录上游提交与 `crates/` 脏态，漂移可察觉）。
+
+### 结论
+
+**pass**（reviewed_commit `11efa89`）。四条 AC 的验收证据以本会话亲手执行成立；新增 16 例连续 3 轮全绿、逐例最慢 **1.194 s**（work 申报最慢 1.612 s，同量级），远低于 10 s 门；V-05 由本会话独立重跑（42.75 s，五个真实样本）并与存档样本的原始文件逐项核对。复审自设 12 组区分性反例共 54 项检查全部符合契约，包括：公开 `compile_abc` 编译的真实 `main(input str) []int` 错签名 ABC 经侧车 opaque 安装后在分派准入被 `tool_bad_payload` 拒（执行数 0）、无停点钩子下借模型端 2 s 延迟把撤权插进快照与分派之间的真实竞态（`tool_revoked`，执行数 0）、侧车进程被杀后 turn 以 `ape_unavailable` 具名失败且不复活、随宿主强杀的 kill-on-close Job Object 实测回收、运行目录复用清空陈旧 `ape/*.req`、畸形请求不楔住串行服务、双 `tools.ape` 与 `bad_tool_config` 配置拒绝、>64 KiB 参数在 109 流字节上限处 `output_limit` 拒绝。发现 **0 个阻塞项**，3 项 S4 非阻塞（见发现表）：最实质的 F-1 是分派准入表漏列上游 store 读完整性校验先于摘要比较的拒绝路径（`ape_integrity` 作为调用唯一结果结算）——行为安全（不执行、计数 0、下一进程快照以同名码失败收敛），仅规范表不完整。八项在途偏差逐一判定为**可接受**（理由见下），无未经批准的契约变更，无 needs_replan 项。
+
+### AC → 证据对照
+
+| AC | 判据 | 实测证据（除注明复用外均为本会话亲手执行；用例名后为断言实质，非仅名字） | 结果 |
+|---|---|---|---|
+| AC-01 | 新点公开执行已签收；同一原生产物对两个真实受检、已安装 ABC 包执行出不同结果；CLI 与第二次模型请求可查 | 探针链：`test_111_ape_public` 3/3，收据要求 pass 分支（以 `git merge-base --is-ancestor` 对放行提交 `b5b5ae729d` 判定，无法判定即失败），pack_a/pack_b 均 ok、安装代次、`payload_matches_prepared`、A/B 输出与执行数 1/1 断言在套件内。端到端：`test_v01_switch…`（0.510 s）——同一 profile 形状仅换绑定（A→B，各自 `package_file` 安装+授权），`tool/result` 分别为 `{"text":"M1-A"}`/`{"text":"M1-B"}`；**实际捕获的第 2 请求** `messages[2]` 逐字段等于 `{"role":"tool","tool_call_id":"call-1","content":…}`；公布的 tools schema 逐字段等于 §5 的 schema；外部执行计数 1/1；两次运行仅 provider 绑定不同 | ✅ |
+| AC-02 | 安装、参数、执行阶段拒绝可分辨；权限与版本验证实际约束分派 | 7 个 Rejections 例（0.054–0.254 s）：错版钉 `tool_version_mismatch`（requests 0/dispatches 0/计数 0）；wrong-host `ape_incompatible`、损坏包 `ape_integrity`（计数 0）；跨运行撤权在快照拒绝 `tool_not_authorized`；`tools.probe`+`tools.ape` → exit 2 `tool_provider_conflict`（id=tools，`<home>/ape` 不存在）；schema 非法参数 `bad_tool_args`（`tool/call` 0 条、计数 0）；停车后撤权 → 该调用唯一结果 `{"code":"tool_revoked"}`、**准入保持计数 0**、随后快照失败收敛；停车后取消 → exit 130、`dispatches:0`、无 `tool/call`、计数 0。复审追加：双 `tools.ape` 同拒绝（CE6）；`bad_tool_config` 缺 signature 与非 none 策略均 exit 2 带 `field`（CE11）；**无钩子真实竞态**（CE8，模型端延迟 2 s 窗口内经运行目录提交 revoke）→ 结果恰 `{"code":"tool_revoked"}`、计数 0 | ✅ |
+| AC-03 | 受控超限、取消及重启产生确定结算；模型历史只反映唯一结果 | `test_v03_budget…`（0.369 s）：`MUSK_TEST_APE_FUEL=1` 在真实准入、真实执行的字节上耗尽 → 唯一结果 `{"code":"tool_budget_exhausted"}`、turn completed（requests 2/dispatches 1）、**计数 1（模块真的跑了）**；`…oversized_and_nonconforming…`：超限与非 conforming 结果均 `bad_tool_result`，第 2 请求 tool 消息逐字段核对，两轮后计数 2；`…repeated_call_ids_execute_again…`：两 turn 同 call id → 计数 2（无缓存/替换）；`…generation_changed…`：revoke+authorize 推进代次 → `tool_generation_changed`、计数 0。复审追加：错签名 ABC（CE1）与摘要一致的损坏字节包（CE2）在分派准入 `tool_bad_payload`、计数 0；超限 `.out` 从不发布（CE10） | ✅ |
+| AC-04 | 新进程闭环、重启恢复、测量可重放；已完成工具不重跑 | `test_v04_next_process…`（0.650 s）：新进程续跑 turn 2，恢复请求带 turn 1 已结算历史（user/assistant/tool 顺序与内容精确），计数恰 2；`…kill_after_commit…`：`after-ape-commit` 强杀 → 恢复把已提交调用收口 `tool_outcome_unknown`、绝不重跑（新 turn 自己的调用计数 1，旧的保持关闭）；`…kill_at_snapshot…`：`before-ape-dispatch` 强杀 → turn 1 interrupted、无任何工具事件、turn 2 真实执行一次；`MeasurementEntry`：`--selfcheck` 0.311 s（150 轮/1050 事件/CRC 逐帧通过）。V-05 五样本由本会话独立重跑并核对存档（见下） | ✅ |
+
+### 本会话实测命令与计时（占用如实记录）
+
+机器占用：开工核查发现另一 agent 的 auto-lang PLAN-1335 review merge-gate（`fixed-tests.py --prepare-only` 的 cargo/nextest/rustc 批次，9–10 进程），按 test-discipline 以 ≤60 s 有界轮询等待约 17 分钟，12:27:22 计数归零（CLEAR）后才启动统一运行；以下计时均为空窗。**`harness/prepare.py` 未重跑**：28 个绑定来源哈希逐一重算全部相符、三个二进制哈希与回执逐字节相同，本轮全部测试消费的就是 work 申报的那组产物。
+
+| 运行 | 结果 | 计时 |
+|---|---|---|
+| `python tests/test_111_ape_tools.py -v` 第 1 轮 | **16/16 OK** | 总 **6.317 s**；逐例表：最慢 `test_v04_kill_at_snapshot…` **1.194 s**，次 `…repeated_call_ids…` 0.846 s、`…next_process_resumes…` 0.650 s，其余 ≤0.6 s |
+| 第 2 轮 | **16/16 OK** | 总 5.325 s，无 OVER 门标 |
+| 第 3 轮 | **16/16 OK** | 总 8.844 s，无 OVER 门标 |
+| `python tests/test_111_ape_public.py` | **3/3 OK** | 总 2.651 s；最慢例 1.401 s |
+| `python tests/test_110_session_store.py` | **14/14 OK** | 6.761 s |
+| `python tests/test_108_native_harness.py` | **18/18 OK** | 1.997 s |
+| `python tests/test_109_agent_loop.py` | **21/21 OK** | 17.724 s |
+| `python -I tests/measure_111_closure.py`（V-05，本会话独立一轮） | exit 0，五个样本全 completed | 全程 **42.75 s**；首事件 0.813–1.305 s，单进程墙钟 5.53–11.11 s，进程树峰值工作集 13.83–14.21 MB，`inspect` 恢复 0.698 s |
+| 复审反例 `ce_111.py`（12 组 54 检查）+ `evil-pkg` 构建 | 54/54 记录在案 | 反例台全程 15.5 s（单例 0.1–11.2 s）；`evil-pkg` 冷构建 7.29 s（dev profile，依赖复用 plan-111 共享 target，属复审工具非验收路径） |
+
+新增 16 例的 ≤10 s 判定：三轮逐例全部 ≤1.194 s（work 申报最慢 1.612 s，同量级），无一次超限；两套件均无可达构建路径（`PREPARE_COMMAND` 只出现在错误消息字符串里，套件 `setUpClass` 逐轮重验 provenance 绑定），缺失/陈旧准备给具名 preparation failure。
+
+### V-05 可重放性核验
+
+- **本会话独立重跑**：`measure_111_closure.py` 一次完整五样本（42.75 s）：fixture 150 已结算无工具轮次/1050 事件/163 917 字节逐帧 CRC 通过；五个新进程新运行目录全部 exit 0、各自恰追加 1 个 turn（151→155）7 事件；首事件 0.81–1.30 s、墙钟 5.5–11.1 s、峰值工作集 13.8–14.2 MB、`inspect` 恢复 0.698 s——与 §9 申报的量级一致。样本报告落盘 `measure-111/`。
+- **存档样本对原始文件核验**（选绑定交付二进制的 `samples-20261211-120604.json`）：报告绑定 `musk-next` `42c5706b…`（2 068 992 字节，即交付产物）与侧车 `161ff73f…`；scratch 目录在盘，`journal.jsonl` 实测 238 322 字节 = 报告 `journal_bytes_after`，1085 条事件 seq 连续、末事件 `turn/end{completed,requests:1,dispatches:0}`（turn 155），`run-1..5` 与 `run-inspect` 目录在盘，`artifacts` 五项与盘上字节一致——**五个样本是真实文件、逐次有记录**。另两份更早存档（11:44/11:45）绑定中间构建 `4c02b7d5`（2 066 432 字节），属历史轮次，被交付轮取代；§9 引用的数值与交付轮一致。
+
+### 复审自有反例（期望 vs 实际；scratch `ce_111.py` 可复现）
+
+| ID | 输入/设置 | 期望（据 Plan §5/规范） | 实际 |
+|---|---|---|---|
+| CE1 | 公开 `compile_abc` 编译的真实 `main(input str) []int` ABC（311 字节），以正确条目/贡献/根摘要打成 `harness.tool/v1` 包，经侧车 open→install→authorize→select→dispatch | 打包与安装 opaque 放行（上游准入不校验入口签名）；分派准入拒绝且计数 0 | **一致**：`ok installed 1`、select 返回完整快照、dispatch → `err tool_bad_payload`、`stats` → `{}`（与上游 PLAN-1333 复审的 `wrong_signature_abc` 反例行为互证） |
+| CE2 | A 的 ABC 翻转 1 字节、全摘要链重算的一致性包 | 安装 opaque 放行；分派准入拒绝（ABC 解码校验和）、计数 0 | **一致**：install `ok installed 1`、dispatch → `err tool_bad_payload`、计数 0 |
+| CE3/F-1 | 安装真 A→快照→篡改 `<home>/ape/hosts/musk-harness/<digest>.blob` 一字节→dispatch | 规范准入表：`tool_generation_changed` | **观察 F-1**：`err ape_integrity`（上游 store 读在摘要比较前做完整性校验）→ 作为该调用唯一结果结算、计数 0；下一进程快照以 `ape_integrity` 失败 exit 1（requests 0/dispatches 0）。行为安全，规范表漏列，见发现表 |
+| CE4 | 停车子进程的侧车被 taskkill 后放行 | turn 以 `ape_unavailable` 基础设施失败退出 1；无复活 | **一致**：exit 1、journal 尾恰 `step/end{failed,ape_unavailable}`+`turn/end{failed,ape_unavailable,requests:1,dispatches:0}`、计数 0、同进程不重启侧车 |
+| CE5 | 停车时侧车在位（正控）→ 强杀宿主 | kill-on-close Job Object 回收侧车 | **一致**：停车时侧车恰 1 个（按命令行匹配运行目录）；宿主杀后 5 s 内归零 |
+| CE6 | profile 同时含两个 `tools.ape` 服务 | exit 2 `tool_provider_conflict`（id=tools）、零请求零安装零执行 | **一致**：rc=2、stderr 恰该码、`<home>/ape` 不存在、0 条已提交事件 |
+| CE7 | 运行目录预置陈旧 `stale.req`/`stale2.req` 后复用 | 启动清空 `ape/`，陈旧请求永不重发 | **一致**：运行正常完成、无 stale ack、计数 1。CE7b：对活侧车注入无换行 req、坏操作 req、非 UTF-8 req → 坏操作即答 `err ape_bad_request`，另两种永不回答但**不楔住**（后续 `stats` 照常应答、运行完成、计数 1） |
+| CE8 | 无任何 `MUSK_TEST_*` 钩子；模型端首事件延迟 2 s，窗口内经运行目录提交 `revoke|musk-probe-a` | 分派准入时重读授权 → 该调用唯一结果 `{"code":"tool_revoked"}`、计数 0；随后快照失败收敛 | **一致**：结果恰 `{"code":"tool_revoked"}`、计数 0、turn 终态 `{failed,tool_not_authorized,requests:1,dispatches:1}` exit 1——**停点钩子之外的真实竞态路径成立** |
+| CE9 | 工具调用参数 ~70 KiB（单帧） | 109 流字节上限 → `output_limit`，无分派 | **一致**：exit 1、step/end 恰 `output_limit`、无 `tool/call`、计数 0（「参数各限 64 KiB」的实际执行点在 109 已冻结的流上限处） |
+| CE10 | `MUSK_TEST_APE_RESULT=oversized` | 超限输出不越接缝；结算为唯一结果 `bad_tool_result` | **一致**：结果与第 2 请求 tool 消息逐字段精确、计数 1（模块真的跑了）、`.out` 文件不存在 |
+| CE11 | `tools.ape` 缺 `signature` / `signature:"tuf"` | `bad_tool_config` exit 2，`id` 为服务 id、`field` 指名 | **一致**：两态均 `{"code":"bad_tool_config","id":"ape","field":"signature"}`、`<home>/ape` 不存在 |
+| CE12 | 同一 id 先装真 A 再装不同字节包（`package_file` 换成篡改件） | 规范既定解释：`Conflict` 指向本包 id → `ok present`，保留已装字节 | **一致**：`ok installed 1` → `ok present`，快照摘要不变。已装字节不被替换（安全），但盘上 `.apepkg` 与已装字节不比对——S4 备忘 |
+
+### 发现
+
+| ID | 严重度 | 违反的判据 | 复现输入 | 期望 / 实际 | 位置 |
+|---|---|---|---|---|---|
+| F-1 | S4（非阻塞） | 规范「分派准入」表漏列一个可观察拒绝路径 | 快照后篡改已装载荷 blob（`<home>/ape/hosts/musk-harness/<digest>.blob` 翻转 1 字节），再 dispatch | 期望（按表）：`tool_generation_changed` / 实际：`ape_integrity`——上游 store 读载荷时先做条目完整性校验（`store.rs::verify_digest`），先于侧车的快照摘要比较。行为安全：不执行、计数 0、结果恰一条 `{"code":"ape_integrity"}`、下一进程快照同名失败 exit 1 收敛（CE3+follow-up 实测） | `harness/ape-host/src/main.rs:558-563`（`read_contribution_payload().map_err(install_code)`）、`harness/src/agent/turn.at:235`（仅 `ape_unavailable`/`ape_bad_snapshot` 终止 turn）、`docs/specs/modules/harness-ape-tools.md` 分派准入表；最小跟进：规范准入表补一句「准入时的 store 读失败（`ape_integrity`/`ape_io`）结算为该调用唯一结果内容 `ape_*`，并由下一步快照以同名码失败收敛」，或侧车把 `Integrity`/`Resource` 映射为 `tool_generation_changed`——随下一 slice 顺手落账即可 |
+| F-2 | S4（非阻塞） | 无违反；既定「ok present」解释的完整性边界 | 同一 id：先装真 A，再把 `package_file` 指向不同字节的包重装（CE12） | 期望：无承诺（规范已写明该解释与「目录唯一写者是本侧车」前提）/ 实际：`ok present` 且已装字节保持原样、盘上包文件与已装字节**从不比对**。fixture 面、开发期便利；版本钉或摘要绑定场景不受影响 | `harness/ape-host/src/main.rs:482-486`、`docs/specs/modules/harness-ape-tools.md` 步快照节；最小跟进：`ok present` 时比对包文件摘要或在规范已知限制里加一行，随下次触碰侧车时办理 |
+| F-3 | S4（非阻塞） | 规范承诺的 `bad_tool_config` 无已提交验收用例（review-only 覆盖） | `tools.ape` 缺 `signature`、`signature:"tuf"`（CE11）；侧车被杀的 `ape_unavailable` turn 失败（CE4） | 期望：exit 2 带 `id`+`field` / 实际：行为正确（CE11/CE4 亲手证实），但 `tests/test_111_ape_tools.py` 未固化这两态 | `tests/test_111_ape_tools.py`；最小跟进：work 顺手补 2–3 个秒级用例（bad_tool_config 两态、可选侧车死亡态），不构成交付阻塞 |
+
+### 八项在途偏差的逐项判定（§9「随 execution_done 交复审的项」+ 计划文本之外的落点）
+
+| # | 偏差 | 判定 | 依据（本会话实测） |
+|---|---|---|---|
+| 1 | 预算耗尽用宿主自有 `MUSK_TEST_APE_FUEL` 覆盖而非会循环的插件 | **可接受** | 上游公开文本入口只接受单返回体（`compile_text_str_abc`/`compile_abc` 均单入口编译，无循环语法面）——「受控循环插件」在该能力面上不可表达；耗尽发生在真实准入字节的真实 AV 路径上（fuel=1 → `tool_budget_exhausted`、计数 1、唯一结算、turn 继续），比伪造插件更接近真实语义。§9 与规范已知限制均如实记录 |
+| 2 | 重复 call ID 再执行一次（无结果缓存） | **可接受** | V-03 原句保护的不变量是「不被另一个执行实例代替」——无缓存正是该不变量（缓存会让旧结果跨进程重放）；续跑不重跑已结算调用由 v04 实测保持；「重复 ID 执行前拒绝」（Design §4/109）管的是同一步内串行声明的去重，非跨 turn 语义。计数 2 是唯一可观察判据且已固化 |
+| 3 | `tool_provider_conflict` 为配置拒绝（exit 2） | **可接受** | 「步启动前报告」的字面被更严格满足：turn 打开前报告，0 请求、0 安装、0 执行（套件 + CE6 实测）；逻辑语义不变（同一逻辑名唯一提供方）。已写进规范 |
+| 4 | `signature` 只准入 `none` | **可接受** | 上游 `sideload` 路径（`sideload_apepkg` → `apply_with(Install)` + admit 闭包）确无签名校验（亲手读证）；完整性由条目摘要、贡献摘要与 owner 深校验构成；规范「签名策略」段落如实（未来的策略走上游 trust 配置另立切片）。非 `none` 值配置期即拒（CE11） |
+| 5 | 版本钉是唯一可观察的错版拒绝 | **可接受** | wrong-version 包上游照样打包安装（`ape-tools.json` install_smoke `ok:true` 实证），故唯一可观察判据就是驱动的钉检查；套件断言 `tool_version_mismatch` + requests 0 + 计数 0。上游语义决定，非本计划弱化 |
+| 6 | 错误码分 `ape_*`（终止 turn）/`tool_*`（唯一结果结算） | **可接受，附 F-1** | 分层与 109 结算哲学一致、§9 如实记录；一个精度缺口是分派准入路径的 store 读失败以 `ape_integrity` 结算为结果内容（F-1，S4），`ape.at` 头注释「ape_* … fail the turn before any dispatch」对该路径字面过宽——两处文档随 F-1 一并收紧 |
+| 7 | 额外停点 `after-ape-commit` | **可接受** | 测试面增件：为 110 同款「提交后强杀 → `tool_outcome_unknown` 绝不重跑」语义提供停车点；v04 三断言实测成立；已写进规范验收钩子表 |
+| 8 | 64 KiB 结果上限在侧车按字节判定 | **可接受** | 与 Auto 运行时 65 536 字节读界的接缝约束一致（超限字节本就过不去）；侧车拒绝 + 驱动复检双层（套件 + CE10 实测 `.out` 不存在）；参数侧同一 64 KiB 由 109 流上限执行（CE9）。规范把理由写清 |
+
+### 规范与冻结文档增量核对
+
+- `docs/specs/modules/harness-ape-tools.md`（SD-01/02）逐节与实测一致：运行目录接缝与 `ape/` 启动清空（CE7）、操作集与答案码、`tools.ape` 设置与 `bad_tool_config`/`tool_provider_conflict` exit 2（CE11/CE6）、步快照字段与绑定/版本检查、分派准入复查表（除 F-1 漏列一条外逐行实测相符）、执行计数先于执行落盘、签名策略段（上游 sideload 不验签——亲手读证为真）、`MUSK_TEST_*` 钩子表、准备阶段与 provenance 绑定、恢复语义（`tool_outcome_unknown`/interrupted 两停点收口）、已知限制（含「没有循环耗尽预算的插件」的如实说明）。**无未经批准的契约变更**——`tool_provider_conflict` 提前到配置期（偏差 3）与结算分层（偏差 6）均已写入规范正文而非只留在 §9。
+- 交叉引用：`harness-run-loop.md`（`tools.ape` 提供方与 APE 结算一行）、`harness-host.md`（io_service 侧车拉起/回收一行）、`harness-session-store.md`（停点归属 `tools.probe` 路径的澄清）、Design 014 §5 实现锚点段（上游 opaque 准入 + 侧车消费形态 + kill-on-close）——逐条与代码分工一致。M1 路线行已标「已交付」并指向 `docs/plans/archived/111-…`：该归档路径在 merge 前不存在，属 108/109/110 先例中的**可接受前瞻链接**，由 merge 落地（见收口门）。
+- 探针改动恰为文档/测试收紧：`harness/probes/ape-public/src/` 零 diff；README 更正「当前上游预期」为按 `b5b5ae729d` 祖先判定双分支；Cargo.toml 注释改为「authoring-time snapshot，运行时收据为准」（正是 T-01 phase 复审 F-2 要求的整改）；套件新增 pass 分支强制与 pack/payload 断言。
+- 本次终审提交的文档增量：仅本文（含文顶结论指针一行）；Plan §9 的 `stage: review` 回执按授权留给调度者在主检出办理。
+
+### 剩余收口门（merge 所有）
+
+1. Plan §9 增补本终审 `stage: review` 回执并链接本文（主检出办理；本复审按授权不触碰 Plan）。
+2. rebase 后 `wt-guard.ps1` clean、`--ff-only` 快进合回、worktree 与分支清理、组目录删除。
+3. M1 路线归档路径落地（`docs/plans/archived/111-native-harness-ape-tools.md`）、正式交付报告、M1 回执汇总（依赖版本：auto-lang `dd91f308…`、auto `plan-890-verified-r7-t19-176-g5ad481d`、rustc/cargo 1.98.0）。
+4. scratch 清理：`plan-artifacts/plan-111/review/`（含本终审的 `ce_111.py`、`evil-pkg`、occupancy 脚本）与两轮历史测量样本按 merge 决定处置；`packages/`、`ape-packages/`、`target/` 与交付轮测量样本为具名持有产物，其释放条件沿用 §9 r3 记录。
+5. F-1/F-2/F-3 三项 S4 为非阻塞备忘，不进入 merge 门禁；建议随下一个触碰侧车/验收套件的 slice 落账。
+
+### 复审身份与 limits
+
+独立终审 agent（ZCode CLI，GLM 承载的独立上下文；与实现会话、T-01 phase/增量复审均无共享状态）。**未复核/复用项**：work 侧的套件三轮计时（最慢 1.612 s）、V-05 两轮历史样本（11:44/11:45，绑定中间构建 `4c02b7d5`）按 §9 回执复用，本会话以自己的三轮 16/16 与一轮五样本 V-05 独立覆盖同一判据面；`prepare.py` 全链（A2R 生成 + rustc 链接 + 侧车构建 + 包生成）本会话未重跑——以 28 个来源哈希、3 个二进制哈希、`ape-tools.json` 全部包哈希的重算相符替代；断电耐久按规范明文属发布平台另项；`execute_entry_text` 解释器内部对恶意字节的行为超出公开 API 可达面（准入以 CE1/CE2 与上游 1333 复审的 `wrong_signature_abc` 反例在门上拦截，解释器自身属上游 crate 的验收）。除上述外，本文全部证据为本会话亲手执行；反例输入可按文中描述逐字复现（scratch `D:/autostack/plan-artifacts/plan-111/review/final/` 为其可执行形式，merge 时随 scratch 一并清理）。
+
+**终审结论：pass**（reviewed_commit `11efa89`）。PLAN-111 的四条 AC 在本会话独立成立，八项在途偏差全部判定可接受，0 项阻塞，3 项 S4 非阻塞备忘。
