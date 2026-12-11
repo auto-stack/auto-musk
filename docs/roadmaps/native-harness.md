@@ -13,7 +13,7 @@
 | 原生启动与 profile | 当前仓和可执行的 Auto/Rust 工具链 | 已交付 [PLAN-108](../plans/archived/108-native-harness-host.md)（[规范](../specs/modules/harness-host.md)） | 可独立运行的编译产物，确定性配置组装，启动失败回收与隔离旧版 |
 | 流式模型与默认循环 | 108 的实际构建入口、服务合同及产物 | 已交付 [PLAN-109](../plans/archived/109-native-harness-agent-loop.md)（[规范](../specs/modules/harness-run-loop.md)） | CLI 进程对同一个模型端口成功、取消、失败结算。步骤事件和第二请求可追踪 |
 | 会话日志与恢复 | 109 的已提交事件与请求投影合同 | 已交付 [PLAN-110](../plans/archived/110-native-harness-session-store.md)（[规范](../specs/modules/harness-session-store.md)） | 第二进程从磁盘事实重建请求并续跑；租约、格式/尾部/工作区/同步失败负控与三个强杀停点可复现，结果不重跑 |
-| APE 工具与完整闭环 | 109 的工具调用边界、110 的持久日志 | 阻塞：T-01 的公开路径探针已落地，上游尚未放行 `harness.tool/v1`，T-02 起等待 auto-lang 切片 [PLAN-111](../plans/111-native-harness-ape-tools.md) | 两个可替换的真实 ABC 包，时序、权限、预算与重启证据，全链本地基准 |
+| APE 工具与完整闭环 | 109 的工具调用边界、110 的持久日志 | 已交付 [PLAN-111](../plans/archived/111-native-harness-ape-tools.md)（[规范](../specs/modules/harness-ape-tools.md)；上游准入切片为 auto-lang 的 PLAN-1333） | 两个可替换的真实 ABC 包经侧车进程真实执行，步快照、复查、预算与撤权限定分派，重启证据与五样本本地基准可复现 |
 
 签收顺序为 108 → 109 → 110 → 111。111 的 APE 公开入口和 ABI 研究可先于 110 交付进行，只使用独立临时夹具。写入公共 host、事件、会话与工具集成须由在途计划的单一写入者负责。首批只写 auto-musk，遇到必要的上游变更以明确的契约缺口单独交接。
 

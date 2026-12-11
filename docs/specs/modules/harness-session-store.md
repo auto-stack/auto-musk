@@ -122,7 +122,10 @@ turn 号 + 1）。配对按 turn/step/call_id；assistant 声明的扫描按我�
 磁盘会话的工具分派路径（内存存储保持 PLAN-109 的进程内 `execute`）：提交 `tool/call` 后，
 宿主服务的 fixture 工具把外部效果计数写入 `<home>/sessions/<id>/effects/<turn>.<step>.<call_id>`
 并同步后才回答 `{"text":"M1-A"}`。`MUSK_TEST_STOP` 使驱动在三个命名点通过
-`MUSK_TEST_HANDSHAKE` 发布握手（`{"point","count","last_seq","pid"}`）并停车等待强杀：
+`MUSK_TEST_HANDSHAKE` 发布握手（`{"point","count","last_seq","pid"}`）并停车等待强杀。
+本节停点只作用于 `tools.probe` 路径；真实 APE 工具有自己的两个停点与外部执行计数
+（`before-ape-dispatch`、`after-ape-commit`），见 [harness ape tools](harness-ape-tools.md)，
+恢复语义与下文的收口规则一致。
 
 | 停点 | 握手判据 | 恢复判据 |
 |---|---|---|

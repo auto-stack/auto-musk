@@ -12,7 +12,7 @@
 |---|---|
 | 源包 | `harness/`：`pac.at`、`src/main.at`（入口）、`src/profile/`（文档模型、扫描、组合、准入、JSON）、`src/host/`（fixture 提供者与生命周期） |
 | 构建入口 | `python harness/prepare.py`：`auto rust src/main.at`（A2R 包车道，写 `harness/rust/src/`）→ `rustc --edition 2021 host/main.rs -o build/musk-next.exe` → `build/provenance.json` |
-| 平台桥 | A2R 生成的 `a2x_runtime.rs` 承担 argv、环境、文件和控制台 I/O；手写 Rust 有 `host/main.rs`（把 Auto 入口的整数结果映射为进程退出码，trap 输出 `{"code":"trap","name":…}` 并退出 70）、`host/io_service.rs` 与 `host/session_service.rs`（宿主 I/O 与会话日志服务，见 [harness run loop](harness-run-loop.md) 与 [harness session store](harness-session-store.md)） |
+| 平台桥 | A2R 生成的 `a2x_runtime.rs` 承担 argv、环境、文件和控制台 I/O；手写 Rust 有 `host/main.rs`（把 Auto 入口的整数结果映射为进程退出码，trap 输出 `{"code":"trap","name":…}` 并退出 70）、`host/io_service.rs` 与 `host/session_service.rs`（宿主 I/O 与会话日志服务，见 [harness run loop](harness-run-loop.md) 与 [harness session store](harness-session-store.md)）。PLAN-111 起同一 `io_service.rs` 还在首个 APE 请求出现时拉起独立进程侧车 `musk-ape-tools` 并以 kill-on-close Job Object 回收（见 [harness ape tools](harness-ape-tools.md)） |
 | 规则 | profile 方言、整条覆盖、依赖准入、激活顺序、资源计数全部在 Auto 源 |
 
 `harness/rust/` 与 `harness/build/` 是再生产物，不入库。依赖只有 `rustc` 与
@@ -104,6 +104,7 @@ services: [
 
 PLAN-108 唯一注册的提供者是 `test.service`；PLAN-109 起为 `run` 另注册
 `session.memory`、`tools.probe`、`model.script`、`model.http`（见 [harness run loop](harness-run-loop.md)），
+PLAN-111 起再注册 APE 工具的 `tools.ape`（见 [harness ape tools](harness-ape-tools.md)），
 未注册的提供者准备失败。激活顺序是依赖序（同层按组合位置），与
 `inspect-config` 的输出顺序不同。`start --once` 按准入给出的依赖序
 逐个准备实例：

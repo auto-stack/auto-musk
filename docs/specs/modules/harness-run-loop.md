@@ -4,10 +4,11 @@
 > 的现行契约：命令与退出码、CLI 事件信封、流式模型协议子集、步骤与工具结算、请求投影、
 > 取消和失败终态，以及宿主 I/O 服务这一平台接缝。启动、profile 方言与生命周期见
 > [harness host](harness-host.md)；磁盘会话日志、写租约与恢复见
-> [harness session store](harness-session-store.md)，APE 工具由 PLAN-111 另立规范。
+> [harness session store](harness-session-store.md)；真实 APE 工具的分派边界由
+> PLAN-111 定型，见 [harness ape tools](harness-ape-tools.md)。
 > 实现锚点：`harness/src/agent/turn.at`、`harness/src/model/{wire,stream,provider}.at`、
-> `harness/src/session/memory.at`、`harness/src/tools/probe.at`、`harness/src/host/{run,bridge}.at`、
-> `harness/host/io_service.rs`。
+> `harness/src/session/memory.at`、`harness/src/tools/{probe,ape}.at`、
+> `harness/src/host/{run,bridge}.at`、`harness/host/io_service.rs`。
 
 ## 组成与位置
 
@@ -89,8 +90,8 @@ musk-next --home <dir> --profile <name> [--overlay <file>] run [--json] [--max-s
 
 **生命周期**。`run` 用 108 的生命周期：按准入的依赖序准备全部服务，写 `host.ready`，
 运行 turn，逆序释放，写 `host.closed`；准备失败、资源计数与退出码同 `start --once`。
-注册的提供者除 `test.service` 外增加 `session.memory`、`tools.probe`、`model.script`、
-`model.http`。
+注册的提供者除 `test.service` 外增加 `session.memory`、`tools.probe`、`tools.ape`、
+`model.script`、`model.http`。
 
 ## 事件信封（SD-01）
 
@@ -183,9 +184,12 @@ CR 与 LF 之间或参数分片边界被拆开发送时先重组。LF 与 CRLF �
    的部分流不进入任何请求。
 6. **限额**。`max_steps` 缺省 8。到达上限时不再发请求，turn 以 `step_limit` 结束。
 
-工具 `probe` 由宿主内的测试实现提供（APE 桥接随 PLAN-111 到来，调用边界不变）：
-schema 为 `{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],
-"additionalProperties":false}`，合法调用返回 `{"text":"M1-A"}`。
+工具 `probe` 的 schema 为 `{"type":"object","properties":{"text":{"type":"string"}},
+"required":["text"],"additionalProperties":false}`，合法调用返回 `{"text":"M1-A"}`。
+实现有两个可互换的提供方：宿主内的测试实现（`tools.probe`，本文契约）与真实 APE
+贡献（`tools.ape`，步快照、分派准入复查与有界执行见
+[harness ape tools](harness-ape-tools.md)）；结算链与投影对两者一致，APE 分派的
+工具级失败结算为该调用的唯一结果内容 `{"code":"<码>"}`。
 
 ## 取消（SD-02）
 

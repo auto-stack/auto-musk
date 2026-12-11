@@ -88,6 +88,8 @@ PLAN-110 定型的实现锚点：帧校验、CRC-32C、OS 租约与写 + 同序�
 
 先从公开 SDK、已有纯计算路径或者可验证的窄桥实现。若公开入口缺口需要 auto-lang 公布新 API，PLAN-111 先交可复现收据与最小请求，由上游立项后再闭合该计划。APE 的更新、签名市场、脚本、进程、MCP、桌面扩展与在线热换按各自风险进入后续路线。单靠安装或显示 schema 无法证明工具运行。
 
+PLAN-111 定型的实现锚点：公开入口缺口已由上游 auto-lang PLAN-1333 闭合——`harness.tool/v1` 并入声明白名单与命令类准入，准入按不透明 ABC 候选放行、入口签名校验显式延后，执行与预算归属宿主。Musk 的消费形态是独立进程侧车 `musk-ape-tools`（宿主构建链无 Cargo、不能链接 auto-ape；侧车按探针的路径钉规则依赖主检出的公开 crate），宿主壳按需拉起并以 kill-on-close 回收，Auto 驱动经运行目录文件协议取步快照与分派；步快照、复查、预算、结算与恢复契约见 [harness ape tools 规范](../specs/modules/harness-ape-tools.md)。
+
 | DSH 角色 | Musk 对应物 |
 |---|---|
 | Service Definition / Provider / Consumer | Auto 接口 / 默认原生实现或受检扩展 / CLI、桌面与循环 |
