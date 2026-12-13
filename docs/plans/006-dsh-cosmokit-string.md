@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-006
-status: drafting
+status: in_progress
 feature_name: CosmoKit · 字符串状态机、键名与类型别名
 author: [Codex]
 created_at: 2026-12-13
 updated_at: 2026-12-13
 plan_revision: 1
-current_step: 0
+current_step: 4
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components: []
@@ -92,16 +92,20 @@ python -B -m unittest -v tests/test_dsh_006_cosmokit_string.py
 
 工作树 `D:/autostack/.wt/musk-006/auto-musk`，分支 `plan-006-dev`。按 T 编号登记任务。Flash 指 DeepSeek Flash，仅在样例和期望冻结后派工。
 
-- [ ] T-01 核心负责人，前置 005 的验证驱动。核验UTF-16、大小写扩展和字面量类型的真实编译能力，验证 TS 变换选项可执行。在 §9 写入实测、决策或阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 定型后 Flash，前置 T-01。按 §5 建立映射、锁条目和探针，保存 V-01～04 的原始参照与失败输入（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。实现 State、tokenize、转换函数和别名，串联键格式、路径与 logger 形态消费者。跑通新编号与 V-01～04（owner_stage: work，AC-01～03）。
-- [ ] T-04 Flash 执行回归并整理，核心负责人核签，前置 T-03。跑 V-05，补齐 SD-01、来源和首差异证据（owner_stage: work，AC-04）。
+- [x] T-01 核心负责人，前置 005 的验证驱动。核验UTF-16、大小写扩展和字面量类型的真实编译能力，验证 TS 变换选项可执行。在 §9 写入实测、决策或阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 定型后 Flash，前置 T-01。按 §5 建立映射、锁条目和探针，保存 V-01～04 的原始参照与失败输入（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。实现 State、tokenize、转换函数和别名，串联键格式、路径与 logger 形态消费者。跑通新编号与 V-01～04（owner_stage: work，AC-01～03）。
+- [x] T-04 Flash 执行回归并整理，核心负责人核签，前置 T-03。跑 V-05，补齐 SD-01、来源和首差异证据（owner_stage: work，AC-04）。
 - [ ] T-05 独立复审，前置 T-04。绑定提交和计划修订，独立构造状态跨数字及非 BMP 输入，核对同名类型和运行时别名的差异，出具结论（owner_stage: review，AC-01～04）。
 - [ ] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后执行 guard，快进、落地复验、发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-13，stage: new，PLAN-006 r1，outcome: pass，next: 确认 PLAN-005 的落地收据后进入 work T-01。已核对冻结版本与源码范围。实施和正式复审待执行。
+- 2026-12-13，stage: work (T-01..T-04)，PLAN-006 r1：
+  - T-01：实测 Auto `Str` 提供 `.len()`、`.char_at(i)`、`.to_codepoint()`、`char.from_codepoint(cp).to(Str)`、`.to_upper()`（Unicode `to_uppercase()`）、`.to_lower()`（Unicode `to_lowercase()`）；Node `v25.2.1` 支持 `--experimental-transform-types` 执行含 `const enum State` 的 `string.ts`；针对 `trim_slash`/`sanitize`/`resolve_logger_name` 暴露的 A2R 借用 `Str` 形参降低缺陷，已在兄弟工作树补齐 `auto-lang` commit `2a98ed8b7a221db67d92f51661f2e078f83837af`（`ace-a2x-rust` 含 `dsh_006_str_param_gaps` 全通过，重编 `auto.exe`）。TS 递归字面量类型与函数引用 `===` 身份按设计 §4 记入 `string.toml` `[gaps]`。
+  - T-02～T-03：交付零运行时导入的纯 Auto `vendor/cosmokit/src/string.at`（UTF-16 码元队列、`STATE_DELIM`/`STATE_UPPER`/`STATE_LOWER` + `tokenize_utf16`、`capitalize`/`uncapitalize`/`camel_case`/`param_case`/`snake_case`/`camelize`/`hyphenate`/`format_property`/`trim_slash`/`sanitize`）、`string_consumer.at`、`string.spec.at`、`cosmokit-string.ts`、`cosmokit-string-types.ts`、`dsh.lock` `[leaves."006"]`、`string.toml`、`verify.py` `PLAN_SPECS["006"]`（记录 `ts_node_flags` 与 `ts_driver` 命令）及 `tests/test_dsh_006_cosmokit_string.py`。
+  - T-04：Win64 A2R `check-source 006` PASS（397 manifests / 9 vendor / 14 symbols）；`compare 006` PASS（4 cases / 4 traces，`first_diff: null`，`type_probe: 0`，`ts_driver: 0`，`bin_sha256=88b391640e123eb8`）；`unittest tests/test_dsh_006_cosmokit_string.py` 7/7 OK（含前瞻删除、尾斜杠全删、类型别名删除三项负对照）；V-05 回归 `compare 003`（5 cases/25 traces）、`compare 004`（1/1 vitest + 5 cases/8 traces）、`compare 005`（4 cases/6 traces）及 001/003/004/005 单测 31/31 OK；已更新 SD-01。
 
 ## 10. 待澄清事项
 

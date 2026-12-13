@@ -1,0 +1,482 @@
+// Pure Auto CosmoKit string utilities mirrored from deepseek-harness
+// `vendor/cosmokit/src/string.ts` @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Zero runtime dependencies.
+
+pub const STATE_DELIM int = 0
+pub const STATE_UPPER int = 1
+pub const STATE_LOWER int = 2
+
+pub const PROP_STR int = 0
+pub const PROP_NUM int = 1
+pub const PROP_SYM int = 2
+
+pub type PropertyKey {
+    pub kind int
+    pub str_val Str
+    pub num_val int
+    pub has_desc bool
+}
+
+pub fn prop_str(s Str) PropertyKey {
+    return PropertyKey {
+        kind: PROP_STR,
+        str_val: s,
+        num_val: 0,
+        has_desc: false
+    }
+}
+
+pub fn prop_num(n int) PropertyKey {
+    return PropertyKey {
+        kind: PROP_NUM,
+        str_val: "",
+        num_val: n,
+        has_desc: false
+    }
+}
+
+pub fn prop_sym(desc Str) PropertyKey {
+    return PropertyKey {
+        kind: PROP_SYM,
+        str_val: desc,
+        num_val: 0,
+        has_desc: true
+    }
+}
+
+pub fn prop_sym_empty() PropertyKey {
+    return PropertyKey {
+        kind: PROP_SYM,
+        str_val: "",
+        num_val: 0,
+        has_desc: false
+    }
+}
+
+fn hex_digit_lower(d int) Str {
+    if d == 0 { return "0" }
+    if d == 1 { return "1" }
+    if d == 2 { return "2" }
+    if d == 3 { return "3" }
+    if d == 4 { return "4" }
+    if d == 5 { return "5" }
+    if d == 6 { return "6" }
+    if d == 7 { return "7" }
+    if d == 8 { return "8" }
+    if d == 9 { return "9" }
+    if d == 10 { return "a" }
+    if d == 11 { return "b" }
+    if d == 12 { return "c" }
+    if d == 13 { return "d" }
+    if d == 14 { return "e" }
+    return "f"
+}
+
+fn hex4_lower(code int) Str {
+    var d3 = code % 16
+    var r1 = code / 16
+    var d2 = r1 % 16
+    var r2 = r1 / 16
+    var d1 = r2 % 16
+    var d0 = (r2 / 16) % 16
+    return hex_digit_lower(d0) + hex_digit_lower(d1) + hex_digit_lower(d2) + hex_digit_lower(d3)
+}
+
+fn digit_char(d int) Str {
+    if d == 0 { return "0" }
+    if d == 1 { return "1" }
+    if d == 2 { return "2" }
+    if d == 3 { return "3" }
+    if d == 4 { return "4" }
+    if d == 5 { return "5" }
+    if d == 6 { return "6" }
+    if d == 7 { return "7" }
+    if d == 8 { return "8" }
+    return "9"
+}
+
+fn int_to_text(n int) Str {
+    if n == 0 {
+        return "0"
+    }
+    var neg = false
+    var v = n
+    if v < 0 {
+        neg = true
+        v = 0 - v
+    }
+    var out = ""
+    while v > 0 {
+        var d = v % 10
+        out = digit_char(d) + out
+        v = v / 10
+    }
+    if neg {
+        out = "-" + out
+    }
+    return out
+}
+
+pub fn str_to_utf16(source Str) List<int> {
+    var units = List<int>.new()
+    var n = source.len()
+    var i = 0
+    while i < n {
+        var cp = source.char_at(i).to_codepoint()
+        if cp >= 65536 {
+            var adj = cp - 65536
+            units.push(55296 + (adj / 1024))
+            units.push(56320 + (adj % 1024))
+        } else {
+            units.push(cp)
+        }
+        i = i + 1
+    }
+    return units
+}
+
+fn is_high_surrogate(u int) bool {
+    return u >= 55296 && u <= 56319
+}
+
+fn is_low_surrogate(u int) bool {
+    return u >= 56320 && u <= 57343
+}
+
+fn is_surrogate(u int) bool {
+    return u >= 55296 && u <= 57343
+}
+
+pub fn utf16_to_str(units List<int>) Str {
+    var out = ""
+    var n = units.len()
+    var i = 0
+    while i < n {
+        var u = units.get(i)
+        if is_high_surrogate(u) && i + 1 < n {
+            var lo = units.get(i + 1)
+            if is_low_surrogate(lo) {
+                var cp = 65536 + (u - 55296) * 1024 + (lo - 56320)
+                out = out + char.from_codepoint(cp).to(Str)
+                i = i + 2
+                continue
+            }
+        }
+        if is_surrogate(u) {
+            // Unpaired UTF-16 surrogate cannot be encoded verbatim as a UTF-8 scalar;
+            // callers verifying lone-surrogate unit boundaries inspect `List<int>` directly.
+            out = out + char.from_codepoint(65533).to(Str)
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fn json_quote_utf16(units List<int>) Str {
+    var out = "\""
+    var n = units.len()
+    var i = 0
+    while i < n {
+        var u = units.get(i)
+        if u == 34 {
+            out = out + "\\\""
+            i = i + 1
+        } else if u == 92 {
+            out = out + "\\\\"
+            i = i + 1
+        } else if u == 8 {
+            out = out + "\\b"
+            i = i + 1
+        } else if u == 12 {
+            out = out + "\\f"
+            i = i + 1
+        } else if u == 10 {
+            out = out + "\\n"
+            i = i + 1
+        } else if u == 13 {
+            out = out + "\\r"
+            i = i + 1
+        } else if u == 9 {
+            out = out + "\\t"
+            i = i + 1
+        } else if u < 32 {
+            out = out + "\\u" + hex4_lower(u)
+            i = i + 1
+        } else if is_high_surrogate(u) && i + 1 < n {
+            var lo = units.get(i + 1)
+            if is_low_surrogate(lo) {
+                var cp = 65536 + (u - 55296) * 1024 + (lo - 56320)
+                out = out + char.from_codepoint(cp).to(Str)
+                i = i + 2
+            } else {
+                out = out + "\\u" + hex4_lower(u)
+                i = i + 1
+            }
+        } else if is_surrogate(u) {
+            out = out + "\\u" + hex4_lower(u)
+            i = i + 1
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+            i = i + 1
+        }
+    }
+    return out + "\""
+}
+
+pub fn json_quote_str(source Str) Str {
+    var units = str_to_utf16(source)
+    return json_quote_utf16(units)
+}
+
+pub fn capitalize_utf16(units List<int>) List<int> {
+    var out = List<int>.new()
+    var n = units.len()
+    if n == 0 {
+        return out
+    }
+    var u0 = units.get(0)
+    if is_surrogate(u0) {
+        out.push(u0)
+    } else {
+        var first_upper = char.from_codepoint(u0).to(Str).to_upper()
+        var head_units = str_to_utf16(first_upper)
+        var j = 0
+        var hn = head_units.len()
+        while j < hn {
+            out.push(head_units.get(j))
+            j = j + 1
+        }
+    }
+    var i = 1
+    while i < n {
+        out.push(units.get(i))
+        i = i + 1
+    }
+    return out
+}
+
+pub fn uncapitalize_utf16(units List<int>) List<int> {
+    var out = List<int>.new()
+    var n = units.len()
+    if n == 0 {
+        return out
+    }
+    var u0 = units.get(0)
+    if is_surrogate(u0) {
+        out.push(u0)
+    } else {
+        var first_lower = char.from_codepoint(u0).to(Str).to_lower()
+        var head_units = str_to_utf16(first_lower)
+        var j = 0
+        var hn = head_units.len()
+        while j < hn {
+            out.push(head_units.get(j))
+            j = j + 1
+        }
+    }
+    var i = 1
+    while i < n {
+        out.push(units.get(i))
+        i = i + 1
+    }
+    return out
+}
+
+/// Uppercase the first UTF-16 code unit of a string.
+pub fn capitalize(source Str) Str {
+    var units = str_to_utf16(source)
+    return utf16_to_str(capitalize_utf16(units))
+}
+
+/// Lowercase the first UTF-16 code unit of a string.
+pub fn uncapitalize(source Str) Str {
+    var units = str_to_utf16(source)
+    return utf16_to_str(uncapitalize_utf16(units))
+}
+
+/// Convert dash or underscore delimited text to camelCase (`/[_-][a-z]/g`).
+pub fn camel_case(source Str) Str {
+    var units = str_to_utf16(source)
+    var out = List<int>.new()
+    var n = units.len()
+    var i = 0
+    while i < n {
+        var code = units.get(i)
+        if (code == 95 || code == 45) && i + 1 < n {
+            var next = units.get(i + 1)
+            if next >= 97 && next <= 122 {
+                out.push(next - 32)
+                i = i + 2
+                continue
+            }
+        }
+        out.push(code)
+        i = i + 1
+    }
+    return utf16_to_str(out)
+}
+
+fn contains_int(xs List<int>, target int) bool {
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        if xs.get(i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+pub fn tokenize_utf16(units List<int>, delimiters List<int>, delimiter int) List<int> {
+    var output = List<int>.new()
+    var state = STATE_DELIM
+    var n = units.len()
+    var i = 0
+    while i < n {
+        var code = units.get(i)
+        if code >= 65 && code <= 90 {
+            if state == STATE_UPPER {
+                var next = -1
+                if i + 1 < n {
+                    next = units.get(i + 1)
+                }
+                if next >= 97 && next <= 122 {
+                    output.push(delimiter)
+                }
+                output.push(code + 32)
+            } else {
+                if state != STATE_DELIM {
+                    output.push(delimiter)
+                }
+                output.push(code + 32)
+            }
+            state = STATE_UPPER
+        } else if code >= 97 && code <= 122 {
+            output.push(code)
+            state = STATE_LOWER
+        } else if contains_int(delimiters, code) {
+            if state != STATE_DELIM {
+                output.push(delimiter)
+            }
+            state = STATE_DELIM
+        } else {
+            output.push(code)
+        }
+        i = i + 1
+    }
+    return output
+}
+
+fn tokenize(source Str, delimiters List<int>, delimiter int) Str {
+    var units = str_to_utf16(source)
+    return utf16_to_str(tokenize_utf16(units, delimiters, delimiter))
+}
+
+/// Convert text to dash-delimited parameter case.
+pub fn param_case(source Str) Str {
+    var delims = List<int>.new()
+    delims.push(45)
+    delims.push(95)
+    return tokenize(source, delims, 45)
+}
+
+/// Convert text to underscore-delimited snake case.
+pub fn snake_case(source Str) Str {
+    var delims = List<int>.new()
+    delims.push(45)
+    delims.push(95)
+    return tokenize(source, delims, 95)
+}
+
+/// Runtime alias for `camel_case` (matching `camelize = camelCase`).
+pub fn camelize(source Str) Str {
+    return camel_case(source)
+}
+
+/// Runtime alias for `param_case` (matching `hyphenate = paramCase`).
+pub fn hyphenate(source Str) Str {
+    return param_case(source)
+}
+
+fn is_ascii_alpha_or_sign(code int) bool {
+    if code >= 97 && code <= 122 { return true }
+    if code >= 65 && code <= 90 { return true }
+    if code == 95 || code == 36 { return true }
+    return false
+}
+
+fn is_ascii_ident_continue(code int) bool {
+    if is_ascii_alpha_or_sign(code) { return true }
+    if code >= 48 && code <= 57 { return true }
+    return false
+}
+
+fn is_js_ident(source Str) bool {
+    var units = str_to_utf16(source)
+    var n = units.len()
+    if n == 0 {
+        return false
+    }
+    if !is_ascii_alpha_or_sign(units.get(0)) {
+        return false
+    }
+    var i = 1
+    while i < n {
+        if !is_ascii_ident_continue(units.get(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Format a string key as a JavaScript member access suffix.
+pub fn format_property_str(key Str) Str {
+    if is_js_ident(key) {
+        return "." + key
+    }
+    return "[" + json_quote_str(key) + "]"
+}
+
+/// Format a property key (`string | number | symbol`) as a JS member access suffix.
+pub fn format_property(key PropertyKey) Str {
+    if key.kind == PROP_STR {
+        return format_property_str(key.str_val)
+    }
+    if key.kind == PROP_NUM {
+        return "[" + int_to_text(key.num_val) + "]"
+    }
+    if key.has_desc {
+        return "[Symbol(" + key.str_val + ")]"
+    }
+    return "[Symbol()]"
+}
+
+/// Remove one trailing slash from a path string.
+pub fn trim_slash(source Str) Str {
+    var units = str_to_utf16(source)
+    var n = units.len()
+    if n > 0 && units.get(n - 1) == 47 {
+        var trimmed = List<int>.new()
+        var i = 0
+        while i < n - 1 {
+            trimmed.push(units.get(i))
+            i = i + 1
+        }
+        return utf16_to_str(trimmed)
+    }
+    return source
+}
+
+/// Ensure a path starts with `/` and has no single trailing slash.
+pub fn sanitize(source Str) Str {
+    var units = str_to_utf16(source)
+    var prefixed = source
+    if units.len() == 0 || units.get(0) != 47 {
+        prefixed = "/" + source
+    }
+    return trim_slash(prefixed)
+}
