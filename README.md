@@ -2,7 +2,11 @@
 
 [English](README.md) | [简体中文](README.zh.md)
 
-Follow work on the native general-purpose harness in the [architecture design](docs/designs/014-native-harness.md) and [delivery roadmap](docs/roadmaps/native-harness.md).
+The next generation of Auto Musk ports DeepSeek Harness to Auto module by module. Upstream source, configuration and tests define compatibility. Comparable workloads will measure how Auto and its standard library affect runtime and deployment costs. [Design](docs/designs/014-native-harness.md) · [Roadmap](docs/roadmaps/native-harness.md) · [PLAN-001](docs/plans/001-dsh-deque.md)
+
+The existing `harness/` is the [M0 validation prototype](harness/README.md). The documentation below covers the legacy workflow product.
+
+## Legacy product
 
 Auto Musk is an Auto-language coding agent built around a **Plan + Spec development workflow**. A Plan carries one change from analysis through implementation and verification; Specs preserve the project's accumulated knowledge for future work.
 

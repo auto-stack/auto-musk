@@ -2,7 +2,11 @@
 
 [English](README.md) | [简体中文](README.zh.md)
 
-新版原生通用 Harness 的研发入口见[架构设计](docs/designs/014-native-harness.md)和[交付路线](docs/roadmaps/native-harness.md)。
+新版 Auto Musk 以 Auto 逐模块移植 DeepSeek Harness，沿用上游的配置、行为和测试。目标是在相同功能下验证 Auto 语言与标准库，并降低运行和部署成本。[设计原则](docs/designs/014-native-harness.md) · [移植路线](docs/roadmaps/native-harness.md) · [PLAN-001](docs/plans/001-dsh-deque.md)
+
+现有 `harness/` 为 [M0 验证原型](harness/README.md)。以下说明适用于旧版工作流产品。
+
+## 旧版产品
 
 Auto Musk 是一个使用 Auto 语言构建、以 **“计划 + 规范”双流程**驱动开发的 Coding Agent。Plan 承载一次变更的分析、实施和验证；Spec 沉淀项目知识，为后续开发提供依据。
 

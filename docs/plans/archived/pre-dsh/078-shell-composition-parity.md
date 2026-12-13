@@ -22,7 +22,7 @@ depends_on: ["PLAN-074", "PLAN-075", "PLAN-076", "PLAN-077"]
 
 ## 0. 变更摘要
 
-本计划为 [总设计012](../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S5。
+本计划为 [总设计012](../../../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S5。
 交付重点：三尺寸与两DPI，键盘顺序和主题切换；完整078报告与App场景映射。平台no-op中生产可达功能要实现或明确阻塞，不按样式降级放过。
 本文件是 revision 1 草案，不表示已经执行或通过产品验收。
 

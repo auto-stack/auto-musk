@@ -1,6 +1,7 @@
 ---
 plan_id: PLAN-115
-status: drafting
+status: archived
+completion_kind: cancelled
 feature_name: Agent 循环、重试与并发结算
 author: [Codex]
 created_at: 2026-12-13
@@ -18,6 +19,8 @@ touched_goals:
 ---
 
 # PLAN-115 · Agent 循环、重试与并发结算
+
+> **已取消 · 2026-12-13**　原型路线终止，未进入实施。下文是撤销前的草案，仅供追溯。新路线见[源码移植路线](../../../roadmaps/native-harness.md)。
 
 ## 0. 变更摘要
 
@@ -39,7 +42,7 @@ Windows x64，Auto → Rust 原生构建，Python 进程级验收。Auto 持有�
 
 ## 4. 需求分析与背景调查
 
-[设计 014 §2–6.1](../designs/014-native-harness.md) · [M2-A 路线](../roadmaps/native-harness.md#m2) · [run-loop](../specs/modules/harness-run-loop.md) · [session-store](../specs/modules/harness-session-store.md) · [ape-tools](../specs/modules/harness-ape-tools.md)
+[设计 014 §2–6.1](../../../designs/014-native-harness.md) · [M2-A 路线](../../../roadmaps/native-harness.md#m2) · [run-loop](../../../specs/modules/harness-run-loop.md) · [session-store](../../../specs/modules/harness-session-store.md) · [ape-tools](../../../specs/modules/harness-ape-tools.md)
 
 调研基线为 auto-musk `52a442d`。harness/src/agent/turn.at 的 run_turn 每步一次请求、串行分派。session/memory.at 的 recover 依 turn/step/call_id 配对。111 接受重复 id，真实执行可能发生两次。110 只把无结果的已提交调用恢复为未知。新增策略须避免混淆同名调用。
 
@@ -115,7 +118,7 @@ python tests/test_115_agent_scheduling.py
 
 ## 9. 复审记录
 
-- 2026-12-13，stage: new，PLAN-115 r1，outcome: pass，next: 核对 PLAN-114 的终审、主线落地与复验收据后进入 work T-01。本次只制定计划，实施、独立复审和交付测试待执行。
+- 2026-12-13，原 r1 草案依用户决定撤销。实施、复审与合入均未发生，后续无任务。
 
 ## 10. 待澄清事项
 

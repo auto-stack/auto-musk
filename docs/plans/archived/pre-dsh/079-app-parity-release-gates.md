@@ -22,7 +22,7 @@ depends_on: ["PLAN-074", "PLAN-075", "PLAN-076", "PLAN-077", "PLAN-078"]
 
 ## 0. 变更摘要
 
-本计划为 [总设计012](../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S6。
+本计划为 [总设计012](../../../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S6。
 交付重点：重跑所需既有门+全场景，输出079收据及剩余像素差清单；更新overview/goal为生成Vue对VM，两阶段目标分开，近期大体一致不能声称最终像素完成。
 本文件是 revision 1 草案，不表示已经执行或通过产品验收。
 

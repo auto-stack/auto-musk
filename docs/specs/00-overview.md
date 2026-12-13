@@ -2,7 +2,7 @@
 
 > 本 spec 基于 2026-08-14 全量代码扫描（后端 Rust + 双前端 + codegen），从代码提炼而非从文档推导。
 
-新版通用 Harness 的目标、上游基线和交付状态见[设计 014](../designs/014-native-harness.md)与[交付路线](../roadmaps/native-harness.md)。本页记录现有产品的基线。
+新版按固定 DSH 源码进行 Auto 原生移植，见[设计 014](../designs/014-native-harness.md)与[移植路线](../roadmaps/native-harness.md)。本页记录旧产品。四份 harness-* 模块规范仅适用于 [M0 验证原型](../../harness/README.md)。
 
 ## 定位
 

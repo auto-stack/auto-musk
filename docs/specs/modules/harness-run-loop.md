@@ -1,6 +1,8 @@
 # harness run loop — 原生 Agent 循环与流式模型接口
 
-> PLAN-109 定型（设计 [014 §3–4](../../designs/014-native-harness.md)）。本文是 `musk-next run`
+> **M0 验证原型** · 本文记录旧代交付行为。新版契约按[源码移植设计](../../designs/014-native-harness.md)逐模块建立。
+
+> PLAN-109 定型。本文是 `musk-next run`
 > 的现行契约：命令与退出码、CLI 事件信封、流式模型协议子集、步骤与工具结算、请求投影、
 > 取消和失败终态，以及宿主 I/O 服务这一平台接缝。启动、profile 方言与生命周期见
 > [harness host](harness-host.md)；磁盘会话日志、写租约与恢复见

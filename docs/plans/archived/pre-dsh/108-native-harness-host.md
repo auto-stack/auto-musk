@@ -41,7 +41,7 @@ r2 将已验证的多模块构建路径作为首选，补齐命令、配置样�
 
 ## 4. 需求分析与背景调查
 
-[设计 §1–3](../../designs/014-native-harness.md) · [M1 路线](../../roadmaps/native-harness.md#m1--windows-原生-headless-闭环) · [DSH 组装源码](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/boot/app-boot/src/profile.ts)
+[设计 §1–3](../../../designs/014-native-harness.md) · [M1 路线](../../../roadmaps/native-harness.md#m1--windows-原生-headless-闭环) · [DSH 组装源码](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/boot/app-boot/src/profile.ts)
 
 设计基线时 `backend/Cargo.toml` 只有旧 Musk 成员，`front/ace/pac.at` 面向既有 UI。旧 Rust `serve` 使用当前服务和工作区约定。r1 复核在当前机器以 `auto rust main.at` 生成两个 Auto 模块，记录 A2R 派发 1 次、旧路径 0 次，经 `rustc` 链接后从与源码无关的目录运行，退出 0 并输出 `value:42`。该证据覆盖多模块标量程序，上游用例位于 auto-man 的 `crates/auto/tests/plan982_rust_multifile_cli.rs`。CLI 参数、结构数据、错误传递和宿主桥接由 T-01 继续验证。实施只写 auto-musk，验收平台为 Windows。
 
@@ -148,16 +148,16 @@ V-01 的双模块 `42` 对照在 r1 复核中实测通过，其他 r2 用例待�
 - 语言约束记录（供 109+ 复用）：条件循环写 `while cond`（Auto 语言面 `for` 仅 `for x in list`）；`reply`/`tag`/`spec` 为保留字；`List.push/set` 需 `.move` 或全新值，`List.clone()` 不可用（记录 `.clone()` 可）；列表元素视图不能绑定到局部再取字段，须 `.clone()` 或内联投影；调用实参和形参表须单行带逗号。
 - 待复审门：T-05（owner_stage=review）独立复审 AC-01–04、重放构建来源正反例与旧根隔离；merge 门：rebase 后 wt-guard、ff-only、路线 M1 状态行与归档链接、报告、worktree 与 scratch 清理。Design §3 的实际构建入口说明已随实现提交（文档变更，待复审冻结）。
 
-- stage: review，PLAN-108 r2，outcome: needs_fix，next: work 修复轮（T-05 复审 `0a3a2ad`）。reviewed_commit `a1e63a9`（树干净，实现零改动）。AC-01/03/04 复审实测成立；AC-02 五码/覆盖/脱敏成立，但发现 S2 缺陷 F-1（前导零裸整数 `port: 007` 致 stdout 非有效 JSON，违反冻结规范承诺）及 S3 规范精度项 F-2（输出序≠激活序的表述）、F-3（stderr 诊断未脱敏）、F-4（未知转义/重复键/原始控制字符静默接受）、F-5（短秘密子串脱敏破坏标识符）与 S4 备注 F-6。额外诊断码与退出码 3/70 被判定为可接受的本地补全。证据与逐例计时见 [docs/reviews/108-native-harness-host.md](../../reviews/108-native-harness-host.md)。status=executing，current_step=4/5。
+- stage: review，PLAN-108 r2，outcome: needs_fix，next: work 修复轮（T-05 复审 `0a3a2ad`）。reviewed_commit `a1e63a9`（树干净，实现零改动）。AC-01/03/04 复审实测成立；AC-02 五码/覆盖/脱敏成立，但发现 S2 缺陷 F-1（前导零裸整数 `port: 007` 致 stdout 非有效 JSON，违反冻结规范承诺）及 S3 规范精度项 F-2（输出序≠激活序的表述）、F-3（stderr 诊断未脱敏）、F-4（未知转义/重复键/原始控制字符静默接受）、F-5（短秘密子串脱敏破坏标识符）与 S4 备注 F-6。额外诊断码与退出码 3/70 被判定为可接受的本地补全。证据与逐例计时见 [docs/reviews/108-native-harness-host.md](../../../reviews/108-native-harness-host.md)。status=executing，current_step=4/5。
 - stage: work，PLAN-108 r2 修复轮 1/3，outcome: execution_done，next: review 复验。修复提交 `2b24dff`（在复审提交 `0a3a2ad` 之上）。闭合：F-1/F-4 在 `profile/parse.at` 拒绝（前导零与 `-0` 数字记号、非 `\"`/`\`/`
 `/`	`/`
 ` 转义、字符串内原始控制字符、同对象重复键含顶层）；F-3/F-5 改为整值相等脱敏，覆盖设置值与 stderr 诊断的 `id`/`field`/`missing`/`cycle`；F-2 修正规范表述（输出序=组合位置序，激活序=依赖序）；F-6 删除无用的 `restricted`、证据计时恒写、子命令之后的全局选项按 `bad_args` 拒绝。新增 4 个用例（畸形文档 7 子例、短秘密不破坏标识符、诊断脱敏、选项顺序）。
 - 修复轮计时（机器空闲，无 rustc/cargo/auto/nextest 时重跑）：`prepare.py` 50.2s（构建阶段），`musk-next.exe` sha256 `e1a790fe22537fd98c20f288a24be22134cf666b58fbc6c5d6aad4556685c3c9`（随后只改了测试文件，产物未变）；套件 `Ran 17 tests` OK，三次总墙钟 1.158/1.218/1.151s，单例最大 0.35/0.407/0.307s。保留的慢跑记录：负载下的两次尝试 `v04_old_roots` 分别 39.135s 与 21.482s（逐个打开并哈希 2091 个文件，受磁盘/杀毒扫描影响），超过 10s 门限；该用例已改为不打开文件的目录项元数据摘要（路径、大小、修改时间）后达标，前两次不计为通过证据。
 
-- stage: review，PLAN-108 r2（修复轮 1 复审），outcome: needs_fix，next: work 修复 R2-F-A；reviewed_commit `2b24dff`（复审提交 `db6621f`）。F-1/F-3/F-5/F-6 与 F-2 规范订正经复验收口（prepare 50.3s，17/17 三轮 1.301/1.210/1.130s，最大单例 0.467s；v04 元数据快照判定充分，边界为对“同大小同修改时间的对抗性改写”不敏感）。遗留 S2：修复轮 1 的 `reset_keys` 在解析嵌套对象时清空外层键表，被嵌套对象隔开的重复键（顶层 `schema`、服务 `id`）静默接受；另 S3 裸 `-0`、S4 子命令后的 `--help`、S4 整数设置值不参与脱敏三项规范精度。证据见 [复审终审第 2 轮](../../reviews/108-native-harness-host.md)。
+- stage: review，PLAN-108 r2（修复轮 1 复审），outcome: needs_fix，next: work 修复 R2-F-A；reviewed_commit `2b24dff`（复审提交 `db6621f`）。F-1/F-3/F-5/F-6 与 F-2 规范订正经复验收口（prepare 50.3s，17/17 三轮 1.301/1.210/1.130s，最大单例 0.467s；v04 元数据快照判定充分，边界为对“同大小同修改时间的对抗性改写”不敏感）。遗留 S2：修复轮 1 的 `reset_keys` 在解析嵌套对象时清空外层键表，被嵌套对象隔开的重复键（顶层 `schema`、服务 `id`）静默接受；另 S3 裸 `-0`、S4 子命令后的 `--help`、S4 整数设置值不参与脱敏三项规范精度。证据见 [复审终审第 2 轮](../../../reviews/108-native-harness-host.md)。
 - stage: work，PLAN-108 r2 修复轮 2/3，outcome: execution_done，next: review 复验。修复提交 `880ddf1`。R2-F-A 改为每对象独立键作用域（`push_scope`/`pop_scope`，不再丢弃外层键），新增“嵌套对象之后的重复键”两个用例；R2-F-B 裸 `-0` 按 `bad_schema` 拒绝；R2-F-C/C 按实际行为订正规范（任何位置的 `--help` 打印用法并退出 0；脱敏针对字符串设置值）。空闲机器取证：`prepare.py` 65.0s，`musk-next.exe` sha256 `8975b2f9c278f3f03171ade9c5517d616bb9e87eb9b1be98a136e956ab16b2a1`（821248 字节）；套件 17/17 OK，总墙钟约 2.1s，单例最大 0.759s。
 
-- stage: review，PLAN-108 r2（修复轮 2 复审），outcome: needs_fix，next: work 修复 R3-F-A；reviewed_commit `880ddf1`（复审提交 `f94f320`，树干净）。R2-F-A 两例与 R2-F-B 收口；R2-F-C/D 以规范对齐收口（复审判定可接受、无需改码）；更深的嵌套与跨层重复经复验正确。新发现 S2 回归 R3-F-A：`pop_scope` 只弹标记不裁剪键表，外层重复检查命中残留的内层键，三类合法文档被误拒 `bad_schema`（顶层 `schema` 在含同名 settings 键的 `services` 之后；服务 `requires`/`id` 在含同名键的 `settings` 之后）。复验实测 prepare 72.2s，17/17 三轮 1.775/1.509/1.464s，最大单例 0.596s。详见 [复审终审第 3 轮](../../reviews/108-native-harness-host.md)。
+- stage: review，PLAN-108 r2（修复轮 2 复审），outcome: needs_fix，next: work 修复 R3-F-A；reviewed_commit `880ddf1`（复审提交 `f94f320`，树干净）。R2-F-A 两例与 R2-F-B 收口；R2-F-C/D 以规范对齐收口（复审判定可接受、无需改码）；更深的嵌套与跨层重复经复验正确。新发现 S2 回归 R3-F-A：`pop_scope` 只弹标记不裁剪键表，外层重复检查命中残留的内层键，三类合法文档被误拒 `bad_schema`（顶层 `schema` 在含同名 settings 键的 `services` 之后；服务 `requires`/`id` 在含同名键的 `settings` 之后）。复验实测 prepare 72.2s，17/17 三轮 1.775/1.509/1.464s，最大单例 0.596s。详见 [复审终审第 3 轮](../../../reviews/108-native-harness-host.md)。
 - 连续两次最终复审失败后的诊断（修复轮 3 前）：
 
 | 遗留不变量 | 先前检查为何漏掉 | 受影响路径 | 判据/设计调整 | 当前结果 |
@@ -167,11 +167,11 @@ V-01 的双模块 `42` 对照在 r1 复核中实测通过，其他 r2 用例待�
 - stage: work，PLAN-108 r2 修复轮 3/3，outcome: execution_done，next: review 复验。修复提交 `60d1deb`。
   证据现状：仅有负载机器上的开发构建（`prepare.py` 42.6s，`musk-next.exe` sha256 `e02dcfa76335fdb0a1b13e1e6f5b5375375596bb47df34afe142bafb37313953`，18/18 OK，1.826s）。**本提交尚无空闲机器取证**：其他 agent 的 rustc/cargo/nextest 持续占用，work 侧等待空闲 30 分钟后放弃，已停止后台等待以免与复审构建冲突；空闲计时报取以复审方第 4 轮的自跑为准。
 
-- stage: review，PLAN-108 r2（修复轮 3 复审），outcome: pass，next: merge；reviewed_commit `60d1deb`（复审提交 `4103b0a`，树干净，实现零改动）。按 §9 诊断双向复验：`pop_scope` 裁剪后，合法对照 10 例（含 R3-F-A 三例、三级同名链、新套件对照 4 文档）与拒绝对照 9 例（R2-F-A 两例、嵌套对象前后重复、跨服务/overlay 重复、`-0`）同时成立；成功/失败时序、五码、脱敏、陈旧负控（18/18 具名失败）、旧根隔离（聚合哈希不变）全部复验，无新发现、无回归。占用如实记录：他人 cargo/rustc 持续 3–12 进程，复审以负载窗口计时为准——prepare 90.565s（构建阶段），套件 18/18 ×3 = 1.476/3.960/3.514s，最大单例 0.531s（重载峰值 1.123s），均 ≤10s 门。冻结契约 = `docs/specs/modules/harness-host.md`（`880ddf1` 定稿）与设计 §3 构建入口段。详见 [终审记录](../../reviews/108-native-harness-host.md)（共 4 轮：3 次 needs_fix、1 次 pass；修复轮 3/3）。status=reviewed，current_step=5/5。
+- stage: review，PLAN-108 r2（修复轮 3 复审），outcome: pass，next: merge；reviewed_commit `60d1deb`（复审提交 `4103b0a`，树干净，实现零改动）。按 §9 诊断双向复验：`pop_scope` 裁剪后，合法对照 10 例（含 R3-F-A 三例、三级同名链、新套件对照 4 文档）与拒绝对照 9 例（R2-F-A 两例、嵌套对象前后重复、跨服务/overlay 重复、`-0`）同时成立；成功/失败时序、五码、脱敏、陈旧负控（18/18 具名失败）、旧根隔离（聚合哈希不变）全部复验，无新发现、无回归。占用如实记录：他人 cargo/rustc 持续 3–12 进程，复审以负载窗口计时为准——prepare 90.565s（构建阶段），套件 18/18 ×3 = 1.476/3.960/3.514s，最大单例 0.531s（重载峰值 1.123s），均 ≤10s 门。冻结契约 = `docs/specs/modules/harness-host.md`（`880ddf1` 定稿）与设计 §3 构建入口段。详见 [终审记录](../../../reviews/108-native-harness-host.md)（共 4 轮：3 次 needs_fix、1 次 pass；修复轮 3/3）。status=reviewed，current_step=5/5。
 - 已知边界（复审记录，非阻断）：trap → 退出 70 仅静态核对；v04 旧根快照为元数据摘要，对“同大小同修改时间的对抗性改写”不敏感；rustc 链接产物不可逐字节复现（生成 Rust 源一致，provenance 逐次绑定）；本阶段发行内置即 A→B→C fixture 链，唯一提供者 `test.service`。
 - merge 门：M1 路线状态行与归档链接、交付报告、wt-guard/ff-only、worktree 与 scratch 清理。
 
-- stage: merge，PLAN-108 r2，checkpoint: landed + archived。实现与文档经 rebase（无变化，`60d1deb` 仍为 reviewed_commit）后 `wt-guard` clean，`git merge --ff-only plan-108-dev` 快进落地于 `60935d5`（含交付提交 `a1e63a9`、修复 `2b24dff`/`880ddf1`/`60d1deb`、复审 `0a3a2ad`/`db6621f`/`f94f320`/`4103b0a`、报告与路线状态 `60935d5`）。落地前在 worktree 重跑套件 18/18 OK（负载机器，8.162s）。规范 `docs/specs/modules/harness-host.md` 与设计 §3 构建入口段随实现落地，报告见 [交付报告](../../reports/108-native-harness-host.md)。
+- stage: merge，PLAN-108 r2，checkpoint: landed + archived。实现与文档经 rebase（无变化，`60d1deb` 仍为 reviewed_commit）后 `wt-guard` clean，`git merge --ff-only plan-108-dev` 快进落地于 `60935d5`（含交付提交 `a1e63a9`、修复 `2b24dff`/`880ddf1`/`60d1deb`、复审 `0a3a2ad`/`db6621f`/`f94f320`/`4103b0a`、报告与路线状态 `60935d5`）。落地前在 worktree 重跑套件 18/18 OK（负载机器，8.162s）。规范 `docs/specs/modules/harness-host.md` 与设计 §3 构建入口段随实现落地，报告见 [交付报告](../../../reports/108-native-harness-host.md)。
 
 - stage: merge，PLAN-108 r2，checkpoint: cleaned（delivered）。`plan-108-dev` 已确认为主干祖先后删除；worktree `D:/autostack/.wt/musk-108/auto-musk` 移除前 `wt-guard` clean，组目录已空并删除；暂存区 `D:/autostack/plan-artifacts/plan-108/`（探针、冒烟、证据、复审探针，31MB）移除前 `wt-guard` clean，已整目录删除并在保留登记表登记为 `deleted-at-merge`，无未解决问题持有。main 上仅保留原有无关未跟踪项（`.agents/`、`1`、`tests/__pycache__/`），未触碰。
 

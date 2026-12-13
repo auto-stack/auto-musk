@@ -1,6 +1,6 @@
 # PLAN-110 终审 · 磁盘会话日志、写租约与恢复
 
-- Plan：[110-native-harness-session-store](../plans/archived/110-native-harness-session-store.md)，`plan_revision: 3`，`status: execution_done`（§9 已载 work 回执、T-01 核实结论与三项在途偏差）
+- Plan：[110-native-harness-session-store](../plans/archived/pre-dsh/110-native-harness-session-store.md)，`plan_revision: 3`，`status: execution_done`（§9 已载 work 回执、T-01 核实结论与三项在途偏差）
 - review_scope：**final**（T-05，owner_stage=review）
 - 复审人：独立终审 agent（ZCode CLI 独立上下文，非实现会话；实现会话的内部检查不能替代本终审）。限制：只读实现与规范，不得修改实现/测试/规范/Plan；不触碰主检出；任何位置不得制造 junction/symlink（全程 PowerShell ReparsePoint 扫描为零）；不 push、不 merge、不 rebase；scratch 仅在 `D:/autostack/plan-artifacts/plan-110/review/`，可复现输入均已内联于本文。
 - worktree：`D:/autostack/.wt/musk-110/auto-musk`，分支 `plan-110-dev`，基线 `5fc3440`，**reviewed_commit `a9e3b7e615a63b4abeba5625a9504ca3cf6272b3`**（`a9e3b7e` "docs(specs): record the lease-before-content diagnostic precedence"）。`git log 5fc3440..HEAD` 恰 6 个提交（`e435364` 实现、`c29dfce` 套件、`14f9b8b` 规范、`527c8c5`/`111639a` 套件稳健性、`a9e3b7e` 规范注记）；全程树仅含未跟踪 `tests/__pycache__/`，实现零改动。

@@ -3,7 +3,7 @@
 An independent verification program for the **public** APE package and
 execution path of the `auto-lang` crates (`auto-ape` + `ace-av-core`), built
 and run entirely outside the musk-next harness chain. It implements the four
-stages of [PLAN-111 §5 T-01](../../../docs/plans/111-native-harness-ape-tools.md)
+stages of [PLAN-111 §5 T-01](../../../docs/plans/archived/pre-dsh/111-native-harness-ape-tools.md)
 and never touches crate-private APIs, the `auto-lang` checkout itself, or the
 108–110 shared runtime.
 

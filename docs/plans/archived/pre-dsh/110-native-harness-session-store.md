@@ -44,7 +44,7 @@ r2 固定日志物理边界、交接给下一请求的恢复语义和三个可�
 
 前置是 PLAN-109 交付的 SessionStore、工具调用与结果信封、脚本化模型和可捕获请求的 HTTP fixture。旧版 Musk 有自身的会话文件和 HTTP 读侧。新版使用独立根，保留旧接口。`DSH v4` 的 lease、头部读取与格式拒绝为语义参考，Musk 自有格式和文件名。只写 auto-musk 新包及验证。
 
-[设计 §4](../../designs/014-native-harness.md#4-轮次会话与恢复) · [M1 路线](../../roadmaps/native-harness.md#m1--windows-原生-headless-闭环) · [DSH JSONL 实现](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.5/packages/session/session-persistence-jsonl)
+[设计 §4](../../../designs/014-native-harness.md#4-轮次会话与恢复) · [M1 路线](../../../roadmaps/native-harness.md#m1--windows-原生-headless-闭环) · [DSH JSONL 实现](https://github.com/deepseek-ai/deepseek-harness/tree/dsh-v0.2.2-rc.5/packages/session/session-persistence-jsonl)
 
 ## 5. 详细设计
 
@@ -154,7 +154,7 @@ fixture 工具对会话、turn、step、call ID 在独立文件中累加外部�
 - 停点用例的一个罕见抖动：约 30 次运行里有 2 次，被停在停点的子进程在停住之前以退出码 1 结束（stderr 为空）。补充子进程 stdout 的诊断提交之后约 30 次未再出现，三次正式运行里也没有；机制未定位。
 - 租约先于内容检查：写者持锁期间，另一个工作区的续跑得到 `session_busy` 而不是 `session_workspace_mismatch`。已写进规范，V-03 的不匹配检查在强杀之后做。
 - 同步失败后不再有 `turn/end`：提交通道已经不可信，运行以退出 1 和一条 stderr 诊断结束。
-- stage: review，PLAN-110 r3（终审），outcome: pass，next: merge。reviewed_commit `a9e3b7e`（复审提交 `d5f6350`，仅文档）。独立终审 agent 在分离上下文执行：`test_110` 14/14 OK ×4（最慢 1.054 s）、`test_109` 21/21、`test_108` 18/18；23 项自设场景全部符合契约，包括表外四种强杀状态（`turn/start` 后、`step/start` 后、`request/prepared` 后、`assistant/message` 后 → `tool_not_dispatched`）、一条 assistant 消息声明两个调用而只提交了一个意图、第二 turn 中途的同步失败、24 个并发 `inspect`、大小写 CRC 与超 1 MiB 的行。见[终审记录](../../reviews/110-native-harness-session-store.md)。
+- stage: review，PLAN-110 r3（终审），outcome: pass，next: merge。reviewed_commit `a9e3b7e`（复审提交 `d5f6350`，仅文档）。独立终审 agent 在分离上下文执行：`test_110` 14/14 OK ×4（最慢 1.054 s）、`test_109` 21/21、`test_108` 18/18；23 项自设场景全部符合契约，包括表外四种强杀状态（`turn/start` 后、`step/start` 后、`request/prepared` 后、`assistant/message` 后 → `tool_not_dispatched`）、一条 assistant 消息声明两个调用而只提交了一个意图、第二 turn 中途的同步失败、24 个并发 `inspect`、大小写 CRC 与超 1 MiB 的行。见[终审记录](../../../reviews/110-native-harness-session-store.md)。
 - 已知边界（随 pass 记录，均非阻塞）：`inspect` 接受字符串形式的 `seq`/`format` 而续跑拒绝（本项目的写者不会产出）；创建时头部若写坏且无后续同步，会话永久不可读（代码走查，无注入路径）；1 MiB 上限只有复审的运行时检查，没有验收用例；停点子进程的罕见抖动在复审约 170 次运行里未再现，记为未复现而非已解决。
 - stage: merge，PLAN-110 r3，checkpoint: landed + canonical_verified。rebase 前后 `wt-guard` 均 clean；`git rebase main` 后 `git range-diff` 七个补丁逐条等价（`e435364→fd3e3f3`、`c29dfce→c9149c7`、`14f9b8b→44cb2af`、`527c8c5→d928a04`、`111639a→5b06367`、`a9e3b7e→41e8ec1`、`d5f6350→7b2e9ac`）；`git merge --ff-only plan-110-dev` 快进落地到 `7b2e9ac`。落地后的 `harness/` 与 `a9e3b7e` 逐字节相同，落地树上复跑 `test_110` 14/14 OK（5.772 s）、`test_109` 21/21 OK（17.085 s）、`test_108` 18/18 OK（1.482 s）。规范 `harness-session-store.md` 及交叉引用即冻结的文档增量。
 - stage: merge，PLAN-110 r3，checkpoint: cleaned（delivered）。`plan-110-dev` 已确认为主分支祖先后删除；worktree `D:/autostack/.wt/musk-110/auto-musk` 移除前 `wt-guard` clean，树内只剩测试运行留下的 Python 缓存；组目录已空并删除；暂存区 `D:/autostack/plan-artifacts/plan-110`（462 个文件，全部为本计划会话产生）在证据折叠进本文件、复审记录与交付报告后整目录删除，并登记到保留登记表。无持有项。

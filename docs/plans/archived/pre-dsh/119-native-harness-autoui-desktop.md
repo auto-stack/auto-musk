@@ -1,6 +1,7 @@
 ---
 plan_id: PLAN-119
-status: drafting
+status: archived
+completion_kind: cancelled
 feature_name: AutoUI 原生桌面与跨端续跑
 author: [Codex]
 created_at: 2026-12-13
@@ -17,6 +18,8 @@ touched_goals:
 ---
 
 # PLAN-119 · AutoUI 原生桌面与跨端续跑
+
+> **已取消 · 2026-12-13**　原型路线终止，未进入实施。下文是撤销前的草案，仅供追溯。新路线见[源码移植路线](../../../roadmaps/native-harness.md)。
 
 ## 0. 变更摘要
 
@@ -38,7 +41,7 @@ Windows x64，Auto → Rust 原生构建，Python 进程级验收。使用 AutoU
 
 ## 4. 需求分析与背景调查
 
-[设计 014 §2–6.1](../designs/014-native-harness.md) · [M2-B 路线](../roadmaps/native-harness.md#m2) · PLAN-117 待交付的 `docs/specs/modules/harness-interactive.md`
+[设计 014 §2–6.1](../../../designs/014-native-harness.md) · [M2-B 路线](../../../roadmaps/native-harness.md#m2) · PLAN-117 待交付的 `docs/specs/modules/harness-interactive.md`
 
 调研基线为 auto-musk `52a442d`。新 harness/src/main.at 是独立 CLI，旧 front/ace 属于既有产品。auto-ui@02722d41 有 examples/ui/ace-hello-minimal/src/front/app-a2r.at 和 ace-base-style-parity/tools/capture_window.py，证明有候选源和采集方法。与新运行库共同构建、事件接入和真窗输入均待验证。
 
@@ -112,7 +115,7 @@ python tests/test_119_autoui_desktop.py
 
 ## 9. 复审记录
 
-- 2026-12-13，stage: new，PLAN-119 r1，outcome: pass，next: 核对 PLAN-118 的终审、主线落地与复验收据后进入 work T-01。本次只制定计划，实施、独立复审和交付测试待执行。
+- 2026-12-13，原 r1 草案依用户决定撤销。实施、复审与合入均未发生，后续无任务。
 
 ## 10. 待澄清事项
 

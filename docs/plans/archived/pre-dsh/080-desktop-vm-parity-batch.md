@@ -57,9 +57,9 @@ design 010 迁移矩阵，不做逐按钮覆盖）、**settings 类弹窗 popove
 影响仓库：auto-musk（gallery/组件/样式）；auto-lang（T-03 button 预设、
 T-04 popover 原语，同组 worktree `auto-musk-dev` 分支）。
 依赖：PLAN-074 gallery 基建、075 默认样式对账、078 组合用例、079 发布门。
-参照设计：[design 010](../designs/010-web-only-css-migration-matrix.md)
+参照设计：[design 010](../../../designs/010-web-only-css-migration-matrix.md)
 （inject_styles → .at 单一真源迁移矩阵，§44 样式族进 gallery 要求）、
-[design 012](../designs/012-vue-vm-parity-gallery-roadmap.md)（S1-S6 蓝图）。
+[design 012](../../../designs/012-vue-vm-parity-gallery-roadmap.md)（S1-S6 蓝图）。
 
 ## 2. 架构方案
 

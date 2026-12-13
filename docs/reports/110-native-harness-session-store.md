@@ -1,6 +1,6 @@
 # PLAN-110 交付报告 · 原生会话日志、独占写租约与恢复
 
-> 2026-12-11。[Plan](../plans/archived/110-native-harness-session-store.md) · [复审记录](../reviews/110-native-harness-session-store.md) ·
+> 2026-12-11。[Plan](../plans/archived/pre-dsh/110-native-harness-session-store.md) · [复审记录](../reviews/110-native-harness-session-store.md) ·
 > 现行契约 [harness session store](../specs/modules/harness-session-store.md) · [harness run loop](../specs/modules/harness-run-loop.md) ·
 > [设计 014](../designs/014-native-harness.md) · [路线 M1](../roadmaps/native-harness.md)
 

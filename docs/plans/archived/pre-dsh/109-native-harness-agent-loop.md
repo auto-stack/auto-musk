@@ -43,7 +43,7 @@ r2 冻结 headless 命令、最小 HTTP/SSE 子集、CLI 事件信封和第二�
 
 前置是 PLAN-108 的 AC-01–04 和确切落地提交，确保能编译并正常选择 profile。现有 `auto-ai-agent::Client` 已适配 `auto_ai_client::AiClient`，且旧 Musk 的 ReAct 经该路径。这说明 `aaid` 是后续可验证的桥。首版实现与现有服务独立，允许修改 auto-musk 新包及配套测试。
 
-[设计 §3–4](../../designs/014-native-harness.md) · [M1 路线](../../roadmaps/native-harness.md#m1--windows-原生-headless-闭环) · [DSH loop](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/core/agent-loop/src/agent.ts)
+[设计 §3–4](../../../designs/014-native-harness.md) · [M1 路线](../../../roadmaps/native-harness.md#m1--windows-原生-headless-闭环) · [DSH loop](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/core/agent-loop/src/agent.ts)
 
 ## 5. 详细设计
 
@@ -133,7 +133,7 @@ V-04 的活动流在收到首个实时增量后用 fixture 专用控制入口触
 - stage: new，PLAN-109 r2，outcome: pass，next: work T-01 after PLAN-108。依据用户确认的开工审计修复范围、r1 锚定提交 `0914286` 和本次 §5–8。T-01 签收后将 T-02–04 交 Flash。
 - stage: work，PLAN-109 r3，outcome: execution_done，next: review T-05。实现提交 `24e85a5`，worktree `D:/autostack/.wt/musk-109/auto-musk`，分支 `plan-109-dev`，基线 `ef47c0e`。未修改任何依赖仓；Auto `auto 0.1.0+plan-890-verified-r7-t19-176-g5ad481d-dirty`（sha256 `ce22a346…`）、`rustc 1.98.0`；A2R 证明 `engine=a2r, a2r_dispatches=1, legacy_dispatches=0`，17 个模块。§5 的事件与协议语义未变。
 
-**T-01 核实结论（实现落点的等效本地修正，现行契约见 [harness run loop](../../specs/modules/harness-run-loop.md)）**
+**T-01 核实结论（实现落点的等效本地修正，现行契约见 [harness run loop](../../../specs/modules/harness-run-loop.md)）**
 
 - 108 构建链上 Auto 源可用的是 `std.file`、`std.env`、`std.time.sleep_ms`、`std.json.json_str` 与控制台；`std.net` 为 `module-missing`、`std.http` 为 `module-symbol` 缺失，没有线程、异步、文件锁与同步，用户源的 `#[rs]` 内联 Rust 不被 profile 接受（探针：`D:/autostack/plan-artifacts/plan-109/probe2`、`probe4`）。
 - 设计 §3 允许 Rust 承载 HTTP I/O，但没有 Auto→Rust 的调用通道。落点：手写 Rust 宿主 I/O 服务（`harness/host/io_service.rs`：loopback HTTP、共享取消令牌、控制台控制信号），Auto 驱动经运行目录内的请求/响应文件与之交换字节（`harness/src/host/bridge.at`）。循环、SSE 解析、事件信封、投影与已提交事实全部在 Auto 源。登记为上游工具链契约缺口。
@@ -170,7 +170,7 @@ V-04 的活动流在收到首个实时增量后用 fixture 专用控制入口触
 - 只有 loopback HTTP/1.1，没有 TLS、代理、重试和真实供应商验收。
 - 控制台控制信号入口没有运行时用例。
 - 待 review/merge 的门：T-05 独立复审（重放完整参数但无 DONE 的负控与真实取消，复查第二请求）；合入后归档并清理 worktree。
-- stage: review，PLAN-109 r3（终审），outcome: needs_fix，next: 修复轮 1。reviewed_commit `24e85a5`（复审提交 `9a904e8`，仅文档）。独立终审 agent 在分离上下文执行：AC-01–04 的证据全部亲手复验，T-05 的三项复放通过，20 个用例 4 轮全绿（最慢 4.719 s）；自设反例抓到 F-1（S2，chunked 块跨 socket 读丢字节）、F-2（S3，规范“finish 之后”含 `[DONE]` 之后）、F-3（S4，`--max-steps ""`）。见[终审记录](../../reviews/109-native-harness-agent-loop.md)。
+- stage: review，PLAN-109 r3（终审），outcome: needs_fix，next: 修复轮 1。reviewed_commit `24e85a5`（复审提交 `9a904e8`，仅文档）。独立终审 agent 在分离上下文执行：AC-01–04 的证据全部亲手复验，T-05 的三项复放通过，20 个用例 4 轮全绿（最慢 4.719 s）；自设反例抓到 F-1（S2，chunked 块跨 socket 读丢字节）、F-2（S3，规范“finish 之后”含 `[DONE]` 之后）、F-3（S4，`--max-steps ""`）。见[终审记录](../../../reviews/109-native-harness-agent-loop.md)。
 - stage: work（修复轮 1），PLAN-109 r3，outcome: execution_done，next: review。提交 `c1212cb`：解码器改为跨读保留状态；`[DONE]` 之后的帧按规范缩句忽略；空 `--max-steps` 值报 `bad_args`。修复中另发现并修掉一个原实现缺陷：等响应头时把 25 ms 读超时当成 I/O 错误，对端稍慢即 `stream_io_error`（有负载时 3–4 个用例稳定失败）。
 - stage: review（修复轮 1 复审），PLAN-109 r3，outcome: needs_fix，next: 修复轮 2。reviewed_commit `c1212cb`（复审提交 `ba03349`，仅文档）。CE-F、F-2、F-3 收口；R1-F-A（S2）——解码器不递减块内剩余字节，跨读的块吞并后续分帧与下一块，已提交的大块用例对该错误不敏感；R1-F-B——一次 `stream_truncated` 未复现的观察；R1-F-C——规范缺 `stream_io_error`。
 - stage: work（修复轮 2），PLAN-109 r3，outcome: execution_done，next: review。提交 `f95eadd`：按剩余字节数截取；用例改为大块之后 10 ms 再发独立结束帧的敏感形状（两种编码）；规范补 `stream_io_error` 与 trailer 说明；文件发布失败时重试，不再静默丢分片（R1-F-B 的候选机制，未证实）。

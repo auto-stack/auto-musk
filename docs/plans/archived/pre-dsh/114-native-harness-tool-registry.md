@@ -1,6 +1,7 @@
 ---
 plan_id: PLAN-114
-status: drafting
+status: archived
+completion_kind: cancelled
 feature_name: 通用工具注册与 APE 扩展
 author: [Codex]
 created_at: 2026-12-13
@@ -18,6 +19,8 @@ touched_goals:
 ---
 
 # PLAN-114 · 通用工具注册与 APE 扩展
+
+> **已取消 · 2026-12-13**　原型路线终止，未进入实施。下文是撤销前的草案，仅供追溯。新路线见[源码移植路线](../../../roadmaps/native-harness.md)。
 
 ## 0. 变更摘要
 
@@ -39,7 +42,7 @@ Windows x64，Auto → Rust 原生构建，Python 进程级验收。使用公开
 
 ## 4. 需求分析与背景调查
 
-[设计 014 §2–6.1](../designs/014-native-harness.md) · [M2-A 路线](../roadmaps/native-harness.md#m2) · [ape-tools](../specs/modules/harness-ape-tools.md) · [run-loop](../specs/modules/harness-run-loop.md)
+[设计 014 §2–6.1](../../../designs/014-native-harness.md) · [M2-A 路线](../../../roadmaps/native-harness.md#m2) · [ape-tools](../../../specs/modules/harness-ape-tools.md) · [run-loop](../../../specs/modules/harness-run-loop.md)
 
 调研基线为 auto-musk `52a442d`。harness/src/tools/probe.at 的 has_tool、definitions_json、args_ok 固定 probe(text)，agent/turn.at 直接调用。tools/ape.at 的 ApeSel 仅表示单个绑定。harness/ape-host/src/main.rs 同时含打包夹具和公开执行路径。auto-lang@7530eb1973 的可用性须用公开入口复验。
 
@@ -80,7 +83,7 @@ python harness/prepare.py
 python tests/test_114_tool_registry.py
 ```
 
-核对 `harness/build/provenance.json` 与本次 `harness/build/musk-next.exe` 的哈希。回归逐个执行 `python <文件>`，范围为 `tests/test_108_native_harness.py`、`tests/test_109_agent_loop.py`、`tests/test_110_session_store.py`、`tests/test_111_ape_tools.py`、`tests/test_112_service_registry.py`、`tests/test_113_model_providers.py`。另按 [公开探针说明](../../harness/probes/ape-public/README.md) 准备独立探针，运行 `python tests/test_111_ape_public.py`。
+核对 `harness/build/provenance.json` 与本次 `harness/build/musk-next.exe` 的哈希。回归逐个执行 `python <文件>`，范围为 `tests/test_108_native_harness.py`、`tests/test_109_agent_loop.py`、`tests/test_110_session_store.py`、`tests/test_111_ape_tools.py`、`tests/test_112_service_registry.py`、`tests/test_113_model_providers.py`。另按 [公开探针说明](../../../../harness/probes/ape-public/README.md) 准备独立探针，运行 `python tests/test_111_ape_public.py`。
 
 - V-01 实装 label(tag:string) 和 count(n:integer)，令 ABC 分别返回 L、N。模型逆注册序调用，断言两份 schema、两次实际 AV 执行、下一请求 id 和结果各自对应。保持宿主哈希固定，再加入第三包并执行。
 - V-02 同名、缺声明、非法 schema、缺 signature、未知名、错误类型、额外字段逐项测试。配置失败在请求前结束，调用失败禁止进入 AV。旧 probe/text 的错误仍按 109、111 结算。
@@ -110,7 +113,7 @@ python tests/test_114_tool_registry.py
 
 ## 9. 复审记录
 
-- 2026-12-13，stage: new，PLAN-114 r1，outcome: pass，next: 核对 PLAN-113 的终审、主线落地与复验收据后进入 work T-01。本次只制定计划，实施、独立复审和交付测试待执行。
+- 2026-12-13，原 r1 草案依用户决定撤销。实施、复审与合入均未发生，后续无任务。
 
 ## 10. 待澄清事项
 

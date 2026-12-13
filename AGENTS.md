@@ -55,6 +55,12 @@ git branch -d <name>              # 删掉对应的开发分支
 - 合回前 worktree 必须干净；有未提交改动时先向用户确认，不要静默丢弃。
 - 离开 worktree 前，确认主分支上是已知良好的状态再继续后续工作。
 
+### DSH 源码级移植与编号
+
+2026-12-13 起按[设计 014](docs/designs/014-native-harness.md)和[移植路线](docs/roadmaps/native-harness.md)执行。新一代从 PLAN-001 编号。只在 `docs/plans/` 与 `docs/plans/archived/` 两层的直接数字文件中分配和查找当前代计划。历史 `docs/plans/archived/pre-dsh/` 独立保留原号，用路径引用，禁止派工。旧 108–111 及 `harness/` 是 M0 原型，旧 112–119 已取消。
+
+固定上游源码、配置和测试是验收依据。优先验证和补齐 Auto 及标准库，复杂缺口按设计 §4 记录后再考虑窄 Rust/FFI 绑定。复审检查实际符号、分支与双端运行结果。
+
 ### 与 plan 流程的分工
 
 auto-plan 技能由 auto-ai 仓库的 `.agents/skills/` 维护。

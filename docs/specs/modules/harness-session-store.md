@@ -1,6 +1,8 @@
 # harness session store — 磁盘会话日志、写租约与恢复
 
-> PLAN-110 定型（设计 [014 §4](../../designs/014-native-harness.md#4-轮次会话与恢复)）。本文是
+> **M0 验证原型** · 本文记录旧代交付行为。新版契约按[源码移植设计](../../designs/014-native-harness.md)逐模块建立。
+
+> PLAN-110 定型。本文是
 > `musk-next` 会话磁盘事实的现行契约：v1 日志格式与帧校验、会话级租约、追加顺序与同步失败、
 > 尾部规则、中断恢复语义、`run`/`inspect`/`list` 三个命令与退出码，以及会话服务的平台接缝。
 > 内存实验存储与事件信封见 [harness run loop](harness-run-loop.md)；宿主生命周期见

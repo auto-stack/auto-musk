@@ -1,6 +1,6 @@
 # PLAN-111 交付报告 · APE 工具与首个原生闭环
 
-> 2026-12-12。[Plan](../plans/archived/111-native-harness-ape-tools.md) · [复审记录](../reviews/111-native-harness-ape-tools.md) ·
+> 2026-12-12。[Plan](../plans/archived/pre-dsh/111-native-harness-ape-tools.md) · [复审记录](../reviews/111-native-harness-ape-tools.md) ·
 > 现行契约 [harness APE tools](../specs/modules/harness-ape-tools.md) · [harness run loop](../specs/modules/harness-run-loop.md) ·
 > [harness session store](../specs/modules/harness-session-store.md) · [设计 014](../designs/014-native-harness.md) ·
 > [路线 M1](../roadmaps/native-harness.md)

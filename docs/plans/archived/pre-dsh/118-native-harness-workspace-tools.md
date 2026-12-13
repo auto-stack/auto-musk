@@ -1,6 +1,7 @@
 ---
 plan_id: PLAN-118
-status: drafting
+status: archived
+completion_kind: cancelled
 feature_name: 工作区工具与逐次审批
 author: [Codex]
 created_at: 2026-12-13
@@ -20,6 +21,8 @@ touched_goals:
 ---
 
 # PLAN-118 · 工作区工具与逐次审批
+
+> **已取消 · 2026-12-13**　原型路线终止，未进入实施。下文是撤销前的草案，仅供追溯。新路线见[源码移植路线](../../../roadmaps/native-harness.md)。
 
 ## 0. 变更摘要
 
@@ -41,7 +44,7 @@ Windows x64，Auto → Rust 原生构建，Python 进程级验收。使用宿主
 
 ## 4. 需求分析与背景调查
 
-[设计 014 §2–6.1](../designs/014-native-harness.md) · [M2-B 路线](../roadmaps/native-harness.md#m2) · PLAN-117 待交付的 `docs/specs/modules/harness-interactive.md` · [run-loop](../specs/modules/harness-run-loop.md) · [ape-tools](../specs/modules/harness-ape-tools.md)
+[设计 014 §2–6.1](../../../designs/014-native-harness.md) · [M2-B 路线](../../../roadmaps/native-harness.md#m2) · PLAN-117 待交付的 `docs/specs/modules/harness-interactive.md` · [run-loop](../../../specs/modules/harness-run-loop.md) · [ape-tools](../../../specs/modules/harness-ape-tools.md)
 
 调研基线为 auto-musk `52a442d`。M1 的 tools.ape 只接受无 host imports 的纯 ABC。backend/crates/musk/tests/tool_atoms.rs 有旧版目录约束用例。新宿主通过 114 注册接口接入，沿用 115 的执行序号和 117 的确认句柄。旧后端的审批存储不适用于新会话。
 
@@ -118,7 +121,7 @@ python tests/test_118_workspace_tools.py
 
 ## 9. 复审记录
 
-- 2026-12-13，stage: new，PLAN-118 r1，outcome: pass，next: 核对 PLAN-117 的终审、主线落地与复验收据后进入 work T-01。本次只制定计划，实施、独立复审和交付测试待执行。
+- 2026-12-13，原 r1 草案依用户决定撤销。实施、复审与合入均未发生，后续无任务。
 
 ## 10. 待澄清事项
 

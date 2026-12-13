@@ -1,6 +1,8 @@
 # harness host — 原生 Harness 启动、profile 与服务生命周期
 
-> PLAN-108 定型（设计 [014 §1–3](../../designs/014-native-harness.md)）。本文是
+> **M0 验证原型** · 本文记录旧代交付行为。新版契约按[源码移植设计](../../designs/014-native-harness.md)逐模块建立。
+
+> PLAN-108 定型。本文是
 > `musk-next` 开发期命令的现行契约：源包位置、构建入口、profile 文档方言、分层
 > 覆盖、准入拒绝、启动/释放时序和与旧版 Musk 的隔离。模型、会话与 APE 工具由
 > PLAN-109…111 另立规范。实现锚点：`harness/src/main.at`、`harness/src/profile/*`、

@@ -1,6 +1,7 @@
 ---
 plan_id: PLAN-116
-status: drafting
+status: archived
+completion_kind: cancelled
 feature_name: 原生宿主 I/O 优化与 DSH 同负载基准
 author: [Codex]
 created_at: 2026-12-13
@@ -17,6 +18,8 @@ touched_goals:
 ---
 
 # PLAN-116 · 原生宿主 I/O 优化与 DSH 同负载基准
+
+> **已取消 · 2026-12-13**　原型路线终止，未进入实施。下文是撤销前的草案，仅供追溯。新路线见[源码移植路线](../../../roadmaps/native-harness.md)。
 
 ## 0. 变更摘要
 
@@ -38,7 +41,7 @@ Windows x64，Auto → Rust 原生构建，Python 进程级验收。使用 Windo
 
 ## 4. 需求分析与背景调查
 
-[设计 014 §2–6.1](../designs/014-native-harness.md) · [M2-A 路线](../roadmaps/native-harness.md#m2) · [host](../specs/modules/harness-host.md) · [run-loop](../specs/modules/harness-run-loop.md)
+[设计 014 §2–6.1](../../../designs/014-native-harness.md) · [M2-A 路线](../../../roadmaps/native-harness.md#m2) · [host](../../../specs/modules/harness-host.md) · [run-loop](../../../specs/modules/harness-run-loop.md)
 
 调研基线为 auto-musk `52a442d`。harness/src/host/bridge.at 的 http_open、http_poll 和 harness/host/io_service.rs 的 serve_stream、watcher_loop 通过文件交换字节。session/disk.at 逐次同步，APE 按需启动。tests/measure_111_closure.py 的 build_fixture、measure 测 150 轮无工具历史，约 14 MB 的旧结果不含侧车。
 
@@ -115,7 +118,7 @@ python tests/test_116_native_io_benchmark.py
 
 ## 9. 复审记录
 
-- 2026-12-13，stage: new，PLAN-116 r1，outcome: pass，next: 核对 PLAN-115 的终审、主线落地与复验收据后进入 work T-01。本次只制定计划，实施、独立复审和交付测试待执行。
+- 2026-12-13，原 r1 草案依用户决定撤销。实施、复审与合入均未发生，后续无任务。
 
 ## 10. 待澄清事项
 

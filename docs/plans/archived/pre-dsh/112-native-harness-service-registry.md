@@ -1,6 +1,7 @@
 ---
 plan_id: PLAN-112
-status: drafting
+status: archived
+completion_kind: cancelled
 feature_name: 服务注册与 Profile 组装
 author: [Codex]
 created_at: 2026-12-13
@@ -17,6 +18,8 @@ touched_goals:
 ---
 
 # PLAN-112 · 服务注册与 Profile 组装
+
+> **已取消 · 2026-12-13**　原型路线终止，未进入实施。下文是撤销前的草案，仅供追溯。新路线见[源码移植路线](../../../roadmaps/native-harness.md)。
 
 ## 0. 变更摘要
 
@@ -38,11 +41,11 @@ Windows x64，Auto → Rust 原生构建，Python 进程级验收。使用现有
 
 ## 4. 需求分析与背景调查
 
-[设计 014 §2–6.1](../designs/014-native-harness.md) · [M2-A 路线](../roadmaps/native-harness.md#m2) · [host](../specs/modules/harness-host.md) · [run-loop](../specs/modules/harness-run-loop.md)
+[设计 014 §2–6.1](../../../designs/014-native-harness.md) · [M2-A 路线](../../../roadmaps/native-harness.md#m2) · [host](../../../specs/modules/harness-host.md) · [run-loop](../../../specs/modules/harness-run-loop.md)
 
 调研基线为 auto-musk `52a442d`。harness/src/profile/effective.at 的 compose 与 validate.at 的 validate 已实现覆盖和拓扑检查。host/fixture.at 的 known_provider 是六个名称的白名单，host/run.at 的 find_by_providers、count_provider 又枚举一次。新增模型会同时改动两处。tests/test_108_native_harness.py 已限定日志与诊断。
 
-用户已确认按源码对照制定第二批计划。本文为 r1 草案，§5 的新增参数与阈值为拟定方案。实施范围限 auto-musk 的独立 harness、测试及相关规范。外部仓库作只读依赖，旧版发布切换归 M4。M1 的前置证据见 [111 交付报告](../reports/111-native-harness-ape-tools.md#实测)。
+用户已确认按源码对照制定第二批计划。本文为 r1 草案，§5 的新增参数与阈值为拟定方案。实施范围限 auto-musk 的独立 harness、测试及相关规范。外部仓库作只读依赖，旧版发布切换归 M4。M1 的前置证据见 [111 交付报告](../../../reports/111-native-harness-ape-tools.md#实测)。
 
 ### DSH 源码映射与行为兼容矩阵
 
@@ -111,7 +114,7 @@ python tests/test_112_service_registry.py
 
 ## 9. 复审记录
 
-- 2026-12-13，stage: new，PLAN-112 r1，outcome: pass，next: work T-01（M1 已交付）。本次只制定计划，实施、独立复审和交付测试待执行。
+- 2026-12-13，原 r1 草案依用户决定撤销。实施、复审与合入均未发生，后续无任务。
 
 ## 10. 待澄清事项
 

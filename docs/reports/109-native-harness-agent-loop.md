@@ -1,6 +1,6 @@
 # PLAN-109 交付报告 · 原生 Agent 循环与流式模型接口
 
-> 2026-12-11。[Plan](../plans/archived/109-native-harness-agent-loop.md) · [复审记录](../reviews/109-native-harness-agent-loop.md) ·
+> 2026-12-11。[Plan](../plans/archived/pre-dsh/109-native-harness-agent-loop.md) · [复审记录](../reviews/109-native-harness-agent-loop.md) ·
 > 现行契约 [harness run loop](../specs/modules/harness-run-loop.md) · [设计 014](../designs/014-native-harness.md) ·
 > [路线 M1](../roadmaps/native-harness.md)
 

@@ -2,7 +2,7 @@
 
 > **当前最高结论**：见文末[「终审（T-05）」](#终审t-05)节——**pass**（reviewed_commit `11efa89`，PLAN-111 r5）。本文上方各节是 T-01 切片的 phase 复审与增量复审记录，按其各自被审提交保持不变。
 
-- Plan：[111-native-harness-ape-tools](../plans/archived/111-native-harness-ape-tools.md)，`plan_revision: 3`，`status: blocked`（§5 T-01 为契约，§9 载 work 回执；T-02–T-06 保持等待）
+- Plan：[111-native-harness-ape-tools](../plans/archived/pre-dsh/111-native-harness-ape-tools.md)，`plan_revision: 3`，`status: blocked`（§5 T-01 为契约，§9 载 work 回执；T-02–T-06 保持等待）
 - review_scope：**phase**（绑定被审提交；本切片落库**不等于交付本 Plan**——M1 验收仍要求真实 APE 执行路径与第二次模型请求，AC-01–04 全部未勾）
 - 复审人：独立 phase 复审 agent（ZCode CLI 独立上下文，非实现会话；实现会话的内部检查不能替代本复审）。限制：只读实现与规范，唯一写入是本文档及其文档提交；不修改实现/测试/Plan；上游 `D:/autostack/auto-lang` 严格只读（他人未提交改动在场）；任何位置不制造 junction/symlink（全程 ReparsePoint 扫描为零）；不 push、不 merge、不 rebase；scratch 仅在 `D:/autostack/plan-artifacts/plan-111/review/`，可复现输入均内联于本文。
 - worktree：`D:/autostack/.wt/musk-111/auto-musk`，分支 `plan-111-dev`，基线 `854867b`，**reviewed_commit `9f2fad855f5294d0c82dfc9ba7873db3a60873e4`**（`519fd6e` 探针 + `9f2fad8` 日常套件，恰 2 个提交）。`git diff 854867b..HEAD` 恰 5 个文件、3197 行插入、0 行删除：`harness/probes/ape-public/{Cargo.toml 24, Cargo.lock 1581, README.md 77, src/main.rs 1205}` + `tests/test_111_ape_public.py`（310）。复审全程树净（连 `tests/__pycache__/` 都不存在）；`harness/prepare.py`、`harness/host/`、既有测试与基线逐字节相同（diff 为空）。
@@ -141,7 +141,7 @@
 
 ## 终审（T-05）
 
-- Plan：[111-native-harness-ape-tools](../plans/archived/111-native-harness-ape-tools.md)，`plan_revision: 5`，`status: execution_done`（§5 契约 = T-01 表格 + 「工具选择与分派边界」 + SD-01/02；§6 V-01–05；§7 AC-01–04；§9 载 work 回执与八项在途偏差）
+- Plan：[111-native-harness-ape-tools](../plans/archived/pre-dsh/111-native-harness-ape-tools.md)，`plan_revision: 5`，`status: execution_done`（§5 契约 = T-01 表格 + 「工具选择与分派边界」 + SD-01/02；§6 V-01–05；§7 AC-01–04；§9 载 work 回执与八项在途偏差）
 - review_scope：**final**（T-05，owner_stage=review）
 - 复审人：独立终审 agent（ZCode CLI 独立上下文，GLM 承载；非实现会话，与 T-01 phase 复审亦非同一会话；实现会话的内部检查不能替代本终审）。限制：只读实现与规范，不修改实现/测试/规范/Plan；唯一写入是本文（含文顶结论指针一行）及其文档提交；`D:/autostack/auto-musk` 主检出与 `D:/autostack/auto-lang` 严格只读（他人未提交改动在场）；两仓都不使用 `git stash`；任何位置不制造 junction/symlink（全程 ReparsePoint 扫描为零）；不 push、不 merge、不 rebase；scratch 仅在 `D:/autostack/plan-artifacts/plan-111/review/final/`（`ce_111.py` 12 组反例台与 `evil-pkg` Rust 辅助为其可执行形式，可复现输入均内联于本文）。
 - worktree：`D:/autostack/.wt/musk-111/auto-musk`，分支 `plan-111-dev`，基线 `708e1f2`，**reviewed_commit `11efa896c6fa7f664192e27428d8a0ee8912b5b4`**。`git log 708e1f2..HEAD` 恰 5 个提交（`cac8ca9` 探针套件要求通过分支、`15f05de` 侧车+接缝+prepare+profile+Auto 接线、`dc4dfba` 第二停点+随宿主退出、`3b62d5b` 验收套件+测量入口、`11efa89` 规范+交叉引用），`git diff 708e1f2..HEAD --stat` 恰 20 文件 +4613/−59；复审全程树仅含未跟踪 `tests/__pycache__/`（`harness/rust/`、`harness/build/` 为忽略的再生产物），实现零改动。

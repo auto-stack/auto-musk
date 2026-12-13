@@ -21,7 +21,7 @@ depends_on: []
 
 ## 0. 变更摘要
 
-本计划为 [总设计012](../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S1。
+本计划为 [总设计012](../../../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S1。
 交付重点：新增 gallery README、docs/reports/ui-parity/074-baseline.md，检查每个声明和内联分支均有归类。基线差异归属后续计划，不把现状标成一致。
 本文件是 revision 1 草案，不表示已经执行或通过产品验收。
 

@@ -1,6 +1,6 @@
 # PLAN-108 交付报告 · 原生 Harness 启动、profile 与服务生命周期
 
-> 2026-12-11。[Plan](../plans/archived/108-native-harness-host.md) · [复审记录](../reviews/108-native-harness-host.md) ·
+> 2026-12-11。[Plan](../plans/archived/pre-dsh/108-native-harness-host.md) · [复审记录](../reviews/108-native-harness-host.md) ·
 > 现行契约 [harness host](../specs/modules/harness-host.md) · [设计 014](../designs/014-native-harness.md) ·
 > [路线 M1](../roadmaps/native-harness.md)
 

@@ -21,7 +21,7 @@ depends_on: ["PLAN-074", "PLAN-075", "PLAN-076"]
 
 ## 0. 变更摘要
 
-本计划为 [总设计012](../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S4。
+本计划为 [总设计012](../../../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S4。
 交付重点：074 runner逐case与消息组合截图/事件断言达标，更新077报告；遗留不可达组件登记替代关系，删旧件须证明无消费者。
 本文件是 revision 1 草案，不表示已经执行或通过产品验收。
 

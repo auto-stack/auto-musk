@@ -1,6 +1,7 @@
 ---
 plan_id: PLAN-117
-status: drafting
+status: archived
+completion_kind: cancelled
 feature_name: 交互式 CLI 与共享 Run API
 author: [Codex]
 created_at: 2026-12-13
@@ -18,6 +19,8 @@ touched_goals:
 ---
 
 # PLAN-117 · 交互式 CLI 与共享 Run API
+
+> **已取消 · 2026-12-13**　原型路线终止，未进入实施。下文是撤销前的草案，仅供追溯。新路线见[源码移植路线](../../../roadmaps/native-harness.md)。
 
 ## 0. 变更摘要
 
@@ -39,7 +42,7 @@ Windows x64，Auto → Rust 原生构建，Python 进程级验收。使用 Windo
 
 ## 4. 需求分析与背景调查
 
-[设计 014 §2–6.1](../designs/014-native-harness.md) · [M2-B 路线](../roadmaps/native-harness.md#m2) · [host](../specs/modules/harness-host.md) · [run-loop](../specs/modules/harness-run-loop.md)
+[设计 014 §2–6.1](../../../designs/014-native-harness.md) · [M2-B 路线](../../../roadmaps/native-harness.md#m2) · [host](../../../specs/modules/harness-host.md) · [run-loop](../../../specs/modules/harness-run-loop.md)
 
 调研基线为 auto-musk `52a442d`。harness/src/main.at 的 main 只派发 start、inspect-config、run、inspect、list 等一次性命令。host/run.at 的 run_once 包住一个 turn，model/provider.at 直接 print 增量。session/memory.at 维护 seq，110 的 inspect 在活动写租约下返回 session_busy。
 
@@ -112,7 +115,7 @@ python tests/test_117_interactive_cli.py
 
 ## 9. 复审记录
 
-- 2026-12-13，stage: new，PLAN-117 r1，outcome: pass，next: 核对 PLAN-116 的终审、主线落地与复验收据后进入 work T-01。本次只制定计划，实施、独立复审和交付测试待执行。
+- 2026-12-13，原 r1 草案依用户决定撤销。实施、复审与合入均未发生，后续无任务。
 
 ## 10. 待澄清事项
 

@@ -21,7 +21,7 @@ depends_on: ["PLAN-074"]
 
 ## 0. 变更摘要
 
-本计划为 [总设计012](../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S2。
+本计划为 [总设计012](../../../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S2。
 交付重点：修订Design22已过期条目并保留决策证据；对代码与规约冲突先列裁定，更新测试映射。依赖合入后Musk消费重跑，锁版本/字体hash。
 本文件是 revision 1 草案，不表示已经执行或通过产品验收。
 

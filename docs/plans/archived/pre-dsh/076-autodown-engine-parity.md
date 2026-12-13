@@ -21,7 +21,7 @@ depends_on: ["PLAN-074", "PLAN-075"]
 
 ## 0. 变更摘要
 
-本计划为 [总设计012](../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S3。
+本计划为 [总设计012](../../../designs/012-vue-vm-parity-gallery-roadmap.md) 的 S3。
 交付重点：同文档view、逐chunk stream、edit输入保存后再view；覆盖未闭合fence/表格/callout/中文分片、切主题、取消/完成。上游完整引擎语料与Musk消费用例分别出证据。
 本文件是 revision 1 草案，不表示已经执行或通过产品验收。
 

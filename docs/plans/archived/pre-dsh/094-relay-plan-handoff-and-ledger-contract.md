@@ -17,7 +17,7 @@ touched_goals: []
 
 ## 0. 变更摘要
 
-修复 2026-09-28/29 UAT（[docs/reports/plan-flow-uat/spec.md](../reports/plan-flow-uat/spec.md)）暴露的四个缺陷，全部有实测证据：
+修复 2026-09-28/29 UAT（[docs/reports/plan-flow-uat/spec.md](../../../reports/plan-flow-uat/spec.md)）暴露的四个缺陷，全部有实测证据：
 
 - **K5 断链**：Relay plan 流程中 advisor 以澄清问卷结束且未落实计划文件时，execute 门的 approve 仍被放行，coder 无计划空转"完成"（UAT T3 实录）。修复 = execute 门前置不变式（无 `plan_file` 不得放行）+ 相位模板硬失败条款。
 - **K4 门语义**：`approval auto` 把"等待用户回答澄清问卷"的门同秒静默放行。修复 = 自动放行必须携带注入反馈的审计文本；问卷未答 + 无计划文件时按 K5 不变式拒绝前进。
