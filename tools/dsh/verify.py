@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """DSH -> Auto Musk source verification and differential comparison driver.
 
-Supports PLAN-001 (`001` DSH Deque) and is structured so subsequent R1 plans
-(`002`..`004`) register their specs in `PLAN_SPECS` without duplicating git,
-pnpm/vitest, Auto A2R build, binary provenance, or trace-diff logic.
+Supports PLAN-001 (`001` DSH Deque) and PLAN-002 (`002` DSH HarnessError), and
+is structured so subsequent R1 plans (`003`..`004`) register their specs in
+`PLAN_SPECS` without duplicating git, pnpm/vitest, Auto A2R build, binary
+provenance, or trace-diff logic.
 """
 
 from __future__ import annotations
@@ -43,8 +44,13 @@ class PlanSpec:
     test_rel: str
     upstream_filter: str
     upstream_spec_rel: str
+    tsconfig_pkg_name: str
+    tsconfig_expected_path: str
     expected_vitest_count: int
     expected_auto_cases: int
+    extra_auto_modules: tuple[tuple[str, str], ...] = ()
+    forbidden_tokens: tuple[str, ...] = ()
+    driver_kind: str = ""
 
 
 PLAN_SPECS: dict[str, PlanSpec] = {
@@ -57,8 +63,31 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         test_rel="packages/util/deque/tests/deque.spec.at",
         upstream_filter="@deepseek-ai/dsh-deque...",
         upstream_spec_rel="packages/util/deque/tests/deque.spec.ts",
+        tsconfig_pkg_name="@deepseek-ai/dsh-deque",
+        tsconfig_expected_path="./packages/util/deque/src",
         expected_vitest_count=7,
         expected_auto_cases=8,
+        forbidden_tokens=("VecDeque",),
+        driver_kind="deque",
+    ),
+    "002": PlanSpec(
+        plan_id="002",
+        lock_key="002",
+        map_rel="upstream/maps/packages/util/error/src/index.toml",
+        target_module="error",
+        target_rel="packages/util/error/src/index.at",
+        test_rel="packages/util/error/tests/error.spec.at",
+        upstream_filter="@deepseek-ai/dsh-error...",
+        upstream_spec_rel="packages/util/error/tests/error.spec.ts",
+        tsconfig_pkg_name="@deepseek-ai/dsh-error",
+        tsconfig_expected_path="./packages/util/error/src",
+        expected_vitest_count=2,
+        expected_auto_cases=5,
+        extra_auto_modules=(
+            ("reexport_consumer.at", "packages/util/error/tests/reexport_consumer.at"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="error",
     ),
 }
 
@@ -378,6 +407,243 @@ function stepOpt(caseName, stepNum, op, ret, d) {
 }
 
 console.log('ALL_SPEC_PASS|8')
+"""
+
+
+TS_ERROR_REEXPORT_MJS = r"""
+export { HarnessError } from './rc/packages/util/error/src/index.ts'
+"""
+
+
+TS_ERROR_DRIVER = r"""
+import assert from 'node:assert/strict'
+import { HarnessError } from './rc/packages/util/error/src/index.ts'
+import { HarnessError as ReHarnessError } from './reexport-consumer.mjs'
+
+class SampleError extends HarnessError {}
+class QuotaError extends HarnessError {}
+
+function makeTagger() {
+  const seen = []
+  return {
+    tagOf(obj) {
+      for (let i = 0; i < seen.length; i += 1) {
+        if (seen[i] === obj) return `obj#${i}`
+      }
+      const id = seen.length
+      seen.push(obj)
+      return `obj#${id}`
+    },
+  }
+}
+
+function routeByCode(err) {
+  const code = err.code
+  if (code === 'SAMPLE_FAILED') return 'route:sample'
+  if (code === 'QUOTA_EXCEEDED') return 'route:quota'
+  if (code === 'RATE_LIMIT') return 'route:rate_limit'
+  if (code === 'FAILED') return 'route:failed'
+  if (code === '') return 'route:empty'
+  return 'route:other:' + code
+}
+
+function inspectAsGenericError(err) {
+  return `${err instanceof Error}:${err instanceof HarnessError}:${err.name}:${err.message}`
+}
+
+function readReexportedCode(err) {
+  return err.code
+}
+
+function readReexportedCause(err) {
+  return err.cause
+}
+
+function encodeCause(err, tagger) {
+  if (!('cause' in err)) return 'absent'
+  const v = err.cause
+  if (v === undefined) return 'undefined'
+  if (v === null) return 'null'
+  if (typeof v === 'number') return `int:${v}`
+  if (typeof v === 'string') return `str:${v}`
+  if (typeof v === 'boolean') return `bool:${v}`
+  if (typeof v === 'object') return tagger.tagOf(v)
+  return 'unknown'
+}
+
+function emitStep(caseName, stepNum, op, err, code, route, extra, tagger) {
+  const errTag = tagger.tagOf(err)
+  const causeRepr = encodeCause(err, tagger)
+  console.log('TRACE|' + JSON.stringify({
+    case: caseName,
+    step: stepNum,
+    op,
+    tag: errTag,
+    is_error: err instanceof Error,
+    is_harness: err instanceof HarnessError,
+    name: err.name,
+    message: err.message,
+    code,
+    has_cause: 'cause' in err,
+    cause: causeRepr,
+    route,
+    extra,
+  }))
+}
+
+const tagger = makeTagger()
+
+// Case 1
+{
+  const cause = new Error('underlying failure')
+  const causeTag = tagger.tagOf(cause)
+  const error = new SampleError('operation failed', 'SAMPLE_FAILED', { cause })
+  assert.equal(error instanceof Error, true)
+  assert.equal(error instanceof HarnessError, true)
+  assert.equal(error.name, 'SampleError')
+  assert.equal(error.code, 'SAMPLE_FAILED')
+  assert.equal(error.message, 'operation failed')
+  assert.equal(error.cause, cause)
+  const genericView = inspectAsGenericError(error)
+  const route = routeByCode(error)
+  emitStep(
+    'test_01_sample_error_identity_and_cause',
+    1,
+    'SampleError(operation failed, SAMPLE_FAILED, {cause})',
+    error,
+    error.code,
+    route,
+    `cause=${causeTag};view=${genericView}`,
+    tagger,
+  )
+  console.log('CASE_PASS|test_01_sample_error_identity_and_cause')
+}
+
+// Case 2
+{
+  const d = new HarnessError('failed', 'FAILED')
+  assert.equal(d instanceof Error, true)
+  assert.equal(d instanceof HarnessError, true)
+  assert.equal(d.name, 'HarnessError')
+  assert.equal(d.code, 'FAILED')
+  assert.equal(d.message, 'failed')
+  assert.equal('cause' in d, false)
+  emitStep('test_02_direct_instance_and_strings', 1, 'HarnessError(failed, FAILED)', d, d.code, routeByCode(d), 'empty_check', tagger)
+
+  const eEmpty = new HarnessError('', '')
+  assert.equal(eEmpty.name, 'HarnessError')
+  assert.equal(eEmpty.message, '')
+  assert.equal(eEmpty.code, '')
+  emitStep('test_02_direct_instance_and_strings', 2, "HarnessError('', '')", eEmpty, eEmpty.code, routeByCode(eEmpty), 'empty_strings', tagger)
+
+  const eCase = new HarnessError('Failed', 'rate_limit')
+  assert.notEqual(eCase.message, 'failed')
+  assert.notEqual(eCase.code, 'RATE_LIMIT')
+  emitStep('test_02_direct_instance_and_strings', 3, 'HarnessError(Failed, rate_limit)', eCase, eCase.code, routeByCode(eCase), 'case_sensitive', tagger)
+  console.log('CASE_PASS|test_02_direct_instance_and_strings')
+}
+
+// Case 3
+{
+  const q1 = new QuotaError('request aborted', 'QUOTA_EXCEEDED')
+  const q2 = new QuotaError('request aborted', 'RATE_LIMIT')
+  const q3 = new QuotaError('completely different text', 'QUOTA_EXCEEDED')
+  const s1 = new SampleError('looks like RATE_LIMIT in message', 'QUOTA_EXCEEDED')
+  const rq1 = routeByCode(q1)
+  const rq2 = routeByCode(q2)
+  const rq3 = routeByCode(q3)
+  const rs1 = routeByCode(s1)
+  assert.equal(rq1, 'route:quota')
+  assert.equal(rq2, 'route:rate_limit')
+  assert.equal(rq3, rq1)
+  assert.equal(rs1, rq1)
+  emitStep('test_03_second_derived_and_code_dispatch', 1, 'QuotaError(QUOTA_EXCEEDED)', q1, q1.code, rq1, inspectAsGenericError(q1), tagger)
+  emitStep('test_03_second_derived_and_code_dispatch', 2, 'QuotaError(RATE_LIMIT)', q2, q2.code, rq2, inspectAsGenericError(q2), tagger)
+  emitStep('test_03_second_derived_and_code_dispatch', 3, 'QuotaError(diff_msg,QUOTA_EXCEEDED)', q3, q3.code, rq3, inspectAsGenericError(q3), tagger)
+  emitStep('test_03_second_derived_and_code_dispatch', 4, 'SampleError(RATE_LIMIT_in_msg,QUOTA_EXCEEDED)', s1, s1.code, rs1, inspectAsGenericError(s1), tagger)
+  console.log('CASE_PASS|test_03_second_derived_and_code_dispatch')
+}
+
+// Case 4
+{
+  const eOmitted = new HarnessError('m0', 'C0')
+  emitStep('test_04_all_cause_states_and_chain', 1, 'omitted_options', eOmitted, eOmitted.code, '', '', tagger)
+
+  const eEmptyOpt = new HarnessError('m1', 'C1', {})
+  emitStep('test_04_all_cause_states_and_chain', 2, 'empty_options', eEmptyOpt, eEmptyOpt.code, '', '', tagger)
+
+  const eUndef = new HarnessError('m2', 'C2', { cause: undefined })
+  emitStep('test_04_all_cause_states_and_chain', 3, 'cause_undefined', eUndef, eUndef.code, '', '', tagger)
+
+  const eNull = new HarnessError('m3', 'C3', { cause: null })
+  emitStep('test_04_all_cause_states_and_chain', 4, 'cause_null', eNull, eNull.code, '', '', tagger)
+
+  const eZero = new HarnessError('m4', 'C4', { cause: 0 })
+  emitStep('test_04_all_cause_states_and_chain', 5, 'cause_zero', eZero, eZero.code, '', '', tagger)
+
+  const shared = { tag: 1 }
+  const other = { tag: 1 }
+  const sharedTag = tagger.tagOf(shared)
+  const otherTag = tagger.tagOf(other)
+  assert.notEqual(shared, other)
+  assert.notEqual(sharedTag, otherTag)
+  const eObj = new HarnessError('m5', 'C5', { cause: shared })
+  const reread1 = tagger.tagOf(eObj.cause)
+  const reread2 = tagger.tagOf(readReexportedCause(eObj))
+  assert.equal(reread1, sharedTag)
+  assert.equal(reread2, sharedTag)
+  emitStep('test_04_all_cause_states_and_chain', 6, 'cause_shared_object', eObj, eObj.code, '', `reread=${reread1},reexp=${reread2},other=${otherTag}`, tagger)
+
+  const root = new Error('root failure')
+  const inner = new HarnessError('inner failure', 'INNER_ERR', { cause: root })
+  const outer = new SampleError('outer failure', 'OUTER_ERR', { cause: inner })
+  const rootTag = tagger.tagOf(root)
+  const innerTag = tagger.tagOf(inner)
+  const outerTag = tagger.tagOf(outer)
+  assert.equal(outer.cause, inner)
+  const walkedInnerTag = tagger.tagOf(outer.cause)
+  assert.equal(outer.cause.cause, root)
+  const walkedRootTag = tagger.tagOf(outer.cause.cause)
+  assert.equal(outer.cause.code, 'INNER_ERR')
+  assert.equal(outer.cause.cause.message, 'root failure')
+  emitStep(
+    'test_04_all_cause_states_and_chain',
+    7,
+    'chain_outer_to_inner_to_root',
+    outer,
+    outer.code,
+    routeByCode(outer),
+    `outer=${outerTag},inner=${walkedInnerTag},root=${walkedRootTag},inner_code=${outer.cause.code},root_msg=${outer.cause.cause.message}`,
+    tagger,
+  )
+  console.log('CASE_PASS|test_04_all_cause_states_and_chain')
+}
+
+// Case 5
+{
+  const shared = { origin: 'reexport' }
+  const direct = new HarnessError('cross module', 'RATE_LIMIT', { cause: shared })
+  assert.equal(direct instanceof ReHarnessError, true)
+  const reCode = readReexportedCode(direct)
+  assert.equal(reCode, 'RATE_LIMIT')
+  assert.equal(direct.code, 'RATE_LIMIT')
+  assert.equal(readReexportedCause(direct), direct.cause)
+  const hTag = tagger.tagOf(direct)
+  const cTag = tagger.tagOf(readReexportedCause(direct))
+  emitStep(
+    'test_05_cross_module_reexport_and_readonly_read',
+    1,
+    'reexport_identity_and_readonly_code',
+    direct,
+    reCode,
+    routeByCode(direct),
+    `handle=${hTag},cause=${cTag},direct_code=${direct.code}`,
+    tagger,
+  )
+  console.log('CASE_PASS|test_05_cross_module_reexport_and_readonly_read')
+}
+
+console.log('ALL_SPEC_PASS|5')
 """
 
 
@@ -855,11 +1121,13 @@ def compare(
         rc_dir = work_tmp / "rc"
         extract_git_archive(repo, commit, rc_dir)
 
-        # Verify RC tsconfig maps @deepseek-ai/dsh-deque directly to RC source (not prebuilt lib).
+        # Verify RC tsconfig maps target package directly to RC source (not prebuilt lib).
         tsconfig = loads_jsonc((rc_dir / "tsconfig.base.json").read_text(encoding="utf-8"))
         paths = (tsconfig.get("compilerOptions") or {}).get("paths") or {}
-        if paths.get("@deepseek-ai/dsh-deque") != ["./packages/util/deque/src"]:
-            raise VerifyError(f"unexpected tsconfig path mapping: {paths.get('@deepseek-ai/dsh-deque')}")
+        if paths.get(spec.tsconfig_pkg_name) != [spec.tsconfig_expected_path]:
+            raise VerifyError(
+                f"unexpected tsconfig path mapping for `{spec.tsconfig_pkg_name}`: {paths.get(spec.tsconfig_pkg_name)}"
+            )
 
         pnpm_env = dict(os.environ)
         pnpm_env["pnpm_config_manage_package_manager_versions"] = "false"
@@ -910,7 +1178,13 @@ def compare(
 
         # Run TS trace driver against untouched RC source.
         ts_driver = work_tmp / "ts-driver.mjs"
-        ts_driver.write_text(TS_DEQUE_DRIVER, encoding="utf-8")
+        if spec.driver_kind == "deque":
+            ts_driver.write_text(TS_DEQUE_DRIVER, encoding="utf-8")
+        elif spec.driver_kind == "error":
+            (work_tmp / "reexport-consumer.mjs").write_text(TS_ERROR_REEXPORT_MJS, encoding="utf-8")
+            ts_driver.write_text(TS_ERROR_DRIVER, encoding="utf-8")
+        else:
+            raise VerifyError(f"unknown TS driver kind `{spec.driver_kind}` for plan {spec.plan_id}")
         ts_proc = run_cmd(["node", str(ts_driver)], cwd=rc_dir)
         if ts_proc.returncode != 0:
             raise VerifyError(f"TS trace driver failed (exit {ts_proc.returncode}):\n{ts_proc.stdout}\n{ts_proc.stderr}")
@@ -919,14 +1193,17 @@ def compare(
         # Build isolated Auto package importing verbatim repo module & spec.
         auto_pkg = work_tmp / "auto-pkg"
         (auto_pkg / "src").mkdir(parents=True, exist_ok=True)
-        (auto_pkg / "pac.at").write_text('name: "dsh-deque-verify"\nversion: "0.1.0"\napi: "rust"\n', encoding="utf-8")
+        (auto_pkg / "pac.at").write_text(f'name: "dsh-{spec.target_module}-verify"\nversion: "0.1.0"\napi: "rust"\n', encoding="utf-8")
 
         src_bytes = (root / spec.target_rel).read_bytes()
         test_bytes = (root / spec.test_rel).read_bytes()
-        if b"VecDeque" in src_bytes:
-            raise VerifyError(f"{spec.target_rel} must not use Rust VecDeque")
+        for tok in spec.forbidden_tokens:
+            if tok.encode("utf-8") in src_bytes:
+                raise VerifyError(f"{spec.target_rel} must not contain `{tok}`")
         (auto_pkg / "src" / f"{spec.target_module}.at").write_bytes(src_bytes)
         (auto_pkg / "src" / "main.at").write_bytes(test_bytes)
+        for mod_name, mod_rel in spec.extra_auto_modules:
+            (auto_pkg / "src" / mod_name).write_bytes((root / mod_rel).read_bytes())
 
         proof_path = out_dir / "a2r-proof.json"
         if proof_path.exists():
@@ -952,7 +1229,7 @@ def compare(
         if "VecDeque" in generated_rs:
             raise VerifyError("generated.rs unexpectedly references VecDeque")
 
-        exe_name = "deque-verify.exe" if os.name == "nt" else "deque-verify"
+        exe_name = f"{spec.target_module}-verify.exe" if os.name == "nt" else f"{spec.target_module}-verify"
         exe_path = auto_pkg / exe_name
         rustc_cmd = ["rustc", "--edition", "2021", "-A", "warnings", "rust/src/main.rs", "-o", str(exe_path)]
         rustc_proc = run_cmd(rustc_cmd, cwd=auto_pkg)
@@ -1058,8 +1335,9 @@ def main(argv: list[str] | None = None) -> int:
             commit_override=args.commit,
             keep_rc=args.keep_rc,
         )
+        spec = PLAN_SPECS[args.plan]
         print(
-            f"compare PASS plan={res['plan_id']} vitest={len(res['vitest_cases'])}/7 "
+            f"compare PASS plan={res['plan_id']} vitest={len(res['vitest_cases'])}/{spec.expected_vitest_count} "
             f"auto_cases={len(res['auto_cases'])} traces={res['trace_steps_compared']} "
             f"bin_sha256={res['binary_sha256'][:16]} out={out_dir.resolve()}"
         )

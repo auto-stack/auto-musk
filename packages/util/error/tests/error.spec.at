@@ -1,0 +1,361 @@
+// Differential spec suite for PLAN-002 (DSH HarnessError).
+// Imports `error` directly AND through `reexport_consumer` without duplicating queue/error logic.
+
+use error.CAUSE_ABSENT
+use error.CAUSE_UNDEFINED
+use error.CAUSE_NULL
+use error.CAUSE_INT
+use error.CAUSE_STR
+use error.CAUSE_BOOL
+use error.CAUSE_OBJECT
+use error.CAUSE_ERROR
+use error.ErrorLike
+use error.HarnessErrorLike
+use error.ErrorOptions
+use error.BaseError
+use error.HarnessError
+use error.dyn_is_error
+use error.dyn_is_harness_error
+use reexport_consumer.HarnessError as ReHarnessError
+use reexport_consumer.HarnessErrorLike as ReHarnessErrorLike
+use reexport_consumer.route_by_code
+use reexport_consumer.inspect_as_generic_error
+use reexport_consumer.read_reexported_code
+use reexport_consumer.read_reexported_cause
+use reexport_consumer.read_reexported_handle
+
+type SampleError as HarnessErrorLike {
+    base HarnessError
+
+    static fn new(message Str, code Str, options ErrorOptions) SampleError {
+        return SampleError {
+            base: HarnessError.derived("SampleError", message, code, options)
+        }
+    }
+
+    fn name() Str { return .base.name() }
+    fn message() Str { return .base.message() }
+    fn code() Str { return .base.code() }
+    fn has_cause() bool { return .base.has_cause() }
+    fn cause_kind() int { return .base.cause_kind() }
+    fn cause() dynamic { return .base.cause() }
+    fn is_error() bool { return .base.is_error() }
+    fn is_harness_error() bool { return .base.is_harness_error() }
+    fn as_cause() dynamic { return .base.as_cause() }
+    fn as_harness_error() HarnessError { return .base.as_harness_error() }
+}
+
+type QuotaError as HarnessErrorLike {
+    base HarnessError
+
+    static fn new(message Str, code Str, options ErrorOptions) QuotaError {
+        return QuotaError {
+            base: HarnessError.derived("QuotaError", message, code, options)
+        }
+    }
+
+    fn name() Str { return .base.name() }
+    fn message() Str { return .base.message() }
+    fn code() Str { return .base.code() }
+    fn has_cause() bool { return .base.has_cause() }
+    fn cause_kind() int { return .base.cause_kind() }
+    fn cause() dynamic { return .base.cause() }
+    fn is_error() bool { return .base.is_error() }
+    fn is_harness_error() bool { return .base.is_harness_error() }
+    fn as_cause() dynamic { return .base.as_cause() }
+    fn as_harness_error() HarnessError { return .base.as_harness_error() }
+}
+
+fn json_escape(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 34 {
+            out = out + "\\\""
+        } else if cp == 92 {
+            out = out + "\\\\"
+        } else {
+            out = out + s.slice(i, i + 1)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn tag_of(obj dynamic, seen List<dynamic>) Str {
+    var i = 0
+    while i < seen.len() {
+        var cur = seen.get(i)
+        if cur == obj {
+            return "obj#" + i.to_string()
+        }
+        i = i + 1
+    }
+    var id = seen.len()
+    seen.push(obj)
+    return "obj#" + id.to_string()
+}
+
+fn bool_str(b bool) Str {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+fn encode_cause(has_cause bool, kind int, val dynamic, seen List<dynamic>) Str {
+    if !has_cause {
+        return "absent"
+    }
+    if kind == CAUSE_UNDEFINED {
+        return "undefined"
+    }
+    if kind == CAUSE_NULL {
+        return "null"
+    }
+    if kind == CAUSE_INT {
+        var iv int = val
+        return "int:" + iv.to_string()
+    }
+    if kind == CAUSE_STR {
+        var sv Str = val
+        return "str:" + sv
+    }
+    if kind == CAUSE_BOOL {
+        var bv bool = val
+        return "bool:" + bool_str(bv)
+    }
+    if kind == CAUSE_OBJECT || kind == CAUSE_ERROR {
+        return tag_of(val, seen)
+    }
+    return "unknown"
+}
+
+fn emit_step(
+    case_name Str,
+    step_num int,
+    op Str,
+    err ErrorLike,
+    code Str,
+    route Str,
+    extra Str,
+    seen List<dynamic>,
+) void {
+    var err_tag = tag_of(err.as_cause(), seen)
+    var cause_repr = encode_cause(err.has_cause(), err.cause_kind(), err.cause(), seen)
+    var line = ("TRACE|{\"case\":\"" + json_escape(case_name) +
+        "\",\"step\":" + step_num.to_string() +
+        ",\"op\":\"" + json_escape(op) +
+        "\",\"tag\":\"" + err_tag +
+        "\",\"is_error\":" + bool_str(err.is_error()) +
+        ",\"is_harness\":" + bool_str(err.is_harness_error()) +
+        ",\"name\":\"" + json_escape(err.name()) +
+        "\",\"message\":\"" + json_escape(err.message()) +
+        "\",\"code\":\"" + json_escape(code) +
+        "\",\"has_cause\":" + bool_str(err.has_cause()) +
+        ",\"cause\":\"" + json_escape(cause_repr) +
+        "\",\"route\":\"" + json_escape(route) +
+        "\",\"extra\":\"" + json_escape(extra) + "\"}")
+    print(line)
+}
+
+fn run_case_1(seen List<dynamic>) int {
+    var cause = BaseError.new_simple("underlying failure")
+    var cause_tag = tag_of(cause.as_cause(), seen)
+    var error = SampleError.new("operation failed", "SAMPLE_FAILED", ErrorOptions.with_error(cause))
+    if !error.is_error() || !error.is_harness_error() { return 11 }
+    if error.name() != "SampleError" { return 12 }
+    if error.code() != "SAMPLE_FAILED" { return 13 }
+    if error.message() != "operation failed" { return 14 }
+    if !(error.cause() == cause.as_cause()) { return 15 }
+    if !dyn_is_error(error.cause()) || dyn_is_harness_error(error.cause()) { return 16 }
+    var cause_obj dynamic = error.cause()
+    var cause_msg Str = cause_obj.message
+    if cause_msg != "underlying failure" { return 17 }
+    var generic_view = inspect_as_generic_error(error)
+    var route = route_by_code(error)
+    emit_step(
+        "test_01_sample_error_identity_and_cause",
+        1,
+        "SampleError(operation failed, SAMPLE_FAILED, {cause})",
+        error,
+        error.code(),
+        route,
+        "cause=" + cause_tag + ";view=" + generic_view,
+        seen,
+    )
+    print("CASE_PASS|test_01_sample_error_identity_and_cause")
+    return 0
+}
+
+fn run_case_2(seen List<dynamic>) int {
+    var d = HarnessError.new_simple("failed", "FAILED")
+    if !d.is_error() || !d.is_harness_error() { return 21 }
+    if d.name() != "HarnessError" || d.code() != "FAILED" || d.message() != "failed" { return 22 }
+    if d.has_cause() { return 23 }
+    emit_step(
+        "test_02_direct_instance_and_strings",
+        1,
+        "HarnessError(failed, FAILED)",
+        d,
+        d.code(),
+        route_by_code(d),
+        "empty_check",
+        seen,
+    )
+
+    var e_empty = HarnessError.new_simple("", "")
+    if e_empty.name() != "HarnessError" || e_empty.message() != "" || e_empty.code() != "" { return 24 }
+    emit_step(
+        "test_02_direct_instance_and_strings",
+        2,
+        "HarnessError('', '')",
+        e_empty,
+        e_empty.code(),
+        route_by_code(e_empty),
+        "empty_strings",
+        seen,
+    )
+
+    var e_case = HarnessError.new_simple("Failed", "rate_limit")
+    if e_case.message() == "failed" || e_case.code() == "RATE_LIMIT" { return 25 }
+    emit_step(
+        "test_02_direct_instance_and_strings",
+        3,
+        "HarnessError(Failed, rate_limit)",
+        e_case,
+        e_case.code(),
+        route_by_code(e_case),
+        "case_sensitive",
+        seen,
+    )
+    print("CASE_PASS|test_02_direct_instance_and_strings")
+    return 0
+}
+
+fn run_case_3(seen List<dynamic>) int {
+    var q1 = QuotaError.new("request aborted", "QUOTA_EXCEEDED", ErrorOptions.none())
+    var q2 = QuotaError.new("request aborted", "RATE_LIMIT", ErrorOptions.none())
+    var q3 = QuotaError.new("completely different text", "QUOTA_EXCEEDED", ErrorOptions.none())
+    var s1 = SampleError.new("looks like RATE_LIMIT in message", "QUOTA_EXCEEDED", ErrorOptions.none())
+    var r_q1 = route_by_code(q1)
+    var r_q2 = route_by_code(q2)
+    var r_q3 = route_by_code(q3)
+    var r_s1 = route_by_code(s1)
+    if r_q1 != "route:quota" || r_q2 != "route:rate_limit" || r_q3 != r_q1 || r_s1 != r_q1 { return 31 }
+    emit_step("test_03_second_derived_and_code_dispatch", 1, "QuotaError(QUOTA_EXCEEDED)", q1, q1.code(), r_q1, inspect_as_generic_error(q1), seen)
+    emit_step("test_03_second_derived_and_code_dispatch", 2, "QuotaError(RATE_LIMIT)", q2, q2.code(), r_q2, inspect_as_generic_error(q2), seen)
+    emit_step("test_03_second_derived_and_code_dispatch", 3, "QuotaError(diff_msg,QUOTA_EXCEEDED)", q3, q3.code(), r_q3, inspect_as_generic_error(q3), seen)
+    emit_step("test_03_second_derived_and_code_dispatch", 4, "SampleError(RATE_LIMIT_in_msg,QUOTA_EXCEEDED)", s1, s1.code(), r_s1, inspect_as_generic_error(s1), seen)
+    print("CASE_PASS|test_03_second_derived_and_code_dispatch")
+    return 0
+}
+
+fn run_case_4(seen List<dynamic>) int {
+    var e_omitted = HarnessError.new_simple("m0", "C0")
+    emit_step("test_04_all_cause_states_and_chain", 1, "omitted_options", e_omitted, e_omitted.code(), "", "", seen)
+
+    var e_empty_opt = HarnessError.new("m1", "C1", ErrorOptions.empty())
+    emit_step("test_04_all_cause_states_and_chain", 2, "empty_options", e_empty_opt, e_empty_opt.code(), "", "", seen)
+
+    var e_undef = HarnessError.new("m2", "C2", ErrorOptions.with_undefined())
+    emit_step("test_04_all_cause_states_and_chain", 3, "cause_undefined", e_undef, e_undef.code(), "", "", seen)
+
+    var e_null = HarnessError.new("m3", "C3", ErrorOptions.with_null())
+    emit_step("test_04_all_cause_states_and_chain", 4, "cause_null", e_null, e_null.code(), "", "", seen)
+
+    var e_zero = HarnessError.new("m4", "C4", ErrorOptions.with_int(0))
+    emit_step("test_04_all_cause_states_and_chain", 5, "cause_zero", e_zero, e_zero.code(), "", "", seen)
+
+    var shared_obj dynamic = { "tag": 1 }
+    var other dynamic = { "tag": 1 }
+    var shared_tag = tag_of(shared_obj, seen)
+    var other_tag = tag_of(other, seen)
+    if shared_obj == other || shared_tag == other_tag { return 41 }
+    var e_obj = HarnessError.new("m5", "C5", ErrorOptions.with_object(shared_obj))
+    var reread1 = tag_of(e_obj.cause(), seen)
+    var reread2 = tag_of(read_reexported_cause(e_obj), seen)
+    if reread1 != shared_tag || reread2 != shared_tag { return 42 }
+    emit_step(
+        "test_04_all_cause_states_and_chain",
+        6,
+        "cause_shared_object",
+        e_obj,
+        e_obj.code(),
+        "",
+        "reread=" + reread1 + ",reexp=" + reread2 + ",other=" + other_tag,
+        seen,
+    )
+
+    var root = BaseError.new_simple("root failure")
+    var inner = HarnessError.new("inner failure", "INNER_ERR", ErrorOptions.with_error(root))
+    var outer = SampleError.new("outer failure", "OUTER_ERR", ErrorOptions.with_error(inner))
+    var root_tag = tag_of(root.as_cause(), seen)
+    var inner_tag = tag_of(inner.as_cause(), seen)
+    var outer_tag = tag_of(outer.as_cause(), seen)
+    var outer_c dynamic = outer.cause()
+    if !(outer_c == inner.as_cause()) { return 43 }
+    var walked_inner_tag = tag_of(outer_c, seen)
+    var inner_c dynamic = outer_c.cause
+    if !(inner_c == root.as_cause()) { return 44 }
+    var walked_root_tag = tag_of(inner_c, seen)
+    var walked_inner_code Str = outer_c.code
+    var walked_root_msg Str = inner_c.message
+    if walked_inner_code != "INNER_ERR" || walked_root_msg != "root failure" { return 45 }
+    emit_step(
+        "test_04_all_cause_states_and_chain",
+        7,
+        "chain_outer_to_inner_to_root",
+        outer,
+        outer.code(),
+        route_by_code(outer),
+        "outer=" + outer_tag + ",inner=" + walked_inner_tag + ",root=" + walked_root_tag + ",inner_code=" + walked_inner_code + ",root_msg=" + walked_root_msg,
+        seen,
+    )
+    print("CASE_PASS|test_04_all_cause_states_and_chain")
+    return 0
+}
+
+fn run_case_5(seen List<dynamic>) int {
+    var shared_obj dynamic = { "origin": "reexport" }
+    var direct = HarnessError.new("cross module", "RATE_LIMIT", ErrorOptions.with_object(shared_obj))
+    var reexp ReHarnessError = direct.as_harness_error()
+    var as_re_spec ReHarnessErrorLike = reexp.as_harness_error()
+    var direct_code = direct.code.clone()
+    var re_code = read_reexported_code(reexp)
+    if direct_code != "RATE_LIMIT" || re_code != "RATE_LIMIT" { return 51 }
+    if !(read_reexported_handle(reexp) == direct.as_cause()) { return 52 }
+    if !(read_reexported_cause(reexp) == direct.cause()) { return 53 }
+    var h_tag = tag_of(read_reexported_handle(reexp), seen)
+    var c_tag = tag_of(read_reexported_cause(reexp), seen)
+    emit_step(
+        "test_05_cross_module_reexport_and_readonly_read",
+        1,
+        "reexport_identity_and_readonly_code",
+        reexp,
+        re_code,
+        route_by_code(as_re_spec),
+        "handle=" + h_tag + ",cause=" + c_tag + ",direct_code=" + direct_code,
+        seen,
+    )
+    print("CASE_PASS|test_05_cross_module_reexport_and_readonly_read")
+    return 0
+}
+
+fn main() int {
+    var seen = List<dynamic>.new()
+    var c1 = run_case_1(seen)
+    if c1 != 0 { return c1 }
+    var c2 = run_case_2(seen)
+    if c2 != 0 { return c2 }
+    var c3 = run_case_3(seen)
+    if c3 != 0 { return c3 }
+    var c4 = run_case_4(seen)
+    if c4 != 0 { return c4 }
+    var c5 = run_case_5(seen)
+    if c5 != 0 { return c5 }
+    print("ALL_SPEC_PASS|5")
+    return 0
+}
