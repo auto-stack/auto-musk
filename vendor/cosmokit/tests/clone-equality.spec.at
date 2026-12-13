@@ -1,0 +1,285 @@
+// Differential spec suite for PLAN-009 (CosmoKit clone + deepEqual).
+// Imports `misc`, `volatile`, `types`, and `clone_equality_consumer`.
+
+use misc.JsKey
+use misc.JsSymbol
+use misc.JsVal
+use misc.define_accessor
+use misc.define_property_str
+use misc.int_to_str
+use types.clone
+use types.deep_equal
+use types.deep_equal_loose
+use types.is_type
+use volatile.create_volatile
+use volatile.volatile_get
+use clone_equality_consumer.loader_try_volatile_update
+use clone_equality_consumer.schemastery_clone_fallback
+
+fn bstr(b bool) Str {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+fn jstr(s Str) Str {
+    return "\"" + s + "\""
+}
+
+fn jbool_list(xs List<bool>) Str {
+    var out = "["
+    var i = 0
+    while i < xs.len() {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + bstr(xs.get(i))
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn jint_list(xs List<int>) Str {
+    var out = "["
+    var i = 0
+    while i > 0 && i < xs.len() {
+        out = out + ","
+        out = out + int_to_str(xs.get(i))
+        i = i + 1
+    }
+    if xs.len() > 0 {
+        var r = "[" + int_to_str(xs.get(0))
+        var k = 1
+        while k < xs.len() {
+            r = r + "," + int_to_str(xs.get(k))
+            k = k + 1
+        }
+        return r + "]"
+    }
+    return "[]"
+}
+
+fn bytes2(a int, b int) List<int> {
+    var xs = List<int>.new()
+    xs.push(a)
+    xs.push(b)
+    return xs
+}
+
+fn bytes4(a int, b int, c int, d int) List<int> {
+    var xs = List<int>.new()
+    xs.push(a)
+    xs.push(b)
+    xs.push(c)
+    xs.push(d)
+    return xs
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_clone_graph_descriptors_and_specials"
+    var getter_calls = 0
+
+    var proto = JsVal.of_object()
+    proto.set_str("inherited", JsVal.of_int(7))
+
+    var shared_sub = JsVal.of_object()
+    shared_sub.set_str("v", JsVal.of_int(42))
+
+    var sym = JsSymbol.unique("tag")
+    var root = JsVal.of_object_with_proto(proto.share())
+    root.set_str("a", shared_sub.share())
+    root.set_str("b", shared_sub.share())
+    root.set_str("self", root.share())
+    var _def_hidden = define_property_str(root.share(), "hidden", JsVal.of_str("secret"))
+    root.set_prop(JsKey.sym(sym), JsVal.of_int(99))
+    var _def_acc = define_accessor(root.share(), JsKey.str("computed"), 1, -1, true, true)
+
+    var cloned = clone(root.share())
+    // Modify cloned shared sub-object; original must remain intact while cloned alias updates.
+    cloned.get_str("a").set_str("v", JsVal.of_int(100))
+
+    var d = JsVal.of_date(12345)
+    var d_pair = JsVal.of_object()
+    d_pair.set_str("x", d.share())
+    d_pair.set_str("y", d.share())
+    var d_cloned = clone(d_pair.share())
+
+    var re_orig = JsVal.of_regexp("abc", "ig")
+    var re_cloned = clone(re_orig.share())
+
+    var ab = JsVal.of_array_buffer(bytes4(10, 20, 30, 40))
+    var ab_cloned = clone(ab.share())
+    var sab = JsVal.of_shared_array_buffer(bytes2(50, 60))
+    var sab_cloned = clone(sab.share())
+    var sub = JsVal.of_view("Uint8Array", ab.share(), 1, 2)
+    var sub_cloned = clone(sub.share())
+
+    // Sparse array [, 1, , ] length 3 -> forEach clone length 2 with hole at slot 0.
+    var sparse = JsVal.of_sparse_array(3)
+    sparse.arr_set(1, JsVal.of_int(1))
+    var sparse_cloned = clone(sparse.share())
+    sparse_cloned.arr_set(1, JsVal.of_int(999))
+
+    var flags = List<bool>.new()
+    flags.push(!(cloned.same_ref(root.share())))
+    flags.push(cloned.get_str("self").same_ref(cloned.share()))
+    flags.push(!(cloned.get_str("a").same_ref(shared_sub.share())))
+    flags.push(cloned.get_str("a").same_ref(cloned.get_str("b")))
+    flags.push(shared_sub.get_str("v").as_int() == 42)
+    flags.push(cloned.get_str("b").get_str("v").as_int() == 100)
+    flags.push(cloned.get_str("hidden").as_str() == "secret")
+    flags.push(!(cloned.prop_enumerable(JsKey.str("hidden"))))
+    flags.push(cloned.get_prop(JsKey.sym(sym)).as_int() == 99)
+    flags.push(cloned.prop_is_accessor(JsKey.str("computed")))
+    flags.push(cloned.get_str("inherited").as_int() == 7)
+    flags.push(getter_calls == 0)
+    flags.push(!(d_cloned.get_str("x").same_ref(d.share())))
+    flags.push(!(d_cloned.get_str("x").same_ref(d_cloned.get_str("y"))))
+    flags.push(d_cloned.get_str("x").date_ms() == 12345)
+    flags.push(!(re_cloned.same_ref(re_orig.share())) && re_cloned.regexp_pattern() == "abc" && re_cloned.regexp_flags() == "gi")
+    flags.push(!(ab_cloned.same_ref(ab.share())) && is_type("ArrayBuffer", ab_cloned.share()))
+    flags.push(!(sab_cloned.same_ref(sab.share())) && is_type("SharedArrayBuffer", sab_cloned.share()))
+    flags.push(is_type("ArrayBuffer", sub_cloned.share()))
+    flags.push(sparse_cloned.arr_len() == 2 && !(sparse_cloned.arr_has_slot(0)) && sparse.arr_get(1).as_int() == 1)
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":1,\"op\":\"clone_graph\",\"flags\":" + jbool_list(flags) + ",\"sub_cloned_bytes\":" + jint_list(sub_cloned.buffer_bytes()) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_sparse_arrays_nullable_and_undefined_keys"
+    var hole1 = JsVal.of_sparse_array(1)
+    var undef_arr = JsVal.of_array()
+    undef_arr.arr_push(JsVal.of_undefined())
+    var null_arr = JsVal.of_array()
+    null_arr.arr_push(JsVal.of_null())
+    var new_arr = JsVal.of_array()
+    new_arr.arr_push(JsVal.of_str("new"))
+    var empty_arr = JsVal.of_array()
+
+    var empty_obj = JsVal.of_object()
+    var undef_obj = JsVal.of_object()
+    undef_obj.set_str("a", JsVal.of_undefined())
+
+    var res = List<bool>.new()
+    res.push(deep_equal(hole1.share(), undef_arr.share(), true))
+    res.push(deep_equal(undef_arr.share(), hole1.share(), true))
+    res.push(deep_equal_loose(hole1.share(), undef_arr.share()))
+    res.push(deep_equal_loose(undef_arr.share(), hole1.share()))
+    res.push(deep_equal(hole1.share(), null_arr.share(), true))
+    res.push(deep_equal(null_arr.share(), hole1.share(), true))
+    res.push(deep_equal(undef_arr.share(), null_arr.share(), true))
+    res.push(deep_equal_loose(undef_arr.share(), null_arr.share()))
+    res.push(deep_equal(hole1.share(), new_arr.share(), true))
+    res.push(deep_equal(new_arr.share(), hole1.share(), true))
+    res.push(deep_equal(hole1.share(), empty_arr.share(), true))
+    res.push(deep_equal(empty_arr.share(), hole1.share(), true))
+    res.push(deep_equal(empty_obj.share(), undef_obj.share(), true))
+    res.push(deep_equal(JsVal.of_nan(), JsVal.of_nan(), true))
+    res.push(deep_equal(JsVal.of_neg_zero(), JsVal.of_int(0), true))
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":1,\"op\":\"sparse_nullable\",\"results\":" + jbool_list(res) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_volatile_cycles_dag_and_specials"
+    var v1 = create_volatile(JsVal.of_str("a"))
+    var v2 = create_volatile(JsVal.of_str("b"))
+
+    var cyc1 = JsVal.of_object()
+    cyc1.set_str("self", cyc1.share())
+    var cyc2 = JsVal.of_object()
+    cyc2.set_str("self", cyc2.share())
+
+    // Shared acyclic DAG (both p and q point to `leaf`).
+    var leaf = JsVal.of_object()
+    leaf.set_str("x", JsVal.of_int(1))
+    var dag1 = JsVal.of_object()
+    dag1.set_str("p", leaf.share())
+    dag1.set_str("q", leaf.share())
+    var leaf_a = JsVal.of_object()
+    leaf_a.set_str("x", JsVal.of_int(1))
+    var leaf_b = JsVal.of_object()
+    leaf_b.set_str("x", JsVal.of_int(1))
+    var dag2 = JsVal.of_object()
+    dag2.set_str("p", leaf_a.share())
+    dag2.set_str("q", leaf_b.share())
+
+    var u1 = JsVal.of_url("https://EXAMPLE.com:443/")
+    var u2 = JsVal.of_url("https://example.com")
+    var ua = JsVal.of_url("https://a.example")
+    var ub = JsVal.of_url("https://b.example")
+
+    var p = JsVal.of_object()
+    p.set_str("k", JsVal.of_int(1))
+    var cp1 = JsVal.of_object_with_proto(p.share())
+    cp1.set_str("z", JsVal.of_int(2))
+    var cp2 = JsVal.of_object_with_proto(p.share())
+    cp2.set_str("z", JsVal.of_int(2))
+
+    var res = List<bool>.new()
+    res.push(deep_equal(v1.share(), v2.share(), true))
+    res.push(deep_equal(v1.share(), JsVal.of_str("a"), true))
+    res.push(deep_equal(JsVal.of_str("a"), v1.share(), true))
+    res.push(deep_equal(cyc1.share(), cyc1.share(), true))
+    res.push(deep_equal(cyc1.share(), cyc2.share(), true))
+    res.push(deep_equal(dag1.share(), dag2.share(), true))
+    res.push(deep_equal(u1.share(), u2.share(), true))
+    res.push(deep_equal(ua.share(), ub.share(), true))
+    res.push(deep_equal(u2.share(), JsVal.of_object(), true))
+    res.push(deep_equal(JsVal.of_object(), u2.share(), true))
+    res.push(deep_equal(JsVal.of_regexp("a", "g"), JsVal.of_regexp("a", "i"), true))
+    res.push(deep_equal(JsVal.of_regexp("a", "gi"), JsVal.of_regexp("a", "ig"), true))
+    res.push(deep_equal(JsVal.of_date(0), JsVal.of_date(0), true))
+    res.push(deep_equal(JsVal.of_array_buffer(bytes2(1, 2)), JsVal.of_array_buffer(bytes2(1, 3)), true))
+    res.push(deep_equal(cp1.share(), cp2.share(), true))
+    res.push(deep_equal_loose(cp1.share(), cp2.share()))
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":1,\"op\":\"volatile_cycles_dag\",\"results\":" + jbool_list(res) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_loader_two_layer_and_schemastery_clone"
+    var eff = JsVal.of_object()
+    eff.set_str("fixed", JsVal.of_str("same"))
+    var r_title = create_volatile(JsVal.of_str("v1"))
+    eff.set_str("title", r_title.share())
+
+    // Case A: only volatile snapshot changed -> in-place update without full-reload
+    var cand_vol = JsVal.of_object()
+    cand_vol.set_str("fixed", JsVal.of_str("same"))
+    cand_vol.set_str("title", create_volatile(JsVal.of_str("v2")))
+    var upd_vol = loader_try_volatile_update(eff.share(), cand_vol.share())
+    var title_after = volatile_get(r_title.share()).as_str()
+
+    // Case B: volatile same again -> noop
+    var upd_noop = loader_try_volatile_update(eff.share(), cand_vol.share())
+
+    // Case C: ordinary field changed -> full-reload
+    var cand_ord = JsVal.of_object()
+    cand_ord.set_str("fixed", JsVal.of_str("changed"))
+    cand_ord.set_str("title", create_volatile(JsVal.of_str("v3")))
+    var upd_ord = loader_try_volatile_update(eff.share(), cand_ord.share())
+
+    // Schemastery fallback clone isolation
+    var fb = JsVal.of_object()
+    fb.set_str("count", JsVal.of_int(1))
+    var out_fb = schemastery_clone_fallback(fb.share())
+    out_fb.set_str("count", JsVal.of_int(99))
+    var fb_isolated = fb.get_str("count").as_int() == 1 && out_fb.get_str("count").as_int() == 99
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":1,\"op\":\"loader_schemastery\",\"upd_vol\":" + jstr(upd_vol) + ",\"title_after\":" + jstr(title_after) + ",\"upd_noop\":" + jstr(upd_noop) + ",\"upd_ord\":" + jstr(upd_ord) + ",\"fb_isolated\":" + bstr(fb_isolated) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn main() int {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

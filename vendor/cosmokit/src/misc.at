@@ -161,6 +161,232 @@ pub fn is_canonical_array_index(s Str) bool {
     return true
 }
 
+fn ascii_lower(s Str) Str {
+    var lower = "abcdefghijklmnopqrstuvwxyz"
+    var out = ""
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            var idx = cp - 65
+            out = out + lower.slice(idx, idx + 1).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fn canonical_regexp_flags(flags Str) Str {
+    var order = "dgimsuvy"
+    var out = ""
+    var oi = 0
+    while oi < 8 {
+        var target_cp = order.char_at(oi).to_codepoint()
+        var i = 0
+        while i < flags.len() {
+            if flags.char_at(i).to_codepoint() == target_cp {
+                out = out + order.slice(oi, oi + 1).to(Str)
+                break
+            }
+            i = i + 1
+        }
+        oi = oi + 1
+    }
+    return out
+}
+
+fn is_special_scheme(scheme Str) bool {
+    return scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp" || scheme == "file"
+}
+
+fn default_port_for_scheme(scheme Str) Str {
+    if scheme == "http" || scheme == "ws" { return "80" }
+    if scheme == "https" || scheme == "wss" { return "443" }
+    if scheme == "ftp" { return "21" }
+    return ""
+}
+
+fn strip_leading_zeros(port Str) Str {
+    var i = 0
+    var n = port.len()
+    while i + 1 < n && port.char_at(i).to_codepoint() == 48 {
+        i = i + 1
+    }
+    return port.slice(i, n).to(Str)
+}
+
+fn normalize_path_segments(raw_path Str) Str {
+    if raw_path == "" || raw_path == "/" {
+        return "/"
+    }
+    var segs = List<Str>.new()
+    var n = raw_path.len()
+    var start = 0
+    if raw_path.char_at(0).to_codepoint() == 47 {
+        start = 1
+    }
+    var pos = start
+    var trailing_slash = false
+    while pos <= n {
+        var at_sep = pos == n || raw_path.char_at(pos).to_codepoint() == 47
+        if at_sep {
+            var seg = raw_path.slice(start, pos).to(Str)
+            if seg == "." {
+                if pos == n {
+                    trailing_slash = true
+                }
+            } else if seg == ".." {
+                if segs.len() > 0 {
+                    var _pop = segs.remove(segs.len() - 1)
+                }
+                if pos == n {
+                    trailing_slash = true
+                }
+            } else if seg == "" {
+                if pos == n {
+                    trailing_slash = true
+                }
+            } else {
+                segs.push(seg.clone())
+                trailing_slash = pos < n
+            }
+            start = pos + 1
+        }
+        pos = pos + 1
+    }
+    if segs.len() == 0 {
+        return "/"
+    }
+    var out = ""
+    var i = 0
+    while i < segs.len() {
+        out = out + "/" + segs.get(i).clone()
+        i = i + 1
+    }
+    if trailing_slash {
+        out = out + "/"
+    }
+    return out
+}
+
+pub fn normalize_url_href(raw Str) Str {
+    var n = raw.len()
+    var s = 0
+    var e = n
+    while s < e && raw.char_at(s).to_codepoint() <= 32 {
+        s = s + 1
+    }
+    while e > s && raw.char_at(e - 1).to_codepoint() <= 32 {
+        e = e - 1
+    }
+    var trimmed = raw.slice(s, e).to(Str)
+    var tn = trimmed.len()
+    var colon = -1
+    var i = 0
+    while i < tn {
+        var cp = trimmed.char_at(i).to_codepoint()
+        if cp == 58 {
+            colon = i
+            break
+        }
+        i = i + 1
+    }
+    if colon <= 0 {
+        fail("TypeError: Invalid URL")
+    }
+    var scheme = ascii_lower(trimmed.slice(0, colon).to(Str))
+    var rest = trimmed.slice(colon + 1, tn).to(Str)
+    if is_special_scheme(scheme) && rest.len() >= 2 && rest.char_at(0).to_codepoint() == 47 && rest.char_at(1).to_codepoint() == 47 {
+        var after_slashes = rest.slice(2, rest.len()).to(Str)
+        var an = after_slashes.len()
+        var auth_end = an
+        var q_pos = -1
+        var f_pos = -1
+        var p = 0
+        while p < an {
+            var cp = after_slashes.char_at(p).to_codepoint()
+            if cp == 35 {
+                if f_pos < 0 { f_pos = p }
+                if auth_end == an { auth_end = p }
+                break
+            } else if cp == 63 {
+                if q_pos < 0 { q_pos = p }
+                if auth_end == an { auth_end = p }
+            } else if cp == 47 && q_pos < 0 && auth_end == an {
+                auth_end = p
+            }
+            p = p + 1
+        }
+        var authority = after_slashes.slice(0, auth_end).to(Str)
+        var tail = after_slashes.slice(auth_end, an).to(Str)
+        var t_q = -1
+        var t_f = -1
+        var ti = 0
+        while ti < tail.len() {
+            var cp = tail.char_at(ti).to_codepoint()
+            if cp == 35 && t_f < 0 {
+                t_f = ti
+                break
+            }
+            if cp == 63 && t_q < 0 && t_f < 0 {
+                t_q = ti
+            }
+            ti = ti + 1
+        }
+        var path_end = tail.len()
+        if t_q >= 0 { path_end = t_q } else if t_f >= 0 { path_end = t_f }
+        var raw_path = tail.slice(0, path_end).to(Str)
+        var suffix = tail.slice(path_end, tail.len()).to(Str)
+        var at_idx = -1
+        var ai = 0
+        while ai < authority.len() {
+            if authority.char_at(ai).to_codepoint() == 64 {
+                at_idx = ai
+            }
+            ai = ai + 1
+        }
+        var userinfo = ""
+        var hostport = authority
+        if at_idx >= 0 {
+            userinfo = authority.slice(0, at_idx + 1).to(Str)
+            hostport = authority.slice(at_idx + 1, authority.len()).to(Str)
+        }
+        var host = hostport
+        var port = ""
+        var port_colon = -1
+        var hi = hostport.len() - 1
+        while hi >= 0 {
+            var cp = hostport.char_at(hi).to_codepoint()
+            if cp == 93 {
+                break
+            }
+            if cp == 58 {
+                port_colon = hi
+                break
+            }
+            hi = hi - 1
+        }
+        if port_colon >= 0 {
+            host = hostport.slice(0, port_colon).to(Str)
+            port = strip_leading_zeros(hostport.slice(port_colon + 1, hostport.len()).to(Str))
+        }
+        host = ascii_lower(host)
+        if port == default_port_for_scheme(scheme) {
+            port = ""
+        }
+        var out_auth = userinfo + host
+        if port != "" {
+            out_auth = out_auth + ":" + port
+        }
+        var norm_path = normalize_path_segments(raw_path)
+        return scheme + "://" + out_auth + norm_path + suffix
+    }
+    return scheme + ":" + rest
+}
+
 fn compare_array_index_strs(a Str, b Str) int {
     var la = a.len()
     var lb = b.len()
@@ -453,6 +679,29 @@ pub type JsVal {
             "__cid": -1,
             "obj_kind": OBJ_DATE,
             "date_ms": ms,
+            "date_nan": false,
+            "cross_realm": false,
+            "extensible": true,
+            "frozen": false,
+            "has_proto": false,
+            "null_proto": false,
+            "proto": d_nil,
+            "prop_len": 0,
+            "props": props
+        }
+        var _cid = alloc_container(o)
+        return JsVal { raw: o }
+    }
+
+    static fn of_invalid_date() JsVal {
+        var props dynamic = { "__props": true }
+        var d_nil dynamic = nil
+        var o dynamic = {
+            "__tag": JS_OBJECT,
+            "__cid": -1,
+            "obj_kind": OBJ_DATE,
+            "date_ms": 0,
+            "date_nan": true,
             "cross_realm": false,
             "extensible": true,
             "frozen": false,
@@ -474,6 +723,7 @@ pub type JsVal {
             "__cid": -1,
             "obj_kind": OBJ_DATE,
             "date_ms": ms,
+            "date_nan": false,
             "cross_realm": true,
             "extensible": true,
             "frozen": false,
@@ -490,12 +740,13 @@ pub type JsVal {
     static fn of_regexp(pattern Str, flags Str) JsVal {
         var props dynamic = { "__props": true }
         var d_nil dynamic = nil
+        var cflags = canonical_regexp_flags(flags)
         var o dynamic = {
             "__tag": JS_OBJECT,
             "__cid": -1,
             "obj_kind": OBJ_REGEXP,
             "pattern": pattern.clone(),
-            "flags": flags.clone(),
+            "flags": cflags,
             "extensible": true,
             "frozen": false,
             "has_proto": false,
@@ -511,11 +762,12 @@ pub type JsVal {
     static fn of_url(href Str) JsVal {
         var props dynamic = { "__props": true }
         var d_nil dynamic = nil
+        var norm = normalize_url_href(href)
         var o dynamic = {
             "__tag": JS_OBJECT,
             "__cid": -1,
             "obj_kind": OBJ_URL,
-            "href": href.clone(),
+            "href": norm,
             "extensible": true,
             "frozen": false,
             "has_proto": false,
@@ -680,6 +932,77 @@ pub type JsVal {
         }
         var k int = .raw.obj_kind
         return k
+    }
+
+    fn container_id() int {
+        var t = self.tag()
+        if t == JS_OBJECT || t == JS_ARRAY {
+            var cid int = .raw.__cid
+            return cid
+        }
+        return -1
+    }
+
+    fn has_null_proto() bool {
+        if self.tag() != JS_OBJECT {
+            return false
+        }
+        var np bool = .raw.null_proto
+        return np
+    }
+
+    fn get_proto() JsVal {
+        if self.tag() != JS_OBJECT {
+            return JsVal.of_undefined()
+        }
+        if self.has_custom_proto() {
+            var pr dynamic = .raw.proto
+            return unbox_js_val(pr)
+        }
+        if self.has_null_proto() {
+            return JsVal.of_null()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn date_ms() int {
+        if self.tag() != JS_OBJECT || self.obj_kind() != OBJ_DATE {
+            return 0
+        }
+        var ms int = .raw.date_ms
+        return ms
+    }
+
+    fn date_is_nan() bool {
+        if self.tag() != JS_OBJECT || self.obj_kind() != OBJ_DATE {
+            return false
+        }
+        var dn bool = .raw.date_nan
+        return dn
+    }
+
+    fn regexp_pattern() Str {
+        if self.tag() != JS_OBJECT || self.obj_kind() != OBJ_REGEXP {
+            return ""
+        }
+        var p Str = .raw.pattern
+        return p.clone()
+    }
+
+    fn regexp_flags() Str {
+        if self.tag() != JS_OBJECT || self.obj_kind() != OBJ_REGEXP {
+            return ""
+        }
+        var fl Str = .raw.flags
+        return fl.clone()
+    }
+
+    fn url_href() Str {
+        if self.tag() != JS_OBJECT || self.obj_kind() != OBJ_URL {
+            return ""
+        }
+        var hr Str = .raw.href
+        return hr.clone()
     }
 
     fn has_custom_proto() bool {
@@ -1175,6 +1498,9 @@ pub type JsVal {
             "writable": writable,
             "enumerable": enumerable,
             "configurable": configurable,
+            "is_accessor": false,
+            "getter_id": -1,
+            "setter_id": -1,
             "deleted": false
         }
         props[slot_key(n)] = entry
@@ -1339,6 +1665,156 @@ pub type JsVal {
             p = p + 1
         }
         return keys
+    }
+
+    fn own_keys() List<JsKey> {
+        var keys = List<JsKey>.new()
+        if self.tag() != JS_OBJECT {
+            return keys
+        }
+        var idx_keys = List<Str>.new()
+        var str_keys = List<Str>.new()
+        var n int = .raw.prop_len
+        var props dynamic = .raw.props
+        var i = 0
+        while i < n {
+            var entry dynamic = props[slot_key(i)]
+            var deleted bool = entry.deleted
+            var ek int = entry.kind
+            if !deleted && ek == KEY_STR {
+                var sk Str = entry.str_key
+                if is_canonical_array_index(sk) {
+                    idx_keys.push(sk.clone())
+                } else {
+                    str_keys.push(sk.clone())
+                }
+            }
+            i = i + 1
+        }
+        var m = idx_keys.len()
+        var a = 1
+        while a < m {
+            var cur = idx_keys.get(a).clone()
+            var pos = a
+            while pos > 0 {
+                var prev = idx_keys.get(pos - 1).clone()
+                if compare_array_index_strs(prev, cur) <= 0 {
+                    break
+                }
+                idx_keys.set(pos, prev.clone())
+                pos = pos - 1
+            }
+            idx_keys.set(pos, cur.clone())
+            a = a + 1
+        }
+        var j = 0
+        while j < m {
+            keys.push(JsKey.str(idx_keys.get(j).clone()))
+            j = j + 1
+        }
+        var k = 0
+        while k < str_keys.len() {
+            keys.push(JsKey.str(str_keys.get(k).clone()))
+            k = k + 1
+        }
+        var p = 0
+        while p < n {
+            var entry dynamic = props[slot_key(p)]
+            var deleted bool = entry.deleted
+            var ek int = entry.kind
+            if !deleted && ek == KEY_SYM {
+                var sid int = entry.sym_id
+                var sdesc Str = entry.sym_desc
+                var sg bool = entry.sym_global
+                var sgk Str = entry.sym_gkey
+                var sym = JsSymbol {
+                    id: sid,
+                    desc: sdesc.clone(),
+                    is_global: sg,
+                    global_key: sgk.clone()
+                }
+                keys.push(JsKey.sym(sym))
+            }
+            p = p + 1
+        }
+        return keys
+    }
+
+    fn prop_is_accessor(key JsKey) bool {
+        var idx = self.find_own_entry_slot(key)
+        if idx < 0 {
+            return false
+        }
+        var props dynamic = .raw.props
+        var entry dynamic = props[slot_key(idx)]
+        var acc bool = entry.is_accessor
+        return acc
+    }
+
+    fn prop_writable(key JsKey) bool {
+        var idx = self.find_own_entry_slot(key)
+        if idx < 0 {
+            return false
+        }
+        var props dynamic = .raw.props
+        var entry dynamic = props[slot_key(idx)]
+        var wr bool = entry.writable
+        return wr
+    }
+
+    fn prop_enumerable(key JsKey) bool {
+        var idx = self.find_own_entry_slot(key)
+        if idx < 0 {
+            return false
+        }
+        var props dynamic = .raw.props
+        var entry dynamic = props[slot_key(idx)]
+        var en bool = entry.enumerable
+        return en
+    }
+
+    fn prop_configurable(key JsKey) bool {
+        var idx = self.find_own_entry_slot(key)
+        if idx < 0 {
+            return false
+        }
+        var props dynamic = .raw.props
+        var entry dynamic = props[slot_key(idx)]
+        var cfg bool = entry.configurable
+        return cfg
+    }
+
+    fn prop_getter_id(key JsKey) int {
+        var idx = self.find_own_entry_slot(key)
+        if idx < 0 {
+            return -1
+        }
+        var props dynamic = .raw.props
+        var entry dynamic = props[slot_key(idx)]
+        var gid int = entry.getter_id
+        return gid
+    }
+
+    fn prop_setter_id(key JsKey) int {
+        var idx = self.find_own_entry_slot(key)
+        if idx < 0 {
+            return -1
+        }
+        var props dynamic = .raw.props
+        var entry dynamic = props[slot_key(idx)]
+        var sid int = entry.setter_id
+        return sid
+    }
+
+    fn prop_own_value(key JsKey) JsVal {
+        var idx = self.find_own_entry_slot(key)
+        if idx < 0 {
+            return JsVal.of_undefined()
+        }
+        var props dynamic = .raw.props
+        var entry dynamic = props[slot_key(idx)]
+        var v dynamic = entry.value
+        return unbox_js_val(v)
     }
 
     fn shallow_clone() JsVal {
@@ -1646,6 +2122,89 @@ pub fn define_property(object JsVal, key JsKey, value JsVal) JsVal {
         "writable": true,
         "enumerable": false,
         "configurable": false,
+        "is_accessor": false,
+        "getter_id": -1,
+        "setter_id": -1,
+        "deleted": false
+    }
+    props[slot_key(n)] = entry
+    raw_obj.prop_len = n + 1
+    return object
+}
+
+pub fn define_data_descriptor(object JsVal, key JsKey, value JsVal, writable bool, enumerable bool, configurable bool) JsVal {
+    if object.tag() != JS_OBJECT {
+        fail("TypeError: Object.defineProperty called on non-object")
+    }
+    var raw_obj dynamic = object.raw
+    var idx = object.find_own_entry_slot(key)
+    var props dynamic = raw_obj.props
+    if idx >= 0 {
+        var entry dynamic = props[slot_key(idx)]
+        entry.value = box_js_val(value)
+        entry.writable = writable
+        entry.enumerable = enumerable
+        entry.configurable = configurable
+        entry.is_accessor = false
+        entry.getter_id = -1
+        entry.setter_id = -1
+        return object
+    }
+    var n int = raw_obj.prop_len
+    var entry dynamic = {
+        "kind": key.kind,
+        "str_key": key.str_key.clone(),
+        "sym_id": key.sym_id,
+        "sym_global": key.sym_global,
+        "sym_gkey": key.sym_gkey.clone(),
+        "sym_desc": key.sym_desc.clone(),
+        "value": box_js_val(value),
+        "writable": writable,
+        "enumerable": enumerable,
+        "configurable": configurable,
+        "is_accessor": false,
+        "getter_id": -1,
+        "setter_id": -1,
+        "deleted": false
+    }
+    props[slot_key(n)] = entry
+    raw_obj.prop_len = n + 1
+    return object
+}
+
+pub fn define_accessor(object JsVal, key JsKey, getter_id int, setter_id int, enumerable bool, configurable bool) JsVal {
+    if object.tag() != JS_OBJECT {
+        fail("TypeError: Object.defineProperty called on non-object")
+    }
+    var raw_obj dynamic = object.raw
+    var idx = object.find_own_entry_slot(key)
+    var props dynamic = raw_obj.props
+    if idx >= 0 {
+        var entry dynamic = props[slot_key(idx)]
+        entry.value = box_js_val(JsVal.of_undefined())
+        entry.writable = false
+        entry.enumerable = enumerable
+        entry.configurable = configurable
+        entry.is_accessor = true
+        entry.getter_id = getter_id
+        entry.setter_id = setter_id
+        return object
+    }
+    var n int = raw_obj.prop_len
+    var entry dynamic = {
+        "kind": key.kind,
+        "str_key": key.str_key.clone(),
+        "sym_id": key.sym_id,
+        "sym_global": key.sym_global,
+        "sym_gkey": key.sym_gkey.clone(),
+        "sym_desc": key.sym_desc.clone(),
+        "value": box_js_val(JsVal.of_undefined()),
+        "writable": false,
+        "enumerable": enumerable,
+        "configurable": configurable,
+        "is_accessor": true,
+        "getter_id": getter_id,
+        "setter_id": setter_id,
         "deleted": false
     }
     props[slot_key(n)] = entry

@@ -1,7 +1,7 @@
-// Pure Auto CosmoKit type-predicate and Binary utilities mirrored from deepseek-harness
-// `vendor/cosmokit/src/types.ts` (lines 1-101) @ 9c2670d3bce5275e0d1610272958121af87787bb.
-// PLAN-008 implements `is`, `Binary`, and the base64/hex helpers + aliases;
-// PLAN-009 adds `clone` and `deepEqual` in this same module.
+// Pure Auto CosmoKit type-predicate, Binary, clone, and deepEqual utilities mirrored from deepseek-harness
+// `vendor/cosmokit/src/types.ts` @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// PLAN-008 implements `is`, `Binary`, and base64/hex helpers + aliases;
+// PLAN-009 completes `clone` and `deepEqual`.
 
 use misc.JS_ARRAY
 use misc.JS_FUNC
@@ -15,7 +15,13 @@ use misc.OBJ_PLAIN
 use misc.OBJ_REGEXP
 use misc.OBJ_SHARED_ARRAY_BUFFER
 use misc.OBJ_URL
+use misc.define_accessor
+use misc.define_data_descriptor
+use misc.is_nullable
+use misc.js_strict_equal
+use misc.key_at
 use misc.sym_to_string_tag
+use volatile.is_volatile
 
 const BASE64_ALPHA Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 const HEX_DIGITS Str = "0123456789abcdef"
@@ -401,4 +407,261 @@ pub fn array_buffer_to_hex(source JsVal) Str {
 
 pub fn hex_to_array_buffer(source Str) JsVal {
     return Binary.from_hex(source)
+}
+
+fn find_int_idx(xs List<int>, target int) int {
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        if xs.get(i) == target {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn clone_with_refs(source JsVal, ref_ids List<int>, ref_vals List<JsVal>) JsVal {
+    var t = source.tag()
+    if t != JS_OBJECT && t != JS_ARRAY {
+        return source
+    }
+    if is_type("Date", source.share()) {
+        if source.date_is_nan() {
+            return JsVal.of_invalid_date()
+        }
+        return JsVal.of_date(source.date_ms())
+    }
+    if is_type("RegExp", source.share()) {
+        return JsVal.of_regexp(source.regexp_pattern(), source.regexp_flags())
+    }
+    if is_array_buffer_like(source.share()) {
+        var bytes = source.slice_bytes(0, source.buffer_byte_length())
+        if source.is_shared_array_buffer() {
+            return JsVal.of_shared_array_buffer(bytes)
+        }
+        return JsVal.of_array_buffer(bytes)
+    }
+    if source.is_array_buffer_view() {
+        var bytes = source.buffer_bytes()
+        var backing = source.view_backing()
+        if backing.is_shared_array_buffer() {
+            return JsVal.of_shared_array_buffer(bytes)
+        }
+        return JsVal.of_array_buffer(bytes)
+    }
+    var cid = source.container_id()
+    var cached_idx = find_int_idx(ref_ids, cid)
+    if cached_idx >= 0 {
+        return ref_vals.get(cached_idx).share()
+    }
+    if t == JS_ARRAY {
+        var result = JsVal.of_array()
+        ref_ids.push(cid)
+        ref_vals.push(result.share())
+        var n = source.arr_len()
+        var i = 0
+        while i < n {
+            if source.arr_has_slot(i) {
+                var elem = source.arr_get(i)
+                var cloned_elem = clone_with_refs(elem, ref_ids, ref_vals)
+                result.arr_set(i, cloned_elem)
+            }
+            i = i + 1
+        }
+        return result
+    }
+    var result = JsVal.of_object()
+    if source.has_null_proto() {
+        result = JsVal.of_object_null_proto()
+    } else if source.has_custom_proto() {
+        result = JsVal.of_object_with_proto(source.get_proto())
+    }
+    ref_ids.push(cid)
+    ref_vals.push(result.share())
+    var keys = source.own_keys()
+    var ki = 0
+    var kn = keys.len()
+    while ki < kn {
+        var k = key_at(keys, ki)
+        var en = source.prop_enumerable(k)
+        var cfg = source.prop_configurable(k)
+        if source.prop_is_accessor(k) {
+            var gid = source.prop_getter_id(k)
+            var sid = source.prop_setter_id(k)
+            var _d = define_accessor(result.share(), k, gid, sid, en, cfg)
+        } else {
+            var wr = source.prop_writable(k)
+            var pv = source.prop_own_value(k)
+            var cloned_pv = clone_with_refs(pv, ref_ids, ref_vals)
+            var _d = define_data_descriptor(result.share(), k, cloned_pv, wr, en, cfg)
+        }
+        ki = ki + 1
+    }
+    return result
+}
+
+pub fn clone(source JsVal) JsVal {
+    var ref_ids = List<int>.new()
+    var ref_vals = List<JsVal>.new()
+    return clone_with_refs(source.share(), ref_ids, ref_vals)
+}
+
+fn contains_str(xs List<Str>, s Str) bool {
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        if xs.get(i) == s {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn merged_enumerable_keys(a JsVal, b JsVal) List<Str> {
+    var out = List<Str>.new()
+    var ka = a.own_enumerable_string_keys()
+    var i = 0
+    while i < ka.len() {
+        var s = ka.get(i).clone()
+        if !contains_str(out, s) {
+            out.push(s.move)
+        }
+        i = i + 1
+    }
+    var kb = b.own_enumerable_string_keys()
+    var j = 0
+    while j < kb.len() {
+        var s = kb.get(j).clone()
+        if !contains_str(out, s) {
+            out.push(s.move)
+        }
+        j = j + 1
+    }
+    return out
+}
+
+fn compare_objects(a JsVal, b JsVal, strict bool, ancestors List<int>) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == JS_ARRAY || tb == JS_ARRAY {
+        if ta != JS_ARRAY || tb != JS_ARRAY {
+            return false
+        }
+        var la = a.arr_len()
+        var lb = b.arr_len()
+        if la != lb {
+            return false
+        }
+        var i = 0
+        while i < la {
+            if !compare_vals(a.arr_get(i), b.arr_get(i), strict, ancestors) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    var a_date = is_type("Date", a.share())
+    var b_date = is_type("Date", b.share())
+    if a_date || b_date {
+        if !a_date || !b_date {
+            return false
+        }
+        if a.date_is_nan() || b.date_is_nan() {
+            return false
+        }
+        return a.date_ms() == b.date_ms()
+    }
+    var a_url = is_type("URL", a.share())
+    var b_url = is_type("URL", b.share())
+    if a_url || b_url {
+        if !a_url || !b_url {
+            return false
+        }
+        return a.url_href() == b.url_href()
+    }
+    var a_re = is_type("RegExp", a.share())
+    var b_re = is_type("RegExp", b.share())
+    if a_re || b_re {
+        if !a_re || !b_re {
+            return false
+        }
+        return a.regexp_pattern() == b.regexp_pattern() && a.regexp_flags() == b.regexp_flags()
+    }
+    var a_bin = is_array_buffer_like(a.share())
+    var b_bin = is_array_buffer_like(b.share())
+    if a_bin || b_bin {
+        if !a_bin || !b_bin {
+            return false
+        }
+        var ba = a.buffer_byte_length()
+        var bb = b.buffer_byte_length()
+        if ba != bb {
+            return false
+        }
+        var xa = a.buffer_bytes()
+        var xb = b.buffer_bytes()
+        var bi = 0
+        while bi < ba {
+            if xa.get(bi) != xb.get(bi) {
+                return false
+            }
+            bi = bi + 1
+        }
+        return true
+    }
+    if strict {
+        if !a.is_plain_or_null_proto() || !b.is_plain_or_null_proto() {
+            return false
+        }
+    }
+    var keys = merged_enumerable_keys(a.share(), b.share())
+    var ki = 0
+    var kn = keys.len()
+    while ki < kn {
+        var k = keys.get(ki).clone()
+        if !compare_vals(a.get_str(k), b.get_str(k), strict, ancestors) {
+            return false
+        }
+        ki = ki + 1
+    }
+    return true
+}
+
+fn compare_vals(a JsVal, b JsVal, strict bool, ancestors List<int>) bool {
+    if js_strict_equal(a.share(), b.share()) {
+        return true
+    }
+    if is_volatile(a.share()) || is_volatile(b.share()) {
+        return is_volatile(a.share()) && is_volatile(b.share())
+    }
+    if !strict && is_nullable(a.share()) && is_nullable(b.share()) {
+        return true
+    }
+    var ta = a.tag()
+    var tb = b.tag()
+    var a_obj = ta == JS_OBJECT || ta == JS_ARRAY
+    var b_obj = tb == JS_OBJECT || tb == JS_ARRAY
+    if !a_obj || !b_obj {
+        return false
+    }
+    var cid = a.container_id()
+    if find_int_idx(ancestors, cid) >= 0 {
+        return false
+    }
+    ancestors.push(cid)
+    var ok = compare_objects(a.share(), b.share(), strict, ancestors)
+    var _popped = ancestors.remove(ancestors.len() - 1)
+    return ok
+}
+
+pub fn deep_equal(a JsVal, b JsVal, strict bool) bool {
+    var ancestors = List<int>.new()
+    return compare_vals(a.share(), b.share(), strict, ancestors)
+}
+
+pub fn deep_equal_loose(a JsVal, b JsVal) bool {
+    return deep_equal(a.share(), b.share(), false)
 }

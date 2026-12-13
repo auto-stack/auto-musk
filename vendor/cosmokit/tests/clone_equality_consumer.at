@@ -1,0 +1,69 @@
+// Consumer test module for PLAN-009:
+// - `loader` two-layer comparison (`vendor/loader/src/config/entry.ts:180,186`):
+//   ordinary config diff via `deepEqual(effectiveConfig, candidate, true)`,
+//   followed by per-volatile-ref `deepEqual(ref.get(), source.get(), true)` and `updateVolatile`.
+// - `schemastery` fallback isolation (`vendor/schemastery/src/index.ts:542`):
+//   `clone(fallback)` so mutating the resolved value does not affect the schema fallback.
+
+use misc.JsVal
+use types.clone
+use types.deep_equal
+use volatile.update_volatile
+use volatile.volatile_entries
+use volatile.volatile_entry_path
+use volatile.volatile_entry_ref
+use volatile.volatile_get
+
+// Returns:
+//   - "full-reload" if `deepEqual(effectiveConfig, candidate, true)` is false
+//   - "noop" if equal and all volatile snapshots match
+//   - "volatile:<comma-joined dotted paths>" when only volatile refs changed
+pub fn loader_try_volatile_update(effective JsVal, candidate JsVal) Str {
+    if !deep_equal(effective.share(), candidate.share(), true) {
+        return "full-reload"
+    }
+    var refs = volatile_entries(effective.share())
+    if refs.len() == 0 {
+        return "noop"
+    }
+    var changed = List<Str>.new()
+    var i = 0
+    while i < refs.len() {
+        var path = volatile_entry_path(refs, i)
+        var target_ref = volatile_entry_ref(refs, i)
+        var cur = candidate.share()
+        var dotted = ""
+        var pi = 0
+        while pi < path.len() {
+            var seg = path.get(pi).clone()
+            cur = cur.get_str(seg.clone())
+            if pi > 0 {
+                dotted = dotted + "."
+            }
+            dotted = dotted + seg.clone()
+            pi = pi + 1
+        }
+        if !deep_equal(volatile_get(target_ref.share()), volatile_get(cur.share()), true) {
+            update_volatile(target_ref.share(), cur.share())
+            changed.push(dotted.move)
+        }
+        i = i + 1
+    }
+    if changed.len() == 0 {
+        return "noop"
+    }
+    var out = "volatile:"
+    var ci = 0
+    while ci < changed.len() {
+        if ci > 0 {
+            out = out + ","
+        }
+        out = out + changed.get(ci).clone()
+        ci = ci + 1
+    }
+    return out
+}
+
+pub fn schemastery_clone_fallback(fallback JsVal) JsVal {
+    return clone(fallback.share())
+}

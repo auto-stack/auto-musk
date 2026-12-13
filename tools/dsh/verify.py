@@ -56,6 +56,8 @@ class PlanSpec:
     upstream_license_rel: str = ""
     pnpm_filters: tuple[str, ...] = ()
     vitest_name_pattern: str = ""
+    vitest_name_patterns: tuple[str, ...] = ()
+    expected_vitest_total_count: int | None = None
     ts_node_flags: tuple[str, ...] = ()
 
 
@@ -231,6 +233,7 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         expected_auto_cases=4,
         extra_auto_modules=(
             ("misc.at", "vendor/cosmokit/src/misc.at"),
+            ("volatile.at", "vendor/cosmokit/src/volatile.at"),
             ("binary_consumer.at", "vendor/cosmokit/tests/binary_consumer.at"),
         ),
         forbidden_tokens=("use.rs", "extern \"C\""),
@@ -238,6 +241,41 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         probe_rel="tools/dsh/probes/cosmokit-binary.ts",
         type_probe_rel="tools/dsh/probes/cosmokit-binary-types.ts",
         upstream_license_rel="vendor/cosmokit/LICENSE",
+        ts_node_flags=("--experimental-transform-types",),
+    ),
+    "009": PlanSpec(
+        plan_id="009",
+        lock_key="009",
+        map_rel="upstream/maps/vendor/cosmokit/src/types.toml",
+        target_module="types",
+        target_rel="vendor/cosmokit/src/types.at",
+        test_rel="vendor/cosmokit/tests/clone-equality.spec.at",
+        upstream_filter="@deepseek-ai/cosmokit...",
+        upstream_spec_rel="scripts/volatile-config.spec.ts",
+        tsconfig_pkg_name="@deepseek-ai/cosmokit",
+        tsconfig_expected_path="./vendor/cosmokit/src",
+        expected_vitest_count=2,
+        expected_auto_cases=4,
+        extra_auto_modules=(
+            ("misc.at", "vendor/cosmokit/src/misc.at"),
+            ("volatile.at", "vendor/cosmokit/src/volatile.at"),
+            ("clone_equality_consumer.at", "vendor/cosmokit/tests/clone_equality_consumer.at"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/cosmokit-clone-equality.ts",
+        type_probe_rel="tools/dsh/probes/cosmokit-clone-equality-types.ts",
+        upstream_license_rel="vendor/cosmokit/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+        ),
+        vitest_name_patterns=(
+            "ignores reference contents while retaining ordinary differences",
+            "compares sparse array slots as undefined in both directions",
+        ),
+        expected_vitest_total_count=17,
         ts_node_flags=("--experimental-transform-types",),
     ),
 }
@@ -1397,48 +1435,107 @@ def compare(
         vitest_pending_count = 0
         vitest_total_count = 0
         if spec.upstream_spec_rel:
-            vitest_json = out_dir / "vitest-report.json"
-            vitest_cmd = [
-                "pnpm",
-                "exec",
-                "vitest",
-                "run",
-                spec.upstream_spec_rel,
-                "--reporter=json",
-                f"--outputFile={vitest_json}",
-            ]
-            if spec.vitest_name_pattern:
-                vitest_cmd.extend(["-t", spec.vitest_name_pattern])
-            vitest_proc = run_cmd(vitest_cmd, cwd=rc_dir, env=pnpm_env)
-            vitest_exit = vitest_proc.returncode
-            if vitest_proc.returncode != 0 or not vitest_json.is_file():
-                raise VerifyError(
-                    f"vitest failed (exit {vitest_proc.returncode}):\n{vitest_proc.stdout}\n{vitest_proc.stderr}"
-                )
-            vitest_report = json.loads(vitest_json.read_text(encoding="utf-8"))
-            if not vitest_report.get("success") or vitest_report.get("numFailedTests") != 0:
-                raise VerifyError(f"vitest reported failures: {vitest_report}")
-            vitest_pending_count = int(vitest_report.get("numPendingTests", 0))
-            vitest_total_count = int(vitest_report.get("numTotalTests", 0))
-            if not spec.vitest_name_pattern and vitest_pending_count != 0:
-                raise VerifyError(f"vitest skipped mandatory tests: {vitest_report}")
-            if vitest_report.get("numPassedTests") != spec.expected_vitest_count:
-                raise VerifyError(
-                    f"vitest test count mismatch: passed {vitest_report.get('numPassedTests')}, expected {spec.expected_vitest_count}"
-                )
-            all_assertions = [
-                {"fullName": a["fullName"], "status": a["status"]}
-                for suite in vitest_report.get("testResults", [])
-                for a in suite.get("assertionResults", [])
-            ]
-            if spec.vitest_name_pattern:
-                vitest_cases = [a for a in all_assertions if a["status"] == "passed"]
-                if not any(spec.vitest_name_pattern in a["fullName"] for a in vitest_cases):
+            patterns_to_run: tuple[str, ...] = (
+                spec.vitest_name_patterns
+                if spec.vitest_name_patterns
+                else ((spec.vitest_name_pattern,) if spec.vitest_name_pattern else ("",))
+            )
+            if spec.vitest_name_patterns:
+                vitest_cmd = []
+                vitest_cases = []
+                vitest_total_count = 0
+                for idx, pat in enumerate(patterns_to_run):
+                    vitest_json = out_dir / f"vitest-report-{idx}.json"
+                    one_cmd = [
+                        "pnpm",
+                        "exec",
+                        "vitest",
+                        "run",
+                        spec.upstream_spec_rel,
+                        "--reporter=json",
+                        f"--outputFile={vitest_json}",
+                        "-t",
+                        pat,
+                    ]
+                    vitest_cmd.extend(one_cmd)
+                    vitest_proc = run_cmd(one_cmd, cwd=rc_dir, env=pnpm_env)
+                    vitest_exit = vitest_proc.returncode
+                    if vitest_proc.returncode != 0 or not vitest_json.is_file():
+                        raise VerifyError(
+                            f"vitest failed for pattern `{pat}` (exit {vitest_proc.returncode}):\n{vitest_proc.stdout}\n{vitest_proc.stderr}"
+                        )
+                    vitest_report = json.loads(vitest_json.read_text(encoding="utf-8"))
+                    if not vitest_report.get("success") or vitest_report.get("numFailedTests") != 0:
+                        raise VerifyError(f"vitest reported failures for `{pat}`: {vitest_report}")
+                    run_total = int(vitest_report.get("numTotalTests", 0))
+                    if spec.expected_vitest_total_count is not None and run_total != spec.expected_vitest_total_count:
+                        raise VerifyError(
+                            f"vitest total test count mismatch: got {run_total}, expected {spec.expected_vitest_total_count}"
+                        )
+                    vitest_total_count = run_total
+                    if vitest_report.get("numPassedTests") != 1:
+                        raise VerifyError(
+                            f"vitest pattern `{pat}` expected 1 passed test, got {vitest_report.get('numPassedTests')}"
+                        )
+                    all_assertions = [
+                        {"fullName": a["fullName"], "status": a["status"]}
+                        for suite in vitest_report.get("testResults", [])
+                        for a in suite.get("assertionResults", [])
+                    ]
+                    matched = [a for a in all_assertions if a["status"] == "passed" and pat in a["fullName"]]
+                    if len(matched) != 1:
+                        raise VerifyError(
+                            f"vitest pattern `{pat}` did not uniquely match passed assertion: {all_assertions}"
+                        )
+                    vitest_cases.extend(matched)
+                vitest_pending_count = max(0, vitest_total_count - len(vitest_cases))
+                if len(vitest_cases) != spec.expected_vitest_count:
                     raise VerifyError(
-                        f"vitest filtered run did not match pattern `{spec.vitest_name_pattern}`: {vitest_cases}"
+                        f"vitest passed count mismatch: passed {len(vitest_cases)}, expected {spec.expected_vitest_count}"
                     )
             else:
-                vitest_cases = all_assertions
+                vitest_json = out_dir / "vitest-report.json"
+                vitest_cmd = [
+                    "pnpm",
+                    "exec",
+                    "vitest",
+                    "run",
+                    spec.upstream_spec_rel,
+                    "--reporter=json",
+                    f"--outputFile={vitest_json}",
+                ]
+                if spec.vitest_name_pattern:
+                    vitest_cmd.extend(["-t", spec.vitest_name_pattern])
+                vitest_proc = run_cmd(vitest_cmd, cwd=rc_dir, env=pnpm_env)
+                vitest_exit = vitest_proc.returncode
+                if vitest_proc.returncode != 0 or not vitest_json.is_file():
+                    raise VerifyError(
+                        f"vitest failed (exit {vitest_proc.returncode}):\n{vitest_proc.stdout}\n{vitest_proc.stderr}"
+                    )
+                vitest_report = json.loads(vitest_json.read_text(encoding="utf-8"))
+                if not vitest_report.get("success") or vitest_report.get("numFailedTests") != 0:
+                    raise VerifyError(f"vitest reported failures: {vitest_report}")
+                vitest_pending_count = int(vitest_report.get("numPendingTests", 0))
+                vitest_total_count = int(vitest_report.get("numTotalTests", 0))
+                if not spec.vitest_name_pattern and vitest_pending_count != 0:
+                    raise VerifyError(f"vitest skipped mandatory tests: {vitest_report}")
+                if vitest_report.get("numPassedTests") != spec.expected_vitest_count:
+                    raise VerifyError(
+                        f"vitest test count mismatch: passed {vitest_report.get('numPassedTests')}, expected {spec.expected_vitest_count}"
+                    )
+                all_assertions = [
+                    {"fullName": a["fullName"], "status": a["status"]}
+                    for suite in vitest_report.get("testResults", [])
+                    for a in suite.get("assertionResults", [])
+                ]
+                if spec.vitest_name_pattern:
+                    vitest_cases = [a for a in all_assertions if a["status"] == "passed"]
+                    if not any(spec.vitest_name_pattern in a["fullName"] for a in vitest_cases):
+                        raise VerifyError(
+                            f"vitest filtered run did not match pattern `{spec.vitest_name_pattern}`: {vitest_cases}"
+                        )
+                else:
+                    vitest_cases = all_assertions
 
         type_probe_cmd: list[str] = []
         type_probe_exit: int | None = None
