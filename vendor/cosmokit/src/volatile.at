@@ -1,0 +1,277 @@
+// Pure Auto CosmoKit volatile shared config references mirrored from deepseek-harness
+// `vendor/cosmokit/src/volatile.ts` @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use misc.JS_ARRAY
+use misc.JS_FUNC
+use misc.JS_OBJECT
+use misc.JsKey
+use misc.JsSymbol
+use misc.JsVal
+use misc.box_js_val
+use misc.int_to_str
+use misc.unbox_js_val
+
+fn write_symbol() JsSymbol {
+    return JsSymbol.for_key("cosmokit.volatile.write")
+}
+
+fn write_key() JsKey {
+    return JsKey.sym(write_symbol())
+}
+
+// Compile-time readonly snapshot wrapper corresponding to TS `VolatileSnapshot<T>`.
+pub type VolatileSnapshot<T> {
+    #[readonly] pub value T
+
+    static fn from_value(v T) VolatileSnapshot<T> {
+        return VolatileSnapshot { value: v }
+    }
+
+    fn unwrap() T {
+        return .value
+    }
+}
+
+// Public readonly reference contract matching TS `Volatile<T>`.
+pub spec VolatileView {
+    fn get() JsVal
+}
+
+spec WritableVolatile: VolatileView {
+    fn write_snapshot(next JsVal) bool
+}
+
+pub type Volatile<T> as VolatileView {
+    raw JsVal
+
+    static fn from_raw(r JsVal) Volatile<T> {
+        return Volatile { raw: r }
+    }
+
+    fn get() JsVal {
+        return volatile_get(.raw)
+    }
+
+    fn as_js() JsVal {
+        return JsVal { raw: .raw.raw }
+    }
+
+    fn same_ref(other Volatile<T>) bool {
+        return .raw.same_ref(other.as_js())
+    }
+}
+
+type WritableVolatileBox as WritableVolatile {
+    ref_obj JsVal
+
+    fn get() JsVal {
+        return volatile_get(.ref_obj)
+    }
+
+    fn write_snapshot(next JsVal) bool {
+        var wf dynamic = .ref_obj.get_prop(write_key()).raw
+        var c dynamic = wf.cell
+        c.current = box_js_val(next)
+        return true
+    }
+}
+
+pub type VolatileEntry {
+    pub path List<Str>
+    pub ref_val JsVal
+}
+
+pub fn volatile_entry_path(entries List<VolatileEntry>, idx int) List<Str> {
+    var out = List<Str>.new()
+    var p = entries.get(idx).path
+    var i = 0
+    var n = p.len()
+    while i < n {
+        out.push(p.get(i).clone())
+        i = i + 1
+    }
+    return out
+}
+
+pub fn volatile_entry_ref(entries List<VolatileEntry>, idx int) JsVal {
+    return entries.get(idx).ref_val
+}
+
+fn list_has_ref(xs List<dynamic>, target dynamic) bool {
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        var item dynamic = xs.get(i)
+        if item == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn clone_dyn_list_plus(xs List<dynamic>, extra dynamic) List<dynamic> {
+    var out = List<dynamic>.new()
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        var item dynamic = xs.get(i)
+        out.push(item)
+        i = i + 1
+    }
+    out.push(extra)
+    return out
+}
+
+fn clone_str_list_plus(xs List<Str>, extra Str) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        out.push(xs.get(i).clone())
+        i = i + 1
+    }
+    out.push(extra.clone())
+    return out
+}
+
+fn snapshot_inner(value JsVal, ancestors List<dynamic>) JsVal {
+    var t = value.tag()
+    if t == JS_FUNC {
+        fail("TypeError: volatile config cannot contain functions")
+    }
+    if t != JS_OBJECT && t != JS_ARRAY {
+        return value
+    }
+    if list_has_ref(ancestors, value.raw) {
+        fail("TypeError: volatile config cannot contain cycles")
+    }
+    var child_anc = clone_dyn_list_plus(ancestors, value.raw)
+    if t == JS_ARRAY {
+        var out_arr = JsVal.of_array()
+        var n = value.arr_len()
+        var i = 0
+        while i < n {
+            out_arr.arr_push(snapshot_inner(value.arr_get(i), child_anc))
+            i = i + 1
+        }
+        return out_arr.freeze()
+    }
+    if !value.is_plain_or_null_proto() {
+        fail("TypeError: volatile config objects must be plain objects or arrays")
+    }
+    var out_obj = JsVal.of_object()
+    var keys = value.own_enumerable_string_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var k = keys.get(i).clone()
+        var child = snapshot_inner(value.get_str(k), child_anc)
+        out_obj.set_str(k, child)
+        i = i + 1
+    }
+    return out_obj.freeze()
+}
+
+fn snapshot(value JsVal) JsVal {
+    var ancestors = List<dynamic>.new()
+    return snapshot_inner(value, ancestors)
+}
+
+pub fn create_volatile(value JsVal) JsVal {
+    var current_snap = snapshot(value)
+    var cell dynamic = { "current": box_js_val(current_snap) }
+    var write_fn_raw dynamic = {
+        "__tag": JS_FUNC,
+        "fid": 2,
+        "fname": "[write]",
+        "cell": cell
+    }
+    var ref_obj = JsVal.of_object()
+    ref_obj.set_str("get", JsVal.of_func(1, "get"))
+    ref_obj.set_prop(write_key(), JsVal { raw: write_fn_raw })
+    return ref_obj.freeze()
+}
+
+pub fn create_volatile_typed<T>(value JsVal) Volatile<T> {
+    return Volatile<T>.from_raw(create_volatile(value))
+}
+
+pub fn is_volatile(value JsVal) bool {
+    return value.tag() == JS_OBJECT && value.has_prop(write_key())
+}
+
+pub fn volatile_get(ref_val JsVal) JsVal {
+    if !is_volatile(ref_val) {
+        fail("TypeError: expected Volatile reference")
+    }
+    var wf dynamic = ref_val.get_prop(write_key()).raw
+    var c dynamic = wf.cell
+    var cur dynamic = c.current
+    return unbox_js_val(cur)
+}
+
+fn volatile_visit(
+    value JsVal,
+    path List<Str>,
+    ancestors List<dynamic>,
+    out List<VolatileEntry>
+) void {
+    if is_volatile(value) {
+        var p_copy = List<Str>.new()
+        var i = 0
+        var n = path.len()
+        while i < n {
+            p_copy.push(path.get(i).clone())
+            i = i + 1
+        }
+        out.push(VolatileEntry { path: p_copy, ref_val: value })
+        return
+    }
+    var t = value.tag()
+    if t != JS_OBJECT && t != JS_ARRAY {
+        return
+    }
+    if list_has_ref(ancestors, value.raw) {
+        return
+    }
+    if t == JS_OBJECT && !value.is_plain_or_null_proto() {
+        return
+    }
+    var child_anc = clone_dyn_list_plus(ancestors, value.raw)
+    if t == JS_ARRAY {
+        var i = 0
+        var n = value.arr_len()
+        while i < n {
+            var child_path = clone_str_list_plus(path, int_to_str(i))
+            volatile_visit(value.arr_get(i), child_path, child_anc, out)
+            i = i + 1
+        }
+        return
+    }
+    var keys = value.own_enumerable_string_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var k = keys.get(i).clone()
+        var child_path = clone_str_list_plus(path, k)
+        volatile_visit(value.get_str(k), child_path, child_anc, out)
+        i = i + 1
+    }
+}
+
+pub fn volatile_entries(value JsVal) List<VolatileEntry> {
+    var out = List<VolatileEntry>.new()
+    var path = List<Str>.new()
+    var ancestors = List<dynamic>.new()
+    volatile_visit(value, path, ancestors, out)
+    return out
+}
+
+pub fn update_volatile(target JsVal, source JsVal) void {
+    if !is_volatile(target) || !is_volatile(source) {
+        fail("TypeError: expected Volatile reference")
+    }
+    var box = WritableVolatileBox { ref_obj: target }
+    var _written = box.write_snapshot(volatile_get(source))
+}

@@ -55,6 +55,7 @@ class PlanSpec:
     type_probe_rel: str = ""
     upstream_license_rel: str = ""
     pnpm_filters: tuple[str, ...] = ()
+    vitest_name_pattern: str = ""
 
 
 PLAN_SPECS: dict[str, PlanSpec] = {
@@ -114,6 +115,35 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         probe_rel="tools/dsh/probes/cosmokit-misc.ts",
         type_probe_rel="tools/dsh/probes/cosmokit-misc-types.ts",
         upstream_license_rel="vendor/cosmokit/LICENSE",
+    ),
+    "004": PlanSpec(
+        plan_id="004",
+        lock_key="004",
+        map_rel="upstream/maps/vendor/cosmokit/src/volatile.toml",
+        target_module="volatile",
+        target_rel="vendor/cosmokit/src/volatile.at",
+        test_rel="vendor/cosmokit/tests/volatile.spec.at",
+        upstream_filter="@deepseek-ai/cosmokit...",
+        upstream_spec_rel="scripts/volatile-config.spec.ts",
+        tsconfig_pkg_name="@deepseek-ai/cosmokit",
+        tsconfig_expected_path="./vendor/cosmokit/src",
+        expected_vitest_count=1,
+        expected_auto_cases=5,
+        extra_auto_modules=(
+            ("misc.at", "vendor/cosmokit/src/misc.at"),
+            ("volatile_consumer.at", "vendor/cosmokit/tests/volatile_consumer.at"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="cosmokit-volatile",
+        probe_rel="tools/dsh/probes/cosmokit-volatile.ts",
+        type_probe_rel="tools/dsh/probes/cosmokit-volatile-types.ts",
+        upstream_license_rel="vendor/cosmokit/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+        ),
+        vitest_name_pattern="enumerates references through shared config containers",
     ),
 }
 
@@ -992,11 +1022,12 @@ def check_source(
 
     probe_sha256: str | None = None
     test_blob: str | None = leaf_cfg.get("test_blob")
+    test_parts: list[str] = []
     if test_blob is not None:
         if sym_map.get("test_blob") != test_blob:
             raise VerifyError(f"map test_blob mismatch: {sym_map.get('test_blob')} != {test_blob}")
-        ts_test = git_blob_bytes(repo, commit, sym_map["test_path"]).decode("utf-8")
-    else:
+        test_parts.append(git_blob_bytes(repo, commit, sym_map["test_path"]).decode("utf-8"))
+    if spec.probe_rel:
         probe_rel = leaf_cfg.get("probe")
         if not probe_rel or probe_rel != spec.probe_rel:
             raise VerifyError(f"leaf {spec.lock_key} missing matching probe path: {probe_rel} != {spec.probe_rel}")
@@ -1005,8 +1036,11 @@ def check_source(
         probe_file = root / probe_rel
         if not probe_file.is_file():
             raise VerifyError(f"missing local TS probe `{probe_file}`")
-        ts_test = probe_file.read_text(encoding="utf-8")
+        test_parts.append(probe_file.read_text(encoding="utf-8"))
         probe_sha256 = sha256_file(probe_file)
+    if not test_parts:
+        raise VerifyError(f"plan {spec.plan_id} has neither upstream test_blob nor local probe")
+    ts_test = "\n".join(test_parts)
 
     auto_src_path = root / spec.target_rel
     auto_test_path = root / spec.test_rel
@@ -1215,6 +1249,8 @@ def compare(
         vitest_cmd: list[str] = []
         vitest_exit: int | None = None
         vitest_cases: list[dict[str, str]] = []
+        vitest_pending_count = 0
+        vitest_total_count = 0
         if spec.upstream_spec_rel:
             vitest_json = out_dir / "vitest-report.json"
             vitest_cmd = [
@@ -1226,6 +1262,8 @@ def compare(
                 "--reporter=json",
                 f"--outputFile={vitest_json}",
             ]
+            if spec.vitest_name_pattern:
+                vitest_cmd.extend(["-t", spec.vitest_name_pattern])
             vitest_proc = run_cmd(vitest_cmd, cwd=rc_dir, env=pnpm_env)
             vitest_exit = vitest_proc.returncode
             if vitest_proc.returncode != 0 or not vitest_json.is_file():
@@ -1235,17 +1273,27 @@ def compare(
             vitest_report = json.loads(vitest_json.read_text(encoding="utf-8"))
             if not vitest_report.get("success") or vitest_report.get("numFailedTests") != 0:
                 raise VerifyError(f"vitest reported failures: {vitest_report}")
-            if vitest_report.get("numPendingTests", 0) != 0:
+            vitest_pending_count = int(vitest_report.get("numPendingTests", 0))
+            vitest_total_count = int(vitest_report.get("numTotalTests", 0))
+            if not spec.vitest_name_pattern and vitest_pending_count != 0:
                 raise VerifyError(f"vitest skipped mandatory tests: {vitest_report}")
             if vitest_report.get("numPassedTests") != spec.expected_vitest_count:
                 raise VerifyError(
                     f"vitest test count mismatch: passed {vitest_report.get('numPassedTests')}, expected {spec.expected_vitest_count}"
                 )
-            vitest_cases = [
+            all_assertions = [
                 {"fullName": a["fullName"], "status": a["status"]}
                 for suite in vitest_report.get("testResults", [])
                 for a in suite.get("assertionResults", [])
             ]
+            if spec.vitest_name_pattern:
+                vitest_cases = [a for a in all_assertions if a["status"] == "passed"]
+                if not any(spec.vitest_name_pattern in a["fullName"] for a in vitest_cases):
+                    raise VerifyError(
+                        f"vitest filtered run did not match pattern `{spec.vitest_name_pattern}`: {vitest_cases}"
+                    )
+            else:
+                vitest_cases = all_assertions
 
         type_probe_cmd: list[str] = []
         type_probe_exit: int | None = None
@@ -1290,7 +1338,7 @@ def compare(
             ts_driver = work_tmp / "ts-driver.mjs"
             (work_tmp / "reexport-consumer.mjs").write_text(TS_ERROR_REEXPORT_MJS, encoding="utf-8")
             ts_driver.write_text(TS_ERROR_DRIVER, encoding="utf-8")
-        elif spec.driver_kind == "cosmokit-misc":
+        elif spec.driver_kind in ("cosmokit-misc", "cosmokit-volatile"):
             probe_src = root / spec.probe_rel
             if not probe_src.is_file():
                 raise VerifyError(f"missing TS runtime probe `{probe_src}`")
@@ -1298,7 +1346,10 @@ def compare(
             ts_driver.write_bytes(probe_src.read_bytes())
         else:
             raise VerifyError(f"unknown TS driver kind `{spec.driver_kind}` for plan {spec.plan_id}")
-        ts_proc = run_cmd(["node", str(ts_driver)], cwd=work_tmp if spec.driver_kind == "cosmokit-misc" else rc_dir)
+        ts_proc = run_cmd(
+            ["node", str(ts_driver)],
+            cwd=work_tmp if spec.driver_kind in ("cosmokit-misc", "cosmokit-volatile") else rc_dir,
+        )
         if ts_proc.returncode != 0:
             raise VerifyError(f"TS trace driver failed (exit {ts_proc.returncode}):\n{ts_proc.stdout}\n{ts_proc.stderr}")
         ts_traces, ts_cases = parse_trace_output(ts_proc.stdout, spec.expected_auto_cases)
@@ -1397,6 +1448,8 @@ def compare(
                 "probe_sha256": source_check.get("probe_sha256"),
             },
             "vitest_cases": vitest_cases,
+            "vitest_pending_count": vitest_pending_count,
+            "vitest_total_count": vitest_total_count,
             "ts_cases": ts_cases,
             "auto_cases": auto_cases,
             "trace_steps_compared": len(ts_traces),

@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-004
-status: drafting
+status: in-progress
 feature_name: CosmoKit Volatile 配置快照与引用更新
 author: [Codex]
 created_at: 2026-12-13
 updated_at: 2026-12-13
 plan_revision: 1
-current_step: 0
+current_step: 4
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components: []
@@ -93,16 +93,17 @@ python tools/dsh/verify.py compare 004 --repo D:/github/deepseek-harness
 
 工作树 `D:/autostack/.wt/musk-004/auto-musk`，分支 `plan-004-dev`。登记以下任务号。Flash 指 DeepSeek Flash，仅在输入与预期已冻结时派工。
 
-- [ ] T-01 核心负责人，前置PLAN-001 和 PLAN-003。核对原始协议键、共享身份和冻结策略，实编引用、递归类型与拷贝探针并绑定 003 的可复用表示。记录实测或最小阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 定型后 Flash，前置 T-01。新增 vendor/cosmokit/tests/volatile.spec.at 和差分输入，映射上游第 121 行用例及快照相关断言，逐条登记 V-01～04（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。实现 volatile.at，接入双模块调用者、快照与按路径枚举，证明同一目标引用可正确更新。逐分支核对 V-01～04（owner_stage: work，AC-01～03）。
-- [ ] T-04 Flash 整理，核心负责人核签，前置 T-03。跑 §6 全部命令和负控，补全映射、许可及 SD-01，附来源和失败差异报告（owner_stage: work，AC-01～04）。
+- [x] T-01 核心负责人，前置PLAN-001 和 PLAN-003。核对原始协议键、共享身份和冻结策略，实编引用、递归类型与拷贝探针并绑定 003 的可复用表示。记录实测或最小阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 定型后 Flash，前置 T-01。新增 vendor/cosmokit/tests/volatile.spec.at 和差分输入，映射上游第 121 行用例及快照相关断言，逐条登记 V-01～04（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。实现 volatile.at，接入双模块调用者、快照与按路径枚举，证明同一目标引用可正确更新。逐分支核对 V-01～04（owner_stage: work，AC-01～03）。
+- [x] T-04 Flash 整理，核心负责人核签，前置 T-03。跑 §6 全部命令和负控，补全映射、许可及 SD-01，附来源和失败差异报告（owner_stage: work，AC-01～04）。
 - [ ] T-05 独立复审，前置 T-04。绑定提交与计划修订，重放 §6。用共享环、多次提交与失败候选独立复验，核对原测可直接覆盖的范围和待集成部分，给出逐项结论（owner_stage: review，AC-01～04）。
 - [ ] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后核实 guard，快进、落地复验、发布报告、回标、归档至当前代 archived/ 并清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-13，stage: new，PLAN-004 r1，outcome: pass，next: 核实PLAN-001 和 PLAN-003的交付证据后进入 work T-01。已核对冻结源码身份和计划边界，双端测试和正式复审待执行。
+- 2026-12-13，stage: work (T-01～T-04)，PLAN-004 r1，outcome: pass，next: 提交 `plan-004-dev` 后进入 `T-05` 独立复审。完成 `vendor/cosmokit/src/misc.at` 容器堆索引无环装箱（`JS_BOX_REF` / `JS_FROZEN_ARRAY`，兼容 `A2xObject` 的 `ObjectCycle` 守卫）、`vendor/cosmokit/src/volatile.at`、`vendor/cosmokit/tests/{volatile.spec.at,volatile_consumer.at}`、`tools/dsh/probes/{cosmokit-volatile.ts,cosmokit-volatile-types.ts}`、`tools/dsh/verify.py` Plan 004 扩展、`upstream/dsh.lock`、`upstream/maps/vendor/cosmokit/src/volatile.toml`（含 17 条原测断言逐项去向表）、`tests/test_dsh_004_cosmokit_volatile.py` 及 `SD-01` 更新。
 
 ## 10. 待澄清事项
 

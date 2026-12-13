@@ -1,0 +1,407 @@
+// Differential spec suite for PLAN-004 (CosmoKit volatile).
+// Imports `misc`, `volatile`, and `volatile_consumer` without duplicating library logic.
+
+use misc.JS_UNDEFINED
+use misc.JsVal
+use misc.int_to_str
+use volatile.VolatileSnapshot
+use volatile.Volatile
+use volatile.VolatileEntry
+use volatile.volatile_entry_path
+use volatile.volatile_entry_ref
+use volatile.create_volatile
+use volatile.create_volatile_typed
+use volatile.is_volatile
+use volatile.volatile_get
+use volatile.volatile_entries
+use volatile.update_volatile
+use volatile_consumer.make_foreign_volatile
+use volatile_consumer.commit_validated_candidate
+
+fn bool_str(b bool) Str {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+fn json_str(s Str) Str {
+    return "\"" + s + "\""
+}
+
+fn json_str_list(xs List<Str>) Str {
+    var out = "["
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + json_str(xs.get(i).clone())
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn json_entries_paths(entries List<VolatileEntry>) Str {
+    var out = "["
+    var i = 0
+    var n = entries.len()
+    while i < n {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + json_str_list(volatile_entry_path(entries, i))
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn tag_of(obj JsVal, seen List<dynamic>) Str {
+    var i = 0
+    var n = seen.len()
+    while i < n {
+        var existing dynamic = seen.get(i)
+        if obj.raw == existing {
+            return "obj#" + int_to_str(i)
+        }
+        i = i + 1
+    }
+    var id = seen.len()
+    seen.push(obj.raw)
+    return "obj#" + int_to_str(id)
+}
+
+fn emit_trace(json_body Str) void {
+    print("TRACE|" + json_body)
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_shared_containers_cycles_and_root"
+    var seen = List<dynamic>.new()
+
+    var init = JsVal.of_object()
+    init.set_str("nested", JsVal.of_str("value"))
+    var r = create_volatile(init)
+    var ref_tag = tag_of(r, seen)
+
+    var shared_box = JsVal.of_object_null_proto()
+    shared_box.set_str("live", r)
+
+    var list_arr = JsVal.of_array()
+    list_arr.arr_push(shared_box)
+    list_arr.arr_push(shared_box)
+
+    var config = JsVal.of_object()
+    config.set_str("list", list_arr)
+    config.set_str("opaque", JsVal.of_opaque("URL"))
+    config.set_str("plain", JsVal.of_str("value"))
+    config.set_str("self", config)
+
+    var entries = volatile_entries(config)
+    var refs_list = List<Str>.new()
+    var i = 0
+    var n = entries.len()
+    while i < n {
+        refs_list.push(tag_of(volatile_entry_ref(entries, i), seen))
+        i = i + 1
+    }
+    var ref0 = volatile_entry_ref(entries, 0)
+    var ref1 = volatile_entry_ref(entries, 1)
+    var nested_val = volatile_get(ref0).get_str("nested").as_str()
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"volatile_entries_shared_container\"" +
+        ",\"len\":" + int_to_str(n) +
+        ",\"paths\":" + json_entries_paths(entries) +
+        ",\"refs\":" + json_str_list(refs_list) +
+        ",\"same_ref\":" + bool_str(ref0.same_ref(ref1) && refs_list.get(0) == ref_tag) +
+        ",\"nested_val\":" + json_str(nested_val) + "}")
+
+    var root_entries = volatile_entries(r)
+    var prim_entries = volatile_entries(JsVal.of_str("plain"))
+    var opaque_entries = volatile_entries(JsVal.of_opaque("URL"))
+    var root0 = volatile_entry_ref(root_entries, 0)
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"volatile_entries_root_and_ignored\"" +
+        ",\"root_len\":" + int_to_str(root_entries.len()) +
+        ",\"root_path\":" + json_str_list(volatile_entry_path(root_entries, 0)) +
+        ",\"root_same\":" + bool_str(root0.same_ref(r)) +
+        ",\"prim_len\":" + int_to_str(prim_entries.len()) +
+        ",\"opaque_len\":" + int_to_str(opaque_entries.len()) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_snapshot_deep_copy_freeze_and_shared_subtrees"
+    var meta = JsVal.of_object_null_proto()
+    meta.set_str("count", JsVal.of_int(2))
+
+    var inner_item = JsVal.of_object()
+    inner_item.set_str("name", JsVal.of_str("init"))
+
+    var items = JsVal.of_array()
+    items.arr_push(JsVal.of_int(1))
+    items.arr_push(inner_item)
+
+    var input = JsVal.of_object()
+    input.set_str("items", items)
+    input.set_str("meta", meta)
+    input.set_str("opt", JsVal.of_undefined())
+    input.set_str("flag", JsVal.of_bool(false))
+    input.set_str("zero", JsVal.of_int(0))
+
+    var r = create_volatile(input)
+
+    items.arr_set(0, JsVal.of_int(99))
+    inner_item.set_str("name", JsVal.of_str("mutated"))
+    meta.set_str("count", JsVal.of_int(77))
+    input.set_str("extra", JsVal.of_str("added"))
+
+    var snap = volatile_get(r)
+    var snap_items = snap.get_str("items")
+    var snap_item0 = snap_items.arr_get(0).as_int()
+    var snap_item1 = snap_items.arr_get(1)
+    var snap_meta = snap.get_str("meta")
+
+    var root_blocked = false
+    try {
+        snap.set_str("opt", JsVal.of_str("changed"))
+    } catch _ {
+        root_blocked = true
+    }
+    var arr_blocked = false
+    try {
+        snap_items.arr_set(0, JsVal.of_int(555))
+    } catch _ {
+        arr_blocked = true
+    }
+    var nested_blocked = false
+    try {
+        snap_meta.set_str("count", JsVal.of_int(888))
+    } catch _ {
+        nested_blocked = true
+    }
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"snapshot_deep_copy_and_freeze\"" +
+        ",\"snap_item0\":" + int_to_str(snap_item0) +
+        ",\"snap_item1_name\":" + json_str(snap_item1.get_str("name").as_str()) +
+        ",\"snap_meta_count\":" + int_to_str(snap_meta.get_str("count").as_int()) +
+        ",\"opt_undef\":" + bool_str(snap.get_str("opt").tag() == JS_UNDEFINED) +
+        ",\"flag\":" + bool_str(snap.get_str("flag").as_bool()) +
+        ",\"zero\":" + int_to_str(snap.get_str("zero").as_int()) +
+        ",\"has_extra\":" + bool_str(snap.has_own(misc.JsKey.str("extra"))) +
+        ",\"root_frozen\":" + bool_str(snap.is_frozen()) +
+        ",\"arr_frozen\":" + bool_str(snap_items.is_frozen()) +
+        ",\"nested_frozen\":" + bool_str(snap_item1.is_frozen() && snap_meta.is_frozen()) +
+        ",\"root_write_blocked\":" + bool_str(root_blocked) +
+        ",\"arr_write_blocked\":" + bool_str(arr_blocked) +
+        ",\"nested_write_blocked\":" + bool_str(nested_blocked) +
+        ",\"input_item0\":" + int_to_str(items.arr_get(0).as_int()) +
+        ",\"input_meta_count\":" + int_to_str(meta.get_str("count").as_int()) + "}")
+
+    var leaf = JsVal.of_object()
+    leaf.set_str("tag", JsVal.of_str("leaf"))
+    var dag = JsVal.of_object()
+    dag.set_str("a", leaf)
+    dag.set_str("b", leaf)
+    var dag_ref = create_volatile(dag)
+    leaf.set_str("tag", JsVal.of_str("after"))
+    var dag_snap = volatile_get(dag_ref)
+    var dag_a = dag_snap.get_str("a")
+    var dag_b = dag_snap.get_str("b")
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"snapshot_shared_sibling_dag\"" +
+        ",\"a_tag\":" + json_str(dag_a.get_str("tag").as_str()) +
+        ",\"b_tag\":" + json_str(dag_b.get_str("tag").as_str()) +
+        ",\"a_frozen\":" + bool_str(dag_a.is_frozen()) +
+        ",\"b_frozen\":" + bool_str(dag_b.is_frozen()) +
+        ",\"leaf_tag_mutated\":" + json_str(leaf.get_str("tag").as_str()) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_3() void {
+    var c = "case_3_v02_snapshot_rejections_exact_errors"
+
+    var err_fn = ""
+    try {
+        var o = JsVal.of_object()
+        o.set_str("fn", JsVal.of_func(1, "f"))
+        create_volatile(o)
+    } catch e {
+        err_fn = e
+    }
+
+    var err_obj_cycle = ""
+    try {
+        var cyc = JsVal.of_object()
+        cyc.set_str("self", cyc)
+        create_volatile(cyc)
+    } catch e {
+        err_obj_cycle = e
+    }
+
+    var err_arr_cycle = ""
+    try {
+        var arr = JsVal.of_array()
+        arr.arr_push(arr)
+        create_volatile(arr)
+    } catch e {
+        err_arr_cycle = e
+    }
+
+    var err_date = ""
+    try {
+        var od = JsVal.of_object()
+        od.set_str("when", JsVal.of_date(0))
+        create_volatile(od)
+    } catch e {
+        err_date = e
+    }
+
+    var err_custom = ""
+    try {
+        var proto = JsVal.of_object()
+        var custom = JsVal.of_object_with_proto(proto)
+        custom.set_str("x", JsVal.of_int(1))
+        var oc = JsVal.of_object()
+        oc.set_str("box", custom)
+        create_volatile(oc)
+    } catch e {
+        err_custom = e
+    }
+
+    var err_nested_vol = ""
+    try {
+        var onv = JsVal.of_object()
+        onv.set_str("inner", create_volatile(JsVal.of_int(1)))
+        create_volatile(onv)
+    } catch e {
+        err_nested_vol = e
+    }
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"snapshot_rejections\"" +
+        ",\"err_fn\":" + json_str(err_fn) +
+        ",\"err_obj_cycle\":" + json_str(err_obj_cycle) +
+        ",\"err_arr_cycle\":" + json_str(err_arr_cycle) +
+        ",\"err_date\":" + json_str(err_date) +
+        ",\"err_custom\":" + json_str(err_custom) +
+        ",\"err_nested_vol\":" + json_str(err_nested_vol) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v03_update_identity_old_snapshot_and_rejected_candidate"
+    var seen = List<dynamic>.new()
+
+    var init = JsVal.of_object()
+    init.set_str("count", JsVal.of_int(1))
+    init.set_str("tag", JsVal.of_str("v1"))
+    var target = create_volatile(init)
+    var target_tag0 = tag_of(target, seen)
+    var old_snap = volatile_get(target)
+    var old_snap_tag = tag_of(old_snap, seen)
+
+    // Exercise compile-time typed Volatile<int> and VolatileSnapshot<int> wrappers too.
+    var typed_ref = create_volatile_typed<int>(init)
+    var snap_wrap = VolatileSnapshot<int>.from_value(typed_ref.get().get_str("count").as_int())
+    if snap_wrap.value != 1 {
+        fail("unexpected wrapped count")
+    }
+
+    var v2 = JsVal.of_object()
+    v2.set_str("count", JsVal.of_int(2))
+    v2.set_str("tag", JsVal.of_str("v2"))
+    var src = create_volatile(v2)
+    update_volatile(target, src)
+
+    var snap_a = volatile_get(target)
+    var snap_b = volatile_get(target)
+    var snap_a_tag = tag_of(snap_a, seen)
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"update_commits_and_keeps_identity\"" +
+        ",\"same_target_ref\":" + bool_str(tag_of(target, seen) == target_tag0) +
+        ",\"old_count\":" + int_to_str(old_snap.get_str("count").as_int()) +
+        ",\"old_tag\":" + json_str(old_snap.get_str("tag").as_str()) +
+        ",\"old_still_distinct\":" + bool_str(snap_a_tag != old_snap_tag) +
+        ",\"new_count\":" + int_to_str(snap_a.get_str("count").as_int()) +
+        ",\"new_tag\":" + json_str(snap_a.get_str("tag").as_str()) +
+        ",\"twice_get_same_snap\":" + bool_str(tag_of(snap_b, seen) == snap_a_tag) + "}")
+
+    var v3 = JsVal.of_object()
+    v3.set_str("count", JsVal.of_int(3))
+    v3.set_str("tag", JsVal.of_str("v3"))
+    var src_next = create_volatile(v3)
+    update_volatile(src, src_next)
+    var after_src_update = volatile_get(target)
+
+    var bad_obj = JsVal.of_object()
+    bad_obj.set_str("bad", JsVal.of_func(1, "bad"))
+    var committed = commit_validated_candidate(target, bad_obj)
+    var after_fail = volatile_get(target)
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"source_isolation_and_failed_candidate\"" +
+        ",\"src_count\":" + int_to_str(volatile_get(src).get_str("count").as_int()) +
+        ",\"target_after_src_update\":" + int_to_str(after_src_update.get_str("count").as_int()) +
+        ",\"candidate_committed\":" + bool_str(committed) +
+        ",\"target_after_fail_count\":" + int_to_str(after_fail.get_str("count").as_int()) +
+        ",\"target_after_fail_tag\":" + json_str(after_fail.get_str("tag").as_str()) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_5() void {
+    var c = "case_5_v03_cross_module_protocol_and_spoof_rejection"
+    var seen = List<dynamic>.new()
+
+    var r = create_volatile(JsVal.of_int(10))
+
+    var f_init = JsVal.of_object()
+    f_init.set_str("v", JsVal.of_int(1))
+    var foreign = make_foreign_volatile(f_init)
+    var foreign_tag = tag_of(foreign, seen)
+
+    var spoof = JsVal.of_object()
+    spoof.set_str("cosmokit.volatile.write", JsVal.of_func(1, "spoof"))
+
+    var pair = JsVal.of_array()
+    pair.arr_push(foreign)
+    pair.arr_push(spoof)
+    var entries = volatile_entries(pair)
+
+    var v99 = JsVal.of_object()
+    v99.set_str("v", JsVal.of_int(99))
+    var src2 = create_volatile(v99)
+    update_volatile(foreign, src2)
+    var foreign_snap = volatile_get(foreign)
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"cross_module_and_spoof\"" +
+        ",\"is_vol_ref\":" + bool_str(is_volatile(r)) +
+        ",\"is_vol_foreign\":" + bool_str(is_volatile(foreign)) +
+        ",\"is_vol_spoof\":" + bool_str(is_volatile(spoof)) +
+        ",\"is_vol_null\":" + bool_str(is_volatile(JsVal.of_null())) +
+        ",\"is_vol_undef\":" + bool_str(is_volatile(JsVal.of_undefined())) +
+        ",\"is_vol_num\":" + bool_str(is_volatile(JsVal.of_int(123))) +
+        ",\"is_vol_str\":" + bool_str(is_volatile(JsVal.of_str("cosmokit.volatile.write"))) +
+        ",\"list_entries_len\":" + int_to_str(entries.len()) +
+        ",\"list_entry0_path\":" + json_str_list(volatile_entry_path(entries, 0)) +
+        ",\"list_entry0_same_foreign\":" + bool_str(tag_of(volatile_entry_ref(entries, 0), seen) == foreign_tag) +
+        ",\"foreign_after_v\":" + int_to_str(foreign_snap.get_str("v").as_int()) +
+        ",\"foreign_same_ref\":" + bool_str(tag_of(foreign, seen) == foreign_tag) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn main() int {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    run_case_5()
+    print("ALL_SPEC_PASS|5")
+    return 0
+}

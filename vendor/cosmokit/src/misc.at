@@ -11,6 +11,8 @@ pub const JS_ARRAY int = 5
 pub const JS_OBJECT int = 6
 pub const JS_FUNC int = 7
 pub const JS_SYMBOL int = 8
+const JS_FROZEN_ARRAY int = 9
+const JS_BOX_REF int = 99
 
 pub const OBJ_PLAIN int = 0
 pub const OBJ_DATE int = 1
@@ -20,6 +22,40 @@ pub const KEY_STR int = 0
 pub const KEY_SYM int = 1
 
 var _next_sym_id = 1
+var _js_heap List<dynamic> = List<dynamic>.new()
+
+fn alloc_container(obj dynamic) int {
+    var h = _js_heap
+    var cid = h.len()
+    obj.__cid = cid
+    h.push(obj)
+    _js_heap = h
+    return cid
+}
+
+fn load_container(cid int) dynamic {
+    var h = _js_heap
+    return h.get(cid)
+}
+
+pub fn box_js_val(v JsVal) dynamic {
+    var t = v.tag()
+    if t == JS_OBJECT || t == JS_ARRAY {
+        var cid int = v.raw.__cid
+        var bx dynamic = { "__tag": JS_BOX_REF, "cid": cid }
+        return bx
+    }
+    return v.raw
+}
+
+pub fn unbox_js_val(raw_val dynamic) JsVal {
+    var rt int = raw_val.__tag
+    if rt == JS_BOX_REF {
+        var cid int = raw_val.cid
+        return JsVal { raw: load_container(cid) }
+    }
+    return JsVal { raw: raw_val }
+}
 
 fn digit_char(d int) Str {
     if d == 0 { return "0" }
@@ -294,9 +330,11 @@ pub type JsVal {
         var items dynamic = { "__arr": true }
         var o dynamic = {
             "__tag": JS_ARRAY,
+            "__cid": -1,
             "len": 0,
             "items": items
         }
+        var _cid = alloc_container(o)
         return JsVal { raw: o }
     }
 
@@ -305,6 +343,7 @@ pub type JsVal {
         var d_nil dynamic = nil
         var o dynamic = {
             "__tag": JS_OBJECT,
+            "__cid": -1,
             "obj_kind": OBJ_PLAIN,
             "extensible": true,
             "frozen": false,
@@ -313,21 +352,44 @@ pub type JsVal {
             "prop_len": 0,
             "props": props
         }
+        var _cid = alloc_container(o)
         return JsVal { raw: o }
     }
 
     static fn of_object_with_proto(proto JsVal) JsVal {
         var props dynamic = { "__props": true }
+        var boxed_proto dynamic = box_js_val(proto)
         var o dynamic = {
             "__tag": JS_OBJECT,
+            "__cid": -1,
             "obj_kind": OBJ_PLAIN,
             "extensible": true,
             "frozen": false,
             "has_proto": true,
-            "proto": proto.raw,
+            "proto": boxed_proto,
             "prop_len": 0,
             "props": props
         }
+        var _cid = alloc_container(o)
+        return JsVal { raw: o }
+    }
+
+    static fn of_object_null_proto() JsVal {
+        var props dynamic = { "__props": true }
+        var d_nil dynamic = nil
+        var o dynamic = {
+            "__tag": JS_OBJECT,
+            "__cid": -1,
+            "obj_kind": OBJ_PLAIN,
+            "extensible": true,
+            "frozen": false,
+            "has_proto": false,
+            "null_proto": true,
+            "proto": d_nil,
+            "prop_len": 0,
+            "props": props
+        }
+        var _cid = alloc_container(o)
         return JsVal { raw: o }
     }
 
@@ -336,6 +398,7 @@ pub type JsVal {
         var d_nil dynamic = nil
         var o dynamic = {
             "__tag": JS_OBJECT,
+            "__cid": -1,
             "obj_kind": OBJ_DATE,
             "date_ms": ms,
             "extensible": true,
@@ -345,6 +408,7 @@ pub type JsVal {
             "prop_len": 0,
             "props": props
         }
+        var _cid = alloc_container(o)
         return JsVal { raw: o }
     }
 
@@ -353,6 +417,7 @@ pub type JsVal {
         var d_nil dynamic = nil
         var o dynamic = {
             "__tag": JS_OBJECT,
+            "__cid": -1,
             "obj_kind": OBJ_OPAQUE,
             "opaque_name": name.clone(),
             "extensible": true,
@@ -362,6 +427,7 @@ pub type JsVal {
             "prop_len": 0,
             "props": props
         }
+        var _cid = alloc_container(o)
         return JsVal { raw: o }
     }
 
@@ -387,6 +453,9 @@ pub type JsVal {
 
     fn tag() int {
         var t int = .raw.__tag
+        if t == JS_FROZEN_ARRAY {
+            return JS_ARRAY
+        }
         return t
     }
 
@@ -396,6 +465,18 @@ pub type JsVal {
         }
         var k int = .raw.obj_kind
         return k
+    }
+
+    fn has_custom_proto() bool {
+        if self.tag() != JS_OBJECT {
+            return false
+        }
+        var hp bool = .raw.has_proto
+        return hp
+    }
+
+    fn is_plain_or_null_proto() bool {
+        return self.tag() == JS_OBJECT && self.obj_kind() == OBJ_PLAIN && !self.has_custom_proto()
     }
 
     fn is_falsy() bool {
@@ -479,10 +560,14 @@ pub type JsVal {
 
     fn arr_push(v JsVal) {
         var r dynamic = .raw
+        var rt int = r.__tag
+        if rt == JS_FROZEN_ARRAY {
+            fail("TypeError: Cannot assign to read only property of frozen array")
+        }
         var n int = r.len
         var items dynamic = r.items
         var k = slot_key(n)
-        items[k] = v.raw
+        items[k] = box_js_val(v)
         r.len = n + 1
     }
 
@@ -494,13 +579,18 @@ pub type JsVal {
         var items dynamic = .raw.items
         var k = slot_key(idx)
         var r dynamic = items[k]
-        return JsVal { raw: r }
+        return unbox_js_val(r)
     }
 
     fn arr_set(idx int, v JsVal) {
-        var items dynamic = .raw.items
+        var r dynamic = .raw
+        var rt int = r.__tag
+        if rt == JS_FROZEN_ARRAY {
+            fail("TypeError: Cannot assign to read only property of frozen array")
+        }
+        var items dynamic = r.items
         var k = slot_key(idx)
-        items[k] = v.raw
+        items[k] = box_js_val(v)
     }
 
     fn prop_matches_entry(entry dynamic, key JsKey) bool {
@@ -557,7 +647,7 @@ pub type JsVal {
         var hp bool = .raw.has_proto
         if hp {
             var pr dynamic = .raw.proto
-            var p = JsVal { raw: pr }
+            var p = unbox_js_val(pr)
             return p.has_prop(key)
         }
         return false
@@ -572,12 +662,12 @@ pub type JsVal {
             var props dynamic = .raw.props
             var entry dynamic = props[slot_key(idx)]
             var v dynamic = entry.value
-            return JsVal { raw: v }
+            return unbox_js_val(v)
         }
         var hp bool = .raw.has_proto
         if hp {
             var pr dynamic = .raw.proto
-            var p = JsVal { raw: pr }
+            var p = unbox_js_val(pr)
             return p.get_prop(key)
         }
         return JsVal.of_undefined()
@@ -604,7 +694,7 @@ pub type JsVal {
                 }
                 return
             }
-            entry.value = item_val.raw
+            entry.value = box_js_val(item_val)
             return
         }
         var is_ext bool = r.extensible
@@ -619,7 +709,7 @@ pub type JsVal {
             "sym_global": key.sym_global,
             "sym_gkey": key.sym_gkey.clone(),
             "sym_desc": key.sym_desc.clone(),
-            "value": item_val.raw,
+            "value": box_js_val(item_val),
             "writable": writable,
             "enumerable": enumerable,
             "configurable": configurable,
@@ -673,12 +763,22 @@ pub type JsVal {
                 }
                 i = i + 1
             }
+        } else if self.tag() == JS_ARRAY {
+            var r dynamic = .raw
+            r.__tag = JS_FROZEN_ARRAY
         }
         return JsVal { raw: .raw }
     }
 
     fn is_frozen() bool {
-        if self.tag() != JS_OBJECT {
+        var rt int = .raw.__tag
+        if rt == JS_ARRAY {
+            return false
+        }
+        if rt == JS_FROZEN_ARRAY {
+            return true
+        }
+        if rt != JS_OBJECT {
             return true
         }
         var f bool = .raw.frozen
@@ -1060,10 +1160,10 @@ pub fn define_property(object JsVal, key JsKey, value JsVal) JsVal {
             if en || !wr {
                 fail("TypeError: Cannot redefine property")
             }
-            entry.value = value.raw
+            entry.value = box_js_val(value)
             return object
         }
-        entry.value = value.raw
+        entry.value = box_js_val(value)
         entry.writable = true
         entry.enumerable = false
         return object
@@ -1080,7 +1180,7 @@ pub fn define_property(object JsVal, key JsKey, value JsVal) JsVal {
         "sym_global": key.sym_global,
         "sym_gkey": key.sym_gkey.clone(),
         "sym_desc": key.sym_desc.clone(),
-        "value": value.raw,
+        "value": box_js_val(value),
         "writable": true,
         "enumerable": false,
         "configurable": false,
