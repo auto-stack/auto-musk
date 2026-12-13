@@ -216,6 +216,30 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         upstream_license_rel="vendor/cosmokit/LICENSE",
         ts_node_flags=("--experimental-transform-types",),
     ),
+    "008": PlanSpec(
+        plan_id="008",
+        lock_key="008",
+        map_rel="upstream/maps/vendor/cosmokit/src/types.toml",
+        target_module="types",
+        target_rel="vendor/cosmokit/src/types.at",
+        test_rel="vendor/cosmokit/tests/binary.spec.at",
+        upstream_filter="@deepseek-ai/cosmokit...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/cosmokit",
+        tsconfig_expected_path="./vendor/cosmokit/src",
+        expected_vitest_count=0,
+        expected_auto_cases=4,
+        extra_auto_modules=(
+            ("misc.at", "vendor/cosmokit/src/misc.at"),
+            ("binary_consumer.at", "vendor/cosmokit/tests/binary_consumer.at"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/cosmokit-binary.ts",
+        type_probe_rel="tools/dsh/probes/cosmokit-binary-types.ts",
+        upstream_license_rel="vendor/cosmokit/LICENSE",
+        ts_node_flags=("--experimental-transform-types",),
+    ),
 }
 
 
@@ -907,9 +931,19 @@ def scan_ts_imports(source_text: str) -> list[dict[str, str]]:
     return imports
 
 
+def _entry_applies_to_plan(entry: dict[str, Any], plan_id: str) -> bool:
+    if "plan" in entry:
+        return str(entry["plan"]) == plan_id
+    if "plans" in entry:
+        return plan_id in [str(x) for x in entry["plans"]]
+    return True
+
+
 def verify_symbol_presence(spec: PlanSpec, sym_map: dict[str, Any], ts_source: str, auto_source: str, auto_test: str, ts_test: str) -> list[str]:
     checked: list[str] = []
     for entry in sym_map.get("symbols", []):
+        if not _entry_applies_to_plan(entry, spec.plan_id):
+            continue
         up_full = entry["upstream"]
         tgt_full = entry["target"]
         up_leaf = up_full.split(".")[-1]
@@ -922,6 +956,8 @@ def verify_symbol_presence(spec: PlanSpec, sym_map: dict[str, Any], ts_source: s
         checked.append(f"{up_full} -> {tgt_full}")
 
     for entry in sym_map.get("tests", []):
+        if not _entry_applies_to_plan(entry, spec.plan_id):
+            continue
         up_name = entry["upstream"]
         tgt_name = entry["target"]
         if up_name not in ts_test:
@@ -1125,19 +1161,23 @@ def check_source(
     if sym_map.get("source_blob") != leaf_cfg["source_blob"]:
         raise VerifyError(f"map source_blob mismatch: {sym_map.get('source_blob')} != {leaf_cfg['source_blob']}")
 
+    plan_map_cfg = sym_map.get("plans", {}).get(spec.plan_id, sym_map)
     probe_sha256: str | None = None
     test_blob: str | None = leaf_cfg.get("test_blob")
     test_parts: list[str] = []
     if test_blob is not None:
-        if sym_map.get("test_blob") != test_blob:
-            raise VerifyError(f"map test_blob mismatch: {sym_map.get('test_blob')} != {test_blob}")
-        test_parts.append(git_blob_bytes(repo, commit, sym_map["test_path"]).decode("utf-8"))
+        map_test_blob = plan_map_cfg.get("test_blob", sym_map.get("test_blob"))
+        map_test_path = plan_map_cfg.get("test_path", sym_map.get("test_path"))
+        if map_test_blob != test_blob:
+            raise VerifyError(f"map test_blob mismatch: {map_test_blob} != {test_blob}")
+        test_parts.append(git_blob_bytes(repo, commit, map_test_path).decode("utf-8"))
     if spec.probe_rel:
         probe_rel = leaf_cfg.get("probe")
         if not probe_rel or probe_rel != spec.probe_rel:
             raise VerifyError(f"leaf {spec.lock_key} missing matching probe path: {probe_rel} != {spec.probe_rel}")
-        if sym_map.get("probe_path") != probe_rel:
-            raise VerifyError(f"map probe_path mismatch: {sym_map.get('probe_path')} != {probe_rel}")
+        map_probe_path = plan_map_cfg.get("probe_path", sym_map.get("probe_path"))
+        if map_probe_path != probe_rel:
+            raise VerifyError(f"map probe_path mismatch: {map_probe_path} != {probe_rel}")
         probe_file = root / probe_rel
         if not probe_file.is_file():
             raise VerifyError(f"missing local TS probe `{probe_file}`")

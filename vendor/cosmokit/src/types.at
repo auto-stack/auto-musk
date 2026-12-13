@@ -1,0 +1,404 @@
+// Pure Auto CosmoKit type-predicate and Binary utilities mirrored from deepseek-harness
+// `vendor/cosmokit/src/types.ts` (lines 1-101) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// PLAN-008 implements `is`, `Binary`, and the base64/hex helpers + aliases;
+// PLAN-009 adds `clone` and `deepEqual` in this same module.
+
+use misc.JS_ARRAY
+use misc.JS_FUNC
+use misc.JS_OBJECT
+use misc.JsKey
+use misc.JsVal
+use misc.OBJ_ARRAY_BUFFER
+use misc.OBJ_ARRAY_BUFFER_VIEW
+use misc.OBJ_DATE
+use misc.OBJ_PLAIN
+use misc.OBJ_REGEXP
+use misc.OBJ_SHARED_ARRAY_BUFFER
+use misc.OBJ_URL
+use misc.sym_to_string_tag
+
+const BASE64_ALPHA Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const HEX_DIGITS Str = "0123456789abcdef"
+
+pub fn is_global_constructor_name(type_name Str) bool {
+    if type_name == "Object" || type_name == "Function" || type_name == "Array" { return true }
+    if type_name == "Number" || type_name == "Boolean" || type_name == "String" { return true }
+    if type_name == "Symbol" || type_name == "BigInt" || type_name == "Date" { return true }
+    if type_name == "RegExp" || type_name == "Error" || type_name == "ArrayBuffer" { return true }
+    if type_name == "SharedArrayBuffer" || type_name == "DataView" || type_name == "Int8Array" { return true }
+    if type_name == "Uint8Array" || type_name == "Uint8ClampedArray" || type_name == "Int16Array" { return true }
+    if type_name == "Uint16Array" || type_name == "Int32Array" || type_name == "Uint32Array" { return true }
+    if type_name == "Float32Array" || type_name == "Float64Array" || type_name == "Map" { return true }
+    if type_name == "Set" || type_name == "WeakMap" || type_name == "WeakSet" { return true }
+    if type_name == "Promise" || type_name == "URL" || type_name == "Buffer" { return true }
+    return false
+}
+
+fn instance_matches_global_ctor(type_name Str, item JsVal) bool {
+    if !is_global_constructor_name(type_name) {
+        return false
+    }
+    var t = item.tag()
+    if t != JS_OBJECT && t != JS_ARRAY && t != JS_FUNC {
+        return false
+    }
+    if t == JS_OBJECT {
+        var np_flag bool = false
+        if item.obj_kind() == OBJ_PLAIN {
+            var np bool = item.raw.null_proto
+            np_flag = np
+        }
+        if type_name == "Object" {
+            return !np_flag
+        }
+        if item.is_cross_realm() {
+            return false
+        }
+        var ok = item.obj_kind()
+        if type_name == "Date" { return ok == OBJ_DATE }
+        if type_name == "RegExp" { return ok == OBJ_REGEXP }
+        if type_name == "URL" { return ok == OBJ_URL }
+        if type_name == "ArrayBuffer" { return ok == OBJ_ARRAY_BUFFER }
+        if type_name == "SharedArrayBuffer" { return ok == OBJ_SHARED_ARRAY_BUFFER }
+        if ok == OBJ_ARRAY_BUFFER_VIEW {
+            var vn = item.view_name()
+            if vn == type_name {
+                return true
+            }
+            if vn == "Buffer" && type_name == "Uint8Array" {
+                return true
+            }
+            return false
+        }
+        return false
+    }
+    if t == JS_ARRAY {
+        return type_name == "Array" || type_name == "Object"
+    }
+    if t == JS_FUNC {
+        return type_name == "Function" || type_name == "Object"
+    }
+    return false
+}
+
+// Type check predicate matching TS `is(type, value)`:
+// (type in globalThis && value instanceof globalThis[type]) || Object.prototype.toString.call(value).slice(8, -1) === type
+pub fn is_val(type_name Str, item JsVal) bool {
+    if instance_matches_global_ctor(type_name, item.share()) {
+        return true
+    }
+    var tag_name = item.to_string_tag()
+    return tag_name == type_name
+}
+
+pub fn is_type(type_name Str, item JsVal) bool {
+    return is_val(type_name, item.share())
+}
+
+// Curried predicate factory matching 1-arg `is(type)`.
+pub fn is_pred(type_name Str) fn(JsVal) bool {
+    return move (item JsVal) => is_val(type_name, item.share())
+}
+
+pub fn is_array_buffer_like(source JsVal) bool {
+    return is_type("ArrayBuffer", source.share()) || is_type("SharedArrayBuffer", source.share())
+}
+
+pub fn is_array_buffer_source(source JsVal) bool {
+    return is_array_buffer_like(source.share()) || source.is_array_buffer_view()
+}
+
+fn base64_digit_val(cp int) int {
+    if cp >= 65 && cp <= 90 {
+        return cp - 65
+    }
+    if cp >= 97 && cp <= 122 {
+        return cp - 71
+    }
+    if cp >= 48 && cp <= 57 {
+        return cp + 4
+    }
+    if cp == 43 {
+        return 62
+    }
+    if cp == 47 {
+        return 63
+    }
+    return -1
+}
+
+fn hex_digit_val(cp int) int {
+    if cp >= 48 && cp <= 57 {
+        return cp - 48
+    }
+    if cp >= 65 && cp <= 70 {
+        return cp - 55
+    }
+    if cp >= 97 && cp <= 102 {
+        return cp - 87
+    }
+    return -1
+}
+
+fn encode_base64_bytes(bytes List<int>) Str {
+    var alpha = BASE64_ALPHA
+    var n = bytes.len()
+    var out = ""
+    var i = 0
+    while i < n {
+        var b0 = bytes.get(i)
+        var b1 = 0
+        var b2 = 0
+        var remain = n - i
+        if remain >= 2 {
+            b1 = bytes.get(i + 1)
+        }
+        if remain >= 3 {
+            b2 = bytes.get(i + 2)
+        }
+        var triple = b0 * 65536 + b1 * 256 + b2
+        var c0 = (triple / 262144) % 64
+        var c1 = (triple / 4096) % 64
+        var c2 = (triple / 64) % 64
+        var c3 = triple % 64
+        out = out + alpha.slice(c0, c0 + 1)
+        out = out + alpha.slice(c1, c1 + 1)
+        if remain >= 2 {
+            out = out + alpha.slice(c2, c2 + 1)
+        } else {
+            out = out + "="
+        }
+        if remain >= 3 {
+            out = out + alpha.slice(c3, c3 + 1)
+        } else {
+            out = out + "="
+        }
+        i = i + 3
+    }
+    return out
+}
+
+fn decode_base64_node_tolerant(source Str) List<int> {
+    var vals = List<int>.new()
+    var n = source.len()
+    var i = 0
+    while i < n {
+        var cp = source.char_at(i).to_codepoint()
+        if cp == 61 {
+            break
+        }
+        var dv = base64_digit_val(cp)
+        if dv >= 0 {
+            vals.push(dv)
+        }
+        i = i + 1
+    }
+    var out = List<int>.new()
+    var vn = vals.len()
+    var idx = 0
+    while idx + 1 < vn {
+        var d0 = vals.get(idx)
+        var d1 = vals.get(idx + 1)
+        out.push((d0 * 4) + (d1 / 16))
+        if idx + 2 < vn {
+            var d2 = vals.get(idx + 2)
+            out.push(((d1 % 16) * 16) + (d2 / 4))
+            if idx + 3 < vn {
+                var d3 = vals.get(idx + 3)
+                out.push(((d2 % 4) * 64) + d3)
+            }
+        }
+        idx = idx + 4
+    }
+    return out
+}
+
+fn decode_base64_atob_strict(source Str) List<int> {
+    // Strip ASCII whitespace (\t, \n, \f, \r, ' ') per WHATWG forgiving-base64.
+    var clean = List<int>.new()
+    var n = source.len()
+    var i = 0
+    while i < n {
+        var cp = source.char_at(i).to_codepoint()
+        if cp != 9 && cp != 10 && cp != 12 && cp != 13 && cp != 32 {
+            clean.push(cp)
+        }
+        i = i + 1
+    }
+    var m = clean.len()
+    if m % 4 == 0 {
+        if m > 0 && clean.get(m - 1) == 61 {
+            m = m - 1
+            if m > 0 && clean.get(m - 1) == 61 {
+                m = m - 1
+            }
+        }
+    }
+    if m % 4 == 1 {
+        fail("InvalidCharacterError: The string to be decoded is not correctly encoded.")
+    }
+    var vals = List<int>.new()
+    var k = 0
+    while k < m {
+        var dv = base64_digit_val(clean.get(k))
+        if dv < 0 {
+            fail("InvalidCharacterError: The string to be decoded is not correctly encoded.")
+        }
+        vals.push(dv)
+        k = k + 1
+    }
+    var out = List<int>.new()
+    var idx = 0
+    while idx + 1 < m {
+        var d0 = vals.get(idx)
+        var d1 = vals.get(idx + 1)
+        out.push((d0 * 4) + (d1 / 16))
+        if idx + 2 < m {
+            var d2 = vals.get(idx + 2)
+            out.push(((d1 % 16) * 16) + (d2 / 4))
+            if idx + 3 < m {
+                var d3 = vals.get(idx + 3)
+                out.push(((d2 % 4) * 64) + d3)
+            }
+        }
+        idx = idx + 4
+    }
+    return out
+}
+
+fn encode_hex_bytes(bytes List<int>) Str {
+    var digits = HEX_DIGITS
+    var n = bytes.len()
+    var out = ""
+    var i = 0
+    while i < n {
+        var b = bytes.get(i)
+        var hi = (b / 16) % 16
+        var lo = b % 16
+        out = out + digits.slice(hi, hi + 1) + digits.slice(lo, lo + 1)
+        i = i + 1
+    }
+    return out
+}
+
+fn decode_hex_node(source Str) List<int> {
+    var out = List<int>.new()
+    var n = source.len()
+    var i = 0
+    while i + 1 < n {
+        var d0 = hex_digit_val(source.char_at(i).to_codepoint())
+        var d1 = hex_digit_val(source.char_at(i + 1).to_codepoint())
+        if d0 < 0 || d1 < 0 {
+            break
+        }
+        out.push(d0 * 16 + d1)
+        i = i + 2
+    }
+    return out
+}
+
+fn decode_hex_fallback(source Str) List<int> {
+    var out = List<int>.new()
+    var n = source.len() - (source.len() % 2)
+    var i = 0
+    while i < n {
+        var d0 = hex_digit_val(source.char_at(i).to_codepoint())
+        var d1 = hex_digit_val(source.char_at(i + 1).to_codepoint())
+        var bv = 0
+        if d0 >= 0 {
+            if d1 >= 0 {
+                bv = d0 * 16 + d1
+            } else {
+                // JS parseInt("1z", 16) parses prefix before invalid digit => 1
+                bv = d0
+            }
+        }
+        out.push(bv)
+        i = i + 2
+    }
+    return out
+}
+
+pub type Binary {
+    static fn is_binary(source JsVal) bool {
+        return is_array_buffer_like(source.share())
+    }
+
+    static fn is_source(source JsVal) bool {
+        return is_array_buffer_source(source.share())
+    }
+
+    static fn from_source(source JsVal) JsVal {
+        if source.is_array_buffer_view() {
+            var bytes = source.buffer_bytes()
+            var backing = source.view_backing()
+            if backing.is_shared_array_buffer() {
+                return JsVal.of_shared_array_buffer(bytes)
+            }
+            return JsVal.of_array_buffer(bytes)
+        }
+        return source
+    }
+
+    static fn to_base64_with_env(source JsVal, _has_buffer bool) Str {
+        var buf = Binary.from_source(source.share())
+        return encode_base64_bytes(buf.buffer_bytes())
+    }
+
+    static fn to_base64(source JsVal) Str {
+        return Binary.to_base64_with_env(source.share(), true)
+    }
+
+    static fn from_base64_with_env(source Str, has_buffer bool) JsVal {
+        if has_buffer {
+            var bytes = decode_base64_node_tolerant(source)
+            return JsVal.of_array_buffer(bytes)
+        }
+        var bytes = decode_base64_atob_strict(source)
+        var backing = JsVal.of_array_buffer(bytes)
+        var bl = backing.buffer_byte_length()
+        return JsVal.of_view("Uint8Array", backing, 0, bl)
+    }
+
+    static fn from_base64(source Str) JsVal {
+        return Binary.from_base64_with_env(source, true)
+    }
+
+    static fn to_hex_with_env(source JsVal, _has_buffer bool) Str {
+        var buf = Binary.from_source(source.share())
+        return encode_hex_bytes(buf.buffer_bytes())
+    }
+
+    static fn to_hex(source JsVal) Str {
+        return Binary.to_hex_with_env(source.share(), true)
+    }
+
+    static fn from_hex_with_env(source Str, has_buffer bool) JsVal {
+        if has_buffer {
+            var bytes = decode_hex_node(source)
+            return JsVal.of_array_buffer(bytes)
+        }
+        var bytes = decode_hex_fallback(source)
+        return JsVal.of_array_buffer(bytes)
+    }
+
+    static fn from_hex(source Str) JsVal {
+        return Binary.from_hex_with_env(source, true)
+    }
+}
+
+pub fn array_buffer_to_base64(source JsVal) Str {
+    return Binary.to_base64(source.share())
+}
+
+pub fn base64_to_array_buffer(source Str) JsVal {
+    return Binary.from_base64(source)
+}
+
+pub fn array_buffer_to_hex(source JsVal) Str {
+    return Binary.to_hex(source.share())
+}
+
+pub fn hex_to_array_buffer(source Str) JsVal {
+    return Binary.from_hex(source)
+}
