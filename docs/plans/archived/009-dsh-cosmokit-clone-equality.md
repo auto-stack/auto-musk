@@ -36,7 +36,7 @@ Windows x64 首验，Auto 原生 A2R、Node/TypeScript、Python 3.11+。复用 `
 
 ## 4. 需求分析与背景调查
 
-[设计 014](../designs/014-native-harness.md) · [R2-A 路线](../roadmaps/native-harness.md#r2-a) · [冻结源码](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/vendor/cosmokit/src/types.ts)
+[设计 014](../../designs/014-native-harness.md) · [R2-A 路线](../../roadmaps/native-harness.md#r2-a) · [冻结源码](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/vendor/cosmokit/src/types.ts)
 
 - 基线为 auto-musk `1d6b48c`。调度前置为 003、004、005、007、008。实施前核对前置提交、实际 Auto API 和验证器变化。
 - DSH `dsh-v0.2.2-rc.5`，源文件 `vendor/cosmokit/src/types.ts`，Git blob `0aab4420c16776750ae4c5891ec3d6c3a1a8231b`。
@@ -106,8 +106,8 @@ python -B -m unittest -v tests/test_dsh_009_cosmokit_clone_equality.py
   - 纯 Auto 完成（未修改 `auto-lang`）：于 `vendor/cosmokit/src/misc.at` 增补 WHATWG `normalize_url_href`、规范 RegExp flags（`dgimsuvy`）、`date_is_nan`/`of_invalid_date`、`has_null_proto`/`get_proto`/`container_id`、`own_keys` 及零求值访问器描述符（`define_accessor` / `define_data_descriptor`）；于 `vendor/cosmokit/src/types.at` 实现 `clone`（特殊类型先于 `refs` 缓存、循环引用/别名保留、稀疏槽与尾空洞、原型/不可枚举/Symbol/零求值访问器拷贝）与 `deep_equal`（`js_strict_equal`、`is_volatile`、`strict` 空值区分、`ancestors` 栈及时移除、`Array`/`Date`/`URL`/`RegExp`/`ArrayBufferLike`/严格原型护栏）。
   - 消费者与原测接回：`clone_equality_consumer.at` 对齐 `vendor/loader/src/config/entry.ts:180,186` 两层比较及 `vendor/schemastery/src/index.ts:542` `clone(fallback)`；`verify.py` 新增 `vitest_name_patterns` 多过滤运行与 `expected_vitest_total_count=17` 校验，并同步为 `PLAN_SPECS["008"]` 补充 `volatile.at` 依赖模块。
   - 实测与回归：`check-source 009` PASS（`manifests=397 vendor=9 symbols=2`），`compare 009` PASS（`vitest=2/2` / 总 17、`type_probe=0`、`auto_cases=4`、`traces=4`、`first_diff=null`），`unittest tests/test_dsh_009_cosmokit_clone_equality.py` 6/6 OK（含 3 项 `V-04` 必测变体）；`003`/`004`/`005`/`007`/`008` `check-source` & `compare` 与 `unittest test_dsh_001` + `test_dsh_008` 15/15 OK。
-- 2026-12-14，stage: review (T-05 通过)，`reviewed_commit: d77669a14b310a732523396125ba4e5a83268492`，`outcome: pass`，`blocking_findings: 0`（详参 [复审报告](../reviews/009-dsh-cosmokit-clone-equality.md)）。
-- 2026-12-14，stage: merge (T-06)，发布 [交付报告](../reports/009-dsh-cosmokit-clone-equality.md)、回标路线 `PLAN-009` 已完成并归档至 `docs/plans/archived/009-dsh-cosmokit-clone-equality.md`。
+- 2026-12-14，stage: review (T-05 通过)，`reviewed_commit: d77669a14b310a732523396125ba4e5a83268492`，`outcome: pass`，`blocking_findings: 0`（详参 [复审报告](../../reviews/009-dsh-cosmokit-clone-equality.md)）。
+- 2026-12-14，stage: merge (T-06)，发布 [交付报告](../../reports/009-dsh-cosmokit-clone-equality.md)、回标路线 `PLAN-009` 已完成并归档至 `docs/plans/archived/009-dsh-cosmokit-clone-equality.md`。
 
 ## 10. 待澄清事项
 

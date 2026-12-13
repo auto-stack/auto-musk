@@ -15,7 +15,7 @@ blocking_findings: 0
 
 > **复审结论**：**`outcome: pass`**（`reviewed_commit: b114df74015a730270e723a399183e5216308a39`，`plan_revision: 1`，`blocking_findings: 0`，无 S1–S3 阻塞项，仅 1 项 S4 非阻塞提示）。
 
-- **Plan**：[005-dsh-cosmokit-array.md](../plans/005-dsh-cosmokit-array.md)（`plan_id: PLAN-005`，`plan_revision: 1`，`status: in-progress`，`current_step: 4 / 6`）
+- **Plan**：[005-dsh-cosmokit-array.md](../plans/archived/005-dsh-cosmokit-array.md)（`plan_id: PLAN-005`，`plan_revision: 1`，`status: in-progress`，`current_step: 4 / 6`）
 - **复审任务**：T-05（`owner_stage: review`，AC-01～04、V-01～05）
 - **Worktree**：`D:/autostack/.wt/musk-005/auto-musk`（分支 `plan-005-dev`）
 - **reviewed_commit / reviewed_sha**：`b114df74015a730270e723a399183e5216308a39`（`feat(dsh-005): port vendor/cosmokit/src/array.ts to pure Auto with TS/Auto parity verification`，13 files changed, +1356/-17）

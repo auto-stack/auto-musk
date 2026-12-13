@@ -17,7 +17,7 @@ reviewed_at: 2026-12-14
 
 > **复审结论**：**`outcome: pass`**（`reviewed_commit: 9c4dd37070565e3103537415216eda0bfaca158a`，`plan_revision: 1`，`blocking_findings: 0`，无 S1–S3 阻塞项，仅 3 项 S4 非阻塞提示）。
 
-- **Plan**：[008-dsh-cosmokit-binary.md](../plans/008-dsh-cosmokit-binary.md)（`plan_id: PLAN-008`，`plan_revision: 1`，`status: in_review`，`current_step: 4 / 6`）
+- **Plan**：[008-dsh-cosmokit-binary.md](../plans/archived/008-dsh-cosmokit-binary.md)（`plan_id: PLAN-008`，`plan_revision: 1`，`status: in_review`，`current_step: 4 / 6`）
 - **复审任务**：T-05（`owner_stage: review`，AC-01～04、V-01～05）
 - **Worktree**：`D:/autostack/.wt/musk-008/auto-musk`（分支 `plan-008-dev`）
 - **reviewed_commit / reviewed_sha**：`9c4dd37070565e3103537415216eda0bfaca158a`（`feat(dsh-008): port cosmokit is and Binary with dual Buffer/fallback parity`，12 files changed, +1731/-12）

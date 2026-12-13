@@ -36,7 +36,7 @@ Windows x64 首验，Auto 原生 A2R、Node/TypeScript、Python 3.11+。复用 `
 
 ## 4. 需求分析与背景调查
 
-[设计 014](../designs/014-native-harness.md) · [R2-A 路线](../roadmaps/native-harness.md#r2-a) · [冻结源码](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/vendor/cosmokit/src/types.ts)
+[设计 014](../../designs/014-native-harness.md) · [R2-A 路线](../../roadmaps/native-harness.md#r2-a) · [冻结源码](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/vendor/cosmokit/src/types.ts)
 
 - 基线为 auto-musk `1d6b48c`。调度前置为 005 的值表示、006 的 TS 变换入口，排在 007 后。实施前核对前置提交、实际 Auto API 和验证器变化。
 - DSH `dsh-v0.2.2-rc.5`，源文件 `vendor/cosmokit/src/types.ts`，Git blob `0aab4420c16776750ae4c5891ec3d6c3a1a8231b`。
@@ -106,8 +106,8 @@ python -B -m unittest -v tests/test_dsh_008_cosmokit_binary.py
   - 上游语言缺口闭环：于 `D:/autostack/auto-lang` `35384d801107f9e03797cfd821ad77ee62495df4` 修复 `lower_coll.rs` `CreateClosure` `CaptureMode::Move` 捕获 `Str` 与 `CallClosure` 字面量/视图提升并重建 `auto.exe`；新增单测 `crates/a2x-rust/tests/dsh_008_closure_move_str.rs` 通过，`cargo test -p ace-a2x-rust` 退出 0。
   - 值模型与关键字处理：于 `vendor/cosmokit/src/misc.at` 扩充 `OBJ_ARRAY_BUFFER`..`OBJ_URL`、`sym_to_string_tag()` 与视图切片；`types.at` 内因 `is` 为 Auto 保留字映射为 `is_type` / `Binary.is_binary`。实测并修正 `is('Boolean', false)`/`is('Number', 0)`/`is('String', '')` 与 `fromHex` 无 `Buffer` 回退返回 `ArrayBuffer` 语义。
   - 双端与回归验证：`check-source 008` PASS（`manifests=397 vendor=9 symbols=14`），`compare 008` PASS（`auto_cases=4 traces=4`，`type_probe=0`，`first_diff=None`），`unittest tests/test_dsh_008_cosmokit_binary.py` 7/7 OK（含 3 项 V-04 必测变体）；`003`～`007` `check-source` 与 `compare` 全部 PASS。
-- 2026-12-14，stage: review (T-05 通过)，`reviewed_commit: 9c4dd37070565e3103537415216eda0bfaca158a`，`outcome: pass`，`blocking_findings: 0`（详参 [复审报告](../reviews/008-dsh-cosmokit-binary.md)）。
-- 2026-12-14，stage: merge (T-06)，发布 [交付报告](../reports/008-dsh-cosmokit-binary.md)、回标路线 `PLAN-008` 已完成并归档至 `docs/plans/archived/008-dsh-cosmokit-binary.md`。
+- 2026-12-14，stage: review (T-05 通过)，`reviewed_commit: 9c4dd37070565e3103537415216eda0bfaca158a`，`outcome: pass`，`blocking_findings: 0`（详参 [复审报告](../../reviews/008-dsh-cosmokit-binary.md)）。
+- 2026-12-14，stage: merge (T-06)，发布 [交付报告](../../reports/008-dsh-cosmokit-binary.md)、回标路线 `PLAN-008` 已完成并归档至 `docs/plans/archived/008-dsh-cosmokit-binary.md`。
 
 ## 10. 待澄清事项
 

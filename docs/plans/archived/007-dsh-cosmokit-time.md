@@ -36,7 +36,7 @@ Windows x64 首验，Auto 原生 A2R、Node/TypeScript、Python 3.11+。复用 `
 
 ## 4. 需求分析与背景调查
 
-[设计 014](../designs/014-native-harness.md) · [R2-A 路线](../roadmaps/native-harness.md#r2-a) · [冻结源码](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/vendor/cosmokit/src/time.ts)
+[设计 014](../../designs/014-native-harness.md) · [R2-A 路线](../../roadmaps/native-harness.md#r2-a) · [冻结源码](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/vendor/cosmokit/src/time.ts)
 
 - 基线为 auto-musk `1d6b48c`。调度前置为 006 的 TS 变换入口。实施前核对前置提交、实际 Auto API 和验证器变化。
 - DSH `dsh-v0.2.2-rc.5`，源文件 `vendor/cosmokit/src/time.ts`，Git blob `6f9065493e56e8a5592704858a51a5d25f605a88`。

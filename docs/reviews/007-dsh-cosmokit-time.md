@@ -15,7 +15,7 @@ blocking_findings: 0
 
 > **复审结论**：**`outcome: pass`**（`reviewed_commit: 43023fe28d31fdb16b5e65cb90d6057e49a0bbb9`，`plan_revision: 1`，`blocking_findings: 0`，无 S1–S3 阻塞项，仅 2 项 S4 非阻塞提示）。
 
-- **Plan**：[007-dsh-cosmokit-time.md](../plans/007-dsh-cosmokit-time.md)（`plan_id: PLAN-007`，`plan_revision: 1`，`status: in_progress`，`current_step: 4 / 6`）
+- **Plan**：[007-dsh-cosmokit-time.md](../plans/archived/007-dsh-cosmokit-time.md)（`plan_id: PLAN-007`，`plan_revision: 1`，`status: in_progress`，`current_step: 4 / 6`）
 - **复审任务**：T-05（`owner_stage: review`，AC-01～04、V-01～05）
 - **Worktree**：`D:/autostack/.wt/musk-007/auto-musk`（分支 `plan-007-dev`）
 - **reviewed_commit / reviewed_sha**：`43023fe28d31fdb16b5e65cb90d6057e49a0bbb9`（`feat(dsh-007): port cosmokit/time.ts to pure Auto with OS tz offset and differential verification`，11 files changed, +1944/-6）

@@ -15,7 +15,7 @@ blocking_findings: 0
 
 > **复审结论**：**`outcome: pass`**（`reviewed_commit: bffd98051df9277a36087aa84873cac81ce78626`，`plan_revision: 1`，`blocking_findings: 0`，无 S1–S3 阻塞项，仅 1 项 S4 非阻塞提示）。
 
-- **Plan**：[006-dsh-cosmokit-string.md](../plans/006-dsh-cosmokit-string.md)（`plan_id: PLAN-006`，`plan_revision: 1`，`status: in_progress`，`current_step: 4 / 6`）
+- **Plan**：[006-dsh-cosmokit-string.md](../plans/archived/006-dsh-cosmokit-string.md)（`plan_id: PLAN-006`，`plan_revision: 1`，`status: in_progress`，`current_step: 4 / 6`）
 - **复审任务**：T-05（`owner_stage: review`，AC-01～04、V-01～05）
 - **Worktree**：`D:/autostack/.wt/musk-006/auto-musk`（分支 `plan-006-dev`）
 - **reviewed_commit / reviewed_sha**：`bffd98051df9277a36087aa84873cac81ce78626`（`feat(dsh-006): port cosmokit/string.ts to pure Auto with UTF-16 state machine and differential verification`，11 files changed, +1429/-6）

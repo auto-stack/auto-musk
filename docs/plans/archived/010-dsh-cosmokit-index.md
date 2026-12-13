@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-010
-status: drafting
+status: archived
 feature_name: CosmoKit · CosmoKit 包入口、跨模块消费与资源验证
 author: [Codex]
 created_at: 2026-12-13
-updated_at: 2026-12-13
+updated_at: 2026-12-14
 plan_revision: 1
-current_step: 0
+current_step: 6
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components: []
@@ -36,7 +36,7 @@ Windows x64 首验，Auto 原生 A2R、Node/TypeScript、Python 3.11+。复用 `
 
 ## 4. 需求分析与背景调查
 
-[设计 014](../designs/014-native-harness.md) · [R2-A 路线](../roadmaps/native-harness.md#r2-a) · [冻结源码](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/vendor/cosmokit/src/index.ts)
+[设计 014](../../designs/014-native-harness.md) · [R2-A 路线](../../roadmaps/native-harness.md#r2-a) · [冻结源码](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/vendor/cosmokit/src/index.ts)
 
 - 基线为 auto-musk `1d6b48c`。调度前置为 003～009 全部交付。实施前核对前置提交、实际 Auto API 和验证器变化。
 - DSH `dsh-v0.2.2-rc.5`，源文件 `vendor/cosmokit/src/index.ts`，Git blob `b6b7144168ae62cf1242fe051baa4ba35babcaa7`。
@@ -104,9 +104,9 @@ python -B -m unittest -v tests/test_dsh_010_cosmokit_index.py
 ## 9. 复审记录
 
 - 2026-12-13，stage: new，PLAN-010 r1，outcome: pass，next: 确认 PLAN-009 的落地收据后进入 work T-01。已核对冻结版本与源码范围。实施和正式复审待执行。
-- 2026-12-13，stage: work（T-01～T-04），实现 pure Auto `pub use` 桶模块 [`vendor/cosmokit/src/index.at`](../../vendor/cosmokit/src/index.at)（全 40 个运行时导出 + 配套类型/辅助）、双独立索引消费模块 [`consumer_cordis_logger.at`](../../vendor/cosmokit/tests/consumer_cordis_logger.at) 与 [`consumer_loader_schema.at`](../../vendor/cosmokit/tests/consumer_loader_schema.at)、[`misc.at`](../../vendor/cosmokit/src/misc.at) tracing mark-and-sweep (`js_heap_collect` / 槽位复用) 与 [`time.at`](../../vendor/cosmokit/src/time.at) `pub type Time` 命名空间；于上游 `auto-lang` (`6108b366fad296fbda2f4f0c9781e427518f7a48`) 修复 `lower_coll.rs` 模块全局 `List` 就地借用，消除 `_js_heap` 操作的 `O(N^2)` 克隆。实测：`check-source 010` PASS（`manifests=397 vendor=9 symbols=41`）；`compare 010` PASS（`auto_cases=4 traces=4 bin_sha256=b2a3b9bea37b6457`）；`unittest -v tests/test_dsh_010_cosmokit_index.py` 5/5 OK（含 3x1000 GC 稳态槽位 `[1034, 5007, 5007, 5007]` + 正泄露对照 + 负例桶篡改拦截）；`V-05` `compare 001`～`009` 全绿，且 `unittest discover -s tests -p "test_dsh_*.py" -v` 72/72 OK；已更新 `SD-01`（`docs/designs/014-native-harness.md`）。待进入 `T-05` 独立复审。
-- 2026-12-14，stage: review（T-05），reviewed_commit: `047aa94f8ccd0532c1ed136ad73cd68309f11bc9`，outcome: pass，blocking_findings: 0（[复审报告](../reviews/010-dsh-cosmokit-index.md)；3 项 S4 非阻塞注记留 R2-B）。独立复验 `check-source 010`、`compare 010`（`traces=4`、`first_diff=null`）、`unittest tests/test_dsh_010_cosmokit_index.py`（5/5 OK，`live_rounds=[7,7,7]`、`slots=[1034,5007,5007,5007]`、`leak_live=[402,802,1202]`）与 `compare 009`（`vitest=2/2` of 17、`traces=4`）全通过。
-- 2026-12-14，stage: merge（T-06），已写入[交付报告](../reports/010-dsh-cosmokit-index.md)、更新[移植路线](../roadmaps/native-harness.md)标记 PLAN-010 与 R2-A 完成、归档本计划并经 `wt-guard` + `rebase main` + `--ff-only` 合入主干。
+- 2026-12-13，stage: work（T-01～T-04），实现 pure Auto `pub use` 桶模块 [`vendor/cosmokit/src/index.at`](../../../vendor/cosmokit/src/index.at)（全 40 个运行时导出 + 配套类型/辅助）、双独立索引消费模块 [`consumer_cordis_logger.at`](../../../vendor/cosmokit/tests/consumer_cordis_logger.at) 与 [`consumer_loader_schema.at`](../../../vendor/cosmokit/tests/consumer_loader_schema.at)、[`misc.at`](../../../vendor/cosmokit/src/misc.at) tracing mark-and-sweep (`js_heap_collect` / 槽位复用) 与 [`time.at`](../../../vendor/cosmokit/src/time.at) `pub type Time` 命名空间；于上游 `auto-lang` (`6108b366fad296fbda2f4f0c9781e427518f7a48`) 修复 `lower_coll.rs` 模块全局 `List` 就地借用，消除 `_js_heap` 操作的 `O(N^2)` 克隆。实测：`check-source 010` PASS（`manifests=397 vendor=9 symbols=41`）；`compare 010` PASS（`auto_cases=4 traces=4 bin_sha256=b2a3b9bea37b6457`）；`unittest -v tests/test_dsh_010_cosmokit_index.py` 5/5 OK（含 3x1000 GC 稳态槽位 `[1034, 5007, 5007, 5007]` + 正泄露对照 + 负例桶篡改拦截）；`V-05` `compare 001`～`009` 全绿，且 `unittest discover -s tests -p "test_dsh_*.py" -v` 72/72 OK；已更新 `SD-01`（`docs/designs/014-native-harness.md`）。待进入 `T-05` 独立复审。
+- 2026-12-14，stage: review（T-05），reviewed_commit: `047aa94f8ccd0532c1ed136ad73cd68309f11bc9`，outcome: pass，blocking_findings: 0（[复审报告](../../reviews/010-dsh-cosmokit-index.md)；3 项 S4 非阻塞注记留 R2-B）。独立复验 `check-source 010`、`compare 010`（`traces=4`、`first_diff=null`）、`unittest tests/test_dsh_010_cosmokit_index.py`（5/5 OK，`live_rounds=[7,7,7]`、`slots=[1034,5007,5007,5007]`、`leak_live=[402,802,1202]`）与 `compare 009`（`vitest=2/2` of 17、`traces=4`）全通过。
+- 2026-12-14，stage: merge（T-06），已写入[交付报告](../../reports/010-dsh-cosmokit-index.md)、更新[移植路线](../../roadmaps/native-harness.md)标记 PLAN-010 与 R2-A 完成、归档本计划并经 `wt-guard` + `rebase main` + `--ff-only` 合入主干。
 
 ## 10. 待澄清事项
 

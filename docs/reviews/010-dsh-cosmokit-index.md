@@ -17,7 +17,7 @@ reviewed_at: 2026-12-14
 
 > **复审结论**：**`outcome: pass`**（`reviewed_commit: 047aa94f8ccd0532c1ed136ad73cd68309f11bc9`，`plan_revision: 1`，`blocking_findings: 0`，无 S1–S3 阻塞项，仅 3 项 S4 非阻塞提示）。
 
-- **Plan**：[010-dsh-cosmokit-index.md](../plans/010-dsh-cosmokit-index.md)（`plan_id: PLAN-010`，`plan_revision: 1`）
+- **Plan**：[010-dsh-cosmokit-index.md](../plans/archived/010-dsh-cosmokit-index.md)（`plan_id: PLAN-010`，`plan_revision: 1`）
 - **复审任务**：T-05（`owner_stage: review`，AC-01～04、V-01～05）
 - **Worktree**：`D:/autostack/.wt/musk-010/auto-musk`（分支 `plan-010-dev`）
 - **reviewed_commit / reviewed_sha**：`047aa94f8ccd0532c1ed136ad73cd68309f11bc9`（`feat(cosmokit): implement PLAN-010 barrel index, consumers, and GC verification`，14 files changed, +1981/-18）

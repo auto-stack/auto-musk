@@ -17,7 +17,7 @@ reviewed_at: 2026-12-14
 
 > **复审结论**：**`outcome: pass`**（`reviewed_commit: d77669a14b310a732523396125ba4e5a83268492`，`plan_revision: 1`，`blocking_findings: 0`，无 S1–S3 阻塞项，仅 3 项 S4 非阻塞提示）。
 
-- **Plan**：[009-dsh-cosmokit-clone-equality.md](../plans/009-dsh-cosmokit-clone-equality.md)（`plan_id: PLAN-009`，`plan_revision: 1`，`status: in_review`，`current_step: 4 / 6`）
+- **Plan**：[009-dsh-cosmokit-clone-equality.md](../plans/archived/009-dsh-cosmokit-clone-equality.md)（`plan_id: PLAN-009`，`plan_revision: 1`，`status: in_review`，`current_step: 4 / 6`）
 - **复审任务**：T-05（`owner_stage: review`，AC-01～04、V-01～05）
 - **Worktree**：`D:/autostack/.wt/musk-009/auto-musk`（分支 `plan-009-dev`）
 - **reviewed_commit / reviewed_sha**：`d77669a14b310a732523396125ba4e5a83268492`（`feat(dsh-009): complete cosmokit clone and deepEqual with Vitest lines 99 and 133`，12 files changed, +1855/-57）
