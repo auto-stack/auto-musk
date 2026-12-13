@@ -1,0 +1,1073 @@
+#!/usr/bin/env python3
+"""DSH -> Auto Musk source verification and differential comparison driver.
+
+Supports PLAN-001 (`001` DSH Deque) and is structured so subsequent R1 plans
+(`002`..`004`) register their specs in `PLAN_SPECS` without duplicating git,
+pnpm/vitest, Auto A2R build, binary provenance, or trace-diff logic.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from typing import Any
+
+
+DEFAULT_AUTO_BIN = pathlib.Path(r"D:\autostack\auto-man\target\debug\auto.exe")
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+class VerifyError(RuntimeError):
+    """Structured failure with non-zero CLI exit."""
+
+
+@dataclass(frozen=True)
+class PlanSpec:
+    plan_id: str
+    lock_key: str
+    map_rel: str
+    target_module: str
+    target_rel: str
+    test_rel: str
+    upstream_filter: str
+    upstream_spec_rel: str
+    expected_vitest_count: int
+    expected_auto_cases: int
+
+
+PLAN_SPECS: dict[str, PlanSpec] = {
+    "001": PlanSpec(
+        plan_id="001",
+        lock_key="001",
+        map_rel="upstream/maps/packages/util/deque/src/index.toml",
+        target_module="deque",
+        target_rel="packages/util/deque/src/index.at",
+        test_rel="packages/util/deque/tests/deque.spec.at",
+        upstream_filter="@deepseek-ai/dsh-deque...",
+        upstream_spec_rel="packages/util/deque/tests/deque.spec.ts",
+        expected_vitest_count=7,
+        expected_auto_cases=8,
+    ),
+}
+
+
+TS_DEQUE_DRIVER = r"""
+import assert from 'node:assert/strict'
+import { Deque } from './rc/packages/util/deque/src/index.ts'
+
+function isActiveSlot(idx, head, count, cap) {
+  let rel = idx - head
+  if (rel < 0) rel += cap
+  return rel < count
+}
+
+function makeTagger() {
+  const seen = []
+  return {
+    tagOf(obj) {
+      for (let i = 0; i < seen.length; i += 1) {
+        if (seen[i] === obj) return `obj#${i}`
+      }
+      const id = seen.length
+      seen.push(obj)
+      return `obj#${id}`
+    },
+    findTag(obj) {
+      for (let i = 0; i < seen.length; i += 1) {
+        if (seen[i] === obj) return `obj#${i}`
+      }
+      return 'obj#?'
+    },
+  }
+}
+
+function stepInt(caseName, stepNum, op, ret, d) {
+  const buf = d.buffer
+  const head = d.head
+  const count = d.count
+  const cap = buf.length
+  const slots = []
+  for (let i = 0; i < cap; i += 1) {
+    const active = isActiveSlot(i, head, count, cap)
+    const v = buf[i]
+    if (v === undefined) {
+      slots.push(active ? 'MISSING' : '_')
+    } else {
+      slots.push(active ? v : `retained:${v}`)
+    }
+  }
+  const order = []
+  for (let i = 0; i < count; i += 1) {
+    let src = head + i
+    if (src >= cap) src -= cap
+    order.push(buf[src])
+  }
+  console.log('TRACE|' + JSON.stringify({ case: caseName, step: stepNum, op, ret, size: count, head, cap, slots, order }))
+}
+
+function stepDyn(caseName, stepNum, op, ret, d, tagger) {
+  const buf = d.buffer
+  const head = d.head
+  const count = d.count
+  const cap = buf.length
+  const slots = []
+  for (let i = 0; i < cap; i += 1) {
+    const active = isActiveSlot(i, head, count, cap)
+    const v = buf[i]
+    if (v === undefined) {
+      slots.push(active ? 'MISSING' : '_')
+    } else {
+      const t = tagger.findTag(v)
+      slots.push(active ? t : `retained:${t}`)
+    }
+  }
+  const order = []
+  for (let i = 0; i < count; i += 1) {
+    let src = head + i
+    if (src >= cap) src -= cap
+    order.push(tagger.findTag(buf[src]))
+  }
+  console.log('TRACE|' + JSON.stringify({ case: caseName, step: stepNum, op, ret, size: count, head, cap, slots, order }))
+}
+
+function stepOpt(caseName, stepNum, op, ret, d) {
+  const buf = d.buffer
+  const head = d.head
+  const count = d.count
+  const cap = buf.length
+  const slots = []
+  for (let i = 0; i < cap; i += 1) {
+    const active = isActiveSlot(i, head, count, cap)
+    const v = buf[i]
+    if (!active) {
+      slots.push(v === undefined ? '_' : `retained:${v}`)
+    } else {
+      slots.push(v === undefined ? 'undef' : String(v))
+    }
+  }
+  const order = []
+  for (let i = 0; i < count; i += 1) {
+    let src = head + i
+    if (src >= cap) src -= cap
+    const v = buf[src]
+    order.push(v === undefined ? 'undef' : String(v))
+  }
+  console.log('TRACE|' + JSON.stringify({ case: caseName, step: stepNum, op, ret, size: count, head, cap, slots, order }))
+}
+
+// 1
+{
+  const d = new Deque()
+  assert.equal(d.size, 0)
+  const r0 = d.popFront()
+  stepInt('test_01_fifo', 1, 'popFront()', r0 === undefined ? 'absent' : r0, d)
+  assert.equal(r0, undefined)
+  d.pushBack(1)
+  stepInt('test_01_fifo', 2, 'pushBack(1)', 'ok', d)
+  d.pushBack(2)
+  stepInt('test_01_fifo', 3, 'pushBack(2)', 'ok', d)
+  assert.equal(d.size, 2)
+  const r1 = d.popFront()
+  stepInt('test_01_fifo', 4, 'popFront()', r1 === undefined ? 'absent' : r1, d)
+  const r2 = d.popFront()
+  stepInt('test_01_fifo', 5, 'popFront()', r2 === undefined ? 'absent' : r2, d)
+  assert.equal(d.size, 0)
+  console.log('CASE_PASS|test_01_fifo')
+}
+
+// 2
+{
+  const d = new Deque()
+  d.pushBack(3)
+  stepInt('test_02_push_front', 1, 'pushBack(3)', 'ok', d)
+  d.pushFront(2)
+  stepInt('test_02_push_front', 2, 'pushFront(2)', 'ok', d)
+  d.pushFront(1)
+  stepInt('test_02_push_front', 3, 'pushFront(1)', 'ok', d)
+  for (let i = 0; i < 3; i += 1) {
+    const p = d.popFront()
+    stepInt('test_02_push_front', 4 + i, 'popFront()', p === undefined ? 'absent' : p, d)
+  }
+  assert.equal(d.size, 0)
+  console.log('CASE_PASS|test_02_push_front')
+}
+
+// 3
+{
+  const d = new Deque()
+  let step = 1
+  for (let v = 0; v < 8; v += 1) {
+    d.pushBack(v)
+    stepInt('test_03_wrap_without_growing', step++, 'pushBack', 'ok', d)
+  }
+  for (let v = 0; v < 6; v += 1) {
+    const r = d.popFront()
+    stepInt('test_03_wrap_without_growing', step++, 'popFront', r === undefined ? 'absent' : r, d)
+  }
+  for (let v = 8; v <= 16; v += 1) {
+    d.pushBack(v)
+    stepInt('test_03_wrap_without_growing', step++, 'pushBack', 'ok', d)
+  }
+  assert.equal(d.buffer.length, 16)
+  for (let v = 6; v <= 16; v += 1) {
+    const r = d.popFront()
+    stepInt('test_03_wrap_without_growing', step++, 'popFront', r === undefined ? 'absent' : r, d)
+    assert.equal(r, v)
+  }
+  console.log('CASE_PASS|test_03_wrap_without_growing')
+}
+
+// 4 + V-03
+{
+  const d = new Deque()
+  let step = 1
+  for (let v = 0; v < 32; v += 1) {
+    d.pushBack(v)
+    if (v === 0 || v === 15 || v === 16 || v === 31) {
+      stepInt('test_04_wrap_grow_shrink_boundary', step++, `pushBack(${v})`, 'ok', d)
+    }
+  }
+  for (let v = 0; v < 23; v += 1) {
+    const r = d.popFront()
+    if (v === 22) {
+      stepInt('test_04_wrap_grow_shrink_boundary', step++, 'popFront@23', r === undefined ? 'absent' : r, d)
+    }
+  }
+  assert.equal(d.size, 9)
+  assert.equal(d.buffer.length, 32)
+  const r24 = d.popFront()
+  stepInt('test_04_wrap_grow_shrink_boundary', step++, 'popFront@24', r24 === undefined ? 'absent' : r24, d)
+  assert.equal(d.size, 8)
+  assert.equal(d.buffer.length, 16)
+  for (let v = 32; v < 128; v += 1) {
+    d.pushBack(v)
+    if (v === 47 || v === 63 || v === 127) {
+      stepInt('test_04_wrap_grow_shrink_boundary', step++, `pushBack(${v})`, 'ok', d)
+    }
+  }
+  for (let v = 24; v < 128; v += 1) {
+    const r = d.popFront()
+    if (v === 24 || v === 95 || v === 96 || v === 127) {
+      stepInt('test_04_wrap_grow_shrink_boundary', step++, `popFront@${v}`, r === undefined ? 'absent' : r, d)
+    }
+    assert.equal(r, v)
+  }
+  assert.equal(d.size, 0)
+  assert.equal(d.buffer.length, 16)
+  console.log('CASE_PASS|test_04_wrap_grow_shrink_boundary')
+}
+
+// V-03 nonzero head growth
+{
+  const d = new Deque()
+  let step = 1
+  for (let v = 0; v < 10; v += 1) d.pushBack(v)
+  for (let v = 0; v < 6; v += 1) d.popFront()
+  stepInt('test_v03_nonzero_head_growth', step++, 'after_6_pops', 'ok', d)
+  for (let v = 10; v < 22; v += 1) d.pushBack(v)
+  stepInt('test_v03_nonzero_head_growth', step++, 'full_head6', 'ok', d)
+  d.pushBack(22)
+  stepInt('test_v03_nonzero_head_growth', step++, 'pushBack(22)_grow', 'ok', d)
+  d.pushFront(99)
+  stepInt('test_v03_nonzero_head_growth', step++, 'pushFront(99)_wrap', 'ok', d)
+  const first = d.popFront()
+  stepInt('test_v03_nonzero_head_growth', step++, 'popFront()', first === undefined ? 'absent' : first, d)
+  console.log('CASE_PASS|test_v03_nonzero_head_growth')
+}
+
+// 5 + T-02
+{
+  const tagger = makeTagger()
+  const a = { tag: 1 }
+  const b = { tag: 1 }
+  tagger.tagOf(a)
+  tagger.tagOf(b)
+  assert.notEqual(a, b)
+
+  const t = new Deque()
+  t.pushBack(a)
+  stepDyn('t02_equal_content_trace', 1, 'pushBack(A)', 'ok', t, tagger)
+  t.pushFront(b)
+  stepDyn('t02_equal_content_trace', 2, 'pushFront(B)', 'ok', t, tagger)
+  const p1 = t.popFront()
+  stepDyn('t02_equal_content_trace', 3, 'popFront()', p1 === undefined ? 'absent' : tagger.findTag(p1), t, tagger)
+  assert.equal(p1, b)
+  assert.equal(t.buffer.includes(b), false)
+  assert.equal(t.buffer.includes(a), true)
+  const p2 = t.popFront()
+  stepDyn('t02_equal_content_trace', 4, 'popFront()', p2 === undefined ? 'absent' : tagger.findTag(p2), t, tagger)
+  assert.equal(p2, a)
+  const p3 = t.popFront()
+  stepDyn('t02_equal_content_trace', 5, 'popFront()', p3 === undefined ? 'absent' : tagger.findTag(p3), t, tagger)
+  assert.equal(p3, undefined)
+
+  const d = new Deque()
+  const removed = { tag: 1 }
+  const kept = { tag: 1 }
+  tagger.tagOf(removed)
+  tagger.tagOf(kept)
+  d.pushBack(removed)
+  stepDyn('test_05_release_removed_ref', 1, 'pushBack(removed)', 'ok', d, tagger)
+  d.pushBack(kept)
+  stepDyn('test_05_release_removed_ref', 2, 'pushBack(kept)', 'ok', d, tagger)
+  const popped = d.popFront()
+  stepDyn('test_05_release_removed_ref', 3, 'popFront()', popped === undefined ? 'absent' : tagger.findTag(popped), d, tagger)
+  assert.equal(popped, removed)
+  assert.equal(d.buffer.includes(removed), false)
+  assert.equal(d.buffer.length, 16)
+  console.log('CASE_PASS|test_05_release_removed_ref')
+}
+
+// 6
+{
+  const tagger = makeTagger()
+  const d = new Deque()
+  const retained = { index: 0 }
+  tagger.tagOf(retained)
+  d.pushBack(retained)
+  for (let idx = 1; idx < 64; idx += 1) {
+    const elem = { index: idx }
+    tagger.tagOf(elem)
+    d.pushBack(elem)
+  }
+  const grownBuf = d.buffer
+  stepDyn('test_06_clear_and_reuse', 1, 'filled_64', 'ok', d, tagger)
+  d.clear()
+  stepDyn('test_06_clear_and_reuse', 2, 'clear()', 'ok', d, tagger)
+  assert.equal(d.size, 0)
+  assert.notEqual(d.buffer, grownBuf)
+  assert.equal(d.buffer.length, 16)
+  const rEmpty = d.popFront()
+  stepDyn('test_06_clear_and_reuse', 3, 'popFront_empty()', rEmpty === undefined ? 'absent' : tagger.findTag(rEmpty), d, tagger)
+  assert.equal(rEmpty, undefined)
+  const fresh = { index: 999 }
+  tagger.tagOf(fresh)
+  d.pushBack(fresh)
+  stepDyn('test_06_clear_and_reuse', 4, 'pushBack(fresh)', 'ok', d, tagger)
+  const rFresh = d.popFront()
+  stepDyn('test_06_clear_and_reuse', 5, 'popFront()', rFresh === undefined ? 'absent' : tagger.findTag(rFresh), d, tagger)
+  assert.equal(rFresh, fresh)
+  console.log('CASE_PASS|test_06_clear_and_reuse')
+}
+
+// 7
+{
+  const d = new Deque()
+  d.pushBack(undefined)
+  stepOpt('test_07_explicit_undefined', 1, 'pushBack(undef)', 'ok', d)
+  assert.equal(d.size, 1)
+  const p1 = d.popFront()
+  stepOpt('test_07_explicit_undefined', 2, 'popFront()', p1 === undefined ? 'undef' : String(p1), d)
+  assert.equal(d.size, 0)
+  const p2 = d.popFront()
+  stepOpt('test_07_explicit_undefined', 3, 'popFront_empty()', p2 === undefined ? 'absent' : String(p2), d)
+  assert.equal(p2, undefined)
+  console.log('CASE_PASS|test_07_explicit_undefined')
+}
+
+console.log('ALL_SPEC_PASS|8')
+"""
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def run_cmd(
+    cmd: list[str],
+    cwd: pathlib.Path | None = None,
+    env: dict[str, str] | None = None,
+    text: bool = True,
+) -> subprocess.CompletedProcess[Any]:
+    exe = shutil.which(cmd[0])
+    if exe is None and pathlib.Path(cmd[0]).is_file():
+        exe = cmd[0]
+    if exe is None:
+        raise VerifyError(f"missing tool or executable `{cmd[0]}`")
+    try:
+        return subprocess.run(
+            [exe, *cmd[1:]],
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            capture_output=True,
+            text=text,
+            encoding="utf-8" if text else None,
+            errors="replace" if text else None,
+        )
+    except (FileNotFoundError, OSError) as exc:
+        raise VerifyError(f"failed to execute `{cmd[0]}`: {exc}") from exc
+
+
+def git_out(repo: pathlib.Path, args: list[str]) -> str:
+    proc = run_cmd(["git", "-C", str(repo), *args])
+    if proc.returncode != 0:
+        raise VerifyError(f"git command failed ({args}): {proc.stderr.strip()}")
+    return proc.stdout
+
+
+def git_blob_hash(repo: pathlib.Path, commit: str, rel_path: str) -> str:
+    proc = run_cmd(["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}:{rel_path}"])
+    if proc.returncode != 0:
+        raise VerifyError(f"missing git object {commit}:{rel_path}: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def git_blob_bytes(repo: pathlib.Path, commit: str, rel_path: str) -> bytes:
+    proc = run_cmd(["git", "-C", str(repo), "show", f"{commit}:{rel_path}"], text=False)
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise VerifyError(f"cannot read {commit}:{rel_path}: {err}")
+    return proc.stdout
+
+
+def parse_workspace_patterns(yaml_text: str) -> list[str]:
+    patterns: list[str] = []
+    in_packages = False
+    for raw in yaml_text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if re.match(r"^packages\s*:\s*$", line):
+            in_packages = True
+            continue
+        if in_packages:
+            if not line.startswith((" ", "\t", "-")):
+                break
+            m = re.match(r"^\s*-\s+(.+?)\s*$", line)
+            if m:
+                pat = m.group(1).strip().strip("'\"")
+                if pat and not pat.startswith("!"):
+                    patterns.append(pat.rstrip("/"))
+    return patterns
+
+
+def glob_to_regex(pattern: str) -> re.Pattern[str]:
+    parts = [re.escape(part).replace(r"\*", r"[^/]+") for part in pattern.split("/")]
+    return re.compile("^" + "/".join(parts) + "$")
+
+
+def classify_manifest_edges(pkg_json: dict[str, Any]) -> dict[str, list[dict[str, str]]]:
+    edges: dict[str, list[dict[str, str]]] = {
+        "runtime": [],
+        "type": [],
+        "peer_or_dev": [],
+        "config": [],
+        "unknown": [],
+    }
+    for name, ver in sorted((pkg_json.get("dependencies") or {}).items()):
+        edges["runtime"].append({"package": name, "spec": str(ver)})
+    for field in ("peerDependencies", "devDependencies"):
+        for name, ver in sorted((pkg_json.get(field) or {}).items()):
+            edges["peer_or_dev"].append({"package": name, "spec": str(ver), "field": field})
+    if pkg_json.get("types") or pkg_json.get("typings"):
+        edges["type"].append({"target": str(pkg_json.get("types") or pkg_json.get("typings"))})
+    for field in ("scripts", "publishConfig", "exports"):
+        if field in pkg_json:
+            edges["config"].append({"field": field})
+    for key in sorted(pkg_json.keys()):
+        if key.endswith("Dependencies") and key not in ("dependencies", "peerDependencies", "devDependencies", "optionalDependencies"):
+            for name, ver in sorted((pkg_json.get(key) or {}).items()):
+                edges["unknown"].append({"package": name, "spec": str(ver), "field": key})
+        elif key == "optionalDependencies":
+            for name, ver in sorted((pkg_json.get(key) or {}).items()):
+                edges["runtime"].append({"package": name, "spec": str(ver), "field": key})
+    return edges
+
+
+def scan_ts_imports(source_text: str) -> list[dict[str, str]]:
+    imports: list[dict[str, str]] = []
+    for line in source_text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(("import ", "export ")):
+            continue
+        if re.match(r"^(import|export)\s+type\b", stripped):
+            kind = "type"
+        else:
+            kind = "runtime"
+        m = re.search(r"""from\s+['"]([^'"]+)['"]""", stripped)
+        if m:
+            imports.append({"kind": kind, "specifier": m.group(1)})
+        else:
+            m2 = re.match(r"""^import\s+['"]([^'"]+)['"]""", stripped)
+            if m2:
+                imports.append({"kind": kind, "specifier": m2.group(1)})
+    return imports
+
+
+def verify_symbol_presence(spec: PlanSpec, sym_map: dict[str, Any], ts_source: str, auto_source: str, auto_test: str, ts_test: str) -> list[str]:
+    checked: list[str] = []
+    for entry in sym_map.get("symbols", []):
+        up_full = entry["upstream"]
+        tgt_full = entry["target"]
+        up_leaf = up_full.split(".")[-1]
+        tgt_leaf = tgt_full.split(".")[-1]
+        if entry.get("kind") != "static-constructor":
+            if not re.search(rf"\b{re.escape(up_leaf)}\b", ts_source):
+                raise VerifyError(f"upstream symbol `{up_full}` not found in pinned `{spec.map_rel}` source")
+        if not re.search(rf"\b{re.escape(tgt_leaf)}\b", auto_source):
+            raise VerifyError(f"mapped target symbol `{tgt_full}` missing in `{spec.target_rel}`")
+        checked.append(f"{up_full} -> {tgt_full}")
+
+    for entry in sym_map.get("tests", []):
+        up_name = entry["upstream"]
+        tgt_name = entry["target"]
+        if up_name not in ts_test:
+            raise VerifyError(f"upstream test case `{up_name}` missing in pinned upstream spec")
+        if not re.search(rf"\bfn\s+{re.escape(tgt_name)}\b", auto_test):
+            raise VerifyError(f"mapped Auto test function `{tgt_name}` missing in `{spec.test_rel}`")
+    return checked
+
+
+def check_source(
+    plan_id: str,
+    repo: pathlib.Path,
+    root: pathlib.Path,
+    out_dir: pathlib.Path,
+    commit_override: str | None = None,
+) -> dict[str, Any]:
+    if plan_id not in PLAN_SPECS:
+        raise VerifyError(f"unsupported plan id `{plan_id}`")
+    spec = PLAN_SPECS[plan_id]
+    if not repo.is_dir():
+        raise VerifyError(f"upstream repo path does not exist: {repo}")
+
+    lock_path = root / "upstream" / "dsh.lock"
+    if not lock_path.is_file():
+        raise VerifyError(f"missing lock file: {lock_path}")
+    lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+
+    up_cfg = lock.get("upstream", {})
+    ws_cfg = lock.get("workspace", {})
+    pinned_commit = up_cfg.get("commit", "")
+    if not pinned_commit:
+        raise VerifyError("upstream.commit missing in upstream/dsh.lock")
+    if commit_override is not None:
+        resolved_override = git_out(repo, ["rev-parse", "--verify", f"{commit_override}^{{commit}}"]).strip()
+        if resolved_override != pinned_commit:
+            raise VerifyError(
+                f"wrong upstream commit `{commit_override}` (resolved {resolved_override}); expected pinned RC commit `{pinned_commit}`"
+            )
+    commit = pinned_commit
+    resolved_commit = git_out(repo, ["rev-parse", "--verify", f"{commit}^{{commit}}"]).strip()
+    if resolved_commit != pinned_commit:
+        raise VerifyError(f"resolved commit `{resolved_commit}` != pinned `{pinned_commit}`")
+
+    # Verify license file & blob.
+    license_rel = up_cfg["license_path"]
+    license_file = root / license_rel
+    if not license_file.is_file():
+        raise VerifyError(f"missing license file: {license_file}")
+    actual_lic_blob = git_blob_hash(repo, commit, "LICENSE")
+    if actual_lic_blob != up_cfg["license_blob"]:
+        raise VerifyError(f"LICENSE blob mismatch: got {actual_lic_blob}, expected {up_cfg['license_blob']}")
+    if license_file.read_bytes().replace(b"\r\n", b"\n") != git_blob_bytes(repo, commit, "LICENSE").replace(b"\r\n", b"\n"):
+        raise VerifyError(f"local license copy `{license_rel}` diverges from {commit}:LICENSE")
+
+    # Verify pnpm-workspace.yaml & pnpm-lock.yaml blobs.
+    ws_yaml_blob = git_blob_hash(repo, commit, ws_cfg["workspace_yaml"])
+    if ws_yaml_blob != ws_cfg["workspace_yaml_blob"]:
+        raise VerifyError(
+            f"pnpm-workspace.yaml blob mismatch: got {ws_yaml_blob}, expected {ws_cfg['workspace_yaml_blob']}"
+        )
+    lock_yaml_blob = git_blob_hash(repo, commit, ws_cfg["pnpm_lock"])
+    if lock_yaml_blob != ws_cfg["pnpm_lock_blob"]:
+        raise VerifyError(
+            f"pnpm-lock.yaml blob mismatch: got {lock_yaml_blob}, expected {ws_cfg['pnpm_lock_blob']}"
+        )
+
+    # Enumerate workspace manifests using single-segment matching.
+    ws_yaml_text = git_blob_bytes(repo, commit, ws_cfg["workspace_yaml"]).decode("utf-8")
+    patterns = parse_workspace_patterns(ws_yaml_text)
+    regexes = [glob_to_regex(pat) for pat in patterns]
+    all_files = git_out(repo, ["ls-tree", "-r", "--name-only", commit]).splitlines()
+    manifests: list[str] = []
+    excluded_pkg_jsons: list[str] = []
+    for path in all_files:
+        if path == "package.json":
+            excluded_pkg_jsons.append(path)
+            continue
+        if not path.endswith("/package.json"):
+            continue
+        pkg_dir = path[: -len("/package.json")]
+        if any(rx.match(pkg_dir) for rx in regexes):
+            manifests.append(path)
+        else:
+            excluded_pkg_jsons.append(path)
+
+    by_prefix: dict[str, int] = {}
+    for m in manifests:
+        top = m.split("/", 1)[0]
+        by_prefix[top] = by_prefix.get(top, 0) + 1
+
+    expected_total = int(ws_cfg["expected_total_manifests"])
+    expected_vendor = int(ws_cfg["expected_vendor_manifests"])
+    if len(manifests) != expected_total:
+        raise VerifyError(f"workspace manifest count mismatch: got {len(manifests)}, expected {expected_total}")
+    if by_prefix.get("vendor", 0) != expected_vendor:
+        raise VerifyError(
+            f"vendor manifest count mismatch: got {by_prefix.get('vendor', 0)}, expected {expected_vendor}"
+        )
+
+    # Verify all 4 R1 leaves in lock exist at exact blob hashes and inspect static imports.
+    leaves_report: dict[str, Any] = {}
+    for leaf_id, leaf_cfg in sorted((lock.get("leaves") or {}).items()):
+        src_rel = leaf_cfg["source"]
+        src_blob = git_blob_hash(repo, commit, src_rel)
+        if src_blob != leaf_cfg["source_blob"]:
+            raise VerifyError(
+                f"leaf {leaf_id} source blob mismatch for `{src_rel}`: got {src_blob}, expected {leaf_cfg['source_blob']}"
+            )
+        src_text = git_blob_bytes(repo, commit, src_rel).decode("utf-8")
+        static_imports = scan_ts_imports(src_text)
+        pkg_dir = src_rel.split("/src/", 1)[0] if "/src/" in src_rel else ""
+        manifest_rel = f"{pkg_dir}/package.json" if pkg_dir else ""
+        manifest_edges: dict[str, Any] = {}
+        if manifest_rel and manifest_rel in manifests:
+            pkg_json = json.loads(git_blob_bytes(repo, commit, manifest_rel).decode("utf-8"))
+            manifest_edges = classify_manifest_edges(pkg_json)
+        if "package_json_blob" in leaf_cfg:
+            actual_pkg_blob = git_blob_hash(repo, commit, leaf_cfg["package_json"])
+            if actual_pkg_blob != leaf_cfg["package_json_blob"]:
+                raise VerifyError(
+                    f"leaf {leaf_id} package.json blob mismatch: got {actual_pkg_blob}, expected {leaf_cfg['package_json_blob']}"
+                )
+        if "test_blob" in leaf_cfg:
+            actual_test_blob = git_blob_hash(repo, commit, leaf_cfg["test"])
+            if actual_test_blob != leaf_cfg["test_blob"]:
+                raise VerifyError(
+                    f"leaf {leaf_id} test blob mismatch for `{leaf_cfg['test']}`: got {actual_test_blob}, expected {leaf_cfg['test_blob']}"
+                )
+        leaves_report[leaf_id] = {
+            "source": src_rel,
+            "source_blob": src_blob,
+            "static_imports": static_imports,
+            "manifest_edges": manifest_edges,
+        }
+
+    # Verify map file and symbol correspondence for requested plan.
+    map_path = root / spec.map_rel
+    if not map_path.is_file():
+        raise VerifyError(f"missing symbol map `{map_path}`")
+    sym_map = tomllib.loads(map_path.read_text(encoding="utf-8"))
+    leaf_cfg = lock["leaves"][spec.lock_key]
+    if sym_map.get("upstream_commit") != commit:
+        raise VerifyError(f"map upstream_commit mismatch: {sym_map.get('upstream_commit')} != {commit}")
+    if sym_map.get("source_blob") != leaf_cfg["source_blob"]:
+        raise VerifyError(f"map source_blob mismatch: {sym_map.get('source_blob')} != {leaf_cfg['source_blob']}")
+    if sym_map.get("test_blob") != leaf_cfg["test_blob"]:
+        raise VerifyError(f"map test_blob mismatch: {sym_map.get('test_blob')} != {leaf_cfg['test_blob']}")
+
+    auto_src_path = root / spec.target_rel
+    auto_test_path = root / spec.test_rel
+    if not auto_src_path.is_file():
+        raise VerifyError(f"missing Auto target module `{auto_src_path}`")
+    if not auto_test_path.is_file():
+        raise VerifyError(f"missing Auto test spec `{auto_test_path}`")
+
+    ts_source = git_blob_bytes(repo, commit, sym_map["source_path"]).decode("utf-8")
+    ts_test = git_blob_bytes(repo, commit, sym_map["test_path"]).decode("utf-8")
+    auto_source = auto_src_path.read_text(encoding="utf-8")
+    auto_test = auto_test_path.read_text(encoding="utf-8")
+    checked_symbols = verify_symbol_presence(spec, sym_map, ts_source, auto_source, auto_test, ts_test)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    graph_payload = {
+        "upstream_commit": commit,
+        "workspace_patterns": patterns,
+        "total_manifests": len(manifests),
+        "counts_by_prefix": by_prefix,
+        "excluded_package_jsons": excluded_pkg_jsons,
+        "leaves": leaves_report,
+    }
+    graph_path = out_dir / "workspace-graph.json"
+    graph_path.write_text(json.dumps(graph_payload, indent=2), encoding="utf-8")
+
+    check_payload = {
+        "plan_id": spec.plan_id,
+        "commit": commit,
+        "source_blob": leaf_cfg["source_blob"],
+        "test_blob": leaf_cfg["test_blob"],
+        "total_manifests": len(manifests),
+        "vendor_manifests": by_prefix.get("vendor", 0),
+        "checked_symbols": checked_symbols,
+        "target_sha256": sha256_file(auto_src_path),
+        "target_test_sha256": sha256_file(auto_test_path),
+        "workspace_graph_path": str(graph_path),
+    }
+    (out_dir / "source-check.json").write_text(json.dumps(check_payload, indent=2), encoding="utf-8")
+    return check_payload
+
+
+def extract_git_archive(repo: pathlib.Path, commit: str, dest: pathlib.Path) -> None:
+    proc = run_cmd(["git", "-C", str(repo), "archive", "--format=tar", commit], text=False)
+    if proc.returncode != 0:
+        raise VerifyError(f"git archive failed for `{commit}`: {proc.stderr.decode('utf-8', errors='replace')}")
+    dest.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(proc.stdout), mode="r:") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk():
+                # Windows non-admin checkouts cannot create arbitrary symlinks cleanly;
+                # skip symlink entries (never create junctions/symlinks) while extracting all real files.
+                continue
+            target = (dest / member.name).resolve()
+            if not str(target).startswith(str(dest.resolve())):
+                raise VerifyError(f"unsafe tar entry path: {member.name}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    raise VerifyError(f"cannot read tar member `{member.name}`")
+                target.write_bytes(extracted.read())
+
+
+def parse_trace_output(stdout: str, expected_cases: int) -> tuple[list[dict[str, Any]], list[str]]:
+    traces: list[dict[str, Any]] = []
+    passed_cases: list[str] = []
+    all_pass_count: int | None = None
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("TRACE|"):
+            traces.append(json.loads(line[len("TRACE|") :]))
+        elif line.startswith("CASE_PASS|"):
+            passed_cases.append(line[len("CASE_PASS|") :])
+        elif line.startswith("ALL_SPEC_PASS|"):
+            all_pass_count = int(line.split("|", 1)[1])
+    if not traces:
+        raise VerifyError("trace output was empty")
+    if all_pass_count != expected_cases or len(passed_cases) != expected_cases:
+        raise VerifyError(
+            f"spec cases incomplete: passed={len(passed_cases)}, marker={all_pass_count}, expected={expected_cases}"
+        )
+    return traces, passed_cases
+
+
+def first_trace_diff(ts_traces: list[dict[str, Any]], auto_traces: list[dict[str, Any]]) -> dict[str, Any] | None:
+    limit = min(len(ts_traces), len(auto_traces))
+    for idx in range(limit):
+        if ts_traces[idx] != auto_traces[idx]:
+            return {
+                "trace_index": idx,
+                "case": ts_traces[idx].get("case") or auto_traces[idx].get("case"),
+                "step": ts_traces[idx].get("step"),
+                "ts": ts_traces[idx],
+                "auto": auto_traces[idx],
+            }
+    if len(ts_traces) != len(auto_traces):
+        return {
+            "trace_index": limit,
+            "reason": "trace count mismatch",
+            "ts_count": len(ts_traces),
+            "auto_count": len(auto_traces),
+        }
+    return None
+
+
+def tool_version(cmd: list[str]) -> str:
+    proc = run_cmd(cmd)
+    if proc.returncode != 0:
+        raise VerifyError(f"tool `{cmd[0]}` failed version check (exit {proc.returncode}): {proc.stderr.strip()}")
+    return (proc.stdout or proc.stderr).strip().splitlines()[0]
+
+
+def loads_jsonc(text: str) -> Any:
+    """Parse JSONC (with line/block comments outside string literals)."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+        else:
+            if ch == '"':
+                in_str = True
+                out.append(ch)
+                i += 1
+            elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+                i += 2
+                while i < n and text[i] not in "\r\n":
+                    i += 1
+            elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+                i += 2
+                while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                    i += 1
+                i += 2
+            else:
+                out.append(ch)
+                i += 1
+    return json.loads("".join(out))
+
+
+def compare(
+    plan_id: str,
+    repo: pathlib.Path,
+    root: pathlib.Path,
+    out_dir: pathlib.Path,
+    auto_bin: pathlib.Path,
+    commit_override: str | None = None,
+    keep_rc: bool = False,
+) -> dict[str, Any]:
+    spec = PLAN_SPECS[plan_id]
+    source_check = check_source(plan_id, repo, root, out_dir, commit_override=commit_override)
+    commit = source_check["commit"]
+
+    if not auto_bin.is_file():
+        raise VerifyError(f"missing auto compiler binary: {auto_bin}")
+    versions = {
+        "auto": tool_version([str(auto_bin), "--version"]),
+        "rustc": tool_version(["rustc", "--version"]),
+        "node": tool_version(["node", "--version"]),
+        "pnpm": tool_version(["pnpm", "--version"]),
+    }
+
+    work_tmp = pathlib.Path(tempfile.mkdtemp(prefix=f"dsh-cmp-{plan_id}-"))
+    try:
+        rc_dir = work_tmp / "rc"
+        extract_git_archive(repo, commit, rc_dir)
+
+        # Verify RC tsconfig maps @deepseek-ai/dsh-deque directly to RC source (not prebuilt lib).
+        tsconfig = loads_jsonc((rc_dir / "tsconfig.base.json").read_text(encoding="utf-8"))
+        paths = (tsconfig.get("compilerOptions") or {}).get("paths") or {}
+        if paths.get("@deepseek-ai/dsh-deque") != ["./packages/util/deque/src"]:
+            raise VerifyError(f"unexpected tsconfig path mapping: {paths.get('@deepseek-ai/dsh-deque')}")
+
+        pnpm_env = dict(os.environ)
+        pnpm_env["pnpm_config_manage_package_manager_versions"] = "false"
+
+        install_cmd = [
+            "pnpm",
+            "install",
+            "--frozen-lockfile",
+            "--ignore-scripts",
+            "--filter",
+            spec.upstream_filter,
+        ]
+        install_proc = run_cmd(install_cmd, cwd=rc_dir, env=pnpm_env)
+        if install_proc.returncode != 0:
+            raise VerifyError(
+                f"pnpm install failed (exit {install_proc.returncode}):\n{install_proc.stdout}\n{install_proc.stderr}"
+            )
+
+        vitest_json = out_dir / "vitest-report.json"
+        vitest_cmd = [
+            "pnpm",
+            "exec",
+            "vitest",
+            "run",
+            spec.upstream_spec_rel,
+            "--reporter=json",
+            f"--outputFile={vitest_json}",
+        ]
+        vitest_proc = run_cmd(vitest_cmd, cwd=rc_dir, env=pnpm_env)
+        if vitest_proc.returncode != 0 or not vitest_json.is_file():
+            raise VerifyError(
+                f"vitest failed (exit {vitest_proc.returncode}):\n{vitest_proc.stdout}\n{vitest_proc.stderr}"
+            )
+        vitest_report = json.loads(vitest_json.read_text(encoding="utf-8"))
+        if not vitest_report.get("success") or vitest_report.get("numFailedTests") != 0:
+            raise VerifyError(f"vitest reported failures: {vitest_report}")
+        if vitest_report.get("numPendingTests", 0) != 0:
+            raise VerifyError(f"vitest skipped mandatory tests: {vitest_report}")
+        if vitest_report.get("numPassedTests") != spec.expected_vitest_count:
+            raise VerifyError(
+                f"vitest test count mismatch: passed {vitest_report.get('numPassedTests')}, expected {spec.expected_vitest_count}"
+            )
+        vitest_cases = [
+            {"fullName": a["fullName"], "status": a["status"]}
+            for suite in vitest_report.get("testResults", [])
+            for a in suite.get("assertionResults", [])
+        ]
+
+        # Run TS trace driver against untouched RC source.
+        ts_driver = work_tmp / "ts-driver.mjs"
+        ts_driver.write_text(TS_DEQUE_DRIVER, encoding="utf-8")
+        ts_proc = run_cmd(["node", str(ts_driver)], cwd=rc_dir)
+        if ts_proc.returncode != 0:
+            raise VerifyError(f"TS trace driver failed (exit {ts_proc.returncode}):\n{ts_proc.stdout}\n{ts_proc.stderr}")
+        ts_traces, ts_cases = parse_trace_output(ts_proc.stdout, spec.expected_auto_cases)
+
+        # Build isolated Auto package importing verbatim repo module & spec.
+        auto_pkg = work_tmp / "auto-pkg"
+        (auto_pkg / "src").mkdir(parents=True, exist_ok=True)
+        (auto_pkg / "pac.at").write_text('name: "dsh-deque-verify"\nversion: "0.1.0"\napi: "rust"\n', encoding="utf-8")
+
+        src_bytes = (root / spec.target_rel).read_bytes()
+        test_bytes = (root / spec.test_rel).read_bytes()
+        if b"VecDeque" in src_bytes:
+            raise VerifyError(f"{spec.target_rel} must not use Rust VecDeque")
+        (auto_pkg / "src" / f"{spec.target_module}.at").write_bytes(src_bytes)
+        (auto_pkg / "src" / "main.at").write_bytes(test_bytes)
+
+        proof_path = out_dir / "a2r-proof.json"
+        if proof_path.exists():
+            proof_path.unlink()
+        auto_env = dict(os.environ)
+        auto_env["AUTO_ACE_RUST"] = "ace"
+        auto_env["AUTO_ACE_RUST_PROOF"] = str(proof_path)
+        auto_env.pop("AUTO_ACE_CANDIDATE", None)
+        auto_env.pop("AUTO_ACE_SCRIPT_SYS", None)
+
+        auto_cmd = [str(auto_bin), "rust", "src/main.at"]
+        auto_proc = run_cmd(auto_cmd, cwd=auto_pkg, env=auto_env)
+        if auto_proc.returncode != 0 or not proof_path.is_file():
+            raise VerifyError(
+                f"Auto codegen failed (exit {auto_proc.returncode}):\n{auto_proc.stdout}\n{auto_proc.stderr}"
+            )
+        proof = json.loads(proof_path.read_text(encoding="utf-8"))
+        if proof.get("engine") != "a2r" or int(proof.get("a2r_dispatches", 0)) < 1 or proof.get("legacy_dispatches") != 0:
+            raise VerifyError(f"invalid A2R proof: {proof}")
+
+        gen_files = sorted(p.name for p in (auto_pkg / "rust" / "src").glob("*.rs"))
+        generated_rs = (auto_pkg / "rust" / "src" / "generated.rs").read_text(encoding="utf-8")
+        if "VecDeque" in generated_rs:
+            raise VerifyError("generated.rs unexpectedly references VecDeque")
+
+        exe_name = "deque-verify.exe" if os.name == "nt" else "deque-verify"
+        exe_path = auto_pkg / exe_name
+        rustc_cmd = ["rustc", "--edition", "2021", "-A", "warnings", "rust/src/main.rs", "-o", str(exe_path)]
+        rustc_proc = run_cmd(rustc_cmd, cwd=auto_pkg)
+        if rustc_proc.returncode != 0 or not exe_path.is_file():
+            raise VerifyError(
+                f"rustc compile failed (exit {rustc_proc.returncode}):\n{rustc_proc.stdout}\n{rustc_proc.stderr}"
+            )
+        bin_sha256 = sha256_file(exe_path)
+
+        run_proc = run_cmd([str(exe_path)], cwd=auto_pkg)
+        auto_ret = None
+        for raw_line in run_proc.stdout.splitlines():
+            m_val = re.match(r"^value:(-?\d+)$", raw_line.strip())
+            if m_val:
+                auto_ret = int(m_val.group(1))
+        if run_proc.returncode != 0 or (auto_ret is not None and auto_ret != 0):
+            raise VerifyError(
+                f"Auto verify binary failed (exit={run_proc.returncode}, value={auto_ret}):\n"
+                f"{run_proc.stdout}\n{run_proc.stderr}"
+            )
+        auto_traces, auto_cases = parse_trace_output(run_proc.stdout, spec.expected_auto_cases)
+
+        diff = first_trace_diff(ts_traces, auto_traces)
+        receipt = {
+            "plan_id": spec.plan_id,
+            "commit": commit,
+            "tool_versions": versions,
+            "commands": {
+                "pnpm_install": install_cmd,
+                "vitest": vitest_cmd,
+                "auto_codegen": auto_cmd,
+                "rustc": rustc_cmd,
+            },
+            "exits": {
+                "pnpm_install": install_proc.returncode,
+                "vitest": vitest_proc.returncode,
+                "auto_codegen": auto_proc.returncode,
+                "rustc": rustc_proc.returncode,
+                "auto_run": run_proc.returncode,
+                "compare": 0 if diff is None and ts_cases == auto_cases else 1,
+            },
+            "proof": proof,
+            "generated_files": gen_files,
+            "binary_sha256": bin_sha256,
+            "source_hashes": {
+                "target_sha256": sha256_bytes(src_bytes),
+                "target_test_sha256": sha256_bytes(test_bytes),
+                "upstream_source_blob": source_check["source_blob"],
+                "upstream_test_blob": source_check["test_blob"],
+            },
+            "vitest_cases": vitest_cases,
+            "ts_cases": ts_cases,
+            "auto_cases": auto_cases,
+            "trace_steps_compared": len(ts_traces),
+            "first_diff": diff,
+        }
+        (out_dir / "compare-receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+        (out_dir / "ts-traces.jsonl").write_text(ts_proc.stdout, encoding="utf-8")
+        (out_dir / "auto-traces.jsonl").write_text(run_proc.stdout, encoding="utf-8")
+
+        if ts_cases != auto_cases:
+            raise VerifyError(f"case list mismatch: TS={ts_cases} vs Auto={auto_cases}")
+        if diff is not None:
+            raise VerifyError(f"TS vs Auto divergence at step {diff.get('trace_index')}: {json.dumps(diff)}")
+        return receipt
+    finally:
+        if not keep_rc:
+            shutil.rmtree(work_tmp, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Verify DSH upstream parity and Auto native execution.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    for cmd_name in ("check-source", "compare"):
+        p = sub.add_parser(cmd_name)
+        p.add_argument("plan", help="3-digit plan id (e.g. 001)")
+        p.add_argument("--repo", required=True, type=pathlib.Path, help="Path to local D:/github/deepseek-harness")
+        p.add_argument("--commit", default=None, help="Optional upstream commit override check")
+        p.add_argument("--root", default=REPO_ROOT, type=pathlib.Path, help="Auto Musk root (or isolated copy)")
+        p.add_argument("--out-dir", default=None, type=pathlib.Path, help="Output directory outside worktree")
+        if cmd_name == "compare":
+            p.add_argument("--auto-bin", default=DEFAULT_AUTO_BIN, type=pathlib.Path, help="Path to auto.exe")
+            p.add_argument("--keep-rc", action="store_true", help="Keep isolated RC and build directory")
+
+    args = parser.parse_args(argv)
+    out_dir = args.out_dir or pathlib.Path(tempfile.mkdtemp(prefix=f"auto-musk-dsh-{args.plan}-"))
+    try:
+        if args.cmd == "check-source":
+            res = check_source(args.plan, args.repo, args.root.resolve(), out_dir.resolve(), commit_override=args.commit)
+            print(
+                f"check-source PASS plan={res['plan_id']} commit={res['commit'][:12]} "
+                f"manifests={res['total_manifests']} vendor={res['vendor_manifests']} "
+                f"symbols={len(res['checked_symbols'])} out={out_dir.resolve()}"
+            )
+            return 0
+        res = compare(
+            args.plan,
+            args.repo,
+            args.root.resolve(),
+            out_dir.resolve(),
+            args.auto_bin,
+            commit_override=args.commit,
+            keep_rc=args.keep_rc,
+        )
+        print(
+            f"compare PASS plan={res['plan_id']} vitest={len(res['vitest_cases'])}/7 "
+            f"auto_cases={len(res['auto_cases'])} traces={res['trace_steps_compared']} "
+            f"bin_sha256={res['binary_sha256'][:16]} out={out_dir.resolve()}"
+        )
+        return 0
+    except VerifyError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

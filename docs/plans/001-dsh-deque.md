@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-001
-status: drafting
+status: in-progress
 feature_name: Deque 环形双端队列与首个 Auto 原生对照
 author: [Codex]
 created_at: 2026-12-13
 updated_at: 2026-12-13
 plan_revision: 1
-current_step: 0
+current_step: 4
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components: []
@@ -103,10 +103,10 @@ python tools/dsh/verify.py compare 001 --repo D:/github/deepseek-harness
 
 工作树 `D:/autostack/.wt/musk-001/auto-musk`，分支 `plan-001-dev`。登记以下任务号。Flash 指 DeepSeek Flash，仅在输入与预期已冻结时派工。
 
-- [ ] T-01 核心负责人，前置冻结 RC。核对 Git 对象、原测入口，实编 Auto 的泛型可空槽和对象身份探针，冻结等价表示、编译命令与差分格式。记录实测或最小阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 定型后 Flash，前置 T-01。建立锁、映射、清单核验和 tests/deque.spec.at 对应的七项输入，捕获原始 Vitest 报告，逐条登记 V-01～04（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。在 index.at 实现环形存储和全部方法，接通 tools/dsh/verify.py 的原生构建与逐步比较。逐分支核对 V-01～04（owner_stage: work，AC-01～03）。
-- [ ] T-04 Flash 整理，核心负责人核签，前置 T-03。跑 §6 全部命令和负控，补全映射、许可及 SD-01，附来源和失败差异报告（owner_stage: work，AC-01～04）。
+- [x] T-01 核心负责人，前置冻结 RC。核对 Git 对象、原测入口，实编 Auto 的泛型可空槽和对象身份探针，冻结等价表示、编译命令与差分格式。记录实测或最小阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 定型后 Flash，前置 T-01。建立锁、映射、清单核验和 tests/deque.spec.at 对应的七项输入，捕获原始 Vitest 报告，逐条登记 V-01～04（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。在 index.at 实现环形存储和全部方法，接通 tools/dsh/verify.py 的原生构建与逐步比较。逐分支核对 V-01～04（owner_stage: work，AC-01～03）。
+- [x] T-04 Flash 整理，核心负责人核签，前置 T-03。跑 §6 全部命令和负控，补全映射、许可及 SD-01，附来源和失败差异报告（owner_stage: work，AC-01～04）。
 - [ ] T-05 独立复审，前置 T-04。绑定提交与计划修订，重放 §6。独立复验边界 9→8、清槽、空值与原测来源，排查以 Rust 容器或线性表替代环形算法，给出逐项结论（owner_stage: review，AC-01～04）。
 - [ ] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后核实 guard，快进、落地复验、发布报告、回标、归档至当前代 archived/ 并清理（owner_stage: merge，AC-04）。
 

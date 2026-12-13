@@ -29,6 +29,12 @@
 - 以原实现为初版。跨文件合并、替代算法、删掉低频分支或引入新的默认策略都会破坏后续机械同步。语言表达允许改变语法和表示方式，必须证明外部契约、执行次序和资源所有权等价。
 - 先读取静态导入、再导出、动态加载和配置注入，按运行依赖从叶子向上。循环依赖收成一个强连通分量，先定内部类型和初始化顺序，再一起验收。禁止用预设返回值伪造依赖已完成。
 
+#### 已移植模块记录
+
+| 上游模块 | 目标模块 | 状态 / 实测范围 | 符号映射与报告 | 语言缺口闭环（AC-01～03） |
+|---|---|---|---|---|
+| `packages/util/deque/src/index.ts` | [`packages/util/deque/src/index.at`](../../packages/util/deque/src/index.at) | 已实测对照（Win64 A2R 原生、7/7 RC Vitest + 8 组逐步轨迹全同） | [符号映射](../../upstream/maps/packages/util/deque/src/index.toml) · [交付报告](../reports/001-dsh-deque.md) | 已于 `auto-lang` 补齐：多模块泛型 `type`/`enum`、`dynamic == dynamic` 引用身份（`Rc::ptr_eq`）、`List<?T>.push/set(None)`、`List.same_ref`、`List` 字段共享别名与 `expr.list_same_ref` schema |
+
 ### 2.2 跟踪和增量移植
 
 PLAN-001 建立最小机器可读基线。`upstream/dsh.lock` 固定 tag、commit、workspace 与依赖锁的 blob。`upstream/maps/` 按相对源路径保存本地维护的符号和用例对应、语义偏差及所属计划。由 Git 可推导的全量依赖图和覆盖统计在验证时生成，避免两份进度表。
