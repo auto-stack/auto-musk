@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-009
-status: in_review
+status: archived
 feature_name: CosmoKit · types.ts 的 clone、deepEqual 与 Volatile 联验
 author: [Codex]
 created_at: 2026-12-13
 updated_at: 2026-12-14
 plan_revision: 1
-current_step: 4
+current_step: 6
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components: []
@@ -96,8 +96,8 @@ python -B -m unittest -v tests/test_dsh_009_cosmokit_clone_equality.py
 - [x] T-02 定型后 Flash，前置 T-01。按 §5 建立映射、锁条目和探针，保存 V-01～04 的原始参照与失败输入（owner_stage: work，AC-01～03）。
 - [x] T-03 核心负责人，前置 T-02。补齐 types.at 和分段映射；复用 004 的 Volatile，接通两条指定原测与下游两层比较探针。跑通新编号与 V-01～04（owner_stage: work，AC-01～03）。
 - [x] T-04 Flash 执行回归并整理，核心负责人核签，前置 T-03。跑 V-05，补齐 SD-01、来源和首差异证据（owner_stage: work，AC-04）。
-- [ ] T-05 独立复审，前置 T-04。绑定提交和计划修订，用真实循环图和 getter 计数排除 JSON 往返，核查 Vitest 名称与 Schemastery 尚未移植部分，出具结论（owner_stage: review，AC-01～04）。
-- [ ] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后执行 guard，快进、落地复验、发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
+- [x] T-05 独立复审，前置 T-04。绑定提交和计划修订，用真实循环图和 getter 计数排除 JSON 往返，核查 Vitest 名称与 Schemastery 尚未移植部分，出具结论（owner_stage: review，AC-01～04）。
+- [x] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后执行 guard，快进、落地复验、发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
@@ -106,6 +106,8 @@ python -B -m unittest -v tests/test_dsh_009_cosmokit_clone_equality.py
   - 纯 Auto 完成（未修改 `auto-lang`）：于 `vendor/cosmokit/src/misc.at` 增补 WHATWG `normalize_url_href`、规范 RegExp flags（`dgimsuvy`）、`date_is_nan`/`of_invalid_date`、`has_null_proto`/`get_proto`/`container_id`、`own_keys` 及零求值访问器描述符（`define_accessor` / `define_data_descriptor`）；于 `vendor/cosmokit/src/types.at` 实现 `clone`（特殊类型先于 `refs` 缓存、循环引用/别名保留、稀疏槽与尾空洞、原型/不可枚举/Symbol/零求值访问器拷贝）与 `deep_equal`（`js_strict_equal`、`is_volatile`、`strict` 空值区分、`ancestors` 栈及时移除、`Array`/`Date`/`URL`/`RegExp`/`ArrayBufferLike`/严格原型护栏）。
   - 消费者与原测接回：`clone_equality_consumer.at` 对齐 `vendor/loader/src/config/entry.ts:180,186` 两层比较及 `vendor/schemastery/src/index.ts:542` `clone(fallback)`；`verify.py` 新增 `vitest_name_patterns` 多过滤运行与 `expected_vitest_total_count=17` 校验，并同步为 `PLAN_SPECS["008"]` 补充 `volatile.at` 依赖模块。
   - 实测与回归：`check-source 009` PASS（`manifests=397 vendor=9 symbols=2`），`compare 009` PASS（`vitest=2/2` / 总 17、`type_probe=0`、`auto_cases=4`、`traces=4`、`first_diff=null`），`unittest tests/test_dsh_009_cosmokit_clone_equality.py` 6/6 OK（含 3 项 `V-04` 必测变体）；`003`/`004`/`005`/`007`/`008` `check-source` & `compare` 与 `unittest test_dsh_001` + `test_dsh_008` 15/15 OK。
+- 2026-12-14，stage: review (T-05 通过)，`reviewed_commit: d77669a14b310a732523396125ba4e5a83268492`，`outcome: pass`，`blocking_findings: 0`（详参 [复审报告](../reviews/009-dsh-cosmokit-clone-equality.md)）。
+- 2026-12-14，stage: merge (T-06)，发布 [交付报告](../reports/009-dsh-cosmokit-clone-equality.md)、回标路线 `PLAN-009` 已完成并归档至 `docs/plans/archived/009-dsh-cosmokit-clone-equality.md`。
 
 ## 10. 待澄清事项
 
