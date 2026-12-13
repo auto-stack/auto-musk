@@ -278,6 +278,36 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         expected_vitest_total_count=17,
         ts_node_flags=("--experimental-transform-types",),
     ),
+    "010": PlanSpec(
+        plan_id="010",
+        lock_key="010",
+        map_rel="upstream/maps/vendor/cosmokit/src/index.toml",
+        target_module="index",
+        target_rel="vendor/cosmokit/src/index.at",
+        test_rel="vendor/cosmokit/tests/index.spec.at",
+        upstream_filter="@deepseek-ai/cosmokit...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/cosmokit",
+        tsconfig_expected_path="./vendor/cosmokit/src",
+        expected_vitest_count=0,
+        expected_auto_cases=4,
+        extra_auto_modules=(
+            ("misc.at", "vendor/cosmokit/src/misc.at"),
+            ("volatile.at", "vendor/cosmokit/src/volatile.at"),
+            ("array.at", "vendor/cosmokit/src/array.at"),
+            ("string.at", "vendor/cosmokit/src/string.at"),
+            ("time.at", "vendor/cosmokit/src/time.at"),
+            ("types.at", "vendor/cosmokit/src/types.at"),
+            ("consumer_cordis_logger.at", "vendor/cosmokit/tests/consumer_cordis_logger.at"),
+            ("consumer_loader_schema.at", "vendor/cosmokit/tests/consumer_loader_schema.at"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/cosmokit-index.ts",
+        type_probe_rel="tools/dsh/probes/cosmokit-index-types.ts",
+        upstream_license_rel="vendor/cosmokit/LICENSE",
+        ts_node_flags=("--experimental-transform-types",),
+    ),
 }
 
 
@@ -977,8 +1007,60 @@ def _entry_applies_to_plan(entry: dict[str, Any], plan_id: str) -> bool:
     return True
 
 
-def verify_symbol_presence(spec: PlanSpec, sym_map: dict[str, Any], ts_source: str, auto_source: str, auto_test: str, ts_test: str) -> list[str]:
+def _strip_auto_line_comments(src: str) -> str:
+    return "\n".join(line.split("//", 1)[0] for line in src.splitlines())
+
+
+def verify_barrel_reexports(
+    spec: PlanSpec,
+    sym_map: dict[str, Any],
+    ts_source: str,
+    auto_source: str,
+    root: pathlib.Path,
+    repo: pathlib.Path,
+    commit: str,
+    leaf_cfg: dict[str, Any],
+    lock: dict[str, Any],
+) -> list[str]:
+    clean_auto = _strip_auto_line_comments(auto_source)
+    if re.search(r"^\s*pub\s+(fn|type|const|spec|enum)\b", clean_auto, re.MULTILINE):
+        raise VerifyError(f"barrel module `{spec.target_rel}` must not define local pub symbols")
+
+    reexport_bindings: dict[str, tuple[str, int]] = {}
+    for m in re.finditer(r"^\s*pub\s+use\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*$", clean_auto, re.MULTILINE):
+        mod_name, sym_name = m.group(1), m.group(2)
+        if sym_name in reexport_bindings:
+            raise VerifyError(f"duplicate barrel binding `{sym_name}` in `{spec.target_rel}`")
+        reexport_bindings[sym_name] = (mod_name, m.start())
+
+    expected_imps = leaf_cfg.get("expected_static_imports", [])
+    clean_ts = "\n".join(re.sub(r"//.*", "", ln) for ln in ts_source.splitlines())
+    for imp_spec in expected_imps:
+        if not re.search(rf"""^export\s+\*\s+from\s+['"]{re.escape(imp_spec)}['"]""", clean_ts, re.MULTILINE):
+            raise VerifyError(f"upstream barrel `{spec.map_rel}` missing `export * from '{imp_spec}'`")
+
+    child_ts_cache: dict[str, str] = {}
+    child_at_cache: dict[str, str] = {}
+
+    def load_child(mod_name: str, src_plan: str, src_blob: str) -> tuple[str, str]:
+        if mod_name not in child_ts_cache:
+            child_ts_rel = f"vendor/cosmokit/src/{mod_name}.ts"
+            child_at_rel = f"vendor/cosmokit/src/{mod_name}.at"
+            lock_leaf = lock.get("leaves", {}).get(src_plan)
+            if not lock_leaf or lock_leaf.get("source") != child_ts_rel or lock_leaf.get("source_blob") != src_blob:
+                raise VerifyError(f"barrel map child mismatch for `{mod_name}` (plan {src_plan})")
+            actual_blob = git_blob_hash(repo, commit, child_ts_rel)
+            if actual_blob != src_blob:
+                raise VerifyError(f"barrel child blob mismatch `{child_ts_rel}`: {actual_blob} != {src_blob}")
+            child_at_path = root / child_at_rel
+            if not child_at_path.is_file():
+                raise VerifyError(f"missing barrel child Auto source `{child_at_path}`")
+            child_ts_cache[mod_name] = git_blob_bytes(repo, commit, child_ts_rel).decode("utf-8")
+            child_at_cache[mod_name] = _strip_auto_line_comments(child_at_path.read_text(encoding="utf-8"))
+        return child_ts_cache[mod_name], child_at_cache[mod_name]
+
     checked: list[str] = []
+    runtime_count = 0
     for entry in sym_map.get("symbols", []):
         if not _entry_applies_to_plan(entry, spec.plan_id):
             continue
@@ -986,12 +1068,75 @@ def verify_symbol_presence(spec: PlanSpec, sym_map: dict[str, Any], ts_source: s
         tgt_full = entry["target"]
         up_leaf = up_full.split(".")[-1]
         tgt_leaf = tgt_full.split(".")[-1]
-        if entry.get("kind") != "static-constructor":
-            if not re.search(rf"\b{re.escape(up_leaf)}\b", ts_source):
-                raise VerifyError(f"upstream symbol `{up_full}` not found in pinned `{spec.map_rel}` source")
-        if not re.search(rf"\b{re.escape(tgt_leaf)}\b", auto_source):
-            raise VerifyError(f"mapped target symbol `{tgt_full}` missing in `{spec.target_rel}`")
-        checked.append(f"{up_full} -> {tgt_full}")
+        src_mod = entry["source_module"]
+        src_plan = str(entry["source_plan"])
+        src_blob = entry["source_blob"]
+        src_target = entry.get("source_target", tgt_leaf)
+        child_ts, child_at = load_child(src_mod, src_plan, src_blob)
+        if not re.search(rf"\bexport\b[\s\S]{{0,80}}\b{re.escape(up_leaf)}\b", child_ts):
+            raise VerifyError(f"upstream export `{up_full}` not found in `vendor/cosmokit/src/{src_mod}.ts`")
+        bound = reexport_bindings.get(tgt_leaf)
+        if not bound or bound[0] != src_mod or src_target != tgt_leaf:
+            raise VerifyError(
+                f"barrel re-export `{tgt_leaf}` expected `{src_mod}.{src_target}` in `{spec.target_rel}`, got {bound}"
+            )
+        if not re.search(rf"\bpub\s+(?:fn|type|const|spec|enum)\s+{re.escape(src_target)}\b", child_at):
+            raise VerifyError(
+                f"barrel target `{src_mod}.{src_target}` not defined as `pub` in `vendor/cosmokit/src/{src_mod}.at`"
+            )
+        if entry.get("kind") == "reexport":
+            runtime_count += 1
+        checked.append(f"{up_full} -> {src_mod}.{tgt_leaf}")
+
+    expected_rt = sym_map.get("expected_runtime_export_count")
+    if expected_rt is not None and runtime_count != int(expected_rt):
+        raise VerifyError(f"barrel runtime export count mismatch: got {runtime_count}, expected {expected_rt}")
+
+    for entry in sym_map.get("type_exports", []):
+        src_mod = entry["source_module"]
+        tgt_leaf = entry["target"]
+        src_plan = str(entry["source_plan"])
+        src_blob = entry["source_blob"]
+        _, child_at = load_child(src_mod, src_plan, src_blob)
+        bound = reexport_bindings.get(tgt_leaf)
+        if not bound or bound[0] != src_mod:
+            raise VerifyError(f"barrel type/helper re-export `{src_mod}.{tgt_leaf}` missing in `{spec.target_rel}`")
+        if not re.search(rf"\bpub\s+(?:fn|type|const|spec|enum)\s+{re.escape(tgt_leaf)}\b", child_at):
+            raise VerifyError(f"barrel type/helper target `{src_mod}.{tgt_leaf}` missing in `vendor/cosmokit/src/{src_mod}.at`")
+
+    return checked
+
+
+def verify_symbol_presence(
+    spec: PlanSpec,
+    sym_map: dict[str, Any],
+    ts_source: str,
+    auto_source: str,
+    auto_test: str,
+    ts_test: str,
+    root: pathlib.Path | None = None,
+    repo: pathlib.Path | None = None,
+    commit: str | None = None,
+    leaf_cfg: dict[str, Any] | None = None,
+    lock: dict[str, Any] | None = None,
+) -> list[str]:
+    if sym_map.get("barrel") and root and repo and commit and leaf_cfg is not None and lock is not None:
+        checked = verify_barrel_reexports(spec, sym_map, ts_source, auto_source, root, repo, commit, leaf_cfg, lock)
+    else:
+        checked = []
+        for entry in sym_map.get("symbols", []):
+            if not _entry_applies_to_plan(entry, spec.plan_id):
+                continue
+            up_full = entry["upstream"]
+            tgt_full = entry["target"]
+            up_leaf = up_full.split(".")[-1]
+            tgt_leaf = tgt_full.split(".")[-1]
+            if entry.get("kind") != "static-constructor":
+                if not re.search(rf"\b{re.escape(up_leaf)}\b", ts_source):
+                    raise VerifyError(f"upstream symbol `{up_full}` not found in pinned `{spec.map_rel}` source")
+            if not re.search(rf"\b{re.escape(tgt_leaf)}\b", auto_source):
+                raise VerifyError(f"mapped target symbol `{tgt_full}` missing in `{spec.target_rel}`")
+            checked.append(f"{up_full} -> {tgt_full}")
 
     for entry in sym_map.get("tests", []):
         if not _entry_applies_to_plan(entry, spec.plan_id):
@@ -1235,7 +1380,19 @@ def check_source(
     ts_source = git_blob_bytes(repo, commit, sym_map["source_path"]).decode("utf-8")
     auto_source = auto_src_path.read_text(encoding="utf-8")
     auto_test = auto_test_path.read_text(encoding="utf-8")
-    checked_symbols = verify_symbol_presence(spec, sym_map, ts_source, auto_source, auto_test, ts_test)
+    checked_symbols = verify_symbol_presence(
+        spec,
+        sym_map,
+        ts_source,
+        auto_source,
+        auto_test,
+        ts_test,
+        root=root,
+        repo=repo,
+        commit=commit,
+        leaf_cfg=leaf_cfg,
+        lock=lock,
+    )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     graph_payload = {

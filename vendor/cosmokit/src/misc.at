@@ -40,19 +40,153 @@ pub const KEY_SYM int = 1
 
 var _next_sym_id = 1
 var _js_heap List<dynamic> = List<dynamic>.new()
+var _js_slot_live List<bool> = List<bool>.new()
+var _js_free_slots List<int> = List<int>.new()
+var _js_total_allocs int = 0
+var _js_total_reclaimed int = 0
 
 fn alloc_container(obj dynamic) int {
-    var h = _js_heap
-    var cid = h.len()
+    var allocs = _js_total_allocs
+    _js_total_allocs = allocs + 1
+    var fn_len = _js_free_slots.len()
+    if fn_len > 0 {
+        var cid = _js_free_slots.remove(fn_len - 1)
+        obj.__cid = cid
+        _js_heap.set(cid, obj)
+        _js_slot_live.set(cid, true)
+        return cid
+    }
+    var cid = _js_heap.len()
     obj.__cid = cid
-    h.push(obj)
-    _js_heap = h
+    _js_heap.push(obj)
+    _js_slot_live.push(true)
     return cid
 }
 
 fn load_container(cid int) dynamic {
-    var h = _js_heap
-    return h.get(cid)
+    return _js_heap.get(cid)
+}
+
+fn mark_raw_ref(raw_val dynamic, marked List<bool>, work List<int>) void {
+    var rt int = raw_val.__tag
+    if rt == JS_BOX_REF {
+        var cid int = raw_val.cid
+        if cid >= 0 && cid < marked.len() && !marked.get(cid) {
+            marked.set(cid, true)
+            work.push(cid)
+        }
+        return
+    }
+    if rt == JS_OBJECT || rt == JS_ARRAY || rt == JS_FROZEN_ARRAY {
+        var cid int = raw_val.__cid
+        if cid >= 0 && cid < marked.len() && !marked.get(cid) {
+            marked.set(cid, true)
+            work.push(cid)
+        }
+        return
+    }
+    if rt == JS_FUNC {
+        var fid int = raw_val.fid
+        if fid == 2 {
+            var cell dynamic = raw_val.cell
+            var cur dynamic = cell.current
+            mark_raw_ref(cur, marked, work)
+        }
+    }
+}
+
+pub fn js_heap_collect(roots List<JsVal>) int {
+    var n = _js_heap.len()
+    var marked = List<bool>.new()
+    var i = 0
+    while i < n {
+        marked.push(false)
+        i = i + 1
+    }
+    var work = List<int>.new()
+    var ri = 0
+    while ri < roots.len() {
+        mark_raw_ref(roots.get(ri).raw, marked, work)
+        ri = ri + 1
+    }
+    while work.len() > 0 {
+        var cid = work.remove(work.len() - 1)
+        var raw_obj dynamic = _js_heap.get(cid)
+        var tag int = raw_obj.__tag
+        if tag == JS_ARRAY || tag == JS_FROZEN_ARRAY {
+            var alen int = raw_obj.len
+            var items dynamic = raw_obj.items
+            var ai = 0
+            while ai < alen {
+                mark_raw_ref(items[slot_key(ai)], marked, work)
+                ai = ai + 1
+            }
+        } else if tag == JS_OBJECT {
+            var hp bool = raw_obj.has_proto
+            if hp {
+                mark_raw_ref(raw_obj.proto, marked, work)
+            }
+            var ok int = raw_obj.obj_kind
+            if ok == OBJ_ARRAY_BUFFER_VIEW {
+                mark_raw_ref(raw_obj.backing, marked, work)
+            }
+            var plen int = raw_obj.prop_len
+            var props dynamic = raw_obj.props
+            var pi = 0
+            while pi < plen {
+                var entry dynamic = props[slot_key(pi)]
+                var del bool = entry.deleted
+                var acc bool = entry.is_accessor
+                if !del && !acc {
+                    mark_raw_ref(entry.value, marked, work)
+                }
+                pi = pi + 1
+            }
+        }
+    }
+    var d_nil dynamic = nil
+    var reclaimed_now = 0
+    var si = 0
+    while si < n {
+        if _js_slot_live.get(si) && !marked.get(si) {
+            _js_heap.set(si, d_nil)
+            _js_slot_live.set(si, false)
+            _js_free_slots.push(si)
+            reclaimed_now = reclaimed_now + 1
+        }
+        si = si + 1
+    }
+    var tot_rec = _js_total_reclaimed
+    _js_total_reclaimed = tot_rec + reclaimed_now
+    return reclaimed_now
+}
+
+pub fn js_heap_live_count() int {
+    var count = 0
+    var i = 0
+    while i < _js_slot_live.len() {
+        if _js_slot_live.get(i) {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+pub fn js_heap_total_slots() int {
+    return _js_heap.len()
+}
+
+pub fn js_heap_reusable_slots() int {
+    return _js_free_slots.len()
+}
+
+pub fn js_heap_total_allocs() int {
+    return _js_total_allocs
+}
+
+pub fn js_heap_total_reclaimed() int {
+    return _js_total_reclaimed
 }
 
 pub fn box_js_val(v JsVal) dynamic {
