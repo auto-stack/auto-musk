@@ -193,6 +193,29 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         upstream_license_rel="vendor/cosmokit/LICENSE",
         ts_node_flags=("--experimental-transform-types",),
     ),
+    "007": PlanSpec(
+        plan_id="007",
+        lock_key="007",
+        map_rel="upstream/maps/vendor/cosmokit/src/time.toml",
+        target_module="time",
+        target_rel="vendor/cosmokit/src/time.at",
+        test_rel="vendor/cosmokit/tests/time.spec.at",
+        upstream_filter="@deepseek-ai/cosmokit...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/cosmokit",
+        tsconfig_expected_path="./vendor/cosmokit/src",
+        expected_vitest_count=0,
+        expected_auto_cases=4,
+        extra_auto_modules=(
+            ("time_consumer.at", "vendor/cosmokit/tests/time_consumer.at"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/cosmokit-time.ts",
+        type_probe_rel="tools/dsh/probes/cosmokit-time-types.ts",
+        upstream_license_rel="vendor/cosmokit/LICENSE",
+        ts_node_flags=("--experimental-transform-types",),
+    ),
 }
 
 

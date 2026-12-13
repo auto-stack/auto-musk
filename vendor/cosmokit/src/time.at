@@ -1,0 +1,785 @@
+// Pure Auto CosmoKit Time module mirrored from deepseek-harness
+// `vendor/cosmokit/src/time.ts` @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Zero runtime dependencies.
+
+pub const millisecond i64 = 1i64
+pub const second i64 = 1000i64
+pub const minute i64 = 60000i64
+pub const hour i64 = 3600000i64
+pub const day i64 = 86400000i64
+pub const week i64 = 604800000i64
+
+// Initialized at module load from OS local timezone (`UTC - local` in minutes,
+// matching ECMAScript `new Date().getTimezoneOffset()`).
+var _timezone_offset int = 0 - (sys_info_i32(2) / 60)
+
+// Optional deterministic clock hook for differential harnesses (disabled by default;
+// default wall clock reads real `clock_unix_ms()` / `clock_hi()` and `sys_info_i32(2)`).
+var _use_test_clock bool = false
+var _test_now_ms i64 = 0i64
+var _test_local_tz_min int = -480
+
+pub fn wall_now_ms() i64 {
+    var lo int = clock_unix_ms()
+    var hi int = clock_hi()
+    var hi64 i64 = hi.to(i64)
+    var lo64 i64 = lo.to(i64)
+    if lo64 < 0i64 {
+        lo64 = lo64 + 4294967296i64
+    }
+    return hi64 * 4294967296i64 + lo64
+}
+
+pub fn wall_tz_offset_min() int {
+    return 0 - (sys_info_i32(2) / 60)
+}
+
+pub fn set_test_clock(now_ms_val i64, local_tz_min int) void {
+    _use_test_clock = true
+    _test_now_ms = now_ms_val
+    _test_local_tz_min = local_tz_min
+}
+
+pub fn clear_test_clock() void {
+    _use_test_clock = false
+}
+
+pub fn current_now_ms() i64 {
+    if _use_test_clock {
+        return _test_now_ms
+    }
+    return wall_now_ms()
+}
+
+pub fn current_local_tz_min() int {
+    if _use_test_clock {
+        return _test_local_tz_min
+    }
+    return wall_tz_offset_min()
+}
+
+fn floor_div_i64(a i64, b i64) i64 {
+    var q i64 = a / b
+    var r i64 = a % b
+    if r != 0i64 && ((a < 0i64) != (b < 0i64)) {
+        q = q - 1i64
+    }
+    return q
+}
+
+fn floor_mod_i64(a i64, b i64) i64 {
+    var q i64 = floor_div_i64(a, b)
+    return a - q * b
+}
+
+fn js_floor_f64(x f64) i64 {
+    var tr i64 = x.to(i64)
+    if x < tr.to(f64) {
+        return tr - 1i64
+    }
+    return tr
+}
+
+fn js_round_f64(x f64) i64 {
+    return js_floor_f64(x + 0.5d)
+}
+
+fn is_leap_year(y int) bool {
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+fn days_in_month(y int, m int) int {
+    if m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12 {
+        return 31
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 {
+        return 30
+    }
+    if m == 2 {
+        if is_leap_year(y) {
+            return 29
+        }
+        return 28
+    }
+    return 0
+}
+
+// Howard Hinnant's Euclidean civil-from-days algorithm (days since 1970-01-01).
+fn civil_from_days(z i64) List<int> {
+    var z_adj i64 = z + 719468i64
+    var era_num i64 = z_adj
+    if era_num < 0i64 {
+        era_num = era_num - 146096i64
+    }
+    var era i64 = era_num / 146097i64
+    var doe i64 = z_adj - era * 146097i64
+    var yoe i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    var y i64 = yoe + era * 400i64
+    var doy i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    var mp i64 = (5i64 * doy + 2i64) / 153i64
+    var d i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    var m i64 = mp + 3i64
+    if mp >= 10i64 {
+        m = mp - 9i64
+    }
+    if m <= 2i64 {
+        y = y + 1i64
+    }
+    var res = List<int>.new()
+    res.push(y.to(int))
+    res.push(m.to(int))
+    res.push(d.to(int))
+    return res
+}
+
+fn days_from_civil(y int, m int, d int) i64 {
+    var yy i64 = y.to(i64)
+    var mm i64 = m.to(i64)
+    var dd i64 = d.to(i64)
+    if mm <= 2i64 {
+        yy = yy - 1i64
+    }
+    var era_num i64 = yy
+    if era_num < 0i64 {
+        era_num = era_num - 399i64
+    }
+    var era i64 = era_num / 400i64
+    var yoe i64 = yy - era * 400i64
+    var m_adj i64 = mm - 3i64
+    if mm <= 2i64 {
+        m_adj = mm + 9i64
+    }
+    var doy i64 = (153i64 * m_adj + 2i64) / 5i64 + dd - 1i64
+    var doe i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    return era * 146097i64 + doe - 719468i64
+}
+
+pub type JsDate {
+    pub valid bool
+    pub ms i64
+
+    static fn from_ms(ms_val i64) JsDate {
+        return JsDate { valid: true, ms: ms_val }
+    }
+
+    static fn invalid() JsDate {
+        return JsDate { valid: false, ms: 0i64 }
+    }
+
+    static fn now() JsDate {
+        return JsDate { valid: true, ms: current_now_ms() }
+    }
+
+    fn is_valid() bool {
+        return .valid
+    }
+
+    fn value_of() i64 {
+        return .ms
+    }
+
+    fn local_fields() List<int> {
+        var tz_min int = current_local_tz_min()
+        var local_ms i64 = .ms - tz_min.to(i64) * minute
+        var z i64 = floor_div_i64(local_ms, day)
+        var rem i64 = floor_mod_i64(local_ms, day)
+        var ymd = civil_from_days(z)
+        var hh i64 = rem / hour
+        var rem_h i64 = rem % hour
+        var mm i64 = rem_h / minute
+        var rem_m i64 = rem_h % minute
+        var ss i64 = rem_m / second
+        var milli i64 = rem_m % second
+        var fields = List<int>.new()
+        fields.push(ymd.get(0))
+        fields.push(ymd.get(1))
+        fields.push(ymd.get(2))
+        fields.push(hh.to(int))
+        fields.push(mm.to(int))
+        fields.push(ss.to(int))
+        fields.push(milli.to(int))
+        return fields
+    }
+}
+
+/// Set the module timezone offset (in minutes, `UTC - local`, matching `getTimezoneOffset()`).
+pub fn set_timezone_offset(offset int) void {
+    _timezone_offset = offset
+}
+
+/// Get the module timezone offset (in minutes).
+pub fn get_timezone_offset() int {
+    return _timezone_offset
+}
+
+/// Convert a timestamp or JsDate to day number using explicit or module timezone offset.
+pub fn get_date_number(date JsDate, has_offset bool, offset int) int {
+    var eff_offset int = _timezone_offset
+    if has_offset {
+        eff_offset = offset
+    }
+    var adj_ms i64 = date.ms - eff_offset.to(i64) * minute
+    var days i64 = floor_div_i64(adj_ms, day)
+    return days.to(int)
+}
+
+pub fn get_date_number_ms(ms_val i64, has_offset bool, offset int) int {
+    return get_date_number(JsDate.from_ms(ms_val), has_offset, offset)
+}
+
+pub fn get_date_number_now(has_offset bool, offset int) int {
+    return get_date_number(JsDate.now(), has_offset, offset)
+}
+
+/// Reconstruct a JsDate from a day number and optional timezone offset.
+pub fn from_date_number(value int, has_offset bool, offset int) JsDate {
+    var eff_offset int = _timezone_offset
+    if has_offset {
+        eff_offset = offset
+    }
+    var utc_ms i64 = value.to(i64) * day + eff_offset.to(i64) * minute
+    return JsDate.from_ms(utc_ms)
+}
+
+fn is_digit_cp(cp int) bool {
+    return cp >= 48 && cp <= 57
+}
+
+fn match_literal(s Str, pos int, pat Str) bool {
+    var pn = pat.len()
+    if pos + pn > s.len() {
+        return false
+    }
+    var i = 0
+    while i < pn {
+        if s.char_at(pos + i).to_codepoint() != pat.char_at(i).to_codepoint() {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn match_week_unit(s Str, pos int) int {
+    if match_literal(s, pos, "weeks") { return 5 }
+    if match_literal(s, pos, "week") { return 4 }
+    if match_literal(s, pos, "w") { return 1 }
+    return 0
+}
+
+fn match_day_unit(s Str, pos int) int {
+    if match_literal(s, pos, "days") { return 4 }
+    if match_literal(s, pos, "day") { return 3 }
+    if match_literal(s, pos, "d") { return 1 }
+    return 0
+}
+
+fn match_hour_unit(s Str, pos int) int {
+    if match_literal(s, pos, "hours") { return 5 }
+    if match_literal(s, pos, "hour") { return 4 }
+    if match_literal(s, pos, "h") { return 1 }
+    return 0
+}
+
+fn match_min_unit(s Str, pos int) int {
+    if match_literal(s, pos, "minutes") { return 7 }
+    if match_literal(s, pos, "minute") { return 6 }
+    if match_literal(s, pos, "mins") { return 4 }
+    if match_literal(s, pos, "min") { return 3 }
+    if match_literal(s, pos, "m") { return 1 }
+    return 0
+}
+
+fn match_sec_unit(s Str, pos int) int {
+    if match_literal(s, pos, "seconds") { return 7 }
+    if match_literal(s, pos, "second") { return 6 }
+    if match_literal(s, pos, "secs") { return 4 }
+    if match_literal(s, pos, "sec") { return 3 }
+    if match_literal(s, pos, "s") { return 1 }
+    return 0
+}
+
+fn scan_decimal_end(s Str, start int) int {
+    var n = s.len()
+    var i = start
+    var int_digits = 0
+    while i < n && is_digit_cp(s.char_at(i).to_codepoint()) {
+        i = i + 1
+        int_digits = int_digits + 1
+    }
+    if int_digits == 0 {
+        return -1
+    }
+    if i < n && s.char_at(i).to_codepoint() == 46 {
+        var frac_start = i + 1
+        var j = frac_start
+        var frac_digits = 0
+        while j < n && is_digit_cp(s.char_at(j).to_codepoint()) {
+            j = j + 1
+            frac_digits = frac_digits + 1
+        }
+        if frac_digits > 0 {
+            return j
+        }
+    }
+    return i
+}
+
+fn parse_decimal_f64(s Str, start int, stop int) f64 {
+    var int_part f64 = 0.0d
+    var frac_part f64 = 0.0d
+    var frac_scale f64 = 1.0d
+    var seen_dot = false
+    var i = start
+    while i < stop {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 46 {
+            seen_dot = true
+        } else {
+            var d f64 = (cp - 48).to(f64)
+            if seen_dot {
+                frac_scale = frac_scale * 10.0d
+                frac_part = frac_part + d / frac_scale
+            } else {
+                int_part = int_part * 10.0d + d
+            }
+        }
+        i = i + 1
+    }
+    return int_part + frac_part
+}
+
+/// Parse ordered duration expressions (`w`, `d`, `h`, `m`, `s`); invalid syntax yields 0.
+pub fn parse_time(source Str) f64 {
+    var n = source.len()
+    var pos = 0
+    var total f64 = 0.0d
+    var stage = 0
+    while stage < 5 && pos < n {
+        var num_end = scan_decimal_end(source, pos)
+        if num_end < 0 {
+            return 0.0d
+        }
+        var u_len = 0
+        var matched_stage = -1
+        if stage <= 0 {
+            var wlen = match_week_unit(source, num_end)
+            if wlen > 0 {
+                u_len = wlen
+                matched_stage = 0
+            }
+        }
+        if matched_stage < 0 && stage <= 1 {
+            var dlen = match_day_unit(source, num_end)
+            if dlen > 0 {
+                u_len = dlen
+                matched_stage = 1
+            }
+        }
+        if matched_stage < 0 && stage <= 2 {
+            var hlen = match_hour_unit(source, num_end)
+            if hlen > 0 {
+                u_len = hlen
+                matched_stage = 2
+            }
+        }
+        if matched_stage < 0 && stage <= 3 {
+            var mlen = match_min_unit(source, num_end)
+            if mlen > 0 {
+                u_len = mlen
+                matched_stage = 3
+            }
+        }
+        if matched_stage < 0 && stage <= 4 {
+            var slen = match_sec_unit(source, num_end)
+            if slen > 0 {
+                u_len = slen
+                matched_stage = 4
+            }
+        }
+        if matched_stage < 0 {
+            return 0.0d
+        }
+        var val_num f64 = parse_decimal_f64(source, pos, num_end)
+        if matched_stage == 0 { total = total + val_num * 604800000.0d }
+        if matched_stage == 1 { total = total + val_num * 86400000.0d }
+        if matched_stage == 2 { total = total + val_num * 3600000.0d }
+        if matched_stage == 3 { total = total + val_num * 60000.0d }
+        if matched_stage == 4 { total = total + val_num * 1000.0d }
+        pos = num_end + u_len
+        stage = matched_stage + 1
+    }
+    if pos != n {
+        return 0.0d
+    }
+    return total
+}
+
+fn parse_uint_span(s Str, start int, stop int) int {
+    if stop <= start {
+        return -1
+    }
+    var acc = 0
+    var i = start
+    while i < stop {
+        var cp = s.char_at(i).to_codepoint()
+        if !is_digit_cp(cp) {
+            return -1
+        }
+        acc = acc * 10 + (cp - 48)
+        i = i + 1
+    }
+    return acc
+}
+
+fn make_local_js_date(y int, m int, d int, hh int, mm int, ss int, milli int) JsDate {
+    if m < 1 || m > 12 || d < 1 || d > 31 {
+        return JsDate.invalid()
+    }
+    if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 || milli < 0 || milli > 999 {
+        return JsDate.invalid()
+    }
+    var days i64 = days_from_civil(y, m, d)
+    var local_ms i64 = days * day + hh.to(i64) * hour + mm.to(i64) * minute + ss.to(i64) * second + milli.to(i64)
+    var tz_min int = current_local_tz_min()
+    return JsDate.from_ms(local_ms + tz_min.to(i64) * minute)
+}
+
+fn make_utc_js_date(y int, m int, d int, hh int, mm int, ss int, milli int) JsDate {
+    if m < 1 || m > 12 || d < 1 || d > 31 {
+        return JsDate.invalid()
+    }
+    if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 || milli < 0 || milli > 999 {
+        return JsDate.invalid()
+    }
+    var days i64 = days_from_civil(y, m, d)
+    var utc_ms i64 = days * day + hh.to(i64) * hour + mm.to(i64) * minute + ss.to(i64) * second + milli.to(i64)
+    return JsDate.from_ms(utc_ms)
+}
+
+// Parse `/^\d{1,2}(:\d{1,2}){1,2}$/` into `[hh, mm, ss]` (`ss = 0` when omitted).
+fn try_parse_hms_only(s Str, start int) List<int> {
+    var out = List<int>.new()
+    var n = s.len()
+    var pos = start
+    var segs = 0
+    while segs < 3 {
+        var seg_start = pos
+        var digits = 0
+        while pos < n && is_digit_cp(s.char_at(pos).to_codepoint()) && digits < 2 {
+            pos = pos + 1
+            digits = digits + 1
+        }
+        if digits == 0 {
+            return List<int>.new()
+        }
+        out.push(parse_uint_span(s, seg_start, pos))
+        segs = segs + 1
+        if pos == n {
+            break
+        }
+        if s.char_at(pos).to_codepoint() != 58 {
+            return List<int>.new()
+        }
+        pos = pos + 1
+        if pos == n || segs == 3 {
+            return List<int>.new()
+        }
+    }
+    if out.len() < 2 {
+        return List<int>.new()
+    }
+    if out.len() == 2 {
+        out.push(0)
+    }
+    return out
+}
+
+// Parse `/^\d{1,2}-\d{1,2}-\d{1,2}(:\d{1,2}){1,2}$/`:
+// returns `[month, day, hh, mm, ss, m_digits, d_digits]`.
+fn try_parse_md_hms(s Str) List<int> {
+    var n = s.len()
+    var pos = 0
+    var m_start = pos
+    var m_digits = 0
+    while pos < n && is_digit_cp(s.char_at(pos).to_codepoint()) && m_digits < 2 {
+        pos = pos + 1
+        m_digits = m_digits + 1
+    }
+    if m_digits == 0 || pos >= n || s.char_at(pos).to_codepoint() != 45 {
+        return List<int>.new()
+    }
+    var m_val = parse_uint_span(s, m_start, pos)
+    pos = pos + 1
+
+    var d_start = pos
+    var d_digits = 0
+    while pos < n && is_digit_cp(s.char_at(pos).to_codepoint()) && d_digits < 2 {
+        pos = pos + 1
+        d_digits = d_digits + 1
+    }
+    if d_digits == 0 || pos >= n || s.char_at(pos).to_codepoint() != 45 {
+        return List<int>.new()
+    }
+    var d_val = parse_uint_span(s, d_start, pos)
+    pos = pos + 1
+
+    var hms = try_parse_hms_only(s, pos)
+    if hms.len() != 3 {
+        return List<int>.new()
+    }
+    var out = List<int>.new()
+    out.push(m_val)
+    out.push(d_val)
+    out.push(hms.get(0))
+    out.push(hms.get(1))
+    out.push(hms.get(2))
+    out.push(m_digits)
+    out.push(d_digits)
+    return out
+}
+
+fn try_parse_iso_datetime(s Str) JsDate {
+    var n = s.len()
+    if n < 10 {
+        return JsDate.invalid()
+    }
+    // Check `YYYY-MM-DD` (exact 4-2-2 digits)
+    if s.char_at(4).to_codepoint() != 45 || s.char_at(7).to_codepoint() != 45 {
+        return JsDate.invalid()
+    }
+    var y = parse_uint_span(s, 0, 4)
+    var m = parse_uint_span(s, 5, 7)
+    var d = parse_uint_span(s, 8, 10)
+    if y < 0 || m < 1 || d < 1 {
+        return JsDate.invalid()
+    }
+    if n == 10 {
+        return make_utc_js_date(y, m, d, 0, 0, 0, 0)
+    }
+    var sep = s.char_at(10).to_codepoint()
+    if sep != 84 && sep != 32 {
+        return JsDate.invalid()
+    }
+    if n < 16 || s.char_at(13).to_codepoint() != 58 {
+        return JsDate.invalid()
+    }
+    var hh = parse_uint_span(s, 11, 13)
+    var mm = parse_uint_span(s, 14, 16)
+    if hh < 0 || mm < 0 {
+        return JsDate.invalid()
+    }
+    var pos = 16
+    var ss = 0
+    var milli = 0
+    if pos < n && s.char_at(pos).to_codepoint() == 58 {
+        if pos + 3 > n {
+            return JsDate.invalid()
+        }
+        ss = parse_uint_span(s, pos + 1, pos + 3)
+        if ss < 0 {
+            return JsDate.invalid()
+        }
+        pos = pos + 3
+        if pos < n && s.char_at(pos).to_codepoint() == 46 {
+            pos = pos + 1
+            var f_start = pos
+            while pos < n && is_digit_cp(s.char_at(pos).to_codepoint()) {
+                pos = pos + 1
+            }
+            var f_len = pos - f_start
+            if f_len == 0 {
+                return JsDate.invalid()
+            }
+            var d0 = 0
+            var d1 = 0
+            var d2 = 0
+            if f_len >= 1 { d0 = s.char_at(f_start).to_codepoint() - 48 }
+            if f_len >= 2 { d1 = s.char_at(f_start + 1).to_codepoint() - 48 }
+            if f_len >= 3 { d2 = s.char_at(f_start + 2).to_codepoint() - 48 }
+            milli = d0 * 100 + d1 * 10 + d2
+        }
+    }
+    if pos == n {
+        return make_local_js_date(y, m, d, hh, mm, ss, milli)
+    }
+    var tz_ch = s.char_at(pos).to_codepoint()
+    if tz_ch == 90 && pos + 1 == n {
+        return make_utc_js_date(y, m, d, hh, mm, ss, milli)
+    }
+    if (tz_ch == 43 || tz_ch == 45) && pos + 6 == n && s.char_at(pos + 3).to_codepoint() == 58 {
+        var off_h = parse_uint_span(s, pos + 1, pos + 3)
+        var off_m = parse_uint_span(s, pos + 4, pos + 6)
+        if off_h < 0 || off_h > 23 || off_m < 0 || off_m > 59 {
+            return JsDate.invalid()
+        }
+        var base = make_utc_js_date(y, m, d, hh, mm, ss, milli)
+        if !base.valid {
+            return JsDate.invalid()
+        }
+        var sign_dir i64 = 1i64
+        if tz_ch == 43 {
+            sign_dir = -1i64
+        }
+        var delta i64 = sign_dir * (off_h.to(i64) * hour + off_m.to(i64) * minute)
+        return JsDate.from_ms(base.ms + delta)
+    }
+    return JsDate.invalid()
+}
+
+/// Parse duration string, clock time, month-day-time, empty string, or ISO date string.
+pub fn parse_date(date Str) JsDate {
+    var parsed f64 = parse_time(date)
+    if parsed != 0.0d {
+        return JsDate.from_ms(current_now_ms() + parsed.to(i64))
+    }
+    var hms = try_parse_hms_only(date, 0)
+    if hms.len() == 3 {
+        var today = JsDate.now().local_fields()
+        return make_local_js_date(
+            today.get(0),
+            today.get(1),
+            today.get(2),
+            hms.get(0),
+            hms.get(1),
+            hms.get(2),
+            0
+        )
+    }
+    var md_hms = try_parse_md_hms(date)
+    if md_hms.len() == 7 {
+        var m_digits = md_hms.get(5)
+        var d_digits = md_hms.get(6)
+        // V8 rejects `${YYYY}-${MM}-${DD}-${HMS}` when both M and D have 2 digits
+        // because the ISO parser claims `YYYY-MM-DD`, while accepting 1-digit forms.
+        if m_digits == 2 && d_digits == 2 {
+            return JsDate.invalid()
+        }
+        var today = JsDate.now().local_fields()
+        return make_local_js_date(
+            today.get(0),
+            md_hms.get(0),
+            md_hms.get(1),
+            md_hms.get(2),
+            md_hms.get(3),
+            md_hms.get(4),
+            0
+        )
+    }
+    if date.len() == 0 {
+        return JsDate.now()
+    }
+    return try_parse_iso_datetime(date)
+}
+
+fn digit_char(d int) Str {
+    if d == 0 { return "0" }
+    if d == 1 { return "1" }
+    if d == 2 { return "2" }
+    if d == 3 { return "3" }
+    if d == 4 { return "4" }
+    if d == 5 { return "5" }
+    if d == 6 { return "6" }
+    if d == 7 { return "7" }
+    if d == 8 { return "8" }
+    return "9"
+}
+
+fn i64_to_text(n i64) Str {
+    if n == 0i64 {
+        return "0"
+    }
+    var neg = false
+    var v i64 = n
+    if v < 0i64 {
+        neg = true
+        v = 0i64 - v
+    }
+    var out = ""
+    while v > 0i64 {
+        var d i64 = v % 10i64
+        out = digit_char(d.to(int)) + out
+        v = v / 10i64
+    }
+    if neg {
+        out = "-" + out
+    }
+    return out
+}
+
+fn int_to_text(n int) Str {
+    return i64_to_text(n.to(i64))
+}
+
+/// Format millisecond duration into compact signed unit (`d`, `h`, `m`, `s`, or `ms`).
+pub fn format(ms f64) Str {
+    var abs_ms f64 = ms
+    if abs_ms < 0.0d {
+        abs_ms = 0.0d - abs_ms
+    }
+    if abs_ms >= 84600000.0d {
+        return i64_to_text(js_round_f64(ms / 86400000.0d)) + "d"
+    } else if abs_ms >= 3570000.0d {
+        return i64_to_text(js_round_f64(ms / 3600000.0d)) + "h"
+    } else if abs_ms >= 59500.0d {
+        return i64_to_text(js_round_f64(ms / 60000.0d)) + "m"
+    } else if abs_ms >= 1000.0d {
+        return i64_to_text(js_round_f64(ms / 1000.0d)) + "s"
+    }
+    return i64_to_text(ms.to(i64)) + "ms"
+}
+
+/// Format an integer left-padded with `'0'` to at least `length` characters.
+pub fn to_digits(source int, length int) Str {
+    var s = int_to_text(source)
+    while s.len() < length {
+        s = "0" + s
+    }
+    return s
+}
+
+pub fn to_digits2(source int) Str {
+    return to_digits(source, 2)
+}
+
+fn replace_first(source Str, needle Str, replacement Str) Str {
+    var sn = source.len()
+    var nn = needle.len()
+    if nn == 0 || nn > sn {
+        return source
+    }
+    var i = 0
+    while i + nn <= sn {
+        if match_literal(source, i, needle) {
+            return source.slice(0, i).to(Str) + replacement + source.slice(i + nn, sn).to(Str)
+        }
+        i = i + 1
+    }
+    return source
+}
+
+/// Replace single occurrences of `yyyy`, `yy`, `MM`, `dd`, `hh`, `mm`, `ss`, `SSS` in order.
+pub fn template(tpl Str, time JsDate) Str {
+    if !time.valid {
+        return tpl
+    }
+    var fields = time.local_fields()
+    var year_str = int_to_text(fields.get(0))
+    var yy_str = year_str
+    if year_str.len() >= 2 {
+        yy_str = year_str.slice(2, year_str.len()).to(Str)
+    }
+    var out = replace_first(tpl, "yyyy", year_str)
+    out = replace_first(out, "yy", yy_str)
+    out = replace_first(out, "MM", to_digits(fields.get(1), 2))
+    out = replace_first(out, "dd", to_digits(fields.get(2), 2))
+    out = replace_first(out, "hh", to_digits(fields.get(3), 2))
+    out = replace_first(out, "mm", to_digits(fields.get(4), 2))
+    out = replace_first(out, "ss", to_digits(fields.get(5), 2))
+    out = replace_first(out, "SSS", to_digits(fields.get(6), 3))
+    return out
+}
+
+pub fn template_now(tpl Str) Str {
+    return template(tpl, JsDate.now())
+}
