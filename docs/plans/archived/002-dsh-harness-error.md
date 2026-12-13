@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-002
-status: in-progress
+status: completed
 feature_name: HarnessError 错误基类、派生身份与因果链
 author: [Codex]
 created_at: 2026-12-13
 updated_at: 2026-12-13
 plan_revision: 1
-current_step: 4
+current_step: 6
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components: []
@@ -97,12 +97,14 @@ python tools/dsh/verify.py compare 002 --repo D:/github/deepseek-harness
 - [x] T-02 定型后 Flash，前置 T-01。移植 tests/error.spec.at，加入相同 code 与不同 cause 的双端输入及重导出消费者，逐条登记 V-01～04（owner_stage: work，AC-01～03）。
 - [x] T-03 核心负责人，前置 T-02。在 index.at 实现构造与身份语义，接入 001 的 compare 并运行跨模块验证。逐分支核对 V-01～04（owner_stage: work，AC-01～03）。
 - [x] T-04 Flash 整理，核心负责人核签，前置 T-03。跑 §6 全部命令和负控，补全映射、许可及 SD-01，附来源和失败差异报告（owner_stage: work，AC-01～04）。
-- [ ] T-05 独立复审，前置 T-04。绑定提交与计划修订，重放 §6。独立增添一种派生类型并经共享接口读取，验证字段存在性、原始对象身份及错误码分派，给出逐项结论（owner_stage: review，AC-01～04）。
-- [ ] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后核实 guard，快进、落地复验、发布报告、回标、归档至当前代 archived/ 并清理（owner_stage: merge，AC-04）。
+- [x] T-05 独立复审，前置 T-04。绑定提交与计划修订，重放 §6。独立增添一种派生类型并经共享接口读取，验证字段存在性、原始对象身份及错误码分派，给出逐项结论（owner_stage: review，AC-01～04）。
+- [x] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后核实 guard，快进、落地复验、发布报告、回标、归档至当前代 archived/ 并清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-13，stage: new，PLAN-002 r1，outcome: pass，next: 核实PLAN-001的交付证据后进入 work T-01。已核对冻结源码身份和计划边界，双端测试和正式复审待执行。
+- 2026-12-13，stage: review (T-05)，PLAN-002 r1，`reviewed_commit: 18543972ae0067c3562610f88f4ed2958dbb7620`，`outcome: pass`，`blocking_findings: 0`；详见证据与独立第 3 派生类型探针（`RateLimitError as HarnessErrorLike`）报告：[docs/reviews/002-dsh-harness-error.md](../reviews/002-dsh-harness-error.md)。
+- 2026-12-13，stage: merge (T-06)，PLAN-002 r1，已补齐上游 `auto-lang`（`adca939265`、`e046d32044`）、发布交付报告（[docs/reports/002-dsh-harness-error.md](../reports/002-dsh-harness-error.md)）、回标 `docs/roadmaps/native-harness.md` 与 SD-01，归档至 `docs/plans/archived/002-dsh-harness-error.md` 并通过主干落地复验。
 
 ## 10. 待澄清事项
 
