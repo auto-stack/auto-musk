@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-003
-status: in-progress
+status: completed
 feature_name: CosmoKit 基础类型、对象操作与隐藏属性
 author: [Codex]
 created_at: 2026-12-13
 updated_at: 2026-12-13
 plan_revision: 1
-current_step: 4
+current_step: 6
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components: []
@@ -99,13 +99,15 @@ python tools/dsh/verify.py compare 003 --repo D:/github/deepseek-harness
 - [x] T-02 定型后 Flash，前置 T-01。新增 vendor/cosmokit/tests/misc.spec.at 及 TS 对照探针，保留源函数真实返回值类型与调用顺序，逐条登记 V-01～04（owner_stage: work，AC-01～03）。
 - [x] T-03 核心负责人，前置 T-02。实现 misc.at 的类型映射、函数、别名和重载入口，验证隐藏属性与调用者的对象身份。逐分支核对 V-01～04（owner_stage: work，AC-01～03）。
 - [x] T-04 Flash 整理，核心负责人核签，前置 T-03。跑 §6 全部命令和负控，补全映射、许可及 SD-01，附来源和失败差异报告（owner_stage: work，AC-01～04）。
-- [ ] T-05 独立复审，前置 T-04。绑定提交与计划修订，重放 §6。独立增加数字字符串键、重复键及隐藏 symbol，复核 false、0 的实际返回与编译负例，给出逐项结论（owner_stage: review，AC-01～04）。
-- [ ] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后核实 guard，快进、落地复验、发布报告、回标、归档至当前代 archived/ 并清理（owner_stage: merge，AC-04）。
+- [x] T-05 独立复审，前置 T-04。绑定提交与计划修订，重放 §6。独立增加数字字符串键、重复键及隐藏 symbol，复核 false、0 的实际返回与编译负例，给出逐项结论（owner_stage: review，AC-01～04）。
+- [x] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后核实 guard，快进、落地复验、发布报告、回标、归档至当前代 archived/ 并清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-13，stage: new，PLAN-003 r1，outcome: pass，next: 核实PLAN-001 的驱动（默认在 002 后排期）的交付证据后进入 work T-01。已核对冻结源码身份和计划边界，双端测试和正式复审待执行。
 - 2026-12-13，stage: work (T-01～T-04)，PLAN-003 r1，outcome: pass，next: 提交 `plan-003-dev` 后进入 `T-05` 独立复审。已落地 `auto-lang` 上游闭包 `Dyn`/`Object` 共享捕获与方法返回类型推断修复（`6798e0b19b`、`0cb8d64222`），完成 `vendor/cosmokit/src/misc.at`、`vendor/cosmokit/tests/{misc.spec.at,misc_consumer.at}`、`tools/dsh/probes/{cosmokit-misc.ts,cosmokit-misc-types.ts}`、`tools/dsh/verify.py` Plan 003 扩展、`upstream/licenses/cosmokit-LICENSE`、`upstream/maps/vendor/cosmokit/src/misc.toml`、`tests/test_dsh_003_cosmokit_misc.py` 及 `SD-01` 更新。
+- 2026-12-13，stage: review (T-05)，PLAN-003 r1，reviewed_commit: `7f8870670d2602716f7fb4605f589a48795b2ad9`，outcome: pass，blocking_findings: 0，详参 `docs/reviews/003-dsh-cosmokit-misc.md`。独立重放 `check-source 003`、`compare 003 --keep-rc`（`traces=25`、`first_diff=null`）、`test_dsh_003_cosmokit_misc.py`（8/8 OK）、`compare 002`（2/2 Vitest, 16 traces）、`compare 001`（7/7 Vitest, 79 traces）及独立 OS 临时探针（数值串键/前导零/重复键/隐藏 symbol/`false` 与 `0` 区分/编译负例），均通过。
+- 2026-12-13，stage: merge (T-06)，PLAN-003 r1，outcome: pass，发布交付报告 `docs/reports/003-dsh-cosmokit-misc.md`，回标 `docs/roadmaps/native-harness.md`，归档 Plan 至 `docs/plans/archived/003-dsh-cosmokit-misc.md` 并执行受保护 rebase + `--ff-only` 合入与清理。
 
 ## 10. 待澄清事项
 
