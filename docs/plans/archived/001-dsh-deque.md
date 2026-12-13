@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-001
-status: in-progress
+status: completed
 feature_name: Deque 环形双端队列与首个 Auto 原生对照
 author: [Codex]
 created_at: 2026-12-13
 updated_at: 2026-12-13
 plan_revision: 1
-current_step: 4
+current_step: 6
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components: []
@@ -107,12 +107,14 @@ python tools/dsh/verify.py compare 001 --repo D:/github/deepseek-harness
 - [x] T-02 定型后 Flash，前置 T-01。建立锁、映射、清单核验和 tests/deque.spec.at 对应的七项输入，捕获原始 Vitest 报告，逐条登记 V-01～04（owner_stage: work，AC-01～03）。
 - [x] T-03 核心负责人，前置 T-02。在 index.at 实现环形存储和全部方法，接通 tools/dsh/verify.py 的原生构建与逐步比较。逐分支核对 V-01～04（owner_stage: work，AC-01～03）。
 - [x] T-04 Flash 整理，核心负责人核签，前置 T-03。跑 §6 全部命令和负控，补全映射、许可及 SD-01，附来源和失败差异报告（owner_stage: work，AC-01～04）。
-- [ ] T-05 独立复审，前置 T-04。绑定提交与计划修订，重放 §6。独立复验边界 9→8、清槽、空值与原测来源，排查以 Rust 容器或线性表替代环形算法，给出逐项结论（owner_stage: review，AC-01～04）。
-- [ ] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后核实 guard，快进、落地复验、发布报告、回标、归档至当前代 archived/ 并清理（owner_stage: merge，AC-04）。
+- [x] T-05 独立复审，前置 T-04。绑定提交与计划修订，重放 §6。独立复验边界 9→8、清槽、空值与原测来源，排查以 Rust 容器或线性表替代环形算法，给出逐项结论（owner_stage: review，AC-01～04）。
+- [x] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后核实 guard，快进、落地复验、发布报告、回标、归档至当前代 archived/ 并清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-13，stage: new，PLAN-001 r1，outcome: pass，next: work T-01。已核对冻结源码身份和计划边界，双端测试和正式复审待执行。
+- 2026-12-13，stage: review，PLAN-001 r1，reviewed_commit: `bd2547dcf7d836e8e8a1d029827022219d41dc37`，outcome: pass（见 [001-dsh-deque review](../reviews/001-dsh-deque.md)），next: merge T-06。独立复审重放全部 §6 命令与 8 项测试套件（含 6 项负控）全部通过，确认纯 Auto 环形实现及生成 Rust 产物无 `VecDeque`/线性搬移，0 阻塞发现。
+- 2026-12-13，stage: merge，PLAN-001 r1，outcome: pass（见 [001-dsh-deque report](../reports/001-dsh-deque.md)）。已更新路线与设计文档 SD-01，归档至 `docs/plans/archived/001-dsh-deque.md` 并准备 rebase / `--ff-only` 合回主分支。
 
 ## 10. 待澄清事项
 
