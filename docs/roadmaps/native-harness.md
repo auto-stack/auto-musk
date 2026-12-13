@@ -1,6 +1,6 @@
 # Auto Musk · DSH 源码级原生移植路线
 
-> 2026-12-13 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1 已交付。当前批次为 R2-A，首个待执行计划是 PLAN-005。
+> 2026-12-13 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1 已交付。当前批次为 R2-A，`PLAN-005`、`PLAN-006` 已交付，下一个待执行计划是 PLAN-007。
 
 ## R1 · 从四个叶子文件开始
 
@@ -26,7 +26,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | 计划 | 来源 | 前置 | 交付判据 | 状态 |
 |---|---|---|---|---|
 | [PLAN-005](../plans/archived/005-dsh-cosmokit-array.md) · 数组集合、稀疏槽与原地删除 | `array.ts` | 003、004 已落地 | 七个导出逐项对照，区分空槽、undefined 与 NaN | 已完成（[交付报告](../reports/005-dsh-cosmokit-array.md) · [复审](../reviews/005-dsh-cosmokit-array.md) · [映射](../../upstream/maps/vendor/cosmokit/src/array.toml)） |
-| [PLAN-006](../plans/006-dsh-cosmokit-string.md) · 字符串状态机、键名与类型别名 | `string.ts` | 005 的验证驱动 | 按 UTF-16 语义核验状态机、别名、属性和路径 | 草案，待前置 |
+| [PLAN-006](../plans/archived/006-dsh-cosmokit-string.md) · 字符串状态机、键名与类型别名 | `string.ts` | 005 的验证驱动 | 按 UTF-16 语义核验状态机、别名、属性和路径 | 已完成（[交付报告](../reports/006-dsh-cosmokit-string.md) · [复审](../reviews/006-dsh-cosmokit-string.md) · [映射](../../upstream/maps/vendor/cosmokit/src/string.toml)） |
 | [PLAN-007](../plans/007-dsh-cosmokit-time.md) · Time 时间解析、偏移与格式化 | `time.ts` | 006 的 TS 变换入口 | 固定时钟验证日期边界、偏移状态和日志格式 | 草案，待前置 |
 | [PLAN-008](../plans/008-dsh-cosmokit-binary.md) · types.ts 的类型判定与 Binary | `types.ts` | 005 的值表示、006 的 TS 变换入口，排在 007 后 | 验证重载、视图切片、编码与无 Buffer 分支 | 草案，待前置 |
 | [PLAN-009](../plans/009-dsh-cosmokit-clone-equality.md) · types.ts 的 clone、deepEqual 与 Volatile 联验 | `types.ts` | 003、004、005、007、008 | 对象图和严格比较对齐，接回 004 的稀疏数组原测 | 草案，待前置 |
