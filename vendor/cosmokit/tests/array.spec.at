@@ -1,0 +1,326 @@
+// Differential spec suite for PLAN-005 (CosmoKit array).
+// Imports `misc`, `array`, and `array_consumer` without duplicating library logic.
+
+use misc.JsVal
+use misc.int_to_str
+use array.contain
+use array.intersection
+use array.difference
+use array.array_union
+use array.deduplicate
+use array.remove
+use array.make_array
+use array_consumer.remove_via_consumer
+use array_consumer.normalize_via_consumer
+
+fn bool_str(b bool) Str {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+fn json_str(s Str) Str {
+    return "\"" + s + "\""
+}
+
+fn tag_of(obj JsVal, seen List<dynamic>) Str {
+    var i = 0
+    var n = seen.len()
+    while i < n {
+        var existing dynamic = seen.get(i)
+        if obj.raw == existing {
+            return "obj#" + int_to_str(i)
+        }
+        i = i + 1
+    }
+    var id = seen.len()
+    seen.push(obj.raw)
+    return "obj#" + int_to_str(id)
+}
+
+fn slot_label(v JsVal, seen List<dynamic>) Str {
+    var t = v.tag()
+    if t == misc.JS_OBJECT || t == misc.JS_ARRAY || t == misc.JS_FUNC {
+        return tag_of(v, seen)
+    }
+    return v.type_label()
+}
+
+fn json_dense(arr JsVal, seen List<dynamic>) Str {
+    var out = "["
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + json_str(slot_label(arr.arr_get(i), seen))
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn json_raw_slots(arr JsVal, seen List<dynamic>) Str {
+    var out = "["
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + json_str(slot_label(arr.arr_get_raw_slot(i), seen))
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn make_int_arr(a int, b int, c int, d int, count int) JsVal {
+    var arr = JsVal.of_array()
+    if count >= 1 { arr.arr_push(JsVal.of_int(a)) }
+    if count >= 2 { arr.arr_push(JsVal.of_int(b)) }
+    if count >= 3 { arr.arr_push(JsVal.of_int(c)) }
+    if count >= 4 { arr.arr_push(JsVal.of_int(d)) }
+    return arr
+}
+
+fn emit_trace(json_body Str) void {
+    print("TRACE|" + json_body)
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_set_ops_order_duplicates_and_refs"
+    var seen = List<dynamic>.new()
+    var left = make_int_arr(3, 1, 1, 2, 4)
+    var right = make_int_arr(1, 3, 0, 0, 2)
+
+    var c_res = contain(left, right)
+    var i_res = intersection(left, right)
+    var d_res = difference(left, right)
+    var u_res = array_union(left, right)
+    var dedup_res = deduplicate(left)
+
+    var empty = JsVal.of_array()
+    var one = make_int_arr(1, 0, 0, 0, 1)
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"basic_order_and_dups\"" +
+        ",\"contain\":" + bool_str(c_res) +
+        ",\"inter\":" + json_dense(i_res, seen) +
+        ",\"diff\":" + json_dense(d_res, seen) +
+        ",\"union\":" + json_dense(u_res, seen) +
+        ",\"dedup\":" + json_dense(dedup_res, seen) +
+        ",\"left_empty_contain\":" + bool_str(contain(empty, one)) +
+        ",\"contain_empty_right\":" + bool_str(contain(empty, empty)) +
+        ",\"diff_empty_left\":" + json_dense(difference(empty, one), seen) +
+        ",\"union_empty\":" + json_dense(array_union(empty, empty), seen) + "}")
+
+    var obj_a = JsVal.of_object()
+    obj_a.set_str("x", JsVal.of_int(1))
+    var obj_b = JsVal.of_object()
+    obj_b.set_str("x", JsVal.of_int(1))
+    var ta = tag_of(obj_a, seen)
+    var tb = tag_of(obj_b, seen)
+
+    var arr_aa = JsVal.of_array()
+    arr_aa.arr_push(obj_a)
+    arr_aa.arr_push(obj_a)
+
+    var arr_a = JsVal.of_array()
+    arr_a.arr_push(obj_a)
+    var arr_b = JsVal.of_array()
+    arr_b.arr_push(obj_b)
+    var arr_ab = JsVal.of_array()
+    arr_ab.arr_push(obj_a)
+    arr_ab.arr_push(obj_b)
+
+    var u_obj = array_union(arr_a, arr_b)
+    var d_obj = deduplicate(arr_aa)
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"object_identity\"" +
+        ",\"contain_same\":" + bool_str(contain(arr_a, arr_a)) +
+        ",\"contain_equal_shape\":" + bool_str(contain(arr_a, arr_b)) +
+        ",\"inter_obj\":" + json_dense(intersection(arr_ab, arr_a), seen) +
+        ",\"diff_obj\":" + json_dense(difference(arr_ab, arr_a), seen) +
+        ",\"union_obj_len\":" + int_to_str(u_obj.arr_len()) +
+        ",\"union_objs\":" + json_dense(u_obj, seen) +
+        ",\"dedup_obj_len\":" + int_to_str(d_obj.arr_len()) +
+        ",\"dedup_obj0_same_a\":" + bool_str(tag_of(d_obj.arr_get(0), seen) == ta) +
+        ",\"distinct_tags\":" + bool_str(ta != tb) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_nan_neg_zero_and_type_distinction"
+    var seen = List<dynamic>.new()
+
+    var a = JsVal.of_array()
+    a.arr_push(JsVal.of_nan())
+    a.arr_push(JsVal.of_int(1))
+    a.arr_push(JsVal.of_int(1))
+
+    var nan_arr = JsVal.of_array()
+    nan_arr.arr_push(JsVal.of_nan())
+
+    var contain_nan = contain(a, nan_arr)
+    var remove_nan = remove(a, JsVal.of_nan())
+
+    var nz_arr = JsVal.of_array()
+    nz_arr.arr_push(JsVal.of_neg_zero())
+    var pz_arr = JsVal.of_array()
+    pz_arr.arr_push(JsVal.of_int(0))
+    var nz_pz = JsVal.of_array()
+    nz_pz.arr_push(JsVal.of_neg_zero())
+    nz_pz.arr_push(JsVal.of_int(0))
+
+    var union_nz = array_union(nz_arr, pz_arr)
+    var union_pz = array_union(pz_arr, nz_arr)
+    var dedup_nz = deduplicate(nz_pz)
+    var contain_nz = contain(nz_arr, pz_arr)
+
+    var m_left = JsVal.of_array()
+    m_left.arr_push(JsVal.of_int(1))
+    m_left.arr_push(JsVal.of_bool(false))
+    m_left.arr_push(JsVal.of_str(""))
+    var m_right = JsVal.of_array()
+    m_right.arr_push(JsVal.of_str("1"))
+    m_right.arr_push(JsVal.of_int(0))
+    m_right.arr_push(JsVal.of_undefined())
+
+    var i_l = JsVal.of_array()
+    i_l.arr_push(JsVal.of_int(1))
+    i_l.arr_push(JsVal.of_bool(false))
+    i_l.arr_push(JsVal.of_int(0))
+    var i_r = JsVal.of_array()
+    i_r.arr_push(JsVal.of_str("1"))
+    i_r.arr_push(JsVal.of_int(0))
+
+    var f_arr = JsVal.of_array()
+    f_arr.arr_push(JsVal.of_bool(false))
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"nan_neg_zero_and_strict_types\"" +
+        ",\"contain_nan\":" + bool_str(contain_nan) +
+        ",\"remove_nan\":" + bool_str(remove_nan) +
+        ",\"a_after_remove_nan\":" + json_dense(a, seen) +
+        ",\"union_neg_zero_first\":" + json_dense(union_nz, seen) +
+        ",\"union_pos_zero_first\":" + json_dense(union_pz, seen) +
+        ",\"dedup_neg_zero\":" + json_dense(dedup_nz, seen) +
+        ",\"contain_neg_zero_with_pos\":" + bool_str(contain_nz) +
+        ",\"inter_1_vs_str1\":" + json_dense(intersection(i_l, i_r), seen) +
+        ",\"contain_false_vs_0\":" + bool_str(contain(pz_arr, f_arr)) +
+        ",\"mixed_diff\":" + json_dense(difference(m_left, m_right), seen) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_sparse_holes_in_place_remove_and_frozen"
+    var seen = List<dynamic>.new()
+
+    var sparse1 = JsVal.of_sparse_array(1)
+    var undef1 = JsVal.of_array()
+    undef1.arr_push(JsVal.of_undefined())
+
+    var str_x = JsVal.of_array()
+    str_x.arr_push(JsVal.of_str("x"))
+
+    var c_sparse_r = contain(undef1, sparse1)
+    var c_sparse_l = contain(sparse1, undef1)
+    var i_sparse_l = intersection(sparse1, undef1)
+    var i_sparse_r = intersection(undef1, sparse1)
+    var d_sparse_l = difference(sparse1, str_x)
+    var d_sparse_r = difference(undef1, sparse1)
+    var u_sparse = array_union(sparse1, str_x)
+    var dedup_sparse = deduplicate(sparse1)
+    var rem_sparse = remove(JsVal.of_sparse_array(1), JsVal.of_undefined())
+    var undef_copy = JsVal.of_array()
+    undef_copy.arr_push(JsVal.of_undefined())
+    var rem_undef = remove(undef_copy, JsVal.of_undefined())
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"sparse_vs_undefined\"" +
+        ",\"c_sparse_r\":" + bool_str(c_sparse_r) +
+        ",\"c_sparse_l\":" + bool_str(c_sparse_l) +
+        ",\"i_sparse_l\":" + json_dense(i_sparse_l, seen) +
+        ",\"i_sparse_r\":" + json_dense(i_sparse_r, seen) +
+        ",\"d_sparse_l\":" + json_dense(d_sparse_l, seen) +
+        ",\"d_sparse_r\":" + json_dense(d_sparse_r, seen) +
+        ",\"u_sparse\":" + json_dense(u_sparse, seen) +
+        ",\"dedup_sparse\":" + json_dense(dedup_sparse, seen) +
+        ",\"rem_sparse\":" + bool_str(rem_sparse) +
+        ",\"rem_undef\":" + bool_str(rem_undef) + "}")
+
+    var hole_and_ten = JsVal.of_array()
+    hole_and_ten.arr_push(JsVal.of_int(10))
+    hole_and_ten.arr_push_hole()
+    hole_and_ten.arr_push(JsVal.of_int(10))
+    hole_and_ten.arr_push(JsVal.of_int(20))
+
+    var list_alias = hole_and_ten.share()
+    var removed_first_10 = remove_via_consumer(list_alias, JsVal.of_int(10))
+    var has_slot_3_after = hole_and_ten.arr_has_slot(3)
+
+    var frozen_hit = make_int_arr(1, 2, 0, 0, 2)
+    frozen_hit.freeze()
+    var frozen_threw = false
+    try {
+        remove(frozen_hit, JsVal.of_int(1))
+    } catch _ {
+        frozen_threw = true
+    }
+
+    var frozen_miss_arr = make_int_arr(1, 2, 0, 0, 2)
+    frozen_miss_arr.freeze()
+    var frozen_miss = remove(frozen_miss_arr, JsVal.of_int(99))
+    var null_rem = remove(JsVal.of_null(), JsVal.of_int(1))
+    var undef_rem = remove(JsVal.of_undefined(), JsVal.of_int(1))
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"in_place_remove_and_frozen\"" +
+        ",\"same_alias\":" + bool_str(list_alias.same_ref(hole_and_ten)) +
+        ",\"removed_first_10\":" + bool_str(removed_first_10) +
+        ",\"len_after\":" + int_to_str(hole_and_ten.arr_len()) +
+        ",\"raw_after\":" + json_raw_slots(hole_and_ten, seen) +
+        ",\"has_slot_3_after\":" + bool_str(has_slot_3_after) +
+        ",\"frozen_hit_threw\":" + bool_str(frozen_threw) +
+        ",\"frozen_miss_ret\":" + bool_str(frozen_miss) +
+        ",\"null_rem\":" + bool_str(null_rem) +
+        ",\"undef_rem\":" + bool_str(undef_rem) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_make_array_identity_and_nullish"
+    var seen = List<dynamic>.new()
+    var src_arr = make_int_arr(4, 5, 0, 0, 2)
+    var src_tag = tag_of(src_arr, seen)
+
+    var r_arr = normalize_via_consumer(src_arr)
+    var r_zero = normalize_via_consumer(JsVal.of_int(0))
+    var r_false = normalize_via_consumer(JsVal.of_bool(false))
+    var r_empty_str = normalize_via_consumer(JsVal.of_str(""))
+    var r_null = make_array(JsVal.of_null())
+    var r_undef = make_array(JsVal.of_undefined())
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"make_array_all_shapes\"" +
+        ",\"same_arr_ref\":" + bool_str(tag_of(r_arr, seen) == src_tag) +
+        ",\"r_arr\":" + json_dense(r_arr, seen) +
+        ",\"r_zero\":" + json_dense(r_zero, seen) +
+        ",\"r_false\":" + json_dense(r_false, seen) +
+        ",\"r_empty_str\":" + json_dense(r_empty_str, seen) +
+        ",\"r_null\":" + json_dense(r_null, seen) +
+        ",\"r_undef\":" + json_dense(r_undef, seen) +
+        ",\"null_undef_distinct\":" + bool_str(tag_of(r_null, seen) != tag_of(r_undef, seen)) + "}")
+    print("CASE_PASS|" + c)
+}
+
+fn main() int {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

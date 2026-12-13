@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 
@@ -14,7 +15,7 @@ DSH_REPO = pathlib.Path(r"D:\github\deepseek-harness")
 
 def run_verify(args: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [sys.executable, str(VERIFY_PY), *args],
+        [sys.executable, "-B", str(VERIFY_PY), *args],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -38,9 +39,11 @@ class Plan001DequeVerificationTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
             check = json.loads((out_dir / "source-check.json").read_text(encoding="utf-8"))
             graph = json.loads((out_dir / "workspace-graph.json").read_text(encoding="utf-8"))
+            lock_data = tomllib.loads((REPO_ROOT / "upstream" / "dsh.lock").read_text(encoding="utf-8"))
             self.assertEqual(check["total_manifests"], 397)
             self.assertEqual(check["vendor_manifests"], 9)
-            self.assertEqual(sorted(graph["leaves"].keys()), ["001", "002", "003", "004"])
+            self.assertTrue({"001", "002", "003", "004"}.issubset(graph["leaves"].keys()))
+            self.assertEqual(sorted(graph["leaves"].keys()), sorted(lock_data["leaves"].keys()))
             self.assertEqual(graph["leaves"]["001"]["static_imports"], [])
 
     def test_v01_negative_wrong_commit_alpha_rejected(self) -> None:

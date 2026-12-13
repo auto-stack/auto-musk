@@ -11,6 +11,9 @@ pub const JS_ARRAY int = 5
 pub const JS_OBJECT int = 6
 pub const JS_FUNC int = 7
 pub const JS_SYMBOL int = 8
+pub const JS_NAN int = 10
+pub const JS_NEG_ZERO int = 11
+pub const JS_HOLE int = 12
 const JS_FROZEN_ARRAY int = 9
 const JS_BOX_REF int = 99
 
@@ -326,6 +329,39 @@ pub type JsVal {
         return JsVal { raw: o }
     }
 
+    static fn of_nan() JsVal {
+        var o dynamic = { "__tag": JS_NAN }
+        return JsVal { raw: o }
+    }
+
+    static fn of_neg_zero() JsVal {
+        var o dynamic = { "__tag": JS_NEG_ZERO }
+        return JsVal { raw: o }
+    }
+
+    static fn of_hole() JsVal {
+        var o dynamic = { "__tag": JS_HOLE }
+        return JsVal { raw: o }
+    }
+
+    static fn of_sparse_array(length int) JsVal {
+        var items dynamic = { "__arr": true }
+        var i = 0
+        while i < length {
+            var h dynamic = { "__tag": JS_HOLE }
+            items[slot_key(i)] = h
+            i = i + 1
+        }
+        var o dynamic = {
+            "__tag": JS_ARRAY,
+            "__cid": -1,
+            "len": length,
+            "items": items
+        }
+        var _cid = alloc_container(o)
+        return JsVal { raw: o }
+    }
+
     static fn of_array() JsVal {
         var items dynamic = { "__arr": true }
         var o dynamic = {
@@ -481,7 +517,7 @@ pub type JsVal {
 
     fn is_falsy() bool {
         var t = self.tag()
-        if t == JS_UNDEFINED || t == JS_NULL {
+        if t == JS_UNDEFINED || t == JS_NULL || t == JS_NAN || t == JS_NEG_ZERO {
             return true
         }
         if t == JS_BOOL {
@@ -531,6 +567,10 @@ pub type JsVal {
         return .raw == other.raw
     }
 
+    fn share() JsVal {
+        return JsVal { raw: .raw }
+    }
+
     fn type_label() Str {
         var t = self.tag()
         if t == JS_UNDEFINED { return "undefined" }
@@ -550,6 +590,9 @@ pub type JsVal {
         }
         if t == JS_FUNC { return "function" }
         if t == JS_SYMBOL { return self.as_sym().label() }
+        if t == JS_NAN { return "num:NaN" }
+        if t == JS_NEG_ZERO { return "num:-0" }
+        if t == JS_HOLE { return "hole" }
         return "unknown"
     }
 
@@ -571,14 +614,55 @@ pub type JsVal {
         r.len = n + 1
     }
 
+    fn arr_push_hole() void {
+        var r dynamic = .raw
+        var rt int = r.__tag
+        if rt == JS_FROZEN_ARRAY {
+            fail("TypeError: Cannot assign to read only property of frozen array")
+        }
+        var n int = r.len
+        var items dynamic = r.items
+        var h dynamic = { "__tag": JS_HOLE }
+        items[slot_key(n)] = h
+        r.len = n + 1
+    }
+
+    fn arr_has_slot(idx int) bool {
+        var n int = .raw.len
+        if idx < 0 || idx >= n {
+            return false
+        }
+        var items dynamic = .raw.items
+        var r dynamic = items[slot_key(idx)]
+        var rt int = r.__tag
+        return rt != JS_HOLE
+    }
+
     fn arr_get(idx int) JsVal {
         var n int = .raw.len
         if idx < 0 || idx >= n {
             return JsVal.of_undefined()
         }
         var items dynamic = .raw.items
-        var k = slot_key(idx)
-        var r dynamic = items[k]
+        var r dynamic = items[slot_key(idx)]
+        var rt int = r.__tag
+        if rt == JS_HOLE {
+            return JsVal.of_undefined()
+        }
+        return unbox_js_val(r)
+    }
+
+    fn arr_get_raw_slot(idx int) JsVal {
+        var n int = .raw.len
+        if idx < 0 || idx >= n {
+            return JsVal.of_hole()
+        }
+        var items dynamic = .raw.items
+        var r dynamic = items[slot_key(idx)]
+        var rt int = r.__tag
+        if rt == JS_HOLE {
+            return JsVal.of_hole()
+        }
         return unbox_js_val(r)
     }
 
@@ -588,9 +672,58 @@ pub type JsVal {
         if rt == JS_FROZEN_ARRAY {
             fail("TypeError: Cannot assign to read only property of frozen array")
         }
+        if idx < 0 {
+            return
+        }
+        var cur_len int = r.len
         var items dynamic = r.items
-        var k = slot_key(idx)
-        items[k] = box_js_val(v)
+        if idx >= cur_len {
+            var fill = cur_len
+            while fill < idx {
+                var h dynamic = { "__tag": JS_HOLE }
+                items[slot_key(fill)] = h
+                fill = fill + 1
+            }
+            r.len = idx + 1
+        }
+        items[slot_key(idx)] = box_js_val(v)
+    }
+
+    fn arr_delete_slot(idx int) bool {
+        var r dynamic = .raw
+        var rt int = r.__tag
+        if rt == JS_FROZEN_ARRAY {
+            fail("TypeError: Cannot delete property of frozen array")
+        }
+        var n int = r.len
+        if idx >= 0 && idx < n {
+            var items dynamic = r.items
+            var h dynamic = { "__tag": JS_HOLE }
+            items[slot_key(idx)] = h
+        }
+        return true
+    }
+
+    fn arr_splice_remove_one(index int) void {
+        var r dynamic = .raw
+        var rt int = r.__tag
+        if rt == JS_FROZEN_ARRAY {
+            fail("TypeError: Cannot assign to read only property of frozen array")
+        }
+        var n int = r.len
+        if index < 0 || index >= n {
+            return
+        }
+        var items dynamic = r.items
+        var i = index
+        while i + 1 < n {
+            var nxt dynamic = items[slot_key(i + 1)]
+            items[slot_key(i)] = nxt
+            i = i + 1
+        }
+        var tail_hole dynamic = { "__tag": JS_HOLE }
+        items[slot_key(n - 1)] = tail_hole
+        r.len = n - 1
     }
 
     fn prop_matches_entry(entry dynamic, key JsKey) bool {
@@ -1197,4 +1330,52 @@ pub fn define_property_str(object JsVal, key Str, value JsVal) JsVal {
 
 pub fn define_property_sym(object JsVal, sym JsSymbol, value JsVal) JsVal {
     return define_property(object, JsKey.sym(sym), value)
+}
+
+fn is_numeric_zero(v JsVal) bool {
+    var t = v.tag()
+    if t == JS_NEG_ZERO {
+        return true
+    }
+    return t == JS_INT && v.as_int() == 0
+}
+
+pub fn js_same_value_zero(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == JS_NAN && tb == JS_NAN {
+        return true
+    }
+    if ta == JS_NAN || tb == JS_NAN {
+        return false
+    }
+    if is_numeric_zero(a) && is_numeric_zero(b) {
+        return true
+    }
+    if ta != tb {
+        return false
+    }
+    if ta == JS_UNDEFINED || ta == JS_NULL {
+        return true
+    }
+    if ta == JS_BOOL {
+        return a.as_bool() == b.as_bool()
+    }
+    if ta == JS_INT {
+        return a.as_int() == b.as_int()
+    }
+    if ta == JS_STR {
+        return a.as_str() == b.as_str()
+    }
+    if ta == JS_SYMBOL {
+        return a.as_sym().equals(b.as_sym())
+    }
+    return a.same_ref(b)
+}
+
+pub fn js_strict_equal(a JsVal, b JsVal) bool {
+    if a.tag() == JS_NAN || b.tag() == JS_NAN {
+        return false
+    }
+    return js_same_value_zero(a, b)
 }

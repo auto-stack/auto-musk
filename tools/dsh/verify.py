@@ -56,6 +56,7 @@ class PlanSpec:
     upstream_license_rel: str = ""
     pnpm_filters: tuple[str, ...] = ()
     vitest_name_pattern: str = ""
+    ts_node_flags: tuple[str, ...] = ()
 
 
 PLAN_SPECS: dict[str, PlanSpec] = {
@@ -144,6 +145,29 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             "@deepseek-ai/cordis...",
         ),
         vitest_name_pattern="enumerates references through shared config containers",
+    ),
+    "005": PlanSpec(
+        plan_id="005",
+        lock_key="005",
+        map_rel="upstream/maps/vendor/cosmokit/src/array.toml",
+        target_module="array",
+        target_rel="vendor/cosmokit/src/array.at",
+        test_rel="vendor/cosmokit/tests/array.spec.at",
+        upstream_filter="@deepseek-ai/cosmokit...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/cosmokit",
+        tsconfig_expected_path="./vendor/cosmokit/src",
+        expected_vitest_count=0,
+        expected_auto_cases=4,
+        extra_auto_modules=(
+            ("misc.at", "vendor/cosmokit/src/misc.at"),
+            ("array_consumer.at", "vendor/cosmokit/tests/array_consumer.at"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/cosmokit-array.ts",
+        type_probe_rel="tools/dsh/probes/cosmokit-array-types.ts",
+        upstream_license_rel="vendor/cosmokit/LICENSE",
     ),
 }
 
@@ -961,6 +985,40 @@ def check_source(
             )
         src_text = git_blob_bytes(repo, commit, src_rel).decode("utf-8")
         static_imports = scan_ts_imports(src_text)
+        runtime_imports = [imp["specifier"] for imp in static_imports if imp.get("kind") == "runtime"]
+        if "expected_static_imports" in leaf_cfg:
+            expected_imps = list(leaf_cfg["expected_static_imports"])
+            if runtime_imports != expected_imps:
+                raise VerifyError(
+                    f"leaf {leaf_id} runtime imports mismatch for `{src_rel}`: "
+                    f"got {runtime_imports}, expected {expected_imps}"
+                )
+        if "depends_on" in leaf_cfg:
+            all_leaves = lock.get("leaves") or {}
+            dep_sources: list[str] = []
+            for dep_id in leaf_cfg["depends_on"]:
+                if dep_id not in all_leaves:
+                    raise VerifyError(f"leaf {leaf_id} depends on unknown lock leaf `{dep_id}`")
+                dep_sources.append(all_leaves[dep_id]["source"])
+            src_parent = posixpath_dirname = "/".join(src_rel.split("/")[:-1])
+            for spec_imp in runtime_imports:
+                if not spec_imp.startswith((".", "/")):
+                    continue
+                resolved_parts: list[str] = []
+                for part in (f"{src_parent}/{spec_imp}" if src_parent else spec_imp).split("/"):
+                    if not part or part == ".":
+                        continue
+                    if part == "..":
+                        if resolved_parts:
+                            resolved_parts.pop()
+                    else:
+                        resolved_parts.append(part)
+                resolved = "/".join(resolved_parts)
+                if resolved not in dep_sources:
+                    raise VerifyError(
+                        f"leaf {leaf_id} relative import `{spec_imp}` resolved to `{resolved}`, "
+                        f"missing from declared depends_on sources {dep_sources}"
+                    )
         pkg_dir = src_rel.split("/src/", 1)[0] if "/src/" in src_rel else ""
         manifest_rel = f"{pkg_dir}/package.json" if pkg_dir else ""
         manifest_edges: dict[str, Any] = {}
@@ -1338,7 +1396,7 @@ def compare(
             ts_driver = work_tmp / "ts-driver.mjs"
             (work_tmp / "reexport-consumer.mjs").write_text(TS_ERROR_REEXPORT_MJS, encoding="utf-8")
             ts_driver.write_text(TS_ERROR_DRIVER, encoding="utf-8")
-        elif spec.driver_kind in ("cosmokit-misc", "cosmokit-volatile"):
+        elif spec.probe_rel:
             probe_src = root / spec.probe_rel
             if not probe_src.is_file():
                 raise VerifyError(f"missing TS runtime probe `{probe_src}`")
@@ -1346,10 +1404,13 @@ def compare(
             ts_driver.write_bytes(probe_src.read_bytes())
         else:
             raise VerifyError(f"unknown TS driver kind `{spec.driver_kind}` for plan {spec.plan_id}")
-        ts_proc = run_cmd(
-            ["node", str(ts_driver)],
-            cwd=work_tmp if spec.driver_kind in ("cosmokit-misc", "cosmokit-volatile") else rc_dir,
+        use_probe_runner = spec.driver_kind not in ("deque", "error")
+        ts_cmd = (
+            ["node", *spec.ts_node_flags, str(ts_driver)]
+            if use_probe_runner
+            else ["node", str(ts_driver)]
         )
+        ts_proc = run_cmd(ts_cmd, cwd=work_tmp if use_probe_runner else rc_dir)
         if ts_proc.returncode != 0:
             raise VerifyError(f"TS trace driver failed (exit {ts_proc.returncode}):\n{ts_proc.stdout}\n{ts_proc.stderr}")
         ts_traces, ts_cases = parse_trace_output(ts_proc.stdout, spec.expected_auto_cases)

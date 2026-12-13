@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-005
-status: drafting
+status: in-progress
 feature_name: CosmoKit · 数组集合、稀疏槽与原地删除
 author: [Codex]
 created_at: 2026-12-13
 updated_at: 2026-12-13
 plan_revision: 1
-current_step: 0
+current_step: 4
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components: []
@@ -92,16 +92,17 @@ python -B -m unittest -v tests/test_dsh_005_cosmokit_array.py
 
 工作树 `D:/autostack/.wt/musk-005/auto-musk`，分支 `plan-005-dev`。按 T 编号登记任务。Flash 指 DeepSeek Flash，仅在样例和期望冻结后派工。
 
-- [ ] T-01 核心负责人，前置 003、004 已落地。核验泛型可变列表、共享引用、NaN/负零和空槽表达。锁定修改 JsVal 的最小范围及非叶子校验方式。在 §9 写入实测、决策或阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 定型后 Flash，前置 T-01。按 §5 建立映射、锁条目和探针，保存 V-01～04 的原始参照与失败输入（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。实现七个函数与必要的 misc.at 增量，接通按探针派发的 compare 和 001 注册表断言。跑通新编号与 V-01～04（owner_stage: work，AC-01～03）。
-- [ ] T-04 Flash 执行回归并整理，核心负责人核签，前置 T-03。跑 V-05，补齐 SD-01、来源和首差异证据（owner_stage: work，AC-04）。
+- [x] T-01 核心负责人，前置 003、004 已落地。核验泛型可变列表、共享引用、NaN/负零和空槽表达。锁定修改 JsVal 的最小范围及非叶子校验方式。在 §9 写入实测、决策或阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 定型后 Flash，前置 T-01。按 §5 建立映射、锁条目和探针，保存 V-01～04 的原始参照与失败输入（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。实现七个函数与必要的 misc.at 增量，接通按探针派发的 compare 和 001 注册表断言。跑通新编号与 V-01～04（owner_stage: work，AC-01～03）。
+- [x] T-04 Flash 执行回归并整理，核心负责人核签，前置 T-03。跑 V-05，补齐 SD-01、来源和首差异证据（owner_stage: work，AC-04）。
 - [ ] T-05 独立复审，前置 T-04。绑定提交和计划修订，用稀疏数组与对象别名击穿仅逐值比较的实现，核对旧 001 断言仍能拦截丢失项，出具结论（owner_stage: review，AC-01～04）。
 - [ ] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后执行 guard，快进、落地复验、发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-13，stage: new，PLAN-005 r1，outcome: pass，next: work T-01。已核对冻结版本与源码范围。实施和正式复审待执行。
+- 2026-12-13，stage: work (T-01～T-04)，PLAN-005 r1，outcome: pass，next: 提交 `plan-005-dev` 后进入 `T-05` 独立复审。核定 `JsVal` 最小增量（`JS_NAN`、`JS_NEG_ZERO`、`JS_HOLE`、`of_sparse_array`、`arr_has_slot`/`arr_delete_slot`/`arr_splice_remove_one`/`share`、`js_same_value_zero`/`js_strict_equal`）与非叶子依赖校验（`expected_static_imports` / `depends_on`）；因 `union` 为 Auto 保留字映射为 `array_union`；完成 `vendor/cosmokit/src/array.at`、`vendor/cosmokit/tests/{array.spec.at,array_consumer.at}`、`tools/dsh/probes/{cosmokit-array.ts,cosmokit-array-types.ts}`、`tools/dsh/verify.py` 扩展、`tests/test_dsh_001_deque.py`、`tests/test_dsh_005_cosmokit_array.py` 及 `SD-01` 更新。
 
 ## 10. 待澄清事项
 
