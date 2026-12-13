@@ -1,0 +1,1100 @@
+// Pure Auto CosmoKit misc utilities mirrored from deepseek-harness
+// `vendor/cosmokit/src/misc.ts` @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+// Runtime value tags matching ECMAScript primitives & object classifications.
+pub const JS_UNDEFINED int = 0
+pub const JS_NULL int = 1
+pub const JS_BOOL int = 2
+pub const JS_INT int = 3
+pub const JS_STR int = 4
+pub const JS_ARRAY int = 5
+pub const JS_OBJECT int = 6
+pub const JS_FUNC int = 7
+pub const JS_SYMBOL int = 8
+
+pub const OBJ_PLAIN int = 0
+pub const OBJ_DATE int = 1
+pub const OBJ_OPAQUE int = 2
+
+pub const KEY_STR int = 0
+pub const KEY_SYM int = 1
+
+var _next_sym_id = 1
+
+fn digit_char(d int) Str {
+    if d == 0 { return "0" }
+    if d == 1 { return "1" }
+    if d == 2 { return "2" }
+    if d == 3 { return "3" }
+    if d == 4 { return "4" }
+    if d == 5 { return "5" }
+    if d == 6 { return "6" }
+    if d == 7 { return "7" }
+    if d == 8 { return "8" }
+    return "9"
+}
+
+pub fn int_to_str(n int) Str {
+    if n == 0 {
+        return "0"
+    }
+    var neg = false
+    var v = n
+    if v < 0 {
+        neg = true
+        v = 0 - v
+    }
+    var out = ""
+    while v > 0 {
+        var d = v % 10
+        out = digit_char(d) + out
+        v = v / 10
+    }
+    if neg {
+        out = "-" + out
+    }
+    return out
+}
+
+fn str_ascii_cmp(a Str, b Str) int {
+    var la = a.len()
+    var lb = b.len()
+    var lim = la
+    if lb < lim {
+        lim = lb
+    }
+    var i = 0
+    while i < lim {
+        var ca = a.char_at(i).to_codepoint()
+        var cb = b.char_at(i).to_codepoint()
+        if ca < cb {
+            return -1
+        }
+        if ca > cb {
+            return 1
+        }
+        i = i + 1
+    }
+    if la < lb {
+        return -1
+    }
+    if la > lb {
+        return 1
+    }
+    return 0
+}
+
+// ES2015+ IsArrayIndex: canonical non-negative integer in [0, 4294967294] with
+// no leading zeros (except "0"), matching Object.entries integer-key sort.
+pub fn is_canonical_array_index(s Str) bool {
+    var n = s.len()
+    if n == 0 || n > 10 {
+        return false
+    }
+    if n > 1 && s.char_at(0).to_codepoint() == 48 {
+        return false
+    }
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 {
+            return false
+        }
+        i = i + 1
+    }
+    if n == 10 {
+        return str_ascii_cmp(s, "4294967294") <= 0
+    }
+    return true
+}
+
+fn compare_array_index_strs(a Str, b Str) int {
+    var la = a.len()
+    var lb = b.len()
+    if la < lb {
+        return -1
+    }
+    if la > lb {
+        return 1
+    }
+    return str_ascii_cmp(a, b)
+}
+
+fn slot_key(i int) Str {
+    return "p" + int_to_str(i)
+}
+
+pub type JsSymbol {
+    pub id int
+    pub desc Str
+    pub is_global bool
+    pub global_key Str
+
+    static fn unique(desc Str) JsSymbol {
+        var sid = _next_sym_id
+        _next_sym_id = _next_sym_id + 1
+        return JsSymbol {
+            id: sid,
+            desc: desc.clone(),
+            is_global: false,
+            global_key: ""
+        }
+    }
+
+    static fn for_key(key Str) JsSymbol {
+        return JsSymbol {
+            id: 0,
+            desc: key.clone(),
+            is_global: true,
+            global_key: key.clone()
+        }
+    }
+
+    fn equals(other JsSymbol) bool {
+        if .is_global || other.is_global {
+            return .is_global && other.is_global && .global_key == other.global_key
+        }
+        return .id == other.id
+    }
+
+    fn label() Str {
+        return "Symbol(" + .desc.clone() + ")"
+    }
+
+    fn clone_sym() JsSymbol {
+        return JsSymbol {
+            id: .id,
+            desc: .desc.clone(),
+            is_global: .is_global,
+            global_key: .global_key.clone()
+        }
+    }
+}
+
+pub type JsKey {
+    pub kind int
+    pub str_key Str
+    pub sym_id int
+    pub sym_desc Str
+    pub sym_global bool
+    pub sym_gkey Str
+
+    static fn str(k Str) JsKey {
+        return JsKey {
+            kind: KEY_STR,
+            str_key: k.clone(),
+            sym_id: 0,
+            sym_desc: "",
+            sym_global: false,
+            sym_gkey: ""
+        }
+    }
+
+    static fn sym(s JsSymbol) JsKey {
+        return JsKey {
+            kind: KEY_SYM,
+            str_key: "",
+            sym_id: s.id,
+            sym_desc: s.desc.clone(),
+            sym_global: s.is_global,
+            sym_gkey: s.global_key.clone()
+        }
+    }
+
+    fn is_str() bool { return .kind == KEY_STR }
+    fn is_sym() bool { return .kind == KEY_SYM }
+
+    fn to_sym() JsSymbol {
+        return JsSymbol {
+            id: .sym_id,
+            desc: .sym_desc.clone(),
+            is_global: .sym_global,
+            global_key: .sym_gkey.clone()
+        }
+    }
+
+    fn equals(other JsKey) bool {
+        if .kind != other.kind {
+            return false
+        }
+        if .kind == KEY_STR {
+            return .str_key == other.str_key
+        }
+        if .sym_global || other.sym_global {
+            return .sym_global && other.sym_global && .sym_gkey == other.sym_gkey
+        }
+        return .sym_id == other.sym_id
+    }
+
+    fn label() Str {
+        if .kind == KEY_STR {
+            return .str_key.clone()
+        }
+        return "Symbol(" + .sym_desc.clone() + ")"
+    }
+
+    fn clone_key() JsKey {
+        return JsKey {
+            kind: .kind,
+            str_key: .str_key.clone(),
+            sym_id: .sym_id,
+            sym_desc: .sym_desc.clone(),
+            sym_global: .sym_global,
+            sym_gkey: .sym_gkey.clone()
+        }
+    }
+}
+
+pub fn key_at(xs List<JsKey>, i int) JsKey {
+    var k = xs.get(i).kind
+    var sk = xs.get(i).str_key.clone()
+    var sid = xs.get(i).sym_id
+    var sdesc = xs.get(i).sym_desc.clone()
+    var sg = xs.get(i).sym_global
+    var sgk = xs.get(i).sym_gkey.clone()
+    return JsKey {
+        kind: k,
+        str_key: sk,
+        sym_id: sid,
+        sym_desc: sdesc,
+        sym_global: sg,
+        sym_gkey: sgk
+    }
+}
+
+pub type JsVal {
+    pub raw dynamic
+
+    static fn of_undefined() JsVal {
+        var o dynamic = { "__tag": JS_UNDEFINED }
+        return JsVal { raw: o }
+    }
+
+    static fn of_null() JsVal {
+        var o dynamic = { "__tag": JS_NULL }
+        return JsVal { raw: o }
+    }
+
+    static fn of_bool(b bool) JsVal {
+        var o dynamic = { "__tag": JS_BOOL, "b": b }
+        return JsVal { raw: o }
+    }
+
+    static fn of_int(n int) JsVal {
+        var o dynamic = { "__tag": JS_INT, "i": n }
+        return JsVal { raw: o }
+    }
+
+    static fn of_str(s Str) JsVal {
+        var o dynamic = { "__tag": JS_STR, "s": s.clone() }
+        return JsVal { raw: o }
+    }
+
+    static fn of_array() JsVal {
+        var items dynamic = { "__arr": true }
+        var o dynamic = {
+            "__tag": JS_ARRAY,
+            "len": 0,
+            "items": items
+        }
+        return JsVal { raw: o }
+    }
+
+    static fn of_object() JsVal {
+        var props dynamic = { "__props": true }
+        var d_nil dynamic = nil
+        var o dynamic = {
+            "__tag": JS_OBJECT,
+            "obj_kind": OBJ_PLAIN,
+            "extensible": true,
+            "frozen": false,
+            "has_proto": false,
+            "proto": d_nil,
+            "prop_len": 0,
+            "props": props
+        }
+        return JsVal { raw: o }
+    }
+
+    static fn of_object_with_proto(proto JsVal) JsVal {
+        var props dynamic = { "__props": true }
+        var o dynamic = {
+            "__tag": JS_OBJECT,
+            "obj_kind": OBJ_PLAIN,
+            "extensible": true,
+            "frozen": false,
+            "has_proto": true,
+            "proto": proto.raw,
+            "prop_len": 0,
+            "props": props
+        }
+        return JsVal { raw: o }
+    }
+
+    static fn of_date(ms int) JsVal {
+        var props dynamic = { "__props": true }
+        var d_nil dynamic = nil
+        var o dynamic = {
+            "__tag": JS_OBJECT,
+            "obj_kind": OBJ_DATE,
+            "date_ms": ms,
+            "extensible": true,
+            "frozen": false,
+            "has_proto": false,
+            "proto": d_nil,
+            "prop_len": 0,
+            "props": props
+        }
+        return JsVal { raw: o }
+    }
+
+    static fn of_opaque(name Str) JsVal {
+        var props dynamic = { "__props": true }
+        var d_nil dynamic = nil
+        var o dynamic = {
+            "__tag": JS_OBJECT,
+            "obj_kind": OBJ_OPAQUE,
+            "opaque_name": name.clone(),
+            "extensible": true,
+            "frozen": false,
+            "has_proto": false,
+            "proto": d_nil,
+            "prop_len": 0,
+            "props": props
+        }
+        return JsVal { raw: o }
+    }
+
+    static fn of_func(fid int, name Str) JsVal {
+        var o dynamic = {
+            "__tag": JS_FUNC,
+            "fid": fid,
+            "fname": name.clone()
+        }
+        return JsVal { raw: o }
+    }
+
+    static fn of_symbol(s JsSymbol) JsVal {
+        var o dynamic = {
+            "__tag": JS_SYMBOL,
+            "sid": s.id,
+            "sdesc": s.desc.clone(),
+            "sglobal": s.is_global,
+            "sgkey": s.global_key.clone()
+        }
+        return JsVal { raw: o }
+    }
+
+    fn tag() int {
+        var t int = .raw.__tag
+        return t
+    }
+
+    fn obj_kind() int {
+        if self.tag() != JS_OBJECT {
+            return -1
+        }
+        var k int = .raw.obj_kind
+        return k
+    }
+
+    fn is_falsy() bool {
+        var t = self.tag()
+        if t == JS_UNDEFINED || t == JS_NULL {
+            return true
+        }
+        if t == JS_BOOL {
+            var b bool = .raw.b
+            return !b
+        }
+        if t == JS_INT {
+            var iv int = .raw.i
+            return iv == 0
+        }
+        if t == JS_STR {
+            var sv Str = .raw.s
+            return sv == ""
+        }
+        return false
+    }
+
+    fn as_bool() bool {
+        var b bool = .raw.b
+        return b
+    }
+
+    fn as_int() int {
+        var iv int = .raw.i
+        return iv
+    }
+
+    fn as_str() Str {
+        var sv Str = .raw.s
+        return sv.clone()
+    }
+
+    fn as_sym() JsSymbol {
+        var sid int = .raw.sid
+        var sdesc Str = .raw.sdesc
+        var sg bool = .raw.sglobal
+        var sk Str = .raw.sgkey
+        return JsSymbol {
+            id: sid,
+            desc: sdesc.clone(),
+            is_global: sg,
+            global_key: sk.clone()
+        }
+    }
+
+    fn same_ref(other JsVal) bool {
+        return .raw == other.raw
+    }
+
+    fn type_label() Str {
+        var t = self.tag()
+        if t == JS_UNDEFINED { return "undefined" }
+        if t == JS_NULL { return "null" }
+        if t == JS_BOOL {
+            if self.as_bool() { return "bool:true" }
+            return "bool:false"
+        }
+        if t == JS_INT { return "int:" + int_to_str(self.as_int()) }
+        if t == JS_STR { return "str:" + self.as_str() }
+        if t == JS_ARRAY { return "array" }
+        if t == JS_OBJECT {
+            var ok = self.obj_kind()
+            if ok == OBJ_DATE { return "date" }
+            if ok == OBJ_OPAQUE { return "opaque" }
+            return "object"
+        }
+        if t == JS_FUNC { return "function" }
+        if t == JS_SYMBOL { return self.as_sym().label() }
+        return "unknown"
+    }
+
+    fn arr_len() int {
+        var n int = .raw.len
+        return n
+    }
+
+    fn arr_push(v JsVal) {
+        var r dynamic = .raw
+        var n int = r.len
+        var items dynamic = r.items
+        var k = slot_key(n)
+        items[k] = v.raw
+        r.len = n + 1
+    }
+
+    fn arr_get(idx int) JsVal {
+        var n int = .raw.len
+        if idx < 0 || idx >= n {
+            return JsVal.of_undefined()
+        }
+        var items dynamic = .raw.items
+        var k = slot_key(idx)
+        var r dynamic = items[k]
+        return JsVal { raw: r }
+    }
+
+    fn arr_set(idx int, v JsVal) {
+        var items dynamic = .raw.items
+        var k = slot_key(idx)
+        items[k] = v.raw
+    }
+
+    fn prop_matches_entry(entry dynamic, key JsKey) bool {
+        var deleted bool = entry.deleted
+        if deleted {
+            return false
+        }
+        var ekind int = entry.kind
+        if ekind != key.kind {
+            return false
+        }
+        if ekind == KEY_STR {
+            var es Str = entry.str_key
+            return es == key.str_key
+        }
+        var sg bool = entry.sym_global
+        var og = key.sym_global
+        if sg || og {
+            var sgk Str = entry.sym_gkey
+            return sg && og && sgk == key.sym_gkey
+        }
+        var sid int = entry.sym_id
+        return sid == key.sym_id
+    }
+
+    fn find_own_entry_slot(key JsKey) int {
+        if self.tag() != JS_OBJECT {
+            return -1
+        }
+        var n int = .raw.prop_len
+        var props dynamic = .raw.props
+        var i = 0
+        while i < n {
+            var entry dynamic = props[slot_key(i)]
+            if self.prop_matches_entry(entry, key) {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn has_own(key JsKey) bool {
+        return self.find_own_entry_slot(key) >= 0
+    }
+
+    fn has_prop(key JsKey) bool {
+        if self.tag() != JS_OBJECT {
+            return false
+        }
+        if self.find_own_entry_slot(key) >= 0 {
+            return true
+        }
+        var hp bool = .raw.has_proto
+        if hp {
+            var pr dynamic = .raw.proto
+            var p = JsVal { raw: pr }
+            return p.has_prop(key)
+        }
+        return false
+    }
+
+    fn get_prop(key JsKey) JsVal {
+        if self.tag() != JS_OBJECT {
+            return JsVal.of_undefined()
+        }
+        var idx = self.find_own_entry_slot(key)
+        if idx >= 0 {
+            var props dynamic = .raw.props
+            var entry dynamic = props[slot_key(idx)]
+            var v dynamic = entry.value
+            return JsVal { raw: v }
+        }
+        var hp bool = .raw.has_proto
+        if hp {
+            var pr dynamic = .raw.proto
+            var p = JsVal { raw: pr }
+            return p.get_prop(key)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn get_str(key Str) JsVal {
+        return self.get_prop(JsKey.str(key))
+    }
+
+    fn set_prop_desc(key JsKey, item_val JsVal, writable bool, enumerable bool, configurable bool) {
+        if self.tag() != JS_OBJECT {
+            fail("TypeError: Cannot create property on non-object")
+        }
+        var r dynamic = .raw
+        var idx = self.find_own_entry_slot(key)
+        var props dynamic = r.props
+        if idx >= 0 {
+            var entry dynamic = props[slot_key(idx)]
+            var cur_w bool = entry.writable
+            var cur_c bool = entry.configurable
+            if !cur_w {
+                if !cur_c {
+                    fail("TypeError: Cannot assign to read only property")
+                }
+                return
+            }
+            entry.value = item_val.raw
+            return
+        }
+        var is_ext bool = r.extensible
+        if !is_ext {
+            fail("TypeError: Cannot add property, object is not extensible")
+        }
+        var n int = r.prop_len
+        var entry dynamic = {
+            "kind": key.kind,
+            "str_key": key.str_key.clone(),
+            "sym_id": key.sym_id,
+            "sym_global": key.sym_global,
+            "sym_gkey": key.sym_gkey.clone(),
+            "sym_desc": key.sym_desc.clone(),
+            "value": item_val.raw,
+            "writable": writable,
+            "enumerable": enumerable,
+            "configurable": configurable,
+            "deleted": false
+        }
+        props[slot_key(n)] = entry
+        r.prop_len = n + 1
+    }
+
+    fn set_prop(key JsKey, item_val JsVal) {
+        self.set_prop_desc(key, item_val, true, true, true)
+    }
+
+    fn set_str(key Str, item_val JsVal) {
+        self.set_prop(JsKey.str(key), item_val)
+    }
+
+    fn set_hidden_prop(key JsKey, item_val JsVal, writable bool, enumerable bool, configurable bool) {
+        self.set_prop_desc(key, item_val, writable, enumerable, configurable)
+    }
+
+    fn delete_own(key JsKey) bool {
+        var idx = self.find_own_entry_slot(key)
+        if idx < 0 {
+            return true
+        }
+        var props dynamic = .raw.props
+        var entry dynamic = props[slot_key(idx)]
+        var cfg bool = entry.configurable
+        if !cfg {
+            return false
+        }
+        entry.deleted = true
+        return true
+    }
+
+    fn freeze() JsVal {
+        if self.tag() == JS_OBJECT {
+            var r dynamic = .raw
+            r.extensible = false
+            r.frozen = true
+            var n int = r.prop_len
+            var props dynamic = r.props
+            var i = 0
+            while i < n {
+                var entry dynamic = props[slot_key(i)]
+                var deleted bool = entry.deleted
+                if !deleted {
+                    entry.writable = false
+                    entry.configurable = false
+                }
+                i = i + 1
+            }
+        }
+        return JsVal { raw: .raw }
+    }
+
+    fn is_frozen() bool {
+        if self.tag() != JS_OBJECT {
+            return true
+        }
+        var f bool = .raw.frozen
+        return f
+    }
+
+    fn own_enumerable_string_keys() List<Str> {
+        var idx_keys = List<Str>.new()
+        var str_keys = List<Str>.new()
+        if self.tag() != JS_OBJECT {
+            return str_keys
+        }
+        var n int = .raw.prop_len
+        var props dynamic = .raw.props
+        var i = 0
+        while i < n {
+            var entry dynamic = props[slot_key(i)]
+            var deleted bool = entry.deleted
+            var en bool = entry.enumerable
+            var ek int = entry.kind
+            if !deleted && en && ek == KEY_STR {
+                var sk Str = entry.str_key
+                if is_canonical_array_index(sk) {
+                    idx_keys.push(sk.clone())
+                } else {
+                    str_keys.push(sk.clone())
+                }
+            }
+            i = i + 1
+        }
+        // Insertion sort idx_keys numerically per ES OrdinaryOwnPropertyKeys.
+        var m = idx_keys.len()
+        var a = 1
+        while a < m {
+            var cur = idx_keys.get(a).clone()
+            var pos = a
+            while pos > 0 {
+                var prev = idx_keys.get(pos - 1).clone()
+                if compare_array_index_strs(prev, cur) <= 0 {
+                    break
+                }
+                idx_keys.set(pos, prev.clone())
+                pos = pos - 1
+            }
+            idx_keys.set(pos, cur.clone())
+            a = a + 1
+        }
+        var out = List<Str>.new()
+        var j = 0
+        while j < m {
+            out.push(idx_keys.get(j).clone())
+            j = j + 1
+        }
+        var k = 0
+        var sn = str_keys.len()
+        while k < sn {
+            out.push(str_keys.get(k).clone())
+            k = k + 1
+        }
+        return out
+    }
+
+    fn own_enumerable_keys() List<JsKey> {
+        var keys = List<JsKey>.new()
+        if self.tag() != JS_OBJECT {
+            return keys
+        }
+        var str_ordered = self.own_enumerable_string_keys()
+        var i = 0
+        var sn = str_ordered.len()
+        while i < sn {
+            keys.push(JsKey.str(str_ordered.get(i).clone()))
+            i = i + 1
+        }
+        var n int = .raw.prop_len
+        var props dynamic = .raw.props
+        var p = 0
+        while p < n {
+            var entry dynamic = props[slot_key(p)]
+            var deleted bool = entry.deleted
+            var en bool = entry.enumerable
+            var ek int = entry.kind
+            if !deleted && en && ek == KEY_SYM {
+                var sid int = entry.sym_id
+                var sdesc Str = entry.sym_desc
+                var sg bool = entry.sym_global
+                var sgk Str = entry.sym_gkey
+                var sym = JsSymbol {
+                    id: sid,
+                    desc: sdesc.clone(),
+                    is_global: sg,
+                    global_key: sgk.clone()
+                }
+                keys.push(JsKey.sym(sym))
+            }
+            p = p + 1
+        }
+        return keys
+    }
+
+    fn shallow_clone() JsVal {
+        var res = JsVal.of_object()
+        if self.tag() != JS_OBJECT {
+            return res
+        }
+        var keys = self.own_enumerable_keys()
+        var i = 0
+        var n = keys.len()
+        while i < n {
+            var k = key_at(keys, i)
+            var v = self.get_prop(k)
+            res.set_prop(k, v)
+            i = i + 1
+        }
+        return res
+    }
+}
+
+// ---- 7 TypeScript Type Utilities Mapped to Auto Constructs ----
+
+pub type Dict<T> {
+    keys List<JsKey>
+    vals List<?T>
+
+    static fn new() Dict<T> {
+        var ks = List<JsKey>.new()
+        var vs = List<?T>.new()
+        return Dict { keys: ks, vals: vs }
+    }
+
+    fn key_matches_at(i int, k JsKey) bool {
+        var ek = self.keys.get(i).kind
+        if ek != k.kind {
+            return false
+        }
+        if ek == KEY_STR {
+            return self.keys.get(i).str_key == k.str_key
+        }
+        var eg = self.keys.get(i).sym_global
+        if eg || k.sym_global {
+            return eg && k.sym_global && self.keys.get(i).sym_gkey == k.sym_gkey
+        }
+        return self.keys.get(i).sym_id == k.sym_id
+    }
+
+    mut fn set(k JsKey, v T) void {
+        var i = 0
+        var n = self.keys.len()
+        while i < n {
+            if self.key_matches_at(i, k) {
+                self.vals.set(i, Some(v))
+                return
+            }
+            i = i + 1
+        }
+        self.keys.push(k.clone_key())
+        self.vals.push(Some(v))
+    }
+
+    fn has_key(k JsKey) bool {
+        var i = 0
+        var n = self.keys.len()
+        while i < n {
+            if self.key_matches_at(i, k) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn get(k JsKey) ?T {
+        var i = 0
+        var n = self.keys.len()
+        while i < n {
+            if self.key_matches_at(i, k) {
+                var r = self.vals.get(i).clone()
+                return r
+            }
+            i = i + 1
+        }
+        return None
+    }
+
+    fn len() int {
+        return self.keys.len()
+    }
+}
+
+// Uninhabited type representation for TS `never` (Get<T, missing>, Extract<S, T> empty).
+pub type Never {
+    _uninhabited int
+}
+
+pub enum ExtractResult<U> {
+    Matched(U)
+    NoMatch(Never)
+}
+
+pub enum MaybeArray<T> {
+    One(T)
+    Many(List<T>)
+
+    fn to_list() List<T> {
+        is self {
+            One(v) -> {
+                var out = List<T>.new()
+                out.push(v)
+                return out
+            }
+            Many(xs) -> { return xs }
+        }
+    }
+}
+
+pub fn make_array_from_nullable(item_val JsVal) JsVal {
+    if item_val.tag() == JS_ARRAY {
+        return item_val
+    }
+    var out = JsVal.of_array()
+    if is_nullable(item_val) {
+        return out
+    }
+    out.arr_push(item_val)
+    return out
+}
+
+pub type Promisify<T> {
+    pub value T
+
+    static fn resolve(v T) Promisify<T> {
+        return Promisify { value: v }
+    }
+
+    fn await_val() T {
+        return .value
+    }
+}
+
+pub enum Awaitable<T> {
+    Ready(T)
+    Pending(T)
+
+    fn resolve() T {
+        is self {
+            Ready(v) -> { return v }
+            Pending(v) -> { return v }
+        }
+    }
+}
+
+pub spec IntersectLeft {
+    fn left_tag() Str
+}
+
+pub spec IntersectRight {
+    fn right_tag() int
+}
+
+pub spec IntersectBoth: IntersectLeft + IntersectRight {
+    fn both_tag() Str
+}
+
+pub type IntersectPair as IntersectBoth {
+    pub l Str
+    pub r int
+    fn left_tag() Str { return .l.clone() }
+    fn right_tag() int { return .r }
+    fn both_tag() Str { return .l.clone() }
+}
+
+pub fn accept_intersect(item IntersectBoth) Str {
+    return item.left_tag() + ":" + int_to_str(item.right_tag())
+}
+
+// ---- 9 Runtime Exports (+ value_map alias & defineProperty typed helpers) ----
+
+pub fn noop() JsVal {
+    return JsVal.of_undefined()
+}
+
+pub fn is_nullable(value JsVal) bool {
+    var t = value.tag()
+    return t == JS_NULL || t == JS_UNDEFINED
+}
+
+pub fn is_non_nullable(value JsVal) bool {
+    return !is_nullable(value)
+}
+
+pub fn is_plain_object(data JsVal) JsVal {
+    if data.is_falsy() {
+        return data
+    }
+    return JsVal.of_bool(data.tag() == JS_OBJECT)
+}
+
+pub fn filter_keys(object JsVal, filter fn(Str, JsVal) bool) JsVal {
+    var out = JsVal.of_object()
+    var keys = object.own_enumerable_string_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var key = keys.get(i).clone()
+        var item_val = object.get_prop(JsKey.str(key))
+        if filter(key, item_val) {
+            out.set_prop(JsKey.str(key), item_val)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fn map_values(object JsVal, transform fn(JsVal, Str) JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = object.own_enumerable_string_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var key = keys.get(i).clone()
+        var item_val = object.get_prop(JsKey.str(key))
+        var mapped = transform(item_val, key)
+        out.set_prop(JsKey.str(key), mapped)
+        i = i + 1
+    }
+    return out
+}
+
+pub fn value_map(object JsVal, transform fn(JsVal, Str) JsVal) JsVal {
+    return map_values(object, transform)
+}
+
+pub fn pick(source JsVal, has_keys bool, keys List<JsKey>, forced bool) JsVal {
+    if !has_keys {
+        return source.shallow_clone()
+    }
+    var result = JsVal.of_object()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var key = key_at(keys, i)
+        var item_val = source.get_prop(key)
+        if forced || item_val.tag() != JS_UNDEFINED {
+            result.set_prop(key, item_val)
+        }
+        i = i + 1
+    }
+    return result
+}
+
+pub fn omit(source JsVal, has_keys bool, keys List<JsKey>) JsVal {
+    var result = source.shallow_clone()
+    if !has_keys {
+        return result
+    }
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var key = key_at(keys, i)
+        result.delete_own(key)
+        i = i + 1
+    }
+    return result
+}
+
+pub fn define_property(object JsVal, key JsKey, value JsVal) JsVal {
+    if object.tag() != JS_OBJECT {
+        fail("TypeError: Object.defineProperty called on non-object")
+    }
+    var raw_obj dynamic = object.raw
+    var idx = object.find_own_entry_slot(key)
+    var props dynamic = raw_obj.props
+    if idx >= 0 {
+        var entry dynamic = props[slot_key(idx)]
+        var cfg bool = entry.configurable
+        if !cfg {
+            var en bool = entry.enumerable
+            var wr bool = entry.writable
+            if en || !wr {
+                fail("TypeError: Cannot redefine property")
+            }
+            entry.value = value.raw
+            return object
+        }
+        entry.value = value.raw
+        entry.writable = true
+        entry.enumerable = false
+        return object
+    }
+    var is_ext bool = raw_obj.extensible
+    if !is_ext {
+        fail("TypeError: Cannot define property, object is not extensible")
+    }
+    var n int = raw_obj.prop_len
+    var entry dynamic = {
+        "kind": key.kind,
+        "str_key": key.str_key.clone(),
+        "sym_id": key.sym_id,
+        "sym_global": key.sym_global,
+        "sym_gkey": key.sym_gkey.clone(),
+        "sym_desc": key.sym_desc.clone(),
+        "value": value.raw,
+        "writable": true,
+        "enumerable": false,
+        "configurable": false,
+        "deleted": false
+    }
+    props[slot_key(n)] = entry
+    raw_obj.prop_len = n + 1
+    return object
+}
+
+pub fn define_property_str(object JsVal, key Str, value JsVal) JsVal {
+    return define_property(object, JsKey.str(key), value)
+}
+
+pub fn define_property_sym(object JsVal, sym JsSymbol, value JsVal) JsVal {
+    return define_property(object, JsKey.sym(sym), value)
+}

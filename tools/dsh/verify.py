@@ -51,6 +51,10 @@ class PlanSpec:
     extra_auto_modules: tuple[tuple[str, str], ...] = ()
     forbidden_tokens: tuple[str, ...] = ()
     driver_kind: str = ""
+    probe_rel: str = ""
+    type_probe_rel: str = ""
+    upstream_license_rel: str = ""
+    pnpm_filters: tuple[str, ...] = ()
 
 
 PLAN_SPECS: dict[str, PlanSpec] = {
@@ -88,6 +92,28 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         ),
         forbidden_tokens=("use.rs", "extern \"C\""),
         driver_kind="error",
+    ),
+    "003": PlanSpec(
+        plan_id="003",
+        lock_key="003",
+        map_rel="upstream/maps/vendor/cosmokit/src/misc.toml",
+        target_module="misc",
+        target_rel="vendor/cosmokit/src/misc.at",
+        test_rel="vendor/cosmokit/tests/misc.spec.at",
+        upstream_filter="@deepseek-ai/cosmokit...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/cosmokit",
+        tsconfig_expected_path="./vendor/cosmokit/src",
+        expected_vitest_count=0,
+        expected_auto_cases=5,
+        extra_auto_modules=(
+            ("misc_consumer.at", "vendor/cosmokit/tests/misc_consumer.at"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="cosmokit-misc",
+        probe_rel="tools/dsh/probes/cosmokit-misc.ts",
+        type_probe_rel="tools/dsh/probes/cosmokit-misc-types.ts",
+        upstream_license_rel="vendor/cosmokit/LICENSE",
     ),
 }
 
@@ -936,12 +962,51 @@ def check_source(
         raise VerifyError(f"missing symbol map `{map_path}`")
     sym_map = tomllib.loads(map_path.read_text(encoding="utf-8"))
     leaf_cfg = lock["leaves"][spec.lock_key]
+    if spec.upstream_license_rel:
+        if "license_path" not in leaf_cfg or "license_blob" not in leaf_cfg:
+            raise VerifyError(f"leaf {spec.lock_key} missing license_path/license_blob in lock")
+        leaf_lic_file = root / leaf_cfg["license_path"]
+        if not leaf_lic_file.is_file():
+            raise VerifyError(f"missing package license file: {leaf_lic_file}")
+        actual_leaf_lic_blob = git_blob_hash(repo, commit, spec.upstream_license_rel)
+        if actual_leaf_lic_blob != leaf_cfg["license_blob"]:
+            raise VerifyError(
+                f"package license blob mismatch for `{spec.upstream_license_rel}`: "
+                f"got {actual_leaf_lic_blob}, expected {leaf_cfg['license_blob']}"
+            )
+        if leaf_lic_file.read_bytes().replace(b"\r\n", b"\n") != git_blob_bytes(
+            repo, commit, spec.upstream_license_rel
+        ).replace(b"\r\n", b"\n"):
+            raise VerifyError(
+                f"local package license `{leaf_cfg['license_path']}` diverges from {commit}:{spec.upstream_license_rel}"
+            )
+        if sym_map.get("license_path") != leaf_cfg["license_path"]:
+            raise VerifyError(
+                f"map license_path mismatch: {sym_map.get('license_path')} != {leaf_cfg['license_path']}"
+            )
+
     if sym_map.get("upstream_commit") != commit:
         raise VerifyError(f"map upstream_commit mismatch: {sym_map.get('upstream_commit')} != {commit}")
     if sym_map.get("source_blob") != leaf_cfg["source_blob"]:
         raise VerifyError(f"map source_blob mismatch: {sym_map.get('source_blob')} != {leaf_cfg['source_blob']}")
-    if sym_map.get("test_blob") != leaf_cfg["test_blob"]:
-        raise VerifyError(f"map test_blob mismatch: {sym_map.get('test_blob')} != {leaf_cfg['test_blob']}")
+
+    probe_sha256: str | None = None
+    test_blob: str | None = leaf_cfg.get("test_blob")
+    if test_blob is not None:
+        if sym_map.get("test_blob") != test_blob:
+            raise VerifyError(f"map test_blob mismatch: {sym_map.get('test_blob')} != {test_blob}")
+        ts_test = git_blob_bytes(repo, commit, sym_map["test_path"]).decode("utf-8")
+    else:
+        probe_rel = leaf_cfg.get("probe")
+        if not probe_rel or probe_rel != spec.probe_rel:
+            raise VerifyError(f"leaf {spec.lock_key} missing matching probe path: {probe_rel} != {spec.probe_rel}")
+        if sym_map.get("probe_path") != probe_rel:
+            raise VerifyError(f"map probe_path mismatch: {sym_map.get('probe_path')} != {probe_rel}")
+        probe_file = root / probe_rel
+        if not probe_file.is_file():
+            raise VerifyError(f"missing local TS probe `{probe_file}`")
+        ts_test = probe_file.read_text(encoding="utf-8")
+        probe_sha256 = sha256_file(probe_file)
 
     auto_src_path = root / spec.target_rel
     auto_test_path = root / spec.test_rel
@@ -951,7 +1016,6 @@ def check_source(
         raise VerifyError(f"missing Auto test spec `{auto_test_path}`")
 
     ts_source = git_blob_bytes(repo, commit, sym_map["source_path"]).decode("utf-8")
-    ts_test = git_blob_bytes(repo, commit, sym_map["test_path"]).decode("utf-8")
     auto_source = auto_src_path.read_text(encoding="utf-8")
     auto_test = auto_test_path.read_text(encoding="utf-8")
     checked_symbols = verify_symbol_presence(spec, sym_map, ts_source, auto_source, auto_test, ts_test)
@@ -972,7 +1036,8 @@ def check_source(
         "plan_id": spec.plan_id,
         "commit": commit,
         "source_blob": leaf_cfg["source_blob"],
-        "test_blob": leaf_cfg["test_blob"],
+        "test_blob": test_blob,
+        "probe_sha256": probe_sha256,
         "total_manifests": len(manifests),
         "vendor_manifests": by_prefix.get("vendor", 0),
         "checked_symbols": checked_symbols,
@@ -1132,60 +1197,108 @@ def compare(
         pnpm_env = dict(os.environ)
         pnpm_env["pnpm_config_manage_package_manager_versions"] = "false"
 
+        filters = spec.pnpm_filters if spec.pnpm_filters else (spec.upstream_filter,)
         install_cmd = [
             "pnpm",
             "install",
             "--frozen-lockfile",
             "--ignore-scripts",
-            "--filter",
-            spec.upstream_filter,
         ]
+        for flt in filters:
+            install_cmd.extend(["--filter", flt])
         install_proc = run_cmd(install_cmd, cwd=rc_dir, env=pnpm_env)
         if install_proc.returncode != 0:
             raise VerifyError(
                 f"pnpm install failed (exit {install_proc.returncode}):\n{install_proc.stdout}\n{install_proc.stderr}"
             )
 
-        vitest_json = out_dir / "vitest-report.json"
-        vitest_cmd = [
-            "pnpm",
-            "exec",
-            "vitest",
-            "run",
-            spec.upstream_spec_rel,
-            "--reporter=json",
-            f"--outputFile={vitest_json}",
-        ]
-        vitest_proc = run_cmd(vitest_cmd, cwd=rc_dir, env=pnpm_env)
-        if vitest_proc.returncode != 0 or not vitest_json.is_file():
-            raise VerifyError(
-                f"vitest failed (exit {vitest_proc.returncode}):\n{vitest_proc.stdout}\n{vitest_proc.stderr}"
-            )
-        vitest_report = json.loads(vitest_json.read_text(encoding="utf-8"))
-        if not vitest_report.get("success") or vitest_report.get("numFailedTests") != 0:
-            raise VerifyError(f"vitest reported failures: {vitest_report}")
-        if vitest_report.get("numPendingTests", 0) != 0:
-            raise VerifyError(f"vitest skipped mandatory tests: {vitest_report}")
-        if vitest_report.get("numPassedTests") != spec.expected_vitest_count:
-            raise VerifyError(
-                f"vitest test count mismatch: passed {vitest_report.get('numPassedTests')}, expected {spec.expected_vitest_count}"
-            )
-        vitest_cases = [
-            {"fullName": a["fullName"], "status": a["status"]}
-            for suite in vitest_report.get("testResults", [])
-            for a in suite.get("assertionResults", [])
-        ]
+        vitest_cmd: list[str] = []
+        vitest_exit: int | None = None
+        vitest_cases: list[dict[str, str]] = []
+        if spec.upstream_spec_rel:
+            vitest_json = out_dir / "vitest-report.json"
+            vitest_cmd = [
+                "pnpm",
+                "exec",
+                "vitest",
+                "run",
+                spec.upstream_spec_rel,
+                "--reporter=json",
+                f"--outputFile={vitest_json}",
+            ]
+            vitest_proc = run_cmd(vitest_cmd, cwd=rc_dir, env=pnpm_env)
+            vitest_exit = vitest_proc.returncode
+            if vitest_proc.returncode != 0 or not vitest_json.is_file():
+                raise VerifyError(
+                    f"vitest failed (exit {vitest_proc.returncode}):\n{vitest_proc.stdout}\n{vitest_proc.stderr}"
+                )
+            vitest_report = json.loads(vitest_json.read_text(encoding="utf-8"))
+            if not vitest_report.get("success") or vitest_report.get("numFailedTests") != 0:
+                raise VerifyError(f"vitest reported failures: {vitest_report}")
+            if vitest_report.get("numPendingTests", 0) != 0:
+                raise VerifyError(f"vitest skipped mandatory tests: {vitest_report}")
+            if vitest_report.get("numPassedTests") != spec.expected_vitest_count:
+                raise VerifyError(
+                    f"vitest test count mismatch: passed {vitest_report.get('numPassedTests')}, expected {spec.expected_vitest_count}"
+                )
+            vitest_cases = [
+                {"fullName": a["fullName"], "status": a["status"]}
+                for suite in vitest_report.get("testResults", [])
+                for a in suite.get("assertionResults", [])
+            ]
+
+        type_probe_cmd: list[str] = []
+        type_probe_exit: int | None = None
+        if spec.type_probe_rel:
+            type_probe_src = root / spec.type_probe_rel
+            if not type_probe_src.is_file():
+                raise VerifyError(f"missing TS type probe `{type_probe_src}`")
+            type_probe_dst = work_tmp / "ts-type-probe.ts"
+            type_probe_dst.write_bytes(type_probe_src.read_bytes())
+            tsc_js = rc_dir / "node_modules" / "typescript" / "bin" / "tsc"
+            if not tsc_js.is_file():
+                tsc_js = repo / "node_modules" / "typescript" / "bin" / "tsc"
+            if not tsc_js.is_file():
+                raise VerifyError(f"missing TypeScript compiler in RC or repo install: {tsc_js}")
+            type_probe_cmd = [
+                "node",
+                str(tsc_js),
+                "--noEmit",
+                "--strict",
+                "--target",
+                "ES2022",
+                "--module",
+                "ESNext",
+                "--moduleResolution",
+                "bundler",
+                "--allowImportingTsExtensions",
+                "--skipLibCheck",
+                str(type_probe_dst),
+            ]
+            type_probe_proc = run_cmd(type_probe_cmd, cwd=work_tmp)
+            type_probe_exit = type_probe_proc.returncode
+            if type_probe_proc.returncode != 0:
+                raise VerifyError(
+                    f"TS type probe failed (exit {type_probe_proc.returncode}):\n{type_probe_proc.stdout}\n{type_probe_proc.stderr}"
+                )
 
         # Run TS trace driver against untouched RC source.
-        ts_driver = work_tmp / "ts-driver.mjs"
         if spec.driver_kind == "deque":
+            ts_driver = work_tmp / "ts-driver.mjs"
             ts_driver.write_text(TS_DEQUE_DRIVER, encoding="utf-8")
         elif spec.driver_kind == "error":
+            ts_driver = work_tmp / "ts-driver.mjs"
             (work_tmp / "reexport-consumer.mjs").write_text(TS_ERROR_REEXPORT_MJS, encoding="utf-8")
             ts_driver.write_text(TS_ERROR_DRIVER, encoding="utf-8")
+        elif spec.driver_kind == "cosmokit-misc":
+            probe_src = root / spec.probe_rel
+            if not probe_src.is_file():
+                raise VerifyError(f"missing TS runtime probe `{probe_src}`")
+            ts_driver = work_tmp / "ts-driver.ts"
+            ts_driver.write_bytes(probe_src.read_bytes())
         else:
             raise VerifyError(f"unknown TS driver kind `{spec.driver_kind}` for plan {spec.plan_id}")
-        ts_proc = run_cmd(["node", str(ts_driver)], cwd=rc_dir)
+        ts_proc = run_cmd(["node", str(ts_driver)], cwd=work_tmp if spec.driver_kind == "cosmokit-misc" else rc_dir)
         if ts_proc.returncode != 0:
             raise VerifyError(f"TS trace driver failed (exit {ts_proc.returncode}):\n{ts_proc.stdout}\n{ts_proc.stderr}")
         ts_traces, ts_cases = parse_trace_output(ts_proc.stdout, spec.expected_auto_cases)
@@ -1260,12 +1373,14 @@ def compare(
             "commands": {
                 "pnpm_install": install_cmd,
                 "vitest": vitest_cmd,
+                "type_probe": type_probe_cmd,
                 "auto_codegen": auto_cmd,
                 "rustc": rustc_cmd,
             },
             "exits": {
                 "pnpm_install": install_proc.returncode,
-                "vitest": vitest_proc.returncode,
+                "vitest": vitest_exit,
+                "type_probe": type_probe_exit,
                 "auto_codegen": auto_proc.returncode,
                 "rustc": rustc_proc.returncode,
                 "auto_run": run_proc.returncode,
@@ -1279,6 +1394,7 @@ def compare(
                 "target_test_sha256": sha256_bytes(test_bytes),
                 "upstream_source_blob": source_check["source_blob"],
                 "upstream_test_blob": source_check["test_blob"],
+                "probe_sha256": source_check.get("probe_sha256"),
             },
             "vitest_cases": vitest_cases,
             "ts_cases": ts_cases,
@@ -1336,8 +1452,13 @@ def main(argv: list[str] | None = None) -> int:
             keep_rc=args.keep_rc,
         )
         spec = PLAN_SPECS[args.plan]
+        vitest_str = (
+            f"{len(res['vitest_cases'])}/{spec.expected_vitest_count}"
+            if spec.upstream_spec_rel
+            else "skip(probe)"
+        )
         print(
-            f"compare PASS plan={res['plan_id']} vitest={len(res['vitest_cases'])}/{spec.expected_vitest_count} "
+            f"compare PASS plan={res['plan_id']} vitest={vitest_str} "
             f"auto_cases={len(res['auto_cases'])} traces={res['trace_steps_compared']} "
             f"bin_sha256={res['binary_sha256'][:16]} out={out_dir.resolve()}"
         )

@@ -35,6 +35,7 @@
 |---|---|---|---|---|
 | `packages/util/deque/src/index.ts` | [`packages/util/deque/src/index.at`](../../packages/util/deque/src/index.at) | 已实测对照（Win64 A2R 原生、7/7 RC Vitest + 8 组逐步轨迹全同） | [符号映射](../../upstream/maps/packages/util/deque/src/index.toml) · [交付报告](../reports/001-dsh-deque.md) | 已于 `auto-lang` 补齐：多模块泛型 `type`/`enum`、`dynamic == dynamic` 引用身份（`Rc::ptr_eq`）、`List<?T>.push/set(None)`、`List.same_ref`、`List` 字段共享别名与 `expr.list_same_ref` schema |
 | `packages/util/error/src/index.ts` | [`packages/util/error/src/index.at`](../../packages/util/error/src/index.at) | 已实测对照（Win64 A2R 原生、2/2 RC Vitest + 5 组跨模块轨迹全同） | [符号映射](../../upstream/maps/packages/util/error/src/index.toml) · [交付报告](../reports/002-dsh-harness-error.md) | 已于 `auto-lang` 补齐：`#[readonly]` 字段编译期只读属性（`source.immutable-field`）、`spec` 跨 span 无关类型比较、`auto-packages` `pub spec` / super-spec / 跨模块重导出与 witness 枚举物化 |
+| `vendor/cosmokit/src/misc.ts` | [`vendor/cosmokit/src/misc.at`](../../vendor/cosmokit/src/misc.at) | 已实测对照（Win64 A2R 原生、`tsc` TS 类型正反探针 + 5 组 / 25 步动态对象与描述符轨迹全同） | [符号映射](../../upstream/maps/vendor/cosmokit/src/misc.toml) · [交付报告](../reports/003-dsh-cosmokit-misc.md) | 已于 `auto-lang` 补齐：`CreateClosure` `CaptureMode::Move` 共享捕获 `Ty::Dyn \| Ty::Object \| Ty::Nil`（`Rc` via `a2x_dyn_share`）与 `CallClosure` Owned 值拷贝、`infer_closure_expr` 用户定义 `record`/`variant` 静态与实例方法及变体臂返回类型推断；记录型态差异见 `misc.toml` `[gaps]` |
 
 ### 2.2 跟踪和增量移植
 
