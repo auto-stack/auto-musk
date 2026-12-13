@@ -11,7 +11,7 @@ RC 的以下四个 TS 实现文件均没有运行时 import。`dsh-deque` 和 `d
 | 1 | [PLAN-001 · Deque](../plans/archived/001-dsh-deque.md) · `packages/util/deque/src/index.ts` | 固定 RC | 建最小基线、对照入口与首个 Auto 模块。7 项原测逐项对应，检查清槽、回绕与扩缩容 | 已完成（[报告](../reports/001-dsh-deque.md) · [复审](../reviews/001-dsh-deque.md)） |
 | 2 | [PLAN-002 · HarnessError](../plans/archived/002-dsh-harness-error.md) · `packages/util/error/src/index.ts` | [PLAN-001](../plans/archived/001-dsh-deque.md) | 2 项原测、派生类型、错误码与 cause 身份保持 | 已完成（[报告](../reports/002-dsh-harness-error.md) · [复审](../reviews/002-dsh-harness-error.md)） |
 | 3 | [PLAN-003 · CosmoKit misc](../plans/archived/003-dsh-cosmokit-misc.md) · `vendor/cosmokit/src/misc.ts` | 001 对照入口 | 类型工具与运行时函数、枚举次序、回调、属性描述符逐符号对照 | 已完成（[交付报告](../reports/003-dsh-cosmokit-misc.md) · [复审](../reviews/003-dsh-cosmokit-misc.md) · [映射](../../upstream/maps/vendor/cosmokit/src/misc.toml)） |
-| 4 | [PLAN-004 · CosmoKit volatile](../plans/004-dsh-cosmokit-volatile.md) · `vendor/cosmokit/src/volatile.ts` | 001 对照入口、003 的值表示 | 冻结快照、稳定引用、路径枚举和更新通过双端实测 | 草案 |
+| 4 | [PLAN-004 · CosmoKit volatile](../plans/archived/004-dsh-cosmokit-volatile.md) · `vendor/cosmokit/src/volatile.ts` | 001 对照入口、003 的值表示 | 冻结快照、稳定引用、路径枚举和更新通过双端实测 | 已完成（[交付报告](../reports/004-dsh-cosmokit-volatile.md) · [复审](../reviews/004-dsh-cosmokit-volatile.md) · [映射](../../upstream/maps/vendor/cosmokit/src/volatile.toml)） |
 
 默认按表串行，前置指已复审并落地。002 和 003 共享测试入口，排期顺序与 TS 导入依赖分开记录。001 的建表和工具只服务首个真实移植。每个计划发现语言缺口时按[设计 §4](../designs/014-native-harness.md#4-auto-能力缺口与-rust-边界)交接，保留阻塞用例和精确的恢复条件。
 

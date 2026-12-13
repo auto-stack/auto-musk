@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-004
-status: in-progress
+status: completed
 feature_name: CosmoKit Volatile 配置快照与引用更新
 author: [Codex]
 created_at: 2026-12-13
 updated_at: 2026-12-13
 plan_revision: 1
-current_step: 4
+current_step: 6
 total_steps: 6
 supersedes_spec_components: []
 new_spec_components: []
@@ -97,13 +97,15 @@ python tools/dsh/verify.py compare 004 --repo D:/github/deepseek-harness
 - [x] T-02 定型后 Flash，前置 T-01。新增 vendor/cosmokit/tests/volatile.spec.at 和差分输入，映射上游第 121 行用例及快照相关断言，逐条登记 V-01～04（owner_stage: work，AC-01～03）。
 - [x] T-03 核心负责人，前置 T-02。实现 volatile.at，接入双模块调用者、快照与按路径枚举，证明同一目标引用可正确更新。逐分支核对 V-01～04（owner_stage: work，AC-01～03）。
 - [x] T-04 Flash 整理，核心负责人核签，前置 T-03。跑 §6 全部命令和负控，补全映射、许可及 SD-01，附来源和失败差异报告（owner_stage: work，AC-01～04）。
-- [ ] T-05 独立复审，前置 T-04。绑定提交与计划修订，重放 §6。用共享环、多次提交与失败候选独立复验，核对原测可直接覆盖的范围和待集成部分，给出逐项结论（owner_stage: review，AC-01～04）。
-- [ ] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后核实 guard，快进、落地复验、发布报告、回标、归档至当前代 archived/ 并清理（owner_stage: merge，AC-04）。
+- [x] T-05 独立复审，前置 T-04。绑定提交与计划修订，重放 §6。用共享环、多次提交与失败候选独立复验，核对原测可直接覆盖的范围和待集成部分，给出逐项结论（owner_stage: review，AC-01～04）。
+- [x] T-06 合入负责人，前置 T-05 通过。按 AGENTS.md 在 rebase 前后核实 guard，快进、落地复验、发布报告、回标、归档至当前代 archived/ 并清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-13，stage: new，PLAN-004 r1，outcome: pass，next: 核实PLAN-001 和 PLAN-003的交付证据后进入 work T-01。已核对冻结源码身份和计划边界，双端测试和正式复审待执行。
 - 2026-12-13，stage: work (T-01～T-04)，PLAN-004 r1，outcome: pass，next: 提交 `plan-004-dev` 后进入 `T-05` 独立复审。完成 `vendor/cosmokit/src/misc.at` 容器堆索引无环装箱（`JS_BOX_REF` / `JS_FROZEN_ARRAY`，兼容 `A2xObject` 的 `ObjectCycle` 守卫）、`vendor/cosmokit/src/volatile.at`、`vendor/cosmokit/tests/{volatile.spec.at,volatile_consumer.at}`、`tools/dsh/probes/{cosmokit-volatile.ts,cosmokit-volatile-types.ts}`、`tools/dsh/verify.py` Plan 004 扩展、`upstream/dsh.lock`、`upstream/maps/vendor/cosmokit/src/volatile.toml`（含 17 条原测断言逐项去向表）、`tests/test_dsh_004_cosmokit_volatile.py` 及 `SD-01` 更新。
+- 2026-12-13，stage: review (T-05)，PLAN-004 r1，reviewed_commit: `6418ca098c864c687dd59434380f5da27c55beb5`，outcome: pass，blocking_findings: 0，详参 `docs/reviews/004-dsh-cosmokit-volatile.md`。独立重放 `check-source 004`、`compare 004 --keep-rc`（`vitest=1/1`, `vitest_total_count=17`, `traces=8`, `first_diff=null`）、`test_dsh_004_cosmokit_volatile.py`（8/8 OK）、`compare 003`（25 traces）、`compare 002`（2/2 Vitest, 16 traces）、`compare 001`（7/7 Vitest, 79 traces）、全部 17 条原测归属审计及独立 OS 临时探针（`v1->v2->v3` 多轮更新、共享+环组合、失败候选隔离、伪键拒绝、`VolatileSnapshot` 编译拒绝），均通过。
+- 2026-12-13，stage: merge (T-06)，PLAN-004 r1，outcome: pass，发布交付报告 `docs/reports/004-dsh-cosmokit-volatile.md`，回标 `docs/roadmaps/native-harness.md`，归档 Plan 至 `docs/plans/archived/004-dsh-cosmokit-volatile.md` 并执行受保护 rebase + `--ff-only` 合入与清理。
 
 ## 10. 待澄清事项
 
