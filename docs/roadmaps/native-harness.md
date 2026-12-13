@@ -1,6 +1,6 @@
 # Auto Musk · DSH 源码级原生移植路线
 
-> 2026-12-13 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。新计划序列从 001 开始。当前处于设计与计划阶段。
+> 2026-12-13 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1 已交付。当前批次为 R2-A，首个待执行计划是 PLAN-005。
 
 ## R1 · 从四个叶子文件开始
 
@@ -15,15 +15,37 @@ RC 的以下四个 TS 实现文件均没有运行时 import。`dsh-deque` 和 `d
 
 默认按表串行，前置指已复审并落地。002 和 003 共享测试入口，排期顺序与 TS 导入依赖分开记录。001 的建表和工具只服务首个真实移植。每个计划发现语言缺口时按[设计 §4](../designs/014-native-harness.md#4-auto-能力缺口与-rust-边界)交接，保留阻塞用例和精确的恢复条件。
 
-R1 签收时四个文件均能通过正常 Auto 构建入口运行。报告列出符号和分支覆盖、上游原测与新增探针、差异、工具链改进、手写 Rust 占比及遗留缺口。此时尚未交付完整 CosmoKit 或可执行的 DSH 产品。
+R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1](../designs/014-native-harness.md#21-文件符号和修改的对应)。004 从 `scripts/volatile-config.spec.ts` 单独签收了第 121 行用例，余下 16 项按[来源映射](../../upstream/maps/vendor/cosmokit/src/volatile.toml)继续跟踪。
+
+<a id="r2-a"></a>
+
+## R2-A · 补齐 CosmoKit 包
+
+本轮覆盖固定 RC 中 `vendor/cosmokit/src/` 剩余五个文件。用 005 接通含依赖的验证，006、007 负责字符串和时间，008、009 共用一个 types.at 和同源映射，010 在独立消费包里从 index 验收。
+
+| 计划 | 来源 | 前置 | 交付判据 | 状态 |
+|---|---|---|---|---|
+| [PLAN-005](../plans/005-dsh-cosmokit-array.md) · 数组集合、稀疏槽与原地删除 | `array.ts` | 003、004 已落地 | 七个导出逐项对照，区分空槽、undefined 与 NaN | 草案，可开始定型 |
+| [PLAN-006](../plans/006-dsh-cosmokit-string.md) · 字符串状态机、键名与类型别名 | `string.ts` | 005 的验证驱动 | 按 UTF-16 语义核验状态机、别名、属性和路径 | 草案，待前置 |
+| [PLAN-007](../plans/007-dsh-cosmokit-time.md) · Time 时间解析、偏移与格式化 | `time.ts` | 006 的 TS 变换入口 | 固定时钟验证日期边界、偏移状态和日志格式 | 草案，待前置 |
+| [PLAN-008](../plans/008-dsh-cosmokit-binary.md) · types.ts 的类型判定与 Binary | `types.ts` | 005 的值表示、006 的 TS 变换入口，排在 007 后 | 验证重载、视图切片、编码与无 Buffer 分支 | 草案，待前置 |
+| [PLAN-009](../plans/009-dsh-cosmokit-clone-equality.md) · types.ts 的 clone、deepEqual 与 Volatile 联验 | `types.ts` | 003、004、005、007、008 | 对象图和严格比较对齐，接回 004 的稀疏数组原测 | 草案，待前置 |
+| [PLAN-010](../plans/010-dsh-cosmokit-index.md) · CosmoKit 包入口、跨模块消费与资源验证 | `index.ts` | 003～009 全部交付 | 六路重导出、40 个运行时名称及类型面通过独立消费 | 草案，待前置 |
+
+### 执行与签收
+
+- 默认按 005 → 010 顺序交付。共享 `tools/dsh/verify.py`、`upstream/dsh.lock`、`misc.at` 与映射的修改串行进行。排期依赖与源码 import 分开看。array 引用 misc，string 和 time 没有运行时导入，types 依赖 misc 和 volatile，index 重导出全部六个实现模块。
+- 先读 [Auto 缺口处理约定](../designs/014-native-harness.md#4-auto-能力缺口与-rust-边界)。005 关注稀疏槽与相等性，006 关注 UTF-16 和类型别名，007 关注时钟与日历，008～009 关注二进制视图、对象图和身份。用实测最小源决定是否需要改 Auto 或标准库。
+- 009 接回第 133 行稀疏数组原测，第 99 行单列比较器对照和待验的 Schemastery 构造。010 汇总全部 17 项的归属，跨包场景留给真实消费者联验。同一 TS 文件只计一次，报告同时列出原测、补充探针和未覆盖分支。
+- R2-A 的完成条件为七个源文件对齐、包入口 40 个运行时导出及类型映射可验证、外部消费者通过、001～010 回归通过，并在同一进程中验证容器引用的释放。010 提交下一批真实依赖边和仍待验证的上层入口。
 
 ## 依赖驱动的后续批次
 
-以下按依赖安排，先由 001 的工作区清单与源文件依赖校正边界，再拆具体计划。只有上游切片及其入口可复验后才分配编号。
+以下是后续阶段。以 010 的依赖清单、实际消费者与未验用例确定下批范围，再分配编号。
 
 | 阶段 | 从下到上 | 交付验证 |
 |---|---|---|
-| R2 · 运行依赖 | 补齐 CosmoKit array、types、string、time 和 index 导出；验证 Schemastery、Cordis 的外部依赖。按文件图处理 utils、Context、Fiber、反射、服务和事件的依赖环 | 从真实消费方导入。原始测试和补充探针验证对象身份、注入、事件传播、回收与异常次序 |
+| R2-B · 运行依赖 | 从 CosmoKit 包入口继续验证 Schemastery、Cordis 的外部依赖。按文件图处理 utils、Context、Fiber、反射、服务和事件的依赖环 | 从真实消费方导入。原始测试和补充探针验证对象身份、注入、事件传播、回收与异常次序 |
 | R3 · 装配 | vendor 的 loader、include、group 等配套模块，再到 app-boot 与 bundle 装配。解析入口与激活服务分开验收 | 未修改的 DSH 配置逐层对照。用最小已移植服务完成注入和逆序回收，整套 headless 激活待 R5 |
 | R4 · 核心能力 | 依赖图中的其余工具、Session V4、请求投影、LLM 类型和适配器、工具执行器与策略、ReactLoopAgent | 同一会话双向续读；同一模型流、错误、并发工具和取消序列逐分支一致。每个上游文件有移植或明确缺口记录 |
 | R5 · CLI | 补齐 base 与 headless 的真实依赖闭包、启动参数、配置与输出投影 | 原脚本替换可执行文件跑通。比较 stdout、stderr、退出码和工作目录副作用。启动 CLI 同负载能效对照 |
