@@ -1,6 +1,6 @@
 ---
 plan_id: PLAN-012
-status: drafting
+status: archived
 feature_name: 集合复杂度与稀疏快照
 author: [Codex]
 created_at: 2026-12-14
@@ -91,8 +91,8 @@ python -B -m unittest -v tests/test_dsh_012_set_sparse.py
 - [x] T-03 核心负责人，前置 T-02。实现成员索引并验证复杂度和对象生命周期，保持普通 filter 行为。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
 - [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按 T-03 的槽位接口完成 snapshot_inner 数组分支，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
 - [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
-- [ ] T-06 独立复审，前置 T-05。用跨实例符号、碰撞和连续空洞复验，检查真实比较计数。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
-- [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
+- [x] T-06 独立复审，前置 T-05。用跨实例符号、碰撞和连续空洞复验，检查真实比较计数。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
+- [x] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
@@ -101,6 +101,8 @@ python -B -m unittest -v tests/test_dsh_012_set_sparse.py
   - 纯 Auto 实现：[`misc.at`](../../vendor/cosmokit/src/misc.at) `own_enumerable_string_keys()` 增加 `JS_ARRAY`/`JS_FROZEN_ARRAY` 占槽索引枚举；[`volatile.at`](../../vendor/cosmokit/src/volatile.at) `snapshot_inner` 与 `volatile_visit` 分别保留稀疏空洞/长度并跳过空洞；[`array.at`](../../vendor/cosmokit/src/array.at) 新增溢出安全 2 的幂分离链接 `SvzSet`（`mut fn add`/`rehash`，`HASH_MOD=33554393`）与统计/强制碰撞辅助（`svz_set_reset_stats`、`svz_set_lookups`、`svz_set_comparisons`、`svz_set_set_hash_mask`），保持 `contain`/`intersection`/`difference`/`remove`/`make_array` 原语义。
   - 更新 `004`/`005` 探针/规格/映射与 `tests/test_dsh_011_verify_contract.py`（第 7 项反例 `volatile_sparse_hole` 转为双向 `False` 相等断言），新增 [`tests/test_dsh_012_set_sparse.py`](../../tests/test_dsh_012_set_sparse.py) 覆盖 `V-01`–`V-04`。
   - 实测：`deduplicate(256/512/1024/2048)` 全异序列实测 `(lookups, comparisons)` 分别为 `(256, 132)`、`(512, 242)`、`(1024, 572)`、`(2048, 1118)`（相对二次基线 `32640` / `2096128` 呈近似线性，`c2048/c1024 = 1.95x`）；`check-source` 与 `compare` `004`/`005`/`009`/`010` 全部 `PASS`（`first_diff=null`）；受影响单测 `test_dsh_004/005/009/010/011/012` `Ran 34 tests in 1508.508s — OK`。已同步 `SD-01`（`docs/designs/014-native-harness.md`）。待进入 `T-06` 独立复审。
+- 2026-12-14，stage: review（T-06），reviewed_commit: `458663f7b0a28d3a47ec73fac10b1fedfb7ad808`，outcome: pass，blocking_findings: 0（[复审报告](../reviews/012-dsh-set-sparse.md)）。独立复验 `256..2048` 线性比较计数（`(2048, 526)`）、int32 极值不溢出、跨实例全局/唯一 Symbol 与 `svz_set_set_hash_mask(0)` 强制碰撞、`[, ,1, ,2, ,]` 连续空洞、`test_dsh_012`+`test_dsh_011`（8/8 OK）及 `check-source`/`compare` `004/005/009/010` 全部通过。
+- 2026-12-14，stage: merge（T-07），已写入[交付报告](../reports/012-dsh-set-sparse.md)、更新[移植路线](../roadmaps/native-harness.md)标记 PLAN-012 完成并开启 PLAN-013、归档本计划并经 `wt-guard` + `rebase main` + `--ff-only` 合入主干。
 
 ## 10. 待澄清事项
 
