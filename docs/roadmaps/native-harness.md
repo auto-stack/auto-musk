@@ -1,6 +1,6 @@
 # Auto Musk · DSH 源码级原生移植路线
 
-> 2026-12-14 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。001～016 已交付并落地复验通过。当前从 `PLAN-017` 收尾 R2-A 补差，随后移植 Schemastery。
+> 2026-12-14 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。001～017（含 R2-A 补差全部 7 项）已交付并落地复验通过。当前从 `PLAN-018` 进入 R2-B（Schemastery）。
 
 ## R1 · 从四个叶子文件开始
 
@@ -53,7 +53,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-014](../plans/archived/014-dsh-time-precision.md) | 时间精度、无效日期和区域环境 | 保留小数与无效日期，去掉环境常量 | 已完成（[交付报告](../reports/014-dsh-time-precision.md) · [复审](../reviews/014-dsh-time-precision.md)） |
 | [PLAN-015](../plans/archived/015-dsh-binary-edge.md) | Binary 两种解码环境与边界输入 | 恢复 URL 安全字母与回退 parseInt 语义 | 已完成（[交付报告](../reports/015-dsh-binary-edge.md) · [复审](../reviews/015-dsh-binary-edge.md)） |
 | [PLAN-016](../plans/archived/016-dsh-graph-fidelity.md) | clone 身份缓存、访问器与 URL 比较 | 恢复对象图成本、访问器调用和 URL 规范化 | 已完成（[交付报告](../reports/016-dsh-graph-fidelity.md) · [复审](../reviews/016-dsh-graph-fidelity.md)） |
-| [PLAN-017](../plans/017-dsh-package-lifetime.md) | 包导出、活根所有权与长进程验收 | 实测 40 个绑定、类型导出与真实回收 | 可开始 T-01 |
+| [PLAN-017](../plans/archived/017-dsh-package-lifetime.md) | 包导出、活根所有权与长进程验收 | 实测 40 个绑定、类型导出与真实回收 | 已完成（[交付报告](../reports/017-dsh-package-lifetime.md) · [复审](../reviews/017-dsh-package-lifetime.md)） |
 
 011～017 沿用受影响计划的验证入口，使用各自的新增单测承载反例。原始实现和差分结果分别记录。对历史已通过的样例保留回归，任何一端未测、工具跳过或以常量代替观测的行为都留作待验。017 签收前重放本轮七项差异和所有跨模块检查。
 
@@ -63,7 +63,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 
 | 计划 | 范围 | 签收条件 | 草案状态 |
 |---|---|---|---|
-| [PLAN-018](../plans/018-dsh-schema-core.md) | Schemastery 构造、解析与标准验证接口 | 从公开 Schema 入口完成调用与错误分流 | 待前置 |
+| [PLAN-018](../plans/018-dsh-schema-core.md) | Schemastery 构造、解析与标准验证接口 | 从公开 Schema 入口完成调用与错误分流 | 可开始 T-01 |
 | [PLAN-019](../plans/019-dsh-schema-primitives.md) | 基础校验器、数值约束与 bitset | 数值步进、输入类型和二元结果逐项一致 | 待前置 |
 | [PLAN-020](../plans/020-dsh-schema-compose.md) | 容器、组合、写回与类型转换 | 区分返回结果、输入变更与回调次数 | 待前置 |
 | [PLAN-021](../plans/021-dsh-schema-roundtrip.md) | 元数据、引用图重建与延迟解析 | 同一配置图可跨端往返与简化 | 待前置 |

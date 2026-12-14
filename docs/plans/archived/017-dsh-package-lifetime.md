@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-017
-status: active
+status: archived
 feature_name: 包导出、活根所有权与长进程验收
 author: [Codex]
 created_at: 2026-12-14
 updated_at: 2026-12-14
 plan_revision: 2
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -91,8 +91,8 @@ python -B -m unittest -v tests/test_dsh_017_package_lifetime.py
 - [x] T-03 核心负责人，前置 T-02。接入实际根持有与退出机制，修复正对照、失效句柄和消费者检查，更新 index.toml 依赖说明。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
 - [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按 T-03 冻结的类型清单补显式 re-export，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
 - [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
-- [ ] T-06 独立复审，前置 T-05。以两个独立消费者交错释放和重用槽位，核对未调用测试专用回收函数也能完成正常生命周期。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
-- [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
+- [x] T-06 独立复审，前置 T-05。以两个独立消费者交错释放和重用槽位，核对未调用测试专用回收函数也能完成正常生命周期。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
+- [x] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
@@ -101,6 +101,8 @@ python -B -m unittest -v tests/test_dsh_017_package_lifetime.py
   - 原仓包布局：`vendor/cosmokit/pac.at` 配合 `vendor/cosmokit/src/*.at` 入口可完成包级 A2R 构建（`rc=0`）；跨包 `dep cosmokit { path: "../vendor/cosmokit" }` 与 `tests/*.at` 入口在当前 Auto A2R 前端均返回 `Text/source.unsupported`，已依设计 §4 登记于 `index.toml` `[gaps]` 并在 `test_v01` 实测包内消费者布局构建。
   - 正常生命周期与防悬垂句柄：`misc.at` 新增 `_js_slot_gen` 代际计数（`alloc_container` 复用递增值、`assert_handle_alive` / `unbox_js_val` / `same_ref` / `js_handle_is_live` 拒绝旧句柄读取复用槽位），新增 `_js_root_scopes` 与 `js_root_scope_enter`/`pin`/`exit`、`js_heap_safepoint`、`js_heap_set_auto_gc`、`js_heap_gc_runs`，并在 `js_heap_collect_internal` 补齐 `ACC_GET_CONST` 访问器、`proto`、`ArrayBufferView -> backing`、数组与 volatile 写闭包全边可达。
   - 内存采样分离：TS 与 Auto `TRACE` 仅保留双端可比观测（`retained_ok_after_rounds`、`retained_ok_after_leak_cleanup`、`cross_consumer_shared_ok`、`positive_leak_detected`，移除 `flat_live: true` / `slots_reused: true` 常量），Auto 原生另出 `LIFECYCLE_METRICS`（含 `accounting_ok` 逐轮核对 `alloc - reclaim == live`），并由 `test_v04` 通过 Windows 64 位 `psapi.GetProcessMemoryInfo` 实采活进程 `warmup` / `round1`..`round3` / `leak_retained` / `post_release` 的 `WorkingSetSize` 与 `PrivateUsage`。
+- 2026-12-14，stage: review (T-06)：独立复审提交 `af1a15f80e8c9f1160dd49e7ee0a481c85720a9d`（[复审报告](../../reviews/017-dsh-package-lifetime.md)），`outcome: pass`，`blocking_findings: 0`；`check-source`/`compare` `010/003/009` 全通、`unittest` `017/010/011` `13/13 OK`、`$env:TEMP` 双消费者交错无 `js_heap_collect` 实测 `rec_a=1, slot_reused=true, a_live_after_reuse=false, same_ref_after_reuse=false, trap:LangError`。
+- 2026-12-14，stage: merge (T-07)：发布[交付报告](../../reports/017-dsh-package-lifetime.md)，更新路线回标与归档，经 `wt-guard` + `rebase main` + `wt-guard` + `--ff-only` 合入主分支并完成落地复验。
 
 ## 10. 待澄清事项
 
