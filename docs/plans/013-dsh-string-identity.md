@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-013
-status: drafting
+status: in_progress
 feature_name: 字符串别名、类型与数字属性键
 author: [Codex]
 created_at: 2026-12-14
 updated_at: 2026-12-14
-plan_revision: 1
-current_step: 0
+plan_revision: 2
+current_step: 6
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -86,17 +86,21 @@ python -B -m unittest -v tests/test_dsh_013_string_identity.py
 
 工作树 `D:/autostack/.wt/musk-013/auto-musk`，分支 `plan-013-dev`。Flash 指 DeepSeek Flash。按任务号登记，交接须附冻结输入、预期输出和允许改动的文件。未定型分支返回 T-01。
 
-- [ ] T-01 核心负责人，前置 PLAN-012 已复审并落地。确定函数身份、类型约束和 number 的可表达形式，冻结未支持项的判定。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 Flash，前置 T-01。仅改测试和探针，补齐数字键与代理项夹具，记录属性后缀预期，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。接通真实别名、跨模块类型与数字格式，修正 string.spec.at、TS 探针和映射。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
-- [ ] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按 T-03 数值 API 补 format_property 数字键分支，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
-- [ ] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
+- [x] T-01 核心负责人，前置 PLAN-012 已复审并落地。确定函数身份、类型约束和 number 的可表达形式，冻结未支持项的判定。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 Flash，前置 T-01。仅改测试和探针，补齐数字键与代理项夹具，记录属性后缀预期，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。接通真实别名、跨模块类型与数字格式，修正 string.spec.at、TS 探针和映射。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
+- [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按 T-03 数值 API 补 format_property 数字键分支，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
+- [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
 - [ ] T-06 独立复审，前置 T-05。用返回值完全相同的不同函数验证身份测试的区分能力。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
 - [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-013 r1，outcome: pass，next: 确认 012 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
+- 2026-12-14，stage: work (T-01～T-05)，PLAN-013 r2：
+  - **别名身份边界**：Auto 静态函数不支持一等函数值比较（`source.module-symbol` / PLAN-964）、闭包无 `==`（`Verify/verify.type-mismatch`）、模块禁止自导入（`source.module-path`）。因此 `index.at` 改为真实符号别名重导出 `pub use string.camel_case as camelize` / `pub use string.param_case as hyphenate`（`generated.rs` 中独立消费者均直调单一 `fn_..._string_camel_case` / `fn_..._string_param_case`，经 `verify.py` 扩展支持 `as` 别名并拒绝 `pub use string.camelize` 包装替身）；TS 探针移除 `TRACE|alias_identity` 伪替换，改由 `alias_behavior` 承载值对照并单独以 `assert.strictEqual(camelize, camelCase)`/`assert.strictEqual(hyphenate, paramCase)`（输出 `TS_ALIAS_IDENTITY|...`）拦截同输出包装函数。`string.at` 同名转发函数保留并注明语言边界供直接 `use string.*` 调用。
+  - **数值属性键**：`PropertyKey` 扩充 `num_f64`、`num_kind`（`NUM_KIND_INT`/`F64`/`NAN`/`POS_INF`/`NEG_INF`/`NEG_ZERO`）及 `prop_num_f64`/`prop_neg_zero`/`prop_nan`/`prop_pos_inf`/`prop_neg_inf`/`js_number_to_string`，严格按 ES262 §6.1.6.1.20 格式化 `-0`、`NaN`、`±Infinity`、`e+21`/`e-7` 指数边界并保持 string 与 number 区分（`["1.5"]` vs `[1.5]`、`.NaN` vs `[NaN]`）。
+  - **UTF-16 与类型约束**：补齐 `camel_case_utf16`、`param_case_utf16`、`snake_case_utf16` 与 `ffi` 首字符扩张、`0xD800`/`0xDC00` 孤立代理项数组实测；TS 类型与运行分歧（`camelize<'x_y'>=='x_y'` vs `'xY'`、`hyphenate<'AB'>=='-a-b'` vs `'ab'`）及 `formatProperty(null/undefined/{})` 编译期拒绝由 `cosmokit-string-types.ts` 验真；Auto 实参类型误传由编译期报错验证。
 
 ## 10. 待澄清事项
 

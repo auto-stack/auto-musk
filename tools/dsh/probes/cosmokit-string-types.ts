@@ -32,6 +32,10 @@ const sCamelize: string = camelize('a-b')
 const sHyphenate: string = hyphenate('aB')
 const sProp1: string = formatProperty('foo')
 const sProp2: string = formatProperty(0)
+const sPropNumF64: string = formatProperty(1.5)
+const sPropNegZero: string = formatProperty(-0)
+const sPropNaN: string = formatProperty(NaN)
+const sPropInf: string = formatProperty(Infinity)
 const sProp3: string = formatProperty(Symbol('x'))
 const sTrim: string = trimSlash('a/')
 const sSan: string = sanitize('a/')
@@ -44,6 +48,12 @@ assertType<Equal<hyphenate<'AB'>, 'ab'>>()
 
 // @ts-expect-error formatProperty only accepts string | number | symbol (keyof any)
 const badProp: string = formatProperty({})
+
+// @ts-expect-error formatProperty rejects null
+const badPropNull: string = formatProperty(null)
+
+// @ts-expect-error formatProperty rejects undefined
+const badPropUndef: string = formatProperty(undefined)
 
 // @ts-expect-error capitalize expects a string
 const badCap: string = capitalize(123)
@@ -58,9 +68,15 @@ export {
   sHyphenate,
   sProp1,
   sProp2,
+  sPropNumF64,
+  sPropNegZero,
+  sPropNaN,
+  sPropInf,
   sProp3,
   sTrim,
   sSan,
   badProp,
+  badPropNull,
+  badPropUndef,
   badCap,
 }

@@ -62,10 +62,11 @@ class Plan010CosmokitIndexVerificationTest(unittest.TestCase):
     def test_v01_negative_barrel_tampering_rejected(self) -> None:
         idx_rel = pathlib.Path("vendor") / "cosmokit" / "src" / "index.at"
         cases = [
-            ("missing-reexport", "pub use string.hyphenate\n", ""),
-            ("comment-only", "pub use string.hyphenate\n", "// pub use string.hyphenate\n"),
-            ("wrong-module-binding", "pub use string.hyphenate\n", "pub use misc.hyphenate\n"),
-            ("shadowing-local-pub-fn", "pub use string.hyphenate\n", "pub fn hyphenate(s Str) Str { return s }\n"),
+            ("missing-reexport", "pub use string.param_case as hyphenate\n", ""),
+            ("comment-only", "pub use string.param_case as hyphenate\n", "// pub use string.param_case as hyphenate\n"),
+            ("wrong-module-binding", "pub use string.param_case as hyphenate\n", "pub use misc.param_case as hyphenate\n"),
+            ("wrapper-instead-of-alias", "pub use string.param_case as hyphenate\n", "pub use string.hyphenate\n"),
+            ("shadowing-local-pub-fn", "pub use string.param_case as hyphenate\n", "pub fn hyphenate(s Str) Str { return s }\n"),
         ]
         for label, needle, replacement in cases:
             with self.subTest(mutation=label):

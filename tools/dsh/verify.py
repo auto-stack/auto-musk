@@ -1205,12 +1205,17 @@ def verify_barrel_reexports(
     if re.search(r"^\s*pub\s+(fn|type|const|spec|enum)\b", clean_auto, re.MULTILINE):
         raise VerifyError(f"barrel module `{spec.target_rel}` must not define local pub symbols")
 
-    reexport_bindings: dict[str, tuple[str, int]] = {}
-    for m in re.finditer(r"^\s*pub\s+use\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)\s*$", clean_auto, re.MULTILINE):
-        mod_name, sym_name = m.group(1), m.group(2)
-        if sym_name in reexport_bindings:
-            raise VerifyError(f"duplicate barrel binding `{sym_name}` in `{spec.target_rel}`")
-        reexport_bindings[sym_name] = (mod_name, m.start())
+    reexport_bindings: dict[str, tuple[str, str, int]] = {}
+    for m in re.finditer(
+        r"^\s*pub\s+use\s+([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*$",
+        clean_auto,
+        re.MULTILINE,
+    ):
+        mod_name, src_sym, alias_name = m.group(1), m.group(2), m.group(3)
+        export_name = alias_name or src_sym
+        if export_name in reexport_bindings:
+            raise VerifyError(f"duplicate barrel binding `{export_name}` in `{spec.target_rel}`")
+        reexport_bindings[export_name] = (mod_name, src_sym, m.start())
 
     expected_imps = leaf_cfg.get("expected_static_imports", [])
     clean_ts = "\n".join(re.sub(r"//.*", "", ln) for ln in ts_source.splitlines())
@@ -1281,7 +1286,7 @@ def verify_barrel_reexports(
         if not re.search(rf"\bexport\b[\s\S]{{0,80}}\b{re.escape(up_leaf)}\b", child_ts):
             raise VerifyError(f"upstream export `{up_full}` not found in `vendor/cosmokit/src/{src_mod}.ts`")
         bound = reexport_bindings.get(tgt_leaf)
-        if not bound or bound[0] != src_mod or src_target != tgt_leaf:
+        if not bound or bound[0] != src_mod or bound[1] != src_target:
             raise VerifyError(
                 f"barrel re-export `{tgt_leaf}` expected `{src_mod}.{src_target}` in `{spec.target_rel}`, got {bound}"
             )
@@ -1300,14 +1305,15 @@ def verify_barrel_reexports(
     for entry in sym_map.get("type_exports", []):
         src_mod = entry["source_module"]
         tgt_leaf = entry["target"]
+        src_target = entry.get("source_target", tgt_leaf)
         src_plan = str(entry["source_plan"])
         src_blob = entry["source_blob"]
         _, child_at, _ = verify_child_provenance(src_mod, src_plan, src_blob)
         bound = reexport_bindings.get(tgt_leaf)
-        if not bound or bound[0] != src_mod:
-            raise VerifyError(f"barrel type/helper re-export `{src_mod}.{tgt_leaf}` missing in `{spec.target_rel}`")
-        if not re.search(rf"\bpub\s+(?:fn|type|const|spec|enum)\s+{re.escape(tgt_leaf)}\b", child_at):
-            raise VerifyError(f"barrel type/helper target `{src_mod}.{tgt_leaf}` missing in `vendor/cosmokit/src/{src_mod}.at`")
+        if not bound or bound[0] != src_mod or bound[1] != src_target:
+            raise VerifyError(f"barrel type/helper re-export `{src_mod}.{src_target}` (as `{tgt_leaf}`) missing in `{spec.target_rel}`")
+        if not re.search(rf"\bpub\s+(?:fn|type|const|spec|enum)\s+{re.escape(src_target)}\b", child_at):
+            raise VerifyError(f"barrel type/helper target `{src_mod}.{src_target}` missing in `vendor/cosmokit/src/{src_mod}.at`")
 
     return checked
 

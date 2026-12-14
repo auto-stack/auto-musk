@@ -48,6 +48,7 @@ function runCase1() {
     'a-b_c',
     'foo-1barBaz',
     'a_1_2B',
+    '---___foo---___bar___---',
   ]
   const paramOut = tokenizeInputs.map(s => paramCase(s))
   const snakeOut = tokenizeInputs.map(s => snakeCase(s))
@@ -73,14 +74,31 @@ function runCase1() {
 
 function runCase2() {
   const c = 'case_2_v02_utf16_capitalize_aliases_and_divergence'
-  const capInputs = ['ßeta', '😀a', '\u{10428}a', '\u0301a', '', 'fooBar']
+  const capInputs = ['ßeta', '😀a', '\u{10428}a', '\u0301a', '', 'fooBar', '\uFB03a']
   const uncapInputs = ['İa', '😀A', '', 'FooBar']
+  const loneUnitInputs: number[][] = [
+    [0xd800, 97],
+    [0xdc00, 97],
+    [0xd800],
+    [0xdc00],
+    [0xd800, 45, 97, 95, 66],
+    [0xdc00, 95, 120, 45, 89],
+  ]
 
   assert.equal(capitalize('ßeta'), 'SSeta')
-  assert.equal(camelize, camelCase)
-  assert.equal(hyphenate, paramCase)
+  assert.strictEqual(camelize, camelCase)
+  assert.strictEqual(hyphenate, paramCase)
   assert.equal(camelize('x_y'), 'xY')
   assert.equal(hyphenate('AB'), 'ab')
+  console.log(
+    `TS_ALIAS_IDENTITY|camelize===camelCase:${camelize === camelCase},hyphenate===paramCase:${hyphenate === paramCase}`,
+  )
+
+  const aliasBehavior =
+    camelize('x_y') === camelCase('x_y') &&
+    hyphenate('AB') === paramCase('AB') &&
+    camelize('__HTTPServer2FA-') === camelCase('__HTTPServer2FA-') &&
+    hyphenate('__HTTPServer2FA-') === paramCase('__HTTPServer2FA-')
 
   console.log(
     'TRACE|' +
@@ -92,7 +110,12 @@ function runCase2() {
         cap_units: capInputs.map(s => toCodeUnits(capitalize(s))),
         uncap_str: uncapInputs.map(s => uncapitalize(s)),
         uncap_units: uncapInputs.map(s => toCodeUnits(uncapitalize(s))),
-        alias_identity: camelize === camelCase && hyphenate === paramCase,
+        lone_cap_units: loneUnitInputs.map(u => toCodeUnits(capitalize(String.fromCharCode(...u)))),
+        lone_uncap_units: loneUnitInputs.map(u => toCodeUnits(uncapitalize(String.fromCharCode(...u)))),
+        lone_camel_units: loneUnitInputs.map(u => toCodeUnits(camelCase(String.fromCharCode(...u)))),
+        lone_param_units: loneUnitInputs.map(u => toCodeUnits(paramCase(String.fromCharCode(...u)))),
+        lone_snake_units: loneUnitInputs.map(u => toCodeUnits(snakeCase(String.fromCharCode(...u)))),
+        alias_behavior: aliasBehavior,
         camelize_x_y: camelize('x_y'),
         camelCase_x_y: camelCase('x_y'),
         hyphenate_AB: hyphenate('AB'),
@@ -106,7 +129,27 @@ function runCase2() {
 
 function runCase3() {
   const c = 'case_3_v03_format_property_and_paths'
-  const strKeys = ['foo', '$x', '_1', '', 'a.b', '123abc', 'a"b\nc\td\\e\u0007']
+  const strKeys = ['foo', '$x', '_1', '', 'a.b', '123abc', 'a"b\nc\td\\e\u0007', '1.5', '0', '-0', 'NaN', 'Infinity', "a'b"]
+  const numKeys = [
+    0,
+    -0,
+    1.5,
+    -42,
+    -123.456,
+    1e20,
+    1e21,
+    1.23e21,
+    1e-6,
+    1e-7,
+    9.999999e-7,
+    1e-21,
+    1 / 3,
+    NaN,
+    Infinity,
+    -Infinity,
+    9007199254740991,
+    -9007199254740991,
+  ]
   const symX = Symbol('x')
   const symEmpty = Symbol()
 
@@ -123,8 +166,10 @@ function runCase3() {
         fp_strs: strKeys.map(k => formatProperty(k)),
         fp_zero: formatProperty(0),
         fp_neg: formatProperty(-42),
+        fp_nums: numKeys.map(n => formatProperty(n)),
         fp_sym_x: formatProperty(symX),
         fp_sym_empty: formatProperty(symEmpty),
+        fp_syms_extra: [formatProperty(Symbol('')), formatProperty(Symbol('a"b'))],
         trim_slash: ['a///', '/', '', 'a', '/a/b/'].map(s => trimSlash(s)),
         sanitize: ['/', '', 'a//', 'a///', '/a/b/', 'foo'].map(s => sanitize(s)),
       }),
