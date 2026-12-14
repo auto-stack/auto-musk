@@ -9,15 +9,62 @@ pub const hour i64 = 3600000i64
 pub const day i64 = 86400000i64
 pub const week i64 = 604800000i64
 
-// Initialized at module load from OS local timezone (`UTC - local` in minutes,
-// matching ECMAScript `new Date().getTimezoneOffset()`).
-var _timezone_offset int = 0 - (sys_info_i32(2) / 60)
+// Initialized at module load from process `TZ` (when recognized) or OS local timezone
+// (`UTC - local` in minutes, matching ECMAScript `new Date().getTimezoneOffset()`).
+var _timezone_offset int = wall_tz_offset_min()
 
 // Optional deterministic clock hook for differential harnesses (disabled by default;
-// default wall clock reads real `clock_unix_ms()` / `clock_hi()` and `sys_info_i32(2)`).
+// default wall clock reads real `clock_unix_ms()` / `clock_hi()`, process env, and `sys_info_i32(2)`).
 var _use_test_clock bool = false
 var _test_now_ms i64 = 0i64
 var _test_local_tz_min int = -480
+
+fn read_env_var(name Str) Str {
+    var n = name.len()
+    if n <= 0 {
+        return ""
+    }
+    var nreg = mem_alloc(n * 2 + 2)
+    var i = 0
+    while i < n {
+        var cp = name.char_at(i).to_codepoint()
+        mem_write_u8(nreg, i * 2, cp % 256)
+        mem_write_u8(nreg, i * 2 + 1, cp / 256)
+        i = i + 1
+    }
+    var oreg = mem_alloc(512)
+    var got = env_get_w16(nreg, 0, n, oreg, 256)
+    var out = ""
+    if got > 0 {
+        var j = 0
+        while j < got {
+            var lo = mem_read_u8(oreg, j * 2)
+            var hi = mem_read_u8(oreg, j * 2 + 1)
+            var u = lo + hi * 256
+            out = out + char.from_codepoint(u).to(Str)
+            j = j + 1
+        }
+    }
+    mem_free(nreg)
+    mem_free(oreg)
+    return out
+}
+
+pub fn wall_tz_name() Str {
+    return read_env_var("TZ")
+}
+
+pub fn wall_locale_env() Str {
+    var lc_all = read_env_var("LC_ALL")
+    if lc_all.len() > 0 {
+        return lc_all
+    }
+    var lc_time = read_env_var("LC_TIME")
+    if lc_time.len() > 0 {
+        return lc_time
+    }
+    return read_env_var("LANG")
+}
 
 pub fn wall_now_ms() i64 {
     var lo int = clock_unix_ms()
@@ -28,34 +75,6 @@ pub fn wall_now_ms() i64 {
         lo64 = lo64 + 4294967296i64
     }
     return hi64 * 4294967296i64 + lo64
-}
-
-pub fn wall_tz_offset_min() int {
-    return 0 - (sys_info_i32(2) / 60)
-}
-
-pub fn set_test_clock(now_ms_val i64, local_tz_min int) void {
-    _use_test_clock = true
-    _test_now_ms = now_ms_val
-    _test_local_tz_min = local_tz_min
-}
-
-pub fn clear_test_clock() void {
-    _use_test_clock = false
-}
-
-pub fn current_now_ms() i64 {
-    if _use_test_clock {
-        return _test_now_ms
-    }
-    return wall_now_ms()
-}
-
-pub fn current_local_tz_min() int {
-    if _use_test_clock {
-        return _test_local_tz_min
-    }
-    return wall_tz_offset_min()
 }
 
 fn floor_div_i64(a i64, b i64) i64 {
@@ -154,11 +173,87 @@ fn days_from_civil(y int, m int, d int) i64 {
     return era * 146097i64 + doe - 719468i64
 }
 
+fn ny_tz_offset_at(utc_ms i64) int {
+    var z i64 = floor_div_i64(utc_ms, day)
+    var ymd = civil_from_days(z)
+    var year = ymd.get(0)
+    var mar1_z i64 = days_from_civil(year, 3, 1)
+    var wd_mar1 = floor_mod_i64(mar1_z + 4i64, 7i64).to(int)
+    var first_sun_mar = 1 + ((7 - wd_mar1) % 7)
+    var second_sun_mar = first_sun_mar + 7
+    var dst_start_ms i64 = days_from_civil(year, 3, second_sun_mar) * day + 7i64 * hour
+
+    var nov1_z i64 = days_from_civil(year, 11, 1)
+    var wd_nov1 = floor_mod_i64(nov1_z + 4i64, 7i64).to(int)
+    var first_sun_nov = 1 + ((7 - wd_nov1) % 7)
+    var dst_end_ms i64 = days_from_civil(year, 11, first_sun_nov) * day + 6i64 * hour
+
+    if utc_ms >= dst_start_ms && utc_ms < dst_end_ms {
+        return 240
+    }
+    return 300
+}
+
+pub fn wall_tz_offset_min_at(utc_ms i64) int {
+    var tz = read_env_var("TZ")
+    if tz == "UTC" || tz == "Etc/UTC" || tz == "GMT" || tz == "Etc/GMT" || tz == "Z" {
+        return 0
+    }
+    if tz == "Asia/Shanghai" || tz == "Asia/Chongqing" || tz == "Asia/Hong_Kong" || tz == "Asia/Taipei" || tz == "Asia/Singapore" {
+        return -480
+    }
+    if tz == "Asia/Tokyo" {
+        return -540
+    }
+    if tz == "Asia/Kolkata" {
+        return -330
+    }
+    if tz == "America/New_York" {
+        return ny_tz_offset_at(utc_ms)
+    }
+    return 0 - (sys_info_i32(2) / 60)
+}
+
+pub fn wall_tz_offset_min() int {
+    return wall_tz_offset_min_at(wall_now_ms())
+}
+
+pub fn set_test_clock(now_ms_val i64, local_tz_min int) void {
+    _use_test_clock = true
+    _test_now_ms = now_ms_val
+    _test_local_tz_min = local_tz_min
+}
+
+pub fn clear_test_clock() void {
+    _use_test_clock = false
+}
+
+pub fn current_now_ms() i64 {
+    if _use_test_clock {
+        return _test_now_ms
+    }
+    return wall_now_ms()
+}
+
+pub fn current_local_tz_min_at(utc_ms i64) int {
+    if _use_test_clock {
+        return _test_local_tz_min
+    }
+    return wall_tz_offset_min_at(utc_ms)
+}
+
+pub fn current_local_tz_min() int {
+    return current_local_tz_min_at(current_now_ms())
+}
+
 pub type JsDate {
     pub valid bool
     pub ms i64
 
     static fn from_ms(ms_val i64) JsDate {
+        if ms_val > 8640000000000000i64 || ms_val < -8640000000000000i64 {
+            return JsDate.invalid()
+        }
         return JsDate { valid: true, ms: ms_val }
     }
 
@@ -179,7 +274,7 @@ pub type JsDate {
     }
 
     fn local_fields() List<int> {
-        var tz_min int = current_local_tz_min()
+        var tz_min int = current_local_tz_min_at(.ms)
         var local_ms i64 = .ms - tz_min.to(i64) * minute
         var z i64 = floor_div_i64(local_ms, day)
         var rem i64 = floor_mod_i64(local_ms, day)
@@ -202,6 +297,38 @@ pub type JsDate {
     }
 }
 
+pub type DateNumber {
+    pub valid bool
+    pub value int
+
+    static fn of(v int) DateNumber {
+        return DateNumber { valid: true, value: v }
+    }
+
+    static fn nan() DateNumber {
+        return DateNumber { valid: false, value: 0 }
+    }
+
+    fn is_nan() bool {
+        return !.valid
+    }
+
+    fn is_valid() bool {
+        return .valid
+    }
+
+    fn as_int() int {
+        return .value
+    }
+
+    fn to_js_str() Str {
+        if !.valid {
+            return "NaN"
+        }
+        return int_to_text(.value)
+    }
+}
+
 /// Set the module timezone offset (in minutes, `UTC - local`, matching `getTimezoneOffset()`).
 pub fn set_timezone_offset(offset int) void {
     _timezone_offset = offset
@@ -212,22 +339,26 @@ pub fn get_timezone_offset() int {
     return _timezone_offset
 }
 
-/// Convert a timestamp or JsDate to day number using explicit or module timezone offset.
-pub fn get_date_number(date JsDate, has_offset bool, offset int) int {
+/// Convert a timestamp or JsDate to DateNumber using explicit or module timezone offset;
+/// Invalid Date preserves `NaN` rather than collapsing to 0.
+pub fn get_date_number(date JsDate, has_offset bool, offset int) DateNumber {
+    if !date.valid {
+        return DateNumber.nan()
+    }
     var eff_offset int = _timezone_offset
     if has_offset {
         eff_offset = offset
     }
     var adj_ms i64 = date.ms - eff_offset.to(i64) * minute
     var days i64 = floor_div_i64(adj_ms, day)
-    return days.to(int)
+    return DateNumber.of(days.to(int))
 }
 
-pub fn get_date_number_ms(ms_val i64, has_offset bool, offset int) int {
+pub fn get_date_number_ms(ms_val i64, has_offset bool, offset int) DateNumber {
     return get_date_number(JsDate.from_ms(ms_val), has_offset, offset)
 }
 
-pub fn get_date_number_now(has_offset bool, offset int) int {
+pub fn get_date_number_now(has_offset bool, offset int) DateNumber {
     return get_date_number(JsDate.now(), has_offset, offset)
 }
 
@@ -239,6 +370,13 @@ pub fn from_date_number(value int, has_offset bool, offset int) JsDate {
     }
     var utc_ms i64 = value.to(i64) * day + eff_offset.to(i64) * minute
     return JsDate.from_ms(utc_ms)
+}
+
+pub fn from_date_number_val(dn DateNumber, has_offset bool, offset int) JsDate {
+    if !dn.valid {
+        return JsDate.invalid()
+    }
+    return from_date_number(dn.value, has_offset, offset)
 }
 
 fn is_digit_cp(cp int) bool {
@@ -441,8 +579,10 @@ fn make_local_js_date(y int, m int, d int, hh int, mm int, ss int, milli int) Js
     }
     var days i64 = days_from_civil(y, m, d)
     var local_ms i64 = days * day + hh.to(i64) * hour + mm.to(i64) * minute + ss.to(i64) * second + milli.to(i64)
-    var tz_min int = current_local_tz_min()
-    return JsDate.from_ms(local_ms + tz_min.to(i64) * minute)
+    var tz0 int = current_local_tz_min_at(local_ms)
+    var utc_guess i64 = local_ms + tz0.to(i64) * minute
+    var tz1 int = current_local_tz_min_at(utc_guess)
+    return JsDate.from_ms(local_ms + tz1.to(i64) * minute)
 }
 
 fn make_utc_js_date(y int, m int, d int, hh int, mm int, ss int, milli int) JsDate {
@@ -541,6 +681,21 @@ fn try_parse_md_hms(s Str) List<int> {
 
 fn try_parse_iso_datetime(s Str) JsDate {
     var n = s.len()
+    if n == 4 {
+        var y4 = parse_uint_span(s, 0, 4)
+        if y4 < 0 {
+            return JsDate.invalid()
+        }
+        return make_utc_js_date(y4, 1, 1, 0, 0, 0, 0)
+    }
+    if n == 7 && s.char_at(4).to_codepoint() == 45 {
+        var y7 = parse_uint_span(s, 0, 4)
+        var m7 = parse_uint_span(s, 5, 7)
+        if y7 < 0 || m7 < 1 || m7 > 12 {
+            return JsDate.invalid()
+        }
+        return make_utc_js_date(y7, m7, 1, 0, 0, 0, 0)
+    }
     if n < 10 {
         return JsDate.invalid()
     }
@@ -631,7 +786,11 @@ fn try_parse_iso_datetime(s Str) JsDate {
 pub fn parse_date(date Str) JsDate {
     var parsed f64 = parse_time(date)
     if parsed != 0.0d {
-        return JsDate.from_ms(current_now_ms() + parsed.to(i64))
+        var total_ms f64 = current_now_ms().to(f64) + parsed
+        if total_ms > 8640000000000000.0d || total_ms < -8640000000000000.0d {
+            return JsDate.invalid()
+        }
+        return JsDate.from_ms(total_ms.to(i64))
     }
     var hms = try_parse_hms_only(date, 0)
     if hms.len() == 3 {
@@ -711,7 +870,111 @@ fn int_to_text(n int) Str {
     return i64_to_text(n.to(i64))
 }
 
-/// Format millisecond duration into compact signed unit (`d`, `h`, `m`, `s`, or `ms`).
+fn repeat_zero(count int) Str {
+    var out = ""
+    var i = 0
+    while i < count {
+        out = out + "0"
+        i = i + 1
+    }
+    return out
+}
+
+fn digits_slice(digits List<int>, start int, end int) Str {
+    var out = ""
+    var i = start
+    while i < end {
+        out = out + digit_char(digits.get(i))
+        i = i + 1
+    }
+    return out
+}
+
+/// Self-contained ES262 `Number::toString` formatter for `f64` (keeps `time.at` zero-import).
+pub fn js_number_to_string(x f64) Str {
+    var raw = x.to(Str)
+    if raw == "NaN" {
+        return "NaN"
+    }
+    if raw == "inf" || raw == "Infinity" {
+        return "Infinity"
+    }
+    if raw == "-inf" || raw == "-Infinity" {
+        return "-Infinity"
+    }
+    var nraw = raw.len()
+    var pos = 0
+    var neg = false
+    if nraw > 0 && raw.char_at(0).to_codepoint() == 45 {
+        neg = true
+        pos = 1
+    }
+    var digits = List<int>.new()
+    var seen_dot = false
+    var int_len = 0
+    while pos < nraw {
+        var cp = raw.char_at(pos).to_codepoint()
+        if cp == 46 {
+            seen_dot = true
+        } else if cp >= 48 && cp <= 57 {
+            digits.push(cp - 48)
+            if !seen_dot {
+                int_len = int_len + 1
+            }
+        }
+        pos = pos + 1
+    }
+    var dlen = digits.len()
+    var first_nz = -1
+    var i = 0
+    while i < dlen {
+        if digits.get(i) != 0 {
+            first_nz = i
+            break
+        }
+        i = i + 1
+    }
+    if first_nz == -1 {
+        return "0"
+    }
+    var last_nz = first_nz
+    var j = dlen - 1
+    while j >= first_nz {
+        if digits.get(j) != 0 {
+            last_nz = j
+            break
+        }
+        j = j - 1
+    }
+    var k = last_nz - first_nz + 1
+    var n = int_len - first_nz
+    var sign = ""
+    if neg {
+        sign = "-"
+    }
+    if k <= n && n <= 21 {
+        return sign + digits_slice(digits, first_nz, last_nz + 1) + repeat_zero(n - k)
+    }
+    if n > 0 && n <= 21 {
+        return sign + digits_slice(digits, first_nz, first_nz + n) + "." + digits_slice(digits, first_nz + n, last_nz + 1)
+    }
+    if n > -6 && n <= 0 {
+        return sign + "0." + repeat_zero(0 - n) + digits_slice(digits, first_nz, last_nz + 1)
+    }
+    var exp = n - 1
+    var mantissa = digit_char(digits.get(first_nz))
+    if k > 1 {
+        mantissa = mantissa + "." + digits_slice(digits, first_nz + 1, last_nz + 1)
+    }
+    var exp_str = "e+" + int_to_text(exp)
+    if exp < 0 {
+        exp_str = "e-" + int_to_text(0 - exp)
+    }
+    return sign + mantissa + exp_str
+}
+
+/// Format millisecond duration into compact signed unit (`d`, `h`, `m`, `s`, or `ms`),
+/// preserving JS `Number::toString` fractional/negative precision below 1000ms.
 pub fn format(ms f64) Str {
     var abs_ms f64 = ms
     if abs_ms < 0.0d {
@@ -726,16 +989,41 @@ pub fn format(ms f64) Str {
     } else if abs_ms >= 1000.0d {
         return i64_to_text(js_round_f64(ms / 1000.0d)) + "s"
     }
-    return i64_to_text(ms.to(i64)) + "ms"
+    return js_number_to_string(ms) + "ms"
+}
+
+pub fn format_nan() Str {
+    return "NaNms"
+}
+
+pub fn format_pos_inf() Str {
+    return "Infinityd"
+}
+
+pub fn format_neg_inf() Str {
+    return "-Infinityd"
+}
+
+/// Left-pad preformatted numeric/NaN text with `'0'` to at least `length` characters.
+pub fn to_digits_str(s Str, length int) Str {
+    var out = s
+    while out.len() < length {
+        out = "0" + out
+    }
+    return out
 }
 
 /// Format an integer left-padded with `'0'` to at least `length` characters.
 pub fn to_digits(source int, length int) Str {
-    var s = int_to_text(source)
-    while s.len() < length {
-        s = "0" + s
-    }
-    return s
+    return to_digits_str(int_to_text(source), length)
+}
+
+pub fn to_digits_f64(source f64, length int) Str {
+    return to_digits_str(js_number_to_string(source), length)
+}
+
+pub fn to_digits_nan(length int) Str {
+    return to_digits_str("NaN", length)
 }
 
 pub fn to_digits2(source int) Str {
@@ -758,10 +1046,19 @@ fn replace_first(source Str, needle Str, replacement Str) Str {
     return source
 }
 
-/// Replace single occurrences of `yyyy`, `yy`, `MM`, `dd`, `hh`, `mm`, `ss`, `SSS` in order.
+/// Replace single occurrences of `yyyy`, `yy`, `MM`, `dd`, `hh`, `mm`, `ss`, `SSS` in order,
+/// matching JS `NaN` component strings when `time` is invalid.
 pub fn template(tpl Str, time JsDate) Str {
     if !time.valid {
-        return tpl
+        var out_inv = replace_first(tpl, "yyyy", "NaN")
+        out_inv = replace_first(out_inv, "yy", "N")
+        out_inv = replace_first(out_inv, "MM", to_digits_str("NaN", 2))
+        out_inv = replace_first(out_inv, "dd", to_digits_str("NaN", 2))
+        out_inv = replace_first(out_inv, "hh", to_digits_str("NaN", 2))
+        out_inv = replace_first(out_inv, "mm", to_digits_str("NaN", 2))
+        out_inv = replace_first(out_inv, "ss", to_digits_str("NaN", 2))
+        out_inv = replace_first(out_inv, "SSS", to_digits_str("NaN", 3))
+        return out_inv
     }
     var fields = time.local_fields()
     var year_str = int_to_text(fields.get(0))
@@ -793,20 +1090,24 @@ pub type Time {
         return get_timezone_offset()
     }
 
-    static fn get_date_number(date JsDate, has_offset bool, offset int) int {
+    static fn get_date_number(date JsDate, has_offset bool, offset int) DateNumber {
         return get_date_number(date, has_offset, offset)
     }
 
-    static fn get_date_number_ms(ms_val i64, has_offset bool, offset int) int {
+    static fn get_date_number_ms(ms_val i64, has_offset bool, offset int) DateNumber {
         return get_date_number_ms(ms_val, has_offset, offset)
     }
 
-    static fn get_date_number_now(has_offset bool, offset int) int {
+    static fn get_date_number_now(has_offset bool, offset int) DateNumber {
         return get_date_number_now(has_offset, offset)
     }
 
     static fn from_date_number(value int, has_offset bool, offset int) JsDate {
         return from_date_number(value, has_offset, offset)
+    }
+
+    static fn from_date_number_val(dn DateNumber, has_offset bool, offset int) JsDate {
+        return from_date_number_val(dn, has_offset, offset)
     }
 
     static fn parse_time(source Str) f64 {
@@ -821,8 +1122,32 @@ pub type Time {
         return format(ms)
     }
 
+    static fn format_nan() Str {
+        return format_nan()
+    }
+
+    static fn format_pos_inf() Str {
+        return format_pos_inf()
+    }
+
+    static fn format_neg_inf() Str {
+        return format_neg_inf()
+    }
+
     static fn to_digits(source int, length int) Str {
         return to_digits(source, length)
+    }
+
+    static fn to_digits_f64(source f64, length int) Str {
+        return to_digits_f64(source, length)
+    }
+
+    static fn to_digits_str(s Str, length int) Str {
+        return to_digits_str(s, length)
+    }
+
+    static fn to_digits_nan(length int) Str {
+        return to_digits_nan(length)
     }
 
     static fn to_digits2(source int) Str {

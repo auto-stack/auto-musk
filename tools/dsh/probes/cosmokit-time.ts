@@ -34,6 +34,10 @@ function dateResultLabel(d: Date): string {
   return Number.isNaN(t) ? 'NaN' : String(Math.trunc(t))
 }
 
+function dateNumberLabel(v: number): string {
+  return Number.isNaN(v) ? 'NaN' : String(v)
+}
+
 function runCase1() {
   const c = 'case_1_v01_constants_tz_and_date_number'
   const origTz = INIT_TZ_OFFSET
@@ -94,6 +98,10 @@ function runCase1() {
   // Restore original timezoneOffset.
   Time.setTimezoneOffset(origTz)
 
+  const invalidGdn = dateNumberLabel(Time.getDateNumber(new Date(NaN), 0))
+  const epochGdn = dateNumberLabel(Time.getDateNumber(new Date(0), 0))
+  const invalidFromDn = dateResultLabel(Time.fromDateNumber(NaN, 0))
+
   console.log(
     'TRACE|' +
       JSON.stringify({
@@ -109,6 +117,9 @@ function runCase1() {
         switched_tz: switchedTz,
         switched_gdn: switchedGdn,
         switched_from: switchedFrom,
+        invalid_gdn: invalidGdn,
+        epoch_gdn: epochGdn,
+        invalid_from_dn: invalidFromDn,
         restored_tz_matches: Time.getTimezoneOffset() === origTz,
       }),
   )
@@ -133,9 +144,12 @@ function runCase2() {
     '0s',
     '1ws',
     '2hours1day',
+    '0.0005s',
+    '0.000125s',
   ]
-  const ptVals = ptInputs.map(s => Math.trunc(Time.parseTime(s)))
+  const ptVals = ptInputs.map(s => Time.parseTime(s))
   assert.equal(Time.parseTime('1h30m0.5s'), 5400500)
+  assert.equal(Time.parseTime('0.0005s'), 0.5)
 
   const fixedMs = Date.UTC(2024, 1, 29, 16, 5, 9, 7) // 1709222709007 (leap day UTC)
   const pdInputs = [
@@ -153,9 +167,18 @@ function runCase2() {
     '2024-02-30',
     '2024-13-01',
     'not-a-date',
+    '2024',
+    '2024-02',
+    '2024-02-29T12:34:56.789+08:00',
+    '2024-02-29T12:34:56-05:30',
+    '2023-02-29',
+    '0.0005s',
   ]
   const pdVals = withFixedClock(fixedMs, () => pdInputs.map(s => dateResultLabel(Time.parseDate(s))))
 
+  console.log(
+    `TS_ENV|locale=${RESOLVED_LOCALE}|tz=${RESOLVED_TZ}|tz_offset=${INIT_TZ_OFFSET}|clock_ms=${REAL_CLOCK_NOW_MS}`,
+  )
   console.log(
     'TRACE|' +
       JSON.stringify({
@@ -164,7 +187,6 @@ function runCase2() {
         op: 'parse_time_and_parse_date',
         parse_time: ptVals,
         parse_date: pdVals,
-        locale_tag_present: RESOLVED_LOCALE.length > 0 && RESOLVED_TZ.length > 0,
       }),
   )
   console.log(`CASE_PASS|${c}`)
@@ -173,7 +195,13 @@ function runCase2() {
 function runCase3() {
   const c = 'case_3_v03_format_rounding_digits_and_template'
   const fmtInputs = [
-    // 1000 threshold +/- 1 & both signs + rounding half toward +Inf
+    // sub-second fractional & negative values + -0 + 1000 threshold +/- 1 & rounding half toward +Inf
+    1.5,
+    -0.125,
+    -0,
+    0.5,
+    999.9,
+    -999.9,
     999,
     1000,
     1001,
@@ -185,6 +213,7 @@ function runCase3() {
     -500,
     0,
     // 59500 (minute - second / 2)
+    59499.9,
     59499,
     59500,
     59501,
@@ -192,6 +221,7 @@ function runCase3() {
     -59500,
     -59501,
     // 3570000 (hour - minute / 2)
+    3569999.9,
     3569999,
     3570000,
     3570001,
@@ -199,6 +229,7 @@ function runCase3() {
     -3570000,
     -3570001,
     // 84600000 (day - hour / 2)
+    84599999.9,
     84599999,
     84600000,
     84600001,
@@ -207,6 +238,8 @@ function runCase3() {
     -84600001,
   ]
   const fmtOut = fmtInputs.map(ms => Time.format(ms))
+  assert.equal(Time.format(1.5), '1.5ms')
+  assert.equal(Time.format(-0.125), '-0.125ms')
   assert.equal(Time.format(-1500), '-1s')
   assert.equal(Time.format(1500), '2s')
   assert.equal(Time.format(59500), '1m')
@@ -219,18 +252,26 @@ function runCase3() {
     Time.toDigits(12, 2),
     Time.toDigits(1234, 2),
     Time.toDigits(0, 4),
+    Time.toDigits(1.5, 4),
+    Time.toDigits(-5, 3),
+    Time.toDigits(NaN, 2),
+    Time.toDigits(NaN, 3),
+    Time.toDigits(NaN, 5),
   ]
 
   // Use local calendar dates explicitly so both leap day and year boundaries are exact in local TZ.
   const leapLocal = new Date(2024, 1, 29, 23, 59, 59, 7)
   const yearEndLocal = new Date(2023, 11, 31, 23, 59, 59, 7)
   const yearStartLocal = new Date(2024, 0, 1, 0, 0, 0, 7)
+  const invalidDate = new Date(NaN)
   const tplStr = 'yyyy-yy-MM-dd hh:mm:ss.SSS yyyy hh'
   const tplOut = [
     Time.template(tplStr, leapLocal),
     Time.template(tplStr, yearEndLocal),
     Time.template(tplStr, yearStartLocal),
     Time.template('yyyy/MM/dd', leapLocal),
+    Time.template('yyyy-MM', invalidDate),
+    Time.template(tplStr, invalidDate),
   ]
 
   console.log(
@@ -269,7 +310,8 @@ function runCase4() {
   // Deterministic logger-console shared.ts render lines at fixed timestamp
   const fixedLogDate = new Date(2024, 1, 29, 8, 9, 5, 7)
   const logTime = Time.template('yyyy-MM-dd hh:mm:ss.SSS', fixedLogDate)
-  const logDiffs = [Time.format(0), Time.format(999), Time.format(59500), Time.format(-1500)].map(
+  const invalidLogTime = Time.template('yyyy-MM', new Date(NaN))
+  const logDiffs = [Time.format(0), Time.format(999), Time.format(59500), Time.format(-1500), Time.format(1.5), Time.format(-0.125)].map(
     d => ' +' + d,
   )
 
@@ -281,6 +323,7 @@ function runCase4() {
         op: 'logger_console_real_and_fixed',
         real_smoke_ok: realFormatOk,
         fixed_log_time: logTime,
+        invalid_log_time: invalidLogTime,
         fixed_log_diffs: logDiffs,
       }),
   )

@@ -150,10 +150,10 @@ fn main() int {
                 "truncate-date-number-toward-zero",
                 """    var adj_ms i64 = date.ms - eff_offset.to(i64) * minute
     var days i64 = floor_div_i64(adj_ms, day)
-    return days.to(int)""",
+    return DateNumber.of(days.to(int))""",
                 """    var adj_ms i64 = date.ms - eff_offset.to(i64) * minute
     var days i64 = adj_ms / day
-    return days.to(int)""",
+    return DateNumber.of(days.to(int))""",
             ),
             (
                 "round-negative-half-away-from-zero",

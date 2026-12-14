@@ -8,19 +8,26 @@ use time.hour
 use time.day
 use time.week
 use time.JsDate
+use time.DateNumber
 use time.set_timezone_offset
 use time.get_timezone_offset
 use time.get_date_number
 use time.get_date_number_ms
 use time.from_date_number
+use time.from_date_number_val
 use time.parse_time
 use time.parse_date
 use time.format
 use time.to_digits
+use time.to_digits_f64
+use time.to_digits_nan
 use time.to_digits2
 use time.template
+use time.js_number_to_string
 use time.wall_now_ms
 use time.wall_tz_offset_min
+use time.wall_tz_name
+use time.wall_locale_env
 use time.set_test_clock
 use time.clear_test_clock
 use time_consumer.render_log_time_with_date
@@ -62,6 +69,17 @@ fn json_i64_arr(xs List<i64>) Str {
     while i < xs.len() {
         if i > 0 { out = out + "," }
         out = out + i64_str(xs.get(i))
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn json_f64_arr(xs List<f64>) Str {
+    var out = "["
+    var i = 0
+    while i < xs.len() {
+        if i > 0 { out = out + "," }
+        out = out + js_number_to_string(xs.get(i))
         i = i + 1
     }
     return out + "]"
@@ -117,7 +135,7 @@ fn run_case_1() void {
 
     consumer_set_tz(-480)
     var cross_tz = get_timezone_offset()
-    var gdn_neg1_zero = get_date_number_ms(-1i64, true, 0)
+    var gdn_neg1_zero = get_date_number_ms(-1i64, true, 0).as_int()
 
     // Exact same UTC timestamps as TS probe:
     // Date.UTC(2024, 2, 1, 0, 0, 0, 0)  = 1709251200000
@@ -128,16 +146,16 @@ fn run_case_1() void {
     var utc_mid_p330 i64 = 1709271000000i64
 
     var bnums = List<int>.new()
-    bnums.push(get_date_number_ms(utc_mid_0 - 1i64, true, 0))
-    bnums.push(get_date_number_ms(utc_mid_0, true, 0))
-    bnums.push(get_date_number(JsDate.from_ms(utc_mid_0), true, 0))
-    bnums.push(get_date_number_ms(utc_mid_m480 - 1i64, true, -480))
-    bnums.push(get_date_number_ms(utc_mid_m480, true, -480))
-    bnums.push(get_date_number_ms(utc_mid_m480 - 1i64, false, 0))
-    bnums.push(get_date_number_ms(utc_mid_m480, false, 0))
-    bnums.push(get_date_number_ms(utc_mid_p330 - 1i64, true, 330))
-    bnums.push(get_date_number_ms(utc_mid_p330, true, 330))
-    bnums.push(get_date_number_ms(-1i64, true, -480))
+    bnums.push(get_date_number_ms(utc_mid_0 - 1i64, true, 0).as_int())
+    bnums.push(get_date_number_ms(utc_mid_0, true, 0).as_int())
+    bnums.push(get_date_number(JsDate.from_ms(utc_mid_0), true, 0).as_int())
+    bnums.push(get_date_number_ms(utc_mid_m480 - 1i64, true, -480).as_int())
+    bnums.push(get_date_number_ms(utc_mid_m480, true, -480).as_int())
+    bnums.push(get_date_number_ms(utc_mid_m480 - 1i64, false, 0).as_int())
+    bnums.push(get_date_number_ms(utc_mid_m480, false, 0).as_int())
+    bnums.push(get_date_number_ms(utc_mid_p330 - 1i64, true, 330).as_int())
+    bnums.push(get_date_number_ms(utc_mid_p330, true, 330).as_int())
+    bnums.push(get_date_number_ms(-1i64, true, -480).as_int())
 
     var fvals = List<i64>.new()
     fvals.push(from_date_number(gdn_neg1_zero, true, 0).value_of())
@@ -148,10 +166,14 @@ fn run_case_1() void {
 
     set_timezone_offset(330)
     var switched_tz = consumer_get_tz()
-    var switched_gdn = get_date_number_ms(utc_mid_p330, false, 0)
+    var switched_gdn = get_date_number_ms(utc_mid_p330, false, 0).as_int()
     var switched_from i64 = consumer_from_date_number_default(19783).value_of()
 
     set_timezone_offset(orig_tz)
+
+    var invalid_gdn = get_date_number(JsDate.invalid(), true, 0).to_js_str()
+    var epoch_gdn = get_date_number(JsDate.from_ms(0i64), true, 0).to_js_str()
+    var invalid_from_dn = date_label(from_date_number_val(DateNumber.nan(), true, 0))
 
     emit_trace("{\"case\":" + json_str(c) +
         ",\"step\":1,\"op\":\"constants_tz_and_date_number\"" +
@@ -164,6 +186,9 @@ fn run_case_1() void {
         ",\"switched_tz\":" + switched_tz.to(Str) +
         ",\"switched_gdn\":" + switched_gdn.to(Str) +
         ",\"switched_from\":" + i64_str(switched_from) +
+        ",\"invalid_gdn\":" + json_str(invalid_gdn) +
+        ",\"epoch_gdn\":" + json_str(epoch_gdn) +
+        ",\"invalid_from_dn\":" + json_str(invalid_from_dn) +
         ",\"restored_tz_matches\":" + bool_str(get_timezone_offset() == orig_tz) + "}")
     print("CASE_PASS|" + c)
 }
@@ -186,12 +211,13 @@ fn run_case_2() void {
     pt_in.push("0s")
     pt_in.push("1ws")
     pt_in.push("2hours1day")
+    pt_in.push("0.0005s")
+    pt_in.push("0.000125s")
 
-    var pt_vals = List<i64>.new()
+    var pt_vals = List<f64>.new()
     var i = 0
     while i < pt_in.len() {
-        var r f64 = parse_time(pt_in.get(i).clone())
-        pt_vals.push(r.to(i64))
+        pt_vals.push(parse_time(pt_in.get(i).clone()))
         i = i + 1
     }
 
@@ -213,6 +239,12 @@ fn run_case_2() void {
     pd_in.push("2024-02-30")
     pd_in.push("2024-13-01")
     pd_in.push("not-a-date")
+    pd_in.push("2024")
+    pd_in.push("2024-02")
+    pd_in.push("2024-02-29T12:34:56.789+08:00")
+    pd_in.push("2024-02-29T12:34:56-05:30")
+    pd_in.push("2023-02-29")
+    pd_in.push("0.0005s")
 
     var pd_vals = List<Str>.new()
     var j = 0
@@ -224,51 +256,59 @@ fn run_case_2() void {
 
     clear_test_clock()
 
+    print("AUTO_ENV|tz_env=" + wall_tz_name() + "|locale_env=" + wall_locale_env() + "|tz_offset=" + get_timezone_offset().to(Str) + "|os_tz=" + wall_tz_offset_min().to(Str) + "|clock_ms=" + wall_now_ms().to(Str))
     emit_trace("{\"case\":" + json_str(c) +
         ",\"step\":1,\"op\":\"parse_time_and_parse_date\"" +
-        ",\"parse_time\":" + json_i64_arr(pt_vals) +
-        ",\"parse_date\":" + json_str_arr(pd_vals) +
-        ",\"locale_tag_present\":true}")
+        ",\"parse_time\":" + json_f64_arr(pt_vals) +
+        ",\"parse_date\":" + json_str_arr(pd_vals) + "}")
     print("CASE_PASS|" + c)
 }
 
 fn run_case_3() void {
     var c = "case_3_v03_format_rounding_digits_and_template"
-    var fmt_in = List<i64>.new()
-    fmt_in.push(999i64)
-    fmt_in.push(1000i64)
-    fmt_in.push(1001i64)
-    fmt_in.push(-999i64)
-    fmt_in.push(-1000i64)
-    fmt_in.push(-1001i64)
-    fmt_in.push(1500i64)
-    fmt_in.push(-1500i64)
-    fmt_in.push(-500i64)
-    fmt_in.push(0i64)
-    fmt_in.push(59499i64)
-    fmt_in.push(59500i64)
-    fmt_in.push(59501i64)
-    fmt_in.push(-59499i64)
-    fmt_in.push(-59500i64)
-    fmt_in.push(-59501i64)
-    fmt_in.push(3569999i64)
-    fmt_in.push(3570000i64)
-    fmt_in.push(3570001i64)
-    fmt_in.push(-3569999i64)
-    fmt_in.push(-3570000i64)
-    fmt_in.push(-3570001i64)
-    fmt_in.push(84599999i64)
-    fmt_in.push(84600000i64)
-    fmt_in.push(84600001i64)
-    fmt_in.push(-84599999i64)
-    fmt_in.push(-84600000i64)
-    fmt_in.push(-84600001i64)
+    var fmt_in = List<f64>.new()
+    fmt_in.push(1.5d)
+    fmt_in.push(-0.125d)
+    fmt_in.push(-0.0d)
+    fmt_in.push(0.5d)
+    fmt_in.push(999.9d)
+    fmt_in.push(-999.9d)
+    fmt_in.push(999.0d)
+    fmt_in.push(1000.0d)
+    fmt_in.push(1001.0d)
+    fmt_in.push(-999.0d)
+    fmt_in.push(-1000.0d)
+    fmt_in.push(-1001.0d)
+    fmt_in.push(1500.0d)
+    fmt_in.push(-1500.0d)
+    fmt_in.push(-500.0d)
+    fmt_in.push(0.0d)
+    fmt_in.push(59499.9d)
+    fmt_in.push(59499.0d)
+    fmt_in.push(59500.0d)
+    fmt_in.push(59501.0d)
+    fmt_in.push(-59499.0d)
+    fmt_in.push(-59500.0d)
+    fmt_in.push(-59501.0d)
+    fmt_in.push(3569999.9d)
+    fmt_in.push(3569999.0d)
+    fmt_in.push(3570000.0d)
+    fmt_in.push(3570001.0d)
+    fmt_in.push(-3569999.0d)
+    fmt_in.push(-3570000.0d)
+    fmt_in.push(-3570001.0d)
+    fmt_in.push(84599999.9d)
+    fmt_in.push(84599999.0d)
+    fmt_in.push(84600000.0d)
+    fmt_in.push(84600001.0d)
+    fmt_in.push(-84599999.0d)
+    fmt_in.push(-84600000.0d)
+    fmt_in.push(-84600001.0d)
 
     var fmt_out = List<Str>.new()
     var i = 0
     while i < fmt_in.len() {
-        var fval f64 = fmt_in.get(i).to(f64)
-        fmt_out.push(format(fval))
+        fmt_out.push(format(fmt_in.get(i)))
         i = i + 1
     }
 
@@ -278,16 +318,24 @@ fn run_case_3() void {
     digits_out.push(to_digits(12, 2))
     digits_out.push(to_digits(1234, 2))
     digits_out.push(to_digits(0, 4))
+    digits_out.push(to_digits_f64(1.5d, 4))
+    digits_out.push(to_digits_f64(-5.0d, 3))
+    digits_out.push(to_digits_nan(2))
+    digits_out.push(to_digits_nan(3))
+    digits_out.push(to_digits_nan(5))
 
     var leap_local = make_local_date(2024, 2, 29, 23, 59, 59, 7)
     var year_end_local = make_local_date(2023, 12, 31, 23, 59, 59, 7)
     var year_start_local = make_local_date(2024, 1, 1, 0, 0, 0, 7)
+    var invalid_date = JsDate.invalid()
     var tpl_str = "yyyy-yy-MM-dd hh:mm:ss.SSS yyyy hh"
     var tpl_out = List<Str>.new()
     tpl_out.push(template(tpl_str, leap_local))
     tpl_out.push(template(tpl_str, year_end_local))
     tpl_out.push(template(tpl_str, year_start_local))
     tpl_out.push(template("yyyy/MM/dd", leap_local))
+    tpl_out.push(template("yyyy-MM", invalid_date))
+    tpl_out.push(template(tpl_str, invalid_date))
 
     emit_trace("{\"case\":" + json_str(c) +
         ",\"step\":1,\"op\":\"format_digits_and_template\"" +
@@ -315,16 +363,20 @@ fn run_case_4() void {
 
     var fixed_log_date = make_local_date(2024, 2, 29, 8, 9, 5, 7)
     var fixed_log_time = render_log_time_with_date("yyyy-MM-dd hh:mm:ss.SSS", fixed_log_date)
+    var invalid_log_time = render_log_time_with_date("yyyy-MM", JsDate.invalid())
     var diffs = List<Str>.new()
     diffs.push(render_log_diff(0.0d))
     diffs.push(render_log_diff(999.0d))
     diffs.push(render_log_diff(59500.0d))
     diffs.push(render_log_diff(-1500.0d))
+    diffs.push(render_log_diff(1.5d))
+    diffs.push(render_log_diff(-0.125d))
 
     emit_trace("{\"case\":" + json_str(c) +
         ",\"step\":1,\"op\":\"logger_console_real_and_fixed\"" +
         ",\"real_smoke_ok\":" + bool_str(real_ok) +
         ",\"fixed_log_time\":" + json_str(fixed_log_time) +
+        ",\"invalid_log_time\":" + json_str(invalid_log_time) +
         ",\"fixed_log_diffs\":" + json_str_arr(diffs) + "}")
     print("CASE_PASS|" + c)
 }

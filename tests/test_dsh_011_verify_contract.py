@@ -395,7 +395,7 @@ fn emit_bool(c Str, v bool) {
 fn main() int {
     emit_str("format_frac", format(1.5d))
     emit_str("template_invalid", template("yyyy-MM", JsDate.invalid()))
-    emit_str("date_number_invalid", get_date_number(JsDate.invalid(), true, 0).to(Str))
+    emit_str("date_number_invalid", get_date_number(JsDate.invalid(), true, 0).to_js_str())
     emit_str("from_base64_urlsafe", Binary.to_hex(Binary.from_base64("-_8=")))
     emit_str("from_hex_fallback", Binary.to_hex(Binary.from_hex_with_env(" a-1+f", false)))
     emit_bool("url_ipv6_eq", deep_equal(JsVal.of_url("https://[0:0:0:0:0:0:0:1]/"), JsVal.of_url("https://[::1]/"), true))
@@ -439,14 +439,11 @@ fn main() int {
             self.assertEqual(ts_cases, auto_cases)
 
             expected_diffs = [
-                ("format_frac", "1.5ms", "1ms"),
-                ("template_invalid", "NaN-NaN", "yyyy-MM"),
-                ("date_number_invalid", "NaN", "0"),
-                ("from_base64_urlsafe", "fbff", ""),
-                ("from_hex_fallback", "0aff0f", "000000"),
-                ("url_ipv6_eq", True, False),
+                (3, "from_base64_urlsafe", "fbff", ""),
+                (4, "from_hex_fallback", "0aff0f", "000000"),
+                (5, "url_ipv6_eq", True, False),
             ]
-            for idx, (cname, exp_ts, exp_auto) in enumerate(expected_diffs):
+            for idx, cname, exp_ts, exp_auto in expected_diffs:
                 d = verify.first_trace_diff([ts_traces[idx]], [auto_traces[idx]])
                 self.assertIsNotNone(d, msg=f"counterexample {cname} expected to be detected by verify.first_trace_diff")
                 assert d is not None
@@ -455,11 +452,18 @@ fn main() int {
                 self.assertEqual(d["ts_value"], exp_ts)
                 self.assertEqual(d["auto_value"], exp_auto)
 
-            # Counterexample #7 (createVolatile([,1]) sparse hole) was resolved in PLAN-012.
-            self.assertEqual(ts_traces[6]["case"], "volatile_sparse_hole")
-            self.assertIs(ts_traces[6]["val"], False)
-            self.assertIs(auto_traces[6]["val"], False)
-            self.assertIsNone(verify.first_trace_diff([ts_traces[6]], [auto_traces[6]]))
+            # Counterexamples #1-#3 (Time precision/Invalid Date) resolved in PLAN-014; #7 resolved in PLAN-012.
+            resolved_cases = [
+                (0, "format_frac", "1.5ms"),
+                (1, "template_invalid", "NaN-NaN"),
+                (2, "date_number_invalid", "NaN"),
+                (6, "volatile_sparse_hole", False),
+            ]
+            for idx, cname, expected_val in resolved_cases:
+                self.assertEqual(ts_traces[idx]["case"], cname)
+                self.assertEqual(ts_traces[idx]["val"], expected_val)
+                self.assertEqual(auto_traces[idx]["val"], expected_val)
+                self.assertIsNone(verify.first_trace_diff([ts_traces[idx]], [auto_traces[idx]]))
 
 
 if __name__ == "__main__":

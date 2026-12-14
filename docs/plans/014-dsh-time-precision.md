@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-014
-status: drafting
+status: in_progress
 feature_name: 时间精度、无效日期和区域环境
 author: [Codex]
 created_at: 2026-12-14
 updated_at: 2026-12-14
-plan_revision: 1
-current_step: 0
+plan_revision: 2
+current_step: 6
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -86,17 +86,21 @@ python -B -m unittest -v tests/test_dsh_014_time_precision.py
 
 工作树 `D:/autostack/.wt/musk-014/auto-musk`，分支 `plan-014-dev`。Flash 指 DeepSeek Flash。按任务号登记，交接须附冻结输入、预期输出和允许改动的文件。未定型分支返回 T-01。
 
-- [ ] T-01 核心负责人，前置 PLAN-013 已复审并落地。定型日期错误通道、数值表示与时钟注入，列出调用者迁移边界。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 Flash，前置 T-01。仅改测试和探针，去掉探针截断与常量，补齐时长、日期模板和时区矩阵，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。修复格式化、日期有效性和跨模块消费，补真实区域环境采集。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
-- [ ] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按 T-03 日期结果类型补模板替换分支，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
-- [ ] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
+- [x] T-01 核心负责人，前置 PLAN-013 已复审并落地。定型日期错误通道、数值表示与时钟注入，列出调用者迁移边界。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 Flash，前置 T-01。仅改测试和探针，去掉探针截断与常量，补齐时长、日期模板和时区矩阵，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。修复格式化、日期有效性和跨模块消费，补真实区域环境采集。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
+- [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按 T-03 日期结果类型补模板替换分支，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
+- [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
 - [ ] T-06 独立复审，前置 T-05。独立将无效日期与纪元混合，核查测试驱动未清洗差异。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
 - [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-014 r1，outcome: pass，next: 确认 013 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
+- 2026-12-14，stage: work (T-01～T-05)，PLAN-014 r2：
+  - **亚秒与 `parse_time` 精度**：`time.at` 内建无依赖 ES262 `js_number_to_string(x f64)` 并在 `< 1000ms` 路径替代 `.to(i64)` 截断（`format(1.5d)=="1.5ms"`、`format(-0.125d)=="-0.125ms"`、`-0.0d->"0ms"`），补充 `format_nan` / `format_pos_inf` / `format_neg_inf`；`cosmokit-time.ts` 移除 `Math.trunc(Time.parseTime(s))`，`time.spec.at` 改为 `List<f64>` + `json_f64_arr` 原样序列化 `0.0005s -> 0.5` 与 `0.000125s -> 0.125`，并与 `parseDate('0.0005s')` `TimeClip`（`±8.64e15`）区分。
+  - **无效日期传播**：引入 `DateNumber`（`valid bool`、`value int`、`to_js_str()`），`get_date_number` 对无效日期返回 `DateNumber.nan()`（不再回落 `0`）；`template` 对 `!time.valid` 按 `yyyy->NaN`、`yy->N`、`MM/dd/hh/mm/ss->to_digits_str("NaN",2)`、`SSS->to_digits_str("NaN",3)` 求值（`yyyy-MM` 得 `"NaN-NaN"`）；迁移 `time.spec.at` 与 `test_dsh_011_verify_contract.py` 并闭合前 3 项审计反例。
+  - **真实 `TZ`/locale 与环境契约**：通过纯 Auto `env_get_w16` 读取 `TZ` 与 `LC_ALL`/`LC_TIME`/`LANG`，`wall_tz_offset_min_at` 实测覆盖 `UTC`/`GMT`、`Asia/Shanghai`/`Tokyo`/`Kolkata` 与 `America/New_York`（2007+ 夏令时），无设置时回退 `sys_info_i32(2)`；去掉 `"locale_tag_present":true` 常量并分别打印真实 `TS_ENV|` / `AUTO_ENV|`；`try_parse_iso_datetime` 补全 `YYYY` 与 `YYYY-MM`。未支持的任意 IANA 时区库与英文自然语言日期保留为 `time.toml` `[gaps]`。
 
 ## 10. 待澄清事项
 
