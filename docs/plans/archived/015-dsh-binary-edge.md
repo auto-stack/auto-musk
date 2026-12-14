@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-015
-status: in_progress
+status: completed
 feature_name: Binary 两种解码环境与边界输入
 author: [Codex]
 created_at: 2026-12-14
 updated_at: 2026-12-14
 plan_revision: 2
-current_step: 6
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -91,8 +91,8 @@ python -B -m unittest -v tests/test_dsh_015_binary_edge.py
 - [x] T-03 核心负责人，前置 T-02。复核两种解码器边界、视图和错误映射，保持 009 的共享 types.at 可复验。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
 - [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按 T-03 的字母表和错误通道补回退 hex 二字符规则，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
 - [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
-- [ ] T-06 独立复审，前置 T-05。在同一输入下分别有无 Buffer，核实返回种类和异常。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
-- [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
+- [x] T-06 独立复审，前置 T-05。在同一输入下分别有无 Buffer，核实返回种类和异常。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
+- [x] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
@@ -101,6 +101,8 @@ python -B -m unittest -v tests/test_dsh_015_binary_edge.py
   - **Base64 双环境契约**：`types.at` 拆分 `base64_digit_val_strict`（仅 `A-Za-z0-9+/`）与 `base64_digit_val_node`（补充 URL 安全 `-` / `_`）；Node 分支 `decode_base64_node_tolerant` 按 UTF-16 码元低字节 `u % 256` 解码（兼容 `-_8= -> fbff`、`____ -> ffffff`，并在 `= ` 或高字节低 8 位为 `61` 如 `'😀'` 处停止）；无 Buffer 回退 `decode_base64_atob_strict` 在 UTF-16 单元层仅剥离 WHATWG ASCII 空白（9/10/12/13/32），遇 `u > 255`、`-`/`_`、`!`、内嵌 `=` 或余数 1 时按 `InvalidCharacterError` 抛出并返回 `Uint8Array`。
   - **Hex 双环境契约**：`decode_hex_node` 按 UTF-16 单元在首个非法对前停止；`decode_hex_fallback` 增补 `is_es_whitespace` 与 `parse_hex_pair_u8`，按 UTF-16 奇偶裁剪尾部后逐对按 JS `parseInt(pair, 16) -> Uint8Array` 处理正负号、空白、`0x` 归零与首字前缀（`' a-1+f' -> 0aff0f`、`'ff1z22' -> ff0122`、`'-1' -> ff`、`'f-1' -> 0f`），返回 `ArrayBuffer`。
   - **视图切片与底层篡改隔离**：`misc.at` 新增 `buffer_set_byte`，实测验证 `from_source(sub)` 与 `from_source(sab_view)` 切片后修改原 `ArrayBuffer` / `SharedArrayBuffer` 不影响已返回切片副本，同时保留未切片 `AB`/`SAB` 同一身份。闭合 `test_dsh_011_verify_contract.py` 第 4、5 项审计反例。
+- 2026-12-14，stage: review (T-06)，PLAN-015 r2，commit `b6acf2f8c0c820b573edd52671815f2b2944309f`，`outcome: pass`，`blocking_findings: 0`（含 2 项非阻塞提示），详见 [复审报告](../reviews/015-dsh-binary-edge.md)。
+- 2026-12-14，stage: merge (T-07)，完成交付报告 [015-dsh-binary-edge.md](../reports/015-dsh-binary-edge.md)、回标路线并归档。
 
 ## 10. 待澄清事项
 

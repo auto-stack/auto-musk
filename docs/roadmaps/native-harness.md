@@ -1,6 +1,6 @@
 # Auto Musk · DSH 源码级原生移植路线
 
-> 2026-12-14 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。001～014 已交付并落地复验通过。当前从 `PLAN-015` 继续 R2-A 补差，随后移植 Schemastery。
+> 2026-12-14 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。001～015 已交付并落地复验通过。当前从 `PLAN-016` 继续 R2-A 补差，随后移植 Schemastery。
 
 ## R1 · 从四个叶子文件开始
 
@@ -51,8 +51,8 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-012](../plans/archived/012-dsh-set-sparse.md) | 集合复杂度与稀疏快照 | 保序集合与快照空槽都对齐 | 已完成（[交付报告](../reports/012-dsh-set-sparse.md) · [复审](../reviews/012-dsh-set-sparse.md)） |
 | [PLAN-013](../plans/archived/013-dsh-string-identity.md) | 字符串别名、类型与数字属性键 | 区分别名身份、值等价和类型约束 | 已完成（[交付报告](../reports/013-dsh-string-identity.md) · [复审](../reviews/013-dsh-string-identity.md)） |
 | [PLAN-014](../plans/archived/014-dsh-time-precision.md) | 时间精度、无效日期和区域环境 | 保留小数与无效日期，去掉环境常量 | 已完成（[交付报告](../reports/014-dsh-time-precision.md) · [复审](../reviews/014-dsh-time-precision.md)） |
-| [PLAN-015](../plans/015-dsh-binary-edge.md) | Binary 两种解码环境与边界输入 | 恢复 URL 安全字母与回退 parseInt 语义 | 可开始 T-01 |
-| [PLAN-016](../plans/016-dsh-graph-fidelity.md) | clone 身份缓存、访问器与 URL 比较 | 恢复对象图成本、访问器调用和 URL 规范化 | 待前置 |
+| [PLAN-015](../plans/archived/015-dsh-binary-edge.md) | Binary 两种解码环境与边界输入 | 恢复 URL 安全字母与回退 parseInt 语义 | 已完成（[交付报告](../reports/015-dsh-binary-edge.md) · [复审](../reviews/015-dsh-binary-edge.md)） |
+| [PLAN-016](../plans/016-dsh-graph-fidelity.md) | clone 身份缓存、访问器与 URL 比较 | 恢复对象图成本、访问器调用和 URL 规范化 | 可开始 T-01 |
 | [PLAN-017](../plans/017-dsh-package-lifetime.md) | 包导出、活根所有权与长进程验收 | 实测 40 个绑定、类型导出与真实回收 | 待前置 |
 
 011～017 沿用受影响计划的验证入口，使用各自的新增单测承载反例。原始实现和差分结果分别记录。对历史已通过的样例保留回归，任何一端未测、工具跳过或以常量代替观测的行为都留作待验。017 签收前重放本轮七项差异和所有跨模块检查。
