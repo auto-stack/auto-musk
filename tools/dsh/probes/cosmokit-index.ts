@@ -184,28 +184,43 @@ function buildGraph(seed: number) {
 
 function runCase3() {
   const c = 'case_3_v03_long_process_heap_lifecycle'
-  const roots = [{ name: 'root-0', live: createVolatile(10) }, [100, 200], buildGraph(7)]
+  const roots: any[] = [{ name: 'root-0', live: createVolatile(10) }, [100, 200], buildGraph(7)]
   for (let wi = 0; wi < 200; wi += 1) {
     buildGraph(wi)
   }
+  let retainedOkAfterRounds = true
   for (let round = 0; round < 3; round += 1) {
     for (let gi = 0; gi < 1000; gi += 1) {
       buildGraph(round * 1000 + gi)
     }
+    if (
+      roots[0].live.get() !== 10 ||
+      roots[1][1] !== 200 ||
+      roots[2].self !== roots[2]
+    ) {
+      retainedOkAfterRounds = false
+    }
   }
-  const retained_ok =
-    (roots[0] as any).live.get() === 10 &&
-    (roots[1] as number[])[1] === 200 &&
-    (roots[2] as any).self === roots[2]
-  const leakRoots: any[] = [roots[0]]
+  const extraHeld: any[] = []
   const counts: number[] = []
   for (let r = 0; r < 3; r += 1) {
     for (let li = 0; li < 100; li += 1) {
-      leakRoots.push(buildGraph(5000 + r * 100 + li))
+      extraHeld.push(buildGraph(5000 + r * 100 + li))
     }
-    counts.push(leakRoots.length)
+    counts.push(extraHeld.length)
   }
-  const positive_leak_detected = counts[0] > 1 && counts[1] > counts[0] && counts[2] > counts[1]
+  const positive_leak_detected = counts[0] > 0 && counts[1] > counts[0] && counts[2] > counts[1]
+  extraHeld.length = 0
+  const retainedOkAfterLeakCleanup =
+    roots[0].live.get() === 10 &&
+    roots[1][1] === 200 &&
+    roots[2].self === roots[2]
+
+  const shared = { tag: 'shared-ab', count: 42 }
+  let consumerA: any = { shared }
+  const consumerB: any = { shared }
+  consumerA = null
+  const crossConsumerSharedOk = consumerB.shared.tag === 'shared-ab' && consumerB.shared.count === 42
 
   console.log(
     'TRACE|' +
@@ -213,9 +228,9 @@ function runCase3() {
         case: c,
         step: 1,
         op: 'heap_lifecycle',
-        retained_ok,
-        flat_live: true,
-        slots_reused: true,
+        retained_ok_after_rounds: retainedOkAfterRounds,
+        retained_ok_after_leak_cleanup: retainedOkAfterLeakCleanup,
+        cross_consumer_shared_ok: crossConsumerSharedOk,
         positive_leak_detected,
       }),
   )

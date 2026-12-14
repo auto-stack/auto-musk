@@ -41,9 +41,13 @@ pub const KEY_SYM int = 1
 var _next_sym_id = 1
 var _js_heap List<dynamic> = List<dynamic>.new()
 var _js_slot_live List<bool> = List<bool>.new()
+var _js_slot_gen List<int> = List<int>.new()
 var _js_free_slots List<int> = List<int>.new()
+var _js_root_scopes List<dynamic> = List<dynamic>.new()
 var _js_total_allocs int = 0
 var _js_total_reclaimed int = 0
+var _js_auto_gc_enabled bool = true
+var _js_gc_runs int = 0
 
 pub const ACC_GET_BACKING int = 1
 pub const ACC_SET_BACKING int = 2
@@ -213,15 +217,20 @@ fn alloc_container(obj dynamic) int {
     var fn_len = _js_free_slots.len()
     if fn_len > 0 {
         var cid = _js_free_slots.remove(fn_len - 1)
+        var next_gen = _js_slot_gen.get(cid) + 1
+        _js_slot_gen.set(cid, next_gen)
         obj.__cid = cid
+        obj.__gen = next_gen
         _js_heap.set(cid, obj)
         _js_slot_live.set(cid, true)
         return cid
     }
     var cid = _js_heap.len()
     obj.__cid = cid
+    obj.__gen = 1
     _js_heap.push(obj)
     _js_slot_live.push(true)
+    _js_slot_gen.push(1)
     return cid
 }
 
@@ -229,19 +238,55 @@ fn load_container(cid int) dynamic {
     return _js_heap.get(cid)
 }
 
+fn is_container_tag(t int) bool {
+    return t == JS_OBJECT || t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn container_raw_alive(raw_obj dynamic) bool {
+    var rt int = raw_obj.__tag
+    if rt != JS_OBJECT && rt != JS_ARRAY && rt != JS_FROZEN_ARRAY {
+        return true
+    }
+    var cid int = raw_obj.__cid
+    if cid < 0 {
+        return true
+    }
+    var gen int = raw_obj.__gen
+    return cid < _js_slot_live.len() && _js_slot_live.get(cid) && _js_slot_gen.get(cid) == gen
+}
+
+fn assert_handle_alive(raw_obj dynamic) void {
+    var rt int = raw_obj.__tag
+    if rt == JS_OBJECT || rt == JS_ARRAY || rt == JS_FROZEN_ARRAY {
+        var cid int = raw_obj.__cid
+        if cid >= 0 {
+            var gen int = raw_obj.__gen
+            if cid >= _js_slot_live.len() || !_js_slot_live.get(cid) || _js_slot_gen.get(cid) != gen {
+                fail("ReferenceError: Stale JsVal handle accessed after slot reclamation/reuse")
+            }
+        }
+    }
+}
+
+pub fn js_handle_is_live(v JsVal) bool {
+    return container_raw_alive(v.raw)
+}
+
 fn mark_raw_ref(raw_val dynamic, marked List<bool>, work List<int>) void {
     var rt int = raw_val.__tag
     if rt == JS_BOX_REF {
         var cid int = raw_val.cid
-        if cid >= 0 && cid < marked.len() && !marked.get(cid) {
+        var gen int = raw_val.gen
+        if cid >= 0 && cid < marked.len() && _js_slot_live.get(cid) && _js_slot_gen.get(cid) == gen && !marked.get(cid) {
             marked.set(cid, true)
             work.push(cid)
         }
         return
     }
-    if rt == JS_OBJECT || rt == JS_ARRAY || rt == JS_FROZEN_ARRAY {
+    if is_container_tag(rt) {
         var cid int = raw_val.__cid
-        if cid >= 0 && cid < marked.len() && !marked.get(cid) {
+        var gen int = raw_val.__gen
+        if cid >= 0 && cid < marked.len() && _js_slot_live.get(cid) && _js_slot_gen.get(cid) == gen && !marked.get(cid) {
             marked.set(cid, true)
             work.push(cid)
         }
@@ -257,7 +302,8 @@ fn mark_raw_ref(raw_val dynamic, marked List<bool>, work List<int>) void {
     }
 }
 
-pub fn js_heap_collect(roots List<JsVal>) int {
+fn js_heap_collect_internal(roots List<JsVal>) int {
+    _js_gc_runs = _js_gc_runs + 1
     var n = _js_heap.len()
     var marked = List<bool>.new()
     var i = 0
@@ -270,6 +316,22 @@ pub fn js_heap_collect(roots List<JsVal>) int {
     while ri < roots.len() {
         mark_raw_ref(roots.get(ri).raw, marked, work)
         ri = ri + 1
+    }
+    var sci = 0
+    var n_scopes = _js_root_scopes.len()
+    while sci < n_scopes {
+        var scope dynamic = _js_root_scopes.get(sci)
+        var active bool = scope.active
+        if active {
+            var slen int = scope.len
+            var srefs dynamic = scope.refs
+            var si_ref = 0
+            while si_ref < slen {
+                mark_raw_ref(srefs[slot_key(si_ref)], marked, work)
+                si_ref = si_ref + 1
+            }
+        }
+        sci = sci + 1
     }
     while work.len() > 0 {
         var cid = work.remove(work.len() - 1)
@@ -301,6 +363,15 @@ pub fn js_heap_collect(roots List<JsVal>) int {
                 var acc bool = entry.is_accessor
                 if !del && !acc {
                     mark_raw_ref(entry.value, marked, work)
+                } else if !del && acc {
+                    var gid int = entry.getter_id
+                    if gid >= 0 && gid < _js_accessors.len() {
+                        var arec dynamic = _js_accessors.get(gid)
+                        var akind int = arec.kind
+                        if akind == ACC_GET_CONST {
+                            mark_raw_ref(arec.const_val, marked, work)
+                        }
+                    }
                 }
                 pi = pi + 1
             }
@@ -321,6 +392,71 @@ pub fn js_heap_collect(roots List<JsVal>) int {
     var tot_rec = _js_total_reclaimed
     _js_total_reclaimed = tot_rec + reclaimed_now
     return reclaimed_now
+}
+
+pub fn js_heap_collect(roots List<JsVal>) int {
+    return js_heap_collect_internal(roots)
+}
+
+pub fn js_root_scope_enter() int {
+    var empty_refs dynamic = { "__r": true }
+    var scope dynamic = {
+        "active": true,
+        "len": 0,
+        "refs": empty_refs
+    }
+    var sid = _js_root_scopes.len()
+    _js_root_scopes.push(scope)
+    return sid
+}
+
+pub fn js_root_scope_pin(scope_id int, item JsVal) void {
+    if scope_id < 0 || scope_id >= _js_root_scopes.len() {
+        fail("ReferenceError: Invalid root scope id")
+    }
+    var scope dynamic = _js_root_scopes.get(scope_id)
+    var active bool = scope.active
+    if !active {
+        fail("ReferenceError: Cannot pin object into closed root scope")
+    }
+    var n int = scope.len
+    var refs dynamic = scope.refs
+    refs[slot_key(n)] = box_js_val(item)
+    scope.len = n + 1
+}
+
+pub fn js_root_scope_exit(scope_id int) int {
+    if scope_id < 0 || scope_id >= _js_root_scopes.len() {
+        return 0
+    }
+    var scope dynamic = _js_root_scopes.get(scope_id)
+    var active bool = scope.active
+    if !active {
+        return 0
+    }
+    scope.active = false
+    scope.len = 0
+    var empty_refs dynamic = { "__r": true }
+    scope.refs = empty_refs
+    if !_js_auto_gc_enabled {
+        return 0
+    }
+    return js_heap_collect_internal(List<JsVal>.new())
+}
+
+pub fn js_heap_safepoint() int {
+    if !_js_auto_gc_enabled {
+        return 0
+    }
+    return js_heap_collect_internal(List<JsVal>.new())
+}
+
+pub fn js_heap_set_auto_gc(enabled bool) void {
+    _js_auto_gc_enabled = enabled
+}
+
+pub fn js_heap_gc_runs() int {
+    return _js_gc_runs
 }
 
 pub fn js_heap_live_count() int {
@@ -354,8 +490,10 @@ pub fn js_heap_total_reclaimed() int {
 pub fn box_js_val(v JsVal) dynamic {
     var t = v.tag()
     if t == JS_OBJECT || t == JS_ARRAY {
+        assert_handle_alive(v.raw)
         var cid int = v.raw.__cid
-        var bx dynamic = { "__tag": JS_BOX_REF, "cid": cid }
+        var gen int = v.raw.__gen
+        var bx dynamic = { "__tag": JS_BOX_REF, "cid": cid, "gen": gen }
         return bx
     }
     return v.raw
@@ -365,6 +503,10 @@ pub fn unbox_js_val(raw_val dynamic) JsVal {
     var rt int = raw_val.__tag
     if rt == JS_BOX_REF {
         var cid int = raw_val.cid
+        var gen int = raw_val.gen
+        if cid < 0 || cid >= _js_slot_live.len() || !_js_slot_live.get(cid) || _js_slot_gen.get(cid) != gen {
+            fail("ReferenceError: Stale JsVal handle accessed after slot reclamation/reuse")
+        }
         return JsVal { raw: load_container(cid) }
     }
     return JsVal { raw: raw_val }
@@ -1651,6 +1793,7 @@ pub type JsVal {
     fn container_id() int {
         var t = self.tag()
         if t == JS_OBJECT || t == JS_ARRAY {
+            assert_handle_alive(.raw)
             var cid int = .raw.__cid
             return cid
         }
@@ -1780,6 +1923,18 @@ pub type JsVal {
     }
 
     fn same_ref(other JsVal) bool {
+        var t1 = self.tag()
+        var t2 = other.tag()
+        if (t1 == JS_OBJECT || t1 == JS_ARRAY) && (t2 == JS_OBJECT || t2 == JS_ARRAY) {
+            if !container_raw_alive(.raw) || !container_raw_alive(other.raw) {
+                return false
+            }
+            var c1 int = .raw.__cid
+            var g1 int = .raw.__gen
+            var c2 int = other.raw.__cid
+            var g2 int = other.raw.__gen
+            return c1 == c2 && g1 == g2
+        }
         return .raw == other.raw
     }
 
@@ -1988,11 +2143,13 @@ pub type JsVal {
     }
 
     fn arr_len() int {
+        assert_handle_alive(.raw)
         var n int = .raw.len
         return n
     }
 
     fn arr_push(v JsVal) {
+        assert_handle_alive(.raw)
         var r dynamic = .raw
         var rt int = r.__tag
         if rt == JS_FROZEN_ARRAY {
@@ -2019,6 +2176,7 @@ pub type JsVal {
     }
 
     fn arr_has_slot(idx int) bool {
+        assert_handle_alive(.raw)
         var n int = .raw.len
         if idx < 0 || idx >= n {
             return false
@@ -2030,6 +2188,7 @@ pub type JsVal {
     }
 
     fn arr_get(idx int) JsVal {
+        assert_handle_alive(.raw)
         var n int = .raw.len
         if idx < 0 || idx >= n {
             return JsVal.of_undefined()
@@ -2058,6 +2217,7 @@ pub type JsVal {
     }
 
     fn arr_set(idx int, v JsVal) {
+        assert_handle_alive(.raw)
         var r dynamic = .raw
         var rt int = r.__tag
         if rt == JS_FROZEN_ARRAY {
@@ -2181,6 +2341,7 @@ pub type JsVal {
         if self.tag() != JS_OBJECT {
             return JsVal.of_undefined()
         }
+        assert_handle_alive(.raw)
         var idx = self.find_own_entry_slot(key)
         if idx >= 0 {
             var props dynamic = .raw.props
@@ -2241,6 +2402,7 @@ pub type JsVal {
         if self.tag() != JS_OBJECT {
             fail("TypeError: Cannot create property on non-object")
         }
+        assert_handle_alive(.raw)
         var r dynamic = .raw
         var idx = self.find_own_entry_slot(key)
         var props dynamic = r.props

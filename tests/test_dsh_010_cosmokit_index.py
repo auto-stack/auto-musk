@@ -151,6 +151,11 @@ class Plan010CosmokitIndexVerificationTest(unittest.TestCase):
             self.assertGreater(leak[0], base_live)
             self.assertGreater(leak[1], leak[0])
             self.assertGreater(leak[2], leak[1])
+            self.assertEqual(metrics["post_cleanup_live"], base_live)
+            self.assertTrue(metrics["accounting_ok"])
+            self.assertTrue(metrics["flat_live"])
+            self.assertTrue(metrics["slots_reused"])
+            self.assertGreaterEqual(metrics["gc_runs"], 8)
 
     def test_v04_r2a_completeness_no_double_count_and_vitest_ledger(self) -> None:
         lock = tomllib.loads((REPO_ROOT / "upstream" / "dsh.lock").read_text(encoding="utf-8"))

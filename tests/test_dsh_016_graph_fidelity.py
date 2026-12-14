@@ -172,6 +172,12 @@ fn main() int {
     run_size("wide", 256)
     run_size("wide", 512)
     run_size("wide", 1024)
+    return 0
+}
+"""
+
+WIDE_2048_BENCH_AT = SCALING_BENCH_AT.split("fn main() int {")[0] + """fn main() int {
+    clone_cache_set_hash_mask(-1)
     run_size("wide", 2048)
     return 0
 }
@@ -209,11 +215,12 @@ class Plan016GraphFidelityTest(unittest.TestCase):
             self.assertGreaterEqual(int(proof.get("a2r_dispatches", 0)), 1)
             self.assertEqual(proof.get("legacy_dispatches"), 0)
 
+            proc_2048, _ = build_and_run_auto(tmp / "bench_2048", WIDE_2048_BENCH_AT)
             proc_chain, _ = build_and_run_auto(tmp / "bench_chain", CHAIN_BENCH_AT)
 
             rows = [
                 line.strip().split("|")
-                for line in (proc.stdout + "\n" + proc_chain.stdout).strip().splitlines()
+                for line in (proc.stdout + "\n" + proc_2048.stdout + "\n" + proc_chain.stdout).strip().splitlines()
                 if "|" in line
             ]
             self.assertEqual(len(rows), 6)
