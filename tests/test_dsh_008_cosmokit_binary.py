@@ -159,11 +159,12 @@ class Plan008CosmokitBinaryVerificationTest(unittest.TestCase):
                 "binary-from-hex-mishandles-invalid-pair",
                 """fn decode_hex_node(source Str) List<int> {
     var out = List<int>.new()
-    var n = source.len()
+    var units = str_to_utf16_units(source)
+    var n = units.len()
     var i = 0
     while i + 1 < n {
-        var d0 = hex_digit_val(source.char_at(i).to_codepoint())
-        var d1 = hex_digit_val(source.char_at(i + 1).to_codepoint())
+        var d0 = hex_digit_val(units.get(i))
+        var d1 = hex_digit_val(units.get(i + 1))
         if d0 < 0 || d1 < 0 {
             break
         }

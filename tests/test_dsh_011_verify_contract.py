@@ -439,8 +439,6 @@ fn main() int {
             self.assertEqual(ts_cases, auto_cases)
 
             expected_diffs = [
-                (3, "from_base64_urlsafe", "fbff", ""),
-                (4, "from_hex_fallback", "0aff0f", "000000"),
                 (5, "url_ipv6_eq", True, False),
             ]
             for idx, cname, exp_ts, exp_auto in expected_diffs:
@@ -452,11 +450,13 @@ fn main() int {
                 self.assertEqual(d["ts_value"], exp_ts)
                 self.assertEqual(d["auto_value"], exp_auto)
 
-            # Counterexamples #1-#3 (Time precision/Invalid Date) resolved in PLAN-014; #7 resolved in PLAN-012.
+            # Counterexamples #1-#3 (PLAN-014), #4-#5 (PLAN-015), and #7 (PLAN-012) resolved cleanly.
             resolved_cases = [
                 (0, "format_frac", "1.5ms"),
                 (1, "template_invalid", "NaN-NaN"),
                 (2, "date_number_invalid", "NaN"),
+                (3, "from_base64_urlsafe", "fbff"),
+                (4, "from_hex_fallback", "0aff0f"),
                 (6, "volatile_sparse_hole", False),
             ]
             for idx, cname, expected_val in resolved_cases:

@@ -114,7 +114,25 @@ pub fn is_array_buffer_source(source JsVal) bool {
     return is_array_buffer_like(source.share()) || source.is_array_buffer_view()
 }
 
-fn base64_digit_val(cp int) int {
+fn str_to_utf16_units(source Str) List<int> {
+    var units = List<int>.new()
+    var n = source.len()
+    var i = 0
+    while i < n {
+        var cp = source.char_at(i).to_codepoint()
+        if cp >= 65536 {
+            var adj = cp - 65536
+            units.push(55296 + (adj / 1024))
+            units.push(56320 + (adj % 1024))
+        } else {
+            units.push(cp)
+        }
+        i = i + 1
+    }
+    return units
+}
+
+fn base64_digit_val_strict(cp int) int {
     if cp >= 65 && cp <= 90 {
         return cp - 65
     }
@@ -128,6 +146,20 @@ fn base64_digit_val(cp int) int {
         return 62
     }
     if cp == 47 {
+        return 63
+    }
+    return -1
+}
+
+fn base64_digit_val_node(cp int) int {
+    var sv = base64_digit_val_strict(cp)
+    if sv >= 0 {
+        return sv
+    }
+    if cp == 45 {
+        return 62
+    }
+    if cp == 95 {
         return 63
     }
     return -1
@@ -186,14 +218,15 @@ fn encode_base64_bytes(bytes List<int>) Str {
 
 fn decode_base64_node_tolerant(source Str) List<int> {
     var vals = List<int>.new()
-    var n = source.len()
+    var units = str_to_utf16_units(source)
+    var n = units.len()
     var i = 0
     while i < n {
-        var cp = source.char_at(i).to_codepoint()
-        if cp == 61 {
+        var b = units.get(i) % 256
+        if b == 61 {
             break
         }
-        var dv = base64_digit_val(cp)
+        var dv = base64_digit_val_node(b)
         if dv >= 0 {
             vals.push(dv)
         }
@@ -220,14 +253,18 @@ fn decode_base64_node_tolerant(source Str) List<int> {
 }
 
 fn decode_base64_atob_strict(source Str) List<int> {
-    // Strip ASCII whitespace (\t, \n, \f, \r, ' ') per WHATWG forgiving-base64.
+    // Strip ASCII whitespace (\t, \n, \f, \r, ' ') over UTF-16 units per WHATWG forgiving-base64.
     var clean = List<int>.new()
-    var n = source.len()
+    var units = str_to_utf16_units(source)
+    var n = units.len()
     var i = 0
     while i < n {
-        var cp = source.char_at(i).to_codepoint()
-        if cp != 9 && cp != 10 && cp != 12 && cp != 13 && cp != 32 {
-            clean.push(cp)
+        var u = units.get(i)
+        if u != 9 && u != 10 && u != 12 && u != 13 && u != 32 {
+            if u > 255 {
+                fail("InvalidCharacterError: The string to be decoded is not correctly encoded.")
+            }
+            clean.push(u)
         }
         i = i + 1
     }
@@ -246,7 +283,7 @@ fn decode_base64_atob_strict(source Str) List<int> {
     var vals = List<int>.new()
     var k = 0
     while k < m {
-        var dv = base64_digit_val(clean.get(k))
+        var dv = base64_digit_val_strict(clean.get(k))
         if dv < 0 {
             fail("InvalidCharacterError: The string to be decoded is not correctly encoded.")
         }
@@ -289,11 +326,12 @@ fn encode_hex_bytes(bytes List<int>) Str {
 
 fn decode_hex_node(source Str) List<int> {
     var out = List<int>.new()
-    var n = source.len()
+    var units = str_to_utf16_units(source)
+    var n = units.len()
     var i = 0
     while i + 1 < n {
-        var d0 = hex_digit_val(source.char_at(i).to_codepoint())
-        var d1 = hex_digit_val(source.char_at(i + 1).to_codepoint())
+        var d0 = hex_digit_val(units.get(i))
+        var d1 = hex_digit_val(units.get(i + 1))
         if d0 < 0 || d1 < 0 {
             break
         }
@@ -303,23 +341,55 @@ fn decode_hex_node(source Str) List<int> {
     return out
 }
 
+fn is_es_whitespace(u int) bool {
+    if u == 9 || u == 10 || u == 11 || u == 12 || u == 13 || u == 32 || u == 160 || u == 5760 {
+        return true
+    }
+    if u >= 8192 && u <= 8202 {
+        return true
+    }
+    if u == 8232 || u == 8233 || u == 8239 || u == 8287 || u == 12288 || u == 65279 {
+        return true
+    }
+    return false
+}
+
+fn parse_hex_pair_u8(u0 int, u1 int) int {
+    if is_es_whitespace(u0) || u0 == 43 {
+        var d1 = hex_digit_val(u1)
+        if d1 >= 0 {
+            return d1
+        }
+        return 0
+    }
+    if u0 == 45 {
+        var d1 = hex_digit_val(u1)
+        if d1 > 0 {
+            return 256 - d1
+        }
+        return 0
+    }
+    if u0 == 48 && (u1 == 120 || u1 == 88) {
+        return 0
+    }
+    var d0 = hex_digit_val(u0)
+    if d0 < 0 {
+        return 0
+    }
+    var d1 = hex_digit_val(u1)
+    if d1 >= 0 {
+        return d0 * 16 + d1
+    }
+    return d0
+}
+
 fn decode_hex_fallback(source Str) List<int> {
     var out = List<int>.new()
-    var n = source.len() - (source.len() % 2)
+    var units = str_to_utf16_units(source)
+    var n = units.len() - (units.len() % 2)
     var i = 0
     while i < n {
-        var d0 = hex_digit_val(source.char_at(i).to_codepoint())
-        var d1 = hex_digit_val(source.char_at(i + 1).to_codepoint())
-        var bv = 0
-        if d0 >= 0 {
-            if d1 >= 0 {
-                bv = d0 * 16 + d1
-            } else {
-                // JS parseInt("1z", 16) parses prefix before invalid digit => 1
-                bv = d0
-            }
-        }
-        out.push(bv)
+        out.push(parse_hex_pair_u8(units.get(i), units.get(i + 1)))
         i = i + 2
     }
     return out

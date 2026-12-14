@@ -52,6 +52,8 @@ function runCase1() {
     is('SharedArrayBuffer', sab),
     is('Uint8Array', u8),
     is('ArrayBuffer', u8),
+    is('Undefined', undefined),
+    isDate(undefined),
   ]
 
   console.log(
@@ -97,6 +99,13 @@ function runCase2() {
   const s2 = Binary.fromSource(dv)
   const s3 = Binary.fromSource(sabView)
 
+  new Uint8Array(ab)[1] = 99
+  new Uint8Array(sab)[1] = 88
+  const s1_after = bytesOf(s1)
+  const ab_after = bytesOf(Binary.fromSource(ab))
+  const s3_after = bytesOf(s3)
+  const sab_after = bytesOf(Binary.fromSource(sab))
+
   console.log(
     'TRACE|' +
       JSON.stringify({
@@ -111,6 +120,10 @@ function runCase2() {
         s2_bytes: bytesOf(s2),
         s3_tag: tagOf(s3),
         s3_bytes: bytesOf(s3),
+        s1_after,
+        ab_after,
+        s3_after,
+        sab_after,
       }),
   )
   console.log(`CASE_PASS|${c}`)
@@ -137,6 +150,13 @@ function runCase3() {
   const n_from_hex_inv = Binary.fromHex('ff1z22')
   const n_from_hex_odd = Binary.fromHex('abc')
 
+  const n_b64_urlsafe = ['-_8=', '____', '+/8=', '////', '---___', 'ab!cd', 'AQ=A', '😀AQI=', 'AQ😀I='].map(s =>
+    Binary.toHex(Binary.fromBase64(s)),
+  )
+  const n_hex_edges = [' a-1+f', '0x10', '-f', '+f', 'a😀b', '😀a', '00😀ff', '-1'].map(s =>
+    Binary.toHex(Binary.fromHex(s)),
+  )
+
   const alias_b64 = arrayBufferToBase64(ab12)
   const alias_from_b64 = base64ToArrayBuffer('AQI=')
   const alias_hex = arrayBufferToHex(ab0fff)
@@ -150,6 +170,9 @@ function runCase3() {
   let fb_from_hex_inv: Binary.Source
   let fb_from_hex_zz: Binary.Source
   let fb_from_hex_odd: Binary.Source
+  let fb_b64_std: string[] = []
+  let fb_b64_errs: boolean[] = []
+  let fb_hex_edges: string[] = []
   try {
     ;(globalThis as any).Buffer = undefined
     fb_b64_12 = Binary.toBase64(ab12)
@@ -163,6 +186,18 @@ function runCase3() {
     fb_from_hex_inv = Binary.fromHex('ff1z22')
     fb_from_hex_zz = Binary.fromHex('zz')
     fb_from_hex_odd = Binary.fromHex('abc')
+    fb_b64_std = ['+/8=', '////', 'AQ'].map(s => Binary.toHex(Binary.fromBase64(s)))
+    fb_b64_errs = ['-_8=', '____', 'AQ=A', 'AQI=extra', 'A', '😀AQI='].map(s => {
+      try {
+        Binary.fromBase64(s)
+        return false
+      } catch {
+        return true
+      }
+    })
+    fb_hex_edges = [' a-1+f', '0x10', '0X10', '-f', '+f', ' f', '\tf', '\u00a0f', '\ufeffa', 'a😀b', '😀a', '00😀ff', '-1', 'f-1', '1-f'].map(s =>
+      Binary.toHex(Binary.fromHex(s)),
+    )
   } finally {
     ;(globalThis as any).Buffer = savedBuffer
   }
@@ -180,11 +215,13 @@ function runCase3() {
         n_b64_unpad: bytesOf(n_from_b64_unpad),
         n_b64_bad: bytesOf(n_from_b64_bad),
         n_b64_hello: bytesOf(n_from_b64_hello),
+        n_b64_urlsafe,
         n_hex_0fff,
         n_hex_sub,
         n_from_hex_ok: bytesOf(n_from_hex_ok),
         n_from_hex_inv: bytesOf(n_from_hex_inv),
         n_from_hex_odd: bytesOf(n_from_hex_odd),
+        n_hex_edges,
         alias_b64,
         alias_from_b64: bytesOf(alias_from_b64),
         alias_hex,
@@ -194,10 +231,13 @@ function runCase3() {
         fb_b64_ok: bytesOf(fb_from_b64_ok),
         fb_b64_ws: bytesOf(fb_from_b64_ws),
         fb_b64_err,
+        fb_b64_std,
+        fb_b64_errs,
         fb_hex_inv_tag: tagOf(fb_from_hex_inv),
         fb_hex_inv: bytesOf(fb_from_hex_inv),
         fb_hex_zz: bytesOf(fb_from_hex_zz),
         fb_hex_odd: bytesOf(fb_from_hex_odd),
+        fb_hex_edges,
       }),
   )
   console.log(`CASE_PASS|${c}`)
