@@ -1,6 +1,6 @@
 ---
 plan_id: PLAN-011
-status: drafting
+status: archived
 feature_name: 差分验证器与来源检查
 author: [Codex]
 created_at: 2026-12-14
@@ -93,8 +93,8 @@ python -B -m unittest -v tests/test_dsh_011_verify_contract.py
 - [x] T-03 核心负责人，前置 T-02。改 parse_trace_output、first_trace_diff、load_child、check_source 与 010 清单断言，核验跨包注册。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
 - [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，仅补已冻结的轨迹字段声明与诊断路径测试，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
 - [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
-- [ ] T-06 独立复审，前置 T-05。让双端同时漏步、同模块首条正确后条造假，验证外层失败。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
-- [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
+- [x] T-06 独立复审，前置 T-05。让双端同时漏步、同模块首条正确后条造假，验证外层失败。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
+- [x] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
@@ -103,6 +103,8 @@ python -B -m unittest -v tests/test_dsh_011_verify_contract.py
   - T-01 逐案步序清点与合同选择：`002`～`010` 的 `TRACE|` 案名与 `CASE_PASS|` 一一对应；`001`（`deque.spec.at` 与 `TS_DEQUE_DRIVER`）在第 5 组额外发出 `t02_equal_content_trace`（steps 1..5）并由 `test_dsh_001_deque.py` 锁定 `len(auto_cases)==8`。采取不改历史 `001` 测试与规格的边界方案：在 `PlanSpec` 增设 `expected_aux_trace_cases=("t02_equal_content_trace",)`，仅对显式声明的子轨迹放行无独立 `CASE_PASS|`，同时仍对其 `expected_case_steps` 严格核对；对 `002`～`010` 及任何未声明子轨迹一律拒绝缺 `CASE_PASS|`。
   - T-02～T-05 实施：强化 `tools/dsh/verify.py`（`_strict_json_loads`、`parse_trace_output`、类型严格递归 `first_trace_diff`、`verify_barrel_reexports` 逐条校验子模块 blob 与子映射 `source_plan`、`scan_ts_imports` `import { type ... }` 与多行导入解析、`check_source` 读取 `tsconfig.base.json` 工作区包入口解析与 `unique_source_count` 去重），将 `tests/test_dsh_010_cosmokit_index.py` 改为子集与 `vendor/cosmokit/src/` 路径计数断言，并新增 `tests/test_dsh_011_verify_contract.py`（覆盖 `V-01`～`V-04` 及附录 7 项诊断反例）。
   - 实测：`check-source 001`～`010` 与 `compare 001`～`010` 全部通过（`first_diff=null`）；`python -B -m unittest -v tests/test_dsh_011_verify_contract.py` 4/4 OK；`python -B -m unittest discover -s tests -p "test_dsh_*.py" -v` `Ran 76 tests in 4876.891s — OK`。已同步 `SD-01`（`docs/designs/014-native-harness.md`）。待进入 `T-06` 独立复审。
+- 2026-12-14，stage: review（T-06），reviewed_commit: `58eaea992984a3bd88255fb187dc5064f7b854bb`，outcome: pass，blocking_findings: 0（[复审报告](../reviews/011-dsh-verify-contract.md)；2 项 S4 非阻塞注记）。独立对抗验证双端同漏 `case_1` step 11 时 `compare 003` 退出码 1（`step sequence mismatch`），`check-source`/`compare 010`、`compare 001/003/009` 与 `test_dsh_011`+`test_dsh_010`（9/9 OK）全通过。
+- 2026-12-14，stage: merge（T-07），已写入[交付报告](../reports/011-dsh-verify-contract.md)、更新[移植路线](../roadmaps/native-harness.md)标记 PLAN-011 完成并开启 PLAN-012、归档本计划并经 `wt-guard` + `rebase main` + `--ff-only` 合入主干。
 
 ## 10. 待澄清事项与 001～010 探针常量/占位清点
 
