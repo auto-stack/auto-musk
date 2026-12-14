@@ -22,7 +22,9 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import math
 from typing import Any
 
 
@@ -59,6 +61,9 @@ class PlanSpec:
     vitest_name_patterns: tuple[str, ...] = ()
     expected_vitest_total_count: int | None = None
     ts_node_flags: tuple[str, ...] = ()
+    expected_case_steps: tuple[tuple[str, tuple[int, ...]], ...] = ()
+    expected_aux_trace_cases: tuple[str, ...] = ()
+    required_trace_keys: tuple[str, ...] = ("op",)
 
 
 PLAN_SPECS: dict[str, PlanSpec] = {
@@ -77,6 +82,18 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         expected_auto_cases=8,
         forbidden_tokens=("VecDeque",),
         driver_kind="deque",
+        expected_case_steps=(
+            ("test_01_fifo", (1, 2, 3, 4, 5)),
+            ("test_02_push_front", (1, 2, 3, 4, 5, 6)),
+            ("test_03_wrap_without_growing", tuple(range(1, 35))),
+            ("test_04_wrap_grow_shrink_boundary", tuple(range(1, 14))),
+            ("test_v03_nonzero_head_growth", (1, 2, 3, 4, 5)),
+            ("t02_equal_content_trace", (1, 2, 3, 4, 5)),
+            ("test_05_release_removed_ref", (1, 2, 3)),
+            ("test_06_clear_and_reuse", (1, 2, 3, 4, 5)),
+            ("test_07_explicit_undefined", (1, 2, 3)),
+        ),
+        expected_aux_trace_cases=("t02_equal_content_trace",),
     ),
     "002": PlanSpec(
         plan_id="002",
@@ -96,6 +113,13 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         ),
         forbidden_tokens=("use.rs", "extern \"C\""),
         driver_kind="error",
+        expected_case_steps=(
+            ("test_01_sample_error_identity_and_cause", (1,)),
+            ("test_02_direct_instance_and_strings", (1, 2, 3)),
+            ("test_03_second_derived_and_code_dispatch", (1, 2, 3, 4)),
+            ("test_04_all_cause_states_and_chain", (1, 2, 3, 4, 5, 6, 7)),
+            ("test_05_cross_module_reexport_and_readonly_read", (1,)),
+        ),
     ),
     "003": PlanSpec(
         plan_id="003",
@@ -118,6 +142,13 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         probe_rel="tools/dsh/probes/cosmokit-misc.ts",
         type_probe_rel="tools/dsh/probes/cosmokit-misc-types.ts",
         upstream_license_rel="vendor/cosmokit/LICENSE",
+        expected_case_steps=(
+            ("case_1_nullish_noop_and_is_plain_object", tuple(range(1, 12))),
+            ("case_2_filter_keys_order_and_abort", (1, 2)),
+            ("case_3_map_values_and_value_map_alias", (1, 2)),
+            ("case_4_pick_and_omit_shallow_copy_and_forced", (1, 2, 3, 4, 5)),
+            ("case_5_define_property_hidden_symbol_and_redefine", (1, 2, 3, 4, 5)),
+        ),
     ),
     "004": PlanSpec(
         plan_id="004",
@@ -147,6 +178,13 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             "@deepseek-ai/cordis...",
         ),
         vitest_name_pattern="enumerates references through shared config containers",
+        expected_case_steps=(
+            ("case_1_v01_shared_containers_cycles_and_root", (1, 2)),
+            ("case_2_v02_snapshot_deep_copy_freeze_and_shared_subtrees", (1, 2)),
+            ("case_3_v02_snapshot_rejections_exact_errors", (1,)),
+            ("case_4_v03_update_identity_old_snapshot_and_rejected_candidate", (1, 2)),
+            ("case_5_v03_cross_module_protocol_and_spoof_rejection", (1,)),
+        ),
     ),
     "005": PlanSpec(
         plan_id="005",
@@ -170,6 +208,12 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         probe_rel="tools/dsh/probes/cosmokit-array.ts",
         type_probe_rel="tools/dsh/probes/cosmokit-array-types.ts",
         upstream_license_rel="vendor/cosmokit/LICENSE",
+        expected_case_steps=(
+            ("case_1_v01_set_ops_order_duplicates_and_refs", (1, 2)),
+            ("case_2_v02_nan_neg_zero_and_type_distinction", (1,)),
+            ("case_3_v03_sparse_holes_in_place_remove_and_frozen", (1, 2)),
+            ("case_4_v04_make_array_identity_and_nullish", (1,)),
+        ),
     ),
     "006": PlanSpec(
         plan_id="006",
@@ -194,6 +238,12 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         type_probe_rel="tools/dsh/probes/cosmokit-string-types.ts",
         upstream_license_rel="vendor/cosmokit/LICENSE",
         ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_case_tokenize_and_camel", (1,)),
+            ("case_2_v02_utf16_capitalize_aliases_and_divergence", (1,)),
+            ("case_3_v03_format_property_and_paths", (1,)),
+            ("case_4_v04_logger_consumer_and_edge_cases", (1,)),
+        ),
     ),
     "007": PlanSpec(
         plan_id="007",
@@ -217,6 +267,12 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         type_probe_rel="tools/dsh/probes/cosmokit-time-types.ts",
         upstream_license_rel="vendor/cosmokit/LICENSE",
         ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_constants_tz_and_date_number", (1,)),
+            ("case_2_v02_parse_time_and_fixed_clock_parse_date", (1,)),
+            ("case_3_v03_format_rounding_digits_and_template", (1,)),
+            ("case_4_v04_logger_console_real_and_fixed_clock", (1,)),
+        ),
     ),
     "008": PlanSpec(
         plan_id="008",
@@ -242,6 +298,12 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         type_probe_rel="tools/dsh/probes/cosmokit-binary-types.ts",
         upstream_license_rel="vendor/cosmokit/LICENSE",
         ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_is_predicates", (1,)),
+            ("case_2_binary_source_and_views", (1,)),
+            ("case_3_base64_hex_and_env_branches", (1,)),
+            ("case_4_schemastery_arraybuffer_consumer", (1,)),
+        ),
     ),
     "009": PlanSpec(
         plan_id="009",
@@ -277,6 +339,12 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         ),
         expected_vitest_total_count=17,
         ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_clone_graph_descriptors_and_specials", (1,)),
+            ("case_2_v02_sparse_arrays_nullable_and_undefined_keys", (1,)),
+            ("case_3_v03_volatile_cycles_dag_and_specials", (1,)),
+            ("case_4_v04_loader_two_layer_and_schemastery_clone", (1,)),
+        ),
     ),
     "010": PlanSpec(
         plan_id="010",
@@ -307,6 +375,12 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         type_probe_rel="tools/dsh/probes/cosmokit-index-types.ts",
         upstream_license_rel="vendor/cosmokit/LICENSE",
         ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_barrel_40_runtime_exports", (1,)),
+            ("case_2_v02_shared_state_across_consumers", (1,)),
+            ("case_3_v03_long_process_heap_lifecycle", (1,)),
+            ("case_4_v04_downstream_consumer_flows", (1,)),
+        ),
     ),
 }
 
@@ -981,22 +1055,127 @@ def classify_manifest_edges(pkg_json: dict[str, Any]) -> dict[str, list[dict[str
 
 def scan_ts_imports(source_text: str) -> list[dict[str, str]]:
     imports: list[dict[str, str]] = []
-    for line in source_text.splitlines():
-        stripped = line.strip()
-        if not stripped.startswith(("import ", "export ")):
-            continue
-        if re.match(r"^(import|export)\s+type\b", stripped):
-            kind = "type"
+    # Strip line/block comments outside quoted strings using loads_jsonc comment scanner pattern.
+    stripped_chars: list[str] = []
+    i = 0
+    n = len(source_text)
+    quote: str | None = None
+    while i < n:
+        ch = source_text[i]
+        if quote is not None:
+            stripped_chars.append(ch)
+            if ch == "\\" and i + 1 < n:
+                stripped_chars.append(source_text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+        elif ch in ("'", '"', "`"):
+            quote = ch
+            stripped_chars.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and source_text[i + 1] == "/":
+            i += 2
+            while i < n and source_text[i] not in "\r\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and source_text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (source_text[i] == "*" and source_text[i + 1] == "/"):
+                i += 1
+            i += 2
         else:
-            kind = "runtime"
-        m = re.search(r"""from\s+['"]([^'"]+)['"]""", stripped)
-        if m:
-            imports.append({"kind": kind, "specifier": m.group(1)})
+            stripped_chars.append(ch)
+            i += 1
+    clean_src = "".join(stripped_chars)
+
+    def _classify_clause(kw: str, clause: str) -> str:
+        c = clause.strip()
+        if re.match(r"^type\b", c):
+            return "type"
+        m_braces = re.fullmatch(r"\{([\s\S]*)\}", c)
+        if kw == "import" and m_braces:
+            items = [item.strip() for item in m_braces.group(1).split(",") if item.strip()]
+            if items and all(re.match(r"^type\s+[A-Za-z_$]", item) for item in items):
+                return "type"
+        return "runtime"
+
+    stmt_re = re.compile(
+        r"(?:^|[\n;])\s*(?:(import|export)\s+([\s\S]*?)\s+from\s+['\"]([^'\"]+)['\"]|import\s+['\"]([^'\"]+)['\"])",
+        re.MULTILINE,
+    )
+    for m in stmt_re.finditer(clean_src):
+        if m.group(4) is not None:
+            imports.append({"kind": "runtime", "specifier": m.group(4)})
         else:
-            m2 = re.match(r"""^import\s+['"]([^'"]+)['"]""", stripped)
-            if m2:
-                imports.append({"kind": kind, "specifier": m2.group(1)})
+            kw, clause, spec_str = m.group(1), m.group(2), m.group(3)
+            imports.append({"kind": _classify_clause(kw, clause), "specifier": spec_str})
     return imports
+
+
+def _build_workspace_entry_resolver(
+    repo: pathlib.Path,
+    commit: str,
+    manifests: list[str],
+    all_files_set: set[str],
+) -> dict[str, str]:
+    """Map workspace package names to pinned repo source entry files."""
+    pkg_dirs: dict[str, str] = {}
+    for man_rel in manifests:
+        pkg_json = json.loads(git_blob_bytes(repo, commit, man_rel).decode("utf-8"))
+        name = pkg_json.get("name")
+        if isinstance(name, str) and name:
+            pkg_dirs[name] = man_rel[: -len("/package.json")]
+
+    def _resolve_target(rel_hint: str) -> str | None:
+        norm = rel_hint.strip()
+        if norm.startswith("./"):
+            norm = norm[2:]
+        norm = norm.rstrip("/")
+        candidates = (
+            [norm]
+            if norm.endswith((".ts", ".tsx", ".mts", ".cts", ".js", ".mjs"))
+            else [f"{norm}/index.ts", f"{norm}.ts", f"{norm}/index.mts", f"{norm}/src/index.ts"]
+        )
+        for cand in candidates:
+            if cand in all_files_set:
+                return cand
+        return None
+
+    resolved: dict[str, str] = {}
+    if "tsconfig.base.json" in all_files_set:
+        ts_base = loads_jsonc(git_blob_bytes(repo, commit, "tsconfig.base.json").decode("utf-8"))
+        paths_cfg = ts_base.get("compilerOptions", {}).get("paths", {})
+        for alias, targets in paths_cfg.items():
+            if "*" in alias or not isinstance(targets, list) or not targets:
+                continue
+            hit = _resolve_target(str(targets[0]))
+            if hit:
+                resolved[alias] = hit
+    for pkg_name, pkg_dir in pkg_dirs.items():
+        if pkg_name not in resolved:
+            hit = _resolve_target(f"{pkg_dir}/src/index.ts") or _resolve_target(f"{pkg_dir}/src")
+            if hit:
+                resolved[pkg_name] = hit
+    return resolved
+
+
+def _resolve_repo_import(src_rel: str, spec_imp: str, ws_entries: Mapping[str, str]) -> str | None:
+    if spec_imp.startswith((".", "/")):
+        src_parent = "/".join(src_rel.split("/")[:-1])
+        resolved_parts: list[str] = []
+        for part in (f"{src_parent}/{spec_imp}" if src_parent else spec_imp).split("/"):
+            if not part or part == ".":
+                continue
+            if part == "..":
+                if resolved_parts:
+                    resolved_parts.pop()
+            else:
+                resolved_parts.append(part)
+        return "/".join(resolved_parts)
+    if spec_imp in ws_entries:
+        return ws_entries[spec_imp]
+    return None
 
 
 def _entry_applies_to_plan(entry: dict[str, Any], plan_id: str) -> bool:
@@ -1041,23 +1220,44 @@ def verify_barrel_reexports(
 
     child_ts_cache: dict[str, str] = {}
     child_at_cache: dict[str, str] = {}
+    child_blob_cache: dict[str, str] = {}
+    child_map_cache: dict[str, dict[str, Any]] = {}
 
-    def load_child(mod_name: str, src_plan: str, src_blob: str) -> tuple[str, str]:
+    def verify_child_provenance(mod_name: str, src_plan: str, src_blob: str) -> tuple[str, str, dict[str, Any]]:
+        child_ts_rel = f"vendor/cosmokit/src/{mod_name}.ts"
+        child_at_rel = f"vendor/cosmokit/src/{mod_name}.at"
+        lock_leaf = lock.get("leaves", {}).get(src_plan)
+        if not lock_leaf or lock_leaf.get("source") != child_ts_rel or lock_leaf.get("source_blob") != src_blob:
+            raise VerifyError(f"barrel map child mismatch for `{mod_name}` (plan {src_plan})")
+        if child_ts_rel not in child_blob_cache:
+            child_blob_cache[child_ts_rel] = git_blob_hash(repo, commit, child_ts_rel)
+        actual_blob = child_blob_cache[child_ts_rel]
+        if actual_blob != src_blob:
+            raise VerifyError(f"barrel child blob mismatch `{child_ts_rel}`: {actual_blob} != {src_blob}")
         if mod_name not in child_ts_cache:
-            child_ts_rel = f"vendor/cosmokit/src/{mod_name}.ts"
-            child_at_rel = f"vendor/cosmokit/src/{mod_name}.at"
-            lock_leaf = lock.get("leaves", {}).get(src_plan)
-            if not lock_leaf or lock_leaf.get("source") != child_ts_rel or lock_leaf.get("source_blob") != src_blob:
-                raise VerifyError(f"barrel map child mismatch for `{mod_name}` (plan {src_plan})")
-            actual_blob = git_blob_hash(repo, commit, child_ts_rel)
-            if actual_blob != src_blob:
-                raise VerifyError(f"barrel child blob mismatch `{child_ts_rel}`: {actual_blob} != {src_blob}")
             child_at_path = root / child_at_rel
             if not child_at_path.is_file():
                 raise VerifyError(f"missing barrel child Auto source `{child_at_path}`")
             child_ts_cache[mod_name] = git_blob_bytes(repo, commit, child_ts_rel).decode("utf-8")
             child_at_cache[mod_name] = _strip_auto_line_comments(child_at_path.read_text(encoding="utf-8"))
-        return child_ts_cache[mod_name], child_at_cache[mod_name]
+        map_rel = lock_leaf.get("map", "")
+        if map_rel not in child_map_cache:
+            child_map_path = root / map_rel
+            if not child_map_path.is_file():
+                raise VerifyError(f"missing child symbol map `{child_map_path}` for plan {src_plan}")
+            child_map_cache[map_rel] = tomllib.loads(child_map_path.read_text(encoding="utf-8"))
+        return child_ts_cache[mod_name], child_at_cache[mod_name], child_map_cache[map_rel]
+
+    def _child_map_owns_symbol(child_map: dict[str, Any], src_plan: str, up_full: str, up_leaf: str) -> bool:
+        ns_prefix = f"{up_leaf}."
+        for cs in child_map.get("symbols", []):
+            if not _entry_applies_to_plan(cs, src_plan):
+                continue
+            cs_up = cs.get("upstream", "")
+            cs_leaf = cs_up.split(".")[-1]
+            if cs_up == up_full or cs_leaf == up_leaf or cs_up.startswith(ns_prefix):
+                return True
+        return False
 
     checked: list[str] = []
     runtime_count = 0
@@ -1072,7 +1272,12 @@ def verify_barrel_reexports(
         src_plan = str(entry["source_plan"])
         src_blob = entry["source_blob"]
         src_target = entry.get("source_target", tgt_leaf)
-        child_ts, child_at = load_child(src_mod, src_plan, src_blob)
+        child_ts, child_at, child_map = verify_child_provenance(src_mod, src_plan, src_blob)
+        if not _child_map_owns_symbol(child_map, src_plan, up_full, up_leaf):
+            raise VerifyError(
+                f"barrel symbol `{up_full}` claims source_plan `{src_plan}` on `{src_mod}`, "
+                f"but child map does not bind `{up_full}` under plan `{src_plan}`"
+            )
         if not re.search(rf"\bexport\b[\s\S]{{0,80}}\b{re.escape(up_leaf)}\b", child_ts):
             raise VerifyError(f"upstream export `{up_full}` not found in `vendor/cosmokit/src/{src_mod}.ts`")
         bound = reexport_bindings.get(tgt_leaf)
@@ -1097,7 +1302,7 @@ def verify_barrel_reexports(
         tgt_leaf = entry["target"]
         src_plan = str(entry["source_plan"])
         src_blob = entry["source_blob"]
-        _, child_at = load_child(src_mod, src_plan, src_blob)
+        _, child_at, _ = verify_child_provenance(src_mod, src_plan, src_blob)
         bound = reexport_bindings.get(tgt_leaf)
         if not bound or bound[0] != src_mod:
             raise VerifyError(f"barrel type/helper re-export `{src_mod}.{tgt_leaf}` missing in `{spec.target_rel}`")
@@ -1240,10 +1445,15 @@ def check_source(
             f"vendor manifest count mismatch: got {by_prefix.get('vendor', 0)}, expected {expected_vendor}"
         )
 
-    # Verify all 4 R1 leaves in lock exist at exact blob hashes and inspect static imports.
+    all_files_set = set(all_files)
+    ws_entries = _build_workspace_entry_resolver(repo, commit, manifests, all_files_set)
+
+    # Verify all leaves in lock exist at exact blob hashes and inspect static/workspace imports.
     leaves_report: dict[str, Any] = {}
+    unique_sources: dict[str, list[str]] = {}
     for leaf_id, leaf_cfg in sorted((lock.get("leaves") or {}).items()):
         src_rel = leaf_cfg["source"]
+        unique_sources.setdefault(src_rel, []).append(leaf_id)
         src_blob = git_blob_hash(repo, commit, src_rel)
         if src_blob != leaf_cfg["source_blob"]:
             raise VerifyError(
@@ -1252,6 +1462,7 @@ def check_source(
         src_text = git_blob_bytes(repo, commit, src_rel).decode("utf-8")
         static_imports = scan_ts_imports(src_text)
         runtime_imports = [imp["specifier"] for imp in static_imports if imp.get("kind") == "runtime"]
+        type_imports = [imp["specifier"] for imp in static_imports if imp.get("kind") == "type"]
         if "expected_static_imports" in leaf_cfg:
             expected_imps = list(leaf_cfg["expected_static_imports"])
             if runtime_imports != expected_imps:
@@ -1259,6 +1470,18 @@ def check_source(
                     f"leaf {leaf_id} runtime imports mismatch for `{src_rel}`: "
                     f"got {runtime_imports}, expected {expected_imps}"
                 )
+        if "expected_type_imports" in leaf_cfg:
+            expected_type_imps = list(leaf_cfg["expected_type_imports"])
+            if type_imports != expected_type_imps:
+                raise VerifyError(
+                    f"leaf {leaf_id} type imports mismatch for `{src_rel}`: "
+                    f"got {type_imports}, expected {expected_type_imps}"
+                )
+        resolved_runtime_edges: list[str] = []
+        for spec_imp in runtime_imports:
+            resolved = _resolve_repo_import(src_rel, spec_imp, ws_entries)
+            if resolved is not None and resolved not in resolved_runtime_edges:
+                resolved_runtime_edges.append(resolved)
         if "depends_on" in leaf_cfg:
             all_leaves = lock.get("leaves") or {}
             dep_sources: list[str] = []
@@ -1266,25 +1489,16 @@ def check_source(
                 if dep_id not in all_leaves:
                     raise VerifyError(f"leaf {leaf_id} depends on unknown lock leaf `{dep_id}`")
                 dep_sources.append(all_leaves[dep_id]["source"])
-            src_parent = posixpath_dirname = "/".join(src_rel.split("/")[:-1])
-            for spec_imp in runtime_imports:
-                if not spec_imp.startswith((".", "/")):
-                    continue
-                resolved_parts: list[str] = []
-                for part in (f"{src_parent}/{spec_imp}" if src_parent else spec_imp).split("/"):
-                    if not part or part == ".":
-                        continue
-                    if part == "..":
-                        if resolved_parts:
-                            resolved_parts.pop()
-                    else:
-                        resolved_parts.append(part)
-                resolved = "/".join(resolved_parts)
+            for resolved in resolved_runtime_edges:
                 if resolved not in dep_sources:
                     raise VerifyError(
-                        f"leaf {leaf_id} relative import `{spec_imp}` resolved to `{resolved}`, "
+                        f"leaf {leaf_id} runtime import resolved to `{resolved}`, "
                         f"missing from declared depends_on sources {dep_sources}"
                     )
+        elif resolved_runtime_edges:
+            raise VerifyError(
+                f"leaf {leaf_id} has repo runtime imports {resolved_runtime_edges} but declares no `depends_on`"
+            )
         pkg_dir = src_rel.split("/src/", 1)[0] if "/src/" in src_rel else ""
         manifest_rel = f"{pkg_dir}/package.json" if pkg_dir else ""
         manifest_edges: dict[str, Any] = {}
@@ -1307,6 +1521,9 @@ def check_source(
             "source": src_rel,
             "source_blob": src_blob,
             "static_imports": static_imports,
+            "runtime_imports": runtime_imports,
+            "type_imports": type_imports,
+            "resolved_runtime_edges": resolved_runtime_edges,
             "manifest_edges": manifest_edges,
         }
 
@@ -1401,6 +1618,8 @@ def check_source(
         "total_manifests": len(manifests),
         "counts_by_prefix": by_prefix,
         "excluded_package_jsons": excluded_pkg_jsons,
+        "unique_source_count": len(unique_sources),
+        "unique_sources": unique_sources,
         "leaves": leaves_report,
     }
     graph_path = out_dir / "workspace-graph.json"
@@ -1417,6 +1636,7 @@ def check_source(
         "checked_symbols": checked_symbols,
         "target_sha256": sha256_file(auto_src_path),
         "target_test_sha256": sha256_file(auto_test_path),
+        "unique_source_count": len(unique_sources),
         "workspace_graph_path": str(graph_path),
     }
     (out_dir / "source-check.json").write_text(json.dumps(check_payload, indent=2), encoding="utf-8")
@@ -1447,42 +1667,284 @@ def extract_git_archive(repo: pathlib.Path, commit: str, dest: pathlib.Path) -> 
                 target.write_bytes(extracted.read())
 
 
-def parse_trace_output(stdout: str, expected_cases: int) -> tuple[list[dict[str, Any]], list[str]]:
+def _reject_dup_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise VerifyError(f"duplicate JSON key `{key}` in trace payload")
+        out[key] = val
+    return out
+
+
+def _reject_nonstandard_json_constant(token: str) -> Any:
+    raise VerifyError(f"non-standard JSON constant `{token}` in trace payload")
+
+
+def _strict_json_loads(raw_json: str) -> Any:
+    try:
+        return json.loads(
+            raw_json,
+            object_pairs_hook=_reject_dup_json_keys,
+            parse_constant=_reject_nonstandard_json_constant,
+        )
+    except VerifyError:
+        raise
+    except json.JSONDecodeError as exc:
+        raise VerifyError(f"invalid JSON in trace payload: {exc}") from exc
+
+
+def parse_trace_output(
+    stdout: str,
+    expected_cases: int,
+    *,
+    expected_case_names: Sequence[str] | None = None,
+    expected_case_steps: Mapping[str, Sequence[int]] | Sequence[tuple[str, Sequence[int]]] | None = None,
+    allowed_aux_trace_cases: Sequence[str] | None = None,
+    required_payload_keys: Sequence[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
     traces: list[dict[str, Any]] = []
     passed_cases: list[str] = []
+    passed_set: set[str] = set()
+    steps_by_case: dict[str, list[int]] = {}
     all_pass_count: int | None = None
     for raw in stdout.splitlines():
         line = raw.strip()
+        if not line:
+            continue
         if line.startswith("TRACE|"):
-            traces.append(json.loads(line[len("TRACE|") :]))
+            if all_pass_count is not None:
+                raise VerifyError("unexpected TRACE| after ALL_SPEC_PASS|")
+            obj = _strict_json_loads(line[len("TRACE|") :])
+            if not isinstance(obj, dict):
+                raise VerifyError("TRACE| payload must be a JSON object")
+            case_name = obj.get("case")
+            if not isinstance(case_name, str) or not case_name:
+                raise VerifyError(f"TRACE| missing non-empty string `case`: {obj}")
+            step = obj.get("step")
+            if isinstance(step, bool) or not isinstance(step, int) or step < 1:
+                raise VerifyError(f"TRACE| invalid positive integer `step` for `{case_name}`: {step!r}")
+            extra_keys = set(obj.keys()) - {"case", "step"}
+            if not extra_keys:
+                raise VerifyError(
+                    f"TRACE| missing payload fields beyond `case`/`step` in `{case_name}` step {step}"
+                )
+            if required_payload_keys:
+                missing_keys = [rk for rk in required_payload_keys if rk not in obj]
+                if missing_keys:
+                    raise VerifyError(
+                        f"TRACE| `{case_name}` step {step} missing required payload key(s): {missing_keys}"
+                    )
+            if case_name in passed_set:
+                raise VerifyError(f"unexpected TRACE| after CASE_PASS|{case_name}")
+            prev_steps = steps_by_case.setdefault(case_name, [])
+            if step in prev_steps:
+                raise VerifyError(f"duplicate trace step {step} for `{case_name}`")
+            if prev_steps and step <= prev_steps[-1]:
+                raise VerifyError(f"out-of-order trace step {step} after {prev_steps[-1]} for `{case_name}`")
+            prev_steps.append(step)
+            traces.append(obj)
         elif line.startswith("CASE_PASS|"):
-            passed_cases.append(line[len("CASE_PASS|") :])
+            if all_pass_count is not None:
+                raise VerifyError("unexpected CASE_PASS| after ALL_SPEC_PASS|")
+            case_name = line[len("CASE_PASS|") :]
+            if not case_name:
+                raise VerifyError("empty case name in CASE_PASS|")
+            if case_name in passed_set:
+                raise VerifyError(f"duplicate CASE_PASS|{case_name}")
+            if not steps_by_case.get(case_name):
+                raise VerifyError(f"CASE_PASS|{case_name} emitted with zero TRACE| rows")
+            passed_set.add(case_name)
+            passed_cases.append(case_name)
         elif line.startswith("ALL_SPEC_PASS|"):
-            all_pass_count = int(line.split("|", 1)[1])
+            if all_pass_count is not None:
+                raise VerifyError("duplicate ALL_SPEC_PASS| marker")
+            raw_cnt = line.split("|", 1)[1]
+            try:
+                all_pass_count = int(raw_cnt)
+            except ValueError as exc:
+                raise VerifyError(f"invalid ALL_SPEC_PASS| count `{raw_cnt}`") from exc
+        elif line.startswith("LIFECYCLE_METRICS|"):
+            metrics = _strict_json_loads(line[len("LIFECYCLE_METRICS|") :])
+            if not isinstance(metrics, dict):
+                raise VerifyError("LIFECYCLE_METRICS| payload must be a JSON object")
     if not traces:
         raise VerifyError("trace output was empty")
     if all_pass_count != expected_cases or len(passed_cases) != expected_cases:
         raise VerifyError(
             f"spec cases incomplete: passed={len(passed_cases)}, marker={all_pass_count}, expected={expected_cases}"
         )
+    aux_set = set(allowed_aux_trace_cases or ())
+    unclosed = [c for c in steps_by_case if c not in passed_set and c not in aux_set]
+    if unclosed:
+        raise VerifyError(f"trace case(s) without matching CASE_PASS|: {unclosed}")
+    missing_aux = [c for c in (allowed_aux_trace_cases or ()) if c not in steps_by_case]
+    if missing_aux:
+        raise VerifyError(f"missing expected auxiliary trace case(s): {missing_aux}")
+    if expected_case_names is not None and passed_cases != list(expected_case_names):
+        raise VerifyError(
+            f"case list/order mismatch: got {passed_cases}, expected {list(expected_case_names)}"
+        )
+    if expected_case_steps is not None:
+        exp_map = (
+            {str(k): list(v) for k, v in expected_case_steps.items()}
+            if isinstance(expected_case_steps, Mapping)
+            else {str(k): list(v) for k, v in expected_case_steps}
+        )
+        if set(steps_by_case.keys()) != set(exp_map.keys()):
+            raise VerifyError(
+                f"trace case set mismatch: got {sorted(steps_by_case.keys())}, expected {sorted(exp_map.keys())}"
+            )
+        for cname, exp_steps in exp_map.items():
+            if steps_by_case.get(cname) != exp_steps:
+                raise VerifyError(
+                    f"step sequence mismatch for `{cname}`: got {steps_by_case.get(cname)}, expected {exp_steps}"
+                )
     return traces, passed_cases
+
+
+def _json_kind(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "boolean"
+    if isinstance(val, (int, float)):
+        return "number"
+    if isinstance(val, str):
+        return "string"
+    if isinstance(val, list):
+        return "array"
+    if isinstance(val, dict):
+        return "object"
+    return type(val).__name__
+
+
+def _first_json_value_diff(ts_val: Any, auto_val: Any, path: str) -> dict[str, Any] | None:
+    ts_kind = _json_kind(ts_val)
+    auto_kind = _json_kind(auto_val)
+    if ts_kind != auto_kind:
+        return {
+            "path": path,
+            "reason": "type mismatch",
+            "ts_type": ts_kind,
+            "auto_type": auto_kind,
+            "ts_value": ts_val,
+            "auto_value": auto_val,
+        }
+    if ts_kind == "number":
+        if not (math.isfinite(ts_val) and math.isfinite(auto_val)):
+            return {
+                "path": path,
+                "reason": "non-finite number",
+                "ts_type": ts_kind,
+                "auto_type": auto_kind,
+                "ts_value": ts_val,
+                "auto_value": auto_val,
+            }
+        equal = (
+            ts_val == auto_val
+            if (isinstance(ts_val, int) and isinstance(auto_val, int))
+            else float(ts_val) == float(auto_val)
+        )
+        if not equal:
+            return {
+                "path": path,
+                "reason": "value mismatch",
+                "ts_type": ts_kind,
+                "auto_type": auto_kind,
+                "ts_value": ts_val,
+                "auto_value": auto_val,
+            }
+        return None
+    if ts_kind in ("null", "boolean", "string"):
+        if ts_val != auto_val:
+            return {
+                "path": path,
+                "reason": "value mismatch",
+                "ts_type": ts_kind,
+                "auto_type": auto_kind,
+                "ts_value": ts_val,
+                "auto_value": auto_val,
+            }
+        return None
+    if ts_kind == "array":
+        for idx in range(min(len(ts_val), len(auto_val))):
+            sub = _first_json_value_diff(ts_val[idx], auto_val[idx], f"{path}[{idx}]")
+            if sub is not None:
+                return sub
+        if len(ts_val) != len(auto_val):
+            return {
+                "path": path,
+                "reason": "array length mismatch",
+                "ts_type": "array",
+                "auto_type": "array",
+                "ts_value": len(ts_val),
+                "auto_value": len(auto_val),
+            }
+        return None
+    if ts_kind == "object":
+        keys_order = list(ts_val.keys())
+        if path == "$":
+            head = [k for k in ("case", "step") if k in ts_val]
+            keys_order = head + [k for k in keys_order if k not in head]
+        for key in keys_order:
+            sub_path = f"{path}.{key}"
+            if key not in auto_val:
+                return {
+                    "path": sub_path,
+                    "reason": "missing key in auto",
+                    "ts_type": _json_kind(ts_val[key]),
+                    "auto_type": "missing",
+                    "ts_value": ts_val[key],
+                    "auto_value": None,
+                }
+            sub = _first_json_value_diff(ts_val[key], auto_val[key], sub_path)
+            if sub is not None:
+                return sub
+        for key in auto_val.keys():
+            if key not in ts_val:
+                return {
+                    "path": f"{path}.{key}",
+                    "reason": "extra key in auto",
+                    "ts_type": "missing",
+                    "auto_type": _json_kind(auto_val[key]),
+                    "ts_value": None,
+                    "auto_value": auto_val[key],
+                }
+        return None
+    if ts_val != auto_val:
+        return {
+            "path": path,
+            "reason": "value mismatch",
+            "ts_type": ts_kind,
+            "auto_type": auto_kind,
+            "ts_value": ts_val,
+            "auto_value": auto_val,
+        }
+    return None
 
 
 def first_trace_diff(ts_traces: list[dict[str, Any]], auto_traces: list[dict[str, Any]]) -> dict[str, Any] | None:
     limit = min(len(ts_traces), len(auto_traces))
     for idx in range(limit):
-        if ts_traces[idx] != auto_traces[idx]:
+        val_diff = _first_json_value_diff(ts_traces[idx], auto_traces[idx], "$")
+        if val_diff is not None:
             return {
                 "trace_index": idx,
                 "case": ts_traces[idx].get("case") or auto_traces[idx].get("case"),
                 "step": ts_traces[idx].get("step"),
+                **val_diff,
                 "ts": ts_traces[idx],
                 "auto": auto_traces[idx],
             }
     if len(ts_traces) != len(auto_traces):
         return {
             "trace_index": limit,
+            "path": "$",
             "reason": "trace count mismatch",
+            "ts_type": "array",
+            "auto_type": "array",
+            "ts_value": len(ts_traces),
+            "auto_value": len(auto_traces),
             "ts_count": len(ts_traces),
             "auto_count": len(auto_traces),
         }
@@ -1754,7 +2216,19 @@ def compare(
         ts_proc = run_cmd(ts_cmd, cwd=work_tmp if use_probe_runner else rc_dir)
         if ts_proc.returncode != 0:
             raise VerifyError(f"TS trace driver failed (exit {ts_proc.returncode}):\n{ts_proc.stdout}\n{ts_proc.stderr}")
-        ts_traces, ts_cases = parse_trace_output(ts_proc.stdout, spec.expected_auto_cases)
+        expected_case_names = (
+            [name for name, _ in spec.expected_case_steps if name not in spec.expected_aux_trace_cases]
+            if spec.expected_case_steps
+            else None
+        )
+        ts_traces, ts_cases = parse_trace_output(
+            ts_proc.stdout,
+            spec.expected_auto_cases,
+            expected_case_names=expected_case_names,
+            expected_case_steps=spec.expected_case_steps or None,
+            allowed_aux_trace_cases=spec.expected_aux_trace_cases or None,
+            required_payload_keys=spec.required_trace_keys or None,
+        )
 
         # Build isolated Auto package importing verbatim repo module & spec.
         auto_pkg = work_tmp / "auto-pkg"
@@ -1816,7 +2290,14 @@ def compare(
                 f"Auto verify binary failed (exit={run_proc.returncode}, value={auto_ret}):\n"
                 f"{run_proc.stdout}\n{run_proc.stderr}"
             )
-        auto_traces, auto_cases = parse_trace_output(run_proc.stdout, spec.expected_auto_cases)
+        auto_traces, auto_cases = parse_trace_output(
+            run_proc.stdout,
+            spec.expected_auto_cases,
+            expected_case_names=expected_case_names,
+            expected_case_steps=spec.expected_case_steps or None,
+            allowed_aux_trace_cases=spec.expected_aux_trace_cases or None,
+            required_payload_keys=spec.required_trace_keys or None,
+        )
 
         diff = first_trace_diff(ts_traces, auto_traces)
         receipt = {

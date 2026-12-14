@@ -154,11 +154,12 @@ class Plan010CosmokitIndexVerificationTest(unittest.TestCase):
     def test_v04_r2a_completeness_no_double_count_and_vitest_ledger(self) -> None:
         lock = tomllib.loads((REPO_ROOT / "upstream" / "dsh.lock").read_text(encoding="utf-8"))
         leaves = lock["leaves"]
-        self.assertEqual(sorted(leaves.keys()), [f"{i:03d}" for i in range(1, 11)])
+        expected_ids = {f"{i:03d}" for i in range(1, 11)}
+        self.assertTrue(expected_ids.issubset(leaves.keys()), msg=f"missing baseline leaves: {expected_ids - set(leaves.keys())}")
         cosmokit_sources = {
             leaf["source"]
-            for lid, leaf in leaves.items()
-            if int(lid) >= 3
+            for leaf in leaves.values()
+            if leaf["source"].startswith("vendor/cosmokit/src/")
         }
         self.assertEqual(
             cosmokit_sources,
@@ -172,6 +173,9 @@ class Plan010CosmokitIndexVerificationTest(unittest.TestCase):
                 "vendor/cosmokit/src/index.ts",
             },
         )
+        # 008 and 009 both target types.ts without inflating unique source file count.
+        self.assertEqual(leaves["008"]["source"], "vendor/cosmokit/src/types.ts")
+        self.assertEqual(leaves["009"]["source"], "vendor/cosmokit/src/types.ts")
         types_map = tomllib.loads((REPO_ROOT / "upstream" / "maps" / "vendor" / "cosmokit" / "src" / "types.toml").read_text(encoding="utf-8"))
         va = types_map["vitest_attribution"]
         self.assertEqual(va["total_tests"], 17)

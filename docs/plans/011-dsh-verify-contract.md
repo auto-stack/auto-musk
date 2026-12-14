@@ -88,18 +88,28 @@ python -B -m unittest -v tests/test_dsh_011_verify_contract.py
 
 工作树 `D:/autostack/.wt/musk-011/auto-musk`，分支 `plan-011-dev`。Flash 指 DeepSeek Flash。按任务号登记，交接须附冻结输入、预期输出和允许改动的文件。未定型分支返回 T-01。
 
-- [ ] T-01 核心负责人，前置 010 已交付并已有本轮复核记录。定型逐案轨迹契约，检查现有 10 组合法输出和公共接口。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 Flash，前置 T-01。仅改测试和探针，使用复核报告附录复现七个反例，给解析、比较和同模块第二条来源写失败输入，整理每案名称和步骤，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。改 parse_trace_output、first_trace_diff、load_child、check_source 与 010 清单断言，核验跨包注册。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
-- [ ] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，仅补已冻结的轨迹字段声明与诊断路径测试，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
-- [ ] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
+- [x] T-01 核心负责人，前置 010 已交付并已有本轮复核记录。定型逐案轨迹契约，检查现有 10 组合法输出和公共接口。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 Flash，前置 T-01。仅改测试和探针，使用复核报告附录复现七个反例，给解析、比较和同模块第二条来源写失败输入，整理每案名称和步骤，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。改 parse_trace_output、first_trace_diff、load_child、check_source 与 010 清单断言，核验跨包注册。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
+- [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，仅补已冻结的轨迹字段声明与诊断路径测试，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
+- [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
 - [ ] T-06 独立复审，前置 T-05。让双端同时漏步、同模块首条正确后条造假，验证外层失败。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
 - [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-011 r1，outcome: pass，next: work T-01。当前为草案，实施与独立复审待执行。
+- 2026-12-14，stage: work（T-01～T-05）：
+  - T-01 逐案步序清点与合同选择：`002`～`010` 的 `TRACE|` 案名与 `CASE_PASS|` 一一对应；`001`（`deque.spec.at` 与 `TS_DEQUE_DRIVER`）在第 5 组额外发出 `t02_equal_content_trace`（steps 1..5）并由 `test_dsh_001_deque.py` 锁定 `len(auto_cases)==8`。采取不改历史 `001` 测试与规格的边界方案：在 `PlanSpec` 增设 `expected_aux_trace_cases=("t02_equal_content_trace",)`，仅对显式声明的子轨迹放行无独立 `CASE_PASS|`，同时仍对其 `expected_case_steps` 严格核对；对 `002`～`010` 及任何未声明子轨迹一律拒绝缺 `CASE_PASS|`。
+  - T-02～T-05 实施：强化 `tools/dsh/verify.py`（`_strict_json_loads`、`parse_trace_output`、类型严格递归 `first_trace_diff`、`verify_barrel_reexports` 逐条校验子模块 blob 与子映射 `source_plan`、`scan_ts_imports` `import { type ... }` 与多行导入解析、`check_source` 读取 `tsconfig.base.json` 工作区包入口解析与 `unique_source_count` 去重），将 `tests/test_dsh_010_cosmokit_index.py` 改为子集与 `vendor/cosmokit/src/` 路径计数断言，并新增 `tests/test_dsh_011_verify_contract.py`（覆盖 `V-01`～`V-04` 及附录 7 项诊断反例）。
+  - 实测：`check-source 001`～`010` 与 `compare 001`～`010` 全部通过（`first_diff=null`）；`python -B -m unittest -v tests/test_dsh_011_verify_contract.py` 4/4 OK；`python -B -m unittest discover -s tests -p "test_dsh_*.py" -v` `Ran 76 tests in 4876.891s — OK`。已同步 `SD-01`（`docs/designs/014-native-harness.md`）。待进入 `T-06` 独立复审。
 
-## 10. 待澄清事项
+## 10. 待澄清事项与 001～010 探针常量/占位清点
 
-若旧探针从未记录某项性质，先补真实观测或登记未测。避免以填充常量恢复通过。T-01 负责人以真实调用结果和失败诊断决定放行范围，影响契约时先修订计划。
+1. **历史探针中的常量与同值替代（已清点并路由至后续修复计划，本计划仅捕获不粉饰）**：
+   - `vendor/cosmokit/tests/misc.spec.at:277`（`"alias_same":true` 手写 `valueMap === mapValues` 结果）→ 路由 `PLAN-013`（函数身份与别名机制）。
+   - `vendor/cosmokit/tests/string.spec.at:156`（`camelize == camel_case` 以返回值代替函数引用身份）→ 路由 `PLAN-013`。
+   - `tools/dsh/probes/cosmokit-time.ts:137`（`Math.trunc(Time.parseTime(s))` 截断小数）与 `vendor/cosmokit/tests/time.spec.at:231`（`"locale_tag_present":true`）→ 路由 `PLAN-014`。
+   - `vendor/cosmokit/tests/clone-equality.spec.at:81`（`getter_calls = 0` 未接到真实可调用访问器）→ 路由 `PLAN-016`。
+   - `tools/dsh/probes/cosmokit-index.ts:217-218`（`flat_live: true, slots_reused: true` TS 侧常量）→ 路由 `PLAN-017`。
+2. **审计 7 项双端差异诊断反例去向**：均已在 `tests/test_dsh_011_verify_contract.py::test_v04_subprocess_nonzero_and_seven_audit_counterexamples` 通过 `node --experimental-transform-types` 与 `auto.exe` (`engine="a2r"`) + `verify.first_trace_diff` 实证捕获（只证验证器可检出，不计产品兼容）：前 3 项（`Time.format(1.5)`、`Time.template(NaN)`、`Time.getDateNumber(NaN)`）交 `PLAN-014`，中间 2 项（`fromBase64('-_8=')`、`fromHex` 无 Buffer）交 `PLAN-015`，`URL` IPv6 交 `PLAN-016`，`createVolatile([,1])` 稀疏空槽交 `PLAN-012`。
