@@ -438,25 +438,14 @@ fn main() int {
             auto_traces, auto_cases = verify.parse_trace_output(auto_proc.stdout, 7)
             self.assertEqual(ts_cases, auto_cases)
 
-            expected_diffs = [
-                (5, "url_ipv6_eq", True, False),
-            ]
-            for idx, cname, exp_ts, exp_auto in expected_diffs:
-                d = verify.first_trace_diff([ts_traces[idx]], [auto_traces[idx]])
-                self.assertIsNotNone(d, msg=f"counterexample {cname} expected to be detected by verify.first_trace_diff")
-                assert d is not None
-                self.assertEqual(d["case"], cname)
-                self.assertEqual(d["path"], "$.val")
-                self.assertEqual(d["ts_value"], exp_ts)
-                self.assertEqual(d["auto_value"], exp_auto)
-
-            # Counterexamples #1-#3 (PLAN-014), #4-#5 (PLAN-015), and #7 (PLAN-012) resolved cleanly.
+            # All 7 audit counterexamples (#1-#7) resolved cleanly across PLAN-012..PLAN-016.
             resolved_cases = [
                 (0, "format_frac", "1.5ms"),
                 (1, "template_invalid", "NaN-NaN"),
                 (2, "date_number_invalid", "NaN"),
                 (3, "from_base64_urlsafe", "fbff"),
                 (4, "from_hex_fallback", "0aff0f"),
+                (5, "url_ipv6_eq", True),
                 (6, "volatile_sparse_hole", False),
             ]
             for idx, cname, expected_val in resolved_cases:

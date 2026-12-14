@@ -479,19 +479,174 @@ pub fn hex_to_array_buffer(source Str) JsVal {
     return Binary.from_hex(source)
 }
 
-fn find_int_idx(xs List<int>, target int) int {
+const GRAPH_HASH_MOD int = 33554393
+
+var _clone_cache_lookups int = 0
+var _clone_cache_comparisons int = 0
+var _clone_cache_hash_mask int = -1
+var _deep_eq_ancestors_lookups int = 0
+var _deep_eq_ancestors_comparisons int = 0
+
+pub fn clone_cache_reset_stats() void {
+    _clone_cache_lookups = 0
+    _clone_cache_comparisons = 0
+    _deep_eq_ancestors_lookups = 0
+    _deep_eq_ancestors_comparisons = 0
+}
+
+pub fn clone_cache_lookups() int {
+    return _clone_cache_lookups
+}
+
+pub fn clone_cache_comparisons() int {
+    return _clone_cache_comparisons
+}
+
+pub fn clone_cache_set_hash_mask(mask int) void {
+    _clone_cache_hash_mask = mask
+}
+
+pub fn deep_eq_ancestors_lookups() int {
+    return _deep_eq_ancestors_lookups
+}
+
+pub fn deep_eq_ancestors_comparisons() int {
+    return _deep_eq_ancestors_comparisons
+}
+
+fn graph_pos_mod(x int, m int) int {
+    var r = x % m
+    if r < 0 {
+        r = r + m
+    }
+    return r
+}
+
+// Mix container_id using overflow-safe arithmetic (33554393 * 37 + 33554393 < i32::MAX).
+fn hash_container_id(cid int) int {
+    var c = graph_pos_mod(cid, GRAPH_HASH_MOD)
+    var h = (c * 31 + 17) % GRAPH_HASH_MOD
+    h = (h * 37 + c + 13) % GRAPH_HASH_MOD
+    if _clone_cache_hash_mask >= 0 {
+        return h % (_clone_cache_hash_mask + 1)
+    }
+    return h
+}
+
+// O(1) separate-chaining container_id -> cloned JsVal map helpers for `clone`.
+// Operates directly on caller-owned List buffers so recursive calls share the same table in place.
+fn make_hash_buckets(cap int) List<int> {
+    var b = List<int>.new()
     var i = 0
-    var n = xs.len()
-    while i < n {
-        if xs.get(i) == target {
-            return i
-        }
+    while i < cap {
+        b.push(-1)
         i = i + 1
+    }
+    return b
+}
+
+fn id_table_rehash_in_place(buckets List<int>, keys List<int>, nexts List<int>) void {
+    var old_cap = buckets.len()
+    var new_cap = old_cap * 2
+    var i = 0
+    while i < old_cap {
+        buckets.set(i, -1)
+        i = i + 1
+    }
+    while i < new_cap {
+        buckets.push(-1)
+        i = i + 1
+    }
+    var sz = keys.len()
+    var k = 0
+    while k < sz {
+        var b = graph_pos_mod(hash_container_id(keys.get(k)), new_cap)
+        nexts.set(k, buckets.get(b))
+        buckets.set(b, k)
+        k = k + 1
+    }
+}
+
+fn ref_map_get_idx(buckets List<int>, keys List<int>, nexts List<int>, cid int) int {
+    _clone_cache_lookups = _clone_cache_lookups + 1
+    var b = graph_pos_mod(hash_container_id(cid), buckets.len())
+    var cur = buckets.get(b)
+    while cur >= 0 {
+        _clone_cache_comparisons = _clone_cache_comparisons + 1
+        if keys.get(cur) == cid {
+            return cur
+        }
+        cur = nexts.get(cur)
     }
     return -1
 }
 
-fn clone_with_refs(source JsVal, ref_ids List<int>, ref_vals List<JsVal>) JsVal {
+fn ref_map_insert(buckets List<int>, keys List<int>, vals List<JsVal>, nexts List<int>, cid int, cloned JsVal) void {
+    var n_buckets = buckets.len()
+    var sz = keys.len()
+    if (sz + 1) * 4 >= n_buckets * 3 {
+        id_table_rehash_in_place(buckets, keys, nexts)
+    }
+    var b = graph_pos_mod(hash_container_id(cid), buckets.len())
+    var idx = keys.len()
+    keys.push(cid)
+    vals.push(cloned)
+    nexts.push(buckets.get(b))
+    buckets.set(b, idx)
+}
+
+fn anc_contains(buckets List<int>, keys List<int>, nexts List<int>, cid int) bool {
+    _deep_eq_ancestors_lookups = _deep_eq_ancestors_lookups + 1
+    var b = graph_pos_mod(hash_container_id(cid), buckets.len())
+    var cur = buckets.get(b)
+    while cur >= 0 {
+        _deep_eq_ancestors_comparisons = _deep_eq_ancestors_comparisons + 1
+        if keys.get(cur) == cid {
+            return true
+        }
+        cur = nexts.get(cur)
+    }
+    return false
+}
+
+fn anc_add(buckets List<int>, keys List<int>, nexts List<int>, cid int) void {
+    var n_buckets = buckets.len()
+    var sz = keys.len()
+    if (sz + 1) * 4 >= n_buckets * 3 {
+        id_table_rehash_in_place(buckets, keys, nexts)
+    }
+    var b = graph_pos_mod(hash_container_id(cid), buckets.len())
+    var idx = keys.len()
+    keys.push(cid)
+    nexts.push(buckets.get(b))
+    buckets.set(b, idx)
+}
+
+fn anc_remove_last(buckets List<int>, keys List<int>, nexts List<int>, cid int) void {
+    var top_idx = keys.len() - 1
+    if top_idx < 0 {
+        return
+    }
+    var b = graph_pos_mod(hash_container_id(cid), buckets.len())
+    var cur = buckets.get(b)
+    var prev = -1
+    while cur >= 0 {
+        if cur == top_idx {
+            if prev < 0 {
+                buckets.set(b, nexts.get(cur))
+            } else {
+                nexts.set(prev, nexts.get(cur))
+            }
+            break
+        }
+        prev = cur
+        cur = nexts.get(cur)
+    }
+    var _pk = keys.remove(top_idx)
+    var _pn = nexts.remove(top_idx)
+}
+
+fn clone_with_refs(source JsVal, ref_buckets List<int>, ref_ids List<int>, ref_vals List<JsVal>, ref_nexts List<int>) JsVal {
     var t = source.tag()
     if t != JS_OBJECT && t != JS_ARRAY {
         return source
@@ -521,20 +676,19 @@ fn clone_with_refs(source JsVal, ref_ids List<int>, ref_vals List<JsVal>) JsVal 
         return JsVal.of_array_buffer(bytes)
     }
     var cid = source.container_id()
-    var cached_idx = find_int_idx(ref_ids, cid)
+    var cached_idx = ref_map_get_idx(ref_buckets, ref_ids, ref_nexts, cid)
     if cached_idx >= 0 {
         return ref_vals.get(cached_idx).share()
     }
     if t == JS_ARRAY {
         var result = JsVal.of_array()
-        ref_ids.push(cid)
-        ref_vals.push(result.share())
+        ref_map_insert(ref_buckets, ref_ids, ref_vals, ref_nexts, cid, result.share())
         var n = source.arr_len()
         var i = 0
         while i < n {
             if source.arr_has_slot(i) {
                 var elem = source.arr_get(i)
-                var cloned_elem = clone_with_refs(elem, ref_ids, ref_vals)
+                var cloned_elem = clone_with_refs(elem, ref_buckets, ref_ids, ref_vals, ref_nexts)
                 result.arr_set(i, cloned_elem)
             }
             i = i + 1
@@ -547,8 +701,7 @@ fn clone_with_refs(source JsVal, ref_ids List<int>, ref_vals List<JsVal>) JsVal 
     } else if source.has_custom_proto() {
         result = JsVal.of_object_with_proto(source.get_proto())
     }
-    ref_ids.push(cid)
-    ref_vals.push(result.share())
+    ref_map_insert(ref_buckets, ref_ids, ref_vals, ref_nexts, cid, result.share())
     var keys = source.own_keys()
     var ki = 0
     var kn = keys.len()
@@ -563,7 +716,7 @@ fn clone_with_refs(source JsVal, ref_ids List<int>, ref_vals List<JsVal>) JsVal 
         } else {
             var wr = source.prop_writable(k)
             var pv = source.prop_own_value(k)
-            var cloned_pv = clone_with_refs(pv, ref_ids, ref_vals)
+            var cloned_pv = clone_with_refs(pv, ref_buckets, ref_ids, ref_vals, ref_nexts)
             var _d = define_data_descriptor(result.share(), k, cloned_pv, wr, en, cfg)
         }
         ki = ki + 1
@@ -572,9 +725,11 @@ fn clone_with_refs(source JsVal, ref_ids List<int>, ref_vals List<JsVal>) JsVal 
 }
 
 pub fn clone(source JsVal) JsVal {
+    var ref_buckets = make_hash_buckets(16)
     var ref_ids = List<int>.new()
     var ref_vals = List<JsVal>.new()
-    return clone_with_refs(source.share(), ref_ids, ref_vals)
+    var ref_nexts = List<int>.new()
+    return clone_with_refs(source.share(), ref_buckets, ref_ids, ref_vals, ref_nexts)
 }
 
 fn contains_str(xs List<Str>, s Str) bool {
@@ -612,7 +767,7 @@ fn merged_enumerable_keys(a JsVal, b JsVal) List<Str> {
     return out
 }
 
-fn compare_objects(a JsVal, b JsVal, strict bool, ancestors List<int>) bool {
+fn compare_objects(a JsVal, b JsVal, strict bool, anc_buckets List<int>, anc_keys List<int>, anc_nexts List<int>) bool {
     var ta = a.tag()
     var tb = b.tag()
     if ta == JS_ARRAY || tb == JS_ARRAY {
@@ -626,7 +781,7 @@ fn compare_objects(a JsVal, b JsVal, strict bool, ancestors List<int>) bool {
         }
         var i = 0
         while i < la {
-            if !compare_vals(a.arr_get(i), b.arr_get(i), strict, ancestors) {
+            if !compare_vals(a.arr_get(i), b.arr_get(i), strict, anc_buckets, anc_keys, anc_nexts) {
                 return false
             }
             i = i + 1
@@ -692,7 +847,7 @@ fn compare_objects(a JsVal, b JsVal, strict bool, ancestors List<int>) bool {
     var kn = keys.len()
     while ki < kn {
         var k = keys.get(ki).clone()
-        if !compare_vals(a.get_str(k), b.get_str(k), strict, ancestors) {
+        if !compare_vals(a.get_str(k), b.get_str(k), strict, anc_buckets, anc_keys, anc_nexts) {
             return false
         }
         ki = ki + 1
@@ -700,7 +855,7 @@ fn compare_objects(a JsVal, b JsVal, strict bool, ancestors List<int>) bool {
     return true
 }
 
-fn compare_vals(a JsVal, b JsVal, strict bool, ancestors List<int>) bool {
+fn compare_vals(a JsVal, b JsVal, strict bool, anc_buckets List<int>, anc_keys List<int>, anc_nexts List<int>) bool {
     if js_strict_equal(a.share(), b.share()) {
         return true
     }
@@ -718,18 +873,20 @@ fn compare_vals(a JsVal, b JsVal, strict bool, ancestors List<int>) bool {
         return false
     }
     var cid = a.container_id()
-    if find_int_idx(ancestors, cid) >= 0 {
+    if anc_contains(anc_buckets, anc_keys, anc_nexts, cid) {
         return false
     }
-    ancestors.push(cid)
-    var ok = compare_objects(a.share(), b.share(), strict, ancestors)
-    var _popped = ancestors.remove(ancestors.len() - 1)
+    anc_add(anc_buckets, anc_keys, anc_nexts, cid)
+    var ok = compare_objects(a.share(), b.share(), strict, anc_buckets, anc_keys, anc_nexts)
+    anc_remove_last(anc_buckets, anc_keys, anc_nexts, cid)
     return ok
 }
 
 pub fn deep_equal(a JsVal, b JsVal, strict bool) bool {
-    var ancestors = List<int>.new()
-    return compare_vals(a.share(), b.share(), strict, ancestors)
+    var anc_buckets = make_hash_buckets(16)
+    var anc_keys = List<int>.new()
+    var anc_nexts = List<int>.new()
+    return compare_vals(a.share(), b.share(), strict, anc_buckets, anc_keys, anc_nexts)
 }
 
 pub fn deep_equal_loose(a JsVal, b JsVal) bool {

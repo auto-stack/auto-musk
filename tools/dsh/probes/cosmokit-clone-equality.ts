@@ -85,6 +85,105 @@ function runCase1() {
         sub_cloned_bytes: bytesOf(subCloned),
       }),
   )
+
+  const getterDescOrig = Object.getOwnPropertyDescriptor(root, 'computed')
+  const setterTarget: any = { _base: 23 }
+  let getterFnCalls = 0
+  let setterFnCalls = 0
+  let lastGetterThis: any = null
+  let lastSetterThis: any = null
+  function computedGet(this: any) {
+    getterFnCalls += 1
+    lastGetterThis = this
+    return this._base + 100
+  }
+  function computedSet(this: any, val: number) {
+    setterFnCalls += 1
+    lastSetterThis = this
+    this._base = val
+  }
+  Object.defineProperty(setterTarget, 'computed', {
+    enumerable: true,
+    configurable: true,
+    get: computedGet,
+    set: computedSet,
+  })
+  const symHidden = Symbol('sym_acc')
+  let symGetterCalls = 0
+  let lastSymThis: any = null
+  setterTarget._symVal = 777
+  Object.defineProperty(setterTarget, symHidden, {
+    enumerable: false,
+    configurable: true,
+    get(this: any) {
+      symGetterCalls += 1
+      lastSymThis = this
+      return this._symVal
+    },
+  })
+  let boomCalls = 0
+  const boomObj: any = {}
+  Object.defineProperty(boomObj, 'boom', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      boomCalls += 1
+      throw new Error('getter exploded')
+    },
+  })
+
+  const clonedTarget = clone(setterTarget)
+  const clonedBoom = clone(boomObj)
+  const cloneCountZero = getterFnCalls === 0 && symGetterCalls === 0 && boomCalls === 0
+  const cloneVal1 = clonedTarget.computed
+  const cloneReadCalls1 = getterFnCalls
+  const cloneReadThisIsClone = lastGetterThis === clonedTarget
+  const origVal1 = setterTarget.computed
+  const origReadCalls2 = getterFnCalls
+  const origReadThisIsOrig = lastGetterThis === setterTarget
+  clonedTarget.computed = 77
+  const setterCalls1 = setterFnCalls
+  const setterThisIsClone = lastSetterThis === clonedTarget
+  const cloneAfterWrite = clonedTarget.computed
+  const origAfterWrite = setterTarget.computed
+  const clonedSymDesc = Object.getOwnPropertyDescriptor(clonedTarget, symHidden)
+  const clonedTargetDesc = Object.getOwnPropertyDescriptor(clonedTarget, 'computed')
+  const origTargetDesc = Object.getOwnPropertyDescriptor(setterTarget, 'computed')
+  const clonedSymVal = clonedTarget[symHidden]
+  const symCalls1 = symGetterCalls
+  const symThisIsClone = lastSymThis === clonedTarget
+  const clonedBoomDesc = Object.getOwnPropertyDescriptor(clonedBoom, 'boom')
+
+  const accFlags: boolean[] = [
+    cloneCountZero,
+    cloneVal1 === 123,
+    cloneReadCalls1 === 1,
+    cloneReadThisIsClone,
+    origVal1 === 123,
+    origReadCalls2 === 2,
+    origReadThisIsOrig,
+    setterCalls1 === 1,
+    setterThisIsClone,
+    cloneAfterWrite === 177,
+    origAfterWrite === 123,
+    typeof getterDescOrig?.get === 'function',
+    clonedTargetDesc?.get === origTargetDesc?.get && clonedTargetDesc?.set === origTargetDesc?.set,
+    clonedSymDesc?.enumerable === false,
+    clonedSymVal === 777,
+    symCalls1 === 1,
+    symThisIsClone,
+    typeof clonedBoomDesc?.get === 'function' && boomCalls === 0,
+  ]
+
+  console.log(
+    'TRACE|' +
+      JSON.stringify({
+        case: c,
+        step: 2,
+        op: 'clone_accessors_observable',
+        flags: accFlags,
+      }),
+  )
   console.log(`CASE_PASS|${c}`)
 }
 
@@ -175,6 +274,53 @@ function runCase3() {
         step: 1,
         op: 'volatile_cycles_dag',
         results,
+      }),
+  )
+
+  const urlPairs: Array<[string, string]> = [
+    ['https://[0:0:0:0:0:0:0:1]/', 'https://[::1]/'],
+    ['https://[2001:0DB8:0000:0000:0000:0000:0000:0001]/', 'https://[2001:db8::1]/'],
+    ['https://[2001:db8:0:0:1:0:0:1]/', 'https://[2001:db8::1:0:0:1]/'],
+    ['https://[2001:db8:0:1:1:1:1:1]/', 'https://[2001:db8:0:1:1:1:1:1]/'],
+    ['https://[::ffff:192.0.2.128]/', 'https://[::ffff:c000:280]/'],
+    ['https://bücher.example/a/../b', 'https://xn--bcher-kva.example/b'],
+    ['https://BÜCHER.example/', 'https://xn--bcher-kva.example/'],
+    ['https://测试.example/p', 'https://xn--0zwm56d.example/p'],
+    ['http://example.com:80/a/./b/../c', 'http://EXAMPLE.COM/a/c'],
+    ['ws://example.com:80/s', 'ws://example.com/s'],
+    ['wss://example.com:443/s', 'wss://example.com/s'],
+    ['ftp://example.com:21/f', 'ftp://example.com/f'],
+    ['https://example.com/a//b/', 'https://example.com/a/b/'],
+    ['https://example.com:443/p', 'https://example.com:8443/p'],
+    ['https://example.com/a', 'https://example.com/b'],
+    ['http://example.com/', 'https://example.com/'],
+  ]
+  const urlEq = urlPairs.map(([a, b]) => deepEqual(new URL(a), new URL(b), true))
+  const urlHrefs = urlPairs.map(([a]) => new URL(a).href)
+
+  const n1: any = { name: 'n1' }
+  const n2: any = { name: 'n2' }
+  n1.next = n2
+  n2.next = n1
+  const m1: any = { name: 'n1' }
+  const m2: any = { name: 'n2' }
+  m1.next = m2
+  m2.next = m1
+
+  const isoGraphResults: boolean[] = [
+    deepEqual(n1, n1, true),
+    deepEqual(n1, m1, true),
+  ]
+
+  console.log(
+    'TRACE|' +
+      JSON.stringify({
+        case: c,
+        step: 2,
+        op: 'url_canonicalization_and_graphs',
+        url_eq: urlEq,
+        url_hrefs: urlHrefs,
+        iso_graph_results: isoGraphResults,
       }),
   )
   console.log(`CASE_PASS|${c}`)

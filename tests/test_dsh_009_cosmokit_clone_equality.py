@@ -119,7 +119,7 @@ class Plan009CosmokitCloneEqualityVerificationTest(unittest.TestCase):
         mutations = [
             (
                 "clone-drop-refs-cache",
-                """    var cached_idx = find_int_idx(ref_ids, cid)
+                """    var cached_idx = ref_map_get_idx(ref_buckets, ref_ids, ref_nexts, cid)
     if cached_idx >= 0 {
         return ref_vals.get(cached_idx).share()
     }""",
@@ -131,12 +131,12 @@ class Plan009CosmokitCloneEqualityVerificationTest(unittest.TestCase):
             ),
             (
                 "deep-equal-global-visited",
-                """    ancestors.push(cid)
-    var ok = compare_objects(a.share(), b.share(), strict, ancestors)
-    var _popped = ancestors.remove(ancestors.len() - 1)
+                """    anc_add(anc_buckets, anc_keys, anc_nexts, cid)
+    var ok = compare_objects(a.share(), b.share(), strict, anc_buckets, anc_keys, anc_nexts)
+    anc_remove_last(anc_buckets, anc_keys, anc_nexts, cid)
     return ok""",
-                """    ancestors.push(cid)
-    var ok = compare_objects(a.share(), b.share(), strict, ancestors)
+                """    anc_add(anc_buckets, anc_keys, anc_nexts, cid)
+    var ok = compare_objects(a.share(), b.share(), strict, anc_buckets, anc_keys, anc_nexts)
     return ok""",
                 ("divergence",),
             ),

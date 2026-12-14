@@ -340,9 +340,9 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         expected_vitest_total_count=17,
         ts_node_flags=("--experimental-transform-types",),
         expected_case_steps=(
-            ("case_1_v01_clone_graph_descriptors_and_specials", (1,)),
+            ("case_1_v01_clone_graph_descriptors_and_specials", (1, 2)),
             ("case_2_v02_sparse_arrays_nullable_and_undefined_keys", (1,)),
-            ("case_3_v03_volatile_cycles_dag_and_specials", (1,)),
+            ("case_3_v03_volatile_cycles_dag_and_specials", (1, 2)),
             ("case_4_v04_loader_two_layer_and_schemastery_clone", (1,)),
         ),
     ),

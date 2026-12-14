@@ -4,9 +4,14 @@
 use misc.JsKey
 use misc.JsSymbol
 use misc.JsVal
+use misc.accessor_call_count
+use misc.accessor_last_this_cid
 use misc.define_accessor
 use misc.define_property_str
 use misc.int_to_str
+use misc.register_getter_backing
+use misc.register_getter_throw
+use misc.register_setter_backing
 use types.clone
 use types.deep_equal
 use types.deep_equal_loose
@@ -35,6 +40,19 @@ fn jbool_list(xs List<bool>) Str {
             out = out + ","
         }
         out = out + bstr(xs.get(i))
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn jstr_list(xs List<Str>) Str {
+    var out = "["
+    var i = 0
+    while i < xs.len() {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + jstr(xs.get(i).clone())
         i = i + 1
     }
     return out + "]"
@@ -78,8 +96,6 @@ fn bytes4(a int, b int, c int, d int) List<int> {
 
 fn run_case_1() void {
     var c = "case_1_v01_clone_graph_descriptors_and_specials"
-    var getter_calls = 0
-
     var proto = JsVal.of_object()
     proto.set_str("inherited", JsVal.of_int(7))
 
@@ -88,14 +104,17 @@ fn run_case_1() void {
 
     var sym = JsSymbol.unique("tag")
     var root = JsVal.of_object_with_proto(proto.share())
+    root.set_str("_base", JsVal.of_int(23))
     root.set_str("a", shared_sub.share())
     root.set_str("b", shared_sub.share())
     root.set_str("self", root.share())
     var _def_hidden = define_property_str(root.share(), "hidden", JsVal.of_str("secret"))
     root.set_prop(JsKey.sym(sym), JsVal.of_int(99))
-    var _def_acc = define_accessor(root.share(), JsKey.str("computed"), 1, -1, true, true)
+    var root_gid = register_getter_backing(JsKey.str("_base"), 100)
+    var _def_acc = define_accessor(root.share(), JsKey.str("computed"), root_gid, -1, true, true)
 
     var cloned = clone(root.share())
+    var getter_calls = accessor_call_count(root_gid)
     // Modify cloned shared sub-object; original must remain intact while cloned alias updates.
     cloned.get_str("a").set_str("v", JsVal.of_int(100))
 
@@ -144,6 +163,61 @@ fn run_case_1() void {
     flags.push(sparse_cloned.arr_len() == 2 && !(sparse_cloned.arr_has_slot(0)) && sparse.arr_get(1).as_int() == 1)
 
     print("TRACE|{\"case\":" + jstr(c) + ",\"step\":1,\"op\":\"clone_graph\",\"flags\":" + jbool_list(flags) + ",\"sub_cloned_bytes\":" + jint_list(sub_cloned.buffer_bytes()) + "}")
+
+    var setter_target = JsVal.of_object()
+    setter_target.set_str("_base", JsVal.of_int(23))
+    var get_fn_id = register_getter_backing(JsKey.str("_base"), 100)
+    var set_fn_id = register_setter_backing(JsKey.str("_base"))
+    var _def_comp = define_accessor(setter_target.share(), JsKey.str("computed"), get_fn_id, set_fn_id, true, true)
+
+    var sym_hidden = JsSymbol.unique("sym_acc")
+    var sym_get_id = register_getter_backing(JsKey.str("_symVal"), 0)
+    setter_target.set_str("_symVal", JsVal.of_int(777))
+    var _def_sym = define_accessor(setter_target.share(), JsKey.sym(sym_hidden), sym_get_id, -1, false, true)
+
+    var boom_gid = register_getter_throw("Error: getter exploded")
+    var boom_obj = JsVal.of_object()
+    var _def_boom = define_accessor(boom_obj.share(), JsKey.str("boom"), boom_gid, -1, true, true)
+
+    var cloned_target = clone(setter_target.share())
+    var cloned_boom = clone(boom_obj.share())
+    var clone_count_zero = accessor_call_count(get_fn_id) == 0 && accessor_call_count(sym_get_id) == 0 && accessor_call_count(boom_gid) == 0
+    var clone_val_1 = cloned_target.get_str("computed").as_int()
+    var clone_read_calls_1 = accessor_call_count(get_fn_id)
+    var clone_read_this_is_clone = accessor_last_this_cid(get_fn_id) == cloned_target.container_id()
+    var orig_val_1 = setter_target.get_str("computed").as_int()
+    var orig_read_calls_2 = accessor_call_count(get_fn_id)
+    var orig_read_this_is_orig = accessor_last_this_cid(get_fn_id) == setter_target.container_id()
+    cloned_target.set_str("computed", JsVal.of_int(77))
+    var setter_calls_1 = accessor_call_count(set_fn_id)
+    var setter_this_is_clone = accessor_last_this_cid(set_fn_id) == cloned_target.container_id()
+    var clone_after_write = cloned_target.get_str("computed").as_int()
+    var orig_after_write = setter_target.get_str("computed").as_int()
+    var cloned_sym_val = cloned_target.get_prop(JsKey.sym(sym_hidden)).as_int()
+    var sym_calls_1 = accessor_call_count(sym_get_id)
+    var sym_this_is_clone = accessor_last_this_cid(sym_get_id) == cloned_target.container_id()
+
+    var acc_flags = List<bool>.new()
+    acc_flags.push(clone_count_zero)
+    acc_flags.push(clone_val_1 == 123)
+    acc_flags.push(clone_read_calls_1 == 1)
+    acc_flags.push(clone_read_this_is_clone)
+    acc_flags.push(orig_val_1 == 123)
+    acc_flags.push(orig_read_calls_2 == 2)
+    acc_flags.push(orig_read_this_is_orig)
+    acc_flags.push(setter_calls_1 == 1)
+    acc_flags.push(setter_this_is_clone)
+    acc_flags.push(clone_after_write == 177)
+    acc_flags.push(orig_after_write == 123)
+    acc_flags.push(root.prop_getter_id(JsKey.str("computed")) == root_gid)
+    acc_flags.push(cloned_target.prop_getter_id(JsKey.str("computed")) == setter_target.prop_getter_id(JsKey.str("computed")) && cloned_target.prop_setter_id(JsKey.str("computed")) == setter_target.prop_setter_id(JsKey.str("computed")))
+    acc_flags.push(!(cloned_target.prop_enumerable(JsKey.sym(sym_hidden))))
+    acc_flags.push(cloned_sym_val == 777)
+    acc_flags.push(sym_calls_1 == 1)
+    acc_flags.push(sym_this_is_clone)
+    acc_flags.push(cloned_boom.prop_is_accessor(JsKey.str("boom")) && accessor_call_count(boom_gid) == 0)
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":2,\"op\":\"clone_accessors_observable\",\"flags\":" + jbool_list(acc_flags) + "}")
     print("CASE_PASS|" + c)
 }
 
@@ -238,6 +312,72 @@ fn run_case_3() void {
     res.push(deep_equal_loose(cp1.share(), cp2.share()))
 
     print("TRACE|{\"case\":" + jstr(c) + ",\"step\":1,\"op\":\"volatile_cycles_dag\",\"results\":" + jbool_list(res) + "}")
+
+    var ua_list = List<Str>.new()
+    var ub_list = List<Str>.new()
+    ua_list.push("https://[0:0:0:0:0:0:0:1]/")
+    ub_list.push("https://[::1]/")
+    ua_list.push("https://[2001:0DB8:0000:0000:0000:0000:0000:0001]/")
+    ub_list.push("https://[2001:db8::1]/")
+    ua_list.push("https://[2001:db8:0:0:1:0:0:1]/")
+    ub_list.push("https://[2001:db8::1:0:0:1]/")
+    ua_list.push("https://[2001:db8:0:1:1:1:1:1]/")
+    ub_list.push("https://[2001:db8:0:1:1:1:1:1]/")
+    ua_list.push("https://[::ffff:192.0.2.128]/")
+    ub_list.push("https://[::ffff:c000:280]/")
+    ua_list.push("https://bücher.example/a/../b")
+    ub_list.push("https://xn--bcher-kva.example/b")
+    ua_list.push("https://BÜCHER.example/")
+    ub_list.push("https://xn--bcher-kva.example/")
+    ua_list.push("https://测试.example/p")
+    ub_list.push("https://xn--0zwm56d.example/p")
+    ua_list.push("http://example.com:80/a/./b/../c")
+    ub_list.push("http://EXAMPLE.COM/a/c")
+    ua_list.push("ws://example.com:80/s")
+    ub_list.push("ws://example.com/s")
+    ua_list.push("wss://example.com:443/s")
+    ub_list.push("wss://example.com/s")
+    ua_list.push("ftp://example.com:21/f")
+    ub_list.push("ftp://example.com/f")
+    ua_list.push("https://example.com/a//b/")
+    ub_list.push("https://example.com/a/b/")
+    ua_list.push("https://example.com:443/p")
+    ub_list.push("https://example.com:8443/p")
+    ua_list.push("https://example.com/a")
+    ub_list.push("https://example.com/b")
+    ua_list.push("http://example.com/")
+    ub_list.push("https://example.com/")
+
+    var url_eq = List<bool>.new()
+    var url_hrefs = List<Str>.new()
+    var ui = 0
+    while ui < ua_list.len() {
+        var lhs = JsVal.of_url(ua_list.get(ui).clone())
+        var rhs = JsVal.of_url(ub_list.get(ui).clone())
+        url_hrefs.push(lhs.url_href())
+        url_eq.push(deep_equal(lhs.share(), rhs.share(), true))
+        ui = ui + 1
+    }
+
+    var n1 = JsVal.of_object()
+    var n2 = JsVal.of_object()
+    n1.set_str("name", JsVal.of_str("n1"))
+    n2.set_str("name", JsVal.of_str("n2"))
+    n1.set_str("next", n2.share())
+    n2.set_str("next", n1.share())
+
+    var m1 = JsVal.of_object()
+    var m2 = JsVal.of_object()
+    m1.set_str("name", JsVal.of_str("n1"))
+    m2.set_str("name", JsVal.of_str("n2"))
+    m1.set_str("next", m2.share())
+    m2.set_str("next", m1.share())
+
+    var iso_res = List<bool>.new()
+    iso_res.push(deep_equal(n1.share(), n1.share(), true))
+    iso_res.push(deep_equal(n1.share(), m1.share(), true))
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":2,\"op\":\"url_canonicalization_and_graphs\",\"url_eq\":" + jbool_list(url_eq) + ",\"url_hrefs\":" + jstr_list(url_hrefs) + ",\"iso_graph_results\":" + jbool_list(iso_res) + "}")
     print("CASE_PASS|" + c)
 }
 

@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-016
-status: drafting
+status: active
 feature_name: clone 身份缓存、访问器与 URL 比较
 author: [Codex]
 created_at: 2026-12-14
 updated_at: 2026-12-14
-plan_revision: 1
-current_step: 0
+plan_revision: 2
+current_step: 5
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -86,17 +86,21 @@ python -B -m unittest -v tests/test_dsh_016_graph_fidelity.py
 
 工作树 `D:/autostack/.wt/musk-016/auto-musk`，分支 `plan-016-dev`。Flash 指 DeepSeek Flash。按任务号登记，交接须附冻结输入、预期输出和允许改动的文件。未定型分支返回 T-01。
 
-- [ ] T-01 核心负责人，前置 PLAN-015 已复审并落地。确定可执行描述符、跨模块引用与 URL 能力归属。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 Flash，前置 T-01。仅改测试和探针，生成配对 URL、稀疏图和宽图基准，增加 getter 可观察计数用例，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。实现缓存、可执行描述符和 URL 规范化，保持首遇顺序和异常传播。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
-- [ ] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，仅补已冻结的 URL、属性和图结构样例，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
-- [ ] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
+- [x] T-01 核心负责人，前置 PLAN-015 已复审并落地。确定可执行描述符、跨模块引用与 URL 能力归属。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 Flash，前置 T-01。仅改测试和探针，生成配对 URL、稀疏图和宽图基准，增加 getter 可观察计数用例，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。实现缓存、可执行描述符和 URL 规范化，保持首遇顺序和异常传播。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
+- [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，仅补已冻结的 URL、属性和图结构样例，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
+- [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
 - [ ] T-06 独立复审，前置 T-05。用 getter 的实际副作用、相同内容不同身份及 IPv6 复验。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
 - [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-016 r1，outcome: pass，next: 确认 015 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
+- 2026-12-14，stage: work (T-01)：核验 Auto 标准库与编译器能力：
+  - `auto-lang/stdlib/ace/std/url.at` 仅提供百分号编码与路径拼接，`parse -> Url` 尚标 `NAMED PENDING`，故在 `vendor/cosmokit/src/misc.at` 以纯 Auto 实现 `normalize_ipv6_host`（RFC 5952 + IPv4 嵌入）、`normalize_domain_host`（RFC 3492 Punycode + ASCII/Latin-1 大小写折叠）、端口校验与路径段保留（非目标：完整 UTS#46 Bidi/ContextJ 字符表与任意非 ASCII 查询/路径自动转义）。
+  - Auto A2R 当前不支持 `List<fn(...)>`（`source.syntax`）、结构体 `fn` 字段（`source.unsupported`）、`fn` 装入 `dynamic`（`verify.dyn-cast`）及闭包捕获可变/`dynamic` 变量（`source.closure-capture-unsupported`），故在 `misc.at` 通过 `_js_accessors` 模块级可执行注册表（`register_getter_backing` / `register_setter_backing` / `register_getter_throw` / `register_getter_const`）结合 `JsVal.get_prop_with_receiver` 与 `set_prop_desc` 实现真实可观察回调、`this = receiver` 绑定、独立写入及抛错传播。
+  - `RefIdMap` 与 `IntIdSet` 仅保留纯 `List` 字段就地修改（不存标量容量/计数），保证递归 `clone_with_refs` / `compare_vals` 调用共享同一底层哈希表。
 
 ## 10. 待澄清事项
 

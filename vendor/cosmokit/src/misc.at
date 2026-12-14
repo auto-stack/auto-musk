@@ -45,6 +45,168 @@ var _js_free_slots List<int> = List<int>.new()
 var _js_total_allocs int = 0
 var _js_total_reclaimed int = 0
 
+pub const ACC_GET_BACKING int = 1
+pub const ACC_SET_BACKING int = 2
+pub const ACC_GET_THROW int = 3
+pub const ACC_GET_CONST int = 4
+
+var _js_accessors List<dynamic> = List<dynamic>.new()
+
+fn make_accessor_backing_record(kind int, backing_key JsKey, int_offset int) dynamic {
+    var d_nil dynamic = nil
+    return {
+        "kind": kind,
+        "key_kind": backing_key.kind,
+        "str_key": backing_key.str_key.clone(),
+        "sym_id": backing_key.sym_id,
+        "sym_global": backing_key.sym_global,
+        "sym_gkey": backing_key.sym_gkey.clone(),
+        "sym_desc": backing_key.sym_desc.clone(),
+        "int_offset": int_offset,
+        "err_msg": "",
+        "const_val": d_nil,
+        "calls": 0,
+        "last_this_cid": -1
+    }
+}
+
+fn accessor_key_from_record(rec dynamic) JsKey {
+    var kk int = rec.key_kind
+    if kk == KEY_SYM {
+        var sid int = rec.sym_id
+        var sdesc Str = rec.sym_desc
+        var sg bool = rec.sym_global
+        var sgk Str = rec.sym_gkey
+        var sym = JsSymbol {
+            id: sid,
+            desc: sdesc.clone(),
+            is_global: sg,
+            global_key: sgk.clone()
+        }
+        return JsKey.sym(sym)
+    }
+    var sk Str = rec.str_key
+    return JsKey.str(sk.clone())
+}
+
+pub fn register_getter_backing(backing_key JsKey, int_offset int) int {
+    var id = _js_accessors.len()
+    _js_accessors.push(make_accessor_backing_record(ACC_GET_BACKING, backing_key, int_offset))
+    return id
+}
+
+pub fn register_setter_backing(backing_key JsKey) int {
+    var id = _js_accessors.len()
+    _js_accessors.push(make_accessor_backing_record(ACC_SET_BACKING, backing_key, 0))
+    return id
+}
+
+pub fn register_getter_throw(err_msg Str) int {
+    var id = _js_accessors.len()
+    var d_nil dynamic = nil
+    var rec dynamic = {
+        "kind": ACC_GET_THROW,
+        "key_kind": KEY_STR,
+        "str_key": "",
+        "sym_id": 0,
+        "sym_global": false,
+        "sym_gkey": "",
+        "sym_desc": "",
+        "int_offset": 0,
+        "err_msg": err_msg.clone(),
+        "const_val": d_nil,
+        "calls": 0,
+        "last_this_cid": -1
+    }
+    _js_accessors.push(rec)
+    return id
+}
+
+pub fn register_getter_const(item JsVal) int {
+    var id = _js_accessors.len()
+    var rec dynamic = {
+        "kind": ACC_GET_CONST,
+        "key_kind": KEY_STR,
+        "str_key": "",
+        "sym_id": 0,
+        "sym_global": false,
+        "sym_gkey": "",
+        "sym_desc": "",
+        "int_offset": 0,
+        "err_msg": "",
+        "const_val": box_js_val(item),
+        "calls": 0,
+        "last_this_cid": -1
+    }
+    _js_accessors.push(rec)
+    return id
+}
+
+pub fn accessor_call_count(id int) int {
+    if id < 0 || id >= _js_accessors.len() {
+        return 0
+    }
+    var rec dynamic = _js_accessors.get(id)
+    var c int = rec.calls
+    return c
+}
+
+pub fn accessor_last_this_cid(id int) int {
+    if id < 0 || id >= _js_accessors.len() {
+        return -1
+    }
+    var rec dynamic = _js_accessors.get(id)
+    var cid int = rec.last_this_cid
+    return cid
+}
+
+pub fn accessor_reset_stats(id int) void {
+    if id < 0 || id >= _js_accessors.len() {
+        return
+    }
+    var rec dynamic = _js_accessors.get(id)
+    rec.calls = 0
+    rec.last_this_cid = -1
+}
+
+fn invoke_accessor_getter(gid int, receiver JsVal) JsVal {
+    if gid < 0 || gid >= _js_accessors.len() {
+        fail("TypeError: Unregistered accessor getter id")
+    }
+    var rec dynamic = _js_accessors.get(gid)
+    var c int = rec.calls
+    rec.calls = c + 1
+    rec.last_this_cid = receiver.container_id()
+    var kind int = rec.kind
+    if kind == ACC_GET_THROW {
+        var em Str = rec.err_msg
+        fail(em)
+    }
+    if kind == ACC_GET_CONST {
+        var cv dynamic = rec.const_val
+        return unbox_js_val(cv)
+    }
+    var bk = accessor_key_from_record(rec)
+    var bv = receiver.get_prop(bk)
+    var off int = rec.int_offset
+    if off != 0 && bv.tag() == JS_INT {
+        return JsVal.of_int(bv.as_int() + off)
+    }
+    return bv
+}
+
+fn invoke_accessor_setter(sid int, receiver JsVal, item_val JsVal) void {
+    if sid < 0 || sid >= _js_accessors.len() {
+        fail("TypeError: Unregistered accessor setter id")
+    }
+    var rec dynamic = _js_accessors.get(sid)
+    var c int = rec.calls
+    rec.calls = c + 1
+    rec.last_this_cid = receiver.container_id()
+    var bk = accessor_key_from_record(rec)
+    receiver.set_prop(bk, item_val)
+}
+
 fn alloc_container(obj dynamic) int {
     var allocs = _js_total_allocs
     _js_total_allocs = allocs + 1
@@ -352,6 +514,417 @@ fn strip_leading_zeros(port Str) Str {
     return port.slice(i, n).to(Str)
 }
 
+fn url_hex_val(cp int) int {
+    if cp >= 48 && cp <= 57 { return cp - 48 }
+    if cp >= 65 && cp <= 70 { return cp - 55 }
+    if cp >= 97 && cp <= 102 { return cp - 87 }
+    return -1
+}
+
+fn int_to_hex_lower(v int) Str {
+    var digits = "0123456789abcdef"
+    if v == 0 {
+        return "0"
+    }
+    var n = v
+    var out = ""
+    while n > 0 {
+        var d = n % 16
+        out = digits.slice(d, d + 1).to(Str) + out
+        n = n / 16
+    }
+    return out
+}
+
+fn parse_dec_octet(s Str) int {
+    var n = s.len()
+    if n == 0 || n > 3 {
+        return -1
+    }
+    if n > 1 && s.char_at(0).to_codepoint() == 48 {
+        return -1
+    }
+    var acc = 0
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 {
+            return -1
+        }
+        acc = acc * 10 + (cp - 48)
+        i = i + 1
+    }
+    if acc < 0 || acc > 255 {
+        return -1
+    }
+    return acc
+}
+
+fn parse_ipv4_quad(s Str, out List<int>) bool {
+    var n = s.len()
+    var octets = List<int>.new()
+    var start = 0
+    var i = 0
+    while i <= n {
+        if i == n || s.char_at(i).to_codepoint() == 46 {
+            var seg = s.slice(start, i).to(Str)
+            var ov = parse_dec_octet(seg)
+            if ov < 0 {
+                return false
+            }
+            octets.push(ov)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if octets.len() != 4 {
+        return false
+    }
+    out.push(octets.get(0) * 256 + octets.get(1))
+    out.push(octets.get(2) * 256 + octets.get(3))
+    return true
+}
+
+fn parse_ipv6_group(s Str) int {
+    var n = s.len()
+    if n < 1 || n > 4 {
+        return -1
+    }
+    var acc = 0
+    var i = 0
+    while i < n {
+        var d = url_hex_val(s.char_at(i).to_codepoint())
+        if d < 0 {
+            return -1
+        }
+        acc = acc * 16 + d
+        i = i + 1
+    }
+    return acc
+}
+
+fn has_dot(s Str) bool {
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if s.char_at(i).to_codepoint() == 46 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn parse_ipv6_side(side Str, pieces List<int>) bool {
+    if side == "" {
+        return true
+    }
+    var n = side.len()
+    var start = 0
+    var i = 0
+    while i <= n {
+        if i == n || side.char_at(i).to_codepoint() == 58 {
+            var seg = side.slice(start, i).to(Str)
+            if seg == "" {
+                return false
+            }
+            if i == n && has_dot(seg) {
+                if !parse_ipv4_quad(seg, pieces) {
+                    return false
+                }
+            } else {
+                var pv = parse_ipv6_group(seg)
+                if pv < 0 {
+                    return false
+                }
+                pieces.push(pv)
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// WHATWG / RFC 5952 IPv6 canonicalizer. Assumes brackets stripped (`[...]` inner).
+fn normalize_ipv6_host(inner Str) Str {
+    var n = inner.len()
+    if n == 0 {
+        fail("TypeError: Invalid URL")
+    }
+    var dc_pos = -1
+    var i = 0
+    while i + 1 < n {
+        if inner.char_at(i).to_codepoint() == 58 && inner.char_at(i + 1).to_codepoint() == 58 {
+            if dc_pos >= 0 {
+                fail("TypeError: Invalid URL")
+            }
+            dc_pos = i
+            i = i + 2
+        } else {
+            i = i + 1
+        }
+    }
+    var head = List<int>.new()
+    var tail = List<int>.new()
+    if dc_pos >= 0 {
+        var left_s = inner.slice(0, dc_pos).to(Str)
+        var right_s = inner.slice(dc_pos + 2, n).to(Str)
+        if !parse_ipv6_side(left_s, head) || !parse_ipv6_side(right_s, tail) {
+            fail("TypeError: Invalid URL")
+        }
+        if head.len() + tail.len() >= 8 {
+            fail("TypeError: Invalid URL")
+        }
+    } else {
+        if !parse_ipv6_side(inner, head) {
+            fail("TypeError: Invalid URL")
+        }
+        if head.len() != 8 {
+            fail("TypeError: Invalid URL")
+        }
+    }
+    var pieces = List<int>.new()
+    var hi = 0
+    while hi < head.len() {
+        pieces.push(head.get(hi))
+        hi = hi + 1
+    }
+    var fill = 8 - head.len() - tail.len()
+    var fi = 0
+    while fi < fill {
+        pieces.push(0)
+        fi = fi + 1
+    }
+    var ti = 0
+    while ti < tail.len() {
+        pieces.push(tail.get(ti))
+        ti = ti + 1
+    }
+    var best_start = -1
+    var best_len = 0
+    var cur_start = -1
+    var cur_len = 0
+    var pi = 0
+    while pi < 8 {
+        if pieces.get(pi) == 0 {
+            if cur_start < 0 {
+                cur_start = pi
+                cur_len = 1
+            } else {
+                cur_len = cur_len + 1
+            }
+            if cur_len > best_len {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_start = -1
+            cur_len = 0
+        }
+        pi = pi + 1
+    }
+    if best_len < 2 {
+        best_start = -1
+        best_len = 0
+    }
+    var out = "["
+    var idx = 0
+    var ignore_zero = false
+    while idx < 8 {
+        if best_start == idx {
+            out = out + "::"
+            idx = idx + best_len
+            ignore_zero = true
+        } else {
+            if idx > 0 && !ignore_zero {
+                out = out + ":"
+            }
+            ignore_zero = false
+            out = out + int_to_hex_lower(pieces.get(idx))
+            idx = idx + 1
+        }
+    }
+    return out + "]"
+}
+
+// ASCII + Latin-1 Supplement uppercase -> lowercase folding for domain labels.
+fn domain_fold_cp(cp int) int {
+    if cp >= 65 && cp <= 90 { return cp + 32 }
+    if cp >= 192 && cp <= 214 { return cp + 32 }
+    if cp >= 216 && cp <= 222 { return cp + 32 }
+    return cp
+}
+
+fn codepoint_to_str(cp int) Str {
+    if cp >= 32 && cp <= 126 {
+        var tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+        var idx = cp - 32
+        return tbl.slice(idx, idx + 1).to(Str)
+    }
+    return ""
+}
+
+fn punycode_digit_char(d int) Str {
+    var alpha = "abcdefghijklmnopqrstuvwxyz0123456789"
+    return alpha.slice(d, d + 1).to(Str)
+}
+
+fn punycode_adapt(delta_in int, numpoints int, firsttime bool) int {
+    var delta = delta_in
+    if firsttime {
+        delta = delta / 700
+    } else {
+        delta = delta / 2
+    }
+    delta = delta + (delta / numpoints)
+    var k = 0
+    while delta > 455 {
+        delta = delta / 35
+        k = k + 36
+    }
+    return k + ((36 * delta) / (delta + 38))
+}
+
+// RFC 3492 Punycode encoder for a single domain label (assumes pre-folded codepoints).
+fn encode_idna_label(cps List<int>) Str {
+    var has_non_ascii = false
+    var i = 0
+    var n_cps = cps.len()
+    while i < n_cps {
+        if cps.get(i) >= 128 {
+            has_non_ascii = true
+            break
+        }
+        i = i + 1
+    }
+    if !has_non_ascii {
+        var plain = ""
+        var j = 0
+        while j < n_cps {
+            plain = plain + codepoint_to_str(cps.get(j))
+            j = j + 1
+        }
+        return plain
+    }
+    var out = "xn--"
+    var basic = 0
+    var bi = 0
+    while bi < n_cps {
+        var c = cps.get(bi)
+        if c < 128 {
+            out = out + codepoint_to_str(c)
+            basic = basic + 1
+        }
+        bi = bi + 1
+    }
+    var h = basic
+    if basic > 0 {
+        out = out + "-"
+    }
+    var n = 128
+    var delta = 0
+    var bias = 72
+    while h < n_cps {
+        var m = 2147483647
+        var mi = 0
+        while mi < n_cps {
+            var c = cps.get(mi)
+            if c >= n && c < m {
+                m = c
+            }
+            mi = mi + 1
+        }
+        delta = delta + (m - n) * (h + 1)
+        n = m
+        var ci = 0
+        while ci < n_cps {
+            var c = cps.get(ci)
+            if c < n {
+                delta = delta + 1
+            } else if c == n {
+                var q = delta
+                var k = 36
+                while true {
+                    var t = k - bias
+                    if t < 1 { t = 1 } else if t > 26 { t = 26 }
+                    if q < t {
+                        break
+                    }
+                    var digit = t + ((q - t) % (36 - t))
+                    out = out + punycode_digit_char(digit)
+                    q = (q - t) / (36 - t)
+                    k = k + 36
+                }
+                out = out + punycode_digit_char(q)
+                bias = punycode_adapt(delta, h + 1, h == basic)
+                delta = 0
+                h = h + 1
+            }
+            ci = ci + 1
+        }
+        delta = delta + 1
+        n = n + 1
+    }
+    return out
+}
+
+fn is_domain_dot(cp int) bool {
+    return cp == 46 || cp == 12290 || cp == 65294 || cp == 65377
+}
+
+fn normalize_domain_host(raw_host Str) Str {
+    var n = raw_host.len()
+    var out = ""
+    var lbl = List<int>.new()
+    var i = 0
+    while i <= n {
+        var at_end = i == n
+        var cp = 0
+        if !at_end {
+            cp = raw_host.char_at(i).to_codepoint()
+        }
+        if at_end || is_domain_dot(cp) {
+            if out != "" || lbl.len() > 0 {
+                if i > 0 && is_domain_dot(raw_host.char_at(i - 1).to_codepoint()) && at_end {
+                    out = out + "."
+                } else {
+                    if out != "" {
+                        out = out + "."
+                    }
+                    out = out + encode_idna_label(lbl)
+                }
+            }
+            lbl = List<int>.new()
+        } else {
+            lbl.push(domain_fold_cp(cp))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn parse_valid_port(raw_port Str) Str {
+    if raw_port == "" {
+        return ""
+    }
+    var n = raw_port.len()
+    var acc = 0
+    var i = 0
+    while i < n {
+        var cp = raw_port.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 {
+            fail("TypeError: Invalid URL")
+        }
+        acc = acc * 10 + (cp - 48)
+        if acc > 65535 {
+            fail("TypeError: Invalid URL")
+        }
+        i = i + 1
+    }
+    return strip_leading_zeros(raw_port)
+}
+
 fn normalize_path_segments(raw_path Str) Str {
     if raw_path == "" || raw_path == "/" {
         return "/"
@@ -380,6 +953,9 @@ fn normalize_path_segments(raw_path Str) Str {
                     trailing_slash = true
                 }
             } else if seg == "" {
+                if pos < n {
+                    segs.push("")
+                }
                 if pos == n {
                     trailing_slash = true
                 }
@@ -505,9 +1081,13 @@ pub fn normalize_url_href(raw Str) Str {
         }
         if port_colon >= 0 {
             host = hostport.slice(0, port_colon).to(Str)
-            port = strip_leading_zeros(hostport.slice(port_colon + 1, hostport.len()).to(Str))
+            port = parse_valid_port(hostport.slice(port_colon + 1, hostport.len()).to(Str))
         }
-        host = ascii_lower(host)
+        if host.len() >= 2 && host.char_at(0).to_codepoint() == 91 && host.char_at(host.len() - 1).to_codepoint() == 93 {
+            host = normalize_ipv6_host(host.slice(1, host.len() - 1).to(Str))
+        } else {
+            host = normalize_domain_host(host)
+        }
         if port == default_port_for_scheme(scheme) {
             port = ""
         }
@@ -1597,7 +2177,7 @@ pub type JsVal {
         return false
     }
 
-    fn get_prop(key JsKey) JsVal {
+    fn get_prop_with_receiver(key JsKey, receiver JsVal) JsVal {
         if self.tag() != JS_OBJECT {
             return JsVal.of_undefined()
         }
@@ -1605,6 +2185,14 @@ pub type JsVal {
         if idx >= 0 {
             var props dynamic = .raw.props
             var entry dynamic = props[slot_key(idx)]
+            var is_acc bool = entry.is_accessor
+            if is_acc {
+                var gid int = entry.getter_id
+                if gid < 0 {
+                    return JsVal.of_undefined()
+                }
+                return invoke_accessor_getter(gid, receiver)
+            }
             var v dynamic = entry.value
             return unbox_js_val(v)
         }
@@ -1612,9 +2200,37 @@ pub type JsVal {
         if hp {
             var pr dynamic = .raw.proto
             var p = unbox_js_val(pr)
-            return p.get_prop(key)
+            return p.get_prop_with_receiver(key, receiver)
         }
         return JsVal.of_undefined()
+    }
+
+    fn get_prop(key JsKey) JsVal {
+        return self.get_prop_with_receiver(key, self.share())
+    }
+
+    fn find_proto_accessor_setter(key JsKey) int {
+        var hp bool = .raw.has_proto
+        if !hp {
+            return -2
+        }
+        var pr dynamic = .raw.proto
+        var p = unbox_js_val(pr)
+        if p.tag() != JS_OBJECT {
+            return -2
+        }
+        var idx = p.find_own_entry_slot(key)
+        if idx >= 0 {
+            var props dynamic = p.raw.props
+            var entry dynamic = props[slot_key(idx)]
+            var is_acc bool = entry.is_accessor
+            if is_acc {
+                var sid int = entry.setter_id
+                return sid
+            }
+            return -2
+        }
+        return p.find_proto_accessor_setter(key)
     }
 
     fn get_str(key Str) JsVal {
@@ -1630,6 +2246,15 @@ pub type JsVal {
         var props dynamic = r.props
         if idx >= 0 {
             var entry dynamic = props[slot_key(idx)]
+            var is_acc bool = entry.is_accessor
+            if is_acc {
+                var sid int = entry.setter_id
+                if sid < 0 {
+                    fail("TypeError: Cannot set property which has only a getter")
+                }
+                invoke_accessor_setter(sid, self.share(), item_val)
+                return
+            }
             var cur_w bool = entry.writable
             var cur_c bool = entry.configurable
             if !cur_w {
@@ -1639,6 +2264,14 @@ pub type JsVal {
                 return
             }
             entry.value = box_js_val(item_val)
+            return
+        }
+        var proto_sid = self.find_proto_accessor_setter(key)
+        if proto_sid != -2 {
+            if proto_sid < 0 {
+                fail("TypeError: Cannot set property which has only a getter")
+            }
+            invoke_accessor_setter(proto_sid, self.share(), item_val)
             return
         }
         var is_ext bool = r.extensible
