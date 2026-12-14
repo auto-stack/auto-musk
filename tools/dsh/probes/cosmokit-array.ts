@@ -130,6 +130,14 @@ function runCase2() {
   const mixedLeft = [1, false, '']
   const mixedRight = ['1', 0, undefined]
 
+  const obj1 = { k: 1 }
+  const obj2 = { k: 1 }
+  const tag1 = tagger.tagOf(obj1)
+  const tag2 = tagger.tagOf(obj2)
+  const v02Vec = [Number.NaN, Number.NaN, -0, 0, false, 1, '1', obj1, obj1, obj2]
+  const v02Dedup = deduplicate(v02Vec)
+  const v02Union = union(v02Vec, [0, Number.NaN, obj2, 'extra'])
+
   console.log(
     'TRACE|' +
       JSON.stringify({
@@ -146,6 +154,9 @@ function runCase2() {
         inter_1_vs_str1: encodeDense(intersection([1, false, 0], ['1', 0]), tagger),
         contain_false_vs_0: contain([0], [false]),
         mixed_diff: encodeDense(difference(mixedLeft, mixedRight), tagger),
+        v02_dedup: encodeDense(v02Dedup, tagger),
+        v02_union: encodeDense(v02Union, tagger),
+        v02_obj_identity: tagger.tagOf(v02Dedup[5]) === tag1 && tagger.tagOf(v02Dedup[6]) === tag2 && tag1 !== tag2,
       }),
   )
   console.log(`CASE_PASS|${c}`)

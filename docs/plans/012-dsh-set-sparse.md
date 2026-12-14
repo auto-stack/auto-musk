@@ -86,17 +86,21 @@ python -B -m unittest -v tests/test_dsh_012_set_sparse.py
 
 工作树 `D:/autostack/.wt/musk-012/auto-musk`，分支 `plan-012-dev`。Flash 指 DeepSeek Flash。按任务号登记，交接须附冻结输入、预期输出和允许改动的文件。未定型分支返回 T-01。
 
-- [ ] T-01 核心负责人，前置 PLAN-011 已复审并落地。核准 Auto 集合与哈希键、碰撞观测和稀疏槽 API。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 Flash，前置 T-01。仅改测试和探针，按固定向量移植稀疏用例并检查快照的索引存在性，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。实现成员索引并验证复杂度和对象生命周期，保持普通 filter 行为。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
-- [ ] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按 T-03 的槽位接口完成 snapshot_inner 数组分支，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
-- [ ] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
+- [x] T-01 核心负责人，前置 PLAN-011 已复审并落地。核准 Auto 集合与哈希键、碰撞观测和稀疏槽 API。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 Flash，前置 T-01。仅改测试和探针，按固定向量移植稀疏用例并检查快照的索引存在性，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。实现成员索引并验证复杂度和对象生命周期，保持普通 filter 行为。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
+- [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按 T-03 的槽位接口完成 snapshot_inner 数组分支，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
+- [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
 - [ ] T-06 独立复审，前置 T-05。用跨实例符号、碰撞和连续空洞复验，检查真实比较计数。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
 - [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-012 r1，outcome: pass，next: 确认 011 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
+- 2026-12-14，stage: work（T-01～T-05）：
+  - 纯 Auto 实现：[`misc.at`](../../vendor/cosmokit/src/misc.at) `own_enumerable_string_keys()` 增加 `JS_ARRAY`/`JS_FROZEN_ARRAY` 占槽索引枚举；[`volatile.at`](../../vendor/cosmokit/src/volatile.at) `snapshot_inner` 与 `volatile_visit` 分别保留稀疏空洞/长度并跳过空洞；[`array.at`](../../vendor/cosmokit/src/array.at) 新增溢出安全 2 的幂分离链接 `SvzSet`（`mut fn add`/`rehash`，`HASH_MOD=33554393`）与统计/强制碰撞辅助（`svz_set_reset_stats`、`svz_set_lookups`、`svz_set_comparisons`、`svz_set_set_hash_mask`），保持 `contain`/`intersection`/`difference`/`remove`/`make_array` 原语义。
+  - 更新 `004`/`005` 探针/规格/映射与 `tests/test_dsh_011_verify_contract.py`（第 7 项反例 `volatile_sparse_hole` 转为双向 `False` 相等断言），新增 [`tests/test_dsh_012_set_sparse.py`](../../tests/test_dsh_012_set_sparse.py) 覆盖 `V-01`–`V-04`。
+  - 实测：`deduplicate(256/512/1024/2048)` 全异序列实测 `(lookups, comparisons)` 分别为 `(256, 132)`、`(512, 242)`、`(1024, 572)`、`(2048, 1118)`（相对二次基线 `32640` / `2096128` 呈近似线性，`c2048/c1024 = 1.95x`）；`check-source` 与 `compare` `004`/`005`/`009`/`010` 全部 `PASS`（`first_diff=null`）；受影响单测 `test_dsh_004/005/009/010/011/012` `Ran 34 tests in 1508.508s — OK`。已同步 `SD-01`（`docs/designs/014-native-harness.md`）。待进入 `T-06` 独立复审。
 
 ## 10. 待澄清事项
 

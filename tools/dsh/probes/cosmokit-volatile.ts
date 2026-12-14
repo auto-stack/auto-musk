@@ -126,6 +126,15 @@ function runCase2() {
     nestedWriteBlocked = true
   }
 
+  const spSnap = createVolatile([, 1]).get() as unknown[]
+  let spWriteBlocked = false
+  try {
+    spSnap[0] = 9
+  } catch {
+    spWriteBlocked = true
+  }
+  const udSnap = createVolatile([undefined, 1]).get() as unknown[]
+
   console.log(
     'TRACE|' +
       JSON.stringify({
@@ -145,6 +154,14 @@ function runCase2() {
         root_write_blocked: rootWriteBlocked,
         arr_write_blocked: arrWriteBlocked,
         nested_write_blocked: nestedWriteBlocked,
+        sparse_len: spSnap.length,
+        sparse_has0: 0 in spSnap,
+        sparse_has1: 1 in spSnap,
+        sparse_keys: Object.keys(spSnap),
+        sparse_frozen: Object.isFrozen(spSnap),
+        sparse_write_blocked: spWriteBlocked,
+        undef_has0: 0 in udSnap,
+        undef_keys: Object.keys(udSnap),
         input_item0: (input.items as unknown[])[0],
         input_meta_count: meta.count,
       }),

@@ -2,7 +2,16 @@
 // `vendor/cosmokit/src/array.ts` @ 9c2670d3bce5275e0d1610272958121af87787bb.
 
 use misc.JS_ARRAY
+use misc.JS_BOOL
+use misc.JS_FUNC
+use misc.JS_INT
+use misc.JS_NAN
 use misc.JS_NEG_ZERO
+use misc.JS_NULL
+use misc.JS_OBJECT
+use misc.JS_STR
+use misc.JS_SYMBOL
+use misc.JS_UNDEFINED
 use misc.JsVal
 use misc.is_nullable
 use misc.js_same_value_zero
@@ -39,15 +48,177 @@ fn arr_index_of_strict(arr JsVal, target JsVal) int {
     return -1
 }
 
-// ES Set.prototype.add: canonicalizes -0 to +0 and deduplicates by SameValueZero
-// while preserving first-insertion order.
-fn set_push_unique(out JsVal, item JsVal) void {
-    var canon = item
-    if item.tag() == JS_NEG_ZERO {
-        canon = JsVal.of_int(0)
+const HASH_MOD int = 33554393
+
+var _svz_set_lookups int = 0
+var _svz_set_comparisons int = 0
+var _svz_set_hash_mask int = -1
+
+pub fn svz_set_reset_stats() void {
+    _svz_set_lookups = 0
+    _svz_set_comparisons = 0
+}
+
+pub fn svz_set_lookups() int {
+    return _svz_set_lookups
+}
+
+pub fn svz_set_comparisons() int {
+    return _svz_set_comparisons
+}
+
+pub fn svz_set_set_hash_mask(mask int) void {
+    _svz_set_hash_mask = mask
+}
+
+fn pos_mod(x int, m int) int {
+    var r = x % m
+    if r < 0 {
+        r = r + m
     }
-    if !arr_includes_svz(out, canon) {
+    return r
+}
+
+fn hash_step(acc int, v int) int {
+    return (pos_mod(acc, HASH_MOD) * 31 + pos_mod(v, HASH_MOD)) % HASH_MOD
+}
+
+// Compute a SameValueZero-compatible hash over a canonicalized (-0 -> +0) JsVal.
+fn svz_hash(v JsVal) int {
+    var t = v.tag()
+    if t == JS_UNDEFINED {
+        return 4097
+    }
+    if t == JS_NULL {
+        return 4098
+    }
+    if t == JS_NAN {
+        return 4099
+    }
+    if t == JS_BOOL {
+        if v.as_bool() {
+            return 8193
+        }
+        return 8194
+    }
+    if t == JS_INT {
+        return hash_step(12289, v.as_int())
+    }
+    if t == JS_STR {
+        var s = v.as_str()
+        var h = hash_step(16385, s.len())
+        var i = 0
+        var n = s.len()
+        while i < n {
+            h = hash_step(h, s.char_at(i).to_codepoint())
+            i = i + 1
+        }
+        return h
+    }
+    if t == JS_SYMBOL {
+        var sym = v.as_sym()
+        if sym.is_global {
+            var gk = sym.global_key
+            var h = hash_step(20481, gk.len())
+            var i = 0
+            var n = gk.len()
+            while i < n {
+                h = hash_step(h, gk.char_at(i).to_codepoint())
+                i = i + 1
+            }
+            return h
+        }
+        return hash_step(24577, sym.id)
+    }
+    if t == JS_OBJECT || t == JS_ARRAY {
+        return hash_step(28673, v.container_id())
+    }
+    if t == JS_FUNC {
+        return 32769
+    }
+    return hash_step(36865, t)
+}
+
+type SvzSet {
+    cap int
+    buckets List<int>
+    next_slot List<int>
+    entry_hashes List<int>
+
+    static fn new() SvzSet {
+        var cap = 16
+        var b = List<int>.new()
+        var i = 0
+        while i < cap {
+            b.push(-1)
+            i = i + 1
+        }
+        return SvzSet {
+            cap: cap,
+            buckets: b,
+            next_slot: List<int>.new(),
+            entry_hashes: List<int>.new()
+        }
+    }
+
+    fn bucket_for(raw_h int) int {
+        var bh = raw_h
+        if _svz_set_hash_mask == 0 {
+            bh = 0
+        } else if _svz_set_hash_mask > 0 {
+            bh = pos_mod(raw_h, _svz_set_hash_mask + 1)
+        }
+        return pos_mod(bh, .cap)
+    }
+
+    mut fn rehash() void {
+        var old_cap = .cap
+        var new_cap = old_cap * 2
+        var i = 0
+        while i < old_cap {
+            .buckets.set(i, -1)
+            i = i + 1
+        }
+        while i < new_cap {
+            .buckets.push(-1)
+            i = i + 1
+        }
+        .cap = new_cap
+        var n = .entry_hashes.len()
+        var k = 0
+        while k < n {
+            var b = self.bucket_for(.entry_hashes.get(k))
+            .next_slot.set(k, .buckets.get(b))
+            .buckets.set(b, k)
+            k = k + 1
+        }
+    }
+
+    mut fn add(out JsVal, item JsVal) void {
+        var canon = item
+        if item.tag() == JS_NEG_ZERO {
+            canon = JsVal.of_int(0)
+        }
+        _svz_set_lookups = _svz_set_lookups + 1
+        var raw_h = svz_hash(canon)
+        var b = self.bucket_for(raw_h)
+        var idx = .buckets.get(b)
+        while idx != -1 {
+            _svz_set_comparisons = _svz_set_comparisons + 1
+            if .entry_hashes.get(idx) == raw_h && js_same_value_zero(out.arr_get(idx), canon) {
+                return
+            }
+            idx = .next_slot.get(idx)
+        }
+        if .entry_hashes.len() * 2 >= .cap {
+            self.rehash()
+            b = self.bucket_for(raw_h)
+        }
+        var new_idx = out.arr_len()
         out.arr_push(canon)
+        .entry_hashes.push(raw_h)
+        .next_slot.push(.buckets.get(b))
+        .buckets.set(b, new_idx)
     }
 }
 
@@ -107,16 +278,17 @@ pub fn difference(array1 JsVal, array2 JsVal) JsVal {
 // (including spread of sparse holes as undefined and Set -0 -> +0 canonicalization).
 pub fn array_union(array1 JsVal, array2 JsVal) JsVal {
     var out = JsVal.of_array()
+    var seen = SvzSet.new()
     var n1 = array1.arr_len()
     var i = 0
     while i < n1 {
-        set_push_unique(out, array1.arr_get(i))
+        seen.add(out, array1.arr_get(i))
         i = i + 1
     }
     var n2 = array2.arr_len()
     var j = 0
     while j < n2 {
-        set_push_unique(out, array2.arr_get(j))
+        seen.add(out, array2.arr_get(j))
         j = j + 1
     }
     return out
@@ -126,10 +298,11 @@ pub fn array_union(array1 JsVal, array2 JsVal) JsVal {
 // undefined and canonicalizing -0 to +0).
 pub fn deduplicate(array JsVal) JsVal {
     var out = JsVal.of_array()
+    var seen = SvzSet.new()
     var n = array.arr_len()
     var i = 0
     while i < n {
-        set_push_unique(out, array.arr_get(i))
+        seen.add(out, array.arr_get(i))
         i = i + 1
     }
     return out

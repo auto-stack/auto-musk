@@ -445,7 +445,6 @@ fn main() int {
                 ("from_base64_urlsafe", "fbff", ""),
                 ("from_hex_fallback", "0aff0f", "000000"),
                 ("url_ipv6_eq", True, False),
-                ("volatile_sparse_hole", False, True),
             ]
             for idx, (cname, exp_ts, exp_auto) in enumerate(expected_diffs):
                 d = verify.first_trace_diff([ts_traces[idx]], [auto_traces[idx]])
@@ -455,6 +454,12 @@ fn main() int {
                 self.assertEqual(d["path"], "$.val")
                 self.assertEqual(d["ts_value"], exp_ts)
                 self.assertEqual(d["auto_value"], exp_auto)
+
+            # Counterexample #7 (createVolatile([,1]) sparse hole) was resolved in PLAN-012.
+            self.assertEqual(ts_traces[6]["case"], "volatile_sparse_hole")
+            self.assertIs(ts_traces[6]["val"], False)
+            self.assertIs(auto_traces[6]["val"], False)
+            self.assertIsNone(verify.first_trace_diff([ts_traces[6]], [auto_traces[6]]))
 
 
 if __name__ == "__main__":
