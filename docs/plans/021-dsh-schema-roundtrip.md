@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-021
-status: drafting
+status: executing
 feature_name: 元数据、引用图重建与延迟解析
 author: [Codex]
 created_at: 2026-12-14
-updated_at: 2026-12-14
+updated_at: 2026-12-15
 plan_revision: 1
-current_step: 0
+current_step: 5
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -88,17 +88,18 @@ python -B -m unittest -v tests/test_dsh_021_schema_roundtrip.py
 
 工作树 `D:/autostack/.wt/musk-021/auto-musk`，分支 `plan-021-dev`。Flash 指 DeepSeek Flash。按任务号登记，交接须附冻结输入、预期输出和允许改动的文件。未定型分支返回 T-01。
 
-- [ ] T-01 核心负责人，前置 PLAN-020 已复审并落地。确定 uid 图、延迟调用和回调还原支持边界，冻结往返样本。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 Flash，前置 T-01。仅改测试和探针，编制双语言 JSON 样本、路径关系和 locale 对照表，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。实现两遍重建、lazy、i18n、simplify 与回调和构造器的序列化语义。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
-- [ ] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按冻结键表补 role、link、comment 和徽章方法，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
-- [ ] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
+- [x] T-01 核心负责人，前置 PLAN-020 已复审并落地。确定 uid 图、延迟调用和回调还原支持边界，冻结往返样本。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 Flash，前置 T-01。仅改测试和探针，编制双语言 JSON 样本、路径关系和 locale 对照表，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。实现两遍重建、lazy、i18n、simplify 与回调和构造器的序列化语义。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
+- [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按冻结键表补 role、link、comment 和徽章方法，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
+- [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
 - [ ] T-06 独立复审，前置 T-05。从对端原始 JSON 启动，验证别名、分支和回调执行，拒绝只测本端往返。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
 - [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-021 r1，outcome: pass，next: 确认 020 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
+- 2026-12-15，stage: work (T-01..T-05)，`plan-021-dev`：在纯 Auto `vendor/schemastery/src/index.at` 落地两遍 `refs` 还原、RFC 8259 `js_json_parse`、`to_json`/`schema_to_json_with_lazy`（含递归循环预插与构造器/回调文本序列化）、`schema_lazy`/`FR_LAZY`（延迟构建与外部 `meta` 合并）、`simplify`（`object`/`dict` 差异化默认比较、`array`/`tuple`/`intersect`/`union`）、`i18n`/`merge_desc`/`get_inner`/`extract_keys` 及 `deprecated`/`experimental`/`description`/`comment`/`link_url`（避开 `link` 关键字）/`disabled`/`collapse`/`hidden`；登记 `dynamic_js_function_eval` 明确运行时缺口（AOT 无 `new Function` JIT，缺 `tf_cb` 明确抛错）；通过 `check-source 021`（16 符号）、`compare 021`（4 cases / 9 traces、`type_probe=0`、`engine=="a2r"`、`legacy_dispatches==0`）、`test_dsh_021_schema_roundtrip.py`（4/4 OK，含 TS↔Auto 真实 JSON 往返、4 项 V-04 变异负控与 `[gaps]` 显式负控）及 V-05 回归。
 
 ## 10. 待澄清事项
 

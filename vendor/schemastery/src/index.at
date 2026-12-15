@@ -1,7 +1,7 @@
 // Pure Auto Schemastery core, primitives & compose mirrored from deepseek-harness
 // `vendor/schemastery/src/index.ts` (blob 6edc132c49e2d0a2d845ddd00a8dae7d2d525380)
 // @ 9c2670d3bce5275e0d1610272958121af87787bb.
-// PLAN-018: core; PLAN-019: primitives; PLAN-020: containers, composition, writeback, transform.
+// PLAN-018: core; PLAN-019: primitives; PLAN-020: compose; PLAN-021: roundtrip, lazy, i18n, simplify.
 
 use cosmokit.index.Binary
 use cosmokit.index.Dict
@@ -9,6 +9,7 @@ use cosmokit.index.JsKey
 use cosmokit.index.JsSymbol
 use cosmokit.index.JsVal
 use cosmokit.index.clone
+use cosmokit.index.deep_equal
 use cosmokit.index.deep_equal_loose
 use cosmokit.index.is_non_nullable
 use cosmokit.index.is_nullable
@@ -327,6 +328,37 @@ pub type SchemaMeta {
     fn get_pattern() JsVal {
         return .raw.get_str("pattern")
     }
+
+    fn get_badges() JsVal {
+        return .raw.get_str("badges")
+    }
+
+    fn get_description() JsVal {
+        return .raw.get_str("description")
+    }
+
+    fn get_comment() JsVal {
+        return .raw.get_str("comment")
+    }
+
+    fn get_link() JsVal {
+        return .raw.get_str("link")
+    }
+
+    fn disabled() bool {
+        var d = .raw.get_str("disabled")
+        return !d.is_falsy()
+    }
+
+    fn collapse() bool {
+        var c = .raw.get_str("collapse")
+        return !c.is_falsy()
+    }
+
+    fn hidden() bool {
+        var h = .raw.get_str("hidden")
+        return !h.is_falsy()
+    }
 }
 
 pub type StandardIssue {
@@ -408,34 +440,12 @@ pub type Schema {
     pub raw JsVal
     pub uid_val int
 
+    static fn from_options_single(options JsVal) Schema {
+        return schema_from_options_single_impl(options)
+    }
+
     static fn from_options(options JsVal) Schema {
-        var schema_obj = JsVal.of_object_with_proto(schema_prototype())
-        var keys = options.own_enumerable_string_keys()
-        var i = 0
-        var n = keys.len()
-        while i < n {
-            var k = keys.get(i).clone()
-            schema_obj.set_str(k, options.get_str(k))
-            i = i + 1
-        }
-        var uid = _schemastery_index
-        _schemastery_index = _schemastery_index + 1
-        // Non-enumerable `uid` matching `Object.defineProperty(schema, 'uid', { value: ... })`.
-        schema_obj.set_prop_desc(JsKey.str("uid"), JsVal.of_int(uid), false, false, false)
-        var has_meta = schema_obj.has_own(JsKey.str("meta"))
-        if !has_meta {
-            schema_obj.set_str("meta", JsVal.of_object())
-        } else {
-            var mv = schema_obj.get_str("meta")
-            if mv.is_falsy() {
-                schema_obj.set_str("meta", JsVal.of_object())
-            }
-        }
-        _schemas_by_uid.push(schema_obj.raw)
-        return Schema {
-            raw: schema_obj,
-            uid_val: uid
-        }
+        return schema_from_options_impl(options)
     }
 
     static fn of_type(type_name Str) Schema {
@@ -601,6 +611,75 @@ pub type Schema {
         lst.arr_push(value.raw.share())
         return Schema { raw: .raw.share(), uid_val: .uid_val }
     }
+
+    fn deprecated() Schema {
+        var s = Schema { raw: .raw.share(), uid_val: .uid_val }
+        return schema_deprecated_impl(s)
+    }
+
+    fn experimental() Schema {
+        var s = Schema { raw: .raw.share(), uid_val: .uid_val }
+        return schema_experimental_impl(s)
+    }
+
+    fn description(item JsVal) Schema {
+        return self.extra("description", item)
+    }
+
+    fn comment(item JsVal) Schema {
+        return self.extra("comment", item)
+    }
+
+    fn link_url(item JsVal) Schema {
+        return self.extra("link", item)
+    }
+
+    fn disabled(item bool) Schema {
+        var b = JsVal.of_bool(item)
+        return self.extra("disabled", b)
+    }
+
+    fn disabled_default() Schema {
+        return self.disabled(true)
+    }
+
+    fn collapse(item bool) Schema {
+        var b = JsVal.of_bool(item)
+        return self.extra("collapse", b)
+    }
+
+    fn collapse_default() Schema {
+        return self.collapse(true)
+    }
+
+    fn hidden(item bool) Schema {
+        var b = JsVal.of_bool(item)
+        return self.extra("hidden", b)
+    }
+
+    fn hidden_default() Schema {
+        return self.hidden(true)
+    }
+
+    fn i18n(messages JsVal) Schema {
+        var s = Schema { raw: .raw.share(), uid_val: .uid_val }
+        return schema_i18n_impl(s, messages)
+    }
+
+    fn simplify(value JsVal) JsVal {
+        var s = Schema { raw: .raw.share(), uid_val: .uid_val }
+        return schema_simplify_impl(s, value)
+    }
+
+    fn to_json() JsVal {
+        var s = Schema { raw: .raw.share(), uid_val: .uid_val }
+        return schema_to_json(s)
+    }
+
+    fn to_json_str() Str {
+        var s = Schema { raw: .raw.share(), uid_val: .uid_val }
+        return schema_to_json_str(s)
+    }
 }
 
 pub type TypedSchema<S, T, M> {
@@ -653,6 +732,7 @@ const RESOLVER_OBJECT int = 13
 const RESOLVER_UNION int = 14
 const RESOLVER_INTERSECT int = 15
 const RESOLVER_TRANSFORM int = 16
+const RESOLVER_LAZY int = 17
 const RESOLVER_CUSTOM int = 100
 
 const FORMATTER_ANY int = 1
@@ -678,6 +758,7 @@ const TF_REGEXP int = 2
 const TF_AB_SOURCE int = 3
 const TF_AB_HEX int = 4
 const TF_AB_BASE64 int = 5
+const TF_INVALID_STRING int = 6
 
 var _validation_error_proto_ready bool = false
 var _validation_error_proto_slot List<dynamic> = List<dynamic>.new()
@@ -1987,7 +2068,11 @@ fn run_leaf_resolver(kind int, data JsVal, schema Schema, options SchemaOptions)
 }
 
 fn eval_builtin_transform_cb(schema Schema, arg JsVal, options SchemaOptions) JsVal {
-    var ck = schema.raw.get_str("cb_kind").as_int()
+    var ck_v = schema.raw.get_str("cb_kind")
+    var ck = TF_USER
+    if ck_v.tag() == JsVal.of_int(0).tag() {
+        ck = ck_v.as_int()
+    }
     if ck == TF_DATE {
         var s = arg.as_str()
         var d = parse_iso_date(s)
@@ -2087,7 +2172,10 @@ fn validate_regexp_syntax_and_flags(source Str, flags Str) bool {
 
 fn schema_from_raw(raw JsVal) Schema {
     var uid_v = raw.get_str("uid")
-    return Schema { raw: raw, uid_val: uid_v.as_int() }
+    if uid_v.tag() == JsVal.of_int(0).tag() {
+        return Schema { raw: raw, uid_val: uid_v.as_int() }
+    }
+    return Schema { raw: raw, uid_val: -1 }
 }
 
 fn js_typeof_str(v JsVal) Str {
@@ -2351,6 +2439,7 @@ fn ensure_builtins_registered() void {
         register_resolver("union", RESOLVER_UNION)
         register_resolver("intersect", RESOLVER_INTERSECT)
         register_resolver("transform", RESOLVER_TRANSFORM)
+        register_resolver("lazy", RESOLVER_LAZY)
     }
     if find_formatter_kind("any") == 0 {
         register_formatter("any", FORMATTER_ANY)
@@ -2666,8 +2755,1133 @@ pub fn is_schema(item Schema) bool {
     return item.is_schema_instance()
 }
 
+fn schema_from_options_single_impl(options JsVal) Schema {
+    var schema_obj = JsVal.of_object_with_proto(schema_prototype())
+    var keys = options.own_enumerable_string_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var k = keys.get(i).clone()
+        schema_obj.set_str(k, options.get_str(k))
+        i = i + 1
+    }
+    var cb_v = schema_obj.get_str("callback")
+    if cb_v.tag() == JsVal.of_str("").tag() {
+        var cb_str = cb_v.as_str()
+        schema_obj.set_str("cb_name", JsVal.of_str(cb_str.clone()))
+        if is_plausible_js_fn_expr(cb_str.clone()) {
+            schema_obj.set_str("cb_kind", JsVal.of_int(TF_USER))
+        } else {
+            schema_obj.set_str("cb_kind", JsVal.of_int(TF_INVALID_STRING))
+        }
+    }
+    var uid = _schemastery_index
+    _schemastery_index = _schemastery_index + 1
+    // Non-enumerable `uid` matching `Object.defineProperty(schema, 'uid', { value: ... })`.
+    schema_obj.set_prop_desc(JsKey.str("uid"), JsVal.of_int(uid), false, false, false)
+    var has_meta = schema_obj.has_own(JsKey.str("meta"))
+    if !has_meta {
+        schema_obj.set_str("meta", JsVal.of_object())
+    } else {
+        var mv = schema_obj.get_str("meta")
+        if mv.is_falsy() {
+            schema_obj.set_str("meta", JsVal.of_object())
+        }
+    }
+    _schemas_by_uid.push(schema_obj.raw)
+    return Schema {
+        raw: schema_obj,
+        uid_val: uid
+    }
+}
+
+fn schema_from_options_impl(options JsVal) Schema {
+    var has_refs = options.has_own(JsKey.str("refs"))
+    if has_refs {
+        var refs_in = options.get_str("refs")
+        var refs_falsy = refs_in.is_falsy()
+        if !refs_falsy && refs_in.tag() == JsVal.of_object().tag() {
+            return hydrate_refs_graph(options, refs_in)
+        }
+    }
+    return schema_from_options_single_impl(options)
+}
+
+fn schema_deprecated_impl(orig Schema) Schema {
+    var next_s = Schema.from_options(orig.raw.share())
+    var smeta = next_s.raw.get_str("meta")
+    var b = smeta.get_str("badges")
+    var b_falsy = b.is_falsy()
+    if b_falsy || b.tag() != JsVal.of_array().tag() {
+        b = JsVal.of_array()
+        smeta.set_str("badges", b.share())
+    }
+    var badge = JsVal.of_object()
+    badge.set_str("text", JsVal.of_str("deprecated"))
+    badge.set_str("type", JsVal.of_str("danger"))
+    b.arr_push(badge)
+    return next_s
+}
+
+fn schema_experimental_impl(orig Schema) Schema {
+    var next_s = Schema.from_options(orig.raw.share())
+    var smeta = next_s.raw.get_str("meta")
+    var b = smeta.get_str("badges")
+    var b_falsy = b.is_falsy()
+    if b_falsy || b.tag() != JsVal.of_array().tag() {
+        b = JsVal.of_array()
+        smeta.set_str("badges", b.share())
+    }
+    var badge = JsVal.of_object()
+    badge.set_str("text", JsVal.of_str("experimental"))
+    badge.set_str("type", JsVal.of_str("warning"))
+    b.arr_push(badge)
+    return next_s
+}
+
 pub fn schema_count() int {
     return _schemastery_index
+}
+
+fn is_plausible_js_fn_expr(s Str) bool {
+    var trimmed = s.trim()
+    var n = trimmed.len()
+    if n == 0 {
+        return false
+    }
+    var paren = 0
+    var brack = 0
+    var brace = 0
+    var in_sq = false
+    var in_dq = false
+    var in_bt = false
+    var i = 0
+    while i < n {
+        var cp = trimmed.char_at(i).to_codepoint()
+        if in_sq || in_dq || in_bt {
+            if cp == 92 {
+                i = i + 2
+                continue
+            }
+            if in_sq && cp == 39 { in_sq = false }
+            else if in_dq && cp == 34 { in_dq = false }
+            else if in_bt && cp == 96 { in_bt = false }
+            i = i + 1
+            continue
+        }
+        if cp == 39 { in_sq = true }
+        else if cp == 34 { in_dq = true }
+        else if cp == 96 { in_bt = true }
+        else if cp == 40 { paren = paren + 1 }
+        else if cp == 41 {
+            paren = paren - 1
+            if paren < 0 { return false }
+        } else if cp == 91 { brack = brack + 1 }
+        else if cp == 93 {
+            brack = brack - 1
+            if brack < 0 { return false }
+        } else if cp == 123 { brace = brace + 1 }
+        else if cp == 125 {
+            brace = brace - 1
+            if brace < 0 { return false }
+        }
+        i = i + 1
+    }
+    if in_sq || in_dq || in_bt || paren != 0 || brack != 0 || brace != 0 {
+        return false
+    }
+    return trimmed.contains("=>") || trimmed.starts_with("function")
+}
+
+fn get_ref_node(refs_map JsVal, old_ref JsVal) JsVal {
+    if is_nullable(old_ref.share()) {
+        return JsVal.of_undefined()
+    }
+    var kstr = js_val_to_error_str(old_ref.share())
+    if refs_map.has_own(JsKey.str(kstr.clone())) {
+        return refs_map.get_str(kstr)
+    }
+    return JsVal.of_undefined()
+}
+
+fn hydrate_refs_graph(options JsVal, refs_in JsVal) Schema {
+    var rkeys = refs_in.own_enumerable_string_keys()
+    var refs_map = JsVal.of_object()
+    var i = 0
+    var n = rkeys.len()
+    while i < n {
+        var rk = rkeys.get(i).clone()
+        var ref_opts = refs_in.get_str(rk.clone())
+        var s = Schema.from_options_single(ref_opts)
+        refs_map.set_str(rk, s.raw.share())
+        i = i + 1
+    }
+    i = 0
+    while i < n {
+        var rk = rkeys.get(i).clone()
+        var node = refs_map.get_str(rk)
+        if node.has_own(JsKey.str("sKey")) {
+            var sk_ref = get_ref_node(refs_map.share(), node.get_str("sKey"))
+            node.set_str("sKey", sk_ref)
+        }
+        if node.has_own(JsKey.str("inner")) {
+            var in_ref = get_ref_node(refs_map.share(), node.get_str("inner"))
+            node.set_str("inner", in_ref)
+        }
+        if node.has_own(JsKey.str("list")) {
+            var lst = node.get_str("list")
+            var lfalsy = lst.is_falsy()
+            if !lfalsy && lst.tag() == JsVal.of_array().tag() {
+                var mapped_lst = JsVal.of_array()
+                var li = 0
+                var ln = lst.arr_len()
+                while li < ln {
+                    mapped_lst.arr_push(get_ref_node(refs_map.share(), lst.arr_get(li)))
+                    li = li + 1
+                }
+                node.set_str("list", mapped_lst)
+            }
+        }
+        if node.has_own(JsKey.str("dict")) {
+            var d = node.get_str("dict")
+            var dfalsy = d.is_falsy()
+            if !dfalsy && d.tag() == JsVal.of_object().tag() {
+                var mapped_d = JsVal.of_object()
+                var dkeys = d.own_enumerable_string_keys()
+                var di = 0
+                var dn = dkeys.len()
+                while di < dn {
+                    var dk = dkeys.get(di).clone()
+                    mapped_d.set_str(dk.clone(), get_ref_node(refs_map.share(), d.get_str(dk)))
+                    di = di + 1
+                }
+                node.set_str("dict", mapped_d)
+            }
+        }
+        i = i + 1
+    }
+    var root_uid = js_val_to_error_str(options.get_str("uid"))
+    var root_raw = refs_map.get_str(root_uid)
+    return schema_from_raw(root_raw)
+}
+
+pub fn merge_desc(original JsVal, messages JsVal) JsVal {
+    var result = JsVal.of_object()
+    if original.tag() == JsVal.of_str("").tag() {
+        result.set_str("", original)
+    } else if is_non_nullable(original.share()) && original.tag() == JsVal.of_object().tag() {
+        var okeys = original.own_enumerable_string_keys()
+        var oi = 0
+        while oi < okeys.len() {
+            var ok = okeys.get(oi).clone()
+            result.set_str(ok.clone(), original.get_str(ok))
+            oi = oi + 1
+        }
+    }
+    var locales = messages.own_enumerable_string_keys()
+    var li = 0
+    while li < locales.len() {
+        var loc = locales.get(li).clone()
+        var val = messages.get_str(loc.clone())
+        var v_non_null = is_non_nullable(val.share())
+        if v_non_null && val.tag() == JsVal.of_object().tag() {
+            var d1 = val.get_str("$description")
+            var d2 = val.get_str("$desc")
+            var d1_falsy = d1.is_falsy()
+            var d2_falsy = d2.is_falsy()
+            if !d1_falsy {
+                result.set_str(loc, d1)
+            } else if !d2_falsy {
+                result.set_str(loc, d2)
+            }
+        } else if val.tag() == JsVal.of_str("").tag() {
+            result.set_str(loc, val)
+        }
+        li = li + 1
+    }
+    return result
+}
+
+pub fn get_inner(value JsVal) JsVal {
+    if is_nullable(value.share()) {
+        return JsVal.of_undefined()
+    }
+    var t = value.tag()
+    if t != JsVal.of_object().tag() && t != JsVal.of_array().tag() {
+        return JsVal.of_undefined()
+    }
+    var v1 = value.get_str("$value")
+    if is_non_nullable(v1.share()) {
+        return v1
+    }
+    return value.get_str("$inner")
+}
+
+pub fn extract_keys(data JsVal) JsVal {
+    var out = JsVal.of_object()
+    if is_nullable(data.share()) {
+        return out
+    }
+    var t = data.tag()
+    if t != JsVal.of_object().tag() && t != JsVal.of_array().tag() {
+        return out
+    }
+    var ks = data.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        if !k.starts_with("$") {
+            out.set_str(k.clone(), data.get_str(k))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn schema_i18n_impl(orig Schema, messages JsVal) Schema {
+    var schema = Schema.from_options(orig.raw.share())
+    var smeta = schema.raw.get_str("meta")
+    var desc = merge_desc(smeta.get_str("description"), messages.share())
+    if desc.own_enumerable_string_keys().len() > 0 {
+        smeta.set_str("description", desc)
+    }
+    var locales = messages.own_enumerable_string_keys()
+    if schema.raw.has_own(JsKey.str("dict")) {
+        var d = schema.raw.get_str("dict")
+        var dfalsy = d.is_falsy()
+        if !dfalsy && d.tag() == JsVal.of_object().tag() {
+            var next_d = JsVal.of_object()
+            var dkeys = d.own_enumerable_string_keys()
+            var di = 0
+            while di < dkeys.len() {
+                var dk = dkeys.get(di).clone()
+                var child_s = schema_from_raw(d.get_str(dk.clone()))
+                var child_msgs = JsVal.of_object()
+                var li = 0
+                while li < locales.len() {
+                    var loc = locales.get(li).clone()
+                    var loc_data = messages.get_str(loc.clone())
+                    var gi = get_inner(loc_data.share())
+                    var child_msg = JsVal.of_undefined()
+                    if is_non_nullable(gi.share()) && (gi.tag() == JsVal.of_object().tag() || gi.tag() == JsVal.of_array().tag()) {
+                        child_msg = gi.get_str(dk.clone())
+                    }
+                    if is_nullable(child_msg.share()) && is_non_nullable(loc_data.share()) && (loc_data.tag() == JsVal.of_object().tag() || loc_data.tag() == JsVal.of_array().tag()) {
+                        child_msg = loc_data.get_str(dk.clone())
+                    }
+                    child_msgs.set_str(loc, child_msg)
+                    li = li + 1
+                }
+                next_d.set_str(dk, schema_i18n_impl(child_s, child_msgs).raw)
+                di = di + 1
+            }
+            schema.raw.set_str("dict", next_d)
+        }
+    }
+    if schema.raw.has_own(JsKey.str("list")) {
+        var lst = schema.raw.get_str("list")
+        var lfalsy = lst.is_falsy()
+        if !lfalsy && lst.tag() == JsVal.of_array().tag() {
+            var next_lst = JsVal.of_array()
+            var i = 0
+            while i < lst.arr_len() {
+                var child_s = schema_from_raw(lst.arr_get(i))
+                var child_msgs = JsVal.of_object()
+                var li = 0
+                while li < locales.len() {
+                    var loc = locales.get(li).clone()
+                    var loc_data = messages.get_str(loc.clone())
+                    if loc_data.tag() == JsVal.of_undefined().tag() {
+                        loc_data = JsVal.of_object()
+                    }
+                    var gi = get_inner(loc_data.share())
+                    var child_msg = JsVal.of_undefined()
+                    if gi.tag() == JsVal.of_array().tag() {
+                        child_msg = gi.arr_get(i)
+                    } else if loc_data.tag() == JsVal.of_array().tag() {
+                        child_msg = loc_data.arr_get(i)
+                    } else {
+                        child_msg = extract_keys(loc_data)
+                    }
+                    child_msgs.set_str(loc, child_msg)
+                    li = li + 1
+                }
+                next_lst.arr_push(schema_i18n_impl(child_s, child_msgs).raw)
+                i = i + 1
+            }
+            schema.raw.set_str("list", next_lst)
+        }
+    }
+    if schema.raw.has_own(JsKey.str("inner")) {
+        var in_raw = schema.raw.get_str("inner")
+        var in_falsy = in_raw.is_falsy()
+        if !in_falsy {
+            var inner_s = schema_from_raw(in_raw)
+            if inner_s.is_schema_instance() {
+                var child_msgs = JsVal.of_object()
+                var li = 0
+                while li < locales.len() {
+                    var loc = locales.get(li).clone()
+                    var loc_data = messages.get_str(loc.clone())
+                    var gi = get_inner(loc_data.share())
+                    var gi_falsy = gi.is_falsy()
+                    if !gi_falsy {
+                        child_msgs.set_str(loc, gi)
+                    } else {
+                        child_msgs.set_str(loc, extract_keys(loc_data))
+                    }
+                    li = li + 1
+                }
+                schema.raw.set_str("inner", schema_i18n_impl(inner_s, child_msgs).raw)
+            }
+        }
+    }
+    if schema.raw.has_own(JsKey.str("sKey")) {
+        var sk_raw = schema.raw.get_str("sKey")
+        var sk_falsy = sk_raw.is_falsy()
+        if !sk_falsy {
+            var sk_s = schema_from_raw(sk_raw)
+            var child_msgs = JsVal.of_object()
+            var li = 0
+            while li < locales.len() {
+                var loc = locales.get(li).clone()
+                var loc_data = messages.get_str(loc.clone())
+                var sk_msg = JsVal.of_undefined()
+                if is_non_nullable(loc_data.share()) && loc_data.tag() == JsVal.of_object().tag() {
+                    sk_msg = loc_data.get_str("$key")
+                }
+                child_msgs.set_str(loc, sk_msg)
+                li = li + 1
+            }
+            schema.raw.set_str("sKey", schema_i18n_impl(sk_s, child_msgs).raw)
+        }
+    }
+    return schema
+}
+
+fn schema_simplify_impl(s Schema, value JsVal) JsVal {
+    var st = s.schema_type()
+    var is_dict = (st == "dict")
+    var def_val = s.meta().get_default()
+    if deep_equal(value.share(), def_val, is_dict) {
+        return JsVal.of_null()
+    }
+    if is_nullable(value.share()) {
+        return value
+    }
+    if st == "object" || st == "dict" {
+        var out = JsVal.of_object()
+        if value.tag() == JsVal.of_object().tag() {
+            var vkeys = value.own_enumerable_string_keys()
+            var ki = 0
+            while ki < vkeys.len() {
+                var key = vkeys.get(ki).clone()
+                var item = JsVal.of_undefined()
+                if st == "object" {
+                    var d = s.raw.get_str("dict")
+                    if d.has_own(JsKey.str(key.clone())) {
+                        var cs = schema_from_raw(d.get_str(key.clone()))
+                        item = schema_simplify_impl(cs, value.get_str(key.clone()))
+                    }
+                } else {
+                    var ins = schema_from_raw(s.raw.get_str("inner"))
+                    item = schema_simplify_impl(ins, value.get_str(key.clone()))
+                }
+                if is_dict || is_non_nullable(item.share()) {
+                    out.set_str(key, item)
+                }
+                ki = ki + 1
+            }
+        }
+        var def_after = s.meta().get_default()
+        if deep_equal(out.share(), def_after, is_dict) {
+            return JsVal.of_null()
+        }
+        return out
+    }
+    if st == "array" || st == "tuple" {
+        var out = JsVal.of_array()
+        if value.tag() == JsVal.of_array().tag() {
+            var alen = value.arr_len()
+            var ai = 0
+            while ai < alen {
+                if value.arr_has_slot(ai) {
+                    var el = value.arr_get(ai)
+                    var item = el.share()
+                    if st == "array" {
+                        var ins = schema_from_raw(s.raw.get_str("inner"))
+                        item = schema_simplify_impl(ins, el)
+                    } else {
+                        var lst = s.raw.get_str("list")
+                        if ai < lst.arr_len() {
+                            var cs = schema_from_raw(lst.arr_get(ai))
+                            item = schema_simplify_impl(cs, el)
+                        }
+                    }
+                    out.arr_push(item)
+                }
+                ai = ai + 1
+            }
+        }
+        return out
+    }
+    if st == "intersect" {
+        var out = JsVal.of_object()
+        var lst = s.raw.get_str("list")
+        var li = 0
+        while li < lst.arr_len() {
+            var item_s = schema_from_raw(lst.arr_get(li))
+            var sub = schema_simplify_impl(item_s, value.share())
+            if is_non_nullable(sub.share()) && sub.tag() == JsVal.of_object().tag() {
+                var skeys = sub.own_enumerable_string_keys()
+                var si = 0
+                while si < skeys.len() {
+                    var sk = skeys.get(si).clone()
+                    out.set_str(sk.clone(), sub.get_str(sk))
+                    si = si + 1
+                }
+            }
+            li = li + 1
+        }
+        return out
+    }
+    if st == "union" {
+        var lst = s.raw.get_str("list")
+        var li = 0
+        while li < lst.arr_len() {
+            var branch_s = schema_from_raw(lst.arr_get(li))
+            var ok = true
+            try {
+                var _r = schema_resolve(value.share(), branch_s, SchemaOptions.empty())
+            } catch m {
+                ok = false
+                var _ignored = take_thrown_error(m)
+            }
+            if ok {
+                return schema_simplify_impl(branch_s, value)
+            }
+            li = li + 1
+        }
+    }
+    return value
+}
+
+pub fn schema_lazy(builder_name Str) Schema {
+    ensure_builtins_registered()
+    var uid = _schemastery_index
+    var sentinel = JsVal.of_object()
+    sentinel.set_str("__lazy_sentinel", JsVal.of_bool(true))
+    sentinel.set_str("__lazy_owner_uid", JsVal.of_int(uid))
+    var opts = JsVal.of_object()
+    opts.set_str("type", JsVal.of_str("lazy"))
+    opts.set_str("builder_name", JsVal.of_str(builder_name))
+    opts.set_str("inner", sentinel)
+    return Schema.from_options(opts)
+}
+
+fn clone_json_value(v JsVal, depth int) JsVal {
+    if depth >= 16 { return JsVal.of_null() }
+    var t = v.tag()
+    if t == JsVal.of_undefined().tag() || t == JsVal.of_func(0, "").tag() || t == JsVal.of_symbol(JsSymbol.for_key("")).tag() {
+        return JsVal.of_undefined()
+    }
+    if t == JsVal.of_null().tag() || t == JsVal.of_bool(true).tag() || t == JsVal.of_str("").tag() {
+        return v
+    }
+    if v.is_finite_number() {
+        return v
+    }
+    if v.is_nan() || v.is_pos_inf() || v.is_neg_inf() {
+        return JsVal.of_null()
+    }
+    if t == JsVal.of_array().tag() {
+        var out = JsVal.of_array()
+        var n = v.arr_len()
+        var i = 0
+        while i < n {
+            if v.arr_has_slot(i) {
+                var el = clone_json_value(v.arr_get(i), depth + 1)
+                var et = el.tag()
+                if et == JsVal.of_undefined().tag() {
+                    out.arr_push(JsVal.of_null())
+                } else {
+                    out.arr_push(el)
+                }
+            } else {
+                out.arr_push(JsVal.of_null())
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if t == JsVal.of_object().tag() {
+        var out = JsVal.of_object()
+        var ks = v.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            var pv = clone_json_value(v.get_str(k.clone()), depth + 1)
+            if pv.tag() != JsVal.of_undefined().tag() {
+                out.set_str(k, pv)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    return JsVal.of_null()
+}
+
+fn merge_lazy_meta(outer_meta JsVal, inner_s Schema) void {
+    var merged = outer_meta.shallow_clone()
+    var inner_meta = inner_s.raw.get_str("meta")
+    var mkeys = inner_meta.own_enumerable_string_keys()
+    var i = 0
+    while i < mkeys.len() {
+        var mk = mkeys.get(i).clone()
+        merged.set_str(mk.clone(), inner_meta.get_str(mk))
+        i = i + 1
+    }
+    inner_s.raw.set_str("meta", merged)
+}
+
+fn schema_to_json_core(s Schema, has_lazy bool, lazy_cb fn(Str) Schema) JsVal {
+    var refs = JsVal.of_object()
+    var queue = List<int>.new()
+    queue.push(s.uid())
+    var qi = 0
+    while qi < queue.len() {
+        var uid = queue.get(qi)
+        qi = qi + 1
+        var uid_str = uid.to(Str)
+        if refs.has_own(JsKey.str(uid_str.clone())) {
+            continue
+        }
+        var node = schema_by_uid(uid)
+        var entry = JsVal.of_object()
+        refs.set_str(uid_str, entry.share())
+        var ks = node.raw.own_enumerable_string_keys()
+        var ki = 0
+        while ki < ks.len() {
+            var k = ks.get(ki).clone()
+            ki = ki + 1
+            if k == "cb_kind" || k == "cb_name" || k == "cb_flag" || k == "builder_name" {
+                continue
+            }
+            var v = node.raw.get_str(k.clone())
+            if k == "inner" {
+                var is_sentinel = false
+                if is_non_nullable(v.share()) && v.tag() == JsVal.of_object().tag() {
+                    var sf = v.get_str("__lazy_sentinel")
+                    is_sentinel = !sf.is_falsy()
+                }
+                if is_sentinel {
+                    var owner_uid = v.get_str("__lazy_owner_uid").as_int()
+                    var owner = schema_by_uid(owner_uid)
+                    var owner_in = schema_from_raw(owner.raw.get_str("inner"))
+                    if !owner_in.is_schema_instance() {
+                        var bname = owner.raw.get_str("builder_name").as_str()
+                        if !has_lazy {
+                            throw_plain_error("Error", "missing runtime handler for lazy builder \"" + bname + "\"")
+                        }
+                        var built = lazy_cb(bname)
+                        merge_lazy_meta(owner.raw.get_str("meta"), built)
+                        owner.raw.set_str("inner", built.raw.share())
+                        owner_in = built
+                    }
+                    var cid = owner_in.uid()
+                    queue.push(cid)
+                    entry.set_str("inner", JsVal.of_int(cid))
+                    continue
+                }
+                var in_s = schema_from_raw(v.share())
+                if in_s.is_schema_instance() {
+                    var cid = in_s.uid()
+                    queue.push(cid)
+                    entry.set_str("inner", JsVal.of_int(cid))
+                }
+                continue
+            }
+            if k == "sKey" {
+                var sk_s = schema_from_raw(v.share())
+                if sk_s.is_schema_instance() {
+                    var cid = sk_s.uid()
+                    queue.push(cid)
+                    entry.set_str("sKey", JsVal.of_int(cid))
+                }
+                continue
+            }
+            if k == "list" && v.tag() == JsVal.of_array().tag() {
+                var out_arr = JsVal.of_array()
+                var li = 0
+                while li < v.arr_len() {
+                    var el_s = schema_from_raw(v.arr_get(li))
+                    if el_s.is_schema_instance() {
+                        var cid = el_s.uid()
+                        queue.push(cid)
+                        out_arr.arr_push(JsVal.of_int(cid))
+                    } else {
+                        out_arr.arr_push(JsVal.of_null())
+                    }
+                    li = li + 1
+                }
+                entry.set_str("list", out_arr)
+                continue
+            }
+            if k == "dict" && v.tag() == JsVal.of_object().tag() {
+                var out_d = JsVal.of_object()
+                var dks = v.own_enumerable_string_keys()
+                var di = 0
+                while di < dks.len() {
+                    var dk = dks.get(di).clone()
+                    var ch_s = schema_from_raw(v.get_str(dk.clone()))
+                    if ch_s.is_schema_instance() {
+                        var cid = ch_s.uid()
+                        queue.push(cid)
+                        out_d.set_str(dk, JsVal.of_int(cid))
+                    }
+                    di = di + 1
+                }
+                entry.set_str("dict", out_d)
+                continue
+            }
+            if k == "callback" {
+                if v.tag() == JsVal.of_func(0, "").tag() {
+                    var cbn = v.func_name()
+                    if cbn != "" {
+                        entry.set_str("callback", JsVal.of_str(cbn))
+                    }
+                } else if v.tag() == JsVal.of_str("").tag() {
+                    entry.set_str("callback", v)
+                }
+                continue
+            }
+            if k == "constructor" {
+                if v.tag() == JsVal.of_func(0, "").tag() {
+                    entry.set_str("constructor", JsVal.of_str(v.func_name()))
+                } else if v.tag() == JsVal.of_str("").tag() {
+                    entry.set_str("constructor", v)
+                }
+                continue
+            }
+            var cloned = clone_json_value(v, 0)
+            if cloned.tag() != JsVal.of_undefined().tag() {
+                entry.set_str(k, cloned)
+            }
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("uid", JsVal.of_int(s.uid()))
+    out.set_str("refs", refs)
+    return out
+}
+
+pub fn schema_to_json(s Schema) JsVal {
+    return schema_to_json_core(s, false, (b Str) => schema_any())
+}
+
+pub fn schema_to_json_with_lazy(s Schema, lazy_cb fn(Str) Schema) JsVal {
+    return schema_to_json_core(s, true, lazy_cb)
+}
+
+pub fn schema_to_json_str(s Schema) Str {
+    return js_json_stringify(schema_to_json(s))
+}
+
+pub fn schema_to_json_str_with_lazy(s Schema, lazy_cb fn(Str) Schema) Str {
+    return js_json_stringify(schema_to_json_with_lazy(s, lazy_cb))
+}
+
+// Pure Auto RFC 8259 JSON parser for cross-endpoint `Schema.toJSON` wire roundtrip.
+fn jp_skip_ws(units List<int>, pos List<int>) void {
+    var i = pos.get(0)
+    var n = units.len()
+    while i < n {
+        var c = units.get(i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    pos.set(0, i)
+}
+
+fn jp_hex(c int) int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return 10 + (c - 65) }
+    if c >= 97 && c <= 102 { return 10 + (c - 97) }
+    return -1
+}
+
+fn jp_parse_str(units List<int>, pos List<int>) Str {
+    var i = pos.get(0) + 1
+    var n = units.len()
+    var out = ""
+    while i < n {
+        var c = units.get(i)
+        if c == 34 {
+            pos.set(0, i + 1)
+            return out
+        }
+        if c == 92 {
+            i = i + 1
+            if i >= n { throw_plain_error("SyntaxError", "Unterminated JSON string") }
+            var esc = units.get(i)
+            if esc == 34 { out = out + "\"" }
+            else if esc == 92 { out = out + "\\" }
+            else if esc == 47 { out = out + "/" }
+            else if esc == 98 { out = out + char.from_codepoint(8).to(Str) }
+            else if esc == 102 { out = out + char.from_codepoint(12).to(Str) }
+            else if esc == 110 { out = out + "\n" }
+            else if esc == 114 { out = out + "\r" }
+            else if esc == 116 { out = out + "\t" }
+            else if esc == 117 {
+                if i + 4 >= n { throw_plain_error("SyntaxError", "Invalid \\u escape") }
+                var d0 = jp_hex(units.get(i + 1))
+                var d1 = jp_hex(units.get(i + 2))
+                var d2 = jp_hex(units.get(i + 3))
+                var d3 = jp_hex(units.get(i + 4))
+                if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 {
+                    throw_plain_error("SyntaxError", "Invalid hex in \\u escape")
+                }
+                var cp = ((d0 * 16 + d1) * 16 + d2) * 16 + d3
+                out = out + char.from_codepoint(cp).to(Str)
+                i = i + 4
+            } else {
+                out = out + char.from_codepoint(esc).to(Str)
+            }
+            i = i + 1
+            continue
+        }
+        out = out + char.from_codepoint(c).to(Str)
+        i = i + 1
+    }
+    throw_plain_error("SyntaxError", "Unterminated JSON string")
+    return ""
+}
+
+fn jp_parse_num(units List<int>, pos List<int>) JsVal {
+    var i = pos.get(0)
+    var n = units.len()
+    var neg = false
+    if i < n && units.get(i) == 45 {
+        neg = true
+        i = i + 1
+    }
+    var int_acc i64 = 0i64
+    var f_acc f64 = 0.0d
+    var has_frac = false
+    var frac_scale f64 = 0.1d
+    var has_exp = false
+    var digits = 0
+    while i < n {
+        var c = units.get(i)
+        if c >= 48 && c <= 57 {
+            var d = c - 48
+            if !has_frac {
+                int_acc = int_acc * 10i64 + d.to(i64)
+                f_acc = f_acc * 10.0d + d.to(f64)
+            } else {
+                f_acc = f_acc + d.to(f64) * frac_scale
+                frac_scale = frac_scale * 0.1d
+            }
+            digits = digits + 1
+            i = i + 1
+            continue
+        }
+        if c == 46 && !has_frac && !has_exp {
+            has_frac = true
+            i = i + 1
+            continue
+        }
+        break
+    }
+    if digits == 0 {
+        throw_plain_error("SyntaxError", "Invalid JSON number")
+    }
+    if i < n && (units.get(i) == 101 || units.get(i) == 69) {
+        has_exp = true
+        i = i + 1
+        var exp_neg = false
+        if i < n && (units.get(i) == 43 || units.get(i) == 45) {
+            exp_neg = (units.get(i) == 45)
+            i = i + 1
+        }
+        var exp_v = 0
+        while i < n {
+            var ec = units.get(i)
+            if ec >= 48 && ec <= 57 {
+                exp_v = exp_v * 10 + (ec - 48)
+                i = i + 1
+            } else {
+                break
+            }
+        }
+        var ei = 0
+        while ei < exp_v {
+            if exp_neg { f_acc = f_acc * 0.1d } else { f_acc = f_acc * 10.0d }
+            ei = ei + 1
+        }
+    }
+    pos.set(0, i)
+    if !has_frac && !has_exp && int_acc <= 2147483647i64 {
+        var iv = int_acc.to(int)
+        if neg { return JsVal.of_int(-iv) }
+        return JsVal.of_int(iv)
+    }
+    if neg { return JsVal.of_float(-f_acc) }
+    return JsVal.of_float(f_acc)
+}
+
+fn jp_parse_val_iter(units List<int>, pos List<int>) JsVal {
+    var containers = List<JsVal>.new()
+    var modes = List<int>.new() // 1=array, 2=object
+    var pending_keys = List<Str>.new()
+    var root_done = false
+    var root_val = JsVal.of_undefined()
+
+    while !root_done {
+        jp_skip_ws(units, pos)
+        var i = pos.get(0)
+        var n = units.len()
+        if i >= n {
+            throw_plain_error("SyntaxError", "Unexpected end of JSON input")
+        }
+        var c = units.get(i)
+        if c == 91 {
+            pos.set(0, i + 1)
+            jp_skip_ws(units, pos)
+            if pos.get(0) < n && units.get(pos.get(0)) == 93 {
+                pos.set(0, pos.get(0) + 1)
+                var empty_arr = JsVal.of_array()
+                var val = empty_arr
+                var settled = false
+                while !settled {
+                    if containers.len() == 0 {
+                        root_val = val
+                        root_done = true
+                        settled = true
+                        break
+                    }
+                    var top = containers.len() - 1
+                    var m = modes.get(top)
+                    if m == 1 {
+                        var arr = containers.get(top)
+                        arr.arr_push(val)
+                        jp_skip_ws(units, pos)
+                        if pos.get(0) < n && units.get(pos.get(0)) == 44 {
+                            pos.set(0, pos.get(0) + 1)
+                            settled = true
+                        } else if pos.get(0) < n && units.get(pos.get(0)) == 93 {
+                            pos.set(0, pos.get(0) + 1)
+                            val = containers.remove(top)
+                            var _rm = modes.remove(top)
+                        } else {
+                            throw_plain_error("SyntaxError", "Expected ',' or ']' in JSON array")
+                        }
+                    } else {
+                        var obj = containers.get(top)
+                        var pk = pending_keys.remove(pending_keys.len() - 1)
+                        obj.set_str(pk, val)
+                        jp_skip_ws(units, pos)
+                        if pos.get(0) < n && units.get(pos.get(0)) == 44 {
+                            pos.set(0, pos.get(0) + 1)
+                            jp_skip_ws(units, pos)
+                            if pos.get(0) >= n || units.get(pos.get(0)) != 34 {
+                                throw_plain_error("SyntaxError", "Expected JSON object key")
+                            }
+                            var next_k = jp_parse_str(units, pos)
+                            jp_skip_ws(units, pos)
+                            if pos.get(0) >= n || units.get(pos.get(0)) != 58 {
+                                throw_plain_error("SyntaxError", "Expected ':' after JSON key")
+                            }
+                            pos.set(0, pos.get(0) + 1)
+                            pending_keys.push(next_k.clone())
+                            settled = true
+                        } else if pos.get(0) < n && units.get(pos.get(0)) == 125 {
+                            pos.set(0, pos.get(0) + 1)
+                            val = containers.remove(top)
+                            var _rm = modes.remove(top)
+                        } else {
+                            throw_plain_error("SyntaxError", "Expected ',' or '}' in JSON object")
+                        }
+                    }
+                }
+                continue
+            }
+            containers.push(JsVal.of_array())
+            modes.push(1)
+            continue
+        }
+        if c == 123 {
+            pos.set(0, i + 1)
+            jp_skip_ws(units, pos)
+            if pos.get(0) < n && units.get(pos.get(0)) == 125 {
+                pos.set(0, pos.get(0) + 1)
+                var val = JsVal.of_object()
+                var settled = false
+                while !settled {
+                    if containers.len() == 0 {
+                        root_val = val
+                        root_done = true
+                        settled = true
+                        break
+                    }
+                    var top = containers.len() - 1
+                    var m = modes.get(top)
+                    if m == 1 {
+                        var arr = containers.get(top)
+                        arr.arr_push(val)
+                        jp_skip_ws(units, pos)
+                        if pos.get(0) < n && units.get(pos.get(0)) == 44 {
+                            pos.set(0, pos.get(0) + 1)
+                            settled = true
+                        } else if pos.get(0) < n && units.get(pos.get(0)) == 93 {
+                            pos.set(0, pos.get(0) + 1)
+                            val = containers.remove(top)
+                            var _rm = modes.remove(top)
+                        } else {
+                            throw_plain_error("SyntaxError", "Expected ',' or ']' in JSON array")
+                        }
+                    } else {
+                        var obj = containers.get(top)
+                        var pk = pending_keys.remove(pending_keys.len() - 1)
+                        obj.set_str(pk, val)
+                        jp_skip_ws(units, pos)
+                        if pos.get(0) < n && units.get(pos.get(0)) == 44 {
+                            pos.set(0, pos.get(0) + 1)
+                            jp_skip_ws(units, pos)
+                            if pos.get(0) >= n || units.get(pos.get(0)) != 34 {
+                                throw_plain_error("SyntaxError", "Expected JSON object key")
+                            }
+                            var next_k = jp_parse_str(units, pos)
+                            jp_skip_ws(units, pos)
+                            if pos.get(0) >= n || units.get(pos.get(0)) != 58 {
+                                throw_plain_error("SyntaxError", "Expected ':' after JSON key")
+                            }
+                            pos.set(0, pos.get(0) + 1)
+                            pending_keys.push(next_k.clone())
+                            settled = true
+                        } else if pos.get(0) < n && units.get(pos.get(0)) == 125 {
+                            pos.set(0, pos.get(0) + 1)
+                            val = containers.remove(top)
+                            var _rm = modes.remove(top)
+                        } else {
+                            throw_plain_error("SyntaxError", "Expected ',' or '}' in JSON object")
+                        }
+                    }
+                }
+                continue
+            }
+            if pos.get(0) >= n || units.get(pos.get(0)) != 34 {
+                throw_plain_error("SyntaxError", "Expected JSON object key")
+            }
+            var first_k = jp_parse_str(units, pos)
+            jp_skip_ws(units, pos)
+            if pos.get(0) >= n || units.get(pos.get(0)) != 58 {
+                throw_plain_error("SyntaxError", "Expected ':' after JSON key")
+            }
+            pos.set(0, pos.get(0) + 1)
+            containers.push(JsVal.of_object())
+            modes.push(2)
+            pending_keys.push(first_k.clone())
+            continue
+        }
+        var val = JsVal.of_undefined()
+        if c == 34 {
+            val = JsVal.of_str(jp_parse_str(units, pos))
+        } else if c == 110 {
+            if i + 3 >= n || units.get(i + 1) != 117 || units.get(i + 2) != 108 || units.get(i + 3) != 108 {
+                throw_plain_error("SyntaxError", "Invalid JSON null literal")
+            }
+            pos.set(0, i + 4)
+            val = JsVal.of_null()
+        } else if c == 116 {
+            if i + 3 >= n || units.get(i + 1) != 114 || units.get(i + 2) != 117 || units.get(i + 3) != 101 {
+                throw_plain_error("SyntaxError", "Invalid JSON true literal")
+            }
+            pos.set(0, i + 4)
+            val = JsVal.of_bool(true)
+        } else if c == 102 {
+            if i + 4 >= n || units.get(i + 1) != 97 || units.get(i + 2) != 108 || units.get(i + 3) != 115 || units.get(i + 4) != 101 {
+                throw_plain_error("SyntaxError", "Invalid JSON false literal")
+            }
+            pos.set(0, i + 5)
+            val = JsVal.of_bool(false)
+        } else {
+            val = jp_parse_num(units, pos)
+        }
+        var settled = false
+        while !settled {
+            if containers.len() == 0 {
+                root_val = val
+                root_done = true
+                settled = true
+                break
+            }
+            var top = containers.len() - 1
+            var m = modes.get(top)
+            if m == 1 {
+                var arr = containers.get(top)
+                arr.arr_push(val)
+                jp_skip_ws(units, pos)
+                if pos.get(0) < n && units.get(pos.get(0)) == 44 {
+                    pos.set(0, pos.get(0) + 1)
+                    settled = true
+                } else if pos.get(0) < n && units.get(pos.get(0)) == 93 {
+                    pos.set(0, pos.get(0) + 1)
+                    val = containers.remove(top)
+                    var _rm = modes.remove(top)
+                } else {
+                    throw_plain_error("SyntaxError", "Expected ',' or ']' in JSON array")
+                }
+            } else {
+                var obj = containers.get(top)
+                var pk = pending_keys.remove(pending_keys.len() - 1)
+                obj.set_str(pk, val)
+                jp_skip_ws(units, pos)
+                if pos.get(0) < n && units.get(pos.get(0)) == 44 {
+                    pos.set(0, pos.get(0) + 1)
+                    jp_skip_ws(units, pos)
+                    if pos.get(0) >= n || units.get(pos.get(0)) != 34 {
+                        throw_plain_error("SyntaxError", "Expected JSON object key")
+                    }
+                    var next_k = jp_parse_str(units, pos)
+                    jp_skip_ws(units, pos)
+                    if pos.get(0) >= n || units.get(pos.get(0)) != 58 {
+                        throw_plain_error("SyntaxError", "Expected ':' after JSON key")
+                    }
+                    pos.set(0, pos.get(0) + 1)
+                    pending_keys.push(next_k.clone())
+                    settled = true
+                } else if pos.get(0) < n && units.get(pos.get(0)) == 125 {
+                    pos.set(0, pos.get(0) + 1)
+                    val = containers.remove(top)
+                    var _rm = modes.remove(top)
+                } else {
+                    throw_plain_error("SyntaxError", "Expected ',' or '}' in JSON object")
+                }
+            }
+        }
+    }
+    return root_val
+}
+
+pub fn js_json_parse(text Str) JsVal {
+    var units = List<int>.new()
+    var i = 0
+    var n = text.len()
+    while i < n {
+        units.push(text.char_at(i).to_codepoint())
+        i = i + 1
+    }
+    var pos = List<int>.new()
+    pos.push(0)
+    return jp_parse_val_iter(units, pos)
+}
+
+pub fn schema_from_json_str(text Str) Schema {
+    return Schema.from_options(js_json_parse(text))
 }
 
 const FR_RESOLVE int = 1
@@ -2678,6 +3892,7 @@ const FR_OBJECT int = 5
 const FR_UNION int = 6
 const FR_INTERSECT int = 7
 const FR_TRANSFORM int = 8
+const FR_LAZY int = 9
 
 fn clone_schema_handle(s Schema) Schema {
     return Schema {
@@ -2828,7 +4043,7 @@ fn build_validation_error_val(message Str, options SchemaOptions) JsVal {
     return take_thrown_error(msg)
 }
 
-fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOptions, strict bool, has_ignore bool, ignore_fn fn(JsVal, Schema) bool, has_custom_resolver bool, resolver_fn fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult, has_tf bool, tf_cb fn(Str, JsVal, SchemaOptions) JsVal) ResolveResult {
+fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOptions, strict bool, has_ignore bool, ignore_fn fn(JsVal, Schema) bool, has_custom_resolver bool, resolver_fn fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult, has_tf bool, tf_cb fn(Str, JsVal, SchemaOptions) JsVal, has_lazy bool, lazy_cb fn(Str) Schema) ResolveResult {
     ensure_builtins_registered()
     var frames = List<ResolveFrame>.new()
     frames.push(ResolveFrame.make_resolve(data, has_schema, schema, options, strict))
@@ -3010,6 +4225,7 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                 else if rk == RESOLVER_UNION { ckind = FR_UNION }
                 else if rk == RESOLVER_INTERSECT { ckind = FR_INTERSECT }
                 else if rk == RESOLVER_TRANSFORM { ckind = FR_TRANSFORM }
+                else if rk == RESOLVER_LAZY { ckind = FR_LAZY }
                 frames.push(ResolveFrame.make_container(ckind, cur_data, ct_schema, ct_opts, ct_strict))
                 continue
             }
@@ -3469,7 +4685,17 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                 if ret_res.adapted_is_defined() {
                     fr.tf_adap = ret_res.adapted.share()
                 }
-                var ck = fr.schema.raw.get_str("cb_kind").as_int()
+                var ck_v = fr.schema.raw.get_str("cb_kind")
+                var ck = TF_USER
+                if ck_v.tag() == JsVal.of_int(0).tag() {
+                    ck = ck_v.as_int()
+                }
+                if ck == TF_INVALID_STRING {
+                    has_ret = true
+                    ret_ok = false
+                    ret_err = build_validation_error_val("invalid transform callback", fr.options)
+                    continue
+                }
                 var pres_v = fr.schema.raw.get_str("preserve")
                 var pres_falsy = pres_v.is_falsy()
                 var preserve = !pres_falsy
@@ -3596,6 +4822,73 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                 continue
             }
         }
+
+        if fr.kind == FR_LAZY {
+            if fr.phase == 0 {
+                var inner_raw = fr.schema.raw.get_str("inner")
+                var in_s = schema_from_raw(inner_raw)
+                if !in_s.is_schema_instance() {
+                    var bname = fr.schema.raw.get_str("builder_name").as_str()
+                    if !has_lazy {
+                        has_ret = true
+                        ret_ok = false
+                        ret_err = build_validation_error_val("missing runtime handler for lazy builder \"" + bname + "\"", fr.options)
+                        continue
+                    }
+                    fr.phase = 1
+                    frames.push(fr.move)
+                    var lb_ok = true
+                    var lb_s = schema_any()
+                    var lb_msg = ""
+                    try {
+                        lb_s = lazy_cb(bname)
+                    } catch m {
+                        lb_ok = false
+                        lb_msg = m
+                    }
+                    has_ret = true
+                    if lb_ok {
+                        ret_ok = true
+                        ret_res = ResolveResult.single(lb_s.raw.share())
+                    } else {
+                        ret_ok = false
+                        ret_err = take_thrown_error(lb_msg)
+                    }
+                    continue
+                }
+                fr.inner_s = in_s
+                fr.phase = 2
+            }
+
+            if fr.phase == 1 {
+                has_ret = false
+                if !ret_ok {
+                    has_ret = true
+                    continue
+                }
+                var built = schema_from_raw(ret_res.value.share())
+                merge_lazy_meta(fr.schema.raw.get_str("meta"), built)
+                fr.schema.raw.set_str("inner", built.raw.share())
+                fr.inner_s = built
+                fr.phase = 2
+            }
+
+            if fr.phase == 2 {
+                var ld = fr.data.share()
+                var ls = clone_schema_handle(fr.inner_s)
+                var lo = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                var lstrict = fr.strict
+                fr.phase = 3
+                frames.push(fr.move)
+                frames.push(ResolveFrame.make_resolve(ld, true, ls, lo, lstrict))
+                continue
+            }
+
+            if fr.phase == 3 {
+                has_ret = true
+                continue
+            }
+        }
     }
 
     if !ret_ok {
@@ -3609,7 +4902,7 @@ fn standard_validate_core(item JsVal, schema Schema, has_custom_resolver bool, r
     var out = ResolveResult.single(item)
     var caught_msg = ""
     try {
-        out = resolve_impl(item, true, schema, SchemaOptions.empty(), false, false, (d JsVal, sc Schema) => false, has_custom_resolver, resolver_fn, false, (cb Str, a JsVal, o SchemaOptions) => a)
+        out = resolve_impl(item, true, schema, SchemaOptions.empty(), false, false, (d JsVal, sc Schema) => false, has_custom_resolver, resolver_fn, false, (cb Str, a JsVal, o SchemaOptions) => a, false, (b Str) => schema_any())
     } catch msg {
         ok = false
         caught_msg = msg
@@ -3633,25 +4926,41 @@ fn standard_validate_core(item JsVal, schema Schema, has_custom_resolver bool, r
 }
 
 pub fn schema_resolve(data JsVal, schema Schema, options SchemaOptions) ResolveResult {
-    return resolve_impl(data, true, schema, options, false, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), false, (cb Str, a JsVal, o SchemaOptions) => a)
+    return resolve_impl(data, true, schema, options, false, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), false, (cb Str, a JsVal, o SchemaOptions) => a, false, (b Str) => schema_any())
 }
 
 pub fn schema_resolve_opt(has_schema bool, schema Schema, data JsVal, options SchemaOptions, strict bool) ResolveResult {
-    return resolve_impl(data, has_schema, schema, options, strict, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), false, (cb Str, a JsVal, o SchemaOptions) => a)
+    return resolve_impl(data, has_schema, schema, options, strict, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), false, (cb Str, a JsVal, o SchemaOptions) => a, false, (b Str) => schema_any())
 }
 
 pub fn schema_resolve_with_ignore(data JsVal, schema Schema, options SchemaOptions, ignore_fn fn(JsVal, Schema) bool) ResolveResult {
-    return resolve_impl(data, true, schema, options, false, true, ignore_fn, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), false, (cb Str, a JsVal, o SchemaOptions) => a)
+    return resolve_impl(data, true, schema, options, false, true, ignore_fn, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), false, (cb Str, a JsVal, o SchemaOptions) => a, false, (b Str) => schema_any())
 }
 
 pub fn schema_resolve_with_custom(data JsVal, schema Schema, options SchemaOptions, strict bool, resolver_fn fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult) ResolveResult {
-    return resolve_impl(data, true, schema, options, strict, false, (d JsVal, sc Schema) => false, true, resolver_fn, false, (cb Str, a JsVal, o SchemaOptions) => a)
+    return resolve_impl(data, true, schema, options, strict, false, (d JsVal, sc Schema) => false, true, resolver_fn, false, (cb Str, a JsVal, o SchemaOptions) => a, false, (b Str) => schema_any())
 }
 
 pub fn schema_resolve_with_transform(data JsVal, schema Schema, options SchemaOptions, strict bool, tf_cb fn(Str, JsVal, SchemaOptions) JsVal) ResolveResult {
-    return resolve_impl(data, true, schema, options, strict, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), true, tf_cb)
+    return resolve_impl(data, true, schema, options, strict, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), true, tf_cb, false, (b Str) => schema_any())
 }
 
 pub fn schema_call_with_transform(schema Schema, data JsVal, options SchemaOptions, tf_cb fn(Str, JsVal, SchemaOptions) JsVal) JsVal {
-    return resolve_impl(data, true, schema, options, false, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), true, tf_cb).value
+    return resolve_impl(data, true, schema, options, false, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), true, tf_cb, false, (b Str) => schema_any()).value
+}
+
+pub fn schema_resolve_with_lazy(data JsVal, schema Schema, options SchemaOptions, strict bool, lazy_cb fn(Str) Schema) ResolveResult {
+    return resolve_impl(data, true, schema, options, strict, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), false, (cb Str, a JsVal, o SchemaOptions) => a, true, lazy_cb)
+}
+
+pub fn schema_call_with_lazy(schema Schema, data JsVal, options SchemaOptions, lazy_cb fn(Str) Schema) JsVal {
+    return resolve_impl(data, true, schema, options, false, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), false, (cb Str, a JsVal, o SchemaOptions) => a, true, lazy_cb).value
+}
+
+pub fn schema_resolve_with_callbacks(data JsVal, schema Schema, options SchemaOptions, strict bool, tf_cb fn(Str, JsVal, SchemaOptions) JsVal, lazy_cb fn(Str) Schema) ResolveResult {
+    return resolve_impl(data, true, schema, options, strict, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), true, tf_cb, true, lazy_cb)
+}
+
+pub fn schema_call_with_callbacks(schema Schema, data JsVal, options SchemaOptions, tf_cb fn(Str, JsVal, SchemaOptions) JsVal, lazy_cb fn(Str) Schema) JsVal {
+    return resolve_impl(data, true, schema, options, false, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), true, tf_cb, true, lazy_cb).value
 }

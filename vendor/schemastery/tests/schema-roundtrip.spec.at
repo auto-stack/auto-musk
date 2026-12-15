@@ -1,0 +1,646 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_builtin_ctor
+use cosmokit.index.js_instanceof
+use cosmokit.index.js_new_ctor
+use cosmokit.index.str_to_utf16
+use schemastery.index.Schema
+use schemastery.index.SchemaOptions
+use schemastery.index.extract_keys
+use schemastery.index.get_inner
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use schemastery.index.merge_desc
+use schemastery.index.schema_array
+use schemastery.index.schema_boolean
+use schemastery.index.schema_by_uid
+use schemastery.index.schema_call_with_callbacks
+use schemastery.index.schema_call_with_lazy
+use schemastery.index.schema_call_with_transform
+use schemastery.index.schema_const
+use schemastery.index.schema_dict_with_key
+use schemastery.index.schema_from_json_str
+use schemastery.index.schema_from_options
+use schemastery.index.schema_intersect
+use schemastery.index.schema_is
+use schemastery.index.schema_lazy
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_to_json_str
+use schemastery.index.schema_to_json_str_with_lazy
+use schemastery.index.schema_to_json_with_lazy
+use schemastery.index.schema_transform
+use schemastery.index.schema_tuple
+use schemastery.index.schema_union
+use schemastery.index.take_thrown_error
+use schemastery.index.validation_error_is
+
+var _call_builds int = 0
+var _req_builds int = 0
+var _json_builds int = 0
+var _tree_builds int = 0
+var _tree_uid int = -1
+
+fn rt_tf_dispatch(cb Str, v JsVal, o SchemaOptions) JsVal {
+    if cb == "addTwo" {
+        return JsVal.of_int(v.as_int() + 2)
+    }
+    if cb == "(v) => v + 5" {
+        return JsVal.of_int(v.as_int() + 5)
+    }
+    return v
+}
+
+fn rt_lazy_dispatch(bname Str) Schema {
+    if bname == "lazyCall" {
+        _call_builds = _call_builds + 1
+        return schema_string().min_int(2)
+    }
+    if bname == "lazyReq" {
+        _req_builds = _req_builds + 1
+        return schema_string().required_default()
+    }
+    if bname == "lazyJson" {
+        _json_builds = _json_builds + 1
+        return schema_number().min_int(2)
+    }
+    if bname == "lazyTree" {
+        _tree_builds = _tree_builds + 1
+        var t_ref = schema_by_uid(_tree_uid)
+        var d = JsVal.of_object()
+        d.set_str("name", schema_string().required_default().raw)
+        d.set_str("children", schema_array(t_ref.raw).default_val(JsVal.of_array()).raw)
+        return schema_object(d)
+    }
+    return schema_string()
+}
+
+fn bstr(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn hex_d(v int) Str {
+    if v == 0 { return "0" }
+    if v == 1 { return "1" }
+    if v == 2 { return "2" }
+    if v == 3 { return "3" }
+    if v == 4 { return "4" }
+    if v == 5 { return "5" }
+    if v == 6 { return "6" }
+    if v == 7 { return "7" }
+    if v == 8 { return "8" }
+    if v == 9 { return "9" }
+    if v == 10 { return "a" }
+    if v == 11 { return "b" }
+    if v == 12 { return "c" }
+    if v == 13 { return "d" }
+    if v == 14 { return "e" }
+    return "f"
+}
+
+fn jstr(s Str) Str {
+    var out = "\""
+    var units = str_to_utf16(s)
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        if u == 34 {
+            out = out + "\\\""
+        } else if u == 92 {
+            out = out + "\\\\"
+        } else if u == 8 {
+            out = out + "\\b"
+        } else if u == 12 {
+            out = out + "\\f"
+        } else if u == 10 {
+            out = out + "\\n"
+        } else if u == 13 {
+            out = out + "\\r"
+        } else if u == 9 {
+            out = out + "\\t"
+        } else if u < 32 {
+            out = out + "\\u00" + hex_d((u / 16) % 16) + hex_d(u % 16)
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn jopt_str(has_v bool, s Str) Str {
+    if !has_v { return "null" }
+    return jstr(s)
+}
+
+fn jval_or_null(v JsVal) Str {
+    if v.tag() == JsVal.of_undefined().tag() || v.tag() == JsVal.of_null().tag() {
+        return "null"
+    }
+    return js_json_stringify(v)
+}
+
+fn trace_raw(case_name Str, step int, op Str, fields Str) void {
+    print("TRACE|{\"case\":" + jstr(case_name) + ",\"step\":" + step.to(Str) + ",\"op\":" + jstr(op) + "," + fields + "}")
+}
+
+fn case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+type CapturedCall {
+    pub ok bool
+    pub value JsVal
+    pub has_msg bool
+    pub message Str
+    pub is_ve bool
+}
+
+fn run_call_cap(s Schema, data JsVal) CapturedCall {
+    var ok = true
+    var val = JsVal.of_undefined()
+    var cmsg = ""
+    try {
+        val = schema_call_with_transform(s, data, SchemaOptions.empty(), (cb Str, a JsVal, o SchemaOptions) => rt_tf_dispatch(cb, a, o))
+    } catch m {
+        ok = false
+        cmsg = m
+    }
+    if ok {
+        return CapturedCall { ok: true, value: val, has_msg: false, message: "", is_ve: false }
+    }
+    var err = take_thrown_error(cmsg)
+    var mv = err.get_str("message")
+    var has_m = mv.tag() == JsVal.of_str("").tag()
+    var mstr = ""
+    if has_m { mstr = mv.as_str() }
+    return CapturedCall { ok: false, value: JsVal.of_undefined(), has_msg: has_m, message: mstr, is_ve: validation_error_is(err) }
+}
+
+fn run_lazy_cap(s Schema, data JsVal) CapturedCall {
+    var ok = true
+    var val = JsVal.of_undefined()
+    var cmsg = ""
+    try {
+        val = schema_call_with_lazy(s, data, SchemaOptions.empty(), (b Str) => rt_lazy_dispatch(b))
+    } catch m {
+        ok = false
+        cmsg = m
+    }
+    if ok {
+        return CapturedCall { ok: true, value: val, has_msg: false, message: "", is_ve: false }
+    }
+    var err = take_thrown_error(cmsg)
+    var mv = err.get_str("message")
+    var has_m = mv.tag() == JsVal.of_str("").tag()
+    var mstr = ""
+    if has_m { mstr = mv.as_str() }
+    return CapturedCall { ok: false, value: JsVal.of_undefined(), has_msg: has_m, message: mstr, is_ve: validation_error_is(err) }
+}
+
+fn case_1_v01_tojson_refs_two_pass_and_callbacks() void {
+    var c = "case_1_v01_tojson_refs_two_pass_and_callbacks"
+
+    // Step 1: shared ref under multiple keys + dict(sKey) + tuple + node without explicit meta
+    var shared_leaf = schema_string().default_val(JsVal.of_str("hi")).description(JsVal.of_str("LeafDesc"))
+    var no_meta_num = schema_number()
+    var s_key = schema_string().pattern(JsVal.of_regexp("^[a-z]+$", ""))
+
+    var t_items = List<JsVal>.new()
+    t_items.push(shared_leaf.raw.share())
+    t_items.push(no_meta_num.raw.share())
+
+    var obj_def = JsVal.of_object()
+    obj_def.set_str("a", shared_leaf.raw.share())
+    obj_def.set_str("b", shared_leaf.raw.share())
+    obj_def.set_str("d", schema_dict_with_key(shared_leaf.raw.share(), s_key.raw.share()).raw)
+    obj_def.set_str("t", schema_tuple(t_items).raw)
+    var root = schema_object(obj_def)
+
+    var wire_text = root.to_json_str()
+    var wire_obj = js_json_parse(wire_text.clone())
+    var refs = wire_obj.get_str("refs")
+    var ref_keys = refs.own_enumerable_string_keys()
+    var root_entry = refs.get_str(wire_obj.get_str("uid").as_int().to(Str))
+    var d_uid_str = root_entry.get_str("dict").get_str("d").as_int().to(Str)
+    var t_uid_str = root_entry.get_str("dict").get_str("t").as_int().to(Str)
+    var dict_entry = refs.get_str(d_uid_str)
+    var tuple_entry = refs.get_str(t_uid_str)
+
+    var rehydrated = schema_from_json_str(wire_text)
+    var rdict = rehydrated.raw.get_str("dict")
+    var re_a = rdict.get_str("a")
+    var re_b = rdict.get_str("b")
+    var re_d = rdict.get_str("d")
+    var re_t = rdict.get_str("t")
+
+    var in_valid = JsVal.of_object()
+    var in_valid_d = JsVal.of_object()
+    in_valid_d.set_str("ok", JsVal.of_undefined())
+    in_valid.set_str("d", in_valid_d)
+    var in_valid_t = JsVal.of_array()
+    in_valid_t.arr_push(JsVal.of_undefined())
+    in_valid_t.arr_push(JsVal.of_int(7))
+    in_valid.set_str("t", in_valid_t)
+    var valid_out = rehydrated.call(in_valid)
+
+    var in_bad = JsVal.of_object()
+    var in_bad_d = JsVal.of_object()
+    in_bad_d.set_str("BAD", JsVal.of_str("x"))
+    in_bad.set_str("d", in_bad_d)
+    var in_bad_t = JsVal.of_array()
+    in_bad_t.arr_push(JsVal.of_str("p"))
+    in_bad_t.arr_push(JsVal.of_int(7))
+    in_bad.set_str("t", in_bad_t)
+    var bad_key_err = run_call_cap(rehydrated, in_bad)
+
+    var s1 = "\"has_uid\":" + bstr(wire_obj.get_str("uid").is_number())
+    s1 = s1 + ",\"has_refs\":" + bstr(refs.tag() == JsVal.of_object().tag())
+    s1 = s1 + ",\"refs_count\":" + ref_keys.len().to(Str)
+    s1 = s1 + ",\"same_shared_uid_in_refs\":" + bstr(root_entry.get_str("dict").get_str("a").as_int() == root_entry.get_str("dict").get_str("b").as_int())
+    s1 = s1 + ",\"tuple_shared_uid_eq_a\":" + bstr(tuple_entry.get_str("list").arr_get(0).as_int() == root_entry.get_str("dict").get_str("a").as_int())
+    s1 = s1 + ",\"dict_inner_eq_a\":" + bstr(dict_entry.get_str("inner").as_int() == root_entry.get_str("dict").get_str("a").as_int())
+    s1 = s1 + ",\"has_skey_ref\":" + bstr(dict_entry.get_str("sKey").is_number())
+    s1 = s1 + ",\"rehydrated_is_schema\":" + bstr(rehydrated.is_schema_instance())
+    s1 = s1 + ",\"new_uid_diff\":" + bstr(rehydrated.uid() != root.uid())
+    s1 = s1 + ",\"rehydrated_a_same_b\":" + bstr(re_a.same_ref(re_b.share()))
+    s1 = s1 + ",\"rehydrated_dict_inner_same_a\":" + bstr(re_d.get_str("inner").same_ref(re_a.share()))
+    s1 = s1 + ",\"rehydrated_tuple_0_same_a\":" + bstr(re_t.get_str("list").arr_get(0).same_ref(re_a.share()))
+    s1 = s1 + ",\"rehydrated_skey_is_schema\":" + bstr(re_d.get_str("sKey").get_str("type").as_str() == "string")
+    s1 = s1 + ",\"valid_out\":" + js_json_stringify(valid_out)
+    s1 = s1 + ",\"bad_key_err_msg\":" + jopt_str(bad_key_err.has_msg, bad_key_err.message)
+    trace_raw(c, 1, "shared_ref_tojson_and_two_pass_rehydrate", s1)
+
+    // Step 2: two independent toJSON() calls + exception safety before subsequent calls
+    var wire_obj2 = js_json_parse(root.to_json_str())
+    var refs2 = wire_obj2.get_str("refs")
+    var err_t = JsVal.of_array()
+    err_t.arr_push(JsVal.of_str("ok"))
+    err_t.arr_push(JsVal.of_str("bad"))
+    var err_in = JsVal.of_object()
+    err_in.set_str("t", err_t)
+    var err_call = run_call_cap(rehydrated, err_in)
+
+    var after_in = JsVal.of_object()
+    after_in.set_str("a", JsVal.of_str("v"))
+    after_in.set_str("b", JsVal.of_str("w"))
+    var after_d = JsVal.of_object()
+    after_d.set_str("ok", JsVal.of_str("yes"))
+    after_in.set_str("d", after_d)
+    var after_t = JsVal.of_array()
+    after_t.arr_push(JsVal.of_str("p"))
+    after_t.arr_push(JsVal.of_int(3))
+    after_in.set_str("t", after_t)
+    var after_err_out = rehydrated.call(after_in)
+
+    var s2 = "\"refs_len_1\":" + refs.own_enumerable_string_keys().len().to(Str)
+    s2 = s2 + ",\"refs_len_2\":" + refs2.own_enumerable_string_keys().len().to(Str)
+    s2 = s2 + ",\"err_is_ve\":" + bstr(err_call.is_ve)
+    s2 = s2 + ",\"after_err_out\":" + js_json_stringify(after_err_out)
+    trace_raw(c, 2, "roundtrip_idempotence_and_after_error", s2)
+
+    // Step 3: callback & constructor toJSON + string callback valid & invalid reconstruction
+    var s_tf = schema_transform(schema_number().raw, "addTwo", false)
+    var tf_wire = js_json_parse(s_tf.to_json_str())
+    var tf_ref = tf_wire.get_str("refs").get_str(tf_wire.get_str("uid").as_int().to(Str))
+    var tf_cb_val = tf_ref.get_str("callback")
+
+    var widget_proto = JsVal.of_object()
+    var widget_ctor = js_new_ctor("Widget", widget_proto.share())
+    var s_widget = schema_is(widget_ctor)
+    var w_wire_str = s_widget.to_json_str()
+    var w_wire = js_json_parse(w_wire_str.clone())
+    var w_ref = w_wire.get_str("refs").get_str(w_wire.get_str("uid").as_int().to(Str))
+    var s_widget_re = schema_from_json_str(w_wire_str)
+    var w_inst = JsVal.of_object_with_proto(widget_proto)
+
+    var s_named = schema_is(JsVal.of_str("CustomTag"))
+    var n_wire = js_json_parse(s_named.to_json_str())
+    var n_ref = n_wire.get_str("refs").get_str(n_wire.get_str("uid").as_int().to(Str))
+
+    var inv_json = "{\"uid\":0,\"refs\":{\"0\":{\"type\":\"transform\",\"inner\":1,\"callback\":\"(\",\"preserve\":false,\"meta\":{}},\"1\":{\"type\":\"number\",\"meta\":{}}}}"
+    var s_invalid_cb = schema_from_json_str(inv_json)
+    var invalid_call_err = run_call_cap(s_invalid_cb, JsVal.of_int(10))
+
+    var val_json = "{\"uid\":0,\"refs\":{\"0\":{\"type\":\"transform\",\"inner\":1,\"callback\":\"(v) => v + 5\",\"preserve\":false,\"meta\":{}},\"1\":{\"type\":\"number\",\"meta\":{}}}}"
+    var s_valid_cb = schema_from_json_str(val_json)
+    var valid_cb_out = schema_call_with_transform(s_valid_cb, JsVal.of_int(10), SchemaOptions.empty(), (cb Str, a JsVal, o SchemaOptions) => rt_tf_dispatch(cb, a, o))
+
+    var w_bad_err = run_call_cap(s_widget_re, JsVal.of_object())
+    var cb_kept_str = s_invalid_cb.raw.get_str("callback")
+
+    var s3 = "\"tf_cb_is_str\":" + bstr(tf_cb_val.tag() == JsVal.of_str("").tag())
+    s3 = s3 + ",\"tf_cb_has_name\":" + bstr(tf_cb_val.tag() == JsVal.of_str("").tag() && tf_cb_val.as_str().contains("addTwo"))
+    s3 = s3 + ",\"widget_ctor_serialized\":" + js_json_stringify(w_ref.get_str("constructor"))
+    s3 = s3 + ",\"widget_re_ok\":" + bstr(s_widget_re.call(w_inst.share()).same_ref(w_inst.share()))
+    s3 = s3 + ",\"widget_re_bad_msg\":" + jopt_str(w_bad_err.has_msg, w_bad_err.message)
+    s3 = s3 + ",\"named_ctor_serialized\":" + js_json_stringify(n_ref.get_str("constructor"))
+    s3 = s3 + ",\"invalid_cb_kept_str\":" + bstr(cb_kept_str.tag() == JsVal.of_str("").tag() && cb_kept_str.as_str() == "(")
+    s3 = s3 + ",\"invalid_cb_call_ok\":" + bstr(invalid_call_err.ok)
+    s3 = s3 + ",\"valid_cb_out\":" + valid_cb_out.as_int().to(Str)
+    trace_raw(c, 3, "callback_constructor_tojson_and_string_rebuild", s3)
+
+    case_pass(c)
+}
+
+fn case_2_v02_i18n_merge_desc_badges_and_meta() void {
+    var c = "case_2_v02_i18n_merge_desc_badges_and_meta"
+
+    // Verify merge_desc / get_inner / extract_keys unit invariants cleanly before tracing i18n
+    var gi_in = JsVal.of_object()
+    gi_in.set_str("$inner", JsVal.of_str("fromInner"))
+    if get_inner(gi_in).as_str() != "fromInner" {
+        print("ASSERT_FAIL|get_inner")
+    }
+    var ek_in = JsVal.of_object()
+    ek_in.set_str("$skip", JsVal.of_int(1))
+    ek_in.set_str("keep", JsVal.of_int(2))
+    if extract_keys(ek_in).own_enumerable_string_keys().len() != 1 {
+        print("ASSERT_FAIL|extract_keys")
+    }
+    var md_in = JsVal.of_object()
+    md_in.set_str("en", JsVal.of_str("hi"))
+    if merge_desc(JsVal.of_str("orig"), md_in).get_str("").as_str() != "orig" {
+        print("ASSERT_FAIL|merge_desc")
+    }
+
+    var tup_items = List<JsVal>.new()
+    tup_items.push(schema_string().raw)
+    tup_items.push(schema_boolean().raw)
+
+    var od = JsVal.of_object()
+    od.set_str("mode", schema_string().description(JsVal.of_str("StaticOrig")).raw)
+    od.set_str("dictField", schema_dict_with_key(schema_number().raw, schema_string().raw).raw)
+    od.set_str("arrField", schema_array(schema_string().raw).raw)
+    od.set_str("tupleField", schema_tuple(tup_items).raw)
+    var s_orig = schema_object(od)
+
+    var messages_json = "{\"en\":{\"$description\":\"Root EN\",\"mode\":\"Mode EN\",\"dictField\":{\"$desc\":\"Dict EN\",\"$key\":\"DictKey EN\",\"$inner\":\"DictVal EN\"},\"arrField\":{\"$desc\":\"Arr EN\",\"$inner\":{\"$description\":\"ArrItem EN\",\"$ignoredDollar\":\"secret\",\"plainChild\":\"kept\"}},\"tupleField\":{\"$desc\":\"Tuple EN\",\"$value\":[\"T0 EN\",\"T1 EN\"]}},\"zh\":{\"$desc\":\"Root ZH\",\"mode\":{\"$desc\":\"Mode ZH\"},\"dictField\":{\"$key\":{\"$description\":\"DictKey ZH\"},\"$inner\":\"DictVal ZH\"},\"arrField\":{\"$desc\":\"Arr ZH\",\"$inner\":\"ArrItem ZH\"},\"tupleField\":[\"T0 ZH\",\"T1 ZH\"]}}"
+    var messages = js_json_parse(messages_json)
+
+    var s_i18n = s_orig.i18n(messages)
+
+    var ct_inner_d = JsVal.of_object()
+    ct_inner_d.set_str("a", schema_string().raw)
+    var ct_list = List<JsVal>.new()
+    ct_list.push(schema_object(ct_inner_d).raw)
+    var child_tuple_obj = schema_tuple(ct_list).i18n(js_json_parse("{\"en\":{\"a\":\"FilteredChild\",\"$dollarOnly\":\"dropMe\"}}"))
+
+    var idict = s_i18n.raw.get_str("dict")
+    var odict = s_orig.raw.get_str("dict")
+    var df = idict.get_str("dictField")
+    var af = idict.get_str("arrField")
+    var tf = idict.get_str("tupleField")
+
+    var s1 = "\"root_desc\":" + js_json_stringify(s_i18n.meta().get_description())
+    s1 = s1 + ",\"mode_desc\":" + js_json_stringify(idict.get_str("mode").get_str("meta").get_str("description"))
+    s1 = s1 + ",\"orig_mode_desc_mutated\":" + js_json_stringify(odict.get_str("mode").get_str("meta").get_str("description"))
+    s1 = s1 + ",\"dict_desc\":" + js_json_stringify(df.get_str("meta").get_str("description"))
+    s1 = s1 + ",\"dict_key_desc\":" + js_json_stringify(df.get_str("sKey").get_str("meta").get_str("description"))
+    s1 = s1 + ",\"dict_inner_desc\":" + js_json_stringify(df.get_str("inner").get_str("meta").get_str("description"))
+    s1 = s1 + ",\"arr_desc\":" + js_json_stringify(af.get_str("meta").get_str("description"))
+    s1 = s1 + ",\"arr_inner_desc\":" + js_json_stringify(af.get_str("inner").get_str("meta").get_str("description"))
+    s1 = s1 + ",\"tuple_desc\":" + js_json_stringify(tf.get_str("meta").get_str("description"))
+    s1 = s1 + ",\"tuple_0_desc\":" + js_json_stringify(tf.get_str("list").arr_get(0).get_str("meta").get_str("description"))
+    s1 = s1 + ",\"tuple_1_desc\":" + js_json_stringify(tf.get_str("list").arr_get(1).get_str("meta").get_str("description"))
+    s1 = s1 + ",\"tuple_filtered_child_a_desc\":" + js_json_stringify(child_tuple_obj.raw.get_str("list").arr_get(0).get_str("dict").get_str("a").get_str("meta").get_str("description"))
+    s1 = s1 + ",\"orig_root_no_desc_still_mutated\":" + js_json_stringify(s_orig.meta().get_description())
+    trace_raw(c, 1, "i18n_locales_fallback_and_extract_keys", s1)
+
+    // Step 2: badges & metadata setters sharing semantics
+    var sh1 = schema_string()
+    var sh2 = sh1.deprecated()
+    var sh3 = sh2.description(JsVal.of_str("Text3")).experimental()
+    var sh4 = sh3.comment(JsVal.of_str("C4")).link_url(JsVal.of_str("https://example.com")).disabled_default().collapse_default().hidden_default()
+    var sh5 = sh4.disabled(false).collapse(false).hidden(false)
+
+    var b1 = sh1.meta().get_badges()
+    var b2 = sh2.meta().get_badges()
+    var b3 = sh3.meta().get_badges()
+
+    var s4_flags = "[" + bstr(sh4.meta().disabled()) + "," + bstr(sh4.meta().collapse()) + "," + bstr(sh4.meta().hidden()) + "]"
+    var s5_flags = "[" + bstr(sh5.meta().disabled()) + "," + bstr(sh5.meta().collapse()) + "," + bstr(sh5.meta().hidden()) + "]"
+
+    var s2 = "\"s1_badges\":" + jval_or_null(b1.share())
+    s2 = s2 + ",\"s2_badges\":" + jval_or_null(b2.share())
+    s2 = s2 + ",\"s3_badges\":" + jval_or_null(b3.share())
+    s2 = s2 + ",\"s1_same_badges_ref_s2\":" + bstr(b1.same_ref(b2.share()))
+    s2 = s2 + ",\"s2_same_badges_ref_s3\":" + bstr(b2.same_ref(b3.share()))
+    s2 = s2 + ",\"s3_desc\":" + jval_or_null(sh3.meta().get_description())
+    s2 = s2 + ",\"s2_desc\":" + jval_or_null(sh2.meta().get_description())
+    s2 = s2 + ",\"s4_comment\":" + jval_or_null(sh4.meta().get_comment())
+    s2 = s2 + ",\"s4_link\":" + jval_or_null(sh4.meta().get_link())
+    s2 = s2 + ",\"s4_flags\":" + s4_flags
+    s2 = s2 + ",\"s5_flags\":" + s5_flags
+    trace_raw(c, 2, "badges_and_metadata_sharing", s2)
+
+    case_pass(c)
+}
+
+fn case_3_v03_lazy_evaluation_and_cycles() void {
+    var c = "case_3_v03_lazy_evaluation_and_cycles"
+
+    // Step 1: deferred builder invocation + outer meta merge on first call / toJSON
+    _call_builds = 0
+    var s_lazy_call = schema_lazy("lazyCall").default_val(JsVal.of_str("outerDef"))
+    var lazy_str_before = s_lazy_call.to_string(false)
+    var calls_before_run = _call_builds
+    var res1 = schema_call_with_lazy(s_lazy_call, JsVal.of_undefined(), SchemaOptions.empty(), (b Str) => rt_lazy_dispatch(b))
+    var calls_after_first = _call_builds
+    var res2 = schema_call_with_lazy(s_lazy_call, JsVal.of_str("abc"), SchemaOptions.empty(), (b Str) => rt_lazy_dispatch(b))
+    var calls_after_second = _call_builds
+
+    _req_builds = 0
+    var s_lazy_req = schema_lazy("lazyReq").default_val(JsVal.of_str("outerIgnored"))
+    var req_err = run_lazy_cap(s_lazy_req, JsVal.of_undefined())
+    var req_builds_after_err = _req_builds
+    var req_ok_after_err = schema_call_with_lazy(s_lazy_req, JsVal.of_str("ok"), SchemaOptions.empty(), (b Str) => rt_lazy_dispatch(b))
+    var req_builds_after_ok = _req_builds
+
+    _json_builds = 0
+    var s_lazy_json = schema_lazy("lazyJson").description(JsVal.of_str("LazyNum"))
+    var json_builds_before = _json_builds
+    var j1 = schema_to_json_with_lazy(s_lazy_json, (b Str) => rt_lazy_dispatch(b))
+    var json_builds_after_first = _json_builds
+    var j2 = schema_to_json_with_lazy(s_lazy_json, (b Str) => rt_lazy_dispatch(b))
+    var json_builds_after_second = _json_builds
+
+    var j1_uid_str = j1.get_str("uid").as_int().to(Str)
+    var j1_refs = j1.get_str("refs")
+    var j1_inner_uid = j1_refs.get_str(j1_uid_str).get_str("inner").as_int().to(Str)
+    var inner_ref = j1_refs.get_str(j1_inner_uid)
+    var j2_refs = j2.get_str("refs")
+
+    var s1 = "\"lazy_str_before\":" + jstr(lazy_str_before)
+    s1 = s1 + ",\"calls_before_run\":" + calls_before_run.to(Str)
+    s1 = s1 + ",\"calls_after_first\":" + calls_after_first.to(Str)
+    s1 = s1 + ",\"calls_after_second\":" + calls_after_second.to(Str)
+    s1 = s1 + ",\"res1\":" + js_json_stringify(res1)
+    s1 = s1 + ",\"res2\":" + js_json_stringify(res2)
+    s1 = s1 + ",\"req_err_msg\":" + jopt_str(req_err.has_msg, req_err.message)
+    s1 = s1 + ",\"req_builds_after_err\":" + req_builds_after_err.to(Str)
+    s1 = s1 + ",\"req_ok_after_err\":" + js_json_stringify(req_ok_after_err)
+    s1 = s1 + ",\"req_builds_after_ok\":" + req_builds_after_ok.to(Str)
+    s1 = s1 + ",\"json_builds_before\":" + json_builds_before.to(Str)
+    s1 = s1 + ",\"json_builds_after_first\":" + json_builds_after_first.to(Str)
+    s1 = s1 + ",\"json_builds_after_second\":" + json_builds_after_second.to(Str)
+    s1 = s1 + ",\"j1_inner_min\":" + js_json_stringify(inner_ref.get_str("meta").get_str("min"))
+    s1 = s1 + ",\"j1_refs_eq_j2_refs\":" + bstr(j1_refs.own_enumerable_string_keys().len() == j2_refs.own_enumerable_string_keys().len())
+    trace_raw(c, 1, "lazy_deferred_builder_until_call_or_tojson", s1)
+
+    // Step 2: recursive Tree lazy evaluation & roundtrip
+    _tree_builds = 0
+    var tree_s = schema_lazy("lazyTree")
+    _tree_uid = tree_s.uid()
+
+    var leaf_in = JsVal.of_object()
+    leaf_in.set_str("name", JsVal.of_str("root"))
+    var leaf_out = schema_call_with_lazy(tree_s, leaf_in, SchemaOptions.empty(), (b Str) => rt_lazy_dispatch(b))
+
+    var c1_in = JsVal.of_object()
+    c1_in.set_str("name", JsVal.of_str("c1"))
+    var c1_arr = JsVal.of_array()
+    c1_arr.arr_push(c1_in)
+    var nested_in = JsVal.of_object()
+    nested_in.set_str("name", JsVal.of_str("root"))
+    nested_in.set_str("children", c1_arr)
+    var nested_out = schema_call_with_lazy(tree_s, nested_in, SchemaOptions.empty(), (b Str) => rt_lazy_dispatch(b))
+
+    var tree_wire_str = schema_to_json_str_with_lazy(tree_s, (b Str) => rt_lazy_dispatch(b))
+    var tree_wire = js_json_parse(tree_wire_str.clone())
+    var tree_re = schema_from_json_str(tree_wire_str)
+
+    var rc1_in = JsVal.of_object()
+    rc1_in.set_str("name", JsVal.of_str("rc1"))
+    var rc1_arr = JsVal.of_array()
+    rc1_arr.arr_push(rc1_in)
+    var re_in = JsVal.of_object()
+    re_in.set_str("name", JsVal.of_str("re"))
+    re_in.set_str("children", rc1_arr)
+    var re_out = tree_re.call(re_in)
+
+    var s2 = "\"tree_builds\":" + _tree_builds.to(Str)
+    s2 = s2 + ",\"leaf_out\":" + js_json_stringify(leaf_out)
+    s2 = s2 + ",\"nested_out\":" + js_json_stringify(nested_out)
+    s2 = s2 + ",\"tree_wire_refs_count\":" + tree_wire.get_str("refs").own_enumerable_string_keys().len().to(Str)
+    s2 = s2 + ",\"tree_re_out\":" + js_json_stringify(re_out)
+    trace_raw(c, 2, "lazy_recursive_tree_and_roundtrip", s2)
+
+    case_pass(c)
+}
+
+fn case_4_v04_simplify_all_branches() void {
+    var c = "case_4_v04_simplify_all_branches"
+
+    // Step 1: object vs dict simplify, default matching, unknown key filtering
+    var od = JsVal.of_object()
+    od.set_str("a", schema_string().default_val(JsVal.of_str("def")).raw)
+    od.set_str("b", schema_number().raw)
+    od.set_str("opt", schema_string().raw)
+    var s_obj = schema_object(od)
+
+    var in_partial = JsVal.of_object()
+    in_partial.set_str("a", JsVal.of_str("def"))
+    in_partial.set_str("b", JsVal.of_int(1))
+    in_partial.set_str("extra", JsVal.of_str("drop"))
+    var obj_partial = s_obj.simplify(in_partial)
+
+    var in_all_def = JsVal.of_object()
+    in_all_def.set_str("a", JsVal.of_str("def"))
+    in_all_def.set_str("extra", JsVal.of_str("drop"))
+    var obj_all_default = s_obj.simplify(in_all_def)
+    var obj_null = s_obj.simplify(JsVal.of_null())
+
+    var s_dict = schema_dict_with_key(schema_string().default_val(JsVal.of_str("v")).raw, JsVal.of_undefined())
+    var in_dict = JsVal.of_object()
+    in_dict.set_str("k1", JsVal.of_str("v"))
+    in_dict.set_str("k2", JsVal.of_str("keep"))
+    var dict_keep_null = s_dict.simplify(in_dict)
+    var dict_empty = s_dict.simplify(JsVal.of_object())
+
+    var s1 = "\"obj_partial\":" + js_json_stringify(obj_partial)
+    s1 = s1 + ",\"obj_all_default\":" + js_json_stringify(obj_all_default)
+    s1 = s1 + ",\"obj_null\":" + js_json_stringify(obj_null)
+    s1 = s1 + ",\"dict_keep_null\":" + js_json_stringify(dict_keep_null)
+    s1 = s1 + ",\"dict_empty\":" + js_json_stringify(dict_empty)
+    trace_raw(c, 1, "simplify_object_and_dict", s1)
+
+    // Step 2: array (dense + sparse holes), tuple, union, intersect
+    var s_arr = schema_array(schema_string().default_val(JsVal.of_str("d")).raw)
+    var dense_in = JsVal.of_array()
+    dense_in.arr_push(JsVal.of_str("x"))
+    dense_in.arr_push(JsVal.of_str("d"))
+    dense_in.arr_push(JsVal.of_str("k"))
+    var arr_dense = s_arr.simplify(dense_in)
+
+    var sp_in = JsVal.of_array()
+    sp_in.arr_push_hole()
+    sp_in.arr_push(JsVal.of_str("d"))
+    sp_in.arr_push(JsVal.of_str("k"))
+    var arr_sparse = s_arr.simplify(sp_in)
+
+    var tup_items = List<JsVal>.new()
+    tup_items.push(schema_string().default_val(JsVal.of_str("a")).raw)
+    tup_items.push(schema_number().raw)
+    var s_tup = schema_tuple(tup_items)
+    var tup_in = JsVal.of_array()
+    tup_in.arr_push(JsVal.of_str("a"))
+    tup_in.arr_push(JsVal.of_int(2))
+    tup_in.arr_push(JsVal.of_str("tail"))
+    var tup_sim = s_tup.simplify(tup_in)
+
+    var u1 = JsVal.of_object()
+    u1.set_str("kind", schema_const(JsVal.of_str("a")).raw)
+    u1.set_str("x", schema_number().default_val(JsVal.of_int(1)).raw)
+    var u2 = JsVal.of_object()
+    u2.set_str("kind", schema_const(JsVal.of_str("b")).raw)
+    u2.set_str("y", schema_string().default_val(JsVal.of_str("z")).raw)
+    var u_list = List<JsVal>.new()
+    u_list.push(schema_object(u1).raw)
+    u_list.push(schema_object(u2).raw)
+    var s_union = schema_union(u_list)
+
+    var ub_in = JsVal.of_object()
+    ub_in.set_str("kind", JsVal.of_str("b"))
+    ub_in.set_str("y", JsVal.of_str("z"))
+    var union_match_b = s_union.simplify(ub_in)
+
+    var uc_in = JsVal.of_object()
+    uc_in.set_str("kind", JsVal.of_str("c"))
+    uc_in.set_str("raw", JsVal.of_bool(true))
+    var union_no_match = s_union.simplify(uc_in)
+
+    var i1 = JsVal.of_object()
+    i1.set_str("a", schema_number().default_val(JsVal.of_int(1)).raw)
+    var i2 = JsVal.of_object()
+    i2.set_str("b", schema_string().default_val(JsVal.of_str("z")).raw)
+    var i_list = List<JsVal>.new()
+    i_list.push(schema_object(i1).raw)
+    i_list.push(schema_object(i2).raw)
+    var s_inter = schema_intersect(i_list)
+    var inter_in = JsVal.of_object()
+    inter_in.set_str("a", JsVal.of_int(5))
+    inter_in.set_str("b", JsVal.of_str("z"))
+    var inter_partial = s_inter.simplify(inter_in)
+
+    var s2 = "\"arr_dense\":" + js_json_stringify(arr_dense)
+    s2 = s2 + ",\"arr_sparse\":" + js_json_stringify(arr_sparse)
+    s2 = s2 + ",\"tup_sim\":" + js_json_stringify(tup_sim)
+    s2 = s2 + ",\"union_match_b\":" + js_json_stringify(union_match_b)
+    s2 = s2 + ",\"union_no_match\":" + js_json_stringify(union_no_match)
+    s2 = s2 + ",\"inter_partial\":" + js_json_stringify(inter_partial)
+    trace_raw(c, 2, "simplify_array_tuple_union_and_intersect", s2)
+
+    case_pass(c)
+}
+
+fn main() {
+    case_1_v01_tojson_refs_two_pass_and_callbacks()
+    case_2_v02_i18n_merge_desc_badges_and_meta()
+    case_3_v03_lazy_evaluation_and_cycles()
+    case_4_v04_simplify_all_branches()
+    print("ALL_SPEC_PASS|4")
+}

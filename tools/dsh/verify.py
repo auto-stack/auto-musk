@@ -491,6 +491,40 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_4_v04_date_regexp_and_arraybuffer", (1, 2, 3)),
         ),
     ),
+    "021": PlanSpec(
+        plan_id="021",
+        lock_key="021",
+        map_rel="upstream/maps/vendor/schemastery/src/index.toml",
+        target_module="index",
+        target_rel="vendor/schemastery/src/index.at",
+        test_rel="vendor/schemastery/tests/schema-roundtrip.spec.at",
+        upstream_filter="@deepseek-ai/schemastery...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/schemastery",
+        tsconfig_expected_path="./vendor/schemastery/src",
+        expected_vitest_count=0,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/schema-roundtrip.ts",
+        type_probe_rel="tools/dsh/probes/schema-roundtrip-types.ts",
+        upstream_license_rel="vendor/schemastery/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+        ),
+        ts_use_rc_loader=True,
+        expected_case_steps=(
+            ("case_1_v01_tojson_refs_two_pass_and_callbacks", (1, 2, 3)),
+            ("case_2_v02_i18n_merge_desc_badges_and_meta", (1, 2)),
+            ("case_3_v03_lazy_evaluation_and_cycles", (1, 2)),
+            ("case_4_v04_simplify_all_branches", (1, 2)),
+        ),
+    ),
 }
 
 
