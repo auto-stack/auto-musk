@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-020
-status: executing
+status: archived
 feature_name: 容器、组合、写回与类型转换
 author: [Codex]
 created_at: 2026-12-14
 updated_at: 2026-12-15
 plan_revision: 1
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -93,13 +93,15 @@ python -B -m unittest -v tests/test_dsh_020_schema_compose.py
 - [x] T-03 核心负责人，前置 T-02。实现 property、merge、组合求值与转换工厂，接入日期、正则和 Binary。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
 - [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按定型的 property 接口补 tuple 尾部和空容器分支，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
 - [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
-- [ ] T-06 独立复审，前置 T-05。使用有状态闭包和冲突键独立复验，核查自适应写回和错误顺序。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
-- [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
+- [x] T-06 独立复审，前置 T-05。使用有状态闭包和冲突键独立复验，核查自适应写回和错误顺序。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
+- [x] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-020 r1，outcome: pass，next: 确认 019 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
 - 2026-12-15，stage: work (T-01..T-05)，`plan-020-dev`：完成 `cosmokit.index`（`JsVal.of_date_ms64`/`date_ms64`/`parse_iso_date` + `clone`/`deepEqual` 64 位时间戳保留）与纯 Auto `schemastery`（`ResolveFrame` 栈式求值器解决 `impl FnMut` 跨递归容器/循环所有权转移、`array`/`dict`/`tuple`/`object`/`union`/`intersect`/`transform`/`date`/`regExp`/`arrayBuffer`/`set`/`push`/`property`/`merge_objects`），通过 `check-source 020`（14 符号）、`compare 020`（4 cases / 14 traces、`type_probe=0`、`engine=="a2r"`、`legacy_dispatches==0`）、`test_dsh_020_schema_compose.py`（4/4 OK，含 TS 3 反例、Auto 跨包正反例与 4 项 V-04 变异负控）与 V-05 全量回归，准备进入 T-06 独立复审。
+- 2026-12-15，stage: review (T-06)，commit `bdd43387a64b372705c56623a7d12f966e7fe81f` / r1，outcome: pass，`blocking_findings: 0`（独立复审报告 [`docs/reviews/020-dsh-schema-compose.md`](../reviews/020-dsh-schema-compose.md)：重放 `008/009/018/019/020`、`test_dsh_020_schema_compose.py` 4/4 OK、`$env:TEMP` 两套独立消费者实测 `engine=="a2r"` / `legacy_dispatches==0`）。
+- 2026-12-15，stage: merge (T-07)：发布交付报告 [`docs/reports/020-dsh-schema-compose.md`](../reports/020-dsh-schema-compose.md)，回标路线与设计 `SD-01`，归档 PLAN-020 并准备变基合入 `main`。
 
 ## 10. 待澄清事项
 
