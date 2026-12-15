@@ -1,9 +1,9 @@
-// Pure Auto Schemastery core & primitives mirrored from deepseek-harness
+// Pure Auto Schemastery core, primitives & compose mirrored from deepseek-harness
 // `vendor/schemastery/src/index.ts` (blob 6edc132c49e2d0a2d845ddd00a8dae7d2d525380)
 // @ 9c2670d3bce5275e0d1610272958121af87787bb.
-// PLAN-018 covers core; PLAN-019 covers lines 385-400, 415-421, 464-479,
-// 556-575, 588-595, 653-757, 924-939 & defineMethod branches.
+// PLAN-018: core; PLAN-019: primitives; PLAN-020: containers, composition, writeback, transform.
 
+use cosmokit.index.Binary
 use cosmokit.index.Dict
 use cosmokit.index.JsKey
 use cosmokit.index.JsSymbol
@@ -12,10 +12,12 @@ use cosmokit.index.clone
 use cosmokit.index.deep_equal_loose
 use cosmokit.index.is_non_nullable
 use cosmokit.index.is_nullable
+use cosmokit.index.is_plain_object
 use cosmokit.index.js_builtin_ctor
 use cosmokit.index.js_get_prototype_of
 use cosmokit.index.js_instanceof
 use cosmokit.index.js_number_to_string
+use cosmokit.index.parse_iso_date
 use cosmokit.index.pick
 use cosmokit.index.str_to_utf16
 
@@ -587,6 +589,18 @@ pub type Schema {
         var picked = pick(regexp, true, keys, false)
         return self.extra("pattern", picked)
     }
+
+    fn set(key Str, value Schema) Schema {
+        var dict_obj = .raw.get_str("dict")
+        dict_obj.set_str(key, value.raw.share())
+        return Schema { raw: .raw.share(), uid_val: .uid_val }
+    }
+
+    fn push(value Schema) Schema {
+        var lst = .raw.get_str("list")
+        lst.arr_push(value.raw.share())
+        return Schema { raw: .raw.share(), uid_val: .uid_val }
+    }
 }
 
 pub type TypedSchema<S, T, M> {
@@ -632,6 +646,13 @@ const RESOLVER_BOOLEAN int = 6
 const RESOLVER_BITSET int = 7
 const RESOLVER_FUNCTION int = 8
 const RESOLVER_IS int = 9
+const RESOLVER_ARRAY int = 10
+const RESOLVER_DICT int = 11
+const RESOLVER_TUPLE int = 12
+const RESOLVER_OBJECT int = 13
+const RESOLVER_UNION int = 14
+const RESOLVER_INTERSECT int = 15
+const RESOLVER_TRANSFORM int = 16
 const RESOLVER_CUSTOM int = 100
 
 const FORMATTER_ANY int = 1
@@ -643,6 +664,20 @@ const FORMATTER_BOOLEAN int = 6
 const FORMATTER_BITSET int = 7
 const FORMATTER_FUNCTION int = 8
 const FORMATTER_IS int = 9
+const FORMATTER_ARRAY int = 10
+const FORMATTER_DICT int = 11
+const FORMATTER_TUPLE int = 12
+const FORMATTER_OBJECT int = 13
+const FORMATTER_UNION int = 14
+const FORMATTER_INTERSECT int = 15
+const FORMATTER_TRANSFORM int = 16
+
+const TF_USER int = 0
+const TF_DATE int = 1
+const TF_REGEXP int = 2
+const TF_AB_SOURCE int = 3
+const TF_AB_HEX int = 4
+const TF_AB_BASE64 int = 5
 
 var _validation_error_proto_ready bool = false
 var _validation_error_proto_slot List<dynamic> = List<dynamic>.new()
@@ -1794,7 +1829,7 @@ pub fn js_regexp_test(source Str, flags Str, text Str) bool {
     return false
 }
 
-fn run_builtin_resolver(kind int, data JsVal, schema Schema, options SchemaOptions, strict bool) ResolveResult {
+fn run_leaf_resolver(kind int, data JsVal, schema Schema, options SchemaOptions) ResolveResult {
     if kind == RESOLVER_ANY {
         return ResolveResult.single(data)
     }
@@ -1951,6 +1986,249 @@ fn run_builtin_resolver(kind int, data JsVal, schema Schema, options SchemaOptio
     return ResolveResult.single(data)
 }
 
+fn eval_builtin_transform_cb(schema Schema, arg JsVal, options SchemaOptions) JsVal {
+    var ck = schema.raw.get_str("cb_kind").as_int()
+    if ck == TF_DATE {
+        var s = arg.as_str()
+        var d = parse_iso_date(s)
+        if !d.valid {
+            throw_validation_error("invalid date \"" + s + "\"", options)
+        }
+        return JsVal.of_date_ms64(d.ms)
+    }
+    if ck == TF_REGEXP {
+        var s = arg.as_str()
+        var fl = schema.raw.get_str("cb_flag").as_str()
+        var err_ok = true
+        var cmsg = ""
+        try {
+            var _v = validate_regexp_syntax_and_flags(s, fl)
+        } catch m {
+            err_ok = false
+            cmsg = m
+        }
+        if !err_ok {
+            var err = take_thrown_error(cmsg)
+            var mv = err.get_str("message")
+            var mstr = ""
+            if mv.tag() == JsVal.of_str("").tag() { mstr = mv.as_str() }
+            throw_validation_error(mstr, options)
+        }
+        return JsVal.of_regexp(s, fl)
+    }
+    if ck == TF_AB_SOURCE {
+        if Binary.is_source(arg.share()) {
+            return Binary.from_source(arg.share())
+        }
+        throw_validation_error("expected ArrayBufferSource but got " + js_val_to_error_str(arg), options)
+        return arg
+    }
+    if ck == TF_AB_HEX {
+        return Binary.from_hex(arg.as_str())
+    }
+    return Binary.from_base64(arg.as_str())
+}
+
+fn validate_regexp_syntax_and_flags(source Str, flags Str) bool {
+    var flen = flags.len()
+    var fi = 0
+    var seen = ""
+    while fi < flen {
+        var ch = flags.slice(fi, fi + 1)
+        if ch != "d" && ch != "g" && ch != "i" && ch != "m" && ch != "s" && ch != "u" && ch != "v" && ch != "y" {
+            throw_plain_error("SyntaxError", "Invalid regular expression flags")
+        }
+        if seen.contains(ch) {
+            throw_plain_error("SyntaxError", "Invalid regular expression flags")
+        }
+        seen = seen + ch
+        fi = fi + 1
+    }
+    var n = source.len()
+    var i = 0
+    var in_class = false
+    var paren_depth = 0
+    while i < n {
+        var cp = source.char_at(i).to_codepoint()
+        if cp == 92 {
+            if i + 1 >= n {
+                throw_plain_error("SyntaxError", "Invalid regular expression: /" + source + "/: \\ at end of pattern")
+            }
+            i = i + 2
+            continue
+        }
+        if in_class {
+            if cp == 93 {
+                in_class = false
+            }
+            i = i + 1
+            continue
+        }
+        if cp == 91 {
+            in_class = true
+        } else if cp == 40 {
+            paren_depth = paren_depth + 1
+        } else if cp == 41 {
+            if paren_depth <= 0 {
+                throw_plain_error("SyntaxError", "Invalid regular expression: /" + source + "/: Unmatched ')'")
+            }
+            paren_depth = paren_depth - 1
+        }
+        i = i + 1
+    }
+    if in_class {
+        throw_plain_error("SyntaxError", "Invalid regular expression: /" + source + "/: Unterminated character class")
+    }
+    if paren_depth > 0 {
+        throw_plain_error("SyntaxError", "Invalid regular expression: /" + source + "/: Unterminated group")
+    }
+    return true
+}
+
+fn schema_from_raw(raw JsVal) Schema {
+    var uid_v = raw.get_str("uid")
+    return Schema { raw: raw, uid_val: uid_v.as_int() }
+}
+
+fn js_typeof_str(v JsVal) Str {
+    var t = v.tag()
+    if t == JsVal.of_undefined().tag() { return "undefined" }
+    if t == JsVal.of_bool(true).tag() { return "boolean" }
+    if v.is_number() { return "number" }
+    if t == JsVal.of_str("").tag() { return "string" }
+    if t == JsVal.of_symbol(JsSymbol.for_key("")).tag() { return "symbol" }
+    if t == JsVal.of_func(0, "").tag() { return "function" }
+    return "object"
+}
+
+fn js_val_strict_eq(a JsVal, b JsVal) bool {
+    if a.is_nan() || b.is_nan() { return false }
+    if a.is_finite_number() && b.is_finite_number() {
+        return a.as_f64() == b.as_f64()
+    }
+    if a.is_pos_inf() || b.is_pos_inf() {
+        return a.is_pos_inf() && b.is_pos_inf()
+    }
+    if a.is_neg_inf() || b.is_neg_inf() {
+        return a.is_neg_inf() && b.is_neg_inf()
+    }
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta != tb { return false }
+    if ta == JsVal.of_undefined().tag() || ta == JsVal.of_null().tag() { return true }
+    if ta == JsVal.of_bool(true).tag() { return a.as_bool() == b.as_bool() }
+    if ta == JsVal.of_str("").tag() { return a.as_str() == b.as_str() }
+    if ta == JsVal.of_symbol(JsSymbol.for_key("")).tag() { return a.as_sym().equals(b.as_sym()) }
+    return a.same_ref(b)
+}
+
+fn js_json_stringify_depth(v JsVal, depth int) Str {
+    if depth >= 16 { return "null" }
+    var t = v.tag()
+    if t == JsVal.of_null().tag() || v.is_nan() || v.is_pos_inf() || v.is_neg_inf() {
+        return "null"
+    }
+    if t == JsVal.of_undefined().tag() || t == JsVal.of_func(0, "").tag() || t == JsVal.of_symbol(JsSymbol.for_key("")).tag() {
+        return "undefined"
+    }
+    if t == JsVal.of_bool(true).tag() {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if v.is_finite_number() {
+        return js_number_to_string(v.as_f64())
+    }
+    if t == JsVal.of_str("").tag() {
+        return json_stringify_str(v.as_str())
+    }
+    if t == JsVal.of_array().tag() {
+        var out = "["
+        var n = v.arr_len()
+        var i = 0
+        while i < n {
+            if i > 0 { out = out + "," }
+            if v.arr_has_slot(i) {
+                var el = v.arr_get(i)
+                var et = el.tag()
+                if et == JsVal.of_undefined().tag() || et == JsVal.of_func(0, "").tag() || et == JsVal.of_symbol(JsSymbol.for_key("")).tag() {
+                    out = out + "null"
+                } else {
+                    out = out + js_json_stringify_depth(el, depth + 1)
+                }
+            } else {
+                out = out + "null"
+            }
+            i = i + 1
+        }
+        return out + "]"
+    }
+    if t == JsVal.of_object().tag() {
+        var out = "{"
+        var ks = v.own_enumerable_string_keys()
+        var first = true
+        var i = 0
+        var n = ks.len()
+        while i < n {
+            var k = ks.get(i).clone()
+            var pv = v.get_str(k)
+            var pt = pv.tag()
+            if pt != JsVal.of_undefined().tag() && pt != JsVal.of_func(0, "").tag() && pt != JsVal.of_symbol(JsSymbol.for_key("")).tag() {
+                if !first { out = out + "," }
+                first = false
+                out = out + json_stringify_str(k) + ":" + js_json_stringify_depth(pv, depth + 1)
+            }
+            i = i + 1
+        }
+        return out + "}"
+    }
+    return "null"
+}
+
+pub fn js_json_stringify(v JsVal) Str {
+    return js_json_stringify_depth(v, 0)
+}
+
+pub fn merge_objects(result JsVal, data JsVal) void {
+    var dkeys = data.own_enumerable_string_keys()
+    var i = 0
+    var n = dkeys.len()
+    while i < n {
+        var k = dkeys.get(i).clone()
+        var has_k = result.has_prop(JsKey.str(k))
+        if !has_k {
+            result.set_str(k, data.get_str(k))
+        }
+        i = i + 1
+    }
+}
+
+pub fn property(data JsVal, key Str, schema Schema, options SchemaOptions) JsVal {
+    var obj_s = schema_any()
+    var child_opts = options.with_pushed_seg(JsVal.of_str(key))
+    var cur_val = data.get_str(key)
+    var ok = true
+    var res = ResolveResult.single(cur_val)
+    var cmsg = ""
+    try {
+        res = schema_resolve(cur_val, schema, child_opts)
+    } catch m {
+        ok = false
+        cmsg = m
+    }
+    if ok {
+        if res.adapted_is_defined() {
+            data.set_str(key, res.adapted.share())
+        }
+        return res.value
+    }
+    var err = take_thrown_error(cmsg)
+    if !options.autofix {
+        throw_js_error(err)
+    }
+    data.delete_own(JsKey.str(key))
+    return schema.meta().get_default()
+}
+
 fn run_formatter(kind int, schema Schema, inline_flag bool) Str {
     if kind == FORMATTER_ANY { return "any" }
     if kind == FORMATTER_NEVER { return "never" }
@@ -1973,6 +2251,81 @@ fn run_formatter(kind int, schema Schema, inline_flag bool) Str {
         }
         return js_val_to_error_str(ctor)
     }
+    if kind == FORMATTER_ARRAY {
+        var inner_s = schema_from_raw(schema.raw.get_str("inner"))
+        return inner_s.to_string(true) + "[]"
+    }
+    if kind == FORMATTER_DICT {
+        var sk_s = schema_from_raw(schema.raw.get_str("sKey"))
+        var in_s = schema_from_raw(schema.raw.get_str("inner"))
+        return "{ [key: " + sk_s.to_string(false) + "]: " + in_s.to_string(false) + " }"
+    }
+    if kind == FORMATTER_TUPLE {
+        var lst = schema.raw.get_str("list")
+        var out = "["
+        var i = 0
+        var n = lst.arr_len()
+        while i < n {
+            if i > 0 { out = out + ", " }
+            var el_s = schema_from_raw(lst.arr_get(i))
+            out = out + el_s.to_string(false)
+            i = i + 1
+        }
+        return out + "]"
+    }
+    if kind == FORMATTER_OBJECT {
+        var d = schema.raw.get_str("dict")
+        var ks = d.own_enumerable_string_keys()
+        if ks.len() == 0 {
+            return "{}"
+        }
+        var out = "{ "
+        var i = 0
+        var n = ks.len()
+        while i < n {
+            var k = ks.get(i).clone()
+            var inner_s = schema_from_raw(d.get_str(k))
+            if i > 0 { out = out + ", " }
+            var opt_mark = "?"
+            if inner_s.meta().required() { opt_mark = "" }
+            out = out + k + opt_mark + ": " + inner_s.to_string(false)
+            i = i + 1
+        }
+        return out + " }"
+    }
+    if kind == FORMATTER_UNION {
+        var lst = schema.raw.get_str("list")
+        var res = ""
+        var i = 0
+        var n = lst.arr_len()
+        while i < n {
+            if i > 0 { res = res + " | " }
+            var el_s = schema_from_raw(lst.arr_get(i))
+            res = res + el_s.to_string(false)
+            i = i + 1
+        }
+        if inline_flag {
+            return "(" + res + ")"
+        }
+        return res
+    }
+    if kind == FORMATTER_INTERSECT {
+        var lst = schema.raw.get_str("list")
+        var res = ""
+        var i = 0
+        var n = lst.arr_len()
+        while i < n {
+            if i > 0 { res = res + " & " }
+            var el_s = schema_from_raw(lst.arr_get(i))
+            res = res + el_s.to_string(true)
+            i = i + 1
+        }
+        return res
+    }
+    if kind == FORMATTER_TRANSFORM {
+        var inner_s = schema_from_raw(schema.raw.get_str("inner"))
+        return inner_s.to_string(inline_flag)
+    }
     return "Schema<" + schema.schema_type() + ">"
 }
 
@@ -1991,6 +2344,13 @@ fn ensure_builtins_registered() void {
         register_resolver("bitset", RESOLVER_BITSET)
         register_resolver("function", RESOLVER_FUNCTION)
         register_resolver("is", RESOLVER_IS)
+        register_resolver("array", RESOLVER_ARRAY)
+        register_resolver("dict", RESOLVER_DICT)
+        register_resolver("tuple", RESOLVER_TUPLE)
+        register_resolver("object", RESOLVER_OBJECT)
+        register_resolver("union", RESOLVER_UNION)
+        register_resolver("intersect", RESOLVER_INTERSECT)
+        register_resolver("transform", RESOLVER_TRANSFORM)
     }
     if find_formatter_kind("any") == 0 {
         register_formatter("any", FORMATTER_ANY)
@@ -2002,7 +2362,164 @@ fn ensure_builtins_registered() void {
         register_formatter("bitset", FORMATTER_BITSET)
         register_formatter("function", FORMATTER_FUNCTION)
         register_formatter("is", FORMATTER_IS)
+        register_formatter("array", FORMATTER_ARRAY)
+        register_formatter("dict", FORMATTER_DICT)
+        register_formatter("tuple", FORMATTER_TUPLE)
+        register_formatter("object", FORMATTER_OBJECT)
+        register_formatter("union", FORMATTER_UNION)
+        register_formatter("intersect", FORMATTER_INTERSECT)
+        register_formatter("transform", FORMATTER_TRANSFORM)
     }
+}
+
+pub fn schema_array(inner_src JsVal) Schema {
+    ensure_builtins_registered()
+    var inner_s = schema_from(inner_src)
+    var opts = JsVal.of_object()
+    opts.set_str("type", JsVal.of_str("array"))
+    opts.set_str("inner", inner_s.raw)
+    var s = Schema.from_options(opts)
+    var smeta = s.raw.get_str("meta")
+    smeta.set_str("default", JsVal.of_array())
+    return s
+}
+
+pub fn schema_dict_with_key(inner_src JsVal, skey_src JsVal) Schema {
+    ensure_builtins_registered()
+    var inner_s = schema_from(inner_src)
+    var s_key = schema_string()
+    if is_non_nullable(skey_src.share()) {
+        s_key = schema_from(skey_src)
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("type", JsVal.of_str("dict"))
+    opts.set_str("inner", inner_s.raw)
+    opts.set_str("sKey", s_key.raw)
+    var s = Schema.from_options(opts)
+    var smeta = s.raw.get_str("meta")
+    smeta.set_str("default", JsVal.of_object())
+    return s
+}
+
+pub fn schema_dict(inner_src JsVal) Schema {
+    return schema_dict_with_key(inner_src, JsVal.of_undefined())
+}
+
+pub fn schema_tuple(items List<JsVal>) Schema {
+    ensure_builtins_registered()
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < items.len() {
+        var cs = schema_from(items.get(i).share())
+        arr.arr_push(cs.raw)
+        i = i + 1
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("type", JsVal.of_str("tuple"))
+    opts.set_str("list", arr)
+    var s = Schema.from_options(opts)
+    var smeta = s.raw.get_str("meta")
+    smeta.set_str("default", JsVal.of_array())
+    return s
+}
+
+pub fn schema_object(dict_src JsVal) Schema {
+    ensure_builtins_registered()
+    var mapped = JsVal.of_object()
+    var ks = dict_src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        var cs = schema_from(dict_src.get_str(k))
+        mapped.set_str(k, cs.raw)
+        i = i + 1
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("type", JsVal.of_str("object"))
+    opts.set_str("dict", mapped)
+    var s = Schema.from_options(opts)
+    var smeta = s.raw.get_str("meta")
+    smeta.set_str("default", JsVal.of_object())
+    return s
+}
+
+pub fn schema_union(items List<JsVal>) Schema {
+    ensure_builtins_registered()
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < items.len() {
+        var cs = schema_from(items.get(i).share())
+        arr.arr_push(cs.raw)
+        i = i + 1
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("type", JsVal.of_str("union"))
+    opts.set_str("list", arr)
+    return Schema.from_options(opts)
+}
+
+pub fn schema_intersect(items List<JsVal>) Schema {
+    ensure_builtins_registered()
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < items.len() {
+        var cs = schema_from(items.get(i).share())
+        arr.arr_push(cs.raw)
+        i = i + 1
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("type", JsVal.of_str("intersect"))
+    opts.set_str("list", arr)
+    return Schema.from_options(opts)
+}
+
+fn schema_transform_internal(inner_src JsVal, cb_kind int, cb_name Str, cb_flag Str, preserve bool) Schema {
+    ensure_builtins_registered()
+    var inner_s = schema_from(inner_src)
+    var opts = JsVal.of_object()
+    opts.set_str("type", JsVal.of_str("transform"))
+    opts.set_str("inner", inner_s.raw)
+    opts.set_str("cb_kind", JsVal.of_int(cb_kind))
+    opts.set_str("cb_name", JsVal.of_str(cb_name))
+    opts.set_str("cb_flag", JsVal.of_str(cb_flag))
+    opts.set_str("callback", JsVal.of_func(300 + cb_kind, cb_name))
+    opts.set_str("preserve", JsVal.of_bool(preserve))
+    return Schema.from_options(opts)
+}
+
+pub fn schema_transform(inner_src JsVal, cb_name Str, preserve bool) Schema {
+    return schema_transform_internal(inner_src, TF_USER, cb_name, "", preserve)
+}
+
+pub fn schema_date() Schema {
+    var items = List<JsVal>.new()
+    items.push(schema_is(js_builtin_ctor("Date")).raw)
+    var str_dt = schema_string().role_only("datetime")
+    items.push(schema_transform_internal(str_dt.raw, TF_DATE, "date_parse", "", true).raw)
+    return schema_union(items)
+}
+
+pub fn schema_reg_exp(flag Str) Schema {
+    var items = List<JsVal>.new()
+    items.push(schema_is(js_builtin_ctor("RegExp")).raw)
+    var extra_obj = JsVal.of_object()
+    extra_obj.set_str("flag", JsVal.of_str(flag.clone()))
+    var str_re = schema_string().role("regexp", extra_obj)
+    items.push(schema_transform_internal(str_re.raw, TF_REGEXP, "regexp_compile", flag, true).raw)
+    return schema_union(items)
+}
+
+pub fn schema_array_buffer(encoding Str) Schema {
+    var items = List<JsVal>.new()
+    items.push(schema_is(js_builtin_ctor("ArrayBuffer")).raw)
+    items.push(schema_is(js_builtin_ctor("SharedArrayBuffer")).raw)
+    items.push(schema_transform_internal(schema_any().raw, TF_AB_SOURCE, "ab_from_source", "", true).raw)
+    if encoding == "base64" {
+        items.push(schema_transform_internal(schema_string().raw, TF_AB_BASE64, "ab_from_base64", "", true).raw)
+    } else if encoding != "" {
+        items.push(schema_transform_internal(schema_string().raw, TF_AB_HEX, "ab_from_hex", "", true).raw)
+    }
+    return schema_union(items)
 }
 
 pub fn schema_never() Schema {
@@ -2153,58 +2670,938 @@ pub fn schema_count() int {
     return _schemastery_index
 }
 
-fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOptions, strict bool, has_ignore bool, ignore_fn fn(JsVal, Schema) bool, has_custom_resolver bool, resolver_fn fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult) ResolveResult {
-    ensure_builtins_registered()
-    if !has_schema {
-        return ResolveResult.single(data)
+const FR_RESOLVE int = 1
+const FR_ARRAY int = 2
+const FR_DICT int = 3
+const FR_TUPLE int = 4
+const FR_OBJECT int = 5
+const FR_UNION int = 6
+const FR_INTERSECT int = 7
+const FR_TRANSFORM int = 8
+
+fn clone_schema_handle(s Schema) Schema {
+    return Schema {
+        raw: s.raw.share(),
+        uid_val: s.uid_val
     }
-    if has_ignore {
-        if ignore_fn(data.share(), schema) {
-            return ResolveResult.single(data)
+}
+
+type ResolveFrame {
+    pub kind int
+    pub phase int
+    pub data JsVal
+    pub has_schema bool
+    pub schema Schema
+    pub options SchemaOptions
+    pub strict bool
+    pub idx int
+    pub n int
+    pub str_keys List<Str>
+    pub result JsVal
+    pub inner_s Schema
+    pub s_key_s Schema
+    pub pending_key Str
+    pub pending_r_key Str
+    pub pending_child_s Schema
+    pub tf_v0 JsVal
+    pub tf_adap JsVal
+
+    static fn make_resolve(data JsVal, has_schema bool, schema Schema, options SchemaOptions, strict bool) ResolveFrame {
+        var r1 = schema.raw.share()
+        var r2 = schema.raw.share()
+        var r3 = schema.raw.share()
+        var r4 = schema.raw.share()
+        var suid = schema.uid_val
+        var s1 = Schema { raw: r1, uid_val: suid }
+        var s2 = Schema { raw: r2, uid_val: suid }
+        var s3 = Schema { raw: r3, uid_val: suid }
+        var s4 = Schema { raw: r4, uid_val: suid }
+        var lkeys = List<Str>.new()
+        var u1 = JsVal.of_undefined()
+        var u2 = JsVal.of_undefined()
+        var u3 = JsVal.of_undefined()
+        return ResolveFrame {
+            kind: FR_RESOLVE,
+            phase: 0,
+            data: data,
+            has_schema: has_schema,
+            schema: s1,
+            options: options,
+            strict: strict,
+            idx: 0,
+            n: 0,
+            str_keys: lkeys,
+            result: u1,
+            inner_s: s2,
+            s_key_s: s3,
+            pending_key: "",
+            pending_r_key: "",
+            pending_child_s: s4,
+            tf_v0: u2,
+            tf_adap: u3
         }
     }
-    var cur_data = data.share()
-    var s_type = schema.schema_type()
-    if is_nullable(cur_data) && s_type != "lazy" {
-        var m = schema.meta()
-        if m.required() {
-            throw_validation_error("missing required value", options)
+
+    static fn make_container(kind int, data JsVal, schema Schema, options SchemaOptions, strict bool) ResolveFrame {
+        var r1 = schema.raw.share()
+        var r2 = schema.raw.share()
+        var r3 = schema.raw.share()
+        var r4 = schema.raw.share()
+        var suid = schema.uid_val
+        var s1 = Schema { raw: r1, uid_val: suid }
+        var s2 = Schema { raw: r2, uid_val: suid }
+        var s3 = Schema { raw: r3, uid_val: suid }
+        var s4 = Schema { raw: r4, uid_val: suid }
+        var lkeys = List<Str>.new()
+        var u1 = JsVal.of_undefined()
+        var u2 = JsVal.of_undefined()
+        var u3 = JsVal.of_undefined()
+        return ResolveFrame {
+            kind: kind,
+            phase: 0,
+            data: data,
+            has_schema: true,
+            schema: s1,
+            options: options,
+            strict: strict,
+            idx: 0,
+            n: 0,
+            str_keys: lkeys,
+            result: u1,
+            inner_s: s2,
+            s_key_s: s3,
+            pending_key: "",
+            pending_r_key: "",
+            pending_child_s: s4,
+            tf_v0: u2,
+            tf_adap: u3
         }
-        var fallback = m.get_default()
-        if is_nullable(fallback) {
-            return ResolveResult.single(cur_data)
-        }
-        cur_data = clone(fallback)
     }
-    var rk = find_resolver_kind(s_type)
-    if rk == 0 {
-        throw_validation_error("unsupported type \"" + s_type + "\"", options)
+}
+
+fn check_array_setup(data JsVal, schema Schema, options SchemaOptions) JsVal {
+    if data.tag() != JsVal.of_array().tag() {
+        throw_validation_error("expected array but got " + js_val_to_error_str(data), options)
     }
-    var ok = true
-    var res = ResolveResult.single(cur_data)
-    var caught_msg = ""
+    var inner_s = schema_from_raw(schema.raw.get_str("inner"))
+    var skip_min = is_non_nullable(inner_s.meta().get_default())
+    var alen = data.arr_len()
+    check_within_range(JsVal.of_int(alen), schema.meta(), "array length", options, skip_min)
+    return JsVal.of_sparse_array(alen)
+}
+
+fn check_plain_object_or_throw(data JsVal, options SchemaOptions) void {
+    var is_po = is_plain_object(data)
+    var po_falsy = is_po.is_falsy()
+    if po_falsy {
+        throw_validation_error("expected object but got " + js_val_to_error_str(data), options)
+    }
+}
+
+fn check_array_or_throw(data JsVal, options SchemaOptions) void {
+    if data.tag() != JsVal.of_array().tag() {
+        throw_validation_error("expected array but got " + js_val_to_error_str(data), options)
+    }
+}
+
+fn build_missing_handler_error(kind_label Str, name Str, options SchemaOptions) JsVal {
+    var msg = ""
     try {
-        if rk == RESOLVER_CUSTOM {
-            if !has_custom_resolver {
-                throw_validation_error("missing runtime handler for custom type \"" + s_type + "\"", options)
-            }
-            res = resolver_fn(s_type, cur_data, schema, options, strict)
+        if kind_label == "custom" {
+            throw_validation_error("missing runtime handler for custom type \"" + name + "\"", options)
         } else {
-            res = run_builtin_resolver(rk, cur_data, schema, options, strict)
+            throw_validation_error("missing runtime handler for transform callback \"" + name + "\"", options)
         }
-    } catch msg {
-        ok = false
-        caught_msg = msg
+    } catch m {
+        msg = m
     }
-    if !ok {
-        var caught_err = take_thrown_error(caught_msg)
-        var is_loose = schema.meta().loose()
-        if !is_loose {
-            throw_js_error(caught_err)
+    return take_thrown_error(msg)
+}
+
+fn build_validation_error_val(message Str, options SchemaOptions) JsVal {
+    var msg = ""
+    try {
+        throw_validation_error(message, options)
+    } catch m {
+        msg = m
+    }
+    return take_thrown_error(msg)
+}
+
+fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOptions, strict bool, has_ignore bool, ignore_fn fn(JsVal, Schema) bool, has_custom_resolver bool, resolver_fn fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult, has_tf bool, tf_cb fn(Str, JsVal, SchemaOptions) JsVal) ResolveResult {
+    ensure_builtins_registered()
+    var frames = List<ResolveFrame>.new()
+    frames.push(ResolveFrame.make_resolve(data, has_schema, schema, options, strict))
+
+    var has_ret = false
+    var ret_ok = true
+    var ret_res = ResolveResult.single(JsVal.of_undefined())
+    var ret_ignore = false
+    var ret_cb_val = JsVal.of_undefined()
+    var ret_err = JsVal.of_undefined()
+
+    while frames.len() > 0 {
+        var top = frames.len() - 1
+        var fr = frames.remove(top)
+
+        if fr.kind == FR_RESOLVE {
+            if fr.phase == 0 {
+                if !fr.has_schema {
+                    has_ret = true
+                    ret_ok = true
+                    ret_res = ResolveResult.single(fr.data.share())
+                    continue
+                }
+                if has_ignore {
+                    var ig_schema = clone_schema_handle(fr.schema)
+                    var ig_data = fr.data.share()
+                    fr.phase = 1
+                    frames.push(fr.move)
+                    var ig_ok = true
+                    var ig_v = false
+                    var ig_msg = ""
+                    try {
+                        ig_v = ignore_fn(ig_data, ig_schema)
+                    } catch m {
+                        ig_ok = false
+                        ig_msg = m
+                    }
+                    has_ret = true
+                    if ig_ok {
+                        ret_ok = true
+                        ret_ignore = ig_v
+                    } else {
+                        ret_ok = false
+                        ret_err = take_thrown_error(ig_msg)
+                    }
+                    continue
+                }
+                fr.phase = 2
+            }
+
+            if fr.phase == 1 {
+                has_ret = false
+                if !ret_ok {
+                    has_ret = true
+                    continue
+                }
+                if ret_ignore {
+                    has_ret = true
+                    ret_ok = true
+                    ret_res = ResolveResult.single(fr.data.share())
+                    continue
+                }
+                fr.phase = 2
+            }
+
+            if fr.phase == 2 {
+                var cur_data = fr.data.share()
+                var s_type = fr.schema.schema_type()
+                if is_nullable(cur_data) && s_type != "lazy" {
+                    var m = fr.schema.meta()
+                    if m.required() {
+                        has_ret = true
+                        ret_ok = false
+                        ret_err = build_validation_error_val("missing required value", fr.options)
+                        continue
+                    }
+                    var cur_s = clone_schema_handle(fr.schema)
+                    var fallback = m.get_default()
+                    while cur_s.schema_type() == "intersect" && is_nullable(fallback.share()) {
+                        var lst = cur_s.raw.get_str("list")
+                        if lst.tag() != JsVal.of_array().tag() || lst.arr_len() == 0 {
+                            break
+                        }
+                        var first_raw = lst.arr_get(0)
+                        if is_nullable(first_raw.share()) {
+                            break
+                        }
+                        cur_s = schema_from_raw(first_raw)
+                        fallback = cur_s.meta().get_default()
+                    }
+                    if is_nullable(fallback) {
+                        has_ret = true
+                        ret_ok = true
+                        ret_res = ResolveResult.single(cur_data)
+                        continue
+                    }
+                    cur_data = clone(fallback)
+                }
+                var rk = find_resolver_kind(s_type)
+                if rk == 0 {
+                    has_ret = true
+                    ret_ok = false
+                    ret_err = build_validation_error_val("unsupported type \"" + s_type + "\"", fr.options)
+                    continue
+                }
+                if rk == RESOLVER_CUSTOM {
+                    if !has_custom_resolver {
+                        var cerr = build_missing_handler_error("custom", s_type, fr.options)
+                        if fr.schema.meta().loose() {
+                            has_ret = true
+                            ret_ok = true
+                            ret_res = ResolveResult.single(fr.schema.meta().get_default())
+                            continue
+                        }
+                        has_ret = true
+                        ret_ok = false
+                        ret_err = cerr
+                        continue
+                    }
+                    var c_schema = clone_schema_handle(fr.schema)
+                    var c_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                    var c_strict = fr.strict
+                    fr.phase = 3
+                    frames.push(fr.move)
+                    var c_ok = true
+                    var c_res = ResolveResult.single(cur_data)
+                    var c_msg = ""
+                    try {
+                        c_res = resolver_fn(s_type, cur_data, c_schema, c_opts, c_strict)
+                    } catch msg {
+                        c_ok = false
+                        c_msg = msg
+                    }
+                    has_ret = true
+                    if c_ok {
+                        ret_ok = true
+                        ret_res = c_res
+                    } else {
+                        ret_ok = false
+                        ret_err = take_thrown_error(c_msg)
+                    }
+                    continue
+                }
+                if rk < RESOLVER_ARRAY {
+                    var l_ok = true
+                    var l_res = ResolveResult.single(cur_data)
+                    var l_msg = ""
+                    try {
+                        l_res = run_leaf_resolver(rk, cur_data, fr.schema, fr.options)
+                    } catch msg {
+                        l_ok = false
+                        l_msg = msg
+                    }
+                    has_ret = true
+                    if l_ok {
+                        ret_ok = true
+                        ret_res = l_res
+                        continue
+                    }
+                    var l_err = take_thrown_error(l_msg)
+                    if fr.schema.meta().loose() {
+                        ret_ok = true
+                        ret_res = ResolveResult.single(fr.schema.meta().get_default())
+                    } else {
+                        ret_ok = false
+                        ret_err = l_err
+                    }
+                    continue
+                }
+                var ct_schema = clone_schema_handle(fr.schema)
+                var ct_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                var ct_strict = fr.strict
+                fr.phase = 3
+                frames.push(fr.move)
+                var ckind = FR_ARRAY
+                if rk == RESOLVER_DICT { ckind = FR_DICT }
+                else if rk == RESOLVER_TUPLE { ckind = FR_TUPLE }
+                else if rk == RESOLVER_OBJECT { ckind = FR_OBJECT }
+                else if rk == RESOLVER_UNION { ckind = FR_UNION }
+                else if rk == RESOLVER_INTERSECT { ckind = FR_INTERSECT }
+                else if rk == RESOLVER_TRANSFORM { ckind = FR_TRANSFORM }
+                frames.push(ResolveFrame.make_container(ckind, cur_data, ct_schema, ct_opts, ct_strict))
+                continue
+            }
+
+            if fr.phase == 3 {
+                has_ret = false
+                has_ret = true
+                if !ret_ok {
+                    if fr.schema.meta().loose() {
+                        ret_ok = true
+                        ret_res = ResolveResult.single(fr.schema.meta().get_default())
+                    }
+                }
+                continue
+            }
         }
-        return ResolveResult.single(schema.meta().get_default())
+
+        if fr.kind == FR_ARRAY {
+            if fr.phase == 0 {
+                var a_ok = true
+                var a_out = JsVal.of_undefined()
+                var a_msg = ""
+                try {
+                    a_out = check_array_setup(fr.data.share(), fr.schema, fr.options)
+                } catch m {
+                    a_ok = false
+                    a_msg = m
+                }
+                if !a_ok {
+                    has_ret = true
+                    ret_ok = false
+                    ret_err = take_thrown_error(a_msg)
+                    continue
+                }
+                fr.inner_s = schema_from_raw(fr.schema.raw.get_str("inner"))
+                fr.n = fr.data.arr_len()
+                fr.result = a_out
+                fr.idx = 0
+                fr.phase = 1
+            }
+
+            if fr.phase == 2 {
+                has_ret = false
+                if !ret_ok {
+                    if !fr.options.autofix {
+                        has_ret = true
+                        continue
+                    }
+                    var _del = fr.data.arr_delete_slot(fr.idx)
+                    fr.result.arr_set(fr.idx, fr.inner_s.meta().get_default())
+                } else {
+                    if ret_res.adapted_is_defined() {
+                        fr.data.arr_set(fr.idx, ret_res.adapted.share())
+                    }
+                    fr.result.arr_set(fr.idx, ret_res.value.share())
+                }
+                fr.idx = fr.idx + 1
+                fr.phase = 1
+            }
+
+            if fr.phase == 1 {
+                while fr.idx < fr.n && !fr.data.arr_has_slot(fr.idx) {
+                    fr.idx = fr.idx + 1
+                }
+                if fr.idx >= fr.n {
+                    has_ret = true
+                    ret_ok = true
+                    ret_res = ResolveResult.single(fr.result.share())
+                    continue
+                }
+                var child_opts = fr.options.with_pushed_seg(JsVal.of_int(fr.idx))
+                var el_val = fr.data.arr_get(fr.idx)
+                var child_s = clone_schema_handle(fr.inner_s)
+                fr.phase = 2
+                frames.push(fr.move)
+                frames.push(ResolveFrame.make_resolve(el_val, true, child_s, child_opts, false))
+                continue
+            }
+        }
+
+        if fr.kind == FR_DICT {
+            if fr.phase == 0 {
+                var d_ok = true
+                var d_msg = ""
+                try {
+                    check_plain_object_or_throw(fr.data.share(), fr.options)
+                } catch m {
+                    d_ok = false
+                    d_msg = m
+                }
+                if !d_ok {
+                    has_ret = true
+                    ret_ok = false
+                    ret_err = take_thrown_error(d_msg)
+                    continue
+                }
+                fr.inner_s = schema_from_raw(fr.schema.raw.get_str("inner"))
+                fr.s_key_s = schema_from_raw(fr.schema.raw.get_str("sKey"))
+                fr.str_keys = fr.data.own_enumerable_string_keys()
+                fr.n = fr.str_keys.len()
+                fr.result = JsVal.of_object()
+                fr.idx = 0
+                fr.phase = 1
+            }
+
+            if fr.phase == 2 {
+                has_ret = false
+                if !ret_ok {
+                    if fr.strict {
+                        fr.idx = fr.idx + 1
+                        fr.phase = 1
+                    } else {
+                        has_ret = true
+                        continue
+                    }
+                } else {
+                    fr.pending_r_key = js_val_to_error_str(ret_res.value.share())
+                    var child_opts = fr.options.with_pushed_seg(JsVal.of_str(fr.pending_key.clone()))
+                    var cur_val = fr.data.get_str(fr.pending_key.clone())
+                    var child_s = clone_schema_handle(fr.inner_s)
+                    fr.phase = 3
+                    frames.push(fr.move)
+                    frames.push(ResolveFrame.make_resolve(cur_val, true, child_s, child_opts, false))
+                    continue
+                }
+            }
+
+            if fr.phase == 3 {
+                has_ret = false
+                var pv = JsVal.of_undefined()
+                if !ret_ok {
+                    if !fr.options.autofix {
+                        has_ret = true
+                        continue
+                    }
+                    fr.data.delete_own(JsKey.str(fr.pending_key.clone()))
+                    pv = fr.inner_s.meta().get_default()
+                } else {
+                    if ret_res.adapted_is_defined() {
+                        fr.data.set_str(fr.pending_key.clone(), ret_res.adapted.share())
+                    }
+                    pv = ret_res.value.share()
+                }
+                fr.result.set_str(fr.pending_r_key.clone(), pv)
+                var has_at_old = fr.data.has_own(JsKey.str(fr.pending_key.clone()))
+                if has_at_old {
+                    fr.data.set_str(fr.pending_r_key.clone(), fr.data.get_str(fr.pending_key.clone()))
+                } else {
+                    fr.data.set_str(fr.pending_r_key.clone(), JsVal.of_undefined())
+                }
+                if fr.pending_key != fr.pending_r_key {
+                    fr.data.delete_own(JsKey.str(fr.pending_key.clone()))
+                }
+                fr.idx = fr.idx + 1
+                fr.phase = 1
+            }
+
+            if fr.phase == 1 {
+                if fr.idx >= fr.n {
+                    has_ret = true
+                    ret_ok = true
+                    ret_res = ResolveResult.single(fr.result.share())
+                    continue
+                }
+                fr.pending_key = fr.str_keys.get(fr.idx).clone()
+                var pk = fr.pending_key.clone()
+                var sk = clone_schema_handle(fr.s_key_s)
+                var kopts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                fr.phase = 2
+                frames.push(fr.move)
+                frames.push(ResolveFrame.make_resolve(JsVal.of_str(pk), true, sk, kopts, false))
+                continue
+            }
+        }
+
+        if fr.kind == FR_TUPLE {
+            if fr.phase == 0 {
+                var t_ok = true
+                var t_msg = ""
+                try {
+                    check_array_or_throw(fr.data.share(), fr.options)
+                } catch m {
+                    t_ok = false
+                    t_msg = m
+                }
+                if !t_ok {
+                    has_ret = true
+                    ret_ok = false
+                    ret_err = take_thrown_error(t_msg)
+                    continue
+                }
+                var lst = fr.schema.raw.get_str("list")
+                fr.n = lst.arr_len()
+                fr.result = JsVal.of_array()
+                fr.idx = 0
+                fr.phase = 1
+            }
+
+            if fr.phase == 2 {
+                has_ret = false
+                if !ret_ok {
+                    if !fr.options.autofix {
+                        has_ret = true
+                        continue
+                    }
+                    var _del = fr.data.arr_delete_slot(fr.idx)
+                    fr.result.arr_push(fr.pending_child_s.meta().get_default())
+                } else {
+                    if ret_res.adapted_is_defined() {
+                        fr.data.arr_set(fr.idx, ret_res.adapted.share())
+                    }
+                    fr.result.arr_push(ret_res.value.share())
+                }
+                fr.idx = fr.idx + 1
+                fr.phase = 1
+            }
+
+            if fr.phase == 1 {
+                if fr.idx >= fr.n {
+                    if !fr.strict {
+                        var dlen = fr.data.arr_len()
+                        var ti = fr.n
+                        while ti < dlen {
+                            if fr.data.arr_has_slot(ti) {
+                                fr.result.arr_push(fr.data.arr_get(ti))
+                            } else {
+                                fr.result.arr_push_hole()
+                            }
+                            ti = ti + 1
+                        }
+                    }
+                    has_ret = true
+                    ret_ok = true
+                    ret_res = ResolveResult.single(fr.result.share())
+                    continue
+                }
+                var lst = fr.schema.raw.get_str("list")
+                fr.pending_child_s = schema_from_raw(lst.arr_get(fr.idx))
+                var child_s = clone_schema_handle(fr.pending_child_s)
+                var child_opts = fr.options.with_pushed_seg(JsVal.of_int(fr.idx))
+                var cur_val = fr.data.arr_get(fr.idx)
+                fr.phase = 2
+                frames.push(fr.move)
+                frames.push(ResolveFrame.make_resolve(cur_val, true, child_s, child_opts, false))
+                continue
+            }
+        }
+
+        if fr.kind == FR_OBJECT {
+            if fr.phase == 0 {
+                var o_ok = true
+                var o_msg = ""
+                try {
+                    check_plain_object_or_throw(fr.data.share(), fr.options)
+                } catch m {
+                    o_ok = false
+                    o_msg = m
+                }
+                if !o_ok {
+                    has_ret = true
+                    ret_ok = false
+                    ret_err = take_thrown_error(o_msg)
+                    continue
+                }
+                var dict_obj = fr.schema.raw.get_str("dict")
+                fr.str_keys = dict_obj.own_enumerable_string_keys()
+                fr.n = fr.str_keys.len()
+                fr.result = JsVal.of_object()
+                fr.idx = 0
+                fr.phase = 1
+            }
+
+            if fr.phase == 2 {
+                has_ret = false
+                var val = JsVal.of_undefined()
+                if !ret_ok {
+                    if !fr.options.autofix {
+                        has_ret = true
+                        continue
+                    }
+                    fr.data.delete_own(JsKey.str(fr.pending_key.clone()))
+                    val = fr.pending_child_s.meta().get_default()
+                } else {
+                    if ret_res.adapted_is_defined() {
+                        fr.data.set_str(fr.pending_key.clone(), ret_res.adapted.share())
+                    }
+                    val = ret_res.value.share()
+                }
+                var in_data = fr.data.has_prop(JsKey.str(fr.pending_key.clone()))
+                if is_non_nullable(val.share()) || in_data {
+                    fr.result.set_str(fr.pending_key.clone(), val)
+                }
+                fr.idx = fr.idx + 1
+                fr.phase = 1
+            }
+
+            if fr.phase == 1 {
+                if fr.idx >= fr.n {
+                    if !fr.strict {
+                        merge_objects(fr.result.share(), fr.data.share())
+                    }
+                    has_ret = true
+                    ret_ok = true
+                    ret_res = ResolveResult.single(fr.result.share())
+                    continue
+                }
+                fr.pending_key = fr.str_keys.get(fr.idx).clone()
+                var dict_obj = fr.schema.raw.get_str("dict")
+                fr.pending_child_s = schema_from_raw(dict_obj.get_str(fr.pending_key.clone()))
+                var child_s = clone_schema_handle(fr.pending_child_s)
+                var child_opts = fr.options.with_pushed_seg(JsVal.of_str(fr.pending_key.clone()))
+                var cur_val = fr.data.get_str(fr.pending_key.clone())
+                fr.phase = 2
+                frames.push(fr.move)
+                frames.push(ResolveFrame.make_resolve(cur_val, true, child_s, child_opts, false))
+                continue
+            }
+        }
+
+        if fr.kind == FR_UNION {
+            if fr.phase == 0 {
+                var lst = fr.schema.raw.get_str("list")
+                fr.n = lst.arr_len()
+                fr.idx = 0
+                fr.phase = 1
+            }
+
+            if fr.phase == 2 {
+                has_ret = false
+                if ret_ok {
+                    has_ret = true
+                    ret_ok = true
+                    continue
+                }
+                fr.idx = fr.idx + 1
+                fr.phase = 1
+            }
+
+            if fr.phase == 1 {
+                if fr.idx >= fr.n {
+                    var self_s = clone_schema_handle(fr.schema)
+                    var u_err = build_validation_error_val("expected " + self_s.to_string(false) + " but got " + js_json_stringify(fr.data.share()), fr.options)
+                    has_ret = true
+                    ret_ok = false
+                    ret_err = u_err
+                    continue
+                }
+                var lst = fr.schema.raw.get_str("list")
+                var child_s = schema_from_raw(lst.arr_get(fr.idx))
+                var u_data = fr.data.share()
+                var u_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                var u_strict = fr.strict
+                fr.phase = 2
+                frames.push(fr.move)
+                frames.push(ResolveFrame.make_resolve(u_data, true, child_s, u_opts, u_strict))
+                continue
+            }
+        }
+
+        if fr.kind == FR_INTERSECT {
+            if fr.phase == 0 {
+                var lst = fr.schema.raw.get_str("list")
+                fr.n = lst.arr_len()
+                if fr.n == 0 {
+                    has_ret = true
+                    ret_ok = true
+                    ret_res = ResolveResult.single(fr.data.share())
+                    continue
+                }
+                fr.result = JsVal.of_undefined()
+                fr.idx = 0
+                fr.phase = 1
+            }
+
+            if fr.phase == 2 {
+                has_ret = false
+                if !ret_ok {
+                    has_ret = true
+                    continue
+                }
+                var iv = ret_res.value.share()
+                if is_non_nullable(iv.share()) {
+                    if is_nullable(fr.result.share()) {
+                        fr.result = iv.share()
+                    } else {
+                        var rt = js_typeof_str(fr.result.share())
+                        var vt = js_typeof_str(iv.share())
+                        if rt != vt {
+                            var self_s = clone_schema_handle(fr.schema)
+                            var ierr = build_validation_error_val("expected " + self_s.to_string(false) + " but got " + js_json_stringify(fr.data.share()), fr.options)
+                            has_ret = true
+                            ret_ok = false
+                            ret_err = ierr
+                            continue
+                        } else if vt == "object" {
+                            merge_objects(fr.result.share(), iv.share())
+                        } else {
+                            var eq_ok = js_val_strict_eq(fr.result.share(), iv.share())
+                            if !eq_ok {
+                                var self_s = clone_schema_handle(fr.schema)
+                                var ierr2 = build_validation_error_val("expected " + self_s.to_string(false) + " but got " + js_json_stringify(fr.data.share()), fr.options)
+                                has_ret = true
+                                ret_ok = false
+                                ret_err = ierr2
+                                continue
+                            }
+                        }
+                    }
+                }
+                fr.idx = fr.idx + 1
+                fr.phase = 1
+            }
+
+            if fr.phase == 1 {
+                if fr.idx >= fr.n {
+                    var is_po = is_plain_object(fr.data.share())
+                    var po_falsy = is_po.is_falsy()
+                    if !fr.strict && !po_falsy {
+                        merge_objects(fr.result.share(), fr.data.share())
+                    }
+                    has_ret = true
+                    ret_ok = true
+                    ret_res = ResolveResult.single(fr.result.share())
+                    continue
+                }
+                var lst = fr.schema.raw.get_str("list")
+                var child_s = schema_from_raw(lst.arr_get(fr.idx))
+                var i_data = fr.data.share()
+                var i_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                fr.phase = 2
+                frames.push(fr.move)
+                frames.push(ResolveFrame.make_resolve(i_data, true, child_s, i_opts, true))
+                continue
+            }
+        }
+
+        if fr.kind == FR_TRANSFORM {
+            if fr.phase == 0 {
+                fr.inner_s = schema_from_raw(fr.schema.raw.get_str("inner"))
+                var tf_in_s = clone_schema_handle(fr.inner_s)
+                var tf_in_d = fr.data.share()
+                var tf_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                fr.phase = 1
+                frames.push(fr.move)
+                frames.push(ResolveFrame.make_resolve(tf_in_d, true, tf_in_s, tf_opts, true))
+                continue
+            }
+
+            if fr.phase == 1 {
+                has_ret = false
+                if !ret_ok {
+                    has_ret = true
+                    continue
+                }
+                var res_val = ret_res.value.share()
+                fr.tf_adap = fr.data.share()
+                if ret_res.adapted_is_defined() {
+                    fr.tf_adap = ret_res.adapted.share()
+                }
+                var ck = fr.schema.raw.get_str("cb_kind").as_int()
+                var pres_v = fr.schema.raw.get_str("preserve")
+                var pres_falsy = pres_v.is_falsy()
+                var preserve = !pres_falsy
+                if ck != TF_USER {
+                    var b0_ok = true
+                    var b0_v = JsVal.of_undefined()
+                    var b0_msg = ""
+                    try {
+                        b0_v = eval_builtin_transform_cb(fr.schema, res_val, fr.options)
+                    } catch m {
+                        b0_ok = false
+                        b0_msg = m
+                    }
+                    if !b0_ok {
+                        has_ret = true
+                        ret_ok = false
+                        ret_err = take_thrown_error(b0_msg)
+                        continue
+                    }
+                    if preserve {
+                        has_ret = true
+                        ret_ok = true
+                        ret_res = ResolveResult.single(b0_v)
+                        continue
+                    }
+                    var b1_ok = true
+                    var b1_v = JsVal.of_undefined()
+                    var b1_msg = ""
+                    try {
+                        b1_v = eval_builtin_transform_cb(fr.schema, fr.tf_adap.share(), fr.options)
+                    } catch m {
+                        b1_ok = false
+                        b1_msg = m
+                    }
+                    has_ret = true
+                    if !b1_ok {
+                        ret_ok = false
+                        ret_err = take_thrown_error(b1_msg)
+                    } else {
+                        ret_ok = true
+                        ret_res = ResolveResult.pair(b0_v, b1_v)
+                    }
+                    continue
+                }
+                var cb_name = fr.schema.raw.get_str("cb_name").as_str()
+                if !has_tf {
+                    has_ret = true
+                    ret_ok = false
+                    ret_err = build_missing_handler_error("transform", cb_name, fr.options)
+                    continue
+                }
+                var t0_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                fr.phase = 2
+                frames.push(fr.move)
+                var t0_ok = true
+                var t0_v = JsVal.of_undefined()
+                var t0_msg = ""
+                try {
+                    t0_v = tf_cb(cb_name, res_val, t0_opts)
+                } catch m {
+                    t0_ok = false
+                    t0_msg = m
+                }
+                has_ret = true
+                if t0_ok {
+                    ret_ok = true
+                    ret_cb_val = t0_v
+                } else {
+                    ret_ok = false
+                    ret_err = take_thrown_error(t0_msg)
+                }
+                continue
+            }
+
+            if fr.phase == 2 {
+                has_ret = false
+                if !ret_ok {
+                    has_ret = true
+                    continue
+                }
+                fr.tf_v0 = ret_cb_val.share()
+                var pres_v = fr.schema.raw.get_str("preserve")
+                var pres_falsy = pres_v.is_falsy()
+                var preserve = !pres_falsy
+                if preserve {
+                    has_ret = true
+                    ret_ok = true
+                    ret_res = ResolveResult.single(fr.tf_v0.share())
+                    continue
+                }
+                var cb_name = fr.schema.raw.get_str("cb_name").as_str()
+                var t1_arg = fr.tf_adap.share()
+                var t1_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                fr.phase = 3
+                frames.push(fr.move)
+                var t1_ok = true
+                var t1_v = JsVal.of_undefined()
+                var t1_msg = ""
+                try {
+                    t1_v = tf_cb(cb_name, t1_arg, t1_opts)
+                } catch m {
+                    t1_ok = false
+                    t1_msg = m
+                }
+                has_ret = true
+                if t1_ok {
+                    ret_ok = true
+                    ret_cb_val = t1_v
+                } else {
+                    ret_ok = false
+                    ret_err = take_thrown_error(t1_msg)
+                }
+                continue
+            }
+
+            if fr.phase == 3 {
+                has_ret = false
+                has_ret = true
+                if !ret_ok {
+                    continue
+                }
+                ret_ok = true
+                ret_res = ResolveResult.pair(fr.tf_v0.share(), ret_cb_val.share())
+                continue
+            }
+        }
     }
-    return res
+
+    if !ret_ok {
+        throw_js_error(ret_err)
+    }
+    return ret_res
 }
 
 fn standard_validate_core(item JsVal, schema Schema, has_custom_resolver bool, resolver_fn fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult) StandardResult {
@@ -2212,7 +3609,7 @@ fn standard_validate_core(item JsVal, schema Schema, has_custom_resolver bool, r
     var out = ResolveResult.single(item)
     var caught_msg = ""
     try {
-        out = resolve_impl(item, true, schema, SchemaOptions.empty(), false, false, (d JsVal, sc Schema) => false, has_custom_resolver, resolver_fn)
+        out = resolve_impl(item, true, schema, SchemaOptions.empty(), false, false, (d JsVal, sc Schema) => false, has_custom_resolver, resolver_fn, false, (cb Str, a JsVal, o SchemaOptions) => a)
     } catch msg {
         ok = false
         caught_msg = msg
@@ -2236,17 +3633,25 @@ fn standard_validate_core(item JsVal, schema Schema, has_custom_resolver bool, r
 }
 
 pub fn schema_resolve(data JsVal, schema Schema, options SchemaOptions) ResolveResult {
-    return resolve_impl(data, true, schema, options, false, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d))
+    return resolve_impl(data, true, schema, options, false, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), false, (cb Str, a JsVal, o SchemaOptions) => a)
 }
 
 pub fn schema_resolve_opt(has_schema bool, schema Schema, data JsVal, options SchemaOptions, strict bool) ResolveResult {
-    return resolve_impl(data, has_schema, schema, options, strict, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d))
+    return resolve_impl(data, has_schema, schema, options, strict, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), false, (cb Str, a JsVal, o SchemaOptions) => a)
 }
 
 pub fn schema_resolve_with_ignore(data JsVal, schema Schema, options SchemaOptions, ignore_fn fn(JsVal, Schema) bool) ResolveResult {
-    return resolve_impl(data, true, schema, options, false, true, ignore_fn, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d))
+    return resolve_impl(data, true, schema, options, false, true, ignore_fn, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), false, (cb Str, a JsVal, o SchemaOptions) => a)
 }
 
 pub fn schema_resolve_with_custom(data JsVal, schema Schema, options SchemaOptions, strict bool, resolver_fn fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult) ResolveResult {
-    return resolve_impl(data, true, schema, options, strict, false, (d JsVal, sc Schema) => false, true, resolver_fn)
+    return resolve_impl(data, true, schema, options, strict, false, (d JsVal, sc Schema) => false, true, resolver_fn, false, (cb Str, a JsVal, o SchemaOptions) => a)
+}
+
+pub fn schema_resolve_with_transform(data JsVal, schema Schema, options SchemaOptions, strict bool, tf_cb fn(Str, JsVal, SchemaOptions) JsVal) ResolveResult {
+    return resolve_impl(data, true, schema, options, strict, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), true, tf_cb)
+}
+
+pub fn schema_call_with_transform(schema Schema, data JsVal, options SchemaOptions, tf_cb fn(Str, JsVal, SchemaOptions) JsVal) JsVal {
+    return resolve_impl(data, true, schema, options, false, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d), true, tf_cb).value
 }

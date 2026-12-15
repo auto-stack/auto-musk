@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-020
-status: drafting
+status: executing
 feature_name: 容器、组合、写回与类型转换
 author: [Codex]
 created_at: 2026-12-14
-updated_at: 2026-12-14
+updated_at: 2026-12-15
 plan_revision: 1
-current_step: 0
+current_step: 5
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -88,17 +88,18 @@ python -B -m unittest -v tests/test_dsh_020_schema_compose.py
 
 工作树 `D:/autostack/.wt/musk-020/auto-musk`，分支 `plan-020-dev`。Flash 指 DeepSeek Flash。按任务号登记，交接须附冻结输入、预期输出和允许改动的文件。未定型分支返回 T-01。
 
-- [ ] T-01 核心负责人，前置 PLAN-019 已复审并落地。冻结元组表示、回调副作用、strict 传递和回写时点。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 Flash，前置 T-01。仅改测试和探针，编写表驱动容器样例及记录原件、结果和调用序列的探针，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。实现 property、merge、组合求值与转换工厂，接入日期、正则和 Binary。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
-- [ ] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按定型的 property 接口补 tuple 尾部和空容器分支，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
-- [ ] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
+- [x] T-01 核心负责人，前置 PLAN-019 已复审并落地。冻结元组表示、回调副作用、strict 传递和回写时点。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 Flash，前置 T-01。仅改测试和探针，编写表驱动容器样例及记录原件、结果和调用序列的探针，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。实现 property、merge、组合求值与转换工厂，接入日期、正则和 Binary。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
+- [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按定型的 property 接口补 tuple 尾部和空容器分支，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
+- [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
 - [ ] T-06 独立复审，前置 T-05。使用有状态闭包和冲突键独立复验，核查自适应写回和错误顺序。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
 - [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-020 r1，outcome: pass，next: 确认 019 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
+- 2026-12-15，stage: work (T-01..T-05)，`plan-020-dev`：完成 `cosmokit.index`（`JsVal.of_date_ms64`/`date_ms64`/`parse_iso_date` + `clone`/`deepEqual` 64 位时间戳保留）与纯 Auto `schemastery`（`ResolveFrame` 栈式求值器解决 `impl FnMut` 跨递归容器/循环所有权转移、`array`/`dict`/`tuple`/`object`/`union`/`intersect`/`transform`/`date`/`regExp`/`arrayBuffer`/`set`/`push`/`property`/`merge_objects`），通过 `check-source 020`（14 符号）、`compare 020`（4 cases / 14 traces、`type_probe=0`、`engine=="a2r"`、`legacy_dispatches==0`）、`test_dsh_020_schema_compose.py`（4/4 OK，含 TS 3 反例、Auto 跨包正反例与 4 项 V-04 变异负控）与 V-05 全量回归，准备进入 T-06 独立复审。
 
 ## 10. 待澄清事项
 

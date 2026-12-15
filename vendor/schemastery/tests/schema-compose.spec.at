@@ -1,0 +1,690 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_builtin_ctor
+use cosmokit.index.js_instanceof
+use cosmokit.index.str_to_utf16
+use schemastery.index.ResolveResult
+use schemastery.index.Schema
+use schemastery.index.SchemaOptions
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_any
+use schemastery.index.schema_array
+use schemastery.index.schema_array_buffer
+use schemastery.index.schema_bitset
+use schemastery.index.schema_boolean
+use schemastery.index.schema_call_with_transform
+use schemastery.index.schema_const
+use schemastery.index.schema_date
+use schemastery.index.schema_dict
+use schemastery.index.schema_dict_with_key
+use schemastery.index.schema_intersect
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_reg_exp
+use schemastery.index.schema_resolve
+use schemastery.index.schema_resolve_opt
+use schemastery.index.schema_resolve_with_transform
+use schemastery.index.schema_string
+use schemastery.index.schema_transform
+use schemastery.index.schema_tuple
+use schemastery.index.schema_union
+use schemastery.index.take_thrown_error
+use schemastery.index.validation_error_is
+
+var _calls1 int = 0
+var _seen1 List<int> = List<int>.new()
+var _calls2 int = 0
+var _bit_seen List<Str> = List<Str>.new()
+var _branch_observed List<int> = List<int>.new()
+
+fn tf_dispatch(cb Str, v JsVal, o SchemaOptions) JsVal {
+    if cb == "upperKey" {
+        return JsVal.of_str(v.as_str().to_upper())
+    }
+    if cb == "tf1" {
+        _calls1 = _calls1 + 1
+        _seen1.push(v.as_int())
+        return JsVal.of_int(v.as_int() + _calls1)
+    }
+    if cb == "tf2" {
+        _calls2 = _calls2 + 1
+        return JsVal.of_int(v.as_int() + _calls2)
+    }
+    if cb == "tfZero" {
+        return JsVal.of_int(0)
+    }
+    if cb == "tfUndef" {
+        return JsVal.of_undefined()
+    }
+    if cb == "tfBitSame" {
+        _bit_seen.push(js_json_stringify(v.share()))
+        return v
+    }
+    if cb == "tfPlus10" {
+        return JsVal.of_int(v.as_int() + 10)
+    }
+    if cb == "tfObserveBranch" {
+        _branch_observed.push(v.as_int())
+        return v
+    }
+    if cb == "tfConst1" {
+        return JsVal.of_int(1)
+    }
+    if cb == "tfConstX" {
+        return JsVal.of_str("x")
+    }
+    return v
+}
+
+fn bstr(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn hex_d(v int) Str {
+    if v == 0 { return "0" }
+    if v == 1 { return "1" }
+    if v == 2 { return "2" }
+    if v == 3 { return "3" }
+    if v == 4 { return "4" }
+    if v == 5 { return "5" }
+    if v == 6 { return "6" }
+    if v == 7 { return "7" }
+    if v == 8 { return "8" }
+    if v == 9 { return "9" }
+    if v == 10 { return "a" }
+    if v == 11 { return "b" }
+    if v == 12 { return "c" }
+    if v == 13 { return "d" }
+    if v == 14 { return "e" }
+    return "f"
+}
+
+fn jstr(s Str) Str {
+    var out = "\""
+    var units = str_to_utf16(s)
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        if u == 34 {
+            out = out + "\\\""
+        } else if u == 92 {
+            out = out + "\\\\"
+        } else if u == 8 {
+            out = out + "\\b"
+        } else if u == 12 {
+            out = out + "\\f"
+        } else if u == 10 {
+            out = out + "\\n"
+        } else if u == 13 {
+            out = out + "\\r"
+        } else if u == 9 {
+            out = out + "\\t"
+        } else if u < 32 {
+            out = out + "\\u00" + hex_d((u / 16) % 16) + hex_d(u % 16)
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn jstr_list(items List<Str>) Str {
+    var out = "["
+    var i = 0
+    while i < items.len() {
+        if i > 0 { out = out + "," }
+        out = out + jstr(items.get(i).clone())
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn jint_list(items List<int>) Str {
+    var out = "["
+    var i = 0
+    while i < items.len() {
+        if i > 0 { out = out + "," }
+        out = out + items.get(i).to(Str)
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn jopt_str(has_v bool, s Str) Str {
+    if !has_v { return "null" }
+    return jstr(s)
+}
+
+fn trace_raw(case_name Str, step int, op Str, fields Str) void {
+    print("TRACE|{\"case\":" + jstr(case_name) + ",\"step\":" + step.to(Str) + ",\"op\":" + jstr(op) + "," + fields + "}")
+}
+
+fn case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+type CapturedCall {
+    pub ok bool
+    pub value JsVal
+    pub has_msg bool
+    pub message Str
+    pub is_ve bool
+}
+
+fn run_call_tf(s Schema, data JsVal, opts SchemaOptions) CapturedCall {
+    var ok = true
+    var val = JsVal.of_undefined()
+    var cmsg = ""
+    try {
+        val = schema_call_with_transform(s, data, opts, (cb Str, a JsVal, o SchemaOptions) => tf_dispatch(cb, a, o))
+    } catch m {
+        ok = false
+        cmsg = m
+    }
+    if ok {
+        return CapturedCall { ok: true, value: val, has_msg: false, message: "", is_ve: false }
+    }
+    var err = take_thrown_error(cmsg)
+    var mv = err.get_str("message")
+    var has_m = mv.tag() == JsVal.of_str("").tag()
+    var mstr = ""
+    if has_m { mstr = mv.as_str() }
+    return CapturedCall { ok: false, value: JsVal.of_undefined(), has_msg: has_m, message: mstr, is_ve: validation_error_is(err) }
+}
+
+fn run_resolve_tf(data JsVal, s Schema, opts SchemaOptions, strict bool) CapturedCall {
+    var ok = true
+    var val = JsVal.of_undefined()
+    var cmsg = ""
+    try {
+        val = schema_resolve_with_transform(data, s, opts, strict, (cb Str, a JsVal, o SchemaOptions) => tf_dispatch(cb, a, o)).value
+    } catch m {
+        ok = false
+        cmsg = m
+    }
+    if ok {
+        return CapturedCall { ok: true, value: val, has_msg: false, message: "", is_ve: false }
+    }
+    var err = take_thrown_error(cmsg)
+    var mv = err.get_str("message")
+    var has_m = mv.tag() == JsVal.of_str("").tag()
+    var mstr = ""
+    if has_m { mstr = mv.as_str() }
+    return CapturedCall { ok: false, value: JsVal.of_undefined(), has_msg: has_m, message: mstr, is_ve: validation_error_is(err) }
+}
+
+fn call_tf(s Schema, data JsVal) JsVal {
+    return schema_call_with_transform(s, data, SchemaOptions.empty(), (cb Str, a JsVal, o SchemaOptions) => tf_dispatch(cb, a, o))
+}
+
+fn resolve_tf(data JsVal, s Schema, opts SchemaOptions, strict bool) ResolveResult {
+    return schema_resolve_with_transform(data, s, opts, strict, (cb Str, a JsVal, o SchemaOptions) => tf_dispatch(cb, a, o))
+}
+
+fn case_1_v01_array_dict_tuple_and_in_place_set_push() void {
+    var c = "case_1_v01_array_dict_tuple_and_in_place_set_push"
+    var eopts = SchemaOptions.empty()
+
+    // Step 1: array min-skip when inner has default, max still applies, sparse holes
+    var s_arr_plain = schema_array(schema_string().raw).min_int(2)
+    var s_arr_def = schema_array(schema_string().default_val(JsVal.of_str("x")).raw).min_int(2).max_int(1)
+    var plain_empty_err = run_call_tf(s_arr_plain, JsVal.of_array(), eopts)
+    var def_empty_ok = call_tf(s_arr_def, JsVal.of_array())
+    var two_ab = JsVal.of_array()
+    two_ab.arr_push(JsVal.of_str("a"))
+    two_ab.arr_push(JsVal.of_str("b"))
+    var def_max_err = run_call_tf(s_arr_def, two_ab, eopts)
+
+    var sp = JsVal.of_array()
+    sp.arr_push_hole()
+    sp.arr_push(JsVal.of_str("ok"))
+    sp.arr_push_hole()
+    var sp_schema = schema_array(schema_string().required_default().raw)
+    var sp_res = call_tf(sp_schema, sp)
+
+    var s1 = "\"plain_empty_msg\":" + jopt_str(plain_empty_err.has_msg, plain_empty_err.message)
+    s1 = s1 + ",\"def_empty_ok\":" + js_json_stringify(def_empty_ok)
+    s1 = s1 + ",\"def_max_msg\":" + jopt_str(def_max_err.has_msg, def_max_err.message)
+    s1 = s1 + ",\"sp_len\":" + sp_res.arr_len().to(Str)
+    s1 = s1 + ",\"sp_has_0\":" + bstr(sp_res.arr_has_slot(0))
+    s1 = s1 + ",\"sp_has_1\":" + bstr(sp_res.arr_has_slot(1))
+    s1 = s1 + ",\"sp_has_2\":" + bstr(sp_res.arr_has_slot(2))
+    s1 = s1 + ",\"sp_1\":" + jstr(sp_res.arr_get(1).as_str())
+    trace_raw(c, 1, "array_min_skip_and_sparse_holes", s1)
+
+    // Step 2: dict key resolve, strict skip, key rename + writeback + delete, conflict
+    var s_dict_strict = schema_dict_with_key(schema_number().raw, schema_string().pattern(JsVal.of_regexp("^[a-z]+$", "")).raw)
+    var d_in_bad = JsVal.of_object()
+    d_in_bad.set_str("good", JsVal.of_int(1))
+    d_in_bad.set_str("BAD", JsVal.of_int(2))
+    var dict_non_strict_err = run_resolve_tf(d_in_bad, s_dict_strict, eopts, false)
+
+    var d_in_strict = JsVal.of_object()
+    d_in_strict.set_str("good", JsVal.of_int(1))
+    d_in_strict.set_str("BAD", JsVal.of_int(2))
+    var dict_strict_ok = resolve_tf(d_in_strict, s_dict_strict, eopts, true)
+
+    var upper_key = schema_transform(schema_string().raw, "upperKey", false)
+    var s_dict_rename = schema_dict_with_key(schema_number().default_val(JsVal.of_int(10)).raw, upper_key.raw)
+    var rename_in = JsVal.of_object()
+    rename_in.set_str("a", JsVal.of_undefined())
+    rename_in.set_str("b", JsVal.of_int(2))
+    var rename_res = call_tf(s_dict_rename, rename_in.share())
+
+    var conflict_in = JsVal.of_object()
+    conflict_in.set_str("a", JsVal.of_int(1))
+    conflict_in.set_str("A", JsVal.of_int(2))
+    var conflict_res = call_tf(s_dict_rename, conflict_in.share())
+
+    var s2 = "\"non_strict_msg\":" + jopt_str(dict_non_strict_err.has_msg, dict_non_strict_err.message)
+    s2 = s2 + ",\"strict_val\":" + js_json_stringify(dict_strict_ok.value)
+    s2 = s2 + ",\"rename_res\":" + js_json_stringify(rename_res)
+    s2 = s2 + ",\"rename_in_after\":" + js_json_stringify(rename_in.share())
+    s2 = s2 + ",\"rename_has_old_a\":" + bstr(rename_in.has_own(JsKey.str("a")))
+    s2 = s2 + ",\"rename_has_new_A\":" + bstr(rename_in.has_own(JsKey.str("A")))
+    s2 = s2 + ",\"conflict_res\":" + js_json_stringify(conflict_res)
+    s2 = s2 + ",\"conflict_in_after\":" + js_json_stringify(conflict_in.share())
+    trace_raw(c, 2, "dict_strict_rename_and_conflict", s2)
+
+    // Step 3: tuple strict vs non-strict tail, short tuple with default writeback
+    var t_items = List<JsVal>.new()
+    t_items.push(schema_string().raw)
+    t_items.push(schema_number().raw)
+    var s_tuple = schema_tuple(t_items)
+
+    var t_long = JsVal.of_array()
+    t_long.arr_push(JsVal.of_str("x"))
+    t_long.arr_push(JsVal.of_int(1))
+    t_long.arr_push(JsVal.of_str("tail1"))
+    t_long.arr_push(JsVal.of_str("tail2"))
+    var t_non_strict = resolve_tf(t_long, s_tuple, eopts, false)
+
+    var t_long2 = JsVal.of_array()
+    t_long2.arr_push(JsVal.of_str("x"))
+    t_long2.arr_push(JsVal.of_int(1))
+    t_long2.arr_push(JsVal.of_str("tail1"))
+    t_long2.arr_push(JsVal.of_str("tail2"))
+    var t_strict = resolve_tf(t_long2, s_tuple, eopts, true)
+
+    var td_items = List<JsVal>.new()
+    td_items.push(schema_string().raw)
+    td_items.push(schema_number().default_val(JsVal.of_int(9)).raw)
+    var s_tuple_def = schema_tuple(td_items)
+    var t_short_in = JsVal.of_array()
+    t_short_in.arr_push(JsVal.of_str("x"))
+    var t_short_out = call_tf(s_tuple_def, t_short_in.share())
+
+    var s3 = "\"non_strict_val\":" + js_json_stringify(t_non_strict.value)
+    s3 = s3 + ",\"strict_val\":" + js_json_stringify(t_strict.value)
+    s3 = s3 + ",\"short_out\":" + js_json_stringify(t_short_out)
+    s3 = s3 + ",\"short_in_len\":" + t_short_in.arr_len().to(Str)
+    trace_raw(c, 3, "tuple_strict_tail_and_writeback", s3)
+
+    // Step 4: set / push in-place mutation + formatters
+    var o_dict = JsVal.of_object()
+    o_dict.set_str("a", schema_string().required_default().raw)
+    var s_obj = schema_object(o_dict)
+    var s_obj_after = s_obj.set("b", schema_number())
+
+    var u_items = List<JsVal>.new()
+    u_items.push(schema_string().raw)
+    var s_union = schema_union(u_items)
+    var s_union_after = s_union.push(schema_number())
+
+    var tb_items = List<JsVal>.new()
+    tb_items.push(schema_string().raw)
+    tb_items.push(schema_boolean().raw)
+
+    var inter_items = List<JsVal>.new()
+    inter_items.push(s_union.raw)
+    inter_items.push(schema_object(JsVal.of_object()).raw)
+
+    var s4 = "\"obj_same_ref\":" + bstr(s_obj_after.raw.same_ref(s_obj.raw))
+    s4 = s4 + ",\"obj_same_uid\":" + bstr(s_obj_after.uid() == s_obj.uid())
+    s4 = s4 + ",\"obj_str\":" + jstr(s_obj.to_string(false))
+    s4 = s4 + ",\"empty_obj_str\":" + jstr(schema_object(JsVal.of_object()).to_string(false))
+    s4 = s4 + ",\"union_same_ref\":" + bstr(s_union_after.raw.same_ref(s_union.raw))
+    s4 = s4 + ",\"union_same_uid\":" + bstr(s_union_after.uid() == s_union.uid())
+    s4 = s4 + ",\"union_str\":" + jstr(s_union.to_string(false))
+    s4 = s4 + ",\"union_inline_str\":" + jstr(s_union.to_string(true))
+    s4 = s4 + ",\"arr_union_str\":" + jstr(schema_array(s_union.raw).to_string(false))
+    s4 = s4 + ",\"dict_str\":" + jstr(schema_dict(schema_number().raw).to_string(false))
+    s4 = s4 + ",\"tuple_str\":" + jstr(schema_tuple(tb_items).to_string(false))
+    s4 = s4 + ",\"intersect_str\":" + jstr(schema_intersect(inter_items).to_string(false))
+    trace_raw(c, 4, "in_place_set_push_and_formatters", s4)
+
+    case_pass(c)
+}
+
+fn case_2_v02_transform_writeback_and_callback_counts() void {
+    var c = "case_2_v02_transform_writeback_and_callback_counts"
+    var eopts = SchemaOptions.empty()
+
+    // Step 1: default transform (preserve=false) calls callback twice (result then adapted)
+    _calls1 = 0
+    _seen1 = List<int>.new()
+    var d1 = JsVal.of_object()
+    d1.set_str("n", schema_transform(schema_number().raw, "tf1", false).raw)
+    var s1_schema = schema_object(d1)
+    var in1 = JsVal.of_object()
+    in1.set_str("n", JsVal.of_int(3))
+    var out1 = call_tf(s1_schema, in1.share())
+
+    var st1 = "\"out_n\":" + out1.get_str("n").as_int().to(Str)
+    st1 = st1 + ",\"input_n_after\":" + in1.get_str("n").as_int().to(Str)
+    st1 = st1 + ",\"calls\":" + _calls1.to(Str)
+    st1 = st1 + ",\"seen\":" + jint_list(_seen1)
+    trace_raw(c, 1, "transform_default_two_calls_and_writeback", st1)
+
+    // Step 2: preserve=true calls callback once and does not write back
+    _calls2 = 0
+    var d2 = JsVal.of_object()
+    d2.set_str("n", schema_transform(schema_number().raw, "tf2", true).raw)
+    var s2_schema = schema_object(d2)
+    var in2 = JsVal.of_object()
+    in2.set_str("n", JsVal.of_int(3))
+    var out2 = call_tf(s2_schema, in2.share())
+
+    var st2 = "\"out_n\":" + out2.get_str("n").as_int().to(Str)
+    st2 = st2 + ",\"input_n_after\":" + in2.get_str("n").as_int().to(Str)
+    st2 = st2 + ",\"calls\":" + _calls2.to(Str)
+    trace_raw(c, 2, "transform_preserve_one_call_no_writeback", st2)
+
+    // Step 3: adapted === 0 writes back, adapted === undefined does NOT write back, inner adapted propagation
+    var dz = JsVal.of_object()
+    dz.set_str("x", schema_transform(schema_number().raw, "tfZero", false).raw)
+    var s_zero = schema_object(dz)
+    var in_zero = JsVal.of_object()
+    in_zero.set_str("x", JsVal.of_int(5))
+    var out_zero = call_tf(s_zero, in_zero.share())
+
+    var du = JsVal.of_object()
+    du.set_str("x", schema_transform(schema_number().raw, "tfUndef", false).raw)
+    var s_undef = schema_object(du)
+    var in_undef = JsVal.of_object()
+    in_undef.set_str("x", JsVal.of_int(5))
+    var out_undef = call_tf(s_undef, in_undef.share())
+
+    _bit_seen = List<Str>.new()
+    var bit_def = JsVal.of_object()
+    bit_def.set_str("a", JsVal.of_int(1))
+    bit_def.set_str("b", JsVal.of_int(2))
+    var s_bit_tf = schema_transform(schema_bitset(bit_def).raw, "tfBitSame", false)
+    var bit_arr_in = JsVal.of_array()
+    bit_arr_in.arr_push(JsVal.of_str("a"))
+    bit_arr_in.arr_push(JsVal.of_str("x"))
+    var bit_tuple_arr = resolve_tf(bit_arr_in, s_bit_tf, eopts, false)
+    var bit_tuple_zero = resolve_tf(JsVal.of_int(0), s_bit_tf, eopts, false)
+
+    var undef_out_x_json = "null"
+    var undef_out_xv = out_undef.get_str("x")
+    if undef_out_xv.tag() != JsVal.of_undefined().tag() {
+        undef_out_x_json = js_json_stringify(undef_out_xv)
+    }
+
+    var st3 = "\"zero_out_x\":" + out_zero.get_str("x").as_int().to(Str)
+    st3 = st3 + ",\"zero_in_x\":" + in_zero.get_str("x").as_int().to(Str)
+    st3 = st3 + ",\"undef_has_x\":" + bstr(out_undef.has_own(JsKey.str("x")))
+    st3 = st3 + ",\"undef_out_x\":" + undef_out_x_json
+    st3 = st3 + ",\"undef_in_x\":" + in_undef.get_str("x").as_int().to(Str)
+    st3 = st3 + ",\"bit_arr_len\":" + bit_tuple_arr.tuple_len().to(Str)
+    st3 = st3 + ",\"bit_arr_val\":" + js_json_stringify(bit_tuple_arr.value)
+    if bit_tuple_arr.adapted.tag() != JsVal.of_undefined().tag() {
+        st3 = st3 + ",\"bit_arr_adapted\":" + js_json_stringify(bit_tuple_arr.adapted)
+    }
+    st3 = st3 + ",\"bit_zero_len\":" + bit_tuple_zero.tuple_len().to(Str)
+    st3 = st3 + ",\"bit_zero_val\":" + js_json_stringify(bit_tuple_zero.value)
+    if bit_tuple_zero.adapted.tag() != JsVal.of_undefined().tag() {
+        st3 = st3 + ",\"bit_zero_adapted\":" + js_json_stringify(bit_tuple_zero.adapted)
+    }
+    var bs_out = "["
+    var bsi = 0
+    while bsi < _bit_seen.len() {
+        if bsi > 0 { bs_out = bs_out + "," }
+        bs_out = bs_out + _bit_seen.get(bsi).clone()
+        bsi = bsi + 1
+    }
+    bs_out = bs_out + "]"
+    st3 = st3 + ",\"bit_seen\":" + bs_out
+    trace_raw(c, 3, "transform_falsy_writeback_and_inner_adapted", st3)
+
+    case_pass(c)
+}
+
+fn case_3_v03_object_autofix_union_and_intersect() void {
+    var c = "case_3_v03_object_autofix_union_and_intersect"
+    var eopts = SchemaOptions.empty()
+
+    // Step 1: object definition order, missing vs existing nullable, strict vs non-strict unknown
+    var od = JsVal.of_object()
+    od.set_str("a", schema_string().raw)
+    od.set_str("b", schema_number().default_val(JsVal.of_int(2)).raw)
+    var s_obj = schema_object(od)
+
+    var out_empty = resolve_tf(JsVal.of_object(), s_obj, eopts, false).value
+    var in_exist = JsVal.of_object()
+    in_exist.set_str("a", JsVal.of_undefined())
+    in_exist.set_str("extra", JsVal.of_int(9))
+    var out_exist_undef = resolve_tf(in_exist, s_obj, eopts, false).value
+
+    var in_strict = JsVal.of_object()
+    in_strict.set_str("a", JsVal.of_undefined())
+    in_strict.set_str("extra", JsVal.of_int(9))
+    var out_strict = resolve_tf(in_strict, s_obj, eopts, true).value
+
+    var s1 = "\"empty_keys\":" + jstr_list(out_empty.own_enumerable_string_keys())
+    s1 = s1 + ",\"empty_has_a\":" + bstr(out_empty.has_own(JsKey.str("a")))
+    s1 = s1 + ",\"empty_b\":" + out_empty.get_str("b").as_int().to(Str)
+    s1 = s1 + ",\"exist_keys\":" + jstr_list(out_exist_undef.own_enumerable_string_keys())
+    s1 = s1 + ",\"exist_has_a\":" + bstr(out_exist_undef.has_own(JsKey.str("a")))
+    s1 = s1 + ",\"exist_a_is_undef\":" + bstr(out_exist_undef.get_str("a").tag() == JsVal.of_undefined().tag())
+    s1 = s1 + ",\"exist_extra\":" + out_exist_undef.get_str("extra").as_int().to(Str)
+    s1 = s1 + ",\"strict_keys\":" + jstr_list(out_strict.own_enumerable_string_keys())
+    s1 = s1 + ",\"strict_has_extra\":" + bstr(out_strict.has_own(JsKey.str("extra")))
+    trace_raw(c, 1, "object_keys_missing_nullable_and_strict", s1)
+
+    // Step 2: autofix on nested object and array, plus nested error path
+    var n_inner = JsVal.of_object()
+    n_inner.set_str("num", schema_number().default_val(JsVal.of_int(7)).raw)
+    var n_outer = JsVal.of_object()
+    n_outer.set_str("nested", schema_object(n_inner).raw)
+    var s_nested = schema_object(n_outer)
+
+    var bad_inner = JsVal.of_object()
+    bad_inner.set_str("num", JsVal.of_str("bad"))
+    var bad_outer = JsVal.of_object()
+    bad_outer.set_str("nested", bad_inner)
+    var nested_err = run_call_tf(s_nested, bad_outer, eopts)
+
+    var fix_inner = JsVal.of_object()
+    fix_inner.set_str("num", JsVal.of_str("bad"))
+    var fix_in = JsVal.of_object()
+    fix_in.set_str("nested", fix_inner)
+    var fix_opts = SchemaOptions.with_autofix(true)
+    var fix_out = schema_call_with_transform(s_nested, fix_in.share(), fix_opts, (cb Str, a JsVal, o SchemaOptions) => tf_dispatch(cb, a, o))
+
+    var s_arr_fix = schema_array(schema_number().default_val(JsVal.of_int(5)).raw)
+    var arr_fix_in = JsVal.of_array()
+    arr_fix_in.arr_push(JsVal.of_int(1))
+    arr_fix_in.arr_push(JsVal.of_str("bad"))
+    arr_fix_in.arr_push(JsVal.of_int(3))
+    var arr_fix_out = schema_call_with_transform(s_arr_fix, arr_fix_in.share(), fix_opts, (cb Str, a JsVal, o SchemaOptions) => tf_dispatch(cb, a, o))
+
+    var s2 = "\"nested_err_msg\":" + jopt_str(nested_err.has_msg, nested_err.message)
+    s2 = s2 + ",\"fix_out_num\":" + fix_out.get_str("nested").get_str("num").as_int().to(Str)
+    s2 = s2 + ",\"fix_has_num_after\":" + bstr(fix_in.get_str("nested").has_own(JsKey.str("num")))
+    s2 = s2 + ",\"arr_fix_out\":" + js_json_stringify(arr_fix_out)
+    s2 = s2 + ",\"arr_has_1_after\":" + bstr(arr_fix_in.arr_has_slot(1))
+    s2 = s2 + ",\"arr_in_len\":" + arr_fix_in.arr_len().to(Str)
+    trace_raw(c, 2, "autofix_delete_and_nested_paths", s2)
+
+    // Step 3: union partial-mutation visibility without pre-clone, plus all-fail JSON.stringify msg
+    _branch_observed = List<int>.new()
+    var ub1 = JsVal.of_object()
+    ub1.set_str("k", schema_transform(schema_number().raw, "tfPlus10", false).raw)
+    ub1.set_str("must", schema_string().required_default().raw)
+    var ub2 = JsVal.of_object()
+    ub2.set_str("k", schema_transform(schema_number().raw, "tfObserveBranch", true).raw)
+    var u_branches = List<JsVal>.new()
+    u_branches.push(schema_object(ub1).raw)
+    u_branches.push(schema_object(ub2).raw)
+    var s_union_mut = schema_union(u_branches)
+
+    var u_in = JsVal.of_object()
+    u_in.set_str("k", JsVal.of_int(1))
+    var u_out = call_tf(s_union_mut, u_in.share())
+
+    var uf_items = List<JsVal>.new()
+    uf_items.push(schema_string().raw)
+    uf_items.push(schema_number().raw)
+    var bad_obj = JsVal.of_object()
+    bad_obj.set_str("bad", JsVal.of_int(1))
+    var u_all_fail = run_call_tf(schema_union(uf_items), bad_obj, eopts)
+
+    var s3 = "\"u_out\":" + js_json_stringify(u_out)
+    s3 = s3 + ",\"u_in_k\":" + u_in.get_str("k").as_int().to(Str)
+    s3 = s3 + ",\"branch_observed\":" + jint_list(_branch_observed)
+    s3 = s3 + ",\"all_fail_msg\":" + jopt_str(u_all_fail.has_msg, u_all_fail.message)
+    trace_raw(c, 3, "union_mutation_visibility_and_all_fail", s3)
+
+    // Step 4: intersect empty list, strict inner branches, first-to-win merge, conflict & fallback walk
+    var s_empty_inter = schema_intersect(List<JsVal>.new())
+    var empty_inter_in = JsVal.of_object()
+    empty_inter_in.set_str("z", JsVal.of_int(1))
+    var empty_inter_res = call_tf(s_empty_inter, empty_inter_in.share())
+
+    var id1 = JsVal.of_object()
+    id1.set_str("a", schema_number().default_val(JsVal.of_int(1)).raw)
+    var id2 = JsVal.of_object()
+    id2.set_str("a", schema_number().default_val(JsVal.of_int(99)).raw)
+    id2.set_str("b", schema_string().default_val(JsVal.of_str("hi")).raw)
+    var i_items = List<JsVal>.new()
+    i_items.push(schema_object(id1).raw)
+    i_items.push(schema_object(id2).raw)
+    var s_inter = schema_intersect(i_items)
+
+    var inter_from_undef = resolve_tf(JsVal.of_undefined(), s_inter, eopts, false).value
+    var inter_in_extra1 = JsVal.of_object()
+    inter_in_extra1.set_str("a", JsVal.of_int(5))
+    inter_in_extra1.set_str("extra", JsVal.of_bool(true))
+    var inter_with_extra = resolve_tf(inter_in_extra1, s_inter, eopts, false).value
+
+    var inter_in_extra2 = JsVal.of_object()
+    inter_in_extra2.set_str("a", JsVal.of_int(5))
+    inter_in_extra2.set_str("extra", JsVal.of_bool(true))
+    var inter_strict_extra = resolve_tf(inter_in_extra2, s_inter, eopts, true).value
+
+    var cv_items = List<JsVal>.new()
+    cv_items.push(schema_const(JsVal.of_str("a")).raw)
+    cv_items.push(schema_const(JsVal.of_str("b")).raw)
+    var conflict_val_err = run_call_tf(schema_intersect(cv_items), JsVal.of_str("a"), eopts)
+
+    var ct_items = List<JsVal>.new()
+    ct_items.push(schema_transform(schema_any().raw, "tfConst1", true).raw)
+    ct_items.push(schema_transform(schema_any().raw, "tfConstX", true).raw)
+    var conflict_type_err = run_call_tf(schema_intersect(ct_items), JsVal.of_str("v"), eopts)
+
+    var s4 = "\"empty_same_ref\":" + bstr(empty_inter_res.same_ref(empty_inter_in))
+    s4 = s4 + ",\"from_undef\":" + js_json_stringify(inter_from_undef)
+    s4 = s4 + ",\"with_extra_keys\":" + jstr_list(inter_with_extra.own_enumerable_string_keys())
+    s4 = s4 + ",\"with_extra_a\":" + inter_with_extra.get_str("a").as_int().to(Str)
+    s4 = s4 + ",\"strict_extra_keys\":" + jstr_list(inter_strict_extra.own_enumerable_string_keys())
+    s4 = s4 + ",\"conflict_val_msg\":" + jopt_str(conflict_val_err.has_msg, conflict_val_err.message)
+    s4 = s4 + ",\"conflict_type_msg\":" + jopt_str(conflict_type_err.has_msg, conflict_type_err.message)
+    trace_raw(c, 4, "intersect_strict_merge_conflict_and_fallback", s4)
+
+    case_pass(c)
+}
+
+fn case_4_v04_date_regexp_and_arraybuffer() void {
+    var c = "case_4_v04_date_regexp_and_arraybuffer"
+    var eopts = SchemaOptions.empty()
+
+    // Step 1: Schema.date()
+    var s_date = schema_date()
+    var d_orig = JsVal.of_date_ms64(1704164645000i64)
+    var d_pass = s_date.call(d_orig.share())
+    var d_parsed = s_date.call(JsVal.of_str("2024-01-02T03:04:05.000Z"))
+    var d_err = run_call_tf(s_date, JsVal.of_str("not-a-date"), eopts)
+
+    var s1 = "\"date_str\":" + jstr(s_date.to_string(false))
+    s1 = s1 + ",\"same_ref\":" + bstr(d_pass.same_ref(d_orig))
+    s1 = s1 + ",\"parsed_is_date\":" + bstr(js_instanceof(d_parsed.share(), js_builtin_ctor("Date")))
+    s1 = s1 + ",\"parsed_ms\":" + d_parsed.date_ms64().to(Str)
+    s1 = s1 + ",\"err_msg\":" + jopt_str(d_err.has_msg, d_err.message)
+    s1 = s1 + ",\"err_is_ve\":" + bstr(d_err.is_ve)
+    trace_raw(c, 1, "schema_date_factory", s1)
+
+    // Step 2: Schema.regExp()
+    var s_re = schema_reg_exp("i")
+    var re_orig = JsVal.of_regexp("abc", "g")
+    var re_pass = s_re.call(re_orig.share())
+    var re_parsed = s_re.call(JsVal.of_str("^[a-z]+$"))
+    var re_err = run_call_tf(s_re, JsVal.of_str("["), eopts)
+
+    var s2 = "\"re_str\":" + jstr(s_re.to_string(false))
+    s2 = s2 + ",\"same_ref\":" + bstr(re_pass.same_ref(re_orig))
+    s2 = s2 + ",\"parsed_is_re\":" + bstr(js_instanceof(re_parsed.share(), js_builtin_ctor("RegExp")))
+    s2 = s2 + ",\"parsed_source\":" + jstr(re_parsed.regexp_pattern())
+    s2 = s2 + ",\"parsed_flags\":" + jstr(re_parsed.regexp_flags())
+    s2 = s2 + ",\"err_msg\":" + jopt_str(re_err.has_msg, re_err.message)
+    s2 = s2 + ",\"err_is_ve\":" + bstr(re_err.is_ve)
+    trace_raw(c, 2, "schema_regexp_factory", s2)
+
+    // Step 3: Schema.arrayBuffer() + encoding ('hex', 'base64') + non-zero byteOffset view
+    var s_ab = schema_array_buffer("")
+    var s_ab_hex = schema_array_buffer("hex")
+    var s_ab_b64 = schema_array_buffer("base64")
+
+    var b12 = List<int>.new()
+    b12.push(1)
+    b12.push(2)
+    var ab_orig = JsVal.of_array_buffer(b12)
+    var b34 = List<int>.new()
+    b34.push(3)
+    b34.push(4)
+    var sab_orig = JsVal.of_shared_array_buffer(b34)
+
+    var ab_pass = s_ab.call(ab_orig.share())
+    var sab_pass = s_ab.call(sab_orig.share())
+
+    var backing_list = List<int>.new()
+    backing_list.push(10)
+    backing_list.push(20)
+    backing_list.push(30)
+    backing_list.push(40)
+    backing_list.push(50)
+    var backing = JsVal.of_array_buffer(backing_list)
+    var sub_view = JsVal.of_view("Uint8Array", backing, 1, 3)
+    var from_view = s_ab.call(sub_view)
+
+    var from_hex = s_ab_hex.call(JsVal.of_str("0a141e"))
+    var from_b64 = s_ab_b64.call(JsVal.of_str("ChQe"))
+    var from_url_b64 = s_ab_b64.call(JsVal.of_str("-_8="))
+    var ab_err = run_call_tf(s_ab, JsVal.of_object(), eopts)
+
+    var s3 = "\"ab_str\":" + jstr(s_ab.to_string(false))
+    s3 = s3 + ",\"ab_same_ref\":" + bstr(ab_pass.same_ref(ab_orig))
+    s3 = s3 + ",\"sab_same_ref\":" + bstr(sab_pass.same_ref(sab_orig))
+    s3 = s3 + ",\"view_is_ab\":" + bstr(js_instanceof(from_view.share(), js_builtin_ctor("ArrayBuffer")))
+    s3 = s3 + ",\"view_bytes\":" + jint_list(from_view.buffer_bytes())
+    s3 = s3 + ",\"hex_bytes\":" + jint_list(from_hex.buffer_bytes())
+    s3 = s3 + ",\"b64_bytes\":" + jint_list(from_b64.buffer_bytes())
+    s3 = s3 + ",\"url_b64_bytes\":" + jint_list(from_url_b64.buffer_bytes())
+    s3 = s3 + ",\"ab_err_msg\":" + jopt_str(ab_err.has_msg, ab_err.message)
+    s3 = s3 + ",\"ab_err_is_ve\":" + bstr(ab_err.is_ve)
+    trace_raw(c, 3, "schema_arraybuffer_view_hex_and_base64", s3)
+
+    case_pass(c)
+}
+
+fn main() {
+    case_1_v01_array_dict_tuple_and_in_place_set_push()
+    case_2_v02_transform_writeback_and_callback_counts()
+    case_3_v03_object_autofix_union_and_intersect()
+    case_4_v04_date_regexp_and_arraybuffer()
+    print("ALL_SPEC_PASS|4")
+}
