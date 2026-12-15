@@ -1,0 +1,694 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_builtin_ctor
+use cosmokit.index.js_new_ctor
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use schemastery.index.Schema
+use schemastery.index.SchemaOptions
+use schemastery.index.schema_bitset
+use schemastery.index.schema_boolean
+use schemastery.index.schema_const
+use schemastery.index.schema_from
+use schemastery.index.schema_function
+use schemastery.index.schema_is
+use schemastery.index.schema_natural
+use schemastery.index.schema_never
+use schemastery.index.schema_number
+use schemastery.index.schema_percent
+use schemastery.index.schema_resolve
+use schemastery.index.schema_string
+use schemastery.index.take_thrown_error
+use schemastery.index.validation_error_is
+
+fn bstr(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn hex_d(v int) Str {
+    if v == 0 { return "0" }
+    if v == 1 { return "1" }
+    if v == 2 { return "2" }
+    if v == 3 { return "3" }
+    if v == 4 { return "4" }
+    if v == 5 { return "5" }
+    if v == 6 { return "6" }
+    if v == 7 { return "7" }
+    if v == 8 { return "8" }
+    if v == 9 { return "9" }
+    if v == 10 { return "a" }
+    if v == 11 { return "b" }
+    if v == 12 { return "c" }
+    if v == 13 { return "d" }
+    if v == 14 { return "e" }
+    return "f"
+}
+
+fn jstr(s Str) Str {
+    var out = "\""
+    var units = str_to_utf16(s)
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        if u == 34 {
+            out = out + "\\\""
+        } else if u == 92 {
+            out = out + "\\\\"
+        } else if u == 8 {
+            out = out + "\\b"
+        } else if u == 12 {
+            out = out + "\\f"
+        } else if u == 10 {
+            out = out + "\\n"
+        } else if u == 13 {
+            out = out + "\\r"
+        } else if u == 9 {
+            out = out + "\\t"
+        } else if u < 32 {
+            out = out + "\\u00" + hex_d((u / 16) % 16) + hex_d(u % 16)
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn jval_json(v JsVal) Str {
+    var t = v.tag()
+    if t == JsVal.of_undefined().tag() || t == JsVal.of_null().tag() {
+        return "null"
+    }
+    if t == JsVal.of_bool(true).tag() {
+        return bstr(v.as_bool())
+    }
+    if v.is_finite_number() {
+        return js_number_to_string(v.as_f64())
+    }
+    if v.is_nan() || v.is_pos_inf() || v.is_neg_inf() {
+        return "null"
+    }
+    if t == JsVal.of_str("").tag() {
+        return jstr(v.as_str())
+    }
+    if t == JsVal.of_array().tag() {
+        var out = "["
+        var i = 0
+        var n = v.arr_len()
+        while i < n {
+            if i > 0 { out = out + "," }
+            out = out + jval_json(v.arr_get(i))
+            i = i + 1
+        }
+        return out + "]"
+    }
+    if t == JsVal.of_object().tag() {
+        var out = "{"
+        var ks = v.own_enumerable_string_keys()
+        var i = 0
+        var n = ks.len()
+        while i < n {
+            var k = ks.get(i).clone()
+            if i > 0 { out = out + "," }
+            out = out + jstr(k) + ":" + jval_json(v.get_str(k))
+            i = i + 1
+        }
+        return out + "}"
+    }
+    return "null"
+}
+
+fn jopt_str(has_v bool, s Str) Str {
+    if !has_v { return "null" }
+    return jstr(s)
+}
+
+fn trace_raw(case_name Str, step int, op Str, fields Str) void {
+    print("TRACE|{\"case\":" + jstr(case_name) + ",\"step\":" + step.to(Str) + ",\"op\":" + jstr(op) + "," + fields + "}")
+}
+
+fn case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+type CapturedCall {
+    pub ok bool
+    pub value JsVal
+    pub has_name bool
+    pub name Str
+    pub has_msg bool
+    pub message Str
+    pub is_ve bool
+}
+
+fn run_call_captured(s Schema, data JsVal, opts SchemaOptions) CapturedCall {
+    var ok = true
+    var val = JsVal.of_undefined()
+    var cmsg = ""
+    try {
+        val = s.call_with(data, opts)
+    } catch m {
+        ok = false
+        cmsg = m
+    }
+    if ok {
+        return CapturedCall { ok: true, value: val, has_name: false, name: "", has_msg: false, message: "", is_ve: false }
+    }
+    var err = take_thrown_error(cmsg)
+    var nv = err.get_str("name")
+    var has_n = nv.tag() == JsVal.of_str("").tag()
+    var nstr = ""
+    if has_n { nstr = nv.as_str() }
+    var mv = err.get_str("message")
+    var has_m = mv.tag() == JsVal.of_str("").tag()
+    var mstr = ""
+    if has_m { mstr = mv.as_str() }
+    return CapturedCall { ok: false, value: JsVal.of_undefined(), has_name: has_n, name: nstr, has_msg: has_m, message: mstr, is_ve: validation_error_is(err) }
+}
+
+fn run_resolve_captured(data JsVal, s Schema, opts SchemaOptions) CapturedCall {
+    var ok = true
+    var res_val = JsVal.of_undefined()
+    var cmsg = ""
+    try {
+        res_val = schema_resolve(data, s, opts).value
+    } catch m {
+        ok = false
+        cmsg = m
+    }
+    if ok {
+        return CapturedCall { ok: true, value: res_val, has_name: false, name: "", has_msg: false, message: "", is_ve: false }
+    }
+    var err = take_thrown_error(cmsg)
+    var nv = err.get_str("name")
+    var has_n = nv.tag() == JsVal.of_str("").tag()
+    var nstr = ""
+    if has_n { nstr = nv.as_str() }
+    var mv = err.get_str("message")
+    var has_m = mv.tag() == JsVal.of_str("").tag()
+    var mstr = ""
+    if has_m { mstr = mv.as_str() }
+    return CapturedCall { ok: false, value: JsVal.of_undefined(), has_name: has_n, name: nstr, has_msg: has_m, message: mstr, is_ve: validation_error_is(err) }
+}
+
+fn run_from_captured(src JsVal) CapturedCall {
+    var ok = true
+    var cmsg = ""
+    try {
+        var _s = schema_from(src)
+    } catch m {
+        ok = false
+        cmsg = m
+    }
+    if ok {
+        return CapturedCall { ok: true, value: JsVal.of_undefined(), has_name: false, name: "", has_msg: false, message: "", is_ve: false }
+    }
+    var err = take_thrown_error(cmsg)
+    var nv = err.get_str("name")
+    var has_n = nv.tag() == JsVal.of_str("").tag()
+    var nstr = ""
+    if has_n { nstr = nv.as_str() }
+    var mv = err.get_str("message")
+    var has_m = mv.tag() == JsVal.of_str("").tag()
+    var mstr = ""
+    if has_m { mstr = mv.as_str() }
+    return CapturedCall { ok: false, value: JsVal.of_undefined(), has_name: has_n, name: nstr, has_msg: has_m, message: mstr, is_ve: validation_error_is(err) }
+}
+
+fn make_sample_fn(fid int, name Str) JsVal {
+    return JsVal.of_func(fid, name)
+}
+
+fn case_1_v01_from_never_const_is_and_formatters() void {
+    var c = "case_1_v01_from_never_const_is_and_formatters"
+
+    // Step 1: Schema.from nullish, existing schema identity, primitives -> required const
+    var f_null = schema_from(JsVal.of_null())
+    var f_undef = schema_from(JsVal.of_undefined())
+    var existing = schema_string().min_int(2)
+    var f_existing = schema_from(existing.raw.share())
+    var f_str_lit = schema_from(JsVal.of_str("hello"))
+    var f_num_lit = schema_from(JsVal.of_int(0))
+    var f_bool_lit = schema_from(JsVal.of_bool(false))
+
+    var eopts = SchemaOptions.empty()
+    var lit_str_ok = f_str_lit.call(JsVal.of_str("hello"))
+    var lit_str_miss = run_call_captured(f_str_lit, JsVal.of_undefined(), eopts)
+    var lit_str_wrong = run_call_captured(f_str_lit, JsVal.of_str("world"), eopts)
+    var lit_zero_ok = f_num_lit.call(JsVal.of_int(0))
+    var lit_zero_miss = run_call_captured(f_num_lit, JsVal.of_undefined(), eopts)
+    var lit_false_ok = f_bool_lit.call(JsVal.of_bool(false))
+    var lit_false_wrong = run_call_captured(f_bool_lit, JsVal.of_bool(true), eopts)
+
+    var s1 = "\"null_type\":" + jstr(f_null.schema_type())
+    s1 = s1 + ",\"undef_type\":" + jstr(f_undef.schema_type())
+    s1 = s1 + ",\"existing_same\":" + bstr(f_existing.raw.same_ref(existing.raw.share()))
+    s1 = s1 + ",\"existing_same_uid\":" + bstr(f_existing.uid() == existing.uid())
+    s1 = s1 + ",\"str_lit_type\":" + jstr(f_str_lit.schema_type())
+    s1 = s1 + ",\"str_lit_req\":" + bstr(f_str_lit.meta().required())
+    s1 = s1 + ",\"str_lit_ok\":" + jval_json(lit_str_ok)
+    s1 = s1 + ",\"str_lit_miss_msg\":" + jopt_str(lit_str_miss.has_msg, lit_str_miss.message)
+    s1 = s1 + ",\"str_lit_miss_ve\":" + bstr(lit_str_miss.is_ve)
+    s1 = s1 + ",\"str_lit_wrong_msg\":" + jopt_str(lit_str_wrong.has_msg, lit_str_wrong.message)
+    s1 = s1 + ",\"zero_lit_ok\":" + jval_json(lit_zero_ok)
+    s1 = s1 + ",\"zero_lit_miss_msg\":" + jopt_str(lit_zero_miss.has_msg, lit_zero_miss.message)
+    s1 = s1 + ",\"false_lit_ok\":" + jval_json(lit_false_ok)
+    s1 = s1 + ",\"false_lit_wrong_msg\":" + jopt_str(lit_false_wrong.has_msg, lit_false_wrong.message)
+    trace_raw(c, 1, "from_nullish_identity_literals", s1)
+
+    // Step 2: built-in ctors, custom ctor, spoofed String ctor, plain object TypeError
+    var base_proto = JsVal.of_object()
+    var ctor_base = js_new_ctor("BaseWidget", base_proto.share())
+    var sub_proto = JsVal.of_object_with_proto(base_proto.share())
+    var ctor_sub = js_new_ctor("SubWidget", sub_proto.share())
+    var fake_str_proto = JsVal.of_object()
+    var ctor_fake_string = js_new_ctor("String", fake_str_proto.share())
+    var fake_bw_proto = JsVal.of_object()
+    var ctor_fake_bw = js_new_ctor("BaseWidget", fake_bw_proto.share())
+
+    var f_string = schema_from(js_builtin_ctor("String"))
+    var f_number = schema_from(js_builtin_ctor("Number"))
+    var f_boolean = schema_from(js_builtin_ctor("Boolean"))
+    var f_function = schema_from(js_builtin_ctor("Function"))
+    var f_custom = schema_from(ctor_base.share())
+    var f_fake_string = schema_from(ctor_fake_string.share())
+    var plain_src = JsVal.of_object()
+    plain_src.set_str("a", JsVal.of_int(1))
+    var f_plain_err = run_from_captured(plain_src)
+
+    var s2 = "\"string_type\":" + jstr(f_string.schema_type())
+    s2 = s2 + ",\"string_req\":" + bstr(f_string.meta().required())
+    s2 = s2 + ",\"number_type\":" + jstr(f_number.schema_type())
+    s2 = s2 + ",\"number_req\":" + bstr(f_number.meta().required())
+    s2 = s2 + ",\"boolean_type\":" + jstr(f_boolean.schema_type())
+    s2 = s2 + ",\"boolean_req\":" + bstr(f_boolean.meta().required())
+    s2 = s2 + ",\"function_type\":" + jstr(f_function.schema_type())
+    s2 = s2 + ",\"function_req\":" + bstr(f_function.meta().required())
+    s2 = s2 + ",\"custom_type\":" + jstr(f_custom.schema_type())
+    s2 = s2 + ",\"custom_req\":" + bstr(f_custom.meta().required())
+    s2 = s2 + ",\"custom_str\":" + jstr(f_custom.to_string(false))
+    s2 = s2 + ",\"fake_string_type\":" + jstr(f_fake_string.schema_type())
+    s2 = s2 + ",\"fake_string_str\":" + jstr(f_fake_string.to_string(false))
+    s2 = s2 + ",\"plain_err_name\":" + jopt_str(f_plain_err.has_name, f_plain_err.name)
+    s2 = s2 + ",\"plain_err_msg\":" + jopt_str(f_plain_err.has_msg, f_plain_err.message)
+    s2 = s2 + ",\"plain_err_ve\":" + bstr(f_plain_err.is_ve)
+    trace_raw(c, 2, "from_constructors_and_unknown", s2)
+
+    // Step 3: Schema.is(ctor) vs Schema.is(name), prototype chain, spoofed objects, null-proto
+    var s_is_ctor = schema_is(ctor_base.share())
+    var s_is_name = schema_is(JsVal.of_str("BaseWidget"))
+    var s_is_str_ctor = schema_is(js_builtin_ctor("String"))
+    var s_is_str_name = schema_is(JsVal.of_str("String"))
+    var s_is_obj_name = schema_is(JsVal.of_str("Object"))
+
+    var base_inst = JsVal.of_object_with_proto(base_proto.share())
+    var sub_inst = JsVal.of_object_with_proto(sub_proto.share())
+    var fake_inst = JsVal.of_object_with_proto(fake_bw_proto.share())
+    var spoof_own = JsVal.of_object()
+    var spoof_ctor_obj = JsVal.of_object()
+    spoof_ctor_obj.set_str("name", JsVal.of_str("BaseWidget"))
+    spoof_own.set_str("constructor", spoof_ctor_obj)
+    var null_proto = JsVal.of_object_null_proto()
+
+    var ctor_base_ok = s_is_ctor.call(base_inst.share()).same_ref(base_inst.share())
+    var ctor_sub_ok = s_is_ctor.call(sub_inst.share()).same_ref(sub_inst.share())
+    var ctor_fake_err = run_call_captured(s_is_ctor, fake_inst.share(), eopts)
+    var ctor_spoof_err = run_call_captured(s_is_ctor, spoof_own.share(), eopts)
+    var ctor_str_prim_err = run_call_captured(s_is_str_ctor, JsVal.of_str("abc"), eopts)
+
+    var name_base_ok = s_is_name.call(base_inst.share()).same_ref(base_inst.share())
+    var name_sub_ok = s_is_name.call(sub_inst.share()).same_ref(sub_inst.share())
+    var name_fake_ok = s_is_name.call(fake_inst.share()).same_ref(fake_inst.share())
+    var name_spoof_err = run_call_captured(s_is_name, spoof_own.share(), eopts)
+    var name_null_proto_err = run_call_captured(s_is_obj_name, null_proto.share(), eopts)
+    var name_str_prim_ok = s_is_str_name.call(JsVal.of_str("abc")).as_str() == "abc"
+    var name_req_null_err = run_call_captured(s_is_name.required_default(), JsVal.of_null(), eopts)
+
+    var s3 = "\"ctor_base_ok\":" + bstr(ctor_base_ok)
+    s3 = s3 + ",\"ctor_sub_ok\":" + bstr(ctor_sub_ok)
+    s3 = s3 + ",\"ctor_fake_msg\":" + jopt_str(ctor_fake_err.has_msg, ctor_fake_err.message)
+    s3 = s3 + ",\"ctor_spoof_msg\":" + jopt_str(ctor_spoof_err.has_msg, ctor_spoof_err.message)
+    s3 = s3 + ",\"ctor_str_prim_msg\":" + jopt_str(ctor_str_prim_err.has_msg, ctor_str_prim_err.message)
+    s3 = s3 + ",\"name_base_ok\":" + bstr(name_base_ok)
+    s3 = s3 + ",\"name_sub_ok\":" + bstr(name_sub_ok)
+    s3 = s3 + ",\"name_fake_ok\":" + bstr(name_fake_ok)
+    s3 = s3 + ",\"name_spoof_msg\":" + jopt_str(name_spoof_err.has_msg, name_spoof_err.message)
+    s3 = s3 + ",\"name_null_proto_msg\":" + jopt_str(name_null_proto_err.has_msg, name_null_proto_err.message)
+    s3 = s3 + ",\"name_str_prim_ok\":" + bstr(name_str_prim_ok)
+    s3 = s3 + ",\"name_req_null_msg\":" + jopt_str(name_req_null_err.has_msg, name_req_null_err.message)
+    trace_raw(c, 3, "is_ctor_name_proto_and_spoof", s3)
+
+    // Step 4: never, boolean, function, formatters
+    var s_never = schema_never()
+    var never_null = s_never.call(JsVal.of_null())
+    var never_undef = s_never.call(JsVal.of_undefined())
+    var never_zero_err = run_call_captured(s_never, JsVal.of_int(0), eopts)
+    var never_empty_err = run_call_captured(s_never, JsVal.of_str(""), eopts)
+    var never_req_null_err = run_call_captured(s_never.required_default(), JsVal.of_null(), eopts)
+
+    var s_bool = schema_boolean()
+    var bool_true = s_bool.call(JsVal.of_bool(true))
+    var bool_false = s_bool.call(JsVal.of_bool(false))
+    var bool_zero_err = run_call_captured(s_bool, JsVal.of_int(0), eopts)
+    var bool_str_err = run_call_captured(s_bool, JsVal.of_str("true"), eopts)
+
+    var s_func = schema_function()
+    var sample_fn = make_sample_fn(50, "sampleFn")
+    var func_ok = s_func.call(sample_fn.share()).same_ref(sample_fn.share())
+    var func_obj_err = run_call_captured(s_func, JsVal.of_object(), eopts)
+
+    var bits_arg = JsVal.of_object()
+    bits_arg.set_str("a", JsVal.of_int(1))
+    var s4 = "\"never_null_is_null\":" + bstr(never_null.tag() == JsVal.of_null().tag())
+    s4 = s4 + ",\"never_undef_is_undef\":" + bstr(never_undef.tag() == JsVal.of_undefined().tag())
+    s4 = s4 + ",\"never_zero_msg\":" + jopt_str(never_zero_err.has_msg, never_zero_err.message)
+    s4 = s4 + ",\"never_empty_msg\":" + jopt_str(never_empty_err.has_msg, never_empty_err.message)
+    s4 = s4 + ",\"never_req_null_msg\":" + jopt_str(never_req_null_err.has_msg, never_req_null_err.message)
+    s4 = s4 + ",\"bool_true\":" + jval_json(bool_true)
+    s4 = s4 + ",\"bool_false\":" + jval_json(bool_false)
+    s4 = s4 + ",\"bool_zero_msg\":" + jopt_str(bool_zero_err.has_msg, bool_zero_err.message)
+    s4 = s4 + ",\"bool_str_msg\":" + jopt_str(bool_str_err.has_msg, bool_str_err.message)
+    s4 = s4 + ",\"func_ok\":" + bstr(func_ok)
+    s4 = s4 + ",\"func_obj_msg\":" + jopt_str(func_obj_err.has_msg, func_obj_err.message)
+    s4 = s4 + ",\"fmt_never\":" + jstr(s_never.to_string(false))
+    s4 = s4 + ",\"fmt_string\":" + jstr(schema_string().to_string(false))
+    s4 = s4 + ",\"fmt_number\":" + jstr(schema_number().to_string(false))
+    s4 = s4 + ",\"fmt_boolean\":" + jstr(s_bool.to_string(false))
+    s4 = s4 + ",\"fmt_bitset\":" + jstr(schema_bitset(bits_arg).to_string(false))
+    s4 = s4 + ",\"fmt_function\":" + jstr(s_func.to_string(false))
+    s4 = s4 + ",\"fmt_const_str\":" + jstr(schema_const(JsVal.of_str("a\"b")).to_string(false))
+    s4 = s4 + ",\"fmt_const_num\":" + jstr(schema_const(JsVal.of_int(7)).to_string(false))
+    s4 = s4 + ",\"fmt_is_ctor\":" + jstr(s_is_ctor.to_string(false))
+    s4 = s4 + ",\"fmt_is_name\":" + jstr(s_is_name.to_string(false))
+    trace_raw(c, 4, "never_boolean_function_and_formatters", s4)
+
+    case_pass(c)
+}
+
+fn case_2_v02_number_step_range_and_string_pattern() void {
+    var c = "case_2_v02_number_step_range_and_string_pattern"
+    var eopts = SchemaOptions.empty()
+
+    // Step 1: decimal step from min, negative step, step(0)
+    var s_step = schema_number().min_f64(0.1d).step_f64(0.2d)
+    var step_01 = s_step.call(JsVal.of_float(0.1d))
+    var step_03 = s_step.call(JsVal.of_float(0.3d))
+    var step_05 = s_step.call(JsVal.of_float(0.5d))
+    var step_02_err = run_call_captured(s_step, JsVal.of_float(0.2d), eopts)
+    var step_00_err = run_call_captured(s_step, JsVal.of_int(0), eopts)
+    var step_str_err = run_call_captured(s_step, JsVal.of_str("0.3"), eopts)
+
+    var s_neg_step = schema_number().min_f64(0.1d).step_f64(-0.2d)
+    var neg_step_03 = s_neg_step.call(JsVal.of_float(0.3d))
+    var neg_step_02_err = run_call_captured(s_neg_step, JsVal.of_float(0.2d), eopts)
+
+    var s_zero_step = schema_number().step_int(0)
+    var zero_step_val = s_zero_step.call(JsVal.of_float(0.123d))
+
+    var s1 = "\"step_01\":" + jval_json(step_01)
+    s1 = s1 + ",\"step_03\":" + jval_json(step_03)
+    s1 = s1 + ",\"step_05\":" + jval_json(step_05)
+    s1 = s1 + ",\"step_02_msg\":" + jopt_str(step_02_err.has_msg, step_02_err.message)
+    s1 = s1 + ",\"step_00_msg\":" + jopt_str(step_00_err.has_msg, step_00_err.message)
+    s1 = s1 + ",\"step_str_msg\":" + jopt_str(step_str_err.has_msg, step_str_err.message)
+    s1 = s1 + ",\"neg_step_03\":" + jval_json(neg_step_03)
+    s1 = s1 + ",\"neg_step_02_msg\":" + jopt_str(neg_step_02_err.has_msg, neg_step_02_err.message)
+    s1 = s1 + ",\"zero_step_val\":" + jval_json(zero_step_val)
+    trace_raw(c, 1, "number_step_decimal_neg_and_zero", s1)
+
+    // Step 2: scientific notation, bounds priority, NaN / Infinity
+    var s_sci = schema_number().step_f64(0.0000001d)
+    var sci1 = run_call_captured(s_sci, JsVal.of_float(0.0000001d), eopts)
+    var sci2 = run_call_captured(s_sci, JsVal.of_float(0.0000002d), eopts)
+    var sci3 = run_call_captured(s_sci, JsVal.of_float(0.0000003d), eopts)
+
+    var s_sci_min = schema_number().min_f64(0.0000001d).step_f64(0.1d)
+    var sci_min_ok = run_call_captured(s_sci_min, JsVal.of_float(0.0000001d), eopts)
+    var sci_min_bad = run_call_captured(s_sci_min, JsVal.of_float(0.1d), eopts)
+
+    var s_big = schema_number().step_f64(1000000000000000000000.0d)
+    var big_ok = run_call_captured(s_big, JsVal.of_float(2000000000000000000000.0d), eopts)
+
+    var s_inv_bounds = schema_number().min_int(10).max_int(5)
+    var inv_bounds_err = run_call_captured(s_inv_bounds, JsVal.of_int(7), eopts)
+
+    var nan_plain = schema_number().call(JsVal.of_nan())
+    var nan_step_err = run_call_captured(schema_number().step_int(1), JsVal.of_nan(), eopts)
+    var pos_inf_err = run_call_captured(schema_number().max_int(10), JsVal.of_pos_inf(), eopts)
+    var neg_inf_err = run_call_captured(schema_number().min_int(0), JsVal.of_neg_inf(), eopts)
+
+    var s2 = "\"sci1_ok\":" + bstr(sci1.ok)
+    s2 = s2 + ",\"sci2_ok\":" + bstr(sci2.ok)
+    s2 = s2 + ",\"sci3_ok\":" + bstr(sci3.ok)
+    s2 = s2 + ",\"sci3_msg\":" + jopt_str(sci3.has_msg, sci3.message)
+    s2 = s2 + ",\"sci_min_ok\":" + bstr(sci_min_ok.ok)
+    s2 = s2 + ",\"sci_min_bad_ok\":" + bstr(sci_min_bad.ok)
+    s2 = s2 + ",\"big_step_ok\":" + bstr(big_ok.ok)
+    s2 = s2 + ",\"inv_bounds_msg\":" + jopt_str(inv_bounds_err.has_msg, inv_bounds_err.message)
+    s2 = s2 + ",\"nan_plain_is_nan\":" + bstr(nan_plain.is_nan())
+    s2 = s2 + ",\"nan_step_msg\":" + jopt_str(nan_step_err.has_msg, nan_step_err.message)
+    s2 = s2 + ",\"pos_inf_msg\":" + jopt_str(pos_inf_err.has_msg, pos_inf_err.message)
+    s2 = s2 + ",\"neg_inf_msg\":" + jopt_str(neg_inf_err.has_msg, neg_inf_err.message)
+    trace_raw(c, 2, "number_scientific_bounds_and_specials", s2)
+
+    // Step 3: natural & percent
+    var s_nat = schema_natural()
+    var nat0 = s_nat.call(JsVal.of_int(0))
+    var nat42 = s_nat.call(JsVal.of_int(42))
+    var nat_neg_err = run_call_captured(s_nat, JsVal.of_int(-1), eopts)
+    var nat_frac_err = run_call_captured(s_nat, JsVal.of_float(1.5d), eopts)
+
+    var s_pct = schema_percent()
+    var pct0 = s_pct.call(JsVal.of_int(0))
+    var pct29 = s_pct.call(JsVal.of_float(0.29d))
+    var pct57 = s_pct.call(JsVal.of_float(0.57d))
+    var pct1 = s_pct.call(JsVal.of_int(1))
+    var pct_hi_err = run_call_captured(s_pct, JsVal.of_float(1.01d), eopts)
+    var pct_lo_err = run_call_captured(s_pct, JsVal.of_float(-0.01d), eopts)
+    var pct_step_err = run_call_captured(s_pct, JsVal.of_float(0.005d), eopts)
+
+    var s3 = "\"nat_meta_step\":" + jval_json(s_nat.meta().get_step())
+    s3 = s3 + ",\"nat_meta_min\":" + jval_json(s_nat.meta().get_min())
+    s3 = s3 + ",\"nat_0\":" + jval_json(nat0)
+    s3 = s3 + ",\"nat_42\":" + jval_json(nat42)
+    s3 = s3 + ",\"nat_neg_msg\":" + jopt_str(nat_neg_err.has_msg, nat_neg_err.message)
+    s3 = s3 + ",\"nat_frac_msg\":" + jopt_str(nat_frac_err.has_msg, nat_frac_err.message)
+    s3 = s3 + ",\"pct_meta_step\":" + jval_json(s_pct.meta().get_step())
+    s3 = s3 + ",\"pct_meta_min\":" + jval_json(s_pct.meta().get_min())
+    s3 = s3 + ",\"pct_meta_max\":" + jval_json(s_pct.meta().get_max())
+    s3 = s3 + ",\"pct_meta_role\":" + jval_json(s_pct.meta().get_role())
+    s3 = s3 + ",\"pct_0\":" + jval_json(pct0)
+    s3 = s3 + ",\"pct_29\":" + jval_json(pct29)
+    s3 = s3 + ",\"pct_57\":" + jval_json(pct57)
+    s3 = s3 + ",\"pct_1\":" + jval_json(pct1)
+    s3 = s3 + ",\"pct_hi_msg\":" + jopt_str(pct_hi_err.has_msg, pct_hi_err.message)
+    s3 = s3 + ",\"pct_lo_msg\":" + jopt_str(pct_lo_err.has_msg, pct_lo_err.message)
+    s3 = s3 + ",\"pct_step_msg\":" + jopt_str(pct_step_err.has_msg, pct_step_err.message)
+    trace_raw(c, 3, "natural_and_percent", s3)
+
+    // Step 4: string UTF-16 length, pattern priority & flags, role/extra
+    var smile = char.from_codepoint(128512).to(Str)
+    var two_smiles = smile.clone() + smile.clone()
+    var s_max1 = schema_string().max_int(1)
+    var s_exact2 = schema_string().min_int(2).max_int(2)
+    var s_both_fail = schema_string().pattern(JsVal.of_regexp("^[a-z]+$", "i")).max_int(1)
+    var mask_obj = JsVal.of_object()
+    mask_obj.set_str("mask", JsVal.of_bool(true))
+    var s_role = schema_string().role("secret", mask_obj)
+
+    var max1_err = run_call_captured(s_max1, JsVal.of_str(smile.clone()), eopts)
+    var exact2_ok = s_exact2.call(JsVal.of_str(smile.clone()))
+    var both_fail_err = run_call_captured(s_both_fail, JsVal.of_str(two_smiles), eopts)
+
+    var flag_i_ok = schema_string().pattern(JsVal.of_regexp("^abc$", "i")).call(JsVal.of_str("AbC"))
+    var flag_i_no = run_call_captured(schema_string().pattern(JsVal.of_regexp("^abc$", "")), JsVal.of_str("AbC"), eopts)
+    var nl_sample = "foo\nbar"
+    var flag_m_ok = schema_string().pattern(JsVal.of_regexp("^bar$", "m")).call(JsVal.of_str(nl_sample))
+    var flag_m_no = run_call_captured(schema_string().pattern(JsVal.of_regexp("^bar$", "")), JsVal.of_str(nl_sample), eopts)
+    var s_sample = "a\nb"
+    var flag_s_ok = schema_string().pattern(JsVal.of_regexp("^a.b$", "s")).call(JsVal.of_str(s_sample))
+    var flag_s_no = run_call_captured(schema_string().pattern(JsVal.of_regexp("^a.b$", "")), JsVal.of_str(s_sample), eopts)
+    var flag_u_ok = schema_string().pattern(JsVal.of_regexp("^.$", "u")).call(JsVal.of_str(smile.clone()))
+    var flag_u_no = run_call_captured(schema_string().pattern(JsVal.of_regexp("^.$", "")), JsVal.of_str(smile.clone()), eopts)
+    var flag_y_ok = schema_string().pattern(JsVal.of_regexp("foo", "y")).call(JsVal.of_str("foobar"))
+    var flag_y_no = run_call_captured(schema_string().pattern(JsVal.of_regexp("foo", "y")), JsVal.of_str("barfoo"), eopts)
+
+    var s4 = "\"max1_msg\":" + jopt_str(max1_err.has_msg, max1_err.message)
+    s4 = s4 + ",\"exact2_ok\":" + bstr(exact2_ok.as_str() == smile)
+    s4 = s4 + ",\"both_fail_msg\":" + jopt_str(both_fail_err.has_msg, both_fail_err.message)
+    s4 = s4 + ",\"pattern_meta\":" + jval_json(s_both_fail.meta().get_pattern())
+    s4 = s4 + ",\"role_meta_role\":" + jval_json(s_role.meta().get_role())
+    s4 = s4 + ",\"role_meta_extra\":" + jval_json(s_role.meta().get_extra())
+    s4 = s4 + ",\"flag_i_ok\":" + jval_json(flag_i_ok)
+    s4 = s4 + ",\"flag_i_no_msg\":" + jopt_str(flag_i_no.has_msg, flag_i_no.message)
+    s4 = s4 + ",\"flag_m_ok\":" + jval_json(flag_m_ok)
+    s4 = s4 + ",\"flag_m_no_msg\":" + jopt_str(flag_m_no.has_msg, flag_m_no.message)
+    s4 = s4 + ",\"flag_s_ok\":" + jval_json(flag_s_ok)
+    s4 = s4 + ",\"flag_s_no_msg\":" + jopt_str(flag_s_no.has_msg, flag_s_no.message)
+    s4 = s4 + ",\"flag_u_ok\":" + bstr(flag_u_ok.as_str() == smile)
+    s4 = s4 + ",\"flag_u_no_msg\":" + jopt_str(flag_u_no.has_msg, flag_u_no.message)
+    s4 = s4 + ",\"flag_y_ok\":" + jval_json(flag_y_ok)
+    s4 = s4 + ",\"flag_y_no_msg\":" + jopt_str(flag_y_no.has_msg, flag_y_no.message)
+    trace_raw(c, 4, "string_utf16_pattern_priority_and_flags", s4)
+
+    case_pass(c)
+}
+
+fn jstr_array(xs List<Str>) Str {
+    var out = "["
+    var i = 0
+    while i < xs.len() {
+        if i > 0 { out = out + "," }
+        out = out + jstr(xs.get(i).clone())
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn make_str_arr2(a Str, b Str) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(a))
+    arr.arr_push(JsVal.of_str(b))
+    return arr
+}
+
+fn case_3_v03_bitset_and_const_identity() void {
+    var c = "case_3_v03_bitset_and_const_identity"
+    var eopts = SchemaOptions.empty()
+
+    var raw_bits = JsVal.of_object()
+    raw_bits.set_str("a", JsVal.of_int(1))
+    raw_bits.set_str("b", JsVal.of_int(2))
+    raw_bits.set_str("c", JsVal.of_int(4))
+    raw_bits.set_str("badStr", JsVal.of_str("x"))
+    raw_bits.set_str("badBool", JsVal.of_bool(true))
+    raw_bits.set_str("badNull", JsVal.of_null())
+
+    var s_bits = schema_bitset(raw_bits)
+    var bit_keys = s_bits.raw.get_str("bits").own_enumerable_string_keys()
+
+    var arr_ax = make_str_arr2("a", "x")
+    var res_ax = schema_resolve(arr_ax.share(), s_bits, eopts)
+    var arr_dup = JsVal.of_array()
+    arr_dup.arr_push(JsVal.of_str("b"))
+    arr_dup.arr_push(JsVal.of_str("a"))
+    arr_dup.arr_push(JsVal.of_str("b"))
+    arr_dup.arr_push(JsVal.of_str("x"))
+    var res_dup = schema_resolve(arr_dup, s_bits, eopts)
+    var res_zero = schema_resolve(JsVal.of_int(0), s_bits, eopts)
+    var res_empty = schema_resolve(JsVal.of_array(), s_bits, eopts)
+    var arr_unk = JsVal.of_array()
+    arr_unk.arr_push(JsVal.of_str("x"))
+    var res_unk = schema_resolve(arr_unk, s_bits, eopts)
+    var res_undef = schema_resolve(JsVal.of_undefined(), s_bits, eopts)
+    var res_num3 = schema_resolve(JsVal.of_int(3), s_bits, eopts)
+    var res_num5 = schema_resolve(JsVal.of_int(5), s_bits, eopts)
+
+    var s1 = "\"bit_keys\":" + jstr_array(bit_keys)
+    s1 = s1 + ",\"default_val\":" + jval_json(s_bits.meta().get_default())
+    s1 = s1 + ",\"ax_len\":" + res_ax.tuple_len().to(Str)
+    s1 = s1 + ",\"ax_val\":" + jval_json(res_ax.value.share())
+    s1 = s1 + ",\"ax_adapted\":" + jval_json(res_ax.adapted.share())
+    s1 = s1 + ",\"ax_same_ref\":" + bstr(res_ax.adapted.same_ref(arr_ax.share()))
+    s1 = s1 + ",\"dup_len\":" + res_dup.tuple_len().to(Str)
+    s1 = s1 + ",\"dup_val\":" + jval_json(res_dup.value.share())
+    s1 = s1 + ",\"dup_adapted\":" + jval_json(res_dup.adapted.share())
+    s1 = s1 + ",\"zero_len\":" + res_zero.tuple_len().to(Str)
+    s1 = s1 + ",\"zero_val\":" + jval_json(res_zero.value.share())
+    s1 = s1 + ",\"empty_len\":" + res_empty.tuple_len().to(Str)
+    s1 = s1 + ",\"empty_val\":" + jval_json(res_empty.value.share())
+    s1 = s1 + ",\"unk_len\":" + res_unk.tuple_len().to(Str)
+    s1 = s1 + ",\"unk_val\":" + jval_json(res_unk.value.share())
+    s1 = s1 + ",\"undef_len\":" + res_undef.tuple_len().to(Str)
+    s1 = s1 + ",\"undef_val\":" + jval_json(res_undef.value.share())
+    s1 = s1 + ",\"num3_len\":" + res_num3.tuple_len().to(Str)
+    s1 = s1 + ",\"num3_val\":" + jval_json(res_num3.value.share())
+    s1 = s1 + ",\"num3_adapted\":" + jval_json(res_num3.adapted.share())
+    s1 = s1 + ",\"num5_len\":" + res_num5.tuple_len().to(Str)
+    s1 = s1 + ",\"num5_val\":" + jval_json(res_num5.value.share())
+    s1 = s1 + ",\"num5_adapted\":" + jval_json(res_num5.adapted.share())
+    trace_raw(c, 1, "bitset_filter_tuples_and_order", s1)
+
+    // Step 2: custom default(3), errors, 32-bit negative bit
+    var s_bits_def3 = s_bits.default_val(JsVal.of_int(3))
+    var def3_num3 = schema_resolve(JsVal.of_int(3), s_bits_def3, eopts)
+    var def3_arr = schema_resolve(make_str_arr2("b", "a"), s_bits_def3, eopts)
+    var def3_zero = schema_resolve(JsVal.of_int(0), s_bits_def3, eopts)
+
+    var p_flags = JsVal.of_array()
+    p_flags.arr_push(JsVal.of_str("flags"))
+    var f_opts = SchemaOptions.empty().with_replaced_path(p_flags)
+    var bad_el_arr = JsVal.of_array()
+    bad_el_arr.arr_push(JsVal.of_str("a"))
+    bad_el_arr.arr_push(JsVal.of_int(123))
+    var non_str_err = run_resolve_captured(bad_el_arr, s_bits, f_opts)
+    var bad_type_err = run_resolve_captured(JsVal.of_str("a"), s_bits, f_opts)
+
+    var high_bits = JsVal.of_object()
+    high_bits.set_str("low", JsVal.of_int(1))
+    high_bits.set_str("high", JsVal.of_float(-2147483648.0d))
+    var s_high = schema_bitset(high_bits)
+    var res_high_arr = schema_resolve(make_str_arr2("low", "high"), s_high, eopts)
+    var res_high_num = schema_resolve(JsVal.of_float(-2147483647.0d), s_high, eopts)
+
+    var s2 = "\"def3_num3_len\":" + def3_num3.tuple_len().to(Str)
+    s2 = s2 + ",\"def3_num3_val\":" + jval_json(def3_num3.value.share())
+    s2 = s2 + ",\"def3_arr_len\":" + def3_arr.tuple_len().to(Str)
+    s2 = s2 + ",\"def3_arr_val\":" + jval_json(def3_arr.value.share())
+    s2 = s2 + ",\"def3_zero_len\":" + def3_zero.tuple_len().to(Str)
+    s2 = s2 + ",\"def3_zero_val\":" + jval_json(def3_zero.value.share())
+    s2 = s2 + ",\"def3_zero_adapted\":" + jval_json(def3_zero.adapted.share())
+    s2 = s2 + ",\"non_str_msg\":" + jopt_str(non_str_err.has_msg, non_str_err.message)
+    s2 = s2 + ",\"non_str_ve\":" + bstr(non_str_err.is_ve)
+    s2 = s2 + ",\"bad_type_msg\":" + jopt_str(bad_type_err.has_msg, bad_type_err.message)
+    s2 = s2 + ",\"high_arr_val\":" + jval_json(res_high_arr.value.share())
+    s2 = s2 + ",\"high_num_adapted\":" + jval_json(res_high_num.adapted.share())
+    trace_raw(c, 2, "bitset_custom_default_errors_and_32bit", s2)
+
+    // Step 3: const object identity
+    var orig_def = JsVal.of_object()
+    orig_def.set_str("k", JsVal.of_int(1))
+    var n_arr1 = JsVal.of_array()
+    n_arr1.arr_push(JsVal.of_int(2))
+    n_arr1.arr_push(JsVal.of_int(3))
+    orig_def.set_str("nested", n_arr1)
+
+    var input_copy = JsVal.of_object()
+    input_copy.set_str("k", JsVal.of_int(1))
+    var n_arr2 = JsVal.of_array()
+    n_arr2.arr_push(JsVal.of_int(2))
+    n_arr2.arr_push(JsVal.of_int(3))
+    input_copy.set_str("nested", n_arr2)
+
+    var s_const_obj = schema_const(orig_def.share())
+    var const_res = schema_resolve(input_copy.share(), s_const_obj, eopts)
+
+    var wrong_copy = JsVal.of_object()
+    wrong_copy.set_str("k", JsVal.of_int(2))
+    var n_arr3 = JsVal.of_array()
+    n_arr3.arr_push(JsVal.of_int(2))
+    n_arr3.arr_push(JsVal.of_int(3))
+    wrong_copy.set_str("nested", n_arr3)
+    var p_cfg = JsVal.of_array()
+    p_cfg.arr_push(JsVal.of_str("cfg"))
+    var cfg_opts = SchemaOptions.empty().with_replaced_path(p_cfg)
+    var const_mismatch = run_resolve_captured(wrong_copy, s_const_obj, cfg_opts)
+
+    var s3 = "\"len\":" + const_res.tuple_len().to(Str)
+    s3 = s3 + ",\"same_as_def\":" + bstr(const_res.value.same_ref(orig_def.share()))
+    s3 = s3 + ",\"same_as_input\":" + bstr(const_res.value.same_ref(input_copy.share()))
+    s3 = s3 + ",\"mismatch_msg\":" + jopt_str(const_mismatch.has_msg, const_mismatch.message)
+    s3 = s3 + ",\"mismatch_ve\":" + bstr(const_mismatch.is_ve)
+    trace_raw(c, 3, "const_object_identity", s3)
+
+    case_pass(c)
+}
+
+fn main() {
+    case_1_v01_from_never_const_is_and_formatters()
+    case_2_v02_number_step_range_and_string_pattern()
+    case_3_v03_bitset_and_const_identity()
+    print("ALL_SPEC_PASS|3")
+}

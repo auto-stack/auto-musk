@@ -424,6 +424,39 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_3_v03_error_paths_spoof_and_loose_boundaries", (1, 2, 3, 4, 5)),
         ),
     ),
+    "019": PlanSpec(
+        plan_id="019",
+        lock_key="019",
+        map_rel="upstream/maps/vendor/schemastery/src/index.toml",
+        target_module="index",
+        target_rel="vendor/schemastery/src/index.at",
+        test_rel="vendor/schemastery/tests/schema-primitives.spec.at",
+        upstream_filter="@deepseek-ai/schemastery...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/schemastery",
+        tsconfig_expected_path="./vendor/schemastery/src",
+        expected_vitest_count=0,
+        expected_auto_cases=3,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/schema-primitives.ts",
+        type_probe_rel="tools/dsh/probes/schema-primitives-types.ts",
+        upstream_license_rel="vendor/schemastery/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+        ),
+        ts_use_rc_loader=True,
+        expected_case_steps=(
+            ("case_1_v01_from_never_const_is_and_formatters", (1, 2, 3, 4)),
+            ("case_2_v02_number_step_range_and_string_pattern", (1, 2, 3, 4)),
+            ("case_3_v03_bitset_and_const_identity", (1, 2, 3)),
+        ),
+    ),
 }
 
 
@@ -1510,7 +1543,18 @@ def verify_symbol_presence(
                 tail_b = r"\b" if (up_leaf and (up_leaf[-1].isalnum() or up_leaf[-1] == "_")) else ""
                 if not re.search(rf"{lead_b}{re.escape(up_leaf)}{tail_b}", ts_source):
                     raise VerifyError(f"upstream symbol `{up_full}` not found in pinned `{spec.map_rel}` source")
-            if not re.search(rf"\b{re.escape(tgt_leaf)}\b", auto_source):
+            sym_kind = entry.get("kind", "")
+            if sym_kind in ("fn", "function", "static_fn", "method"):
+                tgt_pat = rf"\b(?:pub\s+)?(?:static\s+)?fn\s+{re.escape(tgt_leaf)}\b"
+            elif sym_kind == "type":
+                tgt_pat = rf"\b(?:pub\s+)?(?:type|spec|enum|fn)\s+{re.escape(tgt_leaf)}\b"
+            elif sym_kind == "global":
+                tgt_pat = rf"\bvar\s+{re.escape(tgt_leaf)}\b"
+            elif sym_kind == "const":
+                tgt_pat = rf"\b(?:pub\s+)?const\s+{re.escape(tgt_leaf)}\b"
+            else:
+                tgt_pat = rf"\b{re.escape(tgt_leaf)}\b"
+            if not re.search(tgt_pat, auto_source):
                 raise VerifyError(f"mapped target symbol `{tgt_full}` missing in `{spec.target_rel}`")
             checked.append(f"{up_full} -> {tgt_full}")
 

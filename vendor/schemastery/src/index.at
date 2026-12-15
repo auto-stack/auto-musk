@@ -1,16 +1,23 @@
-// Pure Auto Schemastery core mirrored from deepseek-harness
+// Pure Auto Schemastery core & primitives mirrored from deepseek-harness
 // `vendor/schemastery/src/index.ts` (blob 6edc132c49e2d0a2d845ddd00a8dae7d2d525380)
 // @ 9c2670d3bce5275e0d1610272958121af87787bb.
-// PLAN-018 covers lines 1-308, 460-463, 485-487, 511-555, 649-651, 875-923,
-// line 932 (`any` formatter), and default Schema constructor/export surface.
+// PLAN-018 covers core; PLAN-019 covers lines 385-400, 415-421, 464-479,
+// 556-575, 588-595, 653-757, 924-939 & defineMethod branches.
 
 use cosmokit.index.Dict
 use cosmokit.index.JsKey
 use cosmokit.index.JsSymbol
 use cosmokit.index.JsVal
 use cosmokit.index.clone
+use cosmokit.index.deep_equal_loose
 use cosmokit.index.is_non_nullable
 use cosmokit.index.is_nullable
+use cosmokit.index.js_builtin_ctor
+use cosmokit.index.js_get_prototype_of
+use cosmokit.index.js_instanceof
+use cosmokit.index.js_number_to_string
+use cosmokit.index.pick
+use cosmokit.index.str_to_utf16
 
 // Schema mode tags matching `SchemaMode` ('plain' | 'defined' | 'volatile' | 'volatile-defined').
 pub const MODE_PLAIN int = 0
@@ -294,6 +301,30 @@ pub type SchemaMeta {
     fn get_default() JsVal {
         return .raw.get_str("default")
     }
+
+    fn get_min() JsVal {
+        return .raw.get_str("min")
+    }
+
+    fn get_max() JsVal {
+        return .raw.get_str("max")
+    }
+
+    fn get_step() JsVal {
+        return .raw.get_str("step")
+    }
+
+    fn get_role() JsVal {
+        return .raw.get_str("role")
+    }
+
+    fn get_extra() JsVal {
+        return .raw.get_str("extra")
+    }
+
+    fn get_pattern() JsVal {
+        return .raw.get_str("pattern")
+    }
 }
 
 pub type StandardIssue {
@@ -389,10 +420,14 @@ pub type Schema {
         _schemastery_index = _schemastery_index + 1
         // Non-enumerable `uid` matching `Object.defineProperty(schema, 'uid', { value: ... })`.
         schema_obj.set_prop_desc(JsKey.str("uid"), JsVal.of_int(uid), false, false, false)
-        var undef_tag = JsVal.of_undefined().tag()
         var has_meta = schema_obj.has_own(JsKey.str("meta"))
-        if !has_meta || schema_obj.get_str("meta").tag() == undef_tag {
+        if !has_meta {
             schema_obj.set_str("meta", JsVal.of_object())
+        } else {
+            var mv = schema_obj.get_str("meta")
+            if mv.is_falsy() {
+                schema_obj.set_str("meta", JsVal.of_object())
+            }
         }
         _schemas_by_uid.push(schema_obj.raw)
         return Schema {
@@ -494,6 +529,64 @@ pub type Schema {
     fn default_val(item JsVal) Schema {
         return self.extra("default", item)
     }
+
+    fn min(item JsVal) Schema {
+        return self.extra("min", item)
+    }
+
+    fn min_int(n int) Schema {
+        return self.extra("min", JsVal.of_int(n))
+    }
+
+    fn min_f64(x f64) Schema {
+        return self.extra("min", JsVal.of_float(x))
+    }
+
+    fn max(item JsVal) Schema {
+        return self.extra("max", item)
+    }
+
+    fn max_int(n int) Schema {
+        return self.extra("max", JsVal.of_int(n))
+    }
+
+    fn max_f64(x f64) Schema {
+        return self.extra("max", JsVal.of_float(x))
+    }
+
+    fn step(item JsVal) Schema {
+        return self.extra("step", item)
+    }
+
+    fn step_int(n int) Schema {
+        return self.extra("step", JsVal.of_int(n))
+    }
+
+    fn step_f64(x f64) Schema {
+        return self.extra("step", JsVal.of_float(x))
+    }
+
+    fn role(role_name Str, extra_val JsVal) Schema {
+        var raw_copy = .raw.share()
+        var next_s = Schema.from_options(raw_copy)
+        var next_meta = next_s.raw.get_str("meta").shallow_clone()
+        next_meta.set_str("role", JsVal.of_str(role_name))
+        next_meta.set_str("extra", extra_val)
+        next_s.raw.set_str("meta", next_meta)
+        return next_s
+    }
+
+    fn role_only(role_name Str) Schema {
+        return self.role(role_name, JsVal.of_undefined())
+    }
+
+    fn pattern(regexp JsVal) Schema {
+        var keys = List<JsKey>.new()
+        keys.push(JsKey.str("source"))
+        keys.push(JsKey.str("flags"))
+        var picked = pick(regexp, true, keys, false)
+        return self.extra("pattern", picked)
+    }
 }
 
 pub type TypedSchema<S, T, M> {
@@ -531,9 +624,25 @@ var _formatter_names List<Str> = List<Str>.new()
 var _formatter_kinds List<int> = List<int>.new()
 
 const RESOLVER_ANY int = 1
+const RESOLVER_NEVER int = 2
+const RESOLVER_CONST int = 3
+const RESOLVER_STRING int = 4
+const RESOLVER_NUMBER int = 5
+const RESOLVER_BOOLEAN int = 6
+const RESOLVER_BITSET int = 7
+const RESOLVER_FUNCTION int = 8
+const RESOLVER_IS int = 9
 const RESOLVER_CUSTOM int = 100
 
 const FORMATTER_ANY int = 1
+const FORMATTER_NEVER int = 2
+const FORMATTER_CONST int = 3
+const FORMATTER_STRING int = 4
+const FORMATTER_NUMBER int = 5
+const FORMATTER_BOOLEAN int = 6
+const FORMATTER_BITSET int = 7
+const FORMATTER_FUNCTION int = 8
+const FORMATTER_IS int = 9
 
 var _validation_error_proto_ready bool = false
 var _validation_error_proto_slot List<dynamic> = List<dynamic>.new()
@@ -724,8 +833,1118 @@ fn default_resolver_stub(type_name Str, data JsVal, schema Schema, options Schem
     return ResolveResult.single(data)
 }
 
+fn digit_char_str(d int) Str {
+    if d == 0 { return "0" }
+    if d == 1 { return "1" }
+    if d == 2 { return "2" }
+    if d == 3 { return "3" }
+    if d == 4 { return "4" }
+    if d == 5 { return "5" }
+    if d == 6 { return "6" }
+    if d == 7 { return "7" }
+    if d == 8 { return "8" }
+    return "9"
+}
+
+fn hex_nibble_lower(v int) Str {
+    if v < 10 { return digit_char_str(v) }
+    if v == 10 { return "a" }
+    if v == 11 { return "b" }
+    if v == 12 { return "c" }
+    if v == 13 { return "d" }
+    if v == 14 { return "e" }
+    return "f"
+}
+
+fn json_stringify_str(s Str) Str {
+    var out = "\""
+    var units = str_to_utf16(s)
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        if u == 34 {
+            out = out + "\\\""
+        } else if u == 92 {
+            out = out + "\\\\"
+        } else if u == 8 {
+            out = out + "\\b"
+        } else if u == 12 {
+            out = out + "\\f"
+        } else if u == 10 {
+            out = out + "\\n"
+        } else if u == 13 {
+            out = out + "\\r"
+        } else if u == 9 {
+            out = out + "\\t"
+        } else if u < 32 {
+            var b3 = u % 16
+            var r1 = u / 16
+            var b2 = r1 % 16
+            out = out + "\\u00" + hex_nibble_lower(b2) + hex_nibble_lower(b3)
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn regexp_display_source(src Str) Str {
+    if src == "" {
+        return "(?:)"
+    }
+    return src.clone()
+}
+
+fn js_val_to_error_str_depth(v JsVal, depth int) Str {
+    var t = v.tag()
+    if t == JsVal.of_undefined().tag() { return "undefined" }
+    if t == JsVal.of_null().tag() { return "null" }
+    if t == JsVal.of_bool(true).tag() {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if v.is_nan() { return "NaN" }
+    if v.is_pos_inf() { return "Infinity" }
+    if v.is_neg_inf() { return "-Infinity" }
+    if t == JsVal.of_neg_zero().tag() { return "0" }
+    if v.is_finite_number() {
+        return js_number_to_string(v.as_f64())
+    }
+    if t == JsVal.of_str("").tag() {
+        return v.as_str()
+    }
+    if t == JsVal.of_symbol(JsSymbol.for_key("")).tag() {
+        return v.as_sym().label()
+    }
+    if t == JsVal.of_func(0, "").tag() {
+        return "function " + v.func_name() + "() { [native code] }"
+    }
+    if t == JsVal.of_array().tag() {
+        if depth >= 4 {
+            return ""
+        }
+        var out = ""
+        var i = 0
+        var n = v.arr_len()
+        while i < n {
+            if i > 0 {
+                out = out + ","
+            }
+            if v.arr_has_slot(i) {
+                var el = v.arr_get(i)
+                if is_non_nullable(el.share()) {
+                    out = out + js_val_to_error_str_depth(el, depth + 1)
+                }
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if t == JsVal.of_object().tag() {
+        var has_ts = v.has_own(JsKey.str("toString"))
+        if v.has_null_proto() && !has_ts {
+            throw_plain_error("TypeError", "Cannot convert object to primitive value")
+        }
+        var tag = v.to_string_tag()
+        if tag == "RegExp" {
+            return "/" + regexp_display_source(v.regexp_pattern()) + "/" + v.regexp_flags()
+        }
+        return "[object " + tag + "]"
+    }
+    return "[object Object]"
+}
+
+pub fn js_val_to_error_str(v JsVal) Str {
+    return js_val_to_error_str_depth(v, 0)
+}
+
+fn abs_f64(x f64) f64 {
+    if x < 0.0d {
+        return 0.0d - x
+    }
+    return x
+}
+
+fn pow10_f64(exp int) f64 {
+    if exp == 0 {
+        return 1.0d
+    }
+    var pos = exp
+    if pos < 0 {
+        pos = 0 - pos
+    }
+    var p = 1.0d
+    var i = 0
+    while i < pos {
+        p = p * 10.0d
+        i = i + 1
+    }
+    if exp < 0 {
+        return 1.0d / p
+    }
+    return p
+}
+
+fn parse_dec_str_to_f64(s Str) f64 {
+    var n = s.len()
+    var i = 0
+    var neg = false
+    if n > 0 && s.char_at(0).to_codepoint() == 45 {
+        neg = true
+        i = 1
+    }
+    var mant = 0.0d
+    var seen_dot = false
+    var frac_digits = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 46 {
+            seen_dot = true
+        } else if cp >= 48 && cp <= 57 {
+            var d = (cp - 48).to(f64)
+            mant = mant * 10.0d + d
+            if seen_dot {
+                frac_digits = frac_digits + 1
+            }
+        }
+        i = i + 1
+    }
+    var res = mant
+    if frac_digits > 0 {
+        res = mant / pow10_f64(frac_digits)
+    }
+    if neg {
+        return 0.0d - res
+    }
+    return res
+}
+
+fn str_index_of_cp(s Str, target_cp int) int {
+    var n = s.len()
+    var i = 0
+    while i < n {
+        if s.char_at(i).to_codepoint() == target_cp {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn pad_zeros_right(s Str, total_len int) Str {
+    var out = s.clone()
+    while out.len() < total_len {
+        out = out + "0"
+    }
+    return out
+}
+
+fn is_unsigned_decimal_dot_str(s Str) bool {
+    var dot = str_index_of_cp(s, 46)
+    if dot <= 0 || dot + 1 >= s.len() {
+        return false
+    }
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if i != dot {
+            var cp = s.char_at(i).to_codepoint()
+            if cp < 48 || cp > 57 {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn js_num_gt(a JsVal, b JsVal) bool {
+    if a.is_nan() || b.is_nan() { return false }
+    var a_pi = a.is_pos_inf()
+    var b_pi = b.is_pos_inf()
+    var a_ni = a.is_neg_inf()
+    var b_ni = b.is_neg_inf()
+    if a_pi { return !b_pi }
+    if b_pi { return false }
+    if b_ni { return !a_ni }
+    if a_ni { return false }
+    return a.as_f64() > b.as_f64()
+}
+
+fn js_num_lt(a JsVal, b JsVal) bool {
+    if a.is_nan() || b.is_nan() { return false }
+    var a_ni = a.is_neg_inf()
+    var b_ni = b.is_neg_inf()
+    var a_pi = a.is_pos_inf()
+    var b_pi = b.is_pos_inf()
+    if a_ni { return !b_ni }
+    if b_ni { return false }
+    if b_pi { return !a_pi }
+    if a_pi { return false }
+    return a.as_f64() < b.as_f64()
+}
+
+pub fn check_within_range(data JsVal, meta SchemaMeta, description Str, options SchemaOptions, skip_min bool) void {
+    var max_v = meta.get_max()
+    var min_v = meta.get_min()
+    if max_v.tag() == JsVal.of_undefined().tag() {
+        max_v = JsVal.of_pos_inf()
+    }
+    if min_v.tag() == JsVal.of_undefined().tag() {
+        min_v = JsVal.of_neg_inf()
+    }
+    if js_num_gt(data.share(), max_v.share()) {
+        throw_validation_error("expected " + description + " <= " + js_val_to_error_str(max_v) + " but got " + js_val_to_error_str(data), options)
+    }
+    if !skip_min && js_num_lt(data.share(), min_v.share()) {
+        throw_validation_error("expected " + description + " >= " + js_val_to_error_str(min_v) + " but got " + js_val_to_error_str(data), options)
+    }
+}
+
+pub fn decimal_shift(data f64, digits int) f64 {
+    var str = js_number_to_string(data)
+    if str_index_of_cp(str, 101) >= 0 {
+        return data * pow10_f64(digits)
+    }
+    var index = str_index_of_cp(str, 46)
+    if index < 0 {
+        return data * pow10_f64(digits)
+    }
+    var frac = str.slice(index + 1, str.len())
+    var integer = str.slice(0, index)
+    if frac.len() <= digits {
+        return parse_dec_str_to_f64(integer + pad_zeros_right(frac, digits))
+    }
+    return parse_dec_str_to_f64(integer + frac.slice(0, digits) + "." + frac.slice(digits, frac.len()))
+}
+
+pub fn is_multiple_of(data JsVal, min_val JsVal, step_val JsVal) bool {
+    var d_fin = data.is_finite_number()
+    var m_fin = min_val.is_finite_number()
+    if !d_fin || !m_fin || step_val.is_nan() {
+        return false
+    }
+    var d = data.as_f64()
+    var mn = min_val.as_f64()
+    if step_val.is_pos_inf() || step_val.is_neg_inf() {
+        return d == mn
+    }
+    var step = abs_f64(step_val.as_f64())
+    if step == 0.0d {
+        return false
+    }
+    var step_str = js_number_to_string(step)
+    if !is_unsigned_decimal_dot_str(step_str) {
+        return (d - mn) % step == 0.0d
+    }
+    var dot = str_index_of_cp(step_str, 46)
+    var digits = step_str.len() - dot - 1
+    var ds_step = decimal_shift(step, digits)
+    if ds_step == 0.0d {
+        return false
+    }
+    var diff = abs_f64(decimal_shift(d, digits) - decimal_shift(mn, digits))
+    return diff % ds_step == 0.0d
+}
+
+fn js_val_to_u32_i64(v JsVal) i64 {
+    var v_fin = v.is_finite_number()
+    if !v_fin {
+        return 0i64
+    }
+    var x = v.as_f64()
+    if x == 0.0d {
+        return 0i64
+    }
+    var t i64 = x.to(i64)
+    var m i64 = t % 4294967296i64
+    if m < 0i64 {
+        m = m + 4294967296i64
+    }
+    return m
+}
+
+fn u32_i64_to_i32(u i64) int {
+    var m i64 = u % 4294967296i64
+    if m < 0i64 {
+        m = m + 4294967296i64
+    }
+    if m >= 2147483648i64 {
+        m = m - 4294967296i64
+    }
+    return m.to(int)
+}
+
+pub fn js_bit_and32(a int, b int) int {
+    var ua i64 = a.to(i64) % 4294967296i64
+    if ua < 0i64 { ua = ua + 4294967296i64 }
+    var ub i64 = b.to(i64) % 4294967296i64
+    if ub < 0i64 { ub = ub + 4294967296i64 }
+    var res = 0i64
+    var p = 1i64
+    var bit = 0
+    while bit < 32 {
+        if (ua % 2i64) == 1i64 && (ub % 2i64) == 1i64 {
+            res = res + p
+        }
+        ua = ua / 2i64
+        ub = ub / 2i64
+        p = p * 2i64
+        bit = bit + 1
+    }
+    return u32_i64_to_i32(res)
+}
+
+pub fn js_bit_or32(a int, b int) int {
+    var ua i64 = a.to(i64) % 4294967296i64
+    if ua < 0i64 { ua = ua + 4294967296i64 }
+    var ub i64 = b.to(i64) % 4294967296i64
+    if ub < 0i64 { ub = ub + 4294967296i64 }
+    var res = 0i64
+    var p = 1i64
+    var bit = 0
+    while bit < 32 {
+        if (ua % 2i64) == 1i64 || (ub % 2i64) == 1i64 {
+            res = res + p
+        }
+        ua = ua / 2i64
+        ub = ub / 2i64
+        p = p * 2i64
+        bit = bit + 1
+    }
+    return u32_i64_to_i32(res)
+}
+
+// ---- Bounded Pure Auto ECMA RegExp Parser & Backtracking Matcher ----
+const RX_LIT int = 1
+const RX_DOT int = 2
+const RX_BOL int = 3
+const RX_EOL int = 4
+const RX_BOUND int = 5
+const RX_NBOUND int = 6
+const RX_CLASS int = 7
+const RX_SEQ int = 8
+const RX_ALT int = 9
+const RX_REPEAT int = 10
+const RX_LOOK int = 11
+
+const CLS_RANGE int = 1
+const CLS_DIGIT int = 2
+const CLS_NDIGIT int = 3
+const CLS_WORD int = 4
+const CLS_NWORD int = 5
+const CLS_SPACE int = 6
+const CLS_NSPACE int = 7
+
+fn rx_push_node(nodes List<int>, kind int, a1 int, a2 int, a3 int) int {
+    var nid = nodes.len() / 4
+    nodes.push(kind)
+    nodes.push(a1)
+    nodes.push(a2)
+    nodes.push(a3)
+    return nid
+}
+
+fn rx_hex_val(cp int) int {
+    if cp >= 48 && cp <= 57 { return cp - 48 }
+    if cp >= 65 && cp <= 70 { return 10 + (cp - 65) }
+    if cp >= 97 && cp <= 102 { return 10 + (cp - 97) }
+    return -1
+}
+
+fn rx_is_digit(cp int) bool { return cp >= 48 && cp <= 57 }
+
+fn rx_is_word(cp int) bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 95
+}
+
+fn rx_is_space(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 160 || cp == 65279 || cp == 8232 || cp == 8233
+}
+
+fn rx_is_lineterm(cp int) bool {
+    return cp == 10 || cp == 13 || cp == 8232 || cp == 8233
+}
+
+fn rx_fold_ascii(cp int, flag_i bool) int {
+    if flag_i && cp >= 65 && cp <= 90 {
+        return cp + 32
+    }
+    return cp
+}
+
+fn rx_parse_escape_code(pat List<int>, pos_box List<int>) int {
+    var i = pos_box.get(0)
+    if i >= pat.len() {
+        return -1
+    }
+    var cp = pat.get(i)
+    pos_box.set(0, i + 1)
+    if cp == 100 { return -2 }   // \d
+    if cp == 68 { return -3 }    // \D
+    if cp == 119 { return -4 }   // \w
+    if cp == 87 { return -5 }    // \W
+    if cp == 115 { return -6 }   // \s
+    if cp == 83 { return -7 }    // \S
+    if cp == 98 { return -8 }    // \b
+    if cp == 66 { return -9 }    // \B
+    if cp == 110 { return 10 }   // \n
+    if cp == 114 { return 13 }   // \r
+    if cp == 116 { return 9 }    // \t
+    if cp == 102 { return 12 }   // \f
+    if cp == 118 { return 11 }   // \v
+    if cp == 48 { return 0 }     // \0
+    if cp == 120 && i + 2 < pat.len() {
+        var h1 = rx_hex_val(pat.get(i + 1))
+        var h2 = rx_hex_val(pat.get(i + 2))
+        if h1 >= 0 && h2 >= 0 {
+            pos_box.set(0, i + 3)
+            return h1 * 16 + h2
+        }
+    }
+    if cp == 117 && i + 1 < pat.len() {
+        if pat.get(i + 1) == 123 {
+            var j = i + 2
+            var val = 0
+            while j < pat.len() && pat.get(j) != 125 {
+                var hv = rx_hex_val(pat.get(j))
+                if hv < 0 { break }
+                val = val * 16 + hv
+                j = j + 1
+            }
+            if j < pat.len() && pat.get(j) == 125 {
+                pos_box.set(0, j + 1)
+                return val
+            }
+        } else if i + 4 < pat.len() {
+            var d0 = rx_hex_val(pat.get(i + 1))
+            var d1 = rx_hex_val(pat.get(i + 2))
+            var d2 = rx_hex_val(pat.get(i + 3))
+            var d3 = rx_hex_val(pat.get(i + 4))
+            if d0 >= 0 && d1 >= 0 && d2 >= 0 && d3 >= 0 {
+                pos_box.set(0, i + 5)
+                return d0 * 4096 + d1 * 256 + d2 * 16 + d3
+            }
+        }
+    }
+    return cp
+}
+
+fn rx_parse_class(pat List<int>, pos_box List<int>, nodes List<int>, cls_items List<int>) int {
+    var i = pos_box.get(0) + 1
+    var neg = 0
+    if i < pat.len() && pat.get(i) == 94 {
+        neg = 1
+        i = i + 1
+    }
+    pos_box.set(0, i)
+    var cls_start = cls_items.len() / 3
+    var cls_cnt = 0
+    while pos_box.get(0) < pat.len() {
+        var cur_i = pos_box.get(0)
+        var ch = pat.get(cur_i)
+        if ch == 93 {
+            pos_box.set(0, cur_i + 1)
+            break
+        }
+        var lo = 0
+        if ch == 92 {
+            pos_box.set(0, cur_i + 1)
+            lo = rx_parse_escape_code(pat, pos_box)
+        } else {
+            lo = ch
+            pos_box.set(0, cur_i + 1)
+        }
+        if lo == -2 { cls_items.push(CLS_DIGIT); cls_items.push(0); cls_items.push(0); cls_cnt = cls_cnt + 1; continue }
+        if lo == -3 { cls_items.push(CLS_NDIGIT); cls_items.push(0); cls_items.push(0); cls_cnt = cls_cnt + 1; continue }
+        if lo == -4 { cls_items.push(CLS_WORD); cls_items.push(0); cls_items.push(0); cls_cnt = cls_cnt + 1; continue }
+        if lo == -5 { cls_items.push(CLS_NWORD); cls_items.push(0); cls_items.push(0); cls_cnt = cls_cnt + 1; continue }
+        if lo == -6 { cls_items.push(CLS_SPACE); cls_items.push(0); cls_items.push(0); cls_cnt = cls_cnt + 1; continue }
+        if lo == -7 { cls_items.push(CLS_NSPACE); cls_items.push(0); cls_items.push(0); cls_cnt = cls_cnt + 1; continue }
+        if lo == -8 { lo = 8 }
+        if lo < 0 { lo = 0 }
+        var nxt = pos_box.get(0)
+        if nxt + 1 < pat.len() && pat.get(nxt) == 45 && pat.get(nxt + 1) != 93 {
+            pos_box.set(0, nxt + 1)
+            var hi_i = pos_box.get(0)
+            var hi = 0
+            if pat.get(hi_i) == 92 {
+                pos_box.set(0, hi_i + 1)
+                hi = rx_parse_escape_code(pat, pos_box)
+            } else {
+                hi = pat.get(hi_i)
+                pos_box.set(0, hi_i + 1)
+            }
+            if hi < 0 { hi = lo }
+            cls_items.push(CLS_RANGE); cls_items.push(lo); cls_items.push(hi); cls_cnt = cls_cnt + 1
+        } else {
+            cls_items.push(CLS_RANGE); cls_items.push(lo); cls_items.push(lo); cls_cnt = cls_cnt + 1
+        }
+    }
+    return rx_push_node(nodes, RX_CLASS, neg, cls_start, cls_cnt)
+}
+
+fn rx_parse_uint(pat List<int>, pos_box List<int>) int {
+    var i = pos_box.get(0)
+    var val = 0
+    var has_any = false
+    while i < pat.len() {
+        var cp = pat.get(i)
+        if cp < 48 || cp > 57 {
+            break
+        }
+        has_any = true
+        val = val * 10 + (cp - 48)
+        i = i + 1
+    }
+    if !has_any {
+        return -1
+    }
+    pos_box.set(0, i)
+    return val
+}
+
+fn rx_parse_alt(pat List<int>, pos_box List<int>, nodes List<int>, reps List<int>, cls_items List<int>, seq_children List<int>) int {
+    var left = rx_parse_seq(pat, pos_box, nodes, reps, cls_items, seq_children)
+    while pos_box.get(0) < pat.len() && pat.get(pos_box.get(0)) == 124 {
+        pos_box.set(0, pos_box.get(0) + 1)
+        var right = rx_parse_seq(pat, pos_box, nodes, reps, cls_items, seq_children)
+        left = rx_push_node(nodes, RX_ALT, left, right, 0)
+    }
+    return left
+}
+
+fn rx_parse_seq(pat List<int>, pos_box List<int>, nodes List<int>, reps List<int>, cls_items List<int>, seq_children List<int>) int {
+    var items = List<int>.new()
+    while pos_box.get(0) < pat.len() {
+        var cp = pat.get(pos_box.get(0))
+        if cp == 41 || cp == 124 {
+            break
+        }
+        var atom = rx_parse_atom(pat, pos_box, nodes, reps, cls_items, seq_children)
+        if pos_box.get(0) < pat.len() {
+            var q = pat.get(pos_box.get(0))
+            var is_q = false
+            var rmin = 1
+            var rmax = 1
+            if q == 42 {
+                is_q = true; rmin = 0; rmax = -1
+                pos_box.set(0, pos_box.get(0) + 1)
+            } else if q == 43 {
+                is_q = true; rmin = 1; rmax = -1
+                pos_box.set(0, pos_box.get(0) + 1)
+            } else if q == 63 {
+                is_q = true; rmin = 0; rmax = 1
+                pos_box.set(0, pos_box.get(0) + 1)
+            } else if q == 123 {
+                var saved = pos_box.get(0)
+                pos_box.set(0, saved + 1)
+                var mn = rx_parse_uint(pat, pos_box)
+                if mn >= 0 && pos_box.get(0) < pat.len() {
+                    var sep = pat.get(pos_box.get(0))
+                    if sep == 125 {
+                        is_q = true; rmin = mn; rmax = mn
+                        pos_box.set(0, pos_box.get(0) + 1)
+                    } else if sep == 44 {
+                        pos_box.set(0, pos_box.get(0) + 1)
+                        if pos_box.get(0) < pat.len() && pat.get(pos_box.get(0)) == 125 {
+                            is_q = true; rmin = mn; rmax = -1
+                            pos_box.set(0, pos_box.get(0) + 1)
+                        } else {
+                            var mx = rx_parse_uint(pat, pos_box)
+                            if mx >= mn && pos_box.get(0) < pat.len() && pat.get(pos_box.get(0)) == 125 {
+                                is_q = true; rmin = mn; rmax = mx
+                                pos_box.set(0, pos_box.get(0) + 1)
+                            } else {
+                                pos_box.set(0, saved)
+                            }
+                        }
+                    } else {
+                        pos_box.set(0, saved)
+                    }
+                } else {
+                    pos_box.set(0, saved)
+                }
+            }
+            if is_q {
+                var greedy = 1
+                if pos_box.get(0) < pat.len() && pat.get(pos_box.get(0)) == 63 {
+                    greedy = 0
+                    pos_box.set(0, pos_box.get(0) + 1)
+                }
+                var rep_id = reps.len() / 3
+                reps.push(rmin); reps.push(rmax); reps.push(greedy)
+                atom = rx_push_node(nodes, RX_REPEAT, atom, rep_id, 0)
+            }
+        }
+        items.push(atom)
+    }
+    var seq_start = seq_children.len()
+    var j = 0
+    while j < items.len() {
+        seq_children.push(items.get(j))
+        j = j + 1
+    }
+    return rx_push_node(nodes, RX_SEQ, seq_start, items.len(), 0)
+}
+
+fn rx_parse_atom(pat List<int>, pos_box List<int>, nodes List<int>, reps List<int>, cls_items List<int>, seq_children List<int>) int {
+    var i = pos_box.get(0)
+    var cp = pat.get(i)
+    if cp == 94 {
+        pos_box.set(0, i + 1)
+        return rx_push_node(nodes, RX_BOL, 0, 0, 0)
+    }
+    if cp == 36 {
+        pos_box.set(0, i + 1)
+        return rx_push_node(nodes, RX_EOL, 0, 0, 0)
+    }
+    if cp == 46 {
+        pos_box.set(0, i + 1)
+        return rx_push_node(nodes, RX_DOT, 0, 0, 0)
+    }
+    if cp == 91 {
+        return rx_parse_class(pat, pos_box, nodes, cls_items)
+    }
+    if cp == 40 {
+        pos_box.set(0, i + 1)
+        var look_mode = 0
+        if pos_box.get(0) + 1 < pat.len() && pat.get(pos_box.get(0)) == 63 {
+            var kind_cp = pat.get(pos_box.get(0) + 1)
+            if kind_cp == 58 {
+                pos_box.set(0, pos_box.get(0) + 2)
+            } else if kind_cp == 61 {
+                look_mode = 1
+                pos_box.set(0, pos_box.get(0) + 2)
+            } else if kind_cp == 33 {
+                look_mode = 2
+                pos_box.set(0, pos_box.get(0) + 2)
+            }
+        }
+        var inner = rx_parse_alt(pat, pos_box, nodes, reps, cls_items, seq_children)
+        if pos_box.get(0) < pat.len() && pat.get(pos_box.get(0)) == 41 {
+            pos_box.set(0, pos_box.get(0) + 1)
+        }
+        if look_mode == 1 { return rx_push_node(nodes, RX_LOOK, inner, 1, 0) }
+        if look_mode == 2 { return rx_push_node(nodes, RX_LOOK, inner, 0, 0) }
+        return inner
+    }
+    if cp == 92 {
+        pos_box.set(0, i + 1)
+        var code = rx_parse_escape_code(pat, pos_box)
+        if code == -8 { return rx_push_node(nodes, RX_BOUND, 0, 0, 0) }
+        if code == -9 { return rx_push_node(nodes, RX_NBOUND, 0, 0, 0) }
+        if code >= -7 && code <= -2 {
+            var cls_start = cls_items.len() / 3
+            var ckind = 0 - code
+            cls_items.push(ckind); cls_items.push(0); cls_items.push(0)
+            return rx_push_node(nodes, RX_CLASS, 0, cls_start, 1)
+        }
+        if code < 0 { code = 92 }
+        return rx_push_node(nodes, RX_LIT, code, 0, 0)
+    }
+    pos_box.set(0, i + 1)
+    return rx_push_node(nodes, RX_LIT, cp, 0, 0)
+}
+
+fn rx_class_matches(cls_items List<int>, cls_neg int, cls_start int, cls_cnt int, cp int, flag_i bool) bool {
+    var fcp = rx_fold_ascii(cp, flag_i)
+    var matched = false
+    var k = 0
+    while k < cls_cnt {
+        var base = (cls_start + k) * 3
+        var ckind = cls_items.get(base)
+        var lo = cls_items.get(base + 1)
+        var hi = cls_items.get(base + 2)
+        if ckind == CLS_RANGE {
+            var flo = rx_fold_ascii(lo, flag_i)
+            var fhi = rx_fold_ascii(hi, flag_i)
+            if fcp >= flo && fcp <= fhi {
+                matched = true; break
+            }
+        } else if ckind == CLS_DIGIT {
+            if rx_is_digit(cp) { matched = true; break }
+        } else if ckind == CLS_NDIGIT {
+            if !rx_is_digit(cp) { matched = true; break }
+        } else if ckind == CLS_WORD {
+            if rx_is_word(cp) { matched = true; break }
+        } else if ckind == CLS_NWORD {
+            if !rx_is_word(cp) { matched = true; break }
+        } else if ckind == CLS_SPACE {
+            if rx_is_space(cp) { matched = true; break }
+        } else if ckind == CLS_NSPACE {
+            if !rx_is_space(cp) { matched = true; break }
+        }
+        k = k + 1
+    }
+    if cls_neg != 0 {
+        return !matched
+    }
+    return matched
+}
+
+fn rx_clone_tail(cont List<int>, start_pair int) List<int> {
+    var out = List<int>.new()
+    var i = start_pair * 2
+    while i < cont.len() {
+        out.push(cont.get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn rx_exec(nodes List<int>, reps List<int>, cls_items List<int>, seq_children List<int>, units List<int>, flag_i bool, flag_m bool, flag_s bool, cont List<int>, pair_idx int, pos int) bool {
+    if pair_idx * 2 >= cont.len() {
+        return true
+    }
+    var op = cont.get(pair_idx * 2)
+    var extra = cont.get(pair_idx * 2 + 1)
+    if op == -1 {
+        if pos == extra {
+            return false
+        }
+        return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, cont, pair_idx + 1, pos)
+    }
+    var base = op * 4
+    var kind = nodes.get(base)
+    var a1 = nodes.get(base + 1)
+    var a2 = nodes.get(base + 2)
+    var a3 = nodes.get(base + 3)
+
+    if kind == RX_LIT {
+        if pos >= units.len() { return false }
+        if rx_fold_ascii(units.get(pos), flag_i) != rx_fold_ascii(a1, flag_i) { return false }
+        return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, cont, pair_idx + 1, pos + 1)
+    }
+    if kind == RX_DOT {
+        if pos >= units.len() { return false }
+        var ch = units.get(pos)
+        if !flag_s && rx_is_lineterm(ch) { return false }
+        return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, cont, pair_idx + 1, pos + 1)
+    }
+    if kind == RX_CLASS {
+        if pos >= units.len() { return false }
+        if !rx_class_matches(cls_items, a1, a2, a3, units.get(pos), flag_i) { return false }
+        return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, cont, pair_idx + 1, pos + 1)
+    }
+    if kind == RX_BOL {
+        var at_bol = pos == 0 || (flag_m && pos > 0 && rx_is_lineterm(units.get(pos - 1)))
+        if !at_bol { return false }
+        return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, cont, pair_idx + 1, pos)
+    }
+    if kind == RX_EOL {
+        var at_eol = pos == units.len() || (flag_m && pos < units.len() && rx_is_lineterm(units.get(pos)))
+        if !at_eol { return false }
+        return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, cont, pair_idx + 1, pos)
+    }
+    if kind == RX_BOUND || kind == RX_NBOUND {
+        var prev_w = pos > 0 && rx_is_word(units.get(pos - 1))
+        var next_w = pos < units.len() && rx_is_word(units.get(pos))
+        var is_b = prev_w != next_w
+        if kind == RX_BOUND && !is_b { return false }
+        if kind == RX_NBOUND && is_b { return false }
+        return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, cont, pair_idx + 1, pos)
+    }
+    if kind == RX_SEQ {
+        var next_c = List<int>.new()
+        var j = 0
+        while j < a2 {
+            next_c.push(seq_children.get(a1 + j))
+            next_c.push(-99)
+            j = j + 1
+        }
+        var t = (pair_idx + 1) * 2
+        while t < cont.len() {
+            next_c.push(cont.get(t))
+            t = t + 1
+        }
+        return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, next_c, 0, pos)
+    }
+    if kind == RX_ALT {
+        var tail = rx_clone_tail(cont, pair_idx + 1)
+        var try_l = List<int>.new()
+        try_l.push(a1); try_l.push(-99)
+        var li = 0
+        while li < tail.len() { try_l.push(tail.get(li)); li = li + 1 }
+        if rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, try_l, 0, pos) {
+            return true
+        }
+        var try_r = List<int>.new()
+        try_r.push(a2); try_r.push(-99)
+        var ri = 0
+        while ri < tail.len() { try_r.push(tail.get(ri)); ri = ri + 1 }
+        return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, try_r, 0, pos)
+    }
+    if kind == RX_LOOK {
+        var inner_c = List<int>.new()
+        inner_c.push(a1); inner_c.push(-99)
+        var matched = rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, inner_c, 0, pos)
+        if matched != (a2 != 0) {
+            return false
+        }
+        return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, cont, pair_idx + 1, pos)
+    }
+    if kind == RX_REPEAT {
+        var rbase = a2 * 3
+        var rmin = reps.get(rbase)
+        var rmax = reps.get(rbase + 1)
+        var greedy = reps.get(rbase + 2) != 0
+        var rem = extra
+        if extra == -99 {
+            var next_c = List<int>.new()
+            var m = 0
+            while m < rmin {
+                next_c.push(a1); next_c.push(-99)
+                m = m + 1
+            }
+            var after_rem = -1
+            if rmax >= 0 {
+                after_rem = rmax - rmin
+            }
+            if after_rem != 0 {
+                next_c.push(op); next_c.push(after_rem)
+            }
+            var t = (pair_idx + 1) * 2
+            while t < cont.len() {
+                next_c.push(cont.get(t))
+                t = t + 1
+            }
+            return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, next_c, 0, pos)
+        }
+        if rem == 0 {
+            return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, cont, pair_idx + 1, pos)
+        }
+        var next_rem = -1
+        if rem > 0 {
+            next_rem = rem - 1
+        }
+        var tail = rx_clone_tail(cont, pair_idx + 1)
+        var step_c = List<int>.new()
+        step_c.push(a1); step_c.push(-99)
+        step_c.push(-1); step_c.push(pos)
+        if next_rem != 0 {
+            step_c.push(op); step_c.push(next_rem)
+        }
+        var ti = 0
+        while ti < tail.len() {
+            step_c.push(tail.get(ti))
+            ti = ti + 1
+        }
+        if greedy {
+            if rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, step_c, 0, pos) {
+                return true
+            }
+            return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, cont, pair_idx + 1, pos)
+        } else {
+            if rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, cont, pair_idx + 1, pos) {
+                return true
+            }
+            return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, step_c, 0, pos)
+        }
+    }
+    return false
+}
+
+fn str_to_codepoint_units(s Str, use_unicode bool) List<int> {
+    if !use_unicode {
+        return str_to_utf16(s)
+    }
+    var cps = List<int>.new()
+    var i = 0
+    var n = s.len()
+    while i < n {
+        cps.push(s.char_at(i).to_codepoint())
+        i = i + 1
+    }
+    return cps
+}
+
+pub fn js_regexp_test(source Str, flags Str, text Str) bool {
+    var flag_i = flags.contains("i")
+    var flag_m = flags.contains("m")
+    var flag_s = flags.contains("s")
+    var flag_u = flags.contains("u")
+    var flag_y = flags.contains("y")
+    var pat = str_to_codepoint_units(source, flag_u)
+    var units = str_to_codepoint_units(text, flag_u)
+    var nodes = List<int>.new()
+    var reps = List<int>.new()
+    var cls_items = List<int>.new()
+    var seq_children = List<int>.new()
+    var pos_box = List<int>.new()
+    pos_box.push(0)
+    var root = rx_parse_alt(pat, pos_box, nodes, reps, cls_items, seq_children)
+    if flag_y {
+        var c = List<int>.new()
+        c.push(root); c.push(-99)
+        return rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, c, 0, 0)
+    }
+    var sp = 0
+    var ulen = units.len()
+    while sp <= ulen {
+        var c = List<int>.new()
+        c.push(root); c.push(-99)
+        if rx_exec(nodes, reps, cls_items, seq_children, units, flag_i, flag_m, flag_s, c, 0, sp) {
+            return true
+        }
+        sp = sp + 1
+    }
+    return false
+}
+
 fn run_builtin_resolver(kind int, data JsVal, schema Schema, options SchemaOptions, strict bool) ResolveResult {
     if kind == RESOLVER_ANY {
+        return ResolveResult.single(data)
+    }
+    if kind == RESOLVER_NEVER {
+        throw_validation_error("expected nullable but got " + js_val_to_error_str(data), options)
+        return ResolveResult.single(data)
+    }
+    if kind == RESOLVER_CONST {
+        var target = schema.raw.get_str("value")
+        if deep_equal_loose(data.share(), target.share()) {
+            return ResolveResult.single(target)
+        }
+        throw_validation_error("expected " + js_val_to_error_str(target) + " but got " + js_val_to_error_str(data), options)
+        return ResolveResult.single(data)
+    }
+    if kind == RESOLVER_STRING {
+        if data.tag() != JsVal.of_str("").tag() {
+            throw_validation_error("expected string but got " + js_val_to_error_str(data), options)
+        }
+        var s = data.as_str()
+        var m = schema.meta()
+        var pat = m.get_pattern()
+        var pat_falsy = pat.is_falsy()
+        if is_non_nullable(pat.share()) && !pat_falsy {
+            var psrc_v = pat.get_str("source")
+            var pflg_v = pat.get_str("flags")
+            var psrc = ""
+            if psrc_v.tag() == JsVal.of_str("").tag() { psrc = psrc_v.as_str() }
+            var pflg = ""
+            if pflg_v.tag() == JsVal.of_str("").tag() { pflg = pflg_v.as_str() }
+            if !js_regexp_test(psrc, pflg, s) {
+                throw_validation_error("expect string to match regexp /" + regexp_display_source(psrc) + "/" + pflg, options)
+            }
+        }
+        var utf16_len = str_to_utf16(s).len()
+        check_within_range(JsVal.of_int(utf16_len), m, "string length", options, false)
+        return ResolveResult.single(data)
+    }
+    if kind == RESOLVER_NUMBER {
+        var is_num = data.is_number()
+        if !is_num {
+            throw_validation_error("expected number but got " + js_val_to_error_str(data), options)
+        }
+        var m = schema.meta()
+        check_within_range(data.share(), m, "number", options, false)
+        var step_v = m.get_step()
+        var step_falsy = step_v.is_falsy()
+        if !step_falsy {
+            var min_v = m.get_min()
+            if is_nullable(min_v.share()) {
+                min_v = JsVal.of_int(0)
+            }
+            if !is_multiple_of(data.share(), min_v, step_v.share()) {
+                throw_validation_error("expected number multiple of " + js_val_to_error_str(step_v) + " but got " + js_val_to_error_str(data), options)
+            }
+        }
+        return ResolveResult.single(data)
+    }
+    if kind == RESOLVER_BOOLEAN {
+        if data.tag() == JsVal.of_bool(true).tag() {
+            return ResolveResult.single(data)
+        }
+        throw_validation_error("expected boolean but got " + js_val_to_error_str(data), options)
+        return ResolveResult.single(data)
+    }
+    if kind == RESOLVER_BITSET {
+        var bits = schema.raw.get_str("bits")
+        var m = schema.meta()
+        var value_i32 = 0
+        var val_js = JsVal.of_int(0)
+        var keys = JsVal.of_array()
+        if data.is_number() {
+            val_js = data.share()
+            value_i32 = u32_i64_to_i32(js_val_to_u32_i64(data.share()))
+            var bkeys = bits.own_enumerable_string_keys()
+            var bi = 0
+            var bn = bkeys.len()
+            while bi < bn {
+                var bk = bkeys.get(bi).clone()
+                var bmask = bits.get_str(bk)
+                var mask_i = u32_i64_to_i32(js_val_to_u32_i64(bmask))
+                if js_bit_and32(value_i32, mask_i) != 0 {
+                    keys.arr_push(JsVal.of_str(bk))
+                }
+                bi = bi + 1
+            }
+        } else if data.tag() == JsVal.of_array().tag() {
+            keys = data.share()
+            var alen = keys.arr_len()
+            var ai = 0
+            while ai < alen {
+                var kv = keys.arr_get(ai)
+                if kv.tag() != JsVal.of_str("").tag() {
+                    throw_validation_error("expected string but got " + js_val_to_error_str(kv), options)
+                }
+                var kstr = kv.as_str()
+                if bits.has_own(JsKey.str(kstr)) {
+                    var bmask = bits.get_str(kstr)
+                    var mask_i = u32_i64_to_i32(js_val_to_u32_i64(bmask))
+                    value_i32 = js_bit_or32(value_i32, mask_i)
+                }
+                ai = ai + 1
+            }
+            val_js = JsVal.of_int(value_i32)
+        } else {
+            throw_validation_error("expected number or array but got " + js_val_to_error_str(data), options)
+        }
+        var def_js = m.get_default()
+        if val_js.is_finite_number() && def_js.is_finite_number() {
+            if val_js.as_f64() == def_js.as_f64() {
+                return ResolveResult.single(val_js)
+            }
+        } else if val_js.is_pos_inf() && def_js.is_pos_inf() {
+            return ResolveResult.single(val_js)
+        } else if val_js.is_neg_inf() && def_js.is_neg_inf() {
+            return ResolveResult.single(val_js)
+        }
+        return ResolveResult.pair(val_js, keys)
+    }
+    if kind == RESOLVER_FUNCTION {
+        if data.tag() == JsVal.of_func(0, "").tag() {
+            return ResolveResult.single(data)
+        }
+        throw_validation_error("expected function but got " + js_val_to_error_str(data), options)
+        return ResolveResult.single(data)
+    }
+    if kind == RESOLVER_IS {
+        var ctor = schema.raw.get_str("constructor")
+        if ctor.tag() == JsVal.of_func(0, "").tag() {
+            if js_instanceof(data.share(), ctor.share()) {
+                return ResolveResult.single(data)
+            }
+            throw_validation_error("expected " + ctor.func_name() + " but got " + js_val_to_error_str(data), options)
+        } else {
+            var cname = js_val_to_error_str(ctor.share())
+            if is_nullable(data.share()) {
+                throw_validation_error("expected " + cname + " but got " + js_val_to_error_str(data), options)
+            }
+            var proto = js_get_prototype_of(data.share())
+            var guard = 0
+            while guard < 64 && proto.tag() == JsVal.of_object().tag() {
+                var pctor = proto.get_str("constructor")
+                if pctor.tag() == JsVal.of_func(0, "").tag() && pctor.func_name() == cname {
+                    return ResolveResult.single(data)
+                }
+                proto = js_get_prototype_of(proto)
+                guard = guard + 1
+            }
+            throw_validation_error("expected " + cname + " but got " + js_val_to_error_str(data), options)
+        }
         return ResolveResult.single(data)
     }
     throw_validation_error("unsupported type \"" + schema.schema_type() + "\"", options)
@@ -733,8 +1952,26 @@ fn run_builtin_resolver(kind int, data JsVal, schema Schema, options SchemaOptio
 }
 
 fn run_formatter(kind int, schema Schema, inline_flag bool) Str {
-    if kind == FORMATTER_ANY {
-        return "any"
+    if kind == FORMATTER_ANY { return "any" }
+    if kind == FORMATTER_NEVER { return "never" }
+    if kind == FORMATTER_CONST {
+        var v = schema.raw.get_str("value")
+        if v.tag() == JsVal.of_str("").tag() {
+            return json_stringify_str(v.as_str())
+        }
+        return js_val_to_error_str(v)
+    }
+    if kind == FORMATTER_STRING { return "string" }
+    if kind == FORMATTER_NUMBER { return "number" }
+    if kind == FORMATTER_BOOLEAN { return "boolean" }
+    if kind == FORMATTER_BITSET { return "bitset" }
+    if kind == FORMATTER_FUNCTION { return "function" }
+    if kind == FORMATTER_IS {
+        var ctor = schema.raw.get_str("constructor")
+        if ctor.tag() == JsVal.of_func(0, "").tag() {
+            return ctor.func_name()
+        }
+        return js_val_to_error_str(ctor)
     }
     return "Schema<" + schema.schema_type() + ">"
 }
@@ -746,10 +1983,125 @@ pub fn define_method_kind(name Str, formatter_kind int) void {
 fn ensure_builtins_registered() void {
     if find_resolver_kind("any") == 0 {
         register_resolver("any", RESOLVER_ANY)
+        register_resolver("never", RESOLVER_NEVER)
+        register_resolver("const", RESOLVER_CONST)
+        register_resolver("string", RESOLVER_STRING)
+        register_resolver("number", RESOLVER_NUMBER)
+        register_resolver("boolean", RESOLVER_BOOLEAN)
+        register_resolver("bitset", RESOLVER_BITSET)
+        register_resolver("function", RESOLVER_FUNCTION)
+        register_resolver("is", RESOLVER_IS)
     }
     if find_formatter_kind("any") == 0 {
         register_formatter("any", FORMATTER_ANY)
+        register_formatter("never", FORMATTER_NEVER)
+        register_formatter("const", FORMATTER_CONST)
+        register_formatter("string", FORMATTER_STRING)
+        register_formatter("number", FORMATTER_NUMBER)
+        register_formatter("boolean", FORMATTER_BOOLEAN)
+        register_formatter("bitset", FORMATTER_BITSET)
+        register_formatter("function", FORMATTER_FUNCTION)
+        register_formatter("is", FORMATTER_IS)
     }
+}
+
+pub fn schema_never() Schema {
+    ensure_builtins_registered()
+    return Schema.of_type("never")
+}
+
+pub fn schema_const(value JsVal) Schema {
+    ensure_builtins_registered()
+    var opts = JsVal.of_object()
+    opts.set_str("type", JsVal.of_str("const"))
+    opts.set_str("value", value)
+    return Schema.from_options(opts)
+}
+
+pub fn schema_string() Schema {
+    ensure_builtins_registered()
+    return Schema.of_type("string")
+}
+
+pub fn schema_number() Schema {
+    ensure_builtins_registered()
+    return Schema.of_type("number")
+}
+
+pub fn schema_natural() Schema {
+    return schema_number().step_int(1).min_int(0)
+}
+
+pub fn schema_percent() Schema {
+    return schema_number().step_f64(0.01d).min_int(0).max_int(1).role_only("slider")
+}
+
+pub fn schema_boolean() Schema {
+    ensure_builtins_registered()
+    return Schema.of_type("boolean")
+}
+
+pub fn schema_bitset(bits JsVal) Schema {
+    ensure_builtins_registered()
+    var filtered = JsVal.of_object()
+    var keys = bits.own_enumerable_string_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var k = keys.get(i).clone()
+        var v = bits.get_str(k)
+        if v.is_number() {
+            filtered.set_str(k, v)
+        }
+        i = i + 1
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("type", JsVal.of_str("bitset"))
+    opts.set_str("bits", filtered)
+    var s = Schema.from_options(opts)
+    var smeta = s.raw.get_str("meta")
+    smeta.set_str("default", JsVal.of_int(0))
+    return s
+}
+
+pub fn schema_function() Schema {
+    ensure_builtins_registered()
+    return Schema.of_type("function")
+}
+
+pub fn schema_is(constructor JsVal) Schema {
+    ensure_builtins_registered()
+    var opts = JsVal.of_object()
+    opts.set_str("type", JsVal.of_str("is"))
+    opts.set_str("constructor", constructor)
+    return Schema.from_options(opts)
+}
+
+pub fn schema_from(source JsVal) Schema {
+    ensure_builtins_registered()
+    if is_nullable(source.share()) {
+        return schema_any()
+    }
+    var st = source.tag()
+    if st == JsVal.of_str("").tag() || st == JsVal.of_bool(true).tag() || source.is_number() {
+        return schema_const(source).required_default()
+    }
+    var k_s = JsKey.sym(k_schema())
+    var sym_flag = source.get_prop(k_s)
+    var sym_falsy = sym_flag.is_falsy()
+    if !sym_falsy {
+        var uid_v = source.get_str("uid")
+        return Schema { raw: source, uid_val: uid_v.as_int() }
+    }
+    if st == JsVal.of_func(0, "").tag() {
+        if source.same_ref(js_builtin_ctor("String")) { return schema_string().required_default() }
+        if source.same_ref(js_builtin_ctor("Number")) { return schema_number().required_default() }
+        if source.same_ref(js_builtin_ctor("Boolean")) { return schema_boolean().required_default() }
+        if source.same_ref(js_builtin_ctor("Function")) { return schema_function().required_default() }
+        return schema_is(source).required_default()
+    }
+    throw_plain_error("TypeError", "cannot infer schema from " + js_val_to_error_str(source))
+    return schema_any()
 }
 
 pub fn schema_callable(s Schema) fn(JsVal) JsVal {

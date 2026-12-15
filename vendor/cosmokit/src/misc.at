@@ -14,6 +14,9 @@ pub const JS_SYMBOL int = 8
 pub const JS_NAN int = 10
 pub const JS_NEG_ZERO int = 11
 pub const JS_HOLE int = 12
+pub const JS_FLOAT int = 13
+pub const JS_POS_INF int = 14
+pub const JS_NEG_INF int = 15
 const JS_FROZEN_ARRAY int = 9
 const JS_BOX_REF int = 99
 
@@ -48,6 +51,12 @@ var _js_total_allocs int = 0
 var _js_total_reclaimed int = 0
 var _js_auto_gc_enabled bool = true
 var _js_gc_runs int = 0
+var _js_floats List<f64> = List<f64>.new()
+var _next_func_id int = 1000
+var _builtin_ctors_ready bool = false
+var _builtin_ctor_names List<Str> = List<Str>.new()
+var _builtin_ctors List<dynamic> = List<dynamic>.new()
+var _builtin_protos List<dynamic> = List<dynamic>.new()
 
 pub const ACC_GET_BACKING int = 1
 pub const ACC_SET_BACKING int = 2
@@ -298,6 +307,11 @@ fn mark_raw_ref(raw_val dynamic, marked List<bool>, work List<int>) void {
             var cell dynamic = raw_val.cell
             var cur dynamic = cell.current
             mark_raw_ref(cur, marked, work)
+        } else if fid >= 100 {
+            var hcp bool = raw_val.has_ctor_proto
+            if hcp {
+                mark_raw_ref(raw_val.ctor_proto, marked, work)
+            }
         }
     }
 }
@@ -332,6 +346,15 @@ fn js_heap_collect_internal(roots List<JsVal>) int {
             }
         }
         sci = sci + 1
+    }
+    if _builtin_ctors_ready {
+        var bi = 0
+        var bn = _builtin_protos.len()
+        while bi < bn {
+            mark_raw_ref(_builtin_protos.get(bi), marked, work)
+            mark_raw_ref(_builtin_ctors.get(bi), marked, work)
+            bi = bi + 1
+        }
     }
     while work.len() > 0 {
         var cid = work.remove(work.len() - 1)
@@ -1755,11 +1778,67 @@ pub type JsVal {
     }
 
     static fn of_func(fid int, name Str) JsVal {
+        var d_nil dynamic = nil
         var o dynamic = {
             "__tag": JS_FUNC,
             "fid": fid,
-            "fname": name.clone()
+            "fname": name.clone(),
+            "has_ctor_proto": false,
+            "ctor_proto": d_nil
         }
+        return JsVal { raw: o }
+    }
+
+    static fn of_ctor(fid int, name Str, proto JsVal) JsVal {
+        var actual_fid = fid
+        if actual_fid == 0 {
+            _next_func_id = _next_func_id + 1
+            actual_fid = _next_func_id
+        }
+        var o dynamic = {
+            "__tag": JS_FUNC,
+            "fid": actual_fid,
+            "fname": name.clone(),
+            "has_ctor_proto": true,
+            "ctor_proto": box_js_val(proto.share())
+        }
+        var ctor = JsVal { raw: o }
+        if proto.tag() == JS_OBJECT {
+            var has_own_ctor = proto.has_own(JsKey.str("constructor"))
+            if !has_own_ctor {
+                proto.set_prop_desc(JsKey.str("constructor"), ctor.share(), true, false, true)
+            }
+        }
+        return ctor
+    }
+
+    static fn of_pos_inf() JsVal {
+        var o dynamic = { "__tag": JS_POS_INF }
+        return JsVal { raw: o }
+    }
+
+    static fn of_neg_inf() JsVal {
+        var o dynamic = { "__tag": JS_NEG_INF }
+        return JsVal { raw: o }
+    }
+
+    static fn of_float(v f64) JsVal {
+        var s = v.to(Str)
+        if s == "NaN" {
+            return JsVal.of_nan()
+        }
+        if s == "-0" || s == "-0.0" {
+            return JsVal.of_neg_zero()
+        }
+        if s == "inf" || s == "Infinity" {
+            return JsVal.of_pos_inf()
+        }
+        if s == "-inf" || s == "-Infinity" {
+            return JsVal.of_neg_inf()
+        }
+        var ffid = _js_floats.len()
+        _js_floats.push(v)
+        var o dynamic = { "__tag": JS_FLOAT, "ffid": ffid }
         return JsVal { raw: o }
     }
 
@@ -1887,11 +1966,89 @@ pub type JsVal {
             var iv int = .raw.i
             return iv == 0
         }
+        if t == JS_FLOAT {
+            return self.as_f64() == 0.0d
+        }
         if t == JS_STR {
             var sv Str = .raw.s
             return sv == ""
         }
         return false
+    }
+
+    fn is_number() bool {
+        var t = self.tag()
+        return t == JS_INT || t == JS_FLOAT || t == JS_NAN || t == JS_NEG_ZERO || t == JS_POS_INF || t == JS_NEG_INF
+    }
+
+    fn is_finite_number() bool {
+        var t = self.tag()
+        return t == JS_INT || t == JS_FLOAT || t == JS_NEG_ZERO
+    }
+
+    fn is_nan() bool {
+        return self.tag() == JS_NAN
+    }
+
+    fn is_pos_inf() bool {
+        return self.tag() == JS_POS_INF
+    }
+
+    fn is_neg_inf() bool {
+        return self.tag() == JS_NEG_INF
+    }
+
+    fn as_f64() f64 {
+        var t = self.tag()
+        if t == JS_INT {
+            var iv int = .raw.i
+            return iv.to(f64)
+        }
+        if t == JS_FLOAT {
+            var ffid int = .raw.ffid
+            return _js_floats.get(ffid)
+        }
+        if t == JS_NEG_ZERO {
+            return -0.0d
+        }
+        return 0.0d
+    }
+
+    fn func_id() int {
+        if self.tag() != JS_FUNC {
+            return -1
+        }
+        var fid int = .raw.fid
+        return fid
+    }
+
+    fn func_name() Str {
+        if self.tag() != JS_FUNC {
+            return ""
+        }
+        var fn_str Str = .raw.fname
+        return fn_str.clone()
+    }
+
+    fn has_ctor_proto() bool {
+        if self.tag() != JS_FUNC {
+            return false
+        }
+        var fid int = .raw.fid
+        if fid < 100 {
+            return false
+        }
+        var hcp bool = .raw.has_ctor_proto
+        return hcp
+    }
+
+    fn ctor_proto() JsVal {
+        var hcp = self.has_ctor_proto()
+        if !hcp {
+            return JsVal.of_undefined()
+        }
+        var pr dynamic = .raw.ctor_proto
+        return unbox_js_val(pr)
     }
 
     fn as_bool() bool {
@@ -1934,6 +2091,11 @@ pub type JsVal {
             var c2 int = other.raw.__cid
             var g2 int = other.raw.__gen
             return c1 == c2 && g1 == g2
+        }
+        if t1 == JS_FUNC && t2 == JS_FUNC {
+            var f1 int = .raw.fid
+            var f2 int = other.raw.fid
+            return f1 == f2
         }
         return .raw == other.raw
     }
@@ -2093,7 +2255,7 @@ pub type JsVal {
         if t == JS_UNDEFINED { return "Undefined" }
         if t == JS_NULL { return "Null" }
         if t == JS_BOOL { return "Boolean" }
-        if t == JS_INT || t == JS_NAN || t == JS_NEG_ZERO { return "Number" }
+        if t == JS_INT || t == JS_FLOAT || t == JS_NAN || t == JS_NEG_ZERO || t == JS_POS_INF || t == JS_NEG_INF { return "Number" }
         if t == JS_STR { return "String" }
         if t == JS_SYMBOL { return "Symbol" }
         if t == JS_FUNC { return "Function" }
@@ -2126,6 +2288,9 @@ pub type JsVal {
             return "bool:false"
         }
         if t == JS_INT { return "int:" + int_to_str(self.as_int()) }
+        if t == JS_FLOAT { return "float:" + self.as_f64().to(Str) }
+        if t == JS_POS_INF { return "num:Infinity" }
+        if t == JS_NEG_INF { return "num:-Infinity" }
         if t == JS_STR { return "str:" + self.as_str() }
         if t == JS_ARRAY { return "array" }
         if t == JS_OBJECT {
@@ -2338,7 +2503,17 @@ pub type JsVal {
     }
 
     fn get_prop_with_receiver(key JsKey, receiver JsVal) JsVal {
-        if self.tag() != JS_OBJECT {
+        var t = self.tag()
+        if t == JS_FUNC {
+            if key.is_str() && key.str_key == "name" {
+                return JsVal.of_str(self.func_name())
+            }
+            if key.is_str() && key.str_key == "prototype" && self.has_ctor_proto() {
+                return self.ctor_proto()
+            }
+            return JsVal.of_undefined()
+        }
+        if t != JS_OBJECT {
             return JsVal.of_undefined()
         }
         assert_handle_alive(.raw)
@@ -2356,6 +2531,18 @@ pub type JsVal {
             }
             var v dynamic = entry.value
             return unbox_js_val(v)
+        }
+        if self.obj_kind() == OBJ_REGEXP && key.is_str() {
+            if key.str_key == "source" {
+                var p = self.regexp_pattern()
+                if p == "" {
+                    return JsVal.of_str("(?:)")
+                }
+                return JsVal.of_str(p)
+            }
+            if key.str_key == "flags" {
+                return JsVal.of_str(self.regexp_flags())
+            }
         }
         var hp bool = .raw.has_proto
         if hp {
@@ -3190,6 +3377,9 @@ fn is_numeric_zero(v JsVal) bool {
     if t == JS_NEG_ZERO {
         return true
     }
+    if t == JS_FLOAT {
+        return v.as_f64() == 0.0d
+    }
     return t == JS_INT && v.as_int() == 0
 }
 
@@ -3202,8 +3392,17 @@ pub fn js_same_value_zero(a JsVal, b JsVal) bool {
     if ta == JS_NAN || tb == JS_NAN {
         return false
     }
+    if ta == JS_POS_INF || tb == JS_POS_INF {
+        return ta == JS_POS_INF && tb == JS_POS_INF
+    }
+    if ta == JS_NEG_INF || tb == JS_NEG_INF {
+        return ta == JS_NEG_INF && tb == JS_NEG_INF
+    }
     if is_numeric_zero(a) && is_numeric_zero(b) {
         return true
+    }
+    if a.is_finite_number() && b.is_finite_number() {
+        return a.as_f64() == b.as_f64()
     }
     if ta != tb {
         return false
@@ -3231,4 +3430,128 @@ pub fn js_strict_equal(a JsVal, b JsVal) bool {
         return false
     }
     return js_same_value_zero(a, b)
+}
+
+fn ensure_builtin_ctors() void {
+    if _builtin_ctors_ready {
+        return
+    }
+    _builtin_ctors_ready = true
+    var obj_proto = JsVal.of_object_null_proto()
+    var obj_ctor = JsVal.of_ctor(100, "Object", obj_proto.share())
+    _builtin_ctor_names.push("Object")
+    _builtin_protos.push(obj_proto.raw)
+    _builtin_ctors.push(obj_ctor.raw)
+
+    var extra_names = List<Str>.new()
+    extra_names.push("Function")
+    extra_names.push("String")
+    extra_names.push("Number")
+    extra_names.push("Boolean")
+    extra_names.push("Array")
+    extra_names.push("Date")
+    extra_names.push("RegExp")
+    extra_names.push("URL")
+    extra_names.push("ArrayBuffer")
+    extra_names.push("SharedArrayBuffer")
+    extra_names.push("Symbol")
+    var i = 0
+    while i < extra_names.len() {
+        var cname = extra_names.get(i).clone()
+        var proto = JsVal.of_object_with_proto(obj_proto.share())
+        var ctor = JsVal.of_ctor(101 + i, cname.clone(), proto.share())
+        _builtin_ctor_names.push(cname.clone())
+        _builtin_protos.push(proto.raw)
+        _builtin_ctors.push(ctor.raw)
+        i = i + 1
+    }
+}
+
+fn find_builtin_idx(name Str) int {
+    ensure_builtin_ctors()
+    var i = 0
+    var n = _builtin_ctor_names.len()
+    while i < n {
+        if _builtin_ctor_names.get(i) == name {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+pub fn js_builtin_ctor(name Str) JsVal {
+    var idx = find_builtin_idx(name)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    var r dynamic = _builtin_ctors.get(idx)
+    return JsVal { raw: r }
+}
+
+fn js_builtin_proto(name Str) JsVal {
+    var idx = find_builtin_idx(name)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    var r dynamic = _builtin_protos.get(idx)
+    return JsVal { raw: r }
+}
+
+pub fn js_new_ctor(name Str, proto JsVal) JsVal {
+    return JsVal.of_ctor(0, name, proto)
+}
+
+pub fn js_get_prototype_of(v JsVal) JsVal {
+    var t = v.tag()
+    if t == JS_NULL || t == JS_UNDEFINED {
+        return JsVal.of_null()
+    }
+    if t == JS_STR { return js_builtin_proto("String") }
+    if v.is_number() { return js_builtin_proto("Number") }
+    if t == JS_BOOL { return js_builtin_proto("Boolean") }
+    if t == JS_SYMBOL { return js_builtin_proto("Symbol") }
+    if t == JS_FUNC { return js_builtin_proto("Function") }
+    if t == JS_ARRAY { return js_builtin_proto("Array") }
+    if t == JS_OBJECT {
+        if v.has_custom_proto() {
+            return v.get_proto()
+        }
+        if v.has_null_proto() {
+            return JsVal.of_null()
+        }
+        var ok = v.obj_kind()
+        if ok == OBJ_DATE { return js_builtin_proto("Date") }
+        if ok == OBJ_REGEXP { return js_builtin_proto("RegExp") }
+        if ok == OBJ_URL { return js_builtin_proto("URL") }
+        if ok == OBJ_ARRAY_BUFFER { return js_builtin_proto("ArrayBuffer") }
+        if ok == OBJ_SHARED_ARRAY_BUFFER { return js_builtin_proto("SharedArrayBuffer") }
+        return js_builtin_proto("Object")
+    }
+    return JsVal.of_null()
+}
+
+pub fn js_instanceof(data JsVal, ctor JsVal) bool {
+    var t = data.tag()
+    if t != JS_OBJECT && t != JS_ARRAY && t != JS_FUNC {
+        return false
+    }
+    if ctor.tag() != JS_FUNC {
+        return false
+    }
+    var has_cp = ctor.has_ctor_proto()
+    if !has_cp {
+        return false
+    }
+    var target = ctor.ctor_proto()
+    var cur = js_get_prototype_of(data)
+    var guard = 0
+    while guard < 64 && cur.tag() == JS_OBJECT {
+        if cur.same_ref(target) {
+            return true
+        }
+        cur = js_get_prototype_of(cur)
+        guard = guard + 1
+    }
+    return false
 }

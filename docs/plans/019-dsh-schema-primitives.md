@@ -4,9 +4,9 @@ status: drafting
 feature_name: 基础校验器、数值约束与 bitset
 author: [Codex]
 created_at: 2026-12-14
-updated_at: 2026-12-14
+updated_at: 2026-12-15
 plan_revision: 1
-current_step: 0
+current_step: 5
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -86,17 +86,21 @@ python -B -m unittest -v tests/test_dsh_019_schema_primitives.py
 
 工作树 `D:/autostack/.wt/musk-019/auto-musk`，分支 `plan-019-dev`。Flash 指 DeepSeek Flash。按任务号登记，交接须附冻结输入、预期输出和允许改动的文件。未定型分支返回 T-01。
 
-- [ ] T-01 核心负责人，前置 PLAN-018 已复审并落地。先定型 Number、正则 flags、原型与构造器身份及错误优先级。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 Flash，前置 T-01。仅改测试和探针，准备浮点、位集合和推断正反例并记录 RC 逐项 result 元组，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。实现 from、校验器、数值算法、基础元数据及格式器，沿用 018 注册。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
-- [ ] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按已核准的数值和错误接口补 boolean、never 与 bitset 的数据用例，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
-- [ ] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
+- [x] T-01 核心负责人，前置 PLAN-018 已复审并落地。先定型 Number、正则 flags、原型与构造器身份及错误优先级。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 Flash，前置 T-01。仅改测试和探针，准备浮点、位集合和推断正反例并记录 RC 逐项 result 元组，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。实现 from、校验器、数值算法、基础元数据及格式器，沿用 018 注册。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
+- [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按已核准的数值和错误接口补 boolean、never 与 bitset 的数据用例，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
+- [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
 - [ ] T-06 独立复审，前置 T-05。独立复验小数移位、伪构造器和对象身份，检查默认和非默认的元组长度。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
 - [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-019 r1，outcome: pass，next: 确认 018 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
+- 2026-12-15，stage: work (T-01～T-05)：完成 `PLAN-019` 基础校验器、数值约束、ECMA RegExp、构造器原型与 `bitset` 实现：
+  - `cosmokit` 增量扩展（`vendor/cosmokit/src/{misc.at,index.at}`）：因 `A2xDyn` 不含 `f64` 变体，在 `misc.at` 新增 `_js_floats: List<f64>` 存储精确 IEEE-754 浮点（`JS_FLOAT`/`JS_POS_INF`/`JS_NEG_INF`），新增 `of_ctor`/`js_builtin_ctor`/`js_new_ctor`/`js_get_prototype_of`/`js_instanceof`（GC 惰性根保护），以及 `OBJ_REGEXP` `source`/`flags` 存取以支持 `cosmokit.index.pick`；全由 `cosmokit.index` 导出。
+  - Schemastery 原语与算法（`vendor/schemastery/src/index.at`）：实现 `schema_from`/`never`/`const`/`string`/`number`/`natural`/`percent`/`boolean`/`bitset`/`function`/`is`，`min`/`max`/`step`/`role`/`pattern` 元数据，`check_within_range`、`decimal_shift`、`is_multiple_of`（精确十进制移位与科学计数路径，无 epsilon 近似）、纯 Auto 回溯 ECMAScript RegExp 引擎（支持 `i/m/s/u/y` 与 UTF-16 码元长度）、以及 32 位 `i64` 防溢出位运算；`Schema.from_options` 对齐 `meta` 假值初始化。
+  - 探针与实测边界：隔离 RC 实测 `Object.create(null)` 触发 `TypeError: Cannot convert object to primitive value`，`Schema.from` 在 TS 类型层面返回 `'plain'` 模式；`compare 019` 全 3 案 11 步 `first_diff=null`；`SD-01` 已更新。
 
 ## 10. 待澄清事项
 
