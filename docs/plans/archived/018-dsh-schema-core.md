@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-018
-status: drafting
+status: archived
 feature_name: Schemastery 构造、解析与标准验证接口
 author: [Codex]
 created_at: 2026-12-14
 updated_at: 2026-12-15
 plan_revision: 1
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -93,8 +93,8 @@ python -B -m unittest -v tests/test_dsh_018_schema_core.py
 - [x] T-03 核心负责人，前置 T-02。实现构造器、extend、resolve 主干、any、标准接口及真实跨包构建。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
 - [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按冻结接口补错误路径的文本格式化，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
 - [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
-- [ ] T-06 独立复审，前置 T-05。从新包只通过公开入口消费，独立注入普通错误及跨模块 ValidationError。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
-- [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
+- [x] T-06 独立复审，前置 T-05。从新包只通过公开入口消费，独立注入普通错误及跨模块 ValidationError。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
+- [x] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
@@ -103,6 +103,8 @@ python -B -m unittest -v tests/test_dsh_018_schema_core.py
   - Auto 多包 `pac.at` `dep` 补齐：`auto-lang` (`7a3090417d`) 与 `auto-man` (`0ad75870c7`) 落地 `transpile_multi_package_rust` 与 `discover_project_with_deps`，支持 `dep "cosmokit" { path: "../cosmokit" }`、菱形/传递依赖及同名模块 (`src/index.at`) 隔离编译，已合入各自 `master` 并重编译 canonical `auto.exe`。
   - Schemastery core 纯 Auto 实现（`vendor/schemastery/pac.at`、`vendor/schemastery/src/index.at`）：仅从 `cosmokit.index` 导入，零 `use.rs`/FFI；实现 `Schema` 全局 `uid` 注册、`Schema.extend` 同名覆盖与方法分流、`Schema.resolve`（`ignore`/`required`/`loose`/`default` 与 `[adapted]` 双返回 `ResolveResult`）、`Schema.any`、`schema_callable`/`schema_bind_to_string`、`ValidationError`（`Symbol.for("ValidationError")` 跨模块身份校验、路径片段格式化 `Symbol` -> `[Symbol(Symbol(...))]`、`take_thrown_error`）及 `~standard` 校验接口。
   - 验证与负控：`tools/dsh/verify.py` 扩展 RC ESM loader、TypeScript `tsconfig.typeprobe.json`、跨包 staging 消费回执与 `[package_imports]` 桶约束校验；`check-source 018`、`compare 018`（含独立消费者包 `schema_core_consumer_b`）及 `tests/test_dsh_018_schema_core.py`（4/4，含 3 项 V-04 变异负控与 TS/Auto 类型正反控）全绿；`SD-01` 已更新。
+- 2026-12-15，stage: review (T-06)：独立复审提交 `7b7c1ffc5e8eb60b856419e3fc58078a76c6ba91`（[复审报告](../../reviews/018-dsh-schema-core.md)），`outcome: pass`，`blocking_findings: 0`（含 2 项非阻塞提示）；`check-source`/`compare` `010` 与 `018`、`unittest` `010/018` (`9/9 OK`) 全通；`$env:TEMP` 全新独立外部消费者包实测 `PROBE_A`（伪造普通对象不被误识并重抛）与 `PROBE_B`（跨模块 `Symbol.for("ValidationError")` 识别并输出 `$.ext[1] foreign boom`、`engine=="a2r"`, `legacy_dispatches==0`）全绿。
+- 2026-12-15，stage: merge (T-07)：发布[交付报告](../../reports/018-dsh-schema-core.md)，更新 `SD-01` 与路线图回标，归档至 `docs/plans/archived/018-dsh-schema-core.md`，经 `wt-guard` + `rebase main` + `wt-guard` + `--ff-only` 合入主分支并完成落地复验。
 
 ## 10. 待澄清事项
 
