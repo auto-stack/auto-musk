@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-019
-status: drafting
+status: archived
 feature_name: 基础校验器、数值约束与 bitset
 author: [Codex]
 created_at: 2026-12-14
 updated_at: 2026-12-15
 plan_revision: 1
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -91,8 +91,8 @@ python -B -m unittest -v tests/test_dsh_019_schema_primitives.py
 - [x] T-03 核心负责人，前置 T-02。实现 from、校验器、数值算法、基础元数据及格式器，沿用 018 注册。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
 - [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按已核准的数值和错误接口补 boolean、never 与 bitset 的数据用例，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
 - [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
-- [ ] T-06 独立复审，前置 T-05。独立复验小数移位、伪构造器和对象身份，检查默认和非默认的元组长度。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
-- [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
+- [x] T-06 独立复审，前置 T-05。独立复验小数移位、伪构造器和对象身份，检查默认和非默认的元组长度。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
+- [x] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
@@ -101,6 +101,8 @@ python -B -m unittest -v tests/test_dsh_019_schema_primitives.py
   - `cosmokit` 增量扩展（`vendor/cosmokit/src/{misc.at,index.at}`）：因 `A2xDyn` 不含 `f64` 变体，在 `misc.at` 新增 `_js_floats: List<f64>` 存储精确 IEEE-754 浮点（`JS_FLOAT`/`JS_POS_INF`/`JS_NEG_INF`），新增 `of_ctor`/`js_builtin_ctor`/`js_new_ctor`/`js_get_prototype_of`/`js_instanceof`（GC 惰性根保护），以及 `OBJ_REGEXP` `source`/`flags` 存取以支持 `cosmokit.index.pick`；全由 `cosmokit.index` 导出。
   - Schemastery 原语与算法（`vendor/schemastery/src/index.at`）：实现 `schema_from`/`never`/`const`/`string`/`number`/`natural`/`percent`/`boolean`/`bitset`/`function`/`is`，`min`/`max`/`step`/`role`/`pattern` 元数据，`check_within_range`、`decimal_shift`、`is_multiple_of`（精确十进制移位与科学计数路径，无 epsilon 近似）、纯 Auto 回溯 ECMAScript RegExp 引擎（支持 `i/m/s/u/y` 与 UTF-16 码元长度）、以及 32 位 `i64` 防溢出位运算；`Schema.from_options` 对齐 `meta` 假值初始化。
   - 探针与实测边界：隔离 RC 实测 `Object.create(null)` 触发 `TypeError: Cannot convert object to primitive value`，`Schema.from` 在 TS 类型层面返回 `'plain'` 模式；`compare 019` 全 3 案 11 步 `first_diff=null`；`SD-01` 已更新。
+- 2026-12-15，stage: review (T-06)：独立复审提交 `ceee3c4ae67a2980ba3ef472b243ca1727af31bb`（[复审报告](../../reviews/019-dsh-schema-primitives.md)），`outcome: pass`，`blocking_findings: 0`（含 2 项非阻塞提示）；`check-source`/`compare` `006`/`007`/`009`/`010`/`018`/`019` 全通，`unittest` `006`/`007`/`009`/`018`/`019` (`28/28 OK`) 全通；`$env:TEMP` 独立外部消费者包实测 `PROBE_A`～`PROBE_D`（`decimal_shift`/`is_multiple_of`/负步长/`1e-7`/伪构造器/`const` 身份/`bitset` 1/2 元组，`engine=="a2r"`, `legacy_dispatches==0`）全绿。
+- 2026-12-15，stage: merge (T-07)：发布[交付报告](../../reports/019-dsh-schema-primitives.md)，更新 `SD-01` 与路线图回标，归档至 `docs/plans/archived/019-dsh-schema-primitives.md`，经双次 `wt-guard` + `rebase main` + `--ff-only` 合入主分支并完成落地复验。
 
 ## 10. 待澄清事项
 
