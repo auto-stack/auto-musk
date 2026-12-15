@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-021
-status: executing
+status: archived
 feature_name: 元数据、引用图重建与延迟解析
 author: [Codex]
 created_at: 2026-12-14
-updated_at: 2026-12-15
+updated_at: 2026-12-16
 plan_revision: 1
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -93,13 +93,15 @@ python -B -m unittest -v tests/test_dsh_021_schema_roundtrip.py
 - [x] T-03 核心负责人，前置 T-02。实现两遍重建、lazy、i18n、simplify 与回调和构造器的序列化语义。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
 - [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按冻结键表补 role、link、comment 和徽章方法，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
 - [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
-- [ ] T-06 独立复审，前置 T-05。从对端原始 JSON 启动，验证别名、分支和回调执行，拒绝只测本端往返。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
-- [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
+- [x] T-06 独立复审，前置 T-05。从对端原始 JSON 启动，验证别名、分支和回调执行，拒绝只测本端往返。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
+- [x] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-021 r1，outcome: pass，next: 确认 020 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
 - 2026-12-15，stage: work (T-01..T-05)，`plan-021-dev`：在纯 Auto `vendor/schemastery/src/index.at` 落地两遍 `refs` 还原、RFC 8259 `js_json_parse`、`to_json`/`schema_to_json_with_lazy`（含递归循环预插与构造器/回调文本序列化）、`schema_lazy`/`FR_LAZY`（延迟构建与外部 `meta` 合并）、`simplify`（`object`/`dict` 差异化默认比较、`array`/`tuple`/`intersect`/`union`）、`i18n`/`merge_desc`/`get_inner`/`extract_keys` 及 `deprecated`/`experimental`/`description`/`comment`/`link_url`（避开 `link` 关键字）/`disabled`/`collapse`/`hidden`；登记 `dynamic_js_function_eval` 明确运行时缺口（AOT 无 `new Function` JIT，缺 `tf_cb` 明确抛错）；通过 `check-source 021`（16 符号）、`compare 021`（4 cases / 9 traces、`type_probe=0`、`engine=="a2r"`、`legacy_dispatches==0`）、`test_dsh_021_schema_roundtrip.py`（4/4 OK，含 TS↔Auto 真实 JSON 往返、4 项 V-04 变异负控与 `[gaps]` 显式负控）及 V-05 回归。
+- 2026-12-16，stage: review (T-06)，commit `02acdab` (`plan_revision: 1`)：独立复审通过（[`docs/reviews/021-dsh-schema-roundtrip.md`](../reviews/021-dsh-schema-roundtrip.md)），`outcome: pass`，`blocking_findings: 0`；重放 `check-source`/`compare` `009,018,019,020,021` 与 `test_dsh_021_schema_roundtrip.py`（`4/4 OK`）及 `$env:TEMP` 双向 TS↔Auto 外部消费者实测全通过。
+- 2026-12-16，stage: merge (T-07)：发布交付报告 [`docs/reports/021-dsh-schema-roundtrip.md`](../reports/021-dsh-schema-roundtrip.md)，回标 `docs/roadmaps/native-harness.md` 与 `docs/designs/014-native-harness.md`（`SD-01`），归档至 `docs/plans/archived/021-dsh-schema-roundtrip.md`，执行 `wt-guard.ps1`、变基与 `--ff-only` 合入及落地复验。
 
 ## 10. 待澄清事项
 
