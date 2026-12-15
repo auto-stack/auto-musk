@@ -1,0 +1,900 @@
+// Pure Auto Schemastery core mirrored from deepseek-harness
+// `vendor/schemastery/src/index.ts` (blob 6edc132c49e2d0a2d845ddd00a8dae7d2d525380)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// PLAN-018 covers lines 1-308, 460-463, 485-487, 511-555, 649-651, 875-923,
+// line 932 (`any` formatter), and default Schema constructor/export surface.
+
+use cosmokit.index.Dict
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use cosmokit.index.is_non_nullable
+use cosmokit.index.is_nullable
+
+// Schema mode tags matching `SchemaMode` ('plain' | 'defined' | 'volatile' | 'volatile-defined').
+pub const MODE_PLAIN int = 0
+pub const MODE_DEFINED int = 1
+pub const MODE_VOLATILE int = 2
+pub const MODE_VOLATILE_DEFINED int = 3
+
+pub fn schema_mode_name(mode int) Str {
+    if mode == MODE_DEFINED { return "defined" }
+    if mode == MODE_VOLATILE { return "volatile" }
+    if mode == MODE_VOLATILE_DEFINED { return "volatile-defined" }
+    return "plain"
+}
+
+pub fn set_required_mode(mode int, required bool) int {
+    if mode == MODE_VOLATILE || mode == MODE_VOLATILE_DEFINED {
+        if required { return MODE_VOLATILE_DEFINED }
+        return MODE_VOLATILE
+    }
+    if required { return MODE_DEFINED }
+    return MODE_PLAIN
+}
+
+pub fn k_schema() JsSymbol {
+    return JsSymbol.for_key("schemastery")
+}
+
+pub fn k_validation_error() JsSymbol {
+    return JsSymbol.for_key("ValidationError")
+}
+
+// Path segments matching `(keyof any)[]` (`string | number | symbol`).
+pub const PATH_STR int = 0
+pub const PATH_NUM int = 1
+pub const PATH_SYM int = 2
+
+pub type PathSegment {
+    pub kind int
+    pub str_val Str
+    pub num_val int
+    pub sym_id int
+    pub sym_desc Str
+    pub sym_global bool
+    pub sym_gkey Str
+
+    static fn of_str(s Str) PathSegment {
+        return PathSegment {
+            kind: PATH_STR,
+            str_val: s.clone(),
+            num_val: 0,
+            sym_id: 0,
+            sym_desc: "",
+            sym_global: false,
+            sym_gkey: ""
+        }
+    }
+
+    static fn of_num(n int) PathSegment {
+        return PathSegment {
+            kind: PATH_NUM,
+            str_val: "",
+            num_val: n,
+            sym_id: 0,
+            sym_desc: "",
+            sym_global: false,
+            sym_gkey: ""
+        }
+    }
+
+    static fn of_sym(s JsSymbol) PathSegment {
+        return PathSegment {
+            kind: PATH_SYM,
+            str_val: "",
+            num_val: 0,
+            sym_id: s.id,
+            sym_desc: s.desc.clone(),
+            sym_global: s.is_global,
+            sym_gkey: s.global_key.clone()
+        }
+    }
+
+    fn to_js() JsVal {
+        if .kind == PATH_STR {
+            var s = .str_val.clone()
+            return JsVal.of_str(s)
+        }
+        if .kind == PATH_NUM {
+            var n = .num_val
+            return JsVal.of_int(n)
+        }
+        var sym = JsSymbol {
+            id: .sym_id,
+            desc: .sym_desc.clone(),
+            is_global: .sym_global,
+            global_key: .sym_gkey.clone()
+        }
+        return JsVal.of_symbol(sym)
+    }
+
+    fn format_segment() Str {
+        if .kind == PATH_STR {
+            return "." + .str_val.clone()
+        }
+        if .kind == PATH_NUM {
+            return "[" + .num_val.to(Str) + "]"
+        }
+        var sym_str = "Symbol(" + .sym_desc.clone() + ")"
+        return "[Symbol(" + sym_str + ")]"
+    }
+}
+
+fn segments_to_js_array(segments List<PathSegment>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    var n = segments.len()
+    while i < n {
+        var k = segments.get(i).kind
+        if k == PATH_STR {
+            arr.arr_push(JsVal.of_str(segments.get(i).str_val.clone()))
+        } else if k == PATH_NUM {
+            arr.arr_push(JsVal.of_int(segments.get(i).num_val))
+        } else {
+            var sym = JsSymbol {
+                id: segments.get(i).sym_id,
+                desc: segments.get(i).sym_desc.clone(),
+                is_global: segments.get(i).sym_global,
+                global_key: segments.get(i).sym_gkey.clone()
+            }
+            arr.arr_push(JsVal.of_symbol(sym))
+        }
+        i = i + 1
+    }
+    return arr
+}
+
+pub type SchemaOptions {
+    pub autofix bool
+    pub has_path bool
+    pub path_ref JsVal
+
+    static fn empty() SchemaOptions {
+        return SchemaOptions {
+            autofix: false,
+            has_path: false,
+            path_ref: JsVal.of_undefined()
+        }
+    }
+
+    static fn with_autofix(autofix bool) SchemaOptions {
+        return SchemaOptions {
+            autofix: autofix,
+            has_path: false,
+            path_ref: JsVal.of_undefined()
+        }
+    }
+
+    static fn with_path(segments List<PathSegment>) SchemaOptions {
+        var arr = segments_to_js_array(segments)
+        return SchemaOptions {
+            autofix: false,
+            has_path: true,
+            path_ref: arr
+        }
+    }
+
+    static fn from_path_ref(segments List<PathSegment>, path_ref JsVal) SchemaOptions {
+        return SchemaOptions {
+            autofix: false,
+            has_path: true,
+            path_ref: path_ref.share()
+        }
+    }
+
+    fn with_replaced_path(path_ref JsVal) SchemaOptions {
+        return SchemaOptions {
+            autofix: .autofix,
+            has_path: true,
+            path_ref: path_ref.share()
+        }
+    }
+
+    fn with_pushed_seg(seg JsVal) SchemaOptions {
+        var next_arr = JsVal.of_array()
+        if .has_path && .path_ref.tag() == JsVal.of_array().tag() {
+            var i = 0
+            var n = .path_ref.arr_len()
+            while i < n {
+                next_arr.arr_push(.path_ref.arr_get(i))
+                i = i + 1
+            }
+        }
+        next_arr.arr_push(seg)
+        return SchemaOptions {
+            autofix: .autofix,
+            has_path: true,
+            path_ref: next_arr
+        }
+    }
+
+    fn to_js() JsVal {
+        var obj = JsVal.of_object()
+        if .autofix {
+            obj.set_str("autofix", JsVal.of_bool(true))
+        }
+        if .has_path {
+            var pr = .path_ref.share()
+            obj.set_str("path", pr)
+        }
+        return obj
+    }
+}
+
+pub type ResolveResult {
+    pub value JsVal
+    pub has_adapted bool
+    pub adapted JsVal
+
+    static fn single(v JsVal) ResolveResult {
+        return ResolveResult {
+            value: v.share(),
+            has_adapted: false,
+            adapted: JsVal.of_undefined()
+        }
+    }
+
+    static fn pair(v JsVal, a JsVal) ResolveResult {
+        return ResolveResult {
+            value: v.share(),
+            has_adapted: true,
+            adapted: a.share()
+        }
+    }
+
+    fn tuple_len() int {
+        if .has_adapted { return 2 }
+        return 1
+    }
+
+    fn adapted_is_defined() bool {
+        if !.has_adapted { return false }
+        return .adapted.tag() != JsVal.of_undefined().tag()
+    }
+}
+
+// Compile-time mode marker structs & phantom-tagged wrapper reflecting `Schema<S, T, Mode>`.
+pub type ModePlain {
+    pub dummy int
+}
+pub type ModeDefined {
+    pub dummy int
+}
+pub type ModeVolatile {
+    pub dummy int
+}
+pub type ModeVolatileDefined {
+    pub dummy int
+}
+
+pub type SchemaMeta {
+    pub raw JsVal
+
+    static fn from_raw(r JsVal) SchemaMeta {
+        return SchemaMeta { raw: r.share() }
+    }
+
+    fn required() bool {
+        var r = .raw.get_str("required")
+        return !r.is_falsy()
+    }
+
+    fn loose() bool {
+        var l = .raw.get_str("loose")
+        return !l.is_falsy()
+    }
+
+    fn has_default() bool {
+        var dv = .raw.get_str("default")
+        return is_non_nullable(dv)
+    }
+
+    fn get_default() JsVal {
+        return .raw.get_str("default")
+    }
+}
+
+pub type StandardIssue {
+    pub message Str
+    pub has_path bool
+    pub path List<PathSegment>
+    pub path_ref JsVal
+}
+
+pub type StandardResult {
+    pub ok bool
+    pub value JsVal
+    pub issue_cnt int
+    pub first_msg Str
+    pub first_has_path bool
+    pub first_path_ref JsVal
+
+    static fn valid(v JsVal) StandardResult {
+        return StandardResult {
+            ok: true,
+            value: v.share(),
+            issue_cnt: 0,
+            first_msg: "",
+            first_has_path: false,
+            first_path_ref: JsVal.of_undefined()
+        }
+    }
+
+    static fn invalid_one(message Str, has_path bool, path_ref JsVal) StandardResult {
+        return StandardResult {
+            ok: false,
+            value: JsVal.of_undefined(),
+            issue_cnt: 1,
+            first_msg: message.clone(),
+            first_has_path: has_path,
+            first_path_ref: path_ref.share()
+        }
+    }
+
+    fn issue_count() int {
+        return .issue_cnt
+    }
+
+    fn issue_message(idx int) Str {
+        if idx == 0 && .issue_cnt > 0 {
+            return .first_msg.clone()
+        }
+        return ""
+    }
+
+    fn issue_has_path(idx int) bool {
+        if idx == 0 && .issue_cnt > 0 {
+            return .first_has_path
+        }
+        return false
+    }
+
+    fn issue_path_ref(idx int) JsVal {
+        if idx == 0 && .issue_cnt > 0 {
+            return .first_path_ref.share()
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+pub type StandardSchemaProps {
+    pub version int
+    pub vendor Str
+    pub schema_uid int
+
+    fn validate(item JsVal) StandardResult {
+        var uid = .schema_uid
+        var s = schema_by_uid(uid)
+        return standard_validate_core(item, s, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d))
+    }
+}
+
+pub type Schema {
+    pub raw JsVal
+    pub uid_val int
+
+    static fn from_options(options JsVal) Schema {
+        var schema_obj = JsVal.of_object_with_proto(schema_prototype())
+        var keys = options.own_enumerable_string_keys()
+        var i = 0
+        var n = keys.len()
+        while i < n {
+            var k = keys.get(i).clone()
+            schema_obj.set_str(k, options.get_str(k))
+            i = i + 1
+        }
+        var uid = _schemastery_index
+        _schemastery_index = _schemastery_index + 1
+        // Non-enumerable `uid` matching `Object.defineProperty(schema, 'uid', { value: ... })`.
+        schema_obj.set_prop_desc(JsKey.str("uid"), JsVal.of_int(uid), false, false, false)
+        var undef_tag = JsVal.of_undefined().tag()
+        var has_meta = schema_obj.has_own(JsKey.str("meta"))
+        if !has_meta || schema_obj.get_str("meta").tag() == undef_tag {
+            schema_obj.set_str("meta", JsVal.of_object())
+        }
+        _schemas_by_uid.push(schema_obj.raw)
+        return Schema {
+            raw: schema_obj,
+            uid_val: uid
+        }
+    }
+
+    static fn of_type(type_name Str) Schema {
+        var opts = JsVal.of_object()
+        opts.set_str("type", JsVal.of_str(type_name))
+        return Schema.from_options(opts)
+    }
+
+    static fn clone_node(other Schema) Schema {
+        return Schema.from_options(other.raw.share())
+    }
+
+    fn uid() int {
+        return .uid_val
+    }
+
+    fn schema_type() Str {
+        var tv = .raw.get_str("type")
+        if tv.tag() == JsVal.of_str("").tag() {
+            return tv.as_str()
+        }
+        return ""
+    }
+
+    fn meta() SchemaMeta {
+        var mraw = .raw.get_str("meta")
+        return SchemaMeta.from_raw(mraw)
+    }
+
+    fn is_schema_instance() bool {
+        var sym_k = JsKey.sym(k_schema())
+        var flag = .raw.get_prop(sym_k)
+        return !flag.is_falsy()
+    }
+
+    fn call(data JsVal) JsVal {
+        var s = Schema { raw: .raw.share(), uid_val: .uid_val }
+        var opts = SchemaOptions.empty()
+        return schema_resolve(data, s, opts).value
+    }
+
+    fn call_with(data JsVal, options SchemaOptions) JsVal {
+        var s = Schema { raw: .raw.share(), uid_val: .uid_val }
+        return schema_resolve(data, s, options).value
+    }
+
+    fn to_string(inlined bool) Str {
+        ensure_builtins_registered()
+        var st = self.schema_type()
+        var fk = find_formatter_kind(st)
+        if fk != 0 {
+            var self_s = Schema { raw: .raw.share(), uid_val: .uid_val }
+            return run_formatter(fk, self_s, inlined)
+        }
+        return "Schema<" + st + ">"
+    }
+
+    fn standard() StandardSchemaProps {
+        return StandardSchemaProps {
+            version: 1,
+            vendor: "schemastery",
+            schema_uid: .uid_val
+        }
+    }
+
+    fn extra(key Str, item JsVal) Schema {
+        var raw_copy = .raw.share()
+        var next_s = Schema.from_options(raw_copy)
+        var next_meta = next_s.raw.get_str("meta").shallow_clone()
+        next_meta.set_str(key, item)
+        next_s.raw.set_str("meta", next_meta)
+        return next_s
+    }
+
+    fn required(item bool) Schema {
+        var b = JsVal.of_bool(item)
+        return self.extra("required", b)
+    }
+
+    fn required_default() Schema {
+        return self.required(true)
+    }
+
+    fn loose(item bool) Schema {
+        var b = JsVal.of_bool(item)
+        return self.extra("loose", b)
+    }
+
+    fn loose_default() Schema {
+        return self.loose(true)
+    }
+
+    fn default_val(item JsVal) Schema {
+        return self.extra("default", item)
+    }
+}
+
+pub type TypedSchema<S, T, M> {
+    pub raw_schema Schema
+    pub mode_tag int
+
+    static fn wrap(s Schema, mode_tag int) TypedSchema<S, T, M> {
+        return TypedSchema {
+            raw_schema: s,
+            mode_tag: mode_tag
+        }
+    }
+
+    fn schema() Schema {
+        return .raw_schema
+    }
+
+    fn mode() int {
+        return .mode_tag
+    }
+
+    fn call_js(data JsVal) JsVal {
+        return .raw_schema.call(data)
+    }
+}
+
+// Module-shared Schemastery global registries (equivalent to globalThis.__schemastery_index__ & per-module maps).
+var _schemastery_index int = 0
+var _schemas_by_uid List<dynamic> = List<dynamic>.new()
+
+var _resolver_names List<Str> = List<Str>.new()
+var _resolver_kinds List<int> = List<int>.new()
+
+var _formatter_names List<Str> = List<Str>.new()
+var _formatter_kinds List<int> = List<int>.new()
+
+const RESOLVER_ANY int = 1
+const RESOLVER_CUSTOM int = 100
+
+const FORMATTER_ANY int = 1
+
+var _validation_error_proto_ready bool = false
+var _validation_error_proto_slot List<dynamic> = List<dynamic>.new()
+
+var _schema_proto_ready bool = false
+var _schema_proto_slot List<dynamic> = List<dynamic>.new()
+
+// Synchronous JS error payload transport paired with `fail(msg)` / `try ... catch`.
+var _thrown_err_active bool = false
+var _thrown_err_slot List<dynamic> = List<dynamic>.new()
+
+fn validation_error_prototype() JsVal {
+    if !_validation_error_proto_ready {
+        var proto = JsVal.of_object()
+        proto.set_prop_desc(JsKey.sym(k_validation_error()), JsVal.of_bool(true), false, false, false)
+        _validation_error_proto_slot.push(proto.raw)
+        _validation_error_proto_ready = true
+    }
+    var r dynamic = _validation_error_proto_slot.get(0)
+    return JsVal { raw: r }
+}
+
+fn schema_prototype() JsVal {
+    if !_schema_proto_ready {
+        var proto = JsVal.of_object()
+        proto.set_prop(JsKey.sym(k_schema()), JsVal.of_bool(true))
+        _schema_proto_slot.push(proto.raw)
+        _schema_proto_ready = true
+    }
+    var r dynamic = _schema_proto_slot.get(0)
+    return JsVal { raw: r }
+}
+
+pub fn format_validation_message(message Str, options SchemaOptions) Str {
+    var prefix = "$"
+    if options.has_path && options.path_ref.tag() == JsVal.of_array().tag() {
+        var str_t = JsVal.of_str("").tag()
+        var int_t = JsVal.of_int(0).tag()
+        var sym_t = JsVal.of_symbol(JsSymbol.for_key("")).tag()
+        var i = 0
+        var n = options.path_ref.arr_len()
+        while i < n {
+            var seg = options.path_ref.arr_get(i)
+            var t = seg.tag()
+            if t == str_t {
+                prefix = prefix + "." + seg.as_str()
+            } else if t == int_t {
+                prefix = prefix + "[" + seg.as_int().to(Str) + "]"
+            } else if t == sym_t {
+                var sym_lbl = seg.as_sym().label()
+                prefix = prefix + "[Symbol(" + sym_lbl + ")]"
+            }
+            i = i + 1
+        }
+    }
+    if prefix.starts_with(".") {
+        prefix = prefix.slice(1, prefix.len())
+    }
+    if prefix == "$" {
+        return message.clone()
+    }
+    return prefix + " " + message.clone()
+}
+
+pub fn new_validation_error(message Str, options SchemaOptions) JsVal {
+    var err = JsVal.of_object_with_proto(validation_error_prototype())
+    var formatted = format_validation_message(message, options)
+    err.set_str("name", JsVal.of_str("ValidationError"))
+    err.set_str("message", JsVal.of_str(formatted))
+    err.set_str("options", options.to_js())
+    return err
+}
+
+pub fn validation_error_is(error JsVal) bool {
+    if is_nullable(error) {
+        return false
+    }
+    var t = error.tag()
+    var arr_t = JsVal.of_array().tag()
+    var obj_t = JsVal.of_object().tag()
+    var fn_t = JsVal.of_func(0, "").tag()
+    if t != arr_t && t != obj_t && t != fn_t {
+        return false
+    }
+    var marker = error.get_prop(JsKey.sym(k_validation_error()))
+    return !marker.is_falsy()
+}
+
+pub fn throw_js_error(err JsVal) void {
+    _thrown_err_active = true
+    var d_raw dynamic = err.raw
+    if _thrown_err_slot.len() == 0 {
+        _thrown_err_slot.push(d_raw)
+    } else {
+        _thrown_err_slot.set(0, d_raw)
+    }
+    var msg_val = err.get_str("message")
+    var msg = "Error"
+    if msg_val.tag() == JsVal.of_str("").tag() {
+        msg = msg_val.as_str()
+    }
+    fail(msg)
+}
+
+pub fn throw_validation_error(message Str, options SchemaOptions) void {
+    var err = new_validation_error(message, options)
+    throw_js_error(err)
+}
+
+pub fn throw_plain_error(name Str, message Str) void {
+    var err = JsVal.of_object()
+    err.set_str("name", JsVal.of_str(name))
+    err.set_str("message", JsVal.of_str(message))
+    throw_js_error(err)
+}
+
+pub fn take_thrown_error(catch_msg Str) JsVal {
+    if _thrown_err_active && _thrown_err_slot.len() > 0 {
+        _thrown_err_active = false
+        var raw dynamic = _thrown_err_slot.get(0)
+        return JsVal { raw: raw }
+    }
+    var err = JsVal.of_object()
+    err.set_str("name", JsVal.of_str("Error"))
+    err.set_str("message", JsVal.of_str(catch_msg))
+    return err
+}
+
+fn find_resolver_kind(type_name Str) int {
+    var i = _resolver_names.len() - 1
+    while i >= 0 {
+        if _resolver_names.get(i) == type_name {
+            return _resolver_kinds.get(i)
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+fn register_resolver(type_name Str, kind int) void {
+    var i = 0
+    var n = _resolver_names.len()
+    while i < n {
+        if _resolver_names.get(i) == type_name {
+            _resolver_kinds.set(i, kind)
+            return
+        }
+        i = i + 1
+    }
+    _resolver_names.push(type_name.clone())
+    _resolver_kinds.push(kind)
+}
+
+fn find_formatter_kind(type_name Str) int {
+    var i = _formatter_names.len() - 1
+    while i >= 0 {
+        if _formatter_names.get(i) == type_name {
+            return _formatter_kinds.get(i)
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+fn register_formatter(type_name Str, kind int) void {
+    var i = 0
+    var n = _formatter_names.len()
+    while i < n {
+        if _formatter_names.get(i) == type_name {
+            _formatter_kinds.set(i, kind)
+            return
+        }
+        i = i + 1
+    }
+    _formatter_names.push(type_name.clone())
+    _formatter_kinds.push(kind)
+}
+
+pub fn schema_extend_custom(type_name Str) void {
+    register_resolver(type_name, RESOLVER_CUSTOM)
+}
+
+fn default_ignore_stub(data JsVal, schema Schema) bool {
+    return false
+}
+
+fn default_resolver_stub(type_name Str, data JsVal, schema Schema, options SchemaOptions, strict bool) ResolveResult {
+    return ResolveResult.single(data)
+}
+
+fn run_builtin_resolver(kind int, data JsVal, schema Schema, options SchemaOptions, strict bool) ResolveResult {
+    if kind == RESOLVER_ANY {
+        return ResolveResult.single(data)
+    }
+    throw_validation_error("unsupported type \"" + schema.schema_type() + "\"", options)
+    return ResolveResult.single(data)
+}
+
+fn run_formatter(kind int, schema Schema, inline_flag bool) Str {
+    if kind == FORMATTER_ANY {
+        return "any"
+    }
+    return "Schema<" + schema.schema_type() + ">"
+}
+
+pub fn define_method_kind(name Str, formatter_kind int) void {
+    register_formatter(name, formatter_kind)
+}
+
+fn ensure_builtins_registered() void {
+    if find_resolver_kind("any") == 0 {
+        register_resolver("any", RESOLVER_ANY)
+    }
+    if find_formatter_kind("any") == 0 {
+        register_formatter("any", FORMATTER_ANY)
+    }
+}
+
+pub fn schema_callable(s Schema) fn(JsVal) JsVal {
+    var target_uid = s.uid_val
+    return move (item JsVal) => call_by_uid(target_uid, item)
+}
+
+pub fn schema_bind_to_string(s Schema) fn(bool) Str {
+    var target_uid = s.uid_val
+    return move (inline_flag bool) => to_string_by_uid(target_uid, inline_flag)
+}
+
+pub fn standard_validate_with(props StandardSchemaProps, item JsVal, resolver_cb fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult) StandardResult {
+    var s = schema_by_uid(props.schema_uid)
+    return standard_validate_core(item, s, true, resolver_cb)
+}
+
+pub fn schema_by_uid(uid int) Schema {
+    var r dynamic = _schemas_by_uid.get(uid)
+    return Schema {
+        raw: JsVal { raw: r },
+        uid_val: uid
+    }
+}
+
+fn call_by_uid(uid int, data JsVal) JsVal {
+    return schema_by_uid(uid).call(data)
+}
+
+fn to_string_by_uid(uid int, inline_flag bool) Str {
+    return schema_by_uid(uid).to_string(inline_flag)
+}
+
+pub fn schema_any() Schema {
+    ensure_builtins_registered()
+    return Schema.of_type("any")
+}
+
+pub fn schema_from_options(options JsVal) Schema {
+    ensure_builtins_registered()
+    return Schema.from_options(options)
+}
+
+pub fn is_schema(item Schema) bool {
+    return item.is_schema_instance()
+}
+
+pub fn schema_count() int {
+    return _schemastery_index
+}
+
+fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOptions, strict bool, has_ignore bool, ignore_fn fn(JsVal, Schema) bool, has_custom_resolver bool, resolver_fn fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult) ResolveResult {
+    ensure_builtins_registered()
+    if !has_schema {
+        return ResolveResult.single(data)
+    }
+    if has_ignore {
+        if ignore_fn(data.share(), schema) {
+            return ResolveResult.single(data)
+        }
+    }
+    var cur_data = data.share()
+    var s_type = schema.schema_type()
+    if is_nullable(cur_data) && s_type != "lazy" {
+        var m = schema.meta()
+        if m.required() {
+            throw_validation_error("missing required value", options)
+        }
+        var fallback = m.get_default()
+        if is_nullable(fallback) {
+            return ResolveResult.single(cur_data)
+        }
+        cur_data = clone(fallback)
+    }
+    var rk = find_resolver_kind(s_type)
+    if rk == 0 {
+        throw_validation_error("unsupported type \"" + s_type + "\"", options)
+    }
+    var ok = true
+    var res = ResolveResult.single(cur_data)
+    var caught_msg = ""
+    try {
+        if rk == RESOLVER_CUSTOM {
+            if !has_custom_resolver {
+                throw_validation_error("missing runtime handler for custom type \"" + s_type + "\"", options)
+            }
+            res = resolver_fn(s_type, cur_data, schema, options, strict)
+        } else {
+            res = run_builtin_resolver(rk, cur_data, schema, options, strict)
+        }
+    } catch msg {
+        ok = false
+        caught_msg = msg
+    }
+    if !ok {
+        var caught_err = take_thrown_error(caught_msg)
+        var is_loose = schema.meta().loose()
+        if !is_loose {
+            throw_js_error(caught_err)
+        }
+        return ResolveResult.single(schema.meta().get_default())
+    }
+    return res
+}
+
+fn standard_validate_core(item JsVal, schema Schema, has_custom_resolver bool, resolver_fn fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult) StandardResult {
+    var ok = true
+    var out = ResolveResult.single(item)
+    var caught_msg = ""
+    try {
+        out = resolve_impl(item, true, schema, SchemaOptions.empty(), false, false, (d JsVal, sc Schema) => false, has_custom_resolver, resolver_fn)
+    } catch msg {
+        ok = false
+        caught_msg = msg
+    }
+    if ok {
+        return StandardResult.valid(out.value)
+    }
+    var caught_err = take_thrown_error(caught_msg)
+    if validation_error_is(caught_err) {
+        var err_opts = caught_err.get_str("options")
+        var has_path = err_opts.has_own(JsKey.str("path")) && err_opts.get_str("path").tag() != JsVal.of_undefined().tag()
+        var msg_val = caught_err.get_str("message")
+        var msg_str = ""
+        if msg_val.tag() == JsVal.of_str("").tag() {
+            msg_str = msg_val.as_str()
+        }
+        return StandardResult.invalid_one(msg_str, has_path, err_opts.get_str("path"))
+    }
+    throw_js_error(caught_err)
+    return StandardResult.valid(JsVal.of_undefined())
+}
+
+pub fn schema_resolve(data JsVal, schema Schema, options SchemaOptions) ResolveResult {
+    return resolve_impl(data, true, schema, options, false, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d))
+}
+
+pub fn schema_resolve_opt(has_schema bool, schema Schema, data JsVal, options SchemaOptions, strict bool) ResolveResult {
+    return resolve_impl(data, has_schema, schema, options, strict, false, (d JsVal, sc Schema) => false, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d))
+}
+
+pub fn schema_resolve_with_ignore(data JsVal, schema Schema, options SchemaOptions, ignore_fn fn(JsVal, Schema) bool) ResolveResult {
+    return resolve_impl(data, true, schema, options, false, true, ignore_fn, false, (tn Str, d JsVal, sc Schema, o SchemaOptions, st bool) => ResolveResult.single(d))
+}
+
+pub fn schema_resolve_with_custom(data JsVal, schema Schema, options SchemaOptions, strict bool, resolver_fn fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult) ResolveResult {
+    return resolve_impl(data, true, schema, options, strict, false, (d JsVal, sc Schema) => false, true, resolver_fn)
+}

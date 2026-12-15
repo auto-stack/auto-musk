@@ -1,0 +1,408 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use cosmokit.index.deep_equal
+use schema_core_consumer_b.allocate_from_consumer_b
+use schemastery.index.PathSegment
+use schemastery.index.ResolveResult
+use schemastery.index.Schema
+use schemastery.index.SchemaOptions
+use schemastery.index.new_validation_error
+use schemastery.index.schema_any
+use schemastery.index.schema_bind_to_string
+use schemastery.index.schema_callable
+use schemastery.index.schema_extend_custom
+use schemastery.index.schema_from_options
+use schemastery.index.schema_resolve
+use schemastery.index.schema_resolve_opt
+use schemastery.index.schema_resolve_with_custom
+use schemastery.index.schema_resolve_with_ignore
+use schemastery.index.standard_validate_with
+use schemastery.index.take_thrown_error
+use schemastery.index.throw_plain_error
+use schemastery.index.validation_error_is
+
+fn bool_str(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn jstr(s Str) Str {
+    var out = "\""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var ch = s.slice(i, i + 1)
+        if ch == "\\" {
+            out = out + "\\\\"
+        } else if ch == "\"" {
+            out = out + "\\\""
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn jint_list(xs List<int>) Str {
+    var out = "["
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        if i > 0 { out = out + "," }
+        out = out + xs.get(i).to(Str)
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn jval_json(v JsVal) Str {
+    var t = v.tag()
+    if t == JsVal.of_undefined().tag() || t == JsVal.of_null().tag() {
+        return "null"
+    }
+    if t == JsVal.of_bool(true).tag() {
+        return bool_str(v.as_bool())
+    }
+    if t == JsVal.of_int(0).tag() {
+        return v.as_int().to(Str)
+    }
+    if t == JsVal.of_str("").tag() {
+        return jstr(v.as_str())
+    }
+    if t == JsVal.of_array().tag() {
+        var out = "["
+        var i = 0
+        var n = v.arr_len()
+        while i < n {
+            if i > 0 { out = out + "," }
+            out = out + jval_json(v.arr_get(i))
+            i = i + 1
+        }
+        return out + "]"
+    }
+    if t == JsVal.of_object().tag() {
+        var keys = v.own_enumerable_string_keys()
+        var out = "{"
+        var i = 0
+        var n = keys.len()
+        while i < n {
+            if i > 0 { out = out + "," }
+            var k = keys.get(i).clone()
+            out = out + jstr(k) + ":" + jval_json(v.get_str(k))
+            i = i + 1
+        }
+        return out + "}"
+    }
+    return "null"
+}
+
+fn inspect_tuple_json(r ResolveResult) Str {
+    var adapted_json = "null"
+    if r.has_adapted {
+        adapted_json = jval_json(r.adapted)
+    }
+    var out = "{\"len\":" + r.tuple_len().to(Str)
+    out = out + ",\"has_adapted\":" + bool_str(r.has_adapted)
+    out = out + ",\"adapted_defined\":" + bool_str(r.adapted_is_defined())
+    out = out + ",\"value\":" + jval_json(r.value)
+    out = out + ",\"adapted\":" + adapted_json + "}"
+    return out
+}
+
+fn has_own_str_key(v JsVal, key Str) bool {
+    var ks = v.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        if ks.get(i) == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn custom_dispatch(type_name Str, data JsVal, schema Schema, options SchemaOptions, strict bool) ResolveResult {
+    if type_name == "custom_pair" {
+        if data.tag() == JsVal.of_int(0).tag() {
+            var n = data.as_int()
+            if n == 70 { return ResolveResult.pair(JsVal.of_int(7), JsVal.of_int(0)) }
+            if n == 71 { return ResolveResult.pair(JsVal.of_int(7), JsVal.of_undefined()) }
+            if n == 72 { return ResolveResult.single(JsVal.of_int(7)) }
+        }
+        if data.tag() == JsVal.of_str("").tag() && data.as_str() == "throw_err" {
+            throw_plain_error("Error", "custom_pair_boom")
+        }
+        return ResolveResult.single(data)
+    }
+    if type_name == "spoof_thrower" {
+        throw_plain_error("ValidationError", "spoofed plain error")
+    }
+    return ResolveResult.single(data)
+}
+
+fn case_1_v01_callable_uid_tostring_and_tuple() void {
+    var c = "case_1_v01_callable_uid_tostring_and_tuple"
+    var s1 = schema_any()
+    var shared_obj = JsVal.of_object()
+    var nested_arr = JsVal.of_array()
+    nested_arr.arr_push(JsVal.of_int(1))
+    nested_arr.arr_push(JsVal.of_int(2))
+    shared_obj.set_str("nested", nested_arr)
+
+    var s1_fn = schema_callable(s1)
+    var call_res = s1_fn(shared_obj.share())
+    var res_tuple = schema_resolve(shared_obj.share(), s1, SchemaOptions.empty())
+
+    var b_info = allocate_from_consumer_b()
+    var s2 = schema_any()
+    var uids = List<int>.new()
+    uids.push(s1.uid())
+    uids.push(b_info.uid)
+    uids.push(s2.uid())
+
+    var to_str_fn = schema_bind_to_string(s1)
+    var detached_a = to_str_fn(false)
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":1,\"op\":\"callable_identity_and_uids\"" +
+        ",\"same_call_vs_resolve\":" + bool_str(call_res.same_ref(res_tuple.value)) +
+        ",\"same_as_input\":" + bool_str(call_res.same_ref(shared_obj)) +
+        ",\"tuple_len\":" + res_tuple.tuple_len().to(Str) +
+        ",\"uids\":" + jint_list(uids) +
+        ",\"uid_enumerable_a\":" + bool_str(has_own_str_key(s1.raw, "uid")) +
+        ",\"uid_enumerable_b\":" + bool_str(b_info.has_uid_enum) +
+        ",\"detached_a\":" + jstr(detached_a) +
+        ",\"detached_b\":" + jstr(b_info.detached_str) + "}")
+
+    schema_extend_custom("custom_pair")
+    var c_opts = JsVal.of_object()
+    c_opts.set_str("type", JsVal.of_str("custom_pair"))
+    var custom = schema_from_options(c_opts)
+    var custom_to_str = schema_bind_to_string(custom)
+
+    var t70 = schema_resolve_with_custom(JsVal.of_int(70), custom, SchemaOptions.empty(), false, (tn Str, d JsVal, s Schema, o SchemaOptions, st bool) => custom_dispatch(tn, d, s, o, st))
+    var t71 = schema_resolve_with_custom(JsVal.of_int(71), custom, SchemaOptions.empty(), false, (tn Str, d JsVal, s Schema, o SchemaOptions, st bool) => custom_dispatch(tn, d, s, o, st))
+    var t72 = schema_resolve_with_custom(JsVal.of_int(72), custom, SchemaOptions.empty(), false, (tn Str, d JsVal, s Schema, o SchemaOptions, st bool) => custom_dispatch(tn, d, s, o, st))
+    var direct70 = t70.value.as_int()
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":2,\"op\":\"custom_resolver_tuple_variants\"" +
+        ",\"uid\":" + custom.uid().to(Str) +
+        ",\"detached_to_string\":" + jstr(custom_to_str(false)) +
+        ",\"direct70\":" + direct70.to(Str) +
+        ",\"t70\":" + inspect_tuple_json(t70) +
+        ",\"t71\":" + inspect_tuple_json(t71) +
+        ",\"t72\":" + inspect_tuple_json(t72) + "}")
+
+    var ok_obj = JsVal.of_object()
+    ok_obj.set_str("k", JsVal.of_str("ok"))
+    var pt_obj = schema_resolve_opt(false, s1, ok_obj, SchemaOptions.empty(), false)
+    var pt_null = schema_resolve_opt(false, s1, JsVal.of_null(), SchemaOptions.empty(), false)
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":3,\"op\":\"absent_schema_passthrough\"" +
+        ",\"obj_len\":" + pt_obj.tuple_len().to(Str) +
+        ",\"obj_val\":" + jval_json(pt_obj.value) +
+        ",\"null_len\":" + pt_null.tuple_len().to(Str) +
+        ",\"null_is_null\":" + bool_str(pt_null.value.tag() == JsVal.of_null().tag()) + "}")
+
+    var probe_m = JsVal.of_object()
+    probe_m.set_str("m", JsVal.of_int(1))
+    var dflt = clone(probe_m.share())
+    var eq = deep_equal(dflt, probe_m, true)
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":4,\"op\":\"cosmokit_recheck\",\"eq\":" + bool_str(eq) + "}")
+
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_default_clone_ignore_required_standard() void {
+    var c = "case_2_v02_default_clone_ignore_required_standard"
+    var def_obj = JsVal.of_object()
+    def_obj.set_str("count", JsVal.of_int(1))
+    var tags = JsVal.of_array()
+    tags.arr_push(JsVal.of_str("a"))
+    def_obj.set_str("tags", tags)
+
+    var s_def = schema_any().default_val(def_obj.share())
+    var out1 = s_def.call(JsVal.of_undefined())
+    out1.set_str("count", JsVal.of_int(99))
+    out1.get_str("tags").arr_push(JsVal.of_str("z"))
+    var out2 = s_def.call(JsVal.of_null())
+    var distinct = !out1.same_ref(out2) && !out2.same_ref(def_obj)
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":1,\"op\":\"default_clone_isolation\"" +
+        ",\"out1\":" + jval_json(out1) +
+        ",\"out2\":" + jval_json(out2) +
+        ",\"original_def\":" + jval_json(def_obj) +
+        ",\"distinct_refs\":" + bool_str(distinct) + "}")
+
+    var fb = JsVal.of_object()
+    fb.set_str("fallback", JsVal.of_bool(true))
+    var req_default = schema_any().default_val(fb).required_default()
+    var ignored_tuple = schema_resolve_with_ignore(JsVal.of_undefined(), req_default, SchemaOptions.empty(), (d JsVal, s Schema) => d.tag() == JsVal.of_undefined().tag() && s.meta().required())
+
+    var req_err_msg = ""
+    try {
+        schema_resolve(JsVal.of_undefined(), req_default, SchemaOptions.empty())
+    } catch msg {
+        var e = take_thrown_error(msg)
+        req_err_msg = e.get_str("message").as_str()
+    }
+    var s_opt = schema_any()
+    var opt_null = schema_resolve(JsVal.of_null(), s_opt, SchemaOptions.empty())
+    var opt_undef = schema_resolve(JsVal.of_undefined(), s_opt, SchemaOptions.empty())
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":2,\"op\":\"ignore_before_required_and_nullish\"" +
+        ",\"ignored_is_undef\":" + bool_str(ignored_tuple.value.tag() == JsVal.of_undefined().tag()) +
+        ",\"req_err_msg\":" + jstr(req_err_msg) +
+        ",\"opt_null_is_null\":" + bool_str(opt_null.value.tag() == JsVal.of_null().tag()) +
+        ",\"opt_undef_is_undef\":" + bool_str(opt_undef.value.tag() == JsVal.of_undefined().tag()) + "}")
+
+    var std_req = schema_any().required_default()
+    var std_schema = std_req.standard()
+    var ok_in = JsVal.of_object()
+    ok_in.set_str("ok", JsVal.of_int(1))
+    var ok_std = std_schema.validate(ok_in)
+    var bad_std = std_schema.validate(JsVal.of_undefined())
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":3,\"op\":\"standard_validate_ok_and_missing\"" +
+        ",\"vendor\":" + jstr(std_schema.vendor) +
+        ",\"version\":" + std_schema.version.to(Str) +
+        ",\"ok_value\":" + jval_json(ok_std.value) +
+        ",\"bad_issue_count\":" + bad_std.issue_count().to(Str) +
+        ",\"bad_msg\":" + jstr(bad_std.issue_message(0)) +
+        ",\"bad_has_path\":" + bool_str(bad_std.issue_has_path(0)) + "}")
+
+    var empty_opts = SchemaOptions.with_path(List<PathSegment>.new())
+    var empty_msg = ""
+    var empty_is_arr = false
+    var empty_len = -1
+    try {
+        schema_resolve(JsVal.of_undefined(), std_req, empty_opts)
+    } catch msg {
+        var e2 = take_thrown_error(msg)
+        empty_msg = e2.get_str("message").as_str()
+        var ep = e2.get_str("options").get_str("path")
+        empty_is_arr = ep.tag() == JsVal.of_array().tag()
+        if empty_is_arr {
+            empty_len = ep.arr_len()
+        }
+    }
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":4,\"op\":\"omitted_vs_empty_path\"" +
+        ",\"omitted_is_undef\":" + bool_str(bad_std.issue_path_ref(0).tag() == JsVal.of_undefined().tag()) +
+        ",\"empty_is_array\":" + bool_str(empty_is_arr) +
+        ",\"empty_len\":" + empty_len.to(Str) +
+        ",\"empty_msg\":" + jstr(empty_msg) + "}")
+
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_error_paths_spoof_and_loose_boundaries() void {
+    var c = "case_3_v03_error_paths_spoof_and_loose_boundaries"
+    var orig_arr = JsVal.of_array()
+    orig_arr.arr_push(JsVal.of_str("items"))
+    orig_arr.arr_push(JsVal.of_int(0))
+    var segs1 = List<PathSegment>.new()
+    segs1.push(PathSegment.of_str("items"))
+    segs1.push(PathSegment.of_num(0))
+    var opts1 = SchemaOptions.from_path_ref(segs1, orig_arr.share())
+    var ve1 = new_validation_error("invalid element", opts1)
+    var ve1_path = ve1.get_str("options").get_str("path")
+
+    var sym_named = JsSymbol.unique("tok")
+    var sym_anon = JsSymbol.unique("")
+    var segs2 = List<PathSegment>.new()
+    segs2.push(PathSegment.of_str("a"))
+    segs2.push(PathSegment.of_sym(sym_named))
+    segs2.push(PathSegment.of_sym(sym_anon))
+    segs2.push(PathSegment.of_num(2))
+    var ve2 = new_validation_error("bad token", SchemaOptions.with_path(segs2))
+
+    var ve_root = new_validation_error("root bad", SchemaOptions.empty())
+    var root_path_val = ve_root.get_str("options").get_str("path")
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":1,\"op\":\"validation_error_path_formatting\"" +
+        ",\"name1\":" + jstr(ve1.get_str("name").as_str()) +
+        ",\"msg1\":" + jstr(ve1.get_str("message").as_str()) +
+        ",\"same_path_ref\":" + bool_str(ve1_path.same_ref(orig_arr)) +
+        ",\"is_ve1\":" + bool_str(validation_error_is(ve1)) +
+        ",\"msg2\":" + jstr(ve2.get_str("message").as_str()) +
+        ",\"msg_root\":" + jstr(ve_root.get_str("message").as_str()) +
+        ",\"root_has_path_val\":" + bool_str(root_path_val.tag() != JsVal.of_undefined().tag()) + "}")
+
+    var spoof_err = JsVal.of_object()
+    spoof_err.set_str("name", JsVal.of_str("ValidationError"))
+    spoof_err.set_str("message", JsVal.of_str("fake ve"))
+    var spoof_type_err = JsVal.of_object()
+    spoof_type_err.set_str("name", JsVal.of_str("ValidationError"))
+    spoof_type_err.set_str("message", JsVal.of_str("fake te"))
+    var cross_mod = JsVal.of_object()
+    cross_mod.set_prop(JsKey.sym(JsSymbol.for_key("ValidationError")), JsVal.of_bool(true))
+    cross_mod.set_str("message", JsVal.of_str("x"))
+    cross_mod.set_str("options", JsVal.of_object())
+
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":2,\"op\":\"validation_error_is_checks\"" +
+        ",\"spoof_error\":" + bool_str(validation_error_is(spoof_err)) +
+        ",\"spoof_type_error\":" + bool_str(validation_error_is(spoof_type_err)) +
+        ",\"cross_module_marker\":" + bool_str(validation_error_is(cross_mod)) +
+        ",\"null_check\":" + bool_str(validation_error_is(JsVal.of_null())) + "}")
+
+    schema_extend_custom("spoof_thrower")
+    var sp_opts = JsVal.of_object()
+    sp_opts.set_str("type", JsVal.of_str("spoof_thrower"))
+    var spoof_schema = schema_from_options(sp_opts)
+    var caught_msg = ""
+    var caught_is_ve = true
+    try {
+        standard_validate_with(spoof_schema.standard(), JsVal.of_str("go"), (tn Str, d JsVal, s Schema, o SchemaOptions, st bool) => custom_dispatch(tn, d, s, o, st))
+    } catch msg {
+        var ce = take_thrown_error(msg)
+        caught_msg = ce.get_str("message").as_str()
+        caught_is_ve = validation_error_is(ce)
+    }
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":3,\"op\":\"standard_propagates_non_validation_error\"" +
+        ",\"caught_msg\":" + jstr(caught_msg) +
+        ",\"caught_is_ve\":" + bool_str(caught_is_ve) + "}")
+
+    var pair_opts = JsVal.of_object()
+    pair_opts.set_str("type", JsVal.of_str("custom_pair"))
+    var pair_strict = schema_from_options(pair_opts).default_val(JsVal.of_int(99))
+    var pair_loose = pair_strict.loose(true)
+    var strict_boom = ""
+    try {
+        schema_resolve_with_custom(JsVal.of_str("throw_err"), pair_strict, SchemaOptions.empty(), false, (tn Str, d JsVal, s Schema, o SchemaOptions, st bool) => custom_dispatch(tn, d, s, o, st))
+    } catch msg {
+        strict_boom = take_thrown_error(msg).get_str("message").as_str()
+    }
+    var loose_res = schema_resolve_with_custom(JsVal.of_str("throw_err"), pair_loose, SchemaOptions.empty(), false, (tn Str, d JsVal, s Schema, o SchemaOptions, st bool) => custom_dispatch(tn, d, s, o, st))
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":4,\"op\":\"loose_resolver_throw_vs_strict\"" +
+        ",\"strict_boom\":" + jstr(strict_boom) +
+        ",\"loose_len\":" + loose_res.tuple_len().to(Str) +
+        ",\"loose_val\":" + jval_json(loose_res.value) + "}")
+
+    var missing_opts = JsVal.of_object()
+    missing_opts.set_str("type", JsVal.of_str("missing_kind_xyz"))
+    var missing_loose = schema_from_options(missing_opts).default_val(JsVal.of_str("never_used")).loose(true)
+    var missing_segs = List<PathSegment>.new()
+    missing_segs.push(PathSegment.of_str("cfg"))
+    var missing_err_msg = ""
+    var missing_is_ve = false
+    try {
+        schema_resolve(JsVal.of_str("anything"), missing_loose, SchemaOptions.with_path(missing_segs))
+    } catch msg {
+        var me = take_thrown_error(msg)
+        missing_err_msg = me.get_str("message").as_str()
+        missing_is_ve = validation_error_is(me)
+    }
+    print("TRACE|{\"case\":" + jstr(c) + ",\"step\":5,\"op\":\"missing_resolver_not_swallowed_by_loose\"" +
+        ",\"missing_is_ve\":" + bool_str(missing_is_ve) +
+        ",\"missing_err_msg\":" + jstr(missing_err_msg) + "}")
+
+    print("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_callable_uid_tostring_and_tuple()
+    case_2_v02_default_clone_ignore_required_standard()
+    case_3_v03_error_paths_spoof_and_loose_boundaries()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}

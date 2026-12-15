@@ -61,6 +61,9 @@ class PlanSpec:
     vitest_name_patterns: tuple[str, ...] = ()
     expected_vitest_total_count: int | None = None
     ts_node_flags: tuple[str, ...] = ()
+    ts_use_rc_loader: bool = False
+    extra_ts_probe_files: tuple[tuple[str, str], ...] = ()
+    auto_pac_deps: tuple[tuple[str, str], ...] = ()
     expected_case_steps: tuple[tuple[str, tuple[int, ...]], ...] = ()
     expected_aux_trace_cases: tuple[str, ...] = ()
     required_trace_keys: tuple[str, ...] = ("op",)
@@ -382,7 +385,167 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_4_v04_downstream_consumer_flows", (1,)),
         ),
     ),
+    "018": PlanSpec(
+        plan_id="018",
+        lock_key="018",
+        map_rel="upstream/maps/vendor/schemastery/src/index.toml",
+        target_module="index",
+        target_rel="vendor/schemastery/src/index.at",
+        test_rel="vendor/schemastery/tests/schema-core.spec.at",
+        upstream_filter="@deepseek-ai/schemastery...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/schemastery",
+        tsconfig_expected_path="./vendor/schemastery/src",
+        expected_vitest_count=0,
+        expected_auto_cases=3,
+        extra_auto_modules=(
+            ("schema_core_consumer_b.at", "vendor/schemastery/tests/schema_core_consumer_b.at"),
+        ),
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/schema-core.ts",
+        extra_ts_probe_files=(
+            ("schema-core-consumer-b.ts", "tools/dsh/probes/schema-core-consumer-b.ts"),
+        ),
+        type_probe_rel="tools/dsh/probes/schema-core-types.ts",
+        upstream_license_rel="vendor/schemastery/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+        ),
+        ts_use_rc_loader=True,
+        expected_case_steps=(
+            ("case_1_v01_callable_uid_tostring_and_tuple", (1, 2, 3, 4)),
+            ("case_2_v02_default_clone_ignore_required_standard", (1, 2, 3, 4)),
+            ("case_3_v03_error_paths_spoof_and_loose_boundaries", (1, 2, 3, 4, 5)),
+        ),
+    ),
 }
+
+
+RC_TS_LOADER_MJS = r"""import crypto from 'node:crypto'
+import fs from 'node:fs'
+import { createRequire } from 'node:module'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+let cfg = null
+let ts = null
+const recorded = new Map()
+
+function recordFile(specifier, mappedPkg, filePath) {
+  const normPath = path.resolve(filePath)
+  if (!normPath.startsWith(cfg.rcDir)) return
+  const rel = path.relative(cfg.rcDir, normPath).replaceAll('\\', '/')
+  const key = `${mappedPkg || ''}|${rel}`
+  if (!recorded.has(key)) {
+    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(normPath)).digest('hex')
+    recorded.set(key, {
+      specifier,
+      package: mappedPkg,
+      resolved_rel: rel,
+      sha256,
+    })
+    fs.writeFileSync(cfg.logPath, JSON.stringify(Array.from(recorded.values()), null, 2), 'utf8')
+  }
+}
+
+function resolveTsFileCandidate(basePath) {
+  if (fs.existsSync(basePath) && fs.statSync(basePath).isFile()) return basePath
+  if (fs.existsSync(basePath + '.ts') && fs.statSync(basePath + '.ts').isFile()) return basePath + '.ts'
+  if (fs.existsSync(basePath) && fs.statSync(basePath).isDirectory()) {
+    const idx = path.join(basePath, 'index.ts')
+    if (fs.existsSync(idx) && fs.statSync(idx).isFile()) return idx
+  }
+  return null
+}
+
+export async function initialize(data) {
+  cfg = data
+  const req = createRequire(import.meta.url)
+  ts = req(cfg.tsPath)
+  fs.writeFileSync(cfg.logPath, '[]', 'utf8')
+}
+
+export async function resolve(specifier, context, nextResolve) {
+  if (Object.prototype.hasOwnProperty.call(cfg.paths, specifier)) {
+    const targets = cfg.paths[specifier]
+    if (Array.isArray(targets) && targets.length > 0) {
+      const target = path.resolve(cfg.rcDir, targets[0])
+      const hit = resolveTsFileCandidate(target)
+      if (hit) {
+        recordFile(specifier, specifier, hit)
+        return { url: pathToFileURL(hit).href, shortCircuit: true }
+      }
+    }
+  }
+  if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL?.startsWith('file://')) {
+    const parentPath = fileURLToPath(context.parentURL)
+    const candidate = path.resolve(path.dirname(parentPath), specifier)
+    const hit = resolveTsFileCandidate(candidate)
+    if (hit) {
+      recordFile(specifier, null, hit)
+      return { url: pathToFileURL(hit).href, shortCircuit: true }
+    }
+  }
+  return nextResolve(specifier, context)
+}
+
+export async function load(url, context, nextLoad) {
+  if (url.startsWith('file://') && (url.endsWith('.ts') || url.endsWith('.mts'))) {
+    const filePath = fileURLToPath(url)
+    const sourceText = fs.readFileSync(filePath, 'utf8')
+    const out = ts.transpileModule(sourceText, {
+      fileName: filePath,
+      compilerOptions: {
+        target: ts.ScriptTarget.ES2024,
+        module: ts.ModuleKind.ESNext,
+        sourceMap: false,
+        verbatimModuleSyntax: false,
+        esModuleInterop: true,
+      },
+    })
+    return { format: 'module', shortCircuit: true, source: out.outputText }
+  }
+  return nextLoad(url, context)
+}
+"""
+
+
+def _write_rc_ts_loader(work_tmp: pathlib.Path, rc_dir: pathlib.Path, tsconfig: dict[str, Any], log_path: pathlib.Path) -> pathlib.Path:
+    raw_paths = (tsconfig.get("compilerOptions") or {}).get("paths") or {}
+    exact_paths = {k: v for k, v in raw_paths.items() if "*" not in k and isinstance(v, list) and v}
+    ts_js = rc_dir / "node_modules" / "typescript" / "lib" / "typescript.js"
+    if not ts_js.is_file():
+        raise VerifyError(f"missing RC TypeScript runtime: {ts_js}")
+    loader_file = work_tmp / "rc-ts-loader.mjs"
+    loader_file.write_text(RC_TS_LOADER_MJS, encoding="utf-8")
+    cfg_file = work_tmp / "rc-loader-config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "rcDir": str(rc_dir.resolve()),
+                "paths": exact_paths,
+                "tsPath": str(ts_js.resolve()),
+                "logPath": str(log_path.resolve()),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    register_file = work_tmp / "rc-ts-register.mjs"
+    register_file.write_text(
+        "import fs from 'node:fs'\n"
+        "import { register } from 'node:module'\n"
+        "const cfg = JSON.parse(fs.readFileSync(new URL('./rc-loader-config.json', import.meta.url), 'utf8'))\n"
+        "register(new URL('./rc-ts-loader.mjs', import.meta.url).href, { parentURL: import.meta.url, data: cfg })\n",
+        encoding="utf-8",
+    )
+    return register_file
 
 
 TS_DEQUE_DRIVER = r"""
@@ -1343,7 +1506,9 @@ def verify_symbol_presence(
             up_leaf = up_full.split(".")[-1]
             tgt_leaf = tgt_full.split(".")[-1]
             if entry.get("kind") != "static-constructor":
-                if not re.search(rf"\b{re.escape(up_leaf)}\b", ts_source):
+                lead_b = r"\b" if (up_leaf and (up_leaf[0].isalnum() or up_leaf[0] == "_")) else ""
+                tail_b = r"\b" if (up_leaf and (up_leaf[-1].isalnum() or up_leaf[-1] == "_")) else ""
+                if not re.search(rf"{lead_b}{re.escape(up_leaf)}{tail_b}", ts_source):
                     raise VerifyError(f"upstream symbol `{up_full}` not found in pinned `{spec.map_rel}` source")
             if not re.search(rf"\b{re.escape(tgt_leaf)}\b", auto_source):
                 raise VerifyError(f"mapped target symbol `{tgt_full}` missing in `{spec.target_rel}`")
@@ -1603,6 +1768,28 @@ def check_source(
     ts_source = git_blob_bytes(repo, commit, sym_map["source_path"]).decode("utf-8")
     auto_source = auto_src_path.read_text(encoding="utf-8")
     auto_test = auto_test_path.read_text(encoding="utf-8")
+    if pkg_imp := sym_map.get("package_imports"):
+        pac_file = root / pkg_imp["pac_path"]
+        if not pac_file.is_file():
+            raise VerifyError(f"missing package manifest `{pac_file}`")
+        pac_txt = _strip_auto_line_comments(pac_file.read_text(encoding="utf-8"))
+        dep_name = pkg_imp["dep_name"]
+        dep_path = pkg_imp["dep_path"]
+        dep_pat = rf"""dep\s+["']{re.escape(dep_name)}["']\s*\{{[^}}]*path\s*:\s*["']{re.escape(dep_path)}["']"""
+        if not re.search(dep_pat, pac_txt, re.DOTALL):
+            raise VerifyError(
+                f"package manifest `{pkg_imp['pac_path']}` must declare `dep \"{dep_name}\" {{ path: \"{dep_path}\" }}`"
+            )
+        barrel_prefix = pkg_imp["barrel_prefix"]
+        clean_src = _strip_auto_line_comments(auto_source)
+        used_from_dep = re.findall(rf"^\s*use\s+({re.escape(dep_name)}\.[A-Za-z0-9_.]+)", clean_src, re.MULTILINE)
+        if not used_from_dep:
+            raise VerifyError(f"`{spec.target_rel}` must import runtime helpers via `{barrel_prefix}.*`")
+        bad_imports = [u for u in used_from_dep if not u.startswith(f"{barrel_prefix}.")]
+        if bad_imports:
+            raise VerifyError(
+                f"`{spec.target_rel}` bypassed barrel `{barrel_prefix}` via {bad_imports}"
+            )
     checked_symbols = verify_symbol_presence(
         spec,
         sym_map,
@@ -2162,6 +2349,12 @@ def compare(
                 else:
                     vitest_cases = all_assertions
 
+        for extra_ts_name, extra_ts_rel in spec.extra_ts_probe_files:
+            extra_ts_src = root / extra_ts_rel
+            if not extra_ts_src.is_file():
+                raise VerifyError(f"missing extra TS probe `{extra_ts_src}`")
+            (work_tmp / extra_ts_name).write_bytes(extra_ts_src.read_bytes())
+
         type_probe_cmd: list[str] = []
         type_probe_exit: int | None = None
         if spec.type_probe_rel:
@@ -2175,21 +2368,56 @@ def compare(
                 tsc_js = repo / "node_modules" / "typescript" / "bin" / "tsc"
             if not tsc_js.is_file():
                 raise VerifyError(f"missing TypeScript compiler in RC or repo install: {tsc_js}")
-            type_probe_cmd = [
-                "node",
-                str(tsc_js),
-                "--noEmit",
-                "--strict",
-                "--target",
-                "ES2022",
-                "--module",
-                "ESNext",
-                "--moduleResolution",
-                "bundler",
-                "--allowImportingTsExtensions",
-                "--skipLibCheck",
-                str(type_probe_dst),
-            ]
+            if spec.ts_use_rc_loader:
+                raw_paths = (tsconfig.get("compilerOptions") or {}).get("paths") or {}
+                mapped_paths: dict[str, list[str]] = {}
+                for alias, targets in raw_paths.items():
+                    if isinstance(targets, list):
+                        resolved_targets: list[str] = []
+                        for t in targets:
+                            clean_t = str(t).removeprefix("./")
+                            cand_dir = rc_dir / clean_t
+                            if "*" not in alias and cand_dir.is_dir() and (cand_dir / "index.ts").is_file():
+                                resolved_targets.append(f"./rc/{clean_t}/index.ts")
+                            else:
+                                resolved_targets.append(f"./rc/{clean_t}")
+                        mapped_paths[alias] = resolved_targets
+                tp_cfg = {
+                    "extends": "./rc/tsconfig.base.json",
+                    "compilerOptions": {
+                        "noEmit": True,
+                        "strict": True,
+                        "composite": False,
+                        "incremental": False,
+                        "noUncheckedIndexedAccess": False,
+                        "exactOptionalPropertyTypes": False,
+                        "noImplicitOverride": False,
+                        "noUnusedLocals": False,
+                        "noUnusedParameters": False,
+                        "types": [],
+                        "paths": mapped_paths,
+                    },
+                    "files": ["./ts-type-probe.ts"],
+                }
+                tp_cfg_path = work_tmp / "tsconfig.typeprobe.json"
+                tp_cfg_path.write_text(json.dumps(tp_cfg, indent=2), encoding="utf-8")
+                type_probe_cmd = ["node", str(tsc_js), "-p", str(tp_cfg_path)]
+            else:
+                type_probe_cmd = [
+                    "node",
+                    str(tsc_js),
+                    "--noEmit",
+                    "--strict",
+                    "--target",
+                    "ES2022",
+                    "--module",
+                    "ESNext",
+                    "--moduleResolution",
+                    "bundler",
+                    "--allowImportingTsExtensions",
+                    "--skipLibCheck",
+                    str(type_probe_dst),
+                ]
             type_probe_proc = run_cmd(type_probe_cmd, cwd=work_tmp)
             type_probe_exit = type_probe_proc.returncode
             if type_probe_proc.returncode != 0:
@@ -2214,14 +2442,23 @@ def compare(
         else:
             raise VerifyError(f"unknown TS driver kind `{spec.driver_kind}` for plan {spec.plan_id}")
         use_probe_runner = spec.driver_kind not in ("deque", "error")
-        ts_cmd = (
-            ["node", *spec.ts_node_flags, str(ts_driver)]
-            if use_probe_runner
-            else ["node", str(ts_driver)]
-        )
+        ts_resolved_imports: list[dict[str, Any]] = []
+        if spec.ts_use_rc_loader:
+            ts_imports_log = out_dir / "ts-resolved-imports.json"
+            register_file = _write_rc_ts_loader(work_tmp, rc_dir, tsconfig, ts_imports_log)
+            ts_cmd = ["node", f"--import={register_file.as_uri()}", *spec.ts_node_flags, str(ts_driver)]
+        else:
+            ts_imports_log = None
+            ts_cmd = (
+                ["node", *spec.ts_node_flags, str(ts_driver)]
+                if use_probe_runner
+                else ["node", str(ts_driver)]
+            )
         ts_proc = run_cmd(ts_cmd, cwd=work_tmp if use_probe_runner else rc_dir)
         if ts_proc.returncode != 0:
             raise VerifyError(f"TS trace driver failed (exit {ts_proc.returncode}):\n{ts_proc.stdout}\n{ts_proc.stderr}")
+        if ts_imports_log is not None and ts_imports_log.is_file():
+            ts_resolved_imports = json.loads(ts_imports_log.read_text(encoding="utf-8"))
         expected_case_names = (
             [name for name, _ in spec.expected_case_steps if name not in spec.expected_aux_trace_cases]
             if spec.expected_case_steps
@@ -2239,17 +2476,61 @@ def compare(
         # Build isolated Auto package importing verbatim repo module & spec.
         auto_pkg = work_tmp / "auto-pkg"
         (auto_pkg / "src").mkdir(parents=True, exist_ok=True)
-        (auto_pkg / "pac.at").write_text(f'name: "dsh-{spec.target_module}-verify"\nversion: "0.1.0"\napi: "rust"\n', encoding="utf-8")
 
         src_bytes = (root / spec.target_rel).read_bytes()
         test_bytes = (root / spec.test_rel).read_bytes()
         for tok in spec.forbidden_tokens:
             if tok.encode("utf-8") in src_bytes:
                 raise VerifyError(f"{spec.target_rel} must not contain `{tok}`")
-        (auto_pkg / "src" / f"{spec.target_module}.at").write_bytes(src_bytes)
-        (auto_pkg / "src" / "main.at").write_bytes(test_bytes)
-        for mod_name, mod_rel in spec.extra_auto_modules:
-            (auto_pkg / "src" / mod_name).write_bytes((root / mod_rel).read_bytes())
+        auto_consumed_files: list[dict[str, str]] = []
+        if spec.auto_pac_deps:
+            dep_lines: list[str] = []
+            for pkg_name, pkg_rel in spec.auto_pac_deps:
+                pkg_src_dir = root / pkg_rel
+                pkg_dst_dir = work_tmp / "pkgs" / pkg_name
+                if not (pkg_src_dir / "pac.at").is_file():
+                    raise VerifyError(f"missing package manifest `{pkg_src_dir / 'pac.at'}`")
+                (pkg_dst_dir / "src").mkdir(parents=True, exist_ok=True)
+                for fn_path in [pkg_src_dir / "pac.at", *sorted((pkg_src_dir / "src").rglob("*.at"))]:
+                    rel_in_pkg = fn_path.relative_to(pkg_src_dir)
+                    dst_file = pkg_dst_dir / rel_in_pkg
+                    dst_file.parent.mkdir(parents=True, exist_ok=True)
+                    raw_b = fn_path.read_bytes()
+                    dst_file.write_bytes(raw_b)
+                    auto_consumed_files.append(
+                        {
+                            "package": pkg_name,
+                            "path": fn_path.relative_to(root).as_posix(),
+                            "sha256": sha256_bytes(raw_b),
+                        }
+                    )
+                dep_lines.append(f'dep "{pkg_name}" {{\n    path: "../pkgs/{pkg_name}"\n}}')
+            pac_body = f'name: "dsh-{spec.target_module}-verify"\nversion: "0.1.0"\napi: "rust"\n\n' + "\n\n".join(dep_lines) + "\n"
+            (auto_pkg / "pac.at").write_text(pac_body, encoding="utf-8")
+            (auto_pkg / "src" / "main.at").write_bytes(test_bytes)
+            auto_consumed_files.append(
+                {
+                    "package": "app",
+                    "path": spec.test_rel,
+                    "sha256": sha256_bytes(test_bytes),
+                }
+            )
+            for mod_name, mod_rel in spec.extra_auto_modules:
+                raw_b = (root / mod_rel).read_bytes()
+                (auto_pkg / "src" / mod_name).write_bytes(raw_b)
+                auto_consumed_files.append(
+                    {
+                        "package": "app",
+                        "path": mod_rel,
+                        "sha256": sha256_bytes(raw_b),
+                    }
+                )
+        else:
+            (auto_pkg / "pac.at").write_text(f'name: "dsh-{spec.target_module}-verify"\nversion: "0.1.0"\napi: "rust"\n', encoding="utf-8")
+            (auto_pkg / "src" / f"{spec.target_module}.at").write_bytes(src_bytes)
+            (auto_pkg / "src" / "main.at").write_bytes(test_bytes)
+            for mod_name, mod_rel in spec.extra_auto_modules:
+                (auto_pkg / "src" / mod_name).write_bytes((root / mod_rel).read_bytes())
 
         proof_path = out_dir / "a2r-proof.json"
         if proof_path.exists():
@@ -2344,6 +2625,8 @@ def compare(
             "vitest_total_count": vitest_total_count,
             "ts_cases": ts_cases,
             "auto_cases": auto_cases,
+            "ts_resolved_imports": ts_resolved_imports,
+            "auto_consumed_files": auto_consumed_files,
             "trace_steps_compared": len(ts_traces),
             "first_diff": diff,
         }

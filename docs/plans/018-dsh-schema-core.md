@@ -4,9 +4,9 @@ status: drafting
 feature_name: Schemastery 构造、解析与标准验证接口
 author: [Codex]
 created_at: 2026-12-14
-updated_at: 2026-12-14
+updated_at: 2026-12-15
 plan_revision: 1
-current_step: 0
+current_step: 5
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -88,17 +88,21 @@ python -B -m unittest -v tests/test_dsh_018_schema_core.py
 
 工作树 `D:/autostack/.wt/musk-018/auto-musk`，分支 `plan-018-dev`。Flash 指 DeepSeek Flash。按任务号登记，交接须附冻结输入、预期输出和允许改动的文件。未定型分支返回 T-01。
 
-- [ ] T-01 核心负责人，前置 PLAN-017 已复审并落地。先用独立 Auto 调用者证明同名模块隔离、可调用对象、同步异常与双返回。确定共享上下文及所有权。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
-- [ ] T-02 Flash，前置 T-01。仅改测试和探针，准备 uid、错误路径、ignore、required 和回调顺序探针，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
-- [ ] T-03 核心负责人，前置 T-02。实现构造器、extend、resolve 主干、any、标准接口及真实跨包构建。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
-- [ ] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按冻结接口补错误路径的文本格式化，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
-- [ ] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
+- [x] T-01 核心负责人，前置 PLAN-017 已复审并落地。先用独立 Auto 调用者证明同名模块隔离、可调用对象、同步异常与双返回。确定共享上下文及所有权。在 §9 登记最小探针、接口和阻塞（owner_stage: work，AC-01～03）。
+- [x] T-02 Flash，前置 T-01。仅改测试和探针，准备 uid、错误路径、ignore、required 和回调顺序探针，保存 V-01～04 的实际 RC 输出和失败对照（owner_stage: work，AC-01～03）。
+- [x] T-03 核心负责人，前置 T-02。实现构造器、extend、resolve 主干、any、标准接口及真实跨包构建。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
+- [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按冻结接口补错误路径的文本格式化，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
+- [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
 - [ ] T-06 独立复审，前置 T-05。从新包只通过公开入口消费，独立注入普通错误及跨模块 ValidationError。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
 - [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-018 r1，outcome: pass，next: 确认 017 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
+- 2026-12-15，stage: work (T-01～T-05)：完成 `PLAN-018` 设计 §4 语言能力缺口补齐与 Schemastery core 实现：
+  - Auto 多包 `pac.at` `dep` 补齐：`auto-lang` (`7a3090417d`) 与 `auto-man` (`0ad75870c7`) 落地 `transpile_multi_package_rust` 与 `discover_project_with_deps`，支持 `dep "cosmokit" { path: "../cosmokit" }`、菱形/传递依赖及同名模块 (`src/index.at`) 隔离编译，已合入各自 `master` 并重编译 canonical `auto.exe`。
+  - Schemastery core 纯 Auto 实现（`vendor/schemastery/pac.at`、`vendor/schemastery/src/index.at`）：仅从 `cosmokit.index` 导入，零 `use.rs`/FFI；实现 `Schema` 全局 `uid` 注册、`Schema.extend` 同名覆盖与方法分流、`Schema.resolve`（`ignore`/`required`/`loose`/`default` 与 `[adapted]` 双返回 `ResolveResult`）、`Schema.any`、`schema_callable`/`schema_bind_to_string`、`ValidationError`（`Symbol.for("ValidationError")` 跨模块身份校验、路径片段格式化 `Symbol` -> `[Symbol(Symbol(...))]`、`take_thrown_error`）及 `~standard` 校验接口。
+  - 验证与负控：`tools/dsh/verify.py` 扩展 RC ESM loader、TypeScript `tsconfig.typeprobe.json`、跨包 staging 消费回执与 `[package_imports]` 桶约束校验；`check-source 018`、`compare 018`（含独立消费者包 `schema_core_consumer_b`）及 `tests/test_dsh_018_schema_core.py`（4/4，含 3 项 V-04 变异负控与 TS/Auto 类型正反控）全绿；`SD-01` 已更新。
 
 ## 10. 待澄清事项
 
