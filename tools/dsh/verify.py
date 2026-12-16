@@ -701,6 +701,42 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_4_v04_retained_updates_race_guards_and_config_identity", (1, 2)),
         ),
     ),
+    "027": PlanSpec(
+        plan_id="027",
+        lock_key="027",
+        map_rel="upstream/maps/vendor/cordis/src/index.toml",
+        target_module="index",
+        target_rel="vendor/cordis/src/index.at",
+        test_rel="vendor/cordis/tests/service_index.spec.at",
+        upstream_filter="@deepseek-ai/cordis...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/cordis",
+        tsconfig_expected_path="./vendor/cordis/src",
+        expected_vitest_count=0,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("cordis", "vendor/cordis"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/cordis-service-index.ts",
+        type_probe_rel="tools/dsh/probes/cordis-service-index-types.ts",
+        upstream_license_rel="vendor/cordis/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/cordis...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_service_provide_check_tracker_and_lifecycle", (1, 2)),
+            ("case_2_v02_service_callable_extend_and_filter", (1, 2)),
+            ("case_3_v03_service_resolve_config_and_has_instance", (1, 2)),
+            ("case_4_v04_package_barrel_and_cross_package_flow", (1, 2)),
+        ),
+    ),
 }
 
 
@@ -1667,12 +1703,24 @@ def verify_barrel_reexports(
     child_at_cache: dict[str, str] = {}
     child_blob_cache: dict[str, str] = {}
     child_map_cache: dict[str, dict[str, Any]] = {}
+    pkg_src_dir = pathlib.PurePosixPath(leaf_cfg["source"]).parent.as_posix()
+
+    def _find_child_entry(src_plan: str, child_ts_rel: str) -> dict[str, Any] | None:
+        lock_leaf = lock.get("leaves", {}).get(src_plan)
+        if not lock_leaf:
+            return None
+        if lock_leaf.get("source") == child_ts_rel:
+            return lock_leaf
+        for peer in list(lock_leaf.get("scc_peer_sources") or []):
+            if peer.get("source") == child_ts_rel:
+                return peer
+        return None
 
     def verify_child_provenance(mod_name: str, src_plan: str, src_blob: str) -> tuple[str, str, dict[str, Any]]:
-        child_ts_rel = f"vendor/cosmokit/src/{mod_name}.ts"
-        child_at_rel = f"vendor/cosmokit/src/{mod_name}.at"
-        lock_leaf = lock.get("leaves", {}).get(src_plan)
-        if not lock_leaf or lock_leaf.get("source") != child_ts_rel or lock_leaf.get("source_blob") != src_blob:
+        child_ts_rel = f"{pkg_src_dir}/{mod_name}.ts"
+        child_at_rel = f"{pkg_src_dir}/{mod_name}.at"
+        child_entry = _find_child_entry(src_plan, child_ts_rel)
+        if not child_entry or child_entry.get("source_blob") != src_blob:
             raise VerifyError(f"barrel map child mismatch for `{mod_name}` (plan {src_plan})")
         if child_ts_rel not in child_blob_cache:
             child_blob_cache[child_ts_rel] = git_blob_hash(repo, commit, child_ts_rel)
@@ -1685,13 +1733,24 @@ def verify_barrel_reexports(
                 raise VerifyError(f"missing barrel child Auto source `{child_at_path}`")
             child_ts_cache[mod_name] = git_blob_bytes(repo, commit, child_ts_rel).decode("utf-8")
             child_at_cache[mod_name] = _strip_auto_line_comments(child_at_path.read_text(encoding="utf-8"))
-        map_rel = lock_leaf.get("map", "")
+        map_rel = child_entry.get("map", "")
         if map_rel not in child_map_cache:
             child_map_path = root / map_rel
             if not child_map_path.is_file():
                 raise VerifyError(f"missing child symbol map `{child_map_path}` for plan {src_plan}")
             child_map_cache[map_rel] = tomllib.loads(child_map_path.read_text(encoding="utf-8"))
         return child_ts_cache[mod_name], child_at_cache[mod_name], child_map_cache[map_rel]
+
+    def _child_defines_or_reexports(child_at: str, src_target: str) -> bool:
+        if re.search(rf"\bpub\s+(?:fn|type|const|spec|enum)\s+{re.escape(src_target)}\b", child_at):
+            return True
+        if re.search(
+            rf"^\s*pub\s+use\s+[A-Za-z_][A-Za-z0-9_]*\.(?:{re.escape(src_target)}|[A-Za-z_][A-Za-z0-9_]*\s+as\s+{re.escape(src_target)})\s*$",
+            child_at,
+            re.MULTILINE,
+        ):
+            return True
+        return False
 
     def _child_map_owns_symbol(child_map: dict[str, Any], src_plan: str, up_full: str, up_leaf: str) -> bool:
         ns_prefix = f"{up_leaf}."
@@ -1724,15 +1783,15 @@ def verify_barrel_reexports(
                 f"but child map does not bind `{up_full}` under plan `{src_plan}`"
             )
         if not re.search(rf"\bexport\b[\s\S]{{0,80}}\b{re.escape(up_leaf)}\b", child_ts):
-            raise VerifyError(f"upstream export `{up_full}` not found in `vendor/cosmokit/src/{src_mod}.ts`")
+            raise VerifyError(f"upstream export `{up_full}` not found in `{pkg_src_dir}/{src_mod}.ts`")
         bound = reexport_bindings.get(tgt_leaf)
         if not bound or bound[0] != src_mod or bound[1] != src_target:
             raise VerifyError(
                 f"barrel re-export `{tgt_leaf}` expected `{src_mod}.{src_target}` in `{spec.target_rel}`, got {bound}"
             )
-        if not re.search(rf"\bpub\s+(?:fn|type|const|spec|enum)\s+{re.escape(src_target)}\b", child_at):
+        if not _child_defines_or_reexports(child_at, src_target):
             raise VerifyError(
-                f"barrel target `{src_mod}.{src_target}` not defined as `pub` in `vendor/cosmokit/src/{src_mod}.at`"
+                f"barrel target `{src_mod}.{src_target}` not defined as `pub` in `{pkg_src_dir}/{src_mod}.at`"
             )
         if entry.get("kind") == "reexport":
             runtime_count += 1
@@ -1752,8 +1811,8 @@ def verify_barrel_reexports(
         bound = reexport_bindings.get(tgt_leaf)
         if not bound or bound[0] != src_mod or bound[1] != src_target:
             raise VerifyError(f"barrel type/helper re-export `{src_mod}.{src_target}` (as `{tgt_leaf}`) missing in `{spec.target_rel}`")
-        if not re.search(rf"\bpub\s+(?:fn|type|const|spec|enum)\s+{re.escape(src_target)}\b", child_at):
-            raise VerifyError(f"barrel type/helper target `{src_mod}.{src_target}` missing in `vendor/cosmokit/src/{src_mod}.at`")
+        if not _child_defines_or_reexports(child_at, src_target):
+            raise VerifyError(f"barrel type/helper target `{src_mod}.{src_target}` missing in `{pkg_src_dir}/{src_mod}.at`")
 
     return checked
 

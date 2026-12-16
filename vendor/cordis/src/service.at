@@ -1,0 +1,370 @@
+// Pure Auto Cordis Service base class mirrored from deepseek-harness
+// `vendor/cordis/src/service.ts` (blob dc5742f8c22d338e6aee874b5bca51b3e3031165)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsVal
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.is_nullable
+use cosmokit.index.define_property
+use cosmokit.index.define_property_str
+use cosmokit.index.js_get_prototype_of
+
+use context.Context
+use context.context_intercept
+
+use utils.JsCallable
+use utils.Tracker
+use utils.register_js_function
+use utils.create_callable
+use utils.join_prototype
+use utils.is_object
+use utils.proxy_has
+use utils.proxy_get
+use utils.proxy_set
+use utils.proxy_apply
+use utils.sym_init
+use utils.sym_check
+use utils.sym_config
+use utils.sym_invoke
+use utils.sym_extend
+use utils.sym_tracker
+use utils.sym_resolve_config
+use utils.sym_filter
+use utils.sym_isolate
+
+const SVC_FN_REGULAR int = 0
+const SVC_FN_CLASS int = 5
+
+fn sym_has_instance() JsSymbol {
+    return JsSymbol.for_key("Symbol.hasInstance")
+}
+
+fn svc_own_keys_clone(target JsVal) List<JsKey> {
+    var keys = target.own_keys()
+    var out = List<JsKey>.new()
+    var i = 0
+    while i < keys.len() {
+        out.push(JsKey {
+            kind: keys.get(i).kind,
+            str_key: keys.get(i).str_key.clone(),
+            sym_id: keys.get(i).sym_id,
+            sym_desc: keys.get(i).sym_desc.clone(),
+            sym_global: keys.get(i).sym_global,
+            sym_gkey: keys.get(i).sym_gkey.clone()
+        })
+        i = i + 1
+    }
+    return out
+}
+
+fn svc_assign_props(dst JsVal, src JsVal) void {
+    if is_nullable(src) || !is_object(src) {
+        return
+    }
+    var keys = svc_own_keys_clone(src.share())
+    var i = 0
+    while i < keys.len() {
+        var kc = JsKey {
+            kind: keys.get(i).kind,
+            str_key: keys.get(i).str_key.clone(),
+            sym_id: keys.get(i).sym_id,
+            sym_desc: keys.get(i).sym_desc.clone(),
+            sym_global: keys.get(i).sym_global,
+            sym_gkey: keys.get(i).sym_gkey.clone()
+        }
+        if src.prop_enumerable(kc) {
+            var k2 = JsKey {
+                kind: keys.get(i).kind,
+                str_key: keys.get(i).str_key.clone(),
+                sym_id: keys.get(i).sym_id,
+                sym_desc: keys.get(i).sym_desc.clone(),
+                sym_global: keys.get(i).sym_global,
+                sym_gkey: keys.get(i).sym_gkey.clone()
+            }
+            var val = proxy_get(src.share(), k2, src.share())
+            var k3 = JsKey {
+                kind: keys.get(i).kind,
+                str_key: keys.get(i).str_key.clone(),
+                sym_id: keys.get(i).sym_id,
+                sym_desc: keys.get(i).sym_desc.clone(),
+                sym_global: keys.get(i).sym_global,
+                sym_gkey: keys.get(i).sym_gkey.clone()
+            }
+            var _ok = proxy_set(dst.share(), k3, val, dst.share())
+        }
+        i = i + 1
+    }
+}
+
+fn svc_tracker_from_js(tr_js JsVal, fallback_name Str) Tracker {
+    if !is_nullable(tr_js) && is_object(tr_js) {
+        var assoc_v = proxy_get(tr_js.share(), JsKey.str("associate"), tr_js.share())
+        var prop_v = proxy_get(tr_js.share(), JsKey.str("property"), tr_js.share())
+        var ns_v = proxy_get(tr_js.share(), JsKey.str("noShadow"), tr_js.share())
+        var has_assoc = !is_nullable(assoc_v)
+        var assoc = ""
+        if has_assoc {
+            assoc = assoc_v.as_str()
+        }
+        var has_prop = !is_nullable(prop_v)
+        var prop = "ctx"
+        if has_prop {
+            prop = prop_v.as_str()
+        }
+        var no_shadow = !ns_v.is_falsy()
+        return Tracker.make(has_assoc, assoc, has_prop, prop, no_shadow)
+    }
+    return Tracker.make(true, fallback_name.clone(), true, "ctx", false)
+}
+
+pub type ServiceCallable as JsCallable {
+    pub op Str
+
+    fn clone_cb() JsCallable {
+        return ServiceCallable { op: .op.clone() }
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "ctor" {
+            var ctx_v = JsVal.of_undefined()
+            if args.len() > 0 {
+                ctx_v = args.get(0).share()
+            }
+            var name_v = JsVal.of_undefined()
+            if args.len() > 1 {
+                name_v = args.get(1).share()
+            }
+            return Service.construct(this_arg, Context { js_val: ctx_v, root_id: 0 }, name_v)
+        }
+        if .op == "filter" {
+            var ctx_arg = JsVal.of_undefined()
+            if args.len() > 0 {
+                ctx_arg = args.get(0).share()
+            }
+            return JsVal.of_bool(Service.filter_context(this_arg, Context { js_val: ctx_arg, root_id: 0 }))
+        }
+        if .op == "extend" {
+            var props = JsVal.of_undefined()
+            if args.len() > 0 {
+                props = args.get(0).share()
+            }
+            return Service.extend_instance(this_arg, props)
+        }
+        if .op == "resolve_config" {
+            var base = JsVal.of_undefined()
+            if args.len() > 0 {
+                base = args.get(0).share()
+            }
+            var head = JsVal.of_undefined()
+            if args.len() > 1 {
+                head = args.get(1).share()
+            }
+            return Service.resolve_config_for(this_arg, base, head)
+        }
+        if .op == "has_instance" {
+            var inst = JsVal.of_undefined()
+            if args.len() > 0 {
+                inst = args.get(0).share()
+            }
+            return JsVal.of_bool(Service.has_instance(this_arg, inst))
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+var _svc_proto_box List<JsVal> = List<JsVal>.new()
+var _svc_ctor_box List<JsVal> = List<JsVal>.new()
+
+pub type Service {
+    pub js_val JsVal
+    pub name Str
+
+    static fn init() JsSymbol { return sym_init() }
+    static fn check() JsSymbol { return sym_check() }
+    static fn config() JsSymbol { return sym_config() }
+    static fn invoke() JsSymbol { return sym_invoke() }
+    static fn extend() JsSymbol { return sym_extend() }
+    static fn tracker() JsSymbol { return sym_tracker() }
+    static fn resolve_config() JsSymbol { return sym_resolve_config() }
+
+    static fn prototype_js() JsVal {
+        if _svc_proto_box.len() == 0 {
+            var p = JsVal.of_object()
+            p.set_prop(JsKey.sym(sym_filter()), register_js_function("filter", SVC_FN_REGULAR, false, JsVal.of_undefined(), ServiceCallable { op: "filter" }))
+            p.set_prop(JsKey.sym(sym_extend()), register_js_function("extend", SVC_FN_REGULAR, false, JsVal.of_undefined(), ServiceCallable { op: "extend" }))
+            p.set_prop(JsKey.sym(sym_resolve_config()), register_js_function("resolveConfig", SVC_FN_REGULAR, false, JsVal.of_undefined(), ServiceCallable { op: "resolve_config" }))
+            _svc_proto_box.push(p.move)
+        }
+        return _svc_proto_box.get(0).share()
+    }
+
+    static fn ctor_js() JsVal {
+        if _svc_ctor_box.len() == 0 {
+            var proto = Service.prototype_js()
+            var ctor = register_js_function("Service", SVC_FN_CLASS, true, proto.share(), ServiceCallable { op: "ctor" })
+            proto.set_str("constructor", ctor.share())
+            ctor.set_prop(JsKey.sym(sym_has_instance()), register_js_function("hasInstance", SVC_FN_REGULAR, false, JsVal.of_undefined(), ServiceCallable { op: "has_instance" }))
+            ctor.set_str("init", JsVal.of_symbol(sym_init()))
+            ctor.set_str("check", JsVal.of_symbol(sym_check()))
+            ctor.set_str("config", JsVal.of_symbol(sym_config()))
+            ctor.set_str("invoke", JsVal.of_symbol(sym_invoke()))
+            ctor.set_str("extend", JsVal.of_symbol(sym_extend()))
+            ctor.set_str("tracker", JsVal.of_symbol(sym_tracker()))
+            ctor.set_str("resolveConfig", JsVal.of_symbol(sym_resolve_config()))
+            _svc_ctor_box.push(ctor.move)
+        }
+        return _svc_ctor_box.get(0).share()
+    }
+
+    static fn construct(this_obj JsVal, ctx Context, name_val JsVal) JsVal {
+        var resolved_name = name_val.share()
+        if is_nullable(resolved_name) {
+            var ctor = proxy_get(this_obj.share(), JsKey.str("constructor"), this_obj.share())
+            resolved_name = proxy_get(ctor.share(), JsKey.str("provide"), ctor.share())
+        }
+        var name_str = resolved_name.as_str()
+        var tracker = Tracker.make(true, name_str.clone(), true, "ctx", false)
+        var tracker_js = JsVal.of_object()
+        tracker_js.set_str("associate", JsVal.of_str(name_str))
+        tracker_js.set_str("property", JsVal.of_str("ctx"))
+
+        var self_obj = this_obj.share()
+        var inv = proxy_get(self_obj.share(), JsKey.sym(sym_invoke()), self_obj.share())
+        if !inv.is_falsy() {
+            var joined = join_prototype(js_get_prototype_of(this_obj.share()), JsVal.function_proto())
+            self_obj = create_callable(name_str.clone(), joined, tracker)
+        }
+        var _sc = proxy_set(self_obj.share(), JsKey.str("ctx"), ctx.js_val.share(), self_obj.share())
+        var _sn = define_property_str(self_obj.share(), "name", JsVal.of_str(name_str))
+        var _dt = define_property(self_obj.share(), JsKey.sym(sym_tracker()), tracker_js)
+
+        var check_fn = proxy_get(this_obj.share(), JsKey.sym(sym_check()), this_obj.share())
+        var refl = proxy_get(ctx.js_val.share(), JsKey.str("reflect"), ctx.js_val.share())
+        var prov_fn = proxy_get(refl.share(), JsKey.str("provide"), refl.share())
+        var pargs = List<JsVal>.new()
+        pargs.push(JsVal.of_str(name_str))
+        pargs.push(self_obj.share())
+        pargs.push(check_fn.share())
+        var _pr = proxy_apply(prov_fn, refl, pargs)
+        return self_obj
+    }
+
+    static fn filter_context(self_js JsVal, ctx Context) bool {
+        var name_str = proxy_get(self_js.share(), JsKey.str("name"), self_js.share()).as_str()
+        var my_ctx = proxy_get(self_js.share(), JsKey.str("ctx"), self_js.share())
+        var lhs_iso = proxy_get(ctx.js_val.share(), JsKey.sym(sym_isolate()), ctx.js_val.share())
+        var rhs_iso = proxy_get(my_ctx.share(), JsKey.sym(sym_isolate()), my_ctx.share())
+        var lhs = proxy_get(lhs_iso.share(), JsKey.str(name_str), lhs_iso.share())
+        var rhs = proxy_get(rhs_iso.share(), JsKey.str(name_str), rhs_iso.share())
+        return lhs.same_ref(rhs)
+    }
+
+    static fn extend_instance(self_js JsVal, props JsVal) JsVal {
+        var name_str = proxy_get(self_js.share(), JsKey.str("name"), self_js.share()).as_str()
+        var inv = proxy_get(self_js.share(), JsKey.sym(sym_invoke()), self_js.share())
+        var out = JsVal.of_undefined()
+        if !inv.is_falsy() {
+            var tr_js = proxy_get(self_js.share(), JsKey.sym(sym_tracker()), self_js.share())
+            var tr = svc_tracker_from_js(tr_js, name_str)
+            out = create_callable(name_str.clone(), self_js.share(), tr)
+        } else {
+            out = JsVal.of_object_with_proto(self_js.share())
+        }
+        svc_assign_props(out.share(), props)
+        return out
+    }
+
+    static fn resolve_config_for(self_js JsVal, base JsVal, head JsVal) JsVal {
+        var my_ctx = proxy_get(self_js.share(), JsKey.str("ctx"), self_js.share())
+        var name_str = proxy_get(self_js.share(), JsKey.str("name"), self_js.share()).as_str()
+        var intercept = proxy_get(my_ctx.share(), JsKey.sym(context_intercept()), my_ctx.share())
+        var configs = List<JsVal>.new()
+        var guard = 0
+        while guard < 64 && !is_nullable(intercept) && proxy_has(intercept.share(), JsKey.str(name_str)) {
+            if intercept.find_own_entry_slot(JsKey.str(name_str)) >= 0 {
+                var entry = intercept.prop_own_value(JsKey.str(name_str))
+                var next_cfgs = List<JsVal>.new()
+                next_cfgs.push(entry.share())
+                var ci = 0
+                while ci < configs.len() {
+                    next_cfgs.push(configs.get(ci).share())
+                    ci = ci + 1
+                }
+                configs = next_cfgs
+            }
+            intercept = js_get_prototype_of(intercept)
+            guard = guard + 1
+        }
+        if !base.is_falsy() {
+            var with_base = List<JsVal>.new()
+            with_base.push(base.share())
+            var bi = 0
+            while bi < configs.len() {
+                with_base.push(configs.get(bi).share())
+                bi = bi + 1
+            }
+            configs = with_base
+        }
+        if !head.is_falsy() {
+            configs.push(head.share())
+        }
+        var cfg_obj = proxy_get(self_js.share(), JsKey.str("Config"), self_js.share())
+        if !is_nullable(cfg_obj) && is_object(cfg_obj) {
+            var merge_fn = proxy_get(cfg_obj.share(), JsKey.str("merge"), cfg_obj.share())
+            if !merge_fn.is_falsy() {
+                return proxy_apply(merge_fn, cfg_obj, configs)
+            }
+        }
+        var merged = JsVal.of_object()
+        var mi = 0
+        while mi < configs.len() {
+            svc_assign_props(merged.share(), configs.get(mi).share())
+            mi = mi + 1
+        }
+        return merged
+    }
+
+    static fn has_instance(ctor_js JsVal, instance JsVal) bool {
+        if instance.is_falsy() {
+            return false
+        }
+        var ctor = proxy_get(instance.share(), JsKey.str("constructor"), instance.share())
+        var guard = 0
+        while guard < 128 && !ctor.is_falsy() {
+            var proto = proxy_get(ctor.share(), JsKey.str("prototype"), ctor.share())
+            if !is_nullable(proto) {
+                ctor = proxy_get(proto.share(), JsKey.str("constructor"), proto.share())
+            } else {
+                ctor = JsVal.of_undefined()
+            }
+            if ctor.same_ref(ctor_js) {
+                return true
+            }
+            if !ctor.is_falsy() {
+                ctor = js_get_prototype_of(ctor)
+            }
+            guard = guard + 1
+        }
+        return false
+    }
+
+    static fn define_subclass(ctor_name Str, parent_ctor JsVal, ctor_handler JsCallable) JsVal {
+        var par_proto = proxy_get(parent_ctor.share(), JsKey.str("prototype"), parent_ctor.share())
+        var sub_proto = JsVal.of_object()
+        if is_object(par_proto) {
+            sub_proto = JsVal.of_object_with_proto(par_proto)
+        }
+        var sub_ctor = register_js_function(ctor_name, SVC_FN_CLASS, true, sub_proto.share(), ctor_handler)
+        sub_proto.set_str("constructor", sub_ctor.share())
+        sub_ctor.set_proto(parent_ctor)
+        return sub_ctor
+    }
+
+    static fn new(ctx Context, name Str) Service {
+        var proto = Service.prototype_js()
+        var inst = JsVal.of_object_with_proto(proto)
+        var self_obj = Service.construct(inst, ctx, JsVal.of_str(name))
+        return Service { js_val: self_obj, name: name.clone() }
+    }
+}
