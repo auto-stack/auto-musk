@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-024
-status: in_progress
+status: archived
 feature_name: Cordis 工具底座、可释放列表、代理追踪与错误栈合成
 author: [Codex]
 created_at: 2026-12-16
 updated_at: 2026-12-16
 plan_revision: 1
-current_step: 6
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -38,7 +38,7 @@ Windows x64、Auto 原生 A2R（`auto.exe`）、Python 3.11+（`python -B`）与
 
 ## 4. 需求分析与背景调查
 
-[设计 014](../designs/014-native-harness.md) · [执行路线](../roadmaps/native-harness.md) · [PLAN-023 交付报告](../reports/023-dsh-settings-redact.md) · [冻结源码](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/vendor/cordis/src/utils.ts)
+[设计 014](../../designs/014-native-harness.md) · [执行路线](../../roadmaps/native-harness.md) · [PLAN-023 交付报告](../../reports/023-dsh-settings-redact.md) · [冻结源码](https://github.com/deepseek-ai/deepseek-harness/blob/9c2670d3bce5275e0d1610272958121af87787bb/vendor/cordis/src/utils.ts)
 
 - 规划基线 `auto-musk` `af186a4`。DSH `dsh-v0.2.2-rc.5` 的 `vendor/cordis/src/utils.ts` blob `07f52e6477b2ecd7cc402c3025468c959cad7271`，`vendor/cordis/package.json` blob `1699637857f8fce16fc107544e0745c162ea8e57`，`vendor/cordis/LICENSE` blob `9fdec8c979b135b9433ad31949828f42a8eaa8a6`。
 - `utils.ts` 运行时仅导入 `@deepseek-ai/cosmokit`（`defineProperty`），类型仅导入 `./index.ts`（`Context`, `Service`）。无直接指向 `utils.ts` 的上游 Vitest 单测文件；`scripts/cordis-core-lifecycle.spec.ts` 经完整 `Cordis` 桶间接覆盖并在 `PLAN-026`～`027` 整包签收。
@@ -85,9 +85,10 @@ python -B -m unittest -v tests/test_dsh_024_cordis_utils.py
 - [x] T-03 实现 `vendor/cordis/pac.at` 与 `vendor/cordis/src/utils.at`（owner_stage: work，AC-02）。
 - [x] T-04 注册 `dsh.lock`、`utils.toml`、`verify.py` 及编写 `cordis-utils.ts`、`cordis-utils-types.ts`、`utils.spec.at` 与 `test_dsh_024_cordis_utils.py`（owner_stage: work，AC-02～03）。
 - [x] T-05 执行全量 V-01～V-05 校验、变异负控与跨包正反例测试并固定待审提交（owner_stage: work，AC-01～03）。
-- [ ] T-06 独立复审（`invoke_subagent` `self`），从 `$env:TEMP` 外部消费者实测 `cordis.utils` 并产出 `docs/reviews/024-dsh-cordis-utils.md`（owner_stage: review，AC-04）。
-- [ ] T-07 发布交付报告、更新 `014-native-harness.md` §2.1 与路线图、归档 Plan、`wt-guard` + `rebase` + `--ff-only` 合入清理并落地复验 `main`（owner_stage: merge，AC-04）。
+- [x] T-06 独立复审（`invoke_subagent` `self`），从 `$env:TEMP` 外部消费者实测 `cordis.utils` 并产出 `docs/reviews/024-dsh-cordis-utils.md`（owner_stage: review，AC-04）。
+- [x] T-07 发布交付报告、更新 `014-native-harness.md` §2.1 与路线图、归档 Plan、`wt-guard` + `rebase` + `--ff-only` 合入清理并落地复验 `main`（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
-（待 T-06 填写。）
+- `T-06` 独立复审（[024-dsh-cordis-utils.md](../../reviews/024-dsh-cordis-utils.md)）已于提交 `da10e54c4b34d0d5008d810d2215d6266c02246a` 通过：`outcome: pass`，`blocking_findings: 0`（含独立重放 `check-source 024/010`、`compare 024` `first_diff=null`、`test_dsh_024_cordis_utils.py` 4/4 OK 及 `$env:TEMP` 外部消费者实测）。
+- `T-07` 交付报告：[024-dsh-cordis-utils.md](../../reports/024-dsh-cordis-utils.md)。
