@@ -1,6 +1,6 @@
 # Auto Musk · DSH 源码级原生移植路线
 
-> 2026-12-14 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。001～017（含 R2-A 补差全部 7 项）已交付并落地复验通过。当前从 `PLAN-018` 进入 R2-B（Schemastery）。
+> 2026-12-16 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。001～023（含 R1、R2-A/补差、R2-B 全部 23 项）已交付并落地复验通过。当前从 `PLAN-024` 进入 R2-C（Cordis：`PLAN-024`～`027`）。
 
 ## R1 · 从四个叶子文件开始
 
@@ -77,13 +77,24 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 - 022 要求 16 项配置案例有 Auto 侧对照，023 接入第 67 行，独立核对 17 个配置案例和 9 个 settings 案例。不得重复累加 004、009 的历史案数。
 - 后续 Cordis 先验证 utils.ts 的运行依赖，再处理 context、events、fiber、reflect、registry、logger 的运行时依赖环。service.ts、index.ts 按实际引用接入。首批候选原测为 scripts/cordis-core-lifecycle.spec.ts。按 023 的实测交接表分配编号。
 
+## R2-C · Cordis 核心运行时与服务模型
+
+按 023 的实测交接表与依赖环分析推进 `vendor/cordis/src/` 9 个文件（仅依赖 `@deepseek-ai/cosmokit` 与类型仅导入 `@standard-schema/spec`）。`024` 先落地无同包运行循环的工具底座；`025`～`026` 将 `context`/`reflect`/`events`/`logger`/`fiber`/`registry` 6 文件强连通分量拆为接口基座与异步生命周期机两步闭合并对接 `scripts/cordis-core-lifecycle.spec.ts`；`027` 收口 `service.ts`、`index.ts` 与 R3 `loader`/`include` 依赖交接。
+
+| 计划 | 范围 | 签收条件 | 草案状态 |
+|---|---|---|---|
+| [PLAN-024](../plans/024-dsh-cordis-utils.md) · Cordis 工具底座、可释放列表、代理追踪与错误栈合成 | `vendor/cordis/src/utils.ts`（前置 `010`） | `DisposableList`、18 项 `symbols`、`isConstructor`/`joinPrototype`、`withProps`/`getTraceable`/`createCallable` 与 `composeError`/`buildOuterStack` 双端等价 | 进行中 |
+| PLAN-025 · Cordis 运行时核（上）：Context、Reflect、Events 与 Logger | `context.ts` / `reflect.ts` / `events.ts` / `logger.ts`（前置 `024`） | 上下文代理、`provide`/`accessor`/`mixin`、`emit`/`parallel`/`serial`/`bail`/`waterfall`、符号事件、`next()` 重入拒绝与结构化日志输出 | 待规划 |
+| PLAN-026 · Cordis 运行时核（下）：Fiber 异步生命周期机与 Registry | `fiber.ts` / `registry.ts`（前置 `025`） | `PENDING`/`LOADING`/`ACTIVE`/`FAILED`/`UNLOADING`/`DISPOSED` 确定性调度、合并更新与清退序，闭合 6 文件 SCC 与 13 项 `cordis-core-lifecycle.spec.ts` | 待规划 |
+| PLAN-027 · Cordis Service 基类、包桶入口与 R2-C 跨包签收 | `vendor/cordis/src/service.ts` / `index.ts`（前置 `026`） | `Service` 调用与继承链、`[Symbol.hasInstance]`、完整桶重导出与跨包消费、交接 R3（`loader`/`include`） | 待规划 |
+
 ## 依赖驱动的后续批次
 
-以下是后续阶段。以 023 的依赖清单、实际消费者与未验用例确定下批范围，再分配编号。
+以下是后续阶段。以 023 及 R2-C 的依赖清单、实际消费者与未验用例确定下批范围，再分配编号。
 
 | 阶段 | 从下到上 | 交付验证 |
 |---|---|---|
-| R2-C · Cordis | 按运行时依赖环组织实施，单列类型与可选依赖 | 实际插件通过 Context 验证依赖注入、事件顺序、资源释放和错误传播 |
+| R2-C · Cordis（在途：`PLAN-024`～`027`） | 按运行时依赖环组织实施，单列类型与可选依赖 | 实际插件通过 Context 验证依赖注入、事件顺序、资源释放和错误传播 |
 | R3 · 装配 | vendor 的 loader、include、group 等配套模块，再到 app-boot 与 bundle 装配。解析入口与激活服务分开验收 | 未修改的 DSH 配置逐层对照。用最小已移植服务完成注入和逆序回收，整套 headless 激活待 R5 |
 | R4 · 核心能力 | 依赖图中的其余工具、Session V4、请求投影、LLM 类型和适配器、工具执行器与策略、ReactLoopAgent | 同一会话双向续读；同一模型流、错误、并发工具和取消序列逐分支一致。每个上游文件有移植或明确缺口记录 |
 | R5 · CLI | 补齐 base 与 headless 的真实依赖闭包、启动参数、配置与输出投影 | 原脚本替换可执行文件跑通。比较 stdout、stderr、退出码和工作目录副作用。启动 CLI 同负载能效对照 |

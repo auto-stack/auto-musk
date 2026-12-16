@@ -1,0 +1,1558 @@
+// Pure Auto Cordis utilities mirrored from deepseek-harness
+// `vendor/cordis/src/utils.ts` (blob 07f52e6477b2ecd7cc402c3025468c959cad7271)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsVal
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.is_nullable
+use cosmokit.index.define_property
+use cosmokit.index.define_property_str
+use cosmokit.index.define_accessor
+use cosmokit.index.js_get_prototype_of
+use cosmokit.index.js_number_to_string
+
+const FN_KIND_REGULAR int = 0
+const FN_KIND_ARROW int = 1
+const FN_KIND_ASYNC int = 2
+const FN_KIND_GENERATOR int = 3
+const FN_KIND_ASYNC_GENERATOR int = 4
+const FN_KIND_CLASS int = 5
+
+pub spec JsCallable {
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal
+    fn clone_cb() JsCallable
+}
+
+pub type NoopCallable as JsCallable {
+    pub pad int
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = NoopCallable { pad: 0 }
+        return c
+    }
+}
+
+// Global callable registry so Cordis proxies/callables/thenables can invoke user functions uniformly.
+var _fn_handlers List<JsCallable> = List<JsCallable>.new()
+var _fn_handler_fids List<int> = List<int>.new()
+var _next_cordis_fid int = 50000
+
+fn alloc_cordis_fid() int {
+    _next_cordis_fid = _next_cordis_fid + 1
+    return _next_cordis_fid
+}
+
+fn find_handler_idx(fid int) int {
+    var i = _fn_handler_fids.len() - 1
+    while i >= 0 {
+        if _fn_handler_fids.get(i) == fid {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+pub fn register_js_function(
+    name Str,
+    kind int,
+    has_proto_prop bool,
+    proto_obj JsVal,
+    handler JsCallable
+) JsVal {
+    var fid = alloc_cordis_fid()
+    _fn_handler_fids.push(fid)
+    _fn_handlers.push(handler.move)
+    return JsVal.of_func_kind(fid, name, kind, has_proto_prop, proto_obj)
+}
+
+var _in_apply_traceable_fid int = -1
+
+pub fn invoke_js_function(fn_val JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    var pid = find_proxy_id(fn_val.share())
+    if pid >= 0 {
+        return proxy_apply(fn_val.share(), this_arg, args)
+    }
+    if fn_val.tag() != func_tag() {
+        throw_plain_error("TypeError", "value is not a function")
+    }
+    var fid = fn_val.func_id()
+    var cw = 0 - fn_val.weak_identity_key()
+    if _in_apply_traceable_fid != fid && is_registered_callable_uid(cw) {
+        return call_callable(fn_val, this_arg, args)
+    }
+    var hi = find_handler_idx(fid)
+    if hi >= 0 {
+        var tmp = List<JsCallable>.new()
+        var found = false
+        var cloned JsCallable = NoopCallable { pad: 0 }
+        var idx = 0
+        while _fn_handlers.len() > 0 {
+            var cur = _fn_handlers.remove(0)
+            if idx == hi {
+                cloned = cur.clone_cb()
+                found = true
+            }
+            tmp.push(cur.move)
+            idx = idx + 1
+        }
+        while tmp.len() > 0 {
+            var item = tmp.remove(0)
+            _fn_handlers.push(item.move)
+        }
+        if found {
+            return cloned.invoke(this_arg, args)
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+// Synchronous JS error payload transport paired with `fail(msg)` / `try ... catch`.
+var _cordis_err_active bool = false
+var _cordis_err_slot List<dynamic> = List<dynamic>.new()
+
+pub fn new_error_with_stack(message Str, stack_str Str) JsVal {
+    var err = JsVal.of_object()
+    err.set_str("name", JsVal.of_str("Error"))
+    err.set_str("message", JsVal.of_str(message))
+    err.set_str("stack", JsVal.of_str(stack_str))
+    return err
+}
+
+pub fn throw_js_val(err JsVal) void {
+    _cordis_err_active = true
+    var d dynamic = err.raw
+    if _cordis_err_slot.len() == 0 {
+        _cordis_err_slot.push(d)
+    } else {
+        _cordis_err_slot.set(0, d)
+    }
+    var msg = "Error"
+    if err.tag() == obj_tag() {
+        var mv = err.get_str("message")
+        if mv.tag() == str_tag() {
+            msg = mv.as_str()
+        }
+    } else if err.tag() == str_tag() {
+        msg = err.as_str()
+    }
+    fail(msg)
+}
+
+pub fn throw_plain_error(name Str, message Str) void {
+    var err = JsVal.of_object()
+    err.set_str("name", JsVal.of_str(name))
+    err.set_str("message", JsVal.of_str(message))
+    err.set_str("stack", JsVal.of_str(name + ": " + message + "\n    at throw_plain_error (<native>:1:1)"))
+    throw_js_val(err)
+}
+
+pub fn take_thrown_val(catch_msg Str) JsVal {
+    if _cordis_err_active && _cordis_err_slot.len() > 0 {
+        _cordis_err_active = false
+        var d dynamic = _cordis_err_slot.get(0)
+        return JsVal { raw: d }
+    }
+    return new_error_with_stack(catch_msg, "Error: " + catch_msg + "\n    at native (<native>:1:1)")
+}
+
+fn obj_tag() int {
+    return JsVal.of_object().tag()
+}
+
+fn arr_tag() int {
+    return JsVal.of_array().tag()
+}
+
+fn func_tag() int {
+    return JsVal.of_func(0, "").tag()
+}
+
+fn str_tag() int {
+    return JsVal.of_str("").tag()
+}
+
+fn bool_tag() int {
+    return JsVal.of_bool(false).tag()
+}
+
+fn sym_tag() int {
+    return JsVal.of_symbol(JsSymbol.for_key("")).tag()
+}
+
+// ============================================================================
+// DisposableList
+// ============================================================================
+
+pub type DisposableList {
+    pub sn int
+    pub slot_sns List<int>
+    pub slot_vals List<dynamic>
+    pub slot_live List<bool>
+    pub live_count int
+    // Open-addressed / separate-chaining index: sn -> slot index
+    pub sn_cap int
+    pub sn_buckets List<int>
+    pub sn_next List<int>
+    // Separate-chaining weak map: weak_identity_key -> latest_sn
+    pub weak_cap int
+    pub weak_buckets List<int>
+    pub weak_keys List<int>
+    pub weak_sns List<int>
+    pub weak_next List<int>
+
+    static fn new() DisposableList {
+        var scap = 16
+        var sb = List<int>.new()
+        var i = 0
+        while i < scap {
+            sb.push(-1)
+            i = i + 1
+        }
+        var wcap = 16
+        var wb = List<int>.new()
+        var j = 0
+        while j < wcap {
+            wb.push(-1)
+            j = j + 1
+        }
+        return DisposableList {
+            sn: 0,
+            slot_sns: List<int>.new(),
+            slot_vals: List<dynamic>.new(),
+            slot_live: List<bool>.new(),
+            live_count: 0,
+            sn_cap: scap,
+            sn_buckets: sb,
+            sn_next: List<int>.new(),
+            weak_cap: wcap,
+            weak_buckets: wb,
+            weak_keys: List<int>.new(),
+            weak_sns: List<int>.new(),
+            weak_next: List<int>.new()
+        }
+    }
+
+    fn length() int {
+        return .live_count
+    }
+
+    fn bucket_of(key int, cap int) int {
+        var h = key
+        if h < 0 {
+            h = 0 - h
+        }
+        h = (h * 265443) % cap
+        if h < 0 {
+            h = 0 - h
+        }
+        return h
+    }
+
+    mut fn rehash_sn(new_cap int) void {
+        var nb = List<int>.new()
+        var i = 0
+        while i < new_cap {
+            nb.push(-1)
+            i = i + 1
+        }
+        var n = .slot_sns.len()
+        var s = 0
+        while s < n {
+            var cur_sn = .slot_sns.get(s)
+            var b = self.bucket_of(cur_sn, new_cap)
+            var head = nb.get(b)
+            .sn_next.set(s, head)
+            nb.set(b, s)
+            s = s + 1
+        }
+        .sn_cap = new_cap
+        .sn_buckets = nb
+    }
+
+    mut fn rehash_weak(new_cap int) void {
+        var nb = List<int>.new()
+        var i = 0
+        while i < new_cap {
+            nb.push(-1)
+            i = i + 1
+        }
+        var n = .weak_keys.len()
+        var wi = 0
+        while wi < n {
+            var wk = .weak_keys.get(wi)
+            var b = self.bucket_of(wk, new_cap)
+            var head = nb.get(b)
+            .weak_next.set(wi, head)
+            nb.set(b, wi)
+            wi = wi + 1
+        }
+        .weak_cap = new_cap
+        .weak_buckets = nb
+    }
+
+    fn find_slot_by_sn(target_sn int) int {
+        var scap = .sn_cap
+        var b = self.bucket_of(target_sn, scap)
+        var idx = .sn_buckets.get(b)
+        while idx >= 0 {
+            if .slot_sns.get(idx) == target_sn {
+                return idx
+            }
+            idx = .sn_next.get(idx)
+        }
+        return -1
+    }
+
+    fn find_weak_entry(wkey int) int {
+        var wcap = .weak_cap
+        var b = self.bucket_of(wkey, wcap)
+        var idx = .weak_buckets.get(b)
+        while idx >= 0 {
+            if .weak_keys.get(idx) == wkey {
+                return idx
+            }
+            idx = .weak_next.get(idx)
+        }
+        return -1
+    }
+
+    mut fn set_weak(wkey int, next_sn int) void {
+        var existing = self.find_weak_entry(wkey)
+        if existing >= 0 {
+            .weak_sns.set(existing, next_sn)
+            return
+        }
+        if .weak_keys.len() * 2 >= .weak_cap {
+            var next_wcap = .weak_cap * 2
+            self.rehash_weak(next_wcap)
+        }
+        var wi = .weak_keys.len()
+        .weak_keys.push(wkey)
+        .weak_sns.push(next_sn)
+        var wcap_cur = .weak_cap
+        var b = self.bucket_of(wkey, wcap_cur)
+        var head = .weak_buckets.get(b)
+        .weak_next.push(head)
+        .weak_buckets.set(b, wi)
+    }
+
+    mut fn push_raw(value JsVal) int {
+        var wkey = value.weak_identity_key()
+        if wkey == 0 {
+            throw_plain_error("TypeError", "Invalid value used in weak map")
+        }
+        var next_sn = .sn + 1
+        .sn = next_sn
+        if .slot_sns.len() * 2 >= .sn_cap {
+            var next_scap = .sn_cap * 2
+            self.rehash_sn(next_scap)
+        }
+        var si = .slot_sns.len()
+        .slot_sns.push(next_sn)
+        var raw_ref dynamic = value.raw
+        .slot_vals.push(raw_ref)
+        .slot_live.push(true)
+        var scap_cur = .sn_cap
+        var b = self.bucket_of(next_sn, scap_cur)
+        var head = .sn_buckets.get(b)
+        .sn_next.push(head)
+        .sn_buckets.set(b, si)
+        .live_count = .live_count + 1
+        self.set_weak(wkey, next_sn)
+        return next_sn
+    }
+
+    mut fn delete_sn(target_sn int) bool {
+        var si = self.find_slot_by_sn(target_sn)
+        if si < 0 {
+            return false
+        }
+        if !.slot_live.get(si) {
+            return false
+        }
+        .slot_live.set(si, false)
+        var d_nil dynamic = nil
+        .slot_vals.set(si, d_nil)
+        .live_count = .live_count - 1
+        return true
+    }
+
+    mut fn delete(value JsVal) bool {
+        var wkey = value.weak_identity_key()
+        if wkey == 0 {
+            return false
+        }
+        var wi = self.find_weak_entry(wkey)
+        if wi < 0 {
+            return false
+        }
+        var target_sn = .weak_sns.get(wi)
+        return self.delete_sn(target_sn)
+    }
+
+    fn values() List<JsVal> {
+        var out = List<JsVal>.new()
+        var n = .slot_sns.len()
+        var i = 0
+        while i < n {
+            if .slot_live.get(i) {
+                var rv dynamic = .slot_vals.get(i)
+                out.push(JsVal { raw: rv })
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    mut fn clear() List<JsVal> {
+        var out = List<JsVal>.new()
+        var i = .slot_sns.len() - 1
+        var d_nil dynamic = nil
+        while i >= 0 {
+            if .slot_live.get(i) {
+                var rv dynamic = .slot_vals.get(i)
+                out.push(JsVal { raw: rv })
+                .slot_live.set(i, false)
+                .slot_vals.set(i, d_nil)
+            }
+            i = i - 1
+        }
+        .live_count = 0
+        return out
+    }
+}
+
+// ============================================================================
+// Tracker & symbols
+// ============================================================================
+
+pub type Tracker {
+    pub has_associate bool
+    pub associate Str
+    pub has_property bool
+    pub property Str
+    pub no_shadow bool
+
+    static fn make(has_assoc bool, assoc Str, has_prop bool, prop Str, no_sh bool) Tracker {
+        return Tracker {
+            has_associate: has_assoc,
+            associate: assoc.clone(),
+            has_property: has_prop,
+            property: prop.clone(),
+            no_shadow: no_sh
+        }
+    }
+
+    fn to_js() JsVal {
+        var obj = JsVal.of_object()
+        if .has_associate {
+            obj.set_str("associate", JsVal.of_str(.associate.clone()))
+        }
+        if .has_property {
+            obj.set_str("property", JsVal.of_str(.property.clone()))
+        }
+        if .no_shadow {
+            obj.set_str("noShadow", JsVal.of_bool(true))
+        }
+        return obj
+    }
+
+    static fn from_js(val JsVal) Tracker {
+        var has_a = false
+        var a = ""
+        var av = val.get_str("associate")
+        if av.tag() == str_tag() {
+            has_a = true
+            a = av.as_str()
+        }
+        var has_p = false
+        var p = ""
+        var pv = val.get_str("property")
+        if pv.tag() == str_tag() {
+            has_p = true
+            p = pv.as_str()
+        }
+        var nsv = val.get_str("noShadow")
+        var ns = !nsv.is_falsy()
+        return Tracker {
+            has_associate: has_a,
+            associate: a,
+            has_property: has_p,
+            property: p,
+            no_shadow: ns
+        }
+    }
+}
+
+pub type CordisSymbols {
+    pub shadow JsSymbol
+    pub caller JsSymbol
+    pub receiver JsSymbol
+    pub original JsSymbol
+    pub metadata JsSymbol
+    pub initHooks JsSymbol
+    pub checkProto JsSymbol
+    pub effect JsSymbol
+    pub filter JsSymbol
+    pub isolate JsSymbol
+    pub intercept JsSymbol
+    pub init JsSymbol
+    pub check JsSymbol
+    pub config JsSymbol
+    pub invoke JsSymbol
+    pub extend JsSymbol
+    pub tracker JsSymbol
+    pub resolveConfig JsSymbol
+}
+
+pub fn sym_shadow() JsSymbol { return JsSymbol.for_key("cordis.shadow") }
+pub fn sym_caller() JsSymbol { return JsSymbol.for_key("cordis.caller") }
+pub fn sym_receiver() JsSymbol { return JsSymbol.for_key("cordis.receiver") }
+pub fn sym_original() JsSymbol { return JsSymbol.for_key("cordis.original") }
+pub fn sym_metadata() JsSymbol { return JsSymbol.for_key("cordis.metadata") }
+pub fn sym_init_hooks() JsSymbol { return JsSymbol.for_key("cordis.initHooks") }
+pub fn sym_check_proto() JsSymbol { return JsSymbol.for_key("cordis.checkProto") }
+pub fn sym_effect() JsSymbol { return JsSymbol.for_key("cordis.effect") }
+pub fn sym_filter() JsSymbol { return JsSymbol.for_key("cordis.filter") }
+pub fn sym_isolate() JsSymbol { return JsSymbol.for_key("cordis.isolate") }
+pub fn sym_intercept() JsSymbol { return JsSymbol.for_key("cordis.intercept") }
+pub fn sym_init() JsSymbol { return JsSymbol.for_key("cordis.init") }
+pub fn sym_check() JsSymbol { return JsSymbol.for_key("cordis.check") }
+pub fn sym_config() JsSymbol { return JsSymbol.for_key("cordis.config") }
+pub fn sym_invoke() JsSymbol { return JsSymbol.for_key("cordis.invoke") }
+pub fn sym_extend() JsSymbol { return JsSymbol.for_key("cordis.extend") }
+pub fn sym_tracker() JsSymbol { return JsSymbol.for_key("cordis.tracker") }
+pub fn sym_resolve_config() JsSymbol { return JsSymbol.for_key("cordis.resolveConfig") }
+
+pub fn symbols() CordisSymbols {
+    return CordisSymbols {
+        shadow: sym_shadow(),
+        caller: sym_caller(),
+        receiver: sym_receiver(),
+        original: sym_original(),
+        metadata: sym_metadata(),
+        initHooks: sym_init_hooks(),
+        checkProto: sym_check_proto(),
+        effect: sym_effect(),
+        filter: sym_filter(),
+        isolate: sym_isolate(),
+        intercept: sym_intercept(),
+        init: sym_init(),
+        check: sym_check(),
+        config: sym_config(),
+        invoke: sym_invoke(),
+        extend: sym_extend(),
+        tracker: sym_tracker(),
+        resolveConfig: sym_resolve_config()
+    }
+}
+
+pub fn symbols_to_js() JsVal {
+    var s = symbols()
+    var obj = JsVal.of_object()
+    obj.set_str("shadow", JsVal.of_symbol(s.shadow))
+    obj.set_str("caller", JsVal.of_symbol(s.caller))
+    obj.set_str("receiver", JsVal.of_symbol(s.receiver))
+    obj.set_str("original", JsVal.of_symbol(s.original))
+    obj.set_str("metadata", JsVal.of_symbol(s.metadata))
+    obj.set_str("initHooks", JsVal.of_symbol(s.initHooks))
+    obj.set_str("checkProto", JsVal.of_symbol(s.checkProto))
+    obj.set_str("effect", JsVal.of_symbol(s.effect))
+    obj.set_str("filter", JsVal.of_symbol(s.filter))
+    obj.set_str("isolate", JsVal.of_symbol(s.isolate))
+    obj.set_str("intercept", JsVal.of_symbol(s.intercept))
+    obj.set_str("init", JsVal.of_symbol(s.init))
+    obj.set_str("check", JsVal.of_symbol(s.check))
+    obj.set_str("config", JsVal.of_symbol(s.config))
+    obj.set_str("invoke", JsVal.of_symbol(s.invoke))
+    obj.set_str("extend", JsVal.of_symbol(s.extend))
+    obj.set_str("tracker", JsVal.of_symbol(s.tracker))
+    obj.set_str("resolveConfig", JsVal.of_symbol(s.resolveConfig))
+    return obj
+}
+
+// ============================================================================
+// Prototype & Object helpers
+// ============================================================================
+
+pub fn is_object(value JsVal) bool {
+    var t = value.tag()
+    return t == obj_tag() || t == arr_tag() || t == func_tag()
+}
+
+pub fn is_constructor(func JsVal) bool {
+    var unwrapped = unwrap_proxy_target(func.share())
+    if unwrapped.tag() != func_tag() {
+        return false
+    }
+    var proto_val = proxy_get(func.share(), JsKey.str("prototype"), func.share())
+    if proto_val.is_falsy() && !unwrapped.has_func_prototype() {
+        return false
+    }
+    if !unwrapped.has_func_prototype() && proto_val.is_falsy() {
+        return false
+    }
+    var fk = unwrapped.func_kind()
+    if fk == FN_KIND_GENERATOR || fk == FN_KIND_ASYNC_GENERATOR {
+        return false
+    }
+    return true
+}
+
+pub fn join_prototype(proto1 JsVal, proto2 JsVal) JsVal {
+    if proto1.same_ref(JsVal.object_proto()) || is_nullable(proto1) {
+        return proto2.share()
+    }
+    var parent_p = js_get_prototype_of(proto1)
+    var base = join_prototype(parent_p, proto2)
+    var result = JsVal.of_object_with_proto(base)
+    var keys = proto1.own_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var k = clone_js_key(keys, i)
+        if proto1.prop_is_accessor(k) {
+            var gid = proto1.prop_getter_id(k)
+            var sid = proto1.prop_setter_id(k)
+            var en = proto1.prop_enumerable(k)
+            var cfg = proto1.prop_configurable(k)
+            define_accessor(result.share(), k, gid, sid, en, cfg)
+        } else {
+            var v = proto1.prop_own_value(k)
+            var w = proto1.prop_writable(k)
+            var en = proto1.prop_enumerable(k)
+            var cfg = proto1.prop_configurable(k)
+            result.set_prop_desc(k, v, w, en, cfg)
+        }
+        i = i + 1
+    }
+    return result
+}
+
+fn clone_js_key(xs List<JsKey>, i int) JsKey {
+    var k = xs.get(i).kind
+    var sk = xs.get(i).str_key.clone()
+    var sid = xs.get(i).sym_id
+    var sdesc = xs.get(i).sym_desc.clone()
+    var sg = xs.get(i).sym_global
+    var sgk = xs.get(i).sym_gkey.clone()
+    return JsKey {
+        kind: k,
+        str_key: sk,
+        sym_id: sid,
+        sym_desc: sdesc,
+        sym_global: sg,
+        sym_gkey: sgk
+    }
+}
+
+pub type PropDescriptor {
+    pub found bool
+    pub is_accessor bool
+    pub value JsVal
+    pub writable bool
+    pub enumerable bool
+    pub configurable bool
+    pub getter_id int
+    pub setter_id int
+
+    static fn missing() PropDescriptor {
+        return PropDescriptor {
+            found: false,
+            is_accessor: false,
+            value: JsVal.of_undefined(),
+            writable: false,
+            enumerable: false,
+            configurable: false,
+            getter_id: -1,
+            setter_id: -1
+        }
+    }
+}
+
+pub fn get_property_descriptor(target JsVal, prop JsKey) PropDescriptor {
+    var cur = target.share()
+    var guard = 0
+    while guard < 64 {
+        if is_nullable(cur) {
+            return PropDescriptor.missing()
+        }
+        var unwrapped = unwrap_proxy_target(cur.share())
+        var slot = unwrapped.find_own_entry_slot(prop)
+        if slot >= 0 {
+            var is_acc = unwrapped.prop_is_accessor(prop)
+            if is_acc {
+                return PropDescriptor {
+                    found: true,
+                    is_accessor: true,
+                    value: JsVal.of_undefined(),
+                    writable: false,
+                    enumerable: unwrapped.prop_enumerable(prop),
+                    configurable: unwrapped.prop_configurable(prop),
+                    getter_id: unwrapped.prop_getter_id(prop),
+                    setter_id: unwrapped.prop_setter_id(prop)
+                }
+            }
+            return PropDescriptor {
+                found: true,
+                is_accessor: false,
+                value: unwrapped.prop_own_value(prop),
+                writable: unwrapped.prop_writable(prop),
+                enumerable: unwrapped.prop_enumerable(prop),
+                configurable: unwrapped.prop_configurable(prop),
+                getter_id: -1,
+                setter_id: -1
+            }
+        }
+        if unwrapped.tag() == func_tag() && prop.is_str() {
+            if prop.str_key == "name" {
+                return PropDescriptor {
+                    found: true,
+                    is_accessor: false,
+                    value: JsVal.of_str(unwrapped.func_name()),
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                    getter_id: -1,
+                    setter_id: -1
+                }
+            }
+            if prop.str_key == "prototype" && unwrapped.has_ctor_proto() {
+                return PropDescriptor {
+                    found: true,
+                    is_accessor: false,
+                    value: unwrapped.ctor_proto(),
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                    getter_id: -1,
+                    setter_id: -1
+                }
+            }
+        }
+        cur = js_get_prototype_of(unwrapped)
+        guard = guard + 1
+    }
+    return PropDescriptor.missing()
+}
+
+// ============================================================================
+// Proxy engine: withProps / withProp / getTraceable / createCallable
+// ============================================================================
+
+const PROXY_WITH_PROPS int = 1
+const PROXY_TRACEABLE int = 2
+const PROXY_SHADOW_METHOD int = 3
+
+var _proxy_records List<dynamic> = List<dynamic>.new()
+var _proxy_wkeys List<int> = List<int>.new()
+var _proxy_ids List<int> = List<int>.new()
+
+fn register_proxy(proxy_obj JsVal, rec dynamic) void {
+    var pid = _proxy_records.len()
+    _proxy_records.push(rec)
+    var wk = proxy_obj.weak_identity_key()
+    _proxy_wkeys.push(wk)
+    _proxy_ids.push(pid)
+}
+
+fn find_proxy_id(val JsVal) int {
+    var wk = val.weak_identity_key()
+    if wk == 0 {
+        return -1
+    }
+    var i = _proxy_wkeys.len() - 1
+    while i >= 0 {
+        if _proxy_wkeys.get(i) == wk {
+            return _proxy_ids.get(i)
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn unwrap_proxy_target(val JsVal) JsVal {
+    var cur = val.share()
+    var guard = 0
+    while guard < 32 {
+        var pid = find_proxy_id(cur.share())
+        if pid < 0 {
+            return cur
+        }
+        var rec dynamic = _proxy_records.get(pid)
+        var kind int = rec.kind
+        if kind == PROXY_SHADOW_METHOD {
+            var fn_t dynamic = rec.fn_target
+            cur = JsVal { raw: fn_t }
+        } else {
+            var t dynamic = rec.target
+            cur = JsVal { raw: t }
+        }
+        guard = guard + 1
+    }
+    return cur
+}
+
+fn make_proxy_shell(target JsVal) JsVal {
+    var unwrapped = unwrap_proxy_target(target.share())
+    if unwrapped.tag() == func_tag() {
+        var hp = unwrapped.has_func_prototype()
+        var cp = JsVal.of_undefined()
+        if unwrapped.has_ctor_proto() {
+            cp = unwrapped.ctor_proto()
+        }
+        return JsVal.of_func_kind(unwrapped.func_id(), unwrapped.func_name(), unwrapped.func_kind(), hp, cp)
+    }
+    return JsVal.of_object_with_proto(js_get_prototype_of(unwrapped))
+}
+
+pub fn with_props(target JsVal, props JsVal) JsVal {
+    if is_nullable(props) || props.is_falsy() {
+        return target.share()
+    }
+    var shell = make_proxy_shell(target.share())
+    var t_raw dynamic = target.raw
+    var p_raw dynamic = props.raw
+    var rec dynamic = {
+        "kind": PROXY_WITH_PROPS,
+        "target": t_raw,
+        "props": p_raw
+    }
+    register_proxy(shell.share(), rec)
+    return shell
+}
+
+fn with_prop(target JsVal, prop JsKey, value JsVal) JsVal {
+    var obj = JsVal.of_object_null_proto()
+    obj.set_prop_desc(prop, value, false, false, false)
+    return with_props(target, obj)
+}
+
+fn create_shadow(use_site JsVal, target JsVal, has_property bool, property Str, receiver JsVal) JsVal {
+    if !has_property {
+        return receiver.share()
+    }
+    var prop_key = JsKey.str(property.clone())
+    var desc = get_property_descriptor(target, prop_key)
+    if !desc.found || desc.value.is_falsy() {
+        return receiver.share()
+    }
+    var val = desc.value.share()
+    var shadow_ctx = proxy_get(val.share(), JsKey.sym(sym_shadow()), val.share())
+    var def_site = val.share()
+    if !shadow_ctx.is_falsy() {
+        def_site = shadow_ctx
+    }
+    var ext_meta = JsVal.of_object()
+    ext_meta.set_prop(JsKey.sym(sym_shadow()), def_site)
+    var ext_ctx = context_extend_raw(use_site, ext_meta)
+    return with_prop(receiver, prop_key, ext_ctx)
+}
+
+// Lightweight plain-object Context.extend fallback for utils layer tests when full Context class is not loaded yet.
+fn context_extend_raw(ctx JsVal, meta JsVal) JsVal {
+    var tracked = get_traceable(ctx.share(), ctx.share())
+    var child = JsVal.of_object_with_proto(tracked)
+    var keys = meta.own_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var k = clone_js_key(keys, i)
+        if meta.prop_is_accessor(k) {
+            define_accessor(child.share(), k, meta.prop_getter_id(k), meta.prop_setter_id(k), meta.prop_enumerable(k), meta.prop_configurable(k))
+        } else {
+            child.set_prop_desc(k, meta.prop_own_value(k), meta.prop_writable(k), meta.prop_enumerable(k), meta.prop_configurable(k))
+        }
+        i = i + 1
+    }
+    return child
+}
+
+fn create_shadow_method(use_site JsVal, fn_target JsVal, outer JsVal, shadow JsVal) JsVal {
+    var shell = make_proxy_shell(fn_target.share())
+    var f_raw dynamic = fn_target.raw
+    var u_raw dynamic = use_site.raw
+    var o_raw dynamic = outer.raw
+    var s_raw dynamic = shadow.raw
+    var rec dynamic = {
+        "kind": PROXY_SHADOW_METHOD,
+        "fn_target": f_raw,
+        "use_site": u_raw,
+        "outer": o_raw,
+        "shadow": s_raw
+    }
+    register_proxy(shell.share(), rec)
+    return shell
+}
+
+fn create_traceable(ctx JsVal, value JsVal, tracker Tracker) JsVal {
+    var shadow_val = proxy_get(ctx.share(), JsKey.sym(sym_shadow()), ctx.share())
+    var def_site = ctx.share()
+    var use_site = ctx.share()
+    if !shadow_val.is_falsy() {
+        def_site = shadow_val.share()
+        use_site = js_get_prototype_of(ctx.share())
+    }
+    var shell = make_proxy_shell(value.share())
+    var rec dynamic = {
+        "kind": PROXY_TRACEABLE,
+        "target": value.raw,
+        "ctx": ctx.raw,
+        "def_site": def_site.raw,
+        "use_site": use_site.raw,
+        "has_associate": tracker.has_associate,
+        "associate": tracker.associate.clone(),
+        "has_property": tracker.has_property,
+        "property": tracker.property.clone(),
+        "no_shadow": tracker.no_shadow,
+        "self_proxy": shell.raw
+    }
+    register_proxy(shell.share(), rec)
+    return shell
+}
+
+pub fn get_traceable(ctx JsVal, value JsVal) JsVal {
+    if !is_object(value) {
+        return value.share()
+    }
+    if value.find_own_entry_slot(JsKey.sym(sym_shadow())) >= 0 {
+        return js_get_prototype_of(value)
+    }
+    var tracker_val = proxy_get(value.share(), JsKey.sym(sym_tracker()), value.share())
+    if tracker_val.is_falsy() {
+        return value.share()
+    }
+    var tracker = Tracker.from_js(tracker_val)
+    return create_traceable(ctx, value, tracker)
+}
+
+fn keys_equal(a JsKey, b JsKey) bool {
+    if a.kind != b.kind {
+        return false
+    }
+    if a.is_sym() {
+        return a.to_sym().equals(b.to_sym())
+    }
+    return a.str_key == b.str_key
+}
+
+fn has_associate_prop(use_site JsVal, assoc_name Str) bool {
+    var reflect_val = proxy_get(use_site.share(), JsKey.str("reflect"), use_site.share())
+    if reflect_val.is_falsy() {
+        return false
+    }
+    var props_val = proxy_get(reflect_val.share(), JsKey.str("props"), reflect_val.share())
+    if props_val.is_falsy() {
+        return false
+    }
+    var v = proxy_get(props_val.share(), JsKey.str(assoc_name), props_val.share())
+    return !v.is_falsy()
+}
+
+pub fn proxy_has(target JsVal, prop JsKey) bool {
+    var pid = find_proxy_id(target.share())
+    if pid < 0 {
+        return target.has_prop(prop)
+    }
+    var rec dynamic = _proxy_records.get(pid)
+    var kind int = rec.kind
+    if kind == PROXY_WITH_PROPS {
+        var pr_raw dynamic = rec.props
+        var props = JsVal { raw: pr_raw }
+        if !(prop.is_str() && prop.str_key == "constructor") && proxy_has(props, prop) {
+            return true
+        }
+        var t_raw dynamic = rec.target
+        return proxy_has(JsVal { raw: t_raw }, prop)
+    }
+    if kind == PROXY_TRACEABLE {
+        if keys_equal(prop, JsKey.sym(sym_original())) { return true }
+        if keys_equal(prop, JsKey.sym(sym_caller())) { return true }
+        var hp bool = rec.has_property
+        var pstr Str = rec.property
+        if hp && prop.is_str() && prop.str_key == pstr { return true }
+        var t_raw dynamic = rec.target
+        return proxy_has(JsVal { raw: t_raw }, prop)
+    }
+    var fn_raw dynamic = rec.fn_target
+    return proxy_has(JsVal { raw: fn_raw }, prop)
+}
+
+pub fn proxy_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+    var pid = find_proxy_id(target.share())
+    if pid < 0 {
+        return target.get_prop_with_receiver(prop, receiver)
+    }
+    var rec dynamic = _proxy_records.get(pid)
+    var kind int = rec.kind
+    if kind == PROXY_WITH_PROPS {
+        var pr_raw dynamic = rec.props
+        var props = JsVal { raw: pr_raw }
+        if !(prop.is_str() && prop.str_key == "constructor") && proxy_has(props.share(), prop) {
+            return proxy_get(props, prop, receiver)
+        }
+        var t_raw dynamic = rec.target
+        return proxy_get(JsVal { raw: t_raw }, prop, receiver)
+    }
+    if kind == PROXY_TRACEABLE {
+        if keys_equal(prop, JsKey.sym(sym_original())) {
+            var orig_raw dynamic = rec.target
+            return JsVal { raw: orig_raw }
+        }
+        if keys_equal(prop, JsKey.sym(sym_caller())) {
+            var def_raw dynamic = rec.def_site
+            return JsVal { raw: def_raw }
+        }
+        var hp bool = rec.has_property
+        var pstr Str = rec.property
+        if hp && prop.is_str() && prop.str_key == pstr {
+            var use_raw dynamic = rec.use_site
+            return JsVal { raw: use_raw }
+        }
+        var t_raw2 dynamic = rec.target
+        var orig = JsVal { raw: t_raw2 }
+        if prop.is_sym() {
+            return proxy_get(orig, prop, receiver)
+        }
+        var use_raw2 dynamic = rec.use_site
+        var use_site = JsVal { raw: use_raw2 }
+        var ctx_raw dynamic = rec.ctx
+        var ctx = JsVal { raw: ctx_raw }
+        var ha bool = rec.has_associate
+        var astr Str = rec.associate
+        if ha && has_associate_prop(use_site.share(), astr + "." + prop.str_key) {
+            var recv_ctx = with_prop(ctx.share(), JsKey.sym(sym_receiver()), receiver.share())
+            return proxy_get(ctx, JsKey.str(astr + "." + prop.str_key), recv_ctx)
+        }
+        var has_shadow = false
+        var shadow = JsVal.of_undefined()
+        var inner_val = JsVal.of_undefined()
+        var desc = get_property_descriptor(orig.share(), prop)
+        if desc.found && !desc.is_accessor {
+            inner_val = desc.value.share()
+        } else {
+            shadow = create_shadow(use_site.share(), orig.share(), hp, pstr, receiver.share())
+            has_shadow = true
+            inner_val = proxy_get(orig.share(), prop, shadow.share())
+        }
+        var inner_tr_val = JsVal.of_undefined()
+        if is_object(inner_val) {
+            inner_tr_val = proxy_get(inner_val.share(), JsKey.sym(sym_tracker()), inner_val.share())
+        }
+        if !inner_tr_val.is_falsy() {
+            var inner_tr = Tracker.from_js(inner_tr_val)
+            return create_traceable(use_site, inner_val, inner_tr)
+        }
+        var ns bool = rec.no_shadow
+        if !ns && inner_val.tag() == func_tag() {
+            if !has_shadow {
+                shadow = create_shadow(use_site.share(), orig.share(), hp, pstr, receiver.share())
+            }
+            return create_shadow_method(use_site, inner_val, receiver, shadow)
+        }
+        return inner_val
+    }
+    var fn_raw dynamic = rec.fn_target
+    return proxy_get(JsVal { raw: fn_raw }, prop, receiver)
+}
+
+fn reflect_set(target_obj JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+    var desc = get_property_descriptor(target_obj.share(), prop)
+    if desc.found {
+        if desc.is_accessor {
+            if desc.setter_id < 0 {
+                return false
+            }
+            var rm = receiver.share()
+            return rm.call_accessor_setter(desc.setter_id, value)
+        }
+        if !desc.writable {
+            return false
+        }
+    }
+    var recv_dest = unwrap_proxy_target(receiver.share())
+    if !is_object(recv_dest) {
+        return false
+    }
+    var own_slot = recv_dest.find_own_entry_slot(prop)
+    if own_slot >= 0 {
+        if recv_dest.prop_is_accessor(prop) {
+            return false
+        }
+        if !recv_dest.prop_writable(prop) {
+            return false
+        }
+    }
+    recv_dest.set_prop(prop, value)
+    return true
+}
+
+pub fn proxy_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+    var pid = find_proxy_id(target.share())
+    if pid < 0 {
+        return reflect_set(target, prop, value, receiver)
+    }
+    var rec dynamic = _proxy_records.get(pid)
+    var kind int = rec.kind
+    if kind == PROXY_WITH_PROPS {
+        var pr_raw dynamic = rec.props
+        var props = JsVal { raw: pr_raw }
+        if !(prop.is_str() && prop.str_key == "constructor") && proxy_has(props.share(), prop) {
+            return proxy_set(props, prop, value, receiver)
+        }
+        var t_raw dynamic = rec.target
+        return proxy_set(JsVal { raw: t_raw }, prop, value, receiver)
+    }
+    if kind == PROXY_TRACEABLE {
+        if keys_equal(prop, JsKey.sym(sym_original())) { return false }
+        if keys_equal(prop, JsKey.sym(sym_caller())) { return false }
+        var hp bool = rec.has_property
+        var pstr Str = rec.property
+        if hp && prop.is_str() && prop.str_key == pstr { return false }
+        var t_raw2 dynamic = rec.target
+        var orig = JsVal { raw: t_raw2 }
+        if prop.is_sym() {
+            return proxy_set(orig, prop, value, receiver)
+        }
+        var use_raw2 dynamic = rec.use_site
+        var use_site = JsVal { raw: use_raw2 }
+        var ctx_raw dynamic = rec.ctx
+        var ctx = JsVal { raw: ctx_raw }
+        var ha bool = rec.has_associate
+        var astr Str = rec.associate
+        if ha && has_associate_prop(use_site.share(), astr + "." + prop.str_key) {
+            var recv_ctx = with_prop(ctx.share(), JsKey.sym(sym_receiver()), receiver.share())
+            return proxy_set(ctx, JsKey.str(astr + "." + prop.str_key), value, recv_ctx)
+        }
+        var shadow = create_shadow(use_site, orig.share(), hp, pstr, receiver)
+        return reflect_set(orig, prop, value, shadow)
+    }
+    var fn_raw dynamic = rec.fn_target
+    return proxy_set(JsVal { raw: fn_raw }, prop, value, receiver)
+}
+
+pub fn proxy_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    var pid = find_proxy_id(target.share())
+    if pid < 0 {
+        return invoke_js_function(target, this_arg, args)
+    }
+    var rec dynamic = _proxy_records.get(pid)
+    var kind int = rec.kind
+    if kind == PROXY_TRACEABLE {
+        var t_raw dynamic = rec.target
+        var orig = JsVal { raw: t_raw }
+        var ns bool = rec.no_shadow
+        var use_raw dynamic = rec.use_site
+        var use_site = JsVal { raw: use_raw }
+        var hp bool = rec.has_property
+        var pstr Str = rec.property
+        var recv = target.share()
+        if !ns {
+            recv = create_shadow(use_site, orig.share(), hp, pstr, target.share())
+        }
+        return apply_traceable(recv, orig, this_arg, args)
+    }
+    if kind == PROXY_SHADOW_METHOD {
+        var fn_raw dynamic = rec.fn_target
+        var fn_target = JsVal { raw: fn_raw }
+        var out_raw dynamic = rec.outer
+        var outer = JsVal { raw: out_raw }
+        var sh_raw dynamic = rec.shadow
+        var shadow = JsVal { raw: sh_raw }
+        var use_raw2 dynamic = rec.use_site
+        var use_site2 = JsVal { raw: use_raw2 }
+        var actual_this = this_arg.share()
+        if this_arg.same_ref(outer) {
+            actual_this = shadow
+        }
+        var ret = invoke_js_function(fn_target, actual_this, args)
+        return get_traceable(use_site2, ret)
+    }
+    var under_raw dynamic = rec.target
+    return proxy_apply(JsVal { raw: under_raw }, this_arg, args)
+}
+
+fn apply_traceable(proxy_recv JsVal, value JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    var inv = proxy_get(value.share(), JsKey.sym(sym_invoke()), value.share())
+    if inv.is_falsy() {
+        var prev = _in_apply_traceable_fid
+        _in_apply_traceable_fid = value.func_id()
+        var out = invoke_js_function(value, this_arg, args)
+        _in_apply_traceable_fid = prev
+        return out
+    }
+    return invoke_js_function(inv, proxy_recv, args)
+}
+
+// Registry of createCallable dispatchers: maps self.fn_uid -> Tracker
+var _callable_uids List<int> = List<int>.new()
+var _callable_trackers List<Tracker> = List<Tracker>.new()
+
+pub fn create_callable(name Str, proto JsVal, tracker Tracker) JsVal {
+    var fid = alloc_cordis_fid()
+    _fn_handler_fids.push(fid)
+    // Placeholder handler; call_callable resolves the callee directly when invoked.
+    var noop JsCallable = NoopCallable { pad: 0 }
+    _fn_handlers.push(noop.move)
+    var self_fn = JsVal.of_func_kind(fid, name, FN_KIND_REGULAR, true, JsVal.of_object())
+    define_property_str(self_fn.share(), "name", JsVal.of_str(name))
+    self_fn.set_proto(proto)
+    _callable_uids.push(0 - self_fn.weak_identity_key())
+    _callable_trackers.push(Tracker.make(tracker.has_associate, tracker.associate.clone(), tracker.has_property, tracker.property.clone(), tracker.no_shadow))
+    return self_fn
+}
+
+fn is_registered_callable_uid(uid int) bool {
+    var i = _callable_uids.len() - 1
+    while i >= 0 {
+        if _callable_uids.get(i) == uid {
+            return true
+        }
+        i = i - 1
+    }
+    return false
+}
+
+pub fn call_callable(callable JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    var wk = callable.weak_identity_key()
+    var uid = 0 - wk
+    var i = _callable_uids.len() - 1
+    while i >= 0 {
+        if _callable_uids.get(i) == uid {
+            var tr = Tracker.make(
+                _callable_trackers.get(i).has_associate,
+                _callable_trackers.get(i).associate.clone(),
+                _callable_trackers.get(i).has_property,
+                _callable_trackers.get(i).property.clone(),
+                _callable_trackers.get(i).no_shadow
+            )
+            var ctx_val = proxy_get(callable.share(), JsKey.str("ctx"), callable.share())
+            var p = create_traceable(ctx_val, callable.share(), tr)
+            return proxy_apply(p, this_arg, args)
+        }
+        i = i - 1
+    }
+    return proxy_apply(callable, this_arg, args)
+}
+
+// ============================================================================
+// Stack Composition & Error Splicing
+// ============================================================================
+
+pub type StackInfo {
+    pub offset int
+    pub error JsVal
+}
+
+// Synchronous/resolved/rejected Thenable carrier for testing & composing sync+async error splicing.
+pub type JsThenable {
+    pub settled bool
+    pub rejected bool
+    pub value JsVal
+    pub error JsVal
+
+    static fn resolved(v JsVal) JsThenable {
+        return JsThenable {
+            settled: true,
+            rejected: false,
+            value: v,
+            error: JsVal.of_undefined()
+        }
+    }
+
+    static fn reject_with(err JsVal) JsThenable {
+        return JsThenable {
+            settled: true,
+            rejected: true,
+            value: JsVal.of_undefined(),
+            error: err
+        }
+    }
+
+    fn to_js() JsVal {
+        var obj = JsVal.of_object()
+        obj.set_str("__is_thenable", JsVal.of_bool(true))
+        obj.set_str("rejected", JsVal.of_bool(.rejected))
+        obj.set_str("value", .value.share())
+        obj.set_str("error", .error.share())
+        obj.set_str("then", JsVal.of_func(1, "then"))
+        return obj
+    }
+
+    static fn is_thenable_val(v JsVal) bool {
+        return is_object(v) && v.has_prop(JsKey.str("then"))
+    }
+}
+
+var _default_stack_frames List<Str> = List<Str>.new()
+
+pub fn set_synthetic_stack(frames List<Str>) void {
+    _default_stack_frames = List<Str>.new()
+    var i = 0
+    while i < frames.len() {
+        _default_stack_frames.push(frames.get(i).clone())
+        i = i + 1
+    }
+}
+
+fn capture_stack_lines(header Str) List<Str> {
+    var lines = List<Str>.new()
+    lines.push(header.clone())
+    if _default_stack_frames.len() > 0 {
+        var i = 0
+        while i < _default_stack_frames.len() {
+            lines.push(_default_stack_frames.get(i).clone())
+            i = i + 1
+        }
+        return lines
+    }
+    lines.push("    at capture (cordis:1:1)")
+    lines.push("    at composeError (cordis/src/utils.at:1:1)")
+    lines.push("    at buildOuterStack (cordis/src/utils.at:1:1)")
+    lines.push("    at callerFrame (user:10:5)")
+    return lines
+}
+
+pub fn split_lines(s Str) List<Str> {
+    var out = List<Str>.new()
+    var n = s.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        if s.slice(i, i + 1) == "\n" {
+            out.push(s.slice(start, i).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s.slice(start, n).to(Str))
+    return out
+}
+
+pub fn join_lines(lines List<Str>) Str {
+    var out = ""
+    var i = 0
+    var n = lines.len()
+    while i < n {
+        if i > 0 {
+            out = out + "\n"
+        }
+        out = out + lines.get(i)
+        i = i + 1
+    }
+    return out
+}
+
+fn clone_str_list(src List<Str>) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    var n = src.len()
+    while i < n {
+        out.push(src.get(i).clone())
+        i = i + 1
+    }
+    return out
+}
+
+pub fn slice_str_list(src List<Str>, start int) List<Str> {
+    var out = List<Str>.new()
+    var i = start
+    if i < 0 {
+        i = 0
+    }
+    var n = src.len()
+    while i < n {
+        out.push(src.get(i).clone())
+        i = i + 1
+    }
+    return out
+}
+
+fn find_str_index(lines List<Str>, needle Str) int {
+    var i = 0
+    var n = lines.len()
+    while i < n {
+        if lines.get(i) == needle {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn handle_error(info StackInfo, reason JsVal, outer_lines List<Str>) JsVal {
+    var inner_stack_val = info.error.get_str("stack")
+    var inner_stack_str = ""
+    if inner_stack_val.tag() == str_tag() {
+        inner_stack_str = inner_stack_val.as_str()
+    }
+    var inner_lines = split_lines(inner_stack_str)
+
+    var reason_has_stack = false
+    var reason_stack_str = ""
+    if !is_nullable(reason) && is_object(reason) {
+        var rsv = reason.get_str("stack")
+        if rsv.tag() == str_tag() {
+            reason_has_stack = true
+            reason_stack_str = rsv.as_str()
+        }
+    }
+
+    if !reason_has_stack {
+        var msg = ""
+        if reason.tag() == str_tag() {
+            msg = reason.as_str()
+        } else if reason.tag() == bool_tag() {
+            if reason.as_bool() { msg = "true" } else { msg = "false" }
+        } else if reason.is_nan() {
+            msg = "NaN"
+        } else if reason.is_pos_inf() {
+            msg = "Infinity"
+        } else if reason.is_neg_inf() {
+            msg = "-Infinity"
+        } else if reason.is_finite_number() {
+            msg = js_number_to_string(reason.as_f64())
+        } else if reason.tag() == obj_tag() {
+            msg = "[object Object]"
+        } else if reason.type_label() == "null" {
+            msg = "null"
+        } else {
+            msg = ""
+        }
+        var header = "Error"
+        if msg != "" {
+            header = "Error: " + msg
+        }
+        var spliced = List<Str>.new()
+        spliced.push(header.clone())
+        var oi = 0
+        while oi < outer_lines.len() {
+            spliced.push(outer_lines.get(oi).clone())
+            oi = oi + 1
+        }
+        return new_error_with_stack(msg, join_lines(spliced))
+    }
+
+    var lines = split_lines(reason_stack_str)
+    var needle = ""
+    if inner_lines.len() > 2 {
+        needle = inner_lines.get(2).clone()
+    }
+    var idx = -1
+    if needle != "" {
+        idx = find_str_index(lines, needle)
+    }
+    if idx == -1 {
+        return reason.share()
+    }
+
+    idx = idx - info.offset
+    while idx > 0 {
+        var prev_line = lines.get(idx - 1).clone()
+        if !prev_line.ends_with(" (<anonymous>)") {
+            break
+        }
+        idx = idx - 1
+    }
+
+    var rebuilt = List<Str>.new()
+    var li = 0
+    while li < idx {
+        rebuilt.push(lines.get(li).clone())
+        li = li + 1
+    }
+    var oi2 = 0
+    while oi2 < outer_lines.len() {
+        rebuilt.push(outer_lines.get(oi2).clone())
+        oi2 = oi2 + 1
+    }
+    var r_mut = reason.share()
+    r_mut.set_str("stack", JsVal.of_str(join_lines(rebuilt)))
+    return r_mut.share()
+}
+
+pub type OuterStackFn {
+    pub frames List<Str>
+
+    fn call() List<Str> {
+        return clone_str_list(.frames)
+    }
+}
+
+pub fn build_outer_stack_from_lines(lines List<Str>, offset int) List<Str> {
+    return slice_str_list(lines, 3 + offset)
+}
+
+pub fn build_outer_stack(offset int) OuterStackFn {
+    var captured = capture_stack_lines("Error")
+    var out = build_outer_stack_from_lines(captured, offset)
+    return OuterStackFn { frames: out }
+}
+
+pub fn compose_error(callback fn(StackInfo) JsVal, get_outer_stack OuterStackFn) JsVal {
+    var err_stack = join_lines(capture_stack_lines("Error"))
+    var info = StackInfo {
+        offset: 1,
+        error: new_error_with_stack("", err_stack)
+    }
+    try {
+        var res = callback(info)
+        if JsThenable.is_thenable_val(res) {
+            var rejv = res.get_str("rejected")
+            var is_rej = !rejv.is_falsy()
+            if is_rej {
+                var r_err = res.get_str("error")
+                var outer = get_outer_stack.call()
+                var spliced_err = handle_error(info, r_err, outer)
+                return JsThenable.reject_with(spliced_err).to_js()
+            }
+            return res
+        }
+        return res
+    } catch m {
+        var raw_reason = take_thrown_val(m)
+        var outer2 = get_outer_stack.call()
+        var out_err = handle_error(info, raw_reason, outer2)
+        throw_js_val(out_err)
+    }
+    return JsVal.of_undefined()
+}
+
+pub fn compose_error_with_info(
+    info_stack List<Str>,
+    offset int,
+    callback fn(StackInfo) JsVal,
+    get_outer_stack OuterStackFn
+) JsVal {
+    var info = StackInfo {
+        offset: offset,
+        error: new_error_with_stack("", join_lines(info_stack))
+    }
+    try {
+        var res = callback(info)
+        if JsThenable.is_thenable_val(res) {
+            var rejv = res.get_str("rejected")
+            var is_rej = !rejv.is_falsy()
+            if is_rej {
+                var r_err = res.get_str("error")
+                var outer = get_outer_stack.call()
+                var spliced_err = handle_error(info, r_err, outer)
+                return JsThenable.reject_with(spliced_err).to_js()
+            }
+            return res
+        }
+        return res
+    } catch m {
+        var raw_reason = take_thrown_val(m)
+        var outer2 = get_outer_stack.call()
+        var out_err = handle_error(info, raw_reason, outer2)
+        throw_js_val(out_err)
+    }
+    return JsVal.of_undefined()
+}

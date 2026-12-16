@@ -29,6 +29,13 @@ pub const OBJ_ARRAY_BUFFER_VIEW int = 5
 pub const OBJ_REGEXP int = 6
 pub const OBJ_URL int = 7
 
+pub const FUNC_REGULAR int = 0
+pub const FUNC_ARROW int = 1
+pub const FUNC_ASYNC int = 2
+pub const FUNC_GENERATOR int = 3
+pub const FUNC_ASYNC_GENERATOR int = 4
+pub const FUNC_CLASS int = 5
+
 pub fn sym_to_string_tag() JsSymbol {
     return JsSymbol {
         id: -101,
@@ -54,6 +61,8 @@ var _js_gc_runs int = 0
 var _js_floats List<f64> = List<f64>.new()
 var _js_date_ms64 List<i64> = List<i64>.new()
 var _next_func_id int = 1000
+var _next_fn_uid int = 0
+var _gc_seen_fn_uids List<int> = List<int>.new()
 var _builtin_ctors_ready bool = false
 var _builtin_ctor_names List<Str> = List<Str>.new()
 var _builtin_ctors List<dynamic> = List<dynamic>.new()
@@ -308,17 +317,57 @@ fn mark_raw_ref(raw_val dynamic, marked List<bool>, work List<int>) void {
             var cell dynamic = raw_val.cell
             var cur dynamic = cell.current
             mark_raw_ref(cur, marked, work)
-        } else if fid >= 100 {
-            var hcp bool = raw_val.has_ctor_proto
-            if hcp {
-                mark_raw_ref(raw_val.ctor_proto, marked, work)
+            return
+        }
+        var fuid int = raw_val.fn_uid
+        var si = 0
+        while si < _gc_seen_fn_uids.len() {
+            if _gc_seen_fn_uids.get(si) == fuid {
+                return
             }
+            si = si + 1
+        }
+        _gc_seen_fn_uids.push(fuid)
+        var hcp bool = raw_val.has_ctor_proto
+        if hcp {
+            mark_raw_ref(raw_val.ctor_proto, marked, work)
+        }
+        var hp bool = raw_val.has_proto
+        if hp {
+            mark_raw_ref(raw_val.proto, marked, work)
+        }
+        var plen int = raw_val.prop_len
+        var props dynamic = raw_val.props
+        var pi = 0
+        while pi < plen {
+            var entry dynamic = props[slot_key(pi)]
+            var del bool = entry.deleted
+            var acc bool = entry.is_accessor
+            if !del && !acc {
+                mark_raw_ref(entry.value, marked, work)
+            } else if !del && acc {
+                var gid int = entry.getter_id
+                if gid >= 0 && gid < _js_accessors.len() {
+                    var arec dynamic = _js_accessors.get(gid)
+                    var akind int = arec.kind
+                    if akind == ACC_GET_CONST {
+                        mark_raw_ref(arec.const_val, marked, work)
+                    }
+                }
+            }
+            pi = pi + 1
         }
     }
 }
 
+fn js_func_is_volatile_write(raw_val dynamic) bool {
+    var fid int = raw_val.fid
+    return fid == 2
+}
+
 fn js_heap_collect_internal(roots List<JsVal>) int {
     _js_gc_runs = _js_gc_runs + 1
+    _gc_seen_fn_uids = List<int>.new()
     var n = _js_heap.len()
     var marked = List<bool>.new()
     var i = 0
@@ -1815,13 +1864,60 @@ pub type JsVal {
     }
 
     static fn of_func(fid int, name Str) JsVal {
+        var props dynamic = { "__props": true }
         var d_nil dynamic = nil
+        _next_fn_uid = _next_fn_uid + 1
         var o dynamic = {
             "__tag": JS_FUNC,
             "fid": fid,
             "fname": name.clone(),
             "has_ctor_proto": false,
-            "ctor_proto": d_nil
+            "ctor_proto": d_nil,
+            "fn_uid": _next_fn_uid,
+            "func_kind": FUNC_REGULAR,
+            "has_prototype": false,
+            "extensible": true,
+            "frozen": false,
+            "has_proto": false,
+            "null_proto": false,
+            "proto": d_nil,
+            "prop_len": 0,
+            "props": props
+        }
+        return JsVal { raw: o }
+    }
+
+    static fn of_func_kind(fid int, name Str, kind int, has_proto_prop bool, proto_obj JsVal) JsVal {
+        var actual_fid = fid
+        if actual_fid == 0 {
+            _next_func_id = _next_func_id + 1
+            actual_fid = _next_func_id
+        }
+        var props dynamic = { "__props": true }
+        var d_nil dynamic = nil
+        _next_fn_uid = _next_fn_uid + 1
+        var has_cp = false
+        var boxed_cp dynamic = d_nil
+        if has_proto_prop && proto_obj.tag() != JS_UNDEFINED && proto_obj.tag() != JS_NULL {
+            has_cp = true
+            boxed_cp = box_js_val(proto_obj.share())
+        }
+        var o dynamic = {
+            "__tag": JS_FUNC,
+            "fid": actual_fid,
+            "fname": name.clone(),
+            "has_ctor_proto": has_cp,
+            "ctor_proto": boxed_cp,
+            "fn_uid": _next_fn_uid,
+            "func_kind": kind,
+            "has_prototype": has_proto_prop,
+            "extensible": true,
+            "frozen": false,
+            "has_proto": false,
+            "null_proto": false,
+            "proto": d_nil,
+            "prop_len": 0,
+            "props": props
         }
         return JsVal { raw: o }
     }
@@ -1832,12 +1928,25 @@ pub type JsVal {
             _next_func_id = _next_func_id + 1
             actual_fid = _next_func_id
         }
+        var props dynamic = { "__props": true }
+        var d_nil dynamic = nil
+        _next_fn_uid = _next_fn_uid + 1
         var o dynamic = {
             "__tag": JS_FUNC,
             "fid": actual_fid,
             "fname": name.clone(),
             "has_ctor_proto": true,
-            "ctor_proto": box_js_val(proto.share())
+            "ctor_proto": box_js_val(proto.share()),
+            "fn_uid": _next_fn_uid,
+            "func_kind": FUNC_CLASS,
+            "has_prototype": true,
+            "extensible": true,
+            "frozen": false,
+            "has_proto": false,
+            "null_proto": false,
+            "proto": d_nil,
+            "prop_len": 0,
+            "props": props
         }
         var ctor = JsVal { raw: o }
         if proto.tag() == JS_OBJECT {
@@ -1847,6 +1956,14 @@ pub type JsVal {
             }
         }
         return ctor
+    }
+
+    static fn object_proto() JsVal {
+        return js_builtin_proto("Object")
+    }
+
+    static fn function_proto() JsVal {
+        return js_builtin_proto("Function")
     }
 
     static fn of_pos_inf() JsVal {
@@ -1917,7 +2034,10 @@ pub type JsVal {
     }
 
     fn has_null_proto() bool {
-        if self.tag() != JS_OBJECT {
+        var t = self.tag()
+        if t == JS_FUNC {
+            if js_func_is_volatile_write(.raw) { return false }
+        } else if t != JS_OBJECT {
             return false
         }
         var np bool = .raw.null_proto
@@ -1925,7 +2045,10 @@ pub type JsVal {
     }
 
     fn get_proto() JsVal {
-        if self.tag() != JS_OBJECT {
+        var t = self.tag()
+        if t == JS_FUNC {
+            if js_func_is_volatile_write(.raw) { return JsVal.of_undefined() }
+        } else if t != JS_OBJECT {
             return JsVal.of_undefined()
         }
         if self.has_custom_proto() {
@@ -1936,6 +2059,35 @@ pub type JsVal {
             return JsVal.of_null()
         }
         return JsVal.of_undefined()
+    }
+
+    fn set_proto(proto JsVal) void {
+        var t = self.tag()
+        if t != JS_OBJECT && t != JS_FUNC {
+            fail("TypeError: Object.setPrototypeOf called on non-object")
+        }
+        if t == JS_FUNC {
+            if js_func_is_volatile_write(.raw) {
+                fail("TypeError: Cannot change prototype of volatile write function")
+            }
+        } else {
+            assert_handle_alive(.raw)
+        }
+        var r dynamic = .raw
+        if proto.tag() == JS_NULL {
+            var d_nil dynamic = nil
+            r.has_proto = false
+            r.null_proto = true
+            r.proto = d_nil
+            return
+        }
+        r.has_proto = true
+        r.null_proto = false
+        r.proto = box_js_val(proto)
+    }
+
+    fn set_null_proto() void {
+        self.set_proto(JsVal.of_null())
     }
 
     fn date_ms() int {
@@ -1997,10 +2149,47 @@ pub type JsVal {
     }
 
     fn has_custom_proto() bool {
-        if self.tag() != JS_OBJECT {
+        var t = self.tag()
+        if t == JS_FUNC {
+            if js_func_is_volatile_write(.raw) { return false }
+        } else if t != JS_OBJECT {
             return false
         }
         var hp bool = .raw.has_proto
+        return hp
+    }
+
+    fn weak_identity_key() int {
+        var t = self.tag()
+        if t == JS_OBJECT || t == JS_ARRAY {
+            return self.container_id() + 1
+        }
+        if t == JS_FUNC {
+            if js_func_is_volatile_write(.raw) { return -999999 }
+            var fuid int = .raw.fn_uid
+            return 0 - fuid
+        }
+        return 0
+    }
+
+    fn func_kind() int {
+        if self.tag() != JS_FUNC {
+            return -1
+        }
+        if js_func_is_volatile_write(.raw) { return FUNC_REGULAR }
+        var fk int = .raw.func_kind
+        return fk
+    }
+
+    fn has_func_prototype() bool {
+        if self.tag() != JS_FUNC {
+            return false
+        }
+        if js_func_is_volatile_write(.raw) { return false }
+        if self.has_ctor_proto() {
+            return true
+        }
+        var hp bool = .raw.has_prototype
         return hp
     }
 
@@ -2089,12 +2278,15 @@ pub type JsVal {
         if self.tag() != JS_FUNC {
             return false
         }
-        var fid int = .raw.fid
-        if fid < 100 {
+        if js_func_is_volatile_write(.raw) {
             return false
         }
         var hcp bool = .raw.has_ctor_proto
-        return hcp
+        if !hcp {
+            return false
+        }
+        var cp dynamic = .raw.ctor_proto
+        return cp != nil
     }
 
     fn ctor_proto() JsVal {
@@ -2521,7 +2713,10 @@ pub type JsVal {
     }
 
     fn find_own_entry_slot(key JsKey) int {
-        if self.tag() != JS_OBJECT {
+        var t = self.tag()
+        if t == JS_FUNC {
+            if js_func_is_volatile_write(.raw) { return -1 }
+        } else if t != JS_OBJECT {
             return -1
         }
         var n int = .raw.prop_len
@@ -2538,14 +2733,27 @@ pub type JsVal {
     }
 
     fn has_own(key JsKey) bool {
-        return self.find_own_entry_slot(key) >= 0
+        var idx = self.find_own_entry_slot(key)
+        if idx >= 0 {
+            return true
+        }
+        if self.tag() == JS_FUNC && key.is_str() {
+            if key.str_key == "name" {
+                return true
+            }
+            if key.str_key == "prototype" && self.has_ctor_proto() {
+                return true
+            }
+        }
+        return false
     }
 
     fn has_prop(key JsKey) bool {
-        if self.tag() != JS_OBJECT {
+        var t = self.tag()
+        if t != JS_OBJECT && t != JS_FUNC {
             return false
         }
-        if self.find_own_entry_slot(key) >= 0 {
+        if self.has_own(key) {
             return true
         }
         var hp bool = .raw.has_proto
@@ -2554,24 +2762,25 @@ pub type JsVal {
             var p = unbox_js_val(pr)
             return p.has_prop(key)
         }
+        if t == JS_FUNC && !self.has_null_proto() {
+            return js_builtin_proto("Function").has_prop(key)
+        }
         return false
     }
 
     fn get_prop_with_receiver(key JsKey, receiver JsVal) JsVal {
         var t = self.tag()
-        if t == JS_FUNC {
+        if t != JS_OBJECT && t != JS_FUNC {
+            return JsVal.of_undefined()
+        }
+        if t == JS_OBJECT {
+            assert_handle_alive(.raw)
+        } else if js_func_is_volatile_write(.raw) {
             if key.is_str() && key.str_key == "name" {
                 return JsVal.of_str(self.func_name())
             }
-            if key.is_str() && key.str_key == "prototype" && self.has_ctor_proto() {
-                return self.ctor_proto()
-            }
             return JsVal.of_undefined()
         }
-        if t != JS_OBJECT {
-            return JsVal.of_undefined()
-        }
-        assert_handle_alive(.raw)
         var idx = self.find_own_entry_slot(key)
         if idx >= 0 {
             var props dynamic = .raw.props
@@ -2586,6 +2795,14 @@ pub type JsVal {
             }
             var v dynamic = entry.value
             return unbox_js_val(v)
+        }
+        if t == JS_FUNC {
+            if key.is_str() && key.str_key == "name" {
+                return JsVal.of_str(self.func_name())
+            }
+            if key.is_str() && key.str_key == "prototype" && self.has_ctor_proto() {
+                return self.ctor_proto()
+            }
         }
         if self.obj_kind() == OBJ_REGEXP && key.is_str() {
             if key.str_key == "source" {
@@ -2605,6 +2822,9 @@ pub type JsVal {
             var p = unbox_js_val(pr)
             return p.get_prop_with_receiver(key, receiver)
         }
+        if t == JS_FUNC && !self.has_null_proto() {
+            return js_builtin_proto("Function").get_prop_with_receiver(key, receiver)
+        }
         return JsVal.of_undefined()
     }
 
@@ -2614,12 +2834,16 @@ pub type JsVal {
 
     fn find_proto_accessor_setter(key JsKey) int {
         var hp bool = .raw.has_proto
-        if !hp {
+        var p = JsVal.of_undefined()
+        if hp {
+            var pr dynamic = .raw.proto
+            p = unbox_js_val(pr)
+        } else if self.tag() == JS_FUNC && !self.has_null_proto() {
+            p = js_builtin_proto("Function")
+        } else {
             return -2
         }
-        var pr dynamic = .raw.proto
-        var p = unbox_js_val(pr)
-        if p.tag() != JS_OBJECT {
+        if p.tag() != JS_OBJECT && p.tag() != JS_FUNC {
             return -2
         }
         var idx = p.find_own_entry_slot(key)
@@ -2641,10 +2865,15 @@ pub type JsVal {
     }
 
     fn set_prop_desc(key JsKey, item_val JsVal, writable bool, enumerable bool, configurable bool) {
-        if self.tag() != JS_OBJECT {
+        var t = self.tag()
+        if t != JS_OBJECT && t != JS_FUNC {
             fail("TypeError: Cannot create property on non-object")
         }
-        assert_handle_alive(.raw)
+        if t == JS_OBJECT {
+            assert_handle_alive(.raw)
+        } else if js_func_is_volatile_write(.raw) {
+            fail("TypeError: Cannot create property on volatile write function")
+        }
         var r dynamic = .raw
         var idx = self.find_own_entry_slot(key)
         var props dynamic = r.props
@@ -2707,6 +2936,61 @@ pub type JsVal {
         self.set_prop_desc(key, item_val, true, true, true)
     }
 
+    fn set_prop_with_receiver(key JsKey, item_val JsVal, receiver JsVal) bool {
+        var t = self.tag()
+        if t != JS_OBJECT && t != JS_FUNC {
+            return false
+        }
+        if t == JS_OBJECT {
+            assert_handle_alive(.raw)
+        } else if js_func_is_volatile_write(.raw) {
+            return false
+        }
+        var r dynamic = .raw
+        var idx = self.find_own_entry_slot(key)
+        var props dynamic = r.props
+        if idx >= 0 {
+            var entry dynamic = props[slot_key(idx)]
+            var is_acc bool = entry.is_accessor
+            if is_acc {
+                var sid int = entry.setter_id
+                if sid < 0 {
+                    return false
+                }
+                invoke_accessor_setter(sid, receiver, item_val)
+                return true
+            }
+            var cur_w bool = entry.writable
+            if !cur_w {
+                return false
+            }
+            entry.value = box_js_val(item_val)
+            return true
+        }
+        var proto_sid = self.find_proto_accessor_setter(key)
+        if proto_sid != -2 {
+            if proto_sid < 0 {
+                return false
+            }
+            invoke_accessor_setter(proto_sid, receiver, item_val)
+            return true
+        }
+        var is_ext bool = r.extensible
+        if !is_ext {
+            return false
+        }
+        self.set_prop_desc(key, item_val, true, true, true)
+        return true
+    }
+
+    fn call_accessor_setter(sid int, item_val JsVal) bool {
+        if sid < 0 {
+            return false
+        }
+        invoke_accessor_setter(sid, self.share(), item_val)
+        return true
+    }
+
     fn set_str(key Str, item_val JsVal) {
         self.set_prop(JsKey.str(key), item_val)
     }
@@ -2731,7 +3015,11 @@ pub type JsVal {
     }
 
     fn freeze() JsVal {
-        if self.tag() == JS_OBJECT {
+        var t = self.tag()
+        if t == JS_OBJECT || t == JS_FUNC {
+            if t == JS_FUNC && js_func_is_volatile_write(.raw) {
+                return JsVal { raw: .raw }
+            }
             var r dynamic = .raw
             r.extensible = false
             r.frozen = true
@@ -2783,7 +3071,10 @@ pub type JsVal {
             }
             return str_keys
         }
-        if self.tag() != JS_OBJECT {
+        var ot = self.tag()
+        if ot == JS_FUNC {
+            if js_func_is_volatile_write(.raw) { return str_keys }
+        } else if ot != JS_OBJECT {
             return str_keys
         }
         var n int = .raw.prop_len
@@ -2838,7 +3129,10 @@ pub type JsVal {
 
     fn own_enumerable_keys() List<JsKey> {
         var keys = List<JsKey>.new()
-        if self.tag() != JS_OBJECT {
+        var ot = self.tag()
+        if ot == JS_FUNC {
+            if js_func_is_volatile_write(.raw) { return keys }
+        } else if ot != JS_OBJECT {
             return keys
         }
         var str_ordered = self.own_enumerable_string_keys()
@@ -2876,7 +3170,10 @@ pub type JsVal {
 
     fn own_keys() List<JsKey> {
         var keys = List<JsKey>.new()
-        if self.tag() != JS_OBJECT {
+        var ot = self.tag()
+        if ot == JS_FUNC {
+            if js_func_is_volatile_write(.raw) { return keys }
+        } else if ot != JS_OBJECT {
             return keys
         }
         var idx_keys = List<Str>.new()
@@ -3290,8 +3587,12 @@ pub fn omit(source JsVal, has_keys bool, keys List<JsKey>) JsVal {
 }
 
 pub fn define_property(object JsVal, key JsKey, value JsVal) JsVal {
-    if object.tag() != JS_OBJECT {
+    var ot = object.tag()
+    if ot != JS_OBJECT && ot != JS_FUNC {
         fail("TypeError: Object.defineProperty called on non-object")
+    }
+    if ot == JS_FUNC && js_func_is_volatile_write(object.raw) {
+        fail("TypeError: Cannot define property on volatile write function")
     }
     var raw_obj dynamic = object.raw
     var idx = object.find_own_entry_slot(key)
@@ -3340,8 +3641,12 @@ pub fn define_property(object JsVal, key JsKey, value JsVal) JsVal {
 }
 
 pub fn define_data_descriptor(object JsVal, key JsKey, value JsVal, writable bool, enumerable bool, configurable bool) JsVal {
-    if object.tag() != JS_OBJECT {
+    var ot = object.tag()
+    if ot != JS_OBJECT && ot != JS_FUNC {
         fail("TypeError: Object.defineProperty called on non-object")
+    }
+    if ot == JS_FUNC && js_func_is_volatile_write(object.raw) {
+        fail("TypeError: Cannot define property on volatile write function")
     }
     var raw_obj dynamic = object.raw
     var idx = object.find_own_entry_slot(key)
@@ -3380,8 +3685,12 @@ pub fn define_data_descriptor(object JsVal, key JsKey, value JsVal, writable boo
 }
 
 pub fn define_accessor(object JsVal, key JsKey, getter_id int, setter_id int, enumerable bool, configurable bool) JsVal {
-    if object.tag() != JS_OBJECT {
+    var ot = object.tag()
+    if ot != JS_OBJECT && ot != JS_FUNC {
         fail("TypeError: Object.defineProperty called on non-object")
+    }
+    if ot == JS_FUNC && js_func_is_volatile_write(object.raw) {
+        fail("TypeError: Cannot define property on volatile write function")
     }
     var raw_obj dynamic = object.raw
     var idx = object.find_own_entry_slot(key)
@@ -3566,7 +3875,15 @@ pub fn js_get_prototype_of(v JsVal) JsVal {
     if v.is_number() { return js_builtin_proto("Number") }
     if t == JS_BOOL { return js_builtin_proto("Boolean") }
     if t == JS_SYMBOL { return js_builtin_proto("Symbol") }
-    if t == JS_FUNC { return js_builtin_proto("Function") }
+    if t == JS_FUNC {
+        if v.has_custom_proto() {
+            return v.get_proto()
+        }
+        if v.has_null_proto() {
+            return JsVal.of_null()
+        }
+        return js_builtin_proto("Function")
+    }
     if t == JS_ARRAY { return js_builtin_proto("Array") }
     if t == JS_OBJECT {
         if v.has_custom_proto() {
@@ -3601,7 +3918,7 @@ pub fn js_instanceof(data JsVal, ctor JsVal) bool {
     var target = ctor.ctor_proto()
     var cur = js_get_prototype_of(data)
     var guard = 0
-    while guard < 64 && cur.tag() == JS_OBJECT {
+    while guard < 64 && (cur.tag() == JS_OBJECT || cur.tag() == JS_FUNC) {
         if cur.same_ref(target) {
             return true
         }

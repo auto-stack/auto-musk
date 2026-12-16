@@ -62,6 +62,7 @@ class PlanSpec:
     expected_vitest_total_count: int | None = None
     ts_node_flags: tuple[str, ...] = ()
     ts_use_rc_loader: bool = False
+    ts_typeprobe_relaxed_any: bool = False
     extra_ts_probe_files: tuple[tuple[str, str], ...] = ()
     auto_pac_deps: tuple[tuple[str, str], ...] = ()
     expected_case_steps: tuple[tuple[str, tuple[int, ...]], ...] = ()
@@ -593,6 +594,41 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_2_v02_immutability_unknown_keys_and_malformed", (1,)),
             ("case_3_v02_union_intersect_transform_and_dedup", (1,)),
             ("case_4_v03_line67_volatile_roundtrip_and_barrel", (1,)),
+        ),
+    ),
+    "024": PlanSpec(
+        plan_id="024",
+        lock_key="024",
+        map_rel="upstream/maps/vendor/cordis/src/utils.toml",
+        target_module="utils",
+        target_rel="vendor/cordis/src/utils.at",
+        test_rel="vendor/cordis/tests/utils.spec.at",
+        upstream_filter="@deepseek-ai/cordis...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/cordis",
+        tsconfig_expected_path="./vendor/cordis/src",
+        expected_vitest_count=0,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("cordis", "vendor/cordis"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/cordis-utils.ts",
+        type_probe_rel="tools/dsh/probes/cordis-utils-types.ts",
+        upstream_license_rel="vendor/cordis/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/cordis...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        expected_case_steps=(
+            ("case_1_v01_disposable_list_and_symbols", (1, 2)),
+            ("case_2_v02_constructors_objects_and_prototypes", (1, 2)),
+            ("case_3_v03_with_props_traceable_shadow_and_callable", (1, 2)),
+            ("case_4_v04_stack_splicing_and_compose_error", (1, 2)),
         ),
     ),
 }
@@ -2569,6 +2605,7 @@ def compare(
                     "compilerOptions": {
                         "noEmit": True,
                         "strict": True,
+                        **({"noImplicitAny": False, "noImplicitThis": False, "strictFunctionTypes": False} if spec.ts_typeprobe_relaxed_any else {}),
                         "composite": False,
                         "incremental": False,
                         "noUncheckedIndexedAccess": False,

@@ -1,0 +1,589 @@
+use cosmokit.index.JsVal
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.is_nullable
+use cosmokit.index.register_getter_backing
+use cosmokit.index.register_setter_backing
+use cosmokit.index.define_accessor
+use cosmokit.index.js_get_prototype_of
+use cordis.utils.DisposableList
+use cordis.utils.Tracker
+use cordis.utils.JsCallable
+use cordis.utils.NoopCallable
+use cordis.utils.symbols
+use cordis.utils.symbols_to_js
+use cordis.utils.is_constructor
+use cordis.utils.join_prototype
+use cordis.utils.is_object
+use cordis.utils.get_property_descriptor
+use cordis.utils.get_traceable
+use cordis.utils.with_props
+use cordis.utils.create_callable
+use cordis.utils.call_callable
+use cordis.utils.compose_error_with_info
+use cordis.utils.build_outer_stack
+use cordis.utils.register_js_function
+use cordis.utils.proxy_get
+use cordis.utils.proxy_set
+use cordis.utils.proxy_apply
+use cordis.utils.OuterStackFn
+use cordis.utils.StackInfo
+use cordis.utils.JsThenable
+use cordis.utils.new_error_with_stack
+use cordis.utils.throw_js_val
+use cordis.utils.take_thrown_val
+use cordis.utils.sym_shadow
+use cordis.utils.sym_caller
+use cordis.utils.sym_tracker
+use cordis.utils.sym_invoke
+use cordis.utils.sym_original
+
+type MethodCb as JsCallable {
+    pub pad int
+
+    fn invoke(this_arg JsVal, _args List<JsVal>) JsVal {
+        var ctx_prop = proxy_get(this_arg.share(), JsKey.str("ctx"), this_arg.share())
+        var ctag = proxy_get(ctx_prop.share(), JsKey.sym(sym_shadow()), ctx_prop.share()).get_str("tag")
+        var ptag = js_get_prototype_of(ctx_prop.share()).get_str("tag")
+        var out = JsVal.of_object()
+        out.set_str("callerTag", ctag)
+        out.set_str("protoTag", ptag)
+        return out
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MethodCb { pad: .pad }
+        return c
+    }
+}
+
+type PingCb as JsCallable {
+    pub pad int
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_str("pong")
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PingCb { pad: .pad }
+        return c
+    }
+}
+
+type InvokeCb as JsCallable {
+    pub pad int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctag = proxy_get(this_arg.share(), JsKey.sym(sym_caller()), this_arg.share()).get_str("tag").as_str()
+        var utag = proxy_get(this_arg.share(), JsKey.str("ctx"), this_arg.share()).get_str("tag").as_str()
+        var x = args.get(0).as_int()
+        var oname = proxy_get(this_arg.share(), JsKey.sym(sym_original()), this_arg.share()).get_str("name").as_str()
+        return JsVal.of_str(ctag + ":" + utag + ":" + x.to(Str) + ":" + oname)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = InvokeCb { pad: .pad }
+        return c
+    }
+}
+
+fn json_escape(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "\\" {
+            out = out + "\\\\"
+        } else if ch == "\"" {
+            out = out + "\\\""
+        } else if ch == "\n" {
+            out = out + "\\n"
+        } else if ch == "\r" {
+            out = out + "\\r"
+        } else if ch == "\t" {
+            out = out + "\\t"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn json_str(s Str) Str {
+    return "\"" + json_escape(s) + "\""
+}
+
+fn json_bool(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn json_int(n int) Str {
+    return n.to(Str)
+}
+
+fn json_str_list(xs List<Str>) Str {
+    var out = "["
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        if i > 0 { out = out + "," }
+        out = out + json_str(xs.get(i).clone())
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn json_bool_list(xs List<bool>) Str {
+    var out = "["
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        if i > 0 { out = out + "," }
+        out = out + json_bool(xs.get(i))
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn tags_of(xs List<JsVal>) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        var v = JsVal { raw: xs.get(i).raw }
+        out.push(v.get_str("tag").as_str())
+        i = i + 1
+    }
+    return out
+}
+
+fn clone_strs(src List<Str>) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    var n = src.len()
+    while i < n {
+        out.push(src.get(i).clone())
+        i = i + 1
+    }
+    return out
+}
+
+fn emit_trace(s Str) void {
+    print("TRACE|" + s)
+}
+
+fn case_pass(c Str) void {
+    print("CASE_PASS|" + c)
+}
+
+fn case_1_v01_disposable_list_and_symbols() void {
+    var c = "case_1_v01_disposable_list_and_symbols"
+    var dl = DisposableList.new()
+    var o1 = JsVal.of_object()
+    o1.set_str("tag", JsVal.of_str("o1"))
+    var o2 = JsVal.of_object()
+    o2.set_str("tag", JsVal.of_str("o2"))
+    var o3 = JsVal.of_object()
+    o3.set_str("tag", JsVal.of_str("o3"))
+
+    var sn1 = dl.push_raw(o1.share())
+    var sn2 = dl.push_raw(o2.share())
+    var _sn3 = dl.push_raw(o1.share())
+    var len_after_push = dl.length()
+
+    var del_first = dl.delete(o1.share())
+    var del_second = dl.delete(o1.share())
+    var len_after_delete = dl.length()
+
+    var disp_a = dl.delete_sn(sn2)
+    var disp_b = dl.delete_sn(sn2)
+    var len_after_d2 = dl.length()
+
+    var _sn4 = dl.push_raw(o3.share())
+    var iter_tags = tags_of(dl.values())
+    var inspect_tags = tags_of(dl.values())
+    var cleared_tags = tags_of(dl.clear())
+    var len_after_clear = dl.length()
+
+    var non_weak_threw = false
+    try {
+        var _bad = dl.push_raw(JsVal.of_int(123))
+    } catch m {
+        var err = take_thrown_val(m)
+        if err.get_str("name").as_str() == "TypeError" {
+            non_weak_threw = true
+        }
+    }
+    var _keep_sn1 = sn1
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"disposable_list\"" +
+        ",\"len_after_push\":" + json_int(len_after_push) +
+        ",\"del_first\":" + json_bool(del_first) +
+        ",\"del_second\":" + json_bool(del_second) +
+        ",\"len_after_delete\":" + json_int(len_after_delete) +
+        ",\"disp_a\":" + json_bool(disp_a) +
+        ",\"disp_b\":" + json_bool(disp_b) +
+        ",\"len_after_d2\":" + json_int(len_after_d2) +
+        ",\"iter_tags\":" + json_str_list(iter_tags) +
+        ",\"inspect_tags\":" + json_str_list(inspect_tags) +
+        ",\"cleared_tags\":" + json_str_list(cleared_tags) +
+        ",\"len_after_clear\":" + json_int(len_after_clear) +
+        ",\"non_weak_threw\":" + json_bool(non_weak_threw) + "}")
+
+    var syms_js = symbols_to_js()
+    var keys = List<Str>.new()
+    keys.push("shadow")
+    keys.push("caller")
+    keys.push("receiver")
+    keys.push("original")
+    keys.push("metadata")
+    keys.push("initHooks")
+    keys.push("checkProto")
+    keys.push("effect")
+    keys.push("filter")
+    keys.push("isolate")
+    keys.push("intercept")
+    keys.push("init")
+    keys.push("check")
+    keys.push("config")
+    keys.push("invoke")
+    keys.push("extend")
+    keys.push("tracker")
+    keys.push("resolveConfig")
+    var sym_match = true
+    var ki = 0
+    while ki < keys.len() {
+        var kn = keys.get(ki).clone()
+        var sv = syms_js.get_str(kn)
+        var exp_sym = JsSymbol.for_key("cordis." + kn)
+        var got_sym = sv.as_sym()
+        if !got_sym.equals(exp_sym) {
+            sym_match = false
+        }
+        ki = ki + 1
+    }
+    var syms = symbols()
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"symbols\"" +
+        ",\"count\":" + json_int(syms_js.own_keys().len()) +
+        ",\"sym_match\":" + json_bool(sym_match) +
+        ",\"shadow_desc\":" + json_str(syms.shadow.desc.clone()) +
+        ",\"resolve_desc\":" + json_str(syms.resolveConfig.desc.clone()) + "}")
+
+    case_pass(c)
+}
+
+fn make_noop() JsCallable {
+    var c JsCallable = NoopCallable { pad: 0 }
+    return c
+}
+
+fn case_2_v02_constructors_objects_and_prototypes() void {
+    var c = "case_2_v02_constructors_objects_and_prototypes"
+    var regular_fn = register_js_function("regularFn", 0, true, JsVal.of_object(), make_noop())
+    var sample_cls = register_js_function("SampleClass", 5, true, JsVal.of_object(), make_noop())
+    var arrow_fn = register_js_function("arrowFn", 1, false, JsVal.of_undefined(), make_noop())
+    var async_fn = register_js_function("asyncFn", 2, false, JsVal.of_undefined(), make_noop())
+    var gen_fn = register_js_function("genFn", 3, true, JsVal.of_object(), make_noop())
+    var async_gen_fn = register_js_function("asyncGenFn", 4, true, JsVal.of_object(), make_noop())
+    var no_proto_fn = JsVal.of_func_kind(0, "noProtoFn", 0, false, JsVal.of_undefined())
+    no_proto_fn.set_prop_desc(JsKey.str("prototype"), JsVal.of_undefined(), true, false, true)
+    var proxied_reg = with_props(regular_fn.share(), JsVal.of_object())
+    var proxied_gen = with_props(gen_fn.share(), JsVal.of_object())
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"is_object_and_is_constructor\"" +
+        ",\"obj_undef\":" + json_bool(is_object(JsVal.of_undefined())) +
+        ",\"obj_null\":" + json_bool(is_object(JsVal.of_null())) +
+        ",\"obj_bool\":" + json_bool(is_object(JsVal.of_bool(false))) +
+        ",\"obj_num\":" + json_bool(is_object(JsVal.of_int(0))) +
+        ",\"obj_str\":" + json_bool(is_object(JsVal.of_str(""))) +
+        ",\"obj_sym\":" + json_bool(is_object(JsVal.of_symbol(JsSymbol.unique("s")))) +
+        ",\"obj_plain\":" + json_bool(is_object(JsVal.of_object())) +
+        ",\"obj_arr\":" + json_bool(is_object(JsVal.of_array())) +
+        ",\"obj_fn\":" + json_bool(is_object(regular_fn.share())) +
+        ",\"ctor_regular\":" + json_bool(is_constructor(regular_fn.share())) +
+        ",\"ctor_class\":" + json_bool(is_constructor(sample_cls.share())) +
+        ",\"ctor_arrow\":" + json_bool(is_constructor(arrow_fn.share())) +
+        ",\"ctor_async\":" + json_bool(is_constructor(async_fn.share())) +
+        ",\"ctor_gen\":" + json_bool(is_constructor(gen_fn.share())) +
+        ",\"ctor_async_gen\":" + json_bool(is_constructor(async_gen_fn.share())) +
+        ",\"ctor_no_proto\":" + json_bool(is_constructor(no_proto_fn.share())) +
+        ",\"ctor_proxy_reg\":" + json_bool(is_constructor(proxied_reg)) +
+        ",\"ctor_proxy_gen\":" + json_bool(is_constructor(proxied_gen)) + "}")
+
+    var s1 = JsSymbol.unique("s1")
+    var base_proto = JsVal.of_object_with_proto(JsVal.object_proto())
+    base_proto.set_prop_desc(JsKey.str("hidden"), JsVal.of_str("secret"), true, false, true)
+    base_proto.set_prop_desc(JsKey.str("_backing"), JsVal.of_int(10), true, false, true)
+    var gid = register_getter_backing(JsKey.str("_backing"), 5)
+    var sid = register_setter_backing(JsKey.str("_backing"))
+    define_accessor(base_proto.share(), JsKey.str("computed"), gid, sid, true, true)
+    base_proto.set_prop_desc(JsKey.sym(s1), JsVal.of_str("sym-val"), false, false, true)
+
+    var child_proto = JsVal.of_object_with_proto(base_proto.share())
+    child_proto.set_prop_desc(JsKey.str("ro"), JsVal.of_int(42), false, true, true)
+
+    var proto2 = JsVal.of_object_null_proto()
+    proto2.set_str("fromProto2", JsVal.of_str("p2"))
+
+    var joined = join_prototype(child_proto, proto2)
+    var d_ro = get_property_descriptor(joined.share(), JsKey.str("ro"))
+    var d_hidden = get_property_descriptor(joined.share(), JsKey.str("hidden"))
+    var d_acc = get_property_descriptor(joined.share(), JsKey.str("computed"))
+    var d_sym = get_property_descriptor(joined.share(), JsKey.sym(s1))
+    var d_p2 = get_property_descriptor(joined.share(), JsKey.str("fromProto2"))
+    var d_miss = get_property_descriptor(joined.share(), JsKey.str("missing"))
+    joined.set_prop(JsKey.str("computed"), JsVal.of_int(99))
+    var acc_after_set = joined.get_str("computed").as_int()
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"join_prototype_and_descriptor\"" +
+        ",\"ro_val\":" + json_int(d_ro.value.as_int()) +
+        ",\"ro_writable\":" + json_bool(d_ro.writable) +
+        ",\"ro_enum\":" + json_bool(d_ro.enumerable) +
+        ",\"hidden_val\":" + json_str(d_hidden.value.as_str()) +
+        ",\"hidden_enum\":" + json_bool(d_hidden.enumerable) +
+        ",\"acc_has_get\":" + json_bool(d_acc.is_accessor && d_acc.getter_id >= 0) +
+        ",\"acc_has_set\":" + json_bool(d_acc.is_accessor && d_acc.setter_id >= 0) +
+        ",\"acc_enum\":" + json_bool(d_acc.enumerable) +
+        ",\"acc_after_set\":" + json_int(acc_after_set) +
+        ",\"sym_val\":" + json_str(d_sym.value.as_str()) +
+        ",\"p2_val\":" + json_str(d_p2.value.as_str()) +
+        ",\"miss_is_undef\":" + json_bool(!d_miss.found) + "}")
+
+    case_pass(c)
+}
+
+fn case_3_v03_with_props_traceable_shadow_and_callable() void {
+    var c = "case_3_v03_with_props_traceable_shadow_and_callable"
+
+    var target_proto = JsVal.of_object_with_proto(JsVal.object_proto())
+    var target_ctor = JsVal.of_ctor(0, "TargetWithCtor", target_proto.share())
+    var orig_target = JsVal.of_object_with_proto(target_proto.share())
+    orig_target.set_str("a", JsVal.of_int(1))
+    orig_target.set_str("b", JsVal.of_int(2))
+
+    var props_overlay = JsVal.of_object()
+    props_overlay.set_str("a", JsVal.of_int(100))
+    props_overlay.set_str("extra", JsVal.of_int(7))
+    var fake_ctor = JsVal.of_func(0, "FakeCtor")
+    props_overlay.set_str("constructor", fake_ctor)
+
+    var wrapped_same = with_props(orig_target.share(), JsVal.of_undefined())
+    var wp = with_props(orig_target.share(), props_overlay.share())
+    var read_a = proxy_get(wp.share(), JsKey.str("a"), wp.share()).as_int()
+    var read_b = proxy_get(wp.share(), JsKey.str("b"), wp.share()).as_int()
+    var read_extra = proxy_get(wp.share(), JsKey.str("extra"), wp.share()).as_int()
+    var ctor_same_target = proxy_get(wp.share(), JsKey.str("constructor"), wp.share()).same_ref(target_ctor)
+    var _s1 = proxy_set(wp.share(), JsKey.str("a"), JsVal.of_int(200), wp.share())
+    var _s2 = proxy_set(wp.share(), JsKey.str("b"), JsVal.of_int(300), wp.share())
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"with_props\"" +
+        ",\"falsy_identity\":" + json_bool(wrapped_same.same_ref(orig_target)) +
+        ",\"read_a\":" + json_int(read_a) +
+        ",\"read_b\":" + json_int(read_b) +
+        ",\"read_extra\":" + json_int(read_extra) +
+        ",\"ctor_passthrough\":" + json_bool(ctor_same_target) +
+        ",\"overlay_a_after\":" + json_int(props_overlay.get_str("a").as_int()) +
+        ",\"target_a_unchanged\":" + json_int(orig_target.get_str("a").as_int()) +
+        ",\"target_b_after\":" + json_int(orig_target.get_str("b").as_int()) + "}")
+
+    var use_ctx = JsVal.of_object()
+    use_ctx.set_str("tag", JsVal.of_str("use"))
+    var r_props = JsVal.of_object()
+    r_props.set_str("svc.assocProp", JsVal.of_bool(true))
+    var reflect_obj = JsVal.of_object()
+    reflect_obj.set_str("props", r_props)
+    use_ctx.set_str("reflect", reflect_obj)
+    use_ctx.set_str("svc.assocProp", JsVal.of_str("via-assoc"))
+
+    var def_ctx = JsVal.of_object()
+    def_ctx.set_str("tag", JsVal.of_str("def"))
+
+    var shadow_carrier = JsVal.of_object_with_proto(use_ctx.share())
+    shadow_carrier.set_prop(JsKey.sym(sym_shadow()), def_ctx.share())
+
+    var shadowed_value = JsVal.of_object_with_proto(def_ctx.share())
+    shadowed_value.set_prop(JsKey.sym(sym_shadow()), def_ctx.share())
+    var unwrapped_shadow = get_traceable(use_ctx.share(), shadowed_value.share())
+
+    var sub_tr = Tracker.make(false, "", true, "ctx", false).to_js()
+    var sub_target = JsVal.of_object()
+    sub_target.set_str("ctx", def_ctx.share())
+    sub_target.set_prop(JsKey.sym(sym_tracker()), sub_tr)
+    sub_target.set_str("val", JsVal.of_int(55))
+
+    var svc_tr = Tracker.make(true, "svc", true, "ctx", false).to_js()
+    var svc_target = JsVal.of_object()
+    svc_target.set_str("ctx", def_ctx.share())
+    svc_target.set_prop(JsKey.sym(sym_tracker()), svc_tr)
+    svc_target.set_str("num", JsVal.of_int(12))
+    svc_target.set_str("sub", sub_target)
+    var method_cb JsCallable = MethodCb { pad: 0 }
+    var method_fn = register_js_function("method", 0, true, JsVal.of_object(), method_cb.move)
+    svc_target.set_str("method", method_fn)
+
+    var traced = get_traceable(shadow_carrier.share(), svc_target.share())
+    var orig_match = proxy_get(traced.share(), JsKey.sym(sym_original()), traced.share()).same_ref(svc_target)
+    var caller_match = proxy_get(traced.share(), JsKey.sym(sym_caller()), traced.share()).same_ref(def_ctx)
+    var prop_match = proxy_get(traced.share(), JsKey.str("ctx"), traced.share()).same_ref(use_ctx)
+
+    var set_guards = List<bool>.new()
+    set_guards.push(proxy_set(traced.share(), JsKey.sym(sym_original()), JsVal.of_object(), traced.share()))
+    set_guards.push(proxy_set(traced.share(), JsKey.sym(sym_caller()), JsVal.of_object(), traced.share()))
+    set_guards.push(proxy_set(traced.share(), JsKey.str("ctx"), JsVal.of_object(), traced.share()))
+
+    var sub_traced = proxy_get(traced.share(), JsKey.str("sub"), traced.share())
+    var sub_ctx_match = proxy_get(sub_traced.share(), JsKey.str("ctx"), sub_traced.share()).same_ref(use_ctx)
+    var assoc_read = proxy_get(traced.share(), JsKey.str("assocProp"), traced.share()).as_str()
+    var meth = proxy_get(traced.share(), JsKey.str("method"), traced.share())
+    var meth_res = proxy_apply(meth, traced.share(), List<JsVal>.new())
+
+    var c_proto = JsVal.of_object_with_proto(JsVal.object_proto())
+    var ping_cb JsCallable = PingCb { pad: 0 }
+    c_proto.set_str("ping", register_js_function("ping", 0, true, JsVal.of_object(), ping_cb.move))
+    var callable = create_callable("myCallable", c_proto, Tracker.make(false, "", true, "ctx", true))
+    callable.set_str("ctx", use_ctx.share())
+    var inv_cb JsCallable = InvokeCb { pad: 0 }
+    var inv_fn = register_js_function("invoke", 0, true, JsVal.of_object(), inv_cb.move)
+    callable.set_prop(JsKey.sym(sym_invoke()), inv_fn)
+    var call_args = List<JsVal>.new()
+    call_args.push(JsVal.of_int(9))
+    var call_out = call_callable(callable.share(), JsVal.of_undefined(), call_args).as_str()
+    var ping_fn = proxy_get(callable.share(), JsKey.str("ping"), callable.share())
+    var ping_res = proxy_apply(ping_fn, callable.share(), List<JsVal>.new()).as_str()
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"traceable_shadow_and_callable\"" +
+        ",\"non_obj_ret\":" + json_int(get_traceable(use_ctx.share(), JsVal.of_int(42)).as_int()) +
+        ",\"unwrapped_is_def\":" + json_bool(unwrapped_shadow.same_ref(def_ctx)) +
+        ",\"orig_match\":" + json_bool(orig_match) +
+        ",\"caller_match\":" + json_bool(caller_match) +
+        ",\"prop_match\":" + json_bool(prop_match) +
+        ",\"set_guards\":" + json_bool_list(set_guards) +
+        ",\"sub_ctx_match\":" + json_bool(sub_ctx_match) +
+        ",\"assoc_read\":" + json_str(assoc_read) +
+        ",\"method_caller_tag\":" + json_str(meth_res.get_str("callerTag").as_str()) +
+        ",\"method_proto_tag\":" + json_str(meth_res.get_str("protoTag").as_str()) +
+        ",\"callable_name\":" + json_str(callable.get_str("name").as_str()) +
+        ",\"callable_ping\":" + json_str(ping_res) +
+        ",\"call_out\":" + json_str(call_out) + "}")
+
+    case_pass(c)
+}
+
+fn case_4_v04_stack_splicing_and_compose_error() void {
+    var c = "case_4_v04_stack_splicing_and_compose_error"
+
+    var malformed_str = ""
+    try {
+        var o1 = List<Str>.new()
+        o1.push("    at outer1 (app:1:1)")
+        o1.push("    at outer2 (app:2:2)")
+        var i1 = List<Str>.new()
+        i1.push("Error")
+        i1.push("    at f0")
+        i1.push("    at f1")
+        var _r = compose_error_with_info(i1, 1, (_info StackInfo) => {
+            throw_js_val(JsVal.of_str("boom-str"))
+            return JsVal.of_undefined()
+        }, OuterStackFn { frames: o1 })
+    } catch m {
+        malformed_str = take_thrown_val(m).get_str("stack").as_str()
+    }
+
+    var malformed_num = ""
+    try {
+        var o2 = List<Str>.new()
+        o2.push("    at outer1 (app:1:1)")
+        var i2 = List<Str>.new()
+        i2.push("Error")
+        i2.push("    at f0")
+        i2.push("    at f1")
+        var _r2 = compose_error_with_info(i2, 1, (_info StackInfo) => {
+            throw_js_val(JsVal.of_int(42))
+            return JsVal.of_undefined()
+        }, OuterStackFn { frames: o2 })
+    } catch m {
+        malformed_num = take_thrown_val(m).get_str("stack").as_str()
+    }
+
+    var anon_spliced = ""
+    try {
+        var o3 = List<Str>.new()
+        o3.push("    at outerA (o:1:1)")
+        o3.push("    at outerB (o:2:2)")
+        var i3 = List<Str>.new()
+        i3.push("Error")
+        i3.push("    at frame0 (x:1:1)")
+        i3.push("    at marker (x:2:2)")
+        var _r3 = compose_error_with_info(i3, 1, (_info StackInfo) => {
+            var estk = "Error: inner-fail\n    at deep (a:1:1)\n    at pre1 (<anonymous>)\n    at pre2 (<anonymous>)\n    at pre3 (<anonymous>)\n    at marker (x:2:2)\n    at oldTail (x:9:9)"
+            throw_js_val(new_error_with_stack("inner-fail", estk))
+            return JsVal.of_undefined()
+        }, OuterStackFn { frames: o3 })
+    } catch m {
+        anon_spliced = take_thrown_val(m).get_str("stack").as_str()
+    }
+
+    var unmatched_stack = ""
+    try {
+        var o4 = List<Str>.new()
+        o4.push("    at outerA (o:1:1)")
+        var i4 = List<Str>.new()
+        i4.push("Error")
+        i4.push("    at frame0 (x:1:1)")
+        i4.push("    at notFound (x:2:2)")
+        var _r4 = compose_error_with_info(i4, 1, (_info StackInfo) => {
+            throw_js_val(new_error_with_stack("untouched", "Error: untouched\n    at keepMe (k:1:1)"))
+            return JsVal.of_undefined()
+        }, OuterStackFn { frames: o4 })
+    } catch m {
+        unmatched_stack = take_thrown_val(m).get_str("stack").as_str()
+    }
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"sync_handle_error_splicing\"" +
+        ",\"malformed_str\":" + json_str(malformed_str) +
+        ",\"malformed_num\":" + json_str(malformed_num) +
+        ",\"anon_spliced\":" + json_str(anon_spliced) +
+        ",\"unmatched_stack\":" + json_str(unmatched_stack) + "}")
+
+    var oa = List<Str>.new()
+    oa.push("    at outerAsync (oa:1:1)")
+    var ia = List<Str>.new()
+    ia.push("Error")
+    ia.push("    at f0 (m:1:1)")
+    ia.push("    at asyncMarker (m:2:2)")
+    var async_res = compose_error_with_info(ia, 1, (_info StackInfo) => {
+        var astk = "Error: async-boom\n    at work (w:1:1)\n    at a (<anonymous>)\n    at asyncMarker (m:2:2)\n    at old (m:9:9)"
+        return JsThenable.reject_with(new_error_with_stack("async-boom", astk)).to_js()
+    }, OuterStackFn { frames: oa })
+    var async_err_stack = async_res.get_str("error").get_str("stack").as_str()
+
+    var s0 = build_outer_stack(0).call()
+    var s1 = build_outer_stack(1).call()
+    var diff_ok = s0.len() >= 1 && (s0.len() - s1.len()) == 1
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"async_splice_and_build_outer_stack\"" +
+        ",\"async_err_stack\":" + json_str(async_err_stack) +
+        ",\"outer_diff_is_one\":" + json_bool(diff_ok) + "}")
+
+    case_pass(c)
+}
+
+fn main() int {
+    case_1_v01_disposable_list_and_symbols()
+    case_2_v02_constructors_objects_and_prototypes()
+    case_3_v03_with_props_traceable_shadow_and_callable()
+    case_4_v04_stack_splicing_and_compose_error()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}
