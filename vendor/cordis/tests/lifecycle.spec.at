@@ -1,0 +1,1161 @@
+use cosmokit.index.JsVal
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.is_nullable
+use cosmokit.index.define_property
+
+use cordis.utils.JsCallable
+use cordis.utils.register_js_function
+use cordis.utils.proxy_has
+use cordis.utils.proxy_get
+use cordis.utils.proxy_set
+use cordis.utils.proxy_apply
+use cordis.utils.throw_js_val
+use cordis.utils.throw_plain_error
+use cordis.utils.take_thrown_val
+use cordis.utils.new_error_with_stack
+use cordis.utils.sym_check_proto
+use cordis.utils.sym_isolate
+
+use cordis.context.Context
+use cordis.reflect.ReflectService
+use cordis.events.EventsService
+use cordis.fiber.FiberState
+use cordis.fiber.CordisError
+use cordis.fiber.ValidationError
+use cordis.fiber.resolve_config
+use cordis.fiber.Fiber
+use cordis.fiber.promise_with_resolvers
+use cordis.fiber.promise_resolve
+use cordis.fiber.promise_then
+use cordis.fiber.promise_all
+use cordis.fiber.drain_microtasks
+use cordis.registry.Inject
+use cordis.registry.inject_resolve
+use cordis.registry.inject_decorator
+use cordis.registry.RegistryService
+
+fn tag_undef() int { return JsVal.of_undefined().tag() }
+fn tag_int() int { return JsVal.of_int(0).tag() }
+fn tag_str() int { return JsVal.of_str("").tag() }
+fn tag_bool() int { return JsVal.of_bool(false).tag() }
+
+fn json_str(s Str) Str {
+    var out = "\""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "\"" { out = out + "\\\"" }
+        else if ch == "\\" { out = out + "\\\\" }
+        else if ch == "\n" { out = out + "\\n" }
+        else if ch == "\r" { out = out + "\\r" }
+        else if ch == "\t" { out = out + "\\t" }
+        else { out = out + ch }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn json_bool(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn json_bool_arr(xs List<bool>) Str {
+    var out = "["
+    var i = 0
+    while i < xs.len() {
+        if i > 0 { out = out + "," }
+        out = out + json_bool(xs.get(i))
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn json_int_arr(xs List<int>) Str {
+    var out = "["
+    var i = 0
+    while i < xs.len() {
+        if i > 0 { out = out + "," }
+        out = out + xs.get(i).to(Str)
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn json_str_arr(xs List<Str>) Str {
+    var out = "["
+    var i = 0
+    while i < xs.len() {
+        if i > 0 { out = out + "," }
+        out = out + json_str(xs.get(i).clone())
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn read_str_arr(arr JsVal) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    while i < arr.arr_len() {
+        out.push(arr.arr_get(i).as_str())
+        i = i + 1
+    }
+    return out
+}
+
+fn read_int_arr(arr JsVal) List<int> {
+    var out = List<int>.new()
+    var i = 0
+    while i < arr.arr_len() {
+        out.push(arr.arr_get(i).as_int())
+        i = i + 1
+    }
+    return out
+}
+
+fn emit_trace(json_body Str) void {
+    print("TRACE|" + json_body)
+}
+
+fn case_pass(name Str) void {
+    print("CASE_PASS|" + name)
+}
+
+// ============================================================================
+// Callbacks & helpers for lifecycle spec cases
+// ============================================================================
+
+var _spec_data List<dynamic> = List<dynamic>.new()
+
+type SpecCallable as JsCallable {
+    op Str
+    did int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch_spec_cb(.op.clone(), .did, this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCallable { op: .op.clone(), did: .did }
+        return c
+    }
+}
+
+fn spec_fn(name Str, kind int, op Str, d dynamic) JsVal {
+    var did = _spec_data.len()
+    _spec_data.push(d)
+    var cb JsCallable = SpecCallable { op: op, did: did }
+    return register_js_function(name, kind, false, JsVal.of_undefined(), cb)
+}
+
+fn spec_fn0(name Str, kind int, op Str) JsVal {
+    var cb JsCallable = SpecCallable { op: op, did: -1 }
+    return register_js_function(name, kind, false, JsVal.of_undefined(), cb)
+}
+
+fn spec_schema_ok(args List<JsVal>) JsVal {
+    var inp = args.get(0).share()
+    var val = JsVal.of_object()
+    val.set_str("n", inp.get_str("n"))
+    var out = JsVal.of_object()
+    out.set_str("value", val)
+    return out
+}
+
+fn spec_schema_bad() JsVal {
+    var issue = JsVal.of_object()
+    issue.set_str("message", JsVal.of_str("bad"))
+    var path = JsVal.of_array()
+    path.arr_push(JsVal.of_str("sub"))
+    path.arr_push(JsVal.of_str("k"))
+    issue.set_str("path", path)
+    var issues = JsVal.of_array()
+    issues.arr_push(issue)
+    var out = JsVal.of_object()
+    out.set_str("issues", issues)
+    return out
+}
+
+fn spec_nested_outer(owner JsVal) JsVal {
+    var eff_fn = proxy_get(owner.share(), JsKey.str("effect"), owner.share())
+    var eargs = List<JsVal>.new()
+    eargs.push(spec_fn0("inner", 0, "noop"))
+    eargs.push(JsVal.of_str("innerEff"))
+    var _d = proxy_apply(eff_fn, owner, eargs)
+    return JsVal.of_undefined()
+}
+
+fn spec_array_effect(arr_raw dynamic) JsVal {
+    var out = JsVal.of_array()
+    var d1 dynamic = { "arr_raw": arr_raw, "msg": "a" }
+    var d2 dynamic = { "arr_raw": arr_raw, "msg": "b" }
+    out.arr_push(spec_fn("pa", 0, "push_str", d1))
+    out.arr_push(spec_fn("pb", 0, "push_str", d2))
+    return out
+}
+
+fn make_array_iterable(arr_raw dynamic) JsVal {
+    var items = spec_array_effect(arr_raw)
+    var obj = JsVal.of_object()
+    var d dynamic = { "items_raw": items.raw }
+    obj.set_prop(JsKey.sym(cordis.fiber.sym_iterator()), spec_fn("iter", 0, "slice_iter_make", d))
+    return obj
+}
+
+fn spec_slice_iter_make(d dynamic) JsVal {
+    var items_raw dynamic = d.items_raw
+    var idx_box = JsVal.of_array()
+    idx_box.arr_push(JsVal.of_int(0))
+    var it = JsVal.of_object()
+    var nd dynamic = { "items_raw": items_raw, "idx_raw": idx_box.raw }
+    it.set_str("next", spec_fn("next", 0, "slice_iter_next", nd))
+    return it
+}
+
+fn spec_slice_iter_next(d dynamic) JsVal {
+    var items_raw dynamic = d.items_raw
+    var idx_raw dynamic = d.idx_raw
+    var items = JsVal { raw: items_raw }
+    var idx_box = JsVal { raw: idx_raw }
+    var i = idx_box.arr_get(0).as_int()
+    var res = JsVal.of_object()
+    if i >= items.arr_len() {
+        res.set_str("done", JsVal.of_bool(true))
+        res.set_str("value", JsVal.of_undefined())
+    } else {
+        idx_box.arr_set(0, JsVal.of_int(i + 1))
+        res.set_str("done", JsVal.of_bool(false))
+        res.set_str("value", items.arr_get(i))
+    }
+    return res
+}
+
+fn spec_coalesce_plg(d dynamic, args List<JsVal>) JsVal {
+    var owner = args.get(0).share()
+    var cfg = args.get(1).share()
+    var v = proxy_get(cfg.share(), JsKey.str("value"), cfg.share()).as_int()
+    var applied_raw dynamic = d.applied_raw
+    var disposed_raw dynamic = d.disposed_raw
+    var started_res_raw dynamic = d.started_res_raw
+    var rel_prom_raw dynamic = d.rel_prom_raw
+    JsVal { raw: applied_raw }.arr_push(JsVal.of_int(v))
+    if v == 1 {
+        var _u = proxy_apply(JsVal { raw: started_res_raw }, JsVal.of_undefined(), List<JsVal>.new())
+        var ad dynamic = { "owner_raw": owner.raw, "disposed_raw": disposed_raw, "v": v }
+        return promise_then(JsVal { raw: rel_prom_raw }, spec_fn("afterRel", 0, "coalesce_after_rel", ad), JsVal.of_undefined())
+    }
+    var eff_fn = proxy_get(owner.share(), JsKey.str("effect"), owner.share())
+    var rd dynamic = { "disposed_raw": disposed_raw, "v": v }
+    var eargs = List<JsVal>.new()
+    eargs.push(spec_fn("regD", 0, "coalesce_reg_disp", rd))
+    var _d = proxy_apply(eff_fn, owner, eargs)
+    return JsVal.of_undefined()
+}
+
+fn spec_superseded_plg(d dynamic, args List<JsVal>) JsVal {
+    var owner = args.get(0).share()
+    var cfg = args.get(1).as_int()
+    var clean_box_raw dynamic = d.clean_box_raw
+    var started_res_raw dynamic = d.started_res_raw
+    var rel_prom_raw dynamic = d.rel_prom_raw
+    var eff_fn = proxy_get(owner.share(), JsKey.str("effect"), owner.share())
+    var eargs = List<JsVal>.new()
+    var idd dynamic = { "box_raw": clean_box_raw }
+    eargs.push(spec_fn("regClean", 0, "inc_cleanup_reg", idd))
+    var _d = proxy_apply(eff_fn, owner, eargs)
+    if cfg != 1 {
+        return JsVal.of_undefined()
+    }
+    var _u = proxy_apply(JsVal { raw: started_res_raw }, JsVal.of_undefined(), List<JsVal>.new())
+    return promise_then(JsVal { raw: rel_prom_raw }, spec_fn0("throwSup", 0, "superseded_throw"), JsVal.of_undefined())
+}
+
+fn spec_teardown_provider(d dynamic, args List<JsVal>) JsVal {
+    var owner = args.get(0).share()
+    var iso_sym_raw dynamic = d.iso_sym_raw
+    var events_raw dynamic = d.events_raw
+    var svc = JsVal.of_object()
+    svc.set_str("alive", JsVal.of_bool(true))
+    var iso_fn = proxy_get(owner.share(), JsKey.str("isolate"), owner.share())
+    var iargs = List<JsVal>.new()
+    iargs.push(JsVal.of_str("rc11Service"))
+    iargs.push(JsVal { raw: iso_sym_raw })
+    var isolated_ctx = proxy_apply(iso_fn, owner.share(), iargs)
+    var prov_fn = proxy_get(isolated_ctx.share(), JsKey.str("provide"), isolated_ctx.share())
+    var pargs = List<JsVal>.new()
+    pargs.push(JsVal.of_str("rc11Service"))
+    pargs.push(svc.share())
+    var _pd = proxy_apply(prov_fn, isolated_ctx, pargs)
+
+    var eff_fn = proxy_get(owner.share(), JsKey.str("effect"), owner.share())
+    var eargs = List<JsVal>.new()
+    var kd dynamic = { "events_raw": events_raw, "service_raw": svc.raw }
+    eargs.push(spec_fn("regProvKill", 0, "provider_reg_kill", kd))
+    var _ed = proxy_apply(eff_fn, owner, eargs)
+    return JsVal.of_undefined()
+}
+
+fn spec_consumer_disposer(d dynamic) JsVal {
+    var owner_raw dynamic = d.owner_raw
+    var disposing_res_raw dynamic = d.disposing_res_raw
+    var rel_prom_raw dynamic = d.rel_prom_raw
+    var events_raw dynamic = d.events_raw
+    var alive_box_raw dynamic = d.alive_box_raw
+    var _u = proxy_apply(JsVal { raw: disposing_res_raw }, JsVal.of_undefined(), List<JsVal>.new())
+    var cd dynamic = { "owner_raw": owner_raw, "events_raw": events_raw, "alive_box_raw": alive_box_raw }
+    return promise_then(JsVal { raw: rel_prom_raw }, spec_fn("consCheck", 0, "consumer_check_after_rel", cd), JsVal.of_undefined())
+}
+
+fn spec_consumer_check_after_rel(d dynamic) JsVal {
+    var owner_raw dynamic = d.owner_raw
+    var events_raw dynamic = d.events_raw
+    var alive_box_raw dynamic = d.alive_box_raw
+    var owner = JsVal { raw: owner_raw }
+    var svc = proxy_get(owner.share(), JsKey.str("rc11Service"), owner.share())
+    var alive_v = proxy_get(svc.share(), JsKey.str("alive"), svc.share())
+    var is_ok = alive_v.tag() == tag_bool() && alive_v.as_bool()
+    JsVal { raw: alive_box_raw }.arr_set(0, JsVal.of_bool(is_ok))
+    JsVal { raw: events_raw }.arr_push(JsVal.of_str("consumer"))
+    return JsVal.of_undefined()
+}
+
+fn spec_own_view_outer(d dynamic, args List<JsVal>) JsVal {
+    var out_arr_raw dynamic = d.out_arr_raw
+    var owner = args.get(0).share()
+    var iso_fn = proxy_get(owner.share(), JsKey.str("isolate"), owner.share())
+    var iargs = List<JsVal>.new()
+    iargs.push(JsVal.of_str("rc11View"))
+    var isolated = proxy_apply(iso_fn, owner.share(), iargs)
+
+    var refl = proxy_get(isolated.share(), JsKey.str("reflect"), isolated.share())
+    var prov_fn = proxy_get(refl.share(), JsKey.str("provide"), refl.share())
+    var pargs = List<JsVal>.new()
+    pargs.push(JsVal.of_str("rc11View"))
+    pargs.push(JsVal.of_str("inner"))
+    var withdraw = proxy_apply(prov_fn, refl, pargs)
+
+    var out = JsVal { raw: out_arr_raw }
+    out.arr_set(0, proxy_get(owner.share(), JsKey.str("rc11View"), owner.share()))
+    out.arr_set(1, proxy_get(isolated.share(), JsKey.str("rc11View"), isolated.share()))
+
+    var rd dynamic = { "out_arr_raw": out_arr_raw, "idx": 2 }
+    var ip_fn = proxy_get(isolated.share(), JsKey.str("plugin"), isolated.share())
+    var cargs = List<JsVal>.new()
+    cargs.push(spec_fn("childRead", 1, "read_child_view", rd))
+    var child_f = proxy_apply(ip_fn, isolated.share(), cargs)
+
+    var wd dynamic = {
+        "withdraw_raw": withdraw.raw,
+        "owner_raw": owner.raw,
+        "isolated_raw": isolated.raw,
+        "out_arr_raw": out_arr_raw
+    }
+    return promise_then(child_f, spec_fn("afterChild", 0, "own_view_withdraw", wd), JsVal.of_undefined())
+}
+
+fn spec_own_view_withdraw(d dynamic) JsVal {
+    var withdraw_raw dynamic = d.withdraw_raw
+    var owner_raw dynamic = d.owner_raw
+    var isolated_raw dynamic = d.isolated_raw
+    var out_arr_raw dynamic = d.out_arr_raw
+    var wp = proxy_apply(JsVal { raw: withdraw_raw }, JsVal.of_undefined(), List<JsVal>.new())
+    var ad dynamic = { "owner_raw": owner_raw, "isolated_raw": isolated_raw, "out_arr_raw": out_arr_raw }
+    return promise_then(promise_resolve(wp), spec_fn("afterWithdraw", 0, "own_view_after_withdraw", ad), JsVal.of_undefined())
+}
+
+fn spec_uninjected_isolated(d dynamic, args List<JsVal>) JsVal {
+    var err_arr_raw dynamic = d.err_arr_raw
+    var owner = args.get(0).share()
+    var iso_fn = proxy_get(owner.share(), JsKey.str("isolate"), owner.share())
+    var iargs = List<JsVal>.new()
+    iargs.push(JsVal.of_str("rc11Private"))
+    var isolated = proxy_apply(iso_fn, owner.share(), iargs)
+    var prov_fn = proxy_get(isolated.share(), JsKey.str("provide"), isolated.share())
+    var pargs = List<JsVal>.new()
+    pargs.push(JsVal.of_str("rc11Private"))
+    pargs.push(JsVal.of_bool(true))
+    var _d = proxy_apply(prov_fn, isolated, pargs)
+
+    var msg = ""
+    try {
+        var _v = proxy_get(owner.share(), JsKey.str("rc11Private"), owner.share())
+    } catch m {
+        msg = take_thrown_val(m).get_str("message").as_str()
+    }
+    JsVal { raw: err_arr_raw }.arr_set(0, JsVal.of_str(msg))
+    return JsVal.of_undefined()
+}
+
+fn spec_clone_config_hook(args List<JsVal>) JsVal {
+    var next_fn = args.get(1).share()
+    var orig = proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new())
+    var copy = JsVal.of_object()
+    var keys = orig.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        copy.set_str(k, orig.get_str(k))
+        i = i + 1
+    }
+    return copy
+}
+
+fn dispatch_spec_c12(op Str, d dynamic, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" { return JsVal.of_undefined() }
+    if op == "schema_ok" { return spec_schema_ok(args) }
+    if op == "schema_bad" { return spec_schema_bad() }
+    if op == "schema_async" {
+        var rv = JsVal.of_object()
+        rv.set_str("value", JsVal.of_int(1))
+        return promise_resolve(rv)
+    }
+    if op == "return_num" {
+        var v int = d.val
+        return JsVal.of_int(v)
+    }
+    if op == "nested_outer" { return spec_nested_outer(this_arg) }
+    if op == "push_str" {
+        var arr_raw dynamic = d.arr_raw
+        var msg Str = d.msg
+        JsVal { raw: arr_raw }.arr_push(JsVal.of_str(msg))
+        return JsVal.of_undefined()
+    }
+    if op == "slice_iter_make" { return spec_slice_iter_make(d) }
+    if op == "slice_iter_next" { return spec_slice_iter_next(d) }
+    if op == "return_static" {
+        var vr dynamic = d.val_raw
+        return JsVal { raw: vr }
+    }
+    if op == "push_num" {
+        var arr_raw dynamic = d.arr_raw
+        var val int = d.val
+        JsVal { raw: arr_raw }.arr_push(JsVal.of_int(val))
+        return JsVal.of_undefined()
+    }
+    if op == "coalesce_reg_disp" {
+        var dd dynamic = { "arr_raw": d.disposed_raw, "val": d.v }
+        return spec_fn("dispN", 0, "push_num", dd)
+    }
+    if op == "coalesce_after_rel" {
+        var owner_raw dynamic = d.owner_raw
+        var owner = JsVal { raw: owner_raw }
+        var eff_fn = proxy_get(owner.share(), JsKey.str("effect"), owner.share())
+        var rd dynamic = { "disposed_raw": d.disposed_raw, "v": d.v }
+        var eargs = List<JsVal>.new()
+        eargs.push(spec_fn("regD", 0, "coalesce_reg_disp", rd))
+        var _d = proxy_apply(eff_fn, owner, eargs)
+        return JsVal.of_undefined()
+    }
+    if op == "coalesce_plg" { return spec_coalesce_plg(d, args) }
+    if op == "inc_box" {
+        var bx = JsVal { raw: d.box_raw }
+        bx.arr_set(0, JsVal.of_int(bx.arr_get(0).as_int() + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "inc_cleanup_reg" {
+        var id dynamic = { "box_raw": d.box_raw }
+        return spec_fn("clean", 0, "inc_box", id)
+    }
+    if op == "superseded_throw" {
+        throw_plain_error("Error", "superseded activation")
+        return JsVal.of_undefined()
+    }
+    if op == "superseded_plg" { return spec_superseded_plg(d, args) }
+    return JsVal.of_undefined()
+}
+
+fn dispatch_spec_c34(op Str, d dynamic, args List<JsVal>) JsVal {
+    if op == "provider_kill" {
+        JsVal { raw: d.events_raw }.arr_push(JsVal.of_str("provider"))
+        var svc = JsVal { raw: d.service_raw }
+        svc.set_str("alive", JsVal.of_bool(false))
+        return JsVal.of_undefined()
+    }
+    if op == "provider_reg_kill" {
+        var kd dynamic = { "events_raw": d.events_raw, "service_raw": d.service_raw }
+        return spec_fn("provKill", 0, "provider_kill", kd)
+    }
+    if op == "teardown_provider" { return spec_teardown_provider(d, args) }
+    if op == "consumer_check_after_rel" { return spec_consumer_check_after_rel(d) }
+    if op == "consumer_disposer" { return spec_consumer_disposer(d) }
+    if op == "consumer_plg" {
+        var owner = args.get(0).share()
+        var cd dynamic = {
+            "owner_raw": owner.raw,
+            "disposing_res_raw": d.disposing_res_raw,
+            "rel_prom_raw": d.rel_prom_raw,
+            "events_raw": d.events_raw,
+            "alive_box_raw": d.alive_box_raw
+        }
+        return spec_fn("consDisp", 0, "consumer_disposer", cd)
+    }
+    if op == "read_child_view" {
+        var child = args.get(0).share()
+        var v = proxy_get(child.share(), JsKey.str("rc11View"), child.share())
+        var idx int = d.idx
+        JsVal { raw: d.out_arr_raw }.arr_set(idx, v)
+        return JsVal.of_undefined()
+    }
+    if op == "own_view_after_withdraw" {
+        var owner = JsVal { raw: d.owner_raw }
+        var isolated = JsVal { raw: d.isolated_raw }
+        var out = JsVal { raw: d.out_arr_raw }
+        out.arr_set(3, proxy_get(owner.share(), JsKey.str("rc11View"), owner.share()))
+        out.arr_set(4, proxy_get(isolated.share(), JsKey.str("rc11View"), isolated.share()))
+        return JsVal.of_undefined()
+    }
+    if op == "own_view_outer" { return spec_own_view_outer(d, args) }
+    if op == "own_view_withdraw" { return spec_own_view_withdraw(d) }
+    if op == "uninjected_isolated" { return spec_uninjected_isolated(d, args) }
+    if op == "update_hook_by_cfg" {
+        var cfg = args.get(0).as_int()
+        if cfg == 1 { return JsVal { raw: d.old_prom_raw } }
+        if cfg == 3 { return JsVal { raw: d.fail_prom_raw } }
+        return JsVal.of_undefined()
+    }
+    if op == "retained_plg" {
+        var owner = args.get(0).share()
+        var cfg = args.get(1).share()
+        JsVal { raw: d.vals_raw }.arr_push(cfg)
+        var on_fn = proxy_get(owner.share(), JsKey.str("on"), owner.share())
+        var ud dynamic = { "old_prom_raw": d.old_prom_raw, "fail_prom_raw": d.fail_prom_raw }
+        var oargs = List<JsVal>.new()
+        oargs.push(JsVal.of_str("internal/update"))
+        oargs.push(spec_fn("onUpd", 1, "update_hook_by_cfg", ud))
+        var _d = proxy_apply(on_fn, owner, oargs)
+        return JsVal.of_undefined()
+    }
+    if op == "capture_rej_msg" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        JsVal { raw: d.arr_raw }.arr_set(0, err.get_str("message"))
+        return JsVal.of_undefined()
+    }
+    if op == "always_wait_prom" { return JsVal { raw: d.prom_raw } }
+    if op == "stale_record_plg" {
+        var owner = args.get(0).share()
+        var cfg = args.get(1).share()
+        JsVal { raw: d.cfgs_raw }.arr_push(cfg)
+        var on_fn = proxy_get(owner.share(), JsKey.str("on"), owner.share())
+        var ad dynamic = { "prom_raw": d.rel_prom_raw }
+        var oargs = List<JsVal>.new()
+        oargs.push(JsVal.of_str("internal/update"))
+        oargs.push(spec_fn("waitUpd", 0, "always_wait_prom", ad))
+        var _d = proxy_apply(on_fn, owner, oargs)
+        return JsVal.of_undefined()
+    }
+    if op == "delegate_update" {
+        var next_fn = args.get(1).share()
+        return proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    if op == "identity_plg" {
+        var owner = args.get(0).share()
+        var cfg = args.get(1).share()
+        JsVal { raw: d.applied_raw }.arr_push(cfg)
+        var on_fn = proxy_get(owner.share(), JsKey.str("on"), owner.share())
+        var oargs = List<JsVal>.new()
+        oargs.push(JsVal.of_str("internal/update"))
+        oargs.push(spec_fn0("delUpd", 2, "delegate_update"))
+        var _d = proxy_apply(on_fn, owner, oargs)
+        return JsVal.of_undefined()
+    }
+    if op == "clone_config_hook" { return spec_clone_config_hook(args) }
+    if op == "capture_first_num" {
+        if args.len() > 0 {
+            JsVal { raw: d.box_raw }.arr_set(0, args.get(0).share())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "dup_next_wf" {
+        var nxt = args.get(0).share()
+        var _a = proxy_apply(nxt.share(), JsVal.of_undefined(), List<JsVal>.new())
+        return proxy_apply(nxt, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    return JsVal.of_undefined()
+}
+
+fn dispatch_spec_cb(op Str, did int, this_arg JsVal, args List<JsVal>) JsVal {
+    var d dynamic = { "pad": 0 }
+    if did >= 0 && did < _spec_data.len() {
+        d = _spec_data.get(did)
+    }
+    if op == "noop" || op == "schema_ok" || op == "schema_bad" || op == "schema_async" || op == "return_num" || op == "nested_outer" || op == "push_str" || op == "slice_iter_make" || op == "slice_iter_next" || op == "return_static" || op == "push_num" || op == "coalesce_reg_disp" || op == "coalesce_after_rel" || op == "coalesce_plg" || op == "inc_box" || op == "inc_cleanup_reg" || op == "superseded_throw" || op == "superseded_plg" {
+        return dispatch_spec_c12(op, d, this_arg, args)
+    }
+    return dispatch_spec_c34(op, d, args)
+}
+
+// ============================================================================
+// Spec Cases 1..4
+// ============================================================================
+
+fn case_1_v01_registry_inject_validation_and_effects() void {
+    var c = "case_1_v01_registry_inject_validation_and_effects"
+    var ctx = Context.new()
+    var reg = ctx.registry()
+
+    var named_fn = spec_fn0("namedFn", 1, "noop")
+    var apply_fn = spec_fn0("apply", 0, "noop")
+    var obj_apply = spec_fn0("apply", 1, "noop")
+    var obj_plugin = JsVal.of_object()
+    obj_plugin.set_str("apply", obj_apply.share())
+
+    var res_fn = reg.resolve(named_fn.share()).same_ref(named_fn)
+    var res_obj = reg.resolve(obj_plugin).same_ref(obj_apply)
+    var res_bad = reg.resolve(JsVal.of_int(123)).tag() == tag_undef()
+
+    var f_apply = ctx.plugin(apply_fn, JsVal.of_undefined())
+    var apply_name = f_apply.name()
+    var alpha_plg = JsVal.of_object()
+    alpha_plg.set_str("name", JsVal.of_str("alpha"))
+    alpha_plg.set_str("apply", spec_fn0("alphaApply", 0, "noop"))
+    var f_named = ctx.plugin(alpha_plg, JsVal.of_undefined())
+    var named_name = f_named.name()
+    drain_microtasks()
+
+    var c1 = reg.counter()
+    var c2 = reg.counter()
+    var has_before = reg.has_plugin(named_fn.share())
+    var _fp = ctx.plugin(named_fn.share(), JsVal.of_undefined())
+    var has_mid = reg.has_plugin(named_fn.share())
+    var size_mid = reg.size()
+    var _del = reg.delete(named_fn.share())
+    var has_after = reg.has_plugin(named_fn)
+    drain_microtasks()
+
+    var arr_inj_in = JsVal.of_array()
+    arr_inj_in.arr_push(JsVal.of_str("db"))
+    arr_inj_in.arr_push(JsVal.of_str("cache"))
+    var inj_arr = Inject.resolve(arr_inj_in, JsVal.of_undefined())
+    var inj_arr_keys = inj_arr.own_enumerable_string_keys()
+
+    var proto_parent = JsVal.of_object()
+    proto_parent.set_str("parentSvc", JsVal.of_bool(true))
+    var proto_sub = JsVal.of_object_with_proto(proto_parent)
+    var _dp_cp = define_property(proto_sub.share(), JsKey.sym(sym_check_proto()), JsVal.of_bool(true))
+    var cs = JsVal.of_object()
+    cs.set_str("a", JsVal.of_int(1))
+    proto_sub.set_str("childSvc", cs)
+    var inj_proto = inject_resolve(proto_sub, JsVal.of_undefined())
+    var ipp_v = inj_proto.get_str("parentSvc")
+    var inj_proto_parent = !ipp_v.is_falsy()
+    var inj_proto_child_a = inj_proto.get_str("childSvc").get_str("a").as_int()
+
+    var dec_bad_msg = ""
+    try {
+        var dec = inject_decorator("x", JsVal.of_undefined())
+        var dargs = List<JsVal>.new()
+        dargs.push(spec_fn0("tgt", 0, "noop"))
+        var meta_dec = JsVal.of_object()
+        meta_dec.set_str("kind", JsVal.of_str("field"))
+        dargs.push(meta_dec)
+        var _udec = proxy_apply(dec, JsVal.of_undefined(), dargs)
+    } catch me {
+        dec_bad_msg = take_thrown_val(me).get_str("message").as_str()
+    }
+
+    var _da = f_apply.dispose()
+    var _dn = f_named.dispose()
+    drain_microtasks()
+
+    var has_pair = List<bool>.new()
+    has_pair.push(has_before)
+    has_pair.push(has_mid)
+    has_pair.push(has_after)
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"registry_and_inject_resolve\"" +
+        ",\"res_fn\":" + json_bool(res_fn) +
+        ",\"res_obj\":" + json_bool(res_obj) +
+        ",\"res_bad\":" + json_bool(res_bad) +
+        ",\"apply_name\":" + json_str(apply_name) +
+        ",\"named_name\":" + json_str(named_name) +
+        ",\"counter_step\":" + json_bool(c2 == c1 + 1) +
+        ",\"has_pair\":" + json_bool_arr(has_pair) +
+        ",\"size_mid_gt_zero\":" + json_bool(size_mid > 0) +
+        ",\"inj_arr_keys\":" + json_str_arr(inj_arr_keys) +
+        ",\"inj_proto_parent\":" + json_bool(inj_proto_parent) +
+        ",\"inj_proto_child_a\":" + inj_proto_child_a.to(Str) +
+        ",\"dec_bad_msg\":" + json_str(dec_bad_msg) + "}")
+
+    // Step 2: ValidationError, resolveConfig, CordisError, Fiber.effect & getEffects
+    var ok_rt = JsVal.of_object()
+    var ok_cfg_schema = JsVal.of_object()
+    var ok_std = JsVal.of_object()
+    ok_std.set_str("validate", spec_fn0("v", 1, "schema_ok"))
+    ok_cfg_schema.set_str("~standard", ok_std)
+    ok_rt.set_str("Config", ok_cfg_schema)
+    var ok_in = JsVal.of_object()
+    ok_in.set_str("n", JsVal.of_int(7))
+    var val_ok = resolve_config(ok_rt, ok_in).get_str("n").as_int()
+
+    var bad_rt = JsVal.of_object()
+    var bad_cfg_schema = JsVal.of_object()
+    var bad_std = JsVal.of_object()
+    bad_std.set_str("validate", spec_fn0("v", 1, "schema_bad"))
+    bad_cfg_schema.set_str("~standard", bad_std)
+    bad_rt.set_str("Config", bad_cfg_schema)
+    var val_err_name = ""
+    var val_err_msg = ""
+    try {
+        var _br = resolve_config(bad_rt, JsVal.of_object())
+    } catch mve {
+        var verr = take_thrown_val(mve)
+        val_err_name = verr.get_str("name").as_str()
+        val_err_msg = verr.get_str("message").as_str()
+    }
+
+    var async_rt = JsVal.of_object()
+    var async_cfg_schema = JsVal.of_object()
+    var async_std = JsVal.of_object()
+    async_std.set_str("validate", spec_fn0("v", 1, "schema_async"))
+    async_cfg_schema.set_str("~standard", async_std)
+    async_rt.set_str("Config", async_cfg_schema)
+    var async_cfg_msg = ""
+    try {
+        var _ar = resolve_config(async_rt, JsVal.of_object())
+    } catch mae {
+        async_cfg_msg = take_thrown_val(mae).get_str("message").as_str()
+    }
+
+    var sub_fib = ctx.plugin(spec_fn0("sub", 0, "noop"), JsVal.of_undefined())
+    drain_microtasks()
+    var _dsf = sub_fib.dispose()
+    drain_microtasks()
+    var inactive_code = ""
+    try {
+        var _uef = sub_fib.ctx().fiber().effect(spec_fn0("n", 0, "noop"), "n")
+    } catch mic {
+        inactive_code = take_thrown_val(mic).get_str("code").as_str()
+    }
+
+    var invalid_eff_msg = ""
+    try {
+        var bd dynamic = { "val": 123 }
+        var _ib = ctx.fiber().effect(spec_fn("badEff", 0, "return_num", bd), "bad")
+    } catch mie {
+        invalid_eff_msg = take_thrown_val(mie).get_str("message").as_str()
+    }
+
+    var eff_disp = ctx.fiber().effect(spec_fn0("outer", 1, "nested_outer"), "outerEff")
+    var metas = ctx.fiber().get_effects()
+    var meta_labels = List<Str>.new()
+    var mi = 0
+    while mi < metas.arr_len() {
+        var m = metas.arr_get(mi)
+        var lbl = m.get_str("label").as_str()
+        var ch = m.get_str("children")
+        var sub_s = ""
+        var ci = 0
+        while ci < ch.arr_len() {
+            if ci > 0 { sub_s = sub_s + "," }
+            sub_s = sub_s + ch.arr_get(ci).get_str("label").as_str()
+            ci = ci + 1
+        }
+        meta_labels.push(lbl + ":" + sub_s)
+        mi = mi + 1
+    }
+    var _ued = proxy_apply(eff_disp, JsVal.of_undefined(), List<JsVal>.new())
+
+    var iter_log = JsVal.of_array()
+    var iter_obj = make_array_iterable(iter_log.raw)
+    var it_d dynamic = { "val_raw": iter_obj.raw }
+    var iter_disp = ctx.fiber().effect(spec_fn("iterEff", 0, "return_static", it_d), "iterEff")
+    var d1 = proxy_apply(iter_disp.share(), JsVal.of_undefined(), List<JsVal>.new())
+    var d2 = proxy_apply(iter_disp, JsVal.of_undefined(), List<JsVal>.new())
+    var disp_pair = List<bool>.new()
+    disp_pair.push(d1.tag() == tag_undef())
+    disp_pair.push(d2.tag() == tag_undef())
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"validation_error_resolve_config_and_effect_meta\"" +
+        ",\"val_ok\":" + val_ok.to(Str) +
+        ",\"val_err_name\":" + json_str(val_err_name) +
+        ",\"val_err_msg\":" + json_str(val_err_msg) +
+        ",\"async_cfg_msg\":" + json_str(async_cfg_msg) +
+        ",\"inactive_code\":" + json_str(inactive_code) +
+        ",\"invalid_eff_msg\":" + json_str(invalid_eff_msg) +
+        ",\"meta_labels\":" + json_str_arr(meta_labels) +
+        ",\"iter_log\":" + json_str_arr(read_str_arr(iter_log)) +
+        ",\"disp_pair\":" + json_bool_arr(disp_pair) + "}")
+
+    case_pass(c)
+}
+
+fn run_coalesce_case(with_inject bool) JsVal {
+    var ctx = Context.new()
+    var _dp = ctx.reflect().provide("rc11Dependency", JsVal.of_int(1))
+    var started = promise_with_resolvers()
+    var release = promise_with_resolvers()
+    var applied = JsVal.of_array()
+    var disposed = JsVal.of_array()
+
+    var pcb dynamic = {
+        "applied_raw": applied.raw,
+        "disposed_raw": disposed.raw,
+        "started_res_raw": started.get_str("resolve").raw,
+        "rel_prom_raw": release.get_str("promise").raw
+    }
+    var inj_arr = JsVal.of_array()
+    if with_inject {
+        inj_arr.arr_push(JsVal.of_str("rc11Dependency"))
+    }
+    var plg = JsVal.of_object()
+    plg.set_str("inject", inj_arr)
+    plg.set_str("apply", spec_fn("coalescePlg", 2, "coalesce_plg", pcb))
+    var cfg0 = JsVal.of_object()
+    cfg0.set_str("value", JsVal.of_int(0))
+    var fiber = ctx.plugin(plg, cfg0)
+    drain_microtasks()
+
+    var cfg1 = JsVal.of_object()
+    cfg1.set_str("value", JsVal.of_int(1))
+    var first = fiber.update(cfg1, false)
+    drain_microtasks()
+
+    var cfg2 = JsVal.of_object()
+    cfg2.set_str("value", JsVal.of_int(2))
+    var second = fiber.update(cfg2, false)
+    var cfg3 = JsVal.of_object()
+    cfg3.set_str("value", JsVal.of_int(3))
+    var third = fiber.update(cfg3, false)
+
+    var _ur = proxy_apply(release.get_str("resolve"), JsVal.of_undefined(), List<JsVal>.new())
+    var _uf = first
+    var _us = second
+    var _ut = third
+    drain_microtasks()
+
+    var mid_state = fiber.state()
+    var mid_eff = fiber.effective_config().get_str("value").as_int()
+    var mid_disp = JsVal.of_array()
+    var di = 0
+    while di < disposed.arr_len() {
+        mid_disp.arr_push(disposed.arr_get(di))
+        di = di + 1
+    }
+    var _df = fiber.dispose()
+    drain_microtasks()
+
+    var out = JsVal.of_object()
+    out.set_str("applied", applied)
+    out.set_str("mid_disp", mid_disp)
+    out.set_str("mid_state", JsVal.of_int(mid_state))
+    out.set_str("mid_eff", JsVal.of_int(mid_eff))
+    out.set_str("final_disp", disposed)
+    return out
+}
+
+fn case_2_v02_coalesced_updates_and_superseded_failure() void {
+    var c = "case_2_v02_coalesced_updates_and_superseded_failure"
+    var r_no = run_coalesce_case(false)
+    var r_yes = run_coalesce_case(true)
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"coalesce_updates_without_and_with_inject\"" +
+        ",\"no_inj_applied\":" + json_int_arr(read_int_arr(r_no.get_str("applied"))) +
+        ",\"no_inj_mid_disp\":" + json_int_arr(read_int_arr(r_no.get_str("mid_disp"))) +
+        ",\"no_inj_state\":" + r_no.get_str("mid_state").as_int().to(Str) +
+        ",\"no_inj_eff\":" + r_no.get_str("mid_eff").as_int().to(Str) +
+        ",\"no_inj_final_disp\":" + json_int_arr(read_int_arr(r_no.get_str("final_disp"))) +
+        ",\"inj_applied\":" + json_int_arr(read_int_arr(r_yes.get_str("applied"))) +
+        ",\"inj_mid_disp\":" + json_int_arr(read_int_arr(r_yes.get_str("mid_disp"))) +
+        ",\"inj_state\":" + r_yes.get_str("mid_state").as_int().to(Str) +
+        ",\"inj_eff\":" + r_yes.get_str("mid_eff").as_int().to(Str) +
+        ",\"inj_final_disp\":" + json_int_arr(read_int_arr(r_yes.get_str("final_disp"))) + "}")
+
+    var ctx = Context.new()
+    var started = promise_with_resolvers()
+    var release = promise_with_resolvers()
+    var clean_box = JsVal.of_array()
+    clean_box.arr_push(JsVal.of_int(0))
+
+    var scb dynamic = {
+        "clean_box_raw": clean_box.raw,
+        "started_res_raw": started.get_str("resolve").raw,
+        "rel_prom_raw": release.get_str("promise").raw
+    }
+    var fiber = ctx.plugin(spec_fn("supPlg", 2, "superseded_plg", scb), JsVal.of_int(1))
+    drain_microtasks()
+    var _ut = fiber.update(JsVal.of_int(2), false)
+    var _ur = proxy_apply(release.get_str("resolve"), JsVal.of_undefined(), List<JsVal>.new())
+    drain_microtasks()
+
+    var fin_state = fiber.state()
+    var fin_eff = fiber.effective_config().as_int()
+    var _df = fiber.dispose()
+    drain_microtasks()
+    var cleanup_count = clean_box.arr_get(0).as_int()
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"superseded_activation_failure_recovery\"" +
+        ",\"cleanup_count\":" + cleanup_count.to(Str) +
+        ",\"state\":" + fin_state.to(Str) +
+        ",\"effective_config\":" + fin_eff.to(Str) + "}")
+
+    case_pass(c)
+}
+
+fn run_teardown_case(action Str) JsVal {
+    var ctx = Context.new()
+    var realm = ctx.isolate_fresh("rc11Service")
+    var realm_iso_tbl = realm.get_sym(sym_isolate())
+    var iso_sym = proxy_get(realm_iso_tbl.share(), JsKey.str("rc11Service"), realm_iso_tbl.share())
+    var disposing = promise_with_resolvers()
+    var release = promise_with_resolvers()
+    var events = JsVal.of_array()
+    var alive_box = JsVal.of_array()
+    alive_box.arr_push(JsVal.of_bool(false))
+
+    var pcb dynamic = { "iso_sym_raw": iso_sym.raw, "events_raw": events.raw }
+    var provider = ctx.plugin(spec_fn("provPlg", 1, "teardown_provider", pcb), JsVal.of_undefined())
+    drain_microtasks()
+
+    var ccb dynamic = {
+        "disposing_res_raw": disposing.get_str("resolve").raw,
+        "rel_prom_raw": release.get_str("promise").raw,
+        "events_raw": events.raw,
+        "alive_box_raw": alive_box.raw
+    }
+    var inj = JsVal.of_array()
+    inj.arr_push(JsVal.of_str("rc11Service"))
+    var consumer = realm.inject(inj, spec_fn("consPlg", 1, "consumer_plg", ccb))
+    drain_microtasks()
+
+    if action == "dispose" {
+        var _t1 = provider.dispose()
+    } else {
+        var _t2 = provider.restart()
+    }
+    drain_microtasks()
+
+    var before_rel = JsVal.of_array()
+    var bi = 0
+    while bi < events.arr_len() {
+        before_rel.arr_push(events.arr_get(bi))
+        bi = bi + 1
+    }
+    var _ur = proxy_apply(release.get_str("resolve"), JsVal.of_undefined(), List<JsVal>.new())
+    drain_microtasks()
+    var _ca = consumer.await_settled()
+    drain_microtasks()
+
+    var after_rel = JsVal.of_array()
+    var ai = 0
+    while ai < events.arr_len() {
+        after_rel.arr_push(events.arr_get(ai))
+        ai = ai + 1
+    }
+    var _dp = provider.dispose()
+    drain_microtasks()
+
+    var out = JsVal.of_object()
+    out.set_str("before_rel", before_rel)
+    out.set_str("after_rel", after_rel)
+    out.set_str("alive_ok", alive_box.arr_get(0))
+    return out
+}
+
+fn case_3_v03_isolated_provider_teardown_and_own_provisions() void {
+    var c = "case_3_v03_isolated_provider_teardown_and_own_provisions"
+    var d_res = run_teardown_case("dispose")
+    var r_res = run_teardown_case("restart")
+
+    var d_av = d_res.get_str("alive_ok")
+    var r_av = r_res.get_str("alive_ok")
+    var d_alive = !d_av.is_falsy()
+    var r_alive = !r_av.is_falsy()
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"retain_isolated_provider_dispose_and_restart\"" +
+        ",\"dispose_before\":" + json_str_arr(read_str_arr(d_res.get_str("before_rel"))) +
+        ",\"dispose_after\":" + json_str_arr(read_str_arr(d_res.get_str("after_rel"))) +
+        ",\"dispose_alive_ok\":" + json_bool(d_alive) +
+        ",\"restart_before\":" + json_str_arr(read_str_arr(r_res.get_str("before_rel"))) +
+        ",\"restart_after\":" + json_str_arr(read_str_arr(r_res.get_str("after_rel"))) +
+        ",\"restart_alive_ok\":" + json_bool(r_alive) + "}")
+
+    var ctx = Context.new()
+    var _pv = ctx.reflect().provide("rc11View", JsVal.of_str("outer"))
+    var view_out = JsVal.of_array()
+    var vi = 0
+    while vi < 5 {
+        view_out.arr_push(JsVal.of_str(""))
+        vi = vi + 1
+    }
+    var inj = JsVal.of_array()
+    inj.arr_push(JsVal.of_str("rc11View"))
+    var ocb dynamic = { "out_arr_raw": view_out.raw }
+    var _f1 = ctx.inject(inj, spec_fn("ownView", 1, "own_view_outer", ocb))
+    drain_microtasks()
+
+    var err_arr = JsVal.of_array()
+    err_arr.arr_push(JsVal.of_str(""))
+    var ucb dynamic = { "err_arr_raw": err_arr.raw }
+    var _f2 = ctx.plugin(spec_fn("uninj", 1, "uninjected_isolated", ucb), JsVal.of_undefined())
+    drain_microtasks()
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"own_isolated_provisions_vs_committed_and_uninjected\"" +
+        ",\"owner_view\":" + json_str(view_out.arr_get(0).as_str()) +
+        ",\"isolated_inner\":" + json_str(view_out.arr_get(1).as_str()) +
+        ",\"child_inner\":" + json_str(view_out.arr_get(2).as_str()) +
+        ",\"owner_after_withdraw\":" + json_str(view_out.arr_get(3).as_str()) +
+        ",\"isolated_after_withdraw\":" + json_str(view_out.arr_get(4).as_str()) +
+        ",\"uninjected_isolated_err\":" + json_str(err_arr.arr_get(0).as_str()) + "}")
+
+    case_pass(c)
+}
+
+fn run_stale_case(action Str) bool {
+    var ctx = Context.new()
+    var release = promise_with_resolvers()
+    var cfgs = JsVal.of_array()
+    var scb dynamic = { "cfgs_raw": cfgs.raw, "rel_prom_raw": release.get_str("promise").raw }
+    var cfg0 = JsVal.of_object()
+    cfg0.set_str("value", JsVal.of_int(0))
+    var fiber = ctx.plugin(spec_fn("stalePlg", 2, "stale_record_plg", scb), cfg0)
+    drain_microtasks()
+
+    var cfg1 = JsVal.of_object()
+    cfg1.set_str("value", JsVal.of_int(1))
+    var _old_u = fiber.update(cfg1, false)
+    if action == "raw retention" {
+        var cfg2 = JsVal.of_object()
+        cfg2.set_str("value", JsVal.of_int(2))
+        fiber.set_raw_config(cfg2)
+    } else if action == "restart" {
+        var _rt = fiber.restart()
+        drain_microtasks()
+    } else if action == "dispose" {
+        var _dt = fiber.dispose()
+        drain_microtasks()
+    }
+    var _ur = proxy_apply(release.get_str("resolve"), JsVal.of_undefined(), List<JsVal>.new())
+    drain_microtasks()
+    var last_cfg = cfgs.arr_get(cfgs.arr_len() - 1)
+    var is_match = fiber.effective_config().same_ref(last_cfg)
+    var _df = fiber.dispose()
+    drain_microtasks()
+    return is_match
+}
+
+fn case_4_v04_retained_updates_race_guards_and_config_identity() void {
+    var c = "case_4_v04_retained_updates_race_guards_and_config_identity"
+
+    var ctx1 = Context.new()
+    var old_wr = promise_with_resolvers()
+    var fail_wr = promise_with_resolvers()
+    var vals = JsVal.of_array()
+    var rcb dynamic = {
+        "vals_raw": vals.raw,
+        "old_prom_raw": old_wr.get_str("promise").raw,
+        "fail_prom_raw": fail_wr.get_str("promise").raw
+    }
+    var fib1 = ctx1.plugin(spec_fn("retPlg", 2, "retained_plg", rcb), JsVal.of_int(0))
+    drain_microtasks()
+
+    var first = fib1.update(JsVal.of_int(1), false)
+    var eff_before = fib1.effective_config().as_int()
+    var _u2 = fib1.update(JsVal.of_int(2), false)
+    drain_microtasks()
+    var eff_after_second = fib1.effective_config().as_int()
+    var _uro = proxy_apply(old_wr.get_str("resolve"), JsVal.of_undefined(), List<JsVal>.new())
+    drain_microtasks()
+    var _f1ref = first
+    var eff_after_old = fib1.effective_config().as_int()
+
+    var third = fib1.update(JsVal.of_int(3), false)
+    var rej_arr = JsVal.of_array()
+    rej_arr.arr_push(JsVal.of_str(""))
+    var crcb dynamic = { "arr_raw": rej_arr.raw }
+    var _crej = promise_then(third, JsVal.of_undefined(), spec_fn("capRej", 1, "capture_rej_msg", crcb))
+    var eargs = List<JsVal>.new()
+    eargs.push(new_error_with_stack("update rejected", "Error: update rejected\n    at t:1:1"))
+    var _urf = proxy_apply(fail_wr.get_str("reject"), JsVal.of_undefined(), eargs)
+    drain_microtasks()
+    var rej_msg = rej_arr.arr_get(0).as_str()
+    var raw_after_rej = fib1.raw_config().as_int()
+    var eff_after_rej = fib1.effective_config().as_int()
+    var _df1 = fib1.dispose()
+    drain_microtasks()
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"retained_updates_stale_and_rejected\"" +
+        ",\"values\":" + json_int_arr(read_int_arr(vals)) +
+        ",\"eff_before_second\":" + eff_before.to(Str) +
+        ",\"eff_after_second\":" + eff_after_second.to(Str) +
+        ",\"eff_after_old_resolve\":" + eff_after_old.to(Str) +
+        ",\"rej_msg\":" + json_str(rej_msg) +
+        ",\"raw_after_rej\":" + raw_after_rej.to(Str) +
+        ",\"eff_after_rej\":" + eff_after_rej.to(Str) + "}")
+
+    var stale_raw_match = run_stale_case("raw retention")
+    var stale_restart_match = run_stale_case("restart")
+    var stale_dispose_match = run_stale_case("dispose")
+
+    var ctx_id = Context.new()
+    var applied = JsVal.of_array()
+    var icb dynamic = { "applied_raw": applied.raw }
+    var fib_id = ctx_id.plugin(spec_fn("idPlg", 2, "identity_plg", icb), JsVal.of_object())
+    drain_microtasks()
+    var _ic_hook = fib_id.ctx().events().on(
+        JsVal.of_str("internal/config"),
+        spec_fn0("cloneCfg", 2, "clone_config_hook"),
+        JsVal.of_undefined()
+    )
+    var cfg_upd = JsVal.of_object()
+    cfg_upd.set_str("value", JsVal.of_int(1))
+    var _u_id = fib_id.update(cfg_upd, false)
+    drain_microtasks()
+    var identity_match = fib_id.effective_config().same_ref(applied.arr_get(applied.arr_len() - 1))
+    var _df_id = fib_id.dispose()
+    drain_microtasks()
+
+    var ctx_sym = Context.new()
+    var ev_name = JsVal.of_symbol(JsSymbol.unique("rc11-event"))
+    var sbox = JsVal.of_array()
+    sbox.arr_push(JsVal.of_int(0))
+    var scb dynamic = { "box_raw": sbox.raw }
+    var _ds1 = ctx_sym.events().on(ev_name.share(), spec_fn("symCb", 1, "capture_first_num", scb), JsVal.of_undefined())
+    var eargs1 = List<JsVal>.new()
+    eargs1.push(ev_name)
+    eargs1.push(JsVal.of_int(1))
+    ctx_sym.events().emit(eargs1)
+    var sym_ev_val = sbox.arr_get(0).as_int()
+
+    var wf_name = JsVal.of_symbol(JsSymbol.unique("rc11-waterfall"))
+    var _ds2 = ctx_sym.events().on(wf_name.share(), spec_fn0("dupNext", 1, "dup_next_wf"), JsVal.of_undefined())
+    var dup_wf_msg = ""
+    try {
+        var wargs = List<JsVal>.new()
+        wargs.push(wf_name)
+        var r1d dynamic = { "val": 1 }
+        wargs.push(spec_fn("innerWf", 0, "return_num", r1d))
+        var _wr = ctx_sym.events().waterfall(wargs)
+    } catch mwf {
+        dup_wf_msg = take_thrown_val(mwf).get_str("message").as_str()
+    }
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"stale_after_raw_restart_dispose_identity_and_symbol_waterfall\"" +
+        ",\"stale_raw_match\":" + json_bool(stale_raw_match) +
+        ",\"stale_restart_match\":" + json_bool(stale_restart_match) +
+        ",\"stale_dispose_match\":" + json_bool(stale_dispose_match) +
+        ",\"identity_match\":" + json_bool(identity_match) +
+        ",\"sym_ev_val\":" + sym_ev_val.to(Str) +
+        ",\"dup_wf_msg\":" + json_str(dup_wf_msg) + "}")
+
+    case_pass(c)
+}
+
+fn main() int {
+    case_1_v01_registry_inject_validation_and_effects()
+    case_2_v02_coalesced_updates_and_superseded_failure()
+    case_3_v03_isolated_provider_teardown_and_own_provisions()
+    case_4_v04_retained_updates_race_guards_and_config_identity()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

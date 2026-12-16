@@ -88,26 +88,12 @@ pub fn invoke_js_function(fn_val JsVal, this_arg JsVal, args List<JsVal>) JsVal 
     }
     var hi = find_handler_idx(fid)
     if hi >= 0 {
-        var tmp = List<JsCallable>.new()
-        var found = false
-        var cloned JsCallable = NoopCallable { pad: 0 }
-        var idx = 0
-        while _fn_handlers.len() > 0 {
-            var cur = _fn_handlers.remove(0)
-            if idx == hi {
-                cloned = cur.clone_cb()
-                found = true
-            }
-            tmp.push(cur.move)
-            idx = idx + 1
-        }
-        while tmp.len() > 0 {
-            var item = tmp.remove(0)
-            _fn_handlers.push(item.move)
-        }
-        if found {
-            return cloned.invoke(this_arg, args)
-        }
+        var cur = _fn_handlers.remove(hi)
+        var fid_moved = _fn_handler_fids.remove(hi)
+        var cloned = cur.clone_cb()
+        _fn_handlers.push(cur.move)
+        _fn_handler_fids.push(fid_moved)
+        return cloned.invoke(this_arg, args)
     }
     return JsVal.of_undefined()
 }
@@ -247,7 +233,9 @@ pub type DisposableList {
         if h < 0 {
             h = 0 - h
         }
-        h = (h * 265443) % cap
+        var lo = h % 4093
+        var hi = h / 4093
+        h = (lo * 265443 + hi) % cap
         if h < 0 {
             h = 0 - h
         }
@@ -785,28 +773,35 @@ pub type NoopProxyHandler as JsProxyHandler {
 }
 
 var _custom_proxy_handlers List<JsProxyHandler> = List<JsProxyHandler>.new()
+var _custom_proxy_hids List<int> = List<int>.new()
+
+fn find_custom_proxy_idx(hid int) int {
+    var i = _custom_proxy_hids.len() - 1
+    while i >= 0 {
+        if _custom_proxy_hids.get(i) == hid {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
 
 fn clone_custom_proxy_handler(hid int) JsProxyHandler {
-    var tmp = List<JsProxyHandler>.new()
-    var cloned JsProxyHandler = NoopProxyHandler { pad: 0 }
-    var idx = 0
-    while _custom_proxy_handlers.len() > 0 {
-        var cur = _custom_proxy_handlers.remove(0)
-        if idx == hid {
-            cloned = cur.clone_handler()
-        }
-        tmp.push(cur.move)
-        idx = idx + 1
+    var idx = find_custom_proxy_idx(hid)
+    if idx < 0 {
+        return NoopProxyHandler { pad: 0 }
     }
-    while tmp.len() > 0 {
-        var item = tmp.remove(0)
-        _custom_proxy_handlers.push(item.move)
-    }
+    var cur = _custom_proxy_handlers.remove(idx)
+    var hid_moved = _custom_proxy_hids.remove(idx)
+    var cloned = cur.clone_handler()
+    _custom_proxy_handlers.push(cur.move)
+    _custom_proxy_hids.push(hid_moved)
     return cloned
 }
 
 pub fn create_proxy(target JsVal, handler JsProxyHandler) JsVal {
     var hid = _custom_proxy_handlers.len()
+    _custom_proxy_hids.push(hid)
     _custom_proxy_handlers.push(handler.move)
     var shell = make_proxy_shell(target.share())
     var t_raw dynamic = target.raw

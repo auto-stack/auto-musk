@@ -666,6 +666,41 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_4_v04_logger_format_color_levels_errors_and_buffer", (1, 2)),
         ),
     ),
+    "026": PlanSpec(
+        plan_id="026",
+        lock_key="026",
+        map_rel="upstream/maps/vendor/cordis/src/fiber.toml",
+        target_module="fiber",
+        target_rel="vendor/cordis/src/fiber.at",
+        test_rel="vendor/cordis/tests/lifecycle.spec.at",
+        upstream_filter="@deepseek-ai/cordis...",
+        upstream_spec_rel="scripts/cordis-core-lifecycle.spec.ts",
+        tsconfig_pkg_name="@deepseek-ai/cordis",
+        tsconfig_expected_path="./vendor/cordis/src",
+        expected_vitest_count=12,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("cordis", "vendor/cordis"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/cordis-lifecycle.ts",
+        type_probe_rel="tools/dsh/probes/cordis-lifecycle-types.ts",
+        upstream_license_rel="vendor/cordis/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/cordis...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        expected_case_steps=(
+            ("case_1_v01_registry_inject_validation_and_effects", (1, 2)),
+            ("case_2_v02_coalesced_updates_and_superseded_failure", (1, 2)),
+            ("case_3_v03_isolated_provider_teardown_and_own_provisions", (1, 2)),
+            ("case_4_v04_retained_updates_race_guards_and_config_identity", (1, 2)),
+        ),
+    ),
 }
 
 
@@ -1919,7 +1954,10 @@ def check_source(
             for dep_id in leaf_cfg["depends_on"]:
                 if dep_id not in all_leaves:
                     raise VerifyError(f"leaf {leaf_id} depends on unknown lock leaf `{dep_id}`")
-                dep_sources.append(all_leaves[dep_id]["source"])
+                dep_leaf = all_leaves[dep_id]
+                dep_sources.append(dep_leaf["source"])
+                for dp in (dep_leaf.get("scc_peer_sources") or []):
+                    dep_sources.append(dp["source"])
             allowed_runtime_targets = set(dep_sources)
             if peer_cfgs or deferred_sources:
                 allowed_runtime_targets.add(src_rel)
