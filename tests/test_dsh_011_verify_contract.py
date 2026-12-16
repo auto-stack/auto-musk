@@ -292,8 +292,10 @@ map = "upstream/maps/vendor/cosmokit/src/index.toml"
             graph = json.loads((out_ok / "workspace-graph.json").read_text(encoding="utf-8"))
             self.assertEqual(graph["leaves"]["099"]["resolved_runtime_edges"], ["vendor/cosmokit/src/index.ts"])
             self.assertEqual(graph["leaves"]["099"]["type_imports"], ["@standard-schema/spec"])
-            # 008 & 009 share types.ts (10 leaves excluding 099 -> 9 unique files + 1 for 099 = 10 unique sources).
-            self.assertEqual(graph["unique_source_count"], 10)
+            # 008 & 009 share types.ts and 018..022 share schemastery/src/index.ts with virtual 099.
+            orig_sources = {v["source"] for v in tomllib.loads(orig_lock)["leaves"].values()}
+            expected_unique = len(orig_sources | {"vendor/schemastery/src/index.ts"})
+            self.assertEqual(graph["unique_source_count"], expected_unique)
 
             # Deleting depends_on for @deepseek-ai/cosmokit must fail.
             lock_path.write_text(orig_lock + virtual_leaf.replace('depends_on = ["010"]', "depends_on = []"), encoding="utf-8")

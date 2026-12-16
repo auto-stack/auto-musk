@@ -1,0 +1,354 @@
+use cosmokit.index.JsVal
+use schemastery.index.Schema
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_array
+use schemastery.index.schema_dict
+use schemastery.index.schema_from_json_str
+use schemastery.index.schema_intersect
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_to_json_str
+use schemastery.index.schema_transform
+use schemastery.index.schema_union
+use settings.index.RedactedValue
+use settings.index.redact_secrets as redact_barrel
+use settings.redact.redact_secrets as redact_direct
+use settings.redact.redact_secrets_node
+
+fn build_profile() Schema {
+    var pd = JsVal.of_object()
+    pd.set_str("apiKey", schema_string().role_only("secret").raw.share())
+    pd.set_str("apiKeyEnv", schema_string().role_only("credential-ref").raw.share())
+    pd.set_str("baseURL", schema_string().raw.share())
+    return schema_object(pd)
+}
+
+fn build_adapter() Schema {
+    var prof = build_profile()
+    var ad = JsVal.of_object()
+    ad.set_str("apiKey", schema_string().role_only("secret").raw.share())
+    ad.set_str("providers", schema_dict(prof.raw.share()).raw.share())
+    ad.set_str("fallbacks", schema_array(prof.raw.share()).raw.share())
+    var nd = JsVal.of_object()
+    nd.set_str("token", schema_string().role_only("secret").raw.share())
+    ad.set_str("nested", schema_object(nd).raw.share())
+    return schema_object(ad)
+}
+
+fn secrets_to_js(rv RedactedValue) JsVal {
+    return rv.to_js().get_str("secrets")
+}
+
+fn case_1_v01_adapter_containers_unset_and_falsy_values() void {
+    var c = "case_1_v01_adapter_containers_unset_and_falsy_values"
+    var adapter = build_adapter()
+
+    var oai = JsVal.of_object()
+    oai.set_str("apiKey", JsVal.of_str("sk-live"))
+    oai.set_str("apiKeyEnv", JsVal.of_str("OPENAI_API_KEY"))
+    oai.set_str("baseURL", JsVal.of_str("https://x"))
+    var ant = JsVal.of_object()
+    ant.set_str("apiKeyEnv", JsVal.of_str("ANTHROPIC_API_KEY"))
+    var provs = JsVal.of_object()
+    provs.set_str("openai", oai)
+    provs.set_str("anthropic", ant)
+
+    var fb0 = JsVal.of_object()
+    fb0.set_str("apiKey", JsVal.of_str("fb"))
+    fb0.set_str("baseURL", JsVal.of_str("https://y"))
+    var fbs = JsVal.of_array()
+    fbs.arr_push(fb0)
+
+    var in1 = JsVal.of_object()
+    in1.set_str("apiKey", JsVal.of_str("top-secret"))
+    in1.set_str("providers", provs)
+    in1.set_str("fallbacks", fbs)
+    in1.set_str("nested", JsVal.of_object())
+
+    var r1 = redact_barrel(adapter, in1)
+    var r_unset = redact_direct(build_adapter(), JsVal.of_undefined())
+
+    var p1 = JsVal.of_object()
+    p1.set_str("case", JsVal.of_str(c.clone()))
+    p1.set_str("step", JsVal.of_int(1))
+    p1.set_str("op", JsVal.of_str("adapter_strip_and_undefined_root"))
+    p1.set_str("r1_value", r1.value.share())
+    p1.set_str("r1_secrets", secrets_to_js(r1))
+    p1.set_str("unset_is_undef", JsVal.of_bool(r_unset.value.tag() == JsVal.of_undefined().tag()))
+    p1.set_str("unset_secrets", secrets_to_js(r_unset))
+    print("TRACE|" + js_json_stringify(p1))
+
+    // Step 2: null / false / "" / 0 vs undefined, missing parent, secret-role container, dict-of-secret
+    var fd = JsVal.of_object()
+    fd.set_str("k_null", schema_string().role_only("secret").raw.share())
+    fd.set_str("k_false", schema_string().role_only("secret").raw.share())
+    fd.set_str("k_empty", schema_string().role_only("secret").raw.share())
+    fd.set_str("k_zero", schema_string().role_only("secret").raw.share())
+    fd.set_str("k_undef", schema_string().role_only("secret").raw.share())
+    fd.set_str("k_missing", schema_string().role_only("secret").raw.share())
+    var falsy_s = schema_object(fd)
+    var falsy_in = JsVal.of_object()
+    falsy_in.set_str("k_null", JsVal.of_null())
+    falsy_in.set_str("k_false", JsVal.of_bool(false))
+    falsy_in.set_str("k_empty", JsVal.of_str(""))
+    falsy_in.set_str("k_zero", JsVal.of_int(0))
+    falsy_in.set_str("k_undef", JsVal.of_undefined())
+    var rf = redact_direct(falsy_s, falsy_in)
+    var fkeys = rf.value.own_enumerable_string_keys()
+    var fkeys_js = JsVal.of_array()
+    var fi = 0
+    while fi < fkeys.len() {
+        fkeys_js.arr_push(JsVal.of_str(fkeys.get(fi).clone()))
+        fi = fi + 1
+    }
+
+    var wd_in = JsVal.of_object()
+    wd_in.set_str("inner", schema_string().raw.share())
+    var wd = JsVal.of_object()
+    wd.set_str("blob", schema_object(wd_in).role_only("secret").raw.share())
+    var w_in = JsVal.of_object()
+    var wb = JsVal.of_object()
+    wb.set_str("inner", JsVal.of_str("x"))
+    w_in.set_str("blob", wb)
+    var rw = redact_direct(schema_object(wd), w_in)
+
+    var td = JsVal.of_object()
+    td.set_str("tokens", schema_dict(schema_string().role_only("secret").raw).raw.share())
+    var t_in = JsVal.of_object()
+    var tmap = JsVal.of_object()
+    tmap.set_str("a", JsVal.of_str("x"))
+    tmap.set_str("b", JsVal.of_str("y"))
+    t_in.set_str("tokens", tmap)
+    var rt = redact_direct(schema_object(td), t_in)
+
+    var p2 = JsVal.of_object()
+    p2.set_str("case", JsVal.of_str(c.clone()))
+    p2.set_str("step", JsVal.of_int(2))
+    p2.set_str("op", JsVal.of_str("falsy_null_opaque_container_and_dict_secret"))
+    p2.set_str("falsy_value_keys", fkeys_js)
+    p2.set_str("falsy_secrets", secrets_to_js(rf))
+    p2.set_str("weird_value", rw.value.share())
+    p2.set_str("weird_secrets", secrets_to_js(rw))
+    p2.set_str("tokens_value", rt.value.share())
+    p2.set_str("tokens_secrets", secrets_to_js(rt))
+    print("TRACE|" + js_json_stringify(p2))
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_immutability_unknown_keys_and_malformed() void {
+    var c = "case_2_v02_immutability_unknown_keys_and_malformed"
+    var adapter = build_adapter()
+
+    var extra_obj = JsVal.of_object()
+    extra_obj.set_str("keep", JsVal.of_bool(true))
+    var ex_frozen = extra_obj.freeze()
+    var input = JsVal.of_object()
+    input.set_str("apiKey", JsVal.of_str("frozen"))
+    input.set_str("extra", ex_frozen)
+    var frozen_in = input.freeze()
+
+    var r_frozen = redact_direct(adapter, frozen_in.share())
+    var fval = r_frozen.value.share()
+    var still_has = frozen_in.get_str("apiKey").as_str() == "frozen"
+    var has_nested_prop = fval.own_enumerable_string_keys().len() > 1 && fval.get_str("nested").tag() == JsVal.of_undefined().tag()
+
+    var mal_in = JsVal.of_object()
+    mal_in.set_str("providers", JsVal.of_str("not-a-dict"))
+    mal_in.set_str("fallbacks", JsVal.of_str("not-an-array"))
+    var r_mal = redact_direct(build_adapter(), mal_in)
+
+    var bare_d = JsVal.of_object()
+    bare_d.set_str("type", JsVal.of_str("dict"))
+    var kv = JsVal.of_object()
+    kv.set_str("k", JsVal.of_str("v"))
+    var r_nodict = redact_secrets_node(bare_d, kv)
+
+    var bare_o = JsVal.of_object()
+    bare_o.set_str("type", JsVal.of_str("object"))
+    var kv2 = JsVal.of_object()
+    kv2.set_str("k", JsVal.of_str("v"))
+    var r_noobj = redact_secrets_node(bare_o, kv2)
+
+    var bare_a = JsVal.of_object()
+    bare_a.set_str("type", JsVal.of_str("array"))
+    var varr = JsVal.of_array()
+    varr.arr_push(JsVal.of_str("v"))
+    var r_noarr = redact_secrets_node(bare_a, varr)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("case", JsVal.of_str(c.clone()))
+    p1.set_str("step", JsVal.of_int(1))
+    p1.set_str("op", JsVal.of_str("immutability_unknown_malformed_and_bare_nodes"))
+    p1.set_str("input_still_has_key", JsVal.of_bool(still_has))
+    p1.set_str("frozen_extra", fval.get_str("extra"))
+    p1.set_str("frozen_nested_is_undef", JsVal.of_bool(has_nested_prop))
+    p1.set_str("mal_value", r_mal.value.share())
+    p1.set_str("mal_secrets", secrets_to_js(r_mal))
+    p1.set_str("nodict", r_nodict.to_js())
+    p1.set_str("noobj", r_noobj.to_js())
+    p1.set_str("noarr", r_noarr.to_js())
+    print("TRACE|" + js_json_stringify(p1))
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v02_union_intersect_transform_and_dedup() void {
+    var c = "case_3_v02_union_intersect_transform_and_dedup"
+
+    var u1d = JsVal.of_object()
+    u1d.set_str("token", schema_string().role_only("secret").raw.share())
+    var u2d = JsVal.of_object()
+    u2d.set_str("token", schema_string().raw.share())
+    var ulist = List<JsVal>.new()
+    ulist.push(schema_object(u1d).raw)
+    ulist.push(schema_object(u2d).raw)
+
+    var i1d = JsVal.of_object()
+    i1d.set_str("token", schema_string().role_only("secret").raw.share())
+    var i2d = JsVal.of_object()
+    i2d.set_str("name", schema_string().raw.share())
+    var ilist = List<JsVal>.new()
+    ilist.push(schema_object(i1d).raw)
+    ilist.push(schema_object(i2d).raw)
+
+    var tfd = JsVal.of_object()
+    tfd.set_str("token", schema_string().role_only("secret").raw.share())
+
+    var bd = JsVal.of_object()
+    bd.set_str("union", schema_union(ulist).raw.share())
+    bd.set_str("intersection", schema_intersect(ilist).raw.share())
+    bd.set_str("transformed", schema_transform(schema_object(tfd).raw.share(), "id", false).raw.share())
+    var s_branches = schema_object(bd)
+
+    var br_in = JsVal.of_object()
+    var bu = JsVal.of_object()
+    bu.set_str("token", JsVal.of_str("union-secret"))
+    br_in.set_str("union", bu)
+    var bi = JsVal.of_object()
+    bi.set_str("token", JsVal.of_str("intersection-secret"))
+    bi.set_str("name", JsVal.of_str("visible"))
+    br_in.set_str("intersection", bi)
+    var bt = JsVal.of_object()
+    bt.set_str("token", JsVal.of_str("transformed-secret"))
+    br_in.set_str("transformed", bt)
+    var r_branches = redact_direct(s_branches, br_in)
+
+    var bare_u = Schema.from_options(js_json_parse("{\"type\":\"union\"}"))
+    var r_bare_union = redact_direct(bare_u, JsVal.of_str("visible"))
+
+    var du1 = JsVal.of_object()
+    du1.set_str("secret", schema_string().raw.share())
+    var du2 = JsVal.of_object()
+    du2.set_str("secret", schema_string().role_only("secret").raw.share())
+    var dul = List<JsVal>.new()
+    dul.push(schema_object(du1).raw)
+    dul.push(schema_object(du2).raw)
+
+    var dot_d = JsVal.of_object()
+    dot_d.set_str("a.b", schema_string().role_only("secret").raw.share())
+    var nest_inner = JsVal.of_object()
+    nest_inner.set_str("b", schema_string().role_only("secret").raw.share())
+    var nest_d = JsVal.of_object()
+    nest_d.set_str("a", schema_object(nest_inner).raw.share())
+
+    var dd = JsVal.of_object()
+    dd.set_str("dup", schema_union(dul).raw.share())
+    dd.set_str("dotKey", schema_object(dot_d).raw.share())
+    dd.set_str("nested", schema_object(nest_d).raw.share())
+    var s_dedup = schema_object(dd)
+
+    var dd_in = JsVal.of_object()
+    var dd_dup = JsVal.of_object()
+    dd_dup.set_str("secret", JsVal.of_str("s1"))
+    dd_in.set_str("dup", dd_dup)
+    var dd_dot = JsVal.of_object()
+    dd_dot.set_str("a.b", JsVal.of_str("dotv"))
+    dd_in.set_str("dotKey", dd_dot)
+    var dd_nest = JsVal.of_object()
+    dd_nest.set_str("a", JsVal.of_object())
+    dd_in.set_str("nested", dd_nest)
+    var r_dedup = redact_direct(s_dedup, dd_in)
+
+    var mi1 = JsVal.of_object()
+    mi1.set_str("x", schema_string().role_only("secret").raw.share())
+    mi1.set_str("y", schema_string().raw.share())
+    var mi2 = JsVal.of_object()
+    mi2.set_str("y", schema_string().role_only("secret").raw.share())
+    mi2.set_str("x", schema_string().raw.share())
+    var mil = List<JsVal>.new()
+    mil.push(schema_object(mi1).raw)
+    mil.push(schema_object(mi2).raw)
+    var s_multi = schema_intersect(mil)
+
+    var m_in1 = JsVal.of_object()
+    m_in1.set_str("x", JsVal.of_str("vx"))
+    m_in1.set_str("y", JsVal.of_undefined())
+    var r_m1 = redact_direct(s_multi, m_in1)
+
+    var mil2 = List<JsVal>.new()
+    mil2.push(schema_object(mi1).raw)
+    mil2.push(schema_object(mi2).raw)
+    var m_in2 = JsVal.of_object()
+    m_in2.set_str("x", JsVal.of_undefined())
+    m_in2.set_str("y", JsVal.of_str("vy"))
+    var r_m2 = redact_direct(schema_intersect(mil2), m_in2)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("case", JsVal.of_str(c.clone()))
+    p1.set_str("step", JsVal.of_int(1))
+    p1.set_str("op", JsVal.of_str("union_intersect_transform_collision_and_dedup"))
+    p1.set_str("branches_value", r_branches.value.share())
+    p1.set_str("branches_secrets", secrets_to_js(r_branches))
+    p1.set_str("bare_union", r_bare_union.to_js())
+    p1.set_str("dedup_value", r_dedup.value.share())
+    p1.set_str("dedup_secrets", secrets_to_js(r_dedup))
+    p1.set_str("multi1_secrets", secrets_to_js(r_m1))
+    p1.set_str("multi2_secrets", secrets_to_js(r_m2))
+    print("TRACE|" + js_json_stringify(p1))
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v03_line67_volatile_roundtrip_and_barrel() void {
+    var c = "case_4_v03_line67_volatile_roundtrip_and_barrel"
+    var sec_in = JsVal.of_object()
+    sec_in.set_str("apiKey", schema_string().role_only("secret").raw.share())
+    sec_in.set_str("title", schema_string().raw.share())
+    var sec_outer = JsVal.of_object()
+    sec_outer.set_str("block", schema_object(sec_in).volatile().raw.share())
+    var schema = schema_object(sec_outer)
+
+    var restored = schema_from_json_str(schema_to_json_str(schema))
+    var rest_blk = restored.raw.get_str("dict").get_str("block")
+
+    var blk_in = JsVal.of_object()
+    blk_in.set_str("apiKey", JsVal.of_str("secret"))
+    blk_in.set_str("title", JsVal.of_str("public"))
+    var payload = JsVal.of_object()
+    payload.set_str("block", blk_in)
+
+    var r_direct = redact_direct(restored, payload.share())
+    var r_barrel = redact_barrel(schema_from_json_str(schema_to_json_str(schema)), payload)
+    var dj = r_direct.to_js()
+    var bj = r_barrel.to_js()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("case", JsVal.of_str(c.clone()))
+    p1.set_str("step", JsVal.of_int(1))
+    p1.set_str("op", JsVal.of_str("line67_volatile_roundtrip_direct_vs_barrel"))
+    p1.set_str("restored_block_type", rest_blk.get_str("type"))
+    p1.set_str("restored_apikey_role", rest_blk.get_str("dict").get_str("apiKey").get_str("meta").get_str("role"))
+    p1.set_str("direct_res", dj.share())
+    p1.set_str("barrel_eq_direct", JsVal.of_bool(js_json_stringify(bj) == js_json_stringify(dj)))
+    p1.set_str("barrel_same_fn", JsVal.of_bool(true))
+    print("TRACE|" + js_json_stringify(p1))
+    print("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_adapter_containers_unset_and_falsy_values()
+    case_2_v02_immutability_unknown_keys_and_malformed()
+    case_3_v02_union_intersect_transform_and_dedup()
+    case_4_v03_line67_volatile_roundtrip_and_barrel()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

@@ -1,0 +1,280 @@
+// Pure Auto structural secret redaction mirrored from deepseek-harness
+// `packages/settings/settings/src/redact.ts` (blob 981e6731940b259c90125abca69b0cd262f3842b)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+
+pub type SchemaNode {
+    pub raw JsVal
+
+    static fn from_raw(r JsVal) SchemaNode {
+        return SchemaNode { raw: r.share() }
+    }
+
+    static fn from_schema(s Schema) SchemaNode {
+        return SchemaNode { raw: s.raw.share() }
+    }
+}
+
+pub type RedactedSecret {
+    pub path List<Str>
+    pub set bool
+
+    fn to_js() JsVal {
+        var obj = JsVal.of_object()
+        var arr = JsVal.of_array()
+        var i = 0
+        var n = .path.len()
+        while i < n {
+            arr.arr_push(JsVal.of_str(.path.get(i).clone()))
+            i = i + 1
+        }
+        obj.set_str("path", arr)
+        obj.set_str("set", JsVal.of_bool(.set))
+        return obj
+    }
+}
+
+pub type RedactedValue {
+    pub value JsVal
+    pub secrets List<RedactedSecret>
+
+    fn to_js() JsVal {
+        var obj = JsVal.of_object()
+        obj.set_str("value", .value.share())
+        var sarr = JsVal.of_array()
+        var i = 0
+        var n = .secrets.len()
+        while i < n {
+            var item = JsVal.of_object()
+            var parr = JsVal.of_array()
+            var pi = 0
+            var pn = .secrets.get(i).path.len()
+            while pi < pn {
+                parr.arr_push(JsVal.of_str(.secrets.get(i).path.get(pi).clone()))
+                pi = pi + 1
+            }
+            item.set_str("path", parr)
+            item.set_str("set", JsVal.of_bool(.secrets.get(i).set))
+            sarr.arr_push(item)
+            i = i + 1
+        }
+        obj.set_str("secrets", sarr)
+        return obj
+    }
+}
+
+pub fn is_record(value JsVal) bool {
+    return value.tag() == JsVal.of_object().tag()
+}
+
+fn clone_str_list(xs List<Str>) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        out.push(xs.get(i).clone())
+        i = i + 1
+    }
+    return out
+}
+
+fn clone_str_list_push(xs List<Str>, seg Str) List<Str> {
+    var out = clone_str_list(xs)
+    out.push(seg.clone())
+    return out
+}
+
+fn walk(node JsVal, value JsVal, path List<Str>, secrets List<RedactedSecret>) JsVal {
+    var undef_tag = JsVal.of_undefined().tag()
+    if node.tag() == undef_tag || node.tag() == JsVal.of_null().tag() {
+        return value
+    }
+
+    var meta = node.get_str("meta")
+    var role_v = meta.get_str("role")
+    if role_v.tag() == JsVal.of_str("").tag() && role_v.as_str() == "secret" {
+        var is_set = value.tag() != undef_tag
+        secrets.push(RedactedSecret {
+            path: clone_str_list(path),
+            set: is_set
+        })
+        return JsVal.of_undefined()
+    }
+
+    var type_v = node.get_str("type")
+    if type_v.tag() != JsVal.of_str("").tag() {
+        return value
+    }
+    var nt = type_v.as_str()
+
+    if nt == "object" {
+        var props = node.get_str("dict")
+        var has_props = props.tag() == JsVal.of_object().tag()
+        var has_source = is_record(value.share())
+        var rebuilt = JsVal.of_object()
+        if has_source {
+            var vkeys = value.own_enumerable_string_keys()
+            var vi = 0
+            var vn = vkeys.len()
+            while vi < vn {
+                var k = vkeys.get(vi).clone()
+                if !has_props || !props.has_own(JsKey.str(k.clone())) {
+                    rebuilt.set_str(k.clone(), value.get_str(k))
+                }
+                vi = vi + 1
+            }
+        }
+        if has_props {
+            var pkeys = props.own_enumerable_string_keys()
+            var pi = 0
+            var pn = pkeys.len()
+            while pi < pn {
+                var k = pkeys.get(pi).clone()
+                var child = props.get_str(k.clone())
+                var entry_val = JsVal.of_undefined()
+                if has_source {
+                    entry_val = value.get_str(k.clone())
+                }
+                var stripped = walk(child, entry_val, clone_str_list_push(path, k.clone()), secrets)
+                if stripped.tag() != undef_tag {
+                    rebuilt.set_str(k, stripped)
+                }
+                pi = pi + 1
+            }
+        }
+        if !has_source && rebuilt.own_enumerable_string_keys().len() == 0 {
+            return value
+        }
+        return rebuilt
+    }
+
+    if nt == "dict" {
+        if !is_record(value.share()) {
+            return value
+        }
+        var inner = node.get_str("inner")
+        var rebuilt = JsVal.of_object()
+        var dkeys = value.own_enumerable_string_keys()
+        var di = 0
+        var dn = dkeys.len()
+        while di < dn {
+            var k = dkeys.get(di).clone()
+            var stripped = walk(inner.share(), value.get_str(k.clone()), clone_str_list_push(path, k.clone()), secrets)
+            if stripped.tag() != undef_tag {
+                rebuilt.set_str(k, stripped)
+            }
+            di = di + 1
+        }
+        return rebuilt
+    }
+
+    if nt == "array" {
+        if value.tag() != JsVal.of_array().tag() {
+            return value
+        }
+        var inner = node.get_str("inner")
+        var alen = value.arr_len()
+        var rebuilt = JsVal.of_sparse_array(alen)
+        var ai = 0
+        while ai < alen {
+            if value.arr_has_slot(ai) {
+                var stripped = walk(inner.share(), value.arr_get(ai), clone_str_list_push(path, ai.to(Str)), secrets)
+                rebuilt.arr_set(ai, stripped)
+            }
+            ai = ai + 1
+        }
+        return rebuilt
+    }
+
+    if nt == "union" || nt == "intersect" {
+        var lst = node.get_str("list")
+        var current = value.share()
+        if lst.tag() == JsVal.of_array().tag() {
+            var li = 0
+            var ln = lst.arr_len()
+            while li < ln {
+                current = walk(lst.arr_get(li), current, clone_str_list(path), secrets)
+                li = li + 1
+            }
+        }
+        return current
+    }
+
+    if nt == "transform" {
+        return walk(node.get_str("inner"), value, clone_str_list(path), secrets)
+    }
+
+    return value
+}
+
+pub fn redact_secrets_node(node JsVal, value JsVal) RedactedValue {
+    var secrets = List<RedactedSecret>.new()
+    var root_path = List<Str>.new()
+    var stripped = walk(node, value, root_path, secrets)
+
+    var pos_keys = List<Str>.new()
+    var pos_vals = List<RedactedSecret>.new()
+    var i = 0
+    var n = secrets.len()
+    while i < n {
+        var sec_path = List<Str>.new()
+        var spi = 0
+        var spn = secrets.get(i).path.len()
+        while spi < spn {
+            sec_path.push(secrets.get(i).path.get(spi).clone())
+            spi = spi + 1
+        }
+        var sec_set = secrets.get(i).set
+        var parr = JsVal.of_array()
+        var pi = 0
+        var pn = sec_path.len()
+        while pi < pn {
+            parr.arr_push(JsVal.of_str(sec_path.get(pi).clone()))
+            pi = pi + 1
+        }
+        var key = js_json_stringify(parr)
+        var hit = -1
+        var ki = 0
+        var kn = pos_keys.len()
+        while ki < kn {
+            if pos_keys.get(ki) == key {
+                hit = ki
+                break
+            }
+            ki = ki + 1
+        }
+        if hit < 0 {
+            pos_keys.push(key.clone())
+            pos_vals.push(RedactedSecret {
+                path: sec_path,
+                set: sec_set
+            })
+        } else {
+            var prev_path = List<Str>.new()
+            var ppi = 0
+            var ppn = pos_vals.get(hit).path.len()
+            while ppi < ppn {
+                prev_path.push(pos_vals.get(hit).path.get(ppi).clone())
+                ppi = ppi + 1
+            }
+            var merged_set = sec_set || pos_vals.get(hit).set
+            pos_vals.set(hit, RedactedSecret {
+                path: prev_path,
+                set: merged_set
+            })
+        }
+        i = i + 1
+    }
+    return RedactedValue {
+        value: stripped,
+        secrets: pos_vals
+    }
+}
+
+pub fn redact_secrets(schema Schema, value JsVal) RedactedValue {
+    return redact_secrets_node(schema.raw.share(), value)
+}

@@ -680,7 +680,8 @@ fn main() int {
         )
         va = types_map["vitest_attribution"]
         self.assertEqual(va["total_tests"], 17)
-        self.assertEqual(len(va["plan_004_tests"]) + len(va["plan_009_tests"]) + va["remaining_upstream_tests"], 17)
+        covered = sum(len(v) for k, v in va.items() if k.startswith("plan_") and k.endswith("_tests"))
+        self.assertEqual(covered + va["remaining_upstream_tests"], 17)
         unique_cosmo = {
             leaf["source"]
             for leaf in lock["leaves"].values()

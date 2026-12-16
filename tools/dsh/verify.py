@@ -560,6 +560,41 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_4_v04_line99_config_deep_equal_and_121_133", (1,)),
         ),
     ),
+    "023": PlanSpec(
+        plan_id="023",
+        lock_key="023",
+        map_rel="upstream/maps/packages/settings/settings/src/redact.toml",
+        target_module="redact",
+        target_rel="packages/settings/settings/src/redact.at",
+        test_rel="packages/settings/settings/tests/settings-redact.spec.at",
+        upstream_filter="@deepseek-ai/dsh-settings...",
+        upstream_spec_rel="packages/settings/settings/tests/redact.spec.ts",
+        tsconfig_pkg_name="@deepseek-ai/dsh-settings",
+        tsconfig_expected_path="./packages/settings/settings/src",
+        expected_vitest_count=9,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("settings", "packages/settings/settings"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/settings-redact.ts",
+        type_probe_rel="tools/dsh/probes/settings-redact-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/dsh-settings...",
+        ),
+        ts_use_rc_loader=True,
+        expected_case_steps=(
+            ("case_1_v01_adapter_containers_unset_and_falsy_values", (1, 2)),
+            ("case_2_v02_immutability_unknown_keys_and_malformed", (1,)),
+            ("case_3_v02_union_intersect_transform_and_dedup", (1,)),
+            ("case_4_v03_line67_volatile_roundtrip_and_barrel", (1,)),
+        ),
+    ),
 }
 
 
@@ -2632,9 +2667,11 @@ def compare(
         auto_consumed_files: list[dict[str, str]] = []
         if spec.auto_pac_deps:
             dep_lines: list[str] = []
+            use_rel_layout = any(pkg_rel.count("/") > 1 for _, pkg_rel in spec.auto_pac_deps)
             for pkg_name, pkg_rel in spec.auto_pac_deps:
                 pkg_src_dir = root / pkg_rel
-                pkg_dst_dir = work_tmp / "pkgs" / pkg_name
+                pkg_sub = pkg_rel if use_rel_layout else pkg_name
+                pkg_dst_dir = work_tmp / "pkgs" / pkg_sub
                 if not (pkg_src_dir / "pac.at").is_file():
                     raise VerifyError(f"missing package manifest `{pkg_src_dir / 'pac.at'}`")
                 (pkg_dst_dir / "src").mkdir(parents=True, exist_ok=True)
@@ -2651,7 +2688,7 @@ def compare(
                             "sha256": sha256_bytes(raw_b),
                         }
                     )
-                dep_lines.append(f'dep "{pkg_name}" {{\n    path: "../pkgs/{pkg_name}"\n}}')
+                dep_lines.append(f'dep "{pkg_name}" {{\n    path: "../pkgs/{pkg_sub}"\n}}')
             pac_body = f'name: "dsh-{spec.target_module}-verify"\nversion: "0.1.0"\napi: "rust"\n\n' + "\n\n".join(dep_lines) + "\n"
             (auto_pkg / "pac.at").write_text(pac_body, encoding="utf-8")
             (auto_pkg / "src" / "main.at").write_bytes(test_bytes)

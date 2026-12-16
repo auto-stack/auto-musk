@@ -185,7 +185,8 @@ class Plan010CosmokitIndexVerificationTest(unittest.TestCase):
         types_map = tomllib.loads((REPO_ROOT / "upstream" / "maps" / "vendor" / "cosmokit" / "src" / "types.toml").read_text(encoding="utf-8"))
         va = types_map["vitest_attribution"]
         self.assertEqual(va["total_tests"], 17)
-        self.assertEqual(len(va["plan_004_tests"]) + len(va["plan_009_tests"]) + va["remaining_upstream_tests"], 17)
+        covered = sum(len(v) for k, v in va.items() if k.startswith("plan_") and k.endswith("_tests"))
+        self.assertEqual(covered + va["remaining_upstream_tests"], 17)
 
         for pid in [f"{i:03d}" for i in range(1, 11)]:
             with tempfile.TemporaryDirectory(prefix=f"dsh010-chk-{pid}-") as td:
