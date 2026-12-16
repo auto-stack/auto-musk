@@ -68,7 +68,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-020](../plans/archived/020-dsh-schema-compose.md) | 容器、组合、写回与类型转换 | 区分返回结果、输入变更与回调次数 | 已完成（[交付报告](../reports/020-dsh-schema-compose.md) · [复审](../reviews/020-dsh-schema-compose.md) · [映射](../../upstream/maps/vendor/schemastery/src/index.toml)） |
 | [PLAN-021](../plans/archived/021-dsh-schema-roundtrip.md) | 元数据、引用图重建与延迟解析 | 同一配置图可跨端往返与简化 | 已完成（[交付报告](../reports/021-dsh-schema-roundtrip.md) · [复审](../reviews/021-dsh-schema-roundtrip.md) · [映射](../../upstream/maps/vendor/schemastery/src/index.toml)） |
 | [PLAN-022](../plans/archived/022-dsh-schema-volatile.md) | Volatile 位置检查与真实 Config 联验 | 覆盖 volatile-config 的 16 项并核对第 99 行 | 已完成（[交付报告](../reports/022-dsh-schema-volatile.md) · [复审](../reviews/022-dsh-schema-volatile.md) · [映射](../../upstream/maps/vendor/schemastery/src/index.toml)） |
-| [PLAN-023](../plans/023-dsh-settings-redact.md) | 配置脱敏与 Schemastery 跨包签收 | 9 个脱敏原测、完整 17 项配置原测与下批依赖 | 可开始 T-01 |
+| [PLAN-023](../plans/archived/023-dsh-settings-redact.md) | 配置脱敏与 Schemastery 跨包签收 | 9 个脱敏原测、完整 17 项配置原测与下批依赖 | 已完成（[交付报告](../reports/023-dsh-settings-redact.md) · [复审](../reviews/023-dsh-settings-redact.md) · [映射](../../upstream/maps/packages/settings/settings/src/redact.toml)） |
 
 ### 顺序与交接
 

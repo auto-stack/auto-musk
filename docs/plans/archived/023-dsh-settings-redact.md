@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-023
-status: executing
+status: archived
 feature_name: 配置脱敏与 Schemastery 跨包签收
 author: [Codex]
 created_at: 2026-12-14
 updated_at: 2026-12-16
 plan_revision: 1
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -94,13 +94,15 @@ python -B -m unittest -v tests/test_dsh_023_settings_redact.py
 - [x] T-03 核心负责人，前置 T-02。实现结构遍历、顺序去重及重导出，打通同一配置图的双端测试。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
 - [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按 T-03 的路径接口补数组和字典的脱敏遍历，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
 - [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
-- [ ] T-06 独立复审，前置 T-05。用缺字段、重复声明、多分支和冻结原件独立重放，核对报告未用 TS 通过代替 Auto 覆盖。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
-- [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
+- [x] T-06 独立复审，前置 T-05。用缺字段、重复声明、多分支和冻结原件独立重放，核对报告未用 TS 通过代替 Auto 覆盖。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
+- [x] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-023 r1，outcome: pass，next: 确认 022 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
 - 2026-12-16，stage: work (T-01..T-05)，`plan-023-dev`：完成纯 Auto `packages/settings/settings/src/redact.at`、`src/index.at`（最小脱敏桶重导出，其余运行时成员显式登记延迟）与 `pac.at`（依赖 `cosmokit` 与 `schemastery` 包，零 `use.rs`、零 `extern "C"`），保持 `role='secret'` 优先、未知键保留、缺父容器与错容器透传、`null`/`false`/`""`/`0` vs `undefined`、`union`/`intersect`/`transform` 全分支顺序折叠及 `JSON.stringify(path)` 首序防点号碰撞去重（`set` 取或）；注册 `redact.toml`、`[leaves."023"]`、`PLAN_SPECS["023"]` 并闭合 `volatile.toml`/`types.toml`/`index.toml` 的 `scripts/volatile-config.spec.ts` 全 17/17 归属（`1 + 2 + 13 + 1 + 0 = 17` 零重复计数），同步更新 `test_dsh_010`/`011`/`017` 中已闭合的总数断言；通过 `check-source` & `compare` 全部 16 项（`001..010`, `018..023`，其中 `023` `vitest=9/9`、`auto_cases=4`、`traces=5`、`type_probe=0`、`engine=="a2r"`、`legacy_dispatches==0`，`022` `vitest=17/17` 分列核验无重名）以及全量 `python -B -m unittest discover -s tests -p "test_dsh_*.py"`（**124/124 OK**, `10474.407s`）。已完成 R3 Cordis 依赖盘点。
+- 2026-12-16，stage: review (T-06)，commit `7e55c75` (`plan_revision: 1`)：独立复审通过（[`docs/reviews/023-dsh-settings-redact.md`](../reviews/023-dsh-settings-redact.md)），`outcome: pass`，`blocking_findings: 0`；重放 `check-source 023`/`010`/`022`、`compare 023`、`test_dsh_023_settings_redact.py`（`4/4 OK` in `694.469s`）、`010`/`011`/`017` 账本更新校验与 `$env:TEMP` 外部消费者探针全通过。
+- 2026-12-16，stage: merge (T-07)：发布交付报告 [`docs/reports/023-dsh-settings-redact.md`](../reports/023-dsh-settings-redact.md)（含 R3 Cordis 依赖与入口交接表），回标 `docs/roadmaps/native-harness.md`（R2-B 全部收官）与 `docs/designs/014-native-harness.md`（`SD-01`），归档至 `docs/plans/archived/023-dsh-settings-redact.md`，执行 `wt-guard.ps1`、变基与 `--ff-only` 合入及落地复验。
 
 ## 10. 待澄清事项
 
