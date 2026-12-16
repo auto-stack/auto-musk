@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-022
-status: executing
+status: archived
 feature_name: Volatile 位置检查与真实 Config 联验
 author: [Codex]
 created_at: 2026-12-14
 updated_at: 2026-12-16
 plan_revision: 1
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -93,13 +93,15 @@ python -B -m unittest -v tests/test_dsh_022_schema_volatile.py
 - [x] T-03 核心负责人，前置 T-02。实现位置校验、模式类型及包装时序，连通快照、反序列化、lazy 与 autofix。留给 T-04 的分支先提供输入与接口，T-04 后复核集成结果（owner_stage: work，V-01～04，AC-01～03）。
 - [x] T-04 Flash，前置 T-03。在 §2、§5 范围内按交接清单操作，按固定输入补七种 placement 和跨入口类型用例，补映射和断言，运行 §6 命令，列出首差异及归属。不得改期望迁就实现（owner_stage: work，AC-01～03）。
 - [x] T-05 核心负责人，前置 T-04。核查未覆盖分支和负控，完成 V-05、SD-01，固定待审提交（owner_stage: work，AC-04）。
-- [ ] T-06 独立复审，前置 T-05。用同一节点复用方案打破单一 visited 缓存，核对真实 Config 的构造、异常与类型证据。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
-- [ ] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
+- [x] T-06 独立复审，前置 T-05。用同一节点复用方案打破单一 visited 缓存，核对真实 Config 的构造、异常与类型证据。独立报告绑定提交与计划修订（owner_stage: review，AC-01～04）。
+- [x] T-07 合入负责人，前置 T-06 通过。按 AGENTS.md 双次 guard、变基、快进合入及落地复验，发布报告、回标、归档和清理（owner_stage: merge，AC-04）。
 
 ## 9. 复审记录
 
 - 2026-12-14，stage: new，PLAN-022 r1，outcome: pass，next: 确认 021 落地后进入 work T-01。当前为草案，实施与独立复审待执行。
 - 2026-12-16，stage: work (T-01..T-05)，`plan-022-dev`：完成 `vendor/schemastery/src/index.ts` 全文件收敛（`status = "ported"`），纯 Auto 落地 `Schema.volatile()`（重复包装抛 `TypeError`）、`SchemaMeta.volatile()`、`SchemaOptions.checked_volatile`、显式栈双态 `(schema, blocked)` `validate_volatile_schema`（`dict`、`sKey -> '<key>'`、`inner -> '*'`、`list -> String(index)` 提前校验于 `ignore` 与可空判断之前）、`FR_RESOLVE` phase 4 `create_volatile` 包装与去前导 `"TypeError: "` `ValidationError` 映射、`FR_OBJECT` autofix 重包装、`FR_LAZY` 惰性水合后 `blocked=true` 复检、`schema_simplify_impl` `is_volatile` 解包，及 `ModePlain`/`ModeDefined`/`ModeVolatile`/`ModeVolatileDefined`/`TypedSchema.call_volatile`；接回真实 `scripts/volatile-config.spec.ts` `17/17` Vitest 全 passed（16 项直接归属/联验 + 第 67 行 role 切片与 023 共担），`check-source 022`（6 符号）、`compare 022`（`vitest=17/17`、`auto_cases=4`、`traces=7`、`type_probe=0`、`engine=="a2r"`、`legacy_dispatches==0`）、`test_dsh_022_schema_volatile.py`（4/4 OK，含 TS↔Auto 真实 Config JSON 往返、TS/Auto 3+3 编译负控、V-04 三项变异负控）与 V-05 回归（`004,009,010,018..022` 全量 `check-source`/`compare` + 39/39 单测 OK）。
+- 2026-12-16，stage: review (T-06)，commit `67f917d` (`plan_revision: 1`)：独立复审通过（[`docs/reviews/022-dsh-schema-volatile.md`](../reviews/022-dsh-schema-volatile.md)），`outcome: pass`，`blocking_findings: 0`；重放 `004,009,010,018..022` `check-source`/`compare` 与 `test_dsh_022_schema_volatile.py`（`4/4 OK` in `930.115s`）及 `$env:TEMP` 外部消费者（双序共享节点、真实 `Config`、`$.block.when`/`$.lazy` 路径与静态模式类型）。
+- 2026-12-16，stage: merge (T-07)：发布交付报告 [`docs/reports/022-dsh-schema-volatile.md`](../reports/022-dsh-schema-volatile.md)，回标 `docs/roadmaps/native-harness.md` 与 `docs/designs/014-native-harness.md`（`SD-01`），归档至 `docs/plans/archived/022-dsh-schema-volatile.md`，执行 `wt-guard.ps1`、变基与 `--ff-only` 合入及落地复验。
 
 ## 10. 待澄清事项
 
