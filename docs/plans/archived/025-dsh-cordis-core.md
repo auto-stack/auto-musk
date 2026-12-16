@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-025
-status: in_progress
+status: archived
 feature_name: Cordis 运行时核（上）：Context、Reflect、Events 与 Logger
 author: [Antigravity]
 created_at: 2026-12-17
 updated_at: 2026-12-17
 plan_revision: 1
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -43,7 +43,7 @@ Windows x64、Auto 原生 A2R（`auto.exe`）、Python 3.11+（`python -B`）与
 
 ## 4. 需求分析与背景调查
 
-[设计 014](../designs/014-native-harness.md) · [执行路线](../roadmaps/native-harness.md) · [PLAN-024 交付报告](../reports/024-dsh-cordis-utils.md) · 冻结源码：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`：
+[设计 014](../../designs/014-native-harness.md) · [执行路线](../../roadmaps/native-harness.md) · [PLAN-024 交付报告](../../reports/024-dsh-cordis-utils.md) · 冻结源码：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`：
 - `vendor/cordis/src/context.ts`（137 行，blob `b7dcf44ff6003f5443fa6e117ebdc623ae13f8ec`）
 - `vendor/cordis/src/reflect.ts`（439 行，blob `89123616a0cb99c8f97b312d76340f797cbe2d1f`）
 - `vendor/cordis/src/events.ts`（374 行，blob `9e7b6a6633bd661309968cc7743754d16965f62c`）
@@ -88,5 +88,5 @@ python -B -m unittest -v tests/test_dsh_025_cordis_core.py
 - [x] **T-03**: 实现 `context.at`、`reflect.at`、`events.at`、`logger.at` 门面导出
 - [x] **T-04**: 扩展 `tools/dsh/verify.py` SCC 校验、完善 `upstream/dsh.lock` / maps / 双端探针 / `core.spec.at` / `test_dsh_025_cordis_core.py`
 - [x] **T-05**: 运行全套验证与 V-05 回归并提交 `plan-025-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/025-dsh-cordis-core.md`（`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验，并切回规划阶段进入 `PLAN-026`
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/025-dsh-cordis-core.md`（`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验，并切回规划阶段进入 `PLAN-026`
