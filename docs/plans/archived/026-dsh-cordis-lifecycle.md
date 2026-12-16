@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-026
-status: in_progress
+status: archived
 feature_name: Cordis 运行时核（下）：Fiber 异步生命周期机与 Registry
 author: [Antigravity]
 created_at: 2026-12-17
 updated_at: 2026-12-17
 plan_revision: 3
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -41,7 +41,7 @@ Windows x64、Auto 原生 A2R（`auto.exe`）、Python 3.11+（`python -B`）与
 
 ## 4. 需求分析与背景调查
 
-[设计 014](../designs/014-native-harness.md) · [执行路线](../roadmaps/native-harness.md) · [PLAN-025 交付报告](../reports/025-dsh-cordis-core.md) · 冻结源码：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`：
+[设计 014](../../designs/014-native-harness.md) · [执行路线](../../roadmaps/native-harness.md) · [PLAN-025 交付报告](../../reports/025-dsh-cordis-core.md) · 冻结源码：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`：
 - `vendor/cordis/src/fiber.ts`（820 行，blob `6da19b4767c79a9f8a019e701fa852a0b07d4072`）
 - `vendor/cordis/src/registry.ts`（337 行，blob `478cf036cb2339fcd6c092ee0cb6f2babc500014`）
 - `scripts/cordis-core-lifecycle.spec.ts`（188 行，12 项 Vitest 用例，blob `20f456db817bf782cbc5f799dcd8d3cc57b282bf`）
@@ -85,8 +85,8 @@ python -B -m unittest -v tests/test_dsh_026_cordis_lifecycle.py
 - [x] **T-03**: 创建 `vendor/cordis/src/fiber.at` 与 `vendor/cordis/src/registry.at` 门面导出
 - [x] **T-04**: 扩展 `tools/dsh/verify.py`、更新 `upstream/dsh.lock`、创建 TOML 映射 / 双端探针 / `lifecycle.spec.at` / `test_dsh_026_cordis_lifecycle.py`
 - [x] **T-05**: 运行全套验证、Vitest 12/12 与 V-05 回归并提交 `plan-026-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/026-dsh-cordis-lifecycle.md`（`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验，并切回规划阶段进入 `PLAN-027`
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/026-dsh-cordis-lifecycle.md`（`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验，并切回规划阶段进入 `PLAN-027`
 
 ## 9. 验证实测记录（T-05）
 
