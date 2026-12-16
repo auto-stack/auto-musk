@@ -525,6 +525,41 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_4_v04_simplify_all_branches", (1, 2)),
         ),
     ),
+    "022": PlanSpec(
+        plan_id="022",
+        lock_key="022",
+        map_rel="upstream/maps/vendor/schemastery/src/index.toml",
+        target_module="index",
+        target_rel="vendor/schemastery/src/index.at",
+        test_rel="vendor/schemastery/tests/schema-volatile.spec.at",
+        upstream_filter="@deepseek-ai/schemastery...",
+        upstream_spec_rel="scripts/volatile-config.spec.ts",
+        tsconfig_pkg_name="@deepseek-ai/schemastery",
+        tsconfig_expected_path="./vendor/schemastery/src",
+        expected_vitest_count=17,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/schema-volatile.ts",
+        type_probe_rel="tools/dsh/probes/schema-volatile-types.ts",
+        upstream_license_rel="vendor/schemastery/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+        ),
+        ts_use_rc_loader=True,
+        expected_case_steps=(
+            ("case_1_v01_config_defaults_simplify_autofix_and_freeze", (1, 2)),
+            ("case_2_v02_seven_placements_and_shared_node_seen", (1, 2)),
+            ("case_3_v03_repeat_lazy_metafree_date_and_role", (1, 2)),
+            ("case_4_v04_line99_config_deep_equal_and_121_133", (1,)),
+        ),
+    ),
 }
 
 

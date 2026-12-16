@@ -1,19 +1,22 @@
 // Pure Auto Schemastery core, primitives & compose mirrored from deepseek-harness
 // `vendor/schemastery/src/index.ts` (blob 6edc132c49e2d0a2d845ddd00a8dae7d2d525380)
 // @ 9c2670d3bce5275e0d1610272958121af87787bb.
-// PLAN-018: core; PLAN-019: primitives; PLAN-020: compose; PLAN-021: roundtrip, lazy, i18n, simplify.
+// PLAN-018: core; PLAN-019: primitives; PLAN-020: compose; PLAN-021: roundtrip, lazy, i18n, simplify; PLAN-022: volatile.
 
 use cosmokit.index.Binary
 use cosmokit.index.Dict
 use cosmokit.index.JsKey
 use cosmokit.index.JsSymbol
 use cosmokit.index.JsVal
+use cosmokit.index.Volatile
 use cosmokit.index.clone
+use cosmokit.index.create_volatile
 use cosmokit.index.deep_equal
 use cosmokit.index.deep_equal_loose
 use cosmokit.index.is_non_nullable
 use cosmokit.index.is_nullable
 use cosmokit.index.is_plain_object
+use cosmokit.index.is_volatile
 use cosmokit.index.js_builtin_ctor
 use cosmokit.index.js_get_prototype_of
 use cosmokit.index.js_instanceof
@@ -21,6 +24,7 @@ use cosmokit.index.js_number_to_string
 use cosmokit.index.parse_iso_date
 use cosmokit.index.pick
 use cosmokit.index.str_to_utf16
+use cosmokit.index.volatile_get
 
 // Schema mode tags matching `SchemaMode` ('plain' | 'defined' | 'volatile' | 'volatile-defined').
 pub const MODE_PLAIN int = 0
@@ -42,6 +46,13 @@ pub fn set_required_mode(mode int, required bool) int {
     }
     if required { return MODE_DEFINED }
     return MODE_PLAIN
+}
+
+pub fn set_volatile_mode(mode int) int {
+    if mode == MODE_DEFINED || mode == MODE_VOLATILE_DEFINED {
+        return MODE_VOLATILE_DEFINED
+    }
+    return MODE_VOLATILE
 }
 
 pub fn k_schema() JsSymbol {
@@ -160,12 +171,14 @@ pub type SchemaOptions {
     pub autofix bool
     pub has_path bool
     pub path_ref JsVal
+    pub checked_volatile bool
 
     static fn empty() SchemaOptions {
         return SchemaOptions {
             autofix: false,
             has_path: false,
-            path_ref: JsVal.of_undefined()
+            path_ref: JsVal.of_undefined(),
+            checked_volatile: false
         }
     }
 
@@ -173,7 +186,8 @@ pub type SchemaOptions {
         return SchemaOptions {
             autofix: autofix,
             has_path: false,
-            path_ref: JsVal.of_undefined()
+            path_ref: JsVal.of_undefined(),
+            checked_volatile: false
         }
     }
 
@@ -182,7 +196,8 @@ pub type SchemaOptions {
         return SchemaOptions {
             autofix: false,
             has_path: true,
-            path_ref: arr
+            path_ref: arr,
+            checked_volatile: false
         }
     }
 
@@ -190,7 +205,8 @@ pub type SchemaOptions {
         return SchemaOptions {
             autofix: false,
             has_path: true,
-            path_ref: path_ref.share()
+            path_ref: path_ref.share(),
+            checked_volatile: false
         }
     }
 
@@ -198,7 +214,17 @@ pub type SchemaOptions {
         return SchemaOptions {
             autofix: .autofix,
             has_path: true,
-            path_ref: path_ref.share()
+            path_ref: path_ref.share(),
+            checked_volatile: .checked_volatile
+        }
+    }
+
+    fn with_checked_volatile(checked bool) SchemaOptions {
+        return SchemaOptions {
+            autofix: .autofix,
+            has_path: .has_path,
+            path_ref: .path_ref.share(),
+            checked_volatile: checked
         }
     }
 
@@ -216,7 +242,8 @@ pub type SchemaOptions {
         return SchemaOptions {
             autofix: .autofix,
             has_path: true,
-            path_ref: next_arr
+            path_ref: next_arr,
+            checked_volatile: .checked_volatile
         }
     }
 
@@ -358,6 +385,11 @@ pub type SchemaMeta {
     fn hidden() bool {
         var h = .raw.get_str("hidden")
         return !h.is_falsy()
+    }
+
+    fn volatile() bool {
+        var v = .raw.get_str("volatile")
+        return !v.is_falsy()
     }
 }
 
@@ -661,6 +693,13 @@ pub type Schema {
         return self.hidden(true)
     }
 
+    fn volatile() Schema {
+        if self.meta().volatile() {
+            throw_plain_error("TypeError", "volatile schema is already wrapped")
+        }
+        return self.extra("volatile", JsVal.of_bool(true))
+    }
+
     fn i18n(messages JsVal) Schema {
         var s = Schema { raw: .raw.share(), uid_val: .uid_val }
         return schema_i18n_impl(s, messages)
@@ -703,6 +742,11 @@ pub type TypedSchema<S, T, M> {
 
     fn call_js(data JsVal) JsVal {
         return .raw_schema.call(data)
+    }
+
+    fn call_volatile(data JsVal) Volatile<T> {
+        var raw_out = .raw_schema.call(data)
+        return Volatile<T>.from_raw(raw_out)
     }
 }
 
@@ -3160,19 +3204,23 @@ fn schema_i18n_impl(orig Schema, messages JsVal) Schema {
 }
 
 fn schema_simplify_impl(s Schema, value JsVal) JsVal {
+    var cur_v = value.share()
+    if is_volatile(cur_v.share()) {
+        cur_v = volatile_get(cur_v)
+    }
     var st = s.schema_type()
     var is_dict = (st == "dict")
     var def_val = s.meta().get_default()
-    if deep_equal(value.share(), def_val, is_dict) {
+    if deep_equal(cur_v.share(), def_val, is_dict) {
         return JsVal.of_null()
     }
-    if is_nullable(value.share()) {
-        return value
+    if is_nullable(cur_v.share()) {
+        return cur_v
     }
     if st == "object" || st == "dict" {
         var out = JsVal.of_object()
-        if value.tag() == JsVal.of_object().tag() {
-            var vkeys = value.own_enumerable_string_keys()
+        if cur_v.tag() == JsVal.of_object().tag() {
+            var vkeys = cur_v.own_enumerable_string_keys()
             var ki = 0
             while ki < vkeys.len() {
                 var key = vkeys.get(ki).clone()
@@ -3181,11 +3229,11 @@ fn schema_simplify_impl(s Schema, value JsVal) JsVal {
                     var d = s.raw.get_str("dict")
                     if d.has_own(JsKey.str(key.clone())) {
                         var cs = schema_from_raw(d.get_str(key.clone()))
-                        item = schema_simplify_impl(cs, value.get_str(key.clone()))
+                        item = schema_simplify_impl(cs, cur_v.get_str(key.clone()))
                     }
                 } else {
                     var ins = schema_from_raw(s.raw.get_str("inner"))
-                    item = schema_simplify_impl(ins, value.get_str(key.clone()))
+                    item = schema_simplify_impl(ins, cur_v.get_str(key.clone()))
                 }
                 if is_dict || is_non_nullable(item.share()) {
                     out.set_str(key, item)
@@ -3201,12 +3249,12 @@ fn schema_simplify_impl(s Schema, value JsVal) JsVal {
     }
     if st == "array" || st == "tuple" {
         var out = JsVal.of_array()
-        if value.tag() == JsVal.of_array().tag() {
-            var alen = value.arr_len()
+        if cur_v.tag() == JsVal.of_array().tag() {
+            var alen = cur_v.arr_len()
             var ai = 0
             while ai < alen {
-                if value.arr_has_slot(ai) {
-                    var el = value.arr_get(ai)
+                if cur_v.arr_has_slot(ai) {
+                    var el = cur_v.arr_get(ai)
                     var item = el.share()
                     if st == "array" {
                         var ins = schema_from_raw(s.raw.get_str("inner"))
@@ -3231,7 +3279,7 @@ fn schema_simplify_impl(s Schema, value JsVal) JsVal {
         var li = 0
         while li < lst.arr_len() {
             var item_s = schema_from_raw(lst.arr_get(li))
-            var sub = schema_simplify_impl(item_s, value.share())
+            var sub = schema_simplify_impl(item_s, cur_v.share())
             if is_non_nullable(sub.share()) && sub.tag() == JsVal.of_object().tag() {
                 var skeys = sub.own_enumerable_string_keys()
                 var si = 0
@@ -3252,18 +3300,18 @@ fn schema_simplify_impl(s Schema, value JsVal) JsVal {
             var branch_s = schema_from_raw(lst.arr_get(li))
             var ok = true
             try {
-                var _r = schema_resolve(value.share(), branch_s, SchemaOptions.empty())
+                var _r = schema_resolve(cur_v.share(), branch_s, SchemaOptions.empty())
             } catch m {
                 ok = false
                 var _ignored = take_thrown_error(m)
             }
             if ok {
-                return schema_simplify_impl(branch_s, value)
+                return schema_simplify_impl(branch_s, cur_v)
             }
             li = li + 1
         }
     }
-    return value
+    return cur_v
 }
 
 pub fn schema_lazy(builder_name Str) Schema {
@@ -4043,6 +4091,142 @@ fn build_validation_error_val(message Str, options SchemaOptions) JsVal {
     return take_thrown_error(msg)
 }
 
+fn append_path_seg(base_path JsVal, seg Str) JsVal {
+    var out = JsVal.of_array()
+    if base_path.tag() == JsVal.of_array().tag() {
+        var i = 0
+        var n = base_path.arr_len()
+        while i < n {
+            out.arr_push(base_path.arr_get(i))
+            i = i + 1
+        }
+    }
+    out.arr_push(JsVal.of_str(seg))
+    return out
+}
+
+fn seen_contains_raw(seen_arr JsVal, raw_target JsVal) bool {
+    var i = 0
+    var n = seen_arr.arr_len()
+    while i < n {
+        if seen_arr.arr_get(i).same_ref(raw_target.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+type VolatileVisitFrame {
+    pub schema Schema
+    pub path_ref JsVal
+    pub blocked bool
+}
+
+pub fn validate_volatile_schema(root Schema, start_path JsVal, start_blocked bool) void {
+    var seen_false = JsVal.of_array()
+    var seen_true = JsVal.of_array()
+    var stack = List<VolatileVisitFrame>.new()
+    stack.push(VolatileVisitFrame {
+        schema: root,
+        path_ref: start_path.share(),
+        blocked: start_blocked
+    })
+
+    while stack.len() > 0 {
+        var top = stack.len() - 1
+        var vf = stack.remove(top)
+        var cur_s = clone_schema_handle(vf.schema)
+        var cur_path = vf.path_ref.share()
+        var cur_blocked = vf.blocked
+
+        if !cur_blocked {
+            if seen_contains_raw(seen_false.share(), cur_s.raw.share()) {
+                continue
+            }
+            seen_false.arr_push(cur_s.raw.share())
+        } else {
+            if seen_contains_raw(seen_true.share(), cur_s.raw.share()) {
+                continue
+            }
+            seen_true.arr_push(cur_s.raw.share())
+        }
+
+        var is_vol = cur_s.meta().volatile()
+        if is_vol && cur_blocked {
+            var err_opts = SchemaOptions.from_path_ref(List<PathSegment>.new(), cur_path)
+            throw_validation_error("volatile fields require a fixed object path without an enclosing volatile field", err_opts)
+        }
+
+        var nested = cur_blocked || is_vol
+        var pending = List<VolatileVisitFrame>.new()
+
+        var d = cur_s.raw.get_str("dict")
+        if d.tag() == JsVal.of_object().tag() {
+            var keys = d.own_enumerable_string_keys()
+            var ki = 0
+            var kn = keys.len()
+            while ki < kn {
+                var k = keys.get(ki).clone()
+                var ch = d.get_str(k.clone())
+                if is_non_nullable(ch.share()) {
+                    pending.push(VolatileVisitFrame {
+                        schema: schema_from_raw(ch),
+                        path_ref: append_path_seg(cur_path.share(), k),
+                        blocked: nested
+                    })
+                }
+                ki = ki + 1
+            }
+        }
+
+        var sk = cur_s.raw.get_str("sKey")
+        if is_non_nullable(sk.share()) {
+            pending.push(VolatileVisitFrame {
+                schema: schema_from_raw(sk),
+                path_ref: append_path_seg(cur_path.share(), "<key>"),
+                blocked: true
+            })
+        }
+
+        var inv = cur_s.raw.get_str("inner")
+        if is_non_nullable(inv.share()) {
+            var ins = schema_from_raw(inv)
+            if cur_s.schema_type() != "lazy" || ins.is_schema_instance() {
+                pending.push(VolatileVisitFrame {
+                    schema: ins,
+                    path_ref: append_path_seg(cur_path.share(), "*"),
+                    blocked: true
+                })
+            }
+        }
+
+        var lst = cur_s.raw.get_str("list")
+        if lst.tag() == JsVal.of_array().tag() {
+            var li = 0
+            var ln = lst.arr_len()
+            while li < ln {
+                var el = lst.arr_get(li)
+                if is_non_nullable(el.share()) {
+                    pending.push(VolatileVisitFrame {
+                        schema: schema_from_raw(el),
+                        path_ref: append_path_seg(cur_path.share(), li.to(Str)),
+                        blocked: true
+                    })
+                }
+                li = li + 1
+            }
+        }
+
+        var pi = pending.len() - 1
+        while pi >= 0 {
+            var pf = pending.remove(pi)
+            stack.push(pf.move)
+            pi = pi - 1
+        }
+    }
+}
+
 fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOptions, strict bool, has_ignore bool, ignore_fn fn(JsVal, Schema) bool, has_custom_resolver bool, resolver_fn fn(Str, JsVal, Schema, SchemaOptions, bool) ResolveResult, has_tf bool, tf_cb fn(Str, JsVal, SchemaOptions) JsVal, has_lazy bool, lazy_cb fn(Str) Schema) ResolveResult {
     ensure_builtins_registered()
     var frames = List<ResolveFrame>.new()
@@ -4065,6 +4249,38 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                     has_ret = true
                     ret_ok = true
                     ret_res = ResolveResult.single(fr.data.share())
+                    continue
+                }
+                if !fr.options.checked_volatile {
+                    var vp = JsVal.of_array()
+                    if fr.options.has_path && fr.options.path_ref.tag() == JsVal.of_array().tag() {
+                        vp = fr.options.path_ref.share()
+                    }
+                    var v_ok = true
+                    var v_msg = ""
+                    var vs_chk = clone_schema_handle(fr.schema)
+                    try {
+                        validate_volatile_schema(vs_chk, vp, false)
+                    } catch m {
+                        v_ok = false
+                        v_msg = m
+                    }
+                    if !v_ok {
+                        has_ret = true
+                        ret_ok = false
+                        ret_err = take_thrown_error(v_msg)
+                        continue
+                    }
+                    fr.options = fr.options.with_checked_volatile(true)
+                }
+                if fr.schema.meta().volatile() {
+                    var inner_vol = clone_schema_handle(fr.schema).extra("volatile", JsVal.of_bool(false))
+                    var vd = fr.data.share()
+                    var vopts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share(), checked_volatile: true }
+                    var vstrict = fr.strict
+                    fr.phase = 4
+                    frames.push(fr.move)
+                    frames.push(ResolveFrame.make_resolve(vd, true, inner_vol, vopts, vstrict))
                     continue
                 }
                 if has_ignore {
@@ -4164,7 +4380,7 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                         continue
                     }
                     var c_schema = clone_schema_handle(fr.schema)
-                    var c_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                    var c_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share(), checked_volatile: fr.options.checked_volatile }
                     var c_strict = fr.strict
                     fr.phase = 3
                     frames.push(fr.move)
@@ -4214,7 +4430,7 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                     continue
                 }
                 var ct_schema = clone_schema_handle(fr.schema)
-                var ct_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                var ct_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share(), checked_volatile: fr.options.checked_volatile }
                 var ct_strict = fr.strict
                 fr.phase = 3
                 frames.push(fr.move)
@@ -4238,6 +4454,46 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                         ret_ok = true
                         ret_res = ResolveResult.single(fr.schema.meta().get_default())
                     }
+                }
+                continue
+            }
+
+            if fr.phase == 4 {
+                has_ret = false
+                if !ret_ok {
+                    has_ret = true
+                    continue
+                }
+                var w_ok = true
+                var w_ref = JsVal.of_undefined()
+                var w_msg = ""
+                try {
+                    w_ref = create_volatile(ret_res.value.share())
+                } catch m {
+                    w_ok = false
+                    w_msg = m
+                }
+                if w_ok {
+                    has_ret = true
+                    ret_ok = true
+                    ret_res = ResolveResult {
+                        value: w_ref,
+                        has_adapted: ret_res.has_adapted,
+                        adapted: ret_res.adapted.share()
+                    }
+                } else {
+                    var raw_err = take_thrown_error(w_msg)
+                    var em_val = raw_err.get_str("message")
+                    var em = w_msg
+                    if em_val.tag() == JsVal.of_str("").tag() {
+                        em = em_val.as_str()
+                    }
+                    if em.starts_with("TypeError: ") {
+                        em = em.slice(11, em.len())
+                    }
+                    has_ret = true
+                    ret_ok = false
+                    ret_err = build_validation_error_val(em, fr.options)
                 }
                 continue
             }
@@ -4393,7 +4649,7 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                 fr.pending_key = fr.str_keys.get(fr.idx).clone()
                 var pk = fr.pending_key.clone()
                 var sk = clone_schema_handle(fr.s_key_s)
-                var kopts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                var kopts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share(), checked_volatile: fr.options.checked_volatile }
                 fr.phase = 2
                 frames.push(fr.move)
                 frames.push(ResolveFrame.make_resolve(JsVal.of_str(pk), true, sk, kopts, false))
@@ -4507,7 +4763,12 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                         continue
                     }
                     fr.data.delete_own(JsKey.str(fr.pending_key.clone()))
-                    val = fr.pending_child_s.meta().get_default()
+                    var def_val = fr.pending_child_s.meta().get_default()
+                    if fr.pending_child_s.meta().volatile() {
+                        val = create_volatile(def_val)
+                    } else {
+                        val = def_val
+                    }
                 } else {
                     if ret_res.adapted_is_defined() {
                         fr.data.set_str(fr.pending_key.clone(), ret_res.adapted.share())
@@ -4576,7 +4837,7 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                 var lst = fr.schema.raw.get_str("list")
                 var child_s = schema_from_raw(lst.arr_get(fr.idx))
                 var u_data = fr.data.share()
-                var u_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                var u_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share(), checked_volatile: fr.options.checked_volatile }
                 var u_strict = fr.strict
                 fr.phase = 2
                 frames.push(fr.move)
@@ -4654,7 +4915,7 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                 var lst = fr.schema.raw.get_str("list")
                 var child_s = schema_from_raw(lst.arr_get(fr.idx))
                 var i_data = fr.data.share()
-                var i_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                var i_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share(), checked_volatile: fr.options.checked_volatile }
                 fr.phase = 2
                 frames.push(fr.move)
                 frames.push(ResolveFrame.make_resolve(i_data, true, child_s, i_opts, true))
@@ -4667,7 +4928,7 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                 fr.inner_s = schema_from_raw(fr.schema.raw.get_str("inner"))
                 var tf_in_s = clone_schema_handle(fr.inner_s)
                 var tf_in_d = fr.data.share()
-                var tf_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                var tf_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share(), checked_volatile: fr.options.checked_volatile }
                 fr.phase = 1
                 frames.push(fr.move)
                 frames.push(ResolveFrame.make_resolve(tf_in_d, true, tf_in_s, tf_opts, true))
@@ -4747,7 +5008,7 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                     ret_err = build_missing_handler_error("transform", cb_name, fr.options)
                     continue
                 }
-                var t0_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                var t0_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share(), checked_volatile: fr.options.checked_volatile }
                 fr.phase = 2
                 frames.push(fr.move)
                 var t0_ok = true
@@ -4788,7 +5049,7 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                 }
                 var cb_name = fr.schema.raw.get_str("cb_name").as_str()
                 var t1_arg = fr.tf_adap.share()
-                var t1_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                var t1_opts = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share(), checked_volatile: fr.options.checked_volatile }
                 fr.phase = 3
                 frames.push(fr.move)
                 var t1_ok = true
@@ -4869,6 +5130,25 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
                 var built = schema_from_raw(ret_res.value.share())
                 merge_lazy_meta(fr.schema.raw.get_str("meta"), built)
                 fr.schema.raw.set_str("inner", built.raw.share())
+                var lv_p = JsVal.of_array()
+                if fr.options.has_path && fr.options.path_ref.tag() == JsVal.of_array().tag() {
+                    lv_p = fr.options.path_ref.share()
+                }
+                var lv_ok = true
+                var lv_msg = ""
+                var lv_s = schema_from_raw(fr.schema.raw.get_str("inner"))
+                try {
+                    validate_volatile_schema(lv_s, lv_p, true)
+                } catch m {
+                    lv_ok = false
+                    lv_msg = m
+                }
+                if !lv_ok {
+                    has_ret = true
+                    ret_ok = false
+                    ret_err = take_thrown_error(lv_msg)
+                    continue
+                }
                 fr.inner_s = built
                 fr.phase = 2
             }
@@ -4876,7 +5156,7 @@ fn resolve_impl(data JsVal, has_schema bool, schema Schema, options SchemaOption
             if fr.phase == 2 {
                 var ld = fr.data.share()
                 var ls = clone_schema_handle(fr.inner_s)
-                var lo = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share() }
+                var lo = SchemaOptions { autofix: fr.options.autofix, has_path: fr.options.has_path, path_ref: fr.options.path_ref.share(), checked_volatile: fr.options.checked_volatile }
                 var lstrict = fr.strict
                 fr.phase = 3
                 frames.push(fr.move)

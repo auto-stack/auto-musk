@@ -1,0 +1,718 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.create_volatile
+use cosmokit.index.deep_equal
+use cosmokit.index.deep_equal_loose
+use cosmokit.index.is_volatile
+use cosmokit.index.volatile_entries
+use cosmokit.index.volatile_entry_path
+use cosmokit.index.volatile_entry_ref
+use cosmokit.index.volatile_get
+use schemastery.index.Schema
+use schemastery.index.SchemaOptions
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_any
+use schemastery.index.schema_array
+use schemastery.index.schema_const
+use schemastery.index.schema_date
+use schemastery.index.schema_dict
+use schemastery.index.schema_dict_with_key
+use schemastery.index.schema_from_json_str
+use schemastery.index.schema_intersect
+use schemastery.index.schema_lazy
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_resolve_with_ignore
+use schemastery.index.schema_resolve_with_lazy
+use schemastery.index.schema_resolve_with_transform
+use schemastery.index.schema_string
+use schemastery.index.schema_to_json_str
+use schemastery.index.schema_transform
+use schemastery.index.schema_tuple
+use schemastery.index.schema_union
+use schemastery.index.take_thrown_error
+use schemastery.index.validation_error_is
+
+var _tree_builds int = 0
+
+fn jbool(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn build_config() Schema {
+    var d = JsVal.of_object()
+    d.set_str("fixed", schema_string().default_val(JsVal.of_str("fixed")).raw.share())
+    d.set_str("title", schema_string().default_val(JsVal.of_str("hello")).volatile().raw.share())
+    d.set_str("optional", schema_string().volatile().raw.share())
+
+    var nd = JsVal.of_object()
+    nd.set_str("count", schema_number().min_int(0).volatile().default_val(JsVal.of_int(1)).raw.share())
+    d.set_str("nested", schema_object(nd).default_val(JsVal.of_object()).raw.share())
+
+    var gd = JsVal.of_object()
+    gd.set_str("list", schema_array(schema_string().raw).raw.share())
+    var gdef = JsVal.of_object()
+    gdef.set_str("list", JsVal.of_array())
+    d.set_str("group", schema_object(gd).default_val(gdef).volatile().raw.share())
+
+    return schema_object(d)
+}
+
+fn id_tf(cb Str, v JsVal, opts SchemaOptions) JsVal {
+    return v
+}
+
+fn tree_lazy_builder(bname Str) Schema {
+    _tree_builds = _tree_builds + 1
+    if bname == "tree" {
+        var td = JsVal.of_object()
+        td.set_str("name", schema_string().raw.share())
+        td.set_str("children", schema_array(schema_lazy("tree").raw).default_val(JsVal.of_array()).raw.share())
+        return schema_object(td)
+    }
+    var ld = JsVal.of_object()
+    ld.set_str("live", schema_string().volatile().raw.share())
+    return schema_object(ld)
+}
+
+fn case_1_v01_config_defaults_simplify_autofix_and_freeze() void {
+    var c = "case_1_v01_config_defaults_simplify_autofix_and_freeze"
+    var cfg = build_config()
+
+    // Step 1: line 10 defaults, absent optional volatile, meta, simplify, JSON roundtrip, required & autofix
+    var parsed = cfg.call(JsVal.of_object())
+    var opt_val = volatile_get(parsed.get_str("optional"))
+    var simpl_parsed = cfg.simplify(parsed.share())
+
+    var raw_wire = schema_to_json_str(cfg)
+    var reconstructed = schema_from_json_str(raw_wire)
+    var ch_in = JsVal.of_object()
+    ch_in.set_str("title", JsVal.of_str("changed"))
+    var recon_changed = reconstructed.call(ch_in)
+    var simpl_changed = reconstructed.simplify(recon_changed.share())
+
+    var req_vol = schema_string().volatile().required_default()
+    var req_present = volatile_get(req_vol.call(JsVal.of_str("present")))
+
+    var req_missing_ok = true
+    var req_missing_ve = false
+    var req_missing_has_msg = false
+    try {
+        var _unused = req_vol.call(JsVal.of_undefined())
+    } catch m {
+        req_missing_ok = false
+        var e = take_thrown_error(m)
+        req_missing_ve = validation_error_is(e.share())
+        var msg_s = e.get_str("message").as_str()
+        req_missing_has_msg = msg_s.contains("missing required value")
+    }
+
+    var neg_in = JsVal.of_object()
+    var neg_n = JsVal.of_object()
+    neg_n.set_str("count", JsVal.of_int(-1))
+    neg_in.set_str("nested", neg_n)
+
+    var neg_strict_ok = true
+    var neg_strict_ve = false
+    try {
+        var _unused2 = cfg.call(neg_in.share())
+    } catch m {
+        neg_strict_ok = false
+        var e2 = take_thrown_error(m)
+        neg_strict_ve = validation_error_is(e2)
+    }
+
+    var neg_af_in = JsVal.of_object()
+    var neg_af_n = JsVal.of_object()
+    neg_af_n.set_str("count", JsVal.of_int(-1))
+    neg_af_in.set_str("nested", neg_af_n)
+    var neg_af_out = cfg.call_with(neg_af_in, SchemaOptions.with_autofix(true))
+    var neg_autofix = volatile_get(neg_af_out.get_str("nested").get_str("count"))
+
+    var bad_title_in = JsVal.of_object()
+    bad_title_in.set_str("title", JsVal.of_int(123))
+    var title_af_out = cfg.call_with(bad_title_in, SchemaOptions.with_autofix(true))
+    var title_af_ref = title_af_out.get_str("title")
+
+    var title_node = cfg.raw.get_str("dict").get_str("title")
+    var tmeta = title_node.get_str("meta")
+
+    var p1 = JsVal.of_object()
+    p1.set_str("case", JsVal.of_str(c.clone()))
+    p1.set_str("step", JsVal.of_int(1))
+    p1.set_str("op", JsVal.of_str("config_defaults_and_roundtrip"))
+    p1.set_str("fixed", parsed.get_str("fixed"))
+    p1.set_str("title", volatile_get(parsed.get_str("title")))
+    p1.set_str("opt_is_undef", JsVal.of_bool(opt_val.tag() == JsVal.of_undefined().tag()))
+    p1.set_str("opt_is_null", JsVal.of_bool(opt_val.tag() == JsVal.of_null().tag()))
+    p1.set_str("nested_count", volatile_get(parsed.get_str("nested").get_str("count")))
+    p1.set_str("title_type", title_node.get_str("type"))
+    p1.set_str("title_default", tmeta.get_str("default"))
+    p1.set_str("title_volatile_meta", tmeta.get_str("volatile"))
+    p1.set_str("simplify_is_null", JsVal.of_bool(simpl_parsed.tag() == JsVal.of_null().tag()))
+    p1.set_str("recon_title", volatile_get(recon_changed.get_str("title")))
+    p1.set_str("recon_simplify", simpl_changed)
+    p1.set_str("req_present", req_present)
+    p1.set_str("req_missing_ok", JsVal.of_bool(req_missing_ok))
+    p1.set_str("req_missing_ve", JsVal.of_bool(req_missing_ve))
+    p1.set_str("req_missing_has_msg", JsVal.of_bool(req_missing_has_msg))
+    p1.set_str("neg_strict_ok", JsVal.of_bool(neg_strict_ok))
+    p1.set_str("neg_strict_ve", JsVal.of_bool(neg_strict_ve))
+    p1.set_str("neg_autofix", neg_autofix)
+    p1.set_str("title_autofix_is_vol", JsVal.of_bool(is_volatile(title_af_ref.share())))
+    p1.set_str("title_autofix_get", volatile_get(title_af_ref))
+    print("TRACE|" + js_json_stringify(p1))
+
+    // Step 2: line 32 snapshot isolation, Object.keys, freeze, plain objects, cycles, sparse array
+    var snap_in = JsVal.of_object()
+    var gin = JsVal.of_object()
+    var glist = JsVal.of_array()
+    glist.arr_push(JsVal.of_str("a"))
+    gin.set_str("list", glist.share())
+    snap_in.set_str("group", gin)
+    var snap_parsed = cfg.call(snap_in)
+    glist.arr_push(JsVal.of_str("b"))
+
+    var group_ref = snap_parsed.get_str("group")
+    var group_snap = volatile_get(group_ref.share())
+    var push_mut_ok = true
+    try {
+        group_snap.get_str("list").arr_push(JsVal.of_str("c"))
+    } catch _m {
+        push_mut_ok = false
+    }
+
+    var gkeys = group_ref.own_enumerable_string_keys()
+    var gkeys_arr = JsVal.of_array()
+    var ki = 0
+    while ki < gkeys.len() {
+        gkeys_arr.arr_push(JsVal.of_str(gkeys.get(ki).clone()))
+        ki = ki + 1
+    }
+
+    var date_ok = true
+    var date_ve = false
+    var date_plain = false
+    var date_no_double_prefix = false
+    try {
+        var _unused3 = schema_any().volatile().call(JsVal.of_date(0))
+    } catch m {
+        date_ok = false
+        var de = take_thrown_error(m)
+        date_ve = validation_error_is(de.share())
+        var dm = de.get_str("message").as_str()
+        date_plain = dm.contains("plain objects")
+        date_no_double_prefix = !dm.contains("TypeError:")
+    }
+
+    var cyclic = JsVal.of_object()
+    cyclic.set_str("self", cyclic.share())
+    var cyc_top_ok = true
+    var cyc_top_cycles = false
+    try {
+        var _unused4 = schema_any().volatile().call(cyclic.share())
+    } catch m {
+        cyc_top_ok = false
+        var ce = take_thrown_error(m)
+        cyc_top_cycles = ce.get_str("message").as_str().contains("cycles")
+    }
+
+    var box_d = JsVal.of_object()
+    box_d.set_str("box", schema_any().volatile().raw.share())
+    var box_in = JsVal.of_object()
+    box_in.set_str("box", cyclic)
+    var cyc_box_ve = false
+    var cyc_box_has_path = false
+    var cyc_box_cycles = false
+    try {
+        var _unused5 = schema_object(box_d).call(box_in)
+    } catch m {
+        var cbe = take_thrown_error(m)
+        cyc_box_ve = validation_error_is(cbe.share())
+        var cbm = cbe.get_str("message").as_str()
+        cyc_box_has_path = cbm.contains("$.box")
+        cyc_box_cycles = cbm.contains("cycles")
+    }
+
+    var sp_in = JsVal.of_sparse_array(3)
+    sp_in.arr_set(2, JsVal.of_str("z"))
+    var sp_out = volatile_get(schema_array(schema_string().raw).volatile().call(sp_in))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("case", JsVal.of_str(c.clone()))
+    p2.set_str("step", JsVal.of_int(2))
+    p2.set_str("op", JsVal.of_str("snapshot_freeze_errors_and_sparse"))
+    p2.set_str("group_list", group_snap.get_str("list"))
+    p2.set_str("group_frozen", JsVal.of_bool(group_snap.is_frozen()))
+    p2.set_str("list_frozen", JsVal.of_bool(group_snap.get_str("list").is_frozen()))
+    p2.set_str("push_mut_ok", JsVal.of_bool(push_mut_ok))
+    p2.set_str("group_keys", gkeys_arr)
+    p2.set_str("date_ok", JsVal.of_bool(date_ok))
+    p2.set_str("date_ve", JsVal.of_bool(date_ve))
+    p2.set_str("date_plain", JsVal.of_bool(date_plain))
+    p2.set_str("date_no_double_prefix", JsVal.of_bool(date_no_double_prefix))
+    p2.set_str("cyclic_top_ok", JsVal.of_bool(cyc_top_ok))
+    p2.set_str("cyclic_top_cycles", JsVal.of_bool(cyc_top_cycles))
+    p2.set_str("cyclic_box_ve", JsVal.of_bool(cyc_box_ve))
+    p2.set_str("cyclic_box_has_path", JsVal.of_bool(cyc_box_has_path))
+    p2.set_str("cyclic_box_cycles", JsVal.of_bool(cyc_box_cycles))
+    p2.set_str("sparse_len", JsVal.of_int(sp_out.arr_len()))
+    p2.set_str("sparse_0_in", JsVal.of_bool(sp_out.arr_has_slot(0)))
+    p2.set_str("sparse_2_in", JsVal.of_bool(sp_out.arr_has_slot(2)))
+    p2.set_str("sparse_2_val", sp_out.arr_get(2))
+    print("TRACE|" + js_json_stringify(p2))
+    print("CASE_PASS|" + c)
+}
+
+fn check_placement_fail(s Schema, needle Str, ok_out List<bool>, hit_out List<bool>) void {
+    var ok = true
+    var hit = false
+    try {
+        var _unused = s.call(JsVal.of_object())
+    } catch m {
+        ok = false
+        var e = take_thrown_error(m)
+        hit = e.get_str("message").as_str().contains(needle)
+    }
+    ok_out.push(ok)
+    hit_out.push(hit)
+}
+
+fn case_2_v02_seven_placements_and_shared_node_seen() void {
+    var c = "case_2_v02_seven_placements_and_shared_node_seen"
+    var oks = List<bool>.new()
+    var hits = List<bool>.new()
+
+    var d_arr = JsVal.of_object()
+    d_arr.set_str("items", schema_array(schema_string().volatile().raw).raw.share())
+    check_placement_fail(schema_object(d_arr), "items.*", oks, hits)
+
+    var d_dict = JsVal.of_object()
+    d_dict.set_str("items", schema_dict(schema_string().volatile().raw).raw.share())
+    check_placement_fail(schema_object(d_dict), "items.*", oks, hits)
+
+    var d_un_obj = JsVal.of_object()
+    d_un_obj.set_str("title", schema_string().volatile().raw.share())
+    var ulist = List<JsVal>.new()
+    ulist.push(schema_object(d_un_obj).raw)
+    ulist.push(schema_string().raw)
+    check_placement_fail(schema_union(ulist), "title", oks, hits)
+
+    var d_tup = JsVal.of_object()
+    var tlist = List<JsVal>.new()
+    tlist.push(schema_string().volatile().raw)
+    d_tup.set_str("items", schema_tuple(tlist).raw.share())
+    check_placement_fail(schema_object(d_tup), "items.0", oks, hits)
+
+    var d_int_obj = JsVal.of_object()
+    d_int_obj.set_str("title", schema_string().volatile().raw.share())
+    var ilist = List<JsVal>.new()
+    ilist.push(schema_object(d_int_obj).raw)
+    check_placement_fail(schema_intersect(ilist), "title", oks, hits)
+
+    var d_tf_obj = JsVal.of_object()
+    d_tf_obj.set_str("title", schema_string().volatile().raw.share())
+    check_placement_fail(schema_transform(schema_object(d_tf_obj).raw.share(), "id", false), "title", oks, hits)
+
+    var d_nes_in = JsVal.of_object()
+    d_nes_in.set_str("title", schema_string().volatile().raw.share())
+    var d_nes = JsVal.of_object()
+    d_nes.set_str("block", schema_object(d_nes_in).volatile().raw.share())
+    check_placement_fail(schema_object(d_nes), "block.title", oks, hits)
+
+    var d_skey = JsVal.of_object()
+    d_skey.set_str("d", schema_dict_with_key(schema_string().raw, schema_string().volatile().raw).raw.share())
+    check_placement_fail(schema_object(d_skey), "d.<key>", oks, hits)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("case", JsVal.of_str(c.clone()))
+    p1.set_str("step", JsVal.of_int(1))
+    p1.set_str("op", JsVal.of_str("seven_placements_and_skey"))
+    p1.set_str("arr_ok", JsVal.of_bool(oks.get(0)))
+    p1.set_str("arr_has_path", JsVal.of_bool(hits.get(0)))
+    p1.set_str("dict_ok", JsVal.of_bool(oks.get(1)))
+    p1.set_str("dict_has_path", JsVal.of_bool(hits.get(1)))
+    p1.set_str("union_ok", JsVal.of_bool(oks.get(2)))
+    p1.set_str("union_has_path", JsVal.of_bool(hits.get(2)))
+    p1.set_str("tuple_ok", JsVal.of_bool(oks.get(3)))
+    p1.set_str("tuple_has_path", JsVal.of_bool(hits.get(3)))
+    p1.set_str("intersect_ok", JsVal.of_bool(oks.get(4)))
+    p1.set_str("intersect_has_path", JsVal.of_bool(hits.get(4)))
+    p1.set_str("transform_ok", JsVal.of_bool(oks.get(5)))
+    p1.set_str("transform_has_path", JsVal.of_bool(hits.get(5)))
+    p1.set_str("nested_ok", JsVal.of_bool(oks.get(6)))
+    p1.set_str("nested_has_path", JsVal.of_bool(hits.get(6)))
+    p1.set_str("skey_ok", JsVal.of_bool(oks.get(7)))
+    p1.set_str("skey_has_path", JsVal.of_bool(hits.get(7)))
+    print("TRACE|" + js_json_stringify(p1))
+
+    // Step 2: shared volatile child node visited with blocked=false then blocked=true (and reversed)
+    var shared_vol = schema_string().volatile()
+    var lr_dict = JsVal.of_object()
+    lr_dict.set_str("left", shared_vol.raw.share())
+    var lr_arr = schema_array(shared_vol.raw.share())
+    lr_dict.set_str("right", lr_arr.raw.share())
+    var left_then_right = schema_object(lr_dict)
+
+    var rl_dict = JsVal.of_object()
+    var rl_arr = schema_array(shared_vol.raw.share())
+    rl_dict.set_str("right", rl_arr.raw.share())
+    rl_dict.set_str("left", shared_vol.raw.share())
+    var right_then_left = schema_object(rl_dict)
+
+    var lr_ok = true
+    var lr_ve = false
+    var lr_has_right = false
+    try {
+        var _unused1 = left_then_right.call(JsVal.of_object())
+    } catch m {
+        lr_ok = false
+        var e1 = take_thrown_error(m)
+        lr_ve = validation_error_is(e1.share())
+        lr_has_right = e1.get_str("message").as_str().contains("$.right.*")
+    }
+
+    var rl_ok = true
+    var rl_ve = false
+    var rl_has_right = false
+    try {
+        var _unused2 = right_then_left.call(JsVal.of_object())
+    } catch m {
+        rl_ok = false
+        var e2 = take_thrown_error(m)
+        rl_ve = validation_error_is(e2.share())
+        rl_has_right = e2.get_str("message").as_str().contains("$.right.*")
+    }
+
+    var ok_dict = JsVal.of_object()
+    ok_dict.set_str("a", shared_vol.raw.share())
+    ok_dict.set_str("b", shared_vol.raw.share())
+    var valid_shared_obj = schema_object(ok_dict)
+    var ok_in = JsVal.of_object()
+    ok_in.set_str("a", JsVal.of_str("alpha"))
+    var ok_out = valid_shared_obj.call(ok_in)
+    var same_child = valid_shared_obj.raw.get_str("dict").get_str("a").same_ref(valid_shared_obj.raw.get_str("dict").get_str("b"))
+
+    var ign_dict = JsVal.of_object()
+    ign_dict.set_str("items", schema_array(schema_string().volatile().raw).raw.share())
+    var ign_schema = schema_object(ign_dict)
+    var ign_ok = true
+    var ign_items = false
+    try {
+        var _unused3 = schema_resolve_with_ignore(JsVal.of_object(), ign_schema, SchemaOptions.empty(), (d JsVal, sc Schema) => true)
+    } catch m {
+        ign_ok = false
+        var ie = take_thrown_error(m)
+        ign_items = ie.get_str("message").as_str().contains("items.*")
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("case", JsVal.of_str(c.clone()))
+    p2.set_str("step", JsVal.of_int(2))
+    p2.set_str("op", JsVal.of_str("shared_node_blocked_seen_states"))
+    p2.set_str("lr_ok", JsVal.of_bool(lr_ok))
+    p2.set_str("lr_ve", JsVal.of_bool(lr_ve))
+    p2.set_str("lr_has_right", JsVal.of_bool(lr_has_right))
+    p2.set_str("rl_ok", JsVal.of_bool(rl_ok))
+    p2.set_str("rl_ve", JsVal.of_bool(rl_ve))
+    p2.set_str("rl_has_right", JsVal.of_bool(rl_has_right))
+    p2.set_str("valid_shared_a", volatile_get(ok_out.get_str("a")))
+    p2.set_str("valid_shared_b_undef", JsVal.of_bool(volatile_get(ok_out.get_str("b")).tag() == JsVal.of_undefined().tag()))
+    p2.set_str("valid_shared_same_node", JsVal.of_bool(same_child))
+    p2.set_str("ignore_still_rejects_ok", JsVal.of_bool(ign_ok))
+    p2.set_str("ignore_still_rejects_items", JsVal.of_bool(ign_items))
+    print("TRACE|" + js_json_stringify(p2))
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_repeat_lazy_metafree_date_and_role() void {
+    var c = "case_3_v03_repeat_lazy_metafree_date_and_role"
+
+    // Step 1: line 59 repeat wrapping, array/union wrapped volatile, distinct refs; line 67 role check
+    var repeat_ok = true
+    var repeat_ve = false
+    var repeat_name = ""
+    var repeat_msg = false
+    try {
+        var _unused = schema_string().volatile().volatile()
+    } catch m {
+        repeat_ok = false
+        var re = take_thrown_error(m)
+        repeat_ve = validation_error_is(re.share())
+        repeat_name = re.get_str("name").as_str()
+        repeat_msg = re.get_str("message").as_str().contains("already wrapped")
+    }
+
+    var arr_in = JsVal.of_array()
+    arr_in.arr_push(JsVal.of_str("a"))
+    var arr_vol = schema_array(schema_string().raw).volatile().call(arr_in)
+
+    var ul = List<JsVal>.new()
+    ul.push(schema_string().raw)
+    ul.push(schema_number().raw)
+    var union_vol = schema_union(ul).volatile().call(JsVal.of_int(1))
+
+    var str_vol = schema_string().volatile()
+    var ref1 = str_vol.call(JsVal.of_str("first"))
+    var ref2 = str_vol.call(JsVal.of_str("first"))
+
+    var sec_in = JsVal.of_object()
+    sec_in.set_str("apiKey", schema_string().role_only("secret").raw.share())
+    sec_in.set_str("title", schema_string().raw.share())
+    var sec_outer = JsVal.of_object()
+    sec_outer.set_str("block", schema_object(sec_in).volatile().raw.share())
+    var secret_schema = schema_object(sec_outer)
+    var secret_restored = schema_from_json_str(schema_to_json_str(secret_schema))
+    var rest_block = secret_restored.raw.get_str("dict").get_str("block")
+
+    var p1 = JsVal.of_object()
+    p1.set_str("case", JsVal.of_str(c.clone()))
+    p1.set_str("step", JsVal.of_int(1))
+    p1.set_str("op", JsVal.of_str("repeat_wrapping_distinct_and_role"))
+    p1.set_str("repeat_ok", JsVal.of_bool(repeat_ok))
+    p1.set_str("repeat_is_ve", JsVal.of_bool(repeat_ve))
+    p1.set_str("repeat_name", JsVal.of_str(repeat_name))
+    p1.set_str("repeat_msg", JsVal.of_bool(repeat_msg))
+    p1.set_str("arr_get", volatile_get(arr_vol))
+    p1.set_str("union_get", volatile_get(union_vol))
+    p1.set_str("distinct_refs", JsVal.of_bool(!ref1.same_ref(ref2)))
+    p1.set_str("restored_block_type", rest_block.get_str("type"))
+    p1.set_str("restored_block_volatile", rest_block.get_str("meta").get_str("volatile"))
+    p1.set_str("restored_apikey_role", rest_block.get_str("dict").get_str("apiKey").get_str("meta").get_str("role"))
+    print("TRACE|" + js_json_stringify(p1))
+
+    // Step 2: line 76 metadata-free serialized nodes; line 85 recursive lazy; line 146 z.date().volatile()
+    var plain_deser = Schema.from_options(js_json_parse("{\"type\":\"object\",\"dict\":{\"enabled\":{\"type\":\"boolean\"}}}"))
+    var plain_in = JsVal.of_object()
+    plain_in.set_str("enabled", JsVal.of_bool(true))
+    var plain_out = plain_deser.call(plain_in)
+
+    var dyn_nested_vol = Schema.from_options(js_json_parse("{\"type\":\"object\",\"dict\":{\"items\":{\"type\":\"array\",\"inner\":{\"type\":\"string\",\"meta\":{\"volatile\":true}}}}}"))
+    var dyn_in = JsVal.of_object()
+    dyn_in.set_str("items", JsVal.of_array())
+    var dyn_ok = true
+    var dyn_items = false
+    try {
+        var _unused2 = dyn_nested_vol.call(dyn_in)
+    } catch m {
+        dyn_ok = false
+        var de = take_thrown_error(m)
+        dyn_items = de.get_str("message").as_str().contains("items.*")
+    }
+
+    var t1_in = JsVal.of_object()
+    t1_in.set_str("name", JsVal.of_str("root"))
+    var t1_out = schema_resolve_with_lazy(t1_in, schema_lazy("tree"), SchemaOptions.empty(), false, tree_lazy_builder).value
+
+    var t2_in = JsVal.of_object()
+    t2_in.set_str("name", JsVal.of_str("root"))
+    var t2_ch = JsVal.of_array()
+    var t2_leaf = JsVal.of_object()
+    t2_leaf.set_str("name", JsVal.of_str("leaf"))
+    t2_ch.arr_push(t2_leaf)
+    t2_in.set_str("children", t2_ch)
+    var t2_out = schema_resolve_with_lazy(t2_in, schema_lazy("tree"), SchemaOptions.empty(), false, tree_lazy_builder).value
+
+    var lv_d = JsVal.of_object()
+    lv_d.set_str("lazy", schema_lazy("live_vol").raw.share())
+    var lazy_vol = schema_object(lv_d)
+
+    var lv_in1 = JsVal.of_object()
+    var lv_sub1 = JsVal.of_object()
+    lv_sub1.set_str("live", JsVal.of_str("value"))
+    lv_in1.set_str("lazy", lv_sub1)
+    var lv1_ok = true
+    var lv1_lazy = false
+    try {
+        var _unused3 = schema_resolve_with_lazy(lv_in1, clone_handle_in_spec(lazy_vol), SchemaOptions.empty(), false, tree_lazy_builder)
+    } catch m {
+        lv1_ok = false
+        var e1 = take_thrown_error(m)
+        lv1_lazy = e1.get_str("message").as_str().contains("$.lazy")
+    }
+
+    var lv2_ok = true
+    var lv2_lazy = false
+    try {
+        var _unused4 = schema_resolve_with_lazy(JsVal.of_object(), lazy_vol, SchemaOptions.empty(), false, tree_lazy_builder)
+    } catch m {
+        lv2_ok = false
+        var e2 = take_thrown_error(m)
+        lv2_lazy = e2.get_str("message").as_str().contains("$.lazy")
+    }
+
+    var dv_in = JsVal.of_object()
+    dv_in.set_str("when", schema_date().volatile().raw.share())
+    var dv_out = JsVal.of_object()
+    dv_out.set_str("block", schema_object(dv_in).raw.share())
+    var date_vol_schema = schema_object(dv_out)
+
+    var dv_bad = JsVal.of_object()
+    var dv_bad_blk = JsVal.of_object()
+    dv_bad_blk.set_str("when", JsVal.of_date(0))
+    dv_bad.set_str("block", dv_bad_blk)
+    var dv_ok = true
+    var dv_ve = false
+    var dv_path = false
+    try {
+        var _unused5 = date_vol_schema.call(dv_bad)
+    } catch m {
+        dv_ok = false
+        var dve = take_thrown_error(m)
+        dv_ve = validation_error_is(dve.share())
+        dv_path = dve.get_str("message").as_str().contains("$.block.when")
+    }
+
+    var dv_empty = JsVal.of_object()
+    dv_empty.set_str("block", JsVal.of_object())
+    var dv_abs = volatile_get(date_vol_schema.call(dv_empty).get_str("block").get_str("when"))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("case", JsVal.of_str(c.clone()))
+    p2.set_str("step", JsVal.of_int(2))
+    p2.set_str("op", JsVal.of_str("metafree_lazy_and_date_volatile"))
+    p2.set_str("plain_deser", plain_out)
+    p2.set_str("dyn_nested_ok", JsVal.of_bool(dyn_ok))
+    p2.set_str("dyn_nested_has_items", JsVal.of_bool(dyn_items))
+    p2.set_str("tree_root", t1_out)
+    p2.set_str("tree_leaf", t2_out)
+    p2.set_str("lazy_vol_err1_ok", JsVal.of_bool(lv1_ok))
+    p2.set_str("lazy_vol_err1_lazy", JsVal.of_bool(lv1_lazy))
+    p2.set_str("lazy_vol_err2_ok", JsVal.of_bool(lv2_ok))
+    p2.set_str("lazy_vol_err2_lazy", JsVal.of_bool(lv2_lazy))
+    p2.set_str("date_vol_ok", JsVal.of_bool(dv_ok))
+    p2.set_str("date_vol_ve", JsVal.of_bool(dv_ve))
+    p2.set_str("date_vol_path", JsVal.of_bool(dv_path))
+    p2.set_str("date_vol_absent_undef", JsVal.of_bool(dv_abs.tag() == JsVal.of_undefined().tag()))
+    print("TRACE|" + js_json_stringify(p2))
+    print("CASE_PASS|" + c)
+}
+
+fn clone_handle_in_spec(s Schema) Schema {
+    return Schema { raw: s.raw.share(), uid_val: s.uid_val }
+}
+
+fn case_4_v04_line99_config_deep_equal_and_121_133() void {
+    var c = "case_4_v04_line99_config_deep_equal_and_121_133"
+    var cfg = build_config()
+
+    var in_a = JsVal.of_object()
+    in_a.set_str("title", JsVal.of_str("a"))
+    var in_b = JsVal.of_object()
+    in_b.set_str("title", JsVal.of_str("b"))
+    var in_fix = JsVal.of_object()
+    in_fix.set_str("fixed", JsVal.of_str("changed"))
+
+    var first = cfg.call(in_a)
+    var second = cfg.call(in_b)
+    var changed_fixed = cfg.call(in_fix)
+
+    var cyc1 = JsVal.of_object()
+    cyc1.set_str("self", cyc1.share())
+    var cyc2 = JsVal.of_object()
+    cyc2.set_str("self", cyc2.share())
+
+    var b1 = List<int>.new()
+    b1.push(1)
+    var b2 = List<int>.new()
+    b2.push(2)
+
+    var un_arr = JsVal.of_array()
+    un_arr.arr_push(JsVal.of_undefined())
+    var nl_arr = JsVal.of_array()
+    nl_arr.arr_push(JsVal.of_null())
+
+    // Line 121 volatileEntries
+    var ref_in = JsVal.of_object()
+    ref_in.set_str("nested", JsVal.of_str("value"))
+    var ref_v = create_volatile(ref_in)
+    var shared_box = JsVal.of_object_null_proto()
+    shared_box.set_str("live", ref_v.share())
+    var elist = JsVal.of_array()
+    elist.arr_push(shared_box.share())
+    elist.arr_push(shared_box)
+    var ent_cfg = JsVal.of_object()
+    ent_cfg.set_str("list", elist)
+    ent_cfg.set_str("opaque", JsVal.of_url("https://example.com"))
+    ent_cfg.set_str("plain", JsVal.of_str("value"))
+    ent_cfg.set_str("self", ent_cfg.share())
+
+    var entries = volatile_entries(ent_cfg)
+    var self_entries = volatile_entries(ref_v.share())
+
+    var ent_paths_js = JsVal.of_array()
+    var ei = 0
+    while ei < entries.len() {
+        var ep = volatile_entry_path(entries, ei)
+        var ep_js = JsVal.of_array()
+        var pi = 0
+        while pi < ep.len() {
+            ep_js.arr_push(JsVal.of_str(ep.get(pi).clone()))
+            pi = pi + 1
+        }
+        ent_paths_js.arr_push(ep_js)
+        ei = ei + 1
+    }
+    var ent_same_ref = false
+    if entries.len() == 2 {
+        var r0 = volatile_entry_ref(entries, 0)
+        var r1 = volatile_entry_ref(entries, 1)
+        ent_same_ref = r0.same_ref(ref_v.share()) && r1.same_ref(ref_v.share())
+    }
+
+    var self_paths_js = JsVal.of_array()
+    var si = 0
+    while si < self_entries.len() {
+        var sp = volatile_entry_path(self_entries, si)
+        var sp_js = JsVal.of_array()
+        var sj = 0
+        while sj < sp.len() {
+            sp_js.arr_push(JsVal.of_str(sp.get(sj).clone()))
+            sj = sj + 1
+        }
+        self_paths_js.arr_push(sp_js)
+        si = si + 1
+    }
+
+    // Line 133 sparse slots
+    var sparse = JsVal.of_sparse_array(1)
+    var empty_arr = JsVal.of_array()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("case", JsVal.of_str(c.clone()))
+    p1.set_str("step", JsVal.of_int(1))
+    p1.set_str("op", JsVal.of_str("line99_line121_line133_parity"))
+    p1.set_str("eq_ab", JsVal.of_bool(deep_equal(first.share(), second, true)))
+    p1.set_str("eq_fixed", JsVal.of_bool(deep_equal(first.share(), changed_fixed, true)))
+    p1.set_str("eq_ref_str", JsVal.of_bool(deep_equal(first.get_str("title"), JsVal.of_str("a"), true)))
+    p1.set_str("eq_str_ref", JsVal.of_bool(deep_equal(JsVal.of_str("a"), first.get_str("title"), true)))
+    p1.set_str("eq_undef_null_strict", JsVal.of_bool(deep_equal(un_arr.share(), nl_arr.share(), true)))
+    p1.set_str("eq_undef_null_loose", JsVal.of_bool(deep_equal_loose(un_arr.share(), nl_arr.share())))
+    p1.set_str("eq_date", JsVal.of_bool(deep_equal(JsVal.of_date(0), JsVal.of_date(0), true)))
+    p1.set_str("eq_regexp", JsVal.of_bool(deep_equal(JsVal.of_regexp("a", "g"), JsVal.of_regexp("a", "i"), true)))
+    p1.set_str("eq_url_diff", JsVal.of_bool(deep_equal(JsVal.of_url("https://a.example"), JsVal.of_url("https://b.example"), true)))
+    p1.set_str("eq_url_norm", JsVal.of_bool(deep_equal(JsVal.of_url("https://EXAMPLE.com:443/"), JsVal.of_url("https://example.com"), true)))
+    p1.set_str("eq_buf", JsVal.of_bool(deep_equal(JsVal.of_array_buffer(b1), JsVal.of_array_buffer(b2), true)))
+    p1.set_str("eq_cycles", JsVal.of_bool(deep_equal(cyc1, cyc2, true)))
+    p1.set_str("ent_paths", ent_paths_js)
+    p1.set_str("ent_same_ref", JsVal.of_bool(ent_same_ref))
+    p1.set_str("self_ent_paths", self_paths_js)
+    p1.set_str("sp_undef_strict", JsVal.of_bool(deep_equal(sparse.share(), un_arr.share(), true)))
+    p1.set_str("undef_sp_strict", JsVal.of_bool(deep_equal(un_arr, sparse.share(), true)))
+    p1.set_str("sp_null_strict", JsVal.of_bool(deep_equal(sparse.share(), nl_arr.share(), true)))
+    p1.set_str("sp_null_loose", JsVal.of_bool(deep_equal_loose(sparse.share(), nl_arr)))
+    p1.set_str("sp_empty_strict", JsVal.of_bool(deep_equal(sparse, empty_arr, true)))
+    print("TRACE|" + js_json_stringify(p1))
+    print("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_config_defaults_simplify_autofix_and_freeze()
+    case_2_v02_seven_placements_and_shared_node_seen()
+    case_3_v03_repeat_lazy_metafree_date_and_role()
+    case_4_v04_line99_config_deep_equal_and_121_133()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}
