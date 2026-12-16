@@ -1,0 +1,1092 @@
+use cosmokit.index.JsVal
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.is_nullable
+use cosmokit.index.js_get_prototype_of
+use cosmokit.index.js_number_to_string
+
+use cordis.utils.JsCallable
+use cordis.utils.register_js_function
+use cordis.utils.get_traceable
+use cordis.utils.proxy_has
+use cordis.utils.proxy_get
+use cordis.utils.proxy_set
+use cordis.utils.proxy_apply
+use cordis.utils.throw_js_val
+use cordis.utils.throw_plain_error
+use cordis.utils.take_thrown_val
+use cordis.utils.new_error_with_stack
+use cordis.utils.JsThenable
+use cordis.utils.sym_shadow
+use cordis.utils.sym_caller
+use cordis.utils.sym_tracker
+
+use cordis.context.Context
+use cordis.context.context_is
+use cordis.context.context_filter
+use cordis.context.context_isolate
+use cordis.context.context_intercept
+use cordis.reflect.ReflectService
+use cordis.events.EventsService
+use cordis.events.is_bailed
+use cordis.logger.LoggerLevel
+use cordis.logger.Logger
+use cordis.logger.LoggerService
+use cordis.logger.c16
+use cordis.logger.c256
+
+fn tag_undef() int { return JsVal.of_undefined().tag() }
+fn tag_int() int { return JsVal.of_int(0).tag() }
+fn tag_str() int { return JsVal.of_str("").tag() }
+
+fn json_str(s Str) Str {
+    var out = "\""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "\"" { out = out + "\\\"" }
+        else if ch == "\\" { out = out + "\\\\" }
+        else if ch == "\n" { out = out + "\\n" }
+        else if ch == "\r" { out = out + "\\r" }
+        else if ch == "\t" { out = out + "\\t" }
+        else if ch == "\u{001B}" { out = out + "\\u001b" }
+        else { out = out + ch }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn json_bool(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn json_bool_arr(xs List<bool>) Str {
+    var out = "["
+    var i = 0
+    while i < xs.len() {
+        if i > 0 { out = out + "," }
+        out = out + json_bool(xs.get(i))
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn json_int_arr(xs List<int>) Str {
+    var out = "["
+    var i = 0
+    while i < xs.len() {
+        if i > 0 { out = out + "," }
+        out = out + xs.get(i).to(Str)
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn json_str_arr(xs List<Str>) Str {
+    var out = "["
+    var i = 0
+    while i < xs.len() {
+        if i > 0 { out = out + "," }
+        out = out + json_str(xs.get(i).clone())
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn emit_trace(json_body Str) void {
+    print("TRACE|" + json_body)
+}
+
+fn case_pass(name Str) void {
+    print("CASE_PASS|" + name)
+}
+
+// ============================================================================
+// Callbacks for tests
+// ============================================================================
+
+type ConstStrFn as JsCallable {
+    val Str
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_str(.val.clone())
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ConstStrFn { val: .val.clone() }
+        return c
+    }
+}
+
+type ConstNumFn as JsCallable {
+    val int
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_int(.val)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ConstNumFn { val: .val }
+        return c
+    }
+}
+
+type ConstBoolFn as JsCallable {
+    val bool
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_bool(.val)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ConstBoolFn { val: .val }
+        return c
+    }
+}
+
+type StoreGetFn as JsCallable {
+    box_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var bx = JsVal { raw: .box_raw }
+        return bx.arr_get(0)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StoreGetFn { box_raw: .box_raw }
+        return c
+    }
+}
+
+type StoreSetFn as JsCallable {
+    box_raw dynamic
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var bx = JsVal { raw: .box_raw }
+        if args.len() > 0 {
+            bx.arr_set(0, args.get(0).share())
+        }
+        return JsVal.of_bool(true)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StoreSetFn { box_raw: .box_raw }
+        return c
+    }
+}
+
+type MultMethodFn as JsCallable {
+    pad int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var v = proxy_get(this_arg.share(), JsKey.str("val"), this_arg.share())
+        var k = 0
+        if args.len() > 0 && args.get(0).tag() == tag_int() {
+            k = args.get(0).as_int()
+        }
+        return JsVal.of_int(v.as_int() * k)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MultMethodFn { pad: 0 }
+        return c
+    }
+}
+
+type BindCheckFn as JsCallable {
+    pad int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var item = args.get(0).share()
+        var x = proxy_get(item.share(), JsKey.str("x"), item.share()).as_int()
+        var caller = proxy_get(item.share(), JsKey.sym(sym_caller()), item.share())
+        if context_is(caller) {
+            return JsVal.of_int(x + 100)
+        }
+        return JsVal.of_int(x)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = BindCheckFn { pad: 0 }
+        return c
+    }
+}
+
+type DispatchRecordFn as JsCallable {
+    arr_raw dynamic
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var arr = JsVal { raw: .arr_raw }
+        var mode = args.get(0).as_str()
+        var ev = args.get(1).share()
+        var lbl = ""
+        if ev.tag() == tag_str() {
+            lbl = ev.as_str()
+        } else {
+            lbl = ev.as_sym().label()
+        }
+        arr.arr_push(JsVal.of_str(mode + ":" + lbl))
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DispatchRecordFn { arr_raw: .arr_raw }
+        return c
+    }
+}
+
+type AddOneFn as JsCallable {
+    pad int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return JsVal.of_int(args.get(0).as_int() + 1)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AddOneFn { pad: 0 }
+        return c
+    }
+}
+
+type NullRecvFn as JsCallable {
+    arr_raw dynamic
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var arr = JsVal { raw: .arr_raw }
+        var prefix = "other"
+        if this_arg.tag() == JsVal.of_null().tag() {
+            prefix = "null"
+        }
+        var v = args.get(0).as_int()
+        arr.arr_push(JsVal.of_str(prefix + ":" + v.to(Str)))
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = NullRecvFn { arr_raw: .arr_raw }
+        return c
+    }
+}
+
+type PushTagFn as JsCallable {
+    arr_raw dynamic
+    tag Str
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var arr = JsVal { raw: .arr_raw }
+        arr.arr_push(JsVal.of_str(.tag.clone()))
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PushTagFn { arr_raw: .arr_raw, tag: .tag.clone() }
+        return c
+    }
+}
+
+type FilterByTagFn as JsCallable {
+    want Str
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var t = args.get(0).share()
+        var tg = proxy_get(t.share(), JsKey.str("tag"), t.share())
+        return JsVal.of_bool(tg.tag() == tag_str() && tg.as_str() == .want)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FilterByTagFn { want: .want.clone() }
+        return c
+    }
+}
+
+type ReturnNullFn as JsCallable {
+    pad int
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal { return JsVal.of_null() }
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReturnNullFn { pad: 0 }
+        return c
+    }
+}
+
+type ReturnUndefFn as JsCallable {
+    pad int
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal { return JsVal.of_undefined() }
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReturnUndefFn { pad: 0 }
+        return c
+    }
+}
+
+type WfStepFn as JsCallable {
+    order_raw dynamic
+    tag Str
+    prefix Str
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var ord = JsVal { raw: .order_raw }
+        ord.arr_push(JsVal.of_str(.tag.clone()))
+        var next_fn = args.get(1).share()
+        var nres = proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new())
+        return JsVal.of_str(.prefix + nres.as_str())
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WfStepFn { order_raw: .order_raw, tag: .tag.clone(), prefix: .prefix.clone() }
+        return c
+    }
+}
+
+type WfDupFn as JsCallable {
+    pad int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var next_fn = args.get(0).share()
+        var _a = proxy_apply(next_fn.share(), JsVal.of_undefined(), List<JsVal>.new())
+        var _b = proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new())
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WfDupFn { pad: 0 }
+        return c
+    }
+}
+
+type IncCounterFn as JsCallable {
+    box_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var bx = JsVal { raw: .box_raw }
+        var cur = bx.arr_get(0).as_int()
+        bx.arr_set(0, JsVal.of_int(cur + 1))
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = IncCounterFn { box_raw: .box_raw }
+        return c
+    }
+}
+
+type SerialAsyncFalseFn as JsCallable {
+    pad int
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsThenable.resolved(JsVal.of_bool(false)).to_js()
+    }
+    fn clone_cb() JsCallable {
+        var c JsCallable = SerialAsyncFalseFn { pad: 0 }
+        return c
+    }
+}
+
+type SerialAsyncHitFn as JsCallable {
+    pad int
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var n = args.get(0).as_int()
+        return JsThenable.resolved(JsVal.of_str("ser-" + n.to(Str))).to_js()
+    }
+    fn clone_cb() JsCallable {
+        var c JsCallable = SerialAsyncHitFn { pad: 0 }
+        return c
+    }
+}
+
+type ThrowErrFn as JsCallable {
+    msg Str
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        throw_plain_error("Error", .msg.clone())
+        return JsVal.of_undefined()
+    }
+    fn clone_cb() JsCallable {
+        var c JsCallable = ThrowErrFn { msg: .msg.clone() }
+        return c
+    }
+}
+
+type RejectErrFn as JsCallable {
+    msg Str
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsThenable.reject_with(new_error_with_stack(.msg.clone(), "Error: " + .msg.clone() + "\n    at t:1:1")).to_js()
+    }
+    fn clone_cb() JsCallable {
+        var c JsCallable = RejectErrFn { msg: .msg.clone() }
+        return c
+    }
+}
+
+type CustomExportFn as JsCallable {
+    arr_raw dynamic
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var arr = JsVal { raw: .arr_raw }
+        var msg = args.get(0).share()
+        var sn = msg.get_str("sn").as_int().to(Str)
+        var nm = msg.get_str("name").as_str()
+        var tp = msg.get_str("type").as_str()
+        var lv = msg.get_str("level").as_int().to(Str)
+        var a0 = msg.get_str("args").arr_get(0)
+        var txt = ""
+        if a0.tag() == tag_str() {
+            txt = a0.as_str()
+        } else {
+            var mv = a0.get_str("message")
+            if mv.tag() == tag_str() { txt = mv.as_str() }
+        }
+        arr.arr_push(JsVal.of_str(sn + ":" + nm + ":" + tp + ":" + lv + ":" + txt))
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CustomExportFn { arr_raw: .arr_raw }
+        return c
+    }
+}
+
+fn read_str_arr(js_arr JsVal) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    while i < js_arr.arr_len() {
+        out.push(js_arr.arr_get(i).as_str())
+        i = i + 1
+    }
+    return out
+}
+
+// ============================================================================
+// Test cases matching cordis-core.ts verbatim
+// ============================================================================
+
+fn case_1_v01_context_brand_extend_isolate_intercept() void {
+    var c = "case_1_v01_context_brand_extend_isolate_intercept"
+    var ctx = Context.new()
+    var m1 = JsVal.of_object()
+    m1.set_str("tag", JsVal.of_str("c1"))
+    var ext1 = ctx.extend(m1)
+
+    var plain_brand = JsVal.of_object()
+    plain_brand.set_prop(JsKey.sym(JsSymbol.for_key("cordis.is")), JsVal.of_bool(true))
+
+    var is_ctx = context_is(ctx.js_val.share())
+    var is_ext = context_is(ext1.js_val.share())
+    var is_plain = context_is(plain_brand)
+    var is_null = context_is(JsVal.of_null())
+    var is_num = context_is(JsVal.of_int(42))
+    var same_root = ctx.root().js_val.same_ref(ctx.js_val.share())
+    var ext_root_same = ext1.root().js_val.same_ref(ctx.js_val.share())
+    var root_disp_len = ctx.fiber_disposable_count()
+    var has_on = ctx.has_prop("on")
+    var has_emit = ctx.has_prop("emit")
+    var has_provide = ctx.has_prop("provide")
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"context_brand_root_and_disposables\"" +
+        ",\"is_ctx\":" + json_bool(is_ctx) +
+        ",\"is_ext\":" + json_bool(is_ext) +
+        ",\"is_plain_brand\":" + json_bool(is_plain) +
+        ",\"is_null\":" + json_bool(is_null) +
+        ",\"is_num\":" + json_bool(is_num) +
+        ",\"same_root\":" + json_bool(same_root) +
+        ",\"ext_root_same\":" + json_bool(ext_root_same) +
+        ",\"root_disp_len\":" + root_disp_len.to(Str) +
+        ",\"has_on\":" + json_bool(has_on) +
+        ",\"has_emit\":" + json_bool(has_emit) +
+        ",\"has_provide\":" + json_bool(has_provide) + "}")
+
+    var mb = JsVal.of_object()
+    mb.set_str("role", JsVal.of_str("useSite"))
+    var use_base = ctx.extend(mb)
+    var sh_wrap = JsVal.of_object_with_proto(use_base.js_val.share())
+    sh_wrap.set_prop(JsKey.sym(sym_shadow()), ctx.js_val.share())
+    var ext_fn = proxy_get(sh_wrap.share(), JsKey.str("extend"), sh_wrap.share())
+    var extra_meta = JsVal.of_object()
+    extra_meta.set_str("extra", JsVal.of_int(9))
+    var ext_args = List<JsVal>.new()
+    ext_args.push(extra_meta.share())
+    var ext_shadow = proxy_apply(ext_fn, sh_wrap, ext_args)
+    var unwrapped = get_traceable(ext_shadow.share(), ext_shadow.share())
+    var un_extra = proxy_get(unwrapped.share(), JsKey.str("extra"), unwrapped.share()).as_int()
+    var own_sh_slot = ext_shadow.find_own_entry_slot(JsKey.sym(sym_shadow()))
+    var pres_shadow = own_sh_slot >= 0 && ext_shadow.prop_own_value(JsKey.sym(sym_shadow())).same_ref(ctx.js_val.share())
+
+    var lbl = JsSymbol.unique("db")
+    var isoA = ctx.isolate("db", lbl)
+    var isoB = ctx.isolate("db", lbl)
+    var isoFresh = ctx.isolate_fresh("db")
+
+    var isoA_map = isoA.get_sym(context_isolate())
+    var isoB_map = isoB.get_sym(context_isolate())
+    var isoF_map = isoFresh.get_sym(context_isolate())
+    var sA = proxy_get(isoA_map.share(), JsKey.str("db"), isoA_map.share()).as_sym()
+    var sB = proxy_get(isoB_map.share(), JsKey.str("db"), isoB_map.share()).as_sym()
+    var sF = proxy_get(isoF_map.share(), JsKey.str("db"), isoF_map.share()).as_sym()
+    var ctx_iso = ctx.get_sym(context_isolate())
+    var parent_iso_clean = !proxy_has(ctx_iso, JsKey.str("db"))
+
+    var cfg1 = JsVal.of_object()
+    cfg1.set_str("level", JsVal.of_int(3))
+    var cfg2 = JsVal.of_object()
+    cfg2.set_str("name", JsVal.of_str("sub"))
+    var int1 = ctx.intercept("logger", cfg1)
+    var int2 = int1.intercept("logger", cfg2)
+
+    var ctx_int = ctx.get_sym(context_intercept())
+    var parent_int_clean = !proxy_has(ctx_int, JsKey.str("logger"))
+    var int1_map = int1.get_sym(context_intercept())
+    var int2_map = int2.get_sym(context_intercept())
+    var int1_lvl = proxy_get(int1_map, JsKey.str("logger"), JsVal.of_undefined()).get_str("level").as_int()
+    var int2_name = proxy_get(int2_map.share(), JsKey.str("logger"), JsVal.of_undefined()).get_str("name").as_str()
+    var int2_proto = js_get_prototype_of(int2_map)
+    var int2_p_lvl = proxy_get(int2_proto, JsKey.str("logger"), JsVal.of_undefined()).get_str("level").as_int()
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"extend_shadow_isolate_intercept\"" +
+        ",\"unwrapped_extra\":" + un_extra.to(Str) +
+        ",\"preserved_shadow\":" + json_bool(pres_shadow) +
+        ",\"iso_join\":" + json_bool(sA.equals(sB)) +
+        ",\"iso_fresh_diff\":" + json_bool(!sA.equals(sF)) +
+        ",\"parent_iso_clean\":" + json_bool(parent_iso_clean) +
+        ",\"parent_int_clean\":" + json_bool(parent_int_clean) +
+        ",\"int1_level\":" + int1_lvl.to(Str) +
+        ",\"int2_name\":" + json_str(int2_name) +
+        ",\"int2_proto_level\":" + int2_p_lvl.to(Str) + "}")
+
+    case_pass(c)
+}
+
+fn case_2_v02_reflect_provide_accessor_mixin_proxy() void {
+    var c = "case_2_v02_reflect_provide_accessor_mixin_proxy"
+    var ctx = Context.new()
+    var _sp1 = ctx.set_prop("_priv", JsVal.of_int(11))
+    var _sp2 = ctx.set_prop("0", JsVal.of_str("zero"))
+    var _sp3 = ctx.set_prop("-5", JsVal.of_str("neg"))
+
+    var refl = ctx.reflect()
+    var db1 = JsVal.of_object()
+    db1.set_str("kind", JsVal.of_str("pg"))
+    var pcb1 JsCallable = ConstStrFn { val: "pong" }
+    db1.set_str("ping", register_js_function("ping", 0, false, JsVal.of_undefined(), pcb1))
+    var disp_db = refl.provide("db", db1)
+
+    var dup_msg = ""
+    try {
+        var db_dup = JsVal.of_object()
+        db_dup.set_str("kind", JsVal.of_str("mysql"))
+        var _ddup = refl.provide("db", db_dup)
+    } catch m {
+        dup_msg = take_thrown_val(m).get_str("message").as_str()
+    }
+
+    var unprov_msg = ""
+    try {
+        var _s = refl.set("missing", JsVal.of_int(1))
+    } catch m2 {
+        unprov_msg = take_thrown_val(m2).get_str("message").as_str()
+    }
+
+    var db2 = JsVal.of_object()
+    db2.set_str("kind", JsVal.of_str("sqlite"))
+    var pcb2 JsCallable = ConstStrFn { val: "ok" }
+    db2.set_str("ping", register_js_function("ping", 0, false, JsVal.of_undefined(), pcb2))
+    var _ok = refl.set("db", db2)
+    var after_set_kind = ctx.get_prop("db").get_str("kind").as_str()
+    var in_before_disp = ctx.has_prop("db")
+    var _u1 = proxy_apply(disp_db, JsVal.of_undefined(), List<JsVal>.new())
+    var after_disp_undef = refl.get("db", false).tag() == tag_undef()
+
+    var acc_box = JsVal.of_array()
+    acc_box.arr_push(JsVal.of_int(5))
+    var acc_opts = JsVal.of_object()
+    var gcb JsCallable = StoreGetFn { box_raw: acc_box.raw }
+    var scb JsCallable = StoreSetFn { box_raw: acc_box.raw }
+    acc_opts.set_str("get", register_js_function("get", 0, false, JsVal.of_undefined(), gcb))
+    acc_opts.set_str("set", register_js_function("set", 0, false, JsVal.of_undefined(), scb))
+    var disp_acc = refl.accessor("acc", acc_opts)
+    var acc_read1 = ctx.get_prop("acc").as_int()
+    var _sa = ctx.set_prop("acc", JsVal.of_int(42))
+    var acc_read2 = ctx.get_prop("acc").as_int()
+
+    var ro_opts = JsVal.of_object()
+    var rcb JsCallable = ConstNumFn { val: 99 }
+    ro_opts.set_str("get", register_js_function("get", 0, false, JsVal.of_undefined(), rcb))
+    var disp_ro = refl.accessor("roAcc", ro_opts)
+    var ro_set_ok = ctx.set_prop("roAcc", JsVal.of_int(100))
+
+    var conflict_msg = ""
+    try {
+        var _dc = refl.provide("acc", JsVal.of_int(1))
+    } catch m3 {
+        conflict_msg = take_thrown_val(m3).get_str("message").as_str()
+    }
+    var _u2 = proxy_apply(disp_acc, JsVal.of_undefined(), List<JsVal>.new())
+    var _u3 = proxy_apply(disp_ro, JsVal.of_undefined(), List<JsVal>.new())
+
+    var disp_lz = refl.provide("01", JsVal.of_str("lz"))
+    var lz_v = ctx.get_prop("01")
+    var lz_prov = lz_v.tag() == tag_str() && lz_v.as_str() == "lz"
+    var _ulz = proxy_apply(disp_lz, JsVal.of_undefined(), List<JsVal>.new())
+
+    var priv_val = ctx.get_prop("_priv").as_int()
+    var zero_val = ctx.get_prop("0").as_str()
+    var neg_val = ctx.get_prop("-5").as_str()
+    var lz_undef = ctx.get_prop("01").tag() == tag_undef()
+    var po_undef = ctx.get_prop("+1").tag() == tag_undef()
+    var fl_undef = ctx.get_prop("1.5").tag() == tag_undef()
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"special_props_provide_and_accessor\"" +
+        ",\"priv_val\":" + priv_val.to(Str) +
+        ",\"zero_val\":" + json_str(zero_val) +
+        ",\"neg_val\":" + json_str(neg_val) +
+        ",\"leading_zero_prov\":" + json_bool(lz_prov) +
+        ",\"leading_zero_undef\":" + json_bool(lz_undef) +
+        ",\"plus_one_undef\":" + json_bool(po_undef) +
+        ",\"float_undef\":" + json_bool(fl_undef) +
+        ",\"in_before_disp\":" + json_bool(in_before_disp) +
+        ",\"dup_msg\":" + json_str(dup_msg) +
+        ",\"unprov_msg\":" + json_str(unprov_msg) +
+        ",\"after_set_kind\":" + json_str(after_set_kind) +
+        ",\"after_disp_undef\":" + json_bool(after_disp_undef) +
+        ",\"acc_read1\":" + acc_read1.to(Str) +
+        ",\"acc_read2\":" + acc_read2.to(Str) +
+        ",\"ro_set_ok\":" + json_bool(ro_set_ok) +
+        ",\"conflict_msg\":" + json_str(conflict_msg) + "}")
+
+    var msvc = JsVal.of_object()
+    msvc.set_str("val", JsVal.of_int(10))
+    var mcb JsCallable = MultMethodFn { pad: 0 }
+    msvc.set_str("mult", register_js_function("mult", 0, false, JsVal.of_undefined(), mcb))
+    var disp_math = refl.provide("mathSvc", msvc)
+
+    var marr = JsVal.of_array()
+    marr.arr_push(JsVal.of_str("mult"))
+    var disp_mix_arr = refl.mixin(JsVal.of_str("mathSvc"), marr)
+
+    var mmap = JsVal.of_object()
+    mmap.set_str("val", JsVal.of_str("mathVal"))
+    var disp_mix_map = refl.mixin(JsVal.of_str("mathSvc"), mmap)
+
+    var mult_fn = ctx.get_prop("mult")
+    var ma = List<JsVal>.new()
+    ma.push(JsVal.of_int(3))
+    var mix_mult = proxy_apply(mult_fn, JsVal.of_undefined(), ma).as_int()
+    var mix_val = ctx.get_prop("mathVal").as_int()
+    var in_mix = ctx.has_prop("mult") && ctx.has_prop("mathVal")
+
+    var tr_arg = JsVal.of_object()
+    tr_arg.set_str("x", JsVal.of_int(7))
+    var tk = JsVal.of_object()
+    tk.set_str("property", JsVal.of_str("ctx"))
+    tr_arg.set_prop(JsKey.sym(sym_tracker()), tk)
+    tr_arg.set_str("ctx", ctx.js_val.share())
+    var bcb JsCallable = BindCheckFn { pad: 0 }
+    var bfn = refl.bind(register_js_function("check", 0, false, JsVal.of_undefined(), bcb))
+    var bargs = List<JsVal>.new()
+    bargs.push(tr_arg.share())
+    var bound_res = proxy_apply(bfn, JsVal.of_undefined(), bargs).as_int()
+
+    var _d1 = proxy_apply(disp_mix_arr, JsVal.of_undefined(), List<JsVal>.new())
+    var _d2 = proxy_apply(disp_mix_map, JsVal.of_undefined(), List<JsVal>.new())
+    var _d3 = proxy_apply(disp_math, JsVal.of_undefined(), List<JsVal>.new())
+    var in_after = !ctx.has_prop("mult") && !ctx.has_prop("mathVal")
+
+    var ev_obj = ctx.get_prop("events")
+    var rf_obj = ctx.get_prop("reflect")
+    var has_ev = proxy_get(ev_obj.share(), JsKey.str("emit"), ev_obj.share()).tag() == JsVal.of_func(0, "").tag()
+    var has_rf = proxy_get(rf_obj.share(), JsKey.str("provide"), rf_obj.share()).tag() == JsVal.of_func(0, "").tag()
+    var lg_obj = ctx.get_prop("logger")
+    var fn_tag = JsVal.of_func(0, "").tag()
+    var has_lg_fn = lg_obj.tag() == fn_tag
+    var has_lg_exp = proxy_get(lg_obj.share(), JsKey.str("exporter"), lg_obj.share()).tag() == fn_tag
+    var has_lg = has_lg_fn && has_lg_exp
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"mixin_trace_and_bind\"" +
+        ",\"mix_mult\":" + mix_mult.to(Str) +
+        ",\"mix_val\":" + mix_val.to(Str) +
+        ",\"in_mix\":" + json_bool(in_mix) +
+        ",\"in_after_disp\":" + json_bool(in_after) +
+        ",\"bound_res\":" + bound_res.to(Str) +
+        ",\"is_Events\":" + json_bool(has_ev) +
+        ",\"is_Reflect\":" + json_bool(has_rf) +
+        ",\"is_LoggerSvc\":" + json_bool(has_lg) + "}")
+
+    case_pass(c)
+}
+
+fn case_3_v03_events_modes_symbols_filter_and_errors() void {
+    var c = "case_3_v03_events_modes_symbols_filter_and_errors"
+    var ctx = Context.new()
+    var ev = ctx.events()
+
+    var bflags = List<bool>.new()
+    bflags.push(is_bailed(JsVal.of_int(0)))
+    bflags.push(is_bailed(JsVal.of_str("")))
+    bflags.push(is_bailed(JsVal.of_nan()))
+    bflags.push(is_bailed(JsVal.of_bool(true)))
+    bflags.push(is_bailed(JsVal.of_bool(false)))
+    bflags.push(is_bailed(JsVal.of_null()))
+    bflags.push(is_bailed(JsVal.of_undefined()))
+
+    var disp_arr = JsVal.of_array()
+    var dcb JsCallable = DispatchRecordFn { arr_raw: disp_arr.raw }
+    var d_disp = ev.on(JsVal.of_str("internal/dispatch"), register_js_function("disp", 0, false, JsVal.of_undefined(), dcb), JsVal.of_undefined())
+    var sym_ev = JsVal.of_symbol(JsSymbol.for_key("cordis.test.symEv"))
+    var acb JsCallable = AddOneFn { pad: 0 }
+    var d_sym = ev.on(sym_ev.share(), register_js_function("sym", 0, false, JsVal.of_undefined(), acb), JsVal.of_undefined())
+
+    var eargs1 = List<JsVal>.new()
+    eargs1.push(JsVal.of_str("pub/a"))
+    eargs1.push(JsVal.of_int(1))
+    ev.emit(eargs1)
+
+    var bargs1 = List<JsVal>.new()
+    bargs1.push(sym_ev.share())
+    bargs1.push(JsVal.of_int(10))
+    var sym_res = ev.bail(bargs1).as_int()
+
+    var eargs2 = List<JsVal>.new()
+    eargs2.push(JsVal.of_str("internal/secret"))
+    eargs2.push(JsVal.of_int(99))
+    ev.emit(eargs2)
+
+    var _dd1 = proxy_apply(d_disp, JsVal.of_undefined(), List<JsVal>.new())
+    var _dd2 = proxy_apply(d_sym, JsVal.of_undefined(), List<JsVal>.new())
+
+    var nrecv_arr = JsVal.of_array()
+    var ncb JsCallable = NullRecvFn { arr_raw: nrecv_arr.raw }
+    var d_ping = ev.on(JsVal.of_str("ping"), register_js_function("ping", 0, false, JsVal.of_undefined(), ncb), JsVal.of_undefined())
+    var bnull = List<JsVal>.new()
+    bnull.push(JsVal.of_null())
+    bnull.push(JsVal.of_str("ping"))
+    bnull.push(JsVal.of_int(7))
+    var _bn = ev.bail(bnull)
+    var _dp = proxy_apply(d_ping, JsVal.of_undefined(), List<JsVal>.new())
+
+    var mA = JsVal.of_object()
+    mA.set_str("tag", JsVal.of_str("A"))
+    var mB = JsVal.of_object()
+    mB.set_str("tag", JsVal.of_str("B"))
+    var cA = ctx.extend(mA)
+    var cB = ctx.extend(mB)
+    var fseen = JsVal.of_array()
+    var pA JsCallable = PushTagFn { arr_raw: fseen.raw, tag: "A" }
+    var pB JsCallable = PushTagFn { arr_raw: fseen.raw, tag: "B" }
+    var pBg JsCallable = PushTagFn { arr_raw: fseen.raw, tag: "B-global" }
+    var gopts = JsVal.of_object()
+    gopts.set_str("global", JsVal.of_bool(true))
+    var dA = cA.events().on(JsVal.of_str("filt"), register_js_function("fA", 0, false, JsVal.of_undefined(), pA), JsVal.of_undefined())
+    var dB = cB.events().on(JsVal.of_str("filt"), register_js_function("fB", 0, false, JsVal.of_undefined(), pB), JsVal.of_undefined())
+    var dBg = cB.events().on(JsVal.of_str("filt"), register_js_function("fBg", 0, false, JsVal.of_undefined(), pBg), gopts)
+
+    var fthis = JsVal.of_object()
+    var fcb JsCallable = FilterByTagFn { want: "A" }
+    fthis.set_prop(JsKey.sym(context_filter()), register_js_function("filter", 0, false, JsVal.of_undefined(), fcb))
+    var fe_args = List<JsVal>.new()
+    fe_args.push(fthis.share())
+    fe_args.push(JsVal.of_str("filt"))
+    ev.emit(fe_args)
+    var _fa = proxy_apply(dA, JsVal.of_undefined(), List<JsVal>.new())
+    var _fb = proxy_apply(dB, JsVal.of_undefined(), List<JsVal>.new())
+    var _fbg = proxy_apply(dBg, JsVal.of_undefined(), List<JsVal>.new())
+
+    var bf JsCallable = ConstBoolFn { val: false }
+    var bn JsCallable = ReturnNullFn { pad: 0 }
+    var b0 JsCallable = ConstNumFn { val: 0 }
+    var b99 JsCallable = ConstNumFn { val: 99 }
+    var db1 = ev.on(JsVal.of_str("bcheck"), register_js_function("b1", 0, false, JsVal.of_undefined(), bf), JsVal.of_undefined())
+    var db2 = ev.on(JsVal.of_str("bcheck"), register_js_function("b2", 0, false, JsVal.of_undefined(), bn), JsVal.of_undefined())
+    var db3 = ev.on(JsVal.of_str("bcheck"), register_js_function("b3", 0, false, JsVal.of_undefined(), b0), JsVal.of_undefined())
+    var db4 = ev.on(JsVal.of_str("bcheck"), register_js_function("b4", 0, false, JsVal.of_undefined(), b99), JsVal.of_undefined())
+    var bchk_args = List<JsVal>.new()
+    bchk_args.push(JsVal.of_str("bcheck"))
+    var bail_val = ev.bail(bchk_args).as_int()
+    var _ub1 = proxy_apply(db1, JsVal.of_undefined(), List<JsVal>.new())
+    var _ub2 = proxy_apply(db2, JsVal.of_undefined(), List<JsVal>.new())
+    var _ub3 = proxy_apply(db3, JsVal.of_undefined(), List<JsVal>.new())
+    var _ub4 = proxy_apply(db4, JsVal.of_undefined(), List<JsVal>.new())
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"is_bailed_resolve_filter_emit_bail\"" +
+        ",\"bail_flags\":" + json_bool_arr(bflags) +
+        ",\"dispatched\":" + json_str_arr(read_str_arr(disp_arr)) +
+        ",\"sym_res\":" + sym_res.to(Str) +
+        ",\"null_recv\":" + json_str_arr(read_str_arr(nrecv_arr)) +
+        ",\"filter_seen\":" + json_str_arr(read_str_arr(fseen)) +
+        ",\"bail_val\":" + bail_val.to(Str) + "}")
+
+    var wford = JsVal.of_array()
+    var wc1 JsCallable = WfStepFn { order_raw: wford.raw, tag: "normal", prefix: "N:" }
+    var wc2 JsCallable = WfStepFn { order_raw: wford.raw, tag: "prepend", prefix: "P:" }
+    var popts = JsVal.of_object()
+    popts.set_str("prepend", JsVal.of_bool(true))
+    var dw1 = ev.on(JsVal.of_str("wf"), register_js_function("w1", 0, false, JsVal.of_undefined(), wc1), JsVal.of_undefined())
+    var dw2 = ev.on(JsVal.of_str("wf"), register_js_function("w2", 0, false, JsVal.of_undefined(), wc2), popts)
+    var winn JsCallable = ConstStrFn { val: "INNER" }
+    var wfa = List<JsVal>.new()
+    wfa.push(JsVal.of_str("wf"))
+    wfa.push(JsVal.of_int(1))
+    wfa.push(register_js_function("inn", 0, false, JsVal.of_undefined(), winn))
+    var wf_out = ev.waterfall(wfa).as_str()
+
+    var dup_next_msg = ""
+    var wdc JsCallable = WfDupFn { pad: 0 }
+    var dw_dup = ev.on(JsVal.of_str("wfDup"), register_js_function("wd", 0, false, JsVal.of_undefined(), wdc), JsVal.of_undefined())
+    try {
+        var wda = List<JsVal>.new()
+        wda.push(JsVal.of_str("wfDup"))
+        var okfn JsCallable = ConstStrFn { val: "ok" }
+        wda.push(register_js_function("ok", 0, false, JsVal.of_undefined(), okfn))
+        var _wdres = ev.waterfall(wda)
+    } catch mw {
+        dup_next_msg = take_thrown_val(mw).get_str("message").as_str()
+    }
+    var _udw1 = proxy_apply(dw1, JsVal.of_undefined(), List<JsVal>.new())
+    var _udw2 = proxy_apply(dw2, JsVal.of_undefined(), List<JsVal>.new())
+    var _udwd = proxy_apply(dw_dup, JsVal.of_undefined(), List<JsVal>.new())
+
+    var obox = JsVal.of_array()
+    obox.arr_push(JsVal.of_int(0))
+    var oinc JsCallable = IncCounterFn { box_raw: obox.raw }
+    var d_once = ev.once(JsVal.of_str("onlyOnce"), register_js_function("oo", 0, false, JsVal.of_undefined(), oinc), JsVal.of_undefined())
+    var oo_args = List<JsVal>.new()
+    oo_args.push(JsVal.of_str("onlyOnce"))
+    ev.emit(oo_args)
+    ev.emit(oo_args)
+    var once_count = obox.arr_get(0).as_int()
+    var once_after_undef = proxy_apply(d_once, JsVal.of_undefined(), List<JsVal>.new()).tag() == tag_undef()
+
+    var ucb JsCallable = ReturnUndefFn { pad: 0 }
+    var d_on = ev.on(JsVal.of_str("unfired"), register_js_function("uf", 0, false, JsVal.of_undefined(), ucb), JsVal.of_undefined())
+    var on_first = proxy_apply(d_on.share(), JsVal.of_undefined(), List<JsVal>.new())
+    var on_second = proxy_apply(d_on, JsVal.of_undefined(), List<JsVal>.new())
+    var on_pair = List<bool>.new()
+    on_pair.push(!on_first.is_falsy())
+    on_pair.push(on_second.tag() == tag_undef())
+
+    var sc1 JsCallable = SerialAsyncFalseFn { pad: 0 }
+    var sc2 JsCallable = SerialAsyncHitFn { pad: 0 }
+    var sc3 JsCallable = ConstStrFn { val: "never" }
+    var ds1 = ev.on(JsVal.of_str("ser"), register_js_function("s1", 0, false, JsVal.of_undefined(), sc1), JsVal.of_undefined())
+    var ds2 = ev.on(JsVal.of_str("ser"), register_js_function("s2", 0, false, JsVal.of_undefined(), sc2), JsVal.of_undefined())
+    var ds3 = ev.on(JsVal.of_str("ser"), register_js_function("s3", 0, false, JsVal.of_undefined(), sc3), JsVal.of_undefined())
+    var sargs = List<JsVal>.new()
+    sargs.push(JsVal.of_str("ser"))
+    sargs.push(JsVal.of_int(5))
+    var ser_th = ev.serial(sargs)
+    var ser_out = ser_th.get_str("value").as_str()
+    var _uds1 = proxy_apply(ds1, JsVal.of_undefined(), List<JsVal>.new())
+    var _uds2 = proxy_apply(ds2, JsVal.of_undefined(), List<JsVal>.new())
+    var _uds3 = proxy_apply(ds3, JsVal.of_undefined(), List<JsVal>.new())
+
+    var pc1 JsCallable = ThrowErrFn { msg: "p-sync" }
+    var pc2 JsCallable = RejectErrFn { msg: "p-async" }
+    var dp1 = ev.on(JsVal.of_str("par"), register_js_function("p1", 0, false, JsVal.of_undefined(), pc1), JsVal.of_undefined())
+    var dp2 = ev.on(JsVal.of_str("par"), register_js_function("p2", 0, false, JsVal.of_undefined(), pc2), JsVal.of_undefined())
+    var pargs = List<JsVal>.new()
+    pargs.push(JsVal.of_str("par"))
+    var par_th = ev.parallel(pargs)
+    var par_errs_js = par_th.get_str("error").get_str("errors")
+    var par_errs = List<Str>.new()
+    var pi = 0
+    while pi < par_errs_js.arr_len() {
+        par_errs.push(par_errs_js.arr_get(pi).get_str("message").as_str())
+        pi = pi + 1
+    }
+    var _udp1 = proxy_apply(dp1, JsVal.of_undefined(), List<JsVal>.new())
+    var _udp2 = proxy_apply(dp2, JsVal.of_undefined(), List<JsVal>.new())
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"waterfall_serial_parallel_and_once\"" +
+        ",\"wf_order\":" + json_str_arr(read_str_arr(wford)) +
+        ",\"wf_out\":" + json_str(wf_out) +
+        ",\"dup_next_msg\":" + json_str(dup_next_msg) +
+        ",\"once_count\":" + once_count.to(Str) +
+        ",\"once_after_undef\":" + json_bool(once_after_undef) +
+        ",\"on_disp_pair\":" + json_bool_arr(on_pair) +
+        ",\"ser_out\":" + json_str(ser_out) +
+        ",\"par_agg_errs\":" + json_str_arr(par_errs) + "}")
+
+    case_pass(c)
+}
+
+fn make_test_msg(sn int, name Str, kind Str, level int, args JsVal) JsVal {
+    var m = JsVal.of_object()
+    m.set_str("sn", JsVal.of_int(sn))
+    m.set_str("ts", JsVal.of_int(0))
+    m.set_str("type", JsVal.of_str(kind))
+    m.set_str("level", JsVal.of_int(level))
+    m.set_str("name", JsVal.of_str(name))
+    m.set_str("args", args)
+    return m
+}
+
+fn case_4_v04_logger_format_color_levels_errors_and_buffer() void {
+    var c = "case_4_v04_logger_format_color_levels_errors_and_buffer"
+
+    var lvls = List<int>.new()
+    lvls.push(LoggerLevel.ERROR())
+    lvls.push(LoggerLevel.WARN())
+    lvls.push(LoggerLevel.INFO())
+    lvls.push(LoggerLevel.DEBUG())
+
+    var p16 = c16()
+    var c16_info = List<int>.new()
+    c16_info.push(p16.len())
+    c16_info.push(p16.get(0))
+    c16_info.push(p16.get(p16.len() - 1))
+
+    var p256 = c256()
+    var c256_info = List<int>.new()
+    c256_info.push(p256.len())
+    c256_info.push(p256.get(0))
+    c256_info.push(p256.get(p256.len() - 1))
+
+    var codes = List<int>.new()
+    codes.push(Logger.code("cordis", 0))
+    codes.push(Logger.code("cordis", 1))
+    codes.push(Logger.code("cordis", 2))
+    codes.push(Logger.code("app:server", 2))
+    codes.push(Logger.code("very-long-subsystem-name", 2))
+
+    var exp_no_col = JsVal.of_object()
+    exp_no_col.set_str("colors", JsVal.of_bool(false))
+    var exp_col1 = JsVal.of_object()
+    exp_col1.set_str("colors", JsVal.of_int(1))
+    var exp_col3 = JsVal.of_object()
+    exp_col3.set_str("colors", JsVal.of_int(3))
+    exp_col3.set_str("maxLength", JsVal.of_int(10))
+
+    var col_no = Logger.color(exp_no_col.share(), 6, JsVal.of_str("hi"), ";1")
+    var col_1 = Logger.color(exp_col1, 6, JsVal.of_str("hi"), ";1")
+    var col_3 = Logger.color(exp_col3.share(), 39, JsVal.of_str("hi"), ";1")
+
+    var p_args = JsVal.of_array()
+    p_args.arr_push(JsVal.of_str("%s %d %i %f %o %O %c%C %% %z"))
+    p_args.arr_push(JsVal.of_str("ok"))
+    p_args.arr_push(JsVal.of_float((3.9).to(f64)))
+    p_args.arr_push(JsVal.of_float((-4.7).to(f64)))
+    p_args.arr_push(JsVal.of_float((1.5).to(f64)))
+    var ob1 = JsVal.of_object()
+    ob1.set_str("a", JsVal.of_int(1))
+    p_args.arr_push(ob1)
+    var ar1 = JsVal.of_array()
+    ar1.arr_push(JsVal.of_int(2))
+    ar1.arr_push(JsVal.of_int(3))
+    p_args.arr_push(ar1)
+    p_args.arr_push(JsVal.of_str("skip"))
+    p_args.arr_push(JsVal.of_str("x"))
+    p_args.arr_push(JsVal.of_str("tail"))
+    var ob2 = JsVal.of_object()
+    ob2.set_str("b", JsVal.of_int(2))
+    p_args.arr_push(ob2)
+    var fmt_plain = Logger.format(exp_no_col.share(), make_test_msg(1, "cordis", "info", 2, p_args))
+
+    var t_args = JsVal.of_array()
+    t_args.arr_push(JsVal.of_str("hello world again\nsecond line ok"))
+    var fmt_trunc = Logger.format(exp_col3, make_test_msg(2, "cordis", "info", 2, t_args))
+
+    var eobj = new_error_with_stack("boom-msg", "Error: boom-msg\n    at test (t:1:1)")
+    var e_args = JsVal.of_array()
+    e_args.arr_push(eobj)
+    var fmt_err = Logger.format(exp_no_col, make_test_msg(3, "cordis", "error", 0, e_args))
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":1,\"op\":\"logger_palette_code_color_and_format\"" +
+        ",\"levels\":" + json_int_arr(lvls) +
+        ",\"c16_info\":" + json_int_arr(c16_info) +
+        ",\"c256_info\":" + json_int_arr(c256_info) +
+        ",\"codes\":" + json_int_arr(codes) +
+        ",\"col_no\":" + json_str(col_no) +
+        ",\"col_1\":" + json_str(col_1) +
+        ",\"col_3\":" + json_str(col_3) +
+        ",\"fmt_plain\":" + json_str(fmt_plain) +
+        ",\"fmt_trunc\":" + json_str(fmt_trunc) +
+        ",\"fmt_err\":" + json_str(fmt_err) + "}")
+
+    var ctx = Context.new()
+    var ls = ctx.logger_service()
+    var exported = JsVal.of_array()
+    var custom_exp = JsVal.of_object()
+    custom_exp.set_str("colors", JsVal.of_bool(false))
+    var lv_map = JsVal.of_object()
+    lv_map.set_str("default", JsVal.of_int(LoggerLevel.INFO()))
+    lv_map.set_str("noisy", JsVal.of_int(LoggerLevel.WARN()))
+    custom_exp.set_str("levels", lv_map)
+    var excb JsCallable = CustomExportFn { arr_raw: exported.raw }
+    custom_exp.set_str("export", register_js_function("export", 0, false, JsVal.of_undefined(), excb))
+    var disp_exp = ls.exporter(custom_exp)
+
+    var noisy_lg = ls.call_named("noisy")
+    var dmsg = List<JsVal>.new()
+    dmsg.push(JsVal.of_str("dropped-d"))
+    noisy_lg.debug(dmsg)
+    var imsg = List<JsVal>.new()
+    imsg.push(JsVal.of_str("dropped-i"))
+    noisy_lg.info(imsg)
+    var wmsg = List<JsVal>.new()
+    wmsg.push(JsVal.of_str("kept-w"))
+    noisy_lg.warn(wmsg)
+
+    var rlg_info = proxy_get(ctx.get_prop("logger"), JsKey.str("info"), ctx.get_prop("logger"))
+    var rmsg = List<JsVal>.new()
+    rmsg.push(JsVal.of_str("root-msg"))
+    var _u1 = proxy_apply(rlg_info, ctx.get_prop("logger"), rmsg)
+
+    var ic1 = JsVal.of_object()
+    ic1.set_str("level", JsVal.of_int(LoggerLevel.DEBUG()))
+    var ic2 = JsVal.of_object()
+    ic2.set_str("name", JsVal.of_str("renamed"))
+    var int_ctx = ctx.intercept("logger", ic1).intercept("logger", ic2)
+    var int_lg = int_ctx.get_prop("logger")
+    var int_dbg = proxy_get(int_lg.share(), JsKey.str("debug"), int_lg.share())
+    var dbg_args = List<JsVal>.new()
+    dbg_args.push(JsVal.of_str("dbg-after-int"))
+    var _u2 = proxy_apply(int_dbg, int_lg, dbg_args)
+
+    var root_cause = new_error_with_stack("inner-cause", "Error: inner-cause\n    at t:1:1")
+    var outer_err = new_error_with_stack("outer-err", "Error: outer-err\n    at t:2:1")
+    outer_err.set_str("cause", root_cause)
+    var err_lg = ls.call_named("err")
+    var ea = List<JsVal>.new()
+    ea.push(outer_err.share())
+    err_lg.error(ea)
+
+    var agg_arr = JsVal.of_array()
+    agg_arr.arr_push(new_error_with_stack("agg-1", "Error: agg-1\n    at t:1:1"))
+    agg_arr.arr_push(new_error_with_stack("agg-2", "Error: agg-2\n    at t:2:1"))
+    var agg_err = new_error_with_stack("agg-outer", "AggregateError: agg-outer\n    at t:3:1")
+    agg_err.set_str("name", JsVal.of_str("AggregateError"))
+    agg_err.set_str("errors", agg_arr)
+    var agg_lg = ls.call_named("agg")
+    var aa = List<JsVal>.new()
+    aa.push(agg_err.share())
+    agg_lg.error(aa)
+
+    var empty_agg = new_error_with_stack("empty-agg", "AggregateError: empty-agg\n    at t:4:1")
+    empty_agg.set_str("name", JsVal.of_str("AggregateError"))
+    empty_agg.set_str("errors", JsVal.of_array())
+    var eaa = List<JsVal>.new()
+    eaa.push(empty_agg.share())
+    agg_lg.error(eaa)
+
+    var buf_def = ls.buffer_size()
+    var _ue = proxy_apply(disp_exp, JsVal.of_undefined(), List<JsVal>.new())
+
+    emit_trace("{\"case\":" + json_str(c) +
+        ",\"step\":2,\"op\":\"logger_methods_cause_aggregate_buffer_and_intercept\"" +
+        ",\"buf_size_default\":" + buf_def.to(Str) +
+        ",\"exported\":" + json_str_arr(read_str_arr(exported)) + "}")
+
+    case_pass(c)
+}
+
+fn main() int {
+    case_1_v01_context_brand_extend_isolate_intercept()
+    case_2_v02_reflect_provide_accessor_mixin_proxy()
+    case_3_v03_events_modes_symbols_filter_and_errors()
+    case_4_v04_logger_format_color_levels_errors_and_buffer()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

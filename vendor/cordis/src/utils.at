@@ -749,6 +749,75 @@ pub fn get_property_descriptor(target JsVal, prop JsKey) PropDescriptor {
 const PROXY_WITH_PROPS int = 1
 const PROXY_TRACEABLE int = 2
 const PROXY_SHADOW_METHOD int = 3
+const PROXY_CUSTOM int = 4
+
+pub spec JsProxyHandler {
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool
+    fn trap_has(target JsVal, prop JsKey) bool
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal
+    fn clone_handler() JsProxyHandler
+}
+
+pub type NoopProxyHandler as JsProxyHandler {
+    pub pad int
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        return proxy_get(target, prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        return proxy_set(target, prop, value, receiver)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return proxy_apply(target, this_arg, args)
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var c JsProxyHandler = NoopProxyHandler { pad: 0 }
+        return c
+    }
+}
+
+var _custom_proxy_handlers List<JsProxyHandler> = List<JsProxyHandler>.new()
+
+fn clone_custom_proxy_handler(hid int) JsProxyHandler {
+    var tmp = List<JsProxyHandler>.new()
+    var cloned JsProxyHandler = NoopProxyHandler { pad: 0 }
+    var idx = 0
+    while _custom_proxy_handlers.len() > 0 {
+        var cur = _custom_proxy_handlers.remove(0)
+        if idx == hid {
+            cloned = cur.clone_handler()
+        }
+        tmp.push(cur.move)
+        idx = idx + 1
+    }
+    while tmp.len() > 0 {
+        var item = tmp.remove(0)
+        _custom_proxy_handlers.push(item.move)
+    }
+    return cloned
+}
+
+pub fn create_proxy(target JsVal, handler JsProxyHandler) JsVal {
+    var hid = _custom_proxy_handlers.len()
+    _custom_proxy_handlers.push(handler.move)
+    var shell = make_proxy_shell(target.share())
+    var t_raw dynamic = target.raw
+    var rec dynamic = {
+        "kind": PROXY_CUSTOM,
+        "target": t_raw,
+        "hid": hid
+    }
+    register_proxy(shell.share(), rec)
+    return shell
+}
 
 var _proxy_records List<dynamic> = List<dynamic>.new()
 var _proxy_wkeys List<int> = List<int>.new()
@@ -855,8 +924,14 @@ fn create_shadow(use_site JsVal, target JsVal, has_property bool, property Str, 
     return with_prop(receiver, prop_key, ext_ctx)
 }
 
-// Lightweight plain-object Context.extend fallback for utils layer tests when full Context class is not loaded yet.
-fn context_extend_raw(ctx JsVal, meta JsVal) JsVal {
+// Lightweight plain-object Context.extend matching context.ts:101-109.
+pub fn context_extend_raw(ctx JsVal, meta JsVal) JsVal {
+    var shadow_slot = ctx.find_own_entry_slot(JsKey.sym(sym_shadow()))
+    var has_own_shadow = shadow_slot >= 0
+    var own_shadow = JsVal.of_undefined()
+    if has_own_shadow {
+        own_shadow = ctx.prop_own_value(JsKey.sym(sym_shadow()))
+    }
     var tracked = get_traceable(ctx.share(), ctx.share())
     var child = JsVal.of_object_with_proto(tracked)
     var keys = meta.own_keys()
@@ -871,7 +946,12 @@ fn context_extend_raw(ctx JsVal, meta JsVal) JsVal {
         }
         i = i + 1
     }
-    return child
+    if !has_own_shadow || own_shadow.tag() == JsVal.of_undefined().tag() {
+        return child
+    }
+    var outer = JsVal.of_object_with_proto(child)
+    outer.set_prop(JsKey.sym(sym_shadow()), own_shadow)
+    return outer
 }
 
 fn create_shadow_method(use_site JsVal, fn_target JsVal, outer JsVal, shadow JsVal) JsVal {
@@ -958,10 +1038,29 @@ fn has_associate_prop(use_site JsVal, assoc_name Str) bool {
 pub fn proxy_has(target JsVal, prop JsKey) bool {
     var pid = find_proxy_id(target.share())
     if pid < 0 {
+        var cur = target.share()
+        var guard = 0
+        while guard < 64 && !is_nullable(cur) {
+            var cpid = find_proxy_id(cur.share())
+            if cpid >= 0 {
+                return proxy_has(cur, prop)
+            }
+            if cur.has_own(prop) {
+                return true
+            }
+            cur = js_get_prototype_of(cur)
+            guard = guard + 1
+        }
         return target.has_prop(prop)
     }
     var rec dynamic = _proxy_records.get(pid)
     var kind int = rec.kind
+    if kind == PROXY_CUSTOM {
+        var hid int = rec.hid
+        var t_raw dynamic = rec.target
+        var h = clone_custom_proxy_handler(hid)
+        return h.trap_has(JsVal { raw: t_raw }, prop)
+    }
     if kind == PROXY_WITH_PROPS {
         var pr_raw dynamic = rec.props
         var props = JsVal { raw: pr_raw }
@@ -987,10 +1086,32 @@ pub fn proxy_has(target JsVal, prop JsKey) bool {
 pub fn proxy_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
     var pid = find_proxy_id(target.share())
     if pid < 0 {
+        var cur = target.share()
+        var guard = 0
+        while guard < 64 && !is_nullable(cur) {
+            var cpid = find_proxy_id(cur.share())
+            if cpid >= 0 {
+                return proxy_get(cur, prop, receiver)
+            }
+            if cur.find_own_entry_slot(prop) >= 0 {
+                return cur.get_prop_with_receiver(prop, receiver)
+            }
+            if cur.tag() == func_tag() && prop.is_str() && (prop.str_key == "name" || prop.str_key == "prototype") {
+                return cur.get_prop_with_receiver(prop, receiver)
+            }
+            cur = js_get_prototype_of(cur)
+            guard = guard + 1
+        }
         return target.get_prop_with_receiver(prop, receiver)
     }
     var rec dynamic = _proxy_records.get(pid)
     var kind int = rec.kind
+    if kind == PROXY_CUSTOM {
+        var hid int = rec.hid
+        var t_raw dynamic = rec.target
+        var h = clone_custom_proxy_handler(hid)
+        return h.trap_get(JsVal { raw: t_raw }, prop, receiver)
+    }
     if kind == PROXY_WITH_PROPS {
         var pr_raw dynamic = rec.props
         var props = JsVal { raw: pr_raw }
@@ -1096,10 +1217,30 @@ fn reflect_set(target_obj JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
 pub fn proxy_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
     var pid = find_proxy_id(target.share())
     if pid < 0 {
+        var cur = js_get_prototype_of(target.share())
+        var guard = 0
+        while guard < 64 && !is_nullable(cur) {
+            var cpid = find_proxy_id(cur.share())
+            if cpid >= 0 && target.find_own_entry_slot(prop) < 0 {
+                return proxy_set(cur, prop, value, receiver)
+            }
+            if cur.find_own_entry_slot(prop) >= 0 {
+                cur = JsVal.of_null()
+            } else {
+                cur = js_get_prototype_of(cur)
+            }
+            guard = guard + 1
+        }
         return reflect_set(target, prop, value, receiver)
     }
     var rec dynamic = _proxy_records.get(pid)
     var kind int = rec.kind
+    if kind == PROXY_CUSTOM {
+        var hid int = rec.hid
+        var t_raw dynamic = rec.target
+        var h = clone_custom_proxy_handler(hid)
+        return h.trap_set(JsVal { raw: t_raw }, prop, value, receiver)
+    }
     if kind == PROXY_WITH_PROPS {
         var pr_raw dynamic = rec.props
         var props = JsVal { raw: pr_raw }
@@ -1144,6 +1285,12 @@ pub fn proxy_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     }
     var rec dynamic = _proxy_records.get(pid)
     var kind int = rec.kind
+    if kind == PROXY_CUSTOM {
+        var hid int = rec.hid
+        var t_raw dynamic = rec.target
+        var h = clone_custom_proxy_handler(hid)
+        return h.trap_apply(JsVal { raw: t_raw }, this_arg, args)
+    }
     if kind == PROXY_TRACEABLE {
         var t_raw dynamic = rec.target
         var orig = JsVal { raw: t_raw }

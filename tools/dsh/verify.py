@@ -631,6 +631,41 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_4_v04_stack_splicing_and_compose_error", (1, 2)),
         ),
     ),
+    "025": PlanSpec(
+        plan_id="025",
+        lock_key="025",
+        map_rel="upstream/maps/vendor/cordis/src/context.toml",
+        target_module="context",
+        target_rel="vendor/cordis/src/context.at",
+        test_rel="vendor/cordis/tests/core.spec.at",
+        upstream_filter="@deepseek-ai/cordis...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/cordis",
+        tsconfig_expected_path="./vendor/cordis/src",
+        expected_vitest_count=0,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("cordis", "vendor/cordis"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/cordis-core.ts",
+        type_probe_rel="tools/dsh/probes/cordis-core-types.ts",
+        upstream_license_rel="vendor/cordis/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/cordis...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        expected_case_steps=(
+            ("case_1_v01_context_brand_extend_isolate_intercept", (1, 2)),
+            ("case_2_v02_reflect_provide_accessor_mixin_proxy", (1, 2)),
+            ("case_3_v03_events_modes_symbols_filter_and_errors", (1, 2)),
+            ("case_4_v04_logger_format_color_levels_errors_and_buffer", (1, 2)),
+        ),
+    ),
 }
 
 
@@ -1728,8 +1763,10 @@ def verify_symbol_presence(
                 tgt_pat = rf"\b(?:pub\s+)?const\s+{re.escape(tgt_leaf)}\b"
             else:
                 tgt_pat = rf"\b{re.escape(tgt_leaf)}\b"
-            if not re.search(tgt_pat, auto_source):
-                raise VerifyError(f"mapped target symbol `{tgt_full}` missing in `{spec.target_rel}`")
+            reexport_pat = rf"\bpub\s+use\s+[A-Za-z0-9_.]+\.{re.escape(tgt_leaf)}\b"
+            if not (re.search(tgt_pat, auto_source) or re.search(reexport_pat, auto_source)):
+                auto_map_target = sym_map.get("target_path", spec.target_rel)
+                raise VerifyError(f"mapped target symbol `{tgt_full}` missing in `{auto_map_target}`")
             checked.append(f"{up_full} -> {tgt_full}")
 
     for entry in sym_map.get("tests", []):
@@ -1840,9 +1877,11 @@ def check_source(
     # Verify all leaves in lock exist at exact blob hashes and inspect static/workspace imports.
     leaves_report: dict[str, Any] = {}
     unique_sources: dict[str, list[str]] = {}
+    covered_sources: dict[str, list[str]] = {}
     for leaf_id, leaf_cfg in sorted((lock.get("leaves") or {}).items()):
         src_rel = leaf_cfg["source"]
         unique_sources.setdefault(src_rel, []).append(leaf_id)
+        covered_sources.setdefault(src_rel, []).append(leaf_id)
         src_blob = git_blob_hash(repo, commit, src_rel)
         if src_blob != leaf_cfg["source_blob"]:
             raise VerifyError(
@@ -1871,6 +1910,9 @@ def check_source(
             resolved = _resolve_repo_import(src_rel, spec_imp, ws_entries)
             if resolved is not None and resolved not in resolved_runtime_edges:
                 resolved_runtime_edges.append(resolved)
+        peer_cfgs = list(leaf_cfg.get("scc_peer_sources") or [])
+        peer_sources = [p["source"] for p in peer_cfgs]
+        deferred_sources = list(leaf_cfg.get("scc_deferred_sources") or [])
         if "depends_on" in leaf_cfg:
             all_leaves = lock.get("leaves") or {}
             dep_sources: list[str] = []
@@ -1878,16 +1920,70 @@ def check_source(
                 if dep_id not in all_leaves:
                     raise VerifyError(f"leaf {leaf_id} depends on unknown lock leaf `{dep_id}`")
                 dep_sources.append(all_leaves[dep_id]["source"])
+            allowed_runtime_targets = set(dep_sources)
+            if peer_cfgs or deferred_sources:
+                allowed_runtime_targets.add(src_rel)
+                allowed_runtime_targets.update(peer_sources)
+                allowed_runtime_targets.update(deferred_sources)
             for resolved in resolved_runtime_edges:
-                if resolved not in dep_sources:
+                if resolved not in allowed_runtime_targets:
                     raise VerifyError(
                         f"leaf {leaf_id} runtime import resolved to `{resolved}`, "
-                        f"missing from declared depends_on sources {dep_sources}"
+                        f"missing from declared depends_on sources {sorted(allowed_runtime_targets)}"
                     )
         elif resolved_runtime_edges:
             raise VerifyError(
                 f"leaf {leaf_id} has repo runtime imports {resolved_runtime_edges} but declares no `depends_on`"
             )
+
+        scc_peers_report: list[dict[str, Any]] = []
+        for peer in peer_cfgs:
+            p_src = peer["source"]
+            covered_sources.setdefault(p_src, []).append(f"{leaf_id}:{p_src}")
+            p_blob = git_blob_hash(repo, commit, p_src)
+            if p_blob != peer["source_blob"]:
+                raise VerifyError(
+                    f"leaf {leaf_id} scc peer source blob mismatch for `{p_src}`: "
+                    f"got {p_blob}, expected {peer['source_blob']}"
+                )
+            p_text = git_blob_bytes(repo, commit, p_src).decode("utf-8")
+            p_static = scan_ts_imports(p_text)
+            p_rt_imps = [imp["specifier"] for imp in p_static if imp.get("kind") == "runtime"]
+            p_ty_imps = [imp["specifier"] for imp in p_static if imp.get("kind") == "type"]
+            if "expected_static_imports" in peer:
+                if p_rt_imps != list(peer["expected_static_imports"]):
+                    raise VerifyError(
+                        f"leaf {leaf_id} scc peer `{p_src}` runtime imports mismatch: "
+                        f"got {p_rt_imps}, expected {list(peer['expected_static_imports'])}"
+                    )
+            if "expected_type_imports" in peer:
+                if p_ty_imps != list(peer["expected_type_imports"]):
+                    raise VerifyError(
+                        f"leaf {leaf_id} scc peer `{p_src}` type imports mismatch: "
+                        f"got {p_ty_imps}, expected {list(peer['expected_type_imports'])}"
+                    )
+            p_resolved_edges: list[str] = []
+            for spec_imp in p_rt_imps:
+                resolved = _resolve_repo_import(p_src, spec_imp, ws_entries)
+                if resolved is not None and resolved not in p_resolved_edges:
+                    p_resolved_edges.append(resolved)
+            allowed_peer_targets = set(dep_sources if "depends_on" in leaf_cfg else [])
+            allowed_peer_targets.add(src_rel)
+            allowed_peer_targets.update(peer_sources)
+            allowed_peer_targets.update(deferred_sources)
+            for resolved in p_resolved_edges:
+                if resolved not in allowed_peer_targets:
+                    raise VerifyError(
+                        f"leaf {leaf_id} scc peer `{p_src}` import resolved to `{resolved}`, "
+                        f"missing from declared SCC/depends_on sources {sorted(allowed_peer_targets)}"
+                    )
+            scc_peers_report.append({
+                "source": p_src,
+                "source_blob": p_blob,
+                "runtime_imports": p_rt_imps,
+                "type_imports": p_ty_imps,
+                "resolved_runtime_edges": p_resolved_edges,
+            })
         pkg_dir = src_rel.split("/src/", 1)[0] if "/src/" in src_rel else ""
         manifest_rel = f"{pkg_dir}/package.json" if pkg_dir else ""
         manifest_edges: dict[str, Any] = {}
@@ -1914,6 +2010,8 @@ def check_source(
             "type_imports": type_imports,
             "resolved_runtime_edges": resolved_runtime_edges,
             "manifest_edges": manifest_edges,
+            "scc_peers": scc_peers_report,
+            "scc_deferred_sources": deferred_sources,
         }
 
     # Verify map file and symbol correspondence for requested plan.
@@ -1986,6 +2084,11 @@ def check_source(
     ts_source = git_blob_bytes(repo, commit, sym_map["source_path"]).decode("utf-8")
     auto_source = auto_src_path.read_text(encoding="utf-8")
     auto_test = auto_test_path.read_text(encoding="utf-8")
+    for tok in spec.forbidden_tokens:
+        if tok in auto_source:
+            raise VerifyError(f"forbidden token `{tok}` found in `{spec.target_rel}`")
+        if tok in auto_test:
+            raise VerifyError(f"forbidden token `{tok}` found in `{spec.test_rel}`")
     if pkg_imp := sym_map.get("package_imports"):
         pac_file = root / pkg_imp["pac_path"]
         if not pac_file.is_file():
@@ -2022,6 +2125,90 @@ def check_source(
         lock=lock,
     )
 
+    peer_checks: list[dict[str, Any]] = []
+    for peer in list(leaf_cfg.get("scc_peer_sources") or []):
+        p_map_rel = peer["map"]
+        p_map_path = root / p_map_rel
+        if not p_map_path.is_file():
+            raise VerifyError(f"missing SCC peer symbol map `{p_map_path}`")
+        p_map = tomllib.loads(p_map_path.read_text(encoding="utf-8"))
+        if p_map.get("upstream_commit") != commit:
+            raise VerifyError(f"peer map `{p_map_rel}` upstream_commit mismatch: {p_map.get('upstream_commit')} != {commit}")
+        if p_map.get("source_blob") != peer["source_blob"]:
+            raise VerifyError(f"peer map `{p_map_rel}` source_blob mismatch: {p_map.get('source_blob')} != {peer['source_blob']}")
+        if p_map.get("source_path") != peer["source"]:
+            raise VerifyError(f"peer map `{p_map_rel}` source_path mismatch: {p_map.get('source_path')} != {peer['source']}")
+        if p_map.get("target_path") != peer["target"]:
+            raise VerifyError(f"peer map `{p_map_rel}` target_path mismatch: {p_map.get('target_path')} != {peer['target']}")
+        if spec.upstream_license_rel and p_map.get("license_path") != leaf_cfg.get("license_path"):
+            raise VerifyError(f"peer map `{p_map_rel}` license_path mismatch: {p_map.get('license_path')} != {leaf_cfg.get('license_path')}")
+        if spec.probe_rel and p_map.get("probe_path") != leaf_cfg.get("probe"):
+            raise VerifyError(f"peer map `{p_map_rel}` probe_path mismatch: {p_map.get('probe_path')} != {leaf_cfg.get('probe')}")
+        p_auto_path = root / peer["target"]
+        if not p_auto_path.is_file():
+            raise VerifyError(f"missing SCC peer Auto module `{p_auto_path}`")
+        p_auto_src = p_auto_path.read_text(encoding="utf-8")
+        for tok in spec.forbidden_tokens:
+            if tok in p_auto_src:
+                raise VerifyError(f"forbidden token `{tok}` found in `{peer['target']}`")
+        if p_pkg_imp := p_map.get("package_imports"):
+            p_dep = p_pkg_imp["dep_name"]
+            p_barrel = p_pkg_imp["barrel_prefix"]
+            clean_p_src = _strip_auto_line_comments(p_auto_src)
+            p_used = re.findall(rf"^\s*use\s+({re.escape(p_dep)}\.[A-Za-z0-9_.]+)", clean_p_src, re.MULTILINE)
+            if not p_used:
+                raise VerifyError(f"`{peer['target']}` must import runtime helpers via `{p_barrel}.*`")
+            p_bad = [u for u in p_used if not u.startswith(f"{p_barrel}.")]
+            if p_bad:
+                raise VerifyError(f"`{peer['target']}` bypassed barrel `{p_barrel}` via {p_bad}")
+        p_ts_src = git_blob_bytes(repo, commit, peer["source"]).decode("utf-8")
+        p_checked = verify_symbol_presence(
+            spec,
+            p_map,
+            p_ts_src,
+            p_auto_src,
+            auto_test,
+            ts_test,
+            root=root,
+            repo=repo,
+            commit=commit,
+            leaf_cfg=leaf_cfg,
+            lock=lock,
+        )
+        checked_symbols.extend(p_checked)
+        peer_checks.append({
+            "source": peer["source"],
+            "source_blob": peer["source_blob"],
+            "target": peer["target"],
+            "target_sha256": sha256_file(p_auto_path),
+            "map": p_map_rel,
+            "checked_symbols": p_checked,
+        })
+
+    shared_targets_report: list[dict[str, Any]] = []
+    for shared_rel in list(leaf_cfg.get("scc_shared_targets") or []):
+        shared_path = root / shared_rel
+        if not shared_path.is_file():
+            raise VerifyError(f"missing SCC shared Auto kernel `{shared_path}`")
+        shared_src = shared_path.read_text(encoding="utf-8")
+        for tok in spec.forbidden_tokens:
+            if tok in shared_src:
+                raise VerifyError(f"forbidden token `{tok}` found in `{shared_rel}`")
+        if pkg_imp := sym_map.get("package_imports"):
+            dep_name = pkg_imp["dep_name"]
+            barrel_prefix = pkg_imp["barrel_prefix"]
+            clean_shared = _strip_auto_line_comments(shared_src)
+            shared_used = re.findall(rf"^\s*use\s+({re.escape(dep_name)}\.[A-Za-z0-9_.]+)", clean_shared, re.MULTILINE)
+            if not shared_used:
+                raise VerifyError(f"`{shared_rel}` must import runtime helpers via `{barrel_prefix}.*`")
+            bad_shared = [u for u in shared_used if not u.startswith(f"{barrel_prefix}.")]
+            if bad_shared:
+                raise VerifyError(f"`{shared_rel}` bypassed barrel `{barrel_prefix}` via {bad_shared}")
+        shared_targets_report.append({
+            "target": shared_rel,
+            "target_sha256": sha256_file(shared_path),
+        })
+
     out_dir.mkdir(parents=True, exist_ok=True)
     graph_payload = {
         "upstream_commit": commit,
@@ -2031,6 +2218,8 @@ def check_source(
         "excluded_package_jsons": excluded_pkg_jsons,
         "unique_source_count": len(unique_sources),
         "unique_sources": unique_sources,
+        "covered_source_count": len(covered_sources),
+        "covered_sources": covered_sources,
         "leaves": leaves_report,
     }
     graph_path = out_dir / "workspace-graph.json"
@@ -2047,7 +2236,10 @@ def check_source(
         "checked_symbols": checked_symbols,
         "target_sha256": sha256_file(auto_src_path),
         "target_test_sha256": sha256_file(auto_test_path),
+        "peer_checks": peer_checks,
+        "shared_targets": shared_targets_report,
         "unique_source_count": len(unique_sources),
+        "covered_source_count": len(covered_sources),
         "workspace_graph_path": str(graph_path),
     }
     (out_dir / "source-check.json").write_text(json.dumps(check_payload, indent=2), encoding="utf-8")

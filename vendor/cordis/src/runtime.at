@@ -1,0 +1,4238 @@
+// Shared acyclic Cordis runtime kernel for Context, ReflectService,
+// EventsService, and LoggerService. Mirrors frozen upstream DSH
+// vendor/cordis/src/{context,reflect,events,logger}.ts @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Imported by context.at, reflect.at, events.at, logger.at (and PLAN-026 fiber/registry)
+// so the 6-file upstream SCC compiles cleanly in Auto without cyclic `use` edges.
+
+use cosmokit.index.JsVal
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.is_nullable
+use cosmokit.index.define_property
+use cosmokit.index.define_property_str
+use cosmokit.index.js_get_prototype_of
+use cosmokit.index.js_number_to_string
+use cosmokit.index.hyphenate
+use cosmokit.index.str_to_utf16
+
+use utils.JsCallable
+use utils.NoopCallable
+use utils.register_js_function
+use utils.invoke_js_function
+use utils.JsProxyHandler
+use utils.create_proxy
+use utils.new_error_with_stack
+use utils.throw_js_val
+use utils.throw_plain_error
+use utils.take_thrown_val
+use utils.DisposableList
+use utils.Tracker
+use utils.sym_shadow
+use utils.sym_caller
+use utils.sym_receiver
+use utils.sym_original
+use utils.sym_effect
+use utils.sym_filter
+use utils.sym_isolate
+use utils.sym_intercept
+use utils.sym_invoke
+use utils.sym_tracker
+use utils.is_object
+use utils.get_property_descriptor
+use utils.with_props
+use utils.get_traceable
+use utils.proxy_has
+use utils.proxy_get
+use utils.proxy_set
+use utils.proxy_apply
+use utils.create_callable
+use utils.split_lines
+use utils.join_lines
+use utils.build_outer_stack
+use utils.JsThenable
+
+// ============================================================================
+// Primitive tags & key helpers
+// ============================================================================
+
+fn tag_undef() int { return JsVal.of_undefined().tag() }
+fn tag_null() int { return JsVal.of_null().tag() }
+fn tag_bool() int { return JsVal.of_bool(false).tag() }
+fn tag_int() int { return JsVal.of_int(0).tag() }
+fn tag_float() int { return JsVal.of_float((0.0).to(f64)).tag() }
+fn tag_str() int { return JsVal.of_str("").tag() }
+fn tag_arr() int { return JsVal.of_array().tag() }
+fn tag_obj() int { return JsVal.of_object().tag() }
+fn tag_func() int { return JsVal.of_func(0, "").tag() }
+fn tag_sym() int { return JsVal.of_symbol(JsSymbol.for_key("")).tag() }
+
+fn sym_is_context() JsSymbol {
+    return JsSymbol.for_key("cordis.is")
+}
+
+fn sym_util_inspect() JsSymbol {
+    return JsSymbol.for_key("nodejs.util.inspect.custom")
+}
+
+fn is_str_or_sym_key(v JsVal) bool {
+    var t = v.tag()
+    return t == tag_str() || t == tag_sym()
+}
+
+fn js_val_to_key(v JsVal) JsKey {
+    if v.tag() == tag_sym() {
+        return JsKey.sym(v.as_sym())
+    }
+    if v.tag() == tag_str() {
+        return JsKey.str(v.as_str())
+    }
+    if v.tag() == tag_int() {
+        return JsKey.str(v.as_int().to(Str))
+    }
+    if v.tag() == tag_float() {
+        return JsKey.str(js_number_to_string(v.as_f64()))
+    }
+    if v.tag() == tag_bool() {
+        if v.as_bool() { return JsKey.str("true") }
+        return JsKey.str("false")
+    }
+    if v.tag() == tag_null() {
+        return JsKey.str("null")
+    }
+    if v.tag() == tag_undef() {
+        return JsKey.str("undefined")
+    }
+    return JsKey.str("[object Object]")
+}
+
+fn key_to_js_val(k JsKey) JsVal {
+    if k.is_sym() {
+        return JsVal.of_symbol(k.to_sym())
+    }
+    return JsVal.of_str(k.str_key.clone())
+}
+
+fn clone_js_key_item(keys List<JsKey>, idx int) JsKey {
+    var k = keys.get(idx).kind
+    var sk = keys.get(idx).str_key.clone()
+    var sid = keys.get(idx).sym_id
+    var sdesc = keys.get(idx).sym_desc.clone()
+    var sg = keys.get(idx).sym_global
+    var sgk = keys.get(idx).sym_gkey.clone()
+    return JsKey {
+        kind: k,
+        str_key: sk,
+        sym_id: sid,
+        sym_desc: sdesc,
+        sym_global: sg,
+        sym_gkey: sgk
+    }
+}
+
+fn keys_match(a JsKey, b JsKey) bool {
+    if a.kind != b.kind {
+        return false
+    }
+    if a.is_sym() {
+        return a.to_sym().equals(b.to_sym())
+    }
+    return a.str_key == b.str_key
+}
+
+// ============================================================================
+// Constants: FiberState & LoggerLevel & Color Palettes
+// ============================================================================
+
+pub const FIBER_PENDING int = 0
+pub const FIBER_LOADING int = 1
+pub const FIBER_ACTIVE int = 2
+pub const FIBER_FAILED int = 3
+pub const FIBER_DISPOSED int = 4
+pub const FIBER_UNLOADING int = 5
+
+pub const LOGGER_ERROR int = 0
+pub const LOGGER_WARN int = 1
+pub const LOGGER_INFO int = 2
+pub const LOGGER_DEBUG int = 3
+
+pub fn c16() List<int> {
+    var out = List<int>.new()
+    out.push(6)
+    out.push(2)
+    out.push(3)
+    out.push(4)
+    out.push(5)
+    out.push(1)
+    return out
+}
+
+pub fn c256() List<int> {
+    var out = List<int>.new()
+    out.push(20)
+    out.push(21)
+    out.push(26)
+    out.push(27)
+    out.push(32)
+    out.push(33)
+    out.push(38)
+    out.push(39)
+    out.push(40)
+    out.push(41)
+    out.push(42)
+    out.push(43)
+    out.push(44)
+    out.push(45)
+    out.push(56)
+    out.push(57)
+    out.push(62)
+    out.push(63)
+    out.push(68)
+    out.push(69)
+    out.push(74)
+    out.push(75)
+    out.push(76)
+    out.push(77)
+    out.push(78)
+    out.push(79)
+    out.push(80)
+    out.push(81)
+    out.push(92)
+    out.push(93)
+    out.push(98)
+    out.push(99)
+    out.push(112)
+    out.push(113)
+    out.push(129)
+    out.push(134)
+    out.push(135)
+    out.push(148)
+    out.push(149)
+    out.push(160)
+    out.push(161)
+    out.push(162)
+    out.push(163)
+    out.push(164)
+    out.push(165)
+    out.push(166)
+    out.push(167)
+    out.push(168)
+    out.push(169)
+    out.push(170)
+    out.push(171)
+    out.push(172)
+    out.push(173)
+    out.push(178)
+    out.push(179)
+    out.push(184)
+    out.push(185)
+    out.push(196)
+    out.push(197)
+    out.push(198)
+    out.push(199)
+    out.push(200)
+    out.push(201)
+    out.push(202)
+    out.push(203)
+    out.push(204)
+    out.push(205)
+    out.push(206)
+    out.push(207)
+    out.push(208)
+    out.push(209)
+    out.push(214)
+    out.push(215)
+    out.push(220)
+    out.push(221)
+    return out
+}
+
+// ============================================================================
+// Shared Runtime Records (one runtime hub per root Context)
+// ============================================================================
+
+var _roots List<dynamic> = List<dynamic>.new()
+var _ctx_map_wkeys List<int> = List<int>.new()
+var _ctx_map_ids List<int> = List<int>.new()
+var _ctx_records List<dynamic> = List<dynamic>.new()
+
+fn alloc_root(
+    reflect_val JsVal,
+    events_val JsVal,
+    logger_val JsVal,
+    fiber_val JsVal,
+    registry_val JsVal
+) int {
+    var rid = _roots.len()
+    var r_raw dynamic = reflect_val.raw
+    var e_raw dynamic = events_val.raw
+    var l_raw dynamic = logger_val.raw
+    var f_raw dynamic = fiber_val.raw
+    var reg_raw dynamic = registry_val.raw
+    var rec dynamic = {
+        "reflect_js": r_raw,
+        "events_js": e_raw,
+        "logger_js": l_raw,
+        "root_fiber_js": f_raw,
+        "registry_js": reg_raw,
+        "store": JsVal.of_object_null_proto().raw,
+        "props": JsVal.of_object_null_proto().raw,
+        "impl_counter": 0,
+        "hooks_map": JsVal.of_object_null_proto().raw,
+        "buf_size": 1000,
+        "buf_msgs": JsVal.of_array().raw,
+        "sn_msg": 0,
+        "sn_exp": 0,
+        "exp_ids": JsVal.of_array().raw,
+        "exp_vals": JsVal.of_array().raw
+    }
+    _roots.push(rec.move)
+    return rid
+}
+
+fn register_ctx(root_id int, ctx_proxy JsVal, ctx_target JsVal, fiber_val JsVal) int {
+    var cid = _ctx_records.len()
+    var p_raw dynamic = ctx_proxy.raw
+    var t_raw dynamic = ctx_target.raw
+    var f_raw dynamic = fiber_val.raw
+    var rec dynamic = {
+        "root_id": root_id,
+        "proxy": p_raw,
+        "target": t_raw,
+        "fiber": f_raw
+    }
+    _ctx_records.push(rec.move)
+    _ctx_map_wkeys.push(ctx_proxy.weak_identity_key())
+    _ctx_map_ids.push(cid)
+    return cid
+}
+
+fn find_ctx_id_by_js(val JsVal) int {
+    var cur = val.share()
+    var guard = 0
+    while guard < 64 && !is_nullable(cur) {
+        var wk = cur.weak_identity_key()
+        if wk != 0 {
+            var i = _ctx_map_wkeys.len() - 1
+            while i >= 0 {
+                if _ctx_map_wkeys.get(i) == wk {
+                    return _ctx_map_ids.get(i)
+                }
+                i = i - 1
+            }
+        }
+        cur = js_get_prototype_of(cur)
+        guard = guard + 1
+    }
+    return -1
+}
+
+fn register_extended_ctx(root_id int, ctx_obj JsVal, fiber_val JsVal) int {
+    var cid = _ctx_records.len()
+    var o_raw dynamic = ctx_obj.raw
+    var f_raw dynamic = fiber_val.raw
+    var rec dynamic = {
+        "root_id": root_id,
+        "proxy": o_raw,
+        "target": o_raw,
+        "fiber": f_raw
+    }
+    _ctx_records.push(rec.move)
+    _ctx_map_wkeys.push(ctx_obj.weak_identity_key())
+    _ctx_map_ids.push(cid)
+    return cid
+}
+
+// ============================================================================
+// Root Fiber state & effect collection
+// ============================================================================
+
+var _fibers List<dynamic> = List<dynamic>.new()
+var _fiber_disposables List<DisposableList> = List<DisposableList>.new()
+
+fn fiber_disp_len(fid int) int {
+    var tmp = List<DisposableList>.new()
+    var out = 0
+    var idx = 0
+    while _fiber_disposables.len() > 0 {
+        var cur = _fiber_disposables.remove(0)
+        if idx == fid {
+            out = cur.length()
+        }
+        tmp.push(cur.move)
+        idx = idx + 1
+    }
+    while tmp.len() > 0 {
+        var item = tmp.remove(0)
+        _fiber_disposables.push(item.move)
+    }
+    return out
+}
+
+fn fiber_disp_push(fid int, d JsVal) void {
+    var tmp = List<DisposableList>.new()
+    var idx = 0
+    while _fiber_disposables.len() > 0 {
+        var cur = _fiber_disposables.remove(0)
+        if idx == fid {
+            var _sn = cur.push_raw(d.share())
+        }
+        tmp.push(cur.move)
+        idx = idx + 1
+    }
+    while tmp.len() > 0 {
+        var item = tmp.remove(0)
+        _fiber_disposables.push(item.move)
+    }
+}
+
+fn fiber_disp_delete(fid int, d JsVal) bool {
+    var tmp = List<DisposableList>.new()
+    var out = false
+    var idx = 0
+    while _fiber_disposables.len() > 0 {
+        var cur = _fiber_disposables.remove(0)
+        if idx == fid {
+            out = cur.delete(d.share())
+        }
+        tmp.push(cur.move)
+        idx = idx + 1
+    }
+    while tmp.len() > 0 {
+        var item = tmp.remove(0)
+        _fiber_disposables.push(item.move)
+    }
+    return out
+}
+
+fn fiber_disp_clear(fid int) void {
+    var tmp = List<DisposableList>.new()
+    var idx = 0
+    while _fiber_disposables.len() > 0 {
+        var cur = _fiber_disposables.remove(0)
+        if idx == fid {
+            var _cleared = cur.clear()
+        }
+        tmp.push(cur.move)
+        idx = idx + 1
+    }
+    while tmp.len() > 0 {
+        var item = tmp.remove(0)
+        _fiber_disposables.push(item.move)
+    }
+}
+
+fn create_root_fiber_js(parent_ctx JsVal) JsVal {
+    var fid = _fibers.len()
+    var f_obj = JsVal.of_object()
+    var dlist = DisposableList.new()
+    _fiber_disposables.push(dlist.move)
+    var hooks_obj = JsVal.of_object_null_proto()
+    var inject_obj = JsVal.of_object_null_proto()
+
+    var rec dynamic = {
+        "uid": 0,
+        "name": "root",
+        "state": FIBER_ACTIVE,
+        "parent": parent_ctx.raw,
+        "ctx": parent_ctx.raw,
+        "runtime": JsVal.of_null().raw,
+        "inject": inject_obj.raw,
+        "committed": JsVal.of_undefined().raw,
+        "provisions": JsVal.of_array().raw,
+        "update_hooks": JsVal.of_array().raw,
+        "update_hook_sn": 0
+    }
+    _fibers.push(rec.move)
+
+    f_obj.set_str("uid", JsVal.of_int(0))
+    f_obj.set_str("name", JsVal.of_str("root"))
+    f_obj.set_str("state", JsVal.of_int(FIBER_ACTIVE))
+    f_obj.set_str("runtime", JsVal.of_null())
+    f_obj.set_str("inject", inject_obj)
+    f_obj.set_str("committed", JsVal.of_undefined())
+    f_obj.set_str("hooks", hooks_obj)
+
+    var eff_cb JsCallable = FiberEffectFn { fiber_idx: fid }
+    var eff_fn = register_js_function("effect", 0, false, JsVal.of_undefined(), eff_cb)
+    f_obj.set_str("effect", eff_fn)
+
+    var assert_cb JsCallable = FiberAssertActiveFn { fiber_idx: fid }
+    var assert_fn = register_js_function("assertActive", 0, false, JsVal.of_undefined(), assert_cb)
+    f_obj.set_str("assertActive", assert_fn)
+
+    f_obj.set_str("_fid", JsVal.of_int(fid))
+    return f_obj
+}
+
+fn fiber_assert_active(fiber_js JsVal) void {
+    var st_v = proxy_get(fiber_js.share(), JsKey.str("state"), fiber_js.share())
+    if st_v.tag() == tag_int() {
+        var st = st_v.as_int()
+        if st == FIBER_DISPOSED || st == FIBER_UNLOADING {
+            throw_plain_error("CordisError", "cannot create effect on inactive context")
+        }
+    }
+    var uid_v = proxy_get(fiber_js.share(), JsKey.str("uid"), fiber_js.share())
+    if is_nullable(uid_v) {
+        throw_plain_error("CordisError", "cannot create effect on inactive context")
+    }
+}
+
+fn fiber_push_disposable(fiber_js JsVal, dispose_fn JsVal) void {
+    var fid_v = proxy_get(fiber_js.share(), JsKey.str("_fid"), fiber_js.share())
+    if fid_v.tag() != tag_int() {
+        return
+    }
+    var fid = fid_v.as_int()
+    if fid < 0 || fid >= _fibers.len() {
+        return
+    }
+    fiber_disp_push(fid, dispose_fn)
+}
+
+fn fiber_delete_disposable(fiber_js JsVal, dispose_fn JsVal) bool {
+    var fid_v = proxy_get(fiber_js.share(), JsKey.str("_fid"), fiber_js.share())
+    if fid_v.tag() != tag_int() {
+        return false
+    }
+    var fid = fid_v.as_int()
+    if fid < 0 || fid >= _fibers.len() {
+        return false
+    }
+    return fiber_disp_delete(fid, dispose_fn)
+}
+
+pub fn fiber_clear_disposables(fiber_js JsVal) void {
+    var fid_v = proxy_get(fiber_js.share(), JsKey.str("_fid"), fiber_js.share())
+    if fid_v.tag() != tag_int() {
+        return
+    }
+    var fid = fid_v.as_int()
+    if fid < 0 || fid >= _fibers.len() {
+        return
+    }
+    fiber_disp_clear(fid)
+}
+
+fn arr_of_js_list(xs List<JsVal>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < xs.len() {
+        arr.arr_push(xs.get(i).share())
+        i = i + 1
+    }
+    return arr
+}
+
+fn js_list_of_arr(arr JsVal) List<JsVal> {
+    var out = List<JsVal>.new()
+    if arr.tag() != tag_arr() {
+        return out
+    }
+    var i = 0
+    var n = arr.arr_len()
+    while i < n {
+        out.push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn fiber_effect_run(fiber_js JsVal, callback JsVal, _label Str) JsVal {
+    fiber_assert_active(fiber_js.share())
+    var res = proxy_apply(callback, JsVal.of_undefined(), List<JsVal>.new())
+    var disposers = JsVal.of_array()
+    if res.tag() == tag_func() {
+        disposers.arr_push(res.share())
+    } else if res.tag() == tag_arr() {
+        var n = res.arr_len()
+        var i = 0
+        while i < n {
+            var item = res.arr_get(i)
+            if item.tag() == tag_func() {
+                disposers.arr_push(item.share())
+            }
+            i = i + 1
+        }
+    }
+    var done_flag = JsVal.of_array()
+    done_flag.arr_push(JsVal.of_bool(false))
+    var disp_cb JsCallable = CombinedDisposeFn {
+        fiber_js_raw: fiber_js.raw,
+        disposers_raw: disposers.raw,
+        done_flag_raw: done_flag.raw
+    }
+    var disp_fn = register_js_function("dispose", 0, false, JsVal.of_undefined(), disp_cb)
+    fiber_push_disposable(fiber_js, disp_fn.share())
+    return disp_fn
+}
+
+type FiberEffectFn as JsCallable {
+    fiber_idx int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var rec dynamic = _fibers.get(.fiber_idx)
+        var ctx_raw dynamic = rec.ctx
+        var f_js = proxy_get(JsVal { raw: ctx_raw }, JsKey.str("fiber"), JsVal { raw: ctx_raw })
+        var cb = JsVal.of_undefined()
+        if args.len() > 0 { cb = args.get(0).share() }
+        var lbl = ""
+        if args.len() > 1 && args.get(1).tag() == tag_str() {
+            lbl = args.get(1).as_str()
+        }
+        return fiber_effect_run(f_js, cb, lbl)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FiberEffectFn { fiber_idx: .fiber_idx }
+        return c
+    }
+}
+
+type FiberAssertActiveFn as JsCallable {
+    fiber_idx int
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var rec dynamic = _fibers.get(.fiber_idx)
+        var ctx_raw dynamic = rec.ctx
+        var f_js = proxy_get(JsVal { raw: ctx_raw }, JsKey.str("fiber"), JsVal { raw: ctx_raw })
+        fiber_assert_active(f_js)
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FiberAssertActiveFn { fiber_idx: .fiber_idx }
+        return c
+    }
+}
+
+type CombinedDisposeFn as JsCallable {
+    fiber_js_raw dynamic
+    disposers_raw dynamic
+    done_flag_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var df = JsVal { raw: .done_flag_raw }
+        if df.arr_get(0).is_falsy() {
+            df.arr_set(0, JsVal.of_bool(true))
+            var darr = JsVal { raw: .disposers_raw }
+            var n = darr.arr_len()
+            var i = n - 1
+            var has_thenable = false
+            var task_res = JsVal.of_undefined()
+            while i >= 0 {
+                var fnv = darr.arr_get(i)
+                var res = proxy_apply(fnv, JsVal.of_undefined(), List<JsVal>.new())
+                if JsThenable.is_thenable_val(res) {
+                    has_thenable = true
+                    task_res = res
+                }
+                i = i - 1
+            }
+            if has_thenable {
+                return task_res
+            }
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CombinedDisposeFn {
+            fiber_js_raw: .fiber_js_raw,
+            disposers_raw: .disposers_raw,
+            done_flag_raw: .done_flag_raw
+        }
+        return c
+    }
+}
+
+// Track effect disposers for cleanup when deleting from fiber._disposables
+fn register_effect_disposer(fiber_js JsVal, single_dispose JsVal) JsVal {
+    fiber_assert_active(fiber_js.share())
+    var list = JsVal.of_array()
+    if single_dispose.tag() == tag_func() {
+        list.arr_push(single_dispose.share())
+    }
+    var cb JsCallable = ManagedEffectDisposeFn {
+        fiber_js_raw: fiber_js.raw,
+        disposers_raw: list.raw,
+        self_fn_raw: JsVal.of_undefined().raw,
+        removed: false
+    }
+    var fn_val = register_js_function("dispose", 0, false, JsVal.of_undefined(), cb)
+    fiber_push_disposable(fiber_js, fn_val.share())
+    return fn_val
+}
+
+type ManagedEffectDisposeFn as JsCallable {
+    fiber_js_raw dynamic
+    disposers_raw dynamic
+    self_fn_raw dynamic
+    removed bool
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var darr = JsVal { raw: .disposers_raw }
+        var i = darr.arr_len() - 1
+        var out = JsVal.of_undefined()
+        while i >= 0 {
+            var d = darr.arr_get(i)
+            out = proxy_apply(d, JsVal.of_undefined(), List<JsVal>.new())
+            i = i - 1
+        }
+        return out
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ManagedEffectDisposeFn {
+            fiber_js_raw: .fiber_js_raw,
+            disposers_raw: .disposers_raw,
+            self_fn_raw: .self_fn_raw,
+            removed: .removed
+        }
+        return c
+    }
+}
+
+// ============================================================================
+// ReflectService helpers: isSpecialProperty, errors, locate, handler
+// ============================================================================
+
+fn is_ascii_digit(ch Str) bool {
+    var u = str_to_utf16(ch)
+    if u.len() != 1 {
+        return false
+    }
+    var c = u.get(0)
+    return c >= 48 && c <= 57
+}
+
+fn is_nonzero_ascii_digit(ch Str) bool {
+    var u = str_to_utf16(ch)
+    if u.len() != 1 {
+        return false
+    }
+    var c = u.get(0)
+    return c >= 49 && c <= 57
+}
+
+pub fn is_canonical_parse_int(s Str) bool {
+    var n = s.len()
+    if n == 0 || n > 15 {
+        return false
+    }
+    if s == "0" {
+        return true
+    }
+    var i = 0
+    if s.slice(0, 1).to(Str) == "-" {
+        if n == 1 {
+            return false
+        }
+        i = 1
+    }
+    if !is_nonzero_ascii_digit(s.slice(i, i + 1).to(Str)) {
+        return false
+    }
+    i = i + 1
+    while i < n {
+        if !is_ascii_digit(s.slice(i, i + 1).to(Str)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+pub fn is_special_property(prop JsKey) bool {
+    if prop.is_sym() {
+        return true
+    }
+    var s = prop.str_key.clone()
+    if s == "prototype" || s == "then" {
+        return true
+    }
+    if s.len() > 0 && s.slice(0, 1).to(Str) == "_" {
+        return true
+    }
+    return is_canonical_parse_int(s)
+}
+
+fn create_access_error(message Str) JsVal {
+    var err = JsVal.of_object()
+    err.set_str("message", JsVal.of_str(message))
+    err.set_str("_is_access_placeholder", JsVal.of_bool(true))
+    return err
+}
+
+fn enhance_access_error(placeholder JsVal) JsVal {
+    var msg_v = placeholder.get_str("message")
+    var msg = ""
+    if msg_v.tag() == tag_str() {
+        msg = msg_v.as_str()
+    }
+    var outer = build_outer_stack(0).call()
+    var lines = List<Str>.new()
+    lines.push("Error: " + msg)
+    var i = 0
+    while i < outer.len() {
+        lines.push(outer.get(i).clone())
+        i = i + 1
+    }
+    return new_error_with_stack(msg, join_lines(lines))
+}
+
+fn unwrap_access_placeholder_and_throw(caught_msg Str, placeholder JsVal) void {
+    var thrown = take_thrown_val(caught_msg)
+    if thrown.same_ref(placeholder) {
+        throw_js_val(enhance_access_error(thrown))
+    }
+    throw_js_val(thrown)
+}
+
+fn iso_table_has_own(table JsVal, name Str) bool {
+    return table.find_own_entry_slot(JsKey.str(name)) >= 0
+}
+
+pub fn locate(ctx_js JsVal, name Str) JsVal {
+    var iso_table = proxy_get(ctx_js.share(), JsKey.sym(sym_isolate()), ctx_js.share())
+    var key = proxy_get(iso_table.share(), JsKey.str(name), iso_table.share())
+    var cur_fiber = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    var guard = 0
+    while guard < 128 && !is_nullable(cur_fiber) {
+        var fid_v = proxy_get(cur_fiber.share(), JsKey.str("_fid"), cur_fiber.share())
+        if fid_v.tag() == tag_int() {
+            var fid = fid_v.as_int()
+            if fid >= 0 && fid < _fibers.len() {
+                var frec dynamic = _fibers.get(fid)
+                var provs_raw dynamic = frec.provisions
+                var provs = JsVal { raw: provs_raw }
+                var pi = 0
+                var found_impl = JsVal.of_undefined()
+                while pi < provs.arr_len() {
+                    var p_js = provs.arr_get(pi)
+                    var pn = p_js.get_str("name")
+                    if pn.tag() == tag_str() && pn.as_str() == name {
+                        var pctx = p_js.get_str("ctx")
+                        var piso = proxy_get(pctx.share(), JsKey.sym(sym_isolate()), pctx.share())
+                        var pkey = proxy_get(piso.share(), JsKey.str(name), piso.share())
+                        if keys_match(js_val_to_key(pkey), js_val_to_key(key)) {
+                            found_impl = p_js
+                        }
+                    }
+                    pi = pi + 1
+                }
+                if !is_nullable(found_impl) {
+                    var out = JsVal.of_object()
+                    out.set_str("impl", found_impl)
+                    return out
+                }
+                var fctx_raw dynamic = frec.ctx
+                var fctx = JsVal { raw: fctx_raw }
+                var fiso = proxy_get(fctx.share(), JsKey.sym(sym_isolate()), fctx.share())
+                var wguard = 0
+                while wguard < 64 && !iso_table.same_ref(fiso) {
+                    if is_nullable(iso_table) || iso_table_has_own(iso_table.share(), name) {
+                        return JsVal.of_undefined()
+                    }
+                    iso_table = js_get_prototype_of(iso_table)
+                    wguard = wguard + 1
+                }
+                var comm = proxy_get(cur_fiber.share(), JsKey.str("committed"), cur_fiber.share())
+                var comm_impl = JsVal.of_undefined()
+                if !is_nullable(comm) {
+                    comm_impl = proxy_get(comm.share(), JsKey.str(name), comm.share())
+                }
+                var inj = proxy_get(cur_fiber.share(), JsKey.str("inject"), cur_fiber.share())
+                var has_inj = false
+                if !is_nullable(inj) {
+                    has_inj = proxy_has(inj.share(), JsKey.str(name))
+                }
+                if !is_nullable(comm_impl) || has_inj {
+                    var out2 = JsVal.of_object()
+                    out2.set_str("fiber", cur_fiber)
+                    out2.set_str("impl", comm_impl)
+                    return out2
+                }
+                var rt = proxy_get(cur_fiber.share(), JsKey.str("runtime"), cur_fiber.share())
+                if is_nullable(rt) {
+                    return JsVal.of_undefined()
+                }
+                var par = proxy_get(cur_fiber.share(), JsKey.str("parent"), cur_fiber.share())
+                if is_nullable(par) {
+                    return JsVal.of_undefined()
+                }
+                cur_fiber = proxy_get(par.share(), JsKey.str("fiber"), par.share())
+            } else {
+                cur_fiber = JsVal.of_null()
+            }
+        } else {
+            cur_fiber = JsVal.of_null()
+        }
+        guard = guard + 1
+    }
+    return JsVal.of_undefined()
+}
+
+type ReflectWaterfallInnerGet as JsCallable {
+    def_site_raw dynamic
+    ctx_raw dynamic
+    prop Str
+    err_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var def_site = JsVal { raw: .def_site_raw }
+        var ctx = JsVal { raw: .ctx_raw }
+        var err = JsVal { raw: .err_raw }
+        var result = locate(def_site, .prop)
+        if is_nullable(result) {
+            throw_js_val(err)
+        }
+        var impl_rec = result.get_str("impl")
+        if !is_nullable(impl_rec) {
+            return get_traceable(ctx, impl_rec.get_str("value"))
+        }
+        err.set_str("message", JsVal.of_str("cannot get required service \"" + .prop + "\" in inactive context"))
+        throw_js_val(err)
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReflectWaterfallInnerGet {
+            def_site_raw: .def_site_raw,
+            ctx_raw: .ctx_raw,
+            prop: .prop.clone(),
+            err_raw: .err_raw
+        }
+        return c
+    }
+}
+
+type ReflectWaterfallInnerSet as JsCallable {
+    root_id int
+    ctx_raw dynamic
+    prop Str
+    val_raw dynamic
+    err_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var ok = reflect_set_impl(.root_id, JsVal { raw: .ctx_raw }, .prop, JsVal { raw: .val_raw })
+        return JsVal.of_bool(ok)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReflectWaterfallInnerSet {
+            root_id: .root_id,
+            ctx_raw: .ctx_raw,
+            prop: .prop.clone(),
+            val_raw: .val_raw,
+            err_raw: .err_raw
+        }
+        return c
+    }
+}
+
+type ContextProxyHandler as JsProxyHandler {
+    root_id int
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if is_special_property(prop) {
+            return target.get_prop_with_receiver(prop, receiver)
+        }
+        if target.has_prop(prop) {
+            var direct_val = target.get_prop_with_receiver(prop, receiver)
+            return get_traceable(receiver, direct_val)
+        }
+        var prop_name = prop.str_key.clone()
+        var err = create_access_error("cannot get property \"" + prop_name + "\" without inject")
+        try {
+            var rrec dynamic = _roots.get(.root_id)
+            var props_raw dynamic = rrec.props
+            var props_js = JsVal { raw: props_raw }
+            var def_val = props_js.get_str(prop_name)
+            if !is_nullable(def_val) {
+                var dtype = def_val.get_str("type")
+                if dtype.tag() == tag_str() && dtype.as_str() == "accessor" {
+                    var getter = def_val.get_str("get")
+                    var sym_recv = proxy_get(receiver.share(), JsKey.sym(sym_receiver()), receiver.share())
+                    var gargs = List<JsVal>.new()
+                    gargs.push(sym_recv.share())
+                    gargs.push(err.share())
+                    return proxy_apply(getter, receiver, gargs)
+                }
+            }
+            var shadow_val = proxy_get(receiver.share(), JsKey.sym(sym_shadow()), receiver.share())
+            var def_site = receiver.share()
+            if !shadow_val.is_falsy() {
+                def_site = shadow_val.share()
+            }
+            var ds_fiber = proxy_get(def_site.share(), JsKey.str("fiber"), def_site.share())
+            var ds_rt = proxy_get(ds_fiber.share(), JsKey.str("runtime"), ds_fiber.share())
+            if is_nullable(ds_rt) {
+                return reflect_get_impl(.root_id, receiver, prop_name, false)
+            }
+            var inner_cb JsCallable = ReflectWaterfallInnerGet {
+                def_site_raw: def_site.raw,
+                ctx_raw: receiver.raw,
+                prop: prop_name.clone(),
+                err_raw: err.raw
+            }
+            var inner_fn = register_js_function("innerGet", 0, false, JsVal.of_undefined(), inner_cb)
+            var ev_args = List<JsVal>.new()
+            ev_args.push(JsVal.of_str("internal/get"))
+            ev_args.push(receiver.share())
+            ev_args.push(JsVal.of_str(prop_name))
+            ev_args.push(err.share())
+            ev_args.push(inner_fn.share())
+            return events_waterfall(.root_id, ev_args)
+        } catch m {
+            unwrap_access_placeholder_and_throw(m, err)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        if is_special_property(prop) {
+            return proxy_set(target, prop, value, receiver)
+        }
+        var prop_name = prop.str_key.clone()
+        var err = create_access_error("cannot set property \"" + prop_name + "\" without provide")
+        var rrec dynamic = _roots.get(.root_id)
+        var props_raw dynamic = rrec.props
+        var props_js = JsVal { raw: props_raw }
+        var def_val = props_js.get_str(prop_name)
+        if is_nullable(def_val) {
+            var r_fiber = proxy_get(receiver.share(), JsKey.str("fiber"), receiver.share())
+            var r_rt = proxy_get(r_fiber.share(), JsKey.str("runtime"), r_fiber.share())
+            if is_nullable(r_rt) {
+                return proxy_set(target, prop, value, receiver)
+            }
+            throw_js_val(enhance_access_error(err))
+        }
+        try {
+            var dtype = def_val.get_str("type")
+            if dtype.tag() == tag_str() && dtype.as_str() == "accessor" {
+                var setter = def_val.get_str("set")
+                if is_nullable(setter) {
+                    return false
+                }
+                var sym_recv = proxy_get(receiver.share(), JsKey.sym(sym_receiver()), receiver.share())
+                var sargs = List<JsVal>.new()
+                sargs.push(value.share())
+                sargs.push(sym_recv.share())
+                sargs.push(err.share())
+                var sres = proxy_apply(setter, receiver, sargs)
+                return !sres.is_falsy()
+            }
+            var inner_cb JsCallable = ReflectWaterfallInnerSet {
+                root_id: .root_id,
+                ctx_raw: receiver.raw,
+                prop: prop_name.clone(),
+                val_raw: value.raw,
+                err_raw: err.raw
+            }
+            var inner_fn = register_js_function("innerSet", 0, false, JsVal.of_undefined(), inner_cb)
+            var ev_args = List<JsVal>.new()
+            ev_args.push(JsVal.of_str("internal/set"))
+            ev_args.push(receiver.share())
+            ev_args.push(JsVal.of_str(prop_name))
+            ev_args.push(value.share())
+            ev_args.push(err.share())
+            ev_args.push(inner_fn.share())
+            var wres = events_waterfall(.root_id, ev_args)
+            return !wres.is_falsy()
+        } catch m {
+            unwrap_access_placeholder_and_throw(m, err)
+        }
+        return false
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        if is_special_property(prop) {
+            return target.has_prop(prop)
+        }
+        if target.has_prop(prop) {
+            return true
+        }
+        var rrec dynamic = _roots.get(.root_id)
+        var props_raw dynamic = rrec.props
+        var props_js = JsVal { raw: props_raw }
+        var dv = props_js.get_str(prop.str_key.clone())
+        return !dv.is_falsy()
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return invoke_js_function(target, this_arg, args)
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var c JsProxyHandler = ContextProxyHandler { root_id: .root_id }
+        return c
+    }
+}
+
+// ============================================================================
+// ReflectService methods
+// ============================================================================
+
+fn reflect_get_impl_record(root_id int, ctx_js JsVal, name Str, strict bool) JsVal {
+    var iso_table = proxy_get(ctx_js.share(), JsKey.sym(sym_isolate()), ctx_js.share())
+    var key = proxy_get(iso_table.share(), JsKey.str(name), iso_table.share())
+    if !is_str_or_sym_key(key) {
+        return JsVal.of_undefined()
+    }
+    var rrec dynamic = _roots.get(root_id)
+    var st_raw dynamic = rrec.store
+    var store = JsVal { raw: st_raw }
+    var impl_rec = store.get_prop(js_val_to_key(key))
+    if is_nullable(impl_rec) {
+        return JsVal.of_undefined()
+    }
+    if strict {
+        var ictx = impl_rec.get_str("ctx")
+        var ifiber = proxy_get(ictx.share(), JsKey.str("fiber"), ictx.share())
+        var istate = proxy_get(ifiber.share(), JsKey.str("state"), ifiber.share())
+        if istate.tag() != tag_int() || istate.as_int() != FIBER_ACTIVE {
+            return JsVal.of_undefined()
+        }
+    }
+    return impl_rec
+}
+
+fn reflect_get_impl(root_id int, ctx_js JsVal, name Str, strict bool) JsVal {
+    var impl_rec = reflect_get_impl_record(root_id, ctx_js.share(), name, strict)
+    if is_nullable(impl_rec) {
+        return get_traceable(ctx_js, JsVal.of_undefined())
+    }
+    return get_traceable(ctx_js, impl_rec.get_str("value"))
+}
+
+fn reflect_set_impl(root_id int, ctx_js JsVal, name Str, value JsVal) bool {
+    var iso_table = proxy_get(ctx_js.share(), JsKey.sym(sym_isolate()), ctx_js.share())
+    var key = proxy_get(iso_table.share(), JsKey.str(name), iso_table.share())
+    var impl_rec = JsVal.of_undefined()
+    if is_str_or_sym_key(key) {
+        var rrec dynamic = _roots.get(root_id)
+        var st_raw dynamic = rrec.store
+        var store = JsVal { raw: st_raw }
+        impl_rec = store.get_prop(js_val_to_key(key))
+    }
+    if is_nullable(impl_rec) {
+        throw_plain_error("Error", "cannot set property \"" + name + "\" without provide")
+    }
+    var ictx = impl_rec.get_str("ctx")
+    var ifiber = proxy_get(ictx.share(), JsKey.str("fiber"), ictx.share())
+    var cfiber = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    if !ifiber.same_ref(cfiber) {
+        throw_plain_error("Error", "cannot set property \"" + name + "\" in multiple fibers")
+    }
+    impl_rec.set_str("value", value)
+    return true
+}
+
+fn reflect_notify_impl(root_id int, ctx_js JsVal, names List<Str>) void {
+    var i = 0
+    while i < names.len() {
+        var name = names.get(i).clone()
+        var child = JsVal.of_object_with_proto(ctx_js.share())
+        var fcb JsCallable = IsolateFilterFn {
+            src_ctx_raw: ctx_js.raw,
+            name: name.clone()
+        }
+        var f_fn = register_js_function("filter", 0, false, JsVal.of_undefined(), fcb)
+        child.set_prop(JsKey.sym(sym_filter()), f_fn)
+        var impl_rec = reflect_get_impl_record(root_id, ctx_js.share(), name, false)
+        var val = JsVal.of_undefined()
+        if !is_nullable(impl_rec) {
+            val = impl_rec.get_str("value")
+        }
+        var args = List<JsVal>.new()
+        args.push(child.share())
+        args.push(JsVal.of_str("internal/service"))
+        args.push(JsVal.of_str(name))
+        args.push(val.share())
+        events_emit(root_id, args)
+        i = i + 1
+    }
+}
+
+type IsolateFilterFn as JsCallable {
+    src_ctx_raw dynamic
+    name Str
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        if args.len() == 0 { return JsVal.of_bool(false) }
+        var target = args.get(0).share()
+        var src = JsVal { raw: .src_ctx_raw }
+        var t_iso = proxy_get(target.share(), JsKey.sym(sym_isolate()), target.share())
+        var s_iso = proxy_get(src.share(), JsKey.sym(sym_isolate()), src.share())
+        var tk = proxy_get(t_iso.share(), JsKey.str(.name), t_iso.share())
+        var sk = proxy_get(s_iso.share(), JsKey.str(.name), s_iso.share())
+        return JsVal.of_bool(keys_match(js_val_to_key(tk), js_val_to_key(sk)))
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = IsolateFilterFn { src_ctx_raw: .src_ctx_raw, name: .name.clone() }
+        return c
+    }
+}
+
+fn reflect_provide_impl(root_id int, ctx_js JsVal, name Str, value JsVal, check JsVal) JsVal {
+    var eff_cb JsCallable = ProvideEffectBody {
+        root_id: root_id,
+        ctx_raw: ctx_js.raw,
+        name: name.clone(),
+        val_raw: value.raw,
+        check_raw: check.raw
+    }
+    var eff_fn = register_js_function("provideEffect", 0, false, JsVal.of_undefined(), eff_cb)
+    var f_js = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    return fiber_effect_run(f_js, eff_fn, "ctx.provide(\"" + name + "\")")
+}
+
+type ProvideEffectBody as JsCallable {
+    root_id int
+    ctx_raw dynamic
+    name Str
+    val_raw dynamic
+    check_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var ctx_js = JsVal { raw: .ctx_raw }
+        var val = JsVal { raw: .val_raw }
+        var check = JsVal { raw: .check_raw }
+        var rrec dynamic = _roots.get(.root_id)
+        var props_raw dynamic = rrec.props
+        var props_js = JsVal { raw: props_raw }
+        var cur_def = props_js.get_str(.name)
+        if !is_nullable(cur_def) {
+            var ctype = cur_def.get_str("type")
+            if !(ctype.tag() == tag_str() && ctype.as_str() == "service") {
+                var ts = ""
+                if ctype.tag() == tag_str() { ts = ctype.as_str() }
+                throw_plain_error("Error", "property \"" + .name + "\" is already declared as " + ts)
+            }
+        }
+        var svc_def = JsVal.of_object()
+        svc_def.set_str("type", JsVal.of_str("service"))
+        props_js.set_str(.name, svc_def)
+
+        var root_ctx = proxy_get(ctx_js.share(), JsKey.str("root"), ctx_js.share())
+        var root_iso = proxy_get(root_ctx.share(), JsKey.sym(sym_isolate()), root_ctx.share())
+        var cur_rk = root_iso.get_str(.name)
+        if is_nullable(cur_rk) {
+            root_iso.set_str(.name, JsVal.of_symbol(JsSymbol.unique(.name.clone())))
+        }
+        var iso = proxy_get(ctx_js.share(), JsKey.sym(sym_isolate()), ctx_js.share())
+        var key_val = proxy_get(iso.share(), JsKey.str(.name), iso.share())
+        var key = js_val_to_key(key_val)
+
+        var cnt int = rrec.impl_counter
+        cnt = cnt + 1
+        rrec.impl_counter = cnt
+
+        var st_raw dynamic = rrec.store
+        var store = JsVal { raw: st_raw }
+        var existing = store.get_prop(key)
+        if !is_nullable(existing) {
+            var ectx = existing.get_str("ctx")
+            var efib = proxy_get(ectx.share(), JsKey.str("fiber"), ectx.share())
+            var ename = proxy_get(efib.share(), JsKey.str("name"), efib.share())
+            var en = "root"
+            if ename.tag() == tag_str() { en = ename.as_str() }
+            throw_plain_error("Error", "service \"" + .name + "\" has been registered at <" + en + ">")
+        }
+
+        var impl_rec = JsVal.of_object()
+        impl_rec.set_str("uid", JsVal.of_int(cnt))
+        impl_rec.set_str("name", JsVal.of_str(.name))
+        impl_rec.set_str("value", val)
+        impl_rec.set_str("ctx", ctx_js.share())
+        impl_rec.set_str("check", check)
+        impl_rec.set_str("isolate", key_val.share())
+        store.set_prop(key, impl_rec.share())
+
+        var fib = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+        var fid_v = proxy_get(fib.share(), JsKey.str("_fid"), fib.share())
+        var fid = -1
+        if fid_v.tag() == tag_int() {
+            fid = fid_v.as_int()
+            var frec dynamic = _fibers.get(fid)
+            var provs_raw dynamic = frec.provisions
+            var provs = JsVal { raw: provs_raw }
+            provs.arr_push(impl_rec.share())
+        }
+        var fst = proxy_get(fib.share(), JsKey.str("state"), fib.share())
+        if fst.tag() == tag_int() && fst.as_int() == FIBER_ACTIVE {
+            var nlist = List<Str>.new()
+            nlist.push(.name.clone())
+            reflect_notify_impl(.root_id, ctx_js.share(), nlist)
+        }
+
+        var dcb JsCallable = ProvideDisposeFn {
+            root_id: .root_id,
+            ctx_raw: ctx_js.raw,
+            impl_raw: impl_rec.raw,
+            iso_sym_raw: key_val.raw,
+            name: .name.clone(),
+            fid: fid
+        }
+        return register_js_function("disposeProvide", 0, false, JsVal.of_undefined(), dcb)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ProvideEffectBody {
+            root_id: .root_id,
+            ctx_raw: .ctx_raw,
+            name: .name.clone(),
+            val_raw: .val_raw,
+            check_raw: .check_raw
+        }
+        return c
+    }
+}
+
+type ProvideDisposeFn as JsCallable {
+    root_id int
+    ctx_raw dynamic
+    impl_raw dynamic
+    iso_sym_raw dynamic
+    name Str
+    fid int
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var rrec dynamic = _roots.get(.root_id)
+        var st_raw dynamic = rrec.store
+        var store = JsVal { raw: st_raw }
+        var iso_val = JsVal { raw: .iso_sym_raw }
+        var key = js_val_to_key(iso_val)
+        var impl_rec = JsVal { raw: .impl_raw }
+        var cur = store.get_prop(key)
+        if !is_nullable(cur) && cur.same_ref(impl_rec) {
+            store.delete_own(key)
+        }
+        var ctx_js = JsVal { raw: .ctx_raw }
+        var iso_child = context_isolate_js(ctx_js, .name, iso_val)
+        var nlist = List<Str>.new()
+        nlist.push(.name.clone())
+        reflect_notify_impl(.root_id, iso_child, nlist)
+        if .fid >= 0 && .fid < _fibers.len() {
+            var frec dynamic = _fibers.get(.fid)
+            var provs_raw dynamic = frec.provisions
+            var provs = JsVal { raw: provs_raw }
+            var i = 0
+            while i < provs.arr_len() {
+                var p = provs.arr_get(i)
+                if p.same_ref(impl_rec) {
+                    provs.arr_splice_remove_one(i)
+                    break
+                }
+                i = i + 1
+            }
+        }
+        return JsThenable.resolved(JsVal.of_undefined()).to_js()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ProvideDisposeFn {
+            root_id: .root_id,
+            ctx_raw: .ctx_raw,
+            impl_raw: .impl_raw,
+            iso_sym_raw: .iso_sym_raw,
+            name: .name.clone(),
+            fid: .fid
+        }
+        return c
+    }
+}
+
+fn reflect_accessor_impl(root_id int, ctx_js JsVal, name Str, options JsVal) JsVal {
+    var eff_cb JsCallable = AccessorEffectBody {
+        root_id: root_id,
+        name: name.clone(),
+        opts_raw: options.raw
+    }
+    var eff_fn = register_js_function("accessorEffect", 0, false, JsVal.of_undefined(), eff_cb)
+    var f_js = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    return fiber_effect_run(f_js, eff_fn, "ctx.accessor(\"" + name + "\")")
+}
+
+type AccessorEffectBody as JsCallable {
+    root_id int
+    name Str
+    opts_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var opts = JsVal { raw: .opts_raw }
+        var rrec dynamic = _roots.get(.root_id)
+        var props_raw dynamic = rrec.props
+        var props_js = JsVal { raw: props_raw }
+        var existing = props_js.get_str(.name)
+        if props_js.find_own_entry_slot(JsKey.str(.name)) >= 0 {
+            var ts = ""
+            if !is_nullable(existing) {
+                var tv = existing.get_str("type")
+                if tv.tag() == tag_str() { ts = tv.as_str() }
+            }
+            throw_plain_error("Error", "property \"" + .name + "\" is already declared as " + ts)
+        }
+        var def = JsVal.of_object()
+        def.set_str("type", JsVal.of_str("accessor"))
+        var get_fn = proxy_get(opts.share(), JsKey.str("get"), opts.share())
+        var set_fn = proxy_get(opts.share(), JsKey.str("set"), opts.share())
+        def.set_str("get", get_fn)
+        def.set_str("set", set_fn)
+        props_js.set_str(.name, def)
+
+        var dcb JsCallable = AccessorDisposeFn {
+            root_id: .root_id,
+            name: .name.clone()
+        }
+        return register_js_function("disposeAccessor", 0, false, JsVal.of_undefined(), dcb)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AccessorEffectBody {
+            root_id: .root_id,
+            name: .name.clone(),
+            opts_raw: .opts_raw
+        }
+        return c
+    }
+}
+
+type AccessorDisposeFn as JsCallable {
+    root_id int
+    name Str
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var rrec dynamic = _roots.get(.root_id)
+        var props_raw dynamic = rrec.props
+        var props_js = JsVal { raw: props_raw }
+        var deleted = props_js.delete_own(JsKey.str(.name))
+        return JsVal.of_bool(deleted)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AccessorDisposeFn { root_id: .root_id, name: .name.clone() }
+        return c
+    }
+}
+
+fn reflect_mixin_impl(root_id int, ctx_js JsVal, source JsVal, mixins JsVal) JsVal {
+    var eff_cb JsCallable = MixinEffectBody {
+        root_id: root_id,
+        ctx_raw: ctx_js.raw,
+        source_raw: source.raw,
+        mixins_raw: mixins.raw
+    }
+    var eff_fn = register_js_function("mixinEffect", 0, false, JsVal.of_undefined(), eff_cb)
+    var f_js = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    return fiber_effect_run(f_js, eff_fn, "ctx.mixin()")
+}
+
+type MixinEffectBody as JsCallable {
+    root_id int
+    ctx_raw dynamic
+    source_raw dynamic
+    mixins_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var ctx_js = JsVal { raw: .ctx_raw }
+        var source = JsVal { raw: .source_raw }
+        var mixins = JsVal { raw: .mixins_raw }
+        var disp_list = JsVal.of_array()
+        if mixins.tag() == tag_arr() {
+            var n = mixins.arr_len()
+            var i = 0
+            while i < n {
+                var key_v = mixins.arr_get(i)
+                if key_v.tag() == tag_str() {
+                    var kstr = key_v.as_str()
+                    var d = register_single_mixin_accessor(.root_id, ctx_js.share(), source.share(), kstr.clone(), kstr)
+                    disp_list.arr_push(d)
+                }
+                i = i + 1
+            }
+        } else if is_object(mixins) {
+            var keys = mixins.own_enumerable_string_keys()
+            var j = 0
+            while j < keys.len() {
+                var src_k = keys.get(j).clone()
+                var dst_v = mixins.get_str(src_k.clone())
+                if dst_v.tag() == tag_str() {
+                    var d2 = register_single_mixin_accessor(.root_id, ctx_js.share(), source.share(), src_k, dst_v.as_str())
+                    disp_list.arr_push(d2)
+                }
+                j = j + 1
+            }
+        }
+        return disp_list
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MixinEffectBody {
+            root_id: .root_id,
+            ctx_raw: .ctx_raw,
+            source_raw: .source_raw,
+            mixins_raw: .mixins_raw
+        }
+        return c
+    }
+}
+
+fn register_single_mixin_accessor(root_id int, ctx_js JsVal, source JsVal, src_key Str, dst_key Str) JsVal {
+    var get_cb JsCallable = MixinGetterFn { source_raw: source.raw, src_key: src_key.clone() }
+    var set_cb JsCallable = MixinSetterFn { source_raw: source.raw, src_key: src_key.clone() }
+    var opts = JsVal.of_object()
+    opts.set_str("get", register_js_function("get", 0, false, JsVal.of_undefined(), get_cb))
+    opts.set_str("set", register_js_function("set", 0, false, JsVal.of_undefined(), set_cb))
+    return reflect_accessor_impl(root_id, ctx_js, dst_key, opts)
+}
+
+type MixinGetterFn as JsCallable {
+    source_raw dynamic
+    src_key Str
+
+    fn invoke(this_ctx JsVal, args List<JsVal>) JsVal {
+        var source = JsVal { raw: .source_raw }
+        var recv = JsVal.of_undefined()
+        if args.len() > 0 { recv = args.get(0).share() }
+        var service = proxy_get(this_ctx.share(), js_val_to_key(source), this_ctx.share())
+        if is_nullable(service) {
+            return service
+        }
+        var mx = service.share()
+        if !recv.is_falsy() {
+            mx = with_props(recv, service.share())
+        }
+        var val = proxy_get(service.share(), JsKey.str(.src_key), mx.share())
+        if val.tag() != tag_func() {
+            return val
+        }
+        var bound_this = mx.share()
+        if is_nullable(bound_this) {
+            bound_this = service.share()
+        }
+        var bcb JsCallable = BoundMethodFn { fn_raw: val.raw, this_raw: bound_this.raw }
+        return register_js_function(.src_key, 0, false, JsVal.of_undefined(), bcb)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MixinGetterFn { source_raw: .source_raw, src_key: .src_key.clone() }
+        return c
+    }
+}
+
+type MixinSetterFn as JsCallable {
+    source_raw dynamic
+    src_key Str
+
+    fn invoke(this_ctx JsVal, args List<JsVal>) JsVal {
+        var source = JsVal { raw: .source_raw }
+        var val = JsVal.of_undefined()
+        var recv = JsVal.of_undefined()
+        if args.len() > 0 { val = args.get(0).share() }
+        if args.len() > 1 { recv = args.get(1).share() }
+        var service = proxy_get(this_ctx.share(), js_val_to_key(source), this_ctx.share())
+        var mx = service.share()
+        if !recv.is_falsy() {
+            mx = with_props(recv, service.share())
+        }
+        var ok = proxy_set(service, JsKey.str(.src_key), val, mx)
+        return JsVal.of_bool(ok)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MixinSetterFn { source_raw: .source_raw, src_key: .src_key.clone() }
+        return c
+    }
+}
+
+type BoundMethodFn as JsCallable {
+    fn_raw dynamic
+    this_raw dynamic
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var fn_val = JsVal { raw: .fn_raw }
+        var bound_this = JsVal { raw: .this_raw }
+        return proxy_apply(fn_val, bound_this, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = BoundMethodFn { fn_raw: .fn_raw, this_raw: .this_raw }
+        return c
+    }
+}
+
+type BindProxyHandler as JsProxyHandler {
+    ctx_raw dynamic
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        return proxy_get(target, prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        return proxy_set(target, prop, value, receiver)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = JsVal { raw: .ctx_raw }
+        var tr_this = get_traceable(ctx_js.share(), this_arg)
+        var tr_args = List<JsVal>.new()
+        var i = 0
+        while i < args.len() {
+            tr_args.push(get_traceable(ctx_js.share(), args.get(i).share()))
+            i = i + 1
+        }
+        return proxy_apply(target, tr_this, tr_args)
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var c JsProxyHandler = BindProxyHandler { ctx_raw: .ctx_raw }
+        return c
+    }
+}
+
+fn reflect_bind_impl(ctx_js JsVal, callback JsVal) JsVal {
+    var bh JsProxyHandler = BindProxyHandler { ctx_raw: ctx_js.raw }
+    return create_proxy(callback, bh)
+}
+
+fn create_reflect_service_js(root_id int, ctx_js JsVal) JsVal {
+    var r = JsVal.of_object()
+    var rrec dynamic = _roots.get(root_id)
+    var st_raw dynamic = rrec.store
+    var pr_raw dynamic = rrec.props
+    r.set_str("ctx", ctx_js.share())
+    r.set_str("store", JsVal { raw: st_raw })
+    r.set_str("props", JsVal { raw: pr_raw })
+
+    var tr = JsVal.of_object()
+    tr.set_str("property", JsVal.of_str("ctx"))
+    tr.set_str("noShadow", JsVal.of_bool(true))
+    var _dp = define_property(r.share(), JsKey.sym(sym_tracker()), tr)
+
+    var get_cb JsCallable = ReflectMethodGet { root_id: root_id }
+    r.set_str("get", register_js_function("get", 0, false, JsVal.of_undefined(), get_cb))
+
+    var set_cb JsCallable = ReflectMethodSet { root_id: root_id }
+    r.set_str("set", register_js_function("set", 0, false, JsVal.of_undefined(), set_cb))
+
+    var prov_cb JsCallable = ReflectMethodProvide { root_id: root_id }
+    r.set_str("provide", register_js_function("provide", 0, false, JsVal.of_undefined(), prov_cb))
+
+    var acc_cb JsCallable = ReflectMethodAccessor { root_id: root_id }
+    r.set_str("accessor", register_js_function("accessor", 0, false, JsVal.of_undefined(), acc_cb))
+
+    var mx_cb JsCallable = ReflectMethodMixin { root_id: root_id }
+    r.set_str("mixin", register_js_function("mixin", 0, false, JsVal.of_undefined(), mx_cb))
+
+    var not_cb JsCallable = ReflectMethodNotify { root_id: root_id }
+    r.set_str("notify", register_js_function("notify", 0, false, JsVal.of_undefined(), not_cb))
+
+    var trc_cb JsCallable = ReflectMethodTrace { pad: 0 }
+    r.set_str("trace", register_js_function("trace", 0, false, JsVal.of_undefined(), trc_cb))
+
+    var bnd_cb JsCallable = ReflectMethodBind { pad: 0 }
+    r.set_str("bind", register_js_function("bind", 0, false, JsVal.of_undefined(), bnd_cb))
+
+    return r
+}
+
+fn install_reflect_mixins(root_id int, ctx_js JsVal) void {
+    var m1 = JsVal.of_array()
+    m1.arr_push(JsVal.of_str("get"))
+    m1.arr_push(JsVal.of_str("set"))
+    m1.arr_push(JsVal.of_str("provide"))
+    m1.arr_push(JsVal.of_str("accessor"))
+    m1.arr_push(JsVal.of_str("mixin"))
+    var _d1 = reflect_mixin_impl(root_id, ctx_js.share(), JsVal.of_str("reflect"), m1)
+
+    var m2 = JsVal.of_array()
+    m2.arr_push(JsVal.of_str("runtime"))
+    m2.arr_push(JsVal.of_str("effect"))
+    var _d2 = reflect_mixin_impl(root_id, ctx_js.share(), JsVal.of_str("fiber"), m2)
+
+    var m3 = JsVal.of_array()
+    m3.arr_push(JsVal.of_str("inject"))
+    m3.arr_push(JsVal.of_str("plugin"))
+    var _d3 = reflect_mixin_impl(root_id, ctx_js.share(), JsVal.of_str("registry"), m3)
+
+    var m4 = JsVal.of_array()
+    m4.arr_push(JsVal.of_str("on"))
+    m4.arr_push(JsVal.of_str("once"))
+    m4.arr_push(JsVal.of_str("parallel"))
+    m4.arr_push(JsVal.of_str("emit"))
+    m4.arr_push(JsVal.of_str("serial"))
+    m4.arr_push(JsVal.of_str("bail"))
+    m4.arr_push(JsVal.of_str("waterfall"))
+    var _d4 = reflect_mixin_impl(root_id, ctx_js.share(), JsVal.of_str("events"), m4)
+}
+
+fn extract_ctx_from_service_this(this_arg JsVal) JsVal {
+    return proxy_get(this_arg.share(), JsKey.str("ctx"), this_arg.share())
+}
+
+type ReflectMethodGet as JsCallable {
+    root_id int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = extract_ctx_from_service_this(this_arg)
+        var name = ""
+        if args.len() > 0 && args.get(0).tag() == tag_str() { name = args.get(0).as_str() }
+        var strict = true
+        if args.len() > 1 && args.get(1).tag() != tag_undef() {
+            var sv = args.get(1).share()
+            strict = !sv.is_falsy()
+        }
+        return reflect_get_impl(.root_id, ctx_js, name, strict)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReflectMethodGet { root_id: .root_id }
+        return c
+    }
+}
+
+type ReflectMethodSet as JsCallable {
+    root_id int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = extract_ctx_from_service_this(this_arg)
+        var name = ""
+        if args.len() > 0 && args.get(0).tag() == tag_str() { name = args.get(0).as_str() }
+        var val = JsVal.of_undefined()
+        if args.len() > 1 { val = args.get(1).share() }
+        return JsVal.of_bool(reflect_set_impl(.root_id, ctx_js, name, val))
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReflectMethodSet { root_id: .root_id }
+        return c
+    }
+}
+
+type ReflectMethodProvide as JsCallable {
+    root_id int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = extract_ctx_from_service_this(this_arg)
+        var name = ""
+        if args.len() > 0 && args.get(0).tag() == tag_str() { name = args.get(0).as_str() }
+        var val = JsVal.of_undefined()
+        if args.len() > 1 { val = args.get(1).share() }
+        var chk = JsVal.of_undefined()
+        if args.len() > 2 { chk = args.get(2).share() }
+        return reflect_provide_impl(.root_id, ctx_js, name, val, chk)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReflectMethodProvide { root_id: .root_id }
+        return c
+    }
+}
+
+type ReflectMethodAccessor as JsCallable {
+    root_id int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = extract_ctx_from_service_this(this_arg)
+        var name = ""
+        if args.len() > 0 && args.get(0).tag() == tag_str() { name = args.get(0).as_str() }
+        var opts = JsVal.of_object()
+        if args.len() > 1 { opts = args.get(1).share() }
+        return reflect_accessor_impl(.root_id, ctx_js, name, opts)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReflectMethodAccessor { root_id: .root_id }
+        return c
+    }
+}
+
+type ReflectMethodMixin as JsCallable {
+    root_id int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = extract_ctx_from_service_this(this_arg)
+        var src = JsVal.of_undefined()
+        var mxs = JsVal.of_array()
+        if args.len() > 0 { src = args.get(0).share() }
+        if args.len() > 1 { mxs = args.get(1).share() }
+        return reflect_mixin_impl(.root_id, ctx_js, src, mxs)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReflectMethodMixin { root_id: .root_id }
+        return c
+    }
+}
+
+type ReflectMethodNotify as JsCallable {
+    root_id int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = extract_ctx_from_service_this(this_arg)
+        var names = List<Str>.new()
+        if args.len() > 0 && args.get(0).tag() == tag_arr() {
+            var arr = args.get(0).share()
+            var i = 0
+            while i < arr.arr_len() {
+                var item = arr.arr_get(i)
+                if item.tag() == tag_str() { names.push(item.as_str()) }
+                i = i + 1
+            }
+        }
+        reflect_notify_impl(.root_id, ctx_js, names)
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReflectMethodNotify { root_id: .root_id }
+        return c
+    }
+}
+
+type ReflectMethodTrace as JsCallable {
+    pad int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = extract_ctx_from_service_this(this_arg)
+        var val = JsVal.of_undefined()
+        if args.len() > 0 { val = args.get(0).share() }
+        return get_traceable(ctx_js, val)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReflectMethodTrace { pad: 0 }
+        return c
+    }
+}
+
+type ReflectMethodBind as JsCallable {
+    pad int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = extract_ctx_from_service_this(this_arg)
+        var cb = JsVal.of_undefined()
+        if args.len() > 0 { cb = args.get(0).share() }
+        return reflect_bind_impl(ctx_js, cb)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReflectMethodBind { pad: 0 }
+        return c
+    }
+}
+
+// ============================================================================
+// EventsService: isBailed, aggregate, _resolve, 5 dispatch modes, on, once
+// ============================================================================
+
+pub fn is_bailed(value JsVal) bool {
+    var t = value.tag()
+    if t == tag_null() || t == tag_undef() {
+        return false
+    }
+    if t == tag_bool() && !value.as_bool() {
+        return false
+    }
+    return true
+}
+
+fn aggregate_errors(_name JsKey, errors List<JsVal>) void {
+    if errors.len() == 0 {
+        return
+    }
+    var agg = JsVal.of_object()
+    agg.set_str("name", JsVal.of_str("AggregateError"))
+    agg.set_str("message", JsVal.of_str(""))
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < errors.len() {
+        arr.arr_push(errors.get(i).share())
+        i = i + 1
+    }
+    agg.set_str("errors", arr)
+    agg.set_str("stack", JsVal.of_str("AggregateError\n    at aggregate (<native>:1:1)"))
+    throw_js_val(agg)
+}
+
+fn is_this_arg_candidate(v JsVal) bool {
+    var t = v.tag()
+    return t == tag_obj() || t == tag_arr() || t == tag_null() || t == tag_func()
+}
+
+fn events_get_hook_list(root_id int, key JsKey) JsVal {
+    var rrec dynamic = _roots.get(root_id)
+    var hm_raw dynamic = rrec.hooks_map
+    var hm = JsVal { raw: hm_raw }
+    var arr = hm.get_prop(key)
+    if arr.tag() != tag_arr() {
+        return JsVal.of_array()
+    }
+    return arr
+}
+
+fn events_set_hook_list(root_id int, key JsKey, arr JsVal) void {
+    var rrec dynamic = _roots.get(root_id)
+    var hm_raw dynamic = rrec.hooks_map
+    var hm = JsVal { raw: hm_raw }
+    hm.set_prop(key, arr)
+}
+
+type EventsResolveResult {
+    this_arg JsVal
+    hooks JsVal
+    name JsKey
+    rem_args List<JsVal>
+}
+
+fn events_resolve(root_id int, kind Str, raw_args List<JsVal>) EventsResolveResult {
+    var args = List<JsVal>.new()
+    var ai = 0
+    while ai < raw_args.len() {
+        args.push(raw_args.get(ai).share())
+        ai = ai + 1
+    }
+    var this_arg = JsVal.of_null()
+    if args.len() > 0 && is_this_arg_candidate(args.get(0).share()) {
+        this_arg = args.remove(0)
+    }
+    var name_val = JsVal.of_undefined()
+    if args.len() > 0 {
+        name_val = args.remove(0)
+    }
+    var name = js_val_to_key(name_val)
+    var is_internal_str = !name.is_sym() && name.str_key.len() >= 9 && name.str_key.slice(0, 9).to(Str) == "internal/"
+    if !is_internal_str {
+        var dispatch_hooks = events_get_hook_list(root_id, JsKey.str("internal/dispatch"))
+        if dispatch_hooks.arr_len() > 0 {
+            var rem_arr = JsVal.of_array()
+            var ri = 0
+            while ri < args.len() {
+                rem_arr.arr_push(args.get(ri).share())
+                ri = ri + 1
+            }
+            var d_args = List<JsVal>.new()
+            d_args.push(JsVal.of_str("internal/dispatch"))
+            d_args.push(JsVal.of_str(kind))
+            d_args.push(key_to_js_val(name))
+            d_args.push(rem_arr.share())
+            d_args.push(this_arg.share())
+            events_emit(root_id, d_args)
+        }
+    }
+    var filter = JsVal.of_undefined()
+    if !is_nullable(this_arg) {
+        filter = proxy_get(this_arg.share(), JsKey.sym(sym_filter()), this_arg.share())
+    }
+    var has_filter = filter.tag() == tag_func()
+    var src_hooks = events_get_hook_list(root_id, name)
+    var filtered = JsVal.of_array()
+    var hi = 0
+    while hi < src_hooks.arr_len() {
+        var h_js = src_hooks.arr_get(hi)
+        var gprop = proxy_get(h_js.share(), JsKey.str("global"), h_js.share())
+        var is_global = !gprop.is_falsy()
+        var pass = is_global || !has_filter
+        if !pass {
+            var hctx = proxy_get(h_js.share(), JsKey.str("ctx"), h_js.share())
+            var f_args = List<JsVal>.new()
+            f_args.push(hctx.share())
+            var fres = proxy_apply(filter.share(), this_arg.share(), f_args)
+            pass = !fres.is_falsy()
+        }
+        if pass {
+            filtered.arr_push(h_js.share())
+        }
+        hi = hi + 1
+    }
+    return EventsResolveResult {
+        this_arg: this_arg,
+        hooks: filtered,
+        name: name,
+        rem_args: args
+    }
+}
+
+fn hook_is_removed(h_js JsVal) bool {
+    var v = proxy_get(h_js.share(), JsKey.str("removed"), h_js.share())
+    return !v.is_falsy()
+}
+
+fn events_emit(root_id int, raw_args List<JsVal>) void {
+    var r = events_resolve(root_id, "emit", raw_args)
+    var i = 0
+    var hn = r.hooks.arr_len()
+    while i < hn {
+        var h_js = r.hooks.arr_get(i)
+        if !hook_is_removed(h_js.share()) {
+            var cb = proxy_get(h_js.share(), JsKey.str("callback"), h_js.share())
+            var _u = proxy_apply(cb, r.this_arg.share(), r.rem_args)
+        }
+        i = i + 1
+    }
+}
+
+fn events_bail(root_id int, raw_args List<JsVal>) JsVal {
+    var r = events_resolve(root_id, "bail", raw_args)
+    var i = 0
+    var hn = r.hooks.arr_len()
+    while i < hn {
+        var h_js = r.hooks.arr_get(i)
+        if !hook_is_removed(h_js.share()) {
+            var cb = proxy_get(h_js.share(), JsKey.str("callback"), h_js.share())
+            var res = proxy_apply(cb, r.this_arg.share(), r.rem_args)
+            if is_bailed(res) {
+                return res
+            }
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn events_serial(root_id int, raw_args List<JsVal>) JsVal {
+    var r = events_resolve(root_id, "serial", raw_args)
+    var i = 0
+    var hn = r.hooks.arr_len()
+    var has_ret = false
+    var ret_val = JsVal.of_undefined()
+    while i < hn && !has_ret {
+        var h_js = r.hooks.arr_get(i)
+        if !hook_is_removed(h_js.share()) {
+            var cb = proxy_get(h_js.share(), JsKey.str("callback"), h_js.share())
+            try {
+                var raw_res = proxy_apply(cb, r.this_arg.share(), r.rem_args)
+                var unwrapped = raw_res.share()
+                if JsThenable.is_thenable_val(raw_res) {
+                    var rej_v = raw_res.get_str("rejected")
+                    var is_rej = !rej_v.is_falsy()
+                    if is_rej {
+                        has_ret = true
+                        ret_val = raw_res
+                    } else {
+                        unwrapped = raw_res.get_str("value")
+                    }
+                }
+                if !has_ret && is_bailed(unwrapped) {
+                    has_ret = true
+                    ret_val = JsThenable.resolved(unwrapped).to_js()
+                }
+            } catch m {
+                has_ret = true
+                ret_val = JsThenable.reject_with(take_thrown_val(m)).to_js()
+            }
+        }
+        i = i + 1
+    }
+    if has_ret {
+        return ret_val
+    }
+    return JsThenable.resolved(JsVal.of_undefined()).to_js()
+}
+
+fn events_parallel(root_id int, raw_args List<JsVal>) JsVal {
+    var r = events_resolve(root_id, "parallel", raw_args)
+    var errors = List<JsVal>.new()
+    var i = 0
+    var hn = r.hooks.arr_len()
+    while i < hn {
+        var h_js = r.hooks.arr_get(i)
+        if !hook_is_removed(h_js.share()) {
+            var cb = proxy_get(h_js.share(), JsKey.str("callback"), h_js.share())
+            try {
+                var raw_res = proxy_apply(cb, r.this_arg.share(), r.rem_args)
+                if JsThenable.is_thenable_val(raw_res) {
+                    var rej_v2 = raw_res.get_str("rejected")
+                    var is_rej = !rej_v2.is_falsy()
+                    if is_rej {
+                        errors.push(raw_res.get_str("error"))
+                    }
+                }
+            } catch m {
+                errors.push(take_thrown_val(m))
+            }
+        }
+        i = i + 1
+    }
+    if errors.len() > 0 {
+        var agg_rej = JsVal.of_undefined()
+        var has_agg = false
+        try {
+            aggregate_errors(r.name, errors)
+        } catch m2 {
+            has_agg = true
+            agg_rej = JsThenable.reject_with(take_thrown_val(m2)).to_js()
+        }
+        if has_agg {
+            return agg_rej
+        }
+    }
+    return JsThenable.resolved(JsVal.of_undefined()).to_js()
+}
+
+fn waterfall_dispatch_step(hooks JsVal, state_arr JsVal, this_arg JsVal, args List<JsVal>, inner JsVal) JsVal {
+    var idx = state_arr.arr_get(0).as_int()
+    var hn = hooks.arr_len()
+    while idx < hn {
+        var h_check = hooks.arr_get(idx)
+        if hook_is_removed(h_check) {
+            idx = idx + 1
+        } else {
+            break
+        }
+    }
+    if idx >= hn {
+        state_arr.arr_set(0, JsVal.of_int(idx + 1))
+        return proxy_apply(inner, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    var hook = hooks.arr_get(idx)
+    state_arr.arr_set(0, JsVal.of_int(idx + 1))
+    var called_flag = JsVal.of_array()
+    called_flag.arr_push(JsVal.of_bool(false))
+    var args_arr = arr_of_js_list(args)
+    var ncb JsCallable = WaterfallNextFn {
+        hooks_raw: hooks.raw,
+        state_arr_raw: state_arr.raw,
+        this_raw: this_arg.raw,
+        args_raw: args_arr.raw,
+        inner_raw: inner.raw,
+        called_raw: called_flag.raw
+    }
+    var next_fn = register_js_function("next", 0, false, JsVal.of_undefined(), ncb)
+    var call_args = List<JsVal>.new()
+    var ai = 0
+    while ai < args.len() {
+        call_args.push(args.get(ai).share())
+        ai = ai + 1
+    }
+    call_args.push(next_fn.share())
+    var cb = proxy_get(hook.share(), JsKey.str("callback"), hook.share())
+    return proxy_apply(cb, this_arg, call_args)
+}
+
+type WaterfallNextFn as JsCallable {
+    hooks_raw dynamic
+    state_arr_raw dynamic
+    this_raw dynamic
+    args_raw dynamic
+    inner_raw dynamic
+    called_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var called_arr = JsVal { raw: .called_raw }
+        var cf = called_arr.arr_get(0)
+        if !cf.is_falsy() {
+            throw_plain_error("Error", "next() called multiple times")
+        }
+        called_arr.arr_set(0, JsVal.of_bool(true))
+        var u_args = js_list_of_arr(JsVal { raw: .args_raw })
+        return waterfall_dispatch_step(
+            JsVal { raw: .hooks_raw },
+            JsVal { raw: .state_arr_raw },
+            JsVal { raw: .this_raw },
+            u_args,
+            JsVal { raw: .inner_raw }
+        )
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WaterfallNextFn {
+            hooks_raw: .hooks_raw,
+            state_arr_raw: .state_arr_raw,
+            this_raw: .this_raw,
+            args_raw: .args_raw,
+            inner_raw: .inner_raw,
+            called_raw: .called_raw
+        }
+        return c
+    }
+}
+
+fn events_waterfall(root_id int, raw_args List<JsVal>) JsVal {
+    var r = events_resolve(root_id, "waterfall", raw_args)
+    var args = r.rem_args
+    var inner = JsVal.of_undefined()
+    if args.len() > 0 {
+        inner = args.remove(args.len() - 1)
+    }
+    var state_arr = JsVal.of_array()
+    state_arr.arr_push(JsVal.of_int(0))
+    return waterfall_dispatch_step(r.hooks, state_arr, r.this_arg, args, inner)
+}
+
+fn events_dispatch(root_id int, kind Str, raw_args List<JsVal>) JsVal {
+    var r = events_resolve(root_id, kind.clone(), raw_args)
+    var arr = JsVal.of_array()
+    var i = 0
+    var hn = r.hooks.arr_len()
+    while i < hn {
+        var hj = r.hooks.arr_get(i)
+        var dcb JsCallable = DispatchBoundHookFn {
+            kind: kind.clone(),
+            hook_raw: hj.raw,
+            this_raw: r.this_arg.raw
+        }
+        arr.arr_push(register_js_function("dispatched", 0, false, JsVal.of_undefined(), dcb))
+        i = i + 1
+    }
+    return arr
+}
+
+type DispatchBoundHookFn as JsCallable {
+    kind Str
+    hook_raw dynamic
+    this_raw dynamic
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var hook = JsVal { raw: .hook_raw }
+        if hook_is_removed(hook.share()) {
+            if .kind == "waterfall" && args.len() > 0 {
+                return proxy_apply(args.get(args.len() - 1).share(), JsVal.of_undefined(), List<JsVal>.new())
+            }
+            return JsVal.of_undefined()
+        }
+        var cb = proxy_get(hook.share(), JsKey.str("callback"), hook.share())
+        return proxy_apply(cb, JsVal { raw: .this_raw }, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DispatchBoundHookFn {
+            kind: .kind.clone(),
+            hook_raw: .hook_raw,
+            this_raw: .this_raw
+        }
+        return c
+    }
+}
+
+fn events_unregister(root_id int, key JsKey, hook JsVal) JsVal {
+    hook.set_str("removed", JsVal.of_bool(true))
+    var hooks = events_get_hook_list(root_id, key)
+    var i = 0
+    var found = -1
+    while i < hooks.arr_len() {
+        var hj = hooks.arr_get(i)
+        if hj.same_ref(hook) {
+            found = i
+            break
+        }
+        i = i + 1
+    }
+    if found >= 0 {
+        hooks.arr_splice_remove_one(found)
+        events_set_hook_list(root_id, key, hooks)
+        return JsVal.of_bool(true)
+    }
+    return JsVal.of_undefined()
+}
+
+fn events_register(root_id int, ctx_js JsVal, _label Str, key JsKey, cb JsVal, prepend bool, global bool) JsVal {
+    var eff_cb JsCallable = RegisterHookEffectBody {
+        root_id: root_id,
+        ctx_raw: ctx_js.raw,
+        key: key,
+        cb_raw: cb.raw,
+        prepend: prepend,
+        global: global
+    }
+    var eff_fn = register_js_function("registerHook", 0, false, JsVal.of_undefined(), eff_cb)
+    var f_js = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    return fiber_effect_run(f_js, eff_fn, _label)
+}
+
+type RegisterHookEffectBody as JsCallable {
+    root_id int
+    ctx_raw dynamic
+    key JsKey
+    cb_raw dynamic
+    prepend bool
+    global bool
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var hooks = events_get_hook_list(.root_id, .key)
+        var hook = JsVal.of_object()
+        hook.set_str("ctx", JsVal { raw: .ctx_raw })
+        hook.set_str("callback", JsVal { raw: .cb_raw })
+        hook.set_str("prepend", JsVal.of_bool(.prepend))
+        hook.set_str("global", JsVal.of_bool(.global))
+        hook.set_str("removed", JsVal.of_bool(false))
+        if .prepend {
+            var next_hooks = JsVal.of_array()
+            next_hooks.arr_push(hook.share())
+            var i = 0
+            while i < hooks.arr_len() {
+                next_hooks.arr_push(hooks.arr_get(i))
+                i = i + 1
+            }
+            events_set_hook_list(.root_id, .key, next_hooks)
+        } else {
+            hooks.arr_push(hook.share())
+            events_set_hook_list(.root_id, .key, hooks)
+        }
+        var dcb JsCallable = UnregisterHookFn {
+            root_id: .root_id,
+            key: .key,
+            hook_raw: hook.raw
+        }
+        return register_js_function("disposeHook", 0, false, JsVal.of_undefined(), dcb)
+    }
+
+    fn clone_cb() JsCallable {
+        var key_copy = .key.str_key.clone()
+        var cloned_key = JsKey.str(key_copy)
+        if .key.is_sym() {
+            cloned_key = JsKey.sym(.key.to_sym())
+        }
+        var c JsCallable = RegisterHookEffectBody {
+            root_id: .root_id,
+            ctx_raw: .ctx_raw,
+            key: cloned_key,
+            cb_raw: .cb_raw,
+            prepend: .prepend,
+            global: .global
+        }
+        return c
+    }
+}
+
+type UnregisterHookFn as JsCallable {
+    root_id int
+    key JsKey
+    hook_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return events_unregister(.root_id, .key, JsVal { raw: .hook_raw })
+    }
+
+    fn clone_cb() JsCallable {
+        var cloned_key = JsKey.str(.key.str_key.clone())
+        if .key.is_sym() {
+            cloned_key = JsKey.sym(.key.to_sym())
+        }
+        var c JsCallable = UnregisterHookFn {
+            root_id: .root_id,
+            key: cloned_key,
+            hook_raw: .hook_raw
+        }
+        return c
+    }
+}
+
+fn events_on_impl(root_id int, ctx_js JsVal, name_val JsVal, listener JsVal, opts JsVal) JsVal {
+    var prepend = false
+    var global = false
+    if opts.tag() == tag_bool() {
+        prepend = opts.as_bool()
+    } else if is_object(opts) {
+        var pv = proxy_get(opts.share(), JsKey.str("prepend"), opts.share())
+        var gv = proxy_get(opts.share(), JsKey.str("global"), opts.share())
+        prepend = !pv.is_falsy()
+        global = !gv.is_falsy()
+    }
+    var opts_obj = JsVal.of_object()
+    opts_obj.set_str("prepend", JsVal.of_bool(prepend))
+    opts_obj.set_str("global", JsVal.of_bool(global))
+
+    var fib = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    fiber_assert_active(fib)
+
+    var bound_listener = reflect_bind_impl(ctx_js.share(), listener)
+    var b_args = List<JsVal>.new()
+    b_args.push(ctx_js.share())
+    b_args.push(JsVal.of_str("internal/listener"))
+    b_args.push(name_val.share())
+    b_args.push(bound_listener.share())
+    b_args.push(opts_obj.share())
+    var b_res = events_bail(root_id, b_args)
+    if !b_res.is_falsy() {
+        return b_res
+    }
+    var key = js_val_to_key(name_val)
+    var label = "ctx.on(\"" + key.str_key.clone() + "\")"
+    if key.is_sym() {
+        label = "ctx.on(" + key.to_sym().label() + ")"
+    }
+    return events_register(root_id, ctx_js, label, key, bound_listener, prepend, global)
+}
+
+fn events_once_impl(root_id int, ctx_js JsVal, name_val JsVal, listener JsVal, opts JsVal) JsVal {
+    var slot = JsVal.of_array()
+    slot.arr_push(JsVal.of_undefined())
+    var ocb JsCallable = OnceWrapperFn {
+        slot_raw: slot.raw,
+        listener_raw: listener.raw
+    }
+    var wrapper = register_js_function("onceListener", 0, false, JsVal.of_undefined(), ocb)
+    var disp = events_on_impl(root_id, ctx_js, name_val, wrapper, opts)
+    slot.arr_set(0, disp.share())
+    return disp
+}
+
+type OnceWrapperFn as JsCallable {
+    slot_raw dynamic
+    listener_raw dynamic
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var slot = JsVal { raw: .slot_raw }
+        var disp = slot.arr_get(0)
+        if disp.tag() == tag_func() {
+            var _u = proxy_apply(disp, JsVal.of_undefined(), List<JsVal>.new())
+        }
+        return proxy_apply(JsVal { raw: .listener_raw }, this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = OnceWrapperFn { slot_raw: .slot_raw, listener_raw: .listener_raw }
+        return c
+    }
+}
+
+fn install_builtin_event_listeners(root_id int, ctx_js JsVal) void {
+    // 1. 'internal/listener' intercepts non-global 'internal/update' listeners onto fiber._hooks
+    var l1_cb JsCallable = BuiltinInternalListenerFn { pad: 0 }
+    var l1_fn = register_js_function("internalListener", 0, false, JsVal.of_undefined(), l1_cb)
+    var _d1 = events_register(root_id, ctx_js.share(), "ctx.on(\"internal/listener\")", JsKey.str("internal/listener"), l1_fn, false, false)
+
+    // 2. 'internal/update' (global, prepend) runs fiber._hooks['internal/update'] chain
+    var l2_cb JsCallable = BuiltinInternalUpdateFn { pad: 0 }
+    var l2_fn = register_js_function("internalUpdate", 0, false, JsVal.of_undefined(), l2_cb)
+    var _d2 = events_register(root_id, ctx_js.share(), "ctx.on(\"internal/update\")", JsKey.str("internal/update"), l2_fn, true, true)
+
+    // 3. 'internal/config' returns config when !fiber.runtime
+    var l3_cb JsCallable = BuiltinInternalConfigFn { pad: 0 }
+    var l3_fn = register_js_function("internalConfig", 0, false, JsVal.of_undefined(), l3_cb)
+    var _d3 = events_register(root_id, ctx_js.share(), "ctx.on(\"internal/config\")", JsKey.str("internal/config"), l3_fn, false, false)
+}
+
+type BuiltinInternalListenerFn as JsCallable {
+    pad int
+
+    fn invoke(this_ctx JsVal, args List<JsVal>) JsVal {
+        if args.len() < 3 { return JsVal.of_undefined() }
+        var name = args.get(0).share()
+        var listener = args.get(1).share()
+        var opts = args.get(2).share()
+        var is_glob = false
+        if is_object(opts) {
+            var igv = proxy_get(opts.share(), JsKey.str("global"), opts.share())
+            is_glob = !igv.is_falsy()
+        }
+        if name.tag() == tag_str() && name.as_str() == "internal/update" && !is_glob {
+            var prepend = false
+            if is_object(opts) {
+                var ipv = proxy_get(opts.share(), JsKey.str("prepend"), opts.share())
+                prepend = !ipv.is_falsy()
+            }
+            var fib = proxy_get(this_ctx.share(), JsKey.str("fiber"), this_ctx.share())
+            var fid_v = proxy_get(fib.share(), JsKey.str("_fid"), fib.share())
+            if fid_v.tag() == tag_int() {
+                var fid = fid_v.as_int()
+                var eff_cb JsCallable = UpdateHookEffectBody {
+                    fid: fid,
+                    listener_raw: listener.raw,
+                    prepend: prepend
+                }
+                var eff_fn = register_js_function("updateHookEffect", 0, false, JsVal.of_undefined(), eff_cb)
+                return fiber_effect_run(fib, eff_fn, "ctx.on(\"internal/update\")")
+            }
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = BuiltinInternalListenerFn { pad: 0 }
+        return c
+    }
+}
+
+type UpdateHookEffectBody as JsCallable {
+    fid int
+    listener_raw dynamic
+    prepend bool
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var flag = JsVal.of_array()
+        flag.arr_push(JsVal.of_bool(false))
+        var wcb JsCallable = UpdateHookWrapperFn {
+            listener_raw: .listener_raw,
+            flag_raw: flag.raw
+        }
+        var wfn = register_js_function("updateHook", 0, false, JsVal.of_undefined(), wcb)
+        var frec dynamic = _fibers.get(.fid)
+        var uh_raw dynamic = frec.update_hooks
+        var uhooks = JsVal { raw: uh_raw }
+        var d_sn int = frec.update_hook_sn
+        d_sn = d_sn + 1
+        frec.update_hook_sn = d_sn
+        var entry = JsVal.of_object()
+        entry.set_str("sn", JsVal.of_int(d_sn))
+        entry.set_str("cb", wfn)
+        if .prepend {
+            var next_uh = JsVal.of_array()
+            next_uh.arr_push(entry)
+            var ui = 0
+            while ui < uhooks.arr_len() {
+                next_uh.arr_push(uhooks.arr_get(ui))
+                ui = ui + 1
+            }
+            frec.update_hooks = next_uh.raw
+        } else {
+            uhooks.arr_push(entry)
+        }
+        var dcb JsCallable = UpdateHookDisposeFn {
+            fid: .fid,
+            sn: d_sn,
+            flag_raw: flag.raw
+        }
+        return register_js_function("disposeUpdateHook", 0, false, JsVal.of_undefined(), dcb)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = UpdateHookEffectBody {
+            fid: .fid,
+            listener_raw: .listener_raw,
+            prepend: .prepend
+        }
+        return c
+    }
+}
+
+type UpdateHookWrapperFn as JsCallable {
+    listener_raw dynamic
+    flag_raw dynamic
+
+    fn invoke(this_fib JsVal, args List<JsVal>) JsVal {
+        var fl = JsVal { raw: .flag_raw }
+        var fl0 = fl.arr_get(0)
+        if !fl0.is_falsy() {
+            if args.len() > 1 {
+                return proxy_apply(args.get(1).share(), JsVal.of_undefined(), List<JsVal>.new())
+            }
+            return JsVal.of_undefined()
+        }
+        return proxy_apply(JsVal { raw: .listener_raw }, this_fib, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = UpdateHookWrapperFn { listener_raw: .listener_raw, flag_raw: .flag_raw }
+        return c
+    }
+}
+
+type UpdateHookDisposeFn as JsCallable {
+    fid int
+    sn int
+    flag_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var fl = JsVal { raw: .flag_raw }
+        fl.arr_set(0, JsVal.of_bool(true))
+        var frec dynamic = _fibers.get(.fid)
+        var uh_raw dynamic = frec.update_hooks
+        var uhooks = JsVal { raw: uh_raw }
+        var ok = false
+        var ui = 0
+        while ui < uhooks.arr_len() {
+            var entry = uhooks.arr_get(ui)
+            var esn = entry.get_str("sn").as_int()
+            if esn == .sn {
+                uhooks.arr_splice_remove_one(ui)
+                ok = true
+                break
+            }
+            ui = ui + 1
+        }
+        return JsVal.of_bool(ok)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = UpdateHookDisposeFn { fid: .fid, sn: .sn, flag_raw: .flag_raw }
+        return c
+    }
+}
+
+type BuiltinInternalUpdateFn as JsCallable {
+    pad int
+
+    fn invoke(this_fib JsVal, args List<JsVal>) JsVal {
+        if args.len() < 2 { return JsVal.of_undefined() }
+        var cfg = args.get(0).share()
+        var outer_next = args.get(1).share()
+        var fid_v = proxy_get(this_fib.share(), JsKey.str("_fid"), this_fib.share())
+        var cbs = JsVal.of_array()
+        if fid_v.tag() == tag_int() {
+            var frec dynamic = _fibers.get(fid_v.as_int())
+            var uh_raw dynamic = frec.update_hooks
+            var uhooks = JsVal { raw: uh_raw }
+            var i = 0
+            while i < uhooks.arr_len() {
+                cbs.arr_push(uhooks.arr_get(i).get_str("cb"))
+                i = i + 1
+            }
+        }
+        var state = JsVal.of_array()
+        state.arr_push(JsVal.of_int(0))
+        return run_update_chain(this_fib, cfg, outer_next, cbs, state)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = BuiltinInternalUpdateFn { pad: 0 }
+        return c
+    }
+}
+
+fn run_update_chain(this_fib JsVal, cfg JsVal, outer_next JsVal, cbs JsVal, state JsVal) JsVal {
+    var idx = state.arr_get(0).as_int()
+    if idx >= cbs.arr_len() {
+        return proxy_apply(outer_next, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    var cb = cbs.arr_get(idx)
+    state.arr_set(0, JsVal.of_int(idx + 1))
+    var ncb JsCallable = UpdateChainNextFn {
+        fib_raw: this_fib.raw,
+        cfg_raw: cfg.raw,
+        next_raw: outer_next.raw,
+        cbs_raw: cbs.raw,
+        state_raw: state.raw
+    }
+    var nfn = register_js_function("_next", 0, false, JsVal.of_undefined(), ncb)
+    var cargs = List<JsVal>.new()
+    cargs.push(cfg.share())
+    cargs.push(nfn.share())
+    return proxy_apply(cb, this_fib, cargs)
+}
+
+type UpdateChainNextFn as JsCallable {
+    fib_raw dynamic
+    cfg_raw dynamic
+    next_raw dynamic
+    cbs_raw dynamic
+    state_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return run_update_chain(
+            JsVal { raw: .fib_raw },
+            JsVal { raw: .cfg_raw },
+            JsVal { raw: .next_raw },
+            JsVal { raw: .cbs_raw },
+            JsVal { raw: .state_raw }
+        )
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = UpdateChainNextFn {
+            fib_raw: .fib_raw,
+            cfg_raw: .cfg_raw,
+            next_raw: .next_raw,
+            cbs_raw: .cbs_raw,
+            state_raw: .state_raw
+        }
+        return c
+    }
+}
+
+type BuiltinInternalConfigFn as JsCallable {
+    pad int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        if args.len() < 2 { return JsVal.of_undefined() }
+        var next_fn = args.get(1).share()
+        return proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new())
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = BuiltinInternalConfigFn { pad: 0 }
+        return c
+    }
+}
+
+fn create_events_service_js(root_id int, ctx_js JsVal) JsVal {
+    var ev = JsVal.of_object()
+    ev.set_str("ctx", ctx_js.share())
+    var tr = JsVal.of_object()
+    tr.set_str("property", JsVal.of_str("ctx"))
+    tr.set_str("noShadow", JsVal.of_bool(true))
+    var _dp = define_property(ev.share(), JsKey.sym(sym_tracker()), tr)
+
+    var disp_cb JsCallable = EventsMethodDispatch { root_id: root_id }
+    ev.set_str("dispatch", register_js_function("dispatch", 0, false, JsVal.of_undefined(), disp_cb))
+
+    var par_cb JsCallable = EventsMethodParallel { root_id: root_id }
+    ev.set_str("parallel", register_js_function("parallel", 0, false, JsVal.of_undefined(), par_cb))
+
+    var em_cb JsCallable = EventsMethodEmit { root_id: root_id }
+    ev.set_str("emit", register_js_function("emit", 0, false, JsVal.of_undefined(), em_cb))
+
+    var ser_cb JsCallable = EventsMethodSerial { root_id: root_id }
+    ev.set_str("serial", register_js_function("serial", 0, false, JsVal.of_undefined(), ser_cb))
+
+    var bl_cb JsCallable = EventsMethodBail { root_id: root_id }
+    ev.set_str("bail", register_js_function("bail", 0, false, JsVal.of_undefined(), bl_cb))
+
+    var wf_cb JsCallable = EventsMethodWaterfall { root_id: root_id }
+    ev.set_str("waterfall", register_js_function("waterfall", 0, false, JsVal.of_undefined(), wf_cb))
+
+    var on_cb JsCallable = EventsMethodOn { root_id: root_id }
+    ev.set_str("on", register_js_function("on", 0, false, JsVal.of_undefined(), on_cb))
+
+    var once_cb JsCallable = EventsMethodOnce { root_id: root_id }
+    ev.set_str("once", register_js_function("once", 0, false, JsVal.of_undefined(), once_cb))
+
+    return ev
+}
+
+type EventsMethodDispatch as JsCallable {
+    root_id int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var kind = "emit"
+        if args.len() > 0 && args.get(0).tag() == tag_str() { kind = args.get(0).as_str() }
+        var rest = List<JsVal>.new()
+        if args.len() > 1 && args.get(1).tag() == tag_arr() {
+            var arr = args.get(1).share()
+            var i = 0
+            while i < arr.arr_len() {
+                rest.push(arr.arr_get(i))
+                i = i + 1
+            }
+        }
+        return events_dispatch(.root_id, kind, rest)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EventsMethodDispatch { root_id: .root_id }
+        return c
+    }
+}
+
+type EventsMethodParallel as JsCallable {
+    root_id int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return events_parallel(.root_id, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EventsMethodParallel { root_id: .root_id }
+        return c
+    }
+}
+
+type EventsMethodEmit as JsCallable {
+    root_id int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        events_emit(.root_id, args)
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EventsMethodEmit { root_id: .root_id }
+        return c
+    }
+}
+
+type EventsMethodSerial as JsCallable {
+    root_id int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return events_serial(.root_id, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EventsMethodSerial { root_id: .root_id }
+        return c
+    }
+}
+
+type EventsMethodBail as JsCallable {
+    root_id int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return events_bail(.root_id, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EventsMethodBail { root_id: .root_id }
+        return c
+    }
+}
+
+type EventsMethodWaterfall as JsCallable {
+    root_id int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        return events_waterfall(.root_id, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EventsMethodWaterfall { root_id: .root_id }
+        return c
+    }
+}
+
+type EventsMethodOn as JsCallable {
+    root_id int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = extract_ctx_from_service_this(this_arg)
+        var n = JsVal.of_undefined()
+        var lst = JsVal.of_undefined()
+        var opt = JsVal.of_undefined()
+        if args.len() > 0 { n = args.get(0).share() }
+        if args.len() > 1 { lst = args.get(1).share() }
+        if args.len() > 2 { opt = args.get(2).share() }
+        return events_on_impl(.root_id, ctx_js, n, lst, opt)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EventsMethodOn { root_id: .root_id }
+        return c
+    }
+}
+
+type EventsMethodOnce as JsCallable {
+    root_id int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = extract_ctx_from_service_this(this_arg)
+        var n = JsVal.of_undefined()
+        var lst = JsVal.of_undefined()
+        var opt = JsVal.of_undefined()
+        if args.len() > 0 { n = args.get(0).share() }
+        if args.len() > 1 { lst = args.get(1).share() }
+        if args.len() > 2 { opt = args.get(2).share() }
+        return events_once_impl(.root_id, ctx_js, n, lst, opt)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EventsMethodOnce { root_id: .root_id }
+        return c
+    }
+}
+
+// ============================================================================
+// Logger & LoggerService
+// ============================================================================
+
+pub fn logger_color(exporter JsVal, code int, value JsVal, decoration Str) Str {
+    var col = proxy_get(exporter.share(), JsKey.str("colors"), exporter.share())
+    var val_str = js_coerce_str(value)
+    if col.is_falsy() {
+        return val_str
+    }
+    var col_num = 0
+    if col.tag() == tag_int() {
+        col_num = col.as_int()
+    } else if col.tag() == tag_float() {
+        col_num = col.as_f64().to(int)
+    } else if col.tag() == tag_bool() && col.as_bool() {
+        col_num = 1
+    }
+    var prefix = ""
+    if code < 8 {
+        prefix = code.to(Str)
+    } else {
+        prefix = "8;5;" + code.to(Str)
+    }
+    var deco = ""
+    if col_num >= 2 {
+        deco = decoration
+    }
+    return "\u{001B}[3" + prefix + deco + "m" + val_str + "\u{001B}[0m"
+}
+
+pub fn logger_code(name Str, level int) int {
+    if level <= 0 {
+        return -1
+    }
+    var units = str_to_utf16(name)
+    var hash i64 = 0i64
+    var mod32 i64 = 4294967296i64
+    var half32 i64 = 2147483648i64
+    var i = 0
+    while i < units.len() {
+        var cu i64 = units.get(i).to(i64)
+        hash = (hash * 7i64) + cu + 13i64
+        hash = hash % mod32
+        if hash < 0i64 {
+            hash = hash + mod32
+        }
+        if hash >= half32 {
+            hash = hash - mod32
+        }
+        i = i + 1
+    }
+    var abs_hash i64 = hash
+    if abs_hash < 0i64 {
+        abs_hash = 0i64 - abs_hash
+    }
+    var idx_base int = abs_hash.to(int)
+    if level >= 2 {
+        var pal256 = c256()
+        return pal256.get(idx_base % pal256.len())
+    }
+    var pal16 = c16()
+    return pal16.get(idx_base % pal16.len())
+}
+
+fn json_escape_str(s Str) Str {
+    var out = "\""
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "\"" { out = out + "\\\"" }
+        else if ch == "\\" { out = out + "\\\\" }
+        else if ch == "\n" { out = out + "\\n" }
+        else if ch == "\r" { out = out + "\\r" }
+        else if ch == "\t" { out = out + "\\t" }
+        else { out = out + ch }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn json_stringify_js(v JsVal) Str {
+    var t = v.tag()
+    if t == tag_null() { return "null" }
+    if t == tag_undef() { return "undefined" }
+    if t == tag_bool() {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == tag_int() { return v.as_int().to(Str) }
+    if t == tag_float() { return js_number_to_string(v.as_f64()) }
+    if t == tag_str() { return json_escape_str(v.as_str()) }
+    if t == tag_arr() {
+        var out = "["
+        var i = 0
+        var n = v.arr_len()
+        while i < n {
+            if i > 0 { out = out + "," }
+            var el = v.arr_get(i)
+            var es = json_stringify_js(el)
+            if el.tag() == tag_undef() || el.tag() == tag_func() || el.tag() == tag_sym() {
+                es = "null"
+            }
+            out = out + es
+            i = i + 1
+        }
+        return out + "]"
+    }
+    if t == tag_obj() {
+        var keys = v.own_enumerable_string_keys()
+        var out2 = "{"
+        var first = true
+        var j = 0
+        while j < keys.len() {
+            var k = keys.get(j).clone()
+            var pv = v.get_str(k.clone())
+            if pv.tag() != tag_undef() && pv.tag() != tag_func() && pv.tag() != tag_sym() {
+                if !first { out2 = out2 + "," }
+                first = false
+                out2 = out2 + json_escape_str(k) + ":" + json_stringify_js(pv)
+            }
+            j = j + 1
+        }
+        return out2 + "}"
+    }
+    return "undefined"
+}
+
+fn js_coerce_str(v JsVal) Str {
+    var t = v.tag()
+    if t == tag_str() { return v.as_str() }
+    if t == tag_int() { return v.as_int().to(Str) }
+    if t == tag_float() { return js_number_to_string(v.as_f64()) }
+    if t == tag_bool() {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == tag_null() { return "null" }
+    if t == tag_undef() { return "undefined" }
+    if t == tag_sym() { return v.as_sym().label() }
+    if t == tag_arr() {
+        var out = ""
+        var i = 0
+        while i < v.arr_len() {
+            if i > 0 { out = out + "," }
+            out = out + js_coerce_str(v.arr_get(i))
+            i = i + 1
+        }
+        return out
+    }
+    return "[object Object]"
+}
+
+fn js_coerce_number_str(v JsVal, trunc_int bool) Str {
+    var t = v.tag()
+    if t == tag_int() {
+        return v.as_int().to(Str)
+    }
+    if t == tag_float() {
+        var f = v.as_f64()
+        if trunc_int {
+            return f.to(int).to(Str)
+        }
+        return js_number_to_string(f)
+    }
+    if t == tag_bool() {
+        if v.as_bool() { return "1" }
+        return "0"
+    }
+    if t == tag_null() { return "0" }
+    if t == tag_undef() { return "NaN" }
+    if t == tag_str() {
+        var s = v.as_str().trim()
+        if s == "" { return "0" }
+        if is_canonical_parse_int(s) { return s }
+    }
+    return "NaN"
+}
+
+fn is_error_like(v JsVal) bool {
+    if !is_object(v) {
+        return false
+    }
+    var st = v.get_str("stack")
+    var nm = v.get_str("name")
+    var msg = v.get_str("message")
+    var ie = v.get_str("_is_error")
+    if !ie.is_falsy() { return true }
+    return nm.tag() == tag_str() && msg.tag() == tag_str() && st.tag() == tag_str()
+}
+
+fn is_ascii_alpha(ch Str) bool {
+    var u = str_to_utf16(ch)
+    if u.len() != 1 {
+        return false
+    }
+    var c = u.get(0)
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+}
+
+fn apply_builtin_or_custom_formatter(
+    char Str,
+    exporter JsVal,
+    message JsVal,
+    args List<JsVal>
+) Str {
+    var fmts = proxy_get(exporter.share(), JsKey.str("formatters"), exporter.share())
+    if is_object(fmts) {
+        var cfn = proxy_get(fmts.share(), JsKey.str(char), fmts.share())
+        if cfn.tag() == tag_func() {
+            var val = JsVal.of_undefined()
+            if args.len() > 0 { val = args.remove(0) }
+            var fargs = List<JsVal>.new()
+            fargs.push(val.share())
+            fargs.push(exporter.share())
+            fargs.push(message.share())
+            return js_coerce_str(proxy_apply(cfn, JsVal.of_undefined(), fargs))
+        }
+    }
+    if char == "s" {
+        var v1 = JsVal.of_undefined()
+        if args.len() > 0 { v1 = args.remove(0) }
+        return js_coerce_str(v1)
+    }
+    if char == "d" || char == "i" {
+        var v2 = JsVal.of_undefined()
+        if args.len() > 0 { v2 = args.remove(0) }
+        return js_coerce_number_str(v2, true)
+    }
+    if char == "f" {
+        var v3 = JsVal.of_undefined()
+        if args.len() > 0 { v3 = args.remove(0) }
+        return js_coerce_number_str(v3, false)
+    }
+    if char == "o" || char == "O" {
+        var v4 = JsVal.of_undefined()
+        if args.len() > 0 { v4 = args.remove(0) }
+        return json_stringify_js(v4)
+    }
+    if char == "c" {
+        if args.len() > 0 { var _drop = args.remove(0) }
+        return ""
+    }
+    if char == "C" {
+        var v5 = JsVal.of_undefined()
+        if args.len() > 0 { v5 = args.remove(0) }
+        var mname = ""
+        var mnv = message.get_str("name")
+        if mnv.tag() == tag_str() { mname = mnv.as_str() }
+        var cols_v = proxy_get(exporter.share(), JsKey.str("colors"), exporter.share())
+        var c_lv = 0
+        if cols_v.tag() == tag_int() { c_lv = cols_v.as_int() }
+        else if cols_v.tag() == tag_bool() && cols_v.as_bool() { c_lv = 1 }
+        var ccode = logger_code(mname, c_lv)
+        return logger_color(exporter, ccode, v5, "")
+    }
+    return "%" + char
+}
+
+pub fn logger_format(exporter JsVal, message JsVal) Str {
+    var msg_args = message.get_str("args")
+    var args = List<JsVal>.new()
+    if msg_args.tag() == tag_arr() {
+        var i = 0
+        while i < msg_args.arr_len() {
+            args.push(msg_args.arr_get(i))
+            i = i + 1
+        }
+    }
+    if args.len() == 0 {
+        args.push(JsVal.of_undefined())
+    }
+    if is_error_like(args.get(0).share()) {
+        var e0 = args.get(0).share()
+        var estack = e0.get_str("stack")
+        var emsg = e0.get_str("message")
+        if !estack.is_falsy() && estack.tag() == tag_str() {
+            args.set(0, estack)
+        } else {
+            args.set(0, emsg)
+        }
+        var shifted = List<JsVal>.new()
+        shifted.push(JsVal.of_str("%s"))
+        var j = 0
+        while j < args.len() {
+            shifted.push(args.get(j).share())
+            j = j + 1
+        }
+        args = shifted
+    } else if args.get(0).tag() != tag_str() {
+        var shifted2 = List<JsVal>.new()
+        shifted2.push(JsVal.of_str("%o"))
+        var j2 = 0
+        while j2 < args.len() {
+            shifted2.push(args.get(j2).share())
+            j2 = j2 + 1
+        }
+        args = shifted2
+    }
+
+    var fmt = args.remove(0).as_str()
+    var out = ""
+    var flen = fmt.len()
+    var fi = 0
+    while fi < flen {
+        var ch = fmt.slice(fi, fi + 1).to(Str)
+        if ch == "%" && fi + 1 < flen {
+            var nx = fmt.slice(fi + 1, fi + 2).to(Str)
+            if nx == "%" {
+                out = out + "%"
+                fi = fi + 2
+            } else if is_ascii_alpha(nx) {
+                out = out + apply_builtin_or_custom_formatter(nx, exporter.share(), message.share(), args)
+                fi = fi + 2
+            } else {
+                out = out + ch
+                fi = fi + 1
+            }
+        } else {
+            out = out + ch
+            fi = fi + 1
+        }
+    }
+
+    var fmts_o = proxy_get(exporter.share(), JsKey.str("formatters"), exporter.share())
+    var custom_o = JsVal.of_undefined()
+    if is_object(fmts_o) {
+        custom_o = proxy_get(fmts_o.share(), JsKey.str("o"), fmts_o.share())
+    }
+    var ai = 0
+    while ai < args.len() {
+        var a = args.get(ai).share()
+        var astr = ""
+        if (a.tag() == tag_obj() || a.tag() == tag_arr()) {
+            if custom_o.tag() == tag_func() {
+                var oargs = List<JsVal>.new()
+                oargs.push(a.share())
+                oargs.push(exporter.share())
+                oargs.push(message.share())
+                astr = js_coerce_str(proxy_apply(custom_o.share(), JsVal.of_undefined(), oargs))
+            } else {
+                astr = json_stringify_js(a)
+            }
+        } else {
+            astr = js_coerce_str(a)
+        }
+        out = out + " " + astr
+        ai = ai + 1
+    }
+
+    var max_len = 10240
+    var mlv = proxy_get(exporter.share(), JsKey.str("maxLength"), exporter.share())
+    if mlv.tag() == tag_int() {
+        max_len = mlv.as_int()
+    }
+    var raw_lines = split_lines(out)
+    var out_lines = List<Str>.new()
+    var li = 0
+    while li < raw_lines.len() {
+        var ln = raw_lines.get(li).clone()
+        if ln.len() > 0 && ln.slice(ln.len() - 1, ln.len()).to(Str) == "\r" {
+            ln = ln.slice(0, ln.len() - 1).to(Str)
+        }
+        if ln.len() > max_len {
+            ln = ln.slice(0, max_len).to(Str) + "..."
+        }
+        out_lines.push(ln.clone())
+        li = li + 1
+    }
+    return join_lines(out_lines)
+}
+
+fn logger_dispatch_record(
+    root_id int,
+    logger_name Str,
+    has_level bool,
+    logger_level int,
+    meta JsVal,
+    type_name Str,
+    msg_level int,
+    args List<JsVal>
+) void {
+    if args.len() == 1 && is_error_like(args.get(0).share()) {
+        var e0 = args.get(0).share()
+        var cause = e0.get_str("cause")
+        if !cause.is_falsy() {
+            var cargs = List<JsVal>.new()
+            cargs.push(cause.share())
+            logger_dispatch_record(root_id, logger_name.clone(), has_level, logger_level, meta.share(), type_name.clone(), msg_level, cargs)
+        } else {
+            var errs = e0.get_str("errors")
+            if errs.tag() == tag_arr() {
+                var ei = 0
+                while ei < errs.arr_len() {
+                    var sub_args = List<JsVal>.new()
+                    sub_args.push(errs.arr_get(ei))
+                    logger_dispatch_record(root_id, logger_name.clone(), has_level, logger_level, meta.share(), type_name.clone(), msg_level, sub_args)
+                    ei = ei + 1
+                }
+                return
+            }
+        }
+    }
+
+    var rrec dynamic = _roots.get(root_id)
+    var sn int = rrec.sn_msg
+    sn = sn + 1
+    rrec.sn_msg = sn
+
+    var evals_raw dynamic = rrec.exp_vals
+    var evals = JsVal { raw: evals_raw }
+    var exps = List<JsVal>.new()
+    var i = 0
+    while i < evals.arr_len() {
+        exps.push(evals.arr_get(i))
+        i = i + 1
+    }
+
+    var j = 0
+    while j < exps.len() {
+        var exp = exps.get(j).share()
+        var target_lvl = LOGGER_INFO
+        var found_lvl = false
+        var lv_map = proxy_get(exp.share(), JsKey.str("levels"), exp.share())
+        if is_object(lv_map) {
+            var nl = proxy_get(lv_map.share(), JsKey.str(logger_name.clone()), lv_map.share())
+            if nl.tag() == tag_int() {
+                target_lvl = nl.as_int()
+                found_lvl = true
+            } else {
+                var dl = proxy_get(lv_map.share(), JsKey.str("default"), lv_map.share())
+                if dl.tag() == tag_int() {
+                    target_lvl = dl.as_int()
+                    found_lvl = true
+                }
+            }
+        }
+        if !found_lvl && has_level {
+            target_lvl = logger_level
+        }
+        if target_lvl >= msg_level {
+            var msg_obj = JsVal.of_object()
+            msg_obj.set_str("sn", JsVal.of_int(sn))
+            msg_obj.set_str("ts", JsVal.of_int(0))
+            msg_obj.set_str("type", JsVal.of_str(type_name.clone()))
+            msg_obj.set_str("level", JsVal.of_int(msg_level))
+            msg_obj.set_str("name", JsVal.of_str(logger_name.clone()))
+            if is_object(meta) {
+                var mkeys = meta.own_enumerable_string_keys()
+                var mk = 0
+                while mk < mkeys.len() {
+                    var kstr = mkeys.get(mk).clone()
+                    msg_obj.set_str(kstr.clone(), meta.get_str(kstr))
+                    mk = mk + 1
+                }
+            }
+            var margs = JsVal.of_array()
+            var ai = 0
+            while ai < args.len() {
+                margs.arr_push(args.get(ai).share())
+                ai = ai + 1
+            }
+            msg_obj.set_str("args", margs)
+            var efn = proxy_get(exp.share(), JsKey.str("export"), exp.share())
+            if efn.tag() == tag_func() {
+                var cargs2 = List<JsVal>.new()
+                cargs2.push(msg_obj.share())
+                var _u = proxy_apply(efn, exp.share(), cargs2)
+            }
+        }
+        j = j + 1
+    }
+}
+
+fn create_logger_js(root_id int, name Str, has_level bool, level int, meta JsVal) JsVal {
+    var lg = JsVal.of_object()
+    lg.set_str("name", JsVal.of_str(name.clone()))
+    if has_level {
+        lg.set_str("level", JsVal.of_int(level))
+    }
+    lg.set_str("meta", meta.share())
+
+    var e_cb JsCallable = LoggerMethodFn {
+        root_id: root_id, name: name.clone(), has_level: has_level, level: level, meta_raw: meta.raw,
+        type_name: "error", msg_level: LOGGER_ERROR
+    }
+    lg.set_str("error", register_js_function("error", 0, false, JsVal.of_undefined(), e_cb))
+
+    var w_cb JsCallable = LoggerMethodFn {
+        root_id: root_id, name: name.clone(), has_level: has_level, level: level, meta_raw: meta.raw,
+        type_name: "warn", msg_level: LOGGER_WARN
+    }
+    lg.set_str("warn", register_js_function("warn", 0, false, JsVal.of_undefined(), w_cb))
+
+    var i_cb JsCallable = LoggerMethodFn {
+        root_id: root_id, name: name.clone(), has_level: has_level, level: level, meta_raw: meta.raw,
+        type_name: "info", msg_level: LOGGER_INFO
+    }
+    lg.set_str("info", register_js_function("info", 0, false, JsVal.of_undefined(), i_cb))
+
+    var d_cb JsCallable = LoggerMethodFn {
+        root_id: root_id, name: name.clone(), has_level: has_level, level: level, meta_raw: meta.raw,
+        type_name: "debug", msg_level: LOGGER_DEBUG
+    }
+    lg.set_str("debug", register_js_function("debug", 0, false, JsVal.of_undefined(), d_cb))
+
+    return lg
+}
+
+type LoggerMethodFn as JsCallable {
+    root_id int
+    name Str
+    has_level bool
+    level int
+    meta_raw dynamic
+    type_name Str
+    msg_level int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        logger_dispatch_record(
+            .root_id,
+            .name.clone(),
+            .has_level,
+            .level,
+            JsVal { raw: .meta_raw },
+            .type_name.clone(),
+            .msg_level,
+            args
+        )
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LoggerMethodFn {
+            root_id: .root_id,
+            name: .name.clone(),
+            has_level: .has_level,
+            level: .level,
+            meta_raw: .meta_raw,
+            type_name: .type_name.clone(),
+            msg_level: .msg_level
+        }
+        return c
+    }
+}
+
+fn resolve_logger_intercept(caller_ctx JsVal) JsVal {
+    var values = List<JsVal>.new()
+    var intercept = proxy_get(caller_ctx.share(), JsKey.sym(sym_intercept()), caller_ctx.share())
+    var guard = 0
+    while guard < 64 && !is_nullable(intercept) {
+        if proxy_has(intercept.share(), JsKey.str("logger")) {
+            if intercept.find_own_entry_slot(JsKey.str("logger")) >= 0 {
+                var iv = intercept.prop_own_value(JsKey.str("logger"))
+                var next_vals = List<JsVal>.new()
+                next_vals.push(iv.share())
+                var vi = 0
+                while vi < values.len() {
+                    next_vals.push(values.get(vi).share())
+                    vi = vi + 1
+                }
+                values = next_vals
+            }
+            intercept = js_get_prototype_of(intercept)
+        } else {
+            break
+        }
+        guard = guard + 1
+    }
+    var merged = JsVal.of_object()
+    var mi = 0
+    while mi < values.len() {
+        var v = values.get(mi).share()
+        if is_object(v) {
+            var ks = v.own_enumerable_string_keys()
+            var ki = 0
+            while ki < ks.len() {
+                var kstr = ks.get(ki).clone()
+                merged.set_str(kstr.clone(), v.get_str(kstr))
+                ki = ki + 1
+            }
+        }
+        mi = mi + 1
+    }
+    return merged
+}
+
+fn logger_register_exporter(root_id int, ctx_js JsVal, exp JsVal) JsVal {
+    var eff_cb JsCallable = ExporterEffectBody { root_id: root_id, exp_raw: exp.raw }
+    var eff_fn = register_js_function("exporterEffect", 0, false, JsVal.of_undefined(), eff_cb)
+    var f_js = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    return fiber_effect_run(f_js, eff_fn, "ctx.logger.exporter()")
+}
+
+type ExporterEffectBody as JsCallable {
+    root_id int
+    exp_raw dynamic
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var rrec dynamic = _roots.get(.root_id)
+        var eid int = rrec.sn_exp
+        eid = eid + 1
+        rrec.sn_exp = eid
+        var eids_raw dynamic = rrec.exp_ids
+        var evals_raw dynamic = rrec.exp_vals
+        var eids = JsVal { raw: eids_raw }
+        var evals = JsVal { raw: evals_raw }
+        eids.arr_push(JsVal.of_int(eid))
+        evals.arr_push(JsVal { raw: .exp_raw })
+        var dcb JsCallable = ExporterDisposeFn { root_id: .root_id, eid: eid }
+        return register_js_function("disposeExporter", 0, false, JsVal.of_undefined(), dcb)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ExporterEffectBody { root_id: .root_id, exp_raw: .exp_raw }
+        return c
+    }
+}
+
+type ExporterDisposeFn as JsCallable {
+    root_id int
+    eid int
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var rrec dynamic = _roots.get(.root_id)
+        var eids_raw dynamic = rrec.exp_ids
+        var evals_raw dynamic = rrec.exp_vals
+        var eids = JsVal { raw: eids_raw }
+        var evals = JsVal { raw: evals_raw }
+        var i = 0
+        while i < eids.arr_len() {
+            if eids.arr_get(i).as_int() == .eid {
+                eids.arr_splice_remove_one(i)
+                evals.arr_splice_remove_one(i)
+                return JsVal.of_bool(true)
+            }
+            i = i + 1
+        }
+        return JsVal.of_bool(false)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ExporterDisposeFn { root_id: .root_id, eid: .eid }
+        return c
+    }
+}
+
+fn install_default_buffer_exporter(root_id int, ctx_js JsVal) JsVal {
+    var def_exp = JsVal.of_object()
+    def_exp.set_str("colors", JsVal.of_int(3))
+    var ex_cb JsCallable = DefaultBufferExporterFn { root_id: root_id }
+    def_exp.set_str("export", register_js_function("export", 0, false, JsVal.of_undefined(), ex_cb))
+    return logger_register_exporter(root_id, ctx_js, def_exp)
+}
+
+type DefaultBufferExporterFn as JsCallable {
+    root_id int
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        if args.len() == 0 { return JsVal.of_undefined() }
+        var msg = args.get(0).share()
+        var rrec dynamic = _roots.get(.root_id)
+        var buf_raw dynamic = rrec.buf_msgs
+        var buf = JsVal { raw: buf_raw }
+        var bsize int = rrec.buf_size
+        buf.arr_push(msg)
+        while buf.arr_len() > bsize {
+            buf.arr_splice_remove_one(0)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DefaultBufferExporterFn { root_id: .root_id }
+        return c
+    }
+}
+
+fn create_logger_service_js(root_id int, ctx_js JsVal) JsVal {
+    var proto = JsVal.of_object_with_proto(JsVal.function_proto())
+
+    var exp_cb JsCallable = LoggerServiceExporterFn { root_id: root_id }
+    proto.set_str("exporter", register_js_function("exporter", 0, false, JsVal.of_undefined(), exp_cb))
+
+    var e_cb JsCallable = LoggerServiceForwardFn { type_name: "error" }
+    proto.set_str("error", register_js_function("error", 0, false, JsVal.of_undefined(), e_cb))
+
+    var w_cb JsCallable = LoggerServiceForwardFn { type_name: "warn" }
+    proto.set_str("warn", register_js_function("warn", 0, false, JsVal.of_undefined(), w_cb))
+
+    var i_cb JsCallable = LoggerServiceForwardFn { type_name: "info" }
+    proto.set_str("info", register_js_function("info", 0, false, JsVal.of_undefined(), i_cb))
+
+    var d_cb JsCallable = LoggerServiceForwardFn { type_name: "debug" }
+    proto.set_str("debug", register_js_function("debug", 0, false, JsVal.of_undefined(), d_cb))
+
+    var inv_cb JsCallable = LoggerServiceInvokeFn { root_id: root_id }
+    proto.set_prop(JsKey.sym(sym_invoke()), register_js_function("invoke", 0, false, JsVal.of_undefined(), inv_cb))
+
+    var tr = Tracker.make(false, "", true, "ctx", true)
+    var self_fn = create_callable("logger", proto, tr)
+    self_fn.set_str("ctx", ctx_js.share())
+    self_fn.set_str("bufferSize", JsVal.of_int(1000))
+    var buf_arr = JsVal.of_array()
+    self_fn.set_str("buffer", buf_arr)
+    var tr_js = tr.to_js()
+    var _dp = define_property(self_fn.share(), JsKey.sym(sym_tracker()), tr_js)
+
+    var _u = install_default_buffer_exporter(root_id, ctx_js)
+    return self_fn
+}
+
+type LoggerServiceInvokeFn as JsCallable {
+    root_id int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var caller = proxy_get(this_arg.share(), JsKey.sym(sym_caller()), this_arg.share())
+        var use_ctx = proxy_get(this_arg.share(), JsKey.str("ctx"), this_arg.share())
+        var target_ctx = use_ctx.share()
+        if !is_nullable(caller) {
+            target_ctx = caller.share()
+        }
+        var cfg = resolve_logger_intercept(use_ctx)
+        var fib = proxy_get(target_ctx.share(), JsKey.str("fiber"), target_ctx.share())
+        var name = ""
+        var has_name = false
+        if args.len() > 0 && args.get(0).tag() == tag_str() {
+            name = args.get(0).as_str()
+            has_name = true
+        }
+        if !has_name {
+            var cname = cfg.get_str("name")
+            if cname.tag() == tag_str() {
+                name = cname.as_str()
+                has_name = true
+            }
+        }
+        if !has_name {
+            var fn_v = proxy_get(fib.share(), JsKey.str("name"), fib.share())
+            var fname = "root"
+            if fn_v.tag() == tag_str() { fname = fn_v.as_str() }
+            name = hyphenate(fname)
+        }
+        var clvl = cfg.get_str("level")
+        var has_lvl = clvl.tag() == tag_int()
+        var lvl_val = LOGGER_INFO
+        if has_lvl { lvl_val = clvl.as_int() }
+        var meta = JsVal.of_object()
+        meta.set_str("fiber", fib)
+        return create_logger_js(.root_id, name, has_lvl, lvl_val, meta)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LoggerServiceInvokeFn { root_id: .root_id }
+        return c
+    }
+}
+
+type LoggerServiceForwardFn as JsCallable {
+    type_name Str
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var lg = proxy_apply(this_arg, JsVal.of_undefined(), List<JsVal>.new())
+        var mfn = proxy_get(lg.share(), JsKey.str(.type_name), lg.share())
+        return proxy_apply(mfn, lg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LoggerServiceForwardFn { type_name: .type_name.clone() }
+        return c
+    }
+}
+
+type LoggerServiceExporterFn as JsCallable {
+    root_id int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ctx_js = proxy_get(this_arg.share(), JsKey.str("ctx"), this_arg.share())
+        var exp = JsVal.of_object()
+        if args.len() > 0 { exp = args.get(0).share() }
+        return logger_register_exporter(.root_id, ctx_js, exp)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LoggerServiceExporterFn { root_id: .root_id }
+        return c
+    }
+}
+
+// ============================================================================
+// Context creation & extend/isolate/intercept JS helpers
+// ============================================================================
+
+fn copy_own_props_to(src JsVal, dst JsVal) void {
+    var keys = src.own_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = clone_js_key_item(keys, i)
+        if !src.prop_is_accessor(k) {
+            dst.set_prop_desc(k, src.prop_own_value(k), src.prop_writable(k), src.prop_enumerable(k), src.prop_configurable(k))
+        }
+        i = i + 1
+    }
+}
+
+fn context_extend_js(this_ctx JsVal, meta JsVal) JsVal {
+    var shadow_slot = this_ctx.find_own_entry_slot(JsKey.sym(sym_shadow()))
+    var has_own_shadow = shadow_slot >= 0
+    var own_shadow = JsVal.of_undefined()
+    if has_own_shadow {
+        own_shadow = this_ctx.prop_own_value(JsKey.sym(sym_shadow()))
+    }
+    var proto = get_traceable(this_ctx.share(), this_ctx.share())
+    var child = JsVal.of_object_with_proto(proto)
+    if is_object(meta) {
+        copy_own_props_to(meta, child.share())
+    }
+    var cid = find_ctx_id_by_js(this_ctx.share())
+    var root_id = 0
+    if cid >= 0 {
+        var crec dynamic = _ctx_records.get(cid)
+        var rid int = crec.root_id
+        root_id = rid
+    }
+    var f_js = proxy_get(child.share(), JsKey.str("fiber"), child.share())
+    var _ncid = register_extended_ctx(root_id, child.share(), f_js)
+    if !has_own_shadow || own_shadow.tag() == tag_undef() || own_shadow.is_falsy() {
+        return child
+    }
+    var outer = JsVal.of_object_with_proto(child)
+    outer.set_prop(JsKey.sym(sym_shadow()), own_shadow)
+    var _ncid2 = register_extended_ctx(root_id, outer.share(), f_js)
+    return outer
+}
+
+fn context_isolate_js(this_ctx JsVal, name Str, label JsVal) JsVal {
+    var cur_iso = proxy_get(this_ctx.share(), JsKey.sym(sym_isolate()), this_ctx.share())
+    var shadow_iso = JsVal.of_object_with_proto(cur_iso)
+    var sym_val = label.share()
+    if is_nullable(sym_val) || sym_val.tag() != tag_sym() {
+        sym_val = JsVal.of_symbol(JsSymbol.unique(name.clone()))
+    }
+    shadow_iso.set_str(name, sym_val)
+    var meta = JsVal.of_object()
+    meta.set_prop(JsKey.sym(sym_isolate()), shadow_iso)
+    return context_extend_js(this_ctx, meta)
+}
+
+fn context_intercept_js(this_ctx JsVal, name Str, config JsVal) JsVal {
+    var cur_int = proxy_get(this_ctx.share(), JsKey.sym(sym_intercept()), this_ctx.share())
+    var next_int = JsVal.of_object_with_proto(cur_int)
+    next_int.set_str(name, config)
+    var meta = JsVal.of_object()
+    meta.set_prop(JsKey.sym(sym_intercept()), next_int)
+    return context_extend_js(this_ctx, meta)
+}
+
+type CtxExtendFn as JsCallable {
+    pad int
+
+    fn invoke(this_ctx JsVal, args List<JsVal>) JsVal {
+        var meta = JsVal.of_object()
+        if args.len() > 0 { meta = args.get(0).share() }
+        return context_extend_js(this_ctx, meta)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CtxExtendFn { pad: 0 }
+        return c
+    }
+}
+
+type CtxIsolateFn as JsCallable {
+    pad int
+
+    fn invoke(this_ctx JsVal, args List<JsVal>) JsVal {
+        var name = ""
+        if args.len() > 0 && args.get(0).tag() == tag_str() { name = args.get(0).as_str() }
+        var lbl = JsVal.of_undefined()
+        if args.len() > 1 { lbl = args.get(1).share() }
+        return context_isolate_js(this_ctx, name, lbl)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CtxIsolateFn { pad: 0 }
+        return c
+    }
+}
+
+type CtxInterceptFn as JsCallable {
+    pad int
+
+    fn invoke(this_ctx JsVal, args List<JsVal>) JsVal {
+        var name = ""
+        if args.len() > 0 && args.get(0).tag() == tag_str() { name = args.get(0).as_str() }
+        var cfg = JsVal.of_object()
+        if args.len() > 1 { cfg = args.get(1).share() }
+        return context_intercept_js(this_ctx, name, cfg)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CtxInterceptFn { pad: 0 }
+        return c
+    }
+}
+
+type CtxInspectFn as JsCallable {
+    pad int
+
+    fn invoke(this_ctx JsVal, _args List<JsVal>) JsVal {
+        var fib = proxy_get(this_ctx.share(), JsKey.str("fiber"), this_ctx.share())
+        var fn_v = proxy_get(fib.share(), JsKey.str("name"), fib.share())
+        var fname = "root"
+        if fn_v.tag() == tag_str() { fname = fn_v.as_str() }
+        return JsVal.of_str("Context <" + fname + ">")
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CtxInspectFn { pad: 0 }
+        return c
+    }
+}
+
+type EmptyRegistryValuesFn as JsCallable {
+    pad int
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_array()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EmptyRegistryValuesFn { pad: 0 }
+        return c
+    }
+}
+
+fn create_registry_stub_js() JsVal {
+    var reg = JsVal.of_object()
+    reg.set_str("counter", JsVal.of_int(0))
+    var vcb JsCallable = EmptyRegistryValuesFn { pad: 0 }
+    reg.set_str("values", register_js_function("values", 0, false, JsVal.of_undefined(), vcb))
+    return reg
+}
+
+// ============================================================================
+// Public Exported Facade Types & Functions
+// ============================================================================
+
+pub type Property {
+    pub kind Str
+    pub get_fn JsVal
+    pub has_set bool
+    pub set_fn JsVal
+
+    static fn service() Property {
+        return Property { kind: "service", get_fn: JsVal.of_undefined(), has_set: false, set_fn: JsVal.of_undefined() }
+    }
+
+    static fn accessor(get_fn JsVal, has_set bool, set_fn JsVal) Property {
+        return Property { kind: "accessor", get_fn: get_fn, has_set: has_set, set_fn: set_fn }
+    }
+}
+
+pub type Impl {
+    pub uid int
+    pub name Str
+    pub value JsVal
+    pub ctx_val JsVal
+    pub isolate_sym JsSymbol
+}
+
+pub type EventOptions {
+    pub prepend bool
+    pub global bool
+
+    static fn default_opts() EventOptions {
+        return EventOptions { prepend: false, global: false }
+    }
+
+    static fn make(prepend bool, global bool) EventOptions {
+        return EventOptions { prepend: prepend, global: global }
+    }
+}
+
+pub type Hook {
+    pub ctx_val JsVal
+    pub callback JsVal
+    pub prepend bool
+    pub global bool
+    pub removed bool
+}
+
+pub type LoggerOptions {
+    pub name Str
+    pub meta JsVal
+    pub has_level bool
+    pub level int
+
+    static fn make(name Str, meta JsVal, has_level bool, level int) LoggerOptions {
+        return LoggerOptions { name: name, meta: meta, has_level: has_level, level: level }
+    }
+}
+
+pub type Message {
+    pub sn int
+    pub ts int
+    pub name Str
+    pub kind Str
+    pub level int
+    pub args JsVal
+    pub raw JsVal
+
+    static fn from_js(raw JsVal) Message {
+        var sn_v = raw.get_str("sn")
+        var ts_v = raw.get_str("ts")
+        var n_v = raw.get_str("name")
+        var k_v = raw.get_str("type")
+        var l_v = raw.get_str("level")
+        var a_v = raw.get_str("args")
+        var sn = 0
+        if sn_v.tag() == tag_int() { sn = sn_v.as_int() }
+        var ts = 0
+        if ts_v.tag() == tag_int() { ts = ts_v.as_int() }
+        var nm = ""
+        if n_v.tag() == tag_str() { nm = n_v.as_str() }
+        var kd = ""
+        if k_v.tag() == tag_str() { kd = k_v.as_str() }
+        var lv = 0
+        if l_v.tag() == tag_int() { lv = l_v.as_int() }
+        return Message { sn: sn, ts: ts, name: nm, kind: kd, level: lv, args: a_v, raw: raw }
+    }
+}
+
+pub type Exporter {
+    pub raw JsVal
+
+    static fn of_js(raw JsVal) Exporter {
+        return Exporter { raw: raw }
+    }
+}
+
+pub type Logger {
+    pub raw JsVal
+
+    static fn color(exporter JsVal, code int, value JsVal, decoration Str) Str {
+        return logger_color(exporter, code, value, decoration)
+    }
+
+    static fn code(name Str, level int) int {
+        return logger_code(name, level)
+    }
+
+    static fn format(exporter JsVal, message JsVal) Str {
+        return logger_format(exporter, message)
+    }
+
+    fn name() Str {
+        var nv = .raw.get_str("name")
+        if nv.tag() == tag_str() { return nv.as_str() }
+        return ""
+    }
+
+    fn error(args List<JsVal>) void {
+        var mfn = proxy_get(.raw.share(), JsKey.str("error"), .raw.share())
+        var _u = proxy_apply(mfn, .raw.share(), args)
+    }
+
+    fn warn(args List<JsVal>) void {
+        var mfn = proxy_get(.raw.share(), JsKey.str("warn"), .raw.share())
+        var _u = proxy_apply(mfn, .raw.share(), args)
+    }
+
+    fn info(args List<JsVal>) void {
+        var mfn = proxy_get(.raw.share(), JsKey.str("info"), .raw.share())
+        var _u = proxy_apply(mfn, .raw.share(), args)
+    }
+
+    fn debug(args List<JsVal>) void {
+        var mfn = proxy_get(.raw.share(), JsKey.str("debug"), .raw.share())
+        var _u = proxy_apply(mfn, .raw.share(), args)
+    }
+}
+
+pub type Context {
+    pub js_val JsVal
+    pub root_id int
+
+    static fn is_context(value JsVal) bool {
+        if is_nullable(value) || !is_object(value) {
+            return false
+        }
+        var b = proxy_get(value.share(), JsKey.sym(sym_is_context()), value.share())
+        return !b.is_falsy()
+    }
+
+    static fn new() Context {
+        var root_idx = _roots.len()
+        var proto = JsVal.of_object()
+        proto.set_prop(JsKey.sym(sym_is_context()), JsVal.of_bool(true))
+        var ext_cb JsCallable = CtxExtendFn { pad: 0 }
+        proto.set_str("extend", register_js_function("extend", 0, false, JsVal.of_undefined(), ext_cb))
+        var iso_cb JsCallable = CtxIsolateFn { pad: 0 }
+        proto.set_str("isolate", register_js_function("isolate", 0, false, JsVal.of_undefined(), iso_cb))
+        var int_cb JsCallable = CtxInterceptFn { pad: 0 }
+        proto.set_str("intercept", register_js_function("intercept", 0, false, JsVal.of_undefined(), int_cb))
+        var ins_cb JsCallable = CtxInspectFn { pad: 0 }
+        proto.set_prop(JsKey.sym(sym_util_inspect()), register_js_function("inspect", 0, false, JsVal.of_undefined(), ins_cb))
+
+        var raw_target = JsVal.of_object_with_proto(proto)
+        raw_target.set_prop(JsKey.sym(sym_isolate()), JsVal.of_object_null_proto())
+        raw_target.set_prop(JsKey.sym(sym_intercept()), JsVal.of_object_null_proto())
+        raw_target.set_str("baseUrl", JsVal.of_undefined())
+
+        var cph JsProxyHandler = ContextProxyHandler { root_id: root_idx }
+        var self_proxy = create_proxy(raw_target.share(), cph)
+        raw_target.set_str("root", self_proxy.share())
+
+        var rrec_placeholder = alloc_root(
+            JsVal.of_undefined(),
+            JsVal.of_undefined(),
+            JsVal.of_undefined(),
+            JsVal.of_undefined(),
+            JsVal.of_undefined()
+        )
+        var fib_js = create_root_fiber_js(self_proxy.share())
+        var reg_js = create_registry_stub_js()
+        raw_target.set_str("fiber", fib_js.share())
+        raw_target.set_str("registry", reg_js.share())
+
+        var rrec dynamic = _roots.get(rrec_placeholder)
+        rrec.root_fiber_js = fib_js.raw
+        rrec.registry_js = reg_js.raw
+
+        var cid = register_ctx(rrec_placeholder, self_proxy.share(), raw_target.share(), fib_js.share())
+
+        var refl_js = create_reflect_service_js(rrec_placeholder, self_proxy.share())
+        raw_target.set_str("reflect", refl_js.share())
+        rrec.reflect_js = refl_js.raw
+
+        var ev_js = create_events_service_js(rrec_placeholder, self_proxy.share())
+        raw_target.set_str("events", ev_js.share())
+        rrec.events_js = ev_js.raw
+
+        install_reflect_mixins(rrec_placeholder, self_proxy.share())
+
+        var lg_js = create_logger_service_js(rrec_placeholder, self_proxy.share())
+        raw_target.set_str("logger", lg_js.share())
+        rrec.logger_js = lg_js.raw
+
+        install_builtin_event_listeners(rrec_placeholder, self_proxy.share())
+
+        // Match context.ts:84 — clear built-in mixins & default exporter disposers
+        // from root fiber's _disposables without invoking them.
+        fiber_clear_disposables(fib_js.share())
+
+        var _unused_cid = cid
+        return Context { js_val: self_proxy, root_id: rrec_placeholder }
+    }
+
+    fn extend(meta JsVal) Context {
+        var child_js = context_extend_js(.js_val.share(), meta)
+        return Context { js_val: child_js, root_id: .root_id }
+    }
+
+    fn isolate(name Str, label JsSymbol) Context {
+        var child_js = context_isolate_js(.js_val.share(), name, JsVal.of_symbol(label))
+        return Context { js_val: child_js, root_id: .root_id }
+    }
+
+    fn isolate_fresh(name Str) Context {
+        var child_js = context_isolate_js(.js_val.share(), name, JsVal.of_undefined())
+        return Context { js_val: child_js, root_id: .root_id }
+    }
+
+    fn intercept(name Str, config JsVal) Context {
+        var child_js = context_intercept_js(.js_val.share(), name, config)
+        return Context { js_val: child_js, root_id: .root_id }
+    }
+
+    fn get_prop(name Str) JsVal {
+        return proxy_get(.js_val.share(), JsKey.str(name), .js_val.share())
+    }
+
+    fn set_prop(name Str, value JsVal) bool {
+        return proxy_set(.js_val.share(), JsKey.str(name), value, .js_val.share())
+    }
+
+    fn has_prop(name Str) bool {
+        return proxy_has(.js_val.share(), JsKey.str(name))
+    }
+
+    fn get_sym(sym JsSymbol) JsVal {
+        return proxy_get(.js_val.share(), JsKey.sym(sym), .js_val.share())
+    }
+
+    fn root() Context {
+        var r_js = proxy_get(.js_val.share(), JsKey.str("root"), .js_val.share())
+        return Context { js_val: r_js, root_id: .root_id }
+    }
+
+    fn reflect() ReflectService {
+        return ReflectService.from_ctx(Context { js_val: .js_val.share(), root_id: .root_id })
+    }
+
+    fn events() EventsService {
+        return EventsService.from_ctx(Context { js_val: .js_val.share(), root_id: .root_id })
+    }
+
+    fn logger_service() LoggerService {
+        return LoggerService.from_ctx(Context { js_val: .js_val.share(), root_id: .root_id })
+    }
+
+    fn fiber_disposable_count() int {
+        var fib = proxy_get(.js_val.share(), JsKey.str("fiber"), .js_val.share())
+        var fid_v = proxy_get(fib.share(), JsKey.str("_fid"), fib.share())
+        if fid_v.tag() != tag_int() { return 0 }
+        return fiber_disp_len(fid_v.as_int())
+    }
+}
+
+pub type ReflectService {
+    pub ctx_js JsVal
+    pub root_id int
+    pub js_val JsVal
+
+    static fn from_ctx(ctx Context) ReflectService {
+        var r_js = proxy_get(ctx.js_val.share(), JsKey.str("reflect"), ctx.js_val.share())
+        return ReflectService {
+            ctx_js: ctx.js_val.share(),
+            root_id: ctx.root_id,
+            js_val: r_js
+        }
+    }
+
+    fn get(name Str, strict bool) JsVal {
+        return reflect_get_impl(.root_id, .ctx_js.share(), name, strict)
+    }
+
+    fn set(name Str, value JsVal) bool {
+        return reflect_set_impl(.root_id, .ctx_js.share(), name, value)
+    }
+
+    fn provide(name Str, value JsVal) JsVal {
+        return reflect_provide_impl(.root_id, .ctx_js.share(), name, value, JsVal.of_undefined())
+    }
+
+    fn accessor(name Str, options JsVal) JsVal {
+        return reflect_accessor_impl(.root_id, .ctx_js.share(), name, options)
+    }
+
+    fn mixin(source JsVal, mixins JsVal) JsVal {
+        return reflect_mixin_impl(.root_id, .ctx_js.share(), source, mixins)
+    }
+
+    fn notify(names List<Str>) void {
+        reflect_notify_impl(.root_id, .ctx_js.share(), names)
+    }
+
+    fn trace(value JsVal) JsVal {
+        return get_traceable(.ctx_js.share(), value)
+    }
+
+    fn bind(callback JsVal) JsVal {
+        return reflect_bind_impl(.ctx_js.share(), callback)
+    }
+}
+
+pub type EventsService {
+    pub ctx_js JsVal
+    pub root_id int
+    pub js_val JsVal
+
+    static fn from_ctx(ctx Context) EventsService {
+        var e_js = proxy_get(ctx.js_val.share(), JsKey.str("events"), ctx.js_val.share())
+        return EventsService {
+            ctx_js: ctx.js_val.share(),
+            root_id: ctx.root_id,
+            js_val: e_js
+        }
+    }
+
+    fn on(name JsVal, listener JsVal, opts JsVal) JsVal {
+        return events_on_impl(.root_id, .ctx_js.share(), name, listener, opts)
+    }
+
+    fn once(name JsVal, listener JsVal, opts JsVal) JsVal {
+        return events_once_impl(.root_id, .ctx_js.share(), name, listener, opts)
+    }
+
+    fn emit(args List<JsVal>) void {
+        events_emit(.root_id, args)
+    }
+
+    fn bail(args List<JsVal>) JsVal {
+        return events_bail(.root_id, args)
+    }
+
+    fn waterfall(args List<JsVal>) JsVal {
+        return events_waterfall(.root_id, args)
+    }
+
+    fn serial(args List<JsVal>) JsVal {
+        return events_serial(.root_id, args)
+    }
+
+    fn parallel(args List<JsVal>) JsVal {
+        return events_parallel(.root_id, args)
+    }
+
+    fn dispatch(kind Str, args List<JsVal>) JsVal {
+        return events_dispatch(.root_id, kind, args)
+    }
+}
+
+pub type LoggerService {
+    pub ctx_js JsVal
+    pub root_id int
+    pub js_val JsVal
+
+    static fn from_ctx(ctx Context) LoggerService {
+        var l_js = proxy_get(ctx.js_val.share(), JsKey.str("logger"), ctx.js_val.share())
+        return LoggerService {
+            ctx_js: ctx.js_val.share(),
+            root_id: ctx.root_id,
+            js_val: l_js
+        }
+    }
+
+    fn call_named(name Str) Logger {
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_str(name))
+        var lg_js = proxy_apply(.js_val.share(), JsVal.of_undefined(), args)
+        return Logger { raw: lg_js }
+    }
+
+    fn call_default() Logger {
+        var lg_js = proxy_apply(.js_val.share(), JsVal.of_undefined(), List<JsVal>.new())
+        return Logger { raw: lg_js }
+    }
+
+    fn exporter(exp JsVal) JsVal {
+        return logger_register_exporter(.root_id, .ctx_js.share(), exp)
+    }
+
+    fn buffer_len() int {
+        var rrec dynamic = _roots.get(.root_id)
+        var buf_raw dynamic = rrec.buf_msgs
+        var buf = JsVal { raw: buf_raw }
+        return buf.arr_len()
+    }
+
+    fn buffer_get(idx int) Message {
+        var rrec dynamic = _roots.get(.root_id)
+        var buf_raw dynamic = rrec.buf_msgs
+        var buf = JsVal { raw: buf_raw }
+        return Message.from_js(buf.arr_get(idx))
+    }
+
+    fn buffer_size() int {
+        var rrec dynamic = _roots.get(.root_id)
+        var b int = rrec.buf_size
+        return b
+    }
+
+    fn set_buffer_size(sz int) void {
+        var rrec dynamic = _roots.get(.root_id)
+        rrec.buf_size = sz
+        var buf_raw dynamic = rrec.buf_msgs
+        var buf = JsVal { raw: buf_raw }
+        while buf.arr_len() > sz {
+            buf.arr_splice_remove_one(0)
+        }
+    }
+}
+
+pub fn default_formatters_js() JsVal {
+    var obj = JsVal.of_object()
+    var keys = List<Str>.new()
+    keys.push("s")
+    keys.push("d")
+    keys.push("i")
+    keys.push("f")
+    keys.push("o")
+    keys.push("O")
+    keys.push("c")
+    keys.push("C")
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var cb JsCallable = DefaultFmtWrapperFn { char_key: k.clone() }
+        obj.set_str(k.clone(), register_js_function(k, 0, false, JsVal.of_undefined(), cb))
+        i = i + 1
+    }
+    return obj
+}
+
+type DefaultFmtWrapperFn as JsCallable {
+    char_key Str
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var v = JsVal.of_undefined()
+        var exp = JsVal.of_object()
+        var msg = JsVal.of_object()
+        if args.len() > 0 { v = args.get(0).share() }
+        if args.len() > 1 { exp = args.get(1).share() }
+        if args.len() > 2 { msg = args.get(2).share() }
+        var call_args = List<JsVal>.new()
+        call_args.push(v.share())
+        return JsVal.of_str(apply_builtin_or_custom_formatter(.char_key, exp, msg, call_args))
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DefaultFmtWrapperFn { char_key: .char_key.clone() }
+        return c
+    }
+}
