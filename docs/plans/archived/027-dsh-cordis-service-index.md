@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-027
-status: in_progress
+status: archived
 feature_name: Cordis Service 基类、包桶入口与 R2-C 跨包签收
 author: [Antigravity]
 created_at: 2026-12-17
 updated_at: 2026-12-17
 plan_revision: 1
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -42,7 +42,7 @@ Windows x64、Auto 原生 A2R（`auto.exe`）、Python 3.11+（`python -B`）与
 
 ## 4. 需求分析与背景调查
 
-[设计 014](../designs/014-native-harness.md) · [执行路线](../roadmaps/native-harness.md) · [PLAN-026 交付报告](../reports/026-dsh-cordis-lifecycle.md) · 冻结源码：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`：
+[设计 014](../../designs/014-native-harness.md) · [执行路线](../../roadmaps/native-harness.md) · [PLAN-026 交付报告](../../reports/026-dsh-cordis-lifecycle.md) · 冻结源码：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`：
 - `vendor/cordis/src/service.ts`（115 行，blob `dc5742f8c22d338e6aee874b5bca51b3e3031165`）
 - `vendor/cordis/src/index.ts`（16 行，blob `5c27008b44d50b8319ab3828ba02bd94adc5aa16`）
 
@@ -85,8 +85,8 @@ python -B -m unittest -v tests/test_dsh_027_cordis_service_index.py
 - [x] **T-03**: 创建纯 `pub use` 包桶 `vendor/cordis/src/index.at`
 - [x] **T-04**: 泛化 `verify_barrel_reexports`、注册 `PLAN_SPECS["027"]` / `[leaves."027"]`、创建映射 / 双端探针 / `service_index.spec.at` / `test_dsh_027_cordis_service_index.py`
 - [x] **T-05**: 运行全套验证与 V-05 回归（含 `010`、`011`）并提交 `plan-027-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/027-dsh-cordis-service-index.md`（`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/027-dsh-cordis-service-index.md`（`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
 
 ## 9. 验证实测记录（T-05）
 
