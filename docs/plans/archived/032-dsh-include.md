@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-032
-status: in_progress
+status: done
 feature_name: Cordis Include 增量挂载、日志台账与热补丁
 author: [Antigravity]
 created_at: 2026-12-17
-updated_at: 2026-12-17
+updated_at: 2026-12-18
 plan_revision: 1
-current_step: 1
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -79,9 +79,9 @@ python -B -m unittest -v tests/test_dsh_032_include.py
 ## 8. 执行步骤
 
 - [x] **T-01**: 建立 `musk-032` worktree、提取 `include-LICENSE`、编写 `docs/plans/032-dsh-include.md` 并更新路线状态
-- [ ] **T-02**: 实现纯 Auto `vendor/include/`（`pac.at`、`src/{journal,patch,index}.at`）
-- [ ] **T-03**: 扩展 `upstream/dsh.lock` 与 `tools/dsh/verify.py`，编写 3 份 TOML 映射、双端探针、`include.spec.at` 与 `test_dsh_032_include.py`
-- [ ] **T-04**: 运行 `check-source 032`、`compare 032`（`11/11` Vitest + `8` traces）与全套单测修复至全绿
-- [ ] **T-05**: 运行 V-05 回归、`wt-guard` 与纯净性检查，提交 `plan-032-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/032-dsh-include.md`（`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap（标记 R3-A 完结）、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
+- [x] **T-02**: 实现纯 Auto `vendor/include/`（`pac.at`、`src/{journal,patch,index}.at`）并完成运行栈与 O(1) 复杂度优化
+- [x] **T-03**: 扩展 `upstream/dsh.lock` 与 `tools/dsh/verify.py`，编写 3 份 TOML 映射、双端探针、`include.spec.at` 与 `test_dsh_032_include.py`
+- [x] **T-04**: 运行 `check-source 032`、`compare 032`（`11/11` Vitest + `1` Win32 跳过 + `8` traces）与全套单测修复至全绿（`4/4 OK`）
+- [x] **T-05**: 运行 V-05 回归（`010`/`026`/`027`/`030`/`031`/`011` 全绿）、`wt-guard` 与纯净性检查，提交 `plan-032-dev` 基线（`c2e699d`）
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/032-dsh-include.md`（`VERDICT: PASS`，`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap（标记 R3-A 完结）、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验

@@ -1,6 +1,6 @@
 # Auto Musk · DSH 源码级原生移植路线
 
-> 2026-12-17 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。001～027（含 R1、R2-A/补差、R2-B、R2-C 全部 27 项）已交付并落地复验通过。当前从 `PLAN-028` 进入 R3-A（装配底座：`PLAN-028`～`032`）。
+> 2026-12-18 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1～R2 全部 27 项及 R3-A 装配底座全部 5 项（`PLAN-028`～`032`，共 17 个 `vendor/` 源文件）已交付并落地复验通过。下一步规划 **R3-B**（`app-boot` / `cmdline` / `settings`）。
 
 ## R1 · 从四个叶子文件开始
 
@@ -98,7 +98,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-029](../plans/archived/029-dsh-loader-config-tree.md) · Loader 配置组、隔离作用域、节点 Entry 与装配树 | `vendor/loader/src/config/{entry,group,isolate,tree}.ts`（前置 `028`） | 4 文件同包运行环拆核、配置组挂载、隔离注入与热更新分流 | 已完成（[交付报告](../reports/029-dsh-loader-config-tree.md) · [复审](../reviews/029-dsh-loader-config-tree.md) · [entry](../../upstream/maps/vendor/loader/src/config/entry.toml) / [group](../../upstream/maps/vendor/loader/src/config/group.toml) / [isolate](../../upstream/maps/vendor/loader/src/config/isolate.toml) / [tree](../../upstream/maps/vendor/loader/src/config/tree.toml)） |
 | [PLAN-030](../plans/archived/030-dsh-loader-index-group.md) · Loader 解析器、内置适配、入口桶与 Group 包 | `vendor/loader/src/{resolve,internal,index}.ts` + `vendor/group/src/index.ts`（前置 `029`） | 完成 `loader` 9/9 与 `group` 1/1，对接 `scripts/cordis-loader-resolve.spec.ts` | 已完成（[交付报告](../reports/030-dsh-loader-index-group.md) · [复审](../reviews/030-dsh-loader-index-group.md) · [resolve](../../upstream/maps/vendor/loader/src/resolve.toml) / [internal](../../upstream/maps/vendor/loader/src/internal.toml) / [index](../../upstream/maps/vendor/loader/src/index.toml) / [group](../../upstream/maps/vendor/group/src/index.toml)） |
 | [PLAN-031](../plans/archived/031-dsh-timer-logger-console.md) · Cordis Timer 定时服务与 Console 日志适配器 | `vendor/timer/src/index.ts` + `vendor/logger-console/src/{shared,index,browser}.ts`（前置 `027`） | `setTimeout`/`setInterval`/`throttle`/`debounce` 生命周期绑定与双端控制台日志格式化 | 已完成（[交付报告](../reports/031-dsh-timer-logger-console.md) · [复审](../reviews/031-dsh-timer-logger-console.md) · [timer](../../upstream/maps/vendor/timer/src/index.toml) / [shared](../../upstream/maps/vendor/logger-console/src/shared.toml) / [index](../../upstream/maps/vendor/logger-console/src/index.toml) / [browser](../../upstream/maps/vendor/logger-console/src/browser.toml)） |
-| [PLAN-032](../plans/032-dsh-include.md) · Cordis Include 增量挂载、日志台账与热补丁 | `vendor/include/src/{journal,patch,index}.ts`（前置 `030`） | 闭环全部 `vendor/` 装配配套，交接 R3-B（`app-boot` / `cmdline` / `settings`） | 进行中 |
+| [PLAN-032](../plans/archived/032-dsh-include.md) · Cordis Include 增量挂载、日志台账与热补丁 | `vendor/include/src/{journal,patch,index}.ts`（前置 `030`） | 闭环全部 `vendor/` 装配配套，交接 R3-B（`app-boot` / `cmdline` / `settings`） | 已完成（[交付报告](../reports/032-dsh-include.md) · [复审](../reviews/032-dsh-include.md) · [journal](../../upstream/maps/vendor/include/src/journal.toml) / [patch](../../upstream/maps/vendor/include/src/patch.toml) / [index](../../upstream/maps/vendor/include/src/index.toml)） |
 
 ## 依赖驱动的后续批次
 
@@ -107,7 +107,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | 阶段 | 从下到上 | 交付验证 |
 |---|---|---|
 | R2-C · Cordis（已完成：`PLAN-024`～`027`） | 按运行时依赖环组织实施，单列类型与可选依赖 | 已交付并落地 `main`：全部 9 个源文件、`service` 与 `index` 28 项导出及 `cordis-core-lifecycle.spec.ts` 12/12 通过 |
-| R3 · 装配（在途：`R3-A` `PLAN-028`～`032`） | vendor 的 loader、include、group 等配套模块，再到 app-boot 与 bundle 装配。解析入口与激活服务分开验收 | 未修改的 DSH 配置逐层对照。用最小已移植服务完成注入和逆序回收，整套 headless 激活待 R5 |
+| R3-A · 装配底座（已完成：`PLAN-028`～`032`） | `vendor/` 的 loader、group、timer、logger-console、include 全 5 包 17 文件（R3-B：`app-boot` / `cmdline` / `settings` 待立项） | R3-A 全部 5 项已通过独立复审并快进合入 `main`；R3-B 衔接未修改的 DSH 配置与最小已移植服务完成组装，整套 headless 激活待 R5 |
 | R4 · 核心能力 | 依赖图中的其余工具、Session V4、请求投影、LLM 类型和适配器、工具执行器与策略、ReactLoopAgent | 同一会话双向续读；同一模型流、错误、并发工具和取消序列逐分支一致。每个上游文件有移植或明确缺口记录 |
 | R5 · CLI | 补齐 base 与 headless 的真实依赖闭包、启动参数、配置与输出投影 | 原脚本替换可执行文件跑通。比较 stdout、stderr、退出码和工作目录副作用。启动 CLI 同负载能效对照 |
 | R6 · 扩展与客户端 | 按官方包实际依赖接入工具、审批、上下文、Skills、MCP、子 Agent、SDK、ACP 等。处理客户端、桌面宿主及平台模块 | 原始扩展配置、前后端协议与真窗用例可重放。桌面与后端分别测量。R5 用到的包随 R5 提前交付 |
