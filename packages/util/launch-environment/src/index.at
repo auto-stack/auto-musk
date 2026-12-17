@@ -1,0 +1,313 @@
+// Pure Auto `@deepseek-ai/dsh-launch-environment` mirrored from deepseek-harness
+// `packages/util/launch-environment/src/index.ts` (blob ddd6ecd46be42e1a43a2fc0a44fd646ab8dd4146)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Pure Auto has no Node `process.platform` or `process.env` globals; `_is_win32` defaults
+// to `true` (matching Windows target parity) and `set_launch_env_win32` /
+// `set_process_env_fallback` allow pure-Auto tests to exercise both Windows folding and
+// POSIX case-sensitive paths plus ambient fallback deterministically.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+
+/// Context slot the launcher fills with this run's snapshot (`DSH_LAUNCH_ENVIRONMENT_KEY`).
+pub fn dsh_launch_environment_key() Str {
+    return "launchEnvironment"
+}
+
+/// Canonical trust order of launch-environment layers (`SOURCE_ORDER`).
+pub fn source_order() List<Str> {
+    var order = List<Str>.new()
+    order.push("process")
+    order.push("project-env")
+    order.push("user-env")
+    return order
+}
+
+var _is_win32 bool = true
+var _proc_env_box List<JsVal> = List<JsVal>.new()
+
+/// Test hook controlling platform case-folding semantics (`win32` vs POSIX).
+pub fn set_launch_env_win32(win32 bool) void {
+    _is_win32 = win32
+}
+
+/// Test hook supplying inherited environment key/value pairs for `launch_environment_of` fallback.
+pub fn set_process_env_fallback(env_obj JsVal) void {
+    if _proc_env_box.len() == 0 {
+        _proc_env_box.push(env_obj)
+    } else {
+        _proc_env_box.set(0, env_obj)
+    }
+}
+
+/// Restore default win32 mode and empty ambient fallback env.
+pub fn reset_launch_env_test_hooks() void {
+    _is_win32 = true
+    _proc_env_box = List<JsVal>.new()
+}
+
+fn current_process_env_fallback() JsVal {
+    if _proc_env_box.len() > 0 {
+        return _proc_env_box.get(0).share()
+    }
+    return JsVal.of_object()
+}
+
+fn ascii_to_upper(s Str) Str {
+    var u = str_to_utf16(s)
+    var out = ""
+    var i = 0
+    while i < u.len() {
+        var ch = u.get(i)
+        if ch >= 97 && ch <= 122 {
+            ch = ch - 32
+        }
+        out = out + char.from_codepoint(ch).to(Str)
+        i = i + 1
+    }
+    return out
+}
+
+/// Map key normalization matching upstream `lookupKey(name)` (`win32` uppercases ASCII, POSIX exact).
+pub fn lookup_key(name Str) Str {
+    if _is_win32 {
+        return ascii_to_upper(name)
+    }
+    return name
+}
+
+fn js_str_array_includes(arr JsVal, target Str) bool {
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var item = arr.arr_get(i)
+        if item.tag() == JS_STR && item.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn lookup_in_snapshot(by_source JsVal, name Str, sources JsVal) JsVal {
+    var key = lookup_key(name)
+    var order = source_order()
+    var i = 0
+    while i < order.len() {
+        var source = order.get(i).clone()
+        if js_str_array_includes(sources.share(), source.clone()) {
+            var layer = by_source.prop_own_value(JsKey.str(source.clone()))
+            if layer.tag() != JS_UNDEFINED {
+                var values = layer.prop_own_value(JsKey.str("values"))
+                var val = values.prop_own_value(JsKey.str(key.clone()))
+                if val.tag() != JS_UNDEFINED {
+                    var entry = JsVal.of_object()
+                    entry.set_str("value", val)
+                    entry.set_str("source", JsVal.of_str(source))
+                    var lp = layer.prop_own_value(JsKey.str("path"))
+                    if lp.tag() != JS_UNDEFINED {
+                        entry.set_str("path", lp)
+                    }
+                    return entry
+                }
+            }
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+/// Mirrored layer source identifier wrapper (`LaunchEnvironmentSource`).
+pub type LaunchEnvironmentSource {
+    pub value Str
+
+    static fn make(value Str) LaunchEnvironmentSource {
+        return LaunchEnvironmentSource { value: value }
+    }
+}
+
+/// One resolved variable and the layer it came from (`LaunchEnvironmentEntry`).
+pub type LaunchEnvironmentEntry {
+    pub js_val JsVal
+
+    static fn from_js(js_val JsVal) LaunchEnvironmentEntry {
+        return LaunchEnvironmentEntry { js_val: js_val }
+    }
+
+    fn value() Str {
+        return .js_val.prop_own_value(JsKey.str("value")).as_str()
+    }
+
+    fn source() Str {
+        return .js_val.prop_own_value(JsKey.str("source")).as_str()
+    }
+
+    fn path() JsVal {
+        return .js_val.prop_own_value(JsKey.str("path"))
+    }
+}
+
+/// Raw layer input wrapper (`LaunchEnvironmentLayerInput`).
+pub type LaunchEnvironmentLayerInput {
+    pub js_val JsVal
+
+    static fn from_js(js_val JsVal) LaunchEnvironmentLayerInput {
+        return LaunchEnvironmentLayerInput { js_val: js_val }
+    }
+
+    static fn make(source Str, has_path bool, path_str Str, values JsVal) LaunchEnvironmentLayerInput {
+        var obj = JsVal.of_object()
+        obj.set_str("source", JsVal.of_str(source))
+        if has_path {
+            obj.set_str("path", JsVal.of_str(path_str))
+        }
+        obj.set_str("values", values)
+        return LaunchEnvironmentLayerInput { js_val: obj }
+    }
+}
+
+/// Typed handle to `LaunchEnvironmentSnapshot`.
+pub type LaunchEnvironmentSnapshot {
+    pub js_val JsVal
+
+    static fn from_js(js_val JsVal) LaunchEnvironmentSnapshot {
+        return LaunchEnvironmentSnapshot { js_val: js_val }
+    }
+
+    fn get(name Str) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("get"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_str(name))
+        return proxy_apply(f, .js_val.share(), args)
+    }
+
+    fn get_from(name Str, sources JsVal) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("getFrom"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_str(name))
+        args.push(sources)
+        return proxy_apply(f, .js_val.share(), args)
+    }
+}
+
+type LaunchEnvCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LaunchEnvCallable { op: .op.clone(), state: .state.share() }
+        return c
+    }
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var op_s = .op.clone()
+        var st = .state.share()
+        if op_s == "snap_get" {
+            var name = args.get(0).as_str()
+            var ord = source_order()
+            var ord_js = JsVal.of_array()
+            var i = 0
+            while i < ord.len() {
+                ord_js.arr_push(JsVal.of_str(ord.get(i).clone()))
+                i = i + 1
+            }
+            return lookup_in_snapshot(st, name, ord_js)
+        }
+        if op_s == "snap_get_from" {
+            var name = args.get(0).as_str()
+            var srcs = args.get(1).share()
+            return lookup_in_snapshot(st, name, srcs)
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+/// Build the immutable snapshot from layer inputs (`createLaunchEnvironmentSnapshot`).
+pub fn create_launch_environment_snapshot(layers JsVal) JsVal {
+    var by_source = JsVal.of_object()
+    var n = layers.arr_len()
+    var i = 0
+    while i < n {
+        var layer = layers.arr_get(i)
+        var src_name = layer.prop_own_value(JsKey.str("source")).as_str()
+        var copied_values = JsVal.of_object()
+        var raw_vals = layer.prop_own_value(JsKey.str("values"))
+        if raw_vals.tag() != JS_UNDEFINED {
+            var keys = raw_vals.own_enumerable_string_keys()
+            var ki = 0
+            while ki < keys.len() {
+                var orig_k = keys.get(ki).clone()
+                var val = raw_vals.prop_own_value(JsKey.str(orig_k.clone()))
+                if val.tag() != JS_UNDEFINED {
+                    copied_values.set_str(lookup_key(orig_k), val)
+                }
+                ki = ki + 1
+            }
+        }
+        var stored_layer = JsVal.of_object()
+        var path_val = layer.prop_own_value(JsKey.str("path"))
+        if path_val.tag() != JS_UNDEFINED {
+            stored_layer.set_str("path", path_val)
+        }
+        stored_layer.set_str("values", copied_values)
+        by_source.set_str(src_name, stored_layer)
+        i = i + 1
+    }
+
+    var snap = JsVal.of_object()
+    var cb_get JsCallable = LaunchEnvCallable { op: "snap_get", state: by_source.share() }
+    var cb_get_from JsCallable = LaunchEnvCallable { op: "snap_get_from", state: by_source }
+    snap.set_str("get", register_js_function("get", 1, false, JsVal.of_undefined(), cb_get))
+    snap.set_str("getFrom", register_js_function("getFrom", 2, false, JsVal.of_undefined(), cb_get_from))
+    return snap
+}
+
+/// Return the launcher's snapshot, or the inherited environment as the sole layer when absent (`launchEnvironmentOf`).
+pub fn launch_environment_of(ctx Context) JsVal {
+    var existing = ctx.reflect().get(dsh_launch_environment_key(), false)
+    if existing.tag() != JS_UNDEFINED {
+        return existing
+    }
+    var layer = JsVal.of_object()
+    layer.set_str("source", JsVal.of_str("process"))
+    layer.set_str("values", current_process_env_fallback())
+    var layers = JsVal.of_array()
+    layers.arr_push(layer)
+    return create_launch_environment_snapshot(layers)
+}
+
+/// Detect SSH from non-empty `SSH_CONNECTION` or `SSH_TTY` inherited at launch (`launchedThroughSsh`).
+pub fn launched_through_ssh(environment JsVal) bool {
+    var proc_only = JsVal.of_array()
+    proc_only.arr_push(JsVal.of_str("process"))
+    var get_from_fn = proxy_get(environment.share(), JsKey.str("getFrom"), environment.share())
+
+    var names = List<Str>.new()
+    names.push("SSH_CONNECTION")
+    names.push("SSH_TTY")
+    var i = 0
+    while i < names.len() {
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_str(names.get(i).clone()))
+        args.push(proc_only.share())
+        var entry = proxy_apply(get_from_fn.share(), environment.share(), args)
+        if entry.tag() != JS_UNDEFINED {
+            var val = entry.prop_own_value(JsKey.str("value"))
+            if val.tag() == JS_STR && val.as_str() != "" {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}

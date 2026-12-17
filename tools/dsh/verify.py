@@ -70,6 +70,7 @@ class PlanSpec:
     expected_case_steps: tuple[tuple[str, tuple[int, ...]], ...] = ()
     expected_aux_trace_cases: tuple[str, ...] = ()
     required_trace_keys: tuple[str, ...] = ("op",)
+    extra_upstream_specs: tuple[str, ...] = ()
 
 
 PLAN_SPECS: dict[str, PlanSpec] = {
@@ -993,6 +994,55 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_2_v02_provide_cmdline_snapshot_and_guards", (1, 2)),
             ("case_3_v03_error_rethrow_and_structural_detection", (1, 2)),
             ("case_4_v04_exit_on_stdin_end_lifecycle_and_readiness", (1, 2)),
+        ),
+    ),
+    "034": PlanSpec(
+        plan_id="034",
+        lock_key="034",
+        map_rel="upstream/maps/packages/util/official-bundles/src/index.toml",
+        target_module="index",
+        target_rel="packages/util/official-bundles/src/index.at",
+        test_rel="packages/util/official-bundles/tests/boot_util_core.spec.at",
+        upstream_filter="@deepseek-ai/dsh-official-bundles...",
+        upstream_spec_rel="packages/util/official-bundles/tests/official-bundles.spec.ts",
+        extra_upstream_specs=(
+            "packages/util/brand/tests/brand.spec.ts",
+            "packages/util/launch-environment/tests/launch-environment.spec.ts",
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-official-bundles",
+        tsconfig_expected_path="./packages/util/official-bundles/src",
+        expected_vitest_count=18,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("package_manifest", "packages/util/package-manifest"),
+            ("official_bundles", "packages/util/official-bundles"),
+            ("brand", "packages/util/brand"),
+            ("launch_environment", "packages/util/launch-environment"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/boot-util-core.ts",
+        type_probe_rel="tools/dsh/probes/boot-util-core-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-package-manifest...",
+            "@deepseek-ai/dsh-official-bundles...",
+            "@deepseek-ai/dsh-brand...",
+            "@deepseek-ai/dsh-launch-environment...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_node_types=True,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_official_bundles_templates_and_sets", (1, 2)),
+            ("case_2_v02_on_demand_catalog_and_package_manifest", (1, 2)),
+            ("case_3_v03_brand_string_and_number_identity", (1, 2)),
+            ("case_4_v04_launch_environment_layers_ssh_and_context", (1, 2)),
         ),
     ),
 }
@@ -3078,6 +3128,7 @@ def compare(
                     "vitest",
                     "run",
                     spec.upstream_spec_rel,
+                    *spec.extra_upstream_specs,
                     "--reporter=json",
                     f"--outputFile={vitest_json}",
                 ]

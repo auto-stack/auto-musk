@@ -1,0 +1,421 @@
+// Pure Auto test suite for PLAN-034 (`package-manifest` / `official-bundles` / `brand` / `launch-environment`)
+// running alongside `tools/dsh/probes/boot-util-core.ts` (4 cases, 8 traces).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+use package_manifest.index.DshBundleManifest
+use package_manifest.index.DshClientManifest
+use package_manifest.index.DshManifest
+use package_manifest.index.DshPackageManifest
+use package_manifest.index.LocalizedText
+use package_manifest.index.PluginLocalizedMeta
+use official_bundles.index.default_profile_bundles
+use official_bundles.index.experimental_bundles
+use official_bundles.index.extension_bundles
+use official_bundles.index.hidden_bundles
+use official_bundles.index.installation_owned_profile_tuples
+use official_bundles.index.more_bundles
+use official_bundles.index.official_on_demand_catalog
+use official_bundles.index.on_demand_bundles
+use official_bundles.index.optional_bundles
+use official_bundles.index.profile_templates
+use official_bundles.index.protected_plugins
+use official_bundles.index.retired_bundles
+use official_bundles.index.str_set_has
+use brand.index.Branded
+use brand.index.BrandedNumber
+use brand.index.brand_number
+use brand.index.brand_string
+use brand.index.brand_js
+use launch_environment.index.LaunchEnvironmentEntry
+use launch_environment.index.LaunchEnvironmentSnapshot
+use launch_environment.index.create_launch_environment_snapshot
+use launch_environment.index.dsh_launch_environment_key
+use launch_environment.index.launch_environment_of
+use launch_environment.index.launched_through_ssh
+use launch_environment.index.reset_launch_env_test_hooks
+use launch_environment.index.set_launch_env_win32
+use launch_environment.index.set_process_env_fallback
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_name))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k, payload.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn emit_case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+fn check(cond bool, msg Str) void {
+    if !cond {
+        print("ASSERTION FAILED: " + msg)
+        throw_plain_error("AssertionError", msg)
+    }
+}
+
+fn str_starts_with(s Str, prefix Str) bool {
+    var su = str_to_utf16(s)
+    var pu = str_to_utf16(prefix)
+    var sn = su.len()
+    var pn = pu.len()
+    if sn < pn { return false }
+    var i = 0
+    while i < pn {
+        if su.get(i) != pu.get(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn str_list_to_js(xs List<Str>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < xs.len() {
+        arr.arr_push(JsVal.of_str(xs.get(i).clone()))
+        i = i + 1
+    }
+    return arr
+}
+
+fn str_arr_1(a Str) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(a))
+    return arr
+}
+
+fn str_arr_2(a Str, b Str) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(a))
+    arr.arr_push(JsVal.of_str(b))
+    return arr
+}
+
+fn make_layer(source Str, has_path bool, path_str Str, values JsVal) JsVal {
+    var l = JsVal.of_object()
+    l.set_str("source", JsVal.of_str(source))
+    if has_path {
+        l.set_str("path", JsVal.of_str(path_str))
+    }
+    l.set_str("values", values)
+    return l
+}
+
+fn make_layer_kv1(source Str, key Str, val Str) JsVal {
+    var vals = JsVal.of_object()
+    vals.set_str(key, JsVal.of_str(val))
+    return make_layer(source, false, "", vals)
+}
+
+fn snap_get(snap JsVal, name Str) JsVal {
+    var f = proxy_get(snap.share(), JsKey.str("get"), snap.share())
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(name))
+    return proxy_apply(f, snap, args)
+}
+
+fn snap_get_from(snap JsVal, name Str, sources JsVal) JsVal {
+    var f = proxy_get(snap.share(), JsKey.str("getFrom"), snap.share())
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(name))
+    args.push(sources)
+    return proxy_apply(f, snap, args)
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_official_bundles_templates_and_sets"
+    var tpls = profile_templates()
+    var tuples = installation_owned_profile_tuples()
+    var retired = retired_bundles()
+    var defs = default_profile_bundles()
+    var opts = optional_bundles()
+    var on_dem = on_demand_bundles()
+
+    check(tpls.prop_own_value(JsKey.str("headless")).prop_own_value(JsKey.str("bundles")).arr_len() == 2, "headless bundles len")
+    check(opts.arr_len() == 16, "optional len == 16")
+
+    var fl = JsVal.of_array()
+    fl.arr_push(opts.arr_get(0))
+    fl.arr_push(opts.arr_get(opts.arr_len() - 1))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("template_keys", str_list_to_js(tpls.own_enumerable_string_keys()))
+    p1.set_str("acp_bundles", tpls.prop_own_value(JsKey.str("acp")).prop_own_value(JsKey.str("bundles")))
+    p1.set_str("sdk_minimal_bundles", tpls.prop_own_value(JsKey.str("sdk-minimal")).prop_own_value(JsKey.str("bundles")))
+    p1.set_str("headless_tuple", tuples.prop_own_value(JsKey.str("headless")))
+    p1.set_str("retired", retired)
+    p1.set_str("default_bundles", defs)
+    p1.set_str("optional_count", JsVal.of_int(opts.arr_len()))
+    p1.set_str("optional_first_last", fl)
+    p1.set_str("on_demand", on_dem)
+    emit_trace(c, 1, "official_bundles_templates_and_lists", p1)
+
+    var prot = protected_plugins()
+    var hid = hidden_bundles()
+    var ext_b = extension_bundles()
+    var more = more_bundles()
+    var exp = experimental_bundles()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("protected_count", JsVal.of_int(prot.arr_len()))
+    p2.set_str("protected_has_loader", JsVal.of_bool(str_set_has(prot.share(), "@deepseek-ai/cordis-plugin-loader")))
+    p2.set_str("protected_has_cua", JsVal.of_bool(str_set_has(prot, "@deepseek-ai/dsh-cua-bundle")))
+    p2.set_str("hidden_bundles", hid)
+    p2.set_str("extension_bundles", ext_b)
+    p2.set_str("more_count", JsVal.of_int(more.arr_len()))
+    p2.set_str("more_tail", more.arr_get(more.arr_len() - 1))
+    p2.set_str("experimental_count", JsVal.of_int(exp.arr_len()))
+    p2.set_str("experimental_has_worktree", JsVal.of_bool(str_set_has(exp.share(), "@deepseek-ai/dsh-experimental-tool-worktree")))
+    p2.set_str("experimental_has_codex", JsVal.of_bool(str_set_has(exp, "@deepseek-ai/dsh-subagent-codex")))
+    emit_trace(c, 2, "plugin_manager_sets_and_ordering", p2)
+    emit_case_pass(c)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_on_demand_catalog_and_package_manifest"
+    var cat = official_on_demand_catalog()
+    var on_dem = on_demand_bundles()
+    var claude = cat.arr_get(0)
+    var codex = cat.arr_get(1)
+
+    var pkg_names = JsVal.of_array()
+    var all_svg = true
+    var all_no_ver = true
+    var i = 0
+    while i < cat.arr_len() {
+        var entry = cat.arr_get(i)
+        pkg_names.arr_push(entry.prop_own_value(JsKey.str("packageName")))
+        var icon_v = entry.prop_own_value(JsKey.str("meta")).prop_own_value(JsKey.str("icon")).as_str()
+        if !str_starts_with(icon_v, "data:image/svg+xml;base64,") {
+            all_svg = false
+        }
+        if entry.has_own(JsKey.str("version")) {
+            all_no_ver = false
+        }
+        i = i + 1
+    }
+    var matches_on_demand = js_json_stringify(pkg_names.share()) == js_json_stringify(on_dem)
+    check(all_svg && all_no_ver && matches_on_demand, "on-demand catalog matches")
+
+    var c_title = claude.prop_own_value(JsKey.str("meta")).prop_own_value(JsKey.str("title"))
+    var c_desc = claude.prop_own_value(JsKey.str("meta")).prop_own_value(JsKey.str("description"))
+    var d_codex = codex.prop_own_value(JsKey.str("meta")).prop_own_value(JsKey.str("description")).prop_own_value(JsKey.str("en"))
+    var lk = JsVal.of_array()
+    lk.arr_push(JsVal.of_int(c_title.own_enumerable_string_keys().len()))
+    lk.arr_push(JsVal.of_int(c_desc.own_enumerable_string_keys().len()))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("catalog_len", JsVal.of_int(cat.arr_len()))
+    p1.set_str("pkg_names", pkg_names)
+    p1.set_str("matches_on_demand", JsVal.of_bool(matches_on_demand))
+    p1.set_str("claude_zh_title", c_title.prop_own_value(JsKey.str("zh")))
+    p1.set_str("codex_en_desc", d_codex)
+    p1.set_str("all_svg_icons", JsVal.of_bool(all_svg))
+    p1.set_str("all_no_version", JsVal.of_bool(all_no_ver))
+    p1.set_str("locale_keys_count", lk)
+    emit_trace(c, 1, "official_on_demand_catalog_metadata", p1)
+
+    var b_m = DshBundleManifest.make(
+        str_arr_2("./a.yml", "./b.yml"),
+        str_arr_2("win32", "linux"),
+        JsVal.of_bool(false)
+    )
+    var c_m = DshClientManifest.make(
+        "web",
+        str_arr_1("logger"),
+        JsVal.of_bool(true),
+        str_arr_1("sample/client")
+    )
+    var d_m = DshManifest.make(b_m.js_val.share(), JsVal.of_undefined(), c_m.js_val.share(), true)
+    var p_m = DshPackageManifest.make("sample-bundle", "1.2.3")
+    p_m.js_val.set_str("dsh", d_m.js_val.share())
+
+    var loc_obj = JsVal.of_object()
+    loc_obj.set_str("en", JsVal.of_str("Hello"))
+    loc_obj.set_str("zh", JsVal.of_str("你好"))
+    var pmeta = PluginLocalizedMeta.make(loc_obj, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_str("non-fatal warning"))
+    var ltxt = LocalizedText.from_js(pmeta.title())
+
+    var rb = DshBundleManifest.from_js(DshManifest.from_js(p_m.dsh()).bundle())
+    var rc = DshClientManifest.from_js(DshManifest.from_js(p_m.dsh()).client())
+
+    var p2 = JsVal.of_object()
+    p2.set_str("manifest_name", JsVal.of_str(p_m.name()))
+    p2.set_str("manifest_version", JsVal.of_str(p_m.version()))
+    p2.set_str("bundle_platforms", rb.platforms())
+    p2.set_str("bundle_patch", rb.patch())
+    p2.set_str("bundle_listed", rb.listed_by_default())
+    p2.set_str("client_platform", JsVal.of_str(rc.platform()))
+    p2.set_str("client_immediately", JsVal.of_bool(rc.immediately()))
+    p2.set_str("localized_ja_fallback_en", ltxt.get("ja"))
+    p2.set_str("meta_error", pmeta.error_msg())
+    emit_trace(c, 2, "package_manifest_structures", p2)
+    emit_case_pass(c)
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_brand_string_and_number_identity"
+
+    var s_plain = brand_string("sess-123")
+    var s_empty = brand_string("")
+    var s_unicode = brand_string("会话-αβγ")
+    var bs = Branded.make(s_plain.clone(), "SessionId")
+    check(bs.raw() == "sess-123", "Branded preserves string value")
+
+    var p1 = JsVal.of_object()
+    p1.set_str("s_plain", JsVal.of_str(s_plain))
+    p1.set_str("s_empty", JsVal.of_str(s_empty))
+    p1.set_str("s_unicode", JsVal.of_str(s_unicode))
+    emit_trace(c, 1, "brand_string_runtime_values", p1)
+
+    var n_int = brand_number(7.0d)
+    var n_float = brand_number(3.5d)
+    var n_neg = brand_number(-42.0d)
+    var n_nan = brand_js(JsVal.of_nan())
+    var bn = BrandedNumber.make(7.0d, "EventOrdinal")
+    check(bn.raw() == 7.0d, "BrandedNumber preserves numeric value")
+
+    var p2 = JsVal.of_object()
+    p2.set_str("n_int", JsVal.of_int(n_int.to(int)))
+    p2.set_str("n_float", JsVal.of_float(n_float))
+    p2.set_str("n_neg", JsVal.of_int(n_neg.to(int)))
+    p2.set_str("n_is_nan", JsVal.of_bool(n_nan.is_nan()))
+    emit_trace(c, 2, "brand_number_runtime_values", p2)
+    emit_case_pass(c)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_launch_environment_layers_ssh_and_context"
+    reset_launch_env_test_hooks()
+
+    var v_proc = JsVal.of_object()
+    v_proc.set_str("SHARED", JsVal.of_str("from-process"))
+    v_proc.set_str("ONLY_PROCESS", JsVal.of_str("p"))
+    v_proc.set_str("EMPTY", JsVal.of_str(""))
+    v_proc.set_str("CASEKEY", JsVal.of_str("upper"))
+    var v_proj = JsVal.of_object()
+    v_proj.set_str("SHARED", JsVal.of_str("from-project"))
+    v_proj.set_str("ONLY_PROJECT", JsVal.of_str("j"))
+    var v_user = JsVal.of_object()
+    v_user.set_str("SHARED", JsVal.of_str("from-user"))
+    v_user.set_str("ONLY_USER", JsVal.of_str("u"))
+
+    var layers = JsVal.of_array()
+    layers.arr_push(make_layer("process", false, "", v_proc))
+    layers.arr_push(make_layer("project-env", true, "/work/.env", v_proj))
+    layers.arr_push(make_layer("user-env", true, "/home/.dsh/.env", v_user))
+    var layered = create_launch_environment_snapshot(layers)
+    var typed_snap = LaunchEnvironmentSnapshot.from_js(layered.share())
+
+    var shared_e = LaunchEnvironmentEntry.from_js(typed_snap.get("SHARED"))
+    var only_proj = snap_get(layered.share(), "ONLY_PROJECT")
+    var only_user = snap_get(layered.share(), "ONLY_USER")
+    var empty_v = snap_get(layered.share(), "EMPTY")
+
+    var rev_layers = JsVal.of_array()
+    var v_ru = JsVal.of_object()
+    v_ru.set_str("K", JsVal.of_str("u"))
+    var v_rp = JsVal.of_object()
+    v_rp.set_str("K", JsVal.of_str("p"))
+    rev_layers.arr_push(make_layer("user-env", true, "/u", v_ru))
+    rev_layers.arr_push(make_layer("process", false, "", v_rp))
+    var reversed = create_launch_environment_snapshot(rev_layers)
+
+    var mutable = JsVal.of_object()
+    mutable.set_str("KEY", JsVal.of_str("first"))
+    var mut_layers = JsVal.of_array()
+    mut_layers.arr_push(make_layer("process", false, "", mutable.share()))
+    var snap_mut = create_launch_environment_snapshot(mut_layers)
+    mutable.set_str("KEY", JsVal.of_str("second"))
+    mutable.set_str("LATE", JsVal.of_str("added"))
+
+    // Verify POSIX case-sensitive lookup path alongside default Win32 folding
+    set_launch_env_win32(false)
+    var posix_layers = JsVal.of_array()
+    posix_layers.arr_push(make_layer_kv1("process", "CASEKEY", "exact"))
+    var posix_snap = create_launch_environment_snapshot(posix_layers)
+    check(snap_get(posix_snap.share(), "casekey").tag() == JS_UNDEFINED, "POSIX lookup is case-sensitive")
+    check(snap_get(posix_snap, "CASEKEY").prop_own_value(JsKey.str("value")).as_str() == "exact", "POSIX exact match")
+    reset_launch_env_test_hooks()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("shared_val", JsVal.of_str(shared_e.value()))
+    p1.set_str("shared_source", JsVal.of_str(shared_e.source()))
+    p1.set_str("shared_has_path", JsVal.of_bool(shared_e.js_val.has_own(JsKey.str("path"))))
+    p1.set_str("only_project", only_proj)
+    p1.set_str("only_user", only_user)
+    p1.set_str("absent_is_undef", JsVal.of_bool(snap_get(layered.share(), "ABSENT").tag() == JS_UNDEFINED))
+    p1.set_str("filtered_excluded_undef", JsVal.of_bool(snap_get_from(layered.share(), "ONLY_PROJECT", str_arr_2("process", "user-env")).tag() == JS_UNDEFINED))
+    p1.set_str("filtered_canonical", typed_snap.get_from("SHARED", str_arr_2("user-env", "process")))
+    p1.set_str("empty_sources_undef", JsVal.of_bool(snap_get_from(layered.share(), "SHARED", JsVal.of_array()).tag() == JS_UNDEFINED))
+    p1.set_str("empty_val", empty_v)
+    p1.set_str("reversed_k", snap_get(reversed, "K"))
+    p1.set_str("after_mutate_key", snap_get(snap_mut.share(), "KEY").prop_own_value(JsKey.str("value")))
+    p1.set_str("after_mutate_late_undef", JsVal.of_bool(snap_get(snap_mut, "LATE").tag() == JS_UNDEFINED))
+    p1.set_str("case_key_val", snap_get(layered.share(), "casekey").prop_own_value(JsKey.str("value")))
+    emit_trace(c, 1, "layered_snapshot_precedence_and_immutability", p1)
+
+    var ssh_conn_l = JsVal.of_array()
+    ssh_conn_l.arr_push(make_layer_kv1("process", "SSH_CONNECTION", "1.2.3.4 22 5.6.7.8 22"))
+    var ssh_tty_l = JsVal.of_array()
+    ssh_tty_l.arr_push(make_layer_kv1("process", "SSH_TTY", "/dev/pts/0"))
+    var ssh_proj_l = JsVal.of_array()
+    ssh_proj_l.arr_push(make_layer_kv1("project-env", "SSH_CONNECTION", "stale"))
+    var ssh_user_l = JsVal.of_array()
+    ssh_user_l.arr_push(make_layer_kv1("user-env", "SSH_TTY", "/dev/pts/9"))
+    var ssh_emp_v = JsVal.of_object()
+    ssh_emp_v.set_str("SSH_CONNECTION", JsVal.of_str(""))
+    ssh_emp_v.set_str("SSH_TTY", JsVal.of_str(""))
+    var ssh_emp_l = JsVal.of_array()
+    ssh_emp_l.arr_push(make_layer("process", false, "", ssh_emp_v))
+
+    var ctx_with = Context.new()
+    var _pr = ctx_with.reflect().provide(dsh_launch_environment_key(), layered.share())
+    var resolved_with = launch_environment_of(ctx_with)
+    var same_ref = resolved_with.weak_identity_key() == layered.weak_identity_key()
+
+    var ambient = JsVal.of_object()
+    ambient.set_str("DSH_ENV_SPEC_FALLBACK", JsVal.of_str("ambient"))
+    set_process_env_fallback(ambient)
+    var empty_ctx = Context.new()
+    var fb_entry = snap_get(launch_environment_of(empty_ctx), "DSH_ENV_SPEC_FALLBACK")
+    reset_launch_env_test_hooks()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("ssh_proc_conn", JsVal.of_bool(launched_through_ssh(create_launch_environment_snapshot(ssh_conn_l))))
+    p2.set_str("ssh_proc_tty", JsVal.of_bool(launched_through_ssh(create_launch_environment_snapshot(ssh_tty_l))))
+    p2.set_str("ssh_proj_only", JsVal.of_bool(launched_through_ssh(create_launch_environment_snapshot(ssh_proj_l))))
+    p2.set_str("ssh_user_only", JsVal.of_bool(launched_through_ssh(create_launch_environment_snapshot(ssh_user_l))))
+    p2.set_str("ssh_empty", JsVal.of_bool(launched_through_ssh(create_launch_environment_snapshot(ssh_emp_l))))
+    p2.set_str("ctx_provided_same_ref", JsVal.of_bool(same_ref))
+    p2.set_str("ctx_fallback_entry", fb_entry)
+    emit_trace(c, 2, "ssh_detection_and_context_fallback", p2)
+    emit_case_pass(c)
+}
+
+fn main() int {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}
