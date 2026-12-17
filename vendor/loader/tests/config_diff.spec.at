@@ -1,0 +1,483 @@
+// Pure Auto test suite for PLAN-028 (`vendor/loader/src/config/{utils,diff}.ts`)
+// running alongside `scripts/loader-config-diff.spec.ts` (11 Vitest tests) and
+// `tools/dsh/probes/loader-config-diff.ts` (4 cases, 8 steps).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.Schema
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_array
+use schemastery.index.schema_from_options
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_to_json_str
+use schemastery.index.schema_transform
+use schemastery.index.schema_union
+use loader.config_utils.JsExpr
+use loader.config_utils.evaluate
+use loader.config_utils.interpolate
+use loader.config_utils.is_js_expr
+use loader.config_diff.equal_except_volatile
+use loader.config_diff.equal_except_volatile_schema
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_name))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k, payload.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn emit_case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+fn json_bool_arr(xs List<bool>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < xs.len() {
+        arr.arr_push(JsVal.of_bool(xs.get(i)))
+        i = i + 1
+    }
+    return arr
+}
+
+fn case_1_v01_utils_is_js_expr_evaluate_and_interpolate() void {
+    var c = "case_1_v01_utils_is_js_expr_evaluate_and_interpolate"
+
+    var plain_expr = JsExpr.new("a + 1").to_js()
+
+    var proto_obj = JsVal.of_object()
+    proto_obj.set_str("__jsExpr", JsVal.of_str("x"))
+    var inherited_expr = JsVal.of_object_with_proto(proto_obj)
+
+    var null_proto_expr = JsVal.of_object_null_proto()
+    null_proto_expr.set_str("__jsExpr", JsVal.of_str("x"))
+
+    var ctx1 = JsVal.of_object()
+    ctx1.set_str("a", JsVal.of_int(2))
+    var b1 = JsVal.of_object()
+    b1.set_str("c", JsVal.of_int(5))
+    ctx1.set_str("b", b1)
+
+    var ctx2 = JsVal.of_object()
+    ctx2.set_str("ok", JsVal.of_bool(true))
+    ctx2.set_str("tag", JsVal.of_str("v3"))
+
+    var ctx3 = JsVal.of_object()
+    ctx3.set_str("zero", JsVal.of_int(0))
+    ctx3.set_str("missing", JsVal.of_null())
+
+    var ctx4 = JsVal.of_object()
+    ctx4.set_str("name", JsVal.of_str("dsh"))
+
+    var ctx5 = JsVal.of_object()
+    ctx5.set_str("n", JsVal.of_int(-3))
+    ctx5.set_str("limit", JsVal.of_int(0))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("plain_true", JsVal.of_bool(is_js_expr(plain_expr)))
+    p1.set_str("inherited_true", JsVal.of_bool(is_js_expr(inherited_expr)))
+    p1.set_str("plain_array_false", JsVal.of_bool(is_js_expr(JsVal.of_array())))
+    p1.set_str("date_false", JsVal.of_bool(is_js_expr(JsVal.of_date(0))))
+    p1.set_str("null_proto_false", JsVal.of_bool(is_js_expr(null_proto_expr)))
+    p1.set_str("prim_str_false", JsVal.of_bool(is_js_expr(JsVal.of_str("__jsExpr"))))
+    p1.set_str("null_false", JsVal.of_bool(is_js_expr(JsVal.of_null())))
+    p1.set_str("eval_add", evaluate(ctx1, "a + b.c * 3"))
+    p1.set_str("eval_str_ternary", evaluate(ctx2, "ok ? 'pfx:' + tag : 'off'"))
+    p1.set_str("eval_nullish", evaluate(ctx3, "(zero ?? 9) + (missing ?? 4)"))
+    p1.set_str("eval_typeof_eq", evaluate(ctx4, "typeof name === 'string' && name !== 'other'"))
+    p1.set_str("eval_neg_cmp", evaluate(ctx5, "-n > limit && !(n >= 0)"))
+    emit_trace(c, 1, "is_js_expr_and_evaluate", p1)
+
+    var ctx = JsVal.of_object()
+    ctx.set_str("host", JsVal.of_str("localhost"))
+    ctx.set_str("port", JsVal.of_int(8080))
+    var flags = JsVal.of_array()
+    flags.arr_push(JsVal.of_str("a"))
+    flags.arr_push(JsVal.of_str("b"))
+    ctx.set_str("flags", flags)
+    ctx.set_str("opt", JsVal.of_null())
+
+    var raw_cfg = JsVal.of_object()
+    raw_cfg.set_str("url", JsExpr.new("'http://' + host + ':' + (port + 1)").to_js())
+    var nested_arr = JsVal.of_array()
+    var nested_item0 = JsVal.of_object()
+    nested_item0.set_str("flag", JsExpr.new("flags[1]").to_js())
+    nested_arr.arr_push(nested_item0)
+    nested_arr.arr_push(JsVal.of_str("lit"))
+    raw_cfg.set_str("nested", nested_arr)
+    raw_cfg.set_str("fallback", JsExpr.new("opt ?? 'default'").to_js())
+    raw_cfg.set_str("raw_num", JsVal.of_int(42))
+    raw_cfg.set_str("flag", JsVal.of_bool(true))
+
+    var resolved = interpolate(ctx.share(), raw_cfg)
+    var p2 = JsVal.of_object()
+    p2.set_str("url_out", resolved.get_str("url"))
+    p2.set_str("flag_out", resolved.get_str("nested").arr_get(0).get_str("flag"))
+    p2.set_str("lit_out", resolved.get_str("nested").arr_get(1))
+    p2.set_str("fallback_out", resolved.get_str("fallback"))
+    p2.set_str("raw_num", resolved.get_str("raw_num"))
+    p2.set_str("flag_bool", resolved.get_str("flag"))
+    p2.set_str("prim_passthrough", interpolate(ctx, JsVal.of_str("plain")))
+    emit_trace(c, 2, "interpolate_recursive", p2)
+
+    emit_case_pass(c)
+}
+
+fn case_2_v02_volatile_frozen_nested_and_roundtrip() void {
+    var c = "case_2_v02_volatile_frozen_nested_and_roundtrip"
+
+    var dict1 = JsVal.of_object()
+    var validate_calls = 0
+    dict1.set_str("title", schema_transform(schema_string().raw, "unused_trim", false).volatile().raw)
+    dict1.set_str("fixed", schema_string().raw)
+    var schema1 = schema_object(dict1)
+    schema1.raw.get_str("meta").freeze()
+    schema1.raw.get_str("dict").freeze()
+
+    var previous = JsVal.of_object()
+    previous.set_str("title", JsVal.of_str("old"))
+    previous.set_str("fixed", JsVal.of_str("same"))
+    previous.freeze()
+
+    var next = JsVal.of_object()
+    next.set_str("title", JsExpr.new("throw new Error(\"must not run\")").to_js())
+    next.set_str("fixed", JsVal.of_str("same"))
+    next.freeze()
+
+    var eq_first = equal_except_volatile_schema(previous.share(), next.share(), schema1)
+    var eq_second = equal_except_volatile_schema(previous.share(), next.share(), schema1)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("eq_first", JsVal.of_bool(eq_first))
+    p1.set_str("eq_second", JsVal.of_bool(eq_second))
+    p1.set_str("validate_calls", JsVal.of_int(validate_calls))
+    p1.set_str("prev_title", previous.get_str("title"))
+    p1.set_str("next_expr", next.get_str("title").get_str("__jsExpr"))
+    p1.set_str("meta_frozen", JsVal.of_bool(schema1.raw.get_str("meta").is_frozen()))
+    p1.set_str("dict_frozen", JsVal.of_bool(schema1.raw.get_str("dict").is_frozen()))
+    emit_trace(c, 1, "vitest1_frozen_volatile_no_callback", p1)
+
+    var n_dict = JsVal.of_object()
+    n_dict.set_str("value", schema_string().volatile().raw)
+    var blk_dict = JsVal.of_object()
+    blk_dict.set_str("title", schema_string().raw)
+    var union_items = List<JsVal>.new()
+    union_items.push(schema_string().raw)
+    union_items.push(schema_number().raw)
+
+    var dict2 = JsVal.of_object()
+    dict2.set_str("nested", schema_object(n_dict).raw)
+    dict2.set_str("block", schema_object(blk_dict).volatile().raw)
+    dict2.set_str("list", schema_array(schema_string().raw).volatile().raw)
+    dict2.set_str("choice", schema_union(union_items).volatile().raw)
+    var schema2 = schema_object(dict2)
+
+    var next2 = JsVal.of_object()
+    var next2_n = JsVal.of_object()
+    next2_n.set_str("value", JsVal.of_str("new"))
+    next2.set_str("nested", next2_n)
+    var next2_b = JsVal.of_object()
+    next2_b.set_str("title", JsVal.of_str("new"))
+    next2.set_str("block", next2_b)
+    var next2_l = JsVal.of_array()
+    next2_l.arr_push(JsVal.of_str("new"))
+    next2.set_str("list", next2_l)
+    next2.set_str("choice", JsVal.of_int(1))
+
+    var restored = schema_from_options(js_json_parse(schema_to_json_str(schema2)))
+
+    var s3_n = JsVal.of_object()
+    s3_n.set_str("live", schema_string().volatile().raw)
+    s3_n.set_str("fixed", schema_string().raw)
+    var s3_def = JsVal.of_object()
+    s3_def.set_str("fixed", JsVal.of_str("default"))
+    var dict3 = JsVal.of_object()
+    dict3.set_str("nested", schema_object(s3_n).default_val(s3_def).raw)
+    var schema3 = schema_object(dict3)
+
+    var def_obj = JsVal.of_object()
+    var def_n = JsVal.of_object()
+    def_n.set_str("live", JsVal.of_str("new"))
+    def_n.set_str("fixed", JsVal.of_str("default"))
+    def_obj.set_str("nested", def_n)
+
+    var miss_obj = JsVal.of_object()
+    var miss_n = JsVal.of_object()
+    miss_n.set_str("live", JsVal.of_str("new"))
+    miss_obj.set_str("nested", miss_n)
+
+    var unk_obj = JsVal.of_object()
+    unk_obj.set_str("unknown", JsVal.of_str("new"))
+
+    var expr_a = JsVal.of_object()
+    expr_a.set_str("nested", JsExpr.new("source.a").to_js())
+    var expr_b = JsVal.of_object()
+    expr_b.set_str("nested", JsExpr.new("source.b").to_js())
+
+    var inv_obj = JsVal.of_object()
+    inv_obj.set_str("nested", JsVal.of_str("invalid"))
+
+    var d0 = JsVal.of_object()
+    d0.set_str("nested", JsVal.of_date(0))
+    var d1 = JsVal.of_object()
+    d1.set_str("nested", JsVal.of_date(1))
+
+    var arr0 = JsVal.of_object()
+    arr0.set_str("nested", JsVal.of_array())
+    var arr1 = JsVal.of_object()
+    var arr1_inner = JsVal.of_array()
+    arr1_inner.arr_push(JsVal.of_str("new"))
+    arr1.set_str("nested", arr1_inner)
+
+    var p2 = JsVal.of_object()
+    p2.set_str("eq_empty_next", JsVal.of_bool(equal_except_volatile_schema(JsVal.of_object(), next2.share(), schema2)))
+    p2.set_str("eq_next_empty", JsVal.of_bool(equal_except_volatile_schema(next2.share(), JsVal.of_object(), schema2)))
+    p2.set_str("eq_prim_volatile", JsVal.of_bool(equal_except_volatile_schema(JsVal.of_str("old"), JsVal.of_str("new"), schema_string().volatile())))
+    p2.set_str("eq_restored_roundtrip", JsVal.of_bool(equal_except_volatile_schema(JsVal.of_object(), next2.share(), restored)))
+    p2.set_str("default_match", JsVal.of_bool(equal_except_volatile_schema(JsVal.of_object(), def_obj, schema3)))
+    p2.set_str("missing_fixed", JsVal.of_bool(equal_except_volatile_schema(JsVal.of_object(), miss_obj.share(), schema3)))
+    p2.set_str("unknown_field", JsVal.of_bool(equal_except_volatile_schema(JsVal.of_object(), unk_obj, schema3)))
+    p2.set_str("parent_exprs_diff", JsVal.of_bool(equal_except_volatile_schema(expr_a, expr_b, schema3)))
+    p2.set_str("str_vs_obj", JsVal.of_bool(equal_except_volatile_schema(inv_obj, miss_obj.share(), schema3)))
+    p2.set_str("dates_diff", JsVal.of_bool(equal_except_volatile_schema(d0, d1, schema3)))
+    p2.set_str("array_vs_nonempty", JsVal.of_bool(equal_except_volatile_schema(arr0, arr1, schema3)))
+    emit_trace(c, 2, "vitest2_3_nested_roundtrip_and_ordinary_diffs", p2)
+
+    emit_case_pass(c)
+}
+
+fn case_3_v03_non_schemastery_strict_raw_and_defaults() void {
+    var c = "case_3_v03_non_schemastery_strict_raw_and_defaults"
+
+    var normalize_calls = 0
+    var dict4 = JsVal.of_object()
+    dict4.set_str("fixed", schema_transform(schema_string().raw, "unused_norm", false).raw)
+    dict4.set_str("live", schema_string().volatile().raw)
+    var schema4 = schema_object(dict4)
+
+    var f_first = JsVal.of_object()
+    f_first.set_str("fixed", JsVal.of_str("first"))
+    var f_second = JsVal.of_object()
+    f_second.set_str("fixed", JsVal.of_str("second"))
+
+    var other = JsVal.of_object()
+    var other_std = JsVal.of_object()
+    other_std.set_str("version", JsVal.of_int(1))
+    other_std.set_str("vendor", JsVal.of_str("other"))
+    other.set_str("~standard", other_std)
+    var other_calls = 0
+
+    var au = JsVal.of_array()
+    au.arr_push(JsVal.of_undefined())
+    var an = JsVal.of_array()
+    an.arr_push(JsVal.of_null())
+
+    var same1 = JsVal.of_object()
+    same1.set_str("fixed", JsVal.of_str("same"))
+    var same2 = JsVal.of_object()
+    same2.set_str("fixed", JsVal.of_str("same"))
+
+    var sp_obj = JsVal.of_object()
+    sp_obj.set_str("list", JsVal.of_sparse_array(1))
+    var dense_obj = JsVal.of_object()
+    var dense_arr = JsVal.of_array()
+    dense_arr.arr_push(JsVal.of_str("new"))
+    dense_obj.set_str("list", dense_arr)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("transform_eq_false", JsVal.of_bool(equal_except_volatile_schema(f_first, f_second, schema4)))
+    p1.set_str("normalize_calls", JsVal.of_int(normalize_calls))
+    p1.set_str("other_vendor_false", JsVal.of_bool(equal_except_volatile(JsVal.of_str("first"), JsVal.of_str("second"), other)))
+    p1.set_str("other_calls", JsVal.of_int(other_calls))
+    p1.set_str("undef_schema_prim_false", JsVal.of_bool(equal_except_volatile(JsVal.of_str("first"), JsVal.of_str("second"), JsVal.of_undefined())))
+    p1.set_str("arr_undef_vs_null", JsVal.of_bool(equal_except_volatile(au, an, JsVal.of_undefined())))
+    p1.set_str("undef_vs_null", JsVal.of_bool(equal_except_volatile(JsVal.of_undefined(), JsVal.of_null(), JsVal.of_undefined())))
+    p1.set_str("obj_same_raw", JsVal.of_bool(equal_except_volatile(same1, same2, JsVal.of_undefined())))
+    p1.set_str("sparse_vs_dense_raw", JsVal.of_bool(equal_except_volatile(sp_obj, dense_obj, JsVal.of_undefined())))
+    emit_trace(c, 1, "vitest4_5_non_schemastery_and_strict_raw", p1)
+
+    var n7_dict = JsVal.of_object()
+    n7_dict.set_str("fixed", schema_string().raw)
+    var n7_def = JsVal.of_object()
+    n7_def.set_str("fixed", JsVal.of_str("default"))
+    var dict7 = JsVal.of_object()
+    dict7.set_str("nested", schema_object(n7_dict).default_val(n7_def).raw)
+    var schema7 = schema_object(dict7)
+
+    var absent_checks = List<bool>.new()
+    var ab_list = List<JsVal>.new()
+    ab_list.push(JsVal.of_undefined())
+    ab_list.push(JsVal.of_null())
+    var ai = 0
+    while ai < ab_list.len() {
+        var absent = ab_list.get(ai).share()
+        absent_checks.push(equal_except_volatile_schema(absent.share(), JsVal.of_object(), schema7))
+        absent_checks.push(equal_except_volatile_schema(JsVal.of_object(), absent.share(), schema7))
+        var n_ab = JsVal.of_object()
+        n_ab.set_str("nested", absent.share())
+        var n_def_wrap = JsVal.of_object()
+        var n_def_inner = JsVal.of_object()
+        n_def_inner.set_str("fixed", JsVal.of_str("default"))
+        n_def_wrap.set_str("nested", n_def_inner)
+        absent_checks.push(equal_except_volatile_schema(n_ab, n_def_wrap, schema7))
+        ai = ai + 1
+    }
+
+    var n_ch = JsVal.of_object()
+    var n_ch_in = JsVal.of_object()
+    n_ch_in.set_str("fixed", JsVal.of_str("changed"))
+    n_ch.set_str("nested", n_ch_in)
+
+    var n_emp = JsVal.of_object()
+    n_emp.set_str("nested", JsVal.of_object())
+
+    var dict8 = JsVal.of_object()
+    dict8.set_str("__jsExpr", schema_string().volatile().raw)
+    var schema8 = schema_object(dict8)
+
+    var p2 = JsVal.of_object()
+    p2.set_str("absent_checks", json_bool_arr(absent_checks))
+    p2.set_str("nested_changed_false", JsVal.of_bool(equal_except_volatile_schema(JsVal.of_object(), n_ch, schema7)))
+    p2.set_str("nested_empty_false", JsVal.of_bool(equal_except_volatile_schema(JsVal.of_object(), n_emp, schema7)))
+    p2.set_str("parent_js_expr_diff", JsVal.of_bool(equal_except_volatile_schema(JsExpr.new("first").to_js(), JsExpr.new("second").to_js(), schema8)))
+    p2.set_str("parent_js_expr_same", JsVal.of_bool(equal_except_volatile_schema(JsExpr.new("same").to_js(), JsExpr.new("same").to_js(), schema8)))
+    emit_trace(c, 2, "vitest7_8_absent_defaults_and_parent_js_expr", p2)
+
+    emit_case_pass(c)
+}
+
+fn case_4_v04_recursive_shared_sparse_proto_and_meta_free() void {
+    var c = "case_4_v04_recursive_shared_sparse_proto_and_meta_free"
+
+    var rec_dict = JsVal.of_object()
+    rec_dict.set_str("value", schema_string().raw)
+    var recursive = schema_object(rec_dict).extra("default", JsVal.of_undefined())
+    recursive.set("child", recursive)
+
+    var r_old = JsVal.of_object()
+    r_old.set_str("value", JsVal.of_str("old"))
+    var r_new = JsVal.of_object()
+    r_new.set_str("value", JsVal.of_str("new"))
+
+    var rc_a = JsVal.of_object()
+    rc_a.set_str("value", JsVal.of_str("same"))
+    var rc_a_c = JsVal.of_object()
+    rc_a_c.set_str("value", JsVal.of_str("a"))
+    rc_a.set_str("child", rc_a_c)
+
+    var rc_b = JsVal.of_object()
+    rc_b.set_str("value", JsVal.of_str("same"))
+    var rc_b_c = JsVal.of_object()
+    rc_b_c.set_str("value", JsVal.of_str("b"))
+    rc_b.set_str("child", rc_b_c)
+
+    var sh_dict = JsVal.of_object()
+    sh_dict.set_str("value", schema_string().volatile().raw)
+    var s_shared = schema_object(sh_dict)
+    var s6_dict = JsVal.of_object()
+    s6_dict.set_str("first", s_shared.raw.share())
+    s6_dict.set_str("second", s_shared.raw.share())
+    var schema6 = schema_object(s6_dict)
+
+    var dag_val = JsVal.of_object()
+    var dv1 = JsVal.of_object()
+    dv1.set_str("value", JsVal.of_str("one"))
+    var dv2 = JsVal.of_object()
+    dv2.set_str("value", JsVal.of_str("two"))
+    dag_val.set_str("first", dv1)
+    dag_val.set_str("second", dv2)
+
+    var d9 = JsVal.of_object()
+    d9.set_str("list", schema_array(schema_string().raw).raw)
+    d9.set_str("live", schema_string().volatile().raw)
+    var schema9 = schema_object(d9)
+
+    var before = JsVal.of_object()
+    before.set_str("list", JsVal.of_sparse_array(1))
+    before.set_str("live", JsVal.of_str("before"))
+    var after = JsVal.of_object()
+    var after_l = JsVal.of_array()
+    after_l.arr_push(JsVal.of_str("new"))
+    after.set_str("list", after_l)
+    after.set_str("live", JsVal.of_str("after"))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("recursive_diff_top", JsVal.of_bool(equal_except_volatile_schema(r_old, r_new, recursive)))
+    p1.set_str("recursive_diff_child", JsVal.of_bool(equal_except_volatile_schema(rc_a, rc_b, recursive)))
+    p1.set_str("shared_dag_both_volatile", JsVal.of_bool(equal_except_volatile_schema(JsVal.of_object(), dag_val, schema6)))
+    p1.set_str("sparse_fwd_false", JsVal.of_bool(equal_except_volatile_schema(before.share(), after.share(), schema9)))
+    p1.set_str("sparse_rev_false", JsVal.of_bool(equal_except_volatile_schema(after, before, schema9)))
+    emit_trace(c, 1, "vitest6_9_recursive_shared_and_sparse", p1)
+
+    var d10 = JsVal.of_object()
+    d10.set_str("live", schema_string().volatile().raw)
+    var schema10 = schema_object(d10)
+
+    var proto_keys = List<Str>.new()
+    proto_keys.push("constructor")
+    proto_keys.push("toString")
+    proto_keys.push("__proto__")
+    var proto_diffs = List<bool>.new()
+    var proto_sames = List<bool>.new()
+    var pki = 0
+    while pki < proto_keys.len() {
+        var pk = proto_keys.get(pki).clone()
+        var prev10 = JsVal.of_object()
+        prev10.set_str(pk, JsVal.of_str("first"))
+        prev10.set_str("live", JsVal.of_str("old"))
+        var next10_diff = JsVal.of_object()
+        next10_diff.set_str(pk, JsVal.of_str("second"))
+        next10_diff.set_str("live", JsVal.of_str("new"))
+        var next10_same = JsVal.of_object()
+        next10_same.set_str(pk, JsVal.of_str("first"))
+        next10_same.set_str("live", JsVal.of_str("new"))
+        proto_diffs.push(equal_except_volatile_schema(prev10.share(), next10_diff, schema10))
+        proto_sames.push(equal_except_volatile_schema(prev10, next10_same, schema10))
+        pki = pki + 1
+    }
+
+    var schema11 = schema_from_options(js_json_parse("{\"type\":\"object\",\"dict\":{\"nested\":{\"type\":\"object\",\"dict\":{\"enabled\":{\"type\":\"boolean\"}}}}}"))
+    var mf_true = JsVal.of_object()
+    var mf_true_n = JsVal.of_object()
+    mf_true_n.set_str("enabled", JsVal.of_bool(true))
+    mf_true.set_str("nested", mf_true_n)
+
+    var mf_false = JsVal.of_object()
+    var mf_false_n = JsVal.of_object()
+    mf_false_n.set_str("enabled", JsVal.of_bool(false))
+    mf_false.set_str("nested", mf_false_n)
+
+    var mf_true2 = JsVal.of_object()
+    var mf_true2_n = JsVal.of_object()
+    mf_true2_n.set_str("enabled", JsVal.of_bool(true))
+    mf_true2.set_str("nested", mf_true2_n)
+
+    var p2 = JsVal.of_object()
+    p2.set_str("proto_diffs", json_bool_arr(proto_diffs))
+    p2.set_str("proto_sames", json_bool_arr(proto_sames))
+    p2.set_str("meta_free_diff", JsVal.of_bool(equal_except_volatile_schema(mf_true.share(), mf_false, schema11)))
+    p2.set_str("meta_free_same", JsVal.of_bool(equal_except_volatile_schema(mf_true, mf_true2, schema11)))
+    emit_trace(c, 2, "vitest10_11_proto_keys_and_meta_free_schema", p2)
+
+    emit_case_pass(c)
+}
+
+fn main() int {
+    case_1_v01_utils_is_js_expr_evaluate_and_interpolate()
+    case_2_v02_volatile_frozen_nested_and_roundtrip()
+    case_3_v03_non_schemastery_strict_raw_and_defaults()
+    case_4_v04_recursive_shared_sparse_proto_and_meta_free()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

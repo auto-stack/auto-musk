@@ -1,0 +1,644 @@
+// Pure Auto loader config expression & interpolation utilities mirrored from deepseek-harness
+// `vendor/loader/src/config/utils.ts` (blob 8e28be0c4c58b716fd99ff869b3f864080a2ff16)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_builtin_ctor
+use cosmokit.index.js_get_prototype_of
+use cosmokit.index.js_instanceof
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use cosmokit.index.value_map
+
+/// Serialized JavaScript expression produced by the include YAML tag.
+pub type JsExpr {
+    pub __js_expr Str
+
+    static fn new(expr Str) JsExpr {
+        return JsExpr { __js_expr: expr.clone() }
+    }
+
+    fn to_js() JsVal {
+        var obj = JsVal.of_object()
+        obj.set_str("__jsExpr", JsVal.of_str(.__js_expr.clone()))
+        return obj
+    }
+}
+
+/// Return true when a value is a serialized loader JavaScript expression (`value instanceof Object && '__jsExpr' in value`).
+pub fn is_js_expr(value JsVal) bool {
+    var obj_ctor = js_builtin_ctor("Object")
+    var is_obj = js_instanceof(value.share(), obj_ctor)
+    if !is_obj {
+        return false
+    }
+    var key = JsKey.str("__jsExpr")
+    var cur = value.share()
+    var guard = 0
+    while guard < 64 {
+        var t = cur.tag()
+        if t == JsVal.of_null().tag() || t == JsVal.of_undefined().tag() {
+            break
+        }
+        var slot = cur.find_own_entry_slot(key)
+        if slot >= 0 {
+            return true
+        }
+        cur = js_get_prototype_of(cur)
+        guard = guard + 1
+    }
+    return false
+}
+
+// --- Deterministic pure-Auto scope-bound expression evaluator for `evaluate(ctx, expr)` ---
+
+fn is_ws(u int) bool {
+    return u == 32 || u == 9 || u == 10 || u == 13
+}
+
+fn is_digit(u int) bool {
+    return u >= 48 && u <= 57
+}
+
+fn is_ident_start(u int) bool {
+    if u >= 97 && u <= 122 { return true }
+    if u >= 65 && u <= 90 { return true }
+    return u == 95 || u == 36
+}
+
+fn is_ident_part(u int) bool {
+    if is_ident_start(u) { return true }
+    return is_digit(u)
+}
+
+fn skip_ws(units List<int>, pos List<int>) void {
+    var n = units.len()
+    var p = pos.get(0)
+    while p < n && is_ws(units.get(p)) {
+        p = p + 1
+    }
+    pos.set(0, p)
+}
+
+fn peek_unit(units List<int>, pos List<int>) int {
+    skip_ws(units, pos)
+    var p = pos.get(0)
+    if p >= units.len() {
+        return -1
+    }
+    return units.get(p)
+}
+
+fn peek_unit_at(units List<int>, idx int) int {
+    if idx < 0 || idx >= units.len() {
+        return -1
+    }
+    return units.get(idx)
+}
+
+fn match_char(units List<int>, pos List<int>, ch int) bool {
+    skip_ws(units, pos)
+    var p = pos.get(0)
+    if p < units.len() && units.get(p) == ch {
+        pos.set(0, p + 1)
+        return true
+    }
+    return false
+}
+
+fn match_two(units List<int>, pos List<int>, c0 int, c1 int) bool {
+    skip_ws(units, pos)
+    var p = pos.get(0)
+    if p + 1 < units.len() && units.get(p) == c0 && units.get(p + 1) == c1 {
+        pos.set(0, p + 2)
+        return true
+    }
+    return false
+}
+
+fn match_three(units List<int>, pos List<int>, c0 int, c1 int, c2 int) bool {
+    skip_ws(units, pos)
+    var p = pos.get(0)
+    if p + 2 < units.len() && units.get(p) == c0 && units.get(p + 1) == c1 && units.get(p + 2) == c2 {
+        pos.set(0, p + 3)
+        return true
+    }
+    return false
+}
+
+fn slice_units_ascii(units List<int>, start int, end int) Str {
+    var out = ""
+    var i = start
+    while i < end {
+        var u = units.get(i)
+        out = out + char.from_codepoint(u).to(Str)
+        i = i + 1
+    }
+    return out
+}
+
+fn parse_ident(units List<int>, pos List<int>) Str {
+    skip_ws(units, pos)
+    var p = pos.get(0)
+    var n = units.len()
+    if p >= n || !is_ident_start(units.get(p)) {
+        return ""
+    }
+    var start = p
+    p = p + 1
+    while p < n && is_ident_part(units.get(p)) {
+        p = p + 1
+    }
+    pos.set(0, p)
+    return slice_units_ascii(units, start, p)
+}
+
+fn parse_string_lit(units List<int>, pos List<int>, quote int) Str {
+    var p = pos.get(0) + 1
+    var n = units.len()
+    var out = ""
+    while p < n {
+        var u = units.get(p)
+        if u == quote {
+            pos.set(0, p + 1)
+            return out
+        }
+        if u == 92 {
+            p = p + 1
+            if p >= n {
+                fail("SyntaxError: Unterminated escape sequence in jsExpr")
+            }
+            var esc = units.get(p)
+            if esc == 110 {
+                out = out + "\n"
+            } else if esc == 114 {
+                out = out + "\r"
+            } else if esc == 116 {
+                out = out + "\t"
+            } else {
+                out = out + char.from_codepoint(esc).to(Str)
+            }
+            p = p + 1
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+            p = p + 1
+        }
+    }
+    fail("SyntaxError: Unterminated string literal in jsExpr")
+}
+
+fn parse_number_lit(units List<int>, pos List<int>) JsVal {
+    var p = pos.get(0)
+    var n = units.len()
+    var int_val = 0
+    var has_digits = false
+    while p < n && is_digit(units.get(p)) {
+        has_digits = true
+        int_val = int_val * 10 + (units.get(p) - 48)
+        p = p + 1
+    }
+    if p < n && units.get(p) == 46 && p + 1 < n && is_digit(units.get(p + 1)) {
+        p = p + 1
+        var frac = 0.0d
+        var scale = 0.1d
+        while p < n && is_digit(units.get(p)) {
+            frac = frac + (units.get(p) - 48).to(f64) * scale
+            scale = scale * 0.1d
+            p = p + 1
+        }
+        pos.set(0, p)
+        return JsVal.of_float(int_val.to(f64) + frac)
+    }
+    if !has_digits {
+        fail("SyntaxError: Expected numeric literal in jsExpr")
+    }
+    pos.set(0, p)
+    return JsVal.of_int(int_val)
+}
+
+fn js_typeof_str(v JsVal) Str {
+    var t = v.tag()
+    if t == 0 { return "undefined" }
+    if t == 2 { return "boolean" }
+    if v.is_number() { return "number" }
+    if t == 4 { return "string" }
+    if t == 7 { return "function" }
+    if t == 8 { return "symbol" }
+    return "object"
+}
+
+fn js_to_number_val(v JsVal) f64 {
+    var t = v.tag()
+    if t == 3 || t == 13 || t == 11 {
+        return v.as_f64()
+    }
+    if t == 1 {
+        return 0.0d
+    }
+    if t == 2 {
+        if v.as_bool() { return 1.0d }
+        return 0.0d
+    }
+    if t == 4 {
+        var s = v.as_str()
+        if s == "" { return 0.0d }
+    }
+    return 0.0d
+}
+
+fn js_to_string_expr(v JsVal) Str {
+    var t = v.tag()
+    if t == 4 { return v.as_str() }
+    if t == 0 { return "undefined" }
+    if t == 1 { return "null" }
+    if t == 2 {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == 3 {
+        return v.as_int().to(Str)
+    }
+    if t == 11 {
+        return "0"
+    }
+    if t == 13 {
+        return js_number_to_string(v.as_f64())
+    }
+    if t == 10 { return "NaN" }
+    if t == 14 { return "Infinity" }
+    if t == 15 { return "-Infinity" }
+    return "[object Object]"
+}
+
+fn js_strict_eq_expr(a JsVal, b JsVal) bool {
+    if a.is_number() && b.is_number() {
+        if a.is_nan() || b.is_nan() { return false }
+        if a.is_pos_inf() || b.is_pos_inf() { return a.is_pos_inf() && b.is_pos_inf() }
+        if a.is_neg_inf() || b.is_neg_inf() { return a.is_neg_inf() && b.is_neg_inf() }
+        return a.as_f64() == b.as_f64()
+    }
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta != tb {
+        return false
+    }
+    if ta == 0 || ta == 1 { return true }
+    if ta == 2 { return a.as_bool() == b.as_bool() }
+    if ta == 4 { return a.as_str() == b.as_str() }
+    if ta == 8 { return a.as_sym().equals(b.as_sym()) }
+    return a.same_ref(b)
+}
+
+fn js_loose_eq_expr(a JsVal, b JsVal) bool {
+    if is_nullable(a.share()) && is_nullable(b.share()) {
+        return true
+    }
+    if is_nullable(a.share()) || is_nullable(b.share()) {
+        return false
+    }
+    return js_strict_eq_expr(a, b)
+}
+
+fn js_num_result(x f64) JsVal {
+    var iv = x.to(int)
+    if iv.to(f64) == x && iv >= -1000000000 && iv <= 1000000000 {
+        return JsVal.of_int(iv)
+    }
+    return JsVal.of_float(x)
+}
+
+fn js_prop_read(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        fail("TypeError: Cannot read properties of nullish value in jsExpr")
+    }
+    if obj.tag() == 5 {
+        if key == "length" {
+            return JsVal.of_int(obj.arr_len())
+        }
+        var u0 = str_to_utf16(key)
+        if u0.len() > 0 && is_digit(u0.get(0)) {
+            var idx = 0
+            var ki = 0
+            var ok = true
+            while ki < u0.len() {
+                if !is_digit(u0.get(ki)) {
+                    ok = false
+                    break
+                }
+                idx = idx * 10 + (u0.get(ki) - 48)
+                ki = ki + 1
+            }
+            if ok {
+                return obj.arr_get(idx)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    return obj.get_prop(JsKey.str(key))
+}
+
+fn parse_primary(units List<int>, pos List<int>, ctx JsVal) JsVal {
+    var u = peek_unit(units, pos)
+    if u < 0 {
+        fail("SyntaxError: Unexpected end of jsExpr")
+    }
+    if u == 40 {
+        pos.set(0, pos.get(0) + 1)
+        var inner = parse_expr(units, pos, ctx.share())
+        if !match_char(units, pos, 41) {
+            fail("SyntaxError: Expected ')' in jsExpr")
+        }
+        return inner
+    }
+    if u == 34 || u == 39 {
+        var sv = parse_string_lit(units, pos, u)
+        return JsVal.of_str(sv)
+    }
+    if is_digit(u) {
+        return parse_number_lit(units, pos)
+    }
+    if is_ident_start(u) {
+        var ident = parse_ident(units, pos)
+        if ident == "throw" || ident == "function" || ident == "return" || ident == "new" || ident == "var" || ident == "let" || ident == "const" {
+            fail("EvalError: Unsupported statement keyword in pure-Auto jsExpr: " + ident)
+        }
+        if ident == "true" { return JsVal.of_bool(true) }
+        if ident == "false" { return JsVal.of_bool(false) }
+        if ident == "null" { return JsVal.of_null() }
+        if ident == "undefined" { return JsVal.of_undefined() }
+        if ident == "NaN" { return JsVal.of_nan() }
+        if ident == "Infinity" { return JsVal.of_pos_inf() }
+        return ctx.get_prop(JsKey.str(ident))
+    }
+    fail("SyntaxError: Unexpected token in jsExpr")
+}
+
+fn parse_member(units List<int>, pos List<int>, ctx JsVal) JsVal {
+    var cur = parse_primary(units, pos, ctx.share())
+    var going = true
+    while going {
+        var u = peek_unit(units, pos)
+        if u == 46 {
+            pos.set(0, pos.get(0) + 1)
+            var prop = parse_ident(units, pos)
+            if prop == "" {
+                fail("SyntaxError: Expected identifier after '.' in jsExpr")
+            }
+            cur = js_prop_read(cur, prop)
+        } else if u == 91 {
+            pos.set(0, pos.get(0) + 1)
+            var key_v = parse_expr(units, pos, ctx.share())
+            if !match_char(units, pos, 93) {
+                fail("SyntaxError: Expected ']' in jsExpr")
+            }
+            var ks = js_to_string_expr(key_v)
+            cur = js_prop_read(cur, ks)
+        } else {
+            going = false
+        }
+    }
+    return cur
+}
+
+fn parse_unary(units List<int>, pos List<int>, ctx JsVal) JsVal {
+    var u = peek_unit(units, pos)
+    if u == 33 {
+        pos.set(0, pos.get(0) + 1)
+        var v = parse_unary(units, pos, ctx.share())
+        return JsVal.of_bool(v.is_falsy())
+    }
+    if u == 45 {
+        pos.set(0, pos.get(0) + 1)
+        var v = parse_unary(units, pos, ctx.share())
+        if v.is_nan() || (v.tag() != 3 && v.tag() != 13 && v.tag() != 11 && v.tag() != 1 && v.tag() != 2) {
+            return JsVal.of_nan()
+        }
+        return js_num_result(0.0d - js_to_number_val(v))
+    }
+    if u == 43 {
+        pos.set(0, pos.get(0) + 1)
+        var v = parse_unary(units, pos, ctx.share())
+        return js_num_result(js_to_number_val(v))
+    }
+    if is_ident_start(u) {
+        var saved = pos.get(0)
+        var kw = parse_ident(units, pos)
+        if kw == "typeof" {
+            var tv = parse_unary(units, pos, ctx.share())
+            return JsVal.of_str(js_typeof_str(tv))
+        }
+        pos.set(0, saved)
+    }
+    return parse_member(units, pos, ctx)
+}
+
+fn parse_mul(units List<int>, pos List<int>, ctx JsVal) JsVal {
+    var left = parse_unary(units, pos, ctx.share())
+    var going = true
+    while going {
+        var u = peek_unit(units, pos)
+        if u == 42 || u == 47 || u == 37 {
+            pos.set(0, pos.get(0) + 1)
+            var right = parse_unary(units, pos, ctx.share())
+            var ln = js_to_number_val(left)
+            var rn = js_to_number_val(right)
+            if u == 42 {
+                left = js_num_result(ln * rn)
+            } else if u == 47 {
+                if rn == 0.0d {
+                    left = JsVal.of_pos_inf()
+                } else {
+                    left = js_num_result(ln / rn)
+                }
+            } else {
+                var li = ln.to(int)
+                var ri = rn.to(int)
+                if ri == 0 {
+                    left = JsVal.of_nan()
+                } else {
+                    left = JsVal.of_int(li % ri)
+                }
+            }
+        } else {
+            going = false
+        }
+    }
+    return left
+}
+
+fn parse_add(units List<int>, pos List<int>, ctx JsVal) JsVal {
+    var left = parse_mul(units, pos, ctx.share())
+    var going = true
+    while going {
+        var u = peek_unit(units, pos)
+        var p = pos.get(0)
+        if u == 43 && peek_unit_at(units, p + 1) != 43 {
+            pos.set(0, p + 1)
+            var right = parse_mul(units, pos, ctx.share())
+            if left.tag() == 4 || right.tag() == 4 {
+                left = JsVal.of_str(js_to_string_expr(left) + js_to_string_expr(right))
+            } else {
+                left = js_num_result(js_to_number_val(left) + js_to_number_val(right))
+            }
+        } else if u == 45 && peek_unit_at(units, p + 1) != 45 {
+            pos.set(0, p + 1)
+            var right2 = parse_mul(units, pos, ctx.share())
+            left = js_num_result(js_to_number_val(left) - js_to_number_val(right2))
+        } else {
+            going = false
+        }
+    }
+    return left
+}
+
+fn parse_rel(units List<int>, pos List<int>, ctx JsVal) JsVal {
+    var left = parse_add(units, pos, ctx.share())
+    var going = true
+    while going {
+        if match_two(units, pos, 60, 61) {
+            var right = parse_add(units, pos, ctx.share())
+            left = JsVal.of_bool(js_to_number_val(left) <= js_to_number_val(right))
+        } else if match_two(units, pos, 62, 61) {
+            var right = parse_add(units, pos, ctx.share())
+            left = JsVal.of_bool(js_to_number_val(left) >= js_to_number_val(right))
+        } else if match_char(units, pos, 60) {
+            var right = parse_add(units, pos, ctx.share())
+            left = JsVal.of_bool(js_to_number_val(left) < js_to_number_val(right))
+        } else if match_char(units, pos, 62) {
+            var right = parse_add(units, pos, ctx.share())
+            left = JsVal.of_bool(js_to_number_val(left) > js_to_number_val(right))
+        } else {
+            going = false
+        }
+    }
+    return left
+}
+
+fn parse_eq(units List<int>, pos List<int>, ctx JsVal) JsVal {
+    var left = parse_rel(units, pos, ctx.share())
+    var going = true
+    while going {
+        if match_three(units, pos, 61, 61, 61) {
+            var right = parse_rel(units, pos, ctx.share())
+            left = JsVal.of_bool(js_strict_eq_expr(left, right))
+        } else if match_three(units, pos, 33, 61, 61) {
+            var right = parse_rel(units, pos, ctx.share())
+            var eq = js_strict_eq_expr(left, right)
+            left = JsVal.of_bool(!eq)
+        } else if match_two(units, pos, 61, 61) {
+            var right = parse_rel(units, pos, ctx.share())
+            left = JsVal.of_bool(js_loose_eq_expr(left, right))
+        } else if match_two(units, pos, 33, 61) {
+            var right = parse_rel(units, pos, ctx.share())
+            var eq2 = js_loose_eq_expr(left, right)
+            left = JsVal.of_bool(!eq2)
+        } else {
+            going = false
+        }
+    }
+    return left
+}
+
+fn parse_and(units List<int>, pos List<int>, ctx JsVal) JsVal {
+    var left = parse_eq(units, pos, ctx.share())
+    while match_two(units, pos, 38, 38) {
+        var right = parse_eq(units, pos, ctx.share())
+        if !left.is_falsy() {
+            left = right
+        }
+    }
+    return left
+}
+
+fn parse_or(units List<int>, pos List<int>, ctx JsVal) JsVal {
+    var left = parse_and(units, pos, ctx.share())
+    var going = true
+    while going {
+        if match_two(units, pos, 124, 124) {
+            var right = parse_and(units, pos, ctx.share())
+            if left.is_falsy() {
+                left = right
+            }
+        } else if match_two(units, pos, 63, 63) {
+            var right2 = parse_and(units, pos, ctx.share())
+            if is_nullable(left.share()) {
+                left = right2
+            }
+        } else {
+            going = false
+        }
+    }
+    return left
+}
+
+fn parse_expr(units List<int>, pos List<int>, ctx JsVal) JsVal {
+    var cond = parse_or(units, pos, ctx.share())
+    skip_ws(units, pos)
+    var p = pos.get(0)
+    if p < units.len() && units.get(p) == 63 && peek_unit_at(units, p + 1) != 63 {
+        pos.set(0, p + 1)
+        var tval = parse_expr(units, pos, ctx.share())
+        if !match_char(units, pos, 58) {
+            fail("SyntaxError: Expected ':' in ternary jsExpr")
+        }
+        var fval = parse_expr(units, pos, ctx.share())
+        if !cond.is_falsy() {
+            return tval
+        }
+        return fval
+    }
+    return cond
+}
+
+/// Evaluate a JavaScript expression against a loader context scope.
+pub fn evaluate(ctx JsVal, expr Str) JsVal {
+    var units = str_to_utf16(expr)
+    var pos = List<int>.new()
+    pos.push(0)
+    var res = parse_expr(units, pos, ctx)
+    skip_ws(units, pos)
+    if pos.get(0) != units.len() {
+        fail("SyntaxError: Unexpected trailing tokens in jsExpr")
+    }
+    return res
+}
+
+var _interp_ctx_stack List<JsVal> = List<JsVal>.new()
+
+fn interpolate_map_cb(item JsVal, _key Str) JsVal {
+    var top_idx = _interp_ctx_stack.len() - 1
+    var cur_ctx = _interp_ctx_stack.get(top_idx).share()
+    return interpolate(cur_ctx, item)
+}
+
+/// Recursively replace YAML `!!js` expression nodes with evaluated values.
+pub fn interpolate(ctx JsVal, value JsVal) JsVal {
+    var is_expr = is_js_expr(value.share())
+    if is_expr {
+        var expr_v = value.get_prop(JsKey.str("__jsExpr"))
+        return evaluate(ctx, expr_v.as_str())
+    }
+    var vt = value.tag()
+    if value.is_falsy() || (vt != 5 && vt != 6) {
+        return value
+    }
+    if vt == 5 {
+        var n = value.arr_len()
+        var out = JsVal.of_sparse_array(n)
+        var i = 0
+        while i < n {
+            if value.arr_has_slot(i) {
+                var mapped = interpolate(ctx.share(), value.arr_get(i))
+                out.arr_set(i, mapped)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    _interp_ctx_stack.push(ctx.share())
+    var out_obj = value_map(value, interpolate_map_cb)
+    var _pop = _interp_ctx_stack.remove(_interp_ctx_stack.len() - 1)
+    return out_obj
+}

@@ -1,6 +1,6 @@
 # Auto Musk · DSH 源码级原生移植路线
 
-> 2026-12-16 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。001～023（含 R1、R2-A/补差、R2-B 全部 23 项）已交付并落地复验通过。当前从 `PLAN-024` 进入 R2-C（Cordis：`PLAN-024`～`027`）。
+> 2026-12-17 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。001～027（含 R1、R2-A/补差、R2-B、R2-C 全部 27 项）已交付并落地复验通过。当前从 `PLAN-028` 进入 R3-A（装配底座：`PLAN-028`～`032`）。
 
 ## R1 · 从四个叶子文件开始
 
@@ -88,14 +88,26 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-026](../plans/archived/026-dsh-cordis-lifecycle.md) · Cordis 运行时核（下）：Fiber 异步生命周期机与 Registry | `fiber.ts` / `registry.ts`（前置 `025`） | `PENDING`/`LOADING`/`ACTIVE`/`FAILED`/`UNLOADING`/`DISPOSED` 确定性调度、合并更新与清退序，闭合 6 文件 SCC 与 12 项 `cordis-core-lifecycle.spec.ts` | 已完成（[交付报告](../reports/026-dsh-cordis-lifecycle.md) · [复审](../reviews/026-dsh-cordis-lifecycle.md) · [fiber](../../upstream/maps/vendor/cordis/src/fiber.toml) / [registry](../../upstream/maps/vendor/cordis/src/registry.toml)） |
 | [PLAN-027](../plans/archived/027-dsh-cordis-service-index.md) · Cordis Service 基类、包桶入口与 R2-C 跨包签收 | `vendor/cordis/src/service.ts` / `index.ts`（前置 `026`） | `Service` 调用与继承链、`[Symbol.hasInstance]`、完整桶重导出与跨包消费、交接 R3（`loader`/`include`） | 已完成（[交付报告](../reports/027-dsh-cordis-service-index.md) · [复审](../reviews/027-dsh-cordis-service-index.md) · [service](../../upstream/maps/vendor/cordis/src/service.toml) / [index](../../upstream/maps/vendor/cordis/src/index.toml)） |
 
+## R3-A · 装配底座（Loader / Group / Timer / Logger-Console / Include）
+
+按 027 交接清单先补齐 `@deepseek-ai/cordis-plugin-loader`、`@deepseek-ai/cordis-plugin-group`、`@deepseek-ai/cordis-plugin-timer`、`@deepseek-ai/cordis-plugin-logger-console` 与 `@deepseek-ai/cordis-plugin-include` 共 17 个源文件。`028` 先落地无同包运行环的配置表达式与 volatile 差异比较，并对接 `scripts/loader-config-diff.spec.ts` 11 项原测；`029`～`030` 拆解 `loader/src/config/{entry,group,isolate,tree}.ts` 4 文件运行环并补齐 `resolve`/`internal`/`index` 与 `group`（对接 `scripts/loader-volatile-update.spec.ts`）；`031`～`032` 交付 `timer`/`logger-console` 与 `include`（`journal`/`patch`/`index`），为 R3-B（`app-boot`/`cmdline`/`settings`）提供完整 `vendor/` 装配底座。
+
+| 计划 | 范围 | 签收条件 | 草案状态 |
+|---|---|---|---|
+| [PLAN-028](../plans/028-dsh-loader-config-diff.md) · Loader 配置表达式求值、插值与 Volatile 原始比较 | `vendor/loader/src/config/{utils,diff}.ts`（前置 `010`, `022`, `027`） | `isJsExpr`/`evaluate`/`interpolate`、`equalExceptVolatile`（Schemastery 元数据判别、defaults/DAG/递归、原样比较）与 11 项 `loader-config-diff.spec.ts` | 进行中 |
+| PLAN-029 · Loader 配置组、隔离作用域、节点 Entry 与装配树 | `vendor/loader/src/config/{entry,group,isolate,tree}.ts`（前置 `028`） | 4 文件同包运行环拆核、配置组挂载、隔离注入与热更新分流 | 待启动 |
+| PLAN-030 · Loader 解析解析器、内置适配、入口桶与 Group 包 | `vendor/loader/src/{resolve,internal,index}.ts` + `vendor/group/src/index.ts`（前置 `029`） | 完成 `loader` 9/9 与 `group` 1/1，对接 `scripts/loader-volatile-update.spec.ts` | 待启动 |
+| PLAN-031 · Cordis Timer 定时服务与 Console 日志适配器 | `vendor/timer/src/index.ts` + `vendor/logger-console/src/{shared,index,browser}.ts`（前置 `027`） | `setTimeout`/`setInterval`/`throttle`/`debounce` 生命周期绑定与双端控制台日志格式化 | 待启动 |
+| PLAN-032 · Cordis Include 增量挂载、日志台账与热补丁 | `vendor/include/src/{journal,patch,index}.ts`（前置 `030`） | 闭环全部 `vendor/` 装配配套，交接 R3-B（`app-boot` / `cmdline` / `settings`） | 待启动 |
+
 ## 依赖驱动的后续批次
 
-以下是后续阶段。以 023 及 R2-C 的依赖清单、实际消费者与未验用例确定下批范围，再分配编号。
+以下是后续阶段。以 023、027 及 R3-A 的依赖清单、实际消费者与未验用例确定下批范围，再分配编号。
 
 | 阶段 | 从下到上 | 交付验证 |
 |---|---|---|
-| R2-C · Cordis（在途：`PLAN-024`～`027`） | 按运行时依赖环组织实施，单列类型与可选依赖 | 实际插件通过 Context 验证依赖注入、事件顺序、资源释放和错误传播 |
-| R3 · 装配 | vendor 的 loader、include、group 等配套模块，再到 app-boot 与 bundle 装配。解析入口与激活服务分开验收 | 未修改的 DSH 配置逐层对照。用最小已移植服务完成注入和逆序回收，整套 headless 激活待 R5 |
+| R2-C · Cordis（已完成：`PLAN-024`～`027`） | 按运行时依赖环组织实施，单列类型与可选依赖 | 已交付并落地 `main`：全部 9 个源文件、`service` 与 `index` 28 项导出及 `cordis-core-lifecycle.spec.ts` 12/12 通过 |
+| R3 · 装配（在途：`R3-A` `PLAN-028`～`032`） | vendor 的 loader、include、group 等配套模块，再到 app-boot 与 bundle 装配。解析入口与激活服务分开验收 | 未修改的 DSH 配置逐层对照。用最小已移植服务完成注入和逆序回收，整套 headless 激活待 R5 |
 | R4 · 核心能力 | 依赖图中的其余工具、Session V4、请求投影、LLM 类型和适配器、工具执行器与策略、ReactLoopAgent | 同一会话双向续读；同一模型流、错误、并发工具和取消序列逐分支一致。每个上游文件有移植或明确缺口记录 |
 | R5 · CLI | 补齐 base 与 headless 的真实依赖闭包、启动参数、配置与输出投影 | 原脚本替换可执行文件跑通。比较 stdout、stderr、退出码和工作目录副作用。启动 CLI 同负载能效对照 |
 | R6 · 扩展与客户端 | 按官方包实际依赖接入工具、审批、上下文、Skills、MCP、子 Agent、SDK、ACP 等。处理客户端、桌面宿主及平台模块 | 原始扩展配置、前后端协议与真窗用例可重放。桌面与后端分别测量。R5 用到的包随 R5 提前交付 |

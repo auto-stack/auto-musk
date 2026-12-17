@@ -1,0 +1,188 @@
+// Pure Auto raw config volatile-aware equality mirrored from deepseek-harness
+// `vendor/loader/src/config/diff.ts` (blob e97d53e5adeaa0fce38927a6d3b321148c3b0ab3)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.deep_equal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_builtin_ctor
+use cosmokit.index.js_get_prototype_of
+use schemastery.index.Schema
+use schemastery.index.k_schema
+use loader.config_utils.is_js_expr
+
+fn is_schemastery(schema JsVal) bool {
+    if is_nullable(schema.share()) {
+        return false
+    }
+    var st = schema.tag()
+    if st != 6 && st != 7 {
+        return false
+    }
+    var std_slot = schema.find_own_entry_slot(JsKey.str("~standard"))
+    if std_slot >= 0 {
+        var std = schema.prop_own_value(JsKey.str("~standard"))
+        if !is_nullable(std.share()) && std.tag() == 6 {
+            var vendor = std.get_str("vendor")
+            return vendor.tag() == 4 && vendor.as_str() == "schemastery"
+        }
+        return false
+    }
+    var mark = schema.get_prop(JsKey.sym(k_schema()))
+    return !mark.is_falsy()
+}
+
+fn is_record(value JsVal) bool {
+    if value.is_falsy() {
+        return false
+    }
+    if value.tag() != 6 {
+        return false
+    }
+    var js_expr = is_js_expr(value.share())
+    if js_expr {
+        return false
+    }
+    var proto = js_get_prototype_of(value.share())
+    if proto.tag() == 1 {
+        return true
+    }
+    var obj_proto = js_builtin_ctor("Object").ctor_proto()
+    return proto.same_ref(obj_proto)
+}
+
+fn ancestors_has(ancestors List<int>, sid int) bool {
+    var i = 0
+    var n = ancestors.len()
+    while i < n {
+        if ancestors.get(i) == sid {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn keys_contains(xs List<Str>, k Str) bool {
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        if xs.get(i) == k {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn union_own_enumerable_keys(left JsVal, right JsVal) List<Str> {
+    var out = List<Str>.new()
+    var lk = left.own_enumerable_string_keys()
+    var i = 0
+    while i < lk.len() {
+        var s = lk.get(i).clone()
+        if !keys_contains(out, s) {
+            out.push(s.move)
+        }
+        i = i + 1
+    }
+    var rk = right.own_enumerable_string_keys()
+    var j = 0
+    while j < rk.len() {
+        var s = rk.get(j).clone()
+        if !keys_contains(out, s) {
+            out.push(s.move)
+        }
+        j = j + 1
+    }
+    return out
+}
+
+fn own_prop_or_undef(obj JsVal, key Str) JsVal {
+    var k = JsKey.str(key)
+    var slot = obj.find_own_entry_slot(k)
+    if slot < 0 {
+        return JsVal.of_undefined()
+    }
+    return obj.prop_own_value(k)
+}
+
+fn equal_walk(a JsVal, b JsVal, schema JsVal, ancestors List<int>) bool {
+    if schema.tag() == 6 {
+        var meta = schema.get_str("meta")
+        if meta.tag() == 6 {
+            var vol = meta.get_str("volatile")
+            if !vol.is_falsy() {
+                return true
+            }
+        }
+    }
+    if schema.tag() != 6 {
+        return deep_equal(a, b, true)
+    }
+    var stype = schema.get_str("type")
+    if stype.tag() != 4 || stype.as_str() != "object" {
+        return deep_equal(a, b, true)
+    }
+    var dict = schema.get_str("dict")
+    if dict.is_falsy() || dict.tag() != 6 {
+        return deep_equal(a, b, true)
+    }
+    var sid = schema.container_id()
+    if ancestors_has(ancestors, sid) {
+        return deep_equal(a, b, true)
+    }
+    var def_val = JsVal.of_undefined()
+    var meta2 = schema.get_str("meta")
+    if meta2.tag() == 6 {
+        def_val = meta2.get_str("default")
+    }
+    var left = a.share()
+    if is_nullable(left.share()) {
+        left = def_val.share()
+    }
+    var right = b.share()
+    if is_nullable(right.share()) {
+        right = def_val.share()
+    }
+    var left_rec = is_record(left.share())
+    var right_rec = is_record(right.share())
+    if !left_rec || !right_rec {
+        return deep_equal(left, right, true)
+    }
+    ancestors.push(sid)
+    var all_eq = true
+    var keys = union_own_enumerable_keys(left.share(), right.share())
+    var ki = 0
+    var kn = keys.len()
+    while ki < kn {
+        var key = keys.get(ki).clone()
+        var lv = own_prop_or_undef(left.share(), key)
+        var rv = own_prop_or_undef(right.share(), key)
+        var child_schema = own_prop_or_undef(dict.share(), key)
+        var eq = equal_walk(lv, rv, child_schema, ancestors)
+        if !eq {
+            all_eq = false
+            break
+        }
+        ki = ki + 1
+    }
+    var _popped = ancestors.remove(ancestors.len() - 1)
+    return all_eq
+}
+
+/// Compare two raw configs, treating schema-declared volatile fields at fixed object paths as equal and absent objects as their schema default.
+pub fn equal_except_volatile(previous JsVal, next JsVal, schema JsVal) bool {
+    var sm = is_schemastery(schema.share())
+    if sm {
+        var ancestors = List<int>.new()
+        return equal_walk(previous.share(), next.share(), schema.share(), ancestors)
+    }
+    return deep_equal(previous.share(), next.share(), true)
+}
+
+/// Typed `Schema` wrapper for `equal_except_volatile`.
+pub fn equal_except_volatile_schema(previous JsVal, next JsVal, schema Schema) bool {
+    return equal_except_volatile(previous, next, schema.raw.share())
+}
