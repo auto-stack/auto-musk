@@ -167,12 +167,39 @@ async function runCase2() {
     resolveGroupErr = String(e.message)
   }
 
+  let releaseSlow!: () => void
+  let slowSettled = false
+  tree.builtins.slow = () => new Promise<void>(resolve => {
+    releaseSlow = resolve
+  }).then(() => { slowSettled = true })
+  tree.builtins.badPlugin = {}
+
+  await tree.create({ id: 'slow', name: 'cordis:slow' })
+  const createResolvedWhilePending = !slowSettled
+  const tasksWhilePending = tree.getTasks().length
+  releaseSlow()
+  await tree.await()
+  const tasksAfterAwait = tree.getTasks().length
+  tree.remove('slow')
+
+  let initRejectPropagated = false
+  try {
+    await tree.create({ id: 'badp', name: 'cordis:badPlugin' })
+  } catch {
+    initRejectPropagated = true
+  }
+  tree.remove('badp')
+
   trace(c, 1, 'tree_ensure_id_resolve_and_errors', {
     auto_id_len: autoId.length,
     auto_id_matches_opt: autoId === autoOptId,
     entries_count: [...tree.entries()].length,
     resolve_err: resolveErr,
     resolve_group_err: resolveGroupErr.replace(autoId, '<autoId>'),
+    create_resolved_while_pending: createResolvedWhilePending,
+    tasks_while_pending: tasksWhilePending,
+    tasks_after_await: tasksAfterAwait,
+    init_reject_propagated: initRejectPropagated,
   })
 
   const treeB = new MemoryTree(new Context() as any)

@@ -14,7 +14,9 @@ use cordis.index.Fiber
 use cordis.index.Inject
 use cordis.index.JsCallable
 use cordis.index.drain_microtasks
+use cordis.index.promise_state
 use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
 use cordis.index.proxy_apply
 use cordis.index.proxy_get
 use cordis.index.proxy_has
@@ -272,6 +274,9 @@ fn dispatch_test_cb(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal
         }
         return out
     }
+    if op == "slow_apply" {
+        return state.get_str("promise")
+    }
     return JsVal.of_undefined()
 }
 
@@ -482,12 +487,46 @@ fn case_2_v02_tree_resolve_move_collision_and_commit_log() void {
         resolve_group_err_norm = "entry <autoId> is not a group"
     }
 
+    var slow_def = promise_with_resolvers()
+    builtins.set_str("slow", mk_tcb("slow_apply", slow_def.share()))
+    builtins.set_str("badPlugin", JsVal.of_object())
+
+    var o_slow = JsVal.of_object()
+    o_slow.set_str("id", JsVal.of_str("slow"))
+    o_slow.set_str("name", JsVal.of_str("cordis:slow"))
+    var p_slow = tree.create(o_slow, false, "", false, 0)
+    drain_microtasks()
+    var create_resolved_while_pending = promise_state(p_slow) == 1
+    var tasks_while_pending = tree.get_tasks().len()
+    var _rs = proxy_apply(slow_def.get_str("resolve"), JsVal.of_undefined(), List<JsVal>.new())
+    var _aw_tree = tree.await_tasks()
+    drain_microtasks()
+    var tasks_after_await = tree.get_tasks().len()
+    tree.remove("slow")
+    drain_microtasks()
+
+    var init_reject_propagated = false
+    var o_bad = JsVal.of_object()
+    o_bad.set_str("id", JsVal.of_str("badp"))
+    o_bad.set_str("name", JsVal.of_str("cordis:badPlugin"))
+    var p_bad = tree.create(o_bad, false, "", false, 0)
+    drain_microtasks()
+    if promise_state(p_bad) == 2 {
+        init_reject_propagated = true
+    }
+    tree.remove("badp")
+    drain_microtasks()
+
     var p1 = JsVal.of_object()
     p1.set_str("auto_id_len", JsVal.of_int(auto_id.len()))
     p1.set_str("auto_id_matches_opt", JsVal.of_bool(auto_id == auto_opt_id))
     p1.set_str("entries_count", JsVal.of_int(tree.entries().len()))
     p1.set_str("resolve_err", JsVal.of_str(resolve_err))
     p1.set_str("resolve_group_err", JsVal.of_str(resolve_group_err_norm))
+    p1.set_str("create_resolved_while_pending", JsVal.of_bool(create_resolved_while_pending))
+    p1.set_str("tasks_while_pending", JsVal.of_int(tasks_while_pending))
+    p1.set_str("tasks_after_await", JsVal.of_int(tasks_after_await))
+    p1.set_str("init_reject_propagated", JsVal.of_bool(init_reject_propagated))
     emit_trace(c, 1, "tree_ensure_id_resolve_and_errors", p1)
 
     // Step 2
@@ -781,14 +820,6 @@ fn case_4_v04_isolate_realms_service_migration_intercept_and_gc() void {
     var tree = setup_memory_tree(ctx, tstate.share())
     isolate(ctx)
 
-    var mock_e_opt = JsVal.of_object()
-    mock_e_opt.set_str("id", JsVal.of_str("loc1"))
-    var mock_e_js = JsVal.of_object()
-    mock_e_js.set_str("options", mock_e_opt)
-    // Test LocalRealm & GlobalRealm
-    // Note: create temporary Entry via EntryOptions? LocalRealm.new reads entry_options via _entries if backed by Entry.
-    // Here test LocalRealm with a real Entry option or use tree.create + resolve, OR LocalRealm directly if mock:
-    // Let's mount real entry with id 'loc1' OR check lr_suffix cleanly!
     var gr = GlobalRealm.new("grp1")
     var _ga = gr.access("svc", true)
     var gr_size_before = gr.size()
