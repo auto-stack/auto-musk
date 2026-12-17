@@ -117,8 +117,8 @@ async function runCase1() {
     logs_after_enable: logs,
   })
 
-  await ctx.fiber.dispose()
   casePass(c)
+  return ctx
 }
 
 async function runCase2() {
@@ -264,8 +264,8 @@ async function runCase2() {
     awaited_after_notify: awaitedAfterNotify,
   })
 
-  await ctx.fiber.dispose()
   casePass(c)
+  return ctx
 }
 
 async function runCase3() {
@@ -430,7 +430,7 @@ async function runCase3() {
   casePass(c)
 }
 
-async function runCase4() {
+async function runCase4(ctx1: any) {
   const c = 'case_4_v04_resolve_cache_fallback_and_internal_module_loader'
 
   const undefRes = await createResolve(undefined)
@@ -438,9 +438,10 @@ async function runCase4() {
 
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh030-resolve-'))
   try {
-    fs.writeFileSync(path.join(tmpRoot, 'package.json'), JSON.stringify({ name: 'probe-pkg', type: 'module' }))
-    const subDir = path.join(tmpRoot, 'sub')
+    const scopeA = path.join(tmpRoot, 'scope_a')
+    const subDir = path.join(scopeA, 'sub')
     fs.mkdirSync(subDir, { recursive: true })
+    fs.writeFileSync(path.join(scopeA, 'package.json'), JSON.stringify({ name: 'probe-pkg', type: 'module' }))
     fs.writeFileSync(path.join(subDir, 'target.mjs'), 'export const val = 123\n')
     const baseUrl = pathToFileURL(path.join(subDir, 'entry.js')).href
     const p1 = createResolve(baseUrl)
@@ -449,8 +450,52 @@ async function runCase4() {
     const r1 = await p1
     const r2 = await createResolve(pathToFileURL(subDir + path.sep).href)
     const resolvedOk = Boolean(r1 && r1 === r2 && r1('./target.mjs').endsWith('/target.mjs'))
-    const gitignoreExists = fs.existsSync(path.join(tmpRoot, '.cordis', '.gitignore'))
-    const resolveMjsExists = fs.existsSync(path.join(tmpRoot, '.cordis', 'resolve.mjs'))
+    const gitignoreExists = fs.existsSync(path.join(scopeA, '.cordis', '.gitignore'))
+    const resolveMjsExists = fs.existsSync(path.join(scopeA, '.cordis', 'resolve.mjs'))
+
+    const scopeB = path.join(tmpRoot, 'scope_b')
+    const subB = path.join(scopeB, 'sub')
+    fs.mkdirSync(subB, { recursive: true })
+    fs.writeFileSync(path.join(scopeB, 'package.json'), JSON.stringify({ name: 'probe-pkg-b', type: 'module' }))
+    const rB = await createResolve(pathToFileURL(path.join(subB, 'entry.js')).href)
+    const multiScopeDistinct = Boolean(r1 && rB && r1 !== rB)
+
+    const roRoot = path.join(tmpRoot, 'ro_root')
+    const roSub = path.join(roRoot, 'sub')
+    fs.mkdirSync(roSub, { recursive: true })
+    fs.writeFileSync(path.join(roRoot, 'package.json'), JSON.stringify({ name: 'probe-ro', type: 'module' }))
+    fs.writeFileSync(path.join(roRoot, '.cordis'), 'blocker')
+    const rRo1 = await createResolve(pathToFileURL(path.join(roSub, 'entry.js')).href)
+    const mkdirRejectIsUndefined = rRo1 === undefined && !fs.existsSync(path.join(roRoot, '.cordis', 'resolve.mjs'))
+
+    fs.unlinkSync(path.join(roRoot, '.cordis'))
+    const rRo2 = await createResolve(pathToFileURL(path.join(roSub, 'entry.js')).href)
+    const failedScopeCachedUndef = rRo2 === undefined
+
+    const relRoot = path.join(tmpRoot, 'rel_root')
+    const relSub = path.join(relRoot, 'sub')
+    fs.mkdirSync(relSub, { recursive: true })
+    fs.writeFileSync(path.join(relRoot, 'package.json'), JSON.stringify({ name: 'probe-rel', type: 'module' }))
+    fs.writeFileSync(path.join(relSub, 'rel.mjs'), "export const relVal = 'from_rel'\n")
+
+    const bareRoot = path.join(tmpRoot, 'bare_root')
+    const bareSub = path.join(bareRoot, 'sub')
+    const barePkgDir = path.join(bareRoot, 'node_modules', 'probe-bare-pkg')
+    fs.mkdirSync(bareSub, { recursive: true })
+    fs.mkdirSync(barePkgDir, { recursive: true })
+    fs.writeFileSync(path.join(bareRoot, 'package.json'), JSON.stringify({ name: 'probe-bare-host', type: 'module' }))
+    fs.writeFileSync(path.join(barePkgDir, 'package.json'), JSON.stringify({ name: 'probe-bare-pkg', type: 'module', main: './index.mjs' }))
+    fs.writeFileSync(path.join(barePkgDir, 'index.mjs'), "export const bareVal = 'from_bare'\n")
+
+    const ldr4 = ctx1.loader as any
+    ldr4.internal = undefined
+    const tree4 = ldr4.root.tree
+    tree4.ctx.baseUrl = pathToFileURL(path.join(relSub, 'entry.js')).href
+    const relMod = await tree4.import('./rel.mjs')
+    const relImportCreatedHelper = fs.existsSync(path.join(relRoot, '.cordis'))
+    tree4.ctx.baseUrl = pathToFileURL(path.join(bareSub, 'entry.js')).href
+    const bareMod = await tree4.import('probe-bare-pkg')
+    const bareImportCreatedHelper = fs.existsSync(path.join(bareRoot, '.cordis', 'resolve.mjs'))
 
     trace(c, 1, 'resolve_cache_and_fallback', {
       undef_is_undefined: undefRes === undefined,
@@ -459,8 +504,16 @@ async function runCase4() {
       same_cached_fn: r1 === r2,
       resolved_ok: resolvedOk,
       helper_files_created: gitignoreExists && resolveMjsExists,
+      multi_scope_distinct: multiScopeDistinct,
+      mkdir_reject_is_undefined: mkdirRejectIsUndefined,
+      failed_scope_cached_undef: failedScopeCachedUndef,
+      rel_import_val: relMod?.relVal ?? '',
+      rel_import_created_helper: relImportCreatedHelper,
+      bare_import_val: bareMod?.bareVal ?? '',
+      bare_import_created_helper: bareImportCreatedHelper,
     })
   } finally {
+    await ctx1.fiber.dispose()
     fs.rmSync(tmpRoot, { recursive: true, force: true })
   }
 
@@ -483,10 +536,10 @@ async function runCase4() {
 }
 
 async function main() {
-  await runCase1()
+  const ctx1 = await runCase1()
   await runCase2()
   await runCase3()
-  await runCase4()
+  await runCase4(ctx1)
   console.log('ALL_SPEC_PASS|4')
 }
 

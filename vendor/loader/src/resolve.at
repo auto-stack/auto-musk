@@ -10,10 +10,16 @@ use cosmokit.index.JsKey
 use cosmokit.index.JsVal
 use cosmokit.index.is_nullable
 use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
 use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
 use cordis.index.proxy_apply
 use cordis.index.proxy_get
 use cordis.index.register_js_function
+use cordis.index.take_thrown_val
 
 pub const HELPER_GITIGNORE Str = "# created by cordis automatically\n*\n"
 pub const HELPER_RESOLVE_MJS Str = "export default (specifier) => import.meta.resolve(specifier)\n"
@@ -306,62 +312,209 @@ pub fn resolve_scope(has_base bool, base_url Str) Str {
     return find_scope(dir)
 }
 
-fn create_resolve_sync(scope Str) JsVal {
+pub fn resolve_relative_url(has_base bool, base_url Str, specifier Str) Str {
+    if !has_base || base_url == "" {
+        return specifier
+    }
+    var file_dir = dir_of_file_url(base_url.clone())
+    if file_dir != "" {
+        return path_to_file_url(path_join(file_dir, specifier))
+    }
+    // Generic scheme://authority/dir/... fallback (e.g., https://example.com/a/b.js + ./c.mjs)
+    var scheme_end = -1
+    var bi = 0
+    while bi + 2 < base_url.len() {
+        if base_url.slice(bi, bi + 3).to(Str) == "://" {
+            scheme_end = bi
+            break
+        }
+        bi = bi + 1
+    }
+    if scheme_end < 0 {
+        return path_join(path_dirname(base_url), specifier)
+    }
+    var auth_start = scheme_end + 3
+    var path_start = auth_start
+    while path_start < base_url.len() && base_url.slice(path_start, path_start + 1).to(Str) != "/" {
+        path_start = path_start + 1
+    }
+    var origin = base_url.slice(0, path_start).to(Str)
+    var raw_path = "/"
+    if path_start < base_url.len() {
+        raw_path = base_url.slice(path_start, base_url.len()).to(Str)
+    }
+    var qi = 0
+    while qi < raw_path.len() {
+        var ch = raw_path.slice(qi, qi + 1).to(Str)
+        if ch == "?" || ch == "#" {
+            raw_path = raw_path.slice(0, qi).to(Str)
+            break
+        }
+        qi = qi + 1
+    }
+    var base_dir = raw_path.clone()
+    if base_dir.len() == 0 || base_dir.slice(base_dir.len() - 1, base_dir.len()).to(Str) != "/" {
+        base_dir = path_dirname(raw_path)
+    }
+    return origin + path_join(base_dir, specifier)
+}
+
+fn to_promise(v JsVal) JsVal {
+    return promise_resolve(v)
+}
+
+/// Invoke `ResolveHost.import` cleanly for a resolved module specifier/URL (sync or Promise-returning).
+pub fn host_import_module(url Str) JsVal {
     var h = current_host_obj()
     if h.tag() != 6 {
+        return promise_reject(new_error_with_stack("Cannot import module in pure Auto tree without internal loader: " + url, ""))
+    }
+    var import_fn = h.get_str("import")
+    if import_fn.tag() != 7 {
+        return promise_reject(new_error_with_stack("Cannot import module in pure Auto tree without internal loader: " + url, ""))
+    }
+    var ia = List<JsVal>.new()
+    ia.push(JsVal.of_str(url))
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    var res = JsVal.of_undefined()
+    try {
+        res = proxy_apply(import_fn, h, ia)
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(err_v)
+    }
+    return to_promise(res)
+}
+
+type ResolveChainCallable as JsCallable {
+    pub step Str
+    pub stage int
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .step == "err_undef" {
+            return JsVal.of_undefined()
+        }
+        if .step == "pass_val" {
+            if args.len() > 0 { return args.get(0).share() }
+            return JsVal.of_undefined()
+        }
+        if .step == "stage" {
+            var val = JsVal.of_undefined()
+            if args.len() > 0 { val = args.get(0).share() }
+            return run_create_resolve_from(.stage, .state.share(), val)
+        }
         return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        return ResolveChainCallable { step: .step.clone(), stage: .stage, state: .state.share() }
+    }
+}
+
+fn mk_rchain(step Str, stage int, state JsVal) JsVal {
+    var cb JsCallable = ResolveChainCallable { step: step.clone(), stage: stage, state: state }
+    return register_js_function(step, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn run_create_resolve_from(start_stage int, st JsVal, init_val JsVal) JsVal {
+    var cur = start_stage
+    var prev = init_val
+    var dir = st.get_str("dir").as_str()
+    while cur <= 6 {
+        if cur == 6 {
+            if prev.tag() == 6 {
+                return promise_resolve(prev.get_str("default"))
+            }
+            return promise_resolve(prev)
+        }
+        var step_fn = JsVal.of_undefined()
+        var step_args = List<JsVal>.new()
+        if cur == 0 {
+            step_fn = st.get_str("mkdir")
+            step_args.push(JsVal.of_str(dir.clone()))
+        } else if cur == 1 {
+            var gi_file = path_join(dir.clone(), ".gitignore")
+            var gi_tmp = gi_file.clone() + "." + _resolve_pid.to(Str)
+            st.set_str("gi_tmp", JsVal.of_str(gi_tmp.clone()))
+            st.set_str("gi_file", JsVal.of_str(gi_file))
+            step_fn = st.get_str("write")
+            step_args.push(JsVal.of_str(gi_tmp))
+            step_args.push(JsVal.of_str(HELPER_GITIGNORE))
+        } else if cur == 2 {
+            step_fn = st.get_str("rename")
+            step_args.push(st.get_str("gi_tmp"))
+            step_args.push(st.get_str("gi_file"))
+        } else if cur == 3 {
+            var rm_file = path_join(dir.clone(), "resolve.mjs")
+            var rm_tmp = rm_file.clone() + "." + _resolve_pid.to(Str)
+            st.set_str("rm_tmp", JsVal.of_str(rm_tmp.clone()))
+            st.set_str("rm_file", JsVal.of_str(rm_file))
+            step_fn = st.get_str("write")
+            step_args.push(JsVal.of_str(rm_tmp))
+            step_args.push(JsVal.of_str(HELPER_RESOLVE_MJS))
+        } else if cur == 4 {
+            step_fn = st.get_str("rename")
+            step_args.push(st.get_str("rm_tmp"))
+            step_args.push(st.get_str("rm_file"))
+        } else {
+            var helper_url = path_to_file_url(path_join(dir.clone(), "resolve.mjs"))
+            step_fn = st.get_str("import")
+            step_args.push(JsVal.of_str(helper_url))
+        }
+        var threw = false
+        var step_res = JsVal.of_undefined()
+        try {
+            step_res = proxy_apply(step_fn, st.get_str("h"), step_args)
+        } catch _err {
+            threw = true
+        }
+        if threw {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var ps = promise_state(step_res.share())
+        if ps == 2 {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if ps == 0 {
+            return promise_then(step_res, mk_rchain("stage", cur + 1, st.share()), mk_rchain("err_undef", 0, JsVal.of_undefined()))
+        }
+        if ps == 1 {
+            prev = promise_value(step_res)
+        } else {
+            prev = step_res
+        }
+        cur = cur + 1
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn create_resolve_async(scope Str) JsVal {
+    var h = current_host_obj()
+    if h.tag() != 6 {
+        return promise_resolve(JsVal.of_undefined())
     }
     var mkdir_fn = h.get_str("mkdir")
     var write_fn = h.get_str("write")
     var rename_fn = h.get_str("rename")
     var import_fn = h.get_str("import")
     if mkdir_fn.tag() != 7 || write_fn.tag() != 7 || rename_fn.tag() != 7 || import_fn.tag() != 7 {
-        return JsVal.of_undefined()
+        return promise_resolve(JsVal.of_undefined())
     }
-    var dir = path_join(scope.clone(), ".cordis")
-    var threw = false
-    try {
-        var ma = List<JsVal>.new()
-        ma.push(JsVal.of_str(dir.clone()))
-        var _mk = proxy_apply(mkdir_fn, h.share(), ma)
-
-        // Write `.gitignore` then `resolve.mjs` atomically via temp + rename.
-        var gi_file = path_join(dir.clone(), ".gitignore")
-        var gi_tmp = gi_file + "." + _resolve_pid.to(Str)
-        var wa1 = List<JsVal>.new()
-        wa1.push(JsVal.of_str(gi_tmp.clone()))
-        wa1.push(JsVal.of_str(HELPER_GITIGNORE))
-        var _w1 = proxy_apply(write_fn.share(), h.share(), wa1)
-        var ra1 = List<JsVal>.new()
-        ra1.push(JsVal.of_str(gi_tmp))
-        ra1.push(JsVal.of_str(gi_file))
-        var _r1 = proxy_apply(rename_fn.share(), h.share(), ra1)
-
-        var rm_file = path_join(dir.clone(), "resolve.mjs")
-        var rm_tmp = rm_file + "." + _resolve_pid.to(Str)
-        var wa2 = List<JsVal>.new()
-        wa2.push(JsVal.of_str(rm_tmp.clone()))
-        wa2.push(JsVal.of_str(HELPER_RESOLVE_MJS))
-        var _w2 = proxy_apply(write_fn, h.share(), wa2)
-        var ra2 = List<JsVal>.new()
-        ra2.push(JsVal.of_str(rm_tmp))
-        ra2.push(JsVal.of_str(rm_file))
-        var _r2 = proxy_apply(rename_fn, h.share(), ra2)
-    } catch _err {
-        threw = true
-    }
-    if threw {
-        return JsVal.of_undefined()
-    }
-    var helper_path = path_join(dir, "resolve.mjs")
-    var helper_url = path_to_file_url(helper_path)
-    var ia = List<JsVal>.new()
-    ia.push(JsVal.of_str(helper_url))
-    var mod_ns = proxy_apply(import_fn, h, ia)
-    if mod_ns.tag() == 6 {
-        return mod_ns.get_str("default")
-    }
-    return mod_ns
+    var dir = path_join(scope, ".cordis")
+    var st = JsVal.of_object()
+    st.set_str("dir", JsVal.of_str(dir))
+    st.set_str("h", h)
+    st.set_str("mkdir", mkdir_fn)
+    st.set_str("write", write_fn)
+    st.set_str("rename", rename_fn)
+    st.set_str("import", import_fn)
+    return run_create_resolve_from(0, st, JsVal.of_undefined())
 }
 
 /// Create or reuse a project-scoped native ESM resolver for `base_url` (returning `Promise<Resolve | undefined>`).
@@ -372,10 +525,19 @@ pub fn create_resolve(has_base bool, base_url Str) JsVal {
     }
     var cache = get_cache()
     var key = JsKey.str(scope.clone())
+    var inner_p = JsVal.of_undefined()
     if cache.find_own_entry_slot(key) >= 0 {
-        return promise_resolve(cache.prop_own_value(key))
+        inner_p = cache.prop_own_value(key)
+    } else {
+        inner_p = create_resolve_async(scope.clone())
+        cache.set_str(scope.clone(), inner_p.share())
     }
-    var res_fn = create_resolve_sync(scope.clone())
-    cache.set_str(scope, res_fn.share())
-    return promise_resolve(res_fn)
+    var ips = promise_state(inner_p.share())
+    if ips == 1 {
+        return promise_resolve(promise_value(inner_p))
+    }
+    if ips == 2 {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return promise_then(inner_p, mk_rchain("pass_val", 0, JsVal.of_undefined()), mk_rchain("err_undef", 0, JsVal.of_undefined()))
 }

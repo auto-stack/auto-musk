@@ -14,12 +14,15 @@ use cordis.index.Context
 use cordis.index.Fiber
 use cordis.index.JsCallable
 use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
 use cordis.index.promise_resolve
 use cordis.index.promise_state
 use cordis.index.promise_value
 use cordis.index.promise_with_resolvers
 use cordis.index.proxy_apply
 use cordis.index.proxy_get
+use cordis.index.proxy_set
 use cordis.index.register_js_function
 use cordis.index.sym_tracker
 use loader.index.Entry
@@ -260,6 +263,10 @@ fn dispatch_test_cb(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal
             return JsVal.of_bool(files.find_own_entry_slot(JsKey.str(p)) >= 0)
         }
         if op == "fs_mkdir" {
+            var p = args.get(0).as_str()
+            if p == "/ro_root/.cordis" && state.get_str("roBlocked").as_bool() {
+                return promise_reject(new_error_with_stack("EEXIST", ""))
+            }
             return JsVal.of_undefined()
         }
         if op == "fs_write" {
@@ -277,6 +284,18 @@ fn dispatch_test_cb(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal
             return JsVal.of_undefined()
         }
         if op == "fs_import" {
+            var imp_url = ""
+            if args.len() > 0 && args.get(0).tag() == 4 { imp_url = args.get(0).as_str() }
+            if imp_url == "file:///rel_root/sub/rel.mjs" {
+                var rel_mod = JsVal.of_object()
+                rel_mod.set_str("relVal", JsVal.of_str("from_rel"))
+                return rel_mod
+            }
+            if imp_url == "file:///bare_root/node_modules/probe-bare-pkg/index.mjs" {
+                var bare_mod = JsVal.of_object()
+                bare_mod.set_str("bareVal", JsVal.of_str("from_bare"))
+                return bare_mod
+            }
             var mod_ns = JsVal.of_object()
             var st = state.share()
             mod_ns.set_str("default", register_test_cb("resolved_fn", st))
@@ -305,6 +324,9 @@ fn dispatch_test_cb(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal
         if op == "resolved_fn" {
             var spec_in = ""
             if args.len() > 0 && args.get(0).tag() == 4 { spec_in = args.get(0).as_str() }
+            if spec_in == "probe-bare-pkg" {
+                return JsVal.of_str("file:///bare_root/node_modules/probe-bare-pkg/index.mjs")
+            }
             var dir = state.get_str("baseDir").as_str()
             var tail = spec_in
             if tail.len() >= 2 && tail.slice(0, 2).to(Str) == "./" {
@@ -329,6 +351,9 @@ fn make_entry_opt(id Str, name Str, cfg JsVal) JsVal {
     }
     return o
 }
+
+var _c1_ctx_js List<JsVal> = List<JsVal>.new()
+var _c1_root_id List<int> = List<int>.new()
 
 fn run_case_1() void {
     var c = "case_1_v01_loader_setup_locate_unwrap_and_group_package"
@@ -433,8 +458,8 @@ fn run_case_1() void {
     p2.set_str("logs_after_enable", logs)
     emit_trace(c, 2, "loader_locate_and_show_log", p2)
 
-    var _df = ctx.fiber().dispose()
-    drain_microtasks()
+    _c1_ctx_js.push(ctx.js_val.share())
+    _c1_root_id.push(ctx.root_id)
     emit_case_pass(c)
 }
 
@@ -585,10 +610,6 @@ fn run_case_2() void {
     var inj_arr = JsVal.of_array()
     inj_arr.arr_push(JsVal.of_str("loader"))
 
-    var aw_st = m_state.share()
-    aw_st.set_str("key", JsVal.of_str("awaited"))
-    var aw_cb_st = JsVal.of_object()
-    aw_cb_st.set_str("key", JsVal.of_str("awaited"))
     // Use separate objects so key is not overwritten!
     var st_aw = JsVal.of_object()
     st_aw.set_str("key", JsVal.of_str("awaited"))
@@ -635,8 +656,8 @@ fn run_case_2() void {
     p2.set_str("awaited_after_notify", JsVal.of_int(awaited_after))
     emit_trace(c, 2, "loader_service_check_await", p2)
 
-    var _df = ctx.fiber().dispose()
-    drain_microtasks()
+    _c1_ctx_js.push(ctx.js_val.share())
+    _c1_root_id.push(ctx.root_id)
     emit_case_pass(c)
 }
 
@@ -845,14 +866,20 @@ fn run_case_4() void {
 
     var p_undef = create_resolve(false, "")
     var p_https = create_resolve(true, "https://example.com/a.js")
+    drain_microtasks()
     var undef_is_undef = promise_value(p_undef).tag() == 0
     var https_is_undef = promise_value(p_https).tag() == 0
 
     var host_st = JsVal.of_object()
     var files = JsVal.of_object()
     files.set_str("/mock_root/package.json", JsVal.of_str("{}"))
+    files.set_str("/mock_root_b/package.json", JsVal.of_str("{}"))
+    files.set_str("/ro_root/package.json", JsVal.of_str("{}"))
+    files.set_str("/rel_root/package.json", JsVal.of_str("{}"))
+    files.set_str("/bare_root/package.json", JsVal.of_str("{}"))
     host_st.set_str("files", files.share())
     host_st.set_str("baseDir", JsVal.of_str("/mock_root/sub"))
+    host_st.set_str("roBlocked", JsVal.of_bool(true))
     set_resolve_host(ResolveHost {
         exists_fn: register_test_cb("fs_exists", host_st.share()),
         mkdir_fn: register_test_cb("fs_mkdir", host_st.share()),
@@ -865,8 +892,10 @@ fn run_case_4() void {
     var rp1 = create_resolve(true, base_url)
     var rp2 = create_resolve(true, base_url)
     var same_cached_promise = rp1.same_ref(rp2)
+    drain_microtasks()
     var r1 = promise_value(rp1)
     var rp_dir = create_resolve(true, "file:///mock_root/sub/")
+    drain_microtasks()
     var r2 = promise_value(rp_dir)
     var r_args = List<JsVal>.new()
     r_args.push(JsVal.of_str("./target.mjs"))
@@ -874,6 +903,53 @@ fn run_case_4() void {
     var resolved_ok = r1.tag() == 7 && r1.same_ref(r2.share()) && r_out.as_str() == "file:///mock_root/sub/target.mjs"
     var gi_ok = files.find_own_entry_slot(JsKey.str("/mock_root/.cordis/.gitignore")) >= 0
     var rm_ok = files.find_own_entry_slot(JsKey.str("/mock_root/.cordis/resolve.mjs")) >= 0
+
+    var rp_b = create_resolve(true, "file:///mock_root_b/sub/entry.js")
+    drain_microtasks()
+    var r_b = promise_value(rp_b)
+    var multi_scope_distinct = r1.tag() == 7 && r_b.tag() == 7 && !r1.same_ref(r_b)
+
+    var rp_ro1 = create_resolve(true, "file:///ro_root/sub/entry.js")
+    drain_microtasks()
+    var r_ro1 = promise_value(rp_ro1)
+    var mkdir_reject_is_undefined = r_ro1.tag() == 0 && files.find_own_entry_slot(JsKey.str("/ro_root/.cordis/resolve.mjs")) < 0
+
+    host_st.set_str("roBlocked", JsVal.of_bool(false))
+    var rp_ro2 = create_resolve(true, "file:///ro_root/sub/entry.js")
+    drain_microtasks()
+    var r_ro2 = promise_value(rp_ro2)
+    var failed_scope_cached_undef = r_ro2.tag() == 0
+
+    var ctx1 = Context { js_val: _c1_ctx_js.get(0).share(), root_id: _c1_root_id.get(0) }
+    var ldr4_js = proxy_get(ctx1.js_val.share(), JsKey.str("loader"), ctx1.js_val.share())
+    var ldr4 = Loader.from_js(ldr4_js)
+    ldr4.set_internal(JsVal.of_undefined())
+    var tree4 = ldr4.root().tree()
+    var tree4_js = tree4.js_val.share()
+    var _set_r = proxy_set(tree4.context().js_val.share(), JsKey.str("baseUrl"), JsVal.of_str("file:///rel_root/sub/entry.js"), tree4.context().js_val.share())
+    var imp_fn = proxy_get(tree4_js.share(), JsKey.str("import"), tree4_js.share())
+
+    var ia_rel = List<JsVal>.new()
+    ia_rel.push(JsVal.of_str("./rel.mjs"))
+    var p_rel = proxy_apply(imp_fn.share(), tree4_js.share(), ia_rel)
+    drain_microtasks()
+    var rel_mod = promise_value(p_rel)
+    var rel_import_val = ""
+    if rel_mod.tag() == 6 { rel_import_val = rel_mod.get_str("relVal").as_str() }
+    var rel_import_created_helper = files.find_own_entry_slot(JsKey.str("/rel_root/.cordis/.gitignore")) >= 0 || files.find_own_entry_slot(JsKey.str("/rel_root/.cordis/resolve.mjs")) >= 0
+
+    var _set_b = proxy_set(tree4.context().js_val.share(), JsKey.str("baseUrl"), JsVal.of_str("file:///bare_root/sub/entry.js"), tree4.context().js_val.share())
+    var ia_bare = List<JsVal>.new()
+    ia_bare.push(JsVal.of_str("probe-bare-pkg"))
+    var p_bare = proxy_apply(imp_fn, tree4_js, ia_bare)
+    drain_microtasks()
+    var bare_mod = promise_value(p_bare)
+    var bare_import_val = ""
+    if bare_mod.tag() == 6 { bare_import_val = bare_mod.get_str("bareVal").as_str() }
+    var bare_import_created_helper = files.find_own_entry_slot(JsKey.str("/bare_root/.cordis/resolve.mjs")) >= 0
+
+    var _df1 = ctx1.fiber().dispose()
+    drain_microtasks()
 
     reset_resolve_host()
     clear_resolve_cache()
@@ -885,6 +961,13 @@ fn run_case_4() void {
     p1.set_str("same_cached_fn", JsVal.of_bool(r1.same_ref(r2)))
     p1.set_str("resolved_ok", JsVal.of_bool(resolved_ok))
     p1.set_str("helper_files_created", JsVal.of_bool(gi_ok && rm_ok))
+    p1.set_str("multi_scope_distinct", JsVal.of_bool(multi_scope_distinct))
+    p1.set_str("mkdir_reject_is_undefined", JsVal.of_bool(mkdir_reject_is_undefined))
+    p1.set_str("failed_scope_cached_undef", JsVal.of_bool(failed_scope_cached_undef))
+    p1.set_str("rel_import_val", JsVal.of_str(rel_import_val))
+    p1.set_str("rel_import_created_helper", JsVal.of_bool(rel_import_created_helper))
+    p1.set_str("bare_import_val", JsVal.of_str(bare_import_val))
+    p1.set_str("bare_import_created_helper", JsVal.of_bool(bare_import_created_helper))
     emit_trace(c, 1, "resolve_cache_and_fallback", p1)
 
     // Step 2: ModulePhase + ModuleLoader classification determinism

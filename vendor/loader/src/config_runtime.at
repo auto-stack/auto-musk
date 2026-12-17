@@ -52,6 +52,9 @@ use cordis.index.throw_plain_error
 use loader.config_diff.equal_except_volatile
 use loader.config_utils.evaluate
 use loader.config_utils.is_js_expr
+use loader.resolve.create_resolve
+use loader.resolve.host_import_module
+use loader.resolve.resolve_relative_url
 
 pub const ENTRY_TREE_SEP Str = ":"
 
@@ -1708,15 +1711,16 @@ var _imp_tid int = -1
 var _imp_name Str = ""
 
 fn tree_import_compose_cb(info StackInfo) JsVal {
+    var _i = info
     var rec dynamic = _trees.get(_imp_tid)
     var tctx = JsVal { raw: rec.ctx_js }
     var loader_js = proxy_get(tctx.share(), JsKey.str("loader"), tctx.share())
     var internal = proxy_get(loader_js.share(), JsKey.str("internal"), loader_js.share())
     var mod_name = _imp_name.clone()
+    var base_u = proxy_get(tctx.share(), JsKey.str("baseUrl"), tctx.share())
     if is_object(internal.share()) {
         var imp_m = proxy_get(internal.share(), JsKey.str("import"), internal.share())
         if imp_m.tag() == tag_func() {
-            var base_u = proxy_get(tctx.share(), JsKey.str("baseUrl"), tctx.share())
             var iargs = List<JsVal>.new()
             iargs.push(JsVal.of_str(mod_name))
             iargs.push(base_u.share())
@@ -1724,7 +1728,15 @@ fn tree_import_compose_cb(info StackInfo) JsVal {
             return proxy_apply(imp_m, internal, iargs)
         }
     }
-    return promise_reject(new_error_with_stack("Cannot import module in pure Auto tree without internal loader: " + mod_name, ""))
+    var has_base = base_u.tag() == tag_str() && base_u.as_str() != ""
+    var base_str = ""
+    if has_base { base_str = base_u.as_str() }
+    if mod_name.len() >= 1 && mod_name.slice(0, 1).to(Str) == "." {
+        var rel_url = resolve_relative_url(has_base, base_str, mod_name)
+        return host_import_module(rel_url)
+    }
+    var rp = create_resolve(has_base, base_str)
+    return promise_then(rp, cb0("t_imp_after_resolve", _imp_tid, JsVal.of_str(mod_name)), JsVal.of_undefined())
 }
 
 fn tree_import_impl(tid int, name Str, get_outer_stack JsVal) JsVal {
@@ -2347,6 +2359,20 @@ fn dispatch_loader_callable(op Str, arg_id int, box JsVal, this_arg JsVal, args 
         var gos = JsVal.of_undefined()
         if args.len() > 1 { gos = args.get(1).share() }
         return tree_import_impl(arg_id, name, gos)
+    }
+    if op == "t_imp_after_resolve" {
+        var res_fn = JsVal.of_undefined()
+        if args.len() > 0 { res_fn = args.get(0).share() }
+        var target_spec = box.as_str()
+        if res_fn.tag() == tag_func() {
+            var rargs = List<JsVal>.new()
+            rargs.push(JsVal.of_str(target_spec.clone()))
+            var resolved_v = proxy_apply(res_fn, JsVal.of_undefined(), rargs)
+            if resolved_v.tag() == tag_str() {
+                target_spec = resolved_v.as_str()
+            }
+        }
+        return host_import_module(target_spec)
     }
     if op == "rm_access" {
         var key = args.get(0).as_str()
