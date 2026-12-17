@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-036
-status: in_progress
+status: done
 feature_name: R3-B 启动前置值与流式 JSON 解析工具包（@deepseek-ai/dsh-util-values）
 author: [Antigravity]
 created_at: 2026-12-18
 updated_at: 2026-12-18
 plan_revision: 1
-current_step: 1
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -78,9 +78,9 @@ python -B -m unittest -v tests/test_dsh_036_util_values.py
 ## 8. 执行步骤
 
 - [x] **T-01**: 建立 `musk-036` worktree、编写 `docs/plans/036-dsh-util-values.md` 并更新路线新增 `PLAN-036`
-- [ ] **T-02**: 实现纯 Auto `packages/util/values/`（`pac.at`、`src/{core,partial_json,index}.at`）
-- [ ] **T-03**: 更新 `upstream/dsh.lock` 与 `tools/dsh/verify.py`（`PLAN_SPECS["036"]`），编写 2 份 TOML 映射、双端探针、`util_values.spec.at` 与 `test_dsh_036_util_values.py`
-- [ ] **T-04**: 运行 `check-source 036`、`compare 036`（`102/102` Vitest + `8` traces）与全套单测修复至全绿（`4/4 OK`）
-- [ ] **T-05**: 运行 V-05 回归（`010`/`027`/`035`/`011` 全绿）、`wt-guard` 与纯净性检查，提交 `plan-036-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/036-dsh-util-values.md`（`VERDICT: PASS`，`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
+- [x] **T-02**: 实现纯 Auto `packages/util/values/`（`pac.at`、`src/{core,partial_json,index}.at`）
+- [x] **T-03**: 更新 `upstream/dsh.lock` 与 `tools/dsh/verify.py`（`PLAN_SPECS["036"]`），编写 2 份 TOML 映射、双端探针、`util_values.spec.at` 与 `test_dsh_036_util_values.py`
+- [x] **T-04**: 运行 `check-source 036`、`compare 036`（`102/102` Vitest + `8` traces）与全套单测修复至全绿（`4/4 OK`）
+- [x] **T-05**: 运行 V-05 回归（`010`/`027`/`035`/`011` 全绿）、`wt-guard` 与纯净性检查，提交 `plan-036-dev` 基线
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/036-dsh-util-values.md`（`VERDICT: PASS`，`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
