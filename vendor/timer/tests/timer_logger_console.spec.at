@@ -1,0 +1,672 @@
+// Pure Auto test suite for PLAN-031 (`vendor/timer/src/index.ts` + `vendor/logger-console/src/{shared,index,browser}.ts`)
+// running alongside `tools/dsh/probes/timer-logger-console.ts` (4 cases, 8 steps).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.sym_tracker
+use timer.index.TimerService
+use timer.index.timer_active_count
+use timer.index.timer_advance_ms
+use timer.index.timer_reset
+use timer.index.timer_set_clock_ms
+use logger_console.index.BaseConsoleExporter
+use logger_console.index.ConsoleExporter as NodeConsoleExporter
+use logger_console.index.inspect_formatter
+use logger_console.index.reset_console_clock
+use logger_console.index.reset_console_sink
+use logger_console.index.set_console_clock_ms
+use logger_console.index.set_console_sink
+use logger_console.browser.ConsoleExporter as BrowserConsoleExporter
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_name))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), payload.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn emit_case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+type Test31Callable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        var op = .op.clone()
+        var st = .state.share()
+        if op == "capture_ctx" {
+            if args.len() > 0 { st.set_str("ctx", args.get(0).share()) }
+            return JsVal.of_undefined()
+        }
+        if op == "inc_count" {
+            var k = st.get_str("key").as_str()
+            var n = st.get_str(k.clone()).as_int() + 1
+            st.set_str(k, JsVal.of_int(n))
+            return JsVal.of_undefined()
+        }
+        if op == "iter_mark" {
+            var idx = st.get_str("idx").as_int()
+            st.get_str("order").arr_push(JsVal.of_int(idx))
+            var v = JsVal.of_undefined()
+            if args.len() > 0 { v = args.get(0).share() }
+            return v
+        }
+        if op == "push_arg0" {
+            var val = JsVal.of_undefined()
+            if args.len() > 0 { val = args.get(0).share() }
+            st.arr_push(val)
+            return JsVal.of_undefined()
+        }
+        if op == "catch_msg" {
+            var k = st.get_str("key").as_str()
+            var e = JsVal.of_undefined()
+            if args.len() > 0 { e = args.get(0).share() }
+            var msg = ""
+            if e.tag() == 6 { msg = e.get_str("message").as_str() }
+            else { msg = e.as_str() }
+            st.set_str(k, JsVal.of_str(msg))
+            return JsVal.of_undefined()
+        }
+        if op == "capture_log" {
+            if args.len() > 1 && args.get(0).as_str() == "log" {
+                st.arr_push(args.get(1).share())
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "capture_browser" {
+            var row = JsVal.of_array()
+            var i = 0
+            while i < args.len() {
+                row.arr_push(args.get(i).share())
+                i = i + 1
+            }
+            st.arr_push(row)
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        return Test31Callable { op: .op.clone(), state: .state.share() }
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = Test31Callable { op: op.clone(), state: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn mk_timer_child_plug(box JsVal) JsVal {
+    var plug = mk_cb("capture_ctx", box)
+    var inj = JsVal.of_array()
+    inj.arr_push(JsVal.of_str("timer"))
+    plug.set_str("inject", inj)
+    return plug
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_timer_mixin_and_timeout_modes"
+    timer_reset()
+    timer_set_clock_ms(1000i64)
+
+    var ctx = Context.new()
+    var _p = ctx.plugin(TimerService.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+
+    var t_js = proxy_get(ctx.js_val.share(), JsKey.str("timer"), ctx.js_val.share())
+    var tr = proxy_get(t_js.share(), JsKey.sym(sym_tracker()), t_js.share())
+    var tr_assoc = ""
+    var tr_prop = ""
+    if tr.tag() == 6 {
+        tr_assoc = tr.get_str("associate").as_str()
+        tr_prop = tr.get_str("property").as_str()
+    }
+
+    var to_fn = proxy_get(ctx.js_val.share(), JsKey.str("timeout"), ctx.js_val.share())
+    var st_fn = proxy_get(ctx.js_val.share(), JsKey.str("setTimeout"), ctx.js_val.share())
+
+    var b1 = JsVal.of_object()
+    b1.set_str("key", JsVal.of_str("n"))
+    b1.set_str("n", JsVal.of_int(0))
+    var a1 = List<JsVal>.new()
+    a1.push(mk_cb("inc_count", b1.share()))
+    a1.push(JsVal.of_int(20))
+    var _d1 = proxy_apply(to_fn.share(), ctx.js_val.share(), a1)
+    timer_advance_ms(10i64)
+    var cb1_before = b1.get_str("n").as_int()
+    timer_advance_ms(10i64)
+    var cb1_after_20 = b1.get_str("n").as_int()
+    timer_advance_ms(20i64)
+
+    var b2 = JsVal.of_object()
+    b2.set_str("key", JsVal.of_str("n"))
+    b2.set_str("n", JsVal.of_int(0))
+    var a2 = List<JsVal>.new()
+    a2.push(mk_cb("inc_count", b2.share()))
+    a2.push(JsVal.of_int(20))
+    var d2 = proxy_apply(to_fn.share(), ctx.js_val.share(), a2)
+    timer_advance_ms(10i64)
+    var _cd2 = proxy_apply(d2, JsVal.of_undefined(), List<JsVal>.new())
+    timer_advance_ms(20i64)
+
+    var b_alias = JsVal.of_object()
+    b_alias.set_str("key", JsVal.of_str("n"))
+    b_alias.set_str("n", JsVal.of_int(0))
+    var a_al = List<JsVal>.new()
+    a_al.push(mk_cb("inc_count", b_alias.share()))
+    a_al.push(JsVal.of_int(15))
+    var _dal = proxy_apply(st_fn, ctx.js_val.share(), a_al)
+    timer_advance_ms(15i64)
+
+    var b_ch = JsVal.of_object()
+    b_ch.set_str("key", JsVal.of_str("n"))
+    b_ch.set_str("n", JsVal.of_int(0))
+    var b_rt = JsVal.of_object()
+    b_rt.set_str("key", JsVal.of_str("n"))
+    b_rt.set_str("n", JsVal.of_int(0))
+    var ch_box = JsVal.of_object()
+    var _pch = ctx.plugin(mk_timer_child_plug(ch_box.share()), JsVal.of_undefined())
+    drain_microtasks()
+    var child = Context { js_val: ch_box.get_str("ctx"), root_id: ctx.root_id }
+    var ch_to = proxy_get(child.js_val.share(), JsKey.str("timeout"), child.js_val.share())
+    var ach = List<JsVal>.new()
+    ach.push(mk_cb("inc_count", b_ch.share()))
+    ach.push(JsVal.of_int(30))
+    var _dch = proxy_apply(ch_to, child.js_val.share(), ach)
+    var art = List<JsVal>.new()
+    art.push(mk_cb("inc_count", b_rt.share()))
+    art.push(JsVal.of_int(30))
+    var _drt = proxy_apply(to_fn.share(), ctx.js_val.share(), art)
+    timer_advance_ms(10i64)
+    var _df_ch = child.fiber().dispose()
+    drain_microtasks()
+    timer_advance_ms(25i64)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("has_timer_service", JsVal.of_bool(t_js.tag() == 6 || t_js.tag() == 7))
+    p1.set_str("tracker_associate", JsVal.of_str(tr_assoc))
+    p1.set_str("tracker_prop", JsVal.of_str(tr_prop))
+    p1.set_str("cb1_before_20", JsVal.of_int(cb1_before))
+    p1.set_str("cb1_after_20", JsVal.of_int(cb1_after_20))
+    p1.set_str("cb1_after_40", JsVal.of_int(b1.get_str("n").as_int()))
+    p1.set_str("cb2_cancelled", JsVal.of_int(b2.get_str("n").as_int()))
+    p1.set_str("alias_set_timeout", JsVal.of_int(b_alias.get_str("n").as_int()))
+    p1.set_str("child_after_dispose", JsVal.of_int(b_ch.get_str("n").as_int()))
+    p1.set_str("root_still_fired", JsVal.of_int(b_rt.get_str("n").as_int()))
+    p1.set_str("active_after_step1", JsVal.of_int(timer_active_count()))
+    emit_trace(c, 1, "timer_setup_mixin_and_timeout_callback", p1)
+
+    // Step 2: timeout Promise + child dispose rejection
+    var ap_ok = List<JsVal>.new()
+    ap_ok.push(JsVal.of_int(25))
+    var p_ok = proxy_apply(to_fn, ctx.js_val.share(), ap_ok)
+    timer_advance_ms(10i64)
+    var ok_before = promise_state(p_ok.share()) == 1
+    timer_advance_ms(15i64)
+    var ok_after = promise_state(p_ok) == 1
+
+    var c2_box = JsVal.of_object()
+    var _pc2 = ctx.plugin(mk_timer_child_plug(c2_box.share()), JsVal.of_undefined())
+    drain_microtasks()
+    var c2 = Context { js_val: c2_box.get_str("ctx"), root_id: ctx.root_id }
+    var c2_to = proxy_get(c2.js_val.share(), JsKey.str("timeout"), c2.js_val.share())
+    var ap_d = List<JsVal>.new()
+    ap_d.push(JsVal.of_int(50))
+    var p_disp = proxy_apply(c2_to, c2.js_val.share(), ap_d)
+    timer_advance_ms(10i64)
+    var _dc2 = c2.fiber().dispose()
+    drain_microtasks()
+    var disp_err = ""
+    if promise_state(p_disp.share()) == 2 {
+        var rsn = promise_reason(p_disp)
+        if rsn.tag() == 6 { disp_err = rsn.get_str("message").as_str() }
+    }
+
+    var _df_root = ctx.fiber().dispose()
+    drain_microtasks()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("ok_before", JsVal.of_bool(ok_before))
+    p2.set_str("ok_after", JsVal.of_bool(ok_after))
+    p2.set_str("dispose_err", JsVal.of_str(disp_err))
+    p2.set_str("active_after_dispose", JsVal.of_int(timer_active_count()))
+    emit_trace(c, 2, "timeout_promise_and_dispose_rejection", p2)
+
+    emit_case_pass(c)
+}
+
+fn clone_int_arr(src JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < src.arr_len() {
+        out.arr_push(src.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn clone_str_arr(src JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < src.arr_len() {
+        out.arr_push(src.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn err_msg_of_promise(p JsVal) Str {
+    if promise_state(p.share()) == 2 {
+        var rsn = promise_reason(p)
+        if rsn.tag() == 6 { return rsn.get_str("message").as_str() }
+        return rsn.as_str()
+    }
+    return ""
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_interval_async_iter_throttle_debounce"
+    timer_reset()
+    timer_set_clock_ms(2000i64)
+
+    var ctx = Context.new()
+    var _p = ctx.plugin(TimerService.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+
+    var intv_fn = proxy_get(ctx.js_val.share(), JsKey.str("interval"), ctx.js_val.share())
+    var sintv_fn = proxy_get(ctx.js_val.share(), JsKey.str("setInterval"), ctx.js_val.share())
+
+    var bi = JsVal.of_object()
+    bi.set_str("key", JsVal.of_str("n"))
+    bi.set_str("n", JsVal.of_int(0))
+    var ai = List<JsVal>.new()
+    ai.push(mk_cb("inc_count", bi.share()))
+    ai.push(JsVal.of_int(10))
+    var disp_i = proxy_apply(sintv_fn, ctx.js_val.share(), ai)
+    timer_advance_ms(35i64)
+    var ticks_at_35 = bi.get_str("n").as_int()
+    var _ci = proxy_apply(disp_i, JsVal.of_undefined(), List<JsVal>.new())
+    timer_advance_ms(30i64)
+    var ticks_after_cancel = bi.get_str("n").as_int()
+
+    var a_it1 = List<JsVal>.new()
+    a_it1.push(JsVal.of_int(10))
+    var iter1 = proxy_apply(intv_fn.share(), ctx.js_val.share(), a_it1)
+    var sym_ait_fn = proxy_get(iter1.share(), JsKey.sym(sym_async_iterator()), iter1.share())
+    var self_res = proxy_apply(sym_ait_fn, iter1.share(), List<JsVal>.new())
+    var self_match = self_res.same_ref(iter1.share())
+
+    var next1 = proxy_get(iter1.share(), JsKey.str("next"), iter1.share())
+    var ret1_fn = proxy_get(iter1.share(), JsKey.str("return"), iter1.share())
+    var ord = JsVal.of_array()
+    var r0 = proxy_apply(next1.share(), iter1.share(), List<JsVal>.new())
+    var r1 = proxy_apply(next1.share(), iter1.share(), List<JsVal>.new())
+    var r2 = proxy_apply(next1.share(), iter1.share(), List<JsVal>.new())
+
+    var m0 = JsVal.of_object(); m0.set_str("idx", JsVal.of_int(0)); m0.set_str("order", ord.share())
+    var m1 = JsVal.of_object(); m1.set_str("idx", JsVal.of_int(1)); m1.set_str("order", ord.share())
+    var m2 = JsVal.of_object(); m2.set_str("idx", JsVal.of_int(2)); m2.set_str("order", ord.share())
+    var _u0 = promise_then(r0.share(), mk_cb("iter_mark", m0), JsVal.of_undefined())
+    var _u1 = promise_then(r1.share(), mk_cb("iter_mark", m1), JsVal.of_undefined())
+    var _u2 = promise_then(r2.share(), mk_cb("iter_mark", m2), JsVal.of_undefined())
+
+    timer_advance_ms(10i64)
+    var ord1 = clone_int_arr(ord.share())
+    timer_advance_ms(20i64)
+    var all_done_false = promise_value(r0).get_str("done").as_bool() == false && promise_value(r1).get_str("done").as_bool() == false && promise_value(r2).get_str("done").as_bool() == false
+
+    var reta = List<JsVal>.new()
+    reta.push(JsVal.of_str("fin"))
+    var pret = proxy_apply(ret1_fn, iter1.share(), reta)
+    var pafter_ret = proxy_apply(next1, iter1, List<JsVal>.new())
+    drain_microtasks()
+
+    var a_it2 = List<JsVal>.new()
+    a_it2.push(JsVal.of_int(10))
+    var iter2 = proxy_apply(intv_fn, ctx.js_val.share(), a_it2)
+    var next2 = proxy_get(iter2.share(), JsKey.str("next"), iter2.share())
+    var throw2 = proxy_get(iter2.share(), JsKey.str("throw"), iter2.share())
+    var p2a = proxy_apply(next2.share(), iter2.share(), List<JsVal>.new())
+    var p2b = proxy_apply(next2.share(), iter2.share(), List<JsVal>.new())
+    var ta = List<JsVal>.new()
+    ta.push(new_error_with_stack("boom", ""))
+    var thr_res = proxy_apply(throw2, iter2.share(), ta)
+    drain_microtasks()
+    var after_thr = proxy_apply(next2, iter2, List<JsVal>.new())
+    drain_microtasks()
+    var thr_v = promise_value(thr_res)
+    var thr_ok = thr_v.get_str("done").as_bool() && thr_v.get_str("value").tag() == 0
+    var thr_errs = JsVal.of_array()
+    thr_errs.arr_push(JsVal.of_str(err_msg_of_promise(p2a)))
+    thr_errs.arr_push(JsVal.of_str(err_msg_of_promise(p2b)))
+
+    var c3_box = JsVal.of_object()
+    var _pc3 = ctx.plugin(mk_timer_child_plug(c3_box.share()), JsVal.of_undefined())
+    drain_microtasks()
+    var c3 = Context { js_val: c3_box.get_str("ctx"), root_id: ctx.root_id }
+    var c3_it_fn = proxy_get(c3.js_val.share(), JsKey.str("interval"), c3.js_val.share())
+    var a_it3 = List<JsVal>.new()
+    a_it3.push(JsVal.of_int(10))
+    var iter3 = proxy_apply(c3_it_fn, c3.js_val.share(), a_it3)
+    var next3 = proxy_get(iter3.share(), JsKey.str("next"), iter3.share())
+    var p3 = proxy_apply(next3, iter3, List<JsVal>.new())
+    var _dc3 = c3.fiber().dispose()
+    drain_microtasks()
+    var disp_iter_err = err_msg_of_promise(p3)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("ticks_at_35", JsVal.of_int(ticks_at_35))
+    p1.set_str("ticks_after_cancel", JsVal.of_int(ticks_after_cancel))
+    p1.set_str("iter_self_match", JsVal.of_bool(self_match))
+    p1.set_str("ord_after_10", ord1)
+    p1.set_str("ord_final", ord)
+    p1.set_str("tick_vals_done", JsVal.of_bool(all_done_false))
+    p1.set_str("ret_val", promise_value(pret))
+    p1.set_str("after_ret_val", promise_value(pafter_ret))
+    p1.set_str("throw_resolved_done", JsVal.of_bool(thr_ok))
+    p1.set_str("throw_pending_errs", thr_errs)
+    p1.set_str("after_throw_err", JsVal.of_str(err_msg_of_promise(after_thr)))
+    p1.set_str("dispose_iter_err", JsVal.of_str(disp_iter_err))
+    p1.set_str("active_after_iter", JsVal.of_int(timer_active_count()))
+    emit_trace(c, 1, "interval_cb_and_async_iterator_ordering", p1)
+
+    // Step 2: throttle & debounce
+    var thr_calls = JsVal.of_array()
+    var thr_fn = proxy_get(ctx.js_val.share(), JsKey.str("throttle"), ctx.js_val.share())
+    var a_thr = List<JsVal>.new()
+    a_thr.push(mk_cb("push_arg0", thr_calls.share()))
+    a_thr.push(JsVal.of_int(10))
+    a_thr.push(JsVal.of_bool(false))
+    var thr = proxy_apply(thr_fn.share(), ctx.js_val.share(), a_thr)
+
+    var sarg = List<JsVal>.new(); sarg.push(JsVal.of_str("a"))
+    var _u3 = proxy_apply(thr.share(), JsVal.of_undefined(), sarg)
+    var sarg2 = List<JsVal>.new(); sarg2.push(JsVal.of_str("b"))
+    var _u4 = proxy_apply(thr.share(), JsVal.of_undefined(), sarg2)
+    var thr_immediate = clone_str_arr(thr_calls.share())
+    timer_advance_ms(10i64)
+    var thr_trailing = clone_str_arr(thr_calls.share())
+    var sarg3 = List<JsVal>.new(); sarg3.push(JsVal.of_str("c"))
+    var _u5 = proxy_apply(thr.share(), JsVal.of_undefined(), sarg3)
+    var thr_disp = proxy_get(thr.share(), JsKey.str("dispose"), thr.share())
+    var _u6 = proxy_apply(thr_disp, JsVal.of_undefined(), List<JsVal>.new())
+    var sarg4 = List<JsVal>.new(); sarg4.push(JsVal.of_str("d"))
+    var _u7 = proxy_apply(thr, JsVal.of_undefined(), sarg4)
+    timer_advance_ms(20i64)
+
+    var nt_calls = JsVal.of_array()
+    var a_nt = List<JsVal>.new()
+    a_nt.push(mk_cb("push_arg0", nt_calls.share()))
+    a_nt.push(JsVal.of_int(10))
+    a_nt.push(JsVal.of_bool(true))
+    var thr_nt = proxy_apply(thr_fn, ctx.js_val.share(), a_nt)
+    var nx = List<JsVal>.new(); nx.push(JsVal.of_str("x"))
+    var _u8 = proxy_apply(thr_nt.share(), JsVal.of_undefined(), nx)
+    var ny = List<JsVal>.new(); ny.push(JsVal.of_str("y"))
+    var _u9 = proxy_apply(thr_nt, JsVal.of_undefined(), ny)
+    timer_advance_ms(20i64)
+
+    var deb_calls = JsVal.of_array()
+    var deb_fn = proxy_get(ctx.js_val.share(), JsKey.str("debounce"), ctx.js_val.share())
+    var a_deb = List<JsVal>.new()
+    a_deb.push(mk_cb("push_arg0", deb_calls.share()))
+    a_deb.push(JsVal.of_int(10))
+    var deb = proxy_apply(deb_fn, ctx.js_val.share(), a_deb)
+    var d_one = List<JsVal>.new(); d_one.push(JsVal.of_str("one"))
+    var _u10 = proxy_apply(deb.share(), JsVal.of_undefined(), d_one)
+    var d_two = List<JsVal>.new(); d_two.push(JsVal.of_str("two"))
+    var _u11 = proxy_apply(deb.share(), JsVal.of_undefined(), d_two)
+    timer_advance_ms(5i64)
+    var deb_mid = clone_str_arr(deb_calls.share())
+    timer_advance_ms(10i64)
+    var deb_after = clone_str_arr(deb_calls.share())
+    var d_st = List<JsVal>.new(); d_st.push(JsVal.of_str("stale"))
+    var _u12 = proxy_apply(deb.share(), JsVal.of_undefined(), d_st)
+    var _df_ctx = ctx.fiber().dispose()
+    drain_microtasks()
+    var d_ad = List<JsVal>.new(); d_ad.push(JsVal.of_str("after_dispose"))
+    var _u13 = proxy_apply(deb, JsVal.of_undefined(), d_ad)
+    timer_advance_ms(20i64)
+
+    var p2 = JsVal.of_object()
+    p2.set_str("thr_immediate", thr_immediate)
+    p2.set_str("thr_trailing", thr_trailing)
+    p2.set_str("thr_after_dispose", thr_calls)
+    p2.set_str("thr_no_trailing", nt_calls)
+    p2.set_str("deb_mid", deb_mid)
+    p2.set_str("deb_after", deb_after)
+    p2.set_str("deb_final", deb_calls)
+    p2.set_str("active_final", JsVal.of_int(timer_active_count()))
+    emit_trace(c, 2, "throttle_debounce_and_disposal", p2)
+
+    emit_case_pass(c)
+}
+
+fn make_msg(id int, name Str, kind Str, ts int, args JsVal) JsVal {
+    var m = JsVal.of_object()
+    m.set_str("id", JsVal.of_int(id))
+    m.set_str("name", JsVal.of_str(name))
+    m.set_str("type", JsVal.of_str(kind))
+    m.set_str("ts", JsVal.of_int(ts))
+    m.set_str("meta", JsVal.of_object())
+    m.set_str("args", args)
+    return m
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_logger_console_shared_and_node"
+    set_console_clock_ms(1000i64)
+
+    var ctx = Context.new()
+    var cfg_l = JsVal.of_object()
+    cfg_l.set_str("colors", JsVal.of_bool(false))
+    cfg_l.set_str("showTime", JsVal.of_str("--- "))
+    cfg_l.set_str("showDiff", JsVal.of_bool(true))
+    var lbl_l = JsVal.of_object()
+    lbl_l.set_str("width", JsVal.of_int(6))
+    lbl_l.set_str("margin", JsVal.of_int(1))
+    lbl_l.set_str("align", JsVal.of_str("left"))
+    cfg_l.set_str("label", lbl_l)
+
+    var exp_l = BaseConsoleExporter.new(ctx, cfg_l)
+    var l_args = JsVal.of_array()
+    l_args.arr_push(JsVal.of_str("line1\nline2"))
+    l_args.arr_push(JsVal.of_int(7))
+    var left_out = exp_l.render(make_msg(1, "app", "info", 1250, l_args))
+    var _dl = ctx.fiber().dispose()
+    drain_microtasks()
+
+    var ctx_r = Context.new()
+    set_console_clock_ms(1000i64)
+    var cfg_r = JsVal.of_object()
+    cfg_r.set_str("colors", JsVal.of_int(2))
+    cfg_r.set_str("showTime", JsVal.of_str(""))
+    cfg_r.set_str("showDiff", JsVal.of_bool(true))
+    var lbl_r = JsVal.of_object()
+    lbl_r.set_str("width", JsVal.of_int(6))
+    lbl_r.set_str("margin", JsVal.of_int(2))
+    lbl_r.set_str("align", JsVal.of_str("right"))
+    cfg_r.set_str("label", lbl_r)
+    var exp_r = BaseConsoleExporter.new(ctx_r, cfg_r)
+    var r_args = JsVal.of_array()
+    r_args.arr_push(JsVal.of_str("warned"))
+    var right_out = exp_r.render(make_msg(2, "ui", "warn", 1500, r_args))
+    var _dr = ctx_r.fiber().dispose()
+    drain_microtasks()
+
+    var sc_ctor = BaseConsoleExporter.ctor()
+    var p1 = JsVal.of_object()
+    p1.set_str("exporter_name", sc_ctor.get_str("name"))
+    p1.set_str("has_config_schema", JsVal.of_bool(sc_ctor.get_str("Config").tag() == 6))
+    p1.set_str("left_rendered", JsVal.of_str(left_out))
+    p1.set_str("right_rendered", JsVal.of_str(right_out))
+    emit_trace(c, 1, "shared_config_render_align_diff_multiline", p1)
+
+    // Step 2: NodeConsoleExporter with inspect_formatter & console sink
+    var captured = JsVal.of_array()
+    set_console_sink(mk_cb("capture_log", captured.share()))
+
+    var ctx_n = Context.new()
+    var cfg_n = JsVal.of_object()
+    cfg_n.set_str("colors", JsVal.of_int(0))
+    cfg_n.set_str("showTime", JsVal.of_str(""))
+    cfg_n.set_str("showDiff", JsVal.of_bool(false))
+    var pn = ctx_n.plugin(NodeConsoleExporter.ctor(), cfg_n)
+    drain_microtasks()
+    var _psn = pn.await_settled()
+    drain_microtasks()
+
+    var lg_svc = proxy_get(ctx_n.js_val.share(), JsKey.str("logger"), ctx_n.js_val.share())
+    var lga = List<JsVal>.new(); lga.push(JsVal.of_str("node"))
+    var lg_n = proxy_apply(lg_svc.share(), JsVal.of_undefined(), lga)
+    var info_fn = proxy_get(lg_n.share(), JsKey.str("info"), lg_n.share())
+
+    var obj1 = JsVal.of_object()
+    obj1.set_str("a", JsVal.of_int(1))
+    obj1.set_str("b", JsVal.of_str("hi"))
+    var arr1 = JsVal.of_array()
+    arr1.arr_push(JsVal.of_int(1))
+    arr1.arr_push(JsVal.of_bool(true))
+    arr1.arr_push(JsVal.of_null())
+
+    var ia1 = List<JsVal>.new()
+    ia1.push(JsVal.of_str("obj=%o arr=%O"))
+    ia1.push(obj1)
+    ia1.push(arr1)
+    var _ui1 = proxy_apply(info_fn, lg_n, ia1)
+
+    var logged_count = captured.arr_len()
+    var first_log = ""
+    if logged_count > 0 { first_log = captured.arr_get(0).as_str() }
+
+    var plain_o = JsVal.of_object()
+    plain_o.set_str("k", JsVal.of_str("v"))
+    plain_o.set_str("n", JsVal.of_int(3))
+    var tgt_p = JsVal.of_object(); tgt_p.set_str("colors", JsVal.of_bool(false))
+    var fmt_plain = inspect_formatter(plain_o, tgt_p)
+
+    var col_o = JsVal.of_object()
+    col_o.set_str("k", JsVal.of_str("v"))
+    var tgt_c = JsVal.of_object(); tgt_c.set_str("colors", JsVal.of_int(2))
+    var fmt_colored = inspect_formatter(col_o, tgt_c)
+
+    var _dn = ctx_n.fiber().dispose()
+    drain_microtasks()
+
+    var lg_n2 = proxy_apply(lg_svc, JsVal.of_undefined(), lga)
+    var info_fn2 = proxy_get(lg_n2.share(), JsKey.str("info"), lg_n2.share())
+    var ia2 = List<JsVal>.new(); ia2.push(JsVal.of_str("after_dispose"))
+    var _ui2 = proxy_apply(info_fn2, lg_n2, ia2)
+    var count_after_dispose = captured.arr_len()
+
+    reset_console_sink()
+    reset_console_clock()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("logged_count", JsVal.of_int(logged_count))
+    p2.set_str("first_log", JsVal.of_str(first_log))
+    p2.set_str("fmt_plain", JsVal.of_str(fmt_plain))
+    p2.set_str("fmt_colored", JsVal.of_str(fmt_colored))
+    p2.set_str("count_after_dispose", JsVal.of_int(count_after_dispose))
+    emit_trace(c, 2, "node_exporter_inspect_and_console_sink", p2)
+
+    emit_case_pass(c)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_logger_console_browser_and_lifecycle"
+    var calls = JsVal.of_array()
+    set_console_sink(mk_cb("capture_browser", calls.share()))
+
+    var ctx = Context.new()
+    var cfg = JsVal.of_object()
+    cfg.set_str("showTime", JsVal.of_str(""))
+    cfg.set_str("showDiff", JsVal.of_bool(false))
+    var pb = ctx.plugin(BrowserConsoleExporter.ctor(), cfg)
+    drain_microtasks()
+    var _psb = pb.await_settled()
+    drain_microtasks()
+
+    var icfg = JsVal.of_object()
+    icfg.set_str("level", JsVal.of_int(3))
+    var ic = ctx.intercept("logger", icfg)
+    var lg_svc = proxy_get(ic.js_val.share(), JsKey.str("logger"), ic.js_val.share())
+    var la = List<JsVal>.new(); la.push(JsVal.of_str("ui"))
+    var lg = proxy_apply(lg_svc, JsVal.of_undefined(), la)
+
+    var ea = List<JsVal>.new(); ea.push(JsVal.of_str("boom")); ea.push(JsVal.of_int(1))
+    var _u1 = proxy_apply(proxy_get(lg.share(), JsKey.str("error"), lg.share()), lg.share(), ea)
+    var xo = JsVal.of_object(); xo.set_str("x", JsVal.of_int(2))
+    var wa = List<JsVal>.new(); wa.push(JsVal.of_str("caution")); wa.push(xo)
+    var _u2 = proxy_apply(proxy_get(lg.share(), JsKey.str("warn"), lg.share()), lg.share(), wa)
+    var ia = List<JsVal>.new(); ia.push(JsVal.of_str("ready")); ia.push(JsVal.of_bool(true))
+    var _u3 = proxy_apply(proxy_get(lg.share(), JsKey.str("info"), lg.share()), lg.share(), ia)
+    var da = List<JsVal>.new(); da.push(JsVal.of_str("trace")); da.push(JsVal.of_str("d"))
+    var _u4 = proxy_apply(proxy_get(lg.share(), JsKey.str("debug"), lg.share()), lg.share(), da)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("call_count", JsVal.of_int(calls.arr_len()))
+    p1.set_str("calls", calls.share())
+    emit_trace(c, 1, "browser_exporter_method_routing_and_args", p1)
+
+    // Step 2: inherited render + dispose cleanup
+    var ext_ctx = ctx.extend(JsVal.of_object())
+    var cfg2 = JsVal.of_object()
+    cfg2.set_str("colors", JsVal.of_bool(false))
+    cfg2.set_str("showTime", JsVal.of_str(""))
+    cfg2.set_str("showDiff", JsVal.of_bool(false))
+    var bexp = BrowserConsoleExporter.new(ext_ctx, cfg2)
+    var r_args = JsVal.of_array(); r_args.arr_push(JsVal.of_str("ok"))
+    var inherited_render = bexp.render(make_msg(9, "ui", "info", 100, r_args))
+
+    var count_before_disp = calls.arr_len()
+    var _df = ctx.fiber().dispose()
+    drain_microtasks()
+
+    var r_lg_svc = proxy_get(ctx.js_val.share(), JsKey.str("logger"), ctx.js_val.share())
+    var r_lg = proxy_apply(r_lg_svc, JsVal.of_undefined(), la)
+    var ad = List<JsVal>.new(); ad.push(JsVal.of_str("ignored_after_dispose"))
+    var _u5 = proxy_apply(proxy_get(r_lg.share(), JsKey.str("info"), r_lg.share()), r_lg, ad)
+
+    reset_console_sink()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("inherited_render", JsVal.of_str(inherited_render))
+    p2.set_str("added_after_dispose", JsVal.of_int(calls.arr_len() - count_before_disp))
+    emit_trace(c, 2, "browser_exporter_dispose_and_multi_exporter_parity", p2)
+
+    emit_case_pass(c)
+}
+
+fn main() int {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

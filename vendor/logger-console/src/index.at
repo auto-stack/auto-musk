@@ -1,0 +1,263 @@
+// Pure Auto Node console exporter mirrored from deepseek-harness
+// `vendor/logger-console/src/index.ts` (blob 3ed272a9eca45f1f50b1b571c1e202b24eeec0cc)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+pub use console_shared.ConsoleExporter as BaseConsoleExporter
+pub use console_shared.LabelStyle
+pub use console_shared.emit_console_call
+pub use console_shared.render_console_message
+pub use console_shared.reset_console_clock
+pub use console_shared.reset_console_sink
+pub use console_shared.set_console_clock_ms
+pub use console_shared.set_console_sink
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use console_shared.init_shared_console_exporter
+
+var _stdout_color_level int = 0
+
+/// Configure the simulated `supports-color` stdout level (`0..3`) for Node `ConsoleExporter`.
+pub fn set_stdout_color_level(level int) void {
+    _stdout_color_level = level
+}
+
+/// Reset the simulated `supports-color` stdout level to non-TTY default `0`.
+pub fn reset_stdout_color_level() void {
+    _stdout_color_level = 0
+}
+
+fn ansi_wrap(colored bool, code Str, text Str) Str {
+    if !colored { return text }
+    return "\u{001B}[" + code + "m" + text + "\u{001B}[39m"
+}
+
+fn escape_single_quoted(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "'" { out = out + "\\'" }
+        else if ch == "\\" { out = out + "\\\\" }
+        else if ch == "\n" { out = out + "\\n" }
+        else if ch == "\r" { out = out + "\\r" }
+        else if ch == "\t" { out = out + "\\t" }
+        else { out = out + ch }
+        i = i + 1
+    }
+    return "'" + out + "'"
+}
+
+fn seen_contains(seen List<JsVal>, val JsVal) bool {
+    var i = 0
+    while i < seen.len() {
+        if seen.get(i).share().same_ref(val.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn inspect_value(val JsVal, colored bool, seen List<JsVal>) Str {
+    var t = val.tag()
+    if t == 0 {
+        return ansi_wrap(colored, "90", "undefined")
+    }
+    if t == 1 {
+        return ansi_wrap(colored, "1", "null")
+    }
+    if t == 2 {
+        if val.as_bool() { return ansi_wrap(colored, "33", "true") }
+        return ansi_wrap(colored, "33", "false")
+    }
+    if t == 3 {
+        return ansi_wrap(colored, "33", val.as_int().to(Str))
+    }
+    if t == 13 {
+        return ansi_wrap(colored, "33", js_number_to_string(val.as_f64()))
+    }
+    if t == 10 {
+        return ansi_wrap(colored, "33", "NaN")
+    }
+    if t == 11 {
+        return ansi_wrap(colored, "33", "-0")
+    }
+    if t == 14 {
+        return ansi_wrap(colored, "33", "Infinity")
+    }
+    if t == 15 {
+        return ansi_wrap(colored, "33", "-Infinity")
+    }
+    if t == 4 {
+        return ansi_wrap(colored, "32", escape_single_quoted(val.as_str()))
+    }
+    if t == 7 {
+        return ansi_wrap(colored, "36", "[Function]")
+    }
+    if t == 5 || t == 9 {
+        if seen_contains(seen, val.share()) {
+            return ansi_wrap(colored, "36", "[Circular]")
+        }
+        var next_seen = List<JsVal>.new()
+        var si = 0
+        while si < seen.len() {
+            next_seen.push(seen.get(si).share())
+            si = si + 1
+        }
+        next_seen.push(val.share())
+        var n = val.arr_len()
+        if n == 0 { return "[]" }
+        var parts = ""
+        var i = 0
+        while i < n {
+            if i > 0 { parts = parts + ", " }
+            parts = parts + inspect_value(val.arr_get(i), colored, next_seen)
+            i = i + 1
+        }
+        return "[ " + parts + " ]"
+    }
+    if t != 6 {
+        return ansi_wrap(colored, "1", "null")
+    }
+    if seen_contains(seen, val.share()) {
+        return ansi_wrap(colored, "36", "[Circular]")
+    }
+    var next_seen = List<JsVal>.new()
+    var si = 0
+    while si < seen.len() {
+        next_seen.push(seen.get(si).share())
+        si = si + 1
+    }
+    next_seen.push(val.share())
+    var ks = val.own_enumerable_string_keys()
+    if ks.len() == 0 { return "{}" }
+    var parts = ""
+    var i = 0
+    while i < ks.len() {
+        if i > 0 { parts = parts + ", " }
+        var k = ks.get(i).clone()
+        parts = parts + k + ": " + inspect_value(val.get_str(k), colored, next_seen)
+        i = i + 1
+    }
+    return "{ " + parts + " }"
+}
+
+/// Pure Auto single-line object/value inspect formatter mirroring Node `util.inspect(..., { compact: true, depth: Infinity, breakLength: Infinity })`.
+pub fn inspect_formatter(value JsVal, target JsVal) Str {
+    var col_v = target.get_str("colors")
+    var colored = !col_v.is_falsy()
+    return inspect_value(value, colored, List<JsVal>.new())
+}
+
+type NodeConsoleCallable as JsCallable {
+    pub op Str
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var op = .op.clone()
+        if op == "inspect" {
+            var v = JsVal.of_undefined()
+            var tgt = JsVal.of_object()
+            if args.len() > 0 { v = args.get(0).share() }
+            if args.len() > 1 { tgt = args.get(1).share() }
+            return JsVal.of_str(inspect_formatter(v, tgt))
+        }
+        if op == "getDefaults" {
+            var base_def = proxy_apply(proxy_get(BaseConsoleExporter.prototype_js(), JsKey.str("getDefaults"), this_arg.share()), this_arg, List<JsVal>.new())
+            base_def.set_str("colors", JsVal.of_int(_stdout_color_level))
+            return base_def
+        }
+        if op == "ctor" {
+            var fmts = JsVal.of_object()
+            var ifn = mk_ncb("inspect")
+            fmts.set_str("o", ifn.share())
+            fmts.set_str("O", ifn)
+            this_arg.set_str("formatters", fmts)
+            var ctx_js = args.get(0).share()
+            var cfg = JsVal.of_object()
+            if args.len() > 1 && args.get(1).tag() == 6 { cfg = args.get(1).share() }
+            return init_shared_console_exporter(this_arg, ctx_js, cfg)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        return NodeConsoleCallable { op: .op.clone() }
+    }
+}
+
+fn mk_ncb(op Str) JsVal {
+    var cb JsCallable = NodeConsoleCallable { op: op.clone() }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+var _node_proto_box List<JsVal> = List<JsVal>.new()
+var _node_ctor_box List<JsVal> = List<JsVal>.new()
+
+/// Node console exporter (`vendor/logger-console/src/index.ts`).
+pub type ConsoleExporter {
+    pub js_val JsVal
+
+    static fn prototype_js() JsVal {
+        if _node_proto_box.len() == 0 {
+            var p = JsVal.of_object_with_proto(BaseConsoleExporter.prototype_js())
+            p.set_str("getDefaults", mk_ncb("getDefaults"))
+            _node_proto_box.push(p.move)
+        }
+        return _node_proto_box.get(0).share()
+    }
+
+    static fn ctor() JsVal {
+        if _node_ctor_box.len() == 0 {
+            var proto = ConsoleExporter.prototype_js()
+            var cb JsCallable = NodeConsoleCallable { op: "ctor" }
+            var c = register_js_function("ConsoleExporter", 1, true, proto.share(), cb)
+            proto.set_str("constructor", c.share())
+            c.set_str("name", JsVal.of_str("logger-console"))
+            c.set_str("Config", BaseConsoleExporter.ctor().get_str("Config"))
+            _node_ctor_box.push(c.move)
+        }
+        return _node_ctor_box.get(0).share()
+    }
+
+    static fn from_js(js_val JsVal) ConsoleExporter {
+        return ConsoleExporter { js_val: js_val }
+    }
+
+    static fn new(ctx Context, config JsVal) ConsoleExporter {
+        var self_obj = JsVal.of_object_with_proto(ConsoleExporter.prototype_js())
+        var fmts = JsVal.of_object()
+        var ifn = mk_ncb("inspect")
+        fmts.set_str("o", ifn.share())
+        fmts.set_str("O", ifn)
+        self_obj.set_str("formatters", fmts)
+        var inst = init_shared_console_exporter(self_obj, ctx.js_val.share(), config)
+        return ConsoleExporter { js_val: inst }
+    }
+
+    fn get_defaults() JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("getDefaults"), .js_val.share())
+        return proxy_apply(f, .js_val.share(), List<JsVal>.new())
+    }
+
+    fn render(message JsVal) Str {
+        var f = proxy_get(.js_val.share(), JsKey.str("render"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(message)
+        return proxy_apply(f, .js_val.share(), args).as_str()
+    }
+
+    fn export_msg(message JsVal) void {
+        var f = proxy_get(.js_val.share(), JsKey.str("export"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(message)
+        var _u = proxy_apply(f, .js_val.share(), args)
+    }
+}

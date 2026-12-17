@@ -1,0 +1,438 @@
+// Pure Auto shared console log exporter mirrored from deepseek-harness
+// `vendor/logger-console/src/shared.ts` (blob 942bc54746bdbc8e88cc45eb8519cafa73445085)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsDate
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.format as time_format
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cosmokit.index.template as time_template
+use schemastery.index.Schema
+use schemastery.index.schema_boolean
+use schemastery.index.schema_const
+use schemastery.index.schema_dict
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_union
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.logger_code
+use cordis.index.logger_color
+use cordis.index.logger_format
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+var _sink_box List<JsVal> = List<JsVal>.new()
+var _console_clock_has bool = false
+var _console_clock_ms i64 = 0i64
+
+/// Install a pure-Auto test console sink `fn(method, ...args)` replacing stdout printing.
+pub fn set_console_sink(sink_fn JsVal) void {
+    _sink_box = List<JsVal>.new()
+    if sink_fn.tag() == 7 {
+        _sink_box.push(sink_fn)
+    }
+}
+
+/// Restore default stdout console output.
+pub fn reset_console_sink() void {
+    _sink_box = List<JsVal>.new()
+}
+
+/// Override the shared exporter timestamp/clock in milliseconds for deterministic tests.
+pub fn set_console_clock_ms(ms i64) void {
+    _console_clock_has = true
+    _console_clock_ms = ms
+}
+
+/// Clear any test clock override.
+pub fn reset_console_clock() void {
+    _console_clock_has = false
+    _console_clock_ms = 0i64
+}
+
+/// Emit a console call `(method, args)` to the installed sink, or print when unset.
+pub fn emit_console_call(method Str, args List<JsVal>) void {
+    if _sink_box.len() > 0 {
+        var sfn = _sink_box.get(0).share()
+        var call_args = List<JsVal>.new()
+        call_args.push(JsVal.of_str(method))
+        var i = 0
+        while i < args.len() {
+            call_args.push(args.get(i).share())
+            i = i + 1
+        }
+        var _u = proxy_apply(sfn, JsVal.of_undefined(), call_args)
+        return
+    }
+    if args.len() > 0 {
+        print(args.get(0).as_str())
+    }
+}
+
+fn current_console_clock_ms() i64 {
+    if _console_clock_has {
+        return _console_clock_ms
+    }
+    return 0i64
+}
+
+fn upper_char(ch Str) Str {
+    if ch == "a" { return "A" }
+    if ch == "b" { return "B" }
+    if ch == "c" { return "C" }
+    if ch == "d" { return "D" }
+    if ch == "e" { return "E" }
+    if ch == "f" { return "F" }
+    if ch == "g" { return "G" }
+    if ch == "h" { return "H" }
+    if ch == "i" { return "I" }
+    if ch == "j" { return "J" }
+    if ch == "k" { return "K" }
+    if ch == "l" { return "L" }
+    if ch == "m" { return "M" }
+    if ch == "n" { return "N" }
+    if ch == "o" { return "O" }
+    if ch == "p" { return "P" }
+    if ch == "q" { return "Q" }
+    if ch == "r" { return "R" }
+    if ch == "s" { return "S" }
+    if ch == "t" { return "T" }
+    if ch == "u" { return "U" }
+    if ch == "v" { return "V" }
+    if ch == "w" { return "W" }
+    if ch == "x" { return "X" }
+    if ch == "y" { return "Y" }
+    if ch == "z" { return "Z" }
+    return ch
+}
+
+fn repeat_spaces(n int) Str {
+    var out = ""
+    var i = 0
+    while i < n {
+        out = out + " "
+        i = i + 1
+    }
+    return out
+}
+
+fn pad_start_spaces(s Str, target_len int) Str {
+    var cur = str_to_utf16(s.clone()).len()
+    if cur >= target_len { return s }
+    return repeat_spaces(target_len - cur) + s
+}
+
+fn pad_end_spaces(s Str, target_len int) Str {
+    var cur = str_to_utf16(s.clone()).len()
+    if cur >= target_len { return s }
+    return s + repeat_spaces(target_len - cur)
+}
+
+fn replace_newlines(s Str, indent_str Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "\n" {
+            out = out + "\n" + indent_str
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn to_f64_or_zero(v JsVal) f64 {
+    if v.tag() == 3 { return v.as_int().to(f64) }
+    if v.tag() == 13 { return v.as_f64() }
+    return 0.0d
+}
+
+fn color_level_from_val(v JsVal) int {
+    if v.is_falsy() { return 0 }
+    if v.tag() == 3 { return v.as_int() }
+    if v.tag() == 13 { return v.as_f64().to(int) }
+    if v.tag() == 2 && v.as_bool() { return 1 }
+    return 0
+}
+
+fn copy_own_props(dst JsVal, src JsVal) void {
+    if src.tag() != 6 { return }
+    var ks = src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        dst.set_str(k.clone(), src.get_str(k))
+        i = i + 1
+    }
+}
+
+/// Render one cordis `Message` using a `ConsoleExporter`-compatible receiver object.
+pub fn render_console_message(exporter JsVal, message JsVal) Str {
+    var msg_type = message.get_str("type").as_str()
+    var head_ch = " "
+    if msg_type.len() > 0 { head_ch = upper_char(msg_type.slice(0, 1).to(Str)) }
+    var prefix = "[" + head_ch + "]"
+
+    var label_cfg = exporter.get_str("label")
+    var margin = 1
+    var width = 0
+    var align = ""
+    if label_cfg.tag() == 6 {
+        var mv = label_cfg.get_str("margin")
+        if mv.tag() == 3 { margin = mv.as_int() }
+        else if mv.tag() == 13 { margin = mv.as_f64().to(int) }
+        var wv = label_cfg.get_str("width")
+        if wv.tag() == 3 { width = wv.as_int() }
+        else if wv.tag() == 13 { width = wv.as_f64().to(int) }
+        var av = label_cfg.get_str("align")
+        if av.tag() == 4 { align = av.as_str() }
+    }
+    var space = repeat_spaces(margin)
+    var indent = 3 + space.len()
+    var output = ""
+
+    var show_time_v = exporter.get_str("showTime")
+    var show_time = ""
+    if show_time_v.tag() == 4 { show_time = show_time_v.as_str() }
+    if show_time != "" {
+        indent = indent + str_to_utf16(show_time.clone()).len()
+        var dt_str = time_template(show_time, JsDate.from_ms(current_console_clock_ms()))
+        output = output + logger_color(exporter.share(), 8, JsVal.of_str(dt_str), "")
+    }
+
+    var msg_name = message.get_str("name").as_str()
+    var cols_lv = color_level_from_val(exporter.get_str("colors"))
+    var code = logger_code(msg_name.clone(), cols_lv)
+    var label_str = logger_color(exporter.share(), code, JsVal.of_str(msg_name.clone()), ";1")
+    var label_len = str_to_utf16(label_str.clone()).len()
+    var name_len = str_to_utf16(msg_name).len()
+    var pad_len = width + label_len - name_len
+    if align == "right" {
+        output = output + pad_start_spaces(label_str, pad_len) + space + prefix + space
+        indent = indent + width + space.len()
+    } else {
+        output = output + prefix + space + pad_end_spaces(label_str, pad_len) + space
+    }
+
+    var body = logger_format(exporter.share(), message.share())
+    output = output + replace_newlines(body, repeat_spaces(indent))
+
+    var sd_v = exporter.get_str("showDiff")
+    var show_diff = !sd_v.is_falsy()
+    var ts_prev_v = exporter.get_str("timestamp")
+    var prev_falsy = ts_prev_v.is_falsy()
+    var has_ts = !prev_falsy && to_f64_or_zero(ts_prev_v.share()) != 0.0d
+    var msg_ts = message.get_str("ts")
+    if show_diff && has_ts {
+        var diff = to_f64_or_zero(msg_ts.share()) - to_f64_or_zero(ts_prev_v)
+        output = output + logger_color(exporter.share(), code, JsVal.of_str(" +" + time_format(diff)), "")
+    }
+    exporter.set_str("timestamp", msg_ts)
+    return output
+}
+
+var _shared_cfg_box List<Schema> = List<Schema>.new()
+
+/// Initialize a `ConsoleExporter` subclass instance with defaults, config merge, timestamp, and exporter registration.
+pub fn init_shared_console_exporter(self_obj JsVal, ctx_js JsVal, cfg JsVal) JsVal {
+    var def_fn = proxy_get(self_obj.share(), JsKey.str("getDefaults"), self_obj.share())
+    var defs = proxy_apply(def_fn, self_obj.share(), List<JsVal>.new())
+    self_obj.set_str("ctx", ctx_js.share())
+    copy_own_props(self_obj.share(), defs)
+    copy_own_props(self_obj.share(), cfg)
+    var ts = current_console_clock_ms()
+    self_obj.set_str("timestamp", JsVal.of_int(ts.to(int)))
+    if is_nullable(self_obj.get_str("formatters")) {
+        self_obj.set_str("formatters", JsVal.of_object())
+    }
+    var lg_js = proxy_get(ctx_js.share(), JsKey.str("logger"), ctx_js.share())
+    var exp_fn = proxy_get(lg_js.share(), JsKey.str("exporter"), lg_js.share())
+    var eargs = List<JsVal>.new()
+    eargs.push(self_obj.share())
+    var _u = proxy_apply(exp_fn, lg_js, eargs)
+    return self_obj
+}
+
+type SharedConsoleCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var op = .op.clone()
+        var _st = .state.share()
+        if op == "ctor" {
+            var ctx_js = args.get(0).share()
+            var cfg = JsVal.of_object()
+            if args.len() > 1 && args.get(1).tag() == 6 { cfg = args.get(1).share() }
+            return init_shared_console_exporter(this_arg, ctx_js, cfg)
+        }
+        if op == "getDefaults" {
+            var d = JsVal.of_object()
+            d.set_str("colors", JsVal.of_bool(false))
+            d.set_str("showTime", JsVal.of_str("yyyy-MM-dd hh:mm:ss "))
+            d.set_str("showDiff", JsVal.of_bool(false))
+            return d
+        }
+        if op == "export" {
+            var msg = JsVal.of_object()
+            if args.len() > 0 { msg = args.get(0).share() }
+            var render_fn = proxy_get(this_arg.share(), JsKey.str("render"), this_arg.share())
+            var rargs = List<JsVal>.new()
+            rargs.push(msg)
+            var rendered = proxy_apply(render_fn, this_arg, rargs)
+            var cargs = List<JsVal>.new()
+            cargs.push(rendered)
+            emit_console_call("log", cargs)
+            return JsVal.of_undefined()
+        }
+        if op == "render" {
+            var msg = JsVal.of_object()
+            if args.len() > 0 { msg = args.get(0).share() }
+            return JsVal.of_str(render_console_message(this_arg, msg))
+        }
+        if op == "cfg_std_validate" {
+            var item = JsVal.of_undefined()
+            if args.len() > 0 { item = args.get(0).share() }
+            var sc = ConsoleExporter.config_schema()
+            var rr = sc.standard().validate(item)
+            var out = JsVal.of_object()
+            if rr.ok {
+                out.set_str("value", rr.value.share())
+            } else {
+                var iss = JsVal.of_array()
+                out.set_str("issues", iss)
+            }
+            return out
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        return SharedConsoleCallable { op: .op.clone(), state: .state.share() }
+    }
+}
+
+/// Register the `~standard` validation contract on a `ConsoleExporter.Config` schema.
+pub fn attach_standard_validate(sc Schema) JsVal {
+    var cb JsCallable = SharedConsoleCallable { op: "cfg_std_validate", state: JsVal.of_undefined() }
+    var vfn = register_js_function("validate", 0, false, JsVal.of_undefined(), cb)
+    var std_obj = JsVal.of_object()
+    std_obj.set_str("version", JsVal.of_int(1))
+    std_obj.set_str("vendor", JsVal.of_str("schemastery"))
+    std_obj.set_str("validate", vfn)
+    var raw = sc.raw.share()
+    raw.set_str("~standard", std_obj)
+    return raw
+}
+
+var _shared_proto_box List<JsVal> = List<JsVal>.new()
+var _shared_ctor_box List<JsVal> = List<JsVal>.new()
+
+/// Label styling configuration for console exporter labels.
+pub type LabelStyle {
+    pub has_width bool
+    pub width int
+    pub has_margin bool
+    pub margin int
+    pub has_align bool
+    pub align Str
+}
+
+/// Shared console exporter (`vendor/logger-console/src/shared.ts`).
+pub type ConsoleExporter {
+    pub js_val JsVal
+
+    static fn config_schema() Schema {
+        if _shared_cfg_box.len() == 0 {
+            var u_colors = List<JsVal>.new()
+            u_colors.push(schema_const(JsVal.of_bool(false)).raw)
+            u_colors.push(schema_number().raw)
+
+            var u_align = List<JsVal>.new()
+            u_align.push(schema_const(JsVal.of_str("left")).raw)
+            u_align.push(schema_const(JsVal.of_str("right")).raw)
+
+            var label_fields = JsVal.of_object()
+            label_fields.set_str("width", schema_number().raw)
+            label_fields.set_str("margin", schema_number().raw)
+            label_fields.set_str("align", schema_union(u_align).raw)
+
+            var cfg_fields = JsVal.of_object()
+            cfg_fields.set_str("colors", schema_union(u_colors).raw)
+            cfg_fields.set_str("maxLength", schema_number().raw)
+            cfg_fields.set_str("levels", schema_dict(schema_number().raw).raw)
+            cfg_fields.set_str("showDiff", schema_boolean().default_val(JsVal.of_bool(false)).raw)
+            cfg_fields.set_str("showTime", schema_string().default_val(JsVal.of_str("yyyy-MM-dd hh:mm:ss ")).raw)
+            cfg_fields.set_str("label", schema_object(label_fields).raw)
+
+            var sc = schema_object(cfg_fields)
+            _shared_cfg_box.push(sc.move)
+        }
+        return Schema { raw: _shared_cfg_box.get(0).raw.share(), uid_val: _shared_cfg_box.get(0).uid_val }
+    }
+
+    static fn prototype_js() JsVal {
+        if _shared_proto_box.len() == 0 {
+            var p = JsVal.of_object()
+            var cb_def JsCallable = SharedConsoleCallable { op: "getDefaults", state: JsVal.of_undefined() }
+            var cb_exp JsCallable = SharedConsoleCallable { op: "export", state: JsVal.of_undefined() }
+            var cb_ren JsCallable = SharedConsoleCallable { op: "render", state: JsVal.of_undefined() }
+            p.set_str("getDefaults", register_js_function("getDefaults", 0, false, JsVal.of_undefined(), cb_def))
+            p.set_str("export", register_js_function("export", 0, false, JsVal.of_undefined(), cb_exp))
+            p.set_str("render", register_js_function("render", 0, false, JsVal.of_undefined(), cb_ren))
+            _shared_proto_box.push(p.move)
+        }
+        return _shared_proto_box.get(0).share()
+    }
+
+    static fn ctor() JsVal {
+        if _shared_ctor_box.len() == 0 {
+            var proto = ConsoleExporter.prototype_js()
+            var cb_ctor JsCallable = SharedConsoleCallable { op: "ctor", state: JsVal.of_undefined() }
+            var c = register_js_function("ConsoleExporter", 1, true, proto.share(), cb_ctor)
+            proto.set_str("constructor", c.share())
+            c.set_str("name", JsVal.of_str("logger-console"))
+            c.set_str("Config", attach_standard_validate(ConsoleExporter.config_schema()))
+            _shared_ctor_box.push(c.move)
+        }
+        return _shared_ctor_box.get(0).share()
+    }
+
+    static fn from_js(js_val JsVal) ConsoleExporter {
+        return ConsoleExporter { js_val: js_val }
+    }
+
+    static fn new(ctx Context, config JsVal) ConsoleExporter {
+        var self_obj = JsVal.of_object_with_proto(ConsoleExporter.prototype_js())
+        var inst = init_shared_console_exporter(self_obj, ctx.js_val.share(), config)
+        return ConsoleExporter { js_val: inst }
+    }
+
+    fn get_defaults() JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("getDefaults"), .js_val.share())
+        return proxy_apply(f, .js_val.share(), List<JsVal>.new())
+    }
+
+    fn render(message JsVal) Str {
+        var f = proxy_get(.js_val.share(), JsKey.str("render"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(message)
+        return proxy_apply(f, .js_val.share(), args).as_str()
+    }
+
+    fn export_msg(message JsVal) void {
+        var f = proxy_get(.js_val.share(), JsKey.str("export"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(message)
+        var _u = proxy_apply(f, .js_val.share(), args)
+    }
+}

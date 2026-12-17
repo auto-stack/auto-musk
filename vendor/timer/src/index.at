@@ -1,0 +1,620 @@
+// Pure Auto Cordis timer service mirrored from deepseek-harness
+// `vendor/timer/src/index.ts` (blob 8d133e5c7ffab583e4612d51217d203b7913de72)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Pure Auto builds have no host Node `setTimeout`/`setInterval` event loop, so scheduling
+// delegates to an internal deterministic virtual timer queue (`timer_advance_ms` /
+// `timer_set_clock_ms` / `timer_active_count`) preserving exact Cordis `fiber.effect`
+// ordering, `AsyncIterableIterator`, `throttle`, and `debounce` lifecycle semantics.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_property_str
+use cosmokit.index.is_nullable
+use cosmokit.index.js_get_prototype_of
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+
+var _clock_now_ms i64 = 0i64
+var _next_timer_id int = 1
+var _timers List<dynamic> = List<dynamic>.new()
+
+/// Current virtual timer clock in milliseconds.
+pub fn timer_now_ms() i64 {
+    return _clock_now_ms
+}
+
+/// Set the virtual timer clock in milliseconds.
+pub fn timer_set_clock_ms(ms i64) void {
+    _clock_now_ms = ms
+}
+
+/// Reset the virtual timer clock and clear all pending timers (test helper).
+pub fn timer_reset() void {
+    _clock_now_ms = 0i64
+    _next_timer_id = 1
+    _timers = List<dynamic>.new()
+}
+
+/// Return the number of active uncancelled timers currently scheduled.
+pub fn timer_active_count() int {
+    var count = 0
+    var i = 0
+    while i < _timers.len() {
+        var rec dynamic = _timers.get(i)
+        var c bool = rec.cancelled
+        if !c { count = count + 1 }
+        i = i + 1
+    }
+    return count
+}
+
+fn copy_js_args(src_raw dynamic) List<JsVal> {
+    var out = List<JsVal>.new()
+    var arr = JsVal { raw: src_raw }
+    if arr.tag() == 6 || arr.tag() == 5 {
+        var n = arr.arr_len()
+        var i = 0
+        while i < n {
+            out.push(arr.arr_get(i))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn pack_js_args(args List<JsVal>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < args.len() {
+        arr.arr_push(args.get(i).share())
+        i = i + 1
+    }
+    return arr
+}
+
+fn sched_timer_entry(is_interval bool, delay i64, cb JsVal, args List<JsVal>) int {
+    var d = delay
+    if d < 0i64 { d = 0i64 }
+    if is_interval && d <= 0i64 { d = 1i64 }
+    var tid = _next_timer_id
+    _next_timer_id = _next_timer_id + 1
+    var packed = pack_js_args(args)
+    var rec dynamic = {
+        "id": tid,
+        "is_interval": is_interval,
+        "fire_at": _clock_now_ms + d,
+        "delay": d,
+        "cb_raw": cb.raw,
+        "args_raw": packed.raw,
+        "cancelled": false
+    }
+    _timers.push(rec.move)
+    return tid
+}
+
+fn clear_timer_entry(tid int) void {
+    if tid <= 0 { return }
+    var i = 0
+    while i < _timers.len() {
+        var rec dynamic = _timers.get(i)
+        var cur_id int = rec.id
+        if cur_id == tid {
+            rec.cancelled = true
+            return
+        }
+        i = i + 1
+    }
+}
+
+/// Advance the virtual timer clock by `delta_ms` milliseconds, firing due timers in order.
+pub fn timer_advance_ms(delta_ms i64) void {
+    var step_delta = delta_ms
+    if step_delta < 0i64 { step_delta = 0i64 }
+    var target = _clock_now_ms + step_delta
+    while true {
+        var best_idx = -1
+        var best_fire i64 = 0i64
+        var best_id = 0
+        var i = 0
+        while i < _timers.len() {
+            var rec dynamic = _timers.get(i)
+            var c bool = rec.cancelled
+            if !c {
+                var fa i64 = rec.fire_at
+                var rid int = rec.id
+                if fa <= target {
+                    if best_idx < 0 || fa < best_fire || (fa == best_fire && rid < best_id) {
+                        best_idx = i
+                        best_fire = fa
+                        best_id = rid
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if best_idx < 0 {
+            break
+        }
+        _clock_now_ms = best_fire
+        var hit dynamic = _timers.get(best_idx)
+        var is_intv bool = hit.is_interval
+        var d i64 = hit.delay
+        if is_intv {
+            var next_step = d
+            if next_step <= 0i64 { next_step = 1i64 }
+            hit.fire_at = best_fire + next_step
+        } else {
+            hit.cancelled = true
+        }
+        var cb_raw dynamic = hit.cb_raw
+        var args_raw dynamic = hit.args_raw
+        var call_args = copy_js_args(args_raw)
+        var _res = proxy_apply(JsVal { raw: cb_raw }, JsVal.of_undefined(), call_args)
+        drain_microtasks()
+    }
+    _clock_now_ms = target
+    drain_microtasks()
+}
+
+fn delay_to_i64(v JsVal) i64 {
+    if v.tag() == 3 {
+        return v.as_int().to(i64)
+    }
+    if v.tag() == 13 {
+        return v.as_f64().to(i64)
+    }
+    return 0i64
+}
+
+fn ctx_from_js(ctx_js JsVal) Context {
+    var fib_js = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    var fib = Fiber.from_js(fib_js)
+    return Context { js_val: ctx_js, root_id: fib.root_id }
+}
+
+fn make_iter_result(is_done bool, value JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("done", JsVal.of_bool(is_done))
+    o.set_str("value", value)
+    return o
+}
+
+fn drain_queue_resolve(st JsVal, value JsVal) void {
+    var tasks = st.get_str("tasks")
+    var n = tasks.arr_len()
+    var i = 0
+    while i < n {
+        var t = tasks.arr_get(i)
+        var rfn = t.get_str("resolve")
+        var rargs = List<JsVal>.new()
+        rargs.push(make_iter_result(true, value.share()))
+        var _u = proxy_apply(rfn, JsVal.of_undefined(), rargs)
+        i = i + 1
+    }
+    st.set_str("tasks", JsVal.of_array())
+}
+
+fn drain_queue_reject(st JsVal, reason JsVal) void {
+    var tasks = st.get_str("tasks")
+    var n = tasks.arr_len()
+    var i = 0
+    while i < n {
+        var t = tasks.arr_get(i)
+        var rfn = t.get_str("reject")
+        var rargs = List<JsVal>.new()
+        rargs.push(reason.share())
+        var _u = proxy_apply(rfn, JsVal.of_undefined(), rargs)
+        i = i + 1
+    }
+    st.set_str("tasks", JsVal.of_array())
+}
+
+type TimerCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var op = .op.clone()
+        var st = .state.share()
+        if op == "ctor" {
+            var ctx_js = args.get(0).share()
+            var ctx = ctx_from_js(ctx_js.share())
+            var self_obj = Service.construct(this_arg, ctx, JsVal.of_str("timer"))
+            var mixins = JsVal.of_array()
+            mixins.arr_push(JsVal.of_str("timeout"))
+            mixins.arr_push(JsVal.of_str("interval"))
+            mixins.arr_push(JsVal.of_str("throttle"))
+            mixins.arr_push(JsVal.of_str("debounce"))
+            mixins.arr_push(JsVal.of_str("setTimeout"))
+            mixins.arr_push(JsVal.of_str("setInterval"))
+            var _dm = ctx.reflect().mixin(JsVal.of_str("timer"), mixins)
+            return self_obj
+        }
+        if op == "setTimeout" {
+            var fn_t = proxy_get(this_arg.share(), JsKey.str("timeout"), this_arg.share())
+            return proxy_apply(fn_t, this_arg, args)
+        }
+        if op == "setInterval" {
+            var fn_i = proxy_get(this_arg.share(), JsKey.str("interval"), this_arg.share())
+            return proxy_apply(fn_i, this_arg, args)
+        }
+        if op == "timeout" {
+            var cur_ctx_js = proxy_get(this_arg.share(), JsKey.str("ctx"), this_arg.share())
+            var cur_ctx = ctx_from_js(cur_ctx_js)
+            if args.len() > 0 && args.get(0).tag() == 7 {
+                var cb_fn = args.get(0).share()
+                var delay = 0i64
+                if args.len() > 1 { delay = delay_to_i64(args.get(1).share()) }
+                var box = JsVal.of_object()
+                box.set_str("cb", cb_fn)
+                box.set_str("delay", JsVal.of_int(delay.to(int)))
+                box.set_str("tid", JsVal.of_int(-1))
+                box.set_str("dispose", JsVal.of_undefined())
+                var eff = mk_tcb("t_cb_eff", box.share())
+                var disp = cur_ctx.fiber().effect(eff, "ctx.timeout()")
+                box.set_str("dispose", disp.share())
+                return disp
+            } else {
+                var delay = 0i64
+                if args.len() > 0 { delay = delay_to_i64(args.get(0).share()) }
+                var pvr = promise_with_resolvers()
+                var p = pvr.get_str("promise")
+                var res = pvr.get_str("resolve")
+                var rej = pvr.get_str("reject")
+                var box = JsVal.of_object()
+                box.set_str("delay", JsVal.of_int(delay.to(int)))
+                box.set_str("resolve", res)
+                box.set_str("reject", rej)
+                box.set_str("tid", JsVal.of_int(-1))
+                var eff = mk_tcb("t_pr_eff", box)
+                var disp = cur_ctx.fiber().effect(eff, "ctx.timeout()")
+                return promise_finally(p, disp)
+            }
+        }
+        if op == "t_cb_eff" {
+            var tick = mk_tcb("t_cb_tick", st.share())
+            var d = st.get_str("delay").as_int().to(i64)
+            var tid = sched_timer_entry(false, d, tick, List<JsVal>.new())
+            st.set_str("tid", JsVal.of_int(tid))
+            return mk_tcb("clear_only", st)
+        }
+        if op == "t_cb_tick" {
+            var disp = st.get_str("dispose")
+            if disp.tag() == 7 {
+                var _u = proxy_apply(disp, JsVal.of_undefined(), List<JsVal>.new())
+            }
+            var cb_fn = st.get_str("cb")
+            if cb_fn.tag() == 7 {
+                var _u2 = proxy_apply(cb_fn, JsVal.of_undefined(), List<JsVal>.new())
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "t_pr_eff" {
+            var d = st.get_str("delay").as_int().to(i64)
+            var tid = sched_timer_entry(false, d, st.get_str("resolve"), List<JsVal>.new())
+            st.set_str("tid", JsVal.of_int(tid))
+            return mk_tcb("t_pr_clean", st)
+        }
+        if op == "t_pr_clean" {
+            var tid = st.get_str("tid").as_int()
+            clear_timer_entry(tid)
+            var rej = st.get_str("reject")
+            var rargs = List<JsVal>.new()
+            rargs.push(new_error_with_stack("Context has been disposed", ""))
+            var _u = proxy_apply(rej, JsVal.of_undefined(), rargs)
+            return JsVal.of_undefined()
+        }
+        if op == "clear_only" {
+            var tid = st.get_str("tid").as_int()
+            clear_timer_entry(tid)
+            return JsVal.of_undefined()
+        }
+        if op == "interval" {
+            var cur_ctx_js = proxy_get(this_arg.share(), JsKey.str("ctx"), this_arg.share())
+            var cur_ctx = ctx_from_js(cur_ctx_js)
+            if args.len() > 0 && args.get(0).tag() == 7 {
+                var cb_fn = args.get(0).share()
+                var delay = 0i64
+                if args.len() > 1 { delay = delay_to_i64(args.get(1).share()) }
+                var box = JsVal.of_object()
+                box.set_str("cb", cb_fn)
+                box.set_str("delay", JsVal.of_int(delay.to(int)))
+                box.set_str("tid", JsVal.of_int(-1))
+                return cur_ctx.fiber().effect(mk_tcb("i_cb_eff", box), "ctx.interval()")
+            } else {
+                var delay = 0i64
+                if args.len() > 0 { delay = delay_to_i64(args.get(0).share()) }
+                var ist = JsVal.of_object()
+                ist.set_str("delay", JsVal.of_int(delay.to(int)))
+                ist.set_str("done_kind", JsVal.of_str(""))
+                ist.set_str("done_val", JsVal.of_undefined())
+                ist.set_str("tasks", JsVal.of_array())
+                ist.set_str("tid", JsVal.of_int(-1))
+                var disp = cur_ctx.fiber().effect(mk_tcb("i_it_eff", ist.share()), "ctx.interval()")
+                ist.set_str("dispose", disp)
+                var iter_obj = JsVal.of_object()
+                iter_obj.set_str("next", mk_tcb("i_it_next", ist.share()))
+                iter_obj.set_str("return", mk_tcb("i_it_return", ist.share()))
+                iter_obj.set_str("throw", mk_tcb("i_it_throw", ist))
+                iter_obj.set_prop(JsKey.sym(sym_async_iterator()), mk_tcb("i_it_self", JsVal.of_undefined()))
+                return iter_obj
+            }
+        }
+        if op == "i_cb_eff" {
+            var d = st.get_str("delay").as_int().to(i64)
+            var tid = sched_timer_entry(true, d, st.get_str("cb"), List<JsVal>.new())
+            st.set_str("tid", JsVal.of_int(tid))
+            return mk_tcb("clear_only", st)
+        }
+        if op == "i_it_eff" {
+            var d = st.get_str("delay").as_int().to(i64)
+            var tid = sched_timer_entry(true, d, mk_tcb("i_it_tick", st.share()), List<JsVal>.new())
+            st.set_str("tid", JsVal.of_int(tid))
+            return mk_tcb("i_it_clean", st)
+        }
+        if op == "i_it_tick" {
+            var tasks = st.get_str("tasks")
+            var n = tasks.arr_len()
+            if n > 0 {
+                var head = tasks.arr_get(0)
+                var rest = JsVal.of_array()
+                var i = 1
+                while i < n {
+                    rest.arr_push(tasks.arr_get(i))
+                    i = i + 1
+                }
+                st.set_str("tasks", rest)
+                var rfn = head.get_str("resolve")
+                var rargs = List<JsVal>.new()
+                rargs.push(make_iter_result(false, JsVal.of_undefined()))
+                var _u = proxy_apply(rfn, JsVal.of_undefined(), rargs)
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "i_it_clean" {
+            var tid = st.get_str("tid").as_int()
+            clear_timer_entry(tid)
+            if st.get_str("done_kind").as_str() != "" {
+                return JsVal.of_undefined()
+            }
+            var err = new_error_with_stack("Context has been disposed", "")
+            st.set_str("done_kind", JsVal.of_str("throw"))
+            st.set_str("done_val", err.share())
+            drain_queue_reject(st, err)
+            return JsVal.of_undefined()
+        }
+        if op == "i_it_next" {
+            var dk = st.get_str("done_kind").as_str()
+            if dk == "" {
+                var t = promise_with_resolvers()
+                var tp = t.get_str("promise")
+                st.get_str("tasks").arr_push(t)
+                return tp
+            }
+            if dk == "return" {
+                return promise_resolve(make_iter_result(true, st.get_str("done_val")))
+            }
+            return promise_reject(st.get_str("done_val"))
+        }
+        if op == "i_it_return" {
+            var val = JsVal.of_undefined()
+            if args.len() > 0 { val = args.get(0).share() }
+            if st.get_str("done_kind").as_str() == "" {
+                st.set_str("done_kind", JsVal.of_str("return"))
+                st.set_str("done_val", val.share())
+            }
+            drain_queue_resolve(st.share(), val.share())
+            var disp = st.get_str("dispose")
+            if disp.tag() == 7 {
+                var _u = proxy_apply(disp, JsVal.of_undefined(), List<JsVal>.new())
+            }
+            return promise_resolve(make_iter_result(true, val))
+        }
+        if op == "i_it_throw" {
+            var reason = JsVal.of_undefined()
+            if args.len() > 0 { reason = args.get(0).share() }
+            if st.get_str("done_kind").as_str() == "" {
+                st.set_str("done_kind", JsVal.of_str("throw"))
+                st.set_str("done_val", reason.share())
+            }
+            drain_queue_reject(st.share(), reason)
+            var disp = st.get_str("dispose")
+            if disp.tag() == 7 {
+                var _u = proxy_apply(disp, JsVal.of_undefined(), List<JsVal>.new())
+            }
+            return promise_resolve(make_iter_result(true, JsVal.of_undefined()))
+        }
+        if op == "i_it_self" {
+            return this_arg
+        }
+        if op == "throttle" || op == "debounce" {
+            var cur_ctx_js = proxy_get(this_arg.share(), JsKey.str("ctx"), this_arg.share())
+            var cur_ctx = ctx_from_js(cur_ctx_js)
+            var cb_fn = JsVal.of_undefined()
+            if args.len() > 0 { cb_fn = args.get(0).share() }
+            var delay = 0i64
+            if args.len() > 1 { delay = delay_to_i64(args.get(1).share()) }
+            var no_trailing = false
+            if op == "throttle" && args.len() > 2 {
+                var nt_v = args.get(2).share()
+                no_trailing = !nt_v.is_falsy()
+            }
+            var sbox = JsVal.of_object()
+            sbox.set_str("cb", cb_fn)
+            sbox.set_str("delay", JsVal.of_int(delay.to(int)))
+            sbox.set_str("no_trailing", JsVal.of_bool(no_trailing))
+            sbox.set_str("has_last", JsVal.of_bool(false))
+            sbox.set_str("last_lo", JsVal.of_int(0))
+            sbox.set_str("tid", JsVal.of_int(-1))
+            sbox.set_str("disposed", JsVal.of_bool(false))
+            sbox.set_str("last_ms_str", JsVal.of_str(""))
+            var label = "ctx.debounce()"
+            var run_op = "sched_debounce_call"
+            if op == "throttle" {
+                label = "ctx.throttle()"
+                run_op = "sched_throttle_call"
+            }
+            var disp = cur_ctx.fiber().effect(mk_tcb("sched_eff", sbox.share()), label)
+            var wrap = mk_tcb(run_op, sbox)
+            wrap.set_str("dispose", disp)
+            return wrap
+        }
+        if op == "sched_eff" {
+            return mk_tcb("sched_clean", st)
+        }
+        if op == "sched_clean" {
+            st.set_str("disposed", JsVal.of_bool(true))
+            var tid = st.get_str("tid").as_int()
+            clear_timer_entry(tid)
+            st.set_str("tid", JsVal.of_int(-1))
+            return JsVal.of_undefined()
+        }
+        if op == "sched_throttle_call" {
+            var d_v = st.get_str("disposed")
+            if !d_v.is_falsy() {
+                return JsVal.of_undefined()
+            }
+            var prev_tid = st.get_str("tid").as_int()
+            clear_timer_entry(prev_tid)
+            st.set_str("tid", JsVal.of_int(-1))
+            var delay = st.get_str("delay").as_int().to(i64)
+            var hl_v = st.get_str("has_last")
+            var has_last = !hl_v.is_falsy()
+            var remaining = 0i64
+            if has_last {
+                var last_lo = st.get_str("last_lo").as_int().to(i64)
+                remaining = delay - (_clock_now_ms - last_lo)
+            }
+            if !has_last || remaining <= 0i64 {
+                st.set_str("has_last", JsVal.of_bool(true))
+                st.set_str("last_lo", JsVal.of_int(_clock_now_ms.to(int)))
+                var cb_fn = st.get_str("cb")
+                var _u = proxy_apply(cb_fn, JsVal.of_undefined(), args)
+            } else if st.get_str("no_trailing").is_falsy() {
+                var tcb = mk_tcb("sched_throttle_exec", st.share())
+                var new_tid = sched_timer_entry(false, remaining, tcb, args)
+                st.set_str("tid", JsVal.of_int(new_tid))
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "sched_throttle_exec" {
+            st.set_str("has_last", JsVal.of_bool(true))
+            st.set_str("last_lo", JsVal.of_int(_clock_now_ms.to(int)))
+            var cb_fn = st.get_str("cb")
+            return proxy_apply(cb_fn, JsVal.of_undefined(), args)
+        }
+        if op == "sched_debounce_call" {
+            var d_v2 = st.get_str("disposed")
+            if !d_v2.is_falsy() {
+                return JsVal.of_undefined()
+            }
+            var prev_tid = st.get_str("tid").as_int()
+            clear_timer_entry(prev_tid)
+            var delay = st.get_str("delay").as_int().to(i64)
+            var cb_fn = st.get_str("cb")
+            var new_tid = sched_timer_entry(false, delay, cb_fn, args)
+            st.set_str("tid", JsVal.of_int(new_tid))
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        return TimerCallable { op: .op.clone(), state: .state.share() }
+    }
+}
+
+fn mk_tcb(op Str, st JsVal) JsVal {
+    var cb JsCallable = TimerCallable { op: op.clone(), state: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+var _timer_ctor_box List<JsVal> = List<JsVal>.new()
+
+/// Typed handle to Cordis `TimerService` (`ctx.timer`).
+pub type TimerService {
+    pub js_val JsVal
+
+    static fn ctor() JsVal {
+        if _timer_ctor_box.len() == 0 {
+            var proto = JsVal.of_object_with_proto(Service.prototype_js())
+            proto.set_str("timeout", mk_tcb("timeout", JsVal.of_undefined()))
+            proto.set_str("interval", mk_tcb("interval", JsVal.of_undefined()))
+            proto.set_str("throttle", mk_tcb("throttle", JsVal.of_undefined()))
+            proto.set_str("debounce", mk_tcb("debounce", JsVal.of_undefined()))
+            proto.set_str("setTimeout", mk_tcb("setTimeout", JsVal.of_undefined()))
+            proto.set_str("setInterval", mk_tcb("setInterval", JsVal.of_undefined()))
+            var cb JsCallable = TimerCallable { op: "ctor", state: JsVal.of_undefined() }
+            var ctor = register_js_function("TimerService", 1, true, proto.share(), cb)
+            proto.set_str("constructor", ctor.share())
+            ctor.set_str("provide", JsVal.of_str("timer"))
+            _timer_ctor_box.push(ctor.move)
+        }
+        return _timer_ctor_box.get(0).share()
+    }
+
+    static fn from_js(js_val JsVal) TimerService {
+        return TimerService { js_val: js_val }
+    }
+
+    fn timeout_cb(callback JsVal, delay int) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("timeout"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(callback)
+        args.push(JsVal.of_int(delay))
+        return proxy_apply(f, .js_val.share(), args)
+    }
+
+    fn timeout_promise(delay int) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("timeout"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_int(delay))
+        return proxy_apply(f, .js_val.share(), args)
+    }
+
+    fn interval_cb(callback JsVal, delay int) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("interval"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(callback)
+        args.push(JsVal.of_int(delay))
+        return proxy_apply(f, .js_val.share(), args)
+    }
+
+    fn interval_iter(delay int) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("interval"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_int(delay))
+        return proxy_apply(f, .js_val.share(), args)
+    }
+
+    fn throttle(callback JsVal, delay int, no_trailing bool) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("throttle"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(callback)
+        args.push(JsVal.of_int(delay))
+        args.push(JsVal.of_bool(no_trailing))
+        return proxy_apply(f, .js_val.share(), args)
+    }
+
+    fn debounce(callback JsVal, delay int) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("debounce"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(callback)
+        args.push(JsVal.of_int(delay))
+        return proxy_apply(f, .js_val.share(), args)
+    }
+}
