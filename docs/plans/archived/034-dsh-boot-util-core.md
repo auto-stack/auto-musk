@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-034
-status: in_progress
+status: done
 feature_name: R3-B 启动前置纯逻辑工具包（Package-Manifest / Official-Bundles / Brand / Launch-Environment）
 author: [Antigravity]
 created_at: 2026-12-18
 updated_at: 2026-12-18
 plan_revision: 1
-current_step: 1
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -83,9 +83,9 @@ python -B -m unittest -v tests/test_dsh_034_boot_util_core.py
 ## 8. 执行步骤
 
 - [x] **T-01**: 建立 `musk-034` worktree、编写 `docs/plans/034-dsh-boot-util-core.md` 并更新路线新增 `PLAN-034`
-- [ ] **T-02**: 实现 4 个纯 Auto 包（`package-manifest`、`official-bundles`、`brand`、`launch-environment`）
-- [ ] **T-03**: 扩展 `upstream/dsh.lock` 与 `tools/dsh/verify.py`（`extra_upstream_specs` + `PLAN_SPECS["034"]`），编写 8 份 TOML 映射、双端探针、`boot_util_core.spec.at` 与 `test_dsh_034_boot_util_core.py`
-- [ ] **T-04**: 运行 `check-source 034`、`compare 034`（`18/18` Vitest + `8` traces）与全套单测修复至全绿（`4/4 OK`）
-- [ ] **T-05**: 运行 V-05 回归（`010`/`027`/`033`/`011` 全绿）、`wt-guard` 与纯净性检查，提交 `plan-034-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/034-dsh-boot-util-core.md`（`VERDICT: PASS`，`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
+- [x] **T-02**: 实现 4 个纯 Auto 包（`package-manifest`、`official-bundles`、`brand`、`launch-environment`）
+- [x] **T-03**: 扩展 `upstream/dsh.lock` 与 `tools/dsh/verify.py`（`extra_upstream_specs` + `PLAN_SPECS["034"]`），编写 8 份 TOML 映射、双端探针、`boot_util_core.spec.at` 与 `test_dsh_034_boot_util_core.py`
+- [x] **T-04**: 运行 `check-source 034`、`compare 034`（`18/18` Vitest + `8` traces）与全套单测修复至全绿（`4/4 OK`）
+- [x] **T-05**: 运行 V-05 回归（`010`/`027`/`033`/`011` 全绿）、`wt-guard` 与纯净性检查，提交 `plan-034-dev` 基线
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/034-dsh-boot-util-core.md`（`VERDICT: PASS`，`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
