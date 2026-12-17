@@ -1,0 +1,381 @@
+// Pure Auto ESM project-scoped specifier resolution helper mirrored from deepseek-harness
+// `vendor/loader/src/resolve.ts` (blob 6d5aadcf8beb56c883f955d287fd2326152a34ce)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host filesystem/import.meta.resolve calls can be plugged via `ResolveHost`; when no host
+// bridge is installed (default pure Auto runtime), file-writing helper creation falls back
+// gracefully (`undefined`), preserving upstream's read-only / non-file fallback contract.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+pub const HELPER_GITIGNORE Str = "# created by cordis automatically\n*\n"
+pub const HELPER_RESOLVE_MJS Str = "export default (specifier) => import.meta.resolve(specifier)\n"
+
+pub type ResolveHost {
+    pub exists_fn JsVal
+    pub mkdir_fn JsVal
+    pub write_fn JsVal
+    pub rename_fn JsVal
+    pub import_fn JsVal
+}
+
+var _resolve_host_box List<JsVal> = List<JsVal>.new()
+var _resolve_cache_box List<JsVal> = List<JsVal>.new()
+var _resolve_pid int = 1000
+
+fn get_cache() JsVal {
+    if _resolve_cache_box.len() == 0 {
+        _resolve_cache_box.push(JsVal.of_object_null_proto())
+    }
+    return _resolve_cache_box.get(0).share()
+}
+
+pub fn clear_resolve_cache() void {
+    if _resolve_cache_box.len() == 0 {
+        _resolve_cache_box.push(JsVal.of_object_null_proto())
+    } else {
+        _resolve_cache_box.set(0, JsVal.of_object_null_proto())
+    }
+}
+
+pub fn set_resolve_host(host ResolveHost) void {
+    var obj = JsVal.of_object()
+    obj.set_str("exists", host.exists_fn.share())
+    obj.set_str("mkdir", host.mkdir_fn.share())
+    obj.set_str("write", host.write_fn.share())
+    obj.set_str("rename", host.rename_fn.share())
+    obj.set_str("import", host.import_fn.share())
+    if _resolve_host_box.len() == 0 {
+        _resolve_host_box.push(obj.move)
+    } else {
+        _resolve_host_box.set(0, obj.move)
+    }
+}
+
+pub fn reset_resolve_host() void {
+    if _resolve_host_box.len() > 0 {
+        _resolve_host_box.set(0, JsVal.of_undefined())
+    }
+}
+
+pub fn set_resolve_pid(pid int) void {
+    _resolve_pid = pid
+}
+
+fn current_host_obj() JsVal {
+    if _resolve_host_box.len() == 0 {
+        return JsVal.of_undefined()
+    }
+    return _resolve_host_box.get(0).share()
+}
+
+fn normalize_slashes(p Str) Str {
+    var out = ""
+    var n = p.len()
+    var i = 0
+    while i < n {
+        var ch = p.slice(i, i + 1).to(Str)
+        if ch == "\\" {
+            out = out + "/"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn split_nonempty(s Str, sep Str) List<Str> {
+    var out = List<Str>.new()
+    var n = s.len()
+    var i = 0
+    var start = 0
+    while i < n {
+        if s.slice(i, i + 1).to(Str) == sep {
+            if i > start {
+                out.push(s.slice(start, i).to(Str))
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if n > start {
+        out.push(s.slice(start, n).to(Str))
+    }
+    return out
+}
+
+pub fn path_normalize(raw Str) Str {
+    var p = normalize_slashes(raw)
+    if p == "" { return "." }
+    var prefix = ""
+    var rest = p.clone()
+    if p.len() >= 2 && p.slice(1, 2).to(Str) == ":" {
+        prefix = p.slice(0, 2).to(Str)
+        if p.len() >= 3 && p.slice(2, 3).to(Str) == "/" {
+            prefix = prefix + "/"
+            rest = p.slice(3, p.len()).to(Str)
+        } else {
+            rest = p.slice(2, p.len()).to(Str)
+        }
+    } else if p.len() >= 1 && p.slice(0, 1).to(Str) == "/" {
+        prefix = "/"
+        rest = p.slice(1, p.len()).to(Str)
+    }
+    var parts = split_nonempty(rest, "/")
+    var stack = List<Str>.new()
+    var i = 0
+    while i < parts.len() {
+        var seg = parts.get(i).clone()
+        if seg == "." {
+            // skip
+        } else if seg == ".." {
+            if stack.len() > 0 && stack.get(stack.len() - 1).clone() != ".." {
+                var _popped = stack.remove(stack.len() - 1)
+            } else if prefix == "" {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg.move)
+        }
+        i = i + 1
+    }
+    var joined = ""
+    var j = 0
+    while j < stack.len() {
+        if j > 0 { joined = joined + "/" }
+        joined = joined + stack.get(j).clone()
+        j = j + 1
+    }
+    if prefix == "" && joined == "" { return "." }
+    return prefix + joined
+}
+
+pub fn path_dirname(raw Str) Str {
+    var p = path_normalize(raw)
+    var prefix_len = 0
+    if p.len() >= 3 && p.slice(1, 3).to(Str) == ":/" {
+        prefix_len = 3
+    } else if p.len() >= 1 && p.slice(0, 1).to(Str) == "/" {
+        prefix_len = 1
+    }
+    if p.len() <= prefix_len {
+        return p
+    }
+    var i = p.len() - 1
+    while i >= prefix_len {
+        if p.slice(i, i + 1).to(Str) == "/" {
+            if i == prefix_len {
+                return p.slice(0, prefix_len).to(Str)
+            }
+            return p.slice(0, i).to(Str)
+        }
+        i = i - 1
+    }
+    if prefix_len > 0 {
+        return p.slice(0, prefix_len).to(Str)
+    }
+    return "."
+}
+
+pub fn path_join(base Str, child Str) Str {
+    if base == "" || base == "." { return path_normalize(child) }
+    if base.len() >= 1 && base.slice(base.len() - 1, base.len()).to(Str) == "/" {
+        return path_normalize(base + child)
+    }
+    return path_normalize(base + "/" + child)
+}
+
+const ASCII_LETTERS Str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+fn is_ascii_alpha(ch Str) bool {
+    if ch.len() != 1 { return false }
+    var u = ch.slice(0, 1).to(Str)
+    var i = 0
+    while i < ASCII_LETTERS.len() {
+        if ASCII_LETTERS.slice(i, i + 1).to(Str) == u {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+pub fn file_url_to_path(raw_url Str) Str {
+    if raw_url.len() < 7 || raw_url.slice(0, 7).to(Str) != "file://" {
+        return ""
+    }
+    var rest = raw_url.slice(7, raw_url.len()).to(Str)
+    // Strip authority only if empty (`file:///...`); reject non-empty hosts (`file://host/...`)
+    if rest.len() == 0 || rest.slice(0, 1).to(Str) != "/" {
+        return ""
+    }
+    // Trim hash/query if any
+    var qi = 0
+    while qi < rest.len() {
+        var ch = rest.slice(qi, qi + 1).to(Str)
+        if ch == "?" || ch == "#" {
+            rest = rest.slice(0, qi).to(Str)
+            break
+        }
+        qi = qi + 1
+    }
+    // Windows drive path `/D:/...` -> `D:/...`
+    if rest.len() >= 3 && rest.slice(0, 1).to(Str) == "/" && is_ascii_alpha(rest.slice(1, 2).to(Str)) && rest.slice(2, 3).to(Str) == ":" {
+        rest = rest.slice(1, rest.len()).to(Str)
+    }
+    return path_normalize(rest)
+}
+
+pub fn path_to_file_url(raw_path Str) Str {
+    var p = path_normalize(raw_path)
+    if p.len() >= 2 && is_ascii_alpha(p.slice(0, 1).to(Str)) && p.slice(1, 2).to(Str) == ":" {
+        return "file:///" + p
+    }
+    if p.len() >= 1 && p.slice(0, 1).to(Str) == "/" {
+        return "file://" + p
+    }
+    return "file:///" + p
+}
+
+fn dir_of_file_url(base_url Str) Str {
+    var fp = file_url_to_path(base_url.clone())
+    if fp == "" { return "" }
+    // `new URL('.', baseUrl)` preserves the directory itself when pathname ends with `/`.
+    var i = 0
+    var base_part = base_url
+    while i < base_url.len() {
+        var ch = base_url.slice(i, i + 1).to(Str)
+        if ch == "?" || ch == "#" {
+            base_part = base_url.slice(0, i).to(Str)
+            break
+        }
+        i = i + 1
+    }
+    if base_part.len() > 0 && base_part.slice(base_part.len() - 1, base_part.len()).to(Str) == "/" {
+        return fp
+    }
+    return path_dirname(fp)
+}
+
+fn host_exists(file_path Str) bool {
+    var h = current_host_obj()
+    if h.tag() != 6 { return false }
+    var fn_v = h.get_str("exists")
+    if fn_v.tag() != 7 { return false }
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(file_path))
+    var res = proxy_apply(fn_v, h, args)
+    return !res.is_falsy()
+}
+
+pub fn find_scope(dir_in Str) Str {
+    var dir = path_normalize(dir_in)
+    if dir == "" { return "" }
+    var guard = 0
+    while guard < 512 {
+        var pkg = path_join(dir.clone(), "package.json")
+        if host_exists(pkg) {
+            return dir
+        }
+        var parent = path_dirname(dir.clone())
+        if parent == dir {
+            return ""
+        }
+        dir = parent
+        guard = guard + 1
+    }
+    return ""
+}
+
+pub fn resolve_scope(has_base bool, base_url Str) Str {
+    if !has_base || base_url == "" {
+        return ""
+    }
+    var dir = dir_of_file_url(base_url)
+    if dir == "" {
+        return ""
+    }
+    return find_scope(dir)
+}
+
+fn create_resolve_sync(scope Str) JsVal {
+    var h = current_host_obj()
+    if h.tag() != 6 {
+        return JsVal.of_undefined()
+    }
+    var mkdir_fn = h.get_str("mkdir")
+    var write_fn = h.get_str("write")
+    var rename_fn = h.get_str("rename")
+    var import_fn = h.get_str("import")
+    if mkdir_fn.tag() != 7 || write_fn.tag() != 7 || rename_fn.tag() != 7 || import_fn.tag() != 7 {
+        return JsVal.of_undefined()
+    }
+    var dir = path_join(scope.clone(), ".cordis")
+    var threw = false
+    try {
+        var ma = List<JsVal>.new()
+        ma.push(JsVal.of_str(dir.clone()))
+        var _mk = proxy_apply(mkdir_fn, h.share(), ma)
+
+        // Write `.gitignore` then `resolve.mjs` atomically via temp + rename.
+        var gi_file = path_join(dir.clone(), ".gitignore")
+        var gi_tmp = gi_file + "." + _resolve_pid.to(Str)
+        var wa1 = List<JsVal>.new()
+        wa1.push(JsVal.of_str(gi_tmp.clone()))
+        wa1.push(JsVal.of_str(HELPER_GITIGNORE))
+        var _w1 = proxy_apply(write_fn.share(), h.share(), wa1)
+        var ra1 = List<JsVal>.new()
+        ra1.push(JsVal.of_str(gi_tmp))
+        ra1.push(JsVal.of_str(gi_file))
+        var _r1 = proxy_apply(rename_fn.share(), h.share(), ra1)
+
+        var rm_file = path_join(dir.clone(), "resolve.mjs")
+        var rm_tmp = rm_file + "." + _resolve_pid.to(Str)
+        var wa2 = List<JsVal>.new()
+        wa2.push(JsVal.of_str(rm_tmp.clone()))
+        wa2.push(JsVal.of_str(HELPER_RESOLVE_MJS))
+        var _w2 = proxy_apply(write_fn, h.share(), wa2)
+        var ra2 = List<JsVal>.new()
+        ra2.push(JsVal.of_str(rm_tmp))
+        ra2.push(JsVal.of_str(rm_file))
+        var _r2 = proxy_apply(rename_fn, h.share(), ra2)
+    } catch _err {
+        threw = true
+    }
+    if threw {
+        return JsVal.of_undefined()
+    }
+    var helper_path = path_join(dir, "resolve.mjs")
+    var helper_url = path_to_file_url(helper_path)
+    var ia = List<JsVal>.new()
+    ia.push(JsVal.of_str(helper_url))
+    var mod_ns = proxy_apply(import_fn, h, ia)
+    if mod_ns.tag() == 6 {
+        return mod_ns.get_str("default")
+    }
+    return mod_ns
+}
+
+/// Create or reuse a project-scoped native ESM resolver for `base_url` (returning `Promise<Resolve | undefined>`).
+pub fn create_resolve(has_base bool, base_url Str) JsVal {
+    var scope = resolve_scope(has_base, base_url)
+    if scope == "" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var cache = get_cache()
+    var key = JsKey.str(scope.clone())
+    if cache.find_own_entry_slot(key) >= 0 {
+        return promise_resolve(cache.prop_own_value(key))
+    }
+    var res_fn = create_resolve_sync(scope.clone())
+    cache.set_str(scope, res_fn.share())
+    return promise_resolve(res_fn)
+}

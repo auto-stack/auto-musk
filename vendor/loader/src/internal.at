@@ -1,0 +1,110 @@
+// Pure Auto Node internal module loader compatibility layer mirrored from deepseek-harness
+// `vendor/loader/src/internal.ts` (blob 322fbceb6aaa5df3cbad9d6b32043870bd810802)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// In pure Auto builds without a Node V8/internal host bridge, `ModuleLoader.from_internal()`
+// defaults to `undefined` cleanly; `from_internal_with(node_major, raw_loader)` exposes the
+// exact classification (`v2` vs `v1` vs unclassified) and `_cachedLoader` caching logic.
+
+use cosmokit.index.JsVal
+
+pub const MODULE_PHASE_SOURCE int = 1
+pub const MODULE_PHASE_EVALUATION int = 2
+
+pub type ModulePhase {
+    static fn Source() int { return MODULE_PHASE_SOURCE }
+    static fn Evaluation() int { return MODULE_PHASE_EVALUATION }
+}
+
+pub type ResolveResult {
+    pub format Str
+    pub url Str
+
+    static fn make(format Str, url Str) ResolveResult {
+        return ResolveResult { format: format, url: url }
+    }
+}
+
+pub type LoadResult {
+    pub format Str
+    pub has_source bool
+    pub source JsVal
+
+    static fn make(format Str, has_source bool, source JsVal) LoadResult {
+        return LoadResult { format: format, has_source: has_source, source: source }
+    }
+}
+
+pub type ModuleRequest {
+    pub specifier Str
+    pub has_attributes bool
+    pub attributes JsVal
+    pub has_phase bool
+    pub phase int
+
+    static fn make(specifier Str) ModuleRequest {
+        return ModuleRequest {
+            specifier: specifier,
+            has_attributes: false,
+            attributes: JsVal.of_undefined(),
+            has_phase: false,
+            phase: 0
+        }
+    }
+}
+
+var _cached_loader_box List<JsVal> = List<JsVal>.new()
+
+fn tag_func() int { return 7 }
+fn tag_obj() int { return 6 }
+
+/// Classify a candidate Node internal ESM loader object purely by its own API shape.
+pub fn classify_module_loader(raw JsVal) Str {
+    if raw.tag() != tag_obj() && raw.tag() != tag_func() {
+        return ""
+    }
+    if raw.get_str("getOrCreateModuleJob").tag() == tag_func() {
+        return "v2"
+    }
+    if raw.get_str("getModuleJobForImport").tag() == tag_func() {
+        return "v1"
+    }
+    return ""
+}
+
+pub type ModuleLoader {
+    static fn reset_cache() void {
+        if _cached_loader_box.len() > 0 {
+            _cached_loader_box.set(0, JsVal.of_undefined())
+        }
+    }
+
+    static fn from_internal_with(node_major int, raw JsVal) JsVal {
+        if _cached_loader_box.len() > 0 {
+            var cached = _cached_loader_box.get(0).share()
+            if cached.tag() == tag_obj() || cached.tag() == tag_func() {
+                return cached
+            }
+        }
+        if node_major < 22 {
+            return JsVal.of_undefined()
+        }
+        var version = classify_module_loader(raw.share())
+        if version == "" {
+            return JsVal.of_undefined()
+        }
+        var assigned = raw.share()
+        assigned.set_str("version", JsVal.of_str(version))
+        if _cached_loader_box.len() == 0 {
+            _cached_loader_box.push(assigned.share())
+        } else {
+            _cached_loader_box.set(0, assigned.share())
+        }
+        return assigned
+    }
+
+    /// Locate and classify the running Node internal module loader (returns `undefined` in pure Auto).
+    static fn from_internal() JsVal {
+        return ModuleLoader.from_internal_with(0, JsVal.of_undefined())
+    }
+}

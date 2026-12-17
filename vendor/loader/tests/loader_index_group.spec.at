@@ -1,0 +1,934 @@
+// Pure Auto test suite for PLAN-030 (`vendor/loader/src/{index,resolve,internal}.ts` + `vendor/group/src/index.ts`)
+// running alongside `tools/dsh/probes/loader-index-group.ts` (4 cases, 8 steps).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.volatile_get
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_tracker
+use loader.index.Entry
+use loader.index.EntryGroup
+use loader.index.entry_group_key
+use loader.index.Loader
+use loader.index.ModuleLoader
+use loader.index.ModulePhase
+use loader.index.unwrap_exports
+use loader.resolve.ResolveHost
+use loader.resolve.clear_resolve_cache
+use loader.resolve.create_resolve
+use loader.resolve.path_dirname
+use loader.resolve.path_join
+use loader.resolve.path_to_file_url
+use loader.resolve.reset_resolve_host
+use loader.resolve.set_resolve_host
+use group.index.Group
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_name))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k, payload.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn emit_case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+type TestCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch_test_cb(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TestCallable { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn dispatch_test_cb(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if op == "export_msg" {
+            var msg = args.get(0).share()
+            var mname = msg.get_str("name")
+            if mname.tag() == 4 && mname.as_str() == "loader" {
+                var margs = msg.get_str("args")
+                if margs.arr_len() >= 3 {
+                    var k = margs.arr_get(1).as_str()
+                    var n = margs.arr_get(2).as_str()
+                    var larr = state.get_str("logs")
+                    larr.arr_push(JsVal.of_str("loader:" + k + ":" + n))
+                }
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "commit_msg" {
+            var commits = state.get_str("commits")
+            var ch = args.get(0).share()
+            var rec = JsVal.of_object()
+            rec.set_str("id", ch.get_str("id"))
+            var opt = ch.get_str("options")
+            var leg = ch.get_str("legacy")
+            var cv = JsVal.of_null()
+            if !is_nullable(opt.share()) {
+                var oc = opt.get_str("config")
+                if !is_nullable(oc.share()) {
+                    var m = oc.get_str("msg")
+                    if !is_nullable(m.share()) { cv = m }
+                }
+            }
+            var lv = JsVal.of_null()
+            if !is_nullable(leg.share()) {
+                var lc = leg.get_str("config")
+                if !is_nullable(lc.share()) {
+                    var lm = lc.get_str("msg")
+                    if !is_nullable(lm.share()) { lv = lm }
+                }
+            }
+            rec.set_str("cfg_val", cv)
+            rec.set_str("leg_val", lv)
+            commits.arr_push(rec)
+            return JsVal.of_undefined()
+        }
+        if op == "commit_disabled" {
+            var commits = state.get_str("commits")
+            var ch = args.get(0).share()
+            var rec = JsVal.of_object()
+            rec.set_str("id", ch.get_str("id"))
+            var opt = ch.get_str("options")
+            var leg = ch.get_str("legacy")
+            var d1 = false
+            if !is_nullable(opt.share()) {
+                var dv1 = opt.get_str("disabled")
+                d1 = !dv1.is_falsy()
+            }
+            var d2 = false
+            if !is_nullable(leg.share()) {
+                var dv2 = leg.get_str("disabled")
+                d2 = !dv2.is_falsy()
+            }
+            rec.set_str("disabled", JsVal.of_bool(d1))
+            rec.set_str("leg_disabled", JsVal.of_bool(d2))
+            commits.arr_push(rec)
+            return JsVal.of_undefined()
+        }
+        if op == "commit_counter" {
+            var commits = state.get_str("commits")
+            commits.arr_push(JsVal.of_int(commits.arr_len() + 1))
+            return JsVal.of_undefined()
+        }
+        if op == "noop_plug" {
+            return JsVal.of_undefined()
+        }
+        if op == "parent_plug" {
+            var owner_js = args.get(0).share()
+            var owner_ctx = Context { js_val: owner_js.share(), root_id: state.get_str("root_id").as_int() }
+            state.set_str("entryFib", proxy_get(owner_js.share(), JsKey.str("fiber"), owner_js.share()))
+            state.set_str("entryBaseUrl", proxy_get(owner_js.share(), JsKey.str("baseUrl"), owner_js))
+            var sub_fn = register_test_cb("child_capture", state.share())
+            var _p = owner_ctx.plugin(sub_fn, JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        if op == "child_capture" {
+            var sub_js = args.get(0).share()
+            state.set_str("childFib", proxy_get(sub_js, JsKey.str("fiber"), sub_js))
+            return JsVal.of_undefined()
+        }
+        if op == "next_upd" {
+            if args.len() > 1 {
+                return proxy_apply(args.get(1).share(), JsVal.of_undefined(), List<JsVal>.new())
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "leaf_interp" {
+            var owner_js = args.get(0).share()
+            var cfg = args.get(1).share()
+            var rid = state.get_str("root_id").as_int()
+            var owner_ctx = Context { js_val: owner_js.share(), root_id: rid }
+            state.set_str("seenCfg", cfg.get_str("msg"))
+            state.set_str("updateTargetFib", proxy_get(owner_js.share(), JsKey.str("fiber"), owner_js.share()))
+            var _hu = owner_ctx.events().on(JsVal.of_str("internal/update"), register_test_cb("next_upd", JsVal.of_undefined()), JsVal.of_undefined())
+            var child_cfg = JsVal.of_object()
+            var c_expr = JsVal.of_object()
+            c_expr.set_str("__jsExpr", JsVal.of_str("baseUrl"))
+            child_cfg.set_str("expr", c_expr)
+            var _cp = owner_ctx.plugin(register_test_cb("leaf_child", state.share()), child_cfg)
+            return JsVal.of_undefined()
+        }
+        if op == "leaf_child" {
+            var sub_js = args.get(0).share()
+            var sub_cfg = args.get(1).share()
+            var rid = state.get_str("root_id").as_int()
+            var sub_ctx = Context { js_val: sub_js.share(), root_id: rid }
+            state.set_str("seenChildExpr", sub_cfg.get_str("expr"))
+            state.set_str("childFib", proxy_get(sub_js.share(), JsKey.str("fiber"), sub_js.share()))
+            var _hu = sub_ctx.events().on(JsVal.of_str("internal/update"), register_test_cb("next_upd", JsVal.of_undefined()), JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        if op == "slow_plug" {
+            var slow_done = state.get_str("slowDone")
+            state.set_str("started", JsVal.of_bool(true))
+            return slow_done
+        }
+        if op == "inc_mounted" {
+            var k = state.get_str("key").as_str()
+            var c = state.get_str(k).as_int() + 1
+            state.set_str(k, JsVal.of_int(c))
+            return JsVal.of_undefined()
+        }
+        if op == "mod_a" || op == "mod_b_root" {
+            var owner_js = args.get(0).share()
+            var rid = state.get_str("root_id").as_int()
+            if op == "mod_a" {
+                state.set_str("entryAFib", proxy_get(owner_js, JsKey.str("fiber"), owner_js))
+            } else {
+                var owner_ctx = Context { js_val: owner_js, root_id: rid }
+                var _cp = owner_ctx.plugin(register_test_cb("mod_b_child", state.share()), JsVal.of_undefined())
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "mod_b_child" {
+            var sub_js = args.get(0).share()
+            state.set_str("childBFib", proxy_get(sub_js, JsKey.str("fiber"), sub_js))
+            return JsVal.of_undefined()
+        }
+        if op == "vol_leaf" {
+            var owner_js = args.get(0).share()
+            var cfg = args.get(1).share()
+            var rid = state.get_str("root_id").as_int()
+            var owner_ctx = Context { js_val: owner_js, root_id: rid }
+            var mc = state.get_str("mounts").as_int() + 1
+            state.set_str("mounts", JsVal.of_int(mc))
+            var st = state.share()
+            st.set_str("cfg", cfg)
+            var _hv = owner_ctx.events().on(JsVal.of_str("loader/volatile-update"), register_test_cb("on_vol_upd", st), JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        if op == "on_vol_upd" {
+            var paths = args.get(0).share()
+            var evs = state.get_str("events")
+            var mounts_cur = state.get_str("mounts").as_int()
+            var cfg = state.get_str("cfg")
+            var joined_all = ""
+            var i = 0
+            while i < paths.arr_len() {
+                if i > 0 { joined_all = joined_all + "," }
+                var segs = paths.arr_get(i)
+                var j = 0
+                var sub = ""
+                while j < segs.arr_len() {
+                    if j > 0 { sub = sub + "." }
+                    sub = sub + segs.arr_get(j).as_str()
+                    j = j + 1
+                }
+                joined_all = joined_all + sub
+                i = i + 1
+            }
+            var count_val = volatile_get(cfg.get_str("count")).as_int()
+            evs.arr_push(JsVal.of_str("vol:" + mounts_cur.to(Str) + ":" + joined_all + ":" + count_val.to(Str)))
+            return JsVal.of_undefined()
+        }
+        if op == "fs_exists" {
+            var p = args.get(0).as_str()
+            var files = state.get_str("files")
+            return JsVal.of_bool(files.find_own_entry_slot(JsKey.str(p)) >= 0)
+        }
+        if op == "fs_mkdir" {
+            return JsVal.of_undefined()
+        }
+        if op == "fs_write" {
+            var p = args.get(0).as_str()
+            var content = args.get(1).share()
+            var files = state.get_str("files")
+            files.set_str(p, content)
+            return JsVal.of_undefined()
+        }
+        if op == "fs_rename" {
+            var src = args.get(0).as_str()
+            var dst = args.get(1).as_str()
+            var files = state.get_str("files")
+            files.set_str(dst, files.get_str(src))
+            return JsVal.of_undefined()
+        }
+        if op == "fs_import" {
+            var mod_ns = JsVal.of_object()
+            var st = state.share()
+            mod_ns.set_str("default", register_test_cb("resolved_fn", st))
+            return mod_ns
+        }
+        if op == "schema_std_validate" {
+            var item = JsVal.of_undefined()
+            if args.len() > 0 { item = args.get(0).share() }
+            var sc = Schema { raw: state.get_str("raw"), uid_val: state.get_str("uid").as_int() }
+            var sres = sc.standard().validate(item)
+            var out = JsVal.of_object()
+            if sres.ok {
+                out.set_str("value", sres.value.share())
+            } else {
+                var iss = JsVal.of_array()
+                out.set_str("issues", iss)
+            }
+            return out
+        }
+        if op == "schema_simplify" {
+            var item = JsVal.of_undefined()
+            if args.len() > 0 { item = args.get(0).share() }
+            var sc = Schema { raw: state.get_str("raw"), uid_val: state.get_str("uid").as_int() }
+            return sc.simplify(item)
+        }
+        if op == "resolved_fn" {
+            var spec_in = ""
+            if args.len() > 0 && args.get(0).tag() == 4 { spec_in = args.get(0).as_str() }
+            var dir = state.get_str("baseDir").as_str()
+            var tail = spec_in
+            if tail.len() >= 2 && tail.slice(0, 2).to(Str) == "./" {
+                tail = tail.slice(2, tail.len()).to(Str)
+            }
+            return JsVal.of_str(path_to_file_url(path_join(dir, tail)))
+        }
+        return JsVal.of_undefined()
+}
+
+fn register_test_cb(op Str, state JsVal) JsVal {
+    var cb JsCallable = TestCallable { op: op.clone(), state: state }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn make_entry_opt(id Str, name Str, cfg JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("id", JsVal.of_str(id))
+    o.set_str("name", JsVal.of_str(name))
+    if !is_nullable(cfg.share()) {
+        o.set_str("config", cfg)
+    }
+    return o
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_loader_setup_locate_unwrap_and_group_package"
+    var ctx = Context.new()
+    var lcfg = JsVal.of_object()
+    lcfg.set_str("baseUrl", JsVal.of_str("file:///app/index.js"))
+    var p_inst = ctx.plugin(Loader.ctor(), lcfg)
+    drain_microtasks()
+    var _ps = p_inst.await_settled()
+    drain_microtasks()
+    var ldr_js = proxy_get(ctx.js_val.share(), JsKey.str("loader"), ctx.js_val.share())
+    var ldr = Loader.from_js(ldr_js.share())
+    var tr_desc = proxy_get(ldr_js.share(), JsKey.sym(sym_tracker()), ldr_js.share())
+
+    var esm_obj = JsVal.of_object()
+    esm_obj.set_str("__esModule", JsVal.of_bool(true))
+    esm_obj.set_str("default", JsVal.of_str("esm_val"))
+    var cjs_obj = JsVal.of_object()
+    cjs_obj.set_str("default", JsVal.of_str("cjs_val"))
+    var inner_esm = JsVal.of_object()
+    inner_esm.set_str("__esModule", JsVal.of_bool(true))
+    inner_esm.set_str("default", JsVal.of_str("nested_val"))
+    var nested_obj = JsVal.of_object()
+    nested_obj.set_str("default", inner_esm)
+    var plain_obj = JsVal.of_object()
+    plain_obj.set_str("plain", JsVal.of_int(7))
+
+    var u_esm = ldr.unwrap(esm_obj)
+    var u_cjs = unwrap_exports(cjs_obj)
+    var u_nested = unwrap_exports(nested_obj)
+    var u_plain = unwrap_exports(plain_obj)
+    var u_null = unwrap_exports(JsVal.of_null())
+    var u_undef = unwrap_exports(JsVal.of_undefined())
+    var u_prim = unwrap_exports(JsVal.of_int(42))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("name", proxy_get(ldr_js.share(), JsKey.str("name"), ldr_js.share()))
+    var ldr_cfg = proxy_get(ldr_js.share(), JsKey.str("config"), ldr_js.share())
+    p1.set_str("base_url", ldr_cfg.get_str("baseUrl"))
+    var tr_ctx_same = proxy_get(ldr_js.share(), JsKey.str("ctx"), ldr_js.share()).same_ref(ctx.js_val.share())
+    p1.set_str("tracker_same_ctx", JsVal.of_bool(tr_ctx_same))
+    p1.set_str("has_env_data", JsVal.of_bool(ldr.env_data().tag() == 6))
+    p1.set_str("tracker_associate", tr_desc.get_str("associate"))
+    p1.set_str("tracker_prop", tr_desc.get_str("property"))
+    var tr_ns = tr_desc.get_str("noShadow")
+    p1.set_str("tracker_no_shadow", JsVal.of_bool(!tr_ns.is_falsy()))
+    p1.set_str("unwrap_esm", u_esm)
+    p1.set_str("unwrap_cjs", u_cjs)
+    p1.set_str("unwrap_nested", u_nested)
+    p1.set_str("unwrap_plain", u_plain.get_str("plain"))
+    p1.set_str("unwrap_null", JsVal.of_bool(u_null.tag() == JsVal.of_null().tag()))
+    p1.set_str("unwrap_undef", JsVal.of_bool(u_undef.tag() == 0))
+    p1.set_str("unwrap_prim", u_prim)
+    var g_same = Group.key().id == entry_group_key().id && Group.ctor().tag() == 7
+    p1.set_str("group_same", JsVal.of_bool(g_same))
+    emit_trace(c, 1, "loader_setup_unwrap_and_group", p1)
+
+    // Step 2: locate(fiber) & showLog
+    var logs = JsVal.of_array()
+    var lstate = JsVal.of_object()
+    lstate.set_str("logs", logs.share())
+    var exp_obj = JsVal.of_object()
+    exp_obj.set_str("colors", JsVal.of_int(0))
+    exp_obj.set_str("export", register_test_cb("export_msg", lstate))
+    var _lp = ctx.logger_service().exporter(exp_obj)
+
+    var pstate = JsVal.of_object()
+    pstate.set_str("root_id", JsVal.of_int(ctx.root_id))
+    var parent_mod = register_test_cb("parent_plug", pstate.share())
+    parent_mod.set_str("name", JsVal.of_str("parentMod"))
+    ldr.builtins().set_str("group", Group.ctor())
+    ldr.builtins().set_str("parentMod", parent_mod)
+
+    var _ce1 = ldr.create(make_entry_opt("e1", "cordis:parentMod", JsVal.of_undefined()), false, "", false, 0)
+    drain_microtasks()
+
+    var entry_fib = Fiber.from_js(pstate.get_str("entryFib"))
+    var child_fib = Fiber.from_js(pstate.get_str("childFib"))
+    var loc_entry = ldr.locate(entry_fib)
+    var loc_child = ldr.locate(child_fib)
+    var loc_root = ldr.locate(ctx.fiber())
+
+    var g1_opt = make_entry_opt("g1", "cordis:group", JsVal.of_array())
+    g1_opt.set_str("group", JsVal.of_bool(true))
+    var _cg1 = ldr.create(g1_opt, false, "", false, 0)
+    drain_microtasks()
+
+    ldr.set_enable_logs(false)
+    var e1_ent = Entry.from_js(entry_fib.entry())
+    ldr.show_log(e1_ent, "apply")
+    var logs_disabled = logs.arr_len()
+    ldr.set_enable_logs(true)
+    ldr.show_log(e1_ent, "apply")
+    ldr.show_log(ldr.resolve("g1"), "apply")
+
+    var p2 = JsVal.of_object()
+    p2.set_str("entry_base_url", pstate.get_str("entryBaseUrl"))
+    p2.set_str("loc_entry", loc_entry)
+    p2.set_str("loc_child", loc_child)
+    p2.set_str("loc_root_is_undef", JsVal.of_bool(loc_root.tag() == 0))
+    p2.set_str("logs_when_disabled", JsVal.of_int(logs_disabled))
+    p2.set_str("logs_after_enable", logs)
+    emit_trace(c, 2, "loader_locate_and_show_log", p2)
+
+    var _df = ctx.fiber().dispose()
+    drain_microtasks()
+    emit_case_pass(c)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_config_interpolate_commit_update_and_service_check"
+    var ctx = Context.new()
+    var c2_cfg = JsVal.of_object()
+    c2_cfg.set_str("baseUrl", JsVal.of_str("file:///app/index.js"))
+    var _pl = ctx.plugin(Loader.ctor(), c2_cfg)
+    drain_microtasks()
+    var ldr_js = proxy_get(ctx.js_val.share(), JsKey.str("loader"), ctx.js_val.share())
+    var ldr = Loader.from_js(ldr_js.share())
+
+    var commits = JsVal.of_array()
+    var cstate = JsVal.of_object()
+    cstate.set_str("commits", commits.share())
+    ldr.set_commit_cb(register_test_cb("commit_msg", cstate))
+
+    var logs = JsVal.of_array()
+    var lstate = JsVal.of_object()
+    lstate.set_str("logs", logs.share())
+    var exp_obj = JsVal.of_object()
+    exp_obj.set_str("colors", JsVal.of_int(0))
+    exp_obj.set_str("export", register_test_cb("export_msg", lstate))
+    var _lp = ctx.logger_service().exporter(exp_obj)
+    ldr.set_enable_logs(true)
+    ldr.builtins().set_str("group", Group.ctor())
+
+    var leaf_state = JsVal.of_object()
+    leaf_state.set_str("root_id", JsVal.of_int(ctx.root_id))
+    var leaf_plug = register_test_cb("leaf_interp", leaf_state.share())
+    leaf_plug.set_str("name", JsVal.of_str("leafInterp"))
+
+    var s_props = JsVal.of_object()
+    s_props.set_str("msg", schema_string().raw)
+    s_props.set_str("count", schema_number().default_val(JsVal.of_int(5)).raw)
+    var cfg_schema = schema_object(s_props)
+    var std_box = JsVal.of_object()
+    std_box.set_str("raw", cfg_schema.raw.share())
+    std_box.set_str("uid", JsVal.of_int(cfg_schema.uid_val))
+    var std_obj = JsVal.of_object()
+    std_obj.set_str("version", JsVal.of_int(1))
+    std_obj.set_str("vendor", JsVal.of_str("schemastery"))
+    std_obj.set_str("validate", register_test_cb("schema_std_validate", std_box.share()))
+    cfg_schema.raw.set_str("~standard", std_obj)
+    cfg_schema.raw.set_str("simplify", register_test_cb("schema_simplify", std_box))
+    leaf_plug.set_str("Config", cfg_schema.raw)
+    ldr.builtins().set_str("leafInterp", leaf_plug)
+
+    var leaf_cfg = JsVal.of_object()
+    var l_expr = JsVal.of_object()
+    l_expr.set_str("__jsExpr", JsVal.of_str("baseUrl"))
+    leaf_cfg.set_str("msg", l_expr)
+    var g_items = JsVal.of_array()
+    g_items.arr_push(make_entry_opt("leaf1", "cordis:leafInterp", leaf_cfg))
+    var g_opt = make_entry_opt("g_wrap", "cordis:group", g_items)
+    g_opt.set_str("group", JsVal.of_bool(true))
+    var _cg = ldr.create(g_opt, false, "", false, 0)
+    drain_microtasks()
+
+    var group_raw_child_cfg = ldr.resolve("leaf1").options().get_str("config").get_str("msg").get_str("__jsExpr")
+
+    var child_fib = Fiber.from_js(leaf_state.get_str("childFib"))
+    var upd_fib = Fiber.from_js(leaf_state.get_str("updateTargetFib"))
+
+    var initial_seen_cfg = leaf_state.get_str("seenCfg")
+    var commits_before_emit = commits.arr_len()
+    var cm_args1 = JsVal.of_object()
+    cm_args1.set_str("msg", JsVal.of_str("child_ignored"))
+    cm_args1.set_str("count", JsVal.of_int(9))
+    var e1_a = List<JsVal>.new()
+    e1_a.push(child_fib.js_val.share())
+    e1_a.push(cm_args1)
+    var em1 = proxy_get(child_fib.ctx().js_val.share(), JsKey.str("emit"), child_fib.ctx().js_val.share())
+    var e1_full = List<JsVal>.new()
+    e1_full.push(JsVal.of_str("internal/commit"))
+    e1_full.push(child_fib.js_val.share())
+    e1_full.push(e1_a.get(1).share())
+    var _ec1 = proxy_apply(em1, child_fib.ctx().js_val.share(), e1_full)
+    drain_microtasks()
+    var commits_after_child = commits.arr_len() - commits_before_emit
+
+    var cm_args2 = JsVal.of_object()
+    cm_args2.set_str("msg", JsVal.of_str("committed"))
+    cm_args2.set_str("count", JsVal.of_int(5))
+    var em2 = proxy_get(upd_fib.ctx().js_val.share(), JsKey.str("emit"), upd_fib.ctx().js_val.share())
+    var e2_full = List<JsVal>.new()
+    e2_full.push(JsVal.of_str("internal/commit"))
+    e2_full.push(upd_fib.js_val.share())
+    e2_full.push(cm_args2)
+    var _ec2 = proxy_apply(em2, upd_fib.ctx().js_val.share(), e2_full)
+    drain_microtasks()
+    var commits_after_root = commits.arr_len() - commits_before_emit
+    var committed_snapshot = commits.arr_get(commits.arr_len() - 1)
+    var simplified_omits_default = ldr.resolve("leaf1").options().get_str("config").find_own_entry_slot(JsKey.str("count")) < 0
+
+    var logs_before_upd = logs.arr_len()
+    var cu = JsVal.of_object()
+    cu.set_str("expr", JsVal.of_str("x2"))
+    var _uc = child_fib.update(cu, false)
+    drain_microtasks()
+    var logs_after_child_upd = logs.arr_len() - logs_before_upd
+
+    var ru = JsVal.of_object()
+    ru.set_str("msg", JsVal.of_str("reloaded"))
+    ru.set_str("count", JsVal.of_int(5))
+    var _ur = upd_fib.update(ru, false)
+    drain_microtasks()
+    var logs_after_root_upd = JsVal.of_array()
+    var li = logs_before_upd
+    while li < logs.arr_len() {
+        logs_after_root_upd.arr_push(logs.arr_get(li))
+        li = li + 1
+    }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("seen_cfg", initial_seen_cfg)
+    p1.set_str("seen_child_expr", leaf_state.get_str("seenChildExpr"))
+    p1.set_str("group_raw_child_cfg", group_raw_child_cfg)
+    p1.set_str("commits_after_child", JsVal.of_int(commits_after_child))
+    p1.set_str("commits_after_root", JsVal.of_int(commits_after_root))
+    p1.set_str("last_commit", committed_snapshot)
+    p1.set_str("simplified_omits_default", JsVal.of_bool(simplified_omits_default))
+    p1.set_str("logs_after_child_update", JsVal.of_int(logs_after_child_upd))
+    p1.set_str("logs_after_root_update", logs_after_root_upd)
+    emit_trace(c, 1, "config_interpolate_commit_update", p1)
+
+    // Step 2: Loader[Service.check] with await intercept + cordis:slow
+    var pwr = promise_with_resolvers()
+    var slow_done = pwr.get_str("promise")
+    var resolve_slow = pwr.get_str("resolve")
+
+    var s_state = JsVal.of_object()
+    s_state.set_str("root_id", JsVal.of_int(ctx.root_id))
+    s_state.set_str("slowDone", slow_done)
+    var slow_plug = register_test_cb("slow_plug", s_state.share())
+    slow_plug.set_str("name", JsVal.of_str("slowMod"))
+    ldr.builtins().set_str("slowMod", slow_plug)
+
+    var create_p = ldr.create(make_entry_opt("slow1", "cordis:slowMod", JsVal.of_undefined()), false, "", false, 0)
+    drain_microtasks()
+    var tasks_while_pending = ldr.get_tasks().len()
+
+    var m_state = JsVal.of_object()
+    m_state.set_str("awaited", JsVal.of_int(0))
+    m_state.set_str("unawaited", JsVal.of_int(0))
+
+    var inj_arr = JsVal.of_array()
+    inj_arr.arr_push(JsVal.of_str("loader"))
+
+    var aw_st = m_state.share()
+    aw_st.set_str("key", JsVal.of_str("awaited"))
+    var aw_cb_st = JsVal.of_object()
+    aw_cb_st.set_str("key", JsVal.of_str("awaited"))
+    // Use separate objects so key is not overwritten!
+    var st_aw = JsVal.of_object()
+    st_aw.set_str("key", JsVal.of_str("awaited"))
+    st_aw.set_str("awaited", JsVal.of_int(0))
+    var st_un = JsVal.of_object()
+    st_un.set_str("key", JsVal.of_str("unawaited"))
+    st_un.set_str("unawaited", JsVal.of_int(0))
+
+    var aw_plug = register_test_cb("inc_mounted", st_aw.share())
+    aw_plug.set_str("inject", inj_arr.share())
+    var un_plug = register_test_cb("inc_mounted", st_un.share())
+    un_plug.set_str("inject", inj_arr)
+
+    var icfg = JsVal.of_object()
+    icfg.set_str("await", JsVal.of_bool(true))
+    var ic_ctx = ctx.intercept("loader", icfg)
+    var _pa = ic_ctx.plugin(aw_plug, JsVal.of_undefined())
+    var _pu = ctx.plugin(un_plug, JsVal.of_undefined())
+    drain_microtasks()
+
+    var awaited_before = st_aw.get_str("awaited").as_int()
+    var unawaited_before = st_un.get_str("unawaited").as_int()
+
+    var rargs = List<JsVal>.new()
+    rargs.push(JsVal.of_undefined())
+    var _rs = proxy_apply(resolve_slow, JsVal.of_undefined(), rargs)
+    drain_microtasks()
+    var _cp_st = promise_state(create_p)
+    var _aw_t = ldr.await_tasks()
+    drain_microtasks()
+    var tasks_after_settle = ldr.get_tasks().len()
+
+    var nlist = List<Str>.new()
+    nlist.push("loader")
+    ctx.reflect().notify(nlist)
+    drain_microtasks()
+    var awaited_after = st_aw.get_str("awaited").as_int()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("tasks_while_pending", JsVal.of_int(tasks_while_pending))
+    p2.set_str("awaited_before_settle", JsVal.of_int(awaited_before))
+    p2.set_str("unawaited_before_settle", JsVal.of_int(unawaited_before))
+    p2.set_str("tasks_after_settle", JsVal.of_int(tasks_after_settle))
+    p2.set_str("awaited_after_notify", JsVal.of_int(awaited_after))
+    emit_trace(c, 2, "loader_service_check_await", p2)
+
+    var _df = ctx.fiber().dispose()
+    drain_microtasks()
+    emit_case_pass(c)
+}
+
+fn clone_str_arr(src JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < src.arr_len() {
+        out.arr_push(src.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_internal_plugin_eight_branches_and_volatile_e2e"
+    var ctx = Context.new()
+    var _pl = ctx.plugin(Loader.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var ldr_js = proxy_get(ctx.js_val.share(), JsKey.str("loader"), ctx.js_val.share())
+    var ldr = Loader.from_js(ldr_js.share())
+
+    var commits = JsVal.of_array()
+    var cstate = JsVal.of_object()
+    cstate.set_str("commits", commits.share())
+    ldr.set_commit_cb(register_test_cb("commit_disabled", cstate))
+
+    var logs = JsVal.of_array()
+    var lstate = JsVal.of_object()
+    lstate.set_str("logs", logs.share())
+    var exp_obj = JsVal.of_object()
+    exp_obj.set_str("colors", JsVal.of_int(0))
+    exp_obj.set_str("export", register_test_cb("export_msg", lstate))
+    var _lp = ctx.logger_service().exporter(exp_obj)
+    ldr.set_enable_logs(true)
+    ldr.builtins().set_str("group", Group.ctor())
+
+    // Path A (positive)
+    var st_a = JsVal.of_object()
+    st_a.set_str("root_id", JsVal.of_int(ctx.root_id))
+    var mod_a = register_test_cb("mod_a", st_a.share())
+    mod_a.set_str("name", JsVal.of_str("modA"))
+    ldr.builtins().set_str("modA", mod_a)
+    var _ca = ldr.create(make_entry_opt("a", "cordis:modA", JsVal.of_undefined()), false, "", false, 0)
+    drain_microtasks()
+    var _da = Fiber.from_js(st_a.get_str("entryAFib")).dispose()
+    drain_microtasks()
+    var path_a_commits = commits.arr_len()
+    var path_a_logs = clone_str_arr(logs.share())
+    var pad_v = ldr.resolve("a").options().get_str("disabled")
+    var path_a_disabled = !pad_v.is_falsy()
+
+    // Path B (case 3: child plugin dispose)
+    var st_b = JsVal.of_object()
+    st_b.set_str("root_id", JsVal.of_int(ctx.root_id))
+    var mod_b = register_test_cb("mod_b_root", st_b.share())
+    mod_b.set_str("name", JsVal.of_str("modB"))
+    ldr.builtins().set_str("modB", mod_b)
+    var _cb = ldr.create(make_entry_opt("b", "cordis:modB", JsVal.of_undefined()), false, "", false, 0)
+    drain_microtasks()
+    var _db = Fiber.from_js(st_b.get_str("childBFib")).dispose()
+    drain_microtasks()
+    var commits_after_child_dispose = commits.arr_len()
+    var logs_after_child_dispose = logs.arr_len()
+
+    // Path C (case 4: HMR delete)
+    var st_c = JsVal.of_object()
+    var mod_c = register_test_cb("noop_plug", st_c)
+    mod_c.set_str("name", JsVal.of_str("modC"))
+    ldr.builtins().set_str("modC", mod_c.share())
+    var _cc = ldr.create(make_entry_opt("c", "cordis:modC", JsVal.of_undefined()), false, "", false, 0)
+    drain_microtasks()
+    var _del = ctx.registry().delete(mod_c)
+    drain_microtasks()
+    var commits_after_hmr_delete = commits.arr_len()
+    var logs_after_hmr_delete = logs.arr_len()
+
+    // Path D (case 7: remove)
+    var mod_d = register_test_cb("noop_plug", JsVal.of_object())
+    mod_d.set_str("name", JsVal.of_str("modD"))
+    ldr.builtins().set_str("modD", mod_d)
+    var _cd = ldr.create(make_entry_opt("d", "cordis:modD", JsVal.of_undefined()), false, "", false, 0)
+    drain_microtasks()
+    ldr.remove("d")
+    drain_microtasks()
+    var logs_after_remove = clone_str_arr(logs.share())
+    var commits_after_remove = commits.arr_len()
+
+    // Path E (case 8: disabled update)
+    var mod_e = register_test_cb("noop_plug", JsVal.of_object())
+    mod_e.set_str("name", JsVal.of_str("modE"))
+    ldr.builtins().set_str("modE", mod_e)
+    var _ce = ldr.create(make_entry_opt("e", "cordis:modE", JsVal.of_undefined()), false, "", false, 0)
+    drain_microtasks()
+    var e_dis = JsVal.of_object()
+    e_dis.set_str("disabled", JsVal.of_bool(true))
+    var _ue = ldr.update("e", e_dis, false, "", false, 0)
+    drain_microtasks()
+    var logs_after_disable = clone_str_arr(logs.share())
+    var commits_after_disable = commits.arr_len()
+
+    // Path F (case 6: parent unloading)
+    var mod_f = register_test_cb("noop_plug", JsVal.of_object())
+    mod_f.set_str("name", JsVal.of_str("modF"))
+    ldr.builtins().set_str("modF", mod_f)
+    var gf_arr = JsVal.of_array()
+    gf_arr.arr_push(make_entry_opt("f1", "cordis:modF", JsVal.of_undefined()))
+    var gf_opt = make_entry_opt("gf", "cordis:group", gf_arr)
+    gf_opt.set_str("group", JsVal.of_bool(true))
+    var _cgf = ldr.create(gf_opt, false, "", false, 0)
+    drain_microtasks()
+    var gf_ent = ldr.resolve("gf")
+    var _dgf = Fiber.from_js(gf_ent.fiber_val()).dispose()
+    drain_microtasks()
+    var logs_after_group_unload = clone_str_arr(logs.share())
+    var commits_after_group_unload = commits.arr_len()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("path_a_commits", JsVal.of_int(path_a_commits))
+    p1.set_str("path_a_logs", path_a_logs)
+    p1.set_str("path_a_disabled", JsVal.of_bool(path_a_disabled))
+    p1.set_str("commits_after_child_dispose", JsVal.of_int(commits_after_child_dispose))
+    p1.set_str("logs_after_child_dispose", JsVal.of_int(logs_after_child_dispose))
+    p1.set_str("commits_after_hmr_delete", JsVal.of_int(commits_after_hmr_delete))
+    p1.set_str("logs_after_hmr_delete", JsVal.of_int(logs_after_hmr_delete))
+    p1.set_str("logs_after_remove", logs_after_remove)
+    p1.set_str("commits_after_remove", JsVal.of_int(commits_after_remove))
+    p1.set_str("logs_after_disable", logs_after_disable)
+    p1.set_str("commits_after_disable", JsVal.of_int(commits_after_disable))
+    p1.set_str("logs_after_group_unload", logs_after_group_unload)
+    p1.set_str("commits_after_group_unload", JsVal.of_int(commits_after_group_unload))
+    emit_trace(c, 1, "internal_plugin_filter_branches", p1)
+
+    // Step 2: End-to-end Loader + group volatile hot commit (noSave) + Path G (tree disposal)
+    var events2 = JsVal.of_array()
+    var vst = JsVal.of_object()
+    vst.set_str("root_id", JsVal.of_int(ctx.root_id))
+    vst.set_str("mounts", JsVal.of_int(0))
+    vst.set_str("events", events2.share())
+
+    var vol_props = JsVal.of_object()
+    vol_props.set_str("count", schema_number().volatile().raw)
+    vol_props.set_str("title", schema_string().raw)
+    var vol_schema = schema_object(vol_props)
+    var vst_box = JsVal.of_object()
+    vst_box.set_str("raw", vol_schema.raw.share())
+    vst_box.set_str("uid", JsVal.of_int(vol_schema.uid_val))
+    var vstd = JsVal.of_object()
+    vstd.set_str("version", JsVal.of_int(1))
+    vstd.set_str("vendor", JsVal.of_str("schemastery"))
+    vstd.set_str("validate", register_test_cb("schema_std_validate", vst_box))
+    vol_schema.raw.set_str("~standard", vstd)
+
+    var vol_plug = register_test_cb("vol_leaf", vst.share())
+    vol_plug.set_str("name", JsVal.of_str("volLeaf"))
+    vol_plug.set_str("Config", vol_schema.raw)
+    ldr.builtins().set_str("volLeaf", vol_plug)
+
+    var v1_cfg = JsVal.of_object()
+    v1_cfg.set_str("count", JsVal.of_int(10))
+    v1_cfg.set_str("title", JsVal.of_str("init"))
+
+    var commits_before_step2 = commits.arr_len()
+    var vg_arr = JsVal.of_array()
+    vg_arr.arr_push(make_entry_opt("v1", "cordis:volLeaf", v1_cfg))
+    var vg_opt = make_entry_opt("vg", "cordis:group", vg_arr)
+    vg_opt.set_str("group", JsVal.of_bool(true))
+    var _cvg = ldr.create(vg_opt, false, "", false, 0)
+    drain_microtasks()
+    var mounts_initial = vst.get_str("mounts").as_int()
+
+    var commits_before_vol = commits.arr_len()
+    var v1_new_cfg = JsVal.of_object()
+    v1_new_cfg.set_str("count", JsVal.of_int(99))
+    v1_new_cfg.set_str("title", JsVal.of_str("init"))
+    var v1_upd_opt = JsVal.of_object()
+    v1_upd_opt.set_str("config", v1_new_cfg)
+    var _uv1 = ldr.resolve("v1").update(v1_upd_opt, false, false)
+    drain_microtasks()
+    var mounts_after_vol = vst.get_str("mounts").as_int()
+    var commits_after_no_save = commits.arr_len() - commits_before_vol
+    var v1_live_after = ldr.resolve("v1").options().get_str("config").get_str("count").as_int()
+
+    var logs_before_tree = logs.arr_len()
+    var commits_before_tree = commits.arr_len()
+    var _dt = ctx.fiber().dispose()
+    drain_microtasks()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("mounts_initial", JsVal.of_int(mounts_initial))
+    p2.set_str("mounts_after_vol", JsVal.of_int(mounts_after_vol))
+    p2.set_str("commits_after_no_save", JsVal.of_int(commits_after_no_save))
+    p2.set_str("commits_before_step2_ok", JsVal.of_bool(commits_before_step2 >= 0))
+    p2.set_str("v1_live_after", JsVal.of_int(v1_live_after))
+    p2.set_str("events", events2)
+    p2.set_str("logs_added_by_tree_dispose", JsVal.of_int(logs.arr_len() - logs_before_tree))
+    p2.set_str("commits_added_by_tree_dispose", JsVal.of_int(commits.arr_len() - commits_before_tree))
+    emit_trace(c, 2, "loader_group_volatile_e2e", p2)
+
+    emit_case_pass(c)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_resolve_cache_fallback_and_internal_module_loader"
+    clear_resolve_cache()
+    reset_resolve_host()
+
+    var p_undef = create_resolve(false, "")
+    var p_https = create_resolve(true, "https://example.com/a.js")
+    var undef_is_undef = promise_value(p_undef).tag() == 0
+    var https_is_undef = promise_value(p_https).tag() == 0
+
+    var host_st = JsVal.of_object()
+    var files = JsVal.of_object()
+    files.set_str("/mock_root/package.json", JsVal.of_str("{}"))
+    host_st.set_str("files", files.share())
+    host_st.set_str("baseDir", JsVal.of_str("/mock_root/sub"))
+    set_resolve_host(ResolveHost {
+        exists_fn: register_test_cb("fs_exists", host_st.share()),
+        mkdir_fn: register_test_cb("fs_mkdir", host_st.share()),
+        write_fn: register_test_cb("fs_write", host_st.share()),
+        rename_fn: register_test_cb("fs_rename", host_st.share()),
+        import_fn: register_test_cb("fs_import", host_st.share())
+    })
+
+    var base_url = "file:///mock_root/sub/entry.js"
+    var rp1 = create_resolve(true, base_url)
+    var rp2 = create_resolve(true, base_url)
+    var same_cached_promise = rp1.same_ref(rp2)
+    var r1 = promise_value(rp1)
+    var rp_dir = create_resolve(true, "file:///mock_root/sub/")
+    var r2 = promise_value(rp_dir)
+    var r_args = List<JsVal>.new()
+    r_args.push(JsVal.of_str("./target.mjs"))
+    var r_out = proxy_apply(r1.share(), JsVal.of_undefined(), r_args)
+    var resolved_ok = r1.tag() == 7 && r1.same_ref(r2.share()) && r_out.as_str() == "file:///mock_root/sub/target.mjs"
+    var gi_ok = files.find_own_entry_slot(JsKey.str("/mock_root/.cordis/.gitignore")) >= 0
+    var rm_ok = files.find_own_entry_slot(JsKey.str("/mock_root/.cordis/resolve.mjs")) >= 0
+
+    reset_resolve_host()
+    clear_resolve_cache()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("undef_is_undefined", JsVal.of_bool(undef_is_undef))
+    p1.set_str("https_is_undefined", JsVal.of_bool(https_is_undef))
+    p1.set_str("same_cached_promise", JsVal.of_bool(same_cached_promise))
+    p1.set_str("same_cached_fn", JsVal.of_bool(r1.same_ref(r2)))
+    p1.set_str("resolved_ok", JsVal.of_bool(resolved_ok))
+    p1.set_str("helper_files_created", JsVal.of_bool(gi_ok && rm_ok))
+    emit_trace(c, 1, "resolve_cache_and_fallback", p1)
+
+    // Step 2: ModulePhase + ModuleLoader classification determinism
+    ModuleLoader.reset_cache()
+    var v2_obj = JsVal.of_object()
+    v2_obj.set_str("getOrCreateModuleJob", register_test_cb("noop_plug", JsVal.of_object()))
+    var v1_obj = JsVal.of_object()
+    v1_obj.set_str("getModuleJobForImport", register_test_cb("noop_plug", JsVal.of_object()))
+    var unk_obj = JsVal.of_object()
+    unk_obj.set_str("other", JsVal.of_int(1))
+
+    var n20 = ModuleLoader.from_internal_with(20, v2_obj.share())
+    var n22_v2 = ModuleLoader.from_internal_with(22, v2_obj)
+    ModuleLoader.reset_cache()
+    var n22_v1 = ModuleLoader.from_internal_with(22, v1_obj)
+    ModuleLoader.reset_cache()
+    var n22_unk = ModuleLoader.from_internal_with(22, unk_obj)
+    ModuleLoader.reset_cache()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("phase_source", JsVal.of_int(ModulePhase.Source()))
+    p2.set_str("phase_eval", JsVal.of_int(ModulePhase.Evaluation()))
+    var n20_out = JsVal.of_null()
+    if n20.tag() == 6 { n20_out = n20.get_str("version") }
+    var n22_v2_out = JsVal.of_null()
+    if n22_v2.tag() == 6 { n22_v2_out = n22_v2.get_str("version") }
+    var n22_v1_out = JsVal.of_null()
+    if n22_v1.tag() == 6 { n22_v1_out = n22_v1.get_str("version") }
+    var n22_unk_out = JsVal.of_null()
+    if n22_unk.tag() == 6 { n22_unk_out = n22_unk.get_str("version") }
+    p2.set_str("node20_v2", n20_out)
+    p2.set_str("node22_v2", n22_v2_out)
+    p2.set_str("node22_v1", n22_v1_out)
+    p2.set_str("node22_unknown", n22_unk_out)
+    emit_trace(c, 2, "internal_module_loader_compat", p2)
+
+    emit_case_pass(c)
+}
+
+fn main() int {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

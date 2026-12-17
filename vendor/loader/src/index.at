@@ -1,0 +1,655 @@
+// Pure Auto Cordis Loader entry barrel and `Loader` service mirrored from deepseek-harness
+// `vendor/loader/src/index.ts` (blob ac575274558d6f3b4eeba4c9ad41d4256f4cb942)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+// `./config/entry.ts`
+pub use config_runtime.EntryOptions
+pub use config_runtime.Entry
+pub use config_runtime.entry_key
+pub use config_runtime.take_entries_keys
+pub use config_runtime.sort_keys
+pub use config_runtime.sort_keys_default
+
+// `./config/group.ts`
+pub use config_runtime.EntryGroup
+pub use config_runtime.Group
+pub use config_runtime.entry_group_key
+
+// `./config/isolate.ts`
+pub use config_runtime.swap
+pub use config_runtime.LocalRealm
+pub use config_runtime.GlobalRealm
+pub use config_runtime.isolate
+
+// `./config/tree.ts`
+pub use config_runtime.ENTRY_TREE_SEP
+pub use config_runtime.members_of_entry
+pub use config_runtime.EntryTree
+
+// `./config/utils.ts`
+pub use config_utils.JsExpr
+pub use config_utils.is_js_expr
+pub use config_utils.evaluate
+pub use config_utils.interpolate
+
+// `./internal.ts`
+pub use internal.MODULE_PHASE_SOURCE
+pub use internal.MODULE_PHASE_EVALUATION
+pub use internal.ModulePhase
+pub use internal.ResolveResult
+pub use internal.LoadResult
+pub use internal.ModuleRequest
+pub use internal.classify_module_loader
+pub use internal.ModuleLoader
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.FiberState
+use cordis.index.Inject
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.is_object
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+use cordis.index.sym_check
+use cordis.index.sym_tracker
+use config_runtime.make_entry_change
+
+fn tag_undef() int { return 0 }
+fn tag_int() int { return 3 }
+fn tag_str() int { return 4 }
+fn tag_arr() int { return 5 }
+fn tag_obj() int { return 6 }
+fn tag_func() int { return 7 }
+
+var _loaders List<dynamic> = List<dynamic>.new()
+
+type LoaderCallable as JsCallable {
+    pub op Str
+    pub lid int
+    pub box JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch_loader_index_op(.op, .lid, .box, this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        return LoaderCallable { op: .op.clone(), lid: .lid, box: .box.share() }
+    }
+}
+
+fn mk_lcb(op Str, lid int, box JsVal) JsVal {
+    return register_js_function(op, 0, false, JsVal.of_undefined(), LoaderCallable {
+        op: op,
+        lid: lid,
+        box: box
+    })
+}
+
+fn mk_lctor(proto JsVal) JsVal {
+    return register_js_function("Loader", 0, true, proto, LoaderCallable {
+        op: "ldr_ctor",
+        lid: -1,
+        box: JsVal.of_undefined()
+    })
+}
+
+fn loader_id_of_js(v JsVal) int {
+    if !is_object(v.share()) { return -1 }
+    var idv = proxy_get(v.share(), JsKey.str("__lid"), v.share())
+    if idv.tag() == tag_int() { return idv.as_int() }
+    return -1
+}
+
+/// Normalize ESM/CJS/default export shapes before applying a plugin.
+pub fn unwrap_exports(exports JsVal) JsVal {
+    if is_nullable(exports.share()) {
+        return exports
+    }
+    var cur = exports.share()
+    if is_object(cur.share()) || cur.tag() == tag_func() {
+        var def_v = proxy_get(cur.share(), JsKey.str("default"), cur.share())
+        if !is_nullable(def_v.share()) {
+            cur = def_v
+        }
+    }
+    if is_object(cur.share()) || cur.tag() == tag_func() {
+        var esm = proxy_get(cur.share(), JsKey.str("__esModule"), cur.share())
+        if esm.is_falsy() {
+            return cur
+        }
+        var def2 = proxy_get(cur.share(), JsKey.str("default"), cur.share())
+        if !is_nullable(def2.share()) {
+            return def2
+        }
+    }
+    return cur
+}
+
+fn loader_show_log_impl(lid int, entry_js JsVal, kind Str) void {
+    var lrec dynamic = _loaders.get(lid)
+    var ent = Entry.from_js(entry_js)
+    if ent.eid < 0 { return }
+    var opt = ent.options()
+    var grp_v = opt.get_str("group")
+    if !grp_v.is_falsy() { return }
+    var par_tree = ent.parent().tree()
+    var en_logs = par_tree.js_val.get_str("enableLogs")
+    if en_logs.is_falsy() { return }
+
+    var rctx_raw dynamic = lrec.ctx_js
+    var rctx = JsVal { raw: rctx_raw }
+    var root_ctx = proxy_get(rctx.share(), JsKey.str("root"), rctx.share())
+    if !is_object(root_ctx.share()) { root_ctx = rctx.share() }
+    var lg = proxy_get(root_ctx.share(), JsKey.str("logger"), root_ctx.share())
+    if lg.tag() == tag_func() {
+        var largs = List<JsVal>.new()
+        largs.push(JsVal.of_str("loader"))
+        var named_lg = proxy_apply(lg, root_ctx, largs)
+        var info_fn = proxy_get(named_lg.share(), JsKey.str("info"), named_lg.share())
+        if info_fn.tag() == tag_func() {
+            var iargs = List<JsVal>.new()
+            iargs.push(JsVal.of_str("%s plugin %C"))
+            iargs.push(JsVal.of_str(kind))
+            iargs.push(opt.get_str("name"))
+            var ignored = false
+            try {
+                var _u = proxy_apply(info_fn, named_lg, iargs)
+            } catch _e {
+                ignored = true
+            }
+            var _unused = ignored
+        }
+    }
+}
+
+fn loader_locate_impl(lid int, fiber_js JsVal) JsVal {
+    var cur = fiber_js.share()
+    var guard = 0
+    while guard < 512 && is_object(cur.share()) {
+        var f = Fiber.from_js(cur.share())
+        var fe = f.entry()
+        if !is_nullable(fe.share()) {
+            return JsVal.of_str(Entry.from_js(fe).id())
+        }
+        var pctx = f.parent_ctx().js_val
+        if is_nullable(pctx.share()) {
+            return JsVal.of_undefined()
+        }
+        var next_fib = proxy_get(pctx.share(), JsKey.str("fiber"), pctx.share())
+        if cur.same_ref(next_fib.share()) {
+            return JsVal.of_undefined()
+        }
+        cur = next_fib
+        guard = guard + 1
+    }
+    return JsVal.of_undefined()
+}
+
+pub fn loader_service_check(lid int, self_arg JsVal) bool {
+    var lrec dynamic = _loaders.get(lid)
+    var target = self_arg.share()
+    if !is_object(target.share()) {
+        target = JsVal { raw: lrec.js_val }
+    }
+    var cfg = Service.resolve_config_for(target, JsVal.of_undefined(), JsVal.of_undefined())
+    if is_object(cfg.share()) {
+        var aw_v = cfg.get_str("await")
+        if !aw_v.is_falsy() {
+            var tree = EntryTree.from_js(JsVal { raw: lrec.tree_js })
+            if tree.get_tasks().len() > 0 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn loader_init_on_target(target_opt JsVal, has_target bool, ctx Context, config JsVal, commit_cb JsVal, env_data JsVal) Loader {
+    var lid = _loaders.len()
+    var commit_disp = mk_lcb("ldr_commit_disp", lid, JsVal.of_undefined())
+    var tree = EntryTree.with_commit(ctx, commit_disp)
+    var lj = tree.js_val.share()
+    if has_target && is_object(target_opt.share()) {
+        // Note: target_opt (ctor instance) receives mirrored properties; lj holds EntryTree state
+        var _t = 0
+    }
+    lj.set_str("__lid", JsVal.of_int(lid))
+    lj.set_str("name", JsVal.of_str("loader"))
+    var cfg_obj = config.share()
+    if !is_object(cfg_obj.share()) {
+        cfg_obj = JsVal.of_object()
+    }
+    lj.set_str("config", cfg_obj.share())
+
+    var ed_obj = env_data.share()
+    if !is_object(ed_obj.share()) {
+        ed_obj = JsVal.of_object()
+        ed_obj.set_str("startTime", JsVal.of_int(0))
+    }
+    lj.set_str("envData", ed_obj.share())
+    lj.set_str("internal", ModuleLoader.from_internal())
+    lj.set_str("builtins", JsVal.of_object_null_proto())
+
+    var base_v = cfg_obj.get_str("baseUrl")
+    if base_v.tag() == tag_str() && base_v.as_str() != "" {
+        var _sb = tree.context().set_prop("baseUrl", base_v)
+    }
+
+    var def_commit = commit_cb.share()
+    if def_commit.tag() != tag_func() {
+        def_commit = mk_lcb("ldr_noop", lid, JsVal.of_undefined())
+    }
+    lj.set_str("commit", def_commit)
+    lj.set_str("showLog", mk_lcb("ldr_show_log", lid, JsVal.of_undefined()))
+    lj.set_str("locate", mk_lcb("ldr_locate", lid, JsVal.of_undefined()))
+    lj.set_str("exit", mk_lcb("ldr_exit", lid, JsVal.of_undefined()))
+    lj.set_str("unwrapExports", mk_lcb("ldr_unwrap", lid, JsVal.of_undefined()))
+
+    var check_fn = mk_lcb("ldr_check", lid, JsVal.of_undefined())
+    lj.set_prop(JsKey.sym(sym_check()), check_fn.share())
+
+    var tr_obj = JsVal.of_object()
+    tr_obj.set_str("associate", JsVal.of_str("loader"))
+    tr_obj.set_str("property", JsVal.of_str("ctx"))
+    tr_obj.set_str("noShadow", JsVal.of_bool(true))
+    var _dt = define_property(lj.share(), JsKey.sym(sym_tracker()), tr_obj)
+
+    var rec dynamic = {
+        "lid": lid,
+        "js_val": lj.raw,
+        "tree_js": tree.js_val.raw,
+        "tid": tree.tid,
+        "ctx_js": ctx.js_val.raw,
+        "tctx_js": tree.context().js_val.raw,
+        "root_id": ctx.root_id
+    }
+    _loaders.push(rec.move)
+
+    // Register 'loader' service with check predicate
+    var refl = ctx.reflect()
+    var prov_fn = proxy_get(refl.js_val.share(), JsKey.str("provide"), refl.js_val.share())
+    var pargs = List<JsVal>.new()
+    pargs.push(JsVal.of_str("loader"))
+    pargs.push(lj.share())
+    pargs.push(check_fn)
+    var _pr = proxy_apply(prov_fn, refl.js_val, pargs)
+
+    // Hook 1: internal/config
+    var evs = ctx.events()
+    var _h1 = evs.on(JsVal.of_str("internal/config"), mk_lcb("ldr_on_config", lid, JsVal.of_undefined()), JsVal.of_undefined())
+    // Hook 2: internal/commit
+    var _h2 = evs.on(JsVal.of_str("internal/commit"), mk_lcb("ldr_on_commit", lid, JsVal.of_undefined()), JsVal.of_undefined())
+    // Hook 3: internal/update (global: true)
+    var upd_opt = JsVal.of_object()
+    upd_opt.set_str("global", JsVal.of_bool(true))
+    var _h3 = evs.on(JsVal.of_str("internal/update"), mk_lcb("ldr_on_update", lid, JsVal.of_undefined()), upd_opt)
+    // Hook 4: internal/plugin
+    var _h4 = evs.on(JsVal.of_str("internal/plugin"), mk_lcb("ldr_on_plugin", lid, JsVal.of_undefined()), JsVal.of_undefined())
+
+    // Mount isolate plugin on ctx
+    var iso_fn = register_js_function("isolate", 0, false, JsVal.of_undefined(), LoaderCallable {
+        op: "ldr_iso_apply",
+        lid: lid,
+        box: JsVal.of_undefined()
+    })
+    var _ip = ctx.plugin(iso_fn, JsVal.of_undefined())
+
+    return Loader { lid: lid, js_val: lj, tree: tree }
+}
+
+fn dispatch_loader_index_op(op Str, lid int, box JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ldr_ctor" {
+        var ctx_js = args.get(0).share()
+        var cfg = JsVal.of_object()
+        if args.len() > 1 && is_object(args.get(1).share()) { cfg = args.get(1).share() }
+        var rid = 0
+        var c_fib = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+        var f_obj = Fiber.from_js(c_fib)
+        if f_obj.fid >= 0 { rid = f_obj.root_id }
+        var c = Context { js_val: ctx_js, root_id: rid }
+        var ldr = loader_init_on_target(this_arg, true, c, cfg, JsVal.of_undefined(), JsVal.of_undefined())
+        return ldr.js_val
+    }
+    if op == "ldr_iso_apply" {
+        var ctx_js = args.get(0).share()
+        var lrec dynamic = _loaders.get(lid)
+        var rid int = lrec.root_id
+        isolate(Context { js_val: ctx_js, root_id: rid })
+        return JsVal.of_undefined()
+    }
+    if op == "ldr_commit_disp" {
+        var lrec dynamic = _loaders.get(lid)
+        var lj = JsVal { raw: lrec.js_val }
+        var cfn = proxy_get(lj.share(), JsKey.str("commit"), lj.share())
+        if cfn.tag() == tag_func() {
+            return proxy_apply(cfn, lj, args)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "ldr_noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "ldr_exit" {
+        return JsVal.of_undefined()
+    }
+    if op == "ldr_check" {
+        return JsVal.of_bool(loader_service_check(lid, this_arg))
+    }
+    if op == "ldr_unwrap" {
+        var exp = JsVal.of_undefined()
+        if args.len() > 0 { exp = args.get(0).share() }
+        return unwrap_exports(exp)
+    }
+    if op == "ldr_show_log" {
+        var ej = JsVal.of_undefined()
+        var kind = ""
+        if args.len() > 0 { ej = args.get(0).share() }
+        if args.len() > 1 && args.get(1).tag() == tag_str() { kind = args.get(1).as_str() }
+        loader_show_log_impl(lid, ej, kind)
+        return JsVal.of_undefined()
+    }
+    if op == "ldr_locate" {
+        var fib_js = JsVal.of_undefined()
+        if args.len() > 0 {
+            fib_js = args.get(0).share()
+        } else {
+            var lrec dynamic = _loaders.get(lid)
+            var tctx = JsVal { raw: lrec.tctx_js }
+            fib_js = proxy_get(tctx.share(), JsKey.str("fiber"), tctx.share())
+        }
+        return loader_locate_impl(lid, fib_js)
+    }
+    if op == "ldr_on_config" {
+        var fib_js = args.get(0).share()
+        var next_fn = args.get(1).share()
+        var cfg = proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new())
+        var f = Fiber.from_js(fib_js.share())
+        var fe = f.entry()
+        if is_nullable(fe.share()) {
+            return cfg
+        }
+        var pctx = f.parent_ctx().js_val
+        if is_object(pctx.share()) {
+            var pfe = Fiber.from_ctx(Context { js_val: pctx, root_id: f.root_id }).entry()
+            if pfe.same_ref(fe.share()) {
+                return cfg
+            }
+        }
+        var rt = f.runtime_obj()
+        if is_object(rt.share()) {
+            var cb = rt.get_str("callback")
+            if is_object(cb.share()) || cb.tag() == tag_func() {
+                var eg_mark = cb.get_prop(JsKey.sym(entry_group_key()))
+                if !eg_mark.is_falsy() {
+                    return cfg
+                }
+            }
+        }
+        return interpolate(f.ctx().js_val.share(), cfg)
+    }
+    if op == "ldr_on_commit" {
+        var fib_js = args.get(0).share()
+        var cfg = args.get(1).share()
+        var f = Fiber.from_js(fib_js.share())
+        var fe = f.entry()
+        if is_nullable(fe.share()) {
+            return JsVal.of_undefined()
+        }
+        var pctx = f.parent_ctx().js_val
+        if is_object(pctx.share()) {
+            var pfe = Fiber.from_ctx(Context { js_val: pctx, root_id: f.root_id }).entry()
+            if pfe.same_ref(fe.share()) {
+                return JsVal.of_undefined()
+            }
+        }
+        var out_cfg = cfg.share()
+        var rt = f.runtime_obj()
+        if is_object(rt.share()) {
+            var schema = rt.get_str("Config")
+            if is_object(schema.share()) || schema.tag() == tag_func() {
+                var unparse = proxy_get(schema.share(), JsKey.str("simplify"), schema.share())
+                if unparse.tag() == tag_func() {
+                    var sargs = List<JsVal>.new()
+                    sargs.push(cfg.share())
+                    out_cfg = proxy_apply(unparse, schema, sargs)
+                }
+            }
+        }
+        var ent = Entry.from_js(fe.share())
+        var opt = ent.options()
+        var legacy = opt.shallow_clone()
+        opt.set_str("config", out_cfg.share())
+        var par = ent.parent()
+        var ch = make_entry_change(opt.get_str("id").as_str(), par.js_val.share(), false, JsVal.of_undefined(), true, opt.share(), true, legacy)
+        par.tree().commit(ch)
+        return JsVal.of_undefined()
+    }
+    if op == "ldr_on_update" {
+        var next_fn = args.get(1).share()
+        var f = Fiber.from_js(this_arg.share())
+        var fe = f.entry()
+        if is_nullable(fe.share()) {
+            return proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new())
+        }
+        var pctx = f.parent_ctx().js_val
+        if is_object(pctx.share()) {
+            var pfe = Fiber.from_ctx(Context { js_val: pctx, root_id: f.root_id }).entry()
+            if pfe.same_ref(fe.share()) {
+                return proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new())
+            }
+        }
+        loader_show_log_impl(lid, fe, "reload")
+        return proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    if op == "ldr_on_plugin" {
+        var fib_js = args.get(0).share()
+        var f = Fiber.from_js(fib_js.share())
+        // 1. set fiber.entry & resolve entry inject
+        var pctx = f.parent_ctx().js_val
+        if is_object(pctx.share()) {
+            var par_ent = proxy_get(pctx.share(), JsKey.sym(entry_key()), pctx.share())
+            if !is_nullable(par_ent.share()) && is_nullable(f.entry()) {
+                f.set_entry(par_ent.share())
+                var e_inj = Entry.from_js(par_ent).options().get_str("inject")
+                var _ir = Inject.resolve(e_inj, f.inject_obj())
+            }
+        }
+
+        // 2. handle self-dispose (cases 1..8)
+        // case 1: fiber is created (uid non-falsy)
+        var uid_v = f.uid()
+        if !uid_v.is_falsy() { return JsVal.of_undefined() }
+        // case 2: fiber is not tracked by loader
+        var fe = f.entry()
+        if is_nullable(fe.share()) { return JsVal.of_undefined() }
+        // case 3: child plugin under entry
+        var pf = Fiber.from_js(JsVal.of_undefined())
+        if is_object(pctx.share()) {
+            pf = Fiber.from_ctx(Context { js_val: pctx.share(), root_id: f.root_id })
+            if !is_nullable(pf.js_val.share()) && pf.entry().same_ref(fe.share()) {
+                return JsVal.of_undefined()
+            }
+        }
+        // case 4: plugin deleted from registry (HMR)
+        var rt = f.runtime_obj()
+        if is_object(rt.share()) {
+            var cb = rt.get_str("callback")
+            var lrec dynamic = _loaders.get(lid)
+            var lctx = Context { js_val: JsVal { raw: lrec.ctx_js }, root_id: f.root_id }
+            var has_reg = lctx.registry().has_plugin(cb)
+            if !has_reg {
+                return JsVal.of_undefined()
+            }
+        }
+        // case 5: entry's tree is being disposed
+        var ent = Entry.from_js(fe.share())
+        var par = ent.parent()
+        var par_tree = par.tree()
+        var tree_uid = par_tree.context().fiber().uid()
+        if tree_uid.is_falsy() { return JsVal.of_undefined() }
+
+        loader_show_log_impl(lid, fe.share(), "unload")
+
+        // case 6: entry's parent is unloading
+        if !is_nullable(pf.js_val.share()) && pf.state() == FiberState.UNLOADING() {
+            return JsVal.of_undefined()
+        }
+        // case 7: entry is being removed by loader
+        var opt = ent.options()
+        var oid_v = opt.get_str("id")
+        if oid_v.tag() == tag_str() {
+            var store_item = par_tree.store().get_prop(JsKey.str(oid_v.as_str()))
+            var store_same = store_item.same_ref(ent.js_val.share())
+            if !store_same {
+                return JsVal.of_undefined()
+            }
+        }
+        // case 8: fiber disposed by loader behavior (already disabled)
+        if ent.disabled() {
+            return JsVal.of_undefined()
+        }
+
+        var legacy = opt.shallow_clone()
+        opt.set_str("disabled", JsVal.of_bool(true))
+        if oid_v.tag() == tag_str() {
+            var ch = make_entry_change(oid_v.as_str(), par.js_val.share(), false, JsVal.of_undefined(), true, opt.share(), true, legacy)
+            par_tree.commit(ch)
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+var _loader_ctor_box List<JsVal> = List<JsVal>.new()
+
+pub type Loader {
+    pub lid int
+    pub js_val JsVal
+    pub tree EntryTree
+
+    static fn ctor() JsVal {
+        if _loader_ctor_box.len() == 0 {
+            var proto = JsVal.of_object()
+            var c = mk_lctor(proto)
+            _loader_ctor_box.push(c.move)
+        }
+        return _loader_ctor_box.get(0).share()
+    }
+
+    static fn from_js(v JsVal) Loader {
+        var lid = loader_id_of_js(v.share())
+        var raw_v = v
+        if lid >= 0 && lid < _loaders.len() {
+            var lrec dynamic = _loaders.get(lid)
+            raw_v = JsVal { raw: lrec.js_val }
+        }
+        return Loader { lid: lid, js_val: raw_v.share(), tree: EntryTree.from_js(raw_v) }
+    }
+
+    static fn new(ctx Context, config JsVal) Loader {
+        return loader_init_on_target(JsVal.of_undefined(), false, ctx, config, JsVal.of_undefined(), JsVal.of_undefined())
+    }
+
+    static fn new_with_commit(ctx Context, config JsVal, commit_cb JsVal) Loader {
+        return loader_init_on_target(JsVal.of_undefined(), false, ctx, config, commit_cb, JsVal.of_undefined())
+    }
+
+    fn context() Context {
+        return .tree.context()
+    }
+
+    fn root() EntryGroup {
+        return .tree.root()
+    }
+
+    fn store() JsVal {
+        return .tree.store()
+    }
+
+    fn builtins() JsVal {
+        return .js_val.get_str("builtins")
+    }
+
+    fn internal() JsVal {
+        return .js_val.get_str("internal")
+    }
+
+    fn set_internal(v JsVal) void {
+        var j = .js_val.share()
+        j.set_str("internal", v)
+    }
+
+    fn env_data() JsVal {
+        return .js_val.get_str("envData")
+    }
+
+    fn set_enable_logs(enabled bool) void {
+        var t = .tree
+        t.set_enable_logs(enabled)
+    }
+
+    fn set_commit_cb(cb JsVal) void {
+        var j = .js_val.share()
+        j.set_str("commit", cb)
+    }
+
+    fn entries() List<Entry> {
+        return .tree.entries()
+    }
+
+    fn get_tasks() List<JsVal> {
+        return .tree.get_tasks()
+    }
+
+    fn await_tasks() JsVal {
+        return .tree.await_tasks()
+    }
+
+    fn ensure_id(options JsVal) Str {
+        return .tree.ensure_id(options)
+    }
+
+    fn resolve(id Str) Entry {
+        return .tree.resolve(id)
+    }
+
+    fn resolve_group(has_id bool, id Str) EntryGroup {
+        return .tree.resolve_group(has_id, id)
+    }
+
+    fn create(options JsVal, has_parent bool, parent_id Str, has_pos bool, position int) JsVal {
+        return .tree.create(options, has_parent, parent_id, has_pos, position)
+    }
+
+    fn remove(id Str) void {
+        var t = .tree
+        t.remove(id)
+    }
+
+    fn update(id Str, options JsVal, has_parent bool, parent_id Str, has_pos bool, position int) JsVal {
+        return .tree.update(id, options, has_parent, parent_id, has_pos, position)
+    }
+
+    fn show_log(entry Entry, kind Str) void {
+        loader_show_log_impl(.lid, entry.js_val.share(), kind)
+    }
+
+    fn locate(fiber Fiber) JsVal {
+        return loader_locate_impl(.lid, fiber.js_val.share())
+    }
+
+    fn exit() void {
+        var _x = 0
+    }
+
+    fn unwrap(exports JsVal) JsVal {
+        return unwrap_exports(exports)
+    }
+}
