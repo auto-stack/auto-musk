@@ -1,0 +1,513 @@
+// Pure Auto `@deepseek-ai/dsh-cmdline` mirrored from deepseek-harness
+// `packages/boot/cmdline/src/index.ts` (blob 5e877f89e95b40ed32cbdeef76f351a23335d683)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Pure Auto has no Node `process.stdin`/`process.stdout`/`process.stderr` streams or
+// external `commander` runtime dependency, so `internals()` exposes injectable JS stream
+// objects and `parse_cmdline` interacts structurally with any Commander-compatible JsVal.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.enqueue_microtask
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+
+// ============================================================================
+// Mirrored structural types
+// ============================================================================
+
+/// Read-only view of the launcher's inner arguments (`CmdlineArgs`).
+pub type CmdlineArgs {
+    pub js_val JsVal
+
+    static fn from_js(js_val JsVal) CmdlineArgs {
+        return CmdlineArgs { js_val: js_val }
+    }
+
+    fn get() JsVal {
+        var gf = proxy_get(.js_val.share(), JsKey.str("get"), .js_val.share())
+        return proxy_apply(gf, .js_val.share(), List<JsVal>.new())
+    }
+}
+
+/// Bounded process-exit request (`AppExit`).
+pub type AppExit {
+    pub js_val JsVal
+
+    static fn from_js(js_val JsVal) AppExit {
+        return AppExit { js_val: js_val }
+    }
+
+    fn call(code int) void {
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_int(code))
+        var _ignored = proxy_apply(.js_val.share(), JsVal.of_undefined(), args)
+    }
+}
+
+/// Successful application-startup signal owned by the launcher (`AppReady`).
+pub type AppReady {
+    pub js_val JsVal
+
+    static fn from_js(js_val JsVal) AppReady {
+        return AppReady { js_val: js_val }
+    }
+
+    fn on_ready(listener JsVal) JsVal {
+        var on_fn = proxy_get(.js_val.share(), JsKey.str("onReady"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(listener)
+        return proxy_apply(on_fn, .js_val.share(), args)
+    }
+}
+
+/// The launcher facts an app needs (`CmdlineHost`).
+pub type CmdlineHost {
+    pub args JsVal
+    pub exit JsVal
+    pub ready JsVal
+
+    static fn make(args JsVal, exit JsVal, ready JsVal) CmdlineHost {
+        return CmdlineHost { args: args, exit: exit, ready: ready }
+    }
+
+    fn to_js() JsVal {
+        var obj = JsVal.of_object()
+        obj.set_str("args", .args.share())
+        obj.set_str("exit", .exit.share())
+        if .ready.tag() != JS_UNDEFINED {
+            obj.set_str("ready", .ready.share())
+        }
+        return obj
+    }
+}
+
+/// Process stdin operations used to bind a stdio application's lifetime (`AppStdin`).
+pub type AppStdin {
+    pub js_val JsVal
+
+    static fn from_js(js_val JsVal) AppStdin {
+        return AppStdin { js_val: js_val }
+    }
+
+    fn readable_ended() bool {
+        var re = proxy_get(.js_val.share(), JsKey.str("readableEnded"), .js_val.share())
+        return !re.is_falsy()
+    }
+
+    fn once(event Str, listener JsVal) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("once"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_str(event))
+        args.push(listener)
+        return proxy_apply(f, .js_val.share(), args)
+    }
+
+    fn off(event Str, listener JsVal) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("off"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_str(event))
+        args.push(listener)
+        return proxy_apply(f, .js_val.share(), args)
+    }
+}
+
+// ============================================================================
+// Callable dispatcher & internals singleton
+// ============================================================================
+
+var _internals_ready bool = false
+var _internals_box List<JsVal> = List<JsVal>.new()
+var _queue_microtask_hook List<JsVal> = List<JsVal>.new()
+
+fn str_starts_with(s Str, prefix Str) bool {
+    var su = str_to_utf16(s)
+    var pu = str_to_utf16(prefix)
+    var sn = su.len()
+    var pn = pu.len()
+    if sn < pn {
+        return false
+    }
+    var i = 0
+    while i < pn {
+        if su.get(i) != pu.get(i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn call_noop() JsVal {
+    var cb JsCallable = CmdlineCallable { op: "noop", state: JsVal.of_undefined() }
+    return register_js_function("noop", 0, false, JsVal.of_undefined(), cb)
+}
+
+fn make_default_stdin() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("readableEnded", JsVal.of_bool(false))
+    var noop_cb JsCallable = CmdlineCallable { op: "noop", state: JsVal.of_undefined() }
+    s.set_str("once", register_js_function("once", 2, false, JsVal.of_undefined(), noop_cb))
+    var noop_cb2 JsCallable = CmdlineCallable { op: "noop", state: JsVal.of_undefined() }
+    s.set_str("off", register_js_function("off", 2, false, JsVal.of_undefined(), noop_cb2))
+    return s
+}
+
+fn make_default_writer(name Str) JsVal {
+    var w = JsVal.of_object()
+    var cb JsCallable = CmdlineCallable { op: "default_write", state: JsVal.of_undefined() }
+    w.set_str("write", register_js_function(name, 1, false, JsVal.of_undefined(), cb))
+    return w
+}
+
+fn ensure_internals() JsVal {
+    if !_internals_ready || _internals_box.len() == 0 {
+        var obj = JsVal.of_object()
+        obj.set_str("stdin", make_default_stdin())
+        obj.set_str("stdout", make_default_writer("write"))
+        obj.set_str("stderr", make_default_writer("write"))
+        if _internals_box.len() == 0 {
+            _internals_box.push(obj.move)
+        } else {
+            _internals_box.set(0, obj.move)
+        }
+        _internals_ready = true
+    }
+    return _internals_box.get(0).share()
+}
+
+/// Process streams used by app command lines and stdio lifetime binding; tests substitute them.
+pub fn internals() JsVal {
+    return ensure_internals()
+}
+
+/// Restore default stdin/stdout/stderr streams and clear any microtask spy hook.
+pub fn reset_internals() void {
+    var obj = ensure_internals()
+    obj.set_str("stdin", make_default_stdin())
+    obj.set_str("stdout", make_default_writer("write"))
+    obj.set_str("stderr", make_default_writer("write"))
+    _queue_microtask_hook = List<JsVal>.new()
+}
+
+/// Install a test spy for `queueMicrotask` used by `exit_on_stdin_end` when `stdin.readableEnded` is true.
+pub fn set_queue_microtask_hook(hook JsVal) void {
+    if _queue_microtask_hook.len() == 0 {
+        _queue_microtask_hook.push(hook)
+    } else {
+        _queue_microtask_hook.set(0, hook)
+    }
+}
+
+/// Remove any installed `queueMicrotask` test spy.
+pub fn clear_queue_microtask_hook() void {
+    _queue_microtask_hook = List<JsVal>.new()
+}
+
+type CmdlineCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CmdlineCallable { op: .op.clone(), state: .state.share() }
+        return c
+    }
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var op_s = .op.clone()
+        var st = .state.share()
+        if op_s == "noop" {
+            return JsVal.of_undefined()
+        }
+        if op_s == "default_write" {
+            return JsVal.of_bool(true)
+        }
+        if op_s == "cmdline_args_get" {
+            return st
+        }
+        if op_s == "exit_zero" {
+            var eargs = List<JsVal>.new()
+            eargs.push(JsVal.of_int(0))
+            var _ign = proxy_apply(st, JsVal.of_undefined(), eargs)
+            return JsVal.of_undefined()
+        }
+        if op_s == "stdin_on_end" {
+            var active_v = st.get_str("active")
+            var ended_v = st.get_str("ended")
+            var is_active = !active_v.is_falsy()
+            var has_ended = !ended_v.is_falsy()
+            if !is_active || has_ended {
+                return JsVal.of_undefined()
+            }
+            st.set_str("ended", JsVal.of_bool(true))
+            var ready_val = st.get_str("ready")
+            var exit_fn = st.get_str("exit")
+            var ez_cb JsCallable = CmdlineCallable { op: "exit_zero", state: exit_fn }
+            var ez_js = register_js_function("exitZero", 0, false, JsVal.of_undefined(), ez_cb)
+            var on_ready_fn = proxy_get(ready_val.share(), JsKey.str("onReady"), ready_val.share())
+            var r_args = List<JsVal>.new()
+            r_args.push(ez_js)
+            var cancel = proxy_apply(on_ready_fn, ready_val, r_args)
+            st.set_str("cancel_ready", cancel)
+            return JsVal.of_undefined()
+        }
+        if op_s == "stdin_effect_dispose" {
+            st.set_str("active", JsVal.of_bool(false))
+            var cancel_fn = st.get_str("cancel_ready")
+            if cancel_fn.tag() == JS_FUNC {
+                var _cr = proxy_apply(cancel_fn, JsVal.of_undefined(), List<JsVal>.new())
+            }
+            var stdin_val = st.get_str("stdin")
+            var on_end_fn = st.get_str("on_end")
+            var off_fn = proxy_get(stdin_val.share(), JsKey.str("off"), stdin_val.share())
+            var oargs = List<JsVal>.new()
+            oargs.push(JsVal.of_str("end"))
+            oargs.push(on_end_fn)
+            var _or = proxy_apply(off_fn, stdin_val, oargs)
+            return JsVal.of_undefined()
+        }
+        if op_s == "stdin_effect_setup" {
+            var disp_cb JsCallable = CmdlineCallable { op: "stdin_effect_dispose", state: st }
+            return register_js_function("stdinEffectDispose", 0, false, JsVal.of_undefined(), disp_cb)
+        }
+        if op_s == "write_out" {
+            var chunk = JsVal.of_str("")
+            if args.len() > 0 {
+                chunk = args.get(0).share()
+            }
+            var out_stream = internals().get_str("stdout")
+            var wr_fn = proxy_get(out_stream.share(), JsKey.str("write"), out_stream.share())
+            var wargs = List<JsVal>.new()
+            wargs.push(chunk)
+            var _w = proxy_apply(wr_fn, out_stream, wargs)
+            return JsVal.of_undefined()
+        }
+        if op_s == "write_err" {
+            var chunk = JsVal.of_str("")
+            if args.len() > 0 {
+                chunk = args.get(0).share()
+            }
+            var err_stream = internals().get_str("stderr")
+            var wr_fn = proxy_get(err_stream.share(), JsKey.str("write"), err_stream.share())
+            var wargs = List<JsVal>.new()
+            wargs.push(chunk)
+            var _w = proxy_apply(wr_fn, err_stream, wargs)
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+// ============================================================================
+// Public API mirrored from packages/boot/cmdline/src/index.ts
+// ============================================================================
+
+/// Provide launcher facts on a host context before any tree entry mounts:
+/// the frozen command-line argument snapshot, bounded exit request, and
+/// optional successful-startup signal.
+pub fn provide_cmdline(ctx Context, host JsVal) void {
+    var raw_args = proxy_get(host.share(), JsKey.str("args"), host.share())
+    var snapshot = JsVal.of_array()
+    var n = raw_args.arr_len()
+    var i = 0
+    while i < n {
+        snapshot.arr_push(raw_args.arr_get(i))
+        i = i + 1
+    }
+    var _frozen = snapshot.freeze()
+    var get_cb JsCallable = CmdlineCallable { op: "cmdline_args_get", state: snapshot.share() }
+    var get_fn = register_js_function("get", 0, false, JsVal.of_undefined(), get_cb)
+    var cmdline_args = JsVal.of_object()
+    cmdline_args.set_str("get", get_fn)
+
+    var refl = ctx.reflect()
+    var _p1 = refl.provide("cmdlineArgs", cmdline_args)
+    var exit_fn = proxy_get(host.share(), JsKey.str("exit"), host.share())
+    var _p2 = refl.provide("appExit", exit_fn)
+    var ready_val = proxy_get(host.share(), JsKey.str("ready"), host.share())
+    if ready_val.tag() != JS_UNDEFINED {
+        var _p3 = refl.provide("appReady", ready_val)
+    }
+}
+
+/// Make stdin EOF request the launcher's bounded successful shutdown after
+/// `AppReady` commits. Disposal removes the EOF and readiness listeners.
+pub fn exit_on_stdin_end(ctx Context, label Str) void {
+    var refl = ctx.reflect()
+    var exit_val = refl.get("appExit", false)
+    var ready_val = refl.get("appReady", false)
+    if exit_val.tag() == JS_UNDEFINED || ready_val.tag() == JS_UNDEFINED {
+        throw_plain_error("Error", "stdio app: the launcher must provide ctx.appExit and ctx.appReady before the tree mounts")
+        return
+    }
+    var stdin_val = internals().get_str("stdin")
+    var st = JsVal.of_object()
+    st.set_str("active", JsVal.of_bool(true))
+    st.set_str("ended", JsVal.of_bool(false))
+    st.set_str("cancel_ready", call_noop())
+    st.set_str("ready", ready_val)
+    st.set_str("exit", exit_val)
+    st.set_str("stdin", stdin_val.share())
+
+    var on_end_cb JsCallable = CmdlineCallable { op: "stdin_on_end", state: st.share() }
+    var on_end = register_js_function("onEnd", 0, false, JsVal.of_undefined(), on_end_cb)
+    st.set_str("on_end", on_end.share())
+
+    var setup_cb JsCallable = CmdlineCallable { op: "stdin_effect_setup", state: st.share() }
+    var setup_fn = register_js_function("stdinEffect", 2, false, JsVal.of_undefined(), setup_cb)
+    var _eff = ctx.fiber().effect(setup_fn, label)
+
+    var once_fn = proxy_get(stdin_val.share(), JsKey.str("once"), stdin_val.share())
+    var oargs = List<JsVal>.new()
+    oargs.push(JsVal.of_str("end"))
+    oargs.push(on_end.share())
+    var _res = proxy_apply(once_fn, stdin_val.share(), oargs)
+
+    var re_v = proxy_get(stdin_val.share(), JsKey.str("readableEnded"), stdin_val.share())
+    var is_ended = !re_v.is_falsy()
+    if is_ended {
+        if _queue_microtask_hook.len() > 0 {
+            var hook = _queue_microtask_hook.get(0).share()
+            var hargs = List<JsVal>.new()
+            hargs.push(on_end)
+            var _hr = proxy_apply(hook, JsVal.of_undefined(), hargs)
+        } else {
+            enqueue_microtask(on_end)
+        }
+    }
+}
+
+fn program_name_str(program JsVal) Str {
+    var nf = proxy_get(program.share(), JsKey.str("name"), program.share())
+    if nf.tag() == JS_FUNC {
+        var res = proxy_apply(nf, program.share(), List<JsVal>.new())
+        if res.tag() == JS_STR {
+            return res.as_str()
+        }
+    }
+    return "program"
+}
+
+/// Parse the launcher's immutable argument snapshot with an app's commander program.
+pub fn parse_cmdline(ctx Context, program JsVal) void {
+    var refl = ctx.reflect()
+    var args_svc = refl.get("cmdlineArgs", false)
+    var exit_svc = refl.get("appExit", false)
+    if args_svc.tag() == JS_UNDEFINED || exit_svc.tag() == JS_UNDEFINED {
+        var pname = program_name_str(program.share())
+        throw_plain_error("Error", pname + ": the launcher must provide ctx.cmdlineArgs and ctx.appExit before the tree mounts")
+        return
+    }
+    if !has_action(program.share()) {
+        var pname2 = program_name_str(program.share())
+        throw_plain_error("Error", pname2 + ": no command in the program declares an action; parseCmdline runs the invoked command's action on a successful parse, and app code there publishes its service")
+        return
+    }
+    configure_exit_and_output(program.share())
+
+    var get_fn = proxy_get(args_svc.share(), JsKey.str("get"), args_svc.share())
+    var argv = proxy_apply(get_fn, args_svc.share(), List<JsVal>.new())
+    var parse_opts = JsVal.of_object()
+    parse_opts.set_str("from", JsVal.of_str("user"))
+    var pargs = List<JsVal>.new()
+    pargs.push(argv)
+    pargs.push(parse_opts)
+
+    var parse_fn = proxy_get(program.share(), JsKey.str("parse"), program.share())
+    var threw = false
+    var thrown = JsVal.of_undefined()
+    try {
+        var _p = proxy_apply(parse_fn, program.share(), pargs)
+    } catch m {
+        threw = true
+        thrown = take_thrown_val(m)
+    }
+    if threw {
+        if !is_commander_error(thrown.share()) {
+            throw_js_val(thrown)
+            return
+        }
+        var ec = proxy_get(thrown.share(), JsKey.str("exitCode"), thrown.share())
+        var eargs = List<JsVal>.new()
+        eargs.push(ec)
+        var _ex = proxy_apply(exit_svc, JsVal.of_undefined(), eargs)
+    }
+}
+
+/// Whether any command in the tree declares an action handler.
+pub fn has_action(command JsVal) bool {
+    var ah = proxy_get(command.share(), JsKey.str("_actionHandler"), command.share())
+    if ah.tag() == JS_FUNC {
+        return true
+    }
+    var cmds = proxy_get(command.share(), JsKey.str("commands"), command.share())
+    var n = cmds.arr_len()
+    var i = 0
+    while i < n {
+        if has_action(cmds.arr_get(i)) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Route every command's exit and output through the launcher adapter.
+pub fn configure_exit_and_output(command JsVal) void {
+    var out_cb JsCallable = CmdlineCallable { op: "write_out", state: JsVal.of_undefined() }
+    var err_cb JsCallable = CmdlineCallable { op: "write_err", state: JsVal.of_undefined() }
+    var out_cfg = JsVal.of_object()
+    out_cfg.set_str("writeOut", register_js_function("writeOut", 1, false, JsVal.of_undefined(), out_cb))
+    out_cfg.set_str("writeErr", register_js_function("writeErr", 1, false, JsVal.of_undefined(), err_cb))
+
+    var eo_fn = proxy_get(command.share(), JsKey.str("exitOverride"), command.share())
+    var target = proxy_apply(eo_fn, command.share(), List<JsVal>.new())
+    if target.tag() == JS_UNDEFINED {
+        target = command.share()
+    }
+    var co_fn = proxy_get(target.share(), JsKey.str("configureOutput"), target.share())
+    var co_args = List<JsVal>.new()
+    co_args.push(out_cfg)
+    var _co = proxy_apply(co_fn, target, co_args)
+
+    var cmds = proxy_get(command.share(), JsKey.str("commands"), command.share())
+    var n = cmds.arr_len()
+    var i = 0
+    while i < n {
+        configure_exit_and_output(cmds.arr_get(i))
+        i = i + 1
+    }
+}
+
+/// Whether a thrown value is commander's own control-flow error (help, version,
+/// a parse error, or `program.error`), checked structurally.
+pub fn is_commander_error(error JsVal) bool {
+    // Reject null, undefined, primitives, and functions (`typeof === 'object' && error !== null`).
+    var t = error.tag()
+    if t != JS_OBJECT && t != JS_ARRAY {
+        return false
+    }
+    var code_val = proxy_get(error.share(), JsKey.str("code"), error.share())
+    if code_val.tag() != JS_STR {
+        return false
+    }
+    if !str_starts_with(code_val.as_str(), "commander.") {
+        return false
+    }
+    var exit_val = proxy_get(error.share(), JsKey.str("exitCode"), error.share())
+    return exit_val.is_number()
+}

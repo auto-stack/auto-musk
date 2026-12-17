@@ -1,0 +1,1140 @@
+// Pure Auto test suite for PLAN-033 (`packages/boot/cmdline/src/index.ts`)
+// running alongside `tools/dsh/probes/cmdline.ts` (4 cases, 8 traces).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use loader.index.Loader
+use include.index.Include
+use include.index.mem_fs_write
+use include.index.reset_memory_fs
+use cmdline.index.clear_queue_microtask_hook
+use cmdline.index.exit_on_stdin_end
+use cmdline.index.internals
+use cmdline.index.parse_cmdline
+use cmdline.index.provide_cmdline
+use cmdline.index.reset_internals
+use cmdline.index.set_queue_microtask_hook
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_name))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k, payload.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn emit_case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+fn check(cond bool, msg Str) void {
+    if !cond {
+        print("ASSERTION FAILED: " + msg)
+        throw_plain_error("AssertionError", msg)
+    }
+}
+
+fn includes_str(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn is_all_digits(s Str) bool {
+    var u = str_to_utf16(s)
+    var n = u.len()
+    if n == 0 { return false }
+    var i = 0
+    while i < n {
+        var c = u.get(i)
+        if c < 48 || c > 57 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn parse_decimal_int(s Str) int {
+    var u = str_to_utf16(s)
+    var acc = 0
+    var i = 0
+    while i < u.len() {
+        acc = acc * 10 + (u.get(i) - 48)
+        i = i + 1
+    }
+    return acc
+}
+
+fn ctx_from_js(ctx_js JsVal) Context {
+    var fib_js = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    var fib = Fiber.from_js(fib_js)
+    return Context { js_val: ctx_js, root_id: fib.root_id }
+}
+
+fn share_ctx(ctx Context) Context {
+    return Context { js_val: ctx.js_val.share(), root_id: ctx.root_id }
+}
+
+fn call_m0(obj JsVal, method Str) JsVal {
+    var mf = proxy_get(obj.share(), JsKey.str(method), obj.share())
+    return proxy_apply(mf, obj, List<JsVal>.new())
+}
+
+fn call_m1(obj JsVal, method Str, a0 JsVal) JsVal {
+    var mf = proxy_get(obj.share(), JsKey.str(method), obj.share())
+    var args = List<JsVal>.new()
+    args.push(a0)
+    return proxy_apply(mf, obj, args)
+}
+
+// ============================================================================
+// Structural Commander mock + TestStdin + AppReady helpers
+// ============================================================================
+
+type SpecCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCallable { op: .op.clone(), state: .state.share() }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var op_s = .op.clone()
+        var st = .state.share()
+
+        if op_s == "noop" {
+            return JsVal.of_undefined()
+        }
+        if op_s == "ready_sync" {
+            if args.len() > 0 {
+                var listener = args.get(0).share()
+                var _r = proxy_apply(listener, JsVal.of_undefined(), List<JsVal>.new())
+            }
+            var ncb JsCallable = SpecCallable { op: "noop", state: JsVal.of_undefined() }
+            return register_js_function("unsub", 0, false, JsVal.of_undefined(), ncb)
+        }
+        if op_s == "ready_ctrl_on" {
+            var listeners = st.get_str("listeners")
+            var cb = args.get(0).share()
+            listeners.arr_push(cb.share())
+            var box = JsVal.of_object()
+            box.set_str("listeners", listeners)
+            box.set_str("cb", cb)
+            var ucb JsCallable = SpecCallable { op: "ready_ctrl_unsub", state: box }
+            return register_js_function("unsub", 0, false, JsVal.of_undefined(), ucb)
+        }
+        if op_s == "ready_ctrl_unsub" {
+            var listeners = st.get_str("listeners")
+            var target_cb = st.get_str("cb")
+            var kept = JsVal.of_array()
+            var i = 0
+            while i < listeners.arr_len() {
+                var cur = listeners.arr_get(i)
+                if cur.weak_identity_key() != target_cb.weak_identity_key() {
+                    kept.arr_push(cur)
+                }
+                i = i + 1
+            }
+            while listeners.arr_len() > 0 {
+                listeners.arr_splice_remove_one(0)
+            }
+            var j = 0
+            while j < kept.arr_len() {
+                listeners.arr_push(kept.arr_get(j))
+                j = j + 1
+            }
+            return JsVal.of_undefined()
+        }
+        if op_s == "ready_ctrl_commit" {
+            var listeners = st.get_str("listeners")
+            var snap = JsVal.of_array()
+            var i = 0
+            while i < listeners.arr_len() {
+                snap.arr_push(listeners.arr_get(i))
+                i = i + 1
+            }
+            while listeners.arr_len() > 0 {
+                listeners.arr_splice_remove_one(0)
+            }
+            var j = 0
+            while j < snap.arr_len() {
+                var _r = proxy_apply(snap.arr_get(j), JsVal.of_undefined(), List<JsVal>.new())
+                j = j + 1
+            }
+            return JsVal.of_undefined()
+        }
+        if op_s == "stdin_once" {
+            var ev = args.get(0).as_str()
+            var cb = args.get(1).share()
+            if ev == "end" {
+                st.get_str("end_listeners").arr_push(cb)
+            }
+            return st
+        }
+        if op_s == "stdin_off" {
+            var ev = args.get(0).as_str()
+            var cb = args.get(1).share()
+            if ev == "end" {
+                var list = st.get_str("end_listeners")
+                var kept = JsVal.of_array()
+                var i = 0
+                while i < list.arr_len() {
+                    var cur = list.arr_get(i)
+                    if cur.weak_identity_key() != cb.weak_identity_key() {
+                        kept.arr_push(cur)
+                    }
+                    i = i + 1
+                }
+                while list.arr_len() > 0 {
+                    list.arr_splice_remove_one(0)
+                }
+                var j = 0
+                while j < kept.arr_len() {
+                    list.arr_push(kept.arr_get(j))
+                    j = j + 1
+                }
+            }
+            return st
+        }
+        if op_s == "stdin_emit" {
+            var ev = args.get(0).as_str()
+            if ev == "end" {
+                var list = st.get_str("end_listeners")
+                var snap = JsVal.of_array()
+                var i = 0
+                while i < list.arr_len() {
+                    snap.arr_push(list.arr_get(i))
+                    i = i + 1
+                }
+                // `once` listeners are cleared before firing
+                while list.arr_len() > 0 {
+                    list.arr_splice_remove_one(0)
+                }
+                var j = 0
+                while j < snap.arr_len() {
+                    var _r = proxy_apply(snap.arr_get(j), JsVal.of_undefined(), List<JsVal>.new())
+                    j = j + 1
+                }
+            }
+            return JsVal.of_bool(true)
+        }
+        if op_s == "stdin_end" {
+            st.set_str("readableEnded", JsVal.of_bool(true))
+            return call_m1(st, "emit", JsVal.of_str("end"))
+        }
+        if op_s == "writer_append" {
+            var chunk = args.get(0).as_str()
+            var cur = st.get_str("out").as_str()
+            st.set_str("out", JsVal.of_str(cur + chunk))
+            return JsVal.of_bool(true)
+        }
+        if op_s == "push_exit" {
+            var code = args.get(0).share()
+            st.arr_push(code)
+            return JsVal.of_undefined()
+        }
+        if op_s == "qm_capture" {
+            st.set_str("queued", args.get(0).share())
+            return JsVal.of_undefined()
+        }
+        if op_s == "cmd_name" {
+            if args.len() > 0 {
+                st.set_str("_name", args.get(0).share())
+                return st
+            }
+            return st.get_str("_name")
+        }
+        if op_s == "cmd_option" {
+            return st
+        }
+        if op_s == "cmd_command" {
+            var child_name = args.get(0).as_str()
+            var child = make_command(child_name)
+            st.get_str("commands").arr_push(child.share())
+            return child
+        }
+        if op_s == "cmd_action" {
+            st.set_str("_actionHandler", args.get(0).share())
+            return st
+        }
+        if op_s == "cmd_opts" {
+            return st.get_str("_opts")
+        }
+        if op_s == "cmd_exit_override" {
+            st.set_str("_exitOverride", JsVal.of_bool(true))
+            return st
+        }
+        if op_s == "cmd_configure_output" {
+            st.set_str("_outputCfg", args.get(0).share())
+            return st
+        }
+        if op_s == "cmd_error" {
+            var msg = args.get(0).as_str()
+            var out_cfg = st.get_str("_outputCfg")
+            if !is_nullable(out_cfg) {
+                var we = out_cfg.get_str("writeErr")
+                if we.tag() == JS_FUNC {
+                    var wargs = List<JsVal>.new()
+                    wargs.push(JsVal.of_str(msg + "\n"))
+                    var _wr = proxy_apply(we, out_cfg, wargs)
+                }
+            }
+            var err = JsVal.of_object()
+            err.set_str("code", JsVal.of_str("commander.error"))
+            err.set_str("exitCode", JsVal.of_int(1))
+            err.set_str("message", JsVal.of_str(msg))
+            throw_js_val(err)
+            return JsVal.of_undefined()
+        }
+        if op_s == "cmd_parse" {
+            var argv = args.get(0).share()
+            var n = argv.arr_len()
+            // Subcommand dispatch when first arg matches registered child command
+            if n > 0 {
+                var first = argv.arr_get(0)
+                if first.tag() == JS_STR {
+                    var sub_name = first.as_str()
+                    var children = st.get_str("commands")
+                    var ci = 0
+                    while ci < children.arr_len() {
+                        var child = children.arr_get(ci)
+                        if child.get_str("_name").as_str() == sub_name {
+                            var rest = JsVal.of_array()
+                            var ri = 1
+                            while ri < n {
+                                rest.arr_push(argv.arr_get(ri))
+                                ri = ri + 1
+                            }
+                            var cargs = List<JsVal>.new()
+                            cargs.push(rest)
+                            if args.len() > 1 {
+                                cargs.push(args.get(1).share())
+                            }
+                            var pf = proxy_get(child.share(), JsKey.str("parse"), child.share())
+                            return proxy_apply(pf, child, cargs)
+                        }
+                        ci = ci + 1
+                    }
+                }
+            }
+            // Reset opts
+            var opts = JsVal.of_object()
+            st.set_str("_opts", opts.share())
+            var i = 0
+            while i < n {
+                var tok = argv.arr_get(i).as_str()
+                if tok == "--help" {
+                    var out_cfg = st.get_str("_outputCfg")
+                    var help_txt = "Usage: " + st.get_str("_name").as_str() + " [options]\n"
+                    if !is_nullable(out_cfg) {
+                        var wo = out_cfg.get_str("writeOut")
+                        if wo.tag() == JS_FUNC {
+                            var wargs = List<JsVal>.new()
+                            wargs.push(JsVal.of_str(help_txt))
+                            var _wr = proxy_apply(wo, out_cfg, wargs)
+                        }
+                    }
+                    var herr = JsVal.of_object()
+                    herr.set_str("code", JsVal.of_str("commander.helpDisplayed"))
+                    herr.set_str("exitCode", JsVal.of_int(0))
+                    herr.set_str("message", JsVal.of_str("(outputHelp)"))
+                    throw_js_val(herr)
+                    return st
+                }
+                if tok == "--port" && i + 1 < n {
+                    opts.set_str("port", argv.arr_get(i + 1))
+                    i = i + 2
+                    continue
+                }
+                i = i + 1
+            }
+            var ah = st.get_str("_actionHandler")
+            if ah.tag() == JS_FUNC {
+                var _ar = proxy_apply(ah, st.share(), List<JsVal>.new())
+            }
+            return st
+        }
+        if op_s == "reader_apply" {
+            var cfg = args.get(1).share()
+            st.set_str("started", cfg)
+            return JsVal.of_undefined()
+        }
+        if op_s == "reader_obj_apply" {
+            var cfg = args.get(1).share()
+            st.set_str("started_obj", cfg)
+            return JsVal.of_undefined()
+        }
+        if op_s == "startup_apply" {
+            var ctx = ctx_from_js(args.get(0).share())
+            var prog = make_demo_command()
+            var act_box = JsVal.of_object()
+            act_box.set_str("ctx_js", ctx.js_val.share())
+            act_box.set_str("prog", prog.share())
+            var act_cb JsCallable = SpecCallable { op: "startup_action", state: act_box }
+            var act_fn = register_js_function("action", 0, false, JsVal.of_undefined(), act_cb)
+            var _a = call_m1(prog.share(), "action", act_fn)
+            parse_cmdline(ctx, prog)
+            return JsVal.of_undefined()
+        }
+        if op_s == "startup_action" {
+            var ctx = ctx_from_js(st.get_str("ctx_js"))
+            var prog = st.get_str("prog")
+            var resolved = resolve_demo(prog)
+            var _p = ctx.reflect().provide("demoStartup", resolved)
+            return JsVal.of_undefined()
+        }
+        if op_s == "demo_simple_action" {
+            var prog = st.get_str("prog")
+            var val = resolve_demo(prog)
+            st.set_str("values", val)
+            return JsVal.of_undefined()
+        }
+        if op_s == "throw_err_exploded" {
+            throw_plain_error("Error", "action exploded")
+            return JsVal.of_undefined()
+        }
+        if op_s == "throw_raw_val" {
+            throw_js_val(st)
+            return JsVal.of_undefined()
+        }
+        if op_s == "serve_action_call" {
+            var _er = call_m1(st, "error", JsVal.of_str("error: serve rejected"))
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+fn mk_spec_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SpecCallable { op: op.clone(), state: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn make_command(name Str) JsVal {
+    var cmd = JsVal.of_object()
+    cmd.set_str("_name", JsVal.of_str(name))
+    cmd.set_str("_actionHandler", JsVal.of_undefined())
+    cmd.set_str("_exitOverride", JsVal.of_bool(false))
+    cmd.set_str("_outputCfg", JsVal.of_undefined())
+    cmd.set_str("_opts", JsVal.of_object())
+    cmd.set_str("commands", JsVal.of_array())
+    cmd.set_str("name", mk_spec_cb("cmd_name", cmd.share()))
+    cmd.set_str("option", mk_spec_cb("cmd_option", cmd.share()))
+    cmd.set_str("command", mk_spec_cb("cmd_command", cmd.share()))
+    cmd.set_str("action", mk_spec_cb("cmd_action", cmd.share()))
+    cmd.set_str("opts", mk_spec_cb("cmd_opts", cmd.share()))
+    cmd.set_str("exitOverride", mk_spec_cb("cmd_exit_override", cmd.share()))
+    cmd.set_str("configureOutput", mk_spec_cb("cmd_configure_output", cmd.share()))
+    cmd.set_str("error", mk_spec_cb("cmd_error", cmd.share()))
+    cmd.set_str("parse", mk_spec_cb("cmd_parse", cmd.share()))
+    return cmd
+}
+
+fn make_demo_command() JsVal {
+    var cmd = make_command("demo")
+    var _e = call_m0(cmd.share(), "exitOverride")
+    var oargs = List<JsVal>.new()
+    oargs.push(JsVal.of_str("--port <port>"))
+    oargs.push(JsVal.of_str("listen port"))
+    var ofn = proxy_get(cmd.share(), JsKey.str("option"), cmd.share())
+    var _o = proxy_apply(ofn, cmd.share(), oargs)
+    return cmd
+}
+
+fn resolve_demo(program JsVal) JsVal {
+    var opts = call_m0(program.share(), "opts")
+    var pv = opts.get_str("port")
+    if pv.tag() == JS_UNDEFINED {
+        return JsVal.of_object()
+    }
+    var ps = ""
+    if pv.tag() == JS_STR {
+        ps = pv.as_str()
+    }
+    if !is_all_digits(ps.clone()) {
+        var _e = call_m1(program.share(), "error", JsVal.of_str("error: --port must be a number, got " + js_json_stringify(pv)))
+        return JsVal.of_object()
+    }
+    var res = JsVal.of_object()
+    res.set_str("port", JsVal.of_int(parse_decimal_int(ps)))
+    return res
+}
+
+fn make_test_stdin() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("readableEnded", JsVal.of_bool(false))
+    st.set_str("end_listeners", JsVal.of_array())
+    st.set_str("once", mk_spec_cb("stdin_once", st.share()))
+    st.set_str("off", mk_spec_cb("stdin_off", st.share()))
+    st.set_str("emit", mk_spec_cb("stdin_emit", st.share()))
+    st.set_str("end", mk_spec_cb("stdin_end", st.share()))
+    return st
+}
+
+fn make_sync_ready() JsVal {
+    var r = JsVal.of_object()
+    r.set_str("onReady", mk_spec_cb("ready_sync", JsVal.of_undefined()))
+    return r
+}
+
+fn make_controlled_ready() JsVal {
+    var box = JsVal.of_object()
+    box.set_str("listeners", JsVal.of_array())
+    var svc = JsVal.of_object()
+    svc.set_str("onReady", mk_spec_cb("ready_ctrl_on", box.share()))
+    var out = JsVal.of_object()
+    out.set_str("service", svc)
+    out.set_str("commit", mk_spec_cb("ready_ctrl_commit", box))
+    return out
+}
+
+fn str_arr_of1(a Str) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(a))
+    return arr
+}
+
+fn str_arr_of2(a Str, b Str) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(a))
+    arr.arr_push(JsVal.of_str(b))
+    return arr
+}
+
+fn copy_arr(src JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < src.arr_len() {
+        out.arr_push(src.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+// Mount two-row composition over real `Loader` + `Include` (`cordis.yml` + `patches` with `!!js`)
+fn boot_fixture(args JsVal, object_inject bool, without_provider bool) JsVal {
+    reset_memory_fs()
+    reset_internals()
+
+    var obs = JsVal.of_object()
+    obs.set_str("started", JsVal.of_undefined())
+    obs.set_str("started_obj", JsVal.of_undefined())
+    obs.set_str("exits", JsVal.of_array())
+    obs.set_str("out", JsVal.of_str(""))
+
+    var writer = JsVal.of_object()
+    writer.set_str("write", mk_spec_cb("writer_append", obs.share()))
+    internals().set_str("stdout", writer.share())
+    internals().set_str("stderr", writer.share())
+
+    mem_fs_write("/work/cordis.yml", "[]\n")
+
+    var reader_plug = JsVal.of_object()
+    reader_plug.set_str("name", JsVal.of_str("reader"))
+    var r_inj = JsVal.of_array()
+    r_inj.arr_push(JsVal.of_str("demoStartup"))
+    reader_plug.set_str("inject", r_inj)
+    reader_plug.set_str("apply", mk_spec_cb("reader_apply", obs.share()))
+
+    var reader_obj_plug = JsVal.of_object()
+    reader_obj_plug.set_str("name", JsVal.of_str("reader-obj"))
+    var ro_inj = JsVal.of_object()
+    var ro_req = JsVal.of_object()
+    ro_req.set_str("required", JsVal.of_bool(true))
+    ro_inj.set_str("demoStartup", ro_req)
+    reader_obj_plug.set_str("inject", ro_inj)
+    reader_obj_plug.set_str("apply", mk_spec_cb("reader_obj_apply", obs.share()))
+
+    var startup_plug = JsVal.of_object()
+    startup_plug.set_str("name", JsVal.of_str("demo-startup"))
+    var s_inj = JsVal.of_array()
+    s_inj.arr_push(JsVal.of_str("cmdlineArgs"))
+    startup_plug.set_str("inject", s_inj)
+    startup_plug.set_str("apply", mk_spec_cb("startup_apply", obs.share()))
+
+    var ctx = Context.new()
+    var _bu = ctx.set_prop("baseUrl", JsVal.of_str("file:///work/"))
+    var _lf = ctx.plugin(Loader.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var _lfs = _lf.await_settled()
+    drain_microtasks()
+
+    var ldr_js = ctx.get_prop("loader")
+    var ldr = Loader.from_js(ldr_js.share())
+    ldr.builtins().set_str("include", Include.ctor())
+    ldr.builtins().set_str("demoStartup", startup_plug)
+    ldr.builtins().set_str("demoReader", reader_plug)
+    ldr.builtins().set_str("demoReaderObj", reader_obj_plug)
+
+    var host = JsVal.of_object()
+    host.set_str("args", args)
+    host.set_str("exit", mk_spec_cb("push_exit", obs.get_str("exits")))
+    provide_cmdline(ctx, host)
+
+    var ins_arr = JsVal.of_array()
+    if !without_provider {
+        var e_start = JsVal.of_object()
+        e_start.set_str("id", JsVal.of_str("demo-startup"))
+        e_start.set_str("name", JsVal.of_str("cordis:demoStartup"))
+        ins_arr.arr_push(e_start)
+    }
+
+    var e_read = JsVal.of_object()
+    e_read.set_str("id", JsVal.of_str("reader"))
+    e_read.set_str("name", JsVal.of_str("cordis:demoReader"))
+    var inj_arr = JsVal.of_array()
+    inj_arr.arr_push(JsVal.of_str("demoStartup"))
+    e_read.set_str("inject", inj_arr)
+    var expr = JsVal.of_object()
+    expr.set_str("__jsExpr", JsVal.of_str("ctx.demoStartup.port ?? 3080"))
+    var rcfg = JsVal.of_object()
+    rcfg.set_str("port", expr)
+    e_read.set_str("config", rcfg)
+    ins_arr.arr_push(e_read)
+
+    if object_inject {
+        var e_read_obj = JsVal.of_object()
+        e_read_obj.set_str("id", JsVal.of_str("reader-obj"))
+        e_read_obj.set_str("name", JsVal.of_str("cordis:demoReaderObj"))
+        var inj_obj2 = JsVal.of_object()
+        var inj_req2 = JsVal.of_object()
+        inj_req2.set_str("required", JsVal.of_bool(true))
+        inj_obj2.set_str("demoStartup", inj_req2)
+        e_read_obj.set_str("inject", inj_obj2)
+        var expr2 = JsVal.of_object()
+        expr2.set_str("__jsExpr", JsVal.of_str("ctx.demoStartup.port ?? 3080"))
+        var rcfg2 = JsVal.of_object()
+        rcfg2.set_str("port", expr2)
+        e_read_obj.set_str("config", rcfg2)
+        ins_arr.arr_push(e_read_obj)
+    }
+
+    var p_item = JsVal.of_object()
+    p_item.set_str("insert", ins_arr)
+    var patches = JsVal.of_array()
+    patches.arr_push(p_item)
+
+    var inc_cfg = JsVal.of_object()
+    inc_cfg.set_str("path", JsVal.of_str("./cordis.yml"))
+    inc_cfg.set_str("patches", patches)
+    var inc_entry = JsVal.of_object()
+    inc_entry.set_str("name", JsVal.of_str("cordis:include"))
+    inc_entry.set_str("config", inc_cfg)
+
+    var _cp = call_m1(ldr_js.share(), "create", inc_entry)
+    var _aw = call_m0(ldr_js, "await")
+    drain_microtasks()
+
+    var ret = JsVal.of_object()
+    ret.set_str("observed", obs)
+    ret.set_str("ctx_js", ctx.js_val.share())
+    return ret
+}
+
+// ============================================================================
+// 4 Cases / 8 Traces mirroring `tools/dsh/probes/cmdline.ts`
+// ============================================================================
+
+fn run_case_1() void {
+    var c = "case_1_v01_loader_include_boot_and_inject_forms"
+
+    var b1 = boot_fixture(str_arr_of2("--port", "8080"), true, false)
+    var obs1 = b1.get_str("observed")
+    check(obs1.get_str("started").tag() == JS_OBJECT, "flag started object")
+    check(obs1.get_str("started_obj").tag() == JS_OBJECT, "object inject started object")
+    check(obs1.get_str("started").get_str("port").as_int() == 8080, "flag port == 8080")
+    check(obs1.get_str("started_obj").get_str("port").as_int() == 8080, "object inject port == 8080")
+    check(obs1.get_str("exits").arr_len() == 0, "flag exits empty")
+    var _d1 = ctx_from_js(b1.get_str("ctx_js")).fiber().dispose()
+    drain_microtasks()
+
+    var b2 = boot_fixture(JsVal.of_array(), false, false)
+    var obs2 = b2.get_str("observed")
+    check(obs2.get_str("started").tag() == JS_OBJECT, "default started object")
+    check(obs2.get_str("started").get_str("port").as_int() == 3080, "default port == 3080")
+    check(obs2.get_str("exits").arr_len() == 0, "default exits empty")
+    var _d2 = ctx_from_js(b2.get_str("ctx_js")).fiber().dispose()
+    drain_microtasks()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("flag_port", obs1.get_str("started").get_str("port"))
+    p1.set_str("flag_exits", obs1.get_str("exits"))
+    p1.set_str("default_port", obs2.get_str("started").get_str("port"))
+    p1.set_str("default_exits", obs2.get_str("exits"))
+    p1.set_str("obj_inject_port", obs1.get_str("started_obj").get_str("port"))
+    p1.set_str("obj_inject_exits", obs1.get_str("exits"))
+    emit_trace(c, 1, "loader_include_boot_values", p1)
+
+    var b4 = boot_fixture(str_arr_of1("--help"), false, false)
+    var obs4 = b4.get_str("observed")
+    check(includes_str(obs4.get_str("out").as_str(), "Usage: demo"), "--help prints Usage: demo")
+    check(obs4.get_str("started").tag() == JS_UNDEFINED, "--help does not start reader")
+    check(obs4.get_str("exits").arr_len() == 1 && obs4.get_str("exits").arr_get(0).as_int() == 0, "--help exit 0")
+    var _d4 = ctx_from_js(b4.get_str("ctx_js")).fiber().dispose()
+    drain_microtasks()
+
+    var b5 = boot_fixture(str_arr_of2("--port", "abc"), false, false)
+    var obs5 = b5.get_str("observed")
+    check(includes_str(obs5.get_str("out").as_str(), "--port must be a number"), "reject prints port error")
+    check(obs5.get_str("started").tag() == JS_UNDEFINED, "reject does not start reader")
+    check(obs5.get_str("exits").arr_len() == 1 && obs5.get_str("exits").arr_get(0).as_int() == 1, "reject exit 1")
+    var _d5 = ctx_from_js(b5.get_str("ctx_js")).fiber().dispose()
+    drain_microtasks()
+    reset_internals()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("help_has_usage", JsVal.of_bool(includes_str(obs4.get_str("out").as_str(), "Usage: demo")))
+    p2.set_str("help_started", JsVal.of_bool(obs4.get_str("started").tag() != JS_UNDEFINED))
+    p2.set_str("help_exits", obs4.get_str("exits"))
+    p2.set_str("reject_has_port_err", JsVal.of_bool(includes_str(obs5.get_str("out").as_str(), "--port must be a number")))
+    p2.set_str("reject_started", JsVal.of_bool(obs5.get_str("started").tag() != JS_UNDEFINED))
+    p2.set_str("reject_exits", obs5.get_str("exits"))
+    emit_trace(c, 2, "loader_include_help_and_reject", p2)
+    emit_case_pass(c)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_provide_cmdline_snapshot_and_guards"
+
+    var ctx_snap = Context.new()
+    var orig_args = str_arr_of2("--resume", "abc")
+    var h_snap = JsVal.of_object()
+    h_snap.set_str("args", orig_args.share())
+    h_snap.set_str("exit", mk_spec_cb("noop", JsVal.of_undefined()))
+    provide_cmdline(ctx_snap, h_snap)
+    orig_args.arr_push(JsVal.of_str("--tampered"))
+    var got_snap = call_m0(ctx_snap.get_prop("cmdlineArgs"), "get")
+    var snap_frozen = got_snap.is_frozen()
+    check(got_snap.arr_len() == 2 && got_snap.arr_get(0).as_str() == "--resume" && got_snap.arr_get(1).as_str() == "abc", "snapshot immutable")
+    check(snap_frozen, "snapshot frozen")
+
+    var ctx_reuse = Context.new()
+    var h_reuse = JsVal.of_object()
+    h_reuse.set_str("args", str_arr_of2("--port", "8080"))
+    h_reuse.set_str("exit", mk_spec_cb("noop", JsVal.of_undefined()))
+    provide_cmdline(ctx_reuse, h_reuse)
+    var box1 = JsVal.of_object()
+    var pr1 = make_demo_command()
+    box1.set_str("prog", pr1.share())
+    var _pa1 = call_m1(pr1.share(), "action", mk_spec_cb("demo_simple_action", box1.share()))
+    parse_cmdline(ctx_reuse, pr1)
+    var box2 = JsVal.of_object()
+    var pr2 = make_demo_command()
+    box2.set_str("prog", pr2.share())
+    var _pa2 = call_m1(pr2.share(), "action", mk_spec_cb("demo_simple_action", box2.share()))
+    parse_cmdline(ctx_reuse, pr2)
+    var reuse_frozen = call_m0(ctx_reuse.get_prop("cmdlineArgs"), "get").is_frozen()
+
+    var ctx_no_own = Context.new()
+    var h_no_own = JsVal.of_object()
+    h_no_own.set_str("args", JsVal.of_array())
+    h_no_own.set_str("exit", mk_spec_cb("noop", JsVal.of_undefined()))
+    provide_cmdline(share_ctx(ctx_no_own), h_no_own)
+    var box3 = JsVal.of_object()
+    var pr3 = make_demo_command()
+    box3.set_str("prog", pr3.share())
+    var _pa3 = call_m1(pr3.share(), "action", mk_spec_cb("demo_simple_action", box3.share()))
+    parse_cmdline(share_ctx(ctx_no_own), pr3)
+    var no_own_empty = box3.get_str("values").own_enumerable_string_keys().len() == 0
+    var demo_absent = ctx_no_own.reflect().get("demoStartup", false).tag() == JS_UNDEFINED
+    var _dn = ctx_no_own.fiber().dispose()
+    drain_microtasks()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("after_tamper", got_snap)
+    p1.set_str("is_frozen", JsVal.of_bool(snap_frozen))
+    p1.set_str("parse1_port", box1.get_str("values").get_str("port"))
+    p1.set_str("parse2_port", box2.get_str("values").get_str("port"))
+    p1.set_str("still_frozen", JsVal.of_bool(reuse_frozen))
+    p1.set_str("no_own_values_empty", JsVal.of_bool(no_own_empty))
+    p1.set_str("demo_startup_absent", JsVal.of_bool(demo_absent))
+    emit_trace(c, 1, "snapshot_freeze_reuse_and_no_own", p1)
+
+    var miss_launcher_ok = false
+    try {
+        parse_cmdline(Context.new(), make_demo_command())
+    } catch m1 {
+        var ev1 = take_thrown_val(m1)
+        var mv1 = ev1.get_str("message")
+        if mv1.tag() == JS_STR && includes_str(mv1.as_str(), "the launcher must provide ctx.cmdlineArgs and ctx.appExit") {
+            miss_launcher_ok = true
+        }
+    }
+    check(miss_launcher_ok, "missing launcher guard")
+
+    var miss_action_ok = false
+    var ctx_act = Context.new()
+    var h_act = JsVal.of_object()
+    h_act.set_str("args", JsVal.of_array())
+    h_act.set_str("exit", mk_spec_cb("noop", JsVal.of_undefined()))
+    provide_cmdline(share_ctx(ctx_act), h_act)
+    try {
+        parse_cmdline(ctx_act, make_demo_command())
+    } catch m2 {
+        var ev2 = take_thrown_val(m2)
+        var mv2 = ev2.get_str("message")
+        if mv2.tag() == JS_STR && includes_str(mv2.as_str(), "no command in the program declares an action") {
+            miss_action_ok = true
+        }
+    }
+    check(miss_action_ok, "missing action guard")
+
+    reset_internals()
+    var ctx_sub = Context.new()
+    var sub_exits = JsVal.of_array()
+    var err_obs = JsVal.of_object()
+    err_obs.set_str("out", JsVal.of_str(""))
+    var err_writer = JsVal.of_object()
+    err_writer.set_str("write", mk_spec_cb("writer_append", err_obs.share()))
+    internals().set_str("stderr", err_writer)
+
+    var h_sub = JsVal.of_object()
+    h_sub.set_str("args", str_arr_of1("serve"))
+    h_sub.set_str("exit", mk_spec_cb("push_exit", sub_exits.share()))
+    provide_cmdline(share_ctx(ctx_sub), h_sub)
+    var root_p = make_command("demo")
+    var child_p = call_m1(root_p.share(), "command", JsVal.of_str("serve"))
+    var _sa2 = call_m1(child_p.share(), "action", mk_spec_cb("serve_action_call", child_p.share()))
+    parse_cmdline(ctx_sub, root_p)
+    reset_internals()
+
+    var sub_has_rej = includes_str(err_obs.get_str("out").as_str(), "serve rejected")
+    check(sub_has_rej, "subcommand rejection captured on stderr")
+    check(sub_exits.arr_len() == 1 && sub_exits.arr_get(0).as_int() == 1, "subcommand exit 1")
+
+    var p2 = JsVal.of_object()
+    p2.set_str("missing_launcher_ok", JsVal.of_bool(miss_launcher_ok))
+    p2.set_str("missing_action_ok", JsVal.of_bool(miss_action_ok))
+    p2.set_str("sub_has_rejected", JsVal.of_bool(sub_has_rej))
+    p2.set_str("sub_exits", sub_exits)
+    emit_trace(c, 2, "missing_launcher_missing_action_and_subcommand", p2)
+    emit_case_pass(c)
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_error_rethrow_and_structural_detection"
+    var ctx = Context.new()
+    var exits = JsVal.of_array()
+    var host = JsVal.of_object()
+    host.set_str("args", JsVal.of_array())
+    host.set_str("exit", mk_spec_cb("push_exit", exits.share()))
+    provide_cmdline(share_ctx(ctx), host)
+
+    var err_msg = ""
+    try {
+        var p = make_demo_command()
+        var _a = call_m1(p.share(), "action", mk_spec_cb("throw_err_exploded", JsVal.of_undefined()))
+        parse_cmdline(share_ctx(ctx), p)
+    } catch m1 {
+        var e1 = take_thrown_val(m1)
+        if e1.tag() == JS_OBJECT && e1.get_str("message").tag() == JS_STR {
+            err_msg = e1.get_str("message").as_str()
+        }
+    }
+    check(err_msg == "action exploded", "Error rethrown")
+
+    var thrown_str = ""
+    try {
+        var p = make_demo_command()
+        var _a = call_m1(p.share(), "action", mk_spec_cb("throw_raw_val", JsVal.of_str("action threw a string")))
+        parse_cmdline(share_ctx(ctx), p)
+    } catch m2 {
+        var e2 = take_thrown_val(m2)
+        if e2.tag() == JS_STR {
+            thrown_str = e2.as_str()
+        }
+    }
+    check(thrown_str == "action threw a string", "string rethrown")
+
+    var threw_null = false
+    try {
+        var p = make_demo_command()
+        var _a = call_m1(p.share(), "action", mk_spec_cb("throw_raw_val", JsVal.of_null()))
+        parse_cmdline(share_ctx(ctx), p)
+    } catch m3 {
+        var e3 = take_thrown_val(m3)
+        threw_null = e3.tag() == JS_NULL
+    }
+    check(threw_null, "null rethrown")
+
+    var threw_func_spoof = false
+    var fn_err = mk_spec_cb("noop", JsVal.of_undefined())
+    fn_err.set_str("code", JsVal.of_str("commander.fake"))
+    fn_err.set_str("exitCode", JsVal.of_int(7))
+    try {
+        var p = make_demo_command()
+        var _a = call_m1(p.share(), "action", mk_spec_cb("throw_raw_val", fn_err))
+        parse_cmdline(share_ctx(ctx), p)
+    } catch m4 {
+        var e4 = take_thrown_val(m4)
+        threw_func_spoof = e4.tag() == JS_FUNC
+    }
+    check(threw_func_spoof, "function spoof rejected by is_commander_error")
+
+    var threw_wrong_prefix = false
+    var wp_err = JsVal.of_object()
+    wp_err.set_str("code", JsVal.of_str("custom.err"))
+    wp_err.set_str("exitCode", JsVal.of_int(3))
+    try {
+        var p = make_demo_command()
+        var _a = call_m1(p.share(), "action", mk_spec_cb("throw_raw_val", wp_err))
+        parse_cmdline(share_ctx(ctx), p)
+    } catch m5 {
+        var e5 = take_thrown_val(m5)
+        threw_wrong_prefix = e5.tag() == JS_OBJECT && e5.get_str("code").as_str() == "custom.err"
+    }
+    check(threw_wrong_prefix, "wrong prefix rethrown")
+
+    var threw_non_num_exit = false
+    var ne_err = JsVal.of_object()
+    ne_err.set_str("code", JsVal.of_str("commander.strExit"))
+    ne_err.set_str("exitCode", JsVal.of_str("1"))
+    try {
+        var p = make_demo_command()
+        var _a = call_m1(p.share(), "action", mk_spec_cb("throw_raw_val", ne_err))
+        parse_cmdline(share_ctx(ctx), p)
+    } catch m6 {
+        var e6 = take_thrown_val(m6)
+        threw_non_num_exit = e6.tag() == JS_OBJECT && e6.get_str("exitCode").as_str() == "1"
+    }
+    check(threw_non_num_exit, "non-number exitCode rethrown")
+
+    var p1 = JsVal.of_object()
+    p1.set_str("threw_err_msg", JsVal.of_str(err_msg))
+    p1.set_str("threw_str", JsVal.of_str(thrown_str))
+    p1.set_str("threw_null", JsVal.of_bool(threw_null))
+    p1.set_str("threw_func_spoof", JsVal.of_bool(threw_func_spoof))
+    p1.set_str("threw_wrong_prefix", JsVal.of_bool(threw_wrong_prefix))
+    p1.set_str("threw_non_num_exit", JsVal.of_bool(threw_non_num_exit))
+    emit_trace(c, 1, "rethrow_non_commander_errors", p1)
+
+    var cross_exits = JsVal.of_array()
+    var ctx_cross = Context.new()
+    var h_cross = JsVal.of_object()
+    h_cross.set_str("args", JsVal.of_array())
+    h_cross.set_str("exit", mk_spec_cb("push_exit", cross_exits.share()))
+    provide_cmdline(share_ctx(ctx_cross), h_cross)
+    var ce = JsVal.of_object()
+    ce.set_str("code", JsVal.of_str("commander.customExit"))
+    ce.set_str("exitCode", JsVal.of_int(42))
+    var p_cross = make_demo_command()
+    var _ac = call_m1(p_cross.share(), "action", mk_spec_cb("throw_raw_val", ce))
+    parse_cmdline(ctx_cross, p_cross)
+
+    var zero_exits = JsVal.of_array()
+    var ctx_zero = Context.new()
+    var h_zero = JsVal.of_object()
+    h_zero.set_str("args", JsVal.of_array())
+    h_zero.set_str("exit", mk_spec_cb("push_exit", zero_exits.share()))
+    provide_cmdline(share_ctx(ctx_zero), h_zero)
+    var ze = JsVal.of_object()
+    ze.set_str("code", JsVal.of_str("commander.helpDisplayed"))
+    ze.set_str("exitCode", JsVal.of_int(0))
+    var p_zero = make_demo_command()
+    var _az = call_m1(p_zero.share(), "action", mk_spec_cb("throw_raw_val", ze))
+    parse_cmdline(ctx_zero, p_zero)
+
+    var p2 = JsVal.of_object()
+    p2.set_str("cross_realm_exits", cross_exits)
+    p2.set_str("cross_realm_zero_exit", zero_exits)
+    emit_trace(c, 2, "structural_commander_error_cross_realm", p2)
+    emit_case_pass(c)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_exit_on_stdin_end_lifecycle_and_readiness"
+    reset_internals()
+
+    // (A) EOF + disposal
+    var ctx_a = Context.new()
+    var stdin_a = make_test_stdin()
+    var exits_a = JsVal.of_array()
+    internals().set_str("stdin", stdin_a.share())
+    var h_a = JsVal.of_object()
+    h_a.set_str("args", JsVal.of_array())
+    h_a.set_str("exit", mk_spec_cb("push_exit", exits_a.share()))
+    h_a.set_str("ready", make_sync_ready())
+    provide_cmdline(share_ctx(ctx_a), h_a)
+    exit_on_stdin_end(share_ctx(ctx_a), "test.stdin")
+    var _end_a = call_m0(stdin_a.share(), "end")
+    var eof_snap = copy_arr(exits_a.share())
+    var _da = ctx_a.fiber().dispose()
+    drain_microtasks()
+    var _em_a = call_m1(stdin_a, "emit", JsVal.of_str("end"))
+    var after_dispose_snap = copy_arr(exits_a.share())
+    check(eof_snap.arr_len() == 1 && eof_snap.arr_get(0).as_int() == 0, "EOF exit 0")
+    check(after_dispose_snap.arr_len() == 1, "no second exit after dispose")
+
+    // (B) readableEnded already true
+    var ctx_b = Context.new()
+    var stdin_b = make_test_stdin()
+    stdin_b.set_str("readableEnded", JsVal.of_bool(true))
+    var exits_b = JsVal.of_array()
+    internals().set_str("stdin", stdin_b)
+    var h_b = JsVal.of_object()
+    h_b.set_str("args", JsVal.of_array())
+    h_b.set_str("exit", mk_spec_cb("push_exit", exits_b.share()))
+    h_b.set_str("ready", make_sync_ready())
+    provide_cmdline(share_ctx(ctx_b), h_b)
+    exit_on_stdin_end(share_ctx(ctx_b), "test.stdin")
+    drain_microtasks()
+    var _db = ctx_b.fiber().dispose()
+    drain_microtasks()
+    check(exits_b.arr_len() == 1 && exits_b.arr_get(0).as_int() == 0, "already-ended exit 0 via microtask")
+
+    // (C) microtask cancelled when disposed before queued handler runs
+    var ctx_c = Context.new()
+    var stdin_c = make_test_stdin()
+    stdin_c.set_str("readableEnded", JsVal.of_bool(true))
+    var exits_c = JsVal.of_array()
+    var qbox = JsVal.of_object()
+    qbox.set_str("queued", JsVal.of_undefined())
+    set_queue_microtask_hook(mk_spec_cb("qm_capture", qbox.share()))
+    internals().set_str("stdin", stdin_c)
+    var h_c = JsVal.of_object()
+    h_c.set_str("args", JsVal.of_array())
+    h_c.set_str("exit", mk_spec_cb("push_exit", exits_c.share()))
+    h_c.set_str("ready", make_sync_ready())
+    provide_cmdline(share_ctx(ctx_c), h_c)
+    exit_on_stdin_end(share_ctx(ctx_c), "test.stdin")
+    var _dc = ctx_c.fiber().dispose()
+    drain_microtasks()
+    var qfn = qbox.get_str("queued")
+    if qfn.tag() == JS_FUNC {
+        var _qr = proxy_apply(qfn, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    clear_queue_microtask_hook()
+    reset_internals()
+    check(exits_c.arr_len() == 0, "cancelled microtask produces no exits")
+
+    var p1 = JsVal.of_object()
+    p1.set_str("eof_exits", eof_snap)
+    p1.set_str("after_dispose_exits", after_dispose_snap)
+    p1.set_str("already_ended_exits", exits_b)
+    p1.set_str("microtask_cancelled_exits", exits_c)
+    emit_trace(c, 1, "eof_dispose_already_ended_and_microtask_cancel", p1)
+
+    // (D) Delayed AppReady commit
+    var ctx_d = Context.new()
+    var stdin_d = make_test_stdin()
+    var exits_d = JsVal.of_array()
+    var ctrl_d = make_controlled_ready()
+    internals().set_str("stdin", stdin_d.share())
+    var h_d = JsVal.of_object()
+    h_d.set_str("args", JsVal.of_array())
+    h_d.set_str("exit", mk_spec_cb("push_exit", exits_d.share()))
+    h_d.set_str("ready", ctrl_d.get_str("service"))
+    provide_cmdline(share_ctx(ctx_d), h_d)
+    exit_on_stdin_end(share_ctx(ctx_d), "test.stdin")
+    var _end_d = call_m0(stdin_d, "end")
+    var before_commit = copy_arr(exits_d.share())
+    var _cm_d = call_m0(ctrl_d, "commit")
+    var after_commit = copy_arr(exits_d)
+    var _dd = ctx_d.fiber().dispose()
+    drain_microtasks()
+
+    // (E) Multiple 'end' emissions trigger exit only once
+    var ctx_e = Context.new()
+    var stdin_e = make_test_stdin()
+    var exits_e = JsVal.of_array()
+    internals().set_str("stdin", stdin_e.share())
+    var h_e = JsVal.of_object()
+    h_e.set_str("args", JsVal.of_array())
+    h_e.set_str("exit", mk_spec_cb("push_exit", exits_e.share()))
+    h_e.set_str("ready", make_sync_ready())
+    provide_cmdline(share_ctx(ctx_e), h_e)
+    exit_on_stdin_end(share_ctx(ctx_e), "test.stdin")
+    var _em1 = call_m1(stdin_e.share(), "emit", JsVal.of_str("end"))
+    var _em2 = call_m1(stdin_e, "emit", JsVal.of_str("end"))
+    var _de = ctx_e.fiber().dispose()
+    drain_microtasks()
+    reset_internals()
+
+    // (F) Missing guards
+    var miss_both_ok = false
+    try {
+        exit_on_stdin_end(Context.new(), "test.stdin")
+    } catch mb {
+        var eb = take_thrown_val(mb)
+        var mvb = eb.get_str("message")
+        if mvb.tag() == JS_STR && includes_str(mvb.as_str(), "launcher must provide ctx.appExit and ctx.appReady") {
+            miss_both_ok = true
+        }
+    }
+
+    var miss_ready_ok = false
+    var ctx_nr = Context.new()
+    var h_nr = JsVal.of_object()
+    h_nr.set_str("args", JsVal.of_array())
+    h_nr.set_str("exit", mk_spec_cb("noop", JsVal.of_undefined()))
+    provide_cmdline(share_ctx(ctx_nr), h_nr)
+    try {
+        exit_on_stdin_end(ctx_nr, "test.stdin")
+    } catch mr {
+        var er = take_thrown_val(mr)
+        var mvr = er.get_str("message")
+        if mvr.tag() == JS_STR && includes_str(mvr.as_str(), "launcher must provide ctx.appExit and ctx.appReady") {
+            miss_ready_ok = true
+        }
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("before_commit_exits", before_commit)
+    p2.set_str("after_commit_exits", after_commit)
+    p2.set_str("once_only_exits", exits_e)
+    p2.set_str("missing_both_ok", JsVal.of_bool(miss_both_ok))
+    p2.set_str("missing_ready_ok", JsVal.of_bool(miss_ready_ok))
+    emit_trace(c, 2, "delayed_ready_and_missing_guards", p2)
+    emit_case_pass(c)
+}
+
+fn main() int {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

@@ -1,6 +1,6 @@
 # Auto Musk · DSH 源码级原生移植路线
 
-> 2026-12-18 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1～R2 全部 27 项及 R3-A 装配底座全部 5 项（`PLAN-028`～`032`，共 17 个 `vendor/` 源文件）已交付并落地复验通过。下一步规划 **R3-B**（`app-boot` / `cmdline` / `settings`）。
+> 2026-12-18 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1～R2 全部 27 项及 R3-A 装配底座全部 5 项（`PLAN-028`～`032`，共 17 个 `vendor/` 源文件）已交付并落地复验通过。当前推进 **R3-B**（`PLAN-033` `@deepseek-ai/dsh-cmdline` 进行中）。
 
 ## R1 · 从四个叶子文件开始
 
@@ -99,6 +99,17 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-030](../plans/archived/030-dsh-loader-index-group.md) · Loader 解析器、内置适配、入口桶与 Group 包 | `vendor/loader/src/{resolve,internal,index}.ts` + `vendor/group/src/index.ts`（前置 `029`） | 完成 `loader` 9/9 与 `group` 1/1，对接 `scripts/cordis-loader-resolve.spec.ts` | 已完成（[交付报告](../reports/030-dsh-loader-index-group.md) · [复审](../reviews/030-dsh-loader-index-group.md) · [resolve](../../upstream/maps/vendor/loader/src/resolve.toml) / [internal](../../upstream/maps/vendor/loader/src/internal.toml) / [index](../../upstream/maps/vendor/loader/src/index.toml) / [group](../../upstream/maps/vendor/group/src/index.toml)） |
 | [PLAN-031](../plans/archived/031-dsh-timer-logger-console.md) · Cordis Timer 定时服务与 Console 日志适配器 | `vendor/timer/src/index.ts` + `vendor/logger-console/src/{shared,index,browser}.ts`（前置 `027`） | `setTimeout`/`setInterval`/`throttle`/`debounce` 生命周期绑定与双端控制台日志格式化 | 已完成（[交付报告](../reports/031-dsh-timer-logger-console.md) · [复审](../reviews/031-dsh-timer-logger-console.md) · [timer](../../upstream/maps/vendor/timer/src/index.toml) / [shared](../../upstream/maps/vendor/logger-console/src/shared.toml) / [index](../../upstream/maps/vendor/logger-console/src/index.toml) / [browser](../../upstream/maps/vendor/logger-console/src/browser.toml)） |
 | [PLAN-032](../plans/archived/032-dsh-include.md) · Cordis Include 增量挂载、日志台账与热补丁 | `vendor/include/src/{journal,patch,index}.ts`（前置 `030`） | 闭环全部 `vendor/` 装配配套，交接 R3-B（`app-boot` / `cmdline` / `settings`） | 已完成（[交付报告](../reports/032-dsh-include.md) · [复审](../reviews/032-dsh-include.md) · [journal](../../upstream/maps/vendor/include/src/journal.toml) / [patch](../../upstream/maps/vendor/include/src/patch.toml) / [index](../../upstream/maps/vendor/include/src/index.toml)） |
+
+## R3-B · 启动装配、命令行与设置（Cmdline / App-Boot / Config-Editor / Settings）
+
+从 R3-A（`030`/`032`）与 `023` 继续，补齐启动命令行交接、工具叶子依赖、`app-boot`（Profile 解析、Schema 投影、兼容性校验）、`config-editor` 与 `packages/settings/settings` 剩余表单/读写模块。
+
+| 计划 | 范围 | 签收条件 | 草案状态 |
+|---|---|---|---|
+| [PLAN-033](../plans/033-dsh-cmdline.md) · DSH Cmdline 命令行参数交接与 Stdio 退出生命周期 | `packages/boot/cmdline/src/index.ts`（前置 `010`, `027`, `030`, `032`） | `provideCmdline` 冻结快照、`parseCmdline` 递归子命令动作与结构化 `CommanderError` 退出、真实 `Loader`+`Include` `!!js` 解析、`exitOnStdinEnd` EOF/微任务/`AppReady`、20 项 `cmdline.spec.ts` 全同 | 进行中 |
+| 待立项 · 启动前置工具叶子 | `package-manifest` / `official-bundles` / `home-paths` / `launch-environment` / `atomic-write` / `brand` / `native-command` / `util-values` | 按依赖拓扑切分并对照各自上游单测与轨迹 | 待立项 |
+| 待立项 · App-Boot 核心与装配 | `packages/boot/app-boot/src/**`（`bundle-platform`、`compatibility`、`config-schema`、`profile-resolution`、`profile`、`index`） | Profile 组合、补丁协调、Schema 收集与 JSON Schema 投影双端对照 | 待立项 |
+| 待立项 · Config-Editor 与 Settings 收口 | `packages/boot/config-editor/src/index.ts` + `packages/settings/settings/src/{types,schema,index}.ts` | 闭合 `settings` 4/4 与 `config-editor` 读写热更新 | 待立项 |
 
 ## 依赖驱动的后续批次
 
