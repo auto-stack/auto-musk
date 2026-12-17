@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-029
-status: in_progress
+status: completed
 feature_name: Loader 配置组、隔离作用域、节点 Entry 与装配树
 author: [Antigravity]
 created_at: 2026-12-17
 updated_at: 2026-12-17
 plan_revision: 1
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -85,18 +85,21 @@ python -B -m unittest -v tests/test_dsh_029_loader_config_tree.py
 - [x] **T-03**: 扩展 `upstream/dsh.lock` 与 `tools/dsh/verify.py`，编写 4 份 TOML 映射、双端探针、`config_tree.spec.at` 与 `test_dsh_029_loader_config_tree.py`
 - [x] **T-04**: 运行 `check-source 029`、`compare 029` 与全套单测修复至全绿
 - [x] **T-05**: 运行 V-05 回归、`wt-guard` 与纯净性检查，提交 `plan-029-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/029-dsh-loader-config-tree.md`（`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/029-dsh-loader-config-tree.md`（`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
 
 ## 9. 执行与验证记录
 
 - `check-source 029`: PASS (`commit=9c2670d3bce5`, `manifests=397`, `vendor=9`, `symbols=15`)
-- `compare 029`: PASS (`vitest=skip(probe)`, `auto_cases=4`, `traces=8`, `bin_sha256=103496d5bdc2c540`, `first_diff=None`, `engine=a2r`, `legacy_dispatches=0`)
-- `python -B -m unittest -v tests/test_dsh_029_loader_config_tree.py`: 4/4 OK in `665.017s`（含 4 项语义变异负控与 TS/Auto 跨包正反例）
+- `compare 029`: PASS (`vitest=skip(probe)`, `auto_cases=4`, `traces=8`, `bin_sha256=60906252bb892f4f` / 复审重放 `9d93c15ca37f4050`, `first_diff=None`, `engine=a2r`, `legacy_dispatches=0`, `ALL_SPEC_PASS|4`)
+- `python -B -m unittest -v tests/test_dsh_029_loader_config_tree.py`: 4/4 OK in `638.213s` / 复审 `578.428s`（含 4 项语义变异负控与 TS/Auto 跨包正反例）
 - V-05 回归：
   - `010`: `check-source PASS` (`symbols=41`), `compare PASS` (`auto_cases=4`, `traces=4`, `bin_sha256=7e311ec1c09bc076`)
   - `026`: `check-source PASS` (`symbols=8`), `compare PASS` (`vitest=12/12`, `auto_cases=4`, `traces=8`, `bin_sha256=2d073f95dcc992ef`)
   - `027`: `check-source PASS` (`symbols=37`), `compare PASS` (`auto_cases=4`, `traces=8`, `bin_sha256=6f50493fd3d69df9`)
   - `028`: `check-source PASS` (`symbols=8`), `compare PASS` (`vitest=11/11`, `auto_cases=4`, `traces=8`, `bin_sha256=995895c1327c6c19`)
   - `tests/test_dsh_011_verify_contract.py`: 4/4 OK in `126.893s`
+- 独立复审（两轮）：
+  - 第 1 轮（`9e907f8`）检出 `Entry.init()` 阻塞 `fiber.await_settled()` 与 `_initTask` 拒绝吞并并已修复（`e0ad925`）。
+  - 第 2 轮（`e0ad925`）`outcome: pass`，`blocking_findings: 0`，外部 `$env:TEMP` 消费者实测 `CREATE_RESOLVED_WHILE_APPLY_PENDING=true TASKS_BEFORE=1 TASKS_AFTER=0 BAD_STATE=2 BAD_REJECTED=true`。
 - 纯净性与 worktree 守护：`PURITY_OK 8`（零 `use.rs`、零 `extern "C"`、全部跨包导入经 `<pkg>.index.*`）；`wt-guard.ps1` 输出 `clean`
