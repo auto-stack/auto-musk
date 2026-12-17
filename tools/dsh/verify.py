@@ -63,6 +63,7 @@ class PlanSpec:
     ts_node_flags: tuple[str, ...] = ()
     ts_use_rc_loader: bool = False
     ts_typeprobe_relaxed_any: bool = False
+    ts_typeprobe_node_types: bool = False
     extra_ts_probe_files: tuple[tuple[str, str], ...] = ()
     auto_pac_deps: tuple[tuple[str, str], ...] = ()
     expected_case_steps: tuple[tuple[str, tuple[int, ...]], ...] = ()
@@ -775,6 +776,47 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_2_v02_volatile_frozen_nested_and_roundtrip", (1, 2)),
             ("case_3_v03_non_schemastery_strict_raw_and_defaults", (1, 2)),
             ("case_4_v04_recursive_shared_sparse_proto_and_meta_free", (1, 2)),
+        ),
+    ),
+    "029": PlanSpec(
+        plan_id="029",
+        lock_key="029",
+        map_rel="upstream/maps/vendor/loader/src/config/entry.toml",
+        target_module="config_entry",
+        target_rel="vendor/loader/src/config_entry.at",
+        test_rel="vendor/loader/tests/config_tree.spec.at",
+        upstream_filter="@deepseek-ai/cordis-plugin-loader...",
+        upstream_spec_rel="",
+        tsconfig_pkg_name="@deepseek-ai/cordis-plugin-loader",
+        tsconfig_expected_path="./vendor/loader/src",
+        expected_vitest_count=0,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("loader", "vendor/loader"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/loader-config-tree.ts",
+        type_probe_rel="tools/dsh/probes/loader-config-tree-types.ts",
+        upstream_license_rel="vendor/loader/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/cordis-plugin-loader...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_node_types=True,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_entry_options_sort_disabled_and_group_crud", (1, 2)),
+            ("case_2_v02_tree_resolve_move_collision_and_commit_log", (1, 2)),
+            ("case_3_v03_volatile_hot_commit_fallback_and_listener_isolation", (1, 2)),
+            ("case_4_v04_isolate_realms_service_migration_intercept_and_gc", (1, 2)),
         ),
     ),
 }
@@ -2929,22 +2971,38 @@ def compare(
                             else:
                                 resolved_targets.append(f"./rc/{clean_t}")
                         mapped_paths[alias] = resolved_targets
+                if spec.ts_typeprobe_node_types:
+                    types_root = (
+                        rc_dir / "node_modules" / "@types"
+                        if (rc_dir / "node_modules" / "@types" / "node").is_dir()
+                        else repo / "node_modules" / "@types"
+                    )
+                    if not (types_root / "node").is_dir():
+                        raise VerifyError(f"missing @types/node in RC or repo install: {types_root / 'node'}")
+                    tp_types: list[str] = ["node"]
+                    tp_type_roots: list[str] | None = [str(types_root)]
+                else:
+                    tp_types = []
+                    tp_type_roots = None
+                tp_compiler_opts: dict[str, Any] = {
+                    "noEmit": True,
+                    "strict": True,
+                    **({"noImplicitAny": False, "noImplicitThis": False, "strictFunctionTypes": False} if spec.ts_typeprobe_relaxed_any else {}),
+                    "composite": False,
+                    "incremental": False,
+                    "noUncheckedIndexedAccess": False,
+                    "exactOptionalPropertyTypes": False,
+                    "noImplicitOverride": False,
+                    "noUnusedLocals": False,
+                    "noUnusedParameters": False,
+                    "types": tp_types,
+                    "paths": mapped_paths,
+                }
+                if tp_type_roots is not None:
+                    tp_compiler_opts["typeRoots"] = tp_type_roots
                 tp_cfg = {
                     "extends": "./rc/tsconfig.base.json",
-                    "compilerOptions": {
-                        "noEmit": True,
-                        "strict": True,
-                        **({"noImplicitAny": False, "noImplicitThis": False, "strictFunctionTypes": False} if spec.ts_typeprobe_relaxed_any else {}),
-                        "composite": False,
-                        "incremental": False,
-                        "noUncheckedIndexedAccess": False,
-                        "exactOptionalPropertyTypes": False,
-                        "noImplicitOverride": False,
-                        "noUnusedLocals": False,
-                        "noUnusedParameters": False,
-                        "types": [],
-                        "paths": mapped_paths,
-                    },
+                    "compilerOptions": tp_compiler_opts,
                     "files": ["./ts-type-probe.ts"],
                 }
                 tp_cfg_path = work_tmp / "tsconfig.typeprobe.json"

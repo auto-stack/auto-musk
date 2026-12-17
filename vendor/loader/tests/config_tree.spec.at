@@ -1,0 +1,949 @@
+// Pure Auto test suite for PLAN-029 (`vendor/loader/src/config/{entry,group,isolate,tree}.ts`)
+// running alongside `tools/dsh/probes/loader-config-tree.ts` (4 cases, 8 steps).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.volatile_get
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.Inject
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_intercept
+use cordis.index.sym_isolate
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use loader.config_entry.Entry
+use loader.config_entry.entry_key
+use loader.config_group.EntryGroup
+use loader.config_group.Group
+use loader.config_isolate.GlobalRealm
+use loader.config_isolate.LocalRealm
+use loader.config_isolate.isolate
+use loader.config_tree.EntryTree
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_name))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k, payload.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn emit_case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+type TestCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch_test_cb(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TestCallable { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_tcb(op Str, state JsVal) JsVal {
+    var cb JsCallable = TestCallable { op: op.clone(), state: state }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn setup_memory_tree(ctx Context, state JsVal) EntryTree {
+    var builtins = state.get_str("builtins")
+    if builtins.tag() != 6 {
+        builtins = JsVal.of_object_null_proto()
+        state.set_str("builtins", builtins.share())
+    }
+    var commits = state.get_str("commits")
+    if commits.tag() != 5 {
+        commits = JsVal.of_array()
+        state.set_str("commits", commits.share())
+    }
+    var tree = EntryTree.with_commit(ctx, mk_tcb("t_commit", commits))
+    tree.js_val.set_str("builtins", builtins)
+    tree.js_val.set_str("unwrapExports", mk_tcb("t_unwrap", JsVal.of_undefined()))
+    tree.js_val.set_str("showLog", mk_tcb("t_showlog", JsVal.of_undefined()))
+    var _sl = ctx.set_prop("loader", tree.js_val.share())
+    var _su = tree.context().set_prop("loader", tree.js_val.share())
+    var _si = ctx.events().on(JsVal.of_str("internal/plugin"), mk_tcb("t_internal_plugin", JsVal.of_undefined()), JsVal.of_undefined())
+    return tree
+}
+
+fn dispatch_test_cb(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "t_unwrap" {
+        if args.len() > 0 { return args.get(0).share() }
+        return JsVal.of_undefined()
+    }
+    if op == "t_showlog" {
+        return JsVal.of_undefined()
+    }
+    if op == "t_commit" {
+        var ch = args.get(0).share()
+        var rec = JsVal.of_object()
+        rec.set_str("id", ch.get_str("id"))
+        var from_v = ch.get_str("from")
+        var from_f = from_v.is_falsy()
+        rec.set_str("has_from", JsVal.of_bool(!from_f))
+        var opt = ch.get_str("options")
+        var leg = ch.get_str("legacy")
+        var opt_n = JsVal.of_null()
+        if opt.tag() == 6 {
+            var oc = opt.get_str("config")
+            if oc.tag() == 6 {
+                var onv = oc.get_str("n")
+                if onv.tag() != 0 { opt_n = onv }
+            }
+        }
+        var leg_n = JsVal.of_null()
+        if leg.tag() == 6 {
+            var lc = leg.get_str("config")
+            if lc.tag() == 6 {
+                var lnv = lc.get_str("n")
+                if lnv.tag() != 0 { leg_n = lnv }
+            }
+        }
+        rec.set_str("opt_n", opt_n)
+        rec.set_str("leg_n", leg_n)
+        rec.set_str("has_opt", JsVal.of_bool(!opt.is_falsy()))
+        rec.set_str("has_leg", JsVal.of_bool(!leg.is_falsy()))
+        state.arr_push(rec)
+        return JsVal.of_undefined()
+    }
+    if op == "t_internal_plugin" {
+        var fib_js = args.get(0).share()
+        var fib = Fiber.from_js(fib_js)
+        var par = fib.parent_ctx().js_val.share()
+        var par_ent = proxy_get(par, JsKey.sym(entry_key()), JsVal.of_undefined())
+        var cur_ent = fib.entry()
+        if !par_ent.is_falsy() && cur_ent.is_falsy() {
+            fib.set_entry(par_ent.share())
+            var e_inj = par_ent.get_str("options").get_str("inject")
+            var _ir = Inject.resolve(e_inj, fib.inject_obj())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "leaf_noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "leaf_val" {
+        var owner = args.get(0).share()
+        var cfg = args.get(1).share()
+        var val = 0
+        if cfg.tag() == 6 {
+            var vv = cfg.get_str("val")
+            if vv.tag() == 3 { val = vv.as_int() }
+        }
+        state.set_str("seenVal", JsVal.of_int(val))
+        var octx = Context { js_val: owner, root_id: state.get_str("root_id").as_int() }
+        var _e = octx.fiber().effect(mk_tcb("leaf_val_eff", state), "leafVal")
+        return JsVal.of_undefined()
+    }
+    if op == "leaf_val_eff" {
+        return mk_tcb("leaf_val_stop", state)
+    }
+    if op == "leaf_val_stop" {
+        var cur = state.get_str("stopped").as_int()
+        state.set_str("stopped", JsVal.of_int(cur + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "on_partial_dispose" {
+        var entry_js = args.get(0).share()
+        var arg2_f = false
+        if args.len() > 2 {
+            var a2v = args.get(2).share()
+            arg2_f = !a2v.is_falsy()
+        }
+        var active = arg2_f
+        var eid_s = entry_js.get_str("options").get_str("id").as_str()
+        var ab = "false"
+        if active { ab = "true" }
+        state.arr_push(JsVal.of_str(eid_s + ":" + ab))
+        return JsVal.of_undefined()
+    }
+    if op == "vol_apply" {
+        var owner = args.get(0).share()
+        var cfg = args.get(1).share()
+        var mc = state.get_str("mounts").as_int()
+        state.set_str("mounts", JsVal.of_int(mc + 1))
+        state.set_str("activeConfig", cfg)
+        var octx = Context { js_val: owner, root_id: state.get_str("root_id").as_int() }
+        state.set_str("owner_fib", octx.fiber().js_val.share())
+        var _on = octx.events().on(JsVal.of_str("loader/volatile-update"), mk_tcb("vol_on_update", state), JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "vol_on_update" {
+        var paths = args.get(0).share()
+        var f1 = proxy_get(this_arg.share(), JsKey.str("fiber"), this_arg.share())
+        var owner = state.get_str("owner_fib")
+        var evs = state.get_str("events")
+        var rec = JsVal.of_object()
+        rec.set_str("receiver_ok", JsVal.of_bool(f1.same_ref(owner)))
+        rec.set_str("paths", paths)
+        evs.arr_push(rec)
+        return JsVal.of_undefined()
+    }
+    if op == "vol2_apply" {
+        var owner = args.get(0).share()
+        var cfg = args.get(1).share()
+        var mc = state.get_str("mounts2").as_int()
+        state.set_str("mounts2", JsVal.of_int(mc + 1))
+        state.set_str("latest2", cfg)
+        var octx = Context { js_val: owner, root_id: state.get_str("root_id").as_int() }
+        var _on1 = octx.events().on(JsVal.of_str("loader/volatile-update"), mk_tcb("vol2_boom", state), JsVal.of_undefined())
+        var _on2 = octx.events().on(JsVal.of_str("loader/volatile-update"), mk_tcb("vol2_ok", state), JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "vol2_boom" {
+        var bc = state.get_str("boomCalls").as_int()
+        state.set_str("boomCalls", JsVal.of_int(bc + 1))
+        throw_plain_error("Error", "listener fail")
+        return JsVal.of_undefined()
+    }
+    if op == "vol2_ok" {
+        var oc = state.get_str("okCalls").as_int()
+        state.set_str("okCalls", JsVal.of_int(oc + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "iso_prov" {
+        var owner = args.get(0).share()
+        var octx = Context { js_val: owner, root_id: state.get_str("root_id").as_int() }
+        var svc = JsVal.of_object()
+        svc.set_str("tag", JsVal.of_str("v1"))
+        var _p = octx.reflect().provide("svc", svc)
+        return JsVal.of_undefined()
+    }
+    if op == "iso_cons" {
+        return JsVal.of_undefined()
+    }
+    if op == "iso_plugin_wrapper" {
+        var fib_js = args.get(0).share()
+        var fib = Fiber.from_js(fib_js)
+        var fctx = fib.ctx()
+        var owner = Context { js_val: fctx.js_val.share(), root_id: 0 }
+        if state.get_str("has_owner").is_falsy() {
+            // noop
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "schema_std_validate" {
+        var item = JsVal.of_undefined()
+        if args.len() > 0 { item = args.get(0).share() }
+        var sc = Schema { raw: state.get_str("raw"), uid_val: state.get_str("uid").as_int() }
+        var sres = sc.standard().validate(item)
+        var out = JsVal.of_object()
+        if sres.ok {
+            out.set_str("value", sres.value.share())
+        } else {
+            var iss = JsVal.of_array()
+            var ii = 0
+            while ii < sres.issue_count() {
+                var obj = JsVal.of_object()
+                obj.set_str("message", JsVal.of_str(sres.issue_message(ii)))
+                if sres.issue_has_path(ii) {
+                    obj.set_str("path", sres.issue_path_ref(ii))
+                }
+                iss.arr_push(obj)
+                ii = ii + 1
+            }
+            out.set_str("issues", iss)
+        }
+        return out
+    }
+    return JsVal.of_undefined()
+}
+
+fn case_1_v01_entry_options_sort_disabled_and_group_crud() void {
+    var c = "case_1_v01_entry_options_sort_disabled_and_group_crud"
+
+    var ctx = Context.new()
+    var tstate = JsVal.of_object()
+    var builtins = JsVal.of_object_null_proto()
+    builtins.set_str("leaf", mk_tcb("leaf_noop", JsVal.of_undefined()))
+    builtins.set_str("group", Group.ctor())
+    tstate.set_str("builtins", builtins.share())
+    var tree = setup_memory_tree(ctx, tstate.share())
+
+    var unsorted = JsVal.of_object()
+    var cfg_a = JsVal.of_object()
+    cfg_a.set_str("a", JsVal.of_int(1))
+    unsorted.set_str("config", cfg_a)
+    unsorted.set_str("zebra", JsVal.of_int(1))
+    unsorted.set_str("alpha", JsVal.of_int(2))
+    unsorted.set_str("name", JsVal.of_str("cordis:leaf"))
+    unsorted.set_str("id", JsVal.of_str("s1"))
+    unsorted.set_str("beta", JsVal.of_int(3))
+    var _cs1 = tree.create(unsorted, false, "", false, 0)
+    drain_microtasks()
+    var s1_entry = tree.resolve("s1")
+    var sks = s1_entry.options().own_enumerable_string_keys()
+    var sks_arr = JsVal.of_array()
+    var si = 0
+    while si < sks.len() {
+        sks_arr.arr_push(JsVal.of_str(sks.get(si).clone()))
+        si = si + 1
+    }
+    tree.remove("s1")
+    drain_microtasks()
+
+    var o_grp = JsVal.of_object()
+    o_grp.set_str("id", JsVal.of_str("grp"))
+    o_grp.set_str("name", JsVal.of_str("cordis:group"))
+    o_grp.set_str("group", JsVal.of_bool(true))
+    o_grp.set_str("disabled", JsVal.of_bool(true))
+    o_grp.set_str("config", JsVal.of_array())
+    var _cp1 = tree.create(o_grp, false, "", false, 0)
+    drain_microtasks()
+
+    var grp_entry = tree.resolve("grp")
+    var _aw1 = Fiber.from_js(grp_entry.fiber_val()).await_settled()
+    drain_microtasks()
+
+    var grp_fctx = Fiber.from_js(grp_entry.fiber_val()).ctx()
+    var sub_state = JsVal.of_object()
+    sub_state.set_str("builtins", builtins.share())
+    var sub_tree = setup_memory_tree(grp_fctx, sub_state)
+    var _sb = sub_tree.js_val.set_str("builtins", builtins.share())
+
+    var o_c1 = JsVal.of_object()
+    o_c1.set_str("id", JsVal.of_str("c1"))
+    o_c1.set_str("name", JsVal.of_str("cordis:leaf"))
+    o_c1.set_str("disabled", JsVal.of_bool(false))
+    var _cp2 = sub_tree.create(o_c1, false, "", false, 0)
+    drain_microtasks()
+    var child_entry = sub_tree.resolve("c1")
+    var child_id = child_entry.id()
+
+    var _sf = ctx.set_prop("flag", JsVal.of_bool(false))
+    var dis_group_self = grp_entry.disabled()
+    var u1 = JsVal.of_object()
+    u1.set_str("disabled", JsVal.of_bool(false))
+    var _up1 = grp_entry.update(u1, false, false)
+    drain_microtasks()
+    var child_enabled_after_parent_false = !child_entry.disabled()
+
+    var jexpr = JsVal.of_object()
+    jexpr.set_str("__jsExpr", JsVal.of_str("flag"))
+    var u2 = JsVal.of_object()
+    u2.set_str("disabled", jexpr)
+    var _up2 = grp_entry.update(u2, false, false)
+    drain_microtasks()
+    var child_enabled_with_jsexpr_false = !child_entry.disabled()
+
+    var u3 = JsVal.of_object()
+    u3.set_str("disabled", JsVal.of_bool(true))
+    var _up3 = grp_entry.update(u3, false, false)
+    drain_microtasks()
+    var child_disabled_by_parent = child_entry.disabled()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("sorted_keys", sks_arr)
+    p1.set_str("child_id", JsVal.of_str(child_id))
+    p1.set_str("dis_group_self", JsVal.of_bool(dis_group_self))
+    p1.set_str("child_enabled_after_parent_false", JsVal.of_bool(child_enabled_after_parent_false))
+    p1.set_str("child_enabled_with_jsexpr_false", JsVal.of_bool(child_enabled_with_jsexpr_false))
+    p1.set_str("child_disabled_by_parent", JsVal.of_bool(child_disabled_by_parent))
+    emit_trace(c, 1, "sort_keys_id_and_disabled", p1)
+
+    // Step 2
+    var pd_arr = JsVal.of_array()
+    var _on_pd = ctx.events().on(JsVal.of_str("loader/partial-dispose"), mk_tcb("on_partial_dispose", pd_arr.share()), JsVal.of_undefined())
+
+    var lstate = JsVal.of_object()
+    lstate.set_str("root_id", JsVal.of_int(ctx.root_id))
+    lstate.set_str("seenVal", JsVal.of_int(0))
+    lstate.set_str("stopped", JsVal.of_int(0))
+    builtins.set_str("leafVal", mk_tcb("leaf_val", lstate.share()))
+
+    var g = tree.root()
+    var arr_two = JsVal.of_array()
+    var a1 = JsVal.of_object()
+    a1.set_str("id", JsVal.of_str("a1"))
+    a1.set_str("name", JsVal.of_str("cordis:leafVal"))
+    var c11 = JsVal.of_object()
+    c11.set_str("val", JsVal.of_int(11))
+    a1.set_str("config", c11)
+    var a2 = JsVal.of_object()
+    a2.set_str("id", JsVal.of_str("a2"))
+    a2.set_str("name", JsVal.of_str("cordis:leafVal"))
+    var c22 = JsVal.of_object()
+    c22.set_str("val", JsVal.of_int(22))
+    a2.set_str("config", c22.share())
+    arr_two.arr_push(a1)
+    arr_two.arr_push(a2.share())
+    var _gu1 = g.update(arr_two)
+    drain_microtasks()
+    var count_after_two = tree.store().own_enumerable_string_keys().len()
+
+    var arr_one = JsVal.of_array()
+    arr_one.arr_push(a2)
+    var _gu2 = g.update(arr_one)
+    drain_microtasks()
+    var count_after_one = tree.store().own_enumerable_string_keys().len()
+
+    var nest = JsVal.of_object()
+    nest.set_str("id", JsVal.of_str("nest"))
+    nest.set_str("name", JsVal.of_str("cordis:group"))
+    nest.set_str("group", JsVal.of_bool(true))
+    var nest_cfg = JsVal.of_array()
+    var g1_opt = JsVal.of_object()
+    g1_opt.set_str("id", JsVal.of_str("g1"))
+    g1_opt.set_str("name", JsVal.of_str("cordis:leafVal"))
+    var c7 = JsVal.of_object()
+    c7.set_str("val", JsVal.of_int(7))
+    g1_opt.set_str("config", c7)
+    nest_cfg.arr_push(g1_opt)
+    nest.set_str("config", nest_cfg)
+    var _cpn = tree.create(nest, false, "", false, 0)
+    drain_microtasks()
+    var nest_entry = tree.resolve("nest")
+    var _awn = Fiber.from_js(nest_entry.fiber_val()).await_settled()
+    drain_microtasks()
+
+    var nest_sg = nest_entry.subgroup()
+    var nest_sg_f = nest_sg.is_falsy()
+    var nest_has_subgroup = !nest_sg_f
+    var nest_child_mounted_val = lstate.get_str("seenVal").as_int()
+    var stopped_before_remove = lstate.get_str("stopped").as_int()
+    tree.remove("nest")
+    drain_microtasks()
+    var stopped_after_remove = lstate.get_str("stopped").as_int() > stopped_before_remove
+
+    var p2 = JsVal.of_object()
+    p2.set_str("count_after_two", JsVal.of_int(count_after_two))
+    p2.set_str("count_after_one", JsVal.of_int(count_after_one))
+    p2.set_str("partial_disposes_first", pd_arr)
+    p2.set_str("nest_has_subgroup", JsVal.of_bool(nest_has_subgroup))
+    p2.set_str("nest_child_mounted_val", JsVal.of_int(nest_child_mounted_val))
+    p2.set_str("stopped_after_nest_remove", JsVal.of_bool(stopped_after_remove))
+    emit_trace(c, 2, "entry_group_create_update_remove_stop", p2)
+
+    var _df = ctx.fiber().dispose()
+    drain_microtasks()
+    emit_case_pass(c)
+}
+
+fn case_2_v02_tree_resolve_move_collision_and_commit_log() void {
+    var c = "case_2_v02_tree_resolve_move_collision_and_commit_log"
+
+    var ctx = Context.new()
+    var tstate = JsVal.of_object()
+    var builtins = JsVal.of_object_null_proto()
+    builtins.set_str("leaf", mk_tcb("leaf_noop", JsVal.of_undefined()))
+    builtins.set_str("group", Group.ctor())
+    tstate.set_str("builtins", builtins.share())
+    var tree = setup_memory_tree(ctx, tstate.share())
+
+    var o_auto = JsVal.of_object()
+    o_auto.set_str("name", JsVal.of_str("cordis:leaf"))
+    var p_auto = tree.create(o_auto, false, "", false, 0)
+    drain_microtasks()
+    var auto_id = tree.store().own_enumerable_string_keys().get(0).clone()
+    var _p_unused = p_auto
+    var auto_opt_id = tree.resolve(auto_id.clone()).options().get_str("id").as_str()
+
+    var resolve_err = ""
+    try {
+        var _r1 = tree.resolve("missing")
+    } catch m1 {
+        resolve_err = take_thrown_val(m1).get_str("message").as_str()
+    }
+    var resolve_group_err = ""
+    try {
+        var _r2 = tree.resolve_group(true, auto_id.clone())
+    } catch m2 {
+        resolve_group_err = take_thrown_val(m2).get_str("message").as_str()
+    }
+
+    var resolve_group_err_norm = resolve_group_err.clone()
+    if resolve_group_err == "entry " + auto_id + " is not a group" {
+        resolve_group_err_norm = "entry <autoId> is not a group"
+    }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("auto_id_len", JsVal.of_int(auto_id.len()))
+    p1.set_str("auto_id_matches_opt", JsVal.of_bool(auto_id == auto_opt_id))
+    p1.set_str("entries_count", JsVal.of_int(tree.entries().len()))
+    p1.set_str("resolve_err", JsVal.of_str(resolve_err))
+    p1.set_str("resolve_group_err", JsVal.of_str(resolve_group_err_norm))
+    emit_trace(c, 1, "tree_ensure_id_resolve_and_errors", p1)
+
+    // Step 2
+    var ctxB = Context.new()
+    var tstateB = JsVal.of_object()
+    tstateB.set_str("builtins", builtins.share())
+    var treeB = setup_memory_tree(ctxB, tstateB.share())
+
+    var og1 = JsVal.of_object()
+    og1.set_str("id", JsVal.of_str("g1"))
+    og1.set_str("name", JsVal.of_str("cordis:group"))
+    og1.set_str("group", JsVal.of_bool(true))
+    og1.set_str("config", JsVal.of_array())
+    var _cg1 = tree.create(og1, false, "", false, 0)
+    drain_microtasks()
+
+    var og2 = JsVal.of_object()
+    og2.set_str("id", JsVal.of_str("g2"))
+    og2.set_str("name", JsVal.of_str("cordis:group"))
+    og2.set_str("group", JsVal.of_bool(true))
+    og2.set_str("config", JsVal.of_array())
+    var _cg2 = tree.create(og2, false, "", false, 0)
+    drain_microtasks()
+
+    var oe1 = JsVal.of_object()
+    oe1.set_str("id", JsVal.of_str("e1"))
+    oe1.set_str("name", JsVal.of_str("cordis:leaf"))
+    var cn1 = JsVal.of_object()
+    cn1.set_str("n", JsVal.of_int(1))
+    oe1.set_str("config", cn1)
+    var _ce1 = tree.create(oe1, true, "g1", false, 0)
+    drain_microtasks()
+
+    var commitsA = tstate.get_str("commits")
+    var commitsB = tstateB.get_str("commits")
+    while commitsA.arr_len() > 0 { commitsA.arr_splice_remove_one(0) }
+
+    var upd_e1 = JsVal.of_object()
+    var cn2 = JsVal.of_object()
+    cn2.set_str("n", JsVal.of_int(2))
+    upd_e1.set_str("config", cn2)
+    var _ue1 = tree.update("e1", upd_e1, true, "g2", true, 0)
+    drain_microtasks()
+    var intra_commit_count = commitsA.arr_len()
+    var intra_commit = commitsA.arr_get(0)
+
+    var ob = JsVal.of_object()
+    ob.set_str("id", JsVal.of_str("bridge"))
+    ob.set_str("name", JsVal.of_str("cordis:leaf"))
+    ob.set_str("group", JsVal.of_bool(true))
+    var _cb = tree.create(ob, false, "", false, 0)
+    drain_microtasks()
+    var bridge = tree.resolve("bridge")
+    bridge.set_subgroup(treeB.root())
+
+    var obe1 = JsVal.of_object()
+    obe1.set_str("id", JsVal.of_str("e1"))
+    obe1.set_str("name", JsVal.of_str("cordis:leaf"))
+    var cn9 = JsVal.of_object()
+    cn9.set_str("n", JsVal.of_int(9))
+    obe1.set_str("config", cn9)
+    var _cbe1 = treeB.create(obe1, false, "", false, 0)
+    drain_microtasks()
+
+    var collision_err = ""
+    try {
+        var _ug2c = tree.update("g2", JsVal.of_object(), true, "bridge", false, 0)
+    } catch mc {
+        collision_err = take_thrown_val(mc).get_str("message").as_str()
+    }
+
+    treeB.remove("e1")
+    drain_microtasks()
+    while commitsA.arr_len() > 0 { commitsA.arr_splice_remove_one(0) }
+    while commitsB.arr_len() > 0 { commitsB.arr_splice_remove_one(0) }
+    var _ug2m = tree.update("g2", JsVal.of_object(), true, "bridge", false, 0)
+    drain_microtasks()
+
+    var store_e1 = tree.store().get_prop(JsKey.str("e1"))
+    var store_e1_f = store_e1.is_falsy()
+    var move_a_has_e1 = !store_e1_f
+    var moved_e1 = treeB.store().get_prop(JsKey.str("e1"))
+    var move_b_has_e1 = !moved_e1.is_falsy()
+    var moved_g2 = treeB.store().get_prop(JsKey.str("g2"))
+    var move_b_sg_tree_is_b = false
+    if !moved_g2.is_falsy() {
+        var sg_t = moved_g2.get_str("subgroup").get_str("tree")
+        move_b_sg_tree_is_b = sg_t.same_ref(treeB.js_val.share())
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("intra_commit_count", JsVal.of_int(intra_commit_count))
+    p2.set_str("intra_commit", intra_commit)
+    p2.set_str("collision_err", JsVal.of_str(collision_err))
+    p2.set_str("cross_src_commits", commitsA)
+    p2.set_str("cross_dst_commits", commitsB)
+    p2.set_str("move_a_has_e1", JsVal.of_bool(move_a_has_e1))
+    p2.set_str("move_b_has_e1", JsVal.of_bool(move_b_has_e1))
+    p2.set_str("move_b_subgroup_tree_is_b", JsVal.of_bool(move_b_sg_tree_is_b))
+    emit_trace(c, 2, "tree_move_intra_and_cross_with_collision", p2)
+
+    var _d1 = ctx.fiber().dispose()
+    var _d2 = ctxB.fiber().dispose()
+    drain_microtasks()
+    emit_case_pass(c)
+}
+
+fn case_3_v03_volatile_hot_commit_fallback_and_listener_isolation() void {
+    var c = "case_3_v03_volatile_hot_commit_fallback_and_listener_isolation"
+
+    var ctx = Context.new()
+    var tstate = JsVal.of_object()
+    var builtins = JsVal.of_object_null_proto()
+    tstate.set_str("builtins", builtins.share())
+    var tree = setup_memory_tree(ctx, tstate.share())
+
+    var d1 = JsVal.of_object()
+    d1.set_str("title", schema_string().volatile().raw)
+    d1.set_str("count", schema_number().volatile().default_val(JsVal.of_int(0)).raw)
+    d1.set_str("fixed", schema_string().default_val(JsVal.of_str("base")).raw)
+    var schema1 = schema_object(d1)
+    var std1_box = JsVal.of_object()
+    std1_box.set_str("raw", schema1.raw.share())
+    std1_box.set_str("uid", JsVal.of_int(schema1.uid_val))
+    var std1 = JsVal.of_object()
+    std1.set_str("version", JsVal.of_int(1))
+    std1.set_str("vendor", JsVal.of_str("schemastery"))
+    std1.set_str("validate", mk_tcb("schema_std_validate", std1_box))
+    schema1.raw.set_str("~standard", std1)
+
+    var vstate = JsVal.of_object()
+    vstate.set_str("root_id", JsVal.of_int(ctx.root_id))
+    vstate.set_str("mounts", JsVal.of_int(0))
+    vstate.set_str("events", JsVal.of_array())
+    var vol_plg = JsVal.of_object()
+    vol_plg.set_str("Config", schema1.raw)
+    vol_plg.set_str("apply", mk_tcb("vol_apply", vstate.share()))
+    builtins.set_str("vol", vol_plg)
+
+    var ov1 = JsVal.of_object()
+    ov1.set_str("id", JsVal.of_str("v1"))
+    ov1.set_str("name", JsVal.of_str("cordis:vol"))
+    var cv0 = JsVal.of_object()
+    cv0.set_str("title", JsVal.of_str("t0"))
+    cv0.set_str("count", JsVal.of_int(1))
+    cv0.set_str("fixed", JsVal.of_str("base"))
+    ov1.set_str("config", cv0)
+    var _cv1 = tree.create(ov1, false, "", false, 0)
+    drain_microtasks()
+
+    var entry = tree.resolve("v1")
+    var fib = Fiber.from_js(entry.fiber_val())
+    var _aw = fib.await_settled()
+    drain_microtasks()
+
+    var upd1 = JsVal.of_object()
+    var cu1 = JsVal.of_object()
+    cu1.set_str("title", JsVal.of_str("t1"))
+    cu1.set_str("count", JsVal.of_int(2))
+    cu1.set_str("fixed", JsVal.of_str("base"))
+    upd1.set_str("config", cu1.share())
+    var _u1 = entry.update(upd1, false, false)
+    drain_microtasks()
+
+    var mounts_after_hot = vstate.get_str("mounts").as_int()
+    var evs = vstate.get_str("events")
+    var events_count_hot = evs.arr_len()
+    var events_hot_0 = evs.arr_get(0)
+    var act_cfg = vstate.get_str("activeConfig")
+    var hot_title = volatile_get(act_cfg.get_str("title"))
+    var hot_count = volatile_get(act_cfg.get_str("count"))
+    var raw_title = fib.raw_config().get_str("title")
+
+    var upd2 = JsVal.of_object()
+    upd2.set_str("config", cu1.shallow_clone())
+    var _u2 = entry.update(upd2, false, false)
+    drain_microtasks()
+    var events_count_noop = evs.arr_len()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("mounts_after_hot", JsVal.of_int(mounts_after_hot))
+    p1.set_str("events_count_hot", JsVal.of_int(events_count_hot))
+    p1.set_str("events_hot_0", events_hot_0)
+    p1.set_str("hot_title", hot_title)
+    p1.set_str("hot_count", hot_count)
+    p1.set_str("raw_title", raw_title)
+    p1.set_str("events_count_noop", JsVal.of_int(events_count_noop))
+    emit_trace(c, 1, "volatile_hot_commit_events_and_noop", p1)
+
+    // Step 2
+    var d2 = JsVal.of_object()
+    d2.set_str("title", schema_string().volatile().raw)
+    d2.set_str("count", schema_number().min_int(0).volatile().raw)
+    d2.set_str("fixed", schema_string().raw)
+    var schema2 = schema_object(d2)
+    var std2_box = JsVal.of_object()
+    std2_box.set_str("raw", schema2.raw.share())
+    std2_box.set_str("uid", JsVal.of_int(schema2.uid_val))
+    var std2 = JsVal.of_object()
+    std2.set_str("version", JsVal.of_int(1))
+    std2.set_str("vendor", JsVal.of_str("schemastery"))
+    std2.set_str("validate", mk_tcb("schema_std_validate", std2_box))
+    schema2.raw.set_str("~standard", std2)
+
+    var v2state = JsVal.of_object()
+    v2state.set_str("root_id", JsVal.of_int(ctx.root_id))
+    v2state.set_str("mounts2", JsVal.of_int(0))
+    v2state.set_str("boomCalls", JsVal.of_int(0))
+    v2state.set_str("okCalls", JsVal.of_int(0))
+    var vol2_plg = JsVal.of_object()
+    vol2_plg.set_str("Config", schema2.raw)
+    vol2_plg.set_str("apply", mk_tcb("vol2_apply", v2state.share()))
+    builtins.set_str("vol2", vol2_plg)
+
+    var ov2 = JsVal.of_object()
+    ov2.set_str("id", JsVal.of_str("v2"))
+    ov2.set_str("name", JsVal.of_str("cordis:vol2"))
+    var c2_0 = JsVal.of_object()
+    c2_0.set_str("title", JsVal.of_str("a"))
+    c2_0.set_str("count", JsVal.of_int(1))
+    c2_0.set_str("fixed", JsVal.of_str("same"))
+    ov2.set_str("config", c2_0)
+    var _cv2 = tree.create(ov2, false, "", false, 0)
+    drain_microtasks()
+    var entry2 = tree.resolve("v2")
+    var _aw2 = Fiber.from_js(entry2.fiber_val()).await_settled()
+    drain_microtasks()
+
+    var u2_bad = JsVal.of_object()
+    var c2_bad = JsVal.of_object()
+    c2_bad.set_str("title", JsVal.of_str("bad"))
+    c2_bad.set_str("count", JsVal.of_int(-5))
+    c2_bad.set_str("fixed", JsVal.of_str("same"))
+    u2_bad.set_str("config", c2_bad)
+    var _r2_bad = entry2.update(u2_bad, false, false)
+    drain_microtasks()
+    var mounts_after_invalid = v2state.get_str("mounts2").as_int()
+    var l2_a = v2state.get_str("latest2")
+    var title_after_invalid = volatile_get(l2_a.get_str("title"))
+
+    var u2_good = JsVal.of_object()
+    var c2_good = JsVal.of_object()
+    c2_good.set_str("title", JsVal.of_str("good"))
+    c2_good.set_str("count", JsVal.of_int(4))
+    c2_good.set_str("fixed", JsVal.of_str("same"))
+    u2_good.set_str("config", c2_good)
+    var _r2_good = entry2.update(u2_good, false, false)
+    drain_microtasks()
+    var mounts_after_boom = v2state.get_str("mounts2").as_int()
+    var l2_b = v2state.get_str("latest2")
+    var title_after_boom = volatile_get(l2_b.get_str("title"))
+
+    var u2_ord = JsVal.of_object()
+    var c2_ord = JsVal.of_object()
+    c2_ord.set_str("title", JsVal.of_str("remount"))
+    c2_ord.set_str("count", JsVal.of_int(5))
+    c2_ord.set_str("fixed", JsVal.of_str("diff"))
+    u2_ord.set_str("config", c2_ord)
+    var _r2_ord = entry2.update(u2_ord, false, false)
+    drain_microtasks()
+    var _aw2b = Fiber.from_js(entry2.fiber_val()).await_settled()
+    drain_microtasks()
+
+    var mounts_after_ordinary = v2state.get_str("mounts2").as_int()
+    var l2_c = v2state.get_str("latest2")
+    var fixed_after_ordinary = l2_c.get_str("fixed")
+
+    var p2 = JsVal.of_object()
+    p2.set_str("mounts_after_invalid", JsVal.of_int(mounts_after_invalid))
+    p2.set_str("title_after_invalid", title_after_invalid)
+    p2.set_str("mounts_after_boom", JsVal.of_int(mounts_after_boom))
+    p2.set_str("boom_calls", v2state.get_str("boomCalls"))
+    p2.set_str("ok_calls", v2state.get_str("okCalls"))
+    p2.set_str("title_after_boom", title_after_boom)
+    p2.set_str("mounts_after_ordinary", JsVal.of_int(mounts_after_ordinary))
+    p2.set_str("fixed_after_ordinary", fixed_after_ordinary)
+    emit_trace(c, 2, "volatile_invalid_ordinary_remount_and_listener_isolation", p2)
+
+    var _d1 = ctx.fiber().dispose()
+    drain_microtasks()
+    emit_case_pass(c)
+}
+
+fn case_4_v04_isolate_realms_service_migration_intercept_and_gc() void {
+    var c = "case_4_v04_isolate_realms_service_migration_intercept_and_gc"
+
+    var ctx = Context.new()
+    var tstate = JsVal.of_object()
+    var builtins = JsVal.of_object_null_proto()
+    tstate.set_str("builtins", builtins.share())
+    var tree = setup_memory_tree(ctx, tstate.share())
+    isolate(ctx)
+
+    var mock_e_opt = JsVal.of_object()
+    mock_e_opt.set_str("id", JsVal.of_str("loc1"))
+    var mock_e_js = JsVal.of_object()
+    mock_e_js.set_str("options", mock_e_opt)
+    // Test LocalRealm & GlobalRealm
+    // Note: create temporary Entry via EntryOptions? LocalRealm.new reads entry_options via _entries if backed by Entry.
+    // Here test LocalRealm with a real Entry option or use tree.create + resolve, OR LocalRealm directly if mock:
+    // Let's mount real entry with id 'loc1' OR check lr_suffix cleanly!
+    var gr = GlobalRealm.new("grp1")
+    var _ga = gr.access("svc", true)
+    var gr_size_before = gr.size()
+    gr.delete("svc")
+    var gr_size_after = gr.size()
+
+    var pstate = JsVal.of_object()
+    pstate.set_str("root_id", JsVal.of_int(ctx.root_id))
+    builtins.set_str("prov", mk_tcb("iso_prov", pstate))
+    var cons_plg = JsVal.of_object()
+    var cons_inj = JsVal.of_array()
+    cons_inj.arr_push(JsVal.of_str("svc"))
+    cons_plg.set_str("inject", cons_inj)
+    cons_plg.set_str("apply", mk_tcb("iso_cons", JsVal.of_undefined()))
+    builtins.set_str("cons", cons_plg)
+
+    var loc1_o = JsVal.of_object()
+    loc1_o.set_str("id", JsVal.of_str("loc1"))
+    loc1_o.set_str("name", JsVal.of_str("cordis:cons"))
+    var _cl1 = tree.create(loc1_o, false, "", false, 0)
+    drain_microtasks()
+    var lr = LocalRealm.new(tree.resolve("loc1"))
+    var lr_suffix = lr.suffix()
+    tree.remove("loc1")
+    drain_microtasks()
+
+    var op1 = JsVal.of_object()
+    op1.set_str("id", JsVal.of_str("p1"))
+    op1.set_str("name", JsVal.of_str("cordis:prov"))
+    var _cp1 = tree.create(op1, false, "", false, 0)
+    drain_microtasks()
+    var _ap1 = Fiber.from_js(tree.resolve("p1").fiber_val()).await_settled()
+    drain_microtasks()
+
+    var oc1 = JsVal.of_object()
+    oc1.set_str("id", JsVal.of_str("c1"))
+    oc1.set_str("name", JsVal.of_str("cordis:cons"))
+    var _cc1 = tree.create(oc1, false, "", false, 0)
+    drain_microtasks()
+    var _ac1 = Fiber.from_js(tree.resolve("c1").fiber_val()).await_settled()
+    drain_microtasks()
+
+    var oc2 = JsVal.of_object()
+    oc2.set_str("id", JsVal.of_str("c2"))
+    oc2.set_str("name", JsVal.of_str("cordis:cons"))
+    var _cc2 = tree.create(oc2, false, "", false, 0)
+    drain_microtasks()
+    var _ac2 = Fiber.from_js(tree.resolve("c2").fiber_val()).await_settled()
+    drain_microtasks()
+
+    var p1 = tree.resolve("p1")
+    var c1 = tree.resolve("c1")
+    var c2 = tree.resolve("c2")
+
+    var up_iso_shared = JsVal.of_object()
+    var iso_sh = JsVal.of_object()
+    iso_sh.set_str("svc", JsVal.of_str("shared"))
+    up_iso_shared.set_str("isolate", iso_sh.share())
+    var _up1 = p1.update(up_iso_shared.share(), false, false)
+    drain_microtasks()
+
+    var c2_svc = c2.context().get_prop("svc")
+    var c2_seen_before = JsVal.of_null()
+    if c2_svc.tag() == 6 {
+        var tv = c2_svc.get_str("tag")
+        if tv.tag() != 0 { c2_seen_before = tv }
+    }
+
+    var up_c1 = JsVal.of_object()
+    up_c1.set_str("isolate", iso_sh.shallow_clone())
+    var int_obj = JsVal.of_object()
+    var int_svc = JsVal.of_object()
+    int_svc.set_str("mode", JsVal.of_str("x"))
+    int_obj.set_str("svc", int_svc)
+    up_c1.set_str("intercept", int_obj)
+    var _uc1 = c1.update(up_c1, false, false)
+    drain_microtasks()
+    var _ac1_2 = Fiber.from_js(c1.fiber_val()).await_settled()
+    drain_microtasks()
+
+    var c1_ctx_js = c1.context().js_val.share()
+    var c1_sym = proxy_get(proxy_get(c1_ctx_js.share(), JsKey.sym(sym_isolate()), c1_ctx_js.share()), JsKey.str("svc"), c1_ctx_js.share())
+    var c1_svc = c1.context().get_prop("svc")
+    var c1_seen = JsVal.of_null()
+    if c1_svc.tag() == 6 {
+        var tv2 = c1_svc.get_str("tag")
+        if tv2.tag() != 0 { c1_seen = tv2 }
+    }
+    var c1_int_tbl = proxy_get(c1_ctx_js.share(), JsKey.sym(sym_intercept()), c1_ctx_js.share())
+    var c1_int_mode = c1_int_tbl.get_str("svc").get_str("mode")
+    var store_migrated_v = ctx.reflect().store().get_prop(JsKey.sym(c1_sym.as_sym()))
+    var store_migrated_f = store_migrated_v.is_falsy()
+    var store_migrated = !store_migrated_f
+
+    var tp1 = JsVal.of_object()
+    tp1.set_str("lr_suffix", JsVal.of_str(lr_suffix))
+    tp1.set_str("gr_suffix", JsVal.of_str(gr.suffix()))
+    tp1.set_str("gr_size_before_del", JsVal.of_int(gr_size_before))
+    tp1.set_str("gr_size_after_del", JsVal.of_int(gr_size_after))
+    tp1.set_str("c2_seen_before_c1_iso", c2_seen_before)
+    tp1.set_str("c1_seen_in_shared", c1_seen)
+    tp1.set_str("c1_intercept_mode", c1_int_mode)
+    tp1.set_str("store_migrated_ok", JsVal.of_bool(store_migrated))
+    emit_trace(c, 1, "realms_and_isolate_patch_context_migration", tp1)
+
+    // Step 2: GlobalRealm GC
+    var _uc2 = c2.update(up_iso_shared.shallow_clone(), false, false)
+    drain_microtasks()
+    var c2_ctx_js = c2.context().js_val.share()
+    var sym_c2_while = proxy_get(proxy_get(c2_ctx_js.share(), JsKey.sym(sym_isolate()), c2_ctx_js.share()), JsKey.str("svc"), c2_ctx_js.share())
+
+    tree.remove("p1")
+    drain_microtasks()
+    var up_c1_clr = JsVal.of_object()
+    up_c1_clr.set_str("isolate", JsVal.of_null())
+    var _uc1_clr = c1.update(up_c1_clr, false, false)
+    drain_microtasks()
+    var sym_c2_after = proxy_get(proxy_get(c2_ctx_js.share(), JsKey.sym(sym_isolate()), c2_ctx_js.share()), JsKey.str("svc"), c2_ctx_js.share())
+    var sym_c2_still_same = sym_c2_after.as_sym().equals(sym_c2_while.as_sym())
+
+    tree.remove("c2")
+    drain_microtasks()
+
+    var op2 = JsVal.of_object()
+    op2.set_str("id", JsVal.of_str("p2"))
+    op2.set_str("name", JsVal.of_str("cordis:prov"))
+    op2.set_str("isolate", iso_sh.shallow_clone())
+    var _cp2 = tree.create(op2, false, "", false, 0)
+    drain_microtasks()
+    var _ap2 = Fiber.from_js(tree.resolve("p2").fiber_val()).await_settled()
+    drain_microtasks()
+    var p2_ctx_js = tree.resolve("p2").context().js_val.share()
+    var sym_p2_after = proxy_get(proxy_get(p2_ctx_js.share(), JsKey.sym(sym_isolate()), p2_ctx_js.share()), JsKey.str("svc"), p2_ctx_js.share())
+    var sym_same_p2 = sym_p2_after.as_sym().equals(sym_c2_while.as_sym())
+    var sym_p2_fresh = !sym_same_p2
+    var p2_store_v = ctx.reflect().store().get_prop(JsKey.sym(sym_p2_after.as_sym()))
+    var p2_store_f = p2_store_v.is_falsy()
+    var p2_store_alive = !p2_store_f
+
+    var tp2 = JsVal.of_object()
+    tp2.set_str("sym_c2_still_same_before_gc", JsVal.of_bool(sym_c2_still_same))
+    tp2.set_str("sym_p2_fresh_after_gc", JsVal.of_bool(sym_p2_fresh))
+    tp2.set_str("p2_store_alive", JsVal.of_bool(p2_store_alive))
+    emit_trace(c, 2, "partial_dispose_global_realm_gc", tp2)
+
+    var _d1 = ctx.fiber().dispose()
+    drain_microtasks()
+    emit_case_pass(c)
+}
+
+fn main() int {
+    case_1_v01_entry_options_sort_disabled_and_group_crud()
+    case_2_v02_tree_resolve_move_collision_and_commit_log()
+    case_3_v03_volatile_hot_commit_fallback_and_listener_isolation()
+    case_4_v04_isolate_realms_service_migration_intercept_and_gc()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}
