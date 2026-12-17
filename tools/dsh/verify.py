@@ -50,6 +50,7 @@ class PlanSpec:
     tsconfig_expected_path: str
     expected_vitest_count: int
     expected_auto_cases: int
+    expected_vitest_pending: int = 0
     extra_auto_modules: tuple[tuple[str, str], ...] = ()
     forbidden_tokens: tuple[str, ...] = ()
     driver_kind: str = ""
@@ -903,6 +904,51 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_2_v02_interval_async_iter_throttle_debounce", (1, 2)),
             ("case_3_v03_logger_console_shared_and_node", (1, 2)),
             ("case_4_v04_logger_console_browser_and_lifecycle", (1, 2)),
+        ),
+    ),
+    "032": PlanSpec(
+        plan_id="032",
+        lock_key="032",
+        map_rel="upstream/maps/vendor/include/src/index.toml",
+        target_module="index",
+        target_rel="vendor/include/src/index.at",
+        test_rel="vendor/include/tests/include.spec.at",
+        upstream_filter="@deepseek-ai/cordis-plugin-include...",
+        upstream_spec_rel="scripts/cordis-include-journal.spec.ts",
+        tsconfig_pkg_name="@deepseek-ai/cordis-plugin-include",
+        tsconfig_expected_path="./vendor/include/src",
+        expected_vitest_count=11 if sys.platform == "win32" else 12,
+        expected_vitest_pending=1 if sys.platform == "win32" else 0,
+        expected_vitest_total_count=12,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("loader", "vendor/loader"),
+            ("include", "vendor/include"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/include.ts",
+        type_probe_rel="tools/dsh/probes/include-types.ts",
+        upstream_license_rel="vendor/include/LICENSE",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/cordis-plugin-loader...",
+            "@deepseek-ai/cordis-plugin-include...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_node_types=True,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_journal_diff_merge_flatten_apply_reconcile", (1, 2)),
+            ("case_2_v02_patch_ensure_apply_index_and_route", (1, 2)),
+            ("case_3_v03_include_lifecycle_merge_conflict_and_recovery", (1, 2)),
+            ("case_4_v04_include_patches_anon_ids_and_cross_tree_move", (1, 2)),
         ),
     ),
 }
@@ -3004,8 +3050,14 @@ def compare(
                     raise VerifyError(f"vitest reported failures: {vitest_report}")
                 vitest_pending_count = int(vitest_report.get("numPendingTests", 0))
                 vitest_total_count = int(vitest_report.get("numTotalTests", 0))
-                if not spec.vitest_name_pattern and vitest_pending_count != 0:
-                    raise VerifyError(f"vitest skipped mandatory tests: {vitest_report}")
+                if not spec.vitest_name_pattern and vitest_pending_count != spec.expected_vitest_pending:
+                    raise VerifyError(
+                        f"vitest pending count mismatch (got {vitest_pending_count}, expected {spec.expected_vitest_pending}): {vitest_report}"
+                    )
+                if spec.expected_vitest_total_count is not None and vitest_total_count != spec.expected_vitest_total_count:
+                    raise VerifyError(
+                        f"vitest total test count mismatch: got {vitest_total_count}, expected {spec.expected_vitest_total_count}"
+                    )
                 if vitest_report.get("numPassedTests") != spec.expected_vitest_count:
                     raise VerifyError(
                         f"vitest test count mismatch: passed {vitest_report.get('numPassedTests')}, expected {spec.expected_vitest_count}"
@@ -3021,6 +3073,8 @@ def compare(
                         raise VerifyError(
                             f"vitest filtered run did not match pattern `{spec.vitest_name_pattern}`: {vitest_cases}"
                         )
+                elif spec.expected_vitest_pending > 0:
+                    vitest_cases = [a for a in all_assertions if a["status"] == "passed"]
                 else:
                     vitest_cases = all_assertions
 

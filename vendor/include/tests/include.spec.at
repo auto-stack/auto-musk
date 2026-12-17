@@ -1,0 +1,1007 @@
+// Pure Auto test suite for PLAN-032 (`vendor/include/src/{journal,patch,index}.ts`)
+// running alongside `tools/dsh/probes/include.ts` (4 cases, 8 traces).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.FiberState
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use loader.index.Entry
+use loader.index.EntryGroup
+use loader.index.Group
+use loader.index.Loader
+use include.journal.apply_changes
+use include.journal.apply_journal
+use include.journal.create_journal
+use include.journal.detach
+use include.journal.diff_options
+use include.journal.flatten
+use include.journal.make_remove_record
+use include.journal.make_upsert_record
+use include.journal.merge
+use include.journal.merge_records
+use include.journal.place
+use include.journal.reconcile
+use include.journal.record
+use include.patch.PatchIndex
+use include.patch.ensure_ids
+use include.patch.ensure_insert_ids
+use include.patch.reset_id_seed
+use include.patch.route_journal
+use include.index.ConfigFileError
+use include.index.Include
+use include.index.RENAME_BACKOFF
+use include.index.apply_entry_patches
+use include.index.entry_list_schema
+use include.index.mem_fs_exists
+use include.index.mem_fs_read
+use include.index.mem_fs_rm
+use include.index.mem_fs_set_readonly
+use include.index.mem_fs_set_rename_tamper
+use include.index.mem_fs_set_transient_renames
+use include.index.mem_fs_sleep_log
+use include.index.mem_fs_write
+use include.index.reset_memory_fs
+use include.index.yaml_dump_entry_list
+use include.index.yaml_load_entry_list
+
+const JS_STR int = 4
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_name))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k, payload.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn emit_case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+fn check(cond bool, msg Str) void {
+    if !cond {
+        print("ASSERTION FAILED: " + msg)
+        throw_plain_error("AssertionError", msg)
+    }
+}
+
+fn includes_str(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn str_lt(a Str, b Str) bool {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var la = ua.len()
+    var lb = ub.len()
+    var n = la
+    if lb < n { n = lb }
+    var i = 0
+    while i < n {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca < cb { return true }
+        if ca > cb { return false }
+        i = i + 1
+    }
+    return la < lb
+}
+
+fn sort_str_list(xs List<Str>) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    while i < xs.len() {
+        out.push(xs.get(i).clone())
+        i = i + 1
+    }
+    var a = 0
+    while a < out.len() {
+        var b = a + 1
+        while b < out.len() {
+            if str_lt(out.get(b).clone(), out.get(a).clone()) {
+                var tmp = out.get(a).clone()
+                out.set(a, out.get(b).clone())
+                out.set(b, tmp.move)
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    return out
+}
+
+fn list_to_js_str_arr(xs List<Str>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < xs.len() {
+        arr.arr_push(JsVal.of_str(xs.get(i).clone()))
+        i = i + 1
+    }
+    return arr
+}
+
+type IncTestCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = IncTestCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch_inc_test_cb(.op.clone(), .state.share(), this_arg, args)
+    }
+}
+
+fn test_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op, 0, false, JsVal.of_undefined(), IncTestCb { op: op, state: st })
+}
+
+fn dispatch_inc_test_cb(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    var _t = this_arg
+    if op == "skip_skipme" {
+        return JsVal.of_bool(args.get(0).as_str() != "skipMe")
+    }
+    if op == "push_warn" {
+        var msg = args.get(0).as_str() + ":"
+        var i = 1
+        while i < args.len() {
+            if i > 1 { msg = msg + "," }
+            var av = args.get(i).share()
+            if av.tag() == JS_STR {
+                msg = msg + av.as_str()
+            } else if is_nullable(av.share()) {
+                msg = msg + "null"
+            } else {
+                msg = msg + js_json_stringify(av)
+            }
+            i = i + 1
+        }
+        state.arr_push(JsVal.of_str(msg))
+        return JsVal.of_undefined()
+    }
+    if op == "not_patch_owned" {
+        return JsVal.of_bool(args.get(0).as_str() != "patch_owned")
+    }
+    if op == "false_fn" {
+        return JsVal.of_bool(false)
+    }
+    if op == "warn_count_push" {
+        var fmt = args.get(0).as_str()
+        var cnt = args.len() - 1
+        state.arr_push(JsVal.of_str(fmt + ":" + cnt.to(Str)))
+        return JsVal.of_undefined()
+    }
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "plugin_ex" {
+        var n = state.get_str("ex").as_int() + 1
+        state.set_str("ex", JsVal.of_int(n))
+        return JsVal.of_undefined()
+    }
+    if op == "plugin_counted" {
+        var n2 = state.get_str("counted").as_int() + 1
+        state.set_str("counted", JsVal.of_int(n2))
+        return JsVal.of_undefined()
+    }
+    if op == "err_spy" {
+        var m = ""
+        if args.len() > 0 && args.get(0).tag() == JS_STR {
+            m = args.get(0).as_str()
+        }
+        state.arr_push(JsVal.of_str(m))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+fn make_test_entry_change(id Str, grp JsVal, has_from bool, from_js JsVal, has_opt bool, opt_js JsVal, has_leg bool, leg_js JsVal) JsVal {
+    var ch = JsVal.of_object()
+    ch.set_str("id", JsVal.of_str(id))
+    ch.set_str("group", grp)
+    if has_from { ch.set_str("from", from_js) }
+    if has_opt { ch.set_str("options", opt_js) }
+    if has_leg { ch.set_str("legacy", leg_js) }
+    return ch
+}
+
+fn make_row(id Str, val int) JsVal {
+    var cfg = JsVal.of_object()
+    cfg.set_str("value", JsVal.of_int(val))
+    var r = JsVal.of_object()
+    r.set_str("id", JsVal.of_str(id))
+    r.set_str("name", JsVal.of_str("cordis:ex"))
+    r.set_str("config", cfg)
+    return r
+}
+
+fn call_m0(obj JsVal, method Str) JsVal {
+    var f = proxy_get(obj.share(), JsKey.str(method), obj.share())
+    return proxy_apply(f, obj, List<JsVal>.new())
+}
+
+fn call_m1(obj JsVal, method Str, a0 JsVal) JsVal {
+    var f = proxy_get(obj.share(), JsKey.str(method), obj.share())
+    var args = List<JsVal>.new()
+    args.push(a0)
+    return proxy_apply(f, obj, args)
+}
+
+fn call_m2(obj JsVal, method Str, a0 JsVal, a1 JsVal) JsVal {
+    var f = proxy_get(obj.share(), JsKey.str(method), obj.share())
+    var args = List<JsVal>.new()
+    args.push(a0)
+    args.push(a1)
+    return proxy_apply(f, obj, args)
+}
+
+fn call_m3(obj JsVal, method Str, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var f = proxy_get(obj.share(), JsKey.str(method), obj.share())
+    var args = List<JsVal>.new()
+    args.push(a0)
+    args.push(a1)
+    args.push(a2)
+    return proxy_apply(f, obj, args)
+}
+
+fn extract_err_msg(p JsVal) Str {
+    drain_microtasks()
+    if promise_state(p.share()) != 2 {
+        return ""
+    }
+    var err = promise_reason(p)
+    var nv = err.get_str("name")
+    var mv = err.get_str("message")
+    var m = ""
+    if mv.tag() == JS_STR { m = mv.as_str() }
+    if nv.tag() == JS_STR && nv.as_str() != "" && nv.as_str() != "Error" {
+        return nv.as_str() + ":" + m
+    }
+    return m
+}
+
+fn map_ids(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(arr.arr_get(i).get_str("id"))
+        i = i + 1
+    }
+    return out
+}
+
+fn eff_val_of(tree_js JsVal, id Str, field Str) int {
+    var store = tree_js.get_str("store")
+    var e = store.prop_own_value(JsKey.str(id))
+    var fib = e.get_str("fiber")
+    var ec = proxy_get(fib.share(), JsKey.str("effectiveConfig"), fib.share())
+    return ec.get_str(field).as_int()
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_journal_diff_merge_flatten_apply_reconcile"
+
+    var legacy = JsVal.of_object()
+    legacy.set_str("id", JsVal.of_str("e1"))
+    legacy.set_str("name", JsVal.of_str("x"))
+    legacy.set_str("k1", JsVal.of_int(1))
+    legacy.set_str("oldOnly", JsVal.of_int(9))
+
+    var next_opt = JsVal.of_object()
+    next_opt.set_str("id", JsVal.of_str("e2"))
+    next_opt.set_str("name", JsVal.of_str("x"))
+    next_opt.set_str("k1", JsVal.of_int(2))
+    next_opt.set_str("k2", JsVal.of_str("hi"))
+
+    var delta = diff_options(legacy, next_opt)
+    check(delta.find_own_entry_slot(JsKey.str("id")) < 0, "diff omits id")
+    check(delta.find_own_entry_slot(JsKey.str("name")) < 0, "diff omits unchanged")
+    check(delta.get_str("k1").as_int() == 2, "k1 delta")
+    check(delta.get_str("k2").as_str() == "hi", "k2 delta")
+    check(delta.find_own_entry_slot(JsKey.str("oldOnly")) >= 0, "oldOnly own key present")
+    check(delta.get_str("oldOnly").tag() == 0, "oldOnly value undefined")
+
+    var c_a = JsVal.of_object()
+    c_a.set_str("a", JsVal.of_int(1))
+    var m_cr = merge_records(
+        make_upsert_record(true, JsVal.of_null(), 0, c_a.share()),
+        make_remove_record()
+    )
+    var m_pr = merge_records(
+        make_upsert_record(false, JsVal.of_null(), 0, c_a.share()),
+        make_remove_record()
+    )
+    var c_a10 = JsVal.of_object()
+    c_a10.set_str("a", JsVal.of_int(10))
+    var m_ru = merge_records(
+        make_remove_record(),
+        make_upsert_record(true, JsVal.of_str("g"), 1, c_a10)
+    )
+    var c_b2 = JsVal.of_object()
+    c_b2.set_str("b", JsVal.of_int(2))
+    var m_reloc = merge_records(
+        make_upsert_record(true, JsVal.of_null(), 0, c_a),
+        make_upsert_record(false, JsVal.of_str("g2"), 2, c_b2)
+    )
+
+    var j = create_journal()
+    var r1_opt = JsVal.of_object()
+    r1_opt.set_str("id", JsVal.of_str("r1"))
+    r1_opt.set_str("name", JsVal.of_str("a"))
+    r1_opt.set_str("val", JsVal.of_int(1))
+    var gdata = JsVal.of_array()
+    gdata.arr_push(r1_opt.share())
+    var grp_root = JsVal.of_object()
+    grp_root.set_str("data", gdata)
+    record(j.share(), make_test_entry_change("r1", grp_root.share(), false, JsVal.of_undefined(), true, r1_opt, false, JsVal.of_undefined()), JsVal.of_null())
+    record(j.share(), make_test_entry_change("r1", grp_root, false, JsVal.of_undefined(), false, JsVal.of_undefined(), false, JsVal.of_undefined()), JsVal.of_null())
+    check(j.own_enumerable_string_keys().len() == 0, "create+remove leaves empty journal")
+
+    var row_a = JsVal.of_object()
+    row_a.set_str("id", JsVal.of_str("a"))
+    row_a.set_str("name", JsVal.of_str("n"))
+    row_a.set_str("x", JsVal.of_int(1))
+    var row_a_leg = JsVal.of_object()
+    row_a_leg.set_str("id", JsVal.of_str("a"))
+    row_a_leg.set_str("name", JsVal.of_str("n"))
+    row_a_leg.set_str("x", JsVal.of_int(0))
+    var gm_data = JsVal.of_array()
+    gm_data.arr_push(row_a.share())
+    var grp_move = JsVal.of_object()
+    grp_move.set_str("data", gm_data)
+    record(j.share(), make_test_entry_change("a", grp_move, true, JsVal.of_object(), true, row_a, true, row_a_leg), JsVal.of_str("g1"))
+    var rec_a = j.prop_own_value(JsKey.str("a"))
+
+    var c1_obj = JsVal.of_object()
+    c1_obj.set_str("id", JsVal.of_str("c1"))
+    c1_obj.set_str("name", JsVal.of_str("cordis:ex"))
+    var c1_cfg = JsVal.of_object()
+    c1_cfg.set_str("v", JsVal.of_int(2))
+    c1_obj.set_str("config", c1_cfg)
+
+    var r_obj = JsVal.of_object()
+    r_obj.set_str("id", JsVal.of_str("r"))
+    r_obj.set_str("name", JsVal.of_str("cordis:ex"))
+    var r_cfg = JsVal.of_object()
+    r_cfg.set_str("v", JsVal.of_int(1))
+    r_obj.set_str("config", r_cfg)
+
+    var g_cfg = JsVal.of_array()
+    g_cfg.arr_push(c1_obj)
+    var g_obj = JsVal.of_object()
+    g_obj.set_str("id", JsVal.of_str("g"))
+    g_obj.set_str("name", JsVal.of_str("cordis:group"))
+    g_obj.set_str("group", JsVal.of_bool(true))
+    g_obj.set_str("config", g_cfg)
+
+    var tree = JsVal.of_array()
+    tree.arr_push(r_obj)
+    tree.arr_push(g_obj)
+
+    var flat1 = flatten(tree.share(), JsVal.of_undefined(), JsVal.of_undefined())
+    var target = JsVal.of_object()
+    target.set_str("id", JsVal.of_str("t"))
+    target.set_str("keep", JsVal.of_int(1))
+    target.set_str("drop", JsVal.of_int(2))
+    var tchg = JsVal.of_object()
+    tchg.set_str("drop", JsVal.of_undefined())
+    tchg.set_str("keep", JsVal.of_int(3))
+    tchg.set_str("skipMe", JsVal.of_int(9))
+    apply_changes(target.share(), tchg, test_cb("skip_skipme", JsVal.of_undefined()))
+
+    var detached = detach(tree.share(), "c1")
+    var placed_ok = place(tree.share(), detached, JsVal.of_str("g"), 99)
+    var z_obj = JsVal.of_object()
+    z_obj.set_str("id", JsVal.of_str("z"))
+    z_obj.set_str("name", JsVal.of_str("x"))
+    var placed_bad = place(tree, z_obj, JsVal.of_str("missing"), 0)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("delta_keys", list_to_js_str_arr(sort_str_list(delta.own_enumerable_string_keys())))
+    p1.set_str("old_only_in_delta", JsVal.of_bool(delta.find_own_entry_slot(JsKey.str("oldOnly")) >= 0))
+    p1.set_str("create_remove_undef", JsVal.of_bool(m_cr.tag() == 0))
+    p1.set_str("persisted_remove_kind", m_pr.get_str("kind"))
+    p1.set_str("remove_upsert_created", m_ru.get_str("created"))
+    p1.set_str("reloc_parent", m_reloc.get_str("parent"))
+    p1.set_str("reloc_pos", m_reloc.get_str("position"))
+    p1.set_str("rec_a_parent", rec_a.get_str("parent"))
+    p1.set_str("rec_a_x", rec_a.get_str("changes").get_str("x"))
+    p1.set_str("flat_size", JsVal.of_int(flat1.own_enumerable_string_keys().len()))
+    p1.set_str("flat_c1_parent", flat1.prop_own_value(JsKey.str("c1")).get_str("parent"))
+    p1.set_str("target_has_drop", JsVal.of_bool(target.find_own_entry_slot(JsKey.str("drop")) >= 0))
+    p1.set_str("target_keep", target.get_str("keep"))
+    p1.set_str("target_has_skip", JsVal.of_bool(target.find_own_entry_slot(JsKey.str("skipMe")) >= 0))
+    p1.set_str("placed_ok", JsVal.of_bool(placed_ok))
+    p1.set_str("placed_bad", JsVal.of_bool(placed_bad))
+    emit_trace(c, 1, "journal_diff_merge_record_flatten", p1)
+
+    // Step 2: applyJournal + reconcile
+    var warnings = JsVal.of_array()
+    var warn_fn = test_cb("push_warn", warnings.share())
+    var data2 = JsVal.of_array()
+    var d2_r1 = JsVal.of_object()
+    d2_r1.set_str("id", JsVal.of_str("r1"))
+    d2_r1.set_str("name", JsVal.of_str("ex"))
+    d2_r1.set_str("v", JsVal.of_int(1))
+    var d2_r2 = JsVal.of_object()
+    d2_r2.set_str("id", JsVal.of_str("r2"))
+    d2_r2.set_str("name", JsVal.of_str("ex"))
+    d2_r2.set_str("v", JsVal.of_int(2))
+    var d2_g1 = JsVal.of_object()
+    d2_g1.set_str("id", JsVal.of_str("g1"))
+    d2_g1.set_str("name", JsVal.of_str("cordis:group"))
+    d2_g1.set_str("group", JsVal.of_bool(true))
+    d2_g1.set_str("config", JsVal.of_array())
+    data2.arr_push(d2_r1)
+    data2.arr_push(d2_r2)
+    data2.arr_push(d2_g1)
+
+    var j_apply = create_journal()
+    merge(j_apply.share(), "r2", make_remove_record())
+    var ch_r1 = JsVal.of_object()
+    ch_r1.set_str("v", JsVal.of_int(10))
+    merge(j_apply.share(), "r1", make_upsert_record(false, JsVal.of_str("g1"), 0, ch_r1.share()))
+    var ch_r3 = JsVal.of_object()
+    ch_r3.set_str("name", JsVal.of_str("new"))
+    merge(j_apply.share(), "r3", make_upsert_record(true, JsVal.of_null(), 1, ch_r3))
+    var ch_bad = JsVal.of_object()
+    ch_bad.set_str("name", JsVal.of_str("bad"))
+    merge(j_apply.share(), "badAdd", make_upsert_record(true, JsVal.of_str("nope"), 0, ch_bad))
+    merge(j_apply.share(), "r1", make_upsert_record(false, JsVal.of_str("g1"), 0, ch_r1))
+
+    var _aj1 = apply_journal(data2.share(), j_apply, JsVal.of_undefined(), warn_fn.share())
+    var j_bad_mv = create_journal()
+    merge(j_bad_mv.share(), "r1", make_upsert_record(false, JsVal.of_str("nope"), 0, JsVal.of_object()))
+    var _aj2 = apply_journal(data2.share(), j_bad_mv, JsVal.of_undefined(), warn_fn)
+    var flat_after = flatten(data2, JsVal.of_undefined(), JsVal.of_undefined())
+
+    var base_data = js_json_parse("[{\"id\":\"rm_ok\",\"name\":\"a\",\"v\":1},{\"id\":\"rm_mod\",\"name\":\"a\",\"v\":1},{\"id\":\"rm_file\",\"name\":\"a\",\"v\":1},{\"id\":\"key_both\",\"name\":\"a\",\"x\":1,\"y\":1},{\"id\":\"mv_both\",\"name\":\"a\"},{\"id\":\"gA\",\"name\":\"cordis:group\",\"group\":true,\"config\":[]},{\"id\":\"gB\",\"name\":\"cordis:group\",\"group\":true,\"config\":[]},{\"id\":\"gC\",\"name\":\"cordis:group\",\"group\":true,\"config\":[]}]")
+    var theirs_data = js_json_parse("[{\"id\":\"rm_mod\",\"name\":\"a\",\"v\":2},{\"id\":\"rm_add\",\"name\":\"a\",\"v\":1},{\"id\":\"key_both\",\"name\":\"a\",\"x\":2,\"y\":1},{\"id\":\"gA\",\"name\":\"cordis:group\",\"group\":true,\"config\":[{\"id\":\"mv_both\",\"name\":\"a\"}]},{\"id\":\"gB\",\"name\":\"cordis:group\",\"group\":true,\"config\":[]},{\"id\":\"gC\",\"name\":\"cordis:group\",\"group\":true,\"config\":[]}]")
+
+    var j_rec = create_journal()
+    merge(j_rec.share(), "rm_ok", make_remove_record())
+    merge(j_rec.share(), "rm_mod", make_remove_record())
+    merge(j_rec.share(), "rm_add", make_remove_record())
+    var cv9 = JsVal.of_object()
+    cv9.set_str("v", JsVal.of_int(9))
+    merge(j_rec.share(), "rm_file", make_upsert_record(false, JsVal.of_undefined(), 0, cv9))
+    var cx3y3 = JsVal.of_object()
+    cx3y3.set_str("x", JsVal.of_int(3))
+    cx3y3.set_str("y", JsVal.of_int(3))
+    merge(j_rec.share(), "key_both", make_upsert_record(false, JsVal.of_undefined(), 0, cx3y3))
+    merge(j_rec.share(), "mv_both", make_upsert_record(false, JsVal.of_str("gB"), 0, JsVal.of_object()))
+    var cex = JsVal.of_object()
+    cex.set_str("name", JsVal.of_str("ex"))
+    merge(j_rec.share(), "rt_new", make_upsert_record(true, JsVal.of_null(), 0, cex))
+    merge(j_rec.share(), "patch_owned", make_remove_record())
+
+    var conflicts = reconcile(
+        j_rec.share(),
+        flatten(base_data, JsVal.of_undefined(), JsVal.of_undefined()),
+        flatten(theirs_data, JsVal.of_undefined(), JsVal.of_undefined()),
+        test_cb("not_patch_owned", JsVal.of_undefined())
+    )
+    var creasons = JsVal.of_array()
+    var ci = 0
+    while ci < conflicts.arr_len() {
+        var co = conflicts.arr_get(ci)
+        creasons.arr_push(JsVal.of_str(co.get_str("id").as_str() + ":" + co.get_str("reason").as_str()))
+        ci = ci + 1
+    }
+    var rem_keys = list_to_js_str_arr(j_rec.own_enumerable_string_keys())
+
+    var p2 = JsVal.of_object()
+    p2.set_str("apply_ids", list_to_js_str_arr(flat_after.own_enumerable_string_keys()))
+    p2.set_str("r1_parent", flat_after.prop_own_value(JsKey.str("r1")).get_str("parent"))
+    p2.set_str("r1_v", flat_after.prop_own_value(JsKey.str("r1")).get_str("options").get_str("v"))
+    p2.set_str("warn_count", JsVal.of_int(warnings.arr_len()))
+    p2.set_str("conflict_reasons", creasons)
+    p2.set_str("remaining_journal_keys", rem_keys)
+    p2.set_str("key_both_remaining", j_rec.prop_own_value(JsKey.str("key_both")).get_str("changes"))
+    emit_trace(c, 2, "journal_apply_and_reconcile", p2)
+    emit_case_pass(c)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_patch_ensure_apply_index_and_route"
+    reset_id_seed(1357246809)
+
+    var seed = js_json_parse("[{\"id\":\"a\",\"name\":\"cordis:ex\",\"config\":{\"n\":1}},{\"id\":\"g\",\"name\":\"cordis:group\",\"group\":true,\"config\":[{\"id\":\"g1\",\"name\":\"cordis:ex\",\"config\":{\"n\":2}}]}]")
+    var raw_patches = js_json_parse("[{\"id\":\"a\",\"name\":\"cordis:ex\",\"disabled\":true},{\"id\":\"a\",\"name\":\"wrong:name\",\"config\":{\"n\":99}},{\"id\":\"missing\",\"disabled\":true},{\"disabled\":true},{\"insert\":[{\"name\":\"cordis:ex\",\"config\":{\"n\":3}}]},{\"id\":\"g\",\"insert\":[{\"name\":\"cordis:ex\",\"config\":{\"n\":4}}]},{\"id\":\"a\",\"insert\":[{\"id\":\"bad\",\"name\":\"cordis:ex\"}]},{\"id\":\"no_grp\",\"insert\":[{\"id\":\"bad2\",\"name\":\"cordis:ex\"}]}]")
+    var false_cb = test_cb("false_fn", JsVal.of_undefined())
+    ensure_ids(seed.share(), false_cb.share())
+    ensure_insert_ids(raw_patches.share(), false_cb)
+
+    var pwarn = JsVal.of_array()
+    var patched = apply_entry_patches(seed.share(), raw_patches.share(), test_cb("warn_count_push", pwarn.share()))
+    check(is_nullable(seed.arr_get(0).get_str("disabled")), "seed not mutated")
+    var root_ins_arr = raw_patches.arr_get(4).get_str("insert")
+    var ins_ok = true
+    var ii = 0
+    while ii < root_ins_arr.arr_len() {
+        var iv = root_ins_arr.arr_get(ii).get_str("id")
+        if iv.tag() != JS_STR || iv.as_str().len() != 8 {
+            ins_ok = false
+        }
+        ii = ii + 1
+    }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("patched_len", JsVal.of_int(patched.arr_len()))
+    p1.set_str("a_disabled", patched.arr_get(0).get_str("disabled"))
+    p1.set_str("a_config_n", patched.arr_get(0).get_str("config").get_str("n"))
+    p1.set_str("g_len", JsVal.of_int(patched.arr_get(1).get_str("config").arr_len()))
+    p1.set_str("seed_untouched", JsVal.of_bool(is_nullable(seed.arr_get(0).get_str("disabled")) && seed.arr_len() == 2))
+    p1.set_str("warn_count", JsVal.of_int(pwarn.arr_len()))
+    p1.set_str("inserted_has_ids", JsVal.of_bool(ins_ok))
+    emit_trace(c, 1, "ensure_ids_and_apply_patches", p1)
+
+    // Step 2: PatchIndex & routeJournal
+    var fdata = js_json_parse("[{\"id\":\"fa\",\"name\":\"ex\",\"v\":1,\"flag\":false},{\"id\":\"fg\",\"name\":\"cordis:group\",\"group\":true,\"config\":[]}]")
+    var fpatches = js_json_parse("[{\"id\":\"fa\",\"flag\":true},{\"insert\":[{\"id\":\"ia\",\"name\":\"ex\",\"v\":10}]},{\"id\":\"fg\",\"insert\":[{\"id\":\"ig\",\"name\":\"cordis:group\",\"group\":true,\"config\":[]}]}]")
+    var pidx = PatchIndex.new(fpatches.share())
+    var otypes = JsVal.of_array()
+    otypes.arr_push(pidx.entry(JsVal.of_null()).get_str("type"))
+    otypes.arr_push(pidx.entry(JsVal.of_str("ia")).get_str("type"))
+    otypes.arr_push(pidx.entry(JsVal.of_str("fa")).get_str("type"))
+    otypes.arr_push(pidx.key("fa", "flag").get_str("type"))
+    otypes.arr_push(pidx.key("fa", "v").get_str("type"))
+
+    var foc = JsVal.of_array()
+    foc.arr_push(JsVal.of_bool(pidx.file_owned("fa", JsVal.of_str("flag"))))
+    foc.arr_push(JsVal.of_bool(pidx.file_owned("fa", JsVal.of_str("v"))))
+    foc.arr_push(JsVal.of_bool(pidx.file_owned("ia", JsVal.of_null())))
+
+    var rwarns = JsVal.of_array()
+    var rj = create_journal()
+    var c_fa = JsVal.of_object()
+    c_fa.set_str("v", JsVal.of_int(2))
+    c_fa.set_str("flag", JsVal.of_bool(false))
+    merge(rj.share(), "fa", make_upsert_record(false, JsVal.of_undefined(), 0, c_fa))
+    var c_ia = JsVal.of_object()
+    c_ia.set_str("v", JsVal.of_int(20))
+    merge(rj.share(), "ia", make_upsert_record(false, JsVal.of_str("ig"), 0, c_ia))
+    var c_nr = JsVal.of_object()
+    c_nr.set_str("name", JsVal.of_str("ex"))
+    c_nr.set_str("v", JsVal.of_int(5))
+    merge(rj.share(), "new_root", make_upsert_record(true, JsVal.of_null(), 1, c_nr))
+    var changed_patch = route_journal(rj, fdata.share(), fpatches.share(), test_cb("warn_count_push", rwarns.share()))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("owner_types", otypes)
+    p2.set_str("file_owned_checks", foc)
+    p2.set_str("changed_patch", JsVal.of_bool(changed_patch))
+    p2.set_str("file_fa_v", fdata.arr_get(0).get_str("v"))
+    p2.set_str("file_fa_flag", fdata.arr_get(0).get_str("flag"))
+    p2.set_str("patch0_flag", fpatches.arr_get(0).get_str("flag"))
+    p2.set_str("root_insert_len", JsVal.of_int(fpatches.arr_get(1).get_str("insert").arr_len()))
+    p2.set_str("nested_ig_child_v", fpatches.arr_get(2).get_str("insert").arr_get(0).get_str("config").arr_get(0).get_str("v"))
+    p2.set_str("file_root_len", JsVal.of_int(fdata.arr_len()))
+    p2.set_str("r_warns", JsVal.of_int(rwarns.arr_len()))
+    emit_trace(c, 2, "patch_index_and_route_journal", p2)
+    emit_case_pass(c)
+}
+
+fn run_case_3(ctx Context, ldr JsVal) Context {
+    var c3 = "case_3_v03_include_lifecycle_merge_conflict_and_recovery"
+
+    var y_js_cfg = JsVal.of_object()
+    var y_js_expr = JsVal.of_object()
+    y_js_expr.set_str("__jsExpr", JsVal.of_str("40 + 2"))
+    y_js_cfg.set_str("value", y_js_expr)
+    var y_js_item = JsVal.of_object()
+    y_js_item.set_str("id", JsVal.of_str("y1"))
+    y_js_item.set_str("name", JsVal.of_str("cordis:ex"))
+    y_js_item.set_str("config", y_js_cfg)
+    var y_js_list = JsVal.of_array()
+    y_js_list.arr_push(y_js_item)
+    var sch = entry_list_schema()
+    var y_dumped = call_m1(sch.share(), "dump", y_js_list).as_str()
+    var y_loaded = call_m1(sch, "load", JsVal.of_str(y_dumped))
+    check(y_loaded.arr_get(0).get_str("config").get_str("value").get_str("__jsExpr").as_str() == "40 + 2", "entry_list_schema !!js roundtrip")
+
+    var bad_ext_msg = ""
+    var bad_threw = false
+    var bad_err = JsVal.of_undefined()
+    try {
+        var bargs = List<JsVal>.new()
+        bargs.push(ctx.js_val.share())
+        var bcfg = JsVal.of_object()
+        bcfg.set_str("path", JsVal.of_str("./c3/bad.txt"))
+        bargs.push(bcfg)
+        var _ubad = proxy_apply(Include.ctor(), JsVal.of_undefined(), bargs)
+    } catch be {
+        bad_threw = true
+        bad_err = take_thrown_val(be)
+    }
+    if bad_threw {
+        var bmv = bad_err.get_str("message")
+        if bmv.tag() == JS_STR { bad_ext_msg = bmv.as_str() }
+    }
+
+    var init_y_cfg = js_json_parse("{\"id\":\"c3y\",\"name\":\"cordis:include\",\"config\":{\"path\":\"./c3/init.yml\",\"initial\":[{\"id\":\"ye1\",\"name\":\"cordis:ex\",\"config\":{\"v\":{\"__jsExpr\":\"21 + 21\"}}}]}}")
+    var y_inc_p = call_m1(ldr.share(), "create", init_y_cfg)
+    var _awy = call_m0(ldr.share(), "await")
+    drain_microtasks()
+    var y_inc_id = promise_value(y_inc_p).as_str()
+    var y_inc = call_m1(ldr.share(), "resolve", JsVal.of_str(y_inc_id.clone())).get_str("subtree")
+    var y_val = eff_val_of(y_inc, "ye1", "v")
+    var y_text = mem_fs_read("/work/c3/init.yml")
+
+    var miss_cfg = JsVal.of_object()
+    miss_cfg.set_str("path", JsVal.of_str("./c3/missing.json"))
+    var miss_fib = ctx.plugin(Include.ctor(), miss_cfg)
+    var miss_p = miss_fib.await_settled()
+    drain_microtasks()
+    var missing_err = extract_err_msg(miss_p)
+    var _mdisp = miss_fib.dispose()
+    drain_microtasks()
+
+    var j_file = "/work/c3/root.json"
+    var init_ab = js_json_parse("[{\"id\":\"a\",\"name\":\"cordis:ex\",\"config\":{\"value\":1}},{\"id\":\"b\",\"name\":\"cordis:ex\",\"config\":{\"value\":1}}]")
+    mem_fs_write(j_file.clone(), js_json_stringify(init_ab))
+    var j_cfg = js_json_parse("{\"id\":\"c3j\",\"name\":\"cordis:include\",\"config\":{\"path\":\"./c3/root.json\"}}")
+    var inc_p = call_m1(ldr.share(), "create", j_cfg)
+    var _awj = call_m0(ldr.share(), "await")
+    drain_microtasks()
+    var inc_id = promise_value(inc_p).as_str()
+    var inc = call_m1(ldr.share(), "resolve", JsVal.of_str(inc_id.clone())).get_str("subtree")
+
+    mem_fs_write(j_file.clone(), "[{\"id\":\"a\",\"name\":\"cordis:ex\",\"config\":{\"value\":1}},{\"id\":\"b\",\"name\":\"cordis:ex\",\"config\":{\"value\":3}}]")
+    var _rf1 = call_m0(inc.share(), "refresh")
+    var _up1 = call_m2(inc.share(), "update", JsVal.of_str("a"), js_json_parse("{\"config\":{\"value\":2}}"))
+    var _fl1 = call_m0(inc.share(), "flush")
+    drain_microtasks()
+    var merged_disk = js_json_parse(mem_fs_read(j_file.clone()))
+    var merged_a = eff_val_of(inc.share(), "a", "value")
+    var merged_b = eff_val_of(inc.share(), "b", "value")
+
+    var err_seen = JsVal.of_array()
+    var inc_ctx = inc.get_str("ctx")
+    var inc_logger = proxy_get(inc_ctx.share(), JsKey.str("logger"), inc_ctx.share())
+    var _se = proxy_set(inc_logger.share(), JsKey.str("error"), test_cb("err_spy", err_seen.share()), inc_logger.share())
+
+    mem_fs_write(j_file.clone(), "[{\"id\":\"a\",\"name\":\"cordis:ex\",\"config\":{\"value\":5}},{\"id\":\"b\",\"name\":\"cordis:ex\",\"config\":{\"value\":3}}]")
+    var _up2 = call_m2(inc.share(), "update", JsVal.of_str("a"), js_json_parse("{\"config\":{\"value\":4}}"))
+    var _fl2 = call_m0(inc.share(), "flush")
+    drain_microtasks()
+    var conflict_val_a = eff_val_of(inc.share(), "a", "value")
+    var conflict_logged = false
+    var ei = 0
+    while ei < err_seen.arr_len() {
+        if includes_str(err_seen.arr_get(ei).as_str(), "config conflict") {
+            conflict_logged = true
+        }
+        ei = ei + 1
+    }
+
+    var p3_1 = JsVal.of_object()
+    p3_1.set_str("has_bad_ext", JsVal.of_bool(includes_str(bad_ext_msg, "not supported")))
+    p3_1.set_str("yaml_has_js_tag", JsVal.of_bool(includes_str(y_text, "!!js")))
+    p3_1.set_str("yaml_eval_v", JsVal.of_int(y_val))
+    p3_1.set_str("has_missing_err", JsVal.of_bool(includes_str(missing_err, "config file not found")))
+    p3_1.set_str("merged_a", JsVal.of_int(merged_a))
+    p3_1.set_str("merged_b", JsVal.of_int(merged_b))
+    p3_1.set_str("merged_disk_a", merged_disk.arr_get(0).get_str("config").get_str("value"))
+    p3_1.set_str("merged_disk_b", merged_disk.arr_get(1).get_str("config").get_str("value"))
+    p3_1.set_str("conflict_val_a", JsVal.of_int(conflict_val_a))
+    p3_1.set_str("conflict_logged", JsVal.of_bool(conflict_logged))
+    emit_trace(c3, 1, "include_yaml_js_initial_merge_conflict", p3_1)
+
+    // Step 2: missing/invalid parse recovery, removal preservation, stop drain
+    mem_fs_rm(j_file.clone())
+    var _up3 = call_m2(inc.share(), "update", JsVal.of_str("a"), js_json_parse("{\"config\":{\"value\":9}}"))
+    var fl3 = call_m0(inc.share(), "flush")
+    var unsaved_msg = extract_err_msg(fl3)
+    mem_fs_write(j_file.clone(), "{")
+    var rf2 = call_m0(inc.share(), "refresh")
+    var parse_msg = extract_err_msg(rf2)
+    check(mem_fs_read(j_file.clone()) == "{", "invalid file preserved on parse error")
+
+    mem_fs_write(j_file.clone(), "[{\"id\":\"a\",\"name\":\"cordis:ex\",\"config\":{\"value\":5}},{\"id\":\"c\",\"name\":\"cordis:ex\",\"config\":{\"value\":1}}]")
+    var _rf3 = call_m0(inc.share(), "refresh")
+    var _fl4 = call_m0(inc.share(), "flush")
+    drain_microtasks()
+    var recovered_disk = js_json_parse(mem_fs_read(j_file.clone()))
+
+    var edited4 = "[\n    {\n        \"id\": \"a\",\n        \"name\": \"cordis:ex\",\n        \"config\": {\n            \"value\": 9\n        }\n    }\n]\n"
+    mem_fs_write(j_file.clone(), edited4.clone())
+    var _rf4 = call_m0(inc.share(), "refresh")
+    drain_microtasks()
+    var c_removed = is_nullable(inc.get_str("store").prop_own_value(JsKey.str("c")))
+    var preserved_text = mem_fs_read(j_file.clone()) == edited4
+
+    var _up4 = call_m2(inc.share(), "update", JsVal.of_str("a"), js_json_parse("{\"config\":{\"value\":11}}"))
+    var _stp = call_m0(inc.share(), "stop")
+    drain_microtasks()
+    var final_disk = js_json_parse(mem_fs_read(j_file))
+
+    var p3_2 = JsVal.of_object()
+    p3_2.set_str("has_unsaved_err", JsVal.of_bool(includes_str(unsaved_msg, "unsaved change")))
+    p3_2.set_str("has_parse_err", JsVal.of_bool(includes_str(parse_msg, "failed to parse") && includes_str(parse_msg, "ConfigFileError")))
+    p3_2.set_str("recovered_ids", map_ids(recovered_disk.share()))
+    p3_2.set_str("recovered_a", recovered_disk.arr_get(0).get_str("config").get_str("value"))
+    p3_2.set_str("c_removed", JsVal.of_bool(c_removed))
+    p3_2.set_str("preserved_text", JsVal.of_bool(preserved_text))
+    p3_2.set_str("final_stop_a", final_disk.arr_get(0).get_str("config").get_str("value"))
+    emit_trace(c3, 2, "include_missing_invalid_remove_stop", p3_2)
+    emit_case_pass(c3)
+    return ctx
+}
+
+fn run_case_4_step1(ldr JsVal, c4 Str) void {
+    var p_file = "/work/c4/parent.json"
+    var inner_file = "/work/c4/inner.json"
+    var inner_orig = "[{\"id\":\"ia\",\"name\":\"cordis:ex\",\"config\":{\"value\":1}}]"
+    mem_fs_write(inner_file.clone(), inner_orig.clone())
+    mem_fs_write(p_file.clone(), "[]")
+
+    var pid_p = call_m1(ldr.share(), "create", js_json_parse("{\"id\":\"c4p\",\"name\":\"cordis:include\",\"config\":{\"path\":\"./c4/parent.json\"}}"))
+    var _awp = call_m0(ldr.share(), "await")
+    drain_microtasks()
+    var pid = promise_value(pid_p).as_str()
+    var pinc = call_m1(ldr.share(), "resolve", JsVal.of_str(pid.clone())).get_str("subtree")
+
+    var chid_p = call_m1(pinc.share(), "create", js_json_parse("{\"id\":\"child\",\"name\":\"cordis:include\",\"config\":{\"path\":\"./inner.json\",\"patches\":[{\"id\":\"ia\",\"disabled\":true},{\"insert\":[{\"id\":\"ib\",\"name\":\"cordis:ex\",\"config\":{\"value\":1}}]}]}}"))
+    var _awch = call_m0(ldr.share(), "await")
+    drain_microtasks()
+    var chid = promise_value(chid_p).as_str()
+    var child_inc = call_m1(ldr.share(), "resolve", JsVal.of_str(chid)).get_str("subtree")
+
+    var _cu1 = call_m2(child_inc.share(), "update", JsVal.of_str("ia"), js_json_parse("{\"disabled\":false}"))
+    var _cu2 = call_m2(child_inc.share(), "update", JsVal.of_str("ib"), js_json_parse("{\"config\":{\"value\":2}}"))
+    var _cfl = call_m0(child_inc.share(), "flush")
+    var _pfl = call_m0(pinc.share(), "flush")
+    drain_microtasks()
+    var parent_disk = js_json_parse(mem_fs_read(p_file))
+    var inner_unchanged = mem_fs_read(inner_file) == inner_orig
+    var child_ia_val = eff_val_of(child_inc.share(), "ia", "value")
+    var child_ib_val = eff_val_of(child_inc, "ib", "value")
+
+    // Anonymous id stability + Include config update
+    var anon_file = "/work/c4/anon.json"
+    mem_fs_write(anon_file, "[{\"name\":\"cordis:ex\",\"config\":{\"value\":1}}]")
+    var anon_cfg = js_json_parse("{\"path\":\"./c4/anon.json\",\"patches\":[{\"insert\":[{\"name\":\"cordis:ex\",\"config\":{\"value\":2}}]}]}")
+    var ac_opt = JsVal.of_object()
+    ac_opt.set_str("id", JsVal.of_str("c4a"))
+    ac_opt.set_str("name", JsVal.of_str("cordis:include"))
+    ac_opt.set_str("config", anon_cfg.share())
+    var aid_p = call_m1(ldr.share(), "create", ac_opt)
+    var _awa = call_m0(ldr.share(), "await")
+    drain_microtasks()
+    var aid = promise_value(aid_p).as_str()
+    var ainc = call_m1(ldr.share(), "resolve", JsVal.of_str(aid.clone())).get_str("subtree")
+
+    var astore = ainc.get_str("store")
+    var akeys1 = astore.own_enumerable_string_keys()
+    var fibs1 = List<JsVal>.new()
+    var fi1 = 0
+    while fi1 < akeys1.len() {
+        fibs1.push(astore.prop_own_value(JsKey.str(akeys1.get(fi1).clone())).get_str("fiber"))
+        fi1 = fi1 + 1
+    }
+
+    var anon_cfg2 = js_json_parse("{\"path\":\"./c4/anon.json\",\"enableLogs\":true}")
+    anon_cfg2.set_str("patches", anon_cfg.get_str("patches"))
+    var uwrap2 = JsVal.of_object()
+    uwrap2.set_str("config", anon_cfg2)
+    var _au2 = call_m2(ldr.share(), "update", JsVal.of_str(aid.clone()), uwrap2)
+    var _afl2 = call_m0(ainc.share(), "flush")
+    drain_microtasks()
+
+    var akeys2 = astore.own_enumerable_string_keys()
+    var same_fibers = fibs1.len() == 2 && akeys2.len() == 2
+    if same_fibers {
+        var fi2 = 0
+        while fi2 < 2 {
+            var f1 = fibs1.get(fi2).share()
+            var f2 = astore.prop_own_value(JsKey.str(akeys2.get(fi2).clone())).get_str("fiber")
+            var is_same_f = f1.same_ref(f2)
+            if !is_same_f {
+                same_fibers = false
+            }
+            fi2 = fi2 + 1
+        }
+    }
+    var el_v = ainc.get_str("enableLogs")
+    var el_falsy = el_v.is_falsy()
+    var enable_logs_after = !el_falsy
+
+    var pp0 = parent_disk.arr_get(0).get_str("config").get_str("patches")
+    var p4_1 = JsVal.of_object()
+    p4_1.set_str("inner_unchanged", JsVal.of_bool(inner_unchanged))
+    p4_1.set_str("parent_patch0_disabled", pp0.arr_get(0).get_str("disabled"))
+    p4_1.set_str("parent_patch1_val", pp0.arr_get(1).get_str("insert").arr_get(0).get_str("config").get_str("value"))
+    p4_1.set_str("child_ia_val", JsVal.of_int(child_ia_val))
+    p4_1.set_str("child_ib_val", JsVal.of_int(child_ib_val))
+    p4_1.set_str("anon_fiber_count", JsVal.of_int(fibs1.len()))
+    p4_1.set_str("same_fibers", JsVal.of_bool(same_fibers))
+    p4_1.set_str("enable_logs_after", JsVal.of_bool(enable_logs_after))
+    emit_trace(c4, 1, "patches_writeback_anon_ids_config_update", p4_1)
+}
+
+fn run_case_4_step2_and_tail(ldr JsVal, counts JsVal, c4 Str) void {
+    // Step 2: Cross-tree move, duplicate collision rejection, group member transfer & remove
+    var mv_file = "/work/c4/move.json"
+    mem_fs_write(mv_file.clone(), "[{\"id\":\"g\",\"name\":\"cordis:group\",\"group\":true,\"config\":[{\"id\":\"dup\",\"name\":\"cordis:ex\",\"config\":{\"value\":1}}]}]")
+    var mv_p = call_m1(ldr.share(), "create", js_json_parse("{\"id\":\"c4m\",\"name\":\"cordis:include\",\"config\":{\"path\":\"./c4/move.json\"}}"))
+    var _awmv = call_m0(ldr.share(), "await")
+    drain_microtasks()
+    var mvid = promise_value(mv_p).as_str()
+    var mv_inc = call_m1(ldr.share(), "resolve", JsVal.of_str(mvid.clone())).get_str("subtree")
+
+    counts.set_str("counted", JsVal.of_int(0))
+    var single_p = call_m1(ldr.share(), "create", js_json_parse("{\"id\":\"mv1\",\"name\":\"cordis:counted\",\"config\":{\"value\":1}}"))
+    var _aws1 = call_m0(ldr.share(), "await")
+    drain_microtasks()
+    var single_id = promise_value(single_p).as_str()
+    var lstore = proxy_get(ldr.share(), JsKey.str("store"), ldr.share())
+    var single_entry = lstore.prop_own_value(JsKey.str(single_id.clone()))
+    var _mu1 = call_m3(ldr.share(), "update", JsVal.of_str(single_id.clone()), js_json_parse("{\"config\":{\"value\":2}}"), JsVal.of_str(mvid.clone() + ":g"))
+    var _mfl1 = call_m0(mv_inc.share(), "flush")
+    drain_microtasks()
+    var mv_store = mv_inc.get_str("store")
+    var single_moved_same_ref = mv_store.prop_own_value(JsKey.str(single_id.clone())).same_ref(single_entry.share()) && lstore.find_own_entry_slot(JsKey.str(single_id)) < 0
+    var single_fib = single_entry.get_str("fiber")
+    var single_active = proxy_get(single_fib.share(), JsKey.str("state"), single_fib.share()).as_int() == FiberState.ACTIVE()
+    var single_calls = counts.get_str("counted").as_int()
+
+    var _dc = call_m1(ldr.share(), "create", js_json_parse("{\"id\":\"dup\",\"name\":\"cordis:ex\",\"config\":{\"value\":2}}"))
+    var _awd = call_m0(ldr.share(), "await")
+    drain_microtasks()
+    var dup_err = ""
+    try {
+        var dup_p = call_m3(ldr.share(), "update", JsVal.of_str("dup"), JsVal.of_object(), JsVal.of_str(mvid.clone() + ":g"))
+        dup_err = extract_err_msg(dup_p)
+    } catch de {
+        var derr = take_thrown_val(de)
+        if derr.tag() == 6 {
+            var dm = derr.get_str("message")
+            if dm.tag() == 4 {
+                dup_err = dm.as_str()
+            }
+        } else if derr.tag() == 4 {
+            dup_err = derr.as_str()
+        }
+    }
+    var dup_rejected = includes_str(dup_err, "already exists in the target tree")
+    var root_data = proxy_get(ldr.share(), JsKey.str("root"), ldr.share()).get_str("data")
+    var dup_stays_root = false
+    var rdi = 0
+    while rdi < root_data.arr_len() {
+        var rd_id = root_data.arr_get(rdi).get_str("id")
+        if rd_id.tag() == 4 && rd_id.as_str() == "dup" {
+            dup_stays_root = true
+        }
+        rdi = rdi + 1
+    }
+    var dup_target_val = eff_val_of(mv_inc.share(), "dup", "value")
+
+    counts.set_str("counted", JsVal.of_int(0))
+    var outer_p = call_m1(ldr.share(), "create", js_json_parse("{\"id\":\"outerG\",\"name\":\"cordis:group\",\"group\":true,\"config\":[{\"id\":\"innerM\",\"name\":\"cordis:counted\",\"config\":{\"value\":7}}]}"))
+    var _awo1 = call_m0(ldr.share(), "await")
+    drain_microtasks()
+    var outer_id = promise_value(outer_p).as_str()
+    var inner_id = "innerM"
+    var grp_entry = lstore.prop_own_value(JsKey.str(outer_id.clone()))
+    var mem_entry = lstore.prop_own_value(JsKey.str(inner_id.clone()))
+    var _gu1 = call_m3(ldr.share(), "update", JsVal.of_str(outer_id.clone()), JsVal.of_object(), JsVal.of_str(mvid.clone() + ":g"))
+    var _gfl = call_m0(mv_inc.share(), "flush")
+    drain_microtasks()
+    var grp_same_ref = mv_store.prop_own_value(JsKey.str(outer_id.clone())).same_ref(grp_entry.share()) && mv_store.prop_own_value(JsKey.str(inner_id)).same_ref(mem_entry.share())
+    var grp_subtree_updated = grp_entry.get_str("subgroup").get_str("tree").same_ref(mv_inc.share())
+    var grp_move_calls = counts.get_str("counted").as_int()
+    var mv_disk_mid = js_json_parse(mem_fs_read(mv_file.clone()))
+
+    var _grm = call_m1(ldr.share(), "remove", JsVal.of_str(mvid + ":" + outer_id))
+    var _gfl2 = call_m0(mv_inc.share(), "flush")
+    drain_microtasks()
+    var mem_fib = mem_entry.get_str("fiber")
+    var member_deactivated = proxy_get(mem_fib.share(), JsKey.str("state"), mem_fib.share()).as_int() != FiberState.ACTIVE()
+    var mv_disk_end = js_json_parse(mem_fs_read(mv_file))
+
+    var p4_2 = JsVal.of_object()
+    p4_2.set_str("single_moved_same_ref", JsVal.of_bool(single_moved_same_ref))
+    p4_2.set_str("single_active", JsVal.of_bool(single_active))
+    p4_2.set_str("single_calls", JsVal.of_int(single_calls))
+    p4_2.set_str("dup_rejected", JsVal.of_bool(dup_rejected))
+    p4_2.set_str("dup_stays_root", JsVal.of_bool(dup_stays_root))
+    p4_2.set_str("dup_target_val", JsVal.of_int(dup_target_val))
+    p4_2.set_str("grp_same_ref", JsVal.of_bool(grp_same_ref))
+    p4_2.set_str("grp_subtree_updated", JsVal.of_bool(grp_subtree_updated))
+    p4_2.set_str("grp_move_calls", JsVal.of_int(grp_move_calls))
+    p4_2.set_str("mid_g_ids", map_ids(mv_disk_mid.arr_get(0).get_str("config")))
+    p4_2.set_str("member_deactivated", JsVal.of_bool(member_deactivated))
+    p4_2.set_str("end_g_ids", map_ids(mv_disk_end.arr_get(0).get_str("config")))
+    emit_trace(c4, 2, "cross_tree_move_collision_and_group_transfer", p4_2)
+    emit_case_pass(c4)
+
+    // Extra Auto-only verification reusing mv_inc: read-only retention + transient rename retry + StaleWriteError
+    mem_fs_set_readonly(mv_file.clone(), true)
+    var _rup1 = call_m2(mv_inc.share(), "update", JsVal.of_str("dup"), js_json_parse("{\"config\":{\"value\":2}}"))
+    var rfl1 = call_m0(mv_inc.share(), "flush")
+    check(includes_str(extract_err_msg(rfl1), "unsaved change"), "read-only file retains unsaved changes")
+    mem_fs_set_readonly(mv_file.clone(), false)
+    mem_fs_set_transient_renames(mv_file.clone(), "EACCES", 2)
+    var rfl2 = call_m0(mv_inc.share(), "flush")
+    drain_microtasks()
+    check(promise_state(rfl2) == 1, "writable retry with transient EACCES succeeds")
+    var sleep_log = mem_fs_sleep_log()
+    check(sleep_log.arr_len() == 2 && sleep_log.arr_get(0).as_int() == RENAME_BACKOFF && sleep_log.arr_get(1).as_int() == RENAME_BACKOFF * 2, "transient rename backoff matches RENAME_BACKOFF * (attempt + 1)")
+    check(js_json_parse(mem_fs_read(mv_file.clone())).arr_get(0).get_str("config").arr_get(0).get_str("config").get_str("value").as_int() == 2, "retry persists runtime update")
+
+    mem_fs_set_rename_tamper(mv_file.clone(), "[{\"id\":\"g\",\"name\":\"cordis:group\",\"group\":true,\"config\":[{\"id\":\"dup\",\"name\":\"cordis:ex\",\"config\":{\"value\":2}},{\"id\":\"mv1\",\"name\":\"cordis:ex\",\"config\":{\"value\":50}}]}]")
+    var _rup2 = call_m2(mv_inc.share(), "update", JsVal.of_str("dup"), js_json_parse("{\"config\":{\"value\":3}}"))
+    var rfl3 = call_m0(mv_inc.share(), "flush")
+    drain_microtasks()
+    check(promise_state(rfl3) == 1, "StaleWriteError triggers re-read + merge + write")
+    var stale_g_cfg = js_json_parse(mem_fs_read(mv_file)).arr_get(0).get_str("config")
+    check(stale_g_cfg.arr_len() == 2 && stale_g_cfg.arr_get(0).get_str("config").get_str("value").as_int() == 3 && stale_g_cfg.arr_get(1).get_str("config").get_str("value").as_int() == 50, "stale conflict merges mv1=50 + dup=3")
+}
+
+fn run_case_3_and_4() void {
+    reset_memory_fs()
+    var ctx = Context.new()
+    var _bu = ctx.set_prop("baseUrl", JsVal.of_str("file:///work/"))
+    var _lp = ctx.plugin(Loader.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var _lps = _lp.await_settled()
+    drain_microtasks()
+
+    var ldr = ctx.get_prop("loader")
+    var builtins = proxy_get(ldr.share(), JsKey.str("builtins"), ldr.share())
+    builtins.set_str("include", Include.ctor())
+    builtins.set_str("group", Group.ctor())
+    var counts = JsVal.of_object()
+    counts.set_str("ex", JsVal.of_int(0))
+    counts.set_str("counted", JsVal.of_int(0))
+    builtins.set_str("ex", test_cb("plugin_ex", counts.share()))
+    builtins.set_str("counted", test_cb("plugin_counted", counts.share()))
+
+    var _ctx_keep = run_case_3(ctx, ldr.share())
+    var c4 = "case_4_v04_include_patches_anon_ids_and_cross_tree_move"
+    run_case_4_step1(ldr.share(), c4.clone())
+    run_case_4_step2_and_tail(ldr, counts, c4)
+}
+
+fn main() void {
+    run_case_1()
+    run_case_2()
+    run_case_3_and_4()
+    print("ALL_SPEC_PASS|4")
+}

@@ -1981,6 +1981,368 @@ pub fn isolate(ctx Context) void {
 // Central JsCallable Dispatcher
 // ============================================================================
 
+fn ldr_op_e_init_after_import(arg_id int, args List<JsVal>) JsVal {
+    var ns = JsVal.of_undefined()
+    if args.len() > 0 { ns = args.get(0).share() }
+    var rec dynamic = _entries.get(arg_id)
+    var loader_js = JsVal { raw: rec.loader_js }
+    var plugin = ns.share()
+    var unwrap_fn = proxy_get(loader_js.share(), JsKey.str("unwrapExports"), loader_js.share())
+    if unwrap_fn.tag() == tag_func() {
+        var uargs = List<JsVal>.new()
+        uargs.push(ns.share())
+        plugin = proxy_apply(unwrap_fn, loader_js.share(), uargs)
+    }
+    var pctx = entry_patch_context_impl(arg_id, List<Str>.new())
+    var pbox = JsVal.of_object()
+    pbox.set_str("plugin", plugin)
+    pbox.set_str("ns", ns)
+    return promise_then(pctx, cb0("e_init_after_patch", arg_id, pbox), JsVal.of_undefined())
+}
+
+fn ldr_op_e_init_after_patch(arg_id int, box JsVal) JsVal {
+    var rec dynamic = _entries.get(arg_id)
+    var ej = JsVal { raw: rec.js_val }
+    var ctx_js = JsVal { raw: rec.ctx_js }
+    var loader_js = JsVal { raw: rec.loader_js }
+    var opt = JsVal { raw: rec.options_js }
+    var plugin = box.get_str("plugin")
+    var ns = box.get_str("ns")
+    var slog_fn = proxy_get(loader_js.share(), JsKey.str("showLog"), loader_js.share())
+    if slog_fn.tag() == tag_func() {
+        var sargs = List<JsVal>.new()
+        sargs.push(ej.share())
+        sargs.push(JsVal.of_str("apply"))
+        var _us = proxy_apply(slog_fn, loader_js, sargs)
+    }
+    var reg = proxy_get(ctx_js.share(), JsKey.str("registry"), ctx_js.share())
+    var pfn = proxy_get(reg.share(), JsKey.str("plugin"), reg.share())
+    var pargs = List<JsVal>.new()
+    pargs.push(plugin.share())
+    pargs.push(opt.get_str("config"))
+    pargs.push(cb0("e_outer_stack", arg_id, JsVal.of_undefined()))
+    var fib_w = proxy_apply(pfn, reg, pargs)
+    rec.fiber_js = fib_w.raw
+    rec.module_ns = ns.raw
+    sync_entry_js_fields(arg_id)
+    return JsVal.of_undefined()
+}
+
+fn ldr_op_e_notify_loader(arg_id int) JsVal {
+    var rec dynamic = _entries.get(arg_id)
+    var loader_js = JsVal { raw: rec.loader_js }
+    var gt_fn = proxy_get(loader_js.share(), JsKey.str("getTasks"), loader_js.share())
+    var has_tasks = false
+    if gt_fn.tag() == tag_func() {
+        var tasks = proxy_apply(gt_fn, loader_js, List<JsVal>.new())
+        if tasks.tag() == tag_arr() && tasks.arr_len() > 0 { has_tasks = true }
+    }
+    if !has_tasks {
+        var ctx_js = JsVal { raw: rec.ctx_js }
+        var refl = proxy_get(ctx_js.share(), JsKey.str("reflect"), ctx_js.share())
+        var nfn = proxy_get(refl.share(), JsKey.str("notify"), refl.share())
+        var narr = JsVal.of_array()
+        narr.arr_push(JsVal.of_str("loader"))
+        var nargs = List<JsVal>.new()
+        nargs.push(narr.share())
+        var _un = proxy_apply(nfn, refl, nargs)
+    }
+    return JsVal.of_undefined()
+}
+
+fn ldr_op_grp_ctor(this_arg JsVal, args List<JsVal>) JsVal {
+    var ctx_js = args.get(0).share()
+    var cfg = JsVal.of_array()
+    if args.len() > 1 && args.get(1).tag() == tag_arr() { cfg = args.get(1).share() }
+    var ent = ctx_get_entry_js(ctx_js.share())
+    var eid = entry_id_of_js(ent)
+    var tid = entry_tree_id(eid)
+    var grp = create_entry_group(ctx_js.share(), tid)
+    this_arg.set_str("__gid", JsVal.of_int(grp.gid))
+    this_arg.set_str("config", cfg)
+    this_arg.set_str("ctx", ctx_js.share())
+    this_arg.set_str("data", JsVal.of_array())
+    var ev_svc = proxy_get(ctx_js.share(), JsKey.str("events"), ctx_js.share())
+    var on_fn = proxy_get(ev_svc.share(), JsKey.str("on"), ev_svc.share())
+    var on_args = List<JsVal>.new()
+    on_args.push(JsVal.of_str("internal/update"))
+    on_args.push(cb0("g_update", grp.gid, JsVal.of_undefined()))
+    var _u = proxy_apply(on_fn, ev_svc, on_args)
+    return this_arg
+}
+
+fn ldr_op_iso_patch_ctx(box JsVal, args List<JsVal>) JsVal {
+    var ej = args.get(0).share()
+    var next_fn = args.get(1).share()
+    var ectx = ej.get_str("ctx")
+    var par_g = ej.get_str("parent")
+    var par_ctx = par_g.get_str("ctx")
+    var opt = ej.get_str("options")
+    var eid_str = ""
+    var eid_v = ej.get_str("id")
+    if eid_v.tag() == tag_str() { eid_str = eid_v.as_str() }
+
+    // Step 1: generate new isolate map
+    var par_iso = proxy_get(par_ctx.share(), JsKey.sym(sym_isolate()), par_ctx.share())
+    var new_map = JsVal.of_object_with_proto(par_iso.share())
+    var opt_iso = opt.get_str("isolate")
+    if is_object(opt_iso.share()) {
+        var iks = opt_iso.own_enumerable_string_keys()
+        var ii = 0
+        while ii < iks.len() {
+            var nm = iks.get(ii).clone()
+            new_map.set_str(nm.clone(), isolate_access(box.share(), ej.share(), nm, true))
+            ii = ii + 1
+        }
+    }
+
+    // Step 2: generate service diff
+    var delims = box.get_str("delims")
+    var diff = JsVal.of_object_null_proto()
+    var old_map = proxy_get(ectx.share(), JsKey.sym(sym_isolate()), ectx.share())
+    var cand_names = List<Str>.new()
+    var cur_nm_src = new_map.share()
+    var guard_nm = 0
+    while guard_nm < 64 && is_object(cur_nm_src.share()) {
+        var nks = cur_nm_src.own_enumerable_string_keys()
+        var ni = 0
+        while ni < nks.len() {
+            var s1 = nks.get(ni).clone()
+            if !str_list_contains(cand_names, s1) { cand_names.push(s1.move) }
+            ni = ni + 1
+        }
+        cur_nm_src = js_get_prototype_of(cur_nm_src)
+        guard_nm = guard_nm + 1
+    }
+    var dks = delims.own_enumerable_string_keys()
+    var di = 0
+    while di < dks.len() {
+        var ds = dks.get(di).clone()
+        if !str_list_contains(cand_names, ds) { cand_names.push(ds.move) }
+        di = di + 1
+    }
+    var refl = proxy_get(ectx.share(), JsKey.str("reflect"), ectx.share())
+    var rstore = proxy_get(refl.share(), JsKey.str("store"), refl.share())
+
+    var ci = 0
+    while ci < cand_names.len() {
+        var name = cand_names.get(ci).clone()
+        var s_new = proxy_get(new_map.share(), JsKey.str(name), new_map.share())
+        var s_old = proxy_get(old_map.share(), JsKey.str(name), old_map.share())
+        if !js_same_key_val(s_new.share(), s_old.share()) {
+            var delim = delims.get_prop(JsKey.str(name))
+            if is_nullable(delim.share()) {
+                delim = JsVal.of_symbol(JsSymbol.unique("delim:" + name))
+                delims.set_str(name, delim.share())
+            }
+            var delim_key = JsKey.sym(delim.as_sym())
+            ectx.set_prop(delim_key, JsVal.of_symbol(JsSymbol.unique(name + "#" + eid_str)))
+            var syms = List<JsVal>.new()
+            syms.push(s_old.share())
+            syms.push(s_new.share())
+            var si = 0
+            while si < syms.len() {
+                var sym_v = syms.get(si).share()
+                var impl_rec = JsVal.of_undefined()
+                if !is_nullable(sym_v.share()) && (sym_v.tag() == tag_sym() || sym_v.tag() == tag_str()) {
+                    impl_rec = rstore.get_prop(js_to_key(sym_v))
+                }
+                if !is_nullable(impl_rec.share()) {
+                    var ic = impl_rec.get_str("ctx")
+                    var ifib = proxy_get(ic.share(), JsKey.str("fiber"), ic.share())
+                    if is_nullable(ifib.share()) {
+                        var wargs = List<JsVal>.new()
+                        wargs.push(new_error_with_stack("expected service " + name + " to be implemented", ""))
+                        log_on_ctx(ectx.share(), "warn", wargs)
+                    } else {
+                        var fctx = proxy_get(ifib.share(), JsKey.str("ctx"), ifib.share())
+                        var flag1 = proxy_get(ectx.share(), delim_key, ectx.share())
+                        var flag2 = proxy_get(fctx.share(), delim_key, fctx.share())
+                        var tup = JsVal.of_array()
+                        tup.arr_push(s_old.share())
+                        tup.arr_push(s_new.share())
+                        tup.arr_push(flag1.share())
+                        tup.arr_push(flag2.share())
+                        diff.set_str(name, tup)
+                        if !js_same_key_val(flag1, flag2) {
+                            break
+                        }
+                    }
+                }
+                si = si + 1
+            }
+        }
+        ci = ci + 1
+    }
+
+    // Step 3: set prototype & swap
+    var cur_ectx_iso = proxy_get(ectx.share(), JsKey.sym(sym_isolate()), ectx.share())
+    var cur_ectx_int = proxy_get(ectx.share(), JsKey.sym(sym_intercept()), ectx.share())
+    var par_ectx_int = proxy_get(par_ctx.share(), JsKey.sym(sym_intercept()), par_ctx.share())
+    cur_ectx_iso.set_proto(par_iso)
+    cur_ectx_int.set_proto(par_ectx_int)
+    swap(cur_ectx_iso, new_map.share())
+    swap(cur_ectx_int, opt.get_str("intercept"))
+
+    // Step 4: reload fiber via microtask-unwound next(), then Steps 5..7
+    var next_p = promise_then(promise_resolve(JsVal.of_undefined()), next_fn, JsVal.of_undefined())
+    var after_box = JsVal.of_object()
+    after_box.set_str("state", box)
+    after_box.set_str("ej", ej)
+    after_box.set_str("diff", diff)
+    after_box.set_str("new_map", new_map)
+    return promise_then(next_p, cb0("iso_patch_after", -1, after_box), JsVal.of_undefined())
+}
+
+fn ldr_op_iso_patch_after(box JsVal) JsVal {
+    var st = box.get_str("state")
+    var delims = st.get_str("delims")
+    var ej = box.get_str("ej")
+    var ectx = ej.get_str("ctx")
+    var diff = box.get_str("diff")
+    var new_map = box.get_str("new_map")
+    var refl = proxy_get(ectx.share(), JsKey.str("reflect"), ectx.share())
+    var rstore = proxy_get(refl.share(), JsKey.str("store"), refl.share())
+
+    // Step 5: replace service impl
+    var dkeys = diff.own_enumerable_string_keys()
+    var ki = 0
+    while ki < dkeys.len() {
+        var dk = dkeys.get(ki).clone()
+        var tup = diff.get_str(dk)
+        var sym1 = tup.arr_get(0)
+        var sym2 = tup.arr_get(1)
+        var flag1 = tup.arr_get(2)
+        var flag2 = tup.arr_get(3)
+        var impl_rec = JsVal.of_undefined()
+        if !is_nullable(sym1.share()) && (sym1.tag() == tag_sym() || sym1.tag() == tag_str()) {
+            impl_rec = rstore.get_prop(js_to_key(sym1.share()))
+        }
+        var has_sym2 = false
+        if !is_nullable(sym2.share()) && (sym2.tag() == tag_sym() || sym2.tag() == tag_str()) {
+            has_sym2 = !is_nullable(rstore.get_prop(js_to_key(sym2.share())))
+        }
+        if js_same_key_val(flag1, flag2) && !is_nullable(impl_rec.share()) && !has_sym2 {
+            rstore.set_prop(js_to_key(sym2.share()), impl_rec.share())
+            var _del = rstore.delete_own(js_to_key(sym1))
+            impl_rec.set_str("isolate", sym2)
+        }
+        ki = ki + 1
+    }
+
+    // Step 6: reflect notify filtered
+    if dkeys.len() > 0 {
+        var root_ctx = st.get_str("ctx_js")
+        var st_rid = st.get_str("root_id").as_int()
+        var r_ctx = Context { js_val: root_ctx, root_id: st_rid }
+        var flt_box = JsVal.of_object()
+        flt_box.set_str("diff", diff)
+        flt_box.set_str("delims", delims.share())
+        r_ctx.reflect().notify_filtered(dkeys, cb0("iso_notify_flt", -1, flt_box))
+    }
+
+    // Step 7: clean up delimiters not own-keys of new_map
+    var all_delims = delims.own_enumerable_string_keys()
+    var ai = 0
+    while ai < all_delims.len() {
+        var dname = all_delims.get(ai).clone()
+        if new_map.find_own_entry_slot(JsKey.str(dname)) < 0 {
+            var dsym = delims.get_prop(JsKey.str(dname))
+            if dsym.tag() == tag_sym() {
+                var _dd = ectx.delete_own(JsKey.sym(dsym.as_sym()))
+            }
+        }
+        ai = ai + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn ldr_op_iso_notify_flt(box JsVal, args List<JsVal>) JsVal {
+    var tctx = args.get(0).share()
+    var name = args.get(1).as_str()
+    var diff = box.get_str("diff")
+    var delims = box.get_str("delims")
+    var tup = diff.get_str(name)
+    var sym1 = tup.arr_get(0)
+    var sym2 = tup.arr_get(1)
+    var flag1 = tup.arr_get(2)
+    var flag2 = tup.arr_get(3)
+    var t_iso = proxy_get(tctx.share(), JsKey.sym(sym_isolate()), tctx.share())
+    var sym3 = proxy_get(t_iso.share(), JsKey.str(name), t_iso.share())
+    var dsym = delims.get_prop(JsKey.str(name))
+    var flag3 = JsVal.of_undefined()
+    if dsym.tag() == tag_sym() {
+        flag3 = proxy_get(tctx.share(), JsKey.sym(dsym.as_sym()), tctx)
+    }
+    var sym_match = js_same_key_val(sym1, sym3.share()) || js_same_key_val(sym2, sym3)
+    var f13 = js_same_key_val(flag1.share(), flag3)
+    var f12 = js_same_key_val(flag1, flag2)
+    return JsVal.of_bool(sym_match && (f13 != f12))
+}
+
+fn ldr_op_iso_partial_dispose(box JsVal, args List<JsVal>) JsVal {
+    var ej = args.get(0).share()
+    var legacy = args.get(1).share()
+    var active = false
+    if args.len() > 2 {
+        var a2v = args.get(2).share()
+        var a2f = a2v.is_falsy()
+        active = !a2f
+    }
+    var leg_iso = legacy.get_str("isolate")
+    if !is_object(leg_iso.share()) {
+        return JsVal.of_undefined()
+    }
+    var cur_opt = ej.get_str("options")
+    var cur_iso = cur_opt.get_str("isolate")
+    var realms = box.get_str("realms")
+    var root_ctx = box.get_str("ctx_js")
+    var lkeys = leg_iso.own_enumerable_string_keys()
+    var li = 0
+    while li < lkeys.len() {
+        var name = lkeys.get(li).clone()
+        var label = leg_iso.get_str(name)
+        if !(label.tag() == 2 && label.as_bool()) {
+            var same_active = active && is_object(cur_iso.share()) && js_same_key_val(cur_iso.get_str(name), label.share())
+            if !same_active && label.tag() == tag_str() {
+                var lbl = label.as_str()
+                var rj = realms.get_str(lbl)
+                if !is_nullable(rj.share()) {
+                    var loader_js = proxy_get(root_ctx.share(), JsKey.str("loader"), root_ctx.share())
+                    var ent_fn = proxy_get(loader_js.share(), JsKey.str("entries"), loader_js.share())
+                    var ents = JsVal.of_array()
+                    if ent_fn.tag() == tag_func() {
+                        ents = proxy_apply(ent_fn, loader_js, List<JsVal>.new())
+                    }
+                    var still_used = false
+                    var ei = 0
+                    while ei < ents.arr_len() {
+                        var e2 = ents.arr_get(ei)
+                        var e2_iso = e2.get_str("options").get_str("isolate")
+                        if is_object(e2_iso.share()) {
+                            var e2_lbl = e2_iso.get_str(name)
+                            if e2_lbl.tag() == tag_str() && e2_lbl.as_str() == lbl {
+                                still_used = true
+                                break
+                            }
+                        }
+                        ei = ei + 1
+                    }
+                    if !still_used {
+                        var rid = rj.get_str("__rid").as_int()
+                        realm_delete_impl(rid, name)
+                        if realm_size_impl(rid) == 0 {
+                            var _dr = realms.delete_own(JsKey.str(lbl))
+                        }
+                    }
+                }
+            }
+        }
+        li = li + 1
+    }
+    return JsVal.of_undefined()
+}
+
 fn dispatch_loader_callable(op Str, arg_id int, box JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     if op == "noop_catch" {
         return JsVal.of_undefined()
@@ -2046,49 +2408,10 @@ fn dispatch_loader_callable(op Str, arg_id int, box JsVal, this_arg JsVal, args 
         return JsVal.of_bool(ofib.same_ref(box))
     }
     if op == "e_init_after_import" {
-        var ns = JsVal.of_undefined()
-        if args.len() > 0 { ns = args.get(0).share() }
-        var rec dynamic = _entries.get(arg_id)
-        var loader_js = JsVal { raw: rec.loader_js }
-        var plugin = ns.share()
-        var unwrap_fn = proxy_get(loader_js.share(), JsKey.str("unwrapExports"), loader_js.share())
-        if unwrap_fn.tag() == tag_func() {
-            var uargs = List<JsVal>.new()
-            uargs.push(ns.share())
-            plugin = proxy_apply(unwrap_fn, loader_js.share(), uargs)
-        }
-        var pctx = entry_patch_context_impl(arg_id, List<Str>.new())
-        var pbox = JsVal.of_object()
-        pbox.set_str("plugin", plugin)
-        pbox.set_str("ns", ns)
-        return promise_then(pctx, cb0("e_init_after_patch", arg_id, pbox), JsVal.of_undefined())
+        return ldr_op_e_init_after_import(arg_id, args)
     }
     if op == "e_init_after_patch" {
-        var rec dynamic = _entries.get(arg_id)
-        var ej = JsVal { raw: rec.js_val }
-        var ctx_js = JsVal { raw: rec.ctx_js }
-        var loader_js = JsVal { raw: rec.loader_js }
-        var opt = JsVal { raw: rec.options_js }
-        var plugin = box.get_str("plugin")
-        var ns = box.get_str("ns")
-        var slog_fn = proxy_get(loader_js.share(), JsKey.str("showLog"), loader_js.share())
-        if slog_fn.tag() == tag_func() {
-            var sargs = List<JsVal>.new()
-            sargs.push(ej.share())
-            sargs.push(JsVal.of_str("apply"))
-            var _us = proxy_apply(slog_fn, loader_js, sargs)
-        }
-        var reg = proxy_get(ctx_js.share(), JsKey.str("registry"), ctx_js.share())
-        var pfn = proxy_get(reg.share(), JsKey.str("plugin"), reg.share())
-        var pargs = List<JsVal>.new()
-        pargs.push(plugin.share())
-        pargs.push(opt.get_str("config"))
-        pargs.push(cb0("e_outer_stack", arg_id, JsVal.of_undefined()))
-        var fib_w = proxy_apply(pfn, reg, pargs)
-        rec.fiber_js = fib_w.raw
-        rec.module_ns = ns.raw
-        sync_entry_js_fields(arg_id)
-        return JsVal.of_undefined()
+        return ldr_op_e_init_after_patch(arg_id, box)
     }
     if op == "e_init_import_err" {
         var err = JsVal.of_undefined()
@@ -2117,25 +2440,7 @@ fn dispatch_loader_callable(op Str, arg_id int, box JsVal, this_arg JsVal, args 
         return JsVal.of_undefined()
     }
     if op == "e_notify_loader" {
-        var rec dynamic = _entries.get(arg_id)
-        var loader_js = JsVal { raw: rec.loader_js }
-        var gt_fn = proxy_get(loader_js.share(), JsKey.str("getTasks"), loader_js.share())
-        var has_tasks = false
-        if gt_fn.tag() == tag_func() {
-            var tasks = proxy_apply(gt_fn, loader_js, List<JsVal>.new())
-            if tasks.tag() == tag_arr() && tasks.arr_len() > 0 { has_tasks = true }
-        }
-        if !has_tasks {
-            var ctx_js = JsVal { raw: rec.ctx_js }
-            var refl = proxy_get(ctx_js.share(), JsKey.str("reflect"), ctx_js.share())
-            var nfn = proxy_get(refl.share(), JsKey.str("notify"), refl.share())
-            var narr = JsVal.of_array()
-            narr.arr_push(JsVal.of_str("loader"))
-            var nargs = List<JsVal>.new()
-            nargs.push(narr.share())
-            var _un = proxy_apply(nfn, refl, nargs)
-        }
-        return JsVal.of_undefined()
+        return ldr_op_e_notify_loader(arg_id)
     }
     if op == "e_init_noop_err" {
         return JsVal.of_undefined()
@@ -2184,24 +2489,7 @@ fn dispatch_loader_callable(op Str, arg_id int, box JsVal, this_arg JsVal, args 
         return JsVal.of_undefined()
     }
     if op == "grp_ctor" {
-        var ctx_js = args.get(0).share()
-        var cfg = JsVal.of_array()
-        if args.len() > 1 && args.get(1).tag() == tag_arr() { cfg = args.get(1).share() }
-        var ent = ctx_get_entry_js(ctx_js.share())
-        var eid = entry_id_of_js(ent)
-        var tid = entry_tree_id(eid)
-        var grp = create_entry_group(ctx_js.share(), tid)
-        this_arg.set_str("__gid", JsVal.of_int(grp.gid))
-        this_arg.set_str("config", cfg)
-        this_arg.set_str("ctx", ctx_js.share())
-        this_arg.set_str("data", JsVal.of_array())
-        var ev_svc = proxy_get(ctx_js.share(), JsKey.str("events"), ctx_js.share())
-        var on_fn = proxy_get(ev_svc.share(), JsKey.str("on"), ev_svc.share())
-        var on_args = List<JsVal>.new()
-        on_args.push(JsVal.of_str("internal/update"))
-        on_args.push(cb0("g_update", grp.gid, JsVal.of_undefined()))
-        var _u = proxy_apply(on_fn, ev_svc, on_args)
-        return this_arg
+        return ldr_op_grp_ctor(this_arg, args)
     }
     if op == "grp_proto_create" {
         var gid = group_id_of_js(this_arg)
@@ -2404,272 +2692,16 @@ fn dispatch_loader_callable(op Str, arg_id int, box JsVal, this_arg JsVal, args 
         return JsVal.of_undefined()
     }
     if op == "iso_patch_ctx" {
-        var ej = args.get(0).share()
-        var next_fn = args.get(1).share()
-        var ectx = ej.get_str("ctx")
-        var par_g = ej.get_str("parent")
-        var par_ctx = par_g.get_str("ctx")
-        var opt = ej.get_str("options")
-        var eid_str = ""
-        var eid_v = ej.get_str("id")
-        if eid_v.tag() == tag_str() { eid_str = eid_v.as_str() }
-
-        // Step 1: generate new isolate map
-        var par_iso = proxy_get(par_ctx.share(), JsKey.sym(sym_isolate()), par_ctx.share())
-        var new_map = JsVal.of_object_with_proto(par_iso.share())
-        var opt_iso = opt.get_str("isolate")
-        if is_object(opt_iso.share()) {
-            var iks = opt_iso.own_enumerable_string_keys()
-            var ii = 0
-            while ii < iks.len() {
-                var nm = iks.get(ii).clone()
-                new_map.set_str(nm.clone(), isolate_access(box.share(), ej.share(), nm, true))
-                ii = ii + 1
-            }
-        }
-
-        // Step 2: generate service diff
-        var delims = box.get_str("delims")
-        var diff = JsVal.of_object_null_proto()
-        var old_map = proxy_get(ectx.share(), JsKey.sym(sym_isolate()), ectx.share())
-        var cand_names = List<Str>.new()
-        var cur_nm_src = new_map.share()
-        var guard_nm = 0
-        while guard_nm < 64 && is_object(cur_nm_src.share()) {
-            var nks = cur_nm_src.own_enumerable_string_keys()
-            var ni = 0
-            while ni < nks.len() {
-                var s1 = nks.get(ni).clone()
-                if !str_list_contains(cand_names, s1) { cand_names.push(s1.move) }
-                ni = ni + 1
-            }
-            cur_nm_src = js_get_prototype_of(cur_nm_src)
-            guard_nm = guard_nm + 1
-        }
-        var dks = delims.own_enumerable_string_keys()
-        var di = 0
-        while di < dks.len() {
-            var ds = dks.get(di).clone()
-            if !str_list_contains(cand_names, ds) { cand_names.push(ds.move) }
-            di = di + 1
-        }
-        var refl = proxy_get(ectx.share(), JsKey.str("reflect"), ectx.share())
-        var rstore = proxy_get(refl.share(), JsKey.str("store"), refl.share())
-
-        var ci = 0
-        while ci < cand_names.len() {
-            var name = cand_names.get(ci).clone()
-            var s_new = proxy_get(new_map.share(), JsKey.str(name), new_map.share())
-            var s_old = proxy_get(old_map.share(), JsKey.str(name), old_map.share())
-            if !js_same_key_val(s_new.share(), s_old.share()) {
-                var delim = delims.get_prop(JsKey.str(name))
-                if is_nullable(delim.share()) {
-                    delim = JsVal.of_symbol(JsSymbol.unique("delim:" + name))
-                    delims.set_str(name, delim.share())
-                }
-                var delim_key = JsKey.sym(delim.as_sym())
-                ectx.set_prop(delim_key, JsVal.of_symbol(JsSymbol.unique(name + "#" + eid_str)))
-                var syms = List<JsVal>.new()
-                syms.push(s_old.share())
-                syms.push(s_new.share())
-                var si = 0
-                while si < syms.len() {
-                    var sym_v = syms.get(si).share()
-                    var impl_rec = JsVal.of_undefined()
-                    if !is_nullable(sym_v.share()) && (sym_v.tag() == tag_sym() || sym_v.tag() == tag_str()) {
-                        impl_rec = rstore.get_prop(js_to_key(sym_v))
-                    }
-                    if !is_nullable(impl_rec.share()) {
-                        var ic = impl_rec.get_str("ctx")
-                        var ifib = proxy_get(ic.share(), JsKey.str("fiber"), ic.share())
-                        if is_nullable(ifib.share()) {
-                            var wargs = List<JsVal>.new()
-                            wargs.push(new_error_with_stack("expected service " + name + " to be implemented", ""))
-                            log_on_ctx(ectx.share(), "warn", wargs)
-                        } else {
-                            var fctx = proxy_get(ifib.share(), JsKey.str("ctx"), ifib.share())
-                            var flag1 = proxy_get(ectx.share(), delim_key, ectx.share())
-                            var flag2 = proxy_get(fctx.share(), delim_key, fctx.share())
-                            var tup = JsVal.of_array()
-                            tup.arr_push(s_old.share())
-                            tup.arr_push(s_new.share())
-                            tup.arr_push(flag1.share())
-                            tup.arr_push(flag2.share())
-                            diff.set_str(name, tup)
-                            if !js_same_key_val(flag1, flag2) {
-                                break
-                            }
-                        }
-                    }
-                    si = si + 1
-                }
-            }
-            ci = ci + 1
-        }
-
-        // Step 3: set prototype & swap
-        var cur_ectx_iso = proxy_get(ectx.share(), JsKey.sym(sym_isolate()), ectx.share())
-        var cur_ectx_int = proxy_get(ectx.share(), JsKey.sym(sym_intercept()), ectx.share())
-        var par_ectx_int = proxy_get(par_ctx.share(), JsKey.sym(sym_intercept()), par_ctx.share())
-        cur_ectx_iso.set_proto(par_iso)
-        cur_ectx_int.set_proto(par_ectx_int)
-        swap(cur_ectx_iso, new_map.share())
-        swap(cur_ectx_int, opt.get_str("intercept"))
-
-        // Step 4: reload fiber via await next(), then Steps 5..7
-        var next_p = promise_resolve(proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new()))
-        var after_box = JsVal.of_object()
-        after_box.set_str("state", box)
-        after_box.set_str("ej", ej)
-        after_box.set_str("diff", diff)
-        after_box.set_str("new_map", new_map)
-        return promise_then(next_p, cb0("iso_patch_after", -1, after_box), JsVal.of_undefined())
+        return ldr_op_iso_patch_ctx(box, args)
     }
     if op == "iso_patch_after" {
-        var st = box.get_str("state")
-        var delims = st.get_str("delims")
-        var ej = box.get_str("ej")
-        var ectx = ej.get_str("ctx")
-        var diff = box.get_str("diff")
-        var new_map = box.get_str("new_map")
-        var refl = proxy_get(ectx.share(), JsKey.str("reflect"), ectx.share())
-        var rstore = proxy_get(refl.share(), JsKey.str("store"), refl.share())
-
-        // Step 5: replace service impl
-        var dkeys = diff.own_enumerable_string_keys()
-        var ki = 0
-        while ki < dkeys.len() {
-            var dk = dkeys.get(ki).clone()
-            var tup = diff.get_str(dk)
-            var sym1 = tup.arr_get(0)
-            var sym2 = tup.arr_get(1)
-            var flag1 = tup.arr_get(2)
-            var flag2 = tup.arr_get(3)
-            var impl_rec = JsVal.of_undefined()
-            if !is_nullable(sym1.share()) && (sym1.tag() == tag_sym() || sym1.tag() == tag_str()) {
-                impl_rec = rstore.get_prop(js_to_key(sym1.share()))
-            }
-            var has_sym2 = false
-            if !is_nullable(sym2.share()) && (sym2.tag() == tag_sym() || sym2.tag() == tag_str()) {
-                has_sym2 = !is_nullable(rstore.get_prop(js_to_key(sym2.share())))
-            }
-            if js_same_key_val(flag1, flag2) && !is_nullable(impl_rec.share()) && !has_sym2 {
-                rstore.set_prop(js_to_key(sym2.share()), impl_rec.share())
-                var _del = rstore.delete_own(js_to_key(sym1))
-                impl_rec.set_str("isolate", sym2)
-            }
-            ki = ki + 1
-        }
-
-        // Step 6: reflect notify filtered
-        if dkeys.len() > 0 {
-            var root_ctx = st.get_str("ctx_js")
-            var st_rid = st.get_str("root_id").as_int()
-            var r_ctx = Context { js_val: root_ctx, root_id: st_rid }
-            var flt_box = JsVal.of_object()
-            flt_box.set_str("diff", diff)
-            flt_box.set_str("delims", delims.share())
-            r_ctx.reflect().notify_filtered(dkeys, cb0("iso_notify_flt", -1, flt_box))
-        }
-
-        // Step 7: clean up delimiters not own-keys of new_map
-        var all_delims = delims.own_enumerable_string_keys()
-        var ai = 0
-        while ai < all_delims.len() {
-            var dname = all_delims.get(ai).clone()
-            if new_map.find_own_entry_slot(JsKey.str(dname)) < 0 {
-                var dsym = delims.get_prop(JsKey.str(dname))
-                if dsym.tag() == tag_sym() {
-                    var _dd = ectx.delete_own(JsKey.sym(dsym.as_sym()))
-                }
-            }
-            ai = ai + 1
-        }
-        return JsVal.of_undefined()
+        return ldr_op_iso_patch_after(box)
     }
     if op == "iso_notify_flt" {
-        var tctx = args.get(0).share()
-        var name = args.get(1).as_str()
-        var diff = box.get_str("diff")
-        var delims = box.get_str("delims")
-        var tup = diff.get_str(name)
-        var sym1 = tup.arr_get(0)
-        var sym2 = tup.arr_get(1)
-        var flag1 = tup.arr_get(2)
-        var flag2 = tup.arr_get(3)
-        var t_iso = proxy_get(tctx.share(), JsKey.sym(sym_isolate()), tctx.share())
-        var sym3 = proxy_get(t_iso.share(), JsKey.str(name), t_iso.share())
-        var dsym = delims.get_prop(JsKey.str(name))
-        var flag3 = JsVal.of_undefined()
-        if dsym.tag() == tag_sym() {
-            flag3 = proxy_get(tctx.share(), JsKey.sym(dsym.as_sym()), tctx)
-        }
-        var sym_match = js_same_key_val(sym1, sym3.share()) || js_same_key_val(sym2, sym3)
-        var f13 = js_same_key_val(flag1.share(), flag3)
-        var f12 = js_same_key_val(flag1, flag2)
-        return JsVal.of_bool(sym_match && (f13 != f12))
+        return ldr_op_iso_notify_flt(box, args)
     }
     if op == "iso_partial_dispose" {
-        var ej = args.get(0).share()
-        var legacy = args.get(1).share()
-        var active = false
-        if args.len() > 2 {
-            var a2v = args.get(2).share()
-            var a2f = a2v.is_falsy()
-            active = !a2f
-        }
-        var leg_iso = legacy.get_str("isolate")
-        if !is_object(leg_iso.share()) {
-            return JsVal.of_undefined()
-        }
-        var cur_opt = ej.get_str("options")
-        var cur_iso = cur_opt.get_str("isolate")
-        var realms = box.get_str("realms")
-        var root_ctx = box.get_str("ctx_js")
-        var lkeys = leg_iso.own_enumerable_string_keys()
-        var li = 0
-        while li < lkeys.len() {
-            var name = lkeys.get(li).clone()
-            var label = leg_iso.get_str(name)
-            if !(label.tag() == 2 && label.as_bool()) {
-                var same_active = active && is_object(cur_iso.share()) && js_same_key_val(cur_iso.get_str(name), label.share())
-                if !same_active && label.tag() == tag_str() {
-                    var lbl = label.as_str()
-                    var rj = realms.get_str(lbl)
-                    if !is_nullable(rj.share()) {
-                        var loader_js = proxy_get(root_ctx.share(), JsKey.str("loader"), root_ctx.share())
-                        var ent_fn = proxy_get(loader_js.share(), JsKey.str("entries"), loader_js.share())
-                        var ents = JsVal.of_array()
-                        if ent_fn.tag() == tag_func() {
-                            ents = proxy_apply(ent_fn, loader_js, List<JsVal>.new())
-                        }
-                        var still_used = false
-                        var ei = 0
-                        while ei < ents.arr_len() {
-                            var e2 = ents.arr_get(ei)
-                            var e2_iso = e2.get_str("options").get_str("isolate")
-                            if is_object(e2_iso.share()) {
-                                var e2_lbl = e2_iso.get_str(name)
-                                if e2_lbl.tag() == tag_str() && e2_lbl.as_str() == lbl {
-                                    still_used = true
-                                    break
-                                }
-                            }
-                            ei = ei + 1
-                        }
-                        if !still_used {
-                            var rid = rj.get_str("__rid").as_int()
-                            realm_delete_impl(rid, name)
-                            if realm_size_impl(rid) == 0 {
-                                var _dr = realms.delete_own(JsKey.str(lbl))
-                            }
-                        }
-                    }
-                }
-            }
-            li = li + 1
-        }
-        return JsVal.of_undefined()
+        return ldr_op_iso_partial_dispose(box, args)
     }
     return JsVal.of_undefined()
 }

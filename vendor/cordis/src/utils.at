@@ -47,17 +47,6 @@ fn alloc_cordis_fid() int {
     return _next_cordis_fid
 }
 
-fn find_handler_idx(fid int) int {
-    var i = _fn_handler_fids.len() - 1
-    while i >= 0 {
-        if _fn_handler_fids.get(i) == fid {
-            return i
-        }
-        i = i - 1
-    }
-    return -1
-}
-
 pub fn register_js_function(
     name Str,
     kind int,
@@ -86,13 +75,11 @@ pub fn invoke_js_function(fn_val JsVal, this_arg JsVal, args List<JsVal>) JsVal 
     if _in_apply_traceable_fid != fid && is_registered_callable_uid(cw) {
         return call_callable(fn_val, this_arg, args)
     }
-    var hi = find_handler_idx(fid)
-    if hi >= 0 {
+    var hi = fid - 50001
+    if hi >= 0 && hi < _fn_handlers.len() {
         var cur = _fn_handlers.remove(hi)
-        var fid_moved = _fn_handler_fids.remove(hi)
         var cloned = cur.clone_cb()
-        _fn_handlers.push(cur.move)
-        _fn_handler_fids.push(fid_moved)
+        _fn_handlers.insert(hi, cur.move)
         return cloned.invoke(this_arg, args)
     }
     return JsVal.of_undefined()
@@ -775,28 +762,14 @@ pub type NoopProxyHandler as JsProxyHandler {
 var _custom_proxy_handlers List<JsProxyHandler> = List<JsProxyHandler>.new()
 var _custom_proxy_hids List<int> = List<int>.new()
 
-fn find_custom_proxy_idx(hid int) int {
-    var i = _custom_proxy_hids.len() - 1
-    while i >= 0 {
-        if _custom_proxy_hids.get(i) == hid {
-            return i
-        }
-        i = i - 1
-    }
-    return -1
-}
-
 fn clone_custom_proxy_handler(hid int) JsProxyHandler {
-    var idx = find_custom_proxy_idx(hid)
-    if idx < 0 {
-        return NoopProxyHandler { pad: 0 }
+    if hid >= 0 && hid < _custom_proxy_handlers.len() {
+        var cur = _custom_proxy_handlers.remove(hid)
+        var cloned = cur.clone_handler()
+        _custom_proxy_handlers.insert(hid, cur.move)
+        return cloned
     }
-    var cur = _custom_proxy_handlers.remove(idx)
-    var hid_moved = _custom_proxy_hids.remove(idx)
-    var cloned = cur.clone_handler()
-    _custom_proxy_handlers.push(cur.move)
-    _custom_proxy_hids.push(hid_moved)
-    return cloned
+    return NoopProxyHandler { pad: 0 }
 }
 
 pub fn create_proxy(target JsVal, handler JsProxyHandler) JsVal {
@@ -817,6 +790,8 @@ pub fn create_proxy(target JsVal, handler JsProxyHandler) JsVal {
 var _proxy_records List<dynamic> = List<dynamic>.new()
 var _proxy_wkeys List<int> = List<int>.new()
 var _proxy_ids List<int> = List<int>.new()
+var _proxy_pos_map List<int> = List<int>.new()
+var _proxy_neg_map List<int> = List<int>.new()
 
 fn register_proxy(proxy_obj JsVal, rec dynamic) void {
     var pid = _proxy_records.len()
@@ -824,11 +799,36 @@ fn register_proxy(proxy_obj JsVal, rec dynamic) void {
     var wk = proxy_obj.weak_identity_key()
     _proxy_wkeys.push(wk)
     _proxy_ids.push(pid)
+    if wk > 0 && wk < 500000 {
+        while _proxy_pos_map.len() <= wk {
+            _proxy_pos_map.push(-1)
+        }
+        _proxy_pos_map.set(wk, pid)
+    } else if wk < 0 && (0 - wk) < 500000 {
+        var nwk = 0 - wk
+        while _proxy_neg_map.len() <= nwk {
+            _proxy_neg_map.push(-1)
+        }
+        _proxy_neg_map.set(nwk, pid)
+    }
 }
 
 fn find_proxy_id(val JsVal) int {
     var wk = val.weak_identity_key()
     if wk == 0 {
+        return -1
+    }
+    if wk > 0 && wk < 500000 {
+        if wk < _proxy_pos_map.len() {
+            return _proxy_pos_map.get(wk)
+        }
+        return -1
+    }
+    if wk < 0 && (0 - wk) < 500000 {
+        var nwk = 0 - wk
+        if nwk < _proxy_neg_map.len() {
+            return _proxy_neg_map.get(nwk)
+        }
         return -1
     }
     var i = _proxy_wkeys.len() - 1
@@ -1335,6 +1335,7 @@ fn apply_traceable(proxy_recv JsVal, value JsVal, this_arg JsVal, args List<JsVa
 // Registry of createCallable dispatchers: maps self.fn_uid -> Tracker
 var _callable_uids List<int> = List<int>.new()
 var _callable_trackers List<Tracker> = List<Tracker>.new()
+var _callable_idx_by_uid List<int> = List<int>.new()
 
 pub fn create_callable(name Str, proto JsVal, tracker Tracker) JsVal {
     var fid = alloc_cordis_fid()
@@ -1345,40 +1346,55 @@ pub fn create_callable(name Str, proto JsVal, tracker Tracker) JsVal {
     var self_fn = JsVal.of_func_kind(fid, name, FN_KIND_REGULAR, true, JsVal.of_object())
     define_property_str(self_fn.share(), "name", JsVal.of_str(name))
     self_fn.set_proto(proto)
-    _callable_uids.push(0 - self_fn.weak_identity_key())
+    var uid = 0 - self_fn.weak_identity_key()
+    var idx = _callable_uids.len()
+    _callable_uids.push(uid)
     _callable_trackers.push(Tracker.make(tracker.has_associate, tracker.associate.clone(), tracker.has_property, tracker.property.clone(), tracker.no_shadow))
+    if uid > 0 && uid < 500000 {
+        while _callable_idx_by_uid.len() <= uid {
+            _callable_idx_by_uid.push(-1)
+        }
+        _callable_idx_by_uid.set(uid, idx)
+    }
     return self_fn
 }
 
-fn is_registered_callable_uid(uid int) bool {
+fn find_callable_idx(uid int) int {
+    if uid > 0 && uid < 500000 {
+        if uid < _callable_idx_by_uid.len() {
+            return _callable_idx_by_uid.get(uid)
+        }
+        return -1
+    }
     var i = _callable_uids.len() - 1
     while i >= 0 {
         if _callable_uids.get(i) == uid {
-            return true
+            return i
         }
         i = i - 1
     }
-    return false
+    return -1
+}
+
+fn is_registered_callable_uid(uid int) bool {
+    return find_callable_idx(uid) >= 0
 }
 
 pub fn call_callable(callable JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     var wk = callable.weak_identity_key()
     var uid = 0 - wk
-    var i = _callable_uids.len() - 1
-    while i >= 0 {
-        if _callable_uids.get(i) == uid {
-            var tr = Tracker.make(
-                _callable_trackers.get(i).has_associate,
-                _callable_trackers.get(i).associate.clone(),
-                _callable_trackers.get(i).has_property,
-                _callable_trackers.get(i).property.clone(),
-                _callable_trackers.get(i).no_shadow
-            )
-            var ctx_val = proxy_get(callable.share(), JsKey.str("ctx"), callable.share())
-            var p = create_traceable(ctx_val, callable.share(), tr)
-            return proxy_apply(p, this_arg, args)
-        }
-        i = i - 1
+    var i = find_callable_idx(uid)
+    if i >= 0 {
+        var tr = Tracker.make(
+            _callable_trackers.get(i).has_associate,
+            _callable_trackers.get(i).associate.clone(),
+            _callable_trackers.get(i).has_property,
+            _callable_trackers.get(i).property.clone(),
+            _callable_trackers.get(i).no_shadow
+        )
+        var ctx_val = proxy_get(callable.share(), JsKey.str("ctx"), callable.share())
+        var p = create_traceable(ctx_val, callable.share(), tr)
+        return proxy_apply(p, this_arg, args)
     }
     return proxy_apply(callable, this_arg, args)
 }

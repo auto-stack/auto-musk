@@ -1,0 +1,2690 @@
+// Pure Auto Cordis Include service, patch re-exports, and `!!js` YAML schema
+// mirrored from deepseek-harness `vendor/include/src/index.ts`
+// (blob 5dd86d50ecaeaf2e2e525348539db2280019daec) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host filesystem/timer calls are abstracted through pure-Auto `IncludeHost` with a
+// built-in `MemoryFsHost` (pure Auto, zero native bindings).
+
+pub use journal.create_journal
+pub use journal.make_remove_record
+pub use journal.make_upsert_record
+pub use journal.diff_options
+pub use journal.merge_records
+pub use journal.merge
+pub use journal.record
+pub use journal.flatten
+pub use journal.apply_changes
+pub use journal.detach
+pub use journal.place
+pub use journal.apply_journal
+pub use journal.reconcile
+
+pub use patch.reset_id_seed
+pub use patch.ensure_ids
+pub use patch.ensure_insert_ids
+pub use patch.apply_patches
+pub use patch.PatchIndex
+pub use patch.route_journal
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use cosmokit.index.deep_equal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.is_object
+use cordis.index.new_error_with_stack
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.promise_reason
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use loader.index.Entry
+use loader.index.EntryGroup
+use loader.index.EntryTree
+use loader.index.entry_group_key
+use loader.index.is_js_expr
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+const JS_NAN int = 10
+const JS_NEG_ZERO int = 11
+const JS_FLOAT int = 13
+const JS_POS_INF int = 14
+const JS_NEG_INF int = 15
+const W_OK int = 2
+pub const RENAME_RETRIES int = 10
+pub const RENAME_BACKOFF int = 20
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn is_truthy(v JsVal) bool {
+    if v.is_falsy() {
+        return false
+    }
+    return true
+}
+
+// ============================================================================
+// Pure-Auto Path / File URL Helpers
+// ============================================================================
+
+fn norm_slashes(p Str) Str {
+    var out = ""
+    var n = p.len()
+    var i = 0
+    while i < n {
+        var ch = p.slice(i, i + 1).to(Str)
+        if ch == "\\" {
+            out = out + "/"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn split_slash_segments(s Str) List<Str> {
+    var parts = List<Str>.new()
+    var n = s.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        if s.slice(i, i + 1).to(Str) == "/" {
+            parts.push(s.slice(start, i).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    parts.push(s.slice(start, n).to(Str))
+    return parts
+}
+
+fn is_ascii_letter(ch Str) bool {
+    var units = str_to_utf16(ch)
+    if units.len() != 1 { return false }
+    var u = units.get(0)
+    return (u >= 65 && u <= 90) || (u >= 97 && u <= 122)
+}
+
+fn is_ascii_digit(ch Str) bool {
+    var units = str_to_utf16(ch)
+    if units.len() != 1 { return false }
+    var u = units.get(0)
+    return u >= 48 && u <= 57
+}
+
+fn is_drive_prefix(s Str) bool {
+    if s.len() < 2 {
+        return false
+    }
+    var c0 = s.slice(0, 1).to(Str)
+    var c1 = s.slice(1, 2).to(Str)
+    if c1 != ":" {
+        return false
+    }
+    return is_ascii_letter(c0)
+}
+
+/// Normalize POSIX/Windows filesystem path segments removing `.` and resolving `..`.
+fn normalize_posix_path(p Str) Str {
+    var norm = norm_slashes(p)
+    var has_drive = false
+    var drive = ""
+    if is_drive_prefix(norm.clone()) {
+        has_drive = true
+        drive = norm.slice(0, 2).to(Str)
+        norm = norm.slice(2, norm.len()).to(Str)
+    }
+    var is_abs = norm.len() > 0 && norm.slice(0, 1).to(Str) == "/"
+    var segs = split_slash_segments(norm)
+    var stack = List<Str>.new()
+    var i = 0
+    while i < segs.len() {
+        var seg = segs.get(i).clone()
+        if seg == "" || seg == "." {
+            var _skip = 0
+        } else if seg == ".." {
+            if stack.len() > 0 && stack.get(stack.len() - 1).clone() != ".." {
+                var _popped = stack.remove(stack.len() - 1)
+            } else if !is_abs {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg.move)
+        }
+        i = i + 1
+    }
+    var joined = ""
+    var j = 0
+    while j < stack.len() {
+        if j > 0 {
+            joined = joined + "/"
+        }
+        joined = joined + stack.get(j).clone()
+        j = j + 1
+    }
+    if has_drive {
+        if is_abs {
+            return drive + "/" + joined
+        }
+        return drive + joined
+    }
+    if is_abs {
+        return "/" + joined
+    }
+    return joined
+}
+
+/// Convert a filesystem path into a `file://` URL.
+pub fn include_path_to_file_url(p Str) Str {
+    var norm = normalize_posix_path(p)
+    if norm.len() >= 7 && norm.slice(0, 7).to(Str) == "file://" {
+        return norm
+    }
+    if is_drive_prefix(norm.clone()) {
+        return "file:///" + norm
+    }
+    if norm.len() > 0 && norm.slice(0, 1).to(Str) == "/" {
+        return "file://" + norm
+    }
+    return "file:///" + norm
+}
+
+/// Convert a `file://` URL back to a normalized filesystem path.
+pub fn include_file_url_to_path(url Str) Str {
+    if url.len() >= 8 && url.slice(0, 8).to(Str) == "file:///" {
+        var rest = url.slice(7, url.len()).to(Str)
+        if rest.len() >= 4 && rest.slice(0, 1).to(Str) == "/" && is_drive_prefix(rest.slice(1, 3).to(Str)) {
+            return rest.slice(1, rest.len()).to(Str)
+        }
+        return rest
+    }
+    if url.len() >= 7 && url.slice(0, 7).to(Str) == "file://" {
+        return url.slice(7, url.len()).to(Str)
+    }
+    return normalize_posix_path(url)
+}
+
+fn inc_path_dirname(p Str) Str {
+    var norm = norm_slashes(p)
+    var n = norm.len()
+    var i = n - 1
+    while i >= 0 {
+        if norm.slice(i, i + 1).to(Str) == "/" {
+            if i == 0 {
+                return "/"
+            }
+            return norm.slice(0, i).to(Str)
+        }
+        i = i - 1
+    }
+    return "."
+}
+
+fn inc_path_join(base Str, rel Str) Str {
+    if base == "" || base == "." {
+        return normalize_posix_path(rel)
+    }
+    var b = norm_slashes(base)
+    var r = norm_slashes(rel)
+    if b.len() > 0 && b.slice(b.len() - 1, b.len()).to(Str) == "/" {
+        return normalize_posix_path(b + r)
+    }
+    return normalize_posix_path(b + "/" + r)
+}
+
+/// Resolve `config_path` against `base_url` matching `fileURLToPath(new URL(config.path, ctx.baseUrl))`.
+pub fn resolve_include_filename(config_path Str, base_url JsVal) Str {
+    var spec_norm = norm_slashes(config_path.clone())
+    if spec_norm.len() >= 7 && spec_norm.slice(0, 7).to(Str) == "file://" {
+        return include_file_url_to_path(spec_norm)
+    }
+    if spec_norm.len() > 0 && (spec_norm.slice(0, 1).to(Str) == "/" || is_drive_prefix(spec_norm.clone())) {
+        return normalize_posix_path(spec_norm)
+    }
+    var base_str = ""
+    if base_url.tag() == JS_STR {
+        base_str = base_url.as_str()
+    }
+    if base_str == "" {
+        return normalize_posix_path(spec_norm)
+    }
+    var base_path = include_file_url_to_path(base_str)
+    var has_trailing_slash = base_path.len() > 0 && base_path.slice(base_path.len() - 1, base_path.len()).to(Str) == "/"
+    var base_dir = base_path.clone()
+    if !has_trailing_slash {
+        base_dir = inc_path_dirname(base_path)
+    }
+    if spec_norm == "." {
+        return normalize_posix_path(base_dir)
+    }
+    return inc_path_join(base_dir, spec_norm)
+}
+
+/// Compute `new URL('.', pathToFileURL(filename)).href`.
+pub fn include_parent_base_url(filename Str) Str {
+    var dir = inc_path_dirname(norm_slashes(filename))
+    var url = include_path_to_file_url(dir)
+    if url.len() > 0 && url.slice(url.len() - 1, url.len()).to(Str) != "/" {
+        url = url + "/"
+    }
+    return url
+}
+
+fn path_basename(p Str) Str {
+    var norm = norm_slashes(p)
+    var n = norm.len()
+    var i = n - 1
+    while i >= 0 {
+        if norm.slice(i, i + 1).to(Str) == "/" {
+            return norm.slice(i + 1, n).to(Str)
+        }
+        i = i - 1
+    }
+    return norm
+}
+
+fn path_extname(p Str) Str {
+    var base = path_basename(p)
+    var n = base.len()
+    var i = n - 1
+    while i > 0 {
+        if base.slice(i, i + 1).to(Str) == "." {
+            return base.slice(i, n).to(Str)
+        }
+        i = i - 1
+    }
+    return ""
+}
+
+fn resolve_media_type(ext_s Str) Str {
+    if ext_s == ".json" {
+        return "application/json"
+    }
+    if ext_s == ".yaml" || ext_s == ".yml" {
+        return "application/yaml"
+    }
+    return ""
+}
+
+// ============================================================================
+// Pure-Auto JSON Pretty Printer + YAML (`entryListSchema` with `!!js`)
+// ============================================================================
+
+fn spaces(count int) Str {
+    if count <= 0 { return "" }
+    if count == 2 { return "  " }
+    if count == 4 { return "    " }
+    if count == 6 { return "      " }
+    if count == 8 { return "        " }
+    var out = ""
+    var i = 0
+    while i < count {
+        out = out + " "
+        i = i + 1
+    }
+    return out
+}
+
+fn json_pretty_depth(v JsVal, indent int) Str {
+    var t = v.tag()
+    if t == JS_NULL { return "null" }
+    if t == JS_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == JS_INT || t == JS_FLOAT || t == JS_NEG_ZERO || t == JS_NAN || t == JS_POS_INF || t == JS_NEG_INF {
+        return js_json_stringify(v)
+    }
+    if t == JS_STR {
+        return js_json_stringify(v)
+    }
+    if is_arr_val(v.share()) {
+        var n = v.arr_len()
+        if n == 0 {
+            return "[]"
+        }
+        var out = "[\n"
+        var i = 0
+        while i < n {
+            var item = v.arr_get(i)
+            out = out + spaces((indent + 1) * 2)
+            if item.tag() == JS_UNDEFINED {
+                out = out + "null"
+            } else {
+                out = out + json_pretty_depth(item, indent + 1)
+            }
+            if i + 1 < n {
+                out = out + ","
+            }
+            out = out + "\n"
+            i = i + 1
+        }
+        out = out + spaces(indent * 2) + "]"
+        return out
+    }
+    if t == JS_OBJECT {
+        var ks = v.own_enumerable_string_keys()
+        var valid_keys = List<Str>.new()
+        var ki = 0
+        while ki < ks.len() {
+            var k = ks.get(ki).clone()
+            var kv = v.prop_own_value(JsKey.str(k.clone()))
+            if kv.tag() != JS_UNDEFINED && kv.tag() != JS_FUNC {
+                valid_keys.push(k.move)
+            }
+            ki = ki + 1
+        }
+        if valid_keys.len() == 0 {
+            return "{}"
+        }
+        var out2 = "{\n"
+        var vi = 0
+        while vi < valid_keys.len() {
+            var vk = valid_keys.get(vi).clone()
+            var vv = v.prop_own_value(JsKey.str(vk.clone()))
+            out2 = out2 + spaces((indent + 1) * 2) + js_json_stringify(JsVal.of_str(vk)) + ": " + json_pretty_depth(vv, indent + 1)
+            if vi + 1 < valid_keys.len() {
+                out2 = out2 + ","
+            }
+            out2 = out2 + "\n"
+            vi = vi + 1
+        }
+        out2 = out2 + spaces(indent * 2) + "}"
+        return out2
+    }
+    return js_json_stringify(v)
+}
+
+/// Pretty JSON formatter matching `JSON.stringify(value, null, 2)`.
+pub fn json_stringify_pretty(v JsVal) Str {
+    return json_pretty_depth(v, 0)
+}
+
+fn trim_spaces(s Str) Str {
+    var n = s.len()
+    var lo = 0
+    while lo < n {
+        var c = s.slice(lo, lo + 1).to(Str)
+        if c != " " && c != "\t" && c != "\r" {
+            break
+        }
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo {
+        var c2 = s.slice(hi - 1, hi).to(Str)
+        if c2 != " " && c2 != "\t" && c2 != "\r" {
+            break
+        }
+        hi = hi - 1
+    }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn count_leading_spaces(line Str) int {
+    var n = line.len()
+    var i = 0
+    while i < n && line.slice(i, i + 1).to(Str) == " " {
+        i = i + 1
+    }
+    return i
+}
+
+fn strip_yaml_comment(line Str) Str {
+    var in_single = false
+    var in_double = false
+    var escaped = false
+    var n = line.len()
+    var i = 0
+    while i < n {
+        var ch = line.slice(i, i + 1).to(Str)
+        if escaped {
+            escaped = false
+        } else if in_double {
+            if ch == "\\" {
+                escaped = true
+            } else if ch == "\"" {
+                in_double = false
+            }
+        } else if in_single {
+            if ch == "'" {
+                if i + 1 < n && line.slice(i + 1, i + 2).to(Str) == "'" {
+                    i = i + 1
+                } else {
+                    in_single = false
+                }
+            }
+        } else {
+            if ch == "'" {
+                in_single = true
+            } else if ch == "\"" {
+                in_double = true
+            } else if ch == "#" && (i == 0 || line.slice(i - 1, i).to(Str) == " " || line.slice(i - 1, i).to(Str) == "\t") {
+                return line.slice(0, i).to(Str)
+            }
+        }
+        i = i + 1
+    }
+    return line
+}
+
+fn is_plain_yaml_safe_str(s Str) bool {
+    if s == "" || s == "null" || s == "~" || s == "true" || s == "false" {
+        return false
+    }
+    var n = s.len()
+    var first = s.slice(0, 1).to(Str)
+    if first == "-" || first == "?" || first == ":" || first == "[" || first == "]" || first == "{" || first == "}" || first == "#" || first == "!" || first == "&" || first == "*" || first == "'" || first == "\"" || first == " " || is_ascii_digit(first) {
+        return false
+    }
+    if s.slice(n - 1, n).to(Str) == " " {
+        return false
+    }
+    var i = 0
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "\n" || ch == "\r" || ch == "\t" || ch == "#" || ch == ":" {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn dump_yaml_scalar_str(s Str) Str {
+    if is_plain_yaml_safe_str(s.clone()) {
+        return s
+    }
+    var out = "'"
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "'" {
+            out = out + "''"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out + "'"
+}
+
+fn dump_yaml_value(v JsVal, indent int, key_line bool) Str {
+    if is_js_expr(v.share()) {
+        var expr_v = v.get_str("__jsExpr")
+        return "!!js " + dump_yaml_scalar_str(expr_v.as_str())
+    }
+    var t = v.tag()
+    if t == JS_NULL { return "null" }
+    if t == JS_UNDEFINED { return "null" }
+    if t == JS_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == JS_INT || t == JS_FLOAT || t == JS_NEG_ZERO {
+        return js_json_stringify(v)
+    }
+    if t == JS_STR {
+        return dump_yaml_scalar_str(v.as_str())
+    }
+    if is_arr_val(v.share()) {
+        var n = v.arr_len()
+        if n == 0 {
+            return "[]"
+        }
+        var out = ""
+        if key_line {
+            out = out + "\n"
+        }
+        var i = 0
+        while i < n {
+            var item = v.arr_get(i)
+            out = out + spaces(indent) + "-"
+            if is_js_expr(item.share()) {
+                out = out + " " + dump_yaml_value(item, indent + 2, false) + "\n"
+            } else if is_arr_val(item.share()) && item.arr_len() > 0 {
+                out = out + "\n" + dump_yaml_value(item, indent + 2, false)
+            } else if item.tag() == JS_OBJECT && item.own_enumerable_string_keys().len() > 0 {
+                out = out + " " + dump_yaml_obj_inline_first(item, indent + 2)
+            } else {
+                out = out + " " + dump_yaml_value(item, indent + 2, false) + "\n"
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if t == JS_OBJECT {
+        var ks = v.own_enumerable_string_keys()
+        if ks.len() == 0 {
+            return "{}"
+        }
+        var out2 = ""
+        if key_line {
+            out2 = out2 + "\n"
+        }
+        var ki = 0
+        while ki < ks.len() {
+            var k = ks.get(ki).clone()
+            var kv = v.prop_own_value(JsKey.str(k.clone()))
+            out2 = out2 + spaces(indent) + dump_yaml_scalar_str(k) + ":"
+            if is_js_expr(kv.share()) {
+                out2 = out2 + " " + dump_yaml_value(kv, indent + 2, false) + "\n"
+            } else if (is_arr_val(kv.share()) && kv.arr_len() > 0) || (kv.tag() == JS_OBJECT && kv.own_enumerable_string_keys().len() > 0) {
+                out2 = out2 + dump_yaml_value(kv, indent + 2, true)
+            } else {
+                out2 = out2 + " " + dump_yaml_value(kv, indent + 2, false) + "\n"
+            }
+            ki = ki + 1
+        }
+        return out2
+    }
+    return "null"
+}
+
+fn dump_yaml_obj_inline_first(obj JsVal, indent int) Str {
+    var ks = obj.own_enumerable_string_keys()
+    var out = ""
+    var ki = 0
+    while ki < ks.len() {
+        var k = ks.get(ki).clone()
+        var kv = obj.prop_own_value(JsKey.str(k.clone()))
+        if ki > 0 {
+            out = out + spaces(indent)
+        }
+        out = out + dump_yaml_scalar_str(k) + ":"
+        if is_js_expr(kv.share()) {
+            out = out + " " + dump_yaml_value(kv, indent + 2, false) + "\n"
+        } else if (is_arr_val(kv.share()) && kv.arr_len() > 0) || (kv.tag() == JS_OBJECT && kv.own_enumerable_string_keys().len() > 0) {
+            out = out + dump_yaml_value(kv, indent + 2, true)
+        } else {
+            out = out + " " + dump_yaml_value(kv, indent + 2, false) + "\n"
+        }
+        ki = ki + 1
+    }
+    return out
+}
+
+/// Dump `data` using the YAML `entryListSchema` (preserving `!!js` scalar tags for `JsExpr`).
+pub fn yaml_dump_entry_list(data JsVal) Str {
+    var body = dump_yaml_value(data, 0, false)
+    if body == "[]" || body == "{}" {
+        return body + "\n"
+    }
+    return body
+}
+
+fn split_yaml_lines(text Str) List<Str> {
+    var lines = List<Str>.new()
+    var n = text.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        if text.slice(i, i + 1).to(Str) == "\n" {
+            var line = text.slice(start, i).to(Str)
+            if line.len() > 0 && line.slice(line.len() - 1, line.len()).to(Str) == "\r" {
+                line = line.slice(0, line.len() - 1).to(Str)
+            }
+            lines.push(line.move)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start <= n {
+        var tail = text.slice(start, n).to(Str)
+        if tail.len() > 0 && tail.slice(tail.len() - 1, tail.len()).to(Str) == "\r" {
+            tail = tail.slice(0, tail.len() - 1).to(Str)
+        }
+        lines.push(tail.move)
+    }
+    return lines
+}
+
+fn find_unquoted_colon(s Str) int {
+    var in_single = false
+    var in_double = false
+    var in_brack = 0
+    var in_brace = 0
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if in_double {
+            if ch == "\\" { i = i + 1 }
+            else if ch == "\"" { in_double = false }
+        } else if in_single {
+            if ch == "'" {
+                if i + 1 < n && s.slice(i + 1, i + 2).to(Str) == "'" { i = i + 1 }
+                else { in_single = false }
+            }
+        } else {
+            if ch == "'" { in_single = true }
+            else if ch == "\"" { in_double = true }
+            else if ch == "[" { in_brack = in_brack + 1 }
+            else if ch == "]" { in_brack = in_brack - 1 }
+            else if ch == "{" { in_brace = in_brace + 1 }
+            else if ch == "}" { in_brace = in_brace - 1 }
+            else if ch == ":" && in_brack == 0 && in_brace == 0 {
+                if i + 1 == n || s.slice(i + 1, i + 2).to(Str) == " " || s.slice(i + 1, i + 2).to(Str) == "\t" {
+                    return i
+                }
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn unquote_yaml_string(raw Str) JsVal {
+    var s = trim_spaces(raw)
+    if s.len() >= 2 && s.slice(0, 1).to(Str) == "'" && s.slice(s.len() - 1, s.len()).to(Str) == "'" {
+        var inner = s.slice(1, s.len() - 1).to(Str)
+        var out = ""
+        var i = 0
+        while i < inner.len() {
+            var ch = inner.slice(i, i + 1).to(Str)
+            if ch == "'" && i + 1 < inner.len() && inner.slice(i + 1, i + 2).to(Str) == "'" {
+                out = out + "'"
+                i = i + 2
+            } else {
+                out = out + ch
+                i = i + 1
+            }
+        }
+        return JsVal.of_str(out)
+    }
+    if s.len() >= 2 && s.slice(0, 1).to(Str) == "\"" && s.slice(s.len() - 1, s.len()).to(Str) == "\"" {
+        var parsed_str = JsVal.of_undefined()
+        var threw = false
+        try {
+            parsed_str = js_json_parse(s.clone())
+        } catch _e {
+            threw = true
+        }
+        if threw || parsed_str.tag() != JS_STR {
+            throw_plain_error("YAMLException", "invalid double-quoted YAML scalar")
+        }
+        return parsed_str
+    }
+    return JsVal.of_str(s)
+}
+
+fn parse_yaml_scalar_or_flow(raw Str) JsVal {
+    var s = trim_spaces(raw)
+    if s == "" || s == "null" || s == "~" {
+        return JsVal.of_null()
+    }
+    if s == "true" { return JsVal.of_bool(true) }
+    if s == "false" { return JsVal.of_bool(false) }
+    var tag_prefix = ""
+    if s.len() >= 4 && s.slice(0, 4).to(Str) == "!!js" && (s.len() == 4 || s.slice(4, 5).to(Str) == " ") {
+        tag_prefix = "!!js"
+    } else if s.len() >= 23 && s.slice(0, 23).to(Str) == "!<tag:yaml.org,2002:js>" {
+        tag_prefix = "!<tag:yaml.org,2002:js>"
+    }
+    if tag_prefix != "" {
+        var expr_raw = trim_spaces(s.slice(tag_prefix.len(), s.len()).to(Str))
+        var scalar = unquote_yaml_string(expr_raw)
+        var obj = JsVal.of_object()
+        obj.set_str("__jsExpr", scalar)
+        return obj
+    }
+    if s.slice(0, 1).to(Str) == "'" || s.slice(0, 1).to(Str) == "\"" {
+        return unquote_yaml_string(s)
+    }
+    if s.slice(0, 1).to(Str) == "[" || s.slice(0, 1).to(Str) == "{" {
+        var parsed_json = JsVal.of_undefined()
+        var jthrew = false
+        var jerr = JsVal.of_undefined()
+        try {
+            parsed_json = js_json_parse(s.clone())
+        } catch je {
+            jthrew = true
+            jerr = take_thrown_val(je)
+        }
+        if jthrew {
+            throw_js_val(jerr)
+        }
+        return parsed_json
+    }
+    // Check numeric JSON scalar via js_json_parse
+    var c0 = s.slice(0, 1).to(Str)
+    if is_ascii_digit(c0.clone()) || c0 == "-" {
+        var num_v = JsVal.of_undefined()
+        var nthrew = false
+        try {
+            num_v = js_json_parse(s.clone())
+        } catch _ne {
+            nthrew = true
+        }
+        if !nthrew {
+            return num_v
+        }
+    }
+    return JsVal.of_str(s)
+}
+
+fn next_yaml_content_line(lines List<Str>, start_idx int) int {
+    var i = start_idx
+    while i < lines.len() {
+        var stripped = strip_yaml_comment(lines.get(i).clone())
+        if trim_spaces(stripped) != "" {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn parse_yaml_block(lines List<Str>, idx_box List<int>, expected_indent int) JsVal {
+    var ni = next_yaml_content_line(lines, idx_box.get(0))
+    if ni < 0 {
+        idx_box.set(0, lines.len())
+        return JsVal.of_undefined()
+    }
+    var raw_line = strip_yaml_comment(lines.get(ni).clone())
+    var ind = count_leading_spaces(raw_line.clone())
+    if ind < expected_indent {
+        return JsVal.of_undefined()
+    }
+    var trimmed = trim_spaces(raw_line.clone())
+    if trimmed.slice(0, 1).to(Str) == "[" || trimmed.slice(0, 1).to(Str) == "{" {
+        idx_box.set(0, ni + 1)
+        return parse_yaml_scalar_or_flow(trimmed)
+    }
+    var is_seq_item = trimmed == "-" || (trimmed.len() >= 2 && trimmed.slice(0, 2).to(Str) == "- ")
+    if is_seq_item {
+        var arr = JsVal.of_array()
+        while true {
+            var cur_i = next_yaml_content_line(lines, idx_box.get(0))
+            if cur_i < 0 { break }
+            var line_s = strip_yaml_comment(lines.get(cur_i).clone())
+            var cur_ind = count_leading_spaces(line_s.clone())
+            if cur_ind != ind { break }
+            var tr = trim_spaces(line_s)
+            if !(tr == "-" || (tr.len() >= 2 && tr.slice(0, 2).to(Str) == "- ")) {
+                break
+            }
+            idx_box.set(0, cur_i + 1)
+            var after_dash = ""
+            if tr.len() > 2 {
+                after_dash = trim_spaces(tr.slice(2, tr.len()).to(Str))
+            }
+            if after_dash == "" {
+                var next_i = next_yaml_content_line(lines, idx_box.get(0))
+                if next_i >= 0 && count_leading_spaces(strip_yaml_comment(lines.get(next_i).clone())) > ind {
+                    arr.arr_push(parse_yaml_block(lines, idx_box, ind + 1))
+                } else {
+                    arr.arr_push(JsVal.of_null())
+                }
+            } else {
+                var cpos = find_unquoted_colon(after_dash.clone())
+                if cpos > 0 {
+                    // Inline first property of mapping inside sequence (`- key: val`)
+                    var obj = JsVal.of_object()
+                    var k0 = unquote_yaml_string(after_dash.slice(0, cpos).to(Str)).as_str()
+                    var v0_raw = trim_spaces(after_dash.slice(cpos + 1, after_dash.len()).to(Str))
+                    var item_ind = ind + 2
+                    if v0_raw == "" {
+                        var nx = next_yaml_content_line(lines, idx_box.get(0))
+                        if nx >= 0 && count_leading_spaces(strip_yaml_comment(lines.get(nx).clone())) > item_ind {
+                            obj.set_str(k0, parse_yaml_block(lines, idx_box, item_ind + 1))
+                        } else {
+                            obj.set_str(k0, JsVal.of_null())
+                        }
+                    } else {
+                        obj.set_str(k0, parse_yaml_scalar_or_flow(v0_raw))
+                    }
+                    // Consume sibling properties indented at item_ind (`ind + 2`)
+                    while true {
+                        var sib_i = next_yaml_content_line(lines, idx_box.get(0))
+                        if sib_i < 0 { break }
+                        var sib_s = strip_yaml_comment(lines.get(sib_i).clone())
+                        var sib_ind = count_leading_spaces(sib_s.clone())
+                        if sib_ind != item_ind { break }
+                        var sib_tr = trim_spaces(sib_s)
+                        if sib_tr == "-" || (sib_tr.len() >= 2 && sib_tr.slice(0, 2).to(Str) == "- ") {
+                            break
+                        }
+                        var scpos = find_unquoted_colon(sib_tr.clone())
+                        if scpos <= 0 {
+                            throw_plain_error("YAMLException", "expected key: value mapping entry in YAML sequence item")
+                        }
+                        idx_box.set(0, sib_i + 1)
+                        var sk = unquote_yaml_string(sib_tr.slice(0, scpos).to(Str)).as_str()
+                        var sv_raw = trim_spaces(sib_tr.slice(scpos + 1, sib_tr.len()).to(Str))
+                        if sv_raw == "" {
+                            var nx2 = next_yaml_content_line(lines, idx_box.get(0))
+                            if nx2 >= 0 {
+                                var nx2_s = strip_yaml_comment(lines.get(nx2).clone())
+                                var nx2_ind = count_leading_spaces(nx2_s.clone())
+                                var nx2_tr = trim_spaces(nx2_s)
+                                var nx2_is_seq = nx2_tr == "-" || (nx2_tr.len() >= 2 && nx2_tr.slice(0, 2).to(Str) == "- ")
+                                if nx2_ind > item_ind || (nx2_ind == item_ind && nx2_is_seq) {
+                                    obj.set_str(sk, parse_yaml_block(lines, idx_box, nx2_ind))
+                                } else {
+                                    obj.set_str(sk, JsVal.of_null())
+                                }
+                            } else {
+                                obj.set_str(sk, JsVal.of_null())
+                            }
+                        } else {
+                            obj.set_str(sk, parse_yaml_scalar_or_flow(sv_raw))
+                        }
+                    }
+                    arr.arr_push(obj)
+                } else {
+                    arr.arr_push(parse_yaml_scalar_or_flow(after_dash))
+                }
+            }
+        }
+        return arr
+    }
+    var first_colon = find_unquoted_colon(trimmed.clone())
+    if first_colon > 0 {
+        var map_obj = JsVal.of_object()
+        while true {
+            var mi = next_yaml_content_line(lines, idx_box.get(0))
+            if mi < 0 { break }
+            var ms = strip_yaml_comment(lines.get(mi).clone())
+            var mind = count_leading_spaces(ms.clone())
+            if mind != ind { break }
+            var mtr = trim_spaces(ms)
+            if mtr == "-" || (mtr.len() >= 2 && mtr.slice(0, 2).to(Str) == "- ") {
+                break
+            }
+            var mcpos = find_unquoted_colon(mtr.clone())
+            if mcpos <= 0 {
+                throw_plain_error("YAMLException", "expected key: value pair in YAML mapping")
+            }
+            idx_box.set(0, mi + 1)
+            var mk = unquote_yaml_string(mtr.slice(0, mcpos).to(Str)).as_str()
+            var mv_raw = trim_spaces(mtr.slice(mcpos + 1, mtr.len()).to(Str))
+            if mv_raw == "" {
+                var nmi = next_yaml_content_line(lines, idx_box.get(0))
+                if nmi >= 0 {
+                    var nms = strip_yaml_comment(lines.get(nmi).clone())
+                    var nmind = count_leading_spaces(nms.clone())
+                    var nmtr = trim_spaces(nms)
+                    var nm_is_seq = nmtr == "-" || (nmtr.len() >= 2 && nmtr.slice(0, 2).to(Str) == "- ")
+                    if nmind > ind || (nmind == ind && nm_is_seq) {
+                        map_obj.set_str(mk, parse_yaml_block(lines, idx_box, nmind))
+                    } else {
+                        map_obj.set_str(mk, JsVal.of_null())
+                    }
+                } else {
+                    map_obj.set_str(mk, JsVal.of_null())
+                }
+            } else {
+                map_obj.set_str(mk, parse_yaml_scalar_or_flow(mv_raw))
+            }
+        }
+        return map_obj
+    }
+    idx_box.set(0, ni + 1)
+    return parse_yaml_scalar_or_flow(trimmed)
+}
+
+/// Load a YAML string using `entryListSchema` (supporting `!!js` scalar expressions).
+pub fn yaml_load_entry_list(text Str) JsVal {
+    var lines = split_yaml_lines(text)
+    var idx_box = List<int>.new()
+    idx_box.push(0)
+    var first = next_yaml_content_line(lines, 0)
+    if first < 0 {
+        return JsVal.of_undefined()
+    }
+    var val = parse_yaml_block(lines, idx_box, 0)
+    var rest = next_yaml_content_line(lines, idx_box.get(0))
+    if rest >= 0 {
+        throw_plain_error("YAMLException", "unexpected trailing content in YAML document")
+    }
+    return val
+}
+
+var _entry_list_schema_box List<JsVal> = List<JsVal>.new()
+
+type SchemaCallable as JsCallable {
+    pub op Str
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SchemaCallable { op: .op.clone() }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .op == "js_resolve" {
+            return JsVal.of_bool(args.len() > 0 && args.get(0).tag() == JS_STR)
+        }
+        if .op == "js_construct" {
+            var o = JsVal.of_object()
+            var d = JsVal.of_undefined()
+            if args.len() > 0 { d = args.get(0).share() }
+            o.set_str("__jsExpr", d)
+            return o
+        }
+        if .op == "js_predicate" {
+            return JsVal.of_bool(args.len() > 0 && is_js_expr(args.get(0).share()))
+        }
+        if .op == "js_represent" {
+            if args.len() > 0 {
+                return args.get(0).get_str("__jsExpr")
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "dump" {
+            var d2 = JsVal.of_array()
+            if args.len() > 0 { d2 = args.get(0).share() }
+            return JsVal.of_str(yaml_dump_entry_list(d2))
+        }
+        if .op == "load" {
+            var txt = ""
+            if args.len() > 0 && args.get(0).tag() == JS_STR { txt = args.get(0).as_str() }
+            return yaml_load_entry_list(txt)
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+fn schema_cb(op Str) JsVal {
+    return register_js_function(op, 0, false, JsVal.of_undefined(), SchemaCallable { op: op })
+}
+
+/// Pure-Auto descriptor matching `yaml.JSON_SCHEMA.extend(JsExpr)` for `entryListSchema`.
+pub fn entry_list_schema() JsVal {
+    if _entry_list_schema_box.len() == 0 {
+        var js_type = JsVal.of_object()
+        js_type.set_str("tag", JsVal.of_str("tag:yaml.org,2002:js"))
+        js_type.set_str("kind", JsVal.of_str("scalar"))
+        js_type.set_str("resolve", schema_cb("js_resolve"))
+        js_type.set_str("construct", schema_cb("js_construct"))
+        js_type.set_str("predicate", schema_cb("js_predicate"))
+        js_type.set_str("represent", schema_cb("js_represent"))
+
+        var explicit = JsVal.of_array()
+        explicit.arr_push(js_type)
+
+        var sch = JsVal.of_object()
+        sch.set_str("explicit", explicit)
+        sch.set_str("dump", schema_cb("dump"))
+        sch.set_str("load", schema_cb("load"))
+        _entry_list_schema_box.push(sch.move)
+    }
+    return _entry_list_schema_box.get(0).share()
+}
+
+// ============================================================================
+// Errors (`ConfigFileError` and internal `StaleWriteError`)
+// ============================================================================
+
+/// Error carrying config file failure stage (`'read' | 'parse' | 'validate'`) and underlying cause.
+pub type ConfigFileError {
+    pub js_val JsVal
+
+    static fn new(stage Str, path Str, cause JsVal) ConfigFileError {
+        var err = new_error_with_stack("failed to " + stage + " config file " + path, "")
+        err.set_str("name", JsVal.of_str("ConfigFileError"))
+        err.set_str("stage", JsVal.of_str(stage))
+        err.set_str("cause", cause)
+        err.set_str("__is_config_file_error", JsVal.of_bool(true))
+        return ConfigFileError { js_val: err }
+    }
+
+    static fn is_instance(err JsVal) bool {
+        if is_nullable(err.share()) || !is_object(err.share()) {
+            return false
+        }
+        var cf_flag = err.get_str("__is_config_file_error")
+        return is_truthy(cf_flag)
+    }
+}
+
+fn make_stale_write_error() JsVal {
+    var err = new_error_with_stack("", "")
+    err.set_str("name", JsVal.of_str("StaleWriteError"))
+    err.set_str("__is_stale_write_error", JsVal.of_bool(true))
+    return err
+}
+
+fn is_stale_write_error(err JsVal) bool {
+    if is_nullable(err.share()) || !is_object(err.share()) {
+        return false
+    }
+    var sw_flag = err.get_str("__is_stale_write_error")
+    return is_truthy(sw_flag)
+}
+
+fn is_enoent(err JsVal) bool {
+    if is_nullable(err.share()) || !is_object(err.share()) {
+        return false
+    }
+    var cv = err.get_str("code")
+    return cv.tag() == JS_STR && cv.as_str() == "ENOENT"
+}
+
+fn is_transient_rename_error(err JsVal) bool {
+    if is_nullable(err.share()) || !is_object(err.share()) {
+        return false
+    }
+    var cv = err.get_str("code")
+    if cv.tag() != JS_STR {
+        return false
+    }
+    var c = cv.as_str()
+    return c == "EACCES" || c == "EPERM" || c == "EBUSY"
+}
+
+fn make_errno_error(code Str, msg Str) JsVal {
+    var e = new_error_with_stack(msg, "")
+    e.set_str("code", JsVal.of_str(code))
+    return e
+}
+
+// ============================================================================
+// Pure-Auto Injectable FS Host & Built-in `MemoryFsHost`
+// ============================================================================
+
+/// Pluggable async filesystem & sleep bridge for `Include`.
+pub type IncludeHost {
+    pub read_file_fn JsVal
+    pub write_file_fn JsVal
+    pub rename_fn JsVal
+    pub rm_fn JsVal
+    pub access_fn JsVal
+    pub sleep_fn JsVal
+}
+
+var _custom_host_box List<JsVal> = List<JsVal>.new()
+var _mem_state_box List<dynamic> = List<dynamic>.new()
+var _include_pid int = 1000
+
+fn get_mem_state() dynamic {
+    if _mem_state_box.len() == 0 {
+        var st dynamic = {
+            "files": JsVal.of_object_null_proto().raw,
+            "readonly": JsVal.of_object_null_proto().raw,
+            "rename_errs": JsVal.of_object_null_proto().raw,
+            "rename_tamper": JsVal.of_object_null_proto().raw,
+            "sleep_log": JsVal.of_array().raw
+        }
+        _mem_state_box.push(st.move)
+    }
+    return _mem_state_box.get(0)
+}
+
+fn mem_files() JsVal {
+    var st dynamic = get_mem_state()
+    return JsVal { raw: st.files }
+}
+
+fn mem_readonly() JsVal {
+    var st dynamic = get_mem_state()
+    return JsVal { raw: st.readonly }
+}
+
+fn mem_rename_errs() JsVal {
+    var st dynamic = get_mem_state()
+    return JsVal { raw: st.rename_errs }
+}
+
+fn mem_rename_tamper() JsVal {
+    var st dynamic = get_mem_state()
+    return JsVal { raw: st.rename_tamper }
+}
+
+fn mem_sleep_arr() JsVal {
+    var st dynamic = get_mem_state()
+    return JsVal { raw: st.sleep_log }
+}
+
+/// Reset built-in `MemoryFsHost` state to empty.
+pub fn reset_memory_fs() void {
+    var _unused = get_mem_state()
+    var st dynamic = _mem_state_box.get(0)
+    st.files = JsVal.of_object_null_proto().raw
+    st.readonly = JsVal.of_object_null_proto().raw
+    st.rename_errs = JsVal.of_object_null_proto().raw
+    st.rename_tamper = JsVal.of_object_null_proto().raw
+    st.sleep_log = JsVal.of_array().raw
+}
+
+/// Write UTF-8 text directly into `MemoryFsHost` at `path`.
+pub fn mem_fs_write(p Str, content Str) void {
+    var mf = mem_files()
+    mf.set_str(normalize_posix_path(p), JsVal.of_str(content))
+}
+
+/// Read UTF-8 text directly from `MemoryFsHost` at `path` (empty if absent).
+pub fn mem_fs_read(p Str) Str {
+    var mf = mem_files()
+    var v = mf.prop_own_value(JsKey.str(normalize_posix_path(p)))
+    if v.tag() == JS_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+/// Return true if `path` exists in `MemoryFsHost`.
+pub fn mem_fs_exists(p Str) bool {
+    var mf = mem_files()
+    return mf.find_own_entry_slot(JsKey.str(normalize_posix_path(p))) >= 0
+}
+
+/// Remove `path` from `MemoryFsHost`.
+pub fn mem_fs_rm(p Str) void {
+    var mf = mem_files()
+    var _d = mf.delete_own(JsKey.str(normalize_posix_path(p)))
+}
+
+/// Toggle read-only mode on `path` inside `MemoryFsHost` (causing `access(..., W_OK)` to reject with `EACCES`).
+pub fn mem_fs_set_readonly(p Str, ro bool) void {
+    var np = normalize_posix_path(p)
+    var mro = mem_readonly()
+    if ro {
+        mro.set_str(np, JsVal.of_bool(true))
+    } else {
+        var _d = mro.delete_own(JsKey.str(np))
+    }
+}
+
+/// Configure `count` transient rename failures with `code` (`EACCES`/`EPERM`/`EBUSY`) when renaming onto `dst`.
+pub fn mem_fs_set_transient_renames(dst Str, code Str, count int) void {
+    var np = normalize_posix_path(dst)
+    var mre = mem_rename_errs()
+    if count <= 0 {
+        var _d = mre.delete_own(JsKey.str(np))
+        return
+    }
+    var cfg = JsVal.of_object()
+    cfg.set_str("code", JsVal.of_str(code))
+    cfg.set_str("remaining", JsVal.of_int(count))
+    mre.set_str(np, cfg)
+}
+
+/// Inject an external write into `dst` immediately before `rename(..., dst)` commits (`StaleWriteError` race test).
+pub fn mem_fs_set_rename_tamper(dst Str, content Str) void {
+    var mrt = mem_rename_tamper()
+    mrt.set_str(normalize_posix_path(dst), JsVal.of_str(content))
+}
+
+/// Read the array of recorded sleep backoff milliseconds in `MemoryFsHost`.
+pub fn mem_fs_sleep_log() JsVal {
+    return mem_sleep_arr()
+}
+
+/// Override PID used in `_writeText` temporary filenames.
+pub fn set_include_pid(pid int) void {
+    _include_pid = pid
+}
+
+/// Install a custom `IncludeHost`.
+pub fn set_include_host(host IncludeHost) void {
+    var obj = JsVal.of_object()
+    obj.set_str("readFile", host.read_file_fn.share())
+    obj.set_str("writeFile", host.write_file_fn.share())
+    obj.set_str("rename", host.rename_fn.share())
+    obj.set_str("rm", host.rm_fn.share())
+    obj.set_str("access", host.access_fn.share())
+    obj.set_str("sleep", host.sleep_fn.share())
+    if _custom_host_box.len() == 0 {
+        _custom_host_box.push(obj.move)
+    } else {
+        _custom_host_box.set(0, obj.move)
+    }
+}
+
+/// Restore the default built-in `MemoryFsHost`.
+pub fn reset_include_host() void {
+    if _custom_host_box.len() > 0 {
+        _custom_host_box.set(0, JsVal.of_undefined())
+    }
+}
+
+fn mem_read_file(p Str) JsVal {
+    var np = normalize_posix_path(p)
+    var mf = mem_files()
+    var val = mf.prop_own_value(JsKey.str(np.clone()))
+    if val.tag() != JS_STR {
+        return promise_reject(make_errno_error("ENOENT", "ENOENT: no such file or directory, open '" + np + "'"))
+    }
+    return promise_resolve(val)
+}
+
+fn mem_write_file(p Str, text Str) JsVal {
+    var mf = mem_files()
+    mf.set_str(normalize_posix_path(p), JsVal.of_str(text))
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn mem_rename(src Str, dst Str) JsVal {
+    var nsrc = normalize_posix_path(src)
+    var ndst = normalize_posix_path(dst)
+    var mre = mem_rename_errs()
+    var err_cfg = mre.prop_own_value(JsKey.str(ndst.clone()))
+    if !is_nullable(err_cfg.share()) {
+        var rem = err_cfg.get_str("remaining").as_int()
+        if rem > 0 {
+            err_cfg.set_str("remaining", JsVal.of_int(rem - 1))
+            var code = err_cfg.get_str("code").as_str()
+            if rem == 1 {
+                var _dr = mre.delete_own(JsKey.str(ndst.clone()))
+            }
+            return promise_reject(make_errno_error(code.clone(), code + ": transient rename error"))
+        }
+    }
+    var mf = mem_files()
+    var src_v = mf.prop_own_value(JsKey.str(nsrc.clone()))
+    if src_v.tag() != JS_STR {
+        return promise_reject(make_errno_error("ENOENT", "ENOENT: no such file for rename"))
+    }
+    mf.set_str(ndst, src_v)
+    var _ds = mf.delete_own(JsKey.str(nsrc))
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn mem_rm(p Str) JsVal {
+    var mf = mem_files()
+    var _d = mf.delete_own(JsKey.str(normalize_posix_path(p)))
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn mem_access(p Str, mode int) JsVal {
+    var np = normalize_posix_path(p)
+    var mf = mem_files()
+    var mro = mem_readonly()
+    var exists = mf.find_own_entry_slot(JsKey.str(np.clone())) >= 0
+    if !exists {
+        return promise_reject(make_errno_error("ENOENT", "ENOENT: no such file"))
+    }
+    if (mode / W_OK) % 2 != 0 && mro.find_own_entry_slot(JsKey.str(np.clone())) >= 0 {
+        return promise_reject(make_errno_error("EACCES", "EACCES: permission denied, access '" + np + "'"))
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn mem_sleep(ms int) JsVal {
+    var sl = mem_sleep_arr()
+    sl.arr_push(JsVal.of_int(ms))
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn host_call_read(p Str) JsVal {
+    if _custom_host_box.len() > 0 {
+        var h = _custom_host_box.get(0).share()
+        if is_object(h.share()) {
+            var fn_v = h.get_str("readFile")
+            if fn_v.tag() == JS_FUNC {
+                var a = List<JsVal>.new()
+                a.push(JsVal.of_str(p))
+                a.push(JsVal.of_str("utf8"))
+                return promise_resolve(proxy_apply(fn_v, JsVal.of_undefined(), a))
+            }
+        }
+    }
+    return mem_read_file(p)
+}
+
+fn host_call_write(p Str, text Str) JsVal {
+    if _custom_host_box.len() > 0 {
+        var h = _custom_host_box.get(0).share()
+        if is_object(h.share()) {
+            var fn_v = h.get_str("writeFile")
+            if fn_v.tag() == JS_FUNC {
+                var a = List<JsVal>.new()
+                a.push(JsVal.of_str(p))
+                a.push(JsVal.of_str(text))
+                return promise_resolve(proxy_apply(fn_v, JsVal.of_undefined(), a))
+            }
+        }
+    }
+    return mem_write_file(p, text)
+}
+
+fn host_call_rename(src Str, dst Str) JsVal {
+    if _custom_host_box.len() > 0 {
+        var h = _custom_host_box.get(0).share()
+        if is_object(h.share()) {
+            var fn_v = h.get_str("rename")
+            if fn_v.tag() == JS_FUNC {
+                var a = List<JsVal>.new()
+                a.push(JsVal.of_str(src))
+                a.push(JsVal.of_str(dst))
+                return promise_resolve(proxy_apply(fn_v, JsVal.of_undefined(), a))
+            }
+        }
+    }
+    return mem_rename(src, dst)
+}
+
+fn host_call_rm(p Str) JsVal {
+    if _custom_host_box.len() > 0 {
+        var h = _custom_host_box.get(0).share()
+        if is_object(h.share()) {
+            var fn_v = h.get_str("rm")
+            if fn_v.tag() == JS_FUNC {
+                var opts = JsVal.of_object()
+                opts.set_str("force", JsVal.of_bool(true))
+                var a = List<JsVal>.new()
+                a.push(JsVal.of_str(p))
+                a.push(opts)
+                return promise_resolve(proxy_apply(fn_v, JsVal.of_undefined(), a))
+            }
+        }
+    }
+    return mem_rm(p)
+}
+
+fn host_call_access(p Str, mode int) JsVal {
+    if _custom_host_box.len() > 0 {
+        var h = _custom_host_box.get(0).share()
+        if is_object(h.share()) {
+            var fn_v = h.get_str("access")
+            if fn_v.tag() == JS_FUNC {
+                var a = List<JsVal>.new()
+                a.push(JsVal.of_str(p))
+                a.push(JsVal.of_int(mode))
+                return promise_resolve(proxy_apply(fn_v, JsVal.of_undefined(), a))
+            }
+        }
+    }
+    return mem_access(p, mode)
+}
+
+fn host_call_sleep(ms int) JsVal {
+    if _custom_host_box.len() > 0 {
+        var h = _custom_host_box.get(0).share()
+        if is_object(h.share()) {
+            var fn_v = h.get_str("sleep")
+            if fn_v.tag() == JS_FUNC {
+                var a = List<JsVal>.new()
+                a.push(JsVal.of_int(ms))
+                return promise_resolve(proxy_apply(fn_v, JsVal.of_undefined(), a))
+            }
+        }
+    }
+    return mem_sleep(ms)
+}
+
+// ============================================================================
+// Include Service (`EntryTree` subclass)
+// ============================================================================
+
+var _includes List<dynamic> = List<dynamic>.new()
+var _inc_ctor_box List<JsVal> = List<JsVal>.new()
+
+type IncCallable as JsCallable {
+    pub op Str
+    pub iid int
+    pub box JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch_inc_op(.op.clone(), .iid, .box.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = IncCallable { op: .op.clone(), iid: .iid, box: .box.share() }
+        return c
+    }
+}
+
+fn inc_cb(op Str, iid int, box JsVal) JsVal {
+    return register_js_function(op, 0, false, JsVal.of_undefined(), IncCallable {
+        op: op,
+        iid: iid,
+        box: box
+    })
+}
+
+fn inc_id_of_js(v JsVal) int {
+    if !is_object(v.share()) {
+        return -1
+    }
+    var iv = v.get_str("__iid")
+    if iv.tag() == JS_INT {
+        return iv.as_int()
+    }
+    return -1
+}
+
+fn ctx_logger_warn(ctx_js JsVal, args List<JsVal>) void {
+    var lg = proxy_get(ctx_js.share(), JsKey.str("logger"), ctx_js.share())
+    if is_nullable(lg.share()) { return }
+    var fn_v = proxy_get(lg.share(), JsKey.str("warn"), lg.share())
+    if fn_v.tag() == JS_FUNC {
+        var _ig = false
+        try {
+            var _u = proxy_apply(fn_v, lg, args)
+        } catch _e {
+            _ig = true
+        }
+        var _unused = _ig
+    }
+}
+
+fn ctx_logger_error(ctx_js JsVal, args List<JsVal>) void {
+    var lg = proxy_get(ctx_js.share(), JsKey.str("logger"), ctx_js.share())
+    if is_nullable(lg.share()) { return }
+    var fn_v = proxy_get(lg.share(), JsKey.str("error"), lg.share())
+    if fn_v.tag() == JS_FUNC {
+        var _ig = false
+        try {
+            var _u = proxy_apply(fn_v, lg, args)
+        } catch _e {
+            _ig = true
+        }
+        var _unused = _ig
+    }
+}
+
+fn loader_warn_impl(iid int, args List<JsVal>) void {
+    var rec dynamic = _includes.get(iid)
+    var ctx_js = JsVal { raw: rec.ctx_js }
+    var root_ctx = proxy_get(ctx_js.share(), JsKey.str("root"), ctx_js.share())
+    if !is_object(root_ctx.share()) {
+        root_ctx = ctx_js.share()
+    }
+    var lfn = proxy_get(root_ctx.share(), JsKey.str("logger"), root_ctx.share())
+    if lfn.tag() != JS_FUNC {
+        return
+    }
+    var largs = List<JsVal>.new()
+    largs.push(JsVal.of_str("loader"))
+    var named = proxy_apply(lfn, root_ctx, largs)
+    var wfn = proxy_get(named.share(), JsKey.str("warn"), named.share())
+    if wfn.tag() == JS_FUNC {
+        var _ig = false
+        try {
+            var _u = proxy_apply(wfn, named, args)
+        } catch _e {
+            _ig = true
+        }
+        var _unused = _ig
+    }
+}
+
+fn fast_then(p JsVal, ok_op Str, err_op Str, iid int, box JsVal) JsVal {
+    var rp = promise_resolve(p)
+    var st = promise_state(rp.share())
+    if st == 1 && ok_op != "" {
+        var val = promise_value(rp.share())
+        var args = List<JsVal>.new()
+        args.push(val)
+        var res = JsVal.of_undefined()
+        var threw = false
+        var err = JsVal.of_undefined()
+        try {
+            res = dispatch_inc_op(ok_op, iid, box, JsVal.of_undefined(), args)
+        } catch e {
+            threw = true
+            err = take_thrown_val(e)
+        }
+        if threw {
+            return promise_reject(err)
+        }
+        return promise_resolve(res)
+    }
+    if st == 2 {
+        var reason = promise_reason(rp.share())
+        if err_op == "" {
+            return promise_reject(reason)
+        }
+        var eargs = List<JsVal>.new()
+        eargs.push(reason)
+        var eres = JsVal.of_undefined()
+        var ethrew = false
+        var eerr = JsVal.of_undefined()
+        try {
+            eres = dispatch_inc_op(err_op, iid, box, JsVal.of_undefined(), eargs)
+        } catch e2 {
+            ethrew = true
+            eerr = take_thrown_val(e2)
+        }
+        if ethrew {
+            return promise_reject(eerr)
+        }
+        return promise_resolve(eres)
+    }
+    var ok_cb = JsVal.of_undefined()
+    if ok_op != "" {
+        ok_cb = inc_cb(ok_op, iid, box.share())
+    }
+    var err_cb = JsVal.of_undefined()
+    if err_op != "" {
+        err_cb = inc_cb(err_op, iid, box)
+    }
+    return promise_then(rp, ok_cb, err_cb)
+}
+
+fn inc_dump(iid int, data JsVal) Str {
+    var rec dynamic = _includes.get(iid)
+    var mtype Str = rec.media_type
+    if mtype == "application/yaml" {
+        return yaml_dump_entry_list(data)
+    }
+    return json_stringify_pretty(data)
+}
+
+fn inc_parse(iid int, content Str) JsVal {
+    var rec dynamic = _includes.get(iid)
+    var mtype Str = rec.media_type
+    var parsed = JsVal.of_undefined()
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        if mtype == "application/yaml" {
+            parsed = yaml_load_entry_list(content)
+        } else {
+            parsed = js_json_parse(content)
+        }
+    } catch e {
+        threw = true
+        err = take_thrown_val(e)
+    }
+    if threw {
+        var fname Str = rec.filename
+        var cerr = ConfigFileError.new("parse", fname, err)
+        throw_js_val(cerr.js_val)
+    }
+    if !is_arr_val(parsed.share()) {
+        var fname2 Str = rec.filename
+        var terr = new_error_with_stack("config file must be a top-level array", "")
+        terr.set_str("name", JsVal.of_str("TypeError"))
+        var verr = ConfigFileError.new("validate", fname2, terr)
+        throw_js_val(verr.js_val)
+    }
+    return parsed
+}
+
+fn inc_assign_ids_walk(entries JsVal, parent JsVal, pending_opts List<JsVal>, pending_pars List<JsVal>, used_keys JsVal) void {
+    var n = entries.arr_len()
+    var i = 0
+    while i < n {
+        var options = entries.arr_get(i)
+        var id_v = options.get_str("id")
+        if id_v.tag() == JS_STR && id_v.as_str() != "" {
+            used_keys.set_str(id_v.as_str(), JsVal.of_bool(true))
+        } else {
+            pending_opts.push(options.share())
+            pending_pars.push(parent.share())
+        }
+        var is_grp = options.get_str("group")
+        if is_truthy(is_grp) {
+            var cfg = options.get_str("config")
+            if is_arr_val(cfg.share()) {
+                var next_par = JsVal.of_null()
+                if id_v.tag() == JS_STR && id_v.as_str() != "" {
+                    next_par = JsVal.of_str(id_v.as_str())
+                }
+                inc_assign_ids_walk(cfg, next_par, pending_opts, pending_pars, used_keys.share())
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn inc_assign_ids_impl(iid int, data JsVal) void {
+    var rec dynamic = _includes.get(iid)
+    var store = JsVal { raw: rec.store_js }
+    var used = JsVal.of_object_null_proto()
+    var pending_opts = List<JsVal>.new()
+    var pending_pars = List<JsVal>.new()
+    inc_assign_ids_walk(data, JsVal.of_null(), pending_opts, pending_pars, used.share())
+
+    var previous = JsVal { raw: rec.anonymous_js }
+    if pending_opts.len() == 0 && previous.own_enumerable_string_keys().len() == 0 {
+        return
+    }
+    var next_anon = JsVal.of_object_null_proto()
+    rec.anonymous_js = next_anon.raw
+
+    var prev_ids = previous.own_enumerable_string_keys()
+    var pi = 0
+    while pi < pending_opts.len() {
+        var options = pending_opts.get(pi).share()
+        var parent = pending_pars.get(pi).share()
+        var matched_id = ""
+        var prev_idx = 0
+        while prev_idx < prev_ids.len() {
+            var cand = prev_ids.get(prev_idx).clone()
+            if cand != "" {
+                var info = previous.prop_own_value(JsKey.str(cand.clone()))
+                if !is_nullable(info.share()) {
+                    var ipar = info.get_str("parent")
+                    var iopt = info.get_str("options")
+                    if deep_equal(ipar, parent.share(), true) && deep_equal(iopt, options.share(), false) {
+                        matched_id = cand.clone()
+                        prev_ids.set(prev_idx, "")
+                        var _dp = previous.delete_own(JsKey.str(cand))
+                        break
+                    }
+                }
+            }
+            prev_idx = prev_idx + 1
+        }
+        if matched_id == "" {
+            matched_id = next_hex8_fresh(used.share(), store.share())
+        }
+        used.set_str(matched_id.clone(), JsVal.of_bool(true))
+
+        var anon_rec = JsVal.of_object()
+        anon_rec.set_str("parent", parent)
+        anon_rec.set_str("options", clone(options.share()))
+        next_anon.set_str(matched_id.clone(), anon_rec)
+
+        // Preserve `{ id, ...rest }` property order in place
+        var rest_vals = List<JsVal>.new()
+        var rest_keys = options.own_enumerable_string_keys()
+        var ri = 0
+        while ri < rest_keys.len() {
+            var rk = rest_keys.get(ri).clone()
+            rest_vals.push(options.prop_own_value(JsKey.str(rk.clone())))
+            var _del = options.delete_own(JsKey.str(rk))
+            ri = ri + 1
+        }
+        options.set_str("id", JsVal.of_str(matched_id))
+        var wi = 0
+        while wi < rest_keys.len() {
+            options.set_str(rest_keys.get(wi).clone(), rest_vals.get(wi).share())
+            wi = wi + 1
+        }
+        pi = pi + 1
+    }
+}
+
+var _anon_prng int = 246813579
+
+fn next_hex8_fresh(used JsVal, store JsVal) Str {
+    var hex = "0123456789abcdef"
+    while true {
+        var h = ""
+        var k = 0
+        while k < 8 {
+            var lo = _anon_prng % 4093
+            var hi = _anon_prng / 4093
+            _anon_prng = (lo * 16807 + hi * 97 + 12345) % 2147483647
+            var nib = (_anon_prng / 65536) % 16
+            h = h + hex.slice(nib, nib + 1).to(Str)
+            k = k + 1
+        }
+        var in_used = used.find_own_entry_slot(JsKey.str(h.clone())) >= 0
+        var in_store = !is_nullable(store.prop_own_value(JsKey.str(h.clone())))
+        if !in_used && !in_store {
+            return h
+        }
+    }
+    return ""
+}
+
+fn inc_schedule_apply_impl(iid int) void {
+    var rec dynamic = _includes.get(iid)
+    var disposed bool = rec.disposed
+    var has_cache bool = rec.has_cache
+    if disposed || !has_cache {
+        return
+    }
+    var cache_data = JsVal { raw: rec.cache_data_js }
+    var cfg = JsVal { raw: rec.config_js }
+    var patches = cfg.get_str("patches")
+    var journal = JsVal { raw: rec.journal_js }
+    var has_patches = is_arr_val(patches.share()) && patches.arr_len() > 0
+    var has_journal = journal.own_enumerable_string_keys().len() > 0
+    var applied = JsVal.of_undefined()
+    if !has_patches && !has_journal {
+        applied = clone(cache_data)
+    } else {
+        var warn_cb = inc_cb("inc_warn", iid, JsVal.of_undefined())
+        var tree = clone(cache_data)
+        if has_patches {
+            tree = apply_patches(tree, patches, warn_cb.share())
+        }
+        if has_journal {
+            applied = apply_journal(tree, journal, JsVal.of_undefined(), warn_cb)
+        } else {
+            applied = tree
+        }
+    }
+    rec.has_pending_tree = true
+    rec.pending_tree_js = applied.raw
+
+    var existing_task = JsVal { raw: rec.apply_task_js }
+    if !is_nullable(existing_task.share()) {
+        return
+    }
+    var t = promise_then(promise_resolve(JsVal.of_undefined()), inc_cb("inc_apply_loop_next", iid, JsVal.of_undefined()), JsVal.of_undefined())
+    var clear_at = inc_cb("inc_clear_apply_task", iid, JsVal.of_undefined())
+    var fin_at = promise_then(t, clear_at.share(), inc_cb("inc_clear_apply_task_rethrow", iid, JsVal.of_undefined()))
+    rec.apply_task_js = fin_at.raw
+}
+
+fn inc_run_apply_loop(iid int) JsVal {
+    var rec dynamic = _includes.get(iid)
+    var root_grp_js = JsVal { raw: rec.root_js }
+    var upd_fn = root_grp_js.get_str("update")
+    while true {
+        var has_pt bool = rec.has_pending_tree
+        if !has_pt {
+            break
+        }
+        var tree = JsVal { raw: rec.pending_tree_js }
+        rec.has_pending_tree = false
+        rec.pending_tree_js = JsVal.of_undefined().raw
+        var uargs = List<JsVal>.new()
+        uargs.push(tree)
+        var up = promise_resolve(proxy_apply(upd_fn.share(), root_grp_js.share(), uargs))
+        if promise_state(up.share()) != 1 {
+            return fast_then(up, "inc_apply_loop_next", "", iid, JsVal.of_undefined())
+        }
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn inc_read_impl(iid int) JsVal {
+    var rec dynamic = _includes.get(iid)
+    var fname Str = rec.filename
+    var rp = host_call_read(fname)
+    return fast_then(rp, "inc_read_got_content", "inc_read_read_err", iid, JsVal.of_undefined())
+}
+
+fn inc_write_text_impl(iid int, text Str, has_expected bool, expected Str) JsVal {
+    var rec dynamic = _includes.get(iid)
+    var fname Str = rec.filename
+    var seq int = rec.seq
+    rec.seq = seq + 1
+    var dir = inc_path_dirname(norm_slashes(fname.clone()))
+    var base = path_basename(fname)
+    var tmp = inc_path_join(dir, "." + base + "." + _include_pid.to(Str) + "." + seq.to(Str) + ".tmp")
+
+    var box = JsVal.of_object()
+    box.set_str("tmp", JsVal.of_str(tmp.clone()))
+    box.set_str("text", JsVal.of_str(text.clone()))
+    box.set_str("has_expected", JsVal.of_bool(has_expected))
+    box.set_str("expected", JsVal.of_str(expected))
+    box.set_str("attempt", JsVal.of_int(0))
+
+    var wp = host_call_write(tmp, text)
+    return fast_then(wp, "inc_wt_loop", "inc_wt_cleanup_err", iid, box)
+}
+
+fn inc_wt_attempt_step(iid int, box JsVal) JsVal {
+    var rec dynamic = _includes.get(iid)
+    var fname Str = rec.filename
+    var he_v = box.get_str("has_expected")
+    var has_exp = is_truthy(he_v)
+    if has_exp {
+        var ndst = normalize_posix_path(fname.clone())
+        var mrt = mem_rename_tamper()
+        var tamper = mrt.prop_own_value(JsKey.str(ndst.clone()))
+        if tamper.tag() == JS_STR {
+            var _dt = mrt.delete_own(JsKey.str(ndst.clone()))
+            var mf = mem_files()
+            mf.set_str(ndst, tamper)
+        }
+        var rp = host_call_read(fname)
+        return fast_then(rp, "inc_wt_check_expected", "inc_wt_read_err", iid, box)
+    }
+    return inc_op_wt_do_rename(iid, box)
+}
+
+fn inc_write_impl(iid int) JsVal {
+    var rec dynamic = _includes.get(iid)
+    var has_cache bool = rec.has_cache
+    var journal = JsVal { raw: rec.journal_js }
+    var jkeys = journal.own_enumerable_string_keys()
+    if !has_cache || jkeys.len() == 0 {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var fname Str = rec.filename
+    var rp = host_call_read(fname)
+    return fast_then(rp, "inc_write_checked_current", "inc_write_read_err", iid, JsVal.of_undefined())
+}
+
+fn inc_loop_step(iid int) JsVal {
+    var rec dynamic = _includes.get(iid)
+    while true {
+        var dr bool = rec.dirty_read
+        var dw bool = rec.dirty_write
+        if !dr && !dw {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if dr {
+            rec.dirty_read = false
+            var rp = inc_read_impl(iid)
+            var st = promise_state(rp.share())
+            if st == 1 {
+                // resolved synchronously; continue loop
+                var _ok = 0
+            } else if st == 2 {
+                var rerr = promise_reason(rp)
+                rec.persistence_error_js = rerr.raw
+                var wargs = List<JsVal>.new()
+                wargs.push(rerr)
+                ctx_logger_warn(JsVal { raw: rec.ctx_js }, wargs)
+                var dr_again bool = rec.dirty_read
+                if !dr_again {
+                    return promise_resolve(JsVal.of_undefined())
+                }
+            } else {
+                return fast_then(rp, "inc_loop_cont", "inc_loop_read_err", iid, JsVal.of_undefined())
+            }
+        } else if dw {
+            rec.dirty_write = false
+            var wp = inc_write_impl(iid)
+            var wst = promise_state(wp.share())
+            if wst == 1 {
+                var _ok2 = 0
+            } else if wst == 2 {
+                var werr = promise_reason(wp)
+                rec.persistence_error_js = werr.raw
+                var eargs = List<JsVal>.new()
+                eargs.push(werr)
+                ctx_logger_error(JsVal { raw: rec.ctx_js }, eargs)
+            } else {
+                return fast_then(wp, "inc_loop_cont", "inc_loop_write_err", iid, JsVal.of_undefined())
+            }
+        }
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn inc_drain_impl(iid int) void {
+    var rec dynamic = _includes.get(iid)
+    var existing = JsVal { raw: rec.draining_js }
+    if !is_nullable(existing.share()) {
+        return
+    }
+    var lp = promise_then(promise_resolve(JsVal.of_undefined()), inc_cb("inc_drain_start", iid, JsVal.of_undefined()), JsVal.of_undefined())
+    var clear_dr = inc_cb("inc_clear_draining", iid, JsVal.of_undefined())
+    var fin = promise_then(lp, clear_dr.share(), clear_dr)
+    rec.draining_js = fin.raw
+}
+
+fn inc_flush_impl(iid int) JsVal {
+    var rec dynamic = _includes.get(iid)
+    var journal = JsVal { raw: rec.journal_js }
+    var draining = JsVal { raw: rec.draining_js }
+    if journal.own_enumerable_string_keys().len() > 0 && is_nullable(draining.share()) {
+        rec.dirty_write = true
+        inc_drain_impl(iid)
+    }
+    return inc_flush_wait_step(iid)
+}
+
+fn inc_flush_wait_step(iid int) JsVal {
+    var rec dynamic = _includes.get(iid)
+    var draining = JsVal { raw: rec.draining_js }
+    var apply_task = JsVal { raw: rec.apply_task_js }
+    if !is_nullable(draining.share()) {
+        var wcb = inc_cb("inc_flush_wait", iid, JsVal.of_undefined())
+        return promise_then(draining, wcb.share(), wcb)
+    }
+    if !is_nullable(apply_task.share()) {
+        var wcb2 = inc_cb("inc_flush_wait", iid, JsVal.of_undefined())
+        return promise_then(apply_task, wcb2.share(), wcb2)
+    }
+    var journal = JsVal { raw: rec.journal_js }
+    var rem = journal.own_enumerable_string_keys().len()
+    if rem > 0 {
+        var pe = JsVal { raw: rec.persistence_error_js }
+        if !is_nullable(pe.share()) {
+            return promise_reject(pe)
+        }
+        var fname Str = rec.filename
+        return promise_reject(new_error_with_stack("config file " + fname + " has " + rem.to(Str) + " unsaved change(s)", ""))
+    }
+    rec.persistence_error_js = JsVal.of_undefined().raw
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn inc_refresh_impl(iid int) JsVal {
+    var rec dynamic = _includes.get(iid)
+    rec.dirty_read = true
+    inc_drain_impl(iid)
+    return inc_flush_impl(iid)
+}
+
+fn inc_stop_impl(iid int) JsVal {
+    var rec dynamic = _includes.get(iid)
+    rec.disposed = true
+    rec.has_pending_tree = false
+    rec.pending_tree_js = JsVal.of_undefined().raw
+    var journal = JsVal { raw: rec.journal_js }
+    if journal.own_enumerable_string_keys().len() > 0 {
+        rec.dirty_write = true
+        inc_drain_impl(iid)
+    }
+    var fp = inc_flush_impl(iid)
+    return fast_then(fp, "inc_stop_root", "inc_stop_root_err", iid, JsVal.of_undefined())
+}
+
+fn inc_commit_impl(iid int, change JsVal) void {
+    var rec dynamic = _includes.get(iid)
+    var ctx_js = JsVal { raw: rec.ctx_js }
+    var ev_svc = proxy_get(ctx_js.share(), JsKey.str("events"), ctx_js.share())
+    var emit_fn = proxy_get(ev_svc.share(), JsKey.str("emit"), ev_svc.share())
+    if emit_fn.tag() == JS_FUNC {
+        var eargs = List<JsVal>.new()
+        eargs.push(JsVal.of_str("loader/config-update"))
+        var _ue = proxy_apply(emit_fn, ev_svc, eargs)
+    }
+
+    var ch_grp = change.get_str("group")
+    var root_js = JsVal { raw: rec.root_js }
+    var par_v = JsVal.of_null()
+    var same_root = ch_grp.same_ref(root_js)
+    if !same_root {
+        var gctx = ch_grp.get_str("ctx")
+        var gfib = proxy_get(gctx.share(), JsKey.str("fiber"), gctx.share())
+        var gent = proxy_get(gfib.share(), JsKey.str("entry"), gfib.share())
+        var gopt = proxy_get(gent.share(), JsKey.str("options"), gent.share())
+        var gid_v = gopt.get_str("id")
+        if gid_v.tag() == JS_STR {
+            par_v = gid_v
+        }
+    }
+    var journal = JsVal { raw: rec.journal_js }
+    record(journal, change, par_v)
+    rec.dirty_write = true
+    inc_drain_impl(iid)
+}
+
+fn sync_journal_restore(batch JsVal, iid int) void {
+    var rec dynamic = _includes.get(iid)
+    var cur = JsVal { raw: rec.journal_js }
+    var keys = cur.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var id = keys.get(i).clone()
+        merge(batch.share(), id.clone(), cur.prop_own_value(JsKey.str(id)))
+        i = i + 1
+    }
+    rec.journal_js = batch.raw
+}
+
+fn inc_construct(this_arg JsVal, ctx_js JsVal, config JsVal) JsVal {
+    var rid = 0
+    var c_fib = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    var f_obj = Fiber.from_js(c_fib.share())
+    if f_obj.fid >= 0 {
+        rid = f_obj.root_id
+    }
+    var iid = _includes.len()
+    var commit_fn = inc_cb("inc_method_commit", iid, JsVal.of_undefined())
+    var ctx = Context { js_val: ctx_js.share(), root_id: rid }
+    var tree = EntryTree.with_commit(ctx, commit_fn.share())
+    var tj = tree.js_val.share()
+    var tctx_js = tj.get_str("ctx")
+
+    // Derive enableLogs from config or parent tree
+    var en_logs = false
+    var cfg_el = config.get_str("enableLogs")
+    if cfg_el.tag() != JS_UNDEFINED {
+        en_logs = is_truthy(cfg_el)
+    } else if !is_nullable(c_fib.share()) {
+        var fe = f_obj.entry()
+        if !is_nullable(fe.share()) {
+            var ptree = fe.get_str("parent").get_str("tree")
+            var pel = ptree.get_str("enableLogs")
+            if pel.tag() != JS_UNDEFINED {
+                en_logs = is_truthy(pel)
+            }
+        }
+    }
+    tree.set_enable_logs(en_logs)
+
+    var cfg_path = ""
+    var cp_v = config.get_str("path")
+    if cp_v.tag() == JS_STR {
+        cfg_path = cp_v.as_str()
+    }
+    var cur_base = proxy_get(tctx_js.share(), JsKey.str("baseUrl"), tctx_js.share())
+    var filename = resolve_include_filename(cfg_path, cur_base)
+    var ext_s = path_extname(filename.clone())
+    var mtype = resolve_media_type(ext_s.clone())
+    if mtype == "" {
+        throw_plain_error("Error", "extension \"" + ext_s + "\" not supported")
+    }
+    var next_base = include_parent_base_url(filename.clone())
+    var _sb = proxy_set(tctx_js.share(), JsKey.str("baseUrl"), JsVal.of_str(next_base), tctx_js.share())
+
+    var journal = create_journal()
+    var store_js = tree.store()
+    var root_js = tree.root().js_val
+
+    var rec dynamic = {
+        "js_val": tj.share().raw,
+        "ctx_js": tctx_js.share().raw,
+        "root_id": rid,
+        "tid": tree.tid,
+        "store_js": store_js.share().raw,
+        "root_js": root_js.share().raw,
+        "config_js": config.share().raw,
+        "filename": filename.clone(),
+        "media_type": mtype,
+        "has_cache": false,
+        "cache_content": "",
+        "cache_data_js": JsVal.of_undefined().raw,
+        "journal_js": journal.share().raw,
+        "anonymous_js": JsVal.of_object_null_proto().raw,
+        "dirty_read": false,
+        "dirty_write": false,
+        "draining_js": JsVal.of_undefined().raw,
+        "has_pending_tree": false,
+        "pending_tree_js": JsVal.of_undefined().raw,
+        "apply_task_js": JsVal.of_undefined().raw,
+        "disposed": false,
+        "seq": 0,
+        "persistence_error_js": JsVal.of_undefined().raw
+    }
+    _includes.push(rec.move)
+
+    var used_cb = inc_cb("inc_store_used", iid, JsVal.of_undefined())
+    ensure_insert_ids(config.get_str("patches"), used_cb)
+
+    var ev_svc = proxy_get(ctx_js.share(), JsKey.str("events"), ctx_js.share())
+    var on_fn = proxy_get(ev_svc.share(), JsKey.str("on"), ev_svc.share())
+    var on_args = List<JsVal>.new()
+    on_args.push(JsVal.of_str("internal/update"))
+    on_args.push(inc_cb("inc_on_update", iid, JsVal.of_undefined()))
+    var _on_disp = proxy_apply(on_fn, ev_svc, on_args)
+
+    // Attach Include identity, fields, prototype & methods onto `tj` (the EntryTree object)
+    // so `entry.subtree === includeInstance` and `tree_id_of_js(include) == tree.tid`.
+    if _inc_ctor_box.len() > 0 {
+        var proto = _inc_ctor_box.get(0).get_str("prototype")
+        tj.set_proto(proto)
+    }
+    tj.set_str("__iid", JsVal.of_int(iid))
+    tj.set_str("filename", JsVal.of_str(filename))
+    tj.set_str("config", config)
+    tj.set_str("commit", commit_fn)
+    tj.set_str("stop", inc_cb("inc_method_stop", iid, JsVal.of_undefined()))
+    tj.set_str("flush", inc_cb("inc_method_flush", iid, JsVal.of_undefined()))
+    tj.set_str("refresh", inc_cb("inc_method_refresh", iid, JsVal.of_undefined()))
+    return tj
+}
+
+fn inc_op_on_update(iid int, args List<JsVal>) JsVal {
+    var next_cfg = args.get(0).share()
+    var next_fn = args.get(1).share()
+    var rec dynamic = _includes.get(iid)
+    var old_cfg = JsVal { raw: rec.config_js }
+    var old_p = old_cfg.get_str("path")
+    var new_p = next_cfg.get_str("path")
+    if old_p.tag() != new_p.tag() || (old_p.tag() == JS_STR && old_p.as_str() != new_p.as_str()) {
+        return proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    rec.config_js = next_cfg.raw
+    var tj = JsVal { raw: rec.js_val }
+    tj.set_str("config", next_cfg.share())
+    ensure_insert_ids(next_cfg.get_str("patches"), inc_cb("inc_store_used", iid, JsVal.of_undefined()))
+    inc_schedule_apply_impl(iid)
+    return JsVal { raw: rec.apply_task_js }
+}
+
+fn inc_op_aiter_next(iid int, box JsVal) JsVal {
+    var step = box.get_str("step").as_int()
+    if step == 0 {
+        box.set_str("step", JsVal.of_int(1))
+        var rp = inc_read_impl(iid)
+        return fast_then(rp, "inc_init_step0_ok", "inc_init_step0_err", iid, JsVal.of_undefined())
+    }
+    if step == 1 {
+        box.set_str("step", JsVal.of_int(2))
+        var rec dynamic = _includes.get(iid)
+        var at = JsVal { raw: rec.apply_task_js }
+        return fast_then(at, "inc_init_done", "", iid, JsVal.of_undefined())
+    }
+    var d2 = JsVal.of_object()
+    d2.set_str("value", JsVal.of_undefined())
+    d2.set_str("done", JsVal.of_bool(true))
+    return promise_resolve(d2)
+}
+
+fn inc_op_init_step0_err(iid int, args List<JsVal>) JsVal {
+    var err = args.get(0).share()
+    var cause = JsVal.of_undefined()
+    if ConfigFileError.is_instance(err.share()) && err.get_str("stage").as_str() == "read" {
+        cause = err.get_str("cause")
+    }
+    if !is_enoent(cause) {
+        throw_js_val(err)
+    }
+    var rec dynamic = _includes.get(iid)
+    var cfg = JsVal { raw: rec.config_js }
+    var init_arr = cfg.get_str("initial")
+    if is_nullable(init_arr.share()) || init_arr.is_falsy() {
+        var fname Str = rec.filename
+        throw_plain_error("Error", "config file not found: " + fname)
+    }
+    var initial = clone(init_arr)
+    ensure_ids(initial.share(), inc_cb("inc_store_used", iid, JsVal.of_undefined()))
+    var dtxt = inc_dump(iid, initial)
+    var wtp = inc_write_text_impl(iid, dtxt, false, "")
+    return fast_then(wtp, "inc_init_reread", "", iid, JsVal.of_undefined())
+}
+
+fn inc_op_read_got_content(iid int, args List<JsVal>) JsVal {
+    var content = args.get(0).as_str()
+    var rec dynamic = _includes.get(iid)
+    var has_cache bool = rec.has_cache
+    var prev_content Str = rec.cache_content
+    if has_cache && content == prev_content {
+        return JsVal.of_undefined()
+    }
+    var data = inc_parse(iid, content.clone())
+    inc_assign_ids_impl(iid, data.share())
+
+    var journal_cur = JsVal { raw: rec.journal_js }
+    var has_journal = journal_cur.own_enumerable_string_keys().len() > 0
+    if has_cache && has_journal {
+        var cfg = JsVal { raw: rec.config_js }
+        var patches = cfg.get_str("patches")
+        if is_nullable(patches.share()) {
+            patches = JsVal.of_array()
+        }
+        var pidx = PatchIndex.new(patches)
+        var pbox = JsVal.of_object()
+        pbox.set_str("patches", pidx.patches)
+        pbox.set_str("keys_map", pidx.keys_map)
+        pbox.set_str("inserts_map", pidx.inserts_map)
+        var fo_cb = inc_cb("inc_patch_file_owned", iid, pbox)
+        var base_map = flatten(JsVal { raw: rec.cache_data_js }, JsVal.of_null(), JsVal.of_undefined())
+        var their_map = flatten(data.share(), JsVal.of_null(), JsVal.of_undefined())
+        var conflicts = reconcile(journal_cur.share(), base_map, their_map, fo_cb)
+        var ci = 0
+        while ci < conflicts.arr_len() {
+            var c = conflicts.arr_get(ci)
+            var eargs = List<JsVal>.new()
+            eargs.push(JsVal.of_str("config conflict in %C: entry %C %s; file wins"))
+            eargs.push(JsVal.of_str(rec.filename))
+            eargs.push(c.get_str("id"))
+            eargs.push(c.get_str("reason"))
+            ctx_logger_error(JsVal { raw: rec.ctx_js }, eargs)
+            ci = ci + 1
+        }
+    }
+    rec.has_cache = true
+    rec.cache_content = content
+    rec.cache_data_js = data.raw
+    inc_schedule_apply_impl(iid)
+    if has_journal {
+        rec.dirty_write = true
+    }
+    return JsVal.of_undefined()
+}
+
+fn inc_op_patch_file_owned(box JsVal, args List<JsVal>) JsVal {
+    var pidx = PatchIndex {
+        patches: box.get_str("patches"),
+        keys_map: box.get_str("keys_map"),
+        inserts_map: box.get_str("inserts_map")
+    }
+    var id_s = args.get(0).as_str()
+    var k_v = JsVal.of_null()
+    if args.len() > 1 { k_v = args.get(1).share() }
+    return JsVal.of_bool(pidx.file_owned(id_s, k_v))
+}
+
+fn inc_op_write_checked_current(iid int, current JsVal) JsVal {
+    var rec dynamic = _includes.get(iid)
+    var journal = JsVal { raw: rec.journal_js }
+    var jcount = journal.own_enumerable_string_keys().len()
+    if current.tag() == JS_UNDEFINED {
+        var wargs = List<JsVal>.new()
+        wargs.push(JsVal.of_str("config file %C is missing, %d pending change(s) kept in memory"))
+        wargs.push(JsVal.of_str(rec.filename))
+        wargs.push(JsVal.of_int(jcount))
+        ctx_logger_warn(JsVal { raw: rec.ctx_js }, wargs)
+        return JsVal.of_undefined()
+    }
+    var cache_c Str = rec.cache_content
+    if current.as_str() != cache_c {
+        rec.dirty_read = true
+        rec.dirty_write = true
+        return JsVal.of_undefined()
+    }
+    var batch = journal.share()
+    rec.journal_js = create_journal().raw
+    var data = clone(JsVal { raw: rec.cache_data_js })
+    var cfg = JsVal { raw: rec.config_js }
+    var old_patches = cfg.get_str("patches")
+    if is_nullable(old_patches.share()) {
+        old_patches = JsVal.of_array()
+    }
+    var patches = clone(old_patches)
+    var warn_cb = inc_cb("inc_warn", iid, JsVal.of_undefined())
+    if route_journal(batch.share(), data.share(), patches.share(), warn_cb) {
+        var next_cfg = clone(cfg.share())
+        next_cfg.set_str("patches", patches)
+        rec.config_js = next_cfg.raw
+        var tj = JsVal { raw: rec.js_val }
+        tj.set_str("config", next_cfg.share())
+        var cctx = JsVal { raw: rec.ctx_js }
+        var cfib = proxy_get(cctx.share(), JsKey.str("fiber"), cctx.share())
+        var cent = proxy_get(cfib.share(), JsKey.str("entry"), cfib.share())
+        if !is_nullable(cent.share()) {
+            var uok = false
+            var uerr = JsVal.of_undefined()
+            var uthrew = false
+            try {
+                var up = promise_resolve(Fiber.from_js(cfib).update(next_cfg, false))
+                var _uc = fast_then(up, "", "inc_log_ctx_err", iid, JsVal.of_undefined())
+                uok = true
+            } catch ue {
+                uthrew = true
+                uerr = take_thrown_val(ue)
+            }
+            if uthrew {
+                var l1 = List<JsVal>.new()
+                l1.push(uerr)
+                ctx_logger_error(cctx, l1)
+            }
+            var _uunused = uok
+        } else {
+            var wargs2 = List<JsVal>.new()
+            wargs2.push(JsVal.of_str("patches of %C changed at runtime but cannot be persisted"))
+            wargs2.push(JsVal.of_str(rec.filename))
+            ctx_logger_warn(cctx, wargs2)
+        }
+    }
+    if deep_equal(data.share(), JsVal { raw: rec.cache_data_js }, false) {
+        inc_schedule_apply_impl(iid)
+        return JsVal.of_undefined()
+    }
+    var text = inc_dump(iid, data.share())
+    var wbox = JsVal.of_object()
+    wbox.set_str("batch", batch)
+    wbox.set_str("text", JsVal.of_str(text))
+    wbox.set_str("data", data)
+    var ap = host_call_access(rec.filename, W_OK)
+    return fast_then(ap, "inc_write_after_access", "inc_write_access_err", iid, wbox)
+}
+
+fn inc_op_write_access_err(iid int, box JsVal) JsVal {
+    sync_journal_restore(box.get_str("batch"), iid)
+    var rec dynamic = _includes.get(iid)
+    var jsz = JsVal { raw: rec.journal_js }.own_enumerable_string_keys().len()
+    var wargs = List<JsVal>.new()
+    wargs.push(JsVal.of_str("config file %C is read-only, %d pending change(s) kept in memory"))
+    wargs.push(JsVal.of_str(rec.filename))
+    wargs.push(JsVal.of_int(jsz))
+    ctx_logger_warn(JsVal { raw: rec.ctx_js }, wargs)
+    return JsVal.of_undefined()
+}
+
+fn inc_op_write_text_err(iid int, box JsVal, err JsVal) JsVal {
+    sync_journal_restore(box.get_str("batch"), iid)
+    var rec dynamic = _includes.get(iid)
+    if is_stale_write_error(err.share()) {
+        rec.dirty_read = true
+        rec.dirty_write = true
+        return JsVal.of_undefined()
+    }
+    var jsz = JsVal { raw: rec.journal_js }.own_enumerable_string_keys().len()
+    var wargs = List<JsVal>.new()
+    wargs.push(JsVal.of_str("failed to write config file %C, %d pending change(s) kept in memory"))
+    wargs.push(JsVal.of_str(rec.filename))
+    wargs.push(JsVal.of_int(jsz))
+    ctx_logger_warn(JsVal { raw: rec.ctx_js }, wargs)
+    throw_js_val(err)
+    return JsVal.of_undefined()
+}
+
+fn inc_op_wt_do_rename(iid int, box JsVal) JsVal {
+    var rec dynamic = _includes.get(iid)
+    var rnp = host_call_rename(box.get_str("tmp").as_str(), rec.filename)
+    return fast_then(rnp, "inc_wt_done", "inc_wt_rename_err", iid, box)
+}
+
+fn inc_op_wt_cleanup_err(box JsVal, err JsVal) JsVal {
+    var _rm = host_call_rm(box.get_str("tmp").as_str())
+    throw_js_val(err)
+    return JsVal.of_undefined()
+}
+
+fn inc_op_wt_check_expected(iid int, box JsVal, cur JsVal) JsVal {
+    var exp = box.get_str("expected").as_str()
+    if cur.tag() != JS_STR || cur.as_str() != exp {
+        return inc_op_wt_cleanup_err(box, make_stale_write_error())
+    }
+    return inc_op_wt_do_rename(iid, box)
+}
+
+fn inc_op_wt_rename_err(iid int, box JsVal, err JsVal) JsVal {
+    var att = box.get_str("attempt").as_int()
+    if att >= RENAME_RETRIES || !is_transient_rename_error(err.share()) {
+        return inc_op_wt_cleanup_err(box, err)
+    }
+    box.set_str("attempt", JsVal.of_int(att + 1))
+    var sp = host_call_sleep(RENAME_BACKOFF * (att + 1))
+    return fast_then(sp, "inc_wt_loop", "inc_wt_cleanup_err", iid, box)
+}
+
+fn inc_op_loop_read_err(iid int, rerr JsVal) JsVal {
+    var rec dynamic = _includes.get(iid)
+    rec.persistence_error_js = rerr.raw
+    var wargs = List<JsVal>.new()
+    wargs.push(rerr)
+    ctx_logger_warn(JsVal { raw: rec.ctx_js }, wargs)
+    var dr_again bool = rec.dirty_read
+    if dr_again {
+        return inc_loop_step(iid)
+    }
+    return JsVal.of_undefined()
+}
+
+fn inc_op_loop_write_err(iid int, werr JsVal) JsVal {
+    var rec dynamic = _includes.get(iid)
+    rec.persistence_error_js = werr.raw
+    var eargs = List<JsVal>.new()
+    eargs.push(werr)
+    ctx_logger_error(JsVal { raw: rec.ctx_js }, eargs)
+    return inc_loop_step(iid)
+}
+
+fn inc_op_stop_root(iid int, rethrow bool, args List<JsVal>) JsVal {
+    var rec dynamic = _includes.get(iid)
+    var root_grp = JsVal { raw: rec.root_js }
+    var stop_fn = root_grp.get_str("stop")
+    if stop_fn.tag() == JS_FUNC {
+        var _us = proxy_apply(stop_fn, root_grp, List<JsVal>.new())
+    }
+    if rethrow {
+        throw_js_val(args.get(0).share())
+    }
+    return JsVal.of_undefined()
+}
+
+fn dispatch_inc_op(op Str, iid int, box JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "inc_ctor" {
+        var ctx_js = args.get(0).share()
+        var cfg = JsVal.of_object()
+        if args.len() > 1 && is_object(args.get(1).share()) {
+            cfg = args.get(1).share()
+        }
+        return inc_construct(this_arg, ctx_js, cfg)
+    }
+    if op == "inc_store_used" {
+        var rec dynamic = _includes.get(iid)
+        var store = JsVal { raw: rec.store_js }
+        return JsVal.of_bool(!is_nullable(store.prop_own_value(JsKey.str(args.get(0).as_str()))))
+    }
+    if op == "inc_warn" {
+        loader_warn_impl(iid, args)
+        return JsVal.of_undefined()
+    }
+    if op == "inc_on_update" {
+        return inc_op_on_update(iid, args)
+    }
+    if op == "inc_init_gen" {
+        var gbox = JsVal.of_object()
+        gbox.set_str("step", JsVal.of_int(0))
+        var gen_obj = JsVal.of_object()
+        gen_obj.set_prop(JsKey.sym(sym_async_iterator()), inc_cb("inc_aiter", inc_id_of_js(this_arg), gbox))
+        return gen_obj
+    }
+    if op == "inc_aiter" {
+        var iter = JsVal.of_object()
+        iter.set_str("next", inc_cb("inc_aiter_next", iid, box))
+        return iter
+    }
+    if op == "inc_aiter_next" {
+        return inc_op_aiter_next(iid, box)
+    }
+    if op == "inc_init_step0_ok" {
+        var r0 = JsVal.of_object()
+        r0.set_str("value", inc_cb("inc_method_stop", iid, JsVal.of_undefined()))
+        r0.set_str("done", JsVal.of_bool(false))
+        return r0
+    }
+    if op == "inc_init_step0_err" {
+        return inc_op_init_step0_err(iid, args)
+    }
+    if op == "inc_init_reread" {
+        return fast_then(inc_read_impl(iid), "inc_init_step0_ok", "", iid, JsVal.of_undefined())
+    }
+    if op == "inc_init_done" {
+        var d = JsVal.of_object()
+        d.set_str("value", JsVal.of_undefined())
+        d.set_str("done", JsVal.of_bool(true))
+        return d
+    }
+    if op == "inc_method_stop" || op == "inc_proto_stop" {
+        var tid = iid
+        if tid < 0 { tid = inc_id_of_js(this_arg) }
+        return inc_stop_impl(tid)
+    }
+    if op == "inc_method_flush" || op == "inc_proto_flush" {
+        var tid = iid
+        if tid < 0 { tid = inc_id_of_js(this_arg) }
+        return inc_flush_impl(tid)
+    }
+    if op == "inc_method_refresh" || op == "inc_proto_refresh" {
+        var tid = iid
+        if tid < 0 { tid = inc_id_of_js(this_arg) }
+        return inc_refresh_impl(tid)
+    }
+    if op == "inc_method_commit" {
+        var tid = iid
+        if tid < 0 { tid = inc_id_of_js(this_arg) }
+        inc_commit_impl(tid, args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "inc_read_read_err" {
+        var rec dynamic = _includes.get(iid)
+        var fname Str = rec.filename
+        var cerr = ConfigFileError.new("read", fname, args.get(0).share())
+        throw_js_val(cerr.js_val)
+        return JsVal.of_undefined()
+    }
+    if op == "inc_read_got_content" {
+        return inc_op_read_got_content(iid, args)
+    }
+    if op == "inc_patch_file_owned" {
+        return inc_op_patch_file_owned(box, args)
+    }
+    if op == "inc_write_read_err" {
+        var e = args.get(0).share()
+        if is_enoent(e.share()) {
+            return inc_op_write_checked_current(iid, JsVal.of_undefined())
+        }
+        throw_js_val(e)
+        return JsVal.of_undefined()
+    }
+    if op == "inc_write_checked_current" {
+        return inc_op_write_checked_current(iid, args.get(0).share())
+    }
+    if op == "inc_log_ctx_err" {
+        var rec dynamic = _includes.get(iid)
+        var l1 = List<JsVal>.new()
+        l1.push(args.get(0).share())
+        ctx_logger_error(JsVal { raw: rec.ctx_js }, l1)
+        return JsVal.of_undefined()
+    }
+    if op == "inc_write_access_err" {
+        return inc_op_write_access_err(iid, box)
+    }
+    if op == "inc_write_after_access" {
+        var rec dynamic = _includes.get(iid)
+        var exp Str = rec.cache_content
+        var wtp = inc_write_text_impl(iid, box.get_str("text").as_str(), true, exp)
+        return fast_then(wtp, "inc_write_committed", "inc_write_text_err", iid, box)
+    }
+    if op == "inc_write_committed" {
+        var rec dynamic = _includes.get(iid)
+        rec.cache_content = box.get_str("text").as_str()
+        rec.cache_data_js = box.get_str("data").raw
+        inc_schedule_apply_impl(iid)
+        return JsVal.of_undefined()
+    }
+    if op == "inc_write_text_err" {
+        return inc_op_write_text_err(iid, box, args.get(0).share())
+    }
+    if op == "inc_wt_loop" {
+        return inc_wt_attempt_step(iid, box)
+    }
+    if op == "inc_wt_read_err" {
+        var e = args.get(0).share()
+        if is_enoent(e.share()) {
+            return inc_op_wt_check_expected(iid, box, JsVal.of_undefined())
+        }
+        return inc_op_wt_cleanup_err(box, e)
+    }
+    if op == "inc_wt_check_expected" {
+        return inc_op_wt_check_expected(iid, box, args.get(0).share())
+    }
+    if op == "inc_wt_do_rename" {
+        return inc_op_wt_do_rename(iid, box)
+    }
+    if op == "inc_wt_done" {
+        return JsVal.of_undefined()
+    }
+    if op == "inc_wt_rename_err" {
+        return inc_op_wt_rename_err(iid, box, args.get(0).share())
+    }
+    if op == "inc_wt_cleanup_err" {
+        return inc_op_wt_cleanup_err(box, args.get(0).share())
+    }
+    if op == "inc_drain_start" {
+        return inc_loop_step(iid)
+    }
+    if op == "inc_apply_loop_next" {
+        return inc_run_apply_loop(iid)
+    }
+    if op == "inc_clear_apply_task" {
+        var rec dynamic = _includes.get(iid)
+        rec.apply_task_js = JsVal.of_undefined().raw
+        return JsVal.of_undefined()
+    }
+    if op == "inc_clear_apply_task_rethrow" {
+        var rec dynamic = _includes.get(iid)
+        rec.apply_task_js = JsVal.of_undefined().raw
+        throw_js_val(args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "inc_clear_draining" {
+        var rec dynamic = _includes.get(iid)
+        rec.draining_js = JsVal.of_undefined().raw
+        return JsVal.of_undefined()
+    }
+    if op == "inc_loop_read_err" {
+        return inc_op_loop_read_err(iid, args.get(0).share())
+    }
+    if op == "inc_loop_write_err" {
+        return inc_op_loop_write_err(iid, args.get(0).share())
+    }
+    if op == "inc_loop_cont" {
+        return inc_loop_step(iid)
+    }
+    if op == "inc_flush_wait" {
+        return inc_flush_wait_step(iid)
+    }
+    if op == "inc_stop_root" || op == "inc_stop_root_err" {
+        return inc_op_stop_root(iid, op == "inc_stop_root_err", args)
+    }
+    return JsVal.of_undefined()
+}
+
+/// Shared patch semantics used by config dumps and mounting.
+pub fn apply_entry_patches(data JsVal, patches JsVal, warn_fn JsVal) JsVal {
+    return apply_patches(data, patches, warn_fn)
+}
+
+/// Cordis `Include` plugin class (`static inject = ['loader']`, `static [EntryGroup.key] = true`).
+pub type Include {
+    pub iid int
+    pub js_val JsVal
+
+    static fn ctor() JsVal {
+        if _inc_ctor_box.len() == 0 {
+            var proto = JsVal.of_object()
+            proto.set_prop(JsKey.sym(sym_init()), inc_cb("inc_init_gen", -1, JsVal.of_undefined()))
+            proto.set_str("stop", inc_cb("inc_proto_stop", -1, JsVal.of_undefined()))
+            proto.set_str("flush", inc_cb("inc_proto_flush", -1, JsVal.of_undefined()))
+            proto.set_str("refresh", inc_cb("inc_proto_refresh", -1, JsVal.of_undefined()))
+            proto.set_str("commit", inc_cb("inc_method_commit", -1, JsVal.of_undefined()))
+
+            var ctor = register_js_function("Include", 5, true, proto.share(), IncCallable {
+                op: "inc_ctor",
+                iid: -1,
+                box: JsVal.of_undefined()
+            })
+            proto.set_str("constructor", ctor.share())
+            var inj = JsVal.of_array()
+            inj.arr_push(JsVal.of_str("loader"))
+            ctor.set_str("inject", inj)
+            ctor.set_prop(JsKey.sym(entry_group_key()), JsVal.of_bool(true))
+            _inc_ctor_box.push(ctor.move)
+        }
+        return _inc_ctor_box.get(0).share()
+    }
+
+    static fn from_js(v JsVal) Include {
+        return Include { iid: inc_id_of_js(v.share()), js_val: v }
+    }
+
+    fn flush() JsVal {
+        return inc_flush_impl(.iid)
+    }
+
+    fn refresh() JsVal {
+        return inc_refresh_impl(.iid)
+    }
+
+    fn stop() JsVal {
+        return inc_stop_impl(.iid)
+    }
+
+    fn store() JsVal {
+        var rec dynamic = _includes.get(.iid)
+        return JsVal { raw: rec.store_js }
+    }
+
+    fn update(id Str, options JsVal) JsVal {
+        var t = EntryTree.from_js(.js_val.share())
+        return t.update(id, options, false, "", false, 0)
+    }
+
+    fn create(options JsVal) JsVal {
+        var t = EntryTree.from_js(.js_val.share())
+        return t.create(options, false, "", false, 0)
+    }
+
+    fn filename() Str {
+        var rec dynamic = _includes.get(.iid)
+        return rec.filename
+    }
+}

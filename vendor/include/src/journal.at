@@ -1,0 +1,570 @@
+// Pure Auto Cordis Include journal helpers mirrored from deepseek-harness
+// `vendor/include/src/journal.ts` (blob 7b52685ce953fd34c7240905b06be30c39155aed)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.deep_equal
+use cosmokit.index.is_nullable
+use cosmokit.index.omit
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn is_truthy(v JsVal) bool {
+    if v.is_falsy() {
+        return false
+    }
+    return true
+}
+
+fn str_list_has(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).clone() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn clamp_index(pos int, length int) int {
+    if pos < 0 {
+        return 0
+    }
+    if pos > length {
+        return length
+    }
+    return pos
+}
+
+fn js_arr_insert_at(arr JsVal, index int, item JsVal) void {
+    var pos = clamp_index(index, arr.arr_len())
+    var n = arr.arr_len()
+    arr.arr_push(item.share())
+    var i = n
+    while i > pos {
+        arr.arr_set(i, arr.arr_get(i - 1))
+        i = i - 1
+    }
+    arr.arr_set(pos, item)
+}
+
+fn js_arr_index_of_ref(arr JsVal, item JsVal) int {
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        if arr.arr_get(i).same_ref(item.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn invoke_warn(warn_fn JsVal, fmt Str, args List<JsVal>) void {
+    if warn_fn.tag() != JS_FUNC {
+        return
+    }
+    var call_args = List<JsVal>.new()
+    call_args.push(JsVal.of_str(fmt))
+    var i = 0
+    while i < args.len() {
+        call_args.push(args.get(i).share())
+        i = i + 1
+    }
+    var _u = proxy_apply(warn_fn, JsVal.of_undefined(), call_args)
+}
+
+fn copy_own_changes_into(dst JsVal, src JsVal) void {
+    if src.tag() != JS_OBJECT && src.tag() != JS_FUNC {
+        return
+    }
+    var ks = src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        var kv = src.prop_own_value(JsKey.str(k.clone()))
+        dst.set_str(k, kv)
+        i = i + 1
+    }
+}
+
+/// Create a new insertion-ordered `Journal` container (`Map<string, JournalRecord>`).
+pub fn create_journal() JsVal {
+    return JsVal.of_object_null_proto()
+}
+
+/// Build a `JournalRecord.Remove`.
+pub fn make_remove_record() JsVal {
+    var rec = JsVal.of_object()
+    rec.set_str("kind", JsVal.of_str("remove"))
+    return rec
+}
+
+/// Build a `JournalRecord.Upsert`.
+pub fn make_upsert_record(created bool, parent JsVal, position int, changes JsVal) JsVal {
+    var rec = JsVal.of_object()
+    rec.set_str("kind", JsVal.of_str("upsert"))
+    rec.set_str("created", JsVal.of_bool(created))
+    rec.set_str("parent", parent)
+    rec.set_str("position", JsVal.of_int(position))
+    rec.set_str("changes", changes)
+    return rec
+}
+
+/// Compute per-key delta from `legacy` to `options` ignoring `'id'`; deletions become explicit `undefined` keys.
+pub fn diff_options(legacy JsVal, options JsVal) JsVal {
+    var changes = JsVal.of_object()
+    var seen = List<Str>.new()
+    if !is_nullable(legacy.share()) {
+        var lks = legacy.own_enumerable_string_keys()
+        var li = 0
+        while li < lks.len() {
+            var lk = lks.get(li).clone()
+            if !str_list_has(seen, lk.clone()) {
+                seen.push(lk.move)
+            }
+            li = li + 1
+        }
+    }
+    if !is_nullable(options.share()) {
+        var oks = options.own_enumerable_string_keys()
+        var oi = 0
+        while oi < oks.len() {
+            var ok = oks.get(oi).clone()
+            if !str_list_has(seen, ok.clone()) {
+                seen.push(ok.move)
+            }
+            oi = oi + 1
+        }
+    }
+    var i = 0
+    while i < seen.len() {
+        var key = seen.get(i).clone()
+        if key != "id" {
+            var lv = proxy_get(legacy.share(), JsKey.str(key.clone()), legacy.share())
+            var ov = proxy_get(options.share(), JsKey.str(key.clone()), options.share())
+            if !deep_equal(lv, ov.share(), false) {
+                changes.set_str(key, ov)
+            }
+        }
+        i = i + 1
+    }
+    return changes
+}
+
+/// Fold a later `JournalRecord` into an earlier one for the same entry.
+pub fn merge_records(older JsVal, newer JsVal) JsVal {
+    if is_nullable(older.share()) {
+        return newer
+    }
+    var n_kind = newer.get_str("kind").as_str()
+    var o_kind = older.get_str("kind").as_str()
+    if n_kind == "remove" {
+        if o_kind == "upsert" {
+            var o_created = older.get_str("created")
+            if is_truthy(o_created) {
+                return JsVal.of_undefined()
+            }
+        }
+        return newer
+    }
+    if o_kind == "remove" {
+        var merged_changes = JsVal.of_object()
+        copy_own_changes_into(merged_changes.share(), newer.get_str("changes"))
+        return make_upsert_record(false, newer.get_str("parent"), newer.get_str("position").as_int(), merged_changes)
+    }
+    var n_parent = newer.get_str("parent")
+    var relocated = n_parent.tag() != JS_UNDEFINED
+    var final_parent = older.get_str("parent")
+    var final_pos = older.get_str("position").as_int()
+    if relocated {
+        final_parent = n_parent.share()
+        final_pos = newer.get_str("position").as_int()
+    }
+    var merged = JsVal.of_object()
+    copy_own_changes_into(merged.share(), older.get_str("changes"))
+    copy_own_changes_into(merged.share(), newer.get_str("changes"))
+    var oc_v = older.get_str("created")
+    var created_flag = is_truthy(oc_v)
+    return make_upsert_record(created_flag, final_parent, final_pos, merged)
+}
+
+/// Merge `rec` into `journal` for entry `id`, removing the key when `merge_records` returns `undefined`.
+pub fn merge(journal JsVal, id Str, rec JsVal) void {
+    var k = JsKey.str(id.clone())
+    var older = journal.prop_own_value(k)
+    var merged = merge_records(older, rec)
+    if merged.tag() == JS_UNDEFINED {
+        var _d = journal.delete_own(JsKey.str(id))
+    } else {
+        journal.set_str(id, merged)
+    }
+}
+
+/// Record a loader `EntryChange` into `journal` under owning `parent` (`null` or group id string).
+pub fn record(journal JsVal, change JsVal, parent JsVal) void {
+    var id = change.get_str("id").as_str()
+    var options = change.get_str("options")
+    var legacy = change.get_str("legacy")
+    if is_nullable(options.share()) {
+        merge(journal, id, make_remove_record())
+        return
+    }
+    var grp = change.get_str("group")
+    var gdata = grp.get_str("data")
+    var position = js_arr_index_of_ref(gdata, options.share())
+    if is_nullable(legacy.share()) {
+        var omit_keys = List<JsKey>.new()
+        omit_keys.push(JsKey.str("id"))
+        var clean_changes = omit(options.share(), true, omit_keys)
+        merge(journal, id, make_upsert_record(true, parent, position, clean_changes))
+        return
+    }
+    var from_v = change.get_str("from")
+    var parent_v = JsVal.of_undefined()
+    if is_truthy(from_v) {
+        parent_v = parent.share()
+    }
+    var delta = diff_options(legacy, options)
+    merge(journal, id, make_upsert_record(false, parent_v, position, delta))
+}
+
+fn flatten_into(data JsVal, parent JsVal, result JsVal) void {
+    if !is_arr_val(data.share()) {
+        return
+    }
+    var n = data.arr_len()
+    var pos = 0
+    while pos < n {
+        var options = data.arr_get(pos)
+        var id_v = options.get_str("id")
+        if id_v.tag() == JS_STR && id_v.as_str() != "" {
+            var fe = JsVal.of_object()
+            fe.set_str("parent", parent.share())
+            fe.set_str("position", JsVal.of_int(pos))
+            fe.set_str("options", options.share())
+            fe.set_str("list", data.share())
+            result.set_str(id_v.as_str(), fe)
+        }
+        var is_grp = options.get_str("group")
+        if is_truthy(is_grp) {
+            var cfg = options.get_str("config")
+            if is_arr_val(cfg.share()) {
+                var next_parent = JsVal.of_null()
+                if id_v.tag() == JS_STR && id_v.as_str() != "" {
+                    next_parent = JsVal.of_str(id_v.as_str())
+                }
+                flatten_into(cfg, next_parent, result)
+            }
+        }
+        pos = pos + 1
+    }
+}
+
+/// Index every entry (including nested group members) by id.
+pub fn flatten(data JsVal, parent JsVal, result JsVal) JsVal {
+    var par_v = parent.share()
+    if par_v.tag() == JS_UNDEFINED {
+        par_v = JsVal.of_null()
+    }
+    var res_v = result.share()
+    if is_nullable(res_v.share()) {
+        res_v = JsVal.of_object_null_proto()
+    }
+    flatten_into(data, par_v, res_v.share())
+    return res_v
+}
+
+/// Apply `changes` object onto `options`, deleting keys mapped to `undefined` when permitted by optional `filter`.
+pub fn apply_changes(options JsVal, changes JsVal, filter_fn JsVal) void {
+    if is_nullable(changes.share()) {
+        return
+    }
+    var has_filter = filter_fn.tag() == JS_FUNC
+    var ks = changes.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var key = ks.get(i).clone()
+        var allowed = true
+        if has_filter {
+            var fargs = List<JsVal>.new()
+            fargs.push(JsVal.of_str(key.clone()))
+            var fv = proxy_apply(filter_fn.share(), JsVal.of_undefined(), fargs)
+            allowed = is_truthy(fv)
+        }
+        if allowed {
+            var val = changes.prop_own_value(JsKey.str(key.clone()))
+            if val.tag() == JS_UNDEFINED {
+                var _d = options.delete_own(JsKey.str(key))
+            } else {
+                options.set_str(key, val)
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// Remove entry `id` from its containing list in `data` and return its options object (or `undefined`).
+pub fn detach(data JsVal, id Str) JsVal {
+    var map = flatten(data, JsVal.of_null(), JsVal.of_undefined())
+    var flat = map.prop_own_value(JsKey.str(id))
+    if is_nullable(flat.share()) {
+        return JsVal.of_undefined()
+    }
+    var list = flat.get_str("list")
+    var opt = flat.get_str("options")
+    var idx = js_arr_index_of_ref(list.share(), opt.share())
+    if idx >= 0 {
+        list.arr_splice_remove_one(idx)
+    }
+    return opt
+}
+
+/// Insert `options` under `parent` (`null` or group id) clamped to `[0, list.length]`.
+pub fn place(data JsVal, options JsVal, parent JsVal, position int) bool {
+    var list = data.share()
+    if parent.tag() != JS_NULL {
+        var p_str = ""
+        if parent.tag() == JS_STR {
+            p_str = parent.as_str()
+        }
+        var map = flatten(data.share(), JsVal.of_null(), JsVal.of_undefined())
+        var group = map.prop_own_value(JsKey.str(p_str))
+        if is_nullable(group.share()) {
+            return false
+        }
+        var gopt = group.get_str("options")
+        var is_grp = gopt.get_str("group")
+        if is_grp.is_falsy() {
+            return false
+        }
+        var cfg = gopt.get_str("config")
+        if is_nullable(cfg.share()) || !is_arr_val(cfg.share()) {
+            cfg = JsVal.of_array()
+            gopt.set_str("config", cfg.share())
+        }
+        list = cfg
+    }
+    js_arr_insert_at(list, position, options)
+    return true
+}
+
+fn make_key_filter_proxy(filter_fn JsVal, id Str) JsVal {
+    // Call `filter_fn(id, key)` when applying `apply_changes` inside `apply_journal`.
+    return filter_fn
+}
+
+fn apply_changes_with_id_filter(options JsVal, changes JsVal, filter_fn JsVal, id Str) void {
+    if is_nullable(changes.share()) {
+        return
+    }
+    var has_filter = filter_fn.tag() == JS_FUNC
+    var ks = changes.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var key = ks.get(i).clone()
+        var allowed = true
+        if has_filter {
+            var fargs = List<JsVal>.new()
+            fargs.push(JsVal.of_str(id.clone()))
+            fargs.push(JsVal.of_str(key.clone()))
+            var fv = proxy_apply(filter_fn.share(), JsVal.of_undefined(), fargs)
+            allowed = is_truthy(fv)
+        }
+        if allowed {
+            var val = changes.prop_own_value(JsKey.str(key.clone()))
+            if val.tag() == JS_UNDEFINED {
+                var _d = options.delete_own(JsKey.str(key))
+            } else {
+                options.set_str(key, val)
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// Overlay `journal` onto `data` in place, restricted by optional `filter(id, key)` and emitting diagnostics via `warn`.
+pub fn apply_journal(data JsVal, journal JsVal, filter_fn JsVal, warn_fn JsVal) JsVal {
+    var has_filter = filter_fn.tag() == JS_FUNC
+    var ids = journal.own_enumerable_string_keys()
+    var i = 0
+    while i < ids.len() {
+        var id = ids.get(i).clone()
+        var rec = journal.prop_own_value(JsKey.str(id.clone()))
+        var allow_entry = true
+        if has_filter {
+            var eargs = List<JsVal>.new()
+            eargs.push(JsVal.of_str(id.clone()))
+            eargs.push(JsVal.of_null())
+            var av = proxy_apply(filter_fn.share(), JsVal.of_undefined(), eargs)
+            allow_entry = is_truthy(av)
+        }
+        if allow_entry {
+            var kind = rec.get_str("kind").as_str()
+            if kind == "remove" {
+                var _d = detach(data.share(), id)
+            } else {
+                var flat_map = flatten(data.share(), JsVal.of_null(), JsVal.of_undefined())
+                var flat = flat_map.prop_own_value(JsKey.str(id.clone()))
+                if is_nullable(flat.share()) {
+                    var opt = JsVal.of_object()
+                    opt.set_str("id", JsVal.of_str(id.clone()))
+                    apply_changes_with_id_filter(opt.share(), rec.get_str("changes"), filter_fn.share(), id.clone())
+                    var target_par = rec.get_str("parent")
+                    if target_par.tag() == JS_UNDEFINED {
+                        target_par = JsVal.of_null()
+                    }
+                    var target_pos = rec.get_str("position").as_int()
+                    if !place(data.share(), opt, target_par.share(), target_pos) {
+                        var wargs = List<JsVal>.new()
+                        wargs.push(JsVal.of_str(id))
+                        wargs.push(target_par)
+                        invoke_warn(warn_fn.share(), "cannot place entry %C: group %C not found", wargs)
+                    }
+                } else {
+                    var fopt = flat.get_str("options")
+                    apply_changes_with_id_filter(fopt.share(), rec.get_str("changes"), filter_fn.share(), id.clone())
+                    var rpar = rec.get_str("parent")
+                    var fpar = flat.get_str("parent")
+                    if rpar.tag() != JS_UNDEFINED && !deep_equal(fpar.share(), rpar.share(), true) {
+                        var _dt = detach(data.share(), id.clone())
+                        var rpos = rec.get_str("position").as_int()
+                        if !place(data.share(), fopt.share(), rpar.share(), rpos) {
+                            var wargs2 = List<JsVal>.new()
+                            wargs2.push(JsVal.of_str(id))
+                            wargs2.push(rpar)
+                            invoke_warn(warn_fn.share(), "cannot move entry %C: group %C not found", wargs2)
+                            var fpos = flat.get_str("position").as_int()
+                            var _rb = place(data.share(), fopt, fpar, fpos)
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return data
+}
+
+fn push_conflict(out JsVal, id Str, reason Str) void {
+    var c = JsVal.of_object()
+    c.set_str("id", JsVal.of_str(id))
+    c.set_str("reason", JsVal.of_str(reason))
+    out.arr_push(c)
+}
+
+/// Three-way reconciliation of `journal` against `base` -> `theirs` flat maps. File wins conflicts.
+pub fn reconcile(journal JsVal, base JsVal, theirs JsVal, file_owned_fn JsVal) JsVal {
+    var conflicts = JsVal.of_array()
+    var has_fo = file_owned_fn.tag() == JS_FUNC
+    var ids = journal.own_enumerable_string_keys()
+    var i = 0
+    while i < ids.len() {
+        var id = ids.get(i).clone()
+        var fo_entry = true
+        if has_fo {
+            var a0 = List<JsVal>.new()
+            a0.push(JsVal.of_str(id.clone()))
+            a0.push(JsVal.of_null())
+            var v0 = proxy_apply(file_owned_fn.share(), JsVal.of_undefined(), a0)
+            fo_entry = is_truthy(v0)
+        }
+        if fo_entry {
+            var rec = journal.prop_own_value(JsKey.str(id.clone()))
+            var b = base.prop_own_value(JsKey.str(id.clone()))
+            var t = theirs.prop_own_value(JsKey.str(id.clone()))
+            var kind = rec.get_str("kind").as_str()
+            if kind == "remove" {
+                if is_nullable(t.share()) {
+                    var _d1 = journal.delete_own(JsKey.str(id))
+                } else {
+                    var same_tb = false
+                    if !is_nullable(b.share()) {
+                        same_tb = deep_equal(t.get_str("options"), b.get_str("options"), false)
+                    }
+                    if is_nullable(b.share()) || !same_tb {
+                        var reason = "added in file, removed at runtime"
+                        if !is_nullable(b.share()) {
+                            reason = "modified in file, removed at runtime"
+                        }
+                        push_conflict(conflicts.share(), id.clone(), reason)
+                        var _d2 = journal.delete_own(JsKey.str(id))
+                    }
+                }
+            } else if is_nullable(t.share()) {
+                if !is_nullable(b.share()) {
+                    push_conflict(conflicts.share(), id.clone(), "removed in file, modified at runtime")
+                    var _d3 = journal.delete_own(JsKey.str(id))
+                }
+            } else {
+                var cr_v = rec.get_str("created")
+                if is_truthy(cr_v) {
+                    rec.set_str("created", JsVal.of_bool(false))
+                }
+                var chg = rec.get_str("changes")
+                var ckeys = chg.own_enumerable_string_keys()
+                var ki = 0
+                while ki < ckeys.len() {
+                    var key = ckeys.get(ki).clone()
+                    var fo_key = true
+                    if has_fo {
+                        var ak = List<JsVal>.new()
+                        ak.push(JsVal.of_str(id.clone()))
+                        ak.push(JsVal.of_str(key.clone()))
+                        var vk = proxy_apply(file_owned_fn.share(), JsVal.of_undefined(), ak)
+                        fo_key = is_truthy(vk)
+                    }
+                    if fo_key {
+                        var bv = JsVal.of_undefined()
+                        if !is_nullable(b.share()) {
+                            bv = b.get_str("options").get_str(key.clone())
+                        }
+                        var tv = t.get_str("options").get_str(key.clone())
+                        var cv = chg.prop_own_value(JsKey.str(key.clone()))
+                        var eq_bt = deep_equal(bv, tv.share(), false)
+                        var eq_tc = deep_equal(tv, cv, false)
+                        if !eq_bt && !eq_tc {
+                            push_conflict(conflicts.share(), id.clone(), "key \"" + key.clone() + "\" modified both in file and at runtime")
+                            var _dk = chg.delete_own(JsKey.str(key))
+                        }
+                    }
+                    ki = ki + 1
+                }
+                var rec_par = rec.get_str("parent")
+                var t_par = t.get_str("parent")
+                if rec_par.tag() != JS_UNDEFINED && !is_nullable(b.share()) {
+                    var b_par = b.get_str("parent")
+                    if !deep_equal(t_par.share(), b_par, true) && !deep_equal(t_par.share(), rec_par.share(), true) {
+                        push_conflict(conflicts.share(), id.clone(), "moved both in file and at runtime")
+                        rec.set_str("parent", JsVal.of_undefined())
+                        rec_par = JsVal.of_undefined()
+                    }
+                }
+                var moved = rec_par.tag() != JS_UNDEFINED && !deep_equal(rec_par, t_par, true)
+                var rem_keys = chg.own_enumerable_string_keys()
+                if rem_keys.len() == 0 && !moved {
+                    var _d4 = journal.delete_own(JsKey.str(id))
+                }
+            }
+        }
+        i = i + 1
+    }
+    return conflicts
+}

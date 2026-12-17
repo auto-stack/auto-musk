@@ -1,0 +1,593 @@
+// Pure Auto Cordis Include patch & routing helpers mirrored from deepseek-harness
+// `vendor/include/src/patch.ts` (blob 45a4700bfe1c69349140ab862172622496dde5f6)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use cosmokit.index.is_nullable
+use cosmokit.index.omit
+use cordis.index.proxy_apply
+use include.journal.apply_changes
+use include.journal.detach
+use include.journal.flatten
+use include.journal.place
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn is_truthy(v JsVal) bool {
+    if v.is_falsy() {
+        return false
+    }
+    return true
+}
+
+fn invoke_warn(warn_fn JsVal, fmt Str, args List<JsVal>) void {
+    if warn_fn.tag() != JS_FUNC {
+        return
+    }
+    var call_args = List<JsVal>.new()
+    call_args.push(JsVal.of_str(fmt))
+    var i = 0
+    while i < args.len() {
+        call_args.push(args.get(i).share())
+        i = i + 1
+    }
+    var _u = proxy_apply(warn_fn, JsVal.of_undefined(), call_args)
+}
+
+var _prng_state int = 1357246809
+
+/// Reset deterministic PRNG state for repeatable id generation tests.
+pub fn reset_id_seed(seed int) void {
+    _prng_state = seed
+}
+
+fn next_hex8() Str {
+    var h = ""
+    var hex = "0123456789abcdef"
+    var k = 0
+    while k < 8 {
+        var lo = _prng_state % 4093
+        var hi = _prng_state / 4093
+        _prng_state = (lo * 16807 + hi * 97 + 12345) % 2147483647
+        var nib = (_prng_state / 65536) % 16
+        h = h + hex.slice(nib, nib + 1).to(Str)
+        k = k + 1
+    }
+    return h
+}
+
+fn is_id_used(used_fn JsVal, id Str) bool {
+    if used_fn.tag() != JS_FUNC {
+        return false
+    }
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(id))
+    var r = proxy_apply(used_fn, JsVal.of_undefined(), args)
+    return is_truthy(r)
+}
+
+fn random_id(used_fn JsVal) Str {
+    var cand = next_hex8()
+    while is_id_used(used_fn.share(), cand.clone()) {
+        cand = next_hex8()
+    }
+    return cand
+}
+
+/// Assign missing ids in place across `entries` (and nested groups).
+pub fn ensure_ids(entries JsVal, used_fn JsVal) void {
+    if !is_arr_val(entries.share()) {
+        return
+    }
+    var n = entries.arr_len()
+    var i = 0
+    while i < n {
+        var entry = entries.arr_get(i)
+        var eid = entry.get_str("id")
+        if eid.is_falsy() {
+            entry.set_str("id", JsVal.of_str(random_id(used_fn.share())))
+        }
+        var is_grp = entry.get_str("group")
+        if is_truthy(is_grp) {
+            var cfg = entry.get_str("config")
+            if is_arr_val(cfg.share()) {
+                ensure_ids(cfg, used_fn.share())
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// Ensure every inserted entry inside `patches` has an id.
+pub fn ensure_insert_ids(patches JsVal, used_fn JsVal) void {
+    if is_nullable(patches.share()) || !is_arr_val(patches.share()) {
+        return
+    }
+    var n = patches.arr_len()
+    var i = 0
+    while i < n {
+        var patch = patches.arr_get(i)
+        var ins = patch.get_str("insert")
+        if is_truthy(ins) {
+            ensure_ids(ins, used_fn.share())
+        }
+        i = i + 1
+    }
+}
+
+fn build_entry_map(entries JsVal, entry_map JsVal) void {
+    if !is_arr_val(entries.share()) {
+        return
+    }
+    var n = entries.arr_len()
+    var i = 0
+    while i < n {
+        var entry = entries.arr_get(i)
+        var id_v = entry.get_str("id")
+        if id_v.tag() == JS_STR && id_v.as_str() != "" {
+            entry_map.set_str(id_v.as_str(), entry.share())
+        }
+        var is_grp = entry.get_str("group")
+        if is_truthy(is_grp) {
+            var cfg = entry.get_str("config")
+            if is_arr_val(cfg.share()) {
+                build_entry_map(cfg, entry_map.share())
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// Overlay `patches` onto a deep clone of `data`.
+pub fn apply_patches(data JsVal, patches JsVal, warn_fn JsVal) JsVal {
+    var cloned = clone(data)
+    if is_nullable(patches.share()) || patches.arr_len() == 0 {
+        return cloned
+    }
+    var entry_map = JsVal.of_object_null_proto()
+    build_entry_map(cloned.share(), entry_map.share())
+
+    var np = patches.arr_len()
+    var pi = 0
+    while pi < np {
+        var patch = patches.arr_get(pi)
+        var id_v = patch.get_str("id")
+        var ins = patch.get_str("insert")
+        var name_v = patch.get_str("name")
+
+        if is_truthy(ins) {
+            var ins_clone = clone(ins)
+            if is_truthy(id_v) {
+                var target = entry_map.prop_own_value(JsKey.str(id_v.as_str()))
+                if is_nullable(target.share()) {
+                    var w1 = List<JsVal>.new()
+                    w1.push(id_v.share())
+                    invoke_warn(warn_fn.share(), "patch insert: entry %C not found", w1)
+                } else if target.get_str("group").is_falsy() {
+                    var w2 = List<JsVal>.new()
+                    w2.push(id_v.share())
+                    invoke_warn(warn_fn.share(), "patch insert: entry %C is not a group", w2)
+                } else {
+                    var tcfg = target.get_str("config")
+                    if !is_arr_val(tcfg.share()) {
+                        tcfg = JsVal.of_array()
+                        target.set_str("config", tcfg.share())
+                    }
+                    var ic = 0
+                    while ic < ins_clone.arr_len() {
+                        tcfg.arr_push(ins_clone.arr_get(ic))
+                        ic = ic + 1
+                    }
+                    build_entry_map(ins_clone, entry_map.share())
+                }
+            } else {
+                var ic2 = 0
+                while ic2 < ins_clone.arr_len() {
+                    cloned.arr_push(ins_clone.arr_get(ic2))
+                    ic2 = ic2 + 1
+                }
+                build_entry_map(ins_clone, entry_map.share())
+            }
+        } else if id_v.is_falsy() {
+            invoke_warn(warn_fn.share(), "patch: id is required for non-insert patches", List<JsVal>.new())
+        } else {
+            var id_str = id_v.as_str()
+            var target2 = entry_map.prop_own_value(JsKey.str(id_str))
+            if is_nullable(target2.share()) {
+                var w3 = List<JsVal>.new()
+                w3.push(id_v.share())
+                invoke_warn(warn_fn.share(), "patch: entry %C not found", w3)
+            } else {
+                var tname = target2.get_str("name")
+                var mismatch = false
+                if is_truthy(name_v) {
+                    if tname.tag() != name_v.tag() || (tname.tag() == JS_STR && tname.as_str() != name_v.as_str()) {
+                        mismatch = true
+                    }
+                }
+                if mismatch {
+                    var w4 = List<JsVal>.new()
+                    w4.push(id_v.share())
+                    w4.push(tname)
+                    w4.push(name_v)
+                    invoke_warn(warn_fn.share(), "patch: name mismatch for %C (expected %C, got %C), skipping", w4)
+                } else {
+                    var pkeys = patch.own_enumerable_string_keys()
+                    var ki = 0
+                    while ki < pkeys.len() {
+                        var k = pkeys.get(ki).clone()
+                        if k != "id" && k != "insert" && k != "name" {
+                            target2.set_str(k.clone(), patch.prop_own_value(JsKey.str(k)))
+                        }
+                        ki = ki + 1
+                    }
+                }
+            }
+        }
+        pi = pi + 1
+    }
+    return cloned
+}
+
+fn make_file_owner() JsVal {
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("file"))
+    return o
+}
+
+fn make_patch_owner(idx int) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("patch"))
+    o.set_str("index", JsVal.of_int(idx))
+    return o
+}
+
+fn make_insert_owner(idx int, list JsVal, options JsVal, parent JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("insert"))
+    o.set_str("index", JsVal.of_int(idx))
+    o.set_str("list", list)
+    o.set_str("options", options)
+    o.set_str("parent", parent)
+    return o
+}
+
+fn walk_insert_owners(inserts_map JsVal, idx int, list JsVal, parent JsVal) void {
+    if !is_arr_val(list.share()) {
+        return
+    }
+    var n = list.arr_len()
+    var i = 0
+    while i < n {
+        var options = list.arr_get(i)
+        var id_v = options.get_str("id")
+        if id_v.tag() == JS_STR && id_v.as_str() != "" {
+            inserts_map.set_str(id_v.as_str(), make_insert_owner(idx, list.share(), options.share(), parent.share()))
+        }
+        var is_grp = options.get_str("group")
+        if is_truthy(is_grp) {
+            var cfg = options.get_str("config")
+            if is_arr_val(cfg.share()) {
+                var sub_par = JsVal.of_null()
+                if id_v.tag() == JS_STR {
+                    sub_par = JsVal.of_str(id_v.as_str())
+                }
+                walk_insert_owners(inserts_map.share(), idx, cfg, sub_par)
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn patch_index_entry(inserts_map JsVal, id JsVal) JsVal {
+    if id.tag() == JS_NULL || is_nullable(id.share()) {
+        return make_file_owner()
+    }
+    var found = inserts_map.prop_own_value(JsKey.str(id.as_str()))
+    if !is_nullable(found.share()) {
+        return found
+    }
+    return make_file_owner()
+}
+
+fn patch_index_key(inserts_map JsVal, keys_map JsVal, id Str, k Str) JsVal {
+    var ins = inserts_map.prop_own_value(JsKey.str(id.clone()))
+    if !is_nullable(ins.share()) {
+        return ins
+    }
+    var kmap = keys_map.prop_own_value(JsKey.str(id))
+    if !is_nullable(kmap.share()) {
+        var idx_v = kmap.prop_own_value(JsKey.str(k))
+        if idx_v.tag() == JS_INT {
+            return make_patch_owner(idx_v.as_int())
+        }
+    }
+    return make_file_owner()
+}
+
+/// Ownership index for patched entry trees (`'file'`, `'patch'`, or `'insert'`).
+pub type PatchIndex {
+    pub patches JsVal
+    pub keys_map JsVal
+    pub inserts_map JsVal
+
+    static fn new(patches JsVal) PatchIndex {
+        var km = JsVal.of_object_null_proto()
+        var im = JsVal.of_object_null_proto()
+        var omit_keys = List<JsKey>.new()
+        omit_keys.push(JsKey.str("id"))
+        omit_keys.push(JsKey.str("insert"))
+        omit_keys.push(JsKey.str("name"))
+
+        if is_arr_val(patches.share()) {
+            var n = patches.arr_len()
+            var idx = 0
+            while idx < n {
+                var patch = patches.arr_get(idx)
+                var id_v = patch.get_str("id")
+                var ins = patch.get_str("insert")
+                if is_truthy(ins) {
+                    var par = JsVal.of_null()
+                    if !is_nullable(id_v.share()) && id_v.tag() == JS_STR {
+                        par = id_v.share()
+                    }
+                    walk_insert_owners(im.share(), idx, ins, par)
+                } else if !is_nullable(id_v.share()) && id_v.tag() == JS_STR && id_v.as_str() != "" {
+                    var id_s = id_v.as_str()
+                    var entry_keys = km.prop_own_value(JsKey.str(id_s.clone()))
+                    if is_nullable(entry_keys.share()) {
+                        entry_keys = JsVal.of_object_null_proto()
+                    }
+                    var trimmed = omit(patch.share(), true, omit_keys)
+                    var tks = trimmed.own_enumerable_string_keys()
+                    var ti = 0
+                    while ti < tks.len() {
+                        entry_keys.set_str(tks.get(ti).clone(), JsVal.of_int(idx))
+                        ti = ti + 1
+                    }
+                    km.set_str(id_s, entry_keys)
+                }
+                idx = idx + 1
+            }
+        }
+        return PatchIndex {
+            patches: patches,
+            keys_map: km,
+            inserts_map: im
+        }
+    }
+
+    /// Owner of the entry as a whole.
+    fn entry(id JsVal) JsVal {
+        return patch_index_entry(.inserts_map.share(), id)
+    }
+
+    /// Owner of one key of an entry.
+    fn key(id Str, k Str) JsVal {
+        return patch_index_key(.inserts_map.share(), .keys_map.share(), id, k)
+    }
+
+    /// Return true when `key === null` (or entry key) is owned by the file itself.
+    fn file_owned(id Str, k JsVal) bool {
+        var owner = make_file_owner()
+        if k.tag() == JS_NULL || is_nullable(k.share()) {
+            owner = patch_index_entry(.inserts_map.share(), JsVal.of_str(id))
+        } else {
+            owner = patch_index_key(.inserts_map.share(), .keys_map.share(), id, k.as_str())
+        }
+        return owner.get_str("type").as_str() == "file"
+    }
+}
+
+fn clamp_pos(pos int, length int) int {
+    if pos < 0 {
+        return 0
+    }
+    if pos > length {
+        return length
+    }
+    return pos
+}
+
+fn splice_insert_one(arr JsVal, pos int, item JsVal) void {
+    var idx = clamp_pos(pos, arr.arr_len())
+    var n = arr.arr_len()
+    arr.arr_push(item.share())
+    var i = n
+    while i > idx {
+        arr.arr_set(i, arr.arr_get(i - 1))
+        i = i - 1
+    }
+    arr.arr_set(idx, item)
+}
+
+fn index_of_ref(arr JsVal, target JsVal) int {
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        if arr.arr_get(i).same_ref(target.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn parse_nonneg_int(s Str) int {
+    var n = s.len()
+    var out = 0
+    var i = 0
+    while i < n {
+        var c = s.slice(i, i + 1).to(Str)
+        var d = 0
+        if c == "0" { d = 0 }
+        else if c == "1" { d = 1 }
+        else if c == "2" { d = 2 }
+        else if c == "3" { d = 3 }
+        else if c == "4" { d = 4 }
+        else if c == "5" { d = 5 }
+        else if c == "6" { d = 6 }
+        else if c == "7" { d = 7 }
+        else if c == "8" { d = 8 }
+        else if c == "9" { d = 9 }
+        out = out * 10 + d
+        i = i + 1
+    }
+    return out
+}
+
+/// Route `journal` changes to file-owned `data` and patch-owned `patches` in place; return true if any patch changed.
+pub fn route_journal(journal JsVal, data JsVal, patches JsVal, warn_fn JsVal) bool {
+    var index = PatchIndex.new(patches.share())
+    var patched = false
+
+    var ids = journal.own_enumerable_string_keys()
+    var i = 0
+    while i < ids.len() {
+        var id = ids.get(i).clone()
+        var rec = journal.prop_own_value(JsKey.str(id.clone()))
+        var owner = index.entry(JsVal.of_str(id.clone()))
+        var owner_type = owner.get_str("type").as_str()
+        var kind = rec.get_str("kind").as_str()
+
+        if kind == "remove" {
+            if owner_type == "insert" {
+                var olist = owner.get_str("list")
+                var oopt = owner.get_str("options")
+                var ridx = index_of_ref(olist.share(), oopt)
+                if ridx >= 0 {
+                    olist.arr_splice_remove_one(ridx)
+                }
+                patched = true
+            } else {
+                var _dt = detach(data.share(), id)
+            }
+        } else {
+            var current = JsVal.of_undefined()
+            if owner_type == "insert" {
+                current = owner.share()
+            } else {
+                var f_map = flatten(data.share(), JsVal.of_null(), JsVal.of_undefined())
+                current = f_map.prop_own_value(JsKey.str(id.clone()))
+            }
+
+            if is_nullable(current.share()) {
+                var opt = JsVal.of_object()
+                opt.set_str("id", JsVal.of_str(id))
+                apply_changes(opt.share(), rec.get_str("changes"), JsVal.of_undefined())
+                var par = rec.get_str("parent")
+                if par.tag() == JS_UNDEFINED {
+                    par = JsVal.of_null()
+                }
+                var pos = rec.get_str("position").as_int()
+                var p_owner = index.entry(par.share())
+                if p_owner.get_str("type").as_str() == "insert" {
+                    var po_opt = p_owner.get_str("options")
+                    var cfg = po_opt.get_str("config")
+                    if !is_arr_val(cfg.share()) {
+                        cfg = JsVal.of_array()
+                        po_opt.set_str("config", cfg.share())
+                    }
+                    splice_insert_one(cfg, pos, opt)
+                    patched = true
+                } else if !place(data.share(), opt.share(), par.share(), pos) {
+                    var w1 = List<JsVal>.new()
+                    w1.push(JsVal.of_str(opt.get_str("id").as_str()))
+                    w1.push(par)
+                    invoke_warn(warn_fn.share(), "cannot place entry %C: group %C not found", w1)
+                }
+            } else {
+                var rpar = rec.get_str("parent")
+                var cpar = current.get_str("parent")
+                var copt = current.get_str("options")
+                if rpar.tag() != JS_UNDEFINED && !(rpar.tag() == JS_NULL && cpar.tag() == JS_NULL) && !(rpar.tag() == JS_STR && cpar.tag() == JS_STR && rpar.as_str() == cpar.as_str()) {
+                    if owner_type == "insert" {
+                        var olist2 = owner.get_str("list")
+                        var ridx2 = index_of_ref(olist2.share(), copt.share())
+                        if ridx2 >= 0 {
+                            olist2.arr_splice_remove_one(ridx2)
+                        }
+                        patched = true
+                    } else {
+                        var _dt2 = detach(data.share(), id)
+                    }
+                    apply_changes(copt.share(), rec.get_str("changes"), JsVal.of_undefined())
+                    var pos2 = rec.get_str("position").as_int()
+                    var p_owner2 = index.entry(rpar.share())
+                    if p_owner2.get_str("type").as_str() == "insert" {
+                        var po_opt2 = p_owner2.get_str("options")
+                        var cfg2 = po_opt2.get_str("config")
+                        if !is_arr_val(cfg2.share()) {
+                            cfg2 = JsVal.of_array()
+                            po_opt2.set_str("config", cfg2.share())
+                        }
+                        splice_insert_one(cfg2, pos2, copt)
+                        patched = true
+                    } else if !place(data.share(), copt.share(), rpar.share(), pos2) {
+                        var w2 = List<JsVal>.new()
+                        w2.push(JsVal.of_str(copt.get_str("id").as_str()))
+                        w2.push(rpar)
+                        invoke_warn(warn_fn.share(), "cannot place entry %C: group %C not found", w2)
+                    }
+                } else if owner_type == "insert" {
+                    apply_changes(copt, rec.get_str("changes"), JsVal.of_undefined())
+                    patched = true
+                } else {
+                    var changes = rec.get_str("changes")
+                    var patch_changes = JsVal.of_object_null_proto()
+                    var cks = changes.own_enumerable_string_keys()
+                    var cki = 0
+                    while cki < cks.len() {
+                        var k = cks.get(cki).clone()
+                        var ko = index.key(id.clone(), k.clone())
+                        var ko_t = ko.get_str("type").as_str()
+                        if ko_t != "patch" {
+                            var cv = changes.prop_own_value(JsKey.str(k.clone()))
+                            if cv.tag() == JS_UNDEFINED {
+                                var _do = copt.delete_own(JsKey.str(k))
+                            } else {
+                                copt.set_str(k, cv)
+                            }
+                        } else {
+                            var pidx_s = ko.get_str("index").as_int().to(Str)
+                            var pmap = patch_changes.prop_own_value(JsKey.str(pidx_s.clone()))
+                            if is_nullable(pmap.share()) {
+                                pmap = JsVal.of_object()
+                                patch_changes.set_str(pidx_s, pmap.share())
+                            }
+                            pmap.set_str(k.clone(), changes.prop_own_value(JsKey.str(k)))
+                        }
+                        cki = cki + 1
+                    }
+                    var pckeys = patch_changes.own_enumerable_string_keys()
+                    var pki = 0
+                    while pki < pckeys.len() {
+                        var idx_s = pckeys.get(pki).clone()
+                        var p_i = parse_nonneg_int(idx_s.clone())
+                        var target_patch = patches.arr_get(p_i)
+                        var pch = patch_changes.prop_own_value(JsKey.str(idx_s))
+                        apply_changes(target_patch, pch, JsVal.of_undefined())
+                        patched = true
+                        pki = pki + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return patched
+}
