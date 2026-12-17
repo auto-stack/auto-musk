@@ -1,6 +1,6 @@
 # Auto Musk · DSH 源码级原生移植路线
 
-> 2026-12-18 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1～R2 全部 27 项、R3-A 装配底座全部 5 项（`PLAN-028`～`032`，共 17 个 `vendor/` 源文件）与 R3-B 前三片（`PLAN-033` `cmdline`、`PLAN-034` 四件套纯逻辑工具包、`PLAN-035` `home-paths`/`atomic-write`）已交付并落地复验通过。下一步立项并推进 `PLAN-036`（`packages/util/values`）。
+> 2026-12-18 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1～R2 全部 27 项、R3-A 装配底座全部 5 项（`PLAN-028`～`032`，共 17 个 `vendor/` 源文件）与 R3-B 前三片（`PLAN-033` `cmdline`、`PLAN-034` 四件套纯逻辑工具包、`PLAN-035` `home-paths`/`atomic-write`）已交付并落地复验通过。当前推进 `PLAN-036`（`packages/util/values`）。
 
 ## R1 · 从四个叶子文件开始
 
@@ -109,7 +109,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-033](../plans/archived/033-dsh-cmdline.md) · DSH Cmdline 命令行参数交接与 Stdio 退出生命周期 | `packages/boot/cmdline/src/index.ts`（前置 `010`, `027`, `030`, `032`） | `provideCmdline` 冻结快照、`parseCmdline` 递归子命令动作与结构化 `CommanderError` 退出、真实 `Loader`+`Include` `!!js` 解析、`exitOnStdinEnd` EOF/微任务/`AppReady`、20 项 `cmdline.spec.ts` 全同 | 已完成（[交付报告](../reports/033-dsh-cmdline.md) · [复审](../reviews/033-dsh-cmdline.md) · [映射](../../upstream/maps/packages/boot/cmdline/src/index.toml)） |
 | [PLAN-034](../plans/archived/034-dsh-boot-util-core.md) · 启动前置纯逻辑工具包 | `package-manifest` / `official-bundles` / `brand` / `launch-environment`（前置 `010`, `027`, `033`） | 4 包 8 文件纯 Auto 对齐、18 项 Vitest 与双端轨迹全同 | 已完成（[交付报告](../reports/034-dsh-boot-util-core.md) · [复审](../reviews/034-dsh-boot-util-core.md) · [manifest](../../upstream/maps/packages/util/package-manifest/src/index.toml) / [bundles](../../upstream/maps/packages/util/official-bundles/src/index.toml) / [brand](../../upstream/maps/packages/util/brand/src/index.toml) / [launch-env](../../upstream/maps/packages/util/launch-environment/src/index.toml)） |
 | [PLAN-035](../plans/archived/035-dsh-boot-util-fs.md) · 启动前置宿主文件系统工具包 | `home-paths` / `atomic-write`（前置 `010`, `027`, `034`） | 2 包 2 文件纯 Auto 对齐、`home-paths` 17 项 + `atomic-write` 36 项 Vitest 与双端轨迹全同 | 已完成（[交付报告](../reports/035-dsh-boot-util-fs.md) · [复审](../reviews/035-dsh-boot-util-fs.md) · [home-paths](../../upstream/maps/packages/util/home-paths/src/index.toml) / [atomic-write](../../upstream/maps/packages/util/atomic-write/src/index.toml)） |
-| 待立项 · 启动前置值与流式解析工具包 | `packages/util/values` | 结构校验、不可变值与部分 JSON 流式解析对照各自上游单测与轨迹 | 待立项 |
+| [PLAN-036](../plans/036-dsh-util-values.md) · 启动前置值与流式解析工具包 | `packages/util/values`（前置 `010`, `022`, `027`） | 2 文件拆环纯 Auto 对齐、102 项 Vitest 与双端轨迹全同 | 进行中 |
 | 待立项 · 启动前置本机命令与文件打开器 | `packages/util/native-command` | 本机命令执行与跨平台文件应用打开器对照上游单测与轨迹 | 待立项 |
 | 待立项 · App-Boot 核心与装配 | `packages/boot/app-boot/src/**`（`bundle-platform`、`compatibility`、`config-schema`、`profile-resolution`、`profile`、`index`） | Profile 组合、补丁协调、Schema 收集与 JSON Schema 投影双端对照 | 待立项 |
 | 待立项 · Config-Editor 与 Settings 收口 | `packages/boot/config-editor/src/index.ts` + `packages/settings/settings/src/{types,schema,index}.ts` | 闭合 `settings` 4/4 与 `config-editor` 读写热更新 | 待立项 |

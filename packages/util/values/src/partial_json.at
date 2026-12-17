@@ -1,0 +1,1478 @@
+// Pure Auto `@deepseek-ai/dsh-util-values/src/partial-json` mirrored from
+// `packages/util/values/src/partial-json.ts` (blob 2fd6f7867eed136d7ca3ee558622c435995b4bd0)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Chunks and decoded string caches store UTF-16 code-unit arrays so `stringLength`,
+// `stringExceeds`, `text`, and `textPrefix` preserve exact JavaScript UTF-16 semantics.
+
+use core.assert_never
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_parse
+
+const JS_UNDEFINED int = 0
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FROZEN_ARRAY int = 9
+const JS_FLOAT int = 13
+
+/// Granularity options for `PartialArguments.string_length`.
+pub type LengthReadOptions {
+    pub step JsVal
+    pub offset JsVal
+
+    static fn make(step JsVal, offset JsVal) LengthReadOptions {
+        return LengthReadOptions { step: step, offset: offset }
+    }
+}
+
+// ============================================================================
+// UTF-16 Helpers & Scanner State Storage
+// ============================================================================
+
+fn utf16_units_to_str(units List<int>) Str {
+    var out = ""
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        var handled = false
+        if u >= 55296 && u <= 56319 && (i + 1) < n {
+            var u2 = units.get(i + 1)
+            if u2 >= 56320 && u2 <= 57343 {
+                var cp = 65536 + ((u - 55296) * 1024) + (u2 - 56320)
+                out = out + char.from_codepoint(cp).to(Str)
+                i = i + 2
+                handled = true
+            }
+        }
+        if !handled {
+            if u >= 55296 && u <= 57343 {
+                out = out + char.from_codepoint(65533).to(Str)
+            } else {
+                out = out + char.from_codepoint(u).to(Str)
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn is_ws_unit(u int) bool {
+    return u == 32 || u == 10 || u == 13 || u == 9
+}
+
+fn is_hex_unit(u int) bool {
+    return (u >= 48 && u <= 57) || (u >= 97 && u <= 102) || (u >= 65 && u <= 70)
+}
+
+fn parse_hex4(units List<int>, start int) int {
+    var acc = 0
+    var i = 0
+    while i < 4 {
+        var u = units.get(start + i)
+        var d = 0
+        if u >= 48 && u <= 57 {
+            d = u - 48
+        } else if u >= 97 && u <= 102 {
+            d = 10 + (u - 97)
+        } else {
+            d = 10 + (u - 65)
+        }
+        acc = (acc * 16) + d
+        i = i + 1
+    }
+    return acc
+}
+
+fn simple_escape_unit(u int) int {
+    if u == 34 { return 34 }
+    if u == 92 { return 92 }
+    if u == 47 { return 47 }
+    if u == 98 { return 8 }
+    if u == 102 { return 12 }
+    if u == 110 { return 10 }
+    if u == 114 { return 13 }
+    if u == 116 { return 9 }
+    return -1
+}
+
+fn ceil_div_int(num int, step int) int {
+    var s = step
+    if s < 1 { s = 1 }
+    var q = num / s
+    var rem = num - (q * s)
+    if rem > 0 {
+        return q + 1
+    }
+    return q
+}
+
+fn json_parse_exact(raw Str) JsVal {
+    if raw == "" {
+        throw_plain_error("SyntaxError", "Unexpected end of JSON input")
+    }
+    var arr = js_json_parse("[" + raw + "]")
+    if (arr.tag() != JS_ARRAY && arr.tag() != JS_FROZEN_ARRAY) || arr.arr_len() != 1 {
+        throw_plain_error("SyntaxError", "Invalid JSON element")
+    }
+    return arr.arr_get(0)
+}
+
+// Per-instance storage indexed by handle `id`
+var _pj_next_id int = 1
+var _pj_ids List<int> = List<int>.new()
+var _pj_chunks List<List<List<int>>> = List<List<List<int>>>.new()
+var _pj_ends List<List<int>> = List<List<int>>.new()
+var _pj_size List<int> = List<int>.new()
+var _pj_has_obj List<bool> = List<bool>.new()
+var _pj_objs List<JsVal> = List<JsVal>.new()
+var _pj_sealed List<bool> = List<bool>.new()
+var _pj_consumed List<int> = List<int>.new()
+var _pj_mode List<Str> = List<Str>.new()
+var _pj_escape List<bool> = List<bool>.new()
+var _pj_key_start List<int> = List<int>.new()
+var _pj_key_escaped List<bool> = List<bool>.new()
+var _pj_key List<Str> = List<Str>.new()
+var _pj_current_idx List<int> = List<int>.new()
+var _pj_nested_ends List<List<int>> = List<List<int>>.new()
+var _pj_nested_in_str List<bool> = List<bool>.new()
+var _pj_invalid_at List<int> = List<int>.new()
+var _pj_invalid_val List<bool> = List<bool>.new()
+
+// Entries per instance: kind 1=string, 2=value
+var _pj_ord List<List<Str>> = List<List<Str>>.new()
+var _pj_ent_keys List<List<Str>> = List<List<Str>>.new()
+var _pj_ent_kind List<List<int>> = List<List<int>>.new()
+var _pj_ent_start List<List<int>> = List<List<int>>.new()
+var _pj_ent_end List<List<int>> = List<List<int>>.new()
+var _pj_ent_needs_dec List<List<bool>> = List<List<bool>>.new()
+var _pj_ent_inv_at List<List<int>> = List<List<int>>.new()
+// StringRead slots: at, length, text_units (text materialization cache)
+var _pj_ent_len_set List<List<bool>> = List<List<bool>>.new()
+var _pj_ent_len_at List<List<int>> = List<List<int>>.new()
+var _pj_ent_len_val List<List<int>> = List<List<int>>.new()
+var _pj_ent_txt_set List<List<bool>> = List<List<bool>>.new()
+var _pj_ent_txt_at List<List<int>> = List<List<int>>.new()
+var _pj_ent_txt_len List<List<int>> = List<List<int>>.new()
+var _pj_ent_txt_units List<List<List<int>>> = List<List<List<int>>>.new()
+// Prefix caches per entry
+var _pj_ent_pfx_limits List<List<List<int>>> = List<List<List<int>>>.new()
+var _pj_ent_pfx_at List<List<List<int>>> = List<List<List<int>>>.new()
+var _pj_ent_pfx_len List<List<List<int>>> = List<List<List<int>>>.new()
+var _pj_ent_pfx_units List<List<List<List<int>>>> = List<List<List<List<int>>>>.new()
+// Value caches per entry
+var _pj_ent_val_set List<List<bool>> = List<List<bool>>.new()
+var _pj_ent_val_inv List<List<bool>> = List<List<bool>>.new()
+var _pj_ent_val_data List<List<JsVal>> = List<List<JsVal>>.new()
+
+// Reads per instance: id, kind, key, step, offset, limit, last_val
+var _pj_rd_ids List<List<Str>> = List<List<Str>>.new()
+var _pj_rd_kind List<List<Str>> = List<List<Str>>.new()
+var _pj_rd_key List<List<Str>> = List<List<Str>>.new()
+var _pj_rd_step List<List<int>> = List<List<int>>.new()
+var _pj_rd_offset List<List<int>> = List<List<int>>.new()
+var _pj_rd_limit List<List<int>> = List<List<int>>.new()
+var _pj_rd_last List<List<JsVal>> = List<List<JsVal>>.new()
+
+var _pj_empty_id int = 0
+
+fn alloc_pj_instance() int {
+    var nid = _pj_next_id
+    _pj_next_id = _pj_next_id + 1
+    _pj_ids.push(nid)
+    _pj_chunks.push(List<List<int>>.new())
+    _pj_ends.push(List<int>.new())
+    _pj_size.push(0)
+    _pj_has_obj.push(false)
+    _pj_objs.push(JsVal.of_undefined())
+    _pj_sealed.push(false)
+    _pj_consumed.push(0)
+    _pj_mode.push("root")
+    _pj_escape.push(false)
+    _pj_key_start.push(0)
+    _pj_key_escaped.push(false)
+    _pj_key.push("")
+    _pj_current_idx.push(-1)
+    _pj_nested_ends.push(List<int>.new())
+    _pj_nested_in_str.push(false)
+    _pj_invalid_at.push(-1)
+    _pj_invalid_val.push(false)
+
+    _pj_ord.push(List<Str>.new())
+    _pj_ent_keys.push(List<Str>.new())
+    _pj_ent_kind.push(List<int>.new())
+    _pj_ent_start.push(List<int>.new())
+    _pj_ent_end.push(List<int>.new())
+    _pj_ent_needs_dec.push(List<bool>.new())
+    _pj_ent_inv_at.push(List<int>.new())
+    _pj_ent_len_set.push(List<bool>.new())
+    _pj_ent_len_at.push(List<int>.new())
+    _pj_ent_len_val.push(List<int>.new())
+    _pj_ent_txt_set.push(List<bool>.new())
+    _pj_ent_txt_at.push(List<int>.new())
+    _pj_ent_txt_len.push(List<int>.new())
+    _pj_ent_txt_units.push(List<List<int>>.new())
+    _pj_ent_pfx_limits.push(List<List<int>>.new())
+    _pj_ent_pfx_at.push(List<List<int>>.new())
+    _pj_ent_pfx_len.push(List<List<int>>.new())
+    _pj_ent_pfx_units.push(List<List<List<int>>>.new())
+    _pj_ent_val_set.push(List<bool>.new())
+    _pj_ent_val_inv.push(List<bool>.new())
+    _pj_ent_val_data.push(List<JsVal>.new())
+
+    _pj_rd_ids.push(List<Str>.new())
+    _pj_rd_kind.push(List<Str>.new())
+    _pj_rd_key.push(List<Str>.new())
+    _pj_rd_step.push(List<int>.new())
+    _pj_rd_offset.push(List<int>.new())
+    _pj_rd_limit.push(List<int>.new())
+    _pj_rd_last.push(List<JsVal>.new())
+    return nid
+}
+
+fn find_pj(id int) int {
+    var i = 0
+    while i < _pj_ids.len() {
+        if _pj_ids.get(i) == id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_ent_slot(idx int, key Str) int {
+    var i = 0
+    var n = _pj_ent_keys.get(idx).len()
+    while i < n {
+        if _pj_ent_keys.get(idx).get(i).clone() == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn pj_chunk_at(idx int, at int) int {
+    var low = 0
+    var high = _pj_ends.get(idx).len()
+    while low < high {
+        var mid = (low + high) / 2
+        if _pj_ends.get(idx).get(mid) <= at {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    return low
+}
+
+fn pj_unit_at(idx int, at int) int {
+    var ci = pj_chunk_at(idx, at)
+    var base = 0
+    if ci > 0 { base = _pj_ends.get(idx).get(ci - 1) }
+    return _pj_chunks.get(idx).get(ci).get(at - base)
+}
+
+fn pj_slice_units(idx int, start int, end int) List<int> {
+    var out = List<int>.new()
+    if start >= end {
+        return out
+    }
+    var first = pj_chunk_at(idx, start)
+    var last = pj_chunk_at(idx, end - 1)
+    var base0 = 0
+    if first > 0 { base0 = _pj_ends.get(idx).get(first - 1) }
+    if first == last {
+        var a = start - base0
+        var b = end - base0
+        while a < b {
+            out.push(_pj_chunks.get(idx).get(first).get(a))
+            a = a + 1
+        }
+        return out
+    }
+    var fi = start - base0
+    var flen = _pj_chunks.get(idx).get(first).len()
+    while fi < flen {
+        out.push(_pj_chunks.get(idx).get(first).get(fi))
+        fi = fi + 1
+    }
+    var c = first + 1
+    while c < last {
+        var mlen = _pj_chunks.get(idx).get(c).len()
+        var mi = 0
+        while mi < mlen {
+            out.push(_pj_chunks.get(idx).get(c).get(mi))
+            mi = mi + 1
+        }
+        c = c + 1
+    }
+    var base_last = _pj_ends.get(idx).get(last - 1)
+    var l_end = end - base_last
+    var li = 0
+    while li < l_end {
+        out.push(_pj_chunks.get(idx).get(last).get(li))
+        li = li + 1
+    }
+    return out
+}
+
+fn pj_slice_str(idx int, start int, end int) Str {
+    return utf16_units_to_str(pj_slice_units(idx, start, end))
+}
+
+fn pj_fail(idx int) void {
+    _pj_invalid_at.set(idx, _pj_consumed.get(idx))
+    _pj_mode.set(idx, "invalid")
+    _pj_current_idx.set(idx, -1)
+}
+
+fn pj_begin_key(idx int, at int) void {
+    _pj_mode.set(idx, "key")
+    _pj_key_start.set(idx, at + 1)
+    _pj_key_escaped.set(idx, false)
+    _pj_escape.set(idx, false)
+}
+
+fn pj_decode_strict_string_units(units List<int>) JsVal {
+    var out = List<int>.new()
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        if u < 32 {
+            return JsVal.of_undefined()
+        } else if u == 92 {
+            if (i + 1) >= n {
+                return JsVal.of_undefined()
+            }
+            var t = units.get(i + 1)
+            if t == 117 {
+                if (i + 5) >= n {
+                    return JsVal.of_undefined()
+                }
+                if !is_hex_unit(units.get(i + 2)) || !is_hex_unit(units.get(i + 3)) || !is_hex_unit(units.get(i + 4)) || !is_hex_unit(units.get(i + 5)) {
+                    return JsVal.of_undefined()
+                }
+                var h0 = parse_hex4(units, i + 2)
+                out.push(h0)
+                i = i + 6
+            } else {
+                var se = simple_escape_unit(t)
+                if se < 0 {
+                    return JsVal.of_undefined()
+                }
+                out.push(se)
+                i = i + 2
+            }
+        } else {
+            out.push(u)
+            i = i + 1
+        }
+    }
+    return JsVal.of_str(utf16_units_to_str(out))
+}
+
+fn pj_step_key(idx int, u int, at int) void {
+    if u < 32 {
+        pj_fail(idx)
+        return
+    }
+    if _pj_escape.get(idx) {
+        _pj_escape.set(idx, false)
+        return
+    }
+    if u == 92 {
+        _pj_escape.set(idx, true)
+        _pj_key_escaped.set(idx, true)
+        return
+    }
+    if u != 34 {
+        return
+    }
+    if _pj_key_escaped.get(idx) {
+        var raw_units = pj_slice_units(idx, _pj_key_start.get(idx), at)
+        var decoded = pj_decode_strict_string_units(raw_units)
+        if decoded.tag() != JS_STR {
+            pj_fail(idx)
+            return
+        }
+        _pj_key.set(idx, decoded.as_str())
+    } else {
+        var raw = pj_slice_str(idx, _pj_key_start.get(idx), at)
+        _pj_key.set(idx, raw.move)
+    }
+    _pj_mode.set(idx, "colon")
+}
+
+fn pj_open_entry(idx int, kind int, start int) void {
+    var k = _pj_key.get(idx).clone()
+    var slot = find_ent_slot(idx, k.clone())
+    if slot < 0 {
+        _pj_ord.get(idx).push(k.clone())
+        slot = _pj_ent_keys.get(idx).len()
+        _pj_ent_keys.get(idx).push(k.move)
+        _pj_ent_kind.get(idx).push(kind)
+        _pj_ent_start.get(idx).push(start)
+        _pj_ent_end.get(idx).push(-1)
+        _pj_ent_needs_dec.get(idx).push(false)
+        _pj_ent_inv_at.get(idx).push(-1)
+        _pj_ent_len_set.get(idx).push(false)
+        _pj_ent_len_at.get(idx).push(start)
+        _pj_ent_len_val.get(idx).push(0)
+        _pj_ent_txt_set.get(idx).push(false)
+        _pj_ent_txt_at.get(idx).push(start)
+        _pj_ent_txt_len.get(idx).push(0)
+        _pj_ent_txt_units.get(idx).push(List<int>.new())
+        _pj_ent_pfx_limits.get(idx).push(List<int>.new())
+        _pj_ent_pfx_at.get(idx).push(List<int>.new())
+        _pj_ent_pfx_len.get(idx).push(List<int>.new())
+        _pj_ent_pfx_units.get(idx).push(List<List<int>>.new())
+        _pj_ent_val_set.get(idx).push(false)
+        _pj_ent_val_inv.get(idx).push(false)
+        _pj_ent_val_data.get(idx).push(JsVal.of_undefined())
+    } else {
+        // Re-opening a duplicate top-level key resets its entry state
+        _pj_ent_kind.get(idx).set(slot, kind)
+        _pj_ent_start.get(idx).set(slot, start)
+        _pj_ent_end.get(idx).set(slot, -1)
+        _pj_ent_needs_dec.get(idx).set(slot, false)
+        _pj_ent_inv_at.get(idx).set(slot, -1)
+        _pj_ent_len_set.get(idx).set(slot, false)
+        _pj_ent_len_at.get(idx).set(slot, start)
+        _pj_ent_len_val.get(idx).set(slot, 0)
+        _pj_ent_txt_set.get(idx).set(slot, false)
+        _pj_ent_txt_at.get(idx).set(slot, start)
+        _pj_ent_txt_len.get(idx).set(slot, 0)
+        _pj_ent_txt_units.get(idx).set(slot, List<int>.new())
+        _pj_ent_pfx_limits.get(idx).set(slot, List<int>.new())
+        _pj_ent_pfx_at.get(idx).set(slot, List<int>.new())
+        _pj_ent_pfx_len.get(idx).set(slot, List<int>.new())
+        _pj_ent_pfx_units.get(idx).set(slot, List<List<int>>.new())
+        _pj_ent_val_set.get(idx).set(slot, false)
+        _pj_ent_val_inv.get(idx).set(slot, false)
+        _pj_ent_val_data.get(idx).set(slot, JsVal.of_undefined())
+    }
+    _pj_current_idx.set(idx, slot)
+}
+
+fn pj_begin_value(idx int, u int, at int) void {
+    if is_ws_unit(u) {
+        return
+    }
+    if u == 34 {
+        pj_open_entry(idx, 1, at + 1)
+        _pj_escape.set(idx, false)
+        _pj_mode.set(idx, "string")
+        return
+    }
+    if u == 125 || u == 44 || u == 58 || u == 93 {
+        pj_fail(idx)
+        return
+    }
+    pj_open_entry(idx, 2, at)
+    if u == 123 || u == 91 {
+        _pj_mode.set(idx, "nested")
+        var nends = List<int>.new()
+        if u == 123 { nends.push(125) } else { nends.push(93) }
+        _pj_nested_ends.set(idx, nends.move)
+        _pj_nested_in_str.set(idx, false)
+        _pj_escape.set(idx, false)
+        return
+    }
+    _pj_mode.set(idx, "scalar")
+}
+
+fn pj_close_value(idx int, end int) void {
+    var slot = _pj_current_idx.get(idx)
+    if slot >= 0 {
+        _pj_ent_end.get(idx).set(slot, end)
+    }
+    _pj_current_idx.set(idx, -1)
+}
+
+fn pj_step_scalar(idx int, u int, at int) void {
+    if u != 44 && u != 125 && !is_ws_unit(u) {
+        return
+    }
+    pj_close_value(idx, at)
+    if u == 44 {
+        _pj_mode.set(idx, "key-only")
+    } else if u == 125 {
+        _pj_mode.set(idx, "closed")
+    } else {
+        _pj_mode.set(idx, "comma-or-end")
+    }
+}
+
+fn pj_step_nested(idx int, u int, at int) void {
+    if _pj_nested_in_str.get(idx) {
+        _pj_nested_in_str.set(idx, false)
+        return
+    }
+    if u == 34 {
+        _pj_nested_in_str.set(idx, true)
+        return
+    }
+    if u == 123 {
+        _pj_nested_ends.get(idx).push(125)
+        return
+    }
+    if u == 91 {
+        _pj_nested_ends.get(idx).push(93)
+        return
+    }
+    if u == 125 || u == 93 {
+        var nlen = _pj_nested_ends.get(idx).len()
+        if nlen == 0 {
+            pj_fail(idx)
+            return
+        }
+        var expected = _pj_nested_ends.get(idx).remove(nlen - 1)
+        if expected != u {
+            pj_fail(idx)
+            return
+        }
+        if _pj_nested_ends.get(idx).len() == 0 {
+            pj_close_value(idx, at + 1)
+            _pj_mode.set(idx, "comma-or-end")
+        }
+    }
+}
+
+fn pj_step(idx int, u int, at int) void {
+    var mode = _pj_mode.get(idx).clone()
+    if mode == "root" {
+        if is_ws_unit(u) { return }
+        if u == 123 { _pj_mode.set(idx, "key-or-end"); return }
+        pj_fail(idx)
+        return
+    }
+    if mode == "key-or-end" {
+        if is_ws_unit(u) { return }
+        if u == 125 { _pj_mode.set(idx, "closed"); return }
+        if u == 34 { pj_begin_key(idx, at); return }
+        pj_fail(idx)
+        return
+    }
+    if mode == "key-only" {
+        if is_ws_unit(u) { return }
+        if u == 34 { pj_begin_key(idx, at); return }
+        pj_fail(idx)
+        return
+    }
+    if mode == "key" {
+        pj_step_key(idx, u, at)
+        return
+    }
+    if mode == "colon" {
+        if is_ws_unit(u) { return }
+        if u == 58 { _pj_mode.set(idx, "value"); return }
+        pj_fail(idx)
+        return
+    }
+    if mode == "value" {
+        pj_begin_value(idx, u, at)
+        return
+    }
+    if mode == "string" {
+        var slot = _pj_current_idx.get(idx)
+        if slot >= 0 {
+            _pj_ent_end.get(idx).set(slot, at)
+        }
+        _pj_current_idx.set(idx, -1)
+        _pj_mode.set(idx, "comma-or-end")
+        return
+    }
+    if mode == "scalar" {
+        pj_step_scalar(idx, u, at)
+        return
+    }
+    if mode == "nested" {
+        pj_step_nested(idx, u, at)
+        return
+    }
+    if mode == "comma-or-end" {
+        if is_ws_unit(u) { return }
+        if u == 44 { _pj_mode.set(idx, "key-only"); return }
+        if u == 125 { _pj_mode.set(idx, "closed"); return }
+        pj_fail(idx)
+        return
+    }
+    if mode == "closed" {
+        if is_ws_unit(u) { return }
+        pj_fail(idx)
+        return
+    }
+    if mode == "invalid" {
+        return
+    }
+    assert_never(JsVal.of_str(mode), JsVal.of_str("PartialArguments.step"))
+}
+
+fn pj_string_boundary(idx int, ci int, start int) int {
+    var at = start
+    var flen = _pj_chunks.get(idx).get(ci).len()
+    var done = false
+    var result = flen
+    while !done {
+        var quote = -1
+        var qi = at
+        var searching = true
+        while qi < flen && searching {
+            if _pj_chunks.get(idx).get(ci).get(qi) == 34 {
+                quote = qi
+                searching = false
+            } else {
+                qi = qi + 1
+            }
+        }
+        var end = flen
+        if quote >= 0 { end = quote }
+
+        if _pj_mode.get(idx).clone() == "string" {
+            var slot = _pj_current_idx.get(idx)
+            var slot_needs = false
+            if slot >= 0 {
+                slot_needs = _pj_ent_needs_dec.get(idx).get(slot)
+            }
+            if slot >= 0 && !slot_needs {
+                var k = at
+                var needs = false
+                while k < end && !needs {
+                    var cu = _pj_chunks.get(idx).get(ci).get(k)
+                    if cu == 92 || cu < 32 {
+                        needs = true
+                    }
+                    k = k + 1
+                }
+                if needs {
+                    _pj_ent_needs_dec.get(idx).set(slot, true)
+                }
+            }
+        }
+
+        var slash_start = end
+        while slash_start > at && _pj_chunks.get(idx).get(ci).get(slash_start - 1) == 92 {
+            slash_start = slash_start - 1
+        }
+        var odd_slashes = ((end - slash_start) % 2) == 1
+        var prev_esc = slash_start == at && _pj_escape.get(idx)
+        var escaped = odd_slashes != prev_esc
+        _pj_escape.set(idx, quote < 0 && escaped)
+        if quote < 0 || !escaped {
+            result = end
+            done = true
+        } else {
+            at = quote + 1
+        }
+    }
+    return result
+}
+
+fn pj_scan(idx int) void {
+    if _pj_has_obj.get(idx) || _pj_consumed.get(idx) == _pj_size.get(idx) {
+        return
+    }
+    var ci = pj_chunk_at(idx, _pj_consumed.get(idx))
+    while ci < _pj_chunks.get(idx).len() && _pj_invalid_at.get(idx) < 0 {
+        var base = 0
+        if ci > 0 { base = _pj_ends.get(idx).get(ci - 1) }
+        var index = _pj_consumed.get(idx) - base
+        var plen = _pj_chunks.get(idx).get(ci).len()
+        while index < plen && _pj_mode.get(idx).clone() != "invalid" {
+            var m = _pj_mode.get(idx).clone()
+            if m == "string" || (m == "nested" && _pj_nested_in_str.get(idx)) {
+                var b_end = pj_string_boundary(idx, ci, index)
+                _pj_consumed.set(idx, _pj_consumed.get(idx) + (b_end - index))
+                index = b_end
+            }
+            if index < plen {
+                pj_step(idx, _pj_chunks.get(idx).get(ci).get(index), _pj_consumed.get(idx))
+                _pj_consumed.set(idx, _pj_consumed.get(idx) + 1)
+                index = index + 1
+            }
+        }
+        ci = ci + 1
+    }
+}
+
+fn pj_min(a int, b int) int {
+    if a < b { return a }
+    return b
+}
+
+fn pj_read_end(idx int, slot int) int {
+    var ent_end = _pj_ent_end.get(idx).get(slot)
+    var r = _pj_consumed.get(idx)
+    if ent_end >= 0 { r = ent_end }
+    var ent_inv = _pj_ent_inv_at.get(idx).get(slot)
+    if ent_inv >= 0 && ent_inv < r { r = ent_inv }
+    var obj_inv = _pj_invalid_at.get(idx)
+    if obj_inv >= 0 && obj_inv < r { r = obj_inv }
+    return r
+}
+
+fn pj_push_decoded_unit(idx int, slot int, pfx_slot int, u int) void {
+    if pfx_slot < 0 {
+        _pj_ent_txt_units.get(idx).get(slot).push(u)
+    } else {
+        _pj_ent_pfx_units.get(idx).get(slot).get(pfx_slot).push(u)
+    }
+}
+
+fn pj_txt_units_str(idx int, slot int) Str {
+    var tmp = List<int>.new()
+    var i = 0
+    var n = _pj_ent_txt_units.get(idx).get(slot).len()
+    while i < n {
+        tmp.push(_pj_ent_txt_units.get(idx).get(slot).get(i))
+        i = i + 1
+    }
+    return utf16_units_to_str(tmp)
+}
+
+fn pj_pfx_units_str(idx int, slot int, pfx_slot int) Str {
+    var tmp = List<int>.new()
+    var i = 0
+    var n = _pj_ent_pfx_units.get(idx).get(slot).get(pfx_slot).len()
+    while i < n {
+        tmp.push(_pj_ent_pfx_units.get(idx).get(slot).get(pfx_slot).get(i))
+        i = i + 1
+    }
+    return utf16_units_to_str(tmp)
+}
+
+fn pj_read_string(
+    idx int,
+    slot int,
+    cur_at int,
+    cur_len int,
+    pfx_slot int,
+    limit int,
+    materialize bool,
+) List<int> {
+    // Returns [new_at, new_len]
+    var r_at = cur_at
+    var r_len = cur_len
+    var end = pj_read_end(idx, slot)
+    var ent_end = _pj_ent_end.get(idx).get(slot)
+    var needs_dec = _pj_ent_needs_dec.get(idx).get(slot)
+    if !needs_dec {
+        var avail = end - r_at
+        var room = limit - r_len
+        var take = avail
+        if limit >= 0 && room < take { take = room }
+        if take > 0 {
+            if materialize {
+                var sl = pj_slice_units(idx, r_at, r_at + take)
+                var k = 0
+                while k < sl.len() {
+                    pj_push_decoded_unit(idx, slot, pfx_slot, sl.get(k))
+                    k = k + 1
+                }
+            }
+            r_at = r_at + take
+            r_len = r_len + take
+        }
+        var res0 = List<int>.new()
+        res0.push(r_at)
+        res0.push(r_len)
+        return res0
+    }
+
+    var chunk_index = pj_chunk_at(idx, r_at)
+    var stopped = false
+    while !stopped && r_at < end && (limit < 0 || r_len < limit) {
+        var base = 0
+        if chunk_index > 0 { base = _pj_ends.get(idx).get(chunk_index - 1) }
+        var ch_len = _pj_chunks.get(idx).get(chunk_index).len()
+        var start_in = r_at - base
+        var end_in = end - base
+        if ch_len < end_in { end_in = ch_len }
+
+        // Find first escape or control char in current chunk window
+        var bound = start_in
+        while bound < end_in && _pj_chunks.get(idx).get(chunk_index).get(bound) != 92 && _pj_chunks.get(idx).get(chunk_index).get(bound) >= 32 {
+            bound = bound + 1
+        }
+        var plain_len = bound - start_in
+        var take2 = plain_len
+        if limit >= 0 && (limit - r_len) < take2 {
+            take2 = limit - r_len
+        }
+        if take2 > 0 {
+            if materialize {
+                var p = 0
+                while p < take2 {
+                    pj_push_decoded_unit(idx, slot, pfx_slot, _pj_chunks.get(idx).get(chunk_index).get(start_in + p))
+                    p = p + 1
+                }
+            }
+            r_at = r_at + take2
+            r_len = r_len + take2
+            if r_at == base + ch_len {
+                chunk_index = chunk_index + 1
+            }
+        } else {
+            var u0 = _pj_chunks.get(idx).get(chunk_index).get(start_in)
+            if u0 != 92 {
+                // Control char < 32
+                _pj_ent_inv_at.get(idx).set(slot, r_at)
+                _pj_invalid_val.set(idx, true)
+                stopped = true
+            } else if r_at + 1 >= end {
+                if ent_end < 0 {
+                    stopped = true
+                } else {
+                    _pj_ent_inv_at.get(idx).set(slot, r_at)
+                    _pj_invalid_val.set(idx, true)
+                    stopped = true
+                }
+            } else {
+                var t = pj_unit_at(idx, r_at + 1)
+                var decoded_unit = -1
+                var width = 2
+                if t == 117 {
+                    width = 6
+                    var hex_end = r_at + 6
+                    if end < hex_end { hex_end = end }
+                    var hex_units = pj_slice_units(idx, r_at + 2, hex_end)
+                    var valid = true
+                    var hi = 0
+                    while hi < hex_units.len() {
+                        if !is_hex_unit(hex_units.get(hi)) {
+                            valid = false
+                        }
+                        hi = hi + 1
+                    }
+                    if valid {
+                        if hex_units.len() < 4 && ent_end < 0 {
+                            stopped = true
+                        } else if hex_units.len() == 4 {
+                            decoded_unit = parse_hex4(hex_units, 0)
+                        }
+                    }
+                } else {
+                    decoded_unit = simple_escape_unit(t)
+                }
+                if !stopped {
+                    if decoded_unit < 0 {
+                        _pj_ent_inv_at.get(idx).set(slot, r_at)
+                        _pj_invalid_val.set(idx, true)
+                        stopped = true
+                    } else {
+                        if materialize {
+                            pj_push_decoded_unit(idx, slot, pfx_slot, decoded_unit)
+                        }
+                        r_len = r_len + 1
+                        r_at = r_at + width
+                        while chunk_index < _pj_chunks.get(idx).len() && r_at >= _pj_ends.get(idx).get(chunk_index) {
+                            chunk_index = chunk_index + 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var res = List<int>.new()
+    res.push(r_at)
+    res.push(r_len)
+    return res
+}
+
+fn pj_length_now(idx int, key Str, limit int) JsVal {
+    if _pj_has_obj.get(idx) {
+        var obj = _pj_objs.get(idx).share()
+        var ks = obj.own_enumerable_string_keys()
+        var has_k = false
+        var i = 0
+        while i < ks.len() {
+            if ks.get(i).clone() == key { has_k = true }
+            i = i + 1
+        }
+        if !has_k { return JsVal.of_undefined() }
+        var fv = obj.prop_own_value(JsKey.str(key))
+        if fv.tag() != JS_STR { return JsVal.of_undefined() }
+        return JsVal.of_int(str_to_utf16(fv.as_str()).len())
+    }
+    var slot = find_ent_slot(idx, key)
+    if slot < 0 || _pj_ent_kind.get(idx).get(slot) != 1 {
+        return JsVal.of_undefined()
+    }
+    var ent_end = _pj_ent_end.get(idx).get(slot)
+    if _pj_ent_txt_set.get(idx).get(slot) && ent_end >= 0 && _pj_ent_txt_at.get(idx).get(slot) == ent_end {
+        return JsVal.of_int(_pj_ent_txt_len.get(idx).get(slot))
+    }
+    var len_set = _pj_ent_len_set.get(idx).get(slot)
+    if !len_set {
+        _pj_ent_len_set.get(idx).set(slot, true)
+        _pj_ent_len_at.get(idx).set(slot, _pj_ent_start.get(idx).get(slot))
+        _pj_ent_len_val.get(idx).set(slot, 0)
+    }
+    var step_r = pj_read_string(
+        idx, slot,
+        _pj_ent_len_at.get(idx).get(slot),
+        _pj_ent_len_val.get(idx).get(slot),
+        -1, limit, false,
+    )
+    _pj_ent_len_at.get(idx).set(slot, step_r.get(0))
+    _pj_ent_len_val.get(idx).set(slot, step_r.get(1))
+    return JsVal.of_int(step_r.get(1))
+}
+
+fn pj_text_now(idx int, key Str) JsVal {
+    if _pj_has_obj.get(idx) {
+        var obj = _pj_objs.get(idx).share()
+        var ks = obj.own_enumerable_string_keys()
+        var has_k = false
+        var i = 0
+        while i < ks.len() {
+            if ks.get(i).clone() == key { has_k = true }
+            i = i + 1
+        }
+        if !has_k { return JsVal.of_undefined() }
+        var fv = obj.prop_own_value(JsKey.str(key))
+        if fv.tag() != JS_STR { return JsVal.of_undefined() }
+        return fv
+    }
+    var slot = find_ent_slot(idx, key)
+    if slot < 0 || _pj_ent_kind.get(idx).get(slot) != 1 {
+        return JsVal.of_undefined()
+    }
+    var txt_set1 = _pj_ent_txt_set.get(idx).get(slot)
+    if !txt_set1 {
+        _pj_ent_txt_set.get(idx).set(slot, true)
+        _pj_ent_txt_at.get(idx).set(slot, _pj_ent_start.get(idx).get(slot))
+        _pj_ent_txt_len.get(idx).set(slot, 0)
+        _pj_ent_txt_units.get(idx).set(slot, List<int>.new())
+    }
+    var step_r = pj_read_string(
+        idx, slot,
+        _pj_ent_txt_at.get(idx).get(slot),
+        _pj_ent_txt_len.get(idx).get(slot),
+        -1, -1, true,
+    )
+    _pj_ent_txt_at.get(idx).set(slot, step_r.get(0))
+    _pj_ent_txt_len.get(idx).set(slot, step_r.get(1))
+    return JsVal.of_str(pj_txt_units_str(idx, slot))
+}
+
+fn pj_text_prefix_now(idx int, key Str, max_length int) JsVal {
+    if _pj_has_obj.get(idx) {
+        var obj = _pj_objs.get(idx).share()
+        var ks = obj.own_enumerable_string_keys()
+        var has_k = false
+        var i = 0
+        while i < ks.len() {
+            if ks.get(i).clone() == key { has_k = true }
+            i = i + 1
+        }
+        if !has_k { return JsVal.of_undefined() }
+        var fv = obj.prop_own_value(JsKey.str(key))
+        if fv.tag() != JS_STR { return JsVal.of_undefined() }
+        var uall = str_to_utf16(fv.as_str())
+        var cut = pj_min(max_length, uall.len())
+        var sub = List<int>.new()
+        var k = 0
+        while k < cut {
+            sub.push(uall.get(k))
+            k = k + 1
+        }
+        return JsVal.of_str(utf16_units_to_str(sub))
+    }
+    var slot = find_ent_slot(idx, key)
+    if slot < 0 || _pj_ent_kind.get(idx).get(slot) != 1 {
+        return JsVal.of_undefined()
+    }
+    var pslot = -1
+    var pi = 0
+    var lim_n = _pj_ent_pfx_limits.get(idx).get(slot).len()
+    while pi < lim_n {
+        if _pj_ent_pfx_limits.get(idx).get(slot).get(pi) == max_length {
+            pslot = pi
+        }
+        pi = pi + 1
+    }
+    if pslot < 0 {
+        pslot = lim_n
+        _pj_ent_pfx_limits.get(idx).get(slot).push(max_length)
+        _pj_ent_pfx_at.get(idx).get(slot).push(_pj_ent_start.get(idx).get(slot))
+        _pj_ent_pfx_len.get(idx).get(slot).push(0)
+        _pj_ent_pfx_units.get(idx).get(slot).push(List<int>.new())
+    }
+    var step_r = pj_read_string(
+        idx, slot,
+        _pj_ent_pfx_at.get(idx).get(slot).get(pslot),
+        _pj_ent_pfx_len.get(idx).get(slot).get(pslot),
+        pslot, max_length, true,
+    )
+    _pj_ent_pfx_at.get(idx).get(slot).set(pslot, step_r.get(0))
+    _pj_ent_pfx_len.get(idx).get(slot).set(pslot, step_r.get(1))
+    return JsVal.of_str(pj_pfx_units_str(idx, slot, pslot))
+}
+
+fn pj_value_now(idx int, key Str) JsVal {
+    if _pj_has_obj.get(idx) {
+        var obj = _pj_objs.get(idx).share()
+        var ks = obj.own_enumerable_string_keys()
+        var has_k = false
+        var i = 0
+        while i < ks.len() {
+            if ks.get(i).clone() == key { has_k = true }
+            i = i + 1
+        }
+        if !has_k { return JsVal.of_undefined() }
+        var fv = obj.prop_own_value(JsKey.str(key))
+        if fv.tag() == JS_STR { return JsVal.of_undefined() }
+        return fv
+    }
+    var slot = find_ent_slot(idx, key)
+    if slot < 0 || _pj_ent_kind.get(idx).get(slot) != 2 {
+        return JsVal.of_undefined()
+    }
+    var ent_end = _pj_ent_end.get(idx).get(slot)
+    if ent_end < 0 || _pj_ent_val_inv.get(idx).get(slot) {
+        return JsVal.of_undefined()
+    }
+    var val_set = _pj_ent_val_set.get(idx).get(slot)
+    if !val_set {
+        var raw = pj_slice_str(idx, _pj_ent_start.get(idx).get(slot), ent_end)
+        var ok = true
+        var parsed = JsVal.of_undefined()
+        try {
+            parsed = json_parse_exact(raw)
+        } catch _e {
+            ok = false
+        }
+        if ok {
+            _pj_ent_val_set.get(idx).set(slot, true)
+            _pj_ent_val_data.get(idx).set(slot, parsed.share())
+        } else {
+            _pj_ent_val_inv.get(idx).set(slot, true)
+            _pj_invalid_val.set(idx, true)
+            return JsVal.of_undefined()
+        }
+    }
+    return _pj_ent_val_data.get(idx).get(slot).share()
+}
+
+fn pj_eval_read(idx int, kind Str, key Str, step int, offset int, limit int) JsVal {
+    if kind == "closed" {
+        var c = _pj_sealed.get(idx) || _pj_mode.get(idx).clone() == "closed" || _pj_mode.get(idx).clone() == "invalid"
+        return JsVal.of_bool(c)
+    }
+    if kind == "keys" {
+        if _pj_has_obj.get(idx) {
+            return JsVal.of_int(_pj_objs.get(idx).own_enumerable_string_keys().len())
+        }
+        return JsVal.of_int(_pj_ord.get(idx).len())
+    }
+    if kind == "has" {
+        if _pj_has_obj.get(idx) {
+            var ks = _pj_objs.get(idx).own_enumerable_string_keys()
+            var i = 0
+            while i < ks.len() {
+                if ks.get(i).clone() == key { return JsVal.of_bool(true) }
+                i = i + 1
+            }
+            return JsVal.of_bool(false)
+        }
+        return JsVal.of_bool(find_ent_slot(idx, key) >= 0)
+    }
+    if kind == "complete" {
+        if _pj_has_obj.get(idx) {
+            var ks2 = _pj_objs.get(idx).own_enumerable_string_keys()
+            var j = 0
+            while j < ks2.len() {
+                if ks2.get(j).clone() == key { return JsVal.of_bool(true) }
+                j = j + 1
+            }
+            return JsVal.of_bool(false)
+        }
+        var slot = find_ent_slot(idx, key)
+        if slot < 0 || _pj_ent_end.get(idx).get(slot) < 0 {
+            return JsVal.of_bool(false)
+        }
+        if _pj_ent_kind.get(idx).get(slot) == 1 {
+            return JsVal.of_bool(_pj_ent_inv_at.get(idx).get(slot) < 0)
+        }
+        var val_inv = _pj_ent_val_inv.get(idx).get(slot)
+        return JsVal.of_bool(!val_inv)
+    }
+    if kind == "length" {
+        var lv = pj_length_now(idx, key, -1)
+        if lv.tag() != JS_INT { return JsVal.of_undefined() }
+        return JsVal.of_int(ceil_div_int(lv.as_int() + offset, step))
+    }
+    if kind == "exceeds" {
+        var lv2 = pj_length_now(idx, key, limit + 1)
+        var num = 0
+        if lv2.tag() == JS_INT { num = lv2.as_int() }
+        return JsVal.of_bool(num > limit)
+    }
+    if kind == "text" {
+        return pj_text_now(idx, key)
+    }
+    if kind == "prefix" {
+        return pj_text_prefix_now(idx, key, limit)
+    }
+    if kind == "value" {
+        return pj_value_now(idx, key)
+    }
+    return JsVal.of_undefined()
+}
+
+fn pj_read_equal(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == JS_UNDEFINED && tb == JS_UNDEFINED { return true }
+    if ta == JS_BOOL && tb == JS_BOOL { return a.as_bool() == b.as_bool() }
+    if ta == JS_INT && tb == JS_INT { return a.as_int() == b.as_int() }
+    if ta == JS_STR && tb == JS_STR { return a.as_str() == b.as_str() }
+    return a.same_ref(b)
+}
+
+fn pj_remember_cmp(idx int, rid Str, kind Str, key Str, step int, offset int, limit int, cmp JsVal) void {
+    if _pj_sealed.get(idx) {
+        return
+    }
+    var i = 0
+    var rn = _pj_rd_ids.get(idx).len()
+    while i < rn {
+        if _pj_rd_ids.get(idx).get(i).clone() == rid {
+            return
+        }
+        i = i + 1
+    }
+    _pj_rd_ids.get(idx).push(rid.clone())
+    _pj_rd_kind.get(idx).push(kind.clone())
+    _pj_rd_key.get(idx).push(key.clone())
+    _pj_rd_step.get(idx).push(step)
+    _pj_rd_offset.get(idx).push(offset)
+    _pj_rd_limit.get(idx).push(limit)
+    _pj_rd_last.get(idx).push(cmp.share())
+}
+
+fn pj_settle_matches_chunks(idx int, text Str) bool {
+    var text_units = str_to_utf16(text)
+    if _pj_has_obj.get(idx) || text_units.len() != _pj_size.get(idx) {
+        return false
+    }
+    var offset = 0
+    var ci = 0
+    var ccount = _pj_chunks.get(idx).len()
+    while ci < ccount {
+        var clen = _pj_chunks.get(idx).get(ci).len()
+        var j = 0
+        while j < clen {
+            if _pj_chunks.get(idx).get(ci).get(j) != text_units.get(offset + j) {
+                return false
+            }
+            j = j + 1
+        }
+        offset = offset + clen
+        ci = ci + 1
+    }
+    return true
+}
+
+/// Lazily scanned streaming JSON top-level argument view (`PartialArguments`).
+pub type PartialArguments {
+    pub id int
+
+    /// Shared canonical empty view (`PartialArguments.EMPTY`).
+    static fn empty() PartialArguments {
+        if _pj_empty_id == 0 {
+            _pj_empty_id = PartialArguments.from_object(JsVal.of_object()).id
+        }
+        return PartialArguments { id: _pj_empty_id }
+    }
+
+    /// Construct a new empty streaming `PartialArguments` instance.
+    static fn new() PartialArguments {
+        return PartialArguments { id: alloc_pj_instance() }
+    }
+
+    /// View finished JSON argument text lazily without scanning until read (`fromText`).
+    static fn from_text(text Str) PartialArguments {
+        var pa = PartialArguments.new()
+        pa.append(text)
+        var idx = find_pj(pa.id)
+        _pj_sealed.set(idx, true)
+        return pa
+    }
+
+    /// View an already parsed object payload (`fromObject`).
+    static fn from_object(value JsVal) PartialArguments {
+        var pa = PartialArguments.new()
+        var idx = find_pj(pa.id)
+        var obj = JsVal.of_object()
+        if value.tag() == JS_OBJECT {
+            obj = value
+        }
+        _pj_has_obj.set(idx, true)
+        _pj_objs.set(idx, obj.share())
+        _pj_sealed.set(idx, true)
+        return pa
+    }
+
+    /// Whether this view rejects further appends.
+    fn is_sealed() bool {
+        var idx = find_pj(.id)
+        if idx < 0 { return true }
+        return _pj_sealed.get(idx)
+    }
+
+    /// Whether indexing or a content read discovered invalid JSON.
+    fn invalid() bool {
+        var idx = find_pj(.id)
+        if idx < 0 { return false }
+        pj_scan(idx)
+        return _pj_mode.get(idx).clone() == "invalid" || _pj_invalid_val.get(idx)
+    }
+
+    /// Retain streamed argument text without scanning (`append`).
+    fn append(fragment Str) void {
+        var idx = find_pj(.id)
+        if idx < 0 { return }
+        if _pj_sealed.get(idx) {
+            throw_plain_error("Error", "PartialArguments: cannot append to a sealed view")
+        }
+        if fragment == "" {
+            return
+        }
+        var u = str_to_utf16(fragment)
+        if u.len() == 0 {
+            return
+        }
+        var next_sz = _pj_size.get(idx) + u.len()
+        _pj_size.set(idx, next_sz)
+        _pj_chunks.get(idx).push(u.move)
+        _pj_ends.get(idx).push(next_sz)
+    }
+
+    /// Reconcile a streamed prefix with authoritative complete text (`settle`).
+    fn settle(text Str) PartialArguments {
+        var idx = find_pj(.id)
+        if idx < 0 {
+            return PartialArguments.from_text(text)
+        }
+        if !pj_settle_matches_chunks(idx, text.clone()) {
+            return PartialArguments.from_text(text)
+        }
+        var text_u = str_to_utf16(text)
+        var new_chunks = List<List<int>>.new()
+        var new_ends = List<int>.new()
+        if text_u.len() > 0 {
+            new_ends.push(text_u.len())
+            new_chunks.push(text_u.move)
+        }
+        _pj_chunks.set(idx, new_chunks.move)
+        _pj_ends.set(idx, new_ends.move)
+        _pj_sealed.set(idx, true)
+        return PartialArguments { id: .id }
+    }
+
+    /// Advance publication baseline over remembered reads (`refresh`).
+    fn refresh() bool {
+        var idx = find_pj(.id)
+        if idx < 0 { return false }
+        var rn = _pj_rd_ids.get(idx).len()
+        if rn == 0 {
+            return false
+        }
+        pj_scan(idx)
+        var changed = false
+        var has_completions = false
+        var i = 0
+        while i < rn {
+            var kind = _pj_rd_kind.get(idx).get(i).clone()
+            if kind == "complete" {
+                has_completions = true
+            } else {
+                var now_v = pj_eval_read(
+                    idx, kind,
+                    _pj_rd_key.get(idx).get(i).clone(),
+                    _pj_rd_step.get(idx).get(i),
+                    _pj_rd_offset.get(idx).get(i),
+                    _pj_rd_limit.get(idx).get(i),
+                )
+                if !pj_read_equal(now_v.share(), _pj_rd_last.get(idx).get(i).share()) {
+                    _pj_rd_last.get(idx).set(i, now_v.share())
+                    changed = true
+                }
+            }
+            i = i + 1
+        }
+        if has_completions {
+            var j = 0
+            while j < rn {
+                var kind2 = _pj_rd_kind.get(idx).get(j).clone()
+                if kind2 == "complete" {
+                    var now_v2 = pj_eval_read(
+                        idx, kind2,
+                        _pj_rd_key.get(idx).get(j).clone(),
+                        _pj_rd_step.get(idx).get(j),
+                        _pj_rd_offset.get(idx).get(j),
+                        _pj_rd_limit.get(idx).get(j),
+                    )
+                    if !pj_read_equal(now_v2.share(), _pj_rd_last.get(idx).get(j).share()) {
+                        _pj_rd_last.get(idx).set(j, now_v2.share())
+                        changed = true
+                    }
+                }
+                j = j + 1
+            }
+        }
+        if _pj_sealed.get(idx) {
+            _pj_rd_ids.set(idx, List<Str>.new())
+            _pj_rd_kind.set(idx, List<Str>.new())
+            _pj_rd_key.set(idx, List<Str>.new())
+            _pj_rd_step.set(idx, List<int>.new())
+            _pj_rd_offset.set(idx, List<int>.new())
+            _pj_rd_limit.set(idx, List<int>.new())
+            _pj_rd_last.set(idx, List<JsVal>.new())
+        }
+        return changed
+    }
+
+    /// Check whether no further fields can arrive (`closed`).
+    fn closed() bool {
+        var idx = find_pj(.id)
+        if idx < 0 { return true }
+        pj_scan(idx)
+        var res = pj_eval_read(idx, "closed", "", 1, 0, 0)
+        pj_remember_cmp(idx, "closed/", "closed", "", 1, 0, 0, res.share())
+        return res.as_bool()
+    }
+
+    /// List discovered top-level keys in first-appearance order (`keys`).
+    fn keys() JsVal {
+        var idx = find_pj(.id)
+        var out = JsVal.of_array()
+        if idx < 0 { return out }
+        pj_scan(idx)
+        if _pj_has_obj.get(idx) {
+            var ks = _pj_objs.get(idx).own_enumerable_string_keys()
+            var i = 0
+            while i < ks.len() {
+                out.arr_push(JsVal.of_str(ks.get(i).clone()))
+                i = i + 1
+            }
+            pj_remember_cmp(idx, "keys/", "keys", "", 1, 0, 0, JsVal.of_int(ks.len()))
+            return out
+        }
+        var on = _pj_ord.get(idx).len()
+        var j = 0
+        while j < on {
+            out.arr_push(JsVal.of_str(_pj_ord.get(idx).get(j).clone()))
+            j = j + 1
+        }
+        pj_remember_cmp(idx, "keys/", "keys", "", 1, 0, 0, JsVal.of_int(on))
+        return out
+    }
+
+    /// Check whether a top-level field has appeared (`has_key`).
+    fn has_key(key Str) bool {
+        var idx = find_pj(.id)
+        if idx < 0 { return false }
+        pj_scan(idx)
+        var res = pj_eval_read(idx, "has", key.clone(), 1, 0, 0)
+        pj_remember_cmp(idx, "has/" + key.clone(), "has", key.clone(), 1, 0, 0, res.share())
+        return res.as_bool()
+    }
+
+    /// Check whether a field's closing delimiter has arrived without invalid content (`complete`).
+    fn complete(key Str) bool {
+        var idx = find_pj(.id)
+        if idx < 0 { return false }
+        pj_scan(idx)
+        var res = pj_eval_read(idx, "complete", key.clone(), 1, 0, 0)
+        pj_remember_cmp(idx, "complete/" + key.clone(), "complete", key.clone(), 1, 0, 0, res.share())
+        return res.as_bool()
+    }
+
+    /// Read decoded UTF-16 string length with optional step/offset granularity (`stringLength`).
+    fn string_length(key Str, options JsVal) JsVal {
+        var idx = find_pj(.id)
+        if idx < 0 { return JsVal.of_undefined() }
+        var step = 1
+        var offset = 0
+        if options.tag() == JS_OBJECT {
+            var sv = options.prop_own_value(JsKey.str("step"))
+            if sv.tag() == JS_INT { step = sv.as_int() }
+            else if sv.tag() == JS_FLOAT { step = sv.as_f64().to(int) }
+            if step < 1 { step = 1 }
+            var ov = options.prop_own_value(JsKey.str("offset"))
+            if ov.tag() == JS_INT { offset = ov.as_int() }
+            else if ov.tag() == JS_FLOAT { offset = ov.as_f64().to(int) }
+        }
+        pj_scan(idx)
+        var raw_len = pj_length_now(idx, key.clone(), -1)
+        var cmp = JsVal.of_undefined()
+        if raw_len.tag() == JS_INT {
+            cmp = JsVal.of_int(ceil_div_int(raw_len.as_int() + offset, step))
+        }
+        var rid = "length:" + step.to(Str) + ":" + offset.to(Str) + "/" + key.clone()
+        pj_remember_cmp(idx, rid, "length", key.clone(), step, offset, 0, cmp)
+        return raw_len
+    }
+
+    /// Check whether string length exceeds `max_length` without materializing text (`stringExceeds`).
+    fn string_exceeds(key Str, max_length int) bool {
+        var idx = find_pj(.id)
+        if idx < 0 { return false }
+        var limit = max_length
+        if limit < 0 { limit = 0 }
+        pj_scan(idx)
+        var lv = pj_length_now(idx, key.clone(), limit + 1)
+        var num = 0
+        if lv.tag() == JS_INT { num = lv.as_int() }
+        var res = num > limit
+        var rid = "exceeds:" + limit.to(Str) + "/" + key.clone()
+        pj_remember_cmp(idx, rid, "exceeds", key.clone(), 1, 0, limit, JsVal.of_bool(res))
+        return res
+    }
+
+    /// Read decoded string content so far (`text`).
+    fn text(key Str) JsVal {
+        var idx = find_pj(.id)
+        if idx < 0 { return JsVal.of_undefined() }
+        pj_scan(idx)
+        var res = pj_text_now(idx, key.clone())
+        pj_remember_cmp(idx, "text/" + key.clone(), "text", key.clone(), 1, 0, 0, res.share())
+        return res
+    }
+
+    /// Read at most the first `max_length` decoded UTF-16 units (`textPrefix`).
+    fn text_prefix(key Str, max_length int) JsVal {
+        var idx = find_pj(.id)
+        if idx < 0 { return JsVal.of_undefined() }
+        var limit = max_length
+        if limit < 1 { limit = 1 }
+        pj_scan(idx)
+        var res = pj_text_prefix_now(idx, key.clone(), limit)
+        var rid = "prefix:" + limit.to(Str) + "/" + key.clone()
+        pj_remember_cmp(idx, rid, "prefix", key.clone(), 1, 0, limit, res.share())
+        return res
+    }
+
+    /// Read a completed non-string argument (`value`).
+    fn value(key Str) JsVal {
+        var idx = find_pj(.id)
+        if idx < 0 { return JsVal.of_undefined() }
+        pj_scan(idx)
+        var res = pj_value_now(idx, key.clone())
+        pj_remember_cmp(idx, "value/" + key.clone(), "value", key.clone(), 1, 0, 0, res.share())
+        return res
+    }
+}

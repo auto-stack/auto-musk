@@ -1,0 +1,475 @@
+// Auto-side dual-trace driver for PLAN-036: `@deepseek-ai/dsh-util-values`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.register_js_function
+use schemastery.index.js_json_stringify
+
+use util_values.index.LengthReadOptions
+use util_values.index.PartialArguments
+use util_values.index.WeakMapWithValues
+use util_values.index.assert_never
+use util_values.index.deep_equal_json
+use util_values.index.deep_freeze
+use util_values.index.is_json_value
+use util_values.index.snapshot_json_value
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+
+fn emit_trace(c Str, step int, op Str, payload JsVal) void {
+    var doc = JsVal.of_object()
+    doc.set_str("case", JsVal.of_str(c))
+    doc.set_str("step", JsVal.of_int(step))
+    doc.set_str("op", JsVal.of_str(op))
+    var ks = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        doc.set_str(k.clone(), payload.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(doc))
+}
+
+fn emit_case_pass(c Str) void {
+    print("CASE_PASS|" + c)
+}
+
+type DummyFn as JsCallable {
+    tag int
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DummyFn { tag: .tag }
+        return c
+    }
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_int(1)
+    }
+}
+
+fn or_null(v JsVal) JsVal {
+    if v.tag() == JS_UNDEFINED {
+        return JsVal.of_null()
+    }
+    return v
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_json_snapshot_validate_equal_and_freeze"
+
+    var leaf = JsVal.of_object()
+    leaf.set_str("x", JsVal.of_int(1))
+    var dag = JsVal.of_object()
+    dag.set_str("a", leaf.share())
+    dag.set_str("b", leaf.share())
+    var snap_dag = snapshot_json_value(dag.share())
+    var dag_a = snap_dag.prop_own_value(JsKey.str("a"))
+    var dag_b = snap_dag.prop_own_value(JsKey.str("b"))
+    var dag_diff_b = !(dag_a.same_ref(dag_b.share()))
+    var dag_diff_l = !(dag_a.same_ref(leaf))
+    var dag_detached = dag_diff_b && dag_diff_l && deep_equal_json(snap_dag, dag)
+
+    var cyc = JsVal.of_object()
+    cyc.set_str("self", cyc.share())
+
+    var sparse = JsVal.of_array()
+    sparse.arr_push(JsVal.of_hole())
+    sparse.arr_push(JsVal.of_int(2))
+
+    var non_enum = JsVal.of_object()
+    non_enum.set_prop_desc(JsKey.str("hidden"), JsVal.of_int(1), true, false, true)
+
+    var date_val = JsVal.of_date(0)
+    var fn_cb JsCallable = DummyFn { tag: 1 }
+    var fn_val = register_js_function("fn_v", 0, false, JsVal.of_undefined(), fn_cb)
+
+    var proto_val = JsVal.of_object()
+    proto_val.set_str("admin", JsVal.of_bool(true))
+    var proto_input = JsVal.of_object()
+    proto_input.set_prop_desc(JsKey.str("__proto__"), proto_val, true, true, true)
+    var snap_proto = snapshot_json_value(proto_input)
+    var has_proto_key = false
+    var pks = snap_proto.own_enumerable_string_keys()
+    var pi = 0
+    while pi < pks.len() {
+        if pks.get(pi).clone() == "__proto__" { has_proto_key = true }
+        pi = pi + 1
+    }
+    var proto_own = has_proto_key && snap_proto.prop_own_value(JsKey.str("__proto__")).prop_own_value(JsKey.str("admin")).as_bool()
+
+    var assert_msg = ""
+    try {
+        assert_never(JsVal.of_str("bad-tag"), JsVal.of_str("TestCtx"))
+    } catch e {
+        assert_msg = e.to(Str)
+        // Extract pure message after Error prefix if formatted as "Error: ..."
+        var colon_idx = -1
+        var i = 0
+        while i + 2 <= assert_msg.len() && colon_idx < 0 {
+            if assert_msg.slice(i, i + 2).to(Str) == ": " {
+                var head = assert_msg.slice(0, i).to(Str)
+                if head == "Error" {
+                    colon_idx = i + 2
+                }
+            }
+            i = i + 1
+        }
+        if colon_idx >= 0 {
+            assert_msg = assert_msg.slice(colon_idx, assert_msg.len()).to(Str)
+        }
+    }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("valid_null_prim", JsVal.of_bool(is_json_value(JsVal.of_null()) && is_json_value(JsVal.of_bool(true)) && is_json_value(JsVal.of_int(12)) && is_json_value(JsVal.of_str("hi"))))
+    p1.set_str("reject_neg_zero", JsVal.of_bool(!is_json_value(JsVal.of_neg_zero()) && snapshot_json_value(JsVal.of_neg_zero()).tag() == JS_UNDEFINED))
+    p1.set_str("reject_nan_inf", JsVal.of_bool(!is_json_value(JsVal.of_nan()) && !is_json_value(JsVal.of_pos_inf()) && !is_json_value(JsVal.of_neg_inf())))
+    p1.set_str("reject_date_fn", JsVal.of_bool(!is_json_value(date_val) && !is_json_value(fn_val) && !is_json_value(JsVal.of_undefined())))
+    p1.set_str("reject_cycle", JsVal.of_bool(!is_json_value(cyc.share()) && snapshot_json_value(cyc).tag() == JS_UNDEFINED))
+    p1.set_str("reject_sparse_extra", JsVal.of_bool(!is_json_value(sparse) && !is_json_value(non_enum)))
+    p1.set_str("dag_detached", JsVal.of_bool(dag_detached))
+    p1.set_str("proto_own_preserved", JsVal.of_bool(proto_own))
+    p1.set_str("assert_never_msg", JsVal.of_str(assert_msg))
+    emit_trace(c, 1, "json_validate_snapshot_and_assert_never", p1)
+
+    var left = JsVal.of_object()
+    left.set_str("a", JsVal.of_int(1))
+    var li_o = JsVal.of_object()
+    li_o.set_str("c", JsVal.of_neg_zero())
+    li_o.set_str("d", JsVal.of_str("x"))
+    var li_arr = JsVal.of_array()
+    li_arr.arr_push(JsVal.of_bool(true))
+    li_arr.arr_push(li_o)
+    left.set_str("b", li_arr)
+
+    var right = JsVal.of_object()
+    var ri_o = JsVal.of_object()
+    ri_o.set_str("d", JsVal.of_str("x"))
+    ri_o.set_str("c", JsVal.of_int(0))
+    var ri_arr = JsVal.of_array()
+    ri_arr.arr_push(JsVal.of_bool(true))
+    ri_arr.arr_push(ri_o)
+    right.set_str("b", ri_arr)
+    right.set_str("a", JsVal.of_int(1))
+
+    var eq_permute = deep_equal_json(left, right)
+    var mis_a = JsVal.of_object()
+    mis_a.set_str("a", JsVal.of_int(1))
+    var mis_b = JsVal.of_object()
+    mis_b.set_str("a", JsVal.of_int(1))
+    mis_b.set_str("b", JsVal.of_int(2))
+    var eq_mismatch = deep_equal_json(mis_a, mis_b)
+
+    var sig = JsVal.of_object()
+    sig.set_str("name", JsVal.of_str("AbortSignal"))
+    sig.set_str("aborted", JsVal.of_bool(false))
+    var items = JsVal.of_array()
+    items.arr_push(JsVal.of_int(1))
+    items.arr_push(JsVal.of_int(2))
+    var nested = JsVal.of_object()
+    nested.set_str("items", items)
+    var meta = JsVal.of_object()
+    meta.set_str("ok", JsVal.of_bool(true))
+    var graph = JsVal.of_object()
+    graph.set_str("nested", nested)
+    graph.set_str("sig", sig)
+    graph.set_str("meta", meta)
+    var frozen = deep_freeze(graph)
+    var f_nested = frozen.prop_own_value(JsKey.str("nested"))
+    var f_items = f_nested.prop_own_value(JsKey.str("items"))
+    var f_sig = frozen.prop_own_value(JsKey.str("sig"))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("eq_permute_neg_zero", JsVal.of_bool(eq_permute))
+    p2.set_str("eq_mismatch", JsVal.of_bool(eq_mismatch))
+    p2.set_str("frozen_root_nested", JsVal.of_bool(frozen.is_frozen() && f_nested.is_frozen() && f_items.is_frozen()))
+    var sig_not_frozen = !(f_sig.is_frozen())
+    p2.set_str("abort_signal_mutable", JsVal.of_bool(sig_not_frozen))
+    emit_trace(c, 2, "deep_equal_and_deep_freeze", p2)
+
+    emit_case_pass(c)
+}
+
+fn names_of_values(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(arr.arr_get(i).prop_own_value(JsKey.str("name")))
+        i = i + 1
+    }
+    return out
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_weak_map_with_values_lifecycle"
+
+    var k1 = JsVal.of_object()
+    var k2 = JsVal.of_object()
+    var v1 = JsVal.of_object()
+    v1.set_str("name", JsVal.of_str("first"))
+    var v2 = JsVal.of_object()
+    v2.set_str("name", JsVal.of_str("second"))
+    var v3 = JsVal.of_object()
+    v3.set_str("name", JsVal.of_str("replacement"))
+
+    var wm = WeakMapWithValues.new()
+    var k1_absent = !(wm.has_key(k1.share()))
+    var before_empty = wm.get(k1.share()).tag() == JS_UNDEFINED && k1_absent
+    var ret_wm = wm.set(k1.share(), v1.share())
+    var fluent = ret_wm.id == wm.id
+    var _u2 = wm.set(k2.share(), v2.share())
+    var _u3 = wm.set(k1.share(), v1.share())
+    var order_ident = names_of_values(wm.values_js())
+    var _u4 = wm.set(k1.share(), v3.share())
+    var order_replace = names_of_values(wm.values_js())
+
+    var p1 = JsVal.of_object()
+    p1.set_str("before_empty", JsVal.of_bool(before_empty))
+    p1.set_str("fluent_set", JsVal.of_bool(fluent))
+    p1.set_str("has_k2", JsVal.of_bool(wm.has_key(k2.share()) && wm.get(k1.share()).same_ref(v3)))
+    p1.set_str("order_after_identical", order_ident)
+    p1.set_str("order_after_replace", order_replace)
+    emit_trace(c, 1, "weak_map_lookup_insert_and_dedup", p1)
+
+    var del_missing = wm.delete(JsVal.of_object())
+    var del_k1 = wm.delete(k1.share())
+    var after_del = names_of_values(wm.values_js())
+    wm.clear()
+    var after_clear_len = wm.values_js().arr_len()
+    var k2_absent = !(wm.has_key(k2.share()))
+    var cleared_lookup = wm.get(k2.share()).tag() == JS_UNDEFINED && k2_absent
+    var _u5 = wm.set(k1, v1)
+    var reuse_order = names_of_values(wm.values_js())
+
+    var p2 = JsVal.of_object()
+    p2.set_str("del_missing", JsVal.of_bool(del_missing))
+    p2.set_str("del_k1", JsVal.of_bool(del_k1))
+    p2.set_str("after_del", after_del)
+    p2.set_str("after_clear_len", JsVal.of_int(after_clear_len))
+    p2.set_str("cleared_lookup", JsVal.of_bool(cleared_lookup))
+    p2.set_str("reuse_order", reuse_order)
+    emit_trace(c, 2, "weak_map_delete_clear_and_reuse", p2)
+
+    emit_case_pass(c)
+}
+
+fn stream_two(f1 Str, f2 Str, key Str) JsVal {
+    var pa = PartialArguments.new()
+    pa.append(f1)
+    pa.append(f2)
+    var out = JsVal.of_object()
+    out.set_str("text", or_null(pa.text(key.clone())))
+    out.set_str("later", or_null(pa.text("later")))
+    out.set_str("closed", JsVal.of_bool(pa.closed()))
+    out.set_str("complete", JsVal.of_bool(pa.complete(key)))
+    out.set_str("invalid", JsVal.of_bool(pa.invalid()))
+    return out
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_partial_arguments_streaming_strings_and_escapes"
+
+    var r1 = stream_two("{\"command\":\"a\\\\", "\\\"b\",\"later\":\"ok\"}", "command")
+    var r2 = stream_two("{\"command\":\"a\\\\", "\\\\\",\"later\":\"ok\"}", "command")
+    var r3 = stream_two("{\"command\":\"a\\u00", "22b\",\"later\":\"ok\"}", "command")
+    var r4 = stream_two("{\"file_path\":\"a\\u", "4e2d\"}", "file_path")
+
+    var pu = PartialArguments.from_text("{\"file_path\":\"😀bc\",\"other\":1}")
+    var opts = JsVal.of_object()
+    opts.set_str("step", JsVal.of_int(4))
+    opts.set_str("offset", JsVal.of_int(1))
+    var len_opts = pu.string_length("file_path", opts)
+    var ex3 = pu.string_exceeds("file_path", 3)
+    var ex4 = pu.string_exceeds("file_path", 4)
+    var pfx4 = pu.text_prefix("file_path", 4)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("odd_slash", r1)
+    p1.set_str("even_slash", r2)
+    p1.set_str("unicode_quote", r3)
+    p1.set_str("unicode_cjk", r4)
+    p1.set_str("surrogate_len", or_null(len_opts))
+    var ex_arr = JsVal.of_array()
+    ex_arr.arr_push(JsVal.of_bool(ex3))
+    ex_arr.arr_push(JsVal.of_bool(ex4))
+    p1.set_str("exceeds_3_4", ex_arr)
+    p1.set_str("prefix_4", or_null(pfx4))
+    emit_trace(c, 1, "streaming_quotes_backslashes_and_escapes", p1)
+
+    var pa = PartialArguments.new()
+    var ref_empty = pa.refresh()
+    pa.append("{\"content\":\"abc\"")
+    var ref_unread = pa.refresh()
+    var lo1 = JsVal.of_object()
+    lo1.set_str("step", JsVal.of_int(4))
+    var len1 = pa.string_length("content", lo1.share())
+    pa.append(",\"next\":\"z\"}")
+    var ref_closed = pa.refresh()
+
+    var st1 = PartialArguments.new()
+    st1.append("{\"c\":\"ab\"")
+    var _l0 = st1.string_length("c", lo1.share())
+    var c1 = st1.refresh()
+
+    var st2 = PartialArguments.new()
+    st2.append("{\"c\":\"ab")
+    var _l1 = st2.string_length("c", lo1)
+    st2.append("c\"")
+    var c_step3 = st2.refresh()
+    st2.append("}")
+    var c_close_only = st2.refresh()
+
+    var comp_track = PartialArguments.new()
+    comp_track.append("{\"k\":\"ab")
+    var _c_before = comp_track.complete("k")
+    comp_track.append("\"")
+    var comp_done = comp_track.refresh()
+
+    var inv_q = PartialArguments.from_text("{\"file_path\":\"ab\\q\",\"later\":\"x\"}")
+    var q_pfx = inv_q.text("file_path")
+    var q_cmp = inv_q.complete("file_path")
+    var q_inv = inv_q.invalid()
+
+    var inv_ctrl = PartialArguments.from_text("{\"file_path\":\"ab\nc\",\"later\":\"x\"}")
+    var ctrl_pfx = inv_ctrl.text("file_path")
+    var ctrl_inv = inv_ctrl.invalid()
+
+    var p2 = JsVal.of_object()
+    var r_arr = JsVal.of_array()
+    r_arr.arr_push(JsVal.of_bool(ref_empty))
+    r_arr.arr_push(JsVal.of_bool(ref_unread))
+    r_arr.arr_push(JsVal.of_bool(ref_closed))
+    p2.set_str("ref_empty_unread_closed", r_arr)
+    p2.set_str("len1", or_null(len1))
+    var st_arr = JsVal.of_array()
+    st_arr.arr_push(JsVal.of_bool(c1))
+    st_arr.arr_push(JsVal.of_bool(c_step3))
+    st_arr.arr_push(JsVal.of_bool(c_close_only))
+    st_arr.arr_push(JsVal.of_bool(comp_done))
+    p2.set_str("step_refresh_stay_vs_close", st_arr)
+    var bq_arr = JsVal.of_array()
+    bq_arr.arr_push(or_null(q_pfx))
+    bq_arr.arr_push(JsVal.of_bool(q_cmp))
+    bq_arr.arr_push(JsVal.of_bool(q_inv))
+    p2.set_str("bad_escape", bq_arr)
+    var rc_arr = JsVal.of_array()
+    rc_arr.arr_push(or_null(ctrl_pfx))
+    rc_arr.arr_push(JsVal.of_bool(ctrl_inv))
+    p2.set_str("raw_ctrl", rc_arr)
+    emit_trace(c, 2, "streaming_lazy_refresh_and_invalid_prefix", p2)
+
+    emit_case_pass(c)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_partial_arguments_values_objects_and_invalid_recovery"
+
+    var empty = PartialArguments.empty()
+    var obj_src = JsVal.of_object()
+    obj_src.set_str("path", JsVal.of_str("x"))
+    obj_src.set_str("count", JsVal.of_int(3))
+    obj_src.set_str("ok", JsVal.of_bool(false))
+    var from_obj = PartialArguments.from_object(obj_src)
+    var arr_src = JsVal.of_array()
+    arr_src.arr_push(JsVal.of_str("not"))
+    arr_src.arr_push(JsVal.of_str("object"))
+    var from_arr = PartialArguments.from_object(arr_src)
+
+    var sealed_threw = false
+    try {
+        from_obj.append("x")
+    } catch _e {
+        sealed_threw = true
+    }
+
+    var sv = PartialArguments.new()
+    sv.append("{\"nested\":{\"a\":[1,true,\"}x\"]")
+    var nested_before = sv.value("nested")
+    var nested_cmp_before = sv.complete("nested")
+    sv.append("},\"num\":42}")
+    var nested_after = sv.value("nested")
+    var num_after = sv.value("num")
+
+    var p1 = JsVal.of_object()
+    var es_arr = JsVal.of_array()
+    es_arr.arr_push(JsVal.of_bool(empty.is_sealed()))
+    es_arr.arr_push(JsVal.of_bool(empty.closed()))
+    es_arr.arr_push(empty.keys())
+    es_arr.arr_push(JsVal.of_bool(empty.invalid()))
+    p1.set_str("empty_state", es_arr)
+    p1.set_str("obj_text_path", or_null(from_obj.text("path")))
+    p1.set_str("obj_text_count", or_null(from_obj.text("count")))
+    p1.set_str("obj_val_count", or_null(from_obj.value("count")))
+    p1.set_str("obj_val_path", or_null(from_obj.value("path")))
+    p1.set_str("obj_keys", from_obj.keys())
+    p1.set_str("arr_keys", from_arr.keys())
+    p1.set_str("sealed_threw", JsVal.of_bool(sealed_threw))
+    p1.set_str("nested_before_null", JsVal.of_bool(nested_before.tag() == JS_UNDEFINED && !nested_cmp_before))
+    p1.set_str("nested_after", nested_after)
+    p1.set_str("num_after", or_null(num_after))
+    emit_trace(c, 1, "nested_values_empty_and_from_object", p1)
+
+    var s1 = PartialArguments.new()
+    s1.append("{\"a\":")
+    s1.append("\"x\"}")
+    var first_ref = s1.text("a")
+    var s1_settled = s1.settle("{\"a\":\"x\"}")
+    var same_view = s1_settled.id == s1.id
+    var s1_ref_after = s1.refresh()
+    var s1_same_text = s1.text("a")
+
+    var s2 = PartialArguments.new()
+    s2.append("{\"a\":\"x\"}")
+    var rebuilt = s2.settle("{\"a\":\"y\"}")
+    var diff_view = rebuilt.id != s2.id
+
+    var bad_inputs = List<Str>.new()
+    bad_inputs.push("x")
+    bad_inputs.push("{1")
+    bad_inputs.push("{\"a\":1,}")
+    var bad_outer = JsVal.of_array()
+    var bi = 0
+    while bi < bad_inputs.len() {
+        var bp = PartialArguments.from_text(bad_inputs.get(bi).clone())
+        var pair = JsVal.of_array()
+        pair.arr_push(JsVal.of_bool(bp.closed()))
+        pair.arr_push(JsVal.of_bool(bp.invalid()))
+        bad_outer.arr_push(pair)
+        bi = bi + 1
+    }
+
+    var open_bad = PartialArguments.new()
+    open_bad.append("{\"bad\":[tru],")
+    var bad_val_read = open_bad.value("bad")
+    var open_closed = open_bad.closed()
+    var open_invalid = open_bad.invalid()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("first_ref", or_null(first_ref))
+    p2.set_str("same_view", JsVal.of_bool(same_view))
+    p2.set_str("ref_after_settle", JsVal.of_bool(s1_ref_after))
+    p2.set_str("s1_text_after", or_null(s1_same_text))
+    var dv_arr = JsVal.of_array()
+    dv_arr.arr_push(JsVal.of_bool(diff_view))
+    dv_arr.arr_push(or_null(rebuilt.text("a")))
+    p2.set_str("diff_view_text", dv_arr)
+    p2.set_str("bad_outer", bad_outer)
+    var ob_arr = JsVal.of_array()
+    ob_arr.arr_push(JsVal.of_bool(bad_val_read.tag() == JS_UNDEFINED))
+    ob_arr.arr_push(JsVal.of_bool(open_closed))
+    ob_arr.arr_push(JsVal.of_bool(open_invalid))
+    p2.set_str("open_bad_val", ob_arr)
+    emit_trace(c, 2, "settle_identity_and_invalid_json_recovery", p2)
+
+    emit_case_pass(c)
+}
+
+fn main() void {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+}

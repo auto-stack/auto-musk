@@ -1097,6 +1097,51 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_4_v04_atomic_lock_contention_takeover_and_claim_sha256", (1, 2)),
         ),
     ),
+    "036": PlanSpec(
+        plan_id="036",
+        lock_key="036",
+        map_rel="upstream/maps/packages/util/values/src/index.toml",
+        target_module="index",
+        target_rel="packages/util/values/src/index.at",
+        test_rel="packages/util/values/tests/util_values.spec.at",
+        upstream_filter="@deepseek-ai/dsh-util-values...",
+        upstream_spec_rel="packages/util/values/tests/partial-json.spec.ts",
+        extra_upstream_specs=(
+            "packages/util/values/tests/weak-map-with-values.spec.ts",
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-util-values",
+        tsconfig_expected_path="./packages/util/values/src",
+        expected_vitest_count=102,
+        expected_vitest_pending=0,
+        expected_vitest_total_count=102,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("util_values", "packages/util/values"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/util-values.ts",
+        type_probe_rel="tools/dsh/probes/util-values-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-util-values...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_node_types=True,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_json_snapshot_validate_equal_and_freeze", (1, 2)),
+            ("case_2_v02_weak_map_with_values_lifecycle", (1, 2)),
+            ("case_3_v03_partial_arguments_streaming_strings_and_escapes", (1, 2)),
+            ("case_4_v04_partial_arguments_values_objects_and_invalid_recovery", (1, 2)),
+        ),
+    ),
 }
 
 
@@ -2561,7 +2606,8 @@ def check_source(
         barrel_prefix = pkg_imp["barrel_prefix"]
         clean_src = _strip_auto_line_comments(auto_source)
         used_from_dep = re.findall(rf"^\s*use\s+({re.escape(dep_name)}\.[A-Za-z0-9_.]+)", clean_src, re.MULTILINE)
-        if not used_from_dep:
+        has_scc_shared = bool(list(leaf_cfg.get("scc_shared_targets") or []))
+        if not used_from_dep and not has_scc_shared:
             raise VerifyError(f"`{spec.target_rel}` must import runtime helpers via `{barrel_prefix}.*`")
         bad_imports = [u for u in used_from_dep if not u.startswith(f"{barrel_prefix}.")]
         if bad_imports:

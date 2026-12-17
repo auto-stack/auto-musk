@@ -1,0 +1,657 @@
+// Pure Auto `@deepseek-ai/dsh-util-values` core value helpers mirrored from
+// `packages/util/values/src/index.ts` (blob b6488245de8b41004e335e1c276c7780d82f3dc9)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Split into `core.at` + `partial_json.at` + barrel `index.at` to eliminate the
+// 2-file `index.ts` <-> `partial-json.ts` cycle cleanly (pure Auto, zero native bindings).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_stringify
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+const JS_NAN int = 10
+const JS_NEG_ZERO int = 11
+const JS_HOLE int = 12
+const JS_FLOAT int = 13
+const OBJ_PLAIN int = 0
+
+/// Phantom structural marker wrapper matching `JsonValue`.
+pub type JsonValue {
+    pub value JsVal
+
+    static fn of(v JsVal) JsonValue {
+        return JsonValue { value: v }
+    }
+
+    fn raw() JsVal {
+        return .value.share()
+    }
+}
+
+/// Throw an unreachable-variant Error with optional context label (`assertNever`).
+pub fn assert_never(value JsVal, context JsVal) void {
+    var rendered = "undefined"
+    var vt = value.tag()
+    if vt != JS_UNDEFINED {
+        var threw = false
+        var s = ""
+        try {
+            s = js_json_stringify(value.share())
+        } catch _e {
+            threw = true
+        }
+        if !threw && s != "" {
+            rendered = s
+        } else if vt == JS_STR {
+            rendered = value.as_str()
+        } else if vt == JS_NULL {
+            rendered = "null"
+        }
+    }
+    var ctx_label = ""
+    if context.tag() == JS_STR && context.as_str() != "" {
+        ctx_label = " in " + context.as_str()
+    }
+    throw_plain_error("Error", "unreachable variant" + ctx_label + ": " + rendered)
+}
+
+fn int_list_has(xs List<int>, target int) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn int_list_remove_last_val(xs List<int>, target int) void {
+    var i = xs.len() - 1
+    while i >= 0 {
+        if xs.get(i) == target {
+            var _rm = xs.remove(i)
+            return
+        }
+        i = i - 1
+    }
+}
+
+fn has_plain_array_shape(v JsVal) bool {
+    var t = v.tag()
+    if t != JS_ARRAY && t != JS_FROZEN_ARRAY {
+        return false
+    }
+    var pr = v.get_proto()
+    var pt = pr.tag()
+    if pt != JS_UNDEFINED && pt != JS_NULL {
+        return false
+    }
+    if v.own_keys().len() != 0 {
+        return false
+    }
+    var n = v.arr_len()
+    var i = 0
+    while i < n {
+        var el = v.arr_get(i)
+        if el.tag() == JS_HOLE || el.tag() == JS_UNDEFINED {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn has_plain_object_shape(v JsVal) bool {
+    if v.tag() != JS_OBJECT {
+        return false
+    }
+    if v.obj_kind() != OBJ_PLAIN {
+        return false
+    }
+    var pr = v.get_proto()
+    var pt = pr.tag()
+    if pt != JS_UNDEFINED && pt != JS_NULL {
+        return false
+    }
+    var all_keys = v.own_keys()
+    var enum_str_keys = v.own_enumerable_string_keys()
+    return all_keys.len() == enum_str_keys.len()
+}
+
+fn assign_walk_item(
+    has_parent bool,
+    parent_kind int,
+    parent_key_idx int,
+    parent_key_str Str,
+    parent_target JsVal,
+    has_target bool,
+    detach bool,
+    root_box List<JsVal>,
+    item JsVal,
+) void {
+    if !has_parent {
+        if detach {
+            if root_box.len() == 0 {
+                root_box.push(item.share())
+            } else {
+                root_box.set(0, item.share())
+            }
+        }
+        return
+    }
+    if !has_target {
+        return
+    }
+    if parent_kind == 1 {
+        // Array element written sequentially in ascending index order
+        var cur_len = parent_target.arr_len()
+        if parent_key_idx == cur_len {
+            parent_target.arr_push(item.share())
+        } else if parent_key_idx < cur_len {
+            parent_target.arr_set(parent_key_idx, item.share())
+        }
+        return
+    }
+    parent_target.set_prop_desc(JsKey.str(parent_key_str), item, true, true, true)
+}
+
+fn walk_json_value(value JsVal, detach bool) JsVal {
+    // Frame arrays: kind 1=array, 2=object
+    var fr_kinds = List<int>.new()
+    var fr_srcs = List<JsVal>.new()
+    var fr_ids = List<int>.new()
+    var fr_keys = List<List<Str>>.new()
+    var fr_lens = List<int>.new()
+    var fr_idx = List<int>.new()
+    var fr_key_idx = List<int>.new()
+    var fr_key_str = List<Str>.new()
+    var fr_targets = List<JsVal>.new()
+    var fr_has_target = List<bool>.new()
+
+    var ancestors = List<int>.new()
+    var root_box = List<JsVal>.new()
+    var has_parent = false
+    var parent_kind = 0
+    var parent_key_idx = 0
+    var parent_key_str = ""
+    var parent_target = JsVal.of_undefined()
+    var parent_has_target = false
+
+    var current = value.share()
+    var invalid = false
+    var finished = false
+    var steps = 0
+
+    while !invalid && !finished && steps < 1000000 {
+        steps = steps + 1
+        var ct = current.tag()
+        if ct == JS_NULL {
+            assign_walk_item(
+                has_parent, parent_kind, parent_key_idx, parent_key_str.clone(),
+                parent_target.share(), parent_has_target, detach, root_box, JsVal.of_null(),
+            )
+        } else if ct == JS_BOOL || ct == JS_STR || ct == JS_INT || ct == JS_FLOAT {
+            assign_walk_item(
+                has_parent, parent_kind, parent_key_idx, parent_key_str.clone(),
+                parent_target.share(), parent_has_target, detach, root_box, current.share(),
+            )
+        } else if ct == JS_ARRAY || ct == JS_FROZEN_ARRAY {
+            var aid = current.weak_identity_key()
+            if int_list_has(ancestors, aid) {
+                invalid = true
+            } else if !has_plain_array_shape(current.share()) {
+                invalid = true
+            } else {
+                var target = JsVal.of_undefined()
+                if detach {
+                    target = JsVal.of_array()
+                    assign_walk_item(
+                        has_parent, parent_kind, parent_key_idx, parent_key_str.clone(),
+                        parent_target.share(), parent_has_target, true, root_box, target.share(),
+                    )
+                }
+                ancestors.push(aid)
+                fr_kinds.push(1)
+                fr_srcs.push(current.share())
+                fr_ids.push(aid)
+                fr_keys.push(List<Str>.new())
+                fr_lens.push(current.arr_len())
+                fr_idx.push(0)
+                fr_key_idx.push(0)
+                fr_key_str.push("")
+                fr_targets.push(target.share())
+                fr_has_target.push(detach)
+            }
+        } else if ct == JS_OBJECT {
+            var oid = current.weak_identity_key()
+            if int_list_has(ancestors, oid) {
+                invalid = true
+            } else if !has_plain_object_shape(current.share()) {
+                invalid = true
+            } else {
+                var ks = current.own_enumerable_string_keys()
+                var otarget = JsVal.of_undefined()
+                if detach {
+                    otarget = JsVal.of_object()
+                    assign_walk_item(
+                        has_parent, parent_kind, parent_key_idx, parent_key_str.clone(),
+                        parent_target.share(), parent_has_target, true, root_box, otarget.share(),
+                    )
+                }
+                var kslen = ks.len()
+                ancestors.push(oid)
+                fr_kinds.push(2)
+                fr_srcs.push(current.share())
+                fr_ids.push(oid)
+                fr_keys.push(ks.move)
+                fr_lens.push(kslen)
+                fr_idx.push(0)
+                fr_key_idx.push(0)
+                fr_key_str.push("")
+                fr_targets.push(otarget.share())
+                fr_has_target.push(detach)
+            }
+        } else {
+            invalid = true
+        }
+
+        if !invalid {
+            var popped_next = false
+            while !popped_next && !finished && !invalid {
+                var fcnt = fr_kinds.len()
+                if fcnt == 0 {
+                    finished = true
+                } else {
+                    var top = fcnt - 1
+                    var cur_i = fr_idx.get(top)
+                    var cur_len = fr_lens.get(top)
+                    if cur_i >= cur_len {
+                        var done_id = fr_ids.get(top)
+                        int_list_remove_last_val(ancestors, done_id)
+                        var _k1 = fr_kinds.remove(top)
+                        var _k2 = fr_srcs.remove(top)
+                        var _k3 = fr_ids.remove(top)
+                        var _k4 = fr_keys.remove(top)
+                        var _k5 = fr_lens.remove(top)
+                        var _k6 = fr_idx.remove(top)
+                        var _k7 = fr_key_idx.remove(top)
+                        var _k8 = fr_key_str.remove(top)
+                        var _k9 = fr_targets.remove(top)
+                        var _k10 = fr_has_target.remove(top)
+                    } else {
+                        fr_idx.set(top, cur_i + 1)
+                        has_parent = true
+                        parent_kind = fr_kinds.get(top)
+                        parent_target = fr_targets.get(top).share()
+                        parent_has_target = fr_has_target.get(top)
+                        var src = fr_srcs.get(top).share()
+                        if parent_kind == 1 {
+                            fr_key_idx.set(top, cur_i)
+                            parent_key_idx = cur_i
+                            parent_key_str = ""
+                            current = src.arr_get(cur_i)
+                        } else {
+                            var key_s = fr_keys.get(top).get(cur_i).clone()
+                            fr_key_str.set(top, key_s.clone())
+                            parent_key_idx = 0
+                            parent_key_str = key_s.clone()
+                            current = src.prop_own_value(JsKey.str(key_s))
+                        }
+                        popped_next = true
+                    }
+                }
+            }
+        }
+    }
+
+    if invalid || !finished {
+        return JsVal.of_undefined()
+    }
+    if detach {
+        if root_box.len() > 0 {
+            return root_box.get(0).share()
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_bool(true)
+}
+
+/// Validate and detach lossless JSON in one read per property (`snapshotJsonValue`).
+pub fn snapshot_json_value(value JsVal) JsVal {
+    return walk_json_value(value, true)
+}
+
+/// Test whether a value round-trips through JSON without loss (`isJsonValue`).
+pub fn is_json_value(value JsVal) bool {
+    var r = walk_json_value(value, false)
+    return r.tag() == JS_BOOL && r.as_bool()
+}
+
+fn is_num_tag(t int) bool {
+    return t == JS_INT || t == JS_FLOAT || t == JS_NEG_ZERO
+}
+
+/// Compare two JSON-compatible values structurally (`deepEqualJson`).
+pub fn deep_equal_json(a JsVal, b JsVal) bool {
+    if a.same_ref(b.share()) {
+        return true
+    }
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == JS_NULL && tb == JS_NULL {
+        return true
+    }
+    if ta == JS_UNDEFINED && tb == JS_UNDEFINED {
+        return true
+    }
+    if ta == JS_BOOL && tb == JS_BOOL {
+        return a.as_bool() == b.as_bool()
+    }
+    if ta == JS_STR && tb == JS_STR {
+        return a.as_str() == b.as_str()
+    }
+    if is_num_tag(ta) && is_num_tag(tb) {
+        if ta == JS_NEG_ZERO {
+            if tb == JS_NEG_ZERO { return true }
+            if tb == JS_INT { return b.as_int() == 0 }
+            return b.as_f64() == 0.0d
+        }
+        if tb == JS_NEG_ZERO {
+            if ta == JS_INT { return a.as_int() == 0 }
+            return a.as_f64() == 0.0d
+        }
+        return a.as_f64() == b.as_f64()
+    }
+    var a_arr = ta == JS_ARRAY || ta == JS_FROZEN_ARRAY
+    var b_arr = tb == JS_ARRAY || tb == JS_FROZEN_ARRAY
+    if a_arr || b_arr {
+        if !a_arr || !b_arr {
+            return false
+        }
+        var na = a.arr_len()
+        if na != b.arr_len() {
+            return false
+        }
+        var i = 0
+        while i < na {
+            if !deep_equal_json(a.arr_get(i), b.arr_get(i)) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    if ta != JS_OBJECT || tb != JS_OBJECT {
+        return false
+    }
+    var ka = a.own_enumerable_string_keys()
+    var kb = b.own_enumerable_string_keys()
+    if ka.len() != kb.len() {
+        return false
+    }
+    var j = 0
+    while j < ka.len() {
+        var k = ka.get(j).clone()
+        var kb_has = false
+        var m = 0
+        while m < kb.len() {
+            if kb.get(m).clone() == k {
+                kb_has = true
+                m = kb.len()
+            } else {
+                m = m + 1
+            }
+        }
+        if !kb_has {
+            return false
+        }
+        var va = a.prop_own_value(JsKey.str(k.clone()))
+        var vb = b.prop_own_value(JsKey.str(k))
+        if !deep_equal_json(va, vb) {
+            return false
+        }
+        j = j + 1
+    }
+    return true
+}
+
+fn is_abort_signal_obj(node JsVal) bool {
+    if node.tag() != JS_OBJECT {
+        return false
+    }
+    var name_v = node.prop_own_value(JsKey.str("name"))
+    if name_v.tag() == JS_STR && name_v.as_str() == "AbortSignal" {
+        return true
+    }
+    var ab_v = node.prop_own_value(JsKey.str("aborted"))
+    var th_v = node.prop_own_value(JsKey.str("throwIfAborted"))
+    return ab_v.tag() == JS_BOOL && th_v.tag() == JS_FUNC
+}
+
+/// Deep-freeze an object graph in place while leaving live `AbortSignal` objects mutable.
+pub fn deep_freeze(value JsVal) JsVal {
+    var seen = List<int>.new()
+    var pending = List<JsVal>.new()
+    pending.push(value.share())
+    while pending.len() > 0 {
+        var node = pending.remove(pending.len() - 1)
+        var nt = node.tag()
+        if nt == JS_OBJECT || nt == JS_ARRAY || nt == JS_FROZEN_ARRAY {
+            if !is_abort_signal_obj(node.share()) {
+                var nid = node.weak_identity_key()
+                if !int_list_has(seen, nid) {
+                    seen.push(nid)
+                    var _f = node.freeze()
+                    if nt == JS_ARRAY || nt == JS_FROZEN_ARRAY {
+                        var alen = node.arr_len()
+                        var ai = alen - 1
+                        while ai >= 0 {
+                            pending.push(node.arr_get(ai))
+                            ai = ai - 1
+                        }
+                    } else {
+                        var ks = node.own_enumerable_string_keys()
+                        var ki = ks.len() - 1
+                        while ki >= 0 {
+                            var k = ks.get(ki).clone()
+                            pending.push(node.prop_own_value(JsKey.str(k)))
+                            ki = ki - 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return value
+}
+
+// ============================================================================
+// WeakMapWithValues Registry
+// ============================================================================
+
+var _wm_next_id int = 1
+var _wm_ids List<int> = List<int>.new()
+var _wm_key_ids List<List<int>> = List<List<int>>.new()
+var _wm_vals List<List<JsVal>> = List<List<JsVal>>.new()
+var _wm_ordered_vals List<List<JsVal>> = List<List<JsVal>>.new()
+
+fn find_wm_idx(id int) int {
+    var i = 0
+    while i < _wm_ids.len() {
+        if _wm_ids.get(i) == id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_wm_key_slot(wm_idx int, target int) int {
+    var i = 0
+    var n = _wm_key_ids.get(wm_idx).len()
+    while i < n {
+        if _wm_key_ids.get(wm_idx).get(i) == target {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_wm_ord_slot(wm_idx int, target JsVal) int {
+    var i = 0
+    var n = _wm_ordered_vals.get(wm_idx).len()
+    while i < n {
+        var cur = _wm_ordered_vals.get(wm_idx).get(i).share()
+        if cur.same_ref(target.share()) {
+            return i
+        }
+        if cur.tag() == target.tag() {
+            var ct = cur.tag()
+            if ct == JS_STR && cur.as_str() == target.as_str() {
+                return i
+            }
+            if ct == JS_INT && cur.as_int() == target.as_int() {
+                return i
+            }
+            if ct == JS_BOOL && cur.as_bool() == target.as_bool() {
+                return i
+            }
+            if ct == JS_NULL {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn is_weak_key_val(key JsVal) bool {
+    var kt = key.tag()
+    return kt == JS_OBJECT || kt == JS_ARRAY || kt == JS_FROZEN_ARRAY || kt == JS_FUNC
+}
+
+/// Weak-key lookup combined with a strongly retained insertion-ordered set of values.
+pub type WeakMapWithValues {
+    pub id int
+
+    /// Create a new empty `WeakMapWithValues` container.
+    static fn new() WeakMapWithValues {
+        var nid = _wm_next_id
+        _wm_next_id = _wm_next_id + 1
+        _wm_ids.push(nid)
+        _wm_key_ids.push(List<int>.new())
+        _wm_vals.push(List<JsVal>.new())
+        _wm_ordered_vals.push(List<JsVal>.new())
+        return WeakMapWithValues { id: nid }
+    }
+
+    /// Read the value associated with `key`, or `undefined`.
+    fn get(key JsVal) JsVal {
+        var idx = find_wm_idx(.id)
+        if idx < 0 || !is_weak_key_val(key.share()) {
+            return JsVal.of_undefined()
+        }
+        var slot = find_wm_key_slot(idx, key.weak_identity_key())
+        if slot < 0 {
+            return JsVal.of_undefined()
+        }
+        return _wm_vals.get(idx).get(slot).share()
+    }
+
+    /// Test whether `key` has an association.
+    fn has_key(key JsVal) bool {
+        var idx = find_wm_idx(.id)
+        if idx < 0 || !is_weak_key_val(key.share()) {
+            return false
+        }
+        return find_wm_key_slot(idx, key.weak_identity_key()) >= 0
+    }
+
+    /// Associate `key` with `value` and return this container.
+    fn set(key JsVal, value JsVal) WeakMapWithValues {
+        var idx = find_wm_idx(.id)
+        if idx < 0 || !is_weak_key_val(key.share()) {
+            return WeakMapWithValues { id: .id }
+        }
+        var wid = key.weak_identity_key()
+        var slot = find_wm_key_slot(idx, wid)
+        if slot >= 0 {
+            var prev = _wm_vals.get(idx).get(slot).share()
+            var same_v = prev.same_ref(value.share())
+            if !same_v && prev.tag() == value.tag() && prev.tag() == JS_STR {
+                same_v = prev.as_str() == value.as_str()
+            }
+            if same_v {
+                return WeakMapWithValues { id: .id }
+            }
+            var oslot = find_wm_ord_slot(idx, prev)
+            if oslot >= 0 {
+                var _rm = _wm_ordered_vals.get(idx).remove(oslot)
+            }
+            _wm_vals.get(idx).set(slot, value.share())
+            _wm_ordered_vals.get(idx).push(value.share())
+            return WeakMapWithValues { id: .id }
+        }
+        _wm_key_ids.get(idx).push(wid)
+        _wm_vals.get(idx).push(value.share())
+        _wm_ordered_vals.get(idx).push(value.share())
+        return WeakMapWithValues { id: .id }
+    }
+
+    /// Remove one association and its retained value.
+    fn delete(key JsVal) bool {
+        var idx = find_wm_idx(.id)
+        if idx < 0 || !is_weak_key_val(key.share()) {
+            return false
+        }
+        var slot = find_wm_key_slot(idx, key.weak_identity_key())
+        if slot < 0 {
+            return false
+        }
+        var _rk = _wm_key_ids.get(idx).remove(slot)
+        var removed_val = _wm_vals.get(idx).remove(slot)
+        var oslot = find_wm_ord_slot(idx, removed_val)
+        if oslot >= 0 {
+            var _ro = _wm_ordered_vals.get(idx).remove(oslot)
+        }
+        return true
+    }
+
+    /// Remove every association and retained value.
+    fn clear() void {
+        var idx = find_wm_idx(.id)
+        if idx < 0 {
+            return
+        }
+        _wm_key_ids.set(idx, List<int>.new())
+        _wm_vals.set(idx, List<JsVal>.new())
+        _wm_ordered_vals.set(idx, List<JsVal>.new())
+    }
+
+    /// Snapshot live strongly retained values in insertion order as a `JsVal` array.
+    fn values_js() JsVal {
+        var out = JsVal.of_array()
+        var idx = find_wm_idx(.id)
+        if idx < 0 {
+            return out
+        }
+        var i = 0
+        var n = _wm_ordered_vals.get(idx).len()
+        while i < n {
+            out.arr_push(_wm_ordered_vals.get(idx).get(i).share())
+            i = i + 1
+        }
+        return out
+    }
+}
