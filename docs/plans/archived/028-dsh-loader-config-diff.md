@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-028
-status: in_progress
+status: archived
 feature_name: Loader 配置表达式求值、插值与 Volatile 原始比较
 author: [Antigravity]
 created_at: 2026-12-17
 updated_at: 2026-12-17
 plan_revision: 1
-current_step: 1
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -99,8 +99,8 @@ python -B -m unittest -v tests/test_dsh_028_loader_config_diff.py
 - [x] **T-03**: 扩展 `upstream/dsh.lock` 与 `tools/dsh/verify.py`，编写映射、双端探针、`config_diff.spec.at` 与 `test_dsh_028_loader_config_diff.py`
 - [x] **T-04**: 运行 `check-source 028`、`compare 028` 与单测修复至全绿
 - [x] **T-05**: 运行 V-05 回归、`wt-guard` 与纯净性检查，提交 `plan-028-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/028-dsh-loader-config-diff.md`（`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/028-dsh-loader-config-diff.md`（`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
 
 ## 9. 验证实测记录（T-05）
 
