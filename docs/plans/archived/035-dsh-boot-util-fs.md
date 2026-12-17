@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-035
-status: in_progress
+status: done
 feature_name: R3-B 启动前置宿主文件系统工具包（Home-Paths / Atomic-Write）
 author: [Antigravity]
 created_at: 2026-12-18
 updated_at: 2026-12-18
 plan_revision: 1
-current_step: 1
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -36,7 +36,7 @@ R3-B 第三片，前置为 `PLAN-010`、`PLAN-027`、`PLAN-034`。本计划以�
 1. **纯 Auto 与零外部运行时边界**：保持零 `use.rs`、零 `extern "C"`，跨包 `use` 仅经 `cosmokit.index.*` 与 `cordis.index.*`。
 2. **宿主文件系统与时钟可注入抽象**：
    - `home-paths` 提供 `HomePathsMemoryFs` 及全局宿主设置函数（`set_home_paths_win32`/`homedir`/`cwd`/`env`/`fs`/`reset`）与跨平台路径规范化（`win32` 与 `posix`）。
-   - `atomic-write` 提供 `AtomicWriteMemoryHost`（内存文件/目录/符号链接、`lstat`/`wx`/`rm`/`rename`、虚拟时钟与 `AbortSignal`、Win32/POSIX 切换及故障注入钩子），并结合纯 Auto `i64 & 0xffffffff` 实现 `sha256_hex`。上述差异完整登记于对应 `[gaps]`。
+   - `atomic-write` 提供 `AtomicWriteMemoryHost`（内存文件/目录/符号链接、`lstat`/`wx`/`rm`/`rename`、虚拟时钟与 `AbortSignal`、Win32/POSIX 切换及故障注入钩子），并结合纯 Auto `u16 [hi, lo]` 双半字算术实现 FIPS 180-4 `sha256_hex`（避免 `i32` 溢出）。上述差异完整登记于对应 `[gaps]`。
 
 ## 3. 技术栈
 
@@ -81,9 +81,9 @@ python -B -m unittest -v tests/test_dsh_035_boot_util_fs.py
 ## 8. 执行步骤
 
 - [x] **T-01**: 建立 `musk-035` worktree、编写 `docs/plans/035-dsh-boot-util-fs.md` 并更新路线新增 `PLAN-035`
-- [ ] **T-02**: 实现 2 个纯 Auto 包（`packages/util/home-paths` 与 `packages/util/atomic-write`）
-- [ ] **T-03**: 扩展 `upstream/dsh.lock` 与 `tools/dsh/verify.py`（`vitest_exclude_names` + `PLAN_SPECS["035"]`），编写 2 份 TOML 映射、双端探针、`boot_util_fs.spec.at` 与 `test_dsh_035_boot_util_fs.py`
-- [ ] **T-04**: 运行 `check-source 035`、`compare 035`（Vitest + `8` traces）与全套单测修复至全绿（`4/4 OK`）
-- [ ] **T-05**: 运行 V-05 回归（`010`/`027`/`034`/`011` 全绿）、`wt-guard` 与纯净性检查，提交 `plan-035-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/035-dsh-boot-util-fs.md`（`VERDICT: PASS`，`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
+- [x] **T-02**: 实现 2 个纯 Auto 包（`packages/util/home-paths` 与 `packages/util/atomic-write`）
+- [x] **T-03**: 扩展 `upstream/dsh.lock` 与 `tools/dsh/verify.py`（`vitest_exclude_names` + `PLAN_SPECS["035"]`），编写 2 份 TOML 映射、双端探针、`boot_util_fs.spec.at` 与 `test_dsh_035_boot_util_fs.py`
+- [x] **T-04**: 运行 `check-source 035`、`compare 035`（Vitest + `8` traces）与全套单测修复至全绿（`4/4 OK`）
+- [x] **T-05**: 运行 V-05 回归（`010`/`027`/`034`/`011` 全绿）、`wt-guard` 与纯净性检查，提交 `plan-035-dev` 基线
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/035-dsh-boot-util-fs.md`（`VERDICT: PASS`，`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
