@@ -34,6 +34,12 @@ function runCase1() {
     eval_nullish: evaluate({ zero: 0, missing: null }, '(zero ?? 9) + (missing ?? 4)'),
     eval_typeof_eq: evaluate({ name: 'dsh' }, "typeof name === 'string' && name !== 'other'"),
     eval_neg_cmp: evaluate({ n: -3, limit: 0 }, '-n > limit && !(n >= 0)'),
+    eval_short_and_null: evaluate({ user: null }, 'user && user.name'),
+    eval_short_or_ok: evaluate({ cfg: 'ok' }, 'cfg || cfg.fallback'),
+    eval_short_nullish_zero: evaluate({ zero: 0, alt: null }, 'zero ?? alt.bad'),
+    eval_short_ternary: evaluate({ user: null }, "user ? user.name : 'anon'"),
+    eval_empty_undef: evaluate({}, '   ') === undefined,
+    eval_inf_and_coercion: evaluate({}, "(-1 / 0) === -Infinity && (1 == '1') && (+'5' * 2 === 10)"),
   })
 
   const ctx = { host: 'localhost', port: 8080, flags: ['a', 'b'], opt: null }

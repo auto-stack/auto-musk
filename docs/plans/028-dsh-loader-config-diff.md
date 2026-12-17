@@ -105,7 +105,7 @@ python -B -m unittest -v tests/test_dsh_028_loader_config_diff.py
 ## 9. 验证实测记录（T-05）
 
 - `python -B tools/dsh/verify.py check-source 028 --repo D:/github/deepseek-harness`: PASS (`commit=9c2670d3bce5 manifests=397 vendor=9 symbols=8`)
-- `python -B tools/dsh/verify.py compare 028 --repo D:/github/deepseek-harness`: PASS (`vitest=11/11 auto_cases=4 traces=8 bin_sha256=6b00e7ffff8d7f47 engine=a2r legacy_dispatches=0`)
-- `python -B -m unittest -v tests/test_dsh_028_loader_config_diff.py`: `Ran 4 tests in 1287.743s OK`（含 4 项语义变异负控与 TS/Auto 跨包正反例）
-- V-05 回归：`check-source` + `compare` (`010` 4 traces / `022` 17/17 Vitest + 7 traces / `027` 8 traces) 全 PASS；`test_dsh_011_verify_contract.py`（4/4 OK）
+- `python -B tools/dsh/verify.py compare 028 --repo D:/github/deepseek-harness`: PASS (`vitest=11/11 auto_cases=4 traces=8 bin_sha256=25aa1a219327b16e engine=a2r legacy_dispatches=0`)
+- `python -B -m unittest -v tests/test_dsh_028_loader_config_diff.py`: `Ran 4 tests in 1065.212s OK`（含 4 项语义变异负控与 TS/Auto 跨包正反例）
+- V-05 回归（基线实测）：`check-source` + `compare` (`010` 4 traces / `022` 17/17 Vitest + 7 traces / `027` 8 traces) 全 PASS；`test_dsh_011_verify_contract.py`（4/4 OK）
 - 纯净性：`vendor/loader/src/*.at` 与 `tests/config_diff.spec.at` 零 `use.rs`、零 `extern "C"`，全部 `cosmokit` / `schemastery` 导入经 `<pkg>.index.*`；`wt-guard.ps1` 输出 `clean`（零 symlink/junction）
