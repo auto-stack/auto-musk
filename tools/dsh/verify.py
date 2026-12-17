@@ -71,6 +71,7 @@ class PlanSpec:
     expected_aux_trace_cases: tuple[str, ...] = ()
     required_trace_keys: tuple[str, ...] = ("op",)
     extra_upstream_specs: tuple[str, ...] = ()
+    vitest_exclude_names: tuple[str, ...] = ()
 
 
 PLAN_SPECS: dict[str, PlanSpec] = {
@@ -1043,6 +1044,57 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_2_v02_on_demand_catalog_and_package_manifest", (1, 2)),
             ("case_3_v03_brand_string_and_number_identity", (1, 2)),
             ("case_4_v04_launch_environment_layers_ssh_and_context", (1, 2)),
+        ),
+    ),
+    "035": PlanSpec(
+        plan_id="035",
+        lock_key="035",
+        map_rel="upstream/maps/packages/util/home-paths/src/index.toml",
+        target_module="index",
+        target_rel="packages/util/home-paths/src/index.at",
+        test_rel="packages/util/home-paths/tests/boot_util_fs.spec.at",
+        upstream_filter="@deepseek-ai/dsh-home-paths...",
+        upstream_spec_rel="packages/util/home-paths/tests/home-paths.spec.ts",
+        extra_upstream_specs=(
+            "packages/util/atomic-write/tests/atomic-write.spec.ts",
+        ),
+        vitest_exclude_names=(
+            ("replaces a symlinked target itself without writing through to the referent",)
+            if sys.platform == "win32"
+            else ()
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-home-paths",
+        tsconfig_expected_path="./packages/util/home-paths/src",
+        expected_vitest_count=51 if sys.platform == "win32" else 53,
+        expected_vitest_pending=2 if sys.platform == "win32" else 0,
+        expected_vitest_total_count=53,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("home_paths", "packages/util/home-paths"),
+            ("atomic_write", "packages/util/atomic-write"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/boot-util-fs.ts",
+        type_probe_rel="tools/dsh/probes/boot-util-fs-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-home-paths...",
+            "@deepseek-ai/dsh-atomic-write...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_node_types=True,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_home_paths_expand_resolve_display", (1, 2)),
+            ("case_2_v02_home_paths_cache_and_canonicalize", (1, 2)),
+            ("case_3_v03_atomic_write_binary_nested_and_lock_lifecycle", (1, 2)),
+            ("case_4_v04_atomic_lock_contention_takeover_and_claim_sha256", (1, 2)),
         ),
     ),
 }
@@ -3132,8 +3184,13 @@ def compare(
                     "--reporter=json",
                     f"--outputFile={vitest_json}",
                 ]
+                if spec.vitest_name_pattern and spec.vitest_exclude_names:
+                    raise VerifyError("vitest_name_pattern and vitest_exclude_names are mutually exclusive")
                 if spec.vitest_name_pattern:
                     vitest_cmd.extend(["-t", spec.vitest_name_pattern])
+                elif spec.vitest_exclude_names:
+                    excl_pattern = "^(?!.*(?:" + "|".join(re.escape(n) for n in spec.vitest_exclude_names) + ")).*$"
+                    vitest_cmd.extend(["-t", excl_pattern])
                 vitest_proc = run_cmd(vitest_cmd, cwd=rc_dir, env=pnpm_env)
                 vitest_exit = vitest_proc.returncode
                 if vitest_proc.returncode != 0 or not vitest_json.is_file():
@@ -3162,6 +3219,11 @@ def compare(
                     for suite in vitest_report.get("testResults", [])
                     for a in suite.get("assertionResults", [])
                 ]
+                for excl in spec.vitest_exclude_names:
+                    if not any(excl in a["fullName"] and a["status"] in ("skipped", "pending") for a in all_assertions):
+                        raise VerifyError(
+                            f"vitest_exclude_names entry `{excl}` did not match a pending assertion: {all_assertions}"
+                        )
                 if spec.vitest_name_pattern:
                     vitest_cases = [a for a in all_assertions if a["status"] == "passed"]
                     if not any(spec.vitest_name_pattern in a["fullName"] for a in vitest_cases):
@@ -3466,6 +3528,7 @@ def compare(
             "vitest_cases": vitest_cases,
             "vitest_pending_count": vitest_pending_count,
             "vitest_total_count": vitest_total_count,
+            "vitest_exclude_names": list(spec.vitest_exclude_names),
             "ts_cases": ts_cases,
             "auto_cases": auto_cases,
             "ts_resolved_imports": ts_resolved_imports,

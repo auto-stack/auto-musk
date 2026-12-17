@@ -1,0 +1,1712 @@
+// Pure Auto `@deepseek-ai/dsh-atomic-write` mirrored from deepseek-harness
+// `packages/util/atomic-write/src/index.ts` (blob 60e2c67b8cc31f591f76bf0f8781bb7f6ef2cbdc)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Filesystem (`node:fs/promises`), crypto hash (`sha256_hex`), `process.platform`/`pid`/`kill`,
+// timers (`node:timers/promises`), and `AbortSignal` are implemented purely in Auto via
+// FIPS 180-4 `sha256_hex` (`u16` pair arithmetic, zero `i32` overflow) and `AtomicWriteMemoryHost`
+// (pure Auto, zero native bindings, documented in `index.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.promise_reason
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+
+/// Windows transient rename backoff constants.
+pub const WINDOWS_RENAME_RETRY_INITIAL_MS int = 20
+pub const WINDOWS_RENAME_RETRY_MAX_MS int = 200
+pub const WINDOWS_RENAME_RETRY_LIMIT int = 8
+
+/// Cross-process writer lock retry constants.
+pub const LOCK_RETRY_INITIAL_MS int = 20
+pub const LOCK_RETRY_MAX_MS int = 200
+pub const DEFAULT_LOCK_WAIT_MS int = 2000
+
+/// Options for `write_file_atomic`; `mode` is required so permissions stay explicit.
+pub type WriteFileAtomicOptions {
+    mode int
+    dir_mode JsVal
+}
+
+/// Options for `with_file_lock`.
+pub type FileLockOptions {
+    signal JsVal
+    wait_ms JsVal
+}
+
+// ============================================================================
+// Pure-Auto FIPS 180-4 SHA-256 (u16 [hi, lo] pairs — zero i32 overflow)
+// ============================================================================
+
+const HEX_LOWER Str = "0123456789abcdef"
+
+fn pow2_val(e int) int {
+    var r = 1
+    var i = 0
+    while i < e {
+        r = r * 2
+        i = i + 1
+    }
+    return r
+}
+
+fn u16_not(a int) int {
+    return 65535 - (a % 65536)
+}
+
+fn u16_and(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) == 1 && (y % 2) == 1 {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn u16_xor(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) != (y % 2) {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn u32_rotr_hi(hi int, lo int, n int) int {
+    if n == 0 { return hi }
+    if n == 16 { return lo }
+    if n < 16 {
+        var p = pow2_val(n)
+        var q = pow2_val(16 - n)
+        return (hi / p) + ((lo % p) * q)
+    }
+    var m = n - 16
+    var p2 = pow2_val(m)
+    var q2 = pow2_val(16 - m)
+    return (lo / p2) + ((hi % p2) * q2)
+}
+
+fn u32_rotr_lo(hi int, lo int, n int) int {
+    if n == 0 { return lo }
+    if n == 16 { return hi }
+    if n < 16 {
+        var p = pow2_val(n)
+        var q = pow2_val(16 - n)
+        return (lo / p) + ((hi % p) * q)
+    }
+    var m = n - 16
+    var p2 = pow2_val(m)
+    var q2 = pow2_val(16 - m)
+    return (hi / p2) + ((lo % p2) * q2)
+}
+
+fn u32_shr_hi(hi int, _lo int, n int) int {
+    if n >= 16 { return 0 }
+    return hi / pow2_val(n)
+}
+
+fn u32_shr_lo(hi int, lo int, n int) int {
+    if n >= 16 {
+        return hi / pow2_val(n - 16)
+    }
+    var p = pow2_val(n)
+    var q = pow2_val(16 - n)
+    return (lo / p) + ((hi % p) * q)
+}
+
+fn u32_add_hi(a_hi int, a_lo int, b_hi int, b_lo int) int {
+    var lo_sum = a_lo + b_lo
+    var carry = lo_sum / 65536
+    return (a_hi + b_hi + carry) % 65536
+}
+
+fn u32_add_lo(_a_hi int, a_lo int, _b_hi int, b_lo int) int {
+    return (a_lo + b_lo) % 65536
+}
+
+fn u16_hex4(v int) Str {
+    var n0 = (v / 4096) % 16
+    var n1 = (v / 256) % 16
+    var n2 = (v / 16) % 16
+    var n3 = v % 16
+    return HEX_LOWER.slice(n0, n0 + 1).to(Str) + HEX_LOWER.slice(n1, n1 + 1).to(Str) + HEX_LOWER.slice(n2, n2 + 1).to(Str) + HEX_LOWER.slice(n3, n3 + 1).to(Str)
+}
+
+fn push_k_pair(khi List<int>, klo List<int>, h int, l int) void {
+    khi.push(h)
+    klo.push(l)
+}
+
+fn str_to_utf8_bytes(s Str) List<int> {
+    var units = str_to_utf16(s)
+    var out = List<int>.new()
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        var did_pair = false
+        if u >= 55296 && u <= 56319 && (i + 1) < n {
+            var u2 = units.get(i + 1)
+            if u2 >= 56320 && u2 <= 57343 {
+                var cp = 65536 + ((u - 55296) * 1024) + (u2 - 56320)
+                out.push(240 + (cp / 262144))
+                out.push(128 + ((cp / 4096) % 64))
+                out.push(128 + ((cp / 64) % 64))
+                out.push(128 + (cp % 64))
+                i = i + 2
+                did_pair = true
+            }
+        }
+        if !did_pair {
+            if u < 128 {
+                out.push(u)
+            } else if u < 2048 {
+                out.push(192 + (u / 64))
+                out.push(128 + (u % 64))
+            } else {
+                out.push(224 + (u / 4096))
+                out.push(128 + ((u / 64) % 64))
+                out.push(128 + (u % 64))
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/// Compute lowercase FIPS 180-4 SHA-256 hex digest of a UTF-8 string.
+pub fn sha256_hex(input Str) Str {
+    var bytes = str_to_utf8_bytes(input)
+    var orig_bytes = bytes.len()
+    bytes.push(128)
+    while (bytes.len() % 64) != 56 {
+        bytes.push(0)
+    }
+    // Append 64-bit big-endian bit length (upper 32 bits handled via byte-len / 536870912)
+    var bit_len_hi = orig_bytes / 536870912
+    var bit_len_lo_hi = ((orig_bytes % 536870912) * 8) / 65536
+    var bit_len_lo_lo = ((orig_bytes % 536870912) * 8) % 65536
+    bytes.push((bit_len_hi / 16777216) % 256)
+    bytes.push((bit_len_hi / 65536) % 256)
+    bytes.push((bit_len_hi / 256) % 256)
+    bytes.push(bit_len_hi % 256)
+    bytes.push((bit_len_lo_hi / 256) % 256)
+    bytes.push(bit_len_lo_hi % 256)
+    bytes.push((bit_len_lo_lo / 256) % 256)
+    bytes.push(bit_len_lo_lo % 256)
+
+    var khi = List<int>.new()
+    var klo = List<int>.new()
+    push_k_pair(khi, klo, 0x428a, 0x2f98)
+    push_k_pair(khi, klo, 0x7137, 0x4491)
+    push_k_pair(khi, klo, 0xb5c0, 0xfbcf)
+    push_k_pair(khi, klo, 0xe9b5, 0xdba5)
+    push_k_pair(khi, klo, 0x3956, 0xc25b)
+    push_k_pair(khi, klo, 0x59f1, 0x11f1)
+    push_k_pair(khi, klo, 0x923f, 0x82a4)
+    push_k_pair(khi, klo, 0xab1c, 0x5ed5)
+    push_k_pair(khi, klo, 0xd807, 0xaa98)
+    push_k_pair(khi, klo, 0x1283, 0x5b01)
+    push_k_pair(khi, klo, 0x2431, 0x85be)
+    push_k_pair(khi, klo, 0x550c, 0x7dc3)
+    push_k_pair(khi, klo, 0x72be, 0x5d74)
+    push_k_pair(khi, klo, 0x80de, 0xb1fe)
+    push_k_pair(khi, klo, 0x9bdc, 0x06a7)
+    push_k_pair(khi, klo, 0xc19b, 0xf174)
+    push_k_pair(khi, klo, 0xe49b, 0x69c1)
+    push_k_pair(khi, klo, 0xefbe, 0x4786)
+    push_k_pair(khi, klo, 0x0fc1, 0x9dc6)
+    push_k_pair(khi, klo, 0x240c, 0xa1cc)
+    push_k_pair(khi, klo, 0x2de9, 0x2c6f)
+    push_k_pair(khi, klo, 0x4a74, 0x84aa)
+    push_k_pair(khi, klo, 0x5cb0, 0xa9dc)
+    push_k_pair(khi, klo, 0x76f9, 0x88da)
+    push_k_pair(khi, klo, 0x983e, 0x5152)
+    push_k_pair(khi, klo, 0xa831, 0xc66d)
+    push_k_pair(khi, klo, 0xb003, 0x27c8)
+    push_k_pair(khi, klo, 0xbf59, 0x7fc7)
+    push_k_pair(khi, klo, 0xc6e0, 0x0bf3)
+    push_k_pair(khi, klo, 0xd5a7, 0x9147)
+    push_k_pair(khi, klo, 0x06ca, 0x6351)
+    push_k_pair(khi, klo, 0x1429, 0x2967)
+    push_k_pair(khi, klo, 0x27b7, 0x0a85)
+    push_k_pair(khi, klo, 0x2e1b, 0x2138)
+    push_k_pair(khi, klo, 0x4d2c, 0x6dfc)
+    push_k_pair(khi, klo, 0x5338, 0x0d13)
+    push_k_pair(khi, klo, 0x650a, 0x7354)
+    push_k_pair(khi, klo, 0x766a, 0x0abb)
+    push_k_pair(khi, klo, 0x81c2, 0xc92e)
+    push_k_pair(khi, klo, 0x9272, 0x2c85)
+    push_k_pair(khi, klo, 0xa2bf, 0xe8a1)
+    push_k_pair(khi, klo, 0xa81a, 0x664b)
+    push_k_pair(khi, klo, 0xc24b, 0x8b70)
+    push_k_pair(khi, klo, 0xc76c, 0x51a3)
+    push_k_pair(khi, klo, 0xd192, 0xe819)
+    push_k_pair(khi, klo, 0xd699, 0x0624)
+    push_k_pair(khi, klo, 0xf40e, 0x3585)
+    push_k_pair(khi, klo, 0x106a, 0xa070)
+    push_k_pair(khi, klo, 0x19a4, 0xc116)
+    push_k_pair(khi, klo, 0x1e37, 0x6c08)
+    push_k_pair(khi, klo, 0x2748, 0x774c)
+    push_k_pair(khi, klo, 0x34b0, 0xbcb5)
+    push_k_pair(khi, klo, 0x391c, 0x0cb3)
+    push_k_pair(khi, klo, 0x4ed8, 0xaa4a)
+    push_k_pair(khi, klo, 0x5b9c, 0xca4f)
+    push_k_pair(khi, klo, 0x682e, 0x6ff3)
+    push_k_pair(khi, klo, 0x748f, 0x82ee)
+    push_k_pair(khi, klo, 0x78a5, 0x636f)
+    push_k_pair(khi, klo, 0x84c8, 0x7814)
+    push_k_pair(khi, klo, 0x8cc7, 0x0208)
+    push_k_pair(khi, klo, 0x90be, 0xfffa)
+    push_k_pair(khi, klo, 0xa450, 0x6ceb)
+    push_k_pair(khi, klo, 0xbef9, 0xa3f7)
+    push_k_pair(khi, klo, 0xc671, 0x78f2)
+
+    var hhi = List<int>.new()
+    var hlo = List<int>.new()
+    push_k_pair(hhi, hlo, 0x6a09, 0xe667)
+    push_k_pair(hhi, hlo, 0xbb67, 0xae85)
+    push_k_pair(hhi, hlo, 0x3c6e, 0xf372)
+    push_k_pair(hhi, hlo, 0xa54f, 0xf53a)
+    push_k_pair(hhi, hlo, 0x510e, 0x527f)
+    push_k_pair(hhi, hlo, 0x9b05, 0x688c)
+    push_k_pair(hhi, hlo, 0x1f83, 0xd9ab)
+    push_k_pair(hhi, hlo, 0x5be0, 0xcd19)
+
+    var off = 0
+    while off < bytes.len() {
+        var whi = List<int>.new()
+        var wlo = List<int>.new()
+        var i = 0
+        while i < 16 {
+            var base_b = off + (i * 4)
+            whi.push((bytes.get(base_b) * 256) + bytes.get(base_b + 1))
+            wlo.push((bytes.get(base_b + 2) * 256) + bytes.get(base_b + 3))
+            i = i + 1
+        }
+        while i < 64 {
+            var x1_hi = whi.get(i - 15)
+            var x1_lo = wlo.get(i - 15)
+            var s0_hi = u16_xor(u16_xor(u32_rotr_hi(x1_hi, x1_lo, 7), u32_rotr_hi(x1_hi, x1_lo, 18)), u32_shr_hi(x1_hi, x1_lo, 3))
+            var s0_lo = u16_xor(u16_xor(u32_rotr_lo(x1_hi, x1_lo, 7), u32_rotr_lo(x1_hi, x1_lo, 18)), u32_shr_lo(x1_hi, x1_lo, 3))
+            var x2_hi = whi.get(i - 2)
+            var x2_lo = wlo.get(i - 2)
+            var s1_hi = u16_xor(u16_xor(u32_rotr_hi(x2_hi, x2_lo, 17), u32_rotr_hi(x2_hi, x2_lo, 19)), u32_shr_hi(x2_hi, x2_lo, 10))
+            var s1_lo = u16_xor(u16_xor(u32_rotr_lo(x2_hi, x2_lo, 17), u32_rotr_lo(x2_hi, x2_lo, 19)), u32_shr_lo(x2_hi, x2_lo, 10))
+
+            var w16_hi = whi.get(i - 16)
+            var w16_lo = wlo.get(i - 16)
+            var w7_hi = whi.get(i - 7)
+            var w7_lo = wlo.get(i - 7)
+            var t1_hi = u32_add_hi(w16_hi, w16_lo, s0_hi, s0_lo)
+            var t1_lo = u32_add_lo(w16_hi, w16_lo, s0_hi, s0_lo)
+            var t2_hi = u32_add_hi(t1_hi, t1_lo, w7_hi, w7_lo)
+            var t2_lo = u32_add_lo(t1_hi, t1_lo, w7_hi, w7_lo)
+            whi.push(u32_add_hi(t2_hi, t2_lo, s1_hi, s1_lo))
+            wlo.push(u32_add_lo(t2_hi, t2_lo, s1_hi, s1_lo))
+            i = i + 1
+        }
+
+        var a_hi = hhi.get(0)
+        var a_lo = hlo.get(0)
+        var b_hi = hhi.get(1)
+        var b_lo = hlo.get(1)
+        var c_hi = hhi.get(2)
+        var c_lo = hlo.get(2)
+        var d_hi = hhi.get(3)
+        var d_lo = hlo.get(3)
+        var e_hi = hhi.get(4)
+        var e_lo = hlo.get(4)
+        var f_hi = hhi.get(5)
+        var f_lo = hlo.get(5)
+        var g_hi = hhi.get(6)
+        var g_lo = hlo.get(6)
+        var h_hi = hhi.get(7)
+        var h_lo = hlo.get(7)
+
+        var r = 0
+        while r < 64 {
+            var S1_hi = u16_xor(u16_xor(u32_rotr_hi(e_hi, e_lo, 6), u32_rotr_hi(e_hi, e_lo, 11)), u32_rotr_hi(e_hi, e_lo, 25))
+            var S1_lo = u16_xor(u16_xor(u32_rotr_lo(e_hi, e_lo, 6), u32_rotr_lo(e_hi, e_lo, 11)), u32_rotr_lo(e_hi, e_lo, 25))
+            var ch_hi = u16_xor(u16_and(e_hi, f_hi), u16_and(u16_not(e_hi), g_hi))
+            var ch_lo = u16_xor(u16_and(e_lo, f_lo), u16_and(u16_not(e_lo), g_lo))
+
+            var u1_hi = u32_add_hi(h_hi, h_lo, S1_hi, S1_lo)
+            var u1_lo = u32_add_lo(h_hi, h_lo, S1_hi, S1_lo)
+            var u2_hi = u32_add_hi(u1_hi, u1_lo, ch_hi, ch_lo)
+            var u2_lo = u32_add_lo(u1_hi, u1_lo, ch_hi, ch_lo)
+            var u3_hi = u32_add_hi(u2_hi, u2_lo, khi.get(r), klo.get(r))
+            var u3_lo = u32_add_lo(u2_hi, u2_lo, khi.get(r), klo.get(r))
+            var temp1_hi = u32_add_hi(u3_hi, u3_lo, whi.get(r), wlo.get(r))
+            var temp1_lo = u32_add_lo(u3_hi, u3_lo, whi.get(r), wlo.get(r))
+
+            var S0_hi = u16_xor(u16_xor(u32_rotr_hi(a_hi, a_lo, 2), u32_rotr_hi(a_hi, a_lo, 13)), u32_rotr_hi(a_hi, a_lo, 22))
+            var S0_lo = u16_xor(u16_xor(u32_rotr_lo(a_hi, a_lo, 2), u32_rotr_lo(a_hi, a_lo, 13)), u32_rotr_lo(a_hi, a_lo, 22))
+            var maj_hi = u16_xor(u16_xor(u16_and(a_hi, b_hi), u16_and(a_hi, c_hi)), u16_and(b_hi, c_hi))
+            var maj_lo = u16_xor(u16_xor(u16_and(a_lo, b_lo), u16_and(a_lo, c_lo)), u16_and(b_lo, c_lo))
+            var temp2_hi = u32_add_hi(S0_hi, S0_lo, maj_hi, maj_lo)
+            var temp2_lo = u32_add_lo(S0_hi, S0_lo, maj_hi, maj_lo)
+
+            h_hi = g_hi
+            h_lo = g_lo
+            g_hi = f_hi
+            g_lo = f_lo
+            f_hi = e_hi
+            f_lo = e_lo
+            e_hi = u32_add_hi(d_hi, d_lo, temp1_hi, temp1_lo)
+            e_lo = u32_add_lo(d_hi, d_lo, temp1_hi, temp1_lo)
+            d_hi = c_hi
+            d_lo = c_lo
+            c_hi = b_hi
+            c_lo = b_lo
+            b_hi = a_hi
+            b_lo = a_lo
+            a_hi = u32_add_hi(temp1_hi, temp1_lo, temp2_hi, temp2_lo)
+            a_lo = u32_add_lo(temp1_hi, temp1_lo, temp2_hi, temp2_lo)
+            r = r + 1
+        }
+
+        hhi.set(0, u32_add_hi(hhi.get(0), hlo.get(0), a_hi, a_lo))
+        hlo.set(0, u32_add_lo(hhi.get(0), hlo.get(0), a_hi, a_lo))
+        hhi.set(1, u32_add_hi(hhi.get(1), hlo.get(1), b_hi, b_lo))
+        hlo.set(1, u32_add_lo(hhi.get(1), hlo.get(1), b_hi, b_lo))
+        hhi.set(2, u32_add_hi(hhi.get(2), hlo.get(2), c_hi, c_lo))
+        hlo.set(2, u32_add_lo(hhi.get(2), hlo.get(2), c_hi, c_lo))
+        hhi.set(3, u32_add_hi(hhi.get(3), hlo.get(3), d_hi, d_lo))
+        hlo.set(3, u32_add_lo(hhi.get(3), hlo.get(3), d_hi, d_lo))
+        hhi.set(4, u32_add_hi(hhi.get(4), hlo.get(4), e_hi, e_lo))
+        hlo.set(4, u32_add_lo(hhi.get(4), hlo.get(4), e_hi, e_lo))
+        hhi.set(5, u32_add_hi(hhi.get(5), hlo.get(5), f_hi, f_lo))
+        hlo.set(5, u32_add_lo(hhi.get(5), hlo.get(5), f_hi, f_lo))
+        hhi.set(6, u32_add_hi(hhi.get(6), hlo.get(6), g_hi, g_lo))
+        hlo.set(6, u32_add_lo(hhi.get(6), hlo.get(6), g_hi, g_lo))
+        hhi.set(7, u32_add_hi(hhi.get(7), hlo.get(7), h_hi, h_lo))
+        hlo.set(7, u32_add_lo(hhi.get(7), hlo.get(7), h_hi, h_lo))
+
+        off = off + 64
+    }
+
+    var hex = ""
+    var k = 0
+    while k < 8 {
+        hex = hex + u16_hex4(hhi.get(k)) + u16_hex4(hlo.get(k))
+        k = k + 1
+    }
+    return hex
+}
+
+// ============================================================================
+// Pure-Auto Virtual Filesystem, Signal Probe, Clock, & Fault-Injection Host
+// ============================================================================
+
+var _aw_win32 bool = true
+var _aw_pid int = 1001
+var _aw_now_ms int = 0
+var _aw_rand_seq int = 0
+var _aw_next_timer_id int = 1
+
+// In-memory nodes: kind 1=file, 2=dir, 3=symlink
+var _fs_paths List<Str> = List<Str>.new()
+var _fs_kinds List<int> = List<int>.new()
+var _fs_modes List<int> = List<int>.new()
+var _fs_texts List<Str> = List<Str>.new()
+var _fs_is_bin List<bool> = List<bool>.new()
+var _fs_bytes List<JsVal> = List<JsVal>.new()
+var _fs_sym_targets List<Str> = List<Str>.new()
+
+// Virtual process kill(pid, 0) probe map: 0=live (or check == _aw_pid), 1=ESRCH, 2=EPERM
+var _kill_pids List<int> = List<int>.new()
+var _kill_modes List<int> = List<int>.new()
+var _kill_remaining List<int> = List<int>.new()
+var _self_probe_fails bool = false
+
+// Fault injection hooks matching atomic-write.spec.ts
+var _rename_attempts int = 0
+var _rename_failures List<Str> = List<Str>.new()
+var _lock_perm_failures int = 0
+var _release_lock_before_probe bool = false
+var _claim_failure Str = ""
+var _claim_removal_fails bool = false
+var _lock_removal_fails bool = false
+var _after_claim_box List<JsVal> = List<JsVal>.new()
+
+// Virtual timers: (id, due_ms, active, resolver_box, cb_box)
+var _tm_ids List<int> = List<int>.new()
+var _tm_dues List<int> = List<int>.new()
+var _tm_active List<bool> = List<bool>.new()
+var _tm_promises List<JsVal> = List<JsVal>.new()
+var _tm_cbs List<JsVal> = List<JsVal>.new()
+var _tm_signals List<JsVal> = List<JsVal>.new()
+
+fn is_ascii_letter(ch Str) bool {
+    var units = str_to_utf16(ch)
+    if units.len() != 1 { return false }
+    var u = units.get(0)
+    return (u >= 65 && u <= 90) || (u >= 97 && u <= 122)
+}
+
+fn ascii_lower(s Str) Str {
+    var units = str_to_utf16(s)
+    var out = ""
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        var ch = s.slice(i, i + 1).to(Str)
+        if u >= 65 && u <= 90 {
+            var code = u + 32
+            out = out + char.from_codepoint(code).to(Str)
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn norm_fs_path(raw Str) Str {
+    var out = ""
+    var i = 0
+    while i < raw.len() {
+        var ch = raw.slice(i, i + 1).to(Str)
+        if ch == "\\" {
+            out = out + "/"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    if out.len() > 1 && !(out.len() == 3 && out.slice(1, 3).to(Str) == ":/" && is_ascii_letter(out.slice(0, 1).to(Str))) {
+        while out.len() > 1 && out.slice(out.len() - 1, out.len()).to(Str) == "/" {
+            out = out.slice(0, out.len() - 1).to(Str)
+        }
+    }
+    return out
+}
+
+fn path_eq(a Str, b Str) bool {
+    var na = norm_fs_path(a)
+    var nb = norm_fs_path(b)
+    if _aw_win32 {
+        return ascii_lower(na) == ascii_lower(nb)
+    }
+    return na == nb
+}
+
+fn fs_dirname(raw Str) Str {
+    var p = norm_fs_path(raw)
+    var idx = p.len() - 1
+    while idx >= 0 {
+        if p.slice(idx, idx + 1).to(Str) == "/" {
+            if idx == 0 {
+                return "/"
+            }
+            if idx == 2 && p.slice(1, 2).to(Str) == ":" && is_ascii_letter(p.slice(0, 1).to(Str)) {
+                return p.slice(0, 3).to(Str)
+            }
+            return p.slice(0, idx).to(Str)
+        }
+        idx = idx - 1
+    }
+    return "."
+}
+
+fn fs_basename(raw Str) Str {
+    var p = norm_fs_path(raw)
+    var idx = p.len() - 1
+    while idx >= 0 {
+        if p.slice(idx, idx + 1).to(Str) == "/" {
+            return p.slice(idx + 1, p.len()).to(Str)
+        }
+        idx = idx - 1
+    }
+    return p
+}
+
+fn fs_find_index(p Str) int {
+    var norm = norm_fs_path(p)
+    var i = 0
+    while i < _fs_paths.len() {
+        if path_eq(_fs_paths.get(i).clone(), norm.clone()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn fs_is_root(p Str) bool {
+    var n = norm_fs_path(p)
+    if n == "/" { return true }
+    if n.len() == 3 && n.slice(1, 3).to(Str) == ":/" && is_ascii_letter(n.slice(0, 1).to(Str)) {
+        return true
+    }
+    return false
+}
+
+fn fs_delete_index(idx int) void {
+    var _p = _fs_paths.remove(idx)
+    var _k = _fs_kinds.remove(idx)
+    var _m = _fs_modes.remove(idx)
+    var _t = _fs_texts.remove(idx)
+    var _b = _fs_is_bin.remove(idx)
+    var _by = _fs_bytes.remove(idx)
+    var _st = _fs_sym_targets.remove(idx)
+}
+
+fn fs_set_entry(p Str, kind int, mode int, text Str, is_bin bool, byte_arr JsVal, sym_target Str) void {
+    var norm = norm_fs_path(p)
+    var idx = fs_find_index(norm.clone())
+    if idx >= 0 {
+        _fs_paths.set(idx, norm.move)
+        _fs_kinds.set(idx, kind)
+        _fs_modes.set(idx, mode)
+        _fs_texts.set(idx, text.clone())
+        _fs_is_bin.set(idx, is_bin)
+        _fs_bytes.set(idx, byte_arr.share())
+        _fs_sym_targets.set(idx, sym_target.clone())
+    } else {
+        _fs_paths.push(norm.move)
+        _fs_kinds.push(kind)
+        _fs_modes.push(mode)
+        _fs_texts.push(text.clone())
+        _fs_is_bin.push(is_bin)
+        _fs_bytes.push(byte_arr.share())
+        _fs_sym_targets.push(sym_target.clone())
+    }
+}
+
+fn make_errno(code Str, msg Str) JsVal {
+    var err = new_error_with_stack(msg, "")
+    err.set_str("code", JsVal.of_str(code))
+    return err
+}
+
+fn ends_with_str(s Str, suffix Str) bool {
+    if s.len() < suffix.len() { return false }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn str_contains(s Str, sub Str) bool {
+    if sub == "" { return true }
+    if s.len() < sub.len() { return false }
+    var i = 0
+    while i + sub.len() <= s.len() {
+        if s.slice(i, i + sub.len()).to(Str) == sub {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn next_rand_hex12() Str {
+    _aw_rand_seq = _aw_rand_seq + 1
+    var n = _aw_rand_seq * 1000003 + 12345
+    var hi = (n / 65536) % 65536
+    var lo = n % 65536
+    return "0000" + u16_hex4(hi) + u16_hex4(lo)
+}
+
+/// Reset all atomic-write virtual host state, timers, and fault-injection hooks.
+pub fn reset_atomic_write_host() void {
+    _aw_win32 = true
+    _aw_pid = 1001
+    _aw_now_ms = 0
+    _aw_rand_seq = 0
+    _aw_next_timer_id = 1
+    _fs_paths = List<Str>.new()
+    _fs_kinds = List<int>.new()
+    _fs_modes = List<int>.new()
+    _fs_texts = List<Str>.new()
+    _fs_is_bin = List<bool>.new()
+    _fs_bytes = List<JsVal>.new()
+    _fs_sym_targets = List<Str>.new()
+    _kill_pids = List<int>.new()
+    _kill_modes = List<int>.new()
+    _kill_remaining = List<int>.new()
+    _self_probe_fails = false
+    _rename_attempts = 0
+    _rename_failures = List<Str>.new()
+    _lock_perm_failures = 0
+    _release_lock_before_probe = false
+    _claim_failure = ""
+    _claim_removal_fails = false
+    _lock_removal_fails = false
+    _after_claim_box = List<JsVal>.new()
+    _tm_ids = List<int>.new()
+    _tm_dues = List<int>.new()
+    _tm_active = List<bool>.new()
+    _tm_promises = List<JsVal>.new()
+    _tm_cbs = List<JsVal>.new()
+    _tm_signals = List<JsVal>.new()
+}
+
+/// Test hook setters & accessors.
+pub fn aw_set_win32(win32 bool) void { _aw_win32 = win32 }
+pub fn aw_set_pid(pid int) void { _aw_pid = pid }
+pub fn aw_get_pid() int { return _aw_pid }
+pub fn aw_now_ms() int { return _aw_now_ms }
+pub fn aw_get_rename_attempts() int { return _rename_attempts }
+pub fn aw_push_rename_failure(code Str) void { _rename_failures.push(code.clone()) }
+pub fn aw_set_lock_perm_failures(count int) void { _lock_perm_failures = count }
+pub fn aw_set_release_lock_before_probe(flag bool) void { _release_lock_before_probe = flag }
+pub fn aw_set_claim_failure(code Str) void { _claim_failure = code.clone() }
+pub fn aw_set_claim_removal_fails(flag bool) void { _claim_removal_fails = flag }
+pub fn aw_set_lock_removal_fails(flag bool) void { _lock_removal_fails = flag }
+pub fn aw_set_self_probe_fails(flag bool) void { _self_probe_fails = flag }
+
+pub fn aw_set_after_claim_fn(cb JsVal) void {
+    _after_claim_box = List<JsVal>.new()
+    if cb.tag() == JS_FUNC {
+        _after_claim_box.push(cb.share())
+    }
+}
+
+/// Configure simulated `process.kill(pid, 0)` behavior: mode 1=`ESRCH`, 2=`EPERM`, 0=live.
+pub fn aw_set_kill_probe(pid int, mode int, responses int) void {
+    var i = 0
+    while i < _kill_pids.len() {
+        if _kill_pids.get(i) == pid {
+            _kill_modes.set(i, mode)
+            _kill_remaining.set(i, responses)
+            return
+        }
+        i = i + 1
+    }
+    _kill_pids.push(pid)
+    _kill_modes.push(mode)
+    _kill_remaining.push(responses)
+}
+
+/// Virtual filesystem test helpers.
+pub fn aw_mkdir(dir Str, recursive bool, mode int) void {
+    var norm = norm_fs_path(dir)
+    if norm == "" || norm == "." || fs_is_root(norm.clone()) {
+        return
+    }
+    if recursive {
+        var parts = List<Str>.new()
+        var cur = norm.clone()
+        while cur != "" && cur != "." && !fs_is_root(cur.clone()) {
+            parts.push(cur.clone())
+            var next = fs_dirname(cur.clone())
+            if path_eq(next.clone(), cur.clone()) {
+                break
+            }
+            cur = next
+        }
+        var idx = parts.len() - 1
+        while idx >= 0 {
+            var p = parts.get(idx).clone()
+            var existing = fs_find_index(p.clone())
+            if existing >= 0 {
+                if _fs_kinds.get(existing) != 2 {
+                    throw_js_val(make_errno("EEXIST", "EEXIST: file already exists, mkdir '" + p + "'"))
+                }
+            } else {
+                fs_set_entry(p, 2, mode, "", false, JsVal.of_undefined(), "")
+            }
+            idx = idx - 1
+        }
+        return
+    }
+    var par = fs_dirname(norm.clone())
+    if par != "." && !fs_is_root(par.clone()) {
+        var pidx = fs_find_index(par.clone())
+        if pidx < 0 {
+            throw_js_val(make_errno("ENOENT", "ENOENT: no such file or directory, mkdir '" + norm + "'"))
+        }
+        if _fs_kinds.get(pidx) != 2 {
+            throw_js_val(make_errno("ENOTDIR", "ENOTDIR: not a directory, mkdir '" + norm + "'"))
+        }
+    }
+    var ex = fs_find_index(norm.clone())
+    if ex >= 0 {
+        throw_js_val(make_errno("EEXIST", "EEXIST: file already exists, mkdir '" + norm + "'"))
+    }
+    fs_set_entry(norm, 2, mode, "", false, JsVal.of_undefined(), "")
+}
+
+pub fn aw_write_file_raw(file_path Str, content JsVal, mode int, exclusive bool) void {
+    var norm = norm_fs_path(file_path)
+    var par = fs_dirname(norm.clone())
+    if par != "." && !fs_is_root(par.clone()) {
+        var pidx = fs_find_index(par.clone())
+        if pidx < 0 {
+            throw_js_val(make_errno("ENOENT", "ENOENT: no such file or directory, open '" + norm + "'"))
+        }
+        if _fs_kinds.get(pidx) != 2 {
+            throw_js_val(make_errno("ENOTDIR", "ENOTDIR: not a directory, open '" + norm + "'"))
+        }
+    }
+    var ex = fs_find_index(norm.clone())
+    if exclusive && ex >= 0 {
+        throw_js_val(make_errno("EEXIST", "EEXIST: file already exists, open '" + norm + "'"))
+    }
+    if ex >= 0 && _fs_kinds.get(ex) == 2 {
+        throw_js_val(make_errno("EISDIR", "EISDIR: illegal operation on a directory, open '" + norm + "'"))
+    }
+    // Note: non-exclusive write through symlink updates referent if it exists as a file
+    if !exclusive && ex >= 0 && _fs_kinds.get(ex) == 3 {
+        var tgt = _fs_sym_targets.get(ex).clone()
+        var is_bin = content.tag() == JS_ARRAY
+        var txt = ""
+        if !is_bin { txt = content.as_str() }
+        fs_set_entry(tgt, 1, mode, txt, is_bin, content, "")
+        return
+    }
+    var is_bin2 = content.tag() == JS_ARRAY
+    var txt2 = ""
+    if !is_bin2 { txt2 = content.as_str() }
+    fs_set_entry(norm, 1, mode, txt2, is_bin2, content, "")
+}
+
+pub fn aw_symlink(target Str, alias_path Str) void {
+    var norm = norm_fs_path(alias_path)
+    var ex = fs_find_index(norm.clone())
+    if ex >= 0 {
+        throw_js_val(make_errno("EEXIST", "EEXIST: file already exists, symlink '" + norm + "'"))
+    }
+    fs_set_entry(norm, 3, 511, "", false, JsVal.of_undefined(), norm_fs_path(target))
+}
+
+pub fn aw_read_file(file_path Str) JsVal {
+    var norm = norm_fs_path(file_path)
+    var idx = fs_find_index(norm.clone())
+    if idx < 0 {
+        throw_js_val(make_errno("ENOENT", "ENOENT: no such file or directory, open '" + norm + "'"))
+    }
+    var k = _fs_kinds.get(idx)
+    if k == 2 {
+        throw_js_val(make_errno("EISDIR", "EISDIR: illegal operation on a directory, read"))
+    }
+    if k == 3 {
+        return aw_read_file(_fs_sym_targets.get(idx).clone())
+    }
+    if _fs_is_bin.get(idx) {
+        return _fs_bytes.get(idx).share()
+    }
+    return JsVal.of_str(_fs_texts.get(idx).clone())
+}
+
+pub fn aw_lstat(p Str) JsVal {
+    var norm = norm_fs_path(p)
+    var idx = fs_find_index(norm.clone())
+    if idx < 0 {
+        throw_js_val(make_errno("ENOENT", "ENOENT: no such file or directory, lstat '" + norm + "'"))
+    }
+    var k = _fs_kinds.get(idx)
+    var res = JsVal.of_object()
+    res.set_str("mode", JsVal.of_int(_fs_modes.get(idx)))
+    res.set_str("isSymbolicLink", JsVal.of_bool(k == 3))
+    res.set_str("isDirectory", JsVal.of_bool(k == 2))
+    res.set_str("isFile", JsVal.of_bool(k == 1))
+    return res
+}
+
+pub fn aw_rm(p Str, force bool) void {
+    var norm = norm_fs_path(p)
+    var idx = fs_find_index(norm.clone())
+    if idx < 0 {
+        if force {
+            return
+        }
+        throw_js_val(make_errno("ENOENT", "ENOENT: no such file or directory, rm '" + norm + "'"))
+    }
+    fs_delete_index(idx)
+}
+
+pub fn aw_readdir(dir Str) List<Str> {
+    var norm = norm_fs_path(dir)
+    var out = List<Str>.new()
+    var i = 0
+    while i < _fs_paths.len() {
+        var p = _fs_paths.get(i).clone()
+        var par = fs_dirname(p.clone())
+        if path_eq(par, norm.clone()) && !path_eq(p.clone(), norm.clone()) {
+            out.push(fs_basename(p))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fn aw_make_abort_controller() JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("reason", JsVal.of_str("AbortError: The operation was aborted"))
+    sig.set_str("name", JsVal.of_str("AbortError"))
+
+    var throw_impl JsCallable = AbortThrowFn { sig: sig.share() }
+    sig.set_str("throwIfAborted", register_js_function("throwIfAborted", 0, false, JsVal.of_undefined(), throw_impl))
+
+    var ctrl = JsVal.of_object()
+    ctrl.set_str("signal", sig)
+    return ctrl
+}
+
+type AbortThrowFn as JsCallable {
+    sig JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AbortThrowFn { sig: .sig.share() }
+        return c
+    }
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        if .sig.prop_own_value(JsKey.str("aborted")).as_bool() {
+            var reason = .sig.prop_own_value(JsKey.str("reason"))
+            var msg = "The operation was aborted"
+            if reason.tag() == JS_STR {
+                msg = reason.as_str()
+            }
+            var err = new_error_with_stack(msg, "")
+            err.set_str("name", JsVal.of_str("AbortError"))
+            err.set_str("code", JsVal.of_str("ABORT_ERR"))
+            throw_js_val(err)
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+fn signal_aborted_error(signal JsVal) JsVal {
+    var err = new_error_with_stack("The operation was aborted", "")
+    err.set_str("name", JsVal.of_str("AbortError"))
+    err.set_str("code", JsVal.of_str("ABORT_ERR"))
+    if signal.tag() == JS_OBJECT {
+        var r = signal.prop_own_value(JsKey.str("reason"))
+        if r.tag() == JS_STR {
+            err = new_error_with_stack(r.as_str(), "")
+            err.set_str("name", JsVal.of_str("AbortError"))
+            err.set_str("code", JsVal.of_str("ABORT_ERR"))
+        }
+    }
+    return err
+}
+
+fn check_signal_aborted(signal JsVal) void {
+    if signal.tag() != JS_OBJECT {
+        return
+    }
+    var fn_v = signal.prop_own_value(JsKey.str("throwIfAborted"))
+    if fn_v.tag() == JS_FUNC {
+        var _u = proxy_apply(fn_v, signal, List<JsVal>.new())
+        return
+    }
+    if signal.prop_own_value(JsKey.str("aborted")).as_bool() {
+        throw_js_val(signal_aborted_error(signal))
+    }
+}
+
+/// Trigger abort on a virtual `AbortController` and fail any matching pending timer waits immediately.
+pub fn aw_abort(ctrl JsVal, reason JsVal) void {
+    var sig = ctrl.prop_own_value(JsKey.str("signal"))
+    sig.set_str("aborted", JsVal.of_bool(true))
+    if reason.tag() != JS_UNDEFINED {
+        sig.set_str("reason", reason)
+    }
+    var err = signal_aborted_error(sig.share())
+    var i = 0
+    while i < _tm_ids.len() {
+        if _tm_active.get(i) {
+            var ts = _tm_signals.get(i).share()
+            if ts.tag() == JS_OBJECT && ts.same_ref(sig.share()) {
+                _tm_active.set(i, false)
+                var rej_fn = _tm_promises.get(i).prop_own_value(JsKey.str("reject"))
+                var rargs = List<JsVal>.new()
+                rargs.push(err.share())
+                var _u = proxy_apply(rej_fn, JsVal.of_undefined(), rargs)
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// Schedule a virtual timer callback (`setTimeout`) and return its timer id.
+pub fn aw_set_timeout(delay_ms int, cb JsVal) int {
+    var tid = _aw_next_timer_id
+    _aw_next_timer_id = _aw_next_timer_id + 1
+    _tm_ids.push(tid)
+    var d = delay_ms
+    if d < 0 { d = 0 }
+    _tm_dues.push(_aw_now_ms + d)
+    _tm_active.push(true)
+    _tm_promises.push(JsVal.of_undefined())
+    _tm_cbs.push(cb.share())
+    _tm_signals.push(JsVal.of_undefined())
+    return tid
+}
+
+/// Cancel a previously scheduled virtual timer (`clearTimeout`).
+pub fn aw_clear_timeout(tid int) void {
+    var i = 0
+    while i < _tm_ids.len() {
+        if _tm_ids.get(i) == tid {
+            _tm_active.set(i, false)
+        }
+        i = i + 1
+    }
+}
+
+fn aw_wait(delay_ms int, signal JsVal) JsVal {
+    if signal.tag() == JS_OBJECT && signal.prop_own_value(JsKey.str("aborted")).as_bool() {
+        return promise_reject(signal_aborted_error(signal))
+    }
+    var pwr = promise_with_resolvers()
+    var tid = _aw_next_timer_id
+    _aw_next_timer_id = _aw_next_timer_id + 1
+    _tm_ids.push(tid)
+    var d = delay_ms
+    if d < 0 { d = 0 }
+    _tm_dues.push(_aw_now_ms + d)
+    _tm_active.push(true)
+    _tm_promises.push(pwr.share())
+    _tm_cbs.push(JsVal.of_undefined())
+    _tm_signals.push(signal.share())
+    return pwr.prop_own_value(JsKey.str("promise"))
+}
+
+/// Advance the virtual clock firing all active timers & draining microtasks until idle.
+pub fn aw_run_all_timers() void {
+    drain_microtasks()
+    var guard = 0
+    while guard < 10000 {
+        var best_idx = -1
+        var best_due = 0
+        var i = 0
+        while i < _tm_ids.len() {
+            if _tm_active.get(i) {
+                var due = _tm_dues.get(i)
+                if best_idx < 0 || due < best_due {
+                    best_idx = i
+                    best_due = due
+                }
+            }
+            i = i + 1
+        }
+        if best_idx < 0 {
+            break
+        }
+        _tm_active.set(best_idx, false)
+        if best_due > _aw_now_ms {
+            _aw_now_ms = best_due
+        }
+        var pwr = _tm_promises.get(best_idx).share()
+        var cb = _tm_cbs.get(best_idx).share()
+        if pwr.tag() == JS_OBJECT {
+            var res_fn = pwr.prop_own_value(JsKey.str("resolve"))
+            var args = List<JsVal>.new()
+            args.push(JsVal.of_undefined())
+            var _u = proxy_apply(res_fn, JsVal.of_undefined(), args)
+        }
+        if cb.tag() == JS_FUNC {
+            var _u2 = proxy_apply(cb, JsVal.of_undefined(), List<JsVal>.new())
+        }
+        drain_microtasks()
+        guard = guard + 1
+    }
+}
+
+/// Pump all microtasks and active virtual timers.
+pub fn aw_pump() void {
+    aw_run_all_timers()
+}
+
+// ============================================================================
+// Core Atomic-Write Helpers & Exported Functions
+// ============================================================================
+
+fn fs_write_with_hooks(target_path Str, content JsVal, mode int, exclusive bool) void {
+    var norm = norm_fs_path(target_path)
+    if str_contains(norm.clone(), ".lock.takeover-") {
+        if _claim_failure != "" {
+            throw_js_val(make_errno(_claim_failure.clone(), _claim_failure.clone() + ": injected claim failure"))
+        }
+        aw_write_file_raw(norm.clone(), content, mode, exclusive)
+        if _after_claim_box.len() > 0 {
+            var cb = _after_claim_box.get(0).share()
+            var cargs = List<JsVal>.new()
+            cargs.push(JsVal.of_str(norm))
+            var rp = proxy_apply(cb, JsVal.of_undefined(), cargs)
+            var _st = promise_resolve(rp)
+        }
+        return
+    }
+    if _lock_perm_failures > 0 && ends_with_str(norm.clone(), ".lock") {
+        _lock_perm_failures = _lock_perm_failures - 1
+        if _release_lock_before_probe {
+            aw_rm(norm.clone(), true)
+        }
+        throw_js_val(make_errno("EPERM", "EPERM: injected exclusive-create failure"))
+    }
+    aw_write_file_raw(norm, content, mode, exclusive)
+}
+
+fn fs_rm_with_hooks(target_path Str, force bool) void {
+    var norm = norm_fs_path(target_path)
+    if _claim_removal_fails && str_contains(norm.clone(), ".lock.takeover-") {
+        throw_js_val(make_errno("EBUSY", "EBUSY: injected claim removal failure"))
+    }
+    if _lock_removal_fails && ends_with_str(norm.clone(), ".lock") {
+        throw_js_val(make_errno("EBUSY", "EBUSY: injected lock removal failure"))
+    }
+    aw_rm(norm, force)
+}
+
+fn fs_rename_with_hooks(src Str, dst Str) void {
+    _rename_attempts = _rename_attempts + 1
+    if _rename_failures.len() > 0 {
+        var code = _rename_failures.remove(0)
+        if code == "NO_CODE" {
+            throw_js_val(new_error_with_stack("injected rename failure without a code", ""))
+        }
+        throw_js_val(make_errno(code.clone(), code + ": injected rename failure"))
+    }
+    var nsrc = norm_fs_path(src)
+    var ndst = norm_fs_path(dst)
+    var sidx = fs_find_index(nsrc.clone())
+    if sidx < 0 {
+        throw_js_val(make_errno("ENOENT", "ENOENT: no such file or directory, rename '" + nsrc + "'"))
+    }
+    var sk = _fs_kinds.get(sidx)
+    var sm = _fs_modes.get(sidx)
+    var st = _fs_texts.get(sidx).clone()
+    var sb = _fs_is_bin.get(sidx)
+    var sby = _fs_bytes.get(sidx).share()
+    var ssym = _fs_sym_targets.get(sidx).clone()
+    fs_delete_index(sidx)
+    // Atomic rename replaces a symlink entry itself without writing through to its referent.
+    fs_set_entry(ndst, sk, sm, st, sb, sby, ssym)
+}
+
+/// Whether Windows reported temporary interference with an atomic replacement.
+pub fn is_transient_windows_rename_error(error JsVal) bool {
+    if !_aw_win32 {
+        return false
+    }
+    if error.tag() != JS_OBJECT {
+        return false
+    }
+    var code_v = error.prop_own_value(JsKey.str("code"))
+    if code_v.tag() != JS_STR {
+        return false
+    }
+    var code = code_v.as_str()
+    return code == "EACCES" || code == "EBUSY" || code == "EPERM"
+}
+
+// Callback contexts for async `rename_atomic_temp`, `write_file_atomic`, and `with_file_lock`.
+var _op_next_id int = 1
+var _ren_temp List<Str> = List<Str>.new()
+var _ren_dst List<Str> = List<Str>.new()
+var _ren_retries List<int> = List<int>.new()
+var _ren_delay List<int> = List<int>.new()
+var _ren_pwrs List<JsVal> = List<JsVal>.new()
+var _ren_ids List<int> = List<int>.new()
+
+fn find_ren_idx(oid int) int {
+    var i = 0
+    while i < _ren_ids.len() {
+        if _ren_ids.get(i) == oid { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+type AwCallback as JsCallable {
+    kind Str
+    oid int
+    extra Str
+    extra_val JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AwCallback {
+            kind: .kind.clone(),
+            oid: .oid,
+            extra: .extra.clone(),
+            extra_val: .extra_val.share(),
+        }
+        return c
+    }
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var v = JsVal.of_undefined()
+        if args.len() > 0 { v = args.get(0).share() }
+        if .kind == "ren_next" {
+            ren_step(.oid)
+            return JsVal.of_undefined()
+        }
+        if .kind == "wfa_ok" {
+            return JsVal.of_undefined()
+        }
+        if .kind == "wfa_err" {
+            try { fs_rm_with_hooks(.extra.clone(), true) } catch _e { var _x = 0 }
+            return promise_reject(v)
+        }
+        if .kind == "lk_wait_ok" {
+            lock_step(.oid)
+            return JsVal.of_undefined()
+        }
+        if .kind == "lk_wait_err" {
+            var idx = find_lk_idx(.oid)
+            if idx >= 0 {
+                settle_reject(_lk_pwrs.get(idx).share(), v)
+            }
+            return JsVal.of_undefined()
+        }
+        if .kind == "lk_op_ok" {
+            var idx2 = find_lk_idx(.oid)
+            var rm_err = JsVal.of_undefined()
+            var rm_threw = false
+            try {
+                fs_rm_with_hooks(.extra.clone(), true)
+            } catch e_rm {
+                rm_threw = true
+                rm_err = take_thrown_val(e_rm)
+            }
+            if idx2 >= 0 {
+                var pwr = _lk_pwrs.get(idx2).share()
+                if rm_threw {
+                    settle_reject(pwr, rm_err)
+                } else {
+                    settle_resolve(pwr, v)
+                }
+            }
+            return JsVal.of_undefined()
+        }
+        if .kind == "lk_op_err" {
+            var idx3 = find_lk_idx(.oid)
+            try {
+                fs_rm_with_hooks(.extra.clone(), true)
+            } catch _e_rm2 {
+                var _ignored = 0
+            }
+            if idx3 >= 0 {
+                settle_reject(_lk_pwrs.get(idx3).share(), v)
+            }
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+fn reg_aw_cb(kind Str, oid int, extra Str) JsVal {
+    var cb JsCallable = AwCallback {
+        kind: kind.clone(),
+        oid: oid,
+        extra: extra,
+        extra_val: JsVal.of_undefined(),
+    }
+    return register_js_function(kind, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn settle_resolve(pwr JsVal, val JsVal) void {
+    var rf = pwr.prop_own_value(JsKey.str("resolve"))
+    var args = List<JsVal>.new()
+    args.push(val.share())
+    var _u = proxy_apply(rf, JsVal.of_undefined(), args)
+}
+
+fn settle_reject(pwr JsVal, err JsVal) void {
+    var rf = pwr.prop_own_value(JsKey.str("reject"))
+    var args = List<JsVal>.new()
+    args.push(err.share())
+    var _u = proxy_apply(rf, JsVal.of_undefined(), args)
+}
+
+fn ren_step(oid int) void {
+    var idx = find_ren_idx(oid)
+    if idx < 0 { return }
+    var temp = _ren_temp.get(idx).clone()
+    var dst = _ren_dst.get(idx).clone()
+    var retries = _ren_retries.get(idx)
+    var delay = _ren_delay.get(idx)
+    var pwr = _ren_pwrs.get(idx).share()
+
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        fs_rename_with_hooks(temp, dst)
+    } catch e {
+        threw = true
+        err = take_thrown_val(e)
+    }
+    if !threw {
+        settle_resolve(pwr, JsVal.of_undefined())
+        return
+    }
+    if !is_transient_windows_rename_error(err.share()) || retries >= WINDOWS_RENAME_RETRY_LIMIT {
+        settle_reject(pwr, err)
+        return
+    }
+    _ren_retries.set(idx, retries + 1)
+    var next_d = delay * 2
+    if next_d > WINDOWS_RENAME_RETRY_MAX_MS {
+        next_d = WINDOWS_RENAME_RETRY_MAX_MS
+    }
+    _ren_delay.set(idx, next_d)
+    var wp = aw_wait(delay, JsVal.of_undefined())
+    var cb = reg_aw_cb("ren_next", oid, "")
+    var _u = promise_then(wp, cb, JsVal.of_undefined())
+}
+
+/// Replace `filename` from `temp` after bounded retries for transient Windows interference.
+pub fn rename_atomic_temp(temp Str, filename Str) JsVal {
+    var pwr = promise_with_resolvers()
+    var oid = _op_next_id
+    _op_next_id = _op_next_id + 1
+    _ren_ids.push(oid)
+    _ren_temp.push(temp.clone())
+    _ren_dst.push(filename.clone())
+    _ren_retries.push(0)
+    _ren_delay.push(WINDOWS_RENAME_RETRY_INITIAL_MS)
+    _ren_pwrs.push(pwr.share())
+    ren_step(oid)
+    return pwr.prop_own_value(JsKey.str("promise"))
+}
+
+/// Atomically replace `filename` with `content` creating parents and temp sibling with `wx`.
+pub fn write_file_atomic(filename Str, content JsVal, options WriteFileAtomicOptions) JsVal {
+    var dir_mode = options.mode
+    if options.dir_mode.tag() == JS_INT {
+        dir_mode = options.dir_mode.as_int()
+    }
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        aw_mkdir(fs_dirname(filename.clone()), true, dir_mode)
+    } catch e {
+        threw = true
+        err = take_thrown_val(e)
+    }
+    if threw {
+        return promise_reject(err)
+    }
+    var temp = filename.clone() + "." + next_rand_hex12() + ".tmp"
+    threw = false
+    try {
+        fs_write_with_hooks(temp.clone(), content, options.mode, true)
+    } catch e2 {
+        threw = true
+        err = take_thrown_val(e2)
+    }
+    if threw {
+        fs_rm_with_hooks(temp, true)
+        return promise_reject(err)
+    }
+    var rp = rename_atomic_temp(temp.clone(), filename)
+    var ok_cb = reg_aw_cb("wfa_ok", 0, "")
+    var err_cb = reg_aw_cb("wfa_err", 0, temp)
+    return promise_then(rp, ok_cb, err_cb)
+}
+
+/// Whether an exclusive create found an existing lock.
+pub fn is_lock_contention(error JsVal, lock_path Str) JsVal {
+    if error.tag() != JS_OBJECT {
+        return promise_resolve(JsVal.of_bool(false))
+    }
+    var cv = error.prop_own_value(JsKey.str("code"))
+    if cv.tag() != JS_STR {
+        return promise_resolve(JsVal.of_bool(false))
+    }
+    var code = cv.as_str()
+    if code == "EEXIST" {
+        return promise_resolve(JsVal.of_bool(true))
+    }
+    if code != "EPERM" {
+        return promise_resolve(JsVal.of_bool(false))
+    }
+    var ok = true
+    try {
+        var _st = aw_lstat(lock_path)
+    } catch _e {
+        ok = false
+    }
+    return promise_resolve(JsVal.of_bool(ok))
+}
+
+fn is_digits_only_with_nl(record Str) bool {
+    var units = str_to_utf16(record)
+    var n = units.len()
+    if n < 2 {
+        return false
+    }
+    if units.get(n - 1) != 10 {
+        return false
+    }
+    var i = 0
+    while i < n - 1 {
+        var u = units.get(i)
+        if u < 48 || u > 57 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn parse_pos_int32_bounded(record Str) int {
+    // Returns -1 if == 0, invalid, or > 0x7fffffff (2147483647) without i32 overflow.
+    var units = str_to_utf16(record)
+    var n = units.len() - 1
+    var start = 0
+    while start < n && units.get(start) == 48 {
+        start = start + 1
+    }
+    var digits_len = n - start
+    if digits_len == 0 {
+        return -1
+    }
+    if digits_len > 10 {
+        return -1
+    }
+    if digits_len == 10 {
+        var max_units = str_to_utf16("2147483647")
+        var cmp = 0
+        var k = 0
+        while k < 10 {
+            if cmp == 0 {
+                var du = units.get(start + k)
+                var mu = max_units.get(k)
+                if du > mu {
+                    cmp = 1
+                } else if du < mu {
+                    cmp = -1
+                }
+            }
+            k = k + 1
+        }
+        if cmp > 0 {
+            return -1
+        }
+    }
+    var val = 0
+    var i = start
+    while i < n {
+        val = (val * 10) + (units.get(i) - 48)
+        i = i + 1
+    }
+    if val <= 0 {
+        return -1
+    }
+    return val
+}
+
+fn host_kill_probe(pid int) int {
+    // Returns 0 if alive, 1 if ESRCH (exited), 2 if EPERM (alive under other user).
+    if pid == _aw_pid {
+        if _self_probe_fails {
+            return 1
+        }
+        return 0
+    }
+    var i = 0
+    while i < _kill_pids.len() {
+        if _kill_pids.get(i) == pid {
+            var rem = _kill_remaining.get(i)
+            if rem > 0 {
+                _kill_remaining.set(i, rem - 1)
+                return _kill_modes.get(i)
+            }
+            return 0
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+/// Whether the holder a `<pid>\n` record names is proven gone (`ESRCH`).
+pub fn holder_exited(record Str) bool {
+    if !is_digits_only_with_nl(record.clone()) {
+        return false
+    }
+    var pid = parse_pos_int32_bounded(record)
+    if pid <= 0 {
+        return false
+    }
+    if pid == _aw_pid {
+        return false
+    }
+    return host_kill_probe(pid) == 1
+}
+
+/// The lock file's UTF-8 content, or `undefined` when it cannot be read.
+pub fn read_lock_record(lock_path Str) JsVal {
+    var content = JsVal.of_undefined()
+    var ok = true
+    try {
+        content = aw_read_file(lock_path)
+    } catch _e {
+        ok = false
+    }
+    if !ok || content.tag() != JS_STR {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return promise_resolve(content)
+}
+
+/// Remove the lock using a SHA-256 claim file when its recorded holder exited.
+pub fn take_over_exited_lock(lock_path Str) JsVal {
+    var rec_p = read_lock_record(lock_path.clone())
+    var rec_v = promise_value(rec_p)
+    if rec_v.tag() != JS_STR || !holder_exited(rec_v.as_str()) {
+        return promise_resolve(JsVal.of_bool(false))
+    }
+    var record = rec_v.as_str()
+    var claim = lock_path.clone() + ".takeover-" + sha256_hex(record.clone()).slice(0, 16).to(Str)
+    var claim_threw = false
+    var claim_err = JsVal.of_undefined()
+    try {
+        var pid_str = _aw_pid.to(Str) + "\n"
+        fs_write_with_hooks(claim.clone(), JsVal.of_str(pid_str), 384, true)
+    } catch e {
+        claim_threw = true
+        claim_err = take_thrown_val(e)
+    }
+    if claim_threw {
+        var ccode = ""
+        if claim_err.tag() == JS_OBJECT {
+            var cv = claim_err.prop_own_value(JsKey.str("code"))
+            if cv.tag() == JS_STR { ccode = cv.as_str() }
+        }
+        if ccode == "EEXIST" || ccode == "EPERM" {
+            return promise_resolve(JsVal.of_bool(false))
+        }
+        return promise_reject(claim_err)
+    }
+    var result = false
+    var rec2_p = read_lock_record(lock_path.clone())
+    var rec2_v = promise_value(rec2_p)
+    if rec2_v.tag() == JS_STR && rec2_v.as_str() == record && holder_exited(record) {
+        var rm_ok = true
+        try {
+            fs_rm_with_hooks(lock_path, true)
+        } catch _e2 {
+            rm_ok = false
+        }
+        result = rm_ok
+    }
+    try {
+        fs_rm_with_hooks(claim, true)
+    } catch _e3 {
+        var _ignored = 0
+    }
+    return promise_resolve(JsVal.of_bool(result))
+}
+
+// Active `with_file_lock` contexts
+var _lk_ids List<int> = List<int>.new()
+var _lk_paths List<Str> = List<Str>.new()
+var _lk_ops List<JsVal> = List<JsVal>.new()
+var _lk_sigs List<JsVal> = List<JsVal>.new()
+var _lk_deadlines List<int> = List<int>.new()
+var _lk_delays List<int> = List<int>.new()
+var _lk_retried_eperm List<bool> = List<bool>.new()
+var _lk_pwrs List<JsVal> = List<JsVal>.new()
+
+fn find_lk_idx(oid int) int {
+    var i = 0
+    while i < _lk_ids.len() {
+        if _lk_ids.get(i) == oid { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn finish_with_lock_op(oid int) void {
+    var idx = find_lk_idx(oid)
+    if idx < 0 { return }
+    var lock_path = _lk_paths.get(idx).clone()
+    var op = _lk_ops.get(idx).share()
+    var sig = _lk_sigs.get(idx).share()
+    var pwr = _lk_pwrs.get(idx).share()
+
+    var aborted = false
+    var abort_err = JsVal.of_undefined()
+    try {
+        check_signal_aborted(sig)
+    } catch e {
+        aborted = true
+        abort_err = take_thrown_val(e)
+    }
+    if aborted {
+        try { fs_rm_with_hooks(lock_path, true) } catch _er { var _x = 0 }
+        settle_reject(pwr, abort_err)
+        return
+    }
+
+    var op_threw = false
+    var op_res = JsVal.of_undefined()
+    var op_err = JsVal.of_undefined()
+    try {
+        op_res = proxy_apply(op, JsVal.of_undefined(), List<JsVal>.new())
+    } catch e2 {
+        op_threw = true
+        op_err = take_thrown_val(e2)
+    }
+    if op_threw {
+        try { fs_rm_with_hooks(lock_path, true) } catch _er2 { var _x2 = 0 }
+        settle_reject(pwr, op_err)
+        return
+    }
+    var op_p = promise_resolve(op_res)
+    var ok_cb = reg_aw_cb("lk_op_ok", oid, lock_path.clone())
+    var err_cb = reg_aw_cb("lk_op_err", oid, lock_path)
+    var _u = promise_then(op_p, ok_cb, err_cb)
+}
+
+fn lock_step_once(idx int, oid int, lock_path Str, sig JsVal, deadline int, delay int, pwr JsVal) bool {
+    var sig_threw = false
+    var sig_err = JsVal.of_undefined()
+    try {
+        check_signal_aborted(sig.share())
+    } catch e0 {
+        sig_threw = true
+        sig_err = take_thrown_val(e0)
+    }
+    if sig_threw {
+        settle_reject(pwr, sig_err)
+        return false
+    }
+
+    var w_threw = false
+    var w_err = JsVal.of_undefined()
+    try {
+        var pid_str = _aw_pid.to(Str) + "\n"
+        fs_write_with_hooks(lock_path.clone(), JsVal.of_str(pid_str), 384, true)
+    } catch e1 {
+        w_threw = true
+        w_err = take_thrown_val(e1)
+    }
+    if !w_threw {
+        finish_with_lock_op(oid)
+        return false
+    }
+
+    var cont_p = is_lock_contention(w_err.share(), lock_path.clone())
+    var is_cont = promise_value(cont_p).as_bool()
+    if !is_cont {
+        var wcode = ""
+        if w_err.tag() == JS_OBJECT {
+            var wcv = w_err.prop_own_value(JsKey.str("code"))
+            if wcv.tag() == JS_STR { wcode = wcv.as_str() }
+        }
+        if !_aw_win32 || wcode != "EPERM" || _lk_retried_eperm.get(idx) {
+            settle_reject(pwr, w_err)
+            return false
+        }
+        _lk_retried_eperm.set(idx, true)
+    } else {
+        var to_p = take_over_exited_lock(lock_path.clone())
+        if promise_state(to_p.share()) == 2 {
+            settle_reject(pwr, promise_reason(to_p))
+            return false
+        }
+        if promise_value(to_p).as_bool() {
+            return true
+        }
+    }
+
+    if _aw_now_ms >= deadline {
+        settle_reject(pwr, new_error_with_stack("atomic-write: timed out waiting for the writer lock at " + lock_path, ""))
+        return false
+    }
+    var next_d = delay * 2
+    if next_d > LOCK_RETRY_MAX_MS {
+        next_d = LOCK_RETRY_MAX_MS
+    }
+    _lk_delays.set(idx, next_d)
+    var wp = aw_wait(delay, sig)
+    var ok_cb = reg_aw_cb("lk_wait_ok", oid, "")
+    var err_cb = reg_aw_cb("lk_wait_err", oid, "")
+    var _u = promise_then(wp, ok_cb, err_cb)
+    return false
+}
+
+fn lock_step(oid int) void {
+    var idx = find_lk_idx(oid)
+    if idx < 0 { return }
+    var lock_path = _lk_paths.get(idx).clone()
+    var sig = _lk_sigs.get(idx).share()
+    var deadline = _lk_deadlines.get(idx)
+    var delay = _lk_delays.get(idx)
+    var pwr = _lk_pwrs.get(idx).share()
+
+    var guard = 0
+    var retry_now = true
+    while retry_now && guard < 1024 {
+        retry_now = lock_step_once(idx, oid, lock_path.clone(), sig.share(), deadline, delay, pwr.share())
+        guard = guard + 1
+    }
+}
+
+/// Hold the cross-process `<filename>.lock` exclusive writer lock around `operation`.
+pub fn with_file_lock(filename Str, operation JsVal, options JsVal) JsVal {
+    var lock_path = filename + ".lock"
+    var wait_ms = DEFAULT_LOCK_WAIT_MS
+    var sig = JsVal.of_undefined()
+    if options.tag() == JS_OBJECT {
+        var wv = options.prop_own_value(JsKey.str("waitMs"))
+        if wv.tag() == JS_INT {
+            wait_ms = wv.as_int()
+        }
+        var sv = options.prop_own_value(JsKey.str("signal"))
+        if sv.tag() == JS_OBJECT {
+            sig = sv
+        }
+    }
+    var deadline = _aw_now_ms + wait_ms
+    var pwr = promise_with_resolvers()
+    var oid = _op_next_id
+    _op_next_id = _op_next_id + 1
+    _lk_ids.push(oid)
+    _lk_paths.push(lock_path.move)
+    _lk_ops.push(operation.share())
+    _lk_sigs.push(sig.share())
+    _lk_deadlines.push(deadline)
+    _lk_delays.push(LOCK_RETRY_INITIAL_MS)
+    _lk_retried_eperm.push(false)
+    _lk_pwrs.push(pwr.share())
+    lock_step(oid)
+    return pwr.prop_own_value(JsKey.str("promise"))
+}

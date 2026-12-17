@@ -1,0 +1,821 @@
+// Pure Auto `@deepseek-ai/dsh-home-paths` mirrored from deepseek-harness
+// `packages/util/home-paths/src/index.ts` (blob c9787be24a38414808aebe23a05b4b6e560f8f96)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host filesystem (`realpath` / `opendir`), `os.homedir()`, `process.cwd()`, and
+// `process.env` are abstracted through pure-Auto injectable host state & `HomePathsMemoryFs`
+// (pure Auto, zero native bindings, documented in `index.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_STR int = 4
+const JS_OBJECT int = 6
+
+/// Directory name for the default DeepSeek Harness home under the OS home.
+pub const DSH_HOME_DIR_NAME Str = ".dsh"
+
+/// Stable user-facing display form for the default DeepSeek Harness home.
+pub const DEFAULT_DSH_HOME_DISPLAY Str = "~/.dsh"
+
+/// Environment variable that overrides the default DeepSeek Harness home.
+pub const DSH_HOME_ENV Str = "DSH_HOME"
+
+/// Directory name for the default shared agent configuration root under the OS home.
+pub const AGENTS_HOME_DIR_NAME Str = ".agents"
+
+/// Stable user-facing display form for the default shared agent configuration root.
+pub const DEFAULT_AGENTS_HOME_DISPLAY Str = "~/.agents"
+
+/// Environment variable that overrides the default shared agent configuration root.
+pub const AGENTS_HOME_ENV Str = "DSH_AGENTS_HOME"
+
+// ============================================================================
+// Pure-Auto Injectable Host State & Memory Filesystem
+// ============================================================================
+
+var _hp_win32 bool = true
+var _hp_homedir Str = "C:\\Users\\dsh"
+var _hp_cwd Str = "C:\\work"
+var _hp_env_box List<JsVal> = List<JsVal>.new()
+var _hp_fs_dirs List<Str> = List<Str>.new()
+var _hp_fs_files List<Str> = List<Str>.new()
+var _hp_fs_sym_srcs List<Str> = List<Str>.new()
+var _hp_fs_sym_dsts List<Str> = List<Str>.new()
+var _hp_fs_err_paths List<Str> = List<Str>.new()
+var _hp_fs_err_codes List<Str> = List<Str>.new()
+
+/// Stateful memory filesystem stub supporting `HomePathsMemoryFs` operations.
+pub type HomePathsMemoryFs {
+    tag int
+
+    /// Create a handle backed by the active home-paths memory filesystem and clear it.
+    static fn new() HomePathsMemoryFs {
+        clear_home_paths_fs()
+        return HomePathsMemoryFs { tag: 1 }
+    }
+
+    /// Record an existing directory path in the virtual filesystem.
+    fn add_dir(p Str) void {
+        var norm = hp_resolve(p)
+        if !str_list_has(_hp_fs_dirs, norm.clone()) {
+            _hp_fs_dirs.push(norm.move)
+        }
+    }
+
+    /// Record an existing regular file path in the virtual filesystem (and its parent dir).
+    fn add_file(p Str) void {
+        var norm = hp_resolve(p)
+        var parent = hp_dirname(norm.clone())
+        if parent != "" && parent != norm && !str_list_has(_hp_fs_dirs, parent.clone()) {
+            _hp_fs_dirs.push(parent.move)
+        }
+        if !str_list_has(_hp_fs_files, norm.clone()) {
+            _hp_fs_files.push(norm.move)
+        }
+    }
+
+    /// Record a symlink or directory junction alias pointing to `target`.
+    fn add_symlink(alias_path Str, target_path Str) void {
+        var src = hp_resolve(alias_path)
+        var dst = hp_resolve(target_path)
+        var parent = hp_dirname(src.clone())
+        if parent != "" && parent != src && !str_list_has(_hp_fs_dirs, parent.clone()) {
+            _hp_fs_dirs.push(parent.move)
+        }
+        var idx = find_path_index(_hp_fs_sym_srcs, src.clone())
+        if idx >= 0 {
+            _hp_fs_sym_dsts.set(idx, dst.move)
+        } else {
+            _hp_fs_sym_srcs.push(src.move)
+            _hp_fs_sym_dsts.push(dst.move)
+        }
+    }
+
+    /// Inject an arbitrary POSIX/Node error code (e.g. `"EACCES"`) for `p`.
+    fn set_error(p Str, code Str) void {
+        var norm = hp_resolve(p)
+        var idx = find_path_index(_hp_fs_err_paths, norm.clone())
+        if idx >= 0 {
+            _hp_fs_err_codes.set(idx, code.clone())
+        } else {
+            _hp_fs_err_paths.push(norm.move)
+            _hp_fs_err_codes.push(code.clone())
+        }
+    }
+}
+
+fn clear_home_paths_fs() void {
+    _hp_fs_dirs = List<Str>.new()
+    _hp_fs_files = List<Str>.new()
+    _hp_fs_sym_srcs = List<Str>.new()
+    _hp_fs_sym_dsts = List<Str>.new()
+    _hp_fs_err_paths = List<Str>.new()
+    _hp_fs_err_codes = List<Str>.new()
+}
+
+/// Set platform path semantics (`true` for Win32, `false` for POSIX).
+pub fn set_home_paths_win32(win32 bool) void {
+    _hp_win32 = win32
+    if win32 {
+        _hp_homedir = "C:\\Users\\dsh"
+        _hp_cwd = "C:\\work"
+    } else {
+        _hp_homedir = "/home/dsh"
+        _hp_cwd = "/work"
+    }
+}
+
+/// Set the simulated `os.homedir()` return value.
+pub fn set_home_paths_homedir(dir Str) void {
+    _hp_homedir = dir.clone()
+}
+
+/// Set the simulated `process.cwd()` return value.
+pub fn set_home_paths_cwd(dir Str) void {
+    _hp_cwd = dir.clone()
+}
+
+/// Set the simulated `process.env` fallback object used when `env` is omitted.
+pub fn set_home_paths_env(env_obj JsVal) void {
+    _hp_env_box = List<JsVal>.new()
+    if env_obj.tag() == JS_OBJECT {
+        _hp_env_box.push(env_obj.share())
+    }
+}
+
+/// Reset all injectable host state and clear the virtual filesystem.
+pub fn reset_home_paths_host() void {
+    _hp_win32 = true
+    _hp_homedir = "C:\\Users\\dsh"
+    _hp_cwd = "C:\\work"
+    _hp_env_box = List<JsVal>.new()
+    clear_home_paths_fs()
+}
+
+fn active_process_env() JsVal {
+    if _hp_env_box.len() > 0 {
+        return _hp_env_box.get(0).share()
+    }
+    return JsVal.of_object()
+}
+
+// ============================================================================
+// Internal ASCII / Path Helpers (Win32 & POSIX)
+// ============================================================================
+
+fn is_ascii_letter_ch(ch Str) bool {
+    var units = str_to_utf16(ch)
+    if units.len() != 1 { return false }
+    var u = units.get(0)
+    return (u >= 65 && u <= 90) || (u >= 97 && u <= 122)
+}
+
+fn ascii_lower_str(s Str) Str {
+    var units = str_to_utf16(s)
+    var out = ""
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        var ch = s.slice(i, i + 1).to(Str)
+        if u >= 65 && u <= 90 {
+            var code = u + 32
+            out = out + char.from_codepoint(code).to(Str)
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn path_key_eq(a Str, b Str) bool {
+    if _hp_win32 {
+        return ascii_lower_str(a) == ascii_lower_str(b)
+    }
+    return a == b
+}
+
+fn find_path_index(xs List<Str>, target Str) int {
+    var i = 0
+    while i < xs.len() {
+        if path_key_eq(xs.get(i).clone(), target.clone()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn str_list_has(xs List<Str>, target Str) bool {
+    return find_path_index(xs, target) >= 0
+}
+
+fn has_win_drive_prefix(s Str) bool {
+    if s.len() < 2 {
+        return false
+    }
+    var c0 = s.slice(0, 1).to(Str)
+    var c1 = s.slice(1, 2).to(Str)
+    return c1 == ":" && is_ascii_letter_ch(c0)
+}
+
+fn replace_all_fwd_with_sep(s Str, win32 bool) Str {
+    var out = ""
+    var sep = "/"
+    if win32 {
+        sep = "\\"
+    }
+    var i = 0
+    while i < s.len() {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "/" || (win32 && ch == "\\") {
+            out = out + sep
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn split_path_segs(s Str, win32 bool) List<Str> {
+    var parts = List<Str>.new()
+    var start = 0
+    var i = 0
+    while i < s.len() {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "/" || (win32 && ch == "\\") {
+            parts.push(s.slice(start, i).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    parts.push(s.slice(start, s.len()).to(Str))
+    return parts
+}
+
+fn normalize_path_segs(raw Str, win32 bool) Str {
+    var sep = "/"
+    if win32 {
+        sep = "\\"
+    }
+    var root = ""
+    var rest = raw.clone()
+    var is_abs = false
+    if win32 {
+        if has_win_drive_prefix(rest.clone()) {
+            var drive = rest.slice(0, 2).to(Str)
+            var after = rest.slice(2, rest.len()).to(Str)
+            if after.len() > 0 && (after.slice(0, 1).to(Str) == "/" || after.slice(0, 1).to(Str) == "\\") {
+                root = drive + "\\"
+                is_abs = true
+            } else {
+                root = drive
+            }
+            rest = after
+        } else if rest.len() >= 2 && (rest.slice(0, 2).to(Str) == "\\\\" || rest.slice(0, 2).to(Str) == "//") {
+            root = "\\\\"
+            is_abs = true
+            rest = rest.slice(2, rest.len()).to(Str)
+        } else if rest.len() > 0 && (rest.slice(0, 1).to(Str) == "/" || rest.slice(0, 1).to(Str) == "\\") {
+            root = "\\"
+            is_abs = true
+            rest = rest.slice(1, rest.len()).to(Str)
+        }
+    } else {
+        if rest.len() > 0 && rest.slice(0, 1).to(Str) == "/" {
+            root = "/"
+            is_abs = true
+            rest = rest.slice(1, rest.len()).to(Str)
+        }
+    }
+    var segs = split_path_segs(rest, win32)
+    var stack = List<Str>.new()
+    var i = 0
+    while i < segs.len() {
+        var seg = segs.get(i).clone()
+        if seg == "" || seg == "." {
+            var _skip = 0
+        } else if seg == ".." {
+            if stack.len() > 0 && stack.get(stack.len() - 1).clone() != ".." {
+                var _popped = stack.remove(stack.len() - 1)
+            } else if !is_abs {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg.move)
+        }
+        i = i + 1
+    }
+    var joined = ""
+    var j = 0
+    while j < stack.len() {
+        if j > 0 {
+            joined = joined + sep
+        }
+        joined = joined + stack.get(j).clone()
+        j = j + 1
+    }
+    if root != "" {
+        return root + joined
+    }
+    if joined == "" {
+        return "."
+    }
+    return joined
+}
+
+/// Platform-aware path join matching `node:path.join`.
+pub fn hp_join(parts List<Str>) Str {
+    var sep = "/"
+    if _hp_win32 {
+        sep = "\\"
+    }
+    var non_empty = List<Str>.new()
+    var i = 0
+    while i < parts.len() {
+        var p = parts.get(i).clone()
+        if p != "" {
+            non_empty.push(p.move)
+        }
+        i = i + 1
+    }
+    if non_empty.len() == 0 {
+        return "."
+    }
+    var combined = non_empty.get(0).clone()
+    var k = 1
+    while k < non_empty.len() {
+        combined = combined + sep + non_empty.get(k).clone()
+        k = k + 1
+    }
+    return normalize_path_segs(combined, _hp_win32)
+}
+
+/// Platform-aware single-path resolution against host `cwd` matching `node:path.resolve(p)`.
+pub fn hp_resolve(target_path Str) Str {
+    if _hp_win32 {
+        if has_win_drive_prefix(target_path.clone()) {
+            var after = target_path.slice(2, target_path.len()).to(Str)
+            if after.len() > 0 && (after.slice(0, 1).to(Str) == "/" || after.slice(0, 1).to(Str) == "\\") {
+                return normalize_path_segs(target_path, true)
+            }
+            var cwd_norm = normalize_path_segs(_hp_cwd.clone(), true)
+            var drive = target_path.slice(0, 2).to(Str)
+            if has_win_drive_prefix(cwd_norm.clone()) && ascii_lower_str(cwd_norm.slice(0, 2).to(Str)) == ascii_lower_str(drive.clone()) {
+                return normalize_path_segs(cwd_norm + "\\" + after, true)
+            }
+            return normalize_path_segs(drive + "\\" + after, true)
+        }
+        if target_path.len() >= 2 && (target_path.slice(0, 2).to(Str) == "\\\\" || target_path.slice(0, 2).to(Str) == "//") {
+            return normalize_path_segs(target_path, true)
+        }
+        if target_path.len() > 0 && (target_path.slice(0, 1).to(Str) == "/" || target_path.slice(0, 1).to(Str) == "\\") {
+            var cwd_root = "C:"
+            if has_win_drive_prefix(_hp_cwd.clone()) {
+                cwd_root = _hp_cwd.slice(0, 2).to(Str)
+            }
+            return normalize_path_segs(cwd_root + target_path, true)
+        }
+        if target_path == "" {
+            return normalize_path_segs(_hp_cwd.clone(), true)
+        }
+        return normalize_path_segs(_hp_cwd.clone() + "\\" + target_path, true)
+    }
+    if target_path.len() > 0 && target_path.slice(0, 1).to(Str) == "/" {
+        return normalize_path_segs(target_path, false)
+    }
+    if target_path == "" {
+        return normalize_path_segs(_hp_cwd.clone(), false)
+    }
+    return normalize_path_segs(_hp_cwd.clone() + "/" + target_path, false)
+}
+
+/// Platform-aware parent directory matching `node:path.dirname`.
+pub fn hp_dirname(p Str) Str {
+    var s = replace_all_fwd_with_sep(p, _hp_win32)
+    var sep = "/"
+    if _hp_win32 {
+        sep = "\\"
+    }
+    if _hp_win32 && has_win_drive_prefix(s.clone()) && s.len() <= 3 {
+        if s.len() == 3 && s.slice(2, 3).to(Str) == "\\" {
+            return s
+        }
+        return s.slice(0, 2).to(Str)
+    }
+    if s == sep {
+        return sep
+    }
+    var end = s.len()
+    while end > 1 && s.slice(end - 1, end).to(Str) == sep {
+        end = end - 1
+    }
+    if _hp_win32 && has_win_drive_prefix(s.clone()) && end <= 3 {
+        return s.slice(0, 3).to(Str)
+    }
+    var i = end - 1
+    while i >= 0 {
+        if s.slice(i, i + 1).to(Str) == sep {
+            if i == 0 {
+                return sep
+            }
+            if _hp_win32 && i == 2 && has_win_drive_prefix(s.clone()) {
+                return s.slice(0, 3).to(Str)
+            }
+            return s.slice(0, i).to(Str)
+        }
+        i = i - 1
+    }
+    return "."
+}
+
+/// Platform-aware final path component matching `node:path.basename`.
+pub fn hp_basename(p Str) Str {
+    var s = replace_all_fwd_with_sep(p, _hp_win32)
+    var sep = "/"
+    if _hp_win32 {
+        sep = "\\"
+    }
+    var end = s.len()
+    while end > 0 && s.slice(end - 1, end).to(Str) == sep {
+        end = end - 1
+    }
+    if end == 0 {
+        return ""
+    }
+    if _hp_win32 && end == 2 && has_win_drive_prefix(s.clone()) {
+        return ""
+    }
+    var i = end - 1
+    while i >= 0 {
+        if s.slice(i, i + 1).to(Str) == sep {
+            return s.slice(i + 1, end).to(Str)
+        }
+        i = i - 1
+    }
+    if _hp_win32 && has_win_drive_prefix(s.clone()) {
+        return s.slice(2, end).to(Str)
+    }
+    return s.slice(0, end).to(Str)
+}
+
+fn is_trimmed_non_empty(s Str) bool {
+    var units = str_to_utf16(s)
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        if u != 32 && u != 9 && u != 10 && u != 13 && u != 11 && u != 12 && u != 160 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn make_errno_error(code Str, message Str) JsVal {
+    var err = new_error_with_stack(message, "")
+    err.set_str("code", JsVal.of_str(code))
+    return err
+}
+
+fn is_fs_root(norm Str) bool {
+    if _hp_win32 {
+        if norm == "\\" {
+            return true
+        }
+        if norm.len() == 3 && has_win_drive_prefix(norm.clone()) && norm.slice(2, 3).to(Str) == "\\" {
+            return true
+        }
+        return false
+    }
+    return norm == "/"
+}
+
+fn resolve_symlinks_once(norm Str) JsVal {
+    // Walk prefixes from shallowest to deepest; replace first matching symlink prefix.
+    var sep = "/"
+    if _hp_win32 {
+        sep = "\\"
+    }
+    var root = ""
+    var rel = norm.clone()
+    if _hp_win32 {
+        if norm.len() >= 3 && has_win_drive_prefix(norm.clone()) && norm.slice(2, 3).to(Str) == "\\" {
+            root = norm.slice(0, 3).to(Str)
+            rel = norm.slice(3, norm.len()).to(Str)
+        } else if norm.len() >= 1 && norm.slice(0, 1).to(Str) == "\\" {
+            root = "\\"
+            rel = norm.slice(1, norm.len()).to(Str)
+        }
+    } else if norm.len() >= 1 && norm.slice(0, 1).to(Str) == "/" {
+        root = "/"
+        rel = norm.slice(1, norm.len()).to(Str)
+    }
+    if rel == "" {
+        return JsVal.of_undefined()
+    }
+    var segs = split_path_segs(rel, _hp_win32)
+    var prefix = root
+    var i = 0
+    while i < segs.len() {
+        var seg = segs.get(i).clone()
+        if prefix == root {
+            prefix = prefix + seg
+        } else {
+            prefix = prefix + sep + seg
+        }
+        var sym_idx = find_path_index(_hp_fs_sym_srcs, prefix.clone())
+        if sym_idx >= 0 {
+            var target = _hp_fs_sym_dsts.get(sym_idx).clone()
+            var rest = ""
+            var k = i + 1
+            while k < segs.len() {
+                if rest != "" {
+                    rest = rest + sep
+                }
+                rest = rest + segs.get(k).clone()
+                k = k + 1
+            }
+            if rest == "" {
+                return JsVal.of_str(target)
+            }
+            var parts = List<Str>.new()
+            parts.push(target.move)
+            parts.push(rest.move)
+            return JsVal.of_str(hp_join(parts))
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn memory_realpath(target Str) JsVal {
+    var cur = hp_resolve(target)
+    var err_idx = find_path_index(_hp_fs_err_paths, cur.clone())
+    if err_idx >= 0 {
+        var code = _hp_fs_err_codes.get(err_idx).clone()
+        var out_err = JsVal.of_object()
+        out_err.set_str("ok", JsVal.of_bool(false))
+        out_err.set_str("code", JsVal.of_str(code.clone()))
+        out_err.set_str("message", JsVal.of_str(code + ": injected error at " + cur))
+        return out_err
+    }
+    var hops = 0
+    while hops < 40 {
+        var next = resolve_symlinks_once(cur.clone())
+        if next.tag() != JS_STR {
+            break
+        }
+        cur = hp_resolve(next.as_str())
+        var eidx = find_path_index(_hp_fs_err_paths, cur.clone())
+        if eidx >= 0 {
+            var code2 = _hp_fs_err_codes.get(eidx).clone()
+            var out_err2 = JsVal.of_object()
+            out_err2.set_str("ok", JsVal.of_bool(false))
+            out_err2.set_str("code", JsVal.of_str(code2.clone()))
+            out_err2.set_str("message", JsVal.of_str(code2 + ": injected error at " + cur))
+            return out_err2
+        }
+        hops = hops + 1
+    }
+    if hops >= 40 {
+        var out_loop = JsVal.of_object()
+        out_loop.set_str("ok", JsVal.of_bool(false))
+        out_loop.set_str("code", JsVal.of_str("ELOOP"))
+        out_loop.set_str("message", JsVal.of_str("ELOOP: too many symbolic links encountered: " + cur))
+        return out_loop
+    }
+    var dir_idx = find_path_index(_hp_fs_dirs, cur.clone())
+    if dir_idx >= 0 {
+        var ok_d = JsVal.of_object()
+        ok_d.set_str("ok", JsVal.of_bool(true))
+        ok_d.set_str("value", JsVal.of_str(_hp_fs_dirs.get(dir_idx).clone()))
+        return ok_d
+    }
+    var file_idx = find_path_index(_hp_fs_files, cur.clone())
+    if file_idx >= 0 {
+        var ok_f = JsVal.of_object()
+        ok_f.set_str("ok", JsVal.of_bool(true))
+        ok_f.set_str("value", JsVal.of_str(_hp_fs_files.get(file_idx).clone()))
+        return ok_f
+    }
+    if is_fs_root(cur.clone()) {
+        var ok_r = JsVal.of_object()
+        ok_r.set_str("ok", JsVal.of_bool(true))
+        ok_r.set_str("value", JsVal.of_str(cur))
+        return ok_r
+    }
+    var out_missing = JsVal.of_object()
+    out_missing.set_str("ok", JsVal.of_bool(false))
+    out_missing.set_str("code", JsVal.of_str("ENOENT"))
+    out_missing.set_str("message", JsVal.of_str("ENOENT: no such file or directory, lstat '" + cur + "'"))
+    return out_missing
+}
+
+fn memory_opendir(canonical Str) JsVal {
+    var err_idx = find_path_index(_hp_fs_err_paths, canonical.clone())
+    if err_idx >= 0 {
+        var code = _hp_fs_err_codes.get(err_idx).clone()
+        var out_err = JsVal.of_object()
+        out_err.set_str("ok", JsVal.of_bool(false))
+        out_err.set_str("code", JsVal.of_str(code.clone()))
+        out_err.set_str("message", JsVal.of_str(code + ": injected opendir error at " + canonical))
+        return out_err
+    }
+    if str_list_has(_hp_fs_files, canonical.clone()) {
+        var out_notdir = JsVal.of_object()
+        out_notdir.set_str("ok", JsVal.of_bool(false))
+        out_notdir.set_str("code", JsVal.of_str("ENOTDIR"))
+        out_notdir.set_str("message", JsVal.of_str("ENOTDIR: not a directory, scandir '" + canonical + "'"))
+        return out_notdir
+    }
+    if is_fs_root(canonical.clone()) || str_list_has(_hp_fs_dirs, canonical.clone()) {
+        var ok = JsVal.of_object()
+        ok.set_str("ok", JsVal.of_bool(true))
+        return ok
+    }
+    var out_enoent = JsVal.of_object()
+    out_enoent.set_str("ok", JsVal.of_bool(false))
+    out_enoent.set_str("code", JsVal.of_str("ENOENT"))
+    out_enoent.set_str("message", JsVal.of_str("ENOENT: no such file or directory, scandir '" + canonical + "'"))
+    return out_enoent
+}
+
+// ============================================================================
+// Exported DeepSeek Harness Home-Paths API
+// ============================================================================
+
+/// Canonicalize a filesystem watcher target path while preserving missing suffixes.
+/// Returns a `JsPromise` resolving to the canonical path or rejecting with an `ErrnoException`.
+pub fn canonicalize_watch_path(target_path Str) JsVal {
+    var current = hp_resolve(target_path)
+    var missing = List<Str>.new()
+    var steps = 0
+    while steps < 512 {
+        var rp = memory_realpath(current.clone())
+        var ok = rp.prop_own_value(JsKey.str("ok")).as_bool()
+        if ok {
+            var canonical = rp.prop_own_value(JsKey.str("value")).as_str()
+            if missing.len() > 0 {
+                var od = memory_opendir(canonical.clone())
+                var od_ok = od.prop_own_value(JsKey.str("ok")).as_bool()
+                if !od_ok {
+                    var od_code = od.prop_own_value(JsKey.str("code")).as_str()
+                    var od_msg = od.prop_own_value(JsKey.str("message")).as_str()
+                    return promise_reject(make_errno_error(od_code, od_msg))
+                }
+            }
+            var parts = List<Str>.new()
+            parts.push(canonical.move)
+            var idx = missing.len() - 1
+            while idx >= 0 {
+                parts.push(missing.get(idx).clone())
+                idx = idx - 1
+            }
+            return promise_resolve(JsVal.of_str(hp_join(parts)))
+        }
+        var code = rp.prop_own_value(JsKey.str("code")).as_str()
+        var msg = rp.prop_own_value(JsKey.str("message")).as_str()
+        if code != "ENOENT" {
+            return promise_reject(make_errno_error(code, msg))
+        }
+        var parent = hp_dirname(current.clone())
+        if path_key_eq(parent.clone(), current.clone()) {
+            return promise_reject(make_errno_error(code, msg))
+        }
+        missing.push(hp_basename(current.clone()))
+        current = parent
+        steps = steps + 1
+    }
+    return promise_reject(make_errno_error("ELOOP", "ELOOP: path traversal limit exceeded"))
+}
+
+/// Resolve the default DeepSeek Harness home (`join(homedir(), ".dsh")`).
+pub fn default_dsh_home() Str {
+    var parts = List<Str>.new()
+    parts.push(_hp_homedir.clone())
+    parts.push(DSH_HOME_DIR_NAME.clone())
+    return hp_join(parts)
+}
+
+/// Resolve the default shared agent configuration root (`join(homedir(), ".agents")`).
+pub fn default_agents_home() Str {
+    var parts = List<Str>.new()
+    parts.push(_hp_homedir.clone())
+    parts.push(AGENTS_HOME_DIR_NAME.clone())
+    return hp_join(parts)
+}
+
+/// Expand supported tilde prefixes (`~`, `~/`, `~\`) against the OS home directory.
+pub fn expand_home_path(target_path Str) Str {
+    if target_path == "~" {
+        return _hp_homedir.clone()
+    }
+    if target_path.len() >= 2 {
+        var prefix = target_path.slice(0, 2).to(Str)
+        if prefix == "~/" || prefix == "~\\" {
+            var parts = List<Str>.new()
+            parts.push(_hp_homedir.clone())
+            parts.push(target_path.slice(2, target_path.len()).to(Str))
+            return hp_join(parts)
+        }
+    }
+    return target_path
+}
+
+fn resolve_root(configured JsVal, env JsVal, env_name Str, default_root Str) Str {
+    var selected = ""
+    var ct = configured.tag()
+    if ct == JS_STR {
+        selected = configured.as_str()
+    } else if ct != JS_UNDEFINED && ct != JS_NULL {
+        selected = configured.as_str()
+    } else {
+        var env_map = env.share()
+        if env_map.tag() == JS_UNDEFINED {
+            env_map = active_process_env()
+        }
+        var from_env = env_map.prop_own_value(JsKey.str(env_name))
+        if from_env.tag() == JS_STR && is_trimmed_non_empty(from_env.as_str()) {
+            selected = from_env.as_str()
+        } else {
+            selected = default_root
+        }
+    }
+    return hp_resolve(expand_home_path(selected))
+}
+
+fn root_display(resolved_root Str, default_root Str, default_label Str, env_name Str) Str {
+    if path_key_eq(resolved_root, hp_resolve(default_root)) {
+        return default_label
+    }
+    return "$" + env_name
+}
+
+/// Resolve the single-root DeepSeek Harness home (`configured` > `$DSH_HOME` > `~/.dsh`).
+pub fn resolve_dsh_home(configured JsVal, env JsVal) Str {
+    return resolve_root(configured, env, DSH_HOME_ENV, default_dsh_home())
+}
+
+/// Resolve the shared agent configuration root (`configured` > `$DSH_AGENTS_HOME` > `~/.agents`).
+pub fn resolve_agents_home(configured JsVal, env JsVal) Str {
+    return resolve_root(configured, env, AGENTS_HOME_ENV, default_agents_home())
+}
+
+/// Join path segments onto the resolved DeepSeek Harness home.
+pub fn dsh_home_path(segments List<Str>) Str {
+    var parts = List<Str>.new()
+    parts.push(resolve_dsh_home(JsVal.of_undefined(), JsVal.of_undefined()))
+    var i = 0
+    while i < segments.len() {
+        parts.push(segments.get(i).clone())
+        i = i + 1
+    }
+    return hp_join(parts)
+}
+
+/// Join path segments onto the resolved Harness home's `cache` directory.
+pub fn dsh_cache_path(options_or_segment JsVal, segments List<Str>) Str {
+    if options_or_segment.tag() == JS_STR {
+        var all = List<Str>.new()
+        all.push("cache")
+        all.push(options_or_segment.as_str())
+        var i = 0
+        while i < segments.len() {
+            all.push(segments.get(i).clone())
+            i = i + 1
+        }
+        return dsh_home_path(all)
+    }
+    var configured = JsVal.of_undefined()
+    if options_or_segment.tag() == JS_OBJECT {
+        configured = options_or_segment.prop_own_value(JsKey.str("dshHome"))
+    }
+    var parts = List<Str>.new()
+    parts.push(resolve_dsh_home(configured, JsVal.of_undefined()))
+    parts.push("cache")
+    var j = 0
+    while j < segments.len() {
+        parts.push(segments.get(j).clone())
+        j = j + 1
+    }
+    return hp_join(parts)
+}
+
+/// Describe a resolved harness home symbolically (`~/.dsh` or `$DSH_HOME`).
+pub fn dsh_home_display(resolved_home Str) Str {
+    return root_display(resolved_home, default_dsh_home(), DEFAULT_DSH_HOME_DISPLAY, DSH_HOME_ENV)
+}
+
+/// Describe a resolved shared agent root symbolically (`~/.agents` or `$DSH_AGENTS_HOME`).
+pub fn agents_home_display(resolved_home Str) Str {
+    return root_display(resolved_home, default_agents_home(), DEFAULT_AGENTS_HOME_DISPLAY, AGENTS_HOME_ENV)
+}
