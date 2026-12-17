@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-030
-status: in_progress
+status: done
 feature_name: Loader 解析器、内置适配、入口桶与 Group 包
 author: [Antigravity]
 created_at: 2026-12-17
 updated_at: 2026-12-17
 plan_revision: 1
-current_step: 5
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -83,5 +83,5 @@ python -B -m unittest -v tests/test_dsh_030_loader_index_group.py
 - [x] **T-03**: 扩展 `upstream/dsh.lock` 与 `tools/dsh/verify.py`，编写 4 份 TOML 映射、双端探针、`loader_index_group.spec.at` 与 `test_dsh_030_loader_index_group.py`
 - [x] **T-04**: 运行 `check-source 030`、`compare 030`（`5/5` Vitest + `8` traces）与全套单测修复至全绿
 - [x] **T-05**: 运行 V-05 回归、`wt-guard` 与纯净性检查，提交 `plan-030-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/030-dsh-loader-index-group.md`（`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/030-dsh-loader-index-group.md`（`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
