@@ -1,6 +1,6 @@
 # Auto Musk · DSH 源码级原生移植路线
 
-> 2026-12-18 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1～R2 全部 27 项及 R3-A 装配底座全部 5 项（`PLAN-028`～`032`，共 17 个 `vendor/` 源文件）已交付并落地复验通过。当前推进 **R3-B**（`PLAN-033` `@deepseek-ai/dsh-cmdline` 进行中）。
+> 2026-12-18 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1～R2 全部 27 项、R3-A 装配底座全部 5 项（`PLAN-028`～`032`，共 17 个 `vendor/` 源文件）与 R3-B 首片 `PLAN-033`（`@deepseek-ai/dsh-cmdline`）已交付并落地复验通过。下一步规划 `PLAN-034`（启动前置工具叶子与 `app-boot`/`config-editor`/`settings`）。
 
 ## R1 · 从四个叶子文件开始
 
@@ -106,7 +106,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 
 | 计划 | 范围 | 签收条件 | 草案状态 |
 |---|---|---|---|
-| [PLAN-033](../plans/033-dsh-cmdline.md) · DSH Cmdline 命令行参数交接与 Stdio 退出生命周期 | `packages/boot/cmdline/src/index.ts`（前置 `010`, `027`, `030`, `032`） | `provideCmdline` 冻结快照、`parseCmdline` 递归子命令动作与结构化 `CommanderError` 退出、真实 `Loader`+`Include` `!!js` 解析、`exitOnStdinEnd` EOF/微任务/`AppReady`、20 项 `cmdline.spec.ts` 全同 | 进行中 |
+| [PLAN-033](../plans/archived/033-dsh-cmdline.md) · DSH Cmdline 命令行参数交接与 Stdio 退出生命周期 | `packages/boot/cmdline/src/index.ts`（前置 `010`, `027`, `030`, `032`） | `provideCmdline` 冻结快照、`parseCmdline` 递归子命令动作与结构化 `CommanderError` 退出、真实 `Loader`+`Include` `!!js` 解析、`exitOnStdinEnd` EOF/微任务/`AppReady`、20 项 `cmdline.spec.ts` 全同 | 已完成（[交付报告](../reports/033-dsh-cmdline.md) · [复审](../reviews/033-dsh-cmdline.md) · [映射](../../upstream/maps/packages/boot/cmdline/src/index.toml)） |
 | 待立项 · 启动前置工具叶子 | `package-manifest` / `official-bundles` / `home-paths` / `launch-environment` / `atomic-write` / `brand` / `native-command` / `util-values` | 按依赖拓扑切分并对照各自上游单测与轨迹 | 待立项 |
 | 待立项 · App-Boot 核心与装配 | `packages/boot/app-boot/src/**`（`bundle-platform`、`compatibility`、`config-schema`、`profile-resolution`、`profile`、`index`） | Profile 组合、补丁协调、Schema 收集与 JSON Schema 投影双端对照 | 待立项 |
 | 待立项 · Config-Editor 与 Settings 收口 | `packages/boot/config-editor/src/index.ts` + `packages/settings/settings/src/{types,schema,index}.ts` | 闭合 `settings` 4/4 与 `config-editor` 读写热更新 | 待立项 |

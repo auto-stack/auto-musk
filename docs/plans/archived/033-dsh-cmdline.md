@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-033
-status: in_progress
+status: done
 feature_name: DSH Cmdline 命令行参数交接与 Stdio 退出生命周期
 author: [Antigravity]
 created_at: 2026-12-18
 updated_at: 2026-12-18
 plan_revision: 1
-current_step: 1
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -79,9 +79,9 @@ python -B -m unittest -v tests/test_dsh_033_cmdline.py
 ## 8. 执行步骤
 
 - [x] **T-01**: 建立 `musk-033` worktree、编写 `docs/plans/033-dsh-cmdline.md` 并更新路线新增 R3-B 表
-- [ ] **T-02**: 实现纯 Auto `packages/boot/cmdline/`（`pac.at`、`src/index.at`）
-- [ ] **T-03**: 扩展 `upstream/dsh.lock` 与 `tools/dsh/verify.py`，编写 TOML 映射、双端探针、`cmdline.spec.at` 与 `test_dsh_033_cmdline.py`
-- [ ] **T-04**: 运行 `check-source 033`、`compare 033`（`20/20` Vitest + `8` traces）与全套单测修复至全绿（`4/4 OK`）
-- [ ] **T-05**: 运行 V-05 回归（`010`/`027`/`030`/`032`/`011` 全绿）、`wt-guard` 与纯净性检查，提交 `plan-033-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/033-dsh-cmdline.md`（`VERDICT: PASS`，`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
+- [x] **T-02**: 实现纯 Auto `packages/boot/cmdline/`（`pac.at`、`src/index.at`）并修缮 `vendor/loader/src/config_utils.at` Proxy 作用域求值
+- [x] **T-03**: 扩展 `upstream/dsh.lock` 与 `tools/dsh/verify.py`，编写 TOML 映射、双端探针、`cmdline.spec.at` 与 `test_dsh_033_cmdline.py`
+- [x] **T-04**: 运行 `check-source 033`、`compare 033`（`20/20` Vitest + `8` traces）与全套单测修复至全绿（`4/4 OK`）
+- [x] **T-05**: 运行 V-05 回归（`010`/`027`/`028`/`030`/`032`/`011` 全绿）、`wt-guard` 与纯净性检查，提交 `plan-033-dev` 基线（`22d5a73`）
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/033-dsh-cmdline.md`（`VERDICT: PASS`，`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
