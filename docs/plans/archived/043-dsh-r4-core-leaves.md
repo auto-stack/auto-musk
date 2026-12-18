@@ -1,13 +1,13 @@
 ---
 plan_id: PLAN-043
-status: active
+status: completed
 feature_name: R4-A Core Leaves (crypto, timeout, scope, deepseek-llm-api-extensions)
 author: [Antigravity]
 created_at: 2026-12-18
 updated_at: 2026-12-18
 plan_revision: 1
-current_step: 1
-total_steps: 6
+current_step: 5
+total_steps: 5
 supersedes_spec_components: []
 new_spec_components: []
 touched_goals:
