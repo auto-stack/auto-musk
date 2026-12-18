@@ -1,0 +1,682 @@
+// Dual-end Auto spec for PLAN-040 (`@deepseek-ai/dsh-app-boot` Resolution, Package-Meta & Preflight):
+// `profile_resolution_legacy_links`, `profile_resolution_resolver`,
+// `profile_resolution_worker_bootstrap`, `package_meta`, `compatibility_preflight`.
+// Mirrors `tools/dsh/probes/app-boot-resolution.ts` identically (4 cases x 2 steps = 8 traces)
+// and also verifies VFS edge cases skipped by non-elevated Windows / NTFS in Vitest.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.Context
+use cordis.index.LoggerService
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use atomic_write.index.reset_atomic_write_host
+use schemastery.index.js_json_stringify
+use app_boot.profile_compatibility.PROFILE_COMPATIBILITY_FILENAME
+use app_boot.plugin_compatibility.get_dsh_runtime_version
+use app_boot.profile_resolution_legacy_links.is_packaged_executable
+use app_boot.profile_resolution_legacy_links.real_module_directory
+use app_boot.profile_resolution_legacy_links.real_module_file
+use app_boot.profile_resolution_legacy_links.reset_resolution_vfs
+use app_boot.profile_resolution_legacy_links.set_packaged_executable
+use app_boot.profile_resolution_legacy_links.vfs_mkdir
+use app_boot.profile_resolution_legacy_links.vfs_path_to_file_url
+use app_boot.profile_resolution_legacy_links.vfs_rm
+use app_boot.profile_resolution_legacy_links.vfs_symlink
+use app_boot.profile_resolution_legacy_links.vfs_write_text
+use app_boot.profile_resolution_resolver.WORKER_RESOLUTION_KEY
+use app_boot.profile_resolution_resolver.bare_package_name
+use app_boot.profile_resolution_resolver.cjs_resolve_filename
+use app_boot.profile_resolution_resolver.install_default_internal_modules
+use app_boot.profile_resolution_resolver.install_runtime_interception
+use app_boot.profile_resolution_resolver.is_resolution_restart_required
+use app_boot.profile_resolution_resolver.register_worker_resolution
+use app_boot.profile_resolution_resolver.reset_worker_env_data
+use app_boot.profile_resolution_resolver.worker_get_env_data
+use app_boot.profile_resolution_worker_bootstrap.bootstrap_worker_resolution
+use app_boot.package_meta.read_plugin_meta
+use app_boot.package_meta.resolve_plugin_resource
+use app_boot.compatibility_preflight.preflight_stderr_reset
+use app_boot.compatibility_preflight.preflight_stderr_take
+use app_boot.compatibility_preflight.prepare_profile_entries
+use app_boot.compatibility_preflight.prepare_profile_patches
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    var obj = JsVal.of_object()
+    obj.set_str("case", JsVal.of_str(case_name))
+    obj.set_str("step", JsVal.of_int(step))
+    obj.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        obj.set_str(k.clone(), payload.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(obj))
+}
+
+fn emit_case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+fn str_replace_all(s Str, pat Str, rep Str) Str {
+    if pat == "" {
+        return s
+    }
+    var out = ""
+    var n = s.len()
+    var pn = pat.len()
+    var i = 0
+    while i < n {
+        if i + pn <= n && s.slice(i, i + pn).to(Str) == pat {
+            out = out + rep
+            i = i + pn
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn str_contains(s Str, sub Str) bool {
+    if sub == "" { return true }
+    if s.len() < sub.len() { return false }
+    var i = 0
+    while i + sub.len() <= s.len() {
+        if s.slice(i, i + sub.len()).to(Str) == sub {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn norm_root(s Str, root Str) Str {
+    return str_replace_all(s, root, "<ROOT>")
+}
+
+fn call_method0(obj JsVal, name Str) JsVal {
+    var f = proxy_get(obj.share(), JsKey.str(name), obj.share())
+    return proxy_apply(f, obj, List<JsVal>.new())
+}
+
+fn call_method1(obj JsVal, name Str, a JsVal) JsVal {
+    var f = proxy_get(obj.share(), JsKey.str(name), obj.share())
+    var args = List<JsVal>.new()
+    args.push(a.share())
+    return proxy_apply(f, obj, args)
+}
+
+fn call_method2(obj JsVal, name Str, a JsVal, b JsVal) JsVal {
+    var f = proxy_get(obj.share(), JsKey.str(name), obj.share())
+    var args = List<JsVal>.new()
+    args.push(a.share())
+    args.push(b.share())
+    return proxy_apply(f, obj, args)
+}
+
+fn opt_to_json_str_or_null(v JsVal) JsVal {
+    if v.tag() == JS_STR {
+        return v
+    }
+    return JsVal.of_null()
+}
+
+fn mk_entry(name Str, pkg_dir Str, ver Str, declarer Str, scope Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("name", JsVal.of_str(name))
+    o.set_str("packageDir", JsVal.of_str(pkg_dir))
+    o.set_str("version", JsVal.of_str(ver))
+    o.set_str("declarer", JsVal.of_str(declarer))
+    o.set_str("scope", JsVal.of_str(scope))
+    return o
+}
+
+fn mk_row(id Str, name Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("id", JsVal.of_str(id))
+    o.set_str("name", JsVal.of_str(name))
+    return o
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_legacy_links_and_bare_package_name"
+    reset_resolution_vfs()
+    var root = "/work/c1"
+    vfs_write_text(root + "/real-mod/index.js", "// ok\n")
+    vfs_symlink(root + "/real-mod", root + "/alias-mod")
+
+    var non_pkg_dir = norm_root(real_module_directory(root + "/alias-mod"), root)
+    var non_pkg_file = norm_root(real_module_file(root + "/alias-mod/index.js"), root)
+
+    set_packaged_executable(true)
+    var pkg_dir = norm_root(real_module_directory(root + "/alias-mod"), root)
+    var pkg_file = norm_root(real_module_file(root + "/alias-mod/index.js"), root)
+    set_packaged_executable(false)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("nonPkgDir", JsVal.of_str(non_pkg_dir))
+    p1.set_str("nonPkgFile", JsVal.of_str(non_pkg_file))
+    p1.set_str("pkgDir", JsVal.of_str(pkg_dir))
+    p1.set_str("pkgFile", JsVal.of_str(pkg_file))
+    emit_trace(c, 1, "legacy_links_matrix", p1)
+
+    var inputs = List<Str>.new()
+    inputs.push("")
+    inputs.push("./rel")
+    inputs.push("../up")
+    inputs.push("/abs")
+    inputs.push("\\win")
+    inputs.push("#imp")
+    inputs.push("node:fs")
+    inputs.push("fs")
+    inputs.push("fs/promises")
+    inputs.push("react")
+    inputs.push("react/jsx-runtime")
+    inputs.push("@")
+    inputs.push("@scope/pkg")
+    inputs.push("@scope/pkg/sub/file")
+
+    var results = JsVal.of_array()
+    var i = 0
+    while i < inputs.len() {
+        var r = bare_package_name(inputs.get(i).clone())
+        results.arr_push(opt_to_json_str_or_null(r))
+        i = i + 1
+    }
+    var p2 = JsVal.of_object()
+    p2.set_str("results", results)
+    emit_trace(c, 2, "bare_package_classification", p2)
+    emit_case_pass(c)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_resolver_routing_replace_and_workers"
+    reset_resolution_vfs()
+    reset_worker_env_data()
+    install_default_internal_modules(true)
+    var root = "/work/c2"
+    var profiles_dir = root + "/profiles"
+    var active_profile = profiles_dir + "/active"
+    var other_profile = profiles_dir + "/other"
+    vfs_mkdir(active_profile.clone(), true)
+    vfs_mkdir(other_profile.clone(), true)
+
+    vfs_write_text(root + "/bundle/package.json", "{\"name\":\"bundle\",\"dependencies\":{\"shared-mod\":\"1.0.0\",\"profile-mod\":\"1.0.0\"}}")
+    vfs_write_text(root + "/bundle/node_modules/shared-mod/package.json",
+        "{\"name\":\"shared-mod\",\"version\":\"1.0.0\",\"exports\":{\".\":\"./index.mjs\",\"./pkg\":\"./sub.cjs\",\"./package.json\":\"./package.json\"}}")
+    vfs_write_text(root + "/bundle/node_modules/shared-mod/index.mjs", "export default 1\n")
+    vfs_write_text(root + "/bundle/node_modules/shared-mod/sub.cjs", "module.exports = 2\n")
+
+    vfs_write_text(root + "/bundle/node_modules/profile-mod/package.json", "{\"name\":\"profile-mod\",\"version\":\"1.0.0\"}")
+    vfs_write_text(root + "/bundle/node_modules/profile-mod/index.mjs", "export default 3\n")
+
+    vfs_write_text(active_profile.clone() + "/package.json",
+        "{\"name\":\"self-pkg\",\"imports\":{\"#alias\":\"shared-mod/package.json\"},\"exports\":{\".\":\"./index.mjs\"}}")
+    vfs_write_text(active_profile.clone() + "/index.mjs", "")
+    vfs_write_text(other_profile.clone() + "/entry.mjs", "")
+
+    vfs_write_text(active_profile.clone() + "/node_modules/local-override/package.json", "{\"name\":\"local-override\"}")
+    vfs_write_text(root + "/node_modules/local-override/package.json", "{\"name\":\"local-override\"}")
+    vfs_write_text(root + "/node_modules/ancestor-only/package.json", "{\"name\":\"ancestor-only\"}")
+
+    var linked_ext = root + "/linked-ext"
+    vfs_write_text(linked_ext.clone() + "/package.json", "{\"name\":\"linked-plugin\",\"peerDependencies\":{\"shared-mod\":\"*\"}}")
+    vfs_write_text(linked_ext.clone() + "/index.mjs", "")
+
+    var entries = JsVal.of_array()
+    entries.arr_push(mk_entry("shared-mod", root + "/bundle/node_modules/shared-mod", "1.0.0", root + "/bundle/package.json", "installation"))
+    entries.arr_push(mk_entry("profile-mod", root + "/bundle/node_modules/profile-mod", "1.0.0", root + "/bundle/package.json", "profile"))
+
+    var locals = JsVal.of_array()
+    locals.arr_push(JsVal.of_str("local-override"))
+    var linked_roots = JsVal.of_array()
+    var lr0 = JsVal.of_object()
+    lr0.set_str("name", JsVal.of_str("linked-ext"))
+    lr0.set_str("realPath", JsVal.of_str(linked_ext.clone()))
+    linked_roots.arr_push(lr0)
+
+    var initial_res = JsVal.of_object()
+    initial_res.set_str("profilesDir", JsVal.of_str(profiles_dir.clone()))
+    initial_res.set_str("profileDir", JsVal.of_str(active_profile.clone()))
+    initial_res.set_str("localPackageNames", locals.share())
+    initial_res.set_str("linkedRoots", linked_roots.share())
+    initial_res.set_str("entries", entries)
+
+    var active_url = vfs_path_to_file_url(active_profile.clone() + "/index.mjs")
+    var other_url = vfs_path_to_file_url(other_profile + "/entry.mjs")
+    var linked_url = vfs_path_to_file_url(linked_ext + "/index.mjs")
+    var outside_url = vfs_path_to_file_url(root + "/outside.mjs")
+
+    var reg = install_runtime_interception(initial_res.share())
+    var cjs_parent = JsVal.of_object()
+    cjs_parent.set_str("filename", JsVal.of_str(active_profile + "/index.mjs"))
+    var cjs_hit = cjs_resolve_filename("shared-mod/pkg", cjs_parent, false, JsVal.of_undefined()).as_str()
+    var esm_hit = resolve_plugin_resource("#alias", active_url.clone())
+
+    var p1 = JsVal.of_object()
+    p1.set_str("sharedActive", JsVal.of_str(norm_root(call_method2(reg.share(), "packageDir", JsVal.of_str("shared-mod"), JsVal.of_str(active_url.clone())).as_str(), root.clone())))
+    p1.set_str("sharedOther", JsVal.of_str(norm_root(call_method2(reg.share(), "packageDir", JsVal.of_str("shared-mod"), JsVal.of_str(other_url.clone())).as_str(), root.clone())))
+    p1.set_str("profileActive", JsVal.of_str(norm_root(call_method2(reg.share(), "packageDir", JsVal.of_str("profile-mod"), JsVal.of_str(active_url.clone())).as_str(), root.clone())))
+    p1.set_str("profileOther", opt_to_json_str_or_null(call_method2(reg.share(), "packageDir", JsVal.of_str("profile-mod"), JsVal.of_str(other_url))))
+    p1.set_str("localActive", JsVal.of_str(norm_root(call_method2(reg.share(), "packageDir", JsVal.of_str("local-override"), JsVal.of_str(active_url.clone())).as_str(), root.clone())))
+    p1.set_str("ancestorActive", JsVal.of_str(norm_root(call_method2(reg.share(), "packageDir", JsVal.of_str("ancestor-only"), JsVal.of_str(active_url.clone())).as_str(), root.clone())))
+    p1.set_str("linkedShared", JsVal.of_str(norm_root(call_method2(reg.share(), "packageDir", JsVal.of_str("shared-mod"), JsVal.of_str(linked_url.clone())).as_str(), root.clone())))
+    p1.set_str("linkedProfile", opt_to_json_str_or_null(call_method2(reg.share(), "packageDir", JsVal.of_str("profile-mod"), JsVal.of_str(linked_url))))
+    p1.set_str("outsideShared", opt_to_json_str_or_null(call_method2(reg.share(), "packageDir", JsVal.of_str("shared-mod"), JsVal.of_str(outside_url))))
+    p1.set_str("cjsSubpath", JsVal.of_str(norm_root(cjs_hit, root.clone())))
+    p1.set_str("esmAlias", JsVal.of_str(norm_root(esm_hit, root.clone())))
+    emit_trace(c, 1, "profile_and_linked_routing", p1)
+
+    // Step 2: replace & worker resolution
+    var scope_err = false
+    var scope_res = JsVal.of_object()
+    scope_res.set_str("profilesDir", JsVal.of_str(root + "/other-profiles"))
+    scope_res.set_str("profileDir", JsVal.of_str(active_profile.clone()))
+    scope_res.set_str("localPackageNames", locals.share())
+    scope_res.set_str("linkedRoots", linked_roots.share())
+    scope_res.set_str("entries", entries)
+    try {
+        var _r0 = call_method1(reg.share(), "replace", scope_res)
+    } catch e0 {
+        var tv0 = take_thrown_val(e0.to(Str))
+        var msg0 = tv0.prop_own_value(JsKey.str("message")).as_str()
+        scope_err = str_contains(msg0, "cannot change its profile scope")
+    }
+
+    var restart_err_name = ""
+    var bad_entries = JsVal.of_array()
+    bad_entries.arr_push(mk_entry("shared-mod", root + "/bundle/node_modules/shared-mod", "2.0.0", root + "/bundle/package.json", "installation"))
+    var bad_res = JsVal.of_object()
+    bad_res.set_str("profilesDir", JsVal.of_str(profiles_dir.clone()))
+    bad_res.set_str("profileDir", JsVal.of_str(active_profile.clone()))
+    bad_res.set_str("localPackageNames", locals.share())
+    bad_res.set_str("linkedRoots", linked_roots.share())
+    bad_res.set_str("entries", bad_entries)
+    try {
+        var _r1 = call_method1(reg.share(), "replace", bad_res)
+    } catch e1 {
+        var tv1 = take_thrown_val(e1.to(Str))
+        if is_resolution_restart_required(tv1.share()) {
+            restart_err_name = tv1.prop_own_value(JsKey.str("name")).as_str()
+        }
+    }
+
+    var local_err_name = ""
+    var bad_locals = JsVal.of_array()
+    bad_locals.arr_push(JsVal.of_str("local-override"))
+    bad_locals.arr_push(JsVal.of_str("shared-mod"))
+    var bad_local_res = JsVal.of_object()
+    bad_local_res.set_str("profilesDir", JsVal.of_str(profiles_dir.clone()))
+    bad_local_res.set_str("profileDir", JsVal.of_str(active_profile.clone()))
+    bad_local_res.set_str("localPackageNames", bad_locals)
+    bad_local_res.set_str("linkedRoots", linked_roots.share())
+    bad_local_res.set_str("entries", entries)
+    try {
+        var _r2 = call_method1(reg.share(), "replace", bad_local_res)
+    } catch e2 {
+        var tv2 = take_thrown_val(e2.to(Str))
+        if is_resolution_restart_required(tv2.share()) {
+            local_err_name = tv2.prop_own_value(JsKey.str("name")).as_str()
+        }
+    }
+
+    var succ_entries = JsVal.of_array()
+    succ_entries.arr_push(mk_entry("shared-mod", root + "/bundle/node_modules/shared-mod", "1.0.0", root + "/bundle/package.json", "installation"))
+    var succ_res = JsVal.of_object()
+    succ_res.set_str("profilesDir", JsVal.of_str(profiles_dir.clone()))
+    succ_res.set_str("profileDir", JsVal.of_str(active_profile))
+    succ_res.set_str("localPackageNames", locals)
+    succ_res.set_str("linkedRoots", linked_roots)
+    succ_res.set_str("entries", succ_entries)
+    var _r3 = call_method1(reg.share(), "replace", succ_res)
+    var after_remove_profile = opt_to_json_str_or_null(call_method2(reg.share(), "packageDir", JsVal.of_str("profile-mod"), JsVal.of_str(active_url.clone())))
+    var after_keep_shared = norm_root(call_method2(reg.share(), "packageDir", JsVal.of_str("shared-mod"), JsVal.of_str(active_url)).as_str(), root)
+    var _d0 = call_method0(reg, "dispose")
+
+    var worker_restore = register_worker_resolution(initial_res)
+    var env_hit = worker_get_env_data(WORKER_RESOLUTION_KEY)
+    var env_seen = false
+    if env_hit.tag() == JS_OBJECT {
+        var eres = env_hit.prop_own_value(JsKey.str("resolution"))
+        if eres.tag() == JS_OBJECT && eres.prop_own_value(JsKey.str("profilesDir")).as_str() == profiles_dir {
+            env_seen = true
+        }
+    }
+    var _d1 = call_method0(bootstrap_worker_resolution(), "dispose")
+    var _wr = proxy_apply(worker_restore, JsVal.of_undefined(), List<JsVal>.new())
+    var env_after_restore = worker_get_env_data(WORKER_RESOLUTION_KEY).tag() == JS_UNDEFINED
+
+    var p2 = JsVal.of_object()
+    p2.set_str("scopeErr", JsVal.of_bool(scope_err))
+    p2.set_str("restartErrName", JsVal.of_str(restart_err_name))
+    p2.set_str("localErrName", JsVal.of_str(local_err_name))
+    p2.set_str("afterRemoveProfile", after_remove_profile)
+    p2.set_str("afterKeepShared", JsVal.of_str(after_keep_shared))
+    p2.set_str("envSeen", JsVal.of_bool(env_seen))
+    p2.set_str("envAfterRestore", JsVal.of_bool(env_after_restore))
+    emit_trace(c, 2, "replace_relocate_errors_and_worker", p2)
+    emit_case_pass(c)
+}
+
+fn meta_or_null(v JsVal) JsVal {
+    if v.tag() == JS_UNDEFINED {
+        return JsVal.of_null()
+    }
+    return v
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_package_meta_locales_and_icons"
+    reset_resolution_vfs()
+    install_default_internal_modules(true)
+    var root = "/work/c3"
+    var dir = root + "/node_modules/localized"
+    var parent_url = vfs_path_to_file_url(root + "/entry.mjs")
+
+    vfs_write_text(dir.clone() + "/package.json",
+        "{\"name\":\"localized\",\"description\":\"Pkg desc\",\"type\":\"module\",\"icon\":\"./art/logo.svg\",\"exports\":{\".\":\"./index.js\",\"./package.json\":\"./package.json\",\"./locale/*.json\":\"./locale/*.json\",\"./search/locale/*.json\":\"./search-locale/*.json\",\"./search/package.json\":\"./broken.json\"}}")
+    vfs_write_text(dir.clone() + "/broken.json", "{")
+    vfs_write_text(dir.clone() + "/art/logo.svg", "<svg/>")
+    vfs_write_text(dir.clone() + "/locale/en.json", "{\"meta\":{\"title\":\"Root Title\",\"description\":\"Root Desc\"}}")
+    vfs_write_text(dir.clone() + "/locale/zh.json", "{\"meta\":{\"title\":\"根标题\"}}")
+    vfs_write_text(dir.clone() + "/locale/pt-BR.json", "{\"meta\":{\"description\":\"Desc PT\"}}")
+    vfs_write_text(dir.clone() + "/locale/notes.txt", "ignored")
+    vfs_write_text(dir.clone() + "/search-locale/zh.json", "{\"meta\":{\"description\":\"子描述\"}}")
+    vfs_write_text(dir.clone() + "/search-locale/en.json", "{\"meta\":{\"title\":\"Search\"}}")
+
+    var non_pkg = meta_or_null(read_plugin_meta("./rel.js", parent_url.clone()))
+    var absent = meta_or_null(read_plugin_meta("missing-pkg", parent_url.clone()))
+    var root_meta = read_plugin_meta("localized", parent_url.clone())
+    var search_meta = read_plugin_meta("localized/search", parent_url.clone())
+
+    var fb_dir = root + "/node_modules/fb-pkg"
+    vfs_write_text(fb_dir.clone() + "/package.json",
+        "{\"name\":\"fb-pkg\",\"description\":\"Fallback introduction\",\"exports\":{\"./locale/*.json\":\"./locale/*.json\",\"./package.json\":\"./package.json\"}}")
+    vfs_write_text(fb_dir.clone() + "/locale/en.json", "{\"meta\":{\"title\":\"FB Title\"}}")
+    vfs_write_text(fb_dir + "/locale/zh.json", "{\"meta\":{\"description\":\"回退中文\"}}")
+    var fb_meta = read_plugin_meta("fb-pkg", parent_url.clone())
+
+    var p1 = JsVal.of_object()
+    p1.set_str("nonPkg", non_pkg)
+    p1.set_str("absent", absent)
+    p1.set_str("rootMeta", root_meta)
+    p1.set_str("searchMeta", search_meta)
+    p1.set_str("fbMeta", fb_meta)
+    emit_trace(c, 1, "meta_locales_and_fallbacks", p1)
+
+    // Validation & icon errors
+    var err_dir = root + "/node_modules/err-pkg"
+    vfs_write_text(err_dir.clone() + "/package.json",
+        "{\"name\":\"err-pkg\",\"exports\":{\"./locale/*.json\":\"./locale/*.json\",\"./package.json\":\"./package.json\",\"./icon\":\"./art/ext.png\"}}")
+    vfs_write_text(err_dir.clone() + "/locale/en.json", "{\"meta\":{\"title\":\"Ok\"}}")
+    vfs_write_text(err_dir.clone() + "/locale/not_a_lang.json", "{\"meta\":{\"title\":\"Bad\"}}")
+    var bad_locale_err = norm_root(read_plugin_meta("err-pkg", parent_url.clone()).prop_own_value(JsKey.str("error")).as_str(), root.clone())
+
+    vfs_rm(err_dir.clone() + "/locale/not_a_lang.json")
+    vfs_write_text(root + "/outside.svg", "out")
+    vfs_write_text(err_dir.clone() + "/package.json",
+        "{\"name\":\"err-pkg\",\"icon\":\"../outside.svg\",\"exports\":{\"./package.json\":\"./package.json\"}}")
+    var escape_err = norm_root(read_plugin_meta("err-pkg", parent_url.clone()).prop_own_value(JsKey.str("error")).as_str(), root.clone())
+
+    vfs_write_text(err_dir.clone() + "/art/bad.gif", "gif")
+    vfs_write_text(err_dir.clone() + "/package.json",
+        "{\"name\":\"err-pkg\",\"icon\":\"./art/bad.gif\",\"exports\":{\"./package.json\":\"./package.json\"}}")
+    var gif_err = norm_root(read_plugin_meta("err-pkg", parent_url.clone()).prop_own_value(JsKey.str("error")).as_str(), root.clone())
+
+    var big_text = "x"
+    while big_text.len() < 262144 {
+        big_text = big_text + big_text.clone()
+    }
+    big_text = big_text + "x"
+    vfs_write_text(err_dir.clone() + "/big.png", big_text)
+    vfs_write_text(err_dir.clone() + "/package.json",
+        "{\"name\":\"err-pkg\",\"icon\":\"./big.png\",\"exports\":{\"./package.json\":\"./package.json\"}}")
+    var big_err = norm_root(read_plugin_meta("err-pkg", parent_url.clone()).prop_own_value(JsKey.str("error")).as_str(), root.clone())
+
+    var dir_pkg_dir = root.clone() + "/node_modules/dir-icon-pkg"
+    vfs_mkdir(dir_pkg_dir.clone() + "/dir-icon.svg", true)
+    vfs_write_text(dir_pkg_dir + "/package.json", "{\"name\":\"dir-icon-pkg\",\"exports\":{\"./icon\":\"./dir-icon.svg\"}}")
+    var dir_err = read_plugin_meta("dir-icon-pkg", parent_url.clone()).prop_own_value(JsKey.str("error")).as_str()
+    var dir_icon_has_err = str_contains(dir_err, "Directory import")
+
+    var bad_exp_dir = root.clone() + "/node_modules/bad-export-pkg"
+    vfs_write_text(bad_exp_dir + "/package.json", "{\"name\":\"bad-export-pkg\",\"exports\":{\"./locale/*.json\":\"../outside/*.json\"}}")
+    var be_err = read_plugin_meta("bad-export-pkg", parent_url.clone()).prop_own_value(JsKey.str("error")).as_str()
+    var bad_export_has_err = str_contains(be_err, "Invalid \"exports\" target")
+
+    // Also exercise Windows/NTFS-skipped case-equivalent filename duplicate check in Auto VFS:
+    vfs_write_text(root + "/node_modules/dup-pkg/package.json", "{\"name\":\"dup-pkg\",\"exports\":{\"./locale/*.json\":\"./locale/*.json\"}}")
+    vfs_write_text(root + "/node_modules/dup-pkg/locale/en.json", "{\"meta\":{\"title\":\"One\"}}")
+    vfs_write_text(root + "/node_modules/dup-pkg/locale/EN.json", "{\"meta\":{\"title\":\"Two\"}}")
+    var dup_err = read_plugin_meta("dup-pkg", parent_url).prop_own_value(JsKey.str("error")).as_str()
+    if !str_contains(dup_err, "duplicates locale en") {
+        print("FAIL|dup_err=" + dup_err)
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("badLocaleErr", JsVal.of_str(bad_locale_err))
+    p2.set_str("escapeErr", JsVal.of_str(escape_err))
+    p2.set_str("gifErr", JsVal.of_str(gif_err))
+    p2.set_str("bigErr", JsVal.of_str(big_err))
+    p2.set_str("dirIconHasErr", JsVal.of_bool(dir_icon_has_err))
+    p2.set_str("badExportHasErr", JsVal.of_bool(bad_export_has_err))
+    emit_trace(c, 2, "meta_validation_and_icon_errors", p2)
+    emit_case_pass(c)
+}
+
+fn summarize_rows(rows JsVal, include_group bool) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < rows.arr_len() {
+        var r = rows.arr_get(i)
+        var s = JsVal.of_object()
+        var rid = r.prop_own_value(JsKey.str("id"))
+        if rid.tag() == JS_STR { s.set_str("id", rid) } else { s.set_str("id", JsVal.of_null()) }
+        var rdis = r.prop_own_value(JsKey.str("disabled"))
+        if rdis.tag() == JS_BOOL { s.set_str("disabled", rdis) } else { s.set_str("disabled", JsVal.of_null()) }
+        if include_group {
+            var rgrp = r.prop_own_value(JsKey.str("group"))
+            if rgrp.tag() == JS_BOOL { s.set_str("group", rgrp) } else { s.set_str("group", JsVal.of_null()) }
+        }
+        out.arr_push(s)
+        i = i + 1
+    }
+    return out
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_compatibility_preflight_entries_and_patches"
+    reset_resolution_vfs()
+    reset_atomic_write_host()
+    install_default_internal_modules(true)
+    preflight_stderr_reset()
+
+    var root = "/work/c4"
+    var rt = get_dsh_runtime_version()
+    vfs_write_text(root + "/cordis.yml", "[]\n")
+    var base = vfs_path_to_file_url(root + "/cordis.yml")
+
+    vfs_write_text(root + "/node_modules/allowed-plugin/package.json", "{\"name\":\"allowed-plugin\",\"version\":\"1.0.0\"}")
+    vfs_write_text(root + "/node_modules/denied-plugin/package.json",
+        "{\"name\":\"denied-plugin\",\"version\":\"1.0.0\",\"peerDependencies\":{\"@deepseek-ai/dsh-test\":\"^9.0.0\"}}")
+    vfs_write_text(root + "/node_modules/exempted-plugin/package.json",
+        "{\"name\":\"exempted-plugin\",\"version\":\"1.0.0\",\"peerDependencies\":{\"@deepseek-ai/dsh-test\":\"^9.0.0\"}}")
+    vfs_write_text(root + "/node_modules/malformed-plugin/package.json",
+        "{\"name\":\"malformed-plugin\",\"version\":\"1.0.0\",\"peerDependencies\":[\"@deepseek-ai/dsh\"]}")
+    vfs_write_text(root + "/aliased/package.json",
+        "{\"name\":\"denied-plugin\",\"version\":\"1.0.0\",\"peerDependencies\":{\"@deepseek-ai/dsh-test\":\"^9.0.0\"}}")
+    vfs_write_text(root + "/aliased/index.mjs", "export function apply() {}\n")
+    vfs_write_text(root + "/package.json",
+        "{\"name\":\"preflight-profile\",\"private\":true,\"type\":\"module\",\"imports\":{\"#denied\":\"./aliased/index.mjs\"}}")
+    vfs_write_text(root + "/" + PROFILE_COMPATIBILITY_FILENAME,
+        "{\"exempted-plugin@1.0.0\":[" + js_json_stringify(JsVal.of_str(rt.clone())) + "],\"broken@*\":[" + js_json_stringify(JsVal.of_str(rt)) + "]}")
+
+    var denied_inc = root + "/denied.cordis.yml"
+    vfs_write_text(denied_inc.clone(), "- id: nested-denied\n  name: denied-plugin\n")
+    var inner_yml = root + "/inner.cordis.yml"
+    var outer_yml = root + "/outer.cordis.yml"
+    vfs_write_text(inner_yml.clone(), "- id: nested\n  name: cordis:include\n  config: { path: " + js_json_stringify(JsVal.of_str(outer_yml.clone())) + " }\n")
+    vfs_write_text(outer_yml, "- id: outer\n  name: cordis:include\n  config: { path: " + js_json_stringify(JsVal.of_str(inner_yml.clone())) + " }\n")
+
+    var ctx_inst = Context.new()
+    var lg = LoggerService.from_ctx(ctx_inst)
+    var ctx = ctx_inst.js_val
+    var pctx = JsVal.of_object()
+    pctx.set_str("name", JsVal.of_str("preflight"))
+    pctx.set_str("dir", JsVal.of_str(root.clone()))
+    var prov = proxy_get(ctx.share(), JsKey.str("provide"), ctx.share())
+    var pargs = List<JsVal>.new()
+    pargs.push(JsVal.of_str("profileContext"))
+    pargs.push(pctx.share())
+    var _pr = proxy_apply(prov, ctx.share(), pargs)
+
+    var r_grp = mk_row("r-grp", "cordis:group")
+    r_grp.set_str("group", JsVal.of_bool(true))
+    var gcfg = JsVal.of_array()
+    gcfg.arr_push(mk_row("g-ok", "allowed-plugin"))
+    gcfg.arr_push(mk_row("g-bad", "denied-plugin"))
+    r_grp.set_str("config", gcfg)
+
+    var r_inc_bad = mk_row("r-inc-bad", "cordis:include")
+    var ib_cfg = JsVal.of_object()
+    ib_cfg.set_str("path", JsVal.of_str(vfs_path_to_file_url(denied_inc)))
+    r_inc_bad.set_str("config", ib_cfg)
+
+    var r_inc_cyc = mk_row("r-inc-cyc", "cordis:include")
+    var ic_cfg = JsVal.of_object()
+    ic_cfg.set_str("path", JsVal.of_str(inner_yml))
+    r_inc_cyc.set_str("config", ic_cfg)
+
+    var missing_yml = root + "/missing-init.cordis.yml"
+    var r_inc_init = mk_row("r-inc-init", "cordis:include")
+    var ii_cfg = JsVal.of_object()
+    ii_cfg.set_str("path", JsVal.of_str(missing_yml))
+    var init_arr = JsVal.of_array()
+    init_arr.arr_push(mk_row("init-d", "denied-plugin"))
+    ii_cfg.set_str("initial", init_arr)
+    r_inc_init.set_str("config", ii_cfg)
+
+    var in_rows = JsVal.of_array()
+    in_rows.arr_push(mk_row("r-ok", "allowed-plugin"))
+    in_rows.arr_push(mk_row("r-ex", "exempted-plugin"))
+    in_rows.arr_push(mk_row("r-bad", "denied-plugin"))
+    in_rows.arr_push(mk_row("r-mal", "malformed-plugin"))
+    in_rows.arr_push(mk_row("r-alias", "#denied"))
+    in_rows.arr_push(r_grp)
+    in_rows.arr_push(r_inc_bad)
+    in_rows.arr_push(r_inc_cyc)
+    in_rows.arr_push(r_inc_init)
+    in_rows.arr_push(mk_row("r-miss", "./missing.mjs"))
+
+    preflight_stderr_reset()
+    var rows = prepare_profile_entries(ctx.share(), in_rows, JsVal.of_str(base.clone()), JsVal.of_str("dsh"))
+    var stderr_list = preflight_stderr_take()
+    var stderr_joined = ""
+    var si = 0
+    while si < stderr_list.len() {
+        stderr_joined = stderr_joined + norm_root(stderr_list.get(si).clone(), root.clone())
+        si = si + 1
+    }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("rowsSummary", summarize_rows(rows, true))
+    p1.set_str("stderrCount", JsVal.of_int(stderr_list.len()))
+    p1.set_str("stderrJoined", JsVal.of_str(stderr_joined))
+    emit_trace(c, 1, "preflight_entries_group_include_and_aliases", p1)
+
+    // Step 2
+    preflight_stderr_reset()
+    var patch_arr = JsVal.of_array()
+    var p_ins = JsVal.of_object()
+    var p_ins_rows = JsVal.of_array()
+    p_ins_rows.arr_push(mk_row("p-ok", "allowed-plugin"))
+    p_ins_rows.arr_push(mk_row("p-bad", "denied-plugin"))
+    p_ins.set_str("insert", p_ins_rows)
+    patch_arr.arr_push(p_ins)
+    var p_abs = JsVal.of_object()
+    p_abs.set_str("id", JsVal.of_str("absent-target"))
+    p_abs.set_str("disabled", JsVal.of_bool(true))
+    patch_arr.arr_push(p_abs)
+
+    var pat_res = prepare_profile_patches(ctx.share(), patch_arr, base.clone(), JsVal.of_str("dsh"))
+    var emp_arr = JsVal.of_array()
+    var emp_p = JsVal.of_object()
+    emp_p.set_str("id", JsVal.of_str("absent-2"))
+    emp_p.set_str("disabled", JsVal.of_bool(true))
+    emp_arr.arr_push(emp_p)
+    var empty_pat_res = prepare_profile_patches(ctx.share(), emp_arr, base, JsVal.of_str("dsh"))
+
+    var unrelated = Context.new().js_val
+    var raw_rows = JsVal.of_array()
+    raw_rows.arr_push(mk_row("raw", "denied-plugin"))
+    var pass_through = prepare_profile_entries(unrelated, raw_rows, JsVal.of_undefined(), JsVal.of_undefined())
+
+    var missing_base_threw = false
+    var req_rows = JsVal.of_array()
+    req_rows.arr_push(mk_row("x", "allowed-plugin"))
+    try {
+        var _mb = prepare_profile_entries(ctx.share(), req_rows, JsVal.of_undefined(), JsVal.of_undefined())
+    } catch emb {
+        var tv_mb = take_thrown_val(emb.to(Str))
+        missing_base_threw = str_contains(tv_mb.prop_own_value(JsKey.str("message")).as_str(), "requires a resolution base")
+    }
+
+    var logger_has_absent = false
+    var bi = 0
+    var nbuf = lg.buffer_len()
+    while bi < nbuf {
+        var msg = lg.buffer_get(bi)
+        var s = js_json_stringify(msg.args)
+        if (msg.kind == "warn" || msg.kind == "error") && str_contains(s, "absent-target") {
+            logger_has_absent = true
+            break
+        }
+        bi = bi + 1
+    }
+
+    // Exercise Win32 EPERM symlink loop refusal via VFS as well:
+    vfs_write_text(root + "/node_modules/loop-pkg/package.json", "{\"name\":\"loop-pkg\",\"version\":\"1.0.0\"}")
+    vfs_symlink(root + "/node_modules/loop-pkg/loop.mjs", root + "/node_modules/loop-pkg/loop.mjs")
+    var loop_rows = JsVal.of_array()
+    loop_rows.arr_push(mk_row("r-loop", "./node_modules/loop-pkg/loop.mjs"))
+    var loop_out = prepare_profile_entries(ctx, loop_rows, JsVal.of_str(vfs_path_to_file_url(root + "/cordis.yml")), JsVal.of_undefined())
+    var loop_dis = loop_out.arr_get(0).prop_own_value(JsKey.str("disabled")).as_bool()
+    if !loop_dis {
+        print("FAIL|loop_symlink_not_denied")
+    }
+
+    var patch_insert = JsVal.of_array()
+    if pat_res.arr_len() > 0 {
+        patch_insert = pat_res.arr_get(0).prop_own_value(JsKey.str("insert"))
+    }
+    var p2 = JsVal.of_object()
+    p2.set_str("patchSummary", summarize_rows(patch_insert, false))
+    p2.set_str("emptyPatLen", JsVal.of_int(empty_pat_res.arr_len()))
+    p2.set_str("passThroughCount", JsVal.of_int(pass_through.arr_len()))
+    var pt0 = pass_through.arr_get(0).prop_own_value(JsKey.str("disabled"))
+    if pt0.tag() == JS_BOOL { p2.set_str("passThroughDisabled", pt0) } else { p2.set_str("passThroughDisabled", JsVal.of_null()) }
+    p2.set_str("missingBaseThrew", JsVal.of_bool(missing_base_threw))
+    p2.set_str("loggerWarnHasAbsent", JsVal.of_bool(logger_has_absent))
+    emit_trace(c, 2, "preflight_patches_and_non_profile_passthrough", p2)
+    emit_case_pass(c)
+}
+
+fn main() {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+}

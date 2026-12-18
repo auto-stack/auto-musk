@@ -1,0 +1,471 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/compatibility-preflight` mirrored from
+// `packages/boot/app-boot/src/compatibility-preflight.ts` (blob ae10be63e14b86f56bfde6c97756c1ba574346ba)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use include.index.apply_entry_patches
+use include.index.yaml_load_entry_list
+use plugin_compatibility.evaluate_plugin_compatibility
+use plugin_compatibility.plugin_compatibility_warning
+use profile_compatibility.read_profile_compatibility
+use profile_resolution_legacy_links.vfs_dirname
+use profile_resolution_legacy_links.vfs_exists
+use profile_resolution_legacy_links.vfs_extname
+use profile_resolution_legacy_links.vfs_file_url_to_path
+use profile_resolution_legacy_links.vfs_is_abs
+use profile_resolution_legacy_links.vfs_join
+use profile_resolution_legacy_links.vfs_path_to_file_url
+use profile_resolution_legacy_links.vfs_read_text
+use profile_resolution_legacy_links.vfs_realpath_js
+use profile_resolution_legacy_links.vfs_resolve_url
+use profile_resolution_resolver.bare_package_name
+use profile_resolution_resolver.cjs_node_module_paths
+use package_meta.resolve_plugin_resource
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+
+var _stderr_lines List<Str> = List<Str>.new()
+
+pub fn preflight_stderr_reset() void {
+    _stderr_lines = List<Str>.new()
+}
+
+pub fn preflight_stderr_take() List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    while i < _stderr_lines.len() {
+        out.push(_stderr_lines.get(i).clone())
+        i = i + 1
+    }
+    _stderr_lines = List<Str>.new()
+    return out
+}
+
+fn emit_stderr_line(line Str) void {
+    _stderr_lines.push(line.clone())
+}
+
+fn is_truthy(v JsVal) bool {
+    if v.is_falsy() {
+        return false
+    }
+    return true
+}
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn str_starts_with(s Str, prefix Str) bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn format_percent_c(tmpl Str, args List<JsVal>) Str {
+    var out = ""
+    var n = tmpl.len()
+    var i = 0
+    var ai = 1
+    while i < n {
+        if i + 1 < n && tmpl.slice(i, i + 2).to(Str) == "%C" {
+            var val = JsVal.of_undefined()
+            if ai < args.len() {
+                val = args.get(ai).share()
+            }
+            ai = ai + 1
+            out = out + js_json_stringify(val)
+            i = i + 2
+        } else {
+            out = out + tmpl.slice(i, i + 1).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn err_message_of(err JsVal) Str {
+    if err.tag() == JS_OBJECT {
+        var mv = err.prop_own_value(JsKey.str("message"))
+        if mv.tag() == JS_STR {
+            return mv.as_str()
+        }
+    }
+    if err.tag() == JS_STR {
+        return err.as_str()
+    }
+    return "Error"
+}
+
+fn err_code_of(err JsVal) Str {
+    if err.tag() == JS_OBJECT {
+        var cv = err.prop_own_value(JsKey.str("code"))
+        if cv.tag() == JS_STR {
+            return cv.as_str()
+        }
+    }
+    return ""
+}
+
+fn list_has_str(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).clone() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn list_remove_str(xs List<Str>, target Str) void {
+    var i = xs.len() - 1
+    while i >= 0 {
+        if xs.get(i).clone() == target {
+            var _d = xs.remove(i)
+        }
+        i = i - 1
+    }
+}
+
+type PreflightWarnCallable as JsCallable {
+    pub ctx JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PreflightWarnCallable { ctx: .ctx.share() }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        var tmpl = ""
+        if args.len() > 0 && args.get(0).tag() == JS_STR {
+            tmpl = args.get(0).as_str()
+        }
+        var formatted = format_percent_c(tmpl, args)
+        var logger = proxy_get(.ctx.share(), JsKey.str("logger"), .ctx.share())
+        if logger.tag() == JS_OBJECT || logger.tag() == JS_FUNC {
+            var wfn = proxy_get(logger.share(), JsKey.str("warn"), logger.share())
+            if wfn.tag() == JS_FUNC {
+                var wargs = List<JsVal>.new()
+                wargs.push(JsVal.of_str(formatted))
+                var _r = proxy_apply(wfn, logger, wargs)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+fn patch_warning(ctx JsVal) JsVal {
+    return register_js_function("patchWarning", 1, false, JsVal.of_undefined(),
+        PreflightWarnCallable { ctx: ctx })
+}
+
+fn ctx_get_service(ctx JsVal, name Str) JsVal {
+    var gfn = proxy_get(ctx.share(), JsKey.str("get"), ctx.share())
+    if gfn.tag() != JS_FUNC {
+        return JsVal.of_undefined()
+    }
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(name))
+    return proxy_apply(gfn, ctx, args)
+}
+
+fn read_manifest(filename Str) JsVal {
+    var txt = vfs_read_text(filename)
+    return js_json_parse(txt)
+}
+
+fn manifest_of(ctx JsVal, name Str, parent_url Str) JsVal {
+    if str_starts_with(name.clone(), "cordis:") {
+        return JsVal.of_undefined()
+    }
+    var specifier = name.clone()
+    if str_starts_with(name.clone(), "#") {
+        specifier = resolve_plugin_resource(name, parent_url.clone())
+    }
+    var packages = ctx_get_service(ctx, "pluginPackages")
+    if packages.tag() == JS_OBJECT {
+        var pof = proxy_get(packages.share(), JsKey.str("packageOf"), packages.share())
+        if pof.tag() == JS_FUNC {
+            var pargs = List<JsVal>.new()
+            pargs.push(JsVal.of_str(specifier.clone()))
+            pargs.push(JsVal.of_str(parent_url.clone()))
+            var pkg = proxy_apply(pof, packages, pargs)
+            if pkg.tag() == JS_OBJECT {
+                var mp = proxy_get(pkg, JsKey.str("manifestPath"), JsVal.of_undefined())
+                if mp.tag() == JS_STR {
+                    return read_manifest(mp.as_str())
+                }
+            }
+        }
+    }
+    var bare = bare_package_name(specifier.clone())
+    if bare.tag() == JS_STR && packages.tag() == JS_UNDEFINED {
+        var bare_s = bare.as_str()
+        var spaths = cjs_node_module_paths(vfs_dirname(vfs_file_url_to_path(parent_url.clone())))
+        var si = 0
+        while si < spaths.len() {
+            var candidate = vfs_join(vfs_join(spaths.get(si).clone(), bare_s.clone()), "package.json")
+            if vfs_exists(candidate.clone()) {
+                return read_manifest(candidate)
+            }
+            si = si + 1
+        }
+    }
+    if !vfs_is_abs(specifier.clone()) && !str_starts_with(specifier.clone(), ".") && !str_starts_with(specifier.clone(), "file:") {
+        return JsVal.of_undefined()
+    }
+    var mod_path = specifier.clone()
+    if !vfs_is_abs(specifier.clone()) {
+        mod_path = vfs_file_url_to_path(vfs_resolve_url(specifier, parent_url))
+    }
+    var dir = ""
+    try {
+        dir = vfs_dirname(vfs_realpath_js(mod_path))
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        var code = err_code_of(tv.share())
+        if code == "ENOENT" || code == "ENOTDIR" || code == "EISDIR" {
+            return JsVal.of_undefined()
+        }
+        throw_js_val(tv)
+    }
+    while true {
+        var mf = vfs_join(dir.clone(), "package.json")
+        var enot_found = false
+        var got_manifest = false
+        var found_manifest = JsVal.of_undefined()
+        try {
+            found_manifest = read_manifest(mf)
+            got_manifest = true
+        } catch err2 {
+            var tv2 = take_thrown_val(err2.to(Str))
+            if err_code_of(tv2.share()) != "ENOENT" {
+                throw_js_val(tv2)
+            }
+            enot_found = true
+        }
+        if got_manifest {
+            return found_manifest
+        }
+        if enot_found {
+            var par = vfs_dirname(dir.clone())
+            if par == dir {
+                return JsVal.of_undefined()
+            }
+            dir = par
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn denial_for_row(ctx JsVal, row JsVal, base Str, exemptions JsVal) JsVal {
+    var row_name = row.prop_own_value(JsKey.str("name")).as_str()
+    try {
+        var manifest = manifest_of(ctx, row_name, base)
+        if manifest.tag() != JS_OBJECT {
+            return JsVal.of_undefined()
+        }
+        var issue = evaluate_plugin_compatibility(manifest, exemptions, JsVal.of_undefined())
+        if issue.tag() != JS_OBJECT {
+            return JsVal.of_undefined()
+        }
+        var ex_v = issue.prop_own_value(JsKey.str("exempted"))
+        if ex_v.tag() == JS_BOOL && ex_v.as_bool() {
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_str(plugin_compatibility_warning(issue))
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        return JsVal.of_str("its declared dsh requirements cannot be validated: " + err_message_of(tv))
+    }
+    return JsVal.of_undefined()
+}
+
+fn preflight_check_rows(ctx JsVal, rows JsVal, base Str, bin_name Str, exemptions JsVal, includes JsVal) bool {
+    var blocked = false
+    var i = 0
+    var n = rows.arr_len()
+    while i < n {
+        var row = rows.arr_get(i)
+        var rdis = row.prop_own_value(JsKey.str("disabled"))
+        var rgrp = row.prop_own_value(JsKey.str("group"))
+        if rdis.tag() == JS_BOOL && rdis.as_bool() && !is_truthy(rgrp.share()) {
+            i = i + 1
+            continue
+        }
+        var conflict = denial_for_row(ctx.share(), row.share(), base.clone(), exemptions.share())
+        if conflict.tag() == JS_STR {
+            row.set_str("disabled", JsVal.of_bool(true))
+            if is_truthy(rgrp) {
+                row.set_str("group", JsVal.of_bool(false))
+            }
+            var rid = row.prop_own_value(JsKey.str("id"))
+            var label = row.prop_own_value(JsKey.str("name")).as_str()
+            if rid.tag() == JS_STR {
+                label = "row " + js_json_stringify(rid)
+            }
+            emit_stderr_line(bin_name.clone() + ": disabling profile plugin " + label + ": " + conflict.as_str() + "\n")
+            blocked = true
+            i = i + 1
+            continue
+        }
+        var rname = row.prop_own_value(JsKey.str("name")).as_str()
+        var is_grp = (rgrp.tag() == JS_BOOL && rgrp.as_bool()) || rname == "cordis:group" || rname == "@deepseek-ai/cordis-plugin-group"
+        var rcfg = row.prop_own_value(JsKey.str("config"))
+        if is_grp && is_arr_val(rcfg.share()) {
+            if preflight_check_rows(ctx.share(), rcfg, base.clone(), bin_name.clone(), exemptions.share(), includes.share()) {
+                blocked = true
+            }
+        }
+        if rname != "cordis:include" && rname != "@deepseek-ai/cordis-plugin-include" {
+            i = i + 1
+            continue
+        }
+        var reached = included_conflicts_of(ctx.share(), row.share(), base.clone(), bin_name.clone(), exemptions.share(), includes.share())
+        if reached.tag() == JS_STR {
+            row.set_str("disabled", JsVal.of_bool(true))
+            if is_truthy(row.prop_own_value(JsKey.str("group"))) {
+                row.set_str("group", JsVal.of_bool(false))
+            }
+            var rid2 = row.prop_own_value(JsKey.str("id"))
+            var label2 = row.prop_own_value(JsKey.str("name")).as_str()
+            if rid2.tag() == JS_STR {
+                label2 = "row " + js_json_stringify(rid2)
+            }
+            emit_stderr_line(bin_name.clone() + ": disabling profile plugin " + label2 + ": " + reached.as_str() + "\n")
+            blocked = true
+        }
+        i = i + 1
+    }
+    return blocked
+}
+
+fn included_conflicts_of(ctx JsVal, row JsVal, base Str, bin_name Str, exemptions JsVal, includes JsVal) JsVal {
+    var cfg = row.prop_own_value(JsKey.str("config"))
+    if cfg.tag() != JS_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var cp_v = cfg.prop_own_value(JsKey.str("path"))
+    if cp_v.tag() != JS_STR {
+        return JsVal.of_undefined()
+    }
+    var cfg_path = cp_v.as_str()
+    var file_ext = vfs_extname(cfg_path.clone())
+    if file_ext != ".yml" && file_ext != ".yaml" && file_ext != ".json" {
+        return JsVal.of_undefined()
+    }
+    var requested = cfg_path.clone()
+    if !vfs_is_abs(cfg_path.clone()) {
+        requested = vfs_file_url_to_path(vfs_resolve_url(cfg_path, base))
+    }
+    var filename = requested.clone()
+    if vfs_exists(requested.clone()) {
+        filename = vfs_realpath_js(requested)
+    }
+    var seen_inc = includes.prop_own_value(JsKey.str(filename.clone()))
+    if seen_inc.tag() == JS_BOOL && seen_inc.as_bool() {
+        return JsVal.of_undefined()
+    }
+    includes.set_str(filename.clone(), JsVal.of_bool(true))
+
+    var data = JsVal.of_undefined()
+    var read_ok = true
+    try {
+        var txt = vfs_read_text(filename.clone())
+        if file_ext == ".json" {
+            data = js_json_parse(txt)
+        } else {
+            data = yaml_load_entry_list(txt)
+        }
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        var initial = cfg.prop_own_value(JsKey.str("initial"))
+        if err_code_of(tv) == "ENOENT" && initial.tag() != JS_UNDEFINED {
+            data = initial
+        } else {
+            read_ok = false
+        }
+    }
+    if !read_ok || !is_arr_val(data.share()) {
+        includes.set_str(filename, JsVal.of_bool(false))
+        return JsVal.of_undefined()
+    }
+    var patches = cfg.prop_own_value(JsKey.str("patches"))
+    var children = apply_entry_patches(data, patches, patch_warning(ctx.share()))
+    var hit = preflight_check_rows(ctx, children, vfs_path_to_file_url(filename.clone()), bin_name, exemptions, includes.share())
+    includes.set_str(filename.clone(), JsVal.of_bool(false))
+    if hit {
+        return JsVal.of_str("its included file " + filename + " reaches an incompatible plugin, and that file is never rewritten")
+    }
+    return JsVal.of_undefined()
+}
+
+/// Prepare profile or preset rows before the owning DSH caller passes them to Loader.
+pub fn prepare_profile_entries(ctx JsVal, entries JsVal, parent_url JsVal, bin_name JsVal) JsVal {
+    var bn = "dsh"
+    if bin_name.tag() == JS_STR {
+        bn = bin_name.as_str()
+    }
+    var rows = clone(entries)
+    var profile = ctx_get_service(ctx.share(), "profileContext")
+    if profile.tag() != JS_OBJECT {
+        return rows
+    }
+    if parent_url.tag() != JS_STR {
+        throw_plain_error("Error", "Profile compatibility preflight requires a resolution base")
+    }
+    var pdir = proxy_get(profile, JsKey.str("dir"), JsVal.of_undefined()).as_str()
+    var compat = read_profile_compatibility(pdir)
+    var warnings = compat.prop_own_value(JsKey.str("warnings"))
+    if is_arr_val(warnings.share()) {
+        var wi = 0
+        while wi < warnings.arr_len() {
+            emit_stderr_line(warnings.arr_get(wi).as_str() + "\n")
+            wi = wi + 1
+        }
+    }
+    var exemptions = compat.prop_own_value(JsKey.str("exemptions"))
+    var includes = JsVal.of_object()
+    var _blocked = preflight_check_rows(ctx, rows.share(), parent_url.as_str(), bn, exemptions, includes)
+    return rows
+}
+
+/// Apply compatibility policy to the complete patch composition over a profile's empty root.
+pub fn prepare_profile_patches(ctx JsVal, patches JsVal, parent_url Str, bin_name JsVal) JsVal {
+    var profile = ctx_get_service(ctx.share(), "profileContext")
+    if profile.tag() != JS_OBJECT {
+        return patches
+    }
+    var entries = apply_entry_patches(JsVal.of_array(), patches, patch_warning(ctx.share()))
+    var rows = prepare_profile_entries(ctx, entries, JsVal.of_str(parent_url), bin_name)
+    if rows.arr_len() == 0 {
+        return JsVal.of_array()
+    }
+    var patch = JsVal.of_object()
+    patch.set_str("insert", rows)
+    var out = JsVal.of_array()
+    out.arr_push(patch)
+    return out
+}

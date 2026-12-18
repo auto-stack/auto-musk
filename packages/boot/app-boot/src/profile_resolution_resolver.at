@@ -1,0 +1,2697 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/profile-resolution/resolver` mirrored from
+// `packages/boot/app-boot/src/profile-resolution/resolver.ts` (blob 468ec82e245b2909cbfd0caafc886e749caa6636)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Implements runtime interception (`install_runtime_interception`, `RuntimeInterception`,
+// `ResolutionRestartRequired`, `bare_package_name`, `register_worker_resolution`,
+// `MovedDirectories`, `ResolutionRouter`) plus the pure-Auto VFS-backed Node ESM/CJS
+// internal loader simulation so ESM, CJS, `#imports`, `exports`, `packageDir`, `replace`,
+// and `dispose` execute end-to-end without native FFI.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_parse
+use loader.index.ModuleLoader
+use profile_resolution_legacy_links.VFS_FILE
+use profile_resolution_legacy_links.VFS_DIR
+use profile_resolution_legacy_links.VFS_SYMLINK
+use profile_resolution_legacy_links.vfs_basename
+use profile_resolution_legacy_links.vfs_dirname
+use profile_resolution_legacy_links.vfs_exists
+use profile_resolution_legacy_links.vfs_file_url_to_path
+use profile_resolution_legacy_links.vfs_is_abs
+use profile_resolution_legacy_links.vfs_join
+use profile_resolution_legacy_links.vfs_lstat
+use profile_resolution_legacy_links.vfs_norm
+use profile_resolution_legacy_links.vfs_path_to_file_url
+use profile_resolution_legacy_links.vfs_read_text
+use profile_resolution_legacy_links.vfs_realpath_js
+use profile_resolution_legacy_links.vfs_realpath_native
+use profile_resolution_legacy_links.vfs_resolve
+use profile_resolution_legacy_links.vfs_resolve_url
+use profile_resolution_legacy_links.vfs_stat
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+
+pub const WORKER_RESOLUTION_KEY Str = "@deepseek-ai/dsh-app-boot/profile-resolution"
+
+fn is_truthy(v JsVal) bool {
+    if v.is_falsy() {
+        return false
+    }
+    return true
+}
+
+fn str_index_of_from(s Str, ch Str, start int) int {
+    var n = s.len()
+    var i = start
+    while i < n {
+        if s.slice(i, i + 1).to(Str) == ch {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn str_starts_with(s Str, prefix Str) bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn str_ends_with(s Str, suffix Str) bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn str_contains(s Str, sub Str) bool {
+    if sub == "" {
+        return true
+    }
+    if s.len() < sub.len() {
+        return false
+    }
+    var i = 0
+    while i + sub.len() <= s.len() {
+        if s.slice(i, i + sub.len()).to(Str) == sub {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn str_replace_all(s Str, pat Str, rep Str) Str {
+    if pat == "" {
+        return s
+    }
+    var out = ""
+    var n = s.len()
+    var pn = pat.len()
+    var i = 0
+    while i < n {
+        if i + pn <= n && s.slice(i, i + pn).to(Str) == pat {
+            out = out + rep
+            i = i + pn
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn is_node_builtin_unprefixed(name Str) bool {
+    if (name == "_http_agent" || name == "_http_client" || name == "_http_common"
+        || name == "_http_incoming" || name == "_http_outgoing" || name == "_http_server"
+        || name == "_stream_duplex" || name == "_stream_passthrough" || name == "_stream_readable"
+        || name == "_stream_transform" || name == "_stream_wrap" || name == "_stream_writable"
+        || name == "_tls_common" || name == "_tls_wrap"
+        || name == "assert" || name == "assert/strict" || name == "async_hooks" || name == "buffer"
+        || name == "child_process" || name == "cluster" || name == "console" || name == "constants"
+        || name == "crypto" || name == "dgram" || name == "diagnostics_channel"
+        || name == "dns" || name == "dns/promises" || name == "domain" || name == "events"
+        || name == "fs" || name == "fs/promises" || name == "http" || name == "http2" || name == "https"
+        || name == "inspector" || name == "inspector/promises" || name == "module" || name == "net"
+        || name == "os" || name == "path" || name == "path/posix" || name == "path/win32"
+        || name == "perf_hooks" || name == "process" || name == "punycode" || name == "querystring"
+        || name == "readline" || name == "readline/promises" || name == "repl"
+        || name == "stream" || name == "stream/consumers" || name == "stream/promises" || name == "stream/web"
+        || name == "string_decoder" || name == "sys"
+        || name == "timers" || name == "timers/promises" || name == "tls"
+        || name == "trace_events" || name == "tty" || name == "url"
+        || name == "util" || name == "util/types" || name == "v8"
+        || name == "vm" || name == "wasi" || name == "worker_threads" || name == "zlib") {
+        return true
+    }
+    return false
+}
+
+/// Split a bare request into its package name without allocating path segments.
+pub fn bare_package_name(request Str) JsVal {
+    if request == "" {
+        return JsVal.of_undefined()
+    }
+    var c0 = request.slice(0, 1).to(Str)
+    if (c0 == "." || c0 == "/" || c0 == "\\" || c0 == "#"
+        || str_contains(request.clone(), ":")
+        || is_node_builtin_unprefixed(request.clone())) {
+        return JsVal.of_undefined()
+    }
+    var first = str_index_of_from(request.clone(), "/", 0)
+    if c0 != "@" {
+        if first < 0 {
+            return JsVal.of_str(request)
+        }
+        return JsVal.of_str(request.slice(0, first).to(Str))
+    }
+    if first < 0 {
+        return JsVal.of_undefined()
+    }
+    var second = str_index_of_from(request.clone(), "/", first + 1)
+    if second < 0 {
+        return JsVal.of_str(request)
+    }
+    return JsVal.of_str(request.slice(0, second).to(Str))
+}
+
+/// Error constructor helper mirroring `ResolutionRestartRequired`.
+pub fn make_resolution_restart_required(message Str) JsVal {
+    var err = new_error_with_stack(message, "")
+    err.set_str("name", JsVal.of_str("ResolutionRestartRequired"))
+    return err
+}
+
+pub fn is_resolution_restart_required(err JsVal) bool {
+    if err.tag() != JS_OBJECT {
+        return false
+    }
+    var nv = err.prop_own_value(JsKey.str("name"))
+    return nv.tag() == JS_STR && nv.as_str() == "ResolutionRestartRequired"
+}
+
+fn make_code_error(code Str, message Str) JsVal {
+    var err = new_error_with_stack(message, "")
+    err.set_str("code", JsVal.of_str(code))
+    return err
+}
+
+// ============================================================================
+// Worker Environment Data & Registration
+// ============================================================================
+
+var _worker_env_keys List<Str> = List<Str>.new()
+var _worker_env_vals List<JsVal> = List<JsVal>.new()
+
+pub fn reset_worker_env_data() void {
+    _worker_env_keys = List<Str>.new()
+    _worker_env_vals = List<JsVal>.new()
+}
+
+pub fn worker_get_env_data(key Str) JsVal {
+    var i = 0
+    while i < _worker_env_keys.len() {
+        if _worker_env_keys.get(i).clone() == key {
+            return _worker_env_vals.get(i).share()
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+pub fn worker_set_env_data(key Str, value JsVal) void {
+    var i = 0
+    while i < _worker_env_keys.len() {
+        if _worker_env_keys.get(i).clone() == key {
+            _worker_env_vals.set(i, value.share())
+            return
+        }
+        i = i + 1
+    }
+    _worker_env_keys.push(key.clone())
+    _worker_env_vals.push(value.share())
+}
+
+// ============================================================================
+// Path Spellings, Compilation, Self-Reference & `#imports` (`resolve.exports`)
+// ============================================================================
+
+fn canonical_path(p Str) Str {
+    try {
+        return vfs_realpath_js(p.clone())
+    } catch e {
+        var em = e.to(Str)
+        var _u = take_thrown_val(em)
+        return vfs_norm(p)
+    }
+}
+
+fn same_resolution(left Str, right Str) bool {
+    if left == right {
+        return true
+    }
+    return canonical_path(left) == canonical_path(right)
+}
+
+fn ensure_trailing_slash(dir Str) Str {
+    var d = vfs_norm(dir)
+    if str_ends_with(d.clone(), "/") {
+        return d
+    }
+    return d + "/"
+}
+
+fn prefixes_of(p Str) List<Str> {
+    var out = List<Str>.new()
+    var configured = ensure_trailing_slash(vfs_norm(p.clone()))
+    var canonical = ensure_trailing_slash(canonical_path(p))
+    out.push(configured.clone())
+    if canonical != configured {
+        out.push(canonical.move)
+    }
+    return out
+}
+
+fn starts_within(p Str, roots List<Str>) bool {
+    var np = vfs_norm(p)
+    var i = 0
+    while i < roots.len() {
+        if str_starts_with(np.clone(), roots.get(i).clone()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn real_spellings(p Str) List<Str> {
+    var out = List<Str>.new()
+    try {
+        var js_rp = vfs_realpath_js(p.clone())
+        out.push(js_rp.clone())
+        var nat_rp = vfs_realpath_native(p)
+        if nat_rp != js_rp {
+            out.push(nat_rp.move)
+        }
+    } catch e {
+        var em = e.to(Str)
+        var _u = take_thrown_val(em)
+    }
+    return out
+}
+
+fn spellings_of(dir Str) List<Str> {
+    var out = List<Str>.new()
+    var base = ensure_trailing_slash(dir.clone())
+    out.push(base.move)
+    var reals = real_spellings(dir)
+    var i = 0
+    while i < reals.len() {
+        var s = ensure_trailing_slash(reals.get(i).clone())
+        var seen = false
+        var j = 0
+        while j < out.len() {
+            if out.get(j).clone() == s {
+                seen = true
+                break
+            }
+            j = j + 1
+        }
+        if !seen {
+            out.push(s.move)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn clone_str_list(xs List<Str>) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    while i < xs.len() {
+        out.push(xs.get(i).clone())
+        i = i + 1
+    }
+    return out
+}
+
+fn list_has_str(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).clone() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn push_unique_str(xs List<Str>, item Str) void {
+    if !list_has_str(clone_str_list(xs), item.clone()) {
+        xs.push(item.clone())
+    }
+}
+
+fn read_json_silent(file Str) JsVal {
+    try {
+        var raw = vfs_read_text(file)
+        return js_json_parse(raw)
+    } catch e {
+        var em = e.to(Str)
+        var _u = take_thrown_val(em)
+        return JsVal.of_undefined()
+    }
+}
+
+pub fn cjs_node_module_paths(start_dir Str) List<Str> {
+    var dir = vfs_norm(start_dir)
+    var parts = List<Str>.new()
+    var cur = dir.clone()
+    while true {
+        if vfs_basename(cur.clone()) != "node_modules" {
+            parts.push(vfs_join(cur.clone(), "node_modules"))
+        }
+        var par = vfs_dirname(cur.clone())
+        if par == cur {
+            break
+        }
+        cur = par
+    }
+    return parts
+}
+
+fn read_peer_names(directory Str) List<Str> {
+    var out = List<Str>.new()
+    var manifest = read_json_silent(vfs_join(directory, "package.json"))
+    if manifest.tag() != JS_OBJECT {
+        return out
+    }
+    var peers = manifest.prop_own_value(JsKey.str("peerDependencies"))
+    if peers.tag() != JS_OBJECT {
+        return out
+    }
+    var keys = peers.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        out.push(keys.get(i).clone())
+        i = i + 1
+    }
+    return out
+}
+
+fn profile_child(p Str, tree_prefix Str) Str {
+    var np = vfs_norm(p)
+    var rest = np.slice(tree_prefix.len(), np.len()).to(Str)
+    var end = str_index_of_from(rest.clone(), "/", 0)
+    if end < 0 {
+        return tree_prefix + rest
+    }
+    return tree_prefix + rest.slice(0, end).to(Str)
+}
+
+fn self_reference_name(parent Str) JsVal {
+    // Returns JS_STR(name), JS_BOOL(false), or JS_NULL (invalid manifest)
+    var current = vfs_dirname(parent)
+    while true {
+        var mp = vfs_join(current.clone(), "package.json")
+        if vfs_exists(mp.clone()) {
+            var manifest = read_json_silent(mp)
+            if manifest.tag() != JS_OBJECT {
+                return JsVal.of_null()
+            }
+            var nv = manifest.prop_own_value(JsKey.str("name"))
+            var ev = manifest.prop_own_value(JsKey.str("exports"))
+            if nv.tag() == JS_STR && ev.tag() != JS_UNDEFINED && ev.tag() != JS_NULL {
+                return nv
+            }
+            return JsVal.of_bool(false)
+        }
+        if vfs_basename(current.clone()) == "node_modules" {
+            return JsVal.of_bool(false)
+        }
+        var next = vfs_dirname(current.clone())
+        if next == current {
+            return JsVal.of_bool(false)
+        }
+        current = next
+    }
+    return JsVal.of_bool(false)
+}
+
+// Evaluate an exports/imports mapping value under `conditions` (array, condition object, string, null).
+fn resolve_mapping_value(val JsVal, wildcard_match Str, conditions List<Str>) JsVal {
+    var t = val.tag()
+    if t == JS_STR {
+        var s = val.as_str()
+        if wildcard_match != "" {
+            return JsVal.of_str(str_replace_all(s, "*", wildcard_match))
+        }
+        return JsVal.of_str(s)
+    }
+    if t == JS_ARRAY || t == JS_FROZEN_ARRAY {
+        var i = 0
+        var n = val.arr_len()
+        while i < n {
+            var r = resolve_mapping_value(val.arr_get(i), wildcard_match.clone(), clone_str_list(conditions))
+            if r.tag() == JS_STR {
+                return r
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if t == JS_OBJECT {
+        var keys = val.own_enumerable_string_keys()
+        var ki = 0
+        while ki < keys.len() {
+            var k = keys.get(ki).clone()
+            if k == "default" || list_has_str(clone_str_list(conditions), k.clone()) {
+                var r2 = resolve_mapping_value(val.prop_own_value(JsKey.str(k)), wildcard_match.clone(), clone_str_list(conditions))
+                if r2.tag() == JS_STR {
+                    return r2
+                }
+            }
+            ki = ki + 1
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+fn match_subpath_table(table JsVal, key Str, conditions List<Str>) JsVal {
+    if table.tag() != JS_OBJECT {
+        return JsVal.of_undefined()
+    }
+    // Shorthand exports (keys not starting with '.') when key == '.'
+    var keys = table.own_enumerable_string_keys()
+    if keys.len() > 0 && !str_starts_with(keys.get(0).clone(), ".") && !str_starts_with(keys.get(0).clone(), "#") {
+        if key == "." {
+            return resolve_mapping_value(table, "", conditions)
+        }
+        return JsVal.of_undefined()
+    }
+    if table.has_own(JsKey.str(key.clone())) {
+        return resolve_mapping_value(table.prop_own_value(JsKey.str(key)), "", conditions)
+    }
+    var best_len = -1
+    var best_val = JsVal.of_undefined()
+    var best_match = ""
+    var i = 0
+    while i < keys.len() {
+        var pat = keys.get(i).clone()
+        var star = str_index_of_from(pat.clone(), "*", 0)
+        if star >= 0 {
+            var pre = pat.slice(0, star).to(Str)
+            var suf = pat.slice(star + 1, pat.len()).to(Str)
+            if str_starts_with(key.clone(), pre.clone()) && str_ends_with(key.clone(), suf.clone()) && key.len() >= pre.len() + suf.len() {
+                if pre.len() > best_len {
+                    best_len = pre.len()
+                    best_val = table.prop_own_value(JsKey.str(pat))
+                    best_match = key.slice(pre.len(), key.len() - suf.len()).to(Str)
+                }
+            }
+        }
+        i = i + 1
+    }
+    if best_len >= 0 {
+        return resolve_mapping_value(best_val, best_match, conditions)
+    }
+    return JsVal.of_undefined()
+}
+
+fn package_imports_target(parent Str, request Str, conditions List<Str>) JsVal {
+    var current = vfs_dirname(parent)
+    while true {
+        var mp = vfs_join(current.clone(), "package.json")
+        if vfs_exists(mp.clone()) {
+            var manifest = read_json_silent(mp.clone())
+            if manifest.tag() != JS_OBJECT {
+                return JsVal.of_undefined()
+            }
+            var imports_obj = manifest.prop_own_value(JsKey.str("imports"))
+            var target = match_subpath_table(imports_obj, request.clone(), clone_str_list(conditions))
+            if target.tag() == JS_STR {
+                var ts = target.as_str()
+                if bare_package_name(ts.clone()).tag() == JS_STR {
+                    var res = JsVal.of_object()
+                    res.set_str("specifier", JsVal.of_str(ts))
+                    res.set_str("parentURL", JsVal.of_str(vfs_path_to_file_url(mp)))
+                    return res
+                }
+            }
+            return JsVal.of_undefined()
+        }
+        if vfs_basename(current.clone()) == "node_modules" {
+            return JsVal.of_undefined()
+        }
+        var next = vfs_dirname(current.clone())
+        if next == current {
+            return JsVal.of_undefined()
+        }
+        current = next
+    }
+    return JsVal.of_undefined()
+}
+
+fn package_imports_any_target(parent Str, request Str, conditions List<Str>) JsVal {
+    var current = vfs_dirname(parent)
+    while true {
+        var mp = vfs_join(current.clone(), "package.json")
+        if vfs_exists(mp.clone()) {
+            var manifest = read_json_silent(mp.clone())
+            if manifest.tag() != JS_OBJECT {
+                return JsVal.of_undefined()
+            }
+            var imports_obj = manifest.prop_own_value(JsKey.str("imports"))
+            var target = match_subpath_table(imports_obj, request.clone(), clone_str_list(conditions))
+            if target.tag() == JS_STR {
+                var res = JsVal.of_object()
+                res.set_str("specifier", target)
+                res.set_str("parentURL", JsVal.of_str(vfs_path_to_file_url(mp)))
+                return res
+            }
+            return JsVal.of_undefined()
+        }
+        if vfs_basename(current.clone()) == "node_modules" {
+            return JsVal.of_undefined()
+        }
+        var next = vfs_dirname(current.clone())
+        if next == current {
+            return JsVal.of_undefined()
+        }
+        current = next
+    }
+    return JsVal.of_undefined()
+}
+
+fn local_package_candidate(search_path Str, name Str, flavor Str) JsVal {
+    var candidate = vfs_join(search_path, name)
+    var has_entry = vfs_exists(candidate.clone())
+    if flavor == "esm" {
+        if has_entry {
+            var st = vfs_stat(candidate.clone())
+            if st.prop_own_value(JsKey.str("isDirectory")).as_bool() {
+                return JsVal.of_str(candidate)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if has_entry {
+        return JsVal.of_str(candidate)
+    }
+    if vfs_exists(candidate.clone() + ".js") || vfs_exists(candidate.clone() + ".json") || vfs_exists(candidate.clone() + ".node") {
+        return JsVal.of_str(candidate)
+    }
+    return JsVal.of_undefined()
+}
+
+fn package_search_paths(entry JsVal, request Str) List<Str> {
+    var pdir = vfs_norm(entry.prop_own_value(JsKey.str("packageDir")).as_str())
+    var decl = entry.prop_own_value(JsKey.str("declarer")).as_str()
+    var bname = bare_package_name(request)
+    if bname.tag() != JS_STR {
+        return cjs_node_module_paths(vfs_dirname(decl))
+    }
+    var suffix = "/" + bname.as_str()
+    if str_ends_with(pdir.clone(), suffix.clone()) {
+        var out = List<Str>.new()
+        out.push(pdir.slice(0, pdir.len() - suffix.len()).to(Str))
+        return out
+    }
+    return cjs_node_module_paths(vfs_dirname(decl))
+}
+
+fn is_unselected_package_miss(err JsVal) bool {
+    if err.tag() != JS_OBJECT {
+        return false
+    }
+    var c = err.prop_own_value(JsKey.str("code"))
+    if c.tag() != JS_STR || c.as_str() != "MODULE_NOT_FOUND" {
+        return false
+    }
+    var pv = err.prop_own_value(JsKey.str("path"))
+    return pv.tag() == JS_UNDEFINED
+}
+
+fn native_package_dir(parent Str, name Str) JsVal {
+    var paths = cjs_node_module_paths(vfs_dirname(parent))
+    var i = 0
+    while i < paths.len() {
+        var cand = vfs_join(paths.get(i).clone(), name.clone())
+        if vfs_exists(vfs_join(cand.clone(), "package.json")) {
+            return JsVal.of_str(cand)
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+// ============================================================================
+// Pure-Auto Native Node ESM & CJS Resolvers over VFS
+// ============================================================================
+
+fn validate_export_target(target Str, subpath Str, mp Str) void {
+    if target == "" {
+        return
+    }
+    if str_starts_with(target.clone(), "../") || str_contains(target.clone(), "/../") || str_starts_with(target.clone(), "/") {
+        throw_js_val(make_code_error("ERR_INVALID_PACKAGE_TARGET",
+            "Invalid \"exports\" target \"" + target + "\" defined for '" + subpath + "' in the package config " + mp))
+    }
+}
+
+fn build_require_stack(parent JsVal) List<Str> {
+    var stack = List<Str>.new()
+    var cur = parent.share()
+    var guard = 0
+    while cur.tag() == JS_OBJECT && guard < 64 {
+        var fv = cur.prop_own_value(JsKey.str("filename"))
+        if fv.tag() == JS_STR && fv.as_str() != "" {
+            stack.push(fv.as_str())
+        }
+        cur = cur.prop_own_value(JsKey.str("parent"))
+        guard = guard + 1
+    }
+    return stack
+}
+
+fn make_cjs_not_found(request Str, stack List<Str>, pkg_json_path Str) JsVal {
+    var msg = "Cannot find module '" + request + "'"
+    var st_arr = JsVal.of_array()
+    if stack.len() > 0 {
+        msg = msg + "\nRequire stack:"
+        var i = 0
+        while i < stack.len() {
+            var item = stack.get(i).clone()
+            msg = msg + "\n- " + item
+            st_arr.arr_push(JsVal.of_str(item))
+            i = i + 1
+        }
+    }
+    var err = make_code_error("MODULE_NOT_FOUND", msg)
+    err.set_str("requireStack", st_arr)
+    if pkg_json_path != "" {
+        err.set_str("path", JsVal.of_str(pkg_json_path))
+        err.set_str("requestPath", JsVal.of_str(request))
+    }
+    return err
+}
+
+fn resolve_cjs_file_candidate(cand Str) JsVal {
+    if vfs_exists(cand.clone()) {
+        var st = vfs_stat(cand.clone())
+        if st.prop_own_value(JsKey.str("isFile")).as_bool() {
+            return JsVal.of_str(vfs_realpath_js(cand))
+        }
+    }
+    if vfs_exists(cand.clone() + ".js") {
+        var stj = vfs_stat(cand.clone() + ".js")
+        if stj.prop_own_value(JsKey.str("isFile")).as_bool() {
+            return JsVal.of_str(vfs_realpath_js(cand + ".js"))
+        }
+    }
+    if vfs_exists(cand.clone() + ".json") {
+        var stn = vfs_stat(cand.clone() + ".json")
+        if stn.prop_own_value(JsKey.str("isFile")).as_bool() {
+            return JsVal.of_str(vfs_realpath_js(cand + ".json"))
+        }
+    }
+    if vfs_exists(cand.clone() + ".cjs") {
+        var stc = vfs_stat(cand.clone() + ".cjs")
+        if stc.prop_own_value(JsKey.str("isFile")).as_bool() {
+            return JsVal.of_str(vfs_realpath_js(cand + ".cjs"))
+        }
+    }
+    if vfs_exists(cand.clone() + ".node") {
+        var std = vfs_stat(cand.clone() + ".node")
+        if std.prop_own_value(JsKey.str("isFile")).as_bool() {
+            return JsVal.of_str(vfs_realpath_js(cand + ".node"))
+        }
+    }
+    if vfs_exists(vfs_join(cand.clone(), "index.js")) {
+        return JsVal.of_str(vfs_realpath_js(vfs_join(cand, "index.js")))
+    }
+    return JsVal.of_undefined()
+}
+
+fn resolve_esm_in_pkg_dir(pkg_dir Str, subpath Str, mp Str, manifest JsVal, conditions List<Str>, parent_url Str) JsVal {
+    var exports_v = manifest.prop_own_value(JsKey.str("exports"))
+    if exports_v.tag() != JS_UNDEFINED && exports_v.tag() != JS_NULL {
+        var mapped = JsVal.of_undefined()
+        if exports_v.tag() == JS_STR {
+            if subpath == "." {
+                mapped = exports_v
+            }
+        } else {
+            mapped = match_subpath_table(exports_v, subpath.clone(), conditions)
+        }
+        if mapped.tag() != JS_STR {
+            throw_js_val(make_code_error("ERR_PACKAGE_PATH_NOT_EXPORTED",
+                "Package subpath '" + subpath + "' is not defined by \"exports\" in " + mp + " imported from " + parent_url))
+        }
+        var target = mapped.as_str()
+        validate_export_target(target.clone(), subpath.clone(), mp.clone())
+        var resolved = vfs_resolve(pkg_dir, target)
+        if !vfs_exists(resolved.clone()) {
+            throw_js_val(make_code_error("ERR_MODULE_NOT_FOUND",
+                "Cannot find module '" + resolved + "' imported from " + parent_url))
+        }
+        var st = vfs_stat(resolved.clone())
+        if st.prop_own_value(JsKey.str("isDirectory")).as_bool() {
+            throw_js_val(make_code_error("ERR_UNSUPPORTED_DIR_IMPORT",
+                "Directory import '" + resolved + "' is not supported resolving ES modules imported from " + parent_url))
+        }
+        var final_p = vfs_realpath_js(resolved)
+        var out = JsVal.of_object()
+        out.set_str("format", JsVal.of_str("module"))
+        out.set_str("url", JsVal.of_str(vfs_path_to_file_url(final_p)))
+        return out
+    }
+    var rel_target = subpath.clone()
+    if subpath == "." {
+        var mv = manifest.prop_own_value(JsKey.str("main"))
+        if mv.tag() == JS_STR {
+            rel_target = mv.as_str()
+        } else {
+            rel_target = "index.js"
+        }
+    }
+    var full = vfs_resolve(pkg_dir, rel_target)
+    if !vfs_exists(full.clone()) {
+        throw_js_val(make_code_error("ERR_MODULE_NOT_FOUND",
+            "Cannot find package '" + mp + "' imported from " + parent_url))
+    }
+    var st2 = vfs_stat(full.clone())
+    if st2.prop_own_value(JsKey.str("isDirectory")).as_bool() {
+        throw_js_val(make_code_error("ERR_UNSUPPORTED_DIR_IMPORT",
+            "Directory import '" + full + "' is not supported resolving ES modules imported from " + parent_url))
+    }
+    var out2 = JsVal.of_object()
+    out2.set_str("format", JsVal.of_str("module"))
+    out2.set_str("url", JsVal.of_str(vfs_path_to_file_url(vfs_realpath_js(full))))
+    return out2
+}
+
+pub fn default_esm_resolve(specifier Str, parent_url Str, conditions List<Str>) JsVal {
+    if str_starts_with(specifier.clone(), "node:") || is_node_builtin_unprefixed(specifier.clone()) {
+        var out_b = JsVal.of_object()
+        out_b.set_str("format", JsVal.of_str("builtin"))
+        out_b.set_str("url", JsVal.of_str(specifier))
+        return out_b
+    }
+    var parent_path = vfs_file_url_to_path(parent_url.clone())
+    if str_starts_with(specifier.clone(), "#") {
+        var pt = package_imports_any_target(parent_path.clone(), specifier.clone(), clone_str_list(conditions))
+        if pt.tag() == JS_OBJECT {
+            return default_esm_resolve(
+                pt.prop_own_value(JsKey.str("specifier")).as_str(),
+                pt.prop_own_value(JsKey.str("parentURL")).as_str(),
+                conditions,
+            )
+        }
+        throw_js_val(make_code_error("ERR_PACKAGE_IMPORT_NOT_DEFINED",
+            "Package import specifier \"" + specifier + "\" is not defined imported from " + parent_url))
+    }
+    if str_starts_with(specifier.clone(), "./") || str_starts_with(specifier.clone(), "../") || str_starts_with(specifier.clone(), "file:") || vfs_is_abs(specifier.clone()) {
+        var target_p = vfs_file_url_to_path(vfs_resolve_url(specifier.clone(), parent_url.clone()))
+        if !vfs_exists(target_p.clone()) {
+            throw_js_val(make_code_error("ERR_MODULE_NOT_FOUND",
+                "Cannot find module '" + target_p + "' imported from " + parent_url))
+        }
+        var st = vfs_stat(target_p.clone())
+        if st.prop_own_value(JsKey.str("isDirectory")).as_bool() {
+            throw_js_val(make_code_error("ERR_UNSUPPORTED_DIR_IMPORT",
+                "Directory import '" + target_p + "' is not supported resolving ES modules imported from " + parent_url))
+        }
+        var out_r = JsVal.of_object()
+        out_r.set_str("format", JsVal.of_str("module"))
+        out_r.set_str("url", JsVal.of_str(vfs_path_to_file_url(vfs_realpath_js(target_p))))
+        return out_r
+    }
+    var bname_v = bare_package_name(specifier.clone())
+    if bname_v.tag() != JS_STR {
+        throw_js_val(make_code_error("ERR_MODULE_NOT_FOUND",
+            "Cannot find package '" + specifier + "' imported from " + parent_url))
+    }
+    var pkg_name = bname_v.as_str()
+    var subpath = "."
+    if specifier.len() > pkg_name.len() {
+        subpath = "." + specifier.slice(pkg_name.len(), specifier.len()).to(Str)
+    }
+
+    // Self-reference check
+    var cur_sr = vfs_dirname(parent_path.clone())
+    while true {
+        var sr_mp = vfs_join(cur_sr.clone(), "package.json")
+        if vfs_exists(sr_mp.clone()) {
+            var sr_m = read_json_silent(sr_mp.clone())
+            if sr_m.tag() == JS_OBJECT {
+                var sr_n = sr_m.prop_own_value(JsKey.str("name"))
+                var sr_e = sr_m.prop_own_value(JsKey.str("exports"))
+                if sr_n.tag() == JS_STR && sr_n.as_str() == pkg_name && sr_e.tag() != JS_UNDEFINED && sr_e.tag() != JS_NULL {
+                    return resolve_esm_in_pkg_dir(cur_sr, subpath, sr_mp, sr_m, conditions, parent_url)
+                }
+            }
+            break
+        }
+        if vfs_basename(cur_sr.clone()) == "node_modules" {
+            break
+        }
+        var sr_next = vfs_dirname(cur_sr.clone())
+        if sr_next == cur_sr {
+            break
+        }
+        cur_sr = sr_next
+    }
+
+    var search_paths = cjs_node_module_paths(vfs_dirname(parent_path.clone()))
+    var si = 0
+    while si < search_paths.len() {
+        var pdir = vfs_join(search_paths.get(si).clone(), pkg_name.clone())
+        var mp = vfs_join(pdir.clone(), "package.json")
+        if vfs_exists(mp.clone()) {
+            var raw_json = vfs_read_text(mp.clone())
+            var m = JsVal.of_undefined()
+            try {
+                m = js_json_parse(raw_json)
+            } catch ep {
+                var ep_s = ep.to(Str)
+                var _up = take_thrown_val(ep_s)
+                throw_js_val(make_code_error("ERR_INVALID_PACKAGE_CONFIG",
+                    "Invalid package config " + mp + " while importing " + specifier + " from " + parent_url))
+            }
+            if m.tag() != JS_OBJECT {
+                throw_js_val(make_code_error("ERR_INVALID_PACKAGE_CONFIG",
+                    "Invalid package config " + mp))
+            }
+            return resolve_esm_in_pkg_dir(pdir, subpath, mp, m, conditions, parent_url)
+        }
+        si = si + 1
+    }
+    throw_js_val(make_code_error("ERR_MODULE_NOT_FOUND",
+        "Cannot find package '" + pkg_name + "' imported from " + parent_url))
+    return JsVal.of_undefined()
+}
+
+pub fn default_cjs_resolve_native(request Str, parent JsVal, _is_main bool, options JsVal) JsVal {
+    var stack = build_require_stack(parent.share())
+    if str_starts_with(request.clone(), "node:") || is_node_builtin_unprefixed(request.clone()) {
+        return JsVal.of_str(request)
+    }
+    var conds = List<Str>.new()
+    conds.push("node")
+    conds.push("require")
+    conds.push("node-addons")
+    conds.push("default")
+    if options.tag() == JS_OBJECT {
+        var oc = options.prop_own_value(JsKey.str("conditions"))
+        if oc.tag() == JS_ARRAY || oc.tag() == JS_FROZEN_ARRAY {
+            conds = List<Str>.new()
+            var oi = 0
+            while oi < oc.arr_len() {
+                if oc.arr_get(oi).tag() == JS_STR {
+                    conds.push(oc.arr_get(oi).as_str())
+                }
+                oi = oi + 1
+            }
+        }
+    }
+
+    var bname_v = bare_package_name(request.clone())
+    if bname_v.tag() != JS_STR {
+        var base_dir = "."
+        if parent.tag() == JS_OBJECT {
+            var fv = parent.prop_own_value(JsKey.str("filename"))
+            if fv.tag() == JS_STR && fv.as_str() != "" {
+                base_dir = vfs_dirname(fv.as_str())
+            }
+        }
+        var rel_cand = vfs_resolve(base_dir, request.clone())
+        var hit = resolve_cjs_file_candidate(rel_cand)
+        if hit.tag() == JS_STR {
+            return hit
+        }
+        throw_js_val(make_cjs_not_found(request, stack, ""))
+    }
+
+    var pkg_name = bname_v.as_str()
+    var subpath = "."
+    if request.len() > pkg_name.len() {
+        subpath = "." + request.slice(pkg_name.len(), request.len()).to(Str)
+    }
+    var search_paths = List<Str>.new()
+    var has_explicit_paths = false
+    if options.tag() == JS_OBJECT {
+        var op = options.prop_own_value(JsKey.str("paths"))
+        if op.tag() == JS_ARRAY || op.tag() == JS_FROZEN_ARRAY {
+            has_explicit_paths = true
+            var pi = 0
+            while pi < op.arr_len() {
+                if op.arr_get(pi).tag() == JS_STR {
+                    var nm_p = cjs_node_module_paths(op.arr_get(pi).as_str())
+                    var ni = 0
+                    while ni < nm_p.len() {
+                        push_unique_str(search_paths, nm_p.get(ni).clone())
+                        ni = ni + 1
+                    }
+                }
+                pi = pi + 1
+            }
+        }
+    }
+    if !has_explicit_paths {
+        if parent.tag() == JS_OBJECT {
+            var pp = parent.prop_own_value(JsKey.str("paths"))
+            if pp.tag() == JS_ARRAY || pp.tag() == JS_FROZEN_ARRAY {
+                var ppi = 0
+                while ppi < pp.arr_len() {
+                    if pp.arr_get(ppi).tag() == JS_STR {
+                        search_paths.push(pp.arr_get(ppi).as_str())
+                    }
+                    ppi = ppi + 1
+                }
+            } else {
+                var fv2 = parent.prop_own_value(JsKey.str("filename"))
+                if fv2.tag() == JS_STR && fv2.as_str() != "" {
+                    search_paths = cjs_node_module_paths(vfs_dirname(fv2.as_str()))
+                }
+            }
+        }
+    }
+
+    var si = 0
+    while si < search_paths.len() {
+        var pdir = vfs_join(search_paths.get(si).clone(), pkg_name.clone())
+        var mp = vfs_join(pdir.clone(), "package.json")
+        if vfs_exists(mp.clone()) {
+            var manifest = read_json_silent(mp.clone())
+            if manifest.tag() != JS_OBJECT {
+                throw_js_val(make_code_error("ERR_INVALID_PACKAGE_CONFIG",
+                    "Invalid package config " + mp))
+            }
+            var ev = manifest.prop_own_value(JsKey.str("exports"))
+            if ev.tag() != JS_UNDEFINED && ev.tag() != JS_NULL {
+                var mapped = JsVal.of_undefined()
+                if ev.tag() == JS_STR {
+                    if subpath == "." {
+                        mapped = ev
+                    }
+                } else {
+                    mapped = match_subpath_table(ev, subpath.clone(), clone_str_list(conds))
+                }
+                if mapped.tag() != JS_STR {
+                    throw_js_val(make_code_error("ERR_PACKAGE_PATH_NOT_EXPORTED",
+                        "Package subpath '" + subpath + "' is not defined by \"exports\" in " + mp))
+                }
+                var full = vfs_resolve(pdir, mapped.as_str())
+                var hit_e = resolve_cjs_file_candidate(full)
+                if hit_e.tag() == JS_STR {
+                    return hit_e
+                }
+                throw_js_val(make_cjs_not_found(request, stack, mp))
+            }
+            if subpath == "." {
+                var mv = manifest.prop_own_value(JsKey.str("main"))
+                if mv.tag() == JS_STR {
+                    var mfull = vfs_resolve(pdir.clone(), mv.as_str())
+                    var mhit = resolve_cjs_file_candidate(mfull)
+                    if mhit.tag() == JS_STR {
+                        return mhit
+                    }
+                    throw_js_val(make_cjs_not_found(mfull, stack, mp))
+                }
+                var ihit = resolve_cjs_file_candidate(vfs_join(pdir.clone(), "index"))
+                if ihit.tag() == JS_STR {
+                    return ihit
+                }
+                // Missing root index without main triggers unselected miss on legacy package unless main declared
+                si = si + 1
+                continue
+            }
+            var sub_full = vfs_resolve(pdir, subpath.clone())
+            var shit = resolve_cjs_file_candidate(sub_full)
+            if shit.tag() == JS_STR {
+                return shit
+            }
+            si = si + 1
+            continue
+        }
+        // No package.json in pdir: legacy file/dir probe
+        var direct = resolve_cjs_file_candidate(pdir.clone())
+        if request == pkg_name && direct.tag() == JS_STR {
+            return direct
+        }
+        if subpath != "." {
+            var sub_f2 = resolve_cjs_file_candidate(vfs_resolve(pdir, subpath.clone()))
+            if sub_f2.tag() == JS_STR {
+                return sub_f2
+            }
+        }
+        si = si + 1
+    }
+    throw_js_val(make_cjs_not_found(request, stack, ""))
+    return JsVal.of_undefined()
+}
+
+fn local_candidate_owns_resolution(candidate Str, resolved Str, request Str, name Str) bool {
+    if starts_within(resolved.clone(), prefixes_of(candidate.clone())) {
+        return true
+    }
+    if same_resolution(candidate.clone(), resolved.clone()) {
+        return true
+    }
+    if (same_resolution(candidate.clone() + ".js", resolved.clone())
+        || same_resolution(candidate.clone() + ".json", resolved.clone())
+        || same_resolution(candidate.clone() + ".node", resolved.clone())) {
+        return true
+    }
+    if request != name {
+        return false
+    }
+    var manifest = read_json_silent(vfs_join(candidate.clone(), "package.json"))
+    if manifest.tag() != JS_OBJECT {
+        return false
+    }
+    var mv = manifest.prop_own_value(JsKey.str("main"))
+    if mv.tag() != JS_STR {
+        return false
+    }
+    var m_abs = vfs_resolve(candidate, mv.as_str())
+    var hit = resolve_cjs_file_candidate(m_abs)
+    if hit.tag() != JS_STR {
+        return false
+    }
+    return same_resolution(hit.as_str(), resolved)
+}
+
+// ============================================================================
+// Global Active Internal Loaders State (v1/v2 ESM + CJS)
+// ============================================================================
+
+var _active_esm_box List<JsVal> = List<JsVal>.new()
+var _active_cjs_box List<JsVal> = List<JsVal>.new()
+var _loader_is_modern bool = true
+var _esm_conditions List<Str> = List<Str>.new()
+var _cjs_conditions List<Str> = List<Str>.new()
+var _host_seq int = 0
+
+fn default_esm_conditions() List<Str> {
+    if _esm_conditions.len() > 0 {
+        return clone_str_list(_esm_conditions)
+    }
+    var c = List<Str>.new()
+    c.push("node")
+    c.push("import")
+    c.push("default")
+    return c
+}
+
+fn default_cjs_conditions() List<Str> {
+    if _cjs_conditions.len() > 0 {
+        return clone_str_list(_cjs_conditions)
+    }
+    var c = List<Str>.new()
+    c.push("node")
+    c.push("require")
+    c.push("node-addons")
+    c.push("default")
+    return c
+}
+
+type HostInternalCallable as JsCallable {
+    pub op Str
+    pub box JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = HostInternalCallable { op: .op.clone(), box: .box.share() }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .op == "base_esm_resolve_v2" {
+            var parent_u = ""
+            if args.len() > 0 && args.get(0).tag() == JS_STR {
+                parent_u = args.get(0).as_str()
+            }
+            var spec_str = ""
+            if args.len() > 1 && args.get(1).tag() == JS_OBJECT {
+                var sv = args.get(1).prop_own_value(JsKey.str("specifier"))
+                if sv.tag() == JS_STR {
+                    spec_str = sv.as_str()
+                }
+            }
+            return default_esm_resolve(spec_str, parent_u, default_esm_conditions())
+        }
+        if .op == "base_esm_resolve_v1" {
+            var spec1 = ""
+            if args.len() > 0 && args.get(0).tag() == JS_STR {
+                spec1 = args.get(0).as_str()
+            }
+            var parent_u1 = ""
+            if args.len() > 1 && args.get(1).tag() == JS_STR {
+                parent_u1 = args.get(1).as_str()
+            }
+            return default_esm_resolve(spec1, parent_u1, default_esm_conditions())
+        }
+        if .op == "base_cjs_resolve" {
+            var req = ""
+            if args.len() > 0 && args.get(0).tag() == JS_STR {
+                req = args.get(0).as_str()
+            }
+            var par = JsVal.of_undefined()
+            if args.len() > 1 {
+                par = args.get(1).share()
+            }
+            var is_main = false
+            if args.len() > 2 && args.get(2).tag() == JS_BOOL {
+                is_main = args.get(2).as_bool()
+            }
+            var opts = JsVal.of_undefined()
+            if args.len() > 3 {
+                opts = args.get(3).share()
+            }
+            return default_cjs_resolve_native(req, par, is_main, opts)
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+fn ensure_internal_modules_initialized() void {
+    if _active_esm_box.len() > 0 && _active_cjs_box.len() > 0 {
+        return
+    }
+    install_default_internal_modules(true)
+}
+
+/// Reset and configure the active pure-Auto internal ESM/CJS loader (`modern=true` for v2, `false` for v1).
+pub fn install_default_internal_modules(modern bool) void {
+    _loader_is_modern = modern
+    var esm = JsVal.of_object()
+    var noop_cb = register_js_function("noop_job", 0, false, JsVal.of_undefined(),
+        HostInternalCallable { op: "noop", box: JsVal.of_undefined() })
+    if modern {
+        esm.set_str("getOrCreateModuleJob", noop_cb)
+        var r2 = register_js_function("resolveSync", 2, false, JsVal.of_undefined(),
+            HostInternalCallable { op: "base_esm_resolve_v2", box: JsVal.of_undefined() })
+        esm.set_str("resolveSync", r2)
+    } else {
+        esm.set_str("getModuleJobForImport", noop_cb)
+        var r1s = register_js_function("resolveSync", 3, false, JsVal.of_undefined(),
+            HostInternalCallable { op: "base_esm_resolve_v1", box: JsVal.of_undefined() })
+        var r1a = register_js_function("resolve", 3, false, JsVal.of_undefined(),
+            HostInternalCallable { op: "base_esm_resolve_v1", box: JsVal.of_undefined() })
+        esm.set_str("resolveSync", r1s)
+        esm.set_str("resolve", r1a)
+    }
+    ModuleLoader.reset_cache()
+    var classified = ModuleLoader.from_internal_with(24, esm.share())
+    _active_esm_box = List<JsVal>.new()
+    _active_esm_box.push(classified.share())
+
+    var cjs = JsVal.of_object()
+    var cfn = register_js_function("_resolveFilename", 4, false, JsVal.of_undefined(),
+        HostInternalCallable { op: "base_cjs_resolve", box: JsVal.of_undefined() })
+    cjs.set_str("_resolveFilename", cfn)
+    _active_cjs_box = List<JsVal>.new()
+    _active_cjs_box.push(cjs.share())
+}
+
+pub fn active_internal_cjs() JsVal {
+    ensure_internal_modules_initialized()
+    return _active_cjs_box.get(0).share()
+}
+
+pub fn active_internal_esm() JsVal {
+    ensure_internal_modules_initialized()
+    return _active_esm_box.get(0).share()
+}
+
+pub fn cjs_resolve_filename(request Str, parent JsVal, is_main bool, options JsVal) JsVal {
+    var cjs = active_internal_cjs()
+    var f = cjs.get_str("_resolveFilename")
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(request))
+    args.push(parent.share())
+    args.push(JsVal.of_bool(is_main))
+    args.push(options.share())
+    return proxy_apply(f, cjs, args)
+}
+
+pub fn esm_resolve_sync(specifier Str, parent_url Str) JsVal {
+    var esm = active_internal_esm()
+    var f = esm.get_str("resolveSync")
+    var args = List<JsVal>.new()
+    if _loader_is_modern {
+        var req = JsVal.of_object()
+        req.set_str("specifier", JsVal.of_str(specifier))
+        req.set_str("attributes", JsVal.of_object())
+        args.push(JsVal.of_str(parent_url))
+        args.push(req.share())
+    } else {
+        args.push(JsVal.of_str(specifier))
+        args.push(JsVal.of_str(parent_url))
+        args.push(JsVal.of_object())
+    }
+    return proxy_apply(f, esm, args)
+}
+
+// ============================================================================
+// MovedDirectories + ResolutionRouter
+// ============================================================================
+
+fn moved_dirs_new() JsVal {
+    return JsVal.of_object()
+}
+
+fn moved_dirs_record(md JsVal, from_dir Str, to_dir Str) void {
+    var previous = spellings_of(from_dir)
+    var current = ensure_trailing_slash(to_dir)
+    var mkeys = md.own_enumerable_string_keys()
+    var i = 0
+    while i < mkeys.len() {
+        var mk = mkeys.get(i).clone()
+        var mv = md.prop_own_value(JsKey.str(mk.clone()))
+        if mv.tag() == JS_STR && list_has_str(clone_str_list(previous), mv.as_str()) {
+            md.set_str(mk, JsVal.of_str(current.clone()))
+        }
+        i = i + 1
+    }
+    var p = 0
+    while p < previous.len() {
+        md.set_str(previous.get(p).clone(), JsVal.of_str(current.clone()))
+        p = p + 1
+    }
+}
+
+fn moved_dirs_forget(md JsVal, current List<Str>) void {
+    var active = List<Str>.new()
+    var ci = 0
+    while ci < current.len() {
+        var sp = spellings_of(current.get(ci).clone())
+        var si = 0
+        while si < sp.len() {
+            push_unique_str(active, sp.get(si).clone())
+            si = si + 1
+        }
+        ci = ci + 1
+    }
+    var mkeys = md.own_enumerable_string_keys()
+    var i = 0
+    while i < mkeys.len() {
+        var k = mkeys.get(i).clone()
+        var v = md.prop_own_value(JsKey.str(k.clone()))
+        if v.tag() == JS_STR {
+            var vs = v.as_str()
+            if list_has_str(clone_str_list(active), k.clone()) || k == vs {
+                var _del = md.delete_own(JsKey.str(k))
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn moved_dirs_relocate(md JsVal, filename Str, has_parent bool, parent Str) Str {
+    var nf = vfs_norm(filename)
+    var from_dir = ""
+    var to_dir = ""
+    var mkeys = md.own_enumerable_string_keys()
+    var i = 0
+    while i < mkeys.len() {
+        var d = mkeys.get(i).clone()
+        var dv = md.prop_own_value(JsKey.str(d.clone()))
+        if dv.tag() == JS_STR && str_starts_with(nf.clone(), d.clone()) && d.len() > from_dir.len() {
+            from_dir = d
+            to_dir = dv.as_str()
+        }
+        i = i + 1
+    }
+    if from_dir == "" {
+        return nf
+    }
+    if has_parent && str_starts_with(vfs_norm(parent), from_dir.clone()) {
+        return nf
+    }
+    var relocated = to_dir + nf.slice(from_dir.len(), nf.len()).to(Str)
+    if vfs_exists(relocated.clone()) {
+        return relocated
+    }
+    return nf
+}
+
+fn compile_resolution_obj(resolution JsVal) JsVal {
+    var out = JsVal.of_object()
+    var entries_map = JsVal.of_object()
+    var inst_paths = List<Str>.new()
+    var entries = resolution.prop_own_value(JsKey.str("entries"))
+    if entries.tag() == JS_ARRAY || entries.tag() == JS_FROZEN_ARRAY {
+        var i = 0
+        var n = entries.arr_len()
+        while i < n {
+            var entry = entries.arr_get(i)
+            var name = entry.prop_own_value(JsKey.str("name")).as_str()
+            var pdir = entry.prop_own_value(JsKey.str("packageDir")).as_str()
+            var scope = entry.prop_own_value(JsKey.str("scope")).as_str()
+            var compiled_e = JsVal.of_object()
+            compiled_e.set_str("name", JsVal.of_str(name.clone()))
+            compiled_e.set_str("packageDir", JsVal.of_str(vfs_norm(pdir.clone())))
+            compiled_e.set_str("version", entry.prop_own_value(JsKey.str("version")))
+            compiled_e.set_str("declarer", JsVal.of_str(vfs_norm(entry.prop_own_value(JsKey.str("declarer")).as_str())))
+            compiled_e.set_str("scope", JsVal.of_str(scope.clone()))
+            compiled_e.set_str("realDir", JsVal.of_str(canonical_path(pdir.clone())))
+            entries_map.set_str(name, compiled_e)
+            if scope == "installation" {
+                var ps = prefixes_of(pdir)
+                var pi = 0
+                while pi < ps.len() {
+                    push_unique_str(inst_paths, ps.get(pi).clone())
+                    pi = pi + 1
+                }
+            }
+            i = i + 1
+        }
+    }
+    var profiles_dir = vfs_norm(resolution.prop_own_value(JsKey.str("profilesDir")).as_str())
+    var pd_v = resolution.prop_own_value(JsKey.str("profileDir"))
+    var has_profile_dir = pd_v.tag() == JS_STR
+    var profile_dir_val = JsVal.of_undefined()
+    var profile_arr = JsVal.of_array()
+    if has_profile_dir {
+        var pds = vfs_norm(pd_v.as_str())
+        profile_dir_val = JsVal.of_str(pds.clone())
+        var pps = prefixes_of(pds)
+        var ki = 0
+        while ki < pps.len() {
+            profile_arr.arr_push(JsVal.of_str(pps.get(ki).clone()))
+            ki = ki + 1
+        }
+    }
+    var profile_paths_arr = JsVal.of_array()
+    var tps = prefixes_of(profiles_dir.clone())
+    var ti = 0
+    while ti < tps.len() {
+        profile_paths_arr.arr_push(JsVal.of_str(tps.get(ti).clone()))
+        ti = ti + 1
+    }
+    var inst_arr = JsVal.of_array()
+    var ii = 0
+    while ii < inst_paths.len() {
+        inst_arr.arr_push(JsVal.of_str(inst_paths.get(ii).clone()))
+        ii = ii + 1
+    }
+    var linked_arr = JsVal.of_array()
+    var roots = resolution.prop_own_value(JsKey.str("linkedRoots"))
+    if roots.tag() == JS_ARRAY || roots.tag() == JS_FROZEN_ARRAY {
+        var ri = 0
+        while ri < roots.arr_len() {
+            var r = roots.arr_get(ri)
+            var rps = prefixes_of(r.prop_own_value(JsKey.str("realPath")).as_str())
+            var rj = 0
+            while rj < rps.len() {
+                linked_arr.arr_push(JsVal.of_str(rps.get(rj).clone()))
+                rj = rj + 1
+            }
+            ri = ri + 1
+        }
+    }
+    var local_map = JsVal.of_object()
+    var locals = resolution.prop_own_value(JsKey.str("localPackageNames"))
+    if locals.tag() == JS_ARRAY || locals.tag() == JS_FROZEN_ARRAY {
+        var li = 0
+        while li < locals.arr_len() {
+            var ln = locals.arr_get(li)
+            if ln.tag() == JS_STR {
+                local_map.set_str(ln.as_str(), JsVal.of_bool(true))
+            }
+            li = li + 1
+        }
+    }
+    out.set_str("entries", entries_map)
+    out.set_str("profilesDir", JsVal.of_str(profiles_dir))
+    out.set_str("profileDir", profile_dir_val)
+    out.set_str("profilePaths", profile_paths_arr)
+    out.set_str("profile", profile_arr)
+    out.set_str("installationPaths", inst_arr)
+    out.set_str("linkedPaths", linked_arr)
+    out.set_str("localPackageNames", local_map)
+    out.set_str("esmRoutes", JsVal.of_object())
+    out.set_str("cjsRoutes", JsVal.of_object())
+    return out
+}
+
+fn js_str_arr_to_list(arr JsVal) List<Str> {
+    var out = List<Str>.new()
+    if arr.tag() != JS_ARRAY && arr.tag() != JS_FROZEN_ARRAY {
+        return out
+    }
+    var i = 0
+    while i < arr.arr_len() {
+        var el = arr.arr_get(i)
+        if el.tag() == JS_STR {
+            out.push(el.as_str())
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn compute_profile_layer(dir Str, active bool) JsVal {
+    var profile_parent = vfs_dirname(dir.clone())
+    var out = JsVal.of_object()
+    out.set_str("kind", JsVal.of_str("profile"))
+    out.set_str("active", JsVal.of_bool(active))
+    out.set_str("localPrefix", JsVal.of_str(ensure_trailing_slash(dir)))
+    out.set_str("nativeAfter", JsVal.of_str(vfs_join(profile_parent.clone(), "package.json")))
+    out.set_str("after", JsVal.of_str(vfs_join(vfs_dirname(profile_parent), "package.json")))
+    return out
+}
+
+fn find_interception_layer(p Str, compiled JsVal) JsVal {
+    var np = vfs_norm(p)
+    var ppaths = js_str_arr_to_list(compiled.prop_own_value(JsKey.str("profilePaths")))
+    var prof = js_str_arr_to_list(compiled.prop_own_value(JsKey.str("profile")))
+    var tree_root = ""
+    var ti = 0
+    while ti < ppaths.len() {
+        var pre = ppaths.get(ti).clone()
+        if str_starts_with(np.clone(), pre.clone()) {
+            tree_root = pre
+            break
+        }
+        ti = ti + 1
+    }
+    var active_prefix = ""
+    var ai = 0
+    while ai < prof.len() {
+        var apre = prof.get(ai).clone()
+        if str_starts_with(np.clone(), apre.clone()) {
+            active_prefix = apre
+            break
+        }
+        ai = ai + 1
+    }
+    if tree_root != "" || active_prefix != "" {
+        var dir = ""
+        if tree_root != "" {
+            dir = profile_child(np, tree_root)
+        } else {
+            dir = active_prefix.slice(0, active_prefix.len() - 1).to(Str)
+        }
+        return compute_profile_layer(dir, active_prefix != "")
+    }
+    var linked_paths = js_str_arr_to_list(compiled.prop_own_value(JsKey.str("linkedPaths")))
+    if !starts_within(np.clone(), linked_paths) {
+        return JsVal.of_undefined()
+    }
+    var inst_paths = js_str_arr_to_list(compiled.prop_own_value(JsKey.str("installationPaths")))
+    if starts_within(np, inst_paths) {
+        return JsVal.of_undefined()
+    }
+    var lo = JsVal.of_object()
+    lo.set_str("kind", JsVal.of_str("linked"))
+    return lo
+}
+
+fn linked_targets_from_resolution(resolution JsVal) JsVal {
+    var map = JsVal.of_object()
+    var roots = resolution.prop_own_value(JsKey.str("linkedRoots"))
+    if roots.tag() == JS_ARRAY || roots.tag() == JS_FROZEN_ARRAY {
+        var i = 0
+        while i < roots.arr_len() {
+            var r = roots.arr_get(i)
+            map.set_str(r.prop_own_value(JsKey.str("name")).as_str(),
+                JsVal.of_str(vfs_norm(r.prop_own_value(JsKey.str("realPath")).as_str())))
+            i = i + 1
+        }
+    }
+    return map
+}
+
+fn same_opt_str_or_res(a JsVal, b JsVal, as_res bool) bool {
+    var at = a.tag()
+    var bt = b.tag()
+    if at == JS_UNDEFINED && bt == JS_UNDEFINED {
+        return true
+    }
+    if at != JS_STR || bt != JS_STR {
+        return false
+    }
+    if as_res {
+        return same_resolution(a.as_str(), b.as_str())
+    }
+    return a.as_str() == b.as_str()
+}
+
+fn router_create_parent_routes(p Str, compiled JsVal) JsVal {
+    var layer = find_interception_layer(p.clone(), compiled)
+    if layer.tag() != JS_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var pr = JsVal.of_object()
+    pr.set_str("parent", JsVal.of_str(vfs_norm(p)))
+    pr.set_str("layer", layer)
+    pr.set_str("requests", JsVal.of_object())
+    pr.set_str("hasSelfRef", JsVal.of_bool(false))
+    pr.set_str("selfRef", JsVal.of_undefined())
+    return pr
+}
+
+fn router_get_or_create_parent_routes_for_url(compiled JsVal, parent_url Str) JsVal {
+    var esm_routes = compiled.prop_own_value(JsKey.str("esmRoutes"))
+    if esm_routes.has_own(JsKey.str(parent_url.clone())) {
+        return esm_routes.prop_own_value(JsKey.str(parent_url))
+    }
+    var parent_p = ""
+    var ok_url = true
+    try {
+        parent_p = vfs_file_url_to_path(parent_url.clone())
+    } catch e {
+        var em = e.to(Str)
+        var _u = take_thrown_val(em)
+        ok_url = false
+    }
+    var pr = JsVal.of_bool(false)
+    if ok_url {
+        var created = router_create_parent_routes(parent_p, compiled)
+        if created.tag() == JS_OBJECT {
+            pr = created
+        }
+    }
+    esm_routes.set_str(parent_url, pr.share())
+    return pr
+}
+
+fn router_route_local_package(request Str, parent_routes JsVal, compiled JsVal) JsVal {
+    var bname = bare_package_name(request.clone())
+    if bname.tag() != JS_STR {
+        return JsVal.of_undefined()
+    }
+    var layer = parent_routes.prop_own_value(JsKey.str("layer"))
+    if layer.prop_own_value(JsKey.str("kind")).as_str() != "profile" {
+        return JsVal.of_undefined()
+    }
+    var active_v = layer.prop_own_value(JsKey.str("active"))
+    if active_v.tag() != JS_BOOL || !active_v.as_bool() {
+        return JsVal.of_undefined()
+    }
+    var locals = compiled.prop_own_value(JsKey.str("localPackageNames"))
+    var has_mod_local = locals.has_own(JsKey.str(bname.as_str()))
+    if !has_mod_local {
+        return JsVal.of_undefined()
+    }
+    var route = JsVal.of_object()
+    route.set_str("kind", JsVal.of_str("native"))
+    var state = JsVal.of_object()
+    state.set_str("route", route)
+    parent_routes.prop_own_value(JsKey.str("requests")).set_str(request, state.share())
+    return state
+}
+
+fn router_route_linked(request Str, name Str, parent Str, compiled JsVal, flavor Str, cjs_lookup JsVal) JsVal {
+    var entries = compiled.prop_own_value(JsKey.str("entries"))
+    var target = entries.prop_own_value(JsKey.str(name.clone()))
+    if target.tag() != JS_OBJECT {
+        var rn = JsVal.of_object()
+        rn.set_str("kind", JsVal.of_str("native"))
+        var st = JsVal.of_object()
+        st.set_str("route", rn)
+        return st
+    }
+    var ancestors = cjs_node_module_paths(vfs_dirname(parent.clone()))
+    var search_paths = clone_str_list(ancestors)
+    if flavor == "cjs" {
+        var explicit_paths = cjs_lookup.prop_own_value(JsKey.str("explicitPaths"))
+        if explicit_paths.tag() == JS_ARRAY || explicit_paths.tag() == JS_FROZEN_ARRAY {
+            search_paths = js_str_arr_to_list(explicit_paths)
+        }
+    }
+    var si = 0
+    while si < search_paths.len() {
+        var sp = search_paths.get(si).clone()
+        var directory = vfs_dirname(sp.clone())
+        if list_has_str(clone_str_list(ancestors), sp.clone()) && list_has_str(read_peer_names(directory.clone()), name.clone()) {
+            var route = JsVal.of_object()
+            route.set_str("kind", JsVal.of_str("interception"))
+            route.set_str("entry", target.share())
+            var after_p = vfs_join(vfs_dirname(directory), "package.json")
+            route.set_str("after", JsVal.of_str(after_p.clone()))
+            if cjs_lookup.tag() != JS_OBJECT {
+                var st0 = JsVal.of_object()
+                st0.set_str("route", route)
+                return st0
+            }
+            var tdir = target.prop_own_value(JsKey.str("packageDir")).as_str()
+            var miss = false
+            var resolved = ""
+            try {
+                var res_fn = cjs_lookup.get_str("resolveEntry")
+                var rargs = List<JsVal>.new()
+                rargs.push(target.share())
+                rargs.push(JsVal.of_str(after_p))
+                resolved = proxy_apply(res_fn, JsVal.of_undefined(), rargs).as_str()
+            } catch err {
+                var tv = take_thrown_val(err.to(Str))
+                if !is_unselected_package_miss(tv.share()) {
+                    throw_js_val(tv)
+                }
+                miss = true
+            }
+            if !miss && local_candidate_owns_resolution(tdir.clone(), resolved.clone(), request.clone(), name.clone()) {
+                var st1 = JsVal.of_object()
+                st1.set_str("route", route)
+                st1.set_str("packageDir", JsVal.of_str(tdir))
+                st1.set_str("cjs", JsVal.of_str(resolved))
+                return st1
+            }
+            si = si + 1
+            continue
+        }
+        var cand_v = local_package_candidate(sp.clone(), name.clone(), flavor.clone())
+        if cand_v.tag() != JS_STR {
+            si = si + 1
+            continue
+        }
+        var cand = cand_v.as_str()
+        if cjs_lookup.tag() != JS_OBJECT {
+            var r_nat = JsVal.of_object()
+            r_nat.set_str("kind", JsVal.of_str("native"))
+            r_nat.set_str("packageDir", JsVal.of_str(cand.clone()))
+            var st_nat = JsVal.of_object()
+            st_nat.set_str("route", r_nat)
+            st_nat.set_str("packageDir", JsVal.of_str(cand))
+            return st_nat
+        }
+        var miss2 = false
+        var resolved2 = ""
+        try {
+            var sp_arr = JsVal.of_array()
+            sp_arr.arr_push(JsVal.of_str(sp))
+            var nfn = cjs_lookup.get_str("resolveNative")
+            var nargs = List<JsVal>.new()
+            nargs.push(sp_arr)
+            resolved2 = proxy_apply(nfn, JsVal.of_undefined(), nargs).as_str()
+        } catch err2 {
+            var tv2 = take_thrown_val(err2.to(Str))
+            if !is_unselected_package_miss(tv2.share()) {
+                throw_js_val(tv2)
+            }
+            miss2 = true
+        }
+        if !miss2 && local_candidate_owns_resolution(cand.clone(), resolved2.clone(), request.clone(), name.clone()) {
+            var r_nat2 = JsVal.of_object()
+            r_nat2.set_str("kind", JsVal.of_str("native"))
+            r_nat2.set_str("packageDir", JsVal.of_str(cand.clone()))
+            var st_nat2 = JsVal.of_object()
+            st_nat2.set_str("route", r_nat2)
+            st_nat2.set_str("packageDir", JsVal.of_str(cand))
+            st_nat2.set_str("cjs", JsVal.of_str(resolved2))
+            return st_nat2
+        }
+        si = si + 1
+    }
+    var r_end = JsVal.of_object()
+    r_end.set_str("kind", JsVal.of_str("native"))
+    var st_end = JsVal.of_object()
+    st_end.set_str("route", r_end)
+    if cjs_lookup.tag() == JS_OBJECT {
+        var nfn_end = cjs_lookup.get_str("resolveNative")
+        var eargs = List<JsVal>.new()
+        eargs.push(JsVal.of_array())
+        var end_path = proxy_apply(nfn_end, JsVal.of_undefined(), eargs)
+        st_end.set_str("cjs", end_path)
+    }
+    return st_end
+}
+
+fn router_route_scoped(request Str, parent_routes JsVal, compiled JsVal, flavor Str, cjs_lookup JsVal) JsVal {
+    var parent = parent_routes.prop_own_value(JsKey.str("parent")).as_str()
+    var layer = parent_routes.prop_own_value(JsKey.str("layer"))
+    var requests = parent_routes.prop_own_value(JsKey.str("requests"))
+    var cjs_cacheable = true
+    if cjs_lookup.tag() == JS_OBJECT {
+        cjs_cacheable = cjs_lookup.prop_own_value(JsKey.str("cacheable")).as_bool()
+    }
+    var memo = (layer.prop_own_value(JsKey.str("kind")).as_str() == "profile") && cjs_cacheable
+    var bname_v = bare_package_name(request.clone())
+    if bname_v.tag() != JS_STR {
+        return JsVal.of_undefined()
+    }
+    var name = bname_v.as_str()
+    var has_sr = parent_routes.prop_own_value(JsKey.str("hasSelfRef")).as_bool()
+    if !has_sr || !memo {
+        parent_routes.set_str("hasSelfRef", JsVal.of_bool(true))
+        parent_routes.set_str("selfRef", self_reference_name(parent.clone()))
+    }
+    var sref = parent_routes.prop_own_value(JsKey.str("selfRef"))
+    if sref.tag() == JS_NULL || (sref.tag() == JS_STR && sref.as_str() == name) {
+        var sr_route = JsVal.of_object()
+        sr_route.set_str("kind", JsVal.of_str("native"))
+        var sr_state = JsVal.of_object()
+        sr_state.set_str("route", sr_route)
+        if memo {
+            requests.set_str(request, sr_state.share())
+        }
+        return sr_state
+    }
+    if layer.prop_own_value(JsKey.str("kind")).as_str() == "linked" {
+        return router_route_linked(request, name, parent, compiled, flavor, cjs_lookup)
+    }
+
+    var target = compiled.prop_own_value(JsKey.str("entries")).prop_own_value(JsKey.str(name.clone()))
+    var local_prefix = layer.prop_own_value(JsKey.str("localPrefix")).as_str()
+    var candidates = List<Str>.new()
+    var local_sp_arr = JsVal.of_array()
+    var all_paths = cjs_node_module_paths(vfs_dirname(parent))
+    var ai = 0
+    while ai < all_paths.len() {
+        var sp = all_paths.get(ai).clone()
+        if !str_starts_with(sp.clone(), local_prefix.clone()) {
+            break
+        }
+        local_sp_arr.arr_push(JsVal.of_str(sp.clone()))
+        var cand_v = local_package_candidate(sp, name.clone(), flavor.clone())
+        if cand_v.tag() == JS_STR {
+            candidates.push(cand_v.as_str())
+        }
+        ai = ai + 1
+    }
+    if candidates.len() > 0 {
+        if cjs_lookup.tag() == JS_OBJECT {
+            var miss = false
+            var resolved = ""
+            try {
+                var nfn = cjs_lookup.get_str("resolveNative")
+                var nargs = List<JsVal>.new()
+                nargs.push(local_sp_arr.share())
+                resolved = proxy_apply(nfn, JsVal.of_undefined(), nargs).as_str()
+            } catch err {
+                var tv = take_thrown_val(err.to(Str))
+                if !is_unselected_package_miss(tv.share()) {
+                    throw_js_val(tv)
+                }
+                miss = true
+            }
+            if !miss {
+                var selected = ""
+                var ci = 0
+                while ci < candidates.len() {
+                    var c = candidates.get(ci).clone()
+                    if local_candidate_owns_resolution(c.clone(), resolved.clone(), request.clone(), name.clone()) {
+                        selected = c
+                        break
+                    }
+                    ci = ci + 1
+                }
+                if selected != "" {
+                    var rn = JsVal.of_object()
+                    rn.set_str("kind", JsVal.of_str("native"))
+                    rn.set_str("packageDir", JsVal.of_str(selected.clone()))
+                    var st_n = JsVal.of_object()
+                    st_n.set_str("route", rn)
+                    st_n.set_str("packageDir", JsVal.of_str(selected))
+                    st_n.set_str("cjs", JsVal.of_str(resolved))
+                    if memo {
+                        requests.set_str(request, st_n.share())
+                    }
+                    return st_n
+                }
+            }
+        } else {
+            var sel0 = candidates.get(0).clone()
+            var rn0 = JsVal.of_object()
+            rn0.set_str("kind", JsVal.of_str("native"))
+            rn0.set_str("packageDir", JsVal.of_str(sel0.clone()))
+            var st_n0 = JsVal.of_object()
+            st_n0.set_str("route", rn0)
+            st_n0.set_str("packageDir", JsVal.of_str(sel0))
+            requests.set_str(request, st_n0.share())
+            return st_n0
+        }
+    }
+
+    var route = JsVal.of_object()
+    var use_interception = false
+    if target.tag() == JS_OBJECT {
+        var scope = target.prop_own_value(JsKey.str("scope")).as_str()
+        if scope == "installation" || layer.prop_own_value(JsKey.str("active")).as_bool() {
+            use_interception = true
+        }
+    }
+    if use_interception {
+        route.set_str("kind", JsVal.of_str("interception"))
+        route.set_str("entry", target)
+        route.set_str("after", layer.prop_own_value(JsKey.str("after")))
+    } else {
+        route.set_str("kind", JsVal.of_str("native-after-interception"))
+        route.set_str("parent", layer.prop_own_value(JsKey.str("nativeAfter")))
+    }
+    var st_final = JsVal.of_object()
+    st_final.set_str("route", route.share())
+    if use_interception && memo {
+        requests.set_str(request, st_final.share())
+    }
+    return st_final
+}
+
+fn router_route_url(compiled JsVal, request Str, parent_url Str) JsVal {
+    var pr = router_get_or_create_parent_routes_for_url(compiled.share(), parent_url)
+    if pr.tag() != JS_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var reqs = pr.prop_own_value(JsKey.str("requests"))
+    if reqs.has_own(JsKey.str(request.clone())) {
+        return reqs.prop_own_value(JsKey.str(request))
+    }
+    var local = router_route_local_package(request.clone(), pr.share(), compiled.share())
+    if local.tag() == JS_OBJECT {
+        return local
+    }
+    return router_route_scoped(request, pr, compiled, "esm", JsVal.of_undefined())
+}
+
+fn router_route_path(compiled JsVal, request Str, parent Str, cjs_lookup JsVal) JsVal {
+    var norm_parent = vfs_norm(parent)
+    var cjs_routes = compiled.prop_own_value(JsKey.str("cjsRoutes"))
+    var pr = JsVal.of_undefined()
+    if cjs_routes.has_own(JsKey.str(norm_parent.clone())) {
+        pr = cjs_routes.prop_own_value(JsKey.str(norm_parent.clone()))
+        if pr.tag() == JS_BOOL && !pr.as_bool() {
+            return JsVal.of_undefined()
+        }
+        if cjs_lookup.prop_own_value(JsKey.str("cacheable")).as_bool() {
+            var reqs = pr.prop_own_value(JsKey.str("requests"))
+            if reqs.has_own(JsKey.str(request.clone())) {
+                return reqs.prop_own_value(JsKey.str(request))
+            }
+        }
+    } else {
+        var created = router_create_parent_routes(norm_parent.clone(), compiled)
+        if created.tag() != JS_OBJECT {
+            cjs_routes.set_str(norm_parent, JsVal.of_bool(false))
+            return JsVal.of_undefined()
+        }
+        cjs_routes.set_str(norm_parent, created.share())
+        pr = created
+    }
+    return router_route_scoped(request, pr, compiled, "cjs", cjs_lookup)
+}
+
+fn throw_with_importer(err JsVal, routed_parent Str, parent Str) void {
+    var code = err.prop_own_value(JsKey.str("code"))
+    if code.tag() == JS_STR && (code.as_str() == "ERR_MODULE_NOT_FOUND" || code.as_str() == "ERR_PACKAGE_PATH_NOT_EXPORTED") {
+        var routed_path = vfs_file_url_to_path(routed_parent.clone())
+        var parent_path = vfs_file_url_to_path(parent.clone())
+        var orig_msg = err.prop_own_value(JsKey.str("message")).as_str()
+        var new_msg = str_replace_all(orig_msg.clone(), routed_parent, parent)
+        new_msg = str_replace_all(new_msg, routed_path, parent_path)
+        err.set_str("message", JsVal.of_str(new_msg.clone()))
+        var st = err.prop_own_value(JsKey.str("stack"))
+        if st.tag() == JS_STR {
+            err.set_str("stack", JsVal.of_str(str_replace_all(st.as_str(), orig_msg, new_msg)))
+        }
+    }
+    throw_js_val(err)
+}
+
+fn throw_without_cjs_anchor(err JsVal, anchor Str) void {
+    var code = err.prop_own_value(JsKey.str("code"))
+    var rstack = err.prop_own_value(JsKey.str("requireStack"))
+    if (code.tag() == JS_STR && code.as_str() == "MODULE_NOT_FOUND"
+        && (rstack.tag() == JS_ARRAY || rstack.tag() == JS_FROZEN_ARRAY)
+        && rstack.arr_len() > 0) {
+        var first = rstack.arr_get(0).as_str()
+        if same_resolution(first, anchor) {
+            var orig_msg = err.prop_own_value(JsKey.str("message")).as_str()
+            var orig_block = "\nRequire stack:"
+            var i = 0
+            while i < rstack.arr_len() {
+                orig_block = orig_block + "\n- " + rstack.arr_get(i).as_str()
+                i = i + 1
+            }
+            var new_stack = JsVal.of_array()
+            var rep = ""
+            if rstack.arr_len() > 1 {
+                rep = "\nRequire stack:"
+                var j = 1
+                while j < rstack.arr_len() {
+                    var item = rstack.arr_get(j).as_str()
+                    new_stack.arr_push(JsVal.of_str(item.clone()))
+                    rep = rep + "\n- " + item
+                    j = j + 1
+                }
+            }
+            var new_msg = str_replace_all(orig_msg.clone(), orig_block, rep)
+            err.set_str("message", JsVal.of_str(new_msg.clone()))
+            err.set_str("requireStack", new_stack)
+            var st = err.prop_own_value(JsKey.str("stack"))
+            if st.tag() == JS_STR {
+                err.set_str("stack", JsVal.of_str(str_replace_all(st.as_str(), orig_msg, new_msg)))
+            }
+        }
+    }
+    throw_js_val(err)
+}
+
+// Per-installation mutable router state stored in parallel arrays indexed by `rid`
+var _rt_compiled List<JsVal> = List<JsVal>.new()
+var _rt_linked_targets List<JsVal> = List<JsVal>.new()
+var _rt_moved List<JsVal> = List<JsVal>.new()
+var _rt_delegated_esm List<JsVal> = List<JsVal>.new()
+var _rt_delegated_cjs List<int> = List<int>.new()
+var _rt_orig_esm List<JsVal> = List<JsVal>.new()
+var _rt_orig_esm_async List<JsVal> = List<JsVal>.new()
+var _rt_wrapped_esm List<JsVal> = List<JsVal>.new()
+var _rt_orig_cjs List<JsVal> = List<JsVal>.new()
+var _rt_wrapped_cjs List<JsVal> = List<JsVal>.new()
+var _rt_disposed List<bool> = List<bool>.new()
+
+fn router_relocate_path(rid int, filename Str, has_parent bool, parent Str) Str {
+    return moved_dirs_relocate(_rt_moved.get(rid).share(), filename, has_parent, parent)
+}
+
+fn router_replace(rid int, successor JsVal) void {
+    var cur = _rt_compiled.get(rid).share()
+    var cur_pdirs = cur.prop_own_value(JsKey.str("profilesDir")).as_str()
+    var next_pdirs = vfs_norm(successor.prop_own_value(JsKey.str("profilesDir")).as_str())
+    var cur_pdir = cur.prop_own_value(JsKey.str("profileDir"))
+    var next_pdir_raw = successor.prop_own_value(JsKey.str("profileDir"))
+    var next_pdir = JsVal.of_undefined()
+    if next_pdir_raw.tag() == JS_STR {
+        next_pdir = JsVal.of_str(vfs_norm(next_pdir_raw.as_str()))
+    }
+    if next_pdirs != cur_pdirs || !same_opt_str_or_res(next_pdir, cur_pdir, false) {
+        throw_plain_error("Error", "profile resolution: a successor cannot change its profile scope")
+    }
+
+    var next_entries_map = JsVal.of_object()
+    var next_entries_list = successor.prop_own_value(JsKey.str("entries"))
+    if next_entries_list.tag() == JS_ARRAY || next_entries_list.tag() == JS_FROZEN_ARRAY {
+        var ei = 0
+        while ei < next_entries_list.arr_len() {
+            var e = next_entries_list.arr_get(ei)
+            next_entries_map.set_str(e.prop_own_value(JsKey.str("name")).as_str(), e)
+            ei = ei + 1
+        }
+    }
+
+    var rejected = List<Str>.new()
+    var move_froms = List<Str>.new()
+    var move_tos = List<Str>.new()
+
+    var cur_entries = cur.prop_own_value(JsKey.str("entries"))
+    var ckeys = cur_entries.own_enumerable_string_keys()
+    var ci = 0
+    while ci < ckeys.len() {
+        var name = ckeys.get(ci).clone()
+        var ce = cur_entries.prop_own_value(JsKey.str(name.clone()))
+        var cscope = ce.prop_own_value(JsKey.str("scope")).as_str()
+        var ne = next_entries_map.prop_own_value(JsKey.str(name.clone()))
+        if ne.tag() != JS_OBJECT && cscope == "profile" {
+            ci = ci + 1
+            continue
+        }
+        if ne.tag() == JS_OBJECT && cscope == "profile" && ne.prop_own_value(JsKey.str("scope")).as_str() == "profile" {
+            var creal = ce.prop_own_value(JsKey.str("realDir")).as_str()
+            var nreal = canonical_path(ne.prop_own_value(JsKey.str("packageDir")).as_str())
+            if creal != nreal {
+                rejected.push("profile resolution: replacing \"" + name + "\" requires a process restart")
+            }
+            ci = ci + 1
+            continue
+        }
+        var ok = ne.tag() == JS_OBJECT
+        if ok {
+            if !same_resolution(ce.prop_own_value(JsKey.str("packageDir")).as_str(), ne.prop_own_value(JsKey.str("packageDir")).as_str()) {
+                ok = false
+            } else if cscope != ne.prop_own_value(JsKey.str("scope")).as_str() {
+                ok = false
+            } else if cscope == "installation" {
+                if !same_resolution(ce.prop_own_value(JsKey.str("declarer")).as_str(), ne.prop_own_value(JsKey.str("declarer")).as_str()) {
+                    ok = false
+                } else if !same_opt_str_or_res(ce.prop_own_value(JsKey.str("version")), ne.prop_own_value(JsKey.str("version")), false) {
+                    ok = false
+                }
+            }
+        }
+        if !ok {
+            rejected.push("profile resolution: replacing \"" + name + "\" requires a process restart")
+        }
+        ci = ci + 1
+    }
+
+    var cur_locals = cur.prop_own_value(JsKey.str("localPackageNames"))
+    var next_locals = js_str_arr_to_list(successor.prop_own_value(JsKey.str("localPackageNames")))
+    var li = 0
+    while li < next_locals.len() {
+        var lname = next_locals.get(li).clone()
+        var has_cur_local = cur_locals.has_own(JsKey.str(lname.clone()))
+        if !has_cur_local && cur_entries.has_own(JsKey.str(lname.clone())) {
+            rejected.push("profile resolution: overriding \"" + lname + "\" locally requires a process restart")
+        }
+        li = li + 1
+    }
+
+    var old_targets = _rt_linked_targets.get(rid).share()
+    var next_targets = JsVal.of_object()
+    var otkeys = old_targets.own_enumerable_string_keys()
+    var oi = 0
+    while oi < otkeys.len() {
+        var tk = otkeys.get(oi).clone()
+        next_targets.set_str(tk.clone(), old_targets.prop_own_value(JsKey.str(tk)))
+        oi = oi + 1
+    }
+    var roots_map = linked_targets_from_resolution(successor.share())
+    var ki = 0
+    while ki < otkeys.len() {
+        var kname = otkeys.get(ki).clone()
+        var prev_t = old_targets.prop_own_value(JsKey.str(kname.clone())).as_str()
+        var cand_t = ""
+        if roots_map.has_own(JsKey.str(kname.clone())) {
+            cand_t = roots_map.prop_own_value(JsKey.str(kname.clone())).as_str()
+        } else {
+            var ne2 = next_entries_map.prop_own_value(JsKey.str(kname.clone()))
+            if ne2.tag() == JS_OBJECT && ne2.prop_own_value(JsKey.str("scope")).as_str() == "profile" {
+                cand_t = canonical_path(ne2.prop_own_value(JsKey.str("packageDir")).as_str())
+            }
+        }
+        if cand_t != "" && !same_resolution(prev_t.clone(), cand_t.clone()) {
+            move_froms.push(prev_t.move)
+            move_tos.push(cand_t.clone())
+            next_targets.set_str(kname, JsVal.of_str(cand_t))
+        }
+        ki = ki + 1
+    }
+
+    if rejected.len() > 0 {
+        var msg = ""
+        var ri = 0
+        while ri < rejected.len() {
+            if ri > 0 {
+                msg = msg + "; "
+            }
+            msg = msg + rejected.get(ri).clone()
+            ri = ri + 1
+        }
+        throw_js_val(make_resolution_restart_required(msg))
+    }
+
+    var next_compiled = compile_resolution_obj(successor.share())
+    var rk = roots_map.own_enumerable_string_keys()
+    var rki = 0
+    while rki < rk.len() {
+        var rn = rk.get(rki).clone()
+        next_targets.set_str(rn.clone(), roots_map.prop_own_value(JsKey.str(rn)))
+        rki = rki + 1
+    }
+    _rt_linked_targets.set(rid, next_targets.share())
+
+    var moved = _rt_moved.get(rid).share()
+    var mi = 0
+    while mi < move_froms.len() {
+        moved_dirs_record(moved.share(), move_froms.get(mi).clone(), move_tos.get(mi).clone())
+        mi = mi + 1
+    }
+    var cur_dirs = List<Str>.new()
+    var n_entries = next_compiled.prop_own_value(JsKey.str("entries"))
+    var nek = n_entries.own_enumerable_string_keys()
+    var nei = 0
+    while nei < nek.len() {
+        cur_dirs.push(n_entries.prop_own_value(JsKey.str(nek.get(nei).clone())).prop_own_value(JsKey.str("realDir")).as_str())
+        nei = nei + 1
+    }
+    var nroots = successor.prop_own_value(JsKey.str("linkedRoots"))
+    if nroots.tag() == JS_ARRAY || nroots.tag() == JS_FROZEN_ARRAY {
+        var nri = 0
+        while nri < nroots.arr_len() {
+            cur_dirs.push(vfs_norm(nroots.arr_get(nri).prop_own_value(JsKey.str("realPath")).as_str()))
+            nri = nri + 1
+        }
+    }
+    moved_dirs_forget(moved.share(), cur_dirs)
+    _rt_compiled.set(rid, next_compiled.share())
+}
+
+fn router_package_dir(rid int, specifier Str, parent_url Str) JsVal {
+    var bname_v = bare_package_name(specifier)
+    if bname_v.tag() != JS_STR {
+        return JsVal.of_undefined()
+    }
+    var name = bname_v.as_str()
+    var compiled = _rt_compiled.get(rid).share()
+    var state = router_route_url(compiled, name.clone(), parent_url.clone())
+    if state.tag() == JS_OBJECT {
+        var route = state.prop_own_value(JsKey.str("route"))
+        if route.prop_own_value(JsKey.str("kind")).as_str() == "interception" {
+            return route.prop_own_value(JsKey.str("entry")).prop_own_value(JsKey.str("packageDir"))
+        }
+        var spd = state.prop_own_value(JsKey.str("packageDir"))
+        if spd.tag() == JS_STR {
+            return spd
+        }
+    }
+    var parent_p = ""
+    if state.tag() == JS_OBJECT {
+        var r2 = state.prop_own_value(JsKey.str("route"))
+        if r2.prop_own_value(JsKey.str("kind")).as_str() == "native-after-interception" {
+            parent_p = r2.prop_own_value(JsKey.str("parent")).as_str()
+        }
+    }
+    if parent_p == "" {
+        try {
+            parent_p = vfs_file_url_to_path(parent_url)
+        } catch e {
+            var em = e.to(Str)
+            var _u = take_thrown_val(em)
+            return JsVal.of_undefined()
+        }
+    }
+    var found = native_package_dir(parent_p, name)
+    if state.tag() == JS_OBJECT && found.tag() == JS_STR {
+        state.set_str("packageDir", found.share())
+    }
+    return found
+}
+
+fn invoke_original_esm(orig JsVal, loader JsVal, request Str, parent Str, attrs JsVal, modern bool) JsVal {
+    var args = List<JsVal>.new()
+    if modern {
+        var req = JsVal.of_object()
+        req.set_str("specifier", JsVal.of_str(request))
+        req.set_str("attributes", attrs.share())
+        args.push(JsVal.of_str(parent))
+        args.push(req.share())
+    } else {
+        args.push(JsVal.of_str(request))
+        args.push(JsVal.of_str(parent))
+        args.push(attrs.share())
+    }
+    return proxy_apply(orig, loader, args)
+}
+
+fn adapt_esm_resolve(rid int, request Str, parent Str, attrs JsVal, has_parent bool) JsVal {
+    var orig = _rt_orig_esm.get(rid).share()
+    var loader = active_internal_esm()
+    var del = _rt_delegated_esm.get(rid).share()
+    if (del.tag() == JS_OBJECT && has_parent
+        && del.prop_own_value(JsKey.str("parent")).as_str() == parent
+        && del.prop_own_value(JsKey.str("request")).as_str() == request) {
+        return invoke_original_esm(orig, loader, request, parent, attrs, _loader_is_modern)
+    }
+    var compiled = _rt_compiled.get(rid).share()
+    if !has_parent || router_get_or_create_parent_routes_for_url(compiled.share(), parent.clone()).tag() != JS_OBJECT {
+        return invoke_original_esm(orig, loader, request, parent, attrs, _loader_is_modern)
+    }
+    var state = router_route_url(compiled.share(), request.clone(), parent.clone())
+    if state.tag() != JS_OBJECT {
+        if str_starts_with(request.clone(), "#") {
+            var target = package_imports_target(vfs_file_url_to_path(parent.clone()), request.clone(), default_esm_conditions())
+            if target.tag() == JS_OBJECT {
+                var tp = target.prop_own_value(JsKey.str("parentURL")).as_str()
+                var ts = target.prop_own_value(JsKey.str("specifier")).as_str()
+                try {
+                    return adapt_esm_resolve(rid, ts, tp.clone(), attrs, true)
+                } catch err {
+                    var tv = take_thrown_val(err.to(Str))
+                    throw_with_importer(tv, tp, parent)
+                }
+            }
+        }
+        return invoke_original_esm(orig, loader, request, parent, attrs, _loader_is_modern)
+    }
+    var cacheable = attrs.tag() != JS_OBJECT || attrs.own_enumerable_string_keys().len() == 0
+    if cacheable && state.prop_own_value(JsKey.str("esm")).tag() == JS_OBJECT {
+        return state.prop_own_value(JsKey.str("esm"))
+    }
+    var route = state.prop_own_value(JsKey.str("route"))
+    if route.prop_own_value(JsKey.str("kind")).as_str() == "native" {
+        var res = invoke_original_esm(orig, loader, request, parent, attrs, _loader_is_modern)
+        if cacheable {
+            state.set_str("esm", res.share())
+        }
+        return res
+    }
+    var routed_parent_path = ""
+    if route.prop_own_value(JsKey.str("kind")).as_str() == "interception" {
+        routed_parent_path = route.prop_own_value(JsKey.str("entry")).prop_own_value(JsKey.str("declarer")).as_str()
+    } else {
+        routed_parent_path = route.prop_own_value(JsKey.str("parent")).as_str()
+    }
+    var routed_parent = vfs_path_to_file_url(routed_parent_path)
+    var prev_del = _rt_delegated_esm.get(rid).share()
+    var next_del = JsVal.of_object()
+    next_del.set_str("parent", JsVal.of_str(routed_parent.clone()))
+    next_del.set_str("request", JsVal.of_str(request.clone()))
+    _rt_delegated_esm.set(rid, next_del.share())
+    try {
+        var r2 = invoke_original_esm(orig, loader, request, routed_parent.clone(), attrs, _loader_is_modern)
+        _rt_delegated_esm.set(rid, prev_del.share())
+        if cacheable {
+            state.set_str("esm", r2.share())
+        }
+        return r2
+    } catch err2 {
+        _rt_delegated_esm.set(rid, prev_del.share())
+        var tv2 = take_thrown_val(err2.to(Str))
+        throw_with_importer(tv2, routed_parent, parent)
+    }
+    return JsVal.of_undefined()
+}
+
+fn esm_relocate_result(rid int, res JsVal, has_parent bool, parent Str) JsVal {
+    if res.tag() != JS_OBJECT {
+        return res
+    }
+    var uv = res.prop_own_value(JsKey.str("url"))
+    if uv.tag() != JS_STR || !str_starts_with(uv.as_str(), "file:") {
+        return res
+    }
+    var filename = vfs_file_url_to_path(uv.as_str())
+    var has_p = false
+    var ppath = ""
+    if has_parent && str_starts_with(parent.clone(), "file:") {
+        has_p = true
+        ppath = vfs_file_url_to_path(parent)
+    }
+    var relocated = router_relocate_path(rid, filename.clone(), has_p, ppath)
+    if relocated == filename {
+        return res
+    }
+    var cloned = JsVal.of_object()
+    var rks = res.own_enumerable_string_keys()
+    var i = 0
+    while i < rks.len() {
+        var k = rks.get(i).clone()
+        cloned.set_str(k.clone(), res.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    cloned.set_str("url", JsVal.of_str(vfs_path_to_file_url(relocated)))
+    return cloned
+}
+
+fn resolve_routed_cjs(rid int, request Str, routed JsVal, parent JsVal, is_main bool, options JsVal) JsVal {
+    var orig = _rt_orig_cjs.get(rid).share()
+    var cjs = active_internal_cjs()
+    var anchor = ""
+    var synth_paths = List<Str>.new()
+    if routed.prop_own_value(JsKey.str("kind")).as_str() == "interception" {
+        var entry = routed.prop_own_value(JsKey.str("entry"))
+        anchor = entry.prop_own_value(JsKey.str("declarer")).as_str()
+        synth_paths = package_search_paths(entry, request.clone())
+    } else {
+        anchor = routed.prop_own_value(JsKey.str("parent")).as_str()
+        synth_paths = cjs_node_module_paths(vfs_dirname(anchor.clone()))
+    }
+    var synth = JsVal.of_object()
+    synth.set_str("id", JsVal.of_str(anchor.clone()))
+    synth.set_str("parent", parent)
+    synth.set_str("filename", JsVal.of_str(anchor.clone()))
+    var p_arr = JsVal.of_array()
+    var pi = 0
+    while pi < synth_paths.len() {
+        p_arr.arr_push(JsVal.of_str(synth_paths.get(pi).clone()))
+        pi = pi + 1
+    }
+    synth.set_str("paths", p_arr)
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(request))
+    args.push(synth.share())
+    args.push(JsVal.of_bool(is_main))
+    args.push(options.share())
+    try {
+        return proxy_apply(orig, cjs, args)
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        throw_without_cjs_anchor(tv, anchor)
+    }
+    return JsVal.of_undefined()
+}
+
+fn make_cjs_lookup_obj(rid int, request Str, parent JsVal, parent_filename Str, is_main bool, options JsVal, cacheable bool) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("rid", JsVal.of_int(rid))
+    box.set_str("request", JsVal.of_str(request))
+    box.set_str("parent", parent)
+    box.set_str("parentFilename", JsVal.of_str(parent_filename))
+    box.set_str("isMain", JsVal.of_bool(is_main))
+    box.set_str("options", options.share())
+
+    var lookup = JsVal.of_object()
+    lookup.set_str("cacheable", JsVal.of_bool(cacheable))
+    if options.tag() == JS_OBJECT {
+        var op = options.prop_own_value(JsKey.str("paths"))
+        if op.tag() == JS_ARRAY || op.tag() == JS_FROZEN_ARRAY {
+            lookup.set_str("explicitPaths", op)
+        }
+    }
+    var rn = register_js_function("resolveNative", 1, false, JsVal.of_undefined(),
+        RouterCallable { op: "cjs_resolve_native", rid: rid, box: box.share() })
+    var re = register_js_function("resolveEntry", 2, false, JsVal.of_undefined(),
+        RouterCallable { op: "cjs_resolve_entry", rid: rid, box: box })
+    lookup.set_str("resolveNative", rn)
+    lookup.set_str("resolveEntry", re)
+    return lookup
+}
+
+fn cjs_wrapped_resolve(rid int, request Str, parent JsVal, is_main bool, options JsVal) JsVal {
+    var orig = _rt_orig_cjs.get(rid).share()
+    var cjs = active_internal_cjs()
+    if _rt_delegated_cjs.get(rid) > 0 || parent.tag() != JS_OBJECT {
+        var args0 = List<JsVal>.new()
+        args0.push(JsVal.of_str(request))
+        args0.push(parent.share())
+        args0.push(JsVal.of_bool(is_main))
+        args0.push(options.share())
+        return proxy_apply(orig, cjs, args0)
+    }
+    var pfv = parent.prop_own_value(JsKey.str("filename"))
+    var has_explicit_paths = options.tag() == JS_OBJECT && options.prop_own_value(JsKey.str("paths")).tag() != JS_UNDEFINED
+    if pfv.tag() != JS_STR || pfv.as_str() == "" || has_explicit_paths {
+        var args1 = List<JsVal>.new()
+        args1.push(JsVal.of_str(request))
+        args1.push(parent.share())
+        args1.push(JsVal.of_bool(is_main))
+        args1.push(options.share())
+        return proxy_apply(orig, cjs, args1)
+    }
+    var parent_filename = pfv.as_str()
+    var cacheable = true
+    var routed_options = JsVal.of_undefined()
+    if options.tag() == JS_OBJECT && options.prop_own_value(JsKey.str("conditions")).tag() != JS_UNDEFINED {
+        cacheable = false
+        routed_options = JsVal.of_object()
+        routed_options.set_str("conditions", options.prop_own_value(JsKey.str("conditions")))
+    }
+    var lookup = make_cjs_lookup_obj(rid, request.clone(), parent.share(), parent_filename.clone(), is_main, options.share(), cacheable)
+    var compiled = _rt_compiled.get(rid).share()
+    var state = router_route_path(compiled.share(), request.clone(), parent_filename.clone(), lookup)
+    if state.tag() != JS_OBJECT {
+        var scoped = find_interception_layer(parent_filename.clone(), compiled).tag() == JS_OBJECT
+        var conds = default_cjs_conditions()
+        if options.tag() == JS_OBJECT {
+            var oc = options.prop_own_value(JsKey.str("conditions"))
+            if oc.tag() == JS_ARRAY || oc.tag() == JS_FROZEN_ARRAY {
+                conds = js_str_arr_to_list(oc)
+            }
+        }
+        if str_starts_with(request.clone(), "#") && scoped {
+            var target = package_imports_target(parent_filename.clone(), request.clone(), clone_str_list(conds))
+            if target.tag() == JS_OBJECT {
+                var spec_t = target.prop_own_value(JsKey.str("specifier")).as_str()
+                var pu_t = target.prop_own_value(JsKey.str("parentURL")).as_str()
+                var st_p = router_route_url(compiled, spec_t.clone(), pu_t.clone())
+                var from_u = pu_t
+                if st_p.tag() == JS_OBJECT {
+                    var rp = st_p.prop_own_value(JsKey.str("route"))
+                    var rk = rp.prop_own_value(JsKey.str("kind")).as_str()
+                    if rk == "native-after-interception" {
+                        from_u = vfs_path_to_file_url(rp.prop_own_value(JsKey.str("parent")).as_str())
+                    } else if rk == "interception" {
+                        from_u = vfs_path_to_file_url(rp.prop_own_value(JsKey.str("entry")).prop_own_value(JsKey.str("declarer")).as_str())
+                    }
+                }
+                var er = default_esm_resolve(spec_t, from_u, conds)
+                return JsVal.of_str(vfs_file_url_to_path(er.prop_own_value(JsKey.str("url")).as_str()))
+            }
+        }
+        var args2 = List<JsVal>.new()
+        args2.push(JsVal.of_str(request))
+        args2.push(parent.share())
+        args2.push(JsVal.of_bool(is_main))
+        args2.push(options.share())
+        return proxy_apply(orig, cjs, args2)
+    }
+    if state.prop_own_value(JsKey.str("cjs")).tag() == JS_STR {
+        return state.prop_own_value(JsKey.str("cjs"))
+    }
+    var route = state.prop_own_value(JsKey.str("route"))
+    if route.prop_own_value(JsKey.str("kind")).as_str() == "native" {
+        var args3 = List<JsVal>.new()
+        args3.push(JsVal.of_str(request))
+        args3.push(parent.share())
+        args3.push(JsVal.of_bool(is_main))
+        args3.push(options.share())
+        var r3 = proxy_apply(orig, cjs, args3)
+        if cacheable {
+            state.set_str("cjs", r3.share())
+        }
+        return r3
+    }
+    _rt_delegated_cjs.set(rid, _rt_delegated_cjs.get(rid) + 1)
+    try {
+        var expected = JsVal.of_undefined()
+        var miss = false
+        try {
+            expected = resolve_routed_cjs(rid, request.clone(), route.share(), parent.share(), is_main, routed_options.share())
+        } catch err {
+            var tv = take_thrown_val(err.to(Str))
+            if route.prop_own_value(JsKey.str("kind")).as_str() != "interception" || !is_unselected_package_miss(tv.share()) {
+                _rt_delegated_cjs.set(rid, _rt_delegated_cjs.get(rid) - 1)
+                throw_js_val(tv)
+            }
+            miss = true
+        }
+        if miss {
+            var fallback_route = JsVal.of_object()
+            fallback_route.set_str("kind", JsVal.of_str("native-after-interception"))
+            fallback_route.set_str("parent", route.prop_own_value(JsKey.str("after")))
+            expected = resolve_routed_cjs(rid, request, fallback_route, parent, is_main, routed_options)
+        }
+        _rt_delegated_cjs.set(rid, _rt_delegated_cjs.get(rid) - 1)
+        if cacheable {
+            state.set_str("cjs", expected.share())
+        }
+        return expected
+    } catch outer_err {
+        _rt_delegated_cjs.set(rid, _rt_delegated_cjs.get(rid) - 1)
+        var otv = take_thrown_val(outer_err.to(Str))
+        throw_js_val(otv)
+    }
+    return JsVal.of_undefined()
+}
+
+type RouterCallable as JsCallable {
+    pub op Str
+    pub rid int
+    pub box JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RouterCallable { op: .op.clone(), rid: .rid, box: .box.share() }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .op == "esm_wrap_v2" {
+            var parent_u = ""
+            var has_parent = false
+            if args.len() > 0 && args.get(0).tag() == JS_STR {
+                parent_u = args.get(0).as_str()
+                has_parent = true
+            }
+            var req = args.get(1).share()
+            // skipSyncHooks extra argument (args.len() > 2) delegates straight to original
+            if args.len() > 2 {
+                var oargs = List<JsVal>.new()
+                var ai = 0
+                while ai < args.len() {
+                    oargs.push(args.get(ai).share())
+                    ai = ai + 1
+                }
+                return proxy_apply(_rt_orig_esm.get(.rid).share(), active_internal_esm(), oargs)
+            }
+            var spec_v2 = req.prop_own_value(JsKey.str("specifier")).as_str()
+            var attrs = req.prop_own_value(JsKey.str("attributes"))
+            var res = adapt_esm_resolve(.rid, spec_v2, parent_u.clone(), attrs, has_parent)
+            return esm_relocate_result(.rid, res, has_parent, parent_u)
+        }
+        if .op == "esm_wrap_v1" {
+            var spec1 = args.get(0).as_str()
+            var parent_u1 = ""
+            var has_parent1 = false
+            if args.len() > 1 && args.get(1).tag() == JS_STR {
+                parent_u1 = args.get(1).as_str()
+                has_parent1 = true
+            }
+            var attrs1 = JsVal.of_object()
+            if args.len() > 2 && args.get(2).tag() == JS_OBJECT {
+                attrs1 = args.get(2).share()
+            }
+            var res1 = adapt_esm_resolve(.rid, spec1, parent_u1.clone(), attrs1, has_parent1)
+            return esm_relocate_result(.rid, res1, has_parent1, parent_u1)
+        }
+        if .op == "cjs_wrap" {
+            var req_c = args.get(0).as_str()
+            var par_c = JsVal.of_undefined()
+            if args.len() > 1 {
+                par_c = args.get(1).share()
+            }
+            var main_c = false
+            if args.len() > 2 && args.get(2).tag() == JS_BOOL {
+                main_c = args.get(2).as_bool()
+            }
+            var opts_c = JsVal.of_undefined()
+            if args.len() > 3 {
+                opts_c = args.get(3).share()
+            }
+            var fname = cjs_wrapped_resolve(.rid, req_c, par_c.share(), main_c, opts_c)
+            if fname.tag() == JS_STR && vfs_is_abs(fname.as_str()) {
+                var has_pf = false
+                var pfile = ""
+                if par_c.tag() == JS_OBJECT {
+                    var pf = par_c.prop_own_value(JsKey.str("filename"))
+                    if pf.tag() == JS_STR {
+                        has_pf = true
+                        pfile = pf.as_str()
+                    }
+                }
+                return JsVal.of_str(router_relocate_path(.rid, fname.as_str(), has_pf, pfile))
+            }
+            return fname
+        }
+        if .op == "cjs_resolve_native" {
+            var b = .box.share()
+            var req_n = b.prop_own_value(JsKey.str("request")).as_str()
+            var par_n = b.prop_own_value(JsKey.str("parent"))
+            var pfn_n = b.prop_own_value(JsKey.str("parentFilename")).as_str()
+            var main_n = b.prop_own_value(JsKey.str("isMain")).as_bool()
+            var opts_n = b.prop_own_value(JsKey.str("options"))
+            var sp = args.get(0).share()
+            var synth = JsVal.of_object()
+            synth.set_str("id", JsVal.of_str(pfn_n.clone()))
+            if par_n.tag() == JS_OBJECT && par_n.prop_own_value(JsKey.str("parent")).tag() != JS_UNDEFINED {
+                synth.set_str("parent", par_n.prop_own_value(JsKey.str("parent")))
+            }
+            synth.set_str("filename", JsVal.of_str(pfn_n))
+            synth.set_str("paths", sp)
+            var ropts = JsVal.of_undefined()
+            if opts_n.tag() == JS_OBJECT && opts_n.prop_own_value(JsKey.str("conditions")).tag() != JS_UNDEFINED {
+                ropts = JsVal.of_object()
+                ropts.set_str("conditions", opts_n.prop_own_value(JsKey.str("conditions")))
+            }
+            var oargs2 = List<JsVal>.new()
+            oargs2.push(JsVal.of_str(req_n))
+            oargs2.push(synth.share())
+            oargs2.push(JsVal.of_bool(main_n))
+            oargs2.push(ropts.share())
+            return proxy_apply(_rt_orig_cjs.get(.rid).share(), active_internal_cjs(), oargs2)
+        }
+        if .op == "cjs_resolve_entry" {
+            var b2 = .box.share()
+            var req_e = b2.prop_own_value(JsKey.str("request")).as_str()
+            var par_e = b2.prop_own_value(JsKey.str("parent"))
+            var main_e = b2.prop_own_value(JsKey.str("isMain")).as_bool()
+            var opts_e = b2.prop_own_value(JsKey.str("options"))
+            var entry_e = args.get(0).share()
+            var after_e = args.get(1).share()
+            var route_e = JsVal.of_object()
+            route_e.set_str("kind", JsVal.of_str("interception"))
+            route_e.set_str("entry", entry_e)
+            route_e.set_str("after", after_e)
+            _rt_delegated_cjs.set(.rid, _rt_delegated_cjs.get(.rid) + 1)
+            try {
+                var r_e = resolve_routed_cjs(.rid, req_e, route_e, par_e, main_e, opts_e)
+                _rt_delegated_cjs.set(.rid, _rt_delegated_cjs.get(.rid) - 1)
+                return r_e
+            } catch err_e {
+                _rt_delegated_cjs.set(.rid, _rt_delegated_cjs.get(.rid) - 1)
+                var tv_e = take_thrown_val(err_e.to(Str))
+                throw_js_val(tv_e)
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "packageDir" {
+            return router_package_dir(.rid, args.get(0).as_str(), args.get(1).as_str())
+        }
+        if .op == "replace" {
+            router_replace(.rid, args.get(0).share())
+            return JsVal.of_undefined()
+        }
+        if .op == "dispose" {
+            if _rt_disposed.get(.rid) {
+                return JsVal.of_undefined()
+            }
+            _rt_disposed.set(.rid, true)
+            var cjs = active_internal_cjs()
+            var cur_cjs_fn = cjs.get_str("_resolveFilename")
+            var w_cjs = _rt_wrapped_cjs.get(.rid).share()
+            if cur_cjs_fn.container_id() == w_cjs.container_id() {
+                cjs.set_str("_resolveFilename", _rt_orig_cjs.get(.rid).share())
+            }
+            var esm = active_internal_esm()
+            var w_esm = _rt_wrapped_esm.get(.rid).share()
+            if esm.get_str("resolveSync").container_id() == w_esm.container_id() {
+                esm.set_str("resolveSync", _rt_orig_esm.get(.rid).share())
+            }
+            if !_loader_is_modern {
+                esm.set_str("resolve", _rt_orig_esm_async.get(.rid).share())
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "worker_dispose" {
+            var prev = .box.share()
+            worker_set_env_data(WORKER_RESOLUTION_KEY, prev)
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+/// Install one runtime resolution as the interception on the active ESM and CJS resolvers.
+pub fn install_runtime_interception(resolution JsVal) JsVal {
+    ensure_internal_modules_initialized()
+    var esm = active_internal_esm()
+    var cjs = active_internal_cjs()
+
+    var rid = _rt_compiled.len()
+    _rt_compiled.push(compile_resolution_obj(resolution.share()))
+    _rt_linked_targets.push(linked_targets_from_resolution(resolution))
+    _rt_moved.push(moved_dirs_new())
+    _rt_delegated_esm.push(JsVal.of_undefined())
+    _rt_delegated_cjs.push(0)
+    _rt_disposed.push(false)
+
+    var orig_esm = esm.get_str("resolveSync")
+    var orig_esm_async = esm.get_str("resolve")
+    var orig_cjs = cjs.get_str("_resolveFilename")
+    _rt_orig_esm.push(orig_esm.share())
+    _rt_orig_esm_async.push(orig_esm_async.share())
+    _rt_orig_cjs.push(orig_cjs.share())
+
+    var wrapped_esm = JsVal.of_undefined()
+    if _loader_is_modern {
+        wrapped_esm = register_js_function("resolveSync", 2, false, JsVal.of_undefined(),
+            RouterCallable { op: "esm_wrap_v2", rid: rid, box: JsVal.of_undefined() })
+        esm.set_str("resolveSync", wrapped_esm.share())
+    } else {
+        wrapped_esm = register_js_function("resolveSync", 3, false, JsVal.of_undefined(),
+            RouterCallable { op: "esm_wrap_v1", rid: rid, box: JsVal.of_undefined() })
+        esm.set_str("resolveSync", wrapped_esm.share())
+        esm.set_str("resolve", wrapped_esm.share())
+    }
+    _rt_wrapped_esm.push(wrapped_esm.share())
+
+    var wrapped_cjs = register_js_function("_resolveFilename", 4, false, JsVal.of_undefined(),
+        RouterCallable { op: "cjs_wrap", rid: rid, box: JsVal.of_undefined() })
+    cjs.set_str("_resolveFilename", wrapped_cjs.share())
+    _rt_wrapped_cjs.push(wrapped_cjs.share())
+
+    var handle = JsVal.of_object()
+    handle.set_str("packageDir", register_js_function("packageDir", 2, false, JsVal.of_undefined(),
+        RouterCallable { op: "packageDir", rid: rid, box: JsVal.of_undefined() }))
+    handle.set_str("replace", register_js_function("replace", 1, false, JsVal.of_undefined(),
+        RouterCallable { op: "replace", rid: rid, box: JsVal.of_undefined() }))
+    handle.set_str("dispose", register_js_function("dispose", 0, false, JsVal.of_undefined(),
+        RouterCallable { op: "dispose", rid: rid, box: JsVal.of_undefined() }))
+    return handle
+}
+
+/// Publish one runtime resolution for Harness-owned Workers; returns disposer function.
+pub fn register_worker_resolution(resolution JsVal) JsVal {
+    var previous = worker_get_env_data(WORKER_RESOLUTION_KEY)
+    var payload = JsVal.of_object()
+    payload.set_str("resolution", resolution)
+    worker_set_env_data(WORKER_RESOLUTION_KEY, payload)
+    return register_js_function("disposeWorkerResolution", 0, false, JsVal.of_undefined(),
+        RouterCallable { op: "worker_dispose", rid: -1, box: previous })
+}

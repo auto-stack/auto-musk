@@ -1,0 +1,452 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/package-meta` mirrored from
+// `packages/boot/app-boot/src/package-meta.ts` (blob b54a930724ae764d6a39a118ad0b46e0dc88f5e5)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.array_buffer_to_base64
+use cosmokit.index.str_to_utf16
+use cordis.index.proxy_apply
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_parse
+use loader.index.ModuleLoader
+use profile_resolution_legacy_links.real_module_file
+use profile_resolution_legacy_links.vfs_dirname
+use profile_resolution_legacy_links.vfs_exists
+use profile_resolution_legacy_links.vfs_extname
+use profile_resolution_legacy_links.vfs_file_url_to_path
+use profile_resolution_legacy_links.vfs_has_uri_scheme
+use profile_resolution_legacy_links.vfs_is_abs
+use profile_resolution_legacy_links.vfs_is_win32_abs
+use profile_resolution_legacy_links.vfs_join
+use profile_resolution_legacy_links.vfs_norm
+use profile_resolution_legacy_links.vfs_read_byte_len
+use profile_resolution_legacy_links.vfs_read_bytes
+use profile_resolution_legacy_links.vfs_read_text
+use profile_resolution_legacy_links.vfs_readdir
+use profile_resolution_legacy_links.vfs_realpath_js
+use profile_resolution_legacy_links.vfs_relative
+use profile_resolution_legacy_links.vfs_resolve
+use profile_resolution_legacy_links.vfs_stat
+use profile_resolution_resolver.bare_package_name
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+
+const MAX_ICON_BYTES int = 262144
+const LOWER_ALPHA Str = "abcdefghijklmnopqrstuvwxyz"
+
+fn to_lower_ascii(s Str) Str {
+    var units = str_to_utf16(s.clone())
+    var out = ""
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        if u >= 65 && u <= 90 {
+            out = out + LOWER_ALPHA.slice(u - 65, u - 64).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn is_ascii_letter_u(u int) bool {
+    return (u >= 65 && u <= 90) || (u >= 97 && u <= 122)
+}
+
+fn is_ascii_alnum_u(u int) bool {
+    return is_ascii_letter_u(u) || (u >= 48 && u <= 57)
+}
+
+/// Match `/^[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*$/u`.
+fn is_valid_language_id(s Str) bool {
+    var units = str_to_utf16(s)
+    var n = units.len()
+    var i = 0
+    while i < n && is_ascii_letter_u(units.get(i)) {
+        i = i + 1
+    }
+    if i < 2 || i > 8 {
+        return false
+    }
+    while i < n {
+        if units.get(i) != 45 { // '-'
+            return false
+        }
+        i = i + 1
+        var seg_start = i
+        while i < n && is_ascii_alnum_u(units.get(i)) {
+            i = i + 1
+        }
+        var seg_len = i - seg_start
+        if seg_len < 1 || seg_len > 8 {
+            return false
+        }
+    }
+    return true
+}
+
+fn is_whitespace_only(s Str) bool {
+    var units = str_to_utf16(s)
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        if u != 32 && u != 9 && u != 10 && u != 13 && u != 12 && u != 11 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn ends_with_json(s Str) bool {
+    if s.len() < 5 {
+        return false
+    }
+    return s.slice(s.len() - 5, s.len()).to(Str) == ".json"
+}
+
+fn icon_media_type(file_ext Str) Str {
+    var l = to_lower_ascii(file_ext)
+    if l == ".svg" { return "image/svg+xml" }
+    if l == ".png" { return "image/png" }
+    if l == ".jpg" || l == ".jpeg" { return "image/jpeg" }
+    if l == ".webp" { return "image/webp" }
+    return ""
+}
+
+fn err_to_string(err JsVal) Str {
+    if err.tag() == JS_OBJECT {
+        var n = err.prop_own_value(JsKey.str("name"))
+        var m = err.prop_own_value(JsKey.str("message"))
+        if n.tag() == JS_STR && m.tag() == JS_STR {
+            return n.as_str() + ": " + m.as_str()
+        }
+        if m.tag() == JS_STR {
+            return m.as_str()
+        }
+    }
+    if err.tag() == JS_STR {
+        return err.as_str()
+    }
+    return "Error"
+}
+
+/// Resolve a plugin resource through the active ESM resolver without evaluating it.
+pub fn resolve_plugin_resource(specifier Str, parent_url Str) Str {
+    var loader = ModuleLoader.from_internal()
+    if loader.tag() != JS_OBJECT && loader.tag() != JS_FUNC {
+        throw_plain_error("Error", "Plugin metadata requires the Node module resolver")
+    }
+    var ver_v = loader.prop_own_value(JsKey.str("version"))
+    var ver = ""
+    if ver_v.tag() == JS_STR {
+        ver = ver_v.as_str()
+    }
+    var resolve_fn = loader.prop_own_value(JsKey.str("resolveSync"))
+    var args = List<JsVal>.new()
+    if ver == "v2" {
+        var req = JsVal.of_object()
+        req.set_str("specifier", JsVal.of_str(specifier))
+        req.set_str("attributes", JsVal.of_object())
+        args.push(JsVal.of_str(parent_url))
+        args.push(req.share())
+    } else {
+        args.push(JsVal.of_str(specifier))
+        args.push(JsVal.of_str(parent_url))
+        args.push(JsVal.of_object())
+    }
+    var result = proxy_apply(resolve_fn, loader, args)
+    var url_v = result.prop_own_value(JsKey.str("url"))
+    return vfs_file_url_to_path(url_v.as_str())
+}
+
+fn is_missing_resource(err JsVal) bool {
+    if err.tag() != JS_OBJECT {
+        return false
+    }
+    var cv = err.prop_own_value(JsKey.str("code"))
+    if cv.tag() != JS_STR {
+        return false
+    }
+    var c = cv.as_str()
+    return (c == "ERR_PACKAGE_PATH_NOT_EXPORTED"
+        || c == "ERR_MODULE_NOT_FOUND"
+        || c == "MODULE_NOT_FOUND"
+        || c == "ENOENT"
+        || c == "ENOTDIR")
+}
+
+fn optional_resource_path(specifier Str, parent_url Str) JsVal {
+    try {
+        var p = resolve_plugin_resource(specifier, parent_url)
+        return JsVal.of_str(p)
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        if is_missing_resource(tv.share()) {
+            return JsVal.of_undefined()
+        }
+        throw_js_val(tv)
+    }
+    return JsVal.of_undefined()
+}
+
+fn object_of(val JsVal, path_label Str) JsVal {
+    var t = val.tag()
+    if t != JS_OBJECT {
+        throw_plain_error("Error", path_label + " must be an object")
+    }
+    return val
+}
+
+fn text_of(val JsVal, path_label Str) JsVal {
+    if val.tag() == JS_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    if val.tag() != JS_STR || is_whitespace_only(val.as_str()) {
+        throw_plain_error("Error", path_label + " must be a non-empty string")
+    }
+    return val
+}
+
+fn read_object(file Str) JsVal {
+    var parsed = JsVal.of_undefined()
+    try {
+        var txt = vfs_read_text(file.clone())
+        parsed = js_json_parse(txt)
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        throw_plain_error("Error", file + ": " + err_to_string(tv))
+    }
+    return object_of(parsed, file)
+}
+
+fn fallback_text(val JsVal) JsVal {
+    if val.tag() == JS_STR && !is_whitespace_only(val.as_str()) {
+        return val
+    }
+    return JsVal.of_undefined()
+}
+
+fn assert_package_owned(file Str, pkg_name Str) void {
+    var dir = vfs_dirname(file.clone())
+    while true {
+        var mp = vfs_join(dir.clone(), "package.json")
+        if vfs_exists(mp.clone()) {
+            var m = read_object(mp)
+            var nv = m.prop_own_value(JsKey.str("name"))
+            if nv.tag() == JS_STR && nv.as_str() == pkg_name {
+                return
+            }
+        }
+        var par = vfs_dirname(dir.clone())
+        if par == dir {
+            throw_plain_error("Error", file + ": icon must remain inside its package directory")
+        }
+        dir = par
+    }
+}
+
+fn icon_of(specifier Str, pkg_name Str, parent_url Str, has_manifest bool, manifest_path Str, value JsVal) JsVal {
+    var icon_v = JsVal.of_undefined()
+    if has_manifest {
+        icon_v = text_of(value, manifest_path.clone() + ": icon")
+    }
+    var target = ""
+    var label = ""
+    if has_manifest && icon_v.tag() == JS_STR {
+        var icon = icon_v.as_str()
+        if vfs_is_abs(icon.clone()) || vfs_is_win32_abs(icon.clone()) || vfs_has_uri_scheme(icon.clone()) {
+            throw_plain_error("Error", manifest_path + ": icon must be a relative file path")
+        }
+        label = manifest_path.clone()
+        var root = vfs_realpath_js(vfs_dirname(manifest_path))
+        target = vfs_resolve(root.clone(), icon)
+        var real_t = real_module_file(target.clone())
+        var local = vfs_relative(root, real_t)
+        if local == ".." || (local.len() >= 3 && local.slice(0, 3).to(Str) == "../") || vfs_is_abs(local) {
+            throw_plain_error("Error", label + ": icon must remain inside its manifest directory")
+        }
+    } else {
+        var exp_v = optional_resource_path(specifier + "/icon", parent_url)
+        if exp_v.tag() != JS_STR {
+            return JsVal.of_undefined()
+        }
+        target = exp_v.as_str()
+        label = target.clone()
+        assert_package_owned(real_module_file(target.clone()), pkg_name)
+    }
+    var media_type = icon_media_type(vfs_extname(target.clone()))
+    if media_type == "" {
+        throw_plain_error("Error", label + ": icon must be SVG, PNG, JPEG, or WebP")
+    }
+    var file = real_module_file(target)
+    var st = vfs_stat(file.clone())
+    var is_reg_file = st.prop_own_value(JsKey.str("isFile")).as_bool()
+    if !is_reg_file {
+        throw_plain_error("Error", label + ": icon must be a regular file")
+    }
+    if st.prop_own_value(JsKey.str("size")).as_int() > MAX_ICON_BYTES {
+        throw_plain_error("Error", label + ": icon exceeds 256 KiB")
+    }
+    if vfs_read_byte_len(file.clone()) > MAX_ICON_BYTES {
+        throw_plain_error("Error", label + ": icon exceeds 256 KiB")
+    }
+    var bytes = vfs_read_bytes(file)
+    if bytes.len() > MAX_ICON_BYTES {
+        throw_plain_error("Error", label + ": icon exceeds 256 KiB")
+    }
+    var b64 = array_buffer_to_base64(JsVal.of_array_buffer(bytes))
+    return JsVal.of_str("data:" + media_type + ";base64," + b64)
+}
+
+fn dictionaries_of(english_path Str, specifier Str, parent_url Str) JsVal {
+    var dicts = JsVal.of_object()
+    var eng_dir = vfs_dirname(english_path)
+    var entries = vfs_readdir(eng_dir.clone())
+    var i = 0
+    while i < entries.len() {
+        var name = entries.get(i).clone()
+        if !ends_with_json(name.clone()) {
+            i = i + 1
+            continue
+        }
+        var resource = specifier.clone() + "/locale/" + name.clone()
+        var language = name.slice(0, name.len() - 5).to(Str)
+        if !is_valid_language_id(language.clone()) {
+            throw_plain_error("Error", resource + " must use a language id as its filename")
+        }
+        var id = to_lower_ascii(language)
+        if dicts.has_own(JsKey.str(id.clone())) {
+            throw_plain_error("Error", resource + " duplicates locale " + id)
+        }
+        var file = resolve_plugin_resource(resource.clone(), parent_url.clone())
+        if vfs_dirname(file.clone()) != eng_dir {
+            throw_plain_error("Error", resource + ": " + file + " must share the English locale directory " + eng_dir)
+        }
+        var parsed = read_object(file.clone())
+        var meta_raw = parsed.prop_own_value(JsKey.str("meta"))
+        var fields = JsVal.of_object()
+        if meta_raw.tag() != JS_UNDEFINED {
+            var meta = object_of(meta_raw, file.clone() + ": meta")
+            var tv = text_of(meta.prop_own_value(JsKey.str("title")), file.clone() + ": meta.title")
+            var dv = text_of(meta.prop_own_value(JsKey.str("description")), file + ": meta.description")
+            fields.set_str("title", tv)
+            fields.set_str("description", dv)
+        } else {
+            fields.set_str("title", JsVal.of_undefined())
+            fields.set_str("description", JsVal.of_undefined())
+        }
+        dicts.set_str(id, fields)
+        i = i + 1
+    }
+    return dicts
+}
+
+fn localized_text(field Str, dicts JsVal, fallback JsVal, final_fallback Str) JsVal {
+    var lang_keys = dicts.own_enumerable_string_keys()
+    var pairs_k = List<Str>.new()
+    var pairs_v = List<Str>.new()
+    var i = 0
+    while i < lang_keys.len() {
+        var lang = lang_keys.get(i).clone()
+        var fields = dicts.prop_own_value(JsKey.str(lang.clone()))
+        var val = fields.prop_own_value(JsKey.str(field.clone()))
+        if val.tag() == JS_STR {
+            pairs_k.push(lang.move)
+            pairs_v.push(val.as_str())
+        }
+        i = i + 1
+    }
+    if pairs_k.len() == 0 {
+        return fallback
+    }
+    var out = JsVal.of_object()
+    var en_val = final_fallback
+    if fallback.tag() == JS_STR {
+        en_val = fallback.as_str()
+    }
+    out.set_str("en", JsVal.of_str(en_val))
+    var j = 0
+    while j < pairs_k.len() {
+        out.set_str(pairs_k.get(j).clone(), JsVal.of_str(pairs_v.get(j).clone()))
+        j = j + 1
+    }
+    return out
+}
+
+/// Read plugin locale JSON display text and icon without evaluating JavaScript entries.
+pub fn read_plugin_meta(specifier Str, parent_url Str) JsVal {
+    var pkg_v = bare_package_name(specifier.clone())
+    if pkg_v.tag() != JS_STR {
+        return JsVal.of_undefined()
+    }
+    var pkg_name = pkg_v.as_str()
+    try {
+        var english_v = optional_resource_path(specifier.clone() + "/locale/en.json", parent_url.clone())
+        var dicts = JsVal.of_object()
+        if english_v.tag() == JS_STR {
+            dicts = dictionaries_of(english_v.as_str(), specifier.clone(), parent_url.clone())
+        }
+        var has_manifest = false
+        var manifest_path = ""
+        var manifest = JsVal.of_undefined()
+        if pkg_name == specifier {
+            var mp_v = optional_resource_path(specifier.clone() + "/package.json", parent_url.clone())
+            if mp_v.tag() == JS_STR {
+                has_manifest = true
+                manifest_path = mp_v.as_str()
+                manifest = read_object(manifest_path.clone())
+            }
+        }
+        var m_name = JsVal.of_undefined()
+        var m_desc = JsVal.of_undefined()
+        var m_icon = JsVal.of_undefined()
+        if manifest.tag() == JS_OBJECT {
+            m_name = fallback_text(manifest.prop_own_value(JsKey.str("name")))
+            m_desc = fallback_text(manifest.prop_own_value(JsKey.str("description")))
+            m_icon = manifest.prop_own_value(JsKey.str("icon"))
+        }
+        var title = localized_text("title", dicts.share(), m_name, specifier.clone())
+        var description = localized_text("description", dicts, m_desc, "")
+        var res = JsVal.of_object()
+        if title.tag() != JS_UNDEFINED {
+            res.set_str("title", title.share())
+        }
+        if description.tag() != JS_UNDEFINED {
+            res.set_str("description", description.share())
+        }
+        var icon_res = JsVal.of_undefined()
+        try {
+            icon_res = icon_of(specifier.clone(), pkg_name, parent_url, has_manifest, manifest_path, m_icon)
+        } catch ierr {
+            var itv = take_thrown_val(ierr.to(Str))
+            res.set_str("error", JsVal.of_str("Plugin metadata for " + specifier + ": " + err_to_string(itv)))
+            return res
+        }
+        if title.tag() == JS_UNDEFINED && description.tag() == JS_UNDEFINED && icon_res.tag() == JS_UNDEFINED {
+            return JsVal.of_undefined()
+        }
+        if icon_res.tag() == JS_STR {
+            res.set_str("icon", icon_res)
+        }
+        return res
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        var err_obj = JsVal.of_object()
+        err_obj.set_str("error", JsVal.of_str("Plugin metadata for " + specifier + ": " + err_to_string(tv)))
+        return err_obj
+    }
+    return JsVal.of_undefined()
+}
