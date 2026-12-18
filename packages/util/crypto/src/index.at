@@ -1,0 +1,222 @@
+// Pure Auto `@deepseek-ai/dsh-util-crypto` mirrored from deepseek-harness
+// `packages/util/crypto/src/index.ts` (blob cfb55b57a5d868974b17a478902d98813eea5906)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Zero native bindings; includes injectable byte-provider hook matching upstream
+// `crypto.getRandomValues` without secure-context `crypto.randomUUID`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_array_buffer_source
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+
+const JS_UNDEFINED int = 0
+const JS_INT int = 3
+const JS_ARRAY int = 5
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+
+const B64_ALPHA Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const HEX_DIGITS Str = "0123456789abcdef"
+
+var _rng_s0 i64 = 123456789i64
+var _rng_s1 i64 = 362436069i64
+var _custom_rng_box List<JsVal> = List<JsVal>.new()
+
+/// Test hook: inject an object or function acting as `getRandomValues(bytes)`
+/// (pass `JsVal.of_undefined()` to restore the built-in PRNG).
+pub fn crypto_set_rng(hook JsVal) void {
+    _custom_rng_box = List<JsVal>.new()
+    if hook.tag() != JS_UNDEFINED {
+        _custom_rng_box.push(hook.move)
+    }
+}
+
+/// Reset built-in deterministic PRNG state and clear custom hook.
+pub fn crypto_reset_rng() void {
+    _rng_s0 = 123456789i64
+    _rng_s1 = 362436069i64
+    _custom_rng_box = List<JsVal>.new()
+}
+
+fn next_prng_byte() int {
+    // Overflow-safe positive 31-bit combined LCG streams in i64.
+    _rng_s0 = (_rng_s0 * 48271i64) % 2147483647i64
+    _rng_s1 = (_rng_s1 * 16807i64 + 12345i64) % 2147483647i64
+    var mixed = (_rng_s0 ^ _rng_s1)
+    if mixed < 0i64 {
+        mixed = -mixed
+    }
+    var b = (mixed / 256i64) % 256i64
+    return b.to(int)
+}
+
+fn read_byte_list(data JsVal) List<int> {
+    if is_array_buffer_source(data.share()) {
+        return data.buffer_bytes()
+    }
+    var t = data.tag()
+    if t == JS_ARRAY || t == JS_FROZEN_ARRAY {
+        var out = List<int>.new()
+        var n = data.arr_len()
+        var i = 0
+        while i < n {
+            var el = data.arr_get(i)
+            if el.tag() == JS_INT {
+                out.push(el.as_int() % 256)
+            } else {
+                out.push(0)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    throw_plain_error("TypeError", "bytesToBase64 expects a Uint8Array or byte array")
+    return List<int>.new()
+}
+
+fn join_chunks_tree(chunks List<Str>) Str {
+    if chunks.len() == 0 {
+        return ""
+    }
+    var cur = chunks
+    while cur.len() > 1 {
+        var next = List<Str>.new()
+        var i = 0
+        while i < cur.len() {
+            if i + 1 < cur.len() {
+                next.push(cur.get(i).clone() + cur.get(i + 1).clone())
+            } else {
+                next.push(cur.get(i).clone())
+            }
+            i = i + 2
+        }
+        cur = next.move
+    }
+    return cur.get(0).clone()
+}
+
+/// Encode bytes as canonical base64 in O(n log n) time without quadratic string copies.
+pub fn bytes_to_base64(data JsVal) Str {
+    var bytes = read_byte_list(data)
+    var n = bytes.len()
+    if n == 0 {
+        return ""
+    }
+    var chunks = List<Str>.new()
+    var i = 0
+    while i < n {
+        // Group up to 48 bytes (16 triples = 64 base64 chars) per chunk.
+        var end = i + 48
+        if end > n {
+            end = n
+        }
+        var part = ""
+        while i < end {
+            var b0 = bytes.get(i) & 0xff
+            var b1 = 0
+            var b2 = 0
+            var remain = n - i
+            if remain >= 2 {
+                b1 = bytes.get(i + 1) & 0xff
+            }
+            if remain >= 3 {
+                b2 = bytes.get(i + 2) & 0xff
+            }
+            var triple = b0 * 65536 + b1 * 256 + b2
+            var c0 = (triple / 262144) % 64
+            var c1 = (triple / 4096) % 64
+            var c2 = (triple / 64) % 64
+            var c3 = triple % 64
+            part = part + B64_ALPHA.slice(c0, c0 + 1)
+            part = part + B64_ALPHA.slice(c1, c1 + 1)
+            if remain >= 2 {
+                part = part + B64_ALPHA.slice(c2, c2 + 1)
+            } else {
+                part = part + "="
+            }
+            if remain >= 3 {
+                part = part + B64_ALPHA.slice(c3, c3 + 1)
+            } else {
+                part = part + "="
+            }
+            i = i + 3
+        }
+        chunks.push(part.move)
+    }
+    return join_chunks_tree(chunks)
+}
+
+fn byte_to_hex2(b int) Str {
+    var v = b & 0xff
+    var hi = (v / 16) % 16
+    var lo = v % 16
+    return HEX_DIGITS.slice(hi, hi + 1) + HEX_DIGITS.slice(lo, lo + 1)
+}
+
+fn fill_random_16() List<int> {
+    if _custom_rng_box.len() > 0 {
+        var hook = _custom_rng_box.get(0).share()
+        var bytes_arr = JsVal.of_array()
+        var idx = 0
+        while idx < 16 {
+            bytes_arr.arr_push(JsVal.of_int(0))
+            idx = idx + 1
+        }
+        var args = List<JsVal>.new()
+        args.push(bytes_arr.share())
+        var res = JsVal.of_undefined()
+        if hook.tag() == JS_FUNC {
+            res = proxy_apply(hook.share(), JsVal.of_undefined(), args)
+        } else {
+            var fn_grv = proxy_get(hook.share(), JsKey.str("getRandomValues"), hook.share())
+            res = proxy_apply(fn_grv, hook, args)
+        }
+        var src = bytes_arr
+        if res.tag() == JS_ARRAY || res.tag() == JS_FROZEN_ARRAY || is_array_buffer_source(res.share()) {
+            src = res
+        }
+        return read_byte_list(src)
+    }
+    var out = List<int>.new()
+    var i = 0
+    while i < 16 {
+        out.push(next_prng_byte())
+        i = i + 1
+    }
+    return out
+}
+
+/// Random v4 UUID formatted per RFC 9562 §5.4 (`8-4-4-4-12`).
+pub fn random_uuid() Str {
+    var raw = fill_random_16()
+    var p0 = ""
+    var p1 = ""
+    var p2 = ""
+    var p3 = ""
+    var p4 = ""
+    var i = 0
+    while i < 16 {
+        var b = raw.get(i) & 0xff
+        if i == 6 {
+            b = (b & 0x0f) | 0x40
+        } else if i == 8 {
+            b = (b & 0x3f) | 0x80
+        }
+        var hx = byte_to_hex2(b)
+        if i < 4 {
+            p0 = p0 + hx
+        } else if i < 6 {
+            p1 = p1 + hx
+        } else if i < 8 {
+            p2 = p2 + hx
+        } else if i < 10 {
+            p3 = p3 + hx
+        } else {
+            p4 = p4 + hx
+        }
+        i = i + 1
+    }
+    return p0 + "-" + p1 + "-" + p2 + "-" + p3 + "-" + p4
+}

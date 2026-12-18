@@ -1,0 +1,371 @@
+// Pure Auto `@deepseek-ai/dsh-scope` core primitives mirrored from deepseek-harness
+// `packages/core/scope/src/index.ts` (blob ef64440ac4c4aa579cc95898a467a91ff76bc4c3)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Split cleanly into `core.at` -> `store.at` -> barrel `index.at` to eliminate the
+// upstream `index.ts` <-> `store.ts` intra-package cycle (pure Auto, zero native bindings).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.is_object
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+use cordis.index.sym_filter
+use cordis.index.throw_plain_error
+
+const JS_UNDEFINED int = 0
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+
+const SC_FN_REGULAR int = 0
+
+var _k_scope_id int = -1
+
+var _scope_parents List<dynamic> = List<dynamic>.new()
+var _carrier_keys List<dynamic> = List<dynamic>.new()
+
+/// Internal context tag symbol written by `create_scope`.
+pub fn k_scope_symbol() JsSymbol {
+    if _k_scope_id < 0 {
+        var s = JsSymbol.unique("dsh.scope")
+        _k_scope_id = s.id
+    }
+    return JsSymbol {
+        id: _k_scope_id,
+        desc: "dsh.scope",
+        is_global: false,
+        global_key: ""
+    }
+}
+
+/// Reset module-level scope parent & carrier tables (isolated test helper).
+pub fn scope_reset_state() void {
+    _scope_parents = List<dynamic>.new()
+    _carrier_keys = List<dynamic>.new()
+}
+
+fn scope_key_id(v JsVal) int {
+    if !is_object(v.share()) && v.tag() != JS_FUNC {
+        return -1
+    }
+    var wk = v.weak_identity_key()
+    if wk > 0 {
+        return wk
+    }
+    var cid = v.container_id()
+    if cid >= 0 {
+        return cid + 1
+    }
+    return -1
+}
+
+fn find_scope_parent_idx(key_id int) int {
+    if key_id <= 0 {
+        return -1
+    }
+    var i = 0
+    while i < _scope_parents.len() {
+        var r dynamic = _scope_parents.get(i)
+        var kid int = r.key_id
+        if kid == key_id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_carrier_idx(carrier_id int) int {
+    if carrier_id <= 0 {
+        return -1
+    }
+    var i = 0
+    while i < _carrier_keys.len() {
+        var r dynamic = _carrier_keys.get(i)
+        var cid int = r.carrier_id
+        if cid == carrier_id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+type ScopeCoreCallable as JsCallable {
+    op Str
+    data JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sc_core_dispatch(.op, .data.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ScopeCoreCallable { op: .op.clone(), data: .data.share() }
+        return c
+    }
+}
+
+fn make_sc_fn(name Str, len int, op Str, data JsVal) JsVal {
+    return register_js_function(
+        name,
+        SC_FN_REGULAR,
+        false,
+        JsVal.of_undefined(),
+        ScopeCoreCallable { op: op, data: data }
+    )
+}
+
+fn link_scope_parent(key JsVal, parent JsVal) void {
+    var key_id = scope_key_id(key.share())
+    if key_id <= 0 {
+        throw_plain_error("TypeError", "dsh-scope: scope key must be an object")
+        return
+    }
+    var cursor = parent.share()
+    while !is_nullable(cursor) && cursor.tag() != JS_UNDEFINED {
+        var cid = scope_key_id(cursor.share())
+        if cid == key_id {
+            throw_plain_error("Error", "dsh-scope: scope parent link would form a cycle")
+            return
+        }
+        cursor = scope_parent_of(cursor)
+    }
+    var idx = find_scope_parent_idx(key_id)
+    if idx >= 0 {
+        var rec dynamic = _scope_parents.get(idx)
+        rec.parent_raw = parent.raw
+    } else {
+        var rec dynamic = {
+            "key_id": key_id,
+            "parent_raw": parent.raw
+        }
+        _scope_parents.push(rec.move)
+    }
+}
+
+/// Bind `parent` as `key`'s enclosing scope once and return `{ rebind(next) }`.
+pub fn bind_scope_parent(key JsVal, parent JsVal) JsVal {
+    var key_id = scope_key_id(key.share())
+    if find_scope_parent_idx(key_id) >= 0 {
+        throw_plain_error("Error", "dsh-scope: scope key is already bound to a parent; re-linking requires the binding returned by the original bind")
+        return JsVal.of_undefined()
+    }
+    link_scope_parent(key.share(), parent)
+    var bd = JsVal.of_object()
+    bd.set_str("key", key)
+    var binding = JsVal.of_object()
+    binding.set_str("rebind", make_sc_fn("rebind", 1, "rebind", bd))
+    return binding
+}
+
+/// Read one key's enclosing scope, or `undefined` for a root scope.
+pub fn scope_parent_of(key JsVal) JsVal {
+    var key_id = scope_key_id(key)
+    var idx = find_scope_parent_idx(key_id)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    var rec dynamic = _scope_parents.get(idx)
+    return JsVal { raw: rec.parent_raw }
+}
+
+/// Return `[key, parent, grandparent, ...]` nearest-first, or `[]` when `key` is `undefined`.
+pub fn scope_chain_of(key JsVal) JsVal {
+    var chain = JsVal.of_array()
+    var cursor = key.share()
+    while !is_nullable(cursor) && cursor.tag() != JS_UNDEFINED {
+        chain.arr_push(cursor.share())
+        cursor = scope_parent_of(cursor)
+    }
+    return chain
+}
+
+fn quiesce_fiber_loop(fiber_js JsVal) JsVal {
+    var in_val = proxy_get(fiber_js.share(), JsKey.str("inertia"), fiber_js.share())
+    if is_nullable(in_val) || in_val.tag() == JS_UNDEFINED {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var next_data = JsVal.of_object()
+    next_data.set_str("fiber", fiber_js)
+    var step_fn = make_sc_fn("quiesceStep", 0, "quiesce_step", next_data)
+    return promise_then(promise_resolve(in_val), step_fn, JsVal.of_undefined())
+}
+
+fn quiesce_fiber_js(fiber_js JsVal) JsVal {
+    var disp_fn = proxy_get(fiber_js.share(), JsKey.str("dispose"), fiber_js.share())
+    var raw_res = proxy_apply(disp_fn, fiber_js.share(), List<JsVal>.new())
+    var qdata = JsVal.of_object()
+    qdata.set_str("fiber", fiber_js)
+    var step_fn = make_sc_fn("quiesceStep", 0, "quiesce_step", qdata)
+    return promise_then(promise_resolve(raw_res), step_fn, JsVal.of_undefined())
+}
+
+/// Mint a registration scope under a `Context` value (accepting `Context` or `JsVal`).
+pub fn create_scope_js(ctx_js JsVal, key JsVal, options JsVal) JsVal {
+    if !is_nullable(options) && options.tag() == JS_OBJECT {
+        var par = proxy_get(options.share(), JsKey.str("parent"), options)
+        if !is_nullable(par) && par.tag() != JS_UNDEFINED {
+            var _b = bind_scope_parent(key.share(), par)
+        }
+    }
+    var scope_plg = make_sc_fn("scope", 1, "scope_noop", JsVal.of_undefined())
+    var plg_fn = proxy_get(ctx_js.share(), JsKey.str("plugin"), ctx_js.share())
+    var pargs = List<JsVal>.new()
+    pargs.push(scope_plg.move)
+    var fiber_js = proxy_apply(plg_fn, ctx_js, pargs)
+    var f_ctx = proxy_get(fiber_js.share(), JsKey.str("ctx"), fiber_js.share())
+    var ext_fn = proxy_get(f_ctx.share(), JsKey.str("extend"), f_ctx.share())
+    var meta = JsVal.of_object()
+    meta = define_property(meta, JsKey.sym(k_scope_symbol()), key)
+    var eargs = List<JsVal>.new()
+    eargs.push(meta.move)
+    var scoped_ctx = proxy_apply(ext_fn, f_ctx, eargs)
+
+    var raw_disp = proxy_get(fiber_js.share(), JsKey.str("dispose"), fiber_js.share())
+    var cell = JsVal.of_object()
+    cell.set_str("fiber", fiber_js)
+    cell.set_str("disposing", JsVal.of_undefined())
+    var disp_fn = make_sc_fn("dispose", 0, "scope_dispose", cell)
+
+    var out = JsVal.of_object()
+    out.set_str("ctx", scoped_ctx)
+    out.set_str("rawDispose", raw_disp)
+    out.set_str("dispose", disp_fn)
+    return out
+}
+
+/// Mint a registration scope under a Cordis `Context` instance.
+pub fn create_scope(ctx Context, key JsVal, options JsVal) JsVal {
+    return create_scope_js(ctx.js_val.share(), key, options)
+}
+
+/// Read the nearest scope tag inherited by a context, or `undefined` when unscoped.
+pub fn scope_of(ctx_js JsVal) JsVal {
+    if is_nullable(ctx_js) || ctx_js.tag() == JS_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var k = JsKey.sym(k_scope_symbol())
+    if !proxy_has(ctx_js.share(), k.clone_key()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(ctx_js.share(), k, ctx_js)
+}
+
+/// Read the nearest scope tag from a Cordis `Context` struct.
+pub fn scope_of_ctx(ctx Context) JsVal {
+    return scope_of(ctx.js_val.share())
+}
+
+/// Build an opaque routing carrier admitting untagged listeners globally and tagged listeners along `key`'s ancestor chain.
+pub fn scope_target(base JsVal, key JsVal) JsVal {
+    var flt_sym = sym_filter()
+    var base_filter = JsVal.of_undefined()
+    if !is_nullable(base) && base.tag() != JS_UNDEFINED {
+        if proxy_has(base.share(), JsKey.sym(flt_sym.clone_sym())) {
+            base_filter = proxy_get(base.share(), JsKey.sym(flt_sym.clone_sym()), base.share())
+        }
+    }
+    var fdata = JsVal.of_object()
+    fdata.set_str("base", base)
+    fdata.set_str("base_filter", base_filter)
+    fdata.set_str("key", key.share())
+    var flt_fn = make_sc_fn("filter", 1, "target_filter", fdata)
+
+    var carrier = JsVal.of_object()
+    carrier = define_property(carrier, JsKey.sym(flt_sym), flt_fn)
+    var cid = scope_key_id(carrier.share())
+    var rec dynamic = {
+        "carrier_id": cid,
+        "key_raw": key.raw
+    }
+    _carrier_keys.push(rec.move)
+    return carrier
+}
+
+/// Test whether a value was minted by `scope_target`.
+pub fn is_scope_carrier(value JsVal) bool {
+    if is_nullable(value) || value.tag() != JS_OBJECT {
+        return false
+    }
+    return find_carrier_idx(scope_key_id(value)) >= 0
+}
+
+/// Read a carrier's routing key, or `undefined` when absent.
+pub fn carrier_key_of(value JsVal) JsVal {
+    if !is_scope_carrier(value.share()) {
+        return JsVal.of_undefined()
+    }
+    var idx = find_carrier_idx(scope_key_id(value))
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    var rec dynamic = _carrier_keys.get(idx)
+    return JsVal { raw: rec.key_raw }
+}
+
+fn sc_core_dispatch(op Str, data JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "scope_noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "rebind" {
+        var next = JsVal.of_undefined()
+        if args.len() >= 1 {
+            next = args.get(0).share()
+        }
+        link_scope_parent(data.get_str("key"), next)
+        return JsVal.of_undefined()
+    }
+    if op == "scope_dispose" {
+        var existing = data.get_str("disposing")
+        if !is_nullable(existing) && existing.tag() != JS_UNDEFINED {
+            return existing
+        }
+        var p = quiesce_fiber_js(data.get_str("fiber"))
+        data.set_str("disposing", p.share())
+        return p
+    }
+    if op == "quiesce_step" {
+        return quiesce_fiber_loop(data.get_str("fiber"))
+    }
+    if op == "target_filter" {
+        var ctx_arg = JsVal.of_undefined()
+        if args.len() >= 1 {
+            ctx_arg = args.get(0).share()
+        }
+        var bf = data.get_str("base_filter")
+        if bf.tag() == JS_FUNC {
+            var fargs = List<JsVal>.new()
+            fargs.push(ctx_arg.share())
+            var bres = proxy_apply(bf, data.get_str("base"), fargs)
+            if bres.is_falsy() {
+                return JsVal.of_bool(false)
+            }
+        }
+        var tag = scope_of(ctx_arg)
+        if is_nullable(tag) || tag.tag() == JS_UNDEFINED {
+            return JsVal.of_bool(true)
+        }
+        var tag_id = scope_key_id(tag.share())
+        var cursor = data.get_str("key")
+        while !is_nullable(cursor) && cursor.tag() != JS_UNDEFINED {
+            var cid = scope_key_id(cursor.share())
+            if cid > 0 && cid == tag_id {
+                return JsVal.of_bool(true)
+            }
+            if cursor.raw == tag.raw {
+                return JsVal.of_bool(true)
+            }
+            cursor = scope_parent_of(cursor)
+        }
+        return JsVal.of_bool(false)
+    }
+    return JsVal.of_undefined()
+}

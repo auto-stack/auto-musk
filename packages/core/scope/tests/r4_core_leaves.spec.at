@@ -1,0 +1,1407 @@
+// Dual-side verification spec for PLAN-043 (`util/crypto`, `util/timeout`, `core/scope`,
+// `llm/deepseek-llm-api-extensions`), consuming each package strictly through its `.index` barrel.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_get_prototype_of
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.LOGGER_WARN
+use cordis.index.LoggerService
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+use cordis.index.sym_filter
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_stringify
+use util_crypto.index.bytes_to_base64
+use util_crypto.index.crypto_reset_rng
+use util_crypto.index.crypto_set_rng
+use util_crypto.index.random_uuid
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+use dsh_timeout.index.TimeoutReason
+use dsh_timeout.index.clamp_timeout
+use dsh_timeout.index.create_abort_controller
+use dsh_timeout.index.deadline
+use dsh_timeout.index.idle_watchdog
+use dsh_timeout.index.sym_dispose
+use dsh_timeout.index.timeout_active_timer_count
+use dsh_timeout.index.timeout_advance_ms
+use dsh_timeout.index.timeout_of
+use dsh_timeout.index.timeout_reset
+use dsh_scope.index.bind_scope_parent
+use dsh_scope.index.carrier_key_of
+use dsh_scope.index.create_anonymous_entries
+use dsh_scope.index.create_named_entries
+use dsh_scope.index.create_scope
+use dsh_scope.index.create_scope_js
+use dsh_scope.index.create_scoped_layers
+use dsh_scope.index.is_scope_carrier
+use dsh_scope.index.scope_chain_of
+use dsh_scope.index.scope_of
+use dsh_scope.index.scope_parent_of
+use dsh_scope.index.scope_reset_state
+use dsh_scope.index.scope_target
+use dsh_deepseek_llm_api_extensions.index.DeepSeekLlmApiExtensionRegistry
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+
+fn trace_line(c Str, step int, op Str, payload JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), payload.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn case_pass(c Str) void {
+    print("CASE_PASS|" + c)
+}
+
+type ProbeCallable as JsCallable {
+    op Str
+    data JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return probe_dispatch(.op, .data.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ProbeCallable { op: .op.clone(), data: .data.share() }
+        return c
+    }
+}
+
+fn mk_pfn(name Str, op Str, data JsVal) JsVal {
+    return register_js_function(name, 0, false, JsVal.of_undefined(), ProbeCallable { op: op, data: data })
+}
+
+fn str_lt(a Str, b Str) bool {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var n = ua.len()
+    if ub.len() < n { n = ub.len() }
+    var i = 0
+    while i < n {
+        if ua.get(i) != ub.get(i) {
+            return ua.get(i) < ub.get(i)
+        }
+        i = i + 1
+    }
+    return ua.len() < ub.len()
+}
+
+fn is_hex_char(s Str, idx int) bool {
+    var ch = s.slice(idx, idx + 1).to(Str)
+    var ok0 = ch == "0" || ch == "1" || ch == "2" || ch == "3" || ch == "4"
+    var ok1 = ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9"
+    var ok2 = ch == "a" || ch == "b" || ch == "c" || ch == "d" || ch == "e" || ch == "f"
+    return ok0 || ok1 || ok2
+}
+
+fn is_v4_uuid_str(s Str) bool {
+    if s.len() != 36 {
+        return false
+    }
+    var i = 0
+    while i < 36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if s.slice(i, i + 1).to(Str) != "-" { return false }
+        } else if i == 14 {
+            if s.slice(i, i + 1).to(Str) != "4" { return false }
+        } else if i == 19 {
+            var vch = s.slice(i, i + 1).to(Str)
+            if vch != "8" && vch != "9" && vch != "a" && vch != "b" { return false }
+        } else {
+            if !is_hex_char(s, i) { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn str_list_contains(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).clone() == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn sort_str_js_array(arr JsVal) JsVal {
+    var xs = List<Str>.new()
+    var i = 0
+    while i < arr.arr_len() {
+        xs.push(arr.arr_get(i).as_str())
+        i = i + 1
+    }
+    var n = xs.len()
+    var a = 0
+    while a < n {
+        var b = a + 1
+        while b < n {
+            if str_lt(xs.get(b).clone(), xs.get(a).clone()) {
+                var va = xs.get(a).clone()
+                var vb = xs.get(b).clone()
+                xs.set(a, vb.move)
+                xs.set(b, va.move)
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    var out = JsVal.of_array()
+    var k = 0
+    while k < n {
+        out.arr_push(JsVal.of_str(xs.get(k).clone()))
+        k = k + 1
+    }
+    return out
+}
+
+fn repeat_qufb_expected() Str {
+    // 10923 copies of "QUFB" via O(n log n) tree join
+    var chunks = List<Str>.new()
+    var i = 0
+    while i < 10923 {
+        chunks.push("QUFB")
+        i = i + 1
+    }
+    var cur = chunks
+    while cur.len() > 1 {
+        var next = List<Str>.new()
+        var j = 0
+        while j < cur.len() {
+            if j + 1 < cur.len() {
+                next.push(cur.get(j).clone() + cur.get(j + 1).clone())
+            } else {
+                next.push(cur.get(j).clone())
+            }
+            j = j + 2
+        }
+        cur = next.move
+    }
+    return cur.get(0).clone()
+}
+
+fn make_byte_arr(vals List<int>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < vals.len() {
+        arr.arr_push(JsVal.of_int(vals.get(i)))
+        i = i + 1
+    }
+    return arr
+}
+
+fn test_case_1_crypto() void {
+    var c = "case_1_v01_crypto_uuid_and_base64"
+    crypto_reset_rng()
+    var v4_valid = 0
+    var seen = List<Str>.new()
+    var i = 0
+    while i < 64 {
+        var id = random_uuid()
+        if is_v4_uuid_str(id.clone()) {
+            v4_valid = v4_valid + 1
+        }
+        if !str_list_contains(seen, id.clone()) {
+            seen.push(id.move)
+        }
+        i = i + 1
+    }
+
+    var hook = mk_pfn("getRandomValues", "crypto_seq", JsVal.of_undefined())
+    crypto_set_rng(hook)
+    var custom_uuid = random_uuid()
+    crypto_reset_rng()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("v4_valid_count", JsVal.of_int(v4_valid))
+    p1.set_str("distinct_count", JsVal.of_int(seen.len()))
+    p1.set_str("custom_uuid", JsVal.of_str(custom_uuid))
+    trace_line(c, 1, "random_uuid", p1)
+
+    var empty_b64 = bytes_to_base64(JsVal.of_array())
+    var bin_vals = List<int>.new()
+    bin_vals.push(0)
+    bin_vals.push(127)
+    bin_vals.push(128)
+    bin_vals.push(255)
+    var bin_b64 = bytes_to_base64(make_byte_arr(bin_vals))
+
+    var big_arr = JsVal.of_array()
+    var bi = 0
+    while bi < 32769 {
+        big_arr.arr_push(JsVal.of_int(65))
+        bi = bi + 1
+    }
+    var big_b64 = bytes_to_base64(big_arr)
+    var expected_big = repeat_qufb_expected()
+    var blen = big_b64.len()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("empty_b64", JsVal.of_str(empty_b64))
+    p2.set_str("bin_b64", JsVal.of_str(bin_b64))
+    p2.set_str("big_len", JsVal.of_int(blen))
+    p2.set_str("big_head", JsVal.of_str(big_b64.slice(0, 12).to(Str)))
+    p2.set_str("big_tail", JsVal.of_str(big_b64.slice(blen - 12, blen).to(Str)))
+    p2.set_str("big_all_qufb", JsVal.of_bool(big_b64 == expected_big))
+    trace_line(c, 2, "bytes_to_base64", p2)
+
+    case_pass(c)
+}
+
+fn call_abort(ctrl JsVal, reason JsVal) void {
+    var f = proxy_get(ctrl.share(), JsKey.str("abort"), ctrl.share())
+    var args = List<JsVal>.new()
+    args.push(reason.move)
+    var _u = proxy_apply(f, ctrl, args)
+}
+
+fn call_dispose_symbol(obj JsVal) void {
+    var f = proxy_get(obj.share(), JsKey.sym(sym_dispose()), obj.share())
+    var _u = proxy_apply(f, obj, List<JsVal>.new())
+}
+
+fn test_case_2_timeout() void {
+    var c = "case_2_v02_timeout_clamp_deadline_and_watchdog"
+    timeout_reset()
+
+    var reason = TimeoutReason.make("BASH_TIMEOUT", 100.0d).to_js()
+    var nan_msg = ""
+    try {
+        var _r = clamp_timeout(JsVal.of_nan(), JsVal.of_int(100), JsVal.of_int(200), JsVal.of_str("bash-local: request.timeoutMs"))
+    } catch m {
+        var ev = take_thrown_val(m)
+        nan_msg = ev.get_str("message").as_str()
+    }
+    var neg_err = false
+    try {
+        var _r2 = clamp_timeout(JsVal.of_int(-1), JsVal.of_int(100), JsVal.of_int(200), JsVal.of_undefined())
+    } catch _m2 {
+        neg_err = true
+    }
+    var over_max_err = false
+    try {
+        var _d = deadline(JsVal.of_undefined(), JsVal.of_float(2147483648.0d), "BASH_TIMEOUT")
+    } catch _m3 {
+        over_max_err = true
+    }
+
+    var up0 = create_abort_controller()
+    var up0_sig = up0.get_str("signal")
+    var d_zero = deadline(up0_sig, JsVal.of_int(0), "NO_TIMEOUT")
+    var d_zero_sig = d_zero.get_str("signal")
+    var zb_f bool = d_zero_sig.get_str("aborted").is_falsy()
+    var zero_before = !zb_f
+    call_abort(up0, new_error_with_stack("up", ""))
+    var za_f bool = d_zero_sig.get_str("aborted").is_falsy()
+    var zero_after = !za_f && timeout_of(d_zero_sig, JsVal.of_undefined()).tag() == JS_UNDEFINED
+    call_dispose_symbol(d_zero)
+
+    var d_neg = deadline(JsVal.of_undefined(), JsVal.of_int(-5), "NO_TIMEOUT")
+    var neg_not_aborted = d_neg.get_str("signal").get_str("aborted").is_falsy()
+    call_dispose_symbol(d_neg)
+
+    var outer_reason = TimeoutReason.make("OUTER", 500.0d).to_js()
+    var fake_carrier = JsVal.of_object()
+    fake_carrier.set_str("reason", outer_reason)
+    var nested_inner_undef = timeout_of(fake_carrier.share(), JsVal.of_str("INNER")).tag() == JS_UNDEFINED
+    var nested_outer = timeout_of(fake_carrier, JsVal.of_str("OUTER"))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("max_delay", JsVal.of_int(MAX_TIMER_DELAY_MS))
+    p1.set_str("reason_name", reason.get_str("name"))
+    p1.set_str("reason_code", reason.get_str("code"))
+    p1.set_str("reason_ms", reason.get_str("timeoutMs"))
+    p1.set_str("reason_msg", reason.get_str("message"))
+    p1.set_str("clamp_def", clamp_timeout(JsVal.of_undefined(), JsVal.of_int(120000), JsVal.of_int(600000), JsVal.of_undefined()))
+    p1.set_str("clamp_cap", clamp_timeout(JsVal.of_int(999999), JsVal.of_int(120000), JsVal.of_int(600000), JsVal.of_undefined()))
+    p1.set_str("clamp_hint", clamp_timeout(JsVal.of_int(5000), JsVal.of_int(120000), JsVal.of_int(600000), JsVal.of_undefined()))
+    p1.set_str("clamp_def_cap", clamp_timeout(JsVal.of_undefined(), JsVal.of_int(900000), JsVal.of_int(600000), JsVal.of_undefined()))
+    p1.set_str("nan_msg", JsVal.of_str(nan_msg))
+    p1.set_str("neg_err", JsVal.of_bool(neg_err))
+    p1.set_str("over_max_err", JsVal.of_bool(over_max_err))
+    p1.set_str("zero_before", JsVal.of_bool(zero_before))
+    p1.set_str("zero_after", JsVal.of_bool(zero_after))
+    p1.set_str("neg_not_aborted", JsVal.of_bool(neg_not_aborted))
+    p1.set_str("nested_inner_undef", JsVal.of_bool(nested_inner_undef))
+    p1.set_str("nested_outer_code", nested_outer.get_str("code"))
+    trace_line(c, 1, "clamp_and_deadline_sync", p1)
+
+    // Step 2: async virtual clock checks
+    var up1 = create_abort_controller()
+    var d_cancel = deadline(up1.get_str("signal"), JsVal.of_int(60000), "BASH_TIMEOUT")
+    call_abort(up1, new_error_with_stack("user cancel", ""))
+    var cancel_sig = d_cancel.get_str("signal")
+    var ca_f bool = cancel_sig.get_str("aborted").is_falsy()
+    var cancel_aborted = !ca_f
+    var cancel_is_timeout = timeout_of(cancel_sig, JsVal.of_undefined()).tag() != JS_UNDEFINED
+    call_dispose_symbol(d_cancel)
+
+    var d_disp = deadline(JsVal.of_undefined(), JsVal.of_int(100), "BASH_TIMEOUT")
+    call_dispose_symbol(d_disp)
+    var d_exp = deadline(JsVal.of_undefined(), JsVal.of_int(100), "BASH_TIMEOUT")
+    timeout_advance_ms(50.0d)
+    var d_exp_sig = d_exp.get_str("signal")
+    var me_f bool = d_exp_sig.get_str("aborted").is_falsy()
+    var mid_exp_aborted = !me_f
+    timeout_advance_ms(50.0d)
+    var disp_after_exp = d_disp.get_str("signal").get_str("aborted").is_falsy()
+    var exp_reason = timeout_of(d_exp_sig, JsVal.of_undefined())
+    call_dispose_symbol(d_exp)
+
+    // idleWatchdog 1: pulse resets deadline, concurrent call rejected, disposed rejects
+    var wd1 = idle_watchdog(JsVal.of_undefined(), JsVal.of_int(100), "IDLE")
+    var slow_state = JsVal.of_object()
+    slow_state.set_str("pulse_resolved", JsVal.of_bool(false))
+    var slow_iter = JsVal.of_object()
+    slow_iter.set_str("next", mk_pfn("next", "wd_slow_next", slow_state.share()))
+
+    var nxt_m = proxy_get(wd1.share(), JsKey.str("next"), wd1.share())
+    var nargs1 = List<JsVal>.new()
+    nargs1.push(slow_iter.share())
+    var p_prom = proxy_apply(nxt_m.share(), wd1.share(), nargs1)
+
+    var nargs_dup = List<JsVal>.new()
+    nargs_dup.push(slow_iter.share())
+    var p_dup = proxy_apply(nxt_m.share(), wd1.share(), nargs_dup)
+    drain_microtasks()
+    var conc_err = ""
+    if promise_state(p_dup.share()) == 2 {
+        conc_err = promise_reason(p_dup).get_str("message").as_str()
+    }
+
+    timeout_advance_ms(80.0d)
+    var pulse_m = proxy_get(wd1.share(), JsKey.str("pulse"), wd1.share())
+    var _up = proxy_apply(pulse_m, wd1.share(), List<JsVal>.new())
+    timeout_advance_ms(60.0d)
+    // Settle slow iterator at 140ms using timeout schedule hook
+    var res_fn = slow_state.get_str("resolve")
+    slow_state.set_str("pulse_resolved", JsVal.of_bool(true))
+    var it_r = JsVal.of_object()
+    it_r.set_str("done", JsVal.of_bool(false))
+    it_r.set_str("value", JsVal.of_str("chunk-1"))
+    var rargs = List<JsVal>.new()
+    rargs.push(it_r.move)
+    var _ur = proxy_apply(res_fn, JsVal.of_undefined(), rargs)
+    timeout_advance_ms(20.0d)
+    var r1_val = promise_value(p_prom).get_str("value").as_str()
+    call_dispose_symbol(wd1)
+
+    var nargs_disp = List<JsVal>.new()
+    nargs_disp.push(slow_iter.share())
+    var p_after_disp = proxy_apply(nxt_m, wd1, nargs_disp)
+    drain_microtasks()
+    var disp_err = ""
+    if promise_state(p_after_disp.share()) == 2 {
+        disp_err = promise_reason(p_after_disp).get_str("message").as_str()
+    }
+
+    // idleWatchdog 2: hanging iterator times out
+    var wd2 = idle_watchdog(JsVal.of_undefined(), JsVal.of_int(100), "IDLE")
+    var hang_iter = JsVal.of_object()
+    hang_iter.set_str("next", mk_pfn("next", "wd_hang_next", JsVal.of_undefined()))
+    var nxt_m2 = proxy_get(wd2.share(), JsKey.str("next"), wd2.share())
+    var hargs = List<JsVal>.new()
+    hargs.push(hang_iter.move)
+    var p_hang = proxy_apply(nxt_m2, wd2.share(), hargs)
+    timeout_advance_ms(100.0d)
+    var hang_code = ""
+    if promise_state(p_hang.share()) == 2 {
+        var hr = promise_reason(p_hang)
+        if TimeoutReason.is_instance(hr.share()) {
+            hang_code = hr.get_str("code").as_str()
+        } else {
+            hang_code = "other"
+        }
+    }
+    var active_after = timeout_active_timer_count()
+    call_dispose_symbol(wd2)
+
+    var p2 = JsVal.of_object()
+    p2.set_str("cancel_aborted", JsVal.of_bool(cancel_aborted))
+    p2.set_str("cancel_is_timeout", JsVal.of_bool(cancel_is_timeout))
+    p2.set_str("mid_exp_aborted", JsVal.of_bool(mid_exp_aborted))
+    p2.set_str("disp_after_exp", JsVal.of_bool(disp_after_exp))
+    p2.set_str("exp_code", exp_reason.get_str("code"))
+    p2.set_str("exp_ms", exp_reason.get_str("timeoutMs"))
+    p2.set_str("pulse_resolved", slow_state.get_str("pulse_resolved"))
+    p2.set_str("r1_val", JsVal.of_str(r1_val))
+    p2.set_str("concurrent_err", JsVal.of_str(conc_err))
+    p2.set_str("disposed_err", JsVal.of_str(disp_err))
+    p2.set_str("hang_err_code", JsVal.of_str(hang_code))
+    p2.set_str("active_after_hang", JsVal.of_int(active_after))
+    trace_line(c, 2, "deadline_and_idle_watchdog_async", p2)
+
+    case_pass(c)
+}
+
+fn call_ctx_on(ctx_js JsVal, ev Str, cb JsVal, opts JsVal) void {
+    var on_fn = proxy_get(ctx_js.share(), JsKey.str("on"), ctx_js.share())
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(ev))
+    args.push(cb.move)
+    if opts.tag() != JS_UNDEFINED {
+        args.push(opts.move)
+    }
+    var _u = proxy_apply(on_fn, ctx_js, args)
+}
+
+fn call_ctx_emit0(ctx_js JsVal, target JsVal, ev Str) void {
+    var emit_fn = proxy_get(ctx_js.share(), JsKey.str("emit"), ctx_js.share())
+    var args = List<JsVal>.new()
+    args.push(target.move)
+    args.push(JsVal.of_str(ev))
+    var _u = proxy_apply(emit_fn, ctx_js, args)
+}
+
+fn call_ctx_emit1(ctx_js JsVal, target JsVal, ev Str, a1 JsVal) void {
+    var emit_fn = proxy_get(ctx_js.share(), JsKey.str("emit"), ctx_js.share())
+    var args = List<JsVal>.new()
+    args.push(target.move)
+    args.push(JsVal.of_str(ev))
+    args.push(a1.move)
+    var _u = proxy_apply(emit_fn, ctx_js, args)
+}
+
+fn drain_iter_to_arr(it JsVal) JsVal {
+    var out = JsVal.of_array()
+    var nxt_m = proxy_get(it.share(), JsKey.str("next"), it.share())
+    while true {
+        var step = proxy_apply(nxt_m.share(), it.share(), List<JsVal>.new())
+        var step_f bool = step.get_str("done").is_falsy()
+        if !step_f {
+            break
+        }
+        out.arr_push(step.get_str("value"))
+    }
+    return out
+}
+
+fn test_case_3_scope() void {
+    var c = "case_3_v03_scope_chain_target_and_layers"
+    scope_reset_state()
+
+    var root_ctx = Context.new()
+    var ctx_js = root_ctx.js_val.share()
+    var preset = JsVal.of_object()
+    preset.set_str("id", JsVal.of_str("preset"))
+    var agent = JsVal.of_object()
+    agent.set_str("id", JsVal.of_str("agent"))
+    var other = JsVal.of_object()
+    other.set_str("id", JsVal.of_str("other"))
+
+    var preset_sc = create_scope(root_ctx, preset.share(), JsVal.of_undefined())
+    var agent_opts = JsVal.of_object()
+    agent_opts.set_str("parent", preset.share())
+    var agent_sc = create_scope(root_ctx, agent.share(), agent_opts)
+    var other_sc = create_scope(root_ctx, other.share(), JsVal.of_undefined())
+
+    var p_ctx = preset_sc.get_str("ctx")
+    var a_ctx = agent_sc.get_str("ctx")
+    var o_ctx = other_sc.get_str("ctx")
+
+    var unscoped_ok = scope_of(ctx_js.share()).tag() == JS_UNDEFINED
+    var ext_fn = proxy_get(p_ctx.share(), JsKey.str("extend"), p_ctx.share())
+    var eargs = List<JsVal>.new()
+    eargs.push(JsVal.of_object())
+    var p_ext = proxy_apply(ext_fn, p_ctx.share(), eargs)
+    var preset_ok = scope_of(p_ctx.share()).raw == preset.raw && scope_of(p_ext).raw == preset.raw
+    var agent_ok = scope_of(a_ctx.share()).raw == agent.raw
+    var parent_ok = scope_parent_of(agent.share()).raw == preset.raw && scope_parent_of(preset.share()).tag() == JS_UNDEFINED
+
+    var chain = scope_chain_of(agent.share())
+    var chain_ids = JsVal.of_array()
+    var ci = 0
+    while ci < chain.arr_len() {
+        chain_ids.arr_push(chain.arr_get(ci).get_str("id"))
+        ci = ci + 1
+    }
+
+    var cycle_threw = false
+    try {
+        var _b = bind_scope_parent(preset.share(), agent.share())
+    } catch _e {
+        cycle_threw = true
+    }
+    var rebind_threw = false
+    try {
+        var _b2 = bind_scope_parent(agent.share(), other.share())
+    } catch _e2 {
+        rebind_threw = true
+    }
+
+    var seen_agent = JsVal.of_array()
+    var seen_preset = JsVal.of_array()
+    var seen_global = JsVal.of_array()
+
+    var pd_u = JsVal.of_object()
+    pd_u.set_str("arr", seen_agent.share())
+    pd_u.set_str("label", JsVal.of_str("untagged"))
+    call_ctx_on(ctx_js.share(), "probe/event", mk_pfn("on", "push_label", pd_u), JsVal.of_undefined())
+
+    var pd_p = JsVal.of_object()
+    pd_p.set_str("arr", seen_agent.share())
+    pd_p.set_str("label", JsVal.of_str("preset"))
+    call_ctx_on(p_ctx.share(), "probe/event", mk_pfn("on", "push_label", pd_p), JsVal.of_undefined())
+
+    var pd_a = JsVal.of_object()
+    pd_a.set_str("arr", seen_agent.share())
+    pd_a.set_str("label", JsVal.of_str("agent"))
+    call_ctx_on(a_ctx.share(), "probe/event", mk_pfn("on", "push_label", pd_a), JsVal.of_undefined())
+
+    var pd_o = JsVal.of_object()
+    pd_o.set_str("arr", seen_agent.share())
+    pd_o.set_str("label", JsVal.of_str("other"))
+    call_ctx_on(o_ctx.share(), "probe/event", mk_pfn("on", "push_label", pd_o), JsVal.of_undefined())
+
+    var gopts = JsVal.of_object()
+    gopts.set_str("global", JsVal.of_bool(true))
+    var pg_d = JsVal.of_object()
+    pg_d.set_str("arr", seen_global.share())
+    call_ctx_on(o_ctx.share(), "probe/global", mk_pfn("on", "push_arg0", pg_d), gopts)
+
+    call_ctx_emit0(ctx_js.share(), scope_target(JsVal.of_object(), agent.share()), "probe/event")
+
+    var carrier = scope_target(agent.share(), agent.share())
+    var is_carrier_ok = is_scope_carrier(carrier.share()) && carrier_key_of(carrier.share()).raw == agent.raw && !is_scope_carrier(agent.share()) && !proxy_has(carrier, JsKey.str("id"))
+
+    var base_st = JsVal.of_object()
+    base_st.set_str("receiver_matches", JsVal.of_bool(false))
+    var base = JsVal.of_object()
+    base_st.set_str("base", base.share())
+    base.set_prop(JsKey.sym(sym_filter()), mk_pfn("filter", "veto_filter", base_st.share()))
+    var vetoed = JsVal.of_array()
+    var v_d = JsVal.of_object()
+    v_d.set_str("arr", vetoed.share())
+    v_d.set_str("label", JsVal.of_str("hit"))
+    call_ctx_on(ctx_js.share(), "probe/veto", mk_pfn("on", "push_label", v_d), JsVal.of_undefined())
+    call_ctx_emit0(ctx_js.share(), scope_target(base, agent.share()), "probe/veto")
+
+    var pu_u = JsVal.of_object()
+    pu_u.set_str("arr", seen_preset.share())
+    pu_u.set_str("label", JsVal.of_str("untagged"))
+    call_ctx_on(ctx_js.share(), "probe/up", mk_pfn("on", "push_label", pu_u), JsVal.of_undefined())
+    var pu_p = JsVal.of_object()
+    pu_p.set_str("arr", seen_preset.share())
+    pu_p.set_str("label", JsVal.of_str("preset"))
+    call_ctx_on(p_ctx.share(), "probe/up", mk_pfn("on", "push_label", pu_p), JsVal.of_undefined())
+    var pu_a = JsVal.of_object()
+    pu_a.set_str("arr", seen_preset.share())
+    pu_a.set_str("label", JsVal.of_str("agent"))
+    call_ctx_on(a_ctx.share(), "probe/up", mk_pfn("on", "push_label", pu_a), JsVal.of_undefined())
+
+    call_ctx_emit0(ctx_js.share(), scope_target(JsVal.of_object(), preset.share()), "probe/up")
+    call_ctx_emit1(ctx_js.share(), scope_target(JsVal.of_object(), other.share()), "probe/global", JsVal.of_str("foreign"))
+
+    // Ordered composite teardown using rawDispose inside cordis effect
+    var td_order = JsVal.of_array()
+    var td_box = JsVal.of_object()
+    td_box.set_str("order", td_order.share())
+    td_box.set_str("dispose", JsVal.of_undefined())
+    var plg_fn = proxy_get(ctx_js.share(), JsKey.str("plugin"), ctx_js.share())
+    var pargs = List<JsVal>.new()
+    pargs.push(mk_pfn("compositePlugin", "td_plugin", td_box.share()))
+    var _fcomp = proxy_apply(plg_fn, ctx_js.share(), pargs)
+    drain_microtasks()
+    var nested_disp = td_box.get_str("dispose")
+    var _dn = proxy_apply(nested_disp, JsVal.of_undefined(), List<JsVal>.new())
+    drain_microtasks()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("unscoped_ok", JsVal.of_bool(unscoped_ok))
+    p1.set_str("preset_ok", JsVal.of_bool(preset_ok))
+    p1.set_str("agent_ok", JsVal.of_bool(agent_ok))
+    p1.set_str("parent_ok", JsVal.of_bool(parent_ok))
+    p1.set_str("chain_ids", chain_ids)
+    p1.set_str("cycle_threw", JsVal.of_bool(cycle_threw))
+    p1.set_str("rebind_threw", JsVal.of_bool(rebind_threw))
+    p1.set_str("seen_agent", sort_str_js_array(seen_agent))
+    p1.set_str("seen_preset", sort_str_js_array(seen_preset))
+    p1.set_str("seen_global", seen_global)
+    p1.set_str("is_carrier_ok", JsVal.of_bool(is_carrier_ok))
+    p1.set_str("receiver_matches", base_st.get_str("receiver_matches"))
+    p1.set_str("vetoed_len", JsVal.of_int(vetoed.arr_len()))
+    p1.set_str("teardown_order", td_order)
+    trace_line(c, 1, "scope_hierarchy_and_target", p1)
+
+    // Step 2: NamedEntries / AnonymousEntries / ScopedLayers
+    var entries = create_named_entries(mk_pfn("dup", "make_dup_err", JsVal.of_undefined()))
+    var ins_m = entries.get_str("insert")
+    var ua_args = List<JsVal>.new()
+    ua_args.push(JsVal.of_str("a"))
+    ua_args.push(JsVal.of_int(1))
+    var u_a = proxy_apply(ins_m.share(), entries.share(), ua_args)
+
+    var it = proxy_apply(entries.get_str("values"), entries.share(), List<JsVal>.new())
+    var it_next = proxy_get(it.share(), JsKey.str("next"), it.share())
+    var first_step = proxy_apply(it_next.share(), it.share(), List<JsVal>.new())
+
+    var ub_args = List<JsVal>.new()
+    ub_args.push(JsVal.of_str("b"))
+    ub_args.push(JsVal.of_int(2))
+    var u_b = proxy_apply(ins_m.share(), entries.share(), ub_args)
+    var rest_after_b = drain_iter_to_arr(it)
+
+    var dup_threw = false
+    try {
+        var dup_args = List<JsVal>.new()
+        dup_args.push(JsVal.of_str("a"))
+        dup_args.push(JsVal.of_int(9))
+        var _ud = proxy_apply(ins_m.share(), entries.share(), dup_args)
+    } catch _de {
+        dup_threw = true
+    }
+    var _u1 = proxy_apply(u_a.share(), JsVal.of_undefined(), List<JsVal>.new())
+    var re_args = List<JsVal>.new()
+    re_args.push(JsVal.of_str("a"))
+    re_args.push(JsVal.of_int(3))
+    var _u2 = proxy_apply(ins_m, entries.share(), re_args)
+    var _u3 = proxy_apply(u_a, JsVal.of_undefined(), List<JsVal>.new())
+    var named_after_idem = drain_iter_to_arr(proxy_apply(entries.get_str("entries"), entries.share(), List<JsVal>.new()))
+    var _u4 = proxy_apply(u_b, JsVal.of_undefined(), List<JsVal>.new())
+
+    var edrain = create_named_entries(mk_pfn("dup", "make_dup_err", JsVal.of_undefined()))
+    var ed_ins = edrain.get_str("insert")
+    var ed1_args = List<JsVal>.new()
+    ed1_args.push(JsVal.of_str("first"))
+    ed1_args.push(JsVal.of_int(10))
+    var u_d = proxy_apply(ed_ins.share(), edrain.share(), ed1_args)
+    var it_d = proxy_apply(edrain.get_str("values"), edrain.share(), List<JsVal>.new())
+    var d0 = proxy_apply(it_d.get_str("next"), it_d.share(), List<JsVal>.new()).get_str("value")
+    var _ud0 = proxy_apply(u_d, JsVal.of_undefined(), List<JsVal>.new())
+    var ed2_args = List<JsVal>.new()
+    ed2_args.push(JsVal.of_str("second"))
+    ed2_args.push(JsVal.of_int(20))
+    var _ud2 = proxy_apply(ed_ins, edrain.share(), ed2_args)
+    var d1_res = proxy_apply(it_d.get_str("next"), it_d, List<JsVal>.new())
+    var d1_f bool = d1_res.get_str("done").is_falsy()
+    var d1_done = !d1_f
+    var d2_vals = drain_iter_to_arr(proxy_apply(edrain.get_str("values"), edrain.share(), List<JsVal>.new()))
+    var drain_seq = JsVal.of_array()
+    drain_seq.arr_push(d0)
+    drain_seq.arr_push(JsVal.of_bool(d1_done))
+    drain_seq.arr_push(d2_vals)
+
+    var anon = create_anonymous_entries()
+    var obj1 = JsVal.of_object()
+    obj1.set_str("tag", JsVal.of_str("same"))
+    var app_m = anon.get_str("append")
+    var aa1 = List<JsVal>.new()
+    aa1.push(obj1.share())
+    var ua1 = proxy_apply(app_m.share(), anon.share(), aa1)
+    var aa2 = List<JsVal>.new()
+    aa2.push(obj1.share())
+    var ua2 = proxy_apply(app_m, anon.share(), aa2)
+    var anon_len_before = drain_iter_to_arr(proxy_apply(anon.get_str("values"), anon.share(), List<JsVal>.new())).arr_len()
+    var _ua1a = proxy_apply(ua1.share(), JsVal.of_undefined(), List<JsVal>.new())
+    var _ua1b = proxy_apply(ua1, JsVal.of_undefined(), List<JsVal>.new())
+    var anon_len_mid = drain_iter_to_arr(proxy_apply(anon.get_str("values"), anon.share(), List<JsVal>.new())).arr_len()
+    var _ua2a = proxy_apply(ua2, JsVal.of_undefined(), List<JsVal>.new())
+    var ae_f bool = proxy_apply(anon.get_str("isEmpty"), anon, List<JsVal>.new()).is_falsy()
+    var anon_empty_after = !ae_f
+    var anon_counts = JsVal.of_array()
+    anon_counts.arr_push(JsVal.of_int(anon_len_before))
+    anon_counts.arr_push(JsVal.of_int(anon_len_mid))
+    anon_counts.arr_push(JsVal.of_bool(anon_empty_after))
+
+    // ScopedLayers
+    var sl_events = JsVal.of_array()
+    var sl_created = JsVal.of_array()
+    var sl_state = JsVal.of_object()
+    sl_state.set_str("events", sl_events.share())
+    sl_state.set_str("created", sl_created.share())
+    sl_state.set_str("notify_cnt", JsVal.of_int(0))
+
+    var layers = create_scoped_layers(
+        mk_pfn("createLayer", "sl_create_layer", sl_state.share()),
+        mk_pfn("onChange", "sl_on_change", sl_state.share())
+    )
+    var g_lyr = layers.get_str("global").get_str("named")
+    var gx_args = List<JsVal>.new()
+    gx_args.push(JsVal.of_str("x"))
+    gx_args.push(JsVal.of_int(1))
+    var _gx = proxy_apply(g_lyr.get_str("insert"), g_lyr.share(), gx_args)
+    var gs_args = List<JsVal>.new()
+    gs_args.push(JsVal.of_str("shared"))
+    gs_args.push(JsVal.of_int(1))
+    var _gs = proxy_apply(g_lyr.get_str("insert"), g_lyr, gs_args)
+
+    var no_notify = JsVal.of_object()
+    no_notify.set_str("label", JsVal.of_str("s.preset"))
+    no_notify.set_str("notify", JsVal.of_bool(false))
+    var ef_m = layers.get_str("effect")
+    var ep_args = List<JsVal>.new()
+    ep_args.push(p_ctx.share())
+    ep_args.push(mk_pfn("actP", "sl_ins_shared_2", JsVal.of_undefined()))
+    ep_args.push(no_notify.move)
+    var d_pres = proxy_apply(ef_m.share(), layers.share(), ep_args)
+
+    var no_notify2 = JsVal.of_object()
+    no_notify2.set_str("label", JsVal.of_str("s.agent"))
+    no_notify2.set_str("notify", JsVal.of_bool(false))
+    var ea_args = List<JsVal>.new()
+    ea_args.push(a_ctx.share())
+    ea_args.push(mk_pfn("actA", "sl_ins_shared_3", JsVal.of_undefined()))
+    ea_args.push(no_notify2.move)
+    var d_ag = proxy_apply(ef_m.share(), layers.share(), ea_args)
+
+    var m_args = List<JsVal>.new()
+    m_args.push(agent.share())
+    m_args.push(mk_pfn("pick", "sl_pick_named", JsVal.of_undefined()))
+    var merged_obj = proxy_apply(layers.get_str("merge"), layers.share(), m_args)
+    var merged_before = drain_iter_to_arr(proxy_apply(merged_obj.get_str("entries"), merged_obj, List<JsVal>.new()))
+
+    var g_opts = JsVal.of_object()
+    g_opts.set_str("label", JsVal.of_str("s.global"))
+    var eg_args = List<JsVal>.new()
+    eg_args.push(ctx_js.share())
+    eg_args.push(mk_pfn("actG", "sl_global_act", sl_state.share()))
+    eg_args.push(g_opts.move)
+    var d_global = proxy_apply(ef_m.share(), layers.share(), eg_args)
+
+    var rb_opts = JsVal.of_object()
+    rb_opts.set_str("label", JsVal.of_str("s.rollback"))
+    var erb_args = List<JsVal>.new()
+    erb_args.push(o_ctx.share())
+    erb_args.push(mk_pfn("actRb", "sl_rb_act", sl_state.share()))
+    erb_args.push(rb_opts.move)
+    var rollback_msg = ""
+    try {
+        var _drb = proxy_apply(ef_m, layers.share(), erb_args)
+    } catch rm {
+        rollback_msg = take_thrown_val(rm).get_str("message").as_str()
+    }
+
+    var pk_m = layers.get_str("peek")
+    var pk_o = List<JsVal>.new()
+    pk_o.push(other.share())
+    var other_peek_after_rb = proxy_apply(pk_m.share(), layers.share(), pk_o).tag() == JS_UNDEFINED
+
+    var _dg = proxy_apply(d_global, JsVal.of_undefined(), List<JsVal>.new())
+    var _da = proxy_apply(d_ag, JsVal.of_undefined(), List<JsVal>.new())
+    var _dp = proxy_apply(d_pres, JsVal.of_undefined(), List<JsVal>.new())
+    var pk_a = List<JsVal>.new()
+    pk_a.push(agent.share())
+    var agent_peek_reclaimed = proxy_apply(pk_m, layers, pk_a).tag() == JS_UNDEFINED
+
+    var _pdisp = proxy_apply(preset_sc.get_str("dispose"), JsVal.of_undefined(), List<JsVal>.new())
+    var _adisp = proxy_apply(agent_sc.get_str("dispose"), JsVal.of_undefined(), List<JsVal>.new())
+    var _odisp = proxy_apply(other_sc.get_str("dispose"), JsVal.of_undefined(), List<JsVal>.new())
+    var _fdisp = root_ctx.fiber().dispose()
+    drain_microtasks()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("live_first", first_step.get_str("value"))
+    p2.set_str("live_rest", rest_after_b)
+    p2.set_str("dup_threw", JsVal.of_bool(dup_threw))
+    p2.set_str("named_after_idem", named_after_idem)
+    p2.set_str("drain_seq", drain_seq)
+    p2.set_str("anon_counts", anon_counts)
+    p2.set_str("created_scopes", sl_created)
+    p2.set_str("merged_before", merged_before)
+    p2.set_str("rollback_msg", JsVal.of_str(rollback_msg))
+    p2.set_str("events", sl_events)
+    p2.set_str("other_peek_after_rb", JsVal.of_bool(other_peek_after_rb))
+    p2.set_str("agent_peek_reclaimed", JsVal.of_bool(agent_peek_reclaimed))
+    trace_line(c, 2, "named_anon_entries_and_scoped_layers", p2)
+
+    case_pass(c)
+}
+
+fn new_ext_harness() JsVal {
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var plg_fn = proxy_get(ctx_js.share(), JsKey.str("plugin"), ctx_js.share())
+    var pargs = List<JsVal>.new()
+    pargs.push(DeepSeekLlmApiExtensionRegistry.ctor())
+    var _f = proxy_apply(plg_fn, ctx_js.share(), pargs)
+    drain_microtasks()
+    return ctx_js
+}
+
+fn test_case_4_extensions() void {
+    var c = "case_4_v04_deepseek_extensions_registry_prepare_and_accept"
+    var ctx = new_ext_harness()
+    var reg = proxy_get(ctx.share(), JsKey.str("deepseekLlmApiExtensions"), ctx.share())
+    var warnings = JsVal.of_array()
+
+    var exp = JsVal.of_object()
+    var lv = JsVal.of_object()
+    lv.set_str("default", JsVal.of_int(LOGGER_WARN))
+    exp.set_str("levels", lv)
+    var wbox = JsVal.of_object()
+    wbox.set_str("warnings", warnings.share())
+    exp.set_str("export", mk_pfn("export", "log_warn_export", wbox))
+    var fib = Fiber.from_js(proxy_get(ctx.share(), JsKey.str("fiber"), ctx.share()))
+    var lgr = LoggerService.from_ctx(Context { js_val: ctx.share(), root_id: fib.root_id })
+    var _le = lgr.exporter(exp)
+
+    var reg_m = proxy_get(reg.share(), JsKey.str("register"), reg.share())
+    var blank_err = false
+    try {
+        var bargs = List<JsVal>.new()
+        bargs.push(JsVal.of_str("  "))
+        var bprov = JsVal.of_object()
+        bprov.set_str("prepare", mk_pfn("prepare", "ext_ret_undef", JsVal.of_undefined()))
+        bargs.push(bprov.move)
+        var _db = proxy_apply(reg_m.share(), reg.share(), bargs)
+    } catch _be {
+        blank_err = true
+    }
+
+    var ext_m = proxy_get(ctx.share(), JsKey.str("extend"), ctx.share())
+    var owner = proxy_apply(ext_m, ctx.share(), List<JsVal>.new())
+    var owner_reg = proxy_get(owner.share(), JsKey.str("deepseekLlmApiExtensions"), owner.share())
+    var owner_reg_m = proxy_get(owner_reg.share(), JsKey.str("register"), owner_reg.share())
+
+    var p1_args = List<JsVal>.new()
+    p1_args.push(JsVal.of_str("test_alpha"))
+    var p1_prov = JsVal.of_object()
+    var val_one = JsVal.of_object()
+    val_one.set_str("value", JsVal.of_str("one"))
+    p1_prov.set_str("prepare", mk_pfn("prepare", "ext_ret_val", val_one))
+    p1_args.push(p1_prov.move)
+    var disp_alpha = proxy_apply(owner_reg_m.share(), owner_reg.share(), p1_args)
+
+    var dup_err = false
+    try {
+        var pdup_args = List<JsVal>.new()
+        pdup_args.push(JsVal.of_str("test_alpha"))
+        var pdup_prov = JsVal.of_object()
+        var val_two = JsVal.of_object()
+        val_two.set_str("value", JsVal.of_str("two"))
+        pdup_prov.set_str("prepare", mk_pfn("prepare", "ext_ret_val", val_two))
+        pdup_args.push(pdup_prov.move)
+        var _dd = proxy_apply(reg_m.share(), reg.share(), pdup_args)
+    } catch _de {
+        dup_err = true
+    }
+    var _udisp = proxy_apply(disp_alpha, JsVal.of_undefined(), List<JsVal>.new())
+    drain_microtasks()
+
+    var mut_obj = JsVal.of_object()
+    mut_obj.set_str("value", JsVal.of_str("original"))
+    var seen_ids = JsVal.of_array()
+    var alpha_st = JsVal.of_object()
+    alpha_st.set_str("val", mut_obj.share())
+    alpha_st.set_str("seen", seen_ids.share())
+
+    var a_prov = JsVal.of_object()
+    a_prov.set_str("prepare", mk_pfn("prepare", "ext_prep_alpha", alpha_st))
+    var a_args = List<JsVal>.new()
+    a_args.push(JsVal.of_str("test_alpha"))
+    a_args.push(a_prov.move)
+    var _da = proxy_apply(reg_m.share(), reg.share(), a_args)
+
+    var beta_arr = JsVal.of_array()
+    beta_arr.arr_push(JsVal.of_int(1))
+    beta_arr.arr_push(JsVal.of_int(2))
+    beta_arr.arr_push(JsVal.of_int(3))
+    var b_prov = JsVal.of_object()
+    b_prov.set_str("prepare", mk_pfn("prepare", "ext_ret_val", beta_arr))
+    var b_args = List<JsVal>.new()
+    b_args.push(JsVal.of_str("test_beta"))
+    b_args.push(b_prov.move)
+    var _db2 = proxy_apply(reg_m.share(), reg.share(), b_args)
+
+    var bad_prov = JsVal.of_object()
+    bad_prov.set_str("prepare", mk_pfn("prepare", "ext_throw_boom", JsVal.of_undefined()))
+    var bad_args = List<JsVal>.new()
+    bad_args.push(JsVal.of_str("bad_field"))
+    bad_args.push(bad_prov.move)
+    var d_bad = proxy_apply(owner_reg_m.share(), owner_reg.share(), bad_args)
+
+    var und_prov = JsVal.of_object()
+    und_prov.set_str("prepare", mk_pfn("prepare", "ext_ret_undef", JsVal.of_undefined()))
+    var und_args = List<JsVal>.new()
+    und_args.push(JsVal.of_str("undef_field"))
+    und_args.push(und_prov.move)
+    var d_und = proxy_apply(owner_reg_m.share(), owner_reg.share(), und_args)
+
+    var ctrl = create_abort_controller()
+    var prep_m = proxy_get(reg.share(), JsKey.str("prepare"), reg.share())
+    var req1 = JsVal.of_object()
+    var body1 = JsVal.of_object()
+    body1.set_str("model", JsVal.of_str("deepseek-chat"))
+    req1.set_str("body", body1.share())
+    req1.set_str("sessionId", JsVal.of_str("sess-1"))
+    req1.set_str("signal", ctrl.get_str("signal"))
+    var r1_args = List<JsVal>.new()
+    r1_args.push(req1.move)
+    var pp1 = proxy_apply(prep_m.share(), reg.share(), r1_args)
+    drain_microtasks()
+    var prep1 = promise_value(pp1)
+
+    var req2 = JsVal.of_object()
+    req2.set_str("body", body1)
+    req2.set_str("sessionId", JsVal.of_str("sess-2"))
+    req2.set_str("signal", ctrl.get_str("signal"))
+    var r2_args = List<JsVal>.new()
+    r2_args.push(req2.move)
+    var pp2 = proxy_apply(prep_m.share(), reg.share(), r2_args)
+    drain_microtasks()
+    var prep2 = promise_value(pp2)
+
+    mut_obj.set_str("value", JsVal.of_str("mutated"))
+    var _ubad = proxy_apply(d_bad, JsVal.of_undefined(), List<JsVal>.new())
+    var _uund = proxy_apply(d_und, JsVal.of_undefined(), List<JsVal>.new())
+    drain_microtasks()
+
+    // Hang cancellation
+    var ctrl_hang = create_abort_controller()
+    var h_prov = JsVal.of_object()
+    h_prov.set_str("prepare", mk_pfn("prepare", "ext_hang", JsVal.of_undefined()))
+    var h_args = List<JsVal>.new()
+    h_args.push(JsVal.of_str("hang_field"))
+    h_args.push(h_prov.move)
+    var d_hang = proxy_apply(owner_reg_m, owner_reg, h_args)
+
+    var req_h = JsVal.of_object()
+    req_h.set_str("body", JsVal.of_object())
+    req_h.set_str("signal", ctrl_hang.get_str("signal"))
+    var rh_args = List<JsVal>.new()
+    rh_args.push(req_h.move)
+    var pp_h = proxy_apply(prep_m, reg.share(), rh_args)
+    var abort_sentinel = new_error_with_stack("cancelled during prepare", "")
+    call_abort(ctrl_hang, abort_sentinel.share())
+    drain_microtasks()
+    var hang_rej_same = false
+    if promise_state(pp_h.share()) == 2 {
+        hang_rej_same = promise_reason(pp_h).raw == abort_sentinel.raw
+    }
+    var _uh = proxy_apply(d_hang, JsVal.of_undefined(), List<JsVal>.new())
+
+    var f1 = prep1.get_str("fields")
+    var f2 = prep2.get_str("fields")
+    var f1_proto = js_get_prototype_of(f1.share())
+    var fields_null_proto = f1_proto.tag() == JS_NULL
+    var fields_frozen = f1.is_frozen() && f1.get_str("test_alpha").is_frozen() && f1.get_str("test_beta").is_frozen()
+    var fkeys = f1.own_enumerable_string_keys()
+    var fkeys_js = JsVal.of_array()
+    var ki = 0
+    while ki < fkeys.len() {
+        fkeys_js.arr_push(JsVal.of_str(fkeys.get(ki).clone()))
+        ki = ki + 1
+    }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("blank_err", JsVal.of_bool(blank_err))
+    p1.set_str("dup_err", JsVal.of_bool(dup_err))
+    p1.set_str("fields_null_proto", JsVal.of_bool(fields_null_proto))
+    p1.set_str("fields_frozen", JsVal.of_bool(fields_frozen))
+    p1.set_str("fields_keys", sort_str_js_array(fkeys_js))
+    p1.set_str("alpha_snapshot", f1.get_str("test_alpha"))
+    p1.set_str("beta_snapshot", f1.get_str("test_beta"))
+    p1.set_str("seen_req_ids", seen_ids)
+    p1.set_str("warn_count_after_two", JsVal.of_int(warnings.arr_len()))
+    p1.set_str("hang_rej_same", JsVal.of_bool(hang_rej_same))
+    p1.set_str("prep2_same_alpha", f2.get_str("test_alpha"))
+    trace_line(c, 1, "registry_register_prepare_clone_freeze", p1)
+
+    // Step 2: receiver preservation, idempotence, single error verbatim vs AggregateError
+    var ctx2 = new_ext_harness()
+    var reg2 = proxy_get(ctx2.share(), JsKey.str("deepseekLlmApiExtensions"), ctx2.share())
+    var reg2_m = proxy_get(reg2.share(), JsKey.str("register"), reg2.share())
+    var r2_st = JsVal.of_object()
+    r2_st.set_str("accept_calls", JsVal.of_int(0))
+    r2_st.set_str("receiver_match", JsVal.of_bool(false))
+    var p_recv = JsVal.of_object()
+    p_recv.set_str("prepare", mk_pfn("prepare", "ext_prep_recv", r2_st.share()))
+    var r2_args = List<JsVal>.new()
+    r2_args.push(JsVal.of_str("test_alpha"))
+    r2_args.push(p_recv.move)
+    var _dr2 = proxy_apply(reg2_m, reg2.share(), r2_args)
+
+    var r2_req = JsVal.of_object()
+    r2_req.set_str("body", JsVal.of_object())
+    r2_req.set_str("signal", create_abort_controller().get_str("signal"))
+    var r2_pa = List<JsVal>.new()
+    r2_pa.push(r2_req.move)
+    var pp_ok = proxy_apply(proxy_get(reg2.share(), JsKey.str("prepare"), reg2.share()), reg2, r2_pa)
+    drain_microtasks()
+    var p_ok = promise_value(pp_ok)
+    var accept_fn = p_ok.get_str("accept")
+    var ap1 = proxy_apply(accept_fn.share(), JsVal.of_undefined(), List<JsVal>.new())
+    var ap2 = proxy_apply(accept_fn, JsVal.of_undefined(), List<JsVal>.new())
+    drain_microtasks()
+    var same_accept_promise = ap1.raw == ap2.raw
+
+    // Single error verbatim
+    var ctx_s = new_ext_harness()
+    var reg_s = proxy_get(ctx_s.share(), JsKey.str("deepseekLlmApiExtensions"), ctx_s.share())
+    var reg_sm = proxy_get(reg_s.share(), JsKey.str("register"), reg_s.share())
+    var single_err = new_error_with_stack("single failure", "")
+    var s_prov = JsVal.of_object()
+    s_prov.set_str("prepare", mk_pfn("prepare", "ext_prep_single_err", single_err.share()))
+    var sa_args = List<JsVal>.new()
+    sa_args.push(JsVal.of_str("test_alpha"))
+    sa_args.push(s_prov.move)
+    var _dsa = proxy_apply(reg_sm.share(), reg_s.share(), sa_args)
+    var s_und = JsVal.of_object()
+    s_und.set_str("prepare", mk_pfn("prepare", "ext_ret_undef", JsVal.of_undefined()))
+    var sb_args = List<JsVal>.new()
+    sb_args.push(JsVal.of_str("test_beta"))
+    sb_args.push(s_und.move)
+    var _dsb = proxy_apply(reg_sm, reg_s.share(), sb_args)
+    var s_req = JsVal.of_object()
+    s_req.set_str("body", JsVal.of_object())
+    s_req.set_str("signal", create_abort_controller().get_str("signal"))
+    var spa = List<JsVal>.new()
+    spa.push(s_req.move)
+    var pp_s = proxy_apply(proxy_get(reg_s.share(), JsKey.str("prepare"), reg_s.share()), reg_s, spa)
+    drain_microtasks()
+    var p_single = promise_value(pp_s)
+    var pa_s = proxy_apply(p_single.get_str("accept"), JsVal.of_undefined(), List<JsVal>.new())
+    drain_microtasks()
+    var single_rej_same = false
+    if promise_state(pa_s.share()) == 2 {
+        single_rej_same = promise_reason(pa_s).raw == single_err.raw
+    }
+
+    // Multi error AggregateError
+    var ctx_m = new_ext_harness()
+    var reg_multi = proxy_get(ctx_m.share(), JsKey.str("deepseekLlmApiExtensions"), ctx_m.share())
+    var reg_mm = proxy_get(reg_multi.share(), JsKey.str("register"), reg_multi.share())
+    var multi_st = JsVal.of_object()
+    multi_st.set_str("later_ran", JsVal.of_bool(false))
+    var ma_prov = JsVal.of_object()
+    ma_prov.set_str("prepare", mk_pfn("prepare", "ext_prep_multi_a", JsVal.of_undefined()))
+    var ma_args = List<JsVal>.new()
+    ma_args.push(JsVal.of_str("test_alpha"))
+    ma_args.push(ma_prov.move)
+    var _dma = proxy_apply(reg_mm.share(), reg_multi.share(), ma_args)
+    var mb_prov = JsVal.of_object()
+    mb_prov.set_str("prepare", mk_pfn("prepare", "ext_prep_multi_b", multi_st.share()))
+    var mb_args = List<JsVal>.new()
+    mb_args.push(JsVal.of_str("test_beta"))
+    mb_args.push(mb_prov.move)
+    var _dmb = proxy_apply(reg_mm, reg_multi.share(), mb_args)
+
+    var m_req = JsVal.of_object()
+    m_req.set_str("body", JsVal.of_object())
+    m_req.set_str("signal", create_abort_controller().get_str("signal"))
+    var mpa = List<JsVal>.new()
+    mpa.push(m_req.move)
+    var pp_m = proxy_apply(proxy_get(reg_multi.share(), JsKey.str("prepare"), reg_multi.share()), reg_multi, mpa)
+    drain_microtasks()
+    var p_multi = promise_value(pp_m)
+    var pa_m = proxy_apply(p_multi.get_str("accept"), JsVal.of_undefined(), List<JsVal>.new())
+    drain_microtasks()
+    var agg_name = ""
+    var agg_msgs = JsVal.of_array()
+    if promise_state(pa_m.share()) == 2 {
+        var ar = promise_reason(pa_m)
+        agg_name = ar.get_str("name").as_str()
+        var errs = ar.get_str("errors")
+        var ei = 0
+        while ei < errs.arr_len() {
+            agg_msgs.arr_push(errs.arr_get(ei).get_str("message"))
+            ei = ei + 1
+        }
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("same_accept_promise", JsVal.of_bool(same_accept_promise))
+    p2.set_str("accept_calls", r2_st.get_str("accept_calls"))
+    p2.set_str("receiver_match", r2_st.get_str("receiver_match"))
+    p2.set_str("single_rej_same", JsVal.of_bool(single_rej_same))
+    p2.set_str("later_ran", multi_st.get_str("later_ran"))
+    p2.set_str("agg_name", JsVal.of_str(agg_name))
+    p2.set_str("agg_msgs", agg_msgs)
+    trace_line(c, 2, "registry_accept_settlement_and_this", p2)
+
+    case_pass(c)
+}
+
+fn probe_dispatch(op Str, data JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "crypto_seq" {
+        var buf = args.get(0).share()
+        var n = buf.arr_len()
+        var i = 0
+        while i < n {
+            buf.arr_set(i, JsVal.of_int(i))
+            i = i + 1
+        }
+        return buf
+    }
+    if op == "wd_slow_next" {
+        var pr = promise_with_resolvers()
+        data.set_str("resolve", pr.get_str("resolve"))
+        return pr.get_str("promise")
+    }
+    if op == "wd_hang_next" {
+        return promise_with_resolvers().get_str("promise")
+    }
+    if op == "push_label" {
+        data.get_str("arr").arr_push(data.get_str("label"))
+        return JsVal.of_undefined()
+    }
+    if op == "push_arg0" {
+        data.get_str("arr").arr_push(args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "veto_filter" {
+        var base = data.get_str("base")
+        data.set_str("receiver_matches", JsVal.of_bool(this_arg.raw == base.raw))
+        return JsVal.of_bool(false)
+    }
+    if op == "td_plugin" {
+        var inner_ctx = args.get(0).share()
+        var edata = JsVal.of_object()
+        edata.set_str("order", data.get_str("order"))
+        edata.set_str("inner", inner_ctx.share())
+        edata.set_str("step", JsVal.of_int(0))
+        var eff_m = proxy_get(inner_ctx.share(), JsKey.str("effect"), inner_ctx.share())
+        var eargs = List<JsVal>.new()
+        eargs.push(mk_pfn("tdEff", "td_eff_fn", edata.move))
+        var d = proxy_apply(eff_m, inner_ctx, eargs)
+        data.set_str("dispose", d)
+        return JsVal.of_undefined()
+    }
+    if op == "td_eff_fn" {
+        var order_arr = data.get_str("order")
+        var inner_ctx = data.get_str("inner")
+        var arr = JsVal.of_array()
+        arr.arr_push(push_order_cb(order_arr.share(), "outer"))
+        var nested_sc = create_scope_js(inner_ctx, JsVal.of_object(), JsVal.of_undefined())
+        var n_ctx = nested_sc.get_str("ctx")
+        var n_eff_fn = proxy_get(n_ctx.share(), JsKey.str("effect"), n_ctx.share())
+        var n_args = List<JsVal>.new()
+        n_args.push(mk_pfn("nestedEff", "td_ret_cb", push_order_cb(order_arr.share(), "scope")))
+        var _nd = proxy_apply(n_eff_fn, n_ctx, n_args)
+        arr.arr_push(nested_sc.get_str("rawDispose"))
+        arr.arr_push(push_order_cb(order_arr, "inner"))
+        return arr
+    }
+    if op == "td_ret_cb" {
+        return data
+    }
+    return probe_dispatch_2(op, data, this_arg, args)
+}
+
+fn push_order_cb(order_arr JsVal, label Str) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("arr", order_arr)
+    d.set_str("label", JsVal.of_str(label))
+    return mk_pfn(label, "push_label", d)
+}
+
+fn probe_dispatch_2(op Str, data JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "make_dup_err" {
+        var name = args.get(0).as_str()
+        return new_error_with_stack("dup:" + name, "")
+    }
+    if op == "sl_create_layer" {
+        var sc = args.get(0).share()
+        var id_lbl = "global"
+        if !is_nullable(sc) && sc.tag() != JS_UNDEFINED {
+            id_lbl = sc.get_str("id").as_str()
+        }
+        data.get_str("created").arr_push(JsVal.of_str(id_lbl))
+        var lyr = JsVal.of_object()
+        var named = create_named_entries(mk_pfn("dup", "make_dup_err", JsVal.of_undefined()))
+        var anon = create_anonymous_entries()
+        lyr.set_str("named", named.share())
+        lyr.set_str("anonymous", anon.share())
+        var st_l = JsVal.of_object()
+        st_l.set_str("named", named)
+        st_l.set_str("anon", anon)
+        lyr.set_str("isEmpty", mk_pfn("isEmpty", "sl_layer_empty", st_l))
+        return lyr
+    }
+    if op == "sl_layer_empty" {
+        var n = data.get_str("named")
+        var a = data.get_str("anon")
+        var e1_f bool = proxy_apply(n.get_str("isEmpty"), n, List<JsVal>.new()).is_falsy()
+        var e2_f bool = proxy_apply(a.get_str("isEmpty"), a, List<JsVal>.new()).is_falsy()
+        return JsVal.of_bool(!e1_f && !e2_f)
+    }
+    if op == "sl_on_change" {
+        data.get_str("events").arr_push(JsVal.of_str("notify"))
+        var nc = data.get_str("notify_cnt").as_int() + 1
+        data.set_str("notify_cnt", JsVal.of_int(nc))
+        if nc == 2 {
+            throw_plain_error("Error", "notify boom")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sl_ins_shared_2" {
+        var lyr = args.get(0).get_str("named")
+        var ia = List<JsVal>.new()
+        ia.push(JsVal.of_str("shared"))
+        ia.push(JsVal.of_int(2))
+        return proxy_apply(lyr.get_str("insert"), lyr, ia)
+    }
+    if op == "sl_ins_shared_3" {
+        var lyr = args.get(0).get_str("named")
+        var ia = List<JsVal>.new()
+        ia.push(JsVal.of_str("shared"))
+        ia.push(JsVal.of_int(3))
+        return proxy_apply(lyr.get_str("insert"), lyr, ia)
+    }
+    if op == "sl_pick_named" {
+        return args.get(0).get_str("named")
+    }
+    if op == "sl_global_act" {
+        data.get_str("events").arr_push(JsVal.of_str("action"))
+        var lyr = args.get(0).get_str("named")
+        var ia = List<JsVal>.new()
+        ia.push(JsVal.of_str("g"))
+        ia.push(JsVal.of_int(9))
+        var undo = proxy_apply(lyr.get_str("insert"), lyr, ia)
+        var cd = JsVal.of_object()
+        cd.set_str("events", data.get_str("events"))
+        cd.set_str("undo", undo)
+        cd.set_str("tag", JsVal.of_str("undo"))
+        return mk_pfn("undo", "sl_wrapped_undo", cd)
+    }
+    if op == "sl_rb_act" {
+        var lyr = args.get(0).get_str("named")
+        var ia = List<JsVal>.new()
+        ia.push(JsVal.of_str("rb"))
+        ia.push(JsVal.of_int(99))
+        var undo = proxy_apply(lyr.get_str("insert"), lyr, ia)
+        var cd = JsVal.of_object()
+        cd.set_str("events", data.get_str("events"))
+        cd.set_str("undo", undo)
+        cd.set_str("tag", JsVal.of_str("rb_undo"))
+        return mk_pfn("undo", "sl_wrapped_undo", cd)
+    }
+    if op == "sl_wrapped_undo" {
+        data.get_str("events").arr_push(data.get_str("tag"))
+        return proxy_apply(data.get_str("undo"), JsVal.of_undefined(), List<JsVal>.new())
+    }
+    return probe_dispatch_3(op, data, this_arg, args)
+}
+
+fn probe_dispatch_3(op Str, data JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "log_warn_export" {
+        var msg = args.get(0).share()
+        if msg.get_str("type").as_str() == "warn" {
+            var margs = msg.get_str("args")
+            if margs.arr_len() >= 1 {
+                data.get_str("warnings").arr_push(margs.arr_get(0))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "ext_ret_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "ext_ret_val" {
+        var res = JsVal.of_object()
+        res.set_str("value", data)
+        return res
+    }
+    if op == "ext_prep_alpha" {
+        var req = args.get(0).share()
+        data.get_str("seen").arr_push(req.get_str("sessionId"))
+        var res = JsVal.of_object()
+        res.set_str("value", data.get_str("val"))
+        return res
+    }
+    if op == "ext_throw_boom" {
+        throw_plain_error("Error", "boom")
+        return JsVal.of_undefined()
+    }
+    if op == "ext_hang" {
+        return promise_with_resolvers().get_str("promise")
+    }
+    if op == "ext_prep_recv" {
+        var res = JsVal.of_object()
+        var v = JsVal.of_object()
+        v.set_str("value", JsVal.of_str("v"))
+        res.set_str("value", v)
+        var acc_d = JsVal.of_object()
+        acc_d.set_str("st", data)
+        acc_d.set_str("res", res.share())
+        res.set_str("accept", mk_pfn("accept", "ext_recv_accept", acc_d))
+        return res
+    }
+    if op == "ext_recv_accept" {
+        var st = data.get_str("st")
+        st.set_str("accept_calls", JsVal.of_int(st.get_str("accept_calls").as_int() + 1))
+        st.set_str("receiver_match", JsVal.of_bool(this_arg.raw == data.get_str("res").raw))
+        return JsVal.of_undefined()
+    }
+    if op == "ext_prep_single_err" {
+        var res = JsVal.of_object()
+        var v = JsVal.of_object()
+        v.set_str("value", JsVal.of_str("x"))
+        res.set_str("value", v)
+        res.set_str("accept", mk_pfn("accept", "ext_throw_exact", data))
+        return res
+    }
+    if op == "ext_throw_exact" {
+        throw_js_val(data)
+        return JsVal.of_undefined()
+    }
+    if op == "ext_prep_multi_a" {
+        var res = JsVal.of_object()
+        var v = JsVal.of_object()
+        v.set_str("value", JsVal.of_str("a"))
+        res.set_str("value", v)
+        res.set_str("accept", mk_pfn("accept", "ext_throw_alpha_fail", JsVal.of_undefined()))
+        return res
+    }
+    if op == "ext_throw_alpha_fail" {
+        throw_plain_error("Error", "alpha fail")
+        return JsVal.of_undefined()
+    }
+    if op == "ext_prep_multi_b" {
+        var res = JsVal.of_object()
+        var arr = JsVal.of_array()
+        arr.arr_push(JsVal.of_int(1))
+        res.set_str("value", arr)
+        res.set_str("accept", mk_pfn("accept", "ext_throw_beta_fail", data))
+        return res
+    }
+    if op == "ext_throw_beta_fail" {
+        data.set_str("later_ran", JsVal.of_bool(true))
+        throw_plain_error("Error", "beta fail")
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+fn main() int {
+    test_case_1_crypto()
+    test_case_2_timeout()
+    test_case_3_scope()
+    test_case_4_extensions()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

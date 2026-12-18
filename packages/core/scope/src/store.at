@@ -1,0 +1,543 @@
+// Pure Auto `@deepseek-ai/dsh-scope` store primitives mirrored from deepseek-harness
+// `packages/core/scope/src/store.ts` (blob 3b40693c8282782cbd847a4556aef9affe64a6ae)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Zero native bindings; preserves exact insertion ordering, live generation-scoped
+// iteration, idempotent undo, non-creating `peek`, chain-ordered `merge`, and
+// Cordis `ctx.effect` rollback when `onChange` throws.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+use cordis.index.sym_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use core.scope_chain_of
+use core.scope_of
+
+const JS_UNDEFINED int = 0
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+
+const ST_FN_REGULAR int = 0
+
+type ScopeStoreCallable as JsCallable {
+    op Str
+    data JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sc_store_dispatch(.op, .data.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ScopeStoreCallable { op: .op.clone(), data: .data.share() }
+        return c
+    }
+}
+
+fn make_st_fn(name Str, len int, op Str, data JsVal) JsVal {
+    return register_js_function(
+        name,
+        ST_FN_REGULAR,
+        false,
+        JsVal.of_undefined(),
+        ScopeStoreCallable { op: op, data: data }
+    )
+}
+
+fn new_gen_table() JsVal {
+    var t = JsVal.of_object()
+    t.set_str("rows", JsVal.of_array())
+    t.set_str("active", JsVal.of_int(0))
+    return t
+}
+
+fn make_iter_obj(table JsVal, mode Str) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("table", table)
+    st.set_str("cursor", JsVal.of_int(0))
+    st.set_str("mode", JsVal.of_str(mode))
+
+    var iter = JsVal.of_object()
+    iter.set_str("next", make_st_fn("next", 0, "table_iter_next", st))
+    iter = define_property(iter, JsKey.sym(sym_iterator()), make_st_fn("[Symbol.iterator]", 0, "return_self", JsVal.of_undefined()))
+    return iter
+}
+
+fn table_find_named_row_idx(table JsVal, name Str) int {
+    var rows = table.get_str("rows")
+    var n = rows.arr_len()
+    var i = 0
+    while i < n {
+        var r = rows.arr_get(i)
+        if r.get_str("removed").is_falsy() && r.get_str("k").as_str() == name {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn named_insert_impl(state JsVal, name Str, val JsVal) JsVal {
+    var tbl = state.get_str("table")
+    if table_find_named_row_idx(tbl.share(), name) >= 0 {
+        var dup_fn = state.get_str("dup_fn")
+        var dargs = List<JsVal>.new()
+        dargs.push(JsVal.of_str(name))
+        var err = proxy_apply(dup_fn, JsVal.of_undefined(), dargs)
+        throw_js_val(err)
+        return JsVal.of_undefined()
+    }
+    var row = JsVal.of_object()
+    row.set_str("k", JsVal.of_str(name))
+    row.set_str("v", val)
+    row.set_str("removed", JsVal.of_bool(false))
+    tbl.get_str("rows").arr_push(row.share())
+    tbl.set_str("active", JsVal.of_int(tbl.get_str("active").as_int() + 1))
+
+    var udata = JsVal.of_object()
+    udata.set_str("state", state)
+    udata.set_str("table", tbl)
+    udata.set_str("row", row)
+    udata.set_str("active", JsVal.of_bool(true))
+    return make_st_fn("undo", 0, "table_undo", udata)
+}
+
+/// Construct an insertion-ordered named entry table (`NamedEntries<V>`).
+pub fn create_named_entries(duplicate_error_fn JsVal) JsVal {
+    var state = JsVal.of_object()
+    state.set_str("table", new_gen_table())
+    state.set_str("dup_fn", duplicate_error_fn)
+
+    var obj = JsVal.of_object()
+    obj.set_str("insert", make_st_fn("insert", 2, "named_insert", state.share()))
+    obj.set_str("get", make_st_fn("get", 1, "named_get", state.share()))
+    obj.set_str("has", make_st_fn("has", 1, "named_has", state.share()))
+    obj.set_str("keys", make_st_fn("keys", 0, "named_keys", state.share()))
+    obj.set_str("entries", make_st_fn("entries", 0, "named_entries", state.share()))
+    obj.set_str("values", make_st_fn("values", 0, "named_values", state.share()))
+    obj.set_str("isEmpty", make_st_fn("isEmpty", 0, "table_is_empty", state))
+    return obj
+}
+
+fn anon_append_impl(state JsVal, val JsVal) JsVal {
+    var tbl = state.get_str("table")
+    var row = JsVal.of_object()
+    row.set_str("v", val)
+    row.set_str("removed", JsVal.of_bool(false))
+    tbl.get_str("rows").arr_push(row.share())
+    tbl.set_str("active", JsVal.of_int(tbl.get_str("active").as_int() + 1))
+
+    var udata = JsVal.of_object()
+    udata.set_str("state", state)
+    udata.set_str("table", tbl)
+    udata.set_str("row", row)
+    udata.set_str("active", JsVal.of_bool(true))
+    return make_st_fn("undo", 0, "table_undo", udata)
+}
+
+/// Construct an insertion-ordered anonymous entry table (`AnonymousEntries<V>`).
+pub fn create_anonymous_entries() JsVal {
+    var state = JsVal.of_object()
+    state.set_str("table", new_gen_table())
+
+    var obj = JsVal.of_object()
+    obj.set_str("append", make_st_fn("append", 1, "anon_append", state.share()))
+    obj.set_str("values", make_st_fn("values", 0, "named_values", state.share()))
+    obj.set_str("isEmpty", make_st_fn("isEmpty", 0, "table_is_empty", state))
+    return obj
+}
+
+fn obj_identity_id(v JsVal) int {
+    var wk = v.weak_identity_key()
+    if wk > 0 {
+        return wk
+    }
+    var cid = v.container_id()
+    if cid >= 0 {
+        return cid + 1
+    }
+    return -1
+}
+
+fn find_scoped_layer_idx(scoped JsVal, scope JsVal) int {
+    if is_nullable(scope) || scope.tag() == JS_UNDEFINED {
+        return -1
+    }
+    var sid = obj_identity_id(scope.share())
+    var n = scoped.arr_len()
+    var i = 0
+    while i < n {
+        var entry = scoped.arr_get(i)
+        var k = entry.get_str("key")
+        if k.raw == scope.raw || (sid > 0 && obj_identity_id(k) == sid) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn layers_peek_impl(state JsVal, scope JsVal) JsVal {
+    var scoped = state.get_str("scoped")
+    var idx = find_scoped_layer_idx(scoped, scope)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    return scoped.arr_get(idx).get_str("layer")
+}
+
+fn layers_chain_impl(state JsVal, scope JsVal) JsVal {
+    var layers = JsVal.of_array()
+    var chain = scope_chain_of(scope)
+    var i = chain.arr_len() - 1
+    while i >= 0 {
+        var lyr = layers_peek_impl(state.share(), chain.arr_get(i))
+        if !is_nullable(lyr) && lyr.tag() != JS_UNDEFINED {
+            layers.arr_push(lyr)
+        }
+        i = i - 1
+    }
+    return layers
+}
+
+fn consume_named_entries_into(merged_tbl JsVal, entries_obj JsVal) void {
+    var ent_fn = proxy_get(entries_obj.share(), JsKey.str("entries"), entries_obj.share())
+    var it = proxy_apply(ent_fn, entries_obj, List<JsVal>.new())
+    var rows = merged_tbl.get_str("rows")
+    while true {
+        var nxt_fn = proxy_get(it.share(), JsKey.str("next"), it.share())
+        var step = proxy_apply(nxt_fn, it.share(), List<JsVal>.new())
+        var done_v = proxy_get(step.share(), JsKey.str("done"), step.share())
+        var not_done bool = done_v.is_falsy()
+        if !not_done {
+            break
+        }
+        var pair = proxy_get(step.share(), JsKey.str("value"), step)
+        var k = pair.arr_get(0).as_str()
+        var v = pair.arr_get(1)
+        var existing_idx = table_find_named_row_idx(merged_tbl.share(), k)
+        if existing_idx >= 0 {
+            rows.arr_get(existing_idx).set_str("v", v)
+        } else {
+            var r = JsVal.of_object()
+            r.set_str("k", JsVal.of_str(k))
+            r.set_str("v", v)
+            r.set_str("removed", JsVal.of_bool(false))
+            rows.arr_push(r)
+            merged_tbl.set_str("active", JsVal.of_int(merged_tbl.get_str("active").as_int() + 1))
+        }
+    }
+}
+
+fn layers_merge_impl(state JsVal, scope JsVal, pick_fn JsVal) JsVal {
+    var merged_tbl = new_gen_table()
+    var gargs = List<JsVal>.new()
+    gargs.push(state.get_str("global"))
+    var g_entries = proxy_apply(pick_fn.share(), JsVal.of_undefined(), gargs)
+    consume_named_entries_into(merged_tbl.share(), g_entries)
+
+    var chain = layers_chain_impl(state, scope)
+    var n = chain.arr_len()
+    var i = 0
+    while i < n {
+        var largs = List<JsVal>.new()
+        largs.push(chain.arr_get(i))
+        var l_entries = proxy_apply(pick_fn.share(), JsVal.of_undefined(), largs)
+        consume_named_entries_into(merged_tbl.share(), l_entries)
+        i = i + 1
+    }
+
+    var mstate = JsVal.of_object()
+    mstate.set_str("table", merged_tbl)
+    var out = JsVal.of_object()
+    out.set_str("get", make_st_fn("get", 1, "named_get", mstate.share()))
+    out.set_str("has", make_st_fn("has", 1, "named_has", mstate.share()))
+    out.set_str("keys", make_st_fn("keys", 0, "named_keys", mstate.share()))
+    out.set_str("entries", make_st_fn("entries", 0, "named_entries", mstate.share()))
+    out.set_str("values", make_st_fn("values", 0, "named_values", mstate.share()))
+    out.set_str("isEmpty", make_st_fn("isEmpty", 0, "table_is_empty", mstate.share()))
+    out = define_property(out, JsKey.sym(sym_iterator()), make_st_fn("[Symbol.iterator]", 0, "named_entries", mstate))
+    return out
+}
+
+fn layer_is_empty(layer JsVal) bool {
+    var fn_empty = proxy_get(layer.share(), JsKey.str("isEmpty"), layer.share())
+    if fn_empty.tag() != JS_FUNC {
+        return false
+    }
+    var res = proxy_apply(fn_empty, layer, List<JsVal>.new())
+    var f_b bool = res.is_falsy()
+    return !f_b
+}
+
+fn remove_scoped_layer(scoped JsVal, scope JsVal) void {
+    var idx = find_scoped_layer_idx(scoped.share(), scope)
+    if idx >= 0 {
+        scoped.arr_splice_remove_one(idx)
+    }
+}
+
+fn run_scoped_effect_step0(eff_state JsVal) JsVal {
+    var layers_st = eff_state.get_str("layers_st")
+    var ctx = eff_state.get_str("ctx")
+    var action_fn = eff_state.get_str("action")
+    var notify_f bool = eff_state.get_str("notify").is_falsy()
+    var notify = !notify_f
+
+    var scope = scope_of(ctx)
+    var layer = JsVal.of_undefined()
+    var created = false
+    if is_nullable(scope) || scope.tag() == JS_UNDEFINED {
+        layer = layers_st.get_str("global")
+    } else {
+        var existing = layers_peek_impl(layers_st.share(), scope.share())
+        if is_nullable(existing) || existing.tag() == JS_UNDEFINED {
+            var create_fn = layers_st.get_str("create_layer")
+            var cargs = List<JsVal>.new()
+            cargs.push(scope.share())
+            layer = proxy_apply(create_fn, JsVal.of_undefined(), cargs)
+            var entry = JsVal.of_object()
+            entry.set_str("key", scope.share())
+            entry.set_str("layer", layer.share())
+            layers_st.get_str("scoped").arr_push(entry)
+            created = true
+        } else {
+            layer = existing
+        }
+    }
+
+    var undo_fn = JsVal.of_undefined()
+    var failed = false
+    var thrown_val = JsVal.of_undefined()
+    try {
+        var aargs = List<JsVal>.new()
+        aargs.push(layer.share())
+        undo_fn = proxy_apply(action_fn, JsVal.of_undefined(), aargs)
+    } catch m {
+        failed = true
+        thrown_val = take_thrown_val(m)
+    }
+    if failed {
+        if !is_nullable(scope) && scope.tag() != JS_UNDEFINED && created && layer_is_empty(layer) {
+            remove_scoped_layer(layers_st.get_str("scoped"), scope)
+        }
+        throw_js_val(thrown_val)
+    }
+
+    var cdata = JsVal.of_object()
+    cdata.set_str("layers_st", layers_st)
+    cdata.set_str("undo", undo_fn)
+    cdata.set_str("scope", scope)
+    cdata.set_str("layer", layer)
+    cdata.set_str("notify", JsVal.of_bool(notify))
+    var cleanup = make_st_fn("cleanup", 0, "effect_cleanup", cdata)
+
+    var ir = JsVal.of_object()
+    ir.set_str("value", cleanup)
+    ir.set_str("done", JsVal.of_bool(false))
+    return ir
+}
+
+/// Construct a scoped registry overlay manager (`ScopedLayers<L>`).
+pub fn create_scoped_layers(create_layer_fn JsVal, on_change_fn JsVal) JsVal {
+    var gargs = List<JsVal>.new()
+    gargs.push(JsVal.of_undefined())
+    var global_layer = proxy_apply(create_layer_fn.share(), JsVal.of_undefined(), gargs)
+
+    var state = JsVal.of_object()
+    state.set_str("create_layer", create_layer_fn)
+    state.set_str("on_change", on_change_fn)
+    state.set_str("global", global_layer.share())
+    state.set_str("scoped", JsVal.of_array())
+
+    var obj = JsVal.of_object()
+    obj.set_str("global", global_layer)
+    obj.set_str("peek", make_st_fn("peek", 1, "layers_peek", state.share()))
+    obj.set_str("chainLayers", make_st_fn("chainLayers", 1, "layers_chain", state.share()))
+    obj.set_str("merge", make_st_fn("merge", 2, "layers_merge", state.share()))
+    obj.set_str("effect", make_st_fn("effect", 3, "layers_effect", state))
+    return obj
+}
+
+fn sc_store_dispatch(op Str, data JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "return_self" {
+        return this_arg
+    }
+    if op == "table_iter_next" {
+        var tbl = data.get_str("table")
+        var rows = tbl.get_str("rows")
+        var cur = data.get_str("cursor").as_int()
+        var n = rows.arr_len()
+        while cur < n {
+            var r = rows.arr_get(cur)
+            cur = cur + 1
+            if r.get_str("removed").is_falsy() {
+                data.set_str("cursor", JsVal.of_int(cur))
+                var mode = data.get_str("mode").as_str()
+                var val = r.get_str("v")
+                if mode == "keys" {
+                    val = r.get_str("k")
+                } else if mode == "entries" {
+                    var pair = JsVal.of_array()
+                    pair.arr_push(r.get_str("k"))
+                    pair.arr_push(r.get_str("v"))
+                    val = pair
+                }
+                var res = JsVal.of_object()
+                res.set_str("value", val)
+                res.set_str("done", JsVal.of_bool(false))
+                return res
+            }
+        }
+        data.set_str("cursor", JsVal.of_int(cur))
+        var done_res = JsVal.of_object()
+        done_res.set_str("value", JsVal.of_undefined())
+        done_res.set_str("done", JsVal.of_bool(true))
+        return done_res
+    }
+    if op == "table_undo" {
+        if data.get_str("active").is_falsy() {
+            return JsVal.of_undefined()
+        }
+        data.set_str("active", JsVal.of_bool(false))
+        var row = data.get_str("row")
+        row.set_str("removed", JsVal.of_bool(true))
+        var tbl = data.get_str("table")
+        var next_active = tbl.get_str("active").as_int() - 1
+        tbl.set_str("active", JsVal.of_int(next_active))
+        var st = data.get_str("state")
+        if next_active == 0 && st.get_str("table").raw == tbl.raw {
+            st.set_str("table", new_gen_table())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "named_insert" {
+        var name = args.get(0).as_str()
+        var val = args.get(1).share()
+        return named_insert_impl(data, name, val)
+    }
+    if op == "named_get" {
+        var name = args.get(0).as_str()
+        var tbl = data.get_str("table")
+        var idx = table_find_named_row_idx(tbl.share(), name)
+        if idx < 0 {
+            return JsVal.of_undefined()
+        }
+        return tbl.get_str("rows").arr_get(idx).get_str("v")
+    }
+    if op == "named_has" {
+        var name = args.get(0).as_str()
+        var tbl = data.get_str("table")
+        return JsVal.of_bool(table_find_named_row_idx(tbl, name) >= 0)
+    }
+    if op == "named_keys" {
+        return make_iter_obj(data.get_str("table"), "keys")
+    }
+    if op == "named_entries" {
+        return make_iter_obj(data.get_str("table"), "entries")
+    }
+    if op == "named_values" {
+        return make_iter_obj(data.get_str("table"), "values")
+    }
+    if op == "table_is_empty" {
+        return JsVal.of_bool(data.get_str("table").get_str("active").as_int() == 0)
+    }
+    if op == "anon_append" {
+        return anon_append_impl(data, args.get(0).share())
+    }
+    if op == "layers_peek" {
+        var sc = JsVal.of_undefined()
+        if args.len() >= 1 { sc = args.get(0).share() }
+        return layers_peek_impl(data, sc)
+    }
+    if op == "layers_chain" {
+        var sc = JsVal.of_undefined()
+        if args.len() >= 1 { sc = args.get(0).share() }
+        return layers_chain_impl(data, sc)
+    }
+    if op == "layers_merge" {
+        return layers_merge_impl(data, args.get(0).share(), args.get(1).share())
+    }
+    if op == "layers_effect" {
+        var ctx = args.get(0).share()
+        var action = args.get(1).share()
+        var opts = JsVal.of_undefined()
+        if args.len() >= 3 { opts = args.get(2).share() }
+        var label = proxy_get(opts.share(), JsKey.str("label"), opts.share()).as_str()
+        var nv = proxy_get(opts.share(), JsKey.str("notify"), opts)
+        var notify = true
+        if nv.tag() != JS_UNDEFINED {
+            var nvf bool = nv.is_falsy()
+            notify = !nvf
+        }
+        var edata = JsVal.of_object()
+        edata.set_str("layers_st", data)
+        edata.set_str("ctx", ctx.share())
+        edata.set_str("action", action)
+        edata.set_str("notify", JsVal.of_bool(notify))
+        var factory = make_st_fn("layersEffect", 0, "effect_factory", edata)
+        var eff_fn = proxy_get(ctx.share(), JsKey.str("effect"), ctx.share())
+        var fargs = List<JsVal>.new()
+        fargs.push(factory.move)
+        fargs.push(JsVal.of_str(label))
+        return proxy_apply(eff_fn, ctx, fargs)
+    }
+    if op == "effect_factory" {
+        var it_data = JsVal.of_object()
+        it_data.set_str("layers_st", data.get_str("layers_st"))
+        it_data.set_str("ctx", data.get_str("ctx"))
+        it_data.set_str("action", data.get_str("action"))
+        it_data.set_str("notify", data.get_str("notify"))
+        it_data.set_str("step", JsVal.of_int(0))
+        var iterable = JsVal.of_object()
+        var get_it = make_st_fn("iterator", 0, "effect_make_iter", it_data)
+        iterable = define_property(iterable, JsKey.sym(sym_iterator()), get_it)
+        return iterable
+    }
+    if op == "effect_make_iter" {
+        var iter = JsVal.of_object()
+        iter.set_str("next", make_st_fn("next", 0, "effect_iter_next", data))
+        return iter
+    }
+    if op == "effect_iter_next" {
+        var step = data.get_str("step").as_int()
+        if step == 0 {
+            data.set_str("step", JsVal.of_int(1))
+            return run_scoped_effect_step0(data)
+        }
+        if step == 1 {
+            data.set_str("step", JsVal.of_int(2))
+            var nf bool = data.get_str("notify").is_falsy()
+            if !nf {
+                var on_change = data.get_str("layers_st").get_str("on_change")
+                var _u = proxy_apply(on_change, JsVal.of_undefined(), List<JsVal>.new())
+            }
+        }
+        var done_res = JsVal.of_object()
+        done_res.set_str("value", JsVal.of_undefined())
+        done_res.set_str("done", JsVal.of_bool(true))
+        return done_res
+    }
+    if op == "effect_cleanup" {
+        var undo_fn = data.get_str("undo")
+        var _u = proxy_apply(undo_fn, JsVal.of_undefined(), List<JsVal>.new())
+        var scope = data.get_str("scope")
+        var layer = data.get_str("layer")
+        var lst = data.get_str("layers_st")
+        if !is_nullable(scope) && scope.tag() != JS_UNDEFINED && layer_is_empty(layer) {
+            remove_scoped_layer(lst.get_str("scoped"), scope)
+        }
+        var nf2 bool = data.get_str("notify").is_falsy()
+        if !nf2 {
+            var _uc = proxy_apply(lst.get_str("on_change"), JsVal.of_undefined(), List<JsVal>.new())
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}

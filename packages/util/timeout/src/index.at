@@ -1,0 +1,804 @@
+// Pure Auto `@deepseek-ai/dsh-timeout` mirrored from deepseek-harness
+// `packages/util/timeout/src/index.ts` (blob 5d3dcfe2a2d6fc12d8d081dd4b05ea324b9d2761)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Zero native bindings; provides pure Auto AbortController/AbortSignal/AbortSignal.any
+// and a deterministic virtual timer queue for deadline & idleWatchdog.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+
+pub const MAX_TIMER_DELAY_MS int = 2147483647
+pub const MAX_TIMER_DELAY_F64 f64 = 2147483647.0d
+
+const TO_FN_REGULAR int = 0
+
+/// Symbol matching JS `Symbol.dispose`.
+pub fn sym_dispose() JsSymbol {
+    return JsSymbol.for_key("Symbol.dispose")
+}
+
+/// Brand symbol marking genuine `TimeoutReason` instances.
+pub fn sym_timeout_reason() JsSymbol {
+    return JsSymbol.for_key("dsh.timeout.TimeoutReason")
+}
+
+/// Brand symbol marking genuine `AbortSignal` instances.
+pub fn sym_abort_signal() JsSymbol {
+    return JsSymbol.for_key("dsh.timeout.AbortSignal")
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic virtual timer queue + AbortSignal / AbortController registry
+// ---------------------------------------------------------------------------
+
+var _to_clock_now f64 = 0.0d
+var _to_next_timer_id int = 1
+var _to_timers List<dynamic> = List<dynamic>.new()
+var _to_signals List<dynamic> = List<dynamic>.new()
+
+/// Reset virtual timeout clock and clear all scheduled timeout timers.
+pub fn timeout_reset() void {
+    _to_clock_now = 0.0d
+    _to_next_timer_id = 1
+    _to_timers = List<dynamic>.new()
+    _to_signals = List<dynamic>.new()
+}
+
+/// Current virtual timeout clock in milliseconds.
+pub fn timeout_now_ms() f64 {
+    return _to_clock_now
+}
+
+/// Number of uncancelled active timeout timers.
+pub fn timeout_active_timer_count() int {
+    var n = 0
+    var i = 0
+    while i < _to_timers.len() {
+        var r dynamic = _to_timers.get(i)
+        var cancelled bool = r.cancelled
+        if !cancelled {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn format_num_for_msg(v JsVal) Str {
+    if v.tag() == JS_INT {
+        return v.as_int().to(Str)
+    }
+    if v.is_finite_number() {
+        var fv = v.as_f64()
+        if fv >= -2147483648.0d && fv <= 2147483647.0d {
+            var iv = fv.to(int)
+            if iv.to(f64) == fv {
+                return iv.to(Str)
+            }
+        }
+        return fv.to(Str)
+    }
+    return "0"
+}
+
+fn new_timeout_error_obj(msg Str, name Str) JsVal {
+    var err = new_error_with_stack(msg, name + ": " + msg + "\n    at timeout (<native>:1:1)")
+    err.set_str("name", JsVal.of_str(name))
+    return err
+}
+
+/// Create a `TimeoutReason` Error carrying `code` and elapsed `timeoutMs`.
+pub fn make_timeout_reason(code Str, timeout_ms JsVal) JsVal {
+    var ms_str = format_num_for_msg(timeout_ms.share())
+    var msg = code + " after " + ms_str + "ms"
+    var err = new_timeout_error_obj(msg, "TimeoutReason")
+    err.set_str("code", JsVal.of_str(code))
+    var num_val = JsVal.of_float(0.0d)
+    if timeout_ms.tag() == JS_INT {
+        num_val = JsVal.of_int(timeout_ms.as_int())
+    } else if timeout_ms.is_finite_number() {
+        num_val = JsVal.of_float(timeout_ms.as_f64())
+    }
+    err.set_str("timeoutMs", num_val)
+    err = define_property(err, JsKey.sym(sym_timeout_reason()), JsVal.of_bool(true))
+    return err
+}
+
+/// Public wrapper matching upstream `TimeoutReason` class.
+pub type TimeoutReason {
+    pub raw JsVal
+
+    static fn make(code Str, timeout_ms f64) TimeoutReason {
+        return TimeoutReason { raw: make_timeout_reason(code, JsVal.of_float(timeout_ms)) }
+    }
+
+    static fn make_js(code Str, timeout_ms JsVal) TimeoutReason {
+        return TimeoutReason { raw: make_timeout_reason(code, timeout_ms) }
+    }
+
+    static fn is_instance(v JsVal) bool {
+        return is_timeout_reason(v)
+    }
+
+    fn to_js() JsVal {
+        return .raw.share()
+    }
+}
+
+/// Check whether a JsVal is a genuine `TimeoutReason`.
+pub fn is_timeout_reason(v JsVal) bool {
+    if v.tag() != JS_OBJECT {
+        return false
+    }
+    return proxy_has(v, JsKey.sym(sym_timeout_reason()))
+}
+
+// ---------------------------------------------------------------------------
+// Compact 2-field JsCallable for all timeout & AbortSignal callbacks
+// ---------------------------------------------------------------------------
+
+type TimeoutCallable as JsCallable {
+    op Str
+    data JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return to_callable_dispatch(.op, .data.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TimeoutCallable { op: .op.clone(), data: .data.share() }
+        return c
+    }
+}
+
+fn make_to_fn(name Str, len int, op Str, data JsVal) JsVal {
+    return register_js_function(
+        name,
+        TO_FN_REGULAR,
+        false,
+        JsVal.of_undefined(),
+        TimeoutCallable { op: op, data: data }
+    )
+}
+
+fn signal_record_of(sig JsVal) int {
+    var m = sig.get_prop(JsKey.sym(sym_abort_signal()))
+    if m.tag() == JS_INT {
+        return m.as_int()
+    }
+    return -1
+}
+
+fn notify_signal_abort(sid int, reason_arg JsVal) void {
+    if sid < 0 || sid >= _to_signals.len() {
+        return
+    }
+    var rec dynamic = _to_signals.get(sid)
+    var already bool = rec.aborted
+    if already {
+        return
+    }
+    var r = reason_arg.share()
+    if r.tag() == JS_UNDEFINED {
+        r = new_timeout_error_obj("This operation was aborted", "AbortError")
+    }
+    rec.aborted = true
+    rec.reason_raw = r.raw
+    var sig_obj = JsVal { raw: rec.sig_raw }
+    sig_obj.set_str("aborted", JsVal.of_bool(true))
+    sig_obj.set_str("reason", r.share())
+
+    // Invoke registered abort listeners in snapshot order; remove `once` entries first.
+    var listeners = JsVal { raw: rec.listeners_raw }
+    var snap = List<JsVal>.new()
+    var i = 0
+    var remaining = JsVal.of_array()
+    while i < listeners.arr_len() {
+        var entry = listeners.arr_get(i)
+        var removed = entry.get_str("removed")
+        if removed.is_falsy() {
+            snap.push(entry.share())
+            var is_once = entry.get_str("once")
+            if is_once.is_falsy() {
+                remaining.arr_push(entry.share())
+            } else {
+                entry.set_str("removed", JsVal.of_bool(true))
+            }
+        }
+        i = i + 1
+    }
+    rec.listeners_raw = remaining.raw
+
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("abort"))
+    ev.set_str("target", sig_obj.share())
+    var k = 0
+    while k < snap.len() {
+        var entry = snap.get(k).share()
+        var cb = entry.get_str("fn")
+        var fargs = List<JsVal>.new()
+        fargs.push(ev.share())
+        var _ignored = proxy_apply(cb, sig_obj.share(), fargs)
+        k = k + 1
+    }
+
+    // Propagate to any composite signals (`AbortSignal.any`) watching this source.
+    var deps = JsVal { raw: rec.dependents_raw }
+    var d = 0
+    while d < deps.arr_len() {
+        var dep_sid_v = deps.arr_get(d)
+        if dep_sid_v.tag() == JS_INT {
+            notify_signal_abort(dep_sid_v.as_int(), r.share())
+        }
+        d = d + 1
+    }
+}
+
+fn signal_add_listener(sig JsVal, ev_name Str, cb JsVal, once bool) void {
+    if ev_name != "abort" || cb.tag() != JS_FUNC {
+        return
+    }
+    var sid = signal_record_of(sig)
+    if sid < 0 {
+        return
+    }
+    var rec dynamic = _to_signals.get(sid)
+    var listeners = JsVal { raw: rec.listeners_raw }
+    // Avoid duplicate entry for the same function identity unless needed.
+    var entry = JsVal.of_object()
+    entry.set_str("fn", cb.share())
+    entry.set_str("once", JsVal.of_bool(once))
+    entry.set_str("removed", JsVal.of_bool(false))
+    listeners.arr_push(entry)
+}
+
+fn signal_remove_listener(sig JsVal, ev_name Str, cb JsVal) void {
+    if ev_name != "abort" || cb.tag() != JS_FUNC {
+        return
+    }
+    var sid = signal_record_of(sig)
+    if sid < 0 {
+        return
+    }
+    var rec dynamic = _to_signals.get(sid)
+    var listeners = JsVal { raw: rec.listeners_raw }
+    var next = JsVal.of_array()
+    var i = 0
+    while i < listeners.arr_len() {
+        var entry = listeners.arr_get(i)
+        var fn_v = entry.get_str("fn")
+        if fn_v.raw == cb.raw {
+            entry.set_str("removed", JsVal.of_bool(true))
+        } else if entry.get_str("removed").is_falsy() {
+            next.arr_push(entry)
+        }
+        i = i + 1
+    }
+    rec.listeners_raw = next.raw
+}
+
+fn new_abort_signal_pair() List<JsVal> {
+    var sid = _to_signals.len()
+    var sig = JsVal.of_object()
+    var listeners = JsVal.of_array()
+    var deps = JsVal.of_array()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("reason", JsVal.of_undefined())
+
+    var meta = JsVal.of_object()
+    meta.set_str("sid", JsVal.of_int(sid))
+    meta.set_str("sig", sig.share())
+
+    sig.set_str("throwIfAborted", make_to_fn("throwIfAborted", 0, "sig_throw", meta.share()))
+    sig.set_str("addEventListener", make_to_fn("addEventListener", 3, "sig_add", meta.share()))
+    sig.set_str("removeEventListener", make_to_fn("removeEventListener", 2, "sig_remove", meta.share()))
+    sig = define_property(sig, JsKey.sym(sym_abort_signal()), JsVal.of_int(sid))
+    meta.set_str("sig", sig.share())
+
+    var ctrl = JsVal.of_object()
+    ctrl.set_str("signal", sig.share())
+    ctrl.set_str("abort", make_to_fn("abort", 1, "ctrl_abort", meta.share()))
+
+    var rec dynamic = {
+        "aborted": false,
+        "reason_raw": JsVal.of_undefined().raw,
+        "sig_raw": sig.raw,
+        "listeners_raw": listeners.raw,
+        "dependents_raw": deps.raw
+    }
+    _to_signals.push(rec.move)
+
+    var pair = List<JsVal>.new()
+    pair.push(ctrl.move)
+    pair.push(sig.move)
+    return pair
+}
+
+/// Public AbortController factory (`controller.signal`, `controller.abort(reason)`).
+pub fn create_abort_controller() JsVal {
+    return new_abort_signal_pair().get(0).share()
+}
+
+/// Combine multiple signals so the resulting signal aborts with whichever aborts first.
+pub fn abort_signal_any(signals List<JsVal>) JsVal {
+    var pair = new_abort_signal_pair()
+    var out_sig = pair.get(1).share()
+    var out_sid = signal_record_of(out_sig.share())
+
+    // Check if any source is already aborted (first source wins).
+    var i = 0
+    while i < signals.len() {
+        var s = signals.get(i).share()
+        var is_ab = proxy_get(s.share(), JsKey.str("aborted"), s.share())
+        var is_ab_f bool = is_ab.is_falsy()
+        if !is_ab_f {
+            var r = proxy_get(s.share(), JsKey.str("reason"), s.share())
+            notify_signal_abort(out_sid, r)
+            return out_sig
+        }
+        i = i + 1
+    }
+
+    // Wire non-aborted sources.
+    var k = 0
+    while k < signals.len() {
+        var s = signals.get(k).share()
+        var src_sid = signal_record_of(s.share())
+        if src_sid >= 0 && src_sid < _to_signals.len() {
+            var src_rec dynamic = _to_signals.get(src_sid)
+            var deps = JsVal { raw: src_rec.dependents_raw }
+            deps.arr_push(JsVal.of_int(out_sid))
+        } else {
+            var hook_data = JsVal.of_object()
+            hook_data.set_str("out_sid", JsVal.of_int(out_sid))
+            hook_data.set_str("src", s.share())
+            var cb = make_to_fn("onAbort", 1, "any_src_abort", hook_data)
+            var add_fn = proxy_get(s.share(), JsKey.str("addEventListener"), s.share())
+            if add_fn.tag() == JS_FUNC {
+                var opts = JsVal.of_object()
+                opts.set_str("once", JsVal.of_bool(true))
+                var aargs = List<JsVal>.new()
+                aargs.push(JsVal.of_str("abort"))
+                aargs.push(cb.move)
+                aargs.push(opts.move)
+                var _u = proxy_apply(add_fn, s.share(), aargs)
+            }
+        }
+        k = k + 1
+    }
+    return out_sig
+}
+
+fn schedule_timeout_cb(delay_ms f64, cb JsVal) int {
+    var tid = _to_next_timer_id
+    _to_next_timer_id = _to_next_timer_id + 1
+    var rec dynamic = {
+        "id": tid,
+        "fire_at": _to_clock_now + delay_ms,
+        "cb_raw": cb.raw,
+        "cancelled": false
+    }
+    _to_timers.push(rec.move)
+    return tid
+}
+
+fn cancel_timeout_cb(tid int) void {
+    if tid <= 0 {
+        return
+    }
+    var i = 0
+    while i < _to_timers.len() {
+        var r dynamic = _to_timers.get(i)
+        var rid int = r.id
+        if rid == tid {
+            r.cancelled = true
+            return
+        }
+        i = i + 1
+    }
+}
+
+/// Advance the virtual timeout clock by `ms`, firing due timers in chronological order.
+pub fn timeout_advance_ms(ms f64) void {
+    if ms <= 0.0d {
+        return
+    }
+    var target = _to_clock_now + ms
+    while true {
+        var best_idx = -1
+        var best_time = target + 1.0d
+        var best_id = 2147483647
+        var i = 0
+        while i < _to_timers.len() {
+            var r dynamic = _to_timers.get(i)
+            var cancelled bool = r.cancelled
+            if !cancelled {
+                var ft f64 = r.fire_at
+                var rid int = r.id
+                if ft <= target {
+                    if ft < best_time || (ft == best_time && rid < best_id) {
+                        best_idx = i
+                        best_time = ft
+                        best_id = rid
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if best_idx < 0 {
+            break
+        }
+        var chosen dynamic = _to_timers.get(best_idx)
+        chosen.cancelled = true
+        var ft2 f64 = chosen.fire_at
+        if ft2 > _to_clock_now {
+            _to_clock_now = ft2
+        }
+        var cb = JsVal { raw: chosen.cb_raw }
+        var _ignored = proxy_apply(cb, JsVal.of_undefined(), List<JsVal>.new())
+        drain_microtasks()
+    }
+    _to_clock_now = target
+    drain_microtasks()
+}
+
+// ---------------------------------------------------------------------------
+// Upstream core functions: clampTimeout, deadline, idleWatchdog, timeoutOf
+// ---------------------------------------------------------------------------
+
+fn assert_timer_delay(timeout_ms JsVal, name Str) f64 {
+    var is_fin bool = timeout_ms.is_finite_number()
+    if !is_fin {
+        throw_plain_error("Error", name + " must be a positive finite number no greater than " + MAX_TIMER_DELAY_MS.to(Str))
+        return 0.0d
+    }
+    var v = timeout_ms.as_f64()
+    if v <= 0.0d || v > MAX_TIMER_DELAY_F64 {
+        throw_plain_error("Error", name + " must be a positive finite number no greater than " + MAX_TIMER_DELAY_MS.to(Str))
+        return 0.0d
+    }
+    return v
+}
+
+/// Validate optional timeout hint, fall back to `def`, and cap to `max`.
+pub fn clamp_timeout(requested JsVal, def_ms JsVal, max_ms JsVal, name JsVal) JsVal {
+    var field_name = "timeoutMs"
+    if name.tag() == JS_STR {
+        field_name = name.as_str()
+    }
+    var max_v = max_ms.as_f64()
+    var base = def_ms.share()
+    if requested.tag() != JS_UNDEFINED {
+        var req_fin bool = requested.is_finite_number()
+        if !req_fin {
+            throw_plain_error("Error", field_name + " must be a positive finite number")
+            return JsVal.of_undefined()
+        }
+        var req_v = requested.as_f64()
+        if req_v <= 0.0d {
+            throw_plain_error("Error", field_name + " must be a positive finite number")
+            return JsVal.of_undefined()
+        }
+        base = requested.share()
+    }
+    var base_v = base.as_f64()
+    if base_v <= max_v {
+        return base
+    }
+    return max_ms
+}
+
+/// Fuse optional `upstream` cancellation with an identifiable timer deadline.
+pub fn deadline(upstream JsVal, timeout_ms JsVal, code Str) JsVal {
+    var has_upstream = !is_nullable(upstream) && upstream.tag() != JS_UNDEFINED
+    if timeout_ms.is_finite_number() && timeout_ms.as_f64() <= 0.0d {
+        var sig = JsVal.of_undefined()
+        if has_upstream {
+            sig = upstream.share()
+        } else {
+            sig = new_abort_signal_pair().get(1).share()
+        }
+        var noop = make_to_fn("dispose", 0, "noop", JsVal.of_undefined())
+        var out = JsVal.of_object()
+        out.set_str("signal", sig)
+        out.set_str("dispose", noop.share())
+        out = define_property(out, JsKey.sym(sym_dispose()), noop)
+        return out
+    }
+
+    var delay = assert_timer_delay(timeout_ms.share(), "deadline timeoutMs")
+    var pair = new_abort_signal_pair()
+    var timer_sig = pair.get(1).share()
+    var timer_sid = signal_record_of(timer_sig.share())
+    var reason = make_timeout_reason(code, timeout_ms.share())
+
+    var fire_data = JsVal.of_object()
+    fire_data.set_str("sid", JsVal.of_int(timer_sid))
+    fire_data.set_str("reason", reason)
+    var tid = schedule_timeout_cb(delay, make_to_fn("fire", 0, "fire_abort", fire_data))
+
+    var fused = timer_sig.share()
+    if has_upstream {
+        var srcs = List<JsVal>.new()
+        srcs.push(upstream.move)
+        srcs.push(timer_sig.share())
+        fused = abort_signal_any(srcs)
+    }
+
+    var disp_data = JsVal.of_object()
+    disp_data.set_str("tid", JsVal.of_int(tid))
+    var disp_fn = make_to_fn("dispose", 0, "deadline_dispose", disp_data)
+
+    var out = JsVal.of_object()
+    out.set_str("signal", fused)
+    out.set_str("dispose", disp_fn.share())
+    out = define_property(out, JsKey.sym(sym_dispose()), disp_fn)
+    return out
+}
+
+fn watchdog_arm(state JsVal) void {
+    var cur_tid = state.get_str("tid").as_int()
+    if cur_tid > 0 {
+        cancel_timeout_cb(cur_tid)
+    }
+    var delay = state.get_str("delay").as_f64()
+    var fire_data = JsVal.of_object()
+    fire_data.set_str("sid", state.get_str("sid"))
+    fire_data.set_str("reason", state.get_str("reason"))
+    var new_tid = schedule_timeout_cb(delay, make_to_fn("fire", 0, "fire_abort", fire_data))
+    state.set_str("tid", JsVal.of_int(new_tid))
+}
+
+fn watchdog_next_impl(state JsVal, iterator JsVal) JsVal {
+    var disp_b bool = state.get_str("disposed").is_falsy()
+    if !disp_b {
+        return promise_reject(new_timeout_error_obj("idleWatchdog is disposed", "Error"))
+    }
+    var out_b bool = state.get_str("outstanding").is_falsy()
+    if !out_b {
+        return promise_reject(new_timeout_error_obj("idleWatchdog next is already outstanding", "Error"))
+    }
+    state.set_str("outstanding", JsVal.of_bool(true))
+    watchdog_arm(state.share())
+
+    var expired = promise_with_resolvers()
+    var exp_promise = expired.get_str("promise")
+    var exp_reject = expired.get_str("reject")
+
+    var abort_data = JsVal.of_object()
+    abort_data.set_str("reject", exp_reject)
+    abort_data.set_str("reason", state.get_str("reason"))
+    var on_abort = make_to_fn("onAbort", 1, "watchdog_abort", abort_data)
+
+    var timeout_sig = state.get_str("timeout_sig")
+    signal_add_listener(timeout_sig.share(), "abort", on_abort.share(), true)
+
+    var rm_data = JsVal.of_object()
+    rm_data.set_str("sig", timeout_sig)
+    rm_data.set_str("cb", on_abort)
+    var rm_fn = make_to_fn("cleanupListener", 0, "watchdog_rm_listener", rm_data)
+
+    var next_fn = proxy_get(iterator.share(), JsKey.str("next"), iterator.share())
+    var it_promise = promise_resolve(JsVal.of_undefined())
+    var it_failed = false
+    var it_err = JsVal.of_undefined()
+    try {
+        it_promise = proxy_apply(next_fn, iterator, List<JsVal>.new())
+    } catch m {
+        it_failed = true
+        it_err = take_thrown_val(m)
+    }
+    if it_failed {
+        it_promise = promise_reject(it_err)
+    }
+    var guarded_it = promise_finally(promise_resolve(it_promise), rm_fn)
+
+    // Race guarded_it against exp_promise.
+    var race_pr = promise_with_resolvers()
+    var race_res = race_pr.get_str("resolve")
+    var race_rej = race_pr.get_str("reject")
+    var _u1 = promise_then(guarded_it, race_res.share(), race_rej.share())
+    var _u2 = promise_then(exp_promise, race_res, race_rej)
+
+    var fin_data = JsVal.of_object()
+    fin_data.set_str("state", state)
+    var fin_fn = make_to_fn("finishDemand", 0, "watchdog_finish_demand", fin_data)
+    return promise_finally(race_pr.get_str("promise"), fin_fn)
+}
+
+/// Create a rearmable idle watchdog wrapping an upstream signal and async iterator demands.
+pub fn idle_watchdog(upstream JsVal, timeout_ms JsVal, code Str) JsVal {
+    var delay = assert_timer_delay(timeout_ms.share(), "idleWatchdog timeoutMs")
+    var pair = new_abort_signal_pair()
+    var timeout_sig = pair.get(1).share()
+    var timeout_sid = signal_record_of(timeout_sig.share())
+    var reason = make_timeout_reason(code, timeout_ms.share())
+
+    var has_upstream = !is_nullable(upstream) && upstream.tag() != JS_UNDEFINED
+    var fused = timeout_sig.share()
+    if has_upstream {
+        var srcs = List<JsVal>.new()
+        srcs.push(upstream.move)
+        srcs.push(timeout_sig.share())
+        fused = abort_signal_any(srcs)
+    }
+
+    var state = JsVal.of_object()
+    state.set_str("delay", JsVal.of_float(delay))
+    state.set_str("sid", JsVal.of_int(timeout_sid))
+    state.set_str("timeout_sig", timeout_sig)
+    state.set_str("reason", reason)
+    state.set_str("tid", JsVal.of_int(-1))
+    state.set_str("outstanding", JsVal.of_bool(false))
+    state.set_str("disposed", JsVal.of_bool(false))
+
+    var next_fn = make_to_fn("next", 1, "wd_next", state.share())
+    var pulse_fn = make_to_fn("pulse", 0, "wd_pulse", state.share())
+    var disp_fn = make_to_fn("dispose", 0, "wd_dispose", state)
+
+    var out = JsVal.of_object()
+    out.set_str("signal", fused)
+    out.set_str("next", next_fn)
+    out.set_str("pulse", pulse_fn)
+    out.set_str("dispose", disp_fn.share())
+    out = define_property(out, JsKey.sym(sym_dispose()), disp_fn)
+    return out
+}
+
+/// Recover a `TimeoutReason` from an `AbortSignal` or `{ reason }` carrier, optionally filtered by `code`.
+pub fn timeout_of(carrier JsVal, code JsVal) JsVal {
+    if is_nullable(carrier) || carrier.tag() == JS_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var reason = proxy_get(carrier.share(), JsKey.str("reason"), carrier)
+    if !is_timeout_reason(reason.share()) {
+        return JsVal.of_undefined()
+    }
+    if code.tag() == JS_STR {
+        var rcode = proxy_get(reason.share(), JsKey.str("code"), reason.share())
+        if rcode.tag() != JS_STR || rcode.as_str() != code.as_str() {
+            return JsVal.of_undefined()
+        }
+    }
+    return reason
+}
+
+fn to_callable_dispatch(op Str, data JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "sig_throw" {
+        var sig = data.get_str("sig")
+        var sig_ab bool = sig.get_str("aborted").is_falsy()
+        if !sig_ab {
+            throw_js_val(sig.get_str("reason"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sig_add" {
+        if args.len() >= 2 {
+            var ev = ""
+            if args.get(0).tag() == JS_STR { ev = args.get(0).as_str() }
+            var once = false
+            if args.len() >= 3 && args.get(2).tag() == JS_OBJECT {
+                var once_f bool = args.get(2).get_str("once").is_falsy()
+                once = !once_f
+            } else if args.len() >= 3 && args.get(2).tag() == JS_BOOL {
+                once = args.get(2).as_bool()
+            }
+            signal_add_listener(data.get_str("sig"), ev, args.get(1).share(), once)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sig_remove" {
+        if args.len() >= 2 {
+            var ev = ""
+            if args.get(0).tag() == JS_STR { ev = args.get(0).as_str() }
+            signal_remove_listener(data.get_str("sig"), ev, args.get(1).share())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "ctrl_abort" {
+        var sid = data.get_str("sid").as_int()
+        var reason = JsVal.of_undefined()
+        if args.len() >= 1 {
+            reason = args.get(0).share()
+        }
+        notify_signal_abort(sid, reason)
+        return JsVal.of_undefined()
+    }
+    if op == "any_src_abort" {
+        var out_sid = data.get_str("out_sid").as_int()
+        var src = data.get_str("src")
+        var r = proxy_get(src.share(), JsKey.str("reason"), src)
+        notify_signal_abort(out_sid, r)
+        return JsVal.of_undefined()
+    }
+    if op == "fire_abort" {
+        notify_signal_abort(data.get_str("sid").as_int(), data.get_str("reason"))
+        return JsVal.of_undefined()
+    }
+    if op == "deadline_dispose" {
+        cancel_timeout_cb(data.get_str("tid").as_int())
+        return JsVal.of_undefined()
+    }
+    if op == "watchdog_abort" {
+        var rej = data.get_str("reject")
+        var rargs = List<JsVal>.new()
+        rargs.push(data.get_str("reason"))
+        return proxy_apply(rej, JsVal.of_undefined(), rargs)
+    }
+    if op == "watchdog_rm_listener" {
+        signal_remove_listener(data.get_str("sig"), "abort", data.get_str("cb"))
+        return JsVal.of_undefined()
+    }
+    if op == "watchdog_finish_demand" {
+        var st = data.get_str("state")
+        var tid = st.get_str("tid").as_int()
+        if tid > 0 {
+            cancel_timeout_cb(tid)
+        }
+        st.set_str("tid", JsVal.of_int(-1))
+        st.set_str("outstanding", JsVal.of_bool(false))
+        return JsVal.of_undefined()
+    }
+    if op == "wd_next" {
+        var it = JsVal.of_undefined()
+        if args.len() >= 1 {
+            it = args.get(0).share()
+        }
+        return watchdog_next_impl(data, it)
+    }
+    if op == "wd_pulse" {
+        var d_f bool = data.get_str("disposed").is_falsy()
+        var o_f bool = data.get_str("outstanding").is_falsy()
+        var disposed = !d_f
+        var outstanding = !o_f
+        if !disposed && outstanding {
+            watchdog_arm(data)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "wd_dispose" {
+        var d_f2 bool = data.get_str("disposed").is_falsy()
+        if !d_f2 {
+            return JsVal.of_undefined()
+        }
+        data.set_str("disposed", JsVal.of_bool(true))
+        var tid = data.get_str("tid").as_int()
+        if tid > 0 {
+            cancel_timeout_cb(tid)
+        }
+        data.set_str("tid", JsVal.of_int(-1))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}

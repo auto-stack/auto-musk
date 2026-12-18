@@ -117,6 +117,18 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-041](../plans/archived/041-dsh-app-boot-index.md) · App-Boot Profile 与启动装配入口 | `packages/boot/app-boot/src/{profile-resolution/service,profile,profile-plugins,profile-sanitize,profile-context,config-schema/{collect,index},index}.ts`（前置 `039`, `040`） | Profile 服务注入与创建/切换/清理/隔离上下文、Schema 收集与完整 `app-boot` 22/22 桶收口（`250/250` Vitest 与双端轨迹全同） | 已完成（[交付报告](../reports/041-dsh-app-boot-index.md) · [复审](../reviews/041-dsh-app-boot-index.md) · [index](../../upstream/maps/packages/boot/app-boot/src/index.toml) / [profile](../../upstream/maps/packages/boot/app-boot/src/profile.toml) / [plugins](../../upstream/maps/packages/boot/app-boot/src/profile-plugins.toml) / [sanitize](../../upstream/maps/packages/boot/app-boot/src/profile-sanitize.toml) / [context](../../upstream/maps/packages/boot/app-boot/src/profile-context.toml) / [service](../../upstream/maps/packages/boot/app-boot/src/profile-resolution/service.toml) / [collect](../../upstream/maps/packages/boot/app-boot/src/config-schema/collect.toml) / [config-index](../../upstream/maps/packages/boot/app-boot/src/config-schema/index.toml)） |
 | [PLAN-042](../plans/archived/042-dsh-config-editor-settings.md) · Config-Editor 与 Settings 收口 | `packages/boot/config-editor/src/index.ts` + `packages/settings/settings/src/{types,schema,index}.ts`（前置 `023`, `032`, `041`） | 闭合 `settings` 4/4 与 `config-editor` 读写热更新（`37/37` Vitest + `023` `9/9` 与双端轨迹全同），完成 R3-B / R3 | 已完成（[交付报告](../reports/042-dsh-config-editor-settings.md) · [复审](../reviews/042-dsh-config-editor-settings.md) · [config-editor](../../upstream/maps/packages/boot/config-editor/src/index.toml) / [types](../../upstream/maps/packages/settings/settings/src/types.toml) / [schema](../../upstream/maps/packages/settings/settings/src/schema.toml) / [settings](../../upstream/maps/packages/settings/settings/src/index.toml)） |
 
+## R4 · 核心能力（协议底座、Session V4、LLM 与 Agent Loop）
+
+从已收官的 R3（`010`/`022`/`027`/`032`/`035`/`036`）继续，按冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）的真实运行与类型依赖闭包自底向上交付 R4 核心能力：首先落地 `R4-A` 核心底座与协议叶子（`util-crypto`/`timeout`/`scope`/`deepseek-llm-api-extensions` → `typert-protocol` → `session-format`），随后进入 `R4-B`（`packages/llm/llm`、`packages/core/system-prompt`、`packages/session/session-projection`、`packages/core/session` 与 `session-persistence` / `session-format-v*` / `session-persistence-jsonl`）及 `R4-C`（`packages/core/agent`、`packages/core/tools`、`packages/llm/llm-deepseek`、`packages/core/agent-loop`）。
+
+### R4-A · 核心底座与协议叶子
+
+| 计划 | 范围 | 签收条件 | 草案状态 |
+|---|---|---|---|
+| [PLAN-043](../plans/043-dsh-r4-core-leaves.md) · R4 核心叶子四件套（UUID/Base64、Timeout、Scope 与 DeepSeek 扩展注册表） | `packages/util/{crypto,timeout}/src/index.ts` + `packages/core/scope/src/{index,store}.ts` + `packages/llm/deepseek-llm-api-extensions/src/{types,index}.ts`（前置 `010`, `027`） | 4 包 6 源文件纯 Auto 对齐（含 `scope` 拆环、`AbortSignal`/虚拟时钟、`ScopedLayers`  rollback 与 `acceptAll` 事务）、5 份 Vitest 合计 `60/60` 与双端轨迹全同 | 进行中 |
+| `PLAN-044` · Typert 协议与远程资源描述 | `packages/typert/protocol/src/*.ts`（8 文件；前置 `027`, `034`） | 序列化、OwnedValue、Principal、RemoteInfo/Error/Access 与 Zod-equivalent 契约双端对齐 | 待立项 |
+| `PLAN-045` · Session Format 格式基础包 | `packages/session/session-format/src/*.ts`（8 文件；前置 `036`） | JSONL 帧编解码、链式游标、目录校验、文件名与错误类双端对齐 | 待立项 |
+
 ## 依赖驱动的后续批次
 
 以下是后续阶段。以 023、027 及 R3-A 的依赖清单、实际消费者与未验用例确定下批范围，再分配编号。

@@ -1,0 +1,683 @@
+// Pure Auto `@deepseek-ai/dsh-deepseek-llm-api-extensions` mirrored from deepseek-harness
+// `packages/llm/deepseek-llm-api-extensions/src/index.ts` (blob e1b065088e4a5a3afdcda543fdc6ad869c92534d)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Zero native bindings; preserves Cordis Service registration, effect-scoped field ownership,
+// abortable concurrent preparation, structuredClone + deep recursive Object.freeze,
+// null-prototype fields bag, warn-once error suppression (skipping abort failures),
+// receiver-bound accept(), and allSettled single-or-AggregateError semantics.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+
+pub use types.DeepSeekLlmApiJson
+pub use types.DeepSeekLlmApiExtensionMap
+pub use types.DeepSeekLlmApiExtensionRequest
+pub use types.PreparedDeepSeekLlmApiExtension
+pub use types.DeepSeekLlmApiExtensionProvider
+pub use types.PreparedDeepSeekLlmApiExtensions
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+const JS_SYM int = 14
+
+const EXT_FN_REGULAR int = 0
+const EXT_FN_CLASS int = 2
+
+type ExtCallable as JsCallable {
+    op Str
+    data JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ext_callable_dispatch(.op, .data.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ExtCallable { op: .op.clone(), data: .data.share() }
+        return c
+    }
+}
+
+fn make_ext_fn(name Str, len int, op Str, data JsVal) JsVal {
+    return register_js_function(
+        name,
+        EXT_FN_REGULAR,
+        false,
+        JsVal.of_undefined(),
+        ExtCallable { op: op, data: data }
+    )
+}
+
+fn quote_json_str(s Str) Str {
+    var out = "\""
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "\"" {
+            out = out + "\\\""
+        } else if ch == "\\" {
+            out = out + "\\\\"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn is_trimmed_non_blank(s Str) bool {
+    if s.len() == 0 {
+        return false
+    }
+    return s.trim() == s
+}
+
+fn assert_cloneable_tree(val JsVal, seen List<int>) void {
+    var t = val.tag()
+    if t == JS_FUNC || t == JS_SYM {
+        throw_plain_error("DataCloneError", "Value could not be cloned")
+        return
+    }
+    if t != JS_OBJECT && t != JS_ARRAY && t != JS_FROZEN_ARRAY {
+        return
+    }
+    var wk = val.weak_identity_key()
+    if wk > 0 {
+        var si = 0
+        while si < seen.len() {
+            if seen.get(si) == wk {
+                return
+            }
+            si = si + 1
+        }
+        seen.push(wk)
+    }
+    if t == JS_ARRAY || t == JS_FROZEN_ARRAY {
+        var n = val.arr_len()
+        var i = 0
+        while i < n {
+            assert_cloneable_tree(val.arr_get(i), seen)
+            i = i + 1
+        }
+        return
+    }
+    var keys = val.own_enumerable_string_keys()
+    var k = 0
+    while k < keys.len() {
+        var prop = keys.get(k).clone()
+        assert_cloneable_tree(val.get_str(prop), seen)
+        k = k + 1
+    }
+}
+
+fn clone_and_freeze_json(val JsVal) JsVal {
+    assert_cloneable_tree(val.share(), List<int>.new())
+    var cloned = clone(val)
+    return freeze_json_recursive(cloned)
+}
+
+fn freeze_json_inner(value JsVal, seen List<int>) JsVal {
+    var t = value.tag()
+    if t != JS_OBJECT && t != JS_ARRAY && t != JS_FROZEN_ARRAY {
+        return value
+    }
+    var wk = value.weak_identity_key()
+    if wk > 0 {
+        var si = 0
+        while si < seen.len() {
+            if seen.get(si) == wk {
+                return value
+            }
+            si = si + 1
+        }
+        seen.push(wk)
+    }
+    if t == JS_ARRAY || t == JS_FROZEN_ARRAY {
+        var n = value.arr_len()
+        var i = 0
+        while i < n {
+            var child = value.arr_get(i)
+            var _fc = freeze_json_inner(child, seen)
+            i = i + 1
+        }
+        return value.freeze()
+    }
+    var keys = value.own_enumerable_string_keys()
+    var k = 0
+    while k < keys.len() {
+        var child = value.get_str(keys.get(k).clone())
+        var _fc = freeze_json_inner(child, seen)
+        k = k + 1
+    }
+    return value.freeze()
+}
+
+/// Recursively freeze an array/object tree in place.
+pub fn freeze_json_recursive(value JsVal) JsVal {
+    return freeze_json_inner(value, List<int>.new())
+}
+
+fn signal_aborted(sig JsVal) bool {
+    if is_nullable(sig) || sig.tag() == JS_UNDEFINED {
+        return false
+    }
+    var ab = proxy_get(sig.share(), JsKey.str("aborted"), sig)
+    var ab_f bool = ab.is_falsy()
+    return !ab_f
+}
+
+fn signal_reason(sig JsVal) JsVal {
+    if is_nullable(sig) || sig.tag() == JS_UNDEFINED {
+        return new_error_with_stack("This operation was aborted", "AbortError\n    at abort (<native>:1:1)")
+    }
+    var r = proxy_get(sig.share(), JsKey.str("reason"), sig)
+    if r.tag() == JS_UNDEFINED {
+        return new_error_with_stack("This operation was aborted", "AbortError\n    at abort (<native>:1:1)")
+    }
+    return r
+}
+
+fn log_warn_once(ctx_js JsVal, warned JsVal, field Str, err_val JsVal) void {
+    var prev = warned.get_str(field)
+    var prev_f bool = prev.is_falsy()
+    if !prev_f {
+        return
+    }
+    warned.set_str(field, JsVal.of_bool(true))
+    var logger = proxy_get(ctx_js.share(), JsKey.str("logger"), ctx_js)
+    var warn_fn = proxy_get(logger.share(), JsKey.str("warn"), logger.share())
+    if warn_fn.tag() != JS_FUNC {
+        return
+    }
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str("deepseek-llm-api-extensions: omitting field " + quote_json_str(field) + " from this request because its preparation failed: %o"))
+    args.push(err_val.move)
+    var _u = proxy_apply(warn_fn, logger, args)
+}
+
+fn accept_all_promises(callbacks JsVal) JsVal {
+    var n = callbacks.arr_len()
+    if n == 0 {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var pr = promise_with_resolvers()
+    var state = JsVal.of_object()
+    state.set_str("remaining", JsVal.of_int(n))
+    state.set_str("outcomes", JsVal.of_array())
+    state.set_str("resolve", pr.get_str("resolve"))
+    state.set_str("reject", pr.get_str("reject"))
+
+    var i = 0
+    while i < n {
+        var placeholder = JsVal.of_object()
+        placeholder.set_str("status", JsVal.of_str("pending"))
+        state.get_str("outcomes").arr_push(placeholder)
+        i = i + 1
+    }
+
+    i = 0
+    while i < n {
+        var entry = callbacks.arr_get(i)
+        var invoke_data = JsVal.of_object()
+        invoke_data.set_str("fn", entry.get_str("fn"))
+        invoke_data.set_str("recv", entry.get_str("recv"))
+        var p_step = promise_then(
+            promise_resolve(JsVal.of_undefined()),
+            make_ext_fn("invokeAccept", 0, "invoke_accept_entry", invoke_data),
+            JsVal.of_undefined()
+        )
+        var ok_data = JsVal.of_object()
+        ok_data.set_str("state", state.share())
+        ok_data.set_str("idx", JsVal.of_int(i))
+        ok_data.set_str("status", JsVal.of_str("fulfilled"))
+        var err_data = JsVal.of_object()
+        err_data.set_str("state", state.share())
+        err_data.set_str("idx", JsVal.of_int(i))
+        err_data.set_str("status", JsVal.of_str("rejected"))
+        var _ut = promise_then(
+            p_step,
+            make_ext_fn("settleOk", 1, "settle_accept_outcome", ok_data),
+            make_ext_fn("settleErr", 1, "settle_accept_outcome", err_data)
+        )
+        i = i + 1
+    }
+    return pr.get_str("promise")
+}
+
+fn finish_accept_settlement(state JsVal) void {
+    var outcomes = state.get_str("outcomes")
+    var failures = JsVal.of_array()
+    var i = 0
+    var n = outcomes.arr_len()
+    while i < n {
+        var o = outcomes.arr_get(i)
+        if o.get_str("status").as_str() == "rejected" {
+            failures.arr_push(o.get_str("reason"))
+        }
+        i = i + 1
+    }
+    var fn_cnt = failures.arr_len()
+    if fn_cnt == 0 {
+        var rargs = List<JsVal>.new()
+        rargs.push(JsVal.of_undefined())
+        var _u = proxy_apply(state.get_str("resolve"), JsVal.of_undefined(), rargs)
+        return
+    }
+    if fn_cnt == 1 {
+        var rargs1 = List<JsVal>.new()
+        rargs1.push(failures.arr_get(0))
+        var _u1 = proxy_apply(state.get_str("reject"), JsVal.of_undefined(), rargs1)
+        return
+    }
+    var agg = new_error_with_stack("DeepSeek LLM API extension acceptance failed", "AggregateError: DeepSeek LLM API extension acceptance failed\n    at acceptAll (<native>:1:1)")
+    agg.set_str("name", JsVal.of_str("AggregateError"))
+    agg.set_str("errors", failures)
+    var rargs2 = List<JsVal>.new()
+    rargs2.push(agg.move)
+    var _u2 = proxy_apply(state.get_str("reject"), JsVal.of_undefined(), rargs2)
+}
+
+fn prepare_one_provider(
+    ctx_js JsVal,
+    warned JsVal,
+    field Str,
+    provider JsVal,
+    request JsVal,
+    signal JsVal
+) JsVal {
+    var prep_fn = proxy_get(provider.share(), JsKey.str("prepare"), provider.share())
+    var raw_promise = promise_resolve(JsVal.of_undefined())
+    var sync_threw = false
+    var sync_err = JsVal.of_undefined()
+    try {
+        var pargs = List<JsVal>.new()
+        pargs.push(request.move)
+        raw_promise = promise_resolve(proxy_apply(prep_fn, provider, pargs))
+    } catch m {
+        sync_threw = true
+        sync_err = take_thrown_val(m)
+    }
+    if sync_threw {
+        if !signal_aborted(signal) {
+            log_warn_once(ctx_js, warned, field, sync_err)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+
+    var ok_data = JsVal.of_object()
+    ok_data.set_str("ctx", ctx_js.share())
+    ok_data.set_str("warned", warned.share())
+    ok_data.set_str("field", JsVal.of_str(field))
+    ok_data.set_str("signal", signal.share())
+
+    var rej_data = JsVal.of_object()
+    rej_data.set_str("ctx", ctx_js)
+    rej_data.set_str("warned", warned)
+    rej_data.set_str("field", JsVal.of_str(field))
+    rej_data.set_str("signal", signal)
+
+    return promise_then(
+        raw_promise,
+        make_ext_fn("onPrepOk", 1, "prep_item_ok", ok_data),
+        make_ext_fn("onPrepErr", 1, "prep_item_err", rej_data)
+    )
+}
+
+fn registry_register_impl(this_obj JsVal, field Str, provider JsVal) JsVal {
+    if !is_trimmed_non_blank(field.clone()) {
+        throw_plain_error("Error", "deepseek-llm-api-extensions: field must be a non-blank trimmed string")
+        return JsVal.of_undefined()
+    }
+    var ctx_js = proxy_get(this_obj.share(), JsKey.str("ctx"), this_obj.share())
+    var providers = proxy_get(this_obj.share(), JsKey.str("_providers"), this_obj)
+
+    var eff_data = JsVal.of_object()
+    eff_data.set_str("providers", providers)
+    eff_data.set_str("field", JsVal.of_str(field.clone()))
+    eff_data.set_str("provider", provider)
+    var eff_cb = make_ext_fn("registerEffect", 0, "register_effect", eff_data)
+
+    var label = "deepseekLlmApiExtensions.register(" + quote_json_str(field) + ")"
+    var ctx_eff = proxy_get(ctx_js.share(), JsKey.str("effect"), ctx_js.share())
+    var args = List<JsVal>.new()
+    args.push(eff_cb.move)
+    args.push(JsVal.of_str(label))
+    return proxy_apply(ctx_eff, ctx_js, args)
+}
+
+fn registry_prepare_impl(this_obj JsVal, request JsVal) JsVal {
+    var signal = proxy_get(request.share(), JsKey.str("signal"), request.share())
+    if signal_aborted(signal.share()) {
+        return promise_reject(signal_reason(signal))
+    }
+
+    var ctx_js = proxy_get(this_obj.share(), JsKey.str("ctx"), this_obj.share())
+    var providers = proxy_get(this_obj.share(), JsKey.str("_providers"), this_obj.share())
+    var warned = proxy_get(this_obj.share(), JsKey.str("_warnedFields"), this_obj)
+    var order = providers.get_str("order")
+    var by_key = providers.get_str("map")
+
+    var pending = JsVal.of_array()
+    var i = 0
+    var n = order.arr_len()
+    while i < n {
+        var field = order.arr_get(i).as_str()
+        if proxy_has(by_key.share(), JsKey.str(field.clone())) {
+            var prov = by_key.get_str(field.clone())
+            pending.arr_push(prepare_one_provider(ctx_js.share(), warned.share(), field, prov, request.share(), signal.share()))
+        }
+        i = i + 1
+    }
+
+    var work = promise_all(pending)
+
+    // Race work against abort signal without leaving dangling listeners.
+    var aborted_pr = promise_with_resolvers()
+    var ab_data = JsVal.of_object()
+    ab_data.set_str("reject", aborted_pr.get_str("reject"))
+    ab_data.set_str("signal", signal.share())
+    var on_abort = make_ext_fn("onAbort", 1, "prep_on_abort", ab_data)
+    var add_fn = proxy_get(signal.share(), JsKey.str("addEventListener"), signal.share())
+    if add_fn.tag() == JS_FUNC {
+        var opts = JsVal.of_object()
+        opts.set_str("once", JsVal.of_bool(true))
+        var aargs = List<JsVal>.new()
+        aargs.push(JsVal.of_str("abort"))
+        aargs.push(on_abort.share())
+        aargs.push(opts.move)
+        var _ua = proxy_apply(add_fn, signal.share(), aargs)
+    }
+
+    var race_pr = promise_with_resolvers()
+    var _uw = promise_then(work, race_pr.get_str("resolve"), race_pr.get_str("reject"))
+    var _ux = promise_then(aborted_pr.get_str("promise"), race_pr.get_str("resolve"), race_pr.get_str("reject"))
+
+    var clean_data = JsVal.of_object()
+    clean_data.set_str("signal", signal.share())
+    clean_data.set_str("on_abort", on_abort)
+    var raced = promise_finally(race_pr.get_str("promise"), make_ext_fn("rmAbort", 0, "prep_rm_abort", clean_data))
+
+    var fin_data = JsVal.of_object()
+    fin_data.set_str("signal", signal)
+    return promise_then(
+        raced,
+        make_ext_fn("finalizePrepare", 1, "prep_finalize", fin_data),
+        JsVal.of_undefined()
+    )
+}
+
+fn finalize_prepared_bag(signal JsVal, items JsVal) JsVal {
+    if signal_aborted(signal.share()) {
+        var pr = promise_with_resolvers()
+        var _r = pr.get_str("reject")
+        var rargs = List<JsVal>.new()
+        rargs.push(signal_reason(signal))
+        var _u = proxy_apply(_r, JsVal.of_undefined(), rargs)
+        return pr.get_str("promise")
+    }
+    var fields = JsVal.of_object_null_proto()
+    var callbacks = JsVal.of_array()
+    var n = items.arr_len()
+    var i = 0
+    while i < n {
+        var item = items.arr_get(i)
+        if !is_nullable(item) && item.tag() != JS_UNDEFINED {
+            var field = item.get_str("field").as_str()
+            var val = item.get_str("value")
+            var res = item.get_str("result")
+            fields.set_str(field, val)
+            var accept_fn = proxy_get(res.share(), JsKey.str("accept"), res.share())
+            if accept_fn.tag() == JS_FUNC {
+                var cb_entry = JsVal.of_object()
+                cb_entry.set_str("fn", accept_fn)
+                cb_entry.set_str("recv", res)
+                callbacks.arr_push(cb_entry)
+            }
+        }
+        i = i + 1
+    }
+    fields = fields.freeze()
+
+    var acc_cell = JsVal.of_object()
+    acc_cell.set_str("callbacks", callbacks)
+    acc_cell.set_str("promise", JsVal.of_undefined())
+
+    var out = JsVal.of_object()
+    out.set_str("fields", fields)
+    out.set_str("accept", make_ext_fn("accept", 0, "prepared_accept", acc_cell))
+    return out
+}
+
+fn ext_dispatch_prep(op Str, data JsVal, args List<JsVal>) JsVal {
+    if op == "prep_item_ok" {
+        var result = JsVal.of_undefined()
+        if args.len() >= 1 { result = args.get(0).share() }
+        if is_nullable(result) || result.tag() == JS_UNDEFINED {
+            return JsVal.of_undefined()
+        }
+        var field = data.get_str("field").as_str()
+        var ctx_js = data.get_str("ctx")
+        var warned = data.get_str("warned")
+        var sig = data.get_str("signal")
+        var cloned = JsVal.of_undefined()
+        var failed = false
+        var err_val = JsVal.of_undefined()
+        try {
+            var val = proxy_get(result.share(), JsKey.str("value"), result.share())
+            cloned = clone_and_freeze_json(val)
+        } catch m {
+            failed = true
+            err_val = take_thrown_val(m)
+        }
+        if failed {
+            if !signal_aborted(sig) {
+                log_warn_once(ctx_js, warned, field, err_val)
+            }
+            return JsVal.of_undefined()
+        }
+        var packed = JsVal.of_object()
+        packed.set_str("field", JsVal.of_str(field))
+        packed.set_str("value", cloned)
+        packed.set_str("result", result)
+        return packed
+    }
+    if op == "prep_item_err" {
+        var err = JsVal.of_undefined()
+        if args.len() >= 1 { err = args.get(0).share() }
+        var sig = data.get_str("signal")
+        if !signal_aborted(sig) {
+            log_warn_once(data.get_str("ctx"), data.get_str("warned"), data.get_str("field").as_str(), err)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "prep_on_abort" {
+        var rej = data.get_str("reject")
+        var sig = data.get_str("signal")
+        var rargs = List<JsVal>.new()
+        rargs.push(signal_reason(sig))
+        return proxy_apply(rej, JsVal.of_undefined(), rargs)
+    }
+    if op == "prep_rm_abort" {
+        var sig = data.get_str("signal")
+        var rm_fn = proxy_get(sig.share(), JsKey.str("removeEventListener"), sig.share())
+        if rm_fn.tag() == JS_FUNC {
+            var rargs = List<JsVal>.new()
+            rargs.push(JsVal.of_str("abort"))
+            rargs.push(data.get_str("on_abort"))
+            var _ur = proxy_apply(rm_fn, sig, rargs)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "prep_finalize" {
+        var items = JsVal.of_array()
+        if args.len() >= 1 { items = args.get(0).share() }
+        return finalize_prepared_bag(data.get_str("signal"), items)
+    }
+    return JsVal.of_undefined()
+}
+
+fn ext_callable_dispatch(op Str, data JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ctor" {
+        var ctx_js = args.get(0).share()
+        var fib_js = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+        var fib = Fiber.from_js(fib_js)
+        var ctx = Context { js_val: ctx_js, root_id: fib.root_id }
+        var self_obj = Service.construct(this_arg, ctx, JsVal.of_str("deepseekLlmApiExtensions"))
+        var providers = JsVal.of_object()
+        providers.set_str("order", JsVal.of_array())
+        providers.set_str("map", JsVal.of_object_null_proto())
+        self_obj.set_str("_providers", providers)
+        self_obj.set_str("_warnedFields", JsVal.of_object_null_proto())
+        return self_obj
+    }
+    if op == "register" {
+        var field = ""
+        if args.len() >= 1 { field = args.get(0).as_str() }
+        var provider = JsVal.of_undefined()
+        if args.len() >= 2 { provider = args.get(1).share() }
+        return registry_register_impl(this_arg, field, provider)
+    }
+    if op == "register_effect" {
+        var providers = data.get_str("providers")
+        var order = providers.get_str("order")
+        var by_key = providers.get_str("map")
+        var field = data.get_str("field").as_str()
+        if proxy_has(by_key.share(), JsKey.str(field.clone())) {
+            throw_plain_error("Error", "deepseek-llm-api-extensions: field " + quote_json_str(field) + " is already registered")
+            return JsVal.of_undefined()
+        }
+        order.arr_push(JsVal.of_str(field.clone()))
+        by_key.set_str(field.clone(), data.get_str("provider"))
+        var udata = JsVal.of_object()
+        udata.set_str("providers", providers)
+        udata.set_str("field", JsVal.of_str(field))
+        return make_ext_fn("unregisterField", 0, "unregister_effect", udata)
+    }
+    if op == "unregister_effect" {
+        var providers = data.get_str("providers")
+        var order = providers.get_str("order")
+        var by_key = providers.get_str("map")
+        var field = data.get_str("field").as_str()
+        var _del = by_key.delete_own(JsKey.str(field.clone()))
+        var idx = 0
+        while idx < order.arr_len() {
+            if order.arr_get(idx).as_str() == field {
+                order.arr_splice_remove_one(idx)
+                break
+            }
+            idx = idx + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "prepare" {
+        var req = JsVal.of_undefined()
+        if args.len() >= 1 { req = args.get(0).share() }
+        return registry_prepare_impl(this_arg, req)
+    }
+    if op == "prepared_accept" {
+        var existing = data.get_str("promise")
+        if !is_nullable(existing) && existing.tag() != JS_UNDEFINED {
+            return existing
+        }
+        var p = accept_all_promises(data.get_str("callbacks"))
+        data.set_str("promise", p.share())
+        return p
+    }
+    if op == "invoke_accept_entry" {
+        return proxy_apply(data.get_str("fn"), data.get_str("recv"), List<JsVal>.new())
+    }
+    if op == "settle_accept_outcome" {
+        var st = data.get_str("state")
+        var idx = data.get_str("idx").as_int()
+        var status = data.get_str("status").as_str()
+        var entry = st.get_str("outcomes").arr_get(idx)
+        entry.set_str("status", JsVal.of_str(status.clone()))
+        if args.len() >= 1 {
+            if status == "fulfilled" {
+                entry.set_str("value", args.get(0).share())
+            } else {
+                entry.set_str("reason", args.get(0).share())
+            }
+        }
+        var rem = st.get_str("remaining").as_int() - 1
+        st.set_str("remaining", JsVal.of_int(rem))
+        if rem == 0 {
+            finish_accept_settlement(st)
+        }
+        return JsVal.of_undefined()
+    }
+    return ext_dispatch_prep(op, data, args)
+}
+
+var _ext_ctor_box List<JsVal> = List<JsVal>.new()
+
+/// Typed handle and Cordis Service plugin `DeepSeekLlmApiExtensionRegistry`.
+pub type DeepSeekLlmApiExtensionRegistry {
+    pub js_val JsVal
+
+    static fn ctor() JsVal {
+        if _ext_ctor_box.len() == 0 {
+            var proto = JsVal.of_object_with_proto(Service.prototype_js())
+            proto.set_str("register", make_ext_fn("register", 2, "register", JsVal.of_undefined()))
+            proto.set_str("prepare", make_ext_fn("prepare", 1, "prepare", JsVal.of_undefined()))
+            var ctor = register_js_function(
+                "DeepSeekLlmApiExtensionRegistry",
+                EXT_FN_CLASS,
+                true,
+                proto.share(),
+                ExtCallable { op: "ctor", data: JsVal.of_undefined() }
+            )
+            proto.set_str("constructor", ctor.share())
+            ctor.set_str("provide", JsVal.of_str("deepseekLlmApiExtensions"))
+            _ext_ctor_box.push(ctor.move)
+        }
+        return _ext_ctor_box.get(0).share()
+    }
+
+    static fn from_ctx(ctx Context) DeepSeekLlmApiExtensionRegistry {
+        var sv = proxy_get(ctx.js_val.share(), JsKey.str("deepseekLlmApiExtensions"), ctx.js_val.share())
+        return DeepSeekLlmApiExtensionRegistry { js_val: sv }
+    }
+
+    static fn from_js(v JsVal) DeepSeekLlmApiExtensionRegistry {
+        return DeepSeekLlmApiExtensionRegistry { js_val: v }
+    }
+
+    fn register(field Str, provider JsVal) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("register"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_str(field))
+        args.push(provider.move)
+        return proxy_apply(f, .js_val.share(), args)
+    }
+
+    fn prepare(request JsVal) JsVal {
+        var f = proxy_get(.js_val.share(), JsKey.str("prepare"), .js_val.share())
+        var args = List<JsVal>.new()
+        args.push(request.move)
+        return proxy_apply(f, .js_val.share(), args)
+    }
+}
