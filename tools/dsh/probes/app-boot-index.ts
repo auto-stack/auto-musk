@@ -509,6 +509,30 @@ async function runCase4(): Promise<void> {
     await ctxOk.fiber.dispose()
     const hasLoaderAfterDispose = Boolean(ctxOk.loader)
 
+    // Exercise HostResolvedRootInclude (`bareModuleBaseUrl` resolving bare package specifiers alongside relative paths)
+    const hostAppDir = join(root, 'host-app')
+    ensureFile(join(hostAppDir, 'package.json'), JSON.stringify({ name: 'host-app', version: '1.0.0' }))
+    const barePlugDir = join(hostAppDir, 'node_modules', '@test', 'host-bare-plug')
+    ensureFile(
+      join(barePlugDir, 'package.json'),
+      JSON.stringify({ name: '@test/host-bare-plug', version: '1.0.0', exports: './index.mjs' }),
+    )
+    ensureFile(
+      join(barePlugDir, 'index.mjs'),
+      'export const name = "host-bare-plug"\nexport function apply(ctx) { ctx.provide("hostBareTag", "bare-ok") }\n',
+    )
+    const bareCfg = join(root, 'external', 'cordis.yml')
+    ensureFile(
+      bareCfg,
+      '- id: hb1\n  name: "@test/host-bare-plug"\n- id: hr1\n  name: "../good-plugin.mjs"\n  config:\n    tag: rel-ok\n',
+    )
+    const ctxBare = await boot('dsh', bareCfg, undefined, undefined, pathToFileURL(join(hostAppDir, 'package.json')).href)
+    const bareEntries = Array.from(ctxBare.loader.entries())
+    const bareEntriesCount = bareEntries.length
+    const bareActiveCount = bareEntries.filter((e) => e.fiber?.state === 2).length
+    const barePlugLoaded = (ctxBare as unknown as { get(k: string): unknown }).get('hostBareTag') === 'bare-ok'
+    await ctxBare.fiber.dispose()
+
     trace(c, 1, 'boot_success_and_startup_audit', {
       prepared,
       failLoudTimeoutMs: FAIL_LOUD_RELEASE_TIMEOUT_MS,
@@ -516,6 +540,9 @@ async function runCase4(): Promise<void> {
       hasLoader,
       hasLoaderAfterDispose,
       entriesCount: entriesOk.length,
+      bareEntriesCount,
+      bareActiveCount,
+      barePlugLoaded,
     })
 
     // Step 2: boot failure (StartupError) + installFailLoud

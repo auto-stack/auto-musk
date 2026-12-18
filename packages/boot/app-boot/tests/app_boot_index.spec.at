@@ -223,6 +223,18 @@ type TestPluginCallable as JsCallable {
         if .op == "noop" {
             return JsVal.of_undefined()
         }
+        if .op == "host_bare_apply" {
+            var ctx_b = JsVal.of_undefined()
+            if args.len() > 0 { ctx_b = args.get(0).share() }
+            var pfn_b = proxy_get(ctx_b.share(), JsKey.str("provide"), ctx_b.share())
+            if pfn_b.tag() == JS_FUNC {
+                var pargs_b = List<JsVal>.new()
+                pargs_b.push(JsVal.of_str("hostBareTag"))
+                pargs_b.push(JsVal.of_str("bare-ok"))
+                var _pb = proxy_apply(pfn_b, ctx_b, pargs_b)
+            }
+            return JsVal.of_undefined()
+        }
         if .op == "good_apply" {
             var ctx_a = JsVal.of_undefined()
             if args.len() > 0 { ctx_a = args.get(0).share() }
@@ -956,6 +968,50 @@ fn run_case_4() void {
     var ldr_after = proxy_get(ctx_ok.share(), JsKey.str("loader"), ctx_ok.share())
     var has_loader_after = ldr_after.tag() == JS_OBJECT
 
+    var host_app_dir = root.clone() + "/host-app"
+    vfs_mkdir(host_app_dir.clone(), true)
+    vfs_write_text(host_app_dir.clone() + "/package.json", "{\"name\":\"host-app\",\"version\":\"1.0.0\"}")
+    var bare_plug_dir = host_app_dir.clone() + "/node_modules/@test/host-bare-plug"
+    vfs_mkdir(bare_plug_dir.clone(), true)
+    vfs_write_text(bare_plug_dir.clone() + "/package.json", "{\"name\":\"@test/host-bare-plug\",\"version\":\"1.0.0\",\"exports\":\"./index.mjs\"}")
+    var bare_plug_entry = bare_plug_dir + "/index.mjs"
+    vfs_write_text(bare_plug_entry.clone(), "export const name = 'host-bare-plug'\nexport function apply() {}\n")
+    var bare_exp = JsVal.of_object()
+    bare_exp.set_str("name", JsVal.of_str("host-bare-plug"))
+    bare_exp.set_str("apply", register_js_function("hostBareApply", 1, false, JsVal.of_undefined(),
+        TestPluginCallable { op: "host_bare_apply", state: JsVal.of_undefined() }))
+    register_virtual_module(bare_plug_entry.clone(), bare_exp.share())
+    register_virtual_module(vfs_path_to_file_url(bare_plug_entry), bare_exp)
+
+    var ext_dir = root.clone() + "/external"
+    vfs_mkdir(ext_dir.clone(), true)
+    var bare_cfg = ext_dir + "/cordis.yml"
+    vfs_write_text(bare_cfg.clone(), "- id: hb1\n  name: \"@test/host-bare-plug\"\n- id: hr1\n  name: \"../good-plugin.mjs\"\n  config:\n    tag: rel-ok\n")
+    var ctx_bare = await_p(boot("dsh", bare_cfg, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_str(vfs_path_to_file_url(host_app_dir + "/package.json"))))
+    var ldr_b = proxy_get(ctx_bare.share(), JsKey.str("loader"), ctx_bare.share())
+    var efn_b = proxy_get(ldr_b.share(), JsKey.str("entries"), ldr_b.share())
+    var entries_bare = proxy_apply(efn_b, ldr_b, List<JsVal>.new())
+    var bare_active_count = 0
+    var bai = 0
+    while bai < entries_bare.arr_len() {
+        var be = entries_bare.arr_get(bai)
+        var bfib = proxy_get(be.share(), JsKey.str("fiber"), be.share())
+        if bfib.tag() == JS_OBJECT {
+            var bst = proxy_get(bfib.share(), JsKey.str("state"), bfib.share())
+            if bst.tag() == 3 && bst.as_int() == 2 {
+                bare_active_count = bare_active_count + 1
+            }
+        }
+        bai = bai + 1
+    }
+    var gfn_b = proxy_get(ctx_bare.share(), JsKey.str("get"), ctx_bare.share())
+    var ga_b = List<JsVal>.new(); ga_b.push(JsVal.of_str("hostBareTag"))
+    var bare_tag_v = proxy_apply(gfn_b, ctx_bare.share(), ga_b)
+    var bare_loaded = bare_tag_v.tag() == JS_STR && bare_tag_v.as_str() == "bare-ok"
+    var fib_b = proxy_get(ctx_bare.share(), JsKey.str("fiber"), ctx_bare.share())
+    var dfn_b = proxy_get(fib_b.share(), JsKey.str("dispose"), fib_b.share())
+    var _db = await_p(proxy_apply(dfn_b, fib_b, List<JsVal>.new()))
+
     var p1 = JsVal.of_object()
     p1.set_str("prepared", JsVal.of_bool(prep_state.arr_get(0).as_bool()))
     p1.set_str("failLoudTimeoutMs", JsVal.of_int(FAIL_LOUD_RELEASE_TIMEOUT_MS))
@@ -963,6 +1019,9 @@ fn run_case_4() void {
     p1.set_str("hasLoader", JsVal.of_bool(has_loader))
     p1.set_str("hasLoaderAfterDispose", JsVal.of_bool(has_loader_after))
     p1.set_str("entriesCount", JsVal.of_int(entries_ok.arr_len()))
+    p1.set_str("bareEntriesCount", JsVal.of_int(entries_bare.arr_len()))
+    p1.set_str("bareActiveCount", JsVal.of_int(bare_active_count))
+    p1.set_str("barePlugLoaded", JsVal.of_bool(bare_loaded))
     trace(c.clone(), 1, "boot_success_and_startup_audit", p1)
 
     // Step 2: boot failure + installFailLoud

@@ -39,7 +39,6 @@ use home_paths.index.set_home_paths_env
 use home_paths.index.set_home_paths_win32
 use launch_environment.index.create_launch_environment_snapshot
 
-use profile.is_profile_runtime_resolution
 use profile_resolution_legacy_links.app_boot_stderr_write
 use profile_resolution_legacy_links.vfs_basename
 use profile_resolution_legacy_links.vfs_dirname
@@ -88,8 +87,10 @@ pub use profile.bundle_patch_paths
 pub use profile.compose_entries
 pub use profile.create_runtime_resolution
 pub use profile.init_profile
+pub use profile.is_profile_runtime_resolution
 pub use profile.load_profile
 pub use profile.load_profile_directory
+pub use profile.make_profile_runtime_resolution
 pub use profile.read_profile_manifest
 pub use profile.remove_link_projections
 pub use profile.report_skipped_bundles
@@ -97,6 +98,7 @@ pub use profile.resolve_bundle_dir
 pub use profile.resolve_profile_dir
 pub use profile.write_profile_manifest
 pub use profile_compatibility.PROFILE_COMPATIBILITY_FILENAME
+pub use profile_compatibility.ProfileCompatibility
 pub use profile_compatibility.read_profile_compatibility
 pub use profile_compatibility.read_profile_version_exemptions
 pub use profile_compatibility.set_profile_version_exemption
@@ -792,7 +794,7 @@ fn loader_entries_arr(ctx_js JsVal) JsVal {
 }
 
 fn loader_await_settled(ctx_js JsVal) void {
-    var ldr = proxy_get(ctx_js.share(), JsKey.str("loader"), ctx_js.share())
+    var ldr = ctx_get_service(ctx_js, "loader")
     if ldr.tag() != JS_OBJECT {
         return
     }
@@ -1829,10 +1831,6 @@ pub fn render_config_dump(bin_name Str, absolute_config_path Str, layers JsVal, 
     return grouped_dump(composed, origins, patched_by)
 }
 
-var _host_include_ctor_box List<JsVal> = List<JsVal>.new()
-var _host_include_bases List<Str> = List<Str>.new()
-var _host_include_supers List<JsVal> = List<JsVal>.new()
-
 type HostIncCallable as JsCallable {
     pub op Str
     pub bare_base Str
@@ -1882,27 +1880,37 @@ type HostIncCallable as JsCallable {
 
 fn make_host_resolved_include_ctor(bare_base Str) JsVal {
     var inc_ctor = Include.ctor()
-    var inc_proto = proxy_get(inc_ctor.share(), JsKey.str("prototype"), inc_ctor.share())
-    var super_imp = proxy_get(inc_proto.share(), JsKey.str("import"), inc_proto.share())
-    // Clone Include constructor behavior on a fresh subclass whose `import` overrides bare specifiers.
+    var proto_box = JsVal.of_array()
     var sub_ctor = Service.define_subclass("HostResolvedRootInclude", inc_ctor.share(),
-        HostIncCtorFwd { base_ctor: inc_ctor })
+        HostIncCtorFwd { base_ctor: inc_ctor.share(), proto_box: proto_box.share(), bare_base: bare_base })
     var sub_proto = proxy_get(sub_ctor.share(), JsKey.str("prototype"), sub_ctor.share())
-    sub_proto.set_str("import", register_js_function("import", 2, false, JsVal.of_undefined(),
-        HostIncCallable { op: "imp", bare_base: bare_base, super_imp: super_imp }))
+    proto_box.arr_push(sub_proto)
     return sub_ctor
 }
 
 type HostIncCtorFwd as JsCallable {
     pub base_ctor JsVal
+    pub proto_box JsVal
+    pub bare_base Str
 
     fn clone_cb() JsCallable {
-        var c JsCallable = HostIncCtorFwd { base_ctor: .base_ctor.share() }
+        var c JsCallable = HostIncCtorFwd {
+            base_ctor: .base_ctor.share(),
+            proto_box: .proto_box.share(),
+            bare_base: .bare_base.clone(),
+        }
         return c
     }
 
     fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
-        return proxy_apply(.base_ctor.share(), this_arg, args)
+        var inst = proxy_apply(.base_ctor.share(), this_arg, args)
+        var super_imp = inst.prop_own_value(JsKey.str("import"))
+        if .proto_box.arr_len() > 0 {
+            inst.set_proto(.proto_box.arr_get(0))
+        }
+        inst.set_str("import", register_js_function("import", 2, false, JsVal.of_undefined(),
+            HostIncCallable { op: "imp", bare_base: .bare_base.clone(), super_imp: super_imp }))
+        return inst
     }
 }
 
@@ -2395,9 +2403,12 @@ pub fn boot(
     exp_obj.set_str("export", register_js_function("bootStartupLogExport", 1, false, JsVal.of_undefined(),
         BootCallable { op: "log_exp", box: startup_logs.share() }))
     var exp_fn = proxy_get(lg.share(), JsKey.str("exporter"), lg.share())
+    var exp_recv = JsVal.of_object()
+    exp_recv.set_str("_root_id", proxy_get(lg.share(), JsKey.str("_root_id"), lg.share()))
+    exp_recv.set_str("ctx", diag_js)
     var eargs = List<JsVal>.new()
     eargs.push(exp_obj.share())
-    var _reg = proxy_apply(exp_fn, lg, eargs)
+    var _reg = proxy_apply(exp_fn, exp_recv, eargs)
 
     var stage = "host preparation failed"
     var ok = false
