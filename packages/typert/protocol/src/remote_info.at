@@ -1,0 +1,601 @@
+// Pure Auto `@deepseek-ai/dsh-typert-protocol` lazy RemoteInfo builder mirrored from
+// `packages/typert/protocol/src/remote-info.ts` (blob f646c263d6433ce9f01b8993bb980eaad1463faa)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.invoke_js_function
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+const RI_FN_REGULAR int = 0
+const RI_FN_ARROW int = 1
+
+var _remote_info_proto_box List<JsVal> = List<JsVal>.new()
+
+fn get_remote_info_proto() JsVal {
+    if _remote_info_proto_box.len() == 0 {
+        var proto = JsVal.of_object()
+        _remote_info_proto_box.push(proto.move)
+    }
+    return _remote_info_proto_box.get(0).share()
+}
+
+fn units_to_str(units List<int>, start int, end int) Str {
+    var out = ""
+    var i = start
+    while i < end {
+        var u = units.get(i)
+        if u >= 55296 && u <= 56319 && i + 1 < end {
+            var lo = units.get(i + 1)
+            if lo >= 56320 && lo <= 57343 {
+                var cp = 65536 + (u - 55296) * 1024 + (lo - 56320)
+                out = out + char.from_codepoint(cp).to(Str)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 55296 && u <= 57343 {
+            out = out + char.from_codepoint(65533).to(Str)
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn find_slash_unit(units List<int>) int {
+    var i = 0
+    var n = units.len()
+    while i < n {
+        if units.get(i) == 47 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn copy_own_enum_str_props(dst JsVal, src JsVal) void {
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var k = keys.get(i).clone()
+        var v = proxy_get(src.share(), JsKey.str(k), src.share())
+        dst.set_str(k, v)
+        i = i + 1
+    }
+}
+
+fn is_json_optional_param(param JsVal) bool {
+    var src_v = proxy_get(param.share(), JsKey.str("source"), param.share())
+    if src_v.tag() != TAG_STR || src_v.as_str() != "json" {
+        return false
+    }
+    var acc_v = proxy_get(param.share(), JsKey.str("acceptsUndefined"), param.share())
+    if acc_v.tag() != TAG_BOOL {
+        return false
+    }
+    return acc_v.as_bool()
+}
+
+fn select_param_codec(param JsVal, strict bool) JsVal {
+    if strict {
+        return proxy_get(param.share(), JsKey.str("strictCodec"), param.share())
+    }
+    return proxy_get(param.share(), JsKey.str("codec"), param.share())
+}
+
+fn named_input_build_schema(state JsVal) JsVal {
+    var built = state.get_str("schema_ready")
+    if built.tag() == TAG_BOOL && built.as_bool() {
+        return state.get_str("schema")
+    }
+    var params = state.get_str("parameters")
+    var strict_v = state.get_str("strict")
+    var strict = strict_v.tag() == TAG_BOOL && strict_v.as_bool()
+    var zod = state.get_str("zod")
+
+    var shape = JsVal.of_object()
+    var plen = params.arr_len()
+    var i = 0
+    while i < plen {
+        var param = params.arr_get(i)
+        var wire = param.get_str("wire").as_str()
+        var codec = select_param_codec(param.share(), strict)
+        var create_fn = proxy_get(codec.share(), JsKey.str("create"), codec.share())
+        var zval = invoke_js_function(create_fn, codec, List<JsVal>.new())
+        var opt bool = is_json_optional_param(param)
+        var wrapped = zval.share()
+        if opt {
+            var opt_fn = proxy_get(zval.share(), JsKey.str("optional"), zval.share())
+            wrapped = invoke_js_function(opt_fn, zval, List<JsVal>.new())
+        } else {
+            var nonopt_fn = proxy_get(zval.share(), JsKey.str("nonoptional"), zval.share())
+            wrapped = invoke_js_function(nonopt_fn, zval, List<JsVal>.new())
+        }
+        shape.set_str(wire, wrapped)
+        i = i + 1
+    }
+
+    var strict_obj_fn = proxy_get(zod.share(), JsKey.str("strictObject"), zod.share())
+    var args = List<JsVal>.new()
+    args.push(shape.move)
+    var schema = invoke_js_function(strict_obj_fn, zod, args)
+    state.set_str("schema", schema.share())
+    state.set_str("schema_ready", JsVal.of_bool(true))
+    return schema
+}
+
+fn named_input_project(state JsVal) JsVal {
+    var ready = state.get_str("proj_ready")
+    if ready.tag() == TAG_BOOL && ready.as_bool() {
+        return state.get_str("proj")
+    }
+    var params = state.get_str("parameters")
+    var strict_v = state.get_str("strict")
+    var strict = strict_v.tag() == TAG_BOOL && strict_v.as_bool()
+    var plen = params.arr_len()
+    var i = 0
+    while i < plen {
+        var param = params.arr_get(i)
+        var codec = select_param_codec(param.share(), strict)
+        var js_schema = proxy_get(codec.share(), JsKey.str("jsonSchema"), codec.share())
+        if js_schema.tag() == TAG_UNDEFINED {
+            var wire = param.get_str("wire").as_str()
+            var err_v = proxy_get(codec.share(), JsKey.str("jsonSchemaError"), codec.share())
+            var err_msg = "No JSON Schema for parameter " + wire
+            if err_v.tag() == TAG_STR {
+                err_msg = err_v.as_str()
+            }
+            var fail_proj = JsVal.of_object()
+            fail_proj.set_str("jsonSchema", JsVal.of_undefined())
+            fail_proj.set_str("jsonSchemaError", JsVal.of_str(err_msg))
+            state.set_str("proj", fail_proj.share())
+            state.set_str("proj_ready", JsVal.of_bool(true))
+            return fail_proj
+        }
+        i = i + 1
+    }
+
+    var props_obj = JsVal.of_object()
+    var req_arr = JsVal.of_array()
+    i = 0
+    while i < plen {
+        var param = params.arr_get(i)
+        var wire = param.get_str("wire").as_str()
+        var codec = select_param_codec(param.share(), strict)
+        var js_schema = proxy_get(codec.share(), JsKey.str("jsonSchema"), codec.share())
+        var entry = JsVal.of_object()
+        if !is_nullable(js_schema) {
+            copy_own_enum_str_props(entry.share(), js_schema)
+        }
+        var desc_v = proxy_get(param.share(), JsKey.str("description"), param.share())
+        if desc_v.tag() != TAG_UNDEFINED {
+            entry.set_str("description", desc_v)
+        }
+        props_obj.set_str(wire, entry)
+        var opt bool = is_json_optional_param(param)
+        if !opt {
+            req_arr.arr_push(JsVal.of_str(wire))
+        }
+        i = i + 1
+    }
+
+    var json_schema = JsVal.of_object()
+    json_schema.set_str("type", JsVal.of_str("object"))
+    json_schema.set_str("properties", props_obj)
+    json_schema.set_str("required", req_arr)
+    json_schema.set_str("additionalProperties", JsVal.of_bool(false))
+
+    var ok_proj = JsVal.of_object()
+    ok_proj.set_str("jsonSchema", json_schema)
+    ok_proj.set_str("jsonSchemaError", JsVal.of_undefined())
+    state.set_str("proj", ok_proj.share())
+    state.set_str("proj_ready", JsVal.of_bool(true))
+    return ok_proj
+}
+
+fn result_value_project(state JsVal) JsVal {
+    var ready = state.get_str("proj_ready")
+    if ready.tag() == TAG_BOOL && ready.as_bool() {
+        return state.get_str("proj_val")
+    }
+    var raw_spec = state.get_str("spec")
+    var schema = proxy_get(raw_spec.share(), JsKey.str("jsonSchema"), raw_spec.share())
+    var out = JsVal.of_undefined()
+    if schema.tag() != TAG_UNDEFINED {
+        out = JsVal.of_object()
+        if !is_nullable(schema) {
+            copy_own_enum_str_props(out.share(), schema)
+        }
+        var desc_v = proxy_get(raw_spec.share(), JsKey.str("description"), raw_spec.share())
+        out.set_str("description", desc_v)
+    }
+    state.set_str("proj_val", out.share())
+    state.set_str("proj_ready", JsVal.of_bool(true))
+    return out
+}
+
+fn create_result_value(raw_spec JsVal) JsVal {
+    var state = JsVal.of_object()
+    state.set_str("spec", raw_spec)
+    state.set_str("proj_ready", JsVal.of_bool(false))
+    var handler JsProxyHandler = RemoteInfoProxyHandler {
+        op: "result_value",
+        state: state
+    }
+    return create_proxy(JsVal.of_object(), handler)
+}
+
+fn create_named_input(parameters JsVal, strict bool, zod JsVal) JsVal {
+    var state = JsVal.of_object()
+    state.set_str("parameters", parameters)
+    state.set_str("strict", JsVal.of_bool(strict))
+    state.set_str("zod", zod)
+    state.set_str("schema_ready", JsVal.of_bool(false))
+    state.set_str("proj_ready", JsVal.of_bool(false))
+
+    var cb JsCallable = RemoteInfoCallable {
+        op: "named_create",
+        state: state.share()
+    }
+    var create_fn = register_js_function("create", RI_FN_ARROW, false, JsVal.of_undefined(), cb)
+    state.set_str("create_fn", create_fn)
+
+    var handler JsProxyHandler = RemoteInfoProxyHandler {
+        op: "named_input",
+        state: state
+    }
+    return create_proxy(JsVal.of_object(), handler)
+}
+
+fn remote_info_resolve(state JsVal) JsVal {
+    var built = state.get_str("built")
+    if built.tag() == TAG_BOOL && built.as_bool() {
+        return state.get_str("index")
+    }
+    var raw_spec = state.get_str("spec")
+    var zod = state.get_str("zod")
+    var pkg_v = proxy_get(raw_spec.share(), JsKey.str("package"), raw_spec.share())
+    var pkg_str = ""
+    if pkg_v.tag() == TAG_STR {
+        pkg_str = pkg_v.as_str()
+    }
+    var methods_spec = proxy_get(raw_spec.share(), JsKey.str("methods"), raw_spec.share())
+    var descriptors = JsVal.of_array()
+    var methods = JsVal.of_object_null_proto()
+
+    if !is_nullable(methods_spec) {
+        var endpoints = methods_spec.own_enumerable_string_keys()
+        var ei = 0
+        var en = endpoints.len()
+        while ei < en {
+            var endpoint = endpoints.get(ei).clone()
+            var ep_units = str_to_utf16(endpoint)
+            var sep = find_slash_unit(ep_units)
+            var ns = ""
+            var method_name = endpoint.clone()
+            if sep >= 0 {
+                ns = units_to_str(ep_units, 0, sep)
+                method_name = units_to_str(ep_units, sep + 1, ep_units.len())
+            }
+
+            var defn = proxy_get(methods_spec.share(), JsKey.str(endpoint), methods_spec.share())
+            var raw_params = proxy_get(defn.share(), JsKey.str("parameters"), defn.share())
+            var params = JsVal.of_array()
+            if raw_params.tag() == TAG_ARRAY {
+                var pi = 0
+                var pn = raw_params.arr_len()
+                while pi < pn {
+                    var rp = raw_params.arr_get(pi)
+                    var cp = JsVal.of_object()
+                    copy_own_enum_str_props(cp.share(), rp.share())
+                    var wire_v = proxy_get(rp.share(), JsKey.str("wire"), rp.share())
+                    if wire_v.tag() == TAG_UNDEFINED {
+                        var name_v = proxy_get(rp.share(), JsKey.str("name"), rp.share())
+                        cp.set_str("wire", name_v)
+                    } else {
+                        cp.set_str("wire", wire_v)
+                    }
+                    params.arr_push(cp)
+                    pi = pi + 1
+                }
+            }
+
+            var raw_res = proxy_get(defn.share(), JsKey.str("result"), defn.share())
+            var res_desc_v = proxy_get(raw_res.share(), JsKey.str("description"), raw_res.share())
+            var res_val = raw_res.share()
+            if res_desc_v.tag() != TAG_UNDEFINED {
+                res_val = create_result_value(raw_res)
+            }
+
+            var descriptor = JsVal.of_object()
+            copy_own_enum_str_props(descriptor.share(), defn.share())
+            descriptor.set_str("id", JsVal.of_str(pkg_str + "#" + endpoint))
+            descriptor.set_str("namespace", JsVal.of_str(ns))
+            descriptor.set_str("method", JsVal.of_str(method_name))
+            descriptor.set_str("parameters", params.share())
+            descriptor.set_str("result", res_val)
+
+            var inv = proxy_get(defn.share(), JsKey.str("invocation"), defn.share())
+            var inv_kind = proxy_get(inv.share(), JsKey.str("kind"), inv.share())
+            if inv_kind.tag() == TAG_STR && inv_kind.as_str() == "direct" {
+                var cancel_v = proxy_get(defn.share(), JsKey.str("cancellation"), defn.share())
+                var has_cancel = cancel_v.tag() != TAG_UNDEFINED
+                var dstate = JsVal.of_object()
+                dstate.set_str("parameters", params)
+                dstate.set_str("zod", zod.share())
+                dstate.set_str("namespace", JsVal.of_str(ns))
+                dstate.set_str("method", JsVal.of_str(method_name))
+                dstate.set_str("has_cancel", JsVal.of_bool(has_cancel))
+                dstate.set_str("in0_set", JsVal.of_bool(false))
+                dstate.set_str("in1_set", JsVal.of_bool(false))
+
+                var in_cb JsCallable = RemoteInfoCallable {
+                    op: "input",
+                    state: dstate.share()
+                }
+                var inv_cb JsCallable = RemoteInfoCallable {
+                    op: "invoke",
+                    state: dstate
+                }
+                descriptor.set_str("input", register_js_function("input", RI_FN_REGULAR, false, JsVal.of_undefined(), in_cb))
+                descriptor.set_str("invoke", register_js_function("invoke", RI_FN_REGULAR, false, JsVal.of_undefined(), inv_cb))
+                methods.set_str(endpoint, descriptor.share())
+            }
+
+            descriptors.arr_push(descriptor)
+            ei = ei + 1
+        }
+    }
+
+    var idx = JsVal.of_object()
+    idx.set_str("descriptors", descriptors)
+    idx.set_str("methods", methods)
+    state.set_str("index", idx.share())
+    state.set_str("built", JsVal.of_bool(true))
+    return idx
+}
+
+pub type RemoteInfoCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "named_create" {
+            return named_input_build_schema(.state.share())
+        }
+        if .op == "input" {
+            var strict = false
+            if args.len() > 0 {
+                var opts = args.get(0).share()
+                if !is_nullable(opts) {
+                    var sv = proxy_get(opts.share(), JsKey.str("strict"), opts.share())
+                    if sv.tag() == TAG_BOOL && sv.as_bool() {
+                        strict = true
+                    }
+                }
+            }
+            var flag_key = "in0_set"
+            var slot_key = "in0"
+            if strict {
+                flag_key = "in1_set"
+                slot_key = "in1"
+            }
+            var is_set = .state.get_str(flag_key)
+            if is_set.tag() == TAG_BOOL && is_set.as_bool() {
+                return .state.get_str(slot_key)
+            }
+            var ni = create_named_input(.state.get_str("parameters"), strict, .state.get_str("zod"))
+            .state.set_str(slot_key, ni.share())
+            .state.set_str(flag_key, JsVal.of_bool(true))
+            return ni
+        }
+        if .op == "invoke" {
+            var remote = JsVal.of_undefined()
+            if args.len() > 0 {
+                remote = args.get(0).share()
+            }
+            var named = JsVal.of_undefined()
+            if args.len() > 1 {
+                named = args.get(1).share()
+            }
+            var signal = JsVal.of_undefined()
+            if args.len() > 2 {
+                signal = args.get(2).share()
+            }
+            var params = .state.get_str("parameters")
+            var values = List<JsVal>.new()
+            var pi = 0
+            var pn = params.arr_len()
+            while pi < pn {
+                var p = params.arr_get(pi)
+                var w = p.get_str("wire").as_str()
+                var val = proxy_get(named.share(), JsKey.str(w), named.share())
+                values.push(val.move)
+                pi = pi + 1
+            }
+            var has_cancel = .state.get_str("has_cancel")
+            if has_cancel.tag() == TAG_BOOL && has_cancel.as_bool() {
+                values.push(signal.move)
+            }
+            var ns = .state.get_str("namespace").as_str()
+            var method_name = .state.get_str("method").as_str()
+            var receiver = proxy_get(remote.share(), JsKey.str(ns), remote.share())
+            var call = proxy_get(receiver.share(), JsKey.str(method_name), receiver.share())
+            return invoke_js_function(call, receiver, values)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RemoteInfoCallable {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+pub type RemoteInfoProxyHandler as JsProxyHandler {
+    pub op Str
+    pub state JsVal
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        var is_str_k bool = prop.is_str()
+        if !is_str_k {
+            return proxy_get(target, prop, receiver)
+        }
+        var k = prop.str_key.clone()
+        if .op == "remote_info" {
+            if k == "package" {
+                var raw_spec = .state.get_str("spec")
+                return proxy_get(raw_spec.share(), JsKey.str("package"), raw_spec.share())
+            }
+            if k == "descriptors" {
+                var idx = remote_info_resolve(.state.share())
+                return idx.get_str("descriptors")
+            }
+            if k == "methods" {
+                var idx = remote_info_resolve(.state.share())
+                return idx.get_str("methods")
+            }
+            return proxy_get(target, prop, receiver)
+        }
+        if .op == "named_input" {
+            if k == "create" {
+                return .state.get_str("create_fn")
+            }
+            if k == "jsonSchema" {
+                var proj = named_input_project(.state.share())
+                return proj.get_str("jsonSchema")
+            }
+            if k == "jsonSchemaError" {
+                var proj = named_input_project(.state.share())
+                return proj.get_str("jsonSchemaError")
+            }
+            return proxy_get(target, prop, receiver)
+        }
+        if .op == "result_value" {
+            if k == "jsonSchema" {
+                return result_value_project(.state.share())
+            }
+            var raw_spec = .state.get_str("spec")
+            return proxy_get(raw_spec.share(), JsKey.str(k), raw_spec.share())
+        }
+        return proxy_get(target, prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        var _t = target
+        var _p = prop
+        var _v = value
+        var _r = receiver
+        return false
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        var is_str_k bool = prop.is_str()
+        if is_str_k {
+            var k = prop.str_key.clone()
+            if .op == "remote_info" {
+                if k == "package" || k == "descriptors" || k == "methods" {
+                    return true
+                }
+            }
+            if .op == "named_input" {
+                if k == "create" || k == "jsonSchema" || k == "jsonSchemaError" {
+                    return true
+                }
+            }
+            if .op == "result_value" {
+                if k == "mode" || k == "typeSymbol" || k == "create" || k == "decode" || k == "encode" || k == "description" || k == "jsonSchemaError" || k == "jsonSchema" {
+                    return true
+                }
+            }
+        }
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(_target JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = RemoteInfoProxyHandler {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return h
+    }
+}
+
+/// Retain one generated definition lazily without building parsers or projections (`createTypertRemoteInfo`).
+pub fn create_typert_remote_info(raw_spec JsVal, zod JsVal) JsVal {
+    var state = JsVal.of_object()
+    state.set_str("spec", raw_spec)
+    state.set_str("zod", zod)
+    state.set_str("built", JsVal.of_bool(false))
+    var handler JsProxyHandler = RemoteInfoProxyHandler {
+        op: "remote_info",
+        state: state
+    }
+    return create_proxy(JsVal.of_object_with_proto(get_remote_info_proto()), handler)
+}
+
+/// Narrow a Registry descriptor to its generated direct-method capabilities (`isTypertRemoteMethod`).
+pub fn is_typert_remote_method(descriptor JsVal) bool {
+    if is_nullable(descriptor) {
+        return false
+    }
+    var dt = descriptor.tag()
+    if dt != TAG_OBJECT && dt != TAG_ARRAY {
+        return false
+    }
+    var inv = proxy_get(descriptor.share(), JsKey.str("invocation"), descriptor.share())
+    if is_nullable(inv) {
+        return false
+    }
+    var inv_kind = proxy_get(inv.share(), JsKey.str("kind"), inv.share())
+    if inv_kind.tag() != TAG_STR || inv_kind.as_str() != "direct" {
+        return false
+    }
+    var res = proxy_get(descriptor.share(), JsKey.str("result"), descriptor.share())
+    if is_nullable(res) {
+        return false
+    }
+    var mode_v = proxy_get(res.share(), JsKey.str("mode"), res.share())
+    if mode_v.tag() != TAG_STR || mode_v.as_str() != "strict" {
+        return false
+    }
+    var has_in bool = proxy_has(descriptor.share(), JsKey.str("input"))
+    if !has_in {
+        return false
+    }
+    var in_v = proxy_get(descriptor.share(), JsKey.str("input"), descriptor.share())
+    if in_v.tag() != TAG_FUNC {
+        return false
+    }
+    var has_inv bool = proxy_has(descriptor.share(), JsKey.str("invoke"))
+    if !has_inv {
+        return false
+    }
+    var inv_fn = proxy_get(descriptor.share(), JsKey.str("invoke"), descriptor.share())
+    return inv_fn.tag() == TAG_FUNC
+}

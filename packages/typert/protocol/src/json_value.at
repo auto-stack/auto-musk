@@ -1,0 +1,158 @@
+// Pure Auto `@deepseek-ai/dsh-typert-protocol` lossless JSON validators mirrored from
+// `packages/typert/protocol/src/json-value.ts` (blob 323cc31ea0bb5ce0b9e439013799e80850752aee)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_get_prototype_of
+use cordis.index.proxy_get
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FLOAT int = 13
+
+const OBJ_PLAIN int = 0
+
+fn ancestors_contains(ancestors List<int>, wk int) bool {
+    var i = 0
+    var n = ancestors.len()
+    while i < n {
+        if ancestors.get(i) == wk {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn pop_ancestor(ancestors List<int>) void {
+    if ancestors.len() > 0 {
+        var _d = ancestors.remove(ancestors.len() - 1)
+    }
+}
+
+fn clone_own_key(keys List<JsKey>, i int) JsKey {
+    return JsKey {
+        kind: keys.get(i).kind,
+        str_key: keys.get(i).str_key.clone(),
+        sym_id: keys.get(i).sym_id,
+        sym_desc: keys.get(i).sym_desc.clone(),
+        sym_global: keys.get(i).sym_global,
+        sym_gkey: keys.get(i).sym_gkey.clone()
+    }
+}
+
+fn visit_json_value(value JsVal, ancestors List<int>) bool {
+    var t = value.tag()
+    if t == JS_NULL || t == JS_STR || t == JS_BOOL || t == JS_INT {
+        return true
+    }
+    if t == JS_FLOAT {
+        var fin bool = value.is_finite_number()
+        return fin
+    }
+    if t != JS_ARRAY && t != JS_OBJECT {
+        return false
+    }
+    var wk = value.weak_identity_key()
+    if ancestors_contains(ancestors, wk) {
+        return false
+    }
+    ancestors.push(wk)
+
+    if t == JS_ARRAY {
+        var custom_p bool = value.has_custom_proto()
+        var null_p bool = value.has_null_proto()
+        if custom_p || null_p {
+            pop_ancestor(ancestors)
+            return false
+        }
+        var extra_keys = value.own_keys()
+        if extra_keys.len() > 0 {
+            pop_ancestor(ancestors)
+            return false
+        }
+        var alen = value.arr_len()
+        var i = 0
+        while i < alen {
+            var has_slot bool = value.arr_has_slot(i)
+            if !has_slot {
+                pop_ancestor(ancestors)
+                return false
+            }
+            var elem = value.arr_get(i)
+            var elem_ok bool = visit_json_value(elem, ancestors)
+            if !elem_ok {
+                pop_ancestor(ancestors)
+                return false
+            }
+            i = i + 1
+        }
+        pop_ancestor(ancestors)
+        return true
+    }
+
+    // JS_OBJECT: reject non-plain builtins (Date, RegExp, URL, TypedArray/ArrayBuffer)
+    // and objects whose prototype is neither Object.prototype nor null.
+    if value.obj_kind() != OBJ_PLAIN {
+        pop_ancestor(ancestors)
+        return false
+    }
+    var has_cp bool = value.has_custom_proto()
+    if has_cp {
+        var proto = value.get_proto()
+        var obj_proto = js_get_prototype_of(JsVal.of_object())
+        var is_obj_proto bool = proto.same_ref(obj_proto)
+        if !is_obj_proto {
+            pop_ancestor(ancestors)
+            return false
+        }
+    }
+
+    var keys = value.own_keys()
+    var kn = keys.len()
+    var ki = 0
+    while ki < kn {
+        var k = clone_own_key(keys, ki)
+        var k_is_str bool = k.is_str()
+        if !k_is_str {
+            pop_ancestor(ancestors)
+            return false
+        }
+        var k_enum bool = value.prop_enumerable(k)
+        if !k_enum {
+            pop_ancestor(ancestors)
+            return false
+        }
+        var k2 = clone_own_key(keys, ki)
+        var prop_val = proxy_get(value.share(), k2, value.share())
+        var pv_ok bool = visit_json_value(prop_val, ancestors)
+        if !pv_ok {
+            pop_ancestor(ancestors)
+            return false
+        }
+        ki = ki + 1
+    }
+
+    pop_ancestor(ancestors)
+    return true
+}
+
+/// Test whether a value crosses JSON transport without coercion or omission (`isRemoteJsonValue`).
+pub fn is_remote_json_value(value JsVal) bool {
+    var ancestors = List<int>.new()
+    return visit_json_value(value, ancestors)
+}
+
+/// Test whether a value may travel as one uplink item (`isRemoteUplinkItem`).
+pub fn is_remote_uplink_item(value JsVal) bool {
+    if value.tag() == JS_UNDEFINED {
+        return true
+    }
+    return is_remote_json_value(value)
+}

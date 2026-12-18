@@ -1,0 +1,697 @@
+// Pure Auto `@deepseek-ai/dsh-typert-protocol` main module & Remote decorators mirrored from
+// `packages/typert/protocol/src/index.ts` (blob 7972cd5ef6d8012a6f65e82dc686fef902c4115d)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.js_get_prototype_of
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.context_is
+use cordis.index.invoke_js_function
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+
+pub use remote_error.RemoteError
+pub use remote_error.RemoteErrorCallable
+pub use remote_error.remote_error_ctor
+pub use remote_error.remote_error_create
+pub use remote_error.is_remote_error_instance
+pub use remote_error.remote_error_of
+
+pub use owned_value.typert_owned_value_symbol
+pub use owned_value.typert_owned_value_sym_val
+pub use owned_value.typert_owned_value
+pub use owned_value.is_typert_owned_value
+pub use owned_value.OwnedValueCallable
+
+pub use json_value.is_remote_json_value
+pub use json_value.is_remote_uplink_item
+
+pub use remote_info.create_typert_remote_info
+pub use remote_info.is_typert_remote_method
+pub use remote_info.RemoteInfoCallable
+pub use remote_info.RemoteInfoProxyHandler
+
+pub use principal.principal_of
+
+pub use remote_access.RemoteAccessGlobalResource
+pub use remote_access.RemoteAccessEntityResource
+pub use remote_access.remote_access_global
+pub use remote_access.remote_access_entity
+
+pub use types.TypertLookup
+pub use types.TypertContext
+pub use types.TypertResource
+pub use types.PeerId
+pub use types.Principal
+pub use types.PeerScope
+pub use types.RemoteUplinkWindow
+pub use types.RemoteInvocation
+pub use types.RemoteFailure
+pub use types.RemoteResult
+pub use types.InvocationParameterDescriptor
+pub use types.InvocationSourceLocation
+pub use types.InvocationDescriptor
+pub use types.TypertRemoteCodecSpec
+pub use types.TypertRemoteInputOptions
+pub use types.TypertRemoteSpec
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+
+const PROTO_FN_REGULAR int = 0
+const PROTO_FN_ARROW int = 1
+
+pub const REMOTE_METHOD_DESCRIPTOR Str = "@deepseek-ai/dsh-typert-protocol/remote-methods"
+
+var _typert_service_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn is_segment_unit(u int) bool {
+    if u >= 65 && u <= 90 { return true }
+    if u >= 97 && u <= 122 { return true }
+    if u >= 48 && u <= 57 { return true }
+    if u == 95 || u == 36 || u == 46 || u == 45 { return true }
+    return false
+}
+
+/// Test one generated Remote name against the Connection endpoint grammar (`isTypertRemoteSegment`).
+pub fn is_typert_remote_segment(value Str) bool {
+    if value == "." || value == ".." || value.len() == 0 {
+        return false
+    }
+    var units = str_to_utf16(value)
+    var i = 0
+    var n = units.len()
+    if n == 0 {
+        return false
+    }
+    while i < n {
+        var seg_ok bool = is_segment_unit(units.get(i))
+        if !seg_ok {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn validate_name(subject Str, value Str) void {
+    var seg_valid bool = is_typert_remote_segment(value.clone())
+    if !seg_valid {
+        throw_plain_error("TypeError", "typert-protocol: " + subject + " must contain only RPC endpoint segment characters")
+    }
+}
+
+/// Register `ctx.invocation` accessor on root once per tree (`provideInvocationAccessor`).
+pub fn provide_invocation_accessor(ctx_js JsVal) void {
+    var root_js = proxy_get(ctx_js.share(), JsKey.str("root"), ctx_js.share())
+    if is_nullable(root_js) {
+        return
+    }
+    var refl_js = proxy_get(root_js.share(), JsKey.str("reflect"), root_js.share())
+    if is_nullable(refl_js) {
+        return
+    }
+    var props_js = proxy_get(refl_js.share(), JsKey.str("props"), refl_js.share())
+    if is_nullable(props_js) {
+        return
+    }
+    if props_js.find_own_entry_slot(JsKey.str("invocation")) >= 0 {
+        return
+    }
+    var rid_v = proxy_get(refl_js.share(), JsKey.str("_root_id"), refl_js.share())
+    var rid = 0
+    if rid_v.tag() == TAG_INT {
+        rid = rid_v.as_int()
+    }
+    var get_cb JsCallable = RemoteProtocolCallable {
+        op: "invocation_get",
+        state: JsVal.of_undefined()
+    }
+    var get_fn = register_js_function("get", PROTO_FN_ARROW, false, JsVal.of_undefined(), get_cb)
+    var opts = JsVal.of_object()
+    opts.set_str("get", get_fn)
+    var root_ctx = Context { js_val: root_js, root_id: rid }
+    var refl_svc = root_ctx.reflect()
+    var _disp = refl_svc.accessor("invocation", opts)
+}
+
+/// Bind one visible Service field to a Cordis key and Remote namespace (`bindTypertRemote`).
+pub fn bind_typert_remote(service JsVal, service_key Str, options JsVal) JsVal {
+    validate_name("service key", service_key.clone())
+    var ns = service_key.clone()
+    if !is_nullable(options) {
+        var ns_v = proxy_get(options.share(), JsKey.str("namespace"), options.share())
+        if !is_nullable(ns_v) {
+            if ns_v.tag() != TAG_STR {
+                throw_plain_error("TypeError", "typert-protocol: namespace must contain only RPC endpoint segment characters")
+                return JsVal.of_undefined()
+            }
+            ns = ns_v.as_str()
+        }
+    }
+    validate_name("namespace", ns.clone())
+    var ctx = proxy_get(service.share(), JsKey.str("ctx"), service.share())
+    if context_is(ctx.share()) {
+        provide_invocation_accessor(ctx)
+    }
+    var binding = JsVal.of_object()
+    binding.set_str("service", service)
+    binding.set_str("serviceKey", JsVal.of_str(service_key))
+    binding.set_str("namespace", JsVal.of_str(ns))
+    return binding.freeze()
+}
+
+/// JS subclass constructor for `TypertRemoteService` extending `Service`.
+pub fn typert_remote_service_ctor() JsVal {
+    if _typert_service_ctor_box.len() == 0 {
+        var parent_ctor = Service.ctor_js()
+        var cb JsCallable = RemoteProtocolCallable {
+            op: "service_ctor",
+            state: JsVal.of_undefined()
+        }
+        var sub_ctor = Service.define_subclass("TypertRemoteService", parent_ctor, cb)
+        _typert_service_ctor_box.push(sub_ctor.move)
+    }
+    return _typert_service_ctor_box.get(0).share()
+}
+
+/// Construct a JS `TypertRemoteService` instance directly in Auto (`TypertRemoteService`).
+pub type TypertRemoteService {
+    pub js_val JsVal
+    pub typert_remote JsVal
+
+    static fn create(ctx Context, service_key Str, options JsVal) TypertRemoteService {
+        var ctor = typert_remote_service_ctor()
+        var sub_proto = proxy_get(ctor.share(), JsKey.str("prototype"), ctor.share())
+        var inst = JsVal.of_object_with_proto(sub_proto)
+        var self_obj = Service.construct(inst, ctx, JsVal.of_str(service_key.clone()))
+        var name_v = proxy_get(self_obj.share(), JsKey.str("name"), self_obj.share())
+        var resolved_key = service_key
+        if name_v.tag() == TAG_STR {
+            resolved_key = name_v.as_str()
+        }
+        var binding = bind_typert_remote(self_obj.share(), resolved_key, options)
+        var _ok = proxy_set(self_obj.share(), JsKey.str("typertRemote"), binding.share(), self_obj.share())
+        return TypertRemoteService {
+            js_val: self_obj,
+            typert_remote: binding
+        }
+    }
+}
+
+fn clone_inv_marker(inv JsVal) JsVal {
+    var out = JsVal.of_object()
+    var kind_v = proxy_get(inv.share(), JsKey.str("kind"), inv.share())
+    out.set_str("kind", kind_v.share())
+    if kind_v.tag() == TAG_STR && kind_v.as_str() == "context" {
+        var ctx_v = proxy_get(inv.share(), JsKey.str("context"), inv.share())
+        out.set_str("context", ctx_v)
+    }
+    return out.freeze()
+}
+
+fn same_invocation(left JsVal, right JsVal) bool {
+    var lk = proxy_get(left.share(), JsKey.str("kind"), left.share())
+    var rk = proxy_get(right.share(), JsKey.str("kind"), right.share())
+    if lk.tag() != TAG_STR || rk.tag() != TAG_STR {
+        return false
+    }
+    var lks = lk.as_str()
+    var rks = rk.as_str()
+    if lks == "direct" {
+        return rks == "direct"
+    }
+    if rks == "direct" {
+        return false
+    }
+    var lc = proxy_get(left.share(), JsKey.str("context"), left.share())
+    var rc = proxy_get(right.share(), JsKey.str("context"), right.share())
+    if lc.tag() != TAG_STR || rc.tag() != TAG_STR {
+        return false
+    }
+    return lc.as_str() == rc.as_str()
+}
+
+fn opt_str_equal(left JsVal, right JsVal, field Str) bool {
+    var lv = proxy_get(left.share(), JsKey.str(field.clone()), left.share())
+    var rv = proxy_get(right.share(), JsKey.str(field), right.share())
+    if lv.tag() == TAG_UNDEFINED && rv.tag() == TAG_UNDEFINED {
+        return true
+    }
+    if lv.tag() != TAG_STR || rv.tag() != TAG_STR {
+        return false
+    }
+    return lv.as_str() == rv.as_str()
+}
+
+fn accepted_has(accepted List<Str>, key Str) bool {
+    var i = 0
+    var n = accepted.len()
+    while i < n {
+        if accepted.get(i) == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn resource_readers(resources JsVal) JsVal {
+    if is_nullable(resources) {
+        throw_plain_error("TypeError", "typert-protocol: Remote resources require at least one reader")
+        return JsVal.of_undefined()
+    }
+    var rt = resources.tag()
+    if rt != TAG_OBJECT && rt != TAG_ARRAY {
+        throw_plain_error("TypeError", "typert-protocol: Remote resources require at least one reader")
+        return JsVal.of_undefined()
+    }
+    var readers = JsVal.of_object()
+    var keys = resources.own_enumerable_string_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var kind = keys.get(i).clone()
+        var reader = proxy_get(resources.share(), JsKey.str(kind.clone()), resources.share())
+        if reader.tag() != TAG_FUNC {
+            throw_plain_error("TypeError", "typert-protocol: Remote resource reader \"" + kind + "\" must be a function")
+            return JsVal.of_undefined()
+        }
+        readers.set_str(kind, reader)
+        i = i + 1
+    }
+    if n == 0 {
+        throw_plain_error("TypeError", "typert-protocol: Remote resources require at least one reader")
+        return JsVal.of_undefined()
+    }
+    return readers.freeze()
+}
+
+fn marker_options(options JsVal, accepted List<Str>, requirement Str) JsVal {
+    var keys = options.own_keys()
+    if keys.len() == 0 {
+        throw_plain_error("TypeError", "typert-protocol: " + requirement)
+        return JsVal.of_undefined()
+    }
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        if keys.get(i).kind != 0 {
+            throw_plain_error("TypeError", "typert-protocol: " + requirement)
+            return JsVal.of_undefined()
+        }
+        var sk = keys.get(i).str_key.clone()
+        var acc_ok bool = accepted_has(accepted, sk)
+        if !acc_ok {
+            throw_plain_error("TypeError", "typert-protocol: " + requirement)
+            return JsVal.of_undefined()
+        }
+        i = i + 1
+    }
+    if options.find_own_entry_slot(JsKey.str("mode")) >= 0 {
+        var mv = proxy_get(options.share(), JsKey.str("mode"), options.share())
+        if mv.tag() != TAG_STR || mv.as_str() != "stream" {
+            throw_plain_error("TypeError", "typert-protocol: " + requirement)
+            return JsVal.of_undefined()
+        }
+    }
+    var out = JsVal.of_object()
+    var mv2 = proxy_get(options.share(), JsKey.str("mode"), options.share())
+    if mv2.tag() != TAG_UNDEFINED {
+        out.set_str("mode", mv2)
+    }
+    var name_v = proxy_get(options.share(), JsKey.str("name"), options.share())
+    if name_v.tag() != TAG_UNDEFINED {
+        if name_v.tag() != TAG_STR {
+            throw_plain_error("TypeError", "typert-protocol: Remote export name must contain only RPC endpoint segment characters")
+            return JsVal.of_undefined()
+        }
+        validate_name("Remote export name", name_v.as_str())
+        out.set_str("exportName", name_v)
+    }
+    var res_v = proxy_get(options.share(), JsKey.str("resources"), options.share())
+    if res_v.tag() != TAG_UNDEFINED {
+        out.set_str("resources", resource_readers(res_v))
+    }
+    return out
+}
+
+fn read_remote_method_descriptor(prototype JsVal) JsVal {
+    var slot = prototype.find_own_entry_slot(JsKey.str(REMOTE_METHOD_DESCRIPTOR))
+    if slot < 0 {
+        return JsVal.of_undefined()
+    }
+    var descriptor = prototype.prop_own_value(JsKey.str(REMOTE_METHOD_DESCRIPTOR))
+    if is_nullable(descriptor) || descriptor.tag() != TAG_OBJECT {
+        throw_plain_error("TypeError", "typert-protocol: Remote method descriptor must be an object")
+        return JsVal.of_undefined()
+    }
+    var ver = proxy_get(descriptor.share(), JsKey.str("version"), descriptor.share())
+    var ver_ok = false
+    if ver.tag() == TAG_INT && ver.as_int() == 1 {
+        ver_ok = true
+    } else if ver.tag() == TAG_FLOAT && ver.as_f64() == 1.0d {
+        ver_ok = true
+    }
+    if !ver_ok {
+        var ver_str = "invalid"
+        if ver.tag() == TAG_INT {
+            ver_str = int_to_str(ver.as_int())
+        } else if ver.tag() == TAG_STR {
+            ver_str = ver.as_str()
+        } else if ver.tag() == TAG_UNDEFINED {
+            ver_str = "undefined"
+        }
+        throw_plain_error("TypeError", "typert-protocol: unsupported Remote method descriptor version " + ver_str)
+        return JsVal.of_undefined()
+    }
+    var methods = proxy_get(descriptor.share(), JsKey.str("methods"), descriptor.share())
+    if methods.tag() != TAG_ARRAY {
+        throw_plain_error("TypeError", "typert-protocol: Remote method descriptor methods must be an array")
+        return JsVal.of_undefined()
+    }
+    return descriptor
+}
+
+fn int_to_str(v int) Str {
+    if v == 0 {
+        return "0"
+    }
+    var neg = v < 0
+    var cur = v
+    if neg {
+        cur = -v
+    }
+    var digits = ""
+    while cur > 0 {
+        var d = cur % 10
+        digits = char.from_codepoint(48 + d).to(Str) + digits
+        cur = cur / 10
+    }
+    if neg {
+        return "-" + digits
+    }
+    return digits
+}
+
+fn mark(prototype JsVal, method Str, invocation JsVal, options JsVal) void {
+    var descriptor = read_remote_method_descriptor(prototype.share())
+    var marker = JsVal.of_object()
+    marker.set_str("method", JsVal.of_str(method.clone()))
+
+    var exp_v = JsVal.of_undefined()
+    if !is_nullable(options) {
+        exp_v = proxy_get(options.share(), JsKey.str("exportName"), options.share())
+    }
+    if exp_v.tag() == TAG_STR && exp_v.as_str() != method {
+        marker.set_str("exportName", exp_v)
+    }
+
+    var mode_v = JsVal.of_undefined()
+    if !is_nullable(options) {
+        mode_v = proxy_get(options.share(), JsKey.str("mode"), options.share())
+    }
+    if mode_v.tag() != TAG_UNDEFINED {
+        marker.set_str("mode", mode_v)
+    }
+
+    marker.set_str("invocation", clone_inv_marker(invocation.share()))
+
+    var res_v = JsVal.of_undefined()
+    if !is_nullable(options) {
+        res_v = proxy_get(options.share(), JsKey.str("resources"), options.share())
+    }
+    if res_v.tag() != TAG_UNDEFINED {
+        marker.set_str("resources", res_v)
+    }
+    var frozen_marker = marker.freeze()
+
+    var next_methods = JsVal.of_array()
+    if descriptor.tag() == TAG_OBJECT {
+        var existing = proxy_get(descriptor.share(), JsKey.str("methods"), descriptor.share())
+        var i = 0
+        var n = existing.arr_len()
+        while i < n {
+            var candidate = existing.arr_get(i)
+            var cm = proxy_get(candidate.share(), JsKey.str("method"), candidate.share())
+            if cm.tag() == TAG_STR && cm.as_str() == method {
+                var same_exp = opt_str_equal(candidate.share(), frozen_marker.share(), "exportName")
+                var same_mode = opt_str_equal(candidate.share(), frozen_marker.share(), "mode")
+                var c_res = proxy_get(candidate.share(), JsKey.str("resources"), candidate.share())
+                var m_res = proxy_get(frozen_marker.share(), JsKey.str("resources"), frozen_marker.share())
+                var same_res = false
+                if c_res.tag() == TAG_UNDEFINED && m_res.tag() == TAG_UNDEFINED {
+                    same_res = true
+                } else if c_res.tag() != TAG_UNDEFINED && m_res.tag() != TAG_UNDEFINED {
+                    same_res = c_res.same_ref(m_res)
+                }
+                var c_inv = proxy_get(candidate.share(), JsKey.str("invocation"), candidate.share())
+                var inv_ok = same_invocation(c_inv, invocation.share())
+                if same_exp && same_mode && same_res && inv_ok {
+                    return
+                }
+                throw_plain_error("Error", "typert-protocol: Remote method \"" + method + "\" has conflicting invocation markers")
+                return
+            }
+            next_methods.arr_push(candidate)
+            i = i + 1
+        }
+    }
+    next_methods.arr_push(frozen_marker)
+
+    var new_desc = JsVal.of_object()
+    new_desc.set_str("version", JsVal.of_int(1))
+    new_desc.set_str("methods", next_methods.freeze())
+    var _dp = define_data_descriptor(
+        prototype,
+        JsKey.str(REMOTE_METHOD_DESCRIPTOR),
+        new_desc.freeze(),
+        false,
+        false,
+        true
+    )
+}
+
+fn add_marker_initializer(context JsVal, invocation JsVal, options JsVal) void {
+    if is_nullable(context) {
+        throw_plain_error("TypeError", "typert-protocol: Remote decorator context is missing")
+        return
+    }
+    var is_priv = proxy_get(context.share(), JsKey.str("private"), context.share())
+    var is_stat = proxy_get(context.share(), JsKey.str("static"), context.share())
+    var name_v = proxy_get(context.share(), JsKey.str("name"), context.share())
+    var priv_b = is_priv.tag() == TAG_BOOL && is_priv.as_bool()
+    var stat_b = is_stat.tag() == TAG_BOOL && is_stat.as_bool()
+    if priv_b || stat_b || name_v.tag() != TAG_STR {
+        throw_plain_error("TypeError", "typert-protocol: Remote decorators require a public instance method with a string name")
+        return
+    }
+    var istate = JsVal.of_object()
+    istate.set_str("method", name_v)
+    istate.set_str("invocation", invocation)
+    istate.set_str("options", options)
+    var init_cb JsCallable = RemoteProtocolCallable {
+        op: "mark_init",
+        state: istate
+    }
+    var init_fn = register_js_function("initialize", PROTO_FN_REGULAR, false, JsVal.of_undefined(), init_cb)
+    var add_init = proxy_get(context.share(), JsKey.str("addInitializer"), context.share())
+    var args = List<JsVal>.new()
+    args.push(init_fn.move)
+    var _u = invoke_js_function(add_init, context, args)
+}
+
+fn make_remote_decorator(invocation JsVal, options JsVal) JsVal {
+    var dstate = JsVal.of_object()
+    dstate.set_str("invocation", invocation)
+    dstate.set_str("options", options)
+    var cb JsCallable = RemoteProtocolCallable {
+        op: "decorator",
+        state: dstate
+    }
+    return register_js_function("remoteDecorator", PROTO_FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Read Remote markers attached to a live Service's class prototype (`remoteMethods`).
+pub fn remote_methods(service JsVal) JsVal {
+    var proto = js_get_prototype_of(service)
+    if is_nullable(proto) {
+        return JsVal.of_array()
+    }
+    var descriptor = read_remote_method_descriptor(proto)
+    if descriptor.tag() != TAG_OBJECT {
+        return JsVal.of_array()
+    }
+    var existing = proxy_get(descriptor.share(), JsKey.str("methods"), descriptor.share())
+    var out = JsVal.of_array()
+    var i = 0
+    var n = existing.arr_len()
+    while i < n {
+        var src = existing.arr_get(i)
+        var copy = JsVal.of_object()
+        var keys = src.own_enumerable_string_keys()
+        var ki = 0
+        var kn = keys.len()
+        while ki < kn {
+            var k = keys.get(ki).clone()
+            var v = proxy_get(src.share(), JsKey.str(k.clone()), src.share())
+            copy.set_str(k, v)
+            ki = ki + 1
+        }
+        out.arr_push(copy)
+        i = i + 1
+    }
+    return out
+}
+
+fn remote_option_keys() List<Str> {
+    var keys = List<Str>.new()
+    keys.push("name")
+    keys.push("mode")
+    keys.push("resources")
+    return keys
+}
+
+fn remote_scope_option_keys() List<Str> {
+    var keys = List<Str>.new()
+    keys.push("name")
+    keys.push("resources")
+    return keys
+}
+
+fn direct_invocation() JsVal {
+    var inv = JsVal.of_object()
+    inv.set_str("kind", JsVal.of_str("direct"))
+    return inv
+}
+
+/// Mark a public instance method as a direct Remote invocation or construct a parameterized Remote decorator (`Remote`).
+pub fn remote_decorator_call(first JsVal, context JsVal) JsVal {
+    if first.tag() == TAG_STR {
+        var exp_name = first.as_str()
+        validate_name("Remote export name", exp_name.clone())
+        var opts = JsVal.of_object()
+        opts.set_str("exportName", JsVal.of_str(exp_name))
+        return make_remote_decorator(direct_invocation(), opts)
+    }
+    if first.tag() == TAG_OBJECT {
+        var opts = marker_options(
+            first,
+            remote_option_keys(),
+            "Remote options require name, mode: \"stream\", or resources"
+        )
+        return make_remote_decorator(direct_invocation(), opts)
+    }
+    if context.tag() == TAG_UNDEFINED {
+        throw_plain_error("TypeError", "typert-protocol: Remote decorator context is missing")
+        return JsVal.of_undefined()
+    }
+    add_marker_initializer(context, direct_invocation(), JsVal.of_object())
+    return JsVal.of_undefined()
+}
+
+/// Create a decorator for a method resolved from one Remote Scope (`RemoteScope`).
+pub fn remote_scope_decorator(key Str, option JsVal) JsVal {
+    validate_name("Scope key", key.clone())
+    var inv = JsVal.of_object()
+    inv.set_str("kind", JsVal.of_str("context"))
+    inv.set_str("context", JsVal.of_str(key))
+    if option.tag() == TAG_UNDEFINED {
+        return make_remote_decorator(inv, JsVal.of_object())
+    }
+    if option.tag() == TAG_STR {
+        var exp_name = option.as_str()
+        validate_name("Remote export name", exp_name.clone())
+        var opts = JsVal.of_object()
+        opts.set_str("exportName", JsVal.of_str(exp_name))
+        return make_remote_decorator(inv, opts)
+    }
+    if option.tag() != TAG_OBJECT {
+        throw_plain_error("TypeError", "typert-protocol: RemoteScope options require name or resources")
+        return JsVal.of_undefined()
+    }
+    var opts = marker_options(
+        option,
+        remote_scope_option_keys(),
+        "RemoteScope options require name or resources"
+    )
+    return make_remote_decorator(inv, opts)
+}
+
+pub type RemoteProtocolCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "invocation_get" {
+            return JsVal.of_undefined()
+        }
+        if .op == "service_ctor" {
+            var ctx_v = JsVal.of_undefined()
+            if args.len() > 0 {
+                ctx_v = args.get(0).share()
+            }
+            var key_v = JsVal.of_undefined()
+            if args.len() > 1 {
+                key_v = args.get(1).share()
+            }
+            var opts_v = JsVal.of_undefined()
+            if args.len() > 2 {
+                opts_v = args.get(2).share()
+            }
+            var self_obj = Service.construct(this_arg, Context { js_val: ctx_v, root_id: 0 }, key_v.share())
+            var name_v = proxy_get(self_obj.share(), JsKey.str("name"), self_obj.share())
+            var resolved = ""
+            if name_v.tag() == TAG_STR {
+                resolved = name_v.as_str()
+            } else if key_v.tag() == TAG_STR {
+                resolved = key_v.as_str()
+            }
+            var binding = bind_typert_remote(self_obj.share(), resolved, opts_v)
+            var _ok = proxy_set(self_obj.share(), JsKey.str("typertRemote"), binding, self_obj.share())
+            return self_obj
+        }
+        if .op == "decorator" {
+            var ctx_arg = JsVal.of_undefined()
+            if args.len() > 1 {
+                ctx_arg = args.get(1).share()
+            }
+            add_marker_initializer(ctx_arg, .state.get_str("invocation"), .state.get_str("options"))
+            return JsVal.of_undefined()
+        }
+        if .op == "mark_init" {
+            var method_str = .state.get_str("method").as_str()
+            var proto = js_get_prototype_of(this_arg)
+            if is_nullable(proto) {
+                throw_plain_error("TypeError", "typert-protocol: cannot mark Remote method \"" + method_str + "\" on an object without a prototype")
+                return JsVal.of_undefined()
+            }
+            mark(proto, method_str, .state.get_str("invocation"), .state.get_str("options"))
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RemoteProtocolCallable {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}

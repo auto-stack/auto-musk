@@ -1,0 +1,828 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.define_property
+use cosmokit.index.js_get_prototype_of
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.invoke_js_function
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_typert_protocol.index.REMOTE_METHOD_DESCRIPTOR
+use dsh_typert_protocol.index.RemoteProtocolCallable
+use dsh_typert_protocol.index.TypertRemoteService
+use dsh_typert_protocol.index.bind_typert_remote
+use dsh_typert_protocol.index.create_typert_remote_info
+use dsh_typert_protocol.index.is_remote_error_instance
+use dsh_typert_protocol.index.is_remote_json_value
+use dsh_typert_protocol.index.is_remote_uplink_item
+use dsh_typert_protocol.index.is_typert_owned_value
+use dsh_typert_protocol.index.is_typert_remote_method
+use dsh_typert_protocol.index.is_typert_remote_segment
+use dsh_typert_protocol.index.principal_of
+use dsh_typert_protocol.index.remote_decorator_call
+use dsh_typert_protocol.index.remote_error_create
+use dsh_typert_protocol.index.remote_error_of
+use dsh_typert_protocol.index.remote_methods
+use dsh_typert_protocol.index.remote_scope_decorator
+use dsh_typert_protocol.index.typert_owned_value
+use dsh_typert_protocol.index.typert_owned_value_symbol
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+fn bstr(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn jescape(s Str) Str {
+    return "\"" + s + "\""
+}
+
+fn trace_raw(c Str, step int, op Str, fields Str) void {
+    print("TRACE|{\"case\":" + jescape(c) + ",\"step\":" + int_to_text(step) + ",\"op\":" + jescape(op) + "," + fields + "}")
+}
+
+fn int_to_text(v int) Str {
+    if v == 0 { return "0" }
+    var neg = v < 0
+    var cur = v
+    if neg { cur = -v }
+    var digits = ""
+    while cur > 0 {
+        var d = cur % 10
+        digits = char.from_codepoint(48 + d).to(Str) + digits
+        cur = cur / 10
+    }
+    if neg { return "-" + digits }
+    return digits
+}
+
+fn sym_dispose() JsSymbol {
+    return JsSymbol.for_key("Symbol.dispose")
+}
+
+fn call_method(obj JsVal, method Str, args List<JsVal>) JsVal {
+    var fn_v = proxy_get(obj.share(), JsKey.str(method), obj.share())
+    var f_args = List<JsVal>.new()
+    var i = 0
+    while i < args.len() {
+        f_args.push(args.get(i).share())
+        i = i + 1
+    }
+    return invoke_js_function(fn_v, obj, f_args)
+}
+
+fn make_method_ctx(name Str, initializers JsVal) JsVal {
+    var cb JsCallable = SpecCallable { op: "add_init", state: initializers }
+    var add_init = register_js_function("addInitializer", 0, false, JsVal.of_undefined(), cb)
+    var ctx = JsVal.of_object()
+    ctx.set_str("kind", JsVal.of_str("method"))
+    ctx.set_str("name", JsVal.of_str(name))
+    ctx.set_str("static", JsVal.of_bool(false))
+    ctx.set_str("private", JsVal.of_bool(false))
+    ctx.set_str("metadata", JsVal.of_object())
+    ctx.set_str("addInitializer", add_init)
+    return ctx
+}
+
+fn expect_throws_msg(op_fn JsVal, args List<JsVal>) Str {
+    try {
+        var _u = invoke_js_function(op_fn, JsVal.of_undefined(), args)
+    } catch m {
+        var err = take_thrown_val(m)
+        if err.tag() == TAG_OBJECT {
+            var msg_v = proxy_get(err.share(), JsKey.str("message"), err.share())
+            if msg_v.tag() == TAG_STR {
+                return msg_v.as_str()
+            }
+        }
+        if err.tag() == TAG_STR {
+            return err.as_str()
+        }
+    }
+    return ""
+}
+
+pub type SpecCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .op == "inc_release" {
+            var cnt = .state.get_str("count").as_int()
+            .state.set_str("count", JsVal.of_int(cnt + 1))
+            return JsVal.of_undefined()
+        }
+        if .op == "inc_counter" {
+            var key = .state.get_str("key").as_str()
+            var target = .state.get_str("counters")
+            var cur = target.get_str(key).as_int()
+            target.set_str(key, JsVal.of_int(cur + 1))
+            var wrap = JsVal.of_object()
+            wrap.set_str("tag", .state.get_str("tag"))
+            wrap.set_str("optional", .state.get_str("opt_fn"))
+            wrap.set_str("nonoptional", .state.get_str("nonopt_fn"))
+            return wrap
+        }
+        if .op == "ret_opt" {
+            var o = JsVal.of_object()
+            o.set_str("tag", .state.get_str("tag"))
+            o.set_str("opt", JsVal.of_bool(true))
+            return o
+        }
+        if .op == "ret_nonopt" {
+            var o = JsVal.of_object()
+            o.set_str("tag", .state.get_str("tag"))
+            o.set_str("opt", JsVal.of_bool(false))
+            return o
+        }
+        if .op == "get_undef_schema" {
+            var cnt = .state.get_str("missing").as_int()
+            .state.set_str("missing", JsVal.of_int(cnt + 1))
+            return JsVal.of_undefined()
+        }
+        if .op == "get_methods" {
+            var cnt = .state.get_str("gets").as_int()
+            .state.set_str("gets", JsVal.of_int(cnt + 1))
+            return .state.get_str("methods")
+        }
+        if .op == "strict_object" {
+            var shape = JsVal.of_undefined()
+            if args.len() > 0 {
+                shape = args.get(0).share()
+            }
+            var o = JsVal.of_object()
+            o.set_str("kind", JsVal.of_str("strictObject"))
+            o.set_str("shape", shape)
+            return o
+        }
+        if .op == "fake_create" {
+            .state.set_str("len", JsVal.of_int(args.len()))
+            var a = ""
+            var b = "none"
+            var s = ""
+            if args.len() > 0 && args.get(0).tag() == TAG_STR { a = args.get(0).as_str() }
+            if args.len() > 1 && args.get(1).tag() == TAG_STR { b = args.get(1).as_str() }
+            if args.len() > 2 && args.get(2).tag() == TAG_STR { s = args.get(2).as_str() }
+            return JsVal.of_str("created:" + a + ":" + b + ":" + s)
+        }
+        if .op == "reader" {
+            if args.len() > 0 {
+                return args.get(0).share()
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "add_init" {
+            if args.len() > 0 {
+                .state.arr_push(args.get(0).share())
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "call_fn" {
+            return cordis.index.invoke_js_function(.state.share(), JsVal.of_undefined(), args)
+        }
+        if .op == "bind_empty_key" {
+            return bind_typert_remote(JsVal.of_object(), "", JsVal.of_undefined())
+        }
+        if .op == "bind_bad_ns" {
+            var opts = JsVal.of_object()
+            opts.set_str("namespace", JsVal.of_str("api/goals"))
+            return bind_typert_remote(JsVal.of_object(), "goals", opts)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCallable {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+pub type SpecProxyHandler as JsProxyHandler {
+    pub op Str
+    pub state JsVal
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        var is_s bool = prop.is_str()
+        if is_s {
+            var k = prop.str_key.clone()
+            if .op == "undef_schema" && k == "jsonSchema" {
+                var cnt = .state.get_str("missing").as_int()
+                .state.set_str("missing", JsVal.of_int(cnt + 1))
+                return JsVal.of_undefined()
+            }
+            if .op == "spec_methods" && k == "methods" {
+                var cnt = .state.get_str("gets").as_int()
+                .state.set_str("gets", JsVal.of_int(cnt + 1))
+                return .state.get_str("methods")
+            }
+        }
+        return proxy_get(target, prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        return cordis.index.proxy_set(target, prop, value, receiver)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        var is_s bool = prop.is_str()
+        if is_s {
+            var k = prop.str_key.clone()
+            if .op == "undef_schema" && k == "jsonSchema" { return true }
+            if .op == "spec_methods" && k == "methods" { return true }
+        }
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(_target JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = SpecProxyHandler {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return h
+    }
+}
+
+fn make_codec(tag Str, has_schema bool, is_strict bool, counters JsVal) JsVal {
+    var opt_st = JsVal.of_object()
+    opt_st.set_str("tag", JsVal.of_str(tag.clone()))
+    var opt_fn = register_js_function("optional", 0, false, JsVal.of_undefined(), SpecCallable { op: "ret_opt", state: opt_st.share() })
+    var nonopt_fn = register_js_function("nonoptional", 0, false, JsVal.of_undefined(), SpecCallable { op: "ret_nonopt", state: opt_st })
+
+    var c_st = JsVal.of_object()
+    var key = "codecCreates"
+    if is_strict { key = "strictCreates" }
+    c_st.set_str("key", JsVal.of_str(key))
+    c_st.set_str("counters", counters.share())
+    c_st.set_str("tag", JsVal.of_str(tag.clone()))
+    c_st.set_str("opt_fn", opt_fn)
+    c_st.set_str("nonopt_fn", nonopt_fn)
+    var create_fn = register_js_function("create", 0, false, JsVal.of_undefined(), SpecCallable { op: "inc_counter", state: c_st })
+
+    var codec = JsVal.of_object()
+    codec.set_str("mode", JsVal.of_str("strict"))
+    codec.set_str("typeSymbol", JsVal.of_str(tag))
+    codec.set_str("create", create_fn)
+    if has_schema {
+        var sch = JsVal.of_object()
+        sch.set_str("type", JsVal.of_str("string"))
+        codec.set_str("jsonSchema", sch)
+        return codec
+    }
+    var h JsProxyHandler = SpecProxyHandler {
+        op: "undef_schema",
+        state: counters
+    }
+    return create_proxy(codec, h)
+}
+
+fn case_1_v01_error_owned_value_and_principal() void {
+    var c = "case_1_v01_error_owned_value_and_principal"
+    var details = JsVal.of_object()
+    details.set_str("issues", JsVal.of_array())
+    var err = remote_error_create("gateway/bad-request", "request timed out", details, JsVal.of_undefined())
+    var err_inst bool = is_remote_error_instance(err.share())
+
+    var xrealm = JsVal.of_object()
+    xrealm.set_str("isDSHRemoteError", JsVal.of_bool(true))
+    xrealm.set_str("code", JsVal.of_str("gateway/cancelled"))
+    xrealm.set_str("message", JsVal.of_str("aborted"))
+    xrealm.set_str("details", JsVal.of_object())
+    var xid = remote_error_of(xrealm)
+    var xcode = proxy_get(xid.share(), JsKey.str("code"), xid.share()).as_str()
+
+    var bad = JsVal.of_object()
+    bad.set_str("isDSHRemoteError", JsVal.of_str("yes"))
+    bad.set_str("code", JsVal.of_str("gateway/bad-request"))
+    var bad_res = remote_error_of(bad)
+    var null_res = remote_error_of(JsVal.of_null())
+
+    var rel_st = JsVal.of_object()
+    rel_st.set_str("count", JsVal.of_int(0))
+    var rel_fn = register_js_function("rel", 0, false, JsVal.of_undefined(), SpecCallable { op: "inc_release", state: rel_st.share() })
+    var payload = JsVal.of_object()
+    payload.set_str("item", JsVal.of_int(42))
+    var owned = typert_owned_value(payload, rel_fn)
+    var marker_v = proxy_get(owned.share(), JsKey.sym(typert_owned_value_symbol()), owned.share())
+    var is_owned bool = is_typert_owned_value(owned.share())
+    var owned_marker = marker_v.tag() == TAG_BOOL && marker_v.as_bool() && is_owned
+    var item_v = proxy_get(proxy_get(owned.share(), JsKey.str("value"), owned.share()), JsKey.str("item"), owned.share()).as_int()
+
+    var fake_owned = JsVal.of_object()
+    fake_owned.set_prop(JsKey.sym(typert_owned_value_symbol()), JsVal.of_bool(false))
+    var fake_res bool = is_typert_owned_value(fake_owned)
+    var non_owned_false = !fake_res
+
+    var d_fn = proxy_get(owned.share(), JsKey.sym(sym_dispose()), owned.share())
+    var _d1 = cordis.index.invoke_js_function(d_fn.share(), owned.share(), List<JsVal>.new())
+    var _d2 = cordis.index.invoke_js_function(d_fn.share(), owned.share(), List<JsVal>.new())
+    var _d3 = cordis.index.invoke_js_function(d_fn, owned, List<JsVal>.new())
+    var rel_cnt = rel_st.get_str("count").as_int()
+
+    var err_name = proxy_get(err.share(), JsKey.str("name"), err.share()).as_str()
+    var err_code = proxy_get(err.share(), JsKey.str("code"), err.share()).as_str()
+    var invalid_undef = bad_res.tag() == TAG_UNDEFINED && null_res.tag() == TAG_UNDEFINED
+
+    trace_raw(c, 1, "remoteError_and_ownedValue",
+        "\"err_name\":" + jescape(err_name)
+        + ",\"err_code\":" + jescape(err_code)
+        + ",\"err_inst\":" + bstr(err_inst)
+        + ",\"structural_code\":" + jescape(xcode)
+        + ",\"invalid_is_undef\":" + bstr(invalid_undef)
+        + ",\"owned_marker\":" + bstr(owned_marker)
+        + ",\"owned_val_item\":" + int_to_text(item_v)
+        + ",\"non_owned_false\":" + bstr(non_owned_false)
+        + ",\"dispose_releases\":" + int_to_text(rel_cnt)
+    )
+
+    var owner_p = JsVal.of_object()
+    owner_p.set_str("kind", JsVal.of_str("owner"))
+    var owner_peer = JsVal.of_object()
+    owner_peer.set_str("principal", owner_p)
+    var owner_inv = JsVal.of_object()
+    owner_inv.set_str("peer", owner_peer)
+
+    var rem_p = JsVal.of_object()
+    rem_p.set_str("kind", JsVal.of_str("external-session"))
+    rem_p.set_str("deviceId", JsVal.of_str("dev-9"))
+    var rem_peer = JsVal.of_object()
+    rem_peer.set_str("principal", rem_p)
+    var rem_inv = JsVal.of_object()
+    rem_inv.set_str("peer", rem_peer)
+
+    var undef_r = principal_of(JsVal.of_undefined())
+    var owner_r = principal_of(owner_inv)
+    var rem_r = principal_of(rem_inv)
+    var rkind = proxy_get(rem_r.share(), JsKey.str("kind"), rem_r.share()).as_str()
+    var rdev = proxy_get(rem_r.share(), JsKey.str("deviceId"), rem_r.share()).as_str()
+
+    trace_raw(c, 2, "principalOf",
+        "\"undef_is_undef\":" + bstr(undef_r.tag() == TAG_UNDEFINED)
+        + ",\"owner_is_undef\":" + bstr(owner_r.tag() == TAG_UNDEFINED)
+        + ",\"remote_kind\":" + jescape(rkind)
+        + ",\"remote_device_id\":" + jescape(rdev)
+    )
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_json_value_and_uplink_item() void {
+    var c = "case_2_v02_json_value_and_uplink_item"
+
+    var arr_ok = JsVal.of_array()
+    arr_ok.arr_push(JsVal.of_int(1))
+    arr_ok.arr_push(JsVal.of_bool(false))
+    arr_ok.arr_push(JsVal.of_null())
+    arr_ok.arr_push(JsVal.of_str("a"))
+    var plain = JsVal.of_object()
+    plain.set_str("ok", JsVal.of_bool(true))
+    plain.set_str("count", JsVal.of_int(0))
+    plain.set_str("msg", JsVal.of_str("hi"))
+    plain.set_str("arr", arr_ok)
+
+    var shared_obj = JsVal.of_object()
+    shared_obj.set_str("x", JsVal.of_int(1))
+    var diamond = JsVal.of_object()
+    diamond.set_str("a", shared_obj.share())
+    diamond.set_str("b", shared_obj)
+
+    var null_proto = JsVal.of_object_null_proto()
+    null_proto.set_str("k", JsVal.of_str("v"))
+
+    var nested_nz = JsVal.of_object()
+    nested_nz.set_str("n", JsVal.of_neg_zero())
+
+    var undef_arr = JsVal.of_array()
+    undef_arr.arr_push(JsVal.of_int(1))
+    undef_arr.arr_push(JsVal.of_undefined())
+
+    var sparse = JsVal.of_sparse_array(3)
+    var cyc = JsVal.of_object()
+    cyc.set_str("self", cyc.share())
+
+    var sym_obj = JsVal.of_object()
+    sym_obj.set_prop(JsKey.sym(JsSymbol.unique("k")), JsVal.of_int(1))
+
+    var non_enum = JsVal.of_object()
+    var _dp = define_property(non_enum.share(), JsKey.str("hidden"), JsVal.of_int(1))
+
+    var parent_p = JsVal.of_object()
+    parent_p.set_str("inherited", JsVal.of_int(1))
+    var custom_proto = JsVal.of_object_with_proto(parent_p)
+    var arr_proto_obj = JsVal.of_object_with_proto(js_get_prototype_of(JsVal.of_array()))
+    var regexp_obj = JsVal.of_regexp("a", "")
+
+    var date_obj = JsVal.of_date(0)
+
+    var plain_ok bool = is_remote_json_value(plain)
+    var diamond_ok bool = is_remote_json_value(diamond)
+    var null_proto_ok bool = is_remote_json_value(null_proto)
+    var nz_res bool = is_remote_json_value(JsVal.of_neg_zero())
+    var nan_res bool = is_remote_json_value(JsVal.of_nan())
+    var inf_res bool = is_remote_json_value(JsVal.of_pos_inf())
+    var nnz_res bool = is_remote_json_value(nested_nz)
+    var uarr_res bool = is_remote_json_value(undef_arr)
+    var sp_res bool = is_remote_json_value(sparse)
+    var apo_res bool = is_remote_json_value(arr_proto_obj)
+    var re_res bool = is_remote_json_value(regexp_obj)
+    var cyc_res bool = is_remote_json_value(cyc)
+    var sym_res bool = is_remote_json_value(sym_obj)
+    var ne_res bool = is_remote_json_value(non_enum)
+    var cp_res bool = is_remote_json_value(custom_proto)
+    var dt_res bool = is_remote_json_value(date_obj)
+
+    trace_raw(c, 1, "isRemoteJsonValue",
+        "\"plain_ok\":" + bstr(plain_ok)
+        + ",\"diamond_ok\":" + bstr(diamond_ok)
+        + ",\"null_proto_ok\":" + bstr(null_proto_ok)
+        + ",\"neg_zero_false\":" + bstr(!nz_res)
+        + ",\"nan_false\":" + bstr(!nan_res)
+        + ",\"inf_false\":" + bstr(!inf_res)
+        + ",\"nested_neg_zero_false\":" + bstr(!nnz_res)
+        + ",\"undef_elem_false\":" + bstr(!uarr_res)
+        + ",\"sparse_false\":" + bstr(!sp_res)
+        + ",\"array_proto_obj_false\":" + bstr(!apo_res)
+        + ",\"regexp_false\":" + bstr(!re_res)
+        + ",\"cycle_false\":" + bstr(!cyc_res)
+        + ",\"sym_key_false\":" + bstr(!sym_res)
+        + ",\"non_enum_false\":" + bstr(!ne_res)
+        + ",\"custom_proto_false\":" + bstr(!cp_res)
+        + ",\"date_false\":" + bstr(!dt_res)
+    )
+
+    var obj1 = JsVal.of_object()
+    obj1.set_str("ok", JsVal.of_int(1))
+    var u1 = JsVal.of_array()
+    u1.arr_push(JsVal.of_undefined())
+
+    var up_undef bool = is_remote_uplink_item(JsVal.of_undefined())
+    var up_obj bool = is_remote_uplink_item(obj1)
+    var up_u1 bool = is_remote_uplink_item(u1)
+    var up_nan bool = is_remote_uplink_item(JsVal.of_nan())
+    var up_nz bool = is_remote_uplink_item(JsVal.of_neg_zero())
+
+    trace_raw(c, 2, "isRemoteUplinkItem",
+        "\"top_undef_ok\":" + bstr(up_undef)
+        + ",\"obj_ok\":" + bstr(up_obj)
+        + ",\"nested_undef_false\":" + bstr(!up_u1)
+        + ",\"nan_false\":" + bstr(!up_nan)
+        + ",\"neg_zero_false\":" + bstr(!up_nz)
+    )
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_remote_info_lazy_input_and_invoke() void {
+    var c = "case_3_v03_remote_info_lazy_input_and_invoke"
+    var counters = JsVal.of_object()
+    counters.set_str("gets", JsVal.of_int(0))
+    counters.set_str("codecCreates", JsVal.of_int(0))
+    counters.set_str("strictCreates", JsVal.of_int(0))
+    counters.set_str("missing", JsVal.of_int(0))
+
+    var p0 = JsVal.of_object()
+    p0.set_str("name", JsVal.of_str("title"))
+    p0.set_str("source", JsVal.of_str("json"))
+    p0.set_str("optional", JsVal.of_bool(false))
+    p0.set_str("acceptsUndefined", JsVal.of_bool(false))
+    p0.set_str("description", JsVal.of_str("Goal title"))
+    p0.set_str("codec", make_codec("loose-title", false, false, counters.share()))
+    p0.set_str("strictCodec", make_codec("strict-title", true, true, counters.share()))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("name", JsVal.of_str("noteArg"))
+    p1.set_str("wire", JsVal.of_str("note"))
+    p1.set_str("source", JsVal.of_str("json"))
+    p1.set_str("optional", JsVal.of_bool(true))
+    p1.set_str("acceptsUndefined", JsVal.of_bool(true))
+    p1.set_str("codec", make_codec("loose-note", true, false, counters.share()))
+    p1.set_str("strictCodec", make_codec("strict-note", true, true, counters.share()))
+
+    var p_arr = JsVal.of_array()
+    p_arr.arr_push(p0)
+    p_arr.arr_push(p1)
+
+    var r_sch = JsVal.of_object()
+    r_sch.set_str("type", JsVal.of_str("string"))
+    var res0 = JsVal.of_object()
+    res0.set_str("mode", JsVal.of_str("strict"))
+    res0.set_str("typeSymbol", JsVal.of_str("string"))
+    res0.set_str("description", JsVal.of_str("Created goal id"))
+    res0.set_str("jsonSchema", r_sch)
+
+    var inv0 = JsVal.of_object()
+    inv0.set_str("kind", JsVal.of_str("direct"))
+    var cancel0 = JsVal.of_object()
+    cancel0.set_str("kind", JsVal.of_str("abort-signal"))
+
+    var def0 = JsVal.of_object()
+    def0.set_str("mode", JsVal.of_str("unary"))
+    def0.set_str("invocation", inv0)
+    def0.set_str("cancellation", cancel0)
+    def0.set_str("parameters", p_arr)
+    def0.set_str("result", res0)
+
+    var inv1 = JsVal.of_object()
+    inv1.set_str("kind", JsVal.of_str("context"))
+    inv1.set_str("context", JsVal.of_str("metaFixture"))
+    var def1 = JsVal.of_object()
+    def1.set_str("mode", JsVal.of_str("unary"))
+    def1.set_str("invocation", inv1)
+    def1.set_str("parameters", JsVal.of_array())
+    def1.set_str("result", make_codec("ctx-res", true, false, counters.share()))
+
+    var raw_methods = JsVal.of_object()
+    raw_methods.set_str("goals/create", def0)
+    raw_methods.set_str("goals/watch", def1)
+
+    var raw_spec_target = JsVal.of_object()
+    raw_spec_target.set_str("package", JsVal.of_str("@test/demo"))
+    counters.set_str("methods", raw_methods)
+
+    var spec_handler JsProxyHandler = SpecProxyHandler {
+        op: "spec_methods",
+        state: counters.share()
+    }
+    var raw_spec = create_proxy(raw_spec_target, spec_handler)
+
+    var zod = JsVal.of_object()
+    zod.set_str("strictObject", register_js_function("strictObject", 0, false, JsVal.of_undefined(), SpecCallable { op: "strict_object", state: JsVal.of_undefined() }))
+
+    var info = create_typert_remote_info(raw_spec, zod)
+    var obj_proto = js_get_prototype_of(JsVal.of_object())
+    var info_proto = js_get_prototype_of(info.share())
+    var is_obj_proto bool = info_proto.same_ref(obj_proto)
+    var proto_not_obj = !is_obj_proto
+
+    var pkg = proxy_get(info.share(), JsKey.str("package"), info.share()).as_str()
+    var lazy_before = counters.get_str("gets").as_int()
+
+    var descs = proxy_get(info.share(), JsKey.str("descriptors"), info.share())
+    var d0 = descs.arr_get(0)
+    var d1 = descs.arr_get(1)
+    var gets_after = counters.get_str("gets").as_int()
+    var desc_count = descs.arr_len()
+
+    var methods_map = proxy_get(info.share(), JsKey.str("methods"), info.share())
+    var method = proxy_get(methods_map.share(), JsKey.str("goals/create"), methods_map.share())
+    var is_dm bool = is_typert_remote_method(method.share())
+    var is_d1 bool = is_typert_remote_method(d1)
+
+    var opts_false = JsVal.of_object()
+    opts_false.set_str("strict", JsVal.of_bool(false))
+    var opts_true = JsVal.of_object()
+    opts_true.set_str("strict", JsVal.of_bool(true))
+
+    var in_def = call_method(method.share(), "input", List<JsVal>.new())
+    var l_args = List<JsVal>.new()
+    l_args.push(opts_false)
+    var in_loose = call_method(method.share(), "input", l_args)
+    var s_args = List<JsVal>.new()
+    s_args.push(opts_true.share())
+    var in_strict = call_method(method.share(), "input", s_args)
+    var s_args2 = List<JsVal>.new()
+    s_args2.push(opts_true)
+    var in_strict2 = call_method(method.share(), "input", s_args2)
+
+    var strict_creates_before = counters.get_str("strictCreates").as_int()
+    var built = call_method(in_strict.share(), "create", List<JsVal>.new())
+    var _built2 = call_method(in_strict.share(), "create", List<JsVal>.new())
+    var strict_creates_after = counters.get_str("strictCreates").as_int()
+    var shape = proxy_get(built.share(), JsKey.str("shape"), built.share())
+    var title_opt = proxy_get(proxy_get(shape.share(), JsKey.str("title"), shape.share()), JsKey.str("opt"), shape.share()).as_bool()
+    var note_opt = proxy_get(proxy_get(shape.share(), JsKey.str("note"), shape.share()), JsKey.str("opt"), shape.share()).as_bool()
+
+    var d0_res = proxy_get(d0.share(), JsKey.str("result"), d0.share())
+    var d0_js = proxy_get(d0_res.share(), JsKey.str("jsonSchema"), d0_res.share())
+    var res_desc = proxy_get(d0_js.share(), JsKey.str("description"), d0_js.share()).as_str()
+    var missing_err = proxy_get(in_def.share(), JsKey.str("jsonSchemaError"), in_def.share()).as_str()
+
+    var sc_same bool = in_def.same_ref(in_loose)
+    var diff_strict bool = in_def.same_ref(in_strict)
+    var st_same bool = in_strict.same_ref(in_strict2)
+
+    trace_raw(c, 1, "remoteInfo_lazy_and_cache",
+        "\"proto_not_obj\":" + bstr(proto_not_obj)
+        + ",\"pkg\":" + jescape(pkg)
+        + ",\"lazy_gets_before_desc\":" + int_to_text(lazy_before)
+        + ",\"gets_after_desc\":" + int_to_text(gets_after)
+        + ",\"desc_count\":" + int_to_text(desc_count)
+        + ",\"is_direct_method\":" + bstr(is_dm)
+        + ",\"is_ctx_not_method\":" + bstr(is_d1)
+        + ",\"non_strict_cached\":" + bstr(sc_same)
+        + ",\"strict_differs\":" + bstr(!diff_strict)
+        + ",\"strict_cached\":" + bstr(st_same)
+        + ",\"strict_creates_before_build\":" + int_to_text(strict_creates_before)
+        + ",\"strict_creates_after_two_calls\":" + int_to_text(strict_creates_after)
+        + ",\"title_opt\":" + bstr(title_opt)
+        + ",\"note_opt\":" + bstr(note_opt)
+        + ",\"res_desc\":" + jescape(res_desc)
+        + ",\"missing_schema_err\":" + jescape(missing_err)
+    )
+
+    var cap_st = JsVal.of_object()
+    cap_st.set_str("len", JsVal.of_int(0))
+    var create_impl = register_js_function("create", 0, false, JsVal.of_undefined(), SpecCallable { op: "fake_create", state: cap_st.share() })
+    var goals_ns = JsVal.of_object()
+    goals_ns.set_str("create", create_impl)
+    var fake_remote = JsVal.of_object()
+    fake_remote.set_str("goals", goals_ns)
+
+    var named_in = JsVal.of_object()
+    named_in.set_str("note", JsVal.of_str("n1"))
+    named_in.set_str("title", JsVal.of_str("t1"))
+    var inv_args = List<JsVal>.new()
+    inv_args.push(fake_remote)
+    inv_args.push(named_in)
+    inv_args.push(JsVal.of_str("sig-9"))
+    var inv_out = call_method(method, "invoke", inv_args).as_str()
+    var arg_cnt = cap_st.get_str("len").as_int()
+
+    trace_raw(c, 2, "remoteInfo_invoke",
+        "\"invoke_result\":" + jescape(inv_out)
+        + ",\"arg_count\":" + int_to_text(arg_cnt)
+    )
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_decorators_bindings_and_invocation_accessor() void {
+    var c = "case_4_v04_decorators_bindings_and_invocation_accessor"
+
+    var sv1 bool = is_typert_remote_segment("goals")
+    var sv2 bool = is_typert_remote_segment("a.b_c$1-d")
+    var seg_valid = sv1 && sv2
+    var sd1 bool = is_typert_remote_segment(".")
+    var sd2 bool = is_typert_remote_segment("..")
+    var sd3 bool = is_typert_remote_segment("")
+    var seg_dot_false = !sd1 && !sd2 && !sd3
+    var ss1 bool = is_typert_remote_segment("a/b")
+    var ss2 bool = is_typert_remote_segment("a b")
+    var seg_slash_false = !ss1 && !ss2
+
+    var svc_proto = JsVal.of_object()
+    var svc = JsVal.of_object_with_proto(svc_proto.share())
+    var inits = JsVal.of_array()
+
+    var dec0 = remote_decorator_call(JsVal.of_str("execute"), JsVal.of_undefined())
+    var d0a = List<JsVal>.new()
+    d0a.push(JsVal.of_undefined())
+    d0a.push(make_method_ctx("run", inits.share()))
+    var _u0 = cordis.index.invoke_js_function(dec0, JsVal.of_undefined(), d0a)
+
+    var stream_opts = JsVal.of_object()
+    stream_opts.set_str("mode", JsVal.of_str("stream"))
+    var dec1 = remote_decorator_call(stream_opts, JsVal.of_undefined())
+    var d1a = List<JsVal>.new()
+    d1a.push(JsVal.of_undefined())
+    d1a.push(make_method_ctx("follow", inits.share()))
+    var _u1 = cordis.index.invoke_js_function(dec1, JsVal.of_undefined(), d1a)
+
+    var dec2 = remote_scope_decorator("metaFixture", JsVal.of_str("inspect"))
+    var d2a = List<JsVal>.new()
+    d2a.push(JsVal.of_undefined())
+    d2a.push(make_method_ctx("scoped", inits.share()))
+    var _u2 = cordis.index.invoke_js_function(dec2, JsVal.of_undefined(), d2a)
+
+    var res_map = JsVal.of_object()
+    res_map.set_str("doc", register_js_function("doc", 0, false, JsVal.of_undefined(), SpecCallable { op: "reader", state: JsVal.of_undefined() }))
+    var guard_opts = JsVal.of_object()
+    guard_opts.set_str("resources", res_map)
+    var dec3 = remote_scope_decorator("metaFixture", guard_opts)
+    var d3a = List<JsVal>.new()
+    d3a.push(JsVal.of_undefined())
+    d3a.push(make_method_ctx("guarded", inits.share()))
+    var _u3 = cordis.index.invoke_js_function(dec3, JsVal.of_undefined(), d3a)
+
+    var ii = 0
+    while ii < inits.arr_len() {
+        var init_fn = inits.arr_get(ii)
+        var _iu = cordis.index.invoke_js_function(init_fn, svc.share(), List<JsVal>.new())
+        ii = ii + 1
+    }
+
+    var dk = JsKey.str(REMOTE_METHOD_DESCRIPTOR)
+    var dk2 = JsKey.str(REMOTE_METHOD_DESCRIPTOR)
+    var dk3 = JsKey.str(REMOTE_METHOD_DESCRIPTOR)
+    var dk4 = JsKey.str(REMOTE_METHOD_DESCRIPTOR)
+    var desc_cfg = svc_proto.prop_configurable(dk)
+    var desc_enum = svc_proto.prop_enumerable(dk2)
+    var desc_writable = svc_proto.prop_writable(dk3)
+    var desc_val = svc_proto.prop_own_value(dk4)
+    var desc_ver = proxy_get(desc_val.share(), JsKey.str("version"), desc_val.share()).as_int()
+
+    var markers = remote_methods(svc.share())
+    var m0 = markers.arr_get(0)
+    var m1 = markers.arr_get(1)
+    var m2 = markers.arr_get(2)
+    var m3 = markers.arr_get(3)
+
+    // Idempotent re-decoration
+    var idem_inits = JsVal.of_array()
+    var dec_idem = remote_decorator_call(JsVal.of_str("execute"), JsVal.of_undefined())
+    var ia = List<JsVal>.new()
+    ia.push(JsVal.of_undefined())
+    ia.push(make_method_ctx("run", idem_inits.share()))
+    var _ui = cordis.index.invoke_js_function(dec_idem, JsVal.of_undefined(), ia)
+    var _ui2 = cordis.index.invoke_js_function(idem_inits.arr_get(0), svc.share(), List<JsVal>.new())
+    var idem_ok = remote_methods(svc.share()).arr_len() == 4
+
+    // Conflicting re-decoration
+    var conf_inits = JsVal.of_array()
+    var dec_conf = remote_decorator_call(JsVal.of_str("other"), JsVal.of_undefined())
+    var ca = List<JsVal>.new()
+    ca.push(JsVal.of_undefined())
+    ca.push(make_method_ctx("run", conf_inits.share()))
+    var _uc = cordis.index.invoke_js_function(dec_conf, JsVal.of_undefined(), ca)
+    var conf_init_fn = conf_inits.arr_get(0)
+    var conf_msg = ""
+    try {
+        var _conf_u = cordis.index.invoke_js_function(conf_init_fn, svc.share(), List<JsVal>.new())
+    } catch cm {
+        var conf_err = take_thrown_val(cm)
+        if conf_err.tag() == TAG_OBJECT {
+            conf_msg = proxy_get(conf_err.share(), JsKey.str("message"), conf_err.share()).as_str()
+        }
+    }
+    var m0_exp = proxy_get(m0.share(), JsKey.str("exportName"), m0.share()).as_str()
+    var m1_mode = proxy_get(m1.share(), JsKey.str("mode"), m1.share()).as_str()
+    var m2_inv = proxy_get(m2.share(), JsKey.str("invocation"), m2.share())
+    var m2_ctx = proxy_get(m2_inv.share(), JsKey.str("context"), m2_inv.share()).as_str()
+    var m3_res = proxy_get(m3.share(), JsKey.str("resources"), m3.share())
+    var m3_doc = proxy_get(m3_res.share(), JsKey.str("doc"), m3_res.share())
+    var m3_has_reader = m3_doc.tag() == TAG_FUNC
+
+    trace_raw(c, 1, "decorators_and_descriptor",
+        "\"seg_valid\":" + bstr(seg_valid)
+        + ",\"seg_dot_false\":" + bstr(seg_dot_false)
+        + ",\"seg_slash_false\":" + bstr(seg_slash_false)
+        + ",\"desc_cfg\":" + bstr(desc_cfg)
+        + ",\"desc_enum\":" + bstr(!desc_enum)
+        + ",\"desc_writable\":" + bstr(!desc_writable)
+        + ",\"desc_version\":" + int_to_text(desc_ver)
+        + ",\"marker_count\":" + int_to_text(markers.arr_len())
+        + ",\"m0_export\":" + jescape(m0_exp)
+        + ",\"m1_mode\":" + jescape(m1_mode)
+        + ",\"m2_ctx\":" + jescape(m2_ctx)
+        + ",\"m3_has_reader\":" + bstr(m3_has_reader)
+        + ",\"idempotent_ok\":" + bstr(idem_ok)
+        + ",\"conflict_threw\":" + bstr(conf_msg == "typert-protocol: Remote method \"run\" has conflicting invocation markers")
+    )
+
+    var root = Context.new()
+    var ts_opts = JsVal.of_object()
+    ts_opts.set_str("namespace", JsVal.of_str("rpc.goals"))
+    var ts = TypertRemoteService.create(Context { js_val: root.js_val.share(), root_id: root.root_id }, "goals", ts_opts)
+    var inv_val = root.get_prop("invocation")
+    var props_js = proxy_get(proxy_get(root.js_val.share(), JsKey.str("reflect"), root.js_val.share()), JsKey.str("props"), root.js_val.share())
+    var root_has_inv = props_js.find_own_entry_slot(JsKey.str("invocation")) >= 0
+
+    var plain_ctx = JsVal.of_object()
+    var plain_target = JsVal.of_object()
+    plain_target.set_str("ctx", plain_ctx.share())
+    var plain_bound = bind_typert_remote(plain_target, "plain", JsVal.of_undefined())
+    var plain_no_inv = plain_ctx.find_own_entry_slot(JsKey.str("invocation")) < 0 && proxy_get(plain_bound.share(), JsKey.str("namespace"), plain_bound.share()).as_str() == "plain"
+
+    var bad_k_fn = register_js_function("bk", 0, false, JsVal.of_undefined(), SpecCallable { op: "bind_empty_key", state: JsVal.of_undefined() })
+    var bad_ns_fn = register_js_function("bn", 0, false, JsVal.of_undefined(), SpecCallable { op: "bind_bad_ns", state: JsVal.of_undefined() })
+    var bk_msg = expect_throws_msg(bad_k_fn, List<JsVal>.new())
+    var bn_msg = expect_throws_msg(bad_ns_fn, List<JsVal>.new())
+
+    trace_raw(c, 2, "bindTypertRemote_and_TypertRemoteService",
+        "\"root_has_inv_prop\":" + bstr(root_has_inv)
+        + ",\"invocation_outside_undef\":" + bstr(inv_val.tag() == TAG_UNDEFINED)
+        + ",\"bound_key\":" + jescape(proxy_get(ts.typert_remote.share(), JsKey.str("serviceKey"), ts.typert_remote.share()).as_str())
+        + ",\"bound_ns\":" + jescape(proxy_get(ts.typert_remote.share(), JsKey.str("namespace"), ts.typert_remote.share()).as_str())
+        + ",\"plain_no_inv\":" + bstr(plain_no_inv)
+        + ",\"bad_key_threw\":" + bstr(bk_msg == "typert-protocol: service key must contain only RPC endpoint segment characters")
+        + ",\"bad_ns_threw\":" + bstr(bn_msg == "typert-protocol: namespace must contain only RPC endpoint segment characters")
+    )
+    print("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_error_owned_value_and_principal()
+    case_2_v02_json_value_and_uplink_item()
+    case_3_v03_remote_info_lazy_input_and_invoke()
+    case_4_v04_decorators_bindings_and_invocation_accessor()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}
