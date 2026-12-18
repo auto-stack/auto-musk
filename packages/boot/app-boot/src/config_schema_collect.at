@@ -1,0 +1,680 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/config-schema/collect` mirrored from
+// `packages/boot/app-boot/src/config-schema/collect.ts` (blob 4bd1e7a40beac4255fb2c457451db9d9258c40dd)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use loader.index.EntryGroup
+use loader.index.ModuleLoader
+use loader.index.entry_group_key
+use loader.index.is_js_expr
+use loader.index.unwrap_exports
+use group.index.Group
+use include.index.Include
+use include.index.apply_entry_patches
+use include.index.yaml_load_entry_list
+use config_schema_document.build_config_schema_document
+use config_schema_native.is_native_config_schema
+use profile_resolution_legacy_links.vfs_dirname
+use profile_resolution_legacy_links.vfs_extname
+use profile_resolution_legacy_links.vfs_file_url_to_path
+use profile_resolution_legacy_links.vfs_join
+use profile_resolution_legacy_links.vfs_path_to_file_url
+use profile_resolution_legacy_links.vfs_read_text
+use profile_resolution_legacy_links.vfs_realpath_js
+use profile_resolution_legacy_links.vfs_resolve_url
+use profile_resolution_resolver.install_runtime_interception
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn is_object_like(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_OBJECT || t == JS_FUNC || t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn is_record(v JsVal) bool {
+    return v.tag() == JS_OBJECT
+}
+
+fn str_starts_with(s Str, prefix Str) bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn err_code_of(err JsVal) Str {
+    if err.tag() == JS_OBJECT {
+        var cv = err.prop_own_value(JsKey.str("code"))
+        if cv.tag() == JS_STR {
+            return cv.as_str()
+        }
+    }
+    return ""
+}
+
+fn err_msg_of(err JsVal) Str {
+    if err.tag() == JS_OBJECT {
+        var mv = err.prop_own_value(JsKey.str("message"))
+        if mv.tag() == JS_STR {
+            return mv.as_str()
+        }
+    }
+    if err.tag() == JS_STR {
+        return err.as_str()
+    }
+    return "Error"
+}
+
+fn await_settled(p JsVal) JsVal {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    if st == 1 {
+        return promise_value(p)
+    }
+    if st == 2 {
+        throw_js_val(promise_reason(p))
+    }
+    return p
+}
+
+fn format_percent_c(tmpl Str, args List<JsVal>) Str {
+    var out = ""
+    var n = tmpl.len()
+    var i = 0
+    var ai = 1
+    while i < n {
+        if i + 1 < n && tmpl.slice(i, i + 2).to(Str) == "%C" {
+            var val = JsVal.of_undefined()
+            if ai < args.len() {
+                val = args.get(ai).share()
+            }
+            ai = ai + 1
+            out = out + js_json_stringify(val)
+            i = i + 2
+        } else {
+            out = out + tmpl.slice(i, i + 1).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+type CollectWarnCallable as JsCallable {
+    pub path Str
+    pub diags JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CollectWarnCallable { path: .path.clone(), diags: .diags.share() }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        var tmpl = ""
+        if args.len() > 0 && args.get(0).tag() == JS_STR {
+            tmpl = args.get(0).as_str()
+        }
+        var d = JsVal.of_object()
+        d.set_str("level", JsVal.of_str("warning"))
+        d.set_str("path", JsVal.of_str(.path.clone()))
+        d.set_str("message", JsVal.of_str(format_percent_c(tmpl, args)))
+        .diags.arr_push(d)
+        return JsVal.of_undefined()
+    }
+}
+
+fn config_of(plugin JsVal) JsVal {
+    if !is_object_like(plugin.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(plugin.share(), JsKey.str("Config"), plugin.share())
+}
+
+fn validate_metadata(row JsVal) void {
+    var id_v = proxy_get(row.share(), JsKey.str("id"), row.share())
+    if id_v.tag() != JS_UNDEFINED && id_v.tag() != JS_STR {
+        throw_plain_error("Error", "id must be a literal string")
+    }
+    var nm_v = proxy_get(row.share(), JsKey.str("name"), row.share())
+    if nm_v.tag() != JS_UNDEFINED && nm_v.tag() != JS_STR {
+        throw_plain_error("Error", "name must be a literal string")
+    }
+    var grp_v = proxy_get(row.share(), JsKey.str("group"), row.share())
+    if grp_v.tag() != JS_UNDEFINED && grp_v.tag() != JS_NULL && grp_v.tag() != JS_BOOL {
+        throw_plain_error("Error", "group must be a literal boolean or null")
+    }
+}
+
+fn validate_entry(val JsVal) void {
+    if !is_record(val.share()) || val.prop_own_value(JsKey.str("name")).tag() != JS_STR {
+        throw_plain_error("Error", "each entry must be a mapping with a literal plugin name")
+    }
+    validate_metadata(val)
+}
+
+fn entry_list(val JsVal) JsVal {
+    if val.tag() == JS_UNDEFINED {
+        throw_plain_error("Error", "entry list config is missing")
+    }
+    if !is_arr_val(val.share()) {
+        throw_plain_error("Error", "expected a literal entry list; config expressions are not evaluated")
+    }
+    return val
+}
+
+fn include_patches(val JsVal) JsVal {
+    if val.tag() == JS_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    if !is_arr_val(val.share()) {
+        throw_plain_error("Error", "include patches must be a literal patch list; config expressions are not evaluated")
+    }
+    var i = 0
+    while i < val.arr_len() {
+        var patch = val.arr_get(i)
+        if !is_record(patch.share()) || is_js_expr(patch.share()) {
+            throw_plain_error("Error", "include patches must be literal mappings; config expressions are not evaluated")
+        }
+        validate_metadata(patch.share())
+        var ins = patch.prop_own_value(JsKey.str("insert"))
+        if ins.tag() != JS_UNDEFINED {
+            var _el = entry_list(ins)
+        }
+        i = i + 1
+    }
+    return val
+}
+
+fn set_ancestor(ancestors List<Str>, path Str) void {
+    var i = 0
+    while i < ancestors.len() {
+        if ancestors.get(i).clone() == path {
+            return
+        }
+        i = i + 1
+    }
+    ancestors.push(path.clone())
+}
+
+fn has_ancestor(ancestors List<Str>, path Str) bool {
+    var i = 0
+    while i < ancestors.len() {
+        if ancestors.get(i).clone() == path {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn delete_ancestor(ancestors List<Str>, path Str) void {
+    var i = ancestors.len() - 1
+    while i >= 0 {
+        if ancestors.get(i).clone() == path {
+            var _d = ancestors.remove(i)
+        }
+        i = i - 1
+    }
+}
+
+fn dir_base_url_for_file(filename Str) Str {
+    return vfs_path_to_file_url(vfs_dirname(filename)) + "/"
+}
+
+fn detect_carrier(plugin JsVal, base_url Str, loader JsVal, group_ctor JsVal, include_ctor JsVal, carrier_keys List<Str>, carrier_vals List<JsVal>) JsVal {
+    if plugin.same_ref(group_ctor.share()) {
+        return JsVal.of_str("group")
+    }
+    if plugin.same_ref(include_ctor.share()) {
+        return JsVal.of_str("include")
+    }
+    if !is_object_like(plugin.share()) {
+        return JsVal.of_undefined()
+    }
+    var eg_mark = proxy_get(plugin.share(), JsKey.sym(entry_group_key()), plugin.share())
+    if eg_mark.is_falsy() {
+        return JsVal.of_undefined()
+    }
+    var found_idx = -1
+    var i = 0
+    while i < carrier_keys.len() {
+        if carrier_keys.get(i).clone() == base_url {
+            found_idx = i
+            break
+        }
+        i = i + 1
+    }
+    var resolved = JsVal.of_undefined()
+    if found_idx >= 0 {
+        resolved = carrier_vals.get(found_idx).share()
+    } else {
+        var nat_g = JsVal.of_undefined()
+        var nat_i = JsVal.of_undefined()
+        var imp_fn = proxy_get(loader.share(), JsKey.str("import"), loader.share())
+        if imp_fn.tag() == JS_FUNC {
+            try {
+                var gargs = List<JsVal>.new()
+                gargs.push(JsVal.of_str("@deepseek-ai/cordis-plugin-group"))
+                gargs.push(JsVal.of_str(base_url.clone()))
+                gargs.push(JsVal.of_object())
+                nat_g = unwrap_exports(await_settled(proxy_apply(imp_fn.share(), loader.share(), gargs)))
+            } catch err_g {
+                var _tg = take_thrown_val(err_g.to(Str))
+            }
+            try {
+                var iargs = List<JsVal>.new()
+                iargs.push(JsVal.of_str("@deepseek-ai/cordis-plugin-include"))
+                iargs.push(JsVal.of_str(base_url.clone()))
+                iargs.push(JsVal.of_object())
+                nat_i = unwrap_exports(await_settled(proxy_apply(imp_fn, loader, iargs)))
+            } catch err_i {
+                var _ti = take_thrown_val(err_i.to(Str))
+            }
+        }
+        resolved = JsVal.of_object()
+        resolved.set_str("group", nat_g)
+        resolved.set_str("include", nat_i)
+        carrier_keys.push(base_url.clone())
+        carrier_vals.push(resolved.share())
+    }
+    var ng = resolved.prop_own_value(JsKey.str("group"))
+    var ni = resolved.prop_own_value(JsKey.str("include"))
+    if plugin.same_ref(ng) {
+        return JsVal.of_str("group")
+    }
+    if plugin.same_ref(ni) {
+        return JsVal.of_str("include")
+    }
+    throw_plain_error("Error", "unrecognized Loader tree carrier; use cordis:group or cordis:include for native child collection")
+    return JsVal.of_undefined()
+}
+
+fn push_diag_err(diags JsVal, path Str, msg Str) void {
+    var d = JsVal.of_object()
+    d.set_str("level", JsVal.of_str("error"))
+    d.set_str("path", JsVal.of_str(path))
+    d.set_str("message", JsVal.of_str(msg))
+    diags.arr_push(d)
+}
+
+fn walk_include_rows(
+    config JsVal, base_url Str, path Str,
+    loader JsVal, group_ctor JsVal, include_ctor JsVal,
+    ancestors List<Str>, carrier_keys List<Str>, carrier_vals List<JsVal>,
+    entries_out JsVal, diags JsVal,
+    target_keys List<Str>, target_entries List<JsVal>, by_opt_keys List<JsVal>, by_opt_vals List<JsVal>,
+) void {
+    if config.tag() == JS_UNDEFINED {
+        throw_plain_error("Error", "include config is missing")
+    }
+    if !is_record(config.share()) || is_js_expr(config.share()) {
+        throw_plain_error("Error", "include config must be literal; config expressions are not evaluated")
+    }
+    var p_v = config.prop_own_value(JsKey.str("path"))
+    if p_v.tag() != JS_STR {
+        throw_plain_error("Error", "include path must be literal; config expressions are not evaluated")
+    }
+    var filename = vfs_file_url_to_path(vfs_resolve_url(p_v.as_str(), base_url))
+    var ext_name = vfs_extname(filename.clone())
+    if ext_name != ".json" && ext_name != ".yaml" && ext_name != ".yml" {
+        throw_plain_error("Error", "include extension " + js_json_stringify(JsVal.of_str(ext_name)) + " is not supported")
+    }
+    var canonical = filename.clone()
+    try {
+        canonical = vfs_realpath_js(filename.clone())
+    } catch rerr {
+        var rtv = take_thrown_val(rerr.to(Str))
+        if err_code_of(rtv.share()) != "ENOENT" {
+            throw_js_val(rtv)
+        }
+    }
+    if has_ancestor(ancestors, canonical.clone()) {
+        throw_plain_error("Error", "include cycle at " + filename)
+    }
+    var source = JsVal.of_undefined()
+    var has_content = false
+    var content = ""
+    try {
+        content = vfs_read_text(filename.clone())
+        has_content = true
+    } catch rd_err {
+        var rdtv = take_thrown_val(rd_err.to(Str))
+        if err_code_of(rdtv.share()) != "ENOENT" {
+            throw_js_val(rdtv)
+        }
+        source = config.prop_own_value(JsKey.str("initial"))
+        if source.tag() == JS_UNDEFINED {
+            throw_plain_error("Error", "include file not found: " + filename)
+        }
+    }
+    if has_content {
+        try {
+            if ext_name == ".json" {
+                source = js_json_parse(content)
+            } else {
+                source = yaml_load_entry_list(content)
+            }
+        } catch p_err {
+            var ptv = take_thrown_val(p_err.to(Str))
+            var label = "YAML"
+            if ext_name == ".json" {
+                label = "JSON"
+            }
+            var loc = ""
+            if ptv.tag() == JS_OBJECT {
+                var mk = ptv.prop_own_value(JsKey.str("mark"))
+                if mk.tag() == JS_OBJECT {
+                    var ln = mk.prop_own_value(JsKey.str("line"))
+                    var cl = mk.prop_own_value(JsKey.str("column"))
+                    if ln.tag() == 3 && cl.tag() == 3 {
+                        loc = " at line " + (ln.as_int() + 1).to(Str) + ", column " + (cl.as_int() + 1).to(Str)
+                    }
+                }
+            }
+            throw_plain_error("Error", "invalid " + label + " include " + filename + loc)
+        }
+    }
+    var patches = include_patches(config.prop_own_value(JsKey.str("patches")))
+    var rows = entry_list(source)
+    var children = JsVal.of_undefined()
+    try {
+        var wcb = register_js_function("collectWarn", 1, false, JsVal.of_undefined(),
+            CollectWarnCallable { path: path.clone(), diags: diags.share() })
+        children = apply_entry_patches(rows, patches, wcb)
+    } catch pa_err {
+        var _ptv = take_thrown_val(pa_err.to(Str))
+        throw_plain_error("Error", "include patches could not be composed for " + filename + "; child declarations are unavailable")
+    }
+    set_ancestor(ancestors, canonical.clone())
+    var walk_threw = false
+    var walk_err = JsVal.of_undefined()
+    try {
+        walk_rows(
+            children, dir_base_url_for_file(filename), path + "/include",
+            loader, group_ctor, include_ctor,
+            ancestors, carrier_keys, carrier_vals,
+            entries_out, diags, target_keys, target_entries, by_opt_keys, by_opt_vals,
+        )
+    } catch w_err {
+        walk_threw = true
+        walk_err = take_thrown_val(w_err.to(Str))
+    }
+    delete_ancestor(ancestors, canonical)
+    if walk_threw {
+        throw_js_val(walk_err)
+    }
+}
+
+fn walk_rows(
+    rows JsVal, base_url Str, prefix Str,
+    loader JsVal, group_ctor JsVal, include_ctor JsVal,
+    ancestors List<Str>, carrier_keys List<Str>, carrier_vals List<JsVal>,
+    entries_out JsVal, diags JsVal,
+    target_keys List<Str>, target_entries List<JsVal>, by_opt_keys List<JsVal>, by_opt_vals List<JsVal>,
+) void {
+    var index = 0
+    while index < rows.arr_len() {
+        var value = rows.arr_get(index)
+        var path = prefix.clone() + "/" + index.to(Str)
+        index = index + 1
+        var entry = JsVal.of_object()
+        entry.set_str("path", JsVal.of_str(path.clone()))
+        if is_record(value.share()) {
+            var vid = value.prop_own_value(JsKey.str("id"))
+            if vid.tag() == JS_STR {
+                entry.set_str("id", vid)
+            }
+            var vnm = value.prop_own_value(JsKey.str("name"))
+            if vnm.tag() == JS_STR {
+                entry.set_str("name", vnm)
+            }
+        }
+        entry.set_str("status", JsVal.of_str("error"))
+        entries_out.arr_push(entry.share())
+
+        var valid = false
+        try {
+            validate_entry(value.share())
+            valid = true
+        } catch verr {
+            var vtv = take_thrown_val(verr.to(Str))
+            push_diag_err(diags.share(), path, err_msg_of(vtv))
+        }
+        if !valid {
+            continue
+        }
+        entry.set_str("status", JsVal.of_str("absent"))
+        by_opt_keys.push(value.share())
+        by_opt_vals.push(entry.share())
+
+        var plugin = JsVal.of_undefined()
+        try {
+            var rname = value.prop_own_value(JsKey.str("name")).as_str()
+            var exports = JsVal.of_undefined()
+            if str_starts_with(rname.clone(), "cordis:") {
+                var bname = rname.slice(7, rname.len()).to(Str)
+                if bname == "group" {
+                    exports = group_ctor.share()
+                } else if bname == "include" {
+                    exports = include_ctor.share()
+                } else {
+                    throw_plain_error("Error", "unknown Cordis builtin " + js_json_stringify(JsVal.of_str(rname)))
+                }
+            } else {
+                var imp_fn = proxy_get(loader.share(), JsKey.str("import"), loader.share())
+                var iargs = List<JsVal>.new()
+                iargs.push(JsVal.of_str(rname))
+                iargs.push(JsVal.of_str(base_url.clone()))
+                iargs.push(JsVal.of_object())
+                exports = await_settled(proxy_apply(imp_fn, loader.share(), iargs))
+            }
+            plugin = unwrap_exports(exports)
+            var schema = config_of(plugin.share())
+            if schema.tag() != JS_UNDEFINED && schema.tag() != JS_NULL {
+                if !is_native_config_schema(schema.share()) {
+                    entry.set_str("status", JsVal.of_str("unsupported"))
+                    push_diag_err(diags.share(), path.clone(), "Config is not a native Schemastery schema")
+                } else {
+                    entry.set_str("status", JsVal.of_str("schema"))
+                    entry.set_str("native", schema)
+                }
+            }
+        } catch ierr {
+            var itv = take_thrown_val(ierr.to(Str))
+            entry.set_str("status", JsVal.of_str("error"))
+            push_diag_err(diags.share(), path.clone(), err_msg_of(itv))
+        }
+
+        try {
+            var kind_v = detect_carrier(plugin, base_url.clone(), loader.share(), group_ctor.share(), include_ctor.share(), carrier_keys, carrier_vals)
+            if kind_v.tag() != JS_STR {
+                continue
+            }
+            var kind = kind_v.as_str()
+            entry.set_str("tree", JsVal.of_str(kind.clone()))
+            var rcfg = value.prop_own_value(JsKey.str("config"))
+            var rgrp = value.prop_own_value(JsKey.str("group"))
+            var rdis = value.prop_own_value(JsKey.str("disabled"))
+            var grp_true = (rgrp.tag() == JS_BOOL) && rgrp.as_bool()
+            var dis_inactive = ((rdis.tag() == JS_BOOL) && rdis.as_bool()) || is_js_expr(rdis)
+            if rcfg.tag() == JS_UNDEFINED && !grp_true && dis_inactive {
+                continue
+            }
+            if kind == "group" {
+                walk_rows(
+                    entry_list(rcfg), base_url.clone(), path.clone() + "/config",
+                    loader.share(), group_ctor.share(), include_ctor.share(),
+                    ancestors, carrier_keys, carrier_vals,
+                    entries_out.share(), diags.share(),
+                    target_keys, target_entries, by_opt_keys, by_opt_vals,
+                )
+            } else {
+                walk_include_rows(
+                    rcfg, base_url.clone(), path.clone(),
+                    loader.share(), group_ctor.share(), include_ctor.share(),
+                    ancestors, carrier_keys, carrier_vals,
+                    entries_out.share(), diags.share(),
+                    target_keys, target_entries, by_opt_keys, by_opt_vals,
+                )
+            }
+        } catch cerr {
+            var ctv = take_thrown_val(cerr.to(Str))
+            push_diag_err(diags.share(), path, err_msg_of(ctv))
+        }
+    }
+}
+
+fn find_by_opt(by_opt_keys List<JsVal>, by_opt_vals List<JsVal>, row JsVal) JsVal {
+    var i = 0
+    while i < by_opt_keys.len() {
+        if by_opt_keys.get(i).same_ref(row.share()) {
+            return by_opt_vals.get(i).share()
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn set_target(target_keys List<Str>, target_entries List<JsVal>, id Str, entry JsVal) void {
+    var i = 0
+    while i < target_keys.len() {
+        if target_keys.get(i).clone() == id {
+            target_entries.set(i, entry.share())
+            return
+        }
+        i = i + 1
+    }
+    target_keys.push(id.clone())
+    target_entries.push(entry.share())
+}
+
+fn del_target(target_keys List<Str>, target_entries List<JsVal>, id Str) void {
+    var i = target_keys.len() - 1
+    while i >= 0 {
+        if target_keys.get(i).clone() == id {
+            var _k = target_keys.remove(i)
+            var _e = target_entries.remove(i)
+        }
+        i = i - 1
+    }
+}
+
+fn index_targets_walk(rows JsVal, by_opt_keys List<JsVal>, by_opt_vals List<JsVal>, target_keys List<Str>, target_entries List<JsVal>) void {
+    if !is_arr_val(rows.share()) {
+        return
+    }
+    var i = 0
+    while i < rows.arr_len() {
+        var row = rows.arr_get(i)
+        i = i + 1
+        if !is_record(row.share()) {
+            continue
+        }
+        var rid = row.prop_own_value(JsKey.str("id"))
+        if rid.tag() == JS_STR && rid.as_str() != "" {
+            var ids = rid.as_str()
+            var ent = find_by_opt(by_opt_keys, by_opt_vals, row.share())
+            if ent.tag() == JS_OBJECT {
+                set_target(target_keys, target_entries, ids, ent)
+            } else {
+                del_target(target_keys, target_entries, ids)
+            }
+        }
+        var rgrp = row.prop_own_value(JsKey.str("group"))
+        var rcfg = row.prop_own_value(JsKey.str("config"))
+        if !rgrp.is_falsy() && is_arr_val(rcfg.share()) {
+            index_targets_walk(rcfg, by_opt_keys, by_opt_vals, target_keys, target_entries)
+        }
+    }
+}
+
+/// Generate JSON Schema from parsed entry rows without mounting plugins (returns Promise<ConfigSchemaDump>).
+pub fn collect_config_schemas(profile JsVal, entries JsVal, resolution JsVal, diagnostics JsVal) JsVal {
+    var diags = JsVal.of_array()
+    if is_arr_val(diagnostics.share()) {
+        var di = 0
+        while di < diagnostics.arr_len() {
+            diags.arr_push(diagnostics.arr_get(di))
+            di = di + 1
+        }
+    }
+    var entries_out = JsVal.of_array()
+    var interception = install_runtime_interception(resolution)
+    var ok = false
+    var doc = JsVal.of_undefined()
+    var caught = JsVal.of_undefined()
+    try {
+        var loader = ModuleLoader.from_internal()
+        if loader.tag() != JS_OBJECT && loader.tag() != JS_FUNC {
+            throw_plain_error("Error", "config schema dump requires the Node module loader used by profile resolution")
+        }
+        var group_ctor = Group.ctor()
+        var include_ctor = Include.ctor()
+        var ancestors = List<Str>.new()
+        var carrier_keys = List<Str>.new()
+        var carrier_vals = List<JsVal>.new()
+        var target_keys = List<Str>.new()
+        var target_entries = List<JsVal>.new()
+        var by_opt_keys = List<JsVal>.new()
+        var by_opt_vals = List<JsVal>.new()
+
+        var pdir = profile.prop_own_value(JsKey.str("dir")).as_str()
+        var pname = profile.prop_own_value(JsKey.str("name")).as_str()
+        var root_base = vfs_path_to_file_url(vfs_join(pdir, "cordis.yml"))
+        walk_rows(
+            entries.share(), root_base, "",
+            loader, group_ctor, include_ctor,
+            ancestors, carrier_keys, carrier_vals,
+            entries_out.share(), diags.share(),
+            target_keys, target_entries, by_opt_keys, by_opt_vals,
+        )
+        index_targets_walk(entries, by_opt_keys, by_opt_vals, target_keys, target_entries)
+        var targets_obj = JsVal.of_object()
+        var ti = 0
+        while ti < target_keys.len() {
+            targets_obj.set_str(target_keys.get(ti).clone(), target_entries.get(ti).share())
+            ti = ti + 1
+        }
+        doc = build_config_schema_document(pname, entries_out, targets_obj, diags)
+        ok = true
+    } catch err {
+        caught = take_thrown_val(err.to(Str))
+    }
+    var disp_fn = proxy_get(interception.share(), JsKey.str("dispose"), interception.share())
+    if disp_fn.tag() == JS_FUNC {
+        var _d = proxy_apply(disp_fn, interception, List<JsVal>.new())
+    }
+    if !ok {
+        return promise_reject(caught)
+    }
+    return promise_resolve(doc)
+}

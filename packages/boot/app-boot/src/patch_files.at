@@ -1,0 +1,167 @@
+// Shared internal Pure Auto helper (`scc_shared_targets`) breaking the
+// `index.ts <-> profile.ts` / `profile-context.ts` runtime cycle while keeping
+// exact semantics from `packages/boot/app-boot/src/index.ts` (lines 536-609)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use include.index.yaml_load_entry_list
+use profile_resolution_legacy_links.vfs_dirname
+use profile_resolution_legacy_links.vfs_is_abs
+use profile_resolution_legacy_links.vfs_path_to_file_url
+use profile_resolution_legacy_links.vfs_read_text
+use profile_resolution_legacy_links.vfs_resolve
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_BOOL int = 2
+const JS_FROZEN_ARRAY int = 9
+
+fn str_starts_with(s Str, prefix Str) bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn err_code_of(err JsVal) Str {
+    if err.tag() == JS_OBJECT {
+        var cv = err.prop_own_value(JsKey.str("code"))
+        if cv.tag() == JS_STR {
+            return cv.as_str()
+        }
+    }
+    return ""
+}
+
+fn err_str_of(err JsVal) Str {
+    if err.tag() == JS_OBJECT {
+        var n = err.prop_own_value(JsKey.str("name"))
+        var m = err.prop_own_value(JsKey.str("message"))
+        if n.tag() == JS_STR && m.tag() == JS_STR {
+            return n.as_str() + ": " + m.as_str()
+        }
+        if m.tag() == JS_STR {
+            return m.as_str()
+        }
+    }
+    if err.tag() == JS_STR {
+        return err.as_str()
+    }
+    return "Error"
+}
+
+fn visit_inserted_entry(entry JsVal, base Str) void {
+    if entry.tag() != JS_OBJECT {
+        return
+    }
+    var nv = entry.prop_own_value(JsKey.str("name"))
+    if nv.tag() == JS_STR {
+        var nm = nv.as_str()
+        if vfs_is_abs(nm.clone()) || str_starts_with(nm.clone(), "./") || str_starts_with(nm.clone(), "../") {
+            entry.set_str("name", JsVal.of_str(vfs_path_to_file_url(vfs_resolve(base.clone(), nm))))
+        }
+    }
+    var grp = entry.prop_own_value(JsKey.str("group"))
+    var cfg = entry.prop_own_value(JsKey.str("config"))
+    if grp.tag() == JS_BOOL && grp.as_bool() && is_arr_val(cfg.share()) {
+        var i = 0
+        while i < cfg.arr_len() {
+            visit_inserted_entry(cfg.arr_get(i), base.clone())
+            i = i + 1
+        }
+    }
+}
+
+/// Convert inserted filesystem paths to file URLs, anchoring relative paths beside the patch.
+pub fn anchor_inserted_plugin_names(patches JsVal, file Str) JsVal {
+    var base = vfs_dirname(vfs_resolve(".", file))
+    if !is_arr_val(patches.share()) {
+        return patches
+    }
+    var pi = 0
+    while pi < patches.arr_len() {
+        var patch = patches.arr_get(pi)
+        if patch.tag() == JS_OBJECT {
+            var ins = patch.prop_own_value(JsKey.str("insert"))
+            if is_arr_val(ins.share()) {
+                var ii = 0
+                while ii < ins.arr_len() {
+                    visit_inserted_entry(ins.arr_get(ii), base.clone())
+                    ii = ii + 1
+                }
+            }
+        }
+        pi = pi + 1
+    }
+    return patches
+}
+
+/// Parse one loader patch list with `include`'s `entryListSchema` dialect (`!!js` allowed).
+pub fn parse_patch_list(bin_name Str, file Str, content Str, label Str) JsVal {
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = yaml_load_entry_list(content)
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        throw_plain_error("Error", bin_name + ": failed to parse " + label + " " + file + ": " + err_str_of(tv))
+    }
+    if !is_arr_val(parsed.share()) {
+        throw_plain_error("Error", bin_name + ": " + label + " " + file + " must be a top-level YAML array of loader patch entries")
+    }
+    var i = 0
+    var n = parsed.arr_len()
+    while i < n {
+        var ent = parsed.arr_get(i)
+        if ent.tag() != JS_OBJECT {
+            var num_s = (i + 1).to(Str)
+            throw_plain_error("Error", bin_name + ": " + label + " entry " + num_s + " in " + file + " must be a mapping (a loader patch entry)")
+        }
+        i = i + 1
+    }
+    return anchor_inserted_plugin_names(parsed, file)
+}
+
+/// Load an optional patch-list file; returns `undefined` when absent, throws on parse/invalid content or non-ENOENT error.
+pub fn load_optional_patches(bin_name Str, file Str) JsVal {
+    var content = ""
+    var ok = false
+    var missing = false
+    try {
+        content = vfs_read_text(file.clone())
+        ok = true
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        if err_code_of(tv.share()) == "ENOENT" {
+            missing = true
+        } else {
+            throw_plain_error("Error", bin_name + ": failed to read patches " + file + ": " + err_str_of(tv))
+        }
+    }
+    if missing || !ok {
+        return JsVal.of_undefined()
+    }
+    return parse_patch_list(bin_name, file, content, "patches")
+}
+
+/// Load a required overlay patch list (throws when missing).
+pub fn load_overlay_patches(bin_name Str, file Str) JsVal {
+    var content = ""
+    try {
+        content = vfs_read_text(file.clone())
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        throw_plain_error("Error", bin_name + ": failed to read overlay " + file + ": " + err_str_of(tv))
+    }
+    return parse_patch_list(bin_name, file, content, "overlay")
+}

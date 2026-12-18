@@ -1,0 +1,327 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/profile-plugins` mirrored from
+// `packages/boot/app-boot/src/profile-plugins.ts` (blob 268d000f5aefecbbc1f4792014f03afdbfbff40c)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.take_thrown_val
+use bundle_platform.assert_bundle_platform
+use bundle_platform.runtime_platform
+use profile.read_profile_manifest
+use profile.resolve_bundle_dir
+use profile.write_profile_manifest
+use profile_resolution_legacy_links.vfs_join
+
+const JS_BOOL int = 2
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FROZEN_ARRAY int = 9
+
+pub type ProfilePluginLocation { pub raw JsVal }
+pub type ProfilePluginDependency { pub raw JsVal }
+pub type ProfilePluginInventory { pub raw JsVal }
+pub type ProfilePluginReconciliation { pub raw JsVal }
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn str_list_has(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).clone() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn clone_str_list(xs List<Str>) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    while i < xs.len() {
+        out.push(xs.get(i).clone())
+        i = i + 1
+    }
+    return out
+}
+
+fn js_arr_to_str_list(arr JsVal) List<Str> {
+    var out = List<Str>.new()
+    if !is_arr_val(arr.share()) {
+        return out
+    }
+    var i = 0
+    while i < arr.arr_len() {
+        var el = arr.arr_get(i)
+        if el.tag() == JS_STR {
+            out.push(el.as_str())
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn optional_manifest(bin_name Str, package_dir Str) JsVal {
+    var out = JsVal.of_undefined()
+    try {
+        out = read_profile_manifest(bin_name, package_dir)
+    } catch err {
+        var _tv = take_thrown_val(err.to(Str))
+    }
+    return out
+}
+
+fn bundle_manifest(location JsVal, name Str) JsVal {
+    var bin_name = location.prop_own_value(JsKey.str("binName")).as_str()
+    var install_anchor = location.prop_own_value(JsKey.str("installAnchor")).as_str()
+    var profile_dir = location.prop_own_value(JsKey.str("profileDir")).as_str()
+    var package_dir = ""
+    var ok = false
+    try {
+        package_dir = resolve_bundle_dir(bin_name.clone(), name, install_anchor, profile_dir)
+        ok = true
+    } catch err {
+        var _tv = take_thrown_val(err.to(Str))
+    }
+    if !ok {
+        return JsVal.of_undefined()
+    }
+    return optional_manifest(bin_name, package_dir)
+}
+
+fn manifest_bundles_list(manifest JsVal) List<Str> {
+    var dsh = manifest.prop_own_value(JsKey.str("dsh"))
+    if dsh.tag() != JS_OBJECT {
+        return List<Str>.new()
+    }
+    var prof = dsh.prop_own_value(JsKey.str("profile"))
+    if prof.tag() != JS_OBJECT {
+        return List<Str>.new()
+    }
+    return js_arr_to_str_list(prof.prop_own_value(JsKey.str("bundles")))
+}
+
+fn has_bundle_patch_decl(manifest JsVal) bool {
+    if manifest.tag() != JS_OBJECT {
+        return false
+    }
+    var dsh = manifest.prop_own_value(JsKey.str("dsh"))
+    if dsh.tag() != JS_OBJECT {
+        return false
+    }
+    var bundle = dsh.prop_own_value(JsKey.str("bundle"))
+    if bundle.tag() != JS_OBJECT {
+        return false
+    }
+    var p = bundle.prop_own_value(JsKey.str("patch"))
+    return p.tag() != 0 // not undefined
+}
+
+/// Read installed versions and bundle declarations without requiring loadable plugin code.
+pub fn read_profile_plugins(location JsVal) JsVal {
+    var bin_name = location.prop_own_value(JsKey.str("binName")).as_str()
+    var profile_dir = location.prop_own_value(JsKey.str("profileDir")).as_str()
+    var manifest = read_profile_manifest(bin_name.clone(), profile_dir.clone())
+    var bundles = manifest_bundles_list(manifest.share())
+    var deps_obj = manifest.prop_own_value(JsKey.str("dependencies"))
+    var deps_out = JsVal.of_array()
+    if deps_obj.tag() == JS_OBJECT {
+        var names = deps_obj.own_enumerable_string_keys()
+        var i = 0
+        while i < names.len() {
+            var name = names.get(i).clone()
+            var spec_v = deps_obj.prop_own_value(JsKey.str(name.clone()))
+            var installed = optional_manifest(bin_name.clone(), vfs_join(vfs_join(profile_dir.clone(), "node_modules"), name.clone()))
+            var ver = spec_v.share()
+            if installed.tag() == JS_OBJECT {
+                var iv = installed.prop_own_value(JsKey.str("version"))
+                if iv.tag() == JS_STR {
+                    ver = iv
+                }
+            }
+            var bm = bundle_manifest(location.share(), name.clone())
+            var is_bundle = has_bundle_patch_decl(bm)
+            var is_enabled = str_list_has(clone_str_list(bundles), name.clone())
+            var dep_item = JsVal.of_object()
+            dep_item.set_str("name", JsVal.of_str(name))
+            dep_item.set_str("version", ver)
+            dep_item.set_str("bundle", JsVal.of_bool(is_bundle))
+            dep_item.set_str("enabled", JsVal.of_bool(is_enabled))
+            deps_out.arr_push(dep_item)
+            i = i + 1
+        }
+    }
+    var res = JsVal.of_object()
+    res.set_str("manifest", manifest)
+    res.set_str("dependencies", deps_out)
+    return res
+}
+
+/// Write a bundle list while preserving the supplied profile's other metadata.
+pub fn write_profile_bundles(profile_dir Str, manifest JsVal, bundles JsVal) JsVal {
+    var updated = manifest.shallow_clone()
+    var old_dsh = manifest.prop_own_value(JsKey.str("dsh"))
+    var new_dsh = JsVal.of_object()
+    if old_dsh.tag() == JS_OBJECT {
+        new_dsh = old_dsh.shallow_clone()
+    }
+    var old_prof = JsVal.of_undefined()
+    if old_dsh.tag() == JS_OBJECT {
+        old_prof = old_dsh.prop_own_value(JsKey.str("profile"))
+    }
+    var new_prof = JsVal.of_object()
+    if old_prof.tag() == JS_OBJECT {
+        new_prof = old_prof.shallow_clone()
+    }
+    var b_copy = JsVal.of_array()
+    if is_arr_val(bundles.share()) {
+        var i = 0
+        while i < bundles.arr_len() {
+            b_copy.arr_push(bundles.arr_get(i))
+            i = i + 1
+        }
+    }
+    new_prof.set_str("bundles", b_copy)
+    new_dsh.set_str("profile", new_prof)
+    updated.set_str("dsh", new_dsh)
+    write_profile_manifest(profile_dir, updated.share())
+    return updated
+}
+
+/// Reconcile installed bundle declarations after a successful package-manager operation.
+pub fn reconcile_profile_plugins(options JsVal) JsVal {
+    var after = read_profile_plugins(options.share())
+    var before = options.prop_own_value(JsKey.str("before"))
+    var preserve_v = options.prop_own_value(JsKey.str("preserveDisabled"))
+    var preserve_disabled = (preserve_v.tag() == JS_BOOL) && preserve_v.as_bool()
+
+    var before_deps = before.prop_own_value(JsKey.str("dependencies"))
+    var after_deps = after.prop_own_value(JsKey.str("dependencies"))
+    var before_names = List<Str>.new()
+    var disabled = List<Str>.new()
+    if is_arr_val(before_deps.share()) {
+        var bi = 0
+        while bi < before_deps.arr_len() {
+            var bd = before_deps.arr_get(bi)
+            var nm = bd.prop_own_value(JsKey.str("name")).as_str()
+            before_names.push(nm.clone())
+            if preserve_disabled {
+                var is_b = bd.prop_own_value(JsKey.str("bundle")).as_bool()
+                var is_en = bd.prop_own_value(JsKey.str("enabled")).as_bool()
+                if is_b && !is_en {
+                    disabled.push(nm.clone())
+                }
+            }
+            bi = bi + 1
+        }
+    }
+
+    var after_names = List<Str>.new()
+    var bundle_names = List<Str>.new()
+    if is_arr_val(after_deps.share()) {
+        var ai = 0
+        while ai < after_deps.arr_len() {
+            var ad = after_deps.arr_get(ai)
+            var anm = ad.prop_own_value(JsKey.str("name")).as_str()
+            after_names.push(anm.clone())
+            if ad.prop_own_value(JsKey.str("bundle")).as_bool() {
+                bundle_names.push(anm.clone())
+            }
+            ai = ai + 1
+        }
+    }
+
+    var after_manifest = after.prop_own_value(JsKey.str("manifest"))
+    var previous = manifest_bundles_list(after_manifest.share())
+    var bundles = List<Str>.new()
+    var pi = 0
+    while pi < previous.len() {
+        var pnm = previous.get(pi).clone()
+        var in_b_or_a = str_list_has(clone_str_list(before_names), pnm.clone()) || str_list_has(clone_str_list(after_names), pnm.clone())
+        if !in_b_or_a || str_list_has(clone_str_list(bundle_names), pnm.clone()) {
+            bundles.push(pnm.clone())
+        }
+        pi = pi + 1
+    }
+
+    if is_arr_val(after_deps.share()) {
+        var di = 0
+        while di < after_deps.arr_len() {
+            var dep_item = after_deps.arr_get(di)
+            var dnm = dep_item.prop_own_value(JsKey.str("name")).as_str()
+            var is_bnd = dep_item.prop_own_value(JsKey.str("bundle")).as_bool()
+            if (is_bnd && !str_list_has(clone_str_list(disabled), dnm.clone())
+                && !str_list_has(clone_str_list(bundles), dnm.clone())) {
+                var bm = bundle_manifest(options.share(), dnm.clone())
+                var plats = JsVal.of_undefined()
+                if bm.tag() == JS_OBJECT {
+                    var dsh_b = bm.prop_own_value(JsKey.str("dsh"))
+                    if dsh_b.tag() == JS_OBJECT {
+                        var b_obj = dsh_b.prop_own_value(JsKey.str("bundle"))
+                        if b_obj.tag() == JS_OBJECT {
+                            plats = b_obj.prop_own_value(JsKey.str("platforms"))
+                        }
+                    }
+                }
+                assert_bundle_platform(plats, runtime_platform(), JsVal.of_undefined())
+                bundles.push(dnm.clone())
+            }
+            di = di + 1
+        }
+    }
+
+    var changed = bundles.len() != previous.len()
+    if !changed {
+        var ci = 0
+        while ci < bundles.len() {
+            if bundles.get(ci).clone() != previous.get(ci).clone() {
+                changed = true
+                break
+            }
+            ci = ci + 1
+        }
+    }
+
+    var b_arr = JsVal.of_array()
+    var bi2 = 0
+    while bi2 < bundles.len() {
+        b_arr.arr_push(JsVal.of_str(bundles.get(bi2).clone()))
+        bi2 = bi2 + 1
+    }
+
+    var final_manifest = after_manifest
+    if changed {
+        var profile_dir = options.prop_own_value(JsKey.str("profileDir")).as_str()
+        final_manifest = write_profile_bundles(profile_dir, final_manifest, b_arr)
+    }
+
+    var updated_deps = JsVal.of_array()
+    var added_plain = JsVal.of_array()
+    if is_arr_val(after_deps.share()) {
+        var ui = 0
+        while ui < after_deps.arr_len() {
+            var ad2 = after_deps.arr_get(ui)
+            var nm2 = ad2.prop_own_value(JsKey.str("name")).as_str()
+            var is_b2 = ad2.prop_own_value(JsKey.str("bundle")).as_bool()
+            var item = ad2.shallow_clone()
+            item.set_str("enabled", JsVal.of_bool(str_list_has(clone_str_list(bundles), nm2.clone())))
+            updated_deps.arr_push(item)
+            if !is_b2 && !str_list_has(clone_str_list(before_names), nm2.clone()) {
+                added_plain.arr_push(JsVal.of_str(nm2))
+            }
+            ui = ui + 1
+        }
+    }
+
+    var plugins_out = JsVal.of_object()
+    plugins_out.set_str("manifest", final_manifest)
+    plugins_out.set_str("dependencies", updated_deps)
+    var out = JsVal.of_object()
+    out.set_str("plugins", plugins_out)
+    out.set_str("addedPlainDependencies", added_plain)
+    return out
+}

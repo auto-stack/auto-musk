@@ -1,0 +1,1088 @@
+// Dual-end Auto spec for PLAN-041 (`@deepseek-ai/dsh-app-boot` entry barrel,
+// profiles, plugins inventory, sanitize, profile-context, PluginPackages service,
+// config-schema collector/generator, renderConfigDump, auditStartupEntries, boot).
+// Mirrors `tools/dsh/probes/app-boot-index.ts` identically (4 cases x 2 steps = 8 traces).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use loader.index.Loader
+use group.index.Group
+use atomic_write.index.reset_atomic_write_host
+use app_boot.plugin_compatibility.get_dsh_runtime_version
+use app_boot.profile_resolution_legacy_links.app_boot_stderr_reset
+use app_boot.profile_resolution_legacy_links.app_boot_stderr_take
+use app_boot.profile_resolution_legacy_links.reset_resolution_vfs
+use app_boot.profile_resolution_legacy_links.vfs_exists
+use app_boot.profile_resolution_legacy_links.vfs_mkdir
+use app_boot.profile_resolution_legacy_links.vfs_path_to_file_url
+use app_boot.profile_resolution_legacy_links.vfs_read_text
+use app_boot.profile_resolution_legacy_links.vfs_write_text
+use app_boot.profile_resolution_resolver.clear_virtual_modules
+use app_boot.profile_resolution_resolver.install_default_internal_modules
+use app_boot.profile_resolution_resolver.register_virtual_module
+use app_boot.config_schema_collect.collect_config_schemas
+use app_boot.index.FAIL_LOUD_RELEASE_TIMEOUT_MS
+use app_boot.index.PROFILE_PATCH_FILENAME
+use app_boot.index.PROFILES_DIR
+use app_boot.index.PluginPackages
+use app_boot.index.app_boot_get_proc_env
+use app_boot.index.app_boot_reset_proc_env
+use app_boot.index.audit_startup_entries
+use app_boot.index.boot
+use app_boot.index.bundle_patch_files
+use app_boot.index.bundle_patch_paths
+use app_boot.index.compose_entries
+use app_boot.index.create_runtime_resolution
+use app_boot.index.generate_config_schema
+use app_boot.index.init_profile
+use app_boot.index.install_fail_loud
+use app_boot.index.is_startup_error
+use app_boot.index.load_env
+use app_boot.index.load_layered_env
+use app_boot.index.load_optional_patches
+use app_boot.index.load_overlay_patches
+use app_boot.index.load_profile
+use app_boot.index.load_profile_directory
+use app_boot.index.mount_root_include
+use app_boot.index.read_bundle_patches
+use app_boot.index.read_profile_manifest
+use app_boot.index.read_profile_patches
+use app_boot.index.read_profile_plugins
+use app_boot.index.recompose_profile
+use app_boot.index.reconcile_profile_patches
+use app_boot.index.reconcile_profile_plugins
+use app_boot.index.remove_link_projections
+use app_boot.index.render_config_dump
+use app_boot.index.report_skipped_bundles
+use app_boot.index.resolve_bundle_dir
+use app_boot.index.resolve_config_path
+use app_boot.index.resolve_profile_dir
+use app_boot.index.resolve_telemetry_patch
+use app_boot.index.sanitize_profile
+use app_boot.index.write_profile_bundles
+use app_boot.index.write_profile_manifest
+
+const JS_UNDEFINED int = 0
+const JS_BOOL int = 2
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn str_contains(s Str, sub Str) bool {
+    if sub.len() == 0 {
+        return true
+    }
+    if s.len() < sub.len() {
+        return false
+    }
+    var i = 0
+    while i + sub.len() <= s.len() {
+        if s.slice(i, i + sub.len()).to(Str) == sub {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn str_starts_with(s Str, prefix Str) bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn str_replace_all(s Str, pat Str, rep Str) Str {
+    if pat.len() == 0 {
+        return s
+    }
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        if i + pat.len() <= s.len() && s.slice(i, i + pat.len()).to(Str) == pat {
+            out = out + rep.clone()
+            i = i + pat.len()
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn norm_str(s Str, root Str) Str {
+    var root_url = "file://" + root.clone()
+    var out = str_replace_all(s, root_url, "file://<ROOT>")
+    out = str_replace_all(out, "\\", "/")
+    out = str_replace_all(out, root, "<ROOT>")
+    return out
+}
+
+fn trace(c Str, step int, op Str, payload JsVal) void {
+    var obj = JsVal.of_object()
+    obj.set_str("case", JsVal.of_str(c))
+    obj.set_str("step", JsVal.of_int(step))
+    obj.set_str("op", JsVal.of_str(op))
+    if payload.tag() == JS_OBJECT {
+        var keys = payload.own_enumerable_string_keys()
+        var ki = 0
+        while ki < keys.len() {
+            var k = keys.get(ki).clone()
+            obj.set_str(k.clone(), payload.prop_own_value(JsKey.str(k)))
+            ki = ki + 1
+        }
+    }
+    print("TRACE|" + js_json_stringify(obj))
+}
+
+fn case_pass(c Str) void {
+    print("CASE_PASS|" + c)
+}
+
+fn await_p(p JsVal) JsVal {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    if st == 1 {
+        return promise_value(p)
+    }
+    if st == 2 {
+        var e = promise_reason(p)
+        throw_plain_error("Error", "awaited promise rejected")
+    }
+    throw_plain_error("Error", "awaited promise stayed pending")
+    return JsVal.of_undefined()
+}
+
+fn await_p_or_err(p JsVal, err_out JsVal) JsVal {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    if st == 1 {
+        return promise_value(p)
+    }
+    if st == 2 {
+        err_out.arr_push(promise_reason(p))
+        return JsVal.of_undefined()
+    }
+    throw_plain_error("Error", "awaited promise stayed pending")
+    return JsVal.of_undefined()
+}
+
+type WarnCollectorCallable as JsCallable {
+    pub lines JsVal
+    pub root Str
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WarnCollectorCallable { lines: .lines.share(), root: .root.clone() }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if args.len() > 0 && args.get(0).tag() == JS_STR {
+            .lines.arr_push(JsVal.of_str(norm_str(args.get(0).as_str(), .root.clone())))
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+type TestPluginCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TestPluginCallable { op: .op.clone(), state: .state.share() }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .op == "noop" {
+            return JsVal.of_undefined()
+        }
+        if .op == "good_apply" {
+            var ctx_a = JsVal.of_undefined()
+            if args.len() > 0 { ctx_a = args.get(0).share() }
+            var cfg_a = JsVal.of_undefined()
+            if args.len() > 1 { cfg_a = args.get(1).share() }
+            var tag_v = JsVal.of_str("")
+            if cfg_a.tag() == JS_OBJECT {
+                var tv = cfg_a.prop_own_value(JsKey.str("tag"))
+                if tv.tag() == JS_STR { tag_v = tv }
+            }
+            var sfn = proxy_get(ctx_a.share(), JsKey.str("set"), ctx_a.share())
+            if sfn.tag() == JS_FUNC {
+                var sargs = List<JsVal>.new()
+                sargs.push(JsVal.of_str("goodTag"))
+                sargs.push(tag_v.share())
+                var _r = proxy_apply(sfn, ctx_a, sargs)
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "fail_apply" {
+            throw_plain_error("Error", "plugin init boom")
+            return JsVal.of_undefined()
+        }
+        if .op == "on_updated" {
+            var cur = .state.arr_get(0).as_int()
+            .state.arr_set(0, JsVal.of_int(cur + 1))
+            return JsVal.of_undefined()
+        }
+        if .op == "prepare_flag" {
+            .state.arr_set(0, JsVal.of_bool(true))
+            return JsVal.of_undefined()
+        }
+        if .op == "release_flag" {
+            .state.arr_set(0, JsVal.of_bool(true))
+            return JsVal.of_undefined()
+        }
+        if .op == "proc_on" {
+            var ev = ""
+            if args.len() > 0 && args.get(0).tag() == JS_STR { ev = args.get(0).as_str() }
+            var fnv = JsVal.of_undefined()
+            if args.len() > 1 { fnv = args.get(1).share() }
+            var lst = .state.get_prop(JsKey.str(ev.clone()))
+            if !is_arr_val(lst.share()) {
+                lst = JsVal.of_array()
+                .state.set_str(ev, lst.share())
+            }
+            lst.arr_push(fnv)
+            return .state.get_prop(JsKey.str("proc"))
+        }
+        if .op == "proc_off" {
+            var ev2 = ""
+            if args.len() > 0 && args.get(0).tag() == JS_STR { ev2 = args.get(0).as_str() }
+            var fnv2 = JsVal.of_undefined()
+            if args.len() > 1 { fnv2 = args.get(1).share() }
+            var lst2 = .state.get_prop(JsKey.str(ev2.clone()))
+            if is_arr_val(lst2.share()) {
+                var kept = JsVal.of_array()
+                var li = 0
+                while li < lst2.arr_len() {
+                    var item = lst2.arr_get(li)
+                    if !item.same_ref(fnv2.share()) {
+                        kept.arr_push(item)
+                    }
+                    li = li + 1
+                }
+                .state.set_str(ev2, kept)
+            }
+            return .state.get_prop(JsKey.str("proc"))
+        }
+        if .op == "proc_write" {
+            if args.len() > 0 {
+                var a0 = args.get(0)
+                if a0.tag() == JS_STR {
+                    .state.arr_push(a0)
+                } else {
+                    .state.arr_push(JsVal.of_str(js_json_stringify(a0)))
+                }
+            }
+            return JsVal.of_bool(true)
+        }
+        if .op == "proc_exit" {
+            var code = 0
+            if args.len() > 0 { code = args.get(0).as_int() }
+            .state.arr_set(0, JsVal.of_int(code))
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+fn new_warn_cb(lines JsVal, root Str) JsVal {
+    return register_js_function("p41Warn", 1, false, JsVal.of_undefined(),
+        WarnCollectorCallable { lines: lines, root: root })
+}
+
+fn str_prop(obj JsVal, key Str) Str {
+    if obj.tag() != JS_OBJECT {
+        return ""
+    }
+    var v = obj.prop_own_value(JsKey.str(key))
+    if v.tag() == JS_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn list_str_to_js(xs List<Str>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < xs.len() {
+        arr.arr_push(JsVal.of_str(xs.get(i).clone()))
+        i = i + 1
+    }
+    return arr
+}
+
+fn list_str_norm_to_js(xs List<Str>, root Str) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < xs.len() {
+        arr.arr_push(JsVal.of_str(norm_str(xs.get(i).clone(), root.clone())))
+        i = i + 1
+    }
+    return arr
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_env_patches_and_config_dump"
+    reset_resolution_vfs()
+    reset_atomic_write_host()
+    app_boot_stderr_reset()
+    clear_virtual_modules()
+    install_default_internal_modules(true)
+
+    var root = "/p41-c1"
+    var proj_dir = root.clone() + "/proj"
+    var home_dir = root.clone() + "/home"
+    vfs_mkdir(proj_dir.clone(), true)
+    vfs_mkdir(home_dir.clone(), true)
+
+    var rp_normal = norm_str(resolve_config_path("cordis.yml", JsVal.of_undefined(), JsVal.of_str(proj_dir.clone())), root.clone())
+    var rp_replay = norm_str(resolve_config_path("sub/cordis.yaml", JsVal.of_str("replay"), JsVal.of_str(proj_dir.clone())), root.clone())
+    var rp_custom = norm_str(resolve_config_path("custom.yaml", JsVal.of_str("replay"), JsVal.of_str(proj_dir.clone())), root.clone())
+
+    var env_dir = root.clone() + "/envdir"
+    vfs_mkdir(env_dir.clone(), true)
+    vfs_write_text(env_dir.clone() + "/.env", "# comment\nAMBIENT_VAR=from-file\nFILE_VAR=\"hello world\"\nEMPTY_VAR=\n")
+    var e1 = JsVal.of_object()
+    e1.set_str("AMBIENT_VAR", JsVal.of_str("from-ambient"))
+    app_boot_reset_proc_env(root.clone(), e1)
+    var env_warns = JsVal.of_array()
+    load_env("dsh", JsVal.of_str(env_dir), new_warn_cb(env_warns.share(), root.clone()))
+
+    vfs_mkdir(root.clone() + "/badenv/.env", true)
+    var bad_warns = JsVal.of_array()
+    load_env("dsh", JsVal.of_str(root.clone() + "/badenv"), new_warn_cb(bad_warns.share(), root.clone()))
+
+    vfs_write_text(home_dir.clone() + "/.env", "INHERITED_K=home\nSHARED_K=home\nHOME_ONLY=h1\nHTTP_PROXY=http://home-proxy\n")
+    vfs_write_text(proj_dir.clone() + "/.env", "INHERITED_K=proj\nSHARED_K=proj\nPROJ_ONLY=p1\n")
+    var e2 = JsVal.of_object()
+    e2.set_str("DSH_HOME", JsVal.of_str(home_dir.clone()))
+    e2.set_str("INHERITED_K", JsVal.of_str("inherited"))
+    e2.set_str("EXTRA_AMBIENT", JsVal.of_str("e1"))
+    app_boot_reset_proc_env(proj_dir.clone(), e2)
+    var layered_warns = JsVal.of_array()
+    var snap = load_layered_env("dsh", JsVal.of_str(proj_dir.clone()), new_warn_cb(layered_warns.share(), root.clone()))
+    var penv = app_boot_get_proc_env()
+
+    var gfn_snap = proxy_get(snap.share(), JsKey.str("get"), snap.share())
+    var g_inh_a = List<JsVal>.new(); g_inh_a.push(JsVal.of_str("INHERITED_K"))
+    var g_inh = proxy_apply(gfn_snap.share(), snap.share(), g_inh_a)
+    var g_sh_a = List<JsVal>.new(); g_sh_a.push(JsVal.of_str("SHARED_K"))
+    var g_sh = proxy_apply(gfn_snap.share(), snap.share(), g_sh_a)
+    var g_ho_a = List<JsVal>.new(); g_ho_a.push(JsVal.of_str("HOME_ONLY"))
+    var g_ho = proxy_apply(gfn_snap, snap, g_ho_a)
+
+    var bad_prefix = false
+    if bad_warns.arr_len() == 1 {
+        bad_prefix = str_starts_with(bad_warns.arr_get(0).as_str(), "dsh: failed to load .env:")
+    }
+    var p1 = JsVal.of_object()
+    p1.set_str("rpNormal", JsVal.of_str(rp_normal))
+    p1.set_str("rpReplay", JsVal.of_str(rp_replay))
+    p1.set_str("rpCustom", JsVal.of_str(rp_custom))
+    p1.set_str("envWarnsCount", JsVal.of_int(env_warns.arr_len()))
+    p1.set_str("badWarnPrefix", JsVal.of_bool(bad_prefix))
+    p1.set_str("snapInheritedVal", JsVal.of_str(str_prop(g_inh.share(), "value")))
+    p1.set_str("snapInheritedSrc", JsVal.of_str(str_prop(g_inh, "source")))
+    p1.set_str("snapSharedSrc", JsVal.of_str(str_prop(g_sh, "source")))
+    p1.set_str("snapHomeOnlySrc", JsVal.of_str(str_prop(g_ho, "source")))
+    p1.set_str("layeredHomeOnly", JsVal.of_str(str_prop(penv.share(), "HOME_ONLY")))
+    p1.set_str("layeredShared", JsVal.of_str(str_prop(penv.share(), "SHARED_K")))
+    p1.set_str("layeredProjOnly", JsVal.of_str(str_prop(penv.share(), "PROJ_ONLY")))
+    p1.set_str("layeredProxy", JsVal.of_str(str_prop(penv.share(), "HTTP_PROXY")))
+    p1.set_str("layeredInheritedWins", JsVal.of_str(str_prop(penv.share(), "INHERITED_K")))
+    p1.set_str("layeredWarnsCount", JsVal.of_int(layered_warns.arr_len()))
+    trace(c.clone(), 1, "resolve_and_env", p1)
+
+    // Step 2
+    var missing_opt = load_optional_patches("dsh", root.clone() + "/missing-opt.yml")
+    var opt_file = root.clone() + "/opt.yml"
+    vfs_write_text(opt_file.clone(), "- id: base\n  config:\n    x: 2\n")
+    var parsed_opt = load_optional_patches("dsh", opt_file)
+
+    var ov_file = root.clone() + "/ov.yml"
+    vfs_write_text(ov_file.clone(), "- id: base\n  config:\n    y: !!js \"1 + 2\"\n")
+    var parsed_ov = load_overlay_patches("dsh", ov_file)
+
+    var missing_ov_threw = false
+    try {
+        var _unused = load_overlay_patches("dsh", root.clone() + "/missing-ov.yml")
+    } catch _err {
+        missing_ov_threw = true
+    }
+
+    var cfg_file = root.clone() + "/cordis.yml"
+    vfs_write_text(cfg_file.clone(), "- id: base\n  name: cordis:group\n  disabled: true\n  config: []\n")
+
+    var dl0 = JsVal.of_object()
+    dl0.set_str("label", JsVal.of_str("overlay"))
+    dl0.set_str("patches", parsed_ov.share())
+    var ghost_patch = JsVal.of_object()
+    ghost_patch.set_str("id", JsVal.of_str("no-such-row"))
+    var ghost_cfg = JsVal.of_object()
+    ghost_cfg.set_str("z", JsVal.of_int(9))
+    ghost_patch.set_str("config", ghost_cfg)
+    var ghost_patches = JsVal.of_array()
+    ghost_patches.arr_push(ghost_patch)
+    var dl1 = JsVal.of_object()
+    dl1.set_str("label", JsVal.of_str("ghost"))
+    dl1.set_str("patches", ghost_patches)
+    var dump_layers = JsVal.of_array()
+    dump_layers.arr_push(dl0)
+    dump_layers.arr_push(dl1)
+
+    var dump_warns = JsVal.of_array()
+    var dump_text = norm_str(render_config_dump("dsh", cfg_file.clone(), dump_layers, new_warn_cb(dump_warns.share(), root.clone())), root.clone())
+
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var _sb1 = proxy_set(ctx_js.share(), JsKey.str("baseUrl"), JsVal.of_str(vfs_path_to_file_url(root.clone()) + "/"), ctx_js.share())
+    var _l_fib = ctx.plugin(Loader.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var _l = await_p(_l_fib.await_settled())
+    var ldr_pre = proxy_get(ctx_js.share(), JsKey.str("loader"), ctx_js.share())
+    var bi_pre = proxy_get(ldr_pre.share(), JsKey.str("builtins"), ldr_pre.share())
+    bi_pre.set_str("group", Group.ctor())
+
+    var root_entry = await_p(mount_root_include(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id }, cfg_file.clone(), parsed_opt.share(), JsVal.of_str(vfs_path_to_file_url(cfg_file)), JsVal.of_str("dsh")))
+    var aw_fn = proxy_get(ldr_pre.share(), JsKey.str("await"), ldr_pre.share())
+    var _law = await_p(proxy_apply(aw_fn, ldr_pre, List<JsVal>.new()))
+    var audit_warns = JsVal.of_array()
+    var _au = await_p(audit_startup_entries(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id }, "dsh", new_warn_cb(audit_warns.share(), root.clone())))
+    var fib = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    var dfn = proxy_get(fib.share(), JsKey.str("dispose"), fib.share())
+    var _disp = await_p(proxy_apply(dfn, fib, List<JsVal>.new()))
+
+    var opt_len = -1
+    if is_arr_val(parsed_opt.share()) { opt_len = parsed_opt.arr_len() }
+    var re_opts = root_entry.prop_own_value(JsKey.str("options"))
+    var p2 = JsVal.of_object()
+    p2.set_str("missingOptUndef", JsVal.of_bool(missing_opt.tag() == JS_UNDEFINED))
+    p2.set_str("parsedOptLen", JsVal.of_int(opt_len))
+    p2.set_str("parsedOvLen", JsVal.of_int(parsed_ov.arr_len()))
+    p2.set_str("missingOvThrew", JsVal.of_bool(missing_ov_threw))
+    p2.set_str("dumpHasExpr", JsVal.of_bool(str_contains(dump_text.clone(), "!!js")))
+    p2.set_str("dumpHasBase", JsVal.of_bool(str_contains(dump_text, "id: base")))
+    p2.set_str("dumpWarnsCount", JsVal.of_int(dump_warns.arr_len()))
+    var dump_has_lbl = dump_warns.arr_len() > 0 && str_contains(dump_warns.arr_get(0).as_str(), "ghost")
+    p2.set_str("dumpWarnHasLabel", JsVal.of_bool(dump_has_lbl))
+    p2.set_str("rootEntryName", JsVal.of_str(str_prop(re_opts, "name")))
+    p2.set_str("auditWarnsCount", JsVal.of_int(audit_warns.arr_len()))
+    trace(c.clone(), 2, "patches_dump_and_audit", p2)
+    case_pass(c)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_profile_lifecycle_plugins_and_sanitize"
+    reset_resolution_vfs()
+    reset_atomic_write_host()
+    app_boot_stderr_reset()
+
+    var root = "/p41-c2"
+    var home = root.clone() + "/dsh-home"
+    var app_dir = root.clone() + "/app"
+    var anchor = app_dir.clone() + "/package.json"
+    vfs_mkdir(app_dir.clone(), true)
+    vfs_write_text(anchor.clone(), "{\"name\":\"test-app\",\"version\":\"1.0.0\"}")
+    var rver = get_dsh_runtime_version()
+
+    var bundle_a_dir = app_dir.clone() + "/node_modules/@test/bundle-a"
+    vfs_mkdir(bundle_a_dir.clone() + "/patches", true)
+    vfs_write_text(
+        bundle_a_dir.clone() + "/package.json",
+        "{\"name\":\"@test/bundle-a\",\"version\":\"1.2.0\",\"dsh\":{\"compatibility\":{\"runtime\":\"^" + rver + "\"},\"bundle\":{\"patch\":[\"patches/base.yml\"]}}}",
+    )
+    vfs_write_text(
+        bundle_a_dir.clone() + "/patches/base.yml",
+        "- insert:\n    - id: grp\n      name: cordis:group\n      disabled: true\n      config: []\n",
+    )
+
+    var profile_dir = resolve_profile_dir("dev", JsVal.of_str(home.clone()))
+    var init_bundles = JsVal.of_array()
+    init_bundles.arr_push(JsVal.of_str("@test/bundle-a"))
+    init_profile(profile_dir.clone(), init_bundles)
+    var init_manifest = read_profile_manifest("dsh", profile_dir.clone())
+
+    var plain_dep_dir = profile_dir.clone() + "/node_modules/@test/plain-dep"
+    vfs_mkdir(plain_dep_dir.clone(), true)
+    vfs_write_text(plain_dep_dir.clone() + "/package.json", "{\"name\":\"@test/plain-dep\",\"version\":\"0.5.0\"}")
+
+    var both_bundles = JsVal.of_array()
+    both_bundles.arr_push(JsVal.of_str("@test/bundle-a"))
+    both_bundles.arr_push(JsVal.of_str("@test/missing-bundle"))
+    var _wb = write_profile_bundles(profile_dir.clone(), init_manifest.share(), both_bundles)
+    var patched_file = profile_dir.clone() + "/" + PROFILE_PATCH_FILENAME
+    vfs_write_text(patched_file.clone(), "- id: grp\n  config: []\n")
+
+    app_boot_stderr_reset()
+    var prof = load_profile("dsh", "dev", anchor.clone(), JsVal.of_str(home.clone()), JsVal.of_undefined())
+    report_skipped_bundles("dsh", prof.share())
+    var stderr_lines = app_boot_stderr_take()
+
+    var dir_loaded = load_profile_directory("dsh", profile_dir.clone(), anchor.clone(), JsVal.of_undefined())
+    var b_manifest = js_json_parse(vfs_read_text(bundle_a_dir.clone() + "/package.json"))
+    var b_dsh = b_manifest.prop_own_value(JsKey.str("dsh"))
+    var b_decl = b_dsh.prop_own_value(JsKey.str("bundle"))
+    var patch_files = bundle_patch_files(b_decl.share())
+    var patch_paths = bundle_patch_paths(bundle_a_dir.clone(), b_decl)
+    var resolved_bdir = norm_str(resolve_bundle_dir("dsh", "@test/bundle-a", anchor.clone(), profile_dir.clone()), root.clone())
+
+    var telem_on = resolve_telemetry_patch(JsVal.of_str("1"), true)
+    var telem_off = resolve_telemetry_patch(JsVal.of_undefined(), true)
+    var pctx = JsVal.of_object()
+    pctx.set_str("name", JsVal.of_str("dev"))
+    pctx.set_str("dir", JsVal.of_str(profile_dir.clone()))
+    pctx.set_str("patchPath", prof.prop_own_value(JsKey.str("patchPath")))
+    pctx.set_str("installAnchor", JsVal.of_str(anchor.clone()))
+    pctx.set_str("cwd", JsVal.of_str(app_dir.clone()))
+    pctx.set_str("home", JsVal.of_str(home.clone()))
+    var sb = JsVal.of_array()
+    sb.arr_push(JsVal.of_str("@test/bundle-a"))
+    pctx.set_str("startedBundles", sb)
+    var ov_row = JsVal.of_object()
+    ov_row.set_str("id", JsVal.of_str("grp"))
+    ov_row.set_str("disabled", JsVal.of_bool(true))
+    var ov_layer = JsVal.of_array()
+    ov_layer.arr_push(ov_row)
+    var ovs = JsVal.of_array()
+    ovs.arr_push(ov_layer)
+    pctx.set_str("overlays", ovs)
+    pctx.set_str("telemetryDisabledEnv", JsVal.of_str("1"))
+
+    var b_patches = read_bundle_patches("dsh", pctx.share(), prof.share())
+    var p_patches = read_profile_patches("dsh", pctx, prof.share())
+    var c_layers = JsVal.of_array()
+    c_layers.arr_push(b_patches.share())
+    c_layers.arr_push(p_patches.share())
+    var comp_warns = JsVal.of_array()
+    var composed = compose_entries(c_layers, new_warn_cb(comp_warns.share(), root.clone()))
+
+    var r_opts = JsVal.of_object()
+    r_opts.set_str("installAnchor", JsVal.of_str(anchor.clone()))
+    r_opts.set_str("profile", prof.share())
+    r_opts.set_str("home", JsVal.of_str(home.clone()))
+    var rt_res = await_p(create_runtime_resolution(r_opts))
+    remove_link_projections(profile_dir.clone())
+
+    var init_dsh = init_manifest.prop_own_value(JsKey.str("dsh"))
+    var init_prof = init_dsh.prop_own_value(JsKey.str("profile"))
+    var prof_layers = prof.prop_own_value(JsKey.str("layers"))
+    var dir_layers = dir_loaded.prop_own_value(JsKey.str("layers"))
+    var prof_skip = prof.prop_own_value(JsKey.str("skippedBundles"))
+    var skip_pkg = ""
+    if prof_skip.arr_len() > 0 {
+        skip_pkg = str_prop(prof_skip.arr_get(0), "packageName")
+    }
+    var rt_entries = rt_res.prop_own_value(JsKey.str("entries"))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("profilesDirConst", JsVal.of_str(PROFILES_DIR))
+    p1.set_str("patchFileConst", JsVal.of_str(PROFILE_PATCH_FILENAME))
+    p1.set_str("profileDirNorm", JsVal.of_str(norm_str(profile_dir.clone(), root.clone())))
+    p1.set_str("initBundles", init_prof.prop_own_value(JsKey.str("bundles")))
+    p1.set_str("layersLen", JsVal.of_int(prof_layers.arr_len()))
+    p1.set_str("dirLoadedLayers", JsVal.of_int(dir_layers.arr_len()))
+    p1.set_str("skippedLen", JsVal.of_int(prof_skip.arr_len()))
+    p1.set_str("skippedPkg", JsVal.of_str(skip_pkg))
+    p1.set_str("stderrSkippedLines", JsVal.of_int(stderr_lines.len()))
+    p1.set_str("patchFiles", list_str_to_js(patch_files))
+    p1.set_str("patchPaths", list_str_norm_to_js(patch_paths, root.clone()))
+    p1.set_str("resolvedBDir", JsVal.of_str(resolved_bdir))
+    p1.set_str("telemId", JsVal.of_str(str_prop(telem_on, "id")))
+    p1.set_str("telemOffUndef", JsVal.of_bool(telem_off.tag() == JS_UNDEFINED))
+    p1.set_str("bPatchesLen", JsVal.of_int(b_patches.arr_len()))
+    p1.set_str("pPatchesLen", JsVal.of_int(p_patches.arr_len()))
+    p1.set_str("composedLen", JsVal.of_int(composed.arr_len()))
+    p1.set_str("rtEntriesLen", JsVal.of_int(rt_entries.arr_len()))
+    trace(c.clone(), 1, "profile_init_manifest_compose", p1)
+
+    // Step 2
+    var cur_manifest = read_profile_manifest("dsh", profile_dir.clone())
+    var deps_obj = JsVal.of_object()
+    deps_obj.set_str("@test/plain-dep", JsVal.of_str("^0.5.0"))
+    cur_manifest.set_str("dependencies", deps_obj)
+    write_profile_manifest(profile_dir.clone(), cur_manifest.share())
+
+    var loc = JsVal.of_object()
+    loc.set_str("binName", JsVal.of_str("dsh"))
+    loc.set_str("profileDir", JsVal.of_str(profile_dir.clone()))
+    loc.set_str("installAnchor", JsVal.of_str(anchor.clone()))
+    var inv = read_profile_plugins(loc)
+
+    var before_obj = JsVal.of_object()
+    before_obj.set_str("manifest", cur_manifest)
+    before_obj.set_str("dependencies", JsVal.of_array())
+    var rec_opts = JsVal.of_object()
+    rec_opts.set_str("binName", JsVal.of_str("dsh"))
+    rec_opts.set_str("profileDir", JsVal.of_str(profile_dir.clone()))
+    rec_opts.set_str("installAnchor", JsVal.of_str(anchor.clone()))
+    rec_opts.set_str("before", before_obj)
+    rec_opts.set_str("preserveDisabled", JsVal.of_bool(false))
+    var rec = reconcile_profile_plugins(rec_opts)
+
+    var root_cfg = root.clone() + "/boot.yml"
+    vfs_write_text(root_cfg.clone(), "[]\n")
+    var all_patches = JsVal.of_array()
+    var bpi = 0
+    while bpi < b_patches.arr_len() { all_patches.arr_push(b_patches.arr_get(bpi)); bpi = bpi + 1 }
+    var ppi = 0
+    while ppi < p_patches.arr_len() { all_patches.arr_push(p_patches.arr_get(ppi)); ppi = ppi + 1 }
+
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var _sb2 = proxy_set(ctx_js.share(), JsKey.str("baseUrl"), JsVal.of_str(vfs_path_to_file_url(root.clone()) + "/"), ctx_js.share())
+    var _l2_fib = ctx.plugin(Loader.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var _l = await_p(_l2_fib.await_settled())
+    var ldr_pre2 = proxy_get(ctx_js.share(), JsKey.str("loader"), ctx_js.share())
+    var bi_pre2 = proxy_get(ldr_pre2.share(), JsKey.str("builtins"), ldr_pre2.share())
+    bi_pre2.set_str("group", Group.ctor())
+    var pp_cfg2 = JsVal.of_object(); pp_cfg2.set_str("resolution", rt_res.share())
+    var _pp_fib = ctx.plugin(PluginPackages.ctor(), pp_cfg2.share())
+    drain_microtasks()
+    var _pp = await_p(_pp_fib.await_settled())
+
+    var _m = await_p(mount_root_include(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id }, root_cfg.clone(), JsVal.of_array(), JsVal.of_str(vfs_path_to_file_url(root_cfg)), JsVal.of_str("dsh")))
+    var rc_opts = JsVal.of_object()
+    rc_opts.set_str("requiredIds", JsVal.of_array())
+    var rec_res = await_p(recompose_profile(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id }, all_patches.share(), "dsh", rc_opts))
+    var missing_req = await_p(reconcile_profile_patches(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id }, all_patches, "dsh", JsVal.of_array()))
+    var fib = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    var dfn = proxy_get(fib.share(), JsKey.str("dispose"), fib.share())
+    var _disp = await_p(proxy_apply(dfn, fib, List<JsVal>.new()))
+
+    vfs_write_text(patched_file.clone(), "bad: [unterminated")
+    var keep_bundles = JsVal.of_array()
+    keep_bundles.arr_push(JsVal.of_str("@test/bundle-a"))
+    var bak_path = sanitize_profile("dsh", profile_dir.clone(), keep_bundles)
+    var after_san = read_profile_manifest("dsh", profile_dir)
+
+    var inv_deps = inv.prop_own_value(JsKey.str("dependencies"))
+    var inv_names = JsVal.of_array()
+    var idi = 0
+    while idi < inv_deps.arr_len() {
+        var d = inv_deps.arr_get(idi)
+        var dn = str_prop(d.share(), "name")
+        var db = d.prop_own_value(JsKey.str("bundle")).as_bool()
+        var de = d.prop_own_value(JsKey.str("enabled")).as_bool()
+        var bs = "false"
+        if db { bs = "true" }
+        var es = "false"
+        if de { es = "true" }
+        inv_names.arr_push(JsVal.of_str(dn + ":" + bs + ":" + es))
+        idi = idi + 1
+    }
+    var bak_ok = bak_path.tag() == JS_STR && vfs_exists(bak_path.as_str()) && str_contains(norm_str(bak_path.as_str(), root.clone()), ".bak")
+    var san_dsh = after_san.prop_own_value(JsKey.str("dsh"))
+    var san_prof = san_dsh.prop_own_value(JsKey.str("profile"))
+    var rec_warns = rec_res.prop_own_value(JsKey.str("warnings"))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("invDepNames", inv_names)
+    p2.set_str("addedPlain", rec.prop_own_value(JsKey.str("addedPlainDependencies")))
+    p2.set_str("recompWarnings", JsVal.of_int(rec_warns.arr_len()))
+    p2.set_str("missingReq", missing_req)
+    p2.set_str("sanitizedBackupCreated", JsVal.of_bool(bak_ok))
+    p2.set_str("sanitizedBundles", san_prof.prop_own_value(JsKey.str("bundles")))
+    p2.set_str("patchRemoved", JsVal.of_bool(!vfs_exists(patched_file)))
+    trace(c.clone(), 2, "plugins_reconcile_recompose_sanitize", p2)
+    case_pass(c)
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_plugin_packages_service_and_config_schema"
+    reset_resolution_vfs()
+    reset_atomic_write_host()
+    app_boot_stderr_reset()
+    clear_virtual_modules()
+    install_default_internal_modules(true)
+
+    var root = "/p41-c3"
+    var home = root.clone() + "/dsh-home"
+    var app_dir = root.clone() + "/app"
+    var anchor = app_dir.clone() + "/package.json"
+    vfs_mkdir(app_dir.clone(), true)
+    vfs_write_text(anchor.clone(), "{\"name\":\"svc-app\",\"version\":\"1.0.0\",\"dependencies\":{\"@test/plug-a\":\"*\",\"@test/plug-b\":\"*\"}}")
+    var rver = get_dsh_runtime_version()
+
+    var plug_a_dir = app_dir.clone() + "/node_modules/@test/plug-a"
+    vfs_mkdir(plug_a_dir.clone(), true)
+    vfs_write_text(
+        plug_a_dir.clone() + "/package.json",
+        "{\"name\":\"@test/plug-a\",\"version\":\"1.0.0\",\"exports\":\"./index.mjs\",\"dsh\":{\"displayName\":{\"en\":\"Plug A\"}}}",
+    )
+    vfs_write_text(plug_a_dir.clone() + "/index.mjs", "export function apply() {}\n")
+
+    var profile_dir = resolve_profile_dir("svc", JsVal.of_str(home.clone()))
+    init_profile(profile_dir, JsVal.of_array())
+    var profile = load_profile("dsh", "svc", anchor.clone(), JsVal.of_str(home.clone()), JsVal.of_undefined())
+    var ro1 = JsVal.of_object()
+    ro1.set_str("installAnchor", JsVal.of_str(anchor.clone()))
+    ro1.set_str("profile", profile)
+    ro1.set_str("home", JsVal.of_str(home.clone()))
+    var res1 = await_p(create_runtime_resolution(ro1))
+
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+
+    var pp_cfg = JsVal.of_object()
+    pp_cfg.set_str("resolution", res1.share())
+    var _pp3_fib = ctx.plugin(PluginPackages.ctor(), pp_cfg.share())
+    drain_microtasks()
+    var _pp_reg = await_p(_pp3_fib.await_settled())
+
+    var gfn = proxy_get(ctx_js.share(), JsKey.str("get"), ctx_js.share())
+    var ga = List<JsVal>.new()
+    ga.push(JsVal.of_str("pluginPackages"))
+    var svc = proxy_apply(gfn, ctx_js.share(), ga)
+
+    var parent_url = vfs_path_to_file_url(profile_dir.clone() + "/cordis.yml")
+
+    var pkg_fn = proxy_get(svc.share(), JsKey.str("packageOf"), svc.share())
+    var p1_args = List<JsVal>.new()
+    p1_args.push(JsVal.of_str("@test/plug-a"))
+    p1_args.push(JsVal.of_str(parent_url.clone()))
+    var p1 = proxy_apply(pkg_fn.share(), svc.share(), p1_args)
+
+    var meta_fn = proxy_get(svc.share(), JsKey.str("metaOf"), svc.share())
+    var m1_args = List<JsVal>.new()
+    m1_args.push(JsVal.of_str("@test/plug-a"))
+    m1_args.push(JsVal.of_str(parent_url.clone()))
+    var m1 = proxy_apply(meta_fn, svc.share(), m1_args)
+
+    var res_before_v = proxy_get(svc.share(), JsKey.str("resolution"), svc.share())
+    var res_entries_before = -1
+    if res_before_v.tag() == JS_OBJECT {
+        var rbe = res_before_v.prop_own_value(JsKey.str("entries"))
+        if is_arr_val(rbe.share()) { res_entries_before = rbe.arr_len() }
+    }
+
+    var plug_b_dir = app_dir.clone() + "/node_modules/@test/plug-b"
+    vfs_mkdir(plug_b_dir.clone(), true)
+    vfs_write_text(plug_b_dir.clone() + "/package.json", "{\"name\":\"@test/plug-b\",\"version\":\"2.0.0\",\"exports\":\"./index.mjs\"}")
+    vfs_write_text(plug_b_dir.clone() + "/index.mjs", "export function apply() {}\n")
+
+    var rep_fn = proxy_get(svc.share(), JsKey.str("replace"), svc.share())
+    var rargs = List<JsVal>.new(); rargs.push(res1.share())
+    var _rep = proxy_apply(rep_fn, svc.share(), rargs)
+    var ref_fn = proxy_get(svc.share(), JsKey.str("refresh"), svc.share())
+    var _ref = await_p(proxy_apply(ref_fn, svc.share(), List<JsVal>.new()))
+
+    var res_after_v = proxy_get(svc.share(), JsKey.str("resolution"), svc.share())
+    var res_entries_after = -1
+    if res_after_v.tag() == JS_OBJECT {
+        var rae = res_after_v.prop_own_value(JsKey.str("entries"))
+        if is_arr_val(rae.share()) { res_entries_after = rae.arr_len() }
+    }
+
+    var p2_args = List<JsVal>.new()
+    p2_args.push(JsVal.of_str("@test/plug-b"))
+    p2_args.push(JsVal.of_str(parent_url))
+    var p2 = proxy_apply(pkg_fn, svc.share(), p2_args)
+
+    var fib = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    var dfn = proxy_get(fib.share(), JsKey.str("dispose"), fib.share())
+    var _disp = await_p(proxy_apply(dfn, fib, List<JsVal>.new()))
+
+    var m1_dn = m1.prop_own_value(JsKey.str("displayName"))
+    var s1 = JsVal.of_object()
+    s1.set_str("hasSvc", JsVal.of_bool(svc.tag() == JS_OBJECT))
+    s1.set_str("p1Name", JsVal.of_str(str_prop(p1.share(), "name")))
+    s1.set_str("p1Ver", JsVal.of_str(str_prop(p1, "version")))
+    s1.set_str("m1DisplayEn", JsVal.of_str(str_prop(m1_dn, "en")))
+    s1.set_str("resEntriesBeforeRefresh", JsVal.of_int(res_entries_before))
+    s1.set_str("resEntriesAfterRefresh", JsVal.of_int(res_entries_after))
+    s1.set_str("p2Name", JsVal.of_str(str_prop(p2.share(), "name")))
+    s1.set_str("p2Ver", JsVal.of_str(str_prop(p2, "version")))
+    trace(c.clone(), 1, "plugin_packages_service", s1)
+
+    // Step 2: collectConfigSchemas + generateConfigSchema
+    var bundle_dir = app_dir.clone() + "/node_modules/@test/cfg-bundle"
+    vfs_mkdir(bundle_dir.clone(), true)
+    vfs_write_text(
+        bundle_dir.clone() + "/package.json",
+        "{\"name\":\"@test/cfg-bundle\",\"version\":\"1.0.0\",\"dependencies\":{\"@test/cfg-plug\":\"*\"},\"dsh\":{\"compatibility\":{\"runtime\":\"^" + rver + "\"},\"bundle\":{\"patch\":[\"bundle.yml\"]}}}",
+    )
+    vfs_write_text(
+        bundle_dir.clone() + "/bundle.yml",
+        "- insert:\n    - id: cfg1\n      name: \"@test/cfg-plug\"\n      config:\n        host: \"0.0.0.0\"\n",
+    )
+
+    var s_dict = JsVal.of_object()
+    s_dict.set_str("host", schema_string().default_val(JsVal.of_str("127.0.0.1")).raw)
+    s_dict.set_str("port", schema_number().default_val(JsVal.of_int(8080)).raw)
+    var cfg_schema = schema_object(s_dict).raw
+
+    var cfg_mod_exports = JsVal.of_object()
+    cfg_mod_exports.set_str("Config", cfg_schema)
+    cfg_mod_exports.set_str("apply", register_js_function("cfgApply", 0, false, JsVal.of_undefined(),
+        TestPluginCallable { op: "noop", state: JsVal.of_undefined() }))
+
+    var cfg_plug_dir = bundle_dir.clone() + "/node_modules/@test/cfg-plug"
+    vfs_mkdir(cfg_plug_dir.clone(), true)
+    vfs_write_text(cfg_plug_dir.clone() + "/package.json", "{\"name\":\"@test/cfg-plug\",\"version\":\"1.0.0\",\"exports\":\"./index.mjs\"}")
+    var cfg_plug_entry = cfg_plug_dir + "/index.mjs"
+    vfs_write_text(cfg_plug_entry.clone(), "export function apply() {}\n")
+    register_virtual_module(cfg_plug_entry.clone(), cfg_mod_exports)
+    register_virtual_module(vfs_path_to_file_url(cfg_plug_entry), cfg_mod_exports)
+
+    var prof2_dir = resolve_profile_dir("cfg", JsVal.of_str(home.clone()))
+    var p2_bundles = JsVal.of_array()
+    p2_bundles.arr_push(JsVal.of_str("@test/cfg-bundle"))
+    p2_bundles.arr_push(JsVal.of_str("@test/absent-bundle"))
+    init_profile(prof2_dir, p2_bundles)
+    var prof2 = load_profile("dsh", "cfg", anchor.clone(), JsVal.of_str(home.clone()), JsVal.of_undefined())
+    var prof2_layers = prof2.prop_own_value(JsKey.str("layers"))
+    var l0_patches = JsVal.of_array()
+    if prof2_layers.arr_len() > 0 {
+        l0_patches = prof2_layers.arr_get(0).prop_own_value(JsKey.str("patches"))
+    }
+    var gen_layers = JsVal.of_array()
+    gen_layers.arr_push(l0_patches)
+    var dump_gen = await_p(generate_config_schema(prof2.share(), gen_layers, anchor.clone()))
+
+    var ro2 = JsVal.of_object()
+    ro2.set_str("installAnchor", JsVal.of_str(anchor))
+    ro2.set_str("profile", prof2.share())
+    ro2.set_str("home", JsVal.of_str(home))
+    var res2 = await_p(create_runtime_resolution(ro2))
+
+    var child_row = JsVal.of_object()
+    child_row.set_str("id", JsVal.of_str("cfg1"))
+    child_row.set_str("name", JsVal.of_str("@test/cfg-plug"))
+    var g_cfg = JsVal.of_array(); g_cfg.arr_push(child_row)
+    var grp_row = JsVal.of_object()
+    grp_row.set_str("id", JsVal.of_str("g"))
+    grp_row.set_str("name", JsVal.of_str("cordis:group"))
+    grp_row.set_str("group", JsVal.of_bool(true))
+    grp_row.set_str("config", g_cfg)
+    var coll_rows = JsVal.of_array(); coll_rows.arr_push(grp_row)
+    var dump_coll = await_p(collect_config_schemas(prof2, coll_rows, res2, JsVal.of_undefined()))
+
+    var gx = dump_gen.prop_own_value(JsKey.str("x-cordis"))
+    var g_entries = gx.prop_own_value(JsKey.str("entries"))
+    var g_diags = gx.prop_own_value(JsKey.str("diagnostics"))
+    var ge0 = JsVal.of_undefined()
+    if g_entries.arr_len() > 0 { ge0 = g_entries.arr_get(0) }
+
+    var cx = dump_coll.prop_own_value(JsKey.str("x-cordis"))
+    var c_entries = cx.prop_own_value(JsKey.str("entries"))
+    var ce1 = JsVal.of_undefined()
+    if c_entries.arr_len() > 1 { ce1 = c_entries.arr_get(1) }
+
+    var defs = dump_gen.prop_own_value(JsKey.str("$defs"))
+    var entry_list_def = defs.prop_own_value(JsKey.str("entryList"))
+
+    var s2 = JsVal.of_object()
+    s2.set_str("genEntriesLen", JsVal.of_int(g_entries.arr_len()))
+    s2.set_str("genEntry0Status", JsVal.of_str(str_prop(ge0.share(), "status")))
+    s2.set_str("genEntry0HasRef", JsVal.of_bool(str_prop(ge0, "configRef") != ""))
+    s2.set_str("genDiagsLen", JsVal.of_int(g_diags.arr_len()))
+    s2.set_str("collEntriesLen", JsVal.of_int(c_entries.arr_len()))
+    s2.set_str("collEntry1Status", JsVal.of_str(str_prop(ce1.share(), "status")))
+    s2.set_str("collEntry1HasRef", JsVal.of_bool(str_prop(ce1, "configRef") != ""))
+    s2.set_str("hasEntryListDef", JsVal.of_bool(entry_list_def.tag() == JS_OBJECT))
+    trace(c.clone(), 2, "config_schema_collect_and_generate", s2)
+    case_pass(c)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_boot_lifecycle_and_fail_loud"
+    reset_resolution_vfs()
+    reset_atomic_write_host()
+    app_boot_stderr_reset()
+    clear_virtual_modules()
+    install_default_internal_modules(true)
+
+    var root = "/p41-c4"
+    vfs_mkdir(root.clone(), true)
+
+    var good_plug = root.clone() + "/good-plugin.mjs"
+    vfs_write_text(good_plug.clone(), "export const name = 'good-plug'\n")
+    var good_exp = JsVal.of_object()
+    good_exp.set_str("name", JsVal.of_str("good-plug"))
+    good_exp.set_str("apply", register_js_function("goodApply", 2, false, JsVal.of_undefined(),
+        TestPluginCallable { op: "good_apply", state: JsVal.of_undefined() }))
+    register_virtual_module(good_plug.clone(), good_exp.share())
+    register_virtual_module(vfs_path_to_file_url(good_plug), good_exp)
+
+    var ok_cfg = root.clone() + "/cordis.yml"
+    vfs_write_text(ok_cfg.clone(), "- id: g1\n  name: \"./good-plugin.mjs\"\n  config:\n    tag: ok-41\n")
+
+    var prep_state = JsVal.of_array(); prep_state.arr_push(JsVal.of_bool(false))
+    var prep_fn = register_js_function("bootPrep", 0, false, JsVal.of_undefined(),
+        TestPluginCallable { op: "prepare_flag", state: prep_state.share() })
+    var ctx_ok = await_p(boot("dsh", ok_cfg, JsVal.of_undefined(), prep_fn, JsVal.of_undefined()))
+
+    var ldr = proxy_get(ctx_ok.share(), JsKey.str("loader"), ctx_ok.share())
+    var efn = proxy_get(ldr.share(), JsKey.str("entries"), ldr.share())
+    var entries_ok = proxy_apply(efn, ldr, List<JsVal>.new())
+
+    var root_p = proxy_get(ctx_ok.share(), JsKey.str("root"), ctx_ok.share())
+    var ldr_p = proxy_get(ctx_ok.share(), JsKey.str("loader"), ctx_ok.share())
+    var has_root = root_p.tag() == JS_OBJECT
+    var has_loader = ldr_p.tag() == JS_OBJECT
+
+    var fib = proxy_get(ctx_ok.share(), JsKey.str("fiber"), ctx_ok.share())
+    var dfn = proxy_get(fib.share(), JsKey.str("dispose"), fib.share())
+    var _d1 = await_p(proxy_apply(dfn, fib, List<JsVal>.new()))
+    var ldr_after = proxy_get(ctx_ok.share(), JsKey.str("loader"), ctx_ok.share())
+    var has_loader_after = ldr_after.tag() == JS_OBJECT
+
+    var p1 = JsVal.of_object()
+    p1.set_str("prepared", JsVal.of_bool(prep_state.arr_get(0).as_bool()))
+    p1.set_str("failLoudTimeoutMs", JsVal.of_int(FAIL_LOUD_RELEASE_TIMEOUT_MS))
+    p1.set_str("hasRoot", JsVal.of_bool(has_root))
+    p1.set_str("hasLoader", JsVal.of_bool(has_loader))
+    p1.set_str("hasLoaderAfterDispose", JsVal.of_bool(has_loader_after))
+    p1.set_str("entriesCount", JsVal.of_int(entries_ok.arr_len()))
+    trace(c.clone(), 1, "boot_success_and_startup_audit", p1)
+
+    // Step 2: boot failure + installFailLoud
+    var fail_plug = root.clone() + "/fail-plugin.mjs"
+    vfs_write_text(fail_plug.clone(), "export const name = 'fail-plug'\n")
+    var fail_exp = JsVal.of_object()
+    fail_exp.set_str("name", JsVal.of_str("fail-plug"))
+    fail_exp.set_str("apply", register_js_function("failApply", 0, false, JsVal.of_undefined(),
+        TestPluginCallable { op: "fail_apply", state: JsVal.of_undefined() }))
+    register_virtual_module(fail_plug.clone(), fail_exp.share())
+    register_virtual_module(vfs_path_to_file_url(fail_plug), fail_exp)
+
+    var bad_cfg = root.clone() + "/bad-cordis.yml"
+    vfs_write_text(bad_cfg.clone(), "- id: agent-loop\n  name: \"./fail-plugin.mjs\"\n")
+
+    var err_box = JsVal.of_array()
+    var _unused_ok = await_p_or_err(boot("dsh", bad_cfg, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined()), err_box.share())
+    var caught_is_startup = false
+    var caught_name = ""
+    var enum_startup = true
+    var enum_comp = true
+    var enum_entries = true
+    var cfg_path_norm = ""
+    var comp_plugins_len = -1
+    if err_box.arr_len() > 0 {
+        var berr = err_box.arr_get(0)
+        if is_startup_error(berr.share()) {
+            caught_is_startup = true
+            caught_name = str_prop(berr.share(), "name")
+            var ek = berr.own_enumerable_string_keys()
+            enum_startup = false
+            enum_comp = false
+            enum_entries = false
+            var ki = 0
+            while ki < ek.len() {
+                var kname = ek.get(ki).clone()
+                if kname == "startup" { enum_startup = true }
+                if kname == "composition" { enum_comp = true }
+                if kname == "entries" { enum_entries = true }
+                ki = ki + 1
+            }
+            var st_meta = berr.prop_own_value(JsKey.str("startup"))
+            cfg_path_norm = norm_str(str_prop(st_meta, "configurationPath"), root.clone())
+            var comp_meta = berr.prop_own_value(JsKey.str("composition"))
+            var cp = comp_meta.prop_own_value(JsKey.str("plugins"))
+            if is_arr_val(cp.share()) {
+                comp_plugins_len = cp.arr_len()
+            } else {
+                comp_plugins_len = 0
+            }
+        }
+    }
+
+    var listeners = JsVal.of_object()
+    var proc_stderr = JsVal.of_array()
+    var exit_box = JsVal.of_array(); exit_box.arr_push(JsVal.of_int(-1))
+    var mock_proc = JsVal.of_object()
+    listeners.set_str("proc", mock_proc.share())
+    mock_proc.set_str("on", register_js_function("procOn", 2, false, JsVal.of_undefined(),
+        TestPluginCallable { op: "proc_on", state: listeners.share() }))
+    mock_proc.set_str("off", register_js_function("procOff", 2, false, JsVal.of_undefined(),
+        TestPluginCallable { op: "proc_off", state: listeners.share() }))
+    var stderr_obj = JsVal.of_object()
+    stderr_obj.set_str("write", register_js_function("procWrite", 1, false, JsVal.of_undefined(),
+        TestPluginCallable { op: "proc_write", state: proc_stderr.share() }))
+    mock_proc.set_str("stderr", stderr_obj)
+    mock_proc.set_str("exit", register_js_function("procExit", 1, false, JsVal.of_undefined(),
+        TestPluginCallable { op: "proc_exit", state: exit_box.share() }))
+
+    var rel_state = JsVal.of_array(); rel_state.arr_push(JsVal.of_bool(false))
+    var rel_fn = register_js_function("relHook", 0, false, JsVal.of_undefined(),
+        TestPluginCallable { op: "release_flag", state: rel_state.share() })
+    var unsub = install_fail_loud("dsh", mock_proc, rel_fn)
+
+    var uh = listeners.prop_own_value(JsKey.str("unhandledRejection"))
+    var active_before = 0
+    if is_arr_val(uh.share()) {
+        active_before = uh.arr_len()
+        var ui = 0
+        while ui < uh.arr_len() {
+            var h = uh.arr_get(ui)
+            var hargs = List<JsVal>.new()
+            var rej_err = JsVal.of_object()
+            rej_err.set_str("name", JsVal.of_str("Error"))
+            rej_err.set_str("message", JsVal.of_str("async boom"))
+            rej_err.set_str("stack", JsVal.of_str("Error: async boom"))
+            hargs.push(rej_err.share())
+            var _hr = proxy_apply(h, JsVal.of_undefined(), hargs)
+            ui = ui + 1
+        }
+    }
+    drain_microtasks()
+    var _un = proxy_apply(unsub, JsVal.of_undefined(), List<JsVal>.new())
+    var uh_after = listeners.prop_own_value(JsKey.str("unhandledRejection"))
+    var active_after = 0
+    if is_arr_val(uh_after.share()) { active_after = uh_after.arr_len() }
+    var sprefix = proc_stderr.arr_len() == 1 && str_contains(proc_stderr.arr_get(0).as_str(), "dsh: fatal load failure:") && str_contains(proc_stderr.arr_get(0).as_str(), "async boom")
+
+    var p2 = JsVal.of_object()
+    p2.set_str("caughtIsStartup", JsVal.of_bool(caught_is_startup))
+    p2.set_str("caughtName", JsVal.of_str(caught_name))
+    p2.set_str("enumKeysHasStartup", JsVal.of_bool(enum_startup))
+    p2.set_str("enumKeysHasComposition", JsVal.of_bool(enum_comp))
+    p2.set_str("enumKeysHasEntries", JsVal.of_bool(enum_entries))
+    p2.set_str("cfgPathNorm", JsVal.of_str(cfg_path_norm))
+    p2.set_str("compPluginsLen", JsVal.of_int(comp_plugins_len))
+    p2.set_str("activeBefore", JsVal.of_int(active_before))
+    p2.set_str("activeAfter", JsVal.of_int(active_after))
+    p2.set_str("released", JsVal.of_bool(rel_state.arr_get(0).as_bool()))
+    p2.set_str("exitCode", JsVal.of_int(exit_box.arr_get(0).as_int()))
+    p2.set_str("stderrPrefix", JsVal.of_bool(sprefix))
+    trace(c.clone(), 2, "boot_failure_and_fail_loud", p2)
+    case_pass(c)
+}
+
+fn main() int {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

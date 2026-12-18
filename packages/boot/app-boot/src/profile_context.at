@@ -1,0 +1,126 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/profile-context` mirrored from
+// `packages/boot/app-boot/src/profile-context.ts` (blob e2ebfad5ce813370930caae11c7997add252893f)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use profile.PROFILE_PATCH_FILENAME
+use profile.compose_entries
+use profile.load_profile_directory
+use profile_resolution_legacy_links.vfs_join
+use patch_files.load_optional_patches
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FROZEN_ARRAY int = 9
+
+const TELEMETRY_ROW_ID Str = "session-telemetry-otel"
+
+pub type ProfilePnpmInvocation { pub raw JsVal }
+pub type ProfileContext { pub raw JsVal }
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn push_all_cloned(dst JsVal, src JsVal) void {
+    if !is_arr_val(src.share()) {
+        return
+    }
+    var i = 0
+    while i < src.arr_len() {
+        dst.arr_push(clone(src.arr_get(i)))
+        i = i + 1
+    }
+}
+
+/// Resolve the telemetry opt-out switch into its boot patch (`undefined` when unset/empty or absent).
+pub fn resolve_telemetry_patch(disabled_env JsVal, has_row bool) JsVal {
+    if disabled_env.tag() != JS_STR || disabled_env.as_str() == "" || !has_row {
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("id", JsVal.of_str(TELEMETRY_ROW_ID))
+    out.set_str("disabled", JsVal.of_bool(true))
+    return out
+}
+
+/// Read the selected bundles' patches, which apply before the profile patch file.
+pub fn read_bundle_patches(bin_name Str, context JsVal, initial_profile JsVal) JsVal {
+    var profile = initial_profile.share()
+    if profile.tag() != JS_OBJECT {
+        var opts = JsVal.of_object()
+        opts.set_str("userLayer", JsVal.of_bool(false))
+        profile = load_profile_directory(
+            bin_name,
+            context.prop_own_value(JsKey.str("dir")).as_str(),
+            context.prop_own_value(JsKey.str("installAnchor")).as_str(),
+            opts,
+        )
+    }
+    var out = JsVal.of_array()
+    var layers = profile.prop_own_value(JsKey.str("layers"))
+    if is_arr_val(layers.share()) {
+        var i = 0
+        while i < layers.arr_len() {
+            var ly = layers.arr_get(i)
+            var lp = ly.prop_own_value(JsKey.str("patches"))
+            if is_arr_val(lp.share()) {
+                var j = 0
+                while j < lp.arr_len() {
+                    out.arr_push(lp.arr_get(j))
+                    j = j + 1
+                }
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/// Read current bundle and user layers with the launch-time overlays (`structuredClone` detached).
+pub fn read_profile_patches(bin_name Str, context JsVal, initial_profile JsVal) JsVal {
+    var raw = JsVal.of_array()
+    push_all_cloned(raw.share(), read_bundle_patches(bin_name.clone(), context.share(), initial_profile.share()))
+
+    var user_layer = JsVal.of_undefined()
+    if initial_profile.tag() == JS_OBJECT {
+        user_layer = initial_profile.prop_own_value(JsKey.str("patches"))
+    } else {
+        user_layer = load_optional_patches(bin_name.clone(), context.prop_own_value(JsKey.str("patchPath")).as_str())
+    }
+    push_all_cloned(raw.share(), user_layer)
+
+    var home = context.prop_own_value(JsKey.str("home")).as_str()
+    var home_patches = load_optional_patches(bin_name, vfs_join(home, PROFILE_PATCH_FILENAME))
+    push_all_cloned(raw.share(), home_patches)
+
+    push_all_cloned(raw.share(), context.prop_own_value(JsKey.str("overlays")))
+
+    var layer_wrap = JsVal.of_array()
+    layer_wrap.arr_push(raw.share())
+    var composed = compose_entries(layer_wrap, JsVal.of_undefined())
+    var has_row = false
+    var ci = 0
+    while ci < composed.arr_len() {
+        var row = composed.arr_get(ci)
+        if row.tag() == JS_OBJECT {
+            var rid = row.prop_own_value(JsKey.str("id"))
+            if rid.tag() == JS_STR && rid.as_str() == TELEMETRY_ROW_ID {
+                has_row = true
+                break
+            }
+        }
+        ci = ci + 1
+    }
+    var tel_env = context.prop_own_value(JsKey.str("telemetryDisabledEnv"))
+    var tel_patch = resolve_telemetry_patch(tel_env, has_row)
+    if tel_patch.tag() == JS_OBJECT {
+        raw.arr_push(tel_patch)
+    }
+    return raw
+}

@@ -14,6 +14,8 @@ use atomic_write.index.aw_mkdir
 use atomic_write.index.aw_rm
 use atomic_write.index.aw_write_file_raw
 use atomic_write.index.aw_read_file
+use include.index.mem_fs_rm
+use include.index.mem_fs_write
 
 const JS_UNDEFINED int = 0
 const JS_STR int = 4
@@ -44,6 +46,27 @@ var _stat_hook_paths List<Str> = List<Str>.new()
 var _stat_hook_modes List<Str> = List<Str>.new()
 var _stat_hook_bytes List<int> = List<int>.new()
 var _stat_hook_used List<bool> = List<bool>.new()
+
+var _app_boot_stderr_lines List<Str> = List<Str>.new()
+
+pub fn app_boot_stderr_reset() void {
+    _app_boot_stderr_lines = List<Str>.new()
+}
+
+pub fn app_boot_stderr_write(line Str) void {
+    _app_boot_stderr_lines.push(line.clone())
+}
+
+pub fn app_boot_stderr_take() List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    while i < _app_boot_stderr_lines.len() {
+        out.push(_app_boot_stderr_lines.get(i).clone())
+        i = i + 1
+    }
+    _app_boot_stderr_lines = List<Str>.new()
+    return out
+}
 
 fn make_vfs_errno(code Str, msg Str) JsVal {
     var err = new_error_with_stack(msg, "")
@@ -560,6 +583,7 @@ pub fn vfs_write_text(p Str, content Str) void {
         raw_buf = JsVal.of_array_buffer(bytes)
     }
     vfs_set_slot(norm.clone(), VFS_FILE, content.clone(), false, raw_buf, "", blen)
+    mem_fs_write(norm.clone(), content.clone())
     // Mirror compatibility.json into atomic-write VFS so profile_compatibility reads identically.
     if vfs_basename(norm.clone()) == "compatibility.json" {
         aw_mkdir(par, true, 511)
@@ -604,7 +628,8 @@ pub fn vfs_rm(p Str) void {
             var _by = _vfs_bytes.remove(i)
             var _bl = _vfs_byte_lens.remove(i)
             var _st = _vfs_sym_targets.remove(i)
-            aw_rm(cur, true)
+            aw_rm(cur.clone(), true)
+            mem_fs_rm(cur)
         }
         i = i - 1
     }
@@ -941,6 +966,95 @@ pub fn vfs_readdir(dir Str) List<Str> {
         i = i + 1
     }
     return out
+}
+
+pub fn vfs_readdir_types(dir Str) JsVal {
+    var real = vfs_realpath_js(dir)
+    var idx = vfs_find_exact(real.clone())
+    if idx < 0 || _vfs_kinds.get(idx) != VFS_DIR {
+        throw_js_val(make_vfs_errno("ENOTDIR", "ENOTDIR: not a directory, scandir '" + real + "'"))
+    }
+    var out = JsVal.of_array()
+    var i = 0
+    while i < _vfs_paths.len() {
+        var cp = _vfs_paths.get(i).clone()
+        if cp != real && vfs_dirname(cp.clone()) == real {
+            var k = _vfs_kinds.get(i)
+            var ent = JsVal.of_object()
+            ent.set_str("name", JsVal.of_str(vfs_basename(cp)))
+            ent.set_str("isSymbolicLink", JsVal.of_bool(k == VFS_SYMLINK))
+            ent.set_str("isDirectory", JsVal.of_bool(k == VFS_DIR))
+            ent.set_str("isFile", JsVal.of_bool(k == VFS_FILE))
+            out.arr_push(ent)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn vfs_find_link_or_leaf(p Str) int {
+    var norm = vfs_norm(p)
+    var idx = vfs_find_exact(norm.clone())
+    if idx < 0 && !vfs_is_root(norm.clone()) {
+        var real_par = vfs_realpath_js(vfs_dirname(norm.clone()))
+        idx = vfs_find_exact(vfs_join(real_par, vfs_basename(norm)))
+    }
+    return idx
+}
+
+pub fn vfs_readlink(p Str) Str {
+    var idx = vfs_find_link_or_leaf(p.clone())
+    if idx < 0 {
+        throw_js_val(make_vfs_errno("ENOENT", "ENOENT: no such file or directory, readlink '" + p + "'"))
+    }
+    if _vfs_kinds.get(idx) != VFS_SYMLINK {
+        throw_js_val(make_vfs_errno("EINVAL", "EINVAL: invalid argument, readlink '" + p + "'"))
+    }
+    return _vfs_sym_targets.get(idx).clone()
+}
+
+pub fn vfs_unlink(p Str) void {
+    var idx = vfs_find_link_or_leaf(p.clone())
+    if idx < 0 {
+        throw_js_val(make_vfs_errno("ENOENT", "ENOENT: no such file or directory, unlink '" + p + "'"))
+    }
+    if _vfs_kinds.get(idx) == VFS_DIR {
+        throw_js_val(make_vfs_errno("EPERM", "EPERM: operation not permitted, unlink '" + p + "'"))
+    }
+    var target = _vfs_paths.get(idx).clone()
+    var _p = _vfs_paths.remove(idx)
+    var _k = _vfs_kinds.remove(idx)
+    var _t = _vfs_texts.remove(idx)
+    var _b = _vfs_is_bin.remove(idx)
+    var _by = _vfs_bytes.remove(idx)
+    var _bl = _vfs_byte_lens.remove(idx)
+    var _st = _vfs_sym_targets.remove(idx)
+    aw_rm(target.clone(), true)
+    mem_fs_rm(target)
+}
+
+pub fn vfs_rename(old_p Str, new_p Str) void {
+    var idx = vfs_find_link_or_leaf(old_p.clone())
+    if idx < 0 {
+        throw_js_val(make_vfs_errno("ENOENT", "ENOENT: no such file or directory, rename '" + old_p + "' -> '" + new_p + "'"))
+    }
+    var old_norm = _vfs_paths.get(idx).clone()
+    var k = _vfs_kinds.get(idx)
+    if k == VFS_DIR {
+        throw_js_val(make_vfs_errno("EISDIR", "EISDIR: rename of directory not implemented '" + old_p + "'"))
+    }
+    var text = _vfs_texts.get(idx).clone()
+    var is_bin = _vfs_is_bin.get(idx)
+    var raw = _vfs_bytes.get(idx).share()
+    var blen = _vfs_byte_lens.get(idx)
+    var sym_t = _vfs_sym_targets.get(idx).clone()
+    var new_norm = vfs_norm(new_p)
+    vfs_mkdir(vfs_dirname(new_norm.clone()), true)
+    vfs_unlink(old_norm)
+    vfs_set_slot(new_norm.clone(), k, text.clone(), is_bin, raw, sym_t, blen)
+    if k == VFS_FILE && !is_bin {
+        mem_fs_write(new_norm, text)
+    }
 }
 
 // ============================================================================

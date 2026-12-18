@@ -13,6 +13,8 @@ use cosmokit.index.JsVal
 use cosmokit.index.str_to_utf16
 use cordis.index.JsCallable
 use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
 use cordis.index.proxy_apply
 use cordis.index.proxy_get
 use cordis.index.register_js_function
@@ -1174,8 +1176,139 @@ type HostInternalCallable as JsCallable {
             }
             return default_cjs_resolve_native(req, par, is_main, opts)
         }
+        if .op == "base_esm_import" {
+            var sp_i = ""
+            if args.len() > 0 && args.get(0).tag() == JS_STR {
+                sp_i = args.get(0).as_str()
+            }
+            var pu_i = JsVal.of_undefined()
+            if args.len() > 1 {
+                pu_i = args.get(1).share()
+            }
+            var at_i = JsVal.of_undefined()
+            if args.len() > 2 {
+                at_i = args.get(2).share()
+            }
+            return host_esm_import(sp_i, pu_i, at_i)
+        }
         return JsVal.of_undefined()
     }
+}
+
+var _vmod_urls List<Str> = List<Str>.new()
+var _vmod_vals List<JsVal> = List<JsVal>.new()
+var _vmod_errs List<JsVal> = List<JsVal>.new()
+var _vmod_is_err List<bool> = List<bool>.new()
+
+fn normalize_mod_key(p Str) Str {
+    if str_starts_with(p.clone(), "file:") {
+        return vfs_path_to_file_url(vfs_file_url_to_path(p))
+    }
+    return vfs_path_to_file_url(p)
+}
+
+/// Reset the pure-Auto virtual module registry used by `ModuleLoader.import`.
+pub fn clear_virtual_modules() void {
+    _vmod_urls = List<Str>.new()
+    _vmod_vals = List<JsVal>.new()
+    _vmod_errs = List<JsVal>.new()
+    _vmod_is_err = List<bool>.new()
+}
+
+/// Register virtual module exports for a normalized path or `file://` URL.
+pub fn register_virtual_module(path_or_url Str, exports JsVal) void {
+    var key = normalize_mod_key(path_or_url)
+    var i = 0
+    while i < _vmod_urls.len() {
+        if _vmod_urls.get(i).clone() == key {
+            _vmod_vals.set(i, exports.share())
+            _vmod_errs.set(i, JsVal.of_undefined())
+            _vmod_is_err.set(i, false)
+            return
+        }
+        i = i + 1
+    }
+    _vmod_urls.push(key.clone())
+    _vmod_vals.push(exports.share())
+    _vmod_errs.push(JsVal.of_undefined())
+    _vmod_is_err.push(false)
+}
+
+/// Register an import/evaluation rejection error for a normalized path or `file://` URL.
+pub fn register_virtual_module_error(path_or_url Str, err JsVal) void {
+    var key = normalize_mod_key(path_or_url)
+    var i = 0
+    while i < _vmod_urls.len() {
+        if _vmod_urls.get(i).clone() == key {
+            _vmod_vals.set(i, JsVal.of_undefined())
+            _vmod_errs.set(i, err.share())
+            _vmod_is_err.set(i, true)
+            return
+        }
+        i = i + 1
+    }
+    _vmod_urls.push(key.clone())
+    _vmod_vals.push(JsVal.of_undefined())
+    _vmod_errs.push(err.share())
+    _vmod_is_err.push(true)
+}
+
+fn host_esm_import(specifier Str, parent_url JsVal, attrs JsVal) JsVal {
+    var pu = ""
+    if parent_url.tag() == JS_STR {
+        pu = parent_url.as_str()
+    }
+    var a_obj = attrs.share()
+    if a_obj.tag() != JS_OBJECT {
+        a_obj = JsVal.of_object()
+    }
+    var esm = active_internal_esm()
+    var ver_v = esm.prop_own_value(JsKey.str("version"))
+    var ver = ""
+    if ver_v.tag() == JS_STR {
+        ver = ver_v.as_str()
+    }
+    var rfn = esm.prop_own_value(JsKey.str("resolveSync"))
+    var rargs = List<JsVal>.new()
+    if ver == "v2" {
+        var req = JsVal.of_object()
+        req.set_str("specifier", JsVal.of_str(specifier))
+        req.set_str("attributes", a_obj)
+        rargs.push(JsVal.of_str(pu))
+        rargs.push(req.share())
+    } else {
+        rargs.push(JsVal.of_str(specifier))
+        rargs.push(JsVal.of_str(pu))
+        rargs.push(a_obj.share())
+    }
+    var resolved = JsVal.of_undefined()
+    var r_threw = false
+    var r_err = JsVal.of_undefined()
+    try {
+        resolved = proxy_apply(rfn, esm, rargs)
+    } catch err {
+        r_threw = true
+        r_err = take_thrown_val(err.to(Str))
+    }
+    if r_threw {
+        return promise_reject(r_err)
+    }
+    var uv = resolved.prop_own_value(JsKey.str("url"))
+    if uv.tag() != JS_STR {
+        return promise_resolve(JsVal.of_object())
+    }
+    var ukey = normalize_mod_key(uv.as_str())
+    var i = 0
+    while i < _vmod_urls.len() {
+        if _vmod_urls.get(i).clone() == ukey {
+            if _vmod_is_err.get(i) {
+                return promise_reject(_vmod_errs.get(i).share())
+            }
+            return promise_resolve(_vmod_vals.get(i).share())
+        }
+        i = i + 1
+    }
+    return promise_resolve(JsVal.of_object())
 }
 
 fn ensure_internal_modules_initialized() void {
@@ -1205,6 +1338,9 @@ pub fn install_default_internal_modules(modern bool) void {
         esm.set_str("resolveSync", r1s)
         esm.set_str("resolve", r1a)
     }
+    var imp_fn = register_js_function("import", 3, false, JsVal.of_undefined(),
+        HostInternalCallable { op: "base_esm_import", box: JsVal.of_undefined() })
+    esm.set_str("import", imp_fn)
     ModuleLoader.reset_cache()
     var classified = ModuleLoader.from_internal_with(24, esm.share())
     _active_esm_box = List<JsVal>.new()

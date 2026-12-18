@@ -1,0 +1,74 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/profile-sanitize` mirrored from
+// `packages/boot/app-boot/src/profile-sanitize.ts` (blob bc410d93c1be07e15eee57b9b82cf1453b2bd36d)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use profile.PROFILE_PATCH_FILENAME
+use profile.read_profile_manifest
+use profile_plugins.write_profile_bundles
+use profile_resolution_legacy_links.vfs_exists
+use profile_resolution_legacy_links.vfs_join
+use profile_resolution_legacy_links.vfs_rename
+
+const JS_OBJECT int = 6
+const JS_STR int = 4
+
+var _sanitize_now_ms int = 1000000000
+
+/// Test hook overriding timestamp counter used in backup filenames (0 restores default counter).
+pub fn set_sanitize_clock_ms(ms int) void {
+    if ms <= 0 {
+        _sanitize_now_ms = 1000000000
+    } else {
+        _sanitize_now_ms = ms
+    }
+}
+
+fn err_code_of(err JsVal) Str {
+    if err.tag() == JS_OBJECT {
+        var cv = err.prop_own_value(JsKey.str("code"))
+        if cv.tag() == JS_STR {
+            return cv.as_str()
+        }
+    }
+    return ""
+}
+
+/// Back up the profile patch and retain only the caller's recovery bundles.
+/// Returns backup path (`Str`) or `JsVal.of_undefined()` if `cordis.patch.yml` is absent.
+pub fn sanitize_profile(bin_name Str, profile_dir Str, bundles JsVal) JsVal {
+    var manifest = JsVal.of_undefined()
+    if vfs_exists(vfs_join(profile_dir.clone(), "package.json")) {
+        manifest = read_profile_manifest(bin_name, profile_dir.clone())
+    }
+    var patch_path = vfs_join(profile_dir.clone(), PROFILE_PATCH_FILENAME)
+    var ts = _sanitize_now_ms
+    _sanitize_now_ms = _sanitize_now_ms + 1
+    var backup_base = patch_path.clone() + ".bak-" + ts.to(Str)
+    var backup_path = backup_base.clone()
+    var ordinal = 0
+    while vfs_exists(backup_path.clone()) {
+        ordinal = ordinal + 1
+        backup_path = backup_base.clone() + "-" + ordinal.to(Str)
+    }
+    var has_backup = true
+    try {
+        vfs_rename(patch_path, backup_path.clone())
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        if err_code_of(tv.share()) != "ENOENT" {
+            throw_js_val(tv)
+        }
+        has_backup = false
+    }
+    if manifest.tag() != 0 { // !== undefined
+        var _w = write_profile_bundles(profile_dir, manifest, bundles)
+    }
+    if !has_backup {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_str(backup_path)
+}

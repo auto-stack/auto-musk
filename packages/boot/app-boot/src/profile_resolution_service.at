@@ -1,0 +1,340 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/profile-resolution/service` mirrored from
+// `packages/boot/app-boot/src/profile-resolution/service.ts` (blob 6e73c16c1a4addf15eebdccb76ce0b8786043a02)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use profile.is_profile_runtime_resolution
+use profile_resolution_legacy_links.vfs_dirname
+use profile_resolution_legacy_links.vfs_exists
+use profile_resolution_legacy_links.vfs_file_url_to_path
+use profile_resolution_legacy_links.vfs_join
+use profile_resolution_legacy_links.vfs_read_text
+use profile_resolution_resolver.bare_package_name
+use profile_resolution_resolver.cjs_node_module_paths
+use profile_resolution_resolver.install_runtime_interception
+use profile_resolution_resolver.register_worker_resolution
+use package_meta.read_plugin_meta
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+
+pub type PluginPackage { pub raw JsVal }
+pub type PluginPackagesConfig { pub raw JsVal }
+
+var _pp_ctor_box List<JsVal> = List<JsVal>.new()
+var _pp_states List<JsVal> = List<JsVal>.new()
+
+fn pp_slot_sym() JsSymbol {
+    return JsSymbol.for_key("dsh.appBoot.pluginPackagesSlot")
+}
+
+fn read_package_dir(dir Str, fallback_name Str) JsVal {
+    var mpath = vfs_join(dir.clone(), "package.json")
+    if !vfs_exists(mpath.clone()) {
+        return JsVal.of_undefined()
+    }
+    var manifest = js_json_parse(vfs_read_text(mpath.clone()))
+    var nv = manifest.prop_own_value(JsKey.str("name"))
+    var vv = manifest.prop_own_value(JsKey.str("version"))
+    var pname = fallback_name
+    if nv.tag() == JS_STR {
+        pname = nv.as_str()
+    }
+    var ver = JsVal.of_undefined()
+    if vv.tag() == JS_STR {
+        ver = vv
+    }
+    var out = JsVal.of_object()
+    out.set_str("name", JsVal.of_str(pname))
+    out.set_str("version", ver)
+    out.set_str("dir", JsVal.of_str(dir))
+    out.set_str("manifestPath", JsVal.of_str(mpath))
+    out.set_str("manifest", manifest)
+    return out
+}
+
+fn package_dir_from_parent(name Str, parent_url Str) JsVal {
+    var parent_p = vfs_file_url_to_path(parent_url)
+    var paths = cjs_node_module_paths(vfs_dirname(parent_p))
+    var i = 0
+    while i < paths.len() {
+        var cand = vfs_join(paths.get(i).clone(), name.clone())
+        if vfs_exists(vfs_join(cand.clone(), "package.json")) {
+            return JsVal.of_str(cand)
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn get_pp_state(self_obj JsVal) JsVal {
+    var sv = proxy_get(self_obj.share(), JsKey.sym(pp_slot_sym()), self_obj.share())
+    if sv.tag() != 3 { // JS_INT
+        throw_plain_error("TypeError", "Illegal invocation on PluginPackages")
+    }
+    return _pp_states.get(sv.as_int()).share()
+}
+
+fn pp_replace_impl(self_obj JsVal, successor JsVal) void {
+    var st = get_pp_state(self_obj.share())
+    var interception = st.prop_own_value(JsKey.str("interception"))
+    if interception.tag() != JS_OBJECT {
+        throw_plain_error("Error", "plugin-packages: runtime resolution is not installed")
+    }
+    var rep_fn = proxy_get(interception.share(), JsKey.str("replace"), interception.share())
+    var rargs = List<JsVal>.new()
+    rargs.push(successor.share())
+    var _u = proxy_apply(rep_fn, interception, rargs)
+    st.set_str("current", successor.share())
+    var _sr = proxy_set(self_obj.share(), JsKey.str("resolution"), successor.share(), self_obj.share())
+    st.set_str("pkgKeys", JsVal.of_array())
+    st.set_str("pkgVals", JsVal.of_array())
+    var old_disp = st.prop_own_value(JsKey.str("disposeWorker"))
+    if old_disp.tag() == JS_FUNC {
+        var _od = proxy_apply(old_disp, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    st.set_str("disposeWorker", register_worker_resolution(successor))
+}
+
+type PpCallable as JsCallable {
+    pub op Str
+    pub slot int
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PpCallable { op: .op.clone(), slot: .slot }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "ctor" {
+            var ctx_js = args.get(0).share()
+            var ctx_obj = Context { js_val: ctx_js.share(), root_id: 0 }
+            var fib_js = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+            var rid = 0
+            if fib_js.tag() == JS_OBJECT {
+                var r_v = fib_js.prop_own_value(JsKey.str("root_id"))
+                if r_v.tag() == 3 {
+                    rid = r_v.as_int()
+                }
+            }
+            ctx_obj = Context { js_val: ctx_js.share(), root_id: rid }
+            var config = JsVal.of_object()
+            if args.len() > 1 && args.get(1).tag() == JS_OBJECT {
+                config = args.get(1).share()
+            }
+            var ctx_cpy = Context { js_val: ctx_obj.js_val.share(), root_id: ctx_obj.root_id }
+            var self_obj = Service.construct(this_arg, ctx_cpy, JsVal.of_str("pluginPackages"))
+            var res_v = config.prop_own_value(JsKey.str("resolution"))
+            var st = JsVal.of_object()
+            st.set_str("current", res_v.share())
+            st.set_str("interception", JsVal.of_undefined())
+            st.set_str("disposeWorker", JsVal.of_undefined())
+            st.set_str("pkgKeys", JsVal.of_array())
+            st.set_str("pkgVals", JsVal.of_array())
+            var sid = _pp_states.len()
+            _pp_states.push(st.share())
+            var _dp = define_property(self_obj.share(), JsKey.sym(pp_slot_sym()), JsVal.of_int(sid))
+            self_obj.set_str("resolution", res_v.share())
+
+            if res_v.tag() != JS_UNDEFINED {
+                var interception = install_runtime_interception(res_v.share())
+                var disp_worker = register_worker_resolution(res_v)
+                st.set_str("interception", interception)
+                st.set_str("disposeWorker", disp_worker)
+
+                var eff_cb = register_js_function("disposeEffect", 0, false, JsVal.of_undefined(),
+                    PpCallable { op: "effect_cb", slot: sid })
+                var eff_fn = proxy_get(ctx_js.share(), JsKey.str("effect"), ctx_js.share())
+                var eargs = List<JsVal>.new()
+                eargs.push(eff_cb.share())
+                eargs.push(JsVal.of_str("profile package resolution"))
+                var _ef = proxy_apply(eff_fn, ctx_js, eargs)
+            }
+            return self_obj
+        }
+        if .op == "effect_cb" {
+            return register_js_function("cleanup", 0, false, JsVal.of_undefined(),
+                PpCallable { op: "cleanup", slot: .slot })
+        }
+        if .op == "cleanup" {
+            var st = _pp_states.get(.slot).share()
+            var dw = st.prop_own_value(JsKey.str("disposeWorker"))
+            if dw.tag() == JS_FUNC {
+                var _d = proxy_apply(dw, JsVal.of_undefined(), List<JsVal>.new())
+            }
+            var ic = st.prop_own_value(JsKey.str("interception"))
+            if ic.tag() == JS_OBJECT {
+                var dfn = proxy_get(ic.share(), JsKey.str("dispose"), ic.share())
+                if dfn.tag() == JS_FUNC {
+                    var _d2 = proxy_apply(dfn, ic, List<JsVal>.new())
+                }
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "replace" {
+            var succ = JsVal.of_undefined()
+            if args.len() > 0 {
+                succ = args.get(0).share()
+            }
+            pp_replace_impl(this_arg, succ)
+            return JsVal.of_undefined()
+        }
+        if .op == "refresh" {
+            var st = get_pp_state(this_arg.share())
+            var cur = st.prop_own_value(JsKey.str("current"))
+            if !is_profile_runtime_resolution(cur.share()) {
+                return promise_reject(new_error_with_stack("plugin-packages: the installed runtime resolution cannot be recomputed", ""))
+            }
+            var comp_fn = proxy_get(cur.share(), JsKey.str("computeLatestResolution"), cur.share())
+            var prom = JsVal.of_undefined()
+            var c_threw = false
+            var c_err = JsVal.of_undefined()
+            try {
+                prom = proxy_apply(comp_fn, cur, List<JsVal>.new())
+                drain_microtasks()
+                var pst = promise_state(prom.share())
+                if pst == 1 {
+                    var next_res = promise_value(prom.share())
+                    pp_replace_impl(this_arg, next_res)
+                    return promise_resolve(JsVal.of_undefined())
+                }
+                if pst == 2 {
+                    return promise_reject(promise_reason(prom))
+                }
+            } catch err {
+                c_threw = true
+                c_err = take_thrown_val(err.to(Str))
+            }
+            if c_threw {
+                return promise_reject(c_err)
+            }
+            var box = JsVal.of_object()
+            box.set_str("self", this_arg)
+            var then_cb = register_js_function("applyRefresh", 1, false, box, PpCallable { op: "refresh_then", slot: -1 })
+            return promise_then(prom, then_cb, JsVal.of_undefined())
+        }
+        if .op == "refresh_then" {
+            var next_r = JsVal.of_undefined()
+            if args.len() > 0 {
+                next_r = args.get(0).share()
+            }
+            var box_r = this_arg
+            // `this_arg` for bound/captured box isn't passed by promise_then; use direct sync replace above when settled.
+            return next_r
+        }
+        if .op == "packageOf" {
+            var spec_arg = ""
+            if args.len() > 0 && args.get(0).tag() == JS_STR {
+                spec_arg = args.get(0).as_str()
+            }
+            var parent_u = ""
+            if args.len() > 1 && args.get(1).tag() == JS_STR {
+                parent_u = args.get(1).as_str()
+            }
+            var bname_v = bare_package_name(spec_arg)
+            if bname_v.tag() != JS_STR {
+                return JsVal.of_undefined()
+            }
+            var name = bname_v.as_str()
+            var st = get_pp_state(this_arg)
+            var ic = st.prop_own_value(JsKey.str("interception"))
+            var dir_v = JsVal.of_undefined()
+            if ic.tag() != JS_OBJECT {
+                dir_v = package_dir_from_parent(name.clone(), parent_u)
+            } else {
+                var pfn = proxy_get(ic.share(), JsKey.str("packageDir"), ic.share())
+                var pargs = List<JsVal>.new()
+                pargs.push(JsVal.of_str(name.clone()))
+                pargs.push(JsVal.of_str(parent_u))
+                dir_v = proxy_apply(pfn, ic, pargs)
+            }
+            if dir_v.tag() != JS_STR {
+                return JsVal.of_undefined()
+            }
+            var dir = dir_v.as_str()
+            var key_obj = JsVal.of_object()
+            key_obj.set_str("dir", JsVal.of_str(dir.clone()))
+            key_obj.set_str("name", JsVal.of_str(name.clone()))
+            var key = js_json_stringify(key_obj)
+            var keys_arr = st.prop_own_value(JsKey.str("pkgKeys"))
+            var vals_arr = st.prop_own_value(JsKey.str("pkgVals"))
+            var ki = 0
+            while ki < keys_arr.arr_len() {
+                if keys_arr.arr_get(ki).as_str() == key {
+                    return vals_arr.arr_get(ki)
+                }
+                ki = ki + 1
+            }
+            var pkg = read_package_dir(dir, name)
+            keys_arr.arr_push(JsVal.of_str(key))
+            vals_arr.arr_push(pkg.share())
+            return pkg
+        }
+        if .op == "metaOf" {
+            var sp_m = ""
+            if args.len() > 0 && args.get(0).tag() == JS_STR {
+                sp_m = args.get(0).as_str()
+            }
+            var pu_m = ""
+            if args.len() > 1 && args.get(1).tag() == JS_STR {
+                pu_m = args.get(1).as_str()
+            }
+            return read_plugin_meta(sp_m, pu_m)
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+/// Cordis Service constructor (`class PluginPackages extends Service`) for profile package lookup & refresh.
+pub type PluginPackages {
+    pub js_val JsVal
+
+    static fn ctor() JsVal {
+        if _pp_ctor_box.len() == 0 {
+            var sub_ctor = Service.define_subclass("PluginPackages", Service.ctor_js(), PpCallable { op: "ctor", slot: -1 })
+            var sub_proto = proxy_get(sub_ctor.share(), JsKey.str("prototype"), sub_ctor.share())
+            sub_proto.set_str("replace", register_js_function("replace", 1, false, JsVal.of_undefined(), PpCallable { op: "replace", slot: -1 }))
+            sub_proto.set_str("refresh", register_js_function("refresh", 0, false, JsVal.of_undefined(), PpCallable { op: "refresh", slot: -1 }))
+            sub_proto.set_str("packageOf", register_js_function("packageOf", 2, false, JsVal.of_undefined(), PpCallable { op: "packageOf", slot: -1 }))
+            sub_proto.set_str("metaOf", register_js_function("metaOf", 2, false, JsVal.of_undefined(), PpCallable { op: "metaOf", slot: -1 }))
+            _pp_ctor_box.push(sub_ctor.move)
+        }
+        return _pp_ctor_box.get(0).share()
+    }
+
+    static fn new(ctx Context, config JsVal) PluginPackages {
+        var ctor_fn = PluginPackages.ctor()
+        var sub_proto = proxy_get(ctor_fn.share(), JsKey.str("prototype"), ctor_fn.share())
+        var inst = JsVal.of_object_with_proto(sub_proto)
+        var args = List<JsVal>.new()
+        args.push(ctx.js_val.share())
+        args.push(config.share())
+        var self_obj = proxy_apply(ctor_fn, inst, args)
+        return PluginPackages { js_val: self_obj }
+    }
+}

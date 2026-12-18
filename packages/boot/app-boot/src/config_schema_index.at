@@ -1,0 +1,103 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/config-schema` barrel + `generateConfigSchema` mirrored from
+// `packages/boot/app-boot/src/config-schema/index.ts` (blob 44bb5532495445c2014046c519a55893c4364ae3)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use profile.compose_entries
+use profile.create_runtime_resolution
+use config_schema_collect.collect_config_schemas
+
+pub use config_schema_types.ConfigSchemaDump
+pub use config_schema_types.ConfigSchemaDiagnostic
+pub use config_schema_types.NativeConfigSchema
+
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_STR int = 4
+const JS_FROZEN_ARRAY int = 9
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+type SchemaWarnCallable as JsCallable {
+    pub diags JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SchemaWarnCallable { diags: .diags.share() }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        var msg = ""
+        if args.len() > 0 && args.get(0).tag() == JS_STR {
+            msg = args.get(0).as_str()
+        }
+        var d = JsVal.of_object()
+        d.set_str("level", JsVal.of_str("warning"))
+        d.set_str("message", JsVal.of_str(msg))
+        .diags.arr_push(d)
+        return JsVal.of_undefined()
+    }
+}
+
+/// Generate JSON Schema for a prepared profile's ordered patch layers without mounting plugins.
+pub fn generate_config_schema(profile JsVal, layers JsVal, install_anchor Str) JsVal {
+    var diagnostics = JsVal.of_array()
+    var skipped = profile.prop_own_value(JsKey.str("skippedBundles"))
+    if is_arr_val(skipped.share()) {
+        var si = 0
+        while si < skipped.arr_len() {
+            var item = skipped.arr_get(si)
+            if item.tag() == JS_OBJECT {
+                var pkg_v = item.prop_own_value(JsKey.str("packageName"))
+                var pkg_json = js_json_stringify(pkg_v)
+                var d = JsVal.of_object()
+                d.set_str("level", JsVal.of_str("error"))
+                d.set_str("message", JsVal.of_str("Selected profile bundle " + pkg_json + " could not be loaded; repair or remove its bundle selection."))
+                diagnostics.arr_push(d)
+            }
+            si = si + 1
+        }
+    }
+    var warn_cb = register_js_function("genSchemaWarn", 1, false, JsVal.of_undefined(),
+        SchemaWarnCallable { diags: diagnostics.share() })
+    var entries = JsVal.of_undefined()
+    var resolution = JsVal.of_undefined()
+    var prep_ok = false
+    var prep_err = JsVal.of_undefined()
+    try {
+        entries = compose_entries(layers, warn_cb)
+        var r_opts = JsVal.of_object()
+        r_opts.set_str("installAnchor", JsVal.of_str(install_anchor))
+        r_opts.set_str("profile", profile.share())
+        var rp = create_runtime_resolution(r_opts)
+        drain_microtasks()
+        var rst = promise_state(rp.share())
+        if rst == 1 {
+            resolution = promise_value(rp)
+            prep_ok = true
+        } else if rst == 2 {
+            prep_err = promise_reason(rp)
+        }
+    } catch err {
+        prep_err = take_thrown_val(err.to(Str))
+    }
+    if !prep_ok {
+        return promise_reject(prep_err)
+    }
+    return collect_config_schemas(profile, entries, resolution, diagnostics)
+}
