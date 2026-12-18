@@ -1,6 +1,6 @@
-// Minimal settings barrel re-exporting redaction contracts for PLAN-023 consumers.
-// Remaining settings-runtime modules (Cordis service, schema form projection, yaml patches)
-// stay deferred until R3+ Cordis & Loader plans land.
+// Pure Auto `@deepseek-ai/dsh-settings` mirrored from deepseek-harness
+// `packages/settings/settings/src/index.ts` (blob 5e9a9cd59d020b6b2eddc11640bba3702f8007f2)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
 
 pub use redact.SchemaNode
 pub use redact.RedactedSecret
@@ -8,3 +8,1376 @@ pub use redact.RedactedValue
 pub use redact.is_record
 pub use redact.redact_secrets_node
 pub use redact.redact_secrets
+pub use types.SettingsNamespace
+pub use types.SettingsSecretView
+pub use types.SettingsNamespaceView
+pub use types.SettingsPathOpView
+pub use types.SettingsDescribeValue
+pub use schema.plain_config
+pub use schema.volatile_form
+pub use schema.project_form
+pub use schema.is_volatile_path
+use schema.schema_to_json_val
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use cosmokit.index.define_property
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.resolve_config
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_stringify
+use loader.index.interpolate
+use include.index.yaml_load_entry_list
+use app_boot.index.runtime_platform
+use app_boot.index.vfs_exists
+use app_boot.index.vfs_join
+use app_boot.index.vfs_read_text
+use app_boot.index.vfs_rename
+use config_editor.index.ConfigEditor
+
+pub type SettingsDescriptor { pub raw JsVal }
+pub type SettingsDescribeOptions { pub raw JsVal }
+pub type SettingsPathOp { pub raw JsVal }
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_NUMBER int = 8
+const JS_FROZEN_ARRAY int = 9
+
+const FIBER_ACTIVE int = 2
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn await_p(p JsVal) JsVal {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    if st == 1 { return promise_value(p) }
+    if st == 2 { throw_js_val(promise_reason(p)) }
+    return p
+}
+
+fn conflict_error_sym() JsSymbol {
+    return JsSymbol.for_key("dsh.settings.SettingsConflictError")
+}
+
+/// Construct a `SettingsConflictError` (`code = "SETTINGS_CONFLICT"`, `expected`, `actual`).
+pub fn make_settings_conflict_error(ns Str, expected int, actual int) JsVal {
+    var err = new_error_with_stack(
+        "settings namespace \"" + ns + "\" changed since it was read (expected revision " + expected.to(Str) + ", now " + actual.to(Str) + ")",
+        "",
+    )
+    err.set_str("name", JsVal.of_str("SettingsConflictError"))
+    err.set_str("code", JsVal.of_str("SETTINGS_CONFLICT"))
+    err.set_str("expected", JsVal.of_int(expected))
+    err.set_str("actual", JsVal.of_int(actual))
+    var _dm = define_property(err.share(), JsKey.sym(conflict_error_sym()), JsVal.of_bool(true))
+    return err
+}
+
+/// Test whether an error value is a `SettingsConflictError`.
+pub fn is_settings_conflict_error(err JsVal) bool {
+    if err.tag() != JS_OBJECT {
+        return false
+    }
+    var mv = err.prop_own_value(JsKey.sym(conflict_error_sym()))
+    if mv.tag() == JS_BOOL && mv.as_bool() {
+        return true
+    }
+    var nv = err.prop_own_value(JsKey.str("name"))
+    return nv.tag() == JS_STR && nv.as_str() == "SettingsConflictError"
+}
+
+fn is_plain_object(value JsVal) bool {
+    if value.tag() != JS_OBJECT {
+        return false
+    }
+    var proto = value.get_proto()
+    var pt = proto.tag()
+    if pt != JS_UNDEFINED && pt != JS_NULL {
+        return false
+    }
+    // Note: reject synthetic non-plain host objects tagged with `__nonPlain` or `Error` names/stacks only if marked.
+    if value.has_own(JsKey.sym(JsSymbol.for_key("dsh.settings.nonPlain"))) {
+        return false
+    }
+    return true
+}
+
+fn is_digit_str(ch Str) bool {
+    return ch == "0" || ch == "1" || ch == "2" || ch == "3" || ch == "4" || ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9"
+}
+
+fn is_nonneg_int_str(s Str) bool {
+    var n = s.len()
+    if n == 0 { return false }
+    if s == "0" { return true }
+    var c0 = s.slice(0, 1).to(Str)
+    if !is_digit_str(c0.clone()) || c0 == "0" { return false }
+    var i = 1
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if !is_digit_str(ch) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn parse_nonneg_int(s Str) int {
+    var v = 0
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var d = s.slice(i, i + 1).to(Str)
+        var dv = 0
+        if d == "1" { dv = 1 }
+        if d == "2" { dv = 2 }
+        if d == "3" { dv = 3 }
+        if d == "4" { dv = 4 }
+        if d == "5" { dv = 5 }
+        if d == "6" { dv = 6 }
+        if d == "7" { dv = 7 }
+        if d == "8" { dv = 8 }
+        if d == "9" { dv = 9 }
+        v = v * 10 + dv
+        i = i + 1
+    }
+    return v
+}
+
+fn apply_path_edit(input JsVal, path JsVal, idx int, op_kind Str, op_val JsVal, node JsVal) JsVal {
+    if idx >= path.arr_len() {
+        if op_kind == "set" {
+            return op_val
+        }
+        return JsVal.of_undefined()
+    }
+    var head = path.arr_get(idx).as_str()
+    var has_more = (idx + 1 < path.arr_len())
+    var value = input.share()
+    if value.tag() == JS_UNDEFINED && (node.tag() == JS_OBJECT || node.tag() == JS_FUNC) {
+        var meta = node.prop_own_value(JsKey.str("meta"))
+        if meta.tag() == JS_OBJECT {
+            value = meta.prop_own_value(JsKey.str("default"))
+        }
+    }
+    if is_arr_val(value.share()) {
+        var len = value.arr_len()
+        if !is_nonneg_int_str(head.clone()) {
+            throw_plain_error("TypeError", "Config array index \"" + head + "\" is out of range")
+        }
+        var ai = parse_nonneg_int(head.clone())
+        if ai > len || (ai == len && (has_more || op_kind == "unset")) {
+            throw_plain_error("TypeError", "Config array index \"" + head + "\" is out of range")
+        }
+        var out_arr = JsVal.of_array()
+        var k = 0
+        while k < len {
+            out_arr.arr_push(value.arr_get(k))
+            k = k + 1
+        }
+        if !has_more && op_kind == "unset" {
+            out_arr.arr_splice_remove_one(ai)
+        } else {
+            var elem_in = JsVal.of_undefined()
+            if ai < len { elem_in = value.arr_get(ai) }
+            var child_schema = JsVal.of_undefined()
+            if node.tag() == JS_OBJECT || node.tag() == JS_FUNC {
+                child_schema = node.prop_own_value(JsKey.str("inner"))
+            }
+            var new_elem = apply_path_edit(elem_in, path, idx + 1, op_kind, op_val, child_schema)
+            if ai < len {
+                out_arr.arr_set(ai, new_elem)
+            } else {
+                out_arr.arr_push(new_elem)
+            }
+        }
+        return out_arr
+    }
+
+    var result = JsVal.of_object()
+    if is_plain_object(value.share()) {
+        var ks = value.own_enumerable_string_keys()
+        var ki = 0
+        while ki < ks.len() {
+            var k2 = ks.get(ki).clone()
+            result.set_str(k2.clone(), value.prop_own_value(JsKey.str(k2)))
+            ki = ki + 1
+        }
+    }
+    var cur_child = JsVal.of_undefined()
+    if result.has_own(JsKey.str(head.clone())) {
+        cur_child = result.prop_own_value(JsKey.str(head.clone()))
+    }
+    var child_node = JsVal.of_undefined()
+    if node.tag() == JS_OBJECT || node.tag() == JS_FUNC {
+        var dict = node.prop_own_value(JsKey.str("dict"))
+        if dict.tag() == JS_OBJECT {
+            child_node = dict.prop_own_value(JsKey.str(head.clone()))
+        }
+        if child_node.tag() == JS_UNDEFINED {
+            child_node = node.prop_own_value(JsKey.str("inner"))
+        }
+    }
+    var next_child = apply_path_edit(cur_child, path, idx + 1, op_kind, op_val, child_node)
+    if next_child.tag() == JS_UNDEFINED {
+        var _dr = result.delete_own(JsKey.str(head))
+    } else {
+        result.set_str(head, next_child)
+    }
+    return result
+}
+
+fn apply_path_op(section JsVal, op JsVal, schema JsVal) JsVal {
+    var op_kind = op.prop_own_value(JsKey.str("op")).as_str()
+    var path = op.prop_own_value(JsKey.str("path"))
+    var op_val = op.prop_own_value(JsKey.str("value"))
+    var res = apply_path_edit(section, path, 0, op_kind, op_val, schema)
+    if !is_plain_object(res.share()) {
+        throw_plain_error("TypeError", "Config root must be a plain object")
+    }
+    return res
+}
+
+fn describe_rejected(value JsVal) Str {
+    var t = value.tag()
+    if t == JS_UNDEFINED { return "undefined" }
+    if t == JS_FUNC { return "a function" }
+    if t == JS_OBJECT {
+        var proto = value.get_proto()
+        if proto.tag() == JS_OBJECT {
+            var ctor = proxy_get(proto.share(), JsKey.str("constructor"), proto.share())
+            if ctor.tag() == JS_FUNC {
+                var nm = proxy_get(ctor.share(), JsKey.str("name"), ctor.share())
+                if nm.tag() == JS_STR && nm.as_str() != "" && nm.as_str() != "Object" {
+                    return "a " + nm.as_str()
+                }
+            }
+        }
+        var cls = value.prop_own_value(JsKey.sym(JsSymbol.for_key("dsh.settings.nonPlain")))
+        if cls.tag() == JS_STR && cls.as_str() != "" && cls.as_str() != "Object" {
+            return "a " + cls.as_str()
+        }
+        return "a non-plain object"
+    }
+    if t == JS_INT || t == JS_NUMBER { return "a number" }
+    if t == JS_BOOL { return "a boolean" }
+    if t == JS_STR { return "a string" }
+    return "a symbol"
+}
+
+fn visiting_contains(visiting List<JsVal>, target JsVal) bool {
+    var i = 0
+    while i < visiting.len() {
+        if visiting.get(i).same_ref(target.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn clone_json_walk(value JsVal, path Str, visiting List<JsVal>) JsVal {
+    var t = value.tag()
+    if t == JS_NULL || t == JS_STR || t == JS_BOOL || t == JS_INT {
+        return value
+    }
+    if t == JS_NUMBER {
+        var x = value.as_f64()
+        var fin_diff = x - x
+        if fin_diff != fin_diff {
+            throw_plain_error("TypeError", "Config " + path + " contains a non-finite number")
+        }
+        return value
+    }
+    if is_arr_val(value.share()) {
+        if visiting_contains(visiting, value.share()) {
+            throw_plain_error("TypeError", "Config " + path + " contains a circular reference")
+        }
+        visiting.push(value.share())
+        var out_arr = JsVal.of_array()
+        var n = value.arr_len()
+        var i = 0
+        var err_caught = false
+        var err_v = JsVal.of_undefined()
+        try {
+            while i < n {
+                out_arr.arr_push(clone_json_walk(value.arr_get(i), path.clone() + "[" + i.to(Str) + "]", visiting))
+                i = i + 1
+            }
+        } catch e {
+            err_caught = true
+            err_v = take_thrown_val(e.to(Str))
+        }
+        var _p = visiting.pop()
+        if err_caught {
+            throw_js_val(err_v)
+        }
+        return out_arr
+    }
+    if is_plain_object(value.share()) {
+        if visiting_contains(visiting, value.share()) {
+            throw_plain_error("TypeError", "Config " + path + " contains a circular reference")
+        }
+        visiting.push(value.share())
+        var out_obj = JsVal.of_object()
+        var keys = value.own_enumerable_string_keys()
+        var ki = 0
+        var err_caught2 = false
+        var err_v2 = JsVal.of_undefined()
+        try {
+            while ki < keys.len() {
+                var k = keys.get(ki).clone()
+                var entry = value.prop_own_value(JsKey.str(k.clone()))
+                if entry.tag() != JS_UNDEFINED {
+                    out_obj.set_str(k.clone(), clone_json_walk(entry, path.clone() + "." + k, visiting))
+                }
+                ki = ki + 1
+            }
+        } catch e2 {
+            err_caught2 = true
+            err_v2 = take_thrown_val(e2.to(Str))
+        }
+        var _p2 = visiting.pop()
+        if err_caught2 {
+            throw_js_val(err_v2)
+        }
+        return out_obj
+    }
+    throw_plain_error("TypeError", "Config " + path + " contains " + describe_rejected(value))
+    return JsVal.of_undefined()
+}
+
+fn clone_json_shaped(root JsVal) JsVal {
+    if !is_plain_object(root.share()) {
+        throw_plain_error("TypeError", "Config $ contains a non-plain root")
+    }
+    var visiting = List<JsVal>.new()
+    return clone_json_walk(root, "$", visiting)
+}
+
+fn merge_layers(under JsVal, over JsVal) JsVal {
+    if !is_plain_object(under.share()) || !is_plain_object(over.share()) {
+        return over
+    }
+    var merged = JsVal.of_object()
+    var ukeys = under.own_enumerable_string_keys()
+    var ui = 0
+    while ui < ukeys.len() {
+        var uk = ukeys.get(ui).clone()
+        merged.set_str(uk.clone(), under.prop_own_value(JsKey.str(uk)))
+        ui = ui + 1
+    }
+    var okeys = over.own_enumerable_string_keys()
+    var oi = 0
+    while oi < okeys.len() {
+        var ok = okeys.get(oi).clone()
+        var ov = over.prop_own_value(JsKey.str(ok.clone()))
+        if merged.has_own(JsKey.str(ok.clone())) {
+            merged.set_str(ok.clone(), merge_layers(merged.prop_own_value(JsKey.str(ok)), ov))
+        } else {
+            merged.set_str(ok, ov)
+        }
+        oi = oi + 1
+    }
+    return merged
+}
+
+fn member_of(node JsVal, key Str, own bool) JsVal {
+    if !is_plain_object(node.share()) && !is_arr_val(node.share()) {
+        return JsVal.of_undefined()
+    }
+    if own {
+        var has_k bool = node.has_own(JsKey.str(key.clone()))
+        if !has_k {
+            return JsVal.of_undefined()
+        }
+    }
+    return proxy_get(node.share(), JsKey.str(key), node.share())
+}
+
+fn legacy_entry_id(section Str) Str {
+    if section == "ui-developer-tools" { return "ui-settings" }
+    if section == "ui-onboarding" { return "ui-settings-general" }
+    if section == "shell" {
+        if runtime_platform() == "win32" { return "pwsh-sandbox" }
+        return "bash-sandbox"
+    }
+    return section
+}
+
+fn inherited_config(runtime JsVal, inherited JsVal) JsVal {
+    var out = inherited.share()
+    try {
+        out = resolve_config(runtime, inherited)
+    } catch err {
+        var _tv = take_thrown_val(err.to(Str))
+    }
+    return out
+}
+
+fn sf_slot_sym() JsSymbol {
+    return JsSymbol.for_key("dsh.settings.slot")
+}
+
+var _sf_states List<JsVal> = List<JsVal>.new()
+var _sf_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn get_sf_state(self_obj JsVal) JsVal {
+    var sv = proxy_get(self_obj.share(), JsKey.sym(sf_slot_sym()), self_obj.share())
+    if sv.tag() != JS_INT {
+        throw_plain_error("TypeError", "Illegal invocation on SettingsForms")
+    }
+    return _sf_states.get(sv.as_int()).share()
+}
+
+fn sf_entry_schema(entry JsVal) JsVal {
+    var fib = proxy_get(entry.share(), JsKey.str("fiber"), entry.share())
+    if fib.tag() != JS_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var rt = proxy_get(fib.share(), JsKey.str("runtime"), fib.share())
+    if rt.tag() != JS_OBJECT && rt.tag() != JS_FUNC {
+        return JsVal.of_undefined()
+    }
+    var schema = proxy_get(rt.share(), JsKey.str("Config"), rt.share())
+    if schema.tag() == JS_OBJECT || schema.tag() == JS_FUNC {
+        if proxy_get(schema.share(), JsKey.str("toJSON"), schema.share()).tag() == JS_FUNC || schema.prop_own_value(JsKey.str("type")).tag() == JS_STR {
+            return schema
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn sf_schema_to_json(schema JsVal) JsVal {
+    return schema_to_json_val(schema)
+}
+
+fn sf_log_error(owner JsVal, err JsVal) void {
+    var lg = proxy_get(owner.share(), JsKey.str("logger"), owner.share())
+    if lg.tag() == JS_OBJECT {
+        var efn = proxy_get(lg.share(), JsKey.str("error"), lg.share())
+        if efn.tag() == JS_FUNC {
+            var args = List<JsVal>.new(); args.push(err.move)
+            var _u = proxy_apply(efn, lg, args)
+        }
+    }
+}
+
+fn sf_log_warn(owner JsVal, args List<JsVal>) void {
+    var lg = proxy_get(owner.share(), JsKey.str("logger"), owner.share())
+    if lg.tag() == JS_OBJECT {
+        var wfn = proxy_get(lg.share(), JsKey.str("warn"), lg.share())
+        if wfn.tag() == JS_FUNC {
+            var _u = proxy_apply(wfn, lg, args)
+        }
+    }
+}
+
+fn sf_log_info(owner JsVal, fmt Str, a1 Str, a2 Str) void {
+    var lg = proxy_get(owner.share(), JsKey.str("logger"), owner.share())
+    if lg.tag() == JS_OBJECT {
+        var ifn = proxy_get(lg.share(), JsKey.str("info"), lg.share())
+        if ifn.tag() == JS_FUNC {
+            var args = List<JsVal>.new()
+            args.push(JsVal.of_str(fmt))
+            args.push(JsVal.of_str(a1))
+            args.push(JsVal.of_str(a2))
+            var _u = proxy_apply(ifn, lg, args)
+        }
+    }
+}
+
+fn sf_get_presentation(st JsVal, fiber JsVal) JsVal {
+    var keys = st.prop_own_value(JsKey.str("presKeys"))
+    var vals = st.prop_own_value(JsKey.str("presVals"))
+    var i = 0
+    while i < keys.arr_len() {
+        if keys.arr_get(i).same_ref(fiber.share()) {
+            return vals.arr_get(i)
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn sf_cached_schema_meta(st JsVal, schema JsVal) JsVal {
+    var skeys = st.prop_own_value(JsKey.str("schemaKeys"))
+    var svals = st.prop_own_value(JsKey.str("schemaVals"))
+    var i = 0
+    while i < skeys.arr_len() {
+        if skeys.arr_get(i).same_ref(schema.share()) {
+            return svals.arr_get(i)
+        }
+        i = i + 1
+    }
+    var form = volatile_form(schema.share())
+    var meta = JsVal.of_object()
+    if form.tag() == JS_UNDEFINED {
+        meta.set_str("hasForm", JsVal.of_bool(false))
+    } else {
+        meta.set_str("hasForm", JsVal.of_bool(true))
+        meta.set_str("form", form.share())
+        meta.set_str("schemaJson", sf_schema_to_json(schema.share()))
+        meta.set_str("formJson", sf_schema_to_json(form))
+    }
+    skeys.arr_push(schema)
+    svals.arr_push(meta.share())
+    return meta
+}
+
+fn sf_track_entry_revision(st JsVal, owner JsVal, emit_fn JsVal, entry JsVal, efib JsVal, schema_json JsVal, active_ids List<Str>) JsVal {
+    var eid = proxy_get(entry.share(), JsKey.str("id"), entry.share()).as_str()
+    active_ids.push(eid.clone())
+
+    var opt = proxy_get(entry.share(), JsKey.str("options"), entry.share())
+    var ns_str = opt.prop_own_value(JsKey.str("id")).as_str()
+    var ecfg_opt = opt.prop_own_value(JsKey.str("config"))
+    if ecfg_opt.tag() == JS_UNDEFINED { ecfg_opt = JsVal.of_object() }
+
+    var raw_arr = JsVal.of_array()
+    raw_arr.arr_push(proxy_get(efib.share(), JsKey.str("uid"), efib.share()))
+    raw_arr.arr_push(schema_json)
+    raw_arr.arr_push(ecfg_opt)
+    var raw_str = js_json_stringify(raw_arr)
+
+    var fctx = proxy_get(efib.share(), JsKey.str("ctx"), efib.share())
+    var fctx_fib = proxy_get(fctx.share(), JsKey.str("fiber"), fctx.share())
+    var pres = sf_get_presentation(st.share(), fctx_fib)
+    var auto_gen = true
+    if pres.tag() == JS_OBJECT {
+        var av = pres.prop_own_value(JsKey.str("auto"))
+        if av.tag() != JS_UNDEFINED {
+            var af bool = av.is_falsy()
+            auto_gen = !af
+        }
+    }
+
+    var rev_keys = st.prop_own_value(JsKey.str("revKeys"))
+    var rev_vals = st.prop_own_value(JsKey.str("revVals"))
+    var prev_idx = -1
+    var rki = 0
+    while rki < rev_keys.arr_len() {
+        if rev_keys.arr_get(rki).as_str() == eid {
+            prev_idx = rki
+            break
+        }
+        rki = rki + 1
+    }
+    var revision = 0
+    var changed = false
+    if prev_idx >= 0 {
+        var prev = rev_vals.arr_get(prev_idx)
+        var prev_raw = prev.prop_own_value(JsKey.str("raw"))
+        var prev_rev = prev.prop_own_value(JsKey.str("revision")).as_int()
+        var prev_ag = prev.prop_own_value(JsKey.str("autoGenerate")).as_bool()
+        var raw_diff = prev_raw.tag() != JS_STR || prev_raw.as_str() != raw_str
+        revision = prev_rev
+        if raw_diff { revision = revision + 1 }
+        changed = raw_diff || (prev_ag != auto_gen)
+        prev.set_str("raw", JsVal.of_str(raw_str))
+        prev.set_str("revision", JsVal.of_int(revision))
+        prev.set_str("ns", JsVal.of_str(ns_str.clone()))
+        prev.set_str("autoGenerate", JsVal.of_bool(auto_gen))
+    } else {
+        var nrec = JsVal.of_object()
+        nrec.set_str("raw", JsVal.of_str(raw_str))
+        nrec.set_str("revision", JsVal.of_int(0))
+        nrec.set_str("ns", JsVal.of_str(ns_str.clone()))
+        nrec.set_str("autoGenerate", JsVal.of_bool(auto_gen))
+        rev_keys.arr_push(JsVal.of_str(eid))
+        rev_vals.arr_push(nrec)
+    }
+    if changed && emit_fn.tag() == JS_FUNC {
+        var eargs = List<JsVal>.new()
+        eargs.push(JsVal.of_str("settings/document-updated"))
+        eargs.push(JsVal.of_str(ns_str.clone()))
+        eargs.push(JsVal.of_int(revision))
+        var _eu = proxy_apply(emit_fn, owner, eargs)
+    }
+    var out = JsVal.of_object()
+    out.set_str("ns", JsVal.of_str(ns_str))
+    out.set_str("revision", JsVal.of_int(revision))
+    out.set_str("autoGenerate", JsVal.of_bool(auto_gen))
+    return out
+}
+
+fn sf_sync_revisions(st JsVal) JsVal {
+    var owner = st.prop_own_value(JsKey.str("ownerContext"))
+    var ce = proxy_get(owner.share(), JsKey.str("configEditor"), owner.share())
+    var ent_fn = proxy_get(ce.share(), JsKey.str("entries"), ce.share())
+    var entries = proxy_apply(ent_fn, ce, List<JsVal>.new())
+    var emit_fn = proxy_get(owner.share(), JsKey.str("emit"), owner.share())
+    var active_ids = List<Str>.new()
+    var out = JsVal.of_array()
+    var i = 0
+    while i < entries.arr_len() {
+        var entry = entries.arr_get(i)
+        i = i + 1
+        var schema = sf_entry_schema(entry.share())
+        var efib = proxy_get(entry.share(), JsKey.str("fiber"), entry.share())
+        if schema.tag() == JS_UNDEFINED || efib.tag() != JS_OBJECT {
+            continue
+        }
+        var ert = proxy_get(efib.share(), JsKey.str("runtime"), efib.share())
+        var estate = proxy_get(efib.share(), JsKey.str("state"), efib.share()).as_int()
+        if (ert.tag() != JS_OBJECT && ert.tag() != JS_FUNC) || estate != FIBER_ACTIVE {
+            continue
+        }
+        var smeta = sf_cached_schema_meta(st.share(), schema)
+        var has_form bool = smeta.prop_own_value(JsKey.str("hasForm")).as_bool()
+        if !has_form {
+            continue
+        }
+        var tr = sf_track_entry_revision(
+            st.share(),
+            owner.share(),
+            emit_fn.share(),
+            entry,
+            efib,
+            smeta.prop_own_value(JsKey.str("schemaJson")),
+            active_ids,
+        )
+        out.arr_push(tr)
+    }
+    sf_prune_stale_revisions(st, owner, emit_fn, active_ids)
+    return out
+}
+
+fn sf_describe_row(st JsVal, owner JsVal, emit_fn JsVal, r JsVal, redact_opt bool, active_ids List<Str>, descriptors JsVal) void {
+    var entry = r.prop_own_value(JsKey.str("entry"))
+    var inh = r.prop_own_value(JsKey.str("inherited"))
+    var ovr = r.prop_own_value(JsKey.str("override"))
+    var schema = sf_entry_schema(entry.share())
+    var efib = proxy_get(entry.share(), JsKey.str("fiber"), entry.share())
+    if schema.tag() == JS_UNDEFINED || efib.tag() != JS_OBJECT {
+        return
+    }
+    var ert = proxy_get(efib.share(), JsKey.str("runtime"), efib.share())
+    var estate = proxy_get(efib.share(), JsKey.str("state"), efib.share()).as_int()
+    if (ert.tag() != JS_OBJECT && ert.tag() != JS_FUNC) || estate != FIBER_ACTIVE {
+        return
+    }
+    var smeta = sf_cached_schema_meta(st.share(), schema)
+    var has_form bool = smeta.prop_own_value(JsKey.str("hasForm")).as_bool()
+    if !has_form {
+        return
+    }
+    var form = smeta.prop_own_value(JsKey.str("form"))
+    var schema_json = smeta.prop_own_value(JsKey.str("schemaJson"))
+    var form_json = clone(smeta.prop_own_value(JsKey.str("formJson")))
+    var tracked = sf_track_entry_revision(st, owner, emit_fn, entry, efib.share(), schema_json, active_ids)
+    var ns_str = tracked.prop_own_value(JsKey.str("ns")).as_str()
+    var revision = tracked.prop_own_value(JsKey.str("revision")).as_int()
+    var auto_gen = tracked.prop_own_value(JsKey.str("autoGenerate")).as_bool()
+    var fctx = proxy_get(efib.share(), JsKey.str("ctx"), efib.share())
+
+    var eff_cfg = proxy_get(efib.share(), JsKey.str("effectiveConfig"), efib.share())
+    var value = project_form(form.share(), plain_config(eff_cfg))
+    var resolved = interpolate(fctx, inh)
+    var base = project_form(form.share(), plain_config(inherited_config(ert, resolved)))
+    var user = project_form(form.share(), ovr)
+
+    var desc = JsVal.of_object()
+    desc.set_str("autoGenerate", JsVal.of_bool(auto_gen))
+    desc.set_str("ns", JsVal.of_str(ns_str))
+    desc.set_str("schema", form_json)
+    desc.set_str("revision", JsVal.of_int(revision))
+    desc.set_str("applies", JsVal.of_str("live"))
+    if redact_opt {
+        var redacted = redact_secrets_node(form.share(), value.share())
+        var red_val = redacted.to_js()
+        desc.set_str("value", red_val.prop_own_value(JsKey.str("value")))
+        desc.set_str("base", redact_secrets_node(form.share(), base).value)
+        desc.set_str("user", redact_secrets_node(form, user).value)
+        desc.set_str("secrets", red_val.prop_own_value(JsKey.str("secrets")))
+    } else {
+        desc.set_str("value", value)
+        desc.set_str("base", base)
+        desc.set_str("user", user)
+    }
+    descriptors.arr_push(desc)
+}
+
+fn sf_prune_stale_revisions(st JsVal, owner JsVal, emit_fn JsVal, active_ids List<Str>) void {
+    var rev_keys = st.prop_own_value(JsKey.str("revKeys"))
+    var rev_vals = st.prop_own_value(JsKey.str("revVals"))
+    var rki2 = 0
+    while rki2 < rev_keys.arr_len() {
+        var rk = rev_keys.arr_get(rki2).as_str()
+        var is_active = false
+        var ai = 0
+        while ai < active_ids.len() {
+            if active_ids.get(ai).clone() == rk {
+                is_active = true
+                break
+            }
+            ai = ai + 1
+        }
+        if !is_active {
+            var prev2 = rev_vals.arr_get(rki2)
+            if prev2.prop_own_value(JsKey.str("raw")).tag() != JS_UNDEFINED {
+                var nrev = prev2.prop_own_value(JsKey.str("revision")).as_int() + 1
+                var pns = prev2.prop_own_value(JsKey.str("ns")).as_str()
+                prev2.set_str("raw", JsVal.of_undefined())
+                prev2.set_str("revision", JsVal.of_int(nrev))
+                if emit_fn.tag() == JS_FUNC {
+                    var eargs2 = List<JsVal>.new()
+                    eargs2.push(JsVal.of_str("settings/document-updated"))
+                    eargs2.push(JsVal.of_str(pns))
+                    eargs2.push(JsVal.of_int(nrev))
+                    var _eu2 = proxy_apply(emit_fn.share(), owner.share(), eargs2)
+                }
+            }
+        }
+        rki2 = rki2 + 1
+    }
+}
+
+fn sf_describe(self_obj JsVal, st JsVal, options JsVal) JsVal {
+    var owner = st.prop_own_value(JsKey.str("ownerContext"))
+    var ce = proxy_get(owner.share(), JsKey.str("configEditor"), owner.share())
+    var cfg_fn = proxy_get(ce.share(), JsKey.str("configuration"), ce.share())
+    var rows = proxy_apply(cfg_fn, ce, List<JsVal>.new())
+
+    var active_ids = List<Str>.new()
+    var descriptors = JsVal.of_array()
+    var redact_opt = false
+    if options.tag() == JS_OBJECT {
+        var ropt = options.prop_own_value(JsKey.str("redactSecrets"))
+        var rf bool = ropt.is_falsy()
+        if !rf {
+            redact_opt = true
+        }
+    }
+    var emit_fn = proxy_get(owner.share(), JsKey.str("emit"), owner.share())
+
+    var i = 0
+    while i < rows.arr_len() {
+        sf_describe_row(st.share(), owner.share(), emit_fn.share(), rows.arr_get(i), redact_opt, active_ids, descriptors.share())
+        i = i + 1
+    }
+    sf_prune_stale_revisions(st, owner, emit_fn, active_ids)
+    return descriptors
+}
+
+fn sf_pack_pair(st JsVal, self_ref JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("st", st)
+    d.set_str("self_ref", self_ref)
+    return d
+}
+
+fn sf_invalidate(self_obj JsVal, st JsVal) void {
+    if st.prop_own_value(JsKey.str("closed")).as_bool() {
+        return
+    }
+    if st.prop_own_value(JsKey.str("writing")).as_bool() {
+        st.set_str("reloadPending", JsVal.of_bool(true))
+        return
+    }
+    if st.prop_own_value(JsKey.str("scheduled")).as_bool() {
+        return
+    }
+    st.set_str("scheduled", JsVal.of_bool(true))
+    var cb = register_js_function("sfInvalidate", 0, false, JsVal.of_undefined(),
+        SfCallable { op: "invalidate_tick", data: sf_pack_pair(st.share(), self_obj) })
+    var _t = promise_then(promise_resolve(JsVal.of_undefined()), cb, JsVal.of_undefined())
+}
+
+fn validate_volatile_tree(schema JsVal, value JsVal, node JsVal, path JsVal) void {
+    var keys = value.own_enumerable_string_keys()
+    var ki = 0
+    while ki < keys.len() {
+        var k = keys.get(ki).clone()
+        var child = value.prop_own_value(JsKey.str(k.clone()))
+        var target = JsVal.of_array()
+        var pi = 0
+        while pi < path.arr_len() { target.arr_push(path.arr_get(pi)); pi = pi + 1 }
+        target.arr_push(JsVal.of_str(k.clone()))
+        if is_volatile_path(schema.share(), target.share()) {
+            ki = ki + 1
+            continue
+        }
+        var dict = node.prop_own_value(JsKey.str("dict"))
+        var field = JsVal.of_undefined()
+        if dict.tag() == JS_OBJECT && dict.has_own(JsKey.str(k.clone())) {
+            field = dict.prop_own_value(JsKey.str(k))
+        }
+        if is_plain_object(child.share()) && field.tag() != JS_UNDEFINED {
+            validate_volatile_tree(schema.share(), child, field, target)
+        } else {
+            var pstr = ""
+            var ti = 0
+            while ti < target.arr_len() {
+                if ti > 0 { pstr = pstr + "." }
+                pstr = pstr + target.arr_get(ti).as_str()
+                ti = ti + 1
+            }
+            throw_plain_error("Error", "Config field \"" + pstr + "\" is not volatile")
+        }
+        ki = ki + 1
+    }
+}
+
+fn strip_volatile_from_raw(schema JsVal, value JsVal, node JsVal, path JsVal) JsVal {
+    if is_volatile_path(schema.share(), path.share()) {
+        return JsVal.of_object()
+    }
+    var result = JsVal.of_object()
+    var vkeys = value.own_enumerable_string_keys()
+    var vi = 0
+    while vi < vkeys.len() {
+        var vk = vkeys.get(vi).clone()
+        result.set_str(vk.clone(), value.prop_own_value(JsKey.str(vk)))
+        vi = vi + 1
+    }
+    var dict = node.prop_own_value(JsKey.str("dict"))
+    if dict.tag() == JS_OBJECT {
+        var dkeys = dict.own_enumerable_string_keys()
+        var di = 0
+        while di < dkeys.len() {
+            var dk = dkeys.get(di).clone()
+            var field = dict.prop_own_value(JsKey.str(dk.clone()))
+            var target = JsVal.of_array()
+            var pi = 0
+            while pi < path.arr_len() { target.arr_push(path.arr_get(pi)); pi = pi + 1 }
+            target.arr_push(JsVal.of_str(dk.clone()))
+            if is_volatile_path(schema.share(), target.share()) {
+                var _dr = result.delete_own(JsKey.str(dk))
+            } else {
+                var cur_v = result.prop_own_value(JsKey.str(dk.clone()))
+                if is_plain_object(cur_v.share()) {
+                    result.set_str(dk, strip_volatile_from_raw(schema.share(), cur_v, field, target))
+                }
+            }
+            di = di + 1
+        }
+    }
+    return result
+}
+
+fn sf_write(self_obj JsVal, st JsVal, ns Str, change_kind Str, payload JsVal, exp_v JsVal, paths JsVal) JsVal {
+    var ok = false
+    var caught = JsVal.of_undefined()
+    try {
+        var owner = st.prop_own_value(JsKey.str("ownerContext"))
+        var ce = proxy_get(owner.share(), JsKey.str("configEditor"), owner.share())
+        var ent_fn = proxy_get(ce.share(), JsKey.str("entries"), ce.share())
+        var entries = proxy_apply(ent_fn, ce.share(), List<JsVal>.new())
+
+        var entry = JsVal.of_undefined()
+        var ei = 0
+        while ei < entries.arr_len() {
+            var row = entries.arr_get(ei)
+            if proxy_get(row.share(), JsKey.str("options"), row.share()).prop_own_value(JsKey.str("id")).as_str() == ns {
+                entry = row
+                break
+            }
+            ei = ei + 1
+        }
+        var schema = JsVal.of_undefined()
+        if entry.tag() == JS_OBJECT {
+            schema = sf_entry_schema(entry.share())
+        }
+        if entry.tag() != JS_OBJECT || schema.tag() == JS_UNDEFINED {
+            throw_plain_error("Error", "No configurable plugin entry \"" + ns + "\"")
+        }
+        var smeta = sf_cached_schema_meta(st.share(), schema.share())
+        var has_form bool = smeta.prop_own_value(JsKey.str("hasForm")).as_bool()
+        if !has_form {
+            throw_plain_error("Error", "Plugin entry \"" + ns + "\" has no volatile fields")
+        }
+        var form = smeta.prop_own_value(JsKey.str("form"))
+        if is_arr_val(paths.share()) {
+            var pi = 0
+            while pi < paths.arr_len() {
+                var p = paths.arr_get(pi)
+                if p.arr_len() > 0 && !is_volatile_path(schema.share(), p.share()) {
+                    var ps = ""
+                    var psi = 0
+                    while psi < p.arr_len() {
+                        if psi > 0 { ps = ps + "." }
+                        ps = ps + p.arr_get(psi).as_str()
+                        psi = psi + 1
+                    }
+                    throw_plain_error("Error", "Config field \"" + ps + "\" is not volatile")
+                }
+                pi = pi + 1
+            }
+        }
+
+        var box = JsVal.of_object()
+        box.set_str("ns", JsVal.of_str(ns))
+        box.set_str("schema", schema)
+        box.set_str("form", form)
+        var wdata = JsVal.of_object()
+        wdata.set_str("st", st.share())
+        wdata.set_str("self_ref", self_obj.share())
+        wdata.set_str("change_kind", JsVal.of_str(change_kind))
+        wdata.set_str("payload", box)
+        wdata.set_str("exp_v", exp_v)
+        wdata.set_str("paths", payload)
+        var cb = register_js_function("sfWriteChange", 2, false, JsVal.of_undefined(),
+            SfCallable { op: "write_change", data: wdata })
+        var efn = proxy_get(ce.share(), JsKey.str("edit"), ce.share())
+        var eargs = List<JsVal>.new()
+        eargs.push(entry.move)
+        eargs.push(cb.move)
+        st.set_str("writing", JsVal.of_bool(true))
+        st.set_str("reloadPending", JsVal.of_bool(false))
+        var _er = await_p(proxy_apply(efn, ce, eargs))
+        st.set_str("writing", JsVal.of_bool(false))
+        st.set_str("reloadPending", JsVal.of_bool(false))
+        var _ds = sf_sync_revisions(st)
+        ok = true
+    } catch err {
+        st.set_str("writing", JsVal.of_bool(false))
+        if st.prop_own_value(JsKey.str("reloadPending")).as_bool() {
+            st.set_str("reloadPending", JsVal.of_bool(false))
+            sf_invalidate(self_obj, st)
+        }
+        caught = take_thrown_val(err.to(Str))
+    }
+    if !ok {
+        return promise_reject(caught)
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn sf_import_legacy(self_obj JsVal, st JsVal) JsVal {
+    var ok = false
+    var caught = JsVal.of_undefined()
+    try {
+        var owner = st.prop_own_value(JsKey.str("ownerContext"))
+        var profile = proxy_get(owner.share(), JsKey.str("profileContext"), owner.share())
+        var home = profile.prop_own_value(JsKey.str("home")).as_str()
+        var pname = profile.prop_own_value(JsKey.str("name")).as_str()
+        var path = vfs_join(home, "settings.yaml")
+        if vfs_exists(path.clone()) {
+            var imported = path.clone() + ".imported"
+            vfs_rename(path, imported.clone())
+            var text = vfs_read_text(imported.clone())
+            var parsed = yaml_load_entry_list(text)
+            if parsed.tag() == JS_OBJECT {
+                var skeys = parsed.own_enumerable_string_keys()
+                var si = 0
+                while si < skeys.len() {
+                    var section = skeys.get(si).clone()
+                    var values = parsed.prop_own_value(JsKey.str(section.clone()))
+                    var ns = legacy_entry_id(section.clone())
+                    try {
+                        var input = clone_json_shaped(values)
+                        var _u = await_p(sf_write(self_obj.share(), st.share(), ns.clone(), "update", input, JsVal.of_undefined(), JsVal.of_array()))
+                    } catch werr {
+                        var wt = take_thrown_val(werr.to(Str))
+                        var w1 = List<JsVal>.new()
+                        w1.push(JsVal.of_str("settings: section %s of %s was not imported into entry %s"))
+                        w1.push(JsVal.of_str(section))
+                        w1.push(JsVal.of_str(imported.clone()))
+                        w1.push(JsVal.of_str(ns))
+                        sf_log_warn(owner.share(), w1)
+                        var w2 = List<JsVal>.new(); w2.push(wt.move)
+                        sf_log_warn(owner.share(), w2)
+                    }
+                    si = si + 1
+                }
+            }
+            sf_log_info(owner, "settings: imported %s into profile %s", imported, pname)
+        }
+        ok = true
+    } catch err {
+        caught = take_thrown_val(err.to(Str))
+    }
+    if !ok {
+        return promise_reject(caught)
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn sf_op_ctor(this_arg JsVal, args List<JsVal>) JsVal {
+    var ctx_js = args.get(0).share()
+    var ctx_obj = Context { js_val: ctx_js.share(), root_id: 0 }
+    var fib_js = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    if fib_js.tag() == JS_OBJECT {
+        var r_v = fib_js.prop_own_value(JsKey.str("root_id"))
+        if r_v.tag() == JS_INT {
+            ctx_obj = Context { js_val: ctx_js.share(), root_id: r_v.as_int() }
+        }
+    }
+    var self_obj = Service.construct(this_arg, ctx_obj, JsVal.of_str("settings"))
+    var st = JsVal.of_object()
+    st.set_str("ownerContext", ctx_js.share())
+    st.set_str("revKeys", JsVal.of_array())
+    st.set_str("revVals", JsVal.of_array())
+    st.set_str("presKeys", JsVal.of_array())
+    st.set_str("presVals", JsVal.of_array())
+    st.set_str("schemaKeys", JsVal.of_array())
+    st.set_str("schemaVals", JsVal.of_array())
+    st.set_str("closed", JsVal.of_bool(false))
+    st.set_str("scheduled", JsVal.of_bool(false))
+    st.set_str("writing", JsVal.of_bool(false))
+    st.set_str("reloadPending", JsVal.of_bool(false))
+    var sid = _sf_states.len()
+    _sf_states.push(st.share())
+    var _dp = define_property(self_obj.share(), JsKey.sym(sf_slot_sym()), JsVal.of_int(sid))
+    self_obj.set_str("writable", JsVal.of_bool(true))
+    var ce = proxy_get(ctx_js.share(), JsKey.str("configEditor"), ctx_js.share())
+    if ce.tag() == JS_OBJECT {
+        self_obj.set_str("documentPath", proxy_get(ce.share(), JsKey.str("documentPath"), ce.share()))
+    }
+
+    var eff_cb = register_js_function("sfEffect", 0, false, JsVal.of_undefined(),
+        SfCallable { op: "effect_cb", data: st.share() })
+    var eff_fn = proxy_get(ctx_js.share(), JsKey.str("effect"), ctx_js.share())
+    var eargs = List<JsVal>.new(); eargs.push(eff_cb.move)
+    var _ef = proxy_apply(eff_fn, ctx_js.share(), eargs)
+
+    var rel_cb = register_js_function("sfConfigReload", 0, false, JsVal.of_undefined(),
+        SfCallable { op: "on_reload", data: sf_pack_pair(st.share(), self_obj.share()) })
+    var on_fn = proxy_get(ctx_js.share(), JsKey.str("on"), ctx_js.share())
+    var oargs = List<JsVal>.new(); oargs.push(JsVal.of_str("app-boot/config-reload")); oargs.push(rel_cb.move)
+    var _on = proxy_apply(on_fn, ctx_js.share(), oargs)
+
+    var root_ctx = proxy_get(ctx_js.share(), JsKey.str("root"), ctx_js.share())
+    var ldr = proxy_get(root_ctx.share(), JsKey.str("loader"), root_ctx.share())
+    if ldr.tag() == JS_OBJECT {
+        var afn = proxy_get(ldr.share(), JsKey.str("await"), ldr.share())
+        if afn.tag() == JS_FUNC {
+            var ap = proxy_apply(afn, ldr, List<JsVal>.new())
+            var ok_cb = register_js_function("sfImportLegacy", 0, false, JsVal.of_undefined(),
+                SfCallable { op: "import_cb", data: sf_pack_pair(st.share(), self_obj.share()) })
+            var err_cb = register_js_function("sfImportErr", 1, false, JsVal.of_undefined(),
+                SfCallable { op: "import_err", data: st })
+            var p2 = promise_then(ap, ok_cb, JsVal.of_undefined())
+            var _p3 = promise_then(p2, JsVal.of_undefined(), err_cb)
+        }
+    }
+    return self_obj
+}
+
+fn sf_op_invalidate_tick(st JsVal, self_ref JsVal) JsVal {
+    st.set_str("scheduled", JsVal.of_bool(false))
+    if st.prop_own_value(JsKey.str("closed")).as_bool() {
+        return JsVal.of_undefined()
+    }
+    var owner = st.prop_own_value(JsKey.str("ownerContext"))
+    var fib = proxy_get(owner.share(), JsKey.str("fiber"), owner.share())
+    if fib.tag() != JS_OBJECT || proxy_get(fib.share(), JsKey.str("state"), fib.share()).as_int() != FIBER_ACTIVE {
+        return JsVal.of_undefined()
+    }
+    try {
+        var _d = sf_sync_revisions(st)
+    } catch err {
+        sf_log_error(owner, take_thrown_val(err.to(Str)))
+    }
+    return JsVal.of_undefined()
+}
+
+fn sf_op_configure(this_arg JsVal, args List<JsVal>) JsVal {
+    var st = get_sf_state(this_arg.share())
+    var pres = JsVal.of_object()
+    if args.len() > 0 && args.get(0).tag() == JS_OBJECT { pres = args.get(0).share() }
+    var owner_fib = JsVal.of_undefined()
+    if args.len() > 1 && args.get(1).tag() == JS_OBJECT {
+        owner_fib = args.get(1).share()
+    } else {
+        var caller_ctx = proxy_get(this_arg.share(), JsKey.str("ctx"), this_arg.share())
+        owner_fib = proxy_get(caller_ctx.share(), JsKey.str("fiber"), caller_ctx.share())
+    }
+    var fctx = proxy_get(owner_fib.share(), JsKey.str("ctx"), owner_fib.share())
+    var target_fib = proxy_get(fctx.share(), JsKey.str("fiber"), fctx.share())
+    var pkeys = st.prop_own_value(JsKey.str("presKeys"))
+    var pvals = st.prop_own_value(JsKey.str("presVals"))
+    var ki = 0
+    while ki < pkeys.arr_len() {
+        if pkeys.arr_get(ki).same_ref(target_fib.share()) {
+            throw_plain_error("Error", "Settings presentation is already configured for this plugin instance")
+        }
+        ki = ki + 1
+    }
+    var policy = JsVal.of_object()
+    if pres.has_own(JsKey.str("auto")) {
+        policy.set_str("auto", pres.prop_own_value(JsKey.str("auto")))
+    }
+    pkeys.arr_push(target_fib.share())
+    pvals.arr_push(policy.share())
+    sf_invalidate(this_arg.share(), st.share())
+    var dp_data = JsVal.of_object()
+    dp_data.set_str("st", st)
+    dp_data.set_str("self_ref", this_arg)
+    dp_data.set_str("payload", policy)
+    dp_data.set_str("exp_v", target_fib)
+    return register_js_function("disposePresentation", 0, false, JsVal.of_undefined(),
+        SfCallable { op: "dispose_pres", data: dp_data })
+}
+
+fn sf_op_dispose_pres(st JsVal, self_ref JsVal, payload JsVal, exp_v JsVal) JsVal {
+    var pkeys = st.prop_own_value(JsKey.str("presKeys"))
+    var pvals = st.prop_own_value(JsKey.str("presVals"))
+    var ki = 0
+    while ki < pkeys.arr_len() {
+        if pkeys.arr_get(ki).same_ref(exp_v.share()) {
+            var same_p bool = pvals.arr_get(ki).same_ref(payload.share())
+            if !same_p {
+                return JsVal.of_undefined()
+            }
+            pkeys.arr_splice_remove_one(ki)
+            pvals.arr_splice_remove_one(ki)
+            sf_invalidate(self_ref, st)
+            return JsVal.of_undefined()
+        }
+        ki = ki + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn sf_op_update_or_replace(this_arg JsVal, args List<JsVal>, kind Str) JsVal {
+    var st = get_sf_state(this_arg.share())
+    var ns = args.get(0).as_str()
+    var raw_arg = args.get(1).share()
+    var exp = JsVal.of_undefined()
+    if args.len() > 2 { exp = args.get(2).share() }
+    var ok_c = false
+    var input = JsVal.of_undefined()
+    var c_err = JsVal.of_undefined()
+    try {
+        input = clone_json_shaped(raw_arg)
+        ok_c = true
+    } catch ce {
+        c_err = take_thrown_val(ce.to(Str))
+    }
+    if !ok_c { return promise_reject(c_err) }
+    return sf_write(this_arg, st, ns, kind, input, exp, JsVal.of_array())
+}
+
+fn sf_op_mutate(this_arg JsVal, args List<JsVal>) JsVal {
+    var st = get_sf_state(this_arg.share())
+    var ns = args.get(0).as_str()
+    var ops = args.get(1).share()
+    var exp = JsVal.of_undefined()
+    if args.len() > 2 { exp = args.get(2).share() }
+    var paths = JsVal.of_array()
+    var oi = 0
+    while oi < ops.arr_len() {
+        paths.arr_push(ops.arr_get(oi).prop_own_value(JsKey.str("path")))
+        oi = oi + 1
+    }
+    return sf_write(this_arg, st, ns, "mutate", ops, exp, paths)
+}
+
+fn sf_apply_mutate_ops(current JsVal, base JsVal, ops JsVal, schema JsVal) JsVal {
+    var cur_acc = current
+    var oi = 0
+    while oi < ops.arr_len() {
+        var op = ops.arr_get(oi)
+        var okind = op.prop_own_value(JsKey.str("op")).as_str()
+        var opath = op.prop_own_value(JsKey.str("path"))
+        if okind == "set" {
+            cur_acc = apply_path_op(cur_acc, op, schema.share())
+        } else {
+            var parent = cur_acc.share()
+            var pi = 0
+            while pi + 1 < opath.arr_len() {
+                parent = member_of(parent, opath.arr_get(pi).as_str(), false)
+                pi = pi + 1
+            }
+            if is_arr_val(parent) {
+                cur_acc = apply_path_op(cur_acc, op, schema.share())
+            } else {
+                var inh_val = base.share()
+                var pi2 = 0
+                while pi2 < opath.arr_len() {
+                    inh_val = member_of(inh_val, opath.arr_get(pi2).as_str(), true)
+                    pi2 = pi2 + 1
+                }
+                if inh_val.tag() == JS_UNDEFINED {
+                    cur_acc = apply_path_op(cur_acc, op, schema.share())
+                } else {
+                    var rep_op = JsVal.of_object()
+                    rep_op.set_str("op", JsVal.of_str("set"))
+                    rep_op.set_str("path", opath)
+                    rep_op.set_str("value", inh_val)
+                    cur_acc = apply_path_op(cur_acc, rep_op, schema.share())
+                }
+            }
+        }
+        oi = oi + 1
+    }
+    return cur_acc
+}
+
+fn sf_op_write_change(data JsVal, args List<JsVal>) JsVal {
+    var st = data.prop_own_value(JsKey.str("st"))
+    var self_ref = data.prop_own_value(JsKey.str("self_ref"))
+    var change_kind = data.prop_own_value(JsKey.str("change_kind")).as_str()
+    var payload = data.prop_own_value(JsKey.str("payload"))
+    var exp_v = data.prop_own_value(JsKey.str("exp_v"))
+    var paths = data.prop_own_value(JsKey.str("paths"))
+    var raw = args.get(0).share()
+    var inh = args.get(1).share()
+    var ns = payload.prop_own_value(JsKey.str("ns")).as_str()
+    var schema = payload.prop_own_value(JsKey.str("schema"))
+    var form = payload.prop_own_value(JsKey.str("form"))
+    var descs = sf_sync_revisions(st)
+    var desc = JsVal.of_undefined()
+    var di = 0
+    while di < descs.arr_len() {
+        var d = descs.arr_get(di)
+        if d.prop_own_value(JsKey.str("ns")).as_str() == ns {
+            desc = d
+            break
+        }
+        di = di + 1
+    }
+    if desc.tag() != JS_OBJECT {
+        throw_plain_error("Error", "Plugin entry \"" + ns + "\" is no longer configurable")
+    }
+    var actual_rev = desc.prop_own_value(JsKey.str("revision")).as_int()
+    if exp_v.tag() != JS_UNDEFINED && actual_rev != exp_v.as_int() {
+        throw_js_val(make_settings_conflict_error(ns, exp_v.as_int(), actual_rev))
+    }
+    var current = project_form(form.share(), raw.share())
+    var base = project_form(form.share(), inh)
+    var mutated = JsVal.of_undefined()
+    if change_kind == "update" {
+        mutated = merge_layers(current, paths)
+    } else if change_kind == "replace" {
+        mutated = merge_layers(base, paths)
+    } else {
+        mutated = sf_apply_mutate_ops(current, base, paths, schema.share())
+    }
+    var next = clone_json_shaped(mutated)
+    validate_volatile_tree(schema.share(), next.share(), form.share(), JsVal.of_array())
+    var stripped = strip_volatile_from_raw(schema, raw, form, JsVal.of_array())
+    return merge_layers(stripped, next)
+}
+
+type SfCallable as JsCallable {
+    pub op Str
+    pub data JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SfCallable {
+            op: .op.clone(),
+            data: .data.share(),
+        }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "ctor" { return sf_op_ctor(this_arg, args) }
+        if .op == "effect_cb" {
+            return register_js_function("sfClose", 0, false, JsVal.of_undefined(),
+                SfCallable { op: "cleanup", data: .data.share() })
+        }
+        if .op == "cleanup" {
+            .data.set_str("closed", JsVal.of_bool(true))
+            return JsVal.of_undefined()
+        }
+        if .op == "on_reload" {
+            sf_invalidate(.data.prop_own_value(JsKey.str("self_ref")), .data.prop_own_value(JsKey.str("st")))
+            return JsVal.of_undefined()
+        }
+        if .op == "import_cb" {
+            return sf_import_legacy(.data.prop_own_value(JsKey.str("self_ref")), .data.prop_own_value(JsKey.str("st")))
+        }
+        if .op == "import_err" {
+            var err_v = JsVal.of_undefined()
+            if args.len() > 0 { err_v = args.get(0).share() }
+            sf_log_error(.data.prop_own_value(JsKey.str("ownerContext")), err_v)
+            return JsVal.of_undefined()
+        }
+        if .op == "invalidate_tick" {
+            return sf_op_invalidate_tick(.data.prop_own_value(JsKey.str("st")), .data.prop_own_value(JsKey.str("self_ref")))
+        }
+        if .op == "prepareDocument" {
+            var st = get_sf_state(this_arg)
+            var ce = proxy_get(st.prop_own_value(JsKey.str("ownerContext")), JsKey.str("configEditor"), st.prop_own_value(JsKey.str("ownerContext")))
+            return promise_resolve(proxy_get(ce.share(), JsKey.str("documentPath"), ce.share()))
+        }
+        if .op == "configure" { return sf_op_configure(this_arg, args) }
+        if .op == "dispose_pres" {
+            return sf_op_dispose_pres(
+                .data.prop_own_value(JsKey.str("st")),
+                .data.prop_own_value(JsKey.str("self_ref")),
+                .data.prop_own_value(JsKey.str("payload")),
+                .data.prop_own_value(JsKey.str("exp_v")),
+            )
+        }
+        if .op == "describe" {
+            var st = get_sf_state(this_arg.share())
+            var opts = JsVal.of_undefined()
+            if args.len() > 0 { opts = args.get(0).share() }
+            return sf_describe(this_arg, st, opts)
+        }
+        if .op == "update" || .op == "replace" {
+            return sf_op_update_or_replace(this_arg, args, .op.clone())
+        }
+        if .op == "mutate" { return sf_op_mutate(this_arg, args) }
+        if .op == "write_change" {
+            return sf_op_write_change(.data.share(), args)
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+/// Cordis `SettingsForms` service (`static inject = ['configEditor', 'profileContext']`).
+pub type SettingsForms {
+    pub js_val JsVal
+
+    static fn ctor() JsVal {
+        if _sf_ctor_box.len() == 0 {
+            var proto = JsVal.of_object()
+            var methods = ["prepareDocument", "configure", "describe", "update", "replace", "mutate"]
+            var mi = 0
+            while mi < methods.len() {
+                var mname = methods.get(mi).clone()
+                proto.set_str(mname.clone(), register_js_function(mname.clone(), 0, false, JsVal.of_undefined(),
+                    SfCallable { op: mname, data: JsVal.of_undefined() }))
+                mi = mi + 1
+            }
+            var sub_ctor = Service.define_subclass("SettingsForms", Service.ctor_js(),
+                SfCallable { op: "ctor", data: JsVal.of_undefined() })
+            var sub_proto = proxy_get(sub_ctor.share(), JsKey.str("prototype"), sub_ctor.share())
+            var pkeys = proto.own_enumerable_string_keys()
+            var pi = 0
+            while pi < pkeys.len() {
+                var pk = pkeys.get(pi).clone()
+                sub_proto.set_str(pk.clone(), proto.prop_own_value(JsKey.str(pk)))
+                pi = pi + 1
+            }
+            var inj = JsVal.of_array()
+            inj.arr_push(JsVal.of_str("configEditor"))
+            inj.arr_push(JsVal.of_str("profileContext"))
+            sub_ctor.set_str("inject", inj)
+            _sf_ctor_box.push(sub_ctor.move)
+        }
+        return _sf_ctor_box.get(0).share()
+    }
+}

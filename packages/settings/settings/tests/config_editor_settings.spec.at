@@ -1,0 +1,828 @@
+// Dual-end Auto spec for PLAN-042 (`@deepseek-ai/dsh-config-editor` +
+// `@deepseek-ai/dsh-settings`) pinned to dsh-v0.2.2-rc.5 (`9c2670d3bce5`).
+// Mirrors `tools/dsh/probes/config-editor-settings.ts` identically (4 cases x 2 steps = 8 traces).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_array
+use schemastery.index.schema_boolean
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_union
+use loader.index.Loader
+use group.index.Group
+use atomic_write.index.reset_atomic_write_host
+use app_boot.index.get_dsh_runtime_version
+use app_boot.index.init_profile
+use app_boot.index.load_profile
+use app_boot.index.mount_root_include
+use app_boot.index.read_profile_patches
+use app_boot.index.resolve_profile_dir
+use app_boot.index.reset_resolution_vfs
+use app_boot.index.vfs_exists
+use app_boot.index.vfs_join
+use app_boot.index.vfs_mkdir
+use app_boot.index.vfs_path_to_file_url
+use app_boot.index.vfs_read_text
+use app_boot.index.vfs_write_text
+use config_editor.index.ConfigEditor
+use settings.index.SettingsForms
+use settings.index.is_settings_conflict_error
+use settings.index.is_volatile_path
+use settings.index.plain_config
+use settings.index.project_form
+use settings.index.volatile_form
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_STR int = 4
+const JS_OBJECT int = 6
+
+fn await_p(p JsVal) JsVal {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    if st == 1 { return promise_value(p) }
+    if st == 2 {
+        throw_js_val(promise_reason(p))
+    }
+    return p
+}
+
+fn replace_all(s Str, pat Str, rep Str) Str {
+    if pat.len() == 0 { return s }
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var matched = false
+        if i + pat.len() <= s.len() {
+            var k = 0
+            matched = true
+            while k < pat.len() {
+                if s.char_at(i + k) != pat.char_at(k) {
+                    matched = false
+                    break
+                }
+                k = k + 1
+            }
+        }
+        if matched {
+            out = out + rep
+            i = i + pat.len()
+        } else {
+            out = out + s.char_at(i).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn norm_str(s Str, root Str) Str {
+    var rs = replace_all(root.clone(), "\\", "/")
+    var rurl = "file:///" + rs.clone()
+    var out = replace_all(s, "\\", "/")
+    out = replace_all(out, rurl, "file://<ROOT>")
+    out = replace_all(out, rs, "<ROOT>")
+    return out
+}
+
+fn contains_str(hay Str, needle Str) bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > hay.len() { return false }
+    var i = 0
+    while i + needle.len() <= hay.len() {
+        var ok = true
+        var k = 0
+        while k < needle.len() {
+            if hay.char_at(i + k) != needle.char_at(k) {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn attach_standard(s Schema) JsVal {
+    var raw = s.raw.share()
+    var box = JsVal.of_object()
+    box.set_str("raw", raw.share())
+    box.set_str("uid", JsVal.of_int(s.uid_val))
+    var std_obj = JsVal.of_object()
+    std_obj.set_str("version", JsVal.of_int(1))
+    std_obj.set_str("vendor", JsVal.of_str("schemastery"))
+    std_obj.set_str("validate", register_js_function("stdValidate", 1, false, JsVal.of_undefined(),
+        TestCallable { op: "std_validate", out: box.share() }))
+    raw.set_str("~standard", std_obj)
+    raw.set_str("simplify", register_js_function("schemaSimplify", 1, false, JsVal.of_undefined(),
+        TestCallable { op: "schema_simplify", out: box }))
+    return raw
+}
+
+fn make_demo_schema() JsVal {
+    var ep = schema_string().default_val(JsVal.of_str("https://default.example")).volatile().raw
+    var ak = schema_string().role_only("secret").required(false).volatile().raw
+    var lim = schema_number().default_val(JsVal.of_int(5)).volatile().raw
+    var ord = schema_string().default_val(JsVal.of_str("fixed")).raw
+    var dict = JsVal.of_object()
+    dict.set_str("endpoint", ep)
+    dict.set_str("apiKey", ak)
+    dict.set_str("limit", lim)
+    dict.set_str("ordinary", ord)
+    return attach_standard(schema_object(dict))
+}
+
+fn make_tel_schema() JsVal {
+    var en = schema_boolean().default_val(JsVal.of_bool(false)).volatile().raw
+    var ep = schema_string().required(false).volatile().raw
+    var dict = JsVal.of_object()
+    dict.set_str("enabled", en)
+    dict.set_str("endpoint", ep)
+    return attach_standard(schema_object(dict))
+}
+
+fn find_by_id(arr JsVal, id_key Str, target Str) JsVal {
+    var i = 0
+    while i < arr.arr_len() {
+        var row = arr.arr_get(i)
+        var v = JsVal.of_undefined()
+        if id_key == "options.id" {
+            v = proxy_get(row.share(), JsKey.str("options"), row.share()).prop_own_value(JsKey.str("id"))
+        } else {
+            v = row.prop_own_value(JsKey.str(id_key.clone()))
+        }
+        if v.tag() == JS_STR && v.as_str() == target {
+            return row
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+type TestCallable as JsCallable {
+    pub op Str
+    pub out JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TestCallable { op: .op.clone(), out: .out.share() }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "noop" {
+            return JsVal.of_undefined()
+        }
+        if .op == "std_validate" {
+            var item = JsVal.of_undefined()
+            if args.len() > 0 { item = args.get(0).share() }
+            var sc = Schema { raw: .out.prop_own_value(JsKey.str("raw")), uid_val: .out.prop_own_value(JsKey.str("uid")).as_int() }
+            var sres = sc.standard().validate(item)
+            var out = JsVal.of_object()
+            if sres.ok {
+                out.set_str("value", sres.value.share())
+            } else {
+                var iss = JsVal.of_array()
+                var msg = sres.first_msg
+                if msg == "" { msg = "invalid config" }
+                var entry = JsVal.of_object()
+                entry.set_str("message", JsVal.of_str(msg))
+                iss.arr_push(entry)
+                out.set_str("issues", iss)
+            }
+            return out
+        }
+        if .op == "schema_simplify" {
+            var item = JsVal.of_undefined()
+            if args.len() > 0 { item = args.get(0).share() }
+            var sc = Schema { raw: .out.prop_own_value(JsKey.str("raw")), uid_val: .out.prop_own_value(JsKey.str("uid")).as_int() }
+            return sc.simplify(item)
+        }
+        if .op == "edit_demo_1" {
+            var res = JsVal.of_object()
+            if args.len() > 0 && args.get(0).tag() == JS_OBJECT {
+                var cur = args.get(0).share()
+                var ks = cur.own_enumerable_string_keys()
+                var ki = 0
+                while ki < ks.len() {
+                    var k = ks.get(ki).clone()
+                    res.set_str(k.clone(), cur.prop_own_value(JsKey.str(k)))
+                    ki = ki + 1
+                }
+            }
+            res.set_str("endpoint", JsVal.of_str("https://edited.example"))
+            res.set_str("apiKey", JsVal.of_str("sk-demo"))
+            return res
+        }
+        if .op == "revert_inh" {
+            if args.len() > 1 {
+                return args.get(1).share()
+            }
+            return JsVal.of_object()
+        }
+        if .op == "edit_fail_override" {
+            var res = JsVal.of_object()
+            if args.len() > 0 && args.get(0).tag() == JS_OBJECT {
+                var cur = args.get(0).share()
+                var ks = cur.own_enumerable_string_keys()
+                var ki = 0
+                while ki < ks.len() {
+                    var k = ks.get(ki).clone()
+                    res.set_str(k.clone(), cur.prop_own_value(JsKey.str(k)))
+                    ki = ki + 1
+                }
+            }
+            res.set_str("endpoint", JsVal.of_str("https://fail.example"))
+            return res
+        }
+        if .op == "abort_edit" {
+            throw_plain_error("Error", "abort edit test")
+            return JsVal.of_undefined()
+        }
+        if .op == "invalid_schema_edit" {
+            var bad = JsVal.of_object()
+            bad.set_str("enabled", JsVal.of_str("not-a-boolean"))
+            return bad
+        }
+        if .op == "on_doc_updated" {
+            var pair = JsVal.of_array()
+            if args.len() > 0 { pair.arr_push(args.get(0).share()) }
+            if args.len() > 1 { pair.arr_push(args.get(1).share()) }
+            .out.arr_push(pair)
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    var obj = JsVal.of_object()
+    obj.set_str("case", JsVal.of_str(case_name))
+    obj.set_str("step", JsVal.of_int(step))
+    obj.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        obj.set_str(k.clone(), payload.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(obj))
+}
+
+fn setup_harness_files(tmp Str, profile_patches Str, home_patches Str, legacy_yaml Str, has_profile_p bool, has_home_p bool, has_legacy bool) JsVal {
+    reset_resolution_vfs()
+    reset_atomic_write_host()
+
+    var home_dir = vfs_join(tmp.clone(), "dsh-home")
+    var app_dir = vfs_join(tmp.clone(), "app")
+    var anchor = vfs_join(app_dir.clone(), "package.json")
+    vfs_mkdir(app_dir.clone(), true)
+    vfs_write_text(anchor.clone(), "{\"name\":\"test-app\",\"version\":\"1.0.0\"}")
+    var rver = get_dsh_runtime_version()
+
+    var bundle_dir = vfs_join(app_dir.clone(), "node_modules/@test/bundle-demo")
+    var patches_dir = vfs_join(bundle_dir.clone(), "patches")
+    vfs_mkdir(patches_dir.clone(), true)
+    vfs_mkdir(home_dir.clone(), true)
+
+    vfs_write_text(
+        vfs_join(bundle_dir.clone(), "package.json"),
+        "{\"name\":\"@test/bundle-demo\",\"version\":\"1.0.0\",\"dsh\":{\"compatibility\":{\"runtime\":\"^" + rver + "\"},\"bundle\":{\"patch\":[\"patches/base.yml\"]}}}",
+    )
+    var bp = "- insert:\n    - id: demo\n      name: cordis:demo\n      config:\n        endpoint: https://base.example\n    - id: telemetry\n      name: cordis:telemetry\n      config:\n        enabled: false\n"
+    vfs_write_text(vfs_join(patches_dir, "base.yml"), bp)
+
+    var profile_dir = resolve_profile_dir("dev", JsVal.of_str(home_dir.clone()))
+    var bundles = JsVal.of_array()
+    bundles.arr_push(JsVal.of_str("@test/bundle-demo"))
+    init_profile(profile_dir.clone(), bundles)
+    var root_cfg_path = vfs_join(profile_dir.clone(), "cordis.yml")
+    vfs_write_text(root_cfg_path.clone(), "[]\n")
+    if has_profile_p {
+        vfs_write_text(vfs_join(profile_dir.clone(), "cordis.patch.yml"), profile_patches)
+    }
+    if has_home_p {
+        vfs_write_text(vfs_join(home_dir.clone(), "cordis.patch.yml"), home_patches)
+    }
+    if has_legacy {
+        vfs_write_text(vfs_join(home_dir.clone(), "settings.yaml"), legacy_yaml)
+    }
+
+    var profile = load_profile("dsh", "dev", anchor.clone(), JsVal.of_str(home_dir.clone()), JsVal.of_undefined())
+    var pctx = JsVal.of_object()
+    pctx.set_str("name", profile.prop_own_value(JsKey.str("name")))
+    pctx.set_str("dir", profile.prop_own_value(JsKey.str("dir")))
+    pctx.set_str("patchPath", profile.prop_own_value(JsKey.str("patchPath")))
+    pctx.set_str("installAnchor", JsVal.of_str(anchor))
+    pctx.set_str("cwd", JsVal.of_str(tmp))
+    pctx.set_str("home", JsVal.of_str(home_dir.clone()))
+    var sb = JsVal.of_array(); sb.arr_push(JsVal.of_str("@test/bundle-demo"))
+    pctx.set_str("startedBundles", sb)
+    pctx.set_str("overlays", JsVal.of_array())
+
+    var f = JsVal.of_object()
+    f.set_str("homeDir", JsVal.of_str(home_dir))
+    f.set_str("bundleDir", JsVal.of_str(bundle_dir))
+    f.set_str("profileDir", JsVal.of_str(profile_dir))
+    f.set_str("rootCfgPath", JsVal.of_str(root_cfg_path))
+    f.set_str("pctx", pctx)
+    return f
+}
+
+fn setup_harness_runtime(files JsVal, with_settings bool) JsVal {
+    var profile_dir = files.prop_own_value(JsKey.str("profileDir")).as_str()
+    var root_cfg_path = files.prop_own_value(JsKey.str("rootCfgPath")).as_str()
+    var pctx = files.prop_own_value(JsKey.str("pctx"))
+
+    var demo_mod = JsVal.of_object()
+    demo_mod.set_str("name", JsVal.of_str("demo"))
+    demo_mod.set_str("Config", make_demo_schema())
+    demo_mod.set_str("inject", JsVal.of_array())
+    demo_mod.set_str("apply", register_js_function("applyDemo", 0, false, JsVal.of_undefined(), TestCallable { op: "noop", out: JsVal.of_undefined() }))
+
+    var tel_mod = JsVal.of_object()
+    tel_mod.set_str("name", JsVal.of_str("telemetry"))
+    tel_mod.set_str("Config", make_tel_schema())
+    tel_mod.set_str("inject", JsVal.of_array())
+    tel_mod.set_str("apply", register_js_function("applyTel", 0, false, JsVal.of_undefined(), TestCallable { op: "noop", out: JsVal.of_undefined() }))
+
+    var updates = JsVal.of_array()
+    var ctx = Context.new()
+    var _bu = proxy_set(ctx.js_val.share(), JsKey.str("baseUrl"), JsVal.of_str(vfs_path_to_file_url(profile_dir.clone()) + "/"), ctx.js_val.share())
+    var on_fn = proxy_get(ctx.js_val.share(), JsKey.str("on"), ctx.js_val.share())
+    var oargs = List<JsVal>.new()
+    oargs.push(JsVal.of_str("settings/document-updated"))
+    oargs.push(register_js_function("onDocUpdated", 2, false, JsVal.of_undefined(), TestCallable { op: "on_doc_updated", out: updates.share() }))
+    var _unsub = proxy_apply(on_fn, ctx.js_val.share(), oargs)
+
+    var prov_fn = proxy_get(ctx.js_val.share(), JsKey.str("provide"), ctx.js_val.share())
+    var pargs = List<JsVal>.new()
+    pargs.push(JsVal.of_str("profileContext"))
+    pargs.push(pctx.share())
+    var _prov = proxy_apply(prov_fn, ctx.js_val.share(), pargs)
+    var _pl = ctx.plugin(Loader.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var _pl_s = await_p(_pl.await_settled())
+    var ldr = proxy_get(ctx.js_val.share(), JsKey.str("loader"), ctx.js_val.share())
+    var builtins = proxy_get(ldr.share(), JsKey.str("builtins"), ldr.share())
+    builtins.set_str("group", Group.ctor())
+    builtins.set_str("demo", demo_mod)
+    builtins.set_str("telemetry", tel_mod)
+
+    var init_patches = read_profile_patches("dsh", pctx, JsVal.of_undefined())
+    var _mri = await_p(mount_root_include(ctx.clone(), root_cfg_path.clone(), init_patches, JsVal.of_str(vfs_path_to_file_url(root_cfg_path)), JsVal.of_str("dsh")))
+    var ldr_await = proxy_get(ldr.share(), JsKey.str("await"), ldr.share())
+    var _law = await_p(proxy_apply(ldr_await, ldr, List<JsVal>.new()))
+    drain_microtasks()
+
+    var _pce = ctx.plugin(ConfigEditor.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var _pce_s = await_p(_pce.await_settled())
+    if with_settings {
+        var _psf = ctx.plugin(SettingsForms.ctor(), JsVal.of_undefined())
+        drain_microtasks()
+        var _psf_s = await_p(_psf.await_settled())
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("ctx", ctx.js_val)
+    out.set_str("bundleDir", files.prop_own_value(JsKey.str("bundleDir")))
+    out.set_str("profileDir", JsVal.of_str(profile_dir))
+    out.set_str("homeDir", files.prop_own_value(JsKey.str("homeDir")))
+    out.set_str("updates", updates)
+    return out
+}
+
+fn setup_harness(tmp Str, profile_patches Str, home_patches Str, legacy_yaml Str, has_profile_p bool, has_home_p bool, has_legacy bool, with_settings bool) JsVal {
+    var files = setup_harness_files(tmp, profile_patches, home_patches, legacy_yaml, has_profile_p, has_home_p, has_legacy)
+    return setup_harness_runtime(files, with_settings)
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_schema_forms_and_volatile_projection"
+    var nested_dict = JsVal.of_object()
+    nested_dict.set_str("flag", schema_boolean().default_val(JsVal.of_bool(false)).raw)
+    nested_dict.set_str("secretSeed", schema_string().role_only("secret").volatile().raw)
+    var base_dict = JsVal.of_object()
+    base_dict.set_str("endpoint", schema_string().default_val(JsVal.of_str("https://api.example")).raw)
+    base_dict.set_str("apiKey", schema_string().role_only("secret").raw)
+    base_dict.set_str("tempToken", schema_string().volatile().raw)
+    base_dict.set_str("nested", schema_object(nested_dict).raw)
+    var base_schema = schema_object(base_dict).raw
+
+    var vol_form = volatile_form(base_schema.share())
+    var val_obj = JsVal.of_object()
+    val_obj.set_str("endpoint", JsVal.of_str("https://user.example"))
+    val_obj.set_str("apiKey", JsVal.of_str("********"))
+    val_obj.set_str("tempToken", JsVal.of_str("should-keep-vol"))
+    var nv = JsVal.of_object()
+    nv.set_str("flag", JsVal.of_bool(true))
+    nv.set_str("secretSeed", JsVal.of_str("keep-nested-vol"))
+    val_obj.set_str("nested", nv)
+    var projected = project_form(vol_form.share(), val_obj)
+
+    var vol_keys = JsVal.of_array()
+    if vol_form.tag() != JS_UNDEFINED {
+        var dict_v = vol_form.prop_own_value(JsKey.str("dict"))
+        if dict_v.tag() == JS_OBJECT {
+            var ks = dict_v.own_enumerable_string_keys()
+            var ki = 0
+            while ki < ks.len() {
+                vol_keys.arr_push(JsVal.of_str(ks.get(ki).clone()))
+                ki = ki + 1
+            }
+        }
+    }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("has_volatile_form", JsVal.of_bool(vol_form.tag() != JS_UNDEFINED))
+    p1.set_str("vol_keys", vol_keys)
+    p1.set_str("projected", projected)
+    var pt1 = JsVal.of_array(); pt1.arr_push(JsVal.of_str("tempToken"))
+    p1.set_str("vol_temp", JsVal.of_bool(is_volatile_path(base_schema.share(), pt1)))
+    var pt2 = JsVal.of_array(); pt2.arr_push(JsVal.of_str("endpoint"))
+    p1.set_str("vol_endpoint", JsVal.of_bool(is_volatile_path(base_schema.share(), pt2)))
+    var pt3 = JsVal.of_array(); pt3.arr_push(JsVal.of_str("nested")); pt3.arr_push(JsVal.of_str("secretSeed"))
+    p1.set_str("vol_nested_secret", JsVal.of_bool(is_volatile_path(base_schema.share(), pt3)))
+    emit_trace(c, 1, "schema_volatile_and_project", p1)
+
+    var mlist = List<JsVal>.new()
+    mlist.push(JsVal.of_str("fast"))
+    mlist.push(JsVal.of_str("safe"))
+    var od1 = JsVal.of_object()
+    od1.set_str("mode", schema_union(mlist).volatile().raw)
+    od1.set_str("tags", schema_array(schema_string().raw).volatile().raw)
+    od1.set_str("plainField", schema_string().raw)
+    var union_schema = schema_object(od1).raw
+
+    var raw_p = JsVal.of_object()
+    raw_p.set_str("endpoint", JsVal.of_str("https://live.example"))
+    raw_p.set_str("expr", JsVal.of_str("${{ env.MY_KEY }}"))
+    var ra = JsVal.of_array()
+    ra.arr_push(JsVal.of_str("a"))
+    ra.arr_push(JsVal.of_str("${{ env.ITEM }}"))
+    raw_p.set_str("arr", ra)
+    var plain = plain_config(raw_p)
+    var u_vol = volatile_form(union_schema.share())
+
+    var p2 = JsVal.of_object()
+    p2.set_str("plain", plain)
+    p2.set_str("u_has_vol", JsVal.of_bool(u_vol.tag() != JS_UNDEFINED))
+    var up1 = JsVal.of_array(); up1.arr_push(JsVal.of_str("mode"))
+    p2.set_str("u_vol_mode", JsVal.of_bool(is_volatile_path(union_schema.share(), up1)))
+    var up2 = JsVal.of_array(); up2.arr_push(JsVal.of_str("tags")); up2.arr_push(JsVal.of_str("0"))
+    p2.set_str("u_vol_tags", JsVal.of_bool(is_volatile_path(union_schema.share(), up2)))
+    var up3 = JsVal.of_array(); up3.arr_push(JsVal.of_str("plainField"))
+    p2.set_str("u_vol_plain", JsVal.of_bool(is_volatile_path(union_schema, up3)))
+    emit_trace(c, 2, "schema_edge_unions_arrays_and_expr", p2)
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_config_editor_entries_configuration_and_edit"
+    var tmp = "C:/tmp_dsh_042/c2"
+    var h = setup_harness(tmp.clone(), "# keep header comment\n- id: demo\n  config:\n    endpoint: https://profile.example\n", "", "", true, false, false, false)
+    var ctx = h.prop_own_value(JsKey.str("ctx"))
+    var pdir = h.prop_own_value(JsKey.str("profileDir")).as_str()
+    var ce = proxy_get(ctx.share(), JsKey.str("configEditor"), ctx.share())
+
+    var ent_fn = proxy_get(ce.share(), JsKey.str("entries"), ce.share())
+    var ent_b = proxy_apply(ent_fn.share(), ce.share(), List<JsVal>.new())
+    var entries_before = JsVal.of_array()
+    var ei = 0
+    while ei < ent_b.arr_len() {
+        var row = ent_b.arr_get(ei)
+        var opts = proxy_get(row.share(), JsKey.str("options"), row.share())
+        var cfg = opts.prop_own_value(JsKey.str("config"))
+        var obj = JsVal.of_object()
+        obj.set_str("id", opts.prop_own_value(JsKey.str("id")))
+        var epv = JsVal.of_null()
+        if cfg.tag() == JS_OBJECT && cfg.prop_own_value(JsKey.str("endpoint")).tag() != JS_UNDEFINED {
+            epv = cfg.prop_own_value(JsKey.str("endpoint"))
+        }
+        obj.set_str("ep", epv)
+        entries_before.arr_push(obj)
+        ei = ei + 1
+    }
+
+    var cfn = proxy_get(ce.share(), JsKey.str("configuration"), ce.share())
+    var cfg_b = proxy_apply(cfn.share(), ce.share(), List<JsVal>.new())
+    var cfg_before = JsVal.of_array()
+    var ci = 0
+    while ci < cfg_b.arr_len() {
+        var r = cfg_b.arr_get(ci)
+        var r_ent = r.prop_own_value(JsKey.str("entry"))
+        var r_opts = proxy_get(r_ent.share(), JsKey.str("options"), r_ent.share())
+        var inh_ep = r.prop_own_value(JsKey.str("inherited")).prop_own_value(JsKey.str("endpoint"))
+        if inh_ep.tag() == JS_UNDEFINED { inh_ep = JsVal.of_null() }
+        var ovr_ep = r.prop_own_value(JsKey.str("override")).prop_own_value(JsKey.str("endpoint"))
+        if ovr_ep.tag() == JS_UNDEFINED { ovr_ep = JsVal.of_null() }
+        var o = JsVal.of_object()
+        o.set_str("id", r_opts.prop_own_value(JsKey.str("id")))
+        o.set_str("inherited_ep", inh_ep)
+        o.set_str("override_ep", ovr_ep)
+        cfg_before.arr_push(o)
+        ci = ci + 1
+    }
+
+    var demo_entry = find_by_id(ent_b, "options.id", "demo")
+    var efn = proxy_get(ce.share(), JsKey.str("edit"), ce.share())
+    var eargs = List<JsVal>.new()
+    eargs.push(demo_entry.move)
+    eargs.push(register_js_function("editDemo1", 1, false, JsVal.of_undefined(), TestCallable { op: "edit_demo_1", out: JsVal.of_undefined() }))
+    var _ep = await_p(proxy_apply(efn.share(), ce.share(), eargs))
+    drain_microtasks()
+
+    var patch_after = norm_str(vfs_read_text(vfs_join(pdir.clone(), "cordis.patch.yml")), tmp.clone())
+    var doc_path = norm_str(proxy_get(ce.share(), JsKey.str("documentPath"), ce.share()).as_str(), tmp)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("doc_path", JsVal.of_str(doc_path))
+    p1.set_str("entries_before", entries_before)
+    p1.set_str("cfg_before", cfg_before)
+    p1.set_str("keeps_comment", JsVal.of_bool(contains_str(patch_after.clone(), "# keep header comment")))
+    p1.set_str("has_edited_ep", JsVal.of_bool(contains_str(patch_after, "https://edited.example")))
+    emit_trace(c, 1, "entries_configuration_and_edit", p1)
+
+    var ent_a = proxy_apply(ent_fn, ce.share(), List<JsVal>.new())
+    var demo_after = find_by_id(ent_a, "options.id", "demo")
+    var rargs = List<JsVal>.new()
+    rargs.push(demo_after.move)
+    rargs.push(register_js_function("revertInh", 2, false, JsVal.of_undefined(), TestCallable { op: "revert_inh", out: JsVal.of_undefined() }))
+    var _rp = await_p(proxy_apply(efn, ce.share(), rargs))
+    drain_microtasks()
+
+    var patch_rev = vfs_read_text(vfs_join(pdir, "cordis.patch.yml"))
+    var cfg_a = proxy_apply(cfn, ce.share(), List<JsVal>.new())
+    var cfg_after_revert = JsVal.of_array()
+    var ci2 = 0
+    while ci2 < cfg_a.arr_len() {
+        var r2 = cfg_a.arr_get(ci2)
+        var r2_ent = r2.prop_own_value(JsKey.str("entry"))
+        var r2_opts = proxy_get(r2_ent.share(), JsKey.str("options"), r2_ent.share())
+        var inh_ep2 = r2.prop_own_value(JsKey.str("inherited")).prop_own_value(JsKey.str("endpoint"))
+        if inh_ep2.tag() == JS_UNDEFINED { inh_ep2 = JsVal.of_null() }
+        var ok2 = r2.prop_own_value(JsKey.str("override")).own_enumerable_string_keys()
+        var ovr_keys = JsVal.of_array()
+        var k2i = 0
+        while k2i < ok2.len() {
+            ovr_keys.arr_push(JsVal.of_str(ok2.get(k2i).clone()))
+            k2i = k2i + 1
+        }
+        var o2 = JsVal.of_object()
+        o2.set_str("id", r2_opts.prop_own_value(JsKey.str("id")))
+        o2.set_str("inherited_ep", inh_ep2)
+        o2.set_str("override_keys", ovr_keys)
+        cfg_after_revert.arr_push(o2)
+        ci2 = ci2 + 1
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("keeps_comment", JsVal.of_bool(contains_str(patch_rev.clone(), "# keep header comment")))
+    p2.set_str("has_edited_ep", JsVal.of_bool(contains_str(patch_rev, "https://edited.example")))
+    p2.set_str("cfg_after_revert", cfg_after_revert)
+    emit_trace(c, 2, "revert_to_inherited_removes_override", p2)
+
+    var fib_stop = proxy_get(ctx.share(), JsKey.str("fiber"), ctx.share())
+    var dfn_stop = proxy_get(fib_stop.share(), JsKey.str("dispose"), fib_stop.share())
+    var _sp = await_p(proxy_apply(dfn_stop, fib_stop, List<JsVal>.new()))
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_editor_inheritance_overrides_and_rollback"
+    var tmp = "C:/tmp_dsh_042/c3"
+    var h = setup_harness(
+        tmp,
+        "- id: demo\n  config:\n    endpoint: https://profile-layer.example\n",
+        "- id: demo\n  config:\n    endpoint: https://home-layer.example\n",
+        "",
+        true,
+        true,
+        false,
+        false,
+    )
+    var ctx = h.prop_own_value(JsKey.str("ctx"))
+    var pdir = h.prop_own_value(JsKey.str("profileDir")).as_str()
+    var ce = proxy_get(ctx.share(), JsKey.str("configEditor"), ctx.share())
+
+    var ent_fn = proxy_get(ce.share(), JsKey.str("entries"), ce.share())
+    var ent_all = proxy_apply(ent_fn, ce.share(), List<JsVal>.new())
+    var demo_entry = find_by_id(ent_all.share(), "options.id", "demo")
+
+    var p_path = vfs_join(pdir, "cordis.patch.yml")
+    var before_override_yaml = vfs_read_text(p_path.clone())
+    var overridden_msg = ""
+    try {
+        var efn = proxy_get(ce.share(), JsKey.str("edit"), ce.share())
+        var eargs = List<JsVal>.new()
+        eargs.push(demo_entry.move)
+        eargs.push(register_js_function("editFailOvr", 1, false, JsVal.of_undefined(), TestCallable { op: "edit_fail_override", out: JsVal.of_undefined() }))
+        var _r = await_p(proxy_apply(efn, ce.share(), eargs))
+    } catch err {
+        var tv = take_thrown_val(err.to(Str))
+        if tv.tag() == JS_OBJECT {
+            var m = tv.prop_own_value(JsKey.str("message"))
+            if m.tag() == JS_STR { overridden_msg = m.as_str() }
+        }
+    }
+    var after_override_yaml = vfs_read_text(p_path.clone())
+
+    var p1 = JsVal.of_object()
+    p1.set_str("overridden_msg", JsVal.of_str(overridden_msg))
+    p1.set_str("profile_unchanged", JsVal.of_bool(before_override_yaml == after_override_yaml))
+    emit_trace(c, 1, "home_override_refuses_edit", p1)
+
+    var abort_msg = ""
+    var schema_rejected = false
+    var tel_entry = find_by_id(ent_all, "options.id", "telemetry")
+    try {
+        var efn2 = proxy_get(ce.share(), JsKey.str("edit"), ce.share())
+        var eargs2 = List<JsVal>.new()
+        eargs2.push(tel_entry.share())
+        eargs2.push(register_js_function("abortEdit", 0, false, JsVal.of_undefined(), TestCallable { op: "abort_edit", out: JsVal.of_undefined() }))
+        var _r2 = await_p(proxy_apply(efn2, ce.share(), eargs2))
+    } catch err2 {
+        var tv2 = take_thrown_val(err2.to(Str))
+        if tv2.tag() == JS_OBJECT {
+            var m2 = tv2.prop_own_value(JsKey.str("message"))
+            if m2.tag() == JS_STR { abort_msg = m2.as_str() }
+        }
+    }
+    try {
+        var efn3 = proxy_get(ce.share(), JsKey.str("edit"), ce.share())
+        var eargs3 = List<JsVal>.new()
+        eargs3.push(tel_entry.move)
+        eargs3.push(register_js_function("invalidSchema", 0, false, JsVal.of_undefined(), TestCallable { op: "invalid_schema_edit", out: JsVal.of_undefined() }))
+        var _r3 = await_p(proxy_apply(efn3, ce, eargs3))
+    } catch _err3 {
+        schema_rejected = true
+    }
+
+    var after_errors_yaml = vfs_read_text(p_path)
+    var p2 = JsVal.of_object()
+    p2.set_str("abort_msg", JsVal.of_str(abort_msg))
+    p2.set_str("schema_rejected", JsVal.of_bool(schema_rejected))
+    p2.set_str("profile_unchanged", JsVal.of_bool(before_override_yaml == after_errors_yaml))
+    emit_trace(c, 2, "callback_abort_and_schema_rollback", p2)
+
+    var fib_stop = proxy_get(ctx.share(), JsKey.str("fiber"), ctx.share())
+    var dfn_stop = proxy_get(fib_stop.share(), JsKey.str("dispose"), fib_stop.share())
+    var _sp = await_p(proxy_apply(dfn_stop, fib_stop, List<JsVal>.new()))
+    print("CASE_PASS|" + c)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_settings_forms_layers_conflict_and_import"
+    var h = setup_harness("C:/tmp_dsh_042/c4", "", "", "telemetry:\n  enabled: true\n  endpoint: https://tel.example\n", false, false, true, true)
+    var ctx = h.prop_own_value(JsKey.str("ctx"))
+    var hdir = h.prop_own_value(JsKey.str("homeDir")).as_str()
+    var updates = h.prop_own_value(JsKey.str("updates"))
+    var sf = proxy_get(ctx.share(), JsKey.str("settings"), ctx.share())
+    var ce = proxy_get(ctx.share(), JsKey.str("configEditor"), ctx.share())
+
+    var prep_fn = proxy_get(sf.share(), JsKey.str("prepareDocument"), sf.share())
+    var _pp = await_p(proxy_apply(prep_fn, sf.share(), List<JsVal>.new()))
+
+    var ent_fn = proxy_get(ce.share(), JsKey.str("entries"), ce.share())
+    var ent_all = proxy_apply(ent_fn, ce, List<JsVal>.new())
+    var demo_entry = find_by_id(ent_all, "options.id", "demo")
+    var demo_fib = proxy_get(demo_entry.share(), JsKey.str("fiber"), demo_entry.share())
+
+    var cfg_fn = proxy_get(sf.share(), JsKey.str("configure"), sf.share())
+    var pres = JsVal.of_object(); pres.set_str("auto", JsVal.of_bool(false))
+    var cargs = List<JsVal>.new(); cargs.push(pres.move); cargs.push(demo_fib.move)
+    var dispose_pres = proxy_apply(cfg_fn, sf.share(), cargs)
+
+    var dfn = proxy_get(sf.share(), JsKey.str("describe"), sf.share())
+    var red_opt = JsVal.of_object(); red_opt.set_str("redactSecrets", JsVal.of_bool(true))
+    var dargs = List<JsVal>.new(); dargs.push(red_opt.share())
+    var desc1 = proxy_apply(dfn.share(), sf.share(), dargs)
+    var demo1 = find_by_id(desc1, "ns", "demo")
+    var rev1 = demo1.prop_own_value(JsKey.str("revision")).as_int()
+
+    var ufn = proxy_get(sf.share(), JsKey.str("update"), sf.share())
+    var up_patch = JsVal.of_object()
+    up_patch.set_str("endpoint", JsVal.of_str("https://updated.example"))
+    up_patch.set_str("apiKey", JsVal.of_str("sk-secret-value"))
+    var uargs = List<JsVal>.new()
+    uargs.push(JsVal.of_str("demo"))
+    uargs.push(up_patch.move)
+    uargs.push(JsVal.of_int(rev1))
+    var _up = await_p(proxy_apply(ufn.share(), sf.share(), uargs))
+    drain_microtasks()
+
+    var dargs2 = List<JsVal>.new(); dargs2.push(red_opt.share())
+    var desc2 = proxy_apply(dfn.share(), sf.share(), dargs2)
+    var demo2 = find_by_id(desc2, "ns", "demo")
+    var rev2 = demo2.prop_own_value(JsKey.str("revision")).as_int()
+
+    var conflict_code = ""
+    try {
+        var sp_patch = JsVal.of_object(); sp_patch.set_str("endpoint", JsVal.of_str("https://stale.example"))
+        var sargs = List<JsVal>.new()
+        sargs.push(JsVal.of_str("demo"))
+        sargs.push(sp_patch.move)
+        sargs.push(JsVal.of_int(rev1))
+        var _sr = await_p(proxy_apply(ufn.share(), sf.share(), sargs))
+    } catch cerr {
+        var ctv = take_thrown_val(cerr.to(Str))
+        if is_settings_conflict_error(ctv.share()) {
+            conflict_code = ctv.prop_own_value(JsKey.str("code")).as_str()
+        }
+    }
+
+    var non_vol_rejected = false
+    try {
+        var nv_patch = JsVal.of_object(); nv_patch.set_str("ordinary", JsVal.of_str("nope"))
+        var nvargs = List<JsVal>.new()
+        nvargs.push(JsVal.of_str("demo"))
+        nvargs.push(nv_patch.move)
+        nvargs.push(JsVal.of_int(rev2))
+        var _nvr = await_p(proxy_apply(ufn, sf.share(), nvargs))
+    } catch _nverr {
+        non_vol_rejected = true
+    }
+
+    var mfn = proxy_get(sf.share(), JsKey.str("mutate"), sf.share())
+    var ops = JsVal.of_array()
+    var op1 = JsVal.of_object()
+    op1.set_str("op", JsVal.of_str("set"))
+    var path1 = JsVal.of_array(); path1.arr_push(JsVal.of_str("limit"))
+    op1.set_str("path", path1)
+    op1.set_str("value", JsVal.of_int(42))
+    ops.arr_push(op1)
+    var margs = List<JsVal>.new()
+    margs.push(JsVal.of_str("demo"))
+    margs.push(ops.move)
+    margs.push(JsVal.of_int(rev2))
+    var _mp = await_p(proxy_apply(mfn, sf.share(), margs))
+    drain_microtasks()
+
+    var dargs3 = List<JsVal>.new(); dargs3.push(red_opt.share())
+    var desc3 = proxy_apply(dfn.share(), sf.share(), dargs3)
+    var demo3 = find_by_id(desc3, "ns", "demo")
+    var rev3 = demo3.prop_own_value(JsKey.str("revision")).as_int()
+
+    var _disp = proxy_apply(dispose_pres, JsVal.of_undefined(), List<JsVal>.new())
+    var dargs_disp = List<JsVal>.new(); dargs_disp.push(red_opt.move)
+    var desc_disp = proxy_apply(dfn, sf, dargs_disp)
+    var demo_disp = find_by_id(desc_disp.share(), "ns", "demo")
+
+    var p1 = JsVal.of_object()
+    p1.set_str("auto_gen_set_false", demo1.prop_own_value(JsKey.str("autoGenerate")))
+    p1.set_str("auto_gen_restored", demo_disp.prop_own_value(JsKey.str("autoGenerate")))
+    p1.set_str("has_ordinary_field", JsVal.of_bool(demo1.prop_own_value(JsKey.str("value")).has_own(JsKey.str("ordinary"))))
+    p1.set_str("rev1", JsVal.of_int(rev1))
+    p1.set_str("rev2", JsVal.of_int(rev2))
+    p1.set_str("rev3", JsVal.of_int(rev3))
+    p1.set_str("redacted_value", demo2.prop_own_value(JsKey.str("value")))
+    p1.set_str("secrets_2", demo2.prop_own_value(JsKey.str("secrets")))
+    p1.set_str("conflict_code", JsVal.of_str(conflict_code))
+    p1.set_str("non_vol_rejected", JsVal.of_bool(non_vol_rejected))
+    p1.set_str("limit_after_mutate", demo3.prop_own_value(JsKey.str("value")).prop_own_value(JsKey.str("limit")))
+    emit_trace(c, 1, "configure_describe_update_mutate_conflict", p1)
+
+    var tel4 = find_by_id(desc_disp, "ns", "telemetry")
+    var tv4 = tel4.prop_own_value(JsKey.str("value"))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("imported_exists", JsVal.of_bool(vfs_exists(vfs_join(hdir.clone(), "settings.yaml.imported"))))
+    p2.set_str("raw_exists", JsVal.of_bool(vfs_exists(vfs_join(hdir, "settings.yaml"))))
+    p2.set_str("tel_enabled", tv4.prop_own_value(JsKey.str("enabled")))
+    p2.set_str("tel_endpoint", tv4.prop_own_value(JsKey.str("endpoint")))
+    p2.set_str("has_update_events", JsVal.of_bool(updates.arr_len() > 0))
+    emit_trace(c, 2, "legacy_settings_yaml_import_and_event", p2)
+
+    var fib_stop = proxy_get(ctx.share(), JsKey.str("fiber"), ctx.share())
+    var dfn_stop = proxy_get(fib_stop.share(), JsKey.str("dispose"), fib_stop.share())
+    var _sp = await_p(proxy_apply(dfn_stop, fib_stop, List<JsVal>.new()))
+    print("CASE_PASS|" + c)
+}
+
+fn main() int {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

@@ -1,0 +1,234 @@
+// Pure Auto schema form derivation & plain value projection mirrored from
+// deepseek-harness `packages/settings/settings/src/schema.ts`
+// (blob 9d84e2e53269bcb1a817cb182562dc54742a683f) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_volatile
+use cosmokit.index.volatile_get
+use schemastery.index.Schema
+use schemastery.index.schema_object
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use redact.redact_secrets_node
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+/// Serialize a schema wrapper or native `Schema.raw` object to its JSON descriptor.
+pub fn schema_to_json_val(schema JsVal) JsVal {
+    var tj_fn = proxy_get(schema.share(), JsKey.str("toJSON"), schema.share())
+    if tj_fn.tag() == JS_FUNC {
+        return proxy_apply(tj_fn, schema, List<JsVal>.new())
+    }
+    var uid_v = schema.prop_own_value(JsKey.str("uid"))
+    if uid_v.tag() == JS_INT {
+        return Schema { raw: schema, uid_val: uid_v.as_int() }.to_json()
+    }
+    var s = Schema.from_options(schema)
+    return s.to_json()
+}
+
+fn strip_volatile_walk(node JsVal) void {
+    if node.tag() != JS_OBJECT && node.tag() != JS_FUNC {
+        return
+    }
+    var meta = node.prop_own_value(JsKey.str("meta"))
+    if meta.tag() == JS_OBJECT {
+        var _dv = meta.delete_own(JsKey.str("volatile"))
+        var role_v = meta.prop_own_value(JsKey.str("role"))
+        if role_v.tag() == JS_STR && role_v.as_str() == "secret" {
+            var _dd = meta.delete_own(JsKey.str("default"))
+            var _dr = meta.delete_own(JsKey.str("required"))
+        } else {
+            var def_v = meta.prop_own_value(JsKey.str("default"))
+            if def_v.tag() != JS_UNDEFINED {
+                var red = redact_secrets_node(node.share(), def_v)
+                meta.set_str("default", red.value)
+            }
+        }
+    }
+    var dict = node.prop_own_value(JsKey.str("dict"))
+    if dict.tag() == JS_OBJECT {
+        var dkeys = dict.own_enumerable_string_keys()
+        var di = 0
+        while di < dkeys.len() {
+            strip_volatile_walk(dict.prop_own_value(JsKey.str(dkeys.get(di).clone())))
+            di = di + 1
+        }
+    }
+    var inner = node.prop_own_value(JsKey.str("inner"))
+    if inner.tag() != JS_UNDEFINED && inner.tag() != JS_NULL {
+        strip_volatile_walk(inner)
+    }
+    var list_v = node.prop_own_value(JsKey.str("list"))
+    if is_arr_val(list_v.share()) {
+        var li = 0
+        while li < list_v.arr_len() {
+            strip_volatile_walk(list_v.arr_get(li))
+            li = li + 1
+        }
+    }
+}
+
+fn plain_schema(schema JsVal) JsVal {
+    var result_s = Schema.from_options(schema_to_json_val(schema))
+    strip_volatile_walk(result_s.raw.share())
+    return result_s.raw
+}
+
+fn is_expression(value JsVal) bool {
+    if value.tag() != JS_OBJECT {
+        return false
+    }
+    var keys = value.own_enumerable_string_keys()
+    if keys.len() != 1 {
+        return false
+    }
+    var expr_v = value.prop_own_value(JsKey.str("__jsExpr"))
+    return expr_v.tag() == JS_STR
+}
+
+/// Remove runtime volatile wrappers from a configuration snapshot.
+pub fn plain_config(value JsVal) JsVal {
+    if is_volatile(value.share()) {
+        return plain_config(volatile_get(value))
+    }
+    if is_arr_val(value.share()) {
+        var out_arr = JsVal.of_array()
+        var n = value.arr_len()
+        var i = 0
+        while i < n {
+            out_arr.arr_push(plain_config(value.arr_get(i)))
+            i = i + 1
+        }
+        return out_arr
+    }
+    if value.tag() == JS_OBJECT {
+        var out_obj = JsVal.of_object()
+        var keys = value.own_enumerable_string_keys()
+        var ki = 0
+        while ki < keys.len() {
+            var k = keys.get(ki).clone()
+            out_obj.set_str(k.clone(), plain_config(value.prop_own_value(JsKey.str(k))))
+            ki = ki + 1
+        }
+        return out_obj
+    }
+    return value
+}
+
+/// Select fields whose nearest volatile ancestor makes them editable without remounting (`JsVal` schema or `undefined`).
+pub fn volatile_form(schema JsVal) JsVal {
+    if schema.tag() != JS_OBJECT && schema.tag() != JS_FUNC {
+        return JsVal.of_undefined()
+    }
+    var meta = schema.prop_own_value(JsKey.str("meta"))
+    if meta.tag() == JS_OBJECT {
+        var vol = meta.prop_own_value(JsKey.str("volatile"))
+        var vf bool = vol.is_falsy()
+        if !vf {
+            return plain_schema(schema)
+        }
+    }
+    var stype = schema.prop_own_value(JsKey.str("type"))
+    if stype.tag() == JS_STR && stype.as_str() == "object" {
+        var dict = schema.prop_own_value(JsKey.str("dict"))
+        if dict.tag() == JS_OBJECT {
+            var out_dict = JsVal.of_object()
+            var count = 0
+            var dkeys = dict.own_enumerable_string_keys()
+            var di = 0
+            while di < dkeys.len() {
+                var k = dkeys.get(di).clone()
+                var field = volatile_form(dict.prop_own_value(JsKey.str(k.clone())))
+                if field.tag() != JS_UNDEFINED {
+                    out_dict.set_str(k, field)
+                    count = count + 1
+                }
+                di = di + 1
+            }
+            if count == 0 {
+                return JsVal.of_undefined()
+            }
+            return schema_object(out_dict).raw
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+/// Project only schema-declared fields, preserving unevaluated `!!js` expression nodes.
+pub fn project_form(schema JsVal, value JsVal) JsVal {
+    if schema.tag() != JS_OBJECT && schema.tag() != JS_FUNC {
+        return value
+    }
+    var stype = schema.prop_own_value(JsKey.str("type"))
+    if stype.tag() == JS_STR && stype.as_str() == "object" && value.tag() == JS_OBJECT && !is_expression(value.share()) {
+        var out = JsVal.of_object()
+        var dict = schema.prop_own_value(JsKey.str("dict"))
+        if dict.tag() == JS_OBJECT {
+            var dkeys = dict.own_enumerable_string_keys()
+            var di = 0
+            while di < dkeys.len() {
+                var k = dkeys.get(di).clone()
+                var child_schema = dict.prop_own_value(JsKey.str(k.clone()))
+                var field = proxy_get(value.share(), JsKey.str(k.clone()), value.share())
+                if field.tag() != JS_UNDEFINED {
+                    out.set_str(k, project_form(child_schema, field))
+                }
+                di = di + 1
+            }
+        }
+        return out
+    }
+    return value
+}
+
+fn is_volatile_path_at(schema JsVal, path JsVal, idx int) bool {
+    if schema.tag() != JS_OBJECT && schema.tag() != JS_FUNC {
+        return false
+    }
+    var meta = schema.prop_own_value(JsKey.str("meta"))
+    if meta.tag() == JS_OBJECT {
+        var mv = meta.prop_own_value(JsKey.str("volatile"))
+        var mvf bool = mv.is_falsy()
+        if !mvf {
+            return true
+        }
+    }
+    if idx >= path.arr_len() {
+        return false
+    }
+    var key_v = path.arr_get(idx)
+    if key_v.tag() != JS_STR {
+        return false
+    }
+    var dict = schema.prop_own_value(JsKey.str("dict"))
+    if dict.tag() != JS_OBJECT {
+        return false
+    }
+    var child = dict.prop_own_value(JsKey.str(key_v.as_str()))
+    if child.tag() == JS_UNDEFINED {
+        return false
+    }
+    return is_volatile_path_at(child, path, idx + 1)
+}
+
+/// Check whether a field path lies beneath a declared volatile schema node.
+pub fn is_volatile_path(schema JsVal, path JsVal) bool {
+    if !is_arr_val(path.share()) {
+        return false
+    }
+    return is_volatile_path_at(schema, path, 0)
+}

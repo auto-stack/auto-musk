@@ -1,0 +1,1168 @@
+// Pure Auto `@deepseek-ai/dsh-config-editor` mirrored from deepseek-harness
+// `packages/boot/config-editor/src/index.ts` (blob 8fe686e4784f5dec0a09afa2646cf4f8cdc391e9)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Persistent profile and home-patch edits serialized through file locks, HMR `runExclusive`
+// (when active), comment-preserving YAML sequence editing, and Loader hot reconciliation.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use cosmokit.index.deep_equal
+use cosmokit.index.define_property
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use include.index.yaml_load_entry_list
+use atomic_write.index.WriteFileAtomicOptions
+use atomic_write.index.aw_mkdir
+use atomic_write.index.with_file_lock
+use atomic_write.index.write_file_atomic
+use app_boot.index.compose_entries
+use app_boot.index.load_profile_directory
+use app_boot.index.read_profile_patches
+use app_boot.index.reconcile_profile_patches
+use app_boot.index.vfs_exists
+use app_boot.index.vfs_join
+use app_boot.index.vfs_read_text
+use app_boot.index.vfs_write_text
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_NUMBER int = 8
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+
+const FIBER_ACTIVE int = 2
+
+fn is_arr_val(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn await_p(p JsVal) JsVal {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    if st == 1 {
+        return promise_value(p)
+    }
+    if st == 2 {
+        throw_js_val(promise_reason(p))
+    }
+    return p
+}
+
+fn read_optional_patch_text(target Str) JsVal {
+    if !vfs_exists(target.clone()) {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_str(vfs_read_text(target))
+}
+
+fn split_lines(text Str) List<Str> {
+    var lines = List<Str>.new()
+    var n = text.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        if text.slice(i, i + 1).to(Str) == "\n" {
+            var end = i
+            if end > start && text.slice(end - 1, end).to(Str) == "\r" {
+                end = end - 1
+            }
+            lines.push(text.slice(start, end).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start <= n {
+        var rem = text.slice(start, n).to(Str)
+        if rem.len() > 0 || n == 0 {
+            lines.push(rem.move)
+        }
+    }
+    return lines
+}
+
+fn trim_ws(s Str) Str {
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == " " || ch == "\t" || ch == "\r" { i = i + 1 } else { break }
+    }
+    var j = n
+    while j > i {
+        var ch = s.slice(j - 1, j).to(Str)
+        if ch == " " || ch == "\t" || ch == "\r" { j = j - 1 } else { break }
+    }
+    return s.slice(i, j).to(Str)
+}
+
+fn join_comment(a Str, b Str) Str {
+    if a == "" { return b }
+    if b == "" { return a }
+    return a + "\n" + b
+}
+
+fn is_yaml_comment_line(line Str) bool {
+    var t = trim_ws(line)
+    return t.len() > 0 && t.slice(0, 1).to(Str) == "#"
+}
+
+fn parse_yaml_seq_doc(text Str, target_path Str) JsVal {
+    var parsed = JsVal.of_undefined()
+    var trimmed = trim_ws(text.clone())
+    // Keep syntax errors throwing directly, and reject non-sequence documents like `{}` or empty string.
+    parsed = yaml_load_entry_list(text.clone())
+    if !is_arr_val(parsed.share()) {
+        throw_plain_error("Error", "Patch " + target_path + " must be a YAML sequence")
+    }
+
+    var n = parsed.arr_len()
+    var doc = JsVal.of_object()
+    var items = JsVal.of_array()
+    var header_comment = ""
+    var doc_comment = ""
+
+    // Capture top-level item `commentBefore` blocks when formatted as a YAML block sequence.
+    var captured_comments = List<Str>.new()
+    var lines = split_lines(text)
+    var li = 0
+    var pending_comment = ""
+    var block_ok = true
+    var seen_content = false
+    while li < lines.len() {
+        var ln = lines.get(li).clone()
+        var tr = trim_ws(ln.clone())
+        if tr == "" {
+            li = li + 1
+            continue
+        }
+        if is_yaml_comment_line(ln.clone()) {
+            pending_comment = join_comment(pending_comment, ln)
+            li = li + 1
+            continue
+        }
+        if !seen_content {
+            seen_content = true
+            if tr == "[]" {
+                header_comment = pending_comment
+                pending_comment = ""
+                li = li + 1
+                continue
+            }
+            if !(tr == "-" || (tr.len() >= 2 && tr.slice(0, 2).to(Str) == "- ")) {
+                block_ok = false
+                break
+            }
+        }
+        if tr == "-" || (tr.len() >= 2 && tr.slice(0, 2).to(Str) == "- ") {
+            captured_comments.push(pending_comment.move)
+            pending_comment = ""
+        } else {
+            pending_comment = ""
+        }
+        li = li + 1
+    }
+    if block_ok && pending_comment != "" {
+        doc_comment = pending_comment
+    }
+
+    var ii = 0
+    while ii < n {
+        var entry_wrap = JsVal.of_object()
+        var cb = ""
+        if block_ok && captured_comments.len() == n {
+            cb = captured_comments.get(ii).clone()
+        }
+        entry_wrap.set_str("commentBefore", JsVal.of_str(cb))
+        entry_wrap.set_str("value", clone(parsed.arr_get(ii)))
+        items.arr_push(entry_wrap)
+        ii = ii + 1
+    }
+    doc.set_str("items", items)
+    doc.set_str("listCommentBefore", JsVal.of_str(header_comment))
+    doc.set_str("docComment", JsVal.of_str(doc_comment))
+    return doc
+}
+
+fn delete_doc_item(doc JsVal, idx int) void {
+    var items = doc.prop_own_value(JsKey.str("items"))
+    var n = items.arr_len()
+    if idx < 0 || idx >= n {
+        return
+    }
+    var removed = items.arr_get(idx)
+    var cb = removed.prop_own_value(JsKey.str("commentBefore")).as_str()
+    items.arr_splice_remove_one(idx)
+    if cb == "" {
+        return
+    }
+    var new_n = items.arr_len()
+    if idx < new_n {
+        var nxt = items.arr_get(idx)
+        var old_c = nxt.prop_own_value(JsKey.str("commentBefore")).as_str()
+        nxt.set_str("commentBefore", JsVal.of_str(join_comment(cb, old_c)))
+    } else if new_n > 0 {
+        var old_dc = doc.prop_own_value(JsKey.str("docComment")).as_str()
+        doc.set_str("docComment", JsVal.of_str(join_comment(cb, old_dc)))
+    }
+}
+
+fn str_spaces(n int) Str {
+    var s = ""
+    var i = 0
+    while i < n {
+        s = s + " "
+        i = i + 1
+    }
+    return s
+}
+
+fn is_plain_yaml_scalar_str(s Str) bool {
+    if s == "" || s == "null" || s == "~" || s == "true" || s == "false" {
+        return false
+    }
+    var n = s.len()
+    var f = s.slice(0, 1).to(Str)
+    if f == "-" || f == "?" || f == ":" || f == "[" || f == "]" || f == "{" || f == "}" || f == "#" || f == "!" || f == "&" || f == "*" || f == "'" || f == "\"" || f == " " || f == "|" || f == ">" {
+        return false
+    }
+    if s.slice(n - 1, n).to(Str) == " " {
+        return false
+    }
+    var i = 0
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "\n" || ch == "\r" || ch == "\t" || ch == "#" {
+            return false
+        }
+        if ch == ":" && i + 1 < n && s.slice(i + 1, i + 2).to(Str) == " " {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn is_js_expr_obj(v JsVal) bool {
+    if v.tag() != JS_OBJECT { return false }
+    var ks = v.own_enumerable_string_keys()
+    if ks.len() != 1 { return false }
+    return v.prop_own_value(JsKey.str("__jsExpr")).tag() == JS_STR
+}
+
+fn is_digit_str(ch Str) bool {
+    return ch == "0" || ch == "1" || ch == "2" || ch == "3" || ch == "4" || ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9"
+}
+
+fn format_yaml_scalar(v JsVal) Str {
+    if is_js_expr_obj(v.share()) {
+        var expr = v.prop_own_value(JsKey.str("__jsExpr")).as_str()
+        return "!!js " + js_json_stringify(JsVal.of_str(expr))
+    }
+    var t = v.tag()
+    if t == JS_NULL || t == JS_UNDEFINED { return "null" }
+    if t == JS_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == JS_INT || t == JS_NUMBER {
+        return js_json_stringify(v)
+    }
+    if t == JS_STR {
+        var sv = v.as_str()
+        if is_plain_yaml_scalar_str(sv.clone()) {
+            // Quote strings that look numeric so YAML does not coerce them to numbers on reload.
+            var looks_num = false
+            var c0 = sv.slice(0, 1).to(Str)
+            if is_digit_str(c0.clone()) || c0 == "-" {
+                try {
+                    var _np = js_json_parse(sv.clone())
+                    looks_num = true
+                } catch _e {
+                    looks_num = false
+                }
+            }
+            if !looks_num {
+                return sv
+            }
+        }
+        return js_json_stringify(v)
+    }
+    return js_json_stringify(v)
+}
+
+fn format_yaml_key(k Str) Str {
+    if is_plain_yaml_scalar_str(k.clone()) {
+        var c0 = k.slice(0, 1).to(Str)
+        if !is_digit_str(c0.clone()) && c0 != "-" {
+            return k
+        }
+    }
+    return js_json_stringify(JsVal.of_str(k))
+}
+
+fn format_yaml_val(v JsVal, indent int) Str {
+    if is_js_expr_obj(v.share()) {
+        return format_yaml_scalar(v) + "\n"
+    }
+    if is_arr_val(v.share()) {
+        if v.arr_len() == 0 {
+            return "[]\n"
+        }
+        var out = ""
+        var i = 0
+        var n = v.arr_len()
+        while i < n {
+            var item = v.arr_get(i)
+            out = out + format_yaml_seq_line(item, indent)
+            i = i + 1
+        }
+        return out
+    }
+    if v.tag() == JS_OBJECT {
+        var ks = v.own_enumerable_string_keys()
+        if ks.len() == 0 {
+            return "{}\n"
+        }
+        var out2 = ""
+        var ki = 0
+        while ki < ks.len() {
+            var k = ks.get(ki).clone()
+            var mv = v.prop_own_value(JsKey.str(k.clone()))
+            out2 = out2 + str_spaces(indent) + format_yaml_key(k) + ":"
+            if !is_js_expr_obj(mv.share()) && ((mv.tag() == JS_OBJECT && mv.own_enumerable_string_keys().len() > 0) || (is_arr_val(mv.share()) && mv.arr_len() > 0)) {
+                out2 = out2 + "\n" + format_yaml_val(mv, indent + 2)
+            } else {
+                out2 = out2 + " " + format_yaml_val(mv, indent + 2)
+            }
+            ki = ki + 1
+        }
+        return out2
+    }
+    return format_yaml_scalar(v) + "\n"
+}
+
+fn format_yaml_seq_line(item JsVal, indent int) Str {
+    var pad = str_spaces(indent)
+    if !is_js_expr_obj(item.share()) && item.tag() == JS_OBJECT {
+        var ks = item.own_enumerable_string_keys()
+        if ks.len() == 0 {
+            return pad + "- {}\n"
+        }
+        var first_k = ks.get(0).clone()
+        var first_v = item.prop_own_value(JsKey.str(first_k.clone()))
+        var out = pad + "- " + format_yaml_key(first_k) + ":"
+        if !is_js_expr_obj(first_v.share()) && ((first_v.tag() == JS_OBJECT && first_v.own_enumerable_string_keys().len() > 0) || (is_arr_val(first_v.share()) && first_v.arr_len() > 0)) {
+            out = out + "\n" + format_yaml_val(first_v, indent + 4)
+        } else {
+            out = out + " " + format_yaml_val(first_v, indent + 4)
+        }
+        var ki = 1
+        while ki < ks.len() {
+            var k = ks.get(ki).clone()
+            var mv = item.prop_own_value(JsKey.str(k.clone()))
+            out = out + str_spaces(indent + 2) + format_yaml_key(k) + ":"
+            if !is_js_expr_obj(mv.share()) && ((mv.tag() == JS_OBJECT && mv.own_enumerable_string_keys().len() > 0) || (is_arr_val(mv.share()) && mv.arr_len() > 0)) {
+                out = out + "\n" + format_yaml_val(mv, indent + 4)
+            } else {
+                out = out + " " + format_yaml_val(mv, indent + 4)
+            }
+            ki = ki + 1
+        }
+        return out
+    }
+    if !is_js_expr_obj(item.share()) && is_arr_val(item.share()) && item.arr_len() > 0 {
+        return pad + "-\n" + format_yaml_val(item, indent + 2)
+    }
+    return pad + "- " + format_yaml_scalar(item) + "\n"
+}
+
+fn doc_to_yaml(doc JsVal) Str {
+    var items = doc.prop_own_value(JsKey.str("items"))
+    var n = items.arr_len()
+    var out = ""
+    if n == 0 {
+        var lcb = doc.prop_own_value(JsKey.str("listCommentBefore")).as_str()
+        if lcb != "" {
+            out = out + lcb + "\n"
+        }
+        out = out + "[]\n"
+        var dc = doc.prop_own_value(JsKey.str("docComment")).as_str()
+        if dc != "" {
+            out = out + dc + "\n"
+        }
+        return out
+    }
+    var i = 0
+    while i < n {
+        var wrap = items.arr_get(i)
+        var cb = wrap.prop_own_value(JsKey.str("commentBefore")).as_str()
+        if cb != "" {
+            out = out + cb + "\n"
+        }
+        out = out + format_yaml_seq_line(wrap.prop_own_value(JsKey.str("value")), 0)
+        i = i + 1
+    }
+    var dc2 = doc.prop_own_value(JsKey.str("docComment")).as_str()
+    if dc2 != "" {
+        out = out + dc2 + "\n"
+    }
+    return out
+}
+
+fn flatten_rows(rows JsVal) JsVal {
+    var out = JsVal.of_array()
+    if !is_arr_val(rows.share()) {
+        return out
+    }
+    var n = rows.arr_len()
+    var i = 0
+    while i < n {
+        var row = rows.arr_get(i)
+        out.arr_push(row.share())
+        var grp = row.prop_own_value(JsKey.str("group"))
+        var cfg = row.prop_own_value(JsKey.str("config"))
+        var gf bool = grp.is_falsy()
+        if !gf && is_arr_val(cfg.share()) {
+            var nested = flatten_rows(cfg)
+            var ni = 0
+            while ni < nested.arr_len() {
+                out.arr_push(nested.arr_get(ni))
+                ni = ni + 1
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn overridden_error(id Str) JsVal {
+    return new_error_with_stack("Configuration for \"" + id + "\" is overridden by a home patch or command-line overlay", "")
+}
+
+fn matches_override(patch JsVal, entry JsVal) bool {
+    if patch.tag() != JS_OBJECT {
+        return false
+    }
+    var opt = proxy_get(entry.share(), JsKey.str("options"), entry.share())
+    var eid = opt.prop_own_value(JsKey.str("id"))
+    var ename = opt.prop_own_value(JsKey.str("name"))
+    var pid = patch.prop_own_value(JsKey.str("id"))
+    if pid.tag() != JS_STR || eid.tag() != JS_STR || pid.as_str() != eid.as_str() {
+        return false
+    }
+    if patch.prop_own_value(JsKey.str("insert")).tag() != JS_UNDEFINED {
+        return false
+    }
+    var pname = patch.prop_own_value(JsKey.str("name"))
+    if pname.tag() != JS_UNDEFINED {
+        var pf bool = pname.is_falsy()
+        if !pf {
+            if ename.tag() != JS_STR || pname.as_str() != ename.as_str() {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn ce_inherited(entry JsVal, loaded JsVal) JsVal {
+    var opt = proxy_get(entry.share(), JsKey.str("options"), entry.share())
+    var target_id = opt.prop_own_value(JsKey.str("id")).as_str()
+    var orig_patches = loaded.prop_own_value(JsKey.str("patches"))
+
+    var stripped_patches = JsVal.of_array()
+    var pi = 0
+    while pi < orig_patches.arr_len() {
+        var patch = orig_patches.arr_get(pi)
+        var pid = patch.prop_own_value(JsKey.str("id"))
+        var pins = patch.prop_own_value(JsKey.str("insert"))
+        if pid.tag() != JS_STR || pid.as_str() != target_id || pins.tag() != JS_UNDEFINED {
+            stripped_patches.arr_push(patch)
+        } else {
+            var rest = clone(patch)
+            var _dc = rest.delete_own(JsKey.str("config"))
+            stripped_patches.arr_push(rest)
+        }
+        pi = pi + 1
+    }
+
+    var all_layers = JsVal.of_array()
+    var layers = loaded.prop_own_value(JsKey.str("layers"))
+    var li = 0
+    while li < layers.arr_len() {
+        all_layers.arr_push(layers.arr_get(li).prop_own_value(JsKey.str("patches")))
+        li = li + 1
+    }
+    all_layers.arr_push(stripped_patches)
+
+    var flat = flatten_rows(compose_entries(all_layers, JsVal.of_undefined()))
+    var fi = 0
+    while fi < flat.arr_len() {
+        var r = flat.arr_get(fi)
+        var rid = r.prop_own_value(JsKey.str("id"))
+        if rid.tag() == JS_STR && rid.as_str() == target_id {
+            var rcfg = r.prop_own_value(JsKey.str("config"))
+            if rcfg.tag() == JS_UNDEFINED || rcfg.tag() == JS_NULL {
+                return JsVal.of_object()
+            }
+            return clone(rcfg)
+        }
+        fi = fi + 1
+    }
+    return JsVal.of_object()
+}
+
+fn ce_slot_sym() JsSymbol {
+    return JsSymbol.for_key("dsh.configEditor.slot")
+}
+
+var _ce_states List<JsVal> = List<JsVal>.new()
+var _ce_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn get_ce_state(self_obj JsVal) JsVal {
+    var sv = proxy_get(self_obj.share(), JsKey.sym(ce_slot_sym()), self_obj.share())
+    if sv.tag() != JS_INT {
+        throw_plain_error("TypeError", "Illegal invocation on ConfigEditor")
+    }
+    return _ce_states.get(sv.as_int()).share()
+}
+
+fn ce_profile_context(st JsVal) JsVal {
+    var owner = st.prop_own_value(JsKey.str("ownerContext"))
+    return proxy_get(owner.share(), JsKey.str("profileContext"), owner.share())
+}
+
+fn ce_entries(st JsVal) JsVal {
+    var owner = st.prop_own_value(JsKey.str("ownerContext"))
+    var ldr = proxy_get(owner.share(), JsKey.str("loader"), owner.share())
+    var efn = proxy_get(ldr.share(), JsKey.str("entries"), ldr.share())
+    var all = proxy_apply(efn, ldr, List<JsVal>.new())
+
+    var candidates = List<JsVal>.new()
+    var id_list = List<Str>.new()
+    var id_counts = List<int>.new()
+
+    var i = 0
+    while i < all.arr_len() {
+        var entry = all.arr_get(i)
+        var par = proxy_get(entry.share(), JsKey.str("parent"), entry.share())
+        var tree = JsVal.of_undefined()
+        if par.tag() == JS_OBJECT {
+            tree = proxy_get(par.share(), JsKey.str("tree"), par.share())
+        }
+        var tctx = JsVal.of_undefined()
+        if tree.tag() == JS_OBJECT {
+            tctx = proxy_get(tree.share(), JsKey.str("ctx"), tree.share())
+        }
+        var tfib = JsVal.of_undefined()
+        if tctx.tag() == JS_OBJECT {
+            tfib = proxy_get(tctx.share(), JsKey.str("fiber"), tctx.share())
+        }
+        var tent = JsVal.of_undefined()
+        if tfib.tag() == JS_OBJECT {
+            tent = proxy_get(tfib.share(), JsKey.str("entry"), tfib.share())
+        }
+        var teid = JsVal.of_undefined()
+        if tent.tag() == JS_OBJECT {
+            teid = proxy_get(tent.share(), JsKey.str("id"), tent.share())
+        }
+        if teid.tag() == JS_STR && teid.as_str() == "include" {
+            candidates.push(entry.share())
+            var opt = proxy_get(entry.share(), JsKey.str("options"), entry.share())
+            var oid = opt.prop_own_value(JsKey.str("id")).as_str()
+            var found_idx = -1
+            var ki = 0
+            while ki < id_list.len() {
+                if id_list.get(ki).clone() == oid {
+                    found_idx = ki
+                    break
+                }
+                ki = ki + 1
+            }
+            if found_idx < 0 {
+                id_list.push(oid.move)
+                id_counts.push(1)
+            } else {
+                id_counts.set(found_idx, id_counts.get(found_idx) + 1)
+            }
+        }
+        i = i + 1
+    }
+
+    var out = JsVal.of_array()
+    var ci = 0
+    while ci < candidates.len() {
+        var c = candidates.get(ci).share()
+        var oid2 = proxy_get(c.share(), JsKey.str("options"), c.share()).prop_own_value(JsKey.str("id")).as_str()
+        var ki2 = 0
+        while ki2 < id_list.len() {
+            if id_list.get(ki2).clone() == oid2 {
+                if id_counts.get(ki2) == 1 {
+                    out.arr_push(c.share())
+                }
+                break
+            }
+            ki2 = ki2 + 1
+        }
+        ci = ci + 1
+    }
+    return out
+}
+
+fn ce_collect_composed(loaded JsVal, ppatches JsVal) JsVal {
+    var comp_keys = JsVal.of_array()
+    var comp_vals = JsVal.of_array()
+    var comp_layers = JsVal.of_array()
+    var layers = loaded.prop_own_value(JsKey.str("layers"))
+    var li = 0
+    while li < layers.arr_len() {
+        comp_layers.arr_push(layers.arr_get(li).prop_own_value(JsKey.str("patches")))
+        li = li + 1
+    }
+    comp_layers.arr_push(ppatches)
+    var flat = flatten_rows(compose_entries(comp_layers, JsVal.of_undefined()))
+    var fi = 0
+    while fi < flat.arr_len() {
+        var r = flat.arr_get(fi)
+        var rid = r.prop_own_value(JsKey.str("id"))
+        if rid.tag() == JS_STR {
+            var rids = rid.as_str()
+            var seen = false
+            var si = 0
+            while si < comp_keys.arr_len() {
+                if comp_keys.arr_get(si).as_str() == rids {
+                    seen = true
+                    break
+                }
+                si = si + 1
+            }
+            if !seen {
+                comp_keys.arr_push(JsVal.of_str(rids))
+                comp_vals.arr_push(r)
+            }
+        }
+        fi = fi + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("keys", comp_keys)
+    out.set_str("vals", comp_vals)
+    return out
+}
+
+fn ce_configuration(st JsVal) JsVal {
+    var profile = ce_profile_context(st.share())
+    var dir = profile.prop_own_value(JsKey.str("dir")).as_str()
+    var anchor = profile.prop_own_value(JsKey.str("installAnchor")).as_str()
+    var loaded = load_profile_directory("dsh", dir, anchor, JsVal.of_undefined())
+    var entries = ce_entries(st)
+    var ppatches = loaded.prop_own_value(JsKey.str("patches"))
+
+    var overridden = List<Str>.new()
+    var pi = 0
+    while pi < ppatches.arr_len() {
+        var patch = ppatches.arr_get(pi)
+        var pid = patch.prop_own_value(JsKey.str("id"))
+        if patch.prop_own_value(JsKey.str("insert")).tag() == JS_UNDEFINED && patch.has_own(JsKey.str("config")) && pid.tag() == JS_STR {
+            var pids = pid.as_str()
+            var seen_o = false
+            var oi = 0
+            while oi < overridden.len() {
+                if overridden.get(oi).clone() == pids {
+                    seen_o = true
+                    break
+                }
+                oi = oi + 1
+            }
+            if !seen_o { overridden.push(pids.move) }
+        }
+        pi = pi + 1
+    }
+
+    var needs_composed = false
+    var ei0 = 0
+    while ei0 < entries.arr_len() {
+        var e0 = entries.arr_get(ei0)
+        var eid0 = proxy_get(e0.share(), JsKey.str("options"), e0.share()).prop_own_value(JsKey.str("id")).as_str()
+        var is_ovr0 = false
+        var oi0 = 0
+        while oi0 < overridden.len() {
+            if overridden.get(oi0).clone() == eid0 {
+                is_ovr0 = true
+                break
+            }
+            oi0 = oi0 + 1
+        }
+        if !is_ovr0 {
+            needs_composed = true
+            break
+        }
+        ei0 = ei0 + 1
+    }
+
+    var comp_keys = JsVal.of_array()
+    var comp_vals = JsVal.of_array()
+    if needs_composed {
+        var comp = ce_collect_composed(loaded.share(), ppatches.share())
+        comp_keys = comp.prop_own_value(JsKey.str("keys"))
+        comp_vals = comp.prop_own_value(JsKey.str("vals"))
+    }
+
+    var result = JsVal.of_array()
+    var ri = 0
+    while ri < entries.arr_len() {
+        var entry = entries.arr_get(ri)
+        var eid = proxy_get(entry.share(), JsKey.str("options"), entry.share()).prop_own_value(JsKey.str("id")).as_str()
+        var is_ovr = false
+        var oi2 = 0
+        while oi2 < overridden.len() {
+            if overridden.get(oi2).clone() == eid {
+                is_ovr = true
+                break
+            }
+            oi2 = oi2 + 1
+        }
+
+        var inh_val = JsVal.of_object()
+        if is_ovr {
+            inh_val = ce_inherited(entry.share(), loaded.share())
+        } else {
+            var ci = 0
+            while ci < comp_keys.arr_len() {
+                if comp_keys.arr_get(ci).as_str() == eid {
+                    var cr = comp_vals.arr_get(ci)
+                    var ccfg = cr.prop_own_value(JsKey.str("config"))
+                    if ccfg.tag() != JS_UNDEFINED && ccfg.tag() != JS_NULL {
+                        inh_val = clone(ccfg)
+                    }
+                    break
+                }
+                ci = ci + 1
+            }
+        }
+
+        var ov_val = JsVal.of_object()
+        var oi3 = ppatches.arr_len() - 1
+        while oi3 >= 0 {
+            var pr = ppatches.arr_get(oi3)
+            var prid = pr.prop_own_value(JsKey.str("id"))
+            var prcfg = pr.prop_own_value(JsKey.str("config"))
+            if prid.tag() == JS_STR && prid.as_str() == eid && prcfg.tag() != JS_UNDEFINED {
+                if prcfg.tag() != JS_NULL {
+                    ov_val = clone(prcfg)
+                }
+                break
+            }
+            oi3 = oi3 - 1
+        }
+
+        var row_out = JsVal.of_object()
+        row_out.set_str("entry", entry)
+        row_out.set_str("inherited", inh_val)
+        row_out.set_str("override", ov_val)
+        result.arr_push(row_out)
+        ri = ri + 1
+    }
+    return result
+}
+
+fn ce_reconcile(st JsVal, patches JsVal, required_ids JsVal) void {
+    var owner = st.prop_own_value(JsKey.str("ownerContext"))
+    var root_ctx = proxy_get(owner.share(), JsKey.str("root"), owner.share())
+    var _r = await_p(reconcile_profile_patches(Context { js_val: root_ctx, root_id: 0 }, patches, "dsh", required_ids))
+}
+
+fn ce_contains_entry(entries JsVal, target_entry JsVal) bool {
+    var i = 0
+    while i < entries.arr_len() {
+        if entries.arr_get(i).same_ref(target_entry.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ce_write_atomic(path Str, text Str) void {
+    var opts = WriteFileAtomicOptions { mode: 384, dir_mode: JsVal.of_undefined() }
+    var _aw = await_p(write_file_atomic(path.clone(), JsVal.of_str(text.clone()), opts))
+    vfs_write_text(path, text)
+}
+
+fn ce_prepare_edit(st JsVal, entry JsVal, change JsVal) JsVal {
+    var efib = proxy_get(entry.share(), JsKey.str("fiber"), entry.share())
+    if !ce_contains_entry(ce_entries(st.share()), entry.share()) || efib.tag() != JS_OBJECT {
+        throw_plain_error("Error", "Configuration entry is no longer available")
+    }
+    var pctx = ce_profile_context(st.share())
+    var dir = pctx.prop_own_value(JsKey.str("dir")).as_str()
+    var anchor = pctx.prop_own_value(JsKey.str("installAnchor")).as_str()
+    var loaded = load_profile_directory("dsh", dir, anchor, JsVal.of_undefined())
+    var before_patches = read_profile_patches("dsh", pctx.share(), loaded.share())
+    var bp_json = js_json_stringify(before_patches.share())
+    var prev_json = st.prop_own_value(JsKey.str("lastPatchesJson"))
+    if prev_json.tag() != JS_STR || prev_json.as_str() != bp_json {
+        ce_reconcile(st.share(), before_patches.share(), JsVal.of_array())
+        st.set_str("lastPatchesJson", JsVal.of_str(bp_json.clone()))
+        if !ce_contains_entry(ce_entries(st.share()), entry.share()) {
+            throw_plain_error("Error", "Configuration entry changed during reload")
+        }
+    }
+
+    var opt = proxy_get(entry.share(), JsKey.str("options"), entry.share())
+    var id = opt.prop_own_value(JsKey.str("id")).as_str()
+    var raw_name = opt.prop_own_value(JsKey.str("name"))
+    var cur_cfg = opt.prop_own_value(JsKey.str("config"))
+    var current = JsVal.of_object()
+    if cur_cfg.tag() != JS_UNDEFINED && cur_cfg.tag() != JS_NULL {
+        current = clone(cur_cfg)
+    }
+
+    var inherited = ce_inherited(entry.share(), loaded.share())
+
+    var cargs = List<JsVal>.new()
+    cargs.push(current.move)
+    cargs.push(inherited.share())
+    var next = proxy_apply(change, JsVal.of_undefined(), cargs)
+
+    var efib2 = proxy_get(entry.share(), JsKey.str("fiber"), entry.share())
+    if efib2.tag() != JS_OBJECT || proxy_get(efib2.share(), JsKey.str("state"), efib2.share()).as_int() != FIBER_ACTIVE {
+        throw_plain_error("Error", "Configuration plugin is no longer active")
+    }
+    var rfn = proxy_get(efib2.share(), JsKey.str("resolveConfig"), efib2.share())
+    var rargs = List<JsVal>.new()
+    rargs.push(next.share())
+    var _rv = proxy_apply(rfn, efib2, rargs)
+
+    var prep = JsVal.of_object()
+    prep.set_str("id", JsVal.of_str(id))
+    prep.set_str("raw_name", raw_name)
+    prep.set_str("next", next)
+    prep.set_str("inherited", inherited)
+    prep.set_str("loaded", loaded)
+    prep.set_str("before_patches", before_patches)
+    prep.set_str("before_patches_json", JsVal.of_str(bp_json))
+    prep.set_str("pctx", pctx)
+    return prep
+}
+
+fn ce_patch_document(target_path Str, entry JsVal, id Str, raw_name JsVal, next JsVal, inherited JsVal) JsVal {
+    var existing = read_optional_patch_text(target_path.clone())
+    var before = "[]\n"
+    if existing.tag() == JS_STR {
+        before = existing.as_str()
+    }
+
+    var doc = parse_yaml_seq_doc(before.clone(), target_path)
+    var items = doc.prop_own_value(JsKey.str("items"))
+    var match_indices = List<bool>.new()
+    var last_match_idx = -1
+    var mi = 0
+    while mi < items.arr_len() {
+        var wval = items.arr_get(mi).prop_own_value(JsKey.str("value"))
+        var m = wval.tag() == JS_OBJECT && matches_override(wval.share(), entry.share())
+        match_indices.push(m)
+        if m { last_match_idx = mi }
+        mi = mi + 1
+    }
+
+    if deep_equal(next.share(), inherited, true) {
+        var di = items.arr_len() - 1
+        while di >= 0 {
+            if match_indices.get(di) {
+                var wv = items.arr_get(di).prop_own_value(JsKey.str("value"))
+                if wv.has_own(JsKey.str("config")) {
+                    var _dc = wv.delete_own(JsKey.str("config"))
+                    var keep_count = 0
+                    if wv.has_own(JsKey.str("id")) { keep_count = keep_count + 1 }
+                    if wv.has_own(JsKey.str("name")) { keep_count = keep_count + 1 }
+                    if wv.own_enumerable_string_keys().len() == keep_count {
+                        delete_doc_item(doc.share(), di)
+                    }
+                }
+            }
+            di = di - 1
+        }
+    } else if last_match_idx < 0 {
+        var added = JsVal.of_object()
+        added.set_str("id", JsVal.of_str(id))
+        added.set_str("name", raw_name)
+        added.set_str("config", clone(next))
+        var add_wrap = JsVal.of_object()
+        add_wrap.set_str("commentBefore", JsVal.of_str(""))
+        add_wrap.set_str("value", added)
+        items.arr_push(add_wrap)
+    } else {
+        var target_val = items.arr_get(last_match_idx).prop_own_value(JsKey.str("value"))
+        target_val.set_str("config", clone(next))
+    }
+
+    var text = doc_to_yaml(doc)
+    var out = JsVal.of_object()
+    out.set_str("before", JsVal.of_str(before))
+    out.set_str("text", JsVal.of_str(text))
+    return out
+}
+
+fn ce_commit_edit(st JsVal, pctx JsVal, loaded JsVal, id Str, next JsVal, target_path Str, before Str, text Str, before_patches JsVal, before_patches_json Str) void {
+    var edited = yaml_load_entry_list(text.clone())
+    var loaded_with_patches = JsVal.of_object()
+    loaded_with_patches.set_str("name", loaded.prop_own_value(JsKey.str("name")))
+    loaded_with_patches.set_str("dir", loaded.prop_own_value(JsKey.str("dir")))
+    loaded_with_patches.set_str("layers", loaded.prop_own_value(JsKey.str("layers")))
+    loaded_with_patches.set_str("patchPath", loaded.prop_own_value(JsKey.str("patchPath")))
+    loaded_with_patches.set_str("skippedBundles", loaded.prop_own_value(JsKey.str("skippedBundles")))
+    loaded_with_patches.set_str("patches", edited)
+    var patches = read_profile_patches("dsh", pctx, loaded_with_patches)
+
+    var p_wrap = JsVal.of_array()
+    p_wrap.arr_push(patches.share())
+    var effective = flatten_rows(compose_entries(p_wrap, JsVal.of_undefined()))
+    var actual_cfg = JsVal.of_object()
+    var fi = 0
+    while fi < effective.arr_len() {
+        var er = effective.arr_get(fi)
+        if er.prop_own_value(JsKey.str("id")).tag() == JS_STR && er.prop_own_value(JsKey.str("id")).as_str() == id {
+            var ecfg = er.prop_own_value(JsKey.str("config"))
+            if ecfg.tag() != JS_UNDEFINED && ecfg.tag() != JS_NULL {
+                actual_cfg = ecfg
+            }
+            break
+        }
+        fi = fi + 1
+    }
+    if !deep_equal(actual_cfg, next, true) {
+        throw_js_val(overridden_error(id.clone()))
+    }
+
+    ce_write_atomic(target_path.clone(), text)
+    var req_arr = JsVal.of_array()
+    req_arr.arr_push(JsVal.of_str(id))
+
+    var rec_ok = false
+    var rec_err = JsVal.of_undefined()
+    try {
+        ce_reconcile(st.share(), patches.share(), req_arr)
+        st.set_str("lastPatchesJson", JsVal.of_str(js_json_stringify(patches)))
+        rec_ok = true
+    } catch rerr {
+        rec_err = take_thrown_val(rerr.to(Str))
+    }
+    if !rec_ok {
+        ce_write_atomic(target_path, before)
+        ce_reconcile(st.share(), before_patches, JsVal.of_array())
+        st.set_str("lastPatchesJson", JsVal.of_str(before_patches_json))
+        throw_js_val(rec_err)
+    }
+}
+
+fn ce_do_edit(st JsVal, entry JsVal, change JsVal) void {
+    var prep = ce_prepare_edit(st.share(), entry.share(), change)
+    var pctx = prep.prop_own_value(JsKey.str("pctx"))
+    var id = prep.prop_own_value(JsKey.str("id")).as_str()
+    var next = prep.prop_own_value(JsKey.str("next"))
+    var target_path = pctx.prop_own_value(JsKey.str("patchPath")).as_str()
+    var patched = ce_patch_document(
+        target_path.clone(),
+        entry,
+        id.clone(),
+        prep.prop_own_value(JsKey.str("raw_name")),
+        next.share(),
+        prep.prop_own_value(JsKey.str("inherited")),
+    )
+    ce_commit_edit(
+        st,
+        pctx,
+        prep.prop_own_value(JsKey.str("loaded")),
+        id,
+        next,
+        target_path,
+        patched.prop_own_value(JsKey.str("before")).as_str(),
+        patched.prop_own_value(JsKey.str("text")).as_str(),
+        prep.prop_own_value(JsKey.str("before_patches")),
+        prep.prop_own_value(JsKey.str("before_patches_json")).as_str(),
+    )
+}
+
+fn ce_pack_op_data(st JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("st", st)
+    d.set_str("a1", a1)
+    d.set_str("a2", a2)
+    return d
+}
+
+fn ce_exclusive(st JsVal, entry JsVal, change JsVal) JsVal {
+    var ok = false
+    var caught = JsVal.of_undefined()
+    try {
+        var owner = st.prop_own_value(JsKey.str("ownerContext"))
+        var gfn = proxy_get(owner.share(), JsKey.str("get"), owner.share())
+        var gargs = List<JsVal>.new()
+        gargs.push(JsVal.of_str("hmr"))
+        var hmr = proxy_apply(gfn, owner, gargs)
+        if hmr.tag() == JS_OBJECT {
+            var lock_cb = register_js_function("ceExclusive", 0, false, JsVal.of_undefined(),
+                CeCallable { op: "lock_inner", data: ce_pack_op_data(st.share(), entry, change) })
+            var rfn = proxy_get(hmr.share(), JsKey.str("runExclusive"), hmr.share())
+            var hargs = List<JsVal>.new()
+            hargs.push(lock_cb.share())
+            var _h = await_p(proxy_apply(rfn, hmr, hargs))
+        } else {
+            var _l = await_p(ce_run_locked_op(st, entry, change))
+        }
+        ok = true
+    } catch err {
+        caught = take_thrown_val(err.to(Str))
+    }
+    if !ok {
+        return promise_reject(caught)
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn ce_run_locked_op(st JsVal, entry JsVal, change JsVal) JsVal {
+    var pctx = ce_profile_context(st.share())
+    var pdir = pctx.prop_own_value(JsKey.str("dir")).as_str()
+    if vfs_exists(pdir.clone()) {
+        aw_mkdir(pdir.clone(), true, 493)
+    }
+    var pkg_lock = vfs_join(pdir, "package.json")
+    var run_cb = register_js_function("ceRunInner", 0, false, JsVal.of_undefined(),
+        CeCallable { op: "run_op", data: ce_pack_op_data(st, entry, change) })
+    return with_file_lock(pkg_lock, run_cb, JsVal.of_undefined())
+}
+
+fn ce_op_ctor(this_arg JsVal, args List<JsVal>) JsVal {
+    var ctx_js = args.get(0).share()
+    var ctx_obj = Context { js_val: ctx_js.share(), root_id: 0 }
+    var fib_js = proxy_get(ctx_js.share(), JsKey.str("fiber"), ctx_js.share())
+    if fib_js.tag() == JS_OBJECT {
+        var r_v = fib_js.prop_own_value(JsKey.str("root_id"))
+        if r_v.tag() == JS_INT {
+            ctx_obj = Context { js_val: ctx_js.share(), root_id: r_v.as_int() }
+        }
+    }
+    var self_obj = Service.construct(this_arg, ctx_obj, JsVal.of_str("configEditor"))
+    var st = JsVal.of_object()
+    st.set_str("ownerContext", ctx_js.share())
+    st.set_str("lastPatchesJson", JsVal.of_undefined())
+    var sid = _ce_states.len()
+    _ce_states.push(st.move)
+    var _dp = define_property(self_obj.share(), JsKey.sym(ce_slot_sym()), JsVal.of_int(sid))
+    var pctx = proxy_get(ctx_js.share(), JsKey.str("profileContext"), ctx_js.share())
+    if pctx.tag() == JS_OBJECT {
+        self_obj.set_str("documentPath", proxy_get(pctx.share(), JsKey.str("patchPath"), pctx.share()))
+    }
+    return self_obj
+}
+
+type CeCallable as JsCallable {
+    pub op Str
+    pub data JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CeCallable {
+            op: .op.clone(),
+            data: .data.share(),
+        }
+        return c
+    }
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "ctor" { return ce_op_ctor(this_arg, args) }
+        if .op == "entries" {
+            var st = get_ce_state(this_arg)
+            return ce_entries(st)
+        }
+        if .op == "configuration" {
+            var st = get_ce_state(this_arg)
+            return ce_configuration(st)
+        }
+        if .op == "edit" {
+            var st = get_ce_state(this_arg)
+            var e_arg = JsVal.of_undefined()
+            var c_arg = JsVal.of_undefined()
+            if args.len() > 0 { e_arg = args.get(0).share() }
+            if args.len() > 1 { c_arg = args.get(1).share() }
+            return ce_exclusive(st, e_arg, c_arg)
+        }
+        if .op == "lock_inner" {
+            return ce_run_locked_op(
+                .data.prop_own_value(JsKey.str("st")),
+                .data.prop_own_value(JsKey.str("a1")),
+                .data.prop_own_value(JsKey.str("a2")),
+            )
+        }
+        if .op == "run_op" {
+            ce_do_edit(
+                .data.prop_own_value(JsKey.str("st")),
+                .data.prop_own_value(JsKey.str("a1")),
+                .data.prop_own_value(JsKey.str("a2")),
+            )
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+/// Cordis `ConfigEditor` service (`static inject = ['loader', 'profileContext']`).
+pub type ConfigEditor {
+    pub js_val JsVal
+
+    static fn ctor() JsVal {
+        if _ce_ctor_box.len() == 0 {
+            var proto = JsVal.of_object()
+            var methods = ["entries", "configuration", "edit"]
+            var mi = 0
+            while mi < methods.len() {
+                var mname = methods.get(mi).clone()
+                proto.set_str(mname.clone(), register_js_function(mname.clone(), 0, false, JsVal.of_undefined(),
+                    CeCallable { op: mname, data: JsVal.of_undefined() }))
+                mi = mi + 1
+            }
+            var sub_ctor = Service.define_subclass("ConfigEditor", Service.ctor_js(),
+                CeCallable { op: "ctor", data: JsVal.of_undefined() })
+            var sub_proto = proxy_get(sub_ctor.share(), JsKey.str("prototype"), sub_ctor.share())
+            var pkeys = proto.own_enumerable_string_keys()
+            var pi = 0
+            while pi < pkeys.len() {
+                var pk = pkeys.get(pi).clone()
+                sub_proto.set_str(pk.clone(), proto.prop_own_value(JsKey.str(pk)))
+                pi = pi + 1
+            }
+            var inj = JsVal.of_array()
+            inj.arr_push(JsVal.of_str("loader"))
+            inj.arr_push(JsVal.of_str("profileContext"))
+            sub_ctor.set_str("inject", inj)
+            _ce_ctor_box.push(sub_ctor.move)
+        }
+        return _ce_ctor_box.get(0).share()
+    }
+}

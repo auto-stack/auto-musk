@@ -29,6 +29,7 @@ pub const VFS_SYMLINK int = 3
 var _is_packaged_exec bool = false
 var _vfs_paths List<Str> = List<Str>.new()
 var _vfs_kinds List<int> = List<int>.new()
+var _vfs_symlink_count int = 0
 var _vfs_texts List<Str> = List<Str>.new()
 var _vfs_is_bin List<bool> = List<bool>.new()
 var _vfs_bytes List<JsVal> = List<JsVal>.new()
@@ -83,6 +84,10 @@ fn is_ascii_digit_u(u int) bool {
 }
 
 fn vfs_to_slashes(p Str) Str {
+    var has_bs bool = p.contains("\\")
+    if !has_bs {
+        return p
+    }
     var out = ""
     var n = p.len()
     var i = 0
@@ -168,6 +173,27 @@ fn has_drive_prefix_2(s Str) bool {
 pub fn vfs_norm(raw Str) Str {
     if raw == "" {
         return "."
+    }
+    if raw == "/" {
+        return "/"
+    }
+    var has_bs bool = raw.contains("\\")
+    var has_ds bool = raw.contains("//")
+    var has_sd bool = raw.contains("/.")
+    var starts_dot bool = raw.starts_with(".")
+    var ends_sl bool = raw.ends_with("/")
+    if !has_bs && !has_ds && !has_sd && !starts_dot {
+        if !ends_sl {
+            var has_colon bool = raw.contains(":")
+            if !has_colon {
+                return raw
+            }
+            if raw.len() >= 4 && raw.slice(1, 3).to(Str) == ":/" && has_drive_prefix_2(raw.clone()) {
+                return raw
+            }
+        } else if raw.len() == 3 && raw.slice(1, 3).to(Str) == ":/" && has_drive_prefix_2(raw.clone()) {
+            return raw
+        }
     }
     var norm = vfs_to_slashes(raw)
     var has_drive = false
@@ -406,8 +432,7 @@ pub fn vfs_resolve_url(spec_arg Str, parent_url Str) Str {
     return vfs_path_to_file_url(resolved)
 }
 
-fn vfs_find_exact(p Str) int {
-    var norm = vfs_norm(p)
+fn vfs_find_exact_norm(norm Str) int {
     var i = 0
     while i < _vfs_paths.len() {
         if _vfs_paths.get(i).clone() == norm {
@@ -418,10 +443,19 @@ fn vfs_find_exact(p Str) int {
     return -1
 }
 
+fn vfs_find_exact(p Str) int {
+    return vfs_find_exact_norm(vfs_norm(p))
+}
+
 fn vfs_set_slot(p Str, kind int, text Str, is_bin bool, raw_buf JsVal, sym_target Str, byte_len int) void {
     var norm = vfs_norm(p)
-    var idx = vfs_find_exact(norm.clone())
+    var idx = vfs_find_exact_norm(norm.clone())
     if idx >= 0 {
+        var old_k = _vfs_kinds.get(idx)
+        if old_k != kind {
+            if old_k == VFS_SYMLINK { _vfs_symlink_count = _vfs_symlink_count - 1 }
+            if kind == VFS_SYMLINK { _vfs_symlink_count = _vfs_symlink_count + 1 }
+        }
         _vfs_paths.set(idx, norm.move)
         _vfs_kinds.set(idx, kind)
         _vfs_texts.set(idx, text.clone())
@@ -430,6 +464,7 @@ fn vfs_set_slot(p Str, kind int, text Str, is_bin bool, raw_buf JsVal, sym_targe
         _vfs_byte_lens.set(idx, byte_len)
         _vfs_sym_targets.set(idx, sym_target.clone())
     } else {
+        if kind == VFS_SYMLINK { _vfs_symlink_count = _vfs_symlink_count + 1 }
         _vfs_paths.push(norm.move)
         _vfs_kinds.push(kind)
         _vfs_texts.push(text.clone())
@@ -442,6 +477,7 @@ fn vfs_set_slot(p Str, kind int, text Str, is_bin bool, raw_buf JsVal, sym_targe
 
 pub fn reset_resolution_vfs() void {
     _is_packaged_exec = false
+    _vfs_symlink_count = 0
     _vfs_paths = List<Str>.new()
     _vfs_kinds = List<int>.new()
     _vfs_texts = List<Str>.new()
@@ -523,7 +559,7 @@ pub fn vfs_mkdir(p Str, recursive bool) void {
         var k = chain.len() - 1
         while k >= 0 {
             var seg = chain.get(k).clone()
-            var ex = vfs_find_exact(seg.clone())
+            var ex = vfs_find_exact_norm(seg.clone())
             if ex >= 0 {
                 if _vfs_kinds.get(ex) != VFS_DIR {
                     throw_js_val(make_vfs_errno("EEXIST", "EEXIST: file already exists, mkdir '" + seg + "'"))
@@ -537,7 +573,7 @@ pub fn vfs_mkdir(p Str, recursive bool) void {
     }
     var par = vfs_dirname(norm.clone())
     if par != "." && !vfs_is_root(par.clone()) {
-        var pidx = vfs_find_exact(par.clone())
+        var pidx = vfs_find_exact_norm(par.clone())
         if pidx < 0 {
             throw_js_val(make_vfs_errno("ENOENT", "ENOENT: no such file or directory, mkdir '" + norm + "'"))
         }
@@ -545,7 +581,7 @@ pub fn vfs_mkdir(p Str, recursive bool) void {
             throw_js_val(make_vfs_errno("ENOTDIR", "ENOTDIR: not a directory, mkdir '" + norm + "'"))
         }
     }
-    if vfs_find_exact(norm.clone()) >= 0 {
+    if vfs_find_exact_norm(norm.clone()) >= 0 {
         throw_js_val(make_vfs_errno("EEXIST", "EEXIST: file already exists, mkdir '" + norm + "'"))
     }
     vfs_set_slot(norm, VFS_DIR, "", false, JsVal.of_array_buffer(List<int>.new()), "", 0)
@@ -603,7 +639,7 @@ pub fn vfs_symlink(target Str, alias_path Str) void {
     var norm = vfs_norm(alias_path)
     var par = vfs_dirname(norm.clone())
     vfs_mkdir(par, true)
-    if vfs_find_exact(norm.clone()) >= 0 {
+    if vfs_find_exact_norm(norm.clone()) >= 0 {
         throw_js_val(make_vfs_errno("EEXIST", "EEXIST: file already exists, symlink '" + norm + "'"))
     }
     vfs_set_slot(norm, VFS_SYMLINK, "", false, JsVal.of_array_buffer(List<int>.new()), target, 0)
@@ -622,7 +658,10 @@ pub fn vfs_rm(p Str) void {
         var match_child = cur.len() > prefix.len() && cur.slice(0, prefix.len()).to(Str) == prefix
         if match_self || match_child {
             var _p = _vfs_paths.remove(i)
-            var _k = _vfs_kinds.remove(i)
+            var rem_k = _vfs_kinds.remove(i)
+            if rem_k == VFS_SYMLINK {
+                _vfs_symlink_count = _vfs_symlink_count - 1
+            }
             var _t = _vfs_texts.remove(i)
             var _b = _vfs_is_bin.remove(i)
             var _by = _vfs_bytes.remove(i)
@@ -650,6 +689,9 @@ fn check_js_realpath_fail(p Str) void {
 pub fn vfs_realpath_js(p Str) Str {
     check_js_realpath_fail(p.clone())
     var cur = vfs_norm(p)
+    if _vfs_symlink_count == 0 && _js_rp_fail_paths.len() == 0 && vfs_find_exact_norm(cur.clone()) >= 0 {
+        return cur
+    }
     var hops = 0
     while hops < 41 {
         check_js_realpath_fail(cur.clone())
@@ -747,6 +789,15 @@ pub fn vfs_realpath_native(p Str) Str {
 
 fn try_realpath_silent(p Str) Str {
     var cur = vfs_norm(p)
+    if _vfs_symlink_count == 0 {
+        if vfs_is_root(cur.clone()) {
+            return cur
+        }
+        if vfs_find_exact_norm(cur.clone()) >= 0 {
+            return cur
+        }
+        return ""
+    }
     var hops = 0
     while hops < 41 {
         var root = "/"
@@ -833,7 +884,7 @@ pub fn vfs_exists(p Str) bool {
 
 pub fn vfs_lstat(p Str) JsVal {
     var norm = vfs_norm(p)
-    var idx = vfs_find_exact(norm.clone())
+    var idx = vfs_find_exact_norm(norm.clone())
     if idx < 0 && !vfs_is_root(norm.clone()) {
         var real_par = vfs_realpath_js(vfs_dirname(norm.clone()))
         idx = vfs_find_exact(vfs_join(real_par, vfs_basename(norm.clone())))
@@ -887,13 +938,13 @@ pub fn vfs_stat(p Str) JsVal {
     }
     var real = try_realpath_silent(norm.clone())
     if real == "" {
-        var idx0 = vfs_find_exact(norm.clone())
+        var idx0 = vfs_find_exact_norm(norm.clone())
         if idx0 >= 0 && _vfs_kinds.get(idx0) == VFS_SYMLINK {
             var _rp = vfs_realpath_js(norm.clone())
         }
         throw_js_val(make_vfs_errno("ENOENT", "ENOENT: no such file or directory, stat '" + norm + "'"))
     }
-    var idx = vfs_find_exact(real)
+    var idx = vfs_find_exact_norm(real)
     var k = _vfs_kinds.get(idx)
     var out = JsVal.of_object()
     out.set_str("isSymbolicLink", JsVal.of_bool(false))
@@ -910,7 +961,7 @@ pub fn vfs_read_text(p Str) Str {
         var _rp = vfs_realpath_js(norm.clone())
         return ""
     }
-    var idx = vfs_find_exact(real.clone())
+    var idx = vfs_find_exact_norm(real.clone())
     var k = _vfs_kinds.get(idx)
     if k == VFS_DIR {
         throw_js_val(make_vfs_errno("EISDIR", "EISDIR: illegal operation on a directory, read"))
@@ -1023,7 +1074,10 @@ pub fn vfs_unlink(p Str) void {
     }
     var target = _vfs_paths.get(idx).clone()
     var _p = _vfs_paths.remove(idx)
-    var _k = _vfs_kinds.remove(idx)
+    var rem_k = _vfs_kinds.remove(idx)
+    if rem_k == VFS_SYMLINK {
+        _vfs_symlink_count = _vfs_symlink_count - 1
+    }
     var _t = _vfs_texts.remove(idx)
     var _b = _vfs_is_bin.remove(idx)
     var _by = _vfs_bytes.remove(idx)

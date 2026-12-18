@@ -741,6 +741,199 @@ fn unquote_yaml_string(raw Str) JsVal {
     return JsVal.of_str(s)
 }
 
+var _yaml_anchors_box List<JsVal> = List<JsVal>.new()
+
+fn yaml_anchors_obj() JsVal {
+    if _yaml_anchors_box.len() == 0 {
+        _yaml_anchors_box.push(JsVal.of_object_null_proto())
+    }
+    return _yaml_anchors_box.get(0).share()
+}
+
+fn yaml_is_ident_char(ch Str) bool {
+    if ch.len() != 1 { return false }
+    if ch == "_" || ch == "-" || ch == "." { return true }
+    var utf = str_to_utf16(ch)
+    if utf.len() == 0 { return false }
+    var c = utf.get(0)
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn yaml_skip_ws(s Str, pos List<int>) void {
+    var i = pos.get(0)
+    var n = s.len()
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    pos.set(0, i)
+}
+
+fn yaml_flow_parse_quoted(s Str, pos List<int>) Str {
+    var i = pos.get(0)
+    var n = s.len()
+    var q = s.slice(i, i + 1).to(Str)
+    var j = i + 1
+    var closed = false
+    while j < n {
+        var ch = s.slice(j, j + 1).to(Str)
+        if q == "\"" && ch == "\\" {
+            j = j + 2
+            continue
+        }
+        if ch == q {
+            if q == "'" && j + 1 < n && s.slice(j + 1, j + 2).to(Str) == "'" {
+                j = j + 2
+                continue
+            }
+            j = j + 1
+            closed = true
+            break
+        }
+        j = j + 1
+    }
+    if !closed {
+        throw_plain_error("YAMLException", "unterminated quoted scalar in YAML flow")
+    }
+    pos.set(0, j)
+    return unquote_yaml_string(s.slice(i, j).to(Str)).as_str()
+}
+
+fn parse_yaml_flow_value(s Str, pos List<int>) JsVal {
+    yaml_skip_ws(s.clone(), pos)
+    var i = pos.get(0)
+    var n = s.len()
+    if i >= n {
+        throw_plain_error("YAMLException", "unexpected end of YAML flow value")
+    }
+    var c0 = s.slice(i, i + 1).to(Str)
+    if c0 == "&" {
+        var a0 = i + 1
+        var a1 = a0
+        while a1 < n && yaml_is_ident_char(s.slice(a1, a1 + 1).to(Str)) {
+            a1 = a1 + 1
+        }
+        if a1 == a0 {
+            throw_plain_error("YAMLException", "invalid YAML anchor name")
+        }
+        var aname = s.slice(a0, a1).to(Str)
+        pos.set(0, a1)
+        var aval = parse_yaml_flow_value(s, pos)
+        yaml_anchors_obj().set_str(aname, aval.share())
+        return aval
+    }
+    if c0 == "*" {
+        var r0 = i + 1
+        var r1 = r0
+        while r1 < n && yaml_is_ident_char(s.slice(r1, r1 + 1).to(Str)) {
+            r1 = r1 + 1
+        }
+        var rname = s.slice(r0, r1).to(Str)
+        pos.set(0, r1)
+        var anc = yaml_anchors_obj().prop_own_value(JsKey.str(rname.clone()))
+        if anc.tag() == JS_UNDEFINED {
+            throw_plain_error("YAMLException", "unresolved YAML alias *" + rname)
+        }
+        return clone(anc)
+    }
+    if c0 == "[" {
+        pos.set(0, i + 1)
+        var arr = JsVal.of_array()
+        while true {
+            yaml_skip_ws(s.clone(), pos)
+            var p = pos.get(0)
+            if p >= n {
+                throw_plain_error("YAMLException", "unterminated YAML flow sequence")
+            }
+            if s.slice(p, p + 1).to(Str) == "]" {
+                pos.set(0, p + 1)
+                return arr
+            }
+            arr.arr_push(parse_yaml_flow_value(s.clone(), pos))
+            yaml_skip_ws(s.clone(), pos)
+            p = pos.get(0)
+            if p < n && s.slice(p, p + 1).to(Str) == "," {
+                pos.set(0, p + 1)
+            } else if p >= n || s.slice(p, p + 1).to(Str) != "]" {
+                throw_plain_error("YAMLException", "expected ',' or ']' in YAML flow sequence")
+            }
+        }
+        return arr
+    }
+    if c0 == "{" {
+        pos.set(0, i + 1)
+        var obj = JsVal.of_object()
+        while true {
+            yaml_skip_ws(s.clone(), pos)
+            var p = pos.get(0)
+            if p >= n {
+                throw_plain_error("YAMLException", "unterminated YAML flow mapping")
+            }
+            if s.slice(p, p + 1).to(Str) == "}" {
+                pos.set(0, p + 1)
+                return obj
+            }
+            var kc = s.slice(p, p + 1).to(Str)
+            var k = ""
+            if kc == "\"" || kc == "'" {
+                k = yaml_flow_parse_quoted(s.clone(), pos)
+            } else {
+                var ks = p
+                while p < n {
+                    var ch = s.slice(p, p + 1).to(Str)
+                    if ch == ":" || ch == "}" || ch == "," { break }
+                    p = p + 1
+                }
+                k = trim_spaces(s.slice(ks, p).to(Str))
+                pos.set(0, p)
+            }
+            yaml_skip_ws(s.clone(), pos)
+            p = pos.get(0)
+            if p >= n || s.slice(p, p + 1).to(Str) != ":" {
+                throw_plain_error("YAMLException", "expected ':' after key in YAML flow mapping")
+            }
+            pos.set(0, p + 1)
+            yaml_skip_ws(s.clone(), pos)
+            var p2 = pos.get(0)
+            var v = JsVal.of_null()
+            if p2 < n && s.slice(p2, p2 + 1).to(Str) != "," && s.slice(p2, p2 + 1).to(Str) != "}" {
+                v = parse_yaml_flow_value(s.clone(), pos)
+            }
+            obj.set_str(k, v)
+            yaml_skip_ws(s.clone(), pos)
+            p = pos.get(0)
+            if p < n && s.slice(p, p + 1).to(Str) == "," {
+                pos.set(0, p + 1)
+            } else if p >= n || s.slice(p, p + 1).to(Str) != "}" {
+                throw_plain_error("YAMLException", "expected ',' or '}' in YAML flow mapping")
+            }
+        }
+        return obj
+    }
+    if c0 == "\"" || c0 == "'" {
+        var qs = yaml_flow_parse_quoted(s, pos)
+        return JsVal.of_str(qs)
+    }
+    var stop = i
+    while stop < n {
+        var sc = s.slice(stop, stop + 1).to(Str)
+        if sc == "," || sc == "]" || sc == "}" { break }
+        if sc == "\"" || sc == "'" {
+            pos.set(0, stop)
+            var _sq = yaml_flow_parse_quoted(s.clone(), pos)
+            stop = pos.get(0)
+            continue
+        }
+        stop = stop + 1
+    }
+    pos.set(0, stop)
+    return parse_yaml_scalar_or_flow(s.slice(i, stop).to(Str))
+}
+
 fn parse_yaml_scalar_or_flow(raw Str) JsVal {
     var s = trim_spaces(raw)
     if s == "" || s == "null" || s == "~" {
@@ -748,6 +941,29 @@ fn parse_yaml_scalar_or_flow(raw Str) JsVal {
     }
     if s == "true" { return JsVal.of_bool(true) }
     if s == "false" { return JsVal.of_bool(false) }
+    if s.len() >= 2 && s.slice(0, 1).to(Str) == "&" {
+        var sp = 1
+        while sp < s.len() && yaml_is_ident_char(s.slice(sp, sp + 1).to(Str)) {
+            sp = sp + 1
+        }
+        if sp > 1 && sp < s.len() {
+            var sep = s.slice(sp, sp + 1).to(Str)
+            if sep == " " || sep == "\t" {
+                var aname = s.slice(1, sp).to(Str)
+                var rest_v = parse_yaml_scalar_or_flow(s.slice(sp + 1, s.len()).to(Str))
+                yaml_anchors_obj().set_str(aname, rest_v.share())
+                return rest_v
+            }
+        }
+    }
+    if s.len() >= 2 && s.slice(0, 1).to(Str) == "*" {
+        var rname = s.slice(1, s.len()).to(Str)
+        var anc = yaml_anchors_obj().prop_own_value(JsKey.str(rname.clone()))
+        if anc.tag() == JS_UNDEFINED {
+            throw_plain_error("YAMLException", "unresolved YAML alias *" + rname)
+        }
+        return clone(anc)
+    }
     var tag_prefix = ""
     if s.len() >= 4 && s.slice(0, 4).to(Str) == "!!js" && (s.len() == 4 || s.slice(4, 5).to(Str) == " ") {
         tag_prefix = "!!js"
@@ -767,17 +983,22 @@ fn parse_yaml_scalar_or_flow(raw Str) JsVal {
     if s.slice(0, 1).to(Str) == "[" || s.slice(0, 1).to(Str) == "{" {
         var parsed_json = JsVal.of_undefined()
         var jthrew = false
-        var jerr = JsVal.of_undefined()
         try {
             parsed_json = js_json_parse(s.clone())
-        } catch je {
+        } catch _je {
             jthrew = true
-            jerr = take_thrown_val(je)
         }
-        if jthrew {
-            throw_js_val(jerr)
+        if !jthrew {
+            return parsed_json
         }
-        return parsed_json
+        var fpos = List<int>.new()
+        fpos.push(0)
+        var fval = parse_yaml_flow_value(s.clone(), fpos)
+        yaml_skip_ws(s.clone(), fpos)
+        if fpos.get(0) < s.len() {
+            throw_plain_error("YAMLException", "unexpected trailing characters in YAML flow")
+        }
+        return fval
     }
     // Check numeric JSON scalar via js_json_parse
     var c0 = s.slice(0, 1).to(Str)
@@ -959,6 +1180,8 @@ fn parse_yaml_block(lines List<Str>, idx_box List<int>, expected_indent int) JsV
 
 /// Load a YAML string using `entryListSchema` (supporting `!!js` scalar expressions).
 pub fn yaml_load_entry_list(text Str) JsVal {
+    var _anc_init = yaml_anchors_obj()
+    _yaml_anchors_box.set(0, JsVal.of_object_null_proto())
     var lines = split_yaml_lines(text)
     var idx_box = List<int>.new()
     idx_box.push(0)
