@@ -1,0 +1,126 @@
+// Pure Auto `@deepseek-ai/dsh-native-command/file-applications-windows` mirrored from
+// `packages/util/native-command/src/file-applications-windows.ts` (blob 3eb762ac6502b062af7b9cde29a24f7ea97078e9)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use desktop_entry.nc_fs_mkdtemp
+use desktop_entry.nc_fs_rm_rf
+use desktop_entry.nc_fs_write_text
+use desktop_entry.nc_posix_join
+use host_environment.host_default_tmpdir
+use runner.call_native_runner
+use types.utf8_str_to_base64
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_OBJECT int = 6
+
+fn windows_associations_csharp() Str {
+    return (
+        "using System;\n" +
+        "using System.Collections.Generic;\n" +
+        "using System.Drawing;\n" +
+        "using System.Drawing.Imaging;\n" +
+        "using System.IO;\n" +
+        "using System.Runtime.InteropServices;\n" +
+        "using System.Runtime.InteropServices.ComTypes;\n" +
+        "using System.Text;\n\n" +
+        "public static class DshFileAssociations {\n" +
+        "  [ComImport, Guid(\"973810ae-9599-4b88-9e4d-6ee98c9552da\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n" +
+        "  public interface IEnumHandlers {\n" +
+        "    [PreserveSig] int Next(uint count, out IHandler handler, out uint fetched);\n" +
+        "  }\n" +
+        "  [ComImport, Guid(\"f04061ac-1659-4a3f-a954-775aa57fc083\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n" +
+        "  public interface IHandler {\n" +
+        "    void GetName([MarshalAs(UnmanagedType.LPWStr)] out string name);\n" +
+        "    void GetUIName([MarshalAs(UnmanagedType.LPWStr)] out string name);\n" +
+        "    void GetIconLocation([MarshalAs(UnmanagedType.LPWStr)] out string path, out int index);\n" +
+        "    [PreserveSig] int IsRecommended();\n" +
+        "    void MakeDefault([MarshalAs(UnmanagedType.LPWStr)] string description);\n" +
+        "    void Invoke(IDataObject data);\n" +
+        "    void CreateInvoker(IDataObject data, [MarshalAs(UnmanagedType.Interface)] out object invoker);\n" +
+        "  }\n" +
+        "  [ComImport, Guid(\"43826d1e-e718-42ee-bc55-a1e261c37bfe\"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]\n" +
+        "  public interface IShellItem {\n" +
+        "    void BindToHandler(IntPtr context, ref Guid handler, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IDataObject data);\n" +
+        "  }\n" +
+        "  public static void Open(string path, string application) {}\n" +
+        "  public static object[] List(string path) { return new object[0]; }\n" +
+        "}"
+    )
+}
+
+fn make_ps_args(script_path Str) JsVal {
+    var xs = JsVal.of_array()
+    xs.arr_push(JsVal.of_str("-NoProfile"))
+    xs.arr_push(JsVal.of_str("-NonInteractive"))
+    xs.arr_push(JsVal.of_str("-STA"))
+    xs.arr_push(JsVal.of_str("-ExecutionPolicy"))
+    xs.arr_push(JsVal.of_str("Bypass"))
+    xs.arr_push(JsVal.of_str("-File"))
+    xs.arr_push(JsVal.of_str(script_path))
+    return xs
+}
+
+/// Execute the Windows Shell adapter in a Unicode STA PowerShell process (`windowsFileApplications`).
+pub fn windows_file_applications(path Str, application JsVal, signal JsVal, run JsVal) Str {
+    var encoded_path = utf8_str_to_base64(path)
+    var app_str = ""
+    var is_list = true
+    if application.tag() == JS_STR {
+        app_str = application.as_str()
+        is_list = false
+    }
+    var encoded_app = utf8_str_to_base64(app_str)
+    var invoke_line = "[DshFileAssociations]::Open($path, $application)"
+    if is_list {
+        invoke_line = "ConvertTo-Json -InputObject @([DshFileAssociations]::List($path)) -Depth 4 -Compress"
+    }
+    var script = (
+        "$ErrorActionPreference = 'Stop'\n" +
+        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)\n" +
+        "Add-Type -ReferencedAssemblies System,System.Core,System.Drawing -TypeDefinition @'\n" +
+        windows_associations_csharp() +
+        "\n'@\n" +
+        "$path = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded_path + "'))\n" +
+        "$application = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('" + encoded_app + "'))\n" +
+        invoke_line + "\n"
+    )
+
+    var directory = nc_fs_mkdtemp(nc_posix_join(host_default_tmpdir(), "dsh-native-command-"))
+    var script_path = nc_posix_join(directory.clone(), "associations.ps1")
+    var bom = char.from_codepoint(65279).to(Str)
+
+    var ok = true
+    var stdout_s = ""
+    var caught = JsVal.of_undefined()
+    var caught_msg = ""
+    try {
+        nc_fs_write_text(script_path.clone(), bom + script)
+        var res = call_native_runner(run, "powershell.exe", make_ps_args(script_path), signal, "hidden")
+        if res.tag() == JS_OBJECT {
+            var sv = res.prop_own_value(JsKey.str("stdout"))
+            if sv.tag() == JS_STR {
+                stdout_s = sv.as_str()
+            }
+        }
+    } catch e {
+        ok = false
+        caught_msg = e.to(Str)
+        caught = take_thrown_val(caught_msg.clone())
+    }
+    nc_fs_rm_rf(directory)
+    if !ok {
+        if caught.tag() == JS_OBJECT {
+            throw_js_val(caught)
+        } else if caught.tag() == JS_STR {
+            throw_plain_error("Error", caught.as_str())
+        }
+        throw_plain_error("Error", caught_msg)
+    }
+    return stdout_s
+}

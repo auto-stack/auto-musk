@@ -1,0 +1,515 @@
+// Pure Auto `@deepseek-ai/dsh-native-command/desktop-entry` mirrored from
+// `packages/util/native-command/src/desktop-entry.ts` (blob b2589aabb40646abd53f0a12d33b90251cb9289f)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// In-memory filesystem host (`nc_fs_*`) replaces `node:fs/promises` cleanly in pure Auto.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_OBJECT int = 6
+
+/// Decoded application icon metadata (`DesktopIcon`).
+pub type DesktopIcon {
+    pub bytes JsVal
+    pub content_type Str
+
+    fn to_js() JsVal {
+        var o = JsVal.of_object()
+        o.set_str("bytes", .bytes.share())
+        o.set_str("contentType", JsVal.of_str(.content_type.clone()))
+        return o
+    }
+}
+
+// ============================================================================
+// Pure Auto In-Memory Host Filesystem (`NativeCommandFs`)
+// ============================================================================
+
+var _nc_paths List<Str> = List<Str>.new()
+var _nc_kinds List<int> = List<int>.new() // 1 = file, 2 = dir
+var _nc_texts List<Str> = List<Str>.new()
+var _nc_bytes List<JsVal> = List<JsVal>.new()
+var _nc_has_bytes List<bool> = List<bool>.new()
+var _nc_tmp_seq int = 0
+
+pub fn nc_fs_norm_path(p Str) Str {
+    if p == "" {
+        return "/"
+    }
+    // Normalize backslashes to forward slashes and collapse trailing slash unless root
+    var out = ""
+    var i = 0
+    var n = p.len()
+    var prev_slash = false
+    while i < n {
+        var c = p.char_at(i).to_codepoint()
+        if c == 92 || c == 47 {
+            if !prev_slash {
+                out = out + "/"
+                prev_slash = true
+            }
+        } else {
+            out = out + char.from_codepoint(c).to(Str)
+            prev_slash = false
+        }
+        i = i + 1
+    }
+    if out.len() > 1 && out.char_at(out.len() - 1).to_codepoint() == 47 {
+        out = out.slice(0, out.len() - 1).to(Str)
+    }
+    return out
+}
+
+pub fn nc_posix_join(a Str, b Str) Str {
+    var aa = a.clone()
+    var bb = b.clone()
+    if bb == "" {
+        return aa
+    }
+    if bb.char_at(0).to_codepoint() == 47 {
+        return nc_fs_norm_path(bb)
+    }
+    if aa == "" {
+        return nc_fs_norm_path(bb)
+    }
+    if aa.char_at(aa.len() - 1).to_codepoint() == 47 {
+        return nc_fs_norm_path(aa + bb)
+    }
+    return nc_fs_norm_path(aa + "/" + bb)
+}
+
+pub fn nc_posix_join3(a Str, b Str, c Str) Str {
+    return nc_posix_join(nc_posix_join(a, b), c)
+}
+
+pub fn nc_posix_join6(a Str, b Str, c Str, d Str, e Str, f Str) Str {
+    return nc_posix_join(nc_posix_join(nc_posix_join(nc_posix_join(nc_posix_join(a, b), c), d), e), f)
+}
+
+pub fn nc_fs_reset() void {
+    _nc_paths = List<Str>.new()
+    _nc_kinds = List<int>.new()
+    _nc_texts = List<Str>.new()
+    _nc_bytes = List<JsVal>.new()
+    _nc_has_bytes = List<bool>.new()
+    _nc_tmp_seq = 0
+}
+
+fn nc_fs_find(norm_p Str) int {
+    var i = 0
+    while i < _nc_paths.len() {
+        if _nc_paths.get(i).clone() == norm_p {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn nc_fs_parent(norm_p Str) Str {
+    var i = norm_p.len() - 1
+    while i >= 0 {
+        if norm_p.char_at(i).to_codepoint() == 47 {
+            if i == 0 {
+                return "/"
+            }
+            return norm_p.slice(0, i).to(Str)
+        }
+        i = i - 1
+    }
+    return ""
+}
+
+fn nc_fs_basename(norm_p Str) Str {
+    var i = norm_p.len() - 1
+    while i >= 0 {
+        if norm_p.char_at(i).to_codepoint() == 47 {
+            return norm_p.slice(i + 1, norm_p.len()).to(Str)
+        }
+        i = i - 1
+    }
+    return norm_p.clone()
+}
+
+pub fn nc_fs_mkdir(p Str) void {
+    var np = nc_fs_norm_path(p)
+    if np == "" || np == "/" {
+        return
+    }
+    var cur = ""
+    if np.char_at(0).to_codepoint() == 47 {
+        cur = "/"
+    }
+    var segs = List<Str>.new()
+    var buf = ""
+    var i = 0
+    while i < np.len() {
+        var c = np.char_at(i).to_codepoint()
+        if c == 47 {
+            if buf != "" {
+                segs.push(buf.move)
+                buf = ""
+            }
+        } else {
+            buf = buf + char.from_codepoint(c).to(Str)
+        }
+        i = i + 1
+    }
+    if buf != "" {
+        segs.push(buf.move)
+    }
+    var si = 0
+    while si < segs.len() {
+        cur = nc_posix_join(cur, segs.get(si).clone())
+        if nc_fs_find(cur.clone()) < 0 {
+            _nc_paths.push(cur.clone())
+            _nc_kinds.push(2)
+            _nc_texts.push("")
+            _nc_bytes.push(JsVal.of_undefined())
+            _nc_has_bytes.push(false)
+        }
+        si = si + 1
+    }
+}
+
+pub fn nc_fs_write_text(p Str, content Str) void {
+    var np = nc_fs_norm_path(p)
+    var par = nc_fs_parent(np.clone())
+    if par != "" {
+        nc_fs_mkdir(par)
+    }
+    var bytes = List<int>.new()
+    var i = 0
+    while i < content.len() {
+        var cp = content.char_at(i).to_codepoint()
+        if cp <= 127 {
+            bytes.push(cp)
+        } else if cp <= 2047 {
+            bytes.push(192 + (cp / 64))
+            bytes.push(128 + (cp % 64))
+        } else {
+            bytes.push(224 + (cp / 4096))
+            bytes.push(128 + ((cp / 64) % 64))
+            bytes.push(128 + (cp % 64))
+        }
+        i = i + 1
+    }
+    var buf = JsVal.of_array_buffer(bytes)
+    var idx = nc_fs_find(np.clone())
+    if idx >= 0 {
+        _nc_kinds.set(idx, 1)
+        _nc_texts.set(idx, content.clone())
+        _nc_bytes.set(idx, buf.move)
+        _nc_has_bytes.set(idx, true)
+        return
+    }
+    _nc_paths.push(np.move)
+    _nc_kinds.push(1)
+    _nc_texts.push(content.clone())
+    _nc_bytes.push(buf.move)
+    _nc_has_bytes.push(true)
+}
+
+pub fn nc_fs_write_bytes(p Str, buf JsVal) void {
+    var np = nc_fs_norm_path(p)
+    var par = nc_fs_parent(np.clone())
+    if par != "" {
+        nc_fs_mkdir(par)
+    }
+    var idx = nc_fs_find(np.clone())
+    if idx >= 0 {
+        _nc_kinds.set(idx, 1)
+        _nc_texts.set(idx, "")
+        _nc_bytes.set(idx, buf.share())
+        _nc_has_bytes.set(idx, true)
+        return
+    }
+    _nc_paths.push(np.move)
+    _nc_kinds.push(1)
+    _nc_texts.push("")
+    _nc_bytes.push(buf.share())
+    _nc_has_bytes.push(true)
+}
+
+pub fn nc_fs_exists(p Str) bool {
+    return nc_fs_find(nc_fs_norm_path(p)) >= 0
+}
+
+pub fn nc_fs_is_file(p Str) bool {
+    var idx = nc_fs_find(nc_fs_norm_path(p))
+    return idx >= 0 && _nc_kinds.get(idx) == 1
+}
+
+pub fn nc_fs_is_dir(p Str) bool {
+    var idx = nc_fs_find(nc_fs_norm_path(p))
+    return idx >= 0 && _nc_kinds.get(idx) == 2
+}
+
+pub fn nc_fs_read_text(p Str) JsVal {
+    var idx = nc_fs_find(nc_fs_norm_path(p))
+    if idx < 0 || _nc_kinds.get(idx) != 1 {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_str(_nc_texts.get(idx).clone())
+}
+
+pub fn nc_fs_read_bytes(p Str) JsVal {
+    var idx = nc_fs_find(nc_fs_norm_path(p))
+    if idx < 0 || _nc_kinds.get(idx) != 1 {
+        return JsVal.of_undefined()
+    }
+    var hb = _nc_has_bytes.get(idx)
+    if !hb {
+        return JsVal.of_undefined()
+    }
+    return _nc_bytes.get(idx).share()
+}
+
+/// Return immediate children `[ { name, is_dir, path }, ... ]` for `dir`, or `undefined` if not a dir.
+pub fn nc_fs_readdir(dir Str) JsVal {
+    var nd = nc_fs_norm_path(dir)
+    var didx = nc_fs_find(nd.clone())
+    if didx < 0 || _nc_kinds.get(didx) != 2 {
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_array()
+    var i = 0
+    while i < _nc_paths.len() {
+        var cp = _nc_paths.get(i).clone()
+        if cp != nd && nc_fs_parent(cp.clone()) == nd {
+            var item = JsVal.of_object()
+            item.set_str("name", JsVal.of_str(nc_fs_basename(cp.clone())))
+            item.set_str("path", JsVal.of_str(cp))
+            item.set_str("is_dir", JsVal.of_bool(_nc_kinds.get(i) == 2))
+            out.arr_push(item)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fn nc_fs_mkdtemp(prefix Str) Str {
+    _nc_tmp_seq = _nc_tmp_seq + 1
+    var dir = nc_fs_norm_path(prefix + _nc_tmp_seq.to(Str))
+    nc_fs_mkdir(dir.clone())
+    return dir
+}
+
+pub fn nc_fs_rm_rf(target Str) void {
+    var nt = nc_fs_norm_path(target)
+    var prefix = nt.clone() + "/"
+    var i = _nc_paths.len() - 1
+    while i >= 0 {
+        var cp = _nc_paths.get(i).clone()
+        var match_sub = cp.len() >= prefix.len() && cp.slice(0, prefix.len()).to(Str) == prefix
+        if cp == nt || match_sub {
+            var _r1 = _nc_paths.remove(i)
+            var _r2 = _nc_kinds.remove(i)
+            var _r3 = _nc_texts.remove(i)
+            var _r4 = _nc_bytes.remove(i)
+            var _r5 = _nc_has_bytes.remove(i)
+        }
+        i = i - 1
+    }
+}
+
+// ============================================================================
+// XDG Desktop Entry & Icon Lookup
+// ============================================================================
+
+fn trim_ws(s Str) Str {
+    var start = 0
+    var end = s.len()
+    while start < end && s.char_at(start).to_codepoint() <= 32 {
+        start = start + 1
+    }
+    while end > start && s.char_at(end - 1).to_codepoint() <= 32 {
+        end = end - 1
+    }
+    if start == end {
+        return ""
+    }
+    return s.slice(start, end).to(Str)
+}
+
+fn split_lines(text Str) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    var n = text.len()
+    var start = 0
+    while i < n {
+        var c = text.char_at(i).to_codepoint()
+        if c == 13 || c == 10 {
+            out.push(text.slice(start, i).to(Str))
+            if c == 13 && i + 1 < n && text.char_at(i + 1).to_codepoint() == 10 {
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    out.push(text.slice(start, n).to(Str))
+    return out
+}
+
+/// Read `[Desktop Entry]` literal fields excluding action sections (`desktopEntryFields`).
+pub fn desktop_entry_fields(text Str) JsVal {
+    var main = false
+    var fields = JsVal.of_object()
+    var lines = split_lines(text)
+    var i = 0
+    while i < lines.len() {
+        var trimmed = trim_ws(lines.get(i).clone())
+        if trimmed != "" {
+            var c0 = trimmed.char_at(0).to_codepoint()
+            if c0 == 91 {
+                main = trimmed == "[Desktop Entry]"
+            } else if main && c0 != 35 {
+                var sep = -1
+                var k = 0
+                while k < trimmed.len() && sep < 0 {
+                    if trimmed.char_at(k).to_codepoint() == 61 {
+                        sep = k
+                    } else {
+                        k = k + 1
+                    }
+                }
+                if sep > 0 {
+                    var fk = trim_ws(trimmed.slice(0, sep).to(Str))
+                    var fv = trim_ws(trimmed.slice(sep + 1, trimmed.len()).to(Str))
+                    fields.set_str(fk, JsVal.of_str(fv))
+                }
+            }
+        }
+        i = i + 1
+    }
+    return fields
+}
+
+/// Resolve XDG application and icon roots in desktop precedence order (`desktopDataDirectories`).
+pub fn desktop_data_directories(home Str, env JsVal) JsVal {
+    var out = JsVal.of_array()
+    var data_home = nc_posix_join3(home, ".local", "share")
+    if env.tag() == JS_OBJECT && env.has_prop(JsKey.str("XDG_DATA_HOME")) {
+        var dh = env.prop_own_value(JsKey.str("XDG_DATA_HOME"))
+        if dh.tag() == JS_STR {
+            data_home = dh.as_str()
+        }
+    }
+    out.arr_push(JsVal.of_str(data_home))
+
+    var data_dirs = "/usr/local/share:/usr/share"
+    if env.tag() == JS_OBJECT && env.has_prop(JsKey.str("XDG_DATA_DIRS")) {
+        var dd = env.prop_own_value(JsKey.str("XDG_DATA_DIRS"))
+        if dd.tag() == JS_STR {
+            data_dirs = dd.as_str()
+        }
+    }
+    var cur = ""
+    var i = 0
+    while i < data_dirs.len() {
+        var ch = data_dirs.char_at(i).to_codepoint()
+        if ch == 58 {
+            if cur != "" {
+                out.arr_push(JsVal.of_str(cur))
+                cur = ""
+            }
+        } else {
+            cur = cur + char.from_codepoint(ch).to(Str)
+        }
+        i = i + 1
+    }
+    if cur != "" {
+        out.arr_push(JsVal.of_str(cur))
+    }
+    return out
+}
+
+fn ends_with_str(s Str, suffix Str) bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn read_icon(path Str) JsVal {
+    var ctype = ""
+    if ends_with_str(path.clone(), ".png") {
+        ctype = "image/png"
+    } else if ends_with_str(path.clone(), ".svg") {
+        ctype = "image/svg+xml"
+    }
+    if ctype == "" {
+        return JsVal.of_null()
+    }
+    if !nc_fs_is_file(path.clone()) {
+        return JsVal.of_null()
+    }
+    var b = nc_fs_read_bytes(path)
+    if b.tag() == JS_UNDEFINED {
+        return JsVal.of_null()
+    }
+    var icon = DesktopIcon { bytes: b, content_type: ctype }
+    return icon.to_js()
+}
+
+fn is_posix_abs(p Str) bool {
+    return p.len() > 0 && p.char_at(0).to_codepoint() == 47
+}
+
+/// Resolve an absolute icon path or installed hicolor/pixmaps icon (`desktopApplicationIcon`).
+pub fn desktop_application_icon(name Str, directories JsVal) JsVal {
+    if is_posix_abs(name.clone()) {
+        return read_icon(name)
+    }
+    var sizes = List<Str>.new()
+    sizes.push("512x512")
+    sizes.push("256x256")
+    sizes.push("128x128")
+    sizes.push("64x64")
+    sizes.push("48x48")
+    sizes.push("32x32")
+
+    var exts = List<Str>.new()
+    exts.push("png")
+    exts.push("svg")
+
+    var dlen = directories.arr_len()
+    var di = 0
+    while di < dlen {
+        var dir = directories.arr_get(di).as_str()
+        var si = 0
+        while si < sizes.len() {
+            var sz = sizes.get(si).clone()
+            var ei = 0
+            while ei < exts.len() {
+                var ic = read_icon(nc_posix_join6(dir.clone(), "icons", "hicolor", sz.clone(), "apps", name.clone() + "." + exts.get(ei).clone()))
+                if ic.tag() == JS_OBJECT {
+                    return ic
+                }
+                ei = ei + 1
+            }
+            si = si + 1
+        }
+        var sc = read_icon(nc_posix_join6(dir.clone(), "icons", "hicolor", "scalable", "apps", name.clone() + ".svg"))
+        if sc.tag() == JS_OBJECT {
+            return sc
+        }
+        var pi = 0
+        while pi < exts.len() {
+            var px = read_icon(nc_posix_join3(dir.clone(), "pixmaps", name.clone() + "." + exts.get(pi).clone()))
+            if px.tag() == JS_OBJECT {
+                return px
+            }
+            pi = pi + 1
+        }
+        di = di + 1
+    }
+    return JsVal.of_null()
+}

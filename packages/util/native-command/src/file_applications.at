@@ -1,0 +1,367 @@
+// Pure Auto `@deepseek-ai/dsh-native-command/file-applications` mirrored from
+// `packages/util/native-command/src/file-applications.ts` (blob 9d0ce045421046a4316a190b164b4a964fc54e8b)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_parse
+use file_applications_linux.linux_file_applications
+use file_applications_windows.windows_file_applications
+use host_environment.host_default_env
+use host_environment.host_default_platform
+use path_opener.native_file_manager
+use runner.call_native_runner
+use runner.nc_throw_if_aborted
+use types.parse_native_file_applications
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FROZEN_ARRAY int = 9
+
+fn mac_applications_jxa() Str {
+    return (
+        "ObjC.import('AppKit');\n" +
+        "function run(argv) {\n" +
+        "  var workspace = $.NSWorkspace.sharedWorkspace;\n" +
+        "  var file = $.NSURL.fileURLWithPath(argv[0]);\n" +
+        "  var preferred = workspace.URLForApplicationToOpenURL(file);\n" +
+        "  var preferredPath = preferred.isNil() ? null : ObjC.unwrap(preferred.path);\n" +
+        "  var urls = workspace.URLsForApplicationsToOpenURL(file);\n" +
+        "  var apps = [];\n" +
+        "  for (var i = 0; i < urls.count; i++) {\n" +
+        "    var url = urls.objectAtIndex(i);\n" +
+        "    var path = ObjC.unwrap(url.path);\n" +
+        "    apps.push({ id: path, name: path, default: path === preferredPath, icon: null, bundle: null, version: null });\n" +
+        "  }\n" +
+        "  return JSON.stringify(apps);\n" +
+        "}"
+    )
+}
+
+fn json_parse_exact(raw Str) JsVal {
+    if raw == "" {
+        throw_plain_error("SyntaxError", "Unexpected end of JSON input")
+    }
+    var arr = js_json_parse("[" + raw + "]")
+    if (arr.tag() != JS_ARRAY && arr.tag() != JS_FROZEN_ARRAY) || arr.arr_len() != 1 {
+        throw_plain_error("SyntaxError", "Invalid JSON element")
+    }
+    return arr.arr_get(0)
+}
+
+fn resolve_app_platform(internals JsVal) Str {
+    if internals.tag() == JS_OBJECT {
+        var pv = internals.prop_own_value(JsKey.str("platform"))
+        if pv.tag() == JS_STR { return pv.as_str() }
+    }
+    return host_default_platform()
+}
+
+fn resolve_app_env(internals JsVal) JsVal {
+    if internals.tag() == JS_OBJECT {
+        var ev = internals.prop_own_value(JsKey.str("env"))
+        if ev.tag() == JS_OBJECT { return ev }
+    }
+    return host_default_env()
+}
+
+fn resolve_app_run(internals JsVal) JsVal {
+    if internals.tag() == JS_OBJECT {
+        return internals.prop_own_value(JsKey.str("run"))
+    }
+    return JsVal.of_undefined()
+}
+
+fn strip_trailing_nl(s Str) Str {
+    var end = s.len()
+    while end > 0 {
+        var c = s.char_at(end - 1).to_codepoint()
+        if c == 10 || c == 13 {
+            end = end - 1
+        } else {
+            return s.slice(0, end).to(Str)
+        }
+    }
+    return ""
+}
+
+fn desktop_target(path Str, signal JsVal, internals JsVal) JsVal {
+    nc_throw_if_aborted(signal.share())
+    var platform = resolve_app_platform(internals.share())
+    var mgr = native_file_manager(internals.share())
+    if platform == "linux" && mgr.tag() == JS_STR && mgr.as_str() == "explorer" {
+        var wsl_args = JsVal.of_array()
+        wsl_args.arr_push(JsVal.of_str("-w"))
+        wsl_args.arr_push(JsVal.of_str(path.clone()))
+        var translated = call_native_runner(resolve_app_run(internals), "wslpath", wsl_args, signal.share(), "hidden")
+        nc_throw_if_aborted(signal)
+        var win_path = ""
+        if translated.tag() == JS_OBJECT {
+            var sv = translated.prop_own_value(JsKey.str("stdout"))
+            if sv.tag() == JS_STR { win_path = strip_trailing_nl(sv.as_str()) }
+        }
+        if win_path == "" {
+            throw_plain_error("Error", "wslpath returned no Windows path")
+        }
+        var out1 = JsVal.of_object()
+        out1.set_str("platform", JsVal.of_str("win32"))
+        out1.set_str("path", JsVal.of_str(win_path))
+        return out1
+    }
+    var out2 = JsVal.of_object()
+    out2.set_str("platform", JsVal.of_str(platform))
+    out2.set_str("path", JsVal.of_str(path))
+    return out2
+}
+
+fn mac_field(entry JsVal, key Str) JsVal {
+    var has_k = entry.has_prop(JsKey.str(key.clone()))
+    if !has_k {
+        return JsVal.of_null()
+    }
+    var fv = entry.prop_own_value(JsKey.str(key))
+    var t = fv.tag()
+    if t == JS_NULL {
+        return JsVal.of_null()
+    }
+    if t != JS_STR {
+        throw_plain_error("Error", "Invalid native application entry")
+    }
+    if fv.as_str() == "" {
+        return JsVal.of_null()
+    }
+    return fv
+}
+
+fn parse_mac_applications(value JsVal) JsVal {
+    var vt = value.tag()
+    if vt != JS_ARRAY && vt != JS_FROZEN_ARRAY {
+        throw_plain_error("Error", "Invalid native application list")
+    }
+    var out = JsVal.of_array()
+    var i = 0
+    var n = value.arr_len()
+    while i < n {
+        var entry = value.arr_get(i)
+        if entry.tag() != JS_OBJECT {
+            throw_plain_error("Error", "Invalid native application entry")
+        }
+        var bundle = mac_field(entry.share(), "bundle")
+        var version = mac_field(entry.share(), "version")
+        var one = JsVal.of_array()
+        one.arr_push(entry)
+        var parsed_arr = parse_native_file_applications(one)
+        var base = parsed_arr.arr_get(0)
+        base.set_str("bundle", bundle)
+        base.set_str("version", version)
+        out.arr_push(base)
+        i = i + 1
+    }
+    return out
+}
+
+fn parse_dot_version_segments(ver Str) List<int> {
+    var segs = List<int>.new()
+    var cur = ""
+    var i = 0
+    while i < ver.len() {
+        var c = ver.char_at(i).to_codepoint()
+        if c == 46 {
+            segs.push(parse_num_seg(cur))
+            cur = ""
+        } else {
+            cur = cur + char.from_codepoint(c).to(Str)
+        }
+        i = i + 1
+    }
+    segs.push(parse_num_seg(cur))
+    return segs
+}
+
+fn parse_num_seg(s Str) int {
+    if s == "" {
+        return 0
+    }
+    var acc = 0
+    var i = 0
+    while i < s.len() {
+        var c = s.char_at(i).to_codepoint()
+        if c < 48 || c > 57 {
+            return 0
+        }
+        acc = (acc * 10) + (c - 48)
+        i = i + 1
+    }
+    return acc
+}
+
+fn compare_versions(left JsVal, right JsVal) int {
+    var lt = left.tag()
+    var rt = right.tag()
+    if lt == JS_NULL || rt == JS_NULL {
+        if lt == rt { return 0 }
+        if lt == JS_NULL { return -1 }
+        return 1
+    }
+    var a = parse_dot_version_segments(left.as_str())
+    var b = parse_dot_version_segments(right.as_str())
+    var m = a.len()
+    if b.len() > m { m = b.len() }
+    var i = 0
+    while i < m {
+        var av = 0
+        if i < a.len() { av = a.get(i) }
+        var bv = 0
+        if i < b.len() { bv = b.get(i) }
+        if av != bv {
+            return av - bv
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn dedupe_mac_applications(apps JsVal) JsVal {
+    var order = List<JsVal>.new()
+    var g_keys = List<Str>.new()
+    var g_idx = List<int>.new()
+    var sep = char.from_codepoint(0).to(Str)
+
+    var i = 0
+    var n = apps.arr_len()
+    while i < n {
+        var app = apps.arr_get(i)
+        var bv = app.prop_own_value(JsKey.str("bundle"))
+        if bv.tag() != JS_STR {
+            order.push(app.share())
+        } else {
+            var key = bv.as_str() + sep.clone() + app.prop_own_value(JsKey.str("name")).as_str()
+            var slot = -1
+            var gi = 0
+            while gi < g_keys.len() && slot < 0 {
+                if g_keys.get(gi).clone() == key {
+                    slot = g_idx.get(gi)
+                } else {
+                    gi = gi + 1
+                }
+            }
+            if slot < 0 {
+                g_keys.push(key.move)
+                g_idx.push(order.len())
+                order.push(app.share())
+            } else {
+                var held = order.get(slot).share()
+                var held_def = held.prop_own_value(JsKey.str("default")).as_bool()
+                if !held_def {
+                    var app_def = app.prop_own_value(JsKey.str("default")).as_bool()
+                    var app_ver = app.prop_own_value(JsKey.str("version"))
+                    var held_ver = held.prop_own_value(JsKey.str("version"))
+                    if app_def || compare_versions(app_ver, held_ver) > 0 {
+                        order.set(slot, app.share())
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    var out = JsVal.of_array()
+    var oi = 0
+    while oi < order.len() {
+        var item = order.get(oi).share()
+        var stripped = JsVal.of_object()
+        stripped.set_str("id", item.prop_own_value(JsKey.str("id")))
+        stripped.set_str("name", item.prop_own_value(JsKey.str("name")))
+        stripped.set_str("default", item.prop_own_value(JsKey.str("default")))
+        stripped.set_str("icon", item.prop_own_value(JsKey.str("icon")))
+        out.arr_push(stripped)
+        oi = oi + 1
+    }
+    return out
+}
+
+fn query_file_applications(path Str, signal JsVal, internals JsVal, display bool) JsVal {
+    nc_throw_if_aborted(signal.share())
+    var target = desktop_target(path.clone(), signal.share(), internals.share())
+    var t_plat = target.prop_own_value(JsKey.str("platform")).as_str()
+    var t_path = target.prop_own_value(JsKey.str("path")).as_str()
+    var run = resolve_app_run(internals.share())
+    if t_plat == "linux" {
+        return linux_file_applications(path, signal, run, resolve_app_env(internals))
+    }
+    if t_plat == "darwin" {
+        var args = JsVal.of_array()
+        args.arr_push(JsVal.of_str("-l"))
+        args.arr_push(JsVal.of_str("JavaScript"))
+        args.arr_push(JsVal.of_str("-e"))
+        args.arr_push(JsVal.of_str(mac_applications_jxa()))
+        args.arr_push(JsVal.of_str(t_path))
+        if display {
+            args.arr_push(JsVal.of_str("icons"))
+        } else {
+            args.arr_push(JsVal.of_str("handlers"))
+        }
+        var res = call_native_runner(run, "osascript", args, signal, "hidden")
+        var stdout_s = ""
+        if res.tag() == JS_OBJECT {
+            var sv = res.prop_own_value(JsKey.str("stdout"))
+            if sv.tag() == JS_STR { stdout_s = sv.as_str() }
+        }
+        var parsed_mac = parse_mac_applications(json_parse_exact(stdout_s))
+        if display {
+            return dedupe_mac_applications(parsed_mac)
+        }
+        return parsed_mac
+    }
+    if t_plat != "win32" {
+        return JsVal.of_array()
+    }
+    var win_out = windows_file_applications(t_path, JsVal.of_null(), signal, run)
+    return parse_native_file_applications(json_parse_exact(win_out))
+}
+
+/// List registered handlers in OS preference order (`nativeFileApplications`).
+pub fn native_file_applications(path Str, signal JsVal, internals JsVal) JsVal {
+    return query_file_applications(path, signal, internals, true)
+}
+
+/// Open a file in a currently registered handler (`openNativeFileApplication`).
+pub fn open_native_file_application(path Str, application Str, signal JsVal, internals JsVal) void {
+    var target = desktop_target(path.clone(), signal.share(), internals.share())
+    var t_plat = target.prop_own_value(JsKey.str("platform")).as_str()
+    var t_path = target.prop_own_value(JsKey.str("path")).as_str()
+    var run = resolve_app_run(internals.share())
+    if t_plat == "win32" {
+        var _w = windows_file_applications(t_path, JsVal.of_str(application), signal, run)
+        return
+    }
+    var apps = query_file_applications(path.clone(), signal.share(), internals, false)
+    var found = false
+    var i = 0
+    while i < apps.arr_len() {
+        var item = apps.arr_get(i)
+        if item.prop_own_value(JsKey.str("id")).as_str() == application {
+            found = true
+        }
+        i = i + 1
+    }
+    if !found {
+        throw_plain_error("Error", "Application is not registered for this file")
+    }
+    var launch_args = JsVal.of_array()
+    if t_plat == "linux" {
+        launch_args.arr_push(JsVal.of_str("launch"))
+        launch_args.arr_push(JsVal.of_str(application))
+        launch_args.arr_push(JsVal.of_str(path))
+        var _l1 = call_native_runner(run, "gio", launch_args, signal, "hidden")
+        return
+    }
+    launch_args.arr_push(JsVal.of_str("-a"))
+    launch_args.arr_push(JsVal.of_str(application))
+    launch_args.arr_push(JsVal.of_str(path))
+    var _l2 = call_native_runner(run, "open", launch_args, signal, "hidden")
+}

@@ -1,0 +1,333 @@
+// Pure Auto `@deepseek-ai/dsh-native-command/file-applications-linux` mirrored from
+// `packages/util/native-command/src/file-applications-linux.ts` (blob b075f8db6ed7376e898f1596aea856a1fac980c8)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.throw_plain_error
+use desktop_entry.desktop_application_icon
+use desktop_entry.desktop_data_directories
+use desktop_entry.desktop_entry_fields
+use desktop_entry.nc_fs_norm_path
+use desktop_entry.nc_fs_read_text
+use desktop_entry.nc_fs_readdir
+use desktop_entry.nc_posix_join
+use host_environment.host_default_homedir
+use runner.call_native_runner
+use runner.nc_throw_if_aborted
+use types.bytes_to_base64
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_OBJECT int = 6
+
+fn find_desktop_file(root Str, id Str) JsVal {
+    // Iterative DFS with files-before-subdirs matching `desktopFile` recursion
+    var stack = List<Str>.new()
+    var r_norm = nc_fs_norm_path(root.clone())
+    stack.push(r_norm.clone())
+    while stack.len() > 0 {
+        var dir = stack.remove(stack.len() - 1)
+        var entries = nc_fs_readdir(dir.clone())
+        if entries.tag() != JS_UNDEFINED {
+            var n = entries.arr_len()
+            var fi = 0
+            while fi < n {
+                var e = entries.arr_get(fi)
+                var is_d = e.prop_own_value(JsKey.str("is_dir")).as_bool()
+                if !is_d {
+                    var full_p = e.prop_own_value(JsKey.str("path")).as_str()
+                    var rel = full_p.clone()
+                    var rprefix = r_norm.clone() + "/"
+                    if full_p.len() >= rprefix.len() && full_p.slice(0, rprefix.len()).to(Str) == rprefix {
+                        rel = full_p.slice(rprefix.len(), full_p.len()).to(Str)
+                    }
+                    // Replace `/` with `-`
+                    var flat = ""
+                    var ri = 0
+                    while ri < rel.len() {
+                        var ch = rel.char_at(ri).to_codepoint()
+                        if ch == 47 {
+                            flat = flat + "-"
+                        } else {
+                            flat = flat + char.from_codepoint(ch).to(Str)
+                        }
+                        ri = ri + 1
+                    }
+                    if flat == id {
+                        return JsVal.of_str(full_p)
+                    }
+                }
+                fi = fi + 1
+            }
+            // Push subdirs in reverse order so forward pop order matches source order
+            var di = n - 1
+            while di >= 0 {
+                var ed = entries.arr_get(di)
+                if ed.prop_own_value(JsKey.str("is_dir")).as_bool() {
+                    stack.push(ed.prop_own_value(JsKey.str("path")).as_str())
+                }
+                di = di - 1
+            }
+        }
+    }
+    return JsVal.of_null()
+}
+
+fn trim_str(s Str) Str {
+    var a = 0
+    var b = s.len()
+    while a < b && s.char_at(a).to_codepoint() <= 32 {
+        a = a + 1
+    }
+    while b > a && s.char_at(b - 1).to_codepoint() <= 32 {
+        b = b - 1
+    }
+    if a == b {
+        return ""
+    }
+    return s.slice(a, b).to(Str)
+}
+
+fn split_cr_lf(s Str) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    var n = s.len()
+    var start = 0
+    while i < n {
+        var c = s.char_at(i).to_codepoint()
+        if c == 13 || c == 10 {
+            out.push(s.slice(start, i).to(Str))
+            if c == 13 && i + 1 < n && s.char_at(i + 1).to_codepoint() == 10 {
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    out.push(s.slice(start, n).to(Str))
+    return out
+}
+
+fn parse_content_type(stdout_s Str) Str {
+    // Match `standard::content-type:\s*(\S+)`
+    var tag = "standard::content-type:"
+    var i = 0
+    var n = stdout_s.len()
+    while i + tag.len() <= n {
+        if stdout_s.slice(i, i + tag.len()).to(Str) == tag {
+            var p = i + tag.len()
+            while p < n && stdout_s.char_at(p).to_codepoint() <= 32 {
+                p = p + 1
+            }
+            var start = p
+            while p < n && stdout_s.char_at(p).to_codepoint() > 32 {
+                p = p + 1
+            }
+            if p > start {
+                return stdout_s.slice(start, p).to(Str)
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn parse_preferred_desktop(stdout_s Str) Str {
+    // Match line `Default application.*:\s*(.+\.desktop)\s*$`
+    var lines = split_cr_lf(stdout_s)
+    var i = 0
+    while i < lines.len() {
+        var line = lines.get(i).clone()
+        var pfx = "Default application"
+        if line.len() >= pfx.len() && line.slice(0, pfx.len()).to(Str) == pfx {
+            var colon = pfx.len()
+            while colon < line.len() && line.char_at(colon).to_codepoint() != 58 {
+                colon = colon + 1
+            }
+            if colon < line.len() {
+                var rest = trim_str(line.slice(colon + 1, line.len()).to(Str))
+                if rest.len() > 8 && rest.slice(rest.len() - 8, rest.len()).to(Str) == ".desktop" {
+                    return rest
+                }
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn line_has_indented_desktop(line Str) Str {
+    if line.len() < 10 {
+        return ""
+    }
+    var c0 = line.char_at(0).to_codepoint()
+    if c0 != 32 && c0 != 9 {
+        return ""
+    }
+    var t = trim_str(line)
+    if t.len() > 8 && t.slice(t.len() - 8, t.len()).to(Str) == ".desktop" {
+        return t
+    }
+    return ""
+}
+
+fn strip_locale_encoding(loc Str) Str {
+    var i = 0
+    while i < loc.len() {
+        if loc.char_at(i).to_codepoint() == 46 {
+            return loc.slice(0, i).to(Str)
+        }
+        i = i + 1
+    }
+    return loc.clone()
+}
+
+fn strip_locale_country(loc Str) Str {
+    var i = 0
+    while i < loc.len() {
+        if loc.char_at(i).to_codepoint() == 95 {
+            return loc.slice(0, i).to(Str)
+        }
+        i = i + 1
+    }
+    return loc.clone()
+}
+
+fn make_gio_info_args(path Str) JsVal {
+    var xs = JsVal.of_array()
+    xs.arr_push(JsVal.of_str("info"))
+    xs.arr_push(JsVal.of_str("-a"))
+    xs.arr_push(JsVal.of_str("standard::content-type"))
+    xs.arr_push(JsVal.of_str(path))
+    return xs
+}
+
+fn make_gio_mime_args(mime Str) JsVal {
+    var xs = JsVal.of_array()
+    xs.arr_push(JsVal.of_str("LC_ALL=C"))
+    xs.arr_push(JsVal.of_str("gio"))
+    xs.arr_push(JsVal.of_str("mime"))
+    xs.arr_push(JsVal.of_str(mime))
+    return xs
+}
+
+fn list_contains_str(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).clone() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn resolve_env_locale(env JsVal) Str {
+    if env.tag() != JS_OBJECT {
+        return ""
+    }
+    var v1 = env.prop_own_value(JsKey.str("LC_ALL"))
+    if v1.tag() == JS_STR { return strip_locale_encoding(v1.as_str()) }
+    var v2 = env.prop_own_value(JsKey.str("LC_MESSAGES"))
+    if v2.tag() == JS_STR { return strip_locale_encoding(v2.as_str()) }
+    var v3 = env.prop_own_value(JsKey.str("LANG"))
+    if v3.tag() == JS_STR { return strip_locale_encoding(v3.as_str()) }
+    return ""
+}
+
+/// Query registered file handlers from GIO without executing desktop commands (`linuxFileApplications`).
+pub fn linux_file_applications(path Str, signal JsVal, run JsVal, env JsVal) JsVal {
+    var info = call_native_runner(run.share(), "gio", make_gio_info_args(path), signal.share(), "hidden")
+    var info_out = ""
+    if info.tag() == JS_OBJECT {
+        var sv = info.prop_own_value(JsKey.str("stdout"))
+        if sv.tag() == JS_STR { info_out = sv.as_str() }
+    }
+    var mime = parse_content_type(info_out)
+    if mime == "" {
+        throw_plain_error("Error", "GIO did not identify the file content type")
+    }
+    var res = call_native_runner(run, "env", make_gio_mime_args(mime), signal.share(), "hidden")
+    var res_out = ""
+    if res.tag() == JS_OBJECT {
+        var rv = res.prop_own_value(JsKey.str("stdout"))
+        if rv.tag() == JS_STR { res_out = rv.as_str() }
+    }
+    var preferred = parse_preferred_desktop(res_out.clone())
+    var ids = List<Str>.new()
+    if preferred != "" {
+        ids.push(preferred.clone())
+    }
+    var lines = split_cr_lf(res_out)
+    var li = 0
+    while li < lines.len() {
+        var did = line_has_indented_desktop(lines.get(li).clone())
+        if did != "" && !list_contains_str(ids, did.clone()) {
+            ids.push(did.move)
+        }
+        li = li + 1
+    }
+
+    var home = host_default_homedir()
+    if env.tag() == JS_OBJECT {
+        var hv = env.prop_own_value(JsKey.str("HOME"))
+        if hv.tag() == JS_STR { home = hv.as_str() }
+    }
+    var directories = desktop_data_directories(home, env.share())
+    var locale = resolve_env_locale(env)
+    var lang = strip_locale_country(locale.clone())
+    var applications = JsVal.of_array()
+
+    var ii = 0
+    while ii < ids.len() {
+        var id = ids.get(ii).clone()
+        nc_throw_if_aborted(signal.share())
+        var entry_path = JsVal.of_null()
+        var di = 0
+        while di < directories.arr_len() && entry_path.tag() != JS_STR {
+            var dir_s = directories.arr_get(di).as_str()
+            entry_path = find_desktop_file(nc_posix_join(dir_s, "applications"), id.clone())
+            di = di + 1
+        }
+        if entry_path.tag() == JS_STR {
+            var ep = entry_path.as_str()
+            var txt_v = nc_fs_read_text(ep.clone())
+            var txt = ""
+            if txt_v.tag() == JS_STR { txt = txt_v.as_str() }
+            var fields = desktop_entry_fields(txt)
+            var name_v = fields.prop_own_value(JsKey.str("Name[" + locale.clone() + "]"))
+            if name_v.tag() != JS_STR {
+                name_v = fields.prop_own_value(JsKey.str("Name[" + lang.clone() + "]"))
+            }
+            if name_v.tag() != JS_STR {
+                name_v = fields.prop_own_value(JsKey.str("Name"))
+            }
+            var hidden_v = fields.prop_own_value(JsKey.str("Hidden"))
+            var is_hidden = hidden_v.tag() == JS_STR && hidden_v.as_str() == "true"
+            if name_v.tag() == JS_STR && !is_hidden {
+                var icon_val = JsVal.of_null()
+                var icon_name_v = fields.prop_own_value(JsKey.str("Icon"))
+                if icon_name_v.tag() == JS_STR {
+                    var ic = desktop_application_icon(icon_name_v.as_str(), directories.share())
+                    if ic.tag() == JS_OBJECT {
+                        var ic_ct = ic.prop_own_value(JsKey.str("contentType")).as_str()
+                        var ic_bytes = ic.prop_own_value(JsKey.str("bytes"))
+                        icon_val = JsVal.of_str("data:" + ic_ct + ";base64," + bytes_to_base64(ic_bytes))
+                    }
+                }
+                var app = JsVal.of_object()
+                app.set_str("id", JsVal.of_str(ep))
+                app.set_str("name", name_v)
+                app.set_str("default", JsVal.of_bool(preferred != "" && id == preferred))
+                app.set_str("icon", icon_val)
+                applications.arr_push(app)
+            }
+        }
+        ii = ii + 1
+    }
+    return applications
+}

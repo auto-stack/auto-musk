@@ -1,0 +1,672 @@
+// Pure Auto dual-side behavioral parity spec for `@deepseek-ai/dsh-native-command` (PLAN-037).
+
+use cosmokit.index.Binary
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_stringify
+use native_command.index.can_open_native_path
+use native_command.index.desktop_application_icon
+use native_command.index.desktop_data_directories
+use native_command.index.desktop_entry_fields
+use native_command.index.is_wsl
+use native_command.index.native_file_applications
+use native_command.index.native_file_manager
+use native_command.index.open_native_associated_path
+use native_command.index.open_native_file_application
+use native_command.index.open_native_path
+use native_command.index.open_native_text_file
+use native_command.index.reveal_native_path
+use native_command.runner.nc_abort
+use native_command.runner.nc_make_abort_controller
+use native_command.desktop_entry.nc_fs_exists
+use native_command.desktop_entry.nc_fs_mkdir
+use native_command.desktop_entry.nc_fs_read_text
+use native_command.desktop_entry.nc_fs_reset
+use native_command.desktop_entry.nc_fs_write_bytes
+use native_command.desktop_entry.nc_fs_write_text
+use native_command.types.utf8_str_to_base64
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_STR int = 4
+const JS_OBJECT int = 6
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    payload.set_str("case", JsVal.of_str(case_name))
+    payload.set_str("step", JsVal.of_int(step))
+    payload.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(payload))
+}
+
+fn emit_case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+fn strip_error_prefix(raw Str) Str {
+    var i = 0
+    while i + 2 <= raw.len() {
+        if raw.slice(i, i + 2).to(Str) == ": " && raw.slice(0, i).to(Str) == "Error" {
+            return raw.slice(i + 2, raw.len()).to(Str)
+        }
+        i = i + 1
+    }
+    return raw
+}
+
+fn make_cmd_entry(cmd Str, args JsVal) JsVal {
+    var pair = JsVal.of_array()
+    pair.arr_push(JsVal.of_str(cmd))
+    pair.arr_push(args)
+    return pair
+}
+
+type LogRunnerFn as JsCallable {
+    log JsVal
+    mode int
+    abort_ctrl JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LogRunnerFn { log: .log.share(), mode: .mode, abort_ctrl: .abort_ctrl.share() }
+        return c
+    }
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var cmd = args.get(0).as_str()
+        var cmd_args = args.get(1).share()
+        if .mode == 1 {
+            // Darwin plist + ok
+            .log.arr_push(make_cmd_entry(cmd.clone(), cmd_args))
+            if cmd == "defaults" {
+                var plist = "\n    {\n      LSHandlerPreferredVersions = {\n        LSHandlerRoleAll = \"com.ignored.old\";\n      };\n      LSHandlerURLScheme = https;\n      LSHandlerRoleAll = \"com.apple.Safari\";\n    }\n  "
+                var r = JsVal.of_object()
+                r.set_str("stdout", JsVal.of_str(plist))
+                r.set_str("stderr", JsVal.of_str(""))
+                return r
+            }
+            var r2 = JsVal.of_object()
+            r2.set_str("stdout", JsVal.of_str(""))
+            r2.set_str("stderr", JsVal.of_str(""))
+            return r2
+        }
+        if .mode == 2 {
+            // Plain recorder (returns wslpath stdout if wslpath)
+            .log.arr_push(make_cmd_entry(cmd.clone(), cmd_args))
+            var r3 = JsVal.of_object()
+            if cmd == "wslpath" {
+                r3.set_str("stdout", JsVal.of_str("C:\\work\\报告.txt\n"))
+            } else {
+                r3.set_str("stdout", JsVal.of_str(""))
+            }
+            r3.set_str("stderr", JsVal.of_str(""))
+            return r3
+        }
+        if .mode == 3 {
+            // Explorer URL collector
+            .log.arr_push(cmd_args.arr_get(0))
+            var r4 = JsVal.of_object()
+            r4.set_str("stdout", JsVal.of_str(""))
+            r4.set_str("stderr", JsVal.of_str(""))
+            return r4
+        }
+        if .mode == 4 {
+            // Throw exit code 1
+            var err = JsVal.of_object()
+            err.set_str("code", JsVal.of_int(1))
+            err.set_str("message", JsVal.of_str("exit 1"))
+            throw_plain_error("Error", "exit 1")
+        }
+        if .mode == 5 {
+            // Linux GIO runner
+            var a0 = cmd_args.arr_get(0).as_str()
+            var ro = JsVal.of_object()
+            if cmd == "gio" && a0 == "info" {
+                ro.set_str("stdout", JsVal.of_str("attributes:\n  standard::content-type: text/markdown\n"))
+            } else {
+                ro.set_str("stdout", JsVal.of_str("Default application for «text/markdown»: vendor-ed.desktop\nRegistered applications:\n\tvendor-ed.desktop\n\thidden.desktop\n"))
+            }
+            ro.set_str("stderr", JsVal.of_str(""))
+            return ro
+        }
+        if .mode == 6 {
+            // Win32 constant stdout payload in `.log` (stored at index 0)
+            var rx = JsVal.of_object()
+            rx.set_str("stdout", .log.arr_get(0))
+            rx.set_str("stderr", JsVal.of_str(""))
+            return rx
+        }
+        if .mode == 7 {
+            // macOS recorder + returns `.log` index 0 string
+            .log.arr_push(cmd_args.arr_get(5))
+            var rm = JsVal.of_object()
+            rm.set_str("stdout", .log.arr_get(0))
+            rm.set_str("stderr", JsVal.of_str(""))
+            return rm
+        }
+        if .mode == 8 {
+            // openNativeFileApplication macOS recorder
+            .log.arr_push(make_cmd_entry(cmd.clone(), cmd_args))
+            var ra = JsVal.of_object()
+            if cmd == "osascript" {
+                ra.set_str("stdout", JsVal.of_str("[{\"id\":\"/a/DupV1.app\",\"name\":\"Editor\",\"default\":false,\"icon\":null,\"bundle\":\"com.ed\",\"version\":\"1.2\"},{\"id\":\"/a/DupV2.app\",\"name\":\"Editor\",\"default\":false,\"icon\":null,\"bundle\":\"com.ed\",\"version\":\"1.10\"},{\"id\":\"/a/DefCopy.app\",\"name\":\"Note\",\"default\":false,\"icon\":null,\"bundle\":\"com.note\",\"version\":\"2.0\"},{\"id\":\"/b/DefCopy.app\",\"name\":\"Note\",\"default\":true,\"icon\":null,\"bundle\":\"com.note\",\"version\":\"1.0\"},{\"id\":\"/a/NoBundle.app\",\"name\":\"Plain\",\"default\":false,\"icon\":null,\"bundle\":null,\"version\":null}]"))
+            } else {
+                ra.set_str("stdout", JsVal.of_str(""))
+            }
+            ra.set_str("stderr", JsVal.of_str(""))
+            return ra
+        }
+        var res = JsVal.of_object()
+        res.set_str("stdout", JsVal.of_str(""))
+        res.set_str("stderr", JsVal.of_str(""))
+        return res
+    }
+}
+
+type CodeThrowFn as JsCallable {
+    exit_code int
+    abort_ctrl JsVal
+    do_abort bool
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CodeThrowFn { exit_code: .exit_code, abort_ctrl: .abort_ctrl.share(), do_abort: .do_abort }
+        return c
+    }
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        if .do_abort {
+            nc_abort(.abort_ctrl.share(), JsVal.of_undefined())
+        }
+        var err = cordis.index.new_error_with_stack("exit " + .exit_code.to(Str), "")
+        err.set_str("code", JsVal.of_int(.exit_code))
+        cordis.index.throw_js_val(err)
+        return JsVal.of_undefined()
+    }
+}
+
+type EmptyWslFn as JsCallable {
+    tag int
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EmptyWslFn { tag: .tag }
+        return c
+    }
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var r = JsVal.of_object()
+        r.set_str("stdout", JsVal.of_str("\n"))
+        r.set_str("stderr", JsVal.of_str(""))
+        return r
+    }
+}
+
+type WinPsInspectFn as JsCallable {
+    state JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WinPsInspectFn { state: .state.share() }
+        return c
+    }
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var cmd = args.get(0).as_str()
+        var cmd_args = args.get(1).share()
+        var r = JsVal.of_object()
+        if cmd == "wslpath" {
+            r.set_str("stdout", JsVal.of_str("C:\\音频.mp3\n"))
+            r.set_str("stderr", JsVal.of_str(""))
+            return r
+        }
+        var pfx = JsVal.of_array()
+        var i = 0
+        while i < 6 {
+            pfx.arr_push(cmd_args.arr_get(i))
+            i = i + 1
+        }
+        .state.set_str("prefix", pfx)
+        var sp = cmd_args.arr_get(6).as_str()
+        .state.set_str("script_path", JsVal.of_str(sp.clone()))
+        var content = nc_fs_read_text(sp).as_str()
+        var bom = char.from_codepoint(65279).to(Str)
+        var has_bom = content.len() >= bom.len() && content.slice(0, bom.len()).to(Str) == bom
+        var b64_path = utf8_str_to_base64("C:\\音频.mp3")
+        var b64_app = utf8_str_to_base64("App.Player")
+        .state.set_str("has_bom", JsVal.of_bool(has_bom))
+        .state.set_str("has_path", JsVal.of_bool(contains_exact(content.clone(), b64_path)))
+        .state.set_str("has_app", JsVal.of_bool(contains_exact(content.clone(), b64_app)))
+        .state.set_str("has_open", JsVal.of_bool(contains_exact(content, "[DshFileAssociations]::Open($path, $application)")))
+        r.set_str("stdout", JsVal.of_str(""))
+        r.set_str("stderr", JsVal.of_str(""))
+        return r
+    }
+}
+
+fn contains_exact(s Str, sub Str) bool {
+    if sub == "" { return true }
+    if s.len() < sub.len() { return false }
+    var i = 0
+    var lim = s.len() - sub.len()
+    while i <= lim {
+        if s.slice(i, i + sub.len()).to(Str) == sub {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ends_with_exact(s Str, suffix Str) bool {
+    if s.len() < suffix.len() { return false }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn make_facts(platform Str, env_k Str, env_v Str, os_rel Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("platform", JsVal.of_str(platform))
+    var e = JsVal.of_object()
+    if env_k != "" {
+        e.set_str(env_k, JsVal.of_str(env_v))
+    }
+    o.set_str("env", e)
+    if os_rel != "" {
+        o.set_str("osRelease", JsVal.of_str(os_rel))
+    }
+    return o
+}
+
+fn or_null_js(v JsVal) JsVal {
+    if v.tag() == JS_UNDEFINED {
+        return JsVal.of_null()
+    }
+    return v
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_host_env_and_path_opener_intents"
+
+    var wsl_arr = JsVal.of_array()
+    wsl_arr.arr_push(JsVal.of_bool(is_wsl(make_facts("darwin", "WSL_DISTRO_NAME", "Ubuntu", "microsoft"))))
+    wsl_arr.arr_push(JsVal.of_bool(is_wsl(make_facts("linux", "WSL_DISTRO_NAME", "Ubuntu", "6.8"))))
+    wsl_arr.arr_push(JsVal.of_bool(is_wsl(make_facts("linux", "WSL_INTEROP", "/run/WSL/1", "6.8"))))
+    wsl_arr.arr_push(JsVal.of_bool(is_wsl(make_facts("linux", "", "", "5.15.1-Microsoft-Standard"))))
+    wsl_arr.arr_push(JsVal.of_bool(is_wsl(make_facts("linux", "", "", "6.8.0-generic"))))
+
+    var can_arr = JsVal.of_array()
+    can_arr.arr_push(JsVal.of_bool(can_open_native_path(make_facts("darwin", "", "", ""))))
+    can_arr.arr_push(JsVal.of_bool(can_open_native_path(make_facts("win32", "", "", ""))))
+    can_arr.arr_push(JsVal.of_bool(can_open_native_path(make_facts("linux", "", "", "6.8"))))
+    can_arr.arr_push(JsVal.of_bool(can_open_native_path(make_facts("linux", "DISPLAY", ":0", "6.8"))))
+    can_arr.arr_push(JsVal.of_bool(can_open_native_path(make_facts("linux", "WAYLAND_DISPLAY", "wayland-0", "6.8"))))
+    can_arr.arr_push(JsVal.of_bool(can_open_native_path(make_facts("freebsd", "", "", ""))))
+
+    var mgr_arr = JsVal.of_array()
+    mgr_arr.arr_push(native_file_manager(make_facts("darwin", "", "", "")))
+    mgr_arr.arr_push(native_file_manager(make_facts("win32", "", "", "")))
+    mgr_arr.arr_push(native_file_manager(make_facts("linux", "", "", "6.8")))
+    mgr_arr.arr_push(native_file_manager(make_facts("linux", "WSL_DISTRO_NAME", "Ubuntu", "6.8")))
+    mgr_arr.arr_push(native_file_manager(make_facts("freebsd", "", "", "")))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("wsl", wsl_arr)
+    p1.set_str("can_open", can_arr)
+    p1.set_str("managers", mgr_arr)
+    emit_trace(c, 1, "wsl_desktop_capability_and_file_manager", p1)
+
+    var ctrl = nc_make_abort_controller()
+    var sig = ctrl.prop_own_value(JsKey.str("signal"))
+
+    var d_log = JsVal.of_array()
+    var d_cb JsCallable = LogRunnerFn { log: d_log.share(), mode: 1, abort_ctrl: ctrl.share() }
+    var d_run = register_js_function("d_run", 4, false, JsVal.of_undefined(), d_cb)
+    var d_int = JsVal.of_object()
+    d_int.set_str("platform", JsVal.of_str("darwin"))
+    d_int.set_str("run", d_run)
+    open_native_path("/w/index.html", sig.share(), d_int.share())
+    open_native_associated_path("/w/index.html", sig.share(), d_int.share())
+    open_native_text_file("/w/cfg.yaml", sig.share(), d_int)
+
+    var l_log = JsVal.of_array()
+    var l_cb JsCallable = LogRunnerFn { log: l_log.share(), mode: 2, abort_ctrl: ctrl.share() }
+    var l_run = register_js_function("l_run", 4, false, JsVal.of_undefined(), l_cb)
+    var l_int1 = make_facts("linux", "BROWSER", "firefox", "6.8")
+    l_int1.set_str("run", l_run.share())
+    open_native_path("/w/pic.svg", sig.share(), l_int1.share())
+    open_native_associated_path("/w/pic.svg", sig.share(), l_int1)
+    var l_int2 = make_facts("linux", "", "", "6.8")
+    l_int2.set_str("run", l_run.share())
+    open_native_path("/w/pic.svg", sig.share(), l_int2)
+
+    var sunos_int = make_facts("sunos", "", "", "")
+    sunos_int.set_str("run", l_run)
+    var unsup_msg = ""
+    try {
+        open_native_path("/w/a.txt", sig, sunos_int)
+    } catch e {
+        unsup_msg = strip_error_prefix(e.to(Str))
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("darwin_calls", d_log)
+    p2.set_str("linux_calls", l_log)
+    p2.set_str("unsupported_msg", JsVal.of_str(unsup_msg))
+    emit_trace(c, 2, "open_intents_browser_precedence_and_errors", p2)
+
+    emit_case_pass(c)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_explorer_encoding_reveal_and_abort"
+
+    var ctrl = nc_make_abort_controller()
+    var sig = ctrl.prop_own_value(JsKey.str("signal"))
+    var encoded = JsVal.of_array()
+    var w_cb JsCallable = LogRunnerFn { log: encoded.share(), mode: 3, abort_ctrl: ctrl.share() }
+    var w_run = register_js_function("w_run", 4, false, JsVal.of_undefined(), w_cb)
+    var w_int = JsVal.of_object()
+    w_int.set_str("platform", JsVal.of_str("win32"))
+    w_int.set_str("run", w_run)
+
+    var wp = List<Str>.new()
+    wp.push("C:\\work\\o'reilly, & 100%.txt")
+    wp.push("C:\\work\\plain.txt")
+    wp.push("C:\\work\\key=value.txt")
+    wp.push("C:\\my files\\报告,#%.txt")
+    wp.push("C:\\目录\\a,b=c.txt")
+    wp.push("\\\\?\\C:\\work\\a,b.txt")
+    wp.push("\\\\wsl.localhost\\Ubuntu\\home\\test user\\settings.yaml")
+    wp.push("C:\\work\\dir,comma")
+    var wi = 0
+    while wi < wp.len() {
+        open_native_path(wp.get(wi).clone(), sig.share(), w_int.share())
+        wi = wi + 1
+    }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("targets", encoded)
+    emit_trace(c, 1, "explorer_uri_encoding_and_unc_normalization", p1)
+
+    var rev_log = JsVal.of_array()
+    var rev_cb JsCallable = LogRunnerFn { log: rev_log.share(), mode: 2, abort_ctrl: ctrl.share() }
+    var rev_run = register_js_function("rev_run", 4, false, JsVal.of_undefined(), rev_cb)
+    var r_dar = make_facts("darwin", "", "", "")
+    r_dar.set_str("run", rev_run.share())
+    reveal_native_path("/Users/a/file.txt", sig.share(), r_dar)
+    var r_win = make_facts("win32", "", "", "")
+    r_win.set_str("run", rev_run.share())
+    reveal_native_path("C:\\work\\my report.txt", sig.share(), r_win)
+    var r_wsl = make_facts("linux", "WSL_DISTRO_NAME", "Ubuntu", "")
+    r_wsl.set_str("run", rev_run.share())
+    reveal_native_path("/mnt/c/work/报告.txt", sig.share(), r_wsl)
+    var r_lin = make_facts("linux", "", "", "6.8")
+    r_lin.set_str("run", rev_run)
+    reveal_native_path("/home/u/docs/a.txt", sig.share(), r_lin)
+
+    var c1 JsCallable = CodeThrowFn { exit_code: 1, abort_ctrl: ctrl.share(), do_abort: false }
+    var run1 = register_js_function("run1", 4, false, JsVal.of_undefined(), c1)
+    var int1 = JsVal.of_object()
+    int1.set_str("platform", JsVal.of_str("win32"))
+    int1.set_str("run", run1)
+    var exit1_ok = true
+    try {
+        open_native_path("C:\\work\\ok.txt", sig.share(), int1)
+    } catch _e1 {
+        exit1_ok = false
+    }
+
+    var c2 JsCallable = CodeThrowFn { exit_code: 2, abort_ctrl: ctrl.share(), do_abort: false }
+    var run2 = register_js_function("run2", 4, false, JsVal.of_undefined(), c2)
+    var int2 = JsVal.of_object()
+    int2.set_str("platform", JsVal.of_str("win32"))
+    int2.set_str("run", run2)
+    var exit2_rejected = false
+    try {
+        open_native_path("C:\\work\\bad.txt", sig.share(), int2)
+    } catch _e2 {
+        exit2_rejected = true
+    }
+
+    var ab_ctrl = nc_make_abort_controller()
+    var ab_sig = ab_ctrl.prop_own_value(JsKey.str("signal"))
+    var ca JsCallable = CodeThrowFn { exit_code: 1, abort_ctrl: ab_ctrl.share(), do_abort: true }
+    var run_ab = register_js_function("run_ab", 4, false, JsVal.of_undefined(), ca)
+    var int_ab = JsVal.of_object()
+    int_ab.set_str("platform", JsVal.of_str("win32"))
+    int_ab.set_str("run", run_ab)
+    var abort_won = false
+    try {
+        open_native_path("C:\\work\\ab.txt", ab_sig, int_ab)
+    } catch _e3 {
+        abort_won = true
+    }
+
+    var ew_cb JsCallable = EmptyWslFn { tag: 1 }
+    var ew_run = register_js_function("ew_run", 4, false, JsVal.of_undefined(), ew_cb)
+    var ew_int = make_facts("linux", "WSL_DISTRO_NAME", "Ubuntu", "")
+    ew_int.set_str("run", ew_run)
+    var empty_wsl_err = ""
+    try {
+        open_native_path("/mnt/c/x.txt", sig, ew_int)
+    } catch e4 {
+        empty_wsl_err = strip_error_prefix(e4.to(Str))
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("reveal_calls", rev_log)
+    p2.set_str("exit1_ok", JsVal.of_bool(exit1_ok))
+    p2.set_str("exit2_rejected", JsVal.of_bool(exit2_rejected))
+    p2.set_str("abort_won", JsVal.of_bool(abort_won))
+    p2.set_str("empty_wsl_err", JsVal.of_str(empty_wsl_err))
+    emit_trace(c, 2, "reveal_actions_explorer_delegate_and_wsl_errors", p2)
+
+    emit_case_pass(c)
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_desktop_entry_linux_and_types_validation"
+    nc_fs_reset()
+
+    var fields = desktop_entry_fields("# Comment\n[Desktop Action Open]\nName=Wrong\n[Desktop Entry]\nName = Custom Editor\nName[zh] = 编辑器\nIcon = app-icon\nHidden = false\n")
+    var d_env = JsVal.of_object()
+    d_env.set_str("XDG_DATA_HOME", JsVal.of_str("/custom/home"))
+    d_env.set_str("XDG_DATA_DIRS", JsVal.of_str("/opt/share:/usr/share"))
+    var data_dirs = desktop_data_directories("/home/tester", d_env)
+
+    var share_a = "/tmp/dsh-nc-probe3/shareA"
+    var share_b = "/tmp/dsh-nc-probe3/shareB"
+    nc_fs_mkdir(share_a.clone() + "/applications/vendor")
+    nc_fs_mkdir(share_a.clone() + "/icons/hicolor/48x48/apps")
+    nc_fs_mkdir(share_b.clone() + "/pixmaps")
+    nc_fs_write_text(share_a.clone() + "/applications/vendor/ed.desktop", "[Desktop Entry]\nName=DefaultEd\nName[zh]=中文编辑器\nName[zh_CN]=简体编辑器\nIcon=my-ed\n")
+    nc_fs_write_text(share_a.clone() + "/applications/hidden.desktop", "[Desktop Entry]\nName=HiddenApp\nHidden=true\n")
+
+    var png_raw = List<int>.new()
+    png_raw.push(137)
+    png_raw.push(80)
+    png_raw.push(78)
+    png_raw.push(71)
+    nc_fs_write_bytes(share_a.clone() + "/icons/hicolor/48x48/apps/my-ed.png", JsVal.of_array_buffer(png_raw))
+    nc_fs_write_text(share_b.clone() + "/pixmaps/fallback.svg", "<svg/>")
+
+    var s_dirs = JsVal.of_array()
+    s_dirs.arr_push(JsVal.of_str(share_a.clone()))
+    s_dirs.arr_push(JsVal.of_str(share_b.clone()))
+
+    var found_icon = desktop_application_icon("my-ed", s_dirs.share())
+    var pix_icon = desktop_application_icon("fallback", s_dirs.share())
+    var missing_icon = desktop_application_icon("missing", s_dirs)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("fields", fields)
+    p1.set_str("data_dirs_count", JsVal.of_int(data_dirs.arr_len()))
+    p1.set_str("data_dir_0", data_dirs.arr_get(0))
+    var fct = JsVal.of_null()
+    if found_icon.tag() == JS_OBJECT { fct = found_icon.prop_own_value(JsKey.str("contentType")) }
+    var pct = JsVal.of_null()
+    if pix_icon.tag() == JS_OBJECT { pct = pix_icon.prop_own_value(JsKey.str("contentType")) }
+    p1.set_str("found_icon_ct", fct)
+    p1.set_str("pix_icon_ct", pct)
+    p1.set_str("missing_icon_null", JsVal.of_bool(missing_icon.tag() == JS_NULL))
+    emit_trace(c, 1, "desktop_entry_fields_dirs_and_icon_lookup", p1)
+
+    var ctrl = nc_make_abort_controller()
+    var sig = ctrl.prop_own_value(JsKey.str("signal"))
+    var l_env = JsVal.of_object()
+    l_env.set_str("XDG_DATA_HOME", JsVal.of_str(share_a))
+    l_env.set_str("XDG_DATA_DIRS", JsVal.of_str(share_b))
+    l_env.set_str("LC_ALL", JsVal.of_str("zh_CN.UTF-8"))
+    var g_cb JsCallable = LogRunnerFn { log: JsVal.of_array(), mode: 5, abort_ctrl: ctrl.share() }
+    var g_run = register_js_function("g_run", 4, false, JsVal.of_undefined(), g_cb)
+    var g_int = JsVal.of_object()
+    g_int.set_str("platform", JsVal.of_str("linux"))
+    g_int.set_str("osRelease", JsVal.of_str("6.8.0-generic"))
+    g_int.set_str("env", l_env)
+    g_int.set_str("run", g_run)
+    var linux_apps = native_file_applications("/tmp/readme.md", sig.share(), g_int)
+
+    var traced_lapps = JsVal.of_array()
+    var li = 0
+    while li < linux_apps.arr_len() {
+        var a = linux_apps.arr_get(li)
+        var aid = a.prop_own_value(JsKey.str("id")).as_str()
+        var row = JsVal.of_object()
+        row.set_str("rel_desktop", JsVal.of_bool(ends_with_exact(aid, "applications/vendor/ed.desktop")))
+        row.set_str("name", a.prop_own_value(JsKey.str("name")))
+        row.set_str("default", a.prop_own_value(JsKey.str("default")))
+        row.set_str("icon", a.prop_own_value(JsKey.str("icon")))
+        traced_lapps.arr_push(row)
+        li = li + 1
+    }
+
+    var w_box = JsVal.of_array()
+    w_box.arr_push(JsVal.of_str("[{\"id\":\"app1\",\"name\":\"App 1\",\"default\":true,\"icon\":\"data:image/png;base64,iVBORw==\"},{\"id\":\"app2\",\"name\":\"App 2\",\"default\":false,\"icon\":null}]"))
+    var w_cb JsCallable = LogRunnerFn { log: w_box.share(), mode: 6, abort_ctrl: ctrl.share() }
+    var w_run = register_js_function("win_json_run", 4, false, JsVal.of_undefined(), w_cb)
+    var w_int = JsVal.of_object()
+    w_int.set_str("platform", JsVal.of_str("win32"))
+    w_int.set_str("run", w_run)
+    var win_parsed = native_file_applications("C:\\a.txt", sig.share(), w_int)
+
+    var bads = List<Str>.new()
+    bads.push("{}")
+    bads.push("[null]")
+    bads.push("[{\"id\":\"\",\"name\":\"A\",\"default\":false,\"icon\":null}]")
+    bads.push("[{\"id\":\"a\",\"name\":\"A\",\"default\":false,\"icon\":\"javascript:alert(1)\"}]")
+    var bad_rej = JsVal.of_array()
+    var bi = 0
+    while bi < bads.len() {
+        var b_box = JsVal.of_array()
+        b_box.arr_push(JsVal.of_str(bads.get(bi).clone()))
+        var b_cb JsCallable = LogRunnerFn { log: b_box, mode: 6, abort_ctrl: ctrl.share() }
+        var b_run = register_js_function("b_run_" + bi.to(Str), 4, false, JsVal.of_undefined(), b_cb)
+        var b_int = JsVal.of_object()
+        b_int.set_str("platform", JsVal.of_str("win32"))
+        b_int.set_str("run", b_run)
+        var rejected = false
+        try {
+            var _res = native_file_applications("C:\\a.txt", sig.share(), b_int)
+        } catch _be {
+            rejected = true
+        }
+        bad_rej.arr_push(JsVal.of_bool(rejected))
+        bi = bi + 1
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("linux_apps", traced_lapps)
+    p2.set_str("win_parsed", win_parsed)
+    p2.set_str("bad_rejected", bad_rej)
+    emit_trace(c, 2, "linux_gio_applications_and_payload_validation", p2)
+
+    nc_fs_reset()
+    emit_case_pass(c)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_file_applications_mac_dedupe_windows_and_open"
+    nc_fs_reset()
+
+    var ctrl = nc_make_abort_controller()
+    var sig = ctrl.prop_own_value(JsKey.str("signal"))
+    var mac_payload = "[{\"id\":\"/a/DupV1.app\",\"name\":\"Editor\",\"default\":false,\"icon\":null,\"bundle\":\"com.ed\",\"version\":\"1.2\"},{\"id\":\"/a/DupV2.app\",\"name\":\"Editor\",\"default\":false,\"icon\":null,\"bundle\":\"com.ed\",\"version\":\"1.10\"},{\"id\":\"/a/DefCopy.app\",\"name\":\"Note\",\"default\":false,\"icon\":null,\"bundle\":\"com.note\",\"version\":\"2.0\"},{\"id\":\"/b/DefCopy.app\",\"name\":\"Note\",\"default\":true,\"icon\":null,\"bundle\":\"com.note\",\"version\":\"1.0\"},{\"id\":\"/c/DefCopy.app\",\"name\":\"Note\",\"default\":false,\"icon\":null,\"bundle\":\"com.note\",\"version\":\"3.0\"},{\"id\":\"/a/NoBundle.app\",\"name\":\"Plain\",\"default\":false,\"icon\":null,\"bundle\":null,\"version\":null}]"
+
+    var mq_box = JsVal.of_array()
+    mq_box.arr_push(JsVal.of_str(mac_payload))
+    var mq_cb JsCallable = LogRunnerFn { log: mq_box.share(), mode: 7, abort_ctrl: ctrl.share() }
+    var mq_run = register_js_function("mq_run", 4, false, JsVal.of_undefined(), mq_cb)
+    var mq_int = JsVal.of_object()
+    mq_int.set_str("platform", JsVal.of_str("darwin"))
+    mq_int.set_str("run", mq_run)
+    var shown = native_file_applications("/w/doc.md", sig.share(), mq_int)
+
+    var mac_modes = JsVal.of_array()
+    var mqi = 1
+    while mqi < mq_box.arr_len() {
+        mac_modes.arr_push(mq_box.arr_get(mqi))
+        mqi = mqi + 1
+    }
+    var shown_ids = JsVal.of_array()
+    var si = 0
+    while si < shown.arr_len() {
+        shown_ids.arr_push(shown.arr_get(si).prop_own_value(JsKey.str("id")))
+        si = si + 1
+    }
+
+    var op_log = JsVal.of_array()
+    var op_cb JsCallable = LogRunnerFn { log: op_log.share(), mode: 8, abort_ctrl: ctrl.share() }
+    var op_run = register_js_function("op_run", 4, false, JsVal.of_undefined(), op_cb)
+    var op_int = JsVal.of_object()
+    op_int.set_str("platform", JsVal.of_str("darwin"))
+    op_int.set_str("run", op_run)
+    open_native_file_application("/w/doc.md", "/a/DupV1.app", sig.share(), op_int.share())
+
+    var unreg_msg = ""
+    try {
+        open_native_file_application("/w/doc.md", "/a/Unregistered.app", sig.share(), op_int)
+    } catch ue {
+        unreg_msg = strip_error_prefix(ue.to(Str))
+    }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("mac_modes", mac_modes)
+    p1.set_str("shown_ids", shown_ids)
+    p1.set_str("launch_last_args", op_log.arr_get(1).arr_get(1))
+    p1.set_str("unreg_msg", JsVal.of_str(unreg_msg))
+    emit_trace(c, 1, "macos_dedupe_and_registered_launch_validation", p1)
+
+    var ps_state = JsVal.of_object()
+    var ps_cb JsCallable = WinPsInspectFn { state: ps_state.share() }
+    var ps_run = register_js_function("ps_run", 4, false, JsVal.of_undefined(), ps_cb)
+    var ps_int = make_facts("linux", "WSL_DISTRO_NAME", "Ubuntu", "")
+    ps_int.set_str("run", ps_run)
+    open_native_file_application("/mnt/c/音频.mp3", "App.Player", sig.share(), ps_int)
+
+    var sp = ps_state.prop_own_value(JsKey.str("script_path")).as_str()
+    var ps_cleaned = sp != "" && !(nc_fs_exists(sp.clone()))
+    var ps_flags = JsVal.of_array()
+    ps_flags.arr_push(ps_state.prop_own_value(JsKey.str("has_bom")))
+    ps_flags.arr_push(ps_state.prop_own_value(JsKey.str("has_path")))
+    ps_flags.arr_push(ps_state.prop_own_value(JsKey.str("has_app")))
+    ps_flags.arr_push(ps_state.prop_own_value(JsKey.str("has_open")))
+    ps_flags.arr_push(JsVal.of_bool(ps_cleaned))
+
+    var unsup_apps = native_file_applications("/f.mp3", sig, make_facts("freebsd", "", "", ""))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("ps_arg_prefix", ps_state.prop_own_value(JsKey.str("prefix")))
+    p2.set_str("ps_ends_associations", JsVal.of_bool(ends_with_exact(sp, "associations.ps1")))
+    p2.set_str("ps_flags", ps_flags)
+    p2.set_str("unsupported_len", JsVal.of_int(unsup_apps.arr_len()))
+    emit_trace(c, 2, "windows_powershell_bom_base64_and_cleanup", p2)
+
+    nc_fs_reset()
+    emit_case_pass(c)
+}
+
+fn main() void {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+}

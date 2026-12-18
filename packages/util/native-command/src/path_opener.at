@@ -1,0 +1,693 @@
+// Pure Auto `@deepseek-ai/dsh-native-command/path-opener` mirrored from
+// `packages/util/native-command/src/path-opener.ts` (blob abd9bcba4205fb6c48a3635d57c1941890fba4e2)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.invoke_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use host_environment.host_default_env
+use host_environment.host_default_platform
+use host_environment.is_wsl
+use runner.call_native_runner
+use runner.nc_throw_if_aborted
+
+const JS_UNDEFINED int = 0
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_OBJECT int = 6
+
+/// Type wrapper for `PathOpenerRunner`.
+pub type PathOpenerRunner {
+    pub fn_val JsVal
+}
+
+/// Type wrapper for `PathOpenerInternals`.
+pub type PathOpenerInternals {
+    pub raw JsVal
+}
+
+/// Discriminated string wrapper for `NativeFileManager` (`'finder' | 'explorer' | 'directory'`).
+pub type NativeFileManager {
+    pub value Str
+}
+
+fn present_str(v JsVal) bool {
+    return v.tag() == JS_STR && v.as_str() != ""
+}
+
+fn resolve_platform(internals JsVal) Str {
+    if internals.tag() == JS_OBJECT {
+        var pv = internals.prop_own_value(JsKey.str("platform"))
+        if pv.tag() == JS_STR {
+            return pv.as_str()
+        }
+    }
+    return host_default_platform()
+}
+
+fn resolve_env(internals JsVal) JsVal {
+    if internals.tag() == JS_OBJECT {
+        var ev = internals.prop_own_value(JsKey.str("env"))
+        if ev.tag() == JS_OBJECT {
+            return ev
+        }
+    }
+    return host_default_env()
+}
+
+fn resolve_runner(internals JsVal) JsVal {
+    if internals.tag() == JS_OBJECT {
+        return internals.prop_own_value(JsKey.str("run"))
+    }
+    return JsVal.of_undefined()
+}
+
+fn is_browser_document(p Str) bool {
+    var lower = p.to_lower()
+    // Match extname in the final path component
+    var n = lower.len()
+    var slash = -1
+    var dot = -1
+    var i = 0
+    while i < n {
+        var c = lower.char_at(i).to_codepoint()
+        if c == 47 || c == 92 {
+            slash = i
+            dot = -1
+        } else if c == 46 {
+            dot = i
+        }
+        i = i + 1
+    }
+    if dot <= slash || dot < 0 {
+        return false
+    }
+    var suffix = lower.slice(dot, n).to(Str)
+    return suffix == ".html" || suffix == ".htm" || suffix == ".xhtml" || suffix == ".svg"
+}
+
+fn path_dirname(p Str) Str {
+    if p == "" {
+        return "."
+    }
+    var n = p.len()
+    var end = n
+    while end > 1 && p.char_at(end - 1).to_codepoint() == 47 {
+        end = end - 1
+    }
+    var i = end - 1
+    var found = -1
+    while i >= 0 && found < 0 {
+        if p.char_at(i).to_codepoint() == 47 {
+            found = i
+        } else {
+            i = i - 1
+        }
+    }
+    if found < 0 {
+        return "."
+    }
+    if found == 0 {
+        return "/"
+    }
+    return p.slice(0, found).to(Str)
+}
+
+fn hex_upper_digit(n int) Str {
+    if n < 10 {
+        return char.from_codepoint(48 + n).to(Str)
+    }
+    return char.from_codepoint(65 + (n - 10)).to(Str)
+}
+
+fn pct_encode_byte(b int) Str {
+    return "%" + hex_upper_digit((b / 16) % 16) + hex_upper_digit(b % 16)
+}
+
+fn is_url_segment_safe_ascii(c int) bool {
+    // Unencoded path ASCII characters produced by Node `pathToFileURL` minus `,` and `=`
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+        return true
+    }
+    // '-', '_', '.', '!', '~', '*', '\'', '(', ')', '&', '+', '$', ';', '@', ':'
+    if c == 45 || c == 95 || c == 46 || c == 33 || c == 126 || c == 42 || c == 39 || c == 40 || c == 41 {
+        return true
+    }
+    if c == 38 || c == 43 || c == 36 || c == 59 || c == 64 || c == 58 {
+        return true
+    }
+    return false
+}
+
+fn encode_explorer_segment(seg Str) Str {
+    var out = ""
+    var i = 0
+    var n = seg.len()
+    while i < n {
+        var cp = seg.char_at(i).to_codepoint()
+        if cp < 128 {
+            if is_url_segment_safe_ascii(cp) {
+                out = out + char.from_codepoint(cp).to(Str)
+            } else {
+                out = out + pct_encode_byte(cp)
+            }
+        } else {
+            // Preserve non-ASCII literal characters as decoded from Node UTF-8 escapes
+            out = out + char.from_codepoint(cp).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn is_ascii_alpha(c int) bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn is_sep(c int) bool {
+    return c == 47 || c == 92
+}
+
+/// Encode one Windows path as Explorer receives intact (`explorerTarget`).
+pub fn explorer_target(windows_path Str) Str {
+    var raw = windows_path.clone()
+    // Strip `\\?\UNC\` -> `\\` and `\\?\` -> ``
+    if raw.len() >= 8 && raw.slice(0, 8).to(Str).to_upper() == "\\\\?\\UNC\\" {
+        raw = "\\\\" + raw.slice(8, raw.len()).to(Str)
+    } else if raw.len() >= 4 && raw.slice(0, 4).to(Str) == "\\\\?\\" {
+        raw = raw.slice(4, raw.len()).to(Str)
+    }
+
+    var n = raw.len()
+    var trailing = n > 0 && is_sep(raw.char_at(n - 1).to_codepoint())
+    var unc = n >= 2 && is_sep(raw.char_at(0).to_codepoint()) && is_sep(raw.char_at(1).to_codepoint())
+
+    if unc {
+        var pos = 2
+        while pos < n && is_sep(raw.char_at(pos).to_codepoint()) {
+            pos = pos + 1
+        }
+        var rest = raw.slice(pos, n).to(Str)
+        var parts = List<Str>.new()
+        var cur = ""
+        var i = 0
+        while i < rest.len() {
+            var ch = rest.char_at(i).to_codepoint()
+            if is_sep(ch) {
+                if cur != "" {
+                    parts.push(cur.move)
+                    cur = ""
+                }
+            } else {
+                cur = cur + char.from_codepoint(ch).to(Str)
+            }
+            i = i + 1
+        }
+        if cur != "" {
+            parts.push(cur.move)
+        }
+        var host = ""
+        if parts.len() > 0 {
+            host = parts.get(0).clone().to_lower()
+        }
+        var segs = List<Str>.new()
+        var j = 1
+        while j < parts.len() {
+            var s = parts.get(j).clone()
+            if s == ".." {
+                if segs.len() > 0 {
+                    var _rm = segs.remove(segs.len() - 1)
+                }
+            } else if s != "." && s != "" {
+                segs.push(s.move)
+            }
+            j = j + 1
+        }
+        var url = "file://" + host
+        if segs.len() == 0 {
+            url = url + "/"
+        } else {
+            var k = 0
+            while k < segs.len() {
+                url = url + "/" + encode_explorer_segment(segs.get(k).clone())
+                k = k + 1
+            }
+            if trailing {
+                url = url + "/"
+            }
+        }
+        return url
+    }
+
+    var drive = ""
+    var idx = 0
+    if n >= 2 && is_ascii_alpha(raw.char_at(0).to_codepoint()) && raw.char_at(1).to_codepoint() == 58 {
+        drive = raw.slice(0, 1).to(Str).to_upper()
+        idx = 2
+    }
+    var segs2 = List<Str>.new()
+    var cur2 = ""
+    while idx < n {
+        var ch2 = raw.char_at(idx).to_codepoint()
+        if is_sep(ch2) {
+            if cur2 == ".." {
+                if segs2.len() > 0 {
+                    var _rm2 = segs2.remove(segs2.len() - 1)
+                }
+            } else if cur2 != "." && cur2 != "" {
+                segs2.push(cur2.move)
+            }
+            cur2 = ""
+        } else {
+            cur2 = cur2 + char.from_codepoint(ch2).to(Str)
+        }
+        idx = idx + 1
+    }
+    if cur2 == ".." {
+        if segs2.len() > 0 {
+            var _rm3 = segs2.remove(segs2.len() - 1)
+        }
+    } else if cur2 != "." && cur2 != "" {
+        segs2.push(cur2.move)
+    }
+
+    var out = "file:///"
+    if drive != "" {
+        out = out + drive + ":"
+        if segs2.len() == 0 {
+            return out + "/"
+        }
+    } else if segs2.len() == 0 {
+        return out
+    }
+    var sidx = 0
+    while sidx < segs2.len() {
+        out = out + "/" + encode_explorer_segment(segs2.get(sidx).clone())
+        sidx = sidx + 1
+    }
+    if trailing {
+        out = out + "/"
+    }
+    return out
+}
+
+fn find_substr_from(s Str, pat Str, start int) int {
+    if pat.len() == 0 {
+        return start
+    }
+    if s.len() < start + pat.len() {
+        return -1
+    }
+    var i = start
+    var limit = s.len() - pat.len()
+    while i <= limit {
+        if s.slice(i, i + pat.len()).to(Str) == pat {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn strip_preferred_versions(plist Str) Str {
+    // Remove `LSHandlerPreferredVersions = { ... };`
+    var cur = plist.clone()
+    var done = false
+    while !done {
+        var pos = find_substr_from(cur.clone(), "LSHandlerPreferredVersions", 0)
+        if pos < 0 {
+            done = true
+        } else {
+            var eq = pos + 26
+            while eq < cur.len() && (cur.char_at(eq).to_codepoint() == 32 || cur.char_at(eq).to_codepoint() == 9 || cur.char_at(eq).to_codepoint() == 10 || cur.char_at(eq).to_codepoint() == 13) {
+                eq = eq + 1
+            }
+            if eq >= cur.len() || cur.char_at(eq).to_codepoint() != 61 {
+                done = true
+            } else {
+                var lb = eq + 1
+                while lb < cur.len() && (cur.char_at(lb).to_codepoint() == 32 || cur.char_at(lb).to_codepoint() == 9 || cur.char_at(lb).to_codepoint() == 10 || cur.char_at(lb).to_codepoint() == 13) {
+                    lb = lb + 1
+                }
+                if lb >= cur.len() || cur.char_at(lb).to_codepoint() != 123 {
+                    done = true
+                } else {
+                    var rb = lb + 1
+                    while rb < cur.len() && cur.char_at(rb).to_codepoint() != 125 {
+                        rb = rb + 1
+                    }
+                    if rb + 1 < cur.len() && cur.char_at(rb + 1).to_codepoint() == 59 {
+                        cur = cur.slice(0, pos).to(Str) + cur.slice(rb + 2, cur.len()).to(Str)
+                    } else {
+                        done = true
+                    }
+                }
+            }
+        }
+    }
+    return cur
+}
+
+fn is_bundle_id_char(c int) bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 45
+}
+
+fn plist_block_field(block Str, field_name Str) Str {
+    var p = find_substr_from(block.clone(), field_name.clone(), 0)
+    if p < 0 {
+        return ""
+    }
+    var i = p + field_name.len()
+    var n = block.len()
+    while i < n && (block.char_at(i).to_codepoint() == 32 || block.char_at(i).to_codepoint() == 9 || block.char_at(i).to_codepoint() == 10 || block.char_at(i).to_codepoint() == 13) {
+        i = i + 1
+    }
+    if i >= n || block.char_at(i).to_codepoint() != 61 {
+        return ""
+    }
+    i = i + 1
+    while i < n && (block.char_at(i).to_codepoint() == 32 || block.char_at(i).to_codepoint() == 9 || block.char_at(i).to_codepoint() == 10 || block.char_at(i).to_codepoint() == 13) {
+        i = i + 1
+    }
+    var quoted = i < n && block.char_at(i).to_codepoint() == 34
+    if quoted {
+        i = i + 1
+    }
+    var start = i
+    while i < n && is_bundle_id_char(block.char_at(i).to_codepoint()) {
+        i = i + 1
+    }
+    var val = block.slice(start, i).to(Str)
+    if quoted {
+        if i >= n || block.char_at(i).to_codepoint() != 34 {
+            return ""
+        }
+        i = i + 1
+    }
+    if i >= n || block.char_at(i).to_codepoint() != 59 {
+        return ""
+    }
+    return val
+}
+
+/// Extract macOS LaunchServices bundle id registered for `https` (`macBundleForHttps`).
+fn mac_bundle_for_https(plist Str) JsVal {
+    var stripped = strip_preferred_versions(plist)
+    var i = 0
+    var n = stripped.len()
+    while i < n {
+        if stripped.char_at(i).to_codepoint() == 123 {
+            var j = i + 1
+            var valid_inner = true
+            while j < n && valid_inner && stripped.char_at(j).to_codepoint() != 125 {
+                if stripped.char_at(j).to_codepoint() == 123 {
+                    valid_inner = false
+                } else {
+                    j = j + 1
+                }
+            }
+            if valid_inner && j < n && stripped.char_at(j).to_codepoint() == 125 {
+                var block = stripped.slice(i, j + 1).to(Str)
+                if plist_block_field(block.clone(), "LSHandlerURLScheme") == "https" {
+                    var role = plist_block_field(block, "LSHandlerRoleAll")
+                    if role != "" {
+                        return JsVal.of_str(role)
+                    }
+                    return JsVal.of_undefined()
+                }
+                i = j + 1
+            } else {
+                i = i + 1
+            }
+        } else {
+            i = i + 1
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn make_args1(a Str) JsVal {
+    var xs = JsVal.of_array()
+    xs.arr_push(JsVal.of_str(a))
+    return xs
+}
+
+fn make_args2(a Str, b Str) JsVal {
+    var xs = JsVal.of_array()
+    xs.arr_push(JsVal.of_str(a))
+    xs.arr_push(JsVal.of_str(b))
+    return xs
+}
+
+fn make_args3(a Str, b Str, c Str) JsVal {
+    var xs = JsVal.of_array()
+    xs.arr_push(JsVal.of_str(a))
+    xs.arr_push(JsVal.of_str(b))
+    xs.arr_push(JsVal.of_str(c))
+    return xs
+}
+
+fn run_explorer(args JsVal, signal JsVal, run JsVal) void {
+    var ok = true
+    var caught = JsVal.of_undefined()
+    var caught_msg = ""
+    try {
+        var _r = call_native_runner(run, "explorer.exe", args, signal.share(), "visible")
+    } catch e {
+        ok = false
+        caught_msg = e.to(Str)
+        caught = take_thrown_val(caught_msg.clone())
+    }
+    if ok {
+        return
+    }
+    nc_throw_if_aborted(signal)
+    if caught.tag() == JS_OBJECT && caught.has_prop(JsKey.str("code")) {
+        var code = caught.prop_own_value(JsKey.str("code"))
+        if code.tag() == JS_INT && code.as_int() == 1 {
+            return
+        }
+    }
+    if caught.tag() == JS_OBJECT {
+        throw_js_val(caught)
+    } else if caught.tag() == JS_STR {
+        throw_plain_error("Error", caught.as_str())
+    }
+    throw_plain_error("Error", caught_msg)
+}
+
+fn open_in_browser(path Str, signal JsVal, platform Str, run JsVal, env JsVal) bool {
+    if platform == "darwin" {
+        var ok = true
+        var res = JsVal.of_undefined()
+        try {
+            res = call_native_runner(
+                run.share(),
+                "defaults",
+                make_args2("read", "com.apple.LaunchServices/com.apple.launchservices.secure"),
+                signal.share(),
+                "hidden",
+            )
+        } catch _e {
+            ok = false
+        }
+        if !ok {
+            return false
+        }
+        var plist_str = ""
+        if res.tag() == JS_OBJECT {
+            var sv = res.prop_own_value(JsKey.str("stdout"))
+            if sv.tag() == JS_STR {
+                plist_str = sv.as_str()
+            }
+        }
+        var bundle = mac_bundle_for_https(plist_str)
+        if bundle.tag() != JS_STR {
+            return false
+        }
+        var _r2 = call_native_runner(run, "open", make_args3("-b", bundle.as_str(), path), signal, "hidden")
+        return true
+    }
+    if platform == "linux" {
+        if env.tag() != JS_OBJECT {
+            return false
+        }
+        var bv = env.prop_own_value(JsKey.str("BROWSER"))
+        if bv.tag() != JS_STR || bv.as_str() == "" {
+            return false
+        }
+        var _r3 = call_native_runner(run, bv.as_str(), make_args1(path), signal, "hidden")
+        return true
+    }
+    return false
+}
+
+fn strip_trailing_newlines(s Str) Str {
+    var end = s.len()
+    while end > 0 {
+        var c = s.char_at(end - 1).to_codepoint()
+        if c == 10 || c == 13 {
+            end = end - 1
+        } else {
+            return s.slice(0, end).to(Str)
+        }
+    }
+    return ""
+}
+
+fn translate_wsl_path(path Str, signal JsVal, run JsVal) Str {
+    var res = call_native_runner(run, "wslpath", make_args2("-w", path), signal.share(), "hidden")
+    nc_throw_if_aborted(signal)
+    var out = ""
+    if res.tag() == JS_OBJECT {
+        var sv = res.prop_own_value(JsKey.str("stdout"))
+        if sv.tag() == JS_STR {
+            out = strip_trailing_newlines(sv.as_str())
+        }
+    }
+    if out == "" {
+        throw_plain_error("Error", "wslpath returned no Windows path")
+    }
+    return out
+}
+
+fn open_windows_path(path Str, signal JsVal, run JsVal) void {
+    run_explorer(make_args1(explorer_target(path)), signal, run)
+}
+
+fn open_wsl_path(path Str, signal JsVal, run JsVal) void {
+    var win_path = translate_wsl_path(path, signal.share(), run.share())
+    open_windows_path(win_path, signal, run)
+}
+
+fn open_native_path_with_intent(path Str, signal JsVal, intent Str, internals JsVal) void {
+    var platform = resolve_platform(internals.share())
+    var run = resolve_runner(internals.share())
+    var env = resolve_env(internals.share())
+    var wsl = platform == "linux" && is_wsl(internals)
+
+    if !wsl && intent == "default" && is_browser_document(path.clone()) {
+        if open_in_browser(path.clone(), signal.share(), platform.clone(), run.share(), env) {
+            return
+        }
+    }
+
+    if platform == "darwin" {
+        var args = make_args1(path)
+        if intent == "text-editor" {
+            args = make_args2("-t", path)
+        }
+        var _r = call_native_runner(run, "open", args, signal, "hidden")
+        return
+    }
+
+    if platform == "win32" {
+        open_windows_path(path, signal, run)
+        return
+    }
+
+    if platform == "linux" {
+        if wsl {
+            open_wsl_path(path, signal, run)
+            return
+        }
+        var _r2 = call_native_runner(run, "xdg-open", make_args1(path), signal, "hidden")
+        return
+    }
+
+    throw_plain_error("Error", "native path opener is unsupported on " + platform)
+}
+
+/// Whether `openNativePath` plausibly reaches a desktop on this host (`canOpenNativePath`).
+pub fn can_open_native_path(internals JsVal) bool {
+    var platform = resolve_platform(internals.share())
+    if platform == "darwin" || platform == "win32" {
+        return true
+    }
+    if platform != "linux" {
+        return false
+    }
+    var env = resolve_env(internals.share())
+    if is_wsl(internals) {
+        return true
+    }
+    if env.tag() == JS_OBJECT {
+        if present_str(env.prop_own_value(JsKey.str("DISPLAY"))) || present_str(env.prop_own_value(JsKey.str("WAYLAND_DISPLAY"))) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Open a path with the OS default application or default browser (`openNativePath`).
+pub fn open_native_path(path Str, signal JsVal, internals JsVal) void {
+    open_native_path_with_intent(path, signal, "default", internals)
+}
+
+/// Open a path through its file-type association, including HTML and SVG (`openNativeAssociatedPath`).
+pub fn open_native_associated_path(path Str, signal JsVal, internals JsVal) void {
+    open_native_path_with_intent(path, signal, "association", internals)
+}
+
+/// Open a text document for editing (`openNativeTextFile`).
+pub fn open_native_text_file(path Str, signal JsVal, internals JsVal) void {
+    open_native_path_with_intent(path, signal, "text-editor", internals)
+}
+
+/// Identify the native file-manager action (`nativeFileManager`).
+pub fn native_file_manager(internals JsVal) JsVal {
+    var platform = resolve_platform(internals.share())
+    if platform == "darwin" {
+        return JsVal.of_str("finder")
+    }
+    if platform == "win32" || (platform == "linux" && is_wsl(internals)) {
+        return JsVal.of_str("explorer")
+    }
+    if platform == "linux" {
+        return JsVal.of_str("directory")
+    }
+    return JsVal.of_null()
+}
+
+/// Reveal a file in Finder/Explorer or open its parent directory on Linux (`revealNativePath`).
+pub fn reveal_native_path(path Str, signal JsVal, internals JsVal) void {
+    nc_throw_if_aborted(signal.share())
+    var platform = resolve_platform(internals.share())
+    var run = resolve_runner(internals.share())
+    var merged = JsVal.of_object()
+    merged.set_str("platform", JsVal.of_str(platform.clone()))
+    if internals.tag() == JS_OBJECT {
+        var rlv = internals.prop_own_value(JsKey.str("osRelease"))
+        if rlv.tag() == JS_STR {
+            merged.set_str("osRelease", rlv)
+        }
+        var ev = internals.prop_own_value(JsKey.str("env"))
+        if ev.tag() == JS_OBJECT {
+            merged.set_str("env", ev)
+        }
+    }
+    var manager_v = native_file_manager(merged)
+    if manager_v.tag() == JS_STR {
+        var m = manager_v.as_str()
+        if m == "finder" {
+            var _r = call_native_runner(run, "open", make_args2("-R", path), signal, "hidden")
+            return
+        }
+        if m == "explorer" {
+            var win_path = path.clone()
+            if platform == "linux" {
+                win_path = translate_wsl_path(path, signal.share(), run.share())
+            }
+            run_explorer(make_args2("/select,", explorer_target(win_path)), signal, run)
+            return
+        }
+        if m == "directory" {
+            var _r2 = call_native_runner(run, "xdg-open", make_args1(path_dirname(path)), signal, "hidden")
+            return
+        }
+    }
+    throw_plain_error("Error", "native file manager is unsupported on " + platform)
+}

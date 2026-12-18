@@ -1,0 +1,150 @@
+// Pure Auto `@deepseek-ai/dsh-native-command/host-environment` mirrored from
+// `packages/util/native-command/src/host-environment.ts` (blob 39448b42b5c235926e1a99c023fe2007f92f6b45)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Ambient platform, kernel release, and environment markers live in an injectable
+// host table (`set_host_environment_defaults` / `reset_host_environment_defaults`) so
+// pure Auto tests exercise exact cross-platform detection without native OS probes.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_OBJECT int = 6
+
+var _host_platform Str = "win32"
+var _host_os_release Str = "10.0.22631"
+var _host_homedir Str = "/home/user"
+var _host_tmpdir Str = "/tmp"
+var _host_env_keys List<Str> = List<Str>.new()
+var _host_env_vals List<Str> = List<Str>.new()
+
+/// Injectable process and kernel facts (`HostEnvironmentFacts`).
+pub type HostEnvironmentFacts {
+    pub raw JsVal
+
+    static fn of(v JsVal) HostEnvironmentFacts {
+        return HostEnvironmentFacts { raw: v }
+    }
+}
+
+/// Configure ambient host defaults used when `facts` / `internals` omit fields.
+pub fn set_host_environment_defaults(
+    platform Str,
+    os_release Str,
+    homedir_val Str,
+    tmpdir_val Str,
+    env_obj JsVal,
+) void {
+    _host_platform = platform.clone()
+    _host_os_release = os_release.clone()
+    _host_homedir = homedir_val.clone()
+    _host_tmpdir = tmpdir_val.clone()
+    _host_env_keys = List<Str>.new()
+    _host_env_vals = List<Str>.new()
+    if env_obj.tag() == JS_OBJECT {
+        var ks = env_obj.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            var v = env_obj.prop_own_value(JsKey.str(k.clone()))
+            if v.tag() == JS_STR {
+                _host_env_keys.push(k.move)
+                _host_env_vals.push(v.as_str())
+            }
+            i = i + 1
+        }
+    }
+}
+
+/// Restore ambient host defaults.
+pub fn reset_host_environment_defaults() void {
+    set_host_environment_defaults("win32", "10.0.22631", "/home/user", "/tmp", JsVal.of_object())
+}
+
+pub fn host_default_platform() Str {
+    return _host_platform.clone()
+}
+
+pub fn host_default_os_release() Str {
+    return _host_os_release.clone()
+}
+
+pub fn host_default_homedir() Str {
+    return _host_homedir.clone()
+}
+
+pub fn host_default_tmpdir() Str {
+    return _host_tmpdir.clone()
+}
+
+pub fn host_default_env() JsVal {
+    var obj = JsVal.of_object()
+    var i = 0
+    while i < _host_env_keys.len() {
+        obj.set_str(_host_env_keys.get(i).clone(), JsVal.of_str(_host_env_vals.get(i).clone()))
+        i = i + 1
+    }
+    return obj
+}
+
+fn contains_ci(haystack Str, needle Str) bool {
+    var h = haystack.to_lower()
+    var n = needle.to_lower()
+    if n.len() == 0 {
+        return true
+    }
+    if h.len() < n.len() {
+        return false
+    }
+    var i = 0
+    var limit = h.len() - n.len()
+    while i <= limit {
+        if h.slice(i, i + n.len()).to(Str) == n {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn env_has_non_empty(env JsVal, key Str) bool {
+    if env.tag() != JS_OBJECT {
+        return false
+    }
+    var v = env.prop_own_value(JsKey.str(key))
+    return v.tag() == JS_STR && v.as_str() != ""
+}
+
+/// Identify a Linux process running under Windows Subsystem for Linux (`isWsl`).
+pub fn is_wsl(facts JsVal) bool {
+    var platform = host_default_platform()
+    if facts.tag() == JS_OBJECT {
+        var pv = facts.prop_own_value(JsKey.str("platform"))
+        if pv.tag() == JS_STR {
+            platform = pv.as_str()
+        }
+    }
+    if platform != "linux" {
+        return false
+    }
+    var env = host_default_env()
+    if facts.tag() == JS_OBJECT {
+        var ev = facts.prop_own_value(JsKey.str("env"))
+        if ev.tag() == JS_OBJECT {
+            env = ev
+        }
+    }
+    if env_has_non_empty(env.share(), "WSL_DISTRO_NAME") || env_has_non_empty(env, "WSL_INTEROP") {
+        return true
+    }
+    var rel = host_default_os_release()
+    if facts.tag() == JS_OBJECT {
+        var rv = facts.prop_own_value(JsKey.str("osRelease"))
+        if rv.tag() == JS_STR {
+            rel = rv.as_str()
+        }
+    }
+    return contains_ci(rel, "microsoft")
+}

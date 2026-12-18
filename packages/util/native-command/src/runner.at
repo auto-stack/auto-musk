@@ -1,0 +1,166 @@
+// Pure Auto `@deepseek-ai/dsh-native-command/runner` mirrored from
+// `packages/util/native-command/src/runner.ts` (blob a362176e980c86cb468b5c4bf5b0a35805101654)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Default shell-free command execution is modeled via an injectable runner hook
+// (`set_default_native_runner` / `reset_default_native_runner`) and pure Auto `AbortSignal`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.invoke_js_function
+use cordis.index.new_error_with_stack
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+
+/// Testable command boundary (`NativeCommandRunner`).
+pub type NativeCommandRunner {
+    pub fn_val JsVal
+
+    static fn of(v JsVal) NativeCommandRunner {
+        return NativeCommandRunner { fn_val: v }
+    }
+}
+
+var _has_default_runner bool = false
+var _default_runners List<JsVal> = List<JsVal>.new()
+
+/// Install the default native command runner used when callers omit `internals.run`.
+pub fn set_default_native_runner(fn_val JsVal) void {
+    _has_default_runner = fn_val.tag() == JS_FUNC
+    _default_runners = List<JsVal>.new()
+    if _has_default_runner {
+        _default_runners.push(fn_val.share())
+    }
+}
+
+/// Clear the injected default native command runner.
+pub fn reset_default_native_runner() void {
+    _has_default_runner = false
+    _default_runners = List<JsVal>.new()
+}
+
+type NcAbortThrowFn as JsCallable {
+    sig JsVal
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = NcAbortThrowFn { sig: .sig.share() }
+        return c
+    }
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        if .sig.prop_own_value(JsKey.str("aborted")).as_bool() {
+            var reason = .sig.prop_own_value(JsKey.str("reason"))
+            var msg = "The operation was aborted"
+            if reason.tag() == JS_STR {
+                msg = reason.as_str()
+            }
+            var err = new_error_with_stack(msg, "")
+            err.set_str("name", JsVal.of_str("AbortError"))
+            err.set_str("code", JsVal.of_str("ABORT_ERR"))
+            throw_js_val(err)
+        }
+        return JsVal.of_undefined()
+    }
+}
+
+/// Create a fresh virtual `AbortController` (`{ signal }`).
+pub fn nc_make_abort_controller() JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("reason", JsVal.of_str("The operation was aborted"))
+    sig.set_str("name", JsVal.of_str("AbortError"))
+    var throw_cb JsCallable = NcAbortThrowFn { sig: sig.share() }
+    sig.set_str("throwIfAborted", register_js_function("throwIfAborted", 0, false, JsVal.of_undefined(), throw_cb))
+    var ctrl = JsVal.of_object()
+    ctrl.set_str("signal", sig)
+    return ctrl
+}
+
+/// Abort a controller created via `nc_make_abort_controller`.
+pub fn nc_abort(ctrl JsVal, reason JsVal) void {
+    var sig = ctrl.prop_own_value(JsKey.str("signal"))
+    sig.set_str("aborted", JsVal.of_bool(true))
+    if reason.tag() != JS_UNDEFINED {
+        sig.set_str("reason", reason)
+    }
+}
+
+/// Enforce `signal.throwIfAborted()` cleanly on either JS-like signal objects or unset values.
+pub fn nc_throw_if_aborted(signal JsVal) void {
+    if signal.tag() != JS_OBJECT {
+        return
+    }
+    var fn_v = signal.prop_own_value(JsKey.str("throwIfAborted"))
+    if fn_v.tag() == JS_FUNC {
+        var _u = invoke_js_function(fn_v, signal, List<JsVal>.new())
+        return
+    }
+    if signal.prop_own_value(JsKey.str("aborted")).as_bool() {
+        var reason = signal.prop_own_value(JsKey.str("reason"))
+        var msg = "The operation was aborted"
+        if reason.tag() == JS_STR {
+            msg = reason.as_str()
+        }
+        var err = new_error_with_stack(msg, "")
+        err.set_str("name", JsVal.of_str("AbortError"))
+        err.set_str("code", JsVal.of_str("ABORT_ERR"))
+        throw_js_val(err)
+    }
+}
+
+/// Default no-shell command runner mirroring `runNativeCommand`.
+pub fn run_native_command(command Str, args JsVal, signal JsVal, window Str) JsVal {
+    nc_throw_if_aborted(signal.share())
+    if !_has_default_runner {
+        var out = JsVal.of_object()
+        out.set_str("stdout", JsVal.of_str(""))
+        out.set_str("stderr", JsVal.of_str(""))
+        return out
+    }
+    var ok = true
+    var res = JsVal.of_undefined()
+    var caught = JsVal.of_undefined()
+    var caught_msg = ""
+    try {
+        var call_args = List<JsVal>.new()
+        call_args.push(JsVal.of_str(command.clone()))
+        call_args.push(args.share())
+        call_args.push(signal.share())
+        call_args.push(JsVal.of_str(window.clone()))
+        res = invoke_js_function(_default_runners.get(0).share(), JsVal.of_undefined(), call_args)
+    } catch e {
+        ok = false
+        caught_msg = e.to(Str)
+        caught = take_thrown_val(caught_msg.clone())
+    }
+    if !ok {
+        if caught.tag() == JS_OBJECT {
+            throw_js_val(caught)
+        } else if caught.tag() == JS_STR {
+            throw_plain_error("Error", caught.as_str())
+        }
+        throw_plain_error("Error", caught_msg)
+    }
+    return res
+}
+
+/// Invoke an explicit `PathOpenerRunner` or fall back to `run_native_command`.
+pub fn call_native_runner(runner JsVal, command Str, args JsVal, signal JsVal, window Str) JsVal {
+    if runner.tag() == JS_FUNC {
+        var call_args = List<JsVal>.new()
+        call_args.push(JsVal.of_str(command))
+        call_args.push(args.share())
+        call_args.push(signal.share())
+        call_args.push(JsVal.of_str(window))
+        return invoke_js_function(runner, JsVal.of_undefined(), call_args)
+    }
+    return run_native_command(command, args, signal, window)
+}
