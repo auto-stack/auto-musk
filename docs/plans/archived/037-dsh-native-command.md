@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-037
-status: in_progress
+status: done
 feature_name: R3-B 启动前置本机命令与文件打开器（@deepseek-ai/dsh-native-command）
 author: [Antigravity]
 created_at: 2026-12-18
 updated_at: 2026-12-18
 plan_revision: 1
-current_step: 1
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -40,7 +40,7 @@ R3-B 第五片，按冻结基线 `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1
   - `file_applications_linux.at`：`linux_file_applications`（GIO content-type 与 mime 默认/列表去重、嵌套 `.desktop` 查找、locale 回退、图标读取与 base64 data URL 编码）。
   - `file_applications_windows.at`：`windows_file_applications`（Base64 UTF-8 编码、带 UTF-8 BOM 临时 `.ps1` 生成与 `WINDOWS_ASSOCIATIONS` C# 源码、`powershell.exe -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File` 与退出强制清理临时目录）。
   - `file_applications.at`：`native_file_applications`、`open_native_file_application`（WSL 转交、macOS JXA 查找与 bundle+name `default`/数字版本去重、未去重全列表发射校验）。
-  - `index.at`：纯 `pub use` 包桶重导出全部 17 项公开符号。
+  - `index.at`：纯 `pub use` 包桶重导出全部 19 项公开符号。
 - 更新 `upstream/dsh.lock`（`[leaves."037"]` + 8 条 `scc_peer_sources`）、新增 9 份 TOML 映射、扩展 `tools/dsh/verify.py`（`PLAN_SPECS["037"]`）、新增 `tools/dsh/probes/native-command{,-types}.ts`、`packages/util/native-command/tests/native_command.spec.at` 与 `tests/test_dsh_037_native_command.py`。
 
 ## 2. 架构方案
@@ -90,9 +90,9 @@ python -B -m unittest -v tests/test_dsh_037_native_command.py
 ## 8. 执行步骤
 
 - [x] **T-01**: 建立 `musk-037` worktree、编写 `docs/plans/037-dsh-native-command.md` 并更新路线新增 `PLAN-037`
-- [ ] **T-02**: 实现纯 Auto `packages/util/native-command/`（`pac.at` 与 9 份 `src/*.at` 模块）
-- [ ] **T-03**: 更新 `upstream/dsh.lock` 与 `tools/dsh/verify.py`（`PLAN_SPECS["037"]`），编写 9 份 TOML 映射、双端探针、`native_command.spec.at` 与 `test_dsh_037_native_command.py`
-- [ ] **T-04**: 运行 `check-source 037`、`compare 037`（`95/95` Win32 Vitest + `8` traces）与全套单测修复至全绿（`4/4 OK`）
-- [ ] **T-05**: 运行 V-05 回归（`010`/`022`/`027`/`036`/`011` 全绿）、`wt-guard` 与纯净性检查，提交 `plan-037-dev` 基线
-- [ ] **T-06**: 执行独立复审并产出 `docs/reviews/037-dsh-native-command.md`（`VERDICT: PASS`，`blocking_findings: 0`）
-- [ ] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
+- [x] **T-02**: 实现纯 Auto `packages/util/native-command/`（`pac.at` 与 9 份 `src/*.at` 模块）
+- [x] **T-03**: 更新 `upstream/dsh.lock` 与 `tools/dsh/verify.py`（`PLAN_SPECS["037"]`），编写 9 份 TOML 映射、双端探针、`native_command.spec.at` 与 `test_dsh_037_native_command.py`
+- [x] **T-04**: 运行 `check-source 037`、`compare 037`（`95/95` Win32 Vitest + `8` traces）与全套单测修复至全绿（`4/4 OK`）
+- [x] **T-05**: 运行 V-05 回归（`010`/`022`/`027`/`036`/`011` 全绿）、`wt-guard` 与纯净性检查，提交 `plan-037-dev` 基线
+- [x] **T-06**: 执行独立复审并产出 `docs/reviews/037-dsh-native-command.md`（`VERDICT: PASS`，`blocking_findings: 0`）
+- [x] **T-07**: 产出交付报告、更新 SD-01/Roadmap、归档计划、`wt-guard` + `rebase` + `--ff-only` 合入清理及主分支复验
