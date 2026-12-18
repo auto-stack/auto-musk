@@ -1,0 +1,690 @@
+// Pure Auto `@deepseek-ai/dsh-session-format` physical catalog & restorer mirrored from
+// `packages/session/session-format/src/catalog.ts` (blob b96b5a79c09a93e3d011d91276c3e80cb61f9244)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.invoke_js_function
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+
+use chain.create_session_format_chain
+use context.create_session_format_event_collector
+use error.is_session_format_unsupported_migration_error
+use error.session_format_error_create
+use error.session_format_error_detail
+use error.session_format_unsupported_migration_error_create
+use json.inspect_session_format_version
+use json.json_integers_equal
+use json.session_format_version
+use json.snapshot_session_format_header
+use json.validated_num_to_i64
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_ARRAY int = 5
+const TAG_FUNC int = 7
+
+const CAT_FN_REGULAR int = 0
+
+fn cat_i64_to_str(v i64) Str {
+    if v == 0i64 { return "0" }
+    var neg = v < 0i64
+    var cur i64 = v
+    if neg { cur = -v }
+    var out = ""
+    while cur > 0i64 {
+        var d i64 = cur % 10i64
+        out = char.from_codepoint(48 + d.to(int)).to(Str) + out
+        cur = cur / 10i64
+    }
+    if neg { return "-" + out }
+    return out
+}
+
+fn cat_collect_list(src JsVal) List<JsVal> {
+    var out = List<JsVal>.new()
+    if is_nullable(src) {
+        return out
+    }
+    if src.tag() == TAG_ARRAY {
+        var i = 0
+        var n = src.arr_len()
+        while i < n {
+            out.push(src.arr_get(i))
+            i = i + 1
+        }
+        return out
+    }
+    var iter_sym = JsSymbol.for_key("Symbol.iterator")
+    var has_iter bool = proxy_has(src.share(), JsKey.sym(iter_sym))
+    if has_iter {
+        var iter_fn = proxy_get(src.share(), JsKey.sym(JsSymbol.for_key("Symbol.iterator")), src.share())
+        if iter_fn.tag() == TAG_FUNC {
+            var it = invoke_js_function(iter_fn, src, List<JsVal>.new())
+            var next_fn = proxy_get(it.share(), JsKey.str("next"), it.share())
+            var guard = 0
+            while guard < 100000 {
+                var step = invoke_js_function(next_fn.share(), it.share(), List<JsVal>.new())
+                var done_v = proxy_get(step.share(), JsKey.str("done"), step.share())
+                if done_v.tag() == TAG_BOOL && done_v.as_bool() {
+                    break
+                }
+                var val_v = proxy_get(step.share(), JsKey.str("value"), step.share())
+                out.push(val_v.move)
+                guard = guard + 1
+            }
+        }
+    }
+    return out
+}
+
+fn clone_frozen_codec(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var k = keys.get(i).clone()
+        var v = proxy_get(src.share(), JsKey.str(k.clone()), src.share())
+        out.set_str(k, v)
+        i = i + 1
+    }
+    return out.freeze()
+}
+
+fn find_codec_by_ver(vers List<i64>, target i64) int {
+    var i = 0
+    var n = vers.len()
+    while i < n {
+        if vers.get(i) == target {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn malformed_header_result(target_version JsVal, err JsVal, has_stored bool, stored_version JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("status", JsVal.of_str("malformed"))
+    if has_stored {
+        out.set_str("storedVersion", stored_version)
+    }
+    out.set_str("targetVersion", target_version)
+    out.set_str("reason", JsVal.of_str(session_format_error_detail(err)))
+    return out.freeze()
+}
+
+fn catalog_read_header(state JsVal, header_value JsVal) JsVal {
+    var cur_ver_v = state.get_str("currentVersion")
+    var cur_ver_i i64 = validated_num_to_i64(cur_ver_v.share())
+    var stored_v = JsVal.of_undefined()
+    try {
+        stored_v = inspect_session_format_version(header_value.share())
+    } catch err {
+        return malformed_header_result(cur_ver_v, take_thrown_val(err), false, JsVal.of_undefined())
+    }
+
+    var stored_i i64 = validated_num_to_i64(stored_v.share())
+    if stored_i > cur_ver_i {
+        var out = JsVal.of_object()
+        out.set_str("status", JsVal.of_str("unsupported"))
+        out.set_str("storedVersion", stored_v)
+        out.set_str("targetVersion", cur_ver_v)
+        out.set_str(
+            "reason",
+            JsVal.of_str("stored Session uses newer format v" + cat_i64_to_str(stored_i) + "; this build writes v" + cat_i64_to_str(cur_ver_i))
+        )
+        return out.freeze()
+    }
+
+    var codecs = state.get_str("codecs")
+    var idx = stored_i.to(int)
+    var codec = JsVal.of_undefined()
+    if idx >= 0 && idx < codecs.arr_len() {
+        codec = codecs.arr_get(idx)
+    }
+    if codec.tag() == TAG_UNDEFINED {
+        var out2 = JsVal.of_object()
+        out2.set_str("status", JsVal.of_str("unsupported"))
+        out2.set_str("storedVersion", stored_v)
+        out2.set_str("targetVersion", cur_ver_v)
+        out2.set_str("reason", JsVal.of_str("this build has no Session format codec for v" + cat_i64_to_str(stored_i)))
+        return out2.freeze()
+    }
+
+    var migrated_header = JsVal.of_undefined()
+    try {
+        var dh_fn = proxy_get(codec.share(), JsKey.str("decodeHeader"), codec.share())
+        var dh_args = List<JsVal>.new()
+        dh_args.push(header_value.move)
+        var raw_decoded = invoke_js_function(dh_fn, codec, dh_args)
+        var decoded = snapshot_session_format_header(raw_decoded, "format v" + cat_i64_to_str(stored_i) + " header")
+        var chain = state.get_str("chain")
+        var mh_fn = proxy_get(chain.share(), JsKey.str("migrateHeader"), chain.share())
+        var mh_args = List<JsVal>.new()
+        mh_args.push(decoded.move)
+        migrated_header = invoke_js_function(mh_fn, chain, mh_args)
+    } catch m_err {
+        var ev = take_thrown_val(m_err)
+        var is_unsupp bool = is_session_format_unsupported_migration_error(ev.share())
+        if is_unsupp {
+            var u_out = JsVal.of_object()
+            u_out.set_str("status", JsVal.of_str("unsupported"))
+            u_out.set_str("storedVersion", stored_v)
+            u_out.set_str("targetVersion", cur_ver_v)
+            u_out.set_str("reason", JsVal.of_str(session_format_error_detail(ev)))
+            return u_out.freeze()
+        }
+        return malformed_header_result(cur_ver_v, ev, true, stored_v)
+    }
+
+    var status_s = "migration-required"
+    if stored_i == cur_ver_i {
+        status_s = "current"
+    }
+    var ok_out = JsVal.of_object()
+    ok_out.set_str("status", JsVal.of_str(status_s))
+    ok_out.set_str("storedVersion", stored_v)
+    ok_out.set_str("targetVersion", cur_ver_v)
+    ok_out.set_str("header", migrated_header)
+    return ok_out.freeze()
+}
+
+fn artifact_codec(state JsVal, header_value JsVal) JsVal {
+    var cur_ver_i i64 = validated_num_to_i64(state.get_str("currentVersion"))
+    var stored_v = inspect_session_format_version(header_value)
+    var stored_i i64 = validated_num_to_i64(stored_v.share())
+    if stored_i > cur_ver_i {
+        throw_js_val(
+            session_format_unsupported_migration_error_create(
+                "stored Session uses newer format v" + cat_i64_to_str(stored_i) + "; this build writes v" + cat_i64_to_str(cur_ver_i),
+                JsVal.of_undefined()
+            )
+        )
+        return JsVal.of_undefined()
+    }
+    var codecs = state.get_str("codecs")
+    var idx = stored_i.to(int)
+    var codec = JsVal.of_undefined()
+    if idx >= 0 && idx < codecs.arr_len() {
+        codec = codecs.arr_get(idx)
+    }
+    if codec.tag() == TAG_UNDEFINED {
+        throw_js_val(
+            session_format_unsupported_migration_error_create(
+                "this build has no Session format codec for v" + cat_i64_to_str(stored_i),
+                JsVal.of_undefined()
+            )
+        )
+        return JsVal.of_undefined()
+    }
+    var res = JsVal.of_object()
+    res.set_str("storedVersion", stored_v)
+    res.set_str("codec", codec)
+    return res
+}
+
+fn finish_decoder(decoder JsVal, ctx JsVal, source_cut JsVal) JsVal {
+    var fin_fn = proxy_get(decoder.share(), JsKey.str("finish"), decoder.share())
+    var args = List<JsVal>.new()
+    args.push(ctx.move)
+    var inherited_cut = invoke_js_function(fin_fn, decoder, args)
+    if source_cut.tag() != TAG_UNDEFINED {
+        var eq bool = json_integers_equal(inherited_cut.share(), source_cut.share())
+        if !eq {
+            throw_js_val(
+                session_format_error_create("streaming decoder changed its predeclared inherited cut", JsVal.of_undefined())
+            )
+            return JsVal.of_undefined()
+        }
+    }
+    return inherited_cut
+}
+
+fn restore_current_version(artifact JsVal, current_version i64) JsVal {
+    var hdr = proxy_get(artifact.share(), JsKey.str("header"), artifact.share())
+    var ver_v = proxy_get(hdr.share(), JsKey.str("version"), hdr.share())
+    var ver_i i64 = validated_num_to_i64(ver_v)
+    if ver_i != current_version {
+        throw_js_val(
+            session_format_error_create(
+                "current Session restorer returned v" + cat_i64_to_str(ver_i) + "; expected v" + cat_i64_to_str(current_version),
+                JsVal.of_undefined()
+            )
+        )
+        return JsVal.of_undefined()
+    }
+    return artifact
+}
+
+fn create_current_restore(decoder JsVal, source_cut JsVal, restore_fn JsVal, has_restore bool, cur_ver JsVal) JsVal {
+    var hdr = proxy_get(decoder.share(), JsKey.str("header"), decoder.share())
+    var collector = create_session_format_event_collector()
+    var rstate = JsVal.of_object()
+    rstate.set_str("header", hdr.share())
+    rstate.set_str("decoder", decoder)
+    rstate.set_str("sourceCut", source_cut)
+    rstate.set_str("collector", collector)
+    rstate.set_str("restoreFn", restore_fn)
+    rstate.set_str("hasRestore", JsVal.of_bool(has_restore))
+    rstate.set_str("currentVersion", cur_ver)
+
+    var obj = JsVal.of_object()
+    obj.set_str("header", hdr)
+    obj.set_str(
+        "decodeRow",
+        register_js_function(
+            "decodeRow",
+            CAT_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatCatalogCallable { op: "cur_decode_row", state: rstate.share() }
+        )
+    )
+    obj.set_str(
+        "finish",
+        register_js_function(
+            "finish",
+            CAT_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatCatalogCallable { op: "cur_finish", state: rstate }
+        )
+    )
+    return obj
+}
+
+fn create_migrating_restore(
+    decoder JsVal,
+    source_cut JsVal,
+    migration JsVal,
+    collector JsVal,
+    restore_fn JsVal,
+    validation Str,
+    stored_ver JsVal,
+    cur_ver JsVal
+) JsVal {
+    var hdr = proxy_get(migration.share(), JsKey.str("header"), migration.share())
+    var rstate = JsVal.of_object()
+    rstate.set_str("header", hdr.share())
+    rstate.set_str("decoder", decoder)
+    rstate.set_str("sourceCut", source_cut)
+    rstate.set_str("migration", migration)
+    rstate.set_str("collector", collector)
+    rstate.set_str("restoreFn", restore_fn)
+    rstate.set_str("validation", JsVal.of_str(validation))
+    rstate.set_str("sourceVersion", stored_ver)
+    rstate.set_str("currentVersion", cur_ver)
+
+    var obj = JsVal.of_object()
+    obj.set_str("header", hdr)
+    obj.set_str(
+        "emitEvent",
+        register_js_function(
+            "emitEvent",
+            CAT_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatCatalogCallable { op: "mig_emit_event", state: rstate.share() }
+        )
+    )
+    obj.set_str(
+        "emitRun",
+        register_js_function(
+            "emitRun",
+            CAT_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatCatalogCallable { op: "mig_emit_run", state: rstate.share() }
+        )
+    )
+    obj.set_str(
+        "decodeRow",
+        register_js_function(
+            "decodeRow",
+            CAT_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatCatalogCallable { op: "mig_decode_row", state: rstate.share() }
+        )
+    )
+    obj.set_str(
+        "finish",
+        register_js_function(
+            "finish",
+            CAT_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatCatalogCallable { op: "mig_finish", state: rstate }
+        )
+    )
+    return obj
+}
+
+pub type SessionFormatCatalogCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "read_header" {
+            var hv = JsVal.of_undefined()
+            if args.len() > 0 { hv = args.get(0).share() }
+            return catalog_read_header(.state.share(), hv)
+        }
+        if .op == "encode_current_header" {
+            var hdr = JsVal.of_undefined()
+            var cut = JsVal.of_undefined()
+            if args.len() > 0 { hdr = args.get(0).share() }
+            if args.len() > 1 { cut = args.get(1).share() }
+            var cur_i i64 = validated_num_to_i64(.state.get_str("currentVersion"))
+            var hdr_i i64 = validated_num_to_i64(inspect_session_format_version(hdr.share()))
+            if hdr_i != cur_i {
+                throw_js_val(
+                    session_format_error_create(
+                        "encodeCurrent requires Session format v" + cat_i64_to_str(cur_i),
+                        JsVal.of_undefined()
+                    )
+                )
+                return JsVal.of_undefined()
+            }
+            var enc = .state.get_str("currentEncoder")
+            var eh_fn = proxy_get(enc.share(), JsKey.str("encodeHeader"), enc.share())
+            var eargs = List<JsVal>.new()
+            eargs.push(hdr.move)
+            eargs.push(cut.move)
+            var encoded = invoke_js_function(eh_fn, enc, eargs)
+            var enc_i i64 = validated_num_to_i64(inspect_session_format_version(encoded.share()))
+            if enc_i != cur_i {
+                throw_js_val(
+                    session_format_error_create("current Session codec returned a non-current header", JsVal.of_undefined())
+                )
+                return JsVal.of_undefined()
+            }
+            return encoded
+        }
+        if .op == "encode_current_event" {
+            var ev = JsVal.of_undefined()
+            if args.len() > 0 { ev = args.get(0).share() }
+            var enc = .state.get_str("currentEncoder")
+            var ee_fn = proxy_get(enc.share(), JsKey.str("encodeEvent"), enc.share())
+            var eargs = List<JsVal>.new()
+            eargs.push(ev.move)
+            return invoke_js_function(ee_fn, enc, eargs)
+        }
+        if .op == "create_restore" {
+            var hv = JsVal.of_undefined()
+            var opts = JsVal.of_undefined()
+            if args.len() > 0 { hv = args.get(0).share() }
+            if args.len() > 1 { opts = args.get(1).share() }
+            var info = artifact_codec(.state.share(), hv.share())
+            var stored_v = info.get_str("storedVersion")
+            var codec = info.get_str("codec")
+            var recovery = proxy_get(opts.share(), JsKey.str("recovery"), opts.share())
+            var validation_v = proxy_get(opts.share(), JsKey.str("validation"), opts.share())
+            var val_s = validation_v.as_str()
+
+            var cd_fn = proxy_get(codec.share(), JsKey.str("createDecoder"), codec.share())
+            var cd_args = List<JsVal>.new()
+            cd_args.push(hv.move)
+            cd_args.push(recovery.move)
+            var decoder = invoke_js_function(cd_fn, codec, cd_args)
+            var source_cut = proxy_get(decoder.share(), JsKey.str("headerInheritedEventCount"), decoder.share())
+
+            var cur_v = .state.get_str("currentVersion")
+            var stored_i i64 = validated_num_to_i64(stored_v.share())
+            var cur_i i64 = validated_num_to_i64(cur_v.share())
+            if stored_i == cur_i {
+                var has_rest = val_s == "current"
+                var r_fn = .state.get_str("restoreCurrent")
+                return create_current_restore(decoder, source_cut, r_fn, has_rest, cur_v)
+            }
+            var collector = create_session_format_event_collector()
+            var chain = .state.get_str("chain")
+            var cs_fn = proxy_get(chain.share(), JsKey.str("createStream"), chain.share())
+            var cs_args = List<JsVal>.new()
+            cs_args.push(proxy_get(decoder.share(), JsKey.str("header"), decoder.share()))
+            cs_args.push(source_cut.share())
+            cs_args.push(collector.share())
+            var migration = invoke_js_function(cs_fn, chain, cs_args)
+            var r_fn2 = .state.get_str("restoreTransformedCurrent")
+            if val_s == "current" {
+                r_fn2 = .state.get_str("restoreCurrent")
+            }
+            return create_migrating_restore(decoder, source_cut, migration, collector, r_fn2, val_s, stored_v, cur_v)
+        }
+        if .op == "cur_decode_row" {
+            var row = JsVal.of_undefined()
+            if args.len() > 0 { row = args.get(0).share() }
+            var dec = .state.get_str("decoder")
+            var col = .state.get_str("collector")
+            var dr_fn = proxy_get(dec.share(), JsKey.str("decodeRow"), dec.share())
+            var dargs = List<JsVal>.new()
+            dargs.push(row.move)
+            dargs.push(col.move)
+            var _u = invoke_js_function(dr_fn, dec, dargs)
+            return JsVal.of_undefined()
+        }
+        if .op == "cur_finish" {
+            var dec = .state.get_str("decoder")
+            var col = .state.get_str("collector")
+            var sc = .state.get_str("sourceCut")
+            var inh = finish_decoder(dec, col.share(), sc)
+            var art = JsVal.of_object()
+            art.set_str("header", .state.get_str("header"))
+            art.set_str("inheritedEventCount", inh)
+            art.set_str("events", proxy_get(col.share(), JsKey.str("values"), col.share()))
+            var out_art = art.share()
+            if .state.get_str("hasRestore").as_bool() {
+                var r_fn = .state.get_str("restoreFn")
+                var rargs = List<JsVal>.new()
+                rargs.push(art.move)
+                out_art = invoke_js_function(r_fn, JsVal.of_undefined(), rargs)
+            }
+            return restore_current_version(out_art, validated_num_to_i64(.state.get_str("currentVersion")))
+        }
+        if .op == "mig_emit_event" {
+            var ev = JsVal.of_undefined()
+            if args.len() > 0 { ev = args.get(0).share() }
+            var mig = .state.get_str("migration")
+            var fn_v = proxy_get(mig.share(), JsKey.str("emitEvent"), mig.share())
+            var eargs = List<JsVal>.new()
+            eargs.push(ev.move)
+            var _u = invoke_js_function(fn_v, mig, eargs)
+            return JsVal.of_undefined()
+        }
+        if .op == "mig_emit_run" {
+            var run = JsVal.of_undefined()
+            if args.len() > 0 { run = args.get(0).share() }
+            var mig = .state.get_str("migration")
+            var fn_v = proxy_get(mig.share(), JsKey.str("emitRun"), mig.share())
+            var rargs = List<JsVal>.new()
+            rargs.push(run.move)
+            var _u = invoke_js_function(fn_v, mig, rargs)
+            return JsVal.of_undefined()
+        }
+        if .op == "mig_decode_row" {
+            var row = JsVal.of_undefined()
+            if args.len() > 0 { row = args.get(0).share() }
+            var dec = .state.get_str("decoder")
+            var dr_fn = proxy_get(dec.share(), JsKey.str("decodeRow"), dec.share())
+            var dargs = List<JsVal>.new()
+            dargs.push(row.move)
+            dargs.push(this_arg.share())
+            var _u = invoke_js_function(dr_fn, dec, dargs)
+            return JsVal.of_undefined()
+        }
+        if .op == "mig_finish" {
+            var dec = .state.get_str("decoder")
+            var sc = .state.get_str("sourceCut")
+            var _inh = finish_decoder(dec, this_arg, sc)
+            var mig = .state.get_str("migration")
+            var mfin = proxy_get(mig.share(), JsKey.str("finish"), mig.share())
+            var final_cut = invoke_js_function(mfin, mig, List<JsVal>.new())
+            var col = .state.get_str("collector")
+
+            var art = JsVal.of_object()
+            art.set_str("header", .state.get_str("header"))
+            art.set_str("inheritedEventCount", final_cut)
+            art.set_str("events", proxy_get(col.share(), JsKey.str("values"), col.share()))
+
+            var restored = JsVal.of_undefined()
+            var r_fn = .state.get_str("restoreFn")
+            var val_s = .state.get_str("validation").as_str()
+            var cur_ver_i i64 = validated_num_to_i64(.state.get_str("currentVersion"))
+            var src_ver_i i64 = validated_num_to_i64(.state.get_str("sourceVersion"))
+            try {
+                var rargs = List<JsVal>.new()
+                rargs.push(art.move)
+                restored = invoke_js_function(r_fn, JsVal.of_undefined(), rargs)
+            } catch err {
+                var ev = take_thrown_val(err)
+                var is_unsupp bool = is_session_format_unsupported_migration_error(ev.share())
+                if val_s == "current" || is_unsupp {
+                    throw_js_val(ev)
+                    return JsVal.of_undefined()
+                }
+                var detail = session_format_error_detail(ev.share())
+                var opts = JsVal.of_object()
+                opts.set_str("cause", ev)
+                throw_js_val(
+                    session_format_unsupported_migration_error_create(
+                        "Session migration from v" + cat_i64_to_str(src_ver_i) + " to v" + cat_i64_to_str(cur_ver_i) + " refuses the transformed artifact: " + detail,
+                        opts
+                    )
+                )
+                return JsVal.of_undefined()
+            }
+            return restore_current_version(restored, cur_ver_i)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SessionFormatCatalogCallable {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+/// Compile a build-static physical codec and adjacent migration catalog (`createSessionFormatCatalog`).
+pub fn create_session_format_catalog(options JsVal) JsVal {
+    var chain = create_session_format_chain(options.share())
+    var cur_ver_v = proxy_get(chain.share(), JsKey.str("currentVersion"), chain.share())
+    var cur_ver_i i64 = validated_num_to_i64(cur_ver_v.share())
+
+    var raw_codecs = proxy_get(options.share(), JsKey.str("codecs"), options.share())
+    var codec_items = cat_collect_list(raw_codecs)
+    var vers = List<i64>.new()
+    var frozen_codecs = List<JsVal>.new()
+
+    var ci = 0
+    var cn = codec_items.len()
+    while ci < cn {
+        var c_raw = codec_items.get(ci).share()
+        var c_ver_v = session_format_version(proxy_get(c_raw.share(), JsKey.str("version"), c_raw.share()), "Session format codec version")
+        var c_ver_i i64 = validated_num_to_i64(c_ver_v)
+        if find_codec_by_ver(vers, c_ver_i) >= 0 {
+            throw_js_val(
+                session_format_error_create("Session format codec v" + cat_i64_to_str(c_ver_i) + " is duplicated", JsVal.of_undefined())
+            )
+            return JsVal.of_undefined()
+        }
+        vers.push(c_ver_i)
+        frozen_codecs.push(clone_frozen_codec(c_raw))
+        ci = ci + 1
+    }
+
+    var ordered_codecs = JsVal.of_array()
+    var v i64 = 0i64
+    while v <= cur_ver_i {
+        var pos = find_codec_by_ver(vers, v)
+        if pos < 0 {
+            throw_js_val(
+                session_format_error_create("Session format codec v" + cat_i64_to_str(v) + " is missing", JsVal.of_undefined())
+            )
+            return JsVal.of_undefined()
+        }
+        ordered_codecs.arr_push(frozen_codecs.get(pos).share())
+        v = v + 1i64
+    }
+
+    if vers.len() != ordered_codecs.arr_len() {
+        var k = 0
+        var vn = vers.len()
+        while k < vn {
+            var cv i64 = vers.get(k)
+            if cv > cur_ver_i {
+                throw_js_val(
+                    session_format_error_create(
+                        "Session format codec v" + cat_i64_to_str(cv) + " is newer than current v" + cat_i64_to_str(cur_ver_i),
+                        JsVal.of_undefined()
+                    )
+                )
+                return JsVal.of_undefined()
+            }
+            k = k + 1
+        }
+    }
+
+    var state = JsVal.of_object()
+    state.set_str("currentVersion", cur_ver_v.share())
+    state.set_str("chain", chain)
+    state.set_str("codecs", ordered_codecs)
+    state.set_str("restoreCurrent", proxy_get(options.share(), JsKey.str("restoreCurrent"), options.share()))
+    state.set_str("restoreTransformedCurrent", proxy_get(options.share(), JsKey.str("restoreTransformedCurrent"), options.share()))
+    state.set_str("currentEncoder", proxy_get(options.share(), JsKey.str("currentEncoder"), options.share()))
+
+    var cat = JsVal.of_object()
+    cat.set_str("currentVersion", cur_ver_v)
+    cat.set_str(
+        "readHeader",
+        register_js_function(
+            "readHeader",
+            CAT_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatCatalogCallable { op: "read_header", state: state.share() }
+        )
+    )
+    cat.set_str(
+        "createRestore",
+        register_js_function(
+            "createRestore",
+            CAT_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatCatalogCallable { op: "create_restore", state: state.share() }
+        )
+    )
+    cat.set_str(
+        "encodeCurrentHeader",
+        register_js_function(
+            "encodeCurrentHeader",
+            CAT_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatCatalogCallable { op: "encode_current_header", state: state.share() }
+        )
+    )
+    cat.set_str(
+        "encodeCurrentEvent",
+        register_js_function(
+            "encodeCurrentEvent",
+            CAT_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatCatalogCallable { op: "encode_current_event", state: state }
+        )
+    )
+    return cat.freeze()
+}

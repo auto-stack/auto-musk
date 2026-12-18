@@ -1,0 +1,970 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.invoke_js_function
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_session_format.index.create_session_format_catalog
+use dsh_session_format.index.create_session_format_chain
+use dsh_session_format.index.create_session_format_event_collector
+use dsh_session_format.index.define_session_format_migration
+use dsh_session_format.index.inspect_session_format_version
+use dsh_session_format.index.is_session_format_error
+use dsh_session_format.index.is_session_format_json_object
+use dsh_session_format.index.is_session_format_unsupported_migration_error
+use dsh_session_format.index.parse_session_format_log_filename
+use dsh_session_format.index.session_format_count
+use dsh_session_format.index.session_format_error_create
+use dsh_session_format.index.session_format_log_filename
+use dsh_session_format.index.session_format_safe_integer
+use dsh_session_format.index.session_format_unsupported_migration_error_create
+use dsh_session_format.index.session_format_version
+use dsh_session_format.index.snapshot_session_format_header
+use dsh_session_format.index.snapshot_session_format_json
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+fn bstr(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn jescape(s Str) Str {
+    return "\"" + s + "\""
+}
+
+fn int_to_text(v int) Str {
+    if v == 0 { return "0" }
+    var neg = v < 0
+    var cur = v
+    if neg { cur = -v }
+    var digits = ""
+    while cur > 0 {
+        var d = cur % 10
+        digits = char.from_codepoint(48 + d).to(Str) + digits
+        cur = cur / 10
+    }
+    if neg { return "-" + digits }
+    return digits
+}
+
+fn f64_int_to_text(v f64) Str {
+    var cur i64 = v.to(i64)
+    if cur == 0i64 { return "0" }
+    var neg = cur < 0i64
+    if neg { cur = -cur }
+    var digits = ""
+    while cur > 0i64 {
+        var d i64 = cur % 10i64
+        digits = char.from_codepoint(48 + d.to(int)).to(Str) + digits
+        cur = cur / 10i64
+    }
+    if neg { return "-" + digits }
+    return digits
+}
+
+fn num_to_text(v JsVal) Str {
+    if v.tag() == TAG_INT { return int_to_text(v.as_int()) }
+    if v.tag() == TAG_FLOAT { return f64_int_to_text(v.as_f64()) }
+    return "0"
+}
+
+fn trace_raw(c Str, step int, op Str, fields Str) void {
+    print("TRACE|{\"case\":" + jescape(c) + ",\"step\":" + int_to_text(step) + ",\"op\":" + jescape(op) + "," + fields + "}")
+}
+
+fn err_msg_of(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var mv = proxy_get(err.share(), JsKey.str("message"), err.share())
+        if mv.tag() == TAG_STR { return mv.as_str() }
+    }
+    if err.tag() == TAG_STR { return err.as_str() }
+    return ""
+}
+
+fn make_header(version int, id Str) JsVal {
+    var h = JsVal.of_object()
+    h.set_str("version", JsVal.of_int(version))
+    h.set_str("id", JsVal.of_str(id))
+    h.set_str("createdAt", JsVal.of_int(100))
+    h.set_str("isSeeded", JsVal.of_bool(false))
+    h.set_str("delegationDepth", JsVal.of_int(0))
+    return h
+}
+
+fn make_event(t Str, seq int, tm int, data JsVal) JsVal {
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str(t))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("time", JsVal.of_int(tm))
+    ev.set_str("data", data)
+    return ev
+}
+
+pub type Spec045Callable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .op == "iter_expand" {
+            var iter_obj = JsVal.of_object()
+            var istate = JsVal.of_object()
+            istate.set_str("idx", JsVal.of_int(0))
+            var next_fn = register_js_function("next", 0, false, JsVal.of_undefined(), Spec045Callable { op: "iter_next", state: istate })
+            var make_iter = register_js_function("symIter", 0, false, JsVal.of_undefined(), Spec045Callable { op: "ret_iter", state: next_fn })
+            iter_obj.set_prop(JsKey.sym(JsSymbol.for_key("Symbol.iterator")), make_iter)
+            return iter_obj
+        }
+        if .op == "ret_iter" {
+            var it = JsVal.of_object()
+            it.set_str("next", .state.share())
+            return it
+        }
+        if .op == "iter_next" {
+            var idx = .state.get_str("idx").as_int()
+            .state.set_str("idx", JsVal.of_int(idx + 1))
+            var step = JsVal.of_object()
+            if idx == 0 {
+                step.set_str("done", JsVal.of_bool(false))
+                step.set_str("value", make_event("msg", 1, 20, JsVal.of_str("a")))
+                return step
+            }
+            if idx == 1 {
+                step.set_str("done", JsVal.of_bool(false))
+                step.set_str("value", make_event("msg", 2, 30, JsVal.of_str("b")))
+                return step
+            }
+            step.set_str("done", JsVal.of_bool(true))
+            return step
+        }
+        if .op == "mh_to" {
+            var h = args.get(0).share()
+            var nh = JsVal.of_object()
+            var keys = h.own_enumerable_string_keys()
+            var ki = 0
+            while ki < keys.len() {
+                var k = keys.get(ki).clone()
+                nh.set_str(k.clone(), proxy_get(h.share(), JsKey.str(k), h.share()))
+                ki = ki + 1
+            }
+            nh.set_str("version", .state.get_str("toVer"))
+            var extra_k = .state.get_str("extraKey")
+            if extra_k.tag() == TAG_STR {
+                nh.set_str(extra_k.as_str(), .state.get_str("extraVal"))
+            }
+            return nh
+        }
+        if .op == "mh_refuse" {
+            var h = args.get(0).share()
+            if proxy_get(h.share(), JsKey.str("id"), h.share()).as_str() == "refuse" {
+                throw_js_val(JsVal.of_str("blocked header"))
+            }
+            var nh = JsVal.of_object()
+            var keys = h.own_enumerable_string_keys()
+            var ki = 0
+            while ki < keys.len() {
+                var k = keys.get(ki).clone()
+                nh.set_str(k.clone(), proxy_get(h.share(), JsKey.str(k), h.share()))
+                ki = ki + 1
+            }
+            nh.set_str("version", JsVal.of_int(1))
+            return nh
+        }
+        if .op == "noop" {
+            return JsVal.of_undefined()
+        }
+        if .op == "identity" {
+            if args.len() > 0 { return args.get(0).share() }
+            return JsVal.of_undefined()
+        }
+        if .op == "restore_hdr_cwd" {
+            var h = args.get(0).share()
+            var nh = JsVal.of_object()
+            var keys = h.own_enumerable_string_keys()
+            var ki = 0
+            while ki < keys.len() {
+                var k = keys.get(ki).clone()
+                nh.set_str(k.clone(), proxy_get(h.share(), JsKey.str(k), h.share()))
+                ki = ki + 1
+            }
+            nh.set_str("cwd", JsVal.of_str("/restored"))
+            return nh
+        }
+        if .op == "stage_base" {
+            var st = JsVal.of_object()
+            st.set_str("transformEvent", register_js_function("tf", 0, false, JsVal.of_undefined(), Spec045Callable { op: "tf_fwd", state: JsVal.of_undefined() }))
+            st.set_str("transformRun", register_js_function("tr", 0, false, JsVal.of_undefined(), Spec045Callable { op: "tr_fwd", state: JsVal.of_undefined() }))
+            st.set_str("finish", register_js_function("fin", 0, false, JsVal.of_undefined(), Spec045Callable { op: "fin_zero", state: JsVal.of_undefined() }))
+            return st
+        }
+        if .op == "tf_fwd" {
+            var ev = args.get(0).share()
+            var out = args.get(1).share()
+            var fn_v = proxy_get(out.share(), JsKey.str("emitEvent"), out.share())
+            var fargs = List<JsVal>.new()
+            fargs.push(ev.move)
+            return invoke_js_function(fn_v, out, fargs)
+        }
+        if .op == "tr_fwd" {
+            var run = args.get(0).share()
+            var out = args.get(1).share()
+            var fn_v = proxy_get(out.share(), JsKey.str("emitRun"), out.share())
+            var fargs = List<JsVal>.new()
+            fargs.push(run.move)
+            return invoke_js_function(fn_v, out, fargs)
+        }
+        if .op == "fin_zero" {
+            return JsVal.of_int(0)
+        }
+        if .op == "cs_01" {
+            var inp = args.get(0).share()
+            .state.set_str("stage0Kind", proxy_get(inp.share(), JsKey.str("sourceKind"), inp.share()))
+            var st = JsVal.of_object()
+            st.set_str("transformEvent", register_js_function("tf", 0, false, JsVal.of_undefined(), Spec045Callable { op: "tf_prefix", state: JsVal.of_str("v1:") }))
+            st.set_str("transformRun", register_js_function("tr", 0, false, JsVal.of_undefined(), Spec045Callable { op: "tr_fwd", state: JsVal.of_undefined() }))
+            st.set_str("finish", register_js_function("fin", 0, false, JsVal.of_undefined(), Spec045Callable { op: "fin_int", state: JsVal.of_int(2) }))
+            return st
+        }
+        if .op == "cs_12" {
+            var inp = args.get(0).share()
+            .state.set_str("stage1Kind", proxy_get(inp.share(), JsKey.str("sourceKind"), inp.share()))
+            var st = JsVal.of_object()
+            st.set_str("transformEvent", register_js_function("tf", 0, false, JsVal.of_undefined(), Spec045Callable { op: "tf_prefix", state: JsVal.of_str("v2:") }))
+            st.set_str("transformRun", register_js_function("tr", 0, false, JsVal.of_undefined(), Spec045Callable { op: "tr_expand_prefix", state: JsVal.of_str("run2:") }))
+            st.set_str("finish", register_js_function("fin", 0, false, JsVal.of_undefined(), Spec045Callable { op: "fin_emit_tail", state: JsVal.of_undefined() }))
+            return st
+        }
+        if .op == "tf_prefix" {
+            var ev = args.get(0).share()
+            var out = args.get(1).share()
+            var old_t = proxy_get(ev.share(), JsKey.str("type"), ev.share()).as_str()
+            var nev = make_event(.state.as_str() + old_t, proxy_get(ev.share(), JsKey.str("seq"), ev.share()).as_int(), proxy_get(ev.share(), JsKey.str("time"), ev.share()).as_int(), proxy_get(ev.share(), JsKey.str("data"), ev.share()))
+            var fn_v = proxy_get(out.share(), JsKey.str("emitEvent"), out.share())
+            var fargs = List<JsVal>.new()
+            fargs.push(nev.move)
+            return invoke_js_function(fn_v, out, fargs)
+        }
+        if .op == "tr_expand_prefix" {
+            var run = args.get(0).share()
+            var out = args.get(1).share()
+            var ex_fn = proxy_get(run.share(), JsKey.str("expand"), run.share())
+            var items = invoke_js_function(ex_fn, run, List<JsVal>.new())
+            var i = 0
+            while i < items.arr_len() {
+                var ev = items.arr_get(i)
+                var old_t = proxy_get(ev.share(), JsKey.str("type"), ev.share()).as_str()
+                var nev = make_event(.state.as_str() + old_t, proxy_get(ev.share(), JsKey.str("seq"), ev.share()).as_int(), proxy_get(ev.share(), JsKey.str("time"), ev.share()).as_int(), proxy_get(ev.share(), JsKey.str("data"), ev.share()))
+                var fn_v = proxy_get(out.share(), JsKey.str("emitEvent"), out.share())
+                var fargs = List<JsVal>.new()
+                fargs.push(nev.move)
+                var _u = invoke_js_function(fn_v, out.share(), fargs)
+                i = i + 1
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "fin_emit_tail" {
+            var out = args.get(0).share()
+            var fn_v = proxy_get(out.share(), JsKey.str("emitEvent"), out.share())
+            var fargs = List<JsVal>.new()
+            fargs.push(make_event("tail", 9, 90, JsVal.of_str("end")))
+            var _u = invoke_js_function(fn_v, out, fargs)
+            return JsVal.of_int(3)
+        }
+        if .op == "fin_int" {
+            return .state.share()
+        }
+        if .op == "expand_single" {
+            var arr = JsVal.of_array()
+            arr.arr_push(make_event("step", 1, 2, JsVal.of_int(2)))
+            return arr
+        }
+        if .op == "cs_bad" {
+            var st = JsVal.of_object()
+            st.set_str("transformEvent", register_js_function("tf", 0, false, JsVal.of_undefined(), Spec045Callable { op: "tf_bad", state: JsVal.of_undefined() }))
+            st.set_str("transformRun", register_js_function("tr", 0, false, JsVal.of_undefined(), Spec045Callable { op: "noop", state: JsVal.of_undefined() }))
+            st.set_str("finish", register_js_function("fin", 0, false, JsVal.of_undefined(), Spec045Callable { op: "fin_zero", state: JsVal.of_undefined() }))
+            return st
+        }
+        if .op == "tf_bad" {
+            var ev = args.get(0).share()
+            var t = proxy_get(ev.share(), JsKey.str("type"), ev.share()).as_str()
+            if t == "wrap" {
+                throw_js_val(new_error_with_stack("bad row", ""))
+            }
+            if t == "explicit" {
+                throw_js_val(session_format_unsupported_migration_error_create("explicit stop", JsVal.of_undefined()))
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "cs_cut" {
+            var st = JsVal.of_object()
+            st.set_str("headerInheritedEventCount", JsVal.of_int(1))
+            st.set_str("transformEvent", register_js_function("tf", 0, false, JsVal.of_undefined(), Spec045Callable { op: "noop", state: JsVal.of_undefined() }))
+            st.set_str("transformRun", register_js_function("tr", 0, false, JsVal.of_undefined(), Spec045Callable { op: "noop", state: JsVal.of_undefined() }))
+            st.set_str("finish", register_js_function("fin", 0, false, JsVal.of_undefined(), Spec045Callable { op: "fin_int", state: JsVal.of_int(2) }))
+            return st
+        }
+        if .op == "codec_create_dec" {
+            var raw = args.get(0).share()
+            var ver_i = .state.as_int()
+            var dec = JsVal.of_object()
+            dec.set_str("header", snapshot_session_format_header(raw, "Session header"))
+            if ver_i != 2 {
+                dec.set_str("headerInheritedEventCount", JsVal.of_int(1))
+            }
+            dec.set_str("decodeRow", register_js_function("decodeRow", 0, false, JsVal.of_undefined(), Spec045Callable { op: "dec_row", state: JsVal.of_undefined() }))
+            dec.set_str("finish", register_js_function("finish", 0, false, JsVal.of_undefined(), Spec045Callable { op: "fin_int", state: JsVal.of_int(1) }))
+            return dec
+        }
+        if .op == "dec_row" {
+            var row = args.get(0).share()
+            var ctx = args.get(1).share()
+            var fn_v = proxy_get(ctx.share(), JsKey.str("emitEvent"), ctx.share())
+            var fargs = List<JsVal>.new()
+            fargs.push(row.move)
+            return invoke_js_function(fn_v, ctx, fargs)
+        }
+        if .op == "enc_header" {
+            var h = args.get(0).share()
+            var inh = args.get(1).share()
+            var nh = JsVal.of_object()
+            var keys = h.own_enumerable_string_keys()
+            var ki = 0
+            while ki < keys.len() {
+                var k = keys.get(ki).clone()
+                nh.set_str(k.clone(), proxy_get(h.share(), JsKey.str(k), h.share()))
+                ki = ki + 1
+            }
+            nh.set_str("inheritedEventCount", inh)
+            return nh
+        }
+        if .op == "enc_event" {
+            var ev = args.get(0).share()
+            var ne = JsVal.of_object()
+            var keys = ev.own_enumerable_string_keys()
+            var ki = 0
+            while ki < keys.len() {
+                var k = keys.get(ki).clone()
+                ne.set_str(k.clone(), proxy_get(ev.share(), JsKey.str(k), ev.share()))
+                ki = ki + 1
+            }
+            ne.set_str("encodedBy", proxy_get(this_arg.share(), JsKey.str("tag"), this_arg.share()))
+            return ne
+        }
+        if .op == "restore_cur" {
+            var art = args.get(0).share()
+            var cur = .state.get_str("curCalls").as_int()
+            .state.set_str("curCalls", JsVal.of_int(cur + 1))
+            var ft = .state.get_str("fail")
+            if ft.as_bool() {
+                throw_js_val(new_error_with_stack("current check failed", ""))
+            }
+            return art
+        }
+        if .op == "restore_trans" {
+            var art = args.get(0).share()
+            var cur = .state.get_str("transCalls").as_int()
+            .state.set_str("transCalls", JsVal.of_int(cur + 1))
+            var ft = .state.get_str("fail")
+            if ft.as_bool() {
+                throw_js_val(new_error_with_stack("transformed check failed", ""))
+            }
+            return art
+        }
+        if .op == "cs_cat_01" {
+            var st = JsVal.of_object()
+            st.set_str("headerInheritedEventCount", JsVal.of_int(1))
+            st.set_str("transformEvent", register_js_function("tf", 0, false, JsVal.of_undefined(), Spec045Callable { op: "tf_prefix", state: JsVal.of_str("m1:") }))
+            st.set_str("transformRun", register_js_function("tr", 0, false, JsVal.of_undefined(), Spec045Callable { op: "tr_fwd", state: JsVal.of_undefined() }))
+            st.set_str("finish", register_js_function("fin", 0, false, JsVal.of_undefined(), Spec045Callable { op: "fin_int", state: JsVal.of_int(1) }))
+            return st
+        }
+        if .op == "cs_cat_12" {
+            var st = JsVal.of_object()
+            st.set_str("headerInheritedEventCount", JsVal.of_int(1))
+            st.set_str("transformEvent", register_js_function("tf", 0, false, JsVal.of_undefined(), Spec045Callable { op: "tf_fwd", state: JsVal.of_undefined() }))
+            st.set_str("transformRun", register_js_function("tr", 0, false, JsVal.of_undefined(), Spec045Callable { op: "tr_fwd", state: JsVal.of_undefined() }))
+            st.set_str("finish", register_js_function("fin", 0, false, JsVal.of_undefined(), Spec045Callable { op: "fin_int", state: JsVal.of_int(1) }))
+            return st
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = Spec045Callable { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn make_base_migration(name Str, from_v int, to_v int, mh_op Str, cs_fn JsVal, mh_state JsVal) JsVal {
+    var m = JsVal.of_object()
+    m.set_str("name", JsVal.of_str(name))
+    m.set_str("fromVersion", JsVal.of_int(from_v))
+    m.set_str("toVersion", JsVal.of_int(to_v))
+    m.set_str("migrateHeader", register_js_function("mh", 0, false, JsVal.of_undefined(), Spec045Callable { op: mh_op, state: mh_state }))
+    m.set_str("validateTargetHeader", register_js_function("vth", 0, false, JsVal.of_undefined(), Spec045Callable { op: "noop", state: JsVal.of_undefined() }))
+    m.set_str("createStage", cs_fn)
+    return m
+}
+
+fn make_codec(ver int) JsVal {
+    var c = JsVal.of_object()
+    c.set_str("version", JsVal.of_int(ver))
+    c.set_str("decodeHeader", register_js_function("decodeHeader", 0, false, JsVal.of_undefined(), Spec045Callable { op: "identity", state: JsVal.of_undefined() }))
+    c.set_str("createDecoder", register_js_function("createDecoder", 0, false, JsVal.of_undefined(), Spec045Callable { op: "codec_create_dec", state: JsVal.of_int(ver) }))
+    return c
+}
+
+fn case_1_v01_json_guards_snapshots_and_filenames() void {
+    var c = "case_1_v01_json_guards_snapshots_and_filenames"
+
+    var neg_zero_err = ""
+    try {
+        var _u0 = session_format_count(JsVal.of_neg_zero(), "c")
+    } catch m0 {
+        neg_zero_err = err_msg_of(take_thrown_val(m0))
+    }
+    var non_obj_err = ""
+    try {
+        var _u1 = inspect_session_format_version(JsVal.of_array())
+    } catch m1 {
+        non_obj_err = err_msg_of(take_thrown_val(m1))
+    }
+
+    var safe_neg = session_format_safe_integer(JsVal.of_int(-42), "i")
+    var max_safe = JsVal.of_float(9007199254740991.0d)
+    var max_ver = session_format_version(max_safe.share(), "v")
+    var hdr4 = JsVal.of_object()
+    hdr4.set_str("version", JsVal.of_int(4))
+    var inspect_v = inspect_session_format_version(hdr4)
+
+    var proto_obj = JsVal.of_object()
+    var safe_inner = JsVal.of_object()
+    safe_inner.set_str("safe", JsVal.of_bool(true))
+    proto_obj.set_str("__proto__", safe_inner)
+    var arr_inner = JsVal.of_array()
+    arr_inner.arr_push(JsVal.of_int(1))
+    arr_inner.arr_push(JsVal.of_int(2))
+    proto_obj.set_str("arr", arr_inner)
+    var snap_json = snapshot_session_format_json(proto_obj, "payload")
+    var snap_arr = proxy_get(snap_json.share(), JsKey.str("arr"), snap_json.share())
+    var snap_frozen = snap_json.is_frozen() && snap_arr.is_frozen()
+
+    var snap_hdr = snapshot_session_format_header(make_header(4, "s1"), "Session header")
+    var hdr_id = proxy_get(snap_hdr.share(), JsKey.str("id"), snap_hdr.share()).as_str()
+    var hdr_frozen = snap_hdr.is_frozen()
+
+    var is_obj_t bool = is_session_format_json_object(JsVal.of_object())
+    var is_obj_n bool = is_session_format_json_object(JsVal.of_null())
+    var is_obj_a bool = is_session_format_json_object(JsVal.of_array())
+    var cnt0 = session_format_count(JsVal.of_int(0), "c")
+
+    trace_raw(c, 1, "json_guards_and_snapshots",
+        "\"obj_true\":" + bstr(is_obj_t)
+        + ",\"null_false\":" + bstr(!is_obj_n)
+        + ",\"arr_false\":" + bstr(!is_obj_a)
+        + ",\"count_zero_ok\":" + bstr(cnt0.tag() == TAG_INT && cnt0.as_int() == 0)
+        + ",\"neg_zero_threw\":" + bstr(neg_zero_err == "c must be a non-negative safe integer")
+        + ",\"safe_neg_int\":" + num_to_text(safe_neg)
+        + ",\"max_safe_ver\":" + num_to_text(max_ver)
+        + ",\"inspect_ver\":" + num_to_text(inspect_v)
+        + ",\"non_obj_threw\":" + bstr(non_obj_err == "Session header must be a JSON object")
+        + ",\"snap_frozen\":" + bstr(snap_frozen)
+        + ",\"hdr_id\":" + jescape(hdr_id)
+        + ",\"hdr_frozen\":" + bstr(hdr_frozen)
+    )
+
+    var f0 = session_format_log_filename(JsVal.of_int(0))
+    var f4 = session_format_log_filename(JsVal.of_int(4))
+    var fmax = session_format_log_filename(max_safe)
+    var p0 = parse_session_format_log_filename("session.jsonl")
+    var p12 = parse_session_format_log_filename("session.v12.jsonl")
+    var pmax = parse_session_format_log_filename("session.v9007199254740991.jsonl")
+    var pv0 = parse_session_format_log_filename("session.v0.jsonl")
+    var pv01 = parse_session_format_log_filename("session.v01.jsonl")
+    var pover = parse_session_format_log_filename("session.v9007199254740992.jsonl")
+    var pgz = parse_session_format_log_filename("session.jsonl.gz")
+
+    trace_raw(c, 2, "log_filenames",
+        "\"f0\":" + jescape(f0)
+        + ",\"f4\":" + jescape(f4)
+        + ",\"fmax\":" + jescape(fmax)
+        + ",\"p0\":" + num_to_text(p0)
+        + ",\"p12\":" + num_to_text(p12)
+        + ",\"pmax_ok\":" + bstr(pmax.tag() == TAG_FLOAT && pmax.as_f64() == 9007199254740991.0d)
+        + ",\"pv0_undef\":" + bstr(pv0.tag() == TAG_UNDEFINED)
+        + ",\"pv01_undef\":" + bstr(pv01.tag() == TAG_UNDEFINED)
+        + ",\"pover_undef\":" + bstr(pover.tag() == TAG_UNDEFINED)
+        + ",\"pgz_undef\":" + bstr(pgz.tag() == TAG_UNDEFINED)
+    )
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_event_collector_and_migration_declarations() void {
+    var c = "case_2_v02_event_collector_and_migration_declarations"
+
+    var col = create_session_format_event_collector()
+    var ev_fn = proxy_get(col.share(), JsKey.str("emitEvent"), col.share())
+    var eargs = List<JsVal>.new()
+    eargs.push(make_event("start", 0, 10, JsVal.of_null()))
+    var _eu = invoke_js_function(ev_fn, col.share(), eargs)
+
+    var run = JsVal.of_object()
+    run.set_str("runType", JsVal.of_str("compact"))
+    run.set_str("firstSeq", JsVal.of_int(1))
+    run.set_str("eventCount", JsVal.of_int(2))
+    run.set_str("expand", register_js_function("expand", 0, false, JsVal.of_undefined(), Spec045Callable { op: "iter_expand", state: JsVal.of_undefined() }))
+    var er_fn = proxy_get(col.share(), JsKey.str("emitRun"), col.share())
+    var rargs = List<JsVal>.new()
+    rargs.push(run.move)
+    var _ru = invoke_js_function(er_fn, col.share(), rargs)
+
+    var vals = proxy_get(col.share(), JsKey.str("values"), col.share())
+    var s0 = proxy_get(vals.arr_get(0), JsKey.str("seq"), vals.arr_get(0)).as_int()
+    var s1 = proxy_get(vals.arr_get(1), JsKey.str("seq"), vals.arr_get(1)).as_int()
+    var s2 = proxy_get(vals.arr_get(2), JsKey.str("seq"), vals.arr_get(2)).as_int()
+    var d2 = proxy_get(vals.arr_get(2), JsKey.str("data"), vals.arr_get(2)).as_str()
+
+    trace_raw(c, 1, "event_collector",
+        "\"count\":" + int_to_text(vals.arr_len())
+        + ",\"seq0\":" + int_to_text(s0)
+        + ",\"seq1\":" + int_to_text(s1)
+        + ",\"seq2\":" + int_to_text(s2)
+        + ",\"data2\":" + jescape(d2)
+    )
+
+    var cs_base = register_js_function("cs", 0, false, JsVal.of_undefined(), Spec045Callable { op: "stage_base", state: JsVal.of_undefined() })
+    var mh_st01 = JsVal.of_object()
+    mh_st01.set_str("toVer", JsVal.of_int(1))
+    var m01_valid = define_session_format_migration(make_base_migration("m0->1", 0, 1, "mh_to", cs_base.share(), mh_st01.share()))
+    var def_frozen = m01_valid.is_frozen()
+
+    var mh_st02 = JsVal.of_object()
+    mh_st02.set_str("toVer", JsVal.of_int(2))
+    var non_adj_err = ""
+    try {
+        var _bad = define_session_format_migration(make_base_migration("bad", 0, 2, "mh_to", cs_base.share(), mh_st02))
+    } catch me0 {
+        non_adj_err = err_msg_of(take_thrown_val(me0))
+    }
+
+    var noop_id = register_js_function("id", 0, false, JsVal.of_undefined(), Spec045Callable { op: "identity", state: JsVal.of_undefined() })
+
+    var df_arr = JsVal.of_array()
+    df_arr.arr_push(make_base_migration("a", 0, 1, "mh_to", cs_base.share(), mh_st01.share()))
+    df_arr.arr_push(make_base_migration("b", 0, 1, "mh_to", cs_base.share(), mh_st01.share()))
+    var df_opts = JsVal.of_object()
+    df_opts.set_str("currentVersion", JsVal.of_int(1))
+    df_opts.set_str("migrations", df_arr)
+    df_opts.set_str("restoreCurrentHeader", noop_id.share())
+    var dup_from_err = ""
+    try {
+        var _df = create_session_format_chain(df_opts)
+    } catch me1 {
+        dup_from_err = err_msg_of(take_thrown_val(me1))
+    }
+
+    var mh_st12 = JsVal.of_object()
+    mh_st12.set_str("toVer", JsVal.of_int(2))
+    var dn_arr = JsVal.of_array()
+    dn_arr.arr_push(make_base_migration("same", 0, 1, "mh_to", cs_base.share(), mh_st01.share()))
+    dn_arr.arr_push(make_base_migration("same", 1, 2, "mh_to", cs_base.share(), mh_st12.share()))
+    var dn_opts = JsVal.of_object()
+    dn_opts.set_str("currentVersion", JsVal.of_int(2))
+    dn_opts.set_str("migrations", dn_arr)
+    dn_opts.set_str("restoreCurrentHeader", noop_id.share())
+    var dup_name_err = ""
+    try {
+        var _dn = create_session_format_chain(dn_opts)
+    } catch me2 {
+        dup_name_err = err_msg_of(take_thrown_val(me2))
+    }
+
+    var ms_arr = JsVal.of_array()
+    ms_arr.arr_push(make_base_migration("m0", 0, 1, "mh_to", cs_base.share(), mh_st01.share()))
+    var ms_opts = JsVal.of_object()
+    ms_opts.set_str("currentVersion", JsVal.of_int(2))
+    ms_opts.set_str("migrations", ms_arr)
+    ms_opts.set_str("restoreCurrentHeader", noop_id.share())
+    var missing_is_unsupp = false
+    try {
+        var _ms = create_session_format_chain(ms_opts)
+    } catch me3 {
+        var mv3 = take_thrown_val(me3)
+        missing_is_unsupp = is_session_format_unsupported_migration_error(mv3)
+    }
+
+    var fut_arr = JsVal.of_array()
+    fut_arr.arr_push(make_base_migration("m0", 0, 1, "mh_to", cs_base.share(), mh_st01))
+    fut_arr.arr_push(make_base_migration("m1", 1, 2, "mh_to", cs_base, mh_st12))
+    var fut_opts = JsVal.of_object()
+    fut_opts.set_str("currentVersion", JsVal.of_int(1))
+    fut_opts.set_str("migrations", fut_arr)
+    fut_opts.set_str("restoreCurrentHeader", noop_id)
+    var future_err = ""
+    try {
+        var _ft = create_session_format_chain(fut_opts)
+    } catch me4 {
+        future_err = err_msg_of(take_thrown_val(me4))
+    }
+
+    trace_raw(c, 2, "define_and_chain_validation",
+        "\"def_frozen\":" + bstr(def_frozen)
+        + ",\"non_adj_threw\":" + bstr(non_adj_err == "bad must declare adjacent v0->v1")
+        + ",\"dup_from_threw\":" + bstr(dup_from_err == "Session migration v0->v1 is duplicated")
+        + ",\"dup_name_threw\":" + bstr(dup_name_err == "Session migration name \"same\" is duplicated")
+        + ",\"missing_is_unsupp\":" + bstr(missing_is_unsupp)
+        + ",\"future_threw\":" + bstr(future_err == "Session migration from v1 does not lead to current v1")
+    )
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_chain_streaming_multi_stage_and_refusals() void {
+    var c = "case_3_v03_chain_streaming_multi_stage_and_refusals"
+
+    var kind_state = JsVal.of_object()
+    var mh01 = JsVal.of_object()
+    mh01.set_str("toVer", JsVal.of_int(1))
+    mh01.set_str("extraKey", JsVal.of_str("agentPreset"))
+    mh01.set_str("extraVal", JsVal.of_str("m1"))
+    var cs01 = register_js_function("cs01", 0, false, JsVal.of_undefined(), Spec045Callable { op: "cs_01", state: kind_state.share() })
+    var m01 = make_base_migration("v0->v1", 0, 1, "mh_to", cs01, mh01)
+
+    var mh12 = JsVal.of_object()
+    mh12.set_str("toVer", JsVal.of_int(2))
+    var cs12 = register_js_function("cs12", 0, false, JsVal.of_undefined(), Spec045Callable { op: "cs_12", state: kind_state.share() })
+    var m12 = make_base_migration("v1->v2", 1, 2, "mh_to", cs12, mh12)
+
+    var migs = JsVal.of_array()
+    migs.arr_push(m12)
+    migs.arr_push(m01)
+    var opts = JsVal.of_object()
+    opts.set_str("currentVersion", JsVal.of_int(2))
+    opts.set_str("migrations", migs)
+    opts.set_str("restoreCurrentHeader", register_js_function("rc", 0, false, JsVal.of_undefined(), Spec045Callable { op: "restore_hdr_cwd", state: JsVal.of_undefined() }))
+
+    var chain = create_session_format_chain(opts)
+    var mh_fn = proxy_get(chain.share(), JsKey.str("migrateHeader"), chain.share())
+    var mh_args = List<JsVal>.new()
+    mh_args.push(make_header(0, "s-0"))
+    var mig_hdr = invoke_js_function(mh_fn, chain.share(), mh_args)
+
+    var col = create_session_format_event_collector()
+    var cs_fn = proxy_get(chain.share(), JsKey.str("createStream"), chain.share())
+    var cs_args = List<JsVal>.new()
+    cs_args.push(make_header(0, "s-0"))
+    cs_args.push(JsVal.of_undefined())
+    cs_args.push(col.share())
+    var stream = invoke_js_function(cs_fn, chain, cs_args)
+
+    var ee_fn = proxy_get(stream.share(), JsKey.str("emitEvent"), stream.share())
+    var eargs = List<JsVal>.new()
+    eargs.push(make_event("init", 0, 1, JsVal.of_int(1)))
+    var _eu = invoke_js_function(ee_fn, stream.share(), eargs)
+
+    var single_run = JsVal.of_object()
+    single_run.set_str("runType", JsVal.of_str("r"))
+    single_run.set_str("firstSeq", JsVal.of_int(1))
+    single_run.set_str("eventCount", JsVal.of_int(1))
+    single_run.set_str("expand", register_js_function("ex", 0, false, JsVal.of_undefined(), Spec045Callable { op: "expand_single", state: JsVal.of_undefined() }))
+    var er_fn = proxy_get(stream.share(), JsKey.str("emitRun"), stream.share())
+    var rargs = List<JsVal>.new()
+    rargs.push(single_run.move)
+    var _ru = invoke_js_function(er_fn, stream.share(), rargs)
+
+    var sf_fn = proxy_get(stream.share(), JsKey.str("finish"), stream.share())
+    var final_cut = invoke_js_function(sf_fn, stream.share(), List<JsVal>.new())
+
+    var st0 = kind_state.get_str("stage0Kind").as_str()
+    var st1 = kind_state.get_str("stage1Kind").as_str()
+    var shdr = proxy_get(stream.share(), JsKey.str("header"), stream.share())
+    var shdr_v = proxy_get(shdr.share(), JsKey.str("version"), shdr.share()).as_int()
+    var mhdr_v = proxy_get(mig_hdr.share(), JsKey.str("version"), mig_hdr.share()).as_int()
+    var mhdr_cwd = proxy_get(mig_hdr.share(), JsKey.str("cwd"), mig_hdr.share()).as_str()
+    var vals = proxy_get(col.share(), JsKey.str("values"), col.share())
+    var last_ev = vals.arr_get(vals.arr_len() - 1)
+    var last_t = proxy_get(last_ev.share(), JsKey.str("type"), last_ev.share()).as_str()
+
+    trace_raw(c, 1, "chain_multi_stage_stream",
+        "\"stage0_kind\":" + jescape(st0)
+        + ",\"stage1_kind\":" + jescape(st1)
+        + ",\"stream_header_ver\":" + int_to_text(shdr_v)
+        + ",\"migrated_hdr_ver\":" + int_to_text(mhdr_v)
+        + ",\"migrated_hdr_cwd\":" + jescape(mhdr_cwd)
+        + ",\"emitted_count\":" + int_to_text(vals.arr_len())
+        + ",\"final_cut\":" + num_to_text(final_cut)
+        + ",\"last_type\":" + jescape(last_t)
+    )
+
+    var mh_to1 = JsVal.of_object()
+    mh_to1.set_str("toVer", JsVal.of_int(1))
+    var bm_arr = JsVal.of_array()
+    bm_arr.arr_push(make_base_migration("refuse01", 0, 1, "mh_to", register_js_function("cs", 0, false, JsVal.of_undefined(), Spec045Callable { op: "cs_bad", state: JsVal.of_undefined() }), mh_to1.share()))
+    var bm_opts = JsVal.of_object()
+    bm_opts.set_str("currentVersion", JsVal.of_int(1))
+    bm_opts.set_str("migrations", bm_arr)
+    bm_opts.set_str("restoreCurrentHeader", register_js_function("id", 0, false, JsVal.of_undefined(), Spec045Callable { op: "identity", state: JsVal.of_undefined() }))
+    var bad_chain = create_session_format_chain(bm_opts)
+    var bcs_fn = proxy_get(bad_chain.share(), JsKey.str("createStream"), bad_chain.share())
+    var bcs_args = List<JsVal>.new()
+    bcs_args.push(make_header(0, "s-0"))
+    bcs_args.push(JsVal.of_int(0))
+    bcs_args.push(create_session_format_event_collector())
+    var bad_stream = invoke_js_function(bcs_fn, bad_chain, bcs_args)
+    var bee = proxy_get(bad_stream.share(), JsKey.str("emitEvent"), bad_stream.share())
+
+    var wrapped_is_unsupp = false
+    var wrapped_has_prefix = false
+    var wrapped_has_cause = false
+    try {
+        var wa = List<JsVal>.new()
+        wa.push(make_event("wrap", 0, 0, JsVal.of_null()))
+        var _wu = invoke_js_function(bee.share(), bad_stream.share(), wa)
+    } catch we {
+        var wv = take_thrown_val(we)
+        wrapped_is_unsupp = is_session_format_unsupported_migration_error(wv.share())
+        wrapped_has_prefix = err_msg_of(wv.share()) == "refuse01 refuses this format v0 Session: bad row"
+        var cv = proxy_get(wv.share(), JsKey.str("cause"), wv.share())
+        wrapped_has_cause = cv.tag() == TAG_OBJECT
+    }
+
+    var explicit_msg = ""
+    try {
+        var ea = List<JsVal>.new()
+        ea.push(make_event("explicit", 0, 0, JsVal.of_null()))
+        var _eu2 = invoke_js_function(bee, bad_stream, ea)
+    } catch ee {
+        explicit_msg = err_msg_of(take_thrown_val(ee))
+    }
+
+    var cm_arr = JsVal.of_array()
+    cm_arr.arr_push(make_base_migration("cutMismatch", 0, 1, "mh_to", register_js_function("csc", 0, false, JsVal.of_undefined(), Spec045Callable { op: "cs_cut", state: JsVal.of_undefined() }), mh_to1))
+    var cm_opts = JsVal.of_object()
+    cm_opts.set_str("currentVersion", JsVal.of_int(1))
+    cm_opts.set_str("migrations", cm_arr)
+    cm_opts.set_str("restoreCurrentHeader", register_js_function("id", 0, false, JsVal.of_undefined(), Spec045Callable { op: "identity", state: JsVal.of_undefined() }))
+    var cut_chain = create_session_format_chain(cm_opts)
+    var ccs_fn = proxy_get(cut_chain.share(), JsKey.str("createStream"), cut_chain.share())
+    var ccs_args = List<JsVal>.new()
+    ccs_args.push(make_header(0, "s-0"))
+    ccs_args.push(JsVal.of_int(1))
+    ccs_args.push(create_session_format_event_collector())
+    var cut_stream = invoke_js_function(ccs_fn, cut_chain, ccs_args)
+    var cf_fn = proxy_get(cut_stream.share(), JsKey.str("finish"), cut_stream.share())
+
+    var cut_mismatch_ok = false
+    try {
+        var _cu = invoke_js_function(cf_fn, cut_stream, List<JsVal>.new())
+    } catch ce {
+        var cv2 = take_thrown_val(ce)
+        var is_sfe bool = is_session_format_error(cv2.share())
+        cut_mismatch_ok = is_sfe && err_msg_of(cv2) == "cutMismatch changed its predeclared inherited cut"
+    }
+
+    trace_raw(c, 2, "chain_refusal_and_cut_mismatch",
+        "\"wrapped_is_unsupp\":" + bstr(wrapped_is_unsupp)
+        + ",\"wrapped_has_prefix\":" + bstr(wrapped_has_prefix)
+        + ",\"wrapped_has_cause\":" + bstr(wrapped_has_cause)
+        + ",\"explicit_preserved\":" + bstr(explicit_msg == "explicit stop")
+        + ",\"cut_mismatch_is_err\":" + bstr(cut_mismatch_ok)
+    )
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_catalog_header_restore_and_encode() void {
+    var c = "case_4_v04_catalog_header_restore_and_encode"
+
+    var codecs = JsVal.of_array()
+    codecs.arr_push(make_codec(0))
+    codecs.arr_push(make_codec(1))
+    codecs.arr_push(make_codec(2))
+
+    var mh12 = JsVal.of_object()
+    mh12.set_str("toVer", JsVal.of_int(2))
+    var migs = JsVal.of_array()
+    migs.arr_push(make_base_migration("cat0->1", 0, 1, "mh_refuse", register_js_function("c01", 0, false, JsVal.of_undefined(), Spec045Callable { op: "cs_cat_01", state: JsVal.of_undefined() }), JsVal.of_undefined()))
+    migs.arr_push(make_base_migration("cat1->2", 1, 2, "mh_to", register_js_function("c12", 0, false, JsVal.of_undefined(), Spec045Callable { op: "cs_cat_12", state: JsVal.of_undefined() }), mh12))
+
+    var r_state = JsVal.of_object()
+    r_state.set_str("curCalls", JsVal.of_int(0))
+    r_state.set_str("transCalls", JsVal.of_int(0))
+    r_state.set_str("fail", JsVal.of_bool(false))
+
+    var enc = JsVal.of_object()
+    enc.set_str("tag", JsVal.of_str("enc-ok"))
+    enc.set_str("encodeHeader", register_js_function("encodeHeader", 0, false, JsVal.of_undefined(), Spec045Callable { op: "enc_header", state: JsVal.of_undefined() }))
+    enc.set_str("encodeEvent", register_js_function("encodeEvent", 0, false, JsVal.of_undefined(), Spec045Callable { op: "enc_event", state: JsVal.of_undefined() }))
+
+    var cat_opts = JsVal.of_object()
+    cat_opts.set_str("currentVersion", JsVal.of_int(2))
+    cat_opts.set_str("codecs", codecs)
+    cat_opts.set_str("migrations", migs)
+    cat_opts.set_str("restoreCurrentHeader", register_js_function("id", 0, false, JsVal.of_undefined(), Spec045Callable { op: "identity", state: JsVal.of_undefined() }))
+    cat_opts.set_str("currentEncoder", enc)
+    cat_opts.set_str("restoreCurrent", register_js_function("rc", 0, false, JsVal.of_undefined(), Spec045Callable { op: "restore_cur", state: r_state.share() }))
+    cat_opts.set_str("restoreTransformedCurrent", register_js_function("rt", 0, false, JsVal.of_undefined(), Spec045Callable { op: "restore_trans", state: r_state.share() }))
+
+    var cat = create_session_format_catalog(cat_opts)
+    var rh_fn = proxy_get(cat.share(), JsKey.str("readHeader"), cat.share())
+
+    var a_cur = List<JsVal>.new()
+    a_cur.push(make_header(2, "s-1"))
+    var r_cur = invoke_js_function(rh_fn.share(), cat.share(), a_cur)
+
+    var a_mig = List<JsVal>.new()
+    a_mig.push(make_header(0, "s-1"))
+    var r_mig = invoke_js_function(rh_fn.share(), cat.share(), a_mig)
+
+    var a_fut = List<JsVal>.new()
+    a_fut.push(make_header(3, "s-1"))
+    var r_fut = invoke_js_function(rh_fn.share(), cat.share(), a_fut)
+
+    var a_bad = List<JsVal>.new()
+    a_bad.push(JsVal.of_str("not-object"))
+    var r_bad = invoke_js_function(rh_fn.share(), cat.share(), a_bad)
+
+    var a_ref = List<JsVal>.new()
+    a_ref.push(make_header(0, "refuse"))
+    var r_ref = invoke_js_function(rh_fn, cat.share(), a_ref)
+
+    var ech_fn = proxy_get(cat.share(), JsKey.str("encodeCurrentHeader"), cat.share())
+    var echa = List<JsVal>.new()
+    echa.push(make_header(2, "s-1"))
+    echa.push(JsVal.of_int(1))
+    var enc_h = invoke_js_function(ech_fn.share(), cat.share(), echa)
+
+    var ece_fn = proxy_get(cat.share(), JsKey.str("encodeCurrentEvent"), cat.share())
+    var ecea = List<JsVal>.new()
+    ecea.push(make_event("ev", 0, 1, JsVal.of_str("x")))
+    var enc_ev = invoke_js_function(ece_fn, cat.share(), ecea)
+
+    var wrong_enc_msg = ""
+    try {
+        var wa = List<JsVal>.new()
+        wa.push(make_header(1, "s-1"))
+        wa.push(JsVal.of_int(1))
+        var _wu = invoke_js_function(ech_fn, cat.share(), wa)
+    } catch we {
+        wrong_enc_msg = err_msg_of(take_thrown_val(we))
+    }
+
+    trace_raw(c, 1, "catalog_readHeader_and_encode",
+        "\"rh_cur_status\":" + jescape(proxy_get(r_cur.share(), JsKey.str("status"), r_cur.share()).as_str())
+        + ",\"rh_mig_status\":" + jescape(proxy_get(r_mig.share(), JsKey.str("status"), r_mig.share()).as_str())
+        + ",\"rh_future_status\":" + jescape(proxy_get(r_fut.share(), JsKey.str("status"), r_fut.share()).as_str())
+        + ",\"rh_bad_status\":" + jescape(proxy_get(r_bad.share(), JsKey.str("status"), r_bad.share()).as_str())
+        + ",\"rh_refused_status\":" + jescape(proxy_get(r_ref.share(), JsKey.str("status"), r_ref.share()).as_str())
+        + ",\"enc_hdr_ver\":" + num_to_text(proxy_get(enc_h.share(), JsKey.str("version"), enc_h.share()))
+        + ",\"enc_event_bound\":" + jescape(proxy_get(enc_ev.share(), JsKey.str("encodedBy"), enc_ev.share()).as_str())
+        + ",\"enc_wrong_threw\":" + bstr(wrong_enc_msg == "encodeCurrent requires Session format v2")
+    )
+
+    var cr_fn = proxy_get(cat.share(), JsKey.str("createRestore"), cat.share())
+    var opts_trans = JsVal.of_object()
+    opts_trans.set_str("recovery", JsVal.of_str("strict"))
+    opts_trans.set_str("validation", JsVal.of_str("transformed"))
+    var opts_cur = JsVal.of_object()
+    opts_cur.set_str("recovery", JsVal.of_str("strict"))
+    opts_cur.set_str("validation", JsVal.of_str("current"))
+
+    var ra1 = List<JsVal>.new()
+    ra1.push(make_header(2, "s-1"))
+    ra1.push(opts_trans.share())
+    var rc_trans = invoke_js_function(cr_fn.share(), cat.share(), ra1)
+    var dr1 = proxy_get(rc_trans.share(), JsKey.str("decodeRow"), rc_trans.share())
+    var dr1_a = List<JsVal>.new()
+    dr1_a.push(make_event("e", 0, 1, JsVal.of_str("ok")))
+    var _du1 = invoke_js_function(dr1, rc_trans.share(), dr1_a)
+    var _rf1 = invoke_js_function(proxy_get(rc_trans.share(), JsKey.str("finish"), rc_trans.share()), rc_trans, List<JsVal>.new())
+    var after_cur_trans = r_state.get_str("curCalls").as_int()
+
+    var ra2 = List<JsVal>.new()
+    ra2.push(make_header(2, "s-1"))
+    ra2.push(opts_cur.share())
+    var rc_cur = invoke_js_function(cr_fn.share(), cat.share(), ra2)
+    var dr2 = proxy_get(rc_cur.share(), JsKey.str("decodeRow"), rc_cur.share())
+    var dr2_a = List<JsVal>.new()
+    dr2_a.push(make_event("e", 0, 1, JsVal.of_str("ok")))
+    var _du2 = invoke_js_function(dr2, rc_cur.share(), dr2_a)
+    var _rf2 = invoke_js_function(proxy_get(rc_cur.share(), JsKey.str("finish"), rc_cur.share()), rc_cur, List<JsVal>.new())
+    var after_cur_strict = r_state.get_str("curCalls").as_int()
+
+    var ra3 = List<JsVal>.new()
+    ra3.push(make_header(0, "s-1"))
+    ra3.push(opts_trans.share())
+    var rm_trans = invoke_js_function(cr_fn.share(), cat.share(), ra3)
+    var dr3 = proxy_get(rm_trans.share(), JsKey.str("decodeRow"), rm_trans.share())
+    var dr3_a = List<JsVal>.new()
+    dr3_a.push(make_event("row", 0, 1, JsVal.of_str("d")))
+    var _du3 = invoke_js_function(dr3, rm_trans.share(), dr3_a)
+    var mig_art = invoke_js_function(proxy_get(rm_trans.share(), JsKey.str("finish"), rm_trans.share()), rm_trans, List<JsVal>.new())
+    var mig_hdr_v = proxy_get(proxy_get(mig_art.share(), JsKey.str("header"), mig_art.share()), JsKey.str("version"), mig_art.share()).as_int()
+    var mig_ev_cnt = proxy_get(mig_art.share(), JsKey.str("events"), mig_art.share()).arr_len()
+
+    r_state.set_str("fail", JsVal.of_bool(true))
+
+    var ra4 = List<JsVal>.new()
+    ra4.push(make_header(0, "s-1"))
+    ra4.push(opts_trans.move)
+    var rm_fail_t = invoke_js_function(cr_fn.share(), cat.share(), ra4)
+    var dr4 = proxy_get(rm_fail_t.share(), JsKey.str("decodeRow"), rm_fail_t.share())
+    var dr4_a = List<JsVal>.new()
+    dr4_a.push(make_event("row", 0, 1, JsVal.of_str("d")))
+    var _du4 = invoke_js_function(dr4, rm_fail_t.share(), dr4_a)
+    var trans_err_ok = false
+    try {
+        var _ft4 = invoke_js_function(proxy_get(rm_fail_t.share(), JsKey.str("finish"), rm_fail_t.share()), rm_fail_t, List<JsVal>.new())
+    } catch te4 {
+        var tv4 = take_thrown_val(te4)
+        var is_u bool = is_session_format_unsupported_migration_error(tv4.share())
+        trans_err_ok = is_u && err_msg_of(tv4) == "Session migration from v0 to v2 refuses the transformed artifact: transformed check failed"
+    }
+
+    var ra5 = List<JsVal>.new()
+    ra5.push(make_header(0, "s-1"))
+    ra5.push(opts_cur.move)
+    var rm_fail_c = invoke_js_function(cr_fn, cat.share(), ra5)
+    var dr5 = proxy_get(rm_fail_c.share(), JsKey.str("decodeRow"), rm_fail_c.share())
+    var dr5_a = List<JsVal>.new()
+    dr5_a.push(make_event("row", 0, 1, JsVal.of_str("d")))
+    var _du5 = invoke_js_function(dr5, rm_fail_c.share(), dr5_a)
+    var cur_err_ok = false
+    try {
+        var _fc5 = invoke_js_function(proxy_get(rm_fail_c.share(), JsKey.str("finish"), rm_fail_c.share()), rm_fail_c, List<JsVal>.new())
+    } catch ce5 {
+        var cv5 = take_thrown_val(ce5)
+        var is_u2 bool = is_session_format_unsupported_migration_error(cv5.share())
+        cur_err_ok = !is_u2 && err_msg_of(cv5) == "current check failed"
+    }
+
+    var trans_calls = r_state.get_str("transCalls").as_int()
+
+    trace_raw(c, 2, "catalog_restore_current_and_migrated",
+        "\"cur_trans_calls\":" + int_to_text(after_cur_trans)
+        + ",\"cur_strict_calls\":" + int_to_text(after_cur_strict)
+        + ",\"mig_trans_ver\":" + int_to_text(mig_hdr_v)
+        + ",\"mig_trans_count\":" + int_to_text(mig_ev_cnt)
+        + ",\"mig_trans_err_is_unsupp\":" + bstr(trans_err_ok)
+        + ",\"mig_cur_err_not_unsupp\":" + bstr(cur_err_ok)
+        + ",\"trans_calls\":" + int_to_text(trans_calls)
+    )
+    print("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_json_guards_snapshots_and_filenames()
+    case_2_v02_event_collector_and_migration_declarations()
+    case_3_v03_chain_streaming_multi_stage_and_refusals()
+    case_4_v04_catalog_header_restore_and_encode()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

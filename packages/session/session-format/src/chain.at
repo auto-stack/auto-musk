@@ -1,0 +1,694 @@
+// Pure Auto `@deepseek-ai/dsh-session-format` adjacent migration chain mirrored from
+// `packages/session/session-format/src/chain.ts` (blob 75b9395051e8ed8f05421818c15d56131d2b5985)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.invoke_js_function
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+
+use error.is_session_format_unsupported_migration_error
+use error.session_format_error_create
+use error.session_format_error_detail
+use error.session_format_unsupported_migration_error_create
+use json.json_integers_equal
+use json.session_format_count
+use json.session_format_version
+use json.snapshot_session_format_header
+use json.validated_num_to_i64
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FUNC int = 7
+
+const CH_FN_REGULAR int = 0
+
+fn i64_to_str(v i64) Str {
+    if v == 0i64 {
+        return "0"
+    }
+    var neg = v < 0i64
+    var cur i64 = v
+    if neg {
+        cur = -v
+    }
+    var out = ""
+    while cur > 0i64 {
+        var d i64 = cur % 10i64
+        out = char.from_codepoint(48 + d.to(int)).to(Str) + out
+        cur = cur / 10i64
+    }
+    if neg {
+        return "-" + out
+    }
+    return out
+}
+
+fn json_quote_str(s Str) Str {
+    var units = str_to_utf16(s)
+    var out = "\""
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        if u == 34 {
+            out = out + "\\\""
+        } else if u == 92 {
+            out = out + "\\\\"
+        } else if u == 8 {
+            out = out + "\\b"
+        } else if u == 12 {
+            out = out + "\\f"
+        } else if u == 10 {
+            out = out + "\\n"
+        } else if u == 13 {
+            out = out + "\\r"
+        } else if u == 9 {
+            out = out + "\\t"
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn collect_array_or_iterable(src JsVal) List<JsVal> {
+    var out = List<JsVal>.new()
+    if is_nullable(src) {
+        return out
+    }
+    if src.tag() == TAG_ARRAY {
+        var i = 0
+        var n = src.arr_len()
+        while i < n {
+            out.push(src.arr_get(i))
+            i = i + 1
+        }
+        return out
+    }
+    var iter_sym = JsSymbol.for_key("Symbol.iterator")
+    var has_iter bool = proxy_has(src.share(), JsKey.sym(iter_sym))
+    if has_iter {
+        var iter_fn = proxy_get(src.share(), JsKey.sym(JsSymbol.for_key("Symbol.iterator")), src.share())
+        if iter_fn.tag() == TAG_FUNC {
+            var it = invoke_js_function(iter_fn, src, List<JsVal>.new())
+            var next_fn = proxy_get(it.share(), JsKey.str("next"), it.share())
+            var guard = 0
+            while guard < 100000 {
+                var step = invoke_js_function(next_fn.share(), it.share(), List<JsVal>.new())
+                var done_v = proxy_get(step.share(), JsKey.str("done"), step.share())
+                if done_v.tag() == TAG_BOOL && done_v.as_bool() {
+                    break
+                }
+                var val_v = proxy_get(step.share(), JsKey.str("value"), step.share())
+                out.push(val_v.move)
+                guard = guard + 1
+            }
+        }
+    }
+    return out
+}
+
+fn clone_frozen_record(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    var n = keys.len()
+    while i < n {
+        var k = keys.get(i).clone()
+        var v = proxy_get(src.share(), JsKey.str(k.clone()), src.share())
+        out.set_str(k, v)
+        i = i + 1
+    }
+    return out.freeze()
+}
+
+fn str_list_contains(xs List<Str>, item Str) bool {
+    var i = 0
+    var n = xs.len()
+    while i < n {
+        if xs.get(i) == item {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn throw_unsupported_refusal(migration JsVal, err JsVal, subject Str) void {
+    var is_unsupp bool = is_session_format_unsupported_migration_error(err.share())
+    if is_unsupp {
+        throw_js_val(err)
+        return
+    }
+    var m_name = proxy_get(migration.share(), JsKey.str("name"), migration.share()).as_str()
+    var from_v = proxy_get(migration.share(), JsKey.str("fromVersion"), migration.share())
+    var from_i i64 = validated_num_to_i64(from_v)
+    var detail = session_format_error_detail(err.share())
+    var opts = JsVal.of_object()
+    opts.set_str("cause", err)
+    throw_js_val(
+        session_format_unsupported_migration_error_create(
+            m_name + " refuses this format v" + i64_to_str(from_i) + " " + subject + ": " + detail,
+            opts
+        )
+    )
+}
+
+/// Validate and freeze one adjacent migration declaration (`defineSessionFormatMigration`).
+pub fn define_session_format_migration(migration JsVal) JsVal {
+    if is_nullable(migration) {
+        throw_js_val(session_format_error_create("Session migration name must be a non-empty string", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var name_v = proxy_get(migration.share(), JsKey.str("name"), migration.share())
+    if name_v.tag() != TAG_STR {
+        throw_js_val(session_format_error_create("Session migration name must be a non-empty string", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var m_name = name_v.as_str()
+    if m_name.len() == 0 {
+        throw_js_val(session_format_error_create("Session migration name must be a non-empty string", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var from_raw = proxy_get(migration.share(), JsKey.str("fromVersion"), migration.share())
+    var to_raw = proxy_get(migration.share(), JsKey.str("toVersion"), migration.share())
+    var from_v = session_format_version(from_raw, m_name + " fromVersion")
+    var to_v = session_format_version(to_raw, m_name + " toVersion")
+    var from_i i64 = validated_num_to_i64(from_v)
+    var to_i i64 = validated_num_to_i64(to_v)
+    if to_i != from_i + 1i64 {
+        throw_js_val(
+            session_format_error_create(
+                m_name + " must declare adjacent v" + i64_to_str(from_i) + "->v" + i64_to_str(from_i + 1i64),
+                JsVal.of_undefined()
+            )
+        )
+        return JsVal.of_undefined()
+    }
+    return clone_frozen_record(migration)
+}
+
+fn find_index_by_from(froms List<i64>, target i64) int {
+    var i = 0
+    var n = froms.len()
+    while i < n {
+        if froms.get(i) == target {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn advance_header(migration JsVal, source JsVal) JsVal {
+    var m_name = proxy_get(migration.share(), JsKey.str("name"), migration.share()).as_str()
+    var snap_in = snapshot_session_format_header(source, m_name + " header input")
+    var target = JsVal.of_undefined()
+    try {
+        var mh_fn = proxy_get(migration.share(), JsKey.str("migrateHeader"), migration.share())
+        var args = List<JsVal>.new()
+        args.push(snap_in.move)
+        target = invoke_js_function(mh_fn, migration.share(), args)
+    } catch m_err {
+        throw_unsupported_refusal(migration.share(), take_thrown_val(m_err), "Session header")
+        return JsVal.of_undefined()
+    }
+    var current = snapshot_session_format_header(target, m_name + " header output")
+    var cur_ver_v = proxy_get(current.share(), JsKey.str("version"), current.share())
+    var to_ver_v = proxy_get(migration.share(), JsKey.str("toVersion"), migration.share())
+    var cur_i i64 = validated_num_to_i64(cur_ver_v)
+    var to_i i64 = validated_num_to_i64(to_ver_v)
+    if cur_i != to_i {
+        throw_js_val(
+            session_format_error_create(
+                m_name + " header returned v" + i64_to_str(cur_i) + "; expected v" + i64_to_str(to_i),
+                JsVal.of_undefined()
+            )
+        )
+        return JsVal.of_undefined()
+    }
+    try {
+        var val_fn = proxy_get(migration.share(), JsKey.str("validateTargetHeader"), migration.share())
+        var vargs = List<JsVal>.new()
+        vargs.push(current.share())
+        var _vu = invoke_js_function(val_fn, migration.share(), vargs)
+    } catch v_err {
+        throw_unsupported_refusal(migration, take_thrown_val(v_err), "Session header")
+        return JsVal.of_undefined()
+    }
+    return current
+}
+
+fn chain_migrate_header(state JsVal, source JsVal) JsVal {
+    var current = snapshot_session_format_header(source, "stored Session header")
+    var from_raw = proxy_get(current.share(), JsKey.str("version"), current.share())
+    var from_v = session_format_version(from_raw, "stored Session format version")
+    var from_i i64 = validated_num_to_i64(from_v)
+    var cur_ver_i i64 = validated_num_to_i64(state.get_str("currentVersion"))
+    if from_i > cur_ver_i {
+        throw_js_val(
+            session_format_unsupported_migration_error_create(
+                "stored Session uses newer format v" + i64_to_str(from_i) + "; this build writes v" + i64_to_str(cur_ver_i),
+                JsVal.of_undefined()
+            )
+        )
+        return JsVal.of_undefined()
+    }
+    var migrations = state.get_str("migrations")
+    var idx = from_i.to(int)
+    var mlen = migrations.arr_len()
+    while idx < mlen {
+        var m = migrations.arr_get(idx)
+        current = advance_header(m, current)
+        idx = idx + 1
+    }
+    var restore_fn = state.get_str("restoreCurrentHeader")
+    var rargs = List<JsVal>.new()
+    rargs.push(current.move)
+    var restored = invoke_js_function(restore_fn, JsVal.of_undefined(), rargs)
+    var final_h = snapshot_session_format_header(restored, "current Session header restoration")
+    var final_v_i i64 = validated_num_to_i64(proxy_get(final_h.share(), JsKey.str("version"), final_h.share()))
+    if final_v_i != cur_ver_i {
+        throw_js_val(
+            session_format_error_create(
+                "current Session header restorer returned v" + i64_to_str(final_v_i) + "; expected v" + i64_to_str(cur_ver_i),
+                JsVal.of_undefined()
+            )
+        )
+        return JsVal.of_undefined()
+    }
+    return final_h
+}
+
+fn create_chained_stage_ctx(migration JsVal, stage JsVal, downstream JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("migration", migration)
+    st.set_str("stage", stage)
+    st.set_str("downstream", downstream)
+
+    var ctx = JsVal.of_object()
+    ctx.set_str(
+        "emitEvent",
+        register_js_function(
+            "emitEvent",
+            CH_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatChainCallable { op: "stage_emit_event", state: st.share() }
+        )
+    )
+    ctx.set_str(
+        "emitRun",
+        register_js_function(
+            "emitRun",
+            CH_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatChainCallable { op: "stage_emit_run", state: st.share() }
+        )
+    )
+    ctx.set_str(
+        "finish",
+        register_js_function(
+            "finish",
+            CH_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatChainCallable { op: "stage_finish", state: st }
+        )
+    )
+    return ctx
+}
+
+fn chain_create_stream(state JsVal, source_header JsVal, source_cut JsVal, output JsVal) JsVal {
+    var header = source_header.share()
+    var validated_cut = JsVal.of_undefined()
+    if source_cut.tag() != TAG_UNDEFINED {
+        validated_cut = session_format_count(source_cut, "Session inherited event count")
+    }
+    var inherited_cut = validated_cut.share()
+
+    var from_raw = proxy_get(header.share(), JsKey.str("version"), header.share())
+    var from_v = session_format_version(from_raw, "stored Session format version")
+    var from_i i64 = validated_num_to_i64(from_v)
+    var cur_ver_i i64 = validated_num_to_i64(state.get_str("currentVersion"))
+    if from_i > cur_ver_i {
+        throw_js_val(
+            session_format_unsupported_migration_error_create(
+                "stored Session uses newer format v" + i64_to_str(from_i) + "; this build writes v" + i64_to_str(cur_ver_i),
+                JsVal.of_undefined()
+            )
+        )
+        return JsVal.of_undefined()
+    }
+
+    var migrations = state.get_str("migrations")
+    var plan_migrations = List<JsVal>.new()
+    var plan_stages = List<JsVal>.new()
+    var idx = from_i.to(int)
+    var mlen = migrations.arr_len()
+    var step_idx = 0
+    while idx < mlen {
+        var m = migrations.arr_get(idx)
+        var target_header = advance_header(m.share(), header.share())
+        var stage_in = JsVal.of_object()
+        stage_in.set_str("sourceHeader", header.share())
+        stage_in.set_str("targetHeader", target_header.share())
+        stage_in.set_str("sourceInheritedEventCount", inherited_cut.share())
+        var kind_s = "transformed"
+        if step_idx == 0 {
+            kind_s = "decoded"
+        }
+        stage_in.set_str("sourceKind", JsVal.of_str(kind_s))
+        var stage = JsVal.of_undefined()
+        try {
+            var cs_fn = proxy_get(m.share(), JsKey.str("createStage"), m.share())
+            var sargs = List<JsVal>.new()
+            sargs.push(stage_in.move)
+            stage = invoke_js_function(cs_fn, m.share(), sargs)
+        } catch s_err {
+            throw_unsupported_refusal(m, take_thrown_val(s_err), "Session")
+            return JsVal.of_undefined()
+        }
+        header = target_header
+        plan_migrations.push(m.move)
+        plan_stages.push(stage.share())
+        inherited_cut = proxy_get(stage.share(), JsKey.str("headerInheritedEventCount"), stage.share())
+        idx = idx + 1
+        step_idx = step_idx + 1
+    }
+
+    var n_stages = plan_stages.len()
+    var reversed_ctxs = List<JsVal>.new()
+    var downstream = output.share()
+    var r = n_stages - 1
+    while r >= 0 {
+        var ctx = create_chained_stage_ctx(plan_migrations.get(r).share(), plan_stages.get(r).share(), downstream)
+        reversed_ctxs.push(ctx.share())
+        downstream = ctx
+        r = r - 1
+    }
+
+    var ordered_ctxs = JsVal.of_array()
+    var k = reversed_ctxs.len() - 1
+    while k >= 0 {
+        ordered_ctxs.arr_push(reversed_ctxs.get(k).share())
+        k = k - 1
+    }
+
+    var stream_state = JsVal.of_object()
+    stream_state.set_str("input", downstream)
+    stream_state.set_str("stages", ordered_ctxs)
+    stream_state.set_str("sourceCut", validated_cut)
+
+    var stream = JsVal.of_object()
+    stream.set_str("header", header)
+    stream.set_str(
+        "emitEvent",
+        register_js_function(
+            "emitEvent",
+            CH_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatChainCallable { op: "stream_emit_event", state: stream_state.share() }
+        )
+    )
+    stream.set_str(
+        "emitRun",
+        register_js_function(
+            "emitRun",
+            CH_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatChainCallable { op: "stream_emit_run", state: stream_state.share() }
+        )
+    )
+    stream.set_str(
+        "finish",
+        register_js_function(
+            "finish",
+            CH_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatChainCallable { op: "stream_finish", state: stream_state }
+        )
+    )
+    return stream
+}
+
+pub type SessionFormatChainCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .op == "migrate_header" {
+            var src = JsVal.of_undefined()
+            if args.len() > 0 { src = args.get(0).share() }
+            return chain_migrate_header(.state.share(), src)
+        }
+        if .op == "create_stream" {
+            var h = JsVal.of_undefined()
+            var cut = JsVal.of_undefined()
+            var out = JsVal.of_undefined()
+            if args.len() > 0 { h = args.get(0).share() }
+            if args.len() > 1 { cut = args.get(1).share() }
+            if args.len() > 2 { out = args.get(2).share() }
+            return chain_create_stream(.state.share(), h, cut, out)
+        }
+        if .op == "stage_emit_event" {
+            var ev = JsVal.of_undefined()
+            if args.len() > 0 { ev = args.get(0).share() }
+            var m = .state.get_str("migration")
+            var stg = .state.get_str("stage")
+            var d = .state.get_str("downstream")
+            try {
+                var tf_fn = proxy_get(stg.share(), JsKey.str("transformEvent"), stg.share())
+                var targs = List<JsVal>.new()
+                targs.push(ev.move)
+                targs.push(d.move)
+                var _tu = invoke_js_function(tf_fn, stg, targs)
+            } catch err {
+                throw_unsupported_refusal(m, take_thrown_val(err), "Session")
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "stage_emit_run" {
+            var run = JsVal.of_undefined()
+            if args.len() > 0 { run = args.get(0).share() }
+            var m = .state.get_str("migration")
+            var stg = .state.get_str("stage")
+            var d = .state.get_str("downstream")
+            try {
+                var tr_fn = proxy_get(stg.share(), JsKey.str("transformRun"), stg.share())
+                var targs = List<JsVal>.new()
+                targs.push(run.move)
+                targs.push(d.move)
+                var _tu = invoke_js_function(tr_fn, stg, targs)
+            } catch err {
+                throw_unsupported_refusal(m, take_thrown_val(err), "Session")
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "stage_finish" {
+            var m = .state.get_str("migration")
+            var stg = .state.get_str("stage")
+            var d = .state.get_str("downstream")
+            var target_cut = JsVal.of_undefined()
+            try {
+                var f_fn = proxy_get(stg.share(), JsKey.str("finish"), stg.share())
+                var fargs = List<JsVal>.new()
+                fargs.push(d.move)
+                target_cut = invoke_js_function(f_fn, stg.share(), fargs)
+            } catch err {
+                throw_unsupported_refusal(m, take_thrown_val(err), "Session")
+                return JsVal.of_undefined()
+            }
+            var pre_cut = proxy_get(stg.share(), JsKey.str("headerInheritedEventCount"), stg.share())
+            if pre_cut.tag() != TAG_UNDEFINED {
+                var same_cut = false
+                if (target_cut.tag() == 3 || target_cut.tag() == 13) && (pre_cut.tag() == 3 || pre_cut.tag() == 13) {
+                    var eq_i bool = json_integers_equal(pre_cut, target_cut.share())
+                    same_cut = eq_i
+                }
+                if !same_cut {
+                    var m_name = proxy_get(m.share(), JsKey.str("name"), m.share()).as_str()
+                    throw_js_val(
+                        session_format_error_create(
+                            m_name + " changed its predeclared inherited cut",
+                            JsVal.of_undefined()
+                        )
+                    )
+                    return JsVal.of_undefined()
+                }
+            }
+            return target_cut
+        }
+        if .op == "stream_emit_event" {
+            var ev = JsVal.of_undefined()
+            if args.len() > 0 { ev = args.get(0).share() }
+            var inp = .state.get_str("input")
+            var fn_v = proxy_get(inp.share(), JsKey.str("emitEvent"), inp.share())
+            var fargs = List<JsVal>.new()
+            fargs.push(ev.move)
+            var _u = invoke_js_function(fn_v, inp, fargs)
+            return JsVal.of_undefined()
+        }
+        if .op == "stream_emit_run" {
+            var run = JsVal.of_undefined()
+            if args.len() > 0 { run = args.get(0).share() }
+            var inp = .state.get_str("input")
+            var fn_v = proxy_get(inp.share(), JsKey.str("emitRun"), inp.share())
+            var fargs = List<JsVal>.new()
+            fargs.push(run.move)
+            var _u = invoke_js_function(fn_v, inp, fargs)
+            return JsVal.of_undefined()
+        }
+        if .op == "stream_finish" {
+            var cur_cut = .state.get_str("sourceCut")
+            var stgs = .state.get_str("stages")
+            var si = 0
+            var sn = stgs.arr_len()
+            while si < sn {
+                var s_ctx = stgs.arr_get(si)
+                var fn_v = proxy_get(s_ctx.share(), JsKey.str("finish"), s_ctx.share())
+                cur_cut = invoke_js_function(fn_v, s_ctx, List<JsVal>.new())
+                si = si + 1
+            }
+            return session_format_count(cur_cut, "finished Session inherited event count")
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SessionFormatChainCallable {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+/// Compile a unique, complete adjacent migration chain (`createSessionFormatChain`).
+pub fn create_session_format_chain(options JsVal) JsVal {
+    var cur_ver_raw = proxy_get(options.share(), JsKey.str("currentVersion"), options.share())
+    var cur_ver_v = session_format_version(cur_ver_raw, "current Session format version")
+    var cur_ver_i i64 = validated_num_to_i64(cur_ver_v)
+    var restore_hdr_fn = proxy_get(options.share(), JsKey.str("restoreCurrentHeader"), options.share())
+
+    var raw_migrations = proxy_get(options.share(), JsKey.str("migrations"), options.share())
+    var candidates = collect_array_or_iterable(raw_migrations)
+
+    var by_from_nums = List<i64>.new()
+    var by_from_items = List<JsVal>.new()
+    var seen_names = List<Str>.new()
+
+    var ci = 0
+    var cn = candidates.len()
+    while ci < cn {
+        var migration = define_session_format_migration(candidates.get(ci).share())
+        var f_i i64 = validated_num_to_i64(proxy_get(migration.share(), JsKey.str("fromVersion"), migration.share()))
+        var t_i i64 = validated_num_to_i64(proxy_get(migration.share(), JsKey.str("toVersion"), migration.share()))
+        var m_name = proxy_get(migration.share(), JsKey.str("name"), migration.share()).as_str()
+        if find_index_by_from(by_from_nums, f_i) >= 0 {
+            throw_js_val(
+                session_format_error_create(
+                    "Session migration v" + i64_to_str(f_i) + "->v" + i64_to_str(t_i) + " is duplicated",
+                    JsVal.of_undefined()
+                )
+            )
+            return JsVal.of_undefined()
+        }
+        var dup_name bool = str_list_contains(seen_names, m_name)
+        if dup_name {
+            throw_js_val(
+                session_format_error_create(
+                    "Session migration name " + json_quote_str(m_name) + " is duplicated",
+                    JsVal.of_undefined()
+                )
+            )
+            return JsVal.of_undefined()
+        }
+        by_from_nums.push(f_i)
+        by_from_items.push(migration.move)
+        seen_names.push(m_name.move)
+        ci = ci + 1
+    }
+
+    var ordered = JsVal.of_array()
+    var v i64 = 0i64
+    while v < cur_ver_i {
+        var pos = find_index_by_from(by_from_nums, v)
+        if pos < 0 {
+            throw_js_val(
+                session_format_unsupported_migration_error_create(
+                    "Session migration v" + i64_to_str(v) + "->v" + i64_to_str(v + 1i64) + " is missing",
+                    JsVal.of_undefined()
+                )
+            )
+            return JsVal.of_undefined()
+        }
+        ordered.arr_push(by_from_items.get(pos).share())
+        v = v + 1i64
+    }
+
+    if by_from_nums.len() != ordered.arr_len() {
+        var k = 0
+        var bn = by_from_nums.len()
+        while k < bn {
+            var cand_from i64 = by_from_nums.get(k)
+            if cand_from >= cur_ver_i {
+                throw_js_val(
+                    session_format_error_create(
+                        "Session migration from v" + i64_to_str(cand_from) + " does not lead to current v" + i64_to_str(cur_ver_i),
+                        JsVal.of_undefined()
+                    )
+                )
+                return JsVal.of_undefined()
+            }
+            k = k + 1
+        }
+    }
+
+    var frozen_migrations = ordered.freeze()
+    var state = JsVal.of_object()
+    state.set_str("currentVersion", cur_ver_v.share())
+    state.set_str("migrations", frozen_migrations)
+    state.set_str("restoreCurrentHeader", restore_hdr_fn)
+
+    var chain_obj = JsVal.of_object()
+    chain_obj.set_str("currentVersion", cur_ver_v)
+    chain_obj.set_str(
+        "createStream",
+        register_js_function(
+            "createStream",
+            CH_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatChainCallable { op: "create_stream", state: state.share() }
+        )
+    )
+    chain_obj.set_str(
+        "migrateHeader",
+        register_js_function(
+            "migrateHeader",
+            CH_FN_REGULAR,
+            false,
+            JsVal.of_undefined(),
+            SessionFormatChainCallable { op: "migrate_header", state: state }
+        )
+    )
+    return chain_obj.freeze()
+}

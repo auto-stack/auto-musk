@@ -1,0 +1,166 @@
+// Pure Auto `@deepseek-ai/dsh-session-format` JSON boundary helpers mirrored from
+// `packages/session/session-format/src/json.ts` (blob a4a35a32a2fcb9aea59a5ec770f29c4d08ed55ad)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use util_values.index.deep_freeze
+use util_values.index.snapshot_json_value
+
+use error.session_format_error_create
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+const MAX_SAFE_F64 f64 = 9007199254740991.0d
+const MIN_SAFE_F64 f64 = -9007199254740991.0d
+
+/// Test whether a value is a non-null, non-array object (`isSessionFormatJsonObject`).
+pub fn is_session_format_json_object(value JsVal) bool {
+    return value.tag() == TAG_OBJECT
+}
+
+fn is_valid_safe_float(value JsVal) bool {
+    var fin bool = value.is_finite_number()
+    if !fin {
+        return false
+    }
+    var f = value.as_f64()
+    if f < MIN_SAFE_F64 || f > MAX_SAFE_F64 {
+        return false
+    }
+    var truncated i64 = f.to(i64)
+    return truncated.to(f64) == f
+}
+
+/// Convert a validated count/safe-integer `JsVal` to `i64`.
+pub fn validated_num_to_i64(value JsVal) i64 {
+    if value.tag() == TAG_INT {
+        return value.as_int().to(i64)
+    }
+    if value.tag() == TAG_FLOAT {
+        return value.as_f64().to(i64)
+    }
+    return 0i64
+}
+
+/// Compare two validated integer `JsVal` values for numeric equality (`a == b`).
+pub fn json_integers_equal(left JsVal, right JsVal) bool {
+    return validated_num_to_i64(left) == validated_num_to_i64(right)
+}
+
+/// Require a non-negative safe integer without negative zero (`sessionFormatCount`).
+pub fn session_format_count(value JsVal, label Str) JsVal {
+    var t = value.tag()
+    if t == TAG_NEG_ZERO {
+        throw_js_val(session_format_error_create(label + " must be a non-negative safe integer", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    if t == TAG_INT {
+        var n = value.as_int()
+        if n >= 0 {
+            return value
+        }
+        throw_js_val(session_format_error_create(label + " must be a non-negative safe integer", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    if t == TAG_FLOAT {
+        var safe_ok bool = is_valid_safe_float(value.share())
+        if safe_ok && value.as_f64() >= 0.0d {
+            return value
+        }
+    }
+    throw_js_val(session_format_error_create(label + " must be a non-negative safe integer", JsVal.of_undefined()))
+    return JsVal.of_undefined()
+}
+
+/// Require a safe integer without negative zero (`sessionFormatSafeInteger`).
+pub fn session_format_safe_integer(value JsVal, label Str) JsVal {
+    var t = value.tag()
+    if t == TAG_NEG_ZERO {
+        throw_js_val(session_format_error_create(label + " must be a safe integer", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    if t == TAG_INT {
+        return value
+    }
+    if t == TAG_FLOAT {
+        var safe_ok bool = is_valid_safe_float(value.share())
+        if safe_ok {
+            return value
+        }
+    }
+    throw_js_val(session_format_error_create(label + " must be a safe integer", JsVal.of_undefined()))
+    return JsVal.of_undefined()
+}
+
+/// Require a non-negative integral format version (`sessionFormatVersion`).
+pub fn session_format_version(value JsVal, label Str) JsVal {
+    var use_label = label
+    if use_label == "" {
+        use_label = "Session format version"
+    }
+    return session_format_count(value, use_label)
+}
+
+/// Read only the version required for directional dispatch (`inspectSessionFormatVersion`).
+pub fn inspect_session_format_version(header_value JsVal) JsVal {
+    var is_obj bool = is_session_format_json_object(header_value.share())
+    if !is_obj {
+        throw_js_val(session_format_error_create("Session header must be a JSON object", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var ver_v = proxy_get(header_value.share(), JsKey.str("version"), header_value.share())
+    return session_format_version(ver_v, "Session format version")
+}
+
+/// Detach and deeply freeze a caller-supplied lossless JSON value (`snapshotSessionFormatJson`).
+pub fn snapshot_session_format_json(value JsVal, label Str) JsVal {
+    var use_label = label
+    if use_label == "" {
+        use_label = "Session value"
+    }
+    var snap = snapshot_json_value(value)
+    if snap.tag() == TAG_UNDEFINED {
+        throw_js_val(session_format_error_create(use_label + " is not lossless JSON", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    return deep_freeze(snap)
+}
+
+/// Snapshot one logical header without inspecting an event body (`snapshotSessionFormatHeader`).
+pub fn snapshot_session_format_header(header JsVal, label Str) JsVal {
+    var use_label = label
+    if use_label == "" {
+        use_label = "Session header"
+    }
+    var snap = snapshot_session_format_json(header, use_label.clone())
+    var is_obj bool = is_session_format_json_object(snap.share())
+    if !is_obj {
+        throw_js_val(session_format_error_create(use_label + " must be a JSON object", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var _ver = inspect_session_format_version(snap.share())
+    var id_v = proxy_get(snap.share(), JsKey.str("id"), snap.share())
+    if id_v.tag() != TAG_STR {
+        throw_js_val(session_format_error_create(use_label + " id must be a string", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var cat_v = proxy_get(snap.share(), JsKey.str("createdAt"), snap.share())
+    var _cat = session_format_count(cat_v, use_label + " createdAt")
+    var seeded_v = proxy_get(snap.share(), JsKey.str("isSeeded"), snap.share())
+    if seeded_v.tag() != TAG_BOOL {
+        throw_js_val(session_format_error_create(use_label + " isSeeded must be a boolean", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var depth_v = proxy_get(snap.share(), JsKey.str("delegationDepth"), snap.share())
+    var _depth = session_format_count(depth_v, use_label + " delegationDepth")
+    return snap
+}

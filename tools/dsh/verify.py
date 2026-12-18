@@ -65,6 +65,7 @@ class PlanSpec:
     ts_use_rc_loader: bool = False
     ts_typeprobe_relaxed_any: bool = False
     ts_typeprobe_node_types: bool = False
+    ts_typeprobe_exact_optional: bool = False
     extra_ts_probe_files: tuple[tuple[str, str], ...] = ()
     auto_pac_deps: tuple[tuple[str, str], ...] = ()
     expected_case_steps: tuple[tuple[str, tuple[int, ...]], ...] = ()
@@ -1636,6 +1637,55 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_2_v02_json_value_and_uplink_item", (1, 2)),
             ("case_3_v03_remote_info_lazy_input_and_invoke", (1, 2)),
             ("case_4_v04_decorators_bindings_and_invocation_accessor", (1, 2)),
+        ),
+    ),
+    "045": PlanSpec(
+        plan_id="045",
+        lock_key="045",
+        map_rel="upstream/maps/packages/session/session-format/src/index.toml",
+        target_module="index",
+        target_rel="packages/session/session-format/src/index.at",
+        test_rel="packages/session/session-format/tests/session_format.spec.at",
+        upstream_filter="@deepseek-ai/dsh-session-format...",
+        upstream_spec_rel="packages/session/session-format/tests/catalog.spec.ts",
+        extra_upstream_specs=(
+            "packages/session/session-format/tests/chain.spec.ts",
+            "packages/session/session-format/tests/filename.spec.ts",
+            "packages/session/session-format/tests/json.spec.ts",
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-session-format",
+        tsconfig_expected_path="./packages/session/session-format/src",
+        expected_vitest_count=31,
+        expected_vitest_pending=0,
+        expected_vitest_total_count=31,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("util_values", "packages/util/values"),
+            ("dsh_session_format", "packages/session/session-format"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/session-format.ts",
+        type_probe_rel="tools/dsh/probes/session-format-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-util-values...",
+            "@deepseek-ai/dsh-session-format...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_node_types=True,
+        ts_typeprobe_exact_optional=True,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_json_guards_snapshots_and_filenames", (1, 2)),
+            ("case_2_v02_event_collector_and_migration_declarations", (1, 2)),
+            ("case_3_v03_chain_streaming_multi_stage_and_refusals", (1, 2)),
+            ("case_4_v04_catalog_header_restore_and_encode", (1, 2)),
         ),
     ),
 }
@@ -3830,7 +3880,7 @@ def compare(
                     "composite": False,
                     "incremental": False,
                     "noUncheckedIndexedAccess": False,
-                    "exactOptionalPropertyTypes": False,
+                    "exactOptionalPropertyTypes": spec.ts_typeprobe_exact_optional,
                     "noImplicitOverride": False,
                     "noUnusedLocals": False,
                     "noUnusedParameters": False,
