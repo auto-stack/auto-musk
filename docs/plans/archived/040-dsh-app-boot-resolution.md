@@ -1,12 +1,12 @@
 ---
 plan_id: PLAN-040
-status: in_progress
+status: done
 feature_name: R3-B App-Boot Profile Resolution, Package-Meta & Compatibility-Preflight
 author: [Antigravity]
 created_at: 2026-12-18
 updated_at: 2026-12-18
 plan_revision: 1
-current_step: 1
+current_step: 7
 total_steps: 7
 supersedes_spec_components: []
 new_spec_components: []
@@ -50,9 +50,9 @@ Windows x64、Auto 原生 A2R（`auto.exe` + `AUTO_ACE_RUST="ace"`）、Python 3
 
 ## 4. 任务拆分
 
-- **T-01**：建立工作树、验证 `wt-guard`、起草计划书、更新 Roadmap 与 `packages/boot/app-boot/pac.at`。
-- **T-02**：纯 Auto 实现 `profile_resolution_legacy_links.at`、`profile_resolution_resolver.at`、`profile_resolution_worker_bootstrap.at`、`package_meta.at`、`compatibility_preflight.at`。
-- **T-03**：补齐 `upstream/dsh.lock`、5 份 TOML 映射、`tools/dsh/verify.py`、双端探针 `app-boot-resolution{,-types}.ts`、Auto 用例 `app_boot_resolution.spec.at` 与 `tests/test_dsh_040_app_boot_resolution.py`。
-- **T-04 & T-05**：运行 `check-source 040`、`compare 040`、`unittest tests/test_dsh_040_app_boot_resolution.py -v`、V-05 回归（`compare 010`/`027`/`030`/`032`/`038`/`039`、`test_dsh_011_verify_contract.py`）、纯净扫描与 `wt-guard`，提交干净基线。
-- **T-06**：派遣独立只读 `self` 复审 subagent 核查已提交基线，取得 `VERDICT: PASS`（`blocking_findings: 0`）。
-- **T-07**：产出正式复审 `docs/reviews/040-dsh-app-boot-resolution.md`、交付报告 `docs/reports/040-dsh-app-boot-resolution.md`，更新 `docs/designs/014-native-harness.md` 与 `docs/roadmaps/native-harness.md`，归档计划书，`wt-guard` + `rebase main` + `wt-guard` + `--ff-only` 合回并复验 `main`。
+- **T-01**（已完成）：建立工作树、验证 `wt-guard`、起草计划书、更新 Roadmap 与 `packages/boot/app-boot/pac.at`。
+- **T-02**（已完成）：纯 Auto 实现 `profile_resolution_legacy_links.at`、`profile_resolution_resolver.at`、`profile_resolution_worker_bootstrap.at`、`package_meta.at`、`compatibility_preflight.at`。
+- **T-03**（已完成）：补齐 `upstream/dsh.lock`、5 份 TOML 映射、`tools/dsh/verify.py`、双端探针 `app-boot-resolution{,-types}.ts`、Auto 用例 `app_boot_resolution.spec.at` 与 `tests/test_dsh_040_app_boot_resolution.py`。
+- **T-04 & T-05**（已完成）：运行 `check-source 040`、`compare 040`、`unittest tests/test_dsh_040_app_boot_resolution.py -v`（`4/4 OK`）、V-05 回归（`compare 010`/`027`/`030`/`032`/`038`/`039`、`test_dsh_011_verify_contract.py` `4/4 OK`）、纯净扫描与 `wt-guard`（`clean`），提交干净基线 `8cbf0a5d475ae6a178eab2faab82c9d5e97ca272`。
+- **T-06**（已完成）：独立只读 `self` 复审 subagent 核查提交 `8cbf0a5d`，一次性返回 `VERDICT: PASS`（`blocking_findings: 0`，`non_blocking_findings: 2`）。
+- **T-07**（已完成）：产出正式复审 [040-dsh-app-boot-resolution.md](../../reviews/040-dsh-app-boot-resolution.md) 与交付报告 [040-dsh-app-boot-resolution.md](../../reports/040-dsh-app-boot-resolution.md)，更新 `docs/designs/014-native-harness.md` 与 `docs/roadmaps/native-harness.md`，归档本计划书并经 `wt-guard` + `rebase main` + `wt-guard` + `--ff-only` 合回并复验 `main`。
