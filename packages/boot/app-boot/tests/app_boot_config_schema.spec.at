@@ -1,0 +1,866 @@
+// Dual-end Auto spec for PLAN-039 (`@deepseek-ai/dsh-app-boot/config-schema`):
+// `config_schema_types`, `config_schema_native`, `config_schema_pattern`,
+// `config_schema_projector`, `config_schema_document`.
+// Mirrors `tools/dsh/probes/app-boot-config-schema.ts` identically (4 cases x 2 steps = 8 traces).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.js_builtin_ctor
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use schemastery.index.Schema
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_array
+use schemastery.index.schema_boolean
+use schemastery.index.schema_const
+use schemastery.index.schema_dict
+use schemastery.index.schema_dict_with_key
+use schemastery.index.schema_from
+use schemastery.index.schema_function
+use schemastery.index.schema_lazy
+use schemastery.index.schema_never
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_transform
+use schemastery.index.schema_union
+use app_boot.config_schema_native.is_native_config_schema
+use app_boot.config_schema_pattern.create_pattern_check
+use app_boot.config_schema_projector.create_config_projector
+use app_boot.config_schema_projector.loader_expression_schema
+use app_boot.config_schema_projector.validate_json_schema_2020
+use app_boot.config_schema_document.build_config_schema_document
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_OBJECT int = 6
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    var obj = JsVal.of_object()
+    obj.set_str("case", JsVal.of_str(case_name))
+    obj.set_str("step", JsVal.of_int(step))
+    obj.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        obj.set_str(k.clone(), payload.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(obj))
+}
+
+fn emit_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+fn str_list_contains_spec(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i) == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn lim_contains(proj JsVal, substr Str) bool {
+    var arr = proj.prop_own_value(JsKey.str("limitations"))
+    var i = 0
+    while i < arr.arr_len() {
+        var v = arr.arr_get(i)
+        if v.tag() == JS_STR && v.as_str().contains(substr.clone()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn accepts_proj(proj JsVal, input JsVal) bool {
+    var defs_in = proj.prop_own_value(JsKey.str("definitions"))
+    var defs = JsVal.of_object()
+    var dkeys = defs_in.own_enumerable_string_keys()
+    var i = 0
+    while i < dkeys.len() {
+        var dk = dkeys.get(i).clone()
+        defs.set_str(dk.clone(), defs_in.prop_own_value(JsKey.str(dk)))
+        i = i + 1
+    }
+    defs.set_str("loaderExpression", loader_expression_schema())
+    var schema = proj.prop_own_value(JsKey.str("schema"))
+    return validate_json_schema_2020(schema, defs, input)
+}
+
+fn accepts_doc(doc JsVal, input JsVal) bool {
+    var defs = doc.prop_own_value(JsKey.str("$defs"))
+    return validate_json_schema_2020(doc, defs, input)
+}
+
+fn accepts_patch(doc JsVal, input JsVal) bool {
+    var defs = doc.prop_own_value(JsKey.str("$defs"))
+    var ref_s = JsVal.of_object()
+    ref_s.set_str("$ref", JsVal.of_str("#/$defs/patchList"))
+    return validate_json_schema_2020(ref_s, defs, input)
+}
+
+fn make_regex_obj(source Str, flags Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("source", JsVal.of_str(source))
+    o.set_str("flags", JsVal.of_str(flags))
+    return o
+}
+
+fn make_expr(s Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("__jsExpr", JsVal.of_str(s))
+    return o
+}
+
+type NoopCallable as JsCallable {
+    pub pad int
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal { return JsVal.of_undefined() }
+    fn clone_cb() JsCallable { var c JsCallable = NoopCallable { pad: 0 }; return c }
+}
+
+type CountCallState {
+    pub count int
+}
+
+type CounterTfCallable as JsCallable {
+    pub state JsVal
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var cur = .state.arr_get(0).as_int() + 1
+        .state.arr_set(0, JsVal.of_int(cur))
+        if args.len() > 0 { return args.get(0).share() }
+        return JsVal.of_undefined()
+    }
+    fn clone_cb() JsCallable { var c JsCallable = CounterTfCallable { state: .state.share() }; return c }
+}
+
+type ThrowRenderCallable as JsCallable {
+    pub pad int
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        throw_plain_error("Error", "DO_NOT_CALL_RENDER")
+        return JsVal.of_undefined()
+    }
+    fn clone_cb() JsCallable { var c JsCallable = ThrowRenderCallable { pad: 0 }; return c }
+}
+
+type FlagCallable as JsCallable {
+    pub flag JsVal
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        .flag.arr_set(0, JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    fn clone_cb() JsCallable { var c JsCallable = FlagCallable { flag: .flag.share() }; return c }
+}
+
+type ThrowGetterHandler as JsProxyHandler {
+    pub msg Str
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        throw_plain_error("Error", .msg.clone())
+        return JsVal.of_undefined()
+    }
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        target.set_prop(prop, value)
+        return true
+    }
+    fn trap_has(target JsVal, prop JsKey) bool {
+        return target.has_own(prop)
+    }
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = ThrowGetterHandler { msg: .msg.clone() }
+        return h
+    }
+}
+
+type LazyStaticBuilder as JsCallable {
+    pub target JsVal
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return .target.share()
+    }
+    fn clone_cb() JsCallable {
+        var c JsCallable = LazyStaticBuilder { target: .target.share() }
+        return c
+    }
+}
+
+type LazySeqBuilder as JsCallable {
+    pub calls JsVal
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var next = .calls.arr_get(0).as_int() + 1
+        .calls.arr_set(0, JsVal.of_int(next))
+        if next == 1 {
+            return schema_string().required_default().raw
+        }
+        return schema_number().required_default().raw
+    }
+    fn clone_cb() JsCallable {
+        var c JsCallable = LazySeqBuilder { calls: .calls.share() }
+        return c
+    }
+}
+
+type LazyRecBuilder as JsCallable {
+    pub rec_box JsVal
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var rec_node = .rec_box.arr_get(0)
+        var children_s = schema_array(rec_node)
+        var d = JsVal.of_object()
+        d.set_str("children", children_s.raw)
+        return schema_object(d).raw
+    }
+    fn clone_cb() JsCallable {
+        var c JsCallable = LazyRecBuilder { rec_box: .rec_box.share() }
+        return c
+    }
+}
+
+fn make_lazy_with_builder(cb JsCallable) Schema {
+    var s = schema_lazy("b")
+    var fn_v = register_js_function("lazyBuilder", 1, false, JsVal.of_undefined(), cb)
+    s.raw.set_str("builder", fn_v)
+    return s
+}
+
+fn make_req_str_s() Schema {
+    return schema_string().required_default()
+}
+
+fn project_one(proj_fn JsVal, raw_schema JsVal, prefix Str) JsVal {
+    var args = List<JsVal>.new()
+    args.push(raw_schema)
+    args.push(JsVal.of_str(prefix))
+    return proxy_apply(proj_fn, JsVal.of_undefined(), args)
+}
+
+fn err_msg_spec(m Str) Str {
+    var ev = take_thrown_val(m)
+    var t = ev.tag()
+    if t == JS_STR { return ev.as_str() }
+    if t == JS_OBJECT {
+        var mv = ev.get_prop(JsKey.str("message"))
+        if mv.tag() == JS_STR { return mv.as_str() }
+    }
+    return m
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_native_and_pattern_portability"
+    var noop JsCallable = NoopCallable { pad: 0 }
+    var fn_native = register_js_function("fnNative", 1, false, JsVal.of_undefined(), noop)
+    fn_native.set_str("type", JsVal.of_str("any"))
+    fn_native.set_str("meta", JsVal.of_object())
+    fn_native.set_prop(JsKey.sym(JsSymbol.for_key("schemastery")), JsVal.of_bool(true))
+
+    var bad_meta = JsVal.of_object()
+    bad_meta.set_str("type", JsVal.of_str("string"))
+    bad_meta.set_str("meta", JsVal.of_null())
+    bad_meta.set_prop(JsKey.sym(JsSymbol.for_key("schemastery")), JsVal.of_bool(true))
+
+    var bad_type = JsVal.of_object()
+    bad_type.set_str("type", JsVal.of_int(1))
+    bad_type.set_str("meta", JsVal.of_object())
+    bad_type.set_prop(JsKey.sym(JsSymbol.for_key("schemastery")), JsVal.of_bool(true))
+
+    var plain_fake = JsVal.of_object()
+    plain_fake.set_str("type", JsVal.of_str("string"))
+    plain_fake.set_str("meta", JsVal.of_object())
+
+    var lazy_cb JsCallable = LazyStaticBuilder { target: schema_number().raw }
+    var lazy_s = make_lazy_with_builder(lazy_cb)
+
+    var nres = JsVal.of_array()
+    nres.arr_push(JsVal.of_bool(is_native_config_schema(JsVal.of_null())))
+    nres.arr_push(JsVal.of_bool(is_native_config_schema(JsVal.of_object())))
+    nres.arr_push(JsVal.of_bool(is_native_config_schema(plain_fake)))
+    nres.arr_push(JsVal.of_bool(is_native_config_schema(schema_string().raw)))
+    nres.arr_push(JsVal.of_bool(is_native_config_schema(lazy_s.raw)))
+    nres.arr_push(JsVal.of_bool(is_native_config_schema(fn_native)))
+    nres.arr_push(JsVal.of_bool(is_native_config_schema(bad_meta)))
+    nres.arr_push(JsVal.of_bool(is_native_config_schema(bad_type)))
+    var p1 = JsVal.of_object()
+    p1.set_str("results", nres)
+    emit_trace(c, 1, "native_checks", p1)
+
+    var pat_fn = promise_value(create_pattern_check())
+    var srcs = List<Str>.new()
+    var flgs = List<Str>.new()
+    var has_flgs = List<bool>.new()
+
+    srcs.push("^[A-Za-z0-9_-]{1,32}$"); flgs.push(""); has_flgs.push(true)
+    srcs.push("^https?:\\/\\/\\S+$"); flgs.push(""); has_flgs.push(true)
+    srcs.push("\\S"); flgs.push(""); has_flgs.push(true)
+    srcs.push("^.$"); flgs.push(""); has_flgs.push(true)
+    srcs.push("\\uD83D"); flgs.push(""); has_flgs.push(true)
+    srcs.push("\\a"); flgs.push(""); has_flgs.push(true)
+    srcs.push("\\p{Letter}"); flgs.push(""); has_flgs.push(true)
+    srcs.push("^.$"); flgs.push("u"); has_flgs.push(true)
+    srcs.push("\\a"); flgs.push("u"); has_flgs.push(true)
+    srcs.push("^[a-z]+$"); flgs.push("i"); has_flgs.push(true)
+    srcs.push("\\S+\\S+"); flgs.push(""); has_flgs.push(true)
+    srcs.push("(?:abc)"); flgs.push(""); has_flgs.push(true)
+    srcs.push("[\\uD7ff-\\uE000]"); flgs.push(""); has_flgs.push(true)
+    srcs.push("[\\uE000-\\uF000]"); flgs.push(""); has_flgs.push(true)
+    srcs.push("."); flgs.push(""); has_flgs.push(true)
+    srcs.push("[^x]"); flgs.push(""); has_flgs.push(true)
+    srcs.push("^\\d+\\s\\w+$"); flgs.push(""); has_flgs.push(true)
+    srcs.push("a?"); flgs.push(""); has_flgs.push(true)
+    srcs.push("(?=a)a"); flgs.push(""); has_flgs.push(true)
+    srcs.push("\\bfoo\\b"); flgs.push(""); has_flgs.push(true)
+    srcs.push("a.*\\B"); flgs.push(""); has_flgs.push(true)
+    srcs.push("a.+\\B"); flgs.push(""); has_flgs.push(true)
+    srcs.push("a\\D*\\B"); flgs.push(""); has_flgs.push(true)
+    srcs.push("a\\W+\\B"); flgs.push(""); has_flgs.push(true)
+    srcs.push("a.*\\b"); flgs.push(""); has_flgs.push(true)
+    srcs.push("plain"); flgs.push(""); has_flgs.push(false)
+
+    var pres = JsVal.of_array()
+    var i = 0
+    while i < srcs.len() {
+        var pargs = List<JsVal>.new()
+        pargs.push(JsVal.of_str(srcs.get(i).clone()))
+        if has_flgs.get(i) { pargs.push(JsVal.of_str(flgs.get(i).clone())) }
+        pres.arr_push(proxy_apply(pat_fn.share(), JsVal.of_undefined(), pargs))
+        i = i + 1
+    }
+    var p2 = JsVal.of_object()
+    p2.set_str("count", JsVal.of_int(pres.arr_len()))
+    p2.set_str("results", pres)
+    emit_trace(c, 2, "pattern_matrix", p2)
+    emit_pass(c)
+}
+
+fn push_omission(arr JsVal, proj_fn JsVal, label Str, s Schema) void {
+    var r = project_one(proj_fn, s.raw, "test")
+    var row = JsVal.of_object()
+    row.set_str("label", JsVal.of_str(label))
+    row.set_str("am", r.prop_own_value(JsKey.str("acceptsMissing")))
+    row.set_str("nullOk", JsVal.of_bool(accepts_proj(r.share(), JsVal.of_null())))
+    row.set_str("limCount", JsVal.of_int(r.prop_own_value(JsKey.str("limitations")).arr_len()))
+    arr.arr_push(row)
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_projector_primitives_containers_and_constants"
+    var proj_fn = promise_value(create_config_projector())
+
+    var omissions = JsVal.of_array()
+    push_omission(omissions.share(), proj_fn.share(), "opt_str", schema_string())
+    push_omission(omissions.share(), proj_fn.share(), "req_str", make_req_str_s())
+    push_omission(omissions.share(), proj_fn.share(), "req_def", make_req_str_s().default_val(JsVal.of_str("fallback")))
+    push_omission(omissions.share(), proj_fn.share(), "def_num", schema_number().default_val(JsVal.of_int(3)))
+    push_omission(omissions.share(), proj_fn.share(), "bad_def", schema_number().default_val(JsVal.of_str("invalid")))
+    var d_imp = JsVal.of_object(); d_imp.set_str("token", make_req_str_s().raw)
+    push_omission(omissions.share(), proj_fn.share(), "imp_obj", schema_object(d_imp))
+    push_omission(omissions.share(), proj_fn.share(), "arr_req", schema_array(make_req_str_s().raw).min_int(1))
+    var d_imp2 = JsVal.of_object(); d_imp2.set_str("token", make_req_str_s().raw)
+    var ulist = List<JsVal>.new(); ulist.push(schema_object(d_imp2).raw)
+    push_omission(omissions.share(), proj_fn.share(), "union_req", schema_union(ulist))
+    push_omission(omissions.share(), proj_fn.share(), "rem_arr", schema_array(make_req_str_s().raw).min_int(1).extra("default", JsVal.of_undefined()))
+    push_omission(omissions.share(), proj_fn.share(), "never_opt", schema_never())
+    push_omission(omissions.share(), proj_fn.share(), "never_req", schema_never().required_default())
+    push_omission(omissions.share(), proj_fn.share(), "null_const_req", schema_const(JsVal.of_null()).required_default())
+    push_omission(omissions.share(), proj_fn.share(), "null_const", schema_const(JsVal.of_null()))
+    push_omission(omissions.share(), proj_fn.share(), "undef_const", schema_const(JsVal.of_undefined()))
+    push_omission(omissions.share(), proj_fn.share(), "undef_const_req", schema_const(JsVal.of_undefined()).required_default())
+
+    var u1d = JsVal.of_object(); u1d.set_str("command", make_req_str_s().raw); u1d.set_str("transport", schema_const(JsVal.of_str("stdio")).raw)
+    var u2d = JsVal.of_object(); u2d.set_str("url", make_req_str_s().raw); u2d.set_str("transport", schema_const(JsVal.of_str("http")).raw)
+    var uitems = List<JsVal>.new(); uitems.push(schema_object(u1d).raw); uitems.push(schema_object(u2d).raw)
+    var u_ov = project_one(proj_fn.share(), schema_union(uitems).raw, "test")
+    var ov_in = JsVal.of_object(); ov_in.set_str("command", JsVal.of_str("server")); ov_in.set_str("url", JsVal.of_str("https://example.com"))
+    var u_json = js_json_stringify(u_ov.prop_own_value(JsKey.str("schema")))
+    var uchecks = JsVal.of_array()
+    uchecks.arr_push(JsVal.of_bool(accepts_proj(u_ov, ov_in)))
+    uchecks.arr_push(JsVal.of_bool(u_json.contains("oneOf")))
+    uchecks.arr_push(JsVal.of_bool(u_json.contains("first-success")))
+
+    var step_int = project_one(proj_fn.share(), schema_number().min_int(1).max_int(10).step_int(1).raw, "test")
+    var step_neg = project_one(proj_fn.share(), schema_number().step_int(-2).min_int(0).raw, "test")
+    var step_frac = project_one(proj_fn.share(), schema_number().step_f64(0.1d).raw, "test")
+    var str_max = project_one(proj_fn.share(), schema_string().max_int(4).raw, "test")
+    var inf_min_s = schema_number(); inf_min_s.raw.get_str("meta").set_str("min", JsVal.of_pos_inf())
+    var inf_min_r = project_one(proj_fn.share(), inf_min_s.raw, "test")
+    var inert_max_s = schema_number(); inert_max_s.raw.get_str("meta").set_str("max", JsVal.of_pos_inf())
+    var inert_max_r = project_one(proj_fn.share(), inert_max_s.raw, "test")
+    var st_ninf_s = schema_number(); st_ninf_s.raw.get_str("meta").set_str("min", JsVal.of_neg_inf()); st_ninf_s.raw.get_str("meta").set_str("step", JsVal.of_int(2))
+    var st_ninf_r = project_one(proj_fn.share(), st_ninf_s.raw, "test")
+
+    var nchecks = JsVal.of_array()
+    nchecks.arr_push(JsVal.of_bool(accepts_proj(step_int.share(), JsVal.of_int(2))))
+    nchecks.arr_push(JsVal.of_bool(accepts_proj(step_int.share(), JsVal.of_float(1.5d))))
+    nchecks.arr_push(JsVal.of_bool(accepts_proj(step_int.share(), JsVal.of_int(11))))
+    nchecks.arr_push(JsVal.of_bool(accepts_proj(step_neg, JsVal.of_int(4))))
+    nchecks.arr_push(JsVal.of_bool(step_frac.prop_own_value(JsKey.str("limitations")).arr_len() > 0))
+    nchecks.arr_push(JsVal.of_bool(accepts_proj(str_max.share(), JsVal.of_str("abcde"))))
+    nchecks.arr_push(JsVal.of_bool(accepts_proj(str_max, JsVal.of_str("😀😀😀"))))
+    nchecks.arr_push(JsVal.of_bool(inf_min_r.prop_own_value(JsKey.str("limitations")).arr_len() > 0 && accepts_proj(inf_min_r.share(), JsVal.of_int(3)) && !accepts_proj(inf_min_r, JsVal.of_str("x"))))
+    nchecks.arr_push(JsVal.of_bool(inert_max_r.prop_own_value(JsKey.str("limitations")).arr_len() == 0))
+    nchecks.arr_push(JsVal.of_bool(lim_contains(st_ninf_r, "non-finite min")))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("omissions", omissions)
+    p1.set_str("unionChecks", uchecks)
+    p1.set_str("numStrChecks", nchecks)
+    emit_trace(c, 1, "projection_core_matrix", p1)
+
+    // Step 2: constants and annotations
+    var c_val = JsVal.of_object(); c_val.set_str("value", JsVal.of_int(1)); c_val.set_str("nullable", JsVal.of_null())
+    var obj_const = project_one(proj_fn.share(), schema_const(c_val).raw, "test")
+    var oc1 = JsVal.of_object(); oc1.set_str("value", make_expr("1")); oc1.set_str("nullable", JsVal.of_null())
+    var oc2 = JsVal.of_object(); oc2.set_str("value", JsVal.of_int(2)); oc2.set_str("nullable", JsVal.of_null())
+    var oc3 = JsVal.of_object(); oc3.set_str("value", JsVal.of_int(1)); oc3.set_str("nullable", JsVal.of_null()); oc3.set_str("extra", JsVal.of_int(1))
+    var oc4 = JsVal.of_object(); oc4.set_str("value", JsVal.of_int(1)); oc4.set_str("extra", make_expr("ctx.optional"))
+
+    var nc_inner = JsVal.of_object(); nc_inner.set_str("x", JsVal.of_undefined())
+    var nc_arr = JsVal.of_array(); nc_arr.arr_push(JsVal.of_undefined())
+    var nc_obj = JsVal.of_object(); nc_obj.set_str("nested", nc_inner); nc_obj.set_str("values", nc_arr)
+    var nullish_const = project_one(proj_fn.share(), schema_const(nc_obj).raw, "test")
+    var nci1_n = JsVal.of_object(); var nci1_a = JsVal.of_array(); nci1_a.arr_push(JsVal.of_null())
+    var nci1 = JsVal.of_object(); nci1.set_str("nested", nci1_n); nci1.set_str("values", nci1_a); nci1.set_str("extra", JsVal.of_null())
+    var nci2_n = JsVal.of_object(); var nci2 = JsVal.of_object(); nci2.set_str("nested", nci2_n); nci2.set_str("values", JsVal.of_array())
+
+    var proto_val = js_json_parse("{\"__proto__\":{}}")
+    var proto_def = project_one(proj_fn.share(), schema_const(JsVal.of_object()).default_val(proto_val.share()).raw, "test")
+    var empty_obj_const = project_one(proj_fn.share(), schema_const(JsVal.of_object()).raw, "test")
+    var ts_obj = JsVal.of_object(); ts_obj.set_str("toString", JsVal.of_null())
+    var named_ts = project_one(proj_fn.share(), schema_const(ts_obj.share()).raw, "test")
+
+    var cchecks = JsVal.of_array()
+    cchecks.arr_push(JsVal.of_bool(accepts_proj(obj_const.share(), oc1)))
+    cchecks.arr_push(JsVal.of_bool(accepts_proj(obj_const.share(), oc2)))
+    cchecks.arr_push(JsVal.of_bool(accepts_proj(obj_const.share(), oc3)))
+    cchecks.arr_push(JsVal.of_bool(accepts_proj(obj_const, oc4)))
+    cchecks.arr_push(JsVal.of_bool(accepts_proj(nullish_const.share(), nci1)))
+    cchecks.arr_push(JsVal.of_bool(accepts_proj(nullish_const, nci2)))
+    cchecks.arr_push(JsVal.of_bool(accepts_proj(proto_def.share(), proto_val)))
+    cchecks.arr_push(proto_def.prop_own_value(JsKey.str("acceptsMissing")))
+    cchecks.arr_push(JsVal.of_bool(empty_obj_const.prop_own_value(JsKey.str("limitations")).arr_len() > 0))
+    cchecks.arr_push(JsVal.of_bool(accepts_proj(named_ts.share(), JsVal.of_object())))
+    cchecks.arr_push(JsVal.of_bool(accepts_proj(named_ts, ts_obj)))
+
+    var cyc = JsVal.of_object(); cyc.set_str("self", cyc.share())
+    var cyc_r = project_one(proj_fn.share(), schema_string().extra("default", cyc).raw, "test")
+    var njson_r = project_one(proj_fn.share(), schema_string().extra("default", JsVal.of_pos_inf()).raw, "test")
+
+    var th_target = JsVal.of_object(); th_target.set_str("field", JsVal.of_int(0))
+    var th_handler JsProxyHandler = ThrowGetterHandler { msg: "annotation getter failed" }
+    var th_proxy = create_proxy(th_target, th_handler)
+    th_proxy.set_str("field", JsVal.of_int(0))
+    var th_def_r = project_one(proj_fn.share(), schema_string().extra("default", th_proxy.share()).raw, "test")
+    var th_con_r = project_one(proj_fn.share(), schema_const(th_proxy).raw, "test")
+
+    var loc_flag = JsVal.of_array(); loc_flag.arr_push(JsVal.of_bool(false))
+    var loc_cb JsCallable = FlagCallable { flag: loc_flag.share() }
+    var loc_desc = JsVal.of_object(); loc_desc.set_str("en", register_js_function("locEn", 1, false, JsVal.of_undefined(), loc_cb))
+    var loc_s = schema_string(); loc_s.raw.get_str("meta").set_str("description", loc_desc)
+    var loc_r = project_one(proj_fn.share(), loc_s.raw, "test")
+
+    var tr_cb JsCallable = ThrowRenderCallable { pad: 0 }
+    var role_ex = JsVal.of_object(); role_ex.set_str("render", register_js_function("renderFn", 1, false, JsVal.of_undefined(), tr_cb))
+    var meta_field = schema_string().default_val(JsVal.of_str("value")).description(JsVal.of_str("Field label")).role("custom", role_ex)
+    var mf_dict = JsVal.of_object(); mf_dict.set_str("field", meta_field.raw)
+    var meta_obj_r = project_one(proj_fn, schema_object(mf_dict).raw, "test")
+    var bad_fld = JsVal.of_object(); bad_fld.set_str("field", JsVal.of_int(3))
+    var mf_str = js_json_stringify(meta_obj_r.prop_own_value(JsKey.str("schema")))
+
+    var achecks = JsVal.of_array()
+    achecks.arr_push(cyc_r.prop_own_value(JsKey.str("acceptsMissing")))
+    achecks.arr_push(JsVal.of_bool(lim_contains(cyc_r, "cycle")))
+    achecks.arr_push(njson_r.prop_own_value(JsKey.str("acceptsMissing")))
+    achecks.arr_push(JsVal.of_bool(lim_contains(njson_r, "default: annotation omitted")))
+    achecks.arr_push(JsVal.of_bool(lim_contains(th_def_r, "annotation getter failed")))
+    achecks.arr_push(JsVal.of_bool(lim_contains(th_con_r, "annotation getter failed")))
+    var lf = loc_flag.arr_get(0).as_bool()
+    achecks.arr_push(JsVal.of_bool(!lf && lim_contains(loc_r, "description: annotation omitted")))
+    var mam = meta_obj_r.prop_own_value(JsKey.str("acceptsMissing"))
+    achecks.arr_push(JsVal.of_bool(mam.tag() == 2 && mam.as_bool() && accepts_proj(meta_obj_r.share(), JsVal.of_object()) && !accepts_proj(meta_obj_r, bad_fld)))
+    achecks.arr_push(JsVal.of_bool(mf_str.contains("Field label") && mf_str.contains("custom")))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("constChecks", cchecks)
+    p2.set_str("annotationChecks", achecks)
+    emit_trace(c, 2, "constants_and_annotations", p2)
+    emit_pass(c)
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_projector_lazy_volatile_recursive_and_strict_dict"
+    var proj_fn = promise_value(create_config_projector())
+
+    var tf_calls = List<int>.new(); tf_calls.push(0)
+    var tf_s = schema_transform(make_req_str_s().raw, "tf", false).default_val(JsVal.of_str("value"))
+    var tf_r = project_one(proj_fn.share(), tf_s.raw, "test")
+
+    var allowed_u = List<JsVal>.new(); allowed_u.push(schema_const(JsVal.of_str("allowed")).raw)
+    var dict_inner = schema_dict_with_key(schema_string().raw, schema_union(allowed_u).raw)
+    var dict_combo_d = JsVal.of_object()
+    dict_combo_d.set_str("plain", dict_inner.raw.share())
+    dict_combo_d.set_str("transformed", schema_transform(dict_inner.raw.share(), "tf", false).raw)
+    var du_list = List<JsVal>.new(); du_list.push(dict_inner.raw)
+    dict_combo_d.set_str("throughUnion", schema_transform(schema_union(du_list).raw, "tf", false).raw)
+    var dict_combo = project_one(proj_fn.share(), schema_object(dict_combo_d).raw, "test")
+
+    var dc_ok = JsVal.of_object()
+    var dc_p = JsVal.of_object(); dc_p.set_str("allowed", JsVal.of_str("text")); dc_combo_d_set(dc_ok.share(), dc_p, 3)
+    var dc_bad = JsVal.of_object()
+    var dc_bp = JsVal.of_object(); dc_bp.set_str("other", JsVal.of_str("text")); dc_bad.set_str("plain", dc_bp)
+
+    var key_loose = schema_string().pattern(make_regex_obj("^b$", "")).loose_default().default_val(JsVal.of_str("b"))
+    var key_coll_r = project_one(proj_fn.share(), schema_dict_with_key(schema_number().required_default().raw, key_loose.raw).raw, "test")
+    var kc_in = JsVal.of_object(); kc_in.set_str("a", JsVal.of_int(1)); kc_in.set_str("b", JsVal.of_str("bad"))
+
+    var pass_dict_r = project_one(proj_fn.share(), schema_transform(schema_dict(schema_number().required_default().raw).raw, "tf", false).required_default().raw, "test")
+    var pd_ok = JsVal.of_object(); pd_ok.set_str("a", JsVal.of_int(1))
+    var pd_bad = JsVal.of_object(); pd_bad.set_str("a", JsVal.of_str("bad"))
+
+    var mb1d = JsVal.of_object()
+    mb1d.set_str("x", schema_transform(schema_string().raw, "tf", false).raw)
+    mb1d.set_str("stop", schema_never().required_default().raw)
+    var mb2d = JsVal.of_object(); mb2d.set_str("x", schema_number().required_default().raw)
+    var mb_list = List<JsVal>.new(); mb_list.push(schema_object(mb1d).raw); mb_list.push(schema_object(mb2d).raw)
+    var mut_branch = project_one(proj_fn.share(), schema_union(mb_list).required_default().raw, "test")
+    var mb_in = JsVal.of_object(); mb_in.set_str("x", JsVal.of_str("text"))
+
+    var pb_list = List<JsVal>.new(); pb_list.push(schema_transform(schema_string().raw, "tf", false).raw); pb_list.push(schema_array(make_req_str_s().raw).raw)
+    var prim_branch = project_one(proj_fn.share(), schema_union(pb_list).required_default().raw, "test")
+    var pb_arr = JsVal.of_array(); pb_arr.arr_push(JsVal.of_str("text"))
+
+    var wn_d = JsVal.of_object(); wn_d.set_str("never", schema_transform(schema_never().raw, "tf", false).raw)
+    var wrapped_never = project_one(proj_fn.share(), schema_object(wn_d).raw, "test")
+    var wn_null = JsVal.of_object(); wn_null.set_str("never", JsVal.of_null())
+    var wn_one = JsVal.of_object(); wn_one.set_str("never", JsVal.of_int(1))
+    var wrapped_str = project_one(proj_fn.share(), schema_transform(schema_string().raw, "tf", false).raw, "test")
+
+    var tfc = JsVal.of_array()
+    tfc.arr_push(JsVal.of_bool(accepts_proj(tf_r.share(), JsVal.of_int(3))))
+    tfc.arr_push(JsVal.of_bool(accepts_proj(tf_r.share(), JsVal.of_str("ok"))))
+    tfc.arr_push(JsVal.of_bool(accepts_proj(tf_r.share(), make_expr("x"))))
+
+    var dc = JsVal.of_array()
+    dc.arr_push(JsVal.of_bool(accepts_proj(dict_combo.share(), dc_ok)))
+    dc.arr_push(JsVal.of_bool(accepts_proj(dict_combo.share(), dc_bad)))
+    dc.arr_push(JsVal.of_bool(lim_contains(dict_combo, "strict dictionary filtering")))
+    dc.arr_push(JsVal.of_bool(accepts_proj(key_coll_r.share(), kc_in)))
+    dc.arr_push(JsVal.of_bool(lim_contains(key_coll_r, "key normalization")))
+    dc.arr_push(JsVal.of_bool(accepts_proj(pass_dict_r.share(), pd_ok) && !accepts_proj(pass_dict_r.share(), pd_bad)))
+    var pass_dict_str = js_json_stringify(pass_dict_r)
+    dc.arr_push(JsVal.of_bool(!pass_dict_str.contains("dictionaryValidation")))
+
+    var uc = JsVal.of_array()
+    uc.arr_push(JsVal.of_bool(accepts_proj(mut_branch.share(), mb_in)))
+    uc.arr_push(JsVal.of_bool(accepts_proj(mut_branch.share(), JsVal.of_null())))
+    uc.arr_push(JsVal.of_bool(lim_contains(mut_branch, "earlier union branches")))
+    uc.arr_push(JsVal.of_bool(!lim_contains(prim_branch.share(), "earlier union branches")))
+    uc.arr_push(JsVal.of_bool(accepts_proj(prim_branch.share(), JsVal.of_str("text")) && accepts_proj(prim_branch.share(), pb_arr) && !accepts_proj(prim_branch, JsVal.of_int(3))))
+
+    var nc = JsVal.of_array()
+    nc.arr_push(JsVal.of_bool(accepts_proj(wrapped_never.share(), JsVal.of_object())))
+    nc.arr_push(JsVal.of_bool(accepts_proj(wrapped_never.share(), wn_null)))
+    nc.arr_push(JsVal.of_bool(accepts_proj(wrapped_never, wn_one)))
+    nc.arr_push(JsVal.of_bool(accepts_proj(wrapped_str.share(), JsVal.of_null())))
+    nc.arr_push(JsVal.of_bool(lim_contains(wrapped_str, "transform callback")))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("tfNotCalled", JsVal.of_bool(tf_calls.get(0) == 0))
+    p1.set_str("tfAm", tf_r.prop_own_value(JsKey.str("acceptsMissing")))
+    p1.set_str("tfChecks", tfc)
+    p1.set_str("dictChecks", dc)
+    p1.set_str("unionChecks", uc)
+    p1.set_str("nullDedupChecks", nc)
+    emit_trace(c, 1, "strict_dict_union_and_transform", p1)
+
+    // Step 2: recursive, lazy, and volatile
+    var rec_box = JsVal.of_array()
+    var rec_cb JsCallable = LazyRecBuilder { rec_box: rec_box.share() }
+    var rec_s = make_lazy_with_builder(rec_cb)
+    rec_box.arr_push(rec_s.raw.share())
+    var rec_r = project_one(proj_fn.share(), rec_s.raw, "test")
+    var rec_leaf = JsVal.of_object(); rec_leaf.set_str("children", JsVal.of_array())
+    var rec_c_arr = JsVal.of_array(); rec_c_arr.arr_push(rec_leaf)
+    var rec_ok = JsVal.of_object(); rec_ok.set_str("children", rec_c_arr)
+    var rec_ce_arr = JsVal.of_array(); rec_ce_arr.arr_push(make_expr("ctx.child"))
+    var rec_ce = JsVal.of_object(); rec_ce.set_str("children", rec_ce_arr)
+    var rec_bad_arr = JsVal.of_array(); rec_bad_arr.arr_push(JsVal.of_int(3))
+    var rec_bad = JsVal.of_object(); rec_bad.set_str("children", rec_bad_arr)
+
+    var seq_calls = JsVal.of_array(); seq_calls.arr_push(JsVal.of_int(0))
+    var seq_cb JsCallable = LazySeqBuilder { calls: seq_calls.share() }
+    var shared_lazy = make_lazy_with_builder(seq_cb)
+    var wrap_cb JsCallable = LazyStaticBuilder { target: shared_lazy.raw.share() }
+    var lc_d = JsVal.of_object()
+    lc_d.set_str("a", make_lazy_with_builder(wrap_cb).raw)
+    lc_d.set_str("b", shared_lazy.raw)
+    var lazy_chain_r = project_one(proj_fn.share(), schema_object(lc_d).raw, "test")
+    var lc_ok = JsVal.of_object(); lc_ok.set_str("a", JsVal.of_str("x")); lc_ok.set_str("b", JsVal.of_str("y"))
+    var lc_bad = JsVal.of_object(); lc_bad.set_str("a", JsVal.of_str("x")); lc_bad.set_str("b", JsVal.of_int(1))
+
+    var shared_num = schema_number()
+    var mp_cb JsCallable = LazyStaticBuilder { target: shared_num.raw.share() }
+    var mp_d = JsVal.of_object()
+    mp_d.set_str("first", make_lazy_with_builder(mp_cb).loose_default().raw)
+    mp_d.set_str("second", shared_num.raw)
+    var meta_prop_r = project_one(proj_fn.share(), schema_object(mp_d).raw, "test")
+    var mp_in = JsVal.of_object(); mp_in.set_str("first", JsVal.of_int(1)); mp_in.set_str("second", JsVal.of_str("bad"))
+
+    var errs = JsVal.of_array()
+    var va_d = JsVal.of_object(); va_d.set_str("nested", schema_string().volatile().raw)
+    var vol_cb JsCallable = LazyStaticBuilder { target: schema_string().volatile().raw }
+    var bad_t = JsVal.of_object(); bad_t.set_str("type", JsVal.of_str("tuple")); bad_t.set_str("meta", JsVal.of_object()); bad_t.set_prop(JsKey.sym(JsSymbol.for_key("schemastery")), JsVal.of_bool(true))
+
+    check_err_case(errs.share(), proj_fn.share(), "vol_arr", schema_array(schema_string().volatile().raw).raw)
+    check_err_case(errs.share(), proj_fn.share(), "vol_nested", schema_object(va_d).volatile().raw)
+    check_err_case(errs.share(), proj_fn.share(), "vol_lazy", make_lazy_with_builder(vol_cb).raw)
+    check_err_case(errs.share(), proj_fn.share(), "missing_tuple", bad_t)
+
+    var cyc_box = JsVal.of_array()
+    var cyc_cb JsCallable = LazyCycleBuilder { box: cyc_box.share() }
+    var cyc_s = make_lazy_with_builder(cyc_cb)
+    cyc_box.arr_push(cyc_s.raw.share())
+    var cyc_ok = true
+    var cyc_msg = ""
+    try {
+        project_one(proj_fn, cyc_s.raw, "test")
+    } catch m {
+        cyc_ok = false
+        cyc_msg = err_msg_spec(m)
+    }
+    if cyc_ok { errs.arr_push(JsVal.of_str("lazy_cycle:NO_ERR")) } else { if cyc_msg.contains("lazy cycle has no concrete schema") { errs.arr_push(JsVal.of_str("lazy_cycle:true")) } else { errs.arr_push(JsVal.of_str("lazy_cycle:false")) } }
+
+    var rec_defs = rec_r.prop_own_value(JsKey.str("definitions"))
+    var rec_keys = JsVal.of_array()
+    var rdk = rec_defs.own_enumerable_string_keys()
+    var ri = 0
+    while ri < rdk.len() { rec_keys.arr_push(JsVal.of_str(rdk.get(ri).clone())); ri = ri + 1 }
+
+    var rchecks = JsVal.of_array()
+    rchecks.arr_push(JsVal.of_bool(accepts_proj(rec_r.share(), rec_ok)))
+    rchecks.arr_push(JsVal.of_bool(accepts_proj(rec_r.share(), make_expr("ctx.root"))))
+    rchecks.arr_push(JsVal.of_bool(accepts_proj(rec_r.share(), rec_ce)))
+    rchecks.arr_push(JsVal.of_bool(accepts_proj(rec_r.share(), rec_bad)))
+    rchecks.arr_push(JsVal.of_bool(lim_contains(rec_r, "recursive default")))
+    var rdef0 = rec_defs.prop_own_value(JsKey.str("testRecursive0"))
+    var rdef0_has_any = rdef0.has_own(JsKey.str("anyOf"))
+    rchecks.arr_push(JsVal.of_bool(!rdef0_has_any))
+
+    var slc = JsVal.of_array()
+    slc.arr_push(JsVal.of_bool(accepts_proj(lazy_chain_r.share(), lc_ok)))
+    slc.arr_push(JsVal.of_bool(accepts_proj(lazy_chain_r, lc_bad)))
+
+    var mpc = JsVal.of_array()
+    mpc.arr_push(JsVal.of_bool(accepts_proj(meta_prop_r.share(), mp_in)))
+    mpc.arr_push(JsVal.of_bool(lim_contains(meta_prop_r, "metadata propagation")))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("recKeys", rec_keys)
+    p2.set_str("recChecks", rchecks)
+    p2.set_str("sharedLazyBuildCount", seq_calls.arr_get(0))
+    p2.set_str("sharedLazyChecks", slc)
+    p2.set_str("metaPropChecks", mpc)
+    p2.set_str("errors", errs)
+    emit_trace(c, 2, "recursive_lazy_and_volatile", p2)
+    emit_pass(c)
+}
+
+fn dc_combo_d_set(dst JsVal, dc_p JsVal, other_val int) void {
+    dst.set_str("plain", dc_p)
+    var ot = JsVal.of_object(); ot.set_str("other", JsVal.of_int(other_val))
+    dst.set_str("transformed", ot.share())
+    dst.set_str("throughUnion", ot)
+}
+
+type LazyCycleBuilder as JsCallable {
+    pub box JsVal
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal { return .box.arr_get(0) }
+    fn clone_cb() JsCallable { var c JsCallable = LazyCycleBuilder { box: .box.share() }; return c }
+}
+
+fn check_err_case(errs JsVal, proj_fn JsVal, label Str, s_raw JsVal) void {
+    var ok = true
+    var msg = ""
+    try {
+        project_one(proj_fn, s_raw, "test")
+    } catch m {
+        ok = false
+        msg = err_msg_spec(m)
+    }
+    if ok {
+        errs.arr_push(JsVal.of_str(label + ":NO_ERR"))
+    } else {
+        var hit = msg.contains("volatile fields") || msg.contains("schema")
+        if hit { errs.arr_push(JsVal.of_str(label + ":true")) } else { errs.arr_push(JsVal.of_str(label + ":false")) }
+    }
+}
+
+fn make_col_entry(path Str, id Str, name Str, has_name bool, status Str, tree Str, native JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("path", JsVal.of_str(path))
+    o.set_str("id", JsVal.of_str(id))
+    if has_name { o.set_str("name", JsVal.of_str(name)) }
+    o.set_str("status", JsVal.of_str(status))
+    if tree.len() > 0 { o.set_str("tree", JsVal.of_str(tree)) }
+    if native.tag() != JS_UNDEFINED { o.set_str("native", native) }
+    return o
+}
+
+fn make_diag(level Str, path Str, has_path bool, msg Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("level", JsVal.of_str(level))
+    if has_path { o.set_str("path", JsVal.of_str(path)) }
+    o.set_str("message", JsVal.of_str(msg))
+    return o
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_document_composition_entry_patch_and_diagnostics"
+    var sr_d = JsVal.of_object(); sr_d.set_str("token", make_req_str_s().raw)
+    var shared_req = schema_object(sr_d).raw
+    var partial_num = schema_number().step_f64(0.5d).raw
+    var bad_vol = schema_array(schema_string().volatile().raw).raw
+    var ia_d = JsVal.of_object(); ia_d.set_str("mode", schema_const(JsVal.of_str("a")).required_default().raw)
+    var impl_a = schema_object(ia_d).raw
+    var ib_d = JsVal.of_object(); ib_d.set_str("mode", schema_const(JsVal.of_str("b")).required_default().raw)
+    var impl_b = schema_object(ib_d).raw
+
+    var e_grp = make_col_entry("0", "grp0", "cordis:group", true, "schema", "group", JsVal.of_undefined())
+    var e_inc = make_col_entry("0/0", "inc0", "cordis:include", true, "schema", "include", JsVal.of_undefined())
+    var e_req1 = make_col_entry("1", "auth1", "plugin-auth", true, "schema", "", shared_req.share())
+    var e_req2 = make_col_entry("2", "auth2", "plugin-auth", true, "schema", "", shared_req)
+    var e_part1 = make_col_entry("3", "part1", "plugin-part", true, "schema", "", partial_num.share())
+    var e_part2 = make_col_entry("4", "part2", "plugin-part", true, "schema", "", partial_num)
+    var e_abs = make_col_entry("5", "abs1", "plugin-absent", true, "absent", "", JsVal.of_undefined())
+    var e_err = make_col_entry("6", "err1", "plugin-err", true, "schema", "", bad_vol)
+    var e_dup1 = make_col_entry("7", "dup1", "plugin-dup", true, "schema", "", impl_a)
+    var e_dup2 = make_col_entry("8", "dup2", "plugin-dup", true, "schema", "", impl_b)
+    var e_anon = make_col_entry("9", "anon1", "", false, "absent", "", JsVal.of_undefined())
+
+    var collected = JsVal.of_array()
+    collected.arr_push(e_grp)
+    collected.arr_push(e_inc)
+    collected.arr_push(e_req1.share())
+    collected.arr_push(e_req2)
+    collected.arr_push(e_part1.share())
+    collected.arr_push(e_part2)
+    collected.arr_push(e_abs)
+    collected.arr_push(e_err)
+    collected.arr_push(e_dup1)
+    collected.arr_push(e_dup2)
+    collected.arr_push(e_anon.share())
+
+    var targets = JsVal.of_array()
+    var p_a = JsVal.of_array(); p_a.arr_push(JsVal.of_str("auth1")); p_a.arr_push(e_req1); targets.arr_push(p_a)
+    var p_p = JsVal.of_array(); p_p.arr_push(JsVal.of_str("part1")); p_p.arr_push(e_part1); targets.arr_push(p_p)
+    var p_n = JsVal.of_array(); p_n.arr_push(JsVal.of_str("anon1")); p_n.arr_push(e_anon); targets.arr_push(p_n)
+
+    var init_diags = JsVal.of_array()
+    init_diags.arr_push(make_diag("warning", "6", true, "pre-existing err1 warning"))
+    init_diags.arr_push(make_diag("warning", "", false, "global collection warning"))
+    init_diags.arr_push(make_diag("warning", "1", true, "pre-existing auth1 warning"))
+
+    var dump = promise_value(build_config_schema_document("default", collected, targets, init_diags))
+    var meta = dump.prop_own_value(JsKey.str("x-cordis"))
+    var defs = dump.prop_own_value(JsKey.str("$defs"))
+    var def_keys = JsVal.of_array()
+    var dk_list = defs.own_enumerable_string_keys()
+    var di = 0
+    while di < dk_list.len() { def_keys.arr_push(JsVal.of_str(dk_list.get(di).clone())); di = di + 1 }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("profile", meta.prop_own_value(JsKey.str("profile")))
+    p1.set_str("complete", meta.prop_own_value(JsKey.str("complete")))
+    p1.set_str("patchSchema", meta.prop_own_value(JsKey.str("patchSchema")))
+    p1.set_str("entries", meta.prop_own_value(JsKey.str("entries")))
+    p1.set_str("diagnostics", meta.prop_own_value(JsKey.str("diagnostics")))
+    p1.set_str("defKeys", def_keys)
+    emit_trace(c, 1, "document_composition", p1)
+
+    var doc_checks = JsVal.of_array()
+    // 1. valid plugin-auth
+    var r1c = JsVal.of_object(); r1c.set_str("token", JsVal.of_str("ok"))
+    var r1 = JsVal.of_object(); r1.set_str("name", JsVal.of_str("plugin-auth")); r1.set_str("config", r1c)
+    var a1 = JsVal.of_array(); a1.arr_push(r1)
+    doc_checks.arr_push(JsVal.of_bool(accepts_doc(dump.share(), a1)))
+
+    // 2. missing required config on active plugin-auth
+    var r2 = JsVal.of_object(); r2.set_str("name", JsVal.of_str("plugin-auth"))
+    var a2 = JsVal.of_array(); a2.arr_push(r2)
+    doc_checks.arr_push(JsVal.of_bool(accepts_doc(dump.share(), a2)))
+
+    // 3. dormant disabled plugin-auth omits config
+    var r3 = JsVal.of_object(); r3.set_str("name", JsVal.of_str("plugin-auth")); r3.set_str("disabled", JsVal.of_bool(true))
+    var a3 = JsVal.of_array(); a3.arr_push(r3)
+    doc_checks.arr_push(JsVal.of_bool(accepts_doc(dump.share(), a3)))
+
+    // 4. dormant cordis:group with !!js disabled & group: false
+    var r4 = JsVal.of_object(); r4.set_str("name", JsVal.of_str("cordis:group")); r4.set_str("disabled", make_expr("env.OFF")); r4.set_str("group", JsVal.of_bool(false))
+    var a4 = JsVal.of_array(); a4.arr_push(r4)
+    doc_checks.arr_push(JsVal.of_bool(accepts_doc(dump.share(), a4)))
+
+    // 5. active cordis:group omits config -> false
+    var r5 = JsVal.of_object(); r5.set_str("name", JsVal.of_str("cordis:group"))
+    var a5 = JsVal.of_array(); a5.arr_push(r5)
+    doc_checks.arr_push(JsVal.of_bool(accepts_doc(dump.share(), a5)))
+
+    // 6-8. union of duplicate schemas
+    var r6c = JsVal.of_object(); r6c.set_str("mode", JsVal.of_str("a"))
+    var r6 = JsVal.of_object(); r6.set_str("name", JsVal.of_str("plugin-dup")); r6.set_str("config", r6c)
+    var a6 = JsVal.of_array(); a6.arr_push(r6)
+    doc_checks.arr_push(JsVal.of_bool(accepts_doc(dump.share(), a6)))
+
+    var r7c = JsVal.of_object(); r7c.set_str("mode", JsVal.of_str("b"))
+    var r7 = JsVal.of_object(); r7.set_str("name", JsVal.of_str("plugin-dup")); r7.set_str("config", r7c)
+    var a7 = JsVal.of_array(); a7.arr_push(r7)
+    doc_checks.arr_push(JsVal.of_bool(accepts_doc(dump.share(), a7)))
+
+    var r8c = JsVal.of_object(); r8c.set_str("mode", JsVal.of_str("c"))
+    var r8 = JsVal.of_object(); r8.set_str("name", JsVal.of_str("plugin-dup")); r8.set_str("config", r8c)
+    var a8 = JsVal.of_array(); a8.arr_push(r8)
+    doc_checks.arr_push(JsVal.of_bool(accepts_doc(dump.share(), a8)))
+
+    // 9. unknown plugin open
+    var r9 = JsVal.of_object(); r9.set_str("name", JsVal.of_str("unknown-plugin")); r9.set_str("anyExtra", JsVal.of_int(123))
+    var a9 = JsVal.of_array(); a9.arr_push(r9)
+    doc_checks.arr_push(JsVal.of_bool(accepts_doc(dump.share(), a9)))
+
+    // 10-12. patches
+    var p10c = JsVal.of_object(); p10c.set_str("token", JsVal.of_str("next"))
+    var p10 = JsVal.of_object(); p10.set_str("id", JsVal.of_str("auth1")); p10.set_str("config", p10c)
+    var pa10 = JsVal.of_array(); pa10.arr_push(p10)
+    doc_checks.arr_push(JsVal.of_bool(accepts_patch(dump.share(), pa10)))
+
+    var p11c = JsVal.of_object(); p11c.set_str("token", JsVal.of_str("next"))
+    var p11 = JsVal.of_object(); p11.set_str("id", JsVal.of_str("auth1")); p11.set_str("name", JsVal.of_str("wrong-plugin")); p11.set_str("config", p11c)
+    var pa11 = JsVal.of_array(); pa11.arr_push(p11)
+    doc_checks.arr_push(JsVal.of_bool(accepts_patch(dump.share(), pa11)))
+
+    var p12i_e = JsVal.of_object(); p12i_e.set_str("name", JsVal.of_str("extra"))
+    var p12i = JsVal.of_array(); p12i.arr_push(p12i_e)
+    var p12 = JsVal.of_object(); p12.set_str("id", JsVal.of_str("auth1")); p12.set_str("insert", p12i)
+    var pa12 = JsVal.of_array(); pa12.arr_push(p12)
+    doc_checks.arr_push(JsVal.of_bool(accepts_patch(dump, pa12)))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("docChecks", doc_checks)
+    emit_trace(c, 2, "document_validation_and_x_cordis", p2)
+    emit_pass(c)
+}
+
+fn main() void {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+}

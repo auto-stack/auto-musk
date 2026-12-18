@@ -1,0 +1,1941 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/config-schema/projector` mirrored from
+// `packages/boot/app-boot/src/config-schema/projector.ts` (blob 66999ec0a5b306fb4cf06e4cc3d85afddb7f658e)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Projects native Schemastery Config graphs into JSON Schema 2020-12 without executing validators
+// or transform callbacks, using an internal pure-Auto JSON Schema 2020-12 core validator for
+// `acceptsMissing` decisions.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_get_prototype_of
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_regexp_test
+use config_schema_native.is_native_config_schema
+use config_schema_pattern.check_pattern_portable
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_BOOL int = 2
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_FROZEN_ARRAY int = 9
+const JS_NEG_ZERO int = 11
+const JS_HOLE int = 12
+const JS_FLOAT int = 13
+
+// Accept-missing state encoding: 0 = false, 1 = true, 2 = 'unknown'
+const AM_FALSE int = 0
+const AM_TRUE int = 1
+const AM_UNKNOWN int = 2
+
+const INHERITED_PROTO_PATTERN Str = "^(?:constructor|__defineGetter__|__defineSetter__|hasOwnProperty|__lookupGetter__|__lookupSetter__|isPrototypeOf|propertyIsEnumerable|toString|valueOf|__proto__|toLocaleString)$"
+
+/// Definition that projected value positions reference as `#/$defs/loaderExpression`.
+pub fn loader_expression_schema() JsVal {
+    var req = JsVal.of_array()
+    req.arr_push(JsVal.of_str("__jsExpr"))
+    var expr_prop = JsVal.of_object()
+    expr_prop.set_str("type", JsVal.of_str("string"))
+    var props = JsVal.of_object()
+    props.set_str("__jsExpr", expr_prop)
+    var out = JsVal.of_object()
+    out.set_str("type", JsVal.of_str("object"))
+    out.set_str("properties", props)
+    out.set_str("required", req)
+    out.set_str("description", JsVal.of_str("Inert representation of a YAML !!js scalar from the Cordis entry-list parser. Its result is evaluated and validated only at runtime. Extra marker-object fields are ignored by interpolation."))
+    return out
+}
+
+/// One Config projection; unknown omission behavior is explicit rather than an invented default.
+pub type ConfigProjection {
+    pub schema JsVal
+    pub definitions JsVal
+    pub accepts_missing JsVal
+    pub limitations JsVal
+    pub raw JsVal
+
+    static fn from_js(v JsVal) ConfigProjection {
+        return ConfigProjection {
+            schema: v.prop_own_value(JsKey.str("schema")),
+            definitions: v.prop_own_value(JsKey.str("definitions")),
+            accepts_missing: v.prop_own_value(JsKey.str("acceptsMissing")),
+            limitations: v.prop_own_value(JsKey.str("limitations")),
+            raw: v,
+        }
+    }
+
+    fn to_js() JsVal {
+        return .raw.share()
+    }
+}
+
+fn is_truthy(v JsVal) bool {
+    var f = v.is_falsy()
+    return !f
+}
+
+fn is_js_array(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_ARRAY || t == JS_FROZEN_ARRAY
+}
+
+fn is_js_number(v JsVal) bool {
+    var t = v.tag()
+    return t == JS_INT || t == JS_NEG_ZERO || (t == JS_FLOAT && v.is_finite_number())
+}
+
+fn abs_f64_local(x f64) f64 {
+    if x < 0.0d { return 0.0d - x }
+    return x
+}
+
+fn floor_int_local(x f64) int {
+    var t = x.to(int)
+    if x < (t * 1).to(f64) {
+        return t - 1
+    }
+    return t
+}
+
+fn ceil_int_local(x f64) int {
+    var t = x.to(int)
+    if x > (t * 1).to(f64) {
+        return t + 1
+    }
+    return t
+}
+
+fn clone_shallow_object(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if src.tag() != JS_OBJECT {
+        return out
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), src.get_prop(JsKey.str(k)))
+        i = i + 1
+    }
+    return out
+}
+
+fn assign_object_keys(dst JsVal, src JsVal) void {
+    if dst.tag() != JS_OBJECT || src.tag() != JS_OBJECT {
+        return
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), src.get_prop(JsKey.str(k)))
+        i = i + 1
+    }
+}
+
+fn err_msg_from_catch(m Str) Str {
+    var ev = take_thrown_val(m)
+    var t = ev.tag()
+    if t == JS_STR { return ev.as_str() }
+    if t == JS_OBJECT || t == JS_FUNC {
+        var mv = ev.get_prop(JsKey.str("message"))
+        if mv.tag() == JS_STR { return mv.as_str() }
+    }
+    return m
+}
+
+fn find_same_ref(xs List<JsVal>, target JsVal) int {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).same_ref(target.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn str_list_contains(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn is_inherited_proto_key(k Str) bool {
+    return k == "constructor" || k == "__defineGetter__" || k == "__defineSetter__" || k == "hasOwnProperty" || k == "__lookupGetter__" || k == "__lookupSetter__" || k == "isPrototypeOf" || k == "propertyIsEnumerable" || k == "toString" || k == "valueOf" || k == "__proto__" || k == "toLocaleString"
+}
+
+fn utf16_codepoint_length(s Str) int {
+    var units = str_to_utf16(s)
+    var n = units.len()
+    var i = 0
+    var count = 0
+    while i < n {
+        var u = units.get(i)
+        var adv = 1
+        if u >= 55296 && u <= 56319 && (i + 1) < n {
+            var lo = units.get(i + 1)
+            if lo >= 56320 && lo <= 57343 {
+                adv = 2
+            }
+        }
+        i = i + adv
+        count = count + 1
+    }
+    return count
+}
+
+// ---- Core JSON Schema 2020-12 validator for `acceptsMissing` fallback validation ----
+
+fn js_val_deep_json_eq(a JsVal, b JsVal) bool {
+    if is_js_number(a.share()) && is_js_number(b.share()) {
+        return a.as_f64() == b.as_f64()
+    }
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta != tb {
+        if is_js_array(a.share()) && is_js_array(b.share()) {
+            // both arrays even if one is frozen
+        } else {
+            return false
+        }
+    }
+    if ta == JS_NULL || ta == JS_UNDEFINED { return true }
+    if ta == JS_BOOL { return a.as_bool() == b.as_bool() }
+    if ta == JS_STR { return a.as_str() == b.as_str() }
+    if is_js_array(a.share()) {
+        if a.arr_len() != b.arr_len() { return false }
+        var i = 0
+        while i < a.arr_len() {
+            if !js_val_deep_json_eq(a.arr_get(i), b.arr_get(i)) { return false }
+            i = i + 1
+        }
+        return true
+    }
+    if ta == JS_OBJECT {
+        var ka = a.own_enumerable_string_keys()
+        var kb = b.own_enumerable_string_keys()
+        if ka.len() != kb.len() { return false }
+        var i = 0
+        while i < ka.len() {
+            var k = ka.get(i).clone()
+            if !b.has_own(JsKey.str(k.clone())) { return false }
+            if !js_val_deep_json_eq(a.prop_own_value(JsKey.str(k.clone())), b.prop_own_value(JsKey.str(k))) { return false }
+            i = i + 1
+        }
+        return true
+    }
+    return false
+}
+
+fn instance_matches_json_type(inst JsVal, type_name Str) bool {
+    var t = inst.tag()
+    if type_name == "null" { return t == JS_NULL }
+    if type_name == "boolean" { return t == JS_BOOL }
+    if type_name == "string" { return t == JS_STR }
+    if type_name == "number" { return is_js_number(inst) }
+    if type_name == "integer" {
+        if t == JS_INT || t == JS_NEG_ZERO { return true }
+        if t == JS_FLOAT && inst.is_finite_number() {
+            var f = inst.as_f64()
+            return abs_f64_local(f - (f.to(i64)).to(f64)) == 0.0d
+        }
+        return false
+    }
+    if type_name == "array" { return is_js_array(inst) }
+    if type_name == "object" { return t == JS_OBJECT }
+    return false
+}
+
+/// Core JSON Schema 2020-12 validator covering keywords emitted by `config_schema_projector`.
+pub fn validate_json_schema_2020(schema JsVal, defs JsVal, instance JsVal) bool {
+    var st = schema.tag()
+    if st == JS_BOOL {
+        return schema.as_bool()
+    }
+    if st != JS_OBJECT {
+        return true
+    }
+    // `$ref`
+    if schema.has_own(JsKey.str("$ref")) {
+        var r = schema.prop_own_value(JsKey.str("$ref"))
+        if r.tag() == JS_STR {
+            var rs = r.as_str()
+            if rs.starts_with("#/$defs/") && defs.tag() == JS_OBJECT {
+                var def_name = rs.slice(8, rs.len()).to(Str)
+                if defs.has_own(JsKey.str(def_name.clone())) {
+                    if !validate_json_schema_2020(defs.prop_own_value(JsKey.str(def_name)), defs.share(), instance.share()) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    // `const`
+    if schema.has_own(JsKey.str("const")) {
+        if !js_val_deep_json_eq(instance.share(), schema.prop_own_value(JsKey.str("const"))) {
+            return false
+        }
+    }
+    // `enum`
+    if schema.has_own(JsKey.str("enum")) {
+        var ev = schema.prop_own_value(JsKey.str("enum"))
+        if is_js_array(ev.share()) {
+            var matched_enum = false
+            var ei = 0
+            while ei < ev.arr_len() {
+                if js_val_deep_json_eq(instance.share(), ev.arr_get(ei)) {
+                    matched_enum = true
+                    break
+                }
+                ei = ei + 1
+            }
+            if !matched_enum { return false }
+        }
+    }
+    // `type`
+    if schema.has_own(JsKey.str("type")) {
+        var tv = schema.prop_own_value(JsKey.str("type"))
+        if tv.tag() == JS_STR {
+            if !instance_matches_json_type(instance.share(), tv.as_str()) { return false }
+        } else if is_js_array(tv.share()) {
+            var type_ok = false
+            var ti = 0
+            while ti < tv.arr_len() {
+                var titem = tv.arr_get(ti)
+                if titem.tag() == JS_STR && instance_matches_json_type(instance.share(), titem.as_str()) {
+                    type_ok = true
+                    break
+                }
+                ti = ti + 1
+            }
+            if !type_ok { return false }
+        }
+    }
+    // Numeric keywords
+    if is_js_number(instance.share()) {
+        var num = instance.as_f64()
+        if schema.has_own(JsKey.str("minimum")) {
+            var mn = schema.prop_own_value(JsKey.str("minimum"))
+            if is_js_number(mn.share()) && num < mn.as_f64() { return false }
+        }
+        if schema.has_own(JsKey.str("maximum")) {
+            var mx = schema.prop_own_value(JsKey.str("maximum"))
+            if is_js_number(mx.share()) && num > mx.as_f64() { return false }
+        }
+        if schema.has_own(JsKey.str("multipleOf")) {
+            var mo = schema.prop_own_value(JsKey.str("multipleOf"))
+            if is_js_number(mo.share()) {
+                var mv = mo.as_f64()
+                if mv > 0.0d {
+                    var q = num / mv
+                    var r = q % 1.0d
+                    if abs_f64_local(r) > 0.000000001d && abs_f64_local(abs_f64_local(r) - 1.0d) > 0.000000001d {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    // String keywords
+    if instance.tag() == JS_STR {
+        var s = instance.as_str()
+        var cp_len = utf16_codepoint_length(s.clone())
+        if schema.has_own(JsKey.str("minLength")) {
+            var ml = schema.prop_own_value(JsKey.str("minLength"))
+            if is_js_number(ml.share()) && cp_len < ml.as_int() { return false }
+        }
+        if schema.has_own(JsKey.str("maxLength")) {
+            var xl = schema.prop_own_value(JsKey.str("maxLength"))
+            if is_js_number(xl.share()) && cp_len > xl.as_int() { return false }
+        }
+        if schema.has_own(JsKey.str("pattern")) {
+            var pv = schema.prop_own_value(JsKey.str("pattern"))
+            if pv.tag() == JS_STR {
+                if !js_regexp_test(pv.as_str(), "u", s) { return false }
+            }
+        }
+    }
+    // Array keywords
+    if is_js_array(instance.share()) {
+        var alen = instance.arr_len()
+        if schema.has_own(JsKey.str("minItems")) {
+            var mi = schema.prop_own_value(JsKey.str("minItems"))
+            if is_js_number(mi.share()) && alen < mi.as_int() { return false }
+        }
+        if schema.has_own(JsKey.str("maxItems")) {
+            var xi = schema.prop_own_value(JsKey.str("maxItems"))
+            if is_js_number(xi.share()) && alen > xi.as_int() { return false }
+        }
+        var prefix_count = 0
+        if schema.has_own(JsKey.str("prefixItems")) {
+            var piv = schema.prop_own_value(JsKey.str("prefixItems"))
+            if is_js_array(piv.share()) {
+                prefix_count = piv.arr_len()
+                var pi = 0
+                while pi < prefix_count && pi < alen {
+                    if !validate_json_schema_2020(piv.arr_get(pi), defs.share(), instance.arr_get(pi)) {
+                        return false
+                    }
+                    pi = pi + 1
+                }
+            }
+        }
+        if schema.has_own(JsKey.str("items")) {
+            var itv = schema.prop_own_value(JsKey.str("items"))
+            var ii = prefix_count
+            while ii < alen {
+                if !validate_json_schema_2020(itv.share(), defs.share(), instance.arr_get(ii)) {
+                    return false
+                }
+                ii = ii + 1
+            }
+        }
+    }
+    // Object keywords
+    if instance.tag() == JS_OBJECT {
+        if schema.has_own(JsKey.str("required")) {
+            var rqv = schema.prop_own_value(JsKey.str("required"))
+            if is_js_array(rqv.share()) {
+                var ri = 0
+                while ri < rqv.arr_len() {
+                    var rk = rqv.arr_get(ri)
+                    if rk.tag() == JS_STR {
+                        if !instance.has_own(JsKey.str(rk.as_str())) { return false }
+                    }
+                    ri = ri + 1
+                }
+            }
+        }
+        var has_props = schema.has_own(JsKey.str("properties"))
+        var props = JsVal.of_undefined()
+        if has_props { props = schema.prop_own_value(JsKey.str("properties")) }
+        var has_pprops = schema.has_own(JsKey.str("patternProperties"))
+        var pprops = JsVal.of_undefined()
+        if has_pprops { pprops = schema.prop_own_value(JsKey.str("patternProperties")) }
+        var has_add = schema.has_own(JsKey.str("additionalProperties"))
+        var add_s = JsVal.of_undefined()
+        if has_add { add_s = schema.prop_own_value(JsKey.str("additionalProperties")) }
+        var has_pnames = schema.has_own(JsKey.str("propertyNames"))
+        var pnames_s = JsVal.of_undefined()
+        if has_pnames { pnames_s = schema.prop_own_value(JsKey.str("propertyNames")) }
+
+        var okeys = instance.own_enumerable_string_keys()
+        var oki = 0
+        while oki < okeys.len() {
+            var k = okeys.get(oki).clone()
+            var val = instance.prop_own_value(JsKey.str(k.clone()))
+            if has_pnames {
+                if !validate_json_schema_2020(pnames_s.share(), defs.share(), JsVal.of_str(k.clone())) {
+                    return false
+                }
+            }
+            var matched_prop = false
+            if has_props && props.tag() == JS_OBJECT && props.has_own(JsKey.str(k.clone())) {
+                matched_prop = true
+                if !validate_json_schema_2020(props.prop_own_value(JsKey.str(k.clone())), defs.share(), val.share()) {
+                    return false
+                }
+            }
+            var matched_pprop = false
+            if has_pprops && pprops.tag() == JS_OBJECT {
+                var ppkeys = pprops.own_enumerable_string_keys()
+                var ppi = 0
+                while ppi < ppkeys.len() {
+                    var pk = ppkeys.get(ppi).clone()
+                    if js_regexp_test(pk.clone(), "u", k.clone()) {
+                        matched_pprop = true
+                        if !validate_json_schema_2020(pprops.prop_own_value(JsKey.str(pk)), defs.share(), val.share()) {
+                            return false
+                        }
+                    }
+                    ppi = ppi + 1
+                }
+            }
+            if has_add && !matched_prop && !matched_pprop {
+                if !validate_json_schema_2020(add_s.share(), defs.share(), val) {
+                    return false
+                }
+            }
+            oki = oki + 1
+        }
+        // Match default Ajv2020 (`ownProperties: false`) inherited Object.prototype check for declared `properties`
+        if has_props && props.tag() == JS_OBJECT && !instance.has_null_proto() {
+            var spkeys = props.own_enumerable_string_keys()
+            var spi = 0
+            while spi < spkeys.len() {
+                var spk = spkeys.get(spi).clone()
+                if !instance.has_own(JsKey.str(spk.clone())) {
+                    if spk == "constructor" || spk == "hasOwnProperty" || spk == "isPrototypeOf" || spk == "propertyIsEnumerable" || spk == "toString" || spk == "valueOf" || spk == "toLocaleString" {
+                        if !validate_json_schema_2020(props.prop_own_value(JsKey.str(spk.clone())), defs.share(), JsVal.of_func(0, spk)) {
+                            return false
+                        }
+                    }
+                }
+                spi = spi + 1
+            }
+        }
+    }
+    // Applicators: `anyOf`, `allOf`, `not`, `if`/`then`/`else`
+    if schema.has_own(JsKey.str("anyOf")) {
+        var av = schema.prop_own_value(JsKey.str("anyOf"))
+        if is_js_array(av.share()) {
+            var any_ok = false
+            var ai = 0
+            while ai < av.arr_len() {
+                if validate_json_schema_2020(av.arr_get(ai), defs.share(), instance.share()) {
+                    any_ok = true
+                    break
+                }
+                ai = ai + 1
+            }
+            if !any_ok { return false }
+        }
+    }
+    if schema.has_own(JsKey.str("allOf")) {
+        var alv = schema.prop_own_value(JsKey.str("allOf"))
+        if is_js_array(alv.share()) {
+            var ali = 0
+            while ali < alv.arr_len() {
+                if !validate_json_schema_2020(alv.arr_get(ali), defs.share(), instance.share()) {
+                    return false
+                }
+                ali = ali + 1
+            }
+        }
+    }
+    if schema.has_own(JsKey.str("not")) {
+        if validate_json_schema_2020(schema.prop_own_value(JsKey.str("not")), defs.share(), instance.share()) {
+            return false
+        }
+    }
+    if schema.has_own(JsKey.str("if")) {
+        var if_ok = validate_json_schema_2020(schema.prop_own_value(JsKey.str("if")), defs.share(), instance.share())
+        if if_ok && schema.has_own(JsKey.str("then")) {
+            if !validate_json_schema_2020(schema.prop_own_value(JsKey.str("then")), defs.share(), instance.share()) {
+                return false
+            }
+        } else if !if_ok && schema.has_own(JsKey.str("else")) {
+            if !validate_json_schema_2020(schema.prop_own_value(JsKey.str("else")), defs.share(), instance.share()) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+// ---- `jsonValue` (cycle/prototype/type validation + pure JSON copy) ----
+
+fn json_value_visit_and_copy(item JsVal, nullify_undefined bool, active List<JsVal>) JsVal {
+    var t = item.tag()
+    if nullify_undefined && (t == JS_UNDEFINED || t == JS_HOLE) {
+        return JsVal.of_null()
+    }
+    if t == JS_NULL { return JsVal.of_null() }
+    if t == JS_BOOL { return JsVal.of_bool(item.as_bool()) }
+    if t == JS_STR { return JsVal.of_str(item.as_str()) }
+    if t == JS_INT || t == JS_NEG_ZERO { return item.share() }
+    if t == JS_FLOAT {
+        if item.is_finite_number() {
+            return item.share()
+        }
+        throw_plain_error("Error", "schema annotation is not JSON-compatible")
+        return JsVal.of_undefined()
+    }
+    var is_arr = is_js_array(item.share())
+    if !is_arr && t != JS_OBJECT {
+        throw_plain_error("Error", "schema annotation is not JSON-compatible")
+        return JsVal.of_undefined()
+    }
+    if find_same_ref(active, item.share()) >= 0 {
+        throw_plain_error("Error", "schema annotation contains a cycle")
+        return JsVal.of_undefined()
+    }
+    if !is_arr {
+        var std_proto = js_get_prototype_of(JsVal.of_object())
+        var p = js_get_prototype_of(item.share())
+        var pt = p.tag()
+        if pt != JS_NULL && pt != JS_UNDEFINED && !p.same_ref(std_proto) {
+            throw_plain_error("Error", "schema annotation contains a non-JSON object")
+            return JsVal.of_undefined()
+        }
+    }
+    active.push(item.share())
+    if is_arr {
+        var out_arr = JsVal.of_array()
+        var alen = item.arr_len()
+        var i = 0
+        while i < alen {
+            var el = item.arr_get(i)
+            var elt = el.tag()
+            if elt == JS_HOLE || elt == JS_UNDEFINED {
+                if !nullify_undefined {
+                    // JSON.stringify turns array holes/undefined into null ONLY during stringify,
+                    // whereas visit(Object.values(array)) skips holes and sees explicit undefined elements!
+                    if elt == JS_UNDEFINED {
+                        active.pop()
+                        throw_plain_error("Error", "schema annotation is not JSON-compatible")
+                        return JsVal.of_undefined()
+                    }
+                    out_arr.arr_push(JsVal.of_null())
+                } else {
+                    out_arr.arr_push(JsVal.of_null())
+                }
+            } else {
+                var cp = json_value_visit_and_copy(el, nullify_undefined, active)
+                out_arr.arr_push(cp)
+            }
+            i = i + 1
+        }
+        active.pop()
+        return out_arr
+    }
+    var out_obj = JsVal.of_object()
+    var keys = item.own_enumerable_string_keys()
+    var ki = 0
+    while ki < keys.len() {
+        var k = keys.get(ki).clone()
+        var child_v = proxy_get(item.share(), JsKey.str(k.clone()), item.share())
+        var child_t = child_v.tag()
+        if child_t == JS_UNDEFINED && !nullify_undefined {
+            active.pop()
+            throw_plain_error("Error", "schema annotation is not JSON-compatible")
+            return JsVal.of_undefined()
+        }
+        var cp_child = json_value_visit_and_copy(child_v, nullify_undefined, active)
+        out_obj.set_str(k, cp_child)
+        ki = ki + 1
+    }
+    active.pop()
+    return out_obj
+}
+
+fn json_value(value JsVal, nullify_undefined bool) JsVal {
+    var active = List<JsVal>.new()
+    return json_value_visit_and_copy(value, nullify_undefined, active)
+}
+
+// ---- `constant` ----
+
+fn constant_schema(value JsVal, obj_lim_box List<bool>) JsVal {
+    if is_js_array(value.share()) {
+        var len = value.arr_len()
+        var out = JsVal.of_object()
+        out.set_str("type", JsVal.of_str("array"))
+        out.set_str("minItems", JsVal.of_int(len))
+        out.set_str("maxItems", JsVal.of_int(len))
+        out.set_str("items", JsVal.of_bool(false))
+        if len > 0 {
+            var pitems = JsVal.of_array()
+            var i = 0
+            while i < len {
+                pitems.arr_push(constant_schema(value.arr_get(i), obj_lim_box))
+                i = i + 1
+            }
+            out.set_str("prefixItems", pitems)
+        }
+        return out
+    }
+    if value.tag() == JS_OBJECT {
+        obj_lim_box.set(0, true)
+        var props = JsVal.of_object()
+        var req = JsVal.of_array()
+        var keys = value.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var cv = value.get_prop(JsKey.str(k.clone()))
+            props.set_str(k.clone(), constant_schema(cv.share(), obj_lim_box))
+            var ct = cv.tag()
+            if !is_inherited_proto_key(k.clone()) && ct != JS_NULL && ct != JS_UNDEFINED {
+                req.arr_push(JsVal.of_str(k))
+            }
+            i = i + 1
+        }
+        var add_null = JsVal.of_object()
+        add_null.set_str("type", JsVal.of_str("null"))
+        var pprops = JsVal.of_object()
+        pprops.set_str(INHERITED_PROTO_PATTERN, JsVal.of_object())
+        var out = JsVal.of_object()
+        out.set_str("type", JsVal.of_str("object"))
+        out.set_str("properties", props)
+        out.set_str("additionalProperties", add_null)
+        out.set_str("patternProperties", pprops)
+        if req.arr_len() > 0 {
+            out.set_str("required", req)
+        }
+        return out
+    }
+    var c_out = JsVal.of_object()
+    c_out.set_str("const", value)
+    return c_out
+}
+
+// ---- `nullable` ----
+
+fn nullable_schema(core JsVal, accepts bool) JsVal {
+    if core.tag() == JS_BOOL {
+        var b = core.as_bool()
+        if accepts {
+            if b { return JsVal.of_bool(true) }
+            var null_s = JsVal.of_object()
+            null_s.set_str("type", JsVal.of_str("null"))
+            return null_s
+        } else {
+            if !b { return JsVal.of_bool(false) }
+            var inner_n = JsVal.of_object()
+            inner_n.set_str("type", JsVal.of_str("null"))
+            var not_s = JsVal.of_object()
+            not_s.set_str("not", inner_n)
+            return not_s
+        }
+    }
+    var has_t = core.has_own(JsKey.str("type"))
+    if !has_t {
+        if accepts {
+            var any_arr = JsVal.of_array()
+            any_arr.arr_push(core)
+            var ns = JsVal.of_object()
+            ns.set_str("type", JsVal.of_str("null"))
+            any_arr.arr_push(ns)
+            var ao = JsVal.of_object()
+            ao.set_str("anyOf", any_arr)
+            return ao
+        } else {
+            var out = clone_shallow_object(core)
+            var ns2 = JsVal.of_object()
+            ns2.set_str("type", JsVal.of_str("null"))
+            out.set_str("not", ns2)
+            return out
+        }
+    }
+    var tv = core.prop_own_value(JsKey.str("type"))
+    var raw_types = List<Str>.new()
+    if tv.tag() == JS_STR {
+        raw_types.push(tv.as_str())
+    } else if is_js_array(tv.share()) {
+        var ti = 0
+        while ti < tv.arr_len() {
+            var item = tv.arr_get(ti)
+            if item.tag() == JS_STR { raw_types.push(item.as_str()) }
+            ti = ti + 1
+        }
+    } else {
+        // Fallback if type is unexpectedly missing
+        if accepts {
+            var any_arr = JsVal.of_array()
+            any_arr.arr_push(core)
+            var ns = JsVal.of_object()
+            ns.set_str("type", JsVal.of_str("null"))
+            any_arr.arr_push(ns)
+            var ao = JsVal.of_object()
+            ao.set_str("anyOf", any_arr)
+            return ao
+        }
+        var out = clone_shallow_object(core)
+        var ns2 = JsVal.of_object()
+        ns2.set_str("type", JsVal.of_str("null"))
+        out.set_str("not", ns2)
+        return out
+    }
+    var next_types = List<Str>.new()
+    if accepts {
+        var ri = 0
+        while ri < raw_types.len() {
+            var ts = raw_types.get(ri).clone()
+            if !str_list_contains(next_types, ts.clone()) { next_types.push(ts.move) }
+            ri = ri + 1
+        }
+        if !str_list_contains(next_types, "null") { next_types.push("null") }
+    } else {
+        var ri = 0
+        while ri < raw_types.len() {
+            var ts = raw_types.get(ri).clone()
+            if ts != "null" { next_types.push(ts.move) }
+            ri = ri + 1
+        }
+    }
+    if next_types.len() == 0 {
+        return JsVal.of_bool(false)
+    }
+    var res = clone_shallow_object(core)
+    if next_types.len() == 1 {
+        res.set_str("type", JsVal.of_str(next_types.get(0).clone()))
+    } else {
+        var t_arr = JsVal.of_array()
+        var ni = 0
+        while ni < next_types.len() {
+            t_arr.arr_push(JsVal.of_str(next_types.get(ni).clone()))
+            ni = ni + 1
+        }
+        res.set_str("type", t_arr)
+    }
+    return res
+}
+
+// ---- `expressions` ----
+
+fn expressions_wrap(schema JsVal, value_position bool, enabled bool) JsVal {
+    if schema.tag() != JS_OBJECT {
+        return schema
+    }
+    var result = clone_shallow_object(schema.share())
+    if schema.has_own(JsKey.str("properties")) {
+        var props_in = schema.prop_own_value(JsKey.str("properties"))
+        if props_in.tag() == JS_OBJECT {
+            var props_out = JsVal.of_object()
+            var pkeys = props_in.own_enumerable_string_keys()
+            var i = 0
+            while i < pkeys.len() {
+                var k = pkeys.get(i).clone()
+                props_out.set_str(k.clone(), expressions_wrap(props_in.prop_own_value(JsKey.str(k)), true, enabled))
+                i = i + 1
+            }
+            result.set_str("properties", props_out)
+        }
+    }
+    if schema.has_own(JsKey.str("items")) {
+        var itv = schema.prop_own_value(JsKey.str("items"))
+        if itv.tag() == JS_BOOL && !itv.as_bool() {
+            result.set_str("items", JsVal.of_bool(false))
+        } else {
+            result.set_str("items", expressions_wrap(itv, true, enabled))
+        }
+    }
+    if schema.has_own(JsKey.str("additionalProperties")) {
+        var apv = schema.prop_own_value(JsKey.str("additionalProperties"))
+        if apv.tag() == JS_BOOL && !apv.as_bool() {
+            result.set_str("additionalProperties", JsVal.of_bool(false))
+        } else {
+            result.set_str("additionalProperties", expressions_wrap(apv, true, enabled))
+        }
+    }
+    if schema.has_own(JsKey.str("propertyNames")) {
+        result.set_str("propertyNames", expressions_wrap(schema.prop_own_value(JsKey.str("propertyNames")), false, false))
+    }
+    if schema.has_own(JsKey.str("prefixItems")) {
+        var piv = schema.prop_own_value(JsKey.str("prefixItems"))
+        if is_js_array(piv.share()) {
+            var pi_out = JsVal.of_array()
+            var i = 0
+            while i < piv.arr_len() {
+                pi_out.arr_push(expressions_wrap(piv.arr_get(i), true, enabled))
+                i = i + 1
+            }
+            result.set_str("prefixItems", pi_out)
+        }
+    }
+    if schema.has_own(JsKey.str("anyOf")) {
+        var av = schema.prop_own_value(JsKey.str("anyOf"))
+        if is_js_array(av.share()) {
+            var a_out = JsVal.of_array()
+            var i = 0
+            while i < av.arr_len() {
+                a_out.arr_push(expressions_wrap(av.arr_get(i), false, enabled))
+                i = i + 1
+            }
+            result.set_str("anyOf", a_out)
+        }
+    }
+    if schema.has_own(JsKey.str("not")) {
+        result.set_str("not", expressions_wrap(schema.prop_own_value(JsKey.str("not")), false, false))
+    }
+    if !value_position || !enabled {
+        return result
+    }
+    var annotations = JsVal.of_object()
+    var hoist_keys = List<Str>.new()
+    hoist_keys.push("title")
+    hoist_keys.push("description")
+    hoist_keys.push("default")
+    hoist_keys.push("$comment")
+    hoist_keys.push("x-cordis")
+    var hi = 0
+    while hi < hoist_keys.len() {
+        var hk = hoist_keys.get(hi).clone()
+        if result.has_own(JsKey.str(hk.clone())) {
+            annotations.set_str(hk.clone(), result.prop_own_value(JsKey.str(hk.clone())))
+            result.delete_own(JsKey.str(hk))
+        }
+        hi = hi + 1
+    }
+    var expr_ref = JsVal.of_object()
+    expr_ref.set_str("$ref", JsVal.of_str("#/$defs/loaderExpression"))
+    var any_arr = JsVal.of_array()
+    any_arr.arr_push(result)
+    any_arr.arr_push(expr_ref)
+    annotations.set_str("anyOf", any_arr)
+    return annotations
+}
+
+// ---- `validateVolatilePlacement` ----
+
+fn validate_volatile_placement_rec(node JsVal, path Str, blocked bool, seen_nodes List<JsVal>, seen_masks List<int>) void {
+    var bit = 1
+    if blocked { bit = 2 }
+    var idx = find_same_ref(seen_nodes, node.share())
+    if idx >= 0 {
+        var m = seen_masks.get(idx)
+        if (m & bit) != 0 { return }
+        seen_masks.set(idx, m | bit)
+    } else {
+        seen_nodes.push(node.share())
+        seen_masks.push(bit)
+    }
+    var meta = node.get_prop(JsKey.str("meta"))
+    var is_vol = false
+    if meta.tag() == JS_OBJECT {
+        if is_truthy(meta.get_prop(JsKey.str("volatile"))) {
+            is_vol = true
+        }
+    }
+    if is_vol && blocked {
+        throw_plain_error("Error", path + ": volatile fields require a fixed object path without an enclosing volatile field")
+        return
+    }
+    var nested = blocked || is_vol
+    var dict_v = node.get_prop(JsKey.str("dict"))
+    if dict_v.tag() == JS_OBJECT {
+        var dkeys = dict_v.own_enumerable_string_keys()
+        var i = 0
+        while i < dkeys.len() {
+            var k = dkeys.get(i).clone()
+            validate_volatile_placement_rec(dict_v.prop_own_value(JsKey.str(k.clone())), path + "/" + k, nested, seen_nodes, seen_masks)
+            i = i + 1
+        }
+    }
+    var sk_v = node.get_prop(JsKey.str("sKey"))
+    var sk_t = sk_v.tag()
+    if sk_t == JS_OBJECT || sk_t == JS_FUNC || is_js_array(sk_v.share()) {
+        validate_volatile_placement_rec(sk_v, path + "/keys", true, seen_nodes, seen_masks)
+    }
+    var ntype = node.get_prop(JsKey.str("type")).as_str()
+    var in_v = node.get_prop(JsKey.str("inner"))
+    var in_t = in_v.tag()
+    if (in_t == JS_OBJECT || in_t == JS_FUNC || is_js_array(in_v.share())) {
+        if ntype != "lazy" || is_native_config_schema(in_v.share()) {
+            validate_volatile_placement_rec(in_v, path + "/inner", true, seen_nodes, seen_masks)
+        }
+    }
+    var list_v = node.get_prop(JsKey.str("list"))
+    if is_js_array(list_v.share()) {
+        var li = 0
+        while li < list_v.arr_len() {
+            validate_volatile_placement_rec(list_v.arr_get(li), path + "/" + li.to(Str), true, seen_nodes, seen_masks)
+            li = li + 1
+        }
+    }
+}
+
+fn validate_volatile_placement(node JsVal, path Str, blocked bool) void {
+    var sn = List<JsVal>.new()
+    var sm = List<int>.new()
+    validate_volatile_placement_rec(node, path, blocked, sn, sm)
+}
+
+// ---- Projector state & `visit` ----
+
+type NodeProj {
+    schema JsVal
+    accepts_missing int
+    exact bool
+    recursive bool
+    effectful bool
+    mutating bool
+}
+
+fn clone_node_proj(p NodeProj) NodeProj {
+    return NodeProj {
+        schema: p.schema.share(),
+        accepts_missing: p.accepts_missing,
+        exact: p.exact,
+        recursive: p.recursive,
+        effectful: p.effectful,
+        mutating: p.mutating,
+    }
+}
+
+fn clone_node_proj_at(xs List<NodeProj>, idx int) NodeProj {
+    return NodeProj {
+        schema: xs.get(idx).schema.share(),
+        accepts_missing: xs.get(idx).accepts_missing,
+        exact: xs.get(idx).exact,
+        recursive: xs.get(idx).recursive,
+        effectful: xs.get(idx).effectful,
+        mutating: xs.get(idx).mutating,
+    }
+}
+
+fn accepts_missing_to_js(am int) JsVal {
+    if am == AM_FALSE { return JsVal.of_bool(false) }
+    if am == AM_TRUE { return JsVal.of_bool(true) }
+    return JsVal.of_str("unknown")
+}
+
+fn is_propagated_lazy_meta(meta JsVal, next_meta JsVal) bool {
+    var keys = List<Str>.new()
+    keys.push("required")
+    keys.push("default")
+    keys.push("min")
+    keys.push("max")
+    keys.push("step")
+    keys.push("pattern")
+    keys.push("loose")
+    keys.push("volatile")
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var has_m = meta.has_own(JsKey.str(k.clone()))
+        var has_n = next_meta.has_own(JsKey.str(k.clone()))
+        if has_m && !has_n {
+            var mv = meta.prop_own_value(JsKey.str(k.clone()))
+            if k == "required" || k == "loose" || k == "volatile" {
+                if is_truthy(mv) { return true }
+            } else {
+                var mt = mv.tag()
+                if mt != JS_UNDEFINED && mt != JS_NULL { return true }
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn merge_lazy_meta(outer JsVal, inner JsVal) JsVal {
+    var out = clone_shallow_object(outer)
+    assign_object_keys(out.share(), inner)
+    return out
+}
+
+type ProjectorCtx {
+    prefix Str
+    mut_pad int
+    builder_keys JsVal
+    builder_vals JsVal
+    completed_keys List<JsVal>
+    completed_vals List<NodeProj>
+    strict_orig_keys List<JsVal>
+    strict_clone_vals List<JsVal>
+    active_keys List<JsVal>
+    rec_keys List<JsVal>
+    rec_names List<Str>
+    definitions JsVal
+    limitations List<Str>
+    metadata_effects List<Str>
+
+    static fn create(prefix Str, bkeys JsVal, bvals JsVal) ProjectorCtx {
+        return ProjectorCtx {
+            prefix: prefix,
+            mut_pad: 0,
+            builder_keys: bkeys,
+            builder_vals: bvals,
+            completed_keys: List<JsVal>.new(),
+            completed_vals: List<NodeProj>.new(),
+            strict_orig_keys: List<JsVal>.new(),
+            strict_clone_vals: List<JsVal>.new(),
+            active_keys: List<JsVal>.new(),
+            rec_keys: List<JsVal>.new(),
+            rec_names: List<Str>.new(),
+            definitions: JsVal.of_object(),
+            limitations: List<Str>.new(),
+            metadata_effects: List<Str>.new(),
+        }
+    }
+
+    fn add_limitation(path Str, message Str) Str {
+        .mut_pad = 0
+        var text = path + ": " + message
+        .limitations.push(text.clone())
+        return text
+    }
+
+    fn find_strict_idx(target JsVal) int {
+        var i = 0
+        while i < .strict_orig_keys.len() {
+            if .strict_orig_keys.get(i).same_ref(target.share()) { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn find_completed_idx(target JsVal) int {
+        var i = 0
+        while i < .completed_keys.len() {
+            if .completed_keys.get(i).same_ref(target.share()) { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn find_active_idx(target JsVal) int {
+        var i = 0
+        while i < .active_keys.len() {
+            if .active_keys.get(i).same_ref(target.share()) { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn find_rec_idx(target JsVal) int {
+        var i = 0
+        while i < .rec_keys.len() {
+            if .rec_keys.get(i).same_ref(target.share()) { return i }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn clone_completed_at(idx int) NodeProj {
+        return NodeProj {
+            schema: .completed_vals.get(idx).schema.share(),
+            accepts_missing: .completed_vals.get(idx).accepts_missing,
+            exact: .completed_vals.get(idx).exact,
+            recursive: .completed_vals.get(idx).recursive,
+            effectful: .completed_vals.get(idx).effectful,
+            mutating: .completed_vals.get(idx).mutating,
+        }
+    }
+
+    fn visit(node JsVal, path Str, strict bool) NodeProj {
+        .mut_pad = 0
+        var key = node.share()
+        if strict {
+            var sidx = self.find_strict_idx(node.share())
+            if sidx >= 0 {
+                key = .strict_clone_vals.get(sidx).share()
+            } else {
+                var sc = clone_shallow_object(node.share())
+                .strict_orig_keys.push(node.share())
+                .strict_clone_vals.push(sc.share())
+                key = sc
+            }
+        }
+        var cidx = self.find_completed_idx(key.share())
+        if cidx >= 0 {
+            return self.clone_completed_at(cidx)
+        }
+        if self.find_active_idx(key.share()) >= 0 {
+            var ridx = self.find_rec_idx(key.share())
+            var rname = ""
+            if ridx >= 0 {
+                rname = .rec_names.get(ridx).clone()
+            } else {
+                rname = .prefix + "Recursive" + .rec_keys.len().to(Str)
+                .rec_keys.push(key.share())
+                .rec_names.push(rname.clone())
+            }
+            var ref_s = JsVal.of_object()
+            ref_s.set_str("$ref", JsVal.of_str("#/$defs/" + rname))
+            var ntype_r = node.get_prop(JsKey.str("type")).as_str()
+            var nmeta_r = node.get_prop(JsKey.str("meta"))
+            var am_r = AM_UNKNOWN
+            if ntype_r != "lazy" && nmeta_r.tag() == JS_OBJECT && is_truthy(nmeta_r.get_prop(JsKey.str("required"))) {
+                am_r = AM_FALSE
+            }
+            return NodeProj {
+                schema: ref_s,
+                accepts_missing: am_r,
+                exact: true,
+                recursive: true,
+                effectful: true,
+                mutating: true,
+            }
+        }
+
+        .active_keys.push(key.share())
+        var projection = NodeProj {
+            schema: JsVal.of_object(),
+            accepts_missing: AM_UNKNOWN,
+            exact: true,
+            recursive: false,
+            effectful: false,
+            mutating: false,
+        }
+
+        var ntype = node.get_prop(JsKey.str("type")).as_str()
+        if ntype == "lazy" {
+            var inner = node.share()
+            var nmeta = node.get_prop(JsKey.str("meta"))
+            var meta = clone_shallow_object(nmeta.share())
+            if is_truthy(meta.get_prop(JsKey.str("volatile"))) {
+                meta.set_str("volatile", JsVal.of_bool(false))
+            }
+            var chain = List<JsVal>.new()
+            var has_loose_proj = false
+            var loose_proj = NodeProj {
+                schema: JsVal.of_object(), accepts_missing: AM_TRUE,
+                exact: false, recursive: false, effectful: true, mutating: false,
+            }
+            while inner.get_prop(JsKey.str("type")).as_str() == "lazy" {
+                var in_inner = inner.get_prop(JsKey.str("inner"))
+                var cached_inner = is_native_config_schema(in_inner.share())
+                if is_truthy(meta.get_prop(JsKey.str("loose"))) {
+                    var lmsg = self.add_limitation(path.clone(), "lazy loose fallback can accept inputs rejected by its inner schema")
+                    if !cached_inner {
+                        .metadata_effects.push(self.add_limitation(path.clone(), "unresolved loose lazy metadata propagation may affect shared schemas"))
+                    }
+                    var lim_arr = JsVal.of_array()
+                    lim_arr.arr_push(JsVal.of_str(lmsg))
+                    var xcord = JsVal.of_object()
+                    xcord.set_str("loose", JsVal.of_bool(true))
+                    xcord.set_str("limitations", lim_arr)
+                    var ls = JsVal.of_object()
+                    ls.set_str("x-cordis", xcord)
+                    loose_proj = NodeProj {
+                        schema: ls,
+                        accepts_missing: AM_TRUE,
+                        exact: false,
+                        recursive: false,
+                        effectful: true,
+                        mutating: false,
+                    }
+                    has_loose_proj = true
+                    break
+                }
+                if find_same_ref(chain, inner.share()) >= 0 {
+                    throw_plain_error("Error", path + ": lazy cycle has no concrete schema")
+                    break
+                }
+                chain.push(inner.share())
+                var nxt = JsVal.of_undefined()
+                if cached_inner {
+                    nxt = in_inner
+                } else {
+                    var bidx = -1
+                    var bi = 0
+                    while bi < .builder_keys.arr_len() {
+                        if .builder_keys.arr_get(bi).same_ref(inner.share()) {
+                            bidx = bi
+                            break
+                        }
+                        bi = bi + 1
+                    }
+                    if bidx >= 0 {
+                        nxt = .builder_vals.arr_get(bidx)
+                    } else {
+                        var bfn = inner.get_prop(JsKey.str("builder"))
+                        if bfn.tag() == JS_FUNC {
+                            var empty_args = List<JsVal>.new()
+                            nxt = proxy_apply(bfn, inner.share(), empty_args)
+                            .builder_keys.arr_push(inner.share())
+                            .builder_vals.arr_push(nxt.share())
+                        }
+                    }
+                }
+                if !is_native_config_schema(nxt.share()) {
+                    throw_plain_error("Error", path + ": lazy schema has no native builder result or resolved inner schema")
+                    break
+                }
+                var nxt_meta = nxt.get_prop(JsKey.str("meta"))
+                if !cached_inner && is_propagated_lazy_meta(meta.share(), nxt_meta.share()) {
+                    .metadata_effects.push(self.add_limitation(path.clone(), "lazy metadata propagation may affect shared schemas; validation requires native execution"))
+                }
+                if cached_inner {
+                    meta = nxt_meta
+                } else {
+                    meta = merge_lazy_meta(meta, nxt_meta)
+                }
+                var tmp_chk = clone_shallow_object(nxt.share())
+                tmp_chk.set_str("meta", meta.share())
+                validate_volatile_placement(tmp_chk, path + "/lazy", true)
+                inner = nxt
+            }
+            if has_loose_proj {
+                projection = loose_proj
+            } else {
+                var target_node = clone_shallow_object(inner)
+                target_node.set_str("meta", meta)
+                projection = self.visit(target_node, path + "/lazy", strict)
+            }
+            if is_truthy(nmeta.get_prop(JsKey.str("volatile"))) {
+                var wschema = clone_shallow_object(projection.schema.share())
+                var prev_xc = wschema.prop_own_value(JsKey.str("x-cordis"))
+                var next_xc = clone_shallow_object(prev_xc)
+                next_xc.set_str("volatile", JsVal.of_bool(true))
+                wschema.set_str("x-cordis", next_xc)
+                projection.schema = wschema
+            }
+        } else {
+            var own_limitations = List<Str>.new()
+            var input_limitations = List<Str>.new()
+            var unsupported = false
+
+            // Helper closures not required: write explicit local calls
+            var meta = clone_shallow_object(node.get_prop(JsKey.str("meta")))
+            var range_keys = List<Str>.new()
+            range_keys.push("min")
+            range_keys.push("max")
+            range_keys.push("step")
+            var rki = 0
+            while rki < range_keys.len() {
+                var rk = range_keys.get(rki).clone()
+                if meta.has_own(JsKey.str(rk.clone())) {
+                    var rv = meta.prop_own_value(JsKey.str(rk.clone()))
+                    var rt = rv.tag()
+                    if rt != JS_UNDEFINED && !is_js_number(rv.share()) {
+                        var inert = false
+                        if rk == "max" {
+                            inert = rv.is_pos_inf()
+                        } else if rk == "min" {
+                            inert = rv.is_neg_inf() && meta.get_prop(JsKey.str("step")).is_falsy()
+                        }
+                        if !inert {
+                            var rmsg = "non-finite " + rk + " constraint is omitted; native validation is required"
+                            input_limitations.push(rmsg.clone())
+                            own_limitations.push(self.add_limitation(path.clone(), rmsg))
+                        }
+                        meta.delete_own(JsKey.str(rk))
+                    }
+                }
+                rki = rki + 1
+            }
+
+            var children_exact = true
+            var children_recursive = false
+            var children_effectful = false
+            var children_mutating = false
+            var container_child_effectful = false
+
+            var core = JsVal.of_bool(true)
+            var has_dict_val = false
+            var dict_val_key_schema = JsVal.of_object()
+            var dict_val_val_schema = JsVal.of_object()
+
+            if ntype == "any" {
+                core = JsVal.of_bool(true)
+            } else if ntype == "never" {
+                core = JsVal.of_bool(false)
+            } else if ntype == "const" {
+                var cv = node.get_prop(JsKey.str("value"))
+                var ct = cv.tag()
+                if ct == JS_NULL || ct == JS_UNDEFINED {
+                    core = JsVal.of_bool(false)
+                } else {
+                    var j_ok = true
+                    var j_val = JsVal.of_undefined()
+                    var j_err = ""
+                    try {
+                        j_val = json_value(cv, true)
+                    } catch m {
+                        j_ok = false
+                        j_err = err_msg_from_catch(m)
+                    }
+                    if j_ok {
+                        var obj_cmp = List<bool>.new()
+                        obj_cmp.push(false)
+                        core = constant_schema(j_val, obj_cmp)
+                        if obj_cmp.get(0) {
+                            var omsg = "object constant inherited-member comparison requires native validation"
+                            input_limitations.push(omsg.clone())
+                            own_limitations.push(self.add_limitation(path.clone(), omsg))
+                        }
+                    } else {
+                        core = JsVal.of_bool(true)
+                        var cmsg = "constant constraint requires native validation: " + j_err
+                        input_limitations.push(cmsg.clone())
+                        own_limitations.push(self.add_limitation(path.clone(), cmsg))
+                    }
+                }
+            } else if ntype == "boolean" {
+                var bs = JsVal.of_object()
+                bs.set_str("type", JsVal.of_str("boolean"))
+                core = bs
+            } else if ntype == "string" {
+                var ss = JsVal.of_object()
+                ss.set_str("type", JsVal.of_str("string"))
+                core = ss
+                var smin = meta.prop_own_value(JsKey.str("min"))
+                if smin.tag() != JS_UNDEFINED {
+                    var min_v = smin.as_f64()
+                    if min_v <= 1.0d {
+                        var ci = ceil_int_local(min_v)
+                        if ci < 0 { ci = 0 }
+                        core.set_str("minLength", JsVal.of_int(ci))
+                    } else {
+                        var smmsg = "UTF-16 minimum length requires native validation"
+                        input_limitations.push(smmsg.clone())
+                        own_limitations.push(self.add_limitation(path.clone(), smmsg))
+                    }
+                }
+                var smax = meta.prop_own_value(JsKey.str("max"))
+                if smax.tag() != JS_UNDEFINED {
+                    var max_v = smax.as_f64()
+                    if max_v < 0.0d {
+                        core = JsVal.of_bool(false)
+                    } else {
+                        var maxi = floor_int_local(max_v)
+                        core.set_str("maxLength", JsVal.of_int(maxi))
+                        if maxi > 0 {
+                            var sxmsg = "UTF-16 maximum length requires native validation"
+                            input_limitations.push(sxmsg.clone())
+                            own_limitations.push(self.add_limitation(path.clone(), sxmsg))
+                        }
+                    }
+                }
+                var spat = meta.prop_own_value(JsKey.str("pattern"))
+                if is_truthy(spat) && !(core.tag() == JS_BOOL && !core.as_bool()) {
+                    var psrc = spat.get_prop(JsKey.str("source"))
+                    var pflg = spat.get_prop(JsKey.str("flags"))
+                    var src_s = ""
+                    if psrc.tag() == JS_STR { src_s = psrc.as_str() }
+                    var flg_s = ""
+                    if pflg.tag() == JS_STR { flg_s = pflg.as_str() }
+                    if check_pattern_portable(src_s.clone(), flg_s) {
+                        core.set_str("pattern", JsVal.of_str(src_s))
+                    } else {
+                        var rxmsg = "regular-expression syntax or Unicode semantics require native validation"
+                        input_limitations.push(rxmsg.clone())
+                        own_limitations.push(self.add_limitation(path.clone(), rxmsg))
+                    }
+                }
+            } else if ntype == "number" {
+                var ns = JsVal.of_object()
+                ns.set_str("type", JsVal.of_str("number"))
+                if meta.has_own(JsKey.str("min")) && meta.prop_own_value(JsKey.str("min")).tag() != JS_UNDEFINED {
+                    ns.set_str("minimum", meta.prop_own_value(JsKey.str("min")))
+                }
+                if meta.has_own(JsKey.str("max")) && meta.prop_own_value(JsKey.str("max")).tag() != JS_UNDEFINED {
+                    ns.set_str("maximum", meta.prop_own_value(JsKey.str("max")))
+                }
+                var stpv = meta.prop_own_value(JsKey.str("step"))
+                if is_truthy(stpv) {
+                    var step = abs_f64_local(stpv.as_f64())
+                    var origin = 0.0d
+                    var mn_v = meta.prop_own_value(JsKey.str("min"))
+                    if mn_v.tag() != JS_UNDEFINED {
+                        origin = mn_v.as_f64()
+                    }
+                    var is_int_step = abs_f64_local(step % 1.0d) == 0.0d
+                    var div_origin = abs_f64_local(origin % step) == 0.0d
+                    if !is_int_step || !div_origin {
+                        var stmsg = "fractional or offset numeric step requires native validation"
+                        input_limitations.push(stmsg.clone())
+                        own_limitations.push(self.add_limitation(path.clone(), stmsg))
+                    } else if step == 1.0d {
+                        ns.set_str("type", JsVal.of_str("integer"))
+                    } else {
+                        ns.set_str("multipleOf", JsVal.of_int(step.to(int)))
+                    }
+                }
+                core = ns
+            } else if ntype == "object" {
+                var req = JsVal.of_array()
+                var props = JsVal.of_object()
+                var dict_v = node.get_prop(JsKey.str("dict"))
+                if dict_v.tag() == JS_OBJECT {
+                    var dkeys = dict_v.own_enumerable_string_keys()
+                    var di = 0
+                    while di < dkeys.len() {
+                        var fk = dkeys.get(di).clone()
+                        var field = dict_v.prop_own_value(JsKey.str(fk.clone()))
+                        if field.tag() == JS_UNDEFINED {
+                            throw_plain_error("Error", path + ": object schema is missing " + fk)
+                        }
+                        var fv = self.visit(field, path + "/" + fk, false)
+                        if !fv.exact { children_exact = false }
+                        if fv.recursive { children_recursive = true }
+                        if fv.effectful { children_effectful = true; container_child_effectful = true }
+                        if fv.mutating { children_mutating = true }
+                        if fv.accepts_missing == AM_FALSE {
+                            req.arr_push(JsVal.of_str(fk.clone()))
+                        }
+                        props.set_str(fk, fv.schema)
+                        di = di + 1
+                    }
+                }
+                var os = JsVal.of_object()
+                os.set_str("type", JsVal.of_str("object"))
+                os.set_str("properties", props)
+                if req.arr_len() > 0 { os.set_str("required", req) }
+                core = os
+            } else if ntype == "array" {
+                var inv = node.get_prop(JsKey.str("inner"))
+                if inv.tag() == JS_UNDEFINED || inv.tag() == JS_NULL {
+                    throw_plain_error("Error", path + ": array schema is missing items")
+                }
+                var item = self.visit(inv.share(), path + "/items", false)
+                if !item.exact { children_exact = false }
+                if item.recursive { children_recursive = true }
+                if item.effectful { children_effectful = true; container_child_effectful = true }
+                if item.mutating { children_mutating = true }
+                var arrs = JsVal.of_object()
+                arrs.set_str("type", JsVal.of_str("array"))
+                arrs.set_str("items", item.schema)
+                core = arrs
+                var amin = meta.prop_own_value(JsKey.str("min"))
+                if amin.tag() != JS_UNDEFINED {
+                    var in_meta = inv.get_prop(JsKey.str("meta"))
+                    var in_def = JsVal.of_undefined()
+                    if in_meta.tag() == JS_OBJECT { in_def = in_meta.get_prop(JsKey.str("default")) }
+                    if in_def.tag() == JS_NULL || in_def.tag() == JS_UNDEFINED {
+                        var mi = ceil_int_local(amin.as_f64())
+                        if mi < 0 { mi = 0 }
+                        core.set_str("minItems", JsVal.of_int(mi))
+                    }
+                }
+                var amax = meta.prop_own_value(JsKey.str("max"))
+                if amax.tag() != JS_UNDEFINED {
+                    var max_v = amax.as_f64()
+                    if max_v < 0.0d {
+                        core = JsVal.of_bool(false)
+                    } else {
+                        core.set_str("maxItems", JsVal.of_int(floor_int_local(max_v)))
+                    }
+                }
+            } else if ntype == "dict" {
+                var inv = node.get_prop(JsKey.str("inner"))
+                if inv.tag() == JS_UNDEFINED || inv.tag() == JS_NULL {
+                    throw_plain_error("Error", path + ": dict schema is missing values")
+                }
+                var val_proj = self.visit(inv, path + "/values", false)
+                if !val_proj.exact { children_exact = false }
+                if val_proj.recursive { children_recursive = true }
+                if val_proj.effectful { children_effectful = true; container_child_effectful = true }
+                if val_proj.mutating { children_mutating = true }
+                var ds = JsVal.of_object()
+                ds.set_str("type", JsVal.of_str("object"))
+                ds.set_str("additionalProperties", val_proj.schema.share())
+                core = ds
+                var skv = node.get_prop(JsKey.str("sKey"))
+                if skv.tag() != JS_UNDEFINED && skv.tag() != JS_NULL {
+                    var kproj = self.visit(skv.share(), path + "/keys", false)
+                    if !kproj.exact { children_exact = false }
+                    if kproj.recursive { children_recursive = true }
+                    if kproj.effectful { children_effectful = true; container_child_effectful = true }
+                    if kproj.mutating { children_mutating = true }
+                    var sk_type = skv.get_prop(JsKey.str("type")).as_str()
+                    var sk_meta = skv.get_prop(JsKey.str("meta"))
+                    var total_string = false
+                    if sk_type == "string" && sk_meta.tag() == JS_OBJECT {
+                        if sk_meta.get_prop(JsKey.str("min")).tag() == JS_UNDEFINED && sk_meta.get_prop(JsKey.str("max")).tag() == JS_UNDEFINED && sk_meta.get_prop(JsKey.str("pattern")).tag() == JS_UNDEFINED {
+                            total_string = true
+                        }
+                    }
+                    if !total_string && (strict || kproj.effectful) {
+                        has_dict_val = true
+                        dict_val_key_schema = kproj.schema.share()
+                        dict_val_val_schema = val_proj.schema.share()
+                        var bare = JsVal.of_object()
+                        bare.set_str("type", JsVal.of_str("object"))
+                        core = bare
+                        var dmsg = "strict dictionary filtering and value validation require native validation"
+                        if kproj.effectful {
+                            dmsg = "dictionary key normalization can overwrite unvalidated values; native validation is required"
+                        }
+                        input_limitations.push(dmsg.clone())
+                        own_limitations.push(self.add_limitation(path.clone(), dmsg))
+                    } else {
+                        core.set_str("propertyNames", kproj.schema)
+                    }
+                }
+            } else if ntype == "tuple" {
+                var lst = node.get_prop(JsKey.str("list"))
+                if !is_js_array(lst.share()) {
+                    throw_plain_error("Error", path + ": tuple schema is missing its list")
+                }
+                var tlen = lst.arr_len()
+                var pitems = JsVal.of_array()
+                var minimum = 0
+                var ti = 0
+                while ti < tlen {
+                    var item_n = lst.arr_get(ti)
+                    if item_n.tag() == JS_UNDEFINED {
+                        throw_plain_error("Error", path + ": tuple schema is missing " + ti.to(Str))
+                    }
+                    var vp = self.visit(item_n, path + "/" + ti.to(Str), false)
+                    if !vp.exact { children_exact = false }
+                    if vp.recursive { children_recursive = true }
+                    if vp.effectful { children_effectful = true; container_child_effectful = true }
+                    if vp.mutating { children_mutating = true }
+                    if vp.accepts_missing == AM_FALSE { minimum = ti + 1 }
+                    pitems.arr_push(vp.schema)
+                    ti = ti + 1
+                }
+                var ts = JsVal.of_object()
+                ts.set_str("type", JsVal.of_str("array"))
+                if tlen > 0 { ts.set_str("prefixItems", pitems) }
+                if minimum > 0 { ts.set_str("minItems", JsVal.of_int(minimum)) }
+                core = ts
+            } else if ntype == "union" {
+                var lst = node.get_prop(JsKey.str("list"))
+                if !is_js_array(lst.share()) {
+                    throw_plain_error("Error", path + ": union schema is missing its list")
+                }
+                var ulen = lst.arr_len()
+                var var_schemas = JsVal.of_array()
+                var earlier_mutating = false
+                var ui = 0
+                while ui < ulen {
+                    var uitem = lst.arr_get(ui)
+                    if uitem.tag() == JS_UNDEFINED {
+                        throw_plain_error("Error", path + ": union schema is missing " + ui.to(Str))
+                    }
+                    var vp = self.visit(uitem, path + "/" + ui.to(Str), strict)
+                    if !vp.exact { children_exact = false }
+                    if vp.recursive { children_recursive = true }
+                    if vp.effectful { children_effectful = true }
+                    if vp.mutating { children_mutating = true }
+                    if ui + 1 < ulen && vp.mutating { earlier_mutating = true }
+                    var_schemas.arr_push(vp.schema)
+                    ui = ui + 1
+                }
+                if earlier_mutating {
+                    core = JsVal.of_bool(true)
+                    var umsg = "earlier union branches may alter later validation inputs; native validation is required"
+                    input_limitations.push(umsg.clone())
+                    own_limitations.push(self.add_limitation(path.clone(), umsg))
+                } else if ulen > 0 {
+                    var us = JsVal.of_object()
+                    us.set_str("anyOf", var_schemas)
+                    core = us
+                } else {
+                    core = JsVal.of_bool(false)
+                }
+            } else if ntype == "transform" {
+                var inv = node.get_prop(JsKey.str("inner"))
+                if inv.tag() == JS_UNDEFINED || inv.tag() == JS_NULL {
+                    throw_plain_error("Error", path + ": transform schema is missing input")
+                }
+                var inner_p = self.visit(inv, path + "/input", true)
+                if !inner_p.exact { children_exact = false }
+                if inner_p.recursive { children_recursive = true }
+                if inner_p.effectful { children_effectful = true }
+                if inner_p.mutating { children_mutating = true }
+                core = inner_p.schema
+                var tfmsg = "transform callback validation and normalization are not executed or projected"
+                input_limitations.push(tfmsg.clone())
+                own_limitations.push(self.add_limitation(path.clone(), tfmsg))
+            } else {
+                core = JsVal.of_bool(true)
+                unsupported = true
+                var dflt_msg = "native schema type " + ntype + " is not statically projected"
+                input_limitations.push(dflt_msg.clone())
+                own_limitations.push(self.add_limitation(path.clone(), dflt_msg))
+            }
+
+            if is_truthy(meta.get_prop(JsKey.str("loose"))) {
+                core = JsVal.of_bool(true)
+                var lsmsg = "loose validation can replace invalid values with defaults"
+                input_limitations.push(lsmsg.clone())
+                own_limitations.push(self.add_limitation(path.clone(), lsmsg))
+            }
+
+            var exact = input_limitations.len() == 0 && children_exact
+            var mutating = unsupported || children_mutating || container_child_effectful
+
+            var has_fallback = false
+            var fallback_ok = false
+            var fallback_val = JsVal.of_undefined()
+            var def_raw = meta.prop_own_value(JsKey.str("default"))
+            if def_raw.tag() != JS_UNDEFINED {
+                has_fallback = true
+                try {
+                    fallback_val = json_value(def_raw.share(), false)
+                    fallback_ok = true
+                } catch m {
+                    fallback_ok = false
+                    var dem = err_msg_from_catch(m)
+                    own_limitations.push(self.add_limitation(path + "/default", "annotation omitted: " + dem))
+                }
+            }
+
+            var am = AM_UNKNOWN
+            if is_truthy(meta.get_prop(JsKey.str("required"))) {
+                am = AM_FALSE
+            } else if unsupported {
+                am = AM_UNKNOWN
+            } else if !has_fallback {
+                am = AM_TRUE
+            } else {
+                var def_t = def_raw.tag()
+                if def_t == JS_NULL || def_t == JS_UNDEFINED {
+                    am = AM_TRUE
+                } else if !fallback_ok {
+                    am = AM_UNKNOWN
+                } else if children_recursive {
+                    am = AM_UNKNOWN
+                    var rec_msg = "recursive default validation cannot be decided statically"
+                    input_limitations.push(rec_msg.clone())
+                    own_limitations.push(self.add_limitation(path.clone(), rec_msg))
+                } else if !exact {
+                    am = AM_UNKNOWN
+                } else {
+                    if validate_json_schema_2020(core.share(), .definitions.share(), fallback_val.share()) {
+                        am = AM_TRUE
+                    } else {
+                        am = AM_FALSE
+                    }
+                }
+            }
+
+            var annotations = JsVal.of_object()
+            if has_fallback && fallback_ok {
+                annotations.set_str("default", fallback_val)
+            }
+            var native_ann = JsVal.of_object()
+            var desc_raw = meta.prop_own_value(JsKey.str("description"))
+            if desc_raw.tag() == JS_STR {
+                annotations.set_str("description", desc_raw)
+            } else if is_truthy(desc_raw) {
+                var desc_ok = false
+                var desc_copy = JsVal.of_undefined()
+                try {
+                    desc_copy = json_value(desc_raw.share(), false)
+                    desc_ok = true
+                } catch m {
+                    desc_ok = false
+                    own_limitations.push(self.add_limitation(path + "/description", "annotation omitted: " + err_msg_from_catch(m)))
+                }
+                if desc_ok {
+                    native_ann.set_str("descriptions", desc_copy)
+                    var d_en = desc_raw.get_prop(JsKey.str("en"))
+                    if d_en.tag() == JS_STR {
+                        annotations.set_str("description", d_en)
+                    } else {
+                        var d_empty = desc_raw.get_prop(JsKey.str(""))
+                        if d_empty.tag() == JS_STR {
+                            annotations.set_str("description", d_empty)
+                        } else if desc_raw.tag() == JS_OBJECT {
+                            var dkeys2 = desc_raw.own_enumerable_string_keys()
+                            if dkeys2.len() > 0 {
+                                var d_first = desc_raw.prop_own_value(JsKey.str(dkeys2.get(0).clone()))
+                                if d_first.tag() == JS_STR {
+                                    annotations.set_str("description", d_first)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if has_dict_val {
+                var dv = JsVal.of_object()
+                dv.set_str("keySchema", dict_val_key_schema)
+                dv.set_str("valueSchema", dict_val_val_schema)
+                native_ann.set_str("dictionaryValidation", dv)
+            }
+
+            var copy_keys = List<Str>.new()
+            copy_keys.push("role")
+            copy_keys.push("extra")
+            copy_keys.push("hidden")
+            copy_keys.push("disabled")
+            copy_keys.push("collapse")
+            copy_keys.push("link")
+            copy_keys.push("comment")
+            copy_keys.push("badges")
+            copy_keys.push("loose")
+            copy_keys.push("volatile")
+            var cki = 0
+            while cki < copy_keys.len() {
+                var ck = copy_keys.get(cki).clone()
+                var cv = meta.prop_own_value(JsKey.str(ck.clone()))
+                if cv.tag() != JS_UNDEFINED {
+                    var c_ok = false
+                    var c_copy = JsVal.of_undefined()
+                    try {
+                        c_copy = json_value(cv, false)
+                        c_ok = true
+                    } catch m {
+                        c_ok = false
+                        own_limitations.push(self.add_limitation(path + "/" + ck, "annotation omitted: " + err_msg_from_catch(m)))
+                    }
+                    if c_ok {
+                        native_ann.set_str(ck, c_copy)
+                    }
+                }
+                cki = cki + 1
+            }
+
+            var spat2 = meta.prop_own_value(JsKey.str("pattern"))
+            if is_truthy(spat2) {
+                var pflg2 = spat2.get_prop(JsKey.str("flags"))
+                if is_truthy(pflg2) && pflg2.tag() != JS_UNDEFINED {
+                    var pf_ok = false
+                    var pf_copy = JsVal.of_undefined()
+                    try {
+                        pf_copy = json_value(pflg2, false)
+                        pf_ok = true
+                    } catch m {
+                        pf_ok = false
+                        own_limitations.push(self.add_limitation(path + "/patternFlags", "annotation omitted: " + err_msg_from_catch(m)))
+                    }
+                    if pf_ok { native_ann.set_str("patternFlags", pf_copy) }
+                }
+            }
+
+            if ntype == "union" {
+                native_ann.set_str("branchSelection", JsVal.of_str("first-success"))
+            }
+            if am == AM_UNKNOWN {
+                native_ann.set_str("omissionValidation", JsVal.of_str("runtime"))
+            }
+            if own_limitations.len() > 0 {
+                native_ann.set_str("type", JsVal.of_str(ntype.clone()))
+                var lim_meta_keys = List<Str>.new()
+                lim_meta_keys.push("min")
+                lim_meta_keys.push("max")
+                lim_meta_keys.push("step")
+                lim_meta_keys.push("pattern")
+                var lmi = 0
+                while lmi < lim_meta_keys.len() {
+                    var lmk = lim_meta_keys.get(lmi).clone()
+                    var lmv = meta.prop_own_value(JsKey.str(lmk.clone()))
+                    if lmv.tag() != JS_UNDEFINED {
+                        var l_ok = false
+                        var l_copy = JsVal.of_undefined()
+                        try {
+                            l_copy = json_value(lmv, false)
+                            l_ok = true
+                        } catch m {
+                            l_ok = false
+                            own_limitations.push(self.add_limitation(path + "/" + lmk, "annotation omitted: " + err_msg_from_catch(m)))
+                        }
+                        if l_ok { native_ann.set_str(lmk, l_copy) }
+                    }
+                    lmi = lmi + 1
+                }
+                var ol_arr = JsVal.of_array()
+                var oli = 0
+                while oli < own_limitations.len() {
+                    ol_arr.arr_push(JsVal.of_str(own_limitations.get(oli).clone()))
+                    oli = oli + 1
+                }
+                native_ann.set_str("limitations", ol_arr)
+            }
+            if native_ann.own_enumerable_string_keys().len() > 0 {
+                annotations.set_str("x-cordis", native_ann)
+            }
+            var input_s = nullable_schema(core, am != AM_FALSE)
+            var out_s = JsVal.of_object()
+            if input_s.tag() == JS_BOOL {
+                if !input_s.as_bool() {
+                    out_s.set_str("not", JsVal.of_object())
+                }
+            } else {
+                assign_object_keys(out_s.share(), input_s)
+            }
+            assign_object_keys(out_s.share(), annotations)
+            projection = NodeProj {
+                schema: out_s,
+                accepts_missing: am,
+                exact: exact && am != AM_UNKNOWN,
+                recursive: children_recursive,
+                effectful: unsupported || ntype == "transform" || is_truthy(meta.get_prop(JsKey.str("loose"))) || children_effectful,
+                mutating: mutating,
+            }
+        }
+
+        .active_keys.pop()
+        var fin_ridx = self.find_rec_idx(key.share())
+        if fin_ridx >= 0 {
+            var rname2 = .rec_names.get(fin_ridx).clone()
+            .definitions.set_str(rname2.clone(), projection.schema.share())
+            var rec_ref = JsVal.of_object()
+            rec_ref.set_str("$ref", JsVal.of_str("#/$defs/" + rname2))
+            projection.schema = rec_ref
+        }
+        .completed_keys.push(key.move)
+        .completed_vals.push(NodeProj {
+            schema: projection.schema.share(),
+            accepts_missing: projection.accepts_missing,
+            exact: projection.exact,
+            recursive: projection.recursive,
+            effectful: projection.effectful,
+            mutating: projection.mutating,
+        })
+        return projection
+    }
+
+    fn run(root JsVal) JsVal {
+        .mut_pad = 0
+        validate_volatile_placement(root.share(), "config", false)
+        var res = self.visit(root, "config", false)
+        var schema = expressions_wrap(res.schema, true, true)
+        var final_schema = schema.share()
+        if .metadata_effects.len() > 0 {
+            var ao_arr = JsVal.of_array()
+            ao_arr.arr_push(schema.move)
+            ao_arr.arr_push(JsVal.of_object())
+            var ao_obj = JsVal.of_object()
+            ao_obj.set_str("anyOf", ao_arr)
+            final_schema = ao_obj
+        }
+        var final_defs = JsVal.of_object()
+        var dkeys = .definitions.own_enumerable_string_keys()
+        var di = 0
+        while di < dkeys.len() {
+            var dk = dkeys.get(di).clone()
+            final_defs.set_str(dk.clone(), expressions_wrap(.definitions.prop_own_value(JsKey.str(dk)), false, true))
+            di = di + 1
+        }
+        var final_am = accepts_missing_to_js(res.accepts_missing)
+        if .metadata_effects.len() > 0 {
+            final_am = JsVal.of_str("unknown")
+        }
+        var dedup_lim = JsVal.of_array()
+        var seen_lim = List<Str>.new()
+        var li = 0
+        while li < .limitations.len() {
+            var l = .limitations.get(li).clone()
+            if !str_list_contains(seen_lim, l.clone()) {
+                seen_lim.push(l.clone())
+                dedup_lim.arr_push(JsVal.of_str(l))
+            }
+            li = li + 1
+        }
+        var out = JsVal.of_object()
+        out.set_str("schema", final_schema)
+        out.set_str("definitions", final_defs)
+        out.set_str("acceptsMissing", final_am)
+        out.set_str("limitations", dedup_lim)
+        return out
+    }
+}
+
+type ProjectorCallable as JsCallable {
+    pub builder_keys JsVal
+    pub builder_vals JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var root = JsVal.of_undefined()
+        var prefix = ""
+        if args.len() > 0 { root = args.get(0).share() }
+        if args.len() > 1 && args.get(1).tag() == JS_STR { prefix = args.get(1).as_str() }
+        var ctx = ProjectorCtx.create(prefix, .builder_keys.share(), .builder_vals.share())
+        return ctx.run(root)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ProjectorCallable {
+            builder_keys: .builder_keys.share(),
+            builder_vals: .builder_vals.share(),
+        }
+        return c
+    }
+}
+
+/// Async factory matching `createConfigProjector(): Promise<(root, prefix) => ConfigProjection>`.
+pub fn create_config_projector() JsVal {
+    var bk = JsVal.of_array()
+    var bv = JsVal.of_array()
+    var cb JsCallable = ProjectorCallable { builder_keys: bk, builder_vals: bv }
+    var fn_val = register_js_function("configProjector", 1, false, JsVal.of_undefined(), cb)
+    return promise_resolve(fn_val)
+}
