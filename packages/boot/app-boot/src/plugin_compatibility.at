@@ -1,0 +1,1077 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/plugin-compatibility` mirrored from
+// `packages/boot/app-boot/src/plugin-compatibility.ts` (blob 2e4ca5736a775aceadb0a2a10140af61f94ed2ac)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Embedded runtime package.json defaults to frozen `packages/boot/app-boot/package.json`
+// (`0.2.2-rc.5`, blob 0904a5ad462343d00c6799fbe665d0981a3acb50) with injectable override
+// `set_app_boot_runtime_package_json` / `reset_app_boot_runtime_package_json` and pure-Auto SemVer 2.0.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FROZEN_ARRAY int = 9
+
+const DEFAULT_APP_BOOT_PACKAGE_JSON Str = "{\"name\":\"@deepseek-ai/dsh-app-boot\",\"version\":\"0.2.2-rc.5\"}"
+
+// Mutable runtime package.json override slot wrapped in List<JsVal> (avoid global JsVal + .share()).
+// Element 0 is an object `{ mode: 0|1|2, text: Str, err: Str }`:
+// mode 0 = default embedded, mode 1 = custom JSON text, mode 2 = read error message.
+var _pkg_override_slot List<JsVal> = List<JsVal>.new()
+
+/// Configure the JSON text returned by `get_dsh_runtime_version`'s package.json read (test hook).
+pub fn set_app_boot_runtime_package_json(raw JsVal) void {
+    var rec = JsVal.of_object()
+    if raw.tag() == JS_STR {
+        rec.set_str("mode", JsVal.of_int(1))
+        rec.set_str("text", raw)
+        rec.set_str("err", JsVal.of_str(""))
+    } else if raw.tag() == JS_OBJECT {
+        rec.set_str("mode", JsVal.of_int(2))
+        rec.set_str("text", JsVal.of_str(""))
+        var em = raw.prop_own_value(JsKey.str("error"))
+        if em.tag() == JS_STR {
+            rec.set_str("err", em)
+        } else {
+            rec.set_str("err", JsVal.of_str("manifest unavailable"))
+        }
+    } else {
+        rec.set_str("mode", JsVal.of_int(0))
+        rec.set_str("text", JsVal.of_str(DEFAULT_APP_BOOT_PACKAGE_JSON))
+        rec.set_str("err", JsVal.of_str(""))
+    }
+    if _pkg_override_slot.len() == 0 {
+        _pkg_override_slot.push(rec.share())
+    } else {
+        _pkg_override_slot.set(0, rec.share())
+    }
+}
+
+/// Restore the default embedded `app-boot/package.json` reader.
+pub fn reset_app_boot_runtime_package_json() void {
+    set_app_boot_runtime_package_json(JsVal.of_undefined())
+}
+
+fn read_runtime_package_json_text() Str {
+    if _pkg_override_slot.len() > 0 {
+        var rec = _pkg_override_slot.get(0).share()
+        var m = rec.prop_own_value(JsKey.str("mode")).as_int()
+        if m == 1 {
+            return rec.prop_own_value(JsKey.str("text")).as_str()
+        }
+        if m == 2 {
+            var msg = rec.prop_own_value(JsKey.str("err")).as_str()
+            throw_plain_error("Error", msg)
+        }
+    }
+    return DEFAULT_APP_BOOT_PACKAGE_JSON.clone()
+}
+
+/// Unmet dsh requirements and the exact plugin/runtime exemption decision (`PluginCompatibility`).
+pub type PluginCompatibility {
+    pub name Str
+    pub version Str
+    pub runtime_version Str
+    pub requirements JsVal
+    pub exempted bool
+    pub raw JsVal
+
+    static fn from_js(v JsVal) PluginCompatibility {
+        return PluginCompatibility {
+            name: v.prop_own_value(JsKey.str("name")).as_str(),
+            version: v.prop_own_value(JsKey.str("version")).as_str(),
+            runtime_version: v.prop_own_value(JsKey.str("runtimeVersion")).as_str(),
+            requirements: v.prop_own_value(JsKey.str("requirements")),
+            exempted: v.prop_own_value(JsKey.str("exempted")).as_bool(),
+            raw: v,
+        }
+    }
+}
+
+// ============================================================================
+// Pure-Auto SemVer 2.0 Parser & Range Evaluator (`includePrerelease: true`)
+// ============================================================================
+
+fn sv_is_ws(u int) bool {
+    return u == 32 || u == 9 || u == 10 || u == 13
+}
+
+fn sv_is_digit(u int) bool {
+    return u >= 48 && u <= 57
+}
+
+fn sv_is_ident_char(u int) bool {
+    return (u >= 48 && u <= 57) || (u >= 65 && u <= 90) || (u >= 97 && u <= 122) || u == 45
+}
+
+fn sv_trim(s Str) Str {
+    var units = str_to_utf16(s)
+    var n = units.len()
+    var l = 0
+    while l < n && sv_is_ws(units.get(l)) {
+        l = l + 1
+    }
+    var r = n
+    while r > l && sv_is_ws(units.get(r - 1)) {
+        r = r - 1
+    }
+    if l == 0 && r == n {
+        return s.clone()
+    }
+    return s.slice(l, r).to(Str)
+}
+
+fn sv_is_all_digits(s Str) bool {
+    if s.len() == 0 { return false }
+    var units = str_to_utf16(s)
+    var i = 0
+    while i < units.len() {
+        if !sv_is_digit(units.get(i)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn sv_valid_nonneg_int_token(tok Str) bool {
+    if !sv_is_all_digits(tok) { return false }
+    if tok.len() > 16 { return false }
+    var units = str_to_utf16(tok)
+    if units.len() > 1 && units.get(0) == 48 { return false }
+    return true
+}
+
+fn sv_parse_nonneg_int(tok Str) int {
+    var units = str_to_utf16(tok)
+    var acc = 0
+    var i = 0
+    while i < units.len() {
+        acc = (acc * 10) + (units.get(i) - 48)
+        i = i + 1
+    }
+    return acc
+}
+
+fn sv_split_char(s Str, sep_code int) List<Str> {
+    var out = List<Str>.new()
+    var units = str_to_utf16(s)
+    var n = units.len()
+    var start = 0
+    var i = 0
+    while i <= n {
+        if i == n || units.get(i) == sep_code {
+            var seg = s.slice(start, i).to(Str)
+            out.push(seg.move)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sv_valid_ident_list(raw Str, allow_leading_zero_numeric bool) bool {
+    if raw.len() == 0 { return false }
+    var parts = sv_split_char(raw, 46) // '.'
+    var i = 0
+    while i < parts.len() {
+        var id = parts.get(i).clone()
+        if id.len() == 0 { return false }
+        var u = str_to_utf16(id)
+        var j = 0
+        while j < u.len() {
+            if !sv_is_ident_char(u.get(j)) { return false }
+            j = j + 1
+        }
+        if !allow_leading_zero_numeric && sv_is_all_digits(id) && u.len() > 1 && u.get(0) == 48 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Parse exact/loose-prefix SemVer version.
+// `allow_leading_v`: true allows single lowercase 'v' and outer whitespace (matching `semver.parse(s)`).
+// Returns object `{ ok: bool, major, minor, patch, pre_str, build_str, version, full }`
+// Wait: encoded via List/struct fields in dynamic or helper struct!
+type ParsedSemver {
+    ok bool
+    major int
+    minor int
+    patch int
+    pre_str Str
+    build_str Str
+    version Str
+    canonical Str
+}
+
+fn sv_invalid() ParsedSemver {
+    return ParsedSemver {
+        ok: false,
+        major: 0,
+        minor: 0,
+        patch: 0,
+        pre_str: "",
+        build_str: "",
+        version: "",
+        canonical: "",
+    }
+}
+
+fn sv_parse_semver(raw Str, allow_ws_v bool) ParsedSemver {
+    var s = raw.clone()
+    if allow_ws_v {
+        s = sv_trim(s)
+        var su = str_to_utf16(s)
+        if su.len() > 0 && su.get(0) == 118 { // 'v'
+            s = s.slice(1, su.len()).to(Str)
+        }
+    }
+    var units = str_to_utf16(s)
+    var n = units.len()
+    if n == 0 || n > 256 { return sv_invalid() }
+
+    // Find build ('+') and pre ('-') positions.
+    // Note: '-' may appear inside prerelease OR build; the FIRST '-' before '+' starts prerelease.
+    var plus_idx = -1
+    var i = 0
+    while i < n {
+        if units.get(i) == 43 { // '+'
+            plus_idx = i
+            break
+        }
+        i = i + 1
+    }
+    var pre_limit = n
+    if plus_idx >= 0 {
+        pre_limit = plus_idx
+    }
+    var dash_idx = -1
+    i = 0
+    while i < pre_limit {
+        if units.get(i) == 45 { // '-'
+            dash_idx = i
+            break
+        }
+        i = i + 1
+    }
+
+    var core_end = pre_limit
+    if dash_idx >= 0 {
+        core_end = dash_idx
+    }
+    var core = s.slice(0, core_end).to(Str)
+    var core_parts = sv_split_char(core, 46)
+    if core_parts.len() != 3 { return sv_invalid() }
+    var m_str = core_parts.get(0).clone()
+    var n_str = core_parts.get(1).clone()
+    var p_str = core_parts.get(2).clone()
+    if !sv_valid_nonneg_int_token(m_str) || !sv_valid_nonneg_int_token(n_str) || !sv_valid_nonneg_int_token(p_str) {
+        return sv_invalid()
+    }
+    var maj = sv_parse_nonneg_int(m_str)
+    var min = sv_parse_nonneg_int(n_str)
+    var pat = sv_parse_nonneg_int(p_str)
+
+    var pre_str = ""
+    if dash_idx >= 0 {
+        pre_str = s.slice(dash_idx + 1, pre_limit).to(Str)
+        if !sv_valid_ident_list(pre_str.clone(), false) {
+            return sv_invalid()
+        }
+    }
+
+    var build_str = ""
+    if plus_idx >= 0 {
+        build_str = s.slice(plus_idx + 1, n).to(Str)
+        if !sv_valid_ident_list(build_str.clone(), true) {
+            return sv_invalid()
+        }
+    }
+
+    var ver = maj.to(Str) + "." + min.to(Str) + "." + pat.to(Str)
+    if pre_str != "" {
+        ver = ver + "-" + pre_str.clone()
+    }
+    var can = ver.clone()
+    if build_str != "" {
+        can = can + "+" + build_str.clone()
+    }
+    return ParsedSemver {
+        ok: true,
+        major: maj,
+        minor: min,
+        patch: pat,
+        pre_str: pre_str,
+        build_str: build_str,
+        version: ver,
+        canonical: can,
+    }
+}
+
+/// Return canonical `version[+build]` if `value` parses under `semver.parse(value)`, else `""`.
+pub fn semver_parse_canonical(value Str) Str {
+    var p = sv_parse_semver(value, true)
+    if !p.ok { return "" }
+    return p.canonical
+}
+
+/// Test whether `semver.valid(value) !== null`.
+pub fn semver_valid(value Str) bool {
+    var p = sv_parse_semver(value, true)
+    return p.ok
+}
+
+fn sv_cmp_str_ascii(a Str, b Str) int {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var la = ua.len()
+    var lb = ub.len()
+    var lim = la
+    if lb < lim { lim = lb }
+    var i = 0
+    while i < lim {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        i = i + 1
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return 0
+}
+
+fn sv_cmp_num_str(a Str, b Str) int {
+    var la = a.len()
+    var lb = b.len()
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return sv_cmp_str_ascii(a, b)
+}
+
+fn sv_cmp_prerelease_lists(ap List<Str>, bp List<Str>) int {
+    var la = ap.len()
+    var lb = bp.len()
+    if la == 0 && lb == 0 { return 0 }
+    if la == 0 { return 1 }
+    if lb == 0 { return -1 }
+    var lim = la
+    if lb < lim { lim = lb }
+    var i = 0
+    while i < lim {
+        var ia = ap.get(i).clone()
+        var ib = bp.get(i).clone()
+        var na = sv_is_all_digits(ia.clone())
+        var nb = sv_is_all_digits(ib.clone())
+        if na && nb {
+            var c = sv_cmp_num_str(ia, ib)
+            if c != 0 { return c }
+        } else if na && !nb {
+            return -1
+        } else if !na && nb {
+            return 1
+        } else {
+            var c2 = sv_cmp_str_ascii(ia, ib)
+            if c2 != 0 { return c2 }
+        }
+        i = i + 1
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return 0
+}
+
+fn sv_cmp_semver_fields(
+    amaj int, amin int, apat int, apre Str,
+    bmaj int, bmin int, bpat int, bpre Str,
+) int {
+    if amaj < bmaj { return -1 }
+    if amaj > bmaj { return 1 }
+    if amin < bmin { return -1 }
+    if amin > bmin { return 1 }
+    if apat < bpat { return -1 }
+    if apat > bpat { return 1 }
+    var ap = List<Str>.new()
+    if apre != "" { ap = sv_split_char(apre, 46) }
+    var bp = List<Str>.new()
+    if bpre != "" { bp = sv_split_char(bpre, 46) }
+    return sv_cmp_prerelease_lists(ap, bp)
+}
+
+// Partial version for ranges: M(.m(.p(-pre)(+build))) where X/*/x or missing fields = -1 wildcard.
+type PartialVer {
+    ok bool
+    has_op bool
+    op Str
+    major int
+    minor int
+    patch int
+    pre_str Str
+    is_wildcard bool
+}
+
+fn pv_invalid() PartialVer {
+    return PartialVer {
+        ok: false,
+        has_op: false,
+        op: "",
+        major: -1,
+        minor: -1,
+        patch: -1,
+        pre_str: "",
+        is_wildcard: false,
+    }
+}
+
+fn sv_is_x(tok Str) bool {
+    return tok == "" || tok == "x" || tok == "X" || tok == "*"
+}
+
+fn sv_parse_partial(raw Str, expect_no_op bool) PartialVer {
+    var s = sv_trim(raw)
+    if s == "" { return pv_invalid() }
+    var u = str_to_utf16(s)
+    var pos = 0
+    var op = ""
+    if !expect_no_op {
+        var c0 = u.get(0)
+        if c0 == 62 || c0 == 60 || c0 == 61 { // '>', '<', '='
+            if u.len() > 1 && u.get(1) == 61 {
+                op = s.slice(0, 2).to(Str)
+                pos = 2
+            } else {
+                op = s.slice(0, 1).to(Str)
+                pos = 1
+            }
+        } else if c0 == 94 || c0 == 126 { // '^', '~'
+            op = s.slice(0, 1).to(Str)
+            pos = 1
+        }
+        while pos < u.len() && sv_is_ws(u.get(pos)) {
+            pos = pos + 1
+        }
+        if pos < u.len() && u.get(pos) == 118 { // optional 'v' after op or bare
+            pos = pos + 1
+        }
+    } else {
+        if u.get(0) == 118 {
+            pos = 1
+        }
+    }
+    if pos >= u.len() { return pv_invalid() }
+    var body = s.slice(pos, u.len()).to(Str)
+    var bu = str_to_utf16(body)
+    var bn = bu.len()
+
+    // Strip +build first, then -pre before +
+    var plus_idx = -1
+    var i = 0
+    while i < bn {
+        if bu.get(i) == 43 {
+            plus_idx = i
+            break
+        }
+        i = i + 1
+    }
+    var pre_lim = bn
+    if plus_idx >= 0 {
+        pre_lim = plus_idx
+        var bstr = body.slice(plus_idx + 1, bn).to(Str)
+        if !sv_valid_ident_list(bstr, true) { return pv_invalid() }
+    }
+    var dash_idx = -1
+    i = 0
+    while i < pre_lim {
+        if bu.get(i) == 45 {
+            dash_idx = i
+            break
+        }
+        i = i + 1
+    }
+    var core_end = pre_lim
+    var pre_str = ""
+    if dash_idx >= 0 {
+        core_end = dash_idx
+        pre_str = body.slice(dash_idx + 1, pre_lim).to(Str)
+        if !sv_valid_ident_list(pre_str.clone(), false) { return pv_invalid() }
+    }
+    var core = body.slice(0, core_end).to(Str)
+    var parts = sv_split_char(core, 46)
+    if parts.len() == 0 || parts.len() > 3 { return pv_invalid() }
+
+    var maj = -1
+    var min = -1
+    var pat = -1
+
+    var t0 = parts.get(0).clone()
+    if sv_is_x(t0) {
+        if t0 == "" { return pv_invalid() }
+        maj = -1
+    } else if sv_valid_nonneg_int_token(t0) {
+        maj = sv_parse_nonneg_int(t0)
+    } else {
+        return pv_invalid()
+    }
+
+    if parts.len() >= 2 {
+        var t1 = parts.get(1).clone()
+        if sv_is_x(t1) {
+            if t1 == "" { return pv_invalid() }
+            min = -1
+        } else if maj < 0 {
+            // e.g. *.1.2 is invalid unless wildcards
+            return pv_invalid()
+        } else if sv_valid_nonneg_int_token(t1) {
+            min = sv_parse_nonneg_int(t1)
+        } else {
+            return pv_invalid()
+        }
+    }
+
+    if parts.len() >= 3 {
+        var t2 = parts.get(2).clone()
+        if sv_is_x(t2) {
+            if t2 == "" { return pv_invalid() }
+            pat = -1
+        } else if min < 0 {
+            return pv_invalid()
+        } else if sv_valid_nonneg_int_token(t2) {
+            pat = sv_parse_nonneg_int(t2)
+        } else {
+            return pv_invalid()
+        }
+    }
+
+    var is_wild = (maj < 0 || min < 0 || pat < 0)
+    if is_wild && pre_str != "" {
+        // node-semver strips prerelease only on X-range or rejects? wait: `1.x-alpha` isn't standard; guard cleanly
+        pre_str = ""
+    }
+    return PartialVer {
+        ok: true,
+        has_op: op != "",
+        op: op,
+        major: maj,
+        minor: min,
+        patch: pat,
+        pre_str: pre_str,
+        is_wildcard: is_wild,
+    }
+}
+
+fn sv_push_comp(
+    ops List<Str>,
+    t_maj List<int>,
+    t_min List<int>,
+    t_pat List<int>,
+    t_pre List<Str>,
+    op Str,
+    maj int,
+    min int,
+    pat int,
+    pre Str,
+) void {
+    ops.push(op.clone())
+    t_maj.push(maj)
+    t_min.push(min)
+    t_pat.push(pat)
+    t_pre.push(pre.clone())
+}
+
+fn sv_match_comp_fields(
+    vmaj int, vmin int, vpat int, vpre Str,
+    op Str,
+    tmaj int, tmin int, tpat int, tpre Str,
+) bool {
+    var c = sv_cmp_semver_fields(vmaj, vmin, vpat, vpre, tmaj, tmin, tpat, tpre)
+    if op == "" || op == "=" { return c == 0 }
+    if op == ">" { return c > 0 }
+    if op == ">=" { return c >= 0 }
+    if op == "<" { return c < 0 }
+    if op == "<=" { return c <= 0 }
+    return false
+}
+
+fn sv_expand_token(
+    tok Str,
+    ops List<Str>,
+    t_maj List<int>,
+    t_min List<int>,
+    t_pat List<int>,
+    t_pre List<Str>,
+) bool {
+    var pv = sv_parse_partial(tok, false)
+    if !pv.ok { return false }
+
+    if pv.op == "^" {
+        if pv.major < 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", 0, 0, 0, "")
+            return true
+        }
+        var m = pv.major
+        var n = pv.minor
+        var p = pv.patch
+        if n < 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", m, 0, 0, "0")
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", m + 1, 0, 0, "0")
+            return true
+        }
+        if p < 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", m, n, 0, "0")
+            if m == 0 {
+                sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", 0, n + 1, 0, "0")
+            } else {
+                sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", m + 1, 0, 0, "0")
+            }
+            return true
+        }
+        sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", m, n, p, pv.pre_str.clone())
+        if m > 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", m + 1, 0, 0, "0")
+        } else if n > 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", 0, n + 1, 0, "0")
+        } else {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", 0, 0, p + 1, "0")
+        }
+        return true
+    }
+
+    if pv.op == "~" {
+        if pv.major < 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", 0, 0, 0, "")
+            return true
+        }
+        var m2 = pv.major
+        var n2 = pv.minor
+        var p2 = pv.patch
+        if n2 < 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", m2, 0, 0, "0")
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", m2 + 1, 0, 0, "0")
+            return true
+        }
+        if p2 < 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", m2, n2, 0, "0")
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", m2, n2 + 1, 0, "0")
+            return true
+        }
+        sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", m2, n2, p2, pv.pre_str.clone())
+        sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", m2, n2 + 1, 0, "0")
+        return true
+    }
+
+    if pv.is_wildcard {
+        var op0 = pv.op.clone()
+        var m3 = pv.major
+        var n3 = pv.minor
+        if op0 == "" || op0 == "=" {
+            if m3 < 0 {
+                return true
+            }
+            if n3 < 0 {
+                sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", m3, 0, 0, "0")
+                sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", m3 + 1, 0, 0, "0")
+                return true
+            }
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", m3, n3, 0, "0")
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", m3, n3 + 1, 0, "0")
+            return true
+        }
+        if op0 == "<" || op0 == ">=" {
+            var zm = 0
+            var zn = 0
+            if m3 >= 0 { zm = m3 }
+            if n3 >= 0 { zn = n3 }
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, op0, zm, zn, 0, "0")
+            return true
+        }
+        if op0 == ">" {
+            if m3 < 0 { return true }
+            if n3 < 0 {
+                sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", m3 + 1, 0, 0, "0")
+            } else {
+                sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", m3, n3 + 1, 0, "0")
+            }
+            return true
+        }
+        if op0 == "<=" {
+            if m3 < 0 { return true }
+            if n3 < 0 {
+                sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", m3 + 1, 0, 0, "0")
+            } else {
+                sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", m3, n3 + 1, 0, "0")
+            }
+            return true
+        }
+        return false
+    }
+
+    var exact_op = pv.op.clone()
+    if exact_op == "" { exact_op = "=" }
+    sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, exact_op, pv.major, pv.minor, pv.patch, pv.pre_str.clone())
+    return true
+}
+
+fn sv_expand_hyphen(
+    from_tok Str,
+    to_tok Str,
+    ops List<Str>,
+    t_maj List<int>,
+    t_min List<int>,
+    t_pat List<int>,
+    t_pre List<Str>,
+) bool {
+    var pf = sv_parse_partial(from_tok, true)
+    var pt = sv_parse_partial(to_tok, true)
+    if !pf.ok || !pt.ok { return false }
+
+    if pf.major >= 0 {
+        var fm = pf.major
+        var fn0 = pf.minor
+        var fp = pf.patch
+        if fn0 < 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", fm, 0, 0, "0")
+        } else if fp < 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", fm, fn0, 0, "0")
+        } else if pf.pre_str != "" {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", fm, fn0, fp, pf.pre_str.clone())
+        } else {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, ">=", fm, fn0, fp, "0")
+        }
+    }
+
+    if pt.major >= 0 {
+        var tm = pt.major
+        var tn = pt.minor
+        var tp = pt.patch
+        if tn < 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", tm + 1, 0, 0, "0")
+        } else if tp < 0 {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", tm, tn + 1, 0, "0")
+        } else if pt.pre_str != "" {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<=", tm, tn, tp, pt.pre_str.clone())
+        } else {
+            sv_push_comp(ops, t_maj, t_min, t_pat, t_pre, "<", tm, tn, tp + 1, "0")
+        }
+    }
+    return true
+}
+
+// Tokenize clause string by whitespace, joining `<op> <ver>` (e.g. `>= 0.1.0`) cleanly.
+fn sv_tokenize_clause(clause Str) List<Str> {
+    var raw_tokens = List<Str>.new()
+    var units = str_to_utf16(clause)
+    var n = units.len()
+    var i = 0
+    while i < n {
+        while i < n && sv_is_ws(units.get(i)) {
+            i = i + 1
+        }
+        if i < n {
+            var start = i
+            while i < n && !sv_is_ws(units.get(i)) {
+                i = i + 1
+            }
+            raw_tokens.push(clause.slice(start, i).to(Str))
+        }
+    }
+    // Merge standalone comparator operator tokens (`>=`, `<=`, `>`, `<`, `=`, `^`, `~`) with following token
+    var merged = List<Str>.new()
+    var j = 0
+    while j < raw_tokens.len() {
+        var tok = raw_tokens.get(j).clone()
+        var is_op_only = (tok == ">=" || tok == "<=" || tok == ">" || tok == "<" || tok == "=" || tok == "^" || tok == "~")
+        var did_merge = false
+        if is_op_only && (j + 1) < raw_tokens.len() {
+            var next_tok = raw_tokens.get(j + 1).clone()
+            if next_tok != "-" {
+                var joined = tok.clone() + next_tok
+                merged.push(joined.move)
+                j = j + 2
+                did_merge = true
+            }
+        }
+        if !did_merge {
+            merged.push(tok.move)
+            j = j + 1
+        }
+    }
+    return merged
+}
+
+fn sv_split_or_clauses(range Str) List<Str> {
+    var out = List<Str>.new()
+    var units = str_to_utf16(range)
+    var n = units.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        if units.get(i) == 124 && (i + 1) < n && units.get(i + 1) == 124 { // '||'
+            out.push(range.slice(start, i).to(Str))
+            i = i + 2
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    out.push(range.slice(start, n).to(Str))
+    return out
+}
+
+fn sv_eval_clause(v ParsedSemver, clause Str) int {
+    // Returns: -1 = syntax error in range, 0 = false, 1 = true
+    var tokens = sv_tokenize_clause(clause)
+    if tokens.len() == 0 {
+        return 1
+    }
+    var ops = List<Str>.new()
+    var t_maj = List<int>.new()
+    var t_min = List<int>.new()
+    var t_pat = List<int>.new()
+    var t_pre = List<Str>.new()
+
+    if tokens.len() == 3 && tokens.get(1).clone() == "-" {
+        if !sv_expand_hyphen(tokens.get(0).clone(), tokens.get(2).clone(), ops, t_maj, t_min, t_pat, t_pre) {
+            return -1
+        }
+    } else {
+        var i = 0
+        while i < tokens.len() {
+            var t = tokens.get(i).clone()
+            if !sv_expand_token(t, ops, t_maj, t_min, t_pat, t_pre) {
+                return -1
+            }
+            i = i + 1
+        }
+    }
+
+    var k = 0
+    while k < ops.len() {
+        if !sv_match_comp_fields(
+            v.major, v.minor, v.patch, v.pre_str.clone(),
+            ops.get(k).clone(),
+            t_maj.get(k), t_min.get(k), t_pat.get(k), t_pre.get(k).clone(),
+        ) {
+            return 0
+        }
+        k = k + 1
+    }
+    return 1
+}
+
+/// Evaluate `semver.satisfies(version, range, { includePrerelease: true })` (with empty-range guard).
+pub fn semver_satisfies_include_prerelease(version Str, range Str) bool {
+    if sv_trim(range.clone()) == "" {
+        return false
+    }
+    var pv = sv_parse_semver(version, true)
+    if !pv.ok {
+        return false
+    }
+    var clauses = sv_split_or_clauses(range)
+    var any_matched = false
+    var i = 0
+    while i < clauses.len() {
+        var r = sv_eval_clause(pv, clauses.get(i).clone())
+        if r < 0 {
+            return false
+        }
+        if r == 1 {
+            any_matched = true
+        }
+        i = i + 1
+    }
+    return any_matched
+}
+
+// ============================================================================
+// Runtime Version & Compatibility Check (`plugin-compatibility.ts`)
+// ============================================================================
+
+fn json_parse_strict(text Str) JsVal {
+    if text == "" {
+        throw_plain_error("SyntaxError", "Unexpected end of JSON input")
+    }
+    var arr = js_json_parse("[" + text + "]")
+    if (arr.tag() != JS_ARRAY && arr.tag() != JS_FROZEN_ARRAY) || arr.arr_len() != 1 {
+        throw_plain_error("SyntaxError", "Invalid JSON element")
+    }
+    return arr.arr_get(0)
+}
+
+fn object_of(value JsVal, field Str) JsVal {
+    var t = value.tag()
+    if t != JS_OBJECT {
+        throw_plain_error("Error", field + " must be an object")
+    }
+    return value
+}
+
+fn runtime_version_of(value JsVal) Str {
+    var vt = value.tag()
+    var ok = (vt == JS_STR && semver_valid(value.as_str()))
+    if !ok {
+        var shown = "undefined"
+        if vt != JS_UNDEFINED {
+            shown = js_json_stringify(value.share())
+        }
+        throw_plain_error("Error", "Invalid dsh runtime version: " + shown + "; expected a semantic version")
+    }
+    return value.as_str()
+}
+
+fn identity_field(manifest JsVal, field Str) Str {
+    var present = manifest.has_own(JsKey.str(field.clone()))
+    if !present {
+        throw_plain_error("Error", "Plugin manifest " + field + " must be a non-empty string when dsh requirements are unmet")
+    }
+    var val = manifest.prop_own_value(JsKey.str(field.clone()))
+    if val.tag() != JS_STR || sv_trim(val.as_str()) == "" {
+        throw_plain_error("Error", "Plugin manifest " + field + " must be a non-empty string when dsh requirements are unmet")
+    }
+    return val.as_str()
+}
+
+/// Read this app-boot package's semantic version (`getDshRuntimeVersion`).
+pub fn get_dsh_runtime_version() Str {
+    var raw = read_runtime_package_json_text()
+    var parsed = json_parse_strict(raw)
+    var manifest = object_of(parsed, "app-boot package.json")
+    var ver_val = JsVal.of_undefined()
+    if manifest.has_own(JsKey.str("version")) {
+        ver_val = manifest.prop_own_value(JsKey.str("version"))
+    }
+    return runtime_version_of(ver_val)
+}
+
+fn satisfies(runtime_version Str, range Str) bool {
+    return sv_trim(range.clone()) != "" && semver_satisfies_include_prerelease(runtime_version, range)
+}
+
+fn is_workspace_alias(range Str) bool {
+    return range == "workspace:^" || range == "workspace:~" || range == "workspace:*"
+}
+
+fn unmet_requirements(fields JsVal, runtime_version Str) JsVal {
+    var engines = JsVal.of_object()
+    if fields.has_own(JsKey.str("engines")) {
+        engines = object_of(fields.prop_own_value(JsKey.str("engines")), "Plugin manifest engines")
+    }
+    if engines.has_own(JsKey.str("dsh")) {
+        var r = engines.prop_own_value(JsKey.str("dsh"))
+        if r.tag() != JS_STR {
+            throw_plain_error("Error", "Plugin manifest engines.dsh must be a string")
+        }
+        var out_eng = JsVal.of_object()
+        if !satisfies(runtime_version, r.as_str()) {
+            out_eng.set_str("engines.dsh", r)
+        }
+        return out_eng
+    }
+    if !fields.has_own(JsKey.str("peerDependencies")) {
+        return JsVal.of_object()
+    }
+    var deps = object_of(fields.prop_own_value(JsKey.str("peerDependencies")), "Plugin manifest peerDependencies")
+    var unmet = JsVal.of_object()
+    var keys = deps.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var name = keys.get(i).clone()
+        var range_val = deps.prop_own_value(JsKey.str(name.clone()))
+        if range_val.tag() != JS_STR {
+            var qname = js_json_stringify(JsVal.of_str(name))
+            throw_plain_error("Error", "Plugin manifest peerDependencies[" + qname + "] must be a string")
+        }
+        if name == "@deepseek-ai/dsh" || name.starts_with("@deepseek-ai/dsh-") {
+            var rstr = range_val.as_str()
+            var req = rstr.clone()
+            if is_workspace_alias(rstr.clone()) {
+                req = runtime_version.clone()
+            }
+            if !satisfies(runtime_version.clone(), req) {
+                unmet.set_str(name, JsVal.of_str(rstr))
+            }
+        }
+        i = i + 1
+    }
+    return unmet
+}
+
+fn str_list_contains(arr JsVal, target Str) bool {
+    var t = arr.tag()
+    if t != JS_ARRAY && t != JS_FROZEN_ARRAY {
+        return false
+    }
+    var i = 0
+    var n = arr.arr_len()
+    while i < n {
+        var el = arr.arr_get(i)
+        if el.tag() == JS_STR && el.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Evaluate plugin dsh requirements (`engines.dsh`, else dsh peers) without importing plugin code.
+pub fn evaluate_plugin_compatibility(manifest JsVal, exemptions JsVal, runtime_version JsVal) JsVal {
+    var rv_val = runtime_version.share()
+    if rv_val.tag() == JS_UNDEFINED {
+        rv_val = JsVal.of_str(get_dsh_runtime_version())
+    }
+    var rv = runtime_version_of(rv_val)
+    var fields = object_of(manifest, "Plugin manifest")
+    var reqs = unmet_requirements(fields.share(), rv.clone())
+    var req_keys = reqs.own_enumerable_string_keys()
+    if req_keys.len() == 0 {
+        return JsVal.of_undefined()
+    }
+    var name = identity_field(fields.share(), "name")
+    var version = identity_field(fields.share(), "version")
+    var key = name.clone() + "@" + version.clone()
+
+    var ex_map = exemptions.share()
+    var exempted = false
+    if ex_map.tag() == JS_OBJECT && ex_map.has_own(JsKey.str(key.clone())) {
+        var ex_list = ex_map.prop_own_value(JsKey.str(key))
+        if str_list_contains(ex_list, rv.clone()) {
+            exempted = true
+        }
+    }
+
+    var res = JsVal.of_object()
+    res.set_str("name", JsVal.of_str(name))
+    res.set_str("version", JsVal.of_str(version))
+    res.set_str("runtimeVersion", JsVal.of_str(rv))
+    res.set_str("requirements", reqs)
+    res.set_str("exempted", JsVal.of_bool(exempted))
+    return res
+}
+
+/// Render an English diagnostic for logs and stderr describing unmet requirements and risk.
+pub fn plugin_compatibility_warning(issue JsVal) Str {
+    var name = issue.prop_own_value(JsKey.str("name")).as_str()
+    var version = issue.prop_own_value(JsKey.str("version")).as_str()
+    var rv = issue.prop_own_value(JsKey.str("runtimeVersion")).as_str()
+    var reqs = issue.prop_own_value(JsKey.str("requirements"))
+    var exempted = issue.prop_own_value(JsKey.str("exempted")).as_bool()
+    var key = name + "@" + version
+    var ex_label = "not active"
+    if exempted {
+        ex_label = "active"
+    }
+    return ("Plugin " + key + " is incompatible with dsh " + rv + ": requirements " + js_json_stringify(reqs) + ". "
+        + "Running it may cause crashes or data loss. "
+        + "Update the plugin or install a plugin version compatible with this dsh runtime. "
+        + "To accept this risk explicitly, grant the exact-version exemption for " + key + " on dsh " + rv
+        + " with `dsh plugin allow-version` or the plugin manager, then retry the installation or restart dsh. "
+        + "Exact-version exemption: " + ex_label + ".")
+}

@@ -1,0 +1,411 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/startup-diagnostics` mirrored from
+// `packages/boot/app-boot/src/startup-diagnostics.ts` (blob c9fe7299351d7ac998bb8326643d911e5641dc12)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.Context
+use cordis.index.FiberState
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.sym_isolate
+use cordis.index.sym_iterator
+use cordis.index.take_thrown_val
+use loader.index.Entry
+
+const JS_UNDEFINED int = 0
+const JS_NULL int = 1
+const JS_INT int = 3
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FUNC int = 7
+const JS_SYMBOL int = 8
+const JS_FROZEN_ARRAY int = 9
+
+/// One configured entry at the time startup failed (`StartupPluginState`).
+pub type StartupPluginState {
+    pub id Str
+    pub module_name Str
+    pub version Str
+    pub state Str
+    pub source Str
+    pub missing JsVal
+    pub raw JsVal
+
+    static fn from_js(v JsVal) StartupPluginState {
+        return StartupPluginState {
+            id: v.prop_own_value(JsKey.str("id")).as_str(),
+            module_name: v.prop_own_value(JsKey.str("module")).as_str(),
+            version: v.prop_own_value(JsKey.str("version")).as_str(),
+            state: v.prop_own_value(JsKey.str("state")).as_str(),
+            source: v.prop_own_value(JsKey.str("source")).as_str(),
+            missing: v.prop_own_value(JsKey.str("missing")),
+            raw: v,
+        }
+    }
+}
+
+/// Observed registrations for one service missing from a consumer (`StartupServiceState`).
+pub type StartupServiceState {
+    pub consumer Str
+    pub service Str
+    pub providers JsVal
+    pub raw JsVal
+
+    static fn from_js(v JsVal) StartupServiceState {
+        return StartupServiceState {
+            consumer: v.prop_own_value(JsKey.str("consumer")).as_str(),
+            service: v.prop_own_value(JsKey.str("service")).as_str(),
+            providers: v.prop_own_value(JsKey.str("providers")),
+            raw: v,
+        }
+    }
+}
+
+/// Bounded startup state without plugin config, service values, or logger arguments (`StartupCompositionDiagnostic`).
+pub type StartupCompositionDiagnostic {
+    pub plugins JsVal
+    pub services JsVal
+    pub omitted_plugins int
+    pub omitted_services int
+    pub raw JsVal
+
+    static fn from_js(v JsVal) StartupCompositionDiagnostic {
+        return StartupCompositionDiagnostic {
+            plugins: v.prop_own_value(JsKey.str("plugins")),
+            services: v.prop_own_value(JsKey.str("services")),
+            omitted_plugins: v.prop_own_value(JsKey.str("omittedPlugins")).as_int(),
+            omitted_services: v.prop_own_value(JsKey.str("omittedServices")).as_int(),
+            raw: v,
+        }
+    }
+}
+
+fn state_name(state int) Str {
+    if state == 0 { return "pending" }
+    if state == 1 { return "loading" }
+    if state == 2 { return "active" }
+    if state == 3 { return "failed" }
+    if state == 4 { return "disposed" }
+    if state == 5 { return "unloading" }
+    return "failed"
+}
+
+fn collect_iterable_js(val JsVal) List<JsVal> {
+    var out = List<JsVal>.new()
+    var t = val.tag()
+    if t == JS_ARRAY || t == JS_FROZEN_ARRAY {
+        var i = 0
+        var n = val.arr_len()
+        while i < n {
+            out.push(val.arr_get(i))
+            i = i + 1
+        }
+        return out
+    }
+    var it_obj = val.share()
+    var it_fn = proxy_get(val.share(), JsKey.sym(sym_iterator()), val.share())
+    if it_fn.tag() == JS_FUNC {
+        it_obj = proxy_apply(it_fn, val.share(), List<JsVal>.new())
+    }
+    var next_fn = proxy_get(it_obj.share(), JsKey.str("next"), it_obj.share())
+    if next_fn.tag() == JS_FUNC {
+        var guard = 0
+        var done = false
+        while !done && guard < 65536 {
+            var step = proxy_apply(next_fn.share(), it_obj.share(), List<JsVal>.new())
+            var dval = proxy_get(step.share(), JsKey.str("done"), step.share())
+            if !dval.is_falsy() {
+                done = true
+            } else {
+                out.push(proxy_get(step, JsKey.str("value"), JsVal.of_undefined()))
+            }
+            guard = guard + 1
+        }
+    }
+    return out
+}
+
+fn plugin_state(ctx JsVal, entry JsVal) JsVal {
+    var state = "failed"
+    var dis_threw = false
+    var dis_val = JsVal.of_undefined()
+    try {
+        dis_val = proxy_get(entry.share(), JsKey.str("disabled"), entry.share())
+    } catch e0 {
+        dis_threw = true
+        var em0 = e0.to(Str)
+        var _u0 = take_thrown_val(em0)
+    }
+    var fiber = proxy_get(entry.share(), JsKey.str("fiber"), entry.share())
+    if !dis_threw {
+        if !dis_val.is_falsy() {
+            state = "disabled"
+        } else if fiber.tag() == JS_UNDEFINED || fiber.tag() == JS_NULL {
+            state = "failed"
+        } else {
+            var fst = proxy_get(fiber.share(), JsKey.str("state"), fiber.share())
+            if fst.tag() == JS_INT {
+                state = state_name(fst.as_int())
+            }
+        }
+    }
+
+    var options = proxy_get(entry.share(), JsKey.str("options"), entry.share())
+    var mod_name_v = proxy_get(options.share(), JsKey.str("name"), options.share())
+    var mod_name = ""
+    if mod_name_v.tag() == JS_STR {
+        mod_name = mod_name_v.as_str()
+    }
+    var entry_id_v = proxy_get(entry.share(), JsKey.str("id"), entry.share())
+    var entry_id = ""
+    if entry_id_v.tag() == JS_STR {
+        entry_id = entry_id_v.as_str()
+    }
+
+    var parent = proxy_get(entry.share(), JsKey.str("parent"), entry.share())
+    var tree = proxy_get(parent.share(), JsKey.str("tree"), parent.share())
+    var tctx = proxy_get(tree.share(), JsKey.str("ctx"), tree.share())
+    var base_url = proxy_get(tctx.share(), JsKey.str("baseUrl"), tctx.share())
+    var has_source = (base_url.tag() != JS_UNDEFINED && base_url.tag() != JS_NULL)
+    var source_str = "unknown"
+    if base_url.tag() == JS_STR {
+        source_str = base_url.as_str()
+    }
+
+    var version = "unknown"
+    if has_source {
+        try {
+            var get_fn = proxy_get(ctx.share(), JsKey.str("get"), ctx.share())
+            if get_fn.tag() == JS_FUNC {
+                var gargs = List<JsVal>.new()
+                gargs.push(JsVal.of_str("pluginPackages"))
+                var pp = proxy_apply(get_fn, ctx.share(), gargs)
+                if pp.tag() == JS_OBJECT {
+                    var pkg_of_fn = proxy_get(pp.share(), JsKey.str("packageOf"), pp.share())
+                    if pkg_of_fn.tag() == JS_FUNC {
+                        var pargs = List<JsVal>.new()
+                        pargs.push(JsVal.of_str(mod_name.clone()))
+                        pargs.push(base_url.share())
+                        var pkg = proxy_apply(pkg_of_fn, pp, pargs)
+                        if pkg.tag() == JS_OBJECT {
+                            var pv = proxy_get(pkg.share(), JsKey.str("version"), pkg.share())
+                            if pv.tag() == JS_STR {
+                                version = pv.as_str()
+                            }
+                        }
+                    }
+                }
+            }
+        } catch e1 {
+            var em1 = e1.to(Str)
+            var _u1 = take_thrown_val(em1)
+        }
+    }
+
+    var missing = JsVal.of_array()
+    if state == "pending" && fiber.tag() != JS_UNDEFINED && fiber.tag() != JS_NULL {
+        var inj = proxy_get(fiber.share(), JsKey.str("inject"), fiber.share())
+        if inj.tag() == JS_OBJECT {
+            var fctx = proxy_get(fiber.share(), JsKey.str("ctx"), fiber.share())
+            var fget_fn = proxy_get(fctx.share(), JsKey.str("get"), fctx.share())
+            var inj_keys = inj.own_enumerable_string_keys()
+            var ki = 0
+            while ki < inj_keys.len() {
+                var sname = inj_keys.get(ki).clone()
+                if fget_fn.tag() == JS_FUNC {
+                    var fargs = List<JsVal>.new()
+                    fargs.push(JsVal.of_str(sname.clone()))
+                    var resolved = proxy_apply(fget_fn.share(), fctx.share(), fargs)
+                    if resolved.tag() == JS_UNDEFINED {
+                        missing.arr_push(JsVal.of_str(sname))
+                    }
+                }
+                ki = ki + 1
+            }
+        }
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("id", JsVal.of_str(entry_id))
+    out.set_str("module", JsVal.of_str(mod_name))
+    out.set_str("version", JsVal.of_str(version))
+    out.set_str("state", JsVal.of_str(state))
+    out.set_str("source", JsVal.of_str(source_str))
+    out.set_str("missing", missing)
+    return out
+}
+
+fn clone_key_at(xs List<JsKey>, i int) JsKey {
+    var kind = xs.get(i).kind
+    var sk = xs.get(i).str_key.clone()
+    var sid = xs.get(i).sym_id
+    var sd = xs.get(i).sym_desc.clone()
+    var sg = xs.get(i).sym_global
+    var sgk = xs.get(i).sym_gkey.clone()
+    return JsKey {
+        kind: kind,
+        str_key: sk,
+        sym_id: sid,
+        sym_desc: sd,
+        sym_global: sg,
+        sym_gkey: sgk,
+    }
+}
+
+fn unwrap_ctx_js(ctx JsVal) JsVal {
+    if ctx.tag() == JS_OBJECT {
+        return ctx
+    }
+    var _keep_ctx_ref = Context.is_context(JsVal.of_undefined())
+    var _keep_entry_ref = Entry.from_js(JsVal.of_undefined())
+    var _keep_fs_ref = FiberState.ACTIVE()
+    return ctx
+}
+
+/// Capture Loader state and registered service ownership before teardown.
+pub fn capture_startup_composition(ctx JsVal) JsVal {
+    var c = unwrap_ctx_js(ctx)
+    var ldr = proxy_get(c.share(), JsKey.str("loader"), c.share())
+    var entries_fn = proxy_get(ldr.share(), JsKey.str("entries"), ldr.share())
+    var raw_entries = proxy_apply(entries_fn, ldr, List<JsVal>.new())
+    var entries = collect_iterable_js(raw_entries)
+
+    var row_entries = List<JsVal>.new()
+    var row_states = List<JsVal>.new()
+    var row_is_active = List<bool>.new()
+    var ei = 0
+    while ei < entries.len() {
+        var e = entries.get(ei).share()
+        var st = plugin_state(c.share(), e.share())
+        var st_name = st.prop_own_value(JsKey.str("state")).as_str()
+        row_entries.push(e.move)
+        row_states.push(st.move)
+        row_is_active.push(st_name == "active")
+        ei = ei + 1
+    }
+
+    // Inactive rows precede healthy rows while preserving relative order in each bucket.
+    var sorted_entries = List<JsVal>.new()
+    var sorted_states = List<JsVal>.new()
+    var si = 0
+    while si < row_states.len() {
+        var is_act = row_is_active.get(si)
+        if !is_act {
+            sorted_entries.push(row_entries.get(si).share())
+            sorted_states.push(row_states.get(si).share())
+        }
+        si = si + 1
+    }
+    si = 0
+    while si < row_states.len() {
+        if row_is_active.get(si) {
+            sorted_entries.push(row_entries.get(si).share())
+            sorted_states.push(row_states.get(si).share())
+        }
+        si = si + 1
+    }
+
+    var refl = proxy_get(c.share(), JsKey.str("reflect"), c.share())
+    var store = proxy_get(refl.share(), JsKey.str("store"), refl.share())
+    var sym_keys = List<JsKey>.new()
+    if store.tag() == JS_OBJECT {
+        var all_keys = store.own_keys()
+        var aki = 0
+        while aki < all_keys.len() {
+            var ck = clone_key_at(all_keys, aki)
+            if ck.is_sym() {
+                sym_keys.push(ck.move)
+            }
+            aki = aki + 1
+        }
+    }
+
+    var services = JsVal.of_array()
+    var omitted_services = 0
+    var ri = 0
+    while ri < sorted_entries.len() {
+        var ent = sorted_entries.get(ri).share()
+        var rstate = sorted_states.get(ri).share()
+        var fiber = proxy_get(ent.share(), JsKey.str("fiber"), ent.share())
+        if fiber.tag() != JS_UNDEFINED && fiber.tag() != JS_NULL {
+            var fctx = proxy_get(fiber.share(), JsKey.str("ctx"), fiber.share())
+            var f_iso = proxy_get(fctx.share(), JsKey.sym(sym_isolate()), fctx.share())
+            var cons_id = rstate.prop_own_value(JsKey.str("id")).as_str()
+            var missing_arr = rstate.prop_own_value(JsKey.str("missing"))
+            var mi = 0
+            var mn = missing_arr.arr_len()
+            while mi < mn {
+                var svc = missing_arr.arr_get(mi).as_str()
+                if services.arr_len() == 256 {
+                    omitted_services = omitted_services + 1
+                } else {
+                    var scope = proxy_get(f_iso.share(), JsKey.str(svc.clone()), f_iso.share())
+                    var providers = JsVal.of_array()
+                    var ski = 0
+                    while ski < sym_keys.len() {
+                        var skey = clone_key_at(sym_keys, ski)
+                        var s_impl = store.prop_own_value(clone_key_at(sym_keys, ski))
+                        if s_impl.tag() == JS_OBJECT {
+                            var impl_name = s_impl.prop_own_value(JsKey.str("name"))
+                            if impl_name.tag() == JS_STR && impl_name.as_str() == svc {
+                                var impl_ctx = proxy_get(s_impl.share(), JsKey.str("ctx"), s_impl.share())
+                                var impl_fib = proxy_get(impl_ctx.share(), JsKey.str("fiber"), impl_ctx.share())
+                                var impl_ent = proxy_get(impl_fib.share(), JsKey.str("entry"), impl_fib.share())
+                                var prov_entry = "unknown"
+                                if impl_ent.tag() == JS_OBJECT {
+                                    var eid_v = proxy_get(impl_ent.share(), JsKey.str("id"), impl_ent.share())
+                                    if eid_v.tag() == JS_STR {
+                                        prov_entry = eid_v.as_str()
+                                    }
+                                }
+                                var impl_st = proxy_get(impl_fib.share(), JsKey.str("state"), impl_fib.share())
+                                var vis = "other-scope"
+                                if scope.tag() == JS_SYMBOL && skey.to_sym().equals(scope.as_sym()) {
+                                    vis = "same-scope"
+                                }
+                                var p_obj = JsVal.of_object()
+                                p_obj.set_str("entry", JsVal.of_str(prov_entry))
+                                p_obj.set_str("state", JsVal.of_str(state_name(impl_st.as_int())))
+                                p_obj.set_str("visibility", JsVal.of_str(vis))
+                                providers.arr_push(p_obj)
+                            }
+                        }
+                        ski = ski + 1
+                    }
+                    var s_row = JsVal.of_object()
+                    s_row.set_str("consumer", JsVal.of_str(cons_id.clone()))
+                    s_row.set_str("service", JsVal.of_str(svc))
+                    s_row.set_str("providers", providers)
+                    services.arr_push(s_row)
+                }
+                mi = mi + 1
+            }
+        }
+        ri = ri + 1
+    }
+
+    var total_rows = sorted_states.len()
+    var plugin_limit = total_rows
+    if plugin_limit > 256 {
+        plugin_limit = 256
+    }
+    var plugins = JsVal.of_array()
+    var pi = 0
+    while pi < plugin_limit {
+        plugins.arr_push(sorted_states.get(pi).share())
+        pi = pi + 1
+    }
+    var omitted_plugins = total_rows - 256
+    if omitted_plugins < 0 {
+        omitted_plugins = 0
+    }
+
+    var diag = JsVal.of_object()
+    diag.set_str("plugins", plugins)
+    diag.set_str("services", services)
+    diag.set_str("omittedPlugins", JsVal.of_int(omitted_plugins))
+    diag.set_str("omittedServices", JsVal.of_int(omitted_services))
+    return diag
+}

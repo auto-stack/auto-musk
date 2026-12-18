@@ -1,6 +1,6 @@
 # Auto Musk · DSH 源码级原生移植路线
 
-> 2026-12-18 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1～R2 全部 27 项、R3-A 装配底座全部 5 项（`PLAN-028`～`032`，共 17 个 `vendor/` 源文件）与 R3-B 前五片（`PLAN-033` `cmdline`、`PLAN-034` 四件套纯逻辑工具包、`PLAN-035` `home-paths`/`atomic-write`、`PLAN-036` `packages/util/values`、`PLAN-037` `packages/util/native-command`）已交付并落地复验通过。当前待立项 `PLAN-038`（`packages/boot/app-boot`）。
+> 2026-12-18 · [设计 014](../designs/014-native-harness.md) · 冻结 `dsh-v0.2.2-rc.5`（`9c2670d3`）。R1～R2 全部 27 项、R3-A 装配底座全部 5 项（`PLAN-028`～`032`，共 17 个 `vendor/` 源文件）与 R3-B 前五片（`PLAN-033` `cmdline`、`PLAN-034` 四件套纯逻辑工具包、`PLAN-035` `home-paths`/`atomic-write`、`PLAN-036` `packages/util/values`、`PLAN-037` `packages/util/native-command`）已交付并落地复验通过。当前推进 `PLAN-038`（`packages/boot/app-boot` 基础叶子 4 文件，`038`～`041` 分片拆解）并衔接 `PLAN-042`（`config-editor` + `settings` 收口）。
 
 ## R1 · 从四个叶子文件开始
 
@@ -111,8 +111,11 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-035](../plans/archived/035-dsh-boot-util-fs.md) · 启动前置宿主文件系统工具包 | `home-paths` / `atomic-write`（前置 `010`, `027`, `034`） | 2 包 2 文件纯 Auto 对齐、`home-paths` 17 项 + `atomic-write` 36 项 Vitest 与双端轨迹全同 | 已完成（[交付报告](../reports/035-dsh-boot-util-fs.md) · [复审](../reviews/035-dsh-boot-util-fs.md) · [home-paths](../../upstream/maps/packages/util/home-paths/src/index.toml) / [atomic-write](../../upstream/maps/packages/util/atomic-write/src/index.toml)） |
 | [PLAN-036](../plans/archived/036-dsh-util-values.md) · 启动前置值与流式解析工具包 | `packages/util/values`（前置 `010`, `022`, `027`） | 2 文件拆环纯 Auto 对齐、102 项 Vitest 与双端轨迹全同 | 已完成（[交付报告](../reports/036-dsh-util-values.md) · [复审](../reviews/036-dsh-util-values.md) · [index](../../upstream/maps/packages/util/values/src/index.toml) / [partial-json](../../upstream/maps/packages/util/values/src/partial-json.toml)） |
 | [PLAN-037](../plans/archived/037-dsh-native-command.md) · 启动前置本机命令与文件打开器 | `packages/util/native-command`（前置 `010`, `022`, `027`） | 9 文件纯 Auto 对齐、Win32 `95/96` Vitest（`1` skipped）与双端轨迹全同 | 已完成（[交付报告](../reports/037-dsh-native-command.md) · [复审](../reviews/037-dsh-native-command.md) · [index](../../upstream/maps/packages/util/native-command/src/index.toml) / [path-opener](../../upstream/maps/packages/util/native-command/src/path-opener.toml) / [file-apps](../../upstream/maps/packages/util/native-command/src/file-applications.toml)） |
-| 待立项 · App-Boot 核心与装配 | `packages/boot/app-boot/src/**`（`bundle-platform`、`compatibility`、`config-schema`、`profile-resolution`、`profile`、`index`） | Profile 组合、补丁协调、Schema 收集与 JSON Schema 投影双端对照 | 待立项 |
-| 待立项 · Config-Editor 与 Settings 收口 | `packages/boot/config-editor/src/index.ts` + `packages/settings/settings/src/{types,schema,index}.ts` | 闭合 `settings` 4/4 与 `config-editor` 读写热更新 | 待立项 |
+| [PLAN-038](../plans/038-dsh-app-boot-foundation.md) · App-Boot 底座叶子（平台准入、插件/Profile 兼容与启动诊断） | `packages/boot/app-boot/src/{bundle-platform,plugin-compatibility,profile-compatibility,startup-diagnostics}.ts`（前置 `030`, `035`, `037`） | 4 无环文件纯 Auto 对齐（内建 SemVer 2.0、自有属性检查、`0o600` 原子豁免与 256 行启动诊断）、140 项 Vitest 与双端轨迹全同 | 进行中 |
+| 待立项（PLAN-039） · App-Boot Config-Schema 投影引擎 | `packages/boot/app-boot/src/config-schema/{types,native,pattern,projector,document}.ts`（前置 `022`, `038`） | YAML 源映射/行号、`regexpp` 静态子集转换、Schemastery JSON Schema 投影（`117` 项 Vitest） | 待立项 |
+| 待立项（PLAN-040） · App-Boot Profile 解析与兼容预检 | `packages/boot/app-boot/src/{profile-resolution/{legacy-links,resolver,worker-bootstrap,service},package-meta,compatibility-preflight}.ts`（前置 `034`, `035`, `038`） | Profile 符号链接迁移、工作区/包元信息解析、预检协调与服务注入 | 待立项 |
+| 待立项（PLAN-041） · App-Boot Profile 与启动装配入口 | `packages/boot/app-boot/src/{profile,profile-plugins,profile-sanitize,profile-context,config-schema/{collect,index},index}.ts`（前置 `039`, `040`） | Profile 创建/切换/清理/隔离上下文、Schema 收集与完整 `app-boot` 22/22 桶收口 | 待立项 |
+| 待立项（PLAN-042） · Config-Editor 与 Settings 收口 | `packages/boot/config-editor/src/index.ts` + `packages/settings/settings/src/{types,schema,index}.ts`（前置 `023`, `032`, `041`） | 闭合 `settings` 4/4 与 `config-editor` 读写热更新，完成 R3-B | 待立项 |
 
 ## 依赖驱动的后续批次
 

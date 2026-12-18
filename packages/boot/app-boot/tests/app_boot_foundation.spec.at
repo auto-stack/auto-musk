@@ -1,0 +1,906 @@
+// Dual-end Auto spec for PLAN-038 (`@deepseek-ai/dsh-app-boot` Foundation Leaves):
+// `bundle_platform`, `plugin_compatibility`, `profile_compatibility`, `startup_diagnostics`.
+// Mirrors `tools/dsh/probes/app-boot-foundation.ts` identically (4 cases x 2 steps = 8 traces).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use atomic_write.index.aw_mkdir
+use atomic_write.index.aw_read_file
+use atomic_write.index.aw_write_file_raw
+use atomic_write.index.reset_atomic_write_host
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_isolate
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use loader.index.Loader
+use schemastery.index.js_json_stringify
+use app_boot.bundle_platform.assert_bundle_platform
+use app_boot.plugin_compatibility.evaluate_plugin_compatibility
+use app_boot.plugin_compatibility.get_dsh_runtime_version
+use app_boot.plugin_compatibility.plugin_compatibility_warning
+use app_boot.profile_compatibility.PROFILE_COMPATIBILITY_FILENAME
+use app_boot.profile_compatibility.is_exact_plugin_version
+use app_boot.profile_compatibility.read_profile_compatibility
+use app_boot.profile_compatibility.read_profile_version_exemptions
+use app_boot.profile_compatibility.set_profile_version_exemption
+use app_boot.profile_compatibility.validate_plugin_version_exemption
+use app_boot.startup_diagnostics.capture_startup_composition
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+
+fn emit_trace(case_name Str, step int, op Str, payload JsVal) void {
+    var obj = JsVal.of_object()
+    obj.set_str("case", JsVal.of_str(case_name))
+    obj.set_str("step", JsVal.of_int(step))
+    obj.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        obj.set_str(k.clone(), payload.prop_own_value(JsKey.str(k)))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(obj))
+}
+
+fn emit_case_pass(case_name Str) void {
+    print("CASE_PASS|" + case_name)
+}
+
+fn mk_str_arr1(a Str) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(a))
+    return arr
+}
+
+fn mk_str_arr2(a Str, b Str) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(a))
+    arr.arr_push(JsVal.of_str(b))
+    return arr
+}
+
+fn mk_str_arr3(a Str, b Str, c Str) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(a))
+    arr.arr_push(JsVal.of_str(b))
+    arr.arr_push(JsVal.of_str(c))
+    return arr
+}
+
+fn extract_err_info(err JsVal, fallback Str) List<Str> {
+    var nm = ""
+    var msg = fallback.clone()
+    if err.tag() == JS_OBJECT {
+        var nv = err.prop_own_value(JsKey.str("name"))
+        if nv.tag() == JS_STR { nm = nv.as_str() }
+        var mv = err.prop_own_value(JsKey.str("message"))
+        if mv.tag() == JS_STR { msg = mv.as_str() }
+    }
+    var out = List<Str>.new()
+    out.push(nm.move)
+    out.push(msg.move)
+    return out
+}
+
+// ============================================================================
+// Case 1: bundle-platform & WSL admission
+// ============================================================================
+
+fn check_admission_case(
+    checks JsVal,
+    label Str,
+    platforms JsVal,
+    platform Str,
+    facts JsVal,
+) void {
+    var rec = JsVal.of_object()
+    rec.set_str("label", JsVal.of_str(label))
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var fallback = ""
+    try {
+        assert_bundle_platform(platforms, platform, facts)
+    } catch e {
+        threw = true
+        var em = e.to(Str)
+        fallback = em.clone()
+        err_val = take_thrown_val(em)
+    }
+    if !threw {
+        rec.set_str("ok", JsVal.of_bool(true))
+        rec.set_str("err_name", JsVal.of_str(""))
+        rec.set_str("msg", JsVal.of_str(""))
+    } else {
+        rec.set_str("ok", JsVal.of_bool(false))
+        var info = extract_err_info(err_val, fallback)
+        rec.set_str("err_name", JsVal.of_str(info.get(0).clone()))
+        rec.set_str("msg", JsVal.of_str(info.get(1).clone()))
+    }
+    checks.arr_push(rec)
+}
+
+fn check_bad_platform(bad_results JsVal, label Str, val JsVal) void {
+    var threw = false
+    var fallback = ""
+    var err_val = JsVal.of_undefined()
+    try {
+        assert_bundle_platform(val, "darwin", JsVal.of_undefined())
+    } catch e {
+        threw = true
+        var em = e.to(Str)
+        fallback = em.clone()
+        err_val = take_thrown_val(em)
+    }
+    var msg = ""
+    if threw {
+        var info = extract_err_info(err_val, fallback)
+        msg = info.get(1).clone()
+    }
+    var rec = JsVal.of_object()
+    rec.set_str("label", JsVal.of_str(label))
+    rec.set_str("threw", JsVal.of_bool(threw))
+    rec.set_str("msg", JsVal.of_str(msg))
+    bad_results.arr_push(rec)
+}
+
+fn run_case_1() void {
+    var c = "case_1_v01_bundle_platform_and_wsl_admission"
+    var wsl = JsVal.of_object()
+    wsl.set_str("env", JsVal.of_object())
+    wsl.set_str("osRelease", JsVal.of_str("6.6.87.2-microsoft-standard-WSL2"))
+
+    var linux_facts = JsVal.of_object()
+    linux_facts.set_str("env", JsVal.of_object())
+    linux_facts.set_str("osRelease", JsVal.of_str("6.8.0-generic"))
+
+    var checks = JsVal.of_array()
+    check_admission_case(checks.share(), "undef_linux", JsVal.of_undefined(), "linux", JsVal.of_undefined())
+    check_admission_case(checks.share(), "explicit_darwin", mk_str_arr3("darwin", "win32", "linux"), "darwin", JsVal.of_undefined())
+    check_admission_case(checks.share(), "wsl_on_wsl2", mk_str_arr2("win32", "wsl"), "linux", wsl.share())
+    check_admission_case(checks.share(), "wsl_on_plain_linux", mk_str_arr2("win32", "wsl"), "linux", linux_facts)
+    check_admission_case(checks.share(), "wsl_on_win32", mk_str_arr1("wsl"), "win32", wsl.share())
+    check_admission_case(checks.share(), "win32_on_wsl", mk_str_arr1("win32"), "linux", wsl)
+    check_admission_case(checks.share(), "darwin_on_linux", mk_str_arr1("darwin"), "linux", JsVal.of_undefined())
+
+    var p1 = JsVal.of_object()
+    p1.set_str("checks", checks)
+    emit_trace(c.clone(), 1, "wsl_and_host_admission", p1)
+
+    var bad_results = JsVal.of_array()
+    check_bad_platform(bad_results.share(), "null", JsVal.of_null())
+    check_bad_platform(bad_results.share(), "bool", JsVal.of_bool(true))
+    check_bad_platform(bad_results.share(), "str", JsVal.of_str("darwin"))
+    check_bad_platform(bad_results.share(), "empty", JsVal.of_array())
+    var num_el = JsVal.of_array()
+    num_el.arr_push(JsVal.of_int(1))
+    check_bad_platform(bad_results.share(), "num_el", num_el)
+    check_bad_platform(bad_results.share(), "empty_el", mk_str_arr1(""))
+    check_bad_platform(bad_results.share(), "upper", mk_str_arr1("Darwin"))
+    check_bad_platform(bad_results.share(), "space", mk_str_arr1(" darwin"))
+    check_bad_platform(bad_results.share(), "macos", mk_str_arr1("macos"))
+    check_bad_platform(bad_results.share(), "typo", mk_str_arr2("darwin", "linxu"))
+    var mixed = JsVal.of_array()
+    mixed.arr_push(JsVal.of_str("darwin"))
+    mixed.arr_push(JsVal.of_bool(false))
+    check_bad_platform(bad_results.share(), "mixed_bool", mixed)
+
+    var p2 = JsVal.of_object()
+    p2.set_str("bad_results", bad_results)
+    emit_trace(c.clone(), 2, "malformed_platform_metadata", p2)
+    emit_case_pass(c)
+}
+
+// ============================================================================
+// Case 2: plugin-compatibility
+// ============================================================================
+
+fn make_manifest_with_peers(name Str, ver Str, peers JsVal) JsVal {
+    var m = JsVal.of_object()
+    m.set_str("name", JsVal.of_str(name))
+    m.set_str("version", JsVal.of_str(ver))
+    m.set_str("peerDependencies", peers)
+    return m
+}
+
+fn eval_catch_msg(manifest JsVal, exemptions JsVal, rv JsVal) Str {
+    var fallback = ""
+    var err_val = JsVal.of_undefined()
+    var threw = false
+    try {
+        var _unused = evaluate_plugin_compatibility(manifest, exemptions, rv)
+    } catch e {
+        threw = true
+        var em = e.to(Str)
+        fallback = em.clone()
+        err_val = take_thrown_val(em)
+    }
+    if !threw { return "" }
+    var info = extract_err_info(err_val, fallback)
+    return info.get(1).clone()
+}
+
+fn run_case_2() void {
+    var c = "case_2_v02_plugin_compatibility_semver_and_warning"
+    var runtime_version = get_dsh_runtime_version()
+    var runtime = "0.1.7-alpha.1"
+    var rt_js = JsVal.of_str(runtime.clone())
+    var empty_ex = JsVal.of_object()
+
+    var pre_ranges = List<Str>.new()
+    pre_ranges.push("*")
+    pre_ranges.push("^0.1.0")
+    pre_ranges.push("~0.1.0")
+    pre_ranges.push(">=0.1.0 <0.2.0")
+    pre_ranges.push("0.1.x")
+    pre_ranges.push("0.1.0 - 0.1.9")
+    pre_ranges.push("^0.2.0 || ^0.1.0")
+    pre_ranges.push(runtime.clone())
+
+    var prerelease_ok = JsVal.of_array()
+    var ri = 0
+    while ri < pre_ranges.len() {
+        var r = pre_ranges.get(ri).clone()
+        var peers = JsVal.of_object()
+        peers.set_str("@deepseek-ai/dsh", JsVal.of_str(r.clone()))
+        peers.set_str("@deepseek-ai/dsh-session", JsVal.of_str(r))
+        var m = make_manifest_with_peers("@example/plugin", "2.0.0", peers)
+        var res = evaluate_plugin_compatibility(m, empty_ex.share(), rt_js.share())
+        prerelease_ok.arr_push(JsVal.of_bool(res.tag() == JS_UNDEFINED))
+        ri = ri + 1
+    }
+
+    var ws_ranges = List<Str>.new()
+    ws_ranges.push("workspace:^")
+    ws_ranges.push("workspace:~")
+    ws_ranges.push("workspace:*")
+    var workspace_peers_ok = JsVal.of_array()
+    var wi = 0
+    while wi < ws_ranges.len() {
+        var wp = JsVal.of_object()
+        wp.set_str("@deepseek-ai/dsh-session", JsVal.of_str(ws_ranges.get(wi).clone()))
+        var wm = make_manifest_with_peers("@example/plugin", "2.0.0", wp)
+        var wres = evaluate_plugin_compatibility(wm, empty_ex.share(), rt_js.share())
+        workspace_peers_ok.arr_push(JsVal.of_bool(wres.tag() == JS_UNDEFINED))
+        wi = wi + 1
+    }
+
+    var star_peers = JsVal.of_object()
+    star_peers.set_str("@deepseek-ai/dsh", JsVal.of_str("*"))
+    var fail_peers = JsVal.of_object()
+    fail_peers.set_str("@deepseek-ai/dsh", JsVal.of_str("^0.2.0"))
+
+    var eng_ws = JsVal.of_object()
+    eng_ws.set_str("dsh", JsVal.of_str("workspace:*"))
+    var m_eng_ws = make_manifest_with_peers("@example/plugin", "2.0.0", star_peers.share())
+    m_eng_ws.set_str("engines", eng_ws)
+    var r_eng_ws = evaluate_plugin_compatibility(m_eng_ws, empty_ex.share(), rt_js.share())
+
+    var eng_pass = JsVal.of_object()
+    eng_pass.set_str("dsh", JsVal.of_str("^0.1.0"))
+    var m_eng_pass = make_manifest_with_peers("@example/plugin", "2.0.0", fail_peers.share())
+    m_eng_pass.set_str("engines", eng_pass)
+    var r_eng_pass = evaluate_plugin_compatibility(m_eng_pass, empty_ex.share(), rt_js.share())
+
+    var eng_fail = JsVal.of_object()
+    eng_fail.set_str("dsh", JsVal.of_str("^0.2.0"))
+    var m_eng_fail = make_manifest_with_peers("@example/plugin", "2.0.0", star_peers.share())
+    m_eng_fail.set_str("engines", eng_fail)
+    var r_eng_fail = evaluate_plugin_compatibility(m_eng_fail, empty_ex.share(), rt_js.share())
+
+    var mp = JsVal.of_object()
+    mp.set_str("@deepseek-ai/dsh", JsVal.of_str("^0.1.0"))
+    mp.set_str("@deepseek-ai/dsh-session", JsVal.of_str(">=0.2.0"))
+    mp.set_str("@deepseek-ai/dsh-tools", JsVal.of_str("<0.1.0"))
+    mp.set_str("@deepseek-ai/cordis", JsVal.of_str("^99.0.0"))
+    mp.set_str("@deepseek-ai/dshx", JsVal.of_str("^99"))
+    var m_mp = make_manifest_with_peers("@example/plugin", "2.0.0", mp)
+    var r_mp = evaluate_plugin_compatibility(m_mp, empty_ex.share(), rt_js.share())
+
+    var incompat_m = make_manifest_with_peers("@example/plugin", "2.0.0", fail_peers.share())
+    var inh_manifest = JsVal.of_object_with_proto(incompat_m.share())
+
+    var inh_eng_proto = JsVal.of_object()
+    inh_eng_proto.set_str("dsh", JsVal.of_str("^0.2.0"))
+    var m_inh_eng = make_manifest_with_peers("@example/plugin", "2.0.0", star_peers.share())
+    m_inh_eng.set_str("engines", JsVal.of_object_with_proto(inh_eng_proto))
+
+    var inh_peers = JsVal.of_object_with_proto(fail_peers.share())
+    inh_peers.set_str("@deepseek-ai/dsh-session", JsVal.of_str("*"))
+    var m_inh_peers = make_manifest_with_peers("@example/plugin", "2.0.0", inh_peers)
+
+    var r_inh_1 = evaluate_plugin_compatibility(inh_manifest, empty_ex.share(), rt_js.share())
+    var r_inh_2 = evaluate_plugin_compatibility(m_inh_eng, empty_ex.share(), rt_js.share())
+    var r_inh_3 = evaluate_plugin_compatibility(m_inh_peers, empty_ex.share(), rt_js.share())
+    var inh_ignored = JsVal.of_array()
+    inh_ignored.arr_push(JsVal.of_bool(r_inh_1.tag() == JS_UNDEFINED))
+    inh_ignored.arr_push(JsVal.of_bool(r_inh_2.tag() == JS_UNDEFINED))
+    inh_ignored.arr_push(JsVal.of_bool(r_inh_3.tag() == JS_UNDEFINED))
+
+    var non_str_peers = JsVal.of_object()
+    non_str_peers.set_str("@deepseek-ai/cordis", JsVal.of_int(1))
+    var non_str_err = eval_catch_msg(make_manifest_with_peers("@example/plugin", "2.0.0", non_str_peers), empty_ex.share(), rt_js.share())
+
+    var p1 = JsVal.of_object()
+    p1.set_str("runtime_version", JsVal.of_str(runtime_version))
+    p1.set_str("prerelease_ok", prerelease_ok)
+    p1.set_str("workspace_peers_ok", workspace_peers_ok)
+    p1.set_str("engines_ws_req", r_eng_ws.prop_own_value(JsKey.str("requirements")))
+    p1.set_str("engines_pass_undef", JsVal.of_bool(r_eng_pass.tag() == JS_UNDEFINED))
+    p1.set_str("engines_fail_req", r_eng_fail.prop_own_value(JsKey.str("requirements")))
+    p1.set_str("multi_peers_req", r_mp.prop_own_value(JsKey.str("requirements")))
+    p1.set_str("inherited_ignored", inh_ignored)
+    p1.set_str("non_string_cordis_err", JsVal.of_str(non_str_err))
+    emit_trace(c.clone(), 1, "runtime_engines_peers_and_own_props", p1)
+
+    // Step 2
+    var errs = JsVal.of_object()
+    errs.set_str("bad_rv", JsVal.of_str(eval_catch_msg(JsVal.of_object(), empty_ex.share(), JsVal.of_str("invalid"))))
+    errs.set_str("arr_manifest", JsVal.of_str(eval_catch_msg(JsVal.of_array(), empty_ex.share(), rt_js.share())))
+
+    var bad_eng_m = JsVal.of_object()
+    bad_eng_m.set_str("name", JsVal.of_str("@example/plugin"))
+    bad_eng_m.set_str("version", JsVal.of_str("2.0.0"))
+    bad_eng_m.set_str("engines", JsVal.of_array())
+    errs.set_str("bad_engines", JsVal.of_str(eval_catch_msg(bad_eng_m, empty_ex.share(), rt_js.share())))
+
+    var bad_edsh_m = JsVal.of_object()
+    bad_edsh_m.set_str("name", JsVal.of_str("@example/plugin"))
+    bad_edsh_m.set_str("version", JsVal.of_str("2.0.0"))
+    var ed1 = JsVal.of_object()
+    ed1.set_str("dsh", JsVal.of_int(1))
+    bad_edsh_m.set_str("engines", ed1)
+    errs.set_str("bad_engines_dsh", JsVal.of_str(eval_catch_msg(bad_edsh_m, empty_ex.share(), rt_js.share())))
+
+    var miss_name_m = JsVal.of_object()
+    miss_name_m.set_str("version", JsVal.of_str("1.0.0"))
+    miss_name_m.set_str("peerDependencies", fail_peers.share())
+    errs.set_str("missing_name", JsVal.of_str(eval_catch_msg(miss_name_m, empty_ex.share(), rt_js.share())))
+
+    var blank_ver_m = make_manifest_with_peers("@ex/p", "  ", fail_peers.share())
+    errs.set_str("blank_version", JsVal.of_str(eval_catch_msg(blank_ver_m, empty_ex.share(), rt_js.share())))
+
+    var exemptions = JsVal.of_object()
+    exemptions.set_str("@example/plugin@2.0.0", mk_str_arr1(runtime.clone()))
+
+    var null_proto_ex = JsVal.of_object_null_proto()
+    null_proto_ex.set_str("@example/plugin@2.0.0", mk_str_arr1(runtime.clone()))
+    var inh_ex = JsVal.of_object_with_proto(exemptions.share())
+    var range_ex = JsVal.of_object()
+    range_ex.set_str("@example/plugin@2.0.0", mk_str_arr1("^0.1.0"))
+    var ctor_ex = JsVal.of_object()
+    ctor_ex.set_str("constructor@2.0.0", mk_str_arr1(runtime.clone()))
+
+    var ex_checks = JsVal.of_array()
+    ex_checks.arr_push(evaluate_plugin_compatibility(incompat_m.share(), exemptions.share(), rt_js.share()).prop_own_value(JsKey.str("exempted")))
+    ex_checks.arr_push(evaluate_plugin_compatibility(make_manifest_with_peers("@example/plugin", "2.0.1", fail_peers.share()), exemptions.share(), rt_js.share()).prop_own_value(JsKey.str("exempted")))
+    ex_checks.arr_push(evaluate_plugin_compatibility(incompat_m.share(), exemptions.share(), JsVal.of_str(runtime.clone() + "+build")).prop_own_value(JsKey.str("exempted")))
+    ex_checks.arr_push(evaluate_plugin_compatibility(incompat_m.share(), range_ex, rt_js.share()).prop_own_value(JsKey.str("exempted")))
+    ex_checks.arr_push(evaluate_plugin_compatibility(incompat_m.share(), inh_ex, rt_js.share()).prop_own_value(JsKey.str("exempted")))
+    ex_checks.arr_push(evaluate_plugin_compatibility(incompat_m.share(), null_proto_ex, rt_js.share()).prop_own_value(JsKey.str("exempted")))
+    ex_checks.arr_push(evaluate_plugin_compatibility(make_manifest_with_peers("constructor", "2.0.0", fail_peers), ctor_ex, rt_js.share()).prop_own_value(JsKey.str("exempted")))
+
+    var req_warn = JsVal.of_object()
+    req_warn.set_str("@deepseek-ai/dsh", JsVal.of_str("^0.2.0"))
+    req_warn.set_str("@deepseek-ai/dsh-session", JsVal.of_str("broken"))
+    var issue_f = JsVal.of_object()
+    issue_f.set_str("name", JsVal.of_str("@example/plugin"))
+    issue_f.set_str("version", JsVal.of_str("2.0.0"))
+    issue_f.set_str("runtimeVersion", JsVal.of_str(runtime.clone()))
+    issue_f.set_str("requirements", req_warn.share())
+    issue_f.set_str("exempted", JsVal.of_bool(false))
+    var issue_t = JsVal.of_object()
+    issue_t.set_str("name", JsVal.of_str("@example/plugin"))
+    issue_t.set_str("version", JsVal.of_str("2.0.0"))
+    issue_t.set_str("runtimeVersion", JsVal.of_str(runtime))
+    issue_t.set_str("requirements", req_warn)
+    issue_t.set_str("exempted", JsVal.of_bool(true))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("errs", errs)
+    p2.set_str("ex_checks", ex_checks)
+    p2.set_str("warning_false", JsVal.of_str(plugin_compatibility_warning(issue_f)))
+    p2.set_str("warning_true", JsVal.of_str(plugin_compatibility_warning(issue_t)))
+    emit_trace(c.clone(), 2, "errors_exemptions_and_warnings", p2)
+    emit_case_pass(c)
+}
+
+// ============================================================================
+// Case 3: profile-compatibility
+// ============================================================================
+
+fn norm_profile_text(s Str, root Str) Str {
+    if !s.contains(root.clone()) {
+        return s.clone()
+    }
+    var n = root.len()
+    var i = 0
+    while i + n <= s.len() {
+        if s.slice(i, i + n).to(Str) == root {
+            return s.slice(0, i).to(Str) + "<PROFILE>" + norm_profile_text(s.slice(i + n, s.len()).to(Str), root)
+        }
+        i = i + 1
+    }
+    return s.clone()
+}
+
+fn norm_profile_obj_warnings(res JsVal, root Str) JsVal {
+    var ws = res.prop_own_value(JsKey.str("warnings"))
+    var out_ws = JsVal.of_array()
+    var i = 0
+    while i < ws.arr_len() {
+        out_ws.arr_push(JsVal.of_str(norm_profile_text(ws.arr_get(i).as_str(), root.clone())))
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("rewritable", res.prop_own_value(JsKey.str("rewritable")))
+    out.set_str("warnings", out_ws)
+    out.set_str("exemptions", res.prop_own_value(JsKey.str("exemptions")))
+    return out
+}
+
+fn val_err_check(pv Str, rv Str) Str {
+    var threw = false
+    var fallback = ""
+    var err_val = JsVal.of_undefined()
+    try {
+        validate_plugin_version_exemption(pv, rv)
+    } catch e {
+        threw = true
+        var em = e.to(Str)
+        fallback = em.clone()
+        err_val = take_thrown_val(em)
+    }
+    if !threw { return "" }
+    var info = extract_err_info(err_val, fallback)
+    return info.get(1).clone()
+}
+
+fn promise_err_msg(p JsVal) Str {
+    drain_microtasks()
+    if promise_state(p.share()) != 2 { return "" }
+    var r = promise_reason(p)
+    var info = extract_err_info(r, "")
+    return info.get(1).clone()
+}
+
+fn run_case_3() void {
+    var c = "case_3_v03_profile_compatibility_read_grant_revoke_and_repair"
+    reset_atomic_write_host()
+    var runtime = get_dsh_runtime_version()
+    var root = "/tmp/dsh-compat-probe"
+    aw_mkdir(root, true, 511)
+
+    var exact_inputs = List<Str>.new()
+    exact_inputs.push("1.2.3")
+    exact_inputs.push("1.2.3-alpha.1")
+    exact_inputs.push("1.2.3+build.7")
+    exact_inputs.push("1.2.3-alpha+build")
+    exact_inputs.push("v1.2.3")
+    exact_inputs.push("^1.2.3")
+    exact_inputs.push(" 1.2.3")
+    exact_inputs.push("01.2.3")
+    var exact_flags = JsVal.of_array()
+    var ei = 0
+    while ei < exact_inputs.len() {
+        exact_flags.arr_push(JsVal.of_bool(is_exact_plugin_version(exact_inputs.get(ei).clone())))
+        ei = ei + 1
+    }
+
+    var val_checks = JsVal.of_array()
+    val_checks.arr_push(JsVal.of_str(val_err_check("@scope/plugin@1.2.3-alpha+build", "1.2.3-alpha+build")))
+    val_checks.arr_push(JsVal.of_str(val_err_check("plugin", "1.2.3")))
+    val_checks.arr_push(JsVal.of_str(val_err_check("plugin@^1.2.3", "1.2.3")))
+    val_checks.arr_push(JsVal.of_str(val_err_check("../plugin@1.2.3", "1.2.3")))
+    val_checks.arr_push(JsVal.of_str(val_err_check("plugin@1.2.3", "*")))
+
+    var enoent_read = read_profile_compatibility(root + "/missing-dir")
+
+    var dir_bad = root + "/bad-json"
+    aw_mkdir(dir_bad.clone(), true, 511)
+    aw_write_file_raw(dir_bad.clone() + "/" + PROFILE_COMPATIBILITY_FILENAME, JsVal.of_str("{bad"), 384, false)
+    var bad_read = read_profile_compatibility(dir_bad)
+    var bw0 = norm_profile_text(bad_read.prop_own_value(JsKey.str("warnings")).arr_get(0).as_str(), root)
+    var bad_json_obj = JsVal.of_object()
+    bad_json_obj.set_str("rewritable", bad_read.prop_own_value(JsKey.str("rewritable")))
+    bad_json_obj.set_str("prefix_ok", JsVal.of_bool(bw0.starts_with("<PROFILE>/bad-json/compatibility.json is not valid JSON (")))
+    bad_json_obj.set_str("exemptions", bad_read.prop_own_value(JsKey.str("exemptions")))
+
+    var dir_arr = root + "/arr-json"
+    aw_mkdir(dir_arr.clone(), true, 511)
+    aw_write_file_raw(dir_arr.clone() + "/" + PROFILE_COMPATIBILITY_FILENAME, JsVal.of_str("[]"), 384, false)
+    var arr_read = norm_profile_obj_warnings(read_profile_compatibility(dir_arr), root)
+
+    var dir_mix = root + "/mixed-json"
+    aw_mkdir(dir_mix.clone(), true, 511)
+    var mix_obj = JsVal.of_object()
+    mix_obj.set_str("good@1.2.3", mk_str_arr1(runtime.clone()))
+    mix_obj.set_str("bad@^1.0.0", mk_str_arr1(runtime.clone()))
+    mix_obj.set_str("also-good@2.0.0", JsVal.of_array())
+    mix_obj.set_str("badval@1.0.0", JsVal.of_str("nope"))
+    aw_write_file_raw(dir_mix.clone() + "/" + PROFILE_COMPATIBILITY_FILENAME, JsVal.of_str(js_json_stringify(mix_obj)), 384, false)
+    var mixed_read = norm_profile_obj_warnings(read_profile_compatibility(dir_mix), root)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("filename", JsVal.of_str(PROFILE_COMPATIBILITY_FILENAME))
+    p1.set_str("exact_flags", exact_flags)
+    p1.set_str("val_checks", val_checks)
+    p1.set_str("enoent", enoent_read)
+    p1.set_str("bad_json", bad_json_obj)
+    p1.set_str("arr_read", arr_read)
+    p1.set_str("mixed", mixed_read)
+    emit_trace(c.clone(), 1, "exact_versions_and_tolerant_read", p1)
+
+    // Step 2
+    var dir_grant = root + "/nested/profile"
+    var no_consent_err = promise_err_msg(set_profile_version_exemption(dir_grant.clone(), "plugin@1.0.0", runtime.clone(), true, false))
+    var stale_rv_err = promise_err_msg(set_profile_version_exemption(dir_grant.clone(), "plugin@1.0.0", "9.9.9", true, true))
+
+    var _gp1 = set_profile_version_exemption(dir_grant.clone(), "plugin@1.0.0", runtime.clone(), true, true)
+    drain_microtasks()
+    var _gp2 = set_profile_version_exemption(dir_grant.clone(), "other@2.0.0", runtime.clone(), true, true)
+    drain_microtasks()
+    var _gp3 = set_profile_version_exemption(dir_grant.clone(), "plugin@1.0.0", runtime.clone(), true, true)
+    drain_microtasks()
+    var after_grant = read_profile_version_exemptions(dir_grant.clone())
+    var file_text_grant = aw_read_file(dir_grant.clone() + "/" + PROFILE_COMPATIBILITY_FILENAME).as_str()
+
+    var seed2 = JsVal.of_object()
+    seed2.set_str("plugin@1.0.0", mk_str_arr2(runtime.clone(), "0.0.1"))
+    seed2.set_str("other@2.0.0", mk_str_arr1(runtime.clone()))
+    aw_write_file_raw(dir_grant.clone() + "/" + PROFILE_COMPATIBILITY_FILENAME, JsVal.of_str(js_json_stringify(seed2)), 384, false)
+    var _rp1 = set_profile_version_exemption(dir_grant.clone(), "plugin@1.0.0", "0.0.1", false, false)
+    drain_microtasks()
+    var after_hist_revoke = read_profile_version_exemptions(dir_grant.clone())
+    var _rp2 = set_profile_version_exemption(dir_grant.clone(), "plugin@1.0.0", runtime.clone(), false, false)
+    drain_microtasks()
+    var after_curr_revoke = read_profile_version_exemptions(dir_grant.clone())
+
+    var seed_bad = JsVal.of_object()
+    seed_bad.set_str("plugin@*", mk_str_arr1(runtime.clone()))
+    aw_write_file_raw(dir_grant.clone() + "/" + PROFILE_COMPATIBILITY_FILENAME, JsVal.of_str(js_json_stringify(seed_bad)), 384, false)
+    var refuse_err = norm_profile_text(promise_err_msg(set_profile_version_exemption(dir_grant, "other@1.0.0", runtime.clone(), true, true)), root)
+
+    var p2 = JsVal.of_object()
+    p2.set_str("no_consent_has_risk", JsVal.of_bool(no_consent_err.contains("crashes or data loss")))
+    p2.set_str("stale_rv_has_runs_dsh", JsVal.of_bool(stale_rv_err.contains("runs DSH " + runtime)))
+    p2.set_str("after_grant", after_grant)
+    p2.set_str("file_text_grant", JsVal.of_str(file_text_grant))
+    p2.set_str("after_hist_revoke", after_hist_revoke)
+    p2.set_str("after_curr_revoke", after_curr_revoke)
+    p2.set_str("refuse_repair_err", JsVal.of_str(refuse_err))
+    emit_trace(c.clone(), 2, "grant_dedupe_revoke_and_repair_guard", p2)
+    emit_case_pass(c)
+}
+
+// ============================================================================
+// Case 4: startup-diagnostics
+// ============================================================================
+
+fn call_provide(c_js JsVal, name Str, val JsVal) void {
+    var prov_fn = proxy_get(c_js.share(), JsKey.str("provide"), c_js.share())
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(name))
+    args.push(val)
+    var _u = proxy_apply(prov_fn, c_js, args)
+}
+
+type ThrowDisabledHandler as JsProxyHandler {
+    pub pad int
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if !prop.is_sym() && prop.str_key == "disabled" {
+            throw_plain_error("Error", "disabled eval boom")
+        }
+        return target.prop_own_value(prop)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        target.set_prop(prop, value)
+        return true
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        return target.has_own(prop)
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var c JsProxyHandler = ThrowDisabledHandler { pad: 0 }
+        return c
+    }
+}
+
+type Case4Cb as JsCallable {
+    pub op Str
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "ok_act" {
+            var c1 = args.get(0).share()
+            call_provide(c1.share(), "alpha", JsVal.of_object())
+            call_provide(c1, "beta", JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        if .op == "iso_prov" {
+            var c2 = args.get(0).share()
+            var iso_fn = proxy_get(c2.share(), JsKey.str("isolate"), c2.share())
+            var iargs = List<JsVal>.new()
+            iargs.push(JsVal.of_str("beta"))
+            var ic = proxy_apply(iso_fn, c2, iargs)
+            var nested = JsVal.of_object()
+            nested.set_str("name", JsVal.of_str("nested-iso"))
+            nested.set_str("apply", register_js_function("nested_iso_apply", 1, false, JsVal.of_undefined(), Case4Cb { op: "nested_iso" }))
+            var plg_fn = proxy_get(ic.share(), JsKey.str("plugin"), ic.share())
+            var pargs = List<JsVal>.new()
+            pargs.push(nested)
+            var _fp = proxy_apply(plg_fn, ic, pargs)
+            return JsVal.of_undefined()
+        }
+        if .op == "nested_iso" {
+            var cg = args.get(0).share()
+            call_provide(cg, "beta", JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        if .op == "noop" {
+            return JsVal.of_undefined()
+        }
+        if .op == "package_of" {
+            var nm = args.get(0).as_str()
+            var src = args.get(1).as_str()
+            if nm == "cordis:err-pkg" {
+                throw_plain_error("Error", "pkg lookup failed")
+            }
+            if src == "file:///app/cordis.yml" && nm == "cordis:ok-act" {
+                var pv = JsVal.of_object()
+                pv.set_str("version", JsVal.of_str("1.4.2"))
+                return pv
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "throw_entries" {
+            var base = JsVal.of_object()
+            base.set_str("id", JsVal.of_str("bad-dis"))
+            var opts = JsVal.of_object()
+            opts.set_str("name", JsVal.of_str("cordis:bad-dis"))
+            base.set_str("options", opts)
+            var pctx = JsVal.of_object()
+            pctx.set_str("baseUrl", JsVal.of_undefined())
+            var ptree = JsVal.of_object()
+            ptree.set_str("ctx", pctx)
+            var par = JsVal.of_object()
+            par.set_str("tree", ptree)
+            base.set_str("parent", par)
+            base.set_str("fiber", JsVal.of_undefined())
+            var h JsProxyHandler = ThrowDisabledHandler { pad: 0 }
+            var p_entry = create_proxy(base, h)
+            var arr = JsVal.of_array()
+            arr.arr_push(p_entry)
+            return arr
+        }
+        if .op == "cap_entries" {
+            var many_inj = JsVal.of_object()
+            var mi = 0
+            while mi < 257 {
+                many_inj.set_str("missing" + mi.to(Str), JsVal.of_bool(true))
+                mi = mi + 1
+            }
+            var tree_obj = JsVal.of_object()
+            var tctx = JsVal.of_object()
+            tctx.set_str("baseUrl", JsVal.of_str("file:///app/cap.yml"))
+            tree_obj.set_str("ctx", tctx)
+            var par_obj = JsVal.of_object()
+            par_obj.set_str("tree", tree_obj)
+
+            var noop_get = register_js_function("get", 1, false, JsVal.of_undefined(), Case4Cb { op: "noop" })
+
+            var f_ctx_p = JsVal.of_object()
+            f_ctx_p.set_str("get", noop_get.share())
+            f_ctx_p.set_prop(JsKey.sym(sym_isolate()), JsVal.of_object())
+            var f_pend = JsVal.of_object()
+            f_pend.set_str("state", JsVal.of_int(0))
+            f_pend.set_str("inject", many_inj)
+            f_pend.set_str("ctx", f_ctx_p)
+
+            var opt_pend = JsVal.of_object()
+            opt_pend.set_str("name", JsVal.of_str("cordis:many-pend"))
+            var e_pend = JsVal.of_object()
+            e_pend.set_str("id", JsVal.of_str("pend-many"))
+            e_pend.set_str("options", opt_pend)
+            e_pend.set_str("disabled", JsVal.of_bool(false))
+            e_pend.set_str("parent", par_obj.share())
+            e_pend.set_str("fiber", f_pend)
+
+            var f_ctx_a = JsVal.of_object()
+            f_ctx_a.set_str("get", noop_get)
+            f_ctx_a.set_prop(JsKey.sym(sym_isolate()), JsVal.of_object())
+            var f_act = JsVal.of_object()
+            f_act.set_str("state", JsVal.of_int(2))
+            f_act.set_str("inject", JsVal.of_object())
+            f_act.set_str("ctx", f_ctx_a)
+
+            var opt_idle = JsVal.of_object()
+            opt_idle.set_str("name", JsVal.of_str("cordis:ok-idle"))
+            var e_act = JsVal.of_object()
+            e_act.set_str("id", JsVal.of_str("act-first"))
+            e_act.set_str("options", opt_idle.share())
+            e_act.set_str("disabled", JsVal.of_bool(false))
+            e_act.set_str("parent", par_obj.share())
+            e_act.set_str("fiber", f_act)
+
+            var out = JsVal.of_array()
+            out.arr_push(e_pend)
+            out.arr_push(e_act)
+            var di = 0
+            while di < 256 {
+                var e_dis = JsVal.of_object()
+                e_dis.set_str("id", JsVal.of_str("dis-" + di.to(Str)))
+                e_dis.set_str("options", opt_idle.share())
+                e_dis.set_str("disabled", JsVal.of_bool(true))
+                e_dis.set_str("parent", par_obj.share())
+                e_dis.set_str("fiber", JsVal.of_undefined())
+                out.arr_push(e_dis)
+                di = di + 1
+            }
+            return out
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        return Case4Cb { op: .op.clone() }
+    }
+}
+
+fn make_builtin(name Str, inject JsVal, op Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("name", JsVal.of_str(name))
+    if inject.tag() != JS_UNDEFINED {
+        b.set_str("inject", inject)
+    }
+    b.set_str("apply", register_js_function("c4_" + op, 1, false, JsVal.of_undefined(), Case4Cb { op: op }))
+    return b
+}
+
+fn create_ldr_entry(ldr_js JsVal, id Str, name Str, disabled bool, has_secret bool) void {
+    var opt = JsVal.of_object()
+    opt.set_str("id", JsVal.of_str(id))
+    opt.set_str("name", JsVal.of_str(name))
+    if disabled {
+        opt.set_str("disabled", JsVal.of_bool(true))
+    }
+    if has_secret {
+        var cfg = JsVal.of_object()
+        cfg.set_str("secret", JsVal.of_str("do-not-export-this"))
+        opt.set_str("config", cfg)
+    }
+    var create_fn = proxy_get(ldr_js.share(), JsKey.str("create"), ldr_js.share())
+    var args = List<JsVal>.new()
+    args.push(opt)
+    var _p = proxy_apply(create_fn, ldr_js, args)
+}
+
+fn run_case_4() void {
+    var c = "case_4_v04_startup_diagnostics_scopes_caps_and_order"
+    var ctx = Context.new()
+    var lcfg = JsVal.of_object()
+    lcfg.set_str("baseUrl", JsVal.of_str("file:///app/cordis.yml"))
+    var _pl = ctx.plugin(Loader.ctor(), lcfg)
+    drain_microtasks()
+    var ldr_js = proxy_get(ctx.js_val.share(), JsKey.str("loader"), ctx.js_val.share())
+    var ldr = Loader.from_js(ldr_js.share())
+    var builtins = proxy_get(ldr_js.share(), JsKey.str("builtins"), ldr_js.share())
+    builtins.set_str("ok-act", make_builtin("ok-act", JsVal.of_undefined(), "ok_act"))
+    builtins.set_str("iso-prov", make_builtin("iso-prov", JsVal.of_undefined(), "iso_prov"))
+    builtins.set_str("ok-dis", make_builtin("ok-dis", JsVal.of_undefined(), "noop"))
+    builtins.set_str("pend-cons", make_builtin("pend-cons", mk_str_arr3("alpha", "beta", "missingX"), "noop"))
+    builtins.set_str("err-pkg", make_builtin("err-pkg", JsVal.of_undefined(), "noop"))
+
+    var pp_svc = JsVal.of_object()
+    pp_svc.set_str("packageOf", register_js_function("packageOf", 2, false, JsVal.of_undefined(), Case4Cb { op: "package_of" }))
+    call_provide(ctx.js_val.share(), "pluginPackages", pp_svc)
+
+    create_ldr_entry(ldr_js.share(), "act-1", "cordis:ok-act", false, true)
+    create_ldr_entry(ldr_js.share(), "dis-1", "cordis:ok-dis", true, true)
+    create_ldr_entry(ldr_js.share(), "pend-1", "cordis:pend-cons", false, false)
+    create_ldr_entry(ldr_js.share(), "act-2", "cordis:iso-prov", false, false)
+    create_ldr_entry(ldr_js.share(), "err-pkg", "cordis:err-pkg", false, false)
+    var _aw = ldr.await_tasks()
+    drain_microtasks()
+
+    var snap1 = capture_startup_composition(ctx.js_val.share())
+    var mock_ldr = JsVal.of_object()
+    mock_ldr.set_str("entries", register_js_function("entries", 0, false, JsVal.of_undefined(), Case4Cb { op: "throw_entries" }))
+    var mock_refl = JsVal.of_object()
+    mock_refl.set_str("store", JsVal.of_object())
+    var mock_ctx = JsVal.of_object()
+    mock_ctx.set_str("loader", mock_ldr)
+    mock_ctx.set_str("reflect", mock_refl)
+    mock_ctx.set_str("get", register_js_function("get", 1, false, JsVal.of_undefined(), Case4Cb { op: "noop" }))
+    var bad_snap = capture_startup_composition(mock_ctx)
+    var bad_plgs = bad_snap.prop_own_value(JsKey.str("plugins"))
+    var bad_plg0 = JsVal.of_null()
+    if bad_plgs.arr_len() > 0 {
+        bad_plg0 = bad_plgs.arr_get(0)
+    }
+
+    var snap_json = js_json_stringify(snap1.share())
+    var no_secret = !snap_json.contains("do-not-export-this")
+
+    var p1 = JsVal.of_object()
+    p1.set_str("no_secret", JsVal.of_bool(no_secret))
+    p1.set_str("plugins", snap1.prop_own_value(JsKey.str("plugins")))
+    p1.set_str("services", snap1.prop_own_value(JsKey.str("services")))
+    p1.set_str("omitted_plugins", snap1.prop_own_value(JsKey.str("omittedPlugins")))
+    p1.set_str("omitted_services", snap1.prop_own_value(JsKey.str("omittedServices")))
+    p1.set_str("bad_throw_plugin", bad_plg0)
+    emit_trace(c.clone(), 1, "real_loader_scopes_errors_and_order", p1)
+
+    // Step 2: cap check (258 entries, 257 missing services)
+    var cap_ldr = JsVal.of_object()
+    cap_ldr.set_str("entries", register_js_function("entries", 0, false, JsVal.of_undefined(), Case4Cb { op: "cap_entries" }))
+    var cap_refl = JsVal.of_object()
+    cap_refl.set_str("store", JsVal.of_object())
+    var ctx2_js = JsVal.of_object()
+    ctx2_js.set_str("loader", cap_ldr)
+    ctx2_js.set_str("reflect", cap_refl)
+    ctx2_js.set_str("get", register_js_function("get", 1, false, JsVal.of_undefined(), Case4Cb { op: "noop" }))
+
+    var snap2 = capture_startup_composition(ctx2_js)
+    var plgs2 = snap2.prop_own_value(JsKey.str("plugins"))
+    var svcs2 = snap2.prop_own_value(JsKey.str("services"))
+    var act_retained = false
+    var pi2 = 0
+    while pi2 < plgs2.arr_len() {
+        if plgs2.arr_get(pi2).prop_own_value(JsKey.str("id")).as_str() == "act-first" {
+            act_retained = true
+        }
+        pi2 = pi2 + 1
+    }
+    var first_pid = ""
+    if plgs2.arr_len() > 0 {
+        first_pid = plgs2.arr_get(0).prop_own_value(JsKey.str("id")).as_str()
+    }
+    var last_svc = ""
+    if svcs2.arr_len() >= 256 {
+        last_svc = svcs2.arr_get(255).prop_own_value(JsKey.str("service")).as_str()
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("plugins_len", JsVal.of_int(plgs2.arr_len()))
+    p2.set_str("omitted_plugins", snap2.prop_own_value(JsKey.str("omittedPlugins")))
+    p2.set_str("services_len", JsVal.of_int(svcs2.arr_len()))
+    p2.set_str("omitted_services", snap2.prop_own_value(JsKey.str("omittedServices")))
+    p2.set_str("first_plugin_id", JsVal.of_str(first_pid))
+    p2.set_str("last_service", JsVal.of_str(last_svc))
+    p2.set_str("act_first_retained", JsVal.of_bool(act_retained))
+    emit_trace(c.clone(), 2, "bounded_caps_and_omission_counts", p2)
+
+    var _d1 = ctx.fiber().dispose()
+    drain_microtasks()
+    emit_case_pass(c)
+}
+
+fn main() void {
+    run_case_1()
+    run_case_2()
+    run_case_3()
+    run_case_4()
+    print("ALL_SPEC_PASS|4")
+}
+

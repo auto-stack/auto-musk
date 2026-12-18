@@ -1,0 +1,476 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/profile-compatibility` mirrored from
+// `packages/boot/app-boot/src/profile-compatibility.ts` (blob e0cf107f62649f3976954299285d022c2223c10a)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Reuses `atomic_write.index.{with_file_lock, write_file_atomic, aw_mkdir, aw_read_file}`
+// so virtual filesystem + exclusive lock semantics mirror Node fs cleanly in pure Auto.
+
+use atomic_write.index.WriteFileAtomicOptions
+use atomic_write.index.aw_mkdir
+use atomic_write.index.aw_read_file
+use atomic_write.index.with_file_lock
+use atomic_write.index.write_file_atomic
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use plugin_compatibility.get_dsh_runtime_version
+use plugin_compatibility.semver_parse_canonical
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FROZEN_ARRAY int = 9
+
+/// Independent profile metadata; neither package manifests nor Cordis patches carry grants.
+pub const PROFILE_COMPATIBILITY_FILENAME Str = "compatibility.json"
+
+/// Decoded profile compatibility status and accepted exemptions (`ProfileCompatibility`).
+pub type ProfileCompatibility {
+    pub exemptions JsVal
+    pub warnings JsVal
+    pub rewritable bool
+    pub raw JsVal
+
+    static fn from_js(v JsVal) ProfileCompatibility {
+        return ProfileCompatibility {
+            exemptions: v.prop_own_value(JsKey.str("exemptions")),
+            warnings: v.prop_own_value(JsKey.str("warnings")),
+            rewritable: v.prop_own_value(JsKey.str("rewritable")).as_bool(),
+            raw: v,
+        }
+    }
+}
+
+fn is_pkg_first_char(u int) bool {
+    return (u >= 97 && u <= 122) || (u >= 48 && u <= 57)
+}
+
+fn is_pkg_rest_char(u int) bool {
+    return (u >= 97 && u <= 122) || (u >= 48 && u <= 57) || u == 46 || u == 95 || u == 45
+}
+
+fn is_pkg_segment(seg Str) bool {
+    var units = str_to_utf16(seg)
+    var n = units.len()
+    if n == 0 { return false }
+    if !is_pkg_first_char(units.get(0)) { return false }
+    var i = 1
+    while i < n {
+        if !is_pkg_rest_char(units.get(i)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn is_valid_npm_package_name(name Str) bool {
+    var units = str_to_utf16(name)
+    var n = units.len()
+    if n == 0 { return false }
+    if units.get(0) == 64 { // '@'
+        var slash_idx = -1
+        var i = 1
+        while i < n {
+            if units.get(i) == 47 { // '/'
+                slash_idx = i
+                break
+            }
+            i = i + 1
+        }
+        if slash_idx <= 1 || slash_idx >= n - 1 {
+            return false
+        }
+        var scope_body = name.slice(1, slash_idx).to(Str)
+        var rest = name.slice(slash_idx + 1, n).to(Str)
+        return is_pkg_segment(scope_body) && is_pkg_segment(rest)
+    }
+    return is_pkg_segment(name)
+}
+
+fn find_last_at(s Str) int {
+    var units = str_to_utf16(s)
+    var i = units.len() - 1
+    while i >= 0 {
+        if units.get(i) == 64 {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+/// Test whether an exemption names a canonical exact SemVer, including build metadata.
+pub fn is_exact_plugin_version(value Str) bool {
+    var can = semver_parse_canonical(value.clone())
+    return can != "" && value == can
+}
+
+/// Validate one explicit exemption without granting it.
+pub fn validate_plugin_version_exemption(package_version Str, runtime_version Str) void {
+    var sep = find_last_at(package_version.clone())
+    var ok = false
+    if sep > 0 {
+        var pkg_name = package_version.slice(0, sep).to(Str)
+        var pkg_ver = package_version.slice(sep + 1, package_version.len()).to(Str)
+        if is_valid_npm_package_name(pkg_name) && is_exact_plugin_version(pkg_ver) && is_exact_plugin_version(runtime_version) {
+            ok = true
+        }
+    }
+    if !ok {
+        throw_plain_error("Error", "Version exemptions require an exact npm package-name@version and an exact DSH runtime version")
+    }
+}
+
+fn is_version_list(value JsVal) bool {
+    var t = value.tag()
+    if t != JS_ARRAY && t != JS_FROZEN_ARRAY {
+        return false
+    }
+    var i = 0
+    var n = value.arr_len()
+    while i < n {
+        var el = value.arr_get(i)
+        if el.tag() != JS_STR || !is_exact_plugin_version(el.as_str()) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn join_compatibility_path(profile_dir Str) Str {
+    if profile_dir == "" {
+        return PROFILE_COMPATIBILITY_FILENAME
+    }
+    var units = str_to_utf16(profile_dir)
+    var last = units.get(units.len() - 1)
+    if last == 47 || last == 92 {
+        return profile_dir + PROFILE_COMPATIBILITY_FILENAME
+    }
+    return profile_dir + "/" + PROFILE_COMPATIBILITY_FILENAME
+}
+
+fn err_to_string(err JsVal, fallback Str) Str {
+    if err.tag() == JS_OBJECT {
+        var name_v = err.prop_own_value(JsKey.str("name"))
+        var msg_v = err.prop_own_value(JsKey.str("message"))
+        var nm = "Error"
+        if name_v.tag() == JS_STR && name_v.as_str() != "" {
+            nm = name_v.as_str()
+        }
+        if msg_v.tag() == JS_STR {
+            return nm + ": " + msg_v.as_str()
+        }
+        return nm
+    }
+    if err.tag() == JS_STR {
+        return err.as_str()
+    }
+    return fallback
+}
+
+fn make_unreadable_result(filename Str, reason Str) JsVal {
+    var warnings = JsVal.of_array()
+    warnings.arr_push(JsVal.of_str(filename + " " + reason + "; treating the profile as having no exemptions"))
+    var out = JsVal.of_object()
+    out.set_str("exemptions", JsVal.of_object())
+    out.set_str("warnings", warnings)
+    out.set_str("rewritable", JsVal.of_bool(false))
+    return out
+}
+
+fn json_parse_compat(text Str) JsVal {
+    if text == "" {
+        throw_plain_error("SyntaxError", "Unexpected end of JSON input")
+    }
+    var arr = js_json_parse("[" + text + "]")
+    if (arr.tag() != JS_ARRAY && arr.tag() != JS_FROZEN_ARRAY) || arr.arr_len() != 1 {
+        throw_plain_error("SyntaxError", "Invalid JSON element")
+    }
+    return arr.arr_get(0)
+}
+
+/// Read the profile's independent compatibility file without loading plugins.
+pub fn read_profile_compatibility(profile_dir Str) JsVal {
+    var filename = join_compatibility_path(profile_dir)
+    var text = ""
+    var read_failed = false
+    var read_err = JsVal.of_undefined()
+    var read_fallback = ""
+    try {
+        var raw = aw_read_file(filename.clone())
+        if raw.tag() == JS_STR {
+            text = raw.as_str()
+        } else {
+            text = js_json_stringify(raw)
+        }
+    } catch e {
+        read_failed = true
+        var em = e.to(Str)
+        read_fallback = em.clone()
+        read_err = take_thrown_val(em)
+    }
+    if read_failed {
+        if read_err.tag() == JS_OBJECT {
+            var code_v = read_err.prop_own_value(JsKey.str("code"))
+            if code_v.tag() == JS_STR && code_v.as_str() == "ENOENT" {
+                var empty_out = JsVal.of_object()
+                empty_out.set_str("exemptions", JsVal.of_object())
+                empty_out.set_str("warnings", JsVal.of_array())
+                empty_out.set_str("rewritable", JsVal.of_bool(true))
+                return empty_out
+            }
+        }
+        return make_unreadable_result(filename, "cannot be read (" + err_to_string(read_err, read_fallback) + ")")
+    }
+
+    var parsed = JsVal.of_undefined()
+    var parse_failed = false
+    var parse_err = JsVal.of_undefined()
+    var parse_fallback = ""
+    try {
+        parsed = json_parse_compat(text)
+    } catch e2 {
+        parse_failed = true
+        var em2 = e2.to(Str)
+        parse_fallback = em2.clone()
+        parse_err = take_thrown_val(em2)
+    }
+    if parse_failed {
+        return make_unreadable_result(filename, "is not valid JSON (" + err_to_string(parse_err, parse_fallback) + ")")
+    }
+
+    if parsed.tag() != JS_OBJECT {
+        return make_unreadable_result(filename, "must map exact package@version keys to DSH version lists")
+    }
+
+    var exemptions = JsVal.of_object()
+    var warnings = JsVal.of_array()
+    var keys = parsed.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var key = keys.get(i).clone()
+        var versions = parsed.prop_own_value(JsKey.str(key.clone()))
+        var sep = find_last_at(key.clone())
+        var bad_key = true
+        if sep > 0 {
+            var kpkg = key.slice(0, sep).to(Str)
+            var kver = key.slice(sep + 1, key.len()).to(Str)
+            if is_valid_npm_package_name(kpkg) && is_exact_plugin_version(kver) {
+                bad_key = false
+            }
+        }
+        if bad_key {
+            var qk = js_json_stringify(JsVal.of_str(key))
+            warnings.arr_push(JsVal.of_str(filename.clone() + ": " + qk + " is not an exact package-name@version key; the record is ignored"))
+        } else if !is_version_list(versions.share()) {
+            warnings.arr_push(JsVal.of_str(filename.clone() + ": " + key + " must contain a list of exact DSH versions; the record is ignored"))
+        } else {
+            exemptions.set_str(key, versions)
+        }
+        i = i + 1
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("exemptions", exemptions)
+    out.set_str("warnings", warnings.share())
+    out.set_str("rewritable", JsVal.of_bool(warnings.arr_len() == 0))
+    return out
+}
+
+/// Read only the accepted exemptions of a profile (`readProfileVersionExemptions`).
+pub fn read_profile_version_exemptions(profile_dir Str) JsVal {
+    return read_profile_compatibility(profile_dir).prop_own_value(JsKey.str("exemptions"))
+}
+
+fn repeat_spaces(count int) Str {
+    var out = ""
+    var i = 0
+    while i < count {
+        out = out + " "
+        i = i + 1
+    }
+    return out
+}
+
+fn pretty_json_exemptions(exemptions JsVal) Str {
+    var keys = exemptions.own_enumerable_string_keys()
+    if keys.len() == 0 {
+        return "{}"
+    }
+    var out = "{\n"
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var arr = exemptions.prop_own_value(JsKey.str(k.clone()))
+        var line = repeat_spaces(2) + js_json_stringify(JsVal.of_str(k)) + ": "
+        var n = arr.arr_len()
+        if n == 0 {
+            line = line + "[]"
+        } else {
+            line = line + "[\n"
+            var j = 0
+            while j < n {
+                line = line + repeat_spaces(4) + js_json_stringify(arr.arr_get(j))
+                if j + 1 < n {
+                    line = line + ","
+                }
+                line = line + "\n"
+                j = j + 1
+            }
+            line = line + repeat_spaces(2) + "]"
+        }
+        if i + 1 < keys.len() {
+            line = line + ","
+        }
+        out = out + line + "\n"
+        i = i + 1
+    }
+    return out + "}"
+}
+
+type CompatLockOp as JsCallable {
+    pub profile_dir Str
+    pub filename Str
+    pub package_version Str
+    pub runtime_version Str
+    pub enabled bool
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var current = read_profile_compatibility(.profile_dir.clone())
+        var is_rewritable = current.prop_own_value(JsKey.str("rewritable")).as_bool()
+        if !is_rewritable {
+            var w_arr = current.prop_own_value(JsKey.str("warnings"))
+            var joined = ""
+            var wi = 0
+            while wi < w_arr.arr_len() {
+                if wi > 0 { joined = joined + "\n" }
+                joined = joined + w_arr.arr_get(wi).as_str()
+                wi = wi + 1
+            }
+            throw_plain_error("Error", PROFILE_COMPATIBILITY_FILENAME + " must be repaired before exemptions change:\n" + joined)
+        }
+        var exemptions = current.prop_own_value(JsKey.str("exemptions"))
+        var versions = JsVal.of_array()
+        if exemptions.has_own(JsKey.str(.package_version.clone())) {
+            versions = exemptions.prop_own_value(JsKey.str(.package_version.clone()))
+        }
+        if .enabled {
+            var next_arr = JsVal.of_array()
+            var seen_target = false
+            var vi = 0
+            while vi < versions.arr_len() {
+                var item = versions.arr_get(vi)
+                if item.tag() == JS_STR {
+                    var s = item.as_str()
+                    // Deduplicate preserving first-seen order
+                    var already = false
+                    var si = 0
+                    while si < next_arr.arr_len() {
+                        if next_arr.arr_get(si).as_str() == s {
+                            already = true
+                            break
+                        }
+                        si = si + 1
+                    }
+                    if !already {
+                        next_arr.arr_push(JsVal.of_str(s.clone()))
+                    }
+                    if s == .runtime_version {
+                        seen_target = true
+                    }
+                }
+                vi = vi + 1
+            }
+            if !seen_target {
+                next_arr.arr_push(JsVal.of_str(.runtime_version.clone()))
+            }
+            exemptions.set_str(.package_version.clone(), next_arr)
+        } else {
+            var retained = JsVal.of_array()
+            var ri = 0
+            while ri < versions.arr_len() {
+                var ritem = versions.arr_get(ri)
+                if ritem.tag() == JS_STR && ritem.as_str() != .runtime_version {
+                    retained.arr_push(ritem)
+                }
+                ri = ri + 1
+            }
+            if retained.arr_len() > 0 {
+                exemptions.set_str(.package_version.clone(), retained)
+            } else {
+                var _del = exemptions.delete_own(JsKey.str(.package_version.clone()))
+            }
+        }
+        var opts = WriteFileAtomicOptions { mode: 384, dir_mode: JsVal.of_undefined() }
+        return write_file_atomic(.filename.clone(), JsVal.of_str(pretty_json_exemptions(exemptions) + "\n"), opts)
+    }
+
+    fn clone_cb() JsCallable {
+        var copy JsCallable = CompatLockOp {
+            profile_dir: .profile_dir.clone(),
+            filename: .filename.clone(),
+            package_version: .package_version.clone(),
+            runtime_version: .runtime_version.clone(),
+            enabled: .enabled,
+        }
+        return copy
+    }
+}
+
+/// Persist one informed grant or revocation under the compatibility file's own lock.
+pub fn set_profile_version_exemption(
+    profile_dir Str,
+    package_version Str,
+    runtime_version Str,
+    enabled bool,
+    accept_risk bool,
+) JsVal {
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        validate_plugin_version_exemption(package_version.clone(), runtime_version.clone())
+        if enabled && !accept_risk {
+            throw_plain_error(
+                "Error",
+                "Incompatible plugins may cause crashes or data loss. To grant this exact-version exemption, explicitly acknowledge the risk with --accept-risk (acceptRisk: true).",
+            )
+        }
+        var cur_rv = get_dsh_runtime_version()
+        if enabled && runtime_version != cur_rv {
+            throw_plain_error(
+                "Error",
+                "Cannot approve DSH " + runtime_version + ": this application runs DSH " + cur_rv + ". Use --dsh-version " + cur_rv + ".",
+            )
+        }
+        aw_mkdir(profile_dir.clone(), true, 511)
+    } catch e {
+        threw = true
+        var em = e.to(Str)
+        err = take_thrown_val(em)
+        if err.tag() == JS_UNDEFINED {
+            err = new_error_with_stack("setProfileVersionExemption failed", "")
+        }
+    }
+    if threw {
+        return promise_reject(err)
+    }
+    var filename = join_compatibility_path(profile_dir.clone())
+    var cb JsCallable = CompatLockOp {
+        profile_dir: profile_dir,
+        filename: filename.clone(),
+        package_version: package_version,
+        runtime_version: runtime_version,
+        enabled: enabled,
+    }
+    var op = register_js_function("compat_lock_op", 0, false, JsVal.of_undefined(), cb)
+    return with_file_lock(filename, op, JsVal.of_undefined())
+}

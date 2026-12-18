@@ -1,0 +1,129 @@
+// Pure Auto `@deepseek-ai/dsh-app-boot/bundle-platform` mirrored from
+// `packages/boot/app-boot/src/bundle-platform.ts` (blob 216b1db29e133db1c9716b90119367b2b454146c)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.new_error_with_stack
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use native_command.index.is_wsl
+
+const JS_UNDEFINED int = 0
+const JS_STR int = 4
+const JS_ARRAY int = 5
+const JS_OBJECT int = 6
+const JS_FROZEN_ARRAY int = 9
+
+/// Validated Node platform admission error when Host OS is excluded by a bundle manifest.
+pub type UnsupportedBundlePlatformError {
+    pub name Str
+    pub message Str
+    pub raw JsVal
+
+    static fn make(platforms JsVal, platform Str) UnsupportedBundlePlatformError {
+        var err = new_unsupported_bundle_platform_error(platforms.share(), platform.clone())
+        return UnsupportedBundlePlatformError {
+            name: "UnsupportedBundlePlatformError",
+            message: err.prop_own_value(JsKey.str("message")).as_str(),
+            raw: err,
+        }
+    }
+}
+
+fn join_platforms(platforms JsVal) Str {
+    var out = ""
+    var i = 0
+    var n = platforms.arr_len()
+    while i < n {
+        if i > 0 {
+            out = out + ", "
+        }
+        var el = platforms.arr_get(i)
+        if el.tag() == JS_STR {
+            out = out + el.as_str()
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn is_valid_bundle_platform_name(value Str) bool {
+    return (value == "wsl"
+        || value == "aix"
+        || value == "android"
+        || value == "darwin"
+        || value == "freebsd"
+        || value == "haiku"
+        || value == "linux"
+        || value == "openbsd"
+        || value == "sunos"
+        || value == "win32"
+        || value == "cygwin"
+        || value == "netbsd")
+}
+
+fn platforms_includes(platforms JsVal, target Str) bool {
+    var i = 0
+    var n = platforms.arr_len()
+    while i < n {
+        var el = platforms.arr_get(i)
+        if el.tag() == JS_STR && el.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Construct an `UnsupportedBundlePlatformError` Error `JsVal` matching upstream properties.
+pub fn new_unsupported_bundle_platform_error(platforms JsVal, platform Str) JsVal {
+    var msg = ("Bundle supports Host platforms "
+        + join_platforms(platforms)
+        + "; the DSH Host is running "
+        + platform)
+    var err = new_error_with_stack(msg, "")
+    err.set_str("name", JsVal.of_str("UnsupportedBundlePlatformError"))
+    return err
+}
+
+/// Validate package metadata and reject an unsupported Host before selecting or composing a bundle.
+pub fn assert_bundle_platform(platforms JsVal, platform Str, facts JsVal) void {
+    var pt = platforms.tag()
+    if pt == JS_UNDEFINED {
+        return
+    }
+    var is_arr = (pt == JS_ARRAY || pt == JS_FROZEN_ARRAY)
+    if !is_arr || platforms.arr_len() == 0 {
+        throw_plain_error("Error", "dsh.bundle.platforms must be a nonempty list of Node platform names or wsl")
+    }
+    var i = 0
+    var n = platforms.arr_len()
+    while i < n {
+        var item = platforms.arr_get(i)
+        if item.tag() != JS_STR || !is_valid_bundle_platform_name(item.as_str()) {
+            throw_plain_error("Error", "dsh.bundle.platforms must be a nonempty list of Node platform names or wsl")
+        }
+        i = i + 1
+    }
+    if platforms_includes(platforms.share(), platform.clone()) {
+        return
+    }
+    if platforms_includes(platforms.share(), "wsl") {
+        var merged = JsVal.of_object()
+        if facts.tag() == JS_OBJECT {
+            var ks = facts.own_enumerable_string_keys()
+            var ki = 0
+            while ki < ks.len() {
+                var k = ks.get(ki).clone()
+                merged.set_str(k.clone(), facts.prop_own_value(JsKey.str(k)))
+                ki = ki + 1
+            }
+        }
+        merged.set_str("platform", JsVal.of_str(platform.clone()))
+        if is_wsl(merged) {
+            return
+        }
+    }
+    throw_js_val(new_unsupported_bundle_platform_error(platforms, platform))
+}
