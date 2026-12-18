@@ -64,6 +64,8 @@ async function runCase1(): Promise<void> {
   Reflect.set(badMeta, Symbol.for('schemastery'), true)
   const badType = Object.assign({}, { type: 1, meta: {} })
   Reflect.set(badType, Symbol.for('schemastery'), true)
+  const fnMeta = Object.assign({}, { type: 'string', meta: () => {} })
+  Reflect.set(fnMeta, Symbol.for('schemastery'), true)
 
   const candidates: unknown[] = [
     null,
@@ -74,6 +76,7 @@ async function runCase1(): Promise<void> {
     fnNative,
     badMeta,
     badType,
+    fnMeta,
   ]
   const nativeResults = candidates.map(item => isNativeConfigSchema(item))
   trace(c, 1, 'native_checks', { results: nativeResults })
@@ -105,6 +108,8 @@ async function runCase1(): Promise<void> {
     ['a\\D*\\B', ''],
     ['a\\W+\\B', ''],
     ['a.*\\b', ''],
+    ['\\p{Dash}', 'u'],
+    ['\\p{gc=Invalid}', 'u'],
     ['plain', undefined],
   ]
   const patResults = cases.map(([src, flg]) => flg === undefined ? portable(src) : portable(src, flg))
@@ -335,6 +340,15 @@ async function runCase3(): Promise<void> {
     errors.push(`lazy_cycle:${msg.includes('lazy cycle has no concrete schema')}`)
   }
 
+  const fnLazyInner = Object.assign(() => {}, {
+    type: 'object',
+    meta: {},
+    dict: { token: Schema.string().required() },
+  })
+  Reflect.set(fnLazyInner, Symbol.for('schemastery'), true)
+  const fnLazyWrapper = Schema.lazy(() => fnLazyInner as unknown as Schema)
+  const fnLazyR = p(fnLazyWrapper)
+
   trace(c, 2, 'recursive_lazy_and_volatile', {
     recKeys: Object.keys(recR.definitions),
     recChecks: [
@@ -349,6 +363,10 @@ async function runCase3(): Promise<void> {
     sharedLazyChecks: [
       accepts(lazyChainR, { a: 'x', b: 'y' }),
       accepts(lazyChainR, { a: 'x', b: 1 }),
+    ],
+    fnLazyChecks: [
+      accepts(fnLazyR, {}),
+      accepts(fnLazyR, { token: 'ok' }),
     ],
     metaPropChecks: [
       accepts(metaPropR, { first: 1, second: 'bad' }),
