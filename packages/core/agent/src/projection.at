@@ -1,0 +1,182 @@
+// Pure Auto `@deepseek-ai/dsh-agent/projection` mirrored from
+// `packages/core/agent/src/projection.ts`
+// (blob a3414561c5bb6a1433e95627b55200c5d6e5c167) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use dsh_brand.index.brand_int
+use dsh_brand.index.brand_number
+
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn tp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tp_parse_nonneg_int(v JsVal, label Str) JsVal {
+    var t = v.tag()
+    if t == TAG_INT {
+        if v.as_int() >= 0 {
+            return JsVal.of_int(brand_int(v.as_int()))
+        }
+    } else if t == TAG_NEG_ZERO {
+        return JsVal.of_int(brand_int(0))
+    } else if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f == f && f >= 0.0d && f <= 9007199254740991.0d && f.to(i64).to(f64) == f {
+            return JsVal.of_float(brand_number(f))
+        }
+    }
+    throw_plain_error("Error", label + " must be a non-negative integer")
+    return JsVal.of_int(0)
+}
+
+fn tp_dispatch(op Str, _state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "parse" {
+        var input = JsVal.of_undefined()
+        if args.len() > 0 { input = args.get(0).share() }
+        if input.tag() != TAG_OBJECT {
+            throw_plain_error("Error", "turnBoundary state must be an object")
+        }
+        var open_v = tp_gp(input.share(), "openTurnStartSeq")
+        var open_out = JsVal.of_null()
+        if open_v.tag() != TAG_NULL {
+            open_out = tp_parse_nonneg_int(open_v, "openTurnStartSeq")
+        }
+        var last_step_v = tp_gp(input.share(), "lastStepStartSeq")
+        var last_step_out = JsVal.of_null()
+        if last_step_v.tag() != TAG_NULL {
+            last_step_out = tp_parse_nonneg_int(last_step_v, "lastStepStartSeq")
+        }
+        var bnd_v = tp_gp(input.share(), "lastStepBoundary")
+        var bnd_out = JsVal.of_null()
+        if bnd_v.tag() != TAG_NULL {
+            if bnd_v.tag() != TAG_OBJECT {
+                throw_plain_error("Error", "lastStepBoundary must be an object or null")
+            }
+            var kind_v = tp_gp(bnd_v.share(), "kind")
+            if kind_v.tag() != TAG_STR || (kind_v.as_str() != "start" && kind_v.as_str() != "end") {
+                throw_plain_error("Error", "lastStepBoundary.kind must be \"start\" or \"end\"")
+            }
+            var seq_out = tp_parse_nonneg_int(tp_gp(bnd_v, "seq"), "lastStepBoundary.seq")
+            var bo = JsVal.of_object()
+            bo.set_str("kind", kind_v)
+            bo.set_str("seq", seq_out)
+            bnd_out = bo
+        }
+        var lt_out = tp_parse_nonneg_int(tp_gp(input, "lastTurn"), "lastTurn")
+        var out = JsVal.of_object()
+        out.set_str("openTurnStartSeq", open_out)
+        out.set_str("lastStepStartSeq", last_step_out)
+        out.set_str("lastStepBoundary", bnd_out)
+        out.set_str("lastTurn", lt_out)
+        return out
+    }
+    if op == "init" {
+        var out = JsVal.of_object()
+        out.set_str("openTurnStartSeq", JsVal.of_null())
+        out.set_str("lastStepStartSeq", JsVal.of_null())
+        out.set_str("lastStepBoundary", JsVal.of_null())
+        out.set_str("lastTurn", JsVal.of_int(0))
+        return out
+    }
+    if op == "apply" {
+        var state = JsVal.of_undefined()
+        var event = JsVal.of_undefined()
+        if args.len() > 0 { state = args.get(0).share() }
+        if args.len() > 1 { event = args.get(1).share() }
+        var ty_v = tp_gp(event.share(), "type")
+        if ty_v.tag() != TAG_STR {
+            return state
+        }
+        var ty = ty_v.as_str()
+        if ty == "turn/start" {
+            var out = JsVal.of_object()
+            out.set_str("openTurnStartSeq", tp_gp(event.share(), "seq"))
+            out.set_str("lastStepStartSeq", tp_gp(state.share(), "lastStepStartSeq"))
+            out.set_str("lastStepBoundary", tp_gp(state, "lastStepBoundary"))
+            out.set_str("lastTurn", tp_gp(tp_gp(event, "data"), "turn"))
+            return out
+        }
+        if ty == "turn/end" {
+            var out = JsVal.of_object()
+            out.set_str("openTurnStartSeq", JsVal.of_null())
+            out.set_str("lastStepStartSeq", tp_gp(state.share(), "lastStepStartSeq"))
+            out.set_str("lastStepBoundary", tp_gp(state.share(), "lastStepBoundary"))
+            out.set_str("lastTurn", tp_gp(state, "lastTurn"))
+            return out
+        }
+        if ty == "step/start" {
+            var seq_v = tp_gp(event, "seq")
+            var bnd = JsVal.of_object()
+            bnd.set_str("kind", JsVal.of_str("start"))
+            bnd.set_str("seq", seq_v.share())
+            var out = JsVal.of_object()
+            out.set_str("openTurnStartSeq", tp_gp(state.share(), "openTurnStartSeq"))
+            out.set_str("lastStepStartSeq", seq_v)
+            out.set_str("lastStepBoundary", bnd)
+            out.set_str("lastTurn", tp_gp(state, "lastTurn"))
+            return out
+        }
+        if ty == "step/end" {
+            var bnd = JsVal.of_object()
+            bnd.set_str("kind", JsVal.of_str("end"))
+            bnd.set_str("seq", tp_gp(event, "seq"))
+            var out = JsVal.of_object()
+            out.set_str("openTurnStartSeq", tp_gp(state.share(), "openTurnStartSeq"))
+            out.set_str("lastStepStartSeq", tp_gp(state.share(), "lastStepStartSeq"))
+            out.set_str("lastStepBoundary", bnd)
+            out.set_str("lastTurn", tp_gp(state, "lastTurn"))
+            return out
+        }
+        return state
+    }
+    return JsVal.of_undefined()
+}
+
+type TurnProjCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return tp_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TurnProjCb {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+fn tp_mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), 2, false, JsVal.of_undefined(), TurnProjCb { op: op, state: JsVal.of_object() })
+}
+
+/// Host projection of agent turn and step boundaries (`turnBoundaryProjectionDefinition`).
+pub fn turn_boundary_projection_definition() JsVal {
+    var schema = JsVal.of_object()
+    schema.set_str("parse", tp_mk_cb("parse"))
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("turnBoundary"))
+    def.set_str("stateVersion", JsVal.of_int(2))
+    def.set_str("stateSchema", schema)
+    def.set_str("init", tp_mk_cb("init"))
+    def.set_str("apply", tp_mk_cb("apply"))
+    return def
+}

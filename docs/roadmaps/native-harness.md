@@ -143,6 +143,12 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-053](../plans/archived/053-dsh-session-projection.md) · `@deepseek-ai/dsh-session-projection` 会话投影注册表、驱动引擎与检查点恢复 | `packages/session/session-projection/src/{types,index}.ts`（2/2 文件；前置 `010`, `022`, `027`, `036`, `050`, `051`, `052`） | `SessionProjectionRegistry`、`register`（可调用 Promise 与引用计数）、`drive`（`Object.is` 门控与 `finally` 事件通知）、`snapshot`/`cachedSnapshot`/`summaryKeys`/`checkpoint`/`restoreFloor`/`viewCheckpoint`/`restore`/`hydrate` 与 4 份 Vitest 全绿（`81/81`） | 已完成（[交付报告](../reports/053-dsh-session-projection.md) · [复审](../reviews/053-dsh-session-projection.md) · [映射](../../upstream/maps/packages/session/session-projection/src/index.toml)） |
 | [PLAN-054](../plans/archived/054-dsh-session-persistence.md) · `@deepseek-ai/dsh-session-persistence` 持久会话存储抽象、错误契约与存储校验 | `packages/session/session-persistence/src/{revision,errors,handle,storage-contract,index}.ts`（5/5 文件；前置 `010`, `022`, `027`, `034`, `036`, `050`, `051`, `052`） | `SessionPersistence`、`SessionPersistenceRevision`、8 项错误类与 `sessionFormatVersionRefusal`、`assertStoredId`/`assertVersion`/`validateStoredEvents`/`materializeCreateHeader`/`materializeAppendBatch`/`assertContiguous` 与 `storage-contract.spec.ts` 全绿（`18/18`） | 已完成（[交付报告](../reports/054-dsh-session-persistence.md) · [复审](../reviews/054-dsh-session-persistence.md) · [映射](../../upstream/maps/packages/session/session-persistence/src/index.toml)） |
 
+### R4-C · Agent、工具与循环
+
+| 计划 | 范围 | 签收条件 | 草案状态 |
+|---|---|---|---|
+| [PLAN-055](../plans/055-dsh-agent-core.md) · `@deepseek-ai/dsh-agent` 类型、消费统计、归档准入、派发器、边界投影与模型选择（第 1/2 片） | `packages/core/agent/src/{types,runtime-types,archive-admission,consumed-work,dispatch,projection,model-selection}.ts`（7/8 文件；前置 `010`, `022`, `027`, `036`, `043`, `048`, `052`, `053`） | `installTurnArchiveAdmission`、`foldConsumedWork`、`agentCarrier`/`agentEvents`/`emitAgentEvent`/`assembleContextFor`、`turnBoundaryProjectionDefinition`、`modelSelectionProjectionDefinition`、`AgentModel`、`installModelSelection` 与 3 份 Vitest 全绿 | 进行中 |
+
 ## 依赖驱动的后续批次
 
 以下是后续阶段。以 023、027 及 R3-A 的依赖清单、实际消费者与未验用例确定下批范围，再分配编号。

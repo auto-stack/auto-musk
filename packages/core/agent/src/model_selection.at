@@ -1,0 +1,446 @@
+// Pure Auto `@deepseek-ai/dsh-agent/model-selection` mirrored from
+// `packages/core/agent/src/model-selection.ts`
+// (blob 81a3019266342a0d23c98bf34287c1871d3f4e0c) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use dsh_llm.index.bound_context_summary
+use dsh_llm.index.create_user_message
+use dsh_llm.index.reasoning_effort_id
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+
+/// Type marker for `ModelSelectionProjectionState`.
+pub type ModelSelectionProjectionState {
+    pub has_last_used bool
+    pub has_pending bool
+}
+
+fn ms_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ms_call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn ms_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn ms_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn ms_str_opt(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn ms_to_selection(provider Str, model Str, effort JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("provider", JsVal.of_str(provider))
+    out.set_str("model", JsVal.of_str(model))
+    if effort.tag() != TAG_UNDEFINED {
+        out.set_str("reasoningEffort", effort)
+    }
+    return out
+}
+
+fn ms_same_selection(left JsVal, right JsVal) bool {
+    var lt = left.tag()
+    var rt = right.tag()
+    if lt == TAG_NULL && rt == TAG_NULL {
+        return true
+    }
+    if lt == TAG_NULL || rt == TAG_NULL || lt == TAG_UNDEFINED || rt == TAG_UNDEFINED {
+        return false
+    }
+    if lt == TAG_OBJECT && rt == TAG_OBJECT && left.weak_identity_key() == right.weak_identity_key() {
+        return true
+    }
+    var lp = ms_str_opt(ms_gp(left.share(), "provider"))
+    var rp = ms_str_opt(ms_gp(right.share(), "provider"))
+    var lm = ms_str_opt(ms_gp(left.share(), "model"))
+    var rm = ms_str_opt(ms_gp(right.share(), "model"))
+    if lp != rp || lm != rm {
+        return false
+    }
+    var le = ms_gp(left, "reasoningEffort")
+    var re = ms_gp(right, "reasoningEffort")
+    if le.tag() == TAG_UNDEFINED && re.tag() == TAG_UNDEFINED {
+        return true
+    }
+    if le.tag() == TAG_STR && re.tag() == TAG_STR {
+        return le.as_str() == re.as_str()
+    }
+    return false
+}
+
+fn ms_selection_of_header(header JsVal) JsVal {
+    var cfg = ms_gp(header.share(), "config")
+    var ad = ms_gp(header, "adapterDefaults")
+    var prov = ms_str_opt(ms_gp(cfg.share(), "provider"))
+    var model = ms_str_opt(ms_gp(cfg.share(), "model"))
+    var eff = ms_gp(cfg, "reasoningEffort")
+    var ad_re = ms_gp(ad, "reasoningEffort")
+    if ad_re.tag() == TAG_BOOL && ad_re.as_bool() {
+        eff = JsVal.of_undefined()
+    }
+    return ms_to_selection(prov, model, eff)
+}
+
+fn ms_parse_selection(v JsVal) JsVal {
+    if v.tag() == TAG_NULL {
+        return v
+    }
+    if v.tag() != TAG_OBJECT {
+        throw_plain_error("Error", "model selection must be an object or null")
+    }
+    var prov_v = ms_gp(v.share(), "provider")
+    var model_v = ms_gp(v.share(), "model")
+    if prov_v.tag() != TAG_STR || prov_v.as_str().len() == 0 {
+        throw_plain_error("Error", "model selection provider must be a non-empty string")
+    }
+    if model_v.tag() != TAG_STR || model_v.as_str().len() == 0 {
+        throw_plain_error("Error", "model selection model must be a non-empty string")
+    }
+    var eff_out = JsVal.of_undefined()
+    if v.has_own(JsKey.str("reasoningEffort")) {
+        var ev = ms_gp(v, "reasoningEffort")
+        if ev.tag() != TAG_STR || ev.as_str().len() == 0 {
+            throw_plain_error("Error", "model selection reasoningEffort must be a non-empty string")
+        }
+        eff_out = JsVal.of_str(reasoning_effort_id(ev.as_str()))
+    }
+    return ms_to_selection(prov_v.as_str(), model_v.as_str(), eff_out)
+}
+
+fn ms_route_label(route JsVal, other JsVal) Str {
+    var rp = ms_str_opt(ms_gp(route.share(), "provider"))
+    var op = ms_str_opt(ms_gp(other, "provider"))
+    var rm = ms_str_opt(ms_gp(route, "model"))
+    if rp == op {
+        return rm
+    }
+    return rp + "/" + rm
+}
+
+fn ms_switch_notice(prev JsVal, selected JsVal) JsVal {
+    var from_s = ms_route_label(prev.share(), selected.share())
+    var to_s = ms_route_label(selected, prev)
+    var block = JsVal.of_object()
+    block.set_str("type", JsVal.of_str("text"))
+    block.set_str("text", JsVal.of_str("[model changed: assistant turns above this point were generated by " + from_s.clone() + "; the session continues with " + to_s.clone() + "]"))
+    var content = JsVal.of_array()
+    content.arr_push(block)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("model-selection"))
+    src.set_str("form", JsVal.of_str("notice"))
+    src.set_str("summary", JsVal.of_str(bound_context_summary(from_s + " → " + to_s)))
+    var init_obj = JsVal.of_object()
+    init_obj.set_str("content", content)
+    init_obj.set_str("source", src)
+    return create_user_message(init_obj)
+}
+
+fn ms_recorded_of(state JsVal) JsVal {
+    var raw = ms_call_0(ms_gp(state, "readState"), JsVal.of_undefined())
+    var pending = ms_gp(raw.share(), "pending")
+    if pending.tag() != TAG_NULL && pending.tag() != TAG_UNDEFINED {
+        return pending
+    }
+    var last_used = ms_gp(raw, "lastUsed")
+    if last_used.tag() != TAG_UNDEFINED {
+        return last_used
+    }
+    return JsVal.of_null()
+}
+
+fn ms_clone_selection(sel JsVal) JsVal {
+    var out = JsVal.of_object()
+    var ks = sel.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        out.set_str(k.clone(), sel.get_str(k))
+        i = i + 1
+    }
+    return out
+}
+
+fn ms_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 2, false, JsVal.of_undefined(), ModelSelCb { op: op, state: state })
+}
+
+fn ms_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "parse_state" {
+        var v = JsVal.of_undefined()
+        if args.len() > 0 { v = args.get(0).share() }
+        if v.tag() != TAG_OBJECT {
+            throw_plain_error("Error", "modelSelection state must be an object")
+        }
+        var out = JsVal.of_object()
+        out.set_str("lastUsed", ms_parse_selection(ms_gp(v.share(), "lastUsed")))
+        out.set_str("pending", ms_parse_selection(ms_gp(v, "pending")))
+        return out
+    }
+    if op == "parse_view" {
+        var v = JsVal.of_undefined()
+        if args.len() > 0 { v = args.get(0).share() }
+        if v.tag() != TAG_OBJECT {
+            throw_plain_error("Error", "modelSelection view must be an object")
+        }
+        var out = JsVal.of_object()
+        out.set_str("lastUsed", ms_parse_selection(ms_gp(v.share(), "lastUsed")))
+        out.set_str("next", ms_parse_selection(ms_gp(v, "next")))
+        return out
+    }
+    if op == "init" {
+        var out = JsVal.of_object()
+        out.set_str("lastUsed", JsVal.of_null())
+        out.set_str("pending", JsVal.of_null())
+        return out
+    }
+    if op == "apply" {
+        var st = JsVal.of_undefined()
+        var ev = JsVal.of_undefined()
+        if args.len() > 0 { st = args.get(0).share() }
+        if args.len() > 1 { ev = args.get(1).share() }
+        var ty_v = ms_gp(ev.share(), "type")
+        if ty_v.tag() != TAG_STR {
+            return st
+        }
+        var ty = ty_v.as_str()
+        if ty == "model/selection" {
+            var ev_data = ms_gp(ev, "data")
+            if ms_same_selection(ms_gp(st.share(), "pending"), ev_data.share()) {
+                return st
+            }
+            var out = JsVal.of_object()
+            out.set_str("lastUsed", ms_gp(st, "lastUsed"))
+            out.set_str("pending", ev_data)
+            return out
+        }
+        if ty != "request/header" {
+            return st
+        }
+        var header = ms_gp(ms_gp(ev, "data"), "header")
+        var last_used = ms_selection_of_header(header)
+        var old_pending = ms_gp(st.share(), "pending")
+        var pending = old_pending.share()
+        if ms_same_selection(old_pending.share(), last_used.share()) {
+            pending = JsVal.of_null()
+        }
+        var same_lu = ms_same_selection(ms_gp(st.share(), "lastUsed"), last_used.share())
+        var same_p = false
+        if pending.tag() == TAG_NULL && old_pending.tag() == TAG_NULL {
+            same_p = true
+        } else if pending.tag() == TAG_OBJECT && old_pending.tag() == TAG_OBJECT {
+            same_p = pending.weak_identity_key() == old_pending.weak_identity_key()
+        }
+        if same_lu && same_p {
+            return st
+        }
+        var out = JsVal.of_object()
+        out.set_str("lastUsed", last_used)
+        out.set_str("pending", pending)
+        return out
+    }
+    if op == "view" {
+        var st = JsVal.of_undefined()
+        if args.len() > 0 { st = args.get(0).share() }
+        var lu = ms_gp(st.share(), "lastUsed")
+        var p = ms_gp(st, "pending")
+        var next_v = p.share()
+        if p.tag() == TAG_NULL || p.tag() == TAG_UNDEFINED {
+            next_v = lu.share()
+        }
+        var out = JsVal.of_object()
+        out.set_str("lastUsed", lu)
+        out.set_str("next", next_v)
+        return out
+    }
+    if op == "model_current" {
+        var recorded = ms_recorded_of(state.share())
+        if recorded.tag() != TAG_NULL {
+            return ms_clone_selection(recorded)
+        }
+        var opts = ms_gp(state, "options")
+        var prov_v = ms_gp(opts.share(), "provider")
+        var model_v = ms_gp(opts.share(), "model")
+        var prov_s = ms_str_opt(prov_v)
+        var model_s = ms_str_opt(model_v)
+        if prov_s.len() > 0 && model_s.len() > 0 {
+            return ms_to_selection(prov_s, model_s, ms_gp(opts, "reasoningEffort"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "model_select" {
+        var sel = JsVal.of_undefined()
+        if args.len() > 0 { sel = args.get(0).share() }
+        var recorded = ms_recorded_of(state.share())
+        if ms_same_selection(recorded, sel.share()) {
+            return JsVal.of_undefined()
+        }
+        var session = ms_gp(state, "session")
+        var prov = ms_str_opt(ms_gp(sel.share(), "provider"))
+        var model = ms_str_opt(ms_gp(sel.share(), "model"))
+        var eff = ms_gp(sel, "reasoningEffort")
+        var _a = ms_call_2(ms_gp(session.share(), "append"), session, JsVal.of_str("model/selection"), ms_to_selection(prov, model, eff))
+        return JsVal.of_undefined()
+    }
+    if op == "on_pre_step" {
+        var payload = JsVal.of_undefined()
+        var next_fn = JsVal.of_undefined()
+        if args.len() > 0 { payload = args.get(0).share() }
+        if args.len() > 1 { next_fn = args.get(1).share() }
+        var next_p = promise_resolve(ms_call_0(next_fn, JsVal.of_undefined()))
+        var box = JsVal.of_object()
+        box.set_str("payload", payload)
+        return promise_then(next_p, ms_mk_cb("pre_step_after", box), JsVal.of_undefined())
+    }
+    if op == "pre_step_after" {
+        var decision = JsVal.of_undefined()
+        if args.len() > 0 { decision = args.get(0).share() }
+        var payload = ms_gp(state, "payload")
+        var dkind = ms_gp(decision.share(), "kind")
+        if dkind.tag() == TAG_STR && dkind.as_str() == "reject" {
+            return decision
+        }
+        var sig = ms_gp(payload.share(), "signal")
+        var aborted_v = ms_gp(sig, "aborted")
+        if aborted_v.tag() == TAG_BOOL && aborted_v.as_bool() {
+            return decision
+        }
+        var dmsgs = ms_gp(decision.share(), "messages")
+        var pmsgs = ms_gp(payload.share(), "messages")
+        var step_v = ms_gp(payload.share(), "step")
+        var d_len = 0
+        if dmsgs.tag() == TAG_ARRAY { d_len = dmsgs.arr_len() }
+        var p_len = 0
+        if pmsgs.tag() == TAG_ARRAY { p_len = pmsgs.arr_len() }
+        var step_is_1 = step_v.tag() == TAG_INT && step_v.as_int() == 1
+        if d_len == 0 && (step_is_1 || p_len > 0) {
+            return decision
+        }
+        var agent = ms_gp(payload.share(), "agent")
+        var session = ms_gp(agent, "session")
+        var hdr = ms_call_0(ms_gp(session.share(), "requestHeader"), session)
+        var previous = ms_gp(hdr, "config")
+        if previous.tag() == TAG_UNDEFINED || previous.tag() == TAG_NULL {
+            return decision
+        }
+        var msel = ms_gp(payload, "modelSelection")
+        if ms_str_opt(ms_gp(msel.share(), "provider")) == ms_str_opt(ms_gp(previous.share(), "provider")) && ms_str_opt(ms_gp(msel.share(), "model")) == ms_str_opt(ms_gp(previous.share(), "model")) {
+            return decision
+        }
+        var new_msgs = JsVal.of_array()
+        var mi = 0
+        while mi < d_len {
+            new_msgs.arr_push(dmsgs.arr_get(mi))
+            mi = mi + 1
+        }
+        new_msgs.arr_push(ms_switch_notice(previous, msel))
+        var out = JsVal.of_object()
+        var ks = decision.own_enumerable_string_keys()
+        var ki = 0
+        while ki < ks.len() {
+            var k = ks.get(ki).clone()
+            out.set_str(k.clone(), decision.get_str(k))
+            ki = ki + 1
+        }
+        out.set_str("messages", new_msgs)
+        return out
+    }
+    return JsVal.of_undefined()
+}
+
+type ModelSelCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ms_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ModelSelCb {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+/// Durable model-selection projection (`modelSelectionProjectionDefinition`).
+pub fn model_selection_projection_definition() JsVal {
+    var empty = JsVal.of_object()
+    var state_schema = JsVal.of_object()
+    state_schema.set_str("parse", ms_mk_cb("parse_state", empty.share()))
+    var view_schema = JsVal.of_object()
+    view_schema.set_str("parse", ms_mk_cb("parse_view", empty.share()))
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", view_schema)
+    wire.set_str("view", ms_mk_cb("view", empty.share()))
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("modelSelection"))
+    def.set_str("stateVersion", JsVal.of_int(3))
+    def.set_str("stateSchema", state_schema)
+    def.set_str("init", ms_mk_cb("init", empty.share()))
+    def.set_str("apply", ms_mk_cb("apply", empty))
+    def.set_str("wire", wire)
+    return def
+}
+
+/// Read and record one Agent's model choices without resolving adapter defaults (`AgentModel`).
+pub type AgentModel {
+    pub js_val JsVal
+
+    static fn create(read_state JsVal, session JsVal, options JsVal) AgentModel {
+        var st = JsVal.of_object()
+        st.set_str("readState", read_state)
+        st.set_str("session", session)
+        st.set_str("options", options)
+        var obj = JsVal.of_object()
+        obj.set_str("current", ms_mk_cb("model_current", st.share()))
+        obj.set_str("select", ms_mk_cb("model_select", st))
+        return AgentModel { js_val: obj }
+    }
+}
+
+/// Install the prepended model-switch notice listener in the Agent's setup scope.
+pub fn install_model_selection(agent_ctx Context) JsVal {
+    var ctx_js = agent_ctx.js_val
+    var on_fn = ms_gp(ctx_js.share(), "on")
+    var opts = JsVal.of_object()
+    opts.set_str("prepend", JsVal.of_bool(true))
+    return ms_call_3(on_fn, ctx_js, JsVal.of_str("agent/pre-step"), ms_mk_cb("on_pre_step", JsVal.of_object()), opts)
+}

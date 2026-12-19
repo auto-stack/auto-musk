@@ -1,0 +1,286 @@
+// Pure Auto `@deepseek-ai/dsh-agent/dispatch` mirrored from
+// `packages/core/agent/src/dispatch.ts`
+// (blob 03fd952ac554c3ce4cc6dd94252195e8304f6d46) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_scope.index.scope_target
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+
+/// Type marker for `AgentSubjectEvent`.
+pub type AgentSubjectEvent {
+    pub name Str
+}
+
+/// Type marker for `AgentEventDispatch`.
+pub type AgentEventDispatch {
+    pub tag int
+}
+
+fn dp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn dp_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn dp_is_obj_like(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_OBJECT || t == TAG_ARRAY || t == TAG_FUNC
+}
+
+fn dp_ctx_root_id_of(ctx_js JsVal) int {
+    var refl_js = dp_gp(ctx_js.share(), "reflect")
+    if is_nullable(refl_js) {
+        return 0
+    }
+    var rid_v = dp_gp(refl_js, "_root_id")
+    if rid_v.tag() == TAG_INT {
+        return rid_v.as_int()
+    }
+    return 0
+}
+
+fn dp_ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: dp_ctx_root_id_of(ctx_js)
+    }
+}
+
+fn dp_err_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_UNDEFINED { return "undefined" }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_INT { return js_number_to_string(v.as_int().to(f64)) }
+    if t == TAG_FLOAT { return js_number_to_string(v.as_f64()) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_NAN { return "NaN" }
+    if t == TAG_POS_INF { return "Infinity" }
+    if t == TAG_NEG_INF { return "-Infinity" }
+    if t == TAG_OBJECT {
+        var name_v = dp_gp(v.share(), "name")
+        var msg_v = dp_gp(v, "message")
+        var name_s = "Error"
+        if name_v.tag() == TAG_STR { name_s = name_v.as_str() }
+        var msg_s = ""
+        if msg_v.tag() == TAG_STR { msg_s = msg_v.as_str() }
+        if msg_s == "" { return name_s }
+        if name_s == "" { return msg_s }
+        return name_s + ": " + msg_s
+    }
+    return "[object Object]"
+}
+
+fn dp_log_warn(ctx_js JsVal, msg Str) void {
+    var logger = dp_gp(ctx_js.share(), "logger")
+    if dp_is_obj_like(logger.share()) {
+        var warn_fn = dp_gp(logger.share(), "warn")
+        if warn_fn.tag() == TAG_FUNC {
+            var _r = dp_call_1(warn_fn, logger, JsVal.of_str(msg))
+        }
+    }
+}
+
+fn dp_fuse(agent JsVal, payload JsVal) JsVal {
+    var out = JsVal.of_object()
+    if !is_nullable(payload.share()) && payload.tag() == TAG_OBJECT {
+        var ks = payload.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            out.set_str(k.clone(), payload.get_str(k))
+            i = i + 1
+        }
+    }
+    out.set_str("agent", agent)
+    return out
+}
+
+fn dp_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 3, false, JsVal.of_undefined(), DispatchCb { op: op, state: state })
+}
+
+fn dp_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "emit" {
+        var ctx_js = dp_gp(state.share(), "ctx")
+        var agent = dp_gp(state.share(), "agent")
+        var carrier = dp_gp(state, "carrier")
+        var name = ""
+        var payload = JsVal.of_object()
+        if args.len() > 0 { name = args.get(0).as_str() }
+        if args.len() > 1 { payload = args.get(1).share() }
+        var fused = dp_fuse(agent, payload)
+        var dargs = List<JsVal>.new()
+        dargs.push(carrier)
+        dargs.push(JsVal.of_str(name.clone()))
+        dargs.push(fused.share())
+        var ev_svc = EventsService.from_ctx(dp_ctx_of_js(ctx_js.share()))
+        var cbs = ev_svc.dispatch("emit", dargs)
+        if cbs.tag() == TAG_ARRAY {
+            var i = 0
+            while i < cbs.arr_len() {
+                var cb = cbs.arr_get(i)
+                var threw = false
+                var err_s = ""
+                var returned = JsVal.of_undefined()
+                try {
+                    var cargs = List<JsVal>.new()
+                    cargs.push(fused.share())
+                    returned = proxy_apply(cb, JsVal.of_undefined(), cargs)
+                } catch m {
+                    threw = true
+                    err_s = dp_err_str(take_thrown_val(m))
+                }
+                if threw {
+                    dp_log_warn(ctx_js.share(), "agent event \"" + name + "\" listener threw: " + err_s)
+                } else {
+                    var rst = JsVal.of_object()
+                    rst.set_str("ctx", ctx_js.share())
+                    rst.set_str("name", JsVal.of_str(name.clone()))
+                    var _p = promise_then(promise_resolve(returned), JsVal.of_undefined(), dp_mk_cb("on_reject", rst))
+                }
+                i = i + 1
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_reject" {
+        var e = JsVal.of_undefined()
+        if args.len() > 0 { e = args.get(0).share() }
+        dp_log_warn(dp_gp(state.share(), "ctx"), "agent event \"" + dp_gp(state, "name").as_str() + "\" listener rejected: " + dp_err_str(e))
+        return JsVal.of_undefined()
+    }
+    if op == "serial" {
+        var ctx_js = dp_gp(state.share(), "ctx")
+        var agent = dp_gp(state.share(), "agent")
+        var carrier = dp_gp(state, "carrier")
+        var name = ""
+        var payload = JsVal.of_object()
+        if args.len() > 0 { name = args.get(0).as_str() }
+        if args.len() > 1 { payload = args.get(1).share() }
+        var dargs = List<JsVal>.new()
+        dargs.push(carrier)
+        dargs.push(JsVal.of_str(name))
+        dargs.push(dp_fuse(agent, payload))
+        var ev_svc = EventsService.from_ctx(dp_ctx_of_js(ctx_js))
+        return promise_resolve(ev_svc.serial(dargs))
+    }
+    if op == "waterfall" {
+        var ctx_js = dp_gp(state.share(), "ctx")
+        var agent = dp_gp(state.share(), "agent")
+        var carrier = dp_gp(state, "carrier")
+        var name = ""
+        var payload = JsVal.of_object()
+        if args.len() > 0 { name = args.get(0).as_str() }
+        if args.len() > 1 { payload = args.get(1).share() }
+        var dargs = List<JsVal>.new()
+        dargs.push(carrier)
+        dargs.push(JsVal.of_str(name))
+        dargs.push(dp_fuse(agent, payload))
+        var k = 2
+        while k < args.len() {
+            var rv = args.get(k).share()
+            dargs.push(rv.move)
+            k = k + 1
+        }
+        var ev_svc = EventsService.from_ctx(dp_ctx_of_js(ctx_js))
+        return ev_svc.waterfall(dargs)
+    }
+    return JsVal.of_undefined()
+}
+
+type DispatchCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return dp_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DispatchCb {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+/// Build the fused scope carrier for one agent subject.
+pub fn agent_carrier(agent JsVal) JsVal {
+    return scope_target(agent.share(), agent)
+}
+
+/// Build a dispatcher coupling the agent subject to its scope carrier.
+pub fn agent_events(ctx Context, agent JsVal, carrier JsVal) JsVal {
+    var eff_carrier = carrier
+    if eff_carrier.tag() == TAG_UNDEFINED {
+        eff_carrier = agent_carrier(agent.share())
+    }
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.js_val)
+    st.set_str("agent", agent)
+    st.set_str("carrier", eff_carrier)
+    var out = JsVal.of_object()
+    out.set_str("emit", dp_mk_cb("emit", st.share()))
+    out.set_str("serial", dp_mk_cb("serial", st.share()))
+    out.set_str("waterfall", dp_mk_cb("waterfall", st))
+    return out
+}
+
+/// Emit one contained agent notification without retaining a dispatcher.
+pub fn emit_agent_event(ctx Context, agent JsVal, name Str, payload JsVal) void {
+    var disp = agent_events(ctx, agent, JsVal.of_undefined())
+    var emit_fn = dp_gp(disp.share(), "emit")
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str(name))
+    a.push(payload.move)
+    var _r = proxy_apply(emit_fn, disp, a)
+}
+
+/// Build the prompt assembly context with agent and scope set together.
+pub fn assemble_context_for(agent JsVal, signal JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("agent", agent.share())
+    out.set_str("scope", agent)
+    if signal.tag() != TAG_UNDEFINED {
+        out.set_str("signal", signal)
+    }
+    return out
+}

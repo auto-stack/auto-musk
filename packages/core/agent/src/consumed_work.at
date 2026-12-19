@@ -1,0 +1,148 @@
+// Pure Auto `@deepseek-ai/dsh-agent/consumed-work` mirrored from
+// `packages/core/agent/src/consumed-work.ts`
+// (blob 55da0dbb5e716a68a664a5d8f1ac89f66f83232c) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FLOAT int = 13
+
+/// How one agent log accounts for the work it consumed (`ConsumedWork`).
+pub type ConsumedWork {
+    pub dropped_unrun bool
+}
+
+fn cw_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cw_turn_i64(v JsVal) i64 {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(i64)
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64().to(i64)
+    }
+    return 0i64
+}
+
+fn cw_accounts_for_claim(reason JsVal) bool {
+    var kind = cw_gp(reason, "kind")
+    if kind.tag() == TAG_STR && kind.as_str() == "completed" {
+        return false
+    }
+    return true
+}
+
+/// Fold one agent log (or owned suffix) into its account of consumed work.
+pub fn fold_consumed_work(events JsVal) JsVal {
+    var stepped = List<i64>.new()
+    var claimed = List<i64>.new()
+    var has_open = false
+    var open_turn = 0i64
+    var end_ev = JsVal.of_undefined()
+    var dropped_unrun = false
+
+    var n = events.arr_len()
+    var i = 0
+    while i < n {
+        var ev = events.arr_get(i)
+        var ty_v = cw_gp(ev.share(), "type")
+        if ty_v.tag() == TAG_STR {
+            var ty = ty_v.as_str()
+            var data = cw_gp(ev.share(), "data")
+            if ty == "turn/start" {
+                has_open = true
+                open_turn = cw_turn_i64(cw_gp(data, "turn"))
+            } else if ty == "step/start" {
+                var st_t = cw_turn_i64(cw_gp(data, "turn"))
+                var found_st = false
+                var sj = 0
+                while sj < stepped.len() {
+                    if stepped.get(sj) == st_t {
+                        found_st = true
+                        break
+                    }
+                    sj = sj + 1
+                }
+                if !found_st {
+                    stepped.push(st_t)
+                }
+            } else if ty == "agent/inbox/spliced" {
+                var rem_v = cw_gp(data.share(), "removedCount")
+                if rem_v.tag() != TAG_UNDEFINED {
+                    var out_v = cw_gp(data.share(), "outcome")
+                    if out_v.tag() == TAG_STR && out_v.as_str() == "canceled" {
+                        var ins = cw_gp(data, "inserted")
+                        var ins_len = 0
+                        if ins.tag() == TAG_ARRAY {
+                            ins_len = ins.arr_len()
+                        }
+                        if ins_len == 0 {
+                            dropped_unrun = true
+                        }
+                    } else if has_open {
+                        var found_cl = false
+                        var cj = 0
+                        while cj < claimed.len() {
+                            if claimed.get(cj) == open_turn {
+                                found_cl = true
+                                break
+                            }
+                            cj = cj + 1
+                        }
+                        if !found_cl {
+                            claimed.push(open_turn)
+                        }
+                    }
+                }
+            } else if ty == "turn/end" {
+                var end_t = cw_turn_i64(cw_gp(data.share(), "turn"))
+                var reason = cw_gp(data, "reason")
+                has_open = false
+                var had_stepped = false
+                var si = 0
+                while si < stepped.len() {
+                    if stepped.get(si) == end_t {
+                        var _rs = stepped.remove(si)
+                        had_stepped = true
+                        break
+                    }
+                    si = si + 1
+                }
+                var had_claimed = false
+                var ci = 0
+                while ci < claimed.len() {
+                    if claimed.get(ci) == end_t {
+                        var _rc = claimed.remove(ci)
+                        had_claimed = true
+                        break
+                    }
+                    ci = ci + 1
+                }
+                if had_stepped || (had_claimed && cw_accounts_for_claim(reason)) {
+                    end_ev = ev
+                    dropped_unrun = false
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    var out = JsVal.of_object()
+    if end_ev.tag() != TAG_UNDEFINED {
+        out.set_str("end", end_ev)
+    }
+    out.set_str("droppedUnrun", JsVal.of_bool(dropped_unrun))
+    return out
+}

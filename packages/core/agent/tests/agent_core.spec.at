@@ -1,0 +1,735 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/agent-core.ts` (PLAN-055).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_llm.index.create_user_message
+use dsh_llm.index.reasoning_effort_id
+use dsh_agent.consumed_work.fold_consumed_work
+use dsh_agent.archive_admission.install_turn_archive_admission
+use dsh_agent.dispatch.agent_carrier
+use dsh_agent.dispatch.agent_events
+use dsh_agent.dispatch.assemble_context_for
+use dsh_agent.dispatch.emit_agent_event
+use dsh_agent.projection.turn_boundary_projection_definition
+use dsh_agent.model_selection.AgentModel
+use dsh_agent.model_selection.install_model_selection
+use dsh_agent.model_selection.model_selection_projection_definition
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn await_val(p JsVal) JsVal {
+    var p2 = promise_then(p, JsVal.of_undefined(), JsVal.of_undefined())
+    drain_microtasks()
+    return promise_value(p2)
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    say("TRACE|" + js_json_stringify(rec))
+}
+
+fn mk_msg(text Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array()
+    content.arr_push(b)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var init_obj = JsVal.of_object()
+    init_obj.set_str("content", content)
+    init_obj.set_str("source", src)
+    return create_user_message(init_obj)
+}
+
+fn mk_ev(ty Str, seq int, time int, data JsVal) JsVal {
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str(ty))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("time", JsVal.of_int(time))
+    ev.set_str("data", data)
+    return ev
+}
+
+fn mk_turn_data(turn int) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("turn", JsVal.of_int(turn))
+    return d
+}
+
+fn mk_step_data(turn int, step int) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("turn", JsVal.of_int(turn))
+    d.set_str("step", JsVal.of_int(step))
+    return d
+}
+
+fn mk_turn_end_data(turn int, reason JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("turn", JsVal.of_int(turn))
+    d.set_str("reason", reason)
+    return d
+}
+
+fn mk_reason_kind(kind Str) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("kind", JsVal.of_str(kind))
+    return r
+}
+
+fn mk_splice_data(rem int, inserted JsVal, outcome Str) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("target", JsVal.of_str("next-turn"))
+    d.set_str("start", JsVal.of_int(0))
+    d.set_str("removedCount", JsVal.of_int(rem))
+    d.set_str("inserted", inserted)
+    if outcome.len() > 0 {
+        d.set_str("outcome", JsVal.of_str(outcome))
+    }
+    return d
+}
+
+fn turn_of_end(res JsVal) JsVal {
+    var end_ev = gp(res, "end")
+    if end_ev.tag() == TAG_UNDEFINED || end_ev.tag() == TAG_NULL {
+        return JsVal.of_null()
+    }
+    var data = gp(end_ev, "data")
+    var t = gp(data, "turn")
+    if t.tag() == TAG_UNDEFINED {
+        return JsVal.of_null()
+    }
+    return t
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 2, false, JsVal.of_undefined(), SpecCb { op: op, state: state })
+}
+
+fn spec_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "lookup_agent" {
+        var sid = ""
+        if args.len() > 0 { sid = args.get(0).as_str() }
+        return gp(state, sid)
+    }
+    if op == "record_cancel" {
+        if args.len() > 0 {
+            state.arr_push(args.get(0).share())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "probe_activity" {
+        var next_fn = JsVal.of_undefined()
+        if args.len() > 1 { next_fn = args.get(1).share() }
+        var p = promise_resolve(call_0(next_fn, JsVal.of_undefined()))
+        return promise_then(p, mk_cb("probe_activity_after", state), JsVal.of_undefined())
+    }
+    if op == "probe_activity_after" {
+        var rest = JsVal.of_array()
+        if args.len() > 0 { rest = args.get(0).share() }
+        var out = JsVal.of_array()
+        var i = 0
+        while i < rest.arr_len() {
+            out.arr_push(rest.arr_get(i))
+            i = i + 1
+        }
+        var probe = JsVal.of_object()
+        probe.set_str("kind", JsVal.of_str("probe"))
+        out.arr_push(probe)
+        return out
+    }
+    if op == "empty_arr" {
+        return promise_resolve(JsVal.of_array())
+    }
+    if op == "log_warn" {
+        if args.len() > 0 {
+            state.arr_push(JsVal.of_str(args.get(0).as_str()))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "listener_sync_throw" {
+        var seen = gp(state.share(), "seen")
+        var fake = gp(state, "fake")
+        var payload = JsVal.of_undefined()
+        if args.len() > 0 { payload = args.get(0).share() }
+        var same = gp(payload.share(), "agent").weak_identity_key() == fake.weak_identity_key()
+        var same_s = "false"
+        if same { same_s = "true" }
+        var lbl = gp(payload, "label").as_str()
+        seen.arr_push(JsVal.of_str("l1:" + same_s + ":" + lbl))
+        throw_plain_error("Error", "boom-sync")
+        return JsVal.of_undefined()
+    }
+    if op == "listener_async_reject" {
+        var seen = gp(state.share(), "seen")
+        var fake = gp(state, "fake")
+        var payload = JsVal.of_undefined()
+        if args.len() > 0 { payload = args.get(0).share() }
+        var same = gp(payload.share(), "agent").weak_identity_key() == fake.weak_identity_key()
+        var same_s = "false"
+        if same { same_s = "true" }
+        var lbl = gp(payload, "label").as_str()
+        seen.arr_push(JsVal.of_str("l2:" + same_s + ":" + lbl))
+        return promise_then(promise_resolve(JsVal.of_undefined()), mk_cb("throw_err", JsVal.of_str("boom-async")), JsVal.of_undefined())
+    }
+    if op == "throw_err" {
+        throw_plain_error("Error", state.as_str())
+        return JsVal.of_undefined()
+    }
+    if op == "wf_add" {
+        var payload = JsVal.of_undefined()
+        var next_fn = JsVal.of_undefined()
+        if args.len() > 0 { payload = args.get(0).share() }
+        if args.len() > 1 { next_fn = args.get(1).share() }
+        var v = gp(payload, "v")
+        var p = promise_resolve(call_0(next_fn, JsVal.of_undefined()))
+        return promise_then(p, mk_cb("wf_add_after", v), JsVal.of_undefined())
+    }
+    if op == "wf_add_after" {
+        var r = 0
+        if args.len() > 0 { r = args.get(0).as_int() }
+        return JsVal.of_int(r + state.as_int())
+    }
+    if op == "ret_int" {
+        return promise_resolve(state)
+    }
+    if op == "read_proj_state" {
+        return gp(state, "proj")
+    }
+    if op == "session_append" {
+        var ty = ""
+        var data = JsVal.of_undefined()
+        if args.len() > 0 { ty = args.get(0).as_str() }
+        if args.len() > 1 { data = args.get(1).share() }
+        var appended = gp(state.share(), "appended")
+        var item = JsVal.of_object()
+        item.set_str("type", JsVal.of_str(ty.clone()))
+        item.set_str("data", data.share())
+        var idx = appended.arr_len()
+        appended.arr_push(item)
+        var def = model_selection_projection_definition()
+        var apply_fn = gp(def, "apply")
+        var cur = gp(state.share(), "proj")
+        var next_st = call_2(apply_fn, JsVal.of_undefined(), cur, mk_ev(ty, idx, 1, data))
+        state.set_str("proj", next_st)
+        return JsVal.of_undefined()
+    }
+    if op == "session_req_hdr" {
+        var cfg = JsVal.of_object()
+        cfg.set_str("provider", JsVal.of_str("alpha"))
+        cfg.set_str("model", JsVal.of_str("a0"))
+        var out = JsVal.of_object()
+        out.set_str("config", cfg)
+        return out
+    }
+    if op == "ret_enter" {
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("enter"))
+        out.set_str("messages", state)
+        out.set_str("startsRequestSeries", JsVal.of_bool(true))
+        return promise_resolve(out)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+fn case_1_v01_consumed_work_fold() void {
+    var c = "case_1_v01_consumed_work_fold"
+    var empty_res = fold_consumed_work(JsVal.of_array())
+
+    var stepped = JsVal.of_array()
+    stepped.arr_push(mk_ev("turn/start", 0, 1, mk_turn_data(1)))
+    stepped.arr_push(mk_ev("step/start", 1, 2, mk_step_data(1, 1)))
+    stepped.arr_push(mk_ev("turn/end", 2, 3, mk_turn_end_data(1, mk_reason_kind("completed"))))
+    var stepped_res = fold_consumed_work(stepped)
+
+    var failed = JsVal.of_array()
+    failed.arr_push(mk_ev("turn/start", 0, 1, mk_turn_data(1)))
+    failed.arr_push(mk_ev("step/start", 1, 2, mk_step_data(1, 1)))
+    failed.arr_push(mk_ev("turn/end", 2, 3, mk_turn_end_data(1, mk_reason_kind("completed"))))
+    failed.arr_push(mk_ev("turn/start", 3, 4, mk_turn_data(2)))
+    failed.arr_push(mk_ev("agent/inbox/spliced", 4, 5, mk_splice_data(1, JsVal.of_array(), "")))
+    var err_obj = JsVal.of_object()
+    err_obj.set_str("message", JsVal.of_str("ENOSPC"))
+    err_obj.set_str("code", JsVal.of_str("UNKNOWN"))
+    var err_reason = mk_reason_kind("error")
+    err_reason.set_str("error", err_obj)
+    failed.arr_push(mk_ev("turn/end", 5, 6, mk_turn_end_data(2, err_reason)))
+    var failed_res = fold_consumed_work(failed)
+
+    var emptied = JsVal.of_array()
+    emptied.arr_push(mk_ev("turn/start", 0, 1, mk_turn_data(1)))
+    emptied.arr_push(mk_ev("step/start", 1, 2, mk_step_data(1, 1)))
+    emptied.arr_push(mk_ev("turn/end", 2, 3, mk_turn_end_data(1, mk_reason_kind("completed"))))
+    emptied.arr_push(mk_ev("turn/start", 3, 4, mk_turn_data(2)))
+    emptied.arr_push(mk_ev("agent/inbox/spliced", 4, 5, mk_splice_data(1, JsVal.of_array(), "")))
+    emptied.arr_push(mk_ev("turn/end", 5, 6, mk_turn_end_data(2, mk_reason_kind("completed"))))
+    var emptied_res = fold_consumed_work(emptied)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("emptyHasEnd", JsVal.of_bool(empty_res.has_own(JsKey.str("end"))))
+    f1.set_str("emptyDropped", gp(empty_res, "droppedUnrun"))
+    f1.set_str("steppedTurn", turn_of_end(stepped_res.share()))
+    f1.set_str("steppedDropped", gp(stepped_res, "droppedUnrun"))
+    f1.set_str("failedClaimTurn", turn_of_end(failed_res))
+    f1.set_str("emptiedClaimTurn", turn_of_end(emptied_res))
+    emit_trace(c, 1, "stepped_and_claims", f1)
+
+    var dropped = JsVal.of_array()
+    dropped.arr_push(mk_ev("turn/start", 0, 1, mk_turn_data(1)))
+    dropped.arr_push(mk_ev("step/start", 1, 2, mk_step_data(1, 1)))
+    dropped.arr_push(mk_ev("turn/end", 2, 3, mk_turn_end_data(1, mk_reason_kind("completed"))))
+    dropped.arr_push(mk_ev("agent/inbox/spliced", 3, 4, mk_splice_data(1, JsVal.of_array(), "canceled")))
+    var dropped_res = fold_consumed_work(dropped)
+
+    var ins = JsVal.of_array()
+    ins.arr_push(mk_msg("r"))
+    var replaced = JsVal.of_array()
+    replaced.arr_push(mk_ev("turn/start", 0, 1, mk_turn_data(1)))
+    replaced.arr_push(mk_ev("step/start", 1, 2, mk_step_data(1, 1)))
+    replaced.arr_push(mk_ev("turn/end", 2, 3, mk_turn_end_data(1, mk_reason_kind("completed"))))
+    replaced.arr_push(mk_ev("agent/inbox/spliced", 3, 4, mk_splice_data(1, ins, "canceled")))
+    var replaced_res = fold_consumed_work(replaced)
+
+    var absorbed = JsVal.of_array()
+    absorbed.arr_push(mk_ev("turn/start", 0, 1, mk_turn_data(1)))
+    absorbed.arr_push(mk_ev("step/start", 1, 2, mk_step_data(1, 1)))
+    absorbed.arr_push(mk_ev("turn/end", 2, 3, mk_turn_end_data(1, mk_reason_kind("completed"))))
+    absorbed.arr_push(mk_ev("agent/inbox/spliced", 3, 4, mk_splice_data(1, JsVal.of_array(), "canceled")))
+    absorbed.arr_push(mk_ev("turn/start", 4, 5, mk_turn_data(2)))
+    absorbed.arr_push(mk_ev("step/start", 5, 6, mk_step_data(2, 1)))
+    absorbed.arr_push(mk_ev("turn/end", 6, 7, mk_turn_end_data(2, mk_reason_kind("completed"))))
+    var absorbed_res = fold_consumed_work(absorbed)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("droppedTurn", turn_of_end(dropped_res.share()))
+    f2.set_str("droppedUnrun", gp(dropped_res, "droppedUnrun"))
+    f2.set_str("replacedDropped", gp(replaced_res, "droppedUnrun"))
+    f2.set_str("absorbedTurn", turn_of_end(absorbed_res.share()))
+    f2.set_str("absorbedDropped", gp(absorbed_res, "droppedUnrun"))
+    emit_trace(c, 2, "canceled_and_absorbed", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_archive_admission_and_dispatch() void {
+    var c = "case_2_v02_archive_admission_and_dispatch"
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var cancels = JsVal.of_array()
+    var busy = JsVal.of_object()
+    busy.set_str("status", JsVal.of_str("running"))
+    busy.set_str("cancel", mk_cb("record_cancel", cancels.share()))
+    var idle = JsVal.of_object()
+    idle.set_str("status", JsVal.of_str("idle"))
+    idle.set_str("cancel", mk_cb("record_cancel", cancels.share()))
+    var agents = JsVal.of_object()
+    agents.set_str("busy", busy)
+    agents.set_str("idle", idle)
+    install_turn_archive_admission(ctx, mk_cb("lookup_agent", agents))
+
+    var on_fn = gp(ctx_js.share(), "on")
+    var _u = call_2(on_fn, ctx_js.share(), JsVal.of_str("workspace/session-activity"), mk_cb("probe_activity", JsVal.of_object()))
+
+    var wf_fn = gp(ctx_js.share(), "waterfall")
+    var busy_req = JsVal.of_object()
+    busy_req.set_str("sessionId", JsVal.of_str("busy"))
+    var busy_act = await_val(call_3(wf_fn.share(), ctx_js.share(), JsVal.of_str("workspace/session-activity"), busy_req, mk_cb("empty_arr", JsVal.of_object())))
+
+    var idle_req = JsVal.of_object()
+    idle_req.set_str("sessionId", JsVal.of_str("idle"))
+    var idle_act = await_val(call_3(wf_fn, ctx_js.share(), JsVal.of_str("workspace/session-activity"), idle_req, mk_cb("empty_arr", JsVal.of_object())))
+
+    var par_fn = gp(ctx_js.share(), "parallel")
+    var stop_busy = JsVal.of_object()
+    stop_busy.set_str("sessionId", JsVal.of_str("busy"))
+    var _s1 = await_val(call_2(par_fn.share(), ctx_js.share(), JsVal.of_str("workspace/session-stop"), stop_busy))
+
+    var stop_idle = JsVal.of_object()
+    stop_idle.set_str("sessionId", JsVal.of_str("idle"))
+    var _s2 = await_val(call_2(par_fn, ctx_js, JsVal.of_str("workspace/session-stop"), stop_idle))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("busyAct", busy_act)
+    f1.set_str("idleAct", idle_act)
+    f1.set_str("cancels", cancels)
+    emit_trace(c, 1, "archive_admission", f1)
+
+    var dctx = Context.new()
+    var dctx_js = dctx.js_val.share()
+    var warnings = JsVal.of_array()
+    var logger = gp(dctx_js.share(), "logger")
+    var _ps = proxy_set(logger.share(), JsKey.str("warn"), mk_cb("log_warn", warnings.share()), logger)
+
+    var seen = JsVal.of_array()
+    var fake_agent = JsVal.of_object()
+    fake_agent.set_str("id", JsVal.of_str("a-1"))
+    var carrier = agent_carrier(fake_agent.share())
+    var lst_st = JsVal.of_object()
+    lst_st.set_str("seen", seen.share())
+    lst_st.set_str("fake", fake_agent.share())
+
+    var don_fn = gp(dctx_js.share(), "on")
+    var _d1 = call_2(don_fn.share(), dctx_js.share(), JsVal.of_str("agent/test"), mk_cb("listener_sync_throw", lst_st.share()))
+    var _d2 = call_2(don_fn.share(), dctx_js.share(), JsVal.of_str("agent/test"), mk_cb("listener_async_reject", lst_st))
+
+    var spoof = JsVal.of_object()
+    spoof.set_str("spoof", JsVal.of_bool(true))
+    var test_payload = JsVal.of_object()
+    test_payload.set_str("agent", spoof)
+    test_payload.set_str("label", JsVal.of_str("ok"))
+    var dctx_copy = Context { js_val: dctx_js.share(), root_id: dctx.root_id }
+    emit_agent_event(dctx, fake_agent.share(), "agent/test", test_payload)
+    drain_microtasks()
+    drain_microtasks()
+
+    var disp = agent_events(dctx_copy, fake_agent.share(), carrier)
+    var _d3 = call_2(don_fn, dctx_js, JsVal.of_str("agent/wf"), mk_cb("wf_add", JsVal.of_object()))
+    var wf_payload = JsVal.of_object()
+    wf_payload.set_str("v", JsVal.of_int(10))
+    var wf_out = await_val(call_3(gp(disp.share(), "waterfall"), disp, JsVal.of_str("agent/wf"), wf_payload, mk_cb("ret_int", JsVal.of_int(5))))
+
+    var ac_no_sig = assemble_context_for(fake_agent.share(), JsVal.of_undefined())
+    var ac_sig = assemble_context_for(fake_agent, JsVal.of_object())
+
+    var w0 = JsVal.of_null()
+    var w1 = JsVal.of_null()
+    if warnings.arr_len() > 0 { w0 = warnings.arr_get(0) }
+    if warnings.arr_len() > 1 { w1 = warnings.arr_get(1) }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("seen", seen)
+    f2.set_str("warnCount", JsVal.of_int(warnings.arr_len()))
+    f2.set_str("warn0", w0)
+    f2.set_str("warn1", w1)
+    f2.set_str("wfOut", wf_out)
+    f2.set_str("acNoSigHasSig", JsVal.of_bool(ac_no_sig.has_own(JsKey.str("signal"))))
+    f2.set_str("acSigHasSig", JsVal.of_bool(ac_sig.has_own(JsKey.str("signal"))))
+    f2.set_str("acSameScope", JsVal.of_bool(gp(ac_no_sig.share(), "agent").weak_identity_key() == gp(ac_no_sig, "scope").weak_identity_key()))
+    emit_trace(c, 2, "dispatch_and_assemble", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_turn_boundary_and_model_selection_projection() void {
+    var c = "case_3_v03_turn_boundary_and_model_selection_projection"
+    var tb = turn_boundary_projection_definition()
+    var tb_init = gp(tb.share(), "init")
+    var tb_apply = gp(tb.share(), "apply")
+    var tb_parse = gp(gp(tb.share(), "stateSchema"), "parse")
+
+    var s0 = call_0(tb_init, JsVal.of_undefined())
+    var s1 = call_2(tb_apply.share(), JsVal.of_undefined(), s0.share(), mk_ev("turn/start", 0, 1, mk_turn_data(1)))
+    var s2 = call_2(tb_apply.share(), JsVal.of_undefined(), s1.share(), mk_ev("step/start", 1, 2, mk_step_data(1, 1)))
+    var s3 = call_2(tb_apply.share(), JsVal.of_undefined(), s2.share(), mk_ev("step/end", 2, 3, mk_step_data(1, 1)))
+    var s4 = call_2(tb_apply, JsVal.of_undefined(), s3.share(), mk_ev("turn/end", 3, 4, mk_turn_end_data(1, mk_reason_kind("completed"))))
+    var parsed = call_1(tb_parse.share(), JsVal.of_undefined(), s4.share())
+
+    var bad_obj = JsVal.of_object()
+    bad_obj.set_str("openTurnStartSeq", JsVal.of_int(-1))
+    bad_obj.set_str("lastStepStartSeq", JsVal.of_null())
+    bad_obj.set_str("lastStepBoundary", JsVal.of_null())
+    bad_obj.set_str("lastTurn", JsVal.of_int(0))
+    var bad_threw = false
+    try {
+        var _p = call_1(tb_parse, JsVal.of_undefined(), bad_obj)
+    } catch m {
+        var _e = take_thrown_val(m)
+        bad_threw = true
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("key", gp(tb.share(), "key"))
+    f1.set_str("stateVersion", gp(tb, "stateVersion"))
+    f1.set_str("s0", s0)
+    f1.set_str("s1", s1)
+    f1.set_str("s2", s2)
+    f1.set_str("s3", s3)
+    f1.set_str("s4", s4)
+    f1.set_str("parsed", parsed)
+    f1.set_str("badThrew", JsVal.of_bool(bad_threw))
+    emit_trace(c, 1, "turn_boundary_projection", f1)
+
+    var ms = model_selection_projection_definition()
+    var ms_init = gp(ms.share(), "init")
+    var ms_apply = gp(ms.share(), "apply")
+    var ms_view = gp(gp(ms.share(), "wire"), "view")
+
+    var m0 = call_0(ms_init, JsVal.of_undefined())
+    var sel_a = JsVal.of_object()
+    sel_a.set_str("provider", JsVal.of_str("alpha"))
+    sel_a.set_str("model", JsVal.of_str("a0"))
+    var sel_b = JsVal.of_object()
+    sel_b.set_str("provider", JsVal.of_str("beta"))
+    sel_b.set_str("model", JsVal.of_str("b1"))
+    sel_b.set_str("reasoningEffort", JsVal.of_str(reasoning_effort_id("high")))
+
+    var sel_b_copy = JsVal.of_object()
+    sel_b_copy.set_str("provider", JsVal.of_str("beta"))
+    sel_b_copy.set_str("model", JsVal.of_str("b1"))
+    sel_b_copy.set_str("reasoningEffort", JsVal.of_str(reasoning_effort_id("high")))
+
+    var m1 = call_2(ms_apply.share(), JsVal.of_undefined(), m0, mk_ev("model/selection", 0, 1, sel_b.share()))
+    var m1_dup = call_2(ms_apply.share(), JsVal.of_undefined(), m1.share(), mk_ev("model/selection", 1, 2, sel_b_copy.share()))
+    var m1_same = m1_dup.weak_identity_key() == m1.weak_identity_key()
+
+    var cfg_a_low = JsVal.of_object()
+    cfg_a_low.set_str("provider", JsVal.of_str("alpha"))
+    cfg_a_low.set_str("model", JsVal.of_str("a0"))
+    cfg_a_low.set_str("reasoningEffort", JsVal.of_str(reasoning_effort_id("low")))
+    var ad = JsVal.of_object()
+    ad.set_str("reasoningEffort", JsVal.of_bool(true))
+    var hdr2 = JsVal.of_object()
+    hdr2.set_str("config", cfg_a_low)
+    hdr2.set_str("adapterDefaults", ad)
+    var d2 = JsVal.of_object()
+    d2.set_str("header", hdr2)
+    d2.set_str("reason", JsVal.of_str("initial"))
+    var m2 = call_2(ms_apply.share(), JsVal.of_undefined(), m1, mk_ev("request/header", 2, 3, d2))
+
+    var hdr3 = JsVal.of_object()
+    hdr3.set_str("config", sel_b)
+    var d3 = JsVal.of_object()
+    d3.set_str("header", hdr3)
+    d3.set_str("reason", JsVal.of_str("initial"))
+    var m3 = call_2(ms_apply.share(), JsVal.of_undefined(), m2.share(), mk_ev("request/header", 3, 4, d3))
+
+    var hdr4 = JsVal.of_object()
+    hdr4.set_str("config", sel_b_copy)
+    var d4 = JsVal.of_object()
+    d4.set_str("header", hdr4)
+    d4.set_str("reason", JsVal.of_str("initial"))
+    var m3_dup = call_2(ms_apply, JsVal.of_undefined(), m3.share(), mk_ev("request/header", 4, 5, d4))
+    var m3_same = m3_dup.weak_identity_key() == m3.weak_identity_key()
+
+    var v2 = call_1(ms_view.share(), JsVal.of_undefined(), m2.share())
+    var v3 = call_1(ms_view, JsVal.of_undefined(), m3.share())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("key", gp(ms.share(), "key"))
+    f2.set_str("stateVersion", gp(ms, "stateVersion"))
+    f2.set_str("m1Same", JsVal.of_bool(m1_same))
+    f2.set_str("m2", m2)
+    f2.set_str("m3", m3)
+    f2.set_str("m3Same", JsVal.of_bool(m3_same))
+    f2.set_str("v2", v2)
+    f2.set_str("v3", v3)
+    emit_trace(c, 2, "model_selection_projection", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_agent_model_and_switch_notice() void {
+    var c = "case_4_v04_agent_model_and_switch_notice"
+    var init_proj = JsVal.of_object()
+    init_proj.set_str("lastUsed", JsVal.of_null())
+    init_proj.set_str("pending", JsVal.of_null())
+    var appended = JsVal.of_array()
+    var box = JsVal.of_object()
+    box.set_str("proj", init_proj)
+    box.set_str("appended", appended.share())
+
+    var session = JsVal.of_object()
+    session.set_str("append", mk_cb("session_append", box.share()))
+    session.set_str("requestHeader", mk_cb("session_req_hdr", JsVal.of_object()))
+
+    var opts = JsVal.of_object()
+    var model = AgentModel.create(mk_cb("read_proj_state", box), session.share(), opts.share())
+    var cur_fn = gp(model.js_val.share(), "current")
+    var sel_fn = gp(model.js_val.share(), "select")
+
+    var c0 = call_0(cur_fn.share(), model.js_val.share())
+    opts.set_str("provider", JsVal.of_str("alpha"))
+    var c1 = call_0(cur_fn.share(), model.js_val.share())
+    opts.set_str("model", JsVal.of_str("a0"))
+    var c2 = call_0(cur_fn.share(), model.js_val.share())
+
+    var sel_b = JsVal.of_object()
+    sel_b.set_str("provider", JsVal.of_str("beta"))
+    sel_b.set_str("model", JsVal.of_str("b1"))
+    sel_b.set_str("reasoningEffort", JsVal.of_str(reasoning_effort_id("high")))
+    var _s1 = call_1(sel_fn.share(), model.js_val.share(), sel_b.share())
+    sel_b.set_str("model", JsVal.of_str("mutated"))
+    var c3 = call_0(cur_fn.share(), model.js_val.share())
+    c3.set_str("model", JsVal.of_str("also-mutated"))
+    var c4 = call_0(cur_fn, model.js_val.share())
+    var _s2 = call_1(sel_fn, model.js_val, c4.share())
+
+    var c0_out = JsVal.of_null()
+    if c0.tag() != TAG_UNDEFINED { c0_out = c0 }
+    var c1_out = JsVal.of_null()
+    if c1.tag() != TAG_UNDEFINED { c1_out = c1 }
+    var c2_out = JsVal.of_null()
+    if c2.tag() != TAG_UNDEFINED { c2_out = c2 }
+    var c4_out = JsVal.of_null()
+    if c4.tag() != TAG_UNDEFINED { c4_out = c4 }
+    var app0 = JsVal.of_null()
+    if appended.arr_len() > 0 { app0 = appended.arr_get(0) }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("c0", c0_out)
+    f1.set_str("c1", c1_out)
+    f1.set_str("c2", c2_out)
+    f1.set_str("c4", c4_out)
+    f1.set_str("appendedLen", JsVal.of_int(appended.arr_len()))
+    f1.set_str("appended0", app0)
+    emit_trace(c, 1, "agent_model_detached", f1)
+
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var _disp = install_model_selection(ctx)
+    var fake_agent = JsVal.of_object()
+    fake_agent.set_str("session", session)
+    var ctx2 = Context { js_val: ctx_js, root_id: ctx.root_id }
+    var ae = agent_events(ctx2, fake_agent, JsVal.of_undefined())
+    var wf = gp(ae.share(), "waterfall")
+
+    var msgs1 = JsVal.of_array()
+    msgs1.arr_push(mk_msg("hi"))
+    var msel1 = JsVal.of_object()
+    msel1.set_str("provider", JsVal.of_str("beta"))
+    msel1.set_str("model", JsVal.of_str("b1"))
+    var sig1 = JsVal.of_object()
+    sig1.set_str("aborted", JsVal.of_bool(false))
+    var p1 = JsVal.of_object()
+    p1.set_str("turn", JsVal.of_int(1))
+    p1.set_str("step", JsVal.of_int(2))
+    p1.set_str("messages", JsVal.of_array())
+    p1.set_str("signal", sig1)
+    p1.set_str("modelSelection", msel1)
+    var switched = await_val(call_3(wf.share(), ae.share(), JsVal.of_str("agent/pre-step"), p1, mk_cb("ret_enter", msgs1)))
+
+    var msgs2 = JsVal.of_array()
+    msgs2.arr_push(mk_msg("hi"))
+    var msel2 = JsVal.of_object()
+    msel2.set_str("provider", JsVal.of_str("alpha"))
+    msel2.set_str("model", JsVal.of_str("a0"))
+    msel2.set_str("reasoningEffort", JsVal.of_str("high"))
+    var sig2 = JsVal.of_object()
+    sig2.set_str("aborted", JsVal.of_bool(false))
+    var p2 = JsVal.of_object()
+    p2.set_str("turn", JsVal.of_int(1))
+    p2.set_str("step", JsVal.of_int(2))
+    p2.set_str("messages", JsVal.of_array())
+    p2.set_str("signal", sig2)
+    p2.set_str("modelSelection", msel2)
+    var effort_only = await_val(call_3(wf.share(), ae.share(), JsVal.of_str("agent/pre-step"), p2, mk_cb("ret_enter", msgs2)))
+
+    var msel3 = JsVal.of_object()
+    msel3.set_str("provider", JsVal.of_str("beta"))
+    msel3.set_str("model", JsVal.of_str("b1"))
+    var sig3 = JsVal.of_object()
+    sig3.set_str("aborted", JsVal.of_bool(false))
+    var p3 = JsVal.of_object()
+    p3.set_str("turn", JsVal.of_int(1))
+    p3.set_str("step", JsVal.of_int(1))
+    p3.set_str("messages", JsVal.of_array())
+    p3.set_str("signal", sig3)
+    p3.set_str("modelSelection", msel3)
+    var empty_step1 = await_val(call_3(wf, ae, JsVal.of_str("agent/pre-step"), p3, mk_cb("ret_enter", JsVal.of_array())))
+
+    var sw_msgs = gp(switched, "messages")
+    var notice_text = JsVal.of_null()
+    var notice_source = JsVal.of_null()
+    if sw_msgs.arr_len() > 1 {
+        var nm = sw_msgs.arr_get(1)
+        var nc = gp(nm.share(), "content")
+        if nc.arr_len() > 0 {
+            notice_text = gp(nc.arr_get(0), "text")
+        }
+        notice_source = gp(nm, "source")
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("switchedLen", JsVal.of_int(sw_msgs.arr_len()))
+    f2.set_str("noticeText", notice_text)
+    f2.set_str("noticeSource", notice_source)
+    f2.set_str("effortOnlyLen", JsVal.of_int(gp(effort_only, "messages").arr_len()))
+    f2.set_str("emptyStep1Len", JsVal.of_int(gp(empty_step1, "messages").arr_len()))
+    emit_trace(c, 2, "switch_notice_pre_step", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_consumed_work_fold()
+    case_2_v02_archive_admission_and_dispatch()
+    case_3_v03_turn_boundary_and_model_selection_projection()
+    case_4_v04_agent_model_and_switch_notice()
+    say("ALL_SPEC_PASS|4")
+    return 0
+}
