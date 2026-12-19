@@ -1,0 +1,1241 @@
+// Pure Auto dual-side differential spec for PLAN-048 (`@deepseek-ai/dsh-llm` index/runtime/adapter).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_timeout.index.create_abort_controller
+use dsh_llm.index.BlockAssembler
+use dsh_llm.index.CONTEXT_SUMMARY_MAX_CHARS
+use dsh_llm.index.INVALID_CREDENTIAL_CODE
+use dsh_llm.index.LlmRuntime
+use dsh_llm.index.assert_usable_api_key
+use dsh_llm.index.block_assembler_create
+use dsh_llm.index.call_config_equals
+use dsh_llm.index.create_assistant_message
+use dsh_llm.index.create_user_message
+use dsh_llm.index.is_agent_loop_request
+use dsh_llm.index.is_harness_error
+use dsh_llm.index.is_llm_error
+use dsh_llm.index.js_llm_adapter_proto
+use dsh_llm.index.js_llm_error_ctor
+use dsh_llm.index.js_llm_error_proto
+use dsh_llm.index.js_new_error
+use dsh_llm.index.llm_error_create
+use dsh_llm.index.llm_error_from_failure
+use dsh_llm.index.mark_agent_loop_request
+use dsh_llm.index.normalize_api_key
+use dsh_llm.index.provider_request_id
+use dsh_llm.index.reasoning_effort_id
+use dsh_llm.index.resolve_retry_policy
+use dsh_llm.index.tool_call_id
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    return proxy_get(obj.share(), JsKey.str(key), obj.share())
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    args.push(a2.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn json_quote(s Str) Str {
+    var out = "\""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "\"" {
+            out = out + "\\\""
+        } else if ch == "\\" {
+            out = out + "\\\\"
+        } else if ch == "\n" {
+            out = out + "\\n"
+        } else if ch == "\r" {
+            out = out + "\\r"
+        } else if ch == "\t" {
+            out = out + "\\t"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn bstr(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn emit_trace(c Str, step int, op Str, fields Str) void {
+    say("TRACE|{\"case\":" + json_quote(c) + ",\"step\":" + step.to(Str) + ",\"op\":" + json_quote(op) + "," + fields + "}")
+}
+
+fn str_arr_json(arr JsVal) Str {
+    var out = "["
+    var i = 0
+    var n = arr.arr_len()
+    while i < n {
+        if i > 0 { out = out + "," }
+        out = out + json_quote(arr.arr_get(i).as_str())
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn nested_str_arr_json(arr JsVal) Str {
+    var out = "["
+    var i = 0
+    var n = arr.arr_len()
+    while i < n {
+        if i > 0 { out = out + "," }
+        out = out + str_arr_json(arr.arr_get(i))
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn str_less(a Str, b Str) bool {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var na = ua.len()
+    var nb = ub.len()
+    var n = na
+    if nb < n { n = nb }
+    var i = 0
+    while i < n {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca < cb { return true }
+        if ca > cb { return false }
+        i = i + 1
+    }
+    return na < nb
+}
+
+fn str_list_sorted_json(keys List<Str>) Str {
+    var copy = List<Str>.new()
+    var i = 0
+    while i < keys.len() {
+        copy.push(keys.get(i).clone())
+        i = i + 1
+    }
+    var a = 0
+    while a < copy.len() {
+        var b = a + 1
+        while b < copy.len() {
+            var less_ab = str_less(copy.get(b).clone(), copy.get(a).clone())
+            if less_ab {
+                var tmp = copy.get(a).clone()
+                copy.set(a, copy.get(b).clone())
+                copy.set(b, tmp.move)
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    var out = "["
+    var j = 0
+    while j < copy.len() {
+        if j > 0 { out = out + "," }
+        out = out + json_quote(copy.get(j).clone())
+        j = j + 1
+    }
+    return out + "]"
+}
+
+fn await_p(p JsVal) JsVal {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    if st == 2 {
+        throw_js_val(promise_reason(p))
+    }
+    return promise_value(p)
+}
+
+fn err_code_of(f JsVal) Str {
+    try {
+        var _r = call_0(f, JsVal.of_undefined())
+    } catch m {
+        var e = take_thrown_val(m)
+        var c = gp(e, "code")
+        if c.tag() == TAG_STR { return c.as_str() }
+        return "NO_CODE"
+    }
+    return "DID_NOT_THROW"
+}
+
+fn err_msg_of(f JsVal) Str {
+    try {
+        var _r = call_0(f, JsVal.of_undefined())
+    } catch m {
+        var e = take_thrown_val(m)
+        var mv = gp(e, "message")
+        if mv.tag() == TAG_STR { return mv.as_str() }
+        return ""
+    }
+    return "DID_NOT_THROW"
+}
+
+fn async_err_code_of(p JsVal) Str {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    if st == 2 {
+        var e = promise_reason(p)
+        var c = gp(e, "code")
+        if c.tag() == TAG_STR { return c.as_str() }
+        return "NO_CODE"
+    }
+    return "DID_NOT_REJECT"
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_fn(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 1, false, JsVal.of_undefined(), SpecCb { op: op, state: state })
+}
+
+fn make_script_chunks() JsVal {
+    var c1 = JsVal.of_object()
+    c1.set_str("type", JsVal.of_str("text-delta"))
+    c1.set_str("index", JsVal.of_int(0))
+    c1.set_str("text", JsVal.of_str("ok"))
+    var r = JsVal.of_object()
+    r.set_str("kind", JsVal.of_str("stop"))
+    var c2 = JsVal.of_object()
+    c2.set_str("type", JsVal.of_str("finish"))
+    c2.set_str("reason", r)
+    var out = JsVal.of_array()
+    out.arr_push(c1)
+    out.arr_push(c2)
+    return out
+}
+
+fn make_recording_adapter(st JsVal) JsVal {
+    var ad = JsVal.of_object_with_proto(js_llm_adapter_proto())
+    ad.set_str("lastOptions", JsVal.of_undefined())
+    ad.set_str("stream", mk_fn("rec_stream", st))
+    return ad
+}
+
+fn make_throwing_adapter(err JsVal, policy JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("err", err)
+    st.set_str("policy", policy)
+    var ad = JsVal.of_object_with_proto(js_llm_adapter_proto())
+    if policy.tag() != 0 {
+        ad.set_str("providerRetryPolicy", mk_fn("throw_rp", st.share()))
+    }
+    ad.set_str("stream", mk_fn("throw_stream", st))
+    return ad
+}
+
+fn collect_stream(stream JsVal) JsVal {
+    var get_iter = proxy_get(stream.share(), JsKey.sym(sym_async_iterator()), stream.share())
+    var iter = call_0(get_iter, stream)
+    var next_fn = gp(iter.share(), "next")
+    var out = JsVal.of_array()
+    var done = false
+    while !done {
+        var res = await_p(call_0(next_fn.share(), iter.share()))
+        var dv = gp(res.share(), "done")
+        if dv.tag() == TAG_BOOL && dv.as_bool() {
+            done = true
+        } else {
+            out.arr_push(gp(res, "value"))
+        }
+    }
+    return out
+}
+
+fn dir_entry(prov Str, disp Str, ns Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("provider", JsVal.of_str(prov))
+    e.set_str("displayName", JsVal.of_str(disp))
+    e.set_str("settingsNs", JsVal.of_str(ns))
+    var sp = JsVal.of_array()
+    sp.arr_push(JsVal.of_str("providers"))
+    sp.arr_push(JsVal.of_str("openai"))
+    e.set_str("settingsPath", sp)
+    return e
+}
+
+fn make_setup() JsVal {
+    var ctx = Context.new()
+    var rt = LlmRuntime.create(ctx)
+    var box = JsVal.of_object()
+    box.set_str("ctx", ctx.js_val)
+    box.set_str("llm", rt.js_val)
+    return box
+}
+
+fn spec_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "rec_stream" {
+        var opts = args.get(0).share()
+        var _ok = proxy_set(_this_arg.share(), JsKey.str("lastOptions"), opts, _this_arg)
+        var box = JsVal.of_object()
+        box.set_str("chunks", make_script_chunks())
+        box.set_str("idx", JsVal.of_int(0))
+        var it = JsVal.of_object()
+        it.set_str("next", mk_fn("script_next", box))
+        var iterable = JsVal.of_object()
+        iterable.set_str("it", it.share())
+        var gi = mk_fn("ret_state_it", iterable.share())
+        var _k = sym_async_iterator()
+        iterable.set_prop(JsKey.sym(sym_async_iterator()), gi)
+        return iterable
+    }
+    if op == "ret_state_it" {
+        return gp(state, "it")
+    }
+    if op == "script_next" {
+        var idx = gp(state.share(), "idx").as_int()
+        var chunks = gp(state.share(), "chunks")
+        if idx >= chunks.arr_len() {
+            var r = JsVal.of_object()
+            r.set_str("done", JsVal.of_bool(true))
+            r.set_str("value", JsVal.of_undefined())
+            return promise_resolve(r)
+        }
+        state.set_str("idx", JsVal.of_int(idx + 1))
+        var r2 = JsVal.of_object()
+        r2.set_str("done", JsVal.of_bool(false))
+        r2.set_str("value", chunks.arr_get(idx))
+        return promise_resolve(r2)
+    }
+    if op == "throw_rp" {
+        return gp(state, "policy")
+    }
+    if op == "throw_stream" {
+        var it = JsVal.of_object()
+        it.set_str("next", mk_fn("throw_next", state))
+        var iterable = JsVal.of_object()
+        iterable.set_str("it", it)
+        iterable.set_prop(JsKey.sym(sym_async_iterator()), mk_fn("ret_state_it", iterable.share()))
+        return iterable
+    }
+    if op == "throw_next" {
+        return promise_reject(gp(state, "err"))
+    }
+    if op == "err_bad_status" {
+        var o = JsVal.of_object()
+        o.set_str("status", JsVal.of_int(42))
+        return llm_error_create(JsVal.of_str("busy"), JsVal.of_str("RATE_LIMIT"), o)
+    }
+    if op == "err_bad_retry" {
+        var o = JsVal.of_object()
+        o.set_str("providerRetryAfterMs", JsVal.of_nan())
+        return llm_error_create(JsVal.of_str("busy"), JsVal.of_str("RATE_LIMIT"), o)
+    }
+    if op == "err_bad_req_empty" {
+        var o = JsVal.of_object()
+        o.set_str("requestId", JsVal.of_str(provider_request_id("")))
+        return llm_error_create(JsVal.of_str("busy"), JsVal.of_str("RATE_LIMIT"), o)
+    }
+    if op == "err_bad_msg" {
+        return llm_error_create(JsVal.of_int(1), JsVal.of_str("RATE_LIMIT"), JsVal.of_undefined())
+    }
+    if op == "err_bad_code" {
+        return llm_error_create(JsVal.of_str("busy"), JsVal.of_int(1), JsVal.of_undefined())
+    }
+    if op == "err_bad_req_type" {
+        var o = JsVal.of_object()
+        o.set_str("requestId", JsVal.of_int(1))
+        return llm_error_create(JsVal.of_str("busy"), JsVal.of_str("RATE_LIMIT"), o)
+    }
+    if op == "api_blank" {
+        return JsVal.of_str(assert_usable_api_key("   ", "llm-deepseek", "DEEPSEEK_API_KEY"))
+    }
+    if op == "warn_spy" {
+        var msg = args.get(0).share()
+        var s = ""
+        if msg.tag() == TAG_STR {
+            s = msg.as_str()
+        } else {
+            var mv = gp(msg, "message")
+            if mv.tag() == TAG_STR { s = mv.as_str() }
+        }
+        gp(state, "warns").arr_push(JsVal.of_str(s))
+        return JsVal.of_undefined()
+    }
+    if op == "obs_providers" {
+        var listed = call_0(gp(gp(state.share(), "llm"), "listProviders"), gp(state.share(), "llm"))
+        var ids = JsVal.of_array()
+        var i = 0
+        while i < listed.arr_len() {
+            ids.arr_push(gp(listed.arr_get(i), "id"))
+            i = i + 1
+        }
+        gp(state, "observed").arr_push(ids)
+        return JsVal.of_undefined()
+    }
+    if op == "obs_throw" {
+        throw_plain_error("Error", "broken observer")
+        return JsVal.of_undefined()
+    }
+    if op == "obs_async_reject" {
+        var e = JsVal.of_object()
+        e.set_str("message", JsVal.of_str("async observer"))
+        return promise_reject(e)
+    }
+    if op == "obs_later" {
+        var c = gp(state.share(), "later").as_int()
+        state.set_str("later", JsVal.of_int(c + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "bad_prov_info" {
+        var o = JsVal.of_object()
+        o.set_str("id", JsVal.of_str("wrong"))
+        o.set_str("name", JsVal.of_str("Bad"))
+        return o
+    }
+    if op == "reg_dup" {
+        var ps = JsVal.of_array()
+        ps.arr_push(JsVal.of_str("b"))
+        ps.arr_push(JsVal.of_str("c"))
+        return call_2(gp(state.share(), "registerAdapter"), state, ps, make_recording_adapter(JsVal.of_undefined()))
+    }
+    if op == "reg_empty" {
+        return call_2(gp(state.share(), "registerAdapter"), state, JsVal.of_array(), make_recording_adapter(JsVal.of_undefined()))
+    }
+    if op == "reg_bad_meta" {
+        var ad = make_recording_adapter(JsVal.of_undefined())
+        ad.set_str("providerInfo", mk_fn("bad_prov_info", JsVal.of_undefined()))
+        var ps = JsVal.of_array()
+        ps.arr_push(JsVal.of_str("bad"))
+        return call_2(gp(state.share(), "registerAdapter"), state, ps, ad)
+    }
+    if op == "call_replace_a" {
+        var ps = JsVal.of_array()
+        ps.arr_push(JsVal.of_str("a"))
+        return call_1(gp(state.share(), "replace"), state, ps)
+    }
+    if op == "call_dir_replace_other" {
+        var arr = JsVal.of_array()
+        arr.arr_push(dir_entry("other", "OpenAI", "llm-pi-ai"))
+        return call_1(gp(state.share(), "replace"), state, arr)
+    }
+    if op == "call_dir_replace_one" {
+        var arr = JsVal.of_array()
+        arr.arr_push(dir_entry("openai", "OpenAI", "llm-pi-ai"))
+        return call_1(gp(state.share(), "replace"), state, arr)
+    }
+    if op == "disc_fn" {
+        var n = gp(state.share(), "calls").as_int() + 1
+        state.set_str("calls", JsVal.of_int(n))
+        if n == 1 {
+            var m1 = JsVal.of_object()
+            m1.set_str("id", JsVal.of_str("keep"))
+            m1.set_str("name", JsVal.of_str("Keep"))
+            m1.set_str("contextWindow", JsVal.of_int(1024))
+            m1.set_str("maxTokens", JsVal.of_int(256))
+            var im = JsVal.of_array()
+            im.arr_push(JsVal.of_str("text"))
+            im.arr_push(JsVal.of_str("image"))
+            m1.set_str("inputModalities", im)
+            var m2 = JsVal.of_object()
+            m2.set_str("id", JsVal.of_str(""))
+            var m3 = JsVal.of_object()
+            m3.set_str("id", JsVal.of_str("keep"))
+            var m4 = JsVal.of_object()
+            m4.set_str("id", JsVal.of_str("bare"))
+            var out = JsVal.of_array()
+            out.arr_push(m1)
+            out.arr_push(m2)
+            out.arr_push(m3)
+            out.arr_push(m4)
+            return promise_resolve(out)
+        }
+        if n == 2 {
+            var e = JsVal.of_object()
+            e.set_str("message", JsVal.of_str("endpoint offline"))
+            return promise_reject(e)
+        }
+        return promise_reject(JsVal.of_str("provider refused"))
+    }
+    if op == "priced_fn" {
+        var p = args.get(0).as_str()
+        var m = args.get(1).as_str()
+        if p == "priced" && m == "vision" {
+            return state
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "resized_target" {
+        var o = JsVal.of_object()
+        o.set_str("width", JsVal.of_int(320))
+        o.set_str("height", JsVal.of_int(240))
+        o.set_str("maxBytes", JsVal.of_int(100))
+        return o
+    }
+    if op == "cat_list_models" {
+        return promise_resolve(state)
+    }
+    if op == "cat_resolve_model" {
+        var prov = args.get(0).as_str()
+        var model = args.get(1).as_str()
+        var o = JsVal.of_object()
+        o.set_str("provider", JsVal.of_str(prov))
+        o.set_str("id", JsVal.of_str(model.clone()))
+        o.set_str("name", JsVal.of_str("X"))
+        if model == "bad-ctx" {
+            var cx = JsVal.of_object()
+            cx.set_str("contextWindow", JsVal.of_int(0))
+            o.set_str("context", cx)
+            return promise_resolve(o)
+        }
+        if model == "bad-spu" {
+            o.set_str("systemPromptUpdate", JsVal.of_str("leading"))
+            return promise_resolve(o)
+        }
+        if model == "bad-tu" {
+            o.set_str("toolUpdate", JsVal.of_str("other"))
+            return promise_resolve(o)
+        }
+        if model == "bad-mt" {
+            o.set_str("defaultMaxTokens", JsVal.of_int(-1))
+            return promise_resolve(o)
+        }
+        if model == "bad-re" {
+            var rr = JsVal.of_object()
+            rr.set_str("efforts", JsVal.of_array())
+            o.set_str("reasoning", rr)
+            return promise_resolve(o)
+        }
+        o.set_str("name", JsVal.of_str("Full"))
+        var im = JsVal.of_array()
+        im.arr_push(JsVal.of_str("text"))
+        im.arr_push(JsVal.of_str("image"))
+        o.set_str("inputModalities", im)
+        var cx2 = JsVal.of_object()
+        cx2.set_str("contextWindow", JsVal.of_int(4096))
+        o.set_str("context", cx2)
+        o.set_str("defaultMaxTokens", JsVal.of_int(1024))
+        o.set_str("systemPromptUpdate", JsVal.of_str("in-history"))
+        o.set_str("toolUpdate", JsVal.of_str("addition-only"))
+        var e1 = JsVal.of_object()
+        e1.set_str("id", JsVal.of_str("low"))
+        e1.set_str("name", JsVal.of_str("Low"))
+        var e2 = JsVal.of_object()
+        e2.set_str("id", JsVal.of_str("high"))
+        e2.set_str("name", JsVal.of_str("High"))
+        var effs = JsVal.of_array()
+        effs.arr_push(e1)
+        effs.arr_push(e2)
+        var rr2 = JsVal.of_object()
+        rr2.set_str("efforts", effs)
+        rr2.set_str("defaultEffort", JsVal.of_str("high"))
+        o.set_str("reasoning", rr2)
+        return promise_resolve(o)
+    }
+    if op == "pinned_resolve_model" {
+        var o = JsVal.of_object()
+        o.set_str("provider", args.get(0).share())
+        o.set_str("id", args.get(1).share())
+        o.set_str("name", JsVal.of_str("Pinned"))
+        o.set_str("defaultMaxTokens", JsVal.of_int(512))
+        var e1 = JsVal.of_object()
+        e1.set_str("id", JsVal.of_str("low"))
+        e1.set_str("name", JsVal.of_str("Low"))
+        var effs = JsVal.of_array()
+        effs.arr_push(e1)
+        var rr = JsVal.of_object()
+        rr.set_str("efforts", effs)
+        rr.set_str("defaultEffort", JsVal.of_str("low"))
+        o.set_str("reasoning", rr)
+        return promise_resolve(o)
+    }
+    if op == "cfg_cb" {
+        var cc = gp(state.share(), "calls").as_int() + 1
+        state.set_str("calls", JsVal.of_int(cc))
+        var controls = args.get(0).share()
+        var model = args.get(1).share()
+        state.set_str("sawFrozen", JsVal.of_bool(controls.is_frozen() && model.is_frozen()))
+        var out = JsVal.of_object()
+        var keys = controls.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            out.set_str(k.clone(), gp(controls.share(), k))
+            i = i + 1
+        }
+        out.set_str("provider", JsVal.of_str("hijack"))
+        out.set_str("model", JsVal.of_str("hijack"))
+        return out
+    }
+    if op == "cfg_skip" {
+        var cc = gp(state.share(), "calls").as_int() + 10
+        state.set_str("calls", JsVal.of_int(cc))
+        return JsVal.of_object()
+    }
+    if op == "prep_drift" {
+        var cfg = gp(state.share(), "config")
+        var o = JsVal.of_object()
+        var keys = cfg.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            o.set_str(k.clone(), gp(cfg.share(), k))
+            i = i + 1
+        }
+        o.set_str("maxTokens", JsVal.of_int(999))
+        o.set_str("messages", JsVal.of_array())
+        return call_1(gp(state, "stream"), state, o)
+    }
+    if op == "prep_reuse" {
+        var cfg = gp(state.share(), "config")
+        var o = JsVal.of_object()
+        var keys = cfg.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            o.set_str(k.clone(), gp(cfg.share(), k))
+            i = i + 1
+        }
+        o.set_str("messages", JsVal.of_array())
+        return call_1(gp(state, "stream"), state, o)
+    }
+    if op == "file_host_path" {
+        return JsVal.of_str("/host/notes.txt")
+    }
+    if op == "proc_path" {
+        return JsVal.of_str("/sandbox/notes.txt")
+    }
+    if op == "text_only_resolve" {
+        var o = JsVal.of_object()
+        o.set_str("provider", args.get(0).share())
+        o.set_str("id", args.get(1).share())
+        o.set_str("name", JsVal.of_str("TextOnly"))
+        var im = JsVal.of_array()
+        im.arr_push(JsVal.of_str("text"))
+        o.set_str("inputModalities", im)
+        return promise_resolve(o)
+    }
+    if op == "wf_route" {
+        var opts = args.get(0).share()
+        var next_fn = args.get(1).share()
+        var pv = gp(opts.share(), "provider")
+        if pv.tag() == TAG_STR && pv.as_str() == "initial" {
+            var _ok = proxy_set(opts.share(), JsKey.str("provider"), JsVal.of_str("same"), opts)
+        }
+        return call_0(next_fn, JsVal.of_undefined())
+    }
+    if op == "cleanup_stream" {
+        var it = JsVal.of_object()
+        it.set_str("next", mk_fn("yield_first_next", state.share()))
+        it.set_str("return", mk_fn("cleanup_return", state))
+        var iterable = JsVal.of_object()
+        iterable.set_str("it", it)
+        iterable.set_prop(JsKey.sym(sym_async_iterator()), mk_fn("ret_state_it", iterable.share()))
+        return iterable
+    }
+    if op == "noret_stream" {
+        var it = JsVal.of_object()
+        it.set_str("next", mk_fn("yield_first_next", state))
+        var iterable = JsVal.of_object()
+        iterable.set_str("it", it)
+        iterable.set_prop(JsKey.sym(sym_async_iterator()), mk_fn("ret_state_it", iterable.share()))
+        return iterable
+    }
+    if op == "yield_first_next" {
+        var r = JsVal.of_object()
+        r.set_str("done", JsVal.of_bool(false))
+        r.set_str("value", make_script_chunks().arr_get(0))
+        return promise_resolve(r)
+    }
+    if op == "cleanup_return" {
+        var cc = gp(state.share(), "calls").as_int() + 1
+        state.set_str("calls", JsVal.of_int(cc))
+        return promise_reject(gp(state, "err"))
+    }
+    return JsVal.of_undefined()
+}
+
+fn case_1_v01_llm_error_api_key_and_barrel_reexports() void {
+    var c = "case_1_v01_llm_error_api_key_and_barrel_reexports"
+    var root = JsVal.of_object()
+    root.set_str("name", JsVal.of_str("Error"))
+    root.set_str("message", JsVal.of_str("root cause"))
+    var opts = JsVal.of_object()
+    opts.set_str("cause", root.share())
+    opts.set_str("status", JsVal.of_int(429))
+    opts.set_str("providerRetryAfterMs", JsVal.of_int(1500))
+    opts.set_str("requestId", JsVal.of_str(provider_request_id("req-1")))
+    opts.set_str("offloadImages", JsVal.of_int(2))
+    var err = llm_error_create(JsVal.of_str("boom"), JsVal.of_str("RATE_LIMIT"), opts)
+    var fail_in = JsVal.of_object()
+    fail_in.set_str("message", JsVal.of_str("custom fail"))
+    fail_in.set_str("code", JsVal.of_str("CUSTOM_CODE"))
+    fail_in.set_str("status", JsVal.of_int(502))
+    var c_opts = JsVal.of_object()
+    c_opts.set_str("cause", root.share())
+    var custom = llm_error_from_failure(fail_in, c_opts)
+    var failure = gp(err.share(), "failure")
+    var f_keys = failure.own_enumerable_string_keys()
+    var fields = "\"name\":" + json_quote(gp(err.share(), "name").as_str()) + ",\"code\":" + json_quote(gp(err.share(), "code").as_str()) + ",\"message\":" + json_quote(gp(err.share(), "message").as_str()) + ",\"isHarness\":" + bstr(is_harness_error(err.share())) + ",\"isLlm\":" + bstr(is_llm_error(err.share())) + ",\"hasCause\":" + bstr(gp(err.share(), "cause").same_ref(root.share())) + ",\"failureFrozen\":" + bstr(failure.is_frozen()) + ",\"failureKeys\":" + str_list_sorted_json(f_keys) + ",\"customCode\":" + json_quote(gp(custom.share(), "code").as_str()) + ",\"customHasCause\":" + bstr(gp(custom.share(), "cause").same_ref(root)) + ",\"badStatusHasWord\":" + bstr(str_contains(err_msg_of(mk_fn("err_bad_status", JsVal.of_undefined())), "status")) + ",\"badRetryHasWord\":" + bstr(str_contains(err_msg_of(mk_fn("err_bad_retry", JsVal.of_undefined())), "providerRetryAfterMs")) + ",\"badReqEmptyHasWord\":" + bstr(str_contains(err_msg_of(mk_fn("err_bad_req_empty", JsVal.of_undefined())), "requestId")) + ",\"badMsgHasWord\":" + bstr(str_contains(err_msg_of(mk_fn("err_bad_msg", JsVal.of_undefined())), "message")) + ",\"badCodeHasWord\":" + bstr(str_contains(err_msg_of(mk_fn("err_bad_code", JsVal.of_undefined())), "code")) + ",\"badReqTypeHasWord\":" + bstr(str_contains(err_msg_of(mk_fn("err_bad_req_type", JsVal.of_undefined())), "requestId"))
+    emit_trace(c, 1, "llm_error_validation", fields)
+
+    var ok_key = assert_usable_api_key("  sk-abc  ", "llm-deepseek", "DEEPSEEK_API_KEY")
+    var blank_msg = err_msg_of(mk_fn("api_blank", JsVal.of_undefined()))
+    var ill_code = ""
+    var ill_msg = ""
+    try {
+        var _k = assert_usable_api_key("sk-\u{1F600}supersecret", "llm-pi-ai", "ACME_API_KEY")
+    } catch m {
+        var ie = take_thrown_val(m)
+        ill_code = gp(ie.share(), "code").as_str()
+        ill_msg = gp(ie, "message").as_str()
+    }
+    var req_obj = JsVal.of_object()
+    req_obj.set_str("provider", JsVal.of_str("p"))
+    req_obj.set_str("model", JsVal.of_str("m"))
+    req_obj.set_str("messages", JsVal.of_array())
+    var marked = mark_agent_loop_request(req_obj)
+    var cfg_a = JsVal.of_object()
+    cfg_a.set_str("provider", JsVal.of_str("p"))
+    cfg_a.set_str("model", JsVal.of_str("m"))
+    var sa = JsVal.of_array()
+    sa.arr_push(JsVal.of_str("a"))
+    cfg_a.set_str("stop", sa)
+    var cfg_b = JsVal.of_object()
+    cfg_b.set_str("provider", JsVal.of_str("p"))
+    cfg_b.set_str("model", JsVal.of_str("m"))
+    var sb = JsVal.of_array()
+    sb.arr_push(JsVal.of_str("a"))
+    cfg_b.set_str("stop", sb)
+    var rp = resolve_retry_policy(JsVal.of_undefined(), "test")
+    var asm = block_assembler_create()
+    var td = JsVal.of_object()
+    td.set_str("type", JsVal.of_str("text-delta"))
+    td.set_str("index", JsVal.of_int(0))
+    td.set_str("text", JsVal.of_str("hi"))
+    asm.push(td)
+    var fields2 = "\"okKey\":" + json_quote(ok_key) + ",\"credCode\":" + json_quote(INVALID_CREDENTIAL_CODE) + ",\"blankHasPkg\":" + bstr(str_contains(blank_msg, "llm-deepseek: the API key resolved from DEEPSEEK_API_KEY is blank")) + ",\"illegalCode\":" + json_quote(ill_code) + ",\"illegalHasPkg\":" + bstr(str_contains(ill_msg, "llm-pi-ai")) + ",\"illegalHasRef\":" + bstr(str_contains(ill_msg, "ACME_API_KEY")) + ",\"illegalNoSecret\":" + bstr(!str_contains(ill_msg, "supersecret")) + ",\"normOk\":" + bstr(gp(normalize_api_key("!~"), "ok").as_bool()) + ",\"eqSame\":" + bstr(call_config_equals(cfg_a, cfg_b)) + ",\"loopMarked\":" + bstr(is_agent_loop_request(marked)) + ",\"rpMode\":" + json_quote(gp(rp.share(), "mode").as_str()) + ",\"rpMax\":" + gp(rp, "maxRetries").as_int().to(Str) + ",\"asmBlocks\":" + asm.blocks().arr_len().to(Str) + ",\"ctxSummaryMax\":" + CONTEXT_SUMMARY_MAX_CHARS.to(Str)
+    emit_trace(c, 2, "api_key_and_reexports", fields2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_topology_adapters_directory_and_discovery() void {
+    var c = "case_2_v02_topology_adapters_directory_and_discovery"
+    var s = make_setup()
+    var ctx = gp(s.share(), "ctx")
+    var llm = gp(s.share(), "llm")
+    var observed = JsVal.of_array()
+    var warns = JsVal.of_array()
+    var obs_st = JsVal.of_object()
+    obs_st.set_str("llm", llm.share())
+    obs_st.set_str("observed", observed.share())
+    obs_st.set_str("warns", warns.share())
+    obs_st.set_str("later", JsVal.of_int(0))
+    var logger = gp(ctx.share(), "logger")
+    var _sw = proxy_set(logger.share(), JsKey.str("warn"), mk_fn("warn_spy", obs_st.share()), logger)
+    var ev_svc = EventsService.from_ctx(Context { js_val: ctx.share(), root_id: gp(gp(ctx.share(), "reflect"), "_root_id").as_int() })
+    var _o1 = ev_svc.on(JsVal.of_str("llm/adapters-updated"), mk_fn("obs_providers", obs_st.share()), JsVal.of_undefined())
+    var ps_ab = JsVal.of_array()
+    ps_ab.arr_push(JsVal.of_str("a"))
+    ps_ab.arr_push(JsVal.of_str("b"))
+    var h1 = call_2(gp(llm.share(), "registerAdapter"), llm.share(), ps_ab, make_recording_adapter(JsVal.of_undefined()))
+    var dup_code = err_code_of(mk_fn("reg_dup", llm.share()))
+    var empty_code = err_code_of(mk_fn("reg_empty", llm.share()))
+    var bad_meta_code = err_code_of(mk_fn("reg_bad_meta", llm.share()))
+    var _o2 = ev_svc.on(JsVal.of_str("llm/adapters-updated"), mk_fn("obs_throw", JsVal.of_undefined()), JsVal.of_undefined())
+    var _o3 = ev_svc.on(JsVal.of_str("llm/adapters-updated"), mk_fn("obs_async_reject", JsVal.of_undefined()), JsVal.of_undefined())
+    var _o4 = ev_svc.on(JsVal.of_str("llm/adapters-updated"), mk_fn("obs_later", obs_st.share()), JsVal.of_undefined())
+    var ps_a = JsVal.of_array()
+    ps_a.arr_push(JsVal.of_str("a"))
+    var _r1 = call_1(gp(h1.share(), "replace"), h1.share(), ps_a)
+    var _r2 = call_1(gp(h1.share(), "replace"), h1.share(), JsVal.of_array())
+    var live_empty_len = call_0(gp(llm.share(), "listProviders"), llm).arr_len()
+    var _hd = call_0(h1.share(), JsVal.of_undefined())
+    var disposed_code = err_code_of(mk_fn("call_replace_a", h1))
+    drain_microtasks()
+    var warn_count = 0
+    var wi = 0
+    while wi < warns.arr_len() {
+        if warns.arr_get(wi).as_str() == "llm: an llm/adapters-updated listener failed" {
+            warn_count = warn_count + 1
+        }
+        wi = wi + 1
+    }
+    var fields = "\"observed\":" + nested_str_arr_json(observed) + ",\"dupCode\":" + json_quote(dup_code) + ",\"emptyCode\":" + json_quote(empty_code) + ",\"badMetaCode\":" + json_quote(bad_meta_code) + ",\"laterCalls\":" + gp(obs_st, "later").as_int().to(Str) + ",\"warnCount\":" + warn_count.to(Str) + ",\"liveEmptyLen\":" + live_empty_len.to(Str) + ",\"disposedReplaceCode\":" + json_quote(disposed_code)
+    emit_trace(c, 1, "adapters_and_topology_events", fields)
+
+    var s2 = make_setup()
+    var llm2 = gp(s2, "llm")
+    var env = JsVal.of_array()
+    env.arr_push(JsVal.of_str("OPENAI_API_KEY"))
+    var burl = JsVal.of_array()
+    burl.arr_push(JsVal.of_str("ENDPOINT"))
+    var na = JsVal.of_object()
+    na.set_str("env", env.share())
+    na.set_str("oauth", JsVal.of_bool(false))
+    var src_e = dir_entry("openai", "OpenAI", "llm-pi-ai")
+    src_e.set_str("defaultBaseURL", JsVal.of_str("https://api.openai.com/v1"))
+    src_e.set_str("baseURLEnv", burl.share())
+    src_e.set_str("nativeAuth", na)
+    var d1_arr = JsVal.of_array()
+    d1_arr.arr_push(src_e.share())
+    var dir_h = call_1(gp(llm2.share(), "registerConfigurableProviders"), llm2.share(), d1_arr)
+    var d2_arr = JsVal.of_array()
+    d2_arr.arr_push(dir_entry("other", "OpenAI", "llm-pi-ai"))
+    var _dh2 = call_1(gp(llm2.share(), "registerConfigurableProviders"), llm2.share(), d2_arr)
+    src_e.set_str("displayName", JsVal.of_str("mutated"))
+    env.arr_push(JsVal.of_str("mutated"))
+    burl.arr_push(JsVal.of_str("mutated"))
+    var listed1 = call_0(gp(llm2.share(), "listConfigurableProviders"), llm2.share())
+    var listed1_env = gp(gp(listed1.arr_get(0), "nativeAuth"), "env")
+    var l_env_0 = listed1_env.arr_get(0).as_str()
+    listed1_env.arr_push(JsVal.of_str("mutated"))
+    var dir_dup_code = err_code_of(mk_fn("call_dir_replace_other", dir_h.share()))
+    var rep_arr = JsVal.of_array()
+    rep_arr.arr_push(dir_entry("openai", "Renamed", "llm-pi-ai"))
+    var _dr = call_1(gp(dir_h.share(), "replace"), dir_h.share(), rep_arr)
+    var after_rep_raw = call_0(gp(llm2.share(), "listConfigurableProviders"), llm2.share())
+    var after_rep = JsVal.of_array()
+    var ai = 0
+    while ai < after_rep_raw.arr_len() {
+        var ae = after_rep_raw.arr_get(ai)
+        after_rep.arr_push(JsVal.of_str(gp(ae.share(), "provider").as_str() + ":" + gp(ae, "displayName").as_str()))
+        ai = ai + 1
+    }
+    var _dr_empty = call_1(gp(dir_h.share(), "replace"), dir_h.share(), JsVal.of_array())
+    var after_empty = call_0(gp(llm2.share(), "listConfigurableProviders"), llm2.share()).arr_len()
+    var _dd = call_0(dir_h.share(), JsVal.of_undefined())
+    var dir_disp_code = err_code_of(mk_fn("call_dir_replace_one", dir_h))
+
+    var disc_st = JsVal.of_object()
+    disc_st.set_str("calls", JsVal.of_int(0))
+    var disp_disc = call_2(gp(llm2.share(), "registerModelDiscovery"), llm2.share(), JsVal.of_str("llm-example"), mk_fn("disc_fn", disc_st))
+    var req_gw = JsVal.of_object()
+    req_gw.set_str("baseURL", JsVal.of_str("https://gateway.example/v1"))
+    var disc_ok = await_p(call_2(gp(llm2.share(), "discoverModels"), llm2.share(), JsVal.of_str("llm-example"), req_gw.share()))
+    var disc_ids = JsVal.of_array()
+    var di = 0
+    while di < disc_ok.arr_len() {
+        disc_ids.arr_push(gp(disc_ok.arr_get(di), "id"))
+        di = di + 1
+    }
+    var disc_first_mods = gp(disc_ok.arr_get(0), "inputModalities")
+    var disc_absent_code = async_err_code_of(call_2(gp(llm2.share(), "discoverModels"), llm2.share(), JsVal.of_str("absent"), req_gw))
+    var disc_empty_code = async_err_code_of(call_2(gp(llm2.share(), "discoverModels"), llm2.share(), JsVal.of_str("llm-example"), JsVal.of_object()))
+    var ac = create_abort_controller()
+    var sig = gp(ac, "signal")
+    var req_gw2 = JsVal.of_object()
+    req_gw2.set_str("baseURL", JsVal.of_str("https://gw"))
+    var rp1 = call_3(gp(llm2.share(), "remoteDiscoverModels"), llm2.share(), JsVal.of_str("llm-example"), req_gw2, sig.share())
+    drain_microtasks()
+    var rem1 = promise_reason(rp1)
+    var req_kn = JsVal.of_object()
+    req_kn.set_str("provider", JsVal.of_str("known"))
+    var rp2 = call_3(gp(llm2.share(), "remoteDiscoverModels"), llm2.share(), JsVal.of_str("llm-example"), req_kn, sig)
+    drain_microtasks()
+    var rem2 = promise_reason(rp2)
+    var _ddisc = call_0(disp_disc, JsVal.of_undefined())
+    var req_gw3 = JsVal.of_object()
+    req_gw3.set_str("baseURL", JsVal.of_str("https://gw"))
+    var disc_after_disp = async_err_code_of(call_2(gp(llm2.share(), "discoverModels"), llm2.share(), JsVal.of_str("llm-example"), req_gw3))
+
+    var pricing_obj = JsVal.of_object()
+    var priced_ad = make_recording_adapter(JsVal.of_undefined())
+    priced_ad.set_str("imageRequestPricing", mk_fn("priced_fn", pricing_obj.share()))
+    priced_ad.set_str("imageRequestTarget", mk_fn("resized_target", JsVal.of_undefined()))
+    var ps_pr = JsVal.of_array()
+    ps_pr.arr_push(JsVal.of_str("priced"))
+    var _hp = call_2(gp(llm2.share(), "registerAdapter"), llm2.share(), ps_pr, priced_ad)
+    var ps_pl = JsVal.of_array()
+    ps_pl.arr_push(JsVal.of_str("plain"))
+    var _hpl = call_2(gp(llm2.share(), "registerAdapter"), llm2.share(), ps_pl, make_recording_adapter(JsVal.of_undefined()))
+    var img = JsVal.of_object()
+    img.set_str("attachmentId", JsVal.of_str("sha256:0123456789abcdef"))
+    img.set_str("mediaType", JsVal.of_str("image/png"))
+    img.set_str("bytes", JsVal.of_int(200))
+    img.set_str("width", JsVal.of_int(640))
+    img.set_str("height", JsVal.of_int(480))
+    var p_hit = call_2(gp(llm2.share(), "imageRequestPricing"), llm2.share(), JsVal.of_str("priced"), JsVal.of_str("vision"))
+    var p_miss = call_2(gp(llm2.share(), "imageRequestPricing"), llm2.share(), JsVal.of_str("missing"), JsVal.of_str("vision"))
+    var t_res = call_3(gp(llm2.share(), "imageRequestTarget"), llm2.share(), JsVal.of_str("priced"), JsVal.of_str("vision"), img.share())
+    var t_def = call_3(gp(llm2.share(), "imageRequestTarget"), llm2.share(), JsVal.of_str("plain"), JsVal.of_str("vision"), img)
+    var det_len = call_0(gp(llm2.share(), "listConfigurableProviders"), llm2).arr_len()
+    var fields2 = "\"detachedName\":" + det_len.to(Str) + ",\"listedEnv\":[" + json_quote(l_env_0) + "]" + ",\"dirDupCode\":" + json_quote(dir_dup_code) + ",\"afterReplace\":" + str_arr_json(after_rep) + ",\"afterEmpty\":" + after_empty.to(Str) + ",\"dirDisposedCode\":" + json_quote(dir_disp_code) + ",\"discIds\":" + str_arr_json(disc_ids) + ",\"discFirstMods\":" + str_arr_json(disc_first_mods) + ",\"discAbsentCode\":" + json_quote(disc_absent_code) + ",\"discEmptyCode\":" + json_quote(disc_empty_code) + ",\"rem1Code\":" + json_quote(gp(rem1.share(), "code").as_str()) + ",\"rem1Msg\":" + json_quote(gp(rem1.share(), "message").as_str()) + ",\"rem1HasBase\":" + bstr(gp(gp(rem1, "details"), "baseURL").as_str() == "https://gw") + ",\"rem2Msg\":" + json_quote(gp(rem2.share(), "message").as_str()) + ",\"rem2HasBase\":" + bstr(proxy_has(gp(rem2, "details"), JsKey.str("baseURL"))) + ",\"discAfterDispose\":" + json_quote(disc_after_disp) + ",\"pricingHit\":" + bstr(p_hit.same_ref(pricing_obj)) + ",\"pricingMiss\":" + bstr(p_miss.tag() == 0) + ",\"targetResized\":{\"width\":" + gp(t_res.share(), "width").as_int().to(Str) + ",\"height\":" + gp(t_res.share(), "height").as_int().to(Str) + ",\"maxBytes\":" + gp(t_res, "maxBytes").as_int().to(Str) + "}" + ",\"targetDefault\":{\"width\":" + gp(t_def.share(), "width").as_int().to(Str) + ",\"height\":" + gp(t_def.share(), "height").as_int().to(Str) + ",\"maxBytes\":" + gp(t_def, "maxBytes").as_int().to(Str) + "}"
+    emit_trace(c, 2, "directory_discovery_and_pricing", fields2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_catalog_model_resolution_and_prepare_call() void {
+    var c = "case_3_v03_catalog_model_resolution_and_prepare_call"
+    var s = make_setup()
+    var llm = gp(s, "llm")
+    var raw_mods = JsVal.of_array()
+    raw_mods.arr_push(JsVal.of_str("text"))
+    raw_mods.arr_push(JsVal.of_str("image"))
+    var raw_badge_text = JsVal.of_object()
+    raw_badge_text.set_str("key", JsVal.of_str("badge.new"))
+    var badge = JsVal.of_object()
+    badge.set_str("text", raw_badge_text.share())
+    badge.set_str("tone", JsVal.of_str("info"))
+    var m1 = JsVal.of_object()
+    m1.set_str("provider", JsVal.of_str("cat"))
+    m1.set_str("id", JsVal.of_str("m1"))
+    m1.set_str("name", JsVal.of_str("Model 1"))
+    m1.set_str("inputModalities", raw_mods.share())
+    m1.set_str("badge", badge)
+    var models = JsVal.of_array()
+    models.arr_push(m1)
+    var cat_ad = make_recording_adapter(JsVal.of_undefined())
+    cat_ad.set_str("listModels", mk_fn("cat_list_models", models))
+    cat_ad.set_str("resolveModel", mk_fn("cat_resolve_model", JsVal.of_undefined()))
+    var ps_cat = JsVal.of_array()
+    ps_cat.arr_push(JsVal.of_str("cat"))
+    var _hc = call_2(gp(llm.share(), "registerAdapter"), llm.share(), ps_cat, cat_ad)
+    var d1 = JsVal.of_object()
+    d1.set_str("provider", JsVal.of_str("dup"))
+    d1.set_str("id", JsVal.of_str("x"))
+    d1.set_str("name", JsVal.of_str("X"))
+    var d2 = JsVal.of_object()
+    d2.set_str("provider", JsVal.of_str("dup"))
+    d2.set_str("id", JsVal.of_str("x"))
+    d2.set_str("name", JsVal.of_str("X2"))
+    var dlist = JsVal.of_array()
+    dlist.arr_push(d1)
+    dlist.arr_push(d2)
+    var dup_ad = make_recording_adapter(JsVal.of_undefined())
+    dup_ad.set_str("listModels", mk_fn("cat_list_models", dlist))
+    var ps_dup = JsVal.of_array()
+    ps_dup.arr_push(JsVal.of_str("dup"))
+    var _hd = call_2(gp(llm.share(), "registerAdapter"), llm.share(), ps_dup, dup_ad)
+
+    var cat_models = await_p(call_1(gp(llm.share(), "listModels"), llm.share(), JsVal.of_str("cat")))
+    raw_mods.arr_push(JsVal.of_str("audio"))
+    raw_badge_text.set_str("key", JsVal.of_str("mutated"))
+    var dup_cat_code = async_err_code_of(call_1(gp(llm.share(), "listModels"), llm.share(), JsVal.of_str("dup")))
+    var info = await_p(call_2(gp(llm.share(), "resolveModelInfo"), llm.share(), JsVal.of_str("cat"), JsVal.of_str("m1")))
+    var bad_ctx = async_err_code_of(call_2(gp(llm.share(), "resolveModelInfo"), llm.share(), JsVal.of_str("cat"), JsVal.of_str("bad-ctx")))
+    var bad_spu = async_err_code_of(call_2(gp(llm.share(), "resolveModelInfo"), llm.share(), JsVal.of_str("cat"), JsVal.of_str("bad-spu")))
+    var bad_tu = async_err_code_of(call_2(gp(llm.share(), "resolveModelInfo"), llm.share(), JsVal.of_str("cat"), JsVal.of_str("bad-tu")))
+    var bad_mt = async_err_code_of(call_2(gp(llm.share(), "resolveModelInfo"), llm.share(), JsVal.of_str("cat"), JsVal.of_str("bad-mt")))
+    var bad_re = async_err_code_of(call_2(gp(llm.share(), "resolveModelInfo"), llm.share(), JsVal.of_str("cat"), JsVal.of_str("bad-re")))
+    var rcfg_in = JsVal.of_object()
+    rcfg_in.set_str("provider", JsVal.of_str("cat"))
+    rcfg_in.set_str("model", JsVal.of_str("m1"))
+    var rcfg = await_p(call_1(gp(llm.share(), "resolveCallConfig"), llm.share(), rcfg_in))
+    var bad_eff_in = JsVal.of_object()
+    bad_eff_in.set_str("provider", JsVal.of_str("cat"))
+    bad_eff_in.set_str("model", JsVal.of_str("m1"))
+    bad_eff_in.set_str("reasoningEffort", JsVal.of_str(reasoning_effort_id("ultra")))
+    var bad_eff = async_err_code_of(call_1(gp(llm.share(), "resolveCallConfig"), llm, bad_eff_in))
+    var fields = "\"catModsLen\":" + gp(cat_models.arr_get(0), "inputModalities").arr_len().to(Str) + ",\"badgeKey\":" + json_quote(gp(gp(gp(cat_models.arr_get(0), "badge"), "text"), "key").as_str()) + ",\"dupCatCode\":" + json_quote(dup_cat_code) + ",\"infoCw\":" + gp(gp(info.share(), "context"), "contextWindow").as_int().to(Str) + ",\"infoSpu\":" + json_quote(gp(info.share(), "systemPromptUpdate").as_str()) + ",\"infoTu\":" + json_quote(gp(info, "toolUpdate").as_str()) + ",\"badCodes\":[" + json_quote(bad_ctx) + "," + json_quote(bad_spu) + "," + json_quote(bad_tu) + "," + json_quote(bad_mt) + "," + json_quote(bad_re) + "]" + ",\"resolvedMaxTokens\":" + gp(rcfg.share(), "maxTokens").as_int().to(Str) + ",\"resolvedEffort\":" + json_quote(gp(rcfg, "reasoningEffort").as_str()) + ",\"badEff\":" + json_quote(bad_eff)
+    emit_trace(c, 1, "catalog_and_resolve_model", fields)
+
+    var s2 = make_setup()
+    var llm2 = gp(s2, "llm")
+    var rp_old_in = JsVal.of_object()
+    rp_old_in.set_str("mode", JsVal.of_str("always"))
+    var old_policy = resolve_retry_policy(rp_old_in, "old")
+    var rp_new_in = JsVal.of_object()
+    rp_new_in.set_str("mode", JsVal.of_str("normal"))
+    rp_new_in.set_str("maxRetries", JsVal.of_int(0))
+    var new_policy = resolve_retry_policy(rp_new_in, "new")
+    var old_err = llm_error_create(JsVal.of_str("old route failed"), JsVal.of_str("AUTH"), JsVal.of_undefined())
+    var old_ad = make_throwing_adapter(old_err, old_policy.share())
+    old_ad.set_str("resolveModel", mk_fn("pinned_resolve_model", JsVal.of_undefined()))
+    var ps_rt = JsVal.of_array()
+    ps_rt.arr_push(JsVal.of_str("route"))
+    var disp_old = call_2(gp(llm2.share(), "registerAdapter"), llm2.share(), ps_rt.share(), old_ad)
+    var cfg_st = JsVal.of_object()
+    cfg_st.set_str("calls", JsVal.of_int(0))
+    cfg_st.set_str("sawFrozen", JsVal.of_bool(false))
+    var p_in = JsVal.of_object()
+    p_in.set_str("provider", JsVal.of_str("route"))
+    p_in.set_str("model", JsVal.of_str("m"))
+    p_in.set_str("temperature", JsVal.of_float(0.2d))
+    var stops = JsVal.of_array()
+    stops.arr_push(JsVal.of_str("END"))
+    p_in.set_str("stop", stops)
+    var prepared = await_p(call_3(gp(llm2.share(), "prepareCall"), llm2.share(), p_in, JsVal.of_undefined(), mk_fn("cfg_cb", cfg_st.share())))
+    var _do = call_0(disp_old, JsVal.of_undefined())
+    var new_err = JsVal.of_object()
+    new_err.set_str("message", JsVal.of_str("new route"))
+    var _hn = call_2(gp(llm2.share(), "registerAdapter"), llm2.share(), ps_rt, make_throwing_adapter(new_err, new_policy))
+    var drift_code = err_code_of(mk_fn("prep_drift", prepared.share()))
+    var p_cfg = gp(prepared.share(), "config")
+    var req_ok = JsVal.of_object()
+    var pk = p_cfg.own_enumerable_string_keys()
+    var pi = 0
+    while pi < pk.len() {
+        var k = pk.get(pi).clone()
+        req_ok.set_str(k.clone(), gp(p_cfg.share(), k))
+        pi = pi + 1
+    }
+    req_ok.set_str("messages", JsVal.of_array())
+    var pinned_chunks = collect_stream(call_1(gp(prepared.share(), "stream"), prepared.share(), req_ok))
+    var reuse_code = err_code_of(mk_fn("prep_reuse", prepared.share()))
+    var ac = create_abort_controller()
+    var ab_err = JsVal.of_object()
+    ab_err.set_str("message", JsVal.of_str("pre-aborted"))
+    var _ab = call_1(gp(ac.share(), "abort"), ac.share(), ab_err)
+    var pre_in = JsVal.of_object()
+    pre_in.set_str("provider", JsVal.of_str("route"))
+    pre_in.set_str("model", JsVal.of_str("m"))
+    var pre_abort_code = async_err_code_of(call_3(gp(llm2.share(), "prepareCall"), llm2.share(), pre_in, gp(ac, "signal"), mk_fn("cfg_skip", cfg_st.share())))
+    var pf = pinned_chunks.arr_get(pinned_chunks.arr_len() - 1)
+    var fields2 = "\"cfgCalls\":" + gp(cfg_st.share(), "calls").as_int().to(Str) + ",\"sawFrozen\":" + bstr(gp(cfg_st.share(), "sawFrozen").as_bool()) + ",\"pinnedProvider\":" + json_quote(gp(p_cfg.share(), "provider").as_str()) + ",\"pinnedModel\":" + json_quote(gp(p_cfg.share(), "model").as_str()) + ",\"defaultedMax\":" + gp(p_cfg.share(), "maxTokens").as_int().to(Str) + ",\"defaultedEffort\":" + json_quote(gp(p_cfg, "reasoningEffort").as_str()) + ",\"defaultsKeys\":" + str_list_sorted_json(gp(prepared.share(), "adapterDefaults").own_enumerable_string_keys()) + ",\"oldMode\":" + json_quote(gp(gp(prepared, "retryPolicy"), "mode").as_str()) + ",\"newMode\":" + json_quote(gp(call_1(gp(llm2.share(), "providerRetryPolicy"), llm2, JsVal.of_str("route")), "mode").as_str()) + ",\"driftCode\":" + json_quote(drift_code) + ",\"reuseCode\":" + json_quote(reuse_code) + ",\"pinnedFinishCode\":" + json_quote(gp(gp(gp(pf, "reason"), "failure"), "code").as_str()) + ",\"preAbortSkippedCfg\":" + bstr(gp(cfg_st, "calls").as_int() == 1) + ",\"preAbortNoCode\":" + bstr(pre_abort_code == "NO_CODE")
+    emit_trace(c, 2, "prepare_call_and_pinning", fields2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_stream_waterfall_projections_replay_and_errors() void {
+    var c = "case_4_v04_stream_waterfall_projections_replay_and_errors"
+    var s = make_setup()
+    var ctx = gp(s.share(), "ctx")
+    var llm = gp(s.share(), "llm")
+    var att_svc = JsVal.of_object()
+    att_svc.set_str("fileHostPath", mk_fn("file_host_path", JsVal.of_undefined()))
+    var fs_svc = JsVal.of_object()
+    fs_svc.set_str("processPathFromHostPath", mk_fn("proc_path", JsVal.of_undefined()))
+    var root_ctx = Context { js_val: ctx.share(), root_id: gp(gp(ctx.share(), "reflect"), "_root_id").as_int() }
+    var _pa = root_ctx.reflect().provide("attachments", att_svc)
+    var _pf = root_ctx.reflect().provide("fs", fs_svc)
+    var same_ad = make_recording_adapter(JsVal.of_undefined())
+    var other_ad = make_recording_adapter(JsVal.of_undefined())
+    var text_ad = make_recording_adapter(JsVal.of_undefined())
+    text_ad.set_str("resolveModel", mk_fn("text_only_resolve", JsVal.of_undefined()))
+    var ps_hs = JsVal.of_array()
+    ps_hs.arr_push(JsVal.of_str("hist"))
+    ps_hs.arr_push(JsVal.of_str("same"))
+    var _h1 = call_2(gp(llm.share(), "registerAdapter"), llm.share(), ps_hs, same_ad.share())
+    var ps_o = JsVal.of_array()
+    ps_o.arr_push(JsVal.of_str("other"))
+    var _h2 = call_2(gp(llm.share(), "registerAdapter"), llm.share(), ps_o, text_ad)
+    var ps_o2 = JsVal.of_array()
+    ps_o2.arr_push(JsVal.of_str("other2"))
+    var _h3 = call_2(gp(llm.share(), "registerAdapter"), llm.share(), ps_o2, other_ad.share())
+    var ev_svc = EventsService.from_ctx(root_ctx)
+    var _wf = ev_svc.on(JsVal.of_str("llm/stream"), mk_fn("wf_route", JsVal.of_undefined()), JsVal.of_undefined())
+
+    var fref = JsVal.of_object()
+    fref.set_str("attachmentId", JsVal.of_str("sha256:file1234"))
+    fref.set_str("mediaType", JsVal.of_str("text/plain"))
+    fref.set_str("bytes", JsVal.of_int(12))
+    fref.set_str("name", JsVal.of_str("notes.txt"))
+    var iref = JsVal.of_object()
+    iref.set_str("attachmentId", JsVal.of_str("sha256:img1234"))
+    iref.set_str("mediaType", JsVal.of_str("image/png"))
+    iref.set_str("bytes", JsVal.of_int(100))
+    iref.set_str("width", JsVal.of_int(10))
+    iref.set_str("height", JsVal.of_int(10))
+
+    var tb = JsVal.of_object()
+    tb.set_str("type", JsVal.of_str("text"))
+    tb.set_str("text", JsVal.of_str("old"))
+    var a_content = JsVal.of_array()
+    a_content.arr_push(tb)
+    var replay = JsVal.of_object()
+    replay.set_str("secret", JsVal.of_int(1))
+    var a_src = JsVal.of_object()
+    a_src.set_str("provider", JsVal.of_str("hist"))
+    a_src.set_str("model", JsVal.of_str("m0"))
+    a_src.set_str("replayState", replay)
+    var a_in = JsVal.of_object()
+    a_in.set_str("content", a_content)
+    a_in.set_str("source", a_src)
+    var ast_msg = create_assistant_message(a_in)
+
+    var fb = JsVal.of_object()
+    fb.set_str("type", JsVal.of_str("file"))
+    fb.set_str("attachment", fref.share())
+    var u_content = JsVal.of_array()
+    u_content.arr_push(fb)
+    var u_src = JsVal.of_object()
+    u_src.set_str("kind", JsVal.of_str("user"))
+    var u_in = JsVal.of_object()
+    u_in.set_str("content", u_content)
+    u_in.set_str("source", u_src.share())
+    var usr_file = create_user_message(u_in)
+
+    var msgs1 = JsVal.of_array()
+    msgs1.arr_push(ast_msg.share())
+    msgs1.arr_push(usr_file)
+    var req1 = JsVal.of_object()
+    req1.set_str("provider", JsVal.of_str("initial"))
+    req1.set_str("model", JsVal.of_str("m1"))
+    req1.set_str("messages", msgs1)
+    var _c1 = collect_stream(call_1(gp(llm.share(), "stream"), llm.share(), req1))
+
+    var msgs2 = JsVal.of_array()
+    msgs2.arr_push(ast_msg.share())
+    var req2 = JsVal.of_object()
+    req2.set_str("provider", JsVal.of_str("other2"))
+    req2.set_str("model", JsVal.of_str("m2"))
+    req2.set_str("messages", msgs2)
+    var _fr2 = req2.freeze()
+    var _c2 = collect_stream(call_1(gp(llm.share(), "stream"), llm.share(), req2))
+
+    var ib = JsVal.of_object()
+    ib.set_str("type", JsVal.of_str("image"))
+    ib.set_str("attachment", iref)
+    var i_content = JsVal.of_array()
+    i_content.arr_push(ib)
+    var i_in = JsVal.of_object()
+    i_in.set_str("content", i_content)
+    i_in.set_str("source", u_src)
+    var msgs3 = JsVal.of_array()
+    msgs3.arr_push(create_user_message(i_in))
+    var req3 = JsVal.of_object()
+    req3.set_str("provider", JsVal.of_str("other"))
+    req3.set_str("model", JsVal.of_str("m3"))
+    req3.set_str("messages", msgs3)
+    var _c3 = collect_stream(call_1(gp(llm.share(), "stream"), llm.share(), req3))
+
+    var same_opts = gp(same_ad, "lastOptions")
+    var other_opts = gp(other_ad, "lastOptions")
+    var same_src = gp(gp(same_opts.share(), "messages").arr_get(0), "source")
+    var other_src = gp(gp(other_opts.share(), "messages").arr_get(0), "source")
+    var proj_file = gp(gp(same_opts.share(), "messages").arr_get(1), "content").arr_get(0)
+    var file_txt = call_1(gp(llm.share(), "fileRequestText"), llm, fref).as_str()
+    var fields = "\"routedProvider\":" + json_quote(gp(same_opts, "provider").as_str()) + ",\"sameKeptReplay\":" + bstr(gp(same_src, "replayState").tag() != 0) + ",\"otherStrippedReplay\":" + bstr(gp(other_src.share(), "replayState").tag() == 0) + ",\"otherKeptProv\":" + json_quote(gp(other_src, "provider").as_str()) + ",\"frozenPreserved\":" + bstr(other_opts.is_frozen()) + ",\"origStillHasReplay\":" + bstr(gp(gp(ast_msg, "source"), "replayState").tag() != 0) + ",\"fileHasSandboxPath\":" + bstr(gp(proj_file.share(), "type").as_str() == "text" && str_contains(gp(proj_file, "text").as_str(), "\"/sandbox/notes.txt\"")) + ",\"fileReqHasPath\":" + bstr(str_contains(file_txt, "\"/sandbox/notes.txt\""))
+    emit_trace(c, 1, "waterfall_file_and_image_projections", fields)
+
+    var s2 = make_setup()
+    var llm2 = gp(s2, "llm")
+    var mr = JsVal.of_object()
+    mr.set_str("provider", JsVal.of_str("nope"))
+    mr.set_str("model", JsVal.of_str("m"))
+    mr.set_str("messages", JsVal.of_array())
+    var mc = collect_stream(call_1(gp(llm2.share(), "stream"), llm2.share(), mr))
+    var mf = mc.arr_get(mc.arr_len() - 1)
+
+    var ac = create_abort_controller()
+    var _ab = call_1(gp(ac.share(), "abort"), ac.share(), JsVal.of_str("cancelled"))
+    var stop_err = js_new_error("stopped", JsVal.of_undefined())
+    var ps_f = JsVal.of_array()
+    ps_f.arr_push(JsVal.of_str("fail"))
+    var _hf = call_2(gp(llm2.share(), "registerAdapter"), llm2.share(), ps_f, make_throwing_adapter(stop_err, JsVal.of_undefined()))
+    var ar = JsVal.of_object()
+    ar.set_str("provider", JsVal.of_str("fail"))
+    ar.set_str("model", JsVal.of_str("m"))
+    ar.set_str("messages", JsVal.of_array())
+    ar.set_str("signal", gp(ac, "signal"))
+    var ab_chunks = collect_stream(call_1(gp(llm2.share(), "stream"), llm2.share(), ar))
+    var af = ab_chunks.arr_get(ab_chunks.arr_len() - 1)
+
+    var cl_err = JsVal.of_object()
+    cl_err.set_str("message", JsVal.of_str("cleanup failed"))
+    var cl_st = JsVal.of_object()
+    cl_st.set_str("calls", JsVal.of_int(0))
+    cl_st.set_str("err", cl_err.share())
+    var cl_ad = make_recording_adapter(JsVal.of_undefined())
+    cl_ad.set_str("stream", mk_fn("cleanup_stream", cl_st.share()))
+    var ps_cl = JsVal.of_array()
+    ps_cl.arr_push(JsVal.of_str("cleanup"))
+    var _hcl = call_2(gp(llm2.share(), "registerAdapter"), llm2.share(), ps_cl, cl_ad)
+    var cr = JsVal.of_object()
+    cr.set_str("provider", JsVal.of_str("cleanup"))
+    cr.set_str("model", JsVal.of_str("m"))
+    cr.set_str("messages", JsVal.of_array())
+    var c_stream = call_1(gp(llm2.share(), "stream"), llm2.share(), cr)
+    var c_iter = call_0(proxy_get(c_stream.share(), JsKey.sym(sym_async_iterator()), c_stream.share()), c_stream)
+    var _first = await_p(call_0(gp(c_iter.share(), "next"), c_iter.share()))
+    var caught_cl = false
+    try {
+        var _ret = await_p(call_0(gp(c_iter.share(), "return"), c_iter))
+    } catch m {
+        caught_cl = take_thrown_val(m).same_ref(cl_err)
+    }
+
+    var nr_ad = make_recording_adapter(JsVal.of_undefined())
+    nr_ad.set_str("stream", mk_fn("noret_stream", JsVal.of_undefined()))
+    var ps_nr = JsVal.of_array()
+    ps_nr.arr_push(JsVal.of_str("noret"))
+    var _hnr = call_2(gp(llm2.share(), "registerAdapter"), llm2.share(), ps_nr, nr_ad)
+    var nr_req = JsVal.of_object()
+    nr_req.set_str("provider", JsVal.of_str("noret"))
+    nr_req.set_str("model", JsVal.of_str("m"))
+    nr_req.set_str("messages", JsVal.of_array())
+    var nr_stream = call_1(gp(llm2.share(), "stream"), llm2, nr_req)
+    var nr_iter = call_0(proxy_get(nr_stream.share(), JsKey.sym(sym_async_iterator()), nr_stream.share()), nr_stream)
+    var _nr_first = await_p(call_0(gp(nr_iter.share(), "next"), nr_iter.share()))
+    var _nr_ret = await_p(call_0(gp(nr_iter.share(), "return"), nr_iter))
+    var fields2 = "\"missingKind\":" + json_quote(gp(gp(mf.share(), "reason"), "kind").as_str()) + ",\"missingCode\":" + json_quote(gp(gp(gp(mf, "reason"), "failure"), "code").as_str()) + ",\"abortKind\":" + json_quote(gp(gp(af.share(), "reason"), "kind").as_str()) + ",\"abortMsg\":" + json_quote(gp(gp(gp(af, "reason"), "failure"), "message").as_str()) + ",\"cleanupCalls\":" + gp(cl_st, "calls").as_int().to(Str) + ",\"caughtCleanup\":" + bstr(caught_cl) + ",\"brokeNoRet\":true" + ",\"toolCallIdOk\":" + bstr(tool_call_id("tc-1") == "tc-1")
+    emit_trace(c, 2, "failure_normalization_and_cleanup", fields2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_v01_llm_error_api_key_and_barrel_reexports()
+    case_2_v02_topology_adapters_directory_and_discovery()
+    case_3_v03_catalog_model_resolution_and_prepare_call()
+    case_4_v04_stream_waterfall_projections_replay_and_errors()
+    say("ALL_SPEC_PASS|4")
+}
