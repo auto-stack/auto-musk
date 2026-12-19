@@ -1,0 +1,1731 @@
+// Pure Auto `@deepseek-ai/dsh-tools/pipeline` mirrored from
+// `packages/core/tools/src/pipeline.ts`
+// (blob 1a13c087481cdf9fe9a7a1a2c10796eebcc3eb96) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.JsCallable
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use util_values.index.assert_never
+use util_values.index.deep_freeze
+use util_values.index.snapshot_json_value
+use dsh_timeout.index.create_abort_controller
+use dsh_llm.index.is_harness_error
+use dsh_llm.index.is_js_error
+use dsh_scope.index.scope_target
+use error_codes.APPROVAL_CANCELLED
+use error_codes.APPROVAL_ERROR_NAME
+use error_codes.APPROVAL_REJECTED
+use error_codes.APPROVAL_UNAVAILABLE
+use contracts.TOOL_ABORTED
+use contracts.TOOL_ABORTED_BEFORE_DISPATCH
+use contracts.create_tool_not_found_error
+use contracts.create_tool_output_error
+use contracts.is_tool_output_error
+use json_schema.validate_json_schema_value
+
+pub use batch.execute_tool_batch
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-23`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_SYMBOL int = 8
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+
+const FN_REGULAR int = 0
+const FN_ARROW int = 1
+const FN_CLASS int = 5
+
+/// Type marker for `ToolExecutionSource`.
+pub type ToolExecutionSource { pub tag int }
+/// Type marker for `ScheduledToolPreparation`.
+pub type ScheduledToolPreparation { pub kind Str }
+/// Type marker for `ScheduledToolDispatch`.
+pub type ScheduledToolDispatch { pub kind Str }
+
+var _pl_proto_box List<JsVal> = List<JsVal>.new()
+var _pl_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn pl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pl_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pl_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn pl_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pl_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pl_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    args.push(a2.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pl_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn pl_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn pl_id_of(v JsVal) int {
+    var wk = v.weak_identity_key()
+    if wk > 0 {
+        return wk
+    }
+    var cid = v.container_id()
+    if cid >= 0 {
+        return cid + 1
+    }
+    return -1
+}
+
+fn pl_same_obj(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == TAG_UNDEFINED && tb == TAG_UNDEFINED {
+        return true
+    }
+    if ta == TAG_NULL && tb == TAG_NULL {
+        return true
+    }
+    if a.raw == b.raw {
+        return true
+    }
+    var ia = pl_id_of(a)
+    var ib = pl_id_of(b)
+    return ia > 0 && ia == ib
+}
+
+fn pl_copy_own_enum(dst JsVal, src JsVal) void {
+    if is_nullable(src) || (src.tag() != TAG_OBJECT && !pl_is_arr(src.share())) {
+        return
+    }
+    var keys = src.own_enumerable_string_keys()
+    var n = keys.len()
+    var i = 0
+    while i < n {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), pl_gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+fn pl_ctx_root_id(ctx_js JsVal) int {
+    var refl = pl_gp(ctx_js, "reflect")
+    if is_nullable(refl) {
+        return 0
+    }
+    var rid = pl_gp(refl, "_root_id")
+    if rid.tag() == TAG_INT {
+        return rid.as_int()
+    }
+    return 0
+}
+
+fn pl_ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: pl_ctx_root_id(ctx_js)
+    }
+}
+
+fn pl_make_type_error(msg Str) JsVal {
+    var e = new_js_error_obj("TypeError", msg)
+    return e
+}
+
+fn pl_make_error(msg Str) JsVal {
+    return new_js_error_obj("Error", msg)
+}
+
+fn new_js_error_obj(name Str, msg Str) JsVal {
+    var e = JsVal.of_object()
+    var _d1 = define_data_descriptor(e.share(), JsKey.str("name"), JsVal.of_str(name), true, false, true)
+    var _d2 = define_data_descriptor(e.share(), JsKey.str("message"), JsVal.of_str(msg), true, false, true)
+    var _d3 = define_data_descriptor(e.share(), JsKey.str("stack"), JsVal.of_str(""), true, false, true)
+    return e
+}
+
+// ===========================================================================
+// Weak identity map/set emulation (stored on pipeline state)
+// ===========================================================================
+
+fn wmap_set(arr JsVal, key JsVal, val JsVal) void {
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var pair = arr.arr_get(i)
+        if pl_same_obj(pl_gp(pair.share(), "k"), key.share()) {
+            pair.set_str("v", val)
+            return
+        }
+        i = i + 1
+    }
+    var entry = JsVal.of_object()
+    entry.set_str("k", key)
+    entry.set_str("v", val)
+    arr.arr_push(entry)
+}
+
+fn wmap_get(arr JsVal, key JsVal) JsVal {
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var pair = arr.arr_get(i)
+        if pl_same_obj(pl_gp(pair.share(), "k"), key.share()) {
+            return pl_gp(pair, "v")
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn wmap_has(arr JsVal, key JsVal) bool {
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var pair = arr.arr_get(i)
+        if pl_same_obj(pl_gp(pair, "k"), key.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn wmap_delete(arr JsVal, key JsVal) void {
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var pair = arr.arr_get(i)
+        if pl_same_obj(pl_gp(pair, "k"), key.share()) {
+            arr.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn wset_add(arr JsVal, key JsVal) void {
+    if !wmap_has(arr.share(), key.share()) {
+        var entry = JsVal.of_object()
+        entry.set_str("k", key)
+        entry.set_str("v", JsVal.of_bool(true))
+        arr.arr_push(entry)
+    }
+}
+
+fn wset_has(arr JsVal, key JsVal) bool {
+    return wmap_has(arr, key)
+}
+
+// ===========================================================================
+// Compact 2-field JsCallable
+// ===========================================================================
+
+type PipelineCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pl_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PipelineCb {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+fn pl_mk_fn(name Str, op Str, state JsVal) JsVal {
+    return register_js_function(name, FN_ARROW, false, JsVal.of_undefined(), PipelineCb { op: op, state: state })
+}
+
+fn pl_mk_method(name Str, op Str, state JsVal) JsVal {
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), PipelineCb { op: op, state: state })
+}
+
+fn pl_bind_method(fn_val JsVal, this_obj JsVal) JsVal {
+    if fn_val.tag() != TAG_FUNC {
+        return JsVal.of_undefined()
+    }
+    var box = JsVal.of_object()
+    box.set_str("fn", fn_val)
+    box.set_str("this", this_obj)
+    return pl_mk_fn("bound", "bound_call", box)
+}
+
+// ===========================================================================
+// Error & presentation helpers (`pipeline.ts:624-791`)
+// ===========================================================================
+
+fn pl_value_to_string(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_UNDEFINED { return "undefined" }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_NAN { return "NaN" }
+    if t == TAG_POS_INF { return "Infinity" }
+    if t == TAG_NEG_INF { return "-Infinity" }
+    if t == TAG_FLOAT {
+        return js_number_to_string(v.as_f64())
+    }
+    if t == TAG_SYMBOL {
+        return "Symbol(" + v.as_sym().desc + ")"
+    }
+    if t == TAG_OBJECT || t == TAG_FUNC || pl_is_arr(v.share()) {
+        var ts = pl_gp(v.share(), "toString")
+        if ts.tag() == TAG_FUNC {
+            var res = pl_call_0(ts, v.share())
+            if res.tag() == TAG_STR { return res.as_str() }
+            var rt = res.tag()
+            if rt != TAG_OBJECT && rt != TAG_FUNC && !pl_is_arr(res.share()) {
+                return pl_value_to_string(res)
+            }
+        }
+        var vo = pl_gp(v.share(), "valueOf")
+        if vo.tag() == TAG_FUNC {
+            var res2 = pl_call_0(vo, v.share())
+            if res2.tag() != TAG_OBJECT && res2.tag() != TAG_FUNC && !pl_is_arr(res2.share()) {
+                return pl_value_to_string(res2)
+            }
+        }
+        return "[object Object]"
+    }
+    return ""
+}
+
+/// Best-effort human-readable message from an arbitrary thrown value (`toolErrorMessage`).
+pub fn tool_error_message(error JsVal) Str {
+    var failed = false
+    var msg = ""
+    try {
+        if is_js_error(error.share()) {
+            var m = pl_gp(error.share(), "message")
+            msg = pl_value_to_string(m)
+        } else {
+            var t = error.tag()
+            if (t == TAG_OBJECT || pl_is_arr(error.share())) && proxy_has(error.share(), JsKey.str("message")) {
+                var m2 = pl_gp(error.share(), "message")
+                if m2.tag() == TAG_STR {
+                    msg = m2.as_str()
+                } else {
+                    msg = pl_value_to_string(error.share())
+                }
+            } else {
+                msg = pl_value_to_string(error.share())
+            }
+        }
+    } catch m {
+        var _e = take_thrown_val(m)
+        failed = true
+    }
+    if failed {
+        return "<unprintable thrown value>"
+    }
+    return msg
+}
+
+fn failure_message_from_content(content JsVal) Str {
+    var out = ""
+    var n = content.arr_len()
+    var i = 0
+    while i < n {
+        if i > 0 { out = out + "\n" }
+        var block = content.arr_get(i)
+        var bt = pl_gp(block.share(), "type").as_str()
+        if bt == "text" {
+            out = out + pl_gp(block, "text").as_str()
+        } else {
+            out = out + "[" + bt + " content]"
+        }
+        i = i + 1
+    }
+    if out.len() > 0 {
+        return out
+    }
+    return "tool result blocked by post-execute policy"
+}
+
+fn materialize_presentation(candidate JsVal) JsVal {
+    var detached = snapshot_json_value(candidate)
+    if detached.tag() == TAG_UNDEFINED {
+        throw_js_val(pl_make_type_error("tool result must be losslessly JSON-serializable"))
+        return JsVal.of_undefined()
+    }
+    return deep_freeze(detached)
+}
+
+fn pl_error_info(error JsVal) JsVal {
+    var out = JsVal.of_undefined()
+    try {
+        if is_harness_error(error.share()) {
+            var info = JsVal.of_object()
+            info.set_str("name", pl_gp(error.share(), "name"))
+            info.set_str("code", pl_gp(error, "code"))
+            out = info
+        }
+    } catch m {
+        var _e = take_thrown_val(m)
+        out = JsVal.of_undefined()
+    }
+    return out
+}
+
+fn approval_denial(reason Str, code Str) JsVal {
+    var info = JsVal.of_object()
+    info.set_str("name", JsVal.of_str(APPROVAL_ERROR_NAME))
+    info.set_str("code", JsVal.of_str(code))
+    var out = JsVal.of_object()
+    out.set_str("kind", JsVal.of_str("deny"))
+    out.set_str("reason", JsVal.of_str(reason))
+    out.set_str("info", info)
+    return out
+}
+
+fn is_unclassified_cancellation(error JsVal, signal JsVal) bool {
+    if pl_error_info(error.share()).tag() != TAG_UNDEFINED {
+        return false
+    }
+    var matched = false
+    try {
+        var reason = pl_gp(signal, "reason")
+        if error.raw == reason.raw {
+            matched = true
+        } else if is_js_error(error.share()) {
+            var nm = pl_gp(error, "name")
+            if nm.tag() == TAG_STR && nm.as_str() == "AbortError" {
+                matched = true
+            }
+        }
+    } catch m {
+        var _e = take_thrown_val(m)
+        matched = false
+    }
+    return matched
+}
+
+fn tool_error_result_with_info(error JsVal, info JsVal) JsVal {
+    var message = tool_error_message(error)
+    var content = JsVal.of_array()
+    var b0 = JsVal.of_object()
+    b0.set_str("type", JsVal.of_str("text"))
+    b0.set_str("text", JsVal.of_str("Error: " + message))
+    content.arr_push(b0)
+
+    var err = JsVal.of_object()
+    err.set_str("message", JsVal.of_str(message))
+    if info.tag() != TAG_UNDEFINED {
+        err.set_str("info", info)
+    }
+    var out = JsVal.of_object()
+    out.set_str("content", content)
+    out.set_str("isError", JsVal.of_bool(true))
+    out.set_str("error", err)
+    return out
+}
+
+fn tool_error_result(error JsVal) JsVal {
+    var info = pl_error_info(error.share())
+    return tool_error_result_with_info(error, info)
+}
+
+fn pl_is_aborted(signal JsVal) bool {
+    return pl_is_truthy(pl_gp(signal, "aborted"))
+}
+
+fn fuse_tool_signals(caller JsVal, wrapper JsVal) JsVal {
+    if pl_same_obj(caller.share(), wrapper.share()) {
+        var same_out = JsVal.of_object()
+        same_out.set_str("signal", caller)
+        same_out.set_str("dispose", pl_mk_fn("dispose", "noop", JsVal.of_undefined()))
+        return same_out
+    }
+    var ctrl = create_abort_controller()
+    var sig = pl_gp(ctrl.share(), "signal")
+    var fstate = JsVal.of_object()
+    fstate.set_str("controller", ctrl)
+    fstate.set_str("caller", caller.share())
+    fstate.set_str("wrapper", wrapper.share())
+    fstate.set_str("listening", JsVal.of_bool(false))
+    var on_caller = pl_mk_fn("abortFromCaller", "fuse_from_caller", fstate.share())
+    var on_wrapper = pl_mk_fn("abortFromWrapper", "fuse_from_wrapper", fstate.share())
+    fstate.set_str("onCaller", on_caller.share())
+    fstate.set_str("onWrapper", on_wrapper.share())
+    var dispose_fn = pl_mk_fn("dispose", "fuse_dispose", fstate.share())
+
+    if pl_is_aborted(wrapper.share()) {
+        var _u = pl_call_0(on_wrapper, JsVal.of_undefined())
+    } else if pl_is_aborted(caller.share()) {
+        var _u = pl_call_0(on_caller, JsVal.of_undefined())
+    } else {
+        fstate.set_str("listening", JsVal.of_bool(true))
+        var once_opts = JsVal.of_object()
+        once_opts.set_str("once", JsVal.of_bool(true))
+        var _u1 = pl_call_3(pl_gp(caller.share(), "addEventListener"), caller, JsVal.of_str("abort"), on_caller, once_opts.share())
+        var _u2 = pl_call_3(pl_gp(wrapper.share(), "addEventListener"), wrapper, JsVal.of_str("abort"), on_wrapper, once_opts)
+    }
+    var out = JsVal.of_object()
+    out.set_str("signal", sig)
+    out.set_str("dispose", dispose_fn)
+    return out
+}
+
+fn tool_aborted_result(prior JsVal) JsVal {
+    var content = JsVal.of_array()
+    var b0 = JsVal.of_object()
+    b0.set_str("type", JsVal.of_str("text"))
+    b0.set_str("text", JsVal.of_str("Error: tool call aborted"))
+    content.arr_push(b0)
+    var info = JsVal.of_object()
+    info.set_str("name", JsVal.of_str("AbortError"))
+    info.set_str("code", JsVal.of_str(TOOL_ABORTED))
+    var err = JsVal.of_object()
+    err.set_str("message", JsVal.of_str("tool call aborted"))
+    err.set_str("info", info)
+    var out = JsVal.of_object()
+    out.set_str("content", content)
+    out.set_str("isError", JsVal.of_bool(true))
+    out.set_str("error", err)
+    if !is_nullable(prior) {
+        var extras = pl_gp(prior, "additionalContexts")
+        if pl_is_arr(extras.share()) && extras.arr_len() > 0 {
+            out.set_str("additionalContexts", extras)
+        }
+    }
+    return out
+}
+
+fn tool_aborted_before_dispatch_result(prior JsVal) JsVal {
+    var content = JsVal.of_array()
+    var b0 = JsVal.of_object()
+    b0.set_str("type", JsVal.of_str("text"))
+    b0.set_str("text", JsVal.of_str("Error: tool call aborted before dispatch"))
+    content.arr_push(b0)
+    var info = JsVal.of_object()
+    info.set_str("name", JsVal.of_str("AbortError"))
+    info.set_str("code", JsVal.of_str(TOOL_ABORTED_BEFORE_DISPATCH))
+    var err = JsVal.of_object()
+    err.set_str("message", JsVal.of_str("tool call aborted before dispatch"))
+    err.set_str("info", info)
+    var out = JsVal.of_object()
+    out.set_str("content", content)
+    out.set_str("isError", JsVal.of_bool(true))
+    out.set_str("error", err)
+    if !is_nullable(prior) {
+        var extras = pl_gp(prior, "additionalContexts")
+        if pl_is_arr(extras.share()) && extras.arr_len() > 0 {
+            out.set_str("additionalContexts", extras)
+        }
+    }
+    return out
+}
+
+fn projection_error(tool_name Str, projector Str, error JsVal) JsVal {
+    var vs = JsVal.of_array()
+    vs.arr_push(JsVal.of_str("output." + projector + " failed: " + tool_error_message(error)))
+    return create_tool_output_error(tool_name, vs)
+}
+
+fn snapshot_projection(tool_name Str, projector Str, candidate JsVal) JsVal {
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var detached = JsVal.of_undefined()
+    try {
+        detached = snapshot_json_value(candidate)
+        if detached.tag() == TAG_UNDEFINED {
+            var vs = JsVal.of_array()
+            vs.arr_push(JsVal.of_str("output." + projector + " returned non-lossless JSON"))
+            throw_js_val(create_tool_output_error(tool_name.clone(), vs))
+        }
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        if is_tool_output_error(err_val.share()) {
+            throw_js_val(err_val)
+            return JsVal.of_undefined()
+        }
+        throw_js_val(projection_error(tool_name, projector, err_val))
+        return JsVal.of_undefined()
+    }
+    return detached
+}
+
+fn snapshot_tool_value(tool_name Str, candidate JsVal) JsVal {
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var detached = JsVal.of_undefined()
+    try {
+        detached = snapshot_json_value(candidate)
+        if detached.tag() == TAG_UNDEFINED {
+            var vs = JsVal.of_array()
+            vs.arr_push(JsVal.of_str("value is not lossless JSON"))
+            throw_js_val(create_tool_output_error(tool_name.clone(), vs))
+        }
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        if is_tool_output_error(err_val.share()) {
+            throw_js_val(err_val)
+            return JsVal.of_undefined()
+        }
+        var vs2 = JsVal.of_array()
+        vs2.arr_push(JsVal.of_str("value snapshot failed: " + tool_error_message(err_val)))
+        throw_js_val(create_tool_output_error(tool_name, vs2))
+        return JsVal.of_undefined()
+    }
+    return detached
+}
+
+// ===========================================================================
+// Pipeline core methods
+// ===========================================================================
+
+fn pl_get_tool(st JsVal, name Str, scope JsVal, tool_set JsVal) JsVal {
+    var source = pl_gp(st.share(), "source")
+    var src_get = pl_gp(source.share(), "get")
+    if src_get.tag() == TAG_UNDEFINED {
+        var tools = pl_gp(st, "tools")
+        return pl_call_3(pl_gp(tools.share(), "executable"), tools, JsVal.of_str(name), scope, tool_set)
+    }
+    return pl_call_3(src_get, source, JsVal.of_str(name), scope, tool_set)
+}
+
+fn pl_source_reject(st JsVal, name Str, nested bool) JsVal {
+    var source = pl_gp(st, "source")
+    var rej = pl_gp(source.share(), "reject")
+    if rej.tag() != TAG_FUNC {
+        return JsVal.of_undefined()
+    }
+    return pl_call_2(rej, source, JsVal.of_str(name), JsVal.of_bool(nested))
+}
+
+fn pl_resolve_execution(st JsVal, name Str, scope JsVal, nested bool, tool_set JsVal) JsVal {
+    var tool = pl_get_tool(st.share(), name.clone(), scope, tool_set)
+    if tool.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var rej = pl_source_reject(st, name, nested)
+    if rej.tag() != TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    return tool
+}
+
+fn pl_caller_cancelled(st JsVal, exec JsVal) bool {
+    var cs = wmap_get(pl_gp(st, "cancellationStates"), exec)
+    if cs.tag() == TAG_UNDEFINED {
+        throw_js_val(pl_make_error("tool registry scheduler invariant violated: missing cancellation state"))
+        return false
+    }
+    return pl_is_aborted(pl_gp(cs, "callerSignal"))
+}
+
+fn pl_cancellation_result(st JsVal, exec JsVal, prior JsVal) JsVal {
+    var cs = wmap_get(pl_gp(st, "cancellationStates"), exec)
+    if cs.tag() == TAG_UNDEFINED {
+        throw_js_val(pl_make_error("tool registry scheduler invariant violated: missing cancellation state"))
+        return JsVal.of_undefined()
+    }
+    if pl_gp(cs, "bodyInvoked").as_bool() {
+        return tool_aborted_result(prior)
+    }
+    return tool_aborted_before_dispatch_result(prior)
+}
+
+fn pl_mark_canonical(st JsVal, exec JsVal, result JsVal) JsVal {
+    wmap_set(pl_gp(st, "canonicalResults"), result.share(), pl_gp(exec, "token"))
+    return result
+}
+
+fn pl_materialize_final_result(result JsVal) JsVal {
+    var presentation = JsVal.of_object()
+    presentation.set_str("content", pl_gp(result.share(), "content"))
+    var meta = pl_gp(result.share(), "meta")
+    if meta.tag() != TAG_UNDEFINED {
+        presentation.set_str("meta", meta)
+    }
+    var extras = pl_gp(result.share(), "additionalContexts")
+    if extras.tag() != TAG_UNDEFINED {
+        presentation.set_str("additionalContexts", extras)
+    }
+    if pl_is_truthy(pl_gp(result.share(), "isError")) {
+        var err_out = JsVal.of_object()
+        err_out.set_str("isError", JsVal.of_bool(true))
+        err_out.set_str("error", pl_gp(result, "error"))
+        pl_copy_own_enum(err_out.share(), presentation)
+        return materialize_presentation(err_out)
+    }
+    var ok_in = JsVal.of_object()
+    ok_in.set_str("isError", JsVal.of_bool(false))
+    pl_copy_own_enum(ok_in.share(), presentation)
+    var ct = pl_gp(result.share(), "concludesTurn")
+    if ct.tag() == TAG_BOOL && ct.as_bool() {
+        ok_in.set_str("concludesTurn", JsVal.of_bool(true))
+    }
+    var detached = materialize_presentation(ok_in)
+    var combined = JsVal.of_object()
+    pl_copy_own_enum(combined.share(), detached)
+    combined.set_str("value", pl_gp(result, "value"))
+    return deep_freeze(combined)
+}
+
+fn pl_create_success_result(st JsVal, exec JsVal, tool JsVal, candidate JsVal) JsVal {
+    var tool_name = pl_gp(tool.share(), "name").as_str()
+    var detached = snapshot_tool_value(tool_name.clone(), candidate)
+    var output = pl_gp(tool.share(), "output")
+    var out_schema = pl_gp(output.share(), "schema")
+    var violations = validate_json_schema_value(out_schema, detached.share(), "value")
+    if violations.arr_len() > 0 {
+        throw_js_val(create_tool_output_error(tool_name, violations))
+        return JsVal.of_undefined()
+    }
+    var value = deep_freeze(detached)
+    var render_fn = pl_gp(output.share(), "render")
+    var r_threw = false
+    var r_err = JsVal.of_undefined()
+    var rendered = JsVal.of_undefined()
+    try {
+        rendered = pl_call_2(render_fn, output.share(), pl_gp(exec.share(), "arguments"), value.share())
+    } catch m {
+        r_threw = true
+        r_err = take_thrown_val(m)
+    }
+    if r_threw {
+        throw_js_val(projection_error(tool_name, "render", r_err))
+        return JsVal.of_undefined()
+    }
+    var content = snapshot_projection(tool_name.clone(), "render", rendered)
+    var has_meta = false
+    var meta = JsVal.of_undefined()
+    var pm_fn = pl_gp(output.share(), "presentationMeta")
+    if pm_fn.tag() != TAG_UNDEFINED {
+        var p_threw = false
+        var p_err = JsVal.of_undefined()
+        var projected = JsVal.of_undefined()
+        try {
+            projected = pl_call_2(pm_fn, output, pl_gp(exec.share(), "arguments"), value.share())
+        } catch m {
+            p_threw = true
+            p_err = take_thrown_val(m)
+        }
+        if p_threw {
+            throw_js_val(projection_error(tool_name, "presentationMeta", p_err))
+            return JsVal.of_undefined()
+        }
+        meta = snapshot_projection(tool_name, "presentationMeta", projected)
+        if meta.tag() != TAG_UNDEFINED {
+            has_meta = true
+        }
+    }
+    var concludes = wset_has(pl_gp(st.share(), "concludingExecutions"), exec.share())
+    var cand = JsVal.of_object()
+    cand.set_str("isError", JsVal.of_bool(false))
+    cand.set_str("value", value)
+    cand.set_str("content", content)
+    if has_meta {
+        cand.set_str("meta", meta)
+    }
+    if concludes {
+        cand.set_str("concludesTurn", JsVal.of_bool(true))
+    }
+    var mat = pl_materialize_final_result(cand)
+    return pl_mark_canonical(st, exec, mat)
+}
+
+fn pl_normalize_dispatch_result(st JsVal, exec JsVal, result JsVal) JsVal {
+    var tok = wmap_get(pl_gp(st.share(), "canonicalResults"), result.share())
+    if tok.tag() != TAG_UNDEFINED && tok.raw == pl_gp(exec.share(), "token").raw {
+        return result
+    }
+    if pl_is_truthy(pl_gp(result.share(), "isError")) {
+        var norm_err = JsVal.of_object()
+        norm_err.set_str("isError", JsVal.of_bool(true))
+        norm_err.set_str("error", pl_gp(result.share(), "error"))
+        norm_err.set_str("content", pl_gp(result.share(), "content"))
+        var m = pl_gp(result.share(), "meta")
+        if m.tag() != TAG_UNDEFINED { norm_err.set_str("meta", m) }
+        var ex = pl_gp(result, "additionalContexts")
+        if ex.tag() != TAG_UNDEFINED { norm_err.set_str("additionalContexts", ex) }
+        return pl_mark_canonical(st, exec, norm_err)
+    }
+    var tname = pl_gp(exec.share(), "name").as_str()
+    var nested = pl_gp(exec.share(), "parent").tag() != TAG_UNDEFINED
+    var tool = pl_resolve_execution(st.share(), tname.clone(), pl_gp(exec.share(), "agent"), nested, pl_gp(exec.share(), "toolSet"))
+    if tool.tag() == TAG_UNDEFINED {
+        throw_js_val(create_tool_not_found_error(tname, JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var normalized = pl_create_success_result(st.share(), exec.share(), tool, pl_gp(result.share(), "value"))
+    var ex2 = pl_gp(result, "additionalContexts")
+    if ex2.tag() != TAG_UNDEFINED {
+        var out = JsVal.of_object()
+        pl_copy_own_enum(out.share(), normalized)
+        out.set_str("additionalContexts", ex2)
+        return pl_mark_canonical(st, exec, out)
+    }
+    return normalized
+}
+
+fn pl_execution_mode(st JsVal, exec JsVal) JsVal {
+    var excl = JsVal.of_object()
+    excl.set_str("kind", JsVal.of_str("exclusive"))
+    var tname = pl_gp(exec.share(), "name").as_str()
+    var nested = pl_gp(exec.share(), "parent").tag() != TAG_UNDEFINED
+    var tool = pl_resolve_execution(st, tname, pl_gp(exec.share(), "agent"), nested, pl_gp(exec.share(), "toolSet"))
+    if tool.tag() == TAG_UNDEFINED {
+        return excl
+    }
+    var cls = pl_gp(tool.share(), "isConcurrencySafe")
+    if !pl_is_truthy(cls.share()) {
+        return excl
+    }
+    var safe = false
+    var threw = false
+    try {
+        var r = pl_call_1(cls, tool, pl_gp(exec, "arguments"))
+        if r.tag() == TAG_BOOL && r.as_bool() {
+            safe = true
+        }
+    } catch m {
+        var _e = take_thrown_val(m)
+        threw = true
+    }
+    if threw || !safe {
+        return excl
+    }
+    var par = JsVal.of_object()
+    par.set_str("kind", JsVal.of_str("parallel"))
+    return par
+}
+
+fn pl_create_execution(st JsVal, exec JsVal) JsVal {
+    var deferred = JsVal.of_array()
+    var token = JsVal.of_symbol(JsSymbol.unique("dsh.tool.execution"))
+    var call_id = pl_gp(exec.share(), "callId")
+    var root_call_id = pl_gp(exec.share(), "rootCallId")
+    if root_call_id.tag() == TAG_UNDEFINED {
+        root_call_id = call_id.share()
+    }
+    var name_v = pl_gp(exec.share(), "name")
+    var name_s = name_v.as_str()
+    var agent = pl_gp(exec.share(), "agent")
+    var tool_set = pl_gp(exec.share(), "toolSet")
+    var parent = pl_gp(exec.share(), "parent")
+    var schema_v = pl_gp(exec.share(), "schema")
+    var signal = pl_gp(exec.share(), "signal")
+
+    var visible = pl_get_tool(st.share(), name_s.clone(), agent.share(), tool_set.share())
+    var rejection = JsVal.of_undefined()
+    if visible.tag() != TAG_UNDEFINED {
+        rejection = pl_source_reject(st.share(), name_s, parent.tag() != TAG_UNDEFINED)
+    }
+    var rejected = rejection.tag() != TAG_UNDEFINED
+
+    var base = JsVal.of_object()
+    base.set_str("token", token)
+    base.set_str("callId", call_id)
+    base.set_str("rootCallId", root_call_id)
+    base.set_str("name", name_v)
+    base.set_str("signal", signal.share())
+    if agent.tag() != TAG_UNDEFINED { base.set_str("agent", agent) }
+    if tool_set.tag() != TAG_UNDEFINED { base.set_str("toolSet", tool_set) }
+    if parent.tag() != TAG_UNDEFINED { base.set_str("parent", parent) }
+    if schema_v.tag() != TAG_UNDEFINED { base.set_str("schema", schema_v) }
+    base.set_str("deferContext", pl_mk_fn("deferContext", "exec_defer_ctx", deferred.share()))
+    base.set_str("concludeTurn", pl_mk_method("concludeTurn", "exec_conclude_turn", pl_gp(st.share(), "concludingExecutions")))
+
+    var captured_fin = JsVal.of_undefined()
+    var captured_proj = JsVal.of_undefined()
+    if visible.tag() != TAG_UNDEFINED {
+        captured_fin = pl_bind_method(pl_gp(visible.share(), "finalizeContent"), visible.share())
+        captured_proj = pl_bind_method(pl_gp(visible.share(), "projectContent"), visible)
+    }
+    var eff_fin = captured_fin.share()
+    if rejected && !pl_is_aborted(signal.share()) {
+        eff_fin = JsVal.of_undefined()
+    }
+
+    var snap_threw = false
+    var snap_err = JsVal.of_undefined()
+    var detached = JsVal.of_undefined()
+    try {
+        detached = snapshot_json_value(pl_gp(exec, "arguments"))
+        if detached.tag() == TAG_UNDEFINED {
+            throw_js_val(pl_make_type_error("tool execution arguments must be losslessly JSON-serializable"))
+        }
+    } catch m {
+        snap_threw = true
+        snap_err = take_thrown_val(m)
+    }
+    if snap_threw {
+        var fail_exec = JsVal.of_object()
+        pl_copy_own_enum(fail_exec.share(), base)
+        fail_exec.set_str("arguments", JsVal.of_undefined())
+        wmap_set(pl_gp(st, "contentFinalizers"), fail_exec.share(), eff_fin)
+        var fout = JsVal.of_object()
+        fout.set_str("kind", JsVal.of_str("final-result"))
+        fout.set_str("exec", fail_exec)
+        fout.set_str("result", tool_error_result(snap_err))
+        return fout
+    }
+
+    var execution = JsVal.of_object()
+    pl_copy_own_enum(execution.share(), base)
+    execution.set_str("arguments", deep_freeze(detached))
+    wmap_set(pl_gp(st.share(), "deferredContexts"), execution.share(), deferred)
+    wmap_set(pl_gp(st.share(), "contentFinalizers"), execution.share(), eff_fin)
+    if !rejected {
+        wmap_set(pl_gp(st.share(), "contentProjectors"), execution.share(), captured_proj)
+    }
+    var cstate = JsVal.of_object()
+    cstate.set_str("callerSignal", signal.share())
+    cstate.set_str("bodyInvoked", JsVal.of_bool(false))
+    wmap_set(pl_gp(st, "cancellationStates"), execution.share(), cstate)
+
+    if rejected {
+        var rout = JsVal.of_object()
+        rout.set_str("kind", JsVal.of_str("final-result"))
+        rout.set_str("exec", execution)
+        if pl_is_aborted(signal) {
+            rout.set_str("result", tool_aborted_before_dispatch_result(JsVal.of_undefined()))
+        } else {
+            rout.set_str("result", tool_error_result(rejection))
+        }
+        return rout
+    }
+    var ok_out = JsVal.of_object()
+    ok_out.set_str("kind", JsVal.of_str("ready"))
+    ok_out.set_str("exec", execution)
+    return ok_out
+}
+
+fn pl_service_ask(st JsVal, exec JsVal, ask JsVal) JsVal {
+    var ctx_js = pl_gp(st, "ctx")
+    var refl = pl_gp(ctx_js.share(), "reflect")
+    var approval = pl_call_1(pl_gp(refl.share(), "get"), refl, JsVal.of_str("approval"))
+    var tname = pl_gp(exec.share(), "name").as_str()
+    if approval.tag() == TAG_UNDEFINED {
+        var reason_v = pl_gp(ask, "reason")
+        var r = "tool \"" + tname + "\" requires approval (not yet supported)"
+        if reason_v.tag() == TAG_STR {
+            r = reason_v.as_str()
+        }
+        var res = JsVal.of_object()
+        res.set_str("decision", approval_denial(r, APPROVAL_UNAVAILABLE))
+        res.set_str("approvalCancelled", JsVal.of_bool(false))
+        return promise_resolve(res)
+    }
+    var agent = pl_gp(exec.share(), "agent")
+    if agent.tag() == TAG_UNDEFINED {
+        var res2 = JsVal.of_object()
+        res2.set_str("decision", approval_denial("tool \"" + tname + "\" requires approval, but the call has no agent to route it through", APPROVAL_UNAVAILABLE))
+        res2.set_str("approvalCancelled", JsVal.of_bool(false))
+        return promise_resolve(res2)
+    }
+    var req = JsVal.of_object()
+    req.set_str("agent", agent)
+    req.set_str("toolName", JsVal.of_str(tname.clone()))
+    req.set_str("callId", pl_gp(exec.share(), "callId"))
+    var ar = pl_gp(ask.share(), "reason")
+    if ar.tag() != TAG_UNDEFINED { req.set_str("reason", ar) }
+    var adr = pl_gp(ask, "displayReason")
+    if adr.tag() != TAG_UNDEFINED { req.set_str("displayReason", adr) }
+    req.set_str("signal", pl_gp(exec, "signal"))
+
+    var req_p = promise_resolve(pl_call_1(pl_gp(approval.share(), "request"), approval, req))
+    return promise_then(req_p, pl_mk_fn("mapApproval", "map_approval_outcome", JsVal.of_str(tname)), JsVal.of_undefined())
+}
+
+fn pl_prepare(st JsVal, input JsVal) JsVal {
+    var created = pl_create_execution(st.share(), input)
+    if pl_gp(created.share(), "kind").as_str() != "ready" {
+        return promise_resolve(created)
+    }
+    var exec = pl_gp(created, "exec")
+    if pl_caller_cancelled(st.share(), exec.share()) {
+        var ab = JsVal.of_object()
+        ab.set_str("kind", JsVal.of_str("final-result"))
+        ab.set_str("exec", exec)
+        ab.set_str("result", tool_aborted_before_dispatch_result(JsVal.of_undefined()))
+        return promise_resolve(ab)
+    }
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var wf_p = JsVal.of_undefined()
+    try {
+        var tools = pl_gp(st.share(), "tools")
+        var carrier = scope_target(tools, pl_gp(exec.share(), "agent"))
+        var ev_svc = EventsService.from_ctx(pl_ctx_of_js(pl_gp(st.share(), "ctx")))
+        var wargs = List<JsVal>.new()
+        wargs.push(carrier.move)
+        wargs.push(JsVal.of_str("tools/pre-execute"))
+        wargs.push(exec.share())
+        wargs.push(pl_mk_fn("allowDefault", "pre_allow_default", JsVal.of_undefined()))
+        wf_p = promise_resolve(ev_svc.waterfall(wargs))
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        var fout = JsVal.of_object()
+        fout.set_str("kind", JsVal.of_str("final-result"))
+        fout.set_str("exec", exec)
+        fout.set_str("result", tool_error_result(err_val))
+        return promise_resolve(fout)
+    }
+    var pbox = JsVal.of_object()
+    pbox.set_str("st", st)
+    pbox.set_str("exec", exec)
+    var p1 = promise_then(wf_p, pl_mk_fn("afterPreWf", "prep_after_wf", pbox.share()), JsVal.of_undefined())
+    var p2 = promise_then(p1, pl_mk_fn("afterAsk", "prep_after_ask", pbox.share()), JsVal.of_undefined())
+    return promise_then(p2, JsVal.of_undefined(), pl_mk_fn("prepErr", "prep_catch_err", pbox))
+}
+
+fn pl_dispatch_tool_body(st JsVal, exec JsVal) JsVal {
+    var cstate = wmap_get(pl_gp(st.share(), "cancellationStates"), exec.share())
+    if cstate.tag() == TAG_UNDEFINED {
+        return promise_reject(pl_make_error("tool registry scheduler invariant violated: missing cancellation state"))
+    }
+    var wrapper_sig = pl_gp(exec.share(), "signal")
+    var fused = fuse_tool_signals(pl_gp(cstate.share(), "callerSignal"), wrapper_sig.share())
+    var sig = pl_gp(fused.share(), "signal")
+    var dispose_fn = pl_gp(fused, "dispose")
+    if pl_is_aborted(sig.share()) {
+        var _d = pl_call_0(dispose_fn, JsVal.of_undefined())
+        return promise_resolve(tool_aborted_before_dispatch_result(JsVal.of_undefined()))
+    }
+    exec.set_str("signal", sig.share())
+
+    var dbox = JsVal.of_object()
+    dbox.set_str("st", st.share())
+    dbox.set_str("exec", exec.share())
+    dbox.set_str("signal", sig.share())
+    dbox.set_str("wrapperSignal", wrapper_sig)
+    dbox.set_str("dispose", dispose_fn)
+
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var body_p = JsVal.of_undefined()
+    try {
+        var tname = pl_gp(exec.share(), "name").as_str()
+        var nested = pl_gp(exec.share(), "parent").tag() != TAG_UNDEFINED
+        var tool = pl_resolve_execution(st.share(), tname.clone(), pl_gp(exec.share(), "agent"), nested, pl_gp(exec.share(), "toolSet"))
+        if tool.tag() == TAG_UNDEFINED {
+            throw_js_val(create_tool_not_found_error(tname, JsVal.of_undefined()))
+        }
+        cstate.set_str("bodyInvoked", JsVal.of_bool(true))
+        dbox.set_str("tool", tool.share())
+        body_p = promise_resolve(pl_call_2(pl_gp(tool.share(), "execute"), tool, pl_gp(exec.share(), "arguments"), exec))
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    var settled = JsVal.of_undefined()
+    if threw {
+        settled = promise_resolve(pl_handle_body_error(sig, err_val))
+    } else {
+        settled = promise_then(
+            body_p,
+            pl_mk_fn("afterBodyOk", "body_after_ok", dbox.share()),
+            pl_mk_fn("afterBodyErr", "body_after_err", dbox.share())
+        )
+    }
+    return promise_finally(settled, pl_mk_fn("bodyFinally", "body_finally", dbox))
+}
+
+fn pl_handle_body_error(sig JsVal, err JsVal) JsVal {
+    if pl_is_aborted(sig.share()) && is_unclassified_cancellation(err.share(), sig) {
+        var info = JsVal.of_object()
+        info.set_str("name", JsVal.of_str("AbortError"))
+        info.set_str("code", JsVal.of_str(TOOL_ABORTED))
+        return tool_error_result_with_info(err, info)
+    }
+    return tool_error_result(err)
+}
+
+fn pl_dispatch_stage(st JsVal, exec JsVal) JsVal {
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var wf_p = JsVal.of_undefined()
+    var dbox = JsVal.of_object()
+    dbox.set_str("st", st.share())
+    dbox.set_str("exec", exec.share())
+    try {
+        var tools = pl_gp(st.share(), "tools")
+        var carrier = scope_target(tools, pl_gp(exec.share(), "agent"))
+        var ev_svc = EventsService.from_ctx(pl_ctx_of_js(pl_gp(st, "ctx")))
+        var wargs = List<JsVal>.new()
+        wargs.push(carrier.move)
+        wargs.push(JsVal.of_str("tools/execute"))
+        wargs.push(exec.move)
+        wargs.push(pl_mk_fn("dispatchBody", "dispatch_body_thunk", dbox.share()))
+        wf_p = promise_resolve(ev_svc.waterfall(wargs))
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        var fout = JsVal.of_object()
+        fout.set_str("kind", JsVal.of_str("final-result"))
+        fout.set_str("result", tool_error_result(err_val))
+        return promise_resolve(fout)
+    }
+    return promise_then(
+        wf_p,
+        pl_mk_fn("afterDispatchOk", "disp_after_ok", dbox.share()),
+        pl_mk_fn("afterDispatchErr", "disp_after_err", dbox)
+    )
+}
+
+fn pl_apply_final_content(st JsVal, exec JsVal, result JsVal) JsVal {
+    var fin = wmap_get(pl_gp(st, "contentFinalizers"), exec.share())
+    if fin.tag() == TAG_UNDEFINED {
+        return result
+    }
+    var content = pl_call_2(fin, JsVal.of_undefined(), exec, result.share())
+    if content.tag() == TAG_UNDEFINED {
+        return result
+    }
+    var out = JsVal.of_object()
+    pl_copy_own_enum(out.share(), result)
+    out.set_str("content", content)
+    return out
+}
+
+fn pl_notify_result(st JsVal, exec JsVal, result JsVal) void {
+    var _fr = exec.freeze()
+    var ctx_js = pl_gp(st.share(), "ctx")
+    var tname = pl_gp(exec.share(), "name").as_str()
+    var call_id = pl_gp(exec.share(), "callId").as_str()
+    var rbox = JsVal.of_object()
+    rbox.set_str("ctx", ctx_js.share())
+    rbox.set_str("prefix", JsVal.of_str("tool \"" + tname + "\" (" + call_id + "): tools/result observer failed: "))
+    var report_fn = pl_mk_fn("reportObsFail", "report_obs_fail", rbox)
+
+    var tools = pl_gp(st, "tools")
+    var carrier = scope_target(tools, pl_gp(exec.share(), "agent"))
+    var ev_svc = EventsService.from_ctx(pl_ctx_of_js(ctx_js))
+    var dargs = List<JsVal>.new()
+    dargs.push(carrier.move)
+    dargs.push(JsVal.of_str("tools/result"))
+    dargs.push(exec.share())
+    dargs.push(result.share())
+    var cbs = ev_svc.dispatch("emit", dargs)
+    var n = cbs.arr_len()
+    var i = 0
+    while i < n {
+        var cb = cbs.arr_get(i)
+        var failed = false
+        var err_val = JsVal.of_undefined()
+        var ret = JsVal.of_undefined()
+        try {
+            // `v_dispatch_bound` already binds `thisArg = carrier` and forwards payload args directly.
+            ret = pl_call_2(cb, JsVal.of_undefined(), exec.share(), result.share())
+        } catch m {
+            failed = true
+            err_val = take_thrown_val(m)
+        }
+        if failed {
+            var _u = pl_call_1(report_fn.share(), JsVal.of_undefined(), err_val)
+        } else {
+            var _u = promise_then(promise_resolve(ret), JsVal.of_undefined(), report_fn.share())
+        }
+        i = i + 1
+    }
+}
+
+fn pl_finish(st JsVal, exec JsVal, result JsVal) JsVal {
+    var mat1 = JsVal.of_undefined()
+    var t1 = false
+    var e1 = JsVal.of_undefined()
+    try {
+        mat1 = pl_materialize_final_result(result)
+    } catch m {
+        t1 = true
+        e1 = take_thrown_val(m)
+    }
+    if t1 {
+        mat1 = pl_materialize_final_result(tool_error_result(e1))
+    }
+    var fin_res = JsVal.of_undefined()
+    var t2 = false
+    var e2 = JsVal.of_undefined()
+    try {
+        fin_res = pl_materialize_final_result(pl_apply_final_content(st.share(), exec.share(), mat1))
+    } catch m {
+        t2 = true
+        e2 = take_thrown_val(m)
+    }
+    if t2 {
+        fin_res = pl_materialize_final_result(tool_error_result(e2))
+    }
+    pl_notify_result(st, exec, fin_res.share())
+    return fin_res
+}
+
+fn pl_post_execute(st JsVal, exec JsVal, result JsVal) JsVal {
+    var tools = pl_gp(st.share(), "tools")
+    var carrier = scope_target(tools, pl_gp(exec.share(), "agent"))
+    var ev_svc = EventsService.from_ctx(pl_ctx_of_js(pl_gp(st.share(), "ctx")))
+    var wargs = List<JsVal>.new()
+    wargs.push(carrier.move)
+    wargs.push(JsVal.of_str("tools/post-execute"))
+    wargs.push(exec.share())
+    wargs.push(result.share())
+    wargs.push(pl_mk_fn("acceptDefault", "post_accept_default", JsVal.of_undefined()))
+    var wf_p = promise_resolve(ev_svc.waterfall(wargs))
+    var pbox = JsVal.of_object()
+    pbox.set_str("st", st)
+    pbox.set_str("exec", exec)
+    pbox.set_str("result", result)
+    return promise_then(wf_p, pl_mk_fn("afterPostWf", "post_after_wf", pbox), JsVal.of_undefined())
+}
+
+fn pl_complete(st JsVal, exec JsVal, outcome JsVal) JsVal {
+    var kind = pl_gp(outcome.share(), "kind").as_str()
+    if kind == "final-result" {
+        return promise_resolve(pl_finish(st, exec, pl_gp(outcome, "result")))
+    }
+    if kind != "post-result" {
+        assert_never(outcome, JsVal.of_str("scheduled tool outcome"))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var result = pl_gp(outcome, "result")
+    var cbox = JsVal.of_object()
+    cbox.set_str("st", st.share())
+    cbox.set_str("exec", exec.share())
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var post_p = JsVal.of_undefined()
+    try {
+        var projs = pl_gp(st.share(), "contentProjectors")
+        var project = wmap_get(projs.share(), exec.share())
+        wmap_delete(projs, exec.share())
+        var projected = result.share()
+        if project.tag() == TAG_FUNC {
+            var content = pl_call_2(project, JsVal.of_undefined(), exec.share(), result.share())
+            if content.tag() != TAG_UNDEFINED {
+                var cand = JsVal.of_object()
+                pl_copy_own_enum(cand.share(), result)
+                cand.set_str("content", content)
+                projected = pl_mark_canonical(st.share(), exec.share(), pl_materialize_final_result(cand))
+            }
+        }
+        post_p = pl_post_execute(st.share(), exec.share(), projected)
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        return promise_resolve(pl_finish(st, exec, tool_error_result(err_val)))
+    }
+    return promise_then(
+        post_p,
+        pl_mk_fn("compOk", "comp_after_post", cbox.share()),
+        pl_mk_fn("compErr", "comp_after_err", cbox)
+    )
+}
+
+// ===========================================================================
+// Centralized dispatcher
+// ===========================================================================
+
+fn pl_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "bound_call" {
+        return proxy_apply(pl_gp(state.share(), "fn"), pl_gp(state, "this"), args)
+    }
+    if op == "fuse_dispose" {
+        if state.get_str("listening").as_bool() {
+            state.set_str("listening", JsVal.of_bool(false))
+            var caller = pl_gp(state.share(), "caller")
+            var wrapper = pl_gp(state.share(), "wrapper")
+            var _r1 = pl_call_2(pl_gp(caller.share(), "removeEventListener"), caller, JsVal.of_str("abort"), pl_gp(state.share(), "onCaller"))
+            var _r2 = pl_call_2(pl_gp(wrapper.share(), "removeEventListener"), wrapper, JsVal.of_str("abort"), pl_gp(state, "onWrapper"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "fuse_from_caller" || op == "fuse_from_wrapper" {
+        var src = pl_gp(state.share(), "caller")
+        if op == "fuse_from_wrapper" {
+            src = pl_gp(state.share(), "wrapper")
+        }
+        var reason = pl_gp(src, "reason")
+        var ctrl = pl_gp(state.share(), "controller")
+        var _a = pl_call_1(pl_gp(ctrl.share(), "abort"), ctrl, reason)
+        if state.get_str("listening").as_bool() {
+            state.set_str("listening", JsVal.of_bool(false))
+            var caller = pl_gp(state.share(), "caller")
+            var wrapper = pl_gp(state.share(), "wrapper")
+            var _r1 = pl_call_2(pl_gp(caller.share(), "removeEventListener"), caller, JsVal.of_str("abort"), pl_gp(state.share(), "onCaller"))
+            var _r2 = pl_call_2(pl_gp(wrapper.share(), "removeEventListener"), wrapper, JsVal.of_str("abort"), pl_gp(state, "onWrapper"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "exec_defer_ctx" {
+        state.arr_push(pl_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "exec_conclude_turn" {
+        wset_add(state, this_arg)
+        return JsVal.of_undefined()
+    }
+    if op == "pre_allow_default" {
+        var d = JsVal.of_object()
+        d.set_str("kind", JsVal.of_str("allow"))
+        return promise_resolve(d)
+    }
+    if op == "post_accept_default" {
+        var d = JsVal.of_object()
+        d.set_str("kind", JsVal.of_str("accept"))
+        return promise_resolve(d)
+    }
+    if op == "map_approval_outcome" {
+        var outcome = pl_arg(args, 0).as_str()
+        var tname = state.as_str()
+        var res = JsVal.of_object()
+        if outcome == "allowed-once" {
+            var al = JsVal.of_object()
+            al.set_str("kind", JsVal.of_str("allow"))
+            res.set_str("decision", al)
+            res.set_str("approvalCancelled", JsVal.of_bool(false))
+            return res
+        }
+        if outcome == "rejected" {
+            res.set_str("decision", approval_denial("the user rejected tool \"" + tname + "\"", APPROVAL_REJECTED))
+            res.set_str("approvalCancelled", JsVal.of_bool(false))
+            return res
+        }
+        if outcome == "cancelled" {
+            res.set_str("decision", approval_denial("approval for tool \"" + tname + "\" was cancelled", APPROVAL_CANCELLED))
+            res.set_str("approvalCancelled", JsVal.of_bool(true))
+            return res
+        }
+        if outcome == "unavailable" {
+            res.set_str("decision", approval_denial("tool \"" + tname + "\" requires approval, but no approval channel is available", APPROVAL_UNAVAILABLE))
+            res.set_str("approvalCancelled", JsVal.of_bool(false))
+            return res
+        }
+        assert_never(pl_arg(args, 0), JsVal.of_str("ApprovalOutcome"))
+        return JsVal.of_undefined()
+    }
+    if op == "prep_after_wf" {
+        var gate = pl_arg(args, 0)
+        var st = pl_gp(state.share(), "st")
+        var exec = pl_gp(state, "exec")
+        if pl_gp(gate.share(), "kind").as_str() == "ask" {
+            return pl_service_ask(st, exec, gate)
+        }
+        var out = JsVal.of_object()
+        out.set_str("decision", gate)
+        out.set_str("approvalCancelled", JsVal.of_bool(false))
+        return out
+    }
+    if op == "prep_after_ask" {
+        var ask_res = pl_arg(args, 0)
+        var st = pl_gp(state.share(), "st")
+        var exec = pl_gp(state, "exec")
+        var decision = pl_gp(ask_res.share(), "decision")
+        var app_cancelled = pl_gp(ask_res, "approvalCancelled").as_bool()
+        if pl_caller_cancelled(st.share(), exec.share()) && app_cancelled {
+            var r = JsVal.of_object()
+            r.set_str("kind", JsVal.of_str("post-result"))
+            r.set_str("exec", exec)
+            r.set_str("result", tool_aborted_before_dispatch_result(JsVal.of_undefined()))
+            return r
+        }
+        var dkind = pl_gp(decision.share(), "kind").as_str()
+        if dkind == "cancel" {
+            var r2 = JsVal.of_object()
+            r2.set_str("kind", JsVal.of_str("post-result"))
+            r2.set_str("exec", exec)
+            r2.set_str("result", tool_aborted_before_dispatch_result(JsVal.of_undefined()))
+            return r2
+        }
+        var denial = decision.share()
+        if dkind == "allow" {
+            var tools = pl_gp(st.share(), "tools")
+            denial = pl_call_1(pl_gp(tools.share(), "checkGuards"), tools, exec.share())
+        }
+        if denial.tag() != TAG_UNDEFINED {
+            var d_reason = pl_gp(denial.share(), "reason").as_str()
+            var d_info = pl_gp(denial, "info")
+            var content = JsVal.of_array()
+            var b0 = JsVal.of_object()
+            b0.set_str("type", JsVal.of_str("text"))
+            b0.set_str("text", JsVal.of_str("Error: " + d_reason))
+            content.arr_push(b0)
+            var err = JsVal.of_object()
+            err.set_str("message", JsVal.of_str(d_reason))
+            if d_info.tag() != TAG_UNDEFINED {
+                err.set_str("info", d_info)
+            }
+            var cand = JsVal.of_object()
+            cand.set_str("content", content)
+            cand.set_str("isError", JsVal.of_bool(true))
+            cand.set_str("error", err)
+            var r3 = JsVal.of_object()
+            r3.set_str("kind", JsVal.of_str("post-result"))
+            r3.set_str("exec", exec)
+            r3.set_str("result", pl_materialize_final_result(cand))
+            return r3
+        }
+        if pl_caller_cancelled(st, exec.share()) {
+            var r4 = JsVal.of_object()
+            r4.set_str("kind", JsVal.of_str("post-result"))
+            r4.set_str("exec", exec)
+            r4.set_str("result", tool_aborted_before_dispatch_result(JsVal.of_undefined()))
+            return r4
+        }
+        var ok_r = JsVal.of_object()
+        ok_r.set_str("kind", JsVal.of_str("dispatch"))
+        ok_r.set_str("exec", exec)
+        return ok_r
+    }
+    if op == "prep_catch_err" {
+        var r = JsVal.of_object()
+        r.set_str("kind", JsVal.of_str("final-result"))
+        r.set_str("exec", pl_gp(state, "exec"))
+        r.set_str("result", tool_error_result(pl_arg(args, 0)))
+        return r
+    }
+    if op == "dispatch_body_thunk" {
+        return pl_dispatch_tool_body(pl_gp(state.share(), "st"), pl_gp(state, "exec"))
+    }
+    if op == "body_after_ok" {
+        var st = pl_gp(state.share(), "st")
+        var exec = pl_gp(state.share(), "exec")
+        var sig = pl_gp(state.share(), "signal")
+        var tool = pl_gp(state, "tool")
+        var failed = false
+        var err_val = JsVal.of_undefined()
+        var result = JsVal.of_undefined()
+        try {
+            result = pl_create_success_result(st, exec, tool, pl_arg(args, 0))
+        } catch m {
+            failed = true
+            err_val = take_thrown_val(m)
+        }
+        if failed {
+            return pl_handle_body_error(sig, err_val)
+        }
+        if pl_is_aborted(sig) {
+            return tool_aborted_result(result)
+        }
+        return result
+    }
+    if op == "body_after_err" {
+        return pl_handle_body_error(pl_gp(state, "signal"), pl_arg(args, 0))
+    }
+    if op == "body_finally" {
+        var _d = pl_call_0(pl_gp(state.share(), "dispose"), JsVal.of_undefined())
+        pl_gp(state.share(), "exec").set_str("signal", pl_gp(state, "wrapperSignal"))
+        return JsVal.of_undefined()
+    }
+    if op == "disp_after_ok" {
+        var st = pl_gp(state.share(), "st")
+        var exec = pl_gp(state, "exec")
+        var normalized = pl_normalize_dispatch_result(st.share(), exec.share(), pl_arg(args, 0))
+        var deferred = wmap_get(pl_gp(st.share(), "deferredContexts"), exec.share())
+        if deferred.tag() == TAG_UNDEFINED {
+            throw_js_val(pl_make_error("tool registry scheduler invariant violated: unprepared execution"))
+            return JsVal.of_undefined()
+        }
+        var with_def = normalized.share()
+        if deferred.arr_len() > 0 {
+            var merged = JsVal.of_array()
+            var dn = deferred.arr_len()
+            var i = 0
+            while i < dn {
+                merged.arr_push(deferred.arr_get(i))
+                i = i + 1
+            }
+            var extras = pl_gp(normalized.share(), "additionalContexts")
+            if pl_is_arr(extras.share()) {
+                var en = extras.arr_len()
+                var j = 0
+                while j < en {
+                    merged.arr_push(extras.arr_get(j))
+                    j = j + 1
+                }
+            }
+            var out_obj = JsVal.of_object()
+            pl_copy_own_enum(out_obj.share(), normalized)
+            out_obj.set_str("additionalContexts", merged)
+            with_def = pl_mark_canonical(st.share(), exec.share(), out_obj)
+        }
+        var final_r = with_def.share()
+        if pl_caller_cancelled(st.share(), exec.share()) && !pl_is_truthy(pl_gp(with_def.share(), "isError")) {
+            final_r = pl_cancellation_result(st, exec, with_def)
+        }
+        var sout = JsVal.of_object()
+        sout.set_str("kind", JsVal.of_str("post-result"))
+        sout.set_str("result", final_r)
+        return sout
+    }
+    if op == "disp_after_err" {
+        var sout = JsVal.of_object()
+        sout.set_str("kind", JsVal.of_str("final-result"))
+        sout.set_str("result", tool_error_result(pl_arg(args, 0)))
+        return sout
+    }
+    if op == "report_obs_fail" {
+        var ctx_js = pl_gp(state.share(), "ctx")
+        var logger = pl_gp(ctx_js, "logger")
+        if !is_nullable(logger) {
+            var warn_fn = pl_gp(logger.share(), "warn")
+            if warn_fn.tag() == TAG_FUNC {
+                var msg = pl_gp(state, "prefix").as_str() + tool_error_message(pl_arg(args, 0))
+                var _u = pl_call_1(warn_fn, logger, JsVal.of_str(msg))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "post_after_wf" {
+        var decision = pl_arg(args, 0)
+        var st = pl_gp(state.share(), "st")
+        var exec = pl_gp(state.share(), "exec")
+        var result = pl_gp(state, "result")
+        var dec_ctxs = pl_gp(decision.share(), "additionalContexts")
+        if dec_ctxs.tag() == TAG_UNDEFINED {
+            dec_ctxs = JsVal.of_array()
+        }
+        if pl_gp(decision.share(), "kind").as_str() == "block" {
+            var feedback = pl_gp(decision.share(), "feedback")
+            var msg = failure_message_from_content(feedback.share())
+            var err = JsVal.of_object()
+            err.set_str("message", JsVal.of_str(msg))
+            var dinfo = pl_gp(decision, "info")
+            if dinfo.tag() != TAG_UNDEFINED {
+                err.set_str("info", dinfo)
+            }
+            var blk = JsVal.of_object()
+            blk.set_str("content", feedback)
+            blk.set_str("isError", JsVal.of_bool(true))
+            blk.set_str("error", err)
+            if dec_ctxs.arr_len() > 0 {
+                blk.set_str("additionalContexts", dec_ctxs)
+            }
+            return pl_mark_canonical(st, exec, blk)
+        }
+        var has_content = decision.has_own(JsKey.str("content"))
+        var has_value = decision.has_own(JsKey.str("value"))
+        if has_content && has_value {
+            throw_js_val(pl_make_type_error("tools/post-execute accept decision cannot replace both value and content"))
+            return JsVal.of_undefined()
+        }
+        var add_ctxs = JsVal.of_array()
+        var res_ctxs = pl_gp(result.share(), "additionalContexts")
+        if pl_is_arr(res_ctxs.share()) {
+            var ri = 0
+            while ri < res_ctxs.arr_len() {
+                add_ctxs.arr_push(res_ctxs.arr_get(ri))
+                ri = ri + 1
+            }
+        }
+        var di = 0
+        while di < dec_ctxs.arr_len() {
+            add_ctxs.arr_push(dec_ctxs.arr_get(di))
+            di = di + 1
+        }
+        if has_value {
+            if pl_is_truthy(pl_gp(result.share(), "isError")) {
+                throw_js_val(pl_make_type_error("tools/post-execute cannot replace the value of a failed result"))
+                return JsVal.of_undefined()
+            }
+            var tname = pl_gp(exec.share(), "name").as_str()
+            var nested = pl_gp(exec.share(), "parent").tag() != TAG_UNDEFINED
+            var tool = pl_resolve_execution(st.share(), tname.clone(), pl_gp(exec.share(), "agent"), nested, pl_gp(exec.share(), "toolSet"))
+            if tool.tag() == TAG_UNDEFINED {
+                throw_js_val(create_tool_not_found_error(tname, JsVal.of_undefined()))
+                return JsVal.of_undefined()
+            }
+            var replaced = pl_create_success_result(st.share(), exec.share(), tool, pl_gp(decision, "value"))
+            var out = JsVal.of_object()
+            pl_copy_own_enum(out.share(), replaced)
+            if add_ctxs.arr_len() > 0 {
+                out.set_str("additionalContexts", add_ctxs)
+            }
+            return pl_mark_canonical(st, exec, out)
+        }
+        var out2 = JsVal.of_object()
+        pl_copy_own_enum(out2.share(), result)
+        var rep_content = pl_gp(decision, "content")
+        if rep_content.tag() != TAG_UNDEFINED {
+            out2.set_str("content", rep_content)
+        }
+        if add_ctxs.arr_len() > 0 {
+            out2.set_str("additionalContexts", add_ctxs)
+        }
+        return pl_mark_canonical(st, exec, out2)
+    }
+    if op == "comp_after_post" {
+        var st = pl_gp(state.share(), "st")
+        var exec = pl_gp(state, "exec")
+        var post_res = pl_arg(args, 0)
+        var final_cand = post_res.share()
+        if pl_caller_cancelled(st.share(), exec.share()) && !pl_is_truthy(pl_gp(post_res.share(), "isError")) {
+            final_cand = pl_cancellation_result(st.share(), exec.share(), post_res)
+        }
+        return pl_finish(st, exec, final_cand)
+    }
+    if op == "comp_after_err" {
+        return pl_finish(pl_gp(state.share(), "st"), pl_gp(state, "exec"), tool_error_result(pl_arg(args, 0)))
+    }
+    if op == "pl_ctor" {
+        var ctx_js = pl_arg(args, 0)
+        var source = pl_arg(args, 1)
+        if source.tag() == TAG_UNDEFINED {
+            source = JsVal.of_object()
+        }
+        var inst = JsVal.of_object_with_proto(js_tool_execution_pipeline_proto())
+        var st = init_pipeline_state(ctx_js, source)
+        var _dp = define_data_descriptor(inst.share(), JsKey.str("_pl_state"), st, true, false, true)
+        return inst
+    }
+
+    var st = pl_gp(this_arg, "_pl_state")
+    if op == "pl_execution_mode" {
+        return pl_execution_mode(st, pl_arg(args, 0))
+    }
+    if op == "pl_prepare" {
+        return pl_prepare(st, pl_arg(args, 0))
+    }
+    if op == "pl_dispatch" {
+        return pl_dispatch_stage(st, pl_arg(args, 0))
+    }
+    if op == "pl_complete" {
+        return pl_complete(st, pl_arg(args, 0), pl_arg(args, 1))
+    }
+    return JsVal.of_undefined()
+}
+
+fn init_pipeline_state(ctx_js JsVal, source JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("source", source)
+    st.set_str("tools", pl_gp(ctx_js, "tools"))
+    st.set_str("deferredContexts", JsVal.of_array())
+    st.set_str("concludingExecutions", JsVal.of_array())
+    st.set_str("cancellationStates", JsVal.of_array())
+    st.set_str("contentFinalizers", JsVal.of_array())
+    st.set_str("contentProjectors", JsVal.of_array())
+    st.set_str("canonicalResults", JsVal.of_array())
+    return st
+}
+
+pub fn js_tool_execution_pipeline_proto() JsVal {
+    if _pl_proto_box.len() == 0 {
+        var p = JsVal.of_object()
+        p.set_str("executionMode", pl_mk_method("executionMode", "pl_execution_mode", JsVal.of_undefined()))
+        p.set_str("prepare", pl_mk_method("prepare", "pl_prepare", JsVal.of_undefined()))
+        p.set_str("dispatch", pl_mk_method("dispatch", "pl_dispatch", JsVal.of_undefined()))
+        p.set_str("complete", pl_mk_method("complete", "pl_complete", JsVal.of_undefined()))
+        _pl_proto_box.push(p.move)
+    }
+    return _pl_proto_box.get(0).share()
+}
+
+pub fn js_tool_execution_pipeline_ctor() JsVal {
+    if _pl_ctor_box.len() == 0 {
+        var cb JsCallable = PipelineCb { op: "pl_ctor", state: JsVal.of_undefined() }
+        var ctor = register_js_function("ToolExecutionPipeline", FN_CLASS, true, JsVal.of_undefined(), cb)
+        var proto = js_tool_execution_pipeline_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), proto.share(), false, false, false)
+        var _dc = define_data_descriptor(proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        _pl_ctor_box.push(ctor.move)
+    }
+    return _pl_ctor_box.get(0).share()
+}
+
+/// Shared invocation stages for batch and program schedulers (`ToolExecutionPipeline`).
+pub type ToolExecutionPipeline {
+    pub js_val JsVal
+
+    static fn create(ctx Context, source JsVal) ToolExecutionPipeline {
+        var src = source
+        if src.tag() == TAG_UNDEFINED {
+            src = JsVal.of_object()
+        }
+        var inst = JsVal.of_object_with_proto(js_tool_execution_pipeline_proto())
+        var st = init_pipeline_state(ctx.js_val.share(), src)
+        var _dp = define_data_descriptor(inst.share(), JsKey.str("_pl_state"), st, true, false, true)
+        return ToolExecutionPipeline { js_val: inst }
+    }
+
+    static fn ctor_js() JsVal {
+        return js_tool_execution_pipeline_ctor()
+    }
+}

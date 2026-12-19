@@ -1,0 +1,1299 @@
+// Pure Auto `@deepseek-ai/dsh-tools/batch` mirrored from
+// `packages/core/tools/src/batch.ts`
+// (blob e9a378d997e6a05c305e3bcc1ae6d2e124641f6d) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use util_values.index.assert_never
+use dsh_llm.index.create_tool_result_message
+use contracts.TOOL_ABORTED_BEFORE_DISPATCH
+use executor.create_tool_batch_execution_error
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-23`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+
+const FN_ARROW int = 1
+
+fn bt_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn bt_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn bt_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn bt_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn bt_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn bt_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    args.push(a2.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn bt_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn bt_is_js_integer(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT || t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv != fv || (fv - fv) != 0.0d {
+            return false
+        }
+        if fv >= 4503599627370496.0d || fv <= -4503599627370496.0d {
+            return true
+        }
+        return fv.to(i64).to(f64) == fv
+    }
+    return false
+}
+
+fn bt_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn bt_make_range_error(msg Str) JsVal {
+    var e = new_error_with_stack(msg.clone(), "")
+    var _d1 = define_data_descriptor(e.share(), JsKey.str("name"), JsVal.of_str("RangeError"), true, false, true)
+    var _d2 = define_data_descriptor(e.share(), JsKey.str("message"), JsVal.of_str(msg), true, false, true)
+    return e
+}
+
+fn bt_make_error(msg Str) JsVal {
+    var e = new_error_with_stack(msg.clone(), "")
+    var _d1 = define_data_descriptor(e.share(), JsKey.str("name"), JsVal.of_str("Error"), true, false, true)
+    var _d2 = define_data_descriptor(e.share(), JsKey.str("message"), JsVal.of_str(msg), true, false, true)
+    return e
+}
+
+// ===========================================================================
+// Strict UTF-16 JSON parser (handles `__proto__` own property, rejects trailing
+// non-whitespace characters, safe on multi-byte Unicode).
+// ===========================================================================
+
+fn jp_is_ws(c int) bool {
+    return c == 32 || c == 9 || c == 10 || c == 13
+}
+
+fn jp_skip_ws(units List<int>, pos List<int>) void {
+    var n = units.len()
+    var i = pos.get(0)
+    while i < n && jp_is_ws(units.get(i)) {
+        i = i + 1
+    }
+    pos.set(0, i)
+}
+
+fn jp_hex_digit(c int) int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+fn jp_read_hex4(units List<int>, pos int) int {
+    var n = units.len()
+    if pos + 4 > n {
+        throw_plain_error("SyntaxError", "Invalid Unicode escape in JSON")
+        return 0
+    }
+    var val = 0
+    var k = 0
+    while k < 4 {
+        var d = jp_hex_digit(units.get(pos + k))
+        if d < 0 {
+            throw_plain_error("SyntaxError", "Invalid Unicode escape in JSON")
+            return 0
+        }
+        val = (val * 16) + d
+        k = k + 1
+    }
+    return val
+}
+
+fn jp_parse_string(units List<int>, pos List<int>) Str {
+    var n = units.len()
+    var i = pos.get(0)
+    if i >= n || units.get(i) != 34 {
+        throw_plain_error("SyntaxError", "Expected '\"' in JSON string")
+        return ""
+    }
+    i = i + 1
+    var out = ""
+    while i < n {
+        var c = units.get(i)
+        if c == 34 {
+            pos.set(0, i + 1)
+            return out
+        }
+        if c < 32 {
+            throw_plain_error("SyntaxError", "Bad control character in JSON string")
+            return ""
+        }
+        if c == 92 {
+            i = i + 1
+            if i >= n {
+                throw_plain_error("SyntaxError", "Unterminated escape in JSON string")
+                return ""
+            }
+            var esc = units.get(i)
+            if esc == 34 { out = out + "\"" }
+            else if esc == 92 { out = out + "\\" }
+            else if esc == 47 { out = out + "/" }
+            else if esc == 98 { out = out + char.from_codepoint(8).to(Str) }
+            else if esc == 102 { out = out + char.from_codepoint(12).to(Str) }
+            else if esc == 110 { out = out + "\n" }
+            else if esc == 114 { out = out + "\r" }
+            else if esc == 116 { out = out + "\t" }
+            else if esc == 117 {
+                var u1 = jp_read_hex4(units, i + 1)
+                i = i + 4
+                if u1 >= 0xD800 && u1 <= 0xDBFF {
+                    if i + 2 < n && units.get(i + 1) == 92 && units.get(i + 2) == 117 {
+                        var u2 = jp_read_hex4(units, i + 3)
+                        if u2 >= 0xDC00 && u2 <= 0xDFFF {
+                            var full = 0x10000 + ((u1 - 0xD800) * 0x400) + (u2 - 0xDC00)
+                            out = out + char.from_codepoint(full).to(Str)
+                            i = i + 6
+                        } else {
+                            out = out + char.from_codepoint(0xFFFD).to(Str)
+                        }
+                    } else {
+                        out = out + char.from_codepoint(0xFFFD).to(Str)
+                    }
+                } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                    out = out + char.from_codepoint(0xFFFD).to(Str)
+                } else {
+                    out = out + char.from_codepoint(u1).to(Str)
+                }
+            } else {
+                throw_plain_error("SyntaxError", "Invalid escape in JSON string")
+                return ""
+            }
+            i = i + 1
+        } else if c >= 0xD800 && c <= 0xDBFF && i + 1 < n {
+            var low = units.get(i + 1)
+            if low >= 0xDC00 && low <= 0xDFFF {
+                var full = 0x10000 + ((c - 0xD800) * 0x400) + (low - 0xDC00)
+                out = out + char.from_codepoint(full).to(Str)
+                i = i + 2
+            } else {
+                out = out + char.from_codepoint(0xFFFD).to(Str)
+                i = i + 1
+            }
+        } else {
+            out = out + char.from_codepoint(c).to(Str)
+            i = i + 1
+        }
+    }
+    throw_plain_error("SyntaxError", "Unterminated JSON string")
+    return ""
+}
+
+fn jp_pow10(exp int) f64 {
+    var p = 1.0d
+    var b = 10.0d
+    var e = exp
+    var neg = false
+    if e < 0 {
+        neg = true
+        e = -e
+    }
+    while e > 0 {
+        if (e % 2) == 1 {
+            p = p * b
+        }
+        b = b * b
+        e = e / 2
+    }
+    if neg {
+        return 1.0d / p
+    }
+    return p
+}
+
+fn jp_parse_number(units List<int>, pos List<int>) JsVal {
+    var n = units.len()
+    var i = pos.get(0)
+    var neg = false
+    if i < n && units.get(i) == 45 {
+        neg = true
+        i = i + 1
+    }
+    if i >= n {
+        throw_plain_error("SyntaxError", "Unexpected end of JSON number")
+        return JsVal.of_undefined()
+    }
+    var int_start = i
+    var c0 = units.get(i)
+    if c0 == 48 {
+        i = i + 1
+        if i < n && units.get(i) >= 48 && units.get(i) <= 57 {
+            throw_plain_error("SyntaxError", "Leading zero in JSON number")
+            return JsVal.of_undefined()
+        }
+    } else if c0 >= 49 && c0 <= 57 {
+        while i < n && units.get(i) >= 48 && units.get(i) <= 57 {
+            i = i + 1
+        }
+    } else {
+        throw_plain_error("SyntaxError", "Invalid JSON number")
+        return JsVal.of_undefined()
+    }
+    var int_end = i
+    var has_frac = false
+    var frac_start = i
+    var frac_end = i
+    if i < n && units.get(i) == 46 {
+        has_frac = true
+        i = i + 1
+        frac_start = i
+        if i >= n || units.get(i) < 48 || units.get(i) > 57 {
+            throw_plain_error("SyntaxError", "Invalid fraction in JSON number")
+            return JsVal.of_undefined()
+        }
+        while i < n && units.get(i) >= 48 && units.get(i) <= 57 {
+            i = i + 1
+        }
+        frac_end = i
+    }
+    var has_exp = false
+    var exp_neg = false
+    var exp_val = 0
+    if i < n && (units.get(i) == 101 || units.get(i) == 69) {
+        has_exp = true
+        i = i + 1
+        if i < n && (units.get(i) == 43 || units.get(i) == 45) {
+            exp_neg = units.get(i) == 45
+            i = i + 1
+        }
+        if i >= n || units.get(i) < 48 || units.get(i) > 57 {
+            throw_plain_error("SyntaxError", "Invalid exponent in JSON number")
+            return JsVal.of_undefined()
+        }
+        while i < n && units.get(i) >= 48 && units.get(i) <= 57 {
+            if exp_val < 10000 {
+                exp_val = (exp_val * 10) + (units.get(i) - 48)
+            }
+            i = i + 1
+        }
+    }
+    pos.set(0, i)
+    if !has_frac && !has_exp && (int_end - int_start) <= 9 {
+        var iv = 0
+        var k = int_start
+        while k < int_end {
+            iv = (iv * 10) + (units.get(k) - 48)
+            k = k + 1
+        }
+        if neg {
+            if iv == 0 {
+                return JsVal.of_neg_zero()
+            }
+            return JsVal.of_int(-iv)
+        }
+        return JsVal.of_int(iv)
+    }
+    var fv = 0.0d
+    var k1 = int_start
+    while k1 < int_end {
+        fv = (fv * 10.0d) + (units.get(k1) - 48).to(f64)
+        k1 = k1 + 1
+    }
+    var frac_scale = 0
+    if has_frac {
+        var k2 = frac_start
+        while k2 < frac_end {
+            fv = (fv * 10.0d) + (units.get(k2) - 48).to(f64)
+            frac_scale = frac_scale + 1
+            k2 = k2 + 1
+        }
+    }
+    var total_exp = -frac_scale
+    if has_exp {
+        if exp_neg {
+            total_exp = total_exp - exp_val
+        } else {
+            total_exp = total_exp + exp_val
+        }
+    }
+    if total_exp != 0 {
+        fv = fv * jp_pow10(total_exp)
+    }
+    if neg {
+        if fv == 0.0d {
+            return JsVal.of_neg_zero()
+        }
+        fv = -fv
+    }
+    if fv == 0.0d {
+        return JsVal.of_int(0)
+    }
+    return JsVal.of_float(fv)
+}
+
+fn jp_parse_value(units List<int>, pos List<int>) JsVal {
+    var n = units.len()
+    var containers = List<JsVal>.new()
+    var modes = List<int>.new()
+    var pending_keys = List<Str>.new()
+    var root_val = JsVal.of_undefined()
+    var root_done = false
+
+    while !root_done {
+        jp_skip_ws(units, pos)
+        var i = pos.get(0)
+        if i >= n {
+            throw_plain_error("SyntaxError", "Unexpected end of JSON input")
+            return JsVal.of_undefined()
+        }
+        var c = units.get(i)
+        var val = JsVal.of_undefined()
+        if c == 123 {
+            pos.set(0, i + 1)
+            jp_skip_ws(units, pos)
+            var obj = JsVal.of_object()
+            if pos.get(0) < n && units.get(pos.get(0)) == 125 {
+                pos.set(0, pos.get(0) + 1)
+                val = obj
+            } else {
+                var key = jp_parse_string(units, pos)
+                jp_skip_ws(units, pos)
+                if pos.get(0) >= n || units.get(pos.get(0)) != 58 {
+                    throw_plain_error("SyntaxError", "Expected ':' after JSON key")
+                    return JsVal.of_undefined()
+                }
+                pos.set(0, pos.get(0) + 1)
+                containers.push(obj.move)
+                modes.push(2)
+                pending_keys.push(key.move)
+                continue
+            }
+        } else if c == 91 {
+            pos.set(0, i + 1)
+            jp_skip_ws(units, pos)
+            var arr = JsVal.of_array()
+            if pos.get(0) < n && units.get(pos.get(0)) == 93 {
+                pos.set(0, pos.get(0) + 1)
+                val = arr
+            } else {
+                containers.push(arr.move)
+                modes.push(1)
+                continue
+            }
+        } else if c == 34 {
+            val = JsVal.of_str(jp_parse_string(units, pos))
+        } else if c == 110 {
+            if i + 3 >= n || units.get(i + 1) != 117 || units.get(i + 2) != 108 || units.get(i + 3) != 108 {
+                throw_plain_error("SyntaxError", "Invalid JSON null literal")
+                return JsVal.of_undefined()
+            }
+            pos.set(0, i + 4)
+            val = JsVal.of_null()
+        } else if c == 116 {
+            if i + 3 >= n || units.get(i + 1) != 114 || units.get(i + 2) != 117 || units.get(i + 3) != 101 {
+                throw_plain_error("SyntaxError", "Invalid JSON true literal")
+                return JsVal.of_undefined()
+            }
+            pos.set(0, i + 4)
+            val = JsVal.of_bool(true)
+        } else if c == 102 {
+            if i + 4 >= n || units.get(i + 1) != 97 || units.get(i + 2) != 108 || units.get(i + 3) != 115 || units.get(i + 4) != 101 {
+                throw_plain_error("SyntaxError", "Invalid JSON false literal")
+                return JsVal.of_undefined()
+            }
+            pos.set(0, i + 5)
+            val = JsVal.of_bool(false)
+        } else {
+            val = jp_parse_number(units, pos)
+        }
+        var settled = false
+        while !settled {
+            if containers.len() == 0 {
+                root_val = val
+                root_done = true
+                settled = true
+                break
+            }
+            var top = containers.len() - 1
+            var m = modes.get(top)
+            if m == 1 {
+                var arr = containers.get(top)
+                arr.arr_push(val)
+                jp_skip_ws(units, pos)
+                if pos.get(0) < n && units.get(pos.get(0)) == 44 {
+                    pos.set(0, pos.get(0) + 1)
+                    settled = true
+                } else if pos.get(0) < n && units.get(pos.get(0)) == 93 {
+                    pos.set(0, pos.get(0) + 1)
+                    val = containers.remove(top)
+                    var _rm = modes.remove(top)
+                } else {
+                    throw_plain_error("SyntaxError", "Expected ',' or ']' in JSON array")
+                    return JsVal.of_undefined()
+                }
+            } else {
+                var obj = containers.get(top)
+                var pk = pending_keys.remove(pending_keys.len() - 1)
+                if pk == "__proto__" {
+                    var _dp = define_data_descriptor(obj.share(), JsKey.str(pk), val, true, true, true)
+                } else {
+                    obj.set_str(pk, val)
+                }
+                jp_skip_ws(units, pos)
+                if pos.get(0) < n && units.get(pos.get(0)) == 44 {
+                    pos.set(0, pos.get(0) + 1)
+                    jp_skip_ws(units, pos)
+                    if pos.get(0) >= n || units.get(pos.get(0)) != 34 {
+                        throw_plain_error("SyntaxError", "Expected JSON object key")
+                        return JsVal.of_undefined()
+                    }
+                    var next_k = jp_parse_string(units, pos)
+                    jp_skip_ws(units, pos)
+                    if pos.get(0) >= n || units.get(pos.get(0)) != 58 {
+                        throw_plain_error("SyntaxError", "Expected ':' after JSON key")
+                        return JsVal.of_undefined()
+                    }
+                    pos.set(0, pos.get(0) + 1)
+                    pending_keys.push(next_k.move)
+                    settled = true
+                } else if pos.get(0) < n && units.get(pos.get(0)) == 125 {
+                    pos.set(0, pos.get(0) + 1)
+                    val = containers.remove(top)
+                    var _rm = modes.remove(top)
+                } else {
+                    throw_plain_error("SyntaxError", "Expected ',' or '}' in JSON object")
+                    return JsVal.of_undefined()
+                }
+            }
+        }
+    }
+    return root_val
+}
+
+fn batch_json_parse(raw Str) JsVal {
+    var units = str_to_utf16(raw)
+    var pos = List<int>.new()
+    pos.push(0)
+    var out = jp_parse_value(units, pos)
+    jp_skip_ws(units, pos)
+    if pos.get(0) < units.len() {
+        throw_plain_error("SyntaxError", "Unexpected non-whitespace character after JSON")
+        return JsVal.of_undefined()
+    }
+    return out
+}
+
+fn parse_arguments(raw Str) JsVal {
+    if raw.len() == 0 {
+        return JsVal.of_object()
+    }
+    var failed = false
+    var out = JsVal.of_undefined()
+    try {
+        out = batch_json_parse(raw.clone())
+    } catch m {
+        var _e = take_thrown_val(m)
+        failed = true
+    }
+    if failed {
+        return JsVal.of_str(raw)
+    }
+    return out
+}
+
+// ===========================================================================
+// Compact 2-field JsCallable & Promise combinators
+// ===========================================================================
+
+type BatchCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return bt_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = BatchCb {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+fn bt_mk_cb(name Str, op Str, state JsVal) JsVal {
+    return register_js_function(name, FN_ARROW, false, JsVal.of_undefined(), BatchCb { op: op, state: state })
+}
+
+fn bt_promise_race(promises JsVal) JsVal {
+    var wr = promise_with_resolvers()
+    var res = bt_gp(wr.share(), "resolve")
+    var rej = bt_gp(wr.share(), "reject")
+    var n = promises.arr_len()
+    var i = 0
+    while i < n {
+        var p = promise_resolve(promises.arr_get(i))
+        var _u = promise_then(p, res.share(), rej.share())
+        i = i + 1
+    }
+    return bt_gp(wr, "promise")
+}
+
+fn bt_promise_all_settled(promises JsVal) JsVal {
+    var n = promises.arr_len()
+    var out = JsVal.of_array()
+    if n == 0 {
+        return promise_resolve(out)
+    }
+    var wr = promise_with_resolvers()
+    var st = JsVal.of_object()
+    st.set_str("remaining", JsVal.of_int(n))
+    st.set_str("out", out)
+    st.set_str("resolve", bt_gp(wr.share(), "resolve"))
+    var i = 0
+    while i < n {
+        var cell_ok = JsVal.of_object()
+        cell_ok.set_str("st", st.share())
+        cell_ok.set_str("idx", JsVal.of_int(i))
+        cell_ok.set_str("ok", JsVal.of_bool(true))
+        var cell_err = JsVal.of_object()
+        cell_err.set_str("st", st.share())
+        cell_err.set_str("idx", JsVal.of_int(i))
+        cell_err.set_str("ok", JsVal.of_bool(false))
+        var p = promise_resolve(promises.arr_get(i))
+        var _u = promise_then(
+            p,
+            bt_mk_cb("asOk", "all_settled_one", cell_ok),
+            bt_mk_cb("asErr", "all_settled_one", cell_err)
+        )
+        i = i + 1
+    }
+    return bt_gp(wr, "promise")
+}
+
+// ===========================================================================
+// BatchSettlement matching `batch.ts:240-288`
+// ===========================================================================
+
+fn make_settlement(input JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("input", input)
+    st.set_str("results", JsVal.of_array())
+    st.set_str("contexts", JsVal.of_array())
+    return st
+}
+
+fn settlement_start(settlement JsVal, block JsVal) JsVal {
+    var input = bt_gp(settlement, "input")
+    var log = bt_gp(input.share(), "log")
+    if log.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var agent = bt_gp(input, "agent")
+    var session = bt_gp(agent, "session")
+    var payload = JsVal.of_object()
+    payload.set_str("turn", bt_gp(log.share(), "turn"))
+    payload.set_str("step", bt_gp(log, "step"))
+    payload.set_str("callId", bt_gp(block.share(), "id"))
+    payload.set_str("name", bt_gp(block.share(), "name"))
+    payload.set_str("arguments", bt_gp(block, "arguments"))
+    var ev = bt_call_2(bt_gp(session.share(), "append"), session, JsVal.of_str("tool/call"), payload)
+    return bt_gp(ev, "seq")
+}
+
+fn settlement_commit(settlement JsVal, block JsVal, result JsVal, call_seq JsVal) void {
+    var input = bt_gp(settlement.share(), "input")
+    var log = bt_gp(input.share(), "log")
+    if log.tag() != TAG_UNDEFINED {
+        var agent = bt_gp(input, "agent")
+        var session = bt_gp(agent, "session")
+        var msg_in = JsVal.of_object()
+        msg_in.set_str("callId", bt_gp(block.share(), "id"))
+        msg_in.set_str("content", bt_gp(result.share(), "content"))
+        msg_in.set_str("isError", bt_gp(result.share(), "isError"))
+        var msg = create_tool_result_message(msg_in)
+
+        var payload = JsVal.of_object()
+        payload.set_str("turn", bt_gp(log.share(), "turn"))
+        payload.set_str("step", bt_gp(log, "step"))
+        payload.set_str("message", msg)
+        var err_obj = bt_gp(result.share(), "error")
+        if !is_nullable(err_obj) {
+            var info = bt_gp(err_obj, "info")
+            if bt_is_truthy(info.share()) {
+                payload.set_str("error", info)
+            }
+        }
+        var meta = bt_gp(result.share(), "meta")
+        if meta.tag() != TAG_UNDEFINED {
+            payload.set_str("meta", meta)
+        }
+
+        var seqs = JsVal.of_array()
+        seqs.arr_push(call_seq)
+        var opts = JsVal.of_object()
+        opts.set_str("surfaceOp", JsVal.of_str("append"))
+        opts.set_str("sourceEventSeqs", seqs)
+        var _ev = bt_call_3(bt_gp(session.share(), "append"), session, JsVal.of_str("tool/result"), payload, opts)
+    }
+
+    var item = JsVal.of_object()
+    item.set_str("callId", bt_gp(block, "id"))
+    item.set_str("result", result.share())
+    bt_gp(settlement.share(), "results").arr_push(item)
+
+    var extra = bt_gp(result, "additionalContexts")
+    if !is_nullable(extra) && (extra.tag() == TAG_ARRAY || extra.tag() == TAG_FROZEN_ARRAY) {
+        var ctxs = bt_gp(settlement, "contexts")
+        var n = extra.arr_len()
+        var i = 0
+        while i < n {
+            ctxs.arr_push(extra.arr_get(i))
+            i = i + 1
+        }
+    }
+}
+
+fn settlement_skip(settlement JsVal, block JsVal) void {
+    var content = JsVal.of_array()
+    var b0 = JsVal.of_object()
+    b0.set_str("type", JsVal.of_str("text"))
+    b0.set_str("text", JsVal.of_str("Error: tool call aborted before dispatch"))
+    content.arr_push(b0)
+
+    var info = JsVal.of_object()
+    info.set_str("name", JsVal.of_str("AbortError"))
+    info.set_str("code", JsVal.of_str(TOOL_ABORTED_BEFORE_DISPATCH))
+
+    var err = JsVal.of_object()
+    err.set_str("message", JsVal.of_str("tool call aborted before dispatch"))
+    err.set_str("info", info)
+
+    var res = JsVal.of_object()
+    res.set_str("content", content)
+    res.set_str("isError", JsVal.of_bool(true))
+    res.set_str("error", err)
+
+    var seq = settlement_start(settlement.share(), block.share())
+    settlement_commit(settlement, block, res, seq)
+}
+
+fn settlement_result(settlement JsVal, has_concluded bool, concluded_arg bool) JsVal {
+    var results = bt_gp(settlement.share(), "results")
+    var contexts = bt_gp(settlement, "contexts")
+    var concluded = concluded_arg
+    if !has_concluded {
+        concluded = false
+        var n = results.arr_len()
+        var i = 0
+        while i < n {
+            var r = bt_gp(results.arr_get(i), "result")
+            var ct = bt_gp(r, "concludesTurn")
+            if ct.tag() == TAG_BOOL && ct.as_bool() {
+                concluded = true
+                break
+            }
+            i = i + 1
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("results", results)
+    out.set_str("additionalContexts", contexts)
+    out.set_str("concluded", JsVal.of_bool(concluded))
+    return out
+}
+
+// ===========================================================================
+// Scheduler helpers (`runGroup` and `executeToolBatch`)
+// ===========================================================================
+
+fn bt_exec_mode_kind(pipeline JsVal, exec JsVal) Str {
+    var res = bt_call_1(bt_gp(pipeline.share(), "executionMode"), pipeline, exec)
+    var k = bt_gp(res, "kind")
+    if k.tag() == TAG_STR {
+        return k.as_str()
+    }
+    return "exclusive"
+}
+
+fn bt_signal_aborted(signal JsVal) bool {
+    return bt_is_truthy(bt_gp(signal, "aborted"))
+}
+
+fn bt_in_flight_values(in_flight JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = in_flight.arr_len()
+    var i = 0
+    while i < n {
+        var entry = in_flight.arr_get(i)
+        if !is_nullable(entry) && bt_is_truthy(bt_gp(entry.share(), "active")) {
+            out.arr_push(bt_gp(entry, "promise"))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn bt_in_flight_count(in_flight JsVal) int {
+    var count = 0
+    var n = in_flight.arr_len()
+    var i = 0
+    while i < n {
+        var entry = in_flight.arr_get(i)
+        if !is_nullable(entry) && bt_is_truthy(bt_gp(entry.share(), "active")) {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+fn bt_in_flight_delete(in_flight JsVal, idx int) void {
+    var n = in_flight.arr_len()
+    var i = 0
+    while i < n {
+        var entry = in_flight.arr_get(i)
+        if !is_nullable(entry) && bt_is_truthy(bt_gp(entry.share(), "active")) {
+            if bt_gp(entry.share(), "idx").as_int() == idx {
+                entry.set_str("active", JsVal.of_bool(false))
+                return
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn bt_has_sched_fail(gs JsVal) bool {
+    return bt_gp(gs, "hasFailure").as_bool()
+}
+
+fn bt_record_sched_fail(gs JsVal, err JsVal) void {
+    var has_f = bt_gp(gs.share(), "hasFailure").as_bool()
+    if !has_f {
+        gs.set_str("hasFailure", JsVal.of_bool(true))
+        gs.set_str("failure", err)
+    }
+}
+
+fn bt_commit_ready(gs JsVal) JsVal {
+    var committed = bt_gp(gs.share(), "committed").as_int()
+    var group = bt_gp(gs.share(), "group")
+    if committed >= group.arr_len() {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var slots = bt_gp(gs.share(), "slots")
+    var slot = slots.arr_get(committed)
+    if slot.tag() == TAG_UNDEFINED {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var call = group.arr_get(committed)
+    var pipeline = bt_gp(gs.share(), "pipeline")
+    var comp_p = promise_resolve(bt_call_2(
+        bt_gp(pipeline.share(), "complete"),
+        pipeline,
+        bt_gp(slot.share(), "exec"),
+        slot
+    ))
+    var cbox = JsVal.of_object()
+    cbox.set_str("gs", gs)
+    cbox.set_str("call", call)
+    cbox.set_str("idx", JsVal.of_int(committed))
+    return promise_then(comp_p, bt_mk_cb("afterComplete", "rg_after_complete", cbox), JsVal.of_undefined())
+}
+
+fn bt_start_call(gs JsVal, idx int) JsVal {
+    var group = bt_gp(gs.share(), "group")
+    var call = group.arr_get(idx)
+    var settlement = bt_gp(gs.share(), "settlement")
+    var seq = settlement_start(settlement, bt_gp(call.share(), "block"))
+    bt_gp(gs.share(), "callSeqs").arr_set(idx, seq)
+    gs.set_str("started", JsVal.of_int(bt_gp(gs.share(), "started").as_int() + 1))
+
+    var pipeline = bt_gp(gs.share(), "pipeline")
+    var prep_threw = false
+    var prep_err = JsVal.of_undefined()
+    var prep_p = JsVal.of_undefined()
+    try {
+        prep_p = promise_resolve(bt_call_1(bt_gp(pipeline.share(), "prepare"), pipeline, bt_gp(call, "exec")))
+    } catch m {
+        prep_threw = true
+        prep_err = take_thrown_val(m)
+    }
+    if prep_threw {
+        return promise_reject(prep_err)
+    }
+    var sbox = JsVal.of_object()
+    sbox.set_str("gs", gs)
+    sbox.set_str("idx", JsVal.of_int(idx))
+    return promise_then(prep_p, bt_mk_cb("afterPrepare", "rg_after_prepare", sbox), JsVal.of_undefined())
+}
+
+fn bt_fill_pool(gs JsVal) JsVal {
+    var aborted = bt_gp(gs.share(), "aborted").as_bool()
+    var next_start = bt_gp(gs.share(), "nextToStart").as_int()
+    var group = bt_gp(gs.share(), "group")
+    var in_flight = bt_gp(gs.share(), "inFlight")
+    var max_p = bt_gp(gs.share(), "maxParallel").as_int()
+    if aborted || next_start >= group.arr_len() || bt_in_flight_count(in_flight) >= max_p {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var mode = bt_gp(gs.share(), "mode").as_str()
+    var next_call = group.arr_get(next_start)
+    if next_start > 0 && mode == "parallel" {
+        var pipeline = bt_gp(gs.share(), "pipeline")
+        var cur_mode = bt_exec_mode_kind(pipeline, bt_gp(next_call, "exec"))
+        if cur_mode != "parallel" {
+            return promise_resolve(JsVal.of_undefined())
+        }
+    }
+    var start_p = bt_start_call(gs.share(), next_start)
+    return promise_then(start_p, bt_mk_cb("afterFillStart", "rg_after_fill_start", gs), JsVal.of_undefined())
+}
+
+fn bt_drain_loop(gs JsVal) JsVal {
+    var in_flight = bt_gp(gs.share(), "inFlight")
+    var vals = bt_in_flight_values(in_flight)
+    if vals.arr_len() == 0 {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var race_p = bt_promise_race(vals)
+    return promise_then(race_p, bt_mk_cb("afterRace", "rg_after_race", gs), JsVal.of_undefined())
+}
+
+fn bt_finish_group(gs JsVal) JsVal {
+    var aborted = bt_gp(gs.share(), "aborted").as_bool()
+    var started = bt_gp(gs.share(), "started").as_int()
+    var committed = bt_gp(gs.share(), "committed").as_int()
+    var concluded = bt_gp(gs.share(), "concluded").as_bool()
+    var group = bt_gp(gs.share(), "group")
+    if aborted {
+        var settlement = bt_gp(gs, "settlement")
+        var i = started
+        var n = group.arr_len()
+        while i < n {
+            settlement_skip(settlement.share(), bt_gp(group.arr_get(i), "block"))
+            i = i + 1
+        }
+        var out = JsVal.of_object()
+        out.set_str("consumed", JsVal.of_int(n))
+        out.set_str("aborted", JsVal.of_bool(true))
+        out.set_str("concluded", JsVal.of_bool(concluded))
+        return out
+    }
+    if committed != started {
+        throw_plain_error("Error", "tool-call scheduler: uncommitted settled calls")
+        return JsVal.of_undefined()
+    }
+    var out2 = JsVal.of_object()
+    out2.set_str("consumed", JsVal.of_int(started))
+    out2.set_str("aborted", JsVal.of_bool(false))
+    out2.set_str("concluded", JsVal.of_bool(concluded))
+    return out2
+}
+
+fn bt_handle_group_err(gs JsVal, err JsVal) JsVal {
+    bt_record_sched_fail(gs.share(), err)
+    var vals = bt_in_flight_values(bt_gp(gs.share(), "inFlight"))
+    var settled_p = bt_promise_all_settled(vals)
+    return promise_then(settled_p, bt_mk_cb("rethrowFail", "rg_rethrow_fail", gs), JsVal.of_undefined())
+}
+
+fn run_group(pipeline JsVal, settlement JsVal, max_parallel int, group JsVal, mode Str, signal JsVal) JsVal {
+    var slots = JsVal.of_array()
+    var call_seqs = JsVal.of_array()
+    var n = group.arr_len()
+    var i = 0
+    while i < n {
+        slots.arr_push(JsVal.of_undefined())
+        call_seqs.arr_push(JsVal.of_undefined())
+        i = i + 1
+    }
+    var gs = JsVal.of_object()
+    gs.set_str("pipeline", pipeline)
+    gs.set_str("settlement", settlement)
+    gs.set_str("maxParallel", JsVal.of_int(max_parallel))
+    gs.set_str("group", group)
+    gs.set_str("mode", JsVal.of_str(mode))
+    gs.set_str("signal", signal.share())
+    gs.set_str("slots", slots)
+    gs.set_str("callSeqs", call_seqs)
+    gs.set_str("inFlight", JsVal.of_array())
+    gs.set_str("nextToStart", JsVal.of_int(0))
+    gs.set_str("committed", JsVal.of_int(0))
+    gs.set_str("started", JsVal.of_int(0))
+    gs.set_str("aborted", JsVal.of_bool(bt_signal_aborted(signal)))
+    gs.set_str("concluded", JsVal.of_bool(false))
+    gs.set_str("hasFailure", JsVal.of_bool(false))
+    gs.set_str("failure", JsVal.of_undefined())
+
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var p = JsVal.of_undefined()
+    try {
+        p = bt_fill_pool(gs.share())
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        return bt_handle_group_err(gs, err_val)
+    }
+    var after_fill = promise_then(p, bt_mk_cb("afterInitialFill", "rg_drain_start", gs.share()), JsVal.of_undefined())
+    return promise_then(
+        after_fill,
+        bt_mk_cb("finishGroup", "rg_finish", gs.share()),
+        bt_mk_cb("onGroupErr", "rg_on_err", gs)
+    )
+}
+
+fn bt_batch_step(bs JsVal) JsVal {
+    var planned = bt_gp(bs.share(), "planned")
+    var next = bt_gp(bs.share(), "next").as_int()
+    var settlement = bt_gp(bs.share(), "settlement")
+    if next >= planned.arr_len() {
+        var concluded = bt_gp(bs, "concluded").as_bool()
+        return promise_resolve(settlement_result(settlement, true, concluded))
+    }
+    var first = planned.arr_get(next)
+    var pipeline = bt_gp(bs.share(), "pipeline")
+    var mode = bt_exec_mode_kind(pipeline.share(), bt_gp(first, "exec"))
+    var group = JsVal.of_array()
+    if mode == "parallel" {
+        var i = next
+        var n = planned.arr_len()
+        while i < n {
+            group.arr_push(planned.arr_get(i))
+            i = i + 1
+        }
+    } else {
+        group.arr_push(first)
+    }
+    var input = bt_gp(bs.share(), "input")
+    var override_p = bt_gp(input.share(), "maxParallelToolCalls")
+    var max_p = 1
+    if override_p.tag() != TAG_UNDEFINED {
+        max_p = bt_num_f64(override_p).to(int)
+    } else {
+        var mp_fn = bt_gp(bs.share(), "maxParallelFn")
+        var mp_val = bt_call_0(mp_fn, JsVal.of_undefined())
+        max_p = bt_num_f64(mp_val).to(int)
+    }
+    var sig = bt_gp(input, "signal")
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var gp = JsVal.of_undefined()
+    try {
+        gp = run_group(pipeline, settlement, max_p, group, mode, sig)
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(err_val)
+    }
+    return promise_then(gp, bt_mk_cb("afterGroup", "bs_after_group", bs), JsVal.of_undefined())
+}
+
+/// Execute raw calls with ordered policy and results around overlapping tool bodies (`executeToolBatch`).
+pub fn execute_tool_batch(input JsVal, pipeline JsVal, max_parallel JsVal) JsVal {
+    var override_p = bt_gp(input.share(), "maxParallelToolCalls")
+    if override_p.tag() != TAG_UNDEFINED {
+        var ok_int = bt_is_js_integer(override_p.share())
+        if !ok_int || bt_num_f64(override_p) < 1.0d {
+            return promise_reject(bt_make_range_error("maxParallelToolCalls must be a positive integer"))
+        }
+    }
+    var settlement = make_settlement(input.share())
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var res_p = JsVal.of_undefined()
+    try {
+        var calls = bt_gp(input.share(), "calls")
+        var signal = bt_gp(input.share(), "signal")
+        var agent = bt_gp(input.share(), "agent")
+        var tool_set = bt_gp(input.share(), "toolSet")
+        var planned = JsVal.of_array()
+        var n = calls.arr_len()
+        var i = 0
+        while i < n {
+            var block = calls.arr_get(i)
+            var exec = JsVal.of_object()
+            exec.set_str("callId", bt_gp(block.share(), "id"))
+            exec.set_str("name", bt_gp(block.share(), "name"))
+            var raw_args = bt_gp(block.share(), "arguments")
+            var arg_str = ""
+            if raw_args.tag() == TAG_STR {
+                arg_str = raw_args.as_str()
+            }
+            exec.set_str("arguments", parse_arguments(arg_str))
+            if agent.tag() != TAG_UNDEFINED {
+                exec.set_str("agent", agent.share())
+            }
+            if tool_set.tag() != TAG_UNDEFINED {
+                exec.set_str("toolSet", tool_set.share())
+            }
+            exec.set_str("signal", signal.share())
+
+            var pc = JsVal.of_object()
+            pc.set_str("block", block)
+            pc.set_str("exec", exec)
+            planned.arr_push(pc)
+            i = i + 1
+        }
+        var bs = JsVal.of_object()
+        bs.set_str("input", input)
+        bs.set_str("pipeline", pipeline)
+        bs.set_str("maxParallelFn", max_parallel)
+        bs.set_str("settlement", settlement.share())
+        bs.set_str("planned", planned)
+        bs.set_str("next", JsVal.of_int(0))
+        bs.set_str("concluded", JsVal.of_bool(false))
+        res_p = bt_batch_step(bs)
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(create_tool_batch_execution_error(err_val, settlement_result(settlement, false, false)))
+    }
+    return promise_then(res_p, JsVal.of_undefined(), bt_mk_cb("wrapBatchErr", "bs_wrap_err", settlement))
+}
+
+// ===========================================================================
+// Centralized callback dispatcher
+// ===========================================================================
+
+fn bt_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "all_settled_one" {
+        var st = bt_gp(state.share(), "st")
+        var idx = bt_gp(state.share(), "idx").as_int()
+        var ok = bt_gp(state, "ok").as_bool()
+        var entry = JsVal.of_object()
+        if ok {
+            entry.set_str("status", JsVal.of_str("fulfilled"))
+            entry.set_str("value", bt_arg(args, 0))
+        } else {
+            entry.set_str("status", JsVal.of_str("rejected"))
+            entry.set_str("reason", bt_arg(args, 0))
+        }
+        var out = bt_gp(st.share(), "out")
+        out.arr_set(idx, entry)
+        var rem = bt_gp(st.share(), "remaining").as_int() - 1
+        st.set_str("remaining", JsVal.of_int(rem))
+        if rem == 0 {
+            var _u = bt_call_1(bt_gp(st, "resolve"), JsVal.of_undefined(), out)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "rg_after_complete" {
+        var gs = bt_gp(state.share(), "gs")
+        var call = bt_gp(state.share(), "call")
+        var idx = bt_gp(state, "idx").as_int()
+        var result = bt_arg(args, 0)
+        var settlement = bt_gp(gs.share(), "settlement")
+        var seq = bt_gp(gs.share(), "callSeqs").arr_get(idx)
+        settlement_commit(settlement, bt_gp(call, "block"), result.share(), seq)
+        var ct = bt_gp(result, "concludesTurn")
+        if ct.tag() == TAG_BOOL && ct.as_bool() {
+            gs.set_str("concluded", JsVal.of_bool(true))
+        }
+        gs.set_str("committed", JsVal.of_int(idx + 1))
+        return bt_commit_ready(gs)
+    }
+    if op == "rg_dispatch_ok" {
+        var gs = bt_gp(state.share(), "gs")
+        var idx = bt_gp(state.share(), "idx").as_int()
+        var exec = bt_gp(state, "exec")
+        var outcome = bt_arg(args, 0)
+        var slot = JsVal.of_object()
+        slot.set_str("kind", bt_gp(outcome.share(), "kind"))
+        slot.set_str("result", bt_gp(outcome, "result"))
+        slot.set_str("exec", exec)
+        bt_gp(gs, "slots").arr_set(idx, slot)
+        return JsVal.of_int(idx)
+    }
+    if op == "rg_dispatch_err" {
+        var gs = bt_gp(state.share(), "gs")
+        var idx = bt_gp(state, "idx").as_int()
+        bt_record_sched_fail(gs, bt_arg(args, 0))
+        return JsVal.of_int(idx)
+    }
+    if op == "rg_after_prepare" {
+        var gs = bt_gp(state.share(), "gs")
+        var idx = bt_gp(state, "idx").as_int()
+        if bt_has_sched_fail(gs.share()) {
+            return promise_reject(bt_gp(gs, "failure"))
+        }
+        var prepared = bt_arg(args, 0)
+        var kind = bt_gp(prepared.share(), "kind").as_str()
+        if kind == "dispatch" {
+            var exec = bt_gp(prepared, "exec")
+            var pipeline = bt_gp(gs.share(), "pipeline")
+            var disp_threw = false
+            var disp_err = JsVal.of_undefined()
+            var disp_p = JsVal.of_undefined()
+            try {
+                disp_p = promise_resolve(bt_call_1(bt_gp(pipeline.share(), "dispatch"), pipeline, exec.share()))
+            } catch m {
+                disp_threw = true
+                disp_err = take_thrown_val(m)
+            }
+            if disp_threw {
+                disp_p = promise_reject(disp_err)
+            }
+            var dbox = JsVal.of_object()
+            dbox.set_str("gs", gs.share())
+            dbox.set_str("idx", JsVal.of_int(idx))
+            dbox.set_str("exec", exec)
+            var wrapped = promise_then(
+                disp_p,
+                bt_mk_cb("dispOk", "rg_dispatch_ok", dbox.share()),
+                bt_mk_cb("dispErr", "rg_dispatch_err", dbox)
+            )
+            var entry = JsVal.of_object()
+            entry.set_str("idx", JsVal.of_int(idx))
+            entry.set_str("promise", wrapped)
+            entry.set_str("active", JsVal.of_bool(true))
+            bt_gp(gs, "inFlight").arr_push(entry)
+            return JsVal.of_undefined()
+        }
+        if kind == "post-result" || kind == "final-result" {
+            bt_gp(gs, "slots").arr_set(idx, prepared)
+            return JsVal.of_undefined()
+        }
+        assert_never(prepared, JsVal.of_str("tool-call scheduler prepare result"))
+        return JsVal.of_undefined()
+    }
+    if op == "rg_after_fill_start" {
+        var next_start = bt_gp(state.share(), "nextToStart").as_int()
+        state.set_str("nextToStart", JsVal.of_int(next_start + 1))
+        if bt_has_sched_fail(state.share()) {
+            return promise_reject(bt_gp(state, "failure"))
+        }
+        return promise_then(bt_commit_ready(state.share()), bt_mk_cb("afterFillCommit", "rg_after_fill_commit", state), JsVal.of_undefined())
+    }
+    if op == "rg_after_fill_commit" {
+        if bt_has_sched_fail(state.share()) {
+            return promise_reject(bt_gp(state, "failure"))
+        }
+        if bt_signal_aborted(bt_gp(state.share(), "signal")) {
+            state.set_str("aborted", JsVal.of_bool(true))
+        }
+        return bt_fill_pool(state)
+    }
+    if op == "rg_drain_start" {
+        return bt_drain_loop(state)
+    }
+    if op == "rg_after_race" {
+        var settled_idx = bt_arg(args, 0).as_int()
+        bt_in_flight_delete(bt_gp(state.share(), "inFlight"), settled_idx)
+        if bt_has_sched_fail(state.share()) {
+            return promise_reject(bt_gp(state, "failure"))
+        }
+        return promise_then(bt_commit_ready(state.share()), bt_mk_cb("afterRaceCommit", "rg_after_race_commit", state), JsVal.of_undefined())
+    }
+    if op == "rg_after_race_commit" {
+        if bt_has_sched_fail(state.share()) {
+            return promise_reject(bt_gp(state, "failure"))
+        }
+        if bt_signal_aborted(bt_gp(state.share(), "signal")) {
+            state.set_str("aborted", JsVal.of_bool(true))
+        }
+        return promise_then(bt_fill_pool(state.share()), bt_mk_cb("nextDrain", "rg_drain_start", state), JsVal.of_undefined())
+    }
+    if op == "rg_finish" {
+        return bt_finish_group(state)
+    }
+    if op == "rg_on_err" {
+        return bt_handle_group_err(state, bt_arg(args, 0))
+    }
+    if op == "rg_rethrow_fail" {
+        return promise_reject(bt_gp(state, "failure"))
+    }
+    if op == "bs_after_group" {
+        var outcome = bt_arg(args, 0)
+        var next = bt_gp(state.share(), "next").as_int() + bt_gp(outcome.share(), "consumed").as_int()
+        state.set_str("next", JsVal.of_int(next))
+        var cur_c = bt_gp(state.share(), "concluded").as_bool()
+        var out_c = bt_gp(outcome.share(), "concluded").as_bool()
+        state.set_str("concluded", JsVal.of_bool(cur_c || out_c))
+        if bt_gp(outcome, "aborted").as_bool() {
+            var settlement = bt_gp(state.share(), "settlement")
+            var planned = bt_gp(state.share(), "planned")
+            var n = planned.arr_len()
+            var i = next
+            while i < n {
+                settlement_skip(settlement.share(), bt_gp(planned.arr_get(i), "block"))
+                i = i + 1
+            }
+            return settlement_result(settlement, true, cur_c || out_c)
+        }
+        return bt_batch_step(state)
+    }
+    if op == "bs_wrap_err" {
+        var err = bt_arg(args, 0)
+        var partial = settlement_result(state, false, false)
+        return promise_reject(create_tool_batch_execution_error(err, partial))
+    }
+    return JsVal.of_undefined()
+}
