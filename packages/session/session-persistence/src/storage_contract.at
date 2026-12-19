@@ -1,0 +1,266 @@
+// Pure Auto `@deepseek-ai/dsh-session-persistence/storage-contract` mirrored from
+// `packages/session/session-persistence/src/storage-contract.ts`
+// (blob 172a59a25829235d117ef767296a8e244f721ce3) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use util_values.index.snapshot_json_value
+use dsh_session.index.SESSION_FORMAT_VERSION
+use dsh_session.index.adopt_session_event
+use dsh_session.index.known_session_event_types
+
+use errors.create_session_format_unsupported_error
+use errors.create_session_persistence_corruption_error
+use errors.is_session_format_unsupported_error
+use errors.session_format_version_refusal
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+
+fn sc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sc_num_to_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64()
+    }
+    if t == TAG_NEG_ZERO {
+        return 0.0d
+    }
+    return 0.0d
+}
+
+fn sc_num_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_UNDEFINED { return "undefined" }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_INT { return js_number_to_string(v.as_int().to(f64)) }
+    if t == TAG_FLOAT { return js_number_to_string(v.as_f64()) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_NAN { return "NaN" }
+    if t == TAG_POS_INF { return "Infinity" }
+    if t == TAG_NEG_INF { return "-Infinity" }
+    return "[object Object]"
+}
+
+fn sc_error_to_string(err JsVal) Str {
+    var t = err.tag()
+    if t == TAG_OBJECT {
+        var name_v = sc_gp(err.share(), "name")
+        var msg_v = sc_gp(err.share(), "message")
+        var name_s = "Error"
+        if name_v.tag() == TAG_STR {
+            name_s = name_v.as_str()
+        }
+        var msg_s = ""
+        if msg_v.tag() == TAG_STR {
+            msg_s = msg_v.as_str()
+        }
+        if msg_s == "" {
+            return name_s
+        }
+        return name_s + ": " + msg_s
+    }
+    return sc_num_str(err)
+}
+
+fn sc_is_non_neg_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() >= 0
+    }
+    if t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f < 0.0d || f > 9007199254740991.0d {
+            return false
+        }
+        var n = f.to(i64)
+        return n.to(f64) == f
+    }
+    return false
+}
+
+fn sc_strict_eq_int(v JsVal, target i64) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(i64) == target
+    }
+    if t == TAG_NEG_ZERO {
+        return target == 0i64
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64() == target.to(f64)
+    }
+    return false
+}
+
+fn sc_is_known_type(ty Str) bool {
+    var known = known_session_event_types()
+    var i = 0
+    while i < known.len() {
+        if known.get(i) == ty {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn sc_unsupported(reason Str, location JsVal) JsVal {
+    if location.tag() == TAG_UNDEFINED {
+        return create_session_format_unsupported_error(reason, location)
+    }
+    var loc_path = sc_gp(location.share(), "path").as_str()
+    return create_session_format_unsupported_error(reason + " (raw log: " + loc_path + ")", location)
+}
+
+/// Refuse stored metadata not bound to the requested session id.
+pub fn assert_stored_id(id Str, meta JsVal) void {
+    var meta_id = sc_gp(meta, "id").as_str()
+    if meta_id != id {
+        throw_plain_error("Error", "stored session identity mismatch: requested \"" + id + "\", header contains \"" + meta_id + "\"")
+    }
+}
+
+/// Refuse a header whose format version differs from `SESSION_FORMAT_VERSION`.
+pub fn assert_version(meta JsVal, location JsVal) void {
+    var ver_v = sc_gp(meta.share(), "version")
+    if !sc_strict_eq_int(ver_v.share(), SESSION_FORMAT_VERSION.to(i64)) {
+        var meta_id = sc_gp(meta, "id").as_str()
+        var reason = session_format_version_refusal(meta_id, sc_num_to_f64(ver_v))
+        throw_js_val(sc_unsupported(reason, location))
+    }
+}
+
+/// Validate one exclusively owned stored event array in place and freeze adopted records.
+pub fn validate_stored_events(meta JsVal, events JsVal, location JsVal) JsVal {
+    var meta_id = sc_gp(meta, "id").as_str()
+    var n = events.arr_len()
+    var i = 0
+    while i < n {
+        var ev = events.arr_get(i)
+        var ty_v = sc_gp(ev.share(), "type")
+        var ty_s = ""
+        if ty_v.tag() == TAG_STR {
+            ty_s = ty_v.as_str()
+        }
+        var ign_v = sc_gp(ev.share(), "ignorable")
+        var ign_true = ign_v.tag() == TAG_BOOL && ign_v.as_bool()
+        if !sc_is_known_type(ty_s.clone()) && !ign_true {
+            var seq_s = sc_num_str(sc_gp(ev.share(), "seq"))
+            var msg = "session \"" + meta_id + "\" contains event type \"" + sc_num_str(ty_v) + "\" (seq " + seq_s + ") unknown to this harness and not marked ignorable; refusing to interpret the log — it was likely written by a newer harness"
+            throw_js_val(sc_unsupported(msg, location))
+        }
+        if ty_s == "request/header" {
+            var data = sc_gp(ev.share(), "data")
+            if data.tag() == TAG_OBJECT {
+                var reason_v = sc_gp(data, "reason")
+                if reason_v.tag() == TAG_STR && reason_v.as_str() == "fallback" {
+                    var seq_s2 = sc_num_str(sc_gp(ev, "seq"))
+                    var msg2 = "session \"" + meta_id + "\" contains a request/header event (seq " + seq_s2 + ") with the unsupported legacy reason \"fallback\"; refusing to interpret the log — it was written by a retired pre-release harness"
+                    throw_js_val(sc_unsupported(msg2, location))
+                }
+            }
+        }
+        i = i + 1
+    }
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    try {
+        var j = 0
+        while j < n {
+            var adopted = adopt_session_event(events.arr_get(j))
+            events.arr_set(j, adopted)
+            j = j + 1
+        }
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        if is_session_format_unsupported_error(err_val.share()) {
+            throw_js_val(err_val)
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err_val.share())
+        throw_js_val(create_session_persistence_corruption_error("stored session \"" + meta_id + "\" failed validation: " + sc_error_to_string(err_val), opts))
+    }
+    return events
+}
+
+/// Validate and deep-snapshot a header passed to `create` in one traversal.
+pub fn materialize_create_header(header JsVal) JsVal {
+    var snap = snapshot_json_value(header)
+    if snap.tag() == TAG_UNDEFINED {
+        var te = new_error_with_stack("session metadata must be losslessly JSON-serializable", "")
+        te.set_str("name", JsVal.of_str("TypeError"))
+        throw_js_val(te)
+    }
+    var ca = sc_gp(snap.share(), "createdAt")
+    if !sc_is_non_neg_safe_int(ca) {
+        var te2 = new_error_with_stack("session metadata createdAt must be a non-negative safe integer", "")
+        te2.set_str("name", JsVal.of_str("TypeError"))
+        throw_js_val(te2)
+    }
+    return snap
+}
+
+/// Validate and deep-snapshot one append batch in a single traversal.
+pub fn materialize_append_batch(events JsVal) JsVal {
+    var batch = snapshot_json_value(events)
+    if batch.tag() == TAG_UNDEFINED {
+        var te = new_error_with_stack("session event batch is not losslessly JSON-serializable because it contains non-JSON-serializable data", "")
+        te.set_str("name", JsVal.of_str("TypeError"))
+        throw_js_val(te)
+    }
+    return batch
+}
+
+/// Refuse a batch that does not contiguously continue the stored log.
+pub fn assert_contiguous(id Str, events JsVal, cursor i64) void {
+    var n = events.arr_len()
+    var i = 0
+    while i < n {
+        var ev = events.arr_get(i)
+        var seq_v = sc_gp(ev, "seq")
+        var expected = cursor + i.to(i64)
+        if !sc_strict_eq_int(seq_v.share(), expected) {
+            throw_plain_error("Error", "append seq mismatch for \"" + id + "\": expected " + js_number_to_string(expected.to(f64)) + " at index " + js_number_to_string(i.to(f64)) + ", got " + sc_num_str(seq_v))
+        }
+        i = i + 1
+    }
+}

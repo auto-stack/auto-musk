@@ -1,0 +1,593 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/session-persistence.ts` (PLAN-054).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_session.index.SESSION_FORMAT_VERSION
+use dsh_session.index.session_id
+use dsh_session.index.session_seq
+use dsh_session_persistence.index.SessionPersistence
+use dsh_session_persistence.index.assert_contiguous
+use dsh_session_persistence.index.assert_stored_id
+use dsh_session_persistence.index.assert_version
+use dsh_session_persistence.index.create_session_already_exists_error
+use dsh_session_persistence.index.create_session_already_owned_error
+use dsh_session_persistence.index.create_session_format_unsupported_error
+use dsh_session_persistence.index.create_session_handle_closed_error
+use dsh_session_persistence.index.create_session_ownership_lost_error
+use dsh_session_persistence.index.create_session_persistence_corruption_error
+use dsh_session_persistence.index.create_session_persistence_not_found_error
+use dsh_session_persistence.index.create_session_read_only_error
+use dsh_session_persistence.index.materialize_append_batch
+use dsh_session_persistence.index.materialize_create_header
+use dsh_session_persistence.index.session_format_version_refusal
+use dsh_session_persistence.index.session_persistence_revision
+use dsh_session_persistence.index.validate_stored_events
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_SYMBOL int = 8
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn hex_d(n int) Str {
+    if n == 0 { return "0" }
+    if n == 1 { return "1" }
+    if n == 2 { return "2" }
+    if n == 3 { return "3" }
+    if n == 4 { return "4" }
+    if n == 5 { return "5" }
+    if n == 6 { return "6" }
+    if n == 7 { return "7" }
+    if n == 8 { return "8" }
+    if n == 9 { return "9" }
+    if n == 10 { return "a" }
+    if n == 11 { return "b" }
+    if n == 12 { return "c" }
+    if n == 13 { return "d" }
+    if n == 14 { return "e" }
+    return "f"
+}
+
+fn json_str(s Str) Str {
+    var units = str_to_utf16(s)
+    var out = "\""
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        if u == 34 { out = out + "\\\"" }
+        else if u == 92 { out = out + "\\\\" }
+        else if u == 8 { out = out + "\\b" }
+        else if u == 12 { out = out + "\\f" }
+        else if u == 10 { out = out + "\\n" }
+        else if u == 13 { out = out + "\\r" }
+        else if u == 9 { out = out + "\\t" }
+        else if u < 32 { out = out + "\\u00" + hex_d((u / 16) % 16) + hex_d(u % 16) }
+        else { out = out + s.slice(i, i + 1) }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn to_json(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_NULL || t == TAG_UNDEFINED { return "null" }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_INT { return js_number_to_string(v.as_int().to(f64)) }
+    if t == TAG_FLOAT { return js_number_to_string(v.as_f64()) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_STR { return json_str(v.as_str()) }
+    if t == TAG_ARRAY {
+        var s = "["
+        var i = 0
+        while i < v.arr_len() {
+            if i > 0 { s = s + "," }
+            s = s + to_json(v.arr_get(i))
+            i = i + 1
+        }
+        return s + "]"
+    }
+    if t == TAG_OBJECT {
+        var ks = v.own_enumerable_string_keys()
+        var s = "{"
+        var first = true
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            var prop = v.get_str(k.clone())
+            if prop.tag() != TAG_UNDEFINED {
+                if !first { s = s + "," }
+                first = false
+                s = s + json_str(k) + ":" + to_json(prop)
+            }
+            i = i + 1
+        }
+        return s + "}"
+    }
+    return "null"
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(c))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        row.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    say("TRACE|" + to_json(row))
+}
+
+fn cap_err_obj(err JsVal) JsVal {
+    var out = JsVal.of_object()
+    var name_v = gp(err.share(), "name")
+    if name_v.tag() == TAG_STR {
+        out.set_str("name", name_v)
+    } else {
+        out.set_str("name", JsVal.of_str("Error"))
+    }
+    var msg_v = gp(err.share(), "message")
+    if msg_v.tag() == TAG_STR {
+        out.set_str("message", msg_v)
+    } else {
+        out.set_str("message", JsVal.of_str(""))
+    }
+    var sid_v = gp(err.share(), "sessionId")
+    if sid_v.tag() == TAG_STR {
+        out.set_str("sessionId", sid_v)
+    } else {
+        out.set_str("sessionId", JsVal.of_null())
+    }
+    var loc_v = gp(err.share(), "location")
+    if loc_v.tag() == TAG_OBJECT {
+        out.set_str("locPath", gp(loc_v, "path"))
+    } else {
+        out.set_str("locPath", JsVal.of_null())
+    }
+    var cause_v = gp(err, "cause")
+    out.set_str("hasCause", JsVal.of_bool(cause_v.tag() != TAG_UNDEFINED))
+    return out
+}
+
+fn no_err_obj() JsVal {
+    var out = JsVal.of_object()
+    out.set_str("name", JsVal.of_str("NONE"))
+    out.set_str("message", JsVal.of_str("DID_NOT_THROW"))
+    out.set_str("sessionId", JsVal.of_null())
+    out.set_str("locPath", JsVal.of_null())
+    out.set_str("hasCause", JsVal.of_bool(false))
+    return out
+}
+
+type NoopFn as JsCallable {
+    pub tag Str
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return JsVal.of_int(1)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = NoopFn { tag: .tag.clone() }
+        return c
+    }
+}
+
+fn mk_noop_fn() JsVal {
+    return register_js_function("fn", 0, false, JsVal.of_undefined(), NoopFn { tag: "noop" })
+}
+
+fn make_header(id Str, version int, created_at int) JsVal {
+    var h = JsVal.of_object()
+    h.set_str("version", JsVal.of_int(version))
+    h.set_str("id", JsVal.of_str(session_id(id)))
+    h.set_str("createdAt", JsVal.of_int(created_at))
+    h.set_str("cwd", JsVal.of_str("/repo"))
+    h.set_str("isSeeded", JsVal.of_bool(false))
+    return h
+}
+
+fn make_loc(path Str) JsVal {
+    var loc = JsVal.of_object()
+    loc.set_str("kind", JsVal.of_str("jsonl"))
+    loc.set_str("path", JsVal.of_str(path))
+    return loc
+}
+
+fn err_summary(err JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("name", gp(err.share(), "name"))
+    o.set_str("msg", gp(err.share(), "message"))
+    o.set_str("id", gp(err, "sessionId"))
+    return o
+}
+
+fn case_1_v01_revision_and_errors() void {
+    var c = "case_1_v01_revision_and_errors"
+    var rev = session_persistence_revision("rev-1")
+    var e_nf = create_session_persistence_not_found_error(session_id("s-1"))
+    var e_ex = create_session_already_exists_error(session_id("s-1"))
+    var e_ow = create_session_already_owned_error(session_id("s-1"))
+    var e_ro = create_session_read_only_error(session_id("s-1"), "append")
+    var e_lo = create_session_ownership_lost_error(session_id("s-1"))
+    var e_cl = create_session_handle_closed_error(session_id("s-1"), "read")
+    var corr_opts = JsVal.of_object()
+    corr_opts.set_str("cause", create_session_persistence_not_found_error("inner"))
+    var e_corr = create_session_persistence_corruption_error("bad data", corr_opts)
+    var e_unsup = create_session_format_unsupported_error("too new", make_loc("/logs/s-1.jsonl"))
+
+    var e_corr_o = JsVal.of_object()
+    e_corr_o.set_str("name", gp(e_corr.share(), "name"))
+    e_corr_o.set_str("msg", gp(e_corr.share(), "message"))
+    e_corr_o.set_str("hasCause", JsVal.of_bool(gp(e_corr, "cause").tag() == TAG_OBJECT))
+
+    var e_un_o = JsVal.of_object()
+    e_un_o.set_str("name", gp(e_unsup.share(), "name"))
+    e_un_o.set_str("msg", gp(e_unsup.share(), "message"))
+    e_un_o.set_str("locPath", gp(gp(e_unsup, "location"), "path"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("revValue", JsVal.of_str(rev))
+    f1.set_str("eNotFound", err_summary(e_nf))
+    f1.set_str("eExists", err_summary(e_ex))
+    f1.set_str("eOwned", err_summary(e_ow))
+    f1.set_str("eRo", err_summary(e_ro))
+    f1.set_str("eLost", err_summary(e_lo))
+    f1.set_str("eClosed", err_summary(e_cl))
+    f1.set_str("eCorr", e_corr_o)
+    f1.set_str("eUnsup", e_un_o)
+    emit_trace(c, 1, "revision_and_error_classes", f1)
+
+    var p1 = SessionPersistence.create(Context.new()).js_val
+    var p2 = SessionPersistence.create(Context.new()).js_val
+    var id1 = gp(p1, "identity")
+    var id2 = gp(p2, "identity")
+    var id_type = "other"
+    if id1.tag() == TAG_SYMBOL {
+        id_type = "symbol"
+    }
+    var distinct = id1.as_sym().id != id2.as_sym().id
+
+    var f2 = JsVal.of_object()
+    f2.set_str("newer", JsVal.of_str(session_format_version_refusal("s-9", (SESSION_FORMAT_VERSION + 1).to(f64))))
+    f2.set_str("older", JsVal.of_str(session_format_version_refusal("s-9", (SESSION_FORMAT_VERSION - 1).to(f64))))
+    f2.set_str("identityType", JsVal.of_str(id_type))
+    f2.set_str("identitiesDistinct", JsVal.of_bool(distinct))
+    emit_trace(c, 2, "version_refusal_and_identity", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_stored_id_and_version_gates() void {
+    var c = "case_2_v02_stored_id_and_version_gates"
+    var ok_h = make_header("s-ok", SESSION_FORMAT_VERSION, 1000)
+    var id_ok = no_err_obj()
+    try {
+        assert_stored_id(session_id("s-ok"), ok_h.share())
+    } catch m {
+        id_ok = cap_err_obj(take_thrown_val(m))
+    }
+    var id_mm = no_err_obj()
+    try {
+        assert_stored_id(session_id("s-req"), ok_h.share())
+    } catch m {
+        id_mm = cap_err_obj(take_thrown_val(m))
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("idOkName", gp(id_ok, "name"))
+    f1.set_str("idMismatchName", gp(id_mm.share(), "name"))
+    f1.set_str("idMismatchMsg", gp(id_mm, "message"))
+    emit_trace(c, 1, "assert_stored_id", f1)
+
+    var ver_ok = no_err_obj()
+    try {
+        assert_version(ok_h, JsVal.of_undefined())
+    } catch m {
+        ver_ok = cap_err_obj(take_thrown_val(m))
+    }
+    var ver_new = no_err_obj()
+    try {
+        assert_version(make_header("s-new", SESSION_FORMAT_VERSION + 1, 1000), make_loc("/logs/s-new.jsonl"))
+    } catch m {
+        ver_new = cap_err_obj(take_thrown_val(m))
+    }
+    var ver_old = no_err_obj()
+    try {
+        assert_version(make_header("s-old", SESSION_FORMAT_VERSION - 1, 1000), JsVal.of_undefined())
+    } catch m {
+        ver_old = cap_err_obj(take_thrown_val(m))
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("verOkName", gp(ver_ok, "name"))
+    f2.set_str("verNew", ver_new)
+    f2.set_str("verOld", ver_old)
+    emit_trace(c, 2, "assert_version", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_validate_stored_events_contract() void {
+    var c = "case_3_v03_validate_stored_events_contract"
+    var meta = make_header("s-ev", SESSION_FORMAT_VERSION, 1000)
+    var ev0 = JsVal.of_object()
+    ev0.set_str("type", JsVal.of_str("user/message"))
+    ev0.set_str("seq", session_seq(JsVal.of_int(0)))
+    ev0.set_str("time", JsVal.of_int(1000))
+    ev0.set_str("surfaceOp", JsVal.of_str("append"))
+    var blk0 = JsVal.of_object()
+    blk0.set_str("type", JsVal.of_str("text"))
+    blk0.set_str("text", JsVal.of_str("hi"))
+    var cnt0 = JsVal.of_array()
+    cnt0.arr_push(blk0)
+    var src0 = JsVal.of_object()
+    src0.set_str("kind", JsVal.of_str("user"))
+    var d0 = JsVal.of_object()
+    d0.set_str("id", JsVal.of_str("u-1"))
+    d0.set_str("role", JsVal.of_str("user"))
+    d0.set_str("content", cnt0)
+    d0.set_str("source", src0)
+    ev0.set_str("data", d0)
+
+    var ev1 = JsVal.of_object()
+    ev1.set_str("type", JsVal.of_str("turn/end"))
+    ev1.set_str("seq", session_seq(JsVal.of_int(1)))
+    ev1.set_str("time", JsVal.of_int(1001))
+    var d1 = JsVal.of_object()
+    d1.set_str("turn", JsVal.of_int(1))
+    d1.set_str("reason", JsVal.of_str("custom/plugin-reason"))
+    ev1.set_str("data", d1)
+
+    var arr = JsVal.of_array()
+    arr.arr_push(ev0)
+    arr.arr_push(ev1)
+    var out = validate_stored_events(meta.share(), arr.share(), JsVal.of_undefined())
+    var same_arr = out.weak_identity_key() == arr.weak_identity_key()
+    var frozen0 = gp(out.arr_get(0), "data").is_frozen()
+    var frozen1 = out.arr_get(1).is_frozen()
+
+    var ign_ev = JsVal.of_object()
+    ign_ev.set_str("type", JsVal.of_str("future/optional"))
+    ign_ev.set_str("seq", session_seq(JsVal.of_int(0)))
+    ign_ev.set_str("time", JsVal.of_int(1000))
+    var idata = JsVal.of_object()
+    idata.set_str("ok", JsVal.of_bool(true))
+    ign_ev.set_str("data", idata)
+    ign_ev.set_str("ignorable", JsVal.of_bool(true))
+    var ign_arr = JsVal.of_array()
+    ign_arr.arr_push(ign_ev)
+    var ign_out = validate_stored_events(meta.share(), ign_arr, JsVal.of_undefined())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("sameArr", JsVal.of_bool(same_arr))
+    f1.set_str("frozen0", JsVal.of_bool(frozen0))
+    f1.set_str("frozen1", JsVal.of_bool(frozen1))
+    f1.set_str("ignLen", JsVal.of_int(ign_out.arr_len()))
+    f1.set_str("ignType", gp(ign_out.arr_get(0), "type"))
+    emit_trace(c, 1, "adopt_inplace_and_ignorable", f1)
+
+    var unk_ev = JsVal.of_object()
+    unk_ev.set_str("type", JsVal.of_str("future/required"))
+    unk_ev.set_str("seq", session_seq(JsVal.of_int(2)))
+    unk_ev.set_str("time", JsVal.of_int(1002))
+    unk_ev.set_str("data", JsVal.of_object())
+    var unk_arr = JsVal.of_array()
+    unk_arr.arr_push(unk_ev)
+    var unk_err = no_err_obj()
+    try {
+        var _u = validate_stored_events(meta.share(), unk_arr, make_loc("/logs/s-ev.jsonl"))
+    } catch m {
+        unk_err = cap_err_obj(take_thrown_val(m))
+    }
+
+    var fb_ev = JsVal.of_object()
+    fb_ev.set_str("type", JsVal.of_str("request/header"))
+    fb_ev.set_str("seq", session_seq(JsVal.of_int(3)))
+    fb_ev.set_str("time", JsVal.of_int(1003))
+    var fbd = JsVal.of_object()
+    fbd.set_str("reason", JsVal.of_str("fallback"))
+    fb_ev.set_str("data", fbd)
+    var fb_arr = JsVal.of_array()
+    fb_arr.arr_push(fb_ev)
+    var fb_err = no_err_obj()
+    try {
+        var _f = validate_stored_events(meta.share(), fb_arr, JsVal.of_undefined())
+    } catch m {
+        fb_err = cap_err_obj(take_thrown_val(m))
+    }
+
+    var bad_ev = JsVal.of_object()
+    bad_ev.set_str("type", JsVal.of_str("user/message"))
+    bad_ev.set_str("seq", session_seq(JsVal.of_int(0)))
+    bad_ev.set_str("time", JsVal.of_int(1000))
+    bad_ev.set_str("surfaceOp", JsVal.of_str("append"))
+    var bblk = JsVal.of_object()
+    bblk.set_str("type", JsVal.of_str("text"))
+    bblk.set_str("text", JsVal.of_str("hi"))
+    var bcnt = JsVal.of_array()
+    bcnt.arr_push(bblk)
+    var bsrc = JsVal.of_object()
+    bsrc.set_str("kind", JsVal.of_str("user"))
+    var badd = JsVal.of_object()
+    badd.set_str("id", JsVal.of_str("u-bad"))
+    badd.set_str("role", JsVal.of_str("assistant"))
+    badd.set_str("content", bcnt)
+    badd.set_str("source", bsrc)
+    bad_ev.set_str("data", badd)
+    var bad_arr = JsVal.of_array()
+    bad_arr.arr_push(bad_ev)
+    var corr_err = no_err_obj()
+    try {
+        var _c = validate_stored_events(meta, bad_arr, JsVal.of_undefined())
+    } catch m {
+        corr_err = cap_err_obj(take_thrown_val(m))
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("unkErr", unk_err)
+    f2.set_str("fbErr", fb_err)
+    f2.set_str("corrErrName", gp(corr_err.share(), "name"))
+    f2.set_str("corrErrHasCause", gp(corr_err, "hasCause"))
+    emit_trace(c, 2, "refusals_and_corruption", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_materialize_and_contiguity() void {
+    var c = "case_4_v04_materialize_and_contiguity"
+    var hdr = make_header("s-mat", SESSION_FORMAT_VERSION, 1000)
+    var snapped_hdr = materialize_create_header(hdr.share())
+    var hdr_detached = snapped_hdr.weak_identity_key() != hdr.weak_identity_key()
+
+    var bad_hdr = make_header("s-mat", SESSION_FORMAT_VERSION, 1000)
+    bad_hdr.set_str("bad", mk_noop_fn())
+    var bad_hdr_json = no_err_obj()
+    try {
+        var _bh = materialize_create_header(bad_hdr)
+    } catch m {
+        bad_hdr_json = cap_err_obj(take_thrown_val(m))
+    }
+    var bad_hdr_time = no_err_obj()
+    try {
+        var _bt = materialize_create_header(make_header("s-mat", SESSION_FORMAT_VERSION, -5))
+    } catch m {
+        bad_hdr_time = cap_err_obj(take_thrown_val(m))
+    }
+
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("turn/start"))
+    ev.set_str("seq", session_seq(JsVal.of_int(0)))
+    ev.set_str("time", JsVal.of_int(1000))
+    var d = JsVal.of_object()
+    d.set_str("turn", JsVal.of_int(1))
+    ev.set_str("data", d)
+    var batch = JsVal.of_array()
+    batch.arr_push(ev)
+    var snapped_batch = materialize_append_batch(batch.share())
+    var batch_detached = snapped_batch.weak_identity_key() != batch.weak_identity_key()
+
+    var bev = JsVal.of_object()
+    bev.set_str("type", JsVal.of_str("turn/start"))
+    bev.set_str("seq", session_seq(JsVal.of_int(0)))
+    bev.set_str("time", JsVal.of_int(1000))
+    var bd = JsVal.of_object()
+    bd.set_str("fn", mk_noop_fn())
+    bev.set_str("data", bd)
+    var bad_batch_arr = JsVal.of_array()
+    bad_batch_arr.arr_push(bev)
+    var bad_batch = no_err_obj()
+    try {
+        var _bb = materialize_append_batch(bad_batch_arr)
+    } catch m {
+        bad_batch = cap_err_obj(take_thrown_val(m))
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("hdrDetached", JsVal.of_bool(hdr_detached))
+    f1.set_str("badHdrJsonName", gp(bad_hdr_json.share(), "name"))
+    f1.set_str("badHdrJsonMsg", gp(bad_hdr_json, "message"))
+    f1.set_str("badHdrTimeName", gp(bad_hdr_time.share(), "name"))
+    f1.set_str("badHdrTimeMsg", gp(bad_hdr_time, "message"))
+    f1.set_str("batchDetached", JsVal.of_bool(batch_detached))
+    f1.set_str("badBatchName", gp(bad_batch.share(), "name"))
+    f1.set_str("badBatchMsg", gp(bad_batch, "message"))
+    emit_trace(c, 1, "materialize_header_and_batch", f1)
+
+    var ok_arr = JsVal.of_array()
+    var ce0 = JsVal.of_object()
+    ce0.set_str("type", JsVal.of_str("turn/start"))
+    ce0.set_str("seq", session_seq(JsVal.of_int(2)))
+    ce0.set_str("time", JsVal.of_int(1))
+    var cd0 = JsVal.of_object()
+    cd0.set_str("turn", JsVal.of_int(1))
+    ce0.set_str("data", cd0)
+    var ce1 = JsVal.of_object()
+    ce1.set_str("type", JsVal.of_str("step/start"))
+    ce1.set_str("seq", session_seq(JsVal.of_int(3)))
+    ce1.set_str("time", JsVal.of_int(2))
+    var cd1 = JsVal.of_object()
+    cd1.set_str("turn", JsVal.of_int(1))
+    cd1.set_str("step", JsVal.of_int(1))
+    ce1.set_str("data", cd1)
+    ok_arr.arr_push(ce0.share())
+    ok_arr.arr_push(ce1)
+    var ok_contig = no_err_obj()
+    try {
+        assert_contiguous(session_id("s-c"), ok_arr, 2i64)
+    } catch m {
+        ok_contig = cap_err_obj(take_thrown_val(m))
+    }
+
+    var stale_arr = JsVal.of_array()
+    var se0 = JsVal.of_object()
+    se0.set_str("type", JsVal.of_str("turn/start"))
+    se0.set_str("seq", session_seq(JsVal.of_int(1)))
+    se0.set_str("time", JsVal.of_int(1))
+    var sd0 = JsVal.of_object()
+    sd0.set_str("turn", JsVal.of_int(1))
+    se0.set_str("data", sd0)
+    stale_arr.arr_push(se0)
+    var stale_err = no_err_obj()
+    try {
+        assert_contiguous(session_id("s-c"), stale_arr, 2i64)
+    } catch m {
+        stale_err = cap_err_obj(take_thrown_val(m))
+    }
+
+    var gap_arr = JsVal.of_array()
+    var ge1 = JsVal.of_object()
+    ge1.set_str("type", JsVal.of_str("step/start"))
+    ge1.set_str("seq", session_seq(JsVal.of_int(4)))
+    ge1.set_str("time", JsVal.of_int(2))
+    var gd1 = JsVal.of_object()
+    gd1.set_str("turn", JsVal.of_int(1))
+    gd1.set_str("step", JsVal.of_int(1))
+    ge1.set_str("data", gd1)
+    gap_arr.arr_push(ce0)
+    gap_arr.arr_push(ge1)
+    var gap_err = no_err_obj()
+    try {
+        assert_contiguous(session_id("s-c"), gap_arr, 2i64)
+    } catch m {
+        gap_err = cap_err_obj(take_thrown_val(m))
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("okContigName", gp(ok_contig, "name"))
+    f2.set_str("staleErrMsg", gp(stale_err, "message"))
+    f2.set_str("gapErrMsg", gp(gap_err, "message"))
+    emit_trace(c, 2, "assert_contiguous", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_revision_and_errors()
+    case_2_v02_stored_id_and_version_gates()
+    case_3_v03_validate_stored_events_contract()
+    case_4_v04_materialize_and_contiguity()
+    say("ALL_SPEC_PASS|4")
+}
