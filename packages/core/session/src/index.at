@@ -1390,7 +1390,7 @@ fn store_prepare_impl(st JsVal, id_val JsVal, options JsVal) JsVal {
         }
     }
     hdr.set_str("createdAt", ca)
-    var is_seeded = false
+    var is_seeded_v = JsVal.of_bool(false)
     if !is_nullable(meta.share()) {
         var m_cwd = gp(meta.share(), "cwd")
         if m_cwd.tag() != TAG_UNDEFINED {
@@ -1401,8 +1401,8 @@ fn store_prepare_impl(st JsVal, id_val JsVal, options JsVal) JsVal {
             hdr.set_str("parentSession", m_ps)
         }
         var m_sd = gp(meta.share(), "isSeeded")
-        if m_sd.tag() != TAG_UNDEFINED {
-            is_seeded = m_sd.as_bool()
+        if !is_nullable(m_sd.share()) {
+            is_seeded_v = m_sd
         }
         var m_or = gp(meta.share(), "origin")
         if m_or.tag() != TAG_UNDEFINED {
@@ -1417,7 +1417,7 @@ fn store_prepare_impl(st JsVal, id_val JsVal, options JsVal) JsVal {
             hdr.set_str("agentPreset", m_ap)
         }
     }
-    hdr.set_str("isSeeded", JsVal.of_bool(is_seeded))
+    hdr.set_str("isSeeded", is_seeded_v)
     var sess = build_session_object(sid, seed, hdr, "snapshot", inh, projs)
     att_set(sess.share(), JsVal.of_null())
     return sess
@@ -1562,28 +1562,41 @@ fn store_create_impl(st JsVal, this_ctx JsVal, id_val JsVal, options JsVal) JsVa
 
 fn store_flush_impl(st JsVal, session JsVal) JsVal {
     var ctx_js = gp(st.share(), "ctx")
-    var entry = store_live_entry_for(st, session.share())
-    var carrier = gp(entry, "carrier")
-    var disp_args = List<JsVal>.new()
-    disp_args.push(carrier)
-    disp_args.push(JsVal.of_str("session/flush"))
-    disp_args.push(session.share())
-    var cbs = collect_session_callbacks(ctx_js, disp_args)
+    var cbs = List<JsVal>.new()
+    var pre_threw = false
+    var pre_err = JsVal.of_undefined()
+    try {
+        var entry = store_live_entry_for(st, session.share())
+        var carrier = gp(entry, "carrier")
+        var disp_args = List<JsVal>.new()
+        disp_args.push(carrier)
+        disp_args.push(JsVal.of_str("session/flush"))
+        disp_args.push(session.share())
+        cbs = collect_session_callbacks(ctx_js, disp_args)
+    } catch m {
+        pre_threw = true
+        pre_err = take_thrown_val(m)
+    }
+    if pre_threw {
+        return promise_reject(pre_err)
+    }
     var count = cbs.len()
     if count == 0 {
         return promise_resolve(JsVal.of_bool(false))
     }
     var deferred = promise_with_resolvers()
     var res_box = JsVal.of_object()
+    res_box.set_str("count", JsVal.of_int(count))
     res_box.set_str("remaining", JsVal.of_int(count))
-    res_box.set_str("hasErr", JsVal.of_bool(false))
-    res_box.set_str("firstErr", JsVal.of_undefined())
+    res_box.set_str("rejectedFlags", JsVal.of_array())
     res_box.set_str("reasons", JsVal.of_array())
     res_box.set_str("resolve", gp(deferred.share(), "resolve"))
     res_box.set_str("reject", gp(deferred.share(), "reject"))
+    var rej_arr = gp(res_box.share(), "rejectedFlags")
     var r_arr = gp(res_box.share(), "reasons")
     var i = 0
     while i < count {
+        rej_arr.arr_push(JsVal.of_bool(false))
         r_arr.arr_push(JsVal.of_undefined())
         i = i + 1
     }
@@ -1893,19 +1906,28 @@ fn sess_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         var idx = gp(state.share(), "idx").as_int()
         var is_rej = gp(state, "rejected").as_bool()
         if is_rej {
+            var rej_flags = gp(box.share(), "rejectedFlags")
+            rej_flags.arr_set(idx, JsVal.of_bool(true))
             var reasons = gp(box.share(), "reasons")
             reasons.arr_set(idx, arg_at(args, 0))
-            var has_err_v = gp(box.share(), "hasErr")
-            if !has_err_v.as_bool() {
-                box.set_str("hasErr", JsVal.of_bool(true))
-                box.set_str("firstErr", arg_at(args, 0))
-            }
         }
         var rem = gp(box.share(), "remaining").as_int() - 1
         box.set_str("remaining", JsVal.of_int(rem))
         if rem == 0 {
-            if gp(box.share(), "hasErr").as_bool() {
-                var _rj = call_1(gp(box.share(), "reject"), JsVal.of_undefined(), gp(box, "firstErr"))
+            var count = gp(box.share(), "count").as_int()
+            var rf = gp(box.share(), "rejectedFlags")
+            var rs = gp(box.share(), "reasons")
+            var first_rej = -1
+            var k = 0
+            while k < count {
+                if rf.arr_get(k).as_bool() {
+                    first_rej = k
+                    break
+                }
+                k = k + 1
+            }
+            if first_rej >= 0 {
+                var _rj = call_1(gp(box.share(), "reject"), JsVal.of_undefined(), rs.arr_get(first_rej))
             } else {
                 var _rs = call_1(gp(box.share(), "resolve"), JsVal.of_undefined(), JsVal.of_bool(true))
             }
