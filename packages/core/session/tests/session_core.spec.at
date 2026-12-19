@@ -1,0 +1,727 @@
+// Dual-side probe parity test for PLAN-050 (`@deepseek-ai/dsh-session` Slice 1/3).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use dsh_llm.index.create_message
+use dsh_llm.index.create_tool_result_message
+use dsh_llm.index.tool_call_id
+use dsh_session.known_event_types.is_known_session_event_type
+use dsh_session.known_event_types.is_message_projection_event_type
+use dsh_session.known_event_types.known_session_event_types
+use dsh_session.known_event_types.message_projection_event_types
+use dsh_session.types.SESSION_FORMAT_VERSION
+use dsh_session.types.i64_to_js_val
+use dsh_session.types.session_id
+use dsh_session.types.session_log_offset
+use dsh_session.types.session_seq
+use dsh_session.seq_ranges.decode_seq_ranges
+use dsh_session.seq_ranges.encode_seq_ranges
+use dsh_session.request_header.canonical_header
+use dsh_session.request_header.fold_request_header
+use dsh_session.request_header.header_equals
+use dsh_session.tool_history.ToolHistoryProjection
+use dsh_session.repair.TOOL_NOT_STARTED
+use dsh_session.repair.TOOL_OUTCOME_UNKNOWN
+use dsh_session.repair.ToolCallRecovery
+use dsh_session.repair.interrupted_turn_closers
+use dsh_session.repair.open_turn_closers
+use dsh_session.fork.build_fork_seed
+
+const MAX_SAFE_I64 i64 = 9007199254740991i64
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn err_from_catch(m Str) Str {
+    var err = take_thrown_val(m)
+    if err.tag() == TAG_UNDEFINED {
+        return ""
+    }
+    var msg = gp(err.share(), "message")
+    if msg.tag() == TAG_STR {
+        return msg.as_str()
+    }
+    return js_json_stringify(err)
+}
+
+fn cap_seq_err(v JsVal) Str {
+    try {
+        var _r = session_seq(v)
+    } catch m {
+        return err_from_catch(m)
+    }
+    return "DID_NOT_THROW"
+}
+
+fn cap_off_err(v JsVal) Str {
+    try {
+        var _r = session_log_offset(v)
+    } catch m {
+        return err_from_catch(m)
+    }
+    return "DID_NOT_THROW"
+}
+
+fn cap_dec_err(v JsVal, max_v JsVal) Str {
+    try {
+        var _r = decode_seq_ranges(v, max_v)
+    } catch m {
+        return err_from_catch(m)
+    }
+    return "DID_NOT_THROW"
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var ks = keys.get(i).clone()
+        rec.set_str(ks.clone(), fields.get_str(ks))
+        i = i + 1
+    }
+    say("TRACE|" + js_json_stringify(rec))
+}
+
+fn make_seq_arr(vals List<i64>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < vals.len() {
+        var v = session_seq(i64_to_js_val(vals.get(i)))
+        arr.arr_push(v.move)
+        i = i + 1
+    }
+    return arr
+}
+
+fn make_tool_schema(name Str, desc Str) JsVal {
+    var p = JsVal.of_object()
+    p.set_str("type", JsVal.of_str("object"))
+    var t = JsVal.of_object()
+    t.set_str("name", JsVal.of_str(name))
+    t.set_str("description", JsVal.of_str(desc))
+    t.set_str("parameters", p)
+    return t
+}
+
+fn arr_keys_js(obj JsVal) JsVal {
+    var out = JsVal.of_array()
+    var ks = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        out.arr_push(JsVal.of_str(ks.get(i).clone()))
+        i = i + 1
+    }
+    return out
+}
+
+fn tool_names_of(tools JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = tools.arr_len()
+    var i = 0
+    while i < n {
+        out.arr_push(gp(tools.arr_get(i), "name"))
+        i = i + 1
+    }
+    return out
+}
+
+fn ev_types_of(events JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = events.arr_len()
+    var i = 0
+    while i < n {
+        out.arr_push(gp(events.arr_get(i), "type"))
+        i = i + 1
+    }
+    return out
+}
+
+fn ev_seqs_of(events JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = events.arr_len()
+    var i = 0
+    while i < n {
+        out.arr_push(gp(events.arr_get(i), "seq"))
+        i = i + 1
+    }
+    return out
+}
+
+fn make_assistant_msg_with_calls() JsVal {
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("model"))
+    src.set_str("provider", JsVal.of_str("mock"))
+    src.set_str("model", JsVal.of_str("mock"))
+    var b1 = JsVal.of_object()
+    b1.set_str("type", JsVal.of_str("tool-call"))
+    b1.set_str("id", JsVal.of_str(tool_call_id("started")))
+    b1.set_str("name", JsVal.of_str("bash"))
+    b1.set_str("arguments", JsVal.of_str("{}"))
+    var b2 = JsVal.of_object()
+    b2.set_str("type", JsVal.of_str("tool-call"))
+    b2.set_str("id", JsVal.of_str(tool_call_id("pending")))
+    b2.set_str("name", JsVal.of_str("bash"))
+    b2.set_str("arguments", JsVal.of_str("{}"))
+    var content = JsVal.of_array()
+    content.arr_push(b1.move)
+    content.arr_push(b2.move)
+    var msg_spec = JsVal.of_object()
+    msg_spec.set_str("role", JsVal.of_str("assistant"))
+    msg_spec.set_str("source", src)
+    msg_spec.set_str("content", content)
+    return create_message(msg_spec)
+}
+
+fn live_assistant_event(seq int, time int) JsVal {
+    var data = JsVal.of_object()
+    data.set_str("turn", JsVal.of_int(3))
+    data.set_str("step", JsVal.of_int(2))
+    data.set_str("stream", JsVal.of_array())
+    data.set_str("message", make_assistant_msg_with_calls())
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("assistant/message"))
+    ev.set_str("seq", session_seq(JsVal.of_int(seq)))
+    ev.set_str("time", JsVal.of_int(time))
+    ev.set_str("surfaceOp", JsVal.of_str("append"))
+    ev.set_str("data", data)
+    return ev
+}
+
+fn case_1_v01_known_events_and_brand_types() void {
+    var c = "case_1_v01_known_events_and_brand_types"
+    var f1 = JsVal.of_object()
+    f1.set_str("formatVersion", JsVal.of_int(SESSION_FORMAT_VERSION))
+    f1.set_str("knownCount", JsVal.of_int(known_session_event_types().len()))
+    f1.set_str("hasUserMessage", JsVal.of_bool(is_known_session_event_type("user/message")))
+    f1.set_str("hasImageOffload", JsVal.of_bool(is_known_session_event_type("image/offload")))
+    f1.set_str("hasUnknown", JsVal.of_bool(is_known_session_event_type("plugin:custom/event")))
+    f1.set_str("projCount", JsVal.of_int(message_projection_event_types().len()))
+    f1.set_str("projHasImageOffload", JsVal.of_bool(is_message_projection_event_type("image/offload")))
+    f1.set_str("sessionId", JsVal.of_str(session_id("sess-42")))
+    emit_trace(c, 1, "known_event_vocab", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("seqZero", session_seq(JsVal.of_int(0)))
+    f2.set_str("seqMaxSafe", session_seq(i64_to_js_val(MAX_SAFE_I64)))
+    f2.set_str("offMaxSafe", session_log_offset(i64_to_js_val(MAX_SAFE_I64 - 1i64)))
+
+    f2.set_str("seqNegZeroErr", JsVal.of_str(cap_seq_err(JsVal.of_neg_zero())))
+    f2.set_str("seqNegErr", JsVal.of_str(cap_seq_err(JsVal.of_int(-1))))
+    f2.set_str("seqNanErr", JsVal.of_str(cap_seq_err(JsVal.of_nan())))
+    f2.set_str("seqUnsafeErr", JsVal.of_str(cap_seq_err(JsVal.of_float(9007199254740992.0d))))
+    f2.set_str("seqStrErr", JsVal.of_str(cap_seq_err(JsVal.of_str("1"))))
+    f2.set_str("offInfErr", JsVal.of_str(cap_off_err(JsVal.of_pos_inf())))
+    f2.set_str("offFracErr", JsVal.of_str(cap_off_err(JsVal.of_float(1.5d))))
+    emit_trace(c, 2, "brand_numeric_validation", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_seq_ranges_encode_decode() void {
+    var c = "case_2_v02_seq_ranges_encode_decode"
+    var l_empty = List<i64>.new()
+    var r_empty = encode_seq_ranges(make_seq_arr(l_empty))
+
+    var l_one = List<i64>.new()
+    l_one.push(5i64)
+    var r_one = encode_seq_ranges(make_seq_arr(l_one))
+
+    var l_run = List<i64>.new()
+    l_run.push(1i64)
+    l_run.push(3i64)
+    l_run.push(4i64)
+    l_run.push(5i64)
+    l_run.push(7i64)
+    var r_run = encode_seq_ranges(make_seq_arr(l_run))
+
+    var l_pair = List<i64>.new()
+    l_pair.push(1i64)
+    l_pair.push(3i64)
+    l_pair.push(4i64)
+    l_pair.push(7i64)
+    var r_pair = encode_seq_ranges(make_seq_arr(l_pair))
+
+    var l_desc = List<i64>.new()
+    l_desc.push(3i64)
+    l_desc.push(2i64)
+    var r_desc = encode_seq_ranges(make_seq_arr(l_desc))
+
+    var l_high = List<i64>.new()
+    l_high.push(MAX_SAFE_I64 - 1i64)
+    l_high.push(0i64)
+    l_high.push(MAX_SAFE_I64 - 2i64)
+    var r_high = encode_seq_ranges(make_seq_arr(l_high))
+
+    var sr = JsVal.of_array()
+    var pair1 = JsVal.of_array()
+    pair1.arr_push(JsVal.of_int(10))
+    pair1.arr_push(JsVal.of_int(14))
+    sr.arr_push(pair1.move)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("rEmpty", r_empty)
+    f1.set_str("rOne", r_one)
+    f1.set_str("rRun", r_run.share())
+    f1.set_str("rPair", r_pair)
+    f1.set_str("rDesc", r_desc)
+    f1.set_str("dRun", decode_seq_ranges(r_run, JsVal.of_undefined()))
+    f1.set_str("dHigh", decode_seq_ranges(r_high, JsVal.of_undefined()))
+    f1.set_str("dSingleRange", decode_seq_ranges(sr, JsVal.of_undefined()))
+    emit_trace(c, 1, "encode_and_roundtrip", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("nonArr", JsVal.of_str(cap_dec_err(JsVal.of_str("nope"), JsVal.of_undefined())))
+    var neg_a = JsVal.of_array()
+    neg_a.arr_push(JsVal.of_int(-1))
+    f2.set_str("neg", JsVal.of_str(cap_dec_err(neg_a, JsVal.of_undefined())))
+    var bp_in = JsVal.of_array()
+    bp_in.arr_push(JsVal.of_int(1))
+    var bp = JsVal.of_array()
+    bp.arr_push(bp_in.move)
+    f2.set_str("badPair", JsVal.of_str(cap_dec_err(bp, JsVal.of_undefined())))
+    var bo_in = JsVal.of_array()
+    bo_in.arr_push(JsVal.of_int(4))
+    bo_in.arr_push(JsVal.of_int(2))
+    var bo = JsVal.of_array()
+    bo.arr_push(bo_in.move)
+    f2.set_str("badOrder", JsVal.of_str(cap_dec_err(bo, JsVal.of_undefined())))
+    var ov1 = JsVal.of_array()
+    ov1.arr_push(JsVal.of_int(2))
+    ov1.arr_push(JsVal.of_int(5))
+    var ov2 = JsVal.of_array()
+    ov2.arr_push(JsVal.of_int(4))
+    ov2.arr_push(JsVal.of_int(7))
+    var ov = JsVal.of_array()
+    ov.arr_push(ov1.move)
+    ov.arr_push(ov2.move)
+    f2.set_str("overlap", JsVal.of_str(cap_dec_err(ov, JsVal.of_undefined())))
+    var ex1 = JsVal.of_array()
+    ex1.arr_push(JsVal.of_int(0))
+    f2.set_str("exceedsOne", JsVal.of_str(cap_dec_err(ex1, JsVal.of_int(0))))
+    var ex2_in = JsVal.of_array()
+    ex2_in.arr_push(JsVal.of_int(0))
+    ex2_in.arr_push(JsVal.of_int(10))
+    var ex2 = JsVal.of_array()
+    ex2.arr_push(ex2_in.move)
+    f2.set_str("exceedsRange", JsVal.of_str(cap_dec_err(ex2, JsVal.of_int(10))))
+    emit_trace(c, 2, "decode_errors", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_request_header_and_tool_history() void {
+    var c = "case_3_v03_request_header_and_tool_history"
+    var base_cfg = JsVal.of_object()
+    base_cfg.set_str("provider", JsVal.of_str("mock"))
+    base_cfg.set_str("model", JsVal.of_str("mock-1"))
+    base_cfg.set_str("temperature", JsVal.of_float(0.2d))
+
+    var ad_false = JsVal.of_object()
+    ad_false.set_str("reasoningEffort", JsVal.of_bool(false))
+    ad_false.set_str("maxTokens", JsVal.of_bool(false))
+    var h_empty = JsVal.of_object()
+    h_empty.set_str("config", base_cfg.share())
+    h_empty.set_str("adapterDefaults", ad_false)
+    h_empty.set_str("tools", JsVal.of_array())
+    var h_canon_empty = canonical_header(h_empty.share())
+
+    var ad_true = JsVal.of_object()
+    ad_true.set_str("reasoningEffort", JsVal.of_bool(true))
+    var t_arr1 = JsVal.of_array()
+    t_arr1.arr_push(make_tool_schema("bash", "run"))
+    var h_with_tool = JsVal.of_object()
+    h_with_tool.set_str("config", base_cfg.share())
+    h_with_tool.set_str("adapterDefaults", ad_true.share())
+    h_with_tool.set_str("tools", t_arr1)
+
+    var t_arr2 = JsVal.of_array()
+    t_arr2.arr_push(make_tool_schema("bash", "run2"))
+    var h_with_tool2 = JsVal.of_object()
+    h_with_tool2.set_str("config", base_cfg.share())
+    h_with_tool2.set_str("adapterDefaults", ad_true)
+    h_with_tool2.set_str("tools", t_arr2)
+    var h_canon_tool = canonical_header(h_with_tool.share())
+
+    var evs = JsVal.of_array()
+    var ev0 = JsVal.of_object()
+    ev0.set_str("type", JsVal.of_str("turn/start"))
+    ev0.set_str("seq", session_seq(JsVal.of_int(0)))
+    ev0.set_str("time", JsVal.of_int(1))
+    var d0 = JsVal.of_object()
+    d0.set_str("turn", JsVal.of_int(1))
+    ev0.set_str("data", d0)
+    evs.arr_push(ev0.move)
+    var ev1 = JsVal.of_object()
+    ev1.set_str("type", JsVal.of_str("request/header"))
+    ev1.set_str("seq", session_seq(JsVal.of_int(1)))
+    ev1.set_str("time", JsVal.of_int(2))
+    var d1 = JsVal.of_object()
+    d1.set_str("header", h_empty)
+    d1.set_str("reason", JsVal.of_str("initial"))
+    ev1.set_str("data", d1)
+    evs.arr_push(ev1.move)
+    var ev2 = JsVal.of_object()
+    ev2.set_str("type", JsVal.of_str("request/header"))
+    ev2.set_str("seq", session_seq(JsVal.of_int(2)))
+    ev2.set_str("time", JsVal.of_int(3))
+    var d2 = JsVal.of_object()
+    d2.set_str("header", h_with_tool.share())
+    d2.set_str("reason", JsVal.of_str("tools"))
+    ev2.set_str("data", d2)
+    evs.arr_push(ev2.move)
+    var folded = fold_request_header(evs, JsVal.of_undefined())
+    var folded_tools = gp(folded, "tools")
+    var folded_none = fold_request_header(JsVal.of_array(), JsVal.of_undefined())
+    var folded_none_out = JsVal.of_null()
+    if folded_none.tag() != TAG_UNDEFINED {
+        folded_none_out = folded_none
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("canonEmptyKeys", arr_keys_js(h_canon_empty.share()))
+    f1.set_str("canonToolKeys", arr_keys_js(h_canon_tool.share()))
+    f1.set_str("eqSame", JsVal.of_bool(header_equals(h_canon_tool.share(), canonical_header(h_with_tool))))
+    f1.set_str("eqDiffTool", JsVal.of_bool(header_equals(h_canon_tool.share(), canonical_header(h_with_tool2))))
+    f1.set_str("eqDiffDefault", JsVal.of_bool(header_equals(h_canon_empty, h_canon_tool)))
+    f1.set_str("foldedToolName", gp(folded_tools.arr_get(0), "name"))
+    f1.set_str("foldedNone", folded_none_out)
+    emit_trace(c, 1, "request_header_canonical_eq_fold", f1)
+
+    var hist = ToolHistoryProjection.new()
+    var bash_t = make_tool_schema("bash", "shell")
+    var read_t = make_tool_schema("read", "read file")
+    var h0_tools = JsVal.of_array()
+    h0_tools.arr_push(bash_t.share())
+    var h0 = JsVal.of_object()
+    h0.set_str("config", base_cfg.share())
+    h0.set_str("tools", h0_tools)
+    var he0 = JsVal.of_object()
+    he0.set_str("type", JsVal.of_str("request/header"))
+    he0.set_str("seq", session_seq(JsVal.of_int(0)))
+    he0.set_str("time", JsVal.of_int(1))
+    var hd0 = JsVal.of_object()
+    hd0.set_str("header", h0)
+    hd0.set_str("reason", JsVal.of_str("initial"))
+    he0.set_str("data", hd0)
+    hist.apply(he0)
+
+    var h1_tools = JsVal.of_array()
+    h1_tools.arr_push(bash_t.share())
+    h1_tools.arr_push(read_t)
+    var h1 = JsVal.of_object()
+    h1.set_str("config", base_cfg.share())
+    h1.set_str("tools", h1_tools)
+    var he1 = JsVal.of_object()
+    he1.set_str("type", JsVal.of_str("request/header"))
+    he1.set_str("seq", session_seq(JsVal.of_int(1)))
+    he1.set_str("time", JsVal.of_int(2))
+    var hd1 = JsVal.of_object()
+    hd1.set_str("header", h1)
+    hd1.set_str("reason", JsVal.of_str("tools"))
+    he1.set_str("data", hd1)
+    hist.apply(he1)
+    var before_snap = hist.snapshot()
+
+    var add_blk = JsVal.of_object()
+    add_blk.set_str("type", JsVal.of_str("tool-addition"))
+    add_blk.set_str("toolName", JsVal.of_str("read"))
+    var dm1_c = JsVal.of_array()
+    dm1_c.arr_push(add_blk.move)
+    var dm1_m = JsVal.of_object()
+    dm1_m.set_str("id", JsVal.of_str("dev-1"))
+    dm1_m.set_str("role", JsVal.of_str("developer"))
+    dm1_m.set_str("content", dm1_c)
+    var dm1_d = JsVal.of_object()
+    dm1_d.set_str("headerSeq", session_seq(JsVal.of_int(1)))
+    dm1_d.set_str("message", dm1_m)
+    var dm1 = JsVal.of_object()
+    dm1.set_str("type", JsVal.of_str("developer/message"))
+    dm1.set_str("seq", session_seq(JsVal.of_int(2)))
+    dm1.set_str("time", JsVal.of_int(3))
+    dm1.set_str("data", dm1_d)
+    hist.apply(dm1)
+    var after_add = hist.snapshot()
+
+    var rem_blk = JsVal.of_object()
+    rem_blk.set_str("type", JsVal.of_str("tool-removal"))
+    rem_blk.set_str("toolName", JsVal.of_str("read"))
+    var dm2_c = JsVal.of_array()
+    dm2_c.arr_push(rem_blk.move)
+    var dm2_m = JsVal.of_object()
+    dm2_m.set_str("id", JsVal.of_str("dev-2"))
+    dm2_m.set_str("role", JsVal.of_str("developer"))
+    dm2_m.set_str("content", dm2_c)
+    var dm2_d = JsVal.of_object()
+    dm2_d.set_str("headerSeq", session_seq(JsVal.of_int(1)))
+    dm2_d.set_str("message", dm2_m)
+    var dm2 = JsVal.of_object()
+    dm2.set_str("type", JsVal.of_str("developer/message"))
+    dm2.set_str("seq", session_seq(JsVal.of_int(3)))
+    dm2.set_str("time", JsVal.of_int(4))
+    dm2.set_str("data", dm2_d)
+    hist.apply(dm2)
+    var after_rem = hist.snapshot()
+
+    var gh_blk = JsVal.of_object()
+    gh_blk.set_str("type", JsVal.of_str("tool-addition"))
+    gh_blk.set_str("toolName", JsVal.of_str("ghost"))
+    var dm3_c = JsVal.of_array()
+    dm3_c.arr_push(gh_blk.move)
+    var dm3_m = JsVal.of_object()
+    dm3_m.set_str("id", JsVal.of_str("dev-3"))
+    dm3_m.set_str("role", JsVal.of_str("developer"))
+    dm3_m.set_str("content", dm3_c)
+    var dm3_d = JsVal.of_object()
+    dm3_d.set_str("headerSeq", session_seq(JsVal.of_int(1)))
+    dm3_d.set_str("message", dm3_m)
+    var dm3 = JsVal.of_object()
+    dm3.set_str("type", JsVal.of_str("developer/message"))
+    dm3.set_str("seq", session_seq(JsVal.of_int(4)))
+    dm3.set_str("time", JsVal.of_int(5))
+    dm3.set_str("data", dm3_d)
+    var missing_err = "DID_NOT_THROW"
+    try {
+        hist.apply(dm3)
+    } catch m {
+        missing_err = err_from_catch(m)
+    }
+
+    var hist2 = ToolHistoryProjection.new()
+    var h2a_tools = JsVal.of_array()
+    h2a_tools.arr_push(bash_t)
+    var h2a = JsVal.of_object()
+    h2a.set_str("config", base_cfg.share())
+    h2a.set_str("tools", h2a_tools)
+    var he2a = JsVal.of_object()
+    he2a.set_str("type", JsVal.of_str("request/header"))
+    he2a.set_str("seq", session_seq(JsVal.of_int(0)))
+    he2a.set_str("time", JsVal.of_int(1))
+    var hd2a = JsVal.of_object()
+    hd2a.set_str("header", h2a)
+    hd2a.set_str("reason", JsVal.of_str("initial"))
+    he2a.set_str("data", hd2a)
+    hist2.apply(he2a)
+    var h2b_tools = JsVal.of_array()
+    h2b_tools.arr_push(make_tool_schema("bash", "shell-v2"))
+    var h2b = JsVal.of_object()
+    h2b.set_str("config", base_cfg)
+    h2b.set_str("tools", h2b_tools)
+    var he2b = JsVal.of_object()
+    he2b.set_str("type", JsVal.of_str("request/header"))
+    he2b.set_str("seq", session_seq(JsVal.of_int(1)))
+    he2b.set_str("time", JsVal.of_int(2))
+    var hd2b = JsVal.of_object()
+    hd2b.set_str("header", h2b)
+    hd2b.set_str("reason", JsVal.of_str("tools"))
+    he2b.set_str("data", hd2b)
+    hist2.apply(he2b)
+    var h2_snap = hist2.snapshot()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("beforeUpdateTools", tool_names_of(gp(before_snap.share(), "tools")))
+    f2.set_str("beforeUpdateCount", JsVal.of_int(gp(before_snap, "updates").arr_len()))
+    f2.set_str("afterAddTools", tool_names_of(gp(after_add.share(), "tools")))
+    var add_upds = gp(after_add.share(), "updates")
+    f2.set_str("afterAddUpdateCount", JsVal.of_int(add_upds.arr_len()))
+    var add0 = gp(add_upds.arr_get(0), "additions")
+    f2.set_str("afterAddAddedName", gp(add0.arr_get(0), "name"))
+    f2.set_str("afterRemTools", tool_names_of(gp(after_rem.share(), "tools")))
+    f2.set_str("afterRemUpdateCount", JsVal.of_int(gp(after_rem, "updates").arr_len()))
+    f2.set_str("missingErr", JsVal.of_str(missing_err))
+    f2.set_str("redeclaredDesc", gp(gp(h2_snap, "tools").arr_get(0), "description"))
+    f2.set_str("snapFrozen", JsVal.of_bool(after_add.is_frozen()))
+    emit_trace(c, 2, "tool_history_projection", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_repair_recovery_and_fork_seed() void {
+    var c = "case_4_v04_repair_recovery_and_fork_seed"
+    var rec = ToolCallRecovery.new("interrupted")
+    var ss = JsVal.of_object()
+    ss.set_str("type", JsVal.of_str("step/start"))
+    ss.set_str("seq", session_seq(JsVal.of_int(20)))
+    ss.set_str("time", JsVal.of_int(100))
+    var ssd = JsVal.of_object()
+    ssd.set_str("turn", JsVal.of_int(3))
+    ssd.set_str("step", JsVal.of_int(2))
+    ss.set_str("data", ssd)
+    rec.observe(ss)
+    rec.observe(live_assistant_event(21, 110))
+    var tc = JsVal.of_object()
+    tc.set_str("type", JsVal.of_str("tool/call"))
+    tc.set_str("seq", session_seq(JsVal.of_int(22)))
+    tc.set_str("time", JsVal.of_int(120))
+    var tcd = JsVal.of_object()
+    tcd.set_str("turn", JsVal.of_int(3))
+    tcd.set_str("step", JsVal.of_int(2))
+    tcd.set_str("callId", JsVal.of_str(tool_call_id("started")))
+    tcd.set_str("name", JsVal.of_str("bash"))
+    tcd.set_str("arguments", JsVal.of_str("{}"))
+    tc.set_str("data", tcd)
+    rec.observe(tc)
+
+    var txt_old = JsVal.of_object()
+    txt_old.set_str("type", JsVal.of_str("text"))
+    txt_old.set_str("text", JsVal.of_str("old"))
+    var old_c = JsVal.of_array()
+    old_c.arr_push(txt_old.move)
+    var tr_spec = JsVal.of_object()
+    tr_spec.set_str("callId", JsVal.of_str(tool_call_id("started")))
+    tr_spec.set_str("content", old_c)
+    tr_spec.set_str("isError", JsVal.of_bool(false))
+    var rep_op = JsVal.of_object()
+    rep_op.set_str("op", JsVal.of_str("replace"))
+    rep_op.set_str("startSeq", session_seq(JsVal.of_int(10)))
+    rep_op.set_str("endSeq", session_seq(JsVal.of_int(10)))
+    var rep_src = JsVal.of_array()
+    rep_src.arr_push(session_seq(JsVal.of_int(10)))
+    var rep_d = JsVal.of_object()
+    rep_d.set_str("turn", JsVal.of_int(3))
+    rep_d.set_str("step", JsVal.of_int(2))
+    rep_d.set_str("message", create_tool_result_message(tr_spec))
+    var rep_ev = JsVal.of_object()
+    rep_ev.set_str("type", JsVal.of_str("tool/result"))
+    rep_ev.set_str("seq", session_seq(JsVal.of_int(23)))
+    rep_ev.set_str("time", JsVal.of_int(125))
+    rep_ev.set_str("surfaceOp", rep_op)
+    rep_ev.set_str("sourceEventSeqs", rep_src)
+    rep_ev.set_str("data", rep_d)
+    rec.observe(rep_ev)
+
+    var first_res = rec.results()
+    var first_summary = JsVal.of_array()
+    var i = 0
+    while i < first_res.arr_len() {
+        var fe = first_res.arr_get(i)
+        var fd = gp(fe.share(), "data")
+        var fmsg = gp(fd.share(), "message")
+        var ferr = gp(fd, "error")
+        var fsrc = gp(fe.share(), "sourceEventSeqs")
+        var src_out = JsVal.of_null()
+        if fsrc.tag() != TAG_UNDEFINED {
+            src_out = fsrc
+        }
+        var row = JsVal.of_object()
+        row.set_str("seq", gp(fe.share(), "seq"))
+        row.set_str("time", gp(fe, "time"))
+        row.set_str("callId", gp(fmsg, "toolCallId"))
+        row.set_str("code", gp(ferr, "code"))
+        row.set_str("srcSeqs", src_out)
+        first_summary.arr_push(row.move)
+        i = i + 1
+    }
+    var r0_msg = gp(gp(first_res.arr_get(0), "data"), "message")
+    rec.observe(first_res.arr_get(0))
+    var acked = rec.results()
+    var ack_ids = JsVal.of_array()
+    var j = 0
+    while j < acked.arr_len() {
+        ack_ids.arr_push(gp(gp(gp(acked.arr_get(j), "data"), "message"), "toolCallId"))
+        j = j + 1
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("notStartedCode", JsVal.of_str(TOOL_NOT_STARTED))
+    f1.set_str("unknownCode", JsVal.of_str(TOOL_OUTCOME_UNKNOWN))
+    f1.set_str("firstSummary", first_summary)
+    f1.set_str("afterOneAckIds", ack_ids)
+    f1.set_str("msgFrozen", JsVal.of_bool(r0_msg.is_frozen()))
+    emit_trace(c, 1, "tool_call_recovery", f1)
+
+    var bal = JsVal.of_array()
+    var b_ts = JsVal.of_object()
+    b_ts.set_str("type", JsVal.of_str("turn/start"))
+    b_ts.set_str("seq", session_seq(JsVal.of_int(0)))
+    b_ts.set_str("time", JsVal.of_int(10))
+    var b_tsd = JsVal.of_object()
+    b_tsd.set_str("turn", JsVal.of_int(1))
+    b_ts.set_str("data", b_tsd)
+    bal.arr_push(b_ts.move)
+    var b_te = JsVal.of_object()
+    b_te.set_str("type", JsVal.of_str("turn/end"))
+    b_te.set_str("seq", session_seq(JsVal.of_int(1)))
+    b_te.set_str("time", JsVal.of_int(20))
+    var b_r = JsVal.of_object()
+    b_r.set_str("kind", JsVal.of_str("completed"))
+    var b_ted = JsVal.of_object()
+    b_ted.set_str("turn", JsVal.of_int(1))
+    b_ted.set_str("reason", b_r)
+    b_te.set_str("data", b_ted)
+    bal.arr_push(b_te.move)
+
+    var open_evs = JsVal.of_array()
+    var o0 = JsVal.of_object()
+    o0.set_str("type", JsVal.of_str("turn/start"))
+    o0.set_str("seq", session_seq(JsVal.of_int(0)))
+    o0.set_str("time", JsVal.of_int(10))
+    var o0d = JsVal.of_object()
+    o0d.set_str("turn", JsVal.of_int(3))
+    o0.set_str("data", o0d)
+    open_evs.arr_push(o0.move)
+    var o1 = JsVal.of_object()
+    o1.set_str("type", JsVal.of_str("step/start"))
+    o1.set_str("seq", session_seq(JsVal.of_int(1)))
+    o1.set_str("time", JsVal.of_int(15))
+    var o1d = JsVal.of_object()
+    o1d.set_str("turn", JsVal.of_int(3))
+    o1d.set_str("step", JsVal.of_int(2))
+    o1.set_str("data", o1d)
+    open_evs.arr_push(o1.move)
+    open_evs.arr_push(live_assistant_event(2, 20))
+    var o3 = JsVal.of_object()
+    o3.set_str("type", JsVal.of_str("tool/call"))
+    o3.set_str("seq", session_seq(JsVal.of_int(3)))
+    o3.set_str("time", JsVal.of_int(25))
+    var o3d = JsVal.of_object()
+    o3d.set_str("turn", JsVal.of_int(3))
+    o3d.set_str("step", JsVal.of_int(2))
+    o3d.set_str("callId", JsVal.of_str(tool_call_id("started")))
+    o3d.set_str("name", JsVal.of_str("bash"))
+    o3d.set_str("arguments", JsVal.of_str("{}"))
+    o3.set_str("data", o3d)
+    open_evs.arr_push(o3.move)
+
+    var int_cause = JsVal.of_object()
+    int_cause.set_str("kind", JsVal.of_str("interrupted"))
+    var int_closers = interrupted_turn_closers(open_evs.share())
+    var fork_seed = build_fork_seed(open_evs, session_seq(JsVal.of_int(3)))
+
+    var r0_txt = gp(gp(gp(gp(int_closers.arr_get(0), "data"), "message"), "content").arr_get(0), "text")
+    var r1_txt = gp(gp(gp(gp(int_closers.arr_get(1), "data"), "message"), "content").arr_get(0), "text")
+    var fs0_txt = gp(gp(gp(gp(fork_seed.arr_get(5), "data"), "message"), "content").arr_get(0), "text")
+    var fs1_txt = gp(gp(gp(gp(fork_seed.arr_get(6), "data"), "message"), "content").arr_get(0), "text")
+    var last_ev = fork_seed.arr_get(fork_seed.arr_len() - 1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("emptyClosers", JsVal.of_int(open_turn_closers(JsVal.of_array(), int_cause.share()).arr_len()))
+    f2.set_str("balancedClosers", JsVal.of_int(open_turn_closers(bal, int_cause).arr_len()))
+    f2.set_str("intTypes", ev_types_of(int_closers.share()))
+    f2.set_str("intSeqs", ev_seqs_of(int_closers))
+    f2.set_str("intStartedText", r0_txt)
+    f2.set_str("intNotStartedText", r1_txt)
+    f2.set_str("forkTypes", ev_types_of(fork_seed.share()))
+    f2.set_str("forkSeqs", ev_seqs_of(fork_seed.share()))
+    f2.set_str("forkEndSeedTime", gp(fork_seed.arr_get(4), "time"))
+    f2.set_str("forkStartedText", fs0_txt)
+    f2.set_str("forkNotStartedText", fs1_txt)
+    f2.set_str("forkEndReason", gp(gp(gp(last_ev, "data"), "reason"), "kind"))
+    emit_trace(c, 2, "closers_and_fork_seed", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_v01_known_events_and_brand_types()
+    case_2_v02_seq_ranges_encode_decode()
+    case_3_v03_request_header_and_tool_history()
+    case_4_v04_repair_recovery_and_fork_seed()
+    say("ALL_SPEC_PASS|4")
+}

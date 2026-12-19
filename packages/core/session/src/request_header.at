@@ -1,0 +1,121 @@
+// Pure Auto `@deepseek-ai/dsh-session/request-header` mirrored from
+// `packages/core/session/src/request-header.ts`
+// (blob 326165a1bdbdf5aaae53ed94ea5436ab4064f7c2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+use dsh_llm.index.call_config_equals
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_ARRAY int = 5
+
+fn is_true_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn opt_bool_eq(a JsVal, b JsVal, key Str) bool {
+    var va = JsVal.of_undefined()
+    if !is_nullable(a) {
+        va = gp(a, key)
+    }
+    var vb = JsVal.of_undefined()
+    if !is_nullable(b) {
+        vb = gp(b, key)
+    }
+    if va.tag() != vb.tag() {
+        return false
+    }
+    if va.tag() == TAG_BOOL {
+        return va.as_bool() == vb.as_bool()
+    }
+    return va.tag() == TAG_UNDEFINED
+}
+
+/// Normalize a header to canonical form (`canonicalHeader`).
+pub fn canonical_header(header JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("config", gp(header.share(), "config"))
+    var adapter_defaults = gp(header.share(), "adapterDefaults")
+    if !is_nullable(adapter_defaults) {
+        var re = gp(adapter_defaults.share(), "reasoningEffort")
+        var mt = gp(adapter_defaults.share(), "maxTokens")
+        if is_true_bool(re) || is_true_bool(mt) {
+            out.set_str("adapterDefaults", adapter_defaults)
+        }
+    }
+    var tools = gp(header, "tools")
+    if tools.tag() == TAG_ARRAY && tools.arr_len() > 0 {
+        out.set_str("tools", tools)
+    }
+    return out
+}
+
+fn same_schema(a JsVal, b JsVal) bool {
+    return js_json_stringify(a) == js_json_stringify(b)
+}
+
+/// Field-wise equality over canonical headers (`headerEquals`).
+pub fn header_equals(a JsVal, b JsVal) bool {
+    var cfg_a = gp(a.share(), "config")
+    var cfg_b = gp(b.share(), "config")
+    if !call_config_equals(cfg_a, cfg_b) {
+        return false
+    }
+    var ad_a = gp(a.share(), "adapterDefaults")
+    var ad_b = gp(b.share(), "adapterDefaults")
+    if !opt_bool_eq(ad_a.share(), ad_b.share(), "reasoningEffort") {
+        return false
+    }
+    if !opt_bool_eq(ad_a, ad_b, "maxTokens") {
+        return false
+    }
+    var at = gp(a, "tools")
+    var bt = gp(b, "tools")
+    var a_len = 0
+    if at.tag() == TAG_ARRAY {
+        a_len = at.arr_len()
+    }
+    var b_len = 0
+    if bt.tag() == TAG_ARRAY {
+        b_len = bt.arr_len()
+    }
+    if a_len != b_len {
+        return false
+    }
+    var i = 0
+    while i < a_len {
+        if !same_schema(at.arr_get(i), bt.arr_get(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Fold `request/header` events into the latest canonical `EpochHeader` (`foldRequestHeader`).
+pub fn fold_request_header(events JsVal, from_hdr JsVal) JsVal {
+    var state = from_hdr
+    var n = events.arr_len()
+    var i = 0
+    while i < n {
+        var ev = events.arr_get(i)
+        var ty = gp(ev.share(), "type")
+        if ty.tag() == 4 && ty.as_str() == "request/header" {
+            var data = gp(ev, "data")
+            state = canonical_header(gp(data, "header"))
+        }
+        i = i + 1
+    }
+    return state
+}

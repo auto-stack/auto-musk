@@ -1,0 +1,344 @@
+// Pure Auto `@deepseek-ai/dsh-session/repair` mirrored from
+// `packages/core/session/src/repair.ts`
+// (blob bb32f01ca06af2c496fa4c68fed287297e1b7fce) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cordis.index.proxy_get
+use dsh_brand.index.brand_string
+use util_values.index.deep_freeze
+use types.i64_to_js_val
+use types.safe_int_to_i64
+use types.session_seq
+
+pub const TOOL_NOT_STARTED Str = "TOOL_NOT_STARTED"
+pub const TOOL_OUTCOME_UNKNOWN Str = "TOOL_OUTCOME_UNKNOWN"
+
+/// Cause for closing an open tail turn (`"interrupted"` or `"forked"`).
+pub type OpenTurnCloseCause {
+    pub kind Str
+}
+
+const INTERRUPTED_STARTED Str = "The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly."
+const INTERRUPTED_NOT_STARTED Str = "The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed."
+const FORKED_STARTED Str = "The history inherited by this branch records this tool call starting but does not include its result. The parent session may have completed it after the fork point. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly."
+const FORKED_NOT_STARTED Str = "The history inherited by this branch has no record of this tool call starting. The parent session may have executed it after the fork point. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly."
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn closer_text(cause_kind Str, started bool) Str {
+    if cause_kind == "forked" {
+        if started {
+            return FORKED_STARTED
+        }
+        return FORKED_NOT_STARTED
+    }
+    if started {
+        return INTERRUPTED_STARTED
+    }
+    return INTERRUPTED_NOT_STARTED
+}
+
+/// Pending tool-result recovery state machine (`ToolCallRecovery`).
+pub type ToolCallRecovery {
+    pub cause_kind Str
+    pub pending_ids List<Str>
+    pub pending_turns List<JsVal>
+    pub pending_steps List<JsVal>
+    pub pending_has_call_seq List<bool>
+    pub pending_call_seqs List<i64>
+    pub has_last bool
+    pub last_seq i64
+    pub last_time JsVal
+
+    static fn new(cause_kind Str) ToolCallRecovery {
+        return ToolCallRecovery {
+            cause_kind: cause_kind,
+            pending_ids: List<Str>.new(),
+            pending_turns: List<JsVal>.new(),
+            pending_steps: List<JsVal>.new(),
+            pending_has_call_seq: List<bool>.new(),
+            pending_call_seqs: List<i64>.new(),
+            has_last: false,
+            last_seq: 0i64,
+            last_time: JsVal.of_undefined()
+        }
+    }
+
+    fn find_pending_idx(target Str) int {
+        var i = 0
+        while i < .pending_ids.len() {
+            if .pending_ids.get(i).clone() == target {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn clear_pending() void {
+        .pending_ids = List<Str>.new()
+        .pending_turns = List<JsVal>.new()
+        .pending_steps = List<JsVal>.new()
+        .pending_has_call_seq = List<bool>.new()
+        .pending_call_seqs = List<i64>.new()
+    }
+
+    fn delete_pending_at(idx int) void {
+        var n_ids = List<Str>.new()
+        var n_turns = List<JsVal>.new()
+        var n_steps = List<JsVal>.new()
+        var n_has = List<bool>.new()
+        var n_seqs = List<i64>.new()
+        var i = 0
+        while i < .pending_ids.len() {
+            if i != idx {
+                var pid = .pending_ids.get(i).clone()
+                n_ids.push(pid.move)
+                var pturn = .pending_turns.get(i).share()
+                n_turns.push(pturn.move)
+                var pstep = .pending_steps.get(i).share()
+                n_steps.push(pstep.move)
+                n_has.push(.pending_has_call_seq.get(i))
+                n_seqs.push(.pending_call_seqs.get(i))
+            }
+            i = i + 1
+        }
+        .pending_ids = n_ids
+        .pending_turns = n_turns
+        .pending_steps = n_steps
+        .pending_has_call_seq = n_has
+        .pending_call_seqs = n_seqs
+    }
+
+    fn observe(event JsVal) void {
+        var seq = safe_int_to_i64(gp(event.share(), "seq"))
+        .has_last = true
+        .last_seq = seq
+        .last_time = gp(event.share(), "time")
+        var ty_v = gp(event.share(), "type")
+        if ty_v.tag() == TAG_STR {
+        var ty = ty_v.as_str()
+        if ty == "turn/start" || ty == "turn/end" || ty == "step/end" {
+            self.clear_pending()
+        } else if ty == "assistant/message" {
+            var data = gp(event, "data")
+            var turn_v = gp(data.share(), "turn")
+            var step_v = gp(data.share(), "step")
+            var msg = gp(data, "message")
+            var content = gp(msg, "content")
+            var clen = content.arr_len()
+            var i = 0
+            while i < clen {
+                var block = content.arr_get(i)
+                var bt = gp(block.share(), "type")
+                if bt.tag() == TAG_STR && bt.as_str() == "tool-call" {
+                    var cid = gp(block, "id").as_str()
+                    var idx = self.find_pending_idx(cid.clone())
+                    if idx >= 0 {
+                        var tv_s = turn_v.share()
+                        .pending_turns.set(idx, tv_s.move)
+                        var sv_s = step_v.share()
+                        .pending_steps.set(idx, sv_s.move)
+                        .pending_has_call_seq.set(idx, false)
+                        .pending_call_seqs.set(idx, 0i64)
+                    } else {
+                        .pending_ids.push(cid.move)
+                        var tv_p = turn_v.share()
+                        .pending_turns.push(tv_p.move)
+                        var sv_p = step_v.share()
+                        .pending_steps.push(sv_p.move)
+                        .pending_has_call_seq.push(false)
+                        .pending_call_seqs.push(0i64)
+                    }
+                }
+                i = i + 1
+            }
+        } else if ty == "tool/call" {
+            var data2 = gp(event, "data")
+            var cid2 = gp(data2, "callId").as_str()
+            var idx2 = self.find_pending_idx(cid2)
+            if idx2 >= 0 {
+                .pending_has_call_seq.set(idx2, true)
+                .pending_call_seqs.set(idx2, seq)
+            }
+        } else if ty == "tool/result" {
+            var surf = gp(event.share(), "surfaceOp")
+            if surf.tag() == TAG_STR && surf.as_str() == "append" {
+                var data3 = gp(event, "data")
+                var msg3 = gp(data3.share(), "message")
+                var src3 = gp(msg3, "source")
+                var cid3 = gp(src3, "callId").as_str()
+                var idx3 = self.find_pending_idx(cid3)
+                if idx3 >= 0 {
+                    var t_ok = js_same_num(.pending_turns.get(idx3).share(), gp(data3.share(), "turn"))
+                    var s_ok = js_same_num(.pending_steps.get(idx3).share(), gp(data3, "step"))
+                    if t_ok && s_ok {
+                        self.delete_pending_at(idx3)
+                    }
+                }
+            }
+        }
+        }
+    }
+
+    fn results() JsVal {
+        var out = JsVal.of_array()
+        if !.has_last {
+            return out
+        }
+        var seq i64 = .last_seq + 1i64
+        var i = 0
+        while i < .pending_ids.len() {
+            var call_id = .pending_ids.get(i).clone()
+            var turn_v = .pending_turns.get(i).share()
+            var step_v = .pending_steps.get(i).share()
+            var started = .pending_has_call_seq.get(i)
+            var call_seq = .pending_call_seqs.get(i)
+
+            var src_obj = JsVal.of_object()
+            src_obj.set_str("kind", JsVal.of_str("tool"))
+            src_obj.set_str("callId", JsVal.of_str(call_id.clone()))
+
+            var txt_block = JsVal.of_object()
+            txt_block.set_str("type", JsVal.of_str("text"))
+            txt_block.set_str("text", JsVal.of_str(closer_text(.cause_kind.clone(), started)))
+            var content = JsVal.of_array()
+            content.arr_push(txt_block.move)
+
+            var msg_id = brand_string(.cause_kind.clone() + "-tool-result-" + call_id.clone() + "-" + js_number_to_string(seq.to(f64)))
+            var message = JsVal.of_object()
+            message.set_str("id", JsVal.of_str(msg_id))
+            message.set_str("role", JsVal.of_str("tool"))
+            message.set_str("toolCallId", JsVal.of_str(call_id))
+            message.set_str("isError", JsVal.of_bool(true))
+            message.set_str("source", src_obj)
+            message.set_str("content", content)
+            var frozen_msg = deep_freeze(message)
+
+            var err_obj = JsVal.of_object()
+            if started {
+                err_obj.set_str("name", JsVal.of_str("ToolOutcomeUnknownError"))
+                err_obj.set_str("code", JsVal.of_str(TOOL_OUTCOME_UNKNOWN))
+            } else {
+                err_obj.set_str("name", JsVal.of_str("ToolNotStartedError"))
+                err_obj.set_str("code", JsVal.of_str(TOOL_NOT_STARTED))
+            }
+
+            var data_obj = JsVal.of_object()
+            data_obj.set_str("turn", turn_v)
+            data_obj.set_str("step", step_v)
+            data_obj.set_str("message", frozen_msg)
+            data_obj.set_str("error", err_obj)
+
+            var ev = JsVal.of_object()
+            ev.set_str("type", JsVal.of_str("tool/result"))
+            ev.set_str("seq", session_seq(i64_to_js_val(seq)))
+            seq = seq + 1i64
+            ev.set_str("time", .last_time.share())
+            ev.set_str("data", data_obj)
+            ev.set_str("surfaceOp", JsVal.of_str("append"))
+            if started {
+                var sseqs = JsVal.of_array()
+                sseqs.arr_push(session_seq(i64_to_js_val(call_seq)))
+                ev.set_str("sourceEventSeqs", sseqs)
+            }
+            out.arr_push(ev.move)
+            i = i + 1
+        }
+        return out
+    }
+}
+
+fn js_same_num(a JsVal, b JsVal) bool {
+    return safe_int_to_i64(a) == safe_int_to_i64(b)
+}
+
+/// Return deterministic synthetic events that close an open tail turn (`openTurnClosers`).
+pub fn open_turn_closers(events JsVal, cause JsVal) JsVal {
+    var cause_kind = gp(cause, "kind").as_str()
+    var has_open_turn = false
+    var open_turn = JsVal.of_undefined()
+    var has_open_step = false
+    var open_step = JsVal.of_undefined()
+    var rec = ToolCallRecovery.new(cause_kind.clone())
+    var n = events.arr_len()
+    var i = 0
+    while i < n {
+        var ev = events.arr_get(i)
+        rec.observe(ev.share())
+        var ty_v = gp(ev.share(), "type")
+        if ty_v.tag() == TAG_STR {
+            var ty = ty_v.as_str()
+            if ty == "turn/start" {
+                has_open_turn = true
+                open_turn = gp(gp(ev, "data"), "turn")
+                has_open_step = false
+                open_step = JsVal.of_undefined()
+            } else if ty == "turn/end" {
+                has_open_turn = false
+                open_turn = JsVal.of_undefined()
+                has_open_step = false
+                open_step = JsVal.of_undefined()
+            } else if ty == "step/start" {
+                has_open_step = true
+                open_step = gp(gp(ev, "data"), "step")
+            } else if ty == "step/end" {
+                has_open_step = false
+                open_step = JsVal.of_undefined()
+            }
+        }
+        i = i + 1
+    }
+    if !has_open_turn || n == 0 {
+        return JsVal.of_array()
+    }
+    var last = events.arr_get(n - 1)
+    var last_seq = safe_int_to_i64(gp(last.share(), "seq"))
+    var last_time = gp(last, "time")
+    var closers = rec.results()
+    var seq i64 = last_seq + closers.arr_len().to(i64) + 1i64
+
+    if has_open_step {
+        var sdata = JsVal.of_object()
+        sdata.set_str("turn", open_turn.share())
+        sdata.set_str("step", open_step)
+        var sev = JsVal.of_object()
+        sev.set_str("type", JsVal.of_str("step/end"))
+        sev.set_str("seq", session_seq(i64_to_js_val(seq)))
+        seq = seq + 1i64
+        sev.set_str("time", last_time.share())
+        sev.set_str("data", sdata)
+        closers.arr_push(sev.move)
+    }
+
+    var reason = JsVal.of_object()
+    reason.set_str("kind", JsVal.of_str(cause_kind))
+    var tdata = JsVal.of_object()
+    tdata.set_str("turn", open_turn)
+    tdata.set_str("reason", reason)
+    var tev = JsVal.of_object()
+    tev.set_str("type", JsVal.of_str("turn/end"))
+    tev.set_str("seq", session_seq(i64_to_js_val(seq)))
+    tev.set_str("time", last_time)
+    tev.set_str("data", tdata)
+    closers.arr_push(tev.move)
+    return closers
+}
+
+/// Crash-recovery entry point (`interruptedTurnClosers`).
+pub fn interrupted_turn_closers(events JsVal) JsVal {
+    var cause = JsVal.of_object()
+    cause.set_str("kind", JsVal.of_str("interrupted"))
+    return open_turn_closers(events, cause)
+}

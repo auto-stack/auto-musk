@@ -1,0 +1,317 @@
+// Pure Auto `@deepseek-ai/dsh-session/tool-history` mirrored from
+// `packages/core/session/src/tool-history.ts`
+// (blob 90c28dab06aedda41dbe60cc93481551ca3dc392) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+use util_values.index.deep_freeze
+use types.safe_int_to_i64
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn empty_history() JsVal {
+    var h = JsVal.of_object()
+    h.set_str("tools", JsVal.of_array())
+    h.set_str("updates", JsVal.of_array())
+    return deep_freeze(h)
+}
+
+/// Incremental request-history projection for declared tools and recorded tool updates.
+pub type ToolHistoryProjection {
+    pub header_keys List<i64>
+    pub header_vals List<JsVal>
+    pub declared_keys List<Str>
+    pub declared_vals List<JsVal>
+    pub active JsVal
+    pub available List<Str>
+    pub has_baseline bool
+    pub baseline_seq i64
+    pub history JsVal
+
+    static fn new() ToolHistoryProjection {
+        return ToolHistoryProjection {
+            header_keys: List<i64>.new(),
+            header_vals: List<JsVal>.new(),
+            declared_keys: List<Str>.new(),
+            declared_vals: List<JsVal>.new(),
+            active: JsVal.of_array(),
+            available: List<Str>.new(),
+            has_baseline: false,
+            baseline_seq: 0i64,
+            history: empty_history()
+        }
+    }
+
+    fn find_header_idx_self(seq i64) int {
+        var i = 0
+        while i < .header_keys.len() {
+            if .header_keys.get(i) == seq {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn find_declared_idx(target Str) int {
+        var i = 0
+        while i < .declared_keys.len() {
+            if .declared_keys.get(i).clone() == target {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn find_available_idx(target Str) int {
+        var i = 0
+        while i < .available.len() {
+            if .available.get(i).clone() == target {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn set_header(seq i64, tools JsVal) void {
+        var idx = self.find_header_idx_self(seq)
+        if idx >= 0 {
+            .header_vals.set(idx, tools.move)
+        } else {
+            .header_keys.push(seq)
+            .header_vals.push(tools.move)
+        }
+        // Trigger A2R `&mut self` inference when mutating list fields only via `.push`/`.set`.
+        .has_baseline = .has_baseline
+    }
+
+    fn get_header(seq i64) JsVal {
+        var idx = self.find_header_idx_self(seq)
+        if idx >= 0 {
+            return .header_vals.get(idx).share()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn set_declared(name Str, tool JsVal) void {
+        var idx = self.find_declared_idx(name.clone())
+        if idx >= 0 {
+            .declared_vals.set(idx, tool.move)
+        } else {
+            .declared_keys.push(name.move)
+            .declared_vals.push(tool.move)
+        }
+        // Trigger A2R `&mut self` inference when mutating list fields only via `.push`/`.set`.
+        .has_baseline = .has_baseline
+    }
+
+    fn get_declared(name Str) JsVal {
+        var idx = self.find_declared_idx(name)
+        if idx >= 0 {
+            return .declared_vals.get(idx).share()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn add_available(name Str) void {
+        if self.find_available_idx(name.clone()) < 0 {
+            .available.push(name.move)
+        }
+        // Trigger A2R `&mut self` inference when mutating list fields only via `.push`.
+        .has_baseline = .has_baseline
+    }
+
+    fn remove_available(name Str) void {
+        var idx = self.find_available_idx(name)
+        if idx >= 0 {
+            var next = List<Str>.new()
+            var i = 0
+            while i < .available.len() {
+                if i != idx {
+                    var av_c = .available.get(i).clone()
+                    next.push(av_c.move)
+                }
+                i = i + 1
+            }
+            .available = next
+        }
+    }
+
+    fn apply(event JsVal) void {
+        var ty_v = gp(event.share(), "type")
+        if ty_v.tag() == TAG_STR {
+        var ty = ty_v.as_str()
+        if ty == "request/header" {
+            var seq = safe_int_to_i64(gp(event.share(), "seq"))
+            var data = gp(event, "data")
+            var hdr = gp(data.share(), "header")
+            var raw_tools = gp(hdr, "tools")
+            var tools = JsVal.of_array()
+            if raw_tools.tag() == TAG_ARRAY {
+                tools = raw_tools
+            }
+            self.set_header(seq, tools.share())
+            var redeclared = false
+            var tlen = tools.arr_len()
+            var i = 0
+            while i < tlen {
+                var tool = tools.arr_get(i)
+                var name = gp(tool.share(), "name").as_str()
+                var before = self.get_declared(name)
+                if before.tag() != TAG_UNDEFINED {
+                    if js_json_stringify(before) != js_json_stringify(tool) {
+                        redeclared = true
+                        break
+                    }
+                }
+                i = i + 1
+            }
+            var reason_v = gp(data.share(), "reason")
+            var is_series = reason_v.tag() == TAG_STR && reason_v.as_str() == "series"
+            var starts_v = gp(data, "startsSeries")
+            var starts_series = starts_v.tag() == TAG_BOOL && starts_v.as_bool()
+            if !.has_baseline || is_series || starts_series || redeclared {
+                .has_baseline = true
+                .baseline_seq = seq
+                .declared_keys = List<Str>.new()
+                .declared_vals = List<JsVal>.new()
+                .available = List<Str>.new()
+                var j = 0
+                while j < tlen {
+                    var tj = tools.arr_get(j)
+                    var nm = gp(tj.share(), "name").as_str()
+                    self.set_declared(nm.clone(), tj)
+                    self.add_available(nm)
+                    j = j + 1
+                }
+                var h = JsVal.of_object()
+                h.set_str("tools", tools.share())
+                h.set_str("updates", JsVal.of_array())
+                .history = deep_freeze(h)
+            }
+            .active = tools
+        } else if ty == "developer/message" {
+            var data2 = gp(event, "data")
+            var message = gp(data2.share(), "message")
+            var header_seq_v = gp(data2, "headerSeq")
+            var definitions = JsVal.of_array()
+            if header_seq_v.tag() != TAG_UNDEFINED {
+                var found = self.get_header(safe_int_to_i64(header_seq_v))
+                if found.tag() == TAG_ARRAY {
+                    definitions = found
+                }
+            }
+            var content = gp(message.share(), "content")
+            var clen = content.arr_len()
+            var additions = JsVal.of_array()
+            var add_names = List<Str>.new()
+            var add_vals = List<JsVal>.new()
+            var missing_err = false
+            var k = 0
+            while k < clen && !missing_err {
+                var block = content.arr_get(k)
+                var bt = gp(block.share(), "type")
+                if bt.tag() == TAG_STR && bt.as_str() == "tool-addition" {
+                    var tname = gp(block, "toolName").as_str()
+                    var matched = JsVal.of_undefined()
+                    var dlen = definitions.arr_len()
+                    var d = 0
+                    while d < dlen {
+                        var cand = definitions.arr_get(d)
+                        if gp(cand.share(), "name").as_str() == tname {
+                            matched = cand
+                            break
+                        }
+                        d = d + 1
+                    }
+                    if matched.tag() == TAG_UNDEFINED {
+                        throw_plain_error("Error", "tool history: missing definition for " + tname)
+                        missing_err = true
+                    } else {
+                        add_names.push(tname.move)
+                        var mv_s = matched.share()
+                        add_vals.push(mv_s.move)
+                        additions.arr_push(matched.move)
+                    }
+                }
+                k = k + 1
+            }
+            if !missing_err {
+                var a = 0
+                while a < add_names.len() {
+                    self.set_declared(add_names.get(a).clone(), add_vals.get(a).share())
+                    a = a + 1
+                }
+                var m = 0
+                while m < clen {
+                    var b2 = content.arr_get(m)
+                    var bt2 = gp(b2.share(), "type")
+                    if bt2.tag() == TAG_STR {
+                        var bts = bt2.as_str()
+                        if bts == "tool-addition" {
+                            self.add_available(gp(b2, "toolName").as_str())
+                        } else if bts == "tool-removal" {
+                            self.remove_available(gp(b2, "toolName").as_str())
+                        }
+                    }
+                    m = m + 1
+                }
+                var prev_updates = gp(.history.share(), "updates")
+                var next_updates = JsVal.of_array()
+                var ulen = prev_updates.arr_len()
+                var u = 0
+                while u < ulen {
+                    next_updates.arr_push(prev_updates.arr_get(u))
+                    u = u + 1
+                }
+                var upd = JsVal.of_object()
+                upd.set_str("messageId", gp(message, "id"))
+                upd.set_str("additions", additions)
+                next_updates.arr_push(upd.move)
+                var next_h = JsVal.of_object()
+                next_h.set_str("tools", gp(.history.share(), "tools"))
+                next_h.set_str("updates", next_updates)
+                .history = deep_freeze(next_h)
+            }
+        }
+        }
+    }
+
+    fn snapshot() JsVal {
+        var alen = .active.arr_len()
+        if alen != .available.len() {
+            var fb = JsVal.of_object()
+            fb.set_str("tools", .active.share())
+            fb.set_str("updates", JsVal.of_array())
+            return deep_freeze(fb)
+        }
+        var i = 0
+        while i < alen {
+            var nm = gp(.active.arr_get(i), "name").as_str()
+            if self.find_available_idx(nm) < 0 {
+                var fb2 = JsVal.of_object()
+                fb2.set_str("tools", .active.share())
+                fb2.set_str("updates", JsVal.of_array())
+                return deep_freeze(fb2)
+            }
+            i = i + 1
+        }
+        return .history.share()
+    }
+}

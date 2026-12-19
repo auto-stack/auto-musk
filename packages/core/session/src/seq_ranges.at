@@ -1,0 +1,175 @@
+// Pure Auto `@deepseek-ai/dsh-session/seq-ranges` mirrored from
+// `packages/core/session/src/seq-ranges.ts`
+// (blob fc77fc397e2e32d170cc15fd7f9bdb80484c71ea) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsVal
+use cordis.index.throw_plain_error
+use types.MAX_SAFE_I64
+use types.i64_to_js_val
+use types.is_safe_integer_val
+use types.safe_int_to_i64
+use types.session_seq
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_ARRAY int = 5
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+
+/// A stored source sequence or inclusive consecutive range (`EncodedSeq`).
+pub type EncodedSeq {
+    pub value JsVal
+}
+
+fn is_number_tag(t int) bool {
+    return t == TAG_INT || t == TAG_NEG_ZERO || t == TAG_FLOAT || t == TAG_NAN || t == TAG_POS_INF || t == TAG_NEG_INF
+}
+
+fn is_strictly_increasing_i64(values List<i64>) bool {
+    var i = 1
+    while i < values.len() {
+        if values.get(i) <= values.get(i - 1) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn assert_seq_js(value JsVal) bool {
+    if !is_safe_integer_val(value.share()) {
+        throw_plain_error("TypeError", "sourceEventSeqs must contain non-negative safe integers")
+        return false
+    }
+    var n = safe_int_to_i64(value)
+    if n < 0i64 {
+        throw_plain_error("TypeError", "sourceEventSeqs must contain non-negative safe integers")
+        return false
+    }
+    return true
+}
+
+/// Replace profitable consecutive runs (>= 3 items) with inclusive `[start, end]` pairs.
+pub fn encode_seq_ranges(values JsVal) JsVal {
+    var count = values.arr_len()
+    var seqs = List<i64>.new()
+    var i = 0
+    while i < count {
+        var el = values.arr_get(i)
+        var n = safe_int_to_i64(el)
+        seqs.push(n)
+        i = i + 1
+    }
+    var out = JsVal.of_array()
+    if !is_strictly_increasing_i64(seqs) {
+        var k = 0
+        while k < count {
+            out.arr_push(values.arr_get(k))
+            k = k + 1
+        }
+        return out
+    }
+    var start = 0
+    while start < count {
+        var end = start
+        while end + 1 < count {
+            var cur = seqs.get(end)
+            var nxt = seqs.get(end + 1)
+            if nxt == cur + 1i64 {
+                end = end + 1
+            } else {
+                break
+            }
+        }
+        if end - start >= 2 {
+            var pair = JsVal.of_array()
+            pair.arr_push(i64_to_js_val(seqs.get(start)))
+            pair.arr_push(i64_to_js_val(seqs.get(end)))
+            out.arr_push(pair.move)
+        } else {
+            var j = start
+            while j <= end {
+                out.arr_push(i64_to_js_val(seqs.get(j)))
+                j = j + 1
+            }
+        }
+        start = end + 1
+    }
+    return out
+}
+
+/// Expand a JSON storage-form source sequence array into in-memory `SessionSeq[]`.
+pub fn decode_seq_ranges(value JsVal, max_entries_val JsVal) JsVal {
+    if value.tag() != TAG_ARRAY {
+        throw_plain_error("TypeError", "sourceEventSeqs must be an array")
+        return JsVal.of_undefined()
+    }
+    var max_entries i64 = MAX_SAFE_I64
+    if max_entries_val.tag() != TAG_UNDEFINED {
+        max_entries = safe_int_to_i64(max_entries_val)
+    }
+    var decoded = List<i64>.new()
+    var out = JsVal.of_array()
+    var has_range = false
+    var n = value.arr_len()
+    var i = 0
+    while i < n {
+        var entry = value.arr_get(i)
+        var et = entry.tag()
+        if is_number_tag(et) {
+            if !assert_seq_js(entry.share()) {
+                return JsVal.of_undefined()
+            }
+            var cur_len i64 = decoded.len().to(i64)
+            if cur_len >= max_entries {
+                throw_plain_error("TypeError", "sourceEventSeqs exceeds its event sequence")
+                return JsVal.of_undefined()
+            }
+            var seq_v = session_seq(entry)
+            decoded.push(safe_int_to_i64(seq_v.share()))
+            out.arr_push(seq_v.move)
+        } else {
+            if et != TAG_ARRAY || entry.arr_len() != 2 {
+                throw_plain_error("TypeError", "sourceEventSeqs range entries must be [start, end] pairs")
+                return JsVal.of_undefined()
+            }
+            var start_val = entry.arr_get(0)
+            var end_val = entry.arr_get(1)
+            if !assert_seq_js(start_val.share()) {
+                return JsVal.of_undefined()
+            }
+            if !assert_seq_js(end_val.share()) {
+                return JsVal.of_undefined()
+            }
+            var start_i = safe_int_to_i64(start_val)
+            var end_i = safe_int_to_i64(end_val)
+            if end_i < start_i {
+                throw_plain_error("TypeError", "sourceEventSeqs ranges require start <= end")
+                return JsVal.of_undefined()
+            }
+            var length i64 = end_i - start_i + 1i64
+            var cur_len2 i64 = decoded.len().to(i64)
+            if length > max_entries - cur_len2 {
+                throw_plain_error("TypeError", "sourceEventSeqs range exceeds its event sequence")
+                return JsVal.of_undefined()
+            }
+            var s = start_i
+            while s <= end_i {
+                var js_s = session_seq(i64_to_js_val(s))
+                decoded.push(s)
+                out.arr_push(js_s.move)
+                s = s + 1i64
+            }
+            has_range = true
+        }
+        i = i + 1
+    }
+    if has_range && !is_strictly_increasing_i64(decoded) {
+        throw_plain_error("TypeError", "sourceEventSeqs ranges must be strictly increasing")
+        return JsVal.of_undefined()
+    }
+    return out
+}

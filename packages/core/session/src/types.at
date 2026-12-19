@@ -1,0 +1,160 @@
+// Pure Auto `@deepseek-ai/dsh-session/types` mirrored from
+// `packages/core/session/src/types.ts`
+// (blob 0cf13c86a0313ba8869f36bb48004e61dc4cb685) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use cordis.index.throw_plain_error
+use dsh_brand.index.brand_number
+use dsh_brand.index.brand_string
+
+pub const SESSION_FORMAT_VERSION int = 4
+
+pub const MAX_SAFE_I64 i64 = 9007199254740991i64
+const MAX_SAFE_F64 f64 = 9007199254740991.0d
+const MIN_SAFE_F64 f64 = -9007199254740991.0d
+const I32_MAX_I64 i64 = 2147483647i64
+const I32_MIN_I64 i64 = -2147483648i64
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_SYMBOL int = 8
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+
+/// Format a `JsVal` matching JavaScript `String(value)` for diagnostics.
+pub fn js_val_to_diag_str(value JsVal) Str {
+    var t = value.tag()
+    if t == TAG_UNDEFINED { return "undefined" }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_BOOL {
+        if value.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_INT { return js_number_to_string(value.as_int().to(f64)) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_NAN { return "NaN" }
+    if t == TAG_POS_INF { return "Infinity" }
+    if t == TAG_NEG_INF { return "-Infinity" }
+    if t == TAG_FLOAT { return js_number_to_string(value.as_f64()) }
+    if t == TAG_STR { return value.as_str() }
+    if t == TAG_SYMBOL { return "Symbol()" }
+    if t == TAG_FUNC { return "[Function]" }
+    if t == TAG_ARRAY {
+        var out = ""
+        var n = value.arr_len()
+        var i = 0
+        while i < n {
+            if i > 0 { out = out + "," }
+            var el = value.arr_get(i)
+            var et = el.tag()
+            if et != TAG_UNDEFINED && et != TAG_NULL {
+                out = out + js_val_to_diag_str(el)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if t == TAG_OBJECT { return "[object Object]" }
+    return ""
+}
+
+/// Convert an `i64` safe integer to a `JsVal` (`JS_INT` when it fits in `i32`, else `JS_FLOAT`).
+pub fn i64_to_js_val(n i64) JsVal {
+    if n >= I32_MIN_I64 && n <= I32_MAX_I64 {
+        return JsVal.of_int(n.to(int))
+    }
+    return JsVal.of_float(n.to(f64))
+}
+
+/// Check whether a `JsVal` is a JS safe integer (`Number.isSafeInteger`).
+pub fn is_safe_integer_val(value JsVal) bool {
+    var t = value.tag()
+    if t == TAG_INT || t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var fin bool = value.is_finite_number()
+        if !fin {
+            return false
+        }
+        var f = value.as_f64()
+        if f < MIN_SAFE_F64 || f > MAX_SAFE_F64 {
+            return false
+        }
+        var tr i64 = f.to(i64)
+        return tr.to(f64) == f
+    }
+    return false
+}
+
+/// Convert a validated safe-integer `JsVal` to `i64`.
+pub fn safe_int_to_i64(value JsVal) i64 {
+    var t = value.tag()
+    if t == TAG_INT {
+        return value.as_int().to(i64)
+    }
+    if t == TAG_FLOAT {
+        return value.as_f64().to(i64)
+    }
+    return 0i64
+}
+
+/// Check whether a `JsVal` is a non-negative safe integer (allowing `+0`, rejecting `-0`).
+pub fn is_non_neg_safe_int_no_neg_zero(value JsVal) bool {
+    var t = value.tag()
+    if t == TAG_NEG_ZERO {
+        return false
+    }
+    if t == TAG_INT {
+        return value.as_int() >= 0
+    }
+    if t == TAG_FLOAT {
+        if !is_safe_integer_val(value.share()) {
+            return false
+        }
+        return value.as_f64() >= 0.0d
+    }
+    return false
+}
+
+/// Brand a string as a `SessionId`.
+pub fn session_id(id Str) Str {
+    return brand_string(id)
+}
+
+/// Brand a `JsVal` string as a `SessionId`.
+pub fn session_id_js(id JsVal) JsVal {
+    return JsVal.of_str(brand_string(id.as_str()))
+}
+
+/// Admit a numeric value as a `SessionSeq` (`>= 0`, safe integer, not `-0`).
+pub fn session_seq(value JsVal) JsVal {
+    if !is_non_neg_safe_int_no_neg_zero(value.share()) {
+        throw_plain_error("TypeError", "SessionSeq must be a non-negative safe integer, got " + js_val_to_diag_str(value))
+        return JsVal.of_undefined()
+    }
+    var n = safe_int_to_i64(value)
+    var branded = brand_number(n.to(f64))
+    return i64_to_js_val(branded.to(i64))
+}
+
+/// Admit a numeric value as a `SessionLogOffset` (`>= 0`, safe integer, not `-0`).
+pub fn session_log_offset(value JsVal) JsVal {
+    if !is_non_neg_safe_int_no_neg_zero(value.share()) {
+        throw_plain_error("TypeError", "SessionLogOffset must be a non-negative safe integer, got " + js_val_to_diag_str(value))
+        return JsVal.of_undefined()
+    }
+    var n = safe_int_to_i64(value)
+    var branded = brand_number(n.to(f64))
+    return i64_to_js_val(branded.to(i64))
+}
