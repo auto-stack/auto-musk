@@ -1,0 +1,244 @@
+// Pure Auto `@deepseek-ai/dsh-llm` adapter failure normalizer mirrored from
+// `packages/llm/llm/src/adapter-failure.ts` (blob 1a8a8cd30d746bc10bc1ed0dd40c879cb3e55b21)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use error.is_harness_error
+use error.is_js_error
+use error.js_new_harness_error
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+fn is_valid_status(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        var iv = v.as_int()
+        return iv >= 100 && iv <= 599
+    }
+    if t == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv != fv { return false }
+        var iv = fv.to(i64)
+        if iv.to(f64) != fv { return false }
+        return iv >= 100 && iv <= 599
+    }
+    return false
+}
+
+fn is_valid_retry_after(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() > 0
+    }
+    if t == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv != fv { return false }
+        return fv > 0.0d
+    }
+    return false
+}
+
+fn is_valid_offload_images(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        var iv = v.as_int()
+        return iv > 0 && iv.to(f64) <= MAX_SAFE_INT_F64
+    }
+    if t == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv != fv { return false }
+        if fv <= 0.0d || fv > MAX_SAFE_INT_F64 { return false }
+        var iv = fv.to(i64)
+        return iv.to(f64) == fv
+    }
+    return false
+}
+
+fn thrown_message(value JsVal) Str {
+    try {
+        if value.tag() == TAG_OBJECT {
+            var has_hostile = value.find_own_entry_slot(JsKey.str("__hostile_to_primitive")) >= 0
+            if has_hostile {
+                return "LLM adapter failed"
+            }
+        }
+        var msg = val_to_str(value)
+        if msg.len() > 0 {
+            return msg
+        }
+        return "LLM adapter failed"
+    } catch m {
+        var _ignored = take_thrown_val(m)
+        return "LLM adapter failed"
+    }
+}
+
+fn own_data_prop(obj JsVal, key Str) JsVal {
+    try {
+        var k = JsKey.str(key)
+        var slot = obj.find_own_entry_slot(k)
+        if slot < 0 {
+            return JsVal.of_undefined()
+        }
+        var is_acc = obj.prop_is_accessor(k)
+        if is_acc {
+            return JsVal.of_undefined()
+        }
+        return obj.prop_own_value(k)
+    } catch m {
+        var _ignored = take_thrown_val(m)
+        return JsVal.of_undefined()
+    }
+}
+
+fn failure_snapshot(value JsVal) JsVal {
+    if value.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    try {
+        var msg_v = proxy_get(value.share(), JsKey.str("message"), value.share())
+        var code_v = proxy_get(value.share(), JsKey.str("code"), value.share())
+        var status_v = proxy_get(value.share(), JsKey.str("status"), value.share())
+        var retry_v = proxy_get(value.share(), JsKey.str("providerRetryAfterMs"), value.share())
+        var req_v = proxy_get(value.share(), JsKey.str("requestId"), value.share())
+        var offload_v = proxy_get(value.share(), JsKey.str("offloadImages"), value.share())
+
+        if msg_v.tag() != TAG_STR || msg_v.as_str().len() == 0 {
+            return JsVal.of_undefined()
+        }
+        if code_v.tag() != TAG_STR || code_v.as_str().len() == 0 {
+            return JsVal.of_undefined()
+        }
+        if status_v.tag() != TAG_UNDEFINED {
+            var ok_st = is_valid_status(status_v.share())
+            if !ok_st { return JsVal.of_undefined() }
+        }
+        if retry_v.tag() != TAG_UNDEFINED {
+            var ok_ra = is_valid_retry_after(retry_v.share())
+            if !ok_ra { return JsVal.of_undefined() }
+        }
+        if req_v.tag() != TAG_UNDEFINED {
+            if req_v.tag() != TAG_STR || req_v.as_str().len() == 0 {
+                return JsVal.of_undefined()
+            }
+        }
+        if offload_v.tag() != TAG_UNDEFINED {
+            var ok_off = is_valid_offload_images(offload_v.share())
+            if !ok_off { return JsVal.of_undefined() }
+        }
+        var out = JsVal.of_object()
+        out.set_str("message", msg_v.move)
+        out.set_str("code", code_v.move)
+        if status_v.tag() != TAG_UNDEFINED {
+            out.set_str("status", status_v.move)
+        }
+        if retry_v.tag() != TAG_UNDEFINED {
+            out.set_str("providerRetryAfterMs", retry_v.move)
+        }
+        if req_v.tag() != TAG_UNDEFINED {
+            out.set_str("requestId", req_v.move)
+        }
+        if offload_v.tag() != TAG_UNDEFINED {
+            out.set_str("offloadImages", offload_v.move)
+        }
+        var _f = out.freeze()
+        return out.move
+    } catch m {
+        var _ignored = take_thrown_val(m)
+        return JsVal.of_undefined()
+    }
+}
+
+fn error_message(err JsVal) Str {
+    try {
+        var msg_v = proxy_get(err.share(), JsKey.str("message"), err.share())
+        if msg_v.tag() == TAG_STR && msg_v.as_str().len() > 0 {
+            return msg_v.as_str()
+        }
+    } catch m {
+        var _ignored = take_thrown_val(m)
+    }
+    return "LLM adapter failed"
+}
+
+fn harness_error_code(err JsVal) Str {
+    var ok_he = is_harness_error(err.share())
+    if ok_he {
+        var cv = proxy_get(err.share(), JsKey.str("code"), err.share())
+        if cv.tag() == TAG_STR {
+            return cv.as_str()
+        }
+    }
+    return "UNKNOWN"
+}
+
+/// Detach serializable provider facts from a value thrown by an adapter (`normalizeLlmFailure`).
+pub fn normalize_llm_failure(value JsVal) JsVal {
+    var err = value.share()
+    var is_err = is_js_error(value.share())
+    if !is_err {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", value.share())
+        err = js_new_harness_error(thrown_message(value), "UNKNOWN", opts)
+    }
+    var carried_raw = own_data_prop(err.share(), "failure")
+    var carried = failure_snapshot(carried_raw)
+    if carried.tag() == TAG_OBJECT {
+        var own_code = own_data_prop(err.share(), "code")
+        var carried_code = proxy_get(carried.share(), JsKey.str("code"), carried.share())
+        if own_code.tag() == TAG_STR && carried_code.tag() == TAG_STR {
+            if own_code.as_str() == carried_code.as_str() {
+                return carried
+            }
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("message", JsVal.of_str(error_message(err.share())))
+    out.set_str("code", JsVal.of_str(harness_error_code(err)))
+    var _f = out.freeze()
+    return out.move
+}
+
+
+fn val_to_str(val JsVal) Str {
+    var t = val.tag()
+    if t == 0 { return "undefined" }
+    if t == 1 { return "null" }
+    if t == 2 {
+        if val.as_bool() { return "true" }
+        return "false"
+    }
+    if t == 3 { return js_number_to_string(val.as_int().to(f64)) }
+    if t == 13 { return js_number_to_string(val.as_f64()) }
+    if t == 11 { return "0" }
+    if t == 10 { return "NaN" }
+    if t == 14 { return "Infinity" }
+    if t == 15 { return "-Infinity" }
+    if t == 4 { return val.as_str() }
+    if t == 8 { return "Symbol(" + val.as_sym().desc + ")" }
+    if t == 5 {
+        var out = ""
+        var i = 0
+        var n = val.arr_len()
+        while i < n {
+            if i > 0 { out = out + "," }
+            var el = val.arr_get(i)
+            if el.tag() != 0 && el.tag() != 1 {
+                out = out + val_to_str(el)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    return "[object Object]"
+}

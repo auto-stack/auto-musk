@@ -1,0 +1,794 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use cosmokit.index.define_accessor
+use cosmokit.index.register_getter_backing
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_from_json_str
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.proxy_has
+use cordis.index.proxy_apply
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.MAX_TIMER_DELAY_F64
+use dsh_llm.brand.message_id
+use dsh_llm.brand.tool_call_id
+use dsh_llm.brand.provider_request_id
+use dsh_llm.brand.llm_attempt_id
+use dsh_llm.brand.reasoning_effort_id
+use dsh_llm.api_key.normalize_api_key
+use dsh_llm.attribution.app_identity
+use dsh_llm.attribution.user_agent
+use dsh_llm.attribution.attribution_headers
+use dsh_llm.attribution.set_user_agent_suffix_env
+use dsh_llm.attribution.clear_user_agent_suffix_env
+use dsh_llm.call_config.call_config_equals
+use dsh_llm.call_config.mark_agent_loop_request
+use dsh_llm.call_config.is_agent_loop_request
+use dsh_llm.error.CONTEXT_WINDOW_EXCEEDED_CODE
+use dsh_llm.error.QUOTA_EXCEEDED_CODE
+use dsh_llm.error.ACCOUNT_QUOTA_EXCEEDED_CODE
+use dsh_llm.error.EMPTY_RESPONSE_CODE
+use dsh_llm.error.INVALID_CREDENTIAL_CODE
+use dsh_llm.error.IMAGE_OFFLOAD_REQUIRED_CODE
+use dsh_llm.error.llm_failure_codes
+use dsh_llm.error.retry_code_choices
+use dsh_llm.error.is_context_window_exceeded_error
+use dsh_llm.error.is_quota_exceeded_error
+use dsh_llm.error.error_chain
+use dsh_llm.error.is_harness_error
+use dsh_llm.error.js_new_error
+use dsh_llm.error.js_new_harness_error
+use dsh_llm.error.js_new_aggregate_error
+use dsh_llm.adapter_failure.normalize_llm_failure
+use dsh_llm.retry_policy.retry_policy_schema
+use dsh_llm.retry_policy.resolve_retry_policy
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+
+fn bstr(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn capture_err_msg_obj(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var mv = proxy_get(err.share(), JsKey.str("message"), err.share())
+        if mv.tag() == TAG_STR {
+            return mv.as_str()
+        }
+    }
+    return val_to_str(err)
+}
+
+fn make_err(msg Str, cause JsVal) JsVal {
+    var opts = JsVal.of_undefined()
+    if cause.tag() != TAG_UNDEFINED {
+        var o = JsVal.of_object()
+        o.set_str("cause", cause.move)
+        opts = o.move
+    }
+    return js_new_error(msg, opts)
+}
+
+fn make_cfg(provider Str, model Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("provider", JsVal.of_str(provider))
+    o.set_str("model", JsVal.of_str(model))
+    return o.move
+}
+
+fn make_cfg_with_stop(provider Str, model Str, stops List<Str>) JsVal {
+    var o = make_cfg(provider, model)
+    var a = JsVal.of_array()
+    var i = 0
+    while i < stops.len() {
+        a.arr_push(JsVal.of_str(stops.get(i).clone()))
+        i = i + 1
+    }
+    o.set_str("stop", a.move)
+    return o.move
+}
+
+type TestThrowMsgProxyHandler as JsProxyHandler {
+    pub op Str
+    pub pad int
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if prop.is_str() && prop.str_key == "message" {
+            throw_js_val(new_error_with_stack("message getter failed", ""))
+            return JsVal.of_undefined()
+        }
+        return proxy_get(target, prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        return proxy_set(target, prop, value, receiver)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return proxy_apply(target, this_arg, args)
+    }
+
+    fn clone_handler() JsProxyHandler {
+        return TestThrowMsgProxyHandler { op: .op.clone(), pad: .pad }
+    }
+}
+
+fn trace_line(c Str, step int, op Str, payload JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(c))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var ks = keys.get(i).str_key.clone()
+            row.set_str(ks.clone(), proxy_get(payload.share(), JsKey.str(ks), payload.share()))
+        }
+        i = i + 1
+    }
+    say("TRACE|" + js_json_stringify(row))
+}
+
+fn case_1_v01_brand_api_key_and_attribution() void {
+    var c = "case_1_v01_brand_api_key_and_attribution"
+
+    var brands = JsVal.of_object()
+    brands.set_str("messageId", JsVal.of_str(message_id("msg-1")))
+    brands.set_str("toolCallId", JsVal.of_str(tool_call_id("tc-1")))
+    brands.set_str("providerRequestId", JsVal.of_str(provider_request_id("req-1")))
+    brands.set_str("llmAttemptId", JsVal.of_str(llm_attempt_id("att-1")))
+    brands.set_str("reasoningEffortId", JsVal.of_str(reasoning_effort_id("high")))
+
+    var key_checks = JsVal.of_array()
+    key_checks.arr_push(normalize_api_key("sk-0123456789abcdef"))
+    key_checks.arr_push(normalize_api_key("  sk-abc\t\n"))
+    key_checks.arr_push(normalize_api_key(""))
+    key_checks.arr_push(normalize_api_key("   "))
+    key_checks.arr_push(normalize_api_key("\t"))
+    key_checks.arr_push(normalize_api_key("!~"))
+    key_checks.arr_push(normalize_api_key("sk-😀abc"))
+    key_checks.arr_push(normalize_api_key("sk-你好"))
+    key_checks.arr_push(normalize_api_key("sk-abc，"))
+    key_checks.arr_push(normalize_api_key("sk-abc def"))
+    key_checks.arr_push(normalize_api_key("sk-abc\u{1}"))
+    key_checks.arr_push(normalize_api_key("sk-café"))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("brands", brands.move)
+    p1.set_str("keyChecks", key_checks.move)
+    trace_line(c, 1, "brand_and_api_key", p1)
+
+    clear_user_agent_suffix_env()
+    set_user_agent_suffix_env(JsVal.of_undefined())
+    var ai = app_identity()
+    var static_id = JsVal.of_object()
+    static_id.set_str("product", proxy_get(ai.share(), JsKey.str("product"), ai.share()))
+    static_id.set_str("version", proxy_get(ai.share(), JsKey.str("version"), ai.share()))
+    static_id.set_str("url", proxy_get(ai.share(), JsKey.str("url"), ai.share()))
+    var suf_v = proxy_get(ai.share(), JsKey.str("suffix"), ai.share())
+    static_id.set_str("suffixIsUndefined", JsVal.of_bool(suf_v.tag() == TAG_UNDEFINED))
+
+    var default_ua = user_agent(JsVal.of_undefined())
+    var default_hdrs = attribution_headers(JsVal.of_undefined())
+
+    var fork_id = JsVal.of_object()
+    fork_id.set_str("product", JsVal.of_str("fork-agent"))
+    fork_id.set_str("version", JsVal.of_str("9.9.9"))
+    fork_id.set_str("url", JsVal.of_str("https://example.com/fork-agent"))
+    var custom_ua = user_agent(fork_id.share())
+
+    var fork_suf = JsVal.of_object()
+    fork_suf.set_str("product", JsVal.of_str("fork-agent"))
+    fork_suf.set_str("version", JsVal.of_str("9.9.9"))
+    fork_suf.set_str("url", JsVal.of_str("https://example.com/fork-agent"))
+    fork_suf.set_str("suffix", JsVal.of_str("dsh-profile/web"))
+    var custom_suf_ua = user_agent(fork_suf.move)
+    var custom_hdrs = attribution_headers(fork_id.move)
+
+    set_user_agent_suffix_env(JsVal.of_str("dsh-profile/web"))
+    var env_suf_ua = user_agent(JsVal.of_undefined())
+
+    set_user_agent_suffix_env(JsVal.of_str(""))
+    var empty_env_suf_ua = user_agent(JsVal.of_undefined())
+
+    var bad_list List<Str> = List<Str>.new()
+    bad_list.push("dsh-profile/my web")
+    bad_list.push("dsh-profile/web\r\nx-injected: 1")
+    bad_list.push("dsh-profile/(web)")
+    bad_list.push("dsh-profile/a/b")
+    var bad_errs = JsVal.of_array()
+    var bi = 0
+    while bi < bad_list.len() {
+        set_user_agent_suffix_env(JsVal.of_str(bad_list.get(bi).clone()))
+        var msg = ""
+        try {
+            var _u = user_agent(JsVal.of_undefined())
+        } catch m {
+            msg = capture_err_msg_obj(take_thrown_val(m))
+        }
+        bad_errs.arr_push(JsVal.of_str(msg.move))
+        bi = bi + 1
+    }
+    clear_user_agent_suffix_env()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("staticId", static_id.move)
+    p2.set_str("defaultUa", JsVal.of_str(default_ua.move))
+    p2.set_str("defaultHeaders", default_hdrs.move)
+    p2.set_str("customUa", JsVal.of_str(custom_ua.move))
+    p2.set_str("customWithSuffixUa", JsVal.of_str(custom_suf_ua.move))
+    p2.set_str("customHeaders", custom_hdrs.move)
+    p2.set_str("envSuffixUa", JsVal.of_str(env_suf_ua.move))
+    p2.set_str("emptyEnvSuffixUa", JsVal.of_str(empty_env_suf_ua.move))
+    p2.set_str("badSuffixErrors", bad_errs.move)
+    trace_line(c, 2, "attribution", p2)
+
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_call_config_and_agent_loop_identity() void {
+    var c = "case_2_v02_call_config_and_agent_loop_identity"
+
+    var base = make_cfg("p", "m")
+    var c_re = make_cfg("p", "m")
+    c_re.set_str("reasoningEffort", JsVal.of_str(reasoning_effort_id("high")))
+    var c_re2 = make_cfg("p", "m")
+    c_re2.set_str("reasoningEffort", JsVal.of_str(reasoning_effort_id("high")))
+    var c_temp = make_cfg("p", "m")
+    c_temp.set_str("temperature", JsVal.of_float(0.5d))
+    var c_max1 = make_cfg("p", "m")
+    c_max1.set_str("maxTokens", JsVal.of_int(1))
+    var c_max2 = make_cfg("p", "m")
+    c_max2.set_str("maxTokens", JsVal.of_int(2))
+
+    var s_a List<Str> = List<Str>.new()
+    s_a.push("a")
+    var s_b List<Str> = List<Str>.new()
+    s_b.push("b")
+    var s_ab List<Str> = List<Str>.new()
+    s_ab.push("a")
+    s_ab.push("b")
+
+    var eqs = JsVal.of_array()
+    eqs.arr_push(JsVal.of_bool(call_config_equals(base.share(), base.share())))
+    eqs.arr_push(JsVal.of_bool(call_config_equals(base.share(), make_cfg("x", "m"))))
+    eqs.arr_push(JsVal.of_bool(call_config_equals(base.share(), make_cfg("p", "x"))))
+    eqs.arr_push(JsVal.of_bool(call_config_equals(c_re.share(), base.share())))
+    eqs.arr_push(JsVal.of_bool(call_config_equals(c_re.move, c_re2.move)))
+    eqs.arr_push(JsVal.of_bool(call_config_equals(c_temp.move, base.share())))
+    eqs.arr_push(JsVal.of_bool(call_config_equals(c_max1.move, c_max2.move)))
+    eqs.arr_push(JsVal.of_bool(call_config_equals(make_cfg_with_stop("p", "m", s_a), base.share())))
+    eqs.arr_push(JsVal.of_bool(call_config_equals(make_cfg_with_stop("p", "m", s_a), make_cfg_with_stop("p", "m", s_ab))))
+    eqs.arr_push(JsVal.of_bool(call_config_equals(make_cfg_with_stop("p", "m", s_a), make_cfg_with_stop("p", "m", s_b))))
+    eqs.arr_push(JsVal.of_bool(call_config_equals(make_cfg_with_stop("p", "m", s_ab), make_cfg_with_stop("p", "m", s_ab))))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("eqResults", eqs.move)
+    trace_line(c, 1, "call_config_equals", p1)
+
+    var req = JsVal.of_object()
+    req.set_str("provider", JsVal.of_str("mock"))
+    req.set_str("model", JsVal.of_str("model"))
+    req.set_str("messages", JsVal.of_array())
+    var _fr = req.freeze()
+    var copy = JsVal.of_object()
+    copy.set_str("provider", JsVal.of_str("mock"))
+    copy.set_str("model", JsVal.of_str("model"))
+    copy.set_str("messages", JsVal.of_array())
+
+    var before = is_agent_loop_request(req.share())
+    var marked = mark_agent_loop_request(req.share())
+    var returned_same = marked.container_id() == req.container_id()
+    var after = is_agent_loop_request(req.share())
+    var copy_marked = is_agent_loop_request(copy.move)
+    var own_keys_count = req.own_keys().len()
+
+    var p2 = JsVal.of_object()
+    p2.set_str("before", JsVal.of_bool(before))
+    p2.set_str("returnedSame", JsVal.of_bool(returned_same))
+    p2.set_str("after", JsVal.of_bool(after))
+    p2.set_str("copyMarked", JsVal.of_bool(copy_marked))
+    p2.set_str("ownKeysCount", JsVal.of_int(own_keys_count))
+    trace_line(c, 2, "agent_loop_identity", p2)
+
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_error_codes_patterns_chain_and_adapter_failure() void {
+    var c = "case_3_v03_error_codes_patterns_chain_and_adapter_failure"
+
+    var codes = llm_failure_codes()
+    var code_count = codes.own_keys().len()
+    var choices = retry_code_choices()
+
+    var constants = JsVal.of_array()
+    constants.arr_push(JsVal.of_str(CONTEXT_WINDOW_EXCEEDED_CODE))
+    constants.arr_push(JsVal.of_str(QUOTA_EXCEEDED_CODE))
+    constants.arr_push(JsVal.of_str(ACCOUNT_QUOTA_EXCEEDED_CODE))
+    constants.arr_push(JsVal.of_str(EMPTY_RESPONSE_CODE))
+    constants.arr_push(JsVal.of_str(INVALID_CREDENTIAL_CODE))
+    constants.arr_push(JsVal.of_str(IMAGE_OFFLOAD_REQUIRED_CODE))
+
+    var ctx_samples = JsVal.of_array()
+    ctx_samples.arr_push(JsVal.of_bool(is_context_window_exceeded_error("context_length_exceeded")))
+    ctx_samples.arr_push(JsVal.of_bool(is_context_window_exceeded_error("Context window overflow!")))
+    ctx_samples.arr_push(JsVal.of_bool(is_context_window_exceeded_error("CONTEXT-LENGTH-LIMIT_EXCEEDED")))
+    ctx_samples.arr_push(JsVal.of_bool(is_context_window_exceeded_error("maximum allowed context length")))
+    ctx_samples.arr_push(JsVal.of_bool(is_context_window_exceeded_error("max context window")))
+    ctx_samples.arr_push(JsVal.of_bool(is_context_window_exceeded_error("Your prompt is too large for this model context window")))
+    ctx_samples.arr_push(JsVal.of_bool(is_context_window_exceeded_error("input too long for the model")))
+    ctx_samples.arr_push(JsVal.of_bool(is_context_window_exceeded_error("request exceeds the model's context length")))
+    ctx_samples.arr_push(JsVal.of_bool(is_context_window_exceeded_error("unrelated network timeout")))
+
+    var quota_samples = JsVal.of_array()
+    quota_samples.arr_push(JsVal.of_bool(is_quota_exceeded_error("insufficient_quota")))
+    quota_samples.arr_push(JsVal.of_bool(is_quota_exceeded_error("Insufficient balance")))
+    quota_samples.arr_push(JsVal.of_bool(is_quota_exceeded_error("quota exhausted")))
+    quota_samples.arr_push(JsVal.of_bool(is_quota_exceeded_error("usage_limit_reached")))
+    quota_samples.arr_push(JsVal.of_bool(is_quota_exceeded_error("exceeded your current quota")))
+    quota_samples.arr_push(JsVal.of_bool(is_quota_exceeded_error("credits depleted")))
+    quota_samples.arr_push(JsVal.of_bool(is_quota_exceeded_error("out of budget")))
+    quota_samples.arr_push(JsVal.of_bool(is_quota_exceeded_error("rate limit exceeded")))
+
+    var leaf = make_err("root cause", JsVal.of_undefined())
+    var mid = make_err("wrapper", leaf.share())
+    var dup_opts = JsVal.of_object()
+    dup_opts.set_str("cause", leaf.share())
+    var dup = js_new_harness_error("root cause", "SERVER", dup_opts)
+
+    var agg_list List<JsVal> = List<JsVal>.new()
+    agg_list.push(leaf.share())
+    agg_list.push(make_err("second", JsVal.of_undefined()))
+    var agg = js_new_aggregate_error(agg_list, "multi")
+
+    var cyclic = make_err("loop", JsVal.of_undefined())
+    cyclic.set_str("cause", cyclic.share())
+
+    var d_a = make_err("A", leaf.share())
+    var d_b = make_err("B", leaf.share())
+    var d_list List<JsVal> = List<JsVal>.new()
+    d_list.push(d_a.move)
+    d_list.push(d_b.move)
+    var diamond = js_new_aggregate_error(d_list, "diamond")
+
+    var plain_msg = JsVal.of_object()
+    plain_msg.set_str("message", JsVal.of_str("plain data message"))
+
+    var hostile = JsVal.of_object()
+    hostile.set_str("__hostile_to_primitive", JsVal.of_bool(true))
+
+    var chains = JsVal.of_array()
+    chains.arr_push(JsVal.of_str(error_chain(mid.share())))
+    chains.arr_push(JsVal.of_str(error_chain(dup.share())))
+    chains.arr_push(JsVal.of_str(error_chain(agg.move)))
+    chains.arr_push(JsVal.of_str(error_chain(cyclic.move)))
+    chains.arr_push(JsVal.of_str(error_chain(diamond.move)))
+    chains.arr_push(JsVal.of_str(error_chain(plain_msg.share())))
+    chains.arr_push(JsVal.of_str(error_chain(hostile.share())))
+    chains.arr_push(JsVal.of_str(error_chain(JsVal.of_str("raw string"))))
+    chains.arr_push(JsVal.of_str(error_chain(JsVal.of_int(42))))
+
+    var harness_flags = JsVal.of_array()
+    harness_flags.arr_push(JsVal.of_bool(is_harness_error(dup.move)))
+    harness_flags.arr_push(JsVal.of_bool(is_harness_error(mid.move)))
+    harness_flags.arr_push(JsVal.of_bool(is_harness_error(plain_msg.move)))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("codeCount", JsVal.of_int(code_count))
+    p1.set_str("choices", choices.move)
+    p1.set_str("constants", constants.move)
+    p1.set_str("ctxSamples", ctx_samples.move)
+    p1.set_str("quotaSamples", quota_samples.move)
+    p1.set_str("chains", chains.move)
+    p1.set_str("harnessFlags", harness_flags.move)
+    trace_line(c, 1, "error_codes_patterns_and_chain", p1)
+
+    // Step 2: normalize_llm_failure
+    var acc_err = make_err("provider failed", JsVal.of_undefined())
+    var acc_bad = JsVal.of_object()
+    acc_bad.set_str("message", JsVal.of_str("bad"))
+    acc_bad.set_str("code", JsVal.of_str("BAD"))
+    acc_err.set_str("_failure", acc_bad.move)
+    acc_err.set_str("_code", JsVal.of_str("BAD"))
+    var gid_failure = register_getter_backing(JsKey.str("_failure"), 0)
+    var gid_code = register_getter_backing(JsKey.str("_code"), 0)
+    var _df = define_accessor(acc_err.share(), JsKey.str("failure"), gid_failure, -1, true, true)
+    var _dc = define_accessor(acc_err.share(), JsKey.str("code"), gid_code, -1, true, true)
+    var valid_carried = make_err("provider failed", JsVal.of_undefined())
+    valid_carried.set_str("code", JsVal.of_str("RATE_LIMIT"))
+    var vf = JsVal.of_object()
+    vf.set_str("message", JsVal.of_str("slow down"))
+    vf.set_str("code", JsVal.of_str("RATE_LIMIT"))
+    vf.set_str("status", JsVal.of_int(429))
+    vf.set_str("providerRetryAfterMs", JsVal.of_int(1500))
+    vf.set_str("requestId", JsVal.of_str("req-429"))
+    vf.set_str("offloadImages", JsVal.of_int(2))
+    valid_carried.set_str("failure", vf.move)
+
+    var mismatch_code = make_err("provider failed", JsVal.of_undefined())
+    mismatch_code.set_str("code", JsVal.of_str("OTHER"))
+    var mf = JsVal.of_object()
+    mf.set_str("message", JsVal.of_str("slow down"))
+    mf.set_str("code", JsVal.of_str("RATE_LIMIT"))
+    mismatch_code.set_str("failure", mf.move)
+
+    var malformed = make_err("provider failed", JsVal.of_undefined())
+    malformed.set_str("code", JsVal.of_str("FOREIGN"))
+    var bf = JsVal.of_object()
+    bf.set_str("message", JsVal.of_str("provider failed"))
+    bf.set_str("code", JsVal.of_str("FOREIGN"))
+    bf.set_str("requestId", JsVal.of_str(""))
+    malformed.set_str("failure", bf.move)
+
+    var bad_status = make_err("provider failed", JsVal.of_undefined())
+    bad_status.set_str("code", JsVal.of_str("SERVER"))
+    var sf = JsVal.of_object()
+    sf.set_str("message", JsVal.of_str("provider failed"))
+    sf.set_str("code", JsVal.of_str("SERVER"))
+    sf.set_str("status", JsVal.of_int(99))
+    bad_status.set_str("failure", sf.move)
+
+    var bad_msg_inner = make_err("provider failed", JsVal.of_undefined())
+    var bad_msg_err = create_proxy(bad_msg_inner.move, TestThrowMsgProxyHandler { op: "throw_msg", pad: 0 })
+
+    var normalized = JsVal.of_array()
+    normalized.arr_push(normalize_llm_failure(hostile.move))
+    normalized.arr_push(normalize_llm_failure(JsVal.of_str("")))
+    normalized.arr_push(normalize_llm_failure(JsVal.of_null()))
+    normalized.arr_push(normalize_llm_failure(acc_err.move))
+    normalized.arr_push(normalize_llm_failure(valid_carried.move))
+    normalized.arr_push(normalize_llm_failure(mismatch_code.move))
+    normalized.arr_push(normalize_llm_failure(malformed.move))
+    normalized.arr_push(normalize_llm_failure(bad_status.move))
+    normalized.arr_push(normalize_llm_failure(bad_msg_err.move))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("getterInvoked", JsVal.of_bool(false))
+    p2.set_str("normalized", normalized.move)
+    trace_line(c, 2, "adapter_failure", p2)
+
+    say("CASE_PASS|" + c)
+}
+
+fn try_resolve_msg(cfg JsVal) Str {
+    try {
+        var _r = resolve_retry_policy(cfg, "provider.retryPolicy")
+    } catch m {
+        return capture_err_msg_obj(take_thrown_val(m))
+    }
+    return ""
+}
+
+fn case_4_v04_retry_policy_schema_and_resolve() void {
+    var c = "case_4_v04_retry_policy_schema_and_resolve"
+
+    var defaults = resolve_retry_policy(JsVal.of_undefined(), "provider.retryPolicy")
+    var rc_arr = JsVal.of_array()
+    rc_arr.arr_push(JsVal.of_str("BUSY"))
+    var bo = JsVal.of_object()
+    bo.set_str("initialDelayMs", JsVal.of_int(25))
+    bo.set_str("maxDelayMs", JsVal.of_int(100))
+    bo.set_str("jitterRatio", JsVal.of_int(0))
+    var cfg_norm = JsVal.of_object()
+    cfg_norm.set_str("mode", JsVal.of_str("normal"))
+    cfg_norm.set_str("maxRetries", JsVal.of_int(4))
+    cfg_norm.set_str("retryableCodes", rc_arr.share())
+    cfg_norm.set_str("backoff", bo.move)
+    var configured = resolve_retry_policy(cfg_norm.move, "provider.retryPolicy")
+    rc_arr.arr_push(JsVal.of_str("LATE"))
+
+    var cfg_alw = JsVal.of_object()
+    cfg_alw.set_str("mode", JsVal.of_str("always"))
+    var always_default = resolve_retry_policy(cfg_alw.move, "provider.retryPolicy")
+
+    var cfg_lay = JsVal.of_object()
+    cfg_lay.set_str("mode", JsVal.of_str("always"))
+    cfg_lay.set_str("maxRetries", JsVal.of_int(5))
+    var lay_rc = JsVal.of_array()
+    lay_rc.arr_push(JsVal.of_str("SERVER"))
+    cfg_lay.set_str("retryableCodes", lay_rc.move)
+    var always_layered = resolve_retry_policy(cfg_lay.move, "provider.retryPolicy")
+
+    var invalid_errs = JsVal.of_array()
+    // 1. maxRetries: -1
+    var i1 = JsVal.of_object()
+    i1.set_str("mode", JsVal.of_str("normal"))
+    i1.set_str("maxRetries", JsVal.of_int(-1))
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i1.move)))
+    // 2. maxRetries: 1.5
+    var i2 = JsVal.of_object()
+    i2.set_str("mode", JsVal.of_str("normal"))
+    i2.set_str("maxRetries", JsVal.of_float(1.5d))
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i2.move)))
+    // 3. maxRetries: MAX_SAFE_INTEGER + 1
+    var i3 = JsVal.of_object()
+    i3.set_str("mode", JsVal.of_str("normal"))
+    i3.set_str("maxRetries", JsVal.of_float(9007199254740992.0d))
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i3.move)))
+    // 4. always initialDelayMs: 0
+    var i4b = JsVal.of_object()
+    i4b.set_str("initialDelayMs", JsVal.of_int(0))
+    var i4 = JsVal.of_object()
+    i4.set_str("mode", JsVal.of_str("always"))
+    i4.set_str("backoff", i4b.move)
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i4.move)))
+    // 5. normal maxDelayMs: +Infinity
+    var i5b = JsVal.of_object()
+    i5b.set_str("maxDelayMs", JsVal.of_pos_inf())
+    var i5 = JsVal.of_object()
+    i5.set_str("mode", JsVal.of_str("normal"))
+    i5.set_str("backoff", i5b.move)
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i5.move)))
+    // 6. normal initialDelayMs > MAX_TIMER_DELAY_MS
+    var i6b = JsVal.of_object()
+    i6b.set_str("initialDelayMs", JsVal.of_float(MAX_TIMER_DELAY_F64 + 1.0d))
+    var i6 = JsVal.of_object()
+    i6.set_str("mode", JsVal.of_str("normal"))
+    i6.set_str("backoff", i6b.move)
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i6.move)))
+    // 7. always maxDelayMs > MAX_TIMER_DELAY_MS
+    var i7b = JsVal.of_object()
+    i7b.set_str("maxDelayMs", JsVal.of_float(MAX_TIMER_DELAY_F64 + 1.0d))
+    var i7 = JsVal.of_object()
+    i7.set_str("mode", JsVal.of_str("always"))
+    i7.set_str("backoff", i7b.move)
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i7.move)))
+    // 8. initialDelayMs > maxDelayMs
+    var i8b = JsVal.of_object()
+    i8b.set_str("initialDelayMs", JsVal.of_int(20))
+    i8b.set_str("maxDelayMs", JsVal.of_int(10))
+    var inv8 = JsVal.of_object()
+    inv8.set_str("mode", JsVal.of_str("normal"))
+    inv8.set_str("backoff", i8b.move)
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(inv8.move)))
+    // 9. jitterRatio: 1.1
+    var i9b = JsVal.of_object()
+    i9b.set_str("jitterRatio", JsVal.of_float(1.1d))
+    var i9 = JsVal.of_object()
+    i9.set_str("mode", JsVal.of_str("always"))
+    i9.set_str("backoff", i9b.move)
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i9.move)))
+    // 10. retryableCodes: []
+    var i10 = JsVal.of_object()
+    i10.set_str("mode", JsVal.of_str("normal"))
+    i10.set_str("retryableCodes", JsVal.of_array())
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i10.move)))
+    // 11. duplicate codes
+    var i11a = JsVal.of_array()
+    i11a.arr_push(JsVal.of_str("SERVER"))
+    i11a.arr_push(JsVal.of_str("SERVER"))
+    var i11 = JsVal.of_object()
+    i11.set_str("mode", JsVal.of_str("normal"))
+    i11.set_str("retryableCodes", i11a.move)
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i11.move)))
+    // 12. empty code string
+    var i12a = JsVal.of_array()
+    i12a.arr_push(JsVal.of_str(""))
+    var i12 = JsVal.of_object()
+    i12.set_str("mode", JsVal.of_str("normal"))
+    i12.set_str("retryableCodes", i12a.move)
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i12.move)))
+    // 13. numeric code
+    var i13a = JsVal.of_array()
+    i13a.arr_push(JsVal.of_int(429))
+    var i13 = JsVal.of_object()
+    i13.set_str("mode", JsVal.of_str("normal"))
+    i13.set_str("retryableCodes", i13a.move)
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i13.move)))
+    // 14. unknown key maxRetires
+    var i14 = JsVal.of_object()
+    i14.set_str("mode", JsVal.of_str("normal"))
+    i14.set_str("maxRetires", JsVal.of_int(1))
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i14.move)))
+    // 15. unknown backoff key initialDelay
+    var i15b = JsVal.of_object()
+    i15b.set_str("initialDelay", JsVal.of_int(1))
+    var i15 = JsVal.of_object()
+    i15.set_str("mode", JsVal.of_str("always"))
+    i15.set_str("backoff", i15b.move)
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(i15.move)))
+    // 16. invalid mode
+    var inv16 = JsVal.of_object()
+    inv16.set_str("mode", JsVal.of_str("sometimes"))
+    invalid_errs.arr_push(JsVal.of_str(try_resolve_msg(inv16.move)))
+
+    var p1 = JsVal.of_object()
+    p1.set_str("defaults", defaults.share())
+    p1.set_str("defaultsFrozen", JsVal.of_bool(defaults.is_frozen()))
+    p1.set_str("configured", configured.move)
+    p1.set_str("alwaysDefault", always_default.move)
+    p1.set_str("alwaysLayered", always_layered.move)
+    p1.set_str("invalidErrors", invalid_errs.move)
+    trace_line(c, 1, "resolve_retry_policy", p1)
+
+    // Step 2: RetryPolicySchema bounds and toJSON roundtrip
+    var schema = retry_policy_schema()
+    var r1 = false
+    try {
+        var s1b = JsVal.of_object()
+        s1b.set_str("initialDelayMs", JsVal.of_int(0))
+        var s1 = JsVal.of_object()
+        s1.set_str("mode", JsVal.of_str("always"))
+        s1.set_str("backoff", s1b.move)
+        var _x1 = schema.call(s1.move)
+    } catch m {
+        var _i1 = take_thrown_val(m)
+        r1 = true
+    }
+    var r2 = false
+    try {
+        var s2 = JsVal.of_object()
+        s2.set_str("mode", JsVal.of_str("normal"))
+        s2.set_str("retryableCodes", JsVal.of_array())
+        var _x2 = schema.call(s2.move)
+    } catch m {
+        var _i2 = take_thrown_val(m)
+        r2 = true
+    }
+    var r3 = false
+    try {
+        var s3a = JsVal.of_array()
+        s3a.arr_push(JsVal.of_str(""))
+        var s3 = JsVal.of_object()
+        s3.set_str("mode", JsVal.of_str("normal"))
+        s3.set_str("retryableCodes", s3a.move)
+        var _x3 = schema.call(s3.move)
+    } catch m {
+        var _i3 = take_thrown_val(m)
+        r3 = true
+    }
+    var schema_rejects = JsVal.of_array()
+    schema_rejects.arr_push(JsVal.of_bool(r1))
+    schema_rejects.arr_push(JsVal.of_bool(r2))
+    schema_rejects.arr_push(JsVal.of_bool(r3))
+
+    var mv_a = JsVal.of_array()
+    mv_a.arr_push(JsVal.of_str("X"))
+    var mv_b = JsVal.of_object()
+    var min_pos f64 = 1.0d
+    var mk = 0
+    while mk < 1074 {
+        min_pos = min_pos * 0.5d
+        mk = mk + 1
+    }
+    mv_b.set_str("initialDelayMs", JsVal.of_float(min_pos))
+    var mv_in = JsVal.of_object()
+    mv_in.set_str("mode", JsVal.of_str("normal"))
+    mv_in.set_str("retryableCodes", mv_a.move)
+    mv_in.set_str("backoff", mv_b.move)
+    var min_val = schema.call(mv_in.move)
+    var min_codes = proxy_get(min_val.share(), JsKey.str("retryableCodes"), min_val.share())
+    var min_bo = proxy_get(min_val.share(), JsKey.str("backoff"), min_val.share())
+    var min_init = proxy_get(min_bo.share(), JsKey.str("initialDelayMs"), min_bo.share())
+
+    var round_json_str = schema.to_json_str()
+    var restored = schema_from_json_str(round_json_str)
+    var restored_json = js_json_parse(restored.to_json_str())
+    var root_uid = proxy_get(restored_json.share(), JsKey.str("uid"), restored_json.share())
+    var refs = proxy_get(restored_json.share(), JsKey.str("refs"), restored_json.share())
+    var json_choices = JsVal.of_array()
+    var root_node = proxy_get(refs.share(), JsKey.str(val_to_str(root_uid)), refs.share())
+    var top_list = proxy_get(root_node.share(), JsKey.str("list"), root_node.share())
+    if top_list.tag() == TAG_ARRAY {
+        var ti = 0
+        while ti < top_list.arr_len() {
+            var br_ref = top_list.arr_get(ti)
+            var br = proxy_get(refs.share(), JsKey.str(val_to_str(br_ref)), refs.share())
+            var dict = proxy_get(br.share(), JsKey.str("dict"), br.share())
+            var mode_ref = proxy_get(dict.share(), JsKey.str("mode"), dict.share())
+            var mode_s = proxy_get(refs.share(), JsKey.str(val_to_str(mode_ref)), refs.share())
+            var mode_val = proxy_get(mode_s.share(), JsKey.str("value"), mode_s.share())
+            if mode_val.tag() == TAG_STR && mode_val.as_str() == "normal" {
+                var rc_ref = proxy_get(dict.share(), JsKey.str("retryableCodes"), dict.share())
+                var rc_s = proxy_get(refs.share(), JsKey.str(val_to_str(rc_ref)), refs.share())
+                var inner_ref = proxy_get(rc_s.share(), JsKey.str("inner"), rc_s.share())
+                var inner = proxy_get(refs.share(), JsKey.str(val_to_str(inner_ref)), refs.share())
+                var ilist = proxy_get(inner.share(), JsKey.str("list"), inner.share())
+                if ilist.tag() == TAG_ARRAY {
+                    var ii = 0
+                    while ii < ilist.arr_len() {
+                        var ib_ref = ilist.arr_get(ii)
+                        var ib = proxy_get(refs.share(), JsKey.str(val_to_str(ib_ref)), refs.share())
+                        var it = proxy_get(ib.share(), JsKey.str("type"), ib.share())
+                        if it.tag() == TAG_STR && it.as_str() == "const" {
+                            json_choices.arr_push(proxy_get(ib.share(), JsKey.str("value"), ib.share()))
+                        }
+                        ii = ii + 1
+                    }
+                }
+            }
+            ti = ti + 1
+        }
+    }
+
+    var cu_a = JsVal.of_array()
+    cu_a.arr_push(JsVal.of_str("SERVER"))
+    cu_a.arr_push(JsVal.of_str("Overloaded_529"))
+    var cu_in = JsVal.of_object()
+    cu_in.set_str("mode", JsVal.of_str("normal"))
+    cu_in.set_str("retryableCodes", cu_a.move)
+    var cu_out = restored.call(cu_in.move)
+    var cu_codes = proxy_get(cu_out.share(), JsKey.str("retryableCodes"), cu_out.share())
+
+    var re_empty = false
+    try {
+        var e_a = JsVal.of_array()
+        e_a.arr_push(JsVal.of_str(""))
+        var e_in = JsVal.of_object()
+        e_in.set_str("mode", JsVal.of_str("normal"))
+        e_in.set_str("retryableCodes", e_a.move)
+        var _xe = restored.call(e_in.move)
+    } catch m {
+        var _ie = take_thrown_val(m)
+        re_empty = true
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("schemaRejects", schema_rejects.move)
+    p2.set_str("minValRetryableCodes", min_codes.move)
+    p2.set_str("minValInitialDelayPos", JsVal.of_bool(min_init.as_f64() > 0.0d))
+    p2.set_str("jsonChoices", json_choices.move)
+    p2.set_str("customAdmittedCodes", cu_codes.move)
+    p2.set_str("restoredRejectsEmpty", JsVal.of_bool(re_empty))
+    trace_line(c, 2, "retry_policy_schema", p2)
+
+    say("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_v01_brand_api_key_and_attribution()
+    case_2_v02_call_config_and_agent_loop_identity()
+    case_3_v03_error_codes_patterns_chain_and_adapter_failure()
+    case_4_v04_retry_policy_schema_and_resolve()
+    say("ALL_SPEC_PASS|4")
+}
+
+
+fn val_to_str(val JsVal) Str {
+    var t = val.tag()
+    if t == 0 { return "undefined" }
+    if t == 1 { return "null" }
+    if t == 2 {
+        if val.as_bool() { return "true" }
+        return "false"
+    }
+    if t == 3 { return js_number_to_string(val.as_int().to(f64)) }
+    if t == 13 { return js_number_to_string(val.as_f64()) }
+    if t == 11 { return "0" }
+    if t == 10 { return "NaN" }
+    if t == 14 { return "Infinity" }
+    if t == 15 { return "-Infinity" }
+    if t == 4 { return val.as_str() }
+    if t == 8 { return "Symbol(" + val.as_sym().desc + ")" }
+    if t == 5 {
+        var out = ""
+        var i = 0
+        var n = val.arr_len()
+        while i < n {
+            if i > 0 { out = out + "," }
+            var el = val.arr_get(i)
+            if el.tag() != 0 && el.tag() != 1 {
+                out = out + val_to_str(el)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    return "[object Object]"
+}

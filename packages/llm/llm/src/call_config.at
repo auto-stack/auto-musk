@@ -1,0 +1,163 @@
+// Pure Auto `@deepseek-ai/dsh-llm` call config equality and loop identity helpers mirrored from
+// `packages/llm/llm/src/call-config.ts` (blob 29b97bb46805dae14abfd8045f733b90ba9afad9)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.proxy_get
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_SYMBOL int = 8
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+
+/// Concrete generation settings shape (`LlmCallControls`).
+pub type LlmCallControls {
+    pub raw JsVal
+}
+
+/// Full conversation call configuration shape (`LlmCallConfig`).
+pub type LlmCallConfig {
+    pub raw JsVal
+}
+
+/// Synchronous call configurator signature carrier (`ConfigureCall`).
+pub type ConfigureCall {
+    pub raw JsVal
+}
+
+/// Adapter-supplied default field markers (`LlmCallConfigAdapterDefaults`).
+pub type LlmCallConfigAdapterDefaults {
+    pub raw JsVal
+}
+
+// WeakSet-equivalent identity registry over exact request objects.
+var _agent_loop_requests List<JsVal> = List<JsVal>.new()
+
+fn num_as_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_FLOAT { return v.as_f64() }
+    if t == TAG_NEG_ZERO { return 0.0d }
+    if t == TAG_POS_INF { return 1.0d / 0.0d }
+    if t == TAG_NEG_INF { return -1.0d / 0.0d }
+    return 0.0d
+}
+
+fn is_num_tag(t int) bool {
+    return t == TAG_INT || t == TAG_FLOAT || t == TAG_NEG_ZERO || t == TAG_NAN || t == TAG_POS_INF || t == TAG_NEG_INF
+}
+
+fn strict_eq(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    var a_num = is_num_tag(ta)
+    var b_num = is_num_tag(tb)
+    if a_num && b_num {
+        if ta == TAG_NAN || tb == TAG_NAN {
+            return false
+        }
+        if ta == TAG_POS_INF && tb == TAG_POS_INF { return true }
+        if ta == TAG_NEG_INF && tb == TAG_NEG_INF { return true }
+        if ta == TAG_POS_INF || tb == TAG_POS_INF || ta == TAG_NEG_INF || tb == TAG_NEG_INF {
+            return false
+        }
+        return num_as_f64(a) == num_as_f64(b)
+    }
+    if ta != tb {
+        return false
+    }
+    if ta == TAG_UNDEFINED || ta == TAG_NULL { return true }
+    if ta == TAG_BOOL { return a.as_bool() == b.as_bool() }
+    if ta == TAG_STR { return a.as_str() == b.as_str() }
+    if ta == TAG_OBJECT || ta == TAG_ARRAY {
+        return a.container_id() == b.container_id() && a.container_id() >= 0
+    }
+    if ta == TAG_FUNC {
+        return a.func_id() == b.func_id()
+    }
+    if ta == TAG_SYMBOL {
+        var sa = a.as_sym()
+        var sb = b.as_sym()
+        return sa.id == sb.id
+    }
+    return false
+}
+
+fn get_prop(obj JsVal, key Str) JsVal {
+    return proxy_get(obj.share(), JsKey.str(key), obj.share())
+}
+
+/// Field-wise equality over `LlmCallConfig`, including `stop` element-wise (`callConfigEquals`).
+pub fn call_config_equals(a JsVal, b JsVal) bool {
+    var eq_provider = strict_eq(get_prop(a.share(), "provider"), get_prop(b.share(), "provider"))
+    if !eq_provider { return false }
+    var eq_model = strict_eq(get_prop(a.share(), "model"), get_prop(b.share(), "model"))
+    if !eq_model { return false }
+    var eq_re = strict_eq(get_prop(a.share(), "reasoningEffort"), get_prop(b.share(), "reasoningEffort"))
+    if !eq_re { return false }
+    var eq_temp = strict_eq(get_prop(a.share(), "temperature"), get_prop(b.share(), "temperature"))
+    if !eq_temp { return false }
+    var eq_max = strict_eq(get_prop(a.share(), "maxTokens"), get_prop(b.share(), "maxTokens"))
+    if !eq_max { return false }
+
+    var a_stop = get_prop(a.share(), "stop")
+    var b_stop = get_prop(b.share(), "stop")
+    if a_stop.tag() == TAG_UNDEFINED || b_stop.tag() == TAG_UNDEFINED {
+        return strict_eq(a_stop, b_stop)
+    }
+    if a_stop.tag() != TAG_ARRAY || b_stop.tag() != TAG_ARRAY {
+        return false
+    }
+    var a_len = a_stop.arr_len()
+    var b_len = b_stop.arr_len()
+    if a_len != b_len {
+        return false
+    }
+    var i = 0
+    while i < a_len {
+        var eq_item = strict_eq(a_stop.arr_get(i), b_stop.arr_get(i))
+        if !eq_item {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Mark one exact request object as assembled by dsh-agent-loop (`markAgentLoopRequest`).
+pub fn mark_agent_loop_request(request JsVal) JsVal {
+    var t = request.tag()
+    if t != TAG_OBJECT && t != TAG_ARRAY && t != TAG_FUNC {
+        return request
+    }
+    var found = is_agent_loop_request(request.share())
+    if !found {
+        _agent_loop_requests.push(request.share())
+    }
+    return request
+}
+
+/// Test whether the exact request object was assembled by dsh-agent-loop (`isAgentLoopRequest`).
+pub fn is_agent_loop_request(request JsVal) bool {
+    var i = 0
+    var n = _agent_loop_requests.len()
+    while i < n {
+        var eq_req = strict_eq(_agent_loop_requests.get(i).share(), request.share())
+        if eq_req {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}

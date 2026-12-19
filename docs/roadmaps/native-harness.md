@@ -129,6 +129,14 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-044](../plans/archived/044-dsh-typert-protocol.md) · Typert 协议与远程资源描述 | `packages/typert/protocol/src/*.ts`（8 文件；前置 `027`, `034`, `043`） | 序列化、OwnedValue、Principal、RemoteInfo/Error/Access 与 Zod-equivalent 契约双端对齐 | 已完成（[交付报告](../reports/044-dsh-typert-protocol.md) · [复审](../reviews/044-dsh-typert-protocol.md) · [index](../../upstream/maps/packages/typert/protocol/src/index.toml) / [remote-info](../../upstream/maps/packages/typert/protocol/src/remote-info.toml) / [json-value](../../upstream/maps/packages/typert/protocol/src/json-value.toml) / [remote-error](../../upstream/maps/packages/typert/protocol/src/remote-error.toml)） |
 | [PLAN-045](../plans/archived/045-dsh-session-format.md) · Session Format 格式基础包 | `packages/session/session-format/src/*.ts`（8 文件；前置 `036`） | JSONL 帧编解码、链式游标、目录校验、文件名与错误类双端对齐 | 已完成（[交付报告](../reports/045-dsh-session-format.md) · [复审](../reviews/045-dsh-session-format.md) · [catalog](../../upstream/maps/packages/session/session-format/src/catalog.toml) / [chain](../../upstream/maps/packages/session/session-format/src/chain.toml) / [json](../../upstream/maps/packages/session/session-format/src/json.toml) / [filename](../../upstream/maps/packages/session/session-format/src/filename.toml)） |
 
+### R4-B · LLM 与会话底座
+
+| 计划 | 范围 | 签收条件 | 草案状态 |
+|---|---|---|---|
+| [PLAN-046](../plans/046-dsh-llm-foundation.md) · `@deepseek-ai/dsh-llm` 底座叶子与校验策略（第 1/3 片） | `packages/llm/llm/src/{types,brand,api-key,attribution,call-config,error,adapter-failure,retry-policy}.ts`（8/13 文件；前置 `002`, `010`, `022`, `027`, `034`, `036`, `043`） | 品牌 ID、API Key 校验、归因头与 RFC 9110 后缀、调用配置相等与身份标记、53 项错误码/模式识别/`errorChain`/宿主数据描述符归一化及 `RetryPolicySchema` + `resolveRetryPolicy`（`50/50` Vitest 与双端轨迹全同） | 进行中 |
+| PLAN-047 · `@deepseek-ai/dsh-llm` 消息、内容块与流式聚合（第 2/3 片） | `packages/llm/llm/src/{content,message,assembler,assistant-stream}.ts`（4/13 文件；前置 `046`） | 内容块校验、消息构造、流式块聚合与 `assistant-stream` 语义双端对齐 | 待立项 |
+| PLAN-048 · `@deepseek-ai/dsh-llm` 服务注册、拓扑路由与入口桶（第 3/3 片） | `packages/llm/llm/src/index.ts`（1/13 文件；前置 `047`） | 闭合 `dsh-llm` 13/13，`assertUsableApiKey`、`service.spec.ts`、`topology.spec.ts` 等全绿 | 待立项 |
+
 ## 依赖驱动的后续批次
 
 以下是后续阶段。以 023、027 及 R3-A 的依赖清单、实际消费者与未验用例确定下批范围，再分配编号。

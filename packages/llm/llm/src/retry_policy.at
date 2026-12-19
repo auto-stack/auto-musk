@@ -1,0 +1,385 @@
+// Pure Auto `@deepseek-ai/dsh-llm` retry policy schema and resolver mirrored from
+// `packages/llm/llm/src/retry-policy.ts` (blob fc7beb84ba598b928ad48d5377094e8e88dfb0f6)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.Schema
+use schemastery.index.schema_array
+use schemastery.index.schema_const
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_union
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use dsh_timeout.index.MAX_TIMER_DELAY_F64
+use error.EMPTY_RESPONSE_CODE
+use error.retry_code_choices
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+const DEFAULT_MAX_RETRIES int = 5
+const DEFAULT_INITIAL_DELAY_MS f64 = 500.0d
+const DEFAULT_MAX_DELAY_MS f64 = 10000.0d
+const DEFAULT_JITTER_RATIO f64 = 0.1d
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+fn min_positive_f64() f64 {
+    var x f64 = 1.0d
+    var k = 0
+    while k < 1074 {
+        x = x * 0.5d
+        k = k + 1
+    }
+    return x
+}
+
+/// Bounded exponential backoff config carrier (`BackoffConfig`).
+pub type BackoffConfig {
+    pub raw JsVal
+}
+
+/// Normal retry policy config carrier (`NormalRetryPolicyConfig`).
+pub type NormalRetryPolicyConfig {
+    pub raw JsVal
+}
+
+/// Always retry policy config carrier (`AlwaysRetryPolicyConfig`).
+pub type AlwaysRetryPolicyConfig {
+    pub raw JsVal
+}
+
+/// Retry policy config union carrier (`RetryPolicyConfig`).
+pub type RetryPolicyConfig {
+    pub raw JsVal
+}
+
+/// Resolved backoff carrier (`ResolvedRetryBackoff`).
+pub type ResolvedRetryBackoff {
+    pub initial_delay_ms f64
+    pub max_delay_ms f64
+    pub jitter_ratio f64
+}
+
+/// Resolved normal retry policy carrier (`ResolvedNormalRetryPolicy`).
+pub type ResolvedNormalRetryPolicy {
+    pub mode Str
+    pub max_retries int
+    pub retryable_codes List<Str>
+    pub initial_delay_ms f64
+    pub max_delay_ms f64
+    pub jitter_ratio f64
+}
+
+/// Resolved always retry policy carrier (`ResolvedAlwaysRetryPolicy`).
+pub type ResolvedAlwaysRetryPolicy {
+    pub mode Str
+    pub initial_delay_ms f64
+    pub max_delay_ms f64
+    pub jitter_ratio f64
+}
+
+/// Resolved retry policy union carrier (`ResolvedRetryPolicy`).
+pub type ResolvedRetryPolicy {
+    pub raw JsVal
+}
+
+var _default_codes_box List<JsVal> = List<JsVal>.new()
+
+fn default_retryable_codes() JsVal {
+    if _default_codes_box.len() == 0 {
+        var arr = JsVal.of_array()
+        arr.arr_push(JsVal.of_str(EMPTY_RESPONSE_CODE))
+        arr.arr_push(JsVal.of_str("RATE_LIMIT"))
+        arr.arr_push(JsVal.of_str("SERVER"))
+        arr.arr_push(JsVal.of_str("TIMEOUT"))
+        arr.arr_push(JsVal.of_str("TRANSPORT"))
+        var _fa = arr.freeze()
+        _default_codes_box.push(arr.move)
+    }
+    return _default_codes_box.get(0).share()
+}
+
+fn clone_default_codes_array() JsVal {
+    var src = default_retryable_codes()
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < src.arr_len() {
+        arr.arr_push(src.arr_get(i))
+        i = i + 1
+    }
+    return arr.move
+}
+
+/// Build the Cordis Schemastery `RetryPolicySchema` (`normal | always`).
+pub fn retry_policy_schema() Schema {
+    var max_delay_f64 = MAX_TIMER_DELAY_F64
+    var min_val_f64 = min_positive_f64()
+    var init_s = schema_number().min_f64(min_val_f64).max_f64(max_delay_f64).default_val(JsVal.of_float(DEFAULT_INITIAL_DELAY_MS))
+    var max_s = schema_number().min_f64(min_val_f64).max_f64(max_delay_f64).default_val(JsVal.of_float(DEFAULT_MAX_DELAY_MS))
+    var jitter_s = schema_number().min_f64(0.0d).max_f64(1.0d).default_val(JsVal.of_float(DEFAULT_JITTER_RATIO))
+    var backoff_dict = JsVal.of_object()
+    backoff_dict.set_str("initialDelayMs", init_s.raw.share())
+    backoff_dict.set_str("maxDelayMs", max_s.raw.share())
+    backoff_dict.set_str("jitterRatio", jitter_s.raw.share())
+    var backoff_s = schema_object(backoff_dict)
+
+    var code_branches List<JsVal> = List<JsVal>.new()
+    var choices = retry_code_choices()
+    var ci = 0
+    while ci < choices.arr_len() {
+        var cs = schema_const(choices.arr_get(ci))
+        code_branches.push(cs.raw.share())
+        ci = ci + 1
+    }
+    var custom_s = schema_string().min_f64(1.0d)
+    code_branches.push(custom_s.raw.share())
+    var code_item_s = schema_union(code_branches)
+    var codes_s = schema_array(code_item_s.raw.share()).min_f64(1.0d).default_val(clone_default_codes_array())
+
+    var normal_dict = JsVal.of_object()
+    normal_dict.set_str("mode", schema_const(JsVal.of_str("normal")).required_default().raw.share())
+    normal_dict.set_str("maxRetries", schema_number().step_f64(1.0d).min_f64(0.0d).max_f64(MAX_SAFE_INT_F64).default_val(JsVal.of_int(DEFAULT_MAX_RETRIES)).raw.share())
+    normal_dict.set_str("retryableCodes", codes_s.raw.share())
+    normal_dict.set_str("backoff", backoff_s.raw.share())
+    var normal_s = schema_object(normal_dict)
+
+    var always_dict = JsVal.of_object()
+    always_dict.set_str("mode", schema_const(JsVal.of_str("always")).required_default().raw.share())
+    always_dict.set_str("backoff", backoff_s.raw.share())
+    var always_s = schema_object(always_dict)
+
+    var branches List<JsVal> = List<JsVal>.new()
+    branches.push(normal_s.raw.share())
+    branches.push(always_s.raw.share())
+    return schema_union(branches)
+}
+
+fn is_allowed_policy_key(k Str) bool {
+    return k == "mode" || k == "maxRetries" || k == "retryableCodes" || k == "backoff"
+}
+
+fn is_allowed_backoff_key(k Str) bool {
+    return k == "initialDelayMs" || k == "maxDelayMs" || k == "jitterRatio"
+}
+
+fn validate_policy_keys(value JsVal, path Str) void {
+    var keys = value.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var ks = keys.get(i).str_key.clone()
+            var ok_k = is_allowed_policy_key(ks.clone())
+            if !ok_k {
+                throw_js_val(new_error_with_stack(path + ": unknown key \"" + ks + "\"", ""))
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn validate_backoff_keys(value JsVal, path Str) void {
+    var keys = value.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var ks = keys.get(i).str_key.clone()
+            var ok_k = is_allowed_backoff_key(ks.clone())
+            if !ok_k {
+                throw_js_val(new_error_with_stack(path + ": unknown key \"" + ks + "\"", ""))
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn extract_finite_f64(v JsVal) JsVal {
+    var t = v.tag()
+    if t == TAG_INT { return JsVal.of_float(v.as_int().to(f64)) }
+    if t == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv != fv { return JsVal.of_undefined() }
+        return JsVal.of_float(fv)
+    }
+    if t == TAG_NEG_ZERO { return JsVal.of_float(0.0d) }
+    return JsVal.of_undefined()
+}
+
+fn is_non_negative_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        var iv = v.as_int()
+        return iv >= 0 && iv.to(f64) <= MAX_SAFE_INT_F64
+    }
+    if t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv != fv { return false }
+        if fv < 0.0d || fv > MAX_SAFE_INT_F64 { return false }
+        var iv = fv.to(i64)
+        return iv.to(f64) == fv
+    }
+    return false
+}
+
+fn resolve_backoff(config JsVal, path Str) ResolvedRetryBackoff {
+    var init_ms = DEFAULT_INITIAL_DELAY_MS
+    var max_ms = DEFAULT_MAX_DELAY_MS
+    var jitter = DEFAULT_JITTER_RATIO
+    var max_delay_f64 = MAX_TIMER_DELAY_F64
+
+    if config.tag() != TAG_UNDEFINED {
+        validate_backoff_keys(config.share(), path)
+        var iv = proxy_get(config.share(), JsKey.str("initialDelayMs"), config.share())
+        if iv.tag() != TAG_UNDEFINED {
+            var fin = extract_finite_f64(iv)
+            if fin.tag() == TAG_UNDEFINED {
+                throw_js_val(new_error_with_stack(path + ".initialDelayMs must be a positive finite number no greater than " + "2147483647", ""))
+            }
+            init_ms = fin.as_f64()
+        }
+        var mv = proxy_get(config.share(), JsKey.str("maxDelayMs"), config.share())
+        if mv.tag() != TAG_UNDEFINED {
+            var fin = extract_finite_f64(mv)
+            if fin.tag() == TAG_UNDEFINED {
+                throw_js_val(new_error_with_stack(path + ".maxDelayMs must be a positive finite number no greater than " + "2147483647", ""))
+            }
+            max_ms = fin.as_f64()
+        }
+        var jv = proxy_get(config.share(), JsKey.str("jitterRatio"), config.share())
+        if jv.tag() != TAG_UNDEFINED {
+            var fin = extract_finite_f64(jv)
+            if fin.tag() == TAG_UNDEFINED {
+                throw_js_val(new_error_with_stack(path + ".jitterRatio must be between 0 and 1", ""))
+            }
+            jitter = fin.as_f64()
+        }
+    }
+
+    if init_ms <= 0.0d || init_ms > max_delay_f64 {
+        throw_js_val(new_error_with_stack(path + ".initialDelayMs must be a positive finite number no greater than " + "2147483647", ""))
+    }
+    if max_ms <= 0.0d || max_ms > max_delay_f64 {
+        throw_js_val(new_error_with_stack(path + ".maxDelayMs must be a positive finite number no greater than " + "2147483647", ""))
+    }
+    if init_ms > max_ms {
+        throw_js_val(new_error_with_stack(path + ".initialDelayMs must be less than or equal to maxDelayMs", ""))
+    }
+    if jitter < 0.0d || jitter > 1.0d {
+        throw_js_val(new_error_with_stack(path + ".jitterRatio must be between 0 and 1", ""))
+    }
+    return ResolvedRetryBackoff {
+        initial_delay_ms: init_ms,
+        max_delay_ms: max_ms,
+        jitter_ratio: jitter
+    }
+}
+
+fn num_js_val(fv f64) JsVal {
+    var iv = fv.to(i64)
+    if iv.to(f64) == fv && iv >= -2147483648i64 && iv <= 2147483647i64 {
+        return JsVal.of_int(iv.to(int))
+    }
+    return JsVal.of_float(fv)
+}
+
+/// Validate, default, and detach one provider-owned retry policy (`resolveRetryPolicy`).
+pub fn resolve_retry_policy(config JsVal, path Str) JsVal {
+    if config.tag() == TAG_UNDEFINED {
+        var b = resolve_backoff(JsVal.of_undefined(), path + ".backoff")
+        var out = JsVal.of_object()
+        out.set_str("mode", JsVal.of_str("normal"))
+        out.set_str("maxRetries", JsVal.of_int(DEFAULT_MAX_RETRIES))
+        out.set_str("retryableCodes", default_retryable_codes())
+        out.set_str("initialDelayMs", num_js_val(b.initial_delay_ms))
+        out.set_str("maxDelayMs", num_js_val(b.max_delay_ms))
+        out.set_str("jitterRatio", num_js_val(b.jitter_ratio))
+        var _f = out.freeze()
+        return out.move
+    }
+    var mode_v = proxy_get(config.share(), JsKey.str("mode"), config.share())
+    if mode_v.tag() == TAG_STR && mode_v.as_str() == "normal" {
+        validate_policy_keys(config.share(), path)
+        var max_retries = DEFAULT_MAX_RETRIES
+        var mr_v = proxy_get(config.share(), JsKey.str("maxRetries"), config.share())
+        if mr_v.tag() != TAG_UNDEFINED {
+            var ok_mr = is_non_negative_safe_int(mr_v.share())
+            if !ok_mr {
+                throw_js_val(new_error_with_stack(path + ".maxRetries must be a non-negative safe integer", ""))
+            }
+            if mr_v.tag() == TAG_INT {
+                max_retries = mr_v.as_int()
+            } else if mr_v.tag() == TAG_NEG_ZERO {
+                max_retries = 0
+            } else {
+                max_retries = mr_v.as_f64().to(int)
+            }
+        }
+        var codes_src = clone_default_codes_array()
+        var rc_v = proxy_get(config.share(), JsKey.str("retryableCodes"), config.share())
+        if rc_v.tag() != TAG_UNDEFINED {
+            codes_src = rc_v.share()
+        }
+        if codes_src.tag() != TAG_ARRAY {
+            throw_js_val(new_error_with_stack(path + ".retryableCodes must contain only non-empty strings", ""))
+        }
+        var clen = codes_src.arr_len()
+        if clen == 0 {
+            throw_js_val(new_error_with_stack(path + ".retryableCodes must not be empty", ""))
+        }
+        var detached = JsVal.of_array()
+        var seen List<Str> = List<Str>.new()
+        var i = 0
+        while i < clen {
+            var item = codes_src.arr_get(i)
+            if item.tag() != TAG_STR || item.as_str().len() == 0 {
+                throw_js_val(new_error_with_stack(path + ".retryableCodes must contain only non-empty strings", ""))
+            }
+            var s = item.as_str()
+            var j = 0
+            while j < seen.len() {
+                if seen.get(j).clone() == s {
+                    throw_js_val(new_error_with_stack(path + ".retryableCodes must not contain duplicates", ""))
+                }
+                j = j + 1
+            }
+            seen.push(s.clone())
+            detached.arr_push(JsVal.of_str(s.move))
+            i = i + 1
+        }
+        var _fd = detached.freeze()
+        var b = resolve_backoff(proxy_get(config.share(), JsKey.str("backoff"), config.share()), path + ".backoff")
+        var out = JsVal.of_object()
+        out.set_str("mode", JsVal.of_str("normal"))
+        out.set_str("maxRetries", JsVal.of_int(max_retries))
+        out.set_str("retryableCodes", detached.move)
+        out.set_str("initialDelayMs", num_js_val(b.initial_delay_ms))
+        out.set_str("maxDelayMs", num_js_val(b.max_delay_ms))
+        out.set_str("jitterRatio", num_js_val(b.jitter_ratio))
+        var _fo = out.freeze()
+        return out.move
+    }
+    if mode_v.tag() == TAG_STR && mode_v.as_str() == "always" {
+        validate_policy_keys(config.share(), path)
+        var b = resolve_backoff(proxy_get(config.share(), JsKey.str("backoff"), config.share()), path + ".backoff")
+        var out = JsVal.of_object()
+        out.set_str("mode", JsVal.of_str("always"))
+        out.set_str("initialDelayMs", num_js_val(b.initial_delay_ms))
+        out.set_str("maxDelayMs", num_js_val(b.max_delay_ms))
+        out.set_str("jitterRatio", num_js_val(b.jitter_ratio))
+        var _fo = out.freeze()
+        return out.move
+    }
+    throw_js_val(new_error_with_stack(path + ".mode must be \"normal\" or \"always\"", ""))
+    return JsVal.of_undefined()
+}
