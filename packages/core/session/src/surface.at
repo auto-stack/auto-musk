@@ -1,0 +1,1121 @@
+// Pure Auto `@deepseek-ai/dsh-session/surface` mirrored from
+// `packages/core/session/src/surface.ts`
+// (blob 7a13bc1d7c1c87bae96a52ed7b160f8d6a635e3c) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+use known_event_types.is_known_session_event_type
+use known_event_types.is_message_projection_event_type
+use types.i64_to_js_val
+use types.is_non_neg_safe_int_no_neg_zero
+use types.js_val_to_diag_str
+use types.safe_int_to_i64
+use types.session_log_offset
+use types.session_seq
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+/// Type marker for `SessionMessageProjectionContext`.
+pub type SessionMessageProjectionContext {
+    pub value JsVal
+}
+
+/// Type marker for `SessionMessageProjection`.
+pub type SessionMessageProjection {
+    pub value JsVal
+}
+
+/// Type marker for `SurfaceFoldReplacement`.
+pub type SurfaceFoldReplacement {
+    pub value JsVal
+}
+
+/// Type marker for `SurfaceFoldResult`.
+pub type SurfaceFoldResult {
+    pub value JsVal
+}
+
+/// Type marker for `SessionSurface`.
+pub type SessionSurface {
+    pub value JsVal
+}
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn is_record(value JsVal) bool {
+    return value.tag() == TAG_OBJECT
+}
+
+fn is_event_seq(value JsVal) bool {
+    return is_non_neg_safe_int_no_neg_zero(value)
+}
+
+fn seq_key_str(seq i64) Str {
+    return js_number_to_string(seq.to(f64))
+}
+
+fn join_i64_csv(vals List<i64>) Str {
+    var out = ""
+    var i = 0
+    while i < vals.len() {
+        if i > 0 {
+            out = out + ", "
+        }
+        out = out + seq_key_str(vals.get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn copy_obj_shallow(obj JsVal) JsVal {
+    var out = JsVal.of_object()
+    if !is_record(obj.share()) {
+        return out
+    }
+    var ks = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        out.set_str(k.clone(), obj.get_str(k))
+        i = i + 1
+    }
+    return out
+}
+
+/// Whether an event type can join the model-visible surface (`isSurfaceEligibleType`).
+pub fn is_surface_eligible_type(event_type Str) bool {
+    return event_type == "system/message" || event_type == "developer/message" || event_type == "user/message" || event_type == "assistant/message" || event_type == "tool/result"
+}
+
+/// Narrow an event to a surface-eligible event carrying its required marker (`isSurfaceEvent`).
+pub fn is_surface_event(event JsVal) bool {
+    var ty_v = gp(event.share(), "type")
+    if ty_v.tag() != TAG_STR {
+        return false
+    }
+    if !is_surface_eligible_type(ty_v.as_str()) {
+        return false
+    }
+    var op = gp(event, "surfaceOp")
+    return op.tag() != TAG_UNDEFINED
+}
+
+/// Narrow an event to an append-origin surface event (`isAppendSurfaceEvent`).
+pub fn is_append_surface_event(event JsVal) bool {
+    if !is_surface_event(event.share()) {
+        return false
+    }
+    var op = gp(event, "surfaceOp")
+    return op.tag() == TAG_STR && op.as_str() == "append"
+}
+
+/// Narrow an event to a surface replacement (`isReplacementSurfaceEvent`).
+pub fn is_replacement_surface_event(event JsVal) bool {
+    if !is_surface_event(event.share()) {
+        return false
+    }
+    var op = gp(event, "surfaceOp")
+    if op.tag() == TAG_STR && op.as_str() == "append" {
+        return false
+    }
+    return true
+}
+
+/// Project a single event into the LLM message it derives to, or `null` (`deriveEventMessage`).
+pub fn derive_event_message(event JsVal, projected_messages JsVal) JsVal {
+    if projected_messages.tag() == TAG_OBJECT {
+        var seq_v = gp(event.share(), "seq")
+        if is_event_seq(seq_v.share()) {
+            var k = seq_key_str(safe_int_to_i64(seq_v))
+            if projected_messages.has_own(JsKey.str(k.clone())) {
+                return projected_messages.get_str(k)
+            }
+        }
+    }
+    var ty_v = gp(event.share(), "type")
+    if ty_v.tag() != TAG_STR {
+        return JsVal.of_null()
+    }
+    var ty = ty_v.as_str()
+    if ty == "user/message" {
+        return gp(event, "data")
+    }
+    if ty == "system/message" || ty == "developer/message" || ty == "assistant/message" {
+        var data = gp(event, "data")
+        var msg = gp(data, "message")
+        var content = gp(msg.share(), "content")
+        if content.tag() == TAG_ARRAY && content.arr_len() == 0 {
+            return JsVal.of_null()
+        }
+        return msg
+    }
+    if ty == "tool/result" {
+        return gp(gp(event, "data"), "message")
+    }
+    return JsVal.of_null()
+}
+
+/// Reject noncanonical request-header fields, developer roles/content, and contradictory tool failure metadata.
+pub fn validate_session_event_data(event JsVal, subject Str) void {
+    var ty_v = gp(event.share(), "type")
+    var ty = ""
+    if ty_v.tag() == TAG_STR {
+        ty = ty_v.as_str()
+    }
+    var data = gp(event, "data")
+    if is_surface_eligible_type(ty.clone()) && is_record(data.share()) {
+        var message = data.share()
+        if ty != "user/message" {
+            message = gp(data.share(), "message")
+        }
+        if is_record(message.share()) {
+            var role_v = gp(message.share(), "role")
+            var is_dev_role = role_v.tag() == TAG_STR && role_v.as_str() == "developer"
+            var is_dev_ev = ty == "developer/message"
+            if is_dev_ev != is_dev_role {
+                throw_plain_error("Error", subject + " developer/message and developer role must occur together")
+            }
+            var content = gp(message, "content")
+            if !is_dev_role && content.tag() == TAG_ARRAY {
+                var i = 0
+                while i < content.arr_len() {
+                    var blk = content.arr_get(i)
+                    if is_record(blk.share()) {
+                        var bt = gp(blk, "type")
+                        if bt.tag() == TAG_STR && (bt.as_str() == "tool-addition" || bt.as_str() == "tool-removal") {
+                            throw_plain_error("Error", subject + " tool-change blocks require developer role")
+                        }
+                    }
+                    i = i + 1
+                }
+            }
+            if is_dev_ev && content.tag() == TAG_ARRAY {
+                var has_additions = false
+                var j = 0
+                while j < content.arr_len() {
+                    var b2 = content.arr_get(j)
+                    if is_record(b2.share()) {
+                        var bt2 = gp(b2.share(), "type")
+                        if bt2.tag() == TAG_STR && (bt2.as_str() == "tool-addition" || bt2.as_str() == "tool-removal") {
+                            var bts = bt2.as_str()
+                            var tn = gp(b2.share(), "toolName")
+                            if tn.tag() != TAG_STR || tn.as_str().len() == 0 {
+                                throw_plain_error("Error", subject + " " + bts + " requires a nonempty toolName")
+                            }
+                            if bts == "tool-addition" {
+                                has_additions = true
+                                if b2.has_own(JsKey.str("tool")) {
+                                    throw_plain_error("Error", subject + " tool-addition must omit inline tool definitions")
+                                }
+                            }
+                        }
+                    }
+                    j = j + 1
+                }
+                var bad_hdr_seq = false
+                if has_additions {
+                    if !is_event_seq(gp(data.share(), "headerSeq")) {
+                        bad_hdr_seq = true
+                    }
+                } else {
+                    if data.has_own(JsKey.str("headerSeq")) {
+                        bad_hdr_seq = true
+                    }
+                }
+                if bad_hdr_seq {
+                    throw_plain_error("Error", subject + " requires headerSeq exactly when tool additions are present")
+                }
+            }
+        }
+    }
+    if ty == "request/header" {
+        if !is_record(data.share()) {
+            throw_plain_error("Error", subject + " data must be an object")
+        }
+        var header = gp(data, "header")
+        if !is_record(header.share()) {
+            throw_plain_error("Error", subject + " header must be an object")
+        }
+        if header.has_own(JsKey.str("system")) {
+            throw_plain_error("Error", subject + " must omit header.system; use system/message")
+        }
+        var tools = gp(header.share(), "tools")
+        if tools.tag() == TAG_ARRAY && tools.arr_len() == 0 {
+            throw_plain_error("Error", subject + " must omit empty tools")
+        }
+        var defaults = gp(header, "adapterDefaults")
+        if is_record(defaults.share()) && defaults.own_enumerable_string_keys().len() == 0 {
+            throw_plain_error("Error", subject + " must omit empty adapterDefaults")
+        }
+    } else if ty == "tool/result" {
+        if !is_record(data.share()) {
+            throw_plain_error("Error", subject + " data must be an object")
+        }
+        var err_v = gp(data.share(), "error")
+        if err_v.tag() != TAG_UNDEFINED {
+            var msg_v = gp(data, "message")
+            var is_err = false
+            if is_record(msg_v.share()) {
+                var ie = gp(msg_v, "isError")
+                is_err = ie.tag() == TAG_BOOL && ie.as_bool()
+            }
+            if !is_err {
+                throw_plain_error("Error", subject + " error requires message.isError === true")
+            }
+        }
+    }
+}
+
+fn is_replace_op(value JsVal) bool {
+    if !is_record(value.share()) {
+        return false
+    }
+    var ks = value.own_enumerable_string_keys()
+    if ks.len() != 3 {
+        return false
+    }
+    if !value.has_own(JsKey.str("op")) || !value.has_own(JsKey.str("startSeq")) || !value.has_own(JsKey.str("endSeq")) {
+        return false
+    }
+    var op_v = value.get_str("op")
+    if op_v.tag() != TAG_STR || op_v.as_str() != "replace" {
+        return false
+    }
+    if !is_event_seq(value.get_str("startSeq")) {
+        return false
+    }
+    return is_event_seq(value.get_str("endSeq"))
+}
+
+fn surface_op_of(event JsVal) JsVal {
+    var ty_v = gp(event.share(), "type")
+    var ty = ""
+    if ty_v.tag() == TAG_STR {
+        ty = ty_v.as_str()
+    }
+    if !is_surface_eligible_type(ty.clone()) {
+        var ign = gp(event.share(), "ignorable")
+        if !is_known_session_event_type(ty.clone()) && ign.tag() == TAG_BOOL && ign.as_bool() {
+            return JsVal.of_undefined()
+        }
+        if gp(event.share(), "surfaceOp").tag() != TAG_UNDEFINED {
+            throw_plain_error("Error", "session event \"" + ty + "\" is not surface-eligible and cannot carry surfaceOp")
+        }
+        if gp(event, "sourceEventSeqs").tag() != TAG_UNDEFINED {
+            throw_plain_error("Error", "session event \"" + ty + "\" is not surface-eligible and cannot carry sourceEventSeqs")
+        }
+        return JsVal.of_undefined()
+    }
+    var op = gp(event, "surfaceOp")
+    if op.tag() == TAG_UNDEFINED {
+        throw_plain_error("Error", "session event \"" + ty + "\" is surface-eligible and requires a surfaceOp marker")
+    }
+    if op.tag() == TAG_STR && op.as_str() == "append" {
+        return op
+    }
+    if !is_record(op.share()) {
+        throw_plain_error("Error", "session event \"" + ty + "\" carries an invalid surfaceOp")
+    }
+    if !is_replace_op(op.share()) {
+        throw_plain_error("Error", "session event \"" + ty + "\" carries an invalid replace surfaceOp")
+    }
+    return op
+}
+
+fn has_i64(xs List<i64>, target i64) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn assert_source_event_references(event JsVal, shadowed_seqs List<i64>) void {
+    var ty_v = gp(event.share(), "type")
+    var ty = ""
+    if ty_v.tag() == TAG_STR {
+        ty = ty_v.as_str()
+    }
+    var ev_seq_v = gp(event.share(), "seq")
+    var ev_seq = safe_int_to_i64(ev_seq_v.share())
+    var raw = gp(event, "sourceEventSeqs")
+    if ty == "assistant/message" && raw.tag() != TAG_UNDEFINED {
+        throw_plain_error("Error", "assistant/message embeds its source stream and cannot carry sourceEventSeqs")
+    }
+    var sources = List<i64>.new()
+    if raw.tag() != TAG_UNDEFINED {
+        if raw.tag() != TAG_ARRAY {
+            throw_plain_error("Error", "sourceEventSeqs on event at seq " + js_val_to_diag_str(ev_seq_v) + " must be an array when present")
+        }
+        var rlen = raw.arr_len()
+        if rlen == 0 {
+            throw_plain_error("Error", "sourceEventSeqs must not be empty")
+        }
+        var has_non_earlier = false
+        var non_earlier i64 = 0i64
+        var i = 0
+        while i < rlen {
+            if !raw.arr_has_slot(i) {
+                throw_plain_error("Error", "session event \"" + ty + "\" sourceEventSeqs must densely contain non-negative safe integers")
+            }
+            var src = raw.arr_get(i)
+            if !is_event_seq(src.share()) {
+                throw_plain_error("Error", "session event \"" + ty + "\" sourceEventSeqs must densely contain non-negative safe integers")
+            }
+            var s_i64 = safe_int_to_i64(src)
+            if !has_i64(sources, s_i64) {
+                sources.push(s_i64)
+            }
+            if !has_non_earlier && s_i64 >= ev_seq {
+                has_non_earlier = true
+                non_earlier = s_i64
+            }
+            i = i + 1
+        }
+        if sources.len() != rlen {
+            throw_plain_error("Error", "sourceEventSeqs must not contain duplicates")
+        }
+        if has_non_earlier {
+            throw_plain_error("Error", "sourceEventSeqs must reference earlier events: " + seq_key_str(non_earlier) + " >= current seq " + js_val_to_diag_str(ev_seq_v))
+        }
+    }
+    var missing = List<i64>.new()
+    var j = 0
+    while j < shadowed_seqs.len() {
+        var sq = shadowed_seqs.get(j)
+        if !has_i64(sources, sq) {
+            missing.push(sq)
+        }
+        j = j + 1
+    }
+    if missing.len() > 0 {
+        throw_plain_error("Error", "surface replace: sourceEventSeqs must include every shadowed surface node; missing " + join_i64_csv(missing))
+    }
+}
+
+fn read_window_event(events JsVal, candidates JsVal, base_seq i64, seq i64) JsVal {
+    var idx_i64 = seq - base_seq
+    if idx_i64 < 0i64 {
+        return JsVal.of_undefined()
+    }
+    var idx = idx_i64.to(int)
+    var elen = events.arr_len()
+    if idx < elen {
+        return events.arr_get(idx)
+    }
+    if candidates.tag() == TAG_ARRAY {
+        var cidx = idx - elen
+        if cidx >= 0 && cidx < candidates.arr_len() {
+            return candidates.arr_get(cidx)
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn assert_developer_header(event JsVal, events JsVal, candidates JsVal, base_seq i64) void {
+    var ty_v = gp(event.share(), "type")
+    if ty_v.tag() != TAG_STR || ty_v.as_str() != "developer/message" {
+        return
+    }
+    var ev_seq_v = gp(event.share(), "seq")
+    var ev_seq = safe_int_to_i64(ev_seq_v.share())
+    validate_session_event_data(event.share(), "developer/message at seq " + js_val_to_diag_str(ev_seq_v))
+    var data = gp(event, "data")
+    var hseq_v = gp(data.share(), "headerSeq")
+    if hseq_v.tag() == TAG_UNDEFINED {
+        return
+    }
+    var hseq = safe_int_to_i64(hseq_v.share())
+    var h_ev = read_window_event(events, candidates, base_seq, hseq)
+    var h_ty = gp(h_ev.share(), "type")
+    if hseq >= ev_seq || h_ty.tag() != TAG_STR || h_ty.as_str() != "request/header" {
+        throw_plain_error("Error", "developer/message headerSeq must reference an earlier request/header")
+    }
+    var tools = gp(gp(gp(h_ev, "data"), "header"), "tools")
+    var content = gp(gp(data, "message"), "content")
+    if content.tag() != TAG_ARRAY {
+        return
+    }
+    var i = 0
+    while i < content.arr_len() {
+        var blk = content.arr_get(i)
+        var bt = gp(blk.share(), "type")
+        if bt.tag() == TAG_STR && bt.as_str() == "tool-addition" {
+            var tname = gp(blk, "toolName").as_str()
+            var matches = JsVal.of_array()
+            if tools.tag() == TAG_ARRAY {
+                var j = 0
+                while j < tools.arr_len() {
+                    var cand = tools.arr_get(j)
+                    var cn = gp(cand.share(), "name")
+                    if cn.tag() == TAG_STR && cn.as_str() == tname {
+                        matches.arr_push(cand.move)
+                    }
+                    j = j + 1
+                }
+            }
+            if matches.arr_len() != 1 {
+                throw_plain_error("Error", "developer/message tool-addition \"" + tname + "\" must name exactly one tool in headerSeq " + seq_key_str(hseq))
+            }
+            var def = matches.arr_get(0)
+            var desc_v = gp(def.share(), "description")
+            var params_v = gp(def.share(), "parameters")
+            if desc_v.tag() != TAG_STR || !is_record(params_v) {
+                throw_plain_error("Error", "developer/message tool-addition \"" + tname + "\" requires a complete tool definition in headerSeq " + seq_key_str(hseq))
+            }
+            if def.has_own(JsKey.str("deferLoading")) {
+                var dl = def.get_str("deferLoading")
+                if dl.tag() != TAG_BOOL || !dl.as_bool() {
+                    throw_plain_error("Error", "developer/message referenced tool deferLoading must be true when present")
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+/// Validate one event's surface metadata without checking log/surface membership (`validateSurfaceMetadata`).
+pub fn validate_surface_metadata(event JsVal) JsVal {
+    var op = surface_op_of(event.share())
+    if op.tag() != TAG_UNDEFINED {
+        var is_app = op.tag() == TAG_STR && op.as_str() == "append"
+        if !is_app {
+            var ev_seq_v = gp(event.share(), "seq")
+            var ev_seq = safe_int_to_i64(ev_seq_v.share())
+            var start_seq = safe_int_to_i64(gp(op.share(), "startSeq"))
+            var end_seq = safe_int_to_i64(gp(op.share(), "endSeq"))
+            if start_seq >= ev_seq || end_seq >= ev_seq {
+                throw_plain_error("Error", "surface replace at seq " + js_val_to_diag_str(ev_seq_v) + ": startSeq and endSeq must reference earlier events")
+            }
+        }
+        var empty_shadowed = List<i64>.new()
+        assert_source_event_references(event, empty_shadowed)
+    }
+    return op
+}
+
+fn is_json_num_tag(t int) bool {
+    return t == TAG_INT || t == TAG_NEG_ZERO || t == TAG_FLOAT
+}
+
+fn json_num_eq(a JsVal, b JsVal) bool {
+    var af = a.as_f64()
+    var bf = b.as_f64()
+    return af == bf
+}
+
+/// Browser-safe deep structural JSON equality (`isDeepEqualJson`).
+fn is_deep_equal_json(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == TAG_UNDEFINED && tb == TAG_UNDEFINED {
+        return true
+    }
+    if ta == TAG_NULL && tb == TAG_NULL {
+        return true
+    }
+    if ta == TAG_BOOL && tb == TAG_BOOL {
+        return a.as_bool() == b.as_bool()
+    }
+    if ta == TAG_STR && tb == TAG_STR {
+        return a.as_str() == b.as_str()
+    }
+    if is_json_num_tag(ta) && is_json_num_tag(tb) {
+        return json_num_eq(a, b)
+    }
+    if ta == TAG_ARRAY || tb == TAG_ARRAY {
+        if ta != TAG_ARRAY || tb != TAG_ARRAY {
+            return false
+        }
+        var n = a.arr_len()
+        if n != b.arr_len() {
+            return false
+        }
+        var i = 0
+        while i < n {
+            if !is_deep_equal_json(a.arr_get(i), b.arr_get(i)) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+    if ta != TAG_OBJECT || tb != TAG_OBJECT {
+        return a.weak_identity_key() != 0 && a.weak_identity_key() == b.weak_identity_key()
+    }
+    if a.weak_identity_key() != 0 && a.weak_identity_key() == b.weak_identity_key() {
+        return true
+    }
+    var a_keys = a.own_enumerable_string_keys()
+    var b_keys = b.own_enumerable_string_keys()
+    if a_keys.len() != b_keys.len() {
+        return false
+    }
+    var j = 0
+    while j < a_keys.len() {
+        var k = a_keys.get(j).clone()
+        if !b.has_own(JsKey.str(k.clone())) {
+            return false
+        }
+        if !is_deep_equal_json(a.get_str(k.clone()), b.get_str(k)) {
+            return false
+        }
+        j = j + 1
+    }
+    return true
+}
+
+fn find_node_idx(nodes JsVal, target i64) int {
+    var i = 0
+    while i < nodes.arr_len() {
+        if safe_int_to_i64(nodes.arr_get(i)) == target {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn replacement_range(state JsVal, op JsVal) JsVal {
+    var nodes = gp(state, "nodes")
+    var start_v = gp(op.share(), "startSeq")
+    var end_v = gp(op, "endSeq")
+    var start_i64 = safe_int_to_i64(start_v.share())
+    var end_i64 = safe_int_to_i64(end_v.share())
+    var start_idx = find_node_idx(nodes.share(), start_i64)
+    if start_idx == -1 {
+        throw_plain_error("Error", "surface replace: start seq " + js_val_to_diag_str(start_v) + " not found in surface")
+    }
+    var end_idx = find_node_idx(nodes.share(), end_i64)
+    if end_idx == -1 {
+        throw_plain_error("Error", "surface replace: end seq " + js_val_to_diag_str(end_v) + " not found in surface")
+    }
+    if start_idx > end_idx {
+        throw_plain_error("Error", "surface replace: start seq " + js_val_to_diag_str(start_v) + " (index " + js_number_to_string(start_idx.to(f64)) + ") is after end seq " + js_val_to_diag_str(end_v) + " (index " + js_number_to_string(end_idx.to(f64)) + ")")
+    }
+    var shadowed = JsVal.of_array()
+    var i = start_idx
+    while i <= end_idx {
+        shadowed.arr_push(nodes.arr_get(i))
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("startIdx", JsVal.of_int(start_idx))
+    out.set_str("endIdx", JsVal.of_int(end_idx))
+    out.set_str("shadowedSeqs", shadowed)
+    return out
+}
+
+fn assert_tool_result_rewrite(event JsVal, shadowed_seqs List<i64>, events JsVal, candidates JsVal, base_seq i64) void {
+    var ty_v = gp(event.share(), "type")
+    if ty_v.tag() != TAG_STR || ty_v.as_str() != "tool/result" {
+        return
+    }
+    if shadowed_seqs.len() != 1 {
+        throw_plain_error("Error", "tool/result surface replacement must rewrite exactly one current node")
+    }
+    var orig = read_window_event(events, candidates, base_seq, shadowed_seqs.get(0))
+    var o_ty = gp(orig.share(), "type")
+    if o_ty.tag() != TAG_STR || o_ty.as_str() != "tool/result" {
+        throw_plain_error("Error", "tool/result surface replacement must target a current tool/result")
+    }
+    var orig_data = gp(orig, "data")
+    var rep_data = gp(event, "data")
+    var orig_rest = copy_obj_shallow(orig_data.share())
+    var rep_rest = copy_obj_shallow(rep_data.share())
+    var orig_msg = copy_obj_shallow(gp(orig_data, "message"))
+    orig_msg.set_str("content", JsVal.of_null())
+    var rep_msg = copy_obj_shallow(gp(rep_data, "message"))
+    rep_msg.set_str("content", JsVal.of_null())
+    orig_rest.set_str("message", orig_msg)
+    rep_rest.set_str("message", rep_msg)
+    if !is_deep_equal_json(orig_rest, rep_rest) {
+        throw_plain_error("Error", "tool/result surface replacement may change only content")
+    }
+}
+
+fn assert_system_head_rewrite(event JsVal, state JsVal, start_idx int, shadowed_seqs List<i64>, events JsVal, candidates JsVal, base_seq i64) void {
+    if start_idx != 0 {
+        return
+    }
+    var nodes = gp(state, "nodes")
+    if nodes.arr_len() == 0 {
+        return
+    }
+    var head_seq = safe_int_to_i64(nodes.arr_get(0))
+    var head = read_window_event(events, candidates, base_seq, head_seq)
+    var h_ty = gp(head, "type")
+    if h_ty.tag() != TAG_STR || h_ty.as_str() != "system/message" {
+        return
+    }
+    var ev_ty = gp(event, "type")
+    if ev_ty.tag() != TAG_STR || ev_ty.as_str() != "system/message" || shadowed_seqs.len() != 1 {
+        throw_plain_error("Error", "surface replace: node 0 holds the system prompt and may be rewritten only by a system/message over exactly that node")
+    }
+}
+
+fn create_fold_state() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("nodes", JsVal.of_array())
+    st.set_str("replaceGeneration", JsVal.of_int(0))
+    st.set_str("contentGeneration", JsVal.of_int(0))
+    st.set_str("projectedMessages", JsVal.of_object())
+    st.set_str("projections", JsVal.of_array())
+    return st
+}
+
+fn clone_fold_state(src JsVal) JsVal {
+    var nodes_src = gp(src.share(), "nodes")
+    var nodes = JsVal.of_array()
+    var i = 0
+    while i < nodes_src.arr_len() {
+        nodes.arr_push(nodes_src.arr_get(i))
+        i = i + 1
+    }
+    var projs_src = gp(src.share(), "projections")
+    var projs = JsVal.of_array()
+    var j = 0
+    while j < projs_src.arr_len() {
+        projs.arr_push(projs_src.arr_get(j))
+        j = j + 1
+    }
+    var st = JsVal.of_object()
+    st.set_str("nodes", nodes)
+    st.set_str("replaceGeneration", gp(src.share(), "replaceGeneration"))
+    st.set_str("contentGeneration", gp(src.share(), "contentGeneration"))
+    st.set_str("projectedMessages", copy_obj_shallow(gp(src, "projectedMessages")))
+    st.set_str("projections", projs)
+    return st
+}
+
+fn make_proj_events_val(events JsVal, candidates JsVal) JsVal {
+    if candidates.tag() != TAG_ARRAY {
+        return events
+    }
+    var merged = JsVal.of_array()
+    var i = 0
+    while i < events.arr_len() {
+        merged.arr_push(events.arr_get(i))
+        i = i + 1
+    }
+    var j = 0
+    while j < candidates.arr_len() {
+        merged.arr_push(candidates.arr_get(j))
+        j = j + 1
+    }
+    return merged
+}
+
+fn find_projection_for_type(projections JsVal, event_type Str) JsVal {
+    if projections.tag() != TAG_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var i = 0
+    while i < projections.arr_len() {
+        var item = projections.arr_get(i)
+        var pt = gp(item.share(), "type")
+        if pt.tag() == TAG_STR && pt.as_str() == event_type {
+            return item
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn has_same_proj_ref(arr JsVal, target JsVal) bool {
+    var tid = target.weak_identity_key()
+    var i = 0
+    while i < arr.arr_len() {
+        if arr.arr_get(i).weak_identity_key() == tid {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn plan_surface_event(state JsVal, event JsVal, expected_seq i64, events JsVal, base_seq i64, projections JsVal, candidates JsVal) JsVal {
+    var ev_seq_v = gp(event.share(), "seq")
+    var ev_seq = safe_int_to_i64(ev_seq_v.share())
+    if !is_event_seq(ev_seq_v.share()) || ev_seq != expected_seq {
+        throw_plain_error("Error", "session event seq " + js_val_to_diag_str(ev_seq_v) + " is not contiguous; expected " + seq_key_str(expected_seq))
+    }
+    var op = validate_surface_metadata(event.share())
+    assert_developer_header(event.share(), events.share(), candidates.share(), base_seq)
+    var ty_v = gp(event.share(), "type")
+    var ty = ""
+    if ty_v.tag() == TAG_STR {
+        ty = ty_v.as_str()
+    }
+    var proj = find_projection_for_type(projections, ty.clone())
+    if proj.tag() != TAG_UNDEFINED {
+        var p_ctx = JsVal.of_object()
+        p_ctx.set_str("nodes", gp(state.share(), "nodes"))
+        p_ctx.set_str("events", make_proj_events_val(events, candidates))
+        p_ctx.set_str("baseSeq", session_log_offset(i64_to_js_val(base_seq)))
+        p_ctx.set_str("messages", gp(state, "projectedMessages"))
+        var p_fn = gp(proj.share(), "project")
+        var p_args = List<JsVal>.new()
+        p_args.push(event)
+        p_args.push(p_ctx.move)
+        var messages = proxy_apply(p_fn, proj.share(), p_args)
+        var plan = JsVal.of_object()
+        plan.set_str("kind", JsVal.of_str("project"))
+        plan.set_str("projection", proj)
+        plan.set_str("messages", messages)
+        return plan
+    }
+    if is_message_projection_event_type(ty.clone()) {
+        throw_plain_error("Error", "session event \"" + ty + "\" requires a message projection; load its owning plugin or supply its projection definition")
+    }
+    if op.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    if op.tag() == TAG_STR && op.as_str() == "append" {
+        var app_plan = JsVal.of_object()
+        app_plan.set_str("kind", JsVal.of_str("append"))
+        app_plan.set_str("seq", ev_seq_v)
+        return app_plan
+    }
+    var range = replacement_range(state.share(), op.share())
+    var sh_js = gp(range.share(), "shadowedSeqs")
+    var sh_i64 = List<i64>.new()
+    var i = 0
+    while i < sh_js.arr_len() {
+        sh_i64.push(safe_int_to_i64(sh_js.arr_get(i)))
+        i = i + 1
+    }
+    assert_source_event_references(event.share(), sh_i64)
+    assert_tool_result_rewrite(event.share(), sh_i64, events.share(), candidates.share(), base_seq)
+    var start_idx = gp(range.share(), "startIdx").as_int()
+    assert_system_head_rewrite(event, state, start_idx, sh_i64, events, candidates, base_seq)
+    var rep_plan = JsVal.of_object()
+    rep_plan.set_str("kind", JsVal.of_str("replace"))
+    rep_plan.set_str("seq", ev_seq_v)
+    rep_plan.set_str("start", gp(op.share(), "startSeq"))
+    rep_plan.set_str("end", gp(op, "endSeq"))
+    rep_plan.set_str("startIdx", JsVal.of_int(start_idx))
+    rep_plan.set_str("endIdx", gp(range, "endIdx"))
+    rep_plan.set_str("shadowedSeqs", sh_js)
+    return rep_plan
+}
+
+fn apply_surface_plan(state JsVal, plan JsVal) JsVal {
+    if plan.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var st = state.share()
+    var kind = gp(plan.share(), "kind").as_str()
+    if kind == "append" {
+        var nodes = gp(st, "nodes")
+        nodes.arr_push(gp(plan, "seq"))
+        return JsVal.of_undefined()
+    }
+    if kind == "replace" {
+        var nodes2 = gp(st.share(), "nodes")
+        var s_idx = gp(plan.share(), "startIdx").as_int()
+        var e_idx = gp(plan.share(), "endIdx").as_int()
+        var next_nodes = JsVal.of_array()
+        var i = 0
+        while i < s_idx {
+            next_nodes.arr_push(nodes2.arr_get(i))
+            i = i + 1
+        }
+        next_nodes.arr_push(gp(plan.share(), "seq"))
+        var j = e_idx + 1
+        while j < nodes2.arr_len() {
+            next_nodes.arr_push(nodes2.arr_get(j))
+            j = j + 1
+        }
+        st.set_str("nodes", next_nodes)
+        var rg = gp(st.share(), "replaceGeneration").as_int() + 1
+        var cg = gp(st.share(), "contentGeneration").as_int() + 1
+        st.set_str("replaceGeneration", JsVal.of_int(rg))
+        st.set_str("contentGeneration", JsVal.of_int(cg))
+        var out = JsVal.of_object()
+        out.set_str("seq", gp(plan.share(), "seq"))
+        out.set_str("start", gp(plan.share(), "start"))
+        out.set_str("end", gp(plan.share(), "end"))
+        out.set_str("shadowedSeqs", gp(plan, "shadowedSeqs"))
+        return out
+    }
+    if kind == "project" {
+        var pm = gp(st.share(), "projectedMessages")
+        var updates = gp(plan.share(), "messages")
+        if updates.tag() == TAG_OBJECT {
+            var ks = updates.own_enumerable_string_keys()
+            var k_idx = 0
+            while k_idx < ks.len() {
+                var k = ks.get(k_idx).clone()
+                pm.set_str(k.clone(), updates.get_str(k))
+                k_idx = k_idx + 1
+            }
+        }
+        var projs = gp(st.share(), "projections")
+        var proj = gp(plan, "projection")
+        if !has_same_proj_ref(projs.share(), proj.share()) {
+            projs.arr_push(proj.move)
+        }
+        var cg2 = gp(st.share(), "contentGeneration").as_int() + 1
+        st.set_str("contentGeneration", JsVal.of_int(cg2))
+    }
+    return JsVal.of_undefined()
+}
+
+fn apply_surface_event(state JsVal, event JsVal, expected_seq i64, events JsVal, base_seq i64, projections JsVal) JsVal {
+    var plan = plan_surface_event(state.share(), event, expected_seq, events, base_seq, projections, JsVal.of_undefined())
+    return apply_surface_plan(state, plan)
+}
+
+/// Replay a complete session log through the canonical surface fold (`foldSurface`).
+pub fn fold_surface(events JsVal, projections JsVal) JsVal {
+    var state = create_fold_state()
+    var replacements = JsVal.of_array()
+    var n = events.arr_len()
+    var i = 0
+    while i < n {
+        var ev = events.arr_get(i)
+        var rep = apply_surface_event(state.share(), ev, i.to(i64), events.share(), 0i64, projections.share())
+        if rep.tag() != TAG_UNDEFINED {
+            replacements.arr_push(rep.move)
+        }
+        i = i + 1
+    }
+    var src_nodes = gp(state.share(), "nodes")
+    var out_nodes = JsVal.of_array()
+    var j = 0
+    while j < src_nodes.arr_len() {
+        out_nodes.arr_push(src_nodes.arr_get(j))
+        j = j + 1
+    }
+    var res = JsVal.of_object()
+    res.set_str("nodes", out_nodes)
+    res.set_str("replacements", replacements)
+    res.set_str("projectedMessages", copy_obj_shallow(gp(state, "projectedMessages")))
+    return res
+}
+
+/// Incremental ordered surface view and append-boundary validator (`SurfaceManager`).
+pub type SurfaceManager {
+    pub log JsVal
+    pub base_seq i64
+    pub projections JsVal
+    pub state JsVal
+    pub last_processed_seq i64
+    pub has_pending bool
+    pub pending_event JsVal
+    pub pending_expected_seq i64
+    pub pending_plan JsVal
+
+    static fn new(log JsVal, base_seq_val JsVal, projections_val JsVal) SurfaceManager {
+        var bseq = 0i64
+        if base_seq_val.tag() != TAG_UNDEFINED {
+            bseq = safe_int_to_i64(session_log_offset(base_seq_val))
+        }
+        var projs = JsVal.of_array()
+        if projections_val.tag() == TAG_ARRAY {
+            projs = projections_val
+        }
+        var last_seq = -1i64
+        if bseq > 0i64 {
+            last_seq = safe_int_to_i64(session_seq(i64_to_js_val(bseq - 1i64)))
+        }
+        return SurfaceManager {
+            log: log,
+            base_seq: bseq,
+            projections: projs,
+            state: create_fold_state(),
+            last_processed_seq: last_seq,
+            has_pending: false,
+            pending_event: JsVal.of_undefined(),
+            pending_expected_seq: 0i64,
+            pending_plan: JsVal.of_undefined()
+        }
+    }
+
+    fn assert_projections() void {
+        var use_pending = false
+        if .has_pending {
+            var p_idx_i64 = .pending_expected_seq - .base_seq
+            if p_idx_i64 >= 0i64 {
+                var p_idx = p_idx_i64.to(int)
+                if p_idx < .log.arr_len() {
+                    if .log.arr_get(p_idx).weak_identity_key() == .pending_event.weak_identity_key() {
+                        use_pending = true
+                    }
+                }
+            }
+        }
+        var committed = gp(.state.share(), "projections")
+        var i = 0
+        while i < committed.arr_len() {
+            var p = committed.arr_get(i)
+            if !has_same_proj_ref(.projections.share(), p.share()) {
+                var pt = gp(p, "type").as_str()
+                throw_plain_error("Error", "session message projection \"" + pt + "\" was removed or replaced; restore the session with its owning plugin")
+            }
+            i = i + 1
+        }
+        if use_pending && .pending_plan.tag() != TAG_UNDEFINED {
+            var pk = gp(.pending_plan.share(), "kind").as_str()
+            if pk == "project" {
+                var pp = gp(.pending_plan.share(), "projection")
+                if !has_same_proj_ref(.projections.share(), pp.share()) {
+                    var ppt = gp(pp, "type").as_str()
+                    throw_plain_error("Error", "session message projection \"" + ppt + "\" was removed or replaced; restore the session with its owning plugin")
+                }
+            }
+        }
+    }
+
+    fn process_delta() void {
+        var tail_seq = .base_seq + .log.arr_len().to(i64) - 1i64
+        var seq = .last_processed_seq + 1i64
+        while seq <= tail_seq {
+            var idx = (seq - .base_seq).to(int)
+            var ev = .log.arr_get(idx)
+            var matched = .has_pending && .pending_expected_seq == seq && .pending_event.weak_identity_key() == ev.weak_identity_key()
+            if matched {
+                var _r1 = apply_surface_plan(.state.share(), .pending_plan.share())
+            } else {
+                var _r2 = apply_surface_event(.state.share(), ev, seq, .log.share(), .base_seq, .projections.share())
+            }
+            if .has_pending && .pending_expected_seq <= seq {
+                .has_pending = false
+                .pending_event = JsVal.of_undefined()
+                .pending_plan = JsVal.of_undefined()
+            }
+            .last_processed_seq = safe_int_to_i64(session_seq(i64_to_js_val(seq)))
+            seq = seq + 1i64
+        }
+    }
+
+    fn sync_if_needed() void {
+        // Trigger A2R `&mut self` inference for transitive `process_delta()` mutation.
+        .has_pending = .has_pending
+        self.assert_projections()
+        if .last_processed_seq < .base_seq + .log.arr_len().to(i64) - 1i64 {
+            self.process_delta()
+        }
+    }
+
+    fn validate_next(event JsVal) void {
+        self.sync_if_needed()
+        var expected_seq = safe_int_to_i64(session_seq(i64_to_js_val(.base_seq + .log.arr_len().to(i64))))
+        var plan = plan_surface_event(.state.share(), event.share(), expected_seq, .log.share(), .base_seq, .projections.share(), JsVal.of_undefined())
+        .has_pending = true
+        .pending_event = event
+        .pending_expected_seq = expected_seq
+        .pending_plan = plan
+    }
+
+    fn prepare_batch(events JsVal) JsVal {
+        // Trigger A2R `&mut self` inference for transitive `sync_if_needed()` mutation.
+        .has_pending = .has_pending
+        self.sync_if_needed()
+        var base_len = .log.arr_len().to(i64)
+        var ev_len = events.arr_len().to(i64)
+        var last_seq = safe_int_to_i64(session_seq(i64_to_js_val(.base_seq + base_len + ev_len - 1i64)))
+        var can_fast = true
+        var fi = 0
+        while fi < events.arr_len() {
+            var fe = events.arr_get(fi)
+            var fop = gp(fe.share(), "surfaceOp")
+            var op_ok = fop.tag() == TAG_UNDEFINED || (fop.tag() == TAG_STR && fop.as_str() == "append")
+            var fty = gp(fe, "type")
+            var has_proj = false
+            if fty.tag() == TAG_STR {
+                has_proj = find_projection_for_type(.projections.share(), fty.as_str()).tag() != TAG_UNDEFINED
+            }
+            if !op_ok || has_proj {
+                can_fast = false
+                break
+            }
+            fi = fi + 1
+        }
+        var plans = JsVal.of_array()
+        if can_fast {
+            var i = 0
+            while i < events.arr_len() {
+                var p = plan_surface_event(.state.share(), events.arr_get(i), .base_seq + base_len + i.to(i64), .log.share(), .base_seq, .projections.share(), events.share())
+                plans.arr_push(p.move)
+                i = i + 1
+            }
+        } else {
+            var iso_state = clone_fold_state(.state.share())
+            var j = 0
+            while j < events.arr_len() {
+                var p2 = plan_surface_event(iso_state.share(), events.arr_get(j), .base_seq + base_len + j.to(i64), .log.share(), .base_seq, .projections.share(), events.share())
+                var _ap = apply_surface_plan(iso_state.share(), p2.share())
+                plans.arr_push(p2.move)
+                j = j + 1
+            }
+        }
+        var batch = JsVal.of_object()
+        batch.set_str("plans", plans)
+        batch.set_str("lastSeq", i64_to_js_val(last_seq))
+        return batch
+    }
+
+    fn commit_batch(batch JsVal) void {
+        var plans = gp(batch.share(), "plans")
+        var i = 0
+        while i < plans.arr_len() {
+            var _r = apply_surface_plan(.state.share(), plans.arr_get(i))
+            i = i + 1
+        }
+        .last_processed_seq = safe_int_to_i64(gp(batch, "lastSeq"))
+        .has_pending = false
+        .pending_event = JsVal.of_undefined()
+        .pending_plan = JsVal.of_undefined()
+    }
+
+    fn replace_generation() int {
+        // Trigger A2R `&mut self` inference for transitive `sync_if_needed()` mutation.
+        .has_pending = .has_pending
+        self.sync_if_needed()
+        return gp(.state.share(), "replaceGeneration").as_int()
+    }
+
+    fn content_generation() int {
+        // Trigger A2R `&mut self` inference for transitive `sync_if_needed()` mutation.
+        .has_pending = .has_pending
+        self.sync_if_needed()
+        return gp(.state.share(), "contentGeneration").as_int()
+    }
+
+    fn derive_event_message(event JsVal) JsVal {
+        // Trigger A2R `&mut self` inference for transitive `sync_if_needed()` mutation.
+        .has_pending = .has_pending
+        self.sync_if_needed()
+        return derive_event_message(event, gp(.state.share(), "projectedMessages"))
+    }
+
+    fn nodes() JsVal {
+        // Trigger A2R `&mut self` inference for transitive `sync_if_needed()` mutation.
+        .has_pending = .has_pending
+        self.sync_if_needed()
+        return gp(.state.share(), "nodes")
+    }
+}

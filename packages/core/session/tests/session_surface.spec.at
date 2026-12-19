@@ -1,0 +1,665 @@
+// Dual-side probe parity test for PLAN-051 (`@deepseek-ai/dsh-session` Slice 2/3: `surface.ts`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_session.types.i64_to_js_val
+use dsh_session.types.session_log_offset
+use dsh_session.types.session_seq
+use dsh_session.surface.SurfaceManager
+use dsh_session.surface.derive_event_message
+use dsh_session.surface.fold_surface
+use dsh_session.surface.is_append_surface_event
+use dsh_session.surface.is_replacement_surface_event
+use dsh_session.surface.is_surface_eligible_type
+use dsh_session.surface.is_surface_event
+use dsh_session.surface.validate_session_event_data
+use dsh_session.surface.validate_surface_metadata
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn err_from_catch(m Str) Str {
+    var err = take_thrown_val(m)
+    if err.tag() == TAG_UNDEFINED {
+        return ""
+    }
+    var msg = gp(err.share(), "message")
+    if msg.tag() == TAG_STR {
+        return msg.as_str()
+    }
+    return js_json_stringify(err)
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var ks = keys.get(i).clone()
+        rec.set_str(ks.clone(), fields.get_str(ks))
+        i = i + 1
+    }
+    say("TRACE|" + js_json_stringify(rec))
+}
+
+type OffloadProjCb as JsCallable {
+    pub tag Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var ev = args.get(0).share()
+        var ctx = args.get(1).share()
+        var target_seq = gp(gp(ev, "data"), "targetSeq")
+        var k = js_number_to_string(target_seq.as_f64())
+        var base_s = js_number_to_string(gp(ctx.share(), "baseSeq").as_f64())
+        var evs_len = js_number_to_string(gp(ctx.share(), "events").arr_len().to(f64))
+        var nodes_len = js_number_to_string(gp(ctx, "nodes").arr_len().to(f64))
+        var txt = base_s + ":" + evs_len + ":" + nodes_len
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(txt))
+        var content = JsVal.of_array()
+        content.arr_push(blk.move)
+        var msg = JsVal.of_object()
+        msg.set_str("id", JsVal.of_str("off-" + k.clone()))
+        msg.set_str("role", JsVal.of_str("user"))
+        msg.set_str("content", content)
+        var out = JsVal.of_object()
+        out.set_str(k, msg)
+        return out
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = OffloadProjCb {
+            tag: .tag.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+fn make_sys_msg(seq int, text Str, op JsVal) JsVal {
+    var content = JsVal.of_array()
+    if text.len() > 0 {
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(text))
+        content.arr_push(blk.move)
+    }
+    var msg = JsVal.of_object()
+    msg.set_str("id", JsVal.of_str("sys-" + js_number_to_string(seq.to(f64))))
+    msg.set_str("role", JsVal.of_str("system"))
+    msg.set_str("content", content)
+    var data = JsVal.of_object()
+    data.set_str("message", msg)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("system/message"))
+    ev.set_str("seq", session_seq(JsVal.of_int(seq)))
+    ev.set_str("time", JsVal.of_int(100 + seq))
+    ev.set_str("surfaceOp", op)
+    ev.set_str("data", data)
+    return ev
+}
+
+fn make_user_msg(seq int, text Str, op JsVal, has_src bool, src_arr JsVal) JsVal {
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array()
+    content.arr_push(blk.move)
+    var data = JsVal.of_object()
+    data.set_str("id", JsVal.of_str("usr-" + js_number_to_string(seq.to(f64))))
+    data.set_str("role", JsVal.of_str("user"))
+    data.set_str("content", content)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("user/message"))
+    ev.set_str("seq", session_seq(JsVal.of_int(seq)))
+    ev.set_str("time", JsVal.of_int(100 + seq))
+    ev.set_str("surfaceOp", op)
+    if has_src {
+        ev.set_str("sourceEventSeqs", src_arr)
+    }
+    ev.set_str("data", data)
+    return ev
+}
+
+fn make_rep_op(start_seq int, end_seq int) JsVal {
+    var op = JsVal.of_object()
+    op.set_str("op", JsVal.of_str("replace"))
+    op.set_str("startSeq", JsVal.of_int(start_seq))
+    op.set_str("endSeq", JsVal.of_int(end_seq))
+    return op
+}
+
+fn make_arr_1(a int) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_int(a))
+    return arr
+}
+
+fn make_arr_2(a int, b int) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_int(a))
+    arr.arr_push(JsVal.of_int(b))
+    return arr
+}
+
+fn make_meta(second Str) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str("a"))
+    arr.arr_push(JsVal.of_str(second))
+    return arr
+}
+
+fn make_tool_res(seq int, text Str, op JsVal, has_src bool, src_arr JsVal, meta JsVal, msg_id Str) JsVal {
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array()
+    content.arr_push(blk.move)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("tool"))
+    src.set_str("callId", JsVal.of_str("c1"))
+    var id_s = msg_id
+    if id_s.len() == 0 {
+        id_s = "tr-" + js_number_to_string(seq.to(f64))
+    }
+    var msg = JsVal.of_object()
+    msg.set_str("id", JsVal.of_str(id_s))
+    msg.set_str("role", JsVal.of_str("tool"))
+    msg.set_str("toolCallId", JsVal.of_str("c1"))
+    msg.set_str("isError", JsVal.of_bool(false))
+    msg.set_str("source", src)
+    msg.set_str("content", content)
+    var data = JsVal.of_object()
+    data.set_str("turn", JsVal.of_int(1))
+    data.set_str("step", JsVal.of_int(1))
+    data.set_str("meta", meta)
+    data.set_str("message", msg)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("tool/result"))
+    ev.set_str("seq", session_seq(JsVal.of_int(seq)))
+    ev.set_str("time", JsVal.of_int(100 + seq))
+    ev.set_str("surfaceOp", op)
+    if has_src {
+        ev.set_str("sourceEventSeqs", src_arr)
+    }
+    ev.set_str("data", data)
+    return ev
+}
+
+fn cap_val_data(ev JsVal, subject Str) Str {
+    try {
+        validate_session_event_data(ev, subject)
+    } catch m {
+        return err_from_catch(m)
+    }
+    return "DID_NOT_THROW"
+}
+
+fn cap_val_meta(ev JsVal) Str {
+    try {
+        var _r = validate_surface_metadata(ev)
+    } catch m {
+        return err_from_catch(m)
+    }
+    return "DID_NOT_THROW"
+}
+
+fn cap_fold(events JsVal, projs JsVal) Str {
+    try {
+        var _r = fold_surface(events, projs)
+    } catch m {
+        return err_from_catch(m)
+    }
+    return "DID_NOT_THROW"
+}
+
+fn clone_js_arr(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn case_1_v01_predicates_and_derive_event_message() void {
+    var c = "case_1_v01_predicates_and_derive_event_message"
+    var u = make_user_msg(0, "hi", JsVal.of_str("append"), false, JsVal.of_undefined())
+    var r = make_user_msg(2, "summary", make_rep_op(0, 0), true, make_arr_1(0))
+    var b_data = JsVal.of_object()
+    b_data.set_str("turn", JsVal.of_int(1))
+    var boundary = JsVal.of_object()
+    boundary.set_str("type", JsVal.of_str("turn/start"))
+    boundary.set_str("seq", session_seq(JsVal.of_int(1)))
+    boundary.set_str("time", JsVal.of_int(101))
+    boundary.set_str("data", b_data)
+    var m_data = JsVal.of_object()
+    m_data.set_str("id", JsVal.of_str("x"))
+    m_data.set_str("role", JsVal.of_str("user"))
+    m_data.set_str("content", JsVal.of_array())
+    var missing_op = JsVal.of_object()
+    missing_op.set_str("type", JsVal.of_str("user/message"))
+    missing_op.set_str("seq", session_seq(JsVal.of_int(3)))
+    missing_op.set_str("time", JsVal.of_int(103))
+    missing_op.set_str("data", m_data)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("eligUser", JsVal.of_bool(is_surface_eligible_type("user/message")))
+    f1.set_str("eligTurn", JsVal.of_bool(is_surface_eligible_type("turn/start")))
+    f1.set_str("isSurfUser", JsVal.of_bool(is_surface_event(u.share())))
+    f1.set_str("isSurfMissingOp", JsVal.of_bool(is_surface_event(missing_op)))
+    f1.set_str("isSurfBoundary", JsVal.of_bool(is_surface_event(boundary.share())))
+    f1.set_str("isAppUser", JsVal.of_bool(is_append_surface_event(u.share())))
+    f1.set_str("isAppRep", JsVal.of_bool(is_append_surface_event(r.share())))
+    f1.set_str("isRepUser", JsVal.of_bool(is_replacement_surface_event(u.share())))
+    f1.set_str("isRepRep", JsVal.of_bool(is_replacement_surface_event(r)))
+    emit_trace(c, 1, "surface_predicates", f1)
+
+    var empty_sys = make_sys_msg(0, "", JsVal.of_str("append"))
+    var full_sys = make_sys_msg(1, "prompt", JsVal.of_str("append"))
+    var p_blk = JsVal.of_object()
+    p_blk.set_str("type", JsVal.of_str("text"))
+    p_blk.set_str("text", JsVal.of_str("projected"))
+    var p_c = JsVal.of_array()
+    p_c.arr_push(p_blk.move)
+    var p_msg = JsVal.of_object()
+    p_msg.set_str("id", JsVal.of_str("p-1"))
+    p_msg.set_str("role", JsVal.of_str("system"))
+    p_msg.set_str("content", p_c)
+    var proj_map = JsVal.of_object()
+    proj_map.set_str("1", p_msg)
+    var tr = make_tool_res(2, "ok", JsVal.of_str("append"), false, JsVal.of_undefined(), make_meta("b"), "")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("emptySysIsNull", JsVal.of_bool(derive_event_message(empty_sys, JsVal.of_undefined()).tag() == TAG_NULL))
+    f2.set_str("fullSysId", gp(derive_event_message(full_sys.share(), JsVal.of_undefined()), "id"))
+    f2.set_str("projectedId", gp(derive_event_message(full_sys, proj_map), "id"))
+    f2.set_str("userId", gp(derive_event_message(u, JsVal.of_undefined()), "id"))
+    f2.set_str("toolResId", gp(derive_event_message(tr, JsVal.of_undefined()), "id"))
+    f2.set_str("boundaryIsNull", JsVal.of_bool(derive_event_message(boundary, JsVal.of_undefined()).tag() == TAG_NULL))
+    emit_trace(c, 2, "derive_event_message", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_validate_event_data_and_metadata() void {
+    var c = "case_2_v02_validate_event_data_and_metadata"
+    var f1 = JsVal.of_object()
+
+    var d1 = JsVal.of_object()
+    d1.set_str("role", JsVal.of_str("developer"))
+    d1.set_str("content", JsVal.of_array())
+    var e1 = JsVal.of_object()
+    e1.set_str("type", JsVal.of_str("user/message"))
+    e1.set_str("data", d1)
+    f1.set_str("devMismatch", JsVal.of_str(cap_val_data(e1, "ev")))
+
+    var b2 = JsVal.of_object()
+    b2.set_str("type", JsVal.of_str("tool-addition"))
+    b2.set_str("toolName", JsVal.of_str("bash"))
+    var c2 = JsVal.of_array()
+    c2.arr_push(b2.move)
+    var m2 = JsVal.of_object()
+    m2.set_str("role", JsVal.of_str("assistant"))
+    m2.set_str("content", c2)
+    var d2 = JsVal.of_object()
+    d2.set_str("message", m2)
+    var e2 = JsVal.of_object()
+    e2.set_str("type", JsVal.of_str("assistant/message"))
+    e2.set_str("data", d2)
+    f1.set_str("toolBlkRole", JsVal.of_str(cap_val_data(e2, "ev")))
+
+    var b3 = JsVal.of_object()
+    b3.set_str("type", JsVal.of_str("tool-addition"))
+    b3.set_str("toolName", JsVal.of_str("bash"))
+    b3.set_str("tool", JsVal.of_object())
+    var c3 = JsVal.of_array()
+    c3.arr_push(b3.move)
+    var m3 = JsVal.of_object()
+    m3.set_str("role", JsVal.of_str("developer"))
+    m3.set_str("content", c3)
+    var d3 = JsVal.of_object()
+    d3.set_str("message", m3)
+    var e3 = JsVal.of_object()
+    e3.set_str("type", JsVal.of_str("developer/message"))
+    e3.set_str("data", d3)
+    f1.set_str("inlineTool", JsVal.of_str(cap_val_data(e3, "ev")))
+
+    var b4 = JsVal.of_object()
+    b4.set_str("type", JsVal.of_str("tool-addition"))
+    b4.set_str("toolName", JsVal.of_str("bash"))
+    var c4 = JsVal.of_array()
+    c4.arr_push(b4.move)
+    var m4 = JsVal.of_object()
+    m4.set_str("role", JsVal.of_str("developer"))
+    m4.set_str("content", c4)
+    var d4 = JsVal.of_object()
+    d4.set_str("message", m4)
+    var e4 = JsVal.of_object()
+    e4.set_str("type", JsVal.of_str("developer/message"))
+    e4.set_str("data", d4)
+    f1.set_str("missingHdrSeq", JsVal.of_str(cap_val_data(e4, "ev")))
+
+    var h5 = JsVal.of_object()
+    h5.set_str("config", JsVal.of_object())
+    h5.set_str("system", JsVal.of_str("bad"))
+    var d5 = JsVal.of_object()
+    d5.set_str("header", h5)
+    var e5 = JsVal.of_object()
+    e5.set_str("type", JsVal.of_str("request/header"))
+    e5.set_str("data", d5)
+    f1.set_str("hdrSys", JsVal.of_str(cap_val_data(e5, "hdr")))
+
+    var h6 = JsVal.of_object()
+    h6.set_str("config", JsVal.of_object())
+    h6.set_str("tools", JsVal.of_array())
+    var d6 = JsVal.of_object()
+    d6.set_str("header", h6)
+    var e6 = JsVal.of_object()
+    e6.set_str("type", JsVal.of_str("request/header"))
+    e6.set_str("data", d6)
+    f1.set_str("hdrEmptyTools", JsVal.of_str(cap_val_data(e6, "hdr")))
+
+    var h7 = JsVal.of_object()
+    h7.set_str("config", JsVal.of_object())
+    h7.set_str("adapterDefaults", JsVal.of_object())
+    var d7 = JsVal.of_object()
+    d7.set_str("header", h7)
+    var e7 = JsVal.of_object()
+    e7.set_str("type", JsVal.of_str("request/header"))
+    e7.set_str("data", d7)
+    f1.set_str("hdrEmptyDef", JsVal.of_str(cap_val_data(e7, "hdr")))
+
+    var er8 = JsVal.of_object()
+    er8.set_str("name", JsVal.of_str("E"))
+    er8.set_str("code", JsVal.of_str("C"))
+    var m8 = JsVal.of_object()
+    m8.set_str("isError", JsVal.of_bool(false))
+    var d8 = JsVal.of_object()
+    d8.set_str("error", er8)
+    d8.set_str("message", m8)
+    var e8 = JsVal.of_object()
+    e8.set_str("type", JsVal.of_str("tool/result"))
+    e8.set_str("data", d8)
+    f1.set_str("badToolErr", JsVal.of_str(cap_val_data(e8, "tr")))
+    emit_trace(c, 1, "validate_session_event_data", f1)
+
+    var f2 = JsVal.of_object()
+    var w_op = JsVal.of_object()
+    w_op.set_str("weird", JsVal.of_bool(true))
+    var ign_ev = JsVal.of_object()
+    ign_ev.set_str("type", JsVal.of_str("external/future-event"))
+    ign_ev.set_str("seq", session_seq(JsVal.of_int(1)))
+    ign_ev.set_str("time", JsVal.of_int(10))
+    ign_ev.set_str("ignorable", JsVal.of_bool(true))
+    ign_ev.set_str("surfaceOp", w_op)
+    ign_ev.set_str("data", JsVal.of_object())
+    f2.set_str("ignorableUndef", JsVal.of_bool(validate_surface_metadata(ign_ev).tag() == TAG_UNDEFINED))
+
+    var ne_d = JsVal.of_object()
+    ne_d.set_str("turn", JsVal.of_int(1))
+    var ne_ev = JsVal.of_object()
+    ne_ev.set_str("type", JsVal.of_str("turn/start"))
+    ne_ev.set_str("seq", session_seq(JsVal.of_int(1)))
+    ne_ev.set_str("time", JsVal.of_int(10))
+    ne_ev.set_str("surfaceOp", JsVal.of_str("append"))
+    ne_ev.set_str("data", ne_d)
+    f2.set_str("nonEligOp", JsVal.of_str(cap_val_meta(ne_ev)))
+
+    var mo_ev = JsVal.of_object()
+    mo_ev.set_str("type", JsVal.of_str("user/message"))
+    mo_ev.set_str("seq", session_seq(JsVal.of_int(1)))
+    mo_ev.set_str("time", JsVal.of_int(10))
+    mo_ev.set_str("data", JsVal.of_object())
+    f2.set_str("missingOp", JsVal.of_str(cap_val_meta(mo_ev)))
+
+    var br_op = make_rep_op(0, 0)
+    br_op.set_str("extra", JsVal.of_int(1))
+    f2.set_str("badRepShape", JsVal.of_str(cap_val_meta(make_user_msg(2, "x", br_op, false, JsVal.of_undefined()))))
+    f2.set_str("futureRep", JsVal.of_str(cap_val_meta(make_user_msg(2, "x", make_rep_op(0, 2), true, make_arr_1(0)))))
+    f2.set_str("dupSrc", JsVal.of_str(cap_val_meta(make_user_msg(2, "x", JsVal.of_str("append"), true, make_arr_2(0, 0)))))
+
+    var am_m = JsVal.of_object()
+    am_m.set_str("role", JsVal.of_str("assistant"))
+    am_m.set_str("content", JsVal.of_array())
+    var am_d = JsVal.of_object()
+    am_d.set_str("turn", JsVal.of_int(1))
+    am_d.set_str("step", JsVal.of_int(1))
+    am_d.set_str("stream", JsVal.of_array())
+    am_d.set_str("message", am_m)
+    var am_ev = JsVal.of_object()
+    am_ev.set_str("type", JsVal.of_str("assistant/message"))
+    am_ev.set_str("seq", session_seq(JsVal.of_int(2)))
+    am_ev.set_str("time", JsVal.of_int(10))
+    am_ev.set_str("surfaceOp", JsVal.of_str("append"))
+    am_ev.set_str("sourceEventSeqs", make_arr_1(0))
+    am_ev.set_str("data", am_d)
+    f2.set_str("asstSrc", JsVal.of_str(cap_val_meta(am_ev)))
+    emit_trace(c, 2, "validate_surface_metadata", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_fold_surface_and_replacement_guards() void {
+    var c = "case_3_v03_fold_surface_and_replacement_guards"
+    var log1 = JsVal.of_array()
+    log1.arr_push(make_sys_msg(0, "sys", JsVal.of_str("append")))
+    log1.arr_push(make_user_msg(1, "u1", JsVal.of_str("append"), false, JsVal.of_undefined()))
+    log1.arr_push(make_tool_res(2, "orig", JsVal.of_str("append"), false, JsVal.of_undefined(), make_meta("b"), ""))
+    log1.arr_push(make_tool_res(3, "rewritten", make_rep_op(2, 2), true, make_arr_1(2), make_meta("b"), "tr-2"))
+    log1.arr_push(make_user_msg(4, "compact", make_rep_op(1, 3), true, make_arr_2(1, 3)))
+    var res1 = fold_surface(log1, JsVal.of_array())
+    var reps = gp(res1.share(), "replacements")
+    var rep_seqs = JsVal.of_array()
+    var rep_sh = JsVal.of_array()
+    var i = 0
+    while i < reps.arr_len() {
+        var rp = reps.arr_get(i)
+        rep_seqs.arr_push(gp(rp.share(), "seq"))
+        rep_sh.arr_push(gp(rp, "shadowedSeqs"))
+        i = i + 1
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("nodes", gp(res1, "nodes"))
+    f1.set_str("repSeqs", rep_seqs)
+    f1.set_str("repShadowed", rep_sh)
+    emit_trace(c, 1, "fold_replace_and_rewrite", f1)
+
+    var s1 = JsVal.of_array()
+    s1.arr_push(make_sys_msg(0, "sys", JsVal.of_str("append")))
+    s1.arr_push(make_user_msg(1, "u1", JsVal.of_str("append"), false, JsVal.of_undefined()))
+    s1.arr_push(make_user_msg(2, "bad", make_rep_op(0, 1), true, make_arr_2(0, 1)))
+
+    var s2 = JsVal.of_array()
+    s2.arr_push(make_sys_msg(0, "sys", JsVal.of_str("append")))
+    s2.arr_push(make_user_msg(1, "u1", JsVal.of_str("append"), false, JsVal.of_undefined()))
+    s2.arr_push(make_user_msg(2, "bad", make_rep_op(1, 1), false, JsVal.of_undefined()))
+
+    var s3 = JsVal.of_array()
+    s3.arr_push(make_sys_msg(0, "sys", JsVal.of_str("append")))
+    s3.arr_push(make_user_msg(1, "u1", JsVal.of_str("append"), false, JsVal.of_undefined()))
+    s3.arr_push(make_tool_res(2, "orig", JsVal.of_str("append"), false, JsVal.of_undefined(), make_meta("b"), ""))
+    s3.arr_push(make_tool_res(3, "bad", make_rep_op(1, 2), true, make_arr_2(1, 2), make_meta("b"), ""))
+
+    var s4 = JsVal.of_array()
+    s4.arr_push(make_sys_msg(0, "sys", JsVal.of_str("append")))
+    s4.arr_push(make_tool_res(1, "orig", JsVal.of_str("append"), false, JsVal.of_undefined(), make_meta("b"), ""))
+    s4.arr_push(make_tool_res(2, "bad", make_rep_op(1, 1), true, make_arr_1(1), make_meta("c"), "tr-1"))
+
+    var s5 = JsVal.of_array()
+    s5.arr_push(make_sys_msg(5, "sys", JsVal.of_str("append")))
+
+    var tool_def = JsVal.of_object()
+    tool_def.set_str("name", JsVal.of_str("bash"))
+    tool_def.set_str("description", JsVal.of_str("run"))
+    tool_def.set_str("parameters", JsVal.of_object())
+    var t_arr = JsVal.of_array()
+    t_arr.arr_push(tool_def.move)
+    var h_obj = JsVal.of_object()
+    h_obj.set_str("config", JsVal.of_object())
+    h_obj.set_str("tools", t_arr)
+    var hd = JsVal.of_object()
+    hd.set_str("header", h_obj)
+    hd.set_str("reason", JsVal.of_str("initial"))
+    var hdr_ev = JsVal.of_object()
+    hdr_ev.set_str("type", JsVal.of_str("request/header"))
+    hdr_ev.set_str("seq", session_seq(JsVal.of_int(0)))
+    hdr_ev.set_str("time", JsVal.of_int(100))
+    hdr_ev.set_str("data", hd)
+
+    var dg_b = JsVal.of_object()
+    dg_b.set_str("type", JsVal.of_str("tool-addition"))
+    dg_b.set_str("toolName", JsVal.of_str("bash"))
+    var dg_c = JsVal.of_array()
+    dg_c.arr_push(dg_b.move)
+    var dg_m = JsVal.of_object()
+    dg_m.set_str("id", JsVal.of_str("d1"))
+    dg_m.set_str("role", JsVal.of_str("developer"))
+    dg_m.set_str("content", dg_c)
+    var dg_d = JsVal.of_object()
+    dg_d.set_str("headerSeq", JsVal.of_int(0))
+    dg_d.set_str("message", dg_m)
+    var dev_good = JsVal.of_object()
+    dev_good.set_str("type", JsVal.of_str("developer/message"))
+    dev_good.set_str("seq", session_seq(JsVal.of_int(1)))
+    dev_good.set_str("time", JsVal.of_int(101))
+    dev_good.set_str("surfaceOp", JsVal.of_str("append"))
+    dev_good.set_str("data", dg_d)
+
+    var db_b = JsVal.of_object()
+    db_b.set_str("type", JsVal.of_str("tool-addition"))
+    db_b.set_str("toolName", JsVal.of_str("missing"))
+    var db_c = JsVal.of_array()
+    db_c.arr_push(db_b.move)
+    var db_m = JsVal.of_object()
+    db_m.set_str("id", JsVal.of_str("d2"))
+    db_m.set_str("role", JsVal.of_str("developer"))
+    db_m.set_str("content", db_c)
+    var db_d = JsVal.of_object()
+    db_d.set_str("headerSeq", JsVal.of_int(0))
+    db_d.set_str("message", db_m)
+    var dev_bad = JsVal.of_object()
+    dev_bad.set_str("type", JsVal.of_str("developer/message"))
+    dev_bad.set_str("seq", session_seq(JsVal.of_int(1)))
+    dev_bad.set_str("time", JsVal.of_int(101))
+    dev_bad.set_str("surfaceOp", JsVal.of_str("append"))
+    dev_bad.set_str("data", db_d)
+
+    var sg = JsVal.of_array()
+    sg.arr_push(hdr_ev.share())
+    sg.arr_push(dev_good)
+    var sb = JsVal.of_array()
+    sb.arr_push(hdr_ev)
+    sb.arr_push(dev_bad)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("sysHeadErr", JsVal.of_str(cap_fold(s1, JsVal.of_array())))
+    f2.set_str("missingShadowErr", JsVal.of_str(cap_fold(s2, JsVal.of_array())))
+    f2.set_str("multiToolRepErr", JsVal.of_str(cap_fold(s3, JsVal.of_array())))
+    f2.set_str("driftToolRepErr", JsVal.of_str(cap_fold(s4, JsVal.of_array())))
+    f2.set_str("nonContigErr", JsVal.of_str(cap_fold(s5, JsVal.of_array())))
+    f2.set_str("devGoodNodes", gp(fold_surface(sg, JsVal.of_array()), "nodes"))
+    f2.set_str("devBadErr", JsVal.of_str(cap_fold(sb, JsVal.of_array())))
+    emit_trace(c, 2, "fold_guards_and_dev_header", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_surface_manager_and_projections() void {
+    var c = "case_4_v04_surface_manager_and_projections"
+    var log = JsVal.of_array()
+    log.arr_push(make_user_msg(10, "window-start", JsVal.of_str("append"), false, JsVal.of_undefined()))
+    var proj_fn = register_js_function("project", 2, false, JsVal.of_undefined(), OffloadProjCb { tag: "offload", state: JsVal.of_undefined() })
+    var proj = JsVal.of_object()
+    proj.set_str("type", JsVal.of_str("image/offload"))
+    proj.set_str("project", proj_fn)
+    var projections = JsVal.of_array()
+    projections.arr_push(proj)
+
+    var mgr = SurfaceManager.new(log.share(), session_log_offset(JsVal.of_int(10)), projections.share())
+    var cand1 = make_user_msg(11, "u11", JsVal.of_str("append"), false, JsVal.of_undefined())
+    mgr.validate_next(cand1.share())
+    log.arr_push(cand1.move)
+
+    var off_d = JsVal.of_object()
+    off_d.set_str("targetSeq", JsVal.of_int(10))
+    var offload = JsVal.of_object()
+    offload.set_str("type", JsVal.of_str("image/offload"))
+    offload.set_str("seq", session_seq(JsVal.of_int(12)))
+    offload.set_str("time", JsVal.of_int(112))
+    offload.set_str("data", off_d)
+    var b1 = JsVal.of_array()
+    b1.arr_push(offload.share())
+    var batch1 = mgr.prepare_batch(b1)
+    log.arr_push(offload.move)
+    mgr.commit_batch(batch1)
+    var d10 = mgr.derive_event_message(log.arr_get(0))
+
+    var miss_ev = JsVal.of_object()
+    miss_ev.set_str("type", JsVal.of_str("image/offload"))
+    miss_ev.set_str("seq", session_seq(JsVal.of_int(1)))
+    miss_ev.set_str("time", JsVal.of_int(1))
+    miss_ev.set_str("data", JsVal.of_object())
+    var miss_log = JsVal.of_array()
+    miss_log.arr_push(make_user_msg(0, "u0", JsVal.of_str("append"), false, JsVal.of_undefined()))
+    miss_log.arr_push(miss_ev.move)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("nodes", clone_js_arr(mgr.nodes()))
+    f1.set_str("replaceGen", JsVal.of_int(mgr.replace_generation()))
+    f1.set_str("contentGen", JsVal.of_int(mgr.content_generation()))
+    f1.set_str("derived10Id", gp(d10.share(), "id"))
+    f1.set_str("derived10Text", gp(gp(d10, "content").arr_get(0), "text"))
+    f1.set_str("missingProjErr", JsVal.of_str(cap_fold(miss_log, JsVal.of_array())))
+    emit_trace(c, 1, "surface_manager_window_and_proj", f1)
+
+    var e13 = make_user_msg(13, "u13", JsVal.of_str("append"), false, JsVal.of_undefined())
+    var e14 = make_user_msg(14, "rep", make_rep_op(11, 13), true, make_arr_2(11, 13))
+    var b2 = JsVal.of_array()
+    b2.arr_push(e13.share())
+    b2.arr_push(e14.share())
+    var batch2 = mgr.prepare_batch(b2)
+    log.arr_push(e13.move)
+    log.arr_push(e14.move)
+    mgr.commit_batch(batch2)
+    var after_nodes = clone_js_arr(mgr.nodes())
+    var after_rg = mgr.replace_generation()
+    var after_cg = mgr.content_generation()
+    projections.arr_splice_remove_one(0)
+    var rem_err = "DID_NOT_THROW"
+    try {
+        var _n = mgr.nodes()
+    } catch m {
+        rem_err = err_from_catch(m)
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("afterNodes", after_nodes)
+    f2.set_str("afterReplaceGen", JsVal.of_int(after_rg))
+    f2.set_str("afterContentGen", JsVal.of_int(after_cg))
+    f2.set_str("removedErr", JsVal.of_str(rem_err))
+    emit_trace(c, 2, "batch_replace_and_projection_removal", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_v01_predicates_and_derive_event_message()
+    case_2_v02_validate_event_data_and_metadata()
+    case_3_v03_fold_surface_and_replacement_guards()
+    case_4_v04_surface_manager_and_projections()
+    say("ALL_SPEC_PASS|4")
+}
