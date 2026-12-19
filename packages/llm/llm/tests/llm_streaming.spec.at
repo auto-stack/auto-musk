@@ -1,0 +1,1087 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm.brand.message_id
+use dsh_llm.brand.tool_call_id
+use dsh_llm.message.CONTEXT_SUMMARY_MAX_CHARS
+use dsh_llm.message.bound_context_summary
+use dsh_llm.message.freeze_message
+use dsh_llm.message.create_developer_message
+use dsh_llm.message.create_user_message
+use dsh_llm.message.create_assistant_message
+use dsh_llm.message.create_system_message
+use dsh_llm.message.create_tool_result_message
+use dsh_llm.content.resolve_image_attachment_access
+use dsh_llm.content.text_only_image_text
+use dsh_llm.content.request_image_handle_text
+use dsh_llm.content.offloaded_image_text
+use dsh_llm.content.content_has_image
+use dsh_llm.content.content_has_file
+use dsh_llm.content.file_handle_text
+use dsh_llm.content.project_files_to_text
+use dsh_llm.content.project_offloaded_images
+use dsh_llm.content.required_image_offload
+use dsh_llm.content.project_images_for_text_model
+use dsh_llm.content.project_tool_updates
+use dsh_llm.assembler.block_assembler_create
+use dsh_llm.assistant_stream.assistant_stream_accumulator_create
+use dsh_llm.assistant_stream.expand_assistant_stream
+use dsh_llm.assistant_stream.is_token_delta
+use dsh_llm.assistant_stream.is_visible_chunk
+use dsh_llm.assistant_stream.chunk_has_visible_text
+use dsh_llm.assistant_stream.run_first_token_time
+use dsh_llm.assistant_stream.run_first_visible_time
+use dsh_llm.assistant_stream.assistant_stream_first_token_time
+use dsh_llm.assistant_stream.assistant_stream_has_visible_content
+use dsh_llm.assistant_stream.assistant_stream_has_visible_text
+use dsh_llm.assistant_stream.last_assistant_stream_chunk
+use dsh_llm.assistant_stream.assistant_stream_chunks
+use dsh_llm.assistant_stream.join_assistant_stream_text
+use dsh_llm.assistant_stream.assemble_assistant_stream
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+fn trace_line(c Str, step int, op Str, payload JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(c))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = payload.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var ks = keys.get(i).str_key.clone()
+            row.set_str(ks.clone(), proxy_get(payload.share(), JsKey.str(ks), payload.share()))
+        }
+        i = i + 1
+    }
+    say("TRACE|" + js_json_stringify(row))
+}
+
+fn repeat_char(ch Str, n int) Str {
+    var out = ""
+    var i = 0
+    while i < n {
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+fn is_hex(cp int) bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 97 && cp <= 102)
+}
+
+fn is_uuid_v4(s Str) bool {
+    var u = str_to_utf16(s)
+    if u.len() != 36 { return false }
+    var i = 0
+    while i < 36 {
+        var b = u.get(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { return false }
+        } else if i == 14 {
+            if b != 52 { return false }
+        } else if i == 19 {
+            if b != 56 && b != 57 && b != 97 && b != 98 { return false }
+        } else {
+            var ok_h = is_hex(b)
+            if !ok_h { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn make_text_blk(t Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(t))
+    return b.move
+}
+
+fn make_user_src() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("kind", JsVal.of_str("user"))
+    return s.move
+}
+
+fn make_content_with_text(t Str) JsVal {
+    var a = JsVal.of_array()
+    a.arr_push(make_text_blk(t))
+    return a.move
+}
+
+type StreamTestCb as JsCallable {
+    pub op Str
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .op == "imageHostPath" {
+            var r = args.get(0).share()
+            var bv = proxy_get(r.share(), JsKey.str("bytes"), r.share()).as_int()
+            if bv > 0 { return JsVal.of_str("/host/pic.png") }
+            return JsVal.of_undefined()
+        }
+        if .op == "mapSandbox" {
+            var p = args.get(0).as_str()
+            return JsVal.of_str("/sandbox" + p)
+        }
+        if .op == "mapUndef" {
+            return JsVal.of_undefined()
+        }
+        if .op == "resolveFile" {
+            return JsVal.of_str("/ro/notes.txt")
+        }
+        if .op == "offPlaceholder" {
+            var r = args.get(0).share()
+            var nm = proxy_get(r.share(), JsKey.str("name"), r.share()).as_str()
+            return JsVal.of_str("OFF:" + nm)
+        }
+        if .op == "bytes300" {
+            return JsVal.of_int(300)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        return StreamTestCb { op: .op.clone() }
+    }
+}
+
+fn is_ascii_digits(s Str) bool {
+    var u = str_to_utf16(s)
+    if u.len() == 0 { return false }
+    var i = 0
+    while i < u.len() {
+        var b = u.get(i)
+        if b < 48 || b > 57 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+type CountingProxyHandler as JsProxyHandler {
+    pub op Str
+    pub state JsVal
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if .op == "throw" {
+            throw_js_val(new_error_with_stack("unreachable", ""))
+            return JsVal.of_undefined()
+        }
+        if prop.is_str() {
+            var ok_dig = is_ascii_digits(prop.str_key.clone())
+            if ok_dig {
+                var prev = proxy_get(.state.share(), JsKey.str("reads"), .state.share()).as_int()
+                .state.set_str("reads", JsVal.of_int(prev + 1))
+            }
+        }
+        return proxy_get(target, prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        return proxy_set(target, prop, value, receiver)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return proxy_apply(target, this_arg, args)
+    }
+
+    fn clone_handler() JsProxyHandler {
+        return CountingProxyHandler { op: .op.clone(), state: .state.share() }
+    }
+}
+
+fn make_fn(op Str) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_object(), StreamTestCb { op: op })
+}
+
+fn case_1_v01_message_construction_freeze_and_summary() void {
+    var c = "case_1_v01_message_construction_freeze_and_summary"
+    var short_out = bound_context_summary("short summary")
+    var exact_sum = repeat_char("a", CONTEXT_SUMMARY_MAX_CHARS)
+    var over_sum = repeat_char("b", CONTEXT_SUMMARY_MAX_CHARS + 5)
+    var over_out = bound_context_summary(over_sum)
+    var over_u = str_to_utf16(over_out)
+    var over_len = over_u.len()
+    var over_ends = over_len > 0 && over_u.get(over_len - 1) == 0x2026
+
+    var orig = JsVal.of_object()
+    orig.set_str("role", JsVal.of_str("user"))
+    orig.set_str("id", JsVal.of_str(message_id("m-fixed")))
+    var orig_c = make_content_with_text("hi")
+    orig.set_str("content", orig_c.share())
+    orig.set_str("source", make_user_src())
+    var frozen = freeze_message(orig.move)
+    var blk0 = orig_c.arr_get(0)
+    blk0.set_str("text", JsVal.of_str("mutated"))
+    var fc = proxy_get(frozen.share(), JsKey.str("content"), frozen.share())
+    var fblk0 = fc.arr_get(0)
+    var fid = proxy_get(frozen.share(), JsKey.str("id"), frozen.share()).as_str()
+    var ftxt = proxy_get(fblk0.share(), JsKey.str("text"), fblk0.share()).as_str()
+    var frozen_preserved = fid == "m-fixed" && ftxt == "hi" && frozen.is_frozen()
+
+    var p1 = JsVal.of_object()
+    p1.set_str("maxChars", JsVal.of_int(CONTEXT_SUMMARY_MAX_CHARS))
+    p1.set_str("shortOut", JsVal.of_str(short_out))
+    p1.set_str("exactLen", JsVal.of_int(bound_context_summary(exact_sum).len()))
+    p1.set_str("overLen", JsVal.of_int(over_len))
+    p1.set_str("overEndsEllipsis", JsVal.of_bool(over_ends))
+    p1.set_str("frozenPreserved", JsVal.of_bool(frozen_preserved))
+    trace_line(c, 1, "summary_and_freeze", p1)
+
+    var sys_empty = create_system_message("")
+    var sys_text = create_system_message("You are helpful.")
+    var dev_in = JsVal.of_object()
+    dev_in.set_str("content", make_content_with_text("note"))
+    dev_in.set_str("source", make_user_src())
+    var dev_msg = create_developer_message(dev_in.move)
+
+    var usr_in = JsVal.of_object()
+    usr_in.set_str("content", make_content_with_text("hello"))
+    usr_in.set_str("source", make_user_src())
+    var usr_msg = create_user_message(usr_in.move)
+
+    var rs_ok = JsVal.of_object()
+    rs_ok.set_str("ok", JsVal.of_bool(true))
+    var rs = JsVal.of_object()
+    rs.set_str("response", rs_ok.move)
+    var ast_src = JsVal.of_object()
+    ast_src.set_str("provider", JsVal.of_str("deepseek"))
+    ast_src.set_str("model", JsVal.of_str("deepseek-chat"))
+    ast_src.set_str("replayState", rs.move)
+    var ast_in = JsVal.of_object()
+    ast_in.set_str("content", make_content_with_text("world"))
+    ast_in.set_str("source", ast_src.move)
+    var ast_msg = create_assistant_message(ast_in.move)
+
+    var tool_in = JsVal.of_object()
+    tool_in.set_str("callId", JsVal.of_str(tool_call_id("tc-1")))
+    tool_in.set_str("content", make_content_with_text("result"))
+    tool_in.set_str("isError", JsVal.of_bool(true))
+    var tool_msg = create_tool_result_message(tool_in.move)
+
+    var all_msgs = JsVal.of_array()
+    all_msgs.arr_push(sys_empty.share())
+    all_msgs.arr_push(sys_text.share())
+    all_msgs.arr_push(dev_msg.share())
+    all_msgs.arr_push(usr_msg.share())
+    all_msgs.arr_push(ast_msg.share())
+    all_msgs.arr_push(tool_msg.share())
+
+    var all_uuid = true
+    var all_frozen = true
+    var mi = 0
+    while mi < all_msgs.arr_len() {
+        var m = all_msgs.arr_get(mi)
+        var mid = proxy_get(m.share(), JsKey.str("id"), m.share()).as_str()
+        var ok_u = is_uuid_v4(mid)
+        if !ok_u { all_uuid = false }
+        var ok_f = m.is_frozen()
+        if !ok_f { all_frozen = false }
+        mi = mi + 1
+    }
+
+    var sys_src = proxy_get(sys_empty.share(), JsKey.str("source"), sys_empty.share())
+    var ast_msrc = proxy_get(ast_msg.share(), JsKey.str("source"), ast_msg.share())
+    var p2 = JsVal.of_object()
+    p2.set_str("sysEmptyLen", JsVal.of_int(proxy_get(sys_empty.share(), JsKey.str("content"), sys_empty.share()).arr_len()))
+    p2.set_str("sysEmptyRole", proxy_get(sys_empty.share(), JsKey.str("role"), sys_empty.share()))
+    p2.set_str("sysEmptySrcKind", proxy_get(sys_src.share(), JsKey.str("kind"), sys_src.share()))
+    p2.set_str("sysTextLen", JsVal.of_int(proxy_get(sys_text.share(), JsKey.str("content"), sys_text.share()).arr_len()))
+    p2.set_str("devRole", proxy_get(dev_msg.share(), JsKey.str("role"), dev_msg.share()))
+    p2.set_str("usrRole", proxy_get(usr_msg.share(), JsKey.str("role"), usr_msg.share()))
+    p2.set_str("astRole", proxy_get(ast_msg.share(), JsKey.str("role"), ast_msg.share()))
+    p2.set_str("astSrcKind", proxy_get(ast_msrc.share(), JsKey.str("kind"), ast_msrc.share()))
+    p2.set_str("astProvider", proxy_get(ast_msrc.share(), JsKey.str("provider"), ast_msrc.share()))
+    p2.set_str("toolRole", proxy_get(tool_msg.share(), JsKey.str("role"), tool_msg.share()))
+    p2.set_str("toolCallId", proxy_get(tool_msg.share(), JsKey.str("toolCallId"), tool_msg.share()))
+    p2.set_str("toolIsError", proxy_get(tool_msg.share(), JsKey.str("isError"), tool_msg.share()))
+    p2.set_str("allUuidV4", JsVal.of_bool(all_uuid))
+    p2.set_str("allFrozen", JsVal.of_bool(all_frozen))
+    trace_line(c, 2, "message_constructors", p2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_content_image_file_and_tool_projections() void {
+    var c = "case_2_v02_content_image_file_and_tool_projections"
+    var img_ref = JsVal.of_object()
+    img_ref.set_str("attachmentId", JsVal.of_str("sha256:abcdef1234567890"))
+    img_ref.set_str("mediaType", JsVal.of_str("image/png"))
+    img_ref.set_str("width", JsVal.of_int(640))
+    img_ref.set_str("height", JsVal.of_int(480))
+    img_ref.set_str("bytes", JsVal.of_int(1200))
+    img_ref.set_str("name", JsVal.of_str("pic.png"))
+
+    var file_ref = JsVal.of_object()
+    file_ref.set_str("attachmentId", JsVal.of_str("sha256:1122334455667788"))
+    file_ref.set_str("mediaType", JsVal.of_str("text/plain"))
+    file_ref.set_str("bytes", JsVal.of_int(42))
+    file_ref.set_str("name", JsVal.of_str("notes.txt"))
+
+    var store = JsVal.of_object()
+    store.set_str("imageHostPath", make_fn("imageHostPath"))
+    var access = resolve_image_attachment_access(store.share(), make_fn("mapSandbox"), img_ref.share())
+    var access_miss = resolve_image_attachment_access(store.move, make_fn("mapUndef"), img_ref.share())
+
+    var img_b1 = JsVal.of_object()
+    img_b1.set_str("type", JsVal.of_str("image"))
+    img_b1.set_str("attachment", img_ref.share())
+    var img_b2 = JsVal.of_object()
+    img_b2.set_str("type", JsVal.of_str("image"))
+    img_b2.set_str("attachment", img_ref.share())
+    img_b2.set_str("offloaded", JsVal.of_bool(true))
+    var img_c = JsVal.of_array()
+    img_c.arr_push(img_b1.move)
+    img_c.arr_push(img_b2.move)
+    var img_msg = JsVal.of_object()
+    img_msg.set_str("id", JsVal.of_str(message_id("m-img")))
+    img_msg.set_str("role", JsVal.of_str("user"))
+    img_msg.set_str("source", make_user_src())
+    img_msg.set_str("content", img_c.move)
+
+    var file_b = JsVal.of_object()
+    file_b.set_str("type", JsVal.of_str("file"))
+    file_b.set_str("attachment", file_ref.share())
+    var file_c = JsVal.of_array()
+    file_c.arr_push(file_b.move)
+    var file_msg = JsVal.of_object()
+    file_msg.set_str("role", JsVal.of_str("user"))
+    file_msg.set_str("content", file_c.move)
+
+    var plain_msg = JsVal.of_object()
+    plain_msg.set_str("id", JsVal.of_str(message_id("m-plain")))
+    plain_msg.set_str("role", JsVal.of_str("user"))
+    plain_msg.set_str("source", make_user_src())
+    plain_msg.set_str("content", make_content_with_text("plain"))
+
+    var pf_in = JsVal.of_array()
+    pf_in.arr_push(plain_msg.share())
+    pf_in.arr_push(file_msg.move)
+    var pf_out = project_files_to_text(pf_in.move, make_fn("resolveFile"))
+    var pf_none_in = JsVal.of_array()
+    pf_none_in.arr_push(plain_msg.share())
+    var pf_none = project_files_to_text(pf_none_in.move, make_fn("resolveFile"))
+
+    var po_in = JsVal.of_array()
+    po_in.arr_push(plain_msg.share())
+    po_in.arr_push(img_msg.share())
+    var po_out = project_offloaded_images(po_in.move, make_fn("offPlaceholder"))
+
+    var pt_in = JsVal.of_array()
+    pt_in.arr_push(plain_msg.share())
+    pt_in.arr_push(img_msg.share())
+    var pt_out = project_images_for_text_model(pt_in.move)
+
+    var off_in = JsVal.of_array()
+    off_in.arr_push(img_msg.share())
+    off_in.arr_push(img_msg.share())
+    var b_lim = JsVal.of_object()
+    b_lim.set_str("representation", JsVal.of_str("base64"))
+    b_lim.set_str("maxImages", JsVal.of_int(1))
+    b_lim.set_str("maxBytes", JsVal.of_int(10000))
+    b_lim.set_str("countQuantum", JsVal.of_int(1))
+    b_lim.set_str("byteQuantum", JsVal.of_int(1))
+    var offload_count = required_image_offload(off_in.move, b_lim.move, make_fn("bytes300"))
+
+    var unb_in = JsVal.of_array()
+    unb_in.arr_push(img_msg.share())
+    var b_unb = JsVal.of_object()
+    b_unb.set_str("representation", JsVal.of_str("base64"))
+    var offload_unb = required_image_offload(unb_in.move, b_unb.move, make_fn("bytes300"))
+
+    var ver = JsVal.of_object()
+    ver.set_str("width", JsVal.of_int(320))
+    ver.set_str("height", JsVal.of_int(240))
+
+    var has_img_arr = JsVal.of_array()
+    has_img_arr.arr_push(JsVal.of_bool(content_has_image(proxy_get(img_msg.share(), JsKey.str("content"), img_msg.share()))))
+    has_img_arr.arr_push(JsVal.of_bool(content_has_image(proxy_get(plain_msg.share(), JsKey.str("content"), plain_msg.share()))))
+
+    var has_file_arr = JsVal.of_array()
+    has_file_arr.arr_push(JsVal.of_bool(content_has_file(proxy_get(file_msg.share(), JsKey.str("content"), file_msg.share()))))
+    has_file_arr.arr_push(JsVal.of_bool(content_has_file(proxy_get(plain_msg.share(), JsKey.str("content"), plain_msg.share()))))
+
+    var plain_cid = plain_msg.container_id()
+    var pf0 = pf_out.arr_get(0)
+    var pfn0 = pf_none.arr_get(0)
+    var po0 = po_out.arr_get(0)
+    var po1 = po_out.arr_get(1)
+    var pt0 = pt_out.arr_get(0)
+    var pt1 = pt_out.arr_get(1)
+
+    var p1 = JsVal.of_object()
+    p1.set_str("access", access.share())
+    p1.set_str("accessMissIsUndefined", JsVal.of_bool(access_miss.tag() == 0))
+    p1.set_str("textOnly", JsVal.of_str(text_only_image_text(img_ref.share())))
+    p1.set_str("reqHandleNoAccess", JsVal.of_str(request_image_handle_text(img_ref.share(), ver.share(), JsVal.of_undefined())))
+    p1.set_str("reqHandleWithAccess", JsVal.of_str(request_image_handle_text(img_ref.share(), ver.move, access.share())))
+    p1.set_str("offloadedNoAccess", JsVal.of_str(offloaded_image_text(img_ref.share(), JsVal.of_undefined())))
+    p1.set_str("offloadedWithAccess", JsVal.of_str(offloaded_image_text(img_ref.move, access.move)))
+    p1.set_str("fileHandleNoPath", JsVal.of_str(file_handle_text(file_ref.share(), JsVal.of_undefined())))
+    p1.set_str("fileHandleWithPath", JsVal.of_str(file_handle_text(file_ref.move, JsVal.of_str("/ro/notes.txt"))))
+    p1.set_str("hasImage", has_img_arr.move)
+    p1.set_str("hasFile", has_file_arr.move)
+    p1.set_str("projFilesIdentityKept", JsVal.of_bool(pf0.container_id() == plain_cid && pfn0.container_id() == plain_cid))
+    p1.set_str("projFilesHasId", JsVal.of_bool(pf_out.arr_get(1).has_own(JsKey.str("id"))))
+    p1.set_str("projOffIdentityKept", JsVal.of_bool(po0.container_id() == plain_cid))
+    p1.set_str("projOffText", proxy_get(po1.share(), JsKey.str("content"), po1.share()).arr_get(1))
+    p1.set_str("projTextIdentityKept", JsVal.of_bool(pt0.container_id() == plain_cid))
+    p1.set_str("projTextBlock0", proxy_get(pt1.share(), JsKey.str("content"), pt1.share()).arr_get(0))
+    p1.set_str("offloadCount", JsVal.of_int(offload_count))
+    p1.set_str("offloadUnbounded", JsVal.of_int(offload_unb))
+    trace_line(c, 1, "image_and_file_projections", p1)
+
+    var sch = JsVal.of_object()
+    sch.set_str("type", JsVal.of_str("object"))
+    var t_a = JsVal.of_object()
+    t_a.set_str("name", JsVal.of_str("A"))
+    t_a.set_str("description", JsVal.of_str("a"))
+    t_a.set_str("inputSchema", sch.share())
+    var t_b = JsVal.of_object()
+    t_b.set_str("name", JsVal.of_str("B"))
+    t_b.set_str("description", JsVal.of_str("b"))
+    t_b.set_str("inputSchema", sch.move)
+    t_b.set_str("deferLoading", JsVal.of_bool(true))
+
+    var add_blk = JsVal.of_object()
+    add_blk.set_str("type", JsVal.of_str("tool-addition"))
+    add_blk.set_str("toolName", JsVal.of_str("B"))
+    var d1_c = JsVal.of_array()
+    d1_c.arr_push(add_blk.move)
+    var d1 = JsVal.of_object()
+    d1.set_str("id", JsVal.of_str(message_id("d-1")))
+    d1.set_str("role", JsVal.of_str("developer"))
+    d1.set_str("source", make_user_src())
+    d1.set_str("content", d1_c.move)
+
+    var rem_blk = JsVal.of_object()
+    rem_blk.set_str("type", JsVal.of_str("tool-removal"))
+    rem_blk.set_str("toolName", JsVal.of_str("A"))
+    var d2_c = JsVal.of_array()
+    d2_c.arr_push(rem_blk.move)
+    var d2 = JsVal.of_object()
+    d2.set_str("id", JsVal.of_str(message_id("d-2")))
+    d2.set_str("role", JsVal.of_str("developer"))
+    d2.set_str("source", make_user_src())
+    d2.set_str("content", d2_c.move)
+
+    var h_tools = JsVal.of_array()
+    h_tools.arr_push(t_a.share())
+    var u1_adds = JsVal.of_array()
+    u1_adds.arr_push(t_b.share())
+    var u1 = JsVal.of_object()
+    u1.set_str("messageId", JsVal.of_str(message_id("d-1")))
+    u1.set_str("additions", u1_adds.move)
+    var u2 = JsVal.of_object()
+    u2.set_str("messageId", JsVal.of_str(message_id("d-2")))
+    u2.set_str("additions", JsVal.of_array())
+    var h_updates = JsVal.of_array()
+    h_updates.arr_push(u1.move)
+    h_updates.arr_push(u2.move)
+    var hist = JsVal.of_object()
+    hist.set_str("tools", h_tools.move)
+    hist.set_str("updates", h_updates.move)
+
+    var msgs = JsVal.of_array()
+    msgs.arr_push(plain_msg.share())
+    msgs.arr_push(d1.share())
+    msgs.arr_push(d2.move)
+    var tools = JsVal.of_array()
+    tools.arr_push(t_a.share())
+    tools.arr_push(t_b.move)
+
+    var p_undef = project_tool_updates(msgs.share(), tools.share(), JsVal.of_undefined(), hist.share())
+    var p_add = project_tool_updates(msgs.share(), tools.share(), JsVal.of_str("addition-only"), hist.share())
+    var p_in = project_tool_updates(msgs.move, tools.move, JsVal.of_str("in-history"), hist.move)
+
+    var nh_msgs = JsVal.of_array()
+    nh_msgs.arr_push(plain_msg.move)
+    nh_msgs.arr_push(d1.move)
+    var nh_tools = JsVal.of_array()
+    nh_tools.arr_push(t_a.move)
+    var p_no_hist = project_tool_updates(nh_msgs.move, nh_tools.move, JsVal.of_str("in-history"), JsVal.of_undefined())
+
+    var u_tools = proxy_get(p_undef.share(), JsKey.str("tools"), p_undef.share())
+    var undef_has_defer = false
+    var ui = 0
+    while ui < u_tools.arr_len() {
+        var dt = proxy_get(u_tools.arr_get(ui).share(), JsKey.str("deferLoading"), u_tools.arr_get(ui).share())
+        if dt.tag() == 2 && dt.as_bool() { undef_has_defer = true }
+        ui = ui + 1
+    }
+    var ao_tools = proxy_get(p_add.share(), JsKey.str("tools"), p_add.share())
+    var ao_names = JsVal.of_array()
+    var ai = 0
+    while ai < ao_tools.arr_len() {
+        ao_names.arr_push(proxy_get(ao_tools.arr_get(ai).share(), JsKey.str("name"), ao_tools.arr_get(ai).share()))
+        ai = ai + 1
+    }
+    var ih_msgs = proxy_get(p_in.share(), JsKey.str("messages"), p_in.share())
+    var ih_tools = proxy_get(p_in.share(), JsKey.str("tools"), p_in.share())
+    var ih_defer_b = false
+    var bi = 0
+    while bi < ih_tools.arr_len() {
+        var it = ih_tools.arr_get(bi)
+        var inm = proxy_get(it.share(), JsKey.str("name"), it.share())
+        var idf = proxy_get(it.share(), JsKey.str("deferLoading"), it.share())
+        if inm.tag() == TAG_STR && inm.as_str() == "B" && idf.tag() == 2 && idf.as_bool() {
+            ih_defer_b = true
+        }
+        bi = bi + 1
+    }
+
+    var p2 = JsVal.of_object()
+    p2.set_str("undefMsgLen", JsVal.of_int(proxy_get(p_undef.share(), JsKey.str("messages"), p_undef.share()).arr_len()))
+    p2.set_str("undefHasDefer", JsVal.of_bool(undef_has_defer))
+    p2.set_str("addOnlyMsgLen", JsVal.of_int(proxy_get(p_add.share(), JsKey.str("messages"), p_add.share()).arr_len()))
+    p2.set_str("addOnlyToolNames", ao_names.move)
+    p2.set_str("inHistMsgLen", JsVal.of_int(ih_msgs.arr_len()))
+    p2.set_str("inHistD1Len", JsVal.of_int(proxy_get(ih_msgs.arr_get(1).share(), JsKey.str("content"), ih_msgs.arr_get(1).share()).arr_len()))
+    p2.set_str("inHistD2Len", JsVal.of_int(proxy_get(ih_msgs.arr_get(2).share(), JsKey.str("content"), ih_msgs.arr_get(2).share()).arr_len()))
+    p2.set_str("inHistDeferB", JsVal.of_bool(ih_defer_b))
+    p2.set_str("noHistMsgLen", JsVal.of_int(proxy_get(p_no_hist.share(), JsKey.str("messages"), p_no_hist.share()).arr_len()))
+    trace_line(c, 2, "project_tool_updates", p2)
+    say("CASE_PASS|" + c)
+}
+
+fn make_bstart(idx int, bt Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("block-start"))
+    o.set_str("index", JsVal.of_int(idx))
+    o.set_str("blockType", JsVal.of_str(bt))
+    return o.move
+}
+
+fn make_tdelta(idx int, text Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("text-delta"))
+    o.set_str("index", JsVal.of_int(idx))
+    o.set_str("text", JsVal.of_str(text))
+    return o.move
+}
+
+fn make_rdelta(idx int, text Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("reasoning-delta"))
+    o.set_str("index", JsVal.of_int(idx))
+    o.set_str("text", JsVal.of_str(text))
+    return o.move
+}
+
+fn make_bend(idx int, blk JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("block-end"))
+    o.set_str("index", JsVal.of_int(idx))
+    o.set_str("block", blk)
+    return o.move
+}
+
+fn make_tc_blk(id Str, name Str, args Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("tool-call"))
+    o.set_str("id", JsVal.of_str(id))
+    o.set_str("name", JsVal.of_str(name))
+    o.set_str("arguments", JsVal.of_str(args))
+    return o.move
+}
+
+fn make_usage_chunk(inp int, outp int) JsVal {
+    var u = JsVal.of_object()
+    u.set_str("inputTokens", JsVal.of_int(inp))
+    u.set_str("outputTokens", JsVal.of_int(outp))
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("usage"))
+    o.set_str("usage", u.move)
+    return o.move
+}
+
+fn make_finish_chunk(kind Str, replay JsVal) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("kind", JsVal.of_str(kind))
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("finish"))
+    o.set_str("reason", r.move)
+    if replay.tag() != 0 {
+        o.set_str("replayState", replay)
+    }
+    return o.move
+}
+
+fn case_3_v03_block_assembler_replay_and_interruption() void {
+    var c = "case_3_v03_block_assembler_replay_and_interruption"
+    var a = block_assembler_create()
+    a.push(make_bstart(0, "text"))
+    a.push(make_bstart(0, "reasoning"))
+    a.push(make_tdelta(0, "Hel"))
+    a.push(make_tdelta(0, "lo"))
+    a.push(make_bend(0, make_text_blk("Hello")))
+    a.push(make_bend(0, make_text_blk("IGNORED")))
+    a.push(make_tdelta(0, " straggler"))
+    var tcd = JsVal.of_object()
+    tcd.set_str("type", JsVal.of_str("tool-call-delta"))
+    tcd.set_str("index", JsVal.of_int(1))
+    tcd.set_str("id", JsVal.of_str(tool_call_id("")))
+    tcd.set_str("argumentsDelta", JsVal.of_str("{\"x\":1}"))
+    a.push(tcd.move)
+    a.push(make_usage_chunk(10, 20))
+    a.push(make_finish_chunk("stop", JsVal.of_undefined()))
+
+    var open_only = block_assembler_create()
+    var tcd2 = JsVal.of_object()
+    tcd2.set_str("type", JsVal.of_str("tool-call-delta"))
+    tcd2.set_str("index", JsVal.of_int(2))
+    tcd2.set_str("argumentsDelta", JsVal.of_str("{}"))
+    open_only.push(tcd2.move)
+
+    var def_fin = block_assembler_create().finish()
+    var bad_threw = false
+    try {
+        var bogus = JsVal.of_object()
+        bogus.set_str("type", JsVal.of_str("bogus"))
+        block_assembler_create().push(bogus.move)
+    } catch m {
+        var _ig = take_thrown_val(m)
+        bad_threw = true
+    }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("blocks", a.blocks())
+    p1.set_str("usage", a.usage())
+    p1.set_str("finish", a.finish())
+    p1.set_str("openToolBlocks", open_only.blocks())
+    p1.set_str("defaultFinish", def_fin)
+    p1.set_str("badChunkThrew", JsVal.of_bool(bad_threw))
+    trace_line(c, 1, "block_assembler_lifecycle", p1)
+
+    var mt = block_assembler_create()
+    mt.push(make_bend(0, make_text_blk("keep")))
+    mt.push(make_bend(1, make_tc_blk(tool_call_id("c1"), "fn", "{}")))
+    var r1 = JsVal.of_object()
+    r1.set_str("id", JsVal.of_str("r1"))
+    var b0 = JsVal.of_object()
+    b0.set_str("b", JsVal.of_int(0))
+    var b1 = JsVal.of_object()
+    b1.set_str("b", JsVal.of_int(1))
+    var r1_blks = JsVal.of_array()
+    r1_blks.arr_push(b0.share())
+    r1_blks.arr_push(b1.share())
+    var rs1 = JsVal.of_object()
+    rs1.set_str("response", r1.move)
+    rs1.set_str("blocks", r1_blks.move)
+    mt.push(make_finish_chunk("max-tokens", rs1.move))
+
+    var mis = block_assembler_create()
+    mis.push(make_bend(0, make_text_blk("only")))
+    var r2 = JsVal.of_object()
+    r2.set_str("id", JsVal.of_str("r2"))
+    var r2_blks = JsVal.of_array()
+    r2_blks.arr_push(b0.move)
+    r2_blks.arr_push(b1.move)
+    var rs2 = JsVal.of_object()
+    rs2.set_str("response", r2.move)
+    rs2.set_str("blocks", r2_blks.move)
+    mis.push(make_finish_chunk("stop", rs2.move))
+
+    var intr = block_assembler_create()
+    intr.push(make_tdelta(0, "partial"))
+    intr.push(make_rdelta(1, "   "))
+    intr.push(make_rdelta(2, "think"))
+    intr.push(make_bend(3, make_tc_blk(tool_call_id("c2"), "fn", "{}")))
+    intr.push(make_bstart(4, "unknown-kind"))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("mtBlocks", mt.blocks())
+    p2.set_str("mtReplay", mt.replay_state())
+    p2.set_str("misReplayIsUndefined", JsVal.of_bool(mis.replay_state().tag() == 0))
+    p2.set_str("interruptedBlocks", intr.interrupted_blocks())
+    trace_line(c, 2, "replay_and_interrupted_blocks", p2)
+    say("CASE_PASS|" + c)
+}
+
+fn make_timed(time int, chunk JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("time", JsVal.of_int(time))
+    o.set_str("chunk", chunk)
+    return o.move
+}
+
+fn check_expand_rejects(rec JsVal) bool {
+    var arr = JsVal.of_array()
+    arr.arr_push(rec)
+    try {
+        var _x = expand_assistant_stream(arr.move)
+    } catch m {
+        var _ig = take_thrown_val(m)
+        return true
+    }
+    return false
+}
+
+fn case_4_v04_assistant_stream_compaction_validation_and_readers() void {
+    var c = "case_4_v04_assistant_stream_compaction_validation_and_readers"
+    var acc = assistant_stream_accumulator_create()
+    var _t0 = acc.push(make_timed(100, make_bstart(0, "text")))
+    var _t1 = acc.push(make_timed(101, make_tdelta(0, "Hi")))
+    var _t2 = acc.push(make_timed(105, make_tdelta(0, "!")))
+    var snap1 = acc.snapshot()
+    var _t3 = acc.push(make_timed(110, make_rdelta(1, "r")))
+    var tc1 = JsVal.of_object()
+    tc1.set_str("type", JsVal.of_str("tool-call-delta"))
+    tc1.set_str("index", JsVal.of_int(2))
+    tc1.set_str("id", JsVal.of_str(tool_call_id("tc")))
+    tc1.set_str("name", JsVal.of_str("go"))
+    tc1.set_str("argumentsDelta", JsVal.of_str("{"))
+    var _t4 = acc.push(make_timed(112, tc1.move))
+    var tc2 = JsVal.of_object()
+    tc2.set_str("type", JsVal.of_str("tool-call-delta"))
+    tc2.set_str("index", JsVal.of_int(2))
+    tc2.set_str("id", JsVal.of_str(tool_call_id("tc")))
+    tc2.set_str("name", JsVal.of_str("go"))
+    tc2.set_str("argumentsDelta", JsVal.of_str("}"))
+    var _t5 = acc.push(make_timed(115, tc2.move))
+    var tc3 = JsVal.of_object()
+    tc3.set_str("type", JsVal.of_str("tool-call-delta"))
+    tc3.set_str("index", JsVal.of_int(2))
+    tc3.set_str("id", JsVal.of_str(tool_call_id("tc")))
+    tc3.set_str("name", JsVal.of_str(""))
+    tc3.set_str("argumentsDelta", JsVal.of_str("{}"))
+    var _t6 = acc.push(make_timed(116, tc3.move))
+    var _t7 = acc.push(make_timed(120, make_usage_chunk(3, 4)))
+    var _t8 = acc.push(make_timed(121, make_finish_chunk("stop", JsVal.of_undefined())))
+    var snap2 = acc.snapshot()
+    var expanded = expand_assistant_stream(snap2.share())
+
+    // 21 malformed durable records mirroring assistant-stream.spec.ts
+    var bad_count = 0
+    var all_ok = true
+    var ok_i = false
+    // 1. null
+    ok_i = check_expand_rejects(JsVal.of_null())
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 2. []
+    ok_i = check_expand_rejects(JsVal.of_array())
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 3. future
+    var b3 = JsVal.of_object()
+    b3.set_str("type", JsVal.of_str("future"))
+    ok_i = check_expand_rejects(b3.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 4. empty texts
+    var b4 = JsVal.of_object()
+    b4.set_str("type", JsVal.of_str("text-chunks"))
+    b4.set_str("time0", JsVal.of_int(1))
+    b4.set_str("index", JsVal.of_int(0))
+    b4.set_str("dt", JsVal.of_array())
+    b4.set_str("texts", JsVal.of_array())
+    ok_i = check_expand_rejects(b4.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 5. non-string texts
+    var b5t = JsVal.of_array()
+    b5t.arr_push(JsVal.of_int(1))
+    var b5 = JsVal.of_object()
+    b5.set_str("type", JsVal.of_str("reasoning-chunks"))
+    b5.set_str("time0", JsVal.of_int(1))
+    b5.set_str("index", JsVal.of_int(0))
+    b5.set_str("dt", JsVal.of_array())
+    b5.set_str("texts", b5t.move)
+    ok_i = check_expand_rejects(b5.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 6. time0: 0.5
+    var a1 = JsVal.of_array()
+    a1.arr_push(JsVal.of_str("a"))
+    var b6 = JsVal.of_object()
+    b6.set_str("type", JsVal.of_str("text-chunks"))
+    b6.set_str("time0", JsVal.of_float(0.5d))
+    b6.set_str("index", JsVal.of_int(0))
+    b6.set_str("dt", JsVal.of_array())
+    b6.set_str("texts", a1.share())
+    ok_i = check_expand_rejects(b6.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 7. index: -0
+    var b7 = JsVal.of_object()
+    b7.set_str("type", JsVal.of_str("text-chunks"))
+    b7.set_str("time0", JsVal.of_int(1))
+    b7.set_str("index", JsVal.of_neg_zero())
+    b7.set_str("dt", JsVal.of_array())
+    b7.set_str("texts", a1.share())
+    ok_i = check_expand_rejects(b7.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 8. index: -1
+    var b8 = JsVal.of_object()
+    b8.set_str("type", JsVal.of_str("text-chunks"))
+    b8.set_str("time0", JsVal.of_int(1))
+    b8.set_str("index", JsVal.of_int(-1))
+    b8.set_str("dt", JsVal.of_array())
+    b8.set_str("texts", a1.share())
+    ok_i = check_expand_rejects(b8.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 9. dt float
+    var b9d = JsVal.of_array()
+    b9d.arr_push(JsVal.of_float(0.5d))
+    var ab = JsVal.of_array()
+    ab.arr_push(JsVal.of_str("a"))
+    ab.arr_push(JsVal.of_str("b"))
+    var b9 = JsVal.of_object()
+    b9.set_str("type", JsVal.of_str("text-chunks"))
+    b9.set_str("time0", JsVal.of_int(1))
+    b9.set_str("index", JsVal.of_int(0))
+    b9.set_str("dt", b9d.move)
+    b9.set_str("texts", ab.share())
+    ok_i = check_expand_rejects(b9.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 10. dt length mismatch
+    var d1 = JsVal.of_array()
+    d1.arr_push(JsVal.of_int(1))
+    var b10 = JsVal.of_object()
+    b10.set_str("type", JsVal.of_str("text-chunks"))
+    b10.set_str("time0", JsVal.of_int(1))
+    b10.set_str("index", JsVal.of_int(0))
+    b10.set_str("dt", d1.share())
+    b10.set_str("texts", a1.share())
+    ok_i = check_expand_rejects(b10.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 11. member time overflow
+    var b11 = JsVal.of_object()
+    b11.set_str("type", JsVal.of_str("text-chunks"))
+    b11.set_str("time0", JsVal.of_float(9007199254740991.0d))
+    b11.set_str("index", JsVal.of_int(0))
+    b11.set_str("dt", d1.move)
+    b11.set_str("texts", ab.move)
+    ok_i = check_expand_rejects(b11.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 12. tool-call empty id
+    var b12 = JsVal.of_object()
+    b12.set_str("type", JsVal.of_str("tool-call-chunks"))
+    b12.set_str("time0", JsVal.of_int(1))
+    b12.set_str("index", JsVal.of_int(0))
+    b12.set_str("id", JsVal.of_str(""))
+    b12.set_str("dt", JsVal.of_array())
+    b12.set_str("args", a1.share())
+    ok_i = check_expand_rejects(b12.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 13. tool-call empty name
+    var b13 = JsVal.of_object()
+    b13.set_str("type", JsVal.of_str("tool-call-chunks"))
+    b13.set_str("time0", JsVal.of_int(1))
+    b13.set_str("index", JsVal.of_int(0))
+    b13.set_str("id", JsVal.of_str("id"))
+    b13.set_str("name", JsVal.of_str(""))
+    b13.set_str("dt", JsVal.of_array())
+    b13.set_str("args", a1.share())
+    ok_i = check_expand_rejects(b13.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 14. tool-call empty args
+    var b14 = JsVal.of_object()
+    b14.set_str("type", JsVal.of_str("tool-call-chunks"))
+    b14.set_str("time0", JsVal.of_int(1))
+    b14.set_str("index", JsVal.of_int(0))
+    b14.set_str("id", JsVal.of_str("id"))
+    b14.set_str("dt", JsVal.of_array())
+    b14.set_str("args", JsVal.of_array())
+    ok_i = check_expand_rejects(b14.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 15. tool-call non-string args
+    var b15a = JsVal.of_array()
+    b15a.arr_push(JsVal.of_int(1))
+    var b15 = JsVal.of_object()
+    b15.set_str("type", JsVal.of_str("tool-call-chunks"))
+    b15.set_str("time0", JsVal.of_int(1))
+    b15.set_str("index", JsVal.of_int(0))
+    b15.set_str("id", JsVal.of_str("id"))
+    b15.set_str("dt", JsVal.of_array())
+    b15.set_str("args", b15a.move)
+    ok_i = check_expand_rejects(b15.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 16. chunk time float
+    var b16 = JsVal.of_object()
+    b16.set_str("type", JsVal.of_str("chunk"))
+    b16.set_str("time", JsVal.of_float(0.5d))
+    b16.set_str("chunk", make_finish_chunk("stop", JsVal.of_undefined()))
+    ok_i = check_expand_rejects(b16.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 17. chunk null
+    var b17 = JsVal.of_object()
+    b17.set_str("type", JsVal.of_str("chunk"))
+    b17.set_str("time", JsVal.of_int(1))
+    b17.set_str("chunk", JsVal.of_null())
+    ok_i = check_expand_rejects(b17.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 18. chunk array
+    var b18 = JsVal.of_object()
+    b18.set_str("type", JsVal.of_str("chunk"))
+    b18.set_str("time", JsVal.of_int(1))
+    b18.set_str("chunk", JsVal.of_array())
+    ok_i = check_expand_rejects(b18.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 19. chunk with undefined field
+    var b19c = JsVal.of_object()
+    b19c.set_str("type", JsVal.of_str("future"))
+    b19c.set_str("bad", JsVal.of_undefined())
+    var b19 = JsVal.of_object()
+    b19.set_str("type", JsVal.of_str("chunk"))
+    b19.set_str("time", JsVal.of_int(1))
+    b19.set_str("chunk", b19c.move)
+    ok_i = check_expand_rejects(b19.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 20. extra key on text-chunks
+    var b20 = JsVal.of_object()
+    b20.set_str("type", JsVal.of_str("text-chunks"))
+    b20.set_str("time0", JsVal.of_int(1))
+    b20.set_str("index", JsVal.of_int(0))
+    b20.set_str("dt", JsVal.of_array())
+    b20.set_str("texts", a1.move)
+    b20.set_str("extra", JsVal.of_bool(true))
+    ok_i = check_expand_rejects(b20.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+    // 21. extra key on chunk
+    var b21 = JsVal.of_object()
+    b21.set_str("type", JsVal.of_str("chunk"))
+    b21.set_str("time", JsVal.of_int(1))
+    b21.set_str("chunk", make_finish_chunk("stop", JsVal.of_undefined()))
+    b21.set_str("extra", JsVal.of_bool(true))
+    ok_i = check_expand_rejects(b21.move)
+    bad_count = bad_count + 1
+    if !ok_i { all_ok = false }
+
+    var p1 = JsVal.of_object()
+    p1.set_str("snap1Len", JsVal.of_int(snap1.arr_len()))
+    p1.set_str("snap2Len", JsVal.of_int(snap2.arr_len()))
+    p1.set_str("expandedLen", JsVal.of_int(expanded.arr_len()))
+    p1.set_str("expanded", expanded.share())
+    p1.set_str("badCount", JsVal.of_int(bad_count))
+    p1.set_str("allBadRejected", JsVal.of_bool(all_ok))
+    trace_line(c, 1, "compaction_and_validation", p1)
+
+    // Step 2: readers and genuine Proxy early-exit counters
+    var read_state = JsVal.of_object()
+    read_state.set_str("reads", JsVal.of_int(0))
+    var raw_frags = JsVal.of_object()
+    raw_frags.set_str("length", JsVal.of_int(4))
+    raw_frags.set_str("0", JsVal.of_str(""))
+    raw_frags.set_str("1", JsVal.of_str("   "))
+    raw_frags.set_str("2", JsVal.of_str("hit"))
+    raw_frags.set_str("3", JsVal.of_str("never"))
+    var counted = create_proxy(raw_frags.move, CountingProxyHandler { op: "count", state: read_state.share() })
+    var run_dt = JsVal.of_array()
+    run_dt.arr_push(JsVal.of_int(1))
+    run_dt.arr_push(JsVal.of_int(2))
+    run_dt.arr_push(JsVal.of_int(3))
+    var run = JsVal.of_object()
+    run.set_str("type", JsVal.of_str("text-chunks"))
+    run.set_str("time0", JsVal.of_int(10))
+    run.set_str("index", JsVal.of_int(0))
+    run.set_str("dt", run_dt.move)
+    run.set_str("texts", counted.move)
+
+    var first_vis = run_first_visible_time(run.share())
+    var vis_reads = proxy_get(read_state.share(), JsKey.str("reads"), read_state.share()).as_int()
+    read_state.set_str("reads", JsVal.of_int(0))
+    var first_tok = run_first_token_time(run.move)
+    var tok_reads = proxy_get(read_state.share(), JsKey.str("reads"), read_state.share()).as_int()
+
+    var unreachable = create_proxy(JsVal.of_object(), CountingProxyHandler { op: "throw", state: JsVal.of_undefined() })
+    var yo_arr = JsVal.of_array()
+    yo_arr.arr_push(JsVal.of_str("yo"))
+    var yo_rec = JsVal.of_object()
+    yo_rec.set_str("type", JsVal.of_str("text-chunks"))
+    yo_rec.set_str("time0", JsVal.of_int(50))
+    yo_rec.set_str("index", JsVal.of_int(0))
+    yo_rec.set_str("dt", JsVal.of_array())
+    yo_rec.set_str("texts", yo_arr.move)
+    var short_stream = JsVal.of_array()
+    short_stream.arr_push(yo_rec.move)
+    short_stream.arr_push(unreachable.move)
+
+    var s_tok = assistant_stream_first_token_time(short_stream.share())
+    var s_vis = assistant_stream_has_visible_content(short_stream.share())
+    var s_txt = assistant_stream_has_visible_text(short_stream.move)
+
+    var compact_asm = assemble_assistant_stream(snap2.share(), block_assembler_create())
+    var exp_asm = block_assembler_create()
+    var ei = 0
+    while ei < expanded.arr_len() {
+        var item = expanded.arr_get(ei)
+        exp_asm.push(proxy_get(item.share(), JsKey.str("chunk"), item.share()))
+        ei = ei + 1
+    }
+    var eq_blocks = js_json_stringify(compact_asm.blocks()) == js_json_stringify(exp_asm.blocks())
+
+    var tc_named = JsVal.of_object()
+    tc_named.set_str("type", JsVal.of_str("tool-call-delta"))
+    tc_named.set_str("index", JsVal.of_int(0))
+    tc_named.set_str("id", JsVal.of_str(tool_call_id("c")))
+    tc_named.set_str("name", JsVal.of_str("n"))
+    tc_named.set_str("argumentsDelta", JsVal.of_str(""))
+
+    var flags = JsVal.of_array()
+    flags.arr_push(JsVal.of_bool(is_token_delta(make_tdelta(0, ""))))
+    flags.arr_push(JsVal.of_bool(is_token_delta(tc_named.move)))
+    flags.arr_push(JsVal.of_bool(is_visible_chunk(make_rdelta(0, "  "))))
+    flags.arr_push(JsVal.of_bool(is_visible_chunk(make_rdelta(0, "x"))))
+    flags.arr_push(JsVal.of_bool(chunk_has_visible_text(make_rdelta(0, "x"))))
+    flags.arr_push(JsVal.of_bool(chunk_has_visible_text(make_tdelta(0, "x"))))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("flags", flags.move)
+    p2.set_str("firstVis", first_vis.move)
+    p2.set_str("visReads", JsVal.of_int(vis_reads))
+    p2.set_str("firstTok", first_tok.move)
+    p2.set_str("tokReads", JsVal.of_int(tok_reads))
+    p2.set_str("sTok", s_tok.move)
+    p2.set_str("sVis", JsVal.of_bool(s_vis))
+    p2.set_str("sTxt", JsVal.of_bool(s_txt))
+    p2.set_str("lastFinish", last_assistant_stream_chunk(snap2.share(), "finish"))
+    p2.set_str("usageCount", JsVal.of_int(assistant_stream_chunks(snap2.share(), "usage").arr_len()))
+    p2.set_str("joinedText", JsVal.of_str(join_assistant_stream_text(snap2.move)))
+    p2.set_str("compactBlocksEqual", JsVal.of_bool(eq_blocks))
+    trace_line(c, 2, "readers_and_early_exit", p2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_v01_message_construction_freeze_and_summary()
+    case_2_v02_content_image_file_and_tool_projections()
+    case_3_v03_block_assembler_replay_and_interruption()
+    case_4_v04_assistant_stream_compaction_validation_and_readers()
+    say("ALL_SPEC_PASS|4")
+}

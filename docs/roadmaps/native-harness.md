@@ -134,7 +134,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | 计划 | 范围 | 签收条件 | 草案状态 |
 |---|---|---|---|
 | [PLAN-046](../plans/archived/046-dsh-llm-foundation.md) · `@deepseek-ai/dsh-llm` 底座叶子与校验策略（第 1/3 片） | `packages/llm/llm/src/{types,brand,api-key,attribution,call-config,error,adapter-failure,retry-policy}.ts`（8/13 文件；前置 `002`, `010`, `022`, `027`, `034`, `036`, `043`） | 品牌 ID、API Key 校验、归因头与 RFC 9110 后缀、调用配置相等与身份标记、53 项错误码/模式识别/`errorChain`/宿主数据描述符归一化及 `RetryPolicySchema` + `resolveRetryPolicy`（`50/50` Vitest 与双端轨迹全同） | 已完成（[交付报告](../reports/046-dsh-llm-foundation.md) · [复审](../reviews/046-dsh-llm-foundation.md) · [retry-policy](../../upstream/maps/packages/llm/llm/src/retry-policy.toml) / [error](../../upstream/maps/packages/llm/llm/src/error.toml) / [adapter-failure](../../upstream/maps/packages/llm/llm/src/adapter-failure.toml) / [attribution](../../upstream/maps/packages/llm/llm/src/attribution.toml)） |
-| PLAN-047 · `@deepseek-ai/dsh-llm` 消息、内容块与流式聚合（第 2/3 片） | `packages/llm/llm/src/{content,message,assembler,assistant-stream}.ts`（4/13 文件；前置 `046`） | 内容块校验、消息构造、流式块聚合与 `assistant-stream` 语义双端对齐 | 待立项 |
+| [PLAN-047](../plans/047-dsh-llm-streaming.md) · `@deepseek-ai/dsh-llm` 消息、内容块与流式聚合（第 2/3 片） | `packages/llm/llm/src/{content,message,assembler,assistant-stream}.ts`（4/13 文件；前置 `046`） | 内容块校验、消息构造、流式块聚合与 `assistant-stream` 语义双端对齐 | 进行中 |
 | PLAN-048 · `@deepseek-ai/dsh-llm` 服务注册、拓扑路由与入口桶（第 3/3 片） | `packages/llm/llm/src/index.ts`（1/13 文件；前置 `047`） | 闭合 `dsh-llm` 13/13，`assertUsableApiKey`、`service.spec.ts`、`topology.spec.ts` 等全绿 | 待立项 |
 
 ## 依赖驱动的后续批次

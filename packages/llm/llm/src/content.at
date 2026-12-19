@@ -1,0 +1,876 @@
+// Pure Auto `@deepseek-ai/dsh-llm` content-block projection helpers mirrored from
+// `packages/llm/llm/src/content.ts` (blob b86238111819ae2f4541a6ddf3578602cbb0ae12)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use cordis.index.invoke_js_function
+use cordis.index.proxy_get
+use util_values.index.assert_never
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+/// Execution-world path carrier (`ImageAttachmentAccess`).
+pub type ImageAttachmentAccess {
+    pub readonly_path Str
+}
+
+/// Access resolver callback carrier (`ImageAttachmentAccessResolver`).
+pub type ImageAttachmentAccessResolver {
+    pub raw JsVal
+}
+
+/// Request messages and tools after tool update projection (`ProjectedToolUpdates`).
+pub type ProjectedToolUpdates {
+    pub messages JsVal
+    pub tools JsVal
+}
+
+fn num_as_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_FLOAT { return v.as_f64() }
+    if t == TAG_NEG_ZERO { return 0.0d }
+    return 0.0d
+}
+
+fn num_to_text(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_INT { return js_number_to_string(v.as_int().to(f64)) }
+    if t == TAG_FLOAT { return js_number_to_string(v.as_f64()) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn quoted(value Str) Str {
+    return js_json_stringify(JsVal.of_str(value))
+}
+
+fn utf16_slice(s Str, start int, end int) Str {
+    var units = str_to_utf16(s)
+    var n = units.len()
+    var lo = start
+    if lo < 0 { lo = 0 }
+    if lo > n { lo = n }
+    var hi = end
+    if hi < lo { hi = lo }
+    if hi > n { hi = n }
+    var out = ""
+    var i = lo
+    while i < hi {
+        var u = units.get(i)
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < hi {
+            var next_u = units.get(i + 1)
+            if next_u >= 0xDC00 && next_u <= 0xDFFF {
+                var cp = 0x10000 + ((u - 0xD800) * 0x400) + (next_u - 0xDC00)
+                out = out + char.from_codepoint(cp).to(Str)
+                i = i + 2
+                continue
+            }
+        }
+        out = out + char.from_codepoint(u).to(Str)
+        i = i + 1
+    }
+    return out
+}
+
+fn image_identity(att_ref JsVal) Str {
+    var name_v = proxy_get(att_ref.share(), JsKey.str("name"), att_ref.share())
+    var id_v = proxy_get(att_ref.share(), JsKey.str("attachmentId"), att_ref.share())
+    var id_s = num_to_text(id_v)
+    if name_v.tag() == TAG_UNDEFINED {
+        return id_s
+    }
+    return quoted(name_v.as_str()) + " (" + id_s + ")"
+}
+
+fn image_extension(media_type JsVal) Str {
+    if media_type.tag() == TAG_STR {
+        var mt = media_type.as_str()
+        if mt == "image/png" { return ".png" }
+        if mt == "image/jpeg" { return ".jpg" }
+        if mt == "image/webp" { return ".webp" }
+        if mt == "image/gif" { return ".gif" }
+    }
+    assert_never(media_type, JsVal.of_str("image extension"))
+    return ""
+}
+
+fn normalized_access_text(att_ref JsVal, access JsVal) Str {
+    var ro_path = proxy_get(access.share(), JsKey.str("readonlyPath"), access.share()).as_str()
+    var w = num_to_text(proxy_get(att_ref.share(), JsKey.str("width"), att_ref.share()))
+    var h = num_to_text(proxy_get(att_ref.share(), JsKey.str("height"), att_ref.share()))
+    var mt = proxy_get(att_ref.share(), JsKey.str("mediaType"), att_ref.share())
+    var mt_s = mt.as_str()
+    var ext_s = image_extension(mt)
+    return " Normalized copy (read-only; may be resized or re-encoded): " + quoted(ro_path) + " (" + w + "x" + h + "px, " + mt_s + "). Source dimensions, format, and byte size may differ. Copy to a writable path ending in " + ext_s + " before editing."
+}
+
+/// Bridge one attachment provider's host path into the tool execution world (`resolveImageAttachmentAccess`).
+pub fn resolve_image_attachment_access(attachments JsVal, map_host_path JsVal, att_ref JsVal) JsVal {
+    var fn_val = proxy_get(attachments.share(), JsKey.str("imageHostPath"), attachments.share())
+    var args1 List<JsVal> = List<JsVal>.new()
+    args1.push(att_ref)
+    var host_path = invoke_js_function(fn_val, attachments, args1)
+    if host_path.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var args2 List<JsVal> = List<JsVal>.new()
+    args2.push(host_path)
+    var ro_path = invoke_js_function(map_host_path, JsVal.of_undefined(), args2)
+    if ro_path.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("readonlyPath", ro_path.move)
+    return out.move
+}
+
+/// Stable text shown to a text-only model for one omitted image (`textOnlyImageText`).
+pub fn text_only_image_text(att_ref JsVal) Str {
+    var id_s = proxy_get(att_ref.share(), JsKey.str("attachmentId"), att_ref.share()).as_str()
+    var digest = utf16_slice(id_s, 7, 15)
+    return "[image omitted because this model accepts text only; attachment sha256:" + digest + "]"
+}
+
+/// Stable model-facing handle for one exact request image (`requestImageHandleText`).
+pub fn request_image_handle_text(att_ref JsVal, version JsVal, access JsVal) Str {
+    var w = num_to_text(proxy_get(version.share(), JsKey.str("width"), version.share()))
+    var h = num_to_text(proxy_get(version.share(), JsKey.str("height"), version.share()))
+    var preview = "Image " + image_identity(att_ref.share()) + "; request preview " + w + "x" + h + "px."
+    if access.tag() == TAG_UNDEFINED {
+        return preview + " It may be resized or re-encoded; source dimensions, format, and byte size may differ."
+    }
+    return preview + normalized_access_text(att_ref, access)
+}
+
+/// Stable per-image placeholder for a request-limit omission (`offloadedImageText`).
+pub fn offloaded_image_text(att_ref JsVal, access JsVal) Str {
+    var identity = "image omitted to fit request image limits; " + image_identity(att_ref.share()) + "."
+    if access.tag() == TAG_UNDEFINED {
+        return "[" + identity + " No local normalized image path is available; ask the user to attach it again if needed.]"
+    }
+    return "[" + identity + normalized_access_text(att_ref, access) + "]"
+}
+
+/// True when typed model content contains an image block (`contentHasImage`).
+pub fn content_has_image(content JsVal) bool {
+    var i = 0
+    var n = content.arr_len()
+    while i < n {
+        var blk = content.arr_get(i)
+        var bt = proxy_get(blk.share(), JsKey.str("type"), blk.share())
+        if bt.tag() == TAG_STR && bt.as_str() == "image" {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// True when typed model content contains a file block (`contentHasFile`).
+pub fn content_has_file(content JsVal) bool {
+    var i = 0
+    var n = content.arr_len()
+    while i < n {
+        var blk = content.arr_get(i)
+        var bt = proxy_get(blk.share(), JsKey.str("type"), blk.share())
+        if bt.tag() == TAG_STR && bt.as_str() == "file" {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Stable model-facing handle for one durable file reference (`fileHandleText`).
+pub fn file_handle_text(att_ref JsVal, readonly_path JsVal) Str {
+    var id_s = proxy_get(att_ref.share(), JsKey.str("attachmentId"), att_ref.share()).as_str()
+    var digest = utf16_slice(id_s, 7, 15)
+    var name_s = proxy_get(att_ref.share(), JsKey.str("name"), att_ref.share()).as_str()
+    var bytes_s = num_to_text(proxy_get(att_ref.share(), JsKey.str("bytes"), att_ref.share()))
+    var identity = "File " + quoted(name_s) + " (" + bytes_s + " bytes, sha256:" + digest + ")"
+    if readonly_path.tag() == TAG_UNDEFINED {
+        return "[" + identity + " was uploaded, but the current execution environment cannot access a readable path. Report that limitation if its contents are needed; do not claim to have read it.]"
+    }
+    return "[" + identity + ": verbatim read-only copy saved at " + quoted(readonly_path.as_str()) + ". Read that path with your file tools when its contents are needed; copy it to a writable location before modifying it. When delegating file work, include this saved path in the delegation prompt; only subagents sharing this execution environment can read it.]"
+}
+
+fn shallow_copy_with_content(msg JsVal, content JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = msg.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), proxy_get(msg.share(), JsKey.str(k), msg.share()))
+        i = i + 1
+    }
+    out.set_str("content", content)
+    return out.move
+}
+
+fn make_text_block(text Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(text))
+    return b.move
+}
+
+fn replace_files_with_handles(blocks JsVal, resolve_path JsVal) JsVal {
+    var changed = false
+    var next = JsVal.of_array()
+    var i = 0
+    var n = blocks.arr_len()
+    while i < n {
+        var blk = blocks.arr_get(i)
+        var bt = proxy_get(blk.share(), JsKey.str("type"), blk.share())
+        if bt.tag() == TAG_STR && bt.as_str() == "file" {
+            if !changed {
+                changed = true
+                var j = 0
+                while j < i {
+                    next.arr_push(blocks.arr_get(j))
+                    j = j + 1
+                }
+            }
+            var att = proxy_get(blk.share(), JsKey.str("attachment"), blk.share())
+            var args List<JsVal> = List<JsVal>.new()
+            args.push(att.share())
+            var ro_path = invoke_js_function(resolve_path.share(), JsVal.of_undefined(), args)
+            next.arr_push(make_text_block(file_handle_text(att, ro_path)))
+        } else if changed {
+            next.arr_push(blk.move)
+        }
+        i = i + 1
+    }
+    if changed {
+        return next.move
+    }
+    return blocks
+}
+
+/// Project request file content into handle text (`projectFilesToText`).
+pub fn project_files_to_text(messages JsVal, resolve_path JsVal) JsVal {
+    var any_file = false
+    var i = 0
+    var n = messages.arr_len()
+    while i < n {
+        var msg = messages.arr_get(i)
+        var has_f = content_has_file(proxy_get(msg.share(), JsKey.str("content"), msg.share()))
+        if has_f {
+            any_file = true
+            break
+        }
+        i = i + 1
+    }
+    if !any_file {
+        return messages
+    }
+    var out = JsVal.of_array()
+    var k = 0
+    while k < n {
+        var msg = messages.arr_get(k)
+        var orig_c = proxy_get(msg.share(), JsKey.str("content"), msg.share())
+        var next_c = replace_files_with_handles(orig_c.share(), resolve_path.share())
+        if next_c.container_id() == orig_c.container_id() && orig_c.container_id() >= 0 {
+            out.arr_push(msg.move)
+        } else {
+            out.arr_push(shallow_copy_with_content(msg, next_c))
+        }
+        k = k + 1
+    }
+    return out.move
+}
+
+fn replace_offloaded_images(blocks JsVal, placeholder JsVal) JsVal {
+    var changed = false
+    var next = JsVal.of_array()
+    var i = 0
+    var n = blocks.arr_len()
+    while i < n {
+        var blk = blocks.arr_get(i)
+        var bt = proxy_get(blk.share(), JsKey.str("type"), blk.share())
+        var off = proxy_get(blk.share(), JsKey.str("offloaded"), blk.share())
+        var is_off = bt.tag() == TAG_STR && bt.as_str() == "image" && off.tag() == TAG_BOOL && off.as_bool()
+        if is_off {
+            if !changed {
+                changed = true
+                var j = 0
+                while j < i {
+                    next.arr_push(blocks.arr_get(j))
+                    j = j + 1
+                }
+            }
+            var att = proxy_get(blk.share(), JsKey.str("attachment"), blk.share())
+            var args List<JsVal> = List<JsVal>.new()
+            args.push(att)
+            var text_v = invoke_js_function(placeholder.share(), JsVal.of_undefined(), args)
+            next.arr_push(make_text_block(text_v.as_str()))
+        } else if changed {
+            next.arr_push(blk.move)
+        }
+        i = i + 1
+    }
+    if changed {
+        return next.move
+    }
+    return blocks
+}
+
+/// Project offloaded images into route placeholders (`projectOffloadedImages`).
+pub fn project_offloaded_images(messages JsVal, placeholder JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    var n = messages.arr_len()
+    while i < n {
+        var msg = messages.arr_get(i)
+        var orig_c = proxy_get(msg.share(), JsKey.str("content"), msg.share())
+        var next_c = replace_offloaded_images(orig_c.share(), placeholder.share())
+        if next_c.container_id() == orig_c.container_id() && orig_c.container_id() >= 0 {
+            out.arr_push(msg.move)
+        } else {
+            out.arr_push(shallow_copy_with_content(msg, next_c))
+        }
+        i = i + 1
+    }
+    return out.move
+}
+
+fn ceil_div_mul(num f64, denom f64) f64 {
+    var q = num / denom
+    var qi = q.to(i64)
+    if qi.to(f64) < q {
+        qi = qi + 1i64
+    }
+    return qi.to(f64) * denom
+}
+
+fn base64_length(bytes f64) f64 {
+    var q = bytes / 3.0d
+    var qi = q.to(i64)
+    if qi.to(f64) < q {
+        qi = qi + 1i64
+    }
+    return qi.to(f64) * 4.0d
+}
+
+fn offloaded_image_prefix_count(lengths List<f64>, budget JsVal) int {
+    var total f64 = 0.0d
+    var i = 0
+    while i < lengths.len() {
+        total = total + lengths.get(i)
+        i = i + 1
+    }
+    var max_img_v = proxy_get(budget.share(), JsKey.str("maxImages"), budget.share())
+    var excess_count f64 = 0.0d
+    if max_img_v.tag() != TAG_UNDEFINED {
+        var diff = lengths.len().to(f64) - num_as_f64(max_img_v)
+        if diff > 0.0d { excess_count = diff }
+    }
+    var max_bytes_v = proxy_get(budget.share(), JsKey.str("maxBytes"), budget.share())
+    var excess_bytes f64 = 0.0d
+    if max_bytes_v.tag() != TAG_UNDEFINED {
+        var diff = total - num_as_f64(max_bytes_v)
+        if diff > 0.0d { excess_bytes = diff }
+    }
+    if excess_count == 0.0d && excess_bytes == 0.0d {
+        return 0
+    }
+    var cq_v = proxy_get(budget.share(), JsKey.str("countQuantum"), budget.share())
+    var count_q f64 = 1.0d
+    if cq_v.tag() != TAG_UNDEFINED { count_q = num_as_f64(cq_v) }
+    var bq_v = proxy_get(budget.share(), JsKey.str("byteQuantum"), budget.share())
+    var byte_q f64 = 1.0d
+    if bq_v.tag() != TAG_UNDEFINED { byte_q = num_as_f64(bq_v) }
+
+    var remove_count f64 = 0.0d
+    if excess_count > 0.0d { remove_count = ceil_div_mul(excess_count, count_q) }
+    var remove_bytes f64 = 0.0d
+    if excess_bytes > 0.0d { remove_bytes = ceil_div_mul(excess_bytes, byte_q) }
+
+    var count = 0
+    var removed_bytes f64 = 0.0d
+    var k = 0
+    while k < lengths.len() {
+        var byte_met = remove_bytes == 0.0d
+        if !byte_met {
+            if byte_q == 1.0d {
+                byte_met = removed_bytes >= remove_bytes
+            } else {
+                byte_met = removed_bytes > remove_bytes
+            }
+        }
+        if count.to(f64) >= remove_count && byte_met {
+            break
+        }
+        removed_bytes = removed_bytes + lengths.get(k)
+        count = count + 1
+        k = k + 1
+    }
+    return count
+}
+
+/// Number of oldest retained image occurrences to offload (`requiredImageOffload`).
+pub fn required_image_offload(messages JsVal, budget JsVal, version_bytes JsVal) int {
+    var rep_v = proxy_get(budget.share(), JsKey.str("representation"), budget.share())
+    var is_b64 = rep_v.tag() == TAG_STR && rep_v.as_str() == "base64"
+    var lengths List<f64> = List<f64>.new()
+    var i = 0
+    var n = messages.arr_len()
+    while i < n {
+        var msg = messages.arr_get(i)
+        var content = proxy_get(msg.share(), JsKey.str("content"), msg.share())
+        var j = 0
+        var cn = content.arr_len()
+        while j < cn {
+            var blk = content.arr_get(j)
+            var bt = proxy_get(blk.share(), JsKey.str("type"), blk.share())
+            var off = proxy_get(blk.share(), JsKey.str("offloaded"), blk.share())
+            var is_retained_img = bt.tag() == TAG_STR && bt.as_str() == "image" && !(off.tag() == TAG_BOOL && off.as_bool())
+            if is_retained_img {
+                var args List<JsVal> = List<JsVal>.new()
+                args.push(blk.move)
+                var bv = invoke_js_function(version_bytes.share(), JsVal.of_undefined(), args)
+                var b = num_as_f64(bv)
+                if is_b64 {
+                    lengths.push(base64_length(b))
+                } else {
+                    lengths.push(b)
+                }
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return offloaded_image_prefix_count(lengths, budget)
+}
+
+fn replace_images_for_text_model(blocks JsVal) JsVal {
+    var changed = false
+    var next = JsVal.of_array()
+    var i = 0
+    var n = blocks.arr_len()
+    while i < n {
+        var blk = blocks.arr_get(i)
+        var bt = proxy_get(blk.share(), JsKey.str("type"), blk.share())
+        if bt.tag() == TAG_STR && bt.as_str() == "image" {
+            if !changed {
+                changed = true
+                var j = 0
+                while j < i {
+                    next.arr_push(blocks.arr_get(j))
+                    j = j + 1
+                }
+            }
+            var att = proxy_get(blk.share(), JsKey.str("attachment"), blk.share())
+            next.arr_push(make_text_block(text_only_image_text(att)))
+        } else if changed {
+            next.arr_push(blk.move)
+        }
+        i = i + 1
+    }
+    if changed {
+        return next.move
+    }
+    return blocks
+}
+
+/// Project request image content into deterministic text for text-only models (`projectImagesForTextModel`).
+pub fn project_images_for_text_model(messages JsVal) JsVal {
+    var any_img = false
+    var i = 0
+    var n = messages.arr_len()
+    while i < n {
+        var msg = messages.arr_get(i)
+        var has_i = content_has_image(proxy_get(msg.share(), JsKey.str("content"), msg.share()))
+        if has_i {
+            any_img = true
+            break
+        }
+        i = i + 1
+    }
+    if !any_img {
+        return messages
+    }
+    var out = JsVal.of_array()
+    var k = 0
+    while k < n {
+        var msg = messages.arr_get(k)
+        var orig_c = proxy_get(msg.share(), JsKey.str("content"), msg.share())
+        var next_c = replace_images_for_text_model(orig_c.share())
+        if next_c.container_id() == orig_c.container_id() && orig_c.container_id() >= 0 {
+            out.arr_push(msg.move)
+        } else {
+            out.arr_push(shallow_copy_with_content(msg, next_c))
+        }
+        k = k + 1
+    }
+    return out.move
+}
+
+fn without_developer_messages(messages JsVal) JsVal {
+    var retained = JsVal.of_array()
+    var i = 0
+    var n = messages.arr_len()
+    while i < n {
+        var msg = messages.arr_get(i)
+        var role = proxy_get(msg.share(), JsKey.str("role"), msg.share())
+        if !(role.tag() == TAG_STR && role.as_str() == "developer") {
+            retained.arr_push(msg.move)
+        }
+        i = i + 1
+    }
+    if retained.arr_len() == n {
+        return messages
+    }
+    return retained.move
+}
+
+fn strip_defer_loading(tool JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = tool.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if k != "deferLoading" {
+            out.set_str(k.clone(), proxy_get(tool.share(), JsKey.str(k), tool.share()))
+        }
+        i = i + 1
+    }
+    return out.move
+}
+
+fn with_defer_loading(tool JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = tool.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), proxy_get(tool.share(), JsKey.str(k), tool.share()))
+        i = i + 1
+    }
+    out.set_str("deferLoading", JsVal.of_bool(true))
+    return out.move
+}
+
+fn tool_declarations(history JsVal) JsVal {
+    // Use an ordered JsVal object map keyed by tool name.
+    var decls = JsVal.of_object()
+    var base_tools = proxy_get(history.share(), JsKey.str("tools"), history.share())
+    var i = 0
+    while i < base_tools.arr_len() {
+        var t = base_tools.arr_get(i)
+        var name = proxy_get(t.share(), JsKey.str("name"), t.share()).as_str()
+        decls.set_str(name, t.move)
+        i = i + 1
+    }
+    var updates = proxy_get(history.share(), JsKey.str("updates"), history.share())
+    var ui = 0
+    while ui < updates.arr_len() {
+        var u = updates.arr_get(ui)
+        var adds = proxy_get(u.share(), JsKey.str("additions"), u.share())
+        var ai = 0
+        while ai < adds.arr_len() {
+            var t = adds.arr_get(ai)
+            var name = proxy_get(t.share(), JsKey.str("name"), t.share()).as_str()
+            var has_t = decls.has_own(JsKey.str(name.clone()))
+            if !has_t {
+                decls.set_str(name, with_defer_loading(t))
+            }
+            ai = ai + 1
+        }
+        ui = ui + 1
+    }
+    return decls.move
+}
+
+fn rebase_addition_only_history(history JsVal, update_contents JsVal) JsVal {
+    var available = JsVal.of_object()
+    var base_tools = proxy_get(history.share(), JsKey.str("tools"), history.share())
+    var bi = 0
+    while bi < base_tools.arr_len() {
+        var t = base_tools.arr_get(bi)
+        var name = proxy_get(t.share(), JsKey.str("name"), t.share()).as_str()
+        available.set_str(name, t.move)
+        bi = bi + 1
+    }
+    var baseline = base_tools.share()
+    var retained_from = 0
+    var updates = proxy_get(history.share(), JsKey.str("updates"), history.share())
+    var idx = 0
+    while idx < updates.arr_len() {
+        var u = updates.arr_get(idx)
+        var adds_arr = proxy_get(u.share(), JsKey.str("additions"), u.share())
+        var additions = JsVal.of_object()
+        var ai = 0
+        while ai < adds_arr.arr_len() {
+            var t = adds_arr.arr_get(ai)
+            var tn = proxy_get(t.share(), JsKey.str("name"), t.share()).as_str()
+            additions.set_str(tn, t.move)
+            ai = ai + 1
+        }
+        var avail_count = available.own_enumerable_string_keys().len()
+        var add_count = additions.own_enumerable_string_keys().len()
+        var reset = avail_count == 0 && add_count > 0
+
+        var mid = proxy_get(u.share(), JsKey.str("messageId"), u.share()).as_str()
+        var blocks = proxy_get(update_contents.share(), JsKey.str(mid), update_contents.share())
+        var ki = 0
+        while ki < blocks.arr_len() {
+            var blk = blocks.arr_get(ki)
+            var bt = proxy_get(blk.share(), JsKey.str("type"), blk.share())
+            if bt.tag() == TAG_STR && bt.as_str() == "tool-addition" {
+                var tname = proxy_get(blk.share(), JsKey.str("toolName"), blk.share()).as_str()
+                var added_tool = proxy_get(additions.share(), JsKey.str(tname), additions.share())
+                var stripped = strip_defer_loading(added_tool)
+                var sn = proxy_get(stripped.share(), JsKey.str("name"), stripped.share()).as_str()
+                available.set_str(sn, stripped.move)
+            } else if bt.tag() == TAG_STR && bt.as_str() == "tool-removal" {
+                reset = true
+                var tname = proxy_get(blk.share(), JsKey.str("toolName"), blk.share()).as_str()
+                var _del = available.delete_own(JsKey.str(tname))
+            }
+            ki = ki + 1
+        }
+        if reset {
+            var next_base = JsVal.of_array()
+            var akeys = available.own_enumerable_string_keys()
+            var ak = 0
+            while ak < akeys.len() {
+                var kn = akeys.get(ak).clone()
+                next_base.arr_push(proxy_get(available.share(), JsKey.str(kn), available.share()))
+                ak = ak + 1
+            }
+            baseline = next_base.move
+            retained_from = idx + 1
+        }
+        idx = idx + 1
+    }
+    if retained_from == 0 {
+        return history
+    }
+    var sliced = JsVal.of_array()
+    var si = retained_from
+    while si < updates.arr_len() {
+        sliced.arr_push(updates.arr_get(si))
+        si = si + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("tools", baseline.move)
+    out.set_str("updates", sliced.move)
+    return out.move
+}
+
+/// Construct provider declarations from session-folded history (`projectToolUpdates`).
+pub fn project_tool_updates(messages JsVal, tools JsVal, tool_update JsVal, history JsVal) JsVal {
+    if tool_update.tag() == TAG_UNDEFINED {
+        var immediate_tools = tools.share()
+        if tools.tag() == TAG_ARRAY {
+            var any_def = false
+            var i = 0
+            while i < tools.arr_len() {
+                var t = tools.arr_get(i)
+                var dl = proxy_get(t.share(), JsKey.str("deferLoading"), t.share())
+                if dl.tag() == TAG_BOOL && dl.as_bool() {
+                    any_def = true
+                    break
+                }
+                i = i + 1
+            }
+            if any_def {
+                var next_tools = JsVal.of_array()
+                var j = 0
+                while j < tools.arr_len() {
+                    next_tools.arr_push(strip_defer_loading(tools.arr_get(j)))
+                    j = j + 1
+                }
+                immediate_tools = next_tools.move
+            }
+        }
+        var out = JsVal.of_object()
+        out.set_str("messages", without_developer_messages(messages))
+        out.set_str("tools", immediate_tools.move)
+        return out.move
+    }
+
+    if history.tag() == TAG_UNDEFINED {
+        var out = JsVal.of_object()
+        out.set_str("messages", without_developer_messages(messages))
+        out.set_str("tools", tools.move)
+        return out.move
+    }
+
+    var update_contents = JsVal.of_object()
+    var mi = 0
+    var mn = messages.arr_len()
+    while mi < mn {
+        var msg = messages.arr_get(mi)
+        var role = proxy_get(msg.share(), JsKey.str("role"), msg.share())
+        if role.tag() == TAG_STR && role.as_str() == "developer" {
+            var mid = proxy_get(msg.share(), JsKey.str("id"), msg.share()).as_str()
+            update_contents.set_str(mid, proxy_get(msg.share(), JsKey.str("content"), msg.share()))
+        }
+        mi = mi + 1
+    }
+
+    var hist_updates = proxy_get(history.share(), JsKey.str("updates"), history.share())
+    var hi = 0
+    while hi < hist_updates.arr_len() {
+        var u = hist_updates.arr_get(hi)
+        var mid = proxy_get(u.share(), JsKey.str("messageId"), u.share()).as_str()
+        var has_u = update_contents.has_own(JsKey.str(mid))
+        if !has_u {
+            var out = JsVal.of_object()
+            out.set_str("messages", without_developer_messages(messages))
+            out.set_str("tools", tools.move)
+            return out.move
+        }
+        hi = hi + 1
+    }
+
+    var tu_s = tool_update.as_str()
+    var projected_history = history.share()
+    if tu_s == "addition-only" {
+        projected_history = rebase_addition_only_history(history.share(), update_contents.share())
+    }
+    var declarations = tool_declarations(projected_history.share())
+
+    var update_ids = JsVal.of_object()
+    var ui = 0
+    while ui < hist_updates.arr_len() {
+        var u = hist_updates.arr_get(ui)
+        update_ids.set_str(proxy_get(u.share(), JsKey.str("messageId"), u.share()).as_str(), JsVal.of_bool(true))
+        ui = ui + 1
+    }
+
+    var retained_ids = JsVal.of_object()
+    var ph_updates = proxy_get(projected_history.share(), JsKey.str("updates"), projected_history.share())
+    var ri = 0
+    while ri < ph_updates.arr_len() {
+        var u = ph_updates.arr_get(ri)
+        retained_ids.set_str(proxy_get(u.share(), JsKey.str("messageId"), u.share()).as_str(), JsVal.of_bool(true))
+        ri = ri + 1
+    }
+
+    var offered = JsVal.of_object()
+    var ph_tools = proxy_get(projected_history.share(), JsKey.str("tools"), projected_history.share())
+    var pi = 0
+    while pi < ph_tools.arr_len() {
+        var t = ph_tools.arr_get(pi)
+        var dl = proxy_get(t.share(), JsKey.str("deferLoading"), t.share())
+        if !(dl.tag() == TAG_BOOL && dl.as_bool()) {
+            offered.set_str(proxy_get(t.share(), JsKey.str("name"), t.share()).as_str(), JsVal.of_bool(true))
+        }
+        pi = pi + 1
+    }
+
+    var projected_messages = JsVal.of_array()
+    var ci = 0
+    while ci < mn {
+        var msg = messages.arr_get(ci)
+        var role = proxy_get(msg.share(), JsKey.str("role"), msg.share())
+        if !(role.tag() == TAG_STR && role.as_str() == "developer") {
+            projected_messages.arr_push(msg.move)
+            ci = ci + 1
+            continue
+        }
+        var mid = proxy_get(msg.share(), JsKey.str("id"), msg.share()).as_str()
+        var in_series = update_ids.has_own(JsKey.str(mid.clone()))
+        if !in_series {
+            ci = ci + 1
+            continue
+        }
+        var in_retained = retained_ids.has_own(JsKey.str(mid))
+        var orig_content = proxy_get(msg.share(), JsKey.str("content"), msg.share())
+        var next_content = JsVal.of_array()
+        var bi = 0
+        var bn = orig_content.arr_len()
+        while bi < bn {
+            var blk = orig_content.arr_get(bi)
+            var bt = proxy_get(blk.share(), JsKey.str("type"), blk.share())
+            var keep = true
+            if bt.tag() == TAG_STR && bt.as_str() == "tool-addition" {
+                if !in_retained {
+                    keep = false
+                } else {
+                    var tname = proxy_get(blk.share(), JsKey.str("toolName"), blk.share()).as_str()
+                    var has_decl = declarations.has_own(JsKey.str(tname.clone()))
+                    var is_off = offered.has_own(JsKey.str(tname.clone()))
+                    if !has_decl || is_off {
+                        keep = false
+                    } else {
+                        offered.set_str(tname, JsVal.of_bool(true))
+                    }
+                }
+            } else if bt.tag() == TAG_STR && bt.as_str() == "tool-removal" {
+                if tu_s != "in-history" {
+                    keep = false
+                } else {
+                    var tname = proxy_get(blk.share(), JsKey.str("toolName"), blk.share()).as_str()
+                    var had_off = offered.has_own(JsKey.str(tname.clone()))
+                    if had_off {
+                        var _del = offered.delete_own(JsKey.str(tname))
+                    }
+                    keep = had_off
+                }
+            }
+            if keep {
+                next_content.arr_push(blk.move)
+            }
+            bi = bi + 1
+        }
+        if next_content.arr_len() == 0 {
+            ci = ci + 1
+            continue
+        }
+        if next_content.arr_len() == bn {
+            projected_messages.arr_push(msg.move)
+        } else {
+            projected_messages.arr_push(shallow_copy_with_content(msg, next_content.move))
+        }
+        ci = ci + 1
+    }
+
+    var unchanged = projected_messages.arr_len() == mn
+    if unchanged {
+        var vi = 0
+        while vi < mn {
+            var a = projected_messages.arr_get(vi)
+            var b = messages.arr_get(vi)
+            if a.container_id() != b.container_id() || a.container_id() < 0 {
+                unchanged = false
+                break
+            }
+            vi = vi + 1
+        }
+    }
+
+    var decl_tools = JsVal.of_array()
+    var dkeys = declarations.own_enumerable_string_keys()
+    var di = 0
+    while di < dkeys.len() {
+        var dk = dkeys.get(di).clone()
+        decl_tools.arr_push(proxy_get(declarations.share(), JsKey.str(dk), declarations.share()))
+        di = di + 1
+    }
+
+    var res = JsVal.of_object()
+    if unchanged {
+        res.set_str("messages", messages)
+    } else {
+        res.set_str("messages", projected_messages.move)
+    }
+    res.set_str("tools", decl_tools.move)
+    return res.move
+}

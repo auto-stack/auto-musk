@@ -1,0 +1,337 @@
+// Pure Auto `@deepseek-ai/dsh-llm` incremental chunk-to-message assembler mirrored from
+// `packages/llm/llm/src/assembler.ts` (blob 917dd11e2cfc13646ef17f037f30b5c95bd00d19)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use dsh_brand.index.brand_string
+use util_values.index.assert_never
+use message.create_assistant_message
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn index_key(idx JsVal) Str {
+    var t = idx.tag()
+    if t == TAG_INT { return js_number_to_string(idx.as_int().to(f64)) }
+    if t == TAG_FLOAT { return js_number_to_string(idx.as_f64()) }
+    if t == TAG_NEG_ZERO { return "0" }
+    return ""
+}
+
+fn is_js_ws(cp int) bool {
+    if cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20 { return true }
+    if cp == 0xA0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF { return true }
+    if cp >= 0x2000 && cp <= 0x200A { return true }
+    return false
+}
+
+fn has_non_ws(s Str) bool {
+    var units = str_to_utf16(s)
+    var i = 0
+    while i < units.len() {
+        var w = is_js_ws(units.get(i))
+        if !w {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ensure_partial(state JsVal, idx JsVal, block_type Str) JsVal {
+    var partials = proxy_get(state.share(), JsKey.str("partials"), state.share())
+    var k = index_key(idx.share())
+    var has_p = partials.has_own(JsKey.str(k.clone()))
+    if has_p {
+        return proxy_get(partials.share(), JsKey.str(k), partials.share())
+    }
+    var p = JsVal.of_object()
+    p.set_str("blockType", JsVal.of_str(block_type))
+    p.set_str("text", JsVal.of_str(""))
+    p.set_str("toolCallArguments", JsVal.of_str(""))
+    partials.set_str(k, p.share())
+    var order = proxy_get(state.share(), JsKey.str("order"), state.share())
+    order.arr_push(idx.share())
+    return p
+}
+
+fn must_get_partial(state JsVal, idx JsVal) JsVal {
+    var partials = proxy_get(state.share(), JsKey.str("partials"), state.share())
+    var k = index_key(idx.share())
+    var has_p = partials.has_own(JsKey.str(k.clone()))
+    if !has_p {
+        throw_js_val(new_error_with_stack("BlockAssembler invariant violated: no partial for index " + k, ""))
+    }
+    return proxy_get(partials.share(), JsKey.str(k), partials.share())
+}
+
+fn assemble_partial(partial JsVal, idx JsVal) JsVal {
+    var closed = proxy_get(partial.share(), JsKey.str("block"), partial.share())
+    if closed.tag() != TAG_UNDEFINED {
+        return closed
+    }
+    var bt_v = proxy_get(partial.share(), JsKey.str("blockType"), partial.share())
+    var bt = bt_v.as_str()
+    if bt == "text" {
+        var b = JsVal.of_object()
+        b.set_str("type", JsVal.of_str("text"))
+        b.set_str("text", proxy_get(partial.share(), JsKey.str("text"), partial.share()))
+        return b.move
+    }
+    if bt == "reasoning" {
+        var b = JsVal.of_object()
+        b.set_str("type", JsVal.of_str("reasoning"))
+        b.set_str("text", proxy_get(partial.share(), JsKey.str("text"), partial.share()))
+        return b.move
+    }
+    if bt == "tool-call" {
+        var id_v = proxy_get(partial.share(), JsKey.str("toolCallId"), partial.share())
+        var use_id = id_v.share()
+        if id_v.tag() == TAG_UNDEFINED {
+            use_id = JsVal.of_str(brand_string("call-" + index_key(idx)))
+        }
+        var name_v = proxy_get(partial.share(), JsKey.str("toolCallName"), partial.share())
+        var use_name = name_v.share()
+        if name_v.tag() == TAG_UNDEFINED {
+            use_name = JsVal.of_str("")
+        }
+        var b = JsVal.of_object()
+        b.set_str("type", JsVal.of_str("tool-call"))
+        b.set_str("id", use_id.move)
+        b.set_str("name", use_name.move)
+        b.set_str("arguments", proxy_get(partial.share(), JsKey.str("toolCallArguments"), partial.share()))
+        return b.move
+    }
+    throw_js_val(new_error_with_stack("cannot assemble incomplete block of type \"" + bt + "\"", ""))
+    return JsVal.of_undefined()
+}
+
+/// Incremental chunk-to-message assembler (`BlockAssembler`).
+pub type BlockAssembler {
+    pub state JsVal
+
+    static fn new() BlockAssembler {
+        return block_assembler_create()
+    }
+
+    fn push(chunk JsVal) void {
+        var ty_v = proxy_get(chunk.share(), JsKey.str("type"), chunk.share())
+        var ty = ""
+        if ty_v.tag() == TAG_STR {
+            ty = ty_v.as_str()
+        }
+        if ty == "block-start" {
+            var idx = proxy_get(chunk.share(), JsKey.str("index"), chunk.share())
+            var partials = proxy_get(.state.share(), JsKey.str("partials"), .state.share())
+            var k = index_key(idx.share())
+            var exists = partials.has_own(JsKey.str(k.clone()))
+            if !exists {
+                var order = proxy_get(.state.share(), JsKey.str("order"), .state.share())
+                order.arr_push(idx.share())
+                var p = JsVal.of_object()
+                p.set_str("blockType", proxy_get(chunk.share(), JsKey.str("blockType"), chunk.share()))
+                p.set_str("text", JsVal.of_str(""))
+                p.set_str("toolCallArguments", JsVal.of_str(""))
+                partials.set_str(k, p.move)
+            }
+            return
+        }
+        if ty == "text-delta" || ty == "reasoning-delta" {
+            var idx = proxy_get(chunk.share(), JsKey.str("index"), chunk.share())
+            var bt = "reasoning"
+            if ty == "text-delta" { bt = "text" }
+            var partial = ensure_partial(.state.share(), idx, bt)
+            var closed = proxy_get(partial.share(), JsKey.str("block"), partial.share())
+            if closed.tag() != TAG_UNDEFINED {
+                return
+            }
+            var prev_t = proxy_get(partial.share(), JsKey.str("text"), partial.share()).as_str()
+            var add_t = proxy_get(chunk.share(), JsKey.str("text"), chunk.share()).as_str()
+            partial.set_str("text", JsVal.of_str(prev_t + add_t))
+            return
+        }
+        if ty == "tool-call-delta" {
+            var idx = proxy_get(chunk.share(), JsKey.str("index"), chunk.share())
+            var partial = ensure_partial(.state.share(), idx, "tool-call")
+            var closed = proxy_get(partial.share(), JsKey.str("block"), partial.share())
+            if closed.tag() != TAG_UNDEFINED {
+                return
+            }
+            partial.set_str("toolCallId", proxy_get(chunk.share(), JsKey.str("id"), chunk.share()))
+            var name_v = proxy_get(chunk.share(), JsKey.str("name"), chunk.share())
+            if name_v.tag() == TAG_STR && name_v.as_str().len() > 0 {
+                partial.set_str("toolCallName", name_v.move)
+            }
+            var prev_a = proxy_get(partial.share(), JsKey.str("toolCallArguments"), partial.share()).as_str()
+            var add_a = proxy_get(chunk.share(), JsKey.str("argumentsDelta"), chunk.share()).as_str()
+            partial.set_str("toolCallArguments", JsVal.of_str(prev_a + add_a))
+            return
+        }
+        if ty == "block-end" {
+            var idx = proxy_get(chunk.share(), JsKey.str("index"), chunk.share())
+            var blk = proxy_get(chunk.share(), JsKey.str("block"), chunk.share())
+            var blk_ty = proxy_get(blk.share(), JsKey.str("type"), blk.share()).as_str()
+            var partial = ensure_partial(.state.share(), idx, blk_ty)
+            var closed = proxy_get(partial.share(), JsKey.str("block"), partial.share())
+            if closed.tag() != TAG_UNDEFINED {
+                return
+            }
+            partial.set_str("block", blk.move)
+            return
+        }
+        if ty == "usage" {
+            .state.set_str("usage", proxy_get(chunk.share(), JsKey.str("usage"), chunk.share()))
+            return
+        }
+        if ty == "finish" {
+            .state.set_str("finish", proxy_get(chunk.share(), JsKey.str("reason"), chunk.share()))
+            .state.set_str("replayState", proxy_get(chunk.share(), JsKey.str("replayState"), chunk.share()))
+            return
+        }
+        assert_never(chunk, JsVal.of_str("BlockAssembler.push"))
+    }
+
+    fn finish() JsVal {
+        var f = proxy_get(.state.share(), JsKey.str("finish"), .state.share())
+        if f.tag() != TAG_UNDEFINED {
+            return f
+        }
+        var d = JsVal.of_object()
+        d.set_str("kind", JsVal.of_str("stop"))
+        return d.move
+    }
+
+    fn usage() JsVal {
+        return proxy_get(.state.share(), JsKey.str("usage"), .state.share())
+    }
+
+    fn assembled() JsVal {
+        var order = proxy_get(.state.share(), JsKey.str("order"), .state.share())
+        var all = JsVal.of_array()
+        var i = 0
+        while i < order.arr_len() {
+            var idx = order.arr_get(i)
+            var partial = must_get_partial(.state.share(), idx.share())
+            all.arr_push(assemble_partial(partial, idx))
+            i = i + 1
+        }
+        var fin = self.finish()
+        var fin_kind = proxy_get(fin.share(), JsKey.str("kind"), fin.share())
+        var is_max_tokens = fin_kind.tag() == TAG_STR && fin_kind.as_str() == "max-tokens"
+
+        var kept = JsVal.of_array()
+        var blocks = JsVal.of_array()
+        var j = 0
+        while j < all.arr_len() {
+            var blk = all.arr_get(j)
+            var btype = proxy_get(blk.share(), JsKey.str("type"), blk.share())
+            var keep = true
+            if is_max_tokens && btype.tag() == TAG_STR && btype.as_str() == "tool-call" {
+                keep = false
+            }
+            kept.arr_push(JsVal.of_bool(keep))
+            if keep {
+                blocks.arr_push(blk.move)
+            }
+            j = j + 1
+        }
+
+        var env = proxy_get(.state.share(), JsKey.str("replayState"), .state.share())
+        var replay = env.share()
+        if env.tag() == TAG_OBJECT {
+            var env_blocks = proxy_get(env.share(), JsKey.str("blocks"), env.share())
+            if env_blocks.tag() != TAG_UNDEFINED {
+                if env_blocks.tag() != TAG_ARRAY || env_blocks.arr_len() != all.arr_len() {
+                    replay = JsVal.of_undefined()
+                } else if is_max_tokens && blocks.arr_len() != all.arr_len() {
+                    var pruned = JsVal.of_array()
+                    var k = 0
+                    while k < env_blocks.arr_len() {
+                        if kept.arr_get(k).as_bool() {
+                            pruned.arr_push(env_blocks.arr_get(k))
+                        }
+                        k = k + 1
+                    }
+                    var next_env = JsVal.of_object()
+                    next_env.set_str("response", proxy_get(env.share(), JsKey.str("response"), env.share()))
+                    next_env.set_str("blocks", pruned.move)
+                    replay = next_env.move
+                }
+            }
+        }
+        var out = JsVal.of_object()
+        out.set_str("blocks", blocks.move)
+        out.set_str("replay", replay.move)
+        return out.move
+    }
+
+    fn blocks() JsVal {
+        var res = self.assembled()
+        return proxy_get(res.share(), JsKey.str("blocks"), res.share())
+    }
+
+    fn replay_state() JsVal {
+        var res = self.assembled()
+        return proxy_get(res.share(), JsKey.str("replay"), res.share())
+    }
+
+    fn interrupted_blocks() JsVal {
+        var order = proxy_get(.state.share(), JsKey.str("order"), .state.share())
+        var out = JsVal.of_array()
+        var i = 0
+        while i < order.arr_len() {
+            var idx = order.arr_get(i)
+            var partial = must_get_partial(.state.share(), idx.share())
+            var closed = proxy_get(partial.share(), JsKey.str("block"), partial.share())
+            var bt = ""
+            if closed.tag() != TAG_UNDEFINED {
+                var cbt = proxy_get(closed.share(), JsKey.str("type"), closed.share())
+                if cbt.tag() == TAG_STR { bt = cbt.as_str() }
+            } else {
+                var pbt = proxy_get(partial.share(), JsKey.str("blockType"), partial.share())
+                if pbt.tag() == TAG_STR { bt = pbt.as_str() }
+            }
+            if bt == "text" || bt == "reasoning" {
+                var blk = assemble_partial(partial, idx)
+                var btxt = proxy_get(blk.share(), JsKey.str("text"), blk.share())
+                if btxt.tag() == TAG_STR {
+                    var non_ws = has_non_ws(btxt.as_str())
+                    if non_ws {
+                        out.arr_push(blk.move)
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return out.move
+    }
+
+    fn message(source JsVal) JsVal {
+        var inp = JsVal.of_object()
+        inp.set_str("content", self.blocks())
+        inp.set_str("source", source)
+        return create_assistant_message(inp.move)
+    }
+}
+
+/// Construct a fresh `BlockAssembler`.
+pub fn block_assembler_create() BlockAssembler {
+    var st = JsVal.of_object()
+    st.set_str("partials", JsVal.of_object())
+    st.set_str("order", JsVal.of_array())
+    st.set_str("usage", JsVal.of_undefined())
+    st.set_str("finish", JsVal.of_undefined())
+    st.set_str("replayState", JsVal.of_undefined())
+    return BlockAssembler { state: st.move }
+}

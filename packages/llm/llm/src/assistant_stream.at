@@ -1,0 +1,878 @@
+// Pure Auto `@deepseek-ai/dsh-llm` compact assistant-stream representation mirrored from
+// `packages/llm/llm/src/assistant-stream.ts` (blob 7fca34c5d5bf432f7fad81bd48edfbdaf5083e83)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use util_values.index.assert_never
+use util_values.index.deep_freeze
+use util_values.index.snapshot_json_value
+use assembler.BlockAssembler
+use assembler.block_assembler_create
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+const MIN_SAFE_INT_F64 f64 = -9007199254740991.0d
+
+/// One model chunk paired with its original Session timestamp (`TimedStreamChunk`).
+pub type TimedStreamChunk {
+    pub time f64
+    pub chunk JsVal
+}
+
+/// Lossless compact record carrier (`AssistantStreamRecord`).
+pub type AssistantStreamRecord {
+    pub raw JsVal
+}
+
+/// Packed delta run carrier (`AssistantStreamRun`).
+pub type AssistantStreamRun {
+    pub raw JsVal
+}
+
+/// Never-packed raw chunk type carrier (`RawStreamChunkType`).
+pub type RawStreamChunkType {
+    pub tag Str
+}
+
+fn is_safe_int_val(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        var f = v.as_int().to(f64)
+        return f >= MIN_SAFE_INT_F64 && f <= MAX_SAFE_INT_F64
+    }
+    if t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f { return false }
+        if f < MIN_SAFE_INT_F64 || f > MAX_SAFE_INT_F64 { return false }
+        var iv = f.to(i64)
+        return iv.to(f64) == f
+    }
+    return false
+}
+
+fn num_as_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_FLOAT { return v.as_f64() }
+    if t == TAG_NEG_ZERO { return 0.0d }
+    return 0.0d
+}
+
+fn num_js_val(fv f64) JsVal {
+    var iv = fv.to(i64)
+    if iv.to(f64) == fv && iv >= -2147483648i64 && iv <= 2147483647i64 {
+        return JsVal.of_int(iv.to(int))
+    }
+    return JsVal.of_float(fv)
+}
+
+fn idx_str(i int) Str {
+    return js_number_to_string(i.to(f64))
+}
+
+fn safe_time(value JsVal) f64 {
+    var ok = is_safe_int_val(value.share())
+    if !ok {
+        throw_js_val(new_error_with_stack("Assistant stream time must be a safe integer", ""))
+    }
+    return num_as_f64(value)
+}
+
+fn safe_index(value JsVal, label Str) f64 {
+    var ok_int = is_safe_int_val(value.share())
+    if !ok_int || value.tag() == TAG_NEG_ZERO {
+        throw_js_val(new_error_with_stack(label + " index must be a non-negative safe integer", ""))
+    }
+    var f = num_as_f64(value)
+    if f < 0.0d {
+        throw_js_val(new_error_with_stack(label + " index must be a non-negative safe integer", ""))
+    }
+    return f
+}
+
+fn snapshot_chunk(chunk JsVal) JsVal {
+    var snap = snapshot_json_value(chunk)
+    if snap.tag() == TAG_UNDEFINED {
+        throw_js_val(new_error_with_stack("Assistant stream chunk must be losslessly JSON-serializable", ""))
+    }
+    return snap
+}
+
+fn safe_gap(previous f64, next f64) JsVal {
+    var gap = next - previous
+    if gap >= MIN_SAFE_INT_F64 && gap <= MAX_SAFE_INT_F64 && gap == gap {
+        var gi = gap.to(i64)
+        if gi.to(f64) == gap && previous + gap == next {
+            return num_js_val(gap)
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn is_js_ws(cp int) bool {
+    if cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20 { return true }
+    if cp == 0xA0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF { return true }
+    if cp >= 0x2000 && cp <= 0x200A { return true }
+    return false
+}
+
+fn has_non_ws(s Str) bool {
+    var units = str_to_utf16(s)
+    var i = 0
+    while i < units.len() {
+        var w = is_js_ws(units.get(i))
+        if !w { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn clone_str_array(src JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < src.arr_len() {
+        out.arr_push(src.arr_get(i))
+        i = i + 1
+    }
+    return out.move
+}
+
+fn join_str_array(arr JsVal) Str {
+    var out = ""
+    var i = 0
+    while i < arr.arr_len() {
+        out = out + arr.arr_get(i).as_str()
+        i = i + 1
+    }
+    return out
+}
+
+fn shallow_copy_chunk_rec(rec JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("type", JsVal.of_str("chunk"))
+    out.set_str("time", proxy_get(rec.share(), JsKey.str("time"), rec.share()))
+    out.set_str("chunk", proxy_get(rec.share(), JsKey.str("chunk"), rec.share()))
+    return out.move
+}
+
+/// Incrementally compacts one attempt stream (`AssistantStreamAccumulator`).
+pub type AssistantStreamAccumulator {
+    pub state JsVal
+
+    static fn new() AssistantStreamAccumulator {
+        return assistant_stream_accumulator_create()
+    }
+
+    fn push(value JsVal) JsVal {
+        var time = safe_time(proxy_get(value.share(), JsKey.str("time"), value.share()))
+        var chunk = snapshot_chunk(proxy_get(value.share(), JsKey.str("chunk"), value.share()))
+        var timed = JsVal.of_object()
+        timed.set_str("time", num_js_val(time))
+        timed.set_str("chunk", chunk.share())
+        var frozen_timed = deep_freeze(timed.move)
+
+        var records = proxy_get(.state.share(), JsKey.str("records"), .state.share())
+        var rlen = records.arr_len()
+        var has_prev = rlen > 0
+        var prev = JsVal.of_undefined()
+        if has_prev {
+            prev = records.arr_get(rlen - 1)
+        }
+        var ctype_v = proxy_get(chunk.share(), JsKey.str("type"), chunk.share())
+        var ctype = ""
+        if ctype_v.tag() == TAG_STR { ctype = ctype_v.as_str() }
+
+        if ctype == "text-delta" || ctype == "reasoning-delta" {
+            var idx = safe_index(proxy_get(chunk.share(), JsKey.str("index"), chunk.share()), ctype.clone())
+            var txt_v = proxy_get(chunk.share(), JsKey.str("text"), chunk.share())
+            if txt_v.tag() != TAG_STR {
+                throw_js_val(new_error_with_stack(ctype + " text must be a string", ""))
+            }
+            var rtype = "reasoning-chunks"
+            if ctype == "text-delta" { rtype = "text-chunks" }
+            var merged = false
+            if has_prev {
+                var ptype = proxy_get(prev.share(), JsKey.str("type"), prev.share())
+                var pidx = proxy_get(prev.share(), JsKey.str("index"), prev.share())
+                if ptype.tag() == TAG_STR && ptype.as_str() == rtype && num_as_f64(pidx) == idx {
+                    var last_t = num_as_f64(proxy_get(prev.share(), JsKey.str("lastTime"), prev.share()))
+                    var gap = safe_gap(last_t, time)
+                    if gap.tag() != TAG_UNDEFINED {
+                        var dt = proxy_get(prev.share(), JsKey.str("dt"), prev.share())
+                        var texts = proxy_get(prev.share(), JsKey.str("texts"), prev.share())
+                        dt.arr_push(gap.move)
+                        texts.arr_push(txt_v.share())
+                        prev.set_str("lastTime", num_js_val(time))
+                        merged = true
+                    }
+                }
+            }
+            if !merged {
+                var texts = JsVal.of_array()
+                texts.arr_push(txt_v.move)
+                var rec = JsVal.of_object()
+                rec.set_str("type", JsVal.of_str(rtype))
+                rec.set_str("time0", num_js_val(time))
+                rec.set_str("index", num_js_val(idx))
+                rec.set_str("dt", JsVal.of_array())
+                rec.set_str("texts", texts.move)
+                rec.set_str("lastTime", num_js_val(time))
+                records.arr_push(rec.move)
+            }
+            return frozen_timed
+        }
+
+        if ctype == "tool-call-delta" {
+            var idx = safe_index(proxy_get(chunk.share(), JsKey.str("index"), chunk.share()), ctype.clone())
+            var id_v = proxy_get(chunk.share(), JsKey.str("id"), chunk.share())
+            if id_v.tag() != TAG_STR {
+                throw_js_val(new_error_with_stack("tool-call-delta id must be a string", ""))
+            }
+            var has_name = chunk.has_own(JsKey.str("name"))
+            var name_v = JsVal.of_undefined()
+            if has_name {
+                name_v = proxy_get(chunk.share(), JsKey.str("name"), chunk.share())
+                if name_v.tag() != TAG_STR {
+                    throw_js_val(new_error_with_stack("tool-call-delta name must be a string", ""))
+                }
+            }
+            var ad_v = proxy_get(chunk.share(), JsKey.str("argumentsDelta"), chunk.share())
+            if ad_v.tag() != TAG_STR {
+                throw_js_val(new_error_with_stack("tool-call-delta argumentsDelta must be a string", ""))
+            }
+            if id_v.as_str().len() == 0 || (has_name && name_v.as_str().len() == 0) {
+                var raw_rec = JsVal.of_object()
+                raw_rec.set_str("type", JsVal.of_str("chunk"))
+                raw_rec.set_str("time", num_js_val(time))
+                raw_rec.set_str("chunk", chunk.move)
+                records.arr_push(raw_rec.move)
+                return frozen_timed
+            }
+            var merged = false
+            if has_prev {
+                var ptype = proxy_get(prev.share(), JsKey.str("type"), prev.share())
+                if ptype.tag() == TAG_STR && ptype.as_str() == "tool-call-chunks" {
+                    var pidx = num_as_f64(proxy_get(prev.share(), JsKey.str("index"), prev.share()))
+                    var pid = proxy_get(prev.share(), JsKey.str("id"), prev.share()).as_str()
+                    var prev_has_name = prev.has_own(JsKey.str("name"))
+                    var same_name = prev_has_name == has_name
+                    if same_name && has_name {
+                        var pn = proxy_get(prev.share(), JsKey.str("name"), prev.share()).as_str()
+                        same_name = pn == name_v.as_str()
+                    }
+                    if pidx == idx && pid == id_v.as_str() && same_name {
+                        var last_t = num_as_f64(proxy_get(prev.share(), JsKey.str("lastTime"), prev.share()))
+                        var gap = safe_gap(last_t, time)
+                        if gap.tag() != TAG_UNDEFINED {
+                            var dt = proxy_get(prev.share(), JsKey.str("dt"), prev.share())
+                            var args = proxy_get(prev.share(), JsKey.str("args"), prev.share())
+                            dt.arr_push(gap.move)
+                            args.arr_push(ad_v.share())
+                            prev.set_str("lastTime", num_js_val(time))
+                            merged = true
+                        }
+                    }
+                }
+            }
+            if !merged {
+                var args = JsVal.of_array()
+                args.arr_push(ad_v.move)
+                var rec = JsVal.of_object()
+                rec.set_str("type", JsVal.of_str("tool-call-chunks"))
+                rec.set_str("time0", num_js_val(time))
+                rec.set_str("index", num_js_val(idx))
+                rec.set_str("dt", JsVal.of_array())
+                rec.set_str("id", id_v.move)
+                if has_name {
+                    rec.set_str("name", name_v.move)
+                }
+                rec.set_str("args", args.move)
+                rec.set_str("lastTime", num_js_val(time))
+                records.arr_push(rec.move)
+            }
+            return frozen_timed
+        }
+
+        if ctype == "block-start" || ctype == "block-end" || ctype == "usage" || ctype == "finish" {
+            var raw_rec = JsVal.of_object()
+            raw_rec.set_str("type", JsVal.of_str("chunk"))
+            raw_rec.set_str("time", num_js_val(time))
+            raw_rec.set_str("chunk", chunk.move)
+            records.arr_push(raw_rec.move)
+            return frozen_timed
+        }
+
+        assert_never(chunk, JsVal.of_str("AssistantStreamAccumulator.push"))
+        return frozen_timed
+    }
+
+    fn snapshot() JsVal {
+        var records = proxy_get(.state.share(), JsKey.str("records"), .state.share())
+        var out = JsVal.of_array()
+        var i = 0
+        while i < records.arr_len() {
+            var rec = records.arr_get(i)
+            var rtype = proxy_get(rec.share(), JsKey.str("type"), rec.share()).as_str()
+            if rtype == "chunk" {
+                out.arr_push(shallow_copy_chunk_rec(rec))
+            } else if rtype == "tool-call-chunks" {
+                var snap = JsVal.of_object()
+                snap.set_str("type", JsVal.of_str(rtype))
+                snap.set_str("time0", proxy_get(rec.share(), JsKey.str("time0"), rec.share()))
+                snap.set_str("index", proxy_get(rec.share(), JsKey.str("index"), rec.share()))
+                snap.set_str("dt", clone_str_array(proxy_get(rec.share(), JsKey.str("dt"), rec.share())))
+                snap.set_str("id", proxy_get(rec.share(), JsKey.str("id"), rec.share()))
+                if rec.has_own(JsKey.str("name")) {
+                    snap.set_str("name", proxy_get(rec.share(), JsKey.str("name"), rec.share()))
+                }
+                snap.set_str("args", clone_str_array(proxy_get(rec.share(), JsKey.str("args"), rec.share())))
+                out.arr_push(snap.move)
+            } else {
+                var snap = JsVal.of_object()
+                snap.set_str("type", JsVal.of_str(rtype))
+                snap.set_str("time0", proxy_get(rec.share(), JsKey.str("time0"), rec.share()))
+                snap.set_str("index", proxy_get(rec.share(), JsKey.str("index"), rec.share()))
+                snap.set_str("dt", clone_str_array(proxy_get(rec.share(), JsKey.str("dt"), rec.share())))
+                snap.set_str("texts", clone_str_array(proxy_get(rec.share(), JsKey.str("texts"), rec.share())))
+                out.arr_push(snap.move)
+            }
+            i = i + 1
+        }
+        return deep_freeze(out.move)
+    }
+}
+
+/// Construct a fresh `AssistantStreamAccumulator`.
+pub fn assistant_stream_accumulator_create() AssistantStreamAccumulator {
+    var st = JsVal.of_object()
+    st.set_str("records", JsVal.of_array())
+    return AssistantStreamAccumulator { state: st.move }
+}
+
+fn exact_keys(record JsVal, expected List<Str>, label Str) void {
+    var keys = record.own_enumerable_string_keys()
+    var ok = keys.len() == expected.len()
+    if ok {
+        var i = 0
+        while i < expected.len() {
+            var has_k = record.has_own(JsKey.str(expected.get(i).clone()))
+            if !has_k {
+                ok = false
+                break
+            }
+            i = i + 1
+        }
+    }
+    if !ok {
+        var joined = ""
+        var j = 0
+        while j < expected.len() {
+            if j > 0 { joined = joined + ", " }
+            joined = joined + expected.get(j).clone()
+            j = j + 1
+        }
+        throw_js_val(new_error_with_stack(label + " Assistant stream record must contain exactly " + joined, ""))
+    }
+}
+
+fn validate_string_array(val JsVal, label Str) JsVal {
+    if val.tag() != TAG_ARRAY {
+        throw_js_val(new_error_with_stack(label + " must be a string array", ""))
+    }
+    var i = 0
+    while i < val.arr_len() {
+        var el = val.arr_get(i)
+        if el.tag() != TAG_STR {
+            throw_js_val(new_error_with_stack(label + " must be a string array", ""))
+        }
+        i = i + 1
+    }
+    return val
+}
+
+fn validate_run(record JsVal, members int, label Str) void {
+    var time0 = safe_time(proxy_get(record.share(), JsKey.str("time0"), record.share()))
+    var _idx = safe_index(proxy_get(record.share(), JsKey.str("index"), record.share()), label.clone())
+    var dt = proxy_get(record.share(), JsKey.str("dt"), record.share())
+    if dt.tag() != TAG_ARRAY {
+        throw_js_val(new_error_with_stack(label + " dt must contain safe integers", ""))
+    }
+    var i = 0
+    while i < dt.arr_len() {
+        var ok_g = is_safe_int_val(dt.arr_get(i))
+        if !ok_g {
+            throw_js_val(new_error_with_stack(label + " dt must contain safe integers", ""))
+        }
+        i = i + 1
+    }
+    if dt.arr_len() != members - 1 {
+        throw_js_val(new_error_with_stack(label + " dt length must be one less than its members", ""))
+    }
+    var time = time0
+    var j = 0
+    while j < dt.arr_len() {
+        time = time + num_as_f64(dt.arr_get(j))
+        if time != time || time < MIN_SAFE_INT_F64 || time > MAX_SAFE_INT_F64 {
+            throw_js_val(new_error_with_stack(label + " member times must stay safe integers", ""))
+        }
+        var ti = time.to(i64)
+        if ti.to(f64) != time {
+            throw_js_val(new_error_with_stack(label + " member times must stay safe integers", ""))
+        }
+        j = j + 1
+    }
+}
+
+fn validate_record(value JsVal) JsVal {
+    if value.tag() != TAG_OBJECT {
+        throw_js_val(new_error_with_stack("Assistant stream record must be an object", ""))
+    }
+    var rtype_v = proxy_get(value.share(), JsKey.str("type"), value.share())
+    if rtype_v.tag() == TAG_STR {
+        var rtype = rtype_v.as_str()
+        if rtype == "text-chunks" || rtype == "reasoning-chunks" {
+            var exp List<Str> = List<Str>.new()
+            exp.push("type")
+            exp.push("time0")
+            exp.push("index")
+            exp.push("dt")
+            exp.push("texts")
+            exact_keys(value.share(), exp, rtype.clone())
+            var texts = validate_string_array(proxy_get(value.share(), JsKey.str("texts"), value.share()), rtype + " texts")
+            if texts.arr_len() == 0 {
+                throw_js_val(new_error_with_stack(rtype + " texts must be non-empty", ""))
+            }
+            validate_run(value.share(), texts.arr_len(), rtype)
+            return value
+        }
+        if rtype == "tool-call-chunks" {
+            var has_name = value.has_own(JsKey.str("name"))
+            var exp List<Str> = List<Str>.new()
+            exp.push("type")
+            exp.push("time0")
+            exp.push("index")
+            exp.push("dt")
+            exp.push("id")
+            if has_name { exp.push("name") }
+            exp.push("args")
+            exact_keys(value.share(), exp, rtype.clone())
+            var args = validate_string_array(proxy_get(value.share(), JsKey.str("args"), value.share()), "tool-call-chunks args")
+            if args.arr_len() == 0 {
+                throw_js_val(new_error_with_stack("tool-call-chunks args must be non-empty", ""))
+            }
+            var id_v = proxy_get(value.share(), JsKey.str("id"), value.share())
+            if id_v.tag() != TAG_STR || id_v.as_str().len() == 0 {
+                throw_js_val(new_error_with_stack("tool-call-chunks id must be a non-empty string", ""))
+            }
+            var name_v = proxy_get(value.share(), JsKey.str("name"), value.share())
+            if name_v.tag() != TAG_UNDEFINED && (name_v.tag() != TAG_STR || name_v.as_str().len() == 0) {
+                throw_js_val(new_error_with_stack("tool-call-chunks name must be a non-empty string", ""))
+            }
+            validate_run(value.share(), args.arr_len(), rtype)
+            return value
+        }
+        if rtype == "chunk" {
+            var exp List<Str> = List<Str>.new()
+            exp.push("type")
+            exp.push("time")
+            exp.push("chunk")
+            exact_keys(value.share(), exp, "chunk")
+            var time = safe_time(proxy_get(value.share(), JsKey.str("time"), value.share()))
+            var raw_chunk = proxy_get(value.share(), JsKey.str("chunk"), value.share())
+            if raw_chunk.tag() != TAG_OBJECT {
+                throw_js_val(new_error_with_stack("Assistant stream raw chunk must be a lossless JSON object", ""))
+            }
+            var snap = JsVal.of_undefined()
+            try {
+                snap = snapshot_chunk(raw_chunk)
+            } catch m {
+                var _ignored = take_thrown_val(m)
+                throw_js_val(new_error_with_stack("Assistant stream raw chunk must be a lossless JSON object", ""))
+            }
+            var out = JsVal.of_object()
+            out.set_str("type", JsVal.of_str("chunk"))
+            out.set_str("time", num_js_val(time))
+            out.set_str("chunk", snap.move)
+            return deep_freeze(out.move)
+        }
+    }
+    throw_js_val(new_error_with_stack("Unsupported Assistant stream record " + js_json_stringify(rtype_v), ""))
+    return JsVal.of_undefined()
+}
+
+/// Expand compact records into the exact timed chunk sequence (`expandAssistantStream`).
+pub fn expand_assistant_stream(stream JsVal) JsVal {
+    var chunks = JsVal.of_array()
+    var si = 0
+    var sn = stream.arr_len()
+    while si < sn {
+        var rec = validate_record(stream.arr_get(si))
+        var rtype = proxy_get(rec.share(), JsKey.str("type"), rec.share()).as_str()
+        if rtype == "chunk" {
+            var timed = JsVal.of_object()
+            timed.set_str("time", proxy_get(rec.share(), JsKey.str("time"), rec.share()))
+            timed.set_str("chunk", proxy_get(rec.share(), JsKey.str("chunk"), rec.share()))
+            chunks.arr_push(timed.move)
+            si = si + 1
+            continue
+        }
+        var members = proxy_get(rec.share(), JsKey.str("texts"), rec.share())
+        if rtype == "tool-call-chunks" {
+            members = proxy_get(rec.share(), JsKey.str("args"), rec.share())
+        }
+        var dt = proxy_get(rec.share(), JsKey.str("dt"), rec.share())
+        var time = num_as_f64(proxy_get(rec.share(), JsKey.str("time0"), rec.share()))
+        var idx_v = proxy_get(rec.share(), JsKey.str("index"), rec.share())
+        var i = 0
+        while i < members.arr_len() {
+            if i > 0 {
+                time = time + num_as_f64(dt.arr_get(i - 1))
+            }
+            var chunk = JsVal.of_object()
+            if rtype == "text-chunks" {
+                chunk.set_str("type", JsVal.of_str("text-delta"))
+                chunk.set_str("index", idx_v.share())
+                chunk.set_str("text", members.arr_get(i))
+            } else if rtype == "reasoning-chunks" {
+                chunk.set_str("type", JsVal.of_str("reasoning-delta"))
+                chunk.set_str("index", idx_v.share())
+                chunk.set_str("text", members.arr_get(i))
+            } else {
+                chunk.set_str("type", JsVal.of_str("tool-call-delta"))
+                chunk.set_str("index", idx_v.share())
+                chunk.set_str("id", proxy_get(rec.share(), JsKey.str("id"), rec.share()))
+                if rec.has_own(JsKey.str("name")) {
+                    chunk.set_str("name", proxy_get(rec.share(), JsKey.str("name"), rec.share()))
+                }
+                chunk.set_str("argumentsDelta", members.arr_get(i))
+            }
+            var timed = JsVal.of_object()
+            timed.set_str("time", num_js_val(time))
+            timed.set_str("chunk", chunk.move)
+            chunks.arr_push(timed.move)
+            i = i + 1
+        }
+        si = si + 1
+    }
+    return chunks.move
+}
+
+fn block_is_visible(blk JsVal) bool {
+    var bt = proxy_get(blk.share(), JsKey.str("type"), blk.share())
+    if bt.tag() == TAG_STR {
+        var bts = bt.as_str()
+        if bts == "tool-call" { return false }
+        if bts == "text" || bts == "reasoning" {
+            return has_non_ws(proxy_get(blk.share(), JsKey.str("text"), blk.share()).as_str())
+        }
+    }
+    return true
+}
+
+/// Whether one chunk carries the model's first output token (`isTokenDelta`).
+pub fn is_token_delta(chunk JsVal) bool {
+    var ct = proxy_get(chunk.share(), JsKey.str("type"), chunk.share())
+    if ct.tag() != TAG_STR { return false }
+    var cts = ct.as_str()
+    if cts == "text-delta" || cts == "reasoning-delta" {
+        return proxy_get(chunk.share(), JsKey.str("text"), chunk.share()).as_str().len() > 0
+    }
+    if cts == "tool-call-delta" {
+        var ad = proxy_get(chunk.share(), JsKey.str("argumentsDelta"), chunk.share()).as_str()
+        if ad.len() > 0 { return true }
+        var nv = proxy_get(chunk.share(), JsKey.str("name"), chunk.share())
+        return nv.tag() != TAG_UNDEFINED
+    }
+    return false
+}
+
+/// Whether one chunk contributes reader-visible transcript content (`isVisibleChunk`).
+pub fn is_visible_chunk(chunk JsVal) bool {
+    var ct = proxy_get(chunk.share(), JsKey.str("type"), chunk.share())
+    if ct.tag() != TAG_STR { return false }
+    var cts = ct.as_str()
+    if cts == "text-delta" || cts == "reasoning-delta" {
+        return has_non_ws(proxy_get(chunk.share(), JsKey.str("text"), chunk.share()).as_str())
+    }
+    if cts == "block-start" {
+        var bt = proxy_get(chunk.share(), JsKey.str("blockType"), chunk.share()).as_str()
+        return bt != "text" && bt != "reasoning" && bt != "tool-call"
+    }
+    if cts == "block-end" {
+        return block_is_visible(proxy_get(chunk.share(), JsKey.str("block"), chunk.share()))
+    }
+    return false
+}
+
+/// Whether one chunk carries non-whitespace text (`chunkHasVisibleText`).
+pub fn chunk_has_visible_text(chunk JsVal) bool {
+    var ct = proxy_get(chunk.share(), JsKey.str("type"), chunk.share())
+    if ct.tag() != TAG_STR { return false }
+    var cts = ct.as_str()
+    if cts == "text-delta" {
+        return has_non_ws(proxy_get(chunk.share(), JsKey.str("text"), chunk.share()).as_str())
+    }
+    if cts == "block-end" {
+        var blk = proxy_get(chunk.share(), JsKey.str("block"), chunk.share())
+        var bt = proxy_get(blk.share(), JsKey.str("type"), blk.share())
+        if bt.tag() == TAG_STR && bt.as_str() == "text" {
+            return has_non_ws(proxy_get(blk.share(), JsKey.str("text"), blk.share()).as_str())
+        }
+    }
+    return false
+}
+
+fn arr_len_any(arr JsVal) int {
+    if arr.tag() == TAG_ARRAY {
+        return arr.arr_len()
+    }
+    var lv = proxy_get(arr.share(), JsKey.str("length"), arr.share())
+    if lv.tag() == TAG_INT { return lv.as_int() }
+    if lv.tag() == TAG_FLOAT { return lv.as_f64().to(int) }
+    return 0
+}
+
+fn arr_get_any(arr JsVal, i int) JsVal {
+    if arr.tag() == TAG_ARRAY {
+        return arr.arr_get(i)
+    }
+    return proxy_get(arr.share(), JsKey.str(idx_str(i)), arr.share())
+}
+
+fn first_run_member_time(run JsVal, require_non_ws bool) JsVal {
+    var rtype = proxy_get(run.share(), JsKey.str("type"), run.share()).as_str()
+    var frags = proxy_get(run.share(), JsKey.str("texts"), run.share())
+    if rtype == "tool-call-chunks" {
+        frags = proxy_get(run.share(), JsKey.str("args"), run.share())
+    }
+    var dt = proxy_get(run.share(), JsKey.str("dt"), run.share())
+    var time = num_as_f64(proxy_get(run.share(), JsKey.str("time0"), run.share()))
+    var flen = arr_len_any(frags.share())
+    var i = 0
+    while i < flen {
+        if i > 0 {
+            var gap_v = arr_get_any(dt.share(), i - 1)
+            time = time + num_as_f64(gap_v)
+        }
+        var frag = arr_get_any(frags.share(), i).as_str()
+        var hit = false
+        if require_non_ws {
+            hit = has_non_ws(frag)
+        } else {
+            hit = frag.len() > 0
+        }
+        if hit {
+            return num_js_val(time)
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+/// Time of the first token member of one packed run (`runFirstTokenTime`).
+pub fn run_first_token_time(run JsVal) JsVal {
+    var rtype = proxy_get(run.share(), JsKey.str("type"), run.share()).as_str()
+    if rtype == "tool-call-chunks" {
+        var nv = proxy_get(run.share(), JsKey.str("name"), run.share())
+        if nv.tag() != TAG_UNDEFINED {
+            return proxy_get(run.share(), JsKey.str("time0"), run.share())
+        }
+    }
+    return first_run_member_time(run, false)
+}
+
+/// Time of the first visible member of one packed run (`runFirstVisibleTime`).
+pub fn run_first_visible_time(run JsVal) JsVal {
+    var rtype = proxy_get(run.share(), JsKey.str("type"), run.share()).as_str()
+    if rtype == "tool-call-chunks" {
+        return JsVal.of_undefined()
+    }
+    return first_run_member_time(run, true)
+}
+
+/// Time of the first token in one compact stream (`assistantStreamFirstTokenTime`).
+pub fn assistant_stream_first_token_time(stream JsVal) JsVal {
+    var n = arr_len_any(stream.share())
+    var i = 0
+    while i < n {
+        var rec = arr_get_any(stream.share(), i)
+        var rt = proxy_get(rec.share(), JsKey.str("type"), rec.share()).as_str()
+        var t = JsVal.of_undefined()
+        if rt == "chunk" {
+            var is_tok = is_token_delta(proxy_get(rec.share(), JsKey.str("chunk"), rec.share()))
+            if is_tok {
+                t = proxy_get(rec.share(), JsKey.str("time"), rec.share())
+            }
+        } else {
+            t = run_first_token_time(rec)
+        }
+        if t.tag() != TAG_UNDEFINED {
+            return t
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+/// Whether one compact stream carries any reader-visible content (`assistantStreamHasVisibleContent`).
+pub fn assistant_stream_has_visible_content(stream JsVal) bool {
+    var n = arr_len_any(stream.share())
+    var i = 0
+    while i < n {
+        var rec = arr_get_any(stream.share(), i)
+        var rt = proxy_get(rec.share(), JsKey.str("type"), rec.share()).as_str()
+        if rt == "chunk" {
+            var vis = is_visible_chunk(proxy_get(rec.share(), JsKey.str("chunk"), rec.share()))
+            if vis { return true }
+        } else {
+            var tv = run_first_visible_time(rec)
+            if tv.tag() != TAG_UNDEFINED { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Whether one compact stream carries non-whitespace text (`assistantStreamHasVisibleText`).
+pub fn assistant_stream_has_visible_text(stream JsVal) bool {
+    var n = arr_len_any(stream.share())
+    var i = 0
+    while i < n {
+        var rec = arr_get_any(stream.share(), i)
+        var rt = proxy_get(rec.share(), JsKey.str("type"), rec.share()).as_str()
+        if rt == "text-chunks" {
+            var texts = proxy_get(rec.share(), JsKey.str("texts"), rec.share())
+            var tn = arr_len_any(texts.share())
+            var j = 0
+            while j < tn {
+                var frag = arr_get_any(texts.share(), j).as_str()
+                var hit = has_non_ws(frag)
+                if hit { return true }
+                j = j + 1
+            }
+        } else if rt == "chunk" {
+            var hit = chunk_has_visible_text(proxy_get(rec.share(), JsKey.str("chunk"), rec.share()))
+            if hit { return true }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// The last raw chunk of one never-packed type (`lastAssistantStreamChunk`).
+pub fn last_assistant_stream_chunk(stream JsVal, chunk_type Str) JsVal {
+    var n = arr_len_any(stream.share())
+    var i = n - 1
+    while i >= 0 {
+        var rec = arr_get_any(stream.share(), i)
+        var rt = proxy_get(rec.share(), JsKey.str("type"), rec.share()).as_str()
+        if rt == "chunk" {
+            var ch = proxy_get(rec.share(), JsKey.str("chunk"), rec.share())
+            var ct = proxy_get(ch.share(), JsKey.str("type"), ch.share())
+            if ct.tag() == TAG_STR && ct.as_str() == chunk_type {
+                return ch
+            }
+        }
+        i = i - 1
+    }
+    return JsVal.of_undefined()
+}
+
+/// Every raw chunk of one never-packed type in stream order (`assistantStreamChunks`).
+pub fn assistant_stream_chunks(stream JsVal, chunk_type Str) JsVal {
+    var out = JsVal.of_array()
+    var n = arr_len_any(stream.share())
+    var i = 0
+    while i < n {
+        var rec = arr_get_any(stream.share(), i)
+        var rt = proxy_get(rec.share(), JsKey.str("type"), rec.share()).as_str()
+        if rt == "chunk" {
+            var ch = proxy_get(rec.share(), JsKey.str("chunk"), rec.share())
+            var ct = proxy_get(ch.share(), JsKey.str("type"), ch.share())
+            if ct.tag() == TAG_STR && ct.as_str() == chunk_type {
+                out.arr_push(ch.move)
+            }
+        }
+        i = i + 1
+    }
+    return out.move
+}
+
+/// Join every streamed text-delta fragment in order (`joinAssistantStreamText`).
+pub fn join_assistant_stream_text(stream JsVal) Str {
+    var out = ""
+    var n = arr_len_any(stream.share())
+    var i = 0
+    while i < n {
+        var rec = arr_get_any(stream.share(), i)
+        var rt = proxy_get(rec.share(), JsKey.str("type"), rec.share()).as_str()
+        if rt == "text-chunks" {
+            out = out + join_str_array(proxy_get(rec.share(), JsKey.str("texts"), rec.share()))
+        } else if rt == "chunk" {
+            var ch = proxy_get(rec.share(), JsKey.str("chunk"), rec.share())
+            var ct = proxy_get(ch.share(), JsKey.str("type"), ch.share())
+            if ct.tag() == TAG_STR && ct.as_str() == "text-delta" {
+                out = out + proxy_get(ch.share(), JsKey.str("text"), ch.share()).as_str()
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Feed one compact stream into a `BlockAssembler` (`assembleAssistantStream`).
+pub fn assemble_assistant_stream(stream JsVal, assembler BlockAssembler) BlockAssembler {
+    var n = arr_len_any(stream.share())
+    var i = 0
+    while i < n {
+        var rec = arr_get_any(stream.share(), i)
+        var rt = proxy_get(rec.share(), JsKey.str("type"), rec.share()).as_str()
+        if rt == "chunk" {
+            assembler.push(proxy_get(rec.share(), JsKey.str("chunk"), rec.share()))
+        } else if rt == "text-chunks" {
+            var ch = JsVal.of_object()
+            ch.set_str("type", JsVal.of_str("text-delta"))
+            ch.set_str("index", proxy_get(rec.share(), JsKey.str("index"), rec.share()))
+            ch.set_str("text", JsVal.of_str(join_str_array(proxy_get(rec.share(), JsKey.str("texts"), rec.share()))))
+            assembler.push(ch.move)
+        } else if rt == "reasoning-chunks" {
+            var ch = JsVal.of_object()
+            ch.set_str("type", JsVal.of_str("reasoning-delta"))
+            ch.set_str("index", proxy_get(rec.share(), JsKey.str("index"), rec.share()))
+            ch.set_str("text", JsVal.of_str(join_str_array(proxy_get(rec.share(), JsKey.str("texts"), rec.share()))))
+            assembler.push(ch.move)
+        } else if rt == "tool-call-chunks" {
+            var ch = JsVal.of_object()
+            ch.set_str("type", JsVal.of_str("tool-call-delta"))
+            ch.set_str("index", proxy_get(rec.share(), JsKey.str("index"), rec.share()))
+            ch.set_str("id", proxy_get(rec.share(), JsKey.str("id"), rec.share()))
+            if rec.has_own(JsKey.str("name")) {
+                ch.set_str("name", proxy_get(rec.share(), JsKey.str("name"), rec.share()))
+            }
+            ch.set_str("argumentsDelta", JsVal.of_str(join_str_array(proxy_get(rec.share(), JsKey.str("args"), rec.share()))))
+            assembler.push(ch.move)
+        } else {
+            assert_never(rec, JsVal.of_str("assembleAssistantStream"))
+        }
+        i = i + 1
+    }
+    return assembler
+}
