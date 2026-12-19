@@ -1,6 +1,6 @@
 # PLAN-057 · `@deepseek-ai/dsh-tools` 错误码、展示类型、事件声明、契约、执行器抽象与 Schema 校验（第 1/2 片）
 
-- **状态**：进行中
+- **状态**：已完成
 - **包名**：`@deepseek-ai/dsh-tools`（`7/10` 源文件；`scc_deferred_sources = ["packages/core/tools/src/batch.ts", "packages/core/tools/src/pipeline.ts", "packages/core/tools/src/index.ts"]`）
 - **冻结上游**：`D:/github/deepseek-harness` tag `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）
 - **前置计划**：`PLAN-010`, `PLAN-022`, `PLAN-027`, `PLAN-034`, `PLAN-036`, `PLAN-043`, `PLAN-046`, `PLAN-048`, `PLAN-052`, `PLAN-053`, `PLAN-056`
