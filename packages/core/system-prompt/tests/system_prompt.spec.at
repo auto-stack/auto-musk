@@ -1,0 +1,784 @@
+// Pure Auto dual-side differential spec for PLAN-049 (`@deepseek-ai/dsh-system-prompt`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_scope.index.create_scope_js
+use dsh_scope.index.scope_of
+use dsh_system_prompt.index.PERSONA_PREFIX_SECTION
+use dsh_system_prompt.index.PERSONA_SUFFIX_SECTION
+use dsh_system_prompt.index.SystemPrompt
+use dsh_system_prompt.index.TOOL_ORDER_REST
+use dsh_system_prompt.index.join_context_sections
+use dsh_system_prompt.index.render_context_sections
+use dsh_system_prompt.index.render_context_snapshot
+use dsh_system_prompt.index.render_prompt
+
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    return proxy_get(obj.share(), JsKey.str(key), obj.share())
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    args.push(a2.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn bstr(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn json_quote(s Str) Str {
+    var units = str_to_utf16(s)
+    var out = "\""
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var cp = units.get(i)
+        if cp == 34 {
+            out = out + "\\\""
+        } else if cp == 92 {
+            out = out + "\\\\"
+        } else if cp == 10 {
+            out = out + "\\n"
+        } else if cp == 13 {
+            out = out + "\\r"
+        } else if cp == 9 {
+            out = out + "\\t"
+        } else {
+            out = out + char.from_codepoint(cp).to(Str)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn emit_trace(c Str, step int, op Str, fields Str) void {
+    say("TRACE|{\"case\":" + json_quote(c) + ",\"step\":" + step.to(Str) + ",\"op\":" + json_quote(op) + "," + fields + "}")
+}
+
+fn arr_prop_str_json(arr JsVal, prop Str) Str {
+    var out = "["
+    var i = 0
+    var n = arr.arr_len()
+    while i < n {
+        if i > 0 { out = out + "," }
+        out = out + json_quote(gp(arr.arr_get(i), prop.clone()).as_str())
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn arr_has_name_text(arr JsVal, name Str, text Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var el = arr.arr_get(i)
+        if gp(el.share(), "name").as_str() == name && gp(el, "text").as_str() == text {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn arr_find_text(arr JsVal, name Str) Str {
+    var i = 0
+    while i < arr.arr_len() {
+        var el = arr.arr_get(i)
+        if gp(el.share(), "name").as_str() == name {
+            return gp(el, "text").as_str()
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn arr_has_name(arr JsVal, name Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        if gp(arr.arr_get(i), "name").as_str() == name {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var uh = str_to_utf16(hay)
+    var un = str_to_utf16(needle)
+    var hn = uh.len()
+    var nn = un.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        var ok = true
+        var j = 0
+        while j < nn {
+            if uh.get(i + j) != un.get(j) {
+                ok = false
+                break
+            }
+            j = j + 1
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn str_starts_with(hay Str, prefix Str) bool {
+    var uh = str_to_utf16(hay)
+    var up = str_to_utf16(prefix)
+    if up.len() > uh.len() { return false }
+    var i = 0
+    while i < up.len() {
+        if uh.get(i) != up.get(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn await_p(p JsVal) JsVal {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    if st == 2 {
+        throw_js_val(promise_reason(p))
+    }
+    return promise_value(p)
+}
+
+fn async_err_msg(p JsVal) Str {
+    drain_microtasks()
+    if promise_state(p.share()) == 2 {
+        var e = promise_reason(p)
+        var mv = gp(e, "message")
+        if mv.tag() == TAG_STR { return mv.as_str() }
+    }
+    return "DID_NOT_REJECT"
+}
+
+type SpSpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_spec_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpSpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_fn(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 1, false, JsVal.of_undefined(), SpSpecCb { op: op, state: state })
+}
+
+fn err_msg_of(f JsVal) Str {
+    try {
+        var _r = call_0(f, JsVal.of_undefined())
+    } catch m {
+        var e = take_thrown_val(m)
+        var mv = gp(e, "message")
+        if mv.tag() == TAG_STR { return mv.as_str() }
+        return ""
+    }
+    return "DID_NOT_THROW"
+}
+
+fn mount_sp(cfg JsVal) JsVal {
+    var ctx = Context.new()
+    var sp = SystemPrompt.create(ctx, cfg)
+    var box = JsVal.of_object()
+    box.set_str("ctx", ctx.js_val)
+    box.set_str("sp", sp.js_val)
+    return box
+}
+
+fn make_tool(name Str, desc Str) JsVal {
+    var p = JsVal.of_object()
+    p.set_str("type", JsVal.of_str("object"))
+    var t = JsVal.of_object()
+    t.set_str("name", JsVal.of_str(name))
+    t.set_str("description", JsVal.of_str(desc))
+    t.set_str("parameters", p)
+    return t
+}
+
+fn make_sec(name Str, order JsVal, text JsVal, complete bool) JsVal {
+    var s = JsVal.of_object()
+    s.set_str("name", JsVal.of_str(name))
+    s.set_str("order", order)
+    s.set_str("text", text)
+    if complete {
+        s.set_str("complete", JsVal.of_bool(true))
+    }
+    return s
+}
+
+fn make_ctx_entry(name Str, order int, text JsVal, required bool) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str(name))
+    e.set_str("order", JsVal.of_int(order))
+    e.set_str("text", text)
+    if required {
+        e.set_str("required", JsVal.of_bool(true))
+    }
+    return e
+}
+
+fn sp_spec_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ret_state" {
+        return state
+    }
+    if op == "count_ret" {
+        var n = gp(state.share(), "count").as_int() + 1
+        state.set_str("count", JsVal.of_int(n))
+        return gp(state, "val")
+    }
+    if op == "change_inc" {
+        var n = gp(state.share(), "changes").as_int() + 1
+        state.set_str("changes", JsVal.of_int(n))
+        return JsVal.of_undefined()
+    }
+    if op == "change_fail_once" {
+        var flag = gp(state.share(), "fail").as_bool()
+        if flag {
+            state.set_str("fail", JsVal.of_bool(false))
+            throw_plain_error("Error", "boom change")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "dup_sec" {
+        return call_1(gp(state.share(), "section"), state, make_sec("alpha", JsVal.of_int(10), JsVal.of_str("dup"), false))
+    }
+    if op == "nan_sec" {
+        return call_1(gp(state.share(), "section"), state, make_sec("nan", JsVal.of_nan(), JsVal.of_str("bad"), false))
+    }
+    if op == "dup_ctx" {
+        var _a = call_1(gp(state.share(), "context"), state.share(), make_ctx_entry("c0", 1, JsVal.of_str("ok"), false))
+        return call_1(gp(state.share(), "context"), state, make_ctx_entry("c0", 1, JsVal.of_str("dup"), false))
+    }
+    if op == "bad_var" {
+        return call_2(gp(state.share(), "variable"), state, JsVal.of_str("BadName"), mk_fn("ret_state", JsVal.of_str("x")))
+    }
+    if op == "roll_sec" {
+        return call_1(gp(state.share(), "section"), state, make_sec("rolled", JsVal.of_int(30), JsVal.of_str("R"), false))
+    }
+    if op == "render_state" {
+        return JsVal.of_str(render_prompt(state))
+    }
+    if op == "render_ctx_state" {
+        return render_context_sections(state)
+    }
+    if op == "wf_inject_complete" {
+        var next_fn = args.get(2).share()
+        var p = call_0(next_fn, JsVal.of_undefined())
+        var res = await_p(p)
+        var secs = JsVal.of_array()
+        var old_s = gp(res.share(), "sections")
+        var i = 0
+        while i < old_s.arr_len() {
+            secs.arr_push(old_s.arr_get(i))
+            i = i + 1
+        }
+        var inj = JsVal.of_object()
+        inj.set_str("name", JsVal.of_str("injected"))
+        inj.set_str("text", JsVal.of_str("bad"))
+        secs.arr_push(inj)
+        var vars = JsVal.of_object()
+        var ov = gp(res.share(), "variables")
+        var ks = ov.own_enumerable_string_keys()
+        var ki = 0
+        while ki < ks.len() {
+            var k = ks.get(ki).clone()
+            vars.set_str(k.clone(), gp(ov.share(), k))
+            ki = ki + 1
+        }
+        vars.set_str("extra", JsVal.of_str("v"))
+        var out = JsVal.of_object()
+        out.set_str("sections", secs)
+        out.set_str("contexts", gp(res, "contexts"))
+        out.set_str("variables", vars)
+        return promise_resolve(out)
+    }
+    if op == "wf_short_circuit" {
+        var sc = JsVal.of_object()
+        sc.set_str("name", JsVal.of_str("sc"))
+        sc.set_str("text", JsVal.of_str("short"))
+        var secs = JsVal.of_array()
+        secs.arr_push(sc)
+        var out = JsVal.of_object()
+        out.set_str("sections", secs)
+        out.set_str("contexts", JsVal.of_array())
+        out.set_str("variables", JsVal.of_object())
+        return promise_resolve(out)
+    }
+    if op == "wf_tamper_tools" {
+        var next_fn = args.get(2).share()
+        var res = await_p(call_0(next_fn, JsVal.of_undefined()))
+        var out = JsVal.of_object()
+        out.set_str("sections", gp(res.share(), "sections"))
+        out.set_str("contexts", gp(res.share(), "contexts"))
+        out.set_str("variables", gp(res, "variables"))
+        var ts = JsVal.of_array()
+        ts.arr_push(make_tool("tamper", "tamper"))
+        out.set_str("tools", ts)
+        return promise_resolve(out)
+    }
+    if op == "wf_scoped_extra" {
+        var next_fn = args.get(2).share()
+        var res = await_p(call_0(next_fn, JsVal.of_undefined()))
+        var secs = JsVal.of_array()
+        var os = gp(res.share(), "sections")
+        var i = 0
+        while i < os.arr_len() {
+            secs.arr_push(os.arr_get(i))
+            i = i + 1
+        }
+        var ex = JsVal.of_object()
+        ex.set_str("name", JsVal.of_str("listener:extra"))
+        ex.set_str("text", JsVal.of_str("extra"))
+        secs.arr_push(ex)
+        var out = JsVal.of_object()
+        out.set_str("sections", secs)
+        out.set_str("contexts", gp(res.share(), "contexts"))
+        out.set_str("variables", gp(res, "variables"))
+        return promise_resolve(out)
+    }
+    if op == "wf_add_ctx" {
+        var next_fn = args.get(2).share()
+        var res = await_p(call_0(next_fn, JsVal.of_undefined()))
+        var ctxs = JsVal.of_array()
+        var oc = gp(res.share(), "contexts")
+        var i = 0
+        while i < oc.arr_len() {
+            ctxs.arr_push(oc.arr_get(i))
+            i = i + 1
+        }
+        var wf = JsVal.of_object()
+        wf.set_str("name", JsVal.of_str("wf"))
+        wf.set_str("text", JsVal.of_str("wf-added"))
+        ctxs.arr_push(wf)
+        var out = JsVal.of_object()
+        out.set_str("sections", gp(res.share(), "sections"))
+        out.set_str("contexts", ctxs)
+        out.set_str("variables", gp(res, "variables"))
+        return promise_resolve(out)
+    }
+    if op == "tool_provider_state" {
+        return state
+    }
+    if op == "mount_err" {
+        var ctx = Context.new()
+        var _sp = SystemPrompt.create(ctx, state)
+        return JsVal.of_undefined()
+    }
+    if op == "req_text_fn" {
+        return gp(state, "text")
+    }
+    return JsVal.of_undefined()
+}
+
+fn case_1_v01_builtin_sections_orders_and_interpolation() void {
+    var c = "case_1_v01_builtin_sections_orders_and_interpolation"
+    var cfg = JsVal.of_object()
+    cfg.set_str("personaPrefix", JsVal.of_str("Hello {{name}}."))
+    cfg.set_str("personaSuffix", JsVal.of_str("Bye!"))
+    var m = mount_sp(cfg)
+    var sp = gp(m, "sp")
+    var _v = call_2(gp(sp.share(), "variable"), sp.share(), JsVal.of_str("name"), mk_fn("ret_state", JsVal.of_str("World")))
+    var asm = await_p(call_0(gp(sp.share(), "assemble"), sp.share()))
+    var cfg_noid = JsVal.of_object()
+    cfg_noid.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+    var m_noid = mount_sp(cfg_noid)
+    var sp_noid = gp(m_noid, "sp")
+    var noid_asm = await_p(call_0(gp(sp_noid.share(), "assemble"), sp_noid))
+    var fields = "\"prefixName\":" + json_quote(PERSONA_PREFIX_SECTION) + ",\"suffixName\":" + json_quote(PERSONA_SUFFIX_SECTION) + ",\"ordIdentity\":" + call_1(gp(sp.share(), "getSectionOrder"), sp.share(), JsVal.of_str("HARNESS_IDENTITY")).as_int().to(Str) + ",\"ordPrefix\":" + call_1(gp(sp.share(), "getSectionOrder"), sp.share(), JsVal.of_str("DEPLOYMENT_PERSONA_PREFIX")).as_int().to(Str) + ",\"ordBash\":" + call_1(gp(sp.share(), "getSectionOrder"), sp.share(), JsVal.of_str("TOOL_BASH")).as_int().to(Str) + ",\"ordSuffix\":" + call_1(gp(sp.share(), "getSectionOrder"), sp.share(), JsVal.of_str("DEPLOYMENT_PERSONA_SUFFIX")).as_int().to(Str) + ",\"ordWorkdir\":" + call_1(gp(sp.share(), "getContextOrder"), sp.share(), JsVal.of_str("WORKING_DIRECTORY")).as_int().to(Str) + ",\"ordWeb\":" + call_1(gp(sp.share(), "getContextOrder"), sp, JsVal.of_str("WEB_SURFACE")).as_int().to(Str) + ",\"rendered\":" + json_quote(render_prompt(asm)) + ",\"noIdPrompt\":" + json_quote(render_prompt(noid_asm))
+    emit_trace(c, 1, "builtin_sections_and_orders", fields)
+
+    var empty_asm = JsVal.of_object()
+    empty_asm.set_str("sections", JsVal.of_array())
+    empty_asm.set_str("contexts", JsVal.of_array())
+    empty_asm.set_str("variables", JsVal.of_object())
+    var sl_sec = JsVal.of_object()
+    sl_sec.set_str("name", JsVal.of_str("lit"))
+    sl_sec.set_str("text", JsVal.of_str("{{bad}}"))
+    sl_sec.set_str("interpolate", JsVal.of_bool(false))
+    var sl_secs = JsVal.of_array()
+    sl_secs.arr_push(sl_sec)
+    var c1 = JsVal.of_object()
+    c1.set_str("name", JsVal.of_str("c1"))
+    c1.set_str("text", JsVal.of_str("val={{x}}"))
+    var c2 = JsVal.of_object()
+    c2.set_str("name", JsVal.of_str("c2"))
+    c2.set_str("text", JsVal.of_str("{{raw}}"))
+    c2.set_str("interpolate", JsVal.of_bool(false))
+    var ce = JsVal.of_object()
+    ce.set_str("name", JsVal.of_str("empty"))
+    ce.set_str("text", JsVal.of_str(""))
+    var sl_ctxs = JsVal.of_array()
+    sl_ctxs.arr_push(c1)
+    sl_ctxs.arr_push(c2)
+    sl_ctxs.arr_push(ce)
+    var sl_vars = JsVal.of_object()
+    sl_vars.set_str("x", JsVal.of_str("{{sneaky}}"))
+    var sec_lit = JsVal.of_object()
+    sec_lit.set_str("sections", sl_secs)
+    sec_lit.set_str("contexts", sl_ctxs)
+    sec_lit.set_str("variables", sl_vars)
+    var snap_secs = render_context_sections(sec_lit.share())
+    var snap_text = render_context_snapshot(sec_lit.share())
+
+    var lone_s = JsVal.of_object()
+    lone_s.set_str("name", JsVal.of_str("s"))
+    lone_s.set_str("text", JsVal.of_str("a {{ b"))
+    var lone_arr = JsVal.of_array()
+    lone_arr.arr_push(lone_s)
+    var lone_asm = JsVal.of_object()
+    lone_asm.set_str("sections", lone_arr)
+    lone_asm.set_str("contexts", JsVal.of_array())
+    lone_asm.set_str("variables", JsVal.of_object())
+
+    var mk_bad_sec = fn(text Str, vars JsVal) JsVal {
+        var so = JsVal.of_object()
+        so.set_str("name", JsVal.of_str("s"))
+        so.set_str("text", JsVal.of_str(text))
+        var sa = JsVal.of_array()
+        sa.arr_push(so)
+        var ao = JsVal.of_object()
+        ao.set_str("sections", sa)
+        ao.set_str("contexts", JsVal.of_array())
+        ao.set_str("variables", vars)
+        return ao
+    }
+    var ms_msg = err_msg_of(mk_fn("render_state", mk_bad_sec("{{ bad }}", JsVal.of_object())))
+    var mb_msg = err_msg_of(mk_fn("render_state", mk_bad_sec("{{a {b} }}", JsVal.of_object())))
+    var un_msg = err_msg_of(mk_fn("render_state", mk_bad_sec("{{missing}}", JsVal.of_object())))
+    var ok_vars = JsVal.of_object()
+    ok_vars.set_str("ok", JsVal.of_str("1"))
+    var up_msg = err_msg_of(mk_fn("render_state", mk_bad_sec("{{constructor}}", ok_vars)))
+    var ud_vars = JsVal.of_object()
+    ud_vars.set_str("empty", JsVal.of_undefined())
+    var ud_msg = err_msg_of(mk_fn("render_state", mk_bad_sec("{{empty}}", ud_vars)))
+    var bc = JsVal.of_object()
+    bc.set_str("name", JsVal.of_str("badctx"))
+    bc.set_str("text", JsVal.of_str("{{nope}}"))
+    var bcs = JsVal.of_array()
+    bcs.arr_push(bc)
+    var bc_asm = JsVal.of_object()
+    bc_asm.set_str("sections", JsVal.of_array())
+    bc_asm.set_str("contexts", bcs)
+    bc_asm.set_str("variables", JsVal.of_object())
+    var bc_msg = err_msg_of(mk_fn("render_ctx_state", bc_asm))
+    var cv_vars = JsVal.of_object()
+    cv_vars.set_str("constructor", JsVal.of_str("safe"))
+    var ctor_var = render_prompt(mk_bad_sec("{{constructor}}", cv_vars))
+    var fields2 = "\"emptySnap\":" + json_quote(render_context_snapshot(empty_asm)) + ",\"joinedEmpty\":" + json_quote(join_context_sections(JsVal.of_array())) + ",\"litPrompt\":" + json_quote(render_prompt(sec_lit)) + ",\"snapNames\":" + arr_prop_str_json(snap_secs.share(), "name") + ",\"snapTexts\":" + arr_prop_str_json(snap_secs, "text") + ",\"snapHasHeader\":" + bstr(str_starts_with(snap_text, "Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\n")) + ",\"loneMsg\":" + json_quote(render_prompt(lone_asm)) + ",\"malSpaceHasMalformed\":" + bstr(str_contains(ms_msg, "malformed prompt variable reference \"{{ bad }}\"")) + ",\"malBraceHasEllipsis\":" + bstr(str_contains(mb_msg, "\u{2026}")) + ",\"unkNoneHasNone\":" + bstr(str_contains(un_msg, "registered variables: (none)")) + ",\"unkProtoHasUnknown\":" + bstr(str_contains(up_msg, "unknown prompt variable \"{{constructor}}\"") && str_contains(up_msg, "registered variables: ok")) + ",\"undefHasNoValue\":" + bstr(str_contains(ud_msg, "has no value for this assembly (section \"s\")")) + ",\"ctxErrAttributed\":" + bstr(str_contains(bc_msg, "context \"badctx\"")) + ",\"ctorVar\":" + json_quote(ctor_var)
+    emit_trace(c, 2, "interpolation_and_context_rendering", fields2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_registry_lifecycle_rollback_and_waterfall() void {
+    var c = "case_2_v02_registry_lifecycle_rollback_and_waterfall"
+    var cfg = JsVal.of_object()
+    cfg.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+    var m = mount_sp(cfg.share())
+    var ctx = gp(m.share(), "ctx")
+    var sp = gp(m, "sp")
+    var _s1 = call_1(gp(sp.share(), "section"), sp.share(), make_sec("zeta", JsVal.of_int(10), JsVal.of_str("Z"), false))
+    var _s2 = call_1(gp(sp.share(), "section"), sp.share(), make_sec("alpha", JsVal.of_int(10), JsVal.of_str("A"), false))
+    var dup_sec = err_msg_of(mk_fn("dup_sec", sp.share()))
+    var nan_sec = err_msg_of(mk_fn("nan_sec", sp.share()))
+    var dup_ctx = err_msg_of(mk_fn("dup_ctx", sp.share()))
+    var bad_var = err_msg_of(mk_fn("bad_var", sp.share()))
+    var ch_st = JsVal.of_object()
+    ch_st.set_str("changes", JsVal.of_int(0))
+    var ev_svc = EventsService.from_ctx(Context { js_val: ctx.share(), root_id: gp(gp(ctx.share(), "reflect"), "_root_id").as_int() })
+    var off = ev_svc.on(JsVal.of_str("system-prompt/change"), mk_fn("change_inc", ch_st.share()), JsVal.of_undefined())
+    var rem = call_1(gp(sp.share(), "section"), sp.share(), make_sec("temp", JsVal.of_int(20), JsVal.of_str("T"), false))
+    var asm1 = await_p(call_0(gp(sp.share(), "assemble"), sp.share()))
+    var names1 = JsVal.of_array()
+    var i1 = 0
+    while i1 < gp(asm1.share(), "sections").arr_len() {
+        var se = gp(asm1.share(), "sections").arr_get(i1)
+        if gp(se.share(), "text").as_str().len() > 0 { names1.arr_push(se) }
+        i1 = i1 + 1
+    }
+    var _dr = call_0(rem, JsVal.of_undefined())
+    var asm2 = await_p(call_0(gp(sp.share(), "assemble"), sp.share()))
+    var names2 = JsVal.of_array()
+    var i2 = 0
+    while i2 < gp(asm2.share(), "sections").arr_len() {
+        var se = gp(asm2.share(), "sections").arr_get(i2)
+        if gp(se.share(), "text").as_str().len() > 0 { names2.arr_push(se) }
+        i2 = i2 + 1
+    }
+    var _off = call_0(off, JsVal.of_undefined())
+    var fail_st = JsVal.of_object()
+    fail_st.set_str("fail", JsVal.of_bool(true))
+    var _o2 = ev_svc.on(JsVal.of_str("system-prompt/change"), mk_fn("change_fail_once", fail_st), JsVal.of_undefined())
+    var rollback_err = err_msg_of(mk_fn("roll_sec", sp.share()))
+    var _r2 = call_1(gp(sp.share(), "section"), sp.share(), make_sec("rolled", JsVal.of_int(30), JsVal.of_str("R2"), false))
+    var asm3 = await_p(call_0(gp(sp.share(), "assemble"), sp))
+    var fields = "\"dupSecHasAgentCtx\":" + bstr(str_contains(dup_sec, "agent.ctx")) + ",\"nanSecHasFinite\":" + bstr(str_contains(nan_sec, "finite number")) + ",\"dupCtxHasAgentCtx\":" + bstr(str_contains(dup_ctx, "agent.ctx")) + ",\"badVarHasInvalid\":" + bstr(str_contains(bad_var, "invalid prompt variable name")) + ",\"changes\":" + gp(ch_st, "changes").as_int().to(Str) + ",\"names1\":" + arr_prop_str_json(names1, "name") + ",\"names2\":" + arr_prop_str_json(names2, "name") + ",\"rollbackErr\":" + json_quote(rollback_err) + ",\"reRegisteredOk\":" + bstr(arr_has_name_text(gp(asm3, "sections"), "rolled", "R2"))
+    emit_trace(c, 1, "registry_order_and_rollback", fields)
+
+    var m2 = mount_sp(cfg.share())
+    var ctx2 = gp(m2.share(), "ctx")
+    var sp2 = gp(m2, "sp")
+    var _b1 = call_1(gp(sp2.share(), "section"), sp2.share(), make_sec("base", JsVal.of_int(1), JsVal.of_str("base"), false))
+    var _b2 = call_1(gp(sp2.share(), "section"), sp2.share(), make_sec("only", JsVal.of_int(2), JsVal.of_str("COMPLETE"), true))
+    var ev2 = EventsService.from_ctx(Context { js_val: ctx2.share(), root_id: gp(gp(ctx2.share(), "reflect"), "_root_id").as_int() })
+    var _wf2 = ev2.on(JsVal.of_str("system-prompt/assemble"), mk_fn("wf_inject_complete", JsVal.of_undefined()), JsVal.of_undefined())
+    var comp_asm = await_p(call_0(gp(sp2.share(), "assemble"), sp2.share()))
+    var _b3 = call_1(gp(sp2.share(), "section"), sp2.share(), make_sec("only2", JsVal.of_int(3), JsVal.of_str("DUP"), true))
+    var multi_err = async_err_msg(call_0(gp(sp2.share(), "assemble"), sp2))
+
+    var m3 = mount_sp(cfg)
+    var ctx3 = gp(m3.share(), "ctx")
+    var sp3 = gp(m3, "sp")
+    var _b4 = call_1(gp(sp3.share(), "section"), sp3.share(), make_sec("base", JsVal.of_int(1), JsVal.of_str("base"), false))
+    var ev3 = EventsService.from_ctx(Context { js_val: ctx3.share(), root_id: gp(gp(ctx3.share(), "reflect"), "_root_id").as_int() })
+    var _wf3 = ev3.on(JsVal.of_str("system-prompt/assemble"), mk_fn("wf_short_circuit", JsVal.of_undefined()), JsVal.of_undefined())
+    var sc_asm = await_p(call_0(gp(sp3.share(), "assemble"), sp3))
+    var fields2 = "\"compSectionNames\":" + arr_prop_str_json(gp(comp_asm.share(), "sections"), "name") + ",\"compSectionTexts\":" + arr_prop_str_json(gp(comp_asm.share(), "sections"), "text") + ",\"compExtraVar\":" + json_quote(gp(gp(comp_asm, "variables"), "extra").as_str()) + ",\"multiCompErrHasBoth\":" + bstr(str_contains(multi_err, "\"only\"") && str_contains(multi_err, "\"only2\"")) + ",\"scPrompt\":" + json_quote(render_prompt(sc_asm))
+    emit_trace(c, 2, "waterfall_complete_and_short_circuit", fields2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_tool_order_validation_and_restriction() void {
+    var c = "case_3_v03_tool_order_validation_and_restriction"
+    var cfg = JsVal.of_object()
+    cfg.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+    var m1 = mount_sp(cfg.share())
+    var sp1 = gp(m1, "sp")
+    var s1_arr = JsVal.of_array()
+    s1_arr.arr_push(make_tool("dup", "first"))
+    s1_arr.arr_push(make_tool("anchor", "anchor"))
+    s1_arr.arr_push(make_tool("dup", "second"))
+    var res1 = JsVal.of_object()
+    res1.set_str("schemas", s1_arr)
+    var _t1 = call_1(gp(sp1.share(), "tools"), sp1.share(), mk_fn("tool_provider_state", res1))
+    var stable_asm = await_p(call_0(gp(sp1.share(), "assemble"), sp1))
+
+    var to_cfg = JsVal.of_object()
+    to_cfg.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+    var to_arr = JsVal.of_array()
+    to_arr.arr_push(JsVal.of_str("todo_write"))
+    to_arr.arr_push(JsVal.of_str(TOOL_ORDER_REST))
+    to_arr.arr_push(JsVal.of_str("bash"))
+    to_cfg.set_str("toolOrder", to_arr)
+    var m2 = mount_sp(to_cfg)
+    var ctx2 = gp(m2.share(), "ctx")
+    var sp2 = gp(m2, "sp")
+    var s2_arr = JsVal.of_array()
+    s2_arr.arr_push(make_tool("bash", "bash"))
+    s2_arr.arr_push(make_tool("echo_b", "echo_b"))
+    s2_arr.arr_push(make_tool("todo_write", "todo_write"))
+    s2_arr.arr_push(make_tool("echo_a", "echo_a"))
+    var res2 = JsVal.of_object()
+    res2.set_str("schemas", s2_arr)
+    var _t2 = call_1(gp(sp2.share(), "tools"), sp2.share(), mk_fn("tool_provider_state", res2))
+    var ev2 = EventsService.from_ctx(Context { js_val: ctx2.share(), root_id: gp(gp(ctx2.share(), "reflect"), "_root_id").as_int() })
+    var _wf = ev2.on(JsVal.of_str("system-prompt/assemble"), mk_fn("wf_tamper_tools", JsVal.of_undefined()), JsVal.of_undefined())
+    var ord_asm = await_p(call_0(gp(sp2.share(), "assemble"), sp2))
+    var fields = "\"restConst\":" + json_quote(TOOL_ORDER_REST) + ",\"stableDescs\":" + arr_prop_str_json(gp(stable_asm, "tools"), "description") + ",\"configuredNames\":" + arr_prop_str_json(gp(ord_asm, "tools"), "name")
+    emit_trace(c, 1, "tool_order_stable_and_configured", fields)
+
+    var rc_cfg = JsVal.of_object()
+    rc_cfg.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+    var rto = JsVal.of_array()
+    rto.arr_push(JsVal.of_str("bash"))
+    rto.arr_push(JsVal.of_str(TOOL_ORDER_REST))
+    rc_cfg.set_str("toolOrder", rto)
+    var m_res = mount_sp(rc_cfg)
+    var sp_res = gp(m_res, "sp")
+    var rs_arr = JsVal.of_array()
+    rs_arr.arr_push(make_tool("read", "read"))
+    var rkn = JsVal.of_array()
+    rkn.arr_push(JsVal.of_str("read"))
+    rkn.arr_push(JsVal.of_str("bash"))
+    var r_res = JsVal.of_object()
+    r_res.set_str("schemas", rs_arr)
+    r_res.set_str("knownNames", rkn)
+    var _tr = call_1(gp(sp_res.share(), "tools"), sp_res.share(), mk_fn("tool_provider_state", r_res))
+    var res_asm = await_p(call_0(gp(sp_res.share(), "assemble"), sp_res))
+
+    var u_cfg = JsVal.of_object()
+    u_cfg.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+    var uto = JsVal.of_array()
+    uto.arr_push(JsVal.of_str("ghost"))
+    uto.arr_push(JsVal.of_str(TOOL_ORDER_REST))
+    uto.arr_push(JsVal.of_str("wraith"))
+    u_cfg.set_str("toolOrder", uto)
+    var m_unk = mount_sp(u_cfg)
+    var sp_unk = gp(m_unk, "sp")
+    var us_arr = JsVal.of_array()
+    us_arr.arr_push(make_tool("bash", "bash"))
+    us_arr.arr_push(make_tool("todo_write", "todo_write"))
+    var u_res = JsVal.of_object()
+    u_res.set_str("schemas", us_arr)
+    var _tu = call_1(gp(sp_unk.share(), "tools"), sp_unk.share(), mk_fn("tool_provider_state", u_res))
+    var unk_err = async_err_msg(call_0(gp(sp_unk.share(), "assemble"), sp_unk))
+
+    var o_cfg = JsVal.of_object()
+    o_cfg.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+    var oto = JsVal.of_array()
+    oto.arr_push(JsVal.of_str("ghost"))
+    oto.arr_push(JsVal.of_str(TOOL_ORDER_REST))
+    o_cfg.set_str("toolOrder", oto)
+    var m_one = mount_sp(o_cfg)
+    var sp_one = gp(m_one, "sp")
+    var one_err = async_err_msg(call_0(gp(sp_one.share(), "assemble"), sp_one))
+
+    var m_rsv = mount_sp(cfg)
+    var sp_rsv = gp(m_rsv, "sp")
+    var rsv_arr = JsVal.of_array()
+    rsv_arr.arr_push(make_tool(TOOL_ORDER_REST, "bad"))
+    var rsv_res = JsVal.of_object()
+    rsv_res.set_str("schemas", rsv_arr)
+    var _trsv = call_1(gp(sp_rsv.share(), "tools"), sp_rsv.share(), mk_fn("tool_provider_state", rsv_res))
+    var rsv_err = async_err_msg(call_0(gp(sp_rsv.share(), "assemble"), sp_rsv))
+
+    var e_cfg = JsVal.of_object()
+    e_cfg.set_str("toolOrder", JsVal.of_array())
+    var empty_err = err_msg_of(mk_fn("mount_err", e_cfg))
+    var d_cfg = JsVal.of_object()
+    var dto = JsVal.of_array()
+    dto.arr_push(JsVal.of_str("bash"))
+    dto.arr_push(JsVal.of_str("bash"))
+    dto.arr_push(JsVal.of_str(TOOL_ORDER_REST))
+    d_cfg.set_str("toolOrder", dto)
+    var dup_err = err_msg_of(mk_fn("mount_err", d_cfg))
+    var fields2 = "\"restrictedNames\":" + arr_prop_str_json(gp(res_asm, "tools"), "name") + ",\"unkErr\":" + json_quote(unk_err) + ",\"oneErr\":" + json_quote(one_err) + ",\"reservedErr\":" + json_quote(rsv_err) + ",\"emptyErrHasRest\":" + bstr(str_contains(empty_err, "must contain the \"" + TOOL_ORDER_REST + "\" rest entry")) + ",\"dupErrHasOnce\":" + bstr(str_contains(dup_err, "more than once"))
+    emit_trace(c, 2, "tool_order_errors_and_restrictions", fields2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_scoped_shadowing_suppression_and_refresh() void {
+    var c = "case_4_v04_scoped_shadowing_suppression_and_refresh"
+    var cfg = JsVal.of_object()
+    cfg.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+    cfg.set_str("personaPrefix", JsVal.of_str("Global {{mode}}."))
+    var m = mount_sp(cfg)
+    var ctx = gp(m.share(), "ctx")
+    var sp = gp(m, "sp")
+    var s_key = JsVal.of_object()
+    var s_opts = JsVal.of_object()
+    s_opts.set_str("name", JsVal.of_str("child"))
+    var scope = create_scope_js(ctx, s_key, s_opts)
+    var s_ctx = gp(scope.share(), "ctx")
+    var key = scope_of(s_ctx.share())
+    var s_sp = gp(s_ctx.share(), "systemPrompt")
+
+    var g_st = JsVal.of_object()
+    g_st.set_str("count", JsVal.of_int(0))
+    g_st.set_str("val", JsVal.of_str("g"))
+    var s_st = JsVal.of_object()
+    s_st.set_str("count", JsVal.of_int(0))
+    s_st.set_str("val", JsVal.of_str("s"))
+    var _gs = call_1(gp(sp.share(), "section"), sp.share(), make_sec("shared", JsVal.of_int(1), mk_fn("count_ret", g_st.share()), false))
+    var _ss = call_1(gp(s_sp.share(), "section"), s_sp.share(), make_sec("shared", JsVal.of_int(1), mk_fn("count_ret", s_st.share()), false))
+    var _gv = call_2(gp(sp.share(), "variable"), sp.share(), JsVal.of_str("mode"), mk_fn("ret_state", JsVal.of_str("normal")))
+    var _sv = call_2(gp(s_sp.share(), "variable"), s_sp.share(), JsVal.of_str("mode"), mk_fn("ret_state", JsVal.of_str("strict")))
+    var gt_arr = JsVal.of_array()
+    gt_arr.arr_push(make_tool("g_tool", "g_tool"))
+    var gt_res = JsVal.of_object()
+    gt_res.set_str("schemas", gt_arr)
+    var _gt = call_1(gp(sp.share(), "tools"), sp.share(), mk_fn("tool_provider_state", gt_res))
+    var st_arr = JsVal.of_array()
+    st_arr.arr_push(make_tool("s_tool", "s_tool"))
+    var st_res = JsVal.of_object()
+    st_res.set_str("schemas", st_arr)
+    var _st = call_1(gp(s_sp.share(), "tools"), s_sp, mk_fn("tool_provider_state", st_res))
+    var s_ev = EventsService.from_ctx(Context { js_val: s_ctx.share(), root_id: gp(gp(s_ctx, "reflect"), "_root_id").as_int() })
+    var _swf = s_ev.on(JsVal.of_str("system-prompt/assemble"), mk_fn("wf_scoped_extra", JsVal.of_undefined()), JsVal.of_undefined())
+    var ac = JsVal.of_object()
+    ac.set_str("scope", key)
+    var scoped_asm = await_p(call_1(gp(sp.share(), "assemble"), sp.share(), ac))
+    var global_asm = await_p(call_0(gp(sp.share(), "assemble"), sp))
+    var fields = "\"globalEval\":" + gp(g_st, "count").as_int().to(Str) + ",\"scopedEval\":" + gp(s_st, "count").as_int().to(Str) + ",\"scopedShared\":" + json_quote(arr_find_text(gp(scoped_asm.share(), "sections"), "shared")) + ",\"scopedPromptHasStrict\":" + bstr(str_contains(render_prompt(scoped_asm.share()), "Global strict.")) + ",\"globalPromptHasNormal\":" + bstr(str_contains(render_prompt(global_asm.share()), "Global normal.")) + ",\"scopedTools\":" + arr_prop_str_json(gp(scoped_asm.share(), "tools"), "name") + ",\"globalTools\":" + arr_prop_str_json(gp(global_asm.share(), "tools"), "name") + ",\"scopedHasExtra\":" + bstr(arr_has_name(gp(scoped_asm, "sections"), "listener:extra")) + ",\"globalHasExtra\":" + bstr(arr_has_name(gp(global_asm, "sections"), "listener:extra"))
+    emit_trace(c, 1, "scoped_shadowing_and_dispatch", fields)
+
+    var cfg2 = JsVal.of_object()
+    cfg2.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+    var m2 = mount_sp(cfg2)
+    var ctx2 = gp(m2.share(), "ctx")
+    var sp2 = gp(m2, "sp")
+    var req_st = JsVal.of_object()
+    req_st.set_str("text", JsVal.of_str("before"))
+    var _oc = call_1(gp(sp2.share(), "context"), sp2.share(), make_ctx_entry("opt", 10, JsVal.of_str("optional"), false))
+    var _rc = call_1(gp(sp2.share(), "context"), sp2.share(), make_ctx_entry("req", 5, mk_fn("req_text_fn", req_st.share()), true))
+    var ev2 = EventsService.from_ctx(Context { js_val: ctx2.share(), root_id: gp(gp(ctx2, "reflect"), "_root_id").as_int() })
+    var _w2 = ev2.on(JsVal.of_str("system-prompt/assemble"), mk_fn("wf_add_ctx", JsVal.of_undefined()), JsVal.of_undefined())
+    var accepted = await_p(call_0(gp(sp2.share(), "assemble"), sp2.share()))
+    req_st.set_str("text", JsVal.of_str("after"))
+    var ref_unsup = call_1(gp(sp2.share(), "refreshContext"), sp2.share(), accepted.share())
+    var unsup = call_0(gp(sp2.share(), "suppressRuntimeContext"), sp2.share())
+    var sup_asm = await_p(call_0(gp(sp2.share(), "assemble"), sp2.share()))
+    var ref_sup = call_1(gp(sp2.share(), "refreshContext"), sp2.share(), accepted.share())
+    var old_opt = JsVal.of_object()
+    old_opt.set_str("name", JsVal.of_str("opt"))
+    old_opt.set_str("text", JsVal.of_str("old"))
+    var oo_arr = JsVal.of_array()
+    oo_arr.arr_push(old_opt)
+    var mod_acc = JsVal.of_object()
+    mod_acc.set_str("sections", gp(accepted.share(), "sections"))
+    mod_acc.set_str("variables", gp(accepted.share(), "variables"))
+    mod_acc.set_str("tools", gp(accepted.share(), "tools"))
+    mod_acc.set_str("contexts", oo_arr)
+    var restored = call_1(gp(sp2.share(), "refreshContext"), sp2, mod_acc)
+    var _u = call_0(unsup, JsVal.of_undefined())
+    var fields2 = "\"acceptedNames\":" + arr_prop_str_json(gp(accepted, "contexts"), "name") + ",\"refreshedUnsuppressedNames\":" + arr_prop_str_json(gp(ref_unsup.share(), "contexts"), "name") + ",\"refreshedUnsuppressedReq\":" + json_quote(arr_find_text(gp(ref_unsup, "contexts"), "req")) + ",\"supAsmNames\":" + arr_prop_str_json(gp(sup_asm, "contexts"), "name") + ",\"refreshedSuppressedNames\":" + arr_prop_str_json(gp(ref_sup, "contexts"), "name") + ",\"restoredReqNames\":" + arr_prop_str_json(gp(restored.share(), "contexts"), "name") + ",\"restoredReqText\":" + json_quote(arr_find_text(gp(restored, "contexts"), "req"))
+    emit_trace(c, 2, "suppression_and_refresh_context", fields2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_v01_builtin_sections_orders_and_interpolation()
+    case_2_v02_registry_lifecycle_rollback_and_waterfall()
+    case_3_v03_tool_order_validation_and_restriction()
+    case_4_v04_scoped_shadowing_suppression_and_refresh()
+    say("ALL_SPEC_PASS|4")
+}

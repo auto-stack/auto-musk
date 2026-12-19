@@ -1878,6 +1878,58 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_4_v04_stream_waterfall_projections_replay_and_errors", (1, 2)),
         ),
     ),
+    "049": PlanSpec(
+        plan_id="049",
+        lock_key="049",
+        map_rel="upstream/maps/packages/core/system-prompt/src/index.toml",
+        target_module="index",
+        target_rel="packages/core/system-prompt/src/index.at",
+        test_rel="packages/core/system-prompt/tests/system_prompt.spec.at",
+        upstream_filter="@deepseek-ai/dsh-system-prompt...",
+        upstream_spec_rel="packages/core/system-prompt/tests/system-prompt.spec.ts",
+        extra_upstream_specs=(
+            "packages/core/system-prompt/tests/scoped.spec.ts",
+            "packages/core/system-prompt/tests/tool-order.spec.ts",
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-system-prompt",
+        tsconfig_expected_path="./packages/core/system-prompt/src",
+        expected_vitest_count=87,
+        expected_vitest_pending=0,
+        expected_vitest_total_count=87,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("dsh_scope", "packages/core/scope"),
+            ("dsh_system_prompt", "packages/core/system-prompt"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/system-prompt.ts",
+        type_probe_rel="tools/dsh/probes/system-prompt-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-scope...",
+            "@deepseek-ai/dsh-llm...",
+            "@deepseek-ai/dsh-system-prompt...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_node_types=True,
+        # Disabled on 049 for the same transitive cordis/schemastery TS2322/TS2375/TS2379/TS2412
+        # failures under exactOptionalPropertyTypes: true as PLAN_SPECS["046"]..["048"].
+        ts_typeprobe_exact_optional=False,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_builtin_sections_orders_and_interpolation", (1, 2)),
+            ("case_2_v02_registry_lifecycle_rollback_and_waterfall", (1, 2)),
+            ("case_3_v03_tool_order_validation_and_restriction", (1, 2)),
+            ("case_4_v04_scoped_shadowing_suppression_and_refresh", (1, 2)),
+        ),
+    ),
 }
 
 
