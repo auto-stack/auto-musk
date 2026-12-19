@@ -380,6 +380,9 @@ var _promise_recs List<dynamic> = List<dynamic>.new()
 var _promise_handler_recs List<dynamic> = List<dynamic>.new()
 var _microtask_q List<dynamic> = List<dynamic>.new()
 var _microtask_head int = 0
+var _als_next_id int = 0
+var _als_current_box List<JsVal> = List<JsVal>.new()
+var _als_disabled_box List<JsVal> = List<JsVal>.new()
 
 var _promise_proto_box List<JsVal> = List<JsVal>.new()
 var _fiber_proto_box List<JsVal> = List<JsVal>.new()
@@ -485,8 +488,118 @@ fn dispatch_runtime_op(op Str, did int, this_arg JsVal, args List<JsVal>) JsVal 
     return JsVal.of_undefined()
 }
 
+fn als_key(als_id int) Str {
+    return js_number_to_string(als_id.to(f64))
+}
+
+fn als_current_map() JsVal {
+    if _als_current_box.len() == 0 {
+        _als_current_box.push(JsVal.of_object())
+    }
+    return _als_current_box.get(0).share()
+}
+
+fn als_set_current_map(m JsVal) void {
+    if _als_current_box.len() == 0 {
+        _als_current_box.push(m)
+    } else {
+        _als_current_box.set(0, m.move)
+    }
+}
+
+fn als_disabled_map() JsVal {
+    if _als_disabled_box.len() == 0 {
+        _als_disabled_box.push(JsVal.of_object())
+    }
+    return _als_disabled_box.get(0).share()
+}
+
+fn als_snapshot() JsVal {
+    var cur = als_current_map()
+    var copy = JsVal.of_object()
+    var ks = cur.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        copy.set_str(k.clone(), cur.get_str(k))
+        i = i + 1
+    }
+    return copy
+}
+
+pub fn als_create() int {
+    var id = _als_next_id
+    _als_next_id = _als_next_id + 1
+    return id
+}
+
+pub fn als_get_store(als_id int) JsVal {
+    var k = als_key(als_id)
+    var dis = als_disabled_map()
+    if dis.has_own(JsKey.str(k.clone())) {
+        var dv = dis.get_str(k.clone())
+        if dv.tag() == tag_bool() && dv.as_bool() {
+            return JsVal.of_undefined()
+        }
+    }
+    var cur = als_current_map()
+    if !cur.has_own(JsKey.str(k.clone())) {
+        return JsVal.of_undefined()
+    }
+    return cur.get_str(k)
+}
+
+pub fn als_disable(als_id int) void {
+    var dis = als_disabled_map()
+    dis.set_str(als_key(als_id), JsVal.of_bool(true))
+}
+
+pub fn als_run(als_id int, store JsVal, fn_val JsVal) JsVal {
+    var prev = als_snapshot()
+    var next = als_snapshot()
+    next.set_str(als_key(als_id), store)
+    als_set_current_map(next)
+    var has_err = false
+    var err_val = JsVal.of_undefined()
+    var res = JsVal.of_undefined()
+    try {
+        res = proxy_apply(fn_val, JsVal.of_undefined(), List<JsVal>.new())
+    } catch m {
+        has_err = true
+        err_val = take_thrown_val(m)
+    }
+    als_set_current_map(prev)
+    if has_err {
+        throw_js_val(err_val)
+    }
+    return res
+}
+
+pub fn promise_is_branded(v JsVal) bool {
+    return promise_is_promise(v) >= 0
+}
+
+pub fn sym_species() JsSymbol {
+    return JsSymbol.for_key("Symbol.species")
+}
+
+pub fn promise_proto_then(p JsVal, on_ok JsVal, on_err JsVal) JsVal {
+    var pid = promise_is_promise(p.share())
+    if pid < 0 {
+        throw_plain_error("TypeError", "Method Promise.prototype.then called on incompatible receiver")
+        return JsVal.of_undefined()
+    }
+    if p.has_own(JsKey.str("constructor")) {
+        var ctor = proxy_get(p, JsKey.str("constructor"), p.share())
+        if is_object(ctor.share()) {
+            var _sp = proxy_get(ctor.share(), JsKey.sym(sym_species()), ctor)
+        }
+    }
+    return promise_then_id(pid, on_ok, on_err)
+}
+
 pub fn enqueue_microtask(cb JsVal) void {
-    var rec dynamic = { "kind": 0, "fn_raw": cb.raw }
+    var rec dynamic = { "kind": 0, "fn_raw": cb.raw, "als_raw": als_snapshot().raw }
     _microtask_q.push(rec.move)
 }
 
@@ -513,8 +626,22 @@ pub fn drain_microtasks() void {
         if kind == 0 {
             var fn_raw dynamic = q_task.fn_raw
             var fn_val = JsVal { raw: fn_raw }
+            var als_raw dynamic = q_task.als_raw
+            var prev_als = als_snapshot()
+            als_set_current_map(JsVal { raw: als_raw })
+            var mt_err = false
+            var mt_thrown = JsVal.of_undefined()
             if fn_val.tag() == tag_func() {
-                var _ignored = proxy_apply(fn_val, JsVal.of_undefined(), List<JsVal>.new())
+                try {
+                    var _ignored = proxy_apply(fn_val, JsVal.of_undefined(), List<JsVal>.new())
+                } catch m {
+                    mt_err = true
+                    mt_thrown = take_thrown_val(m)
+                }
+            }
+            als_set_current_map(prev_als)
+            if mt_err {
+                throw_js_val(mt_thrown)
             }
         } else if kind == 1 {
             var ppid int = q_task.parent_pid
@@ -759,7 +886,8 @@ fn promise_then_id_any(
         "err_did": err_did,
         "results_raw": JsVal.of_undefined().raw,
         "rem_raw": JsVal.of_undefined().raw,
-        "idx": 0
+        "idx": 0,
+        "als_raw": als_snapshot().raw
     }
     _promise_handler_recs.push(hrec.move)
     promise_attach_hid(pid, hid)
@@ -887,6 +1015,9 @@ fn run_promise_handler_task(parent_pid int, hid int) void {
     }
     var cargs = List<JsVal>.new()
     cargs.push(pval.share())
+    var als_raw dynamic = hrec.als_raw
+    var prev_als = als_snapshot()
+    als_set_current_map(JsVal { raw: als_raw })
     var has_err = false
     var res = JsVal.of_undefined()
     var err_val = JsVal.of_undefined()
@@ -900,6 +1031,7 @@ fn run_promise_handler_task(parent_pid int, hid int) void {
         has_err = true
         err_val = take_thrown_val(m)
     }
+    als_set_current_map(prev_als)
     if has_err {
         promise_reject_id(child_pid, err_val)
     } else {
