@@ -290,6 +290,8 @@ async function case4(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve))
   const badLoggedCount = errors.length
   void badReg
+  const floatVerErr = await (reg.register(makeCountDef('floatver', true, 1.5) as never).then(() => 'DID_NOT_THROW', (e: Error) => e.message))
+  const infVerErr = await (reg.register(makeCountDef('infver', true, Number.POSITIVE_INFINITY) as never).then(() => 'DID_NOT_THROW', (e: Error) => e.message))
 
   trace(c, 1, 'callable_promise_and_legacy_reject', {
     isFunc,
@@ -297,6 +299,8 @@ async function case4(): Promise<void> {
     afterCallDisp,
     hasKeyAfterCallDisp,
     badLoggedCount,
+    floatVerErr,
+    infVerErr,
   })
 
   const hHost = await reg.register(makeHostDef('hostOnly', 1) as never)
