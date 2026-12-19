@@ -1,6 +1,6 @@
 # PLAN-058 · `@deepseek-ai/dsh-tools` 批处理调度、执行管线、服务注册表与入口桶（第 2/2 片）
 
-- **状态**：进行中
+- **状态**：已完成（基线 `19848f2`，独立复审 `PASS`，`blocking_findings: 0`）
 - **包名**：`@deepseek-ai/dsh-tools`（闭合 `10/10` 源文件；`scc_deferred_sources = []`）
 - **冻结上游**：`D:/github/deepseek-harness` tag `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）
 - **前置计划**：`PLAN-010`, `PLAN-022`, `PLAN-027`, `PLAN-034`, `PLAN-036`, `PLAN-043`, `PLAN-046`, `PLAN-048`, `PLAN-049`, `PLAN-052`, `PLAN-053`, `PLAN-056`, `PLAN-057`
@@ -42,3 +42,13 @@
 - `pipeline.at` 的 `notifyResult` 遵守 `cordis.index.EventsService.dispatch('emit', ...)` 的 `v_dispatch_bound` 契约，仅向每个回调传入 `[exec, result]`。
 - `index.at` 仅再导出上游 `index.ts` 列出的模块（`contracts`, `executor`, `schema`, `json_schema`, `presentation`, `ToolsService`, `ToolRuntime`），不导出 `pipeline.at`、`batch.at` 或 `error_codes.at`。
 - `PLAN_SPECS["058"].ts_typeprobe_exact_optional = False`：与 `PLAN_SPECS["046"]`–`["057"]` 一致。
+
+## 最终验证证据
+
+- `check-source 058`：PASS（`commit=9c2670d3bce5`, `manifests=397`, `vendor=9`, `symbols=9`, `scc_deferred_sources=[]`）。
+- `compare 058`：PASS（`vitest=208/208`, `pending=0`, `type_probe=0`, `auto_cases=4`, `traces=8`, `first_diff=null`, `proof.engine="a2r"`, `legacy_dispatches=0`, `bin_sha256=391e559ec9568bfb`）。
+- `tests/test_dsh_058_tools_index.py`：`3/3 OK`（`2129.470s`）。
+- `tests/test_dsh_057_tools_schema.py`：`3/3 OK`（`2274.419s`；补齐 `PLAN_SPECS["057"].auto_pac_deps` 的 `dsh_scope` 后通过）。
+- `tests/test_dsh_011_verify_contract.py`：`4/4 OK`（`314.915s`）。
+- 跨期回归：`057`（`36/36`）、`056`（`28/28`）、`055`（`22/22`）、`049`（`87/87`）、`052`（`475/475`）、`043`（`60/60`）、`027`（`skip(probe)`）全绿。
+- 独立复审：[058-dsh-tools-index.md](../../reviews/058-dsh-tools-index.md)（`VERDICT: PASS`，`blocking_findings: 0`，`non_blocking_findings: 5`）；交付报告：[058-dsh-tools-index.md](../../reports/058-dsh-tools-index.md)。
