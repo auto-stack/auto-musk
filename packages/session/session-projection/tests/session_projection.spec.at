@@ -1,0 +1,820 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/session-projection.ts` (PLAN-053).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_session.index.SessionStore
+use dsh_session.index.session_id
+use dsh_session.index.session_log_offset
+use dsh_session.index.session_seq
+use dsh_session_projection.index.SessionProjectionRegistry
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 9
+const TAG_NEG_ZERO int = 11
+
+fn sym_tag_key() JsKey {
+    return JsKey.sym(JsSymbol {
+        id: -101,
+        desc: "Symbol.toStringTag",
+        is_global: false,
+        global_key: ""
+    })
+}
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn err_from_catch(m Str) Str {
+    var err = take_thrown_val(m)
+    var msg = gp(err.share(), "message")
+    if msg.tag() == TAG_STR {
+        return msg.as_str()
+    }
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    return "[error]"
+}
+
+fn hex_d(n int) Str {
+    if n == 0 { return "0" }
+    if n == 1 { return "1" }
+    if n == 2 { return "2" }
+    if n == 3 { return "3" }
+    if n == 4 { return "4" }
+    if n == 5 { return "5" }
+    if n == 6 { return "6" }
+    if n == 7 { return "7" }
+    if n == 8 { return "8" }
+    if n == 9 { return "9" }
+    if n == 10 { return "a" }
+    if n == 11 { return "b" }
+    if n == 12 { return "c" }
+    if n == 13 { return "d" }
+    if n == 14 { return "e" }
+    return "f"
+}
+
+fn json_str(s Str) Str {
+    var units = str_to_utf16(s)
+    var out = "\""
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        if u == 34 { out = out + "\\\"" }
+        else if u == 92 { out = out + "\\\\" }
+        else if u == 8 { out = out + "\\b" }
+        else if u == 12 { out = out + "\\f" }
+        else if u == 10 { out = out + "\\n" }
+        else if u == 13 { out = out + "\\r" }
+        else if u == 9 { out = out + "\\t" }
+        else if u < 32 { out = out + "\\u00" + hex_d((u / 16) % 16) + hex_d(u % 16) }
+        else { out = out + s.slice(i, i + 1) }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn to_json(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_NULL || t == TAG_UNDEFINED { return "null" }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_INT { return js_number_to_string(v.as_int().to(f64)) }
+    if t == TAG_FLOAT { return js_number_to_string(v.as_f64()) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_STR { return json_str(v.as_str()) }
+    if t == TAG_ARRAY {
+        var s = "["
+        var i = 0
+        while i < v.arr_len() {
+            if i > 0 { s = s + "," }
+            s = s + to_json(v.arr_get(i))
+            i = i + 1
+        }
+        return s + "]"
+    }
+    if t == TAG_OBJECT {
+        var ks = v.own_enumerable_string_keys()
+        var s = "{"
+        var first = true
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            var prop = v.get_str(k.clone())
+            if prop.tag() != TAG_UNDEFINED {
+                if !first { s = s + "," }
+                first = false
+                s = s + json_str(k) + ":" + to_json(prop)
+            }
+            i = i + 1
+        }
+        return s + "}"
+    }
+    return "null"
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(c))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        row.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    say("TRACE|" + to_json(row))
+}
+
+fn str_lt(a Str, b Str) bool {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var la = ua.len()
+    var lb = ub.len()
+    var lim = la
+    if lb < lim {
+        lim = lb
+    }
+    var i = 0
+    while i < lim {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca != cb {
+            return ca < cb
+        }
+        i = i + 1
+    }
+    return la < lb
+}
+
+fn sort_strs(arr JsVal) JsVal {
+    var tmp = List<Str>.new()
+    var i = 0
+    while i < arr.arr_len() {
+        tmp.push(arr.arr_get(i).as_str())
+        i = i + 1
+    }
+    var a = 0
+    while a < tmp.len() {
+        var b = a + 1
+        while b < tmp.len() {
+            if str_lt(tmp.get(b).clone(), tmp.get(a).clone()) {
+                var sa = tmp.get(a).clone()
+                var sb = tmp.get(b).clone()
+                tmp.set(a, sb.move)
+                tmp.set(b, sa.move)
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    var out = JsVal.of_array()
+    var k = 0
+    while k < tmp.len() {
+        out.arr_push(JsVal.of_str(tmp.get(k).clone()))
+        k = k + 1
+    }
+    return out
+}
+
+fn spec_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "parse_int" {
+        var v = arg_at(args, 0)
+        var t = v.tag()
+        if t != TAG_INT && t != TAG_FLOAT && t != TAG_NEG_ZERO {
+            throw_plain_error("Error", "bad int")
+        }
+        return v
+    }
+    if op == "parse_obj_count" {
+        var v = arg_at(args, 0)
+        if v.tag() != TAG_OBJECT {
+            throw_plain_error("Error", "bad obj")
+        }
+        var nv = gp(v.share(), "n")
+        var iv = gp(v.share(), "internal")
+        var nt = nv.tag()
+        var it = iv.tag()
+        var nok = nt == TAG_INT || nt == TAG_FLOAT || nt == TAG_NEG_ZERO
+        var iok = it == TAG_INT || it == TAG_FLOAT || it == TAG_NEG_ZERO
+        if !nok || !iok {
+            throw_plain_error("Error", "bad obj fields")
+        }
+        var out = JsVal.of_object()
+        out.set_str("n", nv)
+        out.set_str("internal", iv)
+        return out
+    }
+    if op == "count_init" {
+        var inh = arg_at(args, 1)
+        var out = JsVal.of_object()
+        out.set_str("n", inh)
+        out.set_str("internal", JsVal.of_int(0))
+        return out
+    }
+    if op == "count_apply" {
+        var s = arg_at(args, 0)
+        var ev = arg_at(args, 1)
+        var ty = gp(ev.share(), "type").as_str()
+        var th = gp(state, "throwOnTurn")
+        if th.tag() == TAG_INT && ty == "turn/start" {
+            var tv = gp(gp(ev.share(), "data"), "turn")
+            if tv.tag() == TAG_INT && tv.as_int() == th.as_int() {
+                throw_plain_error("Error", "unit-boom")
+            }
+        }
+        if ty == "turn/start" {
+            var out = JsVal.of_object()
+            out.set_str("n", JsVal.of_int(gp(s.share(), "n").as_int() + 1))
+            out.set_str("internal", gp(s, "internal"))
+            return out
+        }
+        if ty == "step/start" {
+            var out2 = JsVal.of_object()
+            out2.set_str("n", gp(s.share(), "n"))
+            out2.set_str("internal", JsVal.of_int(gp(s, "internal").as_int() + 1))
+            return out2
+        }
+        return s
+    }
+    if op == "count_view" {
+        return gp(arg_at(args, 0), "n")
+    }
+    if op == "host_init" {
+        var out = JsVal.of_object()
+        out.set_str("n", JsVal.of_int(0))
+        out.set_str("internal", JsVal.of_int(0))
+        return out
+    }
+    if op == "host_apply" {
+        var s = arg_at(args, 0)
+        var ev = arg_at(args, 1)
+        if gp(ev, "type").as_str() == "turn/start" {
+            var out = JsVal.of_object()
+            out.set_str("n", JsVal.of_int(gp(s.share(), "n").as_int() + 1))
+            out.set_str("internal", JsVal.of_int(gp(s, "internal").as_int() + 1))
+            return out
+        }
+        return s
+    }
+    if op == "log_push" {
+        state.arr_push(JsVal.of_str("logged"))
+        return JsVal.of_undefined()
+    }
+    if op == "on_changed" {
+        var key = arg_at(args, 1).as_str()
+        var val = arg_at(args, 2)
+        var seq = arg_at(args, 3)
+        state.arr_push(JsVal.of_str(key + ":" + js_number_to_string(val.as_int().to(f64)) + "@" + js_number_to_string(seq.as_int().to(f64))))
+        return JsVal.of_undefined()
+    }
+    if op == "on_ev_changed" {
+        var ch = arg_at(args, 1)
+        var seq = arg_at(args, 2)
+        var buf = ""
+        var i = 0
+        while i < ch.arr_len() {
+            if i > 0 { buf = buf + "," }
+            var item = ch.arr_get(i)
+            buf = buf + gp(item.share(), "key").as_str() + "=" + js_number_to_string(gp(item, "val").as_int().to(f64))
+            i = i + 1
+        }
+        state.arr_push(JsVal.of_str(buf + "@" + js_number_to_string(seq.as_int().to(f64))))
+        return JsVal.of_undefined()
+    }
+    if op == "set_err_flag" {
+        state.set_str("rejected", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "set_ok_flag" {
+        state.set_str("rejected", JsVal.of_bool(false))
+        return JsVal.of_undefined()
+    }
+    if op == "child_plugin_apply" {
+        var child_ctx = arg_at(args, 0)
+        var reg = gp(state.share(), "reg")
+        var def = gp(state.share(), "def")
+        var flag = gp(state, "flag")
+        var proxy_reg = JsVal.of_object()
+        proxy_reg.set_str("ctx", child_ctx.share())
+        var reg_fn = gp(reg, "register")
+        var p = call_1(reg_fn, proxy_reg, def)
+        var fib = gp(child_ctx, "fiber")
+        var _d = call_0(gp(fib.share(), "dispose"), fib)
+        var _pt = promise_then(p, mk_cb("set_ok_flag", flag.share()), mk_cb("set_err_flag", flag))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type TestCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TestCallable {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op, 1, false, JsVal.of_undefined(), TestCallable { op: op, state: state })
+}
+
+fn make_ctx_with_logs() JsVal {
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var warnings = JsVal.of_array()
+    var errors = JsVal.of_array()
+    var logger = gp(ctx_js.share(), "logger")
+    var _sw = proxy_set(logger.share(), JsKey.str("warn"), mk_cb("log_push", warnings.share()), logger.share())
+    var _se = proxy_set(logger.share(), JsKey.str("error"), mk_cb("log_push", errors.share()), logger)
+    var out = JsVal.of_object()
+    out.set_str("ctx_js", ctx_js.share())
+    out.set_str("warnings", warnings)
+    out.set_str("errors", errors)
+    out.set_str("store", SessionStore.create(ctx).js_val)
+    return out
+}
+
+fn make_count_def(key Str, has_sum bool, sum_val bool, state_ver int, has_throw bool, throw_turn int) JsVal {
+    var st = JsVal.of_object()
+    if has_throw {
+        st.set_str("throwOnTurn", JsVal.of_int(throw_turn))
+    }
+    var ss = JsVal.of_object()
+    ss.set_str("parse", mk_cb("parse_obj_count", JsVal.of_object()))
+    var vs = JsVal.of_object()
+    vs.set_str("parse", mk_cb("parse_int", JsVal.of_object()))
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", vs)
+    wire.set_str("view", mk_cb("count_view", JsVal.of_object()))
+    if has_sum {
+        wire.set_str("summary", JsVal.of_bool(sum_val))
+    }
+    var d = JsVal.of_object()
+    d.set_str("key", JsVal.of_str(key))
+    d.set_str("stateVersion", JsVal.of_int(state_ver))
+    d.set_str("stateSchema", ss)
+    d.set_str("init", mk_cb("count_init", JsVal.of_object()))
+    d.set_str("apply", mk_cb("count_apply", st))
+    d.set_str("wire", wire)
+    return d
+}
+
+fn make_host_def(key Str, state_ver int) JsVal {
+    var ss = JsVal.of_object()
+    ss.set_str("parse", mk_cb("parse_obj_count", JsVal.of_object()))
+    var d = JsVal.of_object()
+    d.set_str("key", JsVal.of_str(key))
+    d.set_str("stateVersion", JsVal.of_int(state_ver))
+    d.set_str("stateSchema", ss)
+    d.set_str("init", mk_cb("host_init", JsVal.of_object()))
+    d.set_str("apply", mk_cb("host_apply", JsVal.of_object()))
+    return d
+}
+
+fn await_handle(p JsVal) JsVal {
+    var then_fn = gp(p.share(), "then")
+    var pr = p
+    if then_fn.tag() == TAG_FUNC {
+        pr = call_2(then_fn, p, JsVal.of_undefined(), JsVal.of_undefined())
+    }
+    drain_microtasks()
+    return promise_value(pr)
+}
+
+fn await_err_msg(p JsVal) Str {
+    var then_fn = gp(p.share(), "then")
+    var pr = p
+    if then_fn.tag() == TAG_FUNC {
+        pr = call_2(then_fn, p, JsVal.of_undefined(), JsVal.of_undefined())
+    }
+    drain_microtasks()
+    if promise_state(pr.share()) == 2 {
+        var r = promise_reason(pr)
+        var m = gp(r.share(), "message")
+        if m.tag() == TAG_STR {
+            return m.as_str()
+        }
+    }
+    return "DID_NOT_THROW"
+}
+
+fn turn_data(n int) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("turn", JsVal.of_int(n))
+    return d
+}
+
+fn step_data(t int, st int) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("turn", JsVal.of_int(t))
+    d.set_str("step", JsVal.of_int(st))
+    return d
+}
+
+fn case_1_v01_register_drive_snapshot_and_listeners() void {
+    var c = "case_1_v01_register_drive_snapshot_and_listeners"
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var store = SessionStore.create(ctx).js_val
+    var ctx2 = Context.new()
+    // Build registry on the same root context via `Service` constructor helper using `ctx_js`.
+    var _unused = ctx2
+    var reg = SessionProjectionRegistry.create(Context { js_val: ctx_js.share(), root_id: gp(gp(ctx_js.share(), "reflect"), "_root_id").as_int() }).js_val
+
+    var p1 = call_1(gp(reg.share(), "register"), reg.share(), make_count_def("alpha", false, true, 1, false, 0))
+    var h1 = await_handle(p1)
+    var s = call_1(gp(store.share(), "create"), store, JsVal.of_str(session_id("p-1")))
+
+    var cached_before = call_1(gp(reg.share(), "cachedSnapshot"), reg.share(), s.share())
+    var cached_before_seq = JsVal.of_null()
+    if cached_before.tag() != TAG_UNDEFINED {
+        cached_before_seq = gp(cached_before, "asOfSeq")
+    }
+    var empty_snap = call_1(gp(reg.share(), "snapshot"), reg.share(), s.share())
+    var changed = JsVal.of_array()
+    var ev_changed = JsVal.of_array()
+    var off_c = call_1(gp(reg.share(), "onChanged"), reg.share(), mk_cb("on_changed", changed.share()))
+    var off_e = call_1(gp(reg.share(), "onEventChanged"), reg.share(), mk_cb("on_ev_changed", ev_changed.share()))
+
+    var _a1 = call_2(gp(s.share(), "append"), s.share(), JsVal.of_str("turn/start"), turn_data(1))
+    var _a2 = call_2(gp(s.share(), "append"), s.share(), JsVal.of_str("step/start"), step_data(1, 1))
+    var snap_after = call_1(gp(reg.share(), "snapshot"), reg.share(), s.share())
+    var handle_alpha = gp(call_1(gp(h1.share(), "stateOf"), h1, s.share()), "n")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("cachedBeforeSeq", cached_before_seq)
+    f1.set_str("emptyAsOf", gp(empty_snap.share(), "asOfSeq"))
+    f1.set_str("emptyAlpha", gp(gp(empty_snap, "values"), "alpha"))
+    f1.set_str("snapAsOf", gp(snap_after.share(), "asOfSeq"))
+    f1.set_str("snapAlpha", gp(gp(snap_after, "values"), "alpha"))
+    f1.set_str("changed", changed.share())
+    f1.set_str("evChanged", ev_changed.share())
+    f1.set_str("handleAlpha", handle_alpha)
+    emit_trace(c, 1, "register_drive_and_listeners", f1)
+
+    var p_boom = call_1(gp(reg.share(), "register"), reg, make_count_def("boom", false, true, 1, true, 2))
+    var _hb = await_handle(p_boom)
+    var boom_err = "DID_NOT_THROW"
+    try {
+        var _a3 = call_2(gp(s.share(), "append"), s, JsVal.of_str("turn/start"), turn_data(2))
+    } catch m {
+        boom_err = err_from_catch(m)
+    }
+    var _oc = call_0(off_c, JsVal.of_undefined())
+    var _oe = call_0(off_e, JsVal.of_undefined())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("boomErr", JsVal.of_str(boom_err))
+    f2.set_str("changedAfter", changed)
+    f2.set_str("evChangedAfter", ev_changed)
+    emit_trace(c, 2, "finally_delivery_on_throw", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_summary_keys_refcount_and_retained_handle() void {
+    var c = "case_2_v02_summary_keys_refcount_and_retained_handle"
+    var env = make_ctx_with_logs()
+    var ctx_js = gp(env.share(), "ctx_js")
+    var warnings = gp(env.share(), "warnings")
+    var store = gp(env, "store")
+    var reg = SessionProjectionRegistry.create(Context { js_val: ctx_js.share(), root_id: gp(gp(ctx_js.share(), "reflect"), "_root_id").as_int() }).js_val
+
+    var h_a1 = await_handle(call_1(gp(reg.share(), "register"), reg.share(), make_count_def("vis", true, true, 1, false, 0)))
+    var h_a2 = await_handle(call_1(gp(reg.share(), "register"), reg.share(), make_count_def("vis", true, true, 1, false, 0)))
+    var h_no_sum = await_handle(call_1(gp(reg.share(), "register"), reg.share(), make_count_def("detail", true, false, 1, false, 0)))
+
+    var sk1 = call_0(gp(reg.share(), "summaryKeys"), reg.share())
+    var sk2 = call_0(gp(reg.share(), "summaryKeys"), reg.share())
+    var same_sk = sk1.weak_identity_key() == sk2.weak_identity_key()
+    var ver_err = await_err_msg(call_1(gp(reg.share(), "register"), reg.share(), make_count_def("vis", true, true, 2, false, 0)))
+    var sum_err = await_err_msg(call_1(gp(reg.share(), "register"), reg.share(), make_count_def("detail", true, true, 1, false, 0)))
+
+    var s = call_1(gp(store.share(), "create"), store, JsVal.of_str(session_id("p-2")))
+    var _a1 = call_2(gp(s.share(), "append"), s.share(), JsVal.of_str("turn/start"), turn_data(1))
+    var sum_snap = call_2(gp(reg.share(), "snapshot"), reg.share(), s.share(), sk1.share())
+    var raw_keys = gp(sum_snap, "values").own_enumerable_string_keys()
+    var sum_keys_arr = JsVal.of_array()
+    var ki = 0
+    while ki < raw_keys.len() {
+        sum_keys_arr.arr_push(JsVal.of_str(raw_keys.get(ki).clone()))
+        ki = ki + 1
+    }
+    var legacy1 = gp(call_2(gp(reg.share(), "stateOf"), reg.share(), s.share(), JsVal.of_str("vis")), "n")
+    var legacy2 = gp(call_2(gp(reg.share(), "stateOf"), reg.share(), s.share(), JsVal.of_str("vis")), "n")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("sameSk", JsVal.of_bool(same_sk))
+    f1.set_str("skHasVis", call_1(gp(sk1.share(), "has"), sk1.share(), JsVal.of_str("vis")))
+    f1.set_str("skHasDetail", call_1(gp(sk1.share(), "has"), sk1.share(), JsVal.of_str("detail")))
+    f1.set_str("sumSnapKeys", sort_strs(sum_keys_arr))
+    f1.set_str("verMismatchErr", JsVal.of_str(ver_err))
+    f1.set_str("sumMismatchErr", JsVal.of_str(sum_err))
+    f1.set_str("legacy1", legacy1)
+    f1.set_str("legacy2", legacy2)
+    f1.set_str("warnCount", JsVal.of_int(warnings.arr_len()))
+    emit_trace(c, 1, "summary_keys_and_refcount", f1)
+
+    var _d1 = call_0(gp(h_a1.share(), "dispose"), h_a1)
+    drain_microtasks()
+    var sk_mid = call_0(gp(reg.share(), "summaryKeys"), reg.share())
+    var still_live = call_1(gp(sk_mid.share(), "has"), sk_mid, JsVal.of_str("vis"))
+    var reader = call_1(gp(h_a2.share(), "readerFor"), h_a2.share(), s.share())
+    var _d2 = call_0(gp(h_a2.share(), "dispose"), h_a2)
+    drain_microtasks()
+    var sk_after = call_0(gp(reg.share(), "summaryKeys"), reg.share())
+    var live_after = call_1(gp(sk_after.share(), "has"), sk_after.share(), JsVal.of_str("vis"))
+    var _a2 = call_2(gp(s.share(), "append"), s.share(), JsVal.of_str("turn/start"), turn_data(2))
+    var retained_n = gp(call_0(reader, JsVal.of_undefined()), "n")
+    var legacy_after = call_2(gp(reg.share(), "stateOf"), reg.share(), s.share(), JsVal.of_str("vis"))
+    var cp = call_1(gp(reg.share(), "checkpoint"), reg, s)
+    var cp_vis = gp(cp, "vis")
+    var _d3 = call_0(gp(h_no_sum.share(), "dispose"), h_no_sum)
+    drain_microtasks()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("stillLiveAfterOne", still_live)
+    f2.set_str("sameAfterRelease", JsVal.of_bool(sk1.weak_identity_key() == sk_after.weak_identity_key()))
+    f2.set_str("liveAfterAll", live_after)
+    f2.set_str("retainedN", retained_n)
+    f2.set_str("legacyAfterReleaseUndef", JsVal.of_bool(legacy_after.tag() == TAG_UNDEFINED))
+    f2.set_str("cpVisSeq", gp(cp_vis.share(), "seq"))
+    f2.set_str("cpVisN", gp(gp(cp_vis, "val"), "n"))
+    emit_trace(c, 2, "retained_handle_and_released_checkpoint", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_checkpoint_restore_floor_view_and_hydrate() void {
+    var c = "case_3_v03_checkpoint_restore_floor_view_and_hydrate"
+    var env = make_ctx_with_logs()
+    var ctx_js = gp(env.share(), "ctx_js")
+    var store = gp(env, "store")
+    var reg = SessionProjectionRegistry.create(Context { js_val: ctx_js.share(), root_id: gp(gp(ctx_js.share(), "reflect"), "_root_id").as_int() }).js_val
+
+    var empty_floor = call_1(gp(reg.share(), "restoreFloor"), reg.share(), JsVal.of_object())
+    var _h = await_handle(call_1(gp(reg.share(), "register"), reg.share(), make_count_def("alpha", true, true, 1, false, 0)))
+    var s = call_1(gp(store.share(), "create"), store.share(), JsVal.of_str(session_id("p-3")))
+    var _a1 = call_2(gp(s.share(), "append"), s.share(), JsVal.of_str("turn/start"), turn_data(1))
+    var _a2 = call_2(gp(s.share(), "append"), s.share(), JsVal.of_str("turn/start"), turn_data(2))
+
+    var cp = call_1(gp(reg.share(), "checkpoint"), reg.share(), s.share())
+    gp(gp(cp, "alpha"), "val").set_str("n", JsVal.of_int(999))
+    var live_after_mut = gp(gp(call_1(gp(reg.share(), "snapshot"), reg.share(), s.share()), "values"), "alpha")
+    var cp_fresh = call_1(gp(reg.share(), "checkpoint"), reg.share(), s.share())
+
+    var floor_match = call_1(gp(reg.share(), "restoreFloor"), reg.share(), cp_fresh.share())
+    var mm_cp = JsVal.of_object()
+    var mm_row = JsVal.of_object()
+    mm_row.set_str("ver", JsVal.of_int(2))
+    mm_row.set_str("seq", JsVal.of_int(1))
+    var mm_val = JsVal.of_object()
+    mm_val.set_str("n", JsVal.of_int(0))
+    mm_val.set_str("internal", JsVal.of_int(0))
+    mm_row.set_str("val", mm_val)
+    mm_cp.set_str("alpha", mm_row)
+    var floor_mismatch = call_1(gp(reg.share(), "restoreFloor"), reg.share(), mm_cp)
+
+    var view_ok = call_1(gp(reg.share(), "viewCheckpoint"), reg.share(), cp_fresh.share())
+    var bad_cp = JsVal.of_object()
+    var bad_row = JsVal.of_object()
+    bad_row.set_str("ver", JsVal.of_int(1))
+    bad_row.set_str("seq", JsVal.of_int(1))
+    var bad_val = JsVal.of_object()
+    bad_val.set_str("n", JsVal.of_str("bad"))
+    bad_val.set_str("internal", JsVal.of_int(0))
+    bad_row.set_str("val", bad_val)
+    bad_cp.set_str("alpha", bad_row)
+    var view_bad = call_1(gp(reg.share(), "viewCheckpoint"), reg.share(), bad_cp)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("emptyFloorUndef", JsVal.of_bool(empty_floor.tag() == TAG_UNDEFINED))
+    f1.set_str("liveAfterMut", live_after_mut)
+    f1.set_str("floorMatch", floor_match)
+    f1.set_str("floorMismatch", floor_mismatch)
+    f1.set_str("viewOkAlpha", gp(view_ok, "alpha"))
+    f1.set_str("viewBadHasAlpha", JsVal.of_bool(view_bad.has_own(JsKey.str("alpha"))))
+    emit_trace(c, 1, "checkpoint_floor_and_view", f1)
+
+    var ev0 = call_1(gp(s.share(), "eventAt"), s.share(), session_seq(JsVal.of_int(0)))
+    var ev1 = call_1(gp(s.share(), "eventAt"), s.share(), session_seq(JsVal.of_int(1)))
+    var ev_all = JsVal.of_array()
+    ev_all.arr_push(ev0)
+    ev_all.arr_push(ev1.share())
+    var ev_suf = JsVal.of_array()
+    ev_suf.arr_push(ev1)
+
+    var hdr = gp(s, "header")
+    var r_full_a = List<JsVal>.new()
+    r_full_a.push(JsVal.of_object())
+    r_full_a.push(ev_all.move)
+    r_full_a.push(session_log_offset(JsVal.of_int(0)))
+    r_full_a.push(hdr.share())
+    r_full_a.push(session_log_offset(JsVal.of_int(0)))
+    var res_full = proxy_apply(gp(reg.share(), "restore"), reg.share(), r_full_a)
+
+    var r_suf_a = List<JsVal>.new()
+    r_suf_a.push(cp_fresh.share())
+    r_suf_a.push(ev_suf.share())
+    r_suf_a.push(session_log_offset(JsVal.of_int(1)))
+    r_suf_a.push(hdr.share())
+    r_suf_a.push(session_log_offset(JsVal.of_int(0)))
+    var res_suf = proxy_apply(gp(reg.share(), "restore"), reg.share(), r_suf_a)
+
+    var sh_cp = JsVal.of_object()
+    var sh_row = JsVal.of_object()
+    sh_row.set_str("ver", JsVal.of_int(1))
+    sh_row.set_str("seq", JsVal.of_int(5))
+    var sh_val = JsVal.of_object()
+    sh_val.set_str("n", JsVal.of_int(5))
+    sh_val.set_str("internal", JsVal.of_int(0))
+    sh_row.set_str("val", sh_val)
+    sh_cp.set_str("alpha", sh_row)
+    var shrunk_err = "DID_NOT_THROW"
+    try {
+        var r_sh_a = List<JsVal>.new()
+        r_sh_a.push(sh_cp.move)
+        r_sh_a.push(ev_suf.share())
+        r_sh_a.push(session_log_offset(JsVal.of_int(1)))
+        r_sh_a.push(hdr.move)
+        r_sh_a.push(session_log_offset(JsVal.of_int(0)))
+        var _rs = proxy_apply(gp(reg.share(), "restore"), reg.share(), r_sh_a)
+    } catch m {
+        shrunk_err = err_from_catch(m)
+    }
+
+    var s_hyd = call_1(gp(store.share(), "prepare"), store, JsVal.of_str(session_id("p-3-h")))
+    var h1_a = List<JsVal>.new()
+    h1_a.push(s_hyd.share())
+    h1_a.push(cp_fresh.move)
+    h1_a.push(ev_suf.share())
+    h1_a.push(session_log_offset(JsVal.of_int(1)))
+    var h_snap1 = proxy_apply(gp(reg.share(), "hydrate"), reg.share(), h1_a)
+    var h2_a = List<JsVal>.new()
+    h2_a.push(s_hyd.move)
+    h2_a.push(JsVal.of_object())
+    h2_a.push(ev_suf.move)
+    h2_a.push(session_log_offset(JsVal.of_int(1)))
+    var h_snap2 = proxy_apply(gp(reg.share(), "hydrate"), reg, h2_a)
+
+    var rf_snap = gp(res_full, "snapshot")
+    var rs_snap = gp(res_suf, "snapshot")
+    var f2 = JsVal.of_object()
+    f2.set_str("fullAsOf", gp(rf_snap.share(), "asOfSeq"))
+    f2.set_str("fullAlpha", gp(gp(rf_snap, "values"), "alpha"))
+    f2.set_str("suffixAsOf", gp(rs_snap.share(), "asOfSeq"))
+    f2.set_str("suffixAlpha", gp(gp(rs_snap, "values"), "alpha"))
+    f2.set_str("shrunkErr", JsVal.of_str(shrunk_err))
+    f2.set_str("h1AsOf", gp(h_snap1.share(), "asOfSeq"))
+    f2.set_str("h1Alpha", gp(gp(h_snap1, "values"), "alpha"))
+    f2.set_str("h2AsOf", gp(h_snap2.share(), "asOfSeq"))
+    f2.set_str("h2Alpha", gp(gp(h_snap2, "values"), "alpha"))
+    emit_trace(c, 2, "restore_and_hydrate", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_callable_promise_compat_and_fiber_unmount() void {
+    var c = "case_4_v04_callable_promise_compat_and_fiber_unmount"
+    var env = make_ctx_with_logs()
+    var ctx_js = gp(env.share(), "ctx_js")
+    var errors = gp(env.share(), "errors")
+    var store = gp(env, "store")
+    var reg = SessionProjectionRegistry.create(Context { js_val: ctx_js.share(), root_id: gp(gp(ctx_js.share(), "reflect"), "_root_id").as_int() }).js_val
+
+    var leg_ret = call_1(gp(reg.share(), "register"), reg.share(), make_count_def("leg", true, true, 1, false, 0))
+    var is_func = leg_ret.tag() == TAG_FUNC
+    var tag_val = leg_ret.get_prop(sym_tag_key())
+    var h_leg = await_handle(leg_ret.share())
+    var _ld = call_0(leg_ret, JsVal.of_undefined())
+    drain_microtasks()
+    var s = call_1(gp(store.share(), "create"), store, JsVal.of_str(session_id("p-4")))
+    var _a1 = call_2(gp(s.share(), "append"), s.share(), JsVal.of_str("turn/start"), turn_data(1))
+    var after_call_disp = gp(call_1(gp(h_leg.share(), "stateOf"), h_leg, s.share()), "n")
+    var sk_l = call_0(gp(reg.share(), "summaryKeys"), reg.share())
+    var has_key_after = call_1(gp(sk_l.share(), "has"), sk_l, JsVal.of_str("leg"))
+
+    var _bad = call_1(gp(reg.share(), "register"), reg.share(), make_count_def("badver", true, true, -1, false, 0))
+    drain_microtasks()
+    var bad_logged_count = errors.arr_len()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("isFunc", JsVal.of_bool(is_func))
+    f1.set_str("tagVal", tag_val)
+    f1.set_str("afterCallDisp", after_call_disp)
+    f1.set_str("hasKeyAfterCallDisp", has_key_after)
+    f1.set_str("badLoggedCount", JsVal.of_int(bad_logged_count))
+    emit_trace(c, 1, "callable_promise_and_legacy_reject", f1)
+
+    var h_host = await_handle(call_1(gp(reg.share(), "register"), reg.share(), make_host_def("hostOnly", 1)))
+    var h_snap = call_1(gp(reg.share(), "snapshot"), reg.share(), s.share())
+    var h_cp = call_1(gp(reg.share(), "checkpoint"), reg.share(), s.share())
+    var host_val = gp(call_1(gp(h_host.share(), "stateOf"), h_host, s), "n")
+
+    var reg_early = call_1(gp(reg.share(), "register"), reg.share(), make_count_def("early", true, true, 1, false, 0))
+    var _ed = call_0(reg_early, JsVal.of_undefined())
+    drain_microtasks()
+    var sk_e = call_0(gp(reg.share(), "summaryKeys"), reg.share())
+    var early_active = call_1(gp(sk_e.share(), "has"), sk_e, JsVal.of_str("early"))
+
+    var flag = JsVal.of_object()
+    flag.set_str("rejected", JsVal.of_bool(false))
+    var plug_st = JsVal.of_object()
+    plug_st.set_str("reg", reg)
+    plug_st.set_str("def", make_count_def("unloaded", true, true, 1, false, 0))
+    plug_st.set_str("flag", flag.share())
+    var plug_obj = JsVal.of_object()
+    plug_obj.set_str("apply", mk_cb("child_plugin_apply", plug_st))
+    var _pd = call_1(gp(ctx_js.share(), "plugin"), ctx_js, plug_obj)
+    drain_microtasks()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("hostInSnapshot", JsVal.of_bool(gp(h_snap, "values").has_own(JsKey.str("hostOnly"))))
+    f2.set_str("hostInCheckpoint", JsVal.of_bool(h_cp.has_own(JsKey.str("hostOnly"))))
+    f2.set_str("hostVal", host_val)
+    f2.set_str("earlyActive", early_active)
+    f2.set_str("unloadedRejected", gp(flag, "rejected"))
+    emit_trace(c, 2, "host_only_early_dispose_and_unload", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_register_drive_snapshot_and_listeners()
+    case_2_v02_summary_keys_refcount_and_retained_handle()
+    case_3_v03_checkpoint_restore_floor_view_and_hydrate()
+    case_4_v04_callable_promise_compat_and_fiber_unmount()
+    say("ALL_SPEC_PASS|4")
+}

@@ -1,0 +1,1484 @@
+// Pure Auto `@deepseek-ai/dsh-session-projection` service, drive registry, and package barrel
+// mirrored from `packages/session/session-projection/src/index.ts`
+// (blob b4aa95d5df2f1953a903dd37143be02bf06a65c7) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.FiberState
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.enqueue_microtask
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_session.index.session_log_offset
+use dsh_session.index.session_seq
+
+pub use types.SessionProjectionMap
+pub use types.SessionProjectionSummaryExcluded
+pub use types.SessionProjectionSummaryExcludedKey
+pub use types.SessionProjectionSummaryValues
+pub use types.SessionProjectionViewValue
+pub use types.SessionProjectionViewValues
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_SYMBOL int = 8
+const TAG_FLOAT int = 9
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_POS_INF int = 12
+const TAG_NEG_INF int = 13
+
+/// Type marker for `ProjectionHandle<S>`.
+pub type ProjectionHandle {
+    pub state_tag int
+}
+
+/// Type marker for `ProjectionDefinition<K, S>`.
+pub type ProjectionDefinition {
+    pub key Str
+}
+
+/// Type marker for `ProjectionChangeListener`.
+pub type ProjectionChangeListener {
+    pub tag int
+}
+
+/// Type marker for `ProjectionEventChangeListener`.
+pub type ProjectionEventChangeListener {
+    pub tag int
+}
+
+/// Type marker for `ProjectionKeySelection`.
+pub type ProjectionKeySelection {
+    pub tag int
+}
+
+/// Type marker for `ProjectionSnapshot`.
+pub type ProjectionSnapshot {
+    pub as_of_seq int
+}
+
+/// Type marker for `ProjectionCheckpointRow`.
+pub type ProjectionCheckpointRow {
+    pub ver int
+    pub seq int
+}
+
+/// Type marker for `ProjectionCheckpoint`.
+pub type ProjectionCheckpoint {
+    pub entries int
+}
+
+// --- Core JS Helpers ---
+
+fn sym_to_string_tag_key() JsKey {
+    // Matches `vendor/cosmokit/src/misc.at:39` `sym_to_string_tag()`.
+    return JsKey.sym(JsSymbol {
+        id: -101,
+        desc: "Symbol.toStringTag",
+        is_global: false,
+        global_key: ""
+    })
+}
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_4(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn is_obj_like(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_OBJECT || t == TAG_ARRAY || t == TAG_FUNC
+}
+
+fn ctx_root_id_of(ctx_js JsVal) int {
+    var refl_js = gp(ctx_js.share(), "reflect")
+    if is_nullable(refl_js) {
+        return 0
+    }
+    var rid_v = gp(refl_js, "_root_id")
+    if rid_v.tag() == TAG_INT {
+        return rid_v.as_int()
+    }
+    return 0
+}
+
+fn ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: ctx_root_id_of(ctx_js)
+    }
+}
+
+fn owner_ctx_of(st JsVal, this_arg JsVal) JsVal {
+    var base_ctx = gp(st.share(), "ctx")
+    var self_ref = gp(st.share(), "self")
+    if is_obj_like(this_arg.share()) && this_arg.weak_identity_key() != self_ref.weak_identity_key() {
+        var maybe_ctx = gp(this_arg.share(), "ctx")
+        if is_obj_like(maybe_ctx.share()) {
+            return maybe_ctx
+        }
+    }
+    return base_ctx
+}
+
+fn log_warn(ctx_js JsVal, msg Str) void {
+    var logger = gp(ctx_js.share(), "logger")
+    if is_obj_like(logger.share()) {
+        var warn_fn = gp(logger.share(), "warn")
+        if warn_fn.tag() == TAG_FUNC {
+            var _r = call_1(warn_fn, logger, JsVal.of_str(msg))
+        }
+    }
+}
+
+fn log_error(ctx_js JsVal, err JsVal) void {
+    var logger = gp(ctx_js.share(), "logger")
+    if is_obj_like(logger.share()) {
+        var err_fn = gp(logger.share(), "error")
+        if err_fn.tag() == TAG_FUNC {
+            var _r = call_1(err_fn, logger, err)
+        }
+    }
+}
+
+fn num_to_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64()
+    }
+    if t == TAG_NEG_ZERO {
+        return 0.0d
+    }
+    return 0.0d
+}
+
+fn is_non_neg_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() >= 0
+    }
+    if t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f < 0.0d || f > 9007199254740991.0d {
+            return false
+        }
+        var n = f.to(i64)
+        return n.to(f64) == f
+    }
+    return false
+}
+
+fn val_to_i64(v JsVal) i64 {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(i64)
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64().to(i64)
+    }
+    return 0i64
+}
+
+fn js_num_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_INT {
+        return js_number_to_string(v.as_int().to(f64))
+    }
+    if t == TAG_FLOAT {
+        return js_number_to_string(v.as_f64())
+    }
+    if t == TAG_NEG_ZERO {
+        return "0"
+    }
+    if t == TAG_NAN {
+        return "NaN"
+    }
+    if t == TAG_POS_INF {
+        return "Infinity"
+    }
+    if t == TAG_NEG_INF {
+        return "-Infinity"
+    }
+    return "0"
+}
+
+fn val_to_diag_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_UNDEFINED { return "undefined" }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_INT || t == TAG_FLOAT || t == TAG_NEG_ZERO || t == TAG_NAN || t == TAG_POS_INF || t == TAG_NEG_INF {
+        return js_num_str(v)
+    }
+    return "[object Object]"
+}
+
+fn hex_digit(n int) Str {
+    if n == 0 { return "0" }
+    if n == 1 { return "1" }
+    if n == 2 { return "2" }
+    if n == 3 { return "3" }
+    if n == 4 { return "4" }
+    if n == 5 { return "5" }
+    if n == 6 { return "6" }
+    if n == 7 { return "7" }
+    if n == 8 { return "8" }
+    if n == 9 { return "9" }
+    if n == 10 { return "a" }
+    if n == 11 { return "b" }
+    if n == 12 { return "c" }
+    if n == 13 { return "d" }
+    if n == 14 { return "e" }
+    return "f"
+}
+
+fn json_quote_str(s Str) Str {
+    var units = str_to_utf16(s)
+    var out = "\""
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        if u == 34 {
+            out = out + "\\\""
+        } else if u == 92 {
+            out = out + "\\\\"
+        } else if u == 8 {
+            out = out + "\\b"
+        } else if u == 12 {
+            out = out + "\\f"
+        } else if u == 10 {
+            out = out + "\\n"
+        } else if u == 13 {
+            out = out + "\\r"
+        } else if u == 9 {
+            out = out + "\\t"
+        } else if u < 32 {
+            var h2 = (u / 16) % 16
+            var h3 = u % 16
+            out = out + "\\u00" + hex_digit(h2) + hex_digit(h3)
+        } else {
+            out = out + s.slice(i, i + 1)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+/// Exact ECMAScript `SameValue` (`Object.is(a, b)`).
+fn js_same_value(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == TAG_UNDEFINED && tb == TAG_UNDEFINED { return true }
+    if ta == TAG_NULL && tb == TAG_NULL { return true }
+    if ta == TAG_BOOL && tb == TAG_BOOL { return a.as_bool() == b.as_bool() }
+    if ta == TAG_STR && tb == TAG_STR { return a.as_str() == b.as_str() }
+    if ta == TAG_NAN && tb == TAG_NAN { return true }
+    if ta == TAG_NEG_ZERO && tb == TAG_NEG_ZERO { return true }
+    if ta == TAG_POS_INF && tb == TAG_POS_INF { return true }
+    if ta == TAG_NEG_INF && tb == TAG_NEG_INF { return true }
+    if (ta == TAG_NEG_ZERO && (tb == TAG_INT || tb == TAG_FLOAT)) || (tb == TAG_NEG_ZERO && (ta == TAG_INT || ta == TAG_FLOAT)) {
+        return false
+    }
+    if (ta == TAG_INT || ta == TAG_FLOAT) && (tb == TAG_INT || tb == TAG_FLOAT) {
+        if ta == TAG_INT && tb == TAG_INT {
+            return a.as_int() == b.as_int()
+        }
+        return num_to_f64(a) == num_to_f64(b)
+    }
+    if ta == TAG_SYMBOL && tb == TAG_SYMBOL {
+        return a.as_sym().id == b.as_sym().id
+    }
+    if ta == tb && (ta == TAG_OBJECT || ta == TAG_ARRAY || ta == TAG_FUNC) {
+        return a.weak_identity_key() == b.weak_identity_key()
+    }
+    return false
+}
+
+/// Detached mutable plain-JSON clone (`structuredClone` for checkpoint rows).
+fn deep_clone_json(v JsVal) JsVal {
+    var t = v.tag()
+    if t == TAG_ARRAY {
+        var out = JsVal.of_array()
+        var n = v.arr_len()
+        var i = 0
+        while i < n {
+            out.arr_push(deep_clone_json(v.arr_get(i)))
+            i = i + 1
+        }
+        return out
+    }
+    if t == TAG_OBJECT {
+        var out = JsVal.of_object()
+        var ks = v.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            out.set_str(k.clone(), deep_clone_json(v.get_str(k)))
+            i = i + 1
+        }
+        return out
+    }
+    return v
+}
+
+fn make_cb(name Str, op Str, state JsVal) JsVal {
+    return register_js_function(name, 1, false, JsVal.of_undefined(), ProjCallable { op: op, state: state })
+}
+
+// --- Session Accessors ---
+
+fn session_seq_of(session JsVal) JsVal {
+    var gs = gp(session.share(), "getSeq")
+    if gs.tag() == TAG_FUNC {
+        return call_0(gs, session)
+    }
+    return gp(session, "seq")
+}
+
+fn session_event_at(session JsVal, seq i64) JsVal {
+    var ea = gp(session.share(), "eventAt")
+    return call_1(ea, session, session_seq(JsVal.of_int(seq.to(int))))
+}
+
+fn session_snapshot_prefix(session JsVal, start_off i64, end_off i64) JsVal {
+    var se = gp(session.share(), "snapshotEvents")
+    return call_2(se, session, session_log_offset(JsVal.of_int(start_off.to(int))), session_log_offset(JsVal.of_int(end_off.to(int))))
+}
+
+fn session_snapshot_all(session JsVal) JsVal {
+    var se = gp(session.share(), "snapshotEvents")
+    return call_0(se, session)
+}
+
+fn cursor_before(offset i64) i64 {
+    if offset == 0i64 {
+        return -1i64
+    }
+    return offset - 1i64
+}
+
+// --- Small Registry Helpers ---
+
+fn has_str_in_arr(arr JsVal, s Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var item = arr.arr_get(i)
+        if item.tag() == TAG_STR && item.as_str() == s {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn make_summary_key_set(keys JsVal) JsVal {
+    var set_obj = JsVal.of_object()
+    var box = JsVal.of_object()
+    box.set_str("keys", keys.share())
+    set_obj.set_str("_isProjectionKeySet", JsVal.of_bool(true))
+    set_obj.set_str("_keys", keys.share())
+    set_obj.set_str("size", JsVal.of_int(keys.arr_len()))
+    set_obj.set_str("has", make_cb("has", "keyset_has", box.share()))
+    set_obj.set_str("values", make_cb("values", "keyset_values", box))
+    return set_obj
+}
+
+fn selected_keys_arr(keys JsVal) JsVal {
+    if keys.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    if keys.tag() == TAG_ARRAY {
+        return keys
+    }
+    var ks = gp(keys.share(), "_keys")
+    if ks.tag() == TAG_ARRAY {
+        return ks
+    }
+    return keys
+}
+
+fn is_key_selected(selected JsVal, key Str) bool {
+    if selected.tag() == TAG_UNDEFINED {
+        return true
+    }
+    if selected.tag() == TAG_ARRAY {
+        return has_str_in_arr(selected, key)
+    }
+    var has_fn = gp(selected.share(), "has")
+    if has_fn.tag() == TAG_FUNC {
+        var r = call_1(has_fn, selected, JsVal.of_str(key))
+        return r.tag() == TAG_BOOL && r.as_bool()
+    }
+    return false
+}
+
+fn find_reg_index(regs JsVal, key Str) int {
+    var i = 0
+    while i < regs.arr_len() {
+        var r = regs.arr_get(i)
+        if gp(r, "key").as_str() == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_cell_entry_idx(cells JsVal, session JsVal) int {
+    var sid = session.weak_identity_key()
+    var i = 0
+    while i < cells.arr_len() {
+        var c = cells.arr_get(i)
+        if gp(c, "sessionId").as_int() == sid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn reg_cell_get(reg JsVal, session JsVal) JsVal {
+    var cells = gp(reg, "cells")
+    var idx = find_cell_entry_idx(cells.share(), session)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    return gp(cells.arr_get(idx), "cell")
+}
+
+fn reg_cell_set(reg JsVal, session JsVal, cell JsVal) void {
+    var cells = gp(reg, "cells")
+    var idx = find_cell_entry_idx(cells.share(), session.share())
+    if idx >= 0 {
+        cells.arr_get(idx).set_str("cell", cell)
+        return
+    }
+    var rec = JsVal.of_object()
+    rec.set_str("sessionId", JsVal.of_int(session.weak_identity_key()))
+    rec.set_str("cell", cell)
+    cells.arr_push(rec)
+}
+
+fn make_unit_cell(state JsVal, obs_seq i64) JsVal {
+    var views = JsVal.of_array()
+    views.arr_push(JsVal.of_undefined())
+    views.arr_push(JsVal.of_undefined())
+    var cell = JsVal.of_object()
+    cell.set_str("state", state)
+    cell.set_str("observedSeq", JsVal.of_int(obs_seq.to(int)))
+    cell.set_str("views", views)
+    return cell
+}
+
+fn find_listener_idx(list JsVal, cb JsVal) int {
+    var tid = cb.weak_identity_key()
+    var i = 0
+    while i < list.arr_len() {
+        if list.arr_get(i).weak_identity_key() == tid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn def_parse_state(def_obj JsVal, value JsVal) JsVal {
+    var ss = gp(def_obj, "stateSchema")
+    var parse_fn = gp(ss.share(), "parse")
+    return call_1(parse_fn, ss, value)
+}
+
+fn def_init(def_obj JsVal, header JsVal, inh JsVal) JsVal {
+    var init_fn = gp(def_obj.share(), "init")
+    return call_2(init_fn, def_obj, header, inh)
+}
+
+fn def_apply(def_obj JsVal, state JsVal, event JsVal) JsVal {
+    var apply_fn = gp(def_obj.share(), "apply")
+    return call_2(apply_fn, def_obj, state, event)
+}
+
+fn view_cell(reg JsVal, cell JsVal) JsVal {
+    var def_obj = gp(reg.share(), "def")
+    var wire = gp(def_obj.share(), "wire")
+    if wire.tag() == TAG_UNDEFINED {
+        var key = gp(def_obj, "key").as_str()
+        throw_plain_error("Error", "session projection " + json_quote_str(key) + " has no wire view")
+    }
+    var view_fn = gp(wire.share(), "view")
+    var raw_view = call_1(view_fn, wire.share(), gp(cell, "state"))
+    var vs = gp(wire, "viewSchema")
+    var parse_fn = gp(vs.share(), "parse")
+    return call_1(parse_fn, vs, raw_view)
+}
+
+fn build_cell(def_obj JsVal, header JsVal, inh JsVal, events JsVal) JsVal {
+    var state = def_init(def_obj.share(), header, inh)
+    var n = events.arr_len()
+    var last_seq = -1i64
+    var i = 0
+    while i < n {
+        var ev = events.arr_get(i)
+        state = def_apply(def_obj.share(), state, ev.share())
+        last_seq = val_to_i64(gp(ev, "seq"))
+        i = i + 1
+    }
+    return make_unit_cell(state, last_seq)
+}
+
+fn advance_cell(def_obj JsVal, cell JsVal, session JsVal, through_seq i64) void {
+    var obs = val_to_i64(gp(cell.share(), "observedSeq"))
+    if obs >= through_seq {
+        return
+    }
+    var seq = obs + 1i64
+    while seq <= through_seq {
+        var ev = session_event_at(session.share(), seq)
+        var ev_seq_v = gp(ev.share(), "seq")
+        if ev.tag() == TAG_UNDEFINED || ev_seq_v.tag() == TAG_UNDEFINED || val_to_i64(ev_seq_v) != seq {
+            var key = gp(def_obj, "key").as_str()
+            throw_plain_error("Error", "session projection " + json_quote_str(key) + " cannot advance across missing seq " + js_num_str(JsVal.of_int(seq.to(int))))
+        }
+        var prev_state = gp(cell.share(), "state")
+        var next_state = def_apply(def_obj.share(), prev_state.share(), ev)
+        if !js_same_value(next_state.share(), prev_state) {
+            var views = gp(cell.share(), "views")
+            var v1 = views.arr_get(1)
+            views.arr_set(0, v1)
+            views.arr_set(1, JsVal.of_undefined())
+        }
+        cell.set_str("state", next_state)
+        cell.set_str("observedSeq", JsVal.of_int(seq.to(int)))
+        seq = seq + 1i64
+    }
+}
+
+fn cell_for(reg JsVal, session JsVal) JsVal {
+    var cell = reg_cell_get(reg.share(), session.share())
+    if cell.tag() == TAG_UNDEFINED {
+        var events = session_snapshot_all(session.share())
+        var built = build_cell(gp(reg.share(), "def"), gp(session.share(), "header"), gp(session.share(), "inheritedEventCount"), events)
+        reg_cell_set(reg, session, built.share())
+        return built
+    }
+    var cur_seq = val_to_i64(session_seq_of(session.share()))
+    advance_cell(gp(reg, "def"), cell.share(), session, cursor_before(cur_seq))
+    return cell
+}
+
+fn materialize_cells(st JsVal, session JsVal) void {
+    var regs = gp(st, "registrations")
+    var i = 0
+    while i < regs.arr_len() {
+        var reg = regs.arr_get(i)
+        if gp(reg.share(), "refs").as_int() > 0 {
+            var _c = cell_for(reg, session.share())
+        }
+        i = i + 1
+    }
+}
+
+fn derive_summary_keys(st JsVal) JsVal {
+    var regs = gp(st, "registrations")
+    var keys = JsVal.of_array()
+    var i = 0
+    while i < regs.arr_len() {
+        var reg = regs.arr_get(i)
+        if gp(reg.share(), "refs").as_int() > 0 {
+            var def_obj = gp(reg, "def")
+            var wire = gp(def_obj.share(), "wire")
+            if wire.tag() != TAG_UNDEFINED {
+                var sum_v = gp(wire, "summary")
+                if sum_v.tag() == TAG_BOOL && sum_v.as_bool() {
+                    keys.arr_push(gp(def_obj, "key"))
+                }
+            }
+        }
+        i = i + 1
+    }
+    return make_summary_key_set(keys)
+}
+
+// --- Core Registry Operations ---
+
+fn proj_on_session_created(st JsVal, session JsVal) void {
+    var cur_seq = val_to_i64(session_seq_of(session.share()))
+    if cur_seq != 0i64 {
+        return
+    }
+    var regs = gp(st, "registrations")
+    var i = 0
+    while i < regs.arr_len() {
+        var reg = regs.arr_get(i)
+        if gp(reg.share(), "refs").as_int() > 0 {
+            var existing = reg_cell_get(reg.share(), session.share())
+            if existing.tag() == TAG_UNDEFINED {
+                var def_obj = gp(reg.share(), "def")
+                var init_state = def_init(def_obj, gp(session.share(), "header"), gp(session.share(), "inheritedEventCount"))
+                reg_cell_set(reg, session.share(), make_unit_cell(init_state, -1i64))
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn proj_drive(st JsVal, session JsVal, event JsVal) void {
+    var listeners = gp(st.share(), "listeners")
+    var event_listeners = gp(st.share(), "eventListeners")
+    var observed = listeners.arr_len() > 0 || event_listeners.arr_len() > 0
+    var changes = JsVal.of_array()
+    var ev_seq = val_to_i64(gp(event.share(), "seq"))
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    try {
+        var regs = gp(st, "registrations")
+        var i = 0
+        while i < regs.arr_len() {
+            var reg = regs.arr_get(i)
+            if gp(reg.share(), "refs").as_int() > 0 {
+                var def_obj = gp(reg.share(), "def")
+                var cell = reg_cell_get(reg.share(), session.share())
+                var skip = false
+                if cell.tag() != TAG_UNDEFINED {
+                    var obs = val_to_i64(gp(cell.share(), "observedSeq"))
+                    if obs >= ev_seq {
+                        skip = true
+                    }
+                }
+                if !skip {
+                    if cell.tag() == TAG_UNDEFINED {
+                        var prefix = session_snapshot_prefix(session.share(), 0i64, ev_seq)
+                        cell = build_cell(def_obj.share(), gp(session.share(), "header"), gp(session.share(), "inheritedEventCount"), prefix)
+                        reg_cell_set(reg.share(), session.share(), cell.share())
+                    } else {
+                        var target_seq = -1i64
+                        if ev_seq > 0i64 {
+                            target_seq = ev_seq - 1i64
+                        }
+                        advance_cell(def_obj.share(), cell.share(), session.share(), target_seq)
+                    }
+                    var prev_state = gp(cell.share(), "state")
+                    var next_state = def_apply(def_obj.share(), prev_state.share(), event.share())
+                    var changed = !js_same_value(next_state.share(), prev_state)
+                    cell.set_str("state", next_state.share())
+                    cell.set_str("observedSeq", JsVal.of_int(ev_seq.to(int)))
+                    var wire = gp(def_obj.share(), "wire")
+                    if changed && wire.tag() != TAG_UNDEFINED {
+                        var views = gp(cell, "views")
+                        var prev_v1 = views.arr_get(1)
+                        views.arr_set(0, prev_v1)
+                        if observed {
+                            var raw_view = call_1(gp(wire.share(), "view"), wire.share(), next_state)
+                            views.arr_set(1, raw_view.share())
+                            var v0 = views.arr_get(0)
+                            if !js_same_value(v0, raw_view.share()) {
+                                var key = gp(def_obj, "key").as_str()
+                                var vs = gp(wire, "viewSchema")
+                                var value = call_1(gp(vs.share(), "parse"), vs, raw_view)
+                                var entry = JsVal.of_object()
+                                entry.set_str("key", JsVal.of_str(key.clone()))
+                                entry.set_str("val", value.share())
+                                changes.arr_push(entry)
+                                var li = 0
+                                while li < listeners.arr_len() {
+                                    var lcb = listeners.arr_get(li)
+                                    var _lr = call_4(lcb, JsVal.of_undefined(), session.share(), JsVal.of_str(key.clone()), value.share(), JsVal.of_int(ev_seq.to(int)))
+                                    li = li + 1
+                                }
+                            }
+                        } else {
+                            views.arr_set(1, JsVal.of_undefined())
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if changes.arr_len() > 0 {
+        var ei = 0
+        while ei < event_listeners.arr_len() {
+            var ecb = event_listeners.arr_get(ei)
+            var _er = call_3(ecb, JsVal.of_undefined(), session.share(), changes.share(), JsVal.of_int(ev_seq.to(int)))
+            ei = ei + 1
+        }
+    }
+    if threw {
+        throw_js_val(err_val)
+    }
+}
+
+fn proj_register_impl(st JsVal, owner_ctx JsVal, definition JsVal) JsVal {
+    var box = JsVal.of_object()
+    var noop_disp = make_cb("dispose", "noop_resolve", JsVal.of_object())
+    box.set_str("dispose", noop_disp)
+    box.set_str("observed", JsVal.of_bool(false))
+    box.set_str("ownerCtx", owner_ctx.share())
+
+    // Synchronous preamble of `acquire`.
+    var acq_failed = false
+    var acq_err = JsVal.of_undefined()
+    var reg_ref = JsVal.of_undefined()
+    try {
+        var key = gp(definition.share(), "key").as_str()
+        var sv = gp(definition.share(), "stateVersion")
+        if !is_non_neg_safe_int(sv.share()) {
+            throw_plain_error("Error", "session projection " + json_quote_str(key) + " stateVersion must be a non-negative integer, got " + val_to_diag_str(sv))
+        }
+        var sv_i64 = val_to_i64(sv)
+        var wire_in = gp(definition.share(), "wire")
+        var wire_erased = JsVal.of_undefined()
+        if wire_in.tag() != TAG_UNDEFINED {
+            var sum_in = gp(wire_in.share(), "summary")
+            var sum_bool = !(sum_in.tag() == TAG_BOOL && !sum_in.as_bool())
+            wire_erased = JsVal.of_object()
+            wire_erased.set_str("viewSchema", gp(wire_in.share(), "viewSchema"))
+            wire_erased.set_str("view", gp(wire_in, "view"))
+            wire_erased.set_str("summary", JsVal.of_bool(sum_bool))
+        }
+        var erased = JsVal.of_object()
+        erased.set_str("key", JsVal.of_str(key.clone()))
+        erased.set_str("stateSchema", gp(definition.share(), "stateSchema"))
+        erased.set_str("init", gp(definition.share(), "init"))
+        erased.set_str("apply", gp(definition.share(), "apply"))
+        erased.set_str("wire", wire_erased)
+        erased.set_str("stateVersion", JsVal.of_int(sv_i64.to(int)))
+
+        var eff_state = JsVal.of_object()
+        eff_state.set_str("st", st.share())
+        eff_state.set_str("erased", erased)
+        eff_state.set_str("box", box.share())
+        var eff_disp = Fiber.from_ctx(ctx_of_js(owner_ctx.share())).effect(make_cb("registerEffect", "proj_reg_effect", eff_state), "sessionProjections.register()")
+        box.set_str("dispose", eff_disp)
+        reg_ref = gp(box.share(), "registration")
+    } catch m {
+        acq_failed = true
+        acq_err = take_thrown_val(m)
+    }
+
+    var ready = JsVal.of_undefined()
+    if acq_failed {
+        ready = promise_reject(acq_err)
+    } else {
+        var handoff_st = JsVal.of_object()
+        handoff_st.set_str("ownerCtx", owner_ctx.share())
+        handoff_st.set_str("registration", reg_ref)
+        handoff_st.set_str("dispose", gp(box.share(), "dispose"))
+        ready = promise_then(promise_resolve(JsVal.of_undefined()), make_cb("handoff", "proj_handoff", handoff_st), JsVal.of_undefined())
+    }
+
+    // Legacy unhandled-rejection logging after macrotask/microtask turn.
+    var catch_st = JsVal.of_object()
+    catch_st.set_str("box", box.share())
+    catch_st.set_str("ownerCtx", owner_ctx)
+    var _ignored = promise_then(ready.share(), JsVal.of_undefined(), make_cb("logUnhandled", "proj_ready_reject", catch_st))
+
+    box.set_str("ready", ready)
+    var call_disp = make_cb("dispose", "proj_call_dispose", box.share())
+    call_disp.set_str("then", make_cb("then", "proj_prom_then", box.share()))
+    call_disp.set_str("catch", make_cb("catch", "proj_prom_catch", box.share()))
+    call_disp.set_str("finally", make_cb("finally", "proj_prom_finally", box))
+    call_disp.set_prop(sym_to_string_tag_key(), JsVal.of_str("Promise"))
+    return call_disp
+}
+
+fn proj_summary_str_of(def_obj JsVal) Str {
+    var wire = gp(def_obj, "wire")
+    if wire.tag() == TAG_UNDEFINED {
+        return "undefined"
+    }
+    var s = gp(wire, "summary")
+    if s.tag() == TAG_BOOL {
+        if s.as_bool() {
+            return "true"
+        }
+        return "false"
+    }
+    return "undefined"
+}
+
+fn proj_state_of_impl(st JsVal, session JsVal, key Str) JsVal {
+    var warn_keys = gp(st.share(), "deprecatedStateOfKeys")
+    if !has_str_in_arr(warn_keys.share(), key.clone()) {
+        warn_keys.arr_push(JsVal.of_str(key.clone()))
+        log_warn(gp(st.share(), "ctx"), "sessionProjections.stateOf(session, " + json_quote_str(key.clone()) + ") is deprecated; read handle.stateOf(session) from an awaited registration, or use the owning domain service")
+    }
+    var regs = gp(st.share(), "registrations")
+    var idx = find_reg_index(regs.share(), key)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    var reg = regs.arr_get(idx)
+    if gp(reg.share(), "refs").as_int() == 0 {
+        return JsVal.of_undefined()
+    }
+    materialize_cells(st, session.share())
+    return gp(cell_for(reg, session), "state")
+}
+
+fn proj_snapshot_impl(st JsVal, session JsVal, keys JsVal) JsVal {
+    var values = JsVal.of_object()
+    var selected = selected_keys_arr(keys)
+    var regs = gp(st, "registrations")
+    var i = 0
+    while i < regs.arr_len() {
+        var reg = regs.arr_get(i)
+        if gp(reg.share(), "refs").as_int() > 0 {
+            var def_obj = gp(reg.share(), "def")
+            if gp(def_obj.share(), "wire").tag() != TAG_UNDEFINED {
+                var key = gp(def_obj, "key").as_str()
+                if is_key_selected(selected.share(), key.clone()) {
+                    var cell = cell_for(reg.share(), session.share())
+                    values.set_str(key, view_cell(reg, cell))
+                }
+            }
+        }
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("asOfSeq", JsVal.of_int(cursor_before(val_to_i64(session_seq_of(session))).to(int)))
+    out.set_str("values", values)
+    return out
+}
+
+fn proj_cached_snapshot_impl(st JsVal, session JsVal, keys JsVal) JsVal {
+    var values = JsVal.of_object()
+    var has_any = false
+    var min_seq = 0i64
+    var selected = selected_keys_arr(keys)
+    var regs = gp(st, "registrations")
+    var i = 0
+    while i < regs.arr_len() {
+        var reg = regs.arr_get(i)
+        if gp(reg.share(), "refs").as_int() > 0 {
+            var def_obj = gp(reg.share(), "def")
+            if gp(def_obj.share(), "wire").tag() != TAG_UNDEFINED {
+                var key = gp(def_obj, "key").as_str()
+                if is_key_selected(selected.share(), key.clone()) {
+                    var cell = reg_cell_get(reg.share(), session.share())
+                    if cell.tag() != TAG_UNDEFINED {
+                        values.set_str(key, view_cell(reg, cell.share()))
+                        var obs = val_to_i64(gp(cell, "observedSeq"))
+                        if !has_any || obs < min_seq {
+                            min_seq = obs
+                            has_any = true
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    if !has_any {
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("asOfSeq", JsVal.of_int(min_seq.to(int)))
+    out.set_str("values", values)
+    return out
+}
+
+fn proj_checkpoint_impl(st JsVal, session JsVal) JsVal {
+    var rows = JsVal.of_object()
+    var regs = gp(st, "registrations")
+    var i = 0
+    while i < regs.arr_len() {
+        var reg = regs.arr_get(i)
+        var refs = gp(reg.share(), "refs").as_int()
+        var cell = JsVal.of_undefined()
+        if refs == 0 {
+            cell = reg_cell_get(reg.share(), session.share())
+        } else {
+            cell = cell_for(reg.share(), session.share())
+        }
+        if cell.tag() != TAG_UNDEFINED {
+            var def_obj = gp(reg, "def")
+            var row = JsVal.of_object()
+            row.set_str("ver", gp(def_obj.share(), "stateVersion"))
+            row.set_str("seq", gp(cell.share(), "observedSeq"))
+            row.set_str("val", deep_clone_json(gp(cell, "state")))
+            rows.set_str(gp(def_obj, "key").as_str(), row)
+        }
+        i = i + 1
+    }
+    return rows
+}
+
+fn proj_restore_floor_impl(st JsVal, checkpoint JsVal) JsVal {
+    var has_floor = false
+    var floor = 0i64
+    var regs = gp(st, "registrations")
+    var i = 0
+    while i < regs.arr_len() {
+        var reg = regs.arr_get(i)
+        if gp(reg.share(), "refs").as_int() > 0 {
+            var def_obj = gp(reg, "def")
+            var key = gp(def_obj.share(), "key").as_str()
+            var sv = val_to_i64(gp(def_obj, "stateVersion"))
+            var row = gp(checkpoint.share(), key)
+            var need = 0i64
+            if row.tag() != TAG_UNDEFINED && val_to_i64(gp(row.share(), "ver")) == sv {
+                var rs = val_to_i64(gp(row, "seq")) + 1i64
+                if rs > 0i64 {
+                    need = rs
+                }
+            }
+            if !has_floor || need < floor {
+                floor = need
+                has_floor = true
+            }
+        }
+        i = i + 1
+    }
+    if !has_floor {
+        return JsVal.of_undefined()
+    }
+    var out = floor - 1i64
+    if out < 0i64 {
+        out = 0i64
+    }
+    return session_log_offset(JsVal.of_int(out.to(int)))
+}
+
+fn proj_view_checkpoint_impl(st JsVal, checkpoint JsVal, keys JsVal) JsVal {
+    var values = JsVal.of_object()
+    var selected = selected_keys_arr(keys)
+    var regs = gp(st, "registrations")
+    var i = 0
+    while i < regs.arr_len() {
+        var reg = regs.arr_get(i)
+        if gp(reg.share(), "refs").as_int() > 0 {
+            var def_obj = gp(reg, "def")
+            var wire = gp(def_obj.share(), "wire")
+            if wire.tag() != TAG_UNDEFINED {
+                var key = gp(def_obj.share(), "key").as_str()
+                if is_key_selected(selected.share(), key.clone()) {
+                    var row = gp(checkpoint.share(), key.clone())
+                    var sv = val_to_i64(gp(def_obj.share(), "stateVersion"))
+                    if row.tag() != TAG_UNDEFINED && val_to_i64(gp(row.share(), "ver")) == sv {
+                        var parsed_ok = true
+                        var parsed_state = JsVal.of_undefined()
+                        try {
+                            parsed_state = def_parse_state(def_obj, gp(row, "val"))
+                        } catch _m {
+                            parsed_ok = false
+                        }
+                        if parsed_ok {
+                            var raw_view = call_1(gp(wire.share(), "view"), wire.share(), parsed_state)
+                            var vs = gp(wire, "viewSchema")
+                            values.set_str(key, call_1(gp(vs.share(), "parse"), vs, raw_view))
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return values
+}
+
+fn proj_restore_impl(st JsVal, checkpoint JsVal, events JsVal, base_seq_v JsVal, header JsVal, inh JsVal) JsVal {
+    var base_seq = val_to_i64(base_seq_v)
+    var before_base = cursor_before(base_seq)
+    var end_seq = before_base
+    var ev_len = events.arr_len()
+    if ev_len > 0 {
+        end_seq = val_to_i64(gp(events.arr_get(ev_len - 1), "seq"))
+    }
+    var values = JsVal.of_object()
+    var refreshed = JsVal.of_object()
+    var regs = gp(st, "registrations")
+    var i = 0
+    while i < regs.arr_len() {
+        var reg = regs.arr_get(i)
+        if gp(reg.share(), "refs").as_int() > 0 {
+            var def_obj = gp(reg, "def")
+            var key = gp(def_obj.share(), "key").as_str()
+            var sv = val_to_i64(gp(def_obj.share(), "stateVersion"))
+            var row = gp(checkpoint.share(), key.clone())
+            var usable = false
+            if row.tag() != TAG_UNDEFINED && val_to_i64(gp(row.share(), "ver")) == sv {
+                var rseq = val_to_i64(gp(row.share(), "seq"))
+                if rseq >= before_base && rseq <= end_seq {
+                    usable = true
+                }
+            }
+            if !usable && base_seq > 0i64 {
+                throw_plain_error("Error", "session projection " + json_quote_str(key) + " cannot restore from seq " + js_num_str(JsVal.of_int(base_seq.to(int))) + ": its checkpoint row is missing, version-mismatched, or beyond the supplied log end; re-read from seq 0")
+            }
+            var state = JsVal.of_undefined()
+            var from_seq = before_base
+            if usable {
+                state = def_parse_state(def_obj.share(), gp(row.share(), "val"))
+                from_seq = val_to_i64(gp(row, "seq"))
+            } else {
+                state = def_init(def_obj.share(), header.share(), inh.share())
+            }
+            var start_idx = (from_seq - base_seq + 1i64).to(int)
+            var ei = start_idx
+            while ei < ev_len {
+                var ev = events.arr_get(ei)
+                var expected_seq = base_seq + ei.to(i64)
+                var ev_seq_v = gp(ev.share(), "seq")
+                if ev.tag() == TAG_UNDEFINED || ev_seq_v.tag() == TAG_UNDEFINED || val_to_i64(ev_seq_v) != expected_seq {
+                    throw_plain_error("Error", "session projection " + json_quote_str(key) + " cannot restore across missing seq " + js_num_str(JsVal.of_int(expected_seq.to(int))))
+                }
+                state = def_apply(def_obj.share(), state, ev)
+                ei = ei + 1
+            }
+            var wire = gp(def_obj, "wire")
+            if wire.tag() != TAG_UNDEFINED {
+                var raw_view = call_1(gp(wire.share(), "view"), wire.share(), state.share())
+                var vs = gp(wire, "viewSchema")
+                values.set_str(key.clone(), call_1(gp(vs.share(), "parse"), vs, raw_view))
+            }
+            var out_row = JsVal.of_object()
+            out_row.set_str("ver", JsVal.of_int(sv.to(int)))
+            out_row.set_str("seq", JsVal.of_int(end_seq.to(int)))
+            out_row.set_str("val", state)
+            refreshed.set_str(key, out_row)
+        }
+        i = i + 1
+    }
+    var snap = JsVal.of_object()
+    snap.set_str("asOfSeq", JsVal.of_int(end_seq.to(int)))
+    snap.set_str("values", values)
+    var out = JsVal.of_object()
+    out.set_str("snapshot", snap)
+    out.set_str("checkpoint", refreshed)
+    return out
+}
+
+fn proj_hydrate_impl(st JsVal, session JsVal, checkpoint JsVal, events JsVal, base_seq_v JsVal) JsVal {
+    var base_seq = val_to_i64(base_seq_v.share())
+    var end_seq = cursor_before(base_seq)
+    var ev_len = events.arr_len()
+    if ev_len > 0 {
+        end_seq = val_to_i64(gp(events.arr_get(ev_len - 1), "seq"))
+    }
+    var regs = gp(st.share(), "registrations")
+    var complete = true
+    var i = 0
+    while i < regs.arr_len() {
+        var reg = regs.arr_get(i)
+        if gp(reg.share(), "refs").as_int() > 0 {
+            var cur = reg_cell_get(reg, session.share())
+            if cur.tag() == TAG_UNDEFINED || val_to_i64(gp(cur, "observedSeq")) != end_seq {
+                complete = false
+                break
+            }
+        }
+        i = i + 1
+    }
+    if complete {
+        var values = JsVal.of_object()
+        var j = 0
+        while j < regs.arr_len() {
+            var reg2 = regs.arr_get(j)
+            if gp(reg2.share(), "refs").as_int() > 0 {
+                var def2 = gp(reg2.share(), "def")
+                if gp(def2.share(), "wire").tag() != TAG_UNDEFINED {
+                    var cur2 = reg_cell_get(reg2.share(), session.share())
+                    values.set_str(gp(def2, "key").as_str(), view_cell(reg2, cur2))
+                }
+            }
+            j = j + 1
+        }
+        var snap = JsVal.of_object()
+        snap.set_str("asOfSeq", JsVal.of_int(end_seq.to(int)))
+        snap.set_str("values", values)
+        return snap
+    }
+    var restored = proj_restore_impl(st, checkpoint, events, base_seq_v, gp(session.share(), "header"), gp(session.share(), "inheritedEventCount"))
+    var r_cp = gp(restored.share(), "checkpoint")
+    var k = 0
+    while k < regs.arr_len() {
+        var reg3 = regs.arr_get(k)
+        if gp(reg3.share(), "refs").as_int() > 0 {
+            var key3 = gp(gp(reg3.share(), "def"), "key").as_str()
+            var row3 = gp(r_cp.share(), key3)
+            if row3.tag() != TAG_UNDEFINED {
+                var row_seq = val_to_i64(gp(row3.share(), "seq"))
+                var cur3 = reg_cell_get(reg3.share(), session.share())
+                if cur3.tag() == TAG_UNDEFINED || val_to_i64(gp(cur3, "observedSeq")) <= row_seq {
+                    reg_cell_set(reg3, session.share(), make_unit_cell(gp(row3, "val"), row_seq))
+                }
+            }
+        }
+        k = k + 1
+    }
+    return gp(restored, "snapshot")
+}
+
+// --- Unified 2-field Callable Dispatcher ---
+
+fn proj_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop_resolve" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "on_session_created" {
+        proj_on_session_created(state, arg_at(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "on_session_event" {
+        proj_drive(state, arg_at(args, 0), arg_at(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "keyset_has" {
+        var k = arg_at(args, 0)
+        if k.tag() != TAG_STR {
+            return JsVal.of_bool(false)
+        }
+        return JsVal.of_bool(has_str_in_arr(gp(state, "keys"), k.as_str()))
+    }
+    if op == "keyset_values" {
+        var src = gp(state, "keys")
+        var out = JsVal.of_array()
+        var i = 0
+        while i < src.arr_len() {
+            out.arr_push(src.arr_get(i))
+            i = i + 1
+        }
+        return out
+    }
+    if op == "proj_reg_effect" {
+        var st = gp(state.share(), "st")
+        var erased = gp(state.share(), "erased")
+        var box = gp(state, "box")
+        var key = gp(erased.share(), "key").as_str()
+        var regs = gp(st.share(), "registrations")
+        var idx = find_reg_index(regs.share(), key.clone())
+        var reg = JsVal.of_undefined()
+        if idx < 0 {
+            reg = JsVal.of_object()
+            reg.set_str("key", JsVal.of_str(key))
+            reg.set_str("def", erased)
+            reg.set_str("cells", JsVal.of_array())
+            reg.set_str("refs", JsVal.of_int(1))
+            regs.arr_push(reg.share())
+            st.set_str("summaryKeySet", JsVal.of_undefined())
+        } else {
+            var existing = regs.arr_get(idx)
+            if gp(existing.share(), "refs").as_int() == 0 {
+                reg = JsVal.of_object()
+                reg.set_str("key", JsVal.of_str(key))
+                reg.set_str("def", erased)
+                reg.set_str("cells", JsVal.of_array())
+                reg.set_str("refs", JsVal.of_int(1))
+                regs.arr_set(idx, reg.share())
+                st.set_str("summaryKeySet", JsVal.of_undefined())
+            } else {
+                var ex_def = gp(existing.share(), "def")
+                var ex_ver = val_to_i64(gp(ex_def.share(), "stateVersion"))
+                var new_ver = val_to_i64(gp(erased.share(), "stateVersion"))
+                if ex_ver != new_ver {
+                    throw_plain_error("Error", "session projection key " + json_quote_str(key) + " is already registered at stateVersion " + js_num_str(JsVal.of_int(ex_ver.to(int))) + "; refusing to share it with stateVersion " + js_num_str(JsVal.of_int(new_ver.to(int))))
+                }
+                var ex_sum = proj_summary_str_of(ex_def)
+                var new_sum = proj_summary_str_of(erased)
+                if ex_sum != new_sum {
+                    throw_plain_error("Error", "session projection key " + json_quote_str(key) + " is already registered with summary=" + ex_sum + "; refusing to share it with summary=" + new_sum)
+                }
+                existing.set_str("refs", JsVal.of_int(gp(existing.share(), "refs").as_int() + 1))
+                reg = existing
+            }
+        }
+        box.set_str("registration", reg.share())
+        var rel_st = JsVal.of_object()
+        rel_st.set_str("st", st)
+        rel_st.set_str("reg", reg)
+        return make_cb("releaseReg", "proj_reg_release", rel_st)
+    }
+    if op == "proj_reg_release" {
+        var st_r = gp(state.share(), "st")
+        var reg_r = gp(state, "reg")
+        var next_refs = gp(reg_r.share(), "refs").as_int() - 1
+        reg_r.set_str("refs", JsVal.of_int(next_refs))
+        if next_refs == 0 {
+            st_r.set_str("summaryKeySet", JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "proj_handoff" {
+        var owner_ctx = gp(state.share(), "ownerCtx")
+        var fib = Fiber.from_ctx(ctx_of_js(owner_ctx))
+        var _ok = call_0(gp(fib.js_val.share(), "assertActive"), fib.js_val)
+        var reg_h = gp(state.share(), "registration")
+        var disp_h = gp(state, "dispose")
+        var h_st = JsVal.of_object()
+        h_st.set_str("reg", reg_h)
+        h_st.set_str("dispose", disp_h)
+        var handle = JsVal.of_object()
+        handle.set_str("dispose", make_cb("dispose", "proj_handle_dispose", h_st.share()))
+        handle.set_str("stateOf", make_cb("stateOf", "proj_handle_state_of", h_st.share()))
+        handle.set_str("readerFor", make_cb("readerFor", "proj_handle_reader_for", h_st))
+        return handle
+    }
+    if op == "proj_handle_dispose" {
+        return promise_resolve(call_0(gp(state, "dispose"), JsVal.of_undefined()))
+    }
+    if op == "proj_handle_state_of" {
+        return gp(cell_for(gp(state, "reg"), arg_at(args, 0)), "state")
+    }
+    if op == "proj_handle_reader_for" {
+        var r_st = JsVal.of_object()
+        r_st.set_str("reg", gp(state, "reg"))
+        r_st.set_str("session", arg_at(args, 0))
+        return make_cb("reader", "proj_bound_reader", r_st)
+    }
+    if op == "proj_bound_reader" {
+        return gp(cell_for(gp(state.share(), "reg"), gp(state, "session")), "state")
+    }
+    if op == "proj_ready_reject" {
+        var err = arg_at(args, 0)
+        var chk = JsVal.of_object()
+        chk.set_str("box", gp(state.share(), "box"))
+        chk.set_str("ownerCtx", gp(state, "ownerCtx"))
+        chk.set_str("error", err)
+        enqueue_microtask(make_cb("checkUnhandled", "proj_unhandled_check", chk))
+        return JsVal.of_undefined()
+    }
+    if op == "proj_unhandled_check" {
+        var box_u = gp(state.share(), "box")
+        var obs_v = gp(box_u, "observed")
+        if obs_v.tag() == TAG_BOOL && obs_v.as_bool() {
+            return JsVal.of_undefined()
+        }
+        var owner_u = gp(state.share(), "ownerCtx")
+        var fib_u = Fiber.from_ctx(ctx_of_js(owner_u.share()))
+        var fstate = gp(fib_u.js_val, "state")
+        if fstate.tag() == TAG_INT {
+            var fs = fstate.as_int()
+            if fs == FiberState.LOADING() || fs == FiberState.ACTIVE() {
+                log_error(owner_u, gp(state, "error"))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "proj_call_dispose" {
+        return call_0(gp(state, "dispose"), JsVal.of_undefined())
+    }
+    if op == "proj_prom_then" {
+        state.set_str("observed", JsVal.of_bool(true))
+        return promise_then(gp(state, "ready"), arg_at(args, 0), arg_at(args, 1))
+    }
+    if op == "proj_prom_catch" {
+        state.set_str("observed", JsVal.of_bool(true))
+        return promise_then(gp(state, "ready"), JsVal.of_undefined(), arg_at(args, 0))
+    }
+    if op == "proj_prom_finally" {
+        state.set_str("observed", JsVal.of_bool(true))
+        return promise_finally(gp(state, "ready"), arg_at(args, 0))
+    }
+    if op == "proj_register" {
+        var owner_ctx = owner_ctx_of(state.share(), this_arg)
+        return proj_register_impl(state, owner_ctx, arg_at(args, 0))
+    }
+    if op == "proj_state_of" {
+        return proj_state_of_impl(state, arg_at(args, 0), arg_at(args, 1).as_str())
+    }
+    if op == "proj_on_changed" {
+        var owner_c = owner_ctx_of(state.share(), this_arg)
+        var es = JsVal.of_object()
+        es.set_str("list", gp(state, "listeners"))
+        es.set_str("cb", arg_at(args, 0))
+        var disp = Fiber.from_ctx(ctx_of_js(owner_c)).effect(make_cb("onChangedEffect", "proj_list_add", es), "sessionProjections.onChanged()")
+        var w = JsVal.of_object()
+        w.set_str("dispose", disp)
+        return make_cb("off", "proj_sync_off", w)
+    }
+    if op == "proj_on_event_changed" {
+        var owner_e = owner_ctx_of(state.share(), this_arg)
+        var es2 = JsVal.of_object()
+        es2.set_str("list", gp(state, "eventListeners"))
+        es2.set_str("cb", arg_at(args, 0))
+        var disp2 = Fiber.from_ctx(ctx_of_js(owner_e)).effect(make_cb("onEventChangedEffect", "proj_list_add", es2), "sessionProjections.onEventChanged()")
+        var w2 = JsVal.of_object()
+        w2.set_str("dispose", disp2)
+        return make_cb("off", "proj_sync_off", w2)
+    }
+    if op == "proj_list_add" {
+        var list = gp(state.share(), "list")
+        var cb = gp(state, "cb")
+        if find_listener_idx(list.share(), cb.share()) < 0 {
+            list.arr_push(cb.share())
+        }
+        return make_cb("remove", "proj_list_del", state)
+    }
+    if op == "proj_list_del" {
+        var list2 = gp(state.share(), "list")
+        var cb2 = gp(state, "cb")
+        var di = find_listener_idx(list2.share(), cb2)
+        if di >= 0 {
+            list2.arr_splice_remove_one(di)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "proj_sync_off" {
+        var _d = call_0(gp(state, "dispose"), JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "proj_snapshot" {
+        return proj_snapshot_impl(state, arg_at(args, 0), arg_at(args, 1))
+    }
+    if op == "proj_cached_snapshot" {
+        return proj_cached_snapshot_impl(state, arg_at(args, 0), arg_at(args, 1))
+    }
+    if op == "proj_summary_keys" {
+        var cached = gp(state.share(), "summaryKeySet")
+        if cached.tag() == TAG_UNDEFINED {
+            cached = derive_summary_keys(state.share())
+            state.set_str("summaryKeySet", cached.share())
+        }
+        return cached
+    }
+    if op == "proj_checkpoint" {
+        return proj_checkpoint_impl(state, arg_at(args, 0))
+    }
+    if op == "proj_restore_floor" {
+        return proj_restore_floor_impl(state, arg_at(args, 0))
+    }
+    if op == "proj_view_checkpoint" {
+        return proj_view_checkpoint_impl(state, arg_at(args, 0), arg_at(args, 1))
+    }
+    if op == "proj_restore" {
+        return proj_restore_impl(state, arg_at(args, 0), arg_at(args, 1), arg_at(args, 2), arg_at(args, 3), arg_at(args, 4))
+    }
+    if op == "proj_hydrate" {
+        return proj_hydrate_impl(state, arg_at(args, 0), arg_at(args, 1), arg_at(args, 2), arg_at(args, 3))
+    }
+    return JsVal.of_undefined()
+}
+
+type ProjCallable as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return proj_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ProjCallable {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+/// Session projection drive registry (`SessionProjectionRegistry`, registered as `ctx.sessionProjections`).
+pub type SessionProjectionRegistry {
+    pub js_val JsVal
+
+    static fn create(ctx Context) SessionProjectionRegistry {
+        var inst = JsVal.of_object()
+        var ctx_js = ctx.js_val.share()
+        var self_obj = Service.construct(inst, ctx, JsVal.of_str("sessionProjections"))
+        var st = JsVal.of_object()
+        st.set_str("ctx", ctx_js.share())
+        st.set_str("self", self_obj.share())
+        st.set_str("registrations", JsVal.of_array())
+        st.set_str("summaryKeySet", JsVal.of_undefined())
+        st.set_str("listeners", JsVal.of_array())
+        st.set_str("eventListeners", JsVal.of_array())
+        st.set_str("deprecatedStateOfKeys", JsVal.of_array())
+
+        var on_fn = gp(ctx_js.share(), "on")
+        var _s1 = call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("session/created"), make_cb("onSessionCreated", "on_session_created", st.share()))
+        var _s2 = call_2(on_fn, ctx_js, JsVal.of_str("session/event"), make_cb("onSessionEvent", "on_session_event", st.share()))
+
+        self_obj.set_str("register", make_cb("register", "proj_register", st.share()))
+        self_obj.set_str("stateOf", make_cb("stateOf", "proj_state_of", st.share()))
+        self_obj.set_str("onChanged", make_cb("onChanged", "proj_on_changed", st.share()))
+        self_obj.set_str("onEventChanged", make_cb("onEventChanged", "proj_on_event_changed", st.share()))
+        self_obj.set_str("snapshot", make_cb("snapshot", "proj_snapshot", st.share()))
+        self_obj.set_str("cachedSnapshot", make_cb("cachedSnapshot", "proj_cached_snapshot", st.share()))
+        self_obj.set_str("summaryKeys", make_cb("summaryKeys", "proj_summary_keys", st.share()))
+        self_obj.set_str("checkpoint", make_cb("checkpoint", "proj_checkpoint", st.share()))
+        self_obj.set_str("restoreFloor", make_cb("restoreFloor", "proj_restore_floor", st.share()))
+        self_obj.set_str("viewCheckpoint", make_cb("viewCheckpoint", "proj_view_checkpoint", st.share()))
+        self_obj.set_str("restore", make_cb("restore", "proj_restore", st.share()))
+        self_obj.set_str("hydrate", make_cb("hydrate", "proj_hydrate", st))
+        return SessionProjectionRegistry { js_val: self_obj }
+    }
+}
