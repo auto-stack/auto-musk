@@ -1737,6 +1737,10 @@ PLAN_SPECS: dict[str, PlanSpec] = {
         ts_use_rc_loader=True,
         ts_typeprobe_relaxed_any=True,
         ts_typeprobe_node_types=True,
+        # Disabled on 046 because llm-foundation-types.ts transitively pulls in
+        # vendor/cordis/src/{events,logger,reflect,registry}.ts and vendor/schemastery/src/index.ts,
+        # which fail TS2322/TS2375/TS2379/TS2412 under exactOptionalPropertyTypes: true.
+        ts_typeprobe_exact_optional=False,
         ts_node_flags=("--experimental-transform-types",),
         expected_case_steps=(
             ("case_1_v01_brand_api_key_and_attribution", (1, 2)),

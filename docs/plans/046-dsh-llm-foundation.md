@@ -33,3 +33,10 @@
 2. `python -B tools/dsh/verify.py compare 046 --repo D:/github/deepseek-harness` 通过（`vitest=50/50`, `vitest_pending=0`, `type_probe=0`, `auto_cases=4`, `traces=8`, `first_diff=null`, `proof.engine="a2r"`, `legacy_dispatches=0`）。
 3. `python -B -m unittest tests/test_dsh_046_llm_foundation.py -v` 全绿（含 4 项语义变异负控与锁/桶越权负控）。
 4. 跨期回归（`compare 002`、`compare 022`、`compare 034`、`compare 036`、`compare 043`、`compare 045`、`tests/test_dsh_011_verify_contract.py`）与 `wt-guard.ps1` (`clean`) 通过，独立复审 `blocking_findings: 0` 后归档并快进合入 `main`。
+
+## 设计与已知边界说明
+
+- `PLAN_SPECS["046"].ts_typeprobe_exact_optional = False`：`tools/dsh/probes/llm-foundation-types.ts` 传递引入 `vendor/cordis/src/{events,logger,reflect,registry}.ts` 与 `vendor/schemastery/src/index.ts`，其在 `exactOptionalPropertyTypes: true` 下产生 `TS2322` / `TS2375` / `TS2379` / `TS2412`，故与 `043`/`044` 一致保持关闭（`PLAN_SPECS["045"]` 仍保持 `True`）。
+- 恶意隐式转换哨兵：`vendor/cosmokit` 暂未实现 `Symbol.toPrimitive` 强制转换，`error.at` 与 `adapter_failure.at` 使用自有属性 `"__hostile_to_primitive"` 建模；待 `cosmokit` 补齐 `Symbol.toPrimitive` / `toString` / `valueOf` 语义后替换。
+- 归因后缀环境变量：`attribution.at` 提供 `[auto_only_helpers]` `set_user_agent_suffix_env` / `clear_user_agent_suffix_env` 以便双端轨迹确定性复现 `DSH_USER_AGENT_SUFFIX`，避免修改宿主进程环境（与 `launch-environment` 约定一致）。
+- `vendor/cosmokit` 桶导出增量：为使 `llm_foundation.spec.at` 真实计量 `failure`/`code` accessor 未被调用，按 `PLAN-044` `define_data_descriptor` 先例从 `vendor/cosmokit/src/index.at` 增量重导 `misc.accessor_call_count` 并登记至 `[auto_only_helpers]`。

@@ -309,6 +309,11 @@ function case4(): void {
     retryableCodes: ['SERVER'],
   } as unknown as RetryPolicyConfig, 'provider.retryPolicy')
 
+  const maxSafePolicy = resolveRetryPolicy({
+    mode: 'normal',
+    maxRetries: Number.MAX_SAFE_INTEGER,
+  }, 'provider.retryPolicy')
+
   const invalidConfigs: unknown[] = [
     { mode: 'normal', maxRetries: -1 },
     { mode: 'normal', maxRetries: 1.5 },
@@ -335,6 +340,7 @@ function case4(): void {
     configured,
     alwaysDefault,
     alwaysLayered,
+    maxSafeRetries: maxSafePolicy.mode === 'normal' ? maxSafePolicy.maxRetries : -1,
     invalidErrors,
   })
 
