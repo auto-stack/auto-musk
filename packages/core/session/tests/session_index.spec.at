@@ -1,0 +1,554 @@
+// Dual-side probe parity test for PLAN-052 (`@deepseek-ai/dsh-session` Slice 3/3).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_session.index.SESSION_FORMAT_VERSION
+use dsh_session.index.Session
+use dsh_session.index.SessionPreparation
+use dsh_session.index.SessionStore
+use dsh_session.index.adopt_session_event
+use dsh_session.index.append_plugin_record
+use dsh_session.index.plugin_record_of
+use dsh_session.index.session_id
+use dsh_session.index.session_log_offset
+use dsh_session.index.session_seq
+use dsh_session.index.snapshot_session_event
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, t JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(f, t, a)
+}
+
+fn call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn err_from_catch(m Str) Str {
+    var err = take_thrown_val(m)
+    if err.tag() == TAG_UNDEFINED {
+        return ""
+    }
+    var msg = gp(err.share(), "message")
+    if msg.tag() == TAG_STR {
+        return msg.as_str()
+    }
+    return js_json_stringify(err)
+}
+
+fn fork_err_info_from_catch(m Str) JsVal {
+    var err = take_thrown_val(m)
+    var out = JsVal.of_object()
+    out.set_str("name", gp(err.share(), "name"))
+    out.set_str("code", gp(err, "code"))
+    return out
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var ks = keys.get(i).clone()
+        rec.set_str(ks.clone(), fields.get_str(ks))
+        i = i + 1
+    }
+    say("TRACE|" + js_json_stringify(rec))
+}
+
+fn spec_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "inc_release" {
+        var c = gp(state.share(), "count").as_int() + 1
+        state.set_str("count", JsVal.of_int(c))
+        return JsVal.of_undefined()
+    }
+    if op == "on_created" {
+        var s = args.get(0).share()
+        state.arr_push(JsVal.of_str("created:" + gp(s, "id").as_str()))
+        return JsVal.of_undefined()
+    }
+    if op == "on_disposed" {
+        var s2 = args.get(0).share()
+        state.arr_push(JsVal.of_str("disposed:" + gp(s2, "id").as_str()))
+        return JsVal.of_undefined()
+    }
+    if op == "on_event" {
+        var ev = args.get(1).share()
+        state.arr_push(JsVal.of_str("ev:" + gp(ev, "type").as_str()))
+        return JsVal.of_undefined()
+    }
+    if op == "set_bool" {
+        state.set_str("v", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "veto_create" {
+        throw_plain_error("Error", "veto create")
+        return JsVal.of_undefined()
+    }
+    if op == "flush_fail_1" {
+        state.arr_push(JsVal.of_str("first"))
+        var e = JsVal.of_object()
+        e.set_str("message", JsVal.of_str("flush-fail-1"))
+        return promise_reject(e)
+    }
+    if op == "flush_ok_2" {
+        state.arr_push(JsVal.of_str("second"))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "empty_proj" {
+        return JsVal.of_object()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 2, false, JsVal.of_undefined(), SpecCb { op: op, state: state })
+}
+
+fn make_user_ev(seq int, text Str) JsVal {
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array()
+    content.arr_push(blk.move)
+    var data = JsVal.of_object()
+    data.set_str("id", JsVal.of_str("u-" + js_number_to_string(seq.to(f64))))
+    data.set_str("role", JsVal.of_str("user"))
+    data.set_str("source", src)
+    data.set_str("content", content)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("user/message"))
+    ev.set_str("seq", session_seq(JsVal.of_int(seq)))
+    ev.set_str("time", JsVal.of_int(100 + seq))
+    ev.set_str("surfaceOp", JsVal.of_str("append"))
+    ev.set_str("data", data)
+    return ev
+}
+
+fn get_seq(sess JsVal) JsVal {
+    return call_0(gp(sess.share(), "getSeq"), sess)
+}
+
+fn case_1_v01_session_create_restore_and_preparation() void {
+    var c = "case_1_v01_session_create_restore_and_preparation"
+    var seed = JsVal.of_array()
+    seed.arr_push(make_user_ev(0, "hello"))
+    var s = Session.create(session_id("s-1"), seed, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined()).js_val
+
+    var bad_hdr = JsVal.of_object()
+    bad_hdr.set_str("version", JsVal.of_int(SESSION_FORMAT_VERSION))
+    bad_hdr.set_str("id", JsVal.of_str(session_id("s-bad")))
+    bad_hdr.set_str("createdAt", JsVal.of_int(1))
+    bad_hdr.set_str("cwd", JsVal.of_str("relative/path"))
+    bad_hdr.set_str("isSeeded", JsVal.of_bool(false))
+    var rel_cwd_err = "DID_NOT_THROW"
+    try {
+        var _b = Session.create(session_id("s-bad"), JsVal.of_array(), bad_hdr, JsVal.of_undefined(), JsVal.of_undefined())
+    } catch m {
+        rel_cwd_err = err_from_catch(m)
+    }
+
+    var v_hdr = JsVal.of_object()
+    v_hdr.set_str("version", JsVal.of_int(3))
+    v_hdr.set_str("id", JsVal.of_str(session_id("s-v")))
+    v_hdr.set_str("createdAt", JsVal.of_int(1))
+    v_hdr.set_str("isSeeded", JsVal.of_bool(false))
+    var bad_ver_err = "DID_NOT_THROW"
+    try {
+        var _v = Session.create(session_id("s-v"), JsVal.of_array(), v_hdr, JsVal.of_undefined(), JsVal.of_undefined())
+    } catch m {
+        bad_ver_err = err_from_catch(m)
+    }
+
+    var r_hdr = JsVal.of_object()
+    r_hdr.set_str("version", JsVal.of_int(SESSION_FORMAT_VERSION))
+    r_hdr.set_str("id", JsVal.of_str(session_id("s-r")))
+    r_hdr.set_str("createdAt", JsVal.of_int(10))
+    r_hdr.set_str("cwd", JsVal.of_str("/work"))
+    r_hdr.set_str("isSeeded", JsVal.of_bool(true))
+    var r_seed = JsVal.of_array()
+    r_seed.arr_push(make_user_ev(0, "restored"))
+    var sr = Session.from_restore(session_id("s-r"), r_seed, r_hdr, session_log_offset(JsVal.of_int(1)), "detached", JsVal.of_undefined()).js_val
+
+    var ev1 = call_1(gp(s.share(), "eventAt"), s.share(), session_seq(JsVal.of_int(1)))
+    var f1 = JsVal.of_object()
+    f1.set_str("sId", gp(s.share(), "id"))
+    f1.set_str("sFirstLive", gp(s.share(), "firstLiveSeq"))
+    f1.set_str("sSeq", get_seq(s.share()))
+    f1.set_str("sEndSeedType", gp(ev1, "type"))
+    f1.set_str("relCwdErr", JsVal.of_str(rel_cwd_err))
+    f1.set_str("badVerErr", JsVal.of_str(bad_ver_err))
+    f1.set_str("srFirstLive", gp(sr.share(), "firstLiveSeq"))
+    f1.set_str("srInh", gp(sr.share(), "inheritedEventCount"))
+    f1.set_str("srSeq", get_seq(sr))
+    emit_trace(c, 1, "session_create_and_restore", f1)
+
+    var raw_ev = make_user_ev(0, "snap")
+    var snapped = snapshot_session_event(raw_ev.share())
+    var adopted = adopt_session_event(make_user_ev(1, "adopt"))
+
+    var bad_src = JsVal.of_object()
+    bad_src.set_str("kind", JsVal.of_str("system-prompt"))
+    var bad_m = JsVal.of_object()
+    bad_m.set_str("id", JsVal.of_str("m1"))
+    bad_m.set_str("role", JsVal.of_str("user"))
+    bad_m.set_str("source", bad_src)
+    bad_m.set_str("content", JsVal.of_array())
+    var bad_d = JsVal.of_object()
+    bad_d.set_str("message", bad_m)
+    var bad_ev = JsVal.of_object()
+    bad_ev.set_str("type", JsVal.of_str("system/message"))
+    bad_ev.set_str("seq", session_seq(JsVal.of_int(0)))
+    bad_ev.set_str("time", JsVal.of_int(10))
+    bad_ev.set_str("surfaceOp", JsVal.of_str("append"))
+    bad_ev.set_str("data", bad_d)
+    var bad_role_err = "DID_NOT_THROW"
+    try {
+        var _ar = adopt_session_event(bad_ev)
+    } catch m {
+        bad_role_err = err_from_catch(m)
+    }
+
+    var rel_box = JsVal.of_object()
+    rel_box.set_str("count", JsVal.of_int(0))
+    var p_opts = JsVal.of_object()
+    p_opts.set_str("release", mk_cb("inc_release", rel_box.share()))
+    var prep = SessionPreparation.create(s.share(), p_opts)
+    prep.dispose()
+    prep.dispose()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("snappedFrozen", JsVal.of_bool(gp(snapped.share(), "data").is_frozen()))
+    f2.set_str("snappedNotSame", JsVal.of_bool(snapped.weak_identity_key() != raw_ev.weak_identity_key()))
+    f2.set_str("adoptedFrozen", JsVal.of_bool(gp(adopted, "data").is_frozen()))
+    f2.set_str("badRoleErr", JsVal.of_str(bad_role_err))
+    f2.set_str("prepSameSession", JsVal.of_bool(prep.session.weak_identity_key() == s.weak_identity_key()))
+    f2.set_str("releasedCount", gp(rel_box, "count"))
+    emit_trace(c, 2, "adopt_snapshot_and_preparation", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_append_plugin_records_and_derived_caches() void {
+    var c = "case_2_v02_append_plugin_records_and_derived_caches"
+    var s = Session.create(session_id("s-cache"), JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined()).js_val
+
+    var i0 = JsVal.of_array()
+    i0.arr_push(JsVal.of_str("turn/start"))
+    var d0 = JsVal.of_object()
+    d0.set_str("turn", JsVal.of_int(1))
+    i0.arr_push(d0.move)
+
+    var cfg = JsVal.of_object()
+    cfg.set_str("provider", JsVal.of_str("mock"))
+    cfg.set_str("model", JsVal.of_str("m1"))
+    var h_obj = JsVal.of_object()
+    h_obj.set_str("config", cfg)
+    var d1 = JsVal.of_object()
+    d1.set_str("header", h_obj)
+    d1.set_str("reason", JsVal.of_str("initial"))
+    var i1 = JsVal.of_array()
+    i1.arr_push(JsVal.of_str("request/header"))
+    i1.arr_push(d1.move)
+
+    var d2 = JsVal.of_object()
+    d2.set_str("provider", JsVal.of_str("mock"))
+    d2.set_str("model", JsVal.of_str("m1"))
+    var i2 = JsVal.of_array()
+    i2.arr_push(JsVal.of_str("request/context"))
+    i2.arr_push(d2.move)
+
+    var u_src = JsVal.of_object()
+    u_src.set_str("kind", JsVal.of_str("user"))
+    var u_blk = JsVal.of_object()
+    u_blk.set_str("type", JsVal.of_str("text"))
+    u_blk.set_str("text", JsVal.of_str("hi"))
+    var u_c = JsVal.of_array()
+    u_c.arr_push(u_blk.move)
+    var u_d = JsVal.of_object()
+    u_d.set_str("id", JsVal.of_str("u-1"))
+    u_d.set_str("role", JsVal.of_str("user"))
+    u_d.set_str("source", u_src)
+    u_d.set_str("content", u_c)
+    var u_o = JsVal.of_object()
+    u_o.set_str("surfaceOp", JsVal.of_str("append"))
+    var i3 = JsVal.of_array()
+    i3.arr_push(JsVal.of_str("user/message"))
+    i3.arr_push(u_d.move)
+    i3.arr_push(u_o.move)
+
+    var batch_in = JsVal.of_array()
+    batch_in.arr_push(i0.move)
+    batch_in.arr_push(i1.move)
+    batch_in.arr_push(i2.move)
+    batch_in.arr_push(i3.move)
+    var batch = call_1(gp(s.share(), "append"), s.share(), batch_in)
+
+    var p_data = JsVal.of_object()
+    p_data.set_str("ok", JsVal.of_bool(true))
+    var p_seq = append_plugin_record(s.share(), "plugin:demo/note", p_data)
+    var p_ev = call_1(gp(s.share(), "eventAt"), s.share(), p_seq.share())
+    var p_rec = plugin_record_of(p_ev)
+    var ev0 = call_1(gp(s.share(), "eventAt"), s.share(), session_seq(JsVal.of_int(0)))
+
+    var bad_plugin_err = "DID_NOT_THROW"
+    try {
+        var _bp = append_plugin_record(s.share(), "Bad/Name", JsVal.of_object())
+    } catch m {
+        bad_plugin_err = err_from_catch(m)
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("batchLen", JsVal.of_int(batch.arr_len()))
+    f1.set_str("seqAfter", get_seq(s.share()))
+    f1.set_str("pSeq", p_seq)
+    f1.set_str("pRecType", gp(p_rec.share(), "type"))
+    f1.set_str("pRecOk", gp(gp(p_rec, "data"), "ok"))
+    f1.set_str("nonPluginUndef", JsVal.of_bool(plugin_record_of(ev0).tag() == TAG_UNDEFINED))
+    f1.set_str("badPluginErr", JsVal.of_str(bad_plugin_err))
+    emit_trace(c, 1, "append_batch_and_plugin_record", f1)
+
+    var hdr = call_0(gp(s.share(), "requestHeader"), s.share())
+    var rctx = call_0(gp(s.share(), "requestContext"), s.share())
+    var th = call_0(gp(s.share(), "toolHistory"), s.share())
+    var msgs = call_0(gp(s.share(), "deriveMessages"), s)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("hdrModel", gp(gp(hdr.share(), "config"), "model"))
+    f2.set_str("hdrFrozen", JsVal.of_bool(hdr.is_frozen()))
+    f2.set_str("ctxProvider", gp(rctx, "provider"))
+    f2.set_str("thToolsLen", JsVal.of_int(gp(th, "tools").arr_len()))
+    f2.set_str("derivedLen", JsVal.of_int(msgs.arr_len()))
+    var m0 = msgs.arr_get(0)
+    f2.set_str("derivedFirstId", gp(m0.share(), "id"))
+    f2.set_str("derivedFrozen", JsVal.of_bool(m0.is_frozen()))
+    emit_trace(c, 2, "cached_folds_and_derived_messages", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_store_lifecycle_rollback_and_flush() void {
+    var c = "case_3_v03_store_lifecycle_rollback_and_flush"
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var store = SessionStore.create(ctx).js_val
+    var unentered = call_1(gp(store.share(), "prepare"), store.share(), JsVal.of_str(session_id("unentered")))
+    var unentered_err = "DID_NOT_THROW"
+    try {
+        var td = JsVal.of_object()
+        td.set_str("turn", JsVal.of_int(1))
+        var _ua = call_2(gp(unentered.share(), "append"), unentered, JsVal.of_str("turn/start"), td)
+    } catch m {
+        unentered_err = err_from_catch(m)
+    }
+
+    var events_seen = JsVal.of_array()
+    var on_fn = gp(ctx_js.share(), "on")
+    var _l1 = call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("session/created"), mk_cb("on_created", events_seen.share()))
+    var _l2 = call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("session/disposed"), mk_cb("on_disposed", events_seen.share()))
+    var live = call_1(gp(store.share(), "create"), store.share(), JsVal.of_str(session_id("live-1")))
+    var dup_err = "DID_NOT_THROW"
+    try {
+        var _dl = call_1(gp(store.share(), "create"), store.share(), JsVal.of_str(session_id("live-1")))
+    } catch m {
+        dup_err = err_from_catch(m)
+    }
+    var listed = call_0(gp(store.share(), "list"), store.share())
+    var listed_ids = JsVal.of_array()
+    var li = 0
+    while li < listed.arr_len() {
+        listed_ids.arr_push(gp(listed.arr_get(li), "id"))
+        li = li + 1
+    }
+    var got = call_1(gp(store.share(), "get"), store.share(), JsVal.of_str(session_id("live-1")))
+    var get_ok = got.weak_identity_key() == live.weak_identity_key()
+
+    var ctx_rb = Context.new()
+    var ctx_rb_js = ctx_rb.js_val.share()
+    var store_rb = SessionStore.create(ctx_rb).js_val
+    var rb_flag = JsVal.of_object()
+    rb_flag.set_str("v", JsVal.of_bool(false))
+    var on_rb = gp(ctx_rb_js.share(), "on")
+    var _rl1 = call_2(on_rb.share(), ctx_rb_js.share(), JsVal.of_str("session/disposed"), mk_cb("set_bool", rb_flag.share()))
+    var _rl2 = call_2(on_rb, ctx_rb_js.share(), JsVal.of_str("session/created"), mk_cb("veto_create", JsVal.of_undefined()))
+    var rb_err = "DID_NOT_THROW"
+    try {
+        var _rbs = call_1(gp(store_rb.share(), "create"), store_rb.share(), JsVal.of_str(session_id("rb-1")))
+    } catch m {
+        rb_err = err_from_catch(m)
+    }
+    var rb_present = call_1(gp(store_rb.share(), "get"), store_rb, JsVal.of_str(session_id("rb-1"))).tag() != TAG_UNDEFINED
+
+    var f1 = JsVal.of_object()
+    f1.set_str("unenteredErr", JsVal.of_str(unentered_err))
+    f1.set_str("dupErr", JsVal.of_str(dup_err))
+    f1.set_str("listedIds", listed_ids)
+    f1.set_str("getOk", JsVal.of_bool(get_ok))
+    f1.set_str("rbErr", JsVal.of_str(rb_err))
+    f1.set_str("rbDisposed", gp(rb_flag, "v"))
+    f1.set_str("rbStillPresent", JsVal.of_bool(rb_present))
+    emit_trace(c, 1, "store_lifecycle_and_rollback", f1)
+
+    var p_empty = call_1(gp(store.share(), "flush"), store.share(), live.share())
+    drain_microtasks()
+    var empty_flush = promise_value(p_empty)
+    var settled = JsVal.of_array()
+    var _fl1 = call_2(on_fn.share(), ctx.js_val.share(), JsVal.of_str("session/flush"), mk_cb("flush_fail_1", settled.share()))
+    var _fl2 = call_2(on_fn.share(), ctx.js_val.share(), JsVal.of_str("session/flush"), mk_cb("flush_ok_2", settled.share()))
+    var p_flush = call_1(gp(store.share(), "flush"), store, live.share())
+    drain_microtasks()
+    var flush_err = ""
+    if promise_state(p_flush.share()) == 2 {
+        var rr = promise_reason(p_flush)
+        flush_err = gp(rr, "message").as_str()
+    }
+    var off_ev = call_2(on_fn, ctx.js_val, JsVal.of_str("session/event"), mk_cb("on_event", events_seen.share()))
+    var ts_d = JsVal.of_object()
+    ts_d.set_str("turn", JsVal.of_int(1))
+    var _ap = call_2(gp(live.share(), "append"), live, JsVal.of_str("turn/start"), ts_d)
+    var _oe = call_0(off_ev, JsVal.of_undefined())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("emptyFlush", empty_flush)
+    f2.set_str("settled", settled)
+    f2.set_str("flushErr", JsVal.of_str(flush_err))
+    f2.set_str("eventsSeen", events_seen)
+    f2.set_str("disposedIdBefore", JsVal.of_null())
+    emit_trace(c, 2, "flush_allsettled_and_events", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_fork_errors_and_message_projections() void {
+    var c = "case_4_v04_fork_errors_and_message_projections"
+    var ctx = Context.new()
+    var store = SessionStore.create(ctx).js_val
+    var meta = JsVal.of_object()
+    meta.set_str("cwd", JsVal.of_str("/repo"))
+    meta.set_str("isSeeded", JsVal.of_bool(false))
+    var opts = JsVal.of_object()
+    opts.set_str("meta", meta)
+    var src = call_2(gp(store.share(), "create"), store.share(), JsVal.of_str(session_id("src-1")), opts)
+    var ts_d = JsVal.of_object()
+    ts_d.set_str("turn", JsVal.of_int(1))
+    var _a0 = call_2(gp(src.share(), "append"), src.share(), JsVal.of_str("turn/start"), ts_d)
+    var ss_d = JsVal.of_object()
+    ss_d.set_str("turn", JsVal.of_int(1))
+    ss_d.set_str("step", JsVal.of_int(1))
+    var _a1 = call_2(gp(src.share(), "append"), src.share(), JsVal.of_str("step/start"), ss_d)
+    var forked = call_3(gp(store.share(), "fork"), store.share(), src.share(), session_seq(JsVal.of_int(1)), JsVal.of_str(session_id("child-1")))
+    var detached = Session.create(session_id("src-1"), JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined()).js_val
+
+    var e_nf = JsVal.of_undefined()
+    try { var _f1 = call_1(gp(store.share(), "fork"), store.share(), JsVal.of_str(session_id("ghost"))) } catch m { e_nf = fork_err_info_from_catch(m) }
+    var e_nl = JsVal.of_undefined()
+    try { var _f2 = call_1(gp(store.share(), "fork"), store.share(), detached) } catch m { e_nl = fork_err_info_from_catch(m) }
+    var e_ex = JsVal.of_undefined()
+    try { var _f3 = call_3(gp(store.share(), "fork"), store.share(), src.share(), JsVal.of_undefined(), JsVal.of_str(session_id("child-1"))) } catch m { e_ex = fork_err_info_from_catch(m) }
+    var e_bb = JsVal.of_undefined()
+    try { var _f4 = call_2(gp(store.share(), "fork"), store.share(), src, session_seq(JsVal.of_int(99))) } catch m { e_bb = fork_err_info_from_catch(m) }
+
+    var own_evs = call_0(gp(forked.share(), "ownEvents"), forked.share())
+    var ev2 = call_1(gp(forked.share(), "eventAt"), forked.share(), session_seq(JsVal.of_int(2)))
+    var ev4 = call_1(gp(forked.share(), "eventAt"), forked.share(), session_seq(JsVal.of_int(4)))
+    var f1 = JsVal.of_object()
+    f1.set_str("forkedInh", gp(forked.share(), "inheritedEventCount"))
+    f1.set_str("forkedSeq", get_seq(forked.share()))
+    f1.set_str("forkedOwnCount", JsVal.of_int(own_evs.arr_len()))
+    f1.set_str("isOwn0", call_1(gp(forked.share(), "isOwnSeq"), forked.share(), session_seq(JsVal.of_int(0))))
+    f1.set_str("isOwn2", call_1(gp(forked.share(), "isOwnSeq"), forked, session_seq(JsVal.of_int(2))))
+    f1.set_str("forkedEndSeedType", gp(ev2, "type"))
+    f1.set_str("forkedTurnEndReason", gp(gp(gp(ev4, "data"), "reason"), "kind"))
+    f1.set_str("eNotFound", e_nf)
+    f1.set_str("eNotLive", e_nl)
+    f1.set_str("eExists", e_ex)
+    f1.set_str("eBadBnd", e_bb)
+    emit_trace(c, 1, "fork_open_turn_and_errors", f1)
+
+    var proj = JsVal.of_object()
+    proj.set_str("type", JsVal.of_str("image/offload"))
+    proj.set_str("project", mk_cb("empty_proj", JsVal.of_undefined()))
+    var off_proj = call_1(gp(store.share(), "registerMessageProjection"), store.share(), proj.share())
+    var dup_proj_err = "DID_NOT_THROW"
+    try {
+        var _dp = call_1(gp(store.share(), "registerMessageProjection"), store.share(), proj)
+    } catch m {
+        dup_proj_err = err_from_catch(m)
+    }
+    var len_with = gp(store.share(), "messageProjections").arr_len()
+    var _op = call_0(off_proj, JsVal.of_undefined())
+    drain_microtasks()
+    var len_after = gp(store, "messageProjections").arr_len()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("dupProjErr", JsVal.of_str(dup_proj_err))
+    f2.set_str("lenWithProj", JsVal.of_int(len_with))
+    f2.set_str("lenAfterDispose", JsVal.of_int(len_after))
+    emit_trace(c, 2, "register_message_projection", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() {
+    case_1_v01_session_create_restore_and_preparation()
+    case_2_v02_append_plugin_records_and_derived_caches()
+    case_3_v03_store_lifecycle_rollback_and_flush()
+    case_4_v04_fork_errors_and_message_projections()
+    say("ALL_SPEC_PASS|4")
+}
