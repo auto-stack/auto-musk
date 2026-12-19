@@ -147,7 +147,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 
 | 计划 | 范围 | 签收条件 | 草案状态 |
 |---|---|---|---|
-| [PLAN-055](../plans/055-dsh-agent-core.md) · `@deepseek-ai/dsh-agent` 类型、消费统计、归档准入、派发器、边界投影与模型选择（第 1/2 片） | `packages/core/agent/src/{types,runtime-types,archive-admission,consumed-work,dispatch,projection,model-selection}.ts`（7/8 文件；前置 `010`, `022`, `027`, `036`, `043`, `048`, `052`, `053`） | `installTurnArchiveAdmission`、`foldConsumedWork`、`agentCarrier`/`agentEvents`/`emitAgentEvent`/`assembleContextFor`、`turnBoundaryProjectionDefinition`、`modelSelectionProjectionDefinition`、`AgentModel`、`installModelSelection` 与 3 份 Vitest 全绿 | 进行中 |
+| [PLAN-055](../plans/archived/055-dsh-agent-core.md) · `@deepseek-ai/dsh-agent` 类型、消费统计、归档准入、派发器、边界投影与模型选择（第 1/2 片） | `packages/core/agent/src/{types,runtime-types,archive-admission,consumed-work,dispatch,projection,model-selection}.ts`（7/8 文件；前置 `010`, `022`, `027`, `034`, `036`, `043`, `046`, `048`, `052`, `053`） | `installTurnArchiveAdmission`、`foldConsumedWork`、`agentCarrier`/`agentEvents`/`emitAgentEvent`/`assembleContextFor`、`turnBoundaryProjectionDefinition`、`modelSelectionProjectionDefinition`、`AgentModel`、`installModelSelection` 与 3 份 Vitest 合计 `22/22` 全绿 | 已完成（[交付报告](../reports/055-dsh-agent-core.md) · [复审](../reviews/055-dsh-agent-core.md) · [model-selection](../../upstream/maps/packages/core/agent/src/model-selection.toml) / [dispatch](../../upstream/maps/packages/core/agent/src/dispatch.toml) / [consumed-work](../../upstream/maps/packages/core/agent/src/consumed-work.toml) / [archive-admission](../../upstream/maps/packages/core/agent/src/archive-admission.toml) / [projection](../../upstream/maps/packages/core/agent/src/projection.toml)） |
 
 ## 依赖驱动的后续批次
 
