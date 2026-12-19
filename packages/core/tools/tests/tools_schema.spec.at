@@ -1,0 +1,568 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/tools-schema.ts` (PLAN-057).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_tools.error_codes.APPROVAL_CANCELLED
+use dsh_tools.error_codes.APPROVAL_ERROR_NAME
+use dsh_tools.error_codes.APPROVAL_REJECTED
+use dsh_tools.error_codes.APPROVAL_UNAVAILABLE
+use dsh_tools.error_codes.TOOL_CONTEXT_UNAVAILABLE
+use dsh_tools.contracts.RUN_CODE_NAME
+use dsh_tools.contracts.TOOL_ABORTED
+use dsh_tools.contracts.TOOL_ABORTED_BEFORE_DISPATCH
+use dsh_tools.contracts.create_tool_activation_error
+use dsh_tools.contracts.create_tool_context_unavailable_error
+use dsh_tools.contracts.create_tool_not_found_error
+use dsh_tools.contracts.create_tool_output_error
+use dsh_tools.executor.create_tool_batch_execution_error
+use dsh_tools.executor.create_tool_executor_unavailable_error
+use dsh_tools.json_schema.assert_object_json_schema
+use dsh_tools.json_schema.assert_supported_json_schema
+use dsh_tools.json_schema.is_json_schema_record
+use dsh_tools.json_schema.is_plain_json_array
+use dsh_tools.json_schema.is_plain_json_record
+use dsh_tools.json_schema.validate_json_schema_value
+use dsh_tools.schema.define_tool
+use dsh_tools.schema.parameter_schema_spec_to_json_schema
+use dsh_tools.schema.project_tool_schema
+use dsh_tools.schema.validate_args
+use dsh_tools.schema.value_schema_spec_to_json_schema
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn await_p(p JsVal) JsVal {
+    var p2 = promise_then(p, JsVal.of_undefined(), JsVal.of_undefined())
+    drain_microtasks()
+    return promise_value(p2)
+}
+
+fn err_info_of(err JsVal) JsVal {
+    var out = JsVal.of_object()
+    var name_v = gp(err.share(), "name")
+    if name_v.tag() == TAG_STR { out.set_str("name", name_v) }
+    else { out.set_str("name", JsVal.of_str("Error")) }
+    var code_v = gp(err.share(), "code")
+    if code_v.tag() == TAG_STR { out.set_str("code", code_v) }
+    else { out.set_str("code", JsVal.of_null()) }
+    var msg_v = gp(err.share(), "message")
+    if msg_v.tag() == TAG_STR { out.set_str("message", msg_v) }
+    else { out.set_str("message", JsVal.of_str("")) }
+    var viol_v = gp(err, "violations")
+    if viol_v.tag() == TAG_ARRAY { out.set_str("violations", viol_v) }
+    else { out.set_str("violations", JsVal.of_null()) }
+    return out
+}
+
+fn none_err_info() JsVal {
+    var out = JsVal.of_object()
+    out.set_str("name", JsVal.of_str("NONE"))
+    out.set_str("code", JsVal.of_null())
+    out.set_str("message", JsVal.of_str("DID_NOT_THROW"))
+    out.set_str("violations", JsVal.of_null())
+    return out
+}
+
+fn await_err_info(p JsVal) JsVal {
+    var p2 = promise_then(p, JsVal.of_undefined(), JsVal.of_undefined())
+    drain_microtasks()
+    if promise_state(p2.share()) != 2 {
+        return none_err_info()
+    }
+    return err_info_of(promise_reason(p2))
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    say("TRACE|" + js_json_stringify(rec))
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 2, false, JsVal.of_undefined(), SpecCb { op: op, state: state })
+}
+
+fn spec_dispatch(op Str, _state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "render_text" {
+        var val = arg_at(args, 1)
+        var b = JsVal.of_object()
+        b.set_str("type", JsVal.of_str("text"))
+        b.set_str("text", val)
+        var arr = JsVal.of_array()
+        arr.arr_push(b)
+        return arr
+    }
+    if op == "render_empty" {
+        return JsVal.of_array()
+    }
+    if op == "conc_safe" {
+        var a = arg_at(args, 0)
+        return JsVal.of_bool(gp(a, "text").as_str().len() < 10)
+    }
+    if op == "present_call" {
+        var a = arg_at(args, 0)
+        var out = JsVal.of_object()
+        out.set_str("card", JsVal.of_str("generic"))
+        out.set_str("title", gp(a, "text"))
+        return out
+    }
+    if op == "exec_echo" {
+        var a = arg_at(args, 0)
+        var s = gp(a, "text").as_str()
+        if s == "hi" {
+            return promise_resolve(JsVal.of_str("HI"))
+        }
+        return promise_resolve(JsVal.of_str(s))
+    }
+    if op == "exec_null" {
+        return promise_resolve(JsVal.of_null())
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb {
+            op: .op.clone(),
+            state: .state.share()
+        }
+        return c
+    }
+}
+
+fn case_1_v01_error_codes_contracts_and_executor_errors() void {
+    var c = "case_1_v01_error_codes_contracts_and_executor_errors"
+    var f1 = JsVal.of_object()
+    f1.set_str("approvalErrorName", JsVal.of_str(APPROVAL_ERROR_NAME))
+    f1.set_str("approvalRejected", JsVal.of_str(APPROVAL_REJECTED))
+    f1.set_str("approvalCancelled", JsVal.of_str(APPROVAL_CANCELLED))
+    f1.set_str("approvalUnavailable", JsVal.of_str(APPROVAL_UNAVAILABLE))
+    f1.set_str("toolContextUnavailable", JsVal.of_str(TOOL_CONTEXT_UNAVAILABLE))
+    f1.set_str("runCodeName", JsVal.of_str(RUN_CODE_NAME))
+    f1.set_str("toolAborted", JsVal.of_str(TOOL_ABORTED))
+    f1.set_str("toolAbortedBeforeDispatch", JsVal.of_str(TOOL_ABORTED_BEFORE_DISPATCH))
+    emit_trace(c, 1, "error_code_constants", f1)
+
+    var e_act = create_tool_activation_error("grep", new_error_with_stack("boom", ""))
+    var e_nf1 = create_tool_not_found_error("missing", JsVal.of_undefined())
+    var e_nf2 = create_tool_not_found_error("hidden", JsVal.of_str("use run_code"))
+    var ctx_opts = JsVal.of_object()
+    ctx_opts.set_str("cause", new_error_with_stack("no-agent", ""))
+    var e_ctx = create_tool_context_unavailable_error("need agent", ctx_opts)
+    var viols = JsVal.of_array()
+    viols.arr_push(JsVal.of_str("bad type"))
+    viols.arr_push(JsVal.of_str("missing x"))
+    var e_out = create_tool_output_error("calc", viols)
+    var partial = JsVal.of_object()
+    partial.set_str("results", JsVal.of_array())
+    partial.set_str("additionalContexts", JsVal.of_array())
+    partial.set_str("concluded", JsVal.of_bool(false))
+    var e_batch = create_tool_batch_execution_error(new_error_with_stack("inner", ""), partial)
+    var e_exec = create_tool_executor_unavailable_error()
+
+    var o_act = JsVal.of_object()
+    o_act.set_str("name", gp(e_act.share(), "name"))
+    o_act.set_str("code", gp(e_act.share(), "code"))
+    o_act.set_str("msg", gp(e_act.share(), "message"))
+    o_act.set_str("hasCause", JsVal.of_bool(!is_nullable(gp(e_act, "cause"))))
+
+    var o_nf1 = JsVal.of_object()
+    o_nf1.set_str("name", gp(e_nf1.share(), "name"))
+    o_nf1.set_str("code", gp(e_nf1.share(), "code"))
+    o_nf1.set_str("msg", gp(e_nf1, "message"))
+
+    var o_nf2 = JsVal.of_object()
+    o_nf2.set_str("name", gp(e_nf2.share(), "name"))
+    o_nf2.set_str("code", gp(e_nf2.share(), "code"))
+    o_nf2.set_str("msg", gp(e_nf2, "message"))
+
+    var o_ctx = JsVal.of_object()
+    o_ctx.set_str("name", gp(e_ctx.share(), "name"))
+    o_ctx.set_str("code", gp(e_ctx.share(), "code"))
+    o_ctx.set_str("msg", gp(e_ctx.share(), "message"))
+    o_ctx.set_str("hasCause", JsVal.of_bool(!is_nullable(gp(e_ctx, "cause"))))
+
+    var o_out = JsVal.of_object()
+    o_out.set_str("name", gp(e_out.share(), "name"))
+    o_out.set_str("code", gp(e_out.share(), "code"))
+    o_out.set_str("msg", gp(e_out.share(), "message"))
+    o_out.set_str("violations", gp(e_out, "violations"))
+
+    var o_batch = JsVal.of_object()
+    o_batch.set_str("name", gp(e_batch.share(), "name"))
+    o_batch.set_str("msg", gp(e_batch.share(), "message"))
+    o_batch.set_str("hasCause", JsVal.of_bool(!is_nullable(gp(e_batch.share(), "cause"))))
+    o_batch.set_str("concluded", gp(gp(e_batch, "partial"), "concluded"))
+
+    var o_exec = JsVal.of_object()
+    o_exec.set_str("name", gp(e_exec.share(), "name"))
+    o_exec.set_str("code", gp(e_exec.share(), "code"))
+    o_exec.set_str("msg", gp(e_exec, "message"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("act", o_act)
+    f2.set_str("nf1", o_nf1)
+    f2.set_str("nf2", o_nf2)
+    f2.set_str("ctx", o_ctx)
+    f2.set_str("out", o_out)
+    f2.set_str("batch", o_batch)
+    f2.set_str("exec", o_exec)
+    emit_trace(c, 2, "error_classes", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_json_schema_subset_and_record_guards() void {
+    var c = "case_2_v02_json_schema_subset_and_record_guards"
+    var plain_a = JsVal.of_object()
+    plain_a.set_str("a", JsVal.of_int(1))
+    var null_proto = JsVal.of_object_null_proto()
+    null_proto.set_str("type", JsVal.of_str("string"))
+    var with_hidden = JsVal.of_object()
+    with_hidden.set_str("type", JsVal.of_str("string"))
+    var _hd = define_data_descriptor(with_hidden.share(), JsKey.str("hidden"), JsVal.of_int(1), true, false, true)
+    var ok_arr = JsVal.of_array()
+    ok_arr.arr_push(JsVal.of_int(1))
+    ok_arr.arr_push(JsVal.of_int(2))
+    ok_arr.arr_push(JsVal.of_int(3))
+    var sparse = JsVal.of_sparse_array(3)
+    sparse.arr_set(0, JsVal.of_int(1))
+    sparse.arr_set(2, JsVal.of_int(3))
+
+    var s_rec = JsVal.of_object()
+    s_rec.set_str("type", JsVal.of_str("string"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("plainObj", JsVal.of_bool(is_plain_json_record(plain_a)))
+    f1.set_str("plainNullProto", JsVal.of_bool(is_plain_json_record(null_proto)))
+    f1.set_str("plainArr", JsVal.of_bool(is_plain_json_record(JsVal.of_array())))
+    f1.set_str("schemaRecOk", JsVal.of_bool(is_json_schema_record(s_rec)))
+    f1.set_str("schemaRecHidden", JsVal.of_bool(is_json_schema_record(with_hidden)))
+    f1.set_str("plainJsonArrOk", JsVal.of_bool(is_plain_json_array(ok_arr)))
+    f1.set_str("plainJsonArrSparse", JsVal.of_bool(is_plain_json_array(sparse)))
+    emit_trace(c, 1, "record_and_array_guards", f1)
+
+    var ok_schema = JsVal.of_object()
+    ok_schema.set_str("type", JsVal.of_str("object"))
+    var ok_props = JsVal.of_object()
+    var ok_a = JsVal.of_object()
+    ok_a.set_str("type", JsVal.of_str("string"))
+    ok_props.set_str("a", ok_a)
+    ok_schema.set_str("properties", ok_props)
+    var ok_req = JsVal.of_array()
+    ok_req.arr_push(JsVal.of_str("a"))
+    ok_schema.set_str("required", ok_req)
+    ok_schema.set_str("additionalProperties", JsVal.of_bool(false))
+    var ok_info = none_err_info()
+    try { assert_object_json_schema(ok_schema) } catch m { ok_info = err_info_of(take_thrown_val(m)) }
+
+    var str_schema = JsVal.of_object()
+    str_schema.set_str("type", JsVal.of_str("string"))
+    var non_obj = none_err_info()
+    try { assert_object_json_schema(str_schema) } catch m { non_obj = err_info_of(take_thrown_val(m)) }
+
+    var both = JsVal.of_object()
+    both.set_str("type", JsVal.of_str("string"))
+    var oo = JsVal.of_array()
+    var b1 = JsVal.of_object()
+    b1.set_str("type", JsVal.of_str("string"))
+    var b2 = JsVal.of_object()
+    b2.set_str("type", JsVal.of_str("number"))
+    oo.arr_push(b1)
+    oo.arr_push(b2)
+    both.set_str("oneOf", oo)
+    var bad_both = none_err_info()
+    try { assert_supported_json_schema(both) } catch m { bad_both = err_info_of(take_thrown_val(m)) }
+
+    var bad_enum_s = JsVal.of_object()
+    bad_enum_s.set_str("type", JsVal.of_str("integer"))
+    var be = JsVal.of_array()
+    be.arr_push(JsVal.of_int(1))
+    be.arr_push(JsVal.of_float(1.5d))
+    bad_enum_s.set_str("enum", be)
+    bad_enum_s.set_str("const", JsVal.of_int(2))
+    var bad_enum = none_err_info()
+    try { assert_supported_json_schema(bad_enum_s) } catch m { bad_enum = err_info_of(take_thrown_val(m)) }
+
+    var bad_req_s = JsVal.of_object()
+    bad_req_s.set_str("type", JsVal.of_str("object"))
+    var brp = JsVal.of_object()
+    var bra = JsVal.of_object()
+    bra.set_str("type", JsVal.of_str("string"))
+    brp.set_str("a", bra)
+    bad_req_s.set_str("properties", brp)
+    var brr = JsVal.of_array()
+    brr.arr_push(JsVal.of_str("missing"))
+    bad_req_s.set_str("required", brr)
+    var bad_req = none_err_info()
+    try { assert_supported_json_schema(bad_req_s) } catch m { bad_req = err_info_of(take_thrown_val(m)) }
+
+    var circ = JsVal.of_object()
+    circ.set_str("type", JsVal.of_str("object"))
+    var cp = JsVal.of_object()
+    cp.set_str("self", circ.share())
+    circ.set_str("properties", cp)
+    var bad_circ = none_err_info()
+    try { assert_supported_json_schema(circ) } catch m { bad_circ = err_info_of(take_thrown_val(m)) }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("okObjName", gp(ok_info, "name"))
+    f2.set_str("nonObjRoot", non_obj)
+    f2.set_str("badBoth", bad_both)
+    f2.set_str("badEnum", bad_enum)
+    f2.set_str("badReq", bad_req)
+    f2.set_str("badCirc", bad_circ)
+    emit_trace(c, 2, "assert_subset_and_violations", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_json_schema_value_validation_and_oneof() void {
+    var c = "case_3_v03_json_schema_value_validation_and_oneof"
+    var os = JsVal.of_object()
+    os.set_str("type", JsVal.of_str("object"))
+    var props = JsVal.of_object()
+    var np = JsVal.of_object()
+    np.set_str("type", JsVal.of_str("string"))
+    var ne = JsVal.of_array()
+    ne.arr_push(JsVal.of_str("alpha"))
+    ne.arr_push(JsVal.of_str("beta"))
+    np.set_str("enum", ne)
+    props.set_str("name", np)
+    var cp = JsVal.of_object()
+    cp.set_str("type", JsVal.of_str("integer"))
+    props.set_str("count", cp)
+    var rp = JsVal.of_object()
+    rp.set_str("type", JsVal.of_str("number"))
+    props.set_str("ratio", rp)
+    os.set_str("properties", props)
+    var req = JsVal.of_array()
+    req.arr_push(JsVal.of_str("name"))
+    os.set_str("required", req)
+    os.set_str("additionalProperties", JsVal.of_bool(false))
+
+    var val_ok = JsVal.of_object()
+    val_ok.set_str("name", JsVal.of_str("alpha"))
+    val_ok.set_str("count", JsVal.of_int(3))
+    val_ok.set_str("ratio", JsVal.of_float(1.5d))
+    var val_bad = JsVal.of_object()
+    val_bad.set_str("name", JsVal.of_str("gamma"))
+    val_bad.set_str("count", JsVal.of_float(2.5d))
+    val_bad.set_str("ratio", JsVal.of_neg_zero())
+    val_bad.set_str("extra", JsVal.of_bool(true))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("vOk", validate_json_schema_value(os.share(), val_ok, "val"))
+    f1.set_str("vBad", validate_json_schema_value(os.share(), val_bad, "val"))
+    f1.set_str("vMiss", validate_json_schema_value(os, JsVal.of_object(), ""))
+    emit_trace(c, 1, "object_and_scalar_validation", f1)
+
+    var us = JsVal.of_object()
+    var uo = JsVal.of_array()
+    var u1 = JsVal.of_object()
+    u1.set_str("type", JsVal.of_str("string"))
+    var u2 = JsVal.of_object()
+    u2.set_str("type", JsVal.of_str("number"))
+    uo.arr_push(u1)
+    uo.arr_push(u2)
+    us.set_str("oneOf", uo)
+
+    var ov = JsVal.of_object()
+    var ovo = JsVal.of_array()
+    var o1 = JsVal.of_object()
+    o1.set_str("type", JsVal.of_str("number"))
+    var o2 = JsVal.of_object()
+    o2.set_str("type", JsVal.of_str("integer"))
+    ovo.arr_push(o1)
+    ovo.arr_push(o2)
+    ov.set_str("oneOf", ovo)
+
+    var as_obj = JsVal.of_object()
+    as_obj.set_str("type", JsVal.of_str("array"))
+    var items = JsVal.of_object()
+    items.set_str("type", JsVal.of_str("string"))
+    items.set_str("const", JsVal.of_str("ok"))
+    as_obj.set_str("items", items)
+    var ab = JsVal.of_array()
+    ab.arr_push(JsVal.of_str("ok"))
+    ab.arr_push(JsVal.of_str("no"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("uMatch1", validate_json_schema_value(us.share(), JsVal.of_str("hi"), "u"))
+    f2.set_str("uMatch0", validate_json_schema_value(us, JsVal.of_bool(true), "u"))
+    f2.set_str("uMatch2", validate_json_schema_value(ov, JsVal.of_int(4), "u"))
+    f2.set_str("aBad", validate_json_schema_value(as_obj, ab, "arr"))
+    emit_trace(c, 2, "oneof_and_array_validation", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_schema_dsl_validate_args_and_define_tool() void {
+    var c = "case_4_v04_schema_dsl_validate_args_and_define_tool"
+    var vs = JsVal.of_object()
+    vs.set_str("type", JsVal.of_str("array"))
+    var vi = JsVal.of_object()
+    vi.set_str("type", JsVal.of_str("json"))
+    vs.set_str("items", vi)
+    var val_schema = value_schema_spec_to_json_schema(vs)
+
+    var ps = JsVal.of_object()
+    var pq = JsVal.of_object()
+    pq.set_str("type", JsVal.of_str("string"))
+    pq.set_str("required", JsVal.of_bool(true))
+    pq.set_str("description", JsVal.of_str("search text"))
+    ps.set_str("query", pq)
+    var pl = JsVal.of_object()
+    pl.set_str("type", JsVal.of_str("integer"))
+    ps.set_str("limit", pl)
+    var param_schema = parameter_schema_spec_to_json_schema(ps)
+
+    var bad_dsl = JsVal.of_object()
+    bad_dsl.set_str("type", JsVal.of_str("object"))
+    var dsl_err = none_err_info()
+    try { var _x = value_schema_spec_to_json_schema(bad_dsl) } catch m { dsl_err = err_info_of(take_thrown_val(m)) }
+
+    var va_spec = JsVal.of_object()
+    var va_q = JsVal.of_object()
+    va_q.set_str("type", JsVal.of_str("string"))
+    va_q.set_str("required", JsVal.of_bool(true))
+    va_spec.set_str("query", va_q)
+    var bad_a = JsVal.of_object()
+    bad_a.set_str("query", JsVal.of_int(123))
+    var ok_a = JsVal.of_object()
+    ok_a.set_str("query", JsVal.of_str("hello"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("valSchema", val_schema)
+    f1.set_str("paramSchema", param_schema)
+    f1.set_str("dslErr", dsl_err)
+    f1.set_str("argErrs", validate_args(va_spec.share(), bad_a))
+    f1.set_str("argOk", validate_args(va_spec, ok_a))
+    emit_trace(c, 1, "compile_dsl_and_validate_args", f1)
+
+    var t_params = JsVal.of_object()
+    var tp_t = JsVal.of_object()
+    tp_t.set_str("type", JsVal.of_str("string"))
+    tp_t.set_str("required", JsVal.of_bool(true))
+    t_params.set_str("text", tp_t)
+    var t_out = JsVal.of_object()
+    var t_os = JsVal.of_object()
+    t_os.set_str("type", JsVal.of_str("string"))
+    t_out.set_str("schema", t_os)
+    t_out.set_str("render", mk_cb("render_text", JsVal.of_object()))
+    var topt = JsVal.of_object()
+    topt.set_str("name", JsVal.of_str("echo"))
+    topt.set_str("description", JsVal.of_str("Echo text"))
+    topt.set_str("deferLoading", JsVal.of_bool(true))
+    topt.set_str("timeoutMs", JsVal.of_int(500))
+    topt.set_str("parameters", t_params)
+    topt.set_str("output", t_out)
+    topt.set_str("isConcurrencySafe", mk_cb("conc_safe", JsVal.of_object()))
+    topt.set_str("presentCall", mk_cb("present_call", JsVal.of_object()))
+    topt.set_str("execute", mk_cb("exec_echo", JsVal.of_object()))
+    var tool = define_tool(topt)
+
+    var b_out = JsVal.of_object()
+    var b_os = JsVal.of_object()
+    b_os.set_str("type", JsVal.of_str("null"))
+    b_out.set_str("schema", b_os)
+    b_out.set_str("render", mk_cb("render_empty", JsVal.of_object()))
+    var bopt = JsVal.of_object()
+    bopt.set_str("name", JsVal.of_str("bad"))
+    bopt.set_str("description", JsVal.of_str("bad"))
+    bopt.set_str("timeoutMs", JsVal.of_int(-1))
+    bopt.set_str("parameters", JsVal.of_object())
+    bopt.set_str("output", b_out)
+    bopt.set_str("execute", mk_cb("exec_null", JsVal.of_object()))
+    var bad_to = none_err_info()
+    try { var _bt = define_tool(bopt) } catch m { bad_to = err_info_of(take_thrown_val(m)) }
+
+    var ex_ok_a = JsVal.of_object()
+    ex_ok_a.set_str("text", JsVal.of_str("hi"))
+    var ex_ok = await_p(call_2(gp(tool.share(), "execute"), tool.share(), ex_ok_a, JsVal.of_object()))
+
+    var ex_bad_a = JsVal.of_object()
+    ex_bad_a.set_str("text", JsVal.of_int(42))
+    var ex_err = await_err_info(call_2(gp(tool.share(), "execute"), tool.share(), ex_bad_a.share(), JsVal.of_object()))
+    var safe_bad = call_1(gp(tool.share(), "isConcurrencySafe"), tool.share(), ex_bad_a.share())
+    var view_bad = call_1(gp(tool.share(), "presentCall"), tool.share(), ex_bad_a).tag() == TAG_UNDEFINED
+    var projected = project_tool_schema(tool.share(), true)
+    var detached = gp(projected.share(), "parameters").weak_identity_key() != gp(tool, "parameters").weak_identity_key()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("badTimeout", bad_to)
+    f2.set_str("execOk", ex_ok)
+    f2.set_str("execErr", ex_err)
+    f2.set_str("safeBad", safe_bad)
+    f2.set_str("viewBad", JsVal.of_bool(view_bad))
+    f2.set_str("projected", projected)
+    f2.set_str("detached", JsVal.of_bool(detached))
+    emit_trace(c, 2, "define_tool_and_project_schema", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_error_codes_contracts_and_executor_errors()
+    case_2_v02_json_schema_subset_and_record_guards()
+    case_3_v03_json_schema_value_validation_and_oneof()
+    case_4_v04_schema_dsl_validate_args_and_define_tool()
+    say("ALL_SPEC_PASS|4")
+    return 0
+}

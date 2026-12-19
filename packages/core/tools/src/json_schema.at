@@ -1,0 +1,887 @@
+// Pure Auto `@deepseek-ai/dsh-tools/json-schema` mirrored from
+// `packages/core/tools/src/json-schema.ts`
+// (blob c064fb294c7bb6349befc825699e3dc841766d30) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use util_values.index.is_json_value
+use dsh_llm.index.js_new_harness_error
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-23`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_HOLE int = 12
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+const OBJ_PLAIN int = 0
+
+/// Type marker for `JsonSchemaScalar`.
+pub type JsonSchemaScalar { pub tag int }
+/// Type marker for `JsonSchemaType`.
+pub type JsonSchemaType { pub value Str }
+/// Type marker for `JsonSchemaNode`.
+pub type JsonSchemaNode { pub tag int }
+/// Type marker for `ObjectJsonSchema`.
+pub type ObjectJsonSchema { pub tag int }
+
+fn js_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn js_join_str_arr(arr JsVal, sep Str) Str {
+    var out = ""
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        if i > 0 { out = out + sep }
+        var item = arr.arr_get(i)
+        if item.tag() == TAG_STR {
+            out = out + item.as_str()
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn js_str_list_has(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn js_int_list_has(xs List<int>, target int) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Construct `JsonSchemaError` extending `HarnessError`.
+pub fn create_json_schema_error(violations JsVal) JsVal {
+    var joined = js_join_str_arr(violations.share(), "; ")
+    var err = js_new_harness_error("unsupported JSON schema: " + joined, "UNSUPPORTED_SCHEMA", JsVal.of_undefined())
+    err.set_str("name", JsVal.of_str("JsonSchemaError"))
+    err.set_str("violations", violations)
+    return err
+}
+
+fn js_is_constraint_kw(k Str) bool {
+    return k == "type" || k == "oneOf" || k == "properties" || k == "required" || k == "additionalProperties" || k == "items" || k == "enum" || k == "const"
+}
+
+fn js_is_annotation_kw(k Str) bool {
+    return k == "description" || k == "title" || k == "default" || k == "examples"
+}
+
+fn js_is_schema_type(s Str) bool {
+    return s == "object" || s == "array" || s == "string" || s == "number" || s == "integer" || s == "boolean" || s == "null"
+}
+
+fn js_is_one_of_sibling(k Str) bool {
+    return k == "properties" || k == "required" || k == "additionalProperties" || k == "items" || k == "enum" || k == "const"
+}
+
+fn js_allowed_for_type(key Str, schema_type Str) bool {
+    if key == "properties" || key == "required" || key == "additionalProperties" {
+        return schema_type == "object"
+    }
+    if key == "items" {
+        return schema_type == "array"
+    }
+    if key == "enum" || key == "const" {
+        return schema_type == "string" || schema_type == "number" || schema_type == "integer" || schema_type == "boolean" || schema_type == "null"
+    }
+    return true
+}
+
+/// Test for a realm-agnostic plain JSON record (`isPlainJsonRecord`).
+pub fn is_plain_json_record(value JsVal) bool {
+    if value.tag() != TAG_OBJECT {
+        return false
+    }
+    if value.obj_kind() != OBJ_PLAIN {
+        return false
+    }
+    var pr = value.get_proto()
+    var pt = pr.tag()
+    return pt == TAG_UNDEFINED || pt == TAG_NULL
+}
+
+/// Test for an ordinary schema record whose keys survive JSON projection (`isJsonSchemaRecord`).
+pub fn is_json_schema_record(value JsVal) bool {
+    if !is_plain_json_record(value.share()) {
+        return false
+    }
+    var all_keys = value.own_keys()
+    var enum_str_keys = value.own_enumerable_string_keys()
+    return all_keys.len() == enum_str_keys.len()
+}
+
+/// Test for a dense ordinary array with no JSON-invisible decorations (`isPlainJsonArray`).
+pub fn is_plain_json_array(value JsVal) bool {
+    var t = value.tag()
+    if t != TAG_ARRAY && t != TAG_FROZEN_ARRAY {
+        return false
+    }
+    var pr = value.get_proto()
+    var pt = pr.tag()
+    if pt != TAG_UNDEFINED && pt != TAG_NULL {
+        return false
+    }
+    if value.own_keys().len() != 0 {
+        return false
+    }
+    var n = value.arr_len()
+    var i = 0
+    while i < n {
+        if value.arr_get_raw_slot(i).tag() == TAG_HOLE {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn js_is_json_number(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || (f - f) != 0.0d {
+            return false
+        }
+        return true
+    }
+    return false
+}
+
+fn js_is_integer_value(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || (f - f) != 0.0d {
+            return false
+        }
+        if f >= 4503599627370496.0d || f <= -4503599627370496.0d {
+            return true
+        }
+        return f.to(i64).to(f64) == f
+    }
+    return false
+}
+
+fn js_scalar_matches(schema_type Str, v JsVal) bool {
+    var t = v.tag()
+    if schema_type == "string" { return t == TAG_STR }
+    if schema_type == "number" { return js_is_json_number(v) }
+    if schema_type == "integer" { return js_is_integer_value(v) }
+    if schema_type == "boolean" { return t == TAG_BOOL }
+    if schema_type == "null" { return t == TAG_NULL }
+    return false
+}
+
+fn js_scalar_eq(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == TAG_NULL && tb == TAG_NULL { return true }
+    if ta == TAG_BOOL && tb == TAG_BOOL { return a.as_bool() == b.as_bool() }
+    if ta == TAG_STR && tb == TAG_STR { return a.as_str() == b.as_str() }
+    if (ta == TAG_INT || ta == TAG_FLOAT || ta == TAG_NEG_ZERO) && (tb == TAG_INT || tb == TAG_FLOAT || tb == TAG_NEG_ZERO) {
+        var fa = 0.0d
+        if ta == TAG_INT { fa = a.as_int().to(f64) }
+        else if ta == TAG_FLOAT { fa = a.as_f64() }
+        var fb = 0.0d
+        if tb == TAG_INT { fb = b.as_int().to(f64) }
+        else if tb == TAG_FLOAT { fb = b.as_f64() }
+        return fa == fb
+    }
+    return false
+}
+
+fn js_arr_includes_scalar(arr JsVal, target JsVal) bool {
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        if js_scalar_eq(arr.arr_get(i), target.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn js_safely_is_json_value(v JsVal) bool {
+    var ok = false
+    try {
+        ok = is_json_value(v)
+    } catch m {
+        var _e = take_thrown_val(m)
+        ok = false
+    }
+    return ok
+}
+
+fn js_diag_path(path Str) Str {
+    if path == "" {
+        return "arguments"
+    }
+    return path
+}
+
+fn js_prop_path(path Str, key Str) Str {
+    if path == "" {
+        return key
+    }
+    return path + "." + key
+}
+
+fn js_lossless_violation(path Str) JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("\"" + js_diag_path(path) + "\" must be a lossless JSON value"))
+    return out
+}
+
+fn js_push_str(arr JsVal, s Str) void {
+    arr.arr_push(JsVal.of_str(s))
+}
+
+fn js_append_violations(dst JsVal, src JsVal) void {
+    var n = src.arr_len()
+    var i = 0
+    while i < n {
+        dst.arr_push(src.arr_get(i))
+        i = i + 1
+    }
+}
+
+fn js_check_object_schema_tail(node JsVal, path Str, properties JsVal, violations JsVal) void {
+    if node.has_own(JsKey.str("required")) {
+        var req = js_gp(node.share(), "required")
+        var req_ok = is_plain_json_array(req.share())
+        if req_ok {
+            var ri = 0
+            while ri < req.arr_len() {
+                if req.arr_get(ri).tag() != TAG_STR {
+                    req_ok = false
+                    break
+                }
+                ri = ri + 1
+            }
+        }
+        if !req_ok {
+            js_push_str(violations.share(), path.clone() + ".required must be an array of strings")
+        } else {
+            var has_declared = is_json_schema_record(properties.share())
+            var ri2 = 0
+            while ri2 < req.arr_len() {
+                var key = req.arr_get(ri2).as_str()
+                var in_props = false
+                if has_declared {
+                    in_props = properties.has_own(JsKey.str(key.clone()))
+                }
+                if !in_props {
+                    js_push_str(violations.share(), path.clone() + ".required names \"" + key + "\" which is not in properties")
+                }
+                ri2 = ri2 + 1
+            }
+        }
+    }
+    if node.has_own(JsKey.str("additionalProperties")) {
+        var ap = js_gp(node, "additionalProperties")
+        if ap.tag() != TAG_BOOL {
+            js_push_str(violations, path + ".additionalProperties must be a boolean")
+        }
+    }
+}
+
+fn js_mk_task(kind Str, node JsVal, path Str, props JsVal) JsVal {
+    var t = JsVal.of_object()
+    t.set_str("kind", JsVal.of_str(kind))
+    t.set_str("node", node)
+    t.set_str("path", JsVal.of_str(path))
+    t.set_str("properties", props)
+    return t
+}
+
+fn js_check_schema_node(root JsVal, root_path Str, violations JsVal) void {
+    var tasks = JsVal.of_array()
+    tasks.arr_push(js_mk_task("enter", root, root_path, JsVal.of_undefined()))
+    var seen_keys = List<int>.new()
+
+    while tasks.arr_len() > 0 {
+        var last_idx = tasks.arr_len() - 1
+        var cur_task = tasks.arr_get(last_idx)
+        tasks.arr_splice_remove_one(last_idx)
+        var kind = js_gp(cur_task.share(), "kind").as_str()
+        var node = js_gp(cur_task.share(), "node")
+        var path = js_gp(cur_task.share(), "path").as_str()
+
+        if kind == "leave" {
+            var lk = node.weak_identity_key()
+            var si = seen_keys.len() - 1
+            while si >= 0 {
+                if seen_keys.get(si) == lk {
+                    var _rm = seen_keys.remove(si)
+                    break
+                }
+                si = si - 1
+            }
+            continue
+        }
+        if kind == "one-of-tail" {
+            var sibs = List<Str>.new()
+            sibs.push("properties")
+            sibs.push("required")
+            sibs.push("additionalProperties")
+            sibs.push("items")
+            sibs.push("enum")
+            sibs.push("const")
+            var ki = 0
+            while ki < sibs.len() {
+                var sk = sibs.get(ki).clone()
+                if node.has_own(JsKey.str(sk.clone())) {
+                    js_push_str(violations.share(), path.clone() + "." + sk + " is not supported beside oneOf")
+                }
+                ki = ki + 1
+            }
+            continue
+        }
+        if kind == "object-tail" {
+            js_check_object_schema_tail(node, path, js_gp(cur_task, "properties"), violations.share())
+            continue
+        }
+
+        if !is_json_schema_record(node.share()) {
+            js_push_str(violations.share(), path + " must be a schema object")
+            continue
+        }
+        var nid = node.weak_identity_key()
+        var found_seen = false
+        var fsi = 0
+        while fsi < seen_keys.len() {
+            if seen_keys.get(fsi) == nid {
+                found_seen = true
+                break
+            }
+            fsi = fsi + 1
+        }
+        if found_seen {
+            js_push_str(violations.share(), path + " is circular")
+            continue
+        }
+        seen_keys.push(nid)
+        tasks.arr_push(js_mk_task("leave", node.share(), "", JsVal.of_undefined()))
+
+        var keys = node.own_enumerable_string_keys()
+        var ki2 = 0
+        while ki2 < keys.len() {
+            var k = keys.get(ki2).clone()
+            if js_is_constraint_kw(k.clone()) {
+                ki2 = ki2 + 1
+                continue
+            }
+            if js_is_annotation_kw(k.clone()) {
+                if !js_safely_is_json_value(js_gp(node.share(), k.clone())) {
+                    js_push_str(violations.share(), path.clone() + "." + k + " annotation must be lossless JSON data")
+                }
+                ki2 = ki2 + 1
+                continue
+            }
+            js_push_str(violations.share(), path.clone() + "." + k + " is not a supported keyword (subset: type/oneOf/properties/required/additionalProperties/items/enum/const + annotations)")
+            ki2 = ki2 + 1
+        }
+        if node.has_own(JsKey.str("description")) {
+            if js_gp(node.share(), "description").tag() != TAG_STR {
+                js_push_str(violations.share(), path.clone() + ".description must be a string")
+            }
+        }
+        if node.has_own(JsKey.str("title")) {
+            if js_gp(node.share(), "title").tag() != TAG_STR {
+                js_push_str(violations.share(), path.clone() + ".title must be a string")
+            }
+        }
+
+        var has_type = node.has_own(JsKey.str("type"))
+        var has_one_of = node.has_own(JsKey.str("oneOf"))
+        if has_type && has_one_of {
+            js_push_str(violations.share(), path + " cannot declare both type and oneOf")
+            continue
+        }
+        if !has_type && !has_one_of {
+            var sibs2 = List<Str>.new()
+            sibs2.push("properties")
+            sibs2.push("required")
+            sibs2.push("additionalProperties")
+            sibs2.push("items")
+            sibs2.push("enum")
+            sibs2.push("const")
+            var ki3 = 0
+            while ki3 < sibs2.len() {
+                var sk2 = sibs2.get(ki3).clone()
+                if node.has_own(JsKey.str(sk2.clone())) {
+                    js_push_str(violations.share(), path.clone() + "." + sk2 + " requires type or oneOf")
+                }
+                ki3 = ki3 + 1
+            }
+            continue
+        }
+
+        if has_one_of {
+            var one_of = js_gp(node.share(), "oneOf")
+            tasks.arr_push(js_mk_task("one-of-tail", node, path.clone(), JsVal.of_undefined()))
+            if !is_plain_json_array(one_of.share()) || one_of.arr_len() < 2 {
+                js_push_str(violations.share(), path + ".oneOf must be an array of at least two schemas")
+            } else {
+                var oi = one_of.arr_len() - 1
+                while oi >= 0 {
+                    var idx_s = js_json_stringify(JsVal.of_int(oi))
+                    tasks.arr_push(js_mk_task("enter", one_of.arr_get(oi), path.clone() + ".oneOf[" + idx_s + "]", JsVal.of_undefined()))
+                    oi = oi - 1
+                }
+            }
+            continue
+        }
+
+        var ty_v = js_gp(node.share(), "type")
+        if ty_v.tag() != TAG_STR || !js_is_schema_type(ty_v.as_str()) {
+            if ty_v.tag() == TAG_ARRAY || ty_v.tag() == TAG_FROZEN_ARRAY {
+                js_push_str(violations.share(), path + ".type must be a single type string (type arrays are not supported)")
+            } else {
+                js_push_str(violations.share(), path + ".type must be one of object/array/string/number/integer/boolean/null")
+            }
+            continue
+        }
+        var schema_type = ty_v.as_str()
+        var ak = List<Str>.new()
+        ak.push("properties")
+        ak.push("required")
+        ak.push("additionalProperties")
+        ak.push("items")
+        ak.push("enum")
+        ak.push("const")
+        var aki = 0
+        while aki < ak.len() {
+            var kw = ak.get(aki).clone()
+            if node.has_own(JsKey.str(kw.clone())) && !js_allowed_for_type(kw.clone(), schema_type.clone()) {
+                js_push_str(violations.share(), path.clone() + "." + kw + " is not supported on type \"" + schema_type.clone() + "\"")
+            }
+            aki = aki + 1
+        }
+
+        if schema_type == "object" {
+            var props = JsVal.of_undefined()
+            if node.has_own(JsKey.str("properties")) {
+                props = js_gp(node.share(), "properties")
+            }
+            tasks.arr_push(js_mk_task("object-tail", node.share(), path.clone(), props.share()))
+            if node.has_own(JsKey.str("properties")) {
+                if !is_json_schema_record(props.share()) {
+                    js_push_str(violations.share(), path + ".properties must be an object of schemas")
+                } else {
+                    var pkeys = props.own_enumerable_string_keys()
+                    var pi = pkeys.len() - 1
+                    while pi >= 0 {
+                        var pk = pkeys.get(pi).clone()
+                        tasks.arr_push(js_mk_task("enter", js_gp(props.share(), pk.clone()), path.clone() + ".properties." + pk, JsVal.of_undefined()))
+                        pi = pi - 1
+                    }
+                }
+            }
+        } else if schema_type == "array" {
+            if node.has_own(JsKey.str("items")) {
+                tasks.arr_push(js_mk_task("enter", js_gp(node, "items"), path + ".items", JsVal.of_undefined()))
+            }
+        } else {
+            var has_enum = node.has_own(JsKey.str("enum"))
+            var allowed = JsVal.of_undefined()
+            if has_enum { allowed = js_gp(node.share(), "enum") }
+            var enum_valid = false
+            if is_plain_json_array(allowed.share()) && allowed.arr_len() > 0 {
+                enum_valid = true
+                var ei = 0
+                while ei < allowed.arr_len() {
+                    if !js_scalar_matches(schema_type.clone(), allowed.arr_get(ei)) {
+                        enum_valid = false
+                        break
+                    }
+                    ei = ei + 1
+                }
+            }
+            if has_enum && !enum_valid {
+                js_push_str(violations.share(), path.clone() + ".enum must be a non-empty array of " + schema_type.clone() + " values")
+            }
+            var has_const = node.has_own(JsKey.str("const"))
+            var dconst = JsVal.of_undefined()
+            if has_const { dconst = js_gp(node, "const") }
+            if has_const {
+                if !js_scalar_matches(schema_type.clone(), dconst.share()) {
+                    js_push_str(violations.share(), path + ".const must be a " + schema_type + " value")
+                } else if enum_valid && !js_arr_includes_scalar(allowed, dconst) {
+                    js_push_str(violations.share(), path.clone() + ".const must be one of " + path + ".enum when both are declared")
+                }
+            }
+        }
+    }
+}
+
+/// Assert that an arbitrary raw schema uses only the enforced subset (`assertSupportedJsonSchema`).
+pub fn assert_supported_json_schema(schema JsVal) void {
+    var violations = JsVal.of_array()
+    js_check_schema_node(schema, "schema", violations.share())
+    if violations.arr_len() > 0 {
+        throw_js_val(create_json_schema_error(violations))
+    }
+}
+
+/// Assert the enforced subset plus an object root (`assertObjectJsonSchema`).
+pub fn assert_object_json_schema(schema JsVal) void {
+    var violations = JsVal.of_array()
+    js_check_schema_node(schema.share(), "schema", violations.share())
+    if violations.arr_len() == 0 {
+        var ok_root = is_json_schema_record(schema.share()) && schema.has_own(JsKey.str("type"))
+        if ok_root {
+            var tv = js_gp(schema, "type")
+            ok_root = tv.tag() == TAG_STR && tv.as_str() == "object"
+        }
+        if !ok_root {
+            js_push_str(violations.share(), "schema.type must be \"object\" (structured output is object-rooted)")
+        }
+    }
+    if violations.arr_len() > 0 {
+        throw_js_val(create_json_schema_error(violations))
+    }
+}
+
+fn js_check_scalar_value(node JsVal, value JsVal, path Str) JsVal {
+    if node.has_own(JsKey.str("enum")) {
+        var allowed = js_gp(node.share(), "enum")
+        if allowed.tag() != TAG_UNDEFINED && !js_arr_includes_scalar(allowed.share(), value.share()) {
+            var out = JsVal.of_array()
+            js_push_str(out.share(), "\"" + js_diag_path(path) + "\" must be one of " + js_json_stringify(allowed))
+            return out
+        }
+    }
+    if node.has_own(JsKey.str("const")) {
+        var cv = js_gp(node, "const")
+        if !js_scalar_eq(value, cv.share()) {
+            var out2 = JsVal.of_array()
+            js_push_str(out2.share(), "\"" + js_diag_path(path) + "\" must be " + js_json_stringify(cv))
+            return out2
+        }
+    }
+    return JsVal.of_array()
+}
+
+fn js_mk_vchild(node JsVal, value JsVal, path Str) JsVal {
+    var c = JsVal.of_object()
+    c.set_str("node", node)
+    c.set_str("value", value)
+    c.set_str("path", JsVal.of_str(path))
+    return c
+}
+
+fn js_mk_vframe(node JsVal, value JsVal, path Str) JsVal {
+    var f = JsVal.of_object()
+    f.set_str("node", node)
+    f.set_str("value", value)
+    f.set_str("path", JsVal.of_str(path))
+    f.set_str("catches", JsVal.of_bool(false))
+    f.set_str("phase", JsVal.of_str("start"))
+    f.set_str("kind", JsVal.of_str(""))
+    f.set_str("children", JsVal.of_array())
+    f.set_str("childIndex", JsVal.of_int(0))
+    f.set_str("violations", JsVal.of_array())
+    f.set_str("tailViolations", JsVal.of_array())
+    f.set_str("matches", JsVal.of_int(0))
+    return f
+}
+
+fn js_receive(frames JsVal, root_box JsVal, result JsVal) void {
+    if frames.arr_len() == 0 {
+        root_box.set_str("val", result)
+        return
+    }
+    var parent = frames.arr_get(frames.arr_len() - 1)
+    if js_gp(parent.share(), "kind").as_str() == "oneOf" {
+        if result.arr_len() == 0 {
+            var m = js_gp(parent.share(), "matches").as_int() + 1
+            parent.set_str("matches", JsVal.of_int(m))
+        }
+    } else {
+        js_append_violations(js_gp(parent, "violations"), result)
+    }
+}
+
+/// Validate a candidate value against an asserted raw schema (`validateJsonSchemaValue`).
+pub fn validate_json_schema_value(schema JsVal, value JsVal, path Str) JsVal {
+    var frames = JsVal.of_array()
+    frames.arr_push(js_mk_vframe(schema, value, path.clone()))
+    var root_box = JsVal.of_object()
+    root_box.set_str("val", JsVal.of_undefined())
+
+    while frames.arr_len() > 0 {
+        var frame = frames.arr_get(frames.arr_len() - 1)
+        var threw = false
+        var thrown = JsVal.of_undefined()
+        try {
+            var phase = js_gp(frame.share(), "phase").as_str()
+            var fpath = js_gp(frame.share(), "path").as_str()
+            if phase == "children" {
+                var children = js_gp(frame.share(), "children")
+                var cidx = js_gp(frame.share(), "childIndex").as_int()
+                if cidx < children.arr_len() {
+                    var child = children.arr_get(cidx)
+                    frame.set_str("childIndex", JsVal.of_int(cidx + 1))
+                    frames.arr_push(js_mk_vframe(js_gp(child.share(), "node"), js_gp(child.share(), "value"), js_gp(child, "path").as_str()))
+                    continue
+                }
+                var fkind = js_gp(frame.share(), "kind").as_str()
+                var fval = js_gp(frame.share(), "value")
+                var res = JsVal.of_array()
+                if fkind == "oneOf" {
+                    var matches = js_gp(frame, "matches").as_int()
+                    if matches != 1 {
+                        js_push_str(res.share(), "\"" + js_diag_path(fpath) + "\" must match exactly one oneOf branch (matched " + js_json_stringify(JsVal.of_int(matches)) + ")")
+                    }
+                } else {
+                    var vlist = js_gp(frame.share(), "violations")
+                    js_append_violations(vlist.share(), js_gp(frame, "tailViolations"))
+                    if vlist.arr_len() > 0 {
+                        res = vlist
+                    } else if fkind == "object" {
+                        if !js_safely_is_json_value(fval) {
+                            js_push_str(res.share(), "\"" + js_diag_path(fpath) + "\" must be a lossless JSON object")
+                        }
+                    } else {
+                        if !js_safely_is_json_value(fval) {
+                            js_push_str(res.share(), "\"" + js_diag_path(fpath) + "\" must be a dense lossless JSON array")
+                        }
+                    }
+                }
+                frames.arr_splice_remove_one(frames.arr_len() - 1)
+                js_receive(frames.share(), root_box.share(), res)
+                continue
+            }
+
+            var fnode = js_gp(frame.share(), "node")
+            var fval2 = js_gp(frame.share(), "value")
+            var has_ty = fnode.has_own(JsKey.str("type"))
+            var ty_v = JsVal.of_undefined()
+            if has_ty { ty_v = js_gp(fnode.share(), "type") }
+            var catches = true
+            if has_ty && ty_v.tag() != TAG_UNDEFINED {
+                catches = ty_v.tag() == TAG_STR && js_is_schema_type(ty_v.as_str())
+            }
+            frame.set_str("catches", JsVal.of_bool(catches))
+
+            if fnode.has_own(JsKey.str("oneOf")) {
+                var one_of = js_gp(fnode.share(), "oneOf")
+                if one_of.tag() != TAG_UNDEFINED {
+                    var ch = JsVal.of_array()
+                    var oi = 0
+                    while oi < one_of.arr_len() {
+                        ch.arr_push(js_mk_vchild(one_of.arr_get(oi), fval2.share(), fpath.clone()))
+                        oi = oi + 1
+                    }
+                    frame.set_str("kind", JsVal.of_str("oneOf"))
+                    frame.set_str("children", ch)
+                    frame.set_str("childIndex", JsVal.of_int(0))
+                    frame.set_str("matches", JsVal.of_int(0))
+                    frame.set_str("phase", JsVal.of_str("children"))
+                    continue
+                }
+            }
+            if !has_ty || ty_v.tag() == TAG_UNDEFINED {
+                var ur = JsVal.of_array()
+                if !js_safely_is_json_value(fval2) {
+                    ur = js_lossless_violation(fpath)
+                }
+                frames.arr_splice_remove_one(frames.arr_len() - 1)
+                js_receive(frames.share(), root_box.share(), ur)
+                continue
+            }
+
+            var nt = ty_v.as_str()
+            if nt == "object" {
+                if !is_plain_json_record(fval2.share()) {
+                    var er = JsVal.of_array()
+                    js_push_str(er.share(), "\"" + js_diag_path(fpath) + "\" must be an object")
+                    frames.arr_splice_remove_one(frames.arr_len() - 1)
+                    js_receive(frames.share(), root_box.share(), er)
+                    continue
+                }
+                var props = JsVal.of_object()
+                if fnode.has_own(JsKey.str("properties")) {
+                    var raw_p = js_gp(fnode.share(), "properties")
+                    if raw_p.tag() != TAG_UNDEFINED && raw_p.tag() != TAG_NULL {
+                        props = raw_p
+                    }
+                }
+                var vlist2 = JsVal.of_array()
+                if fnode.has_own(JsKey.str("required")) {
+                    var req = js_gp(fnode.share(), "required")
+                    if req.tag() == TAG_ARRAY || req.tag() == TAG_FROZEN_ARRAY {
+                        var ri = 0
+                        while ri < req.arr_len() {
+                            var rk = req.arr_get(ri).as_str()
+                            var present = fval2.has_own(JsKey.str(rk.clone())) && js_gp(fval2.share(), rk.clone()).tag() != TAG_UNDEFINED
+                            if !present {
+                                js_push_str(vlist2.share(), "missing required property \"" + js_prop_path(fpath.clone(), rk) + "\"")
+                            }
+                            ri = ri + 1
+                        }
+                    }
+                }
+                var ch2 = JsVal.of_array()
+                var pkeys = props.own_enumerable_string_keys()
+                var pi = 0
+                while pi < pkeys.len() {
+                    var pk = pkeys.get(pi).clone()
+                    if fval2.has_own(JsKey.str(pk.clone())) {
+                        var pv = js_gp(fval2.share(), pk.clone())
+                        if pv.tag() != TAG_UNDEFINED {
+                            ch2.arr_push(js_mk_vchild(js_gp(props.share(), pk.clone()), pv, js_prop_path(fpath.clone(), pk)))
+                        }
+                    }
+                    pi = pi + 1
+                }
+                var tail_v = JsVal.of_array()
+                if fnode.has_own(JsKey.str("additionalProperties")) {
+                    var ap = js_gp(fnode, "additionalProperties")
+                    if ap.tag() == TAG_BOOL && !ap.as_bool() {
+                        var vkeys = fval2.own_enumerable_string_keys()
+                        var vi = 0
+                        while vi < vkeys.len() {
+                            var vk = vkeys.get(vi).clone()
+                            if !props.has_own(JsKey.str(vk.clone())) {
+                                js_push_str(tail_v.share(), "\"" + js_prop_path(fpath.clone(), vk) + "\" is not a declared property (additionalProperties: false)")
+                            }
+                            vi = vi + 1
+                        }
+                    }
+                }
+                frame.set_str("kind", JsVal.of_str("object"))
+                frame.set_str("children", ch2)
+                frame.set_str("childIndex", JsVal.of_int(0))
+                frame.set_str("violations", vlist2)
+                frame.set_str("tailViolations", tail_v)
+                frame.set_str("phase", JsVal.of_str("children"))
+                continue
+            }
+            if nt == "array" {
+                var at = fval2.tag()
+                if at != TAG_ARRAY && at != TAG_FROZEN_ARRAY {
+                    var er2 = JsVal.of_array()
+                    js_push_str(er2.share(), "\"" + js_diag_path(fpath) + "\" must be an array")
+                    frames.arr_splice_remove_one(frames.arr_len() - 1)
+                    js_receive(frames.share(), root_box.share(), er2)
+                    continue
+                }
+                var ch3 = JsVal.of_array()
+                if fnode.has_own(JsKey.str("items")) {
+                    var items = js_gp(fnode, "items")
+                    if items.tag() != TAG_UNDEFINED {
+                        var ai = 0
+                        while ai < fval2.arr_len() {
+                            var idx_s = js_json_stringify(JsVal.of_int(ai))
+                            ch3.arr_push(js_mk_vchild(items.share(), fval2.arr_get(ai), fpath.clone() + "[" + idx_s + "]"))
+                            ai = ai + 1
+                        }
+                    }
+                }
+                frame.set_str("kind", JsVal.of_str("array"))
+                frame.set_str("children", ch3)
+                frame.set_str("childIndex", JsVal.of_int(0))
+                frame.set_str("violations", JsVal.of_array())
+                frame.set_str("phase", JsVal.of_str("children"))
+                continue
+            }
+            var sr = JsVal.of_array()
+            if nt == "string" {
+                if fval2.tag() == TAG_STR { sr = js_check_scalar_value(fnode, fval2, fpath) }
+                else { js_push_str(sr.share(), "\"" + js_diag_path(fpath) + "\" must be a string") }
+            } else if nt == "number" {
+                var vt = fval2.tag()
+                if vt != TAG_INT && vt != TAG_FLOAT && vt != TAG_NEG_ZERO && vt != TAG_NAN && vt != TAG_POS_INF && vt != TAG_NEG_INF {
+                    js_push_str(sr.share(), "\"" + js_diag_path(fpath) + "\" must be a number")
+                } else if !js_is_json_number(fval2.share()) {
+                    js_push_str(sr.share(), "\"" + js_diag_path(fpath) + "\" must be a finite JSON number")
+                } else {
+                    sr = js_check_scalar_value(fnode, fval2, fpath)
+                }
+            } else if nt == "integer" {
+                if !js_is_integer_value(fval2.share()) {
+                    js_push_str(sr.share(), "\"" + js_diag_path(fpath) + "\" must be an integer")
+                } else {
+                    sr = js_check_scalar_value(fnode, fval2, fpath)
+                }
+            } else if nt == "boolean" {
+                if fval2.tag() == TAG_BOOL { sr = js_check_scalar_value(fnode, fval2, fpath) }
+                else { js_push_str(sr.share(), "\"" + js_diag_path(fpath) + "\" must be a boolean") }
+            } else if nt == "null" {
+                if fval2.tag() == TAG_NULL { sr = js_check_scalar_value(fnode, fval2, fpath) }
+                else { js_push_str(sr.share(), "\"" + js_diag_path(fpath) + "\" must be null") }
+            }
+            frames.arr_splice_remove_one(frames.arr_len() - 1)
+            js_receive(frames.share(), root_box.share(), sr)
+        } catch m {
+            threw = true
+            thrown = take_thrown_val(m)
+        }
+        if threw {
+            var found = false
+            var fail_path = ""
+            while frames.arr_len() > 0 {
+                var top = frames.arr_get(frames.arr_len() - 1)
+                frames.arr_splice_remove_one(frames.arr_len() - 1)
+                var cv = js_gp(top.share(), "catches")
+                if cv.tag() == TAG_BOOL && cv.as_bool() {
+                    found = true
+                    fail_path = js_gp(top, "path").as_str()
+                    break
+                }
+            }
+            if !found {
+                throw_js_val(thrown)
+            }
+            js_receive(frames.share(), root_box.share(), js_lossless_violation(fail_path))
+        }
+    }
+
+    var final_v = js_gp(root_box, "val")
+    if final_v.tag() == TAG_UNDEFINED {
+        return js_lossless_violation(path)
+    }
+    return final_v
+}
