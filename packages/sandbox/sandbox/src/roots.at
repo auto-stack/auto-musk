@@ -1,0 +1,636 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox` writable-root derivation mirrored from
+// `packages/sandbox/sandbox/src/roots.ts`
+// (blob 363469ae4280a3fe0a5d9bd163b2801be7ef6335) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host filesystem calls (`realpathSync.native`, `statSync`, `accessSync`, `os.tmpdir()`) are
+// abstracted through pure-Auto injectable `SandboxHostFs` state (zero native bindings,
+// documented in `upstream/maps/packages/sandbox/sandbox/src/roots.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use dsh_llm.index.js_harness_error_proto
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+
+const FN_CLASS int = 5
+
+// ============================================================================
+// Pure-Auto Injectable Host Filesystem State (shared with diagnostics.at)
+// ============================================================================
+
+var _sb_win32 bool = false
+var _sb_tmpdir_box List<Str> = List<Str>.new()
+var _sb_dirs List<Str> = List<Str>.new()
+var _sb_dir_keys List<Str> = List<Str>.new()
+var _sb_files List<Str> = List<Str>.new()
+var _sb_file_keys List<Str> = List<Str>.new()
+var _sb_no_exec_keys List<Str> = List<Str>.new()
+var _sb_sym_keys List<Str> = List<Str>.new()
+var _sb_sym_dsts List<Str> = List<Str>.new()
+var _sb_err_keys List<Str> = List<Str>.new()
+var _sb_err_msgs List<Str> = List<Str>.new()
+
+fn sb_is_sep(cp int) bool {
+    if _sb_win32 {
+        return cp == 47 || cp == 92
+    }
+    return cp == 47
+}
+
+fn sb_is_ascii_upper(cp int) bool {
+    return cp >= 65 && cp <= 90
+}
+
+fn sb_is_ascii_alpha(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn sb_to_lower_ascii(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var ch = s.char_at(i)
+        var cp = ch.to_codepoint()
+        if sb_is_ascii_upper(cp) {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sb_normalize_seps(p Str) Str {
+    if !_sb_win32 {
+        return p
+    }
+    var out = ""
+    var i = 0
+    var n = p.len()
+    while i < n {
+        var cp = p.char_at(i).to_codepoint()
+        if cp == 47 {
+            out = out + "\\"
+        } else {
+            out = out + p.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sb_split_path(raw Str) List<Str> {
+    var p = sb_normalize_seps(raw)
+    var out = List<Str>.new()
+    var n = p.len()
+    var i = 0
+    var start = 0
+    while i <= n {
+        var at_end = i == n
+        var is_s = false
+        if !at_end {
+            is_s = sb_is_sep(p.char_at(i).to_codepoint())
+        }
+        if at_end || is_s {
+            if i > start {
+                var part = p.slice(start, i).to(Str)
+                out.push(part.move)
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sb_is_drive_prefix(raw Str) bool {
+    if !_sb_win32 || raw.len() < 2 {
+        return false
+    }
+    var c0 = raw.char_at(0).to_codepoint()
+    var c1 = raw.char_at(1).to_codepoint()
+    return sb_is_ascii_alpha(c0) && c1 == 58
+}
+
+fn sb_lexical_normalize(raw Str) Str {
+    if raw.len() == 0 {
+        return ""
+    }
+    var is_drive = sb_is_drive_prefix(raw.clone())
+    var drive = ""
+    var rest = sb_normalize_seps(raw.clone())
+    var is_abs = false
+    if is_drive {
+        drive = rest.slice(0, 2).to(Str)
+        rest = rest.slice(2, rest.len()).to(Str)
+        if rest.len() > 0 && sb_is_sep(rest.char_at(0).to_codepoint()) {
+            is_abs = true
+        }
+    } else if rest.len() > 0 && sb_is_sep(rest.char_at(0).to_codepoint()) {
+        is_abs = true
+    }
+    var parts = sb_split_path(rest)
+    var stack = List<Str>.new()
+    var i = 0
+    while i < parts.len() {
+        var seg = parts.get(i).clone()
+        if seg == "." {
+            i = i + 1
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0 && stack.get(stack.len() - 1).clone() != ".." {
+                var _popped = stack.remove(stack.len() - 1)
+            } else if !is_abs {
+                stack.push(seg.move)
+            }
+            i = i + 1
+            continue
+        }
+        stack.push(seg.move)
+        i = i + 1
+    }
+    var sep = "/"
+    if _sb_win32 {
+        sep = "\\"
+    }
+    var joined = ""
+    var j = 0
+    while j < stack.len() {
+        if j > 0 {
+            joined = joined + sep
+        }
+        joined = joined + stack.get(j).clone()
+        j = j + 1
+    }
+    if is_drive {
+        if is_abs {
+            return drive + sep + joined
+        }
+        return drive + joined
+    }
+    if is_abs {
+        return sep + joined
+    }
+    return joined
+}
+
+fn sb_path_key(raw Str) Str {
+    var norm = sb_lexical_normalize(raw)
+    if _sb_win32 {
+        return sb_to_lower_ascii(norm)
+    }
+    return norm
+}
+
+fn sb_str_list_find(list List<Str>, key Str) int {
+    var i = 0
+    while i < list.len() {
+        if list.get(i).clone() == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sb_str_list_has(list List<Str>, key Str) bool {
+    return sb_str_list_find(list, key) >= 0
+}
+
+fn sb_path_same(a Str, b Str) bool {
+    return sb_path_key(a) == sb_path_key(b)
+}
+
+fn sb_is_existing_dir_key(k Str) bool {
+    return sb_str_list_has(_sb_dir_keys, k)
+}
+
+fn sb_is_existing_file_key(k Str) bool {
+    return sb_str_list_has(_sb_file_keys, k)
+}
+
+fn sb_resolve_physical_inner(raw Str) JsVal {
+    var out = JsVal.of_object()
+    var cur = sb_lexical_normalize(raw.clone())
+    if cur.len() == 0 {
+        out.set_str("ok", JsVal.of_bool(false))
+        out.set_str("err", JsVal.of_str("Error: ENOENT: no such file or directory, lstat ''"))
+        return out
+    }
+    var cur_key = sb_path_key(cur.clone())
+    var err_idx = sb_str_list_find(_sb_err_keys, cur_key.clone())
+    if err_idx >= 0 {
+        out.set_str("ok", JsVal.of_bool(false))
+        out.set_str("err", JsVal.of_str(_sb_err_msgs.get(err_idx).clone()))
+        return out
+    }
+
+    // Component-by-component symlink expansion matching `realpathSync.native`.
+    var sep = "/"
+    if _sb_win32 {
+        sep = "\\"
+    }
+    var steps = 0
+    while steps < 32 {
+        steps = steps + 1
+        var is_drive = sb_is_drive_prefix(cur.clone())
+        var prefix = ""
+        var rest = cur.clone()
+        if is_drive {
+            prefix = cur.slice(0, 2).to(Str)
+            rest = cur.slice(2, cur.len()).to(Str)
+            if rest.len() > 0 && sb_is_sep(rest.char_at(0).to_codepoint()) {
+                prefix = prefix + sep
+                rest = rest.slice(1, rest.len()).to(Str)
+            }
+        } else if rest.len() > 0 && sb_is_sep(rest.char_at(0).to_codepoint()) {
+            prefix = sep
+            rest = rest.slice(1, rest.len()).to(Str)
+        }
+        var parts = sb_split_path(rest)
+        var built = prefix.clone()
+        var redirected = false
+        var pi = 0
+        while pi < parts.len() {
+            var seg = parts.get(pi).clone()
+            if built.len() == 0 || built == sep || (is_drive && built.len() == 3) {
+                built = built + seg
+            } else {
+                built = built + sep + seg
+            }
+            var bk = sb_path_key(built.clone())
+            var berr = sb_str_list_find(_sb_err_keys, bk.clone())
+            if berr >= 0 {
+                out.set_str("ok", JsVal.of_bool(false))
+                out.set_str("err", JsVal.of_str(_sb_err_msgs.get(berr).clone()))
+                return out
+            }
+            var sidx = sb_str_list_find(_sb_sym_keys, bk.clone())
+            if sidx >= 0 {
+                var target = _sb_sym_dsts.get(sidx).clone()
+                var tail = ""
+                var ti = pi + 1
+                while ti < parts.len() {
+                    tail = tail + sep + parts.get(ti).clone()
+                    ti = ti + 1
+                }
+                cur = sb_lexical_normalize(target + tail)
+                redirected = true
+                break
+            }
+            if pi + 1 < parts.len() && sb_is_existing_file_key(bk) {
+                out.set_str("ok", JsVal.of_bool(false))
+                out.set_str("err", JsVal.of_str("Error: ENOTDIR: not a directory, stat '" + raw + "'"))
+                return out
+            }
+            pi = pi + 1
+        }
+        if !redirected {
+            var fk = sb_path_key(cur.clone())
+            var di = sb_str_list_find(_sb_dir_keys, fk.clone())
+            if di >= 0 {
+                out.set_str("ok", JsVal.of_bool(true))
+                out.set_str("path", JsVal.of_str(_sb_dirs.get(di).clone()))
+                out.set_str("isDir", JsVal.of_bool(true))
+                return out
+            }
+            var fi = sb_str_list_find(_sb_file_keys, fk)
+            if fi >= 0 {
+                out.set_str("ok", JsVal.of_bool(true))
+                out.set_str("path", JsVal.of_str(_sb_files.get(fi).clone()))
+                out.set_str("isDir", JsVal.of_bool(false))
+                return out
+            }
+            out.set_str("ok", JsVal.of_bool(false))
+            out.set_str("err", JsVal.of_str("Error: ENOENT: no such file or directory, lstat '" + raw + "'"))
+            return out
+        }
+    }
+    out.set_str("ok", JsVal.of_bool(false))
+    out.set_str("err", JsVal.of_str("Error: ELOOP: too many levels of symbolic links, lstat '" + raw + "'"))
+    return out
+}
+
+/// Reset the injectable sandbox host filesystem state.
+pub fn sandbox_fs_reset(win32 bool, tmp_dir Str) void {
+    _sb_win32 = win32
+    _sb_tmpdir_box = List<Str>.new()
+    var td = tmp_dir.clone()
+    _sb_tmpdir_box.push(td.move)
+    _sb_dirs = List<Str>.new()
+    _sb_dir_keys = List<Str>.new()
+    _sb_files = List<Str>.new()
+    _sb_file_keys = List<Str>.new()
+    _sb_no_exec_keys = List<Str>.new()
+    _sb_sym_keys = List<Str>.new()
+    _sb_sym_dsts = List<Str>.new()
+    _sb_err_keys = List<Str>.new()
+    _sb_err_msgs = List<Str>.new()
+}
+
+/// Register an existing physical directory in the injectable sandbox host filesystem.
+pub fn sandbox_fs_add_dir(path Str) void {
+    var norm = sb_lexical_normalize(path)
+    var k = sb_path_key(norm.clone())
+    var idx = sb_str_list_find(_sb_dir_keys, k.clone())
+    if idx >= 0 {
+        _sb_dirs.set(idx, norm.move)
+    } else {
+        _sb_dir_keys.push(k.move)
+        _sb_dirs.push(norm.move)
+    }
+}
+
+/// Mark a directory as lacking execute/search (`X_OK`) permission.
+pub fn sandbox_fs_set_dir_no_exec(path Str) void {
+    var k = sb_path_key(path)
+    if !sb_str_list_has(_sb_no_exec_keys, k.clone()) {
+        _sb_no_exec_keys.push(k.move)
+    }
+}
+
+/// Register an existing regular file in the injectable sandbox host filesystem.
+pub fn sandbox_fs_add_file(path Str) void {
+    var norm = sb_lexical_normalize(path)
+    var k = sb_path_key(norm.clone())
+    var idx = sb_str_list_find(_sb_file_keys, k.clone())
+    if idx >= 0 {
+        _sb_files.set(idx, norm.move)
+    } else {
+        _sb_file_keys.push(k.move)
+        _sb_files.push(norm.move)
+    }
+}
+
+/// Remove a registered directory or file from the injectable sandbox host filesystem.
+pub fn sandbox_fs_remove(path Str) void {
+    var k = sb_path_key(path)
+    var di = sb_str_list_find(_sb_dir_keys, k.clone())
+    if di >= 0 {
+        var _rd1 = _sb_dir_keys.remove(di)
+        var _rd2 = _sb_dirs.remove(di)
+    }
+    var fi = sb_str_list_find(_sb_file_keys, k.clone())
+    if fi >= 0 {
+        var _rf1 = _sb_file_keys.remove(fi)
+        var _rf2 = _sb_files.remove(fi)
+    }
+    var si = sb_str_list_find(_sb_sym_keys, k)
+    if si >= 0 {
+        var _rs1 = _sb_sym_keys.remove(si)
+        var _rs2 = _sb_sym_dsts.remove(si)
+    }
+}
+
+/// Register a symlink alias pointing to `target`.
+pub fn sandbox_fs_add_symlink(alias_path Str, target_path Str) void {
+    var k = sb_path_key(alias_path)
+    var dst = sb_lexical_normalize(target_path)
+    var idx = sb_str_list_find(_sb_sym_keys, k.clone())
+    if idx >= 0 {
+        _sb_sym_dsts.set(idx, dst.move)
+    } else {
+        _sb_sym_keys.push(k.move)
+        _sb_sym_dsts.push(dst.move)
+    }
+}
+
+/// Inject an inspection error for `path` (e.g. `EACCES`).
+pub fn sandbox_fs_set_error(path Str, message Str) void {
+    var k = sb_path_key(path)
+    var idx = sb_str_list_find(_sb_err_keys, k.clone())
+    if idx >= 0 {
+        _sb_err_msgs.set(idx, message.clone())
+    } else {
+        _sb_err_keys.push(k.move)
+        _sb_err_msgs.push(message.clone())
+    }
+}
+
+/// Check whether `path` is a usable (existing, searchable) directory for `diagnostics.at`.
+pub fn sandbox_fs_is_usable_workdir(path Str) bool {
+    var res = sb_resolve_physical_inner(path)
+    var ok = proxy_get(res.share(), JsKey.str("ok"), res.share())
+    if !ok.as_bool() {
+        return false
+    }
+    var is_dir = proxy_get(res.share(), JsKey.str("isDir"), res.share())
+    if !is_dir.as_bool() {
+        return false
+    }
+    var phys = ir_gp(res, "path").as_str()
+    var k = sb_path_key(phys)
+    return !sb_str_list_has(_sb_no_exec_keys, k)
+}
+
+// ============================================================================
+// SandboxInvalidRootError (extends HarnessError)
+// ============================================================================
+
+var _invalid_root_proto_box List<JsVal> = List<JsVal>.new()
+var _invalid_root_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn ir_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ir_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+pub fn js_sandbox_invalid_root_error_proto() JsVal {
+    if _invalid_root_proto_box.len() == 0 {
+        var hp = js_harness_error_proto()
+        var p = JsVal.of_object_with_proto(hp)
+        p.set_str("name", JsVal.of_str("SandboxInvalidRootError"))
+        _invalid_root_proto_box.push(p.move)
+    }
+    return _invalid_root_proto_box.get(0).share()
+}
+
+/// Construct a `SandboxInvalidRootError` JS object extending `HarnessError`.
+pub fn sandbox_invalid_root_error_create(path Str, detail Str, subject Str) JsVal {
+    var _ctor = js_sandbox_invalid_root_error_ctor()
+    var msg = "Invalid " + subject + " " + js_json_stringify(JsVal.of_str(path)) + ": " + detail
+    var inst = JsVal.of_object_with_proto(js_sandbox_invalid_root_error_proto())
+    var _d1 = define_data_descriptor(inst.share(), JsKey.str("name"), JsVal.of_str("SandboxInvalidRootError"), true, false, true)
+    var _d2 = define_data_descriptor(inst.share(), JsKey.str("message"), JsVal.of_str(msg), true, false, true)
+    var _d3 = define_data_descriptor(inst.share(), JsKey.str("code"), JsVal.of_str("SANDBOX_INVALID_ROOT"), true, true, true)
+    return inst
+}
+
+fn ir_ctor_dispatch(_op Str, _state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    var path_v = ir_arg(args, 0)
+    var detail_v = ir_arg(args, 1)
+    var subject_v = ir_arg(args, 2)
+    var subject = "additional writable directory"
+    if subject_v.tag() == TAG_STR {
+        subject = subject_v.as_str()
+    }
+    var path_s = ""
+    if path_v.tag() == TAG_STR { path_s = path_v.as_str() }
+    var detail_s = ""
+    if detail_v.tag() == TAG_STR { detail_s = detail_v.as_str() }
+    var msg = "Invalid " + subject + " " + js_json_stringify(JsVal.of_str(path_s)) + ": " + detail_s
+    var target = this_arg
+    if target.tag() != TAG_OBJECT {
+        target = JsVal.of_object_with_proto(js_sandbox_invalid_root_error_proto())
+    }
+    var _d1 = define_data_descriptor(target.share(), JsKey.str("name"), JsVal.of_str("SandboxInvalidRootError"), true, false, true)
+    var _d2 = define_data_descriptor(target.share(), JsKey.str("message"), JsVal.of_str(msg), true, false, true)
+    var _d3 = define_data_descriptor(target.share(), JsKey.str("code"), JsVal.of_str("SANDBOX_INVALID_ROOT"), true, true, true)
+    return target
+}
+
+type IrCtorCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ir_ctor_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = IrCtorCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+pub fn js_sandbox_invalid_root_error_ctor() JsVal {
+    if _invalid_root_ctor_box.len() == 0 {
+        var proto = js_sandbox_invalid_root_error_proto()
+        var ctor = register_js_function("SandboxInvalidRootError", FN_CLASS, true, proto.share(), IrCtorCb { op: "ctor", state: JsVal.of_undefined() })
+        var _dc = define_data_descriptor(proto.share(), JsKey.str("constructor"), ctor.share(), true, false, true)
+        _invalid_root_ctor_box.push(ctor.move)
+    }
+    return _invalid_root_ctor_box.get(0).share()
+}
+
+// ============================================================================
+// Root derivation functions
+// ============================================================================
+
+fn additional_root(path Str) Str {
+    var res = sb_resolve_physical_inner(path.clone())
+    var ok = ir_gp(res.share(), "ok").as_bool()
+    if !ok {
+        var err_msg = ir_gp(res, "err").as_str()
+        throw_js_val(sandbox_invalid_root_error_create(path, "cannot read the directory: " + err_msg, "additional writable directory"))
+        return ""
+    }
+    var is_dir = ir_gp(res.share(), "isDir").as_bool()
+    if !is_dir {
+        throw_js_val(sandbox_invalid_root_error_create(path, "expected an existing directory", "additional writable directory"))
+        return ""
+    }
+    var physical = ir_gp(res, "path").as_str()
+    if !sb_path_same(path.clone(), physical.clone()) {
+        var detail = "use the physical directory path " + js_json_stringify(JsVal.of_str(physical.clone())) + "; symlinked grants are not supported"
+        throw_js_val(sandbox_invalid_root_error_create(path, detail, "additional writable directory"))
+        return ""
+    }
+    return physical
+}
+
+/// Resolve a granted root to its canonical physical path, or return `path` as-is when missing/unreadable.
+pub fn canonical_path(path Str) Str {
+    var res = sb_resolve_physical_inner(path.clone())
+    var ok = ir_gp(res.share(), "ok").as_bool()
+    if ok {
+        return ir_gp(res, "path").as_str()
+    }
+    return path
+}
+
+fn push_unique_str(out List<Str>, val Str) void {
+    if !sb_str_list_has(out, val.clone()) {
+        out.push(val.move)
+    }
+}
+
+/// Derive canonical deduplicated workspace-owned writable roots (`workspaceWritableRoots`).
+pub fn workspace_writable_roots(policy JsVal) JsVal {
+    var out = JsVal.of_array()
+    var mode_v = ir_gp(policy.share(), "mode")
+    if mode_v.tag() != TAG_STR || mode_v.as_str() != "workspace-write" {
+        return out
+    }
+    var ws_v = ir_gp(policy.share(), "workspaceRoot")
+    var ws = ""
+    if ws_v.tag() == TAG_STR {
+        ws = ws_v.as_str()
+    }
+    var seen = List<Str>.new()
+    push_unique_str(seen, canonical_path(ws))
+    var extra_v = ir_gp(policy, "additionalWritableRoots")
+    if extra_v.tag() == TAG_ARRAY || extra_v.tag() == TAG_FROZEN_ARRAY {
+        var i = 0
+        var n = extra_v.arr_len()
+        while i < n {
+            var ev = extra_v.arr_get(i)
+            var ep = ""
+            if ev.tag() == TAG_STR {
+                ep = ev.as_str()
+            }
+            var resolved = additional_root(ep)
+            push_unique_str(seen, resolved)
+            i = i + 1
+        }
+    }
+    var j = 0
+    while j < seen.len() {
+        out.arr_push(JsVal.of_str(seen.get(j).clone()))
+        j = j + 1
+    }
+    return out
+}
+
+/// Derive canonical deduplicated writable roots including `/tmp` and `os.tmpdir()` (`writableRoots`).
+pub fn writable_roots(policy JsVal) JsVal {
+    var out = JsVal.of_array()
+    var mode_v = ir_gp(policy.share(), "mode")
+    if mode_v.tag() != TAG_STR || mode_v.as_str() != "workspace-write" {
+        return out
+    }
+    var base = workspace_writable_roots(policy)
+    var seen = List<Str>.new()
+    var i = 0
+    while i < base.arr_len() {
+        push_unique_str(seen, base.arr_get(i).as_str())
+        i = i + 1
+    }
+    push_unique_str(seen, canonical_path("/tmp"))
+    var td = "/tmp"
+    if _sb_tmpdir_box.len() > 0 {
+        td = _sb_tmpdir_box.get(0).clone()
+    }
+    push_unique_str(seen, canonical_path(td))
+    var j = 0
+    while j < seen.len() {
+        out.arr_push(JsVal.of_str(seen.get(j).clone()))
+        j = j + 1
+    }
+    return out
+}

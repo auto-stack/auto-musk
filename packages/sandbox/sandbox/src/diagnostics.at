@@ -1,0 +1,269 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox` runner failure and denial diagnostics mirrored from
+// `packages/sandbox/sandbox/src/diagnostics.ts`
+// (blob d515ab20f739fa30b2dc5d2bd70dcd2f2f5e855c) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `isUsableWorkdir` delegates to `roots.sandbox_fs_is_usable_workdir` (injectable VFS,
+// documented in `upstream/maps/packages/sandbox/sandbox/src/diagnostics.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.proxy_get
+use roots.sandbox_fs_is_usable_workdir
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+
+fn dg_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn dg_is_ascii_upper(cp int) bool {
+    return cp >= 65 && cp <= 90
+}
+
+fn dg_to_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if dg_is_ascii_upper(cp) {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn dg_is_ws_cp(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 160 || cp == 65279
+}
+
+fn dg_trim(s Str) Str {
+    var n = s.len()
+    var lo = 0
+    while lo < n && dg_is_ws_cp(s.char_at(lo).to_codepoint()) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && dg_is_ws_cp(s.char_at(hi - 1).to_codepoint()) {
+        hi = hi - 1
+    }
+    if lo == hi {
+        return ""
+    }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn dg_contains(haystack Str, needle Str) bool {
+    var hlen = haystack.len()
+    var nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    var i = 0
+    var limit = hlen - nlen
+    while i <= limit {
+        if haystack.slice(i, i + nlen).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn dg_split_lines(stderr Str) List<Str> {
+    var out = List<Str>.new()
+    var n = stderr.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        var cp = stderr.char_at(i).to_codepoint()
+        if cp == 10 {
+            var end_idx = i
+            if end_idx > start && stderr.char_at(end_idx - 1).to_codepoint() == 13 {
+                end_idx = end_idx - 1
+            }
+            var ln = stderr.slice(start, end_idx).to(Str)
+            out.push(ln.move)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var tail = stderr.slice(start, n).to(Str)
+    out.push(tail.move)
+    return out
+}
+
+fn dg_list_has(list List<Str>, target Str) bool {
+    var i = 0
+    while i < list.len() {
+        if list.get(i).clone() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn dg_int_arr_has(arr JsVal, target int) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_INT && v.as_int() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn dg_is_exec_spawn_code(code Str) bool {
+    return code == "EACCES" || code == "ENOENT"
+}
+
+/// Attribute only Node `ENOENT`/`EACCES` failures whose error path equals `argv[0]` after ruling out cwd.
+pub fn is_runner_spawn_failure(error JsVal, runner_program JsVal, workdir Str) bool {
+    if runner_program.tag() != TAG_STR {
+        return false
+    }
+    var runner = runner_program.as_str()
+    if !sandbox_fs_is_usable_workdir(workdir) {
+        return false
+    }
+    if error.tag() != TAG_OBJECT {
+        return false
+    }
+    var code_v = dg_gp(error.share(), "code")
+    if code_v.tag() != TAG_STR || !dg_is_exec_spawn_code(code_v.as_str()) {
+        return false
+    }
+    var syscall_v = dg_gp(error.share(), "syscall")
+    if syscall_v.tag() != TAG_STR {
+        return false
+    }
+    var syscall = syscall_v.as_str()
+    var exact_syscall = "spawn " + runner
+    var path_v = dg_gp(error, "path")
+    if path_v.tag() == TAG_UNDEFINED {
+        return syscall == exact_syscall
+    }
+    if path_v.tag() != TAG_STR {
+        return false
+    }
+    var path = path_v.as_str()
+    if path.len() == 0 || path != runner {
+        return false
+    }
+    return syscall == "spawn" || syscall == exact_syscall
+}
+
+/// Classify one settled process against structured runner-failure rules (`classifyRunnerFailure`).
+pub fn classify_runner_failure(exit_code JsVal, stderr Str, rules JsVal) JsVal {
+    if exit_code.tag() != TAG_INT || exit_code.as_int() == 0 {
+        return JsVal.of_undefined()
+    }
+    var code = exit_code.as_int()
+    if rules.tag() != TAG_ARRAY && rules.tag() != TAG_FROZEN_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var lines = dg_split_lines(stderr)
+    var ri = 0
+    while ri < rules.arr_len() {
+        var rule = rules.arr_get(ri)
+        var allowed = dg_gp(rule.share(), "allowedExitCodes")
+        if allowed.tag() != TAG_UNDEFINED {
+            if (allowed.tag() != TAG_ARRAY && allowed.tag() != TAG_FROZEN_ARRAY) || !dg_int_arr_has(allowed, code) {
+                ri = ri + 1
+                continue
+            }
+        }
+        var info_set = List<Str>.new()
+        var info_v = dg_gp(rule.share(), "informationalLines")
+        if info_v.tag() == TAG_ARRAY || info_v.tag() == TAG_FROZEN_ARRAY {
+            var ii = 0
+            while ii < info_v.arr_len() {
+                var iv = info_v.arr_get(ii)
+                if iv.tag() == TAG_STR {
+                    var li_s = dg_to_lower(iv.as_str())
+                    info_set.push(li_s.move)
+                }
+                ii = ii + 1
+            }
+        }
+        var fatal_sigs = List<Str>.new()
+        var fatal_v = dg_gp(rule, "fatalSignatures")
+        if fatal_v.tag() == TAG_ARRAY || fatal_v.tag() == TAG_FROZEN_ARRAY {
+            var fi = 0
+            while fi < fatal_v.arr_len() {
+                var fv = fatal_v.arr_get(fi)
+                if fv.tag() == TAG_STR {
+                    var s = fv.as_str()
+                    if dg_trim(s.clone()).len() > 0 {
+                        var fs_s = dg_to_lower(s)
+                        fatal_sigs.push(fs_s.move)
+                    }
+                }
+                fi = fi + 1
+            }
+        }
+        var li = 0
+        while li < lines.len() {
+            var line = lines.get(li).clone()
+            var lowered = dg_to_lower(line.clone())
+            if dg_list_has(info_set, lowered.clone()) {
+                li = li + 1
+                continue
+            }
+            var si = 0
+            while si < fatal_sigs.len() {
+                if dg_contains(lowered.clone(), fatal_sigs.get(si).clone()) {
+                    var hit = JsVal.of_object()
+                    hit.set_str("detail", JsVal.of_str(line))
+                    return hit
+                }
+                si = si + 1
+            }
+            li = li + 1
+        }
+        ri = ri + 1
+    }
+    return JsVal.of_undefined()
+}
+
+/// Match a non-zero exit against case-insensitive stderr signatures (`matchesSignature`).
+pub fn matches_signature(exit_code JsVal, stderr Str, signatures JsVal) bool {
+    if exit_code.tag() != TAG_INT || exit_code.as_int() == 0 {
+        return false
+    }
+    if signatures.tag() != TAG_ARRAY && signatures.tag() != TAG_FROZEN_ARRAY {
+        return false
+    }
+    var lowered = dg_to_lower(stderr)
+    var i = 0
+    while i < signatures.arr_len() {
+        var sv = signatures.arr_get(i)
+        if sv.tag() == TAG_STR {
+            if dg_contains(lowered.clone(), dg_to_lower(sv.as_str())) {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}

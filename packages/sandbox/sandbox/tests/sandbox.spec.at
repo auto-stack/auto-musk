@@ -1,0 +1,637 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/sandbox.ts` (PLAN-065).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_timeout.index.create_abort_controller
+use dsh_llm.index.is_harness_error
+use dsh_sandbox.index.SANDBOX_UNAVAILABLE
+use dsh_sandbox.index.approve_escalation
+use dsh_sandbox.index.canonical_path
+use dsh_sandbox.index.classify_runner_failure
+use dsh_sandbox.index.escalation_hint_marker
+use dsh_sandbox.index.escalation_targets
+use dsh_sandbox.index.is_runner_spawn_failure
+use dsh_sandbox.index.js_sandbox_provider_ctor
+use dsh_sandbox.index.matches_signature
+use dsh_sandbox.index.sandbox_denial_marker
+use dsh_sandbox.index.sandbox_escalation_error_codes
+use dsh_sandbox.index.sandbox_fs_add_dir
+use dsh_sandbox.index.sandbox_fs_add_file
+use dsh_sandbox.index.sandbox_fs_add_symlink
+use dsh_sandbox.index.sandbox_fs_reset
+use dsh_sandbox.index.sandbox_permissions_description
+use dsh_sandbox.index.sandbox_preparation_error_codes
+use dsh_sandbox.index.sandbox_preparation_error_create
+use dsh_sandbox.index.sandbox_unavailable_error_create
+use dsh_sandbox.index.validate_escalation_args
+use dsh_sandbox.index.wider_modes
+use dsh_sandbox.index.workspace_writable_roots
+use dsh_sandbox.index.writable_roots
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(c))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    say("TRACE|" + js_json_stringify(fields))
+}
+
+fn drain_all() void {
+    var k = 0
+    while k < 16 {
+        drain_microtasks()
+        k = k + 1
+    }
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("val", JsVal.of_undefined())
+    var th = gp(p.share(), "then")
+    if th.tag() == TAG_FUNC {
+        var _t = call_2(th, p, mk_cb("save_ok", box.share()), mk_cb("save_noop", box.share()))
+    }
+    drain_all()
+    return gp(box, "val")
+}
+
+fn await_err(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(true))
+    box.set_str("err", JsVal.of_undefined())
+    var th = gp(p.share(), "then")
+    if th.tag() == TAG_FUNC {
+        var _t = call_2(th, p, mk_cb("save_ok", box.share()), mk_cb("save_err", box.share()))
+    }
+    drain_all()
+    var out = JsVal.of_object()
+    if gp(box.share(), "ok").as_bool() {
+        out.set_str("name", JsVal.of_str("NONE"))
+        out.set_str("code", JsVal.of_str(""))
+        out.set_str("message", JsVal.of_str(""))
+        return out
+    }
+    var err = gp(box, "err")
+    var nm = gp(err.share(), "name")
+    var cd = gp(err.share(), "code")
+    var ms = gp(err, "message")
+    out.set_str("name", JsVal.of_str(str_or_empty(nm)))
+    out.set_str("code", JsVal.of_str(str_or_empty(cd)))
+    out.set_str("message", JsVal.of_str(str_or_empty(ms)))
+    return out
+}
+
+fn str_or_empty(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn str_contains(haystack Str, needle Str) bool {
+    var hlen = haystack.len()
+    var nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    if nlen > hlen {
+        return false
+    }
+    var i = 0
+    var lim = hlen - nlen
+    while i <= lim {
+        if haystack.slice(i, i + nlen).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn arr_has_str(arr JsVal, target Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_STR && v.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn arr_all_unique(arr JsVal) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var a = arr.arr_get(i).as_str()
+        var j = i + 1
+        while j < arr.arr_len() {
+            if arr.arr_get(j).as_str() == a {
+                return false
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn spec_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "save_ok" {
+        state.set_str("val", arg_at(args, 0))
+        state.set_str("ok", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "save_err" {
+        state.set_str("err", arg_at(args, 0))
+        state.set_str("ok", JsVal.of_bool(false))
+        return JsVal.of_undefined()
+    }
+    if op == "save_noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "fake_sb_ctor" {
+        var ctx_js = arg_at(args, 0)
+        return call_1(js_sandbox_provider_ctor(), this_arg, ctx_js)
+    }
+    if op == "fake_sb_confine" {
+        var argv = arg_at(args, 0)
+        var policy = arg_at(args, 1)
+        var out_argv = JsVal.of_array()
+        out_argv.arr_push(JsVal.of_str("fake-runner"))
+        out_argv.arr_push(gp(policy, "mode"))
+        out_argv.arr_push(JsVal.of_str("--"))
+        var i = 0
+        while i < argv.arr_len() {
+            out_argv.arr_push(argv.arr_get(i))
+            i = i + 1
+        }
+        var dsig = JsVal.of_array()
+        dsig.arr_push(JsVal.of_str("permission denied"))
+        var r_codes = JsVal.of_array()
+        r_codes.arr_push(JsVal.of_int(125))
+        var r_sigs = JsVal.of_array()
+        r_sigs.arr_push(JsVal.of_str("fake-runner: "))
+        var rule = JsVal.of_object()
+        rule.set_str("allowedExitCodes", r_codes)
+        rule.set_str("fatalSignatures", r_sigs)
+        var rules = JsVal.of_array()
+        rules.arr_push(rule)
+        var res = JsVal.of_object()
+        res.set_str("argv", out_argv)
+        res.set_str("enforcement", JsVal.of_str("full"))
+        res.set_str("denialSignatures", dsig)
+        res.set_str("runnerFailureRules", rules)
+        return promise_resolve(res)
+    }
+    if op == "approver_req" {
+        var req = arg_at(args, 0)
+        var seen = gp(state.share(), "seen")
+        var rec = JsVal.of_object()
+        rec.set_str("reason", gp(req.share(), "reason"))
+        rec.set_str("hasSignal", JsVal.of_bool(req.has_own(JsKey.str("signal"))))
+        rec.set_str("displayReason", gp(req, "displayReason"))
+        seen.arr_push(rec)
+        return promise_resolve(gp(state, "outcome"))
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpecCb { op: op, state: state })
+}
+
+fn mk_approver(outcome Str, seen JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("outcome", JsVal.of_str(outcome))
+    st.set_str("seen", seen)
+    var obj = JsVal.of_object()
+    obj.set_str("request", mk_cb("approver_req", st))
+    return obj
+}
+
+fn mk_req(requested Str, effective Str, justification Str, subject Str) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("requestedMode", JsVal.of_str(requested))
+    r.set_str("effectiveMode", JsVal.of_str(effective))
+    r.set_str("justification", JsVal.of_str(justification))
+    r.set_str("subject", JsVal.of_str(subject))
+    return r
+}
+
+fn mk_approval(approver JsVal, agent JsVal, call_id Str, tool_name Str, signal JsVal) JsVal {
+    var a = JsVal.of_object()
+    if approver.tag() != TAG_UNDEFINED {
+        a.set_str("approver", approver)
+    }
+    if agent.tag() != TAG_UNDEFINED {
+        a.set_str("agent", agent)
+    }
+    a.set_str("callId", JsVal.of_str(call_id))
+    a.set_str("toolName", JsVal.of_str(tool_name))
+    if signal.tag() != TAG_UNDEFINED {
+        a.set_str("signal", signal)
+    }
+    return a
+}
+
+fn case_1_v01_vocabulary_and_provider() void {
+    var c = "case_1_v01_vocabulary_and_provider"
+    var u1 = sandbox_unavailable_error_create("workspace-write", JsVal.of_undefined())
+    var u2 = sandbox_unavailable_error_create("read-only", JsVal.of_str("landlock-run: denied"))
+    var cause = new_error_with_stack("SetNamedSecurityInfoW failed (Win32 5)", "")
+    var opts = JsVal.of_object()
+    opts.set_str("cause", cause)
+    var p1 = sandbox_preparation_error_create("cannot grant", "SANDBOX_PREPARATION_FAILED", opts)
+
+    var u1o = JsVal.of_object()
+    u1o.set_str("name", gp(u1.share(), "name"))
+    u1o.set_str("code", gp(u1.share(), "code"))
+    u1o.set_str("message", gp(u1.share(), "message"))
+    u1o.set_str("isHarness", JsVal.of_bool(is_harness_error(u1)))
+
+    var u2o = JsVal.of_object()
+    u2o.set_str("name", gp(u2.share(), "name"))
+    u2o.set_str("code", gp(u2.share(), "code"))
+    u2o.set_str("message", gp(u2, "message"))
+
+    var p1o = JsVal.of_object()
+    p1o.set_str("name", gp(p1.share(), "name"))
+    p1o.set_str("code", gp(p1.share(), "code"))
+    p1o.set_str("message", gp(p1.share(), "message"))
+    p1o.set_str("causeMsg", gp(gp(p1.share(), "cause"), "message"))
+    p1o.set_str("isHarness", JsVal.of_bool(is_harness_error(p1)))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("unavailableCode", JsVal.of_str(SANDBOX_UNAVAILABLE))
+    f1.set_str("prepCodes", sandbox_preparation_error_codes())
+    f1.set_str("u1", u1o)
+    f1.set_str("u2", u2o)
+    f1.set_str("p1", p1o)
+    emit_trace(c, 1, "errors", f1)
+
+    var ctor = Service.define_subclass("FakeSandboxProvider", js_sandbox_provider_ctor(), SpecCb { op: "fake_sb_ctor", state: JsVal.of_undefined() })
+    gp(ctor.share(), "prototype").set_str("confine", mk_cb("fake_sb_confine", JsVal.of_undefined()))
+    var ctx = Context.new()
+    var pf = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), ctor, JsVal.of_undefined())
+    var _pa = await_p(call_0(gp(pf.share(), "await"), pf))
+    var sb = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("sandbox"))
+    var argv = JsVal.of_array()
+    argv.arr_push(JsVal.of_str("echo"))
+    argv.arr_push(JsVal.of_str("hi"))
+    var policy = JsVal.of_object()
+    policy.set_str("mode", JsVal.of_str("read-only"))
+    policy.set_str("workspaceRoot", JsVal.of_str("/ws"))
+    var confined = await_p(call_2(gp(sb.share(), "confine"), sb.share(), argv, policy))
+    var f2 = JsVal.of_object()
+    f2.set_str("hasService", JsVal.of_bool(sb.tag() != TAG_UNDEFINED))
+    f2.set_str("argv", gp(confined.share(), "argv"))
+    f2.set_str("enforcement", gp(confined.share(), "enforcement"))
+    f2.set_str("denialSignatures", gp(confined.share(), "denialSignatures"))
+    f2.set_str("rulesLen", JsVal.of_int(gp(confined, "runnerFailureRules").arr_len()))
+    emit_trace(c, 2, "provider", f2)
+    var _df = await_p(call_0(gp(gp(ctx.js_val, "fiber"), "dispose"), gp(ctx.js_val, "fiber")))
+    say("CASE_PASS|" + c)
+}
+
+fn check_validate_one(perm JsVal, just JsVal) JsVal {
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        validate_escalation_args(perm, just)
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    var o = JsVal.of_object()
+    if !threw {
+        o.set_str("ok", JsVal.of_bool(true))
+        o.set_str("name", JsVal.of_str(""))
+        o.set_str("code", JsVal.of_str(""))
+        o.set_str("message", JsVal.of_str(""))
+        return o
+    }
+    o.set_str("ok", JsVal.of_bool(false))
+    o.set_str("name", JsVal.of_str(str_or_empty(gp(err.share(), "name"))))
+    o.set_str("code", JsVal.of_str(str_or_empty(gp(err.share(), "code"))))
+    o.set_str("message", JsVal.of_str(str_or_empty(gp(err, "message"))))
+    return o
+}
+
+fn case_2_v02_ladder_markers_and_validate() void {
+    var c = "case_2_v02_ladder_markers_and_validate"
+    var f1 = JsVal.of_object()
+    f1.set_str("escalationCodes", sandbox_escalation_error_codes())
+    f1.set_str("widerModes", wider_modes())
+    f1.set_str("targets", escalation_targets())
+    f1.set_str("denialRo", JsVal.of_str(sandbox_denial_marker("read-only")))
+    f1.set_str("denialWw", JsVal.of_str(sandbox_denial_marker("workspace-write")))
+    f1.set_str("hintCmd", JsVal.of_str(escalation_hint_marker("command")))
+    f1.set_str("hintOp", JsVal.of_str(escalation_hint_marker("operation")))
+    f1.set_str("descCmd", JsVal.of_str(sandbox_permissions_description("command")))
+    f1.set_str("descOp", JsVal.of_str(sandbox_permissions_description("operation")))
+    emit_trace(c, 1, "ladder_and_markers", f1)
+
+    var results = JsVal.of_array()
+    results.arr_push(check_validate_one(JsVal.of_undefined(), JsVal.of_undefined()))
+    results.arr_push(check_validate_one(JsVal.of_str("workspace-write"), JsVal.of_str("because needed")))
+    results.arr_push(check_validate_one(JsVal.of_str("workspace-write"), JsVal.of_undefined()))
+    results.arr_push(check_validate_one(JsVal.of_undefined(), JsVal.of_str("orphan")))
+    results.arr_push(check_validate_one(JsVal.of_str("workspace-write"), JsVal.of_str("   ")))
+    var f2 = JsVal.of_object()
+    f2.set_str("results", results)
+    emit_trace(c, 2, "validate_args", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_approve_escalation_matrix() void {
+    var c = "case_3_v03_approve_escalation_matrix"
+    var seen = JsVal.of_array()
+    var base_req = mk_req("workspace-write", "read-only", "need write access", "command")
+    var granted = await_p(approve_escalation(base_req.share(), mk_approval(mk_approver("allowed-once", seen.share()), JsVal.of_object(), "c1", "bash", JsVal.of_undefined())))
+    var before_rep = seen.arr_len()
+    var rep_ww = await_p(approve_escalation(mk_req("workspace-write", "workspace-write", "need write access", "command"), mk_approval(JsVal.of_undefined(), JsVal.of_undefined(), "c2", "bash", JsVal.of_undefined())))
+    var rep_df = await_p(approve_escalation(mk_req("danger-full-access", "danger-full-access", "need write access", "command"), mk_approval(JsVal.of_undefined(), JsVal.of_undefined(), "c3", "bash", JsVal.of_undefined())))
+    var first_seen = seen.arr_get(0)
+    var f1 = JsVal.of_object()
+    f1.set_str("granted", granted)
+    f1.set_str("seenReason", gp(first_seen.share(), "reason"))
+    f1.set_str("seenHasSignal", gp(first_seen.share(), "hasSignal"))
+    f1.set_str("displayReason", gp(first_seen, "displayReason"))
+    f1.set_str("repWw", rep_ww)
+    f1.set_str("repDf", rep_df)
+    f1.set_str("repAsked", JsVal.of_int(seen.arr_len() - before_rep))
+    emit_trace(c, 1, "grant_and_repeat", f1)
+
+    var ac = create_abort_controller()
+    var _ab = call_1(gp(ac.share(), "abort"), ac.share(), new_error_with_stack("caller stopped", ""))
+
+    var narrower = await_err(approve_escalation(mk_req("read-only", "workspace-write", "need write access", "command"), mk_approval(mk_approver("allowed-once", seen.share()), JsVal.of_object(), "c4", "bash", JsVal.of_undefined())))
+    var unknown_t = await_err(approve_escalation(mk_req("unknown-mode", "read-only", "need write access", "command"), mk_approval(mk_approver("allowed-once", seen.share()), JsVal.of_object(), "c5", "bash", JsVal.of_undefined())))
+    var no_app = await_err(approve_escalation(base_req.share(), mk_approval(JsVal.of_undefined(), JsVal.of_object(), "c6", "bash", JsVal.of_undefined())))
+    var no_ag = await_err(approve_escalation(base_req.share(), mk_approval(mk_approver("allowed-once", seen.share()), JsVal.of_undefined(), "c7", "bash", JsVal.of_undefined())))
+    var rejected = await_err(approve_escalation(mk_req("workspace-write", "read-only", "need write access", "operation"), mk_approval(mk_approver("rejected", seen.share()), JsVal.of_object(), "c8", "fs", JsVal.of_undefined())))
+    var c_no_sig = await_err(approve_escalation(base_req.share(), mk_approval(mk_approver("cancelled", seen.share()), JsVal.of_object(), "c9", "bash", JsVal.of_undefined())))
+    var c_aborted = await_err(approve_escalation(base_req.share(), mk_approval(mk_approver("cancelled", seen.share()), JsVal.of_object(), "c10", "bash", gp(ac, "signal"))))
+    var unavail = await_err(approve_escalation(base_req.share(), mk_approval(mk_approver("unavailable", seen.share()), JsVal.of_object(), "c11", "bash", JsVal.of_undefined())))
+    var bogus = await_err(approve_escalation(base_req, mk_approval(mk_approver("bogus", seen), JsVal.of_object(), "c12", "bash", JsVal.of_undefined())))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("narrower", narrower)
+    f2.set_str("unknownTarget", unknown_t)
+    f2.set_str("noApprover", no_app)
+    f2.set_str("noAgent", no_ag)
+    f2.set_str("rejected", rejected)
+    f2.set_str("cancelledNoSig", c_no_sig)
+    f2.set_str("cancelledAbortedSameErr", JsVal.of_bool(gp(c_aborted, "message").as_str() == "caller stopped"))
+    f2.set_str("unavailable", unavail)
+    f2.set_str("bogusHasMsg", JsVal.of_bool(gp(bogus, "message").as_str().len() > 0))
+    emit_trace(c, 2, "denials_and_abort", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn err_of(code Str, syscall Str, path JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("code", JsVal.of_str(code))
+    o.set_str("syscall", JsVal.of_str(syscall))
+    if path.tag() != TAG_UNDEFINED {
+        o.set_str("path", path)
+    }
+    return o
+}
+
+fn mk_policy(mode Str, ws Str, extra JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("mode", JsVal.of_str(mode))
+    o.set_str("workspaceRoot", JsVal.of_str(ws))
+    if extra.tag() != TAG_UNDEFINED {
+        o.set_str("additionalWritableRoots", extra)
+    }
+    return o
+}
+
+fn capture_root_err(ws Str, extra JsVal) JsVal {
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        var _r = workspace_writable_roots(mk_policy("workspace-write", ws, extra))
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    var o = JsVal.of_object()
+    if !threw {
+        o.set_str("code", JsVal.of_str(""))
+        o.set_str("hasPhysicalHint", JsVal.of_bool(false))
+        o.set_str("hasCannotRead", JsVal.of_bool(false))
+        o.set_str("hasExpectedDir", JsVal.of_bool(false))
+        return o
+    }
+    var ms = str_or_empty(gp(err.share(), "message"))
+    o.set_str("code", JsVal.of_str(str_or_empty(gp(err, "code"))))
+    o.set_str("hasPhysicalHint", JsVal.of_bool(str_contains(ms.clone(), "use the physical directory path")))
+    o.set_str("hasCannotRead", JsVal.of_bool(str_contains(ms.clone(), "cannot read the directory")))
+    o.set_str("hasExpectedDir", JsVal.of_bool(str_contains(ms, "expected an existing directory")))
+    return o
+}
+
+fn case_4_v04_diagnostics_and_roots() void {
+    var c = "case_4_v04_diagnostics_and_roots"
+    sandbox_fs_reset(false, "/tmpdir")
+    var ws = "/root/ws"
+    var extra = "/root/extra"
+    var file = "/root/file.txt"
+    var missing = "/root/missing"
+    var sym_alias = "/root/ws/alias"
+    sandbox_fs_add_dir("/tmp")
+    sandbox_fs_add_dir("/tmpdir")
+    sandbox_fs_add_dir(ws.clone())
+    sandbox_fs_add_dir(extra.clone())
+    sandbox_fs_add_file(file.clone())
+    sandbox_fs_add_symlink(sym_alias.clone(), extra.clone())
+
+    var runner = "landlock-run"
+    var notice = "landlock-run: partial enforcement (older Landlock ABI)"
+    var fatal = "landlock-run: ruleset creation failed"
+    var allowed = JsVal.of_array()
+    allowed.arr_push(JsVal.of_int(125))
+    var fsigs = JsVal.of_array()
+    fsigs.arr_push(JsVal.of_str(""))
+    fsigs.arr_push(JsVal.of_str(" "))
+    fsigs.arr_push(JsVal.of_str("landlock-run: "))
+    var ilines = JsVal.of_array()
+    ilines.arr_push(JsVal.of_str(notice.clone()))
+    var rule = JsVal.of_object()
+    rule.set_str("allowedExitCodes", allowed)
+    rule.set_str("fatalSignatures", fsigs)
+    rule.set_str("informationalLines", ilines)
+    var rules = JsVal.of_array()
+    rules.arr_push(rule)
+
+    var ug_sigs = JsVal.of_array()
+    ug_sigs.arr_push(JsVal.of_str("runner failed"))
+    var ug_rule = JsVal.of_object()
+    ug_rule.set_str("fatalSignatures", ug_sigs)
+    var ug_rules = JsVal.of_array()
+    ug_rules.arr_push(ug_rule)
+
+    var pd_sigs = JsVal.of_array()
+    pd_sigs.arr_push(JsVal.of_str("permission denied"))
+
+    var cls_n = classify_runner_failure(JsVal.of_int(125), notice.clone(), rules.share())
+    var cls_w = classify_runner_failure(JsVal.of_int(1), fatal.clone(), rules.share())
+    var cls_f = classify_runner_failure(JsVal.of_int(125), notice + "\r\nchild\r\n" + fatal, rules.share())
+    var cls_c = classify_runner_failure(JsVal.of_int(0), fatal.clone(), rules.share())
+    var cls_s = classify_runner_failure(JsVal.of_null(), fatal, rules)
+    var cls_u = classify_runner_failure(JsVal.of_int(1), "RUNNER FAILED: x", ug_rules)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("spEacces", JsVal.of_bool(is_runner_spawn_failure(err_of("EACCES", "spawn " + runner, JsVal.of_str(runner.clone())), JsVal.of_str(runner.clone()), ws.clone())))
+    f1.set_str("spEnoent", JsVal.of_bool(is_runner_spawn_failure(err_of("ENOENT", "spawn " + runner, JsVal.of_str(runner.clone())), JsVal.of_str(runner.clone()), ws.clone())))
+    f1.set_str("spEnoexec", JsVal.of_bool(is_runner_spawn_failure(err_of("ENOEXEC", "spawn " + runner, JsVal.of_str(runner.clone())), JsVal.of_str(runner.clone()), ws.clone())))
+    f1.set_str("spMissingCwd", JsVal.of_bool(is_runner_spawn_failure(err_of("ENOENT", "spawn " + runner, JsVal.of_str(runner.clone())), JsVal.of_str(runner.clone()), missing.clone())))
+    f1.set_str("spFileCwd", JsVal.of_bool(is_runner_spawn_failure(err_of("ENOENT", "spawn " + runner, JsVal.of_str(runner.clone())), JsVal.of_str(runner.clone()), file.clone())))
+    f1.set_str("spNoPathExact", JsVal.of_bool(is_runner_spawn_failure(err_of("ENOENT", "spawn " + runner, JsVal.of_undefined()), JsVal.of_str(runner.clone()), ws.clone())))
+    f1.set_str("spNoPathBare", JsVal.of_bool(is_runner_spawn_failure(err_of("ENOENT", "spawn", JsVal.of_undefined()), JsVal.of_str(runner.clone()), ws.clone())))
+    f1.set_str("spMismatch", JsVal.of_bool(is_runner_spawn_failure(err_of("ENOENT", "spawn", JsVal.of_str("other")), JsVal.of_str(runner.clone()), ws.clone())))
+    f1.set_str("spNull", JsVal.of_bool(is_runner_spawn_failure(JsVal.of_null(), JsVal.of_str(runner.clone()), ws.clone())))
+    f1.set_str("spNoRunner", JsVal.of_bool(is_runner_spawn_failure(err_of("ENOENT", "spawn", JsVal.of_str(runner.clone())), JsVal.of_undefined(), ws.clone())))
+    f1.set_str("clsNoticeOnly", null_if_undef(cls_n))
+    f1.set_str("clsWrongCode", null_if_undef(cls_w))
+    f1.set_str("clsFatal", null_if_undef(cls_f))
+    f1.set_str("clsClean", null_if_undef(cls_c))
+    f1.set_str("clsSignal", null_if_undef(cls_s))
+    f1.set_str("clsUngated", null_if_undef(cls_u))
+    f1.set_str("sigHit", JsVal.of_bool(matches_signature(JsVal.of_int(1), "PERMISSION DENIED", pd_sigs.share())))
+    f1.set_str("sigClean", JsVal.of_bool(matches_signature(JsVal.of_int(0), "permission denied", pd_sigs.share())))
+    f1.set_str("sigSignal", JsVal.of_bool(matches_signature(JsVal.of_null(), "permission denied", pd_sigs.share())))
+    f1.set_str("sigMiss", JsVal.of_bool(matches_signature(JsVal.of_int(1), "ok", pd_sigs)))
+    emit_trace(c, 1, "diagnostics", f1)
+
+    var ex_arr = JsVal.of_array()
+    ex_arr.arr_push(JsVal.of_str(extra.clone()))
+    var ex_dup = JsVal.of_array()
+    ex_dup.arr_push(JsVal.of_str(extra.clone()))
+    ex_dup.arr_push(JsVal.of_str(extra.clone()))
+    var ro_ws = workspace_writable_roots(mk_policy("read-only", ws.clone(), ex_arr.share()))
+    var ww_ws_raw = workspace_writable_roots(mk_policy("workspace-write", ws.clone(), ex_dup))
+    var ww_ws = JsVal.of_array()
+    var wi = 0
+    while wi < ww_ws_raw.arr_len() {
+        var pv = ww_ws_raw.arr_get(wi).as_str()
+        if pv == ws {
+            ww_ws.arr_push(JsVal.of_str("<WS>"))
+        } else if pv == extra {
+            ww_ws.arr_push(JsVal.of_str("<EXTRA>"))
+        } else {
+            ww_ws.arr_push(JsVal.of_str(pv))
+        }
+        wi = wi + 1
+    }
+    var ro_wr = writable_roots(mk_policy("read-only", ws.clone(), ex_arr.share()))
+    var ww_wr = writable_roots(mk_policy("workspace-write", ws.clone(), ex_arr))
+
+    var e_file_arr = JsVal.of_array()
+    e_file_arr.arr_push(JsVal.of_str(file))
+    var e_miss_arr = JsVal.of_array()
+    e_miss_arr.arr_push(JsVal.of_str(missing))
+    var e_sym_arr = JsVal.of_array()
+    e_sym_arr.arr_push(JsVal.of_str(sym_alias))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("canonMissing", JsVal.of_str(canonical_path("/does/not/exist/sb-xyz")))
+    f2.set_str("canonWsIsWs", JsVal.of_bool(canonical_path(ws.clone()) == ws))
+    f2.set_str("roWsLen", JsVal.of_int(ro_ws.arr_len()))
+    f2.set_str("roWrLen", JsVal.of_int(ro_wr.arr_len()))
+    f2.set_str("wwWs", ww_ws)
+    f2.set_str("wwWrHasWs", JsVal.of_bool(arr_has_str(ww_wr.share(), ws.clone())))
+    f2.set_str("wwWrHasExtra", JsVal.of_bool(arr_has_str(ww_wr.share(), extra)))
+    f2.set_str("wwWrHasTmp", JsVal.of_bool(arr_has_str(ww_wr.share(), "/tmp")))
+    f2.set_str("wwWrHasTmpdir", JsVal.of_bool(arr_has_str(ww_wr.share(), "/tmpdir")))
+    f2.set_str("wwWrDedup", JsVal.of_bool(arr_all_unique(ww_wr)))
+    f2.set_str("errFile", capture_root_err(ws.clone(), e_file_arr))
+    f2.set_str("errMissing", capture_root_err(ws.clone(), e_miss_arr))
+    f2.set_str("errSymlink", capture_root_err(ws, e_sym_arr))
+    emit_trace(c, 2, "roots", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn null_if_undef(v JsVal) JsVal {
+    if v.tag() == TAG_UNDEFINED {
+        return JsVal.of_null()
+    }
+    return v
+}
+
+fn main() int {
+    case_1_v01_vocabulary_and_provider()
+    case_2_v02_ladder_markers_and_validate()
+    case_3_v03_approve_escalation_matrix()
+    case_4_v04_diagnostics_and_roots()
+    say("ALL_SPEC_PASS|4")
+    return 0
+}
