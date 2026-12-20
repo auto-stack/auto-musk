@@ -13,6 +13,7 @@ use cordis.index.JsCallable
 use cordis.index.new_error_with_stack
 use cordis.index.promise_all
 use cordis.index.promise_finally
+use cordis.index.promise_reject
 use cordis.index.promise_resolve
 use cordis.index.promise_then
 use cordis.index.promise_with_resolvers
@@ -702,8 +703,20 @@ fn lr_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
         var p_copy = lr_shallow_copy_obj(payload)
         p_copy.set_str("next", next_fn.share())
         var policy = lr_gp(p_copy.share(), "retryPolicy")
-        if is_nullable(policy) {
-            return lr_track(lr_gp(state, "active"), lr_call_0(next_fn, JsVal.of_undefined()))
+        if policy.tag() == TAG_UNDEFINED {
+            var next_threw = false
+            var next_err = JsVal.of_undefined()
+            var next_out = JsVal.of_undefined()
+            try {
+                next_out = lr_call_0(next_fn, JsVal.of_undefined())
+            } catch m {
+                next_threw = true
+                next_err = take_thrown_val(m)
+            }
+            if next_threw {
+                return lr_track(lr_gp(state, "active"), promise_reject(next_err))
+            }
+            return lr_track(lr_gp(state, "active"), next_out)
         }
         var rctx = JsVal.of_object()
         rctx.set_str("st", state.share())
@@ -749,7 +762,7 @@ fn lr_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
                 var ds = JsVal.of_object()
                 ds.set_str("type", JsVal.of_str("error"))
                 ds.set_str("error", err_val)
-                return lr_dispatch("recover_after_always_downstream", dctx, JsVal.of_undefined(), list_of_1(ds))
+                return promise_then(promise_resolve(ds), lr_mk_cb("recover_after_always_downstream", dctx), JsVal.of_undefined())
             }
             var settled_p = promise_then(next_p, lr_mk_cb("ds_ok", JsVal.of_undefined()), lr_mk_cb("ds_err", JsVal.of_undefined()))
             return promise_then(settled_p, lr_mk_cb("recover_after_always_downstream", dctx), JsVal.of_undefined())
@@ -843,12 +856,6 @@ fn lr_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
     return JsVal.of_undefined()
 }
 
-fn list_of_1(v JsVal) List<JsVal> {
-    var a = List<JsVal>.new()
-    a.push(v.move)
-    return a
-}
-
 type LrCb as JsCallable {
     pub op Str
     pub state JsVal
@@ -884,38 +891,48 @@ pub fn apply(ctx Context, config JsVal, internals JsVal) JsVal {
     if is_nullable(cfg.share()) {
         cfg = JsVal.of_object()
     }
-    validate_config(cfg)
-
-    var random_fn = JsVal.of_undefined()
-    if !is_nullable(internals) && internals.tag() == TAG_OBJECT {
-        random_fn = lr_gp(internals, "random")
-    }
-
-    var sp = lr_gp(ctx.js_val.share(), "sessionProjections")
-    var reg_raw = lr_call_1(lr_gp(sp.share(), "register"), sp, llm_retry_projection_definition())
-
-    var st = JsVal.of_object()
-    st.set_str("ctx", ctx.js_val.share())
-    st.set_str("random", random_fn)
-    st.set_str("lifetime", create_abort_controller())
-    st.set_str("active", JsVal.of_array())
-    st.set_str("projHandle", JsVal.of_undefined())
-    st.set_str("disposeListener", JsVal.of_undefined())
-
-    // Handle both native Promise and callable-thenable handle returned by SessionProjectionRegistry.register.
-    var reg_then = lr_gp(reg_raw.share(), "then")
+    var setup_threw = false
+    var setup_err = JsVal.of_undefined()
     var reg_p = JsVal.of_undefined()
-    if reg_then.tag() == TAG_FUNC {
-        reg_p = lr_call_1(reg_then, reg_raw, lr_mk_cb("save_proj_handle", st.share()))
-    } else {
-        reg_p = promise_then(promise_resolve(reg_raw), lr_mk_cb("save_proj_handle", st.share()), JsVal.of_undefined())
+    try {
+        validate_config(cfg)
+
+        var random_fn = JsVal.of_undefined()
+        if !is_nullable(internals) && internals.tag() == TAG_OBJECT {
+            random_fn = lr_gp(internals, "random")
+        }
+
+        var sp = lr_gp(ctx.js_val.share(), "sessionProjections")
+        var reg_raw = lr_call_1(lr_gp(sp.share(), "register"), sp, llm_retry_projection_definition())
+
+        var st = JsVal.of_object()
+        st.set_str("ctx", ctx.js_val.share())
+        st.set_str("random", random_fn)
+        st.set_str("lifetime", create_abort_controller())
+        st.set_str("active", JsVal.of_array())
+        st.set_str("projHandle", JsVal.of_undefined())
+        st.set_str("disposeListener", JsVal.of_undefined())
+
+        // Handle both native Promise and callable-thenable handle returned by SessionProjectionRegistry.register.
+        var reg_then = lr_gp(reg_raw.share(), "then")
+        if reg_then.tag() == TAG_FUNC {
+            reg_p = lr_call_1(reg_then, reg_raw, lr_mk_cb("save_proj_handle", st.share()))
+        } else {
+            reg_p = promise_then(promise_resolve(reg_raw), lr_mk_cb("save_proj_handle", st.share()), JsVal.of_undefined())
+        }
+        st.set_str("projectionReady", reg_p.share())
+
+        var disp_listener = lr_call_2(lr_gp(ctx.js_val.share(), "on"), ctx.js_val.share(), JsVal.of_str("agent/request-error"), lr_mk_cb("on_request_error", st.share()))
+        st.set_str("disposeListener", disp_listener)
+
+        var _ef = lr_call_2(lr_gp(ctx.js_val.share(), "effect"), ctx.js_val, lr_mk_cb("eff_register", st), JsVal.of_str("llm-retry: abort and drain active recovery"))
+    } catch m {
+        setup_threw = true
+        setup_err = take_thrown_val(m)
     }
-    st.set_str("projectionReady", reg_p.share())
-
-    var disp_listener = lr_call_2(lr_gp(ctx.js_val.share(), "on"), ctx.js_val.share(), JsVal.of_str("agent/request-error"), lr_mk_cb("on_request_error", st.share()))
-    st.set_str("disposeListener", disp_listener)
-
-    var _ef = lr_call_2(lr_gp(ctx.js_val.share(), "effect"), ctx.js_val, lr_mk_cb("eff_register", st), JsVal.of_str("llm-retry: abort and drain active recovery"))
+    if setup_threw {
+        return promise_reject(setup_err)
+    }
     return reg_p
 }
 
