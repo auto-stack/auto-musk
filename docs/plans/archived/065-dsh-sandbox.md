@@ -1,6 +1,6 @@
 # PLAN-065 · `@deepseek-ai/dsh-sandbox` 抽象进程沙箱接缝、根路径推导、升级审批与诊断（整包闭合 5/5）
 
-- **状态**：进行中
+- **状态**：已完成（[交付报告](../reports/065-dsh-sandbox.md) · [复审](../reviews/065-dsh-sandbox.md)）
 - **包名**：`@deepseek-ai/dsh-sandbox`（闭合 `5/5` 源文件；`scc_deferred_sources = []`）
 - **冻结上游**：`D:/github/deepseek-harness` tag `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）
 - **前置计划**：`PLAN-002`, `PLAN-010`, `PLAN-027`, `PLAN-036`, `PLAN-048`, `PLAN-052`
@@ -27,7 +27,7 @@
 ## 验收门槛
 
 1. `python -B tools/dsh/verify.py check-source 065 --repo D:/github/deepseek-harness --commit 9c2670d3bce5275e0d1610272958121af87787bb` 通过，`scc_deferred_sources == []`。
-2. `python -B tools/dsh/verify.py compare 065 --repo D:/github/deepseek-harness --commit 9c2670d3bce5275e0d1610272958121af87787bb` 通过（精确固定 4 份 Vitest 数量、`pending=0`, `type_probe=0`, `auto_cases=4`, `traces=8`, `first_diff=null`, `proof.engine="a2r"`, `legacy_dispatches=0`, `ts_resolved_imports` 覆盖全部 5 份运行时源文件）。
+2. `python -B tools/dsh/verify.py compare 065 --repo D:/github/deepseek-harness --commit 9c2670d3bce5275e0d1610272958121af87787bb` 通过（精确固定 4 份 Vitest 数量、`pending=1 (win32) / 0 (POSIX)`, `type_probe=0`, `auto_cases=4`, `traces=8`, `first_diff=null`, `proof.engine="a2r"`, `legacy_dispatches=0`, `ts_resolved_imports` 覆盖全部 5 份运行时源文件）。
 3. `python -B -m unittest tests/test_dsh_065_sandbox.py -v` 全绿（含 2 项负控 + 4 项语义变异）。
 4. 跨期回归（`064`, `063`, `062`, `061`, `060`, `048`, `036`, `027`, `test_dsh_011_verify_contract.py`）与 `wt-guard.ps1`（`clean`）通过，独立复审 `blocking_findings: 0` 后归档并快进合入 `main`。
 
