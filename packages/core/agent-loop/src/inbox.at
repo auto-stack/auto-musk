@@ -1,0 +1,677 @@
+// Pure Auto `@deepseek-ai/dsh-agent-loop/inbox` mirrored from
+// `packages/core/agent-loop/src/inbox.ts`
+// (blob affe0c6b2f653888dc2177fd2987c6082a93f758) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+const MIN_SAFE_INT_F64 f64 = -9007199254740991.0d
+
+/// Type marker for `ReactLoopInbox`.
+pub type ReactLoopInbox {
+    pub raw JsVal
+}
+
+fn ib_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ib_arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ib_call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn ib_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn ib_new_error_with_cause(msg Str, cause JsVal) JsVal {
+    var err = new_error_with_stack(msg, "")
+    var _c = define_data_descriptor(err.share(), JsKey.str("cause"), cause, true, false, true)
+    return err
+}
+
+fn ib_is_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        var f = v.as_int().to(f64)
+        return f >= MIN_SAFE_INT_F64 && f <= MAX_SAFE_INT_F64
+    }
+    if t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f {
+            return false
+        }
+        if f < MIN_SAFE_INT_F64 || f > MAX_SAFE_INT_F64 {
+            return false
+        }
+        var iv = f.to(i64)
+        return iv.to(f64) == f
+    }
+    return false
+}
+
+fn ib_safe_int_val(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int()
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64().to(i64).to(int)
+    }
+    return 0
+}
+
+fn ib_trunc_to_offset(v JsVal, max_len int, is_start bool) int {
+    var t = v.tag()
+    if t == TAG_NAN || t == TAG_UNDEFINED || t == TAG_NULL {
+        return 0
+    }
+    if t == TAG_NEG_INF {
+        return 0
+    }
+    if t == TAG_POS_INF {
+        if is_start {
+            return max_len
+        }
+        return max_len
+    }
+    var tr = 0
+    if t == TAG_INT {
+        tr = v.as_int()
+    } else if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f {
+            return 0
+        }
+        if f >= max_len.to(f64) {
+            tr = max_len
+        } else if f <= (0 - max_len).to(f64) {
+            if is_start {
+                return 0
+            }
+            return 0
+        } else {
+            tr = f.to(i64).to(int)
+        }
+    } else if t == TAG_BOOL {
+        if v.as_bool() {
+            tr = 1
+        } else {
+            tr = 0
+        }
+    } else {
+        return 0
+    }
+    if is_start {
+        if tr < 0 {
+            var pos = max_len + tr
+            if pos < 0 { return 0 }
+            return pos
+        }
+        if tr > max_len { return max_len }
+        return tr
+    }
+    if tr < 0 { return 0 }
+    if tr > max_len { return max_len }
+    return tr
+}
+
+fn ib_clone_arr(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    if arr.tag() != TAG_ARRAY {
+        return out
+    }
+    var i = 0
+    var n = arr.arr_len()
+    while i < n {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn ib_slice_arr(arr JsVal, start int, end int) JsVal {
+    var out = JsVal.of_array()
+    if arr.tag() != TAG_ARRAY {
+        return out
+    }
+    var n = arr.arr_len()
+    var s = start
+    var e = end
+    if s < 0 { s = 0 }
+    if e > n { e = n }
+    var i = s
+    while i < e {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn ib_to_spliced(arr JsVal, start int, delete_count int, inserted JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = 0
+    if arr.tag() == TAG_ARRAY {
+        n = arr.arr_len()
+    }
+    var i = 0
+    while i < start && i < n {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    if inserted.tag() == TAG_ARRAY {
+        var j = 0
+        var m = inserted.arr_len()
+        while j < m {
+            out.arr_push(inserted.arr_get(j))
+            j = j + 1
+        }
+    }
+    var k = start + delete_count
+    while k < n {
+        out.arr_push(arr.arr_get(k))
+        k = k + 1
+    }
+    return out
+}
+
+fn ib_str_list_has(items List<Str>, target Str) bool {
+    var i = 0
+    while i < items.len() {
+        if items.get(i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ib_check_no_dup_ids(list_a JsVal, list_b JsVal) void {
+    var seen = List<Str>.new()
+    var i = 0
+    var na = list_a.arr_len()
+    while i < na {
+        var m = list_a.arr_get(i)
+        var mid = ib_gp(m, "id")
+        var id_s = ""
+        if mid.tag() == TAG_STR {
+            id_s = mid.as_str()
+        }
+        if ib_str_list_has(seen, id_s.clone()) {
+            throw_plain_error("Error", "message \"" + id_s + "\" is already pending")
+        }
+        seen.push(id_s.move)
+        i = i + 1
+    }
+    var j = 0
+    var nb = list_b.arr_len()
+    while j < nb {
+        var m2 = list_b.arr_get(j)
+        var mid2 = ib_gp(m2, "id")
+        var id_s2 = ""
+        if mid2.tag() == TAG_STR {
+            id_s2 = mid2.as_str()
+        }
+        if ib_str_list_has(seen, id_s2.clone()) {
+            throw_plain_error("Error", "message \"" + id_s2 + "\" is already pending")
+        }
+        seen.push(id_s2.move)
+        j = j + 1
+    }
+}
+
+fn ib_parse_state(val JsVal) JsVal {
+    if val.tag() != TAG_OBJECT {
+        throw_plain_error("Error", "inbox projection state must be an object")
+    }
+    var nt = ib_gp(val.share(), "next-turn")
+    var ns = ib_gp(val, "next-step")
+    if nt.tag() != TAG_ARRAY || ns.tag() != TAG_ARRAY {
+        throw_plain_error("Error", "inbox projection state requires array next-turn and next-step")
+    }
+    var out = JsVal.of_object()
+    out.set_str("next-turn", ib_clone_arr(nt))
+    out.set_str("next-step", ib_clone_arr(ns))
+    return out
+}
+
+fn ib_def_init() JsVal {
+    var out = JsVal.of_object()
+    out.set_str("next-turn", JsVal.of_array())
+    out.set_str("next-step", JsVal.of_array())
+    return out
+}
+
+fn ib_def_apply(state JsVal, event JsVal) JsVal {
+    if is_nullable(event) {
+        return state
+    }
+    var ev_ty = ib_gp(event.share(), "type")
+    if ev_ty.tag() != TAG_STR || ev_ty.as_str() != "agent/inbox/spliced" {
+        return state
+    }
+    var splice = ib_gp(event.share(), "data")
+    var seq_v = ib_gp(event, "seq")
+    var seq_s = "0"
+    if seq_v.tag() == TAG_INT {
+        seq_s = js_number_to_string(seq_v.as_int().to(f64))
+    } else if seq_v.tag() == TAG_FLOAT {
+        seq_s = js_number_to_string(seq_v.as_f64())
+    } else if seq_v.tag() == TAG_STR {
+        seq_s = seq_v.as_str()
+    }
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var res = JsVal.of_undefined()
+    try {
+        var target_v = ib_gp(splice.share(), "target")
+        if target_v.tag() != TAG_STR {
+            throw_plain_error("Error", "invalid inbox splice")
+        }
+        var target = target_v.as_str()
+        if target != "next-turn" && target != "next-step" {
+            throw_plain_error("Error", "invalid inbox splice")
+        }
+        var inbox = ib_gp(state.share(), target.clone())
+        var ilen = inbox.arr_len()
+        var start_v = ib_gp(splice.share(), "start")
+        var rc_v = ib_gp(splice.share(), "removedCount")
+        if rc_v.tag() == TAG_UNDEFINED {
+            rc_v = JsVal.of_int(0)
+        }
+        var ok_start = ib_is_safe_int(start_v.share())
+        var ok_rc = ib_is_safe_int(rc_v.share())
+        if !ok_start || !ok_rc {
+            throw_plain_error("Error", "invalid inbox splice")
+        }
+        var start = ib_safe_int_val(start_v)
+        var removed_count = ib_safe_int_val(rc_v)
+        if start < 0 || start > ilen || removed_count < 0 || start + removed_count > ilen {
+            throw_plain_error("Error", "invalid inbox splice")
+        }
+        var inserted = ib_gp(splice, "inserted")
+        if inserted.tag() != TAG_ARRAY {
+            throw_plain_error("Error", "invalid inbox splice")
+        }
+        var next = ib_to_spliced(inbox, start, removed_count, inserted)
+        var out = JsVal.of_object()
+        if target == "next-turn" {
+            var other = ib_gp(state, "next-step")
+            ib_check_no_dup_ids(next.share(), other.share())
+            out.set_str("next-turn", next)
+            out.set_str("next-step", other)
+        } else {
+            var other2 = ib_gp(state, "next-turn")
+            ib_check_no_dup_ids(other2.share(), next.share())
+            out.set_str("next-turn", other2)
+            out.set_str("next-step", next)
+        }
+        res = out
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        throw_js_val(ib_new_error_with_cause("invalid persisted inbox splice at session seq " + seq_s, err_val))
+    }
+    return res
+}
+
+fn ib_read_state(state JsVal) JsVal {
+    var rf = ib_gp(state, "readState")
+    return ib_call_0(rf, JsVal.of_undefined())
+}
+
+fn ib_emit(state JsVal, event_name Str, payload JsVal) void {
+    var disp = ib_gp(state, "dispatch")
+    var emit_fn = ib_gp(disp.share(), "emit")
+    if emit_fn.tag() == TAG_FUNC {
+        var _r = ib_call_2(emit_fn, disp, JsVal.of_str(event_name), payload)
+    }
+}
+
+fn ib_locate(state JsVal, message_id JsVal) JsVal {
+    var mid_s = ""
+    if message_id.tag() == TAG_STR {
+        mid_s = message_id.as_str()
+    } else {
+        return JsVal.of_undefined()
+    }
+    var cur = ib_read_state(state)
+    var nt = ib_gp(cur.share(), "next-turn")
+    var i = 0
+    while i < nt.arr_len() {
+        var m = nt.arr_get(i)
+        var id_v = ib_gp(m, "id")
+        if id_v.tag() == TAG_STR && id_v.as_str() == mid_s {
+            var loc = JsVal.of_object()
+            loc.set_str("target", JsVal.of_str("next-turn"))
+            loc.set_str("index", JsVal.of_int(i))
+            return loc
+        }
+        i = i + 1
+    }
+    var ns = ib_gp(cur, "next-step")
+    var j = 0
+    while j < ns.arr_len() {
+        var m2 = ns.arr_get(j)
+        var id_v2 = ib_gp(m2, "id")
+        if id_v2.tag() == TAG_STR && id_v2.as_str() == mid_s {
+            var loc2 = JsVal.of_object()
+            loc2.set_str("target", JsVal.of_str("next-step"))
+            loc2.set_str("index", JsVal.of_int(j))
+            return loc2
+        }
+        j = j + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn ib_mutate(
+    state JsVal,
+    target_v JsVal,
+    start_v JsVal,
+    delete_count_v JsVal,
+    inserted_v JsVal,
+    discard_removed bool,
+) JsVal {
+    var target = ""
+    if target_v.tag() == TAG_STR {
+        target = target_v.as_str()
+    }
+    var inserted = JsVal.of_array()
+    if inserted_v.tag() == TAG_ARRAY {
+        inserted = ib_clone_arr(inserted_v)
+    }
+    var cur = ib_read_state(state.share())
+    var inbox = ib_gp(cur.share(), target.clone())
+    var ilen = 0
+    if inbox.tag() == TAG_ARRAY {
+        ilen = inbox.arr_len()
+    }
+    var actual_start = ib_trunc_to_offset(start_v, ilen, true)
+    var rem_max = ilen - actual_start
+    var actual_del = ib_trunc_to_offset(delete_count_v, rem_max, false)
+    if actual_del == 0 && inserted.arr_len() == 0 {
+        return JsVal.of_array()
+    }
+    var candidate = ib_to_spliced(inbox.share(), actual_start, actual_del, inserted.share())
+    if target == "next-turn" {
+        ib_check_no_dup_ids(candidate, ib_gp(cur, "next-step"))
+    } else {
+        ib_check_no_dup_ids(ib_gp(cur, "next-turn"), candidate)
+    }
+    var splice_data = JsVal.of_object()
+    splice_data.set_str("target", JsVal.of_str(target))
+    splice_data.set_str("start", JsVal.of_int(actual_start))
+    if actual_del != 0 {
+        splice_data.set_str("removedCount", JsVal.of_int(actual_del))
+    }
+    splice_data.set_str("inserted", inserted)
+    if discard_removed && actual_del > 0 {
+        splice_data.set_str("outcome", JsVal.of_str("canceled"))
+    }
+    var removed = ib_slice_arr(inbox, actual_start, actual_start + actual_del)
+    var session = ib_gp(state.share(), "session")
+    var append_fn = ib_gp(session.share(), "append")
+    var event = ib_call_2(append_fn, session, JsVal.of_str("agent/inbox/spliced"), splice_data)
+    if discard_removed {
+        var i = 0
+        while i < removed.arr_len() {
+            var p = JsVal.of_object()
+            p.set_str("message", removed.arr_get(i))
+            ib_emit(state.share(), "agent/inbox/discarded", p)
+            i = i + 1
+        }
+    }
+    var ev_data = ib_gp(event, "data")
+    var ev_ins = ib_gp(ev_data, "inserted")
+    if ev_ins.tag() == TAG_ARRAY {
+        var j = 0
+        while j < ev_ins.arr_len() {
+            var p2 = JsVal.of_object()
+            p2.set_str("message", ev_ins.arr_get(j))
+            ib_emit(state.share(), "agent/inbox/inserted", p2)
+            j = j + 1
+        }
+    }
+    return removed
+}
+
+fn ib_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "schema_parse" {
+        return ib_parse_state(ib_arg_at(args, 0))
+    }
+    if op == "def_init" {
+        return ib_def_init()
+    }
+    if op == "def_apply" {
+        return ib_def_apply(ib_arg_at(args, 0), ib_arg_at(args, 1))
+    }
+    if op == "def_view" {
+        return ib_arg_at(args, 0)
+    }
+    if op == "clear" {
+        var cur_ns = ib_gp(ib_read_state(state.share()), "next-step")
+        var _c1 = ib_mutate(state.share(), JsVal.of_str("next-step"), JsVal.of_int(0), JsVal.of_int(cur_ns.arr_len()), JsVal.of_array(), true)
+        var cur_nt = ib_gp(ib_read_state(state.share()), "next-turn")
+        var _c2 = ib_mutate(state, JsVal.of_str("next-turn"), JsVal.of_int(0), JsVal.of_int(cur_nt.arr_len()), JsVal.of_array(), true)
+        return JsVal.of_undefined()
+    }
+    if op == "claim" {
+        var target_v = ib_arg_at(args, 0)
+        var turn_v = ib_arg_at(args, 1)
+        var cur_ns2 = ib_gp(ib_read_state(state.share()), "next-step")
+        var claimed = ib_mutate(state.share(), JsVal.of_str("next-step"), JsVal.of_int(0), JsVal.of_int(cur_ns2.arr_len()), JsVal.of_array(), false)
+        if target_v.tag() == TAG_STR && target_v.as_str() == "next-turn" {
+            var nt_claimed = ib_mutate(state.share(), JsVal.of_str("next-turn"), JsVal.of_int(0), JsVal.of_int(1), JsVal.of_array(), false)
+            var k = 0
+            while k < nt_claimed.arr_len() {
+                claimed.arr_push(nt_claimed.arr_get(k))
+                k = k + 1
+            }
+        }
+        var ci = 0
+        while ci < claimed.arr_len() {
+            var cp = JsVal.of_object()
+            cp.set_str("message", claimed.arr_get(ci))
+            cp.set_str("turn", turn_v.share())
+            ib_emit(state.share(), "agent/inbox/claimed", cp)
+            ci = ci + 1
+        }
+        return claimed
+    }
+    if op == "append" {
+        var target_a = ib_arg_at(args, 0)
+        var msg_a = ib_arg_at(args, 1)
+        var t_s = ""
+        if target_a.tag() == TAG_STR { t_s = target_a.as_str() }
+        var list_a = ib_gp(ib_read_state(state.share()), t_s)
+        var ins_a = JsVal.of_array()
+        ins_a.arr_push(msg_a)
+        var _ra = ib_mutate(state, target_a, JsVal.of_int(list_a.arr_len()), JsVal.of_int(0), ins_a, true)
+        return JsVal.of_undefined()
+    }
+    if op == "prepend" {
+        var target_p = ib_arg_at(args, 0)
+        var msg_p = ib_arg_at(args, 1)
+        var ins_p = JsVal.of_array()
+        ins_p.arr_push(msg_p)
+        var _rp = ib_mutate(state, target_p, JsVal.of_int(0), JsVal.of_int(0), ins_p, true)
+        return JsVal.of_undefined()
+    }
+    if op == "replace" {
+        var loc = ib_locate(state.share(), ib_arg_at(args, 0))
+        if loc.tag() == TAG_UNDEFINED {
+            return JsVal.of_bool(false)
+        }
+        var ins_r = JsVal.of_array()
+        ins_r.arr_push(ib_arg_at(args, 1))
+        var _rr = ib_mutate(state, ib_gp(loc.share(), "target"), ib_gp(loc, "index"), JsVal.of_int(1), ins_r, true)
+        return JsVal.of_bool(true)
+    }
+    if op == "remove" {
+        var loc2 = ib_locate(state.share(), ib_arg_at(args, 0))
+        if loc2.tag() == TAG_UNDEFINED {
+            return JsVal.of_bool(false)
+        }
+        var _rm = ib_mutate(state, ib_gp(loc2.share(), "target"), ib_gp(loc2, "index"), JsVal.of_int(1), JsVal.of_array(), true)
+        return JsVal.of_bool(true)
+    }
+    if op == "splice" {
+        return ib_mutate(state, ib_arg_at(args, 0), ib_arg_at(args, 1), ib_arg_at(args, 2), ib_arg_at(args, 3), true)
+    }
+    return JsVal.of_undefined()
+}
+
+type IbCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ib_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = IbCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn ib_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), IbCb { op: op, state: state })
+}
+
+type InboxProxy as JsProxyHandler {
+    pub state JsVal
+
+    fn trap_get(target JsVal, prop JsKey, _receiver JsVal) JsVal {
+        if prop.kind == 0 {
+            var k = prop.str_key.clone()
+            if k == "nextTurn" {
+                return ib_gp(ib_read_state(.state.share()), "next-turn")
+            }
+            if k == "nextStep" {
+                return ib_gp(ib_read_state(.state.share()), "next-step")
+            }
+            if k == "hasPending" {
+                var st = ib_read_state(.state.share())
+                var nt = ib_gp(st.share(), "next-turn")
+                var ns = ib_gp(st, "next-step")
+                return JsVal.of_bool(nt.arr_len() > 0 || ns.arr_len() > 0)
+            }
+        }
+        return proxy_get(target.share(), prop, target)
+    }
+
+    fn trap_set(_target JsVal, _prop JsKey, _value JsVal, _receiver JsVal) bool {
+        return false
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        if prop.kind == 0 {
+            var k = prop.str_key.clone()
+            if k == "nextTurn" || k == "nextStep" || k == "hasPending" {
+                return true
+            }
+        }
+        return target.has_own(prop)
+    }
+
+    fn trap_apply(_target JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = InboxProxy { state: .state.share() }
+        return h
+    }
+}
+
+/// Wire validation schema for persisted inbox projection state (`inboxProjectionSchema`).
+pub fn inbox_projection_schema() JsVal {
+    var empty = JsVal.of_undefined()
+    var schema = JsVal.of_object()
+    schema.set_str("parse", ib_mk_cb("schema_parse", empty))
+    return schema
+}
+
+/// Standard durable projection definition for pending agent input (`inboxProjectionDefinition`).
+pub fn inbox_projection_definition() JsVal {
+    var empty = JsVal.of_undefined()
+    var schema = inbox_projection_schema()
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", schema.share())
+    wire.set_str("view", ib_mk_cb("def_view", empty.share()))
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("inbox"))
+    def.set_str("stateSchema", schema)
+    def.set_str("init", ib_mk_cb("def_init", empty.share()))
+    def.set_str("apply", ib_mk_cb("def_apply", empty))
+    def.set_str("wire", wire)
+    def.set_str("stateVersion", JsVal.of_int(1))
+    return def
+}
+
+/// Create a `ReactLoopInbox` facade backed by `read_state`, `session`, and `dispatch`.
+pub fn create_react_loop_inbox(read_state JsVal, session JsVal, dispatch JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("readState", read_state)
+    st.set_str("session", session)
+    st.set_str("dispatch", dispatch)
+    var target = JsVal.of_object()
+    target.set_str("clear", ib_mk_cb("clear", st.share()))
+    target.set_str("claim", ib_mk_cb("claim", st.share()))
+    target.set_str("append", ib_mk_cb("append", st.share()))
+    target.set_str("prepend", ib_mk_cb("prepend", st.share()))
+    target.set_str("replace", ib_mk_cb("replace", st.share()))
+    target.set_str("remove", ib_mk_cb("remove", st.share()))
+    target.set_str("splice", ib_mk_cb("splice", st.share()))
+    return create_proxy(target, InboxProxy { state: st })
+}

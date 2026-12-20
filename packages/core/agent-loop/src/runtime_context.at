@@ -1,0 +1,591 @@
+// Pure Auto `@deepseek-ai/dsh-agent-loop/runtime-context` mirrored from
+// `packages/core/agent-loop/src/runtime-context.ts`
+// (blob 6a1a48f263eada036a212573d1a47cd17b7da00a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_llm.index.create_system_message
+use dsh_llm.index.create_user_message
+use dsh_session.index.is_replacement_surface_event
+use util_values.index.deep_equal_json
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+const RC_SOURCE Str = "runtime-context"
+const RC_CLEARED Str = "<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.\n</system-reminder>"
+const RC_INTRO_INITIAL Str = "The following information describes your current session:"
+const RC_INTRO_UPDATE Str = "The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries."
+
+/// Type marker for `SystemPromptCommit`.
+pub type SystemPromptCommit {
+    pub raw JsVal
+}
+
+/// Type marker for `SystemPromptDecisionInput`.
+pub type SystemPromptDecisionInput {
+    pub raw JsVal
+}
+
+/// Type marker for `SystemPromptProjection`.
+pub type SystemPromptProjection {
+    pub raw JsVal
+}
+
+/// Type marker for `RuntimeContextProjection`.
+pub type RuntimeContextProjection {
+    pub raw JsVal
+}
+
+fn rc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rc_arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn rc_call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn rc_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn rc_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn rc_same_val(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta != tb {
+        return false
+    }
+    if ta == TAG_UNDEFINED || ta == TAG_NULL {
+        return true
+    }
+    if ta == TAG_INT {
+        return a.as_int() == b.as_int()
+    }
+    if ta == TAG_STR {
+        return a.as_str() == b.as_str()
+    }
+    if ta == TAG_BOOL {
+        return a.as_bool() == b.as_bool()
+    }
+    return a.raw == b.raw
+}
+
+fn rc_seq_eq(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == TAG_INT && tb == TAG_INT {
+        return a.as_int() == b.as_int()
+    }
+    return rc_same_val(a, b)
+}
+
+fn rc_seq_in_list(list JsVal, target JsVal) bool {
+    if list.tag() != TAG_ARRAY {
+        return false
+    }
+    var i = 0
+    var n = list.arr_len()
+    while i < n {
+        if rc_seq_eq(list.arr_get(i), target.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn rc_is_owned(message JsVal) bool {
+    var src = rc_gp(message, "source")
+    if is_nullable(src) {
+        return false
+    }
+    var kind = rc_gp(src, "kind")
+    return kind.tag() == TAG_STR && kind.as_str() == RC_SOURCE
+}
+
+fn rc_sections_of(message JsVal) JsVal {
+    var src = rc_gp(message, "source")
+    if is_nullable(src) {
+        return JsVal.of_undefined()
+    }
+    var kind = rc_gp(src.share(), "kind")
+    var form = rc_gp(src.share(), "form")
+    if kind.tag() == TAG_STR && kind.as_str() == RC_SOURCE && form.tag() == TAG_STR && form.as_str() == "snapshot" {
+        return rc_gp(src, "sections")
+    }
+    return JsVal.of_undefined()
+}
+
+fn rc_text_of(message JsVal) JsVal {
+    var content = rc_gp(message, "content")
+    if content.tag() != TAG_ARRAY || content.arr_len() != 1 {
+        return JsVal.of_undefined()
+    }
+    var blk = content.arr_get(0)
+    if is_nullable(blk) {
+        return JsVal.of_undefined()
+    }
+    var bt = rc_gp(blk.share(), "type")
+    if bt.tag() == TAG_STR && bt.as_str() == "text" {
+        var txt = rc_gp(blk, "text")
+        if txt.tag() == TAG_STR {
+            return txt
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn rc_surface_nodes(session JsVal) JsVal {
+    var surf = rc_gp(session, "surface")
+    if is_nullable(surf) {
+        return JsVal.of_array()
+    }
+    var nodes = rc_gp(surf.share(), "nodes")
+    if nodes.tag() == TAG_ARRAY {
+        return nodes
+    }
+    var get_nodes = rc_gp(surf.share(), "_getNodes")
+    if get_nodes.tag() == TAG_FUNC {
+        var out = rc_call_0(get_nodes, surf)
+        if out.tag() == TAG_ARRAY {
+            return out
+        }
+    }
+    return JsVal.of_array()
+}
+
+fn rc_system_nodes(session JsVal) JsVal {
+    var nodes = rc_surface_nodes(session.share())
+    var out = JsVal.of_array()
+    var event_at_fn = rc_gp(session.share(), "eventAt")
+    var i = 0
+    var n = nodes.arr_len()
+    while i < n {
+        var seq = nodes.arr_get(i)
+        var ev = JsVal.of_undefined()
+        if event_at_fn.tag() == TAG_FUNC {
+            ev = rc_call_1(event_at_fn.share(), session.share(), seq.share())
+        }
+        if !is_nullable(ev) {
+            var ev_ty = rc_gp(ev.share(), "type")
+            if ev_ty.tag() == TAG_STR && ev_ty.as_str() == "system/message" {
+                var data = rc_gp(ev, "data")
+                var msg = rc_gp(data, "message")
+                var content = rc_gp(msg.share(), "content")
+                var text_v = JsVal.of_undefined()
+                if content.tag() == TAG_ARRAY && content.arr_len() == 0 {
+                    text_v = JsVal.of_str("")
+                } else {
+                    text_v = rc_text_of(msg)
+                }
+                var entry = JsVal.of_object()
+                entry.set_str("seq", seq.move)
+                entry.set_str("text", text_v.move)
+                out.arr_push(entry.move)
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn rc_node_text_is_empty(node JsVal) bool {
+    var tv = rc_gp(node, "text")
+    return tv.tag() == TAG_STR && tv.as_str() == ""
+}
+
+fn rc_node_text_eq(node JsVal, rendered Str) bool {
+    var tv = rc_gp(node, "text")
+    return tv.tag() == TAG_STR && tv.as_str() == rendered
+}
+
+fn rc_make_replace_commit(seq JsVal, text Str) JsVal {
+    var op = JsVal.of_object()
+    op.set_str("op", JsVal.of_str("replace"))
+    op.set_str("startSeq", seq.share())
+    op.set_str("endSeq", seq.share())
+    var src_seqs = JsVal.of_array()
+    src_seqs.arr_push(seq.move)
+    var intent = JsVal.of_object()
+    intent.set_str("surfaceOp", op.move)
+    intent.set_str("sourceEventSeqs", src_seqs.move)
+    var commit = JsVal.of_object()
+    commit.set_str("message", create_system_message(text))
+    commit.set_str("intent", intent.move)
+    return commit
+}
+
+fn rc_make_append_commit(text Str) JsVal {
+    var intent = JsVal.of_object()
+    intent.set_str("surfaceOp", JsVal.of_str("append"))
+    var commit = JsVal.of_object()
+    commit.set_str("message", create_system_message(text))
+    commit.set_str("intent", intent.move)
+    return commit
+}
+
+fn rc_sp_project(state JsVal, rendered_v JsVal, input JsVal) JsVal {
+    var rendered = ""
+    if rendered_v.tag() == TAG_STR {
+        rendered = rendered_v.as_str()
+    }
+    var session = rc_gp(state, "session")
+    var nodes = rc_system_nodes(session)
+    var out = JsVal.of_array()
+    if nodes.arr_len() == 0 {
+        out.arr_push(rc_make_append_commit(rendered))
+        return out
+    }
+    var head = nodes.arr_get(0)
+    var latest = head.share()
+    var j = nodes.arr_len() - 1
+    while j >= 0 {
+        var cand = nodes.arr_get(j)
+        var is_empty = rc_node_text_is_empty(cand.share())
+        if !is_empty {
+            latest = cand.move
+            break
+        }
+        j = j - 1
+    }
+    var in_history_v = rc_gp(input.share(), "inHistory")
+    var in_history = in_history_v.tag() == TAG_BOOL && in_history_v.as_bool()
+    var starts_series_v = rc_gp(input, "startsSeries")
+    var starts_series = starts_series_v.tag() == TAG_BOOL && starts_series_v.as_bool()
+    var latest_eq = rc_node_text_eq(latest, rendered.clone())
+    var need_rebaseline = !in_history || rendered.len() == 0 || (starts_series && !latest_eq)
+    if need_rebaseline {
+        var k = 1
+        while k < nodes.arr_len() {
+            var tail = nodes.arr_get(k)
+            var tail_empty = rc_node_text_is_empty(tail.share())
+            if !tail_empty {
+                out.arr_push(rc_make_replace_commit(rc_gp(tail, "seq"), ""))
+            }
+            k = k + 1
+        }
+        var head_eq = rc_node_text_eq(head.share(), rendered.clone())
+        if !head_eq {
+            out.arr_push(rc_make_replace_commit(rc_gp(head, "seq"), rendered))
+        }
+        return out
+    }
+    if latest_eq {
+        return out
+    }
+    out.arr_push(rc_make_append_commit(rendered))
+    return out
+}
+
+fn rc_is_js_ws(cp int) bool {
+    if cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20 {
+        return true
+    }
+    if cp == 0xA0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF {
+        return true
+    }
+    if cp >= 0x2000 && cp <= 0x200A {
+        return true
+    }
+    return false
+}
+
+fn rc_ascii_lower(cp int) int {
+    if cp >= 0x41 && cp <= 0x5A {
+        return cp + 32
+    }
+    return cp
+}
+
+fn rc_unit_to_str(units List<int>, idx int) Str {
+    var u = units.get(idx)
+    if u >= 0xD800 && u <= 0xDBFF && idx + 1 < units.len() {
+        var lo = units.get(idx + 1)
+        if lo >= 0xDC00 && lo <= 0xDFFF {
+            var cp = 0x10000 + ((u - 0xD800) * 0x400) + (lo - 0xDC00)
+            return char.from_codepoint(cp).to(Str)
+        }
+    }
+    return char.from_codepoint(u).to(Str)
+}
+
+/// Escape `/<\/system-reminder\s*>/gi` -> `<\/...` over UTF-16 code units, preserving original case.
+fn rc_escape_closing_reminder_tags(text Str) Str {
+    var units = str_to_utf16(text)
+    var n = units.len()
+    var pat = str_to_utf16("</system-reminder")
+    var plen = pat.len()
+    var out = ""
+    var i = 0
+    while i < n {
+        var matched = false
+        var end_pos = 0
+        if i + plen < n && units.get(i) == 0x3C && units.get(i + 1) == 0x2F {
+            var ok = true
+            var p = 0
+            while p < plen {
+                if rc_ascii_lower(units.get(i + p)) != pat.get(p) {
+                    ok = false
+                    break
+                }
+                p = p + 1
+            }
+            if ok {
+                var q = i + plen
+                while q < n && rc_is_js_ws(units.get(q)) {
+                    q = q + 1
+                }
+                if q < n && units.get(q) == 0x3E {
+                    matched = true
+                    end_pos = q + 1
+                }
+            }
+        }
+        if matched {
+            out = out + "<\\/"
+            var m = i + 2
+            while m < end_pos {
+                var u = units.get(m)
+                if u >= 0xD800 && u <= 0xDBFF && m + 1 < end_pos {
+                    var lo = units.get(m + 1)
+                    if lo >= 0xDC00 && lo <= 0xDFFF {
+                        var cp = 0x10000 + ((u - 0xD800) * 0x400) + (lo - 0xDC00)
+                        out = out + char.from_codepoint(cp).to(Str)
+                        m = m + 2
+                        continue
+                    }
+                }
+                out = out + char.from_codepoint(u).to(Str)
+                m = m + 1
+            }
+            i = end_pos
+        } else {
+            var u2 = units.get(i)
+            if u2 >= 0xD800 && u2 <= 0xDBFF && i + 1 < n {
+                var lo2 = units.get(i + 1)
+                if lo2 >= 0xDC00 && lo2 <= 0xDFFF {
+                    var cp2 = 0x10000 + ((u2 - 0xD800) * 0x400) + (lo2 - 0xDC00)
+                    out = out + char.from_codepoint(cp2).to(Str)
+                    i = i + 2
+                    continue
+                }
+            }
+            out = out + rc_unit_to_str(units, i)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn rc_ctx_on_event(state JsVal, subject JsVal, event JsVal) void {
+    var session = rc_gp(state.share(), "session")
+    if !rc_same_val(subject, session) {
+        return
+    }
+    if is_nullable(event) {
+        return
+    }
+    var ev_ty = rc_gp(event.share(), "type")
+    if ev_ty.tag() == TAG_STR && ev_ty.as_str() == "user/message" {
+        var data = rc_gp(event.share(), "data")
+        if rc_is_owned(data.share()) {
+            state.set_str("retainedKind", JsVal.of_int(2))
+            state.set_str("retainedSeq", rc_gp(event, "seq"))
+            state.set_str("retainedSections", rc_sections_of(data))
+            return
+        }
+    }
+    var kind = rc_gp(state.share(), "retainedKind").as_int()
+    if kind == 2 {
+        var is_rep = is_replacement_surface_event(event.share())
+        if is_rep {
+            var src_seqs = rc_gp(event, "sourceEventSeqs")
+            var rseq = rc_gp(state.share(), "retainedSeq")
+            if rc_seq_in_list(src_seqs, rseq) {
+                state.set_str("retainedKind", JsVal.of_int(1))
+                state.set_str("retainedSeq", JsVal.of_undefined())
+                state.set_str("retainedSections", JsVal.of_undefined())
+            }
+        }
+    }
+}
+
+fn rc_ctx_project(state JsVal, sections JsVal) JsVal {
+    var kind = rc_gp(state.share(), "retainedKind").as_int()
+    var prev_sections = JsVal.of_undefined()
+    if kind == 2 {
+        prev_sections = rc_gp(state, "retainedSections")
+    }
+    var sec_len = 0
+    if sections.tag() == TAG_ARRAY {
+        sec_len = sections.arr_len()
+    }
+    if kind == 0 && sec_len == 0 {
+        return JsVal.of_undefined()
+    }
+    if prev_sections.tag() != TAG_UNDEFINED {
+        var eq = deep_equal_json(prev_sections, sections.share())
+        if eq {
+            return JsVal.of_undefined()
+        }
+    }
+    var intro = RC_INTRO_UPDATE
+    if kind == 0 {
+        intro = RC_INTRO_INITIAL
+    }
+    var snapshot = RC_CLEARED
+    if sec_len > 0 {
+        var raw_body = ""
+        var i = 0
+        while i < sec_len {
+            if i > 0 {
+                raw_body = raw_body + "\n\n"
+            }
+            var sec = sections.arr_get(i)
+            var t = rc_gp(sec, "text")
+            if t.tag() == TAG_STR {
+                raw_body = raw_body + t.as_str()
+            }
+            i = i + 1
+        }
+        var escaped = rc_escape_closing_reminder_tags(raw_body)
+        snapshot = "<system-reminder>\n" + intro + "\n\n" + escaped + "\n</system-reminder>"
+    }
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(snapshot))
+    var content = JsVal.of_array()
+    content.arr_push(blk.move)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str(RC_SOURCE))
+    src.set_str("form", JsVal.of_str("snapshot"))
+    src.set_str("sections", sections)
+    var inp = JsVal.of_object()
+    inp.set_str("content", content.move)
+    inp.set_str("source", src.move)
+    return create_user_message(inp.move)
+}
+
+fn rc_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "sp_project" {
+        return rc_sp_project(state, rc_arg_at(args, 0), rc_arg_at(args, 1))
+    }
+    if op == "ctx_on_event" {
+        rc_ctx_on_event(state, rc_arg_at(args, 0), rc_arg_at(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "ctx_project" {
+        return rc_ctx_project(state, rc_arg_at(args, 0))
+    }
+    return JsVal.of_undefined()
+}
+
+type RcCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return rc_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RcCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn rc_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), RcCb { op: op, state: state })
+}
+
+/// Create a `SystemPromptProjection` bound to `session`.
+pub fn create_system_prompt_projection(session JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("session", session)
+    var obj = JsVal.of_object()
+    obj.set_str("project", rc_mk_cb("sp_project", st))
+    return obj
+}
+
+/// Create a `RuntimeContextProjection` bound to `ctx` and `session`.
+pub fn create_runtime_context_projection(ctx JsVal, session JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("session", session.share())
+    // 0 = undefined (no snapshot ever existed), 1 = null (none retained), 2 = { seq, sections }
+    st.set_str("retainedKind", JsVal.of_int(0))
+    st.set_str("retainedSeq", JsVal.of_undefined())
+    st.set_str("retainedSections", JsVal.of_undefined())
+
+    var surf_nodes = rc_surface_nodes(session.share())
+    var snap_fn = rc_gp(session.share(), "snapshotEvents")
+    if snap_fn.tag() == TAG_FUNC {
+        var events = rc_call_0(snap_fn, session.share())
+        if events.tag() == TAG_ARRAY {
+            var i = events.arr_len() - 1
+            while i >= 0 {
+                var ev = events.arr_get(i)
+                var ev_ty = rc_gp(ev.share(), "type")
+                if ev_ty.tag() == TAG_STR && ev_ty.as_str() == "user/message" {
+                    var data = rc_gp(ev.share(), "data")
+                    if rc_is_owned(data.share()) {
+                        var cur_kind = rc_gp(st.share(), "retainedKind").as_int()
+                        if cur_kind == 0 {
+                            st.set_str("retainedKind", JsVal.of_int(1))
+                        }
+                        var ev_seq = rc_gp(ev, "seq")
+                        if rc_seq_in_list(surf_nodes.share(), ev_seq.share()) {
+                            st.set_str("retainedKind", JsVal.of_int(2))
+                            st.set_str("retainedSeq", ev_seq)
+                            st.set_str("retainedSections", rc_sections_of(data))
+                            break
+                        }
+                    }
+                }
+                i = i - 1
+            }
+        }
+    }
+
+    var on_fn = rc_gp(ctx.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var listener = rc_mk_cb("ctx_on_event", st.share())
+        var _off = rc_call_2(on_fn, ctx, JsVal.of_str("session/event"), listener)
+    }
+
+    var obj = JsVal.of_object()
+    obj.set_str("project", rc_mk_cb("ctx_project", st))
+    return obj
+}

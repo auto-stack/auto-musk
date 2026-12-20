@@ -1,0 +1,314 @@
+// Pure Auto `@deepseek-ai/dsh-agent-loop/assistant-stream` mirrored from
+// `packages/core/agent-loop/src/assistant-stream.ts`
+// (blob 8cbcc9e3c2bf16af84f884bd7db3aa8ea455625a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsDate
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm.index.AssistantStreamAccumulator
+use dsh_llm.index.BlockAssembler
+use dsh_llm.index.assistant_stream_accumulator_create
+use dsh_llm.index.block_assembler_create
+use dsh_llm.index.llm_attempt_id
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+/// Type marker for `AssistantStreamAttempt`.
+pub type AssistantStreamAttempt {
+    pub raw JsVal
+}
+
+fn as_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn as_arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn as_call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn as_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn as_str_of(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_STR {
+        return v.as_str()
+    }
+    if t == TAG_INT {
+        return js_number_to_string(v.as_int().to(f64))
+    }
+    if t == TAG_FLOAT {
+        return js_number_to_string(v.as_f64())
+    }
+    if t == TAG_NEG_ZERO {
+        return "0"
+    }
+    return ""
+}
+
+fn as_i64_to_js(v i64) JsVal {
+    if v >= -2147483648i64 && v <= 2147483647i64 {
+        return JsVal.of_int(v.to(int))
+    }
+    return JsVal.of_float(v.to(f64))
+}
+
+fn as_clone_arr(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    if arr.tag() != TAG_ARRAY {
+        return out
+    }
+    var i = 0
+    var n = arr.arr_len()
+    while i < n {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn as_acc(state JsVal) AssistantStreamAccumulator {
+    return AssistantStreamAccumulator { state: as_gp(state, "accState") }
+}
+
+fn as_asm(state JsVal) BlockAssembler {
+    return BlockAssembler { state: as_gp(state, "asmState") }
+}
+
+fn as_emit_frame(state JsVal, frame JsVal) void {
+    var emit_fn = as_gp(state, "emit")
+    var _r = as_call_1(emit_fn, JsVal.of_undefined(), frame)
+}
+
+fn as_next_rev(state JsVal) JsVal {
+    var nr_fn = as_gp(state, "nextRevision")
+    return as_call_0(nr_fn, JsVal.of_undefined())
+}
+
+fn as_abandon(state JsVal) void {
+    state.set_str("terminal", JsVal.of_bool(true))
+    var outcome = JsVal.of_object()
+    outcome.set_str("kind", JsVal.of_str("abandoned"))
+    var frame = JsVal.of_object()
+    frame.set_str("type", JsVal.of_str("end"))
+    frame.set_str("attemptId", as_gp(state.share(), "attemptId"))
+    frame.set_str("revision", as_next_rev(state.share()))
+    frame.set_str("index", as_gp(state.share(), "index"))
+    frame.set_str("outcome", outcome)
+    as_emit_frame(state, frame)
+}
+
+fn as_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "start" {
+        var frame = JsVal.of_object()
+        frame.set_str("type", JsVal.of_str("start"))
+        frame.set_str("attemptId", as_gp(state.share(), "attemptId"))
+        frame.set_str("revision", as_next_rev(state.share()))
+        frame.set_str("turn", as_gp(state.share(), "turn"))
+        frame.set_str("step", as_gp(state.share(), "step"))
+        as_emit_frame(state, frame)
+        return JsVal.of_undefined()
+    }
+    if op == "push" {
+        var chunk = as_arg_at(args, 0)
+        var now_v = as_i64_to_js(JsDate.now().ms)
+        var pair = JsVal.of_object()
+        pair.set_str("time", now_v)
+        pair.set_str("chunk", chunk)
+        var acc = as_acc(state.share())
+        var timed = acc.push(pair)
+        var asm = as_asm(state.share())
+        asm.push(as_gp(timed.share(), "chunk"))
+        var cur_idx = as_gp(state.share(), "index").as_int()
+        state.set_str("index", JsVal.of_int(cur_idx + 1))
+        var frame = JsVal.of_object()
+        frame.set_str("type", JsVal.of_str("chunk"))
+        frame.set_str("attemptId", as_gp(state.share(), "attemptId"))
+        frame.set_str("revision", as_next_rev(state.share()))
+        frame.set_str("index", JsVal.of_int(cur_idx))
+        frame.set_str("time", as_gp(timed.share(), "time"))
+        frame.set_str("chunk", as_gp(timed, "chunk"))
+        as_emit_frame(state, frame)
+        return JsVal.of_undefined()
+    }
+    if op == "settle" {
+        var event_type = as_arg_at(args, 0)
+        var append_fn = as_arg_at(args, 1)
+        var threw = false
+        var err_val = JsVal.of_undefined()
+        var seq = JsVal.of_undefined()
+        try {
+            seq = as_call_0(append_fn, JsVal.of_undefined())
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            as_abandon(state)
+            throw_js_val(err_val)
+        }
+        state.set_str("terminal", JsVal.of_bool(true))
+        var outcome = JsVal.of_object()
+        outcome.set_str("kind", JsVal.of_str("committed"))
+        outcome.set_str("eventType", event_type)
+        outcome.set_str("seq", seq)
+        var frame = JsVal.of_object()
+        frame.set_str("type", JsVal.of_str("end"))
+        frame.set_str("attemptId", as_gp(state.share(), "attemptId"))
+        frame.set_str("revision", as_next_rev(state.share()))
+        frame.set_str("index", as_gp(state.share(), "index"))
+        frame.set_str("outcome", outcome)
+        as_emit_frame(state, frame)
+        return JsVal.of_undefined()
+    }
+    if op == "abandon" {
+        as_abandon(state)
+        return JsVal.of_undefined()
+    }
+    if op == "blocks" {
+        var asm2 = as_asm(state)
+        return asm2.blocks()
+    }
+    if op == "interruptedBlocks" {
+        var asm3 = as_asm(state)
+        return asm3.interrupted_blocks()
+    }
+    return JsVal.of_undefined()
+}
+
+type AsCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return as_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AsCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn as_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), AsCb { op: op, state: state })
+}
+
+type AttemptProxy as JsProxyHandler {
+    pub state JsVal
+
+    fn trap_get(target JsVal, prop JsKey, _receiver JsVal) JsVal {
+        if prop.kind == 0 {
+            var k = prop.str_key.clone()
+            if k == "ended" {
+                return as_gp(.state.share(), "terminal")
+            }
+            if k == "stream" {
+                var acc = as_acc(.state.share())
+                return as_clone_arr(acc.snapshot())
+            }
+            if k == "usage" {
+                var asm = as_asm(.state.share())
+                return asm.usage()
+            }
+            if k == "finish" {
+                var asm2 = as_asm(.state.share())
+                return asm2.finish()
+            }
+            if k == "replayState" {
+                var asm3 = as_asm(.state.share())
+                return asm3.replay_state()
+            }
+        }
+        return proxy_get(target.share(), prop, target)
+    }
+
+    fn trap_set(_target JsVal, _prop JsKey, _value JsVal, _receiver JsVal) bool {
+        return false
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        if prop.kind == 0 {
+            var k = prop.str_key.clone()
+            if k == "ended" || k == "stream" || k == "usage" || k == "finish" || k == "replayState" {
+                return true
+            }
+        }
+        return target.has_own(prop)
+    }
+
+    fn trap_apply(_target JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = AttemptProxy { state: .state.share() }
+        return h
+    }
+}
+
+/// Create an `AssistantStreamAttempt` bound to one model attempt lifecycle.
+pub fn create_assistant_stream_attempt(
+    session_id JsVal,
+    attempt JsVal,
+    next_revision JsVal,
+    turn JsVal,
+    step JsVal,
+    emit JsVal,
+) JsVal {
+    var acc = assistant_stream_accumulator_create()
+    var asm = block_assembler_create()
+    var aid = llm_attempt_id(as_str_of(session_id) + ":" + as_str_of(attempt))
+    var st = JsVal.of_object()
+    st.set_str("accState", acc.state)
+    st.set_str("asmState", asm.state)
+    st.set_str("attemptId", JsVal.of_str(aid.clone()))
+    st.set_str("index", JsVal.of_int(0))
+    st.set_str("terminal", JsVal.of_bool(false))
+    st.set_str("nextRevision", next_revision)
+    st.set_str("turn", turn.share())
+    st.set_str("step", step.share())
+    st.set_str("emit", emit)
+
+    var target = JsVal.of_object()
+    var _d1 = define_data_descriptor(target.share(), JsKey.str("attemptId"), JsVal.of_str(aid), false, true, true)
+    var _d2 = define_data_descriptor(target.share(), JsKey.str("turn"), turn, false, true, true)
+    var _d3 = define_data_descriptor(target.share(), JsKey.str("step"), step, false, true, true)
+    target.set_str("start", as_mk_cb("start", st.share()))
+    target.set_str("push", as_mk_cb("push", st.share()))
+    target.set_str("settle", as_mk_cb("settle", st.share()))
+    target.set_str("abandon", as_mk_cb("abandon", st.share()))
+    target.set_str("blocks", as_mk_cb("blocks", st.share()))
+    target.set_str("interruptedBlocks", as_mk_cb("interruptedBlocks", st.share()))
+    return create_proxy(target, AttemptProxy { state: st })
+}
