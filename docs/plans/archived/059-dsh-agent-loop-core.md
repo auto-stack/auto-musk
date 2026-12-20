@@ -1,6 +1,6 @@
 # PLAN-059 · `@deepseek-ai/dsh-agent-loop` 常量、流帧封装、运行时上下文/系统提示投影与收件箱（第 1/2 片）
 
-- **状态**：进行中
+- **状态**：已完成（基线 `deda351` + R2 修复 `3207346`，独立复审 R2 `PASS`，`blocking_findings: 0`）
 - **包名**：`@deepseek-ai/dsh-agent-loop`（`4/6` 源文件；`scc_deferred_sources = ["packages/core/agent-loop/src/agent.ts", "packages/core/agent-loop/src/index.ts"]`）
 - **冻结上游**：`D:/github/deepseek-harness` tag `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）
 - **前置计划**：`PLAN-010`, `PLAN-022`, `PLAN-027`, `PLAN-036`, `PLAN-043`, `PLAN-046`, `PLAN-047`, `PLAN-048`, `PLAN-051`, `PLAN-052`, `PLAN-053`, `PLAN-055`, `PLAN-056`
@@ -37,3 +37,12 @@
 - `SystemPromptProjection` 兼容 `session.surface.nodes` 与 `dsh_session` 的 `session.surface._getNodes()`；多块/非文本 system 节点返回 `text = undefined`（不视为 `""`）。
 - `RuntimeContextProjection` 使用 3 态 `retained`（`0=undefined`, `1=null`, `2={ seq, sections }`），基于 UTF-16 码元按 `/<\/system-reminder\s*>/gi` 原大小写转义为 `<\/...`。
 - `PLAN_SPECS["059"].ts_typeprobe_exact_optional = False`：与 `PLAN_SPECS["046"]`–`["058"]` 一致。
+
+## 最终验证证据
+
+- `check-source 059`：PASS（`commit=9c2670d3bce5`, `manifests=397`, `vendor=9`, `symbols=8`, `scc_deferred_sources=["packages/core/agent-loop/src/agent.ts", "packages/core/agent-loop/src/index.ts"]`）。
+- `compare 059`（R2 `3207346`）：PASS（`vitest=28/28`, `pending=0`, `type_probe=0`, `auto_cases=4`, `traces=8`, `first_diff=null`, `proof.engine="a2r"`, `legacy_dispatches=0`, `bin_sha256=5b2fe5a4ad0e22fb`）。
+- `tests/test_dsh_059_agent_loop_core.py`（R2）：`3/3 OK`（`754.499s`）。
+- `tests/test_dsh_011_verify_contract.py`（R1）：`4/4 OK`（`136.007s`）。
+- 跨期回归（R1）：`058`（`208/208`）、`056`（`28/28`）、`053`（`81/81`）、`052`（`475/475`）、`048`（`139/139`）、`027`（`skip(probe)`）全绿。
+- 独立复审：[059-dsh-agent-loop-core.md](../../reviews/059-dsh-agent-loop-core.md)（R1 `FAIL` 2 项已在 `3207346` 修复 → R2 `VERDICT: PASS`，`blocking_findings: 0`）；交付报告：[059-dsh-agent-loop-core.md](../../reports/059-dsh-agent-loop-core.md)。
