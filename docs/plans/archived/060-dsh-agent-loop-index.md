@@ -1,6 +1,6 @@
 # PLAN-060 · `@deepseek-ai/dsh-agent-loop` 驱动循环 `ReactLoopAgent`、`AgentLoop` 服务与入口桶（第 2/2 片）
 
-- **状态**：进行中
+- **状态**：已完成（R2 独立复审 `VERDICT: PASS`，`blocking_findings: 0`，见 [复审](../reviews/060-dsh-agent-loop-index.md) · [交付报告](../reports/060-dsh-agent-loop-index.md)）
 - **包名**：`@deepseek-ai/dsh-agent-loop`（闭合 `6/6` 源文件；`scc_deferred_sources = []`）
 - **冻结上游**：`D:/github/deepseek-harness` tag `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）
 - **前置计划**：`PLAN-010`, `PLAN-022`, `PLAN-027`, `PLAN-034`, `PLAN-036`, `PLAN-043`, `PLAN-046`, `PLAN-047`, `PLAN-048`, `PLAN-049`, `PLAN-051`, `PLAN-052`, `PLAN-053`, `PLAN-054`, `PLAN-055`, `PLAN-056`, `PLAN-057`, `PLAN-058`, `PLAN-059`
@@ -34,3 +34,12 @@
 - 纯 Auto 实现，零 `.rs` / 零 `use.rs` / 零 `extern "C"`，全部跨包依赖仅经 `<pkg>.index.*` 桶入口导入，全部 `JsCallable <= 2` 字段，严格使用 `vendor/cosmokit/src/misc.at` 精确 `TAG_*` 常量，全部文件 LF-only（`0` CRLF）。
 - `index.at` 仅再导出上游 `index.ts` 列出的公共符号（`DEFAULT_MAX_PARALLEL_TOOL_CALLS`, `CONFIGURED_AGENT_IDENTITIES_KEY`, `LauncherAgentIdentity`, `ConfiguredAgentIdentities`, `Config`, `AgentLoop` 及对应纯 Auto 辅助函数/构造器），不导出 `agent.at`、`inbox.at`、`runtime_context.at`、`assistant_stream.at`。
 - `PLAN_SPECS["060"].ts_typeprobe_exact_optional = False`：与 `PLAN_SPECS["046"]`–`["059"]` 一致。
+- `PLAN_SPECS["060"].auto_rt_budget = 33_554_432`：7 套完整 7 服务运行时线性消耗约 18–19M WU（略超默认 `16,777,216`），仅对 `060` 显式传入 `A2X_RT_BUDGET` 并记入收据。
+
+## 最终验证证据（`ed1e965`）
+
+- `check-source 060`：PASS（`commit=9c2670d3bce5`, `manifests=397`, `vendor=9`, `symbols=4`, `scc_deferred_sources=[]`）。
+- `compare 060`：PASS（`vitest=479/480`, `failed=0`, `pending=1`, `type_probe=0`, `auto_cases=4`, `traces=8`, `first_diff=null`, `proof.engine="a2r"`, `legacy_dispatches=0`, `auto_rt_budget=33554432`, `bin_sha256=ab3429b8f9c8c7ef`）。
+- `tests/test_dsh_060_agent_loop_index.py`：3/3 OK（基线 `2983256`，合入后 `main` 全量复验覆盖 `ed1e965`）。
+- 跨期回归：`059`（3/3 OK）、`011`（4/4 OK）、`058`/`056`/`054`/`053`/`052`/`049`/`048`/`043`/`027` 全部 PASS。
+- 独立复审：R1（`e3e44c73-5aac-4f63-9077-0817248e2214`）`FAIL`（2 blocking，已于 `ed1e965` 修复）→ R2（`a844e20a-a51a-44b4-9dea-7666edd10657`）`PASS`（`blocking_findings: 0`, `non_blocking_findings: 3`）。
