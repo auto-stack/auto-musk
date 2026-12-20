@@ -1,0 +1,365 @@
+// Pure Auto `@deepseek-ai/dsh-fs-patch` Codex-style batch patch parser mirrored from
+// `packages/fs/fs-patch/src/parse.ts`
+// (blob 8aa513289e65511f447e7c543b6843a4782ecfae) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Copyright 2025 OpenAI (Apache-2.0 portions) / DeepSeek (MIT). See upstream/licenses/dsh-fs-patch-LICENSE.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+
+const BEGIN Str = "*** Begin Patch"
+const END Str = "*** End Patch"
+const EOF Str = "*** End of File"
+const MOVE Str = "*** Move to: "
+const ADD Str = "*** Add File: "
+const DELETE Str = "*** Delete File: "
+const UPDATE Str = "*** Update File: "
+const ENV_ID Str = "*** Environment ID:"
+
+/// Syntax failure carrying a 1-based line number and reason (`PatchParseError`).
+pub type PatchParseError {
+    pub line_number int
+    pub reason Str
+    pub raw JsVal
+
+    static fn create(line_number int, reason Str) PatchParseError {
+        var msg = "Invalid patch at line " + line_number.to(Str) + ": " + reason
+        var err = new_error_with_stack(msg, "PatchParseError: " + msg)
+        err.set_str("name", JsVal.of_str("PatchParseError"))
+        err.set_str("lineNumber", JsVal.of_int(line_number))
+        err.set_str("reason", JsVal.of_str(reason.clone()))
+        return PatchParseError { line_number: line_number, reason: reason, raw: err }
+    }
+}
+
+fn throw_parse_error(line_number int, reason Str) void {
+    var pe = PatchParseError.create(line_number, reason)
+    throw_js_val(pe.raw)
+}
+
+/// Exact Unicode `\p{White_Space}` BMP predicate (25 codepoints; explicitly excludes BOM 0xFEFF).
+pub fn is_unicode_whitespace_cp(cp int) bool {
+    if cp >= 9 && cp <= 13 { return true }
+    if cp == 32 || cp == 133 || cp == 160 || cp == 5760 { return true }
+    if cp >= 8192 && cp <= 8202 { return true }
+    if cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288 { return true }
+    return false
+}
+
+fn trim_end_ws(value Str) Str {
+    var end = value.len()
+    while end > 0 && is_unicode_whitespace_cp(value.char_at(end - 1).to_codepoint()) {
+        end = end - 1
+    }
+    return value.slice(0, end).to(Str)
+}
+
+fn trim_ws(value Str) Str {
+    var n = value.len()
+    var start = 0
+    while start < n && is_unicode_whitespace_cp(value.char_at(start).to_codepoint()) {
+        start = start + 1
+    }
+    var end = n
+    while end > start && is_unicode_whitespace_cp(value.char_at(end - 1).to_codepoint()) {
+        end = end - 1
+    }
+    return value.slice(start, end).to(Str)
+}
+
+fn starts_with_str(s Str, prefix Str) bool {
+    var pl = prefix.len()
+    if s.len() < pl {
+        return false
+    }
+    return s.slice(0, pl).to(Str) == prefix
+}
+
+fn ends_with_str(s Str, suffix Str) bool {
+    var sl = s.len()
+    var xl = suffix.len()
+    if sl < xl {
+        return false
+    }
+    return s.slice(sl - xl, sl).to(Str) == suffix
+}
+
+fn gp(obj JsVal, key Str) JsVal {
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+/// Split string on `\r?\n` (lone `\r` is preserved).
+fn split_crlf_or_lf(s Str) JsVal {
+    var out = JsVal.of_array()
+    var n = s.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        if s.char_at(i).to_codepoint() == 10 {
+            var end = i
+            if end > start && s.char_at(end - 1).to_codepoint() == 13 {
+                end = end - 1
+            }
+            out.arr_push(JsVal.of_str(s.slice(start, end).to(Str)))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.arr_push(JsVal.of_str(s.slice(start, n).to(Str)))
+    return out
+}
+
+fn patch_lines(patch Str) JsVal {
+    var n = patch.len()
+    var lead_end = 0
+    var offset = 0
+    while lead_end < n {
+        var cp = patch.char_at(lead_end).to_codepoint()
+        if is_unicode_whitespace_cp(cp) {
+            if cp == 10 {
+                offset = offset + 1
+            }
+            lead_end = lead_end + 1
+        } else {
+            break
+        }
+    }
+    var trimmed = trim_ws(patch)
+    var raw_lines = split_crlf_or_lf(trimmed)
+    var lines = JsVal.of_array()
+    var i = 0
+    while i < raw_lines.arr_len() {
+        var item = JsVal.of_object()
+        item.set_str("text", raw_lines.arr_get(i))
+        item.set_str("number", JsVal.of_int(offset + i + 1))
+        lines.arr_push(item)
+        i = i + 1
+    }
+
+    var cnt = lines.arr_len()
+    var first_text = gp(lines.arr_get(0), "text").as_str()
+    var last_text = gp(lines.arr_get(cnt - 1), "text").as_str()
+    var is_heredoc = first_text == "<<EOF" || first_text == "<<'EOF'" || first_text == "<<\"EOF\""
+    if is_heredoc && ends_with_str(last_text, "EOF") && cnt >= 4 {
+        var sliced = JsVal.of_array()
+        var j = 1
+        while j < cnt - 1 {
+            sliced.arr_push(lines.arr_get(j))
+            j = j + 1
+        }
+        lines = sliced
+    }
+
+    var lcnt = lines.arr_len()
+    var start_line = lines.arr_get(0)
+    var end_line = lines.arr_get(lcnt - 1)
+    if trim_ws(gp(start_line.share(), "text").as_str()) != BEGIN {
+        throw_parse_error(gp(start_line, "number").as_int(), "Expected '" + BEGIN + "'")
+    }
+    if trim_ws(gp(end_line.share(), "text").as_str()) != END {
+        throw_parse_error(gp(end_line, "number").as_int(), "Expected '" + END + "'")
+    }
+
+    var out = JsVal.of_array()
+    var k = 0
+    while k < lcnt {
+        var ln = lines.arr_get(k)
+        var txt = gp(ln.share(), "text").as_str()
+        if k < lcnt - 1 && txt.len() > 0 && txt.char_at(txt.len() - 1).to_codepoint() == 13 {
+            txt = txt.slice(0, txt.len() - 1).to(Str)
+        }
+        var rec = JsVal.of_object()
+        rec.set_str("text", JsVal.of_str(txt))
+        rec.set_str("number", gp(ln, "number"))
+        out.arr_push(rec)
+        k = k + 1
+    }
+    return out
+}
+
+fn empty_hunk(hunk JsVal) bool {
+    var ol = gp(hunk.share(), "oldLines").arr_len()
+    var nl = gp(hunk, "newLines").arr_len()
+    return ol == 0 && nl == 0
+}
+
+fn ensure_update(op JsVal, line_number int) void {
+    if op.tag() != 6 {
+        return
+    }
+    if gp(op.share(), "kind").as_str() != "update" {
+        return
+    }
+    var hunks = gp(op.share(), "hunks")
+    var hlen = hunks.arr_len()
+    if hlen == 0 {
+        var path = gp(op.share(), "path").as_str()
+        var ln = gp(op, "lineNumber").as_int()
+        throw_parse_error(ln, "Update for '" + path + "' requires at least one hunk")
+    }
+    var last = hunks.arr_get(hlen - 1)
+    if empty_hunk(last) {
+        throw_parse_error(line_number, "Update hunk must contain context, added, or removed lines")
+    }
+}
+
+fn new_hunk(line_number int) JsVal {
+    var h = JsVal.of_object()
+    h.set_str("lineNumber", JsVal.of_int(line_number))
+    h.set_str("oldLines", JsVal.of_array())
+    h.set_str("newLines", JsVal.of_array())
+    h.set_str("isEndOfFile", JsVal.of_bool(false))
+    return h
+}
+
+fn read_update(op JsVal, line JsVal) void {
+    var raw_text = gp(line.share(), "text").as_str()
+    var line_number = gp(line, "number").as_int()
+    var text = trim_end_ws(raw_text.clone())
+    var hunks = gp(op.share(), "hunks")
+    var hlen = hunks.arr_len()
+    var has_prev = hlen > 0
+    var previous = JsVal.of_undefined()
+    if has_prev {
+        previous = hunks.arr_get(hlen - 1)
+    }
+    var marker = text == "@@" || starts_with_str(text.clone(), "@@ ")
+    if has_prev && gp(previous.share(), "isEndOfFile").as_bool() {
+        if text == "" {
+            return
+        }
+        if !marker {
+            throw_parse_error(line_number, "Expected '@@' after '*** End of File'")
+        }
+    }
+    var has_move = gp(op.share(), "moveTo").tag() != 0
+    if !has_prev && !has_move && starts_with_str(text.clone(), MOVE) {
+        op.set_str("moveTo", JsVal.of_str(text.slice(MOVE.len(), text.len()).to(Str)))
+        return
+    }
+    if marker {
+        if has_prev && empty_hunk(previous.share()) {
+            throw_parse_error(line_number, "Update hunk must contain context, added, or removed lines")
+        }
+        var hunk = new_hunk(line_number)
+        if starts_with_str(text.clone(), "@@ ") {
+            hunk.set_str("context", JsVal.of_str(text.slice(3, text.len()).to(Str)))
+        }
+        hunks.arr_push(hunk)
+        return
+    }
+    if text == EOF {
+        if has_prev {
+            if empty_hunk(previous.share()) {
+                throw_parse_error(line_number, "Update hunk must contain context, added, or removed lines")
+            }
+            previous.set_str("isEndOfFile", JsVal.of_bool(true))
+        }
+        return
+    }
+    var has_prefix = raw_text.len() > 0
+    var prefix_cp = 0
+    if has_prefix {
+        prefix_cp = raw_text.char_at(0).to_codepoint()
+    }
+    if raw_text != "" && prefix_cp != 32 && prefix_cp != 43 && prefix_cp != 45 {
+        throw_parse_error(line_number, "Expected a context (' '), added ('+'), removed ('-') line, or '@@'")
+    }
+    var target_hunk = previous
+    if !has_prev {
+        var nh = new_hunk(line_number)
+        target_hunk = nh.share()
+        hunks.arr_push(nh)
+    }
+    var content = ""
+    if raw_text.len() > 1 {
+        content = raw_text.slice(1, raw_text.len()).to(Str)
+    }
+    if prefix_cp == 43 {
+        gp(target_hunk, "newLines").arr_push(JsVal.of_str(content))
+    } else if prefix_cp == 45 {
+        gp(target_hunk, "oldLines").arr_push(JsVal.of_str(content))
+    } else {
+        gp(target_hunk.share(), "oldLines").arr_push(JsVal.of_str(content.clone()))
+        gp(target_hunk, "newLines").arr_push(JsVal.of_str(content))
+    }
+}
+
+/// Parse a complete Codex-style patch without reading or modifying files (`parsePatch`).
+pub fn parse_patch(patch Str) JsVal {
+    var lines = patch_lines(patch)
+    var operations = JsVal.of_array()
+    var ended = false
+    var lcnt = lines.arr_len()
+    var i = 1
+    while i < lcnt {
+        var line = lines.arr_get(i)
+        var line_text = gp(line.share(), "text").as_str()
+        var line_number = gp(line.share(), "number").as_int()
+        var is_last = i == lcnt - 1
+        var oplen = operations.arr_len()
+        var op = JsVal.of_undefined()
+        var op_kind = ""
+        if oplen > 0 {
+            op = operations.arr_get(oplen - 1)
+            op_kind = gp(op.share(), "kind").as_str()
+        }
+        var header = ""
+        if op_kind == "update" && !is_last {
+            header = trim_end_ws(line_text.clone())
+        } else {
+            header = trim_ws(line_text.clone())
+        }
+        if ended && !is_last {
+            if trim_ws(line_text) != "" {
+                throw_parse_error(line_number, "Unexpected content after '" + END + "'")
+            }
+            i = i + 1
+            continue
+        }
+        if header == END {
+            ensure_update(op, line_number)
+            ended = true
+        } else if starts_with_str(header.clone(), ADD) {
+            ensure_update(op, line_number)
+            var aop = JsVal.of_object()
+            aop.set_str("kind", JsVal.of_str("add"))
+            aop.set_str("path", JsVal.of_str(header.slice(ADD.len(), header.len()).to(Str)))
+            aop.set_str("lineNumber", JsVal.of_int(line_number))
+            aop.set_str("content", JsVal.of_str(""))
+            operations.arr_push(aop)
+        } else if starts_with_str(header.clone(), DELETE) {
+            ensure_update(op, line_number)
+            var dop = JsVal.of_object()
+            dop.set_str("kind", JsVal.of_str("delete"))
+            dop.set_str("path", JsVal.of_str(header.slice(DELETE.len(), header.len()).to(Str)))
+            dop.set_str("lineNumber", JsVal.of_int(line_number))
+            operations.arr_push(dop)
+        } else if starts_with_str(header.clone(), UPDATE) {
+            ensure_update(op, line_number)
+            var uop = JsVal.of_object()
+            uop.set_str("kind", JsVal.of_str("update"))
+            uop.set_str("path", JsVal.of_str(header.slice(UPDATE.len(), header.len()).to(Str)))
+            uop.set_str("lineNumber", JsVal.of_int(line_number))
+            uop.set_str("hunks", JsVal.of_array())
+            operations.arr_push(uop)
+        } else if oplen == 0 && starts_with_str(header, ENV_ID) {
+            throw_parse_error(line_number, "Environment ID headers are unsupported; the caller selects the filesystem provider")
+        } else if op_kind == "add" && starts_with_str(line_text.clone(), "+") {
+            var cur = gp(op.share(), "content").as_str()
+            var rest = ""
+            if line_text.len() > 1 {
+                rest = line_text.slice(1, line_text.len()).to(Str)
+            }
+            op.set_str("content", JsVal.of_str(cur + rest + "\n"))
+        } else if op_kind == "update" {
+            read_update(op, line)
+        } else {
+            throw_parse_error(line_number, "Expected an Add File, Delete File, or Update File header; added content must start with +")
+        }
+        i = i + 1
+    }
+    return operations
+}

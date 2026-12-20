@@ -1,0 +1,288 @@
+// Pure Auto `@deepseek-ai/dsh-fs-patch` NormalizeToLf hunk updater mirrored from
+// `packages/fs/fs-patch/src/apply.ts`
+// (blob 718627d760d9058c2596c60aacf16bddd52099b3) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Copyright 2025 OpenAI (Apache-2.0 portions) / DeepSeek (MIT). See upstream/licenses/dsh-fs-patch-LICENSE.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.proxy_get
+use parse.is_unicode_whitespace_cp
+
+fn gp(obj JsVal, key Str) JsVal {
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn trim_ws_bounds(value Str, leading bool) Str {
+    var start = 0
+    var end = value.len()
+    if leading {
+        while start < end && is_unicode_whitespace_cp(value.char_at(start).to_codepoint()) {
+            start = start + 1
+        }
+    }
+    while end > start && is_unicode_whitespace_cp(value.char_at(end - 1).to_codepoint()) {
+        end = end - 1
+    }
+    return value.slice(start, end).to(Str)
+}
+
+fn map_punct_cp(cp int) Str {
+    if (cp >= 8208 && cp <= 8213) || cp == 8722 {
+        return "-"
+    }
+    if cp >= 8216 && cp <= 8219 {
+        return "'"
+    }
+    if cp >= 8220 && cp <= 8223 {
+        return "\""
+    }
+    if cp == 160 || (cp >= 8194 && cp <= 8202) || cp == 8239 || cp == 8287 || cp == 12288 {
+        return " "
+    }
+    return ""
+}
+
+fn normalize_punctuation(value Str) Str {
+    var trimmed = trim_ws_bounds(value, true)
+    var n = trimmed.len()
+    var out = ""
+    var run_start = 0
+    var i = 0
+    while i < n {
+        var rep = map_punct_cp(trimmed.char_at(i).to_codepoint())
+        if rep != "" {
+            if i > run_start {
+                out = out + trimmed.slice(run_start, i).to(Str)
+            }
+            out = out + rep
+            run_start = i + 1
+        }
+        i = i + 1
+    }
+    if run_start == 0 {
+        return trimmed
+    }
+    if run_start < n {
+        out = out + trimmed.slice(run_start, n).to(Str)
+    }
+    return out
+}
+
+fn normalize_for_pass(value Str, pass int) Str {
+    if pass == 0 { return value }
+    if pass == 1 { return trim_ws_bounds(value, false) }
+    if pass == 2 { return trim_ws_bounds(value, true) }
+    return normalize_punctuation(value)
+}
+
+fn split_lf(s Str) JsVal {
+    var out = JsVal.of_array()
+    var n = s.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        if s.char_at(i).to_codepoint() == 10 {
+            out.arr_push(JsVal.of_str(s.slice(start, i).to(Str)))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.arr_push(JsVal.of_str(s.slice(start, n).to(Str)))
+    return out
+}
+
+fn copy_str_arr(arr JsVal, drop_last bool) JsVal {
+    var out = JsVal.of_array()
+    var n = arr.arr_len()
+    if drop_last && n > 0 {
+        n = n - 1
+    }
+    var i = 0
+    while i < n {
+        out.arr_push(JsVal.of_str(arr.arr_get(i).as_str()))
+        i = i + 1
+    }
+    return out
+}
+
+fn seek_sequence(lines JsVal, pattern JsVal, start int, eof bool) int {
+    var plen = pattern.arr_len()
+    if plen == 0 {
+        return start
+    }
+    var llen = lines.arr_len()
+    if plen > llen {
+        return -1
+    }
+    var last = llen - plen
+    var first = start
+    if eof {
+        first = last
+    }
+    var pass = 0
+    while pass < 4 {
+        var expected = JsVal.of_array()
+        var ei = 0
+        while ei < plen {
+            expected.arr_push(JsVal.of_str(normalize_for_pass(pattern.arr_get(ei).as_str(), pass)))
+            ei = ei + 1
+        }
+        var idx = first
+        while idx <= last {
+            var matched = true
+            var off = 0
+            while off < plen {
+                var got = normalize_for_pass(lines.arr_get(idx + off).as_str(), pass)
+                if got != expected.arr_get(off).as_str() {
+                    matched = false
+                    break
+                }
+                off = off + 1
+            }
+            if matched {
+                return idx
+            }
+            idx = idx + 1
+        }
+        pass = pass + 1
+    }
+    return -1
+}
+
+fn make_failure(line_number int, stage Str, search_start int, pattern JsVal) JsVal {
+    var failure = JsVal.of_object()
+    failure.set_str("hunkLineNumber", JsVal.of_int(line_number))
+    failure.set_str("stage", JsVal.of_str(stage))
+    failure.set_str("searchStart", JsVal.of_int(search_start))
+    failure.set_str("pattern", pattern)
+    var res = JsVal.of_object()
+    res.set_str("ok", JsVal.of_bool(false))
+    res.set_str("failure", failure)
+    return res
+}
+
+/// Apply parsed hunks to LF-normalized text without I/O or input mutation (`applyHunks`).
+pub fn apply_hunks(before Str, hunks JsVal) JsVal {
+    var original = split_lf(before)
+    var olen = original.arr_len()
+    if olen > 0 && original.arr_get(olen - 1).as_str() == "" {
+        original.arr_splice_remove_one(olen - 1)
+    }
+    var replacements = JsVal.of_array()
+    var line_index = 0
+    var hcnt = hunks.arr_len()
+    var hi = 0
+    while hi < hcnt {
+        var hunk = hunks.arr_get(hi)
+        var hunk_line = gp(hunk.share(), "lineNumber").as_int()
+        var ctx_val = gp(hunk.share(), "context")
+        if ctx_val.tag() != 0 {
+            var ctx_pat = JsVal.of_array()
+            ctx_pat.arr_push(JsVal.of_str(ctx_val.as_str()))
+            var ctx_found = seek_sequence(original.share(), ctx_pat.share(), line_index, false)
+            if ctx_found < 0 {
+                return make_failure(hunk_line, "context", line_index, ctx_pat)
+            }
+            line_index = ctx_found + 1
+        }
+        var old_lines = gp(hunk.share(), "oldLines")
+        var new_lines = gp(hunk.share(), "newLines")
+        if old_lines.arr_len() == 0 {
+            var cur_len = original.arr_len()
+            var ins_start = cur_len
+            if cur_len > 0 && original.arr_get(cur_len - 1).as_str() == "" {
+                ins_start = cur_len - 1
+            }
+            var rep0 = JsVal.of_object()
+            rep0.set_str("start", JsVal.of_int(ins_start))
+            rep0.set_str("oldLength", JsVal.of_int(0))
+            rep0.set_str("newLines", copy_str_arr(new_lines, false))
+            replacements.arr_push(rep0)
+            hi = hi + 1
+            continue
+        }
+
+        var is_eof = gp(hunk, "isEndOfFile").as_bool()
+        var pattern = copy_str_arr(old_lines.share(), false)
+        var eff_new = copy_str_arr(new_lines.share(), false)
+        var found = seek_sequence(original.share(), pattern.share(), line_index, is_eof)
+        if found < 0 && pattern.arr_len() > 0 && pattern.arr_get(pattern.arr_len() - 1).as_str() == "" {
+            pattern = copy_str_arr(pattern, true)
+            if eff_new.arr_len() > 0 && eff_new.arr_get(eff_new.arr_len() - 1).as_str() == "" {
+                eff_new = copy_str_arr(eff_new, true)
+            }
+            found = seek_sequence(original.share(), pattern.share(), line_index, is_eof)
+        }
+        if found < 0 {
+            return make_failure(hunk_line, "oldLines", line_index, copy_str_arr(old_lines, false))
+        }
+        var pat_len = pattern.arr_len()
+        var rep = JsVal.of_object()
+        rep.set_str("start", JsVal.of_int(found))
+        rep.set_str("oldLength", JsVal.of_int(pat_len))
+        rep.set_str("newLines", eff_new)
+        replacements.arr_push(rep)
+        line_index = found + pat_len
+        hi = hi + 1
+    }
+
+    // Stable insertion sort ascending by `start` preserves patch order for ties.
+    var rlen = replacements.arr_len()
+    var j = 1
+    while j < rlen {
+        var cur = replacements.arr_get(j)
+        var cur_start = gp(cur.share(), "start").as_int()
+        var k = j - 1
+        while k >= 0 && gp(replacements.arr_get(k), "start").as_int() > cur_start {
+            replacements.arr_set(k + 1, replacements.arr_get(k))
+            k = k - 1
+        }
+        replacements.arr_set(k + 1, cur)
+        j = j + 1
+    }
+
+    var lines = original
+    var ri = rlen - 1
+    while ri >= 0 {
+        var rep_i = replacements.arr_get(ri)
+        var r_start = gp(rep_i.share(), "start").as_int()
+        var r_old = gp(rep_i.share(), "oldLength").as_int()
+        var r_new = gp(rep_i, "newLines")
+        var next_lines = JsVal.of_array()
+        var a = 0
+        while a < r_start {
+            next_lines.arr_push(lines.arr_get(a))
+            a = a + 1
+        }
+        var b = 0
+        while b < r_new.arr_len() {
+            next_lines.arr_push(r_new.arr_get(b))
+            b = b + 1
+        }
+        var c = r_start + r_old
+        while c < lines.arr_len() {
+            next_lines.arr_push(lines.arr_get(c))
+            c = c + 1
+        }
+        lines = next_lines
+        ri = ri - 1
+    }
+
+    var final_len = lines.arr_len()
+    if final_len == 0 || lines.arr_get(final_len - 1).as_str() != "" {
+        lines.arr_push(JsVal.of_str(""))
+    }
+    var joined = ""
+    var ji = 0
+    while ji < lines.arr_len() {
+        if ji > 0 {
+            joined = joined + "\n"
+        }
+        joined = joined + lines.arr_get(ji).as_str()
+        ji = ji + 1
+    }
+    var ok_res = JsVal.of_object()
+    ok_res.set_str("ok", JsVal.of_bool(true))
+    ok_res.set_str("after", JsVal.of_str(joined))
+    return ok_res
+}

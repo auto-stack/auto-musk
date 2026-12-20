@@ -1,0 +1,179 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/fs-patch.ts` (PLAN-062).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use dsh_fs_patch.index.apply_hunks
+use dsh_fs_patch.index.parse_patch
+
+fn gp(obj JsVal, key Str) JsVal {
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(c))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    say("TRACE|" + js_json_stringify(fields))
+}
+
+fn update_hunks(body Str) JsVal {
+    var ops = parse_patch("*** Begin Patch\n*** Update File: a\n" + body + "\n*** End Patch")
+    return gp(ops.arr_get(0), "hunks")
+}
+
+fn capture_err(input Str) JsVal {
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    try {
+        var _ops = parse_patch(input)
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    var out = JsVal.of_object()
+    if !threw {
+        out.set_str("name", JsVal.of_str("NONE"))
+        out.set_str("lineNumber", JsVal.of_int(-1))
+        out.set_str("message", JsVal.of_str("DID_NOT_THROW"))
+        return out
+    }
+    out.set_str("name", gp(err_val.share(), "name"))
+    out.set_str("lineNumber", gp(err_val.share(), "lineNumber"))
+    out.set_str("message", gp(err_val, "message"))
+    return out
+}
+
+fn to_codepoints(s Str) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < s.len() {
+        out.arr_push(JsVal.of_int(s.char_at(i).to_codepoint()))
+        i = i + 1
+    }
+    return out
+}
+
+fn case_1_v01_parse_ops_heredoc_and_whitespace() void {
+    var c = "case_1_v01_parse_ops_heredoc_and_whitespace"
+    var input = "*** Begin Patch\n*** Add File: dir/a.txt\n+hello\n+\n*** Update File: dir/a.txt\n*** Move to: dir/b.txt\n@@ hello\n-hello\n+hi\n+there\n same\n@@\n last\n+tail\n*** End of File\n*** Delete File: /tmp/obsolete\n*** Add File: empty.txt\n*** End Patch"
+    var ops = parse_patch(input)
+    var empty_ops = parse_patch("*** Begin Patch\n*** End Patch")
+    var f1 = JsVal.of_object()
+    f1.set_str("ops", ops)
+    f1.set_str("emptyCount", JsVal.of_int(empty_ops.arr_len()))
+    emit_trace(c, 1, "ops_order_and_move", f1)
+
+    var hd = "\n<<'EOF'\n*** Begin Patch\n*** Add File: $(x)\n+lit\n*** End Patch\nEOF\n"
+    var hd_ops = parse_patch(hd)
+    var crlf_ops = parse_patch("*** Begin Patch\r\r\n*** Add File: a\r\r\n+a\r\r\n+b\r\r\n*** End Patch")
+    var ws = "\u{0085}"
+    var bom = "\u{FEFF}"
+    var ws_in = ws + "*** Begin Patch" + ws + "\n" + ws + "*** Update File: a" + ws + "\n*** Move to: b" + ws + "\n@@ anchor" + bom + ws + "\n+" + ws + bom + ws + "\n*** End Patch" + ws
+    var ws_ops = parse_patch(ws_in)
+    var ws_op = ws_ops.arr_get(0)
+    var ws_hunk = gp(ws_op.share(), "hunks").arr_get(0)
+    var f2 = JsVal.of_object()
+    f2.set_str("hdOps", hd_ops)
+    f2.set_str("crlfOps", crlf_ops)
+    f2.set_str("wsPath", gp(ws_op.share(), "path"))
+    f2.set_str("wsMoveTo", gp(ws_op, "moveTo"))
+    f2.set_str("wsContextCps", to_codepoints(gp(ws_hunk.share(), "context").as_str()))
+    f2.set_str("wsNewLineCps", to_codepoints(gp(ws_hunk, "newLines").arr_get(0).as_str()))
+    emit_trace(c, 2, "heredoc_and_unicode_ws", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_parse_eof_markers_and_diagnostics() void {
+    var c = "case_2_v02_parse_eof_markers_and_diagnostics"
+    var eof_ops = parse_patch("*** Begin Patch\n*** Update File: a\n*** End of File\n@@\n-x\n+y\n*** End of File\n\n@@\n+z\n*** End Patch")
+    var ind_ops = parse_patch("*** Begin Patch\n*** Update File: a\n *** Add File: b\n *** End Patch\n *** Environment ID: e\n*** End Patch")
+    var f1 = JsVal.of_object()
+    f1.set_str("eofOps", eof_ops)
+    f1.set_str("indOps", ind_ops)
+    emit_trace(c, 1, "eof_and_indented_markers", f1)
+
+    var e1 = capture_err("\n<<EOF\n*** Begin Patch\n*** Bad\n*** End Patch\nEOF")
+    var e2 = capture_err("*** Begin Patch\n*** Environment ID: env1\n*** End Patch")
+    var e3 = capture_err("*** Begin Patch\n*** Update File: a\n*** End Patch")
+    var e4 = capture_err("*** Begin Patch\n*** End Patch\ntrailing\n*** End Patch")
+    var f2 = JsVal.of_object()
+    f2.set_str("badLine", e1)
+    f2.set_str("envId", e2)
+    f2.set_str("noHunk", e3)
+    f2.set_str("afterEnd", e4)
+    emit_trace(c, 2, "diagnostics_line_numbers", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_apply_passes_eof_and_sentinel() void {
+    var c = "case_3_v03_apply_passes_eof_and_sentinel"
+    var r_exact = apply_hunks("a\nb\n", update_hunks("-b\n+B"))
+    var r_trail = apply_hunks("a  \n", update_hunks("-a\t\n+A"))
+    var r_both = apply_hunks("  x\t\n", update_hunks("-x\n+X"))
+    var r_punct = apply_hunks("a\u{2014}b \u{201C}hi\u{201D}\u{00A0}\u{2019}\n", update_hunks("-a-b \"hi\" '\n+done"))
+    var f1 = JsVal.of_object()
+    f1.set_str("exact", r_exact)
+    f1.set_str("trail", r_trail)
+    f1.set_str("both", r_both)
+    f1.set_str("punct", r_punct)
+    emit_trace(c, 1, "four_pass_and_punctuation", f1)
+
+    var r_eof = apply_hunks("a\nb\na\n", update_hunks("-a\n+A\n*** End of File"))
+    var r_sent = apply_hunks("keep\ntail", update_hunks("-tail\n-\n+NEW\n+"))
+    var r_ins = apply_hunks("a\nb\n", update_hunks("+tail"))
+    var r_e0 = apply_hunks("", JsVal.of_array())
+    var r_e1 = apply_hunks("a", JsVal.of_array())
+    var r_e2 = apply_hunks("a\n\n", JsVal.of_array())
+    var f2 = JsVal.of_object()
+    f2.set_str("eof", r_eof)
+    f2.set_str("sent", r_sent)
+    f2.set_str("ins", r_ins)
+    f2.set_str("e0", r_e0)
+    f2.set_str("e1", r_e1)
+    f2.set_str("e2", r_e2)
+    emit_trace(c, 2, "eof_sentinel_and_empty_old", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_apply_ordering_and_failure_detachment() void {
+    var c = "case_4_v04_apply_ordering_and_failure_detachment"
+    var r_multi = apply_hunks("a\nb\n", update_hunks("+one\n@@\n+two"))
+    var f_long = apply_hunks("one\n", update_hunks("-a\n-b\n-c"))
+    var f_ctx = apply_hunks("a\n", update_hunks("@@ missing\n-a\n+b"))
+    var f_eof = apply_hunks("x\ny\n", update_hunks("-x\n+X\n*** End of File"))
+    var f_bom = apply_hunks("\u{FEFF}a\n", update_hunks("-a\n+b"))
+    var f_cr = apply_hunks("a\rb", update_hunks("-a\n-b\n+c"))
+    var f1 = JsVal.of_object()
+    f1.set_str("multi", r_multi)
+    f1.set_str("fLong", f_long)
+    f1.set_str("fCtx", f_ctx)
+    f1.set_str("fEof", f_eof)
+    f1.set_str("fBom", f_bom)
+    f1.set_str("fCr", f_cr)
+    emit_trace(c, 1, "stable_multi_hunk_and_failures", f1)
+
+    var hunks = update_hunks("-missing\n+rep")
+    var f_det = apply_hunks("other\n", hunks.share())
+    var f_ok = gp(f_det.share(), "ok").as_bool()
+    if !f_ok {
+        gp(gp(f_det, "failure"), "pattern").arr_push(JsVal.of_str("caller annotation"))
+    }
+    var intact = js_json_stringify(gp(hunks.arr_get(0), "oldLines")) == "[\"missing\"]"
+    var f2 = JsVal.of_object()
+    f2.set_str("failOk", JsVal.of_bool(f_ok))
+    f2.set_str("hunksStillIntact", JsVal.of_bool(intact))
+    emit_trace(c, 2, "failure_pattern_detached", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_parse_ops_heredoc_and_whitespace()
+    case_2_v02_parse_eof_markers_and_diagnostics()
+    case_3_v03_apply_passes_eof_and_sentinel()
+    case_4_v04_apply_ordering_and_failure_detachment()
+    say("ALL_SPEC_PASS|4")
+    return 0
+}
