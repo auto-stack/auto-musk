@@ -307,6 +307,18 @@ async function case4(): Promise<void> {
       { type: 'agent/inbox/spliced', seq: 1 as never, time: 0, data: { target: 'next-step', start: 0, inserted: [m1] } } as never,
     )
   })
+  const badLargeStart = captureErrMsg(() => {
+    inboxProjectionDefinition.apply(
+      sDup,
+      { type: 'agent/inbox/spliced', seq: 2 as never, time: 0, data: { target: 'next-turn', start: 4294967296, inserted: [] } } as never,
+    )
+  })
+  const badAddOverflow = captureErrMsg(() => {
+    inboxProjectionDefinition.apply(
+      sDup,
+      { type: 'agent/inbox/spliced', seq: 3 as never, time: 0, data: { target: 'next-turn', start: 1, removedCount: 2147483647, inserted: [] } } as never,
+    )
+  })
   inbox.append('next-turn', m1)
   inbox.append('next-step', m3)
   const beforeClear = session.snapshotEvents().length
@@ -320,6 +332,10 @@ async function case4(): Promise<void> {
     badRangeCause: badRange.causeMsg,
     badDupMsg: badDup.msg,
     badDupCauseHasPending: badDup.causeMsg?.includes('is already pending') ?? false,
+    badLargeStartMsg: badLargeStart.msg,
+    badLargeStartCause: badLargeStart.causeMsg,
+    badAddOverflowMsg: badAddOverflow.msg,
+    badAddOverflowCause: badAddOverflow.causeMsg,
     clearTargets: clearEvs.map(e => e.type === 'agent/inbox/spliced' ? e.data.target : e.type),
     clearOutcomes: clearEvs.map(e => e.type === 'agent/inbox/spliced' ? e.data.outcome ?? null : null),
     secondClearNoop: afterSecondClear === beforeClear + 2,
