@@ -1,0 +1,593 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/session-checkpoint-policy.ts` (PLAN-064).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use dsh_timeout.index.create_abort_controller
+use dsh_tools.index.TOOL_ABORTED_BEFORE_DISPATCH
+use dsh_session_checkpoint_policy.index.create_session_checkpoint_policy_plugin
+use dsh_session_checkpoint_policy.index.name
+use dsh_session_checkpoint_policy.index.session_checkpoint_policy_inject
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(c))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    say("TRACE|" + js_json_stringify(fields))
+}
+
+fn drain_all() void {
+    var k = 0
+    while k < 24 {
+        drain_microtasks()
+        k = k + 1
+    }
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("val", JsVal.of_undefined())
+    box.set_str("err", JsVal.of_undefined())
+    box.set_str("ok", JsVal.of_bool(true))
+    var th = gp(p.share(), "then")
+    if th.tag() == TAG_FUNC {
+        var _t = call_2(th, p, mk_cb("save_ok", box.share()), mk_cb("save_err", box.share()))
+    }
+    drain_all()
+    return gp(box, "val")
+}
+
+fn await_err_msg(p JsVal) Str {
+    var box = JsVal.of_object()
+    box.set_str("err", JsVal.of_undefined())
+    box.set_str("ok", JsVal.of_bool(true))
+    var th = gp(p.share(), "then")
+    if th.tag() == TAG_FUNC {
+        var _t = call_2(th, p, mk_cb("save_ok", box.share()), mk_cb("save_err", box.share()))
+    }
+    drain_all()
+    var ok_v = gp(box.share(), "ok").as_bool()
+    if ok_v {
+        return "DID_NOT_THROW"
+    }
+    var m = gp(gp(box, "err"), "message")
+    if m.tag() == TAG_STR {
+        return m.as_str()
+    }
+    return ""
+}
+
+fn copy_arr(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn one_chunk_stream(label Str, log JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("label", JsVal.of_str(label))
+    st.set_str("log", log)
+    st.set_str("sent", JsVal.of_bool(false))
+    var it_obj = JsVal.of_object()
+    var _ai = define_property(it_obj.share(), JsKey.sym(sym_async_iterator()), mk_cb("mk_one_iter", st))
+    return it_obj
+}
+
+fn collect_stream_texts(stream JsVal) JsVal {
+    var it = call_0(proxy_get(stream.share(), JsKey.sym(sym_async_iterator()), stream.share()), stream)
+    var out = JsVal.of_array()
+    var done = false
+    while !done {
+        var r = await_p(call_0(gp(it.share(), "next"), it.share()))
+        var dv = gp(r.share(), "done")
+        if dv.tag() == TAG_BOOL && dv.as_bool() {
+            done = true
+        } else {
+            out.arr_push(gp(gp(r, "value"), "text"))
+        }
+    }
+    return out
+}
+
+fn wf_call(ctx Context, event Str, payload JsVal, next_cb JsVal) JsVal {
+    var ev_svc = EventsService.from_ctx(ctx)
+    var wargs = List<JsVal>.new()
+    wargs.push(JsVal.of_str(event))
+    wargs.push(payload.move)
+    wargs.push(next_cb.move)
+    return ev_svc.waterfall(wargs)
+}
+
+fn mk_stub_service_ctor(class_name Str, svc_name Str) JsVal {
+    return Service.define_subclass(class_name, Service.ctor_js(), SpecCb { op: "stub_svc_ctor", state: JsVal.of_str(svc_name) })
+}
+
+fn register_fake_services(ctx Context, s_state JsVal) void {
+    var f_llm = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), mk_stub_service_ctor("FakeLlm", "llm"), JsVal.of_undefined())
+    var _al = await_p(call_0(gp(f_llm.share(), "await"), f_llm))
+    var f_per = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), mk_stub_service_ctor("FakePersistence", "sessionPersistence"), JsVal.of_undefined())
+    var _ap = await_p(call_0(gp(f_per.share(), "await"), f_per))
+    var f_tls = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), mk_stub_service_ctor("FakeTools", "tools"), JsVal.of_undefined())
+    var _at = await_p(call_0(gp(f_tls.share(), "await"), f_tls))
+    var sf = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), mk_fake_sessions_ctor(s_state), JsVal.of_undefined())
+    var _sa = await_p(call_0(gp(sf.share(), "await"), sf))
+}
+
+fn mk_fake_sessions_ctor(s_state JsVal) JsVal {
+    var ctor = Service.define_subclass("FakeSessions", Service.ctor_js(), SpecCb { op: "fake_sessions_ctor", state: JsVal.of_undefined() })
+    var proto = gp(ctor.share(), "prototype")
+    proto.set_str("get", mk_cb("fs_get", s_state.share()))
+    proto.set_str("flush", mk_cb("fs_flush", s_state))
+    return ctor
+}
+
+fn mk_session_obj(id Str) JsVal {
+    var s = JsVal.of_object()
+    s.set_str("id", JsVal.of_str(id))
+    return s
+}
+
+fn mk_tool_exec(agent JsVal, parent JsVal, signal JsVal) JsVal {
+    var o = JsVal.of_object()
+    if agent.tag() != TAG_UNDEFINED {
+        o.set_str("agent", agent)
+    }
+    if parent.tag() != TAG_UNDEFINED {
+        o.set_str("parent", parent)
+    }
+    o.set_str("signal", signal)
+    return o
+}
+
+fn spec_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "save_ok" {
+        state.set_str("val", arg_at(args, 0))
+        state.set_str("ok", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "save_err" {
+        state.set_str("err", arg_at(args, 0))
+        state.set_str("ok", JsVal.of_bool(false))
+        return JsVal.of_undefined()
+    }
+    if op == "mk_one_iter" {
+        var it = JsVal.of_object()
+        it.set_str("next", mk_cb("one_iter_next", state))
+        var _si = define_property(it.share(), JsKey.sym(sym_async_iterator()), mk_cb("iter_self", it.share()))
+        return it
+    }
+    if op == "iter_self" {
+        return state
+    }
+    if op == "one_iter_next" {
+        if gp(state.share(), "sent").as_bool() {
+            var d = JsVal.of_object()
+            d.set_str("value", JsVal.of_undefined())
+            d.set_str("done", JsVal.of_bool(true))
+            return promise_resolve(d)
+        }
+        state.set_str("sent", JsVal.of_bool(true))
+        var lbl = gp(state.share(), "label").as_str()
+        gp(state, "log").arr_push(JsVal.of_str("chunk:" + lbl))
+        var v = JsVal.of_object()
+        v.set_str("text", JsVal.of_str(lbl))
+        var r = JsVal.of_object()
+        r.set_str("value", v)
+        r.set_str("done", JsVal.of_bool(false))
+        return promise_resolve(r)
+    }
+    if op == "stub_svc_ctor" {
+        var ctx_js = arg_at(args, 0)
+        return Service.construct(this_arg, Context { js_val: ctx_js, root_id: 0 }, state)
+    }
+    if op == "fake_sessions_ctor" {
+        var ctx_js = arg_at(args, 0)
+        return Service.construct(this_arg, Context { js_val: ctx_js, root_id: 0 }, JsVal.of_str("sessions"))
+    }
+    if op == "fs_get" {
+        var id = arg_at(args, 0).as_str()
+        return gp(gp(state, "known"), id)
+    }
+    if op == "fs_flush" {
+        var sess = arg_at(args, 0)
+        var sid = gp(sess, "id").as_str()
+        gp(state.share(), "log").arr_push(JsVal.of_str("flush:" + sid))
+        var mode = gp(state.share(), "mode").as_str()
+        if mode == "noop" {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if mode == "gate" {
+            var fail_v = gp(state.share(), "failFlush").as_bool()
+            if fail_v {
+                return promise_reject(new_error_with_stack("disk full", ""))
+            }
+            var gp_p = gp(gp(state.share(), "gate"), "promise")
+            return promise_then(gp_p, mk_cb("push_flush_done", gp(state, "log")), JsVal.of_undefined())
+        }
+        if mode == "abort" {
+            var ac = gp(state.share(), "acToAbort")
+            if ac.tag() != TAG_UNDEFINED {
+                var _ab = call_1(gp(ac.share(), "abort"), ac, new_error_with_stack("cancel", ""))
+            }
+            gp(state, "log").arr_push(JsVal.of_str("flush:done"))
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if mode == "fail_toggle" {
+            var sf = gp(state.share(), "shouldFail").as_bool()
+            if sf {
+                return promise_reject(new_error_with_stack("persist boom", ""))
+            }
+            gp(state, "log").arr_push(JsVal.of_str("flush:done"))
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "push_flush_done" {
+        state.arr_push(JsVal.of_str("flush:done"))
+        return JsVal.of_undefined()
+    }
+    if op == "next_stream" {
+        var lbl = gp(state.share(), "label").as_str()
+        if gp(state.share(), "recordNext").as_bool() {
+            var nlbl_v = gp(state.share(), "nextLabel")
+            var nlbl = lbl.clone()
+            if nlbl_v.tag() == TAG_STR {
+                nlbl = nlbl_v.as_str()
+            }
+            gp(state.share(), "log").arr_push(JsVal.of_str("next:" + nlbl))
+        }
+        var flag = gp(state.share(), "flag")
+        if flag.tag() != TAG_UNDEFINED {
+            flag.set_str("called", JsVal.of_bool(true))
+        }
+        return one_chunk_stream(lbl, gp(state, "log"))
+    }
+    if op == "next_stream_raw_after" {
+        state.arr_push(JsVal.of_str("stream:after-disp"))
+        return one_chunk_stream("raw", state)
+    }
+    if op == "next_tool" {
+        var lbl = gp(state.share(), "label").as_str()
+        var text = gp(state.share(), "text").as_str()
+        gp(state, "log").arr_push(JsVal.of_str(lbl))
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(text))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        var res = JsVal.of_object()
+        res.set_str("content", arr)
+        res.set_str("isError", JsVal.of_bool(false))
+        return promise_resolve(res)
+    }
+    if op == "next_tool_flag" {
+        state.set_str("called", JsVal.of_bool(true))
+        var res = JsVal.of_object()
+        res.set_str("content", JsVal.of_array())
+        res.set_str("isError", JsVal.of_bool(false))
+        return promise_resolve(res)
+    }
+    if op == "next_pre_step" {
+        state.arr_push(JsVal.of_str("next:pre-step"))
+        var res = JsVal.of_object()
+        res.set_str("kind", JsVal.of_str("continue"))
+        return promise_resolve(res)
+    }
+    if op == "next_pre_step_after" {
+        state.arr_push(JsVal.of_str("next:after-disp"))
+        var res = JsVal.of_object()
+        res.set_str("kind", JsVal.of_str("continue"))
+        return promise_resolve(res)
+    }
+    if op == "next_tool_after" {
+        state.arr_push(JsVal.of_str("tool:after-disp"))
+        var res = JsVal.of_object()
+        res.set_str("content", JsVal.of_array())
+        res.set_str("isError", JsVal.of_bool(false))
+        return promise_resolve(res)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpecCb { op: op, state: state })
+}
+
+fn mk_next_stream_box(label Str, next_label Str, log JsVal, record_next bool, flag JsVal) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("label", JsVal.of_str(label))
+    b.set_str("nextLabel", JsVal.of_str(next_label))
+    b.set_str("log", log)
+    b.set_str("recordNext", JsVal.of_bool(record_next))
+    b.set_str("flag", flag)
+    return mk_cb("next_stream", b)
+}
+
+fn mk_next_tool_box(label Str, text Str, log JsVal) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("label", JsVal.of_str(label))
+    b.set_str("text", JsVal.of_str(text))
+    b.set_str("log", log)
+    return mk_cb("next_tool", b)
+}
+
+fn case_1_v01_meta_and_stream_passthrough() void {
+    var c = "case_1_v01_meta_and_stream_passthrough"
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(name))
+    f1.set_str("inject", session_checkpoint_policy_inject())
+    f1.set_str("applyType", JsVal.of_str("function"))
+    emit_trace(c, 1, "plugin_meta", f1)
+
+    var ctx = Context.new()
+    var log = JsVal.of_array()
+    var known = JsVal.of_object()
+    known.set_str("live", mk_session_obj("live"))
+    var s_state = JsVal.of_object()
+    s_state.set_str("log", log.share())
+    s_state.set_str("known", known)
+    s_state.set_str("mode", JsVal.of_str("noop"))
+    register_fake_services(ctx, s_state)
+    var pf = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), create_session_checkpoint_policy_plugin(), JsVal.of_undefined())
+    var _pa = await_p(call_0(gp(pf.share(), "await"), pf))
+
+    var s1 = wf_call(ctx, "llm/stream", JsVal.of_object(), mk_next_stream_box("no-sid", "no-sid", log.share(), true, JsVal.of_undefined()))
+    var got1 = collect_stream_texts(s1)
+    var o2 = JsVal.of_object()
+    o2.set_str("sessionId", JsVal.of_str("detached"))
+    var s2 = wf_call(ctx, "llm/stream", o2, mk_next_stream_box("detached", "detached", log.share(), true, JsVal.of_undefined()))
+    var got2 = collect_stream_texts(s2)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("got1", got1)
+    f2.set_str("got2", got2)
+    f2.set_str("log", log)
+    emit_trace(c, 2, "stream_passthrough", f2)
+    var _df = await_p(call_0(gp(gp(ctx.js_val, "fiber"), "dispose"), gp(ctx.js_val, "fiber")))
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_stream_checkpoint_and_fail_closed() void {
+    var c = "case_2_v02_stream_checkpoint_and_fail_closed"
+    var ctx = Context.new()
+    var log = JsVal.of_array()
+    var gate = promise_with_resolvers()
+    var known = JsVal.of_object()
+    known.set_str("live", mk_session_obj("live"))
+    var s_state = JsVal.of_object()
+    s_state.set_str("log", log.share())
+    s_state.set_str("known", known)
+    s_state.set_str("mode", JsVal.of_str("gate"))
+    s_state.set_str("gate", gate.share())
+    s_state.set_str("failFlush", JsVal.of_bool(false))
+    register_fake_services(ctx, s_state.share())
+    var pf = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), create_session_checkpoint_policy_plugin(), JsVal.of_undefined())
+    var _pa = await_p(call_0(gp(pf.share(), "await"), pf))
+
+    var opts = JsVal.of_object()
+    opts.set_str("sessionId", JsVal.of_str("live"))
+    var s1 = wf_call(ctx, "llm/stream", opts.share(), mk_next_stream_box("ok", "live", log.share(), true, JsVal.of_undefined()))
+    var it1 = call_0(proxy_get(s1.share(), JsKey.sym(sym_async_iterator()), s1.share()), s1)
+    var p_first = call_0(gp(it1.share(), "next"), it1.share())
+    drain_all()
+    var log_before = copy_arr(log.share())
+    var _rg = call_1(gp(gate, "resolve"), JsVal.of_undefined(), JsVal.of_undefined())
+    var first_val = await_p(p_first)
+    var second_val = await_p(call_0(gp(it1.share(), "next"), it1))
+    var f1 = JsVal.of_object()
+    f1.set_str("logBeforeRelease", log_before)
+    f1.set_str("logAfter", copy_arr(log.share()))
+    f1.set_str("firstText", gp(gp(first_val, "value"), "text"))
+    f1.set_str("secondDone", JsVal.of_bool(gp(second_val, "done").as_bool()))
+    emit_trace(c, 1, "stream_waits_for_flush", f1)
+
+    s_state.set_str("failFlush", JsVal.of_bool(true))
+    var flag = JsVal.of_object()
+    flag.set_str("called", JsVal.of_bool(false))
+    var s2 = wf_call(ctx, "llm/stream", opts, mk_next_stream_box("never", "never", log, false, flag.share()))
+    var it2 = call_0(proxy_get(s2.share(), JsKey.sym(sym_async_iterator()), s2.share()), s2)
+    var err_msg = await_err_msg(call_0(gp(it2.share(), "next"), it2))
+    var f2 = JsVal.of_object()
+    f2.set_str("nextCalled", gp(flag, "called"))
+    f2.set_str("errMsg", JsVal.of_str(err_msg))
+    emit_trace(c, 2, "stream_flush_reject_fail_closed", f2)
+    var _df = await_p(call_0(gp(gp(ctx.js_val, "fiber"), "dispose"), gp(ctx.js_val, "fiber")))
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_tool_execute_checkpoint_nested_and_abort() void {
+    var c = "case_3_v03_tool_execute_checkpoint_nested_and_abort"
+    var ctx = Context.new()
+    var log = JsVal.of_array()
+    var s_state = JsVal.of_object()
+    s_state.set_str("log", log.share())
+    s_state.set_str("known", JsVal.of_object())
+    s_state.set_str("mode", JsVal.of_str("abort"))
+    s_state.set_str("acToAbort", JsVal.of_undefined())
+    register_fake_services(ctx, s_state.share())
+    var pf = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), create_session_checkpoint_policy_plugin(), JsVal.of_undefined())
+    var _pa = await_p(call_0(gp(pf.share(), "await"), pf))
+
+    var ac1 = create_abort_controller()
+    var sig1 = gp(ac1, "signal")
+    var ag1 = JsVal.of_object()
+    ag1.set_str("session", mk_session_obj("s1"))
+    var r_top = await_p(wf_call(ctx, "tools/execute", mk_tool_exec(ag1.share(), JsVal.of_undefined(), sig1.share()), mk_next_tool_box("tool:top", "ok", log.share())))
+    var par = JsVal.of_object()
+    par.set_str("id", JsVal.of_str("outer"))
+    var r_nested = await_p(wf_call(ctx, "tools/execute", mk_tool_exec(ag1, par, sig1.share()), mk_next_tool_box("tool:nested", "nested", log.share())))
+    var r_al = await_p(wf_call(ctx, "tools/execute", mk_tool_exec(JsVal.of_undefined(), JsVal.of_undefined(), sig1), mk_next_tool_box("tool:agentless", "al", log.share())))
+    var f1 = JsVal.of_object()
+    f1.set_str("log", copy_arr(log))
+    f1.set_str("topIsError", gp(r_top, "isError"))
+    f1.set_str("nestedIsError", gp(r_nested, "isError"))
+    f1.set_str("agentlessIsError", gp(r_al, "isError"))
+    emit_trace(c, 1, "tool_top_nested_agentless", f1)
+
+    var ac2 = create_abort_controller()
+    s_state.set_str("acToAbort", ac2.share())
+    var ag2 = JsVal.of_object()
+    ag2.set_str("session", mk_session_obj("s2"))
+    var flag = JsVal.of_object()
+    flag.set_str("called", JsVal.of_bool(false))
+    var r_abort = await_p(wf_call(ctx, "tools/execute", mk_tool_exec(ag2, JsVal.of_undefined(), gp(ac2, "signal")), mk_cb("next_tool_flag", flag.share())))
+    var code_v = gp(gp(gp(r_abort.share(), "error"), "info"), "code")
+    var code_str = ""
+    if code_v.tag() == TAG_STR {
+        code_str = code_v.as_str()
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("abortedNextCalled", gp(flag, "called"))
+    f2.set_str("rAbort", r_abort)
+    f2.set_str("codeMatches", JsVal.of_bool(code_str == TOOL_ABORTED_BEFORE_DISPATCH))
+    emit_trace(c, 2, "tool_abort_during_flush", f2)
+    var _df = await_p(call_0(gp(gp(ctx.js_val, "fiber"), "dispose"), gp(ctx.js_val, "fiber")))
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_pre_step_tool_rejection_and_dispose() void {
+    var c = "case_4_v04_pre_step_tool_rejection_and_dispose"
+    var ctx = Context.new()
+    var log = JsVal.of_array()
+    var known = JsVal.of_object()
+    known.set_str("live", mk_session_obj("live"))
+    var s_state = JsVal.of_object()
+    s_state.set_str("log", log.share())
+    s_state.set_str("known", known)
+    s_state.set_str("mode", JsVal.of_str("fail_toggle"))
+    s_state.set_str("shouldFail", JsVal.of_bool(true))
+    register_fake_services(ctx, s_state.share())
+    var pf = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), create_session_checkpoint_policy_plugin(), JsVal.of_undefined())
+    var _pa = await_p(call_0(gp(pf.share(), "await"), pf))
+
+    var ag3 = JsVal.of_object()
+    ag3.set_str("session", mk_session_obj("s3"))
+    var flag = JsVal.of_object()
+    flag.set_str("called", JsVal.of_bool(false))
+    var tool_err = await_err_msg(wf_call(ctx, "tools/execute", mk_tool_exec(ag3, JsVal.of_undefined(), gp(create_abort_controller(), "signal")), mk_cb("next_tool_flag", flag.share())))
+
+    s_state.set_str("shouldFail", JsVal.of_bool(false))
+    var ag4 = JsVal.of_object()
+    ag4.set_str("session", mk_session_obj("s4"))
+    var p4 = JsVal.of_object()
+    p4.set_str("agent", ag4)
+    var pre_res = await_p(wf_call(ctx, "agent/pre-step", p4, mk_cb("next_pre_step", log.share())))
+    var f1 = JsVal.of_object()
+    f1.set_str("toolNextCalled", gp(flag, "called"))
+    f1.set_str("toolErr", JsVal.of_str(tool_err))
+    f1.set_str("preRes", pre_res)
+    f1.set_str("log", copy_arr(log.share()))
+    emit_trace(c, 1, "tool_reject_and_pre_step_flush", f1)
+
+    var _dp = await_p(call_0(gp(pf.share(), "dispose"), pf))
+    var log_after = JsVal.of_array()
+    var ag5 = JsVal.of_object()
+    ag5.set_str("session", mk_session_obj("s5"))
+    var p5 = JsVal.of_object()
+    p5.set_str("agent", ag5.share())
+    var _pre_a = await_p(wf_call(ctx, "agent/pre-step", p5, mk_cb("next_pre_step_after", log_after.share())))
+    var tool_a = await_p(wf_call(ctx, "tools/execute", mk_tool_exec(ag5, JsVal.of_undefined(), gp(create_abort_controller(), "signal")), mk_cb("next_tool_after", log_after.share())))
+    var o5 = JsVal.of_object()
+    o5.set_str("sessionId", JsVal.of_str("live"))
+    var st_a = wf_call(ctx, "llm/stream", o5, mk_cb("next_stream_raw_after", log_after.share()))
+    var got_a = collect_stream_texts(st_a)
+    var fdelta = 0
+    var li = 0
+    while li < log.arr_len() {
+        if log.arr_get(li).as_str() == "flush:s5" {
+            fdelta = fdelta + 1
+        }
+        li = li + 1
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("flushCountDelta", JsVal.of_int(fdelta))
+    f2.set_str("logAfterDisp", log_after)
+    f2.set_str("preAfter", _pre_a)
+    f2.set_str("toolAfterIsError", gp(tool_a, "isError"))
+    f2.set_str("gotAfter", got_a)
+    emit_trace(c, 2, "dispose_removes_all_wrappers", f2)
+    var _df = await_p(call_0(gp(gp(ctx.js_val, "fiber"), "dispose"), gp(ctx.js_val, "fiber")))
+    say("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_meta_and_stream_passthrough()
+    case_2_v02_stream_checkpoint_and_fail_closed()
+    case_3_v03_tool_execute_checkpoint_nested_and_abort()
+    case_4_v04_pre_step_tool_rejection_and_dispose()
+    say("ALL_SPEC_PASS|4")
+    return 0
+}
