@@ -1,6 +1,6 @@
 # PLAN-061 · `@deepseek-ai/dsh-llm-retry` 提供商路由的模型请求重试策略（整包闭合 3/3）
 
-- **状态**：进行中
+- **状态**：已完成（2026-12-20，独立复审 R2 `VERDICT: PASS`，`blocking_findings: 0`；[交付报告](../../reports/061-dsh-llm-retry.md) · [复审报告](../../reviews/061-dsh-llm-retry.md)）
 - **包名**：`@deepseek-ai/dsh-llm-retry`（闭合 `3/3` 源文件；`scc_deferred_sources = []`）
 - **冻结上游**：`D:/github/deepseek-harness` tag `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）
 - **前置计划**：`PLAN-010`, `PLAN-022`, `PLAN-027`, `PLAN-034`, `PLAN-036`, `PLAN-043`, `PLAN-046`, `PLAN-047`, `PLAN-048`, `PLAN-052`, `PLAN-053`, `PLAN-055`, `PLAN-056`, `PLAN-059`, `PLAN-060`
@@ -18,14 +18,14 @@
 
 - 主规格：`packages/llm/llm-retry/tests/retry.spec.ts`（blob `b3c563fb3f2cc07bb0c5a8483e22ac67780e4d66`）
 - 附加规格（4 份）：`initialization.spec.ts`, `loader-composition.spec.ts`, `persistence.spec.ts`, `transport-recovery.spec.ts`
-- 说明：以首次 `vitest-report.json` 实际统计精确固定 `expected_vitest_count` / `pending` / `total`。
+- 说明：实测 `vitest-report.json` 精确固定 `expected_vitest_count=46` / `pending=0` / `total=46`（`initialization` 4、`loader-composition` 1、`persistence` 1、`retry` 32、`transport-recovery` 8）。
 
 ## 验收门槛
 
-1. `python -B tools/dsh/verify.py check-source 061 --repo D:/github/deepseek-harness --commit 9c2670d3bce5275e0d1610272958121af87787bb` 通过，`scc_deferred_sources == []`。
-2. `python -B tools/dsh/verify.py compare 061 --repo D:/github/deepseek-harness --commit 9c2670d3bce5275e0d1610272958121af87787bb` 通过（精确固定 Vitest 数量、`type_probe=0`, `auto_cases=4`, `traces=8`, `first_diff=null`, `proof.engine="a2r"`, `legacy_dispatches=0`, `ts_resolved_imports` 覆盖全部 `3/3` 源文件）。
-3. `python -B -m unittest tests/test_dsh_061_llm_retry.py -v` 全绿（含 2 项源锁/桶越权负控 + 4 项语义变异负控）。
-4. 跨期回归（`060`, `059`, `056`, `053`, `052`, `048`, `036`, `027`, `test_dsh_011_verify_contract.py`）与 `wt-guard.ps1`（`clean`）通过，独立复审 `blocking_findings: 0` 后归档并快进合入 `main`。
+1. [x] `python -B tools/dsh/verify.py check-source 061 --repo D:/github/deepseek-harness --commit 9c2670d3bce5275e0d1610272958121af87787bb` 通过（`manifests=397 vendor=9 symbols=7`），`scc_deferred_sources == []`。
+2. [x] `python -B tools/dsh/verify.py compare 061 --repo D:/github/deepseek-harness --commit 9c2670d3bce5275e0d1610272958121af87787bb` 通过（r7：`vitest=46/46`, `pending=0`, `type_probe=0`, `auto_cases=4`, `traces=8`, `first_diff=null`, `proof.engine="a2r"`, `legacy_dispatches=0`, `bin_sha256=804e61721b031ca1`，运行时 `ts_resolved_imports` 命中 `brand.ts`、`index.ts`，纯类型 `types.ts` 由 `type_probe` 覆盖）。
+3. [x] `python -B -m unittest tests/test_dsh_061_llm_retry.py -v` 全绿（`Ran 3 tests in 1155.916s — OK`，含 2 项源锁/桶越权负控 + 4 项语义变异负控）。
+4. [x] 跨期回归（`060`, `059`, `056`, `053`, `052`, `048`, `036`, `027`, `test_dsh_011_verify_contract.py`）与 `wt-guard.ps1`（`clean`）通过，独立复审 R2 `VERDICT: PASS`（`blocking_findings: 0`）后归档并快进合入 `main`。
 
 ## 设计与约定说明
 
