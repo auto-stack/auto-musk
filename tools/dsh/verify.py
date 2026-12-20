@@ -73,6 +73,7 @@ class PlanSpec:
     required_trace_keys: tuple[str, ...] = ("op",)
     extra_upstream_specs: tuple[str, ...] = ()
     vitest_exclude_names: tuple[str, ...] = ()
+    auto_rt_budget: int | None = None
 
 
 PLAN_SPECS: dict[str, PlanSpec] = {
@@ -2556,6 +2557,7 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("dsh_scope", "packages/core/scope"),
             ("dsh_session", "packages/core/session"),
             ("dsh_session_projection", "packages/session/session-projection"),
+            ("dsh_session_persistence", "packages/session/session-persistence"),
             ("dsh_system_prompt", "packages/core/system-prompt"),
             ("dsh_agent", "packages/core/agent"),
             ("dsh_tools", "packages/core/tools"),
@@ -2595,6 +2597,115 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_2_v02_system_prompt_projection", (1, 2)),
             ("case_3_v03_runtime_context_projection", (1, 2)),
             ("case_4_v04_inbox_projection_and_react_loop_inbox", (1, 2)),
+        ),
+    ),
+    "060": PlanSpec(
+        plan_id="060",
+        lock_key="060",
+        map_rel="upstream/maps/packages/core/agent-loop/src/index.toml",
+        target_module="index",
+        target_rel="packages/core/agent-loop/src/index.at",
+        test_rel="packages/core/agent-loop/tests/agent_loop_index.spec.at",
+        upstream_filter="@deepseek-ai/dsh-agent-loop...",
+        upstream_spec_rel="packages/core/agent-loop/tests/loop.spec.ts",
+        extra_upstream_specs=(
+            "packages/core/agent-loop/tests/agent-initiator.spec.ts",
+            "packages/core/agent-loop/tests/agent.spec.ts",
+            "packages/core/agent-loop/tests/cancel.spec.ts",
+            "packages/core/agent-loop/tests/config-session-id.spec.ts",
+            "packages/core/agent-loop/tests/contract-regressions.spec.ts",
+            "packages/core/agent-loop/tests/coverage-edges.spec.ts",
+            "packages/core/agent-loop/tests/input-lifecycle.spec.ts",
+            "packages/core/agent-loop/tests/interception.spec.ts",
+            "packages/core/agent-loop/tests/model.spec.ts",
+            "packages/core/agent-loop/tests/properties.spec.ts",
+            "packages/core/agent-loop/tests/request-error.spec.ts",
+            "packages/core/agent-loop/tests/request-freeze.spec.ts",
+            "packages/core/agent-loop/tests/request-reconstruction.spec.ts",
+            "packages/core/agent-loop/tests/resource-lifecycle.spec.ts",
+            "packages/core/agent-loop/tests/resume.spec.ts",
+            "packages/core/agent-loop/tests/scope-lifecycle.spec.ts",
+            "packages/core/agent-loop/tests/serial-listener-review.spec.ts",
+            "packages/core/agent-loop/tests/settings.spec.ts",
+            "packages/core/agent-loop/tests/shutdown-drain.spec.ts",
+            "packages/core/agent-loop/tests/system-prompt-admission.spec.ts",
+            "packages/core/agent-loop/tests/tool-calls.spec.ts",
+            "packages/core/agent-loop/tests/tool-executors.spec.ts",
+            "packages/core/agent-loop/tests/tool-order.spec.ts",
+            "packages/core/agent-loop/tests/tool-updates.spec.ts",
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-agent-loop",
+        tsconfig_expected_path="./packages/core/agent-loop/src",
+        expected_vitest_count=479,
+        expected_vitest_pending=1,
+        expected_vitest_total_count=480,
+        expected_auto_cases=4,
+        auto_rt_budget=33_554_432,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("dsh_brand", "packages/util/brand"),
+            ("dsh_error", "packages/util/error"),
+            ("dsh_timeout", "packages/util/timeout"),
+            ("util_values", "packages/util/values"),
+            ("util_crypto", "packages/util/crypto"),
+            ("dsh_typert_protocol", "packages/typert/protocol"),
+            ("dsh_llm", "packages/llm/llm"),
+            ("dsh_scope", "packages/core/scope"),
+            ("dsh_session", "packages/core/session"),
+            ("dsh_session_projection", "packages/session/session-projection"),
+            ("dsh_session_persistence", "packages/session/session-persistence"),
+            ("dsh_system_prompt", "packages/core/system-prompt"),
+            ("dsh_agent", "packages/core/agent"),
+            ("dsh_tools", "packages/core/tools"),
+            ("dsh_agent_loop", "packages/core/agent-loop"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/agent-loop-index.ts",
+        type_probe_rel="tools/dsh/probes/agent-loop-index-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-brand...",
+            "@deepseek-ai/dsh-util-values...",
+            "@deepseek-ai/dsh-scope...",
+            "@deepseek-ai/dsh-typert-protocol...",
+            "@deepseek-ai/dsh-typert-registry...",
+            "@deepseek-ai/dsh-llm...",
+            "@deepseek-ai/dsh-llm-pi-ai...",
+            "@deepseek-ai/dsh-session...",
+            "@deepseek-ai/dsh-session-projection...",
+            "@deepseek-ai/dsh-session-persistence...",
+            "@deepseek-ai/dsh-session-persistence-jsonl...",
+            "@deepseek-ai/dsh-session-checkpoint-policy...",
+            "@deepseek-ai/dsh-system-prompt...",
+            "@deepseek-ai/dsh-agent...",
+            "@deepseek-ai/dsh-subagent...",
+            "@deepseek-ai/dsh-subagent-spawn-in-process...",
+            "@deepseek-ai/dsh-tools...",
+            "@deepseek-ai/dsh-tool-executor-native...",
+            "@deepseek-ai/dsh-tool-executor-ptc...",
+            "@deepseek-ai/dsh-tool-subagent...",
+            "@deepseek-ai/dsh-tool-testkit...",
+            "@deepseek-ai/dsh-ptc-runtime...",
+            "@deepseek-ai/dsh-file-reference-local...",
+            "@deepseek-ai/dsh-jobs-local...",
+            "@deepseek-ai/dsh-agent-loop-testkit...",
+            "@deepseek-ai/dsh-agent-loop...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_node_types=True,
+        ts_typeprobe_exact_optional=False,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_config_identities_validation_and_options", (1, 2)),
+            ("case_2_v02_loop_turns_tools_headers_and_prompts", (1, 2)),
+            ("case_3_v03_interception_retry_errors_and_cancellation", (1, 2)),
+            ("case_4_v04_factory_lifecycle_persistence_resume_and_teardown", (1, 2)),
         ),
     ),
 }
@@ -4972,7 +5083,10 @@ def compare(
             )
         bin_sha256 = sha256_file(exe_path)
 
-        run_proc = run_cmd([str(exe_path)], cwd=auto_pkg)
+        run_env = dict(os.environ)
+        if spec.auto_rt_budget is not None:
+            run_env["A2X_RT_BUDGET"] = str(spec.auto_rt_budget)
+        run_proc = run_cmd([str(exe_path)], cwd=auto_pkg, env=run_env)
         auto_ret = None
         for raw_line in run_proc.stdout.splitlines():
             m_val = re.match(r"^value:(-?\d+)$", raw_line.strip())
@@ -5019,6 +5133,7 @@ def compare(
             "proof": proof,
             "generated_files": gen_files,
             "binary_sha256": bin_sha256,
+            "auto_rt_budget": spec.auto_rt_budget,
             "source_hashes": {
                 "target_sha256": sha256_bytes(src_bytes),
                 "target_test_sha256": sha256_bytes(test_bytes),

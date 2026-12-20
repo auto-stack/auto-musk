@@ -1,0 +1,1845 @@
+// Pure Auto `@deepseek-ai/dsh-agent-loop` service, factory ownership, and package barrel
+// mirrored from `packages/core/agent-loop/src/index.ts`
+// (blob bda53c3b56788393d9d0c433690a4404fd0e766f) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use cosmokit.index.create_volatile
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use schemastery.index.Schema
+use schemastery.index.schema_array
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.FiberState
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.new_error_with_stack
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_brand.index.brand_string
+use dsh_timeout.index.abort_signal_any
+use dsh_timeout.index.create_abort_controller
+use util_crypto.index.random_uuid
+use dsh_llm.index.error_chain
+use dsh_session.index.SessionPreparation
+use dsh_session.index.interrupted_turn_closers
+use dsh_session.index.session_log_offset
+use dsh_agent.index.model_selection_projection_definition
+use agent.create_react_loop_agent
+use inbox.inbox_projection_definition
+
+pub use constants.DEFAULT_MAX_PARALLEL_TOOL_CALLS
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+const MIN_SAFE_INT_F64 f64 = -9007199254740991.0d
+
+/// Context key for launcher-supplied configured agent identities (`CONFIGURED_AGENT_IDENTITIES_KEY`).
+pub const CONFIGURED_AGENT_IDENTITIES_KEY Str = "configuredAgentIdentities"
+
+/// Type marker for `LauncherAgentIdentity`.
+pub type LauncherAgentIdentity {
+    pub id Str
+    pub resume bool
+}
+
+/// Type marker for `ConfiguredAgentIdentities`.
+pub type ConfiguredAgentIdentities {
+    pub raw JsVal
+}
+
+/// Type marker for `Config`.
+pub type Config {
+    pub raw JsVal
+}
+
+/// Concrete agent factory and driver service (`AgentLoop`).
+pub type AgentLoop {
+    pub js_val JsVal
+}
+
+fn al_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn al_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn al_call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn al_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn al_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn al_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn al_str_or_empty(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn al_same_obj(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta != tb {
+        return false
+    }
+    if ta == TAG_UNDEFINED || ta == TAG_NULL {
+        return true
+    }
+    return a.raw == b.raw
+}
+
+fn al_ctx_root_id(ctx_js JsVal) int {
+    var refl = al_gp(ctx_js, "reflect")
+    if is_nullable(refl) {
+        return 0
+    }
+    var rid = al_gp(refl, "_root_id")
+    if rid.tag() == TAG_INT {
+        return rid.as_int()
+    }
+    return 0
+}
+
+fn al_ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: al_ctx_root_id(ctx_js),
+    }
+}
+
+fn al_fiber_state_of(ctx_js JsVal) int {
+    var fiber = al_gp(ctx_js, "fiber")
+    if is_nullable(fiber) {
+        return FiberState.DISPOSED()
+    }
+    var st = al_gp(fiber, "state")
+    if st.tag() == TAG_INT {
+        return st.as_int()
+    }
+    return FiberState.ACTIVE()
+}
+
+fn al_is_inactive_state(state int) bool {
+    return state == FiberState.UNLOADING() || state == FiberState.DISPOSED() || state == FiberState.FAILED()
+}
+
+fn al_err_name_is(err JsVal, name Str) bool {
+    if is_nullable(err) {
+        return false
+    }
+    var nv = al_gp(err, "name")
+    return nv.tag() == TAG_STR && nv.as_str() == name
+}
+
+fn al_new_error_with_cause(msg Str, cause JsVal) JsVal {
+    var err = new_error_with_stack(msg, "")
+    var _c = define_data_descriptor(err.share(), JsKey.str("cause"), cause, true, false, true)
+    return err
+}
+
+fn al_new_aggregate_error(errors JsVal, msg Str) JsVal {
+    var err = new_error_with_stack(msg, "")
+    err.set_str("name", JsVal.of_str("AggregateError"))
+    err.set_str("errors", errors)
+    return err
+}
+
+fn al_throw_collected_failures(failures JsVal, msg Str) void {
+    var n = failures.arr_len()
+    if n == 1 {
+        throw_js_val(failures.arr_get(0))
+    }
+    if n > 1 {
+        throw_js_val(al_new_aggregate_error(failures, msg))
+    }
+}
+
+fn al_signal_aborted(sig JsVal) bool {
+    if is_nullable(sig) {
+        return false
+    }
+    var av = al_gp(sig, "aborted")
+    return av.tag() == TAG_BOOL && av.as_bool()
+}
+
+fn al_to_abort_err(sig JsVal, id_s Str) JsVal {
+    var reason = al_gp(sig, "reason")
+    if !is_nullable(reason) && reason.tag() == TAG_OBJECT && al_gp(reason.share(), "message").tag() == TAG_STR {
+        return reason
+    }
+    return al_new_error_with_cause("agent \"" + id_s + "\" creation aborted", reason)
+}
+
+fn al_throw_if_aborted(sig JsVal) void {
+    if is_nullable(sig) {
+        return
+    }
+    var tfn = al_gp(sig.share(), "throwIfAborted")
+    if tfn.tag() == TAG_FUNC {
+        var _r = al_call_0(tfn, sig)
+        return
+    }
+    if al_signal_aborted(sig.share()) {
+        throw_js_val(al_gp(sig, "reason"))
+    }
+}
+
+fn al_shallow_copy(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if src.tag() != TAG_OBJECT {
+        return out
+    }
+    var ks = src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        out.set_str(k.clone(), al_gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn al_promise_all_settled(promises JsVal) JsVal {
+    var n = promises.arr_len()
+    if n == 0 {
+        return promise_resolve(JsVal.of_array())
+    }
+    var def = promise_with_resolvers()
+    var results = JsVal.of_array()
+    var i = 0
+    while i < n {
+        results.arr_push(JsVal.of_undefined())
+        i = i + 1
+    }
+    var st = JsVal.of_object()
+    st.set_str("remaining", JsVal.of_int(n))
+    st.set_str("results", results)
+    st.set_str("resolve", al_gp(def.share(), "resolve"))
+    var j = 0
+    while j < n {
+        var item = promises.arr_get(j)
+        var s_ok = JsVal.of_object()
+        s_ok.set_str("st", st.share())
+        s_ok.set_str("idx", JsVal.of_int(j))
+        s_ok.set_str("ok", JsVal.of_bool(true))
+        var s_er = JsVal.of_object()
+        s_er.set_str("st", st.share())
+        s_er.set_str("idx", JsVal.of_int(j))
+        s_er.set_str("ok", JsVal.of_bool(false))
+        var _t = promise_then(promise_resolve(item), al_mk_cb("all_settled_item", s_ok), al_mk_cb("all_settled_item", s_er))
+        j = j + 1
+    }
+    return al_gp(def, "promise")
+}
+
+fn al_promise_race(p1 JsVal, p2 JsVal) JsVal {
+    var def = promise_with_resolvers()
+    var res = al_gp(def.share(), "resolve")
+    var rej = al_gp(def.share(), "reject")
+    var _t1 = promise_then(promise_resolve(p1), res.share(), rej.share())
+    var _t2 = promise_then(promise_resolve(p2), res, rej)
+    return al_gp(def, "promise")
+}
+
+fn al_race_abort(operation JsVal, signal JsVal, id_s Str) JsVal {
+    if al_signal_aborted(signal.share()) {
+        return promise_reject(al_to_abort_err(signal, id_s))
+    }
+    var ab_def = promise_with_resolvers()
+    var lbox = JsVal.of_object()
+    lbox.set_str("reject", al_gp(ab_def.share(), "reject"))
+    lbox.set_str("signal", signal.share())
+    lbox.set_str("id", JsVal.of_str(id_s))
+    var listener = al_mk_cb("race_abort_fire", lbox)
+    var opts = JsVal.of_object()
+    opts.set_str("once", JsVal.of_bool(true))
+    var add_fn = al_gp(signal.share(), "addEventListener")
+    if add_fn.tag() == TAG_FUNC {
+        var _a = al_call_3(add_fn, signal.share(), JsVal.of_str("abort"), listener.share(), opts)
+    }
+    var cbox = JsVal.of_object()
+    cbox.set_str("signal", signal)
+    cbox.set_str("listener", listener)
+    var raced = al_promise_race(promise_resolve(operation), al_gp(ab_def, "promise"))
+    return promise_finally(raced, al_mk_cb("race_abort_cleanup", cbox))
+}
+
+fn al_race_abort_call(operation JsVal, signal JsVal, id_s Str, release_abandoned JsVal) JsVal {
+    if al_signal_aborted(signal.share()) {
+        return promise_reject(al_to_abort_err(signal, id_s))
+    }
+    var pending = promise_then(promise_resolve(JsVal.of_undefined()), operation, JsVal.of_undefined())
+    var raced = al_race_abort(pending.share(), signal.share(), id_s)
+    var ebox = JsVal.of_object()
+    ebox.set_str("signal", signal)
+    ebox.set_str("pending", pending)
+    ebox.set_str("release", release_abandoned)
+    return promise_then(raced, JsVal.of_undefined(), al_mk_cb("race_call_err", ebox))
+}
+
+/// Reject an output-token cap that cannot be represented exactly on the request wire (`assertAgentOptions`).
+pub fn assert_agent_options(options JsVal) void {
+    var mt = al_gp(options, "maxTokens")
+    if mt.tag() == TAG_UNDEFINED {
+        return
+    }
+    var t = mt.tag()
+    var ok = false
+    if t == TAG_INT {
+        ok = mt.as_int() > 0
+    } else if t == TAG_FLOAT {
+        var f = mt.as_f64()
+        if f == f && f > 0.0d && f <= MAX_SAFE_INT_F64 {
+            ok = f.to(i64).to(f64) == f
+        }
+    }
+    if !ok {
+        throw_plain_error("TypeError", "agent maxTokens must be a positive safe integer")
+    }
+}
+
+/// Apply launcher-owned identities over configured agents (`applyLauncherIdentities`).
+pub fn apply_launcher_identities(agents JsVal, identities JsVal) JsVal {
+    if identities.tag() == TAG_UNDEFINED {
+        return agents
+    }
+    var out = JsVal.of_array()
+    var i = 0
+    while i < agents.arr_len() {
+        var ag = agents.arr_get(i)
+        var aid = al_str_or_empty(al_gp(ag.share(), "id"))
+        var ident = al_gp(identities.share(), aid)
+        if ident.tag() == TAG_UNDEFINED {
+            out.arr_push(ag)
+        } else {
+            var rest = JsVal.of_object()
+            var ks = ag.own_enumerable_string_keys()
+            var k_i = 0
+            while k_i < ks.len() {
+                var k = ks.get(k_i).clone()
+                if k != "sessionId" && k != "resumeSessionId" {
+                    rest.set_str(k.clone(), al_gp(ag.share(), k))
+                }
+                k_i = k_i + 1
+            }
+            var res_v = al_gp(ident.share(), "resume")
+            if res_v.tag() == TAG_BOOL && res_v.as_bool() {
+                rest.set_str("resumeSessionId", al_gp(ident, "id"))
+            } else {
+                rest.set_str("sessionId", al_gp(ident, "id"))
+            }
+            out.arr_push(rest)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Reject self-contained identity conflicts before any configured agent starts (`validateConfiguredAgents`).
+pub fn validate_configured_agents(agents JsVal) void {
+    var seen_keys = List<Str>.new()
+    var seen_ids = List<Str>.new()
+    var i = 0
+    while i < agents.arr_len() {
+        var ag = agents.arr_get(i)
+        var id_s = al_str_or_empty(al_gp(ag.share(), "id"))
+        var sid_v = al_gp(ag.share(), "sessionId")
+        var rid_v = al_gp(ag, "resumeSessionId")
+        var has_sid = sid_v.tag() != TAG_UNDEFINED
+        var has_rid = rid_v.tag() == TAG_STR && rid_v.as_str() != ""
+        if has_sid && has_rid {
+            throw_plain_error("Error", "agent \"" + id_s + "\": sessionId and resumeSessionId are mutually exclusive")
+        }
+        var exact = JsVal.of_undefined()
+        if has_rid {
+            exact = rid_v
+        } else {
+            exact = sid_v
+        }
+        if exact.tag() != TAG_UNDEFINED {
+            var ek = al_str_or_empty(exact)
+            var s_i = 0
+            while s_i < seen_keys.len() {
+                if seen_keys.get(s_i) == ek {
+                    var first_id = seen_ids.get(s_i).clone()
+                    throw_plain_error("Error", "agents \"" + first_id + "\" and \"" + id_s + "\" use duplicate exact session identity \"" + ek + "\"")
+                }
+                s_i = s_i + 1
+            }
+            seen_keys.push(ek.move)
+            seen_ids.push(id_s.move)
+        }
+        i = i + 1
+    }
+}
+
+fn al_mk_ownership(fiber JsVal) JsVal {
+    var inactive = promise_with_resolvers()
+    var own = JsVal.of_object()
+    own.set_str("accepting", JsVal.of_bool(true))
+    own.set_str("teardown", create_abort_controller())
+    own.set_str("inactive", inactive)
+    own.set_str("liveAgents", JsVal.of_array())
+    own.set_str("startupTasks", JsVal.of_array())
+    own.set_str("fiber", fiber)
+    return own
+}
+
+fn al_own_is_active(own JsVal) bool {
+    var acc_v = al_gp(own.share(), "accepting")
+    if acc_v.tag() != TAG_BOOL || !acc_v.as_bool() {
+        return false
+    }
+    var fiber = al_gp(own, "fiber")
+    if is_nullable(fiber) {
+        return false
+    }
+    var fst = al_gp(fiber, "state")
+    if fst.tag() == TAG_INT {
+        return !al_is_inactive_state(fst.as_int())
+    }
+    return true
+}
+
+fn al_own_track(own JsVal, dispose_fn JsVal) JsVal {
+    var live = al_gp(own.share(), "liveAgents")
+    live.arr_push(dispose_fn.share())
+    var ubox = JsVal.of_object()
+    ubox.set_str("own", own)
+    ubox.set_str("fn", dispose_fn)
+    return al_mk_cb("own_untrack", ubox)
+}
+
+fn al_own_track_startup(own JsVal, job JsVal) void {
+    var tasks = al_gp(own.share(), "startupTasks")
+    tasks.arr_push(job.share())
+    var fbox = JsVal.of_object()
+    fbox.set_str("own", own)
+    fbox.set_str("job", job.share())
+    var forget = al_mk_cb("own_forget_task", fbox)
+    var _t = promise_then(promise_resolve(job), forget.share(), forget)
+}
+
+fn al_own_track_wrapper(own JsVal, job JsVal) void {
+    var norm = promise_then(promise_resolve(job), al_mk_cb("ret_undef", JsVal.of_undefined()), al_mk_cb("ret_undef", JsVal.of_undefined()))
+    al_own_track_startup(own, norm)
+}
+
+fn al_own_dispose(own JsVal) JsVal {
+    own.set_str("accepting", JsVal.of_bool(false))
+    var td = al_gp(own.share(), "teardown")
+    var _ab = ag_abort_ctrl(td, new_error_with_stack("agent loop is not active", ""))
+    var inactive = al_gp(own.share(), "inactive")
+    var _ir = al_call_0(al_gp(inactive.share(), "resolve"), inactive)
+    var all_ps = JsVal.of_array()
+    var live = al_gp(own.share(), "liveAgents")
+    var i = 0
+    while i < live.arr_len() {
+        var dfn = live.arr_get(i)
+        var dp = JsVal.of_undefined()
+        var threw = false
+        var err_val = JsVal.of_undefined()
+        try {
+            dp = promise_resolve(al_call_0(dfn, JsVal.of_undefined()))
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            dp = promise_reject(err_val)
+        }
+        all_ps.arr_push(dp)
+        i = i + 1
+    }
+    var tasks = al_gp(own, "startupTasks")
+    var j = 0
+    while j < tasks.arr_len() {
+        all_ps.arr_push(tasks.arr_get(j))
+        j = j + 1
+    }
+    return promise_then(al_promise_all_settled(all_ps), al_mk_cb("own_dispose_after", JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+fn ag_abort_ctrl(ctrl JsVal, reason JsVal) JsVal {
+    var ab_fn = al_gp(ctrl.share(), "abort")
+    if ab_fn.tag() == TAG_FUNC {
+        return al_call_1(ab_fn, ctrl, reason)
+    }
+    return JsVal.of_undefined()
+}
+
+fn al_report_config_failure(st JsVal, cfg_id Str, action Str, session_id JsVal, err JsVal) void {
+    var own = al_gp(st.share(), "ownership")
+    if !al_own_is_active(own) {
+        return
+    }
+    var ctx_js = al_gp(st.share(), "ctx")
+    var logger = al_gp(ctx_js.share(), "logger")
+    if !is_nullable(logger) {
+        var wfn = al_gp(logger.share(), "warn")
+        if wfn.tag() == TAG_FUNC {
+            var msg = "agent \"" + cfg_id + "\": config-driven " + action + " of \"" + al_str_or_empty(session_id.share()) + "\" failed: " + error_chain(err.share())
+            var _w = al_call_1(wfn, logger, JsVal.of_str(msg))
+        }
+    }
+    var events = al_gp(ctx_js, "events")
+    if is_nullable(events) {
+        return
+    }
+    var payload = JsVal.of_object()
+    payload.set_str("sessionId", session_id)
+    payload.set_str("error", err)
+    var dargs = JsVal.of_array()
+    dargs.arr_push(JsVal.of_str("agent-loop/config-start-failed"))
+    dargs.arr_push(payload.share())
+    var cbs = al_call_2(al_gp(events.share(), "dispatch"), events, JsVal.of_str("emit"), dargs)
+    if cbs.tag() != TAG_ARRAY {
+        return
+    }
+    var i = 0
+    while i < cbs.arr_len() {
+        var cb = cbs.arr_get(i)
+        var threw = false
+        var l_err = JsVal.of_undefined()
+        try {
+            var ret = al_call_1(cb, JsVal.of_undefined(), payload.share())
+            var log_st = JsVal.of_object()
+            log_st.set_str("ctx", ctx_js.share())
+            log_st.set_str("cfgId", JsVal.of_str(cfg_id.clone()))
+            log_st.set_str("kind", JsVal.of_str("rejected"))
+            var _p = promise_then(promise_resolve(ret), JsVal.of_undefined(), al_mk_cb("log_listener_err", log_st))
+        } catch m {
+            threw = true
+            l_err = take_thrown_val(m)
+        }
+        if threw {
+            var lg = al_gp(ctx_js.share(), "logger")
+            if !is_nullable(lg) {
+                var wf = al_gp(lg.share(), "warn")
+                if wf.tag() == TAG_FUNC {
+                    var _w2 = al_call_1(wf, lg, JsVal.of_str("agent \"" + cfg_id + "\": config-start-failed listener threw: " + error_chain(l_err)))
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn al_apply_configured_route(agent JsVal, options JsVal) void {
+    var prov_v = al_gp(options.share(), "provider")
+    var mod_v = al_gp(options.share(), "model")
+    var prov = al_str_or_empty(prov_v.share())
+    var mod_s = al_str_or_empty(mod_v.share())
+    if prov == "" || mod_s == "" {
+        return
+    }
+    var model = al_gp(agent, "model")
+    var prev = al_call_0(ag_get_fn(model.share(), "current"), model.share())
+    var sel = JsVal.of_object()
+    sel.set_str("provider", prov_v)
+    sel.set_str("model", mod_v)
+    var re_v = al_gp(options, "reasoningEffort")
+    if re_v.tag() != TAG_UNDEFINED {
+        sel.set_str("reasoningEffort", re_v)
+    } else if !is_nullable(prev) {
+        if al_str_or_empty(al_gp(prev.share(), "provider")) == prov && al_str_or_empty(al_gp(prev.share(), "model")) == mod_s {
+            var pre = al_gp(prev, "reasoningEffort")
+            if pre.tag() != TAG_UNDEFINED {
+                sel.set_str("reasoningEffort", pre)
+            }
+        }
+    }
+    var _s = al_call_1(al_gp(model.share(), "select"), model, sel)
+}
+
+fn ag_get_fn(obj JsVal, k Str) JsVal {
+    return al_gp(obj, k)
+}
+
+fn al_append_unstored_suffix(stored JsVal, session JsVal) JsVal {
+    if stored.tag() == TAG_UNDEFINED {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var sc = al_gp(stored.share(), "storedCount").as_int()
+    var suffix = al_call_1(al_gp(session.share(), "snapshotEvents"), session, session_log_offset(JsVal.of_int(sc)))
+    var slen = 0
+    if suffix.tag() == TAG_ARRAY {
+        slen = suffix.arr_len()
+    }
+    if slen == 0 {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var handle = al_gp(stored.share(), "handle")
+    var ap_p = promise_resolve(al_call_1(al_gp(handle.share(), "append"), handle, suffix))
+    var abox = JsVal.of_object()
+    abox.set_str("stored", stored)
+    abox.set_str("delta", JsVal.of_int(slen))
+    return promise_then(ap_p, al_mk_cb("suffix_inc", abox), JsVal.of_undefined())
+}
+
+fn al_create_stored_session(st JsVal, session JsVal, signal JsVal) JsVal {
+    var rctx = al_gp(al_gp(st, "runtime"), "ctx")
+    var persistence = al_call_1(al_gp(rctx.share(), "get"), rctx, JsVal.of_str("sessionPersistence"))
+    if persistence.tag() == TAG_UNDEFINED {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("inheritedEventCount", al_gp(session.share(), "inheritedEventCount"))
+    if signal.tag() != TAG_UNDEFINED {
+        opts.set_str("signal", signal)
+    }
+    var cr_p = promise_resolve(al_call_2(al_gp(persistence.share(), "create"), persistence, al_gp(session, "header"), opts))
+    return promise_then(cr_p, al_mk_cb("wrap_stored_0", JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+fn al_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), AlCb { op: op, state: state })
+}
+
+fn al_initialize_agent(st JsVal, owner_ctx JsVal, opts JsVal) JsVal {
+    var session = al_gp(opts.share(), "session")
+    var agent_options = al_gp(opts.share(), "agentOptions")
+    var source = al_gp(opts.share(), "source")
+    var stored = al_gp(opts.share(), "stored")
+    var setup = al_gp(opts.share(), "setup")
+    var caller_signal = al_gp(opts, "signal")
+    var id_v = al_gp(session.share(), "id")
+    var id_s = al_str_or_empty(id_v.share())
+    var loop_ctx = al_gp(al_gp(st.share(), "runtime"), "ctx")
+    var own = al_gp(st.share(), "ownership")
+
+    var ac = create_abort_controller()
+    var ab_sig = al_gp(ac.share(), "signal")
+    var ic = JsVal.of_object()
+    ic.set_str("st", st.share())
+    ic.set_str("own", own.share())
+    ic.set_str("ownerCtx", owner_ctx.share())
+    ic.set_str("loopCtx", loop_ctx.share())
+    ic.set_str("session", session.share())
+    ic.set_str("agentOptions", agent_options.share())
+    ic.set_str("source", source)
+    ic.set_str("stored", stored.share())
+    ic.set_str("setup", setup)
+    ic.set_str("callerSignal", caller_signal.share())
+    ic.set_str("id", id_v)
+    ic.set_str("idStr", JsVal.of_str(id_s.clone()))
+    ic.set_str("abort", ac)
+    ic.set_str("signal", ab_sig)
+    ic.set_str("machine", JsVal.of_undefined())
+    ic.set_str("detachSession", JsVal.of_undefined())
+    ic.set_str("detachAgent", JsVal.of_undefined())
+    ic.set_str("disposing", JsVal.of_undefined())
+    ic.set_str("publication", JsVal.of_undefined())
+    ic.set_str("ready", JsVal.of_bool(false))
+    ic.set_str("machineReady", promise_with_resolvers())
+    ic.set_str("unfollowScope", JsVal.of_undefined())
+    ic.set_str("unfollowOwner", JsVal.of_undefined())
+
+    var on_caller_abort = al_mk_cb("init_caller_abort", ic.share())
+    var on_factory_td = al_mk_cb("init_factory_abort", ic.share())
+    ic.set_str("onCallerAbort", on_caller_abort.share())
+    ic.set_str("onFactoryTd", on_factory_td.share())
+    var once_opts = JsVal.of_object()
+    once_opts.set_str("once", JsVal.of_bool(true))
+    if !is_nullable(caller_signal) {
+        var caf = al_gp(caller_signal.share(), "addEventListener")
+        if caf.tag() == TAG_FUNC {
+            var _c1 = al_call_3(caf, caller_signal.share(), JsVal.of_str("abort"), on_caller_abort, once_opts.share())
+        }
+    }
+    var own_sig = al_gp(al_gp(own.share(), "teardown"), "signal")
+    var faf = al_gp(own_sig.share(), "addEventListener")
+    if faf.tag() == TAG_FUNC {
+        var _c2 = al_call_3(faf, own_sig, JsVal.of_str("abort"), on_factory_td, once_opts)
+    }
+
+    var dispose_fn = al_mk_cb("init_dispose", ic.share())
+    ic.set_str("disposeFn", dispose_fn.share())
+    var untrack = al_own_track(own.share(), dispose_fn.share())
+    ic.set_str("untrack", untrack.share())
+
+    var pre_threw = false
+    var pre_err = JsVal.of_undefined()
+    try {
+        assert_agent_options(agent_options.share())
+        var ofiber = al_gp(owner_ctx.share(), "fiber")
+        var assert_act = al_gp(ofiber.share(), "assertActive")
+        if assert_act.tag() == TAG_FUNC {
+            var _aa = al_call_0(assert_act, ofiber)
+        }
+        if !al_own_is_active(own) {
+            throw_plain_error("Error", "agent loop is not active")
+        }
+        if al_signal_aborted(caller_signal.share()) {
+            throw_js_val(al_to_abort_err(caller_signal, id_s.clone()))
+        }
+        var agents_svc = al_gp(loop_ctx.share(), "agents")
+        var tb = al_call_1(al_gp(agents_svc.share(), "turnBoundaryOf"), agents_svc, session.share())
+        var last_turn = al_gp(tb, "lastTurn").as_int()
+        var mph = al_gp(st.share(), "modelProjectionHandle")
+        var iph = al_gp(st, "inboxProjectionHandle")
+        var projs = JsVal.of_object()
+        projs.set_str("modelSelection", al_call_1(al_gp(mph.share(), "readerFor"), mph, session.share()))
+        projs.set_str("inbox", al_call_1(al_gp(iph.share(), "readerFor"), iph, session.share()))
+        ic.set_str("lastTurn", JsVal.of_int(last_turn))
+        ic.set_str("projections", projs)
+        var ufo = al_call_2(al_gp(owner_ctx.share(), "effect"), owner_ctx, al_mk_cb("init_owner_effect", ic.share()), JsVal.of_str("agentLoop.lifecycle(" + id_s + ")"))
+        ic.set_str("unfollowOwner", ufo)
+    } catch m {
+        pre_threw = true
+        pre_err = take_thrown_val(m)
+    }
+    if pre_threw {
+        var mr = al_gp(ic.share(), "machineReady")
+        var _mrr = al_call_0(al_gp(mr.share(), "resolve"), mr)
+        var _ut = al_call_0(untrack, JsVal.of_undefined())
+        al_remove_abort_listeners(ic)
+        if stored.tag() != TAG_UNDEFINED {
+            var sh = al_gp(stored, "handle")
+            var cp = promise_resolve(al_call_0(al_gp(sh.share(), "close"), sh))
+            var cp_safe = promise_then(cp, al_mk_cb("ret_undef", JsVal.of_undefined()), al_mk_cb("ret_undef", JsVal.of_undefined()))
+            var ebox = JsVal.of_object()
+            ebox.set_str("err", pre_err)
+            return promise_then(cp_safe, al_mk_cb("rethrow_saved", ebox.share()), al_mk_cb("rethrow_saved", ebox))
+        }
+        return promise_reject(pre_err)
+    }
+
+    var assert_live_threw = false
+    var assert_live_err = JsVal.of_undefined()
+    var maint_p = JsVal.of_undefined()
+    try {
+        var mach = al_gp(ic.share(), "machine")
+        if mach.tag() == TAG_UNDEFINED {
+            throw_plain_error("Error", "agent \"" + id_s + "\" lifecycle did not construct its driver")
+        }
+        al_init_assert_live(ic.share())
+        maint_p = al_call_1(al_gp(mach.share(), "runMaintenance"), mach, al_mk_cb("init_maint_body", ic.share()))
+    } catch m {
+        assert_live_threw = true
+        assert_live_err = take_thrown_val(m)
+    }
+    if assert_live_threw {
+        var ebox2 = JsVal.of_object()
+        ebox2.set_str("err", assert_live_err)
+        var dp = al_dispatch("init_dispose", ic, JsVal.of_undefined(), List<JsVal>.new())
+        var ds = promise_then(dp, al_mk_cb("ret_undef", JsVal.of_undefined()), al_mk_cb("ret_undef", JsVal.of_undefined()))
+        return promise_then(ds, al_mk_cb("rethrow_saved", ebox2.share()), al_mk_cb("rethrow_saved", ebox2))
+    }
+    return promise_then(maint_p, JsVal.of_undefined(), al_mk_cb("init_outer_catch", ic))
+}
+
+fn al_init_assert_live(ic JsVal) void {
+    var sig = al_gp(ic, "signal")
+    if al_signal_aborted(sig.share()) {
+        var reason = al_gp(sig, "reason")
+        if !is_nullable(reason) && reason.tag() == TAG_OBJECT && al_gp(reason.share(), "message").tag() == TAG_STR {
+            throw_js_val(reason)
+        }
+        throw_plain_error("Error", al_str_or_empty(reason))
+    }
+}
+
+fn al_remove_abort_listeners(ic JsVal) void {
+    var cs = al_gp(ic.share(), "callerSignal")
+    var oca = al_gp(ic.share(), "onCallerAbort")
+    if !is_nullable(cs) {
+        var rf1 = al_gp(cs.share(), "removeEventListener")
+        if rf1.tag() == TAG_FUNC {
+            var _r1 = al_call_2(rf1, cs, JsVal.of_str("abort"), oca)
+        }
+    }
+    var own_sig = al_gp(al_gp(al_gp(ic.share(), "own"), "teardown"), "signal")
+    var oft = al_gp(ic, "onFactoryTd")
+    var rf2 = al_gp(own_sig.share(), "removeEventListener")
+    if rf2.tag() == TAG_FUNC {
+        var _r2 = al_call_2(rf2, own_sig, JsVal.of_str("abort"), oft)
+    }
+}
+
+fn al_init_teardown(ic JsVal) JsVal {
+    var existing = al_gp(ic.share(), "disposing")
+    if existing.tag() != TAG_UNDEFINED {
+        return existing
+    }
+    var own = al_gp(ic.share(), "own")
+    var id_s = al_str_or_empty(al_gp(ic.share(), "idStr"))
+    var ac = al_gp(ic.share(), "abort")
+    var msg = "agent loop is not active"
+    if al_own_is_active(own) {
+        msg = "agent \"" + id_s + "\" lifecycle disposed"
+    }
+    var _ab = ag_abort_ctrl(ac, new_error_with_stack(msg, ""))
+    al_remove_abort_listeners(ic.share())
+
+    var failures = JsVal.of_array()
+    ic.set_str("tdFailures", failures)
+    var pub_v = al_gp(ic.share(), "publication")
+    var wait_p = promise_resolve(JsVal.of_undefined())
+    if pub_v.tag() != TAG_UNDEFINED {
+        wait_p = al_gp(pub_v, "promise")
+    }
+    var td_p = promise_then(wait_p, al_mk_cb("td_after_pub", ic.share()), al_mk_cb("td_after_pub_err", ic.share()))
+    ic.set_str("disposing", td_p.share())
+    return td_p
+}
+
+fn al_resume_with(st JsVal, owner_ctx JsVal, persistence JsVal, options JsVal) JsVal {
+    var id_v = al_gp(options.share(), "resumeSessionId")
+    var id_s = al_str_or_empty(id_v.share())
+    var own = al_gp(st.share(), "ownership")
+    var owner_abort = create_abort_controller()
+    var ab_box = JsVal.of_object()
+    ab_box.set_str("abort", owner_abort.share())
+    ab_box.set_str("id", JsVal.of_str(id_s.clone()))
+    var unfollow_owner = al_call_2(al_gp(owner_ctx.share(), "effect"), owner_ctx.share(), al_mk_cb("resume_owner_abort", ab_box), JsVal.of_str("agentLoop.resume-load(" + id_s + ")"))
+    var sigs = List<JsVal>.new()
+    var opt_sig = al_gp(options.share(), "signal")
+    if opt_sig.tag() != TAG_UNDEFINED {
+        sigs.push(opt_sig.move)
+    }
+    var s_oa = al_gp(owner_abort, "signal")
+    sigs.push(s_oa.move)
+    var s_td = al_gp(al_gp(own.share(), "teardown"), "signal")
+    sigs.push(s_td.move)
+    var fused = abort_signal_any(sigs)
+
+    var rc = JsVal.of_object()
+    rc.set_str("st", st)
+    rc.set_str("ownerCtx", owner_ctx)
+    rc.set_str("persistence", persistence)
+    rc.set_str("options", options)
+    rc.set_str("id", id_v)
+    rc.set_str("idStr", JsVal.of_str(id_s.clone()))
+    rc.set_str("fused", fused.share())
+    rc.set_str("unfollowOwner", unfollow_owner)
+    rc.set_str("handle", JsVal.of_undefined())
+    rc.set_str("stored", JsVal.of_undefined())
+    rc.set_str("preparation", JsVal.of_undefined())
+
+    var open_p = al_race_abort_call(al_mk_cb("resume_do_open", rc.share()), fused, id_s, al_mk_cb("close_handle_ignore", JsVal.of_undefined()))
+    var flow_p = promise_then(open_p, al_mk_cb("resume_after_open", rc.share()), JsVal.of_undefined())
+    var fin_p = promise_finally(flow_p, al_mk_cb("resume_finally", rc))
+    al_own_track_wrapper(own, fin_p.share())
+    return fin_p
+}
+
+fn al_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ret_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "rethrow_saved" {
+        throw_js_val(al_gp(state, "err"))
+        return JsVal.of_undefined()
+    }
+    if op == "all_settled_item" {
+        var st_a = al_gp(state.share(), "st")
+        var idx = al_gp(state.share(), "idx").as_int()
+        var ok_v = al_gp(state, "ok")
+        var ok = ok_v.tag() == TAG_BOOL && ok_v.as_bool()
+        var rec = JsVal.of_object()
+        if ok {
+            rec.set_str("status", JsVal.of_str("fulfilled"))
+            rec.set_str("value", al_arg(args, 0))
+        } else {
+            rec.set_str("status", JsVal.of_str("rejected"))
+            rec.set_str("reason", al_arg(args, 0))
+        }
+        var results = al_gp(st_a.share(), "results")
+        results.arr_set(idx, rec)
+        var rem = al_gp(st_a.share(), "remaining").as_int() - 1
+        st_a.set_str("remaining", JsVal.of_int(rem))
+        if rem == 0 {
+            var res_fn = al_gp(st_a, "resolve")
+            var _r = al_call_1(res_fn, JsVal.of_undefined(), results)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "race_abort_fire" {
+        var rej = al_gp(state.share(), "reject")
+        var err = al_to_abort_err(al_gp(state.share(), "signal"), al_str_or_empty(al_gp(state, "id")))
+        var _r = al_call_1(rej, JsVal.of_undefined(), err)
+        return JsVal.of_undefined()
+    }
+    if op == "race_abort_cleanup" {
+        var sig = al_gp(state.share(), "signal")
+        var rf = al_gp(sig.share(), "removeEventListener")
+        if rf.tag() == TAG_FUNC {
+            var _r = al_call_2(rf, sig, JsVal.of_str("abort"), al_gp(state, "listener"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "race_call_err" {
+        var sig = al_gp(state.share(), "signal")
+        var rel = al_gp(state.share(), "release")
+        if al_signal_aborted(sig) && rel.tag() != TAG_UNDEFINED {
+            var _p = promise_then(al_gp(state, "pending"), rel, al_mk_cb("ret_undef", JsVal.of_undefined()))
+        }
+        throw_js_val(al_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "own_untrack" {
+        var own = al_gp(state.share(), "own")
+        var list = al_gp(own.share(), "liveAgents")
+        var target = al_gp(state, "fn")
+        var next = JsVal.of_array()
+        var i = 0
+        while i < list.arr_len() {
+            var cur = list.arr_get(i)
+            if !al_same_obj(cur.share(), target.share()) {
+                next.arr_push(cur)
+            }
+            i = i + 1
+        }
+        own.set_str("liveAgents", next)
+        return JsVal.of_undefined()
+    }
+    if op == "own_forget_task" {
+        var own = al_gp(state.share(), "own")
+        var list = al_gp(own.share(), "startupTasks")
+        var target = al_gp(state, "job")
+        var next = JsVal.of_array()
+        var i = 0
+        while i < list.arr_len() {
+            var cur = list.arr_get(i)
+            if !al_same_obj(cur.share(), target.share()) {
+                next.arr_push(cur)
+            }
+            i = i + 1
+        }
+        own.set_str("startupTasks", next)
+        return JsVal.of_undefined()
+    }
+    if op == "own_dispose_after" {
+        var settlements = al_arg(args, 0)
+        var failures = JsVal.of_array()
+        var i = 0
+        while i < settlements.arr_len() {
+            var s = settlements.arr_get(i)
+            if al_str_or_empty(al_gp(s.share(), "status")) == "rejected" {
+                failures.arr_push(al_gp(s, "reason"))
+            }
+            i = i + 1
+        }
+        al_throw_collected_failures(failures, "agent loop disposal failed")
+        return JsVal.of_undefined()
+    }
+    if op == "log_listener_err" {
+        var ctx_js = al_gp(state.share(), "ctx")
+        var logger = al_gp(ctx_js, "logger")
+        if !is_nullable(logger) {
+            var wf = al_gp(logger.share(), "warn")
+            if wf.tag() == TAG_FUNC {
+                var _w = al_call_1(wf, logger, JsVal.of_str("agent \"" + al_str_or_empty(al_gp(state, "cfgId")) + "\": config-start-failed listener rejected: " + error_chain(al_arg(args, 0))))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "suffix_inc" {
+        var stored = al_gp(state.share(), "stored")
+        var prev = al_gp(stored.share(), "storedCount").as_int()
+        stored.set_str("storedCount", JsVal.of_int(prev + al_gp(state, "delta").as_int()))
+        return JsVal.of_undefined()
+    }
+    if op == "wrap_stored_0" {
+        var h = al_arg(args, 0)
+        var out = JsVal.of_object()
+        out.set_str("handle", h)
+        out.set_str("storedCount", JsVal.of_int(0))
+        return out
+    }
+    if op == "close_handle_ignore" {
+        var h = al_arg(args, 0)
+        if !is_nullable(h) {
+            var cf = al_gp(h.share(), "close")
+            if cf.tag() == TAG_FUNC {
+                var _p = promise_then(promise_resolve(al_call_0(cf, h)), al_mk_cb("ret_undef", JsVal.of_undefined()), al_mk_cb("ret_undef", JsVal.of_undefined()))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "init_caller_abort" {
+        var err = al_to_abort_err(al_gp(state.share(), "callerSignal"), al_str_or_empty(al_gp(state.share(), "idStr")))
+        var _a = ag_abort_ctrl(al_gp(state, "abort"), err)
+        return JsVal.of_undefined()
+    }
+    if op == "init_factory_abort" {
+        var own_sig = al_gp(al_gp(al_gp(state.share(), "own"), "teardown"), "signal")
+        var _a = ag_abort_ctrl(al_gp(state, "abort"), al_gp(own_sig, "reason"))
+        return JsVal.of_undefined()
+    }
+    if op == "init_owner_effect" {
+        var loop_ctx = al_gp(state.share(), "loopCtx")
+        var id_v = al_gp(state.share(), "id")
+        var id_s = al_str_or_empty(al_gp(state.share(), "idStr"))
+        var agent_opts = al_gp(state.share(), "agentOptions")
+        var session = al_gp(state.share(), "session")
+        var projs = al_gp(state.share(), "projections")
+        var last_turn = al_gp(state.share(), "lastTurn").as_int()
+        var sig = al_gp(state.share(), "signal")
+        var created = create_react_loop_agent(loop_ctx.share(), id_v, agent_opts, session, projs, last_turn, sig)
+        state.set_str("machine", created.share())
+        var mr = al_gp(state.share(), "machineReady")
+        var _mr = al_call_0(al_gp(mr.share(), "resolve"), mr)
+        if !al_is_inactive_state(al_fiber_state_of(loop_ctx.share())) {
+            var sbox = JsVal.of_object()
+            sbox.set_str("ic", state.share())
+            sbox.set_str("created", created)
+            var ufs = al_call_2(al_gp(loop_ctx.share(), "effect"), loop_ctx, al_mk_cb("init_scope_effect", sbox), JsVal.of_str("agentLoop.scope(" + id_s + ")"))
+            state.set_str("unfollowScope", ufs)
+        }
+        return al_mk_cb("init_owner_cleanup", state)
+    }
+    if op == "init_scope_effect" {
+        return al_mk_cb("init_scope_cleanup", state)
+    }
+    if op == "init_scope_cleanup" {
+        var ic = al_gp(state.share(), "ic")
+        ic.set_str("unfollowScope", JsVal.of_undefined())
+        var td_p = al_dispatch("init_dispose", ic, JsVal.of_undefined(), List<JsVal>.new())
+        return promise_finally(td_p, al_mk_cb("init_scope_raw_dispose", al_gp(state, "created")))
+    }
+    if op == "init_scope_raw_dispose" {
+        var scope = al_gp(state, "scope")
+        return al_call_0(al_gp(scope.share(), "rawDispose"), scope)
+    }
+    if op == "init_owner_cleanup" {
+        state.set_str("unfollowOwner", JsVal.of_undefined())
+        var id_s = al_str_or_empty(al_gp(state.share(), "idStr"))
+        var _ab = ag_abort_ctrl(al_gp(state.share(), "abort"), new_error_with_stack("agent \"" + id_s + "\" setup aborted: owner disposed during setup", ""))
+        var td_p = al_init_teardown(state.share())
+        return promise_finally(td_p, al_mk_cb("init_unfollow_scope", state))
+    }
+    if op == "init_unfollow_scope" {
+        var ufs = al_gp(state.share(), "unfollowScope")
+        state.set_str("unfollowScope", JsVal.of_undefined())
+        if ufs.tag() == TAG_FUNC {
+            return al_call_0(ufs, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "init_dispose" {
+        var td_p = al_init_teardown(state.share())
+        return promise_finally(td_p, al_mk_cb("init_unfollow_all", state))
+    }
+    if op == "init_unfollow_all" {
+        var ps = JsVal.of_array()
+        var ufo = al_gp(state.share(), "unfollowOwner")
+        state.set_str("unfollowOwner", JsVal.of_undefined())
+        if ufo.tag() == TAG_FUNC {
+            ps.arr_push(promise_resolve(al_call_0(ufo, JsVal.of_undefined())))
+        }
+        var ufs = al_gp(state.share(), "unfollowScope")
+        state.set_str("unfollowScope", JsVal.of_undefined())
+        if ufs.tag() == TAG_FUNC {
+            ps.arr_push(promise_resolve(al_call_0(ufs, JsVal.of_undefined())))
+        }
+        return al_promise_all_settled(ps)
+    }
+    if op == "td_after_pub_err" {
+        al_gp(state.share(), "tdFailures").arr_push(al_arg(args, 0))
+        return al_dispatch("td_after_pub", state, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    if op == "td_after_pub" {
+        var mach = al_gp(state.share(), "machine")
+        if mach.tag() == TAG_UNDEFINED {
+            var mr = al_gp(state.share(), "machineReady")
+            return promise_then(al_gp(mr, "promise"), al_mk_cb("td_cancel_machine", state), JsVal.of_undefined())
+        }
+        return al_dispatch("td_cancel_machine", state, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    if op == "td_cancel_machine" {
+        var mach = al_gp(state.share(), "machine")
+        var failures = al_gp(state.share(), "tdFailures")
+        var idle_p = promise_resolve(JsVal.of_undefined())
+        if mach.tag() != TAG_UNDEFINED {
+            var cause = JsVal.of_object()
+            cause.set_str("kind", JsVal.of_str("disposed"))
+            var opts = JsVal.of_object()
+            var ready_v = al_gp(state.share(), "ready")
+            opts.set_str("keepInbox", JsVal.of_bool(!(ready_v.tag() == TAG_BOOL && ready_v.as_bool())))
+            try {
+                var _c = al_call_2(al_gp(mach.share(), "cancel"), mach.share(), cause, opts)
+            } catch m {
+                failures.arr_push(take_thrown_val(m))
+            }
+            idle_p = promise_resolve(al_call_0(al_gp(mach.share(), "whenIdle"), mach))
+        }
+        return promise_then(idle_p, al_mk_cb("td_dispose_scope", state.share()), al_mk_cb("td_dispose_scope_err", state))
+    }
+    if op == "td_dispose_scope_err" {
+        al_gp(state.share(), "tdFailures").arr_push(al_arg(args, 0))
+        return al_dispatch("td_dispose_scope", state, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    if op == "td_dispose_scope" {
+        var mach = al_gp(state.share(), "machine")
+        var sp = promise_resolve(JsVal.of_undefined())
+        if mach.tag() != TAG_UNDEFINED {
+            var scope = al_gp(mach, "scope")
+            var threw = false
+            var err_val = JsVal.of_undefined()
+            try {
+                sp = promise_resolve(al_call_0(al_gp(scope.share(), "dispose"), scope))
+            } catch m {
+                threw = true
+                err_val = take_thrown_val(m)
+            }
+            if threw {
+                al_gp(state.share(), "tdFailures").arr_push(err_val)
+            }
+        }
+        return promise_then(sp, al_mk_cb("td_close_stored", state.share()), al_mk_cb("td_close_stored_err", state))
+    }
+    if op == "td_close_stored_err" {
+        al_gp(state.share(), "tdFailures").arr_push(al_arg(args, 0))
+        return al_dispatch("td_close_stored", state, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    if op == "td_close_stored" {
+        var stored = al_gp(state.share(), "stored")
+        var cp = promise_resolve(JsVal.of_undefined())
+        if stored.tag() != TAG_UNDEFINED {
+            var sh = al_gp(stored, "handle")
+            var threw = false
+            var err_val = JsVal.of_undefined()
+            try {
+                cp = promise_resolve(al_call_0(al_gp(sh.share(), "close"), sh))
+            } catch m {
+                threw = true
+                err_val = take_thrown_val(m)
+            }
+            if threw {
+                al_gp(state.share(), "tdFailures").arr_push(err_val)
+            }
+        }
+        return promise_then(cp, al_mk_cb("td_detach", state.share()), al_mk_cb("td_detach_err", state))
+    }
+    if op == "td_detach_err" {
+        al_gp(state.share(), "tdFailures").arr_push(al_arg(args, 0))
+        return al_dispatch("td_detach", state, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    if op == "td_detach" {
+        var da = al_gp(state.share(), "detachAgent")
+        if da.tag() == TAG_FUNC {
+            var _d1 = al_call_0(da, JsVal.of_undefined())
+        }
+        var ds = al_gp(state.share(), "detachSession")
+        if ds.tag() == TAG_FUNC {
+            var _d2 = al_call_0(ds, JsVal.of_undefined())
+        }
+        var ut = al_gp(state.share(), "untrack")
+        if ut.tag() == TAG_FUNC {
+            var _u = al_call_0(ut, JsVal.of_undefined())
+        }
+        al_throw_collected_failures(al_gp(state.share(), "tdFailures"), "agent \"" + al_str_or_empty(al_gp(state, "idStr")) + "\" disposal failed")
+        return JsVal.of_undefined()
+    }
+    if op == "init_maint_body" {
+        var pub_def = promise_with_resolvers()
+        state.set_str("publication", pub_def)
+        var p1 = JsVal.of_undefined()
+        var threw = false
+        var err_val = JsVal.of_undefined()
+        try {
+            al_init_assert_live(state.share())
+            p1 = al_append_unstored_suffix(al_gp(state.share(), "stored"), al_gp(state.share(), "session"))
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            var p_rej = promise_reject(err_val)
+            var p3e = promise_then(p_rej, JsVal.of_undefined(), al_mk_cb("init_maint_err", state.share()))
+            return promise_finally(p3e, al_mk_cb("init_maint_fin", state))
+        }
+        var p2 = promise_then(p1, al_mk_cb("init_maint_enter_session", state.share()), JsVal.of_undefined())
+        var p3 = promise_then(p2, JsVal.of_undefined(), al_mk_cb("init_maint_err", state.share()))
+        return promise_finally(p3, al_mk_cb("init_maint_fin", state))
+    }
+    if op == "init_maint_enter_session" {
+        al_init_assert_live(state.share())
+        var mach = al_gp(state.share(), "machine")
+        var actx = al_gp(mach, "ctx")
+        var sess_svc = al_gp(actx, "sessions")
+        var session = al_gp(state.share(), "session")
+        state.set_str("detachSession", al_call_1(al_gp(sess_svc.share(), "enter"), sess_svc.share(), session.share()))
+        var _sa = al_call_1(al_gp(sess_svc.share(), "announce"), sess_svc, session)
+        al_init_assert_live(state.share())
+        var setup = al_gp(state.share(), "setup")
+        var sp = promise_resolve(JsVal.of_undefined())
+        if setup.tag() == TAG_FUNC {
+            sp = al_race_abort(al_call_2(setup, JsVal.of_undefined(), actx, mach), al_gp(state.share(), "signal"), al_str_or_empty(al_gp(state.share(), "idStr")))
+        }
+        return promise_then(sp, al_mk_cb("init_maint_after_setup", state), JsVal.of_undefined())
+    }
+    if op == "init_maint_after_setup" {
+        var setup_commit = al_arg(args, 0)
+        al_init_assert_live(state.share())
+        if !is_nullable(setup_commit) {
+            var cf = al_gp(setup_commit.share(), "commit")
+            if cf.tag() == TAG_FUNC {
+                var _c = al_call_0(cf, setup_commit)
+            }
+        }
+        al_init_assert_live(state.share())
+        var loop_ctx = al_gp(state.share(), "loopCtx")
+        var agents_svc = al_gp(loop_ctx, "agents")
+        var mach = al_gp(state.share(), "machine")
+        state.set_str("detachAgent", al_call_1(al_gp(agents_svc.share(), "enter"), agents_svc.share(), mach.share()))
+        var ann_p = promise_resolve(al_call_3(al_gp(agents_svc.share(), "announce"), agents_svc, mach, al_gp(state.share(), "source"), al_gp(state.share(), "signal")))
+        return promise_then(ann_p, al_mk_cb("init_maint_ready", state), JsVal.of_undefined())
+    }
+    if op == "init_maint_ready" {
+        al_init_assert_live(state.share())
+        state.set_str("ready", JsVal.of_bool(true))
+        var cs = al_gp(state.share(), "callerSignal")
+        if !is_nullable(cs) {
+            var rf = al_gp(cs.share(), "removeEventListener")
+            if rf.tag() == TAG_FUNC {
+                var _r = al_call_2(rf, cs, JsVal.of_str("abort"), al_gp(state.share(), "onCallerAbort"))
+            }
+        }
+        var out = JsVal.of_object()
+        out.set_str("agent", al_gp(state.share(), "machine"))
+        out.set_str("dispose", al_gp(state, "disposeFn"))
+        return out
+    }
+    if op == "init_maint_err" {
+        var mach = al_gp(state.share(), "machine")
+        var cause = JsVal.of_object()
+        cause.set_str("kind", JsVal.of_str("disposed"))
+        var opts = JsVal.of_object()
+        opts.set_str("keepInbox", JsVal.of_bool(true))
+        var _c = al_call_2(al_gp(mach.share(), "cancel"), mach, cause, opts)
+        throw_js_val(al_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "init_maint_fin" {
+        var pub_def = al_gp(state.share(), "publication")
+        if pub_def.tag() != TAG_UNDEFINED {
+            var _pr = al_call_0(al_gp(pub_def.share(), "resolve"), pub_def)
+            state.set_str("publication", JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "init_outer_catch" {
+        var ebox = JsVal.of_object()
+        ebox.set_str("err", al_arg(args, 0))
+        var dp = al_dispatch("init_dispose", state, JsVal.of_undefined(), List<JsVal>.new())
+        var ds = promise_then(dp, al_mk_cb("ret_undef", JsVal.of_undefined()), al_mk_cb("ret_undef", JsVal.of_undefined()))
+        return promise_then(ds, al_mk_cb("rethrow_saved", ebox.share()), al_mk_cb("rethrow_saved", ebox))
+    }
+    if op == "svc_init" {
+        var own = al_gp(state.share(), "ownership")
+        var ctx_js = al_gp(al_gp(state.share(), "runtime"), "ctx")
+        var _ef = al_call_2(al_gp(ctx_js.share(), "effect"), ctx_js.share(), al_mk_cb("svc_eff_own", own), JsVal.of_str("agentLoop.transactions()"))
+        var sp = al_gp(ctx_js, "sessionProjections")
+        var mp = al_call_1(al_gp(sp.share(), "register"), sp, model_selection_projection_definition())
+        var mbox = JsVal.of_object()
+        mbox.set_str("st", state)
+        var mp_then = al_gp(mp.share(), "then")
+        if mp_then.tag() == TAG_FUNC {
+            return al_call_1(mp_then, mp, al_mk_cb("svc_init_after_model", mbox))
+        }
+        return promise_then(mp, al_mk_cb("svc_init_after_model", mbox), JsVal.of_undefined())
+    }
+    if op == "svc_eff_own" {
+        return al_mk_cb("svc_eff_own_disp", state)
+    }
+    if op == "svc_eff_own_disp" {
+        return al_own_dispose(state)
+    }
+    if op == "svc_init_after_model" {
+        var st_s = al_gp(state.share(), "st")
+        st_s.set_str("modelProjectionHandle", al_arg(args, 0))
+        var ctx_js = al_gp(al_gp(st_s.share(), "runtime"), "ctx")
+        var sp = al_gp(ctx_js, "sessionProjections")
+        var ip = al_call_1(al_gp(sp.share(), "register"), sp, inbox_projection_definition())
+        var ip_then = al_gp(ip.share(), "then")
+        if ip_then.tag() == TAG_FUNC {
+            return al_call_1(ip_then, ip, al_mk_cb("svc_init_after_inbox", st_s))
+        }
+        return promise_then(ip, al_mk_cb("svc_init_after_inbox", st_s), JsVal.of_undefined())
+    }
+    if op == "svc_init_after_inbox" {
+        var st_i = state
+        st_i.set_str("inboxProjectionHandle", al_arg(args, 0))
+        var ctx_js = al_gp(al_gp(st_i.share(), "runtime"), "ctx")
+        var _ef2 = al_call_2(al_gp(ctx_js.share(), "effect"), ctx_js.share(), al_mk_cb("svc_set_factory", st_i.share()), JsVal.of_str("agentLoop.setFactory()"))
+        var prompt_svc = al_gp(ctx_js.share(), "systemPrompt")
+        var _vp = al_call_2(al_gp(prompt_svc.share(), "variable"), prompt_svc.share(), JsVal.of_str("provider"), al_mk_cb("var_provider", JsVal.of_undefined()))
+        var _vm = al_call_2(al_gp(prompt_svc.share(), "variable"), prompt_svc, JsVal.of_str("model"), al_mk_cb("var_model", JsVal.of_undefined()))
+
+        var cfg_agents = al_gp(al_gp(st_i.share(), "config"), "agents")
+        var own = al_gp(st_i.share(), "ownership")
+        var i = 0
+        while i < cfg_agents.arr_len() {
+            var entry = cfg_agents.arr_get(i)
+            var cfg_id = al_str_or_empty(al_gp(entry.share(), "id"))
+            var sid_v = al_gp(entry.share(), "sessionId")
+            var cwd_v = al_gp(entry.share(), "cwd")
+            var rid_v = al_gp(entry.share(), "resumeSessionId")
+            var ag_opts = JsVal.of_object()
+            var ks = entry.own_enumerable_string_keys()
+            var ki = 0
+            while ki < ks.len() {
+                var k = ks.get(ki).clone()
+                if k != "id" && k != "sessionId" && k != "cwd" && k != "resumeSessionId" {
+                    ag_opts.set_str(k.clone(), al_gp(entry.share(), k))
+                }
+                ki = ki + 1
+            }
+            var meta = JsVal.of_object()
+            if cwd_v.tag() != TAG_UNDEFINED {
+                meta.set_str("cwd", cwd_v)
+            }
+            var has_rid = rid_v.tag() == TAG_STR && rid_v.as_str() != ""
+            if !has_rid {
+                var conf_id = sid_v.share()
+                if conf_id.tag() == TAG_UNDEFINED {
+                    conf_id = JsVal.of_str(brand_string(cfg_id.clone() + "-session-" + random_uuid()))
+                }
+                var pers = JsVal.of_undefined()
+                if sid_v.tag() != TAG_UNDEFINED {
+                    pers = al_call_1(al_gp(ctx_js.share(), "get"), ctx_js.share(), JsVal.of_str("sessionPersistence"))
+                }
+                var fbox = JsVal.of_object()
+                fbox.set_str("st", st_i.share())
+                fbox.set_str("cfgId", JsVal.of_str(cfg_id))
+                fbox.set_str("sessionId", conf_id.share())
+                if pers.tag() == TAG_UNDEFINED {
+                    var c_args = List<JsVal>.new()
+                    c_args.push(conf_id.move)
+                    c_args.push(ag_opts.move)
+                    c_args.push(meta.move)
+                    var cp = al_dispatch("svc_create", st_i.share(), JsVal.of_undefined(), c_args)
+                    var sp_job = promise_then(cp, al_mk_cb("ret_undef", JsVal.of_undefined()), al_mk_cb("cfg_restore_fail", fbox))
+                    al_own_track_startup(own.share(), sp_job)
+                } else {
+                    var rbox = JsVal.of_object()
+                    rbox.set_str("st", st_i.share())
+                    rbox.set_str("ownerCtx", ctx_js.share())
+                    rbox.set_str("persistence", pers)
+                    rbox.set_str("sessionId", conf_id)
+                    rbox.set_str("agentOptions", ag_opts)
+                    rbox.set_str("meta", meta)
+                    var rp = al_restore_or_create(rbox)
+                    var sp_job2 = promise_then(rp, al_mk_cb("ret_undef", JsVal.of_undefined()), al_mk_cb("cfg_restore_fail", fbox))
+                    al_own_track_startup(own.share(), sp_job2)
+                }
+            } else {
+                var r_eff = JsVal.of_object()
+                r_eff.set_str("st", st_i.share())
+                r_eff.set_str("ctx", ctx_js.share())
+                r_eff.set_str("cfgId", JsVal.of_str(cfg_id.clone()))
+                r_eff.set_str("resumeSessionId", rid_v)
+                r_eff.set_str("agentOptions", ag_opts)
+                var _ef3 = al_call_2(al_gp(ctx_js.share(), "effect"), ctx_js.share(), al_mk_cb("cfg_resume_eff", r_eff), JsVal.of_str("agentLoop.resume(" + cfg_id + ")"))
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "svc_set_factory" {
+        var ctx_js = al_gp(al_gp(state.share(), "runtime"), "ctx")
+        var agents_svc = al_gp(ctx_js, "agents")
+        return al_call_1(al_gp(agents_svc.share(), "setFactory"), agents_svc, al_gp(state, "self"))
+    }
+    if op == "var_provider" {
+        var c = al_arg(args, 0)
+        var ms = al_gp(c.share(), "modelSelection")
+        if !is_nullable(ms) {
+            var p = al_gp(ms, "provider")
+            if p.tag() != TAG_UNDEFINED { return p }
+        }
+        var ag = al_gp(c, "agent")
+        if !is_nullable(ag) {
+            return al_gp(al_gp(ag, "options"), "provider")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "var_model" {
+        var c = al_arg(args, 0)
+        var ms = al_gp(c.share(), "modelSelection")
+        if !is_nullable(ms) {
+            var m = al_gp(ms, "model")
+            if m.tag() != TAG_UNDEFINED { return m }
+        }
+        var ag = al_gp(c, "agent")
+        if !is_nullable(ag) {
+            return al_gp(al_gp(ag, "options"), "model")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "cfg_restore_fail" {
+        al_report_config_failure(al_gp(state.share(), "st"), al_str_or_empty(al_gp(state.share(), "cfgId")), "restore", al_gp(state, "sessionId"), al_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "cfg_resume_fail" {
+        al_report_config_failure(al_gp(state.share(), "st"), al_str_or_empty(al_gp(state.share(), "cfgId")), "resume", al_gp(state, "sessionId"), al_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "cfg_resume_eff" {
+        var ctx_js = al_gp(state.share(), "ctx")
+        var inj = JsVal.of_array()
+        inj.arr_push(JsVal.of_str("sessionPersistence"))
+        var fiber = al_call_2(al_gp(ctx_js.share(), "inject"), ctx_js, inj, al_mk_cb("cfg_resume_inj", state))
+        return al_gp(fiber, "dispose")
+    }
+    if op == "cfg_resume_inj" {
+        var child_ctx = al_arg(args, 0)
+        var st_r = al_gp(state.share(), "st")
+        var ag_opts = al_gp(state.share(), "agentOptions")
+        var r_opts = JsVal.of_object()
+        r_opts.set_str("resumeSessionId", al_gp(state.share(), "resumeSessionId"))
+        r_opts.set_str("agentOptions", ag_opts.share())
+        r_opts.set_str("setup", al_mk_cb("cfg_setup_route", ag_opts))
+        var rp = al_resume_with(st_r.share(), al_gp(state.share(), "ctx"), al_gp(child_ctx, "sessionPersistence"), r_opts)
+        var fbox = JsVal.of_object()
+        fbox.set_str("st", st_r)
+        fbox.set_str("cfgId", al_gp(state.share(), "cfgId"))
+        fbox.set_str("sessionId", al_gp(state, "resumeSessionId"))
+        var _t = promise_then(rp, al_mk_cb("ret_undef", JsVal.of_undefined()), al_mk_cb("cfg_resume_fail", fbox))
+        return JsVal.of_undefined()
+    }
+    if op == "cfg_setup_route" {
+        al_apply_configured_route(al_arg(args, 1), state)
+        return JsVal.of_undefined()
+    }
+    if op == "restore_after_wait" {
+        var st_rc = al_gp(state.share(), "st")
+        var own = al_gp(st_rc.share(), "ownership")
+        if !al_own_is_active(own) {
+            return JsVal.of_undefined()
+        }
+        var ag_opts = al_gp(state.share(), "agentOptions")
+        var r_opts = JsVal.of_object()
+        r_opts.set_str("resumeSessionId", al_gp(state.share(), "sessionId"))
+        r_opts.set_str("agentOptions", ag_opts.share())
+        r_opts.set_str("setup", al_mk_cb("cfg_setup_route", ag_opts))
+        var rp = al_resume_with(st_rc, al_gp(state.share(), "ownerCtx"), al_gp(state.share(), "persistence"), r_opts)
+        return promise_then(rp, al_mk_cb("ret_undef", JsVal.of_undefined()), al_mk_cb("restore_catch", state))
+    }
+    if op == "restore_catch" {
+        var err = al_arg(args, 0)
+        var st_rc = al_gp(state.share(), "st")
+        if !al_own_is_active(al_gp(st_rc.share(), "ownership")) {
+            return JsVal.of_undefined()
+        }
+        if !al_err_name_is(err.share(), "SessionPersistenceNotFoundError") {
+            throw_js_val(err)
+        }
+        var c_args = List<JsVal>.new()
+        var a0 = al_gp(state.share(), "sessionId")
+        var a1 = al_gp(state.share(), "agentOptions")
+        var a2 = al_gp(state, "meta")
+        c_args.push(a0.move)
+        c_args.push(a1.move)
+        c_args.push(a2.move)
+        var cp = al_dispatch("svc_create", st_rc, JsVal.of_undefined(), c_args)
+        return promise_then(cp, al_mk_cb("ret_undef", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "svc_create" {
+        var id_v = al_arg(args, 0)
+        var options = al_arg(args, 1)
+        if options.tag() == TAG_UNDEFINED { options = JsVal.of_object() }
+        var meta = al_arg(args, 2)
+        if meta.tag() == TAG_UNDEFINED { meta = JsVal.of_object() }
+        var rctx = al_gp(al_gp(state.share(), "runtime"), "ctx")
+        var sess_svc = al_gp(rctx, "sessions")
+        var popts = JsVal.of_object()
+        popts.set_str("meta", meta)
+        var prep = SessionPreparation.create(al_call_2(al_gp(sess_svc.share(), "prepare"), sess_svc, id_v, popts), JsVal.of_undefined())
+        var sess = prep.session.share()
+        var sp = al_create_stored_session(state.share(), sess.share(), JsVal.of_undefined())
+        var cbox = JsVal.of_object()
+        cbox.set_str("st", state)
+        cbox.set_str("session", sess)
+        cbox.set_str("options", options)
+        var p1 = promise_then(sp, al_mk_cb("svc_create_after_stored", cbox), JsVal.of_undefined())
+        return promise_finally(p1, al_mk_cb("prep_dispose", prep.session))
+    }
+    if op == "prep_dispose" {
+        return JsVal.of_undefined()
+    }
+    if op == "svc_create_after_stored" {
+        var st_c = al_gp(state.share(), "st")
+        var iopts = JsVal.of_object()
+        iopts.set_str("session", al_gp(state.share(), "session"))
+        iopts.set_str("stored", al_arg(args, 0))
+        iopts.set_str("agentOptions", al_gp(state, "options"))
+        iopts.set_str("source", JsVal.of_str("startup"))
+        var hp = al_initialize_agent(st_c.share(), al_gp(st_c, "ctx"), iopts)
+        return promise_then(hp, al_mk_cb("ret_handle_agent", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "ret_handle_agent" {
+        return al_gp(al_arg(args, 0), "agent")
+    }
+    if op == "svc_create_agent" {
+        var owner_ctx = al_arg(args, 0)
+        var options = al_arg(args, 1)
+        var sid = al_gp(options.share(), "sessionId")
+        var rctx = al_gp(al_gp(state.share(), "runtime"), "ctx")
+        var sess_svc = al_gp(rctx, "sessions")
+        var popts = JsVal.of_object()
+        var seed_v = al_gp(options.share(), "seed")
+        if seed_v.tag() != TAG_UNDEFINED { popts.set_str("seed", seed_v) }
+        var meta_v = al_gp(options.share(), "meta")
+        if meta_v.tag() != TAG_UNDEFINED { popts.set_str("meta", meta_v) }
+        var inh_v = al_gp(options.share(), "inheritedEventCount")
+        if inh_v.tag() != TAG_UNDEFINED { popts.set_str("inheritedEventCount", inh_v) }
+        var prep = SessionPreparation.create(al_call_2(al_gp(sess_svc.share(), "prepare"), sess_svc, sid.share(), popts), JsVal.of_undefined())
+        var sess = prep.session.share()
+        var sig = al_gp(options.share(), "signal")
+        var sp = JsVal.of_undefined()
+        if sig.tag() == TAG_UNDEFINED {
+            sp = al_create_stored_session(state.share(), sess.share(), JsVal.of_undefined())
+        } else {
+            var sbox = JsVal.of_object()
+            sbox.set_str("st", state.share())
+            sbox.set_str("session", sess.share())
+            sbox.set_str("signal", sig.share())
+            sp = al_race_abort_call(al_mk_cb("ca_create_stored", sbox), sig, al_str_or_empty(sid), al_mk_cb("close_stored_ignore", JsVal.of_undefined()))
+        }
+        var cbox = JsVal.of_object()
+        cbox.set_str("st", state.share())
+        cbox.set_str("ownerCtx", owner_ctx)
+        cbox.set_str("session", sess)
+        cbox.set_str("options", options)
+        var pub_p = promise_then(sp, al_mk_cb("ca_after_stored", cbox), JsVal.of_undefined())
+        al_own_track_wrapper(al_gp(state, "ownership"), pub_p.share())
+        return pub_p
+    }
+    if op == "ca_create_stored" {
+        return al_create_stored_session(al_gp(state.share(), "st"), al_gp(state.share(), "session"), al_gp(state, "signal"))
+    }
+    if op == "close_stored_ignore" {
+        var stored = al_arg(args, 0)
+        if !is_nullable(stored) {
+            var h = al_gp(stored, "handle")
+            var cf = al_gp(h.share(), "close")
+            if cf.tag() == TAG_FUNC {
+                var _p = promise_then(promise_resolve(al_call_0(cf, h)), al_mk_cb("ret_undef", JsVal.of_undefined()), al_mk_cb("ret_undef", JsVal.of_undefined()))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "ca_after_stored" {
+        var opts = al_gp(state.share(), "options")
+        var ag_opts = al_gp(opts.share(), "agentOptions")
+        if ag_opts.tag() == TAG_UNDEFINED { ag_opts = JsVal.of_object() }
+        var iopts = JsVal.of_object()
+        iopts.set_str("session", al_gp(state.share(), "session"))
+        iopts.set_str("stored", al_arg(args, 0))
+        iopts.set_str("agentOptions", ag_opts)
+        iopts.set_str("setup", al_gp(opts.share(), "setup"))
+        iopts.set_str("signal", al_gp(opts, "signal"))
+        iopts.set_str("source", JsVal.of_str("startup"))
+        return al_initialize_agent(al_gp(state.share(), "st"), al_gp(state, "ownerCtx"), iopts)
+    }
+    if op == "svc_resume" {
+        var rctx = al_gp(al_gp(state.share(), "runtime"), "ctx")
+        var persistence = al_call_1(al_gp(rctx.share(), "get"), rctx, JsVal.of_str("sessionPersistence"))
+        if persistence.tag() == TAG_UNDEFINED {
+            return promise_reject(new_error_with_stack("cannot resume: session persistence is not configured (load a dsh-session-persistence backend)", ""))
+        }
+        return al_resume_with(state, al_arg(args, 0), persistence, al_arg(args, 1))
+    }
+    if op == "resume_owner_abort" {
+        return al_mk_cb("resume_owner_abort_cleanup", state)
+    }
+    if op == "resume_owner_abort_cleanup" {
+        var err = new_error_with_stack("agent \"" + al_str_or_empty(al_gp(state.share(), "id")) + "\" setup aborted: owner disposed during setup", "")
+        var _a = ag_abort_ctrl(al_gp(state, "abort"), err)
+        return JsVal.of_undefined()
+    }
+    if op == "resume_do_open" {
+        var pers = al_gp(state.share(), "persistence")
+        var opts = JsVal.of_object()
+        opts.set_str("signal", al_gp(state.share(), "fused"))
+        return al_call_3(al_gp(pers.share(), "open"), pers, al_gp(state, "id"), JsVal.of_str("write"), opts)
+    }
+    if op == "resume_after_open" {
+        var handle = al_arg(args, 0)
+        state.set_str("handle", handle.share())
+        var ropts = JsVal.of_object()
+        ropts.set_str("signal", al_gp(state.share(), "fused"))
+        var rp = promise_resolve(al_call_3(al_gp(handle.share(), "read"), handle, JsVal.of_int(0), JsVal.of_undefined(), ropts))
+        return promise_then(rp, al_mk_cb("resume_after_read", state), JsVal.of_undefined())
+    }
+    if op == "resume_after_read" {
+        var cold = al_arg(args, 0)
+        var fused = al_gp(state.share(), "fused")
+        al_throw_if_aborted(fused)
+        var persisted = al_gp(cold.share(), "events")
+        var closers = interrupted_turn_closers(persisted.share())
+        state.set_str("persisted", persisted)
+        state.set_str("closers", closers.share())
+        state.set_str("coldState", al_gp(cold, "eventState"))
+        if closers.arr_len() > 0 {
+            var h = al_gp(state.share(), "handle")
+            var ap = promise_resolve(al_call_1(al_gp(h.share(), "append"), h, closers))
+            return promise_then(ap, al_mk_cb("resume_after_closers", state), JsVal.of_undefined())
+        }
+        return al_dispatch("resume_after_closers", state, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    if op == "resume_after_closers" {
+        var st_r = al_gp(state.share(), "st")
+        var rctx = al_gp(al_gp(st_r.share(), "runtime"), "ctx")
+        var sess_svc = al_gp(rctx, "sessions")
+        var persisted = al_gp(state.share(), "persisted")
+        var closers = al_gp(state.share(), "closers")
+        var seed = JsVal.of_array()
+        var i = 0
+        while i < persisted.arr_len() {
+            seed.arr_push(persisted.arr_get(i))
+            i = i + 1
+        }
+        var j = 0
+        while j < closers.arr_len() {
+            seed.arr_push(closers.arr_get(j))
+            j = j + 1
+        }
+        var h = al_gp(state.share(), "handle")
+        var popts = JsVal.of_object()
+        popts.set_str("seed", seed)
+        popts.set_str("meta", clone(al_gp(h.share(), "header")))
+        popts.set_str("inheritedEventCount", al_gp(h.share(), "inheritedEventCount"))
+        popts.set_str("eventState", al_gp(state.share(), "coldState"))
+        var prep = SessionPreparation.create(al_call_2(al_gp(sess_svc.share(), "prepare"), sess_svc, al_gp(state.share(), "id"), popts), JsVal.of_undefined())
+        state.set_str("preparation", prep.session.share())
+        var stored = JsVal.of_object()
+        stored.set_str("handle", h)
+        stored.set_str("storedCount", JsVal.of_int(persisted.arr_len() + closers.arr_len()))
+        state.set_str("stored", stored.share())
+        var sp = al_append_unstored_suffix(stored, prep.session)
+        return promise_then(sp, al_mk_cb("resume_after_suffix", state), JsVal.of_undefined())
+    }
+    if op == "resume_after_suffix" {
+        var ufo = al_gp(state.share(), "unfollowOwner")
+        state.set_str("unfollowOwner", JsVal.of_undefined())
+        if ufo.tag() == TAG_FUNC {
+            var _u = al_call_0(ufo, JsVal.of_undefined())
+        }
+        var owner_ctx = al_gp(state.share(), "ownerCtx")
+        var ofiber = al_gp(owner_ctx.share(), "fiber")
+        var assert_act = al_gp(ofiber.share(), "assertActive")
+        if assert_act.tag() == TAG_FUNC {
+            var _aa = al_call_0(assert_act, ofiber)
+        }
+        var st_r = al_gp(state.share(), "st")
+        if !al_own_is_active(al_gp(st_r.share(), "ownership")) {
+            throw_plain_error("Error", "agent loop is not active")
+        }
+        var owned_stored = al_gp(state.share(), "stored")
+        state.set_str("handle", JsVal.of_undefined())
+        var opts = al_gp(state.share(), "options")
+        var ag_opts = al_gp(opts.share(), "agentOptions")
+        if ag_opts.tag() == TAG_UNDEFINED { ag_opts = JsVal.of_object() }
+        var iopts = JsVal.of_object()
+        iopts.set_str("session", al_gp(state, "preparation"))
+        iopts.set_str("stored", owned_stored)
+        iopts.set_str("agentOptions", ag_opts)
+        iopts.set_str("setup", al_gp(opts.share(), "setup"))
+        iopts.set_str("signal", al_gp(opts, "signal"))
+        iopts.set_str("source", JsVal.of_str("resume"))
+        return al_initialize_agent(st_r, owner_ctx, iopts)
+    }
+    if op == "resume_finally" {
+        var ufo = al_gp(state.share(), "unfollowOwner")
+        state.set_str("unfollowOwner", JsVal.of_undefined())
+        if ufo.tag() == TAG_FUNC {
+            var _u = al_call_0(ufo, JsVal.of_undefined())
+        }
+        var h = al_gp(state, "handle")
+        if h.tag() != TAG_UNDEFINED {
+            var cf = al_gp(h.share(), "close")
+            if cf.tag() == TAG_FUNC {
+                return promise_then(promise_resolve(al_call_0(cf, h)), al_mk_cb("ret_undef", JsVal.of_undefined()), al_mk_cb("ret_undef", JsVal.of_undefined()))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "wait_check" {
+        var octx = al_gp(state.share(), "ownerCtx")
+        var sid = al_gp(state.share(), "sessionId")
+        var ag_svc = al_gp(octx.share(), "agents")
+        var ss_svc = al_gp(octx, "sessions")
+        var ag_none = al_call_1(al_gp(ag_svc.share(), "get"), ag_svc, sid.share()).tag() == TAG_UNDEFINED
+        var ss_none = al_call_1(al_gp(ss_svc.share(), "get"), ss_svc, sid).tag() == TAG_UNDEFINED
+        if ag_none && ss_none {
+            var res_fn = al_gp(state, "resolve")
+            var _r = al_call_0(res_fn, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "wait_fin" {
+        var d1 = al_gp(state.share(), "d1")
+        if d1.tag() == TAG_FUNC { var _r1 = al_call_0(d1, JsVal.of_undefined()) }
+        var d2 = al_gp(state, "d2")
+        if d2.tag() == TAG_FUNC { var _r2 = al_call_0(d2, JsVal.of_undefined()) }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+fn al_restore_or_create(rbox JsVal) JsVal {
+    var owner_ctx = al_gp(rbox.share(), "ownerCtx")
+    var sid = al_gp(rbox.share(), "sessionId")
+    var ag_svc = al_gp(owner_ctx.share(), "agents")
+    var ss_svc = al_gp(owner_ctx.share(), "sessions")
+    var wait_p = promise_resolve(JsVal.of_undefined())
+    var ag_live = al_call_1(al_gp(ag_svc.share(), "get"), ag_svc, sid.share()).tag() != TAG_UNDEFINED
+    var ss_live = al_call_1(al_gp(ss_svc.share(), "get"), ss_svc, sid.share()).tag() != TAG_UNDEFINED
+    if ag_live || ss_live {
+        var rel = promise_with_resolvers()
+        var wbox = JsVal.of_object()
+        wbox.set_str("ownerCtx", owner_ctx.share())
+        wbox.set_str("sessionId", sid)
+        wbox.set_str("resolve", al_gp(rel.share(), "resolve"))
+        var chk = al_mk_cb("wait_check", wbox.share())
+        var d1 = al_call_2(al_gp(owner_ctx.share(), "on"), owner_ctx.share(), JsVal.of_str("agent/disposed"), chk.share())
+        var d2 = al_call_2(al_gp(owner_ctx.share(), "on"), owner_ctx, JsVal.of_str("session/disposed"), chk.share())
+        wbox.set_str("d1", d1)
+        wbox.set_str("d2", d2)
+        var _c0 = al_call_0(chk, JsVal.of_undefined())
+        var own = al_gp(al_gp(rbox.share(), "st"), "ownership")
+        var raced = al_promise_race(al_gp(rel, "promise"), al_gp(al_gp(own, "inactive"), "promise"))
+        wait_p = promise_finally(raced, al_mk_cb("wait_fin", wbox))
+    }
+    return promise_then(wait_p, al_mk_cb("restore_after_wait", rbox), JsVal.of_undefined())
+}
+
+type AlCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return al_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AlCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+/// Configuration schema for `AgentLoop` (`AgentLoop.Config`).
+pub fn agent_loop_config_schema() Schema {
+    var mp_schema = schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).default_val(JsVal.of_int(DEFAULT_MAX_PARALLEL_TOOL_CALLS)).volatile()
+    var ag_dict = JsVal.of_object()
+    ag_dict.set_str("id", schema_string().required(true).raw)
+    ag_dict.set_str("sessionId", schema_string().min(JsVal.of_int(1)).raw)
+    ag_dict.set_str("provider", schema_string().raw)
+    ag_dict.set_str("model", schema_string().raw)
+    ag_dict.set_str("reasoningEffort", schema_string().min(JsVal.of_int(1)).raw)
+    ag_dict.set_str("maxTokens", schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).max(JsVal.of_float(MAX_SAFE_INT_F64)).raw)
+    ag_dict.set_str("cwd", schema_string().raw)
+    ag_dict.set_str("resumeSessionId", schema_string().raw)
+    var agents_schema = schema_array(schema_object(ag_dict).raw).default_val(JsVal.of_array())
+    var root_dict = JsVal.of_object()
+    root_dict.set_str("maxParallelToolCalls", mp_schema.raw)
+    root_dict.set_str("agents", agents_schema.raw)
+    return schema_object(root_dict)
+}
+
+/// Create and mount an `AgentLoop` service instance on `ctx`.
+pub fn create_agent_loop(ctx Context, config JsVal) JsVal {
+    var inst = JsVal.of_object()
+    var ctx_js = ctx.js_val.share()
+    var self_obj = Service.construct(inst, ctx, JsVal.of_str("agentLoop"))
+
+    var cfg_in = config
+    if cfg_in.tag() == TAG_UNDEFINED {
+        cfg_in = JsVal.of_object()
+    }
+    var raw_agents = al_gp(cfg_in.share(), "agents")
+    if raw_agents.tag() == TAG_UNDEFINED {
+        raw_agents = JsVal.of_array()
+    }
+    var identities = al_call_1(al_gp(ctx_js.share(), "get"), ctx_js.share(), JsVal.of_str(CONFIGURED_AGENT_IDENTITIES_KEY))
+    var resolved_agents = apply_launcher_identities(raw_agents, identities)
+    validate_configured_agents(resolved_agents.share())
+
+    var raw_mp = al_gp(cfg_in, "maxParallelToolCalls")
+    if raw_mp.tag() == TAG_UNDEFINED {
+        raw_mp = create_volatile(JsVal.of_int(DEFAULT_MAX_PARALLEL_TOOL_CALLS))
+    }
+    var cfg = JsVal.of_object()
+    cfg.set_str("agents", resolved_agents)
+    cfg.set_str("maxParallelToolCalls", raw_mp)
+
+    var rholder = JsVal.of_object()
+    rholder.set_str("ctx", ctx_js.share())
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("self", self_obj.share())
+    st.set_str("config", cfg.share())
+    st.set_str("ownership", al_mk_ownership(al_gp(ctx_js, "fiber")))
+    st.set_str("runtime", rholder)
+    st.set_str("modelProjectionHandle", JsVal.of_undefined())
+    st.set_str("inboxProjectionHandle", JsVal.of_undefined())
+
+    var _dc = define_data_descriptor(self_obj.share(), JsKey.str("config"), cfg, false, true, true)
+    var _si = proxy_set(self_obj.share(), JsKey.sym(sym_init()), al_mk_cb("svc_init", st.share()), self_obj.share())
+    self_obj.set_str("create", al_mk_cb("svc_create", st.share()))
+    self_obj.set_str("createAgent", al_mk_cb("svc_create_agent", st.share()))
+    self_obj.set_str("resume", al_mk_cb("svc_resume", st))
+    return self_obj
+}
