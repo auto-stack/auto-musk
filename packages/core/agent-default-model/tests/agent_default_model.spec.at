@@ -1,0 +1,455 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/agent-default-model.ts` (PLAN-063).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use dsh_llm.index.reasoning_effort_id
+use dsh_agent_default_model.index.AgentDefaultModelConfig
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+fn is_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == 1 {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(c))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    say("TRACE|" + js_json_stringify(fields))
+}
+
+fn drain_all() void {
+    var k = 0
+    while k < 24 {
+        drain_microtasks()
+        k = k + 1
+    }
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("val", JsVal.of_undefined())
+    box.set_str("err", JsVal.of_undefined())
+    box.set_str("ok", JsVal.of_bool(true))
+    var th = gp(p.share(), "then")
+    if th.tag() == TAG_FUNC {
+        var _t = call_2(th, p, mk_cb("save_ok", box.share()), mk_cb("save_err", box.share()))
+    }
+    drain_all()
+    return gp(box, "val")
+}
+
+fn await_err_msg(p JsVal) Str {
+    var box = JsVal.of_object()
+    box.set_str("err", JsVal.of_undefined())
+    box.set_str("ok", JsVal.of_bool(true))
+    var th = gp(p.share(), "then")
+    if th.tag() == TAG_FUNC {
+        var _t = call_2(th, p, mk_cb("save_ok", box.share()), mk_cb("save_err", box.share()))
+    }
+    drain_all()
+    var ok_v = gp(box.share(), "ok").as_bool()
+    if ok_v {
+        return "DID_NOT_THROW"
+    }
+    var m = gp(gp(box, "err"), "message")
+    if m.tag() == TAG_STR {
+        return m.as_str()
+    }
+    return ""
+}
+
+fn mk_vol(init JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("val", init)
+    var v = JsVal.of_object()
+    v.set_str("get", mk_cb("vol_get", box.share()))
+    v.set_str("set", mk_cb("vol_set", box))
+    return v
+}
+
+fn mk_cfg(vp JsVal, vm JsVal, vr JsVal) JsVal {
+    var cfg = JsVal.of_object()
+    cfg.set_str("provider", vp)
+    cfg.set_str("model", vm)
+    cfg.set_str("reasoningEffort", vr)
+    return cfg
+}
+
+fn mk_sel(p Str, m Str, re JsVal) JsVal {
+    var s = JsVal.of_object()
+    s.set_str("provider", JsVal.of_str(p))
+    s.set_str("model", JsVal.of_str(m))
+    if re.tag() != TAG_UNDEFINED {
+        s.set_str("reasoningEffort", re)
+    }
+    return s
+}
+
+fn spec_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "save_ok" {
+        state.set_str("val", arg_at(args, 0))
+        state.set_str("ok", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "save_err" {
+        state.set_str("err", arg_at(args, 0))
+        state.set_str("ok", JsVal.of_bool(false))
+        return JsVal.of_undefined()
+    }
+    if op == "vol_get" {
+        return gp(state, "val")
+    }
+    if op == "vol_set" {
+        state.set_str("val", arg_at(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "fake_settings_ctor" {
+        var ctx_js = arg_at(args, 0)
+        var ctx_obj = Context { js_val: ctx_js, root_id: 0 }
+        return Service.construct(this_arg, ctx_obj, JsVal.of_str("settings"))
+    }
+    if op == "fake_settings_configure" {
+        var pres = arg_at(args, 0)
+        var fib = arg_at(args, 1)
+        var owner_fib = gp(state.share(), "ownerFiber")
+        var rec = JsVal.of_object()
+        rec.set_str("auto", gp(pres, "auto"))
+        rec.set_str("sameFiber", JsVal.of_bool(fib.raw == owner_fib.raw))
+        gp(state.share(), "configured").arr_push(rec)
+        return mk_cb("inc_disposed", state)
+    }
+    if op == "inc_disposed" {
+        var n = gp(state.share(), "disposed").as_int()
+        state.set_str("disposed", JsVal.of_int(n + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "fake_editor_ctor" {
+        var ctx_js = arg_at(args, 0)
+        var ctx_obj = Context { js_val: ctx_js, root_id: 0 }
+        return Service.construct(this_arg, ctx_obj, JsVal.of_str("configEditor"))
+    }
+    if op == "fake_editor_edit_c3" {
+        var entry = arg_at(args, 0)
+        var change = arg_at(args, 1)
+        var next = call_1(change, JsVal.of_undefined(), JsVal.of_object())
+        var rec = JsVal.of_object()
+        rec.set_str("entryId", gp(entry, "id"))
+        rec.set_str("next", next.share())
+        gp(state.share(), "edits").arr_push(rec)
+        var _p = call_1(gp(gp(state.share(), "vp"), "set"), gp(state.share(), "vp"), gp(next.share(), "provider"))
+        var _m = call_1(gp(gp(state.share(), "vm"), "set"), gp(state.share(), "vm"), gp(next.share(), "model"))
+        var _r = call_1(gp(gp(state.share(), "vr"), "set"), gp(state, "vr"), gp(next, "reasoningEffort"))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "fake_editor_edit_c4" {
+        var change = arg_at(args, 1)
+        var n = gp(state.share(), "callNum").as_int() + 1
+        state.set_str("callNum", JsVal.of_int(n))
+        if n == 1 {
+            gp(state.share(), "calls").arr_push(JsVal.of_str("rejected"))
+            var _res = call_1(gp(gp(state.share(), "entered"), "resolve"), JsVal.of_undefined(), JsVal.of_undefined())
+            var rel_p = gp(gp(state, "release"), "promise")
+            return promise_then(rel_p, mk_cb("throw_ro", JsVal.of_undefined()), JsVal.of_undefined())
+        }
+        gp(state.share(), "calls").arr_push(JsVal.of_str("saved"))
+        var next = call_1(change, JsVal.of_undefined(), JsVal.of_object())
+        gp(state.share(), "savedConfigs").arr_push(next.share())
+        var _p = call_1(gp(gp(state.share(), "vp"), "set"), gp(state.share(), "vp"), gp(next.share(), "provider"))
+        var _m = call_1(gp(gp(state.share(), "vm"), "set"), gp(state.share(), "vm"), gp(next.share(), "model"))
+        var _r = call_1(gp(gp(state.share(), "vr"), "set"), gp(state, "vr"), gp(next, "reasoningEffort"))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "throw_ro" {
+        return promise_reject(new_error_with_stack("read-only document", ""))
+    }
+    if op == "fake_editor_sync_throw" {
+        var change = arg_at(args, 1)
+        var is_sync = gp(state.share(), "syncMode").as_bool()
+        if is_sync {
+            state.set_str("syncMode", JsVal.of_bool(false))
+            throw_plain_error("Error", "sync boom")
+        }
+        var next = call_1(change, JsVal.of_undefined(), JsVal.of_object())
+        var _p = call_1(gp(gp(state.share(), "vp"), "set"), gp(state.share(), "vp"), gp(next.share(), "provider"))
+        var _m = call_1(gp(gp(state.share(), "vm"), "set"), gp(state, "vm"), gp(next, "model"))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpecCb { op: op, state: state })
+}
+
+fn new_default_model(ctx Context, cfg JsVal) JsVal {
+    var ctor = AgentDefaultModelConfig.ctor()
+    var sub_proto = gp(ctor.share(), "prototype")
+    var inst = JsVal.of_object_with_proto(sub_proto)
+    var args = List<JsVal>.new()
+    args.push(ctx.js_val.share())
+    args.push(cfg.move)
+    return proxy_apply(ctor, inst, args)
+}
+
+fn case_1_v01_schema_and_volatile_current_selection() void {
+    var c = "case_1_v01_schema_and_volatile_current_selection"
+    var ctor = AgentDefaultModelConfig.ctor()
+    var dict = gp(gp(ctor, "Config"), "dict")
+    var pm = gp(gp(dict.share(), "provider"), "meta")
+    var mm = gp(gp(dict.share(), "model"), "meta")
+    var rm = gp(gp(dict, "reasoningEffort"), "meta")
+    var f1 = JsVal.of_object()
+    f1.set_str("providerReq", JsVal.of_bool(is_true(gp(pm.share(), "required"))))
+    f1.set_str("providerVol", JsVal.of_bool(is_true(gp(pm, "volatile"))))
+    f1.set_str("modelReq", JsVal.of_bool(is_true(gp(mm.share(), "required"))))
+    f1.set_str("modelVol", JsVal.of_bool(is_true(gp(mm, "volatile"))))
+    f1.set_str("reReq", JsVal.of_bool(is_true(gp(rm.share(), "required"))))
+    f1.set_str("reVol", JsVal.of_bool(is_true(gp(rm, "volatile"))))
+    emit_trace(c, 1, "config_schema_meta", f1)
+
+    var ctx = Context.new()
+    var vp = mk_vol(JsVal.of_str("p"))
+    var vm = mk_vol(JsVal.of_str("m"))
+    var vr = mk_vol(JsVal.of_undefined())
+    var svc = new_default_model(ctx, mk_cfg(vp.share(), vm.share(), vr.share()))
+    var s1 = call_0(gp(svc.share(), "currentSelection"), svc.share())
+    var has_re1 = gp(s1.share(), "reasoningEffort").tag() != TAG_UNDEFINED
+    var _sp = call_1(gp(vp.share(), "set"), vp, JsVal.of_str("q"))
+    var _sm = call_1(gp(vm.share(), "set"), vm, JsVal.of_str("n"))
+    var _sr = call_1(gp(vr.share(), "set"), vr.share(), JsVal.of_str("high"))
+    var s2 = call_0(gp(svc.share(), "currentSelection"), svc.share())
+    var _ts = proxy_set(s2.share(), JsKey.str("model"), JsVal.of_str("tampered"), s2)
+    var s2_again = call_0(gp(svc.share(), "currentSelection"), svc.share())
+    var _sr2 = call_1(gp(vr.share(), "set"), vr, JsVal.of_undefined())
+    var s3 = call_0(gp(svc.share(), "currentSelection"), svc)
+    var f2 = JsVal.of_object()
+    f2.set_str("s1", s1)
+    f2.set_str("hasRe1", JsVal.of_bool(has_re1))
+    f2.set_str("s2ModelAfterTamper", gp(s2_again.share(), "model"))
+    f2.set_str("s2Re", gp(s2_again, "reasoningEffort"))
+    f2.set_str("s3", s3.share())
+    f2.set_str("hasRe3", JsVal.of_bool(gp(s3, "reasoningEffort").tag() != TAG_UNDEFINED))
+    emit_trace(c, 2, "volatile_reads_and_detach", f2)
+    var _df = await_p(call_0(gp(gp(ctx.js_val, "fiber"), "dispose"), gp(ctx.js_val, "fiber")))
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_standalone_save_noop() void {
+    var c = "case_2_v02_standalone_save_noop"
+    var ctx = Context.new()
+    var svc = new_default_model(ctx, mk_cfg(mk_vol(JsVal.of_str("p")), mk_vol(JsVal.of_str("m")), mk_vol(JsVal.of_undefined())))
+    var r1 = await_p(call_1(gp(svc.share(), "saveSelection"), svc.share(), mk_sel("x", "y", JsVal.of_undefined())))
+    var f1 = JsVal.of_object()
+    f1.set_str("retUndef", JsVal.of_bool(r1.tag() == TAG_UNDEFINED))
+    f1.set_str("current", call_0(gp(svc.share(), "currentSelection"), svc.share()))
+    emit_trace(c, 1, "no_entry_noop", f1)
+
+    var ent = JsVal.of_object()
+    ent.set_str("id", JsVal.of_str("e1"))
+    var fib = gp(ctx.js_val.share(), "fiber")
+    var _se = proxy_set(fib.share(), JsKey.str("entry"), ent, fib)
+    var r2 = await_p(call_1(gp(svc.share(), "saveSelection"), svc.share(), mk_sel("x2", "y2", JsVal.of_undefined())))
+    var f2 = JsVal.of_object()
+    f2.set_str("retUndef", JsVal.of_bool(r2.tag() == TAG_UNDEFINED))
+    f2.set_str("current", call_0(gp(svc.share(), "currentSelection"), svc))
+    emit_trace(c, 2, "no_editor_noop", f2)
+    var _df = await_p(call_0(gp(gp(ctx.js_val, "fiber"), "dispose"), gp(ctx.js_val, "fiber")))
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_persist_and_clear_reasoning_effort() void {
+    var c = "case_3_v03_persist_and_clear_reasoning_effort"
+    var ctx = Context.new()
+    var s_state = JsVal.of_object()
+    s_state.set_str("configured", JsVal.of_array())
+    s_state.set_str("disposed", JsVal.of_int(0))
+    s_state.set_str("ownerFiber", gp(ctx.js_val.share(), "fiber"))
+
+    var s_ctor = Service.define_subclass("FakeSettings", Service.ctor_js(), SpecCb { op: "fake_settings_ctor", state: JsVal.of_undefined() })
+    gp(s_ctor.share(), "prototype").set_str("configure", mk_cb("fake_settings_configure", s_state.share()))
+
+    var vp = mk_vol(JsVal.of_str("init"))
+    var vm = mk_vol(JsVal.of_str("m0"))
+    var vr = mk_vol(JsVal.of_undefined())
+    var e_state = JsVal.of_object()
+    e_state.set_str("edits", JsVal.of_array())
+    e_state.set_str("vp", vp.share())
+    e_state.set_str("vm", vm.share())
+    e_state.set_str("vr", vr.share())
+    var e_ctor = Service.define_subclass("FakeEditor", Service.ctor_js(), SpecCb { op: "fake_editor_ctor", state: JsVal.of_undefined() })
+    gp(e_ctor.share(), "prototype").set_str("edit", mk_cb("fake_editor_edit_c3", e_state.share()))
+
+    var s_fib = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), s_ctor, JsVal.of_undefined())
+    var e_fib = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), e_ctor, JsVal.of_undefined())
+    var _sa = await_p(call_0(gp(s_fib.share(), "await"), s_fib.share()))
+    var _ea = await_p(call_0(gp(e_fib.share(), "await"), e_fib))
+    var ent = JsVal.of_object()
+    ent.set_str("id", JsVal.of_str("entry-1"))
+    var fib = gp(ctx.js_val.share(), "fiber")
+    var _se = proxy_set(fib.share(), JsKey.str("entry"), ent, fib)
+    var svc = new_default_model(ctx, mk_cfg(vp, vm, vr))
+    drain_all()
+    var f1 = JsVal.of_object()
+    f1.set_str("configured", gp(s_state.share(), "configured"))
+    emit_trace(c, 1, "settings_configure_auto_false", f1)
+
+    var _w1 = await_p(call_1(gp(svc.share(), "saveSelection"), svc.share(), mk_sel("test", "next", JsVal.of_str(reasoning_effort_id("high")))))
+    var after_set = call_0(gp(svc.share(), "currentSelection"), svc.share())
+    var _w2 = await_p(call_1(gp(svc.share(), "saveSelection"), svc.share(), mk_sel("test", "final", JsVal.of_undefined())))
+    var after_clear = call_0(gp(svc.share(), "currentSelection"), svc)
+    var _ds = await_p(call_0(gp(s_fib.share(), "dispose"), s_fib))
+    var _df = await_p(call_0(gp(gp(ctx.js_val, "fiber"), "dispose"), gp(ctx.js_val, "fiber")))
+    var f2 = JsVal.of_object()
+    f2.set_str("edits", gp(e_state, "edits"))
+    f2.set_str("afterSet", after_set)
+    f2.set_str("afterClear", after_clear.share())
+    f2.set_str("hasReAfterClear", JsVal.of_bool(gp(after_clear, "reasoningEffort").tag() != TAG_UNDEFINED))
+    f2.set_str("disposedCount", gp(s_state, "disposed"))
+    emit_trace(c, 2, "persist_and_clear", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_serialized_saves_mutation_and_rejection_isolation() void {
+    var c = "case_4_v04_serialized_saves_mutation_and_rejection_isolation"
+    var ctx = Context.new()
+    var vp = mk_vol(JsVal.of_str("test"))
+    var vm = mk_vol(JsVal.of_str("start"))
+    var vr = mk_vol(JsVal.of_undefined())
+    var entered = promise_with_resolvers()
+    var release = promise_with_resolvers()
+    var e_state = JsVal.of_object()
+    e_state.set_str("callNum", JsVal.of_int(0))
+    e_state.set_str("calls", JsVal.of_array())
+    e_state.set_str("savedConfigs", JsVal.of_array())
+    e_state.set_str("entered", entered.share())
+    e_state.set_str("release", release.share())
+    e_state.set_str("vp", vp.share())
+    e_state.set_str("vm", vm.share())
+    e_state.set_str("vr", vr.share())
+    var e_ctor = Service.define_subclass("FakeEditor4", Service.ctor_js(), SpecCb { op: "fake_editor_ctor", state: JsVal.of_undefined() })
+    gp(e_ctor.share(), "prototype").set_str("edit", mk_cb("fake_editor_edit_c4", e_state.share()))
+
+    var e_fib = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), e_ctor, JsVal.of_undefined())
+    var _ea = await_p(call_0(gp(e_fib.share(), "await"), e_fib))
+    var ent = JsVal.of_object()
+    ent.set_str("id", JsVal.of_str("entry-2"))
+    var fib = gp(ctx.js_val.share(), "fiber")
+    var _se = proxy_set(fib.share(), JsKey.str("entry"), ent, fib)
+    var svc = new_default_model(ctx, mk_cfg(vp.share(), vm.share(), vr))
+
+    var p1 = call_1(gp(svc.share(), "saveSelection"), svc.share(), mk_sel("test", "rejected", JsVal.of_undefined()))
+    var last_sel = mk_sel("test", "final", JsVal.of_undefined())
+    var p2 = call_1(gp(svc.share(), "saveSelection"), svc.share(), last_sel.share())
+    var _mut = proxy_set(last_sel.share(), JsKey.str("model"), JsVal.of_str("mutated"), last_sel)
+    var _en = await_p(gp(entered, "promise"))
+    var calls_before = JsVal.of_array()
+    var ci = 0
+    var cur_calls = gp(e_state.share(), "calls")
+    while ci < cur_calls.arr_len() {
+        calls_before.arr_push(cur_calls.arr_get(ci))
+        ci = ci + 1
+    }
+    var _rl = call_1(gp(release, "resolve"), JsVal.of_undefined(), JsVal.of_undefined())
+    var err_msg = await_err_msg(p1)
+    var _w2 = await_p(p2)
+    var f1 = JsVal.of_object()
+    f1.set_str("callsBeforeRelease", calls_before)
+    f1.set_str("callsAfter", gp(e_state.share(), "calls"))
+    f1.set_str("errMsg", JsVal.of_str(err_msg))
+    f1.set_str("savedConfigs", gp(e_state, "savedConfigs"))
+    f1.set_str("current", call_0(gp(svc.share(), "currentSelection"), svc.share()))
+    emit_trace(c, 1, "serialized_and_isolation", f1)
+
+    var s_box = JsVal.of_object()
+    s_box.set_str("syncMode", JsVal.of_bool(true))
+    s_box.set_str("vp", vp)
+    s_box.set_str("vm", vm)
+    var ed = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("configEditor"))
+    var _se2 = proxy_set(ed.share(), JsKey.str("edit"), mk_cb("fake_editor_sync_throw", s_box), ed)
+    var p3 = call_1(gp(svc.share(), "saveSelection"), svc.share(), mk_sel("p3", "m3", JsVal.of_undefined()))
+    var p4 = call_1(gp(svc.share(), "saveSelection"), svc.share(), mk_sel("p4", "m4", JsVal.of_undefined()))
+    var sync_err = await_err_msg(p3)
+    var _w4 = await_p(p4)
+    var f2 = JsVal.of_object()
+    f2.set_str("syncErr", JsVal.of_str(sync_err))
+    f2.set_str("current", call_0(gp(svc.share(), "currentSelection"), svc))
+    emit_trace(c, 2, "sync_throw_isolation", f2)
+    var _df = await_p(call_0(gp(gp(ctx.js_val, "fiber"), "dispose"), gp(ctx.js_val, "fiber")))
+    say("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_schema_and_volatile_current_selection()
+    case_2_v02_standalone_save_noop()
+    case_3_v03_persist_and_clear_reasoning_effort()
+    case_4_v04_serialized_saves_mutation_and_rejection_isolation()
+    say("ALL_SPEC_PASS|4")
+    return 0
+}
