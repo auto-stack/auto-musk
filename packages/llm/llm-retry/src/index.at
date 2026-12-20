@@ -1,0 +1,930 @@
+// Pure Auto `@deepseek-ai/dsh-llm-retry` provider-routed request retry policy mirrored from
+// `packages/llm/llm-retry/src/index.ts`
+// (blob 45fa11c5d4d3091340b9f181767b73757a79b069) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_object
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_finally
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_timeout.index.abort_signal_any
+use dsh_timeout.index.create_abort_controller
+use dsh_timeout.index.deadline
+use util_crypto.index.random_uuid
+
+pub use brand.RetryId
+pub use brand.retry_id
+pub use types.LlmRetryEventData
+pub use types.LlmRetryStartedEventData
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+/// Cordis plugin name (`export const name = 'llm-retry'`).
+pub const name Str = "llm-retry"
+
+/// Plugin configuration type (`Config`, empty record — providers own `retryPolicy`).
+pub type Config {
+    pub raw JsVal
+}
+
+/// Non-serializable deterministic test hooks (`RetryInternals`).
+pub type RetryInternals {
+    pub raw JsVal
+}
+
+/// Cordis dependency list (`export const inject = ['agents', 'sessionProjections']`).
+pub fn llm_retry_inject() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("agents"))
+    out.arr_push(JsVal.of_str("sessionProjections"))
+    return out
+}
+
+/// Runtime schema for {@link Config} (`z.object({})`).
+pub fn llm_retry_config_schema() Schema {
+    return schema_object(JsVal.of_object())
+}
+
+// ===========================================================================
+// Helpers
+// ===========================================================================
+
+fn lr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn lr_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn lr_call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn lr_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn lr_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn lr_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn lr_str_or_empty(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn lr_bool_true(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn lr_is_aborted(sig JsVal) bool {
+    if is_nullable(sig) {
+        return false
+    }
+    return lr_bool_true(lr_gp(sig, "aborted"))
+}
+
+fn lr_same_obj(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta != tb {
+        return false
+    }
+    if ta == TAG_UNDEFINED || ta == TAG_NULL {
+        return true
+    }
+    if ta == TAG_STR {
+        return a.as_str() == b.as_str()
+    }
+    return a.raw == b.raw
+}
+
+fn lr_is_finite_num(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_INT || t == TAG_FLOAT || t == TAG_NEG_ZERO
+}
+
+fn lr_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64()
+    }
+    return 0.0d
+}
+
+fn lr_is_nonneg_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() >= 0
+    }
+    if t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f < 0.0d || f > MAX_SAFE_INT_F64 {
+            return false
+        }
+        return f.to(i64).to(f64) == f
+    }
+    return false
+}
+
+fn lr_as_int_or_zero(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int()
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f == f && f >= 0.0d && f <= 2147483647.0d {
+            return f.to(i64).to(int)
+        }
+    }
+    return 0
+}
+
+fn lr_min_f64(a f64, b f64) f64 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+fn lr_shallow_copy_obj(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if src.tag() != TAG_OBJECT {
+        return out
+    }
+    var ks = src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        out.set_str(k.clone(), lr_gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn lr_promise_all_settled(ps JsVal) JsVal {
+    var n = ps.arr_len()
+    var wrapped = JsVal.of_array()
+    var i = 0
+    while i < n {
+        var p = promise_resolve(ps.arr_get(i))
+        var wp = promise_then(p, lr_mk_cb("settle_ok", JsVal.of_undefined()), lr_mk_cb("settle_err", JsVal.of_undefined()))
+        wrapped.arr_push(wp)
+        i = i + 1
+    }
+    return promise_all(wrapped)
+}
+
+fn lr_str_gt(a Str, b Str) bool {
+    var la = a.len()
+    var lb = b.len()
+    var lim = la
+    if lb < lim {
+        lim = lb
+    }
+    var i = 0
+    while i < lim {
+        var ca = a.char_at(i).to_codepoint()
+        var cb = b.char_at(i).to_codepoint()
+        if ca > cb {
+            return true
+        }
+        if ca < cb {
+            return false
+        }
+        i = i + 1
+    }
+    return la > lb
+}
+
+fn lr_sort_strings(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(JsVal.of_str(lr_str_or_empty(arr.arr_get(i))))
+        i = i + 1
+    }
+    // Insertion sort in ascending code-unit order matching JS `[...arr].sort()`.
+    var j = 1
+    while j < out.arr_len() {
+        var key = out.arr_get(j).as_str()
+        var k = j - 1
+        while k >= 0 && lr_str_gt(out.arr_get(k).as_str(), key.clone()) {
+            out.arr_set(k + 1, out.arr_get(k))
+            k = k - 1
+        }
+        out.arr_set(k + 1, JsVal.of_str(key))
+        j = j + 1
+    }
+    return out
+}
+
+fn lr_arr_includes_str(arr JsVal, target Str) bool {
+    if arr.tag() != TAG_ARRAY {
+        return false
+    }
+    var i = 0
+    while i < arr.arr_len() {
+        if lr_str_or_empty(arr.arr_get(i)) == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn lr_random_sample(random_fn JsVal) f64 {
+    if random_fn.tag() == TAG_FUNC {
+        var rv = lr_call_0(random_fn, JsVal.of_undefined())
+        if lr_is_finite_num(rv.share()) {
+            return lr_num_f64(rv)
+        }
+    }
+    // Deterministic fallback in [0, 1) derived from the first hex nibble of random_uuid().
+    var u = random_uuid()
+    var ch = u.slice(0, 1).to(Str)
+    var hex = "0123456789abcdef"
+    var idx = 0
+    while idx < 16 {
+        if hex.slice(idx, idx + 1).to(Str) == ch {
+            return idx.to(f64) / 16.0d
+        }
+        idx = idx + 1
+    }
+    return 0.5d
+}
+
+// ===========================================================================
+// Pure policy helpers matching `packages/llm/llm-retry/src/index.ts`
+// ===========================================================================
+
+/// Reject unknown keys on the `llm-retry` plugin config (`validateConfig`).
+pub fn validate_config(config JsVal) void {
+    if is_nullable(config) || config.tag() != TAG_OBJECT {
+        return
+    }
+    var keys = config.own_enumerable_string_keys()
+    if keys.len() == 0 {
+        return
+    }
+    var key = keys.get(0).clone()
+    if key == "retryPolicy" {
+        throw_plain_error("Error", "llm-retry: retryPolicy belongs under each provider configuration")
+    }
+    throw_plain_error("Error", "llm-retry: unknown key \"" + key + "\"")
+}
+
+/// Compute bounded exponential jittered delay (`localDelay`).
+pub fn local_delay(config JsVal, retry int, random_fn JsVal) f64 {
+    var init_ms = lr_num_f64(lr_gp(config.share(), "initialDelayMs"))
+    var max_ms = lr_num_f64(lr_gp(config.share(), "maxDelayMs"))
+    var jitter_ratio = lr_num_f64(lr_gp(config, "jitterRatio"))
+    var exponent = retry - 1
+    if exponent < 0 {
+        exponent = 0
+    }
+    if exponent > 1024 {
+        exponent = 1024
+    }
+    var exp_val = init_ms
+    var e = 0
+    while e < exponent && exp_val < max_ms {
+        exp_val = exp_val * 2.0d
+        e = e + 1
+    }
+    var exponential = lr_min_f64(exp_val, max_ms)
+    var sample = lr_random_sample(random_fn)
+    var jitter = 1.0d - jitter_ratio + 2.0d * jitter_ratio * sample
+    return lr_min_f64(exponential * jitter, max_ms)
+}
+
+/// Canonical cache/state key for one resolved retry policy (`retryPolicyKey`).
+pub fn retry_policy_key(policy JsVal) Str {
+    var mode = lr_str_or_empty(lr_gp(policy.share(), "mode"))
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(mode.clone()))
+    if mode == "always" {
+        arr.arr_push(lr_gp(policy.share(), "initialDelayMs"))
+        arr.arr_push(lr_gp(policy.share(), "maxDelayMs"))
+        arr.arr_push(lr_gp(policy, "jitterRatio"))
+    } else {
+        arr.arr_push(lr_gp(policy.share(), "maxRetries"))
+        arr.arr_push(lr_sort_strings(lr_gp(policy.share(), "retryableCodes")))
+        arr.arr_push(lr_gp(policy.share(), "initialDelayMs"))
+        arr.arr_push(lr_gp(policy.share(), "maxDelayMs"))
+        arr.arr_push(lr_gp(policy, "jitterRatio"))
+    }
+    return js_json_stringify(arr)
+}
+
+/// Composite projection state key for `(provider, policyKey)` (`retryStateKey`).
+pub fn retry_state_key(provider Str, policy_key Str) Str {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(provider))
+    arr.arr_push(JsVal.of_str(policy_key))
+    return js_json_stringify(arr)
+}
+
+fn lr_cancellable_delay(delay_ms f64, signal JsVal) JsVal {
+    if lr_is_aborted(signal.share()) {
+        return promise_resolve(JsVal.of_bool(false))
+    }
+    if delay_ms <= 0.0d {
+        return promise_then(promise_resolve(JsVal.of_undefined()), lr_mk_cb("delay_zero_check", signal), JsVal.of_undefined())
+    }
+    var def = promise_with_resolvers()
+    var dl = deadline(JsVal.of_undefined(), JsVal.of_float(delay_ms), "LLM_RETRY_DELAY")
+    var dl_sig = lr_gp(dl.share(), "signal")
+    var dbox = JsVal.of_object()
+    dbox.set_str("settled", JsVal.of_bool(false))
+    dbox.set_str("resolve", lr_gp(def.share(), "resolve"))
+    dbox.set_str("dl", dl)
+    dbox.set_str("dlSig", dl_sig.share())
+    dbox.set_str("sig", signal.share())
+    var on_fire = lr_mk_cb("delay_on_fire", dbox.share())
+    var on_abort = lr_mk_cb("delay_on_abort", dbox.share())
+    dbox.set_str("onFire", on_fire.share())
+    dbox.set_str("onAbort", on_abort.share())
+    var once_opts = JsVal.of_object()
+    once_opts.set_str("once", JsVal.of_bool(true))
+    var add_dl = lr_gp(dl_sig.share(), "addEventListener")
+    if add_dl.tag() == TAG_FUNC {
+        var _a1 = lr_call_3(add_dl, dl_sig, JsVal.of_str("abort"), on_fire, once_opts.share())
+    }
+    var add_sig = lr_gp(signal.share(), "addEventListener")
+    if add_sig.tag() == TAG_FUNC {
+        var _a2 = lr_call_3(add_sig, signal, JsVal.of_str("abort"), on_abort, once_opts)
+    }
+    return lr_gp(def, "promise")
+}
+
+fn lr_parse_state(raw JsVal) JsVal {
+    if is_nullable(raw) || raw.tag() != TAG_OBJECT {
+        throw_plain_error("TypeError", "llm-retry: invalid persisted retry projection state")
+    }
+    var out = JsVal.of_object()
+    var ks = raw.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        var entry = lr_gp(raw.share(), k.clone())
+        if is_nullable(entry) || entry.tag() != TAG_OBJECT {
+            throw_plain_error("TypeError", "llm-retry: invalid persisted retry entry")
+        }
+        var rv = lr_gp(entry.share(), "retry")
+        var idv = lr_gp(entry, "retryId")
+        if !lr_is_nonneg_safe_int(rv.share()) || idv.tag() != TAG_STR {
+            throw_plain_error("TypeError", "llm-retry: invalid persisted retry entry")
+        }
+        var clean = JsVal.of_object()
+        clean.set_str("retry", rv)
+        clean.set_str("retryId", idv)
+        out.set_str(k, clean)
+        i = i + 1
+    }
+    return out
+}
+
+fn lr_make_state_schema() JsVal {
+    var schema = JsVal.of_object()
+    schema.set_str("parse", lr_mk_cb("schema_parse", JsVal.of_undefined()))
+    return schema
+}
+
+fn lr_track(active JsVal, op JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("active", active.share())
+    box.set_str("tracked", JsVal.of_undefined())
+    var tracked = promise_finally(promise_resolve(op), lr_mk_cb("untrack_op", box.share()))
+    box.set_str("tracked", tracked.share())
+    active.arr_push(tracked.share())
+    return tracked
+}
+
+fn lr_backoff(st JsVal, req JsVal) JsVal {
+    var agent = lr_gp(req.share(), "agent")
+    var session = lr_gp(agent, "session")
+    var policy = lr_gp(req.share(), "policy")
+    var mode = lr_str_or_empty(lr_gp(policy.share(), "mode"))
+    var delay_ms = lr_num_f64(lr_gp(req.share(), "delayMs"))
+    var sigs = List<JsVal>.new()
+    var s0 = lr_gp(req.share(), "signal")
+    sigs.push(s0.move)
+    var s1 = lr_gp(lr_gp(st.share(), "lifetime"), "signal")
+    sigs.push(s1.move)
+    var fused = abort_signal_any(sigs)
+
+    var ev = JsVal.of_object()
+    ev.set_str("retryId", lr_gp(req.share(), "retryId"))
+    ev.set_str("turn", lr_gp(req.share(), "turn"))
+    ev.set_str("step", lr_gp(req.share(), "step"))
+    ev.set_str("provider", lr_gp(req.share(), "provider"))
+    ev.set_str("mode", JsVal.of_str(mode.clone()))
+    ev.set_str("policyKey", lr_gp(req.share(), "policyKey"))
+    ev.set_str("retry", lr_gp(req.share(), "retry"))
+    if mode == "normal" {
+        ev.set_str("maxRetries", lr_gp(policy, "maxRetries"))
+    }
+    ev.set_str("delayMs", lr_gp(req.share(), "delayMs"))
+    ev.set_str("failure", lr_gp(req.share(), "failure"))
+    var _app = lr_call_2(lr_gp(session.share(), "append"), session, JsVal.of_str("llm/retry"), ev)
+
+    var wait_p = lr_cancellable_delay(delay_ms, fused)
+    var bctx = JsVal.of_object()
+    bctx.set_str("agent", lr_gp(req.share(), "agent"))
+    bctx.set_str("retryId", lr_gp(req.share(), "retryId"))
+    bctx.set_str("turn", lr_gp(req.share(), "turn"))
+    bctx.set_str("step", lr_gp(req.share(), "step"))
+    bctx.set_str("retry", lr_gp(req, "retry"))
+    return promise_then(wait_p, lr_mk_cb("backoff_after_delay", bctx), JsVal.of_undefined())
+}
+
+fn lr_finish_recover_decision(st JsVal, payload JsVal, policy JsVal) JsVal {
+    var provider = lr_str_or_empty(lr_gp(payload.share(), "provider"))
+    var failure = lr_gp(payload.share(), "failure")
+    var mode = lr_str_or_empty(lr_gp(policy.share(), "mode"))
+    var policy_key = retry_policy_key(policy.share())
+    var handle = lr_gp(st.share(), "projHandle")
+    var agent = lr_gp(payload.share(), "agent")
+    var session = lr_gp(agent.share(), "session")
+    var retry_state = lr_call_1(lr_gp(handle.share(), "stateOf"), handle, session)
+    var sk = retry_state_key(provider.clone(), policy_key.clone())
+    var prev = lr_gp(retry_state, sk)
+    var prev_retry = 0
+    var prev_id = JsVal.of_undefined()
+    if !is_nullable(prev) && prev.tag() == TAG_OBJECT {
+        prev_retry = lr_as_int_or_zero(lr_gp(prev.share(), "retry"))
+        prev_id = lr_gp(prev, "retryId")
+    }
+    var max_retries = lr_as_int_or_zero(lr_gp(policy.share(), "maxRetries"))
+    if mode == "normal" && prev_retry >= max_retries {
+        var next_fn = lr_gp(payload, "next")
+        return lr_call_0(next_fn, JsVal.of_undefined())
+    }
+    var retry_num = prev_retry + 1
+    var rid = JsVal.of_str("")
+    if prev_id.tag() == TAG_STR {
+        rid = prev_id
+    } else {
+        rid = JsVal.of_str(retry_id(random_uuid()))
+    }
+    var random_fn = lr_gp(st.share(), "random")
+    var delay_ms = 0.0d
+    var ra_v = lr_gp(failure.share(), "providerRetryAfterMs")
+    var max_delay = lr_num_f64(lr_gp(policy.share(), "maxDelayMs"))
+    if lr_is_finite_num(ra_v.share()) && lr_num_f64(ra_v.share()) > 0.0d {
+        var ra_ms = lr_num_f64(ra_v)
+        if ra_ms > max_delay {
+            if mode == "normal" {
+                var next_fn2 = lr_gp(payload, "next")
+                return lr_call_0(next_fn2, JsVal.of_undefined())
+            }
+            delay_ms = local_delay(policy.share(), retry_num, random_fn)
+        } else {
+            delay_ms = ra_ms
+        }
+    } else {
+        delay_ms = local_delay(policy.share(), retry_num, random_fn)
+    }
+
+    var req = JsVal.of_object()
+    req.set_str("agent", agent)
+    req.set_str("turn", lr_gp(payload.share(), "turn"))
+    req.set_str("step", lr_gp(payload.share(), "step"))
+    req.set_str("failure", failure)
+    req.set_str("provider", JsVal.of_str(provider))
+    req.set_str("policy", policy)
+    req.set_str("policyKey", JsVal.of_str(policy_key))
+    req.set_str("retry", JsVal.of_int(retry_num))
+    req.set_str("retryId", rid)
+    req.set_str("delayMs", JsVal.of_float(delay_ms))
+    req.set_str("signal", lr_gp(payload, "signal"))
+    return lr_backoff(st, req)
+}
+
+fn lr_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "settle_ok" {
+        var out = JsVal.of_object()
+        out.set_str("status", JsVal.of_str("fulfilled"))
+        out.set_str("value", lr_arg(args, 0))
+        return out
+    }
+    if op == "settle_err" {
+        var out = JsVal.of_object()
+        out.set_str("status", JsVal.of_str("rejected"))
+        out.set_str("reason", lr_arg(args, 0))
+        return out
+    }
+    if op == "schema_parse" {
+        return lr_parse_state(lr_arg(args, 0))
+    }
+    if op == "proj_init" {
+        return JsVal.of_object()
+    }
+    if op == "proj_apply" {
+        var cur = lr_arg(args, 0)
+        var ev = lr_arg(args, 1)
+        var ty = lr_str_or_empty(lr_gp(ev.share(), "type"))
+        if ty == "step/start" || ty == "turn/end" {
+            return JsVal.of_object()
+        }
+        if ty != "llm/retry" {
+            return cur
+        }
+        var data = lr_gp(ev, "data")
+        var prov = lr_str_or_empty(lr_gp(data.share(), "provider"))
+        var pkey = lr_str_or_empty(lr_gp(data.share(), "policyKey"))
+        var key = retry_state_key(prov, pkey)
+        var retry_v = lr_gp(data.share(), "retry")
+        var rid_v = lr_gp(data, "retryId")
+        var existing = lr_gp(cur.share(), key.clone())
+        if !is_nullable(existing) && existing.tag() == TAG_OBJECT {
+            var er = lr_gp(existing.share(), "retry")
+            var eid = lr_gp(existing, "retryId")
+            if lr_as_int_or_zero(er) == lr_as_int_or_zero(retry_v.share()) && lr_str_or_empty(eid) == lr_str_or_empty(rid_v.share()) {
+                return cur
+            }
+        }
+        var next = lr_shallow_copy_obj(cur)
+        var ent = JsVal.of_object()
+        ent.set_str("retry", retry_v)
+        ent.set_str("retryId", rid_v)
+        next.set_str(key, ent)
+        return next
+    }
+    if op == "delay_zero_check" {
+        return JsVal.of_bool(!lr_is_aborted(state))
+    }
+    if op == "delay_on_fire" {
+        if lr_bool_true(lr_gp(state.share(), "settled")) {
+            return JsVal.of_undefined()
+        }
+        state.set_str("settled", JsVal.of_bool(true))
+        var sig = lr_gp(state.share(), "sig")
+        var rm = lr_gp(sig.share(), "removeEventListener")
+        if rm.tag() == TAG_FUNC {
+            var _r = lr_call_2(rm, sig, JsVal.of_str("abort"), lr_gp(state.share(), "onAbort"))
+        }
+        var dl = lr_gp(state.share(), "dl")
+        var df = lr_gp(dl.share(), "dispose")
+        if df.tag() == TAG_FUNC {
+            var _d = lr_call_0(df, dl)
+        }
+        var res = lr_gp(state, "resolve")
+        var _rv = lr_call_1(res, JsVal.of_undefined(), JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "delay_on_abort" {
+        if lr_bool_true(lr_gp(state.share(), "settled")) {
+            return JsVal.of_undefined()
+        }
+        state.set_str("settled", JsVal.of_bool(true))
+        var dl_sig = lr_gp(state.share(), "dlSig")
+        var rm = lr_gp(dl_sig.share(), "removeEventListener")
+        if rm.tag() == TAG_FUNC {
+            var _r = lr_call_2(rm, dl_sig, JsVal.of_str("abort"), lr_gp(state.share(), "onFire"))
+        }
+        var dl = lr_gp(state.share(), "dl")
+        var df = lr_gp(dl.share(), "dispose")
+        if df.tag() == TAG_FUNC {
+            var _d = lr_call_0(df, dl)
+        }
+        var res = lr_gp(state, "resolve")
+        var _rv = lr_call_1(res, JsVal.of_undefined(), JsVal.of_bool(false))
+        return JsVal.of_undefined()
+    }
+    if op == "backoff_after_delay" {
+        var ok = lr_bool_true(lr_arg(args, 0))
+        if !ok {
+            return JsVal.of_undefined()
+        }
+        var agent = lr_gp(state.share(), "agent")
+        var session = lr_gp(agent, "session")
+        var ev = JsVal.of_object()
+        ev.set_str("retryId", lr_gp(state.share(), "retryId"))
+        ev.set_str("turn", lr_gp(state.share(), "turn"))
+        ev.set_str("step", lr_gp(state.share(), "step"))
+        ev.set_str("retry", lr_gp(state, "retry"))
+        var _a = lr_call_2(lr_gp(session.share(), "append"), session, JsVal.of_str("llm/retry-started"), ev)
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("retry"))
+        return out
+    }
+    if op == "untrack_op" {
+        var active = lr_gp(state.share(), "active")
+        var target = lr_gp(state, "tracked")
+        var n = active.arr_len()
+        var idx = -1
+        var i = 0
+        while i < n {
+            if lr_same_obj(active.arr_get(i), target.share()) {
+                idx = i
+                i = n
+            } else {
+                i = i + 1
+            }
+        }
+        if idx >= 0 {
+            active.arr_splice_remove_one(idx)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "save_proj_handle" {
+        state.set_str("projHandle", lr_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "on_request_error" {
+        var lifetime = lr_gp(state.share(), "lifetime")
+        if lr_is_aborted(lr_gp(lifetime, "signal")) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var payload = lr_arg(args, 0)
+        var next_fn = lr_arg(args, 1)
+        var p_copy = lr_shallow_copy_obj(payload)
+        p_copy.set_str("next", next_fn.share())
+        var policy = lr_gp(p_copy.share(), "retryPolicy")
+        if is_nullable(policy) {
+            return lr_track(lr_gp(state, "active"), lr_call_0(next_fn, JsVal.of_undefined()))
+        }
+        var rctx = JsVal.of_object()
+        rctx.set_str("st", state.share())
+        rctx.set_str("payload", p_copy)
+        var p_ready = lr_gp(state.share(), "projectionReady")
+        var rec_p = promise_then(p_ready, lr_mk_cb("recover_after_ready", rctx), JsVal.of_undefined())
+        return lr_track(lr_gp(state, "active"), rec_p)
+    }
+    if op == "recover_after_ready" {
+        var st = lr_gp(state.share(), "st")
+        var payload = lr_gp(state, "payload")
+        var ctx_js = lr_gp(st.share(), "ctx")
+        var fib = lr_gp(ctx_js.share(), "fiber")
+        var uid_v = lr_gp(fib, "uid")
+        var signal = lr_gp(payload.share(), "signal")
+        var life_sig = lr_gp(lr_gp(st.share(), "lifetime"), "signal")
+        if lr_is_aborted(signal.share()) || is_nullable(uid_v) || lr_is_aborted(life_sig.share()) {
+            return JsVal.of_undefined()
+        }
+        var policy = lr_gp(payload.share(), "retryPolicy")
+        var mode = lr_str_or_empty(lr_gp(policy.share(), "mode"))
+        if mode == "always" {
+            var sigs = List<JsVal>.new()
+            sigs.push(signal.move)
+            sigs.push(life_sig.move)
+            var fused = abort_signal_any(sigs)
+            var next_fn = lr_gp(payload.share(), "next")
+            var threw = false
+            var err_val = JsVal.of_undefined()
+            var next_p = JsVal.of_undefined()
+            try {
+                next_p = promise_resolve(lr_call_0(next_fn, JsVal.of_undefined()))
+            } catch m {
+                threw = true
+                err_val = take_thrown_val(m)
+            }
+            var dctx = JsVal.of_object()
+            dctx.set_str("st", st)
+            dctx.set_str("payload", payload)
+            dctx.set_str("policy", policy)
+            dctx.set_str("fused", fused)
+            if threw {
+                var ds = JsVal.of_object()
+                ds.set_str("type", JsVal.of_str("error"))
+                ds.set_str("error", err_val)
+                return lr_dispatch("recover_after_always_downstream", dctx, JsVal.of_undefined(), list_of_1(ds))
+            }
+            var settled_p = promise_then(next_p, lr_mk_cb("ds_ok", JsVal.of_undefined()), lr_mk_cb("ds_err", JsVal.of_undefined()))
+            return promise_then(settled_p, lr_mk_cb("recover_after_always_downstream", dctx), JsVal.of_undefined())
+        }
+        var failure = lr_gp(payload.share(), "failure")
+        var code = lr_str_or_empty(lr_gp(failure, "code"))
+        if !lr_arr_includes_str(lr_gp(policy.share(), "retryableCodes"), code) {
+            var next_fn2 = lr_gp(payload, "next")
+            return lr_call_0(next_fn2, JsVal.of_undefined())
+        }
+        return lr_finish_recover_decision(st, payload, policy)
+    }
+    if op == "ds_ok" {
+        var out = JsVal.of_object()
+        out.set_str("type", JsVal.of_str("decision"))
+        out.set_str("decision", lr_arg(args, 0))
+        return out
+    }
+    if op == "ds_err" {
+        var out = JsVal.of_object()
+        out.set_str("type", JsVal.of_str("error"))
+        out.set_str("error", lr_arg(args, 0))
+        return out
+    }
+    if op == "recover_after_always_downstream" {
+        var ds = lr_arg(args, 0)
+        var fused = lr_gp(state.share(), "fused")
+        if lr_is_aborted(fused) {
+            return JsVal.of_undefined()
+        }
+        var st = lr_gp(state.share(), "st")
+        var payload = lr_gp(state.share(), "payload")
+        var policy = lr_gp(state, "policy")
+        var dtype = lr_str_or_empty(lr_gp(ds.share(), "type"))
+        if dtype == "error" {
+            var ctx_js = lr_gp(st.share(), "ctx")
+            var logger = lr_gp(ctx_js, "logger")
+            if !is_nullable(logger) {
+                var wf = lr_gp(logger.share(), "warn")
+                if wf.tag() == TAG_FUNC {
+                    var prov = lr_str_or_empty(lr_gp(payload.share(), "provider"))
+                    var msg = "llm-retry: provider \"" + prov + "\" always policy ignored a downstream recovery failure: %o"
+                    var _w = lr_call_2(wf, logger, JsVal.of_str(msg), lr_gp(ds, "error"))
+                }
+            }
+        } else {
+            var dec = lr_gp(ds, "decision")
+            if !is_nullable(dec) && lr_str_or_empty(lr_gp(dec.share(), "kind")) == "retry" {
+                return dec
+            }
+        }
+        return lr_finish_recover_decision(st, payload, policy)
+    }
+    if op == "eff_register" {
+        return lr_mk_cb("eff_cleanup", state)
+    }
+    if op == "eff_cleanup" {
+        var disp = lr_gp(state.share(), "disposeListener")
+        state.set_str("disposeListener", JsVal.of_undefined())
+        if disp.tag() == TAG_FUNC {
+            var _d = lr_call_0(disp, JsVal.of_undefined())
+        }
+        var lifetime = lr_gp(state.share(), "lifetime")
+        var ab_fn = lr_gp(lifetime.share(), "abort")
+        if ab_fn.tag() == TAG_FUNC {
+            var _a = lr_call_1(ab_fn, lifetime, new_error_with_stack("llm-retry plugin disposed", ""))
+        }
+        var active = lr_gp(state, "active")
+        var snap = JsVal.of_array()
+        var i = 0
+        while i < active.arr_len() {
+            snap.arr_push(active.arr_get(i))
+            i = i + 1
+        }
+        return lr_promise_all_settled(snap)
+    }
+    if op == "plugin_apply" {
+        var pctx_js = lr_arg(args, 0)
+        var pcfg = lr_arg(args, 1)
+        var pints = lr_arg(args, 2)
+        var refl = lr_gp(pctx_js.share(), "reflect")
+        var rid = 0
+        if !is_nullable(refl) {
+            var rv = lr_gp(refl, "_root_id")
+            if rv.tag() == TAG_INT {
+                rid = rv.as_int()
+            }
+        }
+        return apply(Context { js_val: pctx_js, root_id: rid }, pcfg, pints)
+    }
+    return JsVal.of_undefined()
+}
+
+fn list_of_1(v JsVal) List<JsVal> {
+    var a = List<JsVal>.new()
+    a.push(v.move)
+    return a
+}
+
+type LrCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return lr_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LrCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn lr_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), LrCb { op: op, state: state })
+}
+
+/// Build the `llmRetry` projection definition used by `apply`.
+pub fn llm_retry_projection_definition() JsVal {
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("llmRetry"))
+    def.set_str("stateVersion", JsVal.of_int(1))
+    def.set_str("stateSchema", lr_make_state_schema())
+    def.set_str("init", lr_mk_cb("proj_init", JsVal.of_undefined()))
+    def.set_str("apply", lr_mk_cb("proj_apply", JsVal.of_undefined()))
+    return def
+}
+
+/// Install provider-routed normal or unbounded request recovery (`apply`).
+pub fn apply(ctx Context, config JsVal, internals JsVal) JsVal {
+    var cfg = config.share()
+    if is_nullable(cfg.share()) {
+        cfg = JsVal.of_object()
+    }
+    validate_config(cfg)
+
+    var random_fn = JsVal.of_undefined()
+    if !is_nullable(internals) && internals.tag() == TAG_OBJECT {
+        random_fn = lr_gp(internals, "random")
+    }
+
+    var sp = lr_gp(ctx.js_val.share(), "sessionProjections")
+    var reg_raw = lr_call_1(lr_gp(sp.share(), "register"), sp, llm_retry_projection_definition())
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.js_val.share())
+    st.set_str("random", random_fn)
+    st.set_str("lifetime", create_abort_controller())
+    st.set_str("active", JsVal.of_array())
+    st.set_str("projHandle", JsVal.of_undefined())
+    st.set_str("disposeListener", JsVal.of_undefined())
+
+    // Handle both native Promise and callable-thenable handle returned by SessionProjectionRegistry.register.
+    var reg_then = lr_gp(reg_raw.share(), "then")
+    var reg_p = JsVal.of_undefined()
+    if reg_then.tag() == TAG_FUNC {
+        reg_p = lr_call_1(reg_then, reg_raw, lr_mk_cb("save_proj_handle", st.share()))
+    } else {
+        reg_p = promise_then(promise_resolve(reg_raw), lr_mk_cb("save_proj_handle", st.share()), JsVal.of_undefined())
+    }
+    st.set_str("projectionReady", reg_p.share())
+
+    var disp_listener = lr_call_2(lr_gp(ctx.js_val.share(), "on"), ctx.js_val.share(), JsVal.of_str("agent/request-error"), lr_mk_cb("on_request_error", st.share()))
+    st.set_str("disposeListener", disp_listener)
+
+    var _ef = lr_call_2(lr_gp(ctx.js_val.share(), "effect"), ctx.js_val, lr_mk_cb("eff_register", st), JsVal.of_str("llm-retry: abort and drain active recovery"))
+    return reg_p
+}
+
+/// Cordis plugin object exposing `{ name, inject, Config, apply }`.
+pub fn create_llm_retry_plugin() JsVal {
+    var plugin = JsVal.of_object()
+    plugin.set_str("name", JsVal.of_str(name))
+    plugin.set_str("inject", llm_retry_inject())
+    plugin.set_str("Config", llm_retry_config_schema().raw.share())
+    plugin.set_str("apply", lr_mk_cb("plugin_apply", JsVal.of_undefined()))
+    return plugin
+}

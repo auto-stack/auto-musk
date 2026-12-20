@@ -1,0 +1,529 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/llm-retry.ts` (PLAN-061).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use dsh_timeout.index.create_abort_controller
+use dsh_timeout.index.timeout_advance_ms
+use dsh_llm.index.resolve_retry_policy
+use dsh_session.index.SessionStore
+use dsh_session_projection.index.SessionProjectionRegistry
+use dsh_agent.index.AgentRegistry
+use dsh_llm_retry.index.apply
+use dsh_llm_retry.index.create_llm_retry_plugin
+use dsh_llm_retry.index.llm_retry_inject
+use dsh_llm_retry.index.name
+use dsh_llm_retry.index.retry_id
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(c))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    say("TRACE|" + js_json_stringify(fields))
+}
+
+fn err_msg_of(e JsVal) Str {
+    if is_nullable(e) {
+        return ""
+    }
+    var m = gp(e, "message")
+    if m.tag() == TAG_STR {
+        return m.as_str()
+    }
+    return ""
+}
+
+fn drain_all() void {
+    var k = 0
+    while k < 24 {
+        drain_microtasks()
+        k = k + 1
+    }
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("val", JsVal.of_undefined())
+    box.set_str("err", JsVal.of_undefined())
+    box.set_str("ok", JsVal.of_bool(true))
+    var th = gp(p.share(), "then")
+    if th.tag() == TAG_FUNC {
+        var _t = call_2(th, p, mk_cb("save_ok", box.share()), mk_cb("save_err", box.share()))
+    }
+    drain_all()
+    return gp(box, "val")
+}
+
+fn await_p_adv(p JsVal, ms double) JsVal {
+    drain_all()
+    timeout_advance_ms(ms)
+    return await_p(p)
+}
+
+fn await_err_msg_sync_or_p(fn_val JsVal) Str {
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var p = JsVal.of_undefined()
+    try {
+        p = call_0(fn_val, JsVal.of_undefined())
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        return err_msg_of(err_val)
+    }
+    var box = JsVal.of_object()
+    box.set_str("val", JsVal.of_undefined())
+    box.set_str("err", JsVal.of_undefined())
+    box.set_str("ok", JsVal.of_bool(true))
+    var th = gp(p.share(), "then")
+    if th.tag() == TAG_FUNC {
+        var _t = call_2(th, p, mk_cb("save_ok", box.share()), mk_cb("save_err", box.share()))
+    }
+    drain_all()
+    if gp(box.share(), "ok").as_bool() {
+        return "DID_NOT_THROW"
+    }
+    return err_msg_of(gp(box, "err"))
+}
+
+fn spec_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "save_ok" {
+        state.set_str("val", arg_at(args, 0))
+        state.set_str("ok", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "save_err" {
+        state.set_str("err", arg_at(args, 0))
+        state.set_str("ok", JsVal.of_bool(false))
+        return JsVal.of_undefined()
+    }
+    if op == "call_apply_rp" {
+        var cfg = JsVal.of_object()
+        cfg.set_str("retryPolicy", JsVal.of_object())
+        return apply(Context { js_val: state.share(), root_id: gp(gp(state, "reflect"), "_root_id").as_int() }, cfg, JsVal.of_undefined())
+    }
+    if op == "call_apply_foo" {
+        var cfg = JsVal.of_object()
+        cfg.set_str("foo", JsVal.of_int(1))
+        return apply(Context { js_val: state.share(), root_id: gp(gp(state, "reflect"), "_root_id").as_int() }, cfg, JsVal.of_undefined())
+    }
+    if op == "spy_reg" {
+        state.set_str("def", arg_at(args, 0))
+        var orig = gp(state.share(), "orig")
+        var sp = gp(state, "sp")
+        return call_1(orig, sp, arg_at(args, 0))
+    }
+    if op == "ds_default" {
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("downstream"))
+        return promise_resolve(out)
+    }
+    if op == "ds_retry" {
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("retry"))
+        return promise_resolve(out)
+    }
+    if op == "ds_throw" {
+        return promise_reject(new_error_with_stack("boom", ""))
+    }
+    if op == "warn_count" {
+        var n = gp(state.share(), "count").as_int()
+        state.set_str("count", JsVal.of_int(n + 1))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpecCb { op: op, state: state })
+}
+
+fn create_base(ctx Context) void {
+    var _s = SessionStore.create(ctx)
+    var _sp = SessionProjectionRegistry.create(ctx)
+    var ag_reg = AgentRegistry.create(ctx)
+    var _ai = call_0(proxy_get(ag_reg.js_val.share(), JsKey.sym(sym_init()), ag_reg.js_val.share()), ag_reg.js_val)
+    drain_all()
+}
+
+fn make_agent(ctx Context, id Str) JsVal {
+    var sess_svc = gp(ctx.js_val, "sessions")
+    var sess = call_1(gp(sess_svc.share(), "create"), sess_svc, JsVal.of_str(id))
+    var ag = JsVal.of_object()
+    ag.set_str("session", sess)
+    return ag
+}
+
+fn fire_error(ctx Context, ag JsVal, prov Str, failure JsVal, policy JsVal, signal JsVal, turn int, step int, ds_cb JsVal) JsVal {
+    var payload = JsVal.of_object()
+    payload.set_str("agent", ag)
+    payload.set_str("turn", JsVal.of_int(turn))
+    payload.set_str("step", JsVal.of_int(step))
+    payload.set_str("provider", JsVal.of_str(prov))
+    payload.set_str("failure", failure)
+    payload.set_str("retryPolicy", policy)
+    payload.set_str("signal", signal)
+    var ev_svc = EventsService.from_ctx(ctx)
+    var wargs = List<JsVal>.new()
+    wargs.push(JsVal.of_str("agent/request-error"))
+    wargs.push(payload.move)
+    wargs.push(ds_cb.move)
+    return ev_svc.waterfall(wargs)
+}
+
+fn count_events_of(sess JsVal, ty Str) int {
+    var evs = call_0(gp(sess.share(), "snapshotEvents"), sess)
+    var c = 0
+    var i = 0
+    while i < evs.arr_len() {
+        if gp(evs.arr_get(i), "type").as_str() == ty {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return c
+}
+
+fn events_of(sess JsVal, ty Str) JsVal {
+    var evs = call_0(gp(sess.share(), "snapshotEvents"), sess)
+    var out = JsVal.of_array()
+    var i = 0
+    while i < evs.arr_len() {
+        var ev = evs.arr_get(i)
+        if gp(ev.share(), "type").as_str() == ty {
+            out.arr_push(ev)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn events_of_two(sess JsVal, t1 Str, t2 Str) JsVal {
+    var evs = call_0(gp(sess.share(), "snapshotEvents"), sess)
+    var out = JsVal.of_array()
+    var i = 0
+    while i < evs.arr_len() {
+        var ev = evs.arr_get(i)
+        var ty = gp(ev.share(), "type").as_str()
+        if ty == t1 || ty == t2 {
+            out.arr_push(ev)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn case_1_v01_config_validation_and_projection_idempotence() void {
+    var c = "case_1_v01_config_validation_and_projection_idempotence"
+    var ctx = Context.new()
+    create_base(ctx)
+    var rp_err = await_err_msg_sync_or_p(mk_cb("call_apply_rp", ctx.js_val.share()))
+    var uk_err = await_err_msg_sync_or_p(mk_cb("call_apply_foo", ctx.js_val))
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(name))
+    f1.set_str("inject", llm_retry_inject())
+    f1.set_str("retryPolicyErr", JsVal.of_str(rp_err))
+    f1.set_str("unknownKeyErr", JsVal.of_str(uk_err))
+    emit_trace(c, 1, "config_meta_and_validation", f1)
+
+    var ctx2 = Context.new()
+    create_base(ctx2)
+    var sp = gp(ctx2.js_val.share(), "sessionProjections")
+    var spy = JsVal.of_object()
+    spy.set_str("orig", gp(sp.share(), "register"))
+    spy.set_str("sp", sp.share())
+    spy.set_str("def", JsVal.of_undefined())
+    var _ps = proxy_set(sp.share(), JsKey.str("register"), mk_cb("spy_reg", spy.share()), sp)
+    var _ap = await_p(apply(ctx2, JsVal.of_object(), JsVal.of_undefined()))
+    var def = gp(spy, "def")
+    var init_fn = gp(def.share(), "init")
+    var apply_fn = gp(def, "apply")
+    var s0 = call_0(init_fn, JsVal.of_undefined())
+    var fail = JsVal.of_object()
+    fail.set_str("message", JsVal.of_str("m"))
+    fail.set_str("code", JsVal.of_str("RATE_LIMIT"))
+    var rdata = JsVal.of_object()
+    rdata.set_str("retryId", JsVal.of_str(retry_id("id-1")))
+    rdata.set_str("turn", JsVal.of_int(1))
+    rdata.set_str("step", JsVal.of_int(1))
+    rdata.set_str("provider", JsVal.of_str("p1"))
+    rdata.set_str("mode", JsVal.of_str("normal"))
+    rdata.set_str("policyKey", JsVal.of_str("pk"))
+    rdata.set_str("retry", JsVal.of_int(1))
+    rdata.set_str("maxRetries", JsVal.of_int(2))
+    rdata.set_str("delayMs", JsVal.of_int(0))
+    rdata.set_str("failure", fail)
+    var ev_retry = JsVal.of_object()
+    ev_retry.set_str("type", JsVal.of_str("llm/retry"))
+    ev_retry.set_str("data", rdata)
+    var s1 = call_2(apply_fn.share(), JsVal.of_undefined(), s0, ev_retry.share())
+    var s2 = call_2(apply_fn.share(), JsVal.of_undefined(), s1.share(), ev_retry)
+    var ev_ss = JsVal.of_object()
+    ev_ss.set_str("type", JsVal.of_str("step/start"))
+    var s3 = call_2(apply_fn.share(), JsVal.of_undefined(), s1.share(), ev_ss)
+    var ev_te = JsVal.of_object()
+    ev_te.set_str("type", JsVal.of_str("turn/end"))
+    var s4 = call_2(apply_fn, JsVal.of_undefined(), s1.share(), ev_te)
+    var f2 = JsVal.of_object()
+    f2.set_str("hasEntryAfterRetry", JsVal.of_bool(s1.own_enumerable_string_keys().len() == 1))
+    f2.set_str("sameRefOnDup", JsVal.of_bool(s1.raw == s2.raw))
+    f2.set_str("emptyAfterStepStart", JsVal.of_bool(s3.own_enumerable_string_keys().len() == 0))
+    f2.set_str("emptyAfterTurnEnd", JsVal.of_bool(s4.own_enumerable_string_keys().len() == 0))
+    emit_trace(c, 2, "projection_idempotence_and_reset", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn mk_failure(msg Str, code Str, retry_after JsVal) JsVal {
+    var f = JsVal.of_object()
+    f.set_str("message", JsVal.of_str(msg))
+    f.set_str("code", JsVal.of_str(code))
+    if retry_after.tag() != TAG_UNDEFINED {
+        f.set_str("providerRetryAfterMs", retry_after)
+    }
+    return f
+}
+
+fn case_2_v02_normal_retry_backoff_budget_and_retry_after() void {
+    var c = "case_2_v02_normal_retry_backoff_budget_and_retry_after"
+    var ctx = Context.new()
+    create_base(ctx)
+    var _fib = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), create_llm_retry_plugin(), JsVal.of_object())
+    drain_all()
+    var ag = make_agent(ctx, "s-c2")
+    var sess = gp(ag.share(), "session")
+
+    var bo = JsVal.of_object()
+    bo.set_str("initialDelayMs", JsVal.of_int(1))
+    bo.set_str("maxDelayMs", JsVal.of_int(100))
+    bo.set_str("jitterRatio", JsVal.of_float(0.2d))
+    var codes = JsVal.of_array()
+    codes.arr_push(JsVal.of_str("RATE_LIMIT"))
+    codes.arr_push(JsVal.of_str("EMPTY_RESPONSE"))
+    var pcfg = JsVal.of_object()
+    pcfg.set_str("mode", JsVal.of_str("normal"))
+    pcfg.set_str("maxRetries", JsVal.of_int(2))
+    pcfg.set_str("retryableCodes", codes)
+    pcfg.set_str("backoff", bo)
+    var policy = resolve_retry_policy(pcfg, "test")
+
+    var ac = create_abort_controller()
+    var sig = gp(ac, "signal")
+    var r1 = await_p_adv(fire_error(ctx, ag.share(), "mock", mk_failure("rl", "RATE_LIMIT", JsVal.of_undefined()), policy.share(), sig.share(), 1, 1, mk_cb("ds_default", JsVal.of_undefined())), 10.0d)
+    var r2 = await_p_adv(fire_error(ctx, ag.share(), "mock", mk_failure("er", "EMPTY_RESPONSE", JsVal.of_undefined()), policy.share(), sig.share(), 1, 1, mk_cb("ds_default", JsVal.of_undefined())), 10.0d)
+    var r3 = await_p_adv(fire_error(ctx, ag.share(), "mock", mk_failure("rl2", "RATE_LIMIT", JsVal.of_undefined()), policy.share(), sig.share(), 1, 1, mk_cb("ds_default", JsVal.of_undefined())), 10.0d)
+    var evs1 = events_of_two(sess.share(), "llm/retry", "llm/retry-started")
+    var r1_id = gp(gp(evs1.arr_get(0), "data"), "retryId").as_str()
+    var r2_id = gp(gp(evs1.arr_get(2), "data"), "retryId").as_str()
+    var f1 = JsVal.of_object()
+    f1.set_str("r1Kind", gp(r1, "kind"))
+    f1.set_str("r2Kind", gp(r2, "kind"))
+    f1.set_str("r3Kind", gp(r3, "kind"))
+    f1.set_str("eventCount", JsVal.of_int(evs1.arr_len()))
+    f1.set_str("sameRetryId", JsVal.of_bool(r1_id != "" && r1_id == r2_id))
+    f1.set_str("hasMaxRetriesField", JsVal.of_bool(gp(gp(evs1.arr_get(0), "data"), "maxRetries").tag() != TAG_UNDEFINED))
+    emit_trace(c, 1, "normal_budget_and_same_retry_id", f1)
+
+    var ss_d = JsVal.of_object()
+    ss_d.set_str("turn", JsVal.of_int(1))
+    ss_d.set_str("step", JsVal.of_int(2))
+    var _sa = call_2(gp(sess.share(), "append"), sess.share(), JsVal.of_str("step/start"), ss_d)
+    var r_non = await_p(fire_error(ctx, ag.share(), "mock", mk_failure("auth", "AUTH_ERROR", JsVal.of_undefined()), policy.share(), sig.share(), 1, 2, mk_cb("ds_default", JsVal.of_undefined())))
+    var r_over = await_p(fire_error(ctx, ag.share(), "mock", mk_failure("rl", "RATE_LIMIT", JsVal.of_int(101)), policy.share(), sig.share(), 1, 2, mk_cb("ds_default", JsVal.of_undefined())))
+    var p_ok = fire_error(ctx, ag, "mock", mk_failure("rl", "RATE_LIMIT", JsVal.of_int(5)), policy, sig, 1, 2, mk_cb("ds_default", JsVal.of_undefined()))
+    drain_all()
+    timeout_advance_ms(5.0d)
+    var r_ok = await_p(p_ok)
+    var rs = events_of(sess, "llm/retry")
+    var last_r = rs.arr_get(rs.arr_len() - 1)
+    var f2 = JsVal.of_object()
+    f2.set_str("nonRetryableKind", gp(r_non, "kind"))
+    f2.set_str("overCapKind", gp(r_over, "kind"))
+    f2.set_str("boundedKind", gp(r_ok, "kind"))
+    f2.set_str("boundedDelayMs", gp(gp(last_r, "data"), "delayMs"))
+    emit_trace(c, 2, "normal_non_retryable_and_retry_after", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_always_mode_downstream_delegation_and_over_cap() void {
+    var c = "case_3_v03_always_mode_downstream_delegation_and_over_cap"
+    var ctx = Context.new()
+    create_base(ctx)
+    var wbox = JsVal.of_object()
+    wbox.set_str("count", JsVal.of_int(0))
+    var lg = gp(ctx.js_val.share(), "logger")
+    var _sw = proxy_set(lg.share(), JsKey.str("warn"), mk_cb("warn_count", wbox.share()), lg)
+    var _fib = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), create_llm_retry_plugin(), JsVal.of_object())
+    drain_all()
+    var ag = make_agent(ctx, "s-c3")
+    var sess = gp(ag.share(), "session")
+
+    var bo = JsVal.of_object()
+    bo.set_str("initialDelayMs", JsVal.of_int(1))
+    bo.set_str("maxDelayMs", JsVal.of_int(100))
+    bo.set_str("jitterRatio", JsVal.of_int(0))
+    var pcfg = JsVal.of_object()
+    pcfg.set_str("mode", JsVal.of_str("always"))
+    pcfg.set_str("backoff", bo)
+    var policy = resolve_retry_policy(pcfg, "test")
+
+    var ac = create_abort_controller()
+    var sig = gp(ac, "signal")
+    var r_down = await_p_adv(fire_error(ctx, ag.share(), "mock", mk_failure("e", "X", JsVal.of_undefined()), policy.share(), sig.share(), 1, 1, mk_cb("ds_retry", JsVal.of_undefined())), 20.0d)
+    var cnt_after_down = count_events_of(sess.share(), "llm/retry")
+    var r_warn = await_p_adv(fire_error(ctx, ag.share(), "mock", mk_failure("e2", "X", JsVal.of_undefined()), policy.share(), sig.share(), 1, 1, mk_cb("ds_throw", JsVal.of_undefined())), 20.0d)
+    var evs_a = events_of(sess.share(), "llm/retry")
+    var last_a = evs_a.arr_get(evs_a.arr_len() - 1)
+    var f1 = JsVal.of_object()
+    f1.set_str("downstreamKind", gp(r_down, "kind"))
+    f1.set_str("retryEventsAfterDownstream", JsVal.of_int(cnt_after_down))
+    f1.set_str("fallbackKind", gp(r_warn, "kind"))
+    f1.set_str("warnCount", gp(wbox, "count"))
+    f1.set_str("hasMaxRetriesField", JsVal.of_bool(gp(gp(last_a, "data"), "maxRetries").tag() != TAG_UNDEFINED))
+    emit_trace(c, 1, "always_downstream_and_error_fallback", f1)
+
+    var r_o1 = await_p_adv(fire_error(ctx, ag.share(), "mock", mk_failure("e3", "X", JsVal.of_int(500)), policy.share(), sig.share(), 1, 1, mk_cb("ds_default", JsVal.of_undefined())), 20.0d)
+    var r_o2 = await_p_adv(fire_error(ctx, ag, "mock", mk_failure("e4", "X", JsVal.of_int(500)), policy, sig, 1, 1, mk_cb("ds_default", JsVal.of_undefined())), 20.0d)
+    var evs_b = events_of(sess, "llm/retry")
+    var last_b = evs_b.arr_get(evs_b.arr_len() - 1)
+    var f2 = JsVal.of_object()
+    f2.set_str("over1Kind", gp(r_o1, "kind"))
+    f2.set_str("over2Kind", gp(r_o2, "kind"))
+    f2.set_str("retryCount", JsVal.of_int(evs_b.arr_len()))
+    f2.set_str("lastDelayMs", gp(gp(last_b, "data"), "delayMs"))
+    emit_trace(c, 2, "always_over_cap_and_unbounded", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_cancellation_and_plugin_disposal_drain() void {
+    var c = "case_4_v04_cancellation_and_plugin_disposal_drain"
+    var ctx = Context.new()
+    create_base(ctx)
+    var fiber = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), create_llm_retry_plugin(), JsVal.of_object())
+    drain_all()
+    var ag = make_agent(ctx, "s-c4")
+    var sess = gp(ag.share(), "session")
+
+    var bo = JsVal.of_object()
+    bo.set_str("initialDelayMs", JsVal.of_int(5000))
+    bo.set_str("maxDelayMs", JsVal.of_int(5000))
+    bo.set_str("jitterRatio", JsVal.of_int(0))
+    var codes = JsVal.of_array()
+    codes.arr_push(JsVal.of_str("RATE_LIMIT"))
+    var pcfg = JsVal.of_object()
+    pcfg.set_str("mode", JsVal.of_str("normal"))
+    pcfg.set_str("maxRetries", JsVal.of_int(2))
+    pcfg.set_str("retryableCodes", codes)
+    pcfg.set_str("backoff", bo)
+    var policy = resolve_retry_policy(pcfg, "test")
+
+    var pre_ac = create_abort_controller()
+    var _pa = call_1(gp(pre_ac.share(), "abort"), pre_ac.share(), new_error_with_stack("already", ""))
+    var r_pre = await_p(fire_error(ctx, ag.share(), "mock", mk_failure("rl", "RATE_LIMIT", JsVal.of_undefined()), policy.share(), gp(pre_ac, "signal"), 1, 1, mk_cb("ds_default", JsVal.of_undefined())))
+    var pre_events = count_events_of(sess.share(), "llm/retry")
+
+    var ac = create_abort_controller()
+    var p_turn = fire_error(ctx, ag.share(), "mock", mk_failure("rl", "RATE_LIMIT", JsVal.of_undefined()), policy.share(), gp(ac.share(), "signal"), 1, 1, mk_cb("ds_default", JsVal.of_undefined()))
+    drain_all()
+    var _ca = call_1(gp(ac.share(), "abort"), ac, new_error_with_stack("cancel", ""))
+    var r_abort = await_p(p_turn)
+    var f1 = JsVal.of_object()
+    f1.set_str("preAbortedUndef", JsVal.of_bool(r_pre.tag() == TAG_UNDEFINED))
+    f1.set_str("preEvents", JsVal.of_int(pre_events))
+    f1.set_str("abortUndef", JsVal.of_bool(r_abort.tag() == TAG_UNDEFINED))
+    f1.set_str("retryCount", JsVal.of_int(count_events_of(sess.share(), "llm/retry")))
+    f1.set_str("startedCount", JsVal.of_int(count_events_of(sess.share(), "llm/retry-started")))
+    emit_trace(c, 1, "pre_aborted_and_turn_abort_during_backoff", f1)
+
+    var ss_d = JsVal.of_object()
+    ss_d.set_str("turn", JsVal.of_int(1))
+    ss_d.set_str("step", JsVal.of_int(2))
+    var _sa = call_2(gp(sess.share(), "append"), sess.share(), JsVal.of_str("step/start"), ss_d)
+    var ac2 = create_abort_controller()
+    var p_disp = fire_error(ctx, ag, "mock", mk_failure("rl", "RATE_LIMIT", JsVal.of_undefined()), policy, gp(ac2, "signal"), 1, 2, mk_cb("ds_default", JsVal.of_undefined()))
+    drain_all()
+    var _df = await_p(call_0(gp(fiber.share(), "dispose"), fiber))
+    var r_disp = await_p(p_disp)
+    var f2 = JsVal.of_object()
+    f2.set_str("dispUndef", JsVal.of_bool(r_disp.tag() == TAG_UNDEFINED))
+    f2.set_str("retryCount", JsVal.of_int(count_events_of(sess.share(), "llm/retry")))
+    f2.set_str("startedCount", JsVal.of_int(count_events_of(sess, "llm/retry-started")))
+    emit_trace(c, 2, "plugin_dispose_aborts_and_drains", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_config_validation_and_projection_idempotence()
+    case_2_v02_normal_retry_backoff_budget_and_retry_after()
+    case_3_v03_always_mode_downstream_delegation_and_over_cap()
+    case_4_v04_cancellation_and_plugin_disposal_drain()
+    say("ALL_SPEC_PASS|4")
+    return 0
+}
