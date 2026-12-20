@@ -25,6 +25,7 @@ use dsh_llm.index.reasoning_effort_id
 
 // Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
 const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
 const TAG_INT int = 3
 const TAG_STR int = 4
 const TAG_OBJECT int = 6
@@ -44,7 +45,7 @@ fn adm_state_sym() JsSymbol {
 
 fn adm_gp(obj JsVal, key Str) JsVal {
     var t = obj.tag()
-    if t == TAG_UNDEFINED || t == 1 {
+    if t == TAG_UNDEFINED || t == TAG_NULL {
         return JsVal.of_undefined()
     }
     return proxy_get(obj.share(), JsKey.str(key), obj)
@@ -87,7 +88,11 @@ fn adm_read_volatile(ref JsVal) JsVal {
 }
 
 fn adm_get_state(self_obj JsVal) JsVal {
-    var sid_v = self_obj.prop_own_value(JsKey.sym(adm_state_sym()))
+    var t = self_obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    var sid_v = proxy_get(self_obj.share(), JsKey.sym(adm_state_sym()), self_obj)
     if sid_v.tag() == TAG_INT {
         var sid = sid_v.as_int()
         if sid >= 0 && sid < _adm_states.len() {
@@ -133,28 +138,47 @@ fn adm_current_selection(st JsVal) JsVal {
 }
 
 fn adm_save_selection(self_obj JsVal, st JsVal, next JsVal) JsVal {
-    var owner = adm_gp(st.share(), "ownerContext")
-    var owner_fib = adm_gp(owner, "fiber")
-    var entry = adm_gp(owner_fib, "entry")
-    if entry.tag() == TAG_UNDEFINED {
-        return promise_resolve(JsVal.of_undefined())
-    }
-    var ctx_js = adm_gp(self_obj, "ctx")
-    var get_fn = adm_gp(ctx_js.share(), "get")
-    if get_fn.tag() != TAG_FUNC {
-        return promise_resolve(JsVal.of_undefined())
-    }
-    var editor = adm_call_1(get_fn, ctx_js, JsVal.of_str("configEditor"))
-    if editor.tag() == TAG_UNDEFINED {
-        return promise_resolve(JsVal.of_undefined())
-    }
-    // Snapshot selection fields immediately before queueing so caller mutations cannot leak.
+    var prep_threw = false
+    var prep_err = JsVal.of_undefined()
+    var entry = JsVal.of_undefined()
+    var editor = JsVal.of_undefined()
     var config = JsVal.of_object()
-    config.set_str("provider", adm_gp(next.share(), "provider"))
-    config.set_str("model", adm_gp(next.share(), "model"))
-    var re = adm_gp(next, "reasoningEffort")
-    if re.tag() != TAG_UNDEFINED {
-        config.set_str("reasoningEffort", adm_as_str_val(re))
+    var early_ret = false
+    try {
+        var owner = adm_gp(st.share(), "ownerContext")
+        var owner_fib = adm_gp(owner, "fiber")
+        entry = adm_gp(owner_fib, "entry")
+        if entry.tag() == TAG_UNDEFINED {
+            early_ret = true
+        } else {
+            var ctx_js = adm_gp(self_obj, "ctx")
+            var get_fn = adm_gp(ctx_js.share(), "get")
+            if get_fn.tag() != TAG_FUNC {
+                early_ret = true
+            } else {
+                editor = adm_call_1(get_fn, ctx_js, JsVal.of_str("configEditor"))
+                if editor.tag() == TAG_UNDEFINED {
+                    early_ret = true
+                } else {
+                    // Snapshot selection fields immediately before queueing so caller mutations cannot leak.
+                    config.set_str("provider", adm_gp(next.share(), "provider"))
+                    config.set_str("model", adm_gp(next.share(), "model"))
+                    var re = adm_gp(next, "reasoningEffort")
+                    if re.tag() != TAG_UNDEFINED {
+                        config.set_str("reasoningEffort", adm_as_str_val(re))
+                    }
+                }
+            }
+        }
+    } catch m {
+        prep_threw = true
+        prep_err = take_thrown_val(m)
+    }
+    if prep_threw {
+        return promise_reject(prep_err)
+    }
+    if early_ret {
+        return promise_resolve(JsVal.of_undefined())
     }
 
     var job = JsVal.of_object()
@@ -174,9 +198,9 @@ fn adm_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         var ctx_js = adm_arg(args, 0)
         var cfg = adm_arg(args, 1)
         var rid = 0
-        var fib_js = adm_gp(ctx_js.share(), "fiber")
-        if fib_js.tag() == TAG_OBJECT {
-            var rv = fib_js.prop_own_value(JsKey.str("root_id"))
+        var refl = adm_gp(ctx_js.share(), "reflect")
+        if refl.tag() == TAG_OBJECT {
+            var rv = adm_gp(refl, "_root_id")
             if rv.tag() == TAG_INT {
                 rid = rv.as_int()
             }

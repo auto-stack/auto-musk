@@ -117,9 +117,10 @@ async function case3(): Promise<void> {
   })
 
   await svc.saveSelection({ provider: 'test', model: 'next', reasoningEffort: ReasoningEffortId('high') })
-  const afterSet = svc.currentSelection()
-  await svc.saveSelection({ provider: 'test', model: 'final' })
-  const afterClear = svc.currentSelection()
+  const proxied = ctx.get('agentDefaultModel')!
+  const afterSet = proxied.currentSelection()
+  await proxied.saveSelection({ provider: 'test', model: 'final' })
+  const afterClear = proxied.currentSelection()
   await sFib.dispose()
   await ctx.fiber.dispose()
   trace(c, 2, 'persist_and_clear', {
