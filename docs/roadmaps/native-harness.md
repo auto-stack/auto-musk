@@ -175,6 +175,12 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-070](../plans/archived/070-dsh-chunked-list.md) · `@deepseek-ai/dsh-chunked-list` 持久化分块追加列表与严格校验（整包闭合 1/1） | `packages/util/chunked-list/src/index.ts`（1/1 闭合；`scc_deferred_sources = []`；前置 `010`, `022`, `027`） | `CHUNK_CAPACITY=64`、`appendChunkedList`（不可变拷贝/滚转共享）、`iterateChunkedList`（保序保留 `undefined` 与引用）、`chunkedListSchema`（严格键/长度 `1..64`/递归 `previous`/`parse` & `safeParse`）与 `chunked-list.spec.ts` `12/12` 全绿 | 已完成（[交付报告](../reports/070-dsh-chunked-list.md) · [复审](../reviews/070-dsh-chunked-list.md) · [index](../../upstream/maps/packages/util/chunked-list/src/index.toml)） |
 | [PLAN-071](../plans/archived/071-dsh-storage-domain.md) · `@deepseek-ai/dsh-storage-domain` 领域数据形态、校验与写入链（整包闭合 5/5） | `packages/storage/storage-domain/src/{error,events,spec,domain,index}.ts`（5/5 闭合；`scc_deferred_sources = []`；前置 `010`, `022`, `027`, `068`） | `DomainError`（5 错误码 + `cause`/`detail`）/`defineDomain`/`domainTable`/`descriptorOf`/`DomainImpl`（写入链串行、`unknown-state` 隔离、`close()` 排空、`deleteMany` 去重、代理守卫、`domain/changed` 异常隔离）/`DomainFacility`（路由、`backup-and-skip`、预留清理、`closeAll()` 快照）与 `domain.spec.ts` `32/32` 全绿 | 已完成（[交付报告](../reports/071-dsh-storage-domain.md) · [复审](../reviews/071-dsh-storage-domain.md) · [index](../../upstream/maps/packages/storage/storage-domain/src/index.toml) / [domain](../../upstream/maps/packages/storage/storage-domain/src/domain.toml) / [spec](../../upstream/maps/packages/storage/storage-domain/src/spec.toml) / [error](../../upstream/maps/packages/storage/storage-domain/src/error.toml) / [events](../../upstream/maps/packages/storage/storage-domain/src/events.toml)） |
 
+### R4-F · 交互审批与附件能力
+
+| 计划 | 范围 | 签收条件 | 草案状态 |
+|---|---|---|---|
+| [PLAN-072](../plans/archived/072-dsh-user-approval.md) · `@deepseek-ai/dsh-user-approval` 审批能力服务、策略投影与取消竞速（整包闭合 2/2） | `packages/interaction/user-approval/src/{types,index}.ts`（2/2 闭合；`scc_deferred_sources = []`；前置 `010`, `022`, `027`, `043`, `048`, `049`, `052`, `053`, `056`） | `ApprovalRequestId`/`APPROVAL_POLICIES`/`setApprovalPolicy`/`ApprovalService`（`approvalState` 投影、`approval:policy` 上下文、`setPolicy` 切换通知与幂等、`request` 回合守卫与审计配对、`decide` 预取消/`never` 短路/异常收敛/作用域分派/`AbortSignal` 竞速清理）与 2 份 Vitest `41/41` 全绿 | 已完成（[交付报告](../reports/072-dsh-user-approval.md) · [复审](../reviews/072-dsh-user-approval.md) · [index](../../upstream/maps/packages/interaction/user-approval/src/index.toml) / [types](../../upstream/maps/packages/interaction/user-approval/src/types.toml)） |
+
 ## 依赖驱动的后续批次
 
 以下是后续阶段。以 023、027 及 R3-A 的依赖清单、实际消费者与未验用例确定下批范围，再分配编号。

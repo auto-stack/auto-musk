@@ -1,6 +1,6 @@
 # PLAN-072 · `@deepseek-ai/dsh-user-approval` 审批能力服务、策略投影与取消竞速（整包闭合 2/2）
 
-- **状态**：进行中
+- **状态**：已完成
 - **包名**：`@deepseek-ai/dsh-user-approval`（闭合 `2/2` 源文件；`scc_deferred_sources = []`；解锁 111 个下游包）
 - **冻结上游**：`D:/github/deepseek-harness` tag `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）
 - **前置计划**：`PLAN-010`, `PLAN-022`, `PLAN-027`, `PLAN-043`, `PLAN-048`, `PLAN-049`, `PLAN-052`, `PLAN-053`, `PLAN-056`
