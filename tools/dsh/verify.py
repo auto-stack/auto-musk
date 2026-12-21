@@ -3565,6 +3565,66 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_4_v04_command_attachments_and_receipts", (1, 2)),
         ),
     ),
+    "075": PlanSpec(
+        plan_id="075",
+        lock_key="075",
+        map_rel="upstream/maps/packages/workspace/workspace/src/index.toml",
+        target_module="index",
+        target_rel="packages/workspace/workspace/src/index.at",
+        test_rel="packages/workspace/workspace/tests/workspace.spec.at",
+        upstream_filter="@deepseek-ai/dsh-workspace...",
+        upstream_spec_rel="packages/workspace/workspace/tests/workspace.spec.ts",
+        tsconfig_pkg_name="@deepseek-ai/dsh-workspace",
+        tsconfig_expected_path="./packages/workspace/workspace/src",
+        vitest_exclude_names=(
+            (
+                "bootstraps once from list headers only, in workspace/session createdAt order",
+                "creates newest-first and idempotently reuses a canonical path without retitling",
+                "titles the Workspace after the requested directory when that path is a symlink",
+            )
+            if sys.platform == "win32"
+            else ()
+        ),
+        expected_vitest_count=81 if sys.platform == "win32" else 84,
+        expected_vitest_pending=3 if sys.platform == "win32" else 0,
+        expected_vitest_total_count=84,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("dsh_brand", "packages/util/brand"),
+            ("util_crypto", "packages/util/crypto"),
+            ("dsh_storage", "packages/storage/storage"),
+            ("dsh_storage_domain", "packages/storage/storage-domain"),
+            ("dsh_workspace", "packages/workspace/workspace"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/workspace.ts",
+        type_probe_rel="tools/dsh/probes/workspace-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-brand...",
+            "@deepseek-ai/dsh-util-crypto...",
+            "@deepseek-ai/dsh-storage...",
+            "@deepseek-ai/dsh-storage-domain...",
+            "@deepseek-ai/dsh-workspace...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_node_types=True,
+        ts_typeprobe_exact_optional=False,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_paths_and_status", (1, 2)),
+            ("case_2_v02_bootstrap_create_order_and_delete", (1, 2)),
+            ("case_3_v03_sessions_and_default_workspace", (1, 2)),
+            ("case_4_v04_archive_pin_and_recovery", (1, 2)),
+        ),
+    ),
 }
 
 

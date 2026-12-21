@@ -1,0 +1,262 @@
+// Pure Auto `@deepseek-ai/dsh-workspace/spec` mirrored from
+// `packages/workspace/workspace/src/spec.ts`
+// (blob 9bd792258ae984bc48fefb5c6872846d0aede512) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// File renamed from `spec.ts` -> `workspace_spec.at` because `spec` is an Auto keyword.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use dsh_brand.index.brand_string
+use dsh_storage_domain.index.define_domain
+use dsh_storage_domain.index.domain_table
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+
+/// Public structural carrier for `WorkspaceRecord`.
+pub type WorkspaceRecord {
+    pub raw JsVal
+}
+
+/// Public structural carrier for `WorkspaceDomainState`.
+pub type WorkspaceDomainState {
+    pub raw JsVal
+}
+
+var _ws_record_schema_box List<JsVal> = List<JsVal>.new()
+var _ws_state_schema_box List<JsVal> = List<JsVal>.new()
+var _ws_domain_def_box List<JsVal> = List<JsVal>.new()
+
+fn wsp_gp(obj JsVal, key Str) JsVal {
+    if obj.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wsp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn wsp_fail_issue(msg Str) JsVal {
+    var issue = JsVal.of_object()
+    issue.set_str("message", JsVal.of_str(msg))
+    var issues = JsVal.of_array()
+    issues.arr_push(issue)
+    var out = JsVal.of_object()
+    out.set_str("success", JsVal.of_bool(false))
+    var err = JsVal.of_object()
+    err.set_str("issues", issues)
+    out.set_str("error", err)
+    return out
+}
+
+fn wsp_ok(val JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("success", JsVal.of_bool(true))
+    out.set_str("data", val)
+    return out
+}
+
+fn wsp_parse_str_array(val JsVal, label Str) JsVal {
+    var t = val.tag()
+    if t != TAG_ARRAY && t != TAG_FROZEN_ARRAY {
+        return wsp_fail_issue(label + " must be an array")
+    }
+    var out = JsVal.of_array()
+    var i = 0
+    while i < val.arr_len() {
+        var el = val.arr_get(i)
+        if el.tag() != TAG_STR {
+            return wsp_fail_issue(label + " entries must be strings")
+        }
+        out.arr_push(JsVal.of_str(brand_string(el.as_str())))
+        i = i + 1
+    }
+    return wsp_ok(out)
+}
+
+fn wsp_safe_parse_record(val JsVal) JsVal {
+    if val.tag() != TAG_OBJECT {
+        return wsp_fail_issue("workspace record must be an object")
+    }
+    var path_v = wsp_gp(val.share(), "path")
+    if path_v.tag() != TAG_STR { return wsp_fail_issue("path must be a string") }
+    var title_v = wsp_gp(val.share(), "title")
+    if title_v.tag() != TAG_STR { return wsp_fail_issue("title must be a string") }
+    var sids_res = wsp_parse_str_array(wsp_gp(val.share(), "sessionIds"), "sessionIds")
+    if !(wsp_gp(sids_res.share(), "success").as_bool()) {
+        return sids_res
+    }
+    var ca_v = wsp_gp(val.share(), "createdAt")
+    if ca_v.tag() != TAG_STR { return wsp_fail_issue("createdAt must be a string") }
+    var ua_v = wsp_gp(val, "updatedAt")
+    if ua_v.tag() != TAG_STR { return wsp_fail_issue("updatedAt must be a string") }
+    var out = JsVal.of_object()
+    out.set_str("path", path_v)
+    out.set_str("title", title_v)
+    out.set_str("sessionIds", wsp_gp(sids_res, "data"))
+    out.set_str("createdAt", ca_v)
+    out.set_str("updatedAt", ua_v)
+    return wsp_ok(out)
+}
+
+fn wsp_safe_parse_state(val JsVal) JsVal {
+    if val.tag() != TAG_OBJECT {
+        return wsp_fail_issue("workspace domain state must be an object")
+    }
+    var init_v = wsp_gp(val.share(), "initialized")
+    if init_v.tag() != TAG_BOOL { return wsp_fail_issue("initialized must be a boolean") }
+    var def_v = wsp_gp(val.share(), "defaultWorkspaceId")
+    if def_v.tag() != TAG_UNDEFINED && def_v.tag() != TAG_STR {
+        return wsp_fail_issue("defaultWorkspaceId must be a string")
+    }
+    var wids_res = wsp_parse_str_array(wsp_gp(val.share(), "workspaceIds"), "workspaceIds")
+    if !(wsp_gp(wids_res.share(), "success").as_bool()) {
+        return wids_res
+    }
+    var arch_v = wsp_gp(val.share(), "archivedSessionIds")
+    var arch_out = JsVal.of_array()
+    if arch_v.tag() != TAG_UNDEFINED {
+        var ar = wsp_parse_str_array(arch_v, "archivedSessionIds")
+        if !(wsp_gp(ar.share(), "success").as_bool()) { return ar }
+        arch_out = wsp_gp(ar, "data")
+    }
+    var pin_v = wsp_gp(val.share(), "pinnedSessionIds")
+    var pin_out = JsVal.of_array()
+    if pin_v.tag() != TAG_UNDEFINED {
+        var pr = wsp_parse_str_array(pin_v, "pinnedSessionIds")
+        if !(wsp_gp(pr.share(), "success").as_bool()) { return pr }
+        pin_out = wsp_gp(pr, "data")
+    }
+    var pm_v = wsp_gp(val, "pendingMutation")
+    var pm_out = JsVal.of_undefined()
+    if pm_v.tag() != TAG_UNDEFINED {
+        if pm_v.tag() != TAG_OBJECT {
+            return wsp_fail_issue("pendingMutation must be an object")
+        }
+        var op_v = wsp_gp(pm_v.share(), "operation")
+        if op_v.tag() != TAG_STR || (op_v.as_str() != "create" && op_v.as_str() != "delete") {
+            return wsp_fail_issue("pendingMutation.operation must be create or delete")
+        }
+        var wid_v = wsp_gp(pm_v, "workspaceId")
+        if wid_v.tag() != TAG_STR {
+            return wsp_fail_issue("pendingMutation.workspaceId must be a string")
+        }
+        pm_out = JsVal.of_object()
+        pm_out.set_str("operation", op_v)
+        pm_out.set_str("workspaceId", JsVal.of_str(brand_string(wid_v.as_str())))
+    }
+    var out = JsVal.of_object()
+    out.set_str("initialized", init_v)
+    if def_v.tag() == TAG_STR {
+        out.set_str("defaultWorkspaceId", JsVal.of_str(brand_string(def_v.as_str())))
+    }
+    out.set_str("workspaceIds", wsp_gp(wids_res, "data"))
+    out.set_str("archivedSessionIds", arch_out)
+    out.set_str("pinnedSessionIds", pin_out)
+    if pm_out.tag() != TAG_UNDEFINED {
+        out.set_str("pendingMutation", pm_out)
+    }
+    return wsp_ok(out)
+}
+
+fn wsp_dispatch(op Str, _state JsVal, _this JsVal, args List<JsVal>) JsVal {
+    var input = wsp_arg(args, 0)
+    if op == "rec_safe" {
+        return wsp_safe_parse_record(input)
+    }
+    if op == "rec_parse" {
+        var r = wsp_safe_parse_record(input)
+        if !(wsp_gp(r.share(), "success").as_bool()) {
+            throw_plain_error("Error", "Invalid workspace record")
+        }
+        return wsp_gp(r, "data")
+    }
+    if op == "st_safe" {
+        return wsp_safe_parse_state(input)
+    }
+    if op == "st_parse" {
+        var r = wsp_safe_parse_state(input)
+        if !(wsp_gp(r.share(), "success").as_bool()) {
+            throw_plain_error("Error", "Invalid workspace domain state")
+        }
+        return wsp_gp(r, "data")
+    }
+    return JsVal.of_undefined()
+}
+
+type WspCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return wsp_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WspCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn wsp_mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), WspCb { op: op, state: JsVal.of_undefined() })
+}
+
+/// Zod-equivalent schema for one stored workspace record (`workspaceRecord`).
+pub fn workspace_record_schema() JsVal {
+    if _ws_record_schema_box.len() == 0 {
+        var s = JsVal.of_object()
+        s.set_str("safeParse", wsp_mk_cb("rec_safe"))
+        s.set_str("parse", wsp_mk_cb("rec_parse"))
+        _ws_record_schema_box.push(s.move)
+    }
+    return _ws_record_schema_box.get(0).share()
+}
+
+/// Zod-equivalent schema for durable workspace registry state (`workspaceDomainState`).
+pub fn workspace_domain_state_schema() JsVal {
+    if _ws_state_schema_box.len() == 0 {
+        var s = JsVal.of_object()
+        s.set_str("safeParse", wsp_mk_cb("st_safe"))
+        s.set_str("parse", wsp_mk_cb("st_parse"))
+        _ws_state_schema_box.push(s.move)
+    }
+    return _ws_state_schema_box.get(0).share()
+}
+
+/// The workspace domain definition (`workspaceDomainSpec`).
+pub fn workspace_domain_spec() JsVal {
+    if _ws_domain_def_box.len() == 0 {
+        var initial = JsVal.of_object()
+        initial.set_str("initialized", JsVal.of_bool(false))
+        initial.set_str("workspaceIds", JsVal.of_array())
+        initial.set_str("archivedSessionIds", JsVal.of_array())
+        initial.set_str("pinnedSessionIds", JsVal.of_array())
+        var global_def = JsVal.of_object()
+        global_def.set_str("schema", workspace_domain_state_schema())
+        global_def.set_str("initial", initial)
+        var tables = JsVal.of_object()
+        tables.set_str("workspaces", domain_table(workspace_record_schema()))
+        var raw_def = JsVal.of_object()
+        raw_def.set_str("name", JsVal.of_str("workspace"))
+        raw_def.set_str("version", JsVal.of_int(2))
+        raw_def.set_str("global", global_def)
+        raw_def.set_str("tables", tables)
+        _ws_domain_def_box.push(define_domain(raw_def))
+    }
+    return _ws_domain_def_box.get(0).share()
+}

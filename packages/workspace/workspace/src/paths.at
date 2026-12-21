@@ -1,0 +1,615 @@
+// Pure Auto `@deepseek-ai/dsh-workspace/paths` mirrored from
+// `packages/workspace/workspace/src/paths.ts`
+// (blob 9d660471aa322126bb9cfd2d637ac88bb8d69a3c) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host filesystem calls (`fs/promises`: `realpath`, `stat`, `mkdir`) are abstracted
+// through pure-Auto injectable Host VFS state (zero native bindings, documented in
+// `upstream/maps/packages/workspace/workspace/src/paths.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.js_number_to_string
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.throw_plain_error
+
+// ============================================================================
+// Injectable pure-Auto Host VFS & clock state
+// ============================================================================
+
+var _ws_platform_box List<Str> = List<Str>.new()
+var _ws_clock_ms_box List<i64> = List<i64>.new()
+var _ws_dir_keys List<Str> = List<Str>.new()
+var _ws_file_keys List<Str> = List<Str>.new()
+var _ws_sym_keys List<Str> = List<Str>.new()
+var _ws_sym_dsts List<Str> = List<Str>.new()
+var _ws_err_keys List<Str> = List<Str>.new()
+var _ws_err_codes List<Str> = List<Str>.new()
+
+fn ws_platform() Str {
+    if _ws_platform_box.len() > 0 {
+        return _ws_platform_box.get(0).clone()
+    }
+    return "posix"
+}
+
+/// Reset injectable VFS state and platform (`posix` default) and clock.
+pub fn ws_fs_reset() void {
+    _ws_platform_box = List<Str>.new()
+    _ws_clock_ms_box = List<i64>.new()
+    _ws_dir_keys = List<Str>.new()
+    _ws_file_keys = List<Str>.new()
+    _ws_sym_keys = List<Str>.new()
+    _ws_sym_dsts = List<Str>.new()
+    _ws_err_keys = List<Str>.new()
+    _ws_err_codes = List<Str>.new()
+}
+
+/// Set active VFS platform (`"posix"` or `"win32"`).
+pub fn ws_fs_set_platform(plat Str) void {
+    _ws_platform_box = List<Str>.new()
+    _ws_platform_box.push(plat.clone())
+}
+
+/// Set deterministic wall clock in epoch milliseconds.
+pub fn ws_set_clock_ms(ms i64) void {
+    _ws_clock_ms_box = List<i64>.new()
+    _ws_clock_ms_box.push(ms)
+}
+
+fn ws_pad2(n int) Str {
+    var s = js_number_to_string(n.to(f64))
+    if s.len() == 1 { return "0" + s }
+    return s
+}
+
+fn ws_pad3(n int) Str {
+    var s = js_number_to_string(n.to(f64))
+    if s.len() == 1 { return "00" + s }
+    if s.len() == 2 { return "0" + s }
+    return s
+}
+
+fn ws_pad4(n int) Str {
+    var s = js_number_to_string(n.to(f64))
+    while s.len() < 4 {
+        s = "0" + s
+    }
+    return s
+}
+
+/// Format epoch milliseconds as exact UTC ISO-8601 (`YYYY-MM-DDTHH:mm:ss.sssZ`, Hinnant algorithm).
+pub fn ws_iso_from_ms(epoch_ms i64) Str {
+    var ms_rem = epoch_ms % 1000i64
+    var secs = epoch_ms / 1000i64
+    if ms_rem < 0i64 {
+        ms_rem = ms_rem + 1000i64
+        secs = secs - 1i64
+    }
+    var sec_of_day = secs % 86400i64
+    var days = secs / 86400i64
+    if sec_of_day < 0i64 {
+        sec_of_day = sec_of_day + 86400i64
+        days = days - 1i64
+    }
+    var z = days + 719468i64
+    var era = z / 146097i64
+    if z < 0i64 {
+        era = (z - 146096i64) / 146097i64
+    }
+    var doe = z - era * 146097i64
+    var yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    var y = yoe + era * 400i64
+    var doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    var mp = (5i64 * doy + 2i64) / 153i64
+    var d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    var m = mp + 3i64
+    if mp >= 10i64 {
+        m = mp - 9i64
+    }
+    if m <= 2i64 {
+        y = y + 1i64
+    }
+    var hour = (sec_of_day / 3600i64).to(int)
+    var minute = ((sec_of_day % 3600i64) / 60i64).to(int)
+    var second = (sec_of_day % 60i64).to(int)
+    return ws_pad4(y.to(int)) + "-" + ws_pad2(m.to(int)) + "-" + ws_pad2(d.to(int)) + "T" + ws_pad2(hour) + ":" + ws_pad2(minute) + ":" + ws_pad2(second) + "." + ws_pad3(ms_rem.to(int)) + "Z"
+}
+
+/// Current ISO-8601 timestamp (advances deterministically if unset).
+pub fn ws_now_iso() Str {
+    if _ws_clock_ms_box.len() > 0 {
+        return ws_iso_from_ms(_ws_clock_ms_box.get(0))
+    }
+    return ws_iso_from_ms(1700000000000i64)
+}
+
+/// Compare two strings in UTF-16 code unit order (`a > b`).
+pub fn ws_str_gt(a Str, b Str) bool {
+    var na = a.len()
+    var nb = b.len()
+    var lim = na
+    if nb < lim { lim = nb }
+    var i = 0
+    while i < lim {
+        var ca = a.char_at(i).to_codepoint()
+        var cb = b.char_at(i).to_codepoint()
+        if ca != cb {
+            return ca > cb
+        }
+        i = i + 1
+    }
+    return na > nb
+}
+
+fn ws_is_ascii_alpha(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn ws_is_sep(cp int, plat Str) bool {
+    if plat == "win32" {
+        return cp == 47 || cp == 92
+    }
+    return cp == 47
+}
+
+fn ws_to_sep(p Str, plat Str) Str {
+    if plat != "win32" {
+        return p
+    }
+    var out = ""
+    var i = 0
+    while i < p.len() {
+        var cp = p.char_at(i).to_codepoint()
+        if cp == 47 {
+            out = out + "\\"
+        } else {
+            out = out + p.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ws_is_drive_abs(p Str) bool {
+    if p.len() < 3 {
+        return false
+    }
+    if !ws_is_ascii_alpha(p.char_at(0).to_codepoint()) {
+        return false
+    }
+    if p.char_at(1).to_codepoint() != 58 {
+        return false
+    }
+    var c2 = p.char_at(2).to_codepoint()
+    return c2 == 47 || c2 == 92
+}
+
+fn ws_unc_root_end(norm Str) int {
+    // Expect `\\server\share...`
+    if norm.len() < 5 {
+        return -1
+    }
+    if norm.char_at(0).to_codepoint() != 92 || norm.char_at(1).to_codepoint() != 92 {
+        return -1
+    }
+    var i = 2
+    if i < norm.len() && norm.char_at(i).to_codepoint() == 92 {
+        return -1
+    }
+    while i < norm.len() && norm.char_at(i).to_codepoint() != 92 {
+        i = i + 1
+    }
+    if i >= norm.len() {
+        return -1
+    }
+    i = i + 1
+    var share_start = i
+    while i < norm.len() && norm.char_at(i).to_codepoint() != 92 {
+        i = i + 1
+    }
+    if i == share_start {
+        return -1
+    }
+    return i
+}
+
+fn ws_win32_root_len(norm Str) int {
+    if ws_is_drive_abs(norm.clone()) {
+        return 3
+    }
+    var ue = ws_unc_root_end(norm)
+    if ue > 0 {
+        return ue
+    }
+    return 0
+}
+
+/// Check whether a path names one fixed Host location (`fullyQualifiedWorkspacePath`).
+pub fn fully_qualified_workspace_path(path Str, platform Str) bool {
+    var plat = platform
+    if plat.len() == 0 {
+        plat = ws_platform()
+    }
+    if plat != "win32" {
+        return path.len() > 0 && path.char_at(0).to_codepoint() == 47
+    }
+    var norm = ws_to_sep(path, "win32")
+    return ws_win32_root_len(norm) > 0
+}
+
+/// Derive a non-empty default title from a canonical Workspace path (`defaultWorkspaceTitle`).
+pub fn default_workspace_title(path Str, platform Str) Str {
+    var plat = platform
+    if plat.len() == 0 {
+        plat = ws_platform()
+    }
+    if plat != "win32" {
+        var n = path.len()
+        while n > 1 && path.char_at(n - 1).to_codepoint() == 47 {
+            n = n - 1
+        }
+        if n == 1 && path.char_at(0).to_codepoint() == 47 {
+            return "/"
+        }
+        var trimmed = path.slice(0, n).to(Str)
+        var pos = trimmed.len() - 1
+        while pos >= 0 && trimmed.char_at(pos).to_codepoint() != 47 {
+            pos = pos - 1
+        }
+        var base = trimmed.slice(pos + 1, trimmed.len()).to(Str)
+        if base.len() > 0 {
+            return base
+        }
+        return "/"
+    }
+    var norm = ws_to_sep(path, "win32")
+    var rlen = ws_win32_root_len(norm.clone())
+    var n = norm.len()
+    while n > rlen && norm.char_at(n - 1).to_codepoint() == 92 {
+        n = n - 1
+    }
+    if rlen > 0 && n <= rlen {
+        var root = norm.slice(0, rlen).to(Str)
+        if ws_is_drive_abs(root.clone()) {
+            return root
+        }
+        // UNC root `\\server\share` -> basename is `share`
+        var pos = root.len() - 1
+        while pos >= 0 && root.char_at(pos).to_codepoint() != 92 {
+            pos = pos - 1
+        }
+        var share = root.slice(pos + 1, root.len()).to(Str)
+        if share.len() > 0 {
+            return share
+        }
+        return root
+    }
+    var trimmed = norm.slice(0, n).to(Str)
+    var pos = trimmed.len() - 1
+    while pos >= 0 && trimmed.char_at(pos).to_codepoint() != 92 {
+        pos = pos - 1
+    }
+    var base = trimmed.slice(pos + 1, trimmed.len()).to(Str)
+    if base.len() > 0 {
+        return base
+    }
+    return trimmed
+}
+
+fn ws_lexical_normalize(path Str, plat Str) Str {
+    if plat == "win32" {
+        var norm = ws_to_sep(path, "win32")
+        var rlen = ws_win32_root_len(norm.clone())
+        var root = norm.slice(0, rlen).to(Str)
+        var rest = norm.slice(rlen, norm.len()).to(Str)
+        var segs = List<Str>.new()
+        var start = 0
+        var i = 0
+        while i <= rest.len() {
+            var at_end = i == rest.len()
+            var is_s = false
+            if !at_end { is_s = rest.char_at(i).to_codepoint() == 92 }
+            if at_end || is_s {
+                if i > start {
+                    var seg = rest.slice(start, i).to(Str)
+                    if seg == ".." {
+                        if segs.len() > 0 {
+                            segs = ws_without_at(segs, segs.len() - 1)
+                        }
+                    } else if seg != "." {
+                        segs.push(seg.move)
+                    }
+                }
+                start = i + 1
+            }
+            i = i + 1
+        }
+        var out = root
+        var k = 0
+        while k < segs.len() {
+            if k > 0 || out.char_at(out.len() - 1).to_codepoint() != 92 {
+                out = out + "\\"
+            }
+            out = out + segs.get(k).clone()
+            k = k + 1
+        }
+        return out
+    }
+    var segs = List<Str>.new()
+    var start = 0
+    var i = 0
+    while i <= path.len() {
+        var at_end = i == path.len()
+        var is_s = false
+        if !at_end { is_s = path.char_at(i).to_codepoint() == 47 }
+        if at_end || is_s {
+            if i > start {
+                var seg = path.slice(start, i).to(Str)
+                if seg == ".." {
+                    if segs.len() > 0 {
+                        segs = ws_without_at(segs, segs.len() - 1)
+                    }
+                } else if seg != "." {
+                    segs.push(seg.move)
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if segs.len() == 0 {
+        return "/"
+    }
+    var out = ""
+    var k = 0
+    while k < segs.len() {
+        out = out + "/" + segs.get(k).clone()
+        k = k + 1
+    }
+    return out
+}
+
+fn ws_find_str(list List<Str>, key Str) int {
+    var i = 0
+    while i < list.len() {
+        if list.get(i) == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ws_without_at(list List<Str>, idx int) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    while i < list.len() {
+        if i != idx {
+            out.push(list.get(i).clone())
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ws_add_unique(list List<Str>, key Str) List<Str> {
+    var out = List<Str>.new()
+    var found = false
+    var i = 0
+    while i < list.len() {
+        var item = list.get(i).clone()
+        if item == key {
+            found = true
+        }
+        out.push(item.move)
+        i = i + 1
+    }
+    if !found {
+        out.push(key.clone())
+    }
+    return out
+}
+
+fn ws_errno_error(code Str, msg Str) JsVal {
+    var err = new_error_with_stack(msg, "")
+    var _dc = define_data_descriptor(err.share(), JsKey.str("code"), JsVal.of_str(code), true, true, true)
+    return err
+}
+
+/// Register a directory in the injectable Host VFS.
+pub fn ws_fs_add_dir(path Str) void {
+    var key = ws_lexical_normalize(path, ws_platform())
+    var fi = ws_find_str(_ws_file_keys, key.clone())
+    if fi >= 0 { _ws_file_keys = ws_without_at(_ws_file_keys, fi) }
+    _ws_dir_keys = ws_add_unique(_ws_dir_keys, key)
+}
+
+/// Register a regular file in the injectable Host VFS.
+pub fn ws_fs_add_file(path Str) void {
+    var key = ws_lexical_normalize(path, ws_platform())
+    var di = ws_find_str(_ws_dir_keys, key.clone())
+    if di >= 0 { _ws_dir_keys = ws_without_at(_ws_dir_keys, di) }
+    _ws_file_keys = ws_add_unique(_ws_file_keys, key)
+}
+
+/// Register a symlink `alias -> target` in the injectable Host VFS.
+pub fn ws_fs_add_symlink(alias_path Str, target Str) void {
+    var plat = ws_platform()
+    var ak = ws_lexical_normalize(alias_path, plat.clone())
+    var tk = ws_lexical_normalize(target, plat)
+    var idx = ws_find_str(_ws_sym_keys, ak.clone())
+    if idx >= 0 {
+        _ws_sym_dsts.set(idx, tk.move)
+    } else {
+        _ws_sym_keys.push(ak.move)
+        _ws_sym_dsts.push(tk.move)
+    }
+}
+
+/// Remove a directory, file, or symlink entry from the injectable Host VFS.
+pub fn ws_fs_remove(path Str) void {
+    var key = ws_lexical_normalize(path, ws_platform())
+    var di = ws_find_str(_ws_dir_keys, key.clone())
+    if di >= 0 { _ws_dir_keys = ws_without_at(_ws_dir_keys, di) }
+    var fi = ws_find_str(_ws_file_keys, key.clone())
+    if fi >= 0 { _ws_file_keys = ws_without_at(_ws_file_keys, fi) }
+    var si = ws_find_str(_ws_sym_keys, key)
+    if si >= 0 {
+        _ws_sym_keys = ws_without_at(_ws_sym_keys, si)
+        _ws_sym_dsts = ws_without_at(_ws_sym_dsts, si)
+    }
+}
+
+/// Inject a filesystem error code (e.g. `"EACCES"`) for a path.
+pub fn ws_fs_set_error(path Str, code Str) void {
+    var key = ws_lexical_normalize(path, ws_platform())
+    var idx = ws_find_str(_ws_err_keys, key.clone())
+    if idx >= 0 {
+        if code.len() == 0 {
+            _ws_err_keys = ws_without_at(_ws_err_keys, idx)
+            _ws_err_codes = ws_without_at(_ws_err_codes, idx)
+        } else {
+            _ws_err_codes.set(idx, code.clone())
+        }
+    } else if code.len() > 0 {
+        _ws_err_keys.push(key.move)
+        _ws_err_codes.push(code.clone())
+    }
+}
+
+fn ws_resolve_symlinks(raw_norm Str, plat Str) Str {
+    var cur = raw_norm
+    var hops = 0
+    while hops < 32 {
+        var ei = ws_find_str(_ws_err_keys, cur.clone())
+        if ei >= 0 {
+            return "__ERR__:" + _ws_err_codes.get(ei).clone() + ":" + cur
+        }
+        // Check exact symlink first, then symlink prefixes.
+        var exact = ws_find_str(_ws_sym_keys, cur.clone())
+        if exact >= 0 {
+            cur = ws_lexical_normalize(_ws_sym_dsts.get(exact).clone(), plat.clone())
+            hops = hops + 1
+            continue
+        }
+        var sep = "/"
+        if plat == "win32" { sep = "\\" }
+        var matched = false
+        var si = 0
+        while si < _ws_sym_keys.len() {
+            var sk = _ws_sym_keys.get(si).clone()
+            var prefix = sk + sep
+            if cur.len() > prefix.len() && cur.slice(0, prefix.len()).to(Str) == prefix {
+                var tail = cur.slice(prefix.len(), cur.len()).to(Str)
+                cur = ws_lexical_normalize(_ws_sym_dsts.get(si).clone() + sep + tail, plat.clone())
+                matched = true
+                break
+            }
+            si = si + 1
+        }
+        if !matched {
+            return cur
+        }
+        hops = hops + 1
+    }
+    return "__ERR__:ELOOP:" + raw_norm
+}
+
+fn ws_fs_realpath_sync(path Str) Str {
+    var plat = ws_platform()
+    var norm = ws_lexical_normalize(path, plat.clone())
+    var resolved = ws_resolve_symlinks(norm, plat)
+    if resolved.len() >= 8 && resolved.slice(0, 8).to(Str) == "__ERR__:" {
+        return resolved
+    }
+    if ws_find_str(_ws_dir_keys, resolved.clone()) >= 0 || ws_find_str(_ws_file_keys, resolved.clone()) >= 0 {
+        return resolved
+    }
+    return "__ERR__:ENOENT:" + path
+}
+
+fn ws_index_of_colon(s Str) int {
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == 58 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Async `mkdir(path, { recursive: true })` over injectable Host VFS.
+pub fn ws_fs_mkdir(path Str) JsVal {
+    var plat = ws_platform()
+    var norm = ws_lexical_normalize(path, plat.clone())
+    var ei = ws_find_str(_ws_err_keys, norm.clone())
+    if ei >= 0 {
+        var code = _ws_err_codes.get(ei).clone()
+        return promise_reject(ws_errno_error(code.clone(), code + ": mkdir '" + path + "'"))
+    }
+    if ws_find_str(_ws_file_keys, norm.clone()) >= 0 {
+        return promise_reject(ws_errno_error("EEXIST", "EEXIST: file already exists, mkdir '" + path + "'"))
+    }
+    var resolved = ws_resolve_symlinks(norm.clone(), plat)
+    if resolved.len() >= 8 && resolved.slice(0, 8).to(Str) == "__ERR__:" {
+        var rest = resolved.slice(8, resolved.len()).to(Str)
+        var colon = ws_index_of_colon(rest.clone())
+        var code = rest.slice(0, colon).to(Str)
+        return promise_reject(ws_errno_error(code.clone(), code + ": mkdir '" + path + "'"))
+    }
+    _ws_dir_keys = ws_add_unique(_ws_dir_keys, resolved)
+    return promise_resolve(JsVal.of_undefined())
+}
+
+/// Async `stat(path)` returning `{ isDirectory() }` over injectable Host VFS.
+pub fn ws_fs_stat(path Str) JsVal {
+    var resolved = ws_fs_realpath_sync(path.clone())
+    if resolved.len() >= 8 && resolved.slice(0, 8).to(Str) == "__ERR__:" {
+        var rest = resolved.slice(8, resolved.len()).to(Str)
+        var colon = ws_index_of_colon(rest.clone())
+        var code = rest.slice(0, colon).to(Str)
+        return promise_reject(ws_errno_error(code.clone(), code + ": stat '" + path + "'"))
+    }
+    var is_dir = ws_find_str(_ws_dir_keys, resolved) >= 0
+    var st = JsVal.of_object()
+    st.set_str("isDir", JsVal.of_bool(is_dir))
+    return promise_resolve(st)
+}
+
+/// Canonicalize a fully qualified directory path via VFS `realpath` (`realpathNormalize`).
+pub fn realpath_normalize(path Str) JsVal {
+    if !fully_qualified_workspace_path(path.clone(), "") {
+        var err = new_error_with_stack("Workspace path is not fully qualified: '" + path + "'", "")
+        var _dn = define_data_descriptor(err.share(), JsKey.str("name"), JsVal.of_str("TypeError"), true, false, true)
+        return promise_reject(err)
+    }
+    var resolved = ws_fs_realpath_sync(path.clone())
+    if resolved.len() >= 8 && resolved.slice(0, 8).to(Str) == "__ERR__:" {
+        var rest = resolved.slice(8, resolved.len()).to(Str)
+        var colon = ws_index_of_colon(rest.clone())
+        var code = rest.slice(0, colon).to(Str)
+        return promise_reject(ws_errno_error(code.clone(), code + ": no such file or directory, realpath '" + path + "'"))
+    }
+    return promise_resolve(JsVal.of_str(resolved))
+}
+
+/// Check if an error carries `.code === "ENOENT"`.
+pub fn ws_is_enoent(err JsVal) bool {
+    if err.tag() != 6 {
+        return false
+    }
+    if err.find_own_entry_slot(JsKey.str("code")) < 0 {
+        return false
+    }
+    var code_v = err.get_str("code")
+    return code_v.tag() == 4 && code_v.as_str() == "ENOENT"
+}
+
+/// Throw helper for TypeError (`fullyQualifiedWorkspacePath` in `initializeDefault`).
+pub fn ws_throw_not_fq(path Str) void {
+    throw_plain_error("TypeError", "Workspace path is not fully qualified: '" + path + "'")
+}

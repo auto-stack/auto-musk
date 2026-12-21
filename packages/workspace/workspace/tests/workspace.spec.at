@@ -1,0 +1,681 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/workspace.ts` (PLAN-075).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.sym_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.define_property
+use dsh_workspace.index.WorkspaceRegistry
+use dsh_workspace.index.default_workspace_title
+use dsh_workspace.index.fully_qualified_workspace_path
+use dsh_workspace.index.realpath_normalize
+use dsh_workspace.index.workspace_domain_spec
+use dsh_workspace.index.workspace_id
+use dsh_workspace.index.ws_fs_add_dir
+use dsh_workspace.index.ws_fs_add_file
+use dsh_workspace.index.ws_fs_add_symlink
+use dsh_workspace.index.ws_fs_remove
+use dsh_workspace.index.ws_fs_reset
+use dsh_workspace.index.ws_fs_set_platform
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+const PROMISE_REJECTED int = 2
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            row.set_str(kn.clone(), gp(fields.share(), kn))
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn is_rejected(p JsVal) bool {
+    return promise_state(p) == PROMISE_REJECTED
+}
+
+fn await_val(p JsVal) JsVal {
+    drain_microtasks()
+    return promise_value(p)
+}
+
+fn err_name(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var n = gp(err, "name")
+        if n.tag() == TAG_STR { return n.as_str() }
+        return "Error"
+    }
+    return "non-error"
+}
+
+fn clone_val(v JsVal) JsVal {
+    var t = v.tag()
+    if t == 5 || t == 9 {
+        var out = JsVal.of_array()
+        var i = 0
+        while i < v.arr_len() {
+            out.arr_push(clone_val(v.arr_get(i)))
+            i = i + 1
+        }
+        return out
+    }
+    if t == TAG_OBJECT {
+        var out = JsVal.of_object()
+        var keys = v.own_keys()
+        var i = 0
+        while i < keys.len() {
+            if keys.get(i).kind == 0 {
+                var kn = keys.get(i).str_key.clone()
+                out.set_str(kn.clone(), clone_val(gp(v.share(), kn)))
+            }
+            i = i + 1
+        }
+        return out
+    }
+    return v
+}
+
+fn find_row(rows JsVal, key Str) int {
+    var i = 0
+    while i < rows.arr_len() {
+        if gp(rows.arr_get(i), "k").as_str() == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn make_mem_domain(init_global JsVal, init_rows JsVal) JsVal {
+    var st = JsVal.of_object()
+    if init_global.tag() == TAG_UNDEFINED {
+        var g = JsVal.of_object()
+        g.set_str("initialized", JsVal.of_bool(false))
+        g.set_str("workspaceIds", JsVal.of_array())
+        g.set_str("archivedSessionIds", JsVal.of_array())
+        g.set_str("pinnedSessionIds", JsVal.of_array())
+        st.set_str("global", g)
+    } else {
+        st.set_str("global", clone_val(init_global))
+    }
+    if init_rows.tag() == TAG_UNDEFINED {
+        st.set_str("rows", JsVal.of_array())
+    } else {
+        st.set_str("rows", init_rows)
+    }
+    var table = JsVal.of_object()
+    table.set_str("get", mk_cb("tbl_get", st.share()))
+    table.set_str("entries", mk_cb("tbl_entries", st.share()))
+    table.set_str("put", mk_cb("tbl_put", st.share()))
+    table.set_str("update", mk_cb("tbl_update", st.share()))
+    table.set_str("delete", mk_cb("tbl_delete", st.share()))
+    var global_h = JsVal.of_object()
+    global_h.set_str("get", mk_cb("glb_get", st.share()))
+    global_h.set_str("set", mk_cb("glb_set", st.share()))
+    var domain = JsVal.of_object()
+    domain.set_str("global", global_h)
+    domain.set_str("table", mk_cb("dom_table", table))
+    domain.set_str("close", mk_cb("dom_close", st.share()))
+    var facility = JsVal.of_object()
+    facility.set_str("open", mk_cb("fac_open", domain))
+    var out = JsVal.of_object()
+    out.set_str("facility", facility)
+    out.set_str("state", st)
+    return out
+}
+
+fn init_reg(reg JsVal) void {
+    var init_fn = proxy_get(reg.share(), JsKey.sym(sym_init()), reg.share())
+    var p = call_0(init_fn, reg)
+    drain_microtasks()
+    var _v = promise_value(p)
+}
+
+fn sp_dispatch(op Str, state JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "tbl_get" {
+        var rows = gp(state, "rows")
+        var idx = find_row(rows.share(), arg_at(args, 0).as_str())
+        if idx < 0 { return JsVal.of_undefined() }
+        return clone_val(gp(rows.arr_get(idx), "v"))
+    }
+    if op == "tbl_entries" {
+        var rows = gp(state, "rows")
+        var it_st = JsVal.of_object()
+        it_st.set_str("rows", rows)
+        it_st.set_str("idx", JsVal.of_int(0))
+        var it = JsVal.of_object()
+        it.set_str("next", mk_cb("tbl_iter_next", it_st))
+        var _si = define_property(it.share(), JsKey.sym(sym_iterator()), mk_cb("ret_self", it.share()))
+        return it
+    }
+    if op == "ret_self" {
+        return state
+    }
+    if op == "tbl_iter_next" {
+        var rows = gp(state.share(), "rows")
+        var idx = gp(state.share(), "idx").as_int()
+        if idx >= rows.arr_len() {
+            var d = JsVal.of_object()
+            d.set_str("done", JsVal.of_bool(true))
+            d.set_str("value", JsVal.of_undefined())
+            return d
+        }
+        state.set_str("idx", JsVal.of_int(idx + 1))
+        var row = rows.arr_get(idx)
+        var pair = JsVal.of_array()
+        pair.arr_push(gp(row.share(), "k"))
+        pair.arr_push(clone_val(gp(row, "v")))
+        var step = JsVal.of_object()
+        step.set_str("done", JsVal.of_bool(false))
+        step.set_str("value", pair)
+        return step
+    }
+    if op == "tbl_put" {
+        var rows = gp(state, "rows")
+        var k = arg_at(args, 0).as_str()
+        var v = clone_val(arg_at(args, 1))
+        var idx = find_row(rows.share(), k.clone())
+        if idx >= 0 {
+            rows.arr_get(idx).set_str("v", v)
+        } else {
+            var row = JsVal.of_object()
+            row.set_str("k", JsVal.of_str(k))
+            row.set_str("v", v)
+            rows.arr_push(row)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "tbl_update" {
+        var rows = gp(state, "rows")
+        var k = arg_at(args, 0).as_str()
+        var fn_v = arg_at(args, 1)
+        var idx = find_row(rows.share(), k.clone())
+        if idx < 0 {
+            return promise_reject(new_error_with_stack("missing row " + k, ""))
+        }
+        var cur = clone_val(gp(rows.arr_get(idx), "v"))
+        var threw = false
+        var err_val = JsVal.of_undefined()
+        var next = JsVal.of_undefined()
+        try {
+            next = call_1(fn_v, JsVal.of_undefined(), cur)
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err_val)
+        }
+        rows.arr_get(idx).set_str("v", clone_val(next.share()))
+        return promise_resolve(next)
+    }
+    if op == "tbl_delete" {
+        var rows = gp(state, "rows")
+        var idx = find_row(rows.share(), arg_at(args, 0).as_str())
+        if idx >= 0 {
+            rows.arr_splice_remove_one(idx)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "glb_get" {
+        return clone_val(gp(state, "global"))
+    }
+    if op == "glb_set" {
+        state.set_str("global", clone_val(arg_at(args, 0)))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "dom_table" {
+        return state
+    }
+    if op == "dom_close" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "fac_open" {
+        return promise_resolve(state)
+    }
+    if op == "pers_list" {
+        var out = JsVal.of_array()
+        var i = 0
+        while i < state.arr_len() {
+            var snap = JsVal.of_object()
+            snap.set_str("header", state.arr_get(i))
+            out.arr_push(snap)
+            i = i + 1
+        }
+        return promise_resolve(out)
+    }
+    if op == "sess_list" {
+        return state
+    }
+    if op == "sess_get" {
+        var id_s = arg_at(args, 0).as_str()
+        var i = 0
+        while i < state.arr_len() {
+            var item = state.arr_get(i)
+            if gp(gp(item.share(), "header"), "id").as_str() == id_s {
+                return item
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "ret_str_promise" {
+        return promise_resolve(state)
+    }
+    if op == "on_activity" {
+        var next_fn = arg_at(args, 1)
+        var rest = call_0(next_fn, JsVal.of_undefined())
+        var _r = rest
+        var item = JsVal.of_object()
+        item.set_str("kind", JsVal.of_str("turn"))
+        var out = JsVal.of_array()
+        out.arr_push(item)
+        return promise_resolve(out)
+    }
+    if op == "on_stop" {
+        var req = arg_at(args, 0)
+        state.arr_push(gp(req, "sessionId"))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpCb { op: op, state: state })
+}
+
+fn make_header(id Str, cwd Str, created_at int) JsVal {
+    var h = JsVal.of_object()
+    h.set_str("id", JsVal.of_str(id))
+    h.set_str("cwd", JsVal.of_str(cwd))
+    h.set_str("createdAt", JsVal.of_int(created_at))
+    return h
+}
+
+fn provide_deps(ctx Context, dom_fac JsVal, headers JsVal) void {
+    var _p1 = ctx.reflect().provide("storageDomain", dom_fac)
+    var pers = JsVal.of_object()
+    pers.set_str("list", mk_cb("pers_list", headers))
+    var _p2 = ctx.reflect().provide("sessionPersistence", pers)
+}
+
+fn case_1_v01_paths_and_status() void {
+    var c = "case_1_v01_paths_and_status"
+    ws_fs_reset()
+    ws_fs_set_platform("posix")
+    ws_fs_add_dir("/tmp/proj-a")
+    ws_fs_add_file("/tmp/file.txt")
+    ws_fs_add_symlink("/tmp/proj-a-link", "/tmp/proj-a")
+
+    var p_alias = realpath_normalize("/tmp/proj-a-link")
+    var rp_alias = await_val(p_alias).as_str()
+    var p_rel = realpath_normalize("relative/path")
+    drain_microtasks()
+    var rel_err_name = ""
+    if is_rejected(p_rel.share()) { rel_err_name = err_name(promise_reason(p_rel)) }
+    var p_miss = realpath_normalize("/tmp/does-not-exist")
+    drain_microtasks()
+    var miss_code = ""
+    if is_rejected(p_miss.share()) { miss_code = gp(promise_reason(p_miss), "code").as_str() }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("posixAbs", JsVal.of_bool(fully_qualified_workspace_path("/a/b", "posix")))
+    f1.set_str("posixRel", JsVal.of_bool(fully_qualified_workspace_path("a/b", "posix")))
+    f1.set_str("winDriveRoot", JsVal.of_bool(fully_qualified_workspace_path("C:\\", "win32")))
+    f1.set_str("winDriveAbs", JsVal.of_bool(fully_qualified_workspace_path("C:\\work", "win32")))
+    f1.set_str("winUnc", JsVal.of_bool(fully_qualified_workspace_path("\\\\server\\share", "win32")))
+    f1.set_str("winDriveRel", JsVal.of_bool(fully_qualified_workspace_path("C:work", "win32")))
+    f1.set_str("winRootRel", JsVal.of_bool(fully_qualified_workspace_path("\\work", "win32")))
+    f1.set_str("titlePosixRoot", JsVal.of_str(default_workspace_title("/", "posix")))
+    f1.set_str("titlePosixDir", JsVal.of_str(default_workspace_title("/tmp/work/", "posix")))
+    f1.set_str("titleWinRoot", JsVal.of_str(default_workspace_title("C:\\", "win32")))
+    f1.set_str("titleWinDir", JsVal.of_str(default_workspace_title("C:\\work", "win32")))
+    f1.set_str("titleWinUnc", JsVal.of_str(default_workspace_title("\\\\server\\share", "win32")))
+    f1.set_str("aliasMatchesCanon", JsVal.of_bool(rp_alias == "/tmp/proj-a"))
+    f1.set_str("relErrName", JsVal.of_str(rel_err_name))
+    f1.set_str("missErrCode", JsVal.of_str(miss_code))
+    emit_trace(c, 1, "path_predicates_and_realpath", f1)
+
+    var ctx = Context.new()
+    var dom = make_mem_domain(JsVal.of_undefined(), JsVal.of_undefined())
+    provide_deps(ctx, gp(dom, "facility"), JsVal.of_array())
+    var reg = WorkspaceRegistry.create(ctx).js_val
+    init_reg(reg.share())
+    var ws = await_val(call_1(gp(reg.share(), "create"), reg.share(), JsVal.of_str("/tmp/proj-a")))
+    var st_ok = await_val(call_0(gp(ws.share(), "status"), ws.share()))
+    ws_fs_remove("/tmp/proj-a")
+    var st_miss = await_val(call_0(gp(ws.share(), "status"), ws.share()))
+    var p_file = call_1(gp(reg.share(), "create"), reg, JsVal.of_str("/tmp/file.txt"))
+    drain_microtasks()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("stOk", st_ok)
+    f2.set_str("stMiss", st_miss)
+    f2.set_str("defaultTitle", gp(ws, "title"))
+    f2.set_str("fileRejected", JsVal.of_bool(is_rejected(p_file)))
+    emit_trace(c, 2, "workspace_status_and_file_reject", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_bootstrap_create_order_and_delete() void {
+    var c = "case_2_v02_bootstrap_create_order_and_delete"
+    ws_fs_reset()
+    ws_fs_set_platform("posix")
+    ws_fs_add_dir("/tmp/alpha")
+    ws_fs_add_dir("/tmp/beta")
+    ws_fs_add_dir("/tmp/gamma")
+    ws_fs_add_symlink("/tmp/alpha-alias", "/tmp/alpha")
+
+    var headers = JsVal.of_array()
+    headers.arr_push(make_header("s-1", "/tmp/alpha", 100))
+    headers.arr_push(make_header("s-2", "/tmp/alpha-alias", 300))
+    headers.arr_push(make_header("s-3", "/tmp/beta", 200))
+
+    var ctx = Context.new()
+    var dom = make_mem_domain(JsVal.of_undefined(), JsVal.of_undefined())
+    provide_deps(ctx, gp(dom, "facility"), headers)
+    var reg = WorkspaceRegistry.create(ctx).js_val
+    init_reg(reg.share())
+
+    var l0 = call_0(gp(reg.share(), "list"), reg.share())
+    var boot_list = JsVal.of_array()
+    var i = 0
+    while i < l0.arr_len() {
+        var w = l0.arr_get(i)
+        var row = JsVal.of_object()
+        row.set_str("title", gp(w.share(), "title"))
+        row.set_str("sessionIds", gp(w, "sessionIds"))
+        boot_list.arr_push(row)
+        i = i + 1
+    }
+    var ws_c = await_val(call_1(gp(reg.share(), "create"), reg.share(), JsVal.of_str("/tmp/gamma")))
+    var ws_a_reuse = await_val(call_2(gp(reg.share(), "create"), reg.share(), JsVal.of_str("/tmp/alpha-alias"), JsVal.of_str("ShouldNotRetitle")))
+    var _st = await_val(call_1(gp(ws_c.share(), "setTitle"), ws_c.share(), JsVal.of_str("Gamma Renamed")))
+
+    var l1 = call_0(gp(reg.share(), "list"), reg.share())
+    var titles1 = JsVal.of_array()
+    var alpha_id = ""
+    var j = 0
+    while j < l1.arr_len() {
+        var w = l1.arr_get(j)
+        var tv = gp(w.share(), "title")
+        if tv.as_str() == "alpha" { alpha_id = gp(w, "id").as_str() }
+        titles1.arr_push(tv)
+        j = j + 1
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("bootList", boot_list)
+    f1.set_str("afterCreateTitles", titles1)
+    f1.set_str("reusedTitle", gp(ws_a_reuse.share(), "title"))
+    f1.set_str("sameRef", JsVal.of_bool(gp(ws_a_reuse, "id").as_str() == alpha_id))
+    emit_trace(c, 1, "bootstrap_and_create_reuse", f1)
+
+    var id0 = gp(l1.arr_get(0), "id")
+    var id2 = gp(l1.arr_get(2), "id")
+    var _ib = await_val(call_2(gp(reg.share(), "insertBefore"), reg.share(), id2, id0))
+    var l2 = call_0(gp(reg.share(), "list"), reg.share())
+    var reordered = JsVal.of_array()
+    var k = 0
+    while k < l2.arr_len() {
+        reordered.arr_push(gp(l2.arr_get(k), "title"))
+        k = k + 1
+    }
+    var p_bad = call_1(gp(reg.share(), "insertBefore"), reg.share(), JsVal.of_str(workspace_id("no-such-ws")))
+    drain_microtasks()
+    var bad_order_err = ""
+    if is_rejected(p_bad.share()) { bad_order_err = err_name(promise_reason(p_bad)) }
+
+    var del_t = await_val(call_1(gp(reg.share(), "delete"), reg.share(), gp(ws_c.share(), "id")))
+    var del_f = await_val(call_1(gp(reg.share(), "delete"), reg.share(), gp(ws_c, "id")))
+    var l3 = call_0(gp(reg.share(), "list"), reg.share())
+    var rem_titles = JsVal.of_array()
+    var m = 0
+    while m < l3.arr_len() {
+        rem_titles.arr_push(gp(l3.arr_get(m), "title"))
+        m = m + 1
+    }
+    var res_ex = await_val(call_1(gp(reg.share(), "resolveByPath"), reg, JsVal.of_str("/tmp/alpha-alias")))
+    var f2 = JsVal.of_object()
+    f2.set_str("reorderedTitles", reordered)
+    f2.set_str("badOrderErr", JsVal.of_str(bad_order_err))
+    f2.set_str("delTrue", del_t)
+    f2.set_str("delFalse", del_f)
+    f2.set_str("remainingTitles", rem_titles)
+    f2.set_str("resolvedExists", gp(res_ex, "title"))
+    emit_trace(c, 2, "reorder_and_delete", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_sessions_and_default_workspace() void {
+    var c = "case_3_v03_sessions_and_default_workspace"
+    ws_fs_reset()
+    ws_fs_set_platform("posix")
+    ws_fs_add_dir("/tmp/work")
+    ws_fs_add_dir("/tmp/other")
+    ws_fs_add_dir("/tmp/real-default")
+    ws_fs_add_symlink("/tmp/DefaultAlias", "/tmp/real-default")
+
+    var live_sessions = JsVal.of_array()
+    var ctx = Context.new()
+    var dom = make_mem_domain(JsVal.of_undefined(), JsVal.of_undefined())
+    provide_deps(ctx, gp(dom, "facility"), JsVal.of_array())
+    var sess_svc = JsVal.of_object()
+    sess_svc.set_str("list", mk_cb("sess_list", live_sessions.share()))
+    sess_svc.set_str("get", mk_cb("sess_get", live_sessions.share()))
+    var _ps = ctx.reflect().provide("sessions", sess_svc)
+
+    var reg = WorkspaceRegistry.create(ctx).js_val
+    init_reg(reg.share())
+
+    var def_ws = await_val(call_1(gp(reg.share(), "initializeDefault"), reg.share(), mk_cb("ret_str_promise", JsVal.of_str("/tmp/DefaultAlias"))))
+    var def_again = await_val(call_1(gp(reg.share(), "initializeDefault"), reg.share(), mk_cb("ret_str_promise", JsVal.of_str("/tmp/other"))))
+
+    var ws = await_val(call_1(gp(reg.share(), "create"), reg, JsVal.of_str("/tmp/work")))
+    var sa = JsVal.of_object()
+    sa.set_str("header", make_header("a", "/tmp/work", 1))
+    var sb = JsVal.of_object()
+    sb.set_str("header", make_header("b", "/tmp/work", 2))
+    var sbad = JsVal.of_object()
+    sbad.set_str("header", make_header("bad", "/tmp/other", 3))
+    live_sessions.arr_push(sa)
+    live_sessions.arr_push(sb)
+    live_sessions.arr_push(sbad)
+
+    var _a1 = await_val(call_1(gp(ws.share(), "attachSession"), ws.share(), JsVal.of_str("a")))
+    var _a2 = await_val(call_1(gp(ws.share(), "attachSession"), ws.share(), JsVal.of_str("b")))
+    var _a3 = await_val(call_1(gp(ws.share(), "attachSession"), ws.share(), JsVal.of_str("a")))
+    var after_attach = gp(ws.share(), "sessionIds")
+    var p_bad = call_1(gp(ws.share(), "attachSession"), ws.share(), JsVal.of_str("bad"))
+    drain_microtasks()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("defTitle", gp(def_ws.share(), "title"))
+    f1.set_str("defReusedSameId", JsVal.of_bool(gp(def_again, "id").as_str() == gp(def_ws, "id").as_str()))
+    f1.set_str("afterAttach", after_attach)
+    f1.set_str("mismatchRejected", JsVal.of_bool(is_rejected(p_bad)))
+    emit_trace(c, 1, "default_symlink_and_attach", f1)
+
+    var _mv = await_val(call_2(gp(ws.share(), "insertSessionBefore"), ws.share(), JsVal.of_str("a"), JsVal.of_str("b")))
+    var moved = gp(ws.share(), "sessionIds")
+    var p_merr = call_1(gp(ws.share(), "insertSessionBefore"), ws.share(), JsVal.of_str("nope"))
+    drain_microtasks()
+    var move_err = ""
+    if is_rejected(p_merr.share()) { move_err = err_name(promise_reason(p_merr)) }
+    var _dt1 = await_val(call_1(gp(ws.share(), "detachSession"), ws.share(), JsVal.of_str("b")))
+    var _dt2 = await_val(call_1(gp(ws.share(), "detachSession"), ws.share(), JsVal.of_str("b")))
+    var f2 = JsVal.of_object()
+    f2.set_str("movedOrder", moved)
+    f2.set_str("moveErr", JsVal.of_str(move_err))
+    f2.set_str("afterDetach", gp(ws, "sessionIds"))
+    emit_trace(c, 2, "move_and_detach", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_archive_pin_and_recovery() void {
+    var c = "case_4_v04_archive_pin_and_recovery"
+    ws_fs_reset()
+    ws_fs_set_platform("posix")
+    ws_fs_add_dir("/tmp/ws-a")
+
+    var init_g = JsVal.of_object()
+    init_g.set_str("initialized", JsVal.of_bool(true))
+    init_g.set_str("workspaceIds", JsVal.of_array())
+    init_g.set_str("archivedSessionIds", JsVal.of_array())
+    init_g.set_str("pinnedSessionIds", JsVal.of_array())
+    var pm = JsVal.of_object()
+    pm.set_str("operation", JsVal.of_str("create"))
+    pm.set_str("workspaceId", JsVal.of_str("orphan-ws"))
+    init_g.set_str("pendingMutation", pm)
+
+    var init_rows = JsVal.of_array()
+    var rec = JsVal.of_object()
+    rec.set_str("path", JsVal.of_str("/tmp/ws-a"))
+    rec.set_str("title", JsVal.of_str("orphan"))
+    rec.set_str("sessionIds", JsVal.of_array())
+    rec.set_str("createdAt", JsVal.of_str("2024-01-01T00:00:00.000Z"))
+    rec.set_str("updatedAt", JsVal.of_str("2024-01-01T00:00:00.000Z"))
+    var row = JsVal.of_object()
+    row.set_str("k", JsVal.of_str("orphan-ws"))
+    row.set_str("v", rec)
+    init_rows.arr_push(row)
+
+    var dom = make_mem_domain(init_g, init_rows)
+    var headers = JsVal.of_array()
+    headers.arr_push(make_header("s1", "/tmp/ws-a", 10))
+
+    var ctx = Context.new()
+    provide_deps(ctx, gp(dom.share(), "facility"), headers)
+    var stopped = JsVal.of_array()
+    var _o1 = ctx.events().on(JsVal.of_str("workspace/session-activity"), mk_cb("on_activity", JsVal.of_undefined()), JsVal.of_undefined())
+    var _o2 = ctx.events().on(JsVal.of_str("workspace/session-stop"), mk_cb("on_stop", stopped.share()), JsVal.of_undefined())
+
+    var reg = WorkspaceRegistry.create(ctx).js_val
+    init_reg(reg.share())
+
+    var dom_st = gp(dom, "state")
+    var recovered = gp(gp(dom_st.share(), "global"), "pendingMutation").tag() == TAG_UNDEFINED && gp(dom_st, "rows").arr_len() == 0
+
+    var p_unk = call_1(gp(reg.share(), "pinSession"), reg.share(), JsVal.of_str("missing"))
+    drain_microtasks()
+    var unk_err = ""
+    if is_rejected(p_unk.share()) { unk_err = err_name(promise_reason(p_unk)) }
+
+    var _p1 = await_val(call_1(gp(reg.share(), "pinSession"), reg.share(), JsVal.of_str("s1")))
+    var _p2 = await_val(call_1(gp(reg.share(), "pinSession"), reg.share(), JsVal.of_str("s1")))
+    var p_act = call_1(gp(reg.share(), "archiveSession"), reg.share(), JsVal.of_str("s1"))
+    drain_microtasks()
+    var active_err = ""
+    if is_rejected(p_act.share()) { active_err = err_name(promise_reason(p_act)) }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("recoveredPending", JsVal.of_bool(recovered))
+    f1.set_str("unkErr", JsVal.of_str(unk_err))
+    f1.set_str("pinnedBeforeArchive", gp(reg.share(), "pinnedSessionIds"))
+    f1.set_str("activeErr", JsVal.of_str(active_err))
+    emit_trace(c, 1, "recovery_pin_and_active_refusal", f1)
+
+    var opts = JsVal.of_object()
+    opts.set_str("stopActivity", JsVal.of_bool(true))
+    var _ar = await_val(call_2(gp(reg.share(), "archiveSession"), reg.share(), JsVal.of_str("s1"), opts))
+    var p_pa = call_1(gp(reg.share(), "pinSession"), reg.share(), JsVal.of_str("s1"))
+    drain_microtasks()
+    var pin_arch_err = ""
+    if is_rejected(p_pa.share()) { pin_arch_err = err_name(promise_reason(p_pa)) }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("archived", gp(reg.share(), "archivedSessionIds"))
+    f2.set_str("pinned", gp(reg.share(), "pinnedSessionIds"))
+    f2.set_str("stopped", stopped)
+    f2.set_str("pinArchErr", JsVal.of_str(pin_arch_err))
+    var _ua = await_val(call_1(gp(reg.share(), "unarchiveSession"), reg.share(), JsVal.of_str("s1")))
+    var _up = await_val(call_1(gp(reg.share(), "unpinSession"), reg, JsVal.of_str("s1")))
+    f2.set_str("archivedAfterUnarch", gp(reg, "archivedSessionIds"))
+    emit_trace(c, 2, "archive_stop_and_unarchive", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_paths_and_status()
+    case_2_v02_bootstrap_create_order_and_delete()
+    case_3_v03_sessions_and_default_workspace()
+    case_4_v04_archive_pin_and_recovery()
+    print("ALL_SPEC_PASS|4")
+}
