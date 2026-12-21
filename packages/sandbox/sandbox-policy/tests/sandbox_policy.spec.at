@@ -1,0 +1,509 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/sandbox-policy.ts` (PLAN-067).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_session.index.SESSION_FORMAT_VERSION
+use dsh_session.index.Session
+use dsh_session.index.session_id
+use dsh_session_projection.index.SessionProjectionRegistry
+use dsh_system_prompt.index.js_system_prompt_ctor
+use dsh_sandbox_policy.index.SandboxPolicyService
+use dsh_sandbox_policy.index.sandbox_modes
+use dsh_sandbox_policy.index.set_sandbox_mode
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+
+const PROMISE_REJECTED int = 2
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            var v = proxy_get(fields.share(), JsKey.str(kn.clone()), fields.share())
+            if v.tag() != TAG_UNDEFINED {
+                row.set_str(kn, v)
+            }
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn await_promise(p JsVal) JsVal {
+    drain_microtasks()
+    if promise_state(p.share()) == PROMISE_REJECTED {
+        var r = promise_reason(p)
+        var msg = gp(r.share(), "message")
+        if msg.tag() == TAG_STR {
+            return msg
+        }
+        return r
+    }
+    return promise_value(p)
+}
+
+fn err_msg(val JsVal) Str {
+    var m = gp(val.share(), "message")
+    if m.tag() == TAG_STR {
+        return m.as_str()
+    }
+    if val.tag() == TAG_STR {
+        return val.as_str()
+    }
+    return ""
+}
+
+fn make_session(id Str, has_cwd bool, cwd Str) JsVal {
+    var sid = session_id(id)
+    var hdr = JsVal.of_object()
+    hdr.set_str("version", JsVal.of_int(SESSION_FORMAT_VERSION))
+    hdr.set_str("id", JsVal.of_str(sid.clone()))
+    hdr.set_str("createdAt", JsVal.of_int(0))
+    hdr.set_str("isSeeded", JsVal.of_bool(false))
+    if has_cwd {
+        hdr.set_str("cwd", JsVal.of_str(cwd))
+    }
+    var sess = Session.create(sid, JsVal.of_undefined(), hdr, JsVal.of_undefined(), JsVal.of_undefined())
+    return sess.js_val
+}
+
+fn sp_spec_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "proj_plugin_apply" {
+        var scope_js = arg_at(args, 0)
+        var rid = 0
+        var refl = gp(scope_js.share(), "reflect")
+        if refl.tag() == TAG_OBJECT {
+            var rv = gp(refl, "_root_id")
+            if rv.tag() == 3 {
+                rid = rv.as_int()
+            }
+        }
+        var _p = SessionProjectionRegistry.create(Context { js_val: scope_js, root_id: rid })
+        return JsVal.of_undefined()
+    }
+    if op == "child_reg_apply" {
+        var scope_js = arg_at(args, 0)
+        var svc = gp(scope_js, "sandboxPolicy")
+        var reg_fn = gp(svc.share(), "registerWritableRoot")
+        var _r1 = call_2(reg_fn.share(), svc.share(), state.share(), JsVal.of_str("/memory"))
+        var _r2 = call_2(reg_fn.share(), svc.share(), state.share(), JsVal.of_str("/plugin-only"))
+        var _r3 = call_2(reg_fn, svc, state, JsVal.of_str("/shared"))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_spec_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_spec_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpecCb { op: op.clone(), state: state })
+}
+
+fn mount_projections(ctx Context) JsVal {
+    var plugin = JsVal.of_object()
+    plugin.set_str("name", JsVal.of_str("SessionProjectionRegistry"))
+    plugin.set_str("apply", mk_spec_cb("proj_plugin_apply", JsVal.of_undefined()))
+    var fiber = ctx.plugin(plugin, JsVal.of_undefined())
+    drain_microtasks()
+    return fiber.js_val
+}
+
+fn policy_context(ctx Context, has_session bool, active JsVal) JsVal {
+    var sp = gp(ctx.js_val.share(), "systemPrompt")
+    var asm_fn = gp(sp.share(), "assemble")
+    var p = JsVal.of_undefined()
+    if !has_session {
+        p = call_0(asm_fn, sp)
+    } else {
+        var agent = JsVal.of_object()
+        agent.set_str("session", active)
+        var req = JsVal.of_object()
+        req.set_str("agent", agent)
+        p = call_1(asm_fn, sp, req)
+    }
+    var assembly = await_promise(p)
+    var contexts = gp(assembly, "contexts")
+    if contexts.tag() != TAG_ARRAY && contexts.tag() != TAG_FROZEN_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var i = 0
+    while i < contexts.arr_len() {
+        var entry = contexts.arr_get(i)
+        var nm = gp(entry.share(), "name")
+        if nm.tag() == TAG_STR && nm.as_str() == "sandbox:policy" {
+            return gp(entry, "text")
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn dispose_fiber(fiber_js JsVal) void {
+    var disp = gp(fiber_js.share(), "dispose")
+    var p = call_0(disp, fiber_js)
+    var _r = await_promise(p)
+}
+
+fn capture_load_err(cfg JsVal) JsVal {
+    var c2 = Context.new()
+    var rejected = false
+    var has_msg = false
+    try {
+        var _p1 = mount_projections(c2)
+        var pf = c2.plugin(SandboxPolicyService.ctor(), cfg)
+        var pf_p = pf.await_settled()
+        drain_microtasks()
+        if promise_state(pf_p.share()) == PROMISE_REJECTED {
+            rejected = true
+            var r = promise_reason(pf_p)
+            has_msg = err_msg(r).len() > 0
+        }
+    } catch m {
+        rejected = true
+        var e = take_thrown_val(m)
+        has_msg = err_msg(e).len() > 0
+    }
+    var has_svc = c2.get_prop("sandboxPolicy").tag() != TAG_UNDEFINED
+    dispose_fiber(c2.fiber().js_val)
+    var out = JsVal.of_object()
+    out.set_str("rejected", JsVal.of_bool(rejected))
+    out.set_str("hasSvc", JsVal.of_bool(has_svc))
+    out.set_str("hasMsg", JsVal.of_bool(has_msg))
+    return out
+}
+
+fn case_1_v01_defaults_config_and_validation() void {
+    var c = "case_1_v01_defaults_config_and_validation"
+    var ctx = Context.new()
+    var _p = mount_projections(ctx)
+    var cfg = JsVal.of_object()
+    cfg.set_str("mode", JsVal.of_str("workspace-write"))
+    cfg.set_str("workspaceRoot", JsVal.of_str("/ws/../ws/./sub"))
+    var _pf = ctx.plugin(SandboxPolicyService.ctor(), cfg)
+    drain_microtasks()
+
+    var svc = ctx.get_prop("sandboxPolicy")
+    var f1 = JsVal.of_object()
+    f1.set_str("modes", sandbox_modes())
+    f1.set_str("defaultMode", gp(svc.share(), "defaultMode"))
+    f1.set_str("workspaceRoot", gp(svc.share(), "workspaceRoot"))
+    f1.set_str("agentless", call_0(gp(svc.share(), "resolve"), svc))
+    emit_trace(c, 1, "modes_and_defaults", f1)
+    dispose_fiber(ctx.fiber().js_val)
+
+    var cfg_rel_ws = JsVal.of_object()
+    cfg_rel_ws.set_str("workspaceRoot", JsVal.of_str("relative/workspace"))
+
+    var cfg_nul_ws = JsVal.of_object()
+    cfg_nul_ws.set_str("workspaceRoot", JsVal.of_str("/invalid\0root"))
+
+    var rel_extras = JsVal.of_array()
+    rel_extras.arr_push(JsVal.of_str("relative/extra"))
+    var cfg_rel_extra = JsVal.of_object()
+    cfg_rel_extra.set_str("workspaceRoot", JsVal.of_str("/ws"))
+    cfg_rel_extra.set_str("additionalWritableRoots", rel_extras)
+
+    var cfg_bad_mode = JsVal.of_object()
+    cfg_bad_mode.set_str("workspaceRoot", JsVal.of_str("/ws"))
+    cfg_bad_mode.set_str("mode", JsVal.of_str("yolo"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("relWs", capture_load_err(cfg_rel_ws))
+    f2.set_str("nulWs", capture_load_err(cfg_nul_ws))
+    f2.set_str("relExtra", capture_load_err(cfg_rel_extra))
+    f2.set_str("badMode", capture_load_err(cfg_bad_mode))
+    emit_trace(c, 2, "config_validation", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_session_mode_projection_and_resolve() void {
+    var c = "case_2_v02_session_mode_projection_and_resolve"
+    var ctx = Context.new()
+    var _p = mount_projections(ctx)
+    var cfg = JsVal.of_object()
+    cfg.set_str("mode", JsVal.of_str("workspace-write"))
+    cfg.set_str("workspaceRoot", JsVal.of_str("/fallback"))
+    var _pf = ctx.plugin(SandboxPolicyService.ctor(), cfg)
+    drain_microtasks()
+
+    var svc = ctx.get_prop("sandboxPolicy")
+    var projs = ctx.get_prop("sessionProjections")
+    var first = make_session("sess-first", true, "/projects/first")
+    var second = make_session("sess-second", true, "/projects/second")
+    var no_cwd = make_session("sess-no-cwd", false, "")
+    set_sandbox_mode(second.share(), "read-only")
+
+    var r1_in = JsVal.of_object()
+    r1_in.set_str("session", first.share())
+    var r2_in = JsVal.of_object()
+    r2_in.set_str("session", second.share())
+    var r3_in = JsVal.of_object()
+    r3_in.set_str("session", second.share())
+    r3_in.set_str("mode", JsVal.of_str("danger-full-access"))
+    var r4_in = JsVal.of_object()
+    r4_in.set_str("session", no_cwd)
+
+    var cp = call_1(gp(projs.share(), "checkpoint"), projs, second.share())
+    var sm = gp(cp, "sandboxMode")
+    var proj_val = JsVal.of_null()
+    if sm.tag() != TAG_UNDEFINED && sm.tag() != TAG_NULL {
+        var pv = gp(sm, "val")
+        if pv.tag() != TAG_UNDEFINED {
+            proj_val = pv
+        }
+    }
+
+    var evs = call_0(gp(second.share(), "snapshotEvents"), second.share())
+    var mode_ev_count = 0
+    var ei = 0
+    while ei < evs.arr_len() {
+        var ev = evs.arr_get(ei)
+        var ty = gp(ev, "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "sandbox/mode" {
+            mode_ev_count = mode_ev_count + 1
+        }
+        ei = ei + 1
+    }
+
+    var res_fn = gp(svc.share(), "resolve")
+    var ov_fn = gp(svc.share(), "overrideOf")
+    var f1 = JsVal.of_object()
+    f1.set_str("first", call_1(res_fn.share(), svc.share(), r1_in))
+    f1.set_str("second", call_1(res_fn.share(), svc.share(), r2_in))
+    f1.set_str("approved", call_1(res_fn.share(), svc.share(), r3_in))
+    f1.set_str("noCwdRoot", gp(call_1(res_fn.share(), svc.share(), r4_in), "workspaceRoot"))
+    f1.set_str("overrideFirstUndef", JsVal.of_bool(call_1(ov_fn.share(), svc.share(), first).tag() == TAG_UNDEFINED))
+    f1.set_str("overrideSecond", call_1(ov_fn, svc.share(), second))
+    f1.set_str("projVal", proj_val)
+    f1.set_str("modeEventCount", JsVal.of_int(mode_ev_count))
+    emit_trace(c, 1, "resolve_matrix", f1)
+
+    var err_info = JsVal.of_object()
+    err_info.set_str("name", JsVal.of_str(""))
+    err_info.set_str("code", JsVal.of_str(""))
+    err_info.set_str("message", JsVal.of_str(""))
+    try {
+        var bad = make_session("sess-bad", true, "/invalid\0session")
+        var br = JsVal.of_object()
+        br.set_str("session", bad)
+        var _unused = call_1(res_fn, svc, br)
+    } catch m {
+        var e = take_thrown_val(m)
+        var en = gp(e.share(), "name")
+        var ec = gp(e.share(), "code")
+        var em = gp(e, "message")
+        if en.tag() == TAG_STR { err_info.set_str("name", en) }
+        if ec.tag() == TAG_STR { err_info.set_str("code", ec) }
+        if em.tag() == TAG_STR { err_info.set_str("message", em) }
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("errInfo", err_info)
+    emit_trace(c, 2, "invalid_session_cwd", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_writable_root_registrations() void {
+    var c = "case_3_v03_writable_root_registrations"
+    var ctx = Context.new()
+    var _p = mount_projections(ctx)
+    var configured = JsVal.of_array()
+    configured.arr_push(JsVal.of_str("/shared"))
+    configured.arr_push(JsVal.of_str("/shared/../work"))
+    var cfg = JsVal.of_object()
+    cfg.set_str("mode", JsVal.of_str("workspace-write"))
+    cfg.set_str("workspaceRoot", JsVal.of_str("/fallback"))
+    cfg.set_str("additionalWritableRoots", configured.share())
+    var _pf = ctx.plugin(SandboxPolicyService.ctor(), cfg)
+    drain_microtasks()
+    configured.arr_push(JsVal.of_str("/late"))
+
+    var svc = ctx.get_prop("sandboxPolicy")
+    var res_fn = gp(svc.share(), "resolve")
+    var reg_fn = gp(svc.share(), "registerWritableRoot")
+
+    var s1 = make_session("s1", true, "/ws")
+    var s2 = make_session("s2", true, "/ws")
+    var q1 = JsVal.of_object()
+    q1.set_str("session", s1.share())
+    var q2 = JsVal.of_object()
+    q2.set_str("session", s2)
+
+    var before = call_1(res_fn.share(), svc.share(), q1.share())
+    var remove_fn = call_2(reg_fn.share(), svc.share(), s1.share(), JsVal.of_str("/memory"))
+    var granted = call_1(res_fn.share(), svc.share(), q1.share())
+    var granted_roots = gp(granted.share(), "additionalWritableRoots")
+
+    var s1_events = call_0(gp(s1.share(), "snapshotEvents"), s1.share())
+    var s1_id = gp(s1.share(), "id").as_str()
+    var s1_hdr = gp(s1.share(), "header")
+    var resumed = Session.create(s1_id, s1_events, s1_hdr, JsVal.of_undefined(), JsVal.of_undefined()).js_val
+    var q_resumed = JsVal.of_object()
+    q_resumed.set_str("session", resumed)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("beforeRoots", gp(before, "additionalWritableRoots"))
+    f1.set_str("grantedRoots", granted_roots.share())
+    f1.set_str("grantedFrozen", JsVal.of_bool(granted_roots.is_frozen()))
+    f1.set_str("s2Roots", gp(call_1(res_fn.share(), svc.share(), q2), "additionalWritableRoots"))
+    f1.set_str("resumedRoots", gp(call_1(res_fn.share(), svc.share(), q_resumed), "additionalWritableRoots"))
+    emit_trace(c, 1, "live_isolation_and_freeze", f1)
+
+    var active = make_session("dup", false, "")
+    var q_active = JsVal.of_object()
+    q_active.set_str("session", active.share())
+
+    var child_plugin = JsVal.of_object()
+    var inj = JsVal.of_array()
+    inj.arr_push(JsVal.of_str("sandboxPolicy"))
+    child_plugin.set_str("inject", inj)
+    child_plugin.set_str("apply", mk_spec_cb("child_reg_apply", active.share()))
+    var child_fiber = ctx.plugin(child_plugin, JsVal.of_undefined())
+    drain_microtasks()
+
+    var rem_active = call_2(reg_fn, svc.share(), active, JsVal.of_str("/memory"))
+    var with_both = gp(call_1(res_fn.share(), svc.share(), q_active.share()), "additionalWritableRoots")
+    dispose_fiber(child_fiber.js_val)
+    var after_plugin_dispose = gp(call_1(res_fn.share(), svc.share(), q_active.share()), "additionalWritableRoots")
+    var _da1 = call_0(rem_active.share(), JsVal.of_undefined())
+    var _da2 = call_0(rem_active, JsVal.of_undefined())
+    var after_explicit_dispose = gp(call_1(res_fn.share(), svc.share(), q_active), "additionalWritableRoots")
+    var _dr = call_0(remove_fn, JsVal.of_undefined())
+    var s1_after_remove = gp(call_1(res_fn, svc, q1), "additionalWritableRoots")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("withBoth", with_both)
+    f2.set_str("afterPluginDispose", after_plugin_dispose)
+    f2.set_str("afterExplicitDispose", after_explicit_dispose)
+    f2.set_str("s1AfterRemove", s1_after_remove)
+    f2.set_str("grantedRetained", granted_roots)
+    emit_trace(c, 2, "ownership_and_disposal", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_policy_context_and_hmr() void {
+    var c = "case_4_v04_policy_context_and_hmr"
+    var ctx = Context.new()
+    var _sp = ctx.plugin(js_system_prompt_ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var _p = mount_projections(ctx)
+    var extras = JsVal.of_array()
+    extras.arr_push(JsVal.of_str("/projects/shared/.git"))
+    extras.arr_push(JsVal.of_str("/projects/shared/worktrees"))
+    var cfg = JsVal.of_object()
+    cfg.set_str("mode", JsVal.of_str("workspace-write"))
+    cfg.set_str("workspaceRoot", JsVal.of_str("/fallback"))
+    cfg.set_str("additionalWritableRoots", extras)
+    var pf = ctx.plugin(SandboxPolicyService.ctor(), cfg)
+    drain_microtasks()
+
+    var active = make_session("ctx-s1", true, "/projects/current")
+    var ww_text = policy_context(ctx, true, active.share())
+    set_sandbox_mode(active.share(), "read-only")
+    var ro_text = policy_context(ctx, true, active.share())
+    set_sandbox_mode(active.share(), "danger-full-access")
+    var df_text = policy_context(ctx, true, active.share())
+    var agentless_text = policy_context(ctx, false, JsVal.of_undefined())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("wwText", ww_text)
+    f1.set_str("roText", ro_text)
+    f1.set_str("dfText", df_text)
+    f1.set_str("agentlessText", agentless_text)
+    emit_trace(c, 1, "render_all_modes", f1)
+
+    var act_events = call_0(gp(active.share(), "snapshotEvents"), active.share())
+    var act_id = gp(active.share(), "id").as_str()
+    var act_hdr = gp(active, "header")
+    var resumed = Session.create(act_id, act_events, act_hdr, JsVal.of_undefined(), JsVal.of_undefined()).js_val
+    var resumed_text = policy_context(ctx, true, resumed)
+    dispose_fiber(pf.js_val)
+    var after_dispose_svc_undef = ctx.get_prop("sandboxPolicy").tag() == TAG_UNDEFINED
+    var after_sess = make_session("after", false, "")
+    var after_dispose_ctx_undef = policy_context(ctx, true, after_sess).tag() == TAG_UNDEFINED
+
+    var f2 = JsVal.of_object()
+    f2.set_str("resumedText", resumed_text)
+    f2.set_str("afterDisposeSvcUndef", JsVal.of_bool(after_dispose_svc_undef))
+    f2.set_str("afterDisposeCtxUndef", JsVal.of_bool(after_dispose_ctx_undef))
+    emit_trace(c, 2, "resume_and_hmr_dispose", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_defaults_config_and_validation()
+    case_2_v02_session_mode_projection_and_resolve()
+    case_3_v03_writable_root_registrations()
+    case_4_v04_policy_context_and_hmr()
+    print("ALL_SPEC_PASS|4")
+}

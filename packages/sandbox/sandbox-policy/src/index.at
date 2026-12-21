@@ -1,0 +1,650 @@
+// Pure Auto `@deepseek-ai/dsh-sandbox-policy` service and policy context mirrored from
+// `packages/sandbox/sandbox-policy/src/index.ts`
+// (blob 8f8d5023ac4f431fd01cf416a5cfab4ecc8b9476) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host `process.cwd()` fallback is abstracted through deterministic injectable
+// `sandbox_policy_set_cwd(cwd)` state, and `node:path.isAbsolute` is implemented in pure Auto
+// (POSIX `/` and Win32 drive/UNC), documented in `index.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_array
+use schemastery.index.schema_const
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_union
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.throw_plain_error
+use cordis.index.throw_js_val
+use dsh_sandbox.index.sandbox_invalid_root_error_create
+
+pub use session_mode.sandbox_modes
+pub use session_mode.set_sandbox_mode
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+
+// Injectable process cwd fallback (boxed to satisfy borrowed-Str A2R codegen).
+var _sp_cwd_box List<Str> = List<Str>.new()
+var _sp_state_sym_box List<JsSymbol> = List<JsSymbol>.new()
+var _sp_ctor_box List<JsVal> = List<JsVal>.new()
+var _sp_cfg_schema_box List<Schema> = List<Schema>.new()
+var _sp_next_grant_id int = 1
+
+/// Override the injectable fallback `process.cwd()` used when `config.workspaceRoot` is omitted.
+pub fn sandbox_policy_set_cwd(cwd Str) void {
+    _sp_cwd_box = List<Str>.new()
+    var owned = cwd.clone()
+    _sp_cwd_box.push(owned.move)
+}
+
+fn sp_get_cwd() Str {
+    if _sp_cwd_box.len() > 0 {
+        return _sp_cwd_box.get(0).clone()
+    }
+    return "/"
+}
+
+fn sp_state_sym() JsSymbol {
+    if _sp_state_sym_box.len() == 0 {
+        var s = JsSymbol.unique("dsh.sandboxPolicy.state")
+        _sp_state_sym_box.push(s.move)
+    }
+    return JsSymbol {
+        id: _sp_state_sym_box.get(0).id,
+        desc: _sp_state_sym_box.get(0).desc.clone(),
+        is_global: _sp_state_sym_box.get(0).is_global,
+        global_key: _sp_state_sym_box.get(0).global_key.clone()
+    }
+}
+
+fn sp_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sp_call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sp_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sp_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sp_is_ascii_alpha(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn sp_has_nul(s Str) bool {
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if s.char_at(i).to_codepoint() == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn sp_is_absolute(p Str) bool {
+    var n = p.len()
+    if n == 0 {
+        return false
+    }
+    var c0 = p.char_at(0).to_codepoint()
+    // POSIX `/` or Win32 root/UNC `\`
+    if c0 == 47 || c0 == 92 {
+        return true
+    }
+    // Win32 drive-letter absolute path (`C:\` or `C:/`)
+    if n >= 3 && sp_is_ascii_alpha(c0) && p.char_at(1).to_codepoint() == 58 {
+        var c2 = p.char_at(2).to_codepoint()
+        if c2 == 92 || c2 == 47 {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_execution_world_path(p Str) bool {
+    return sp_is_absolute(p.clone()) && !sp_has_nul(p)
+}
+
+fn sp_list_has(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).clone() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Validate, deduplicate, and freeze extra writable directory grants (`resolveAdditionalWritableRoots`).
+pub fn resolve_additional_writable_roots(roots JsVal) JsVal {
+    if roots.tag() == TAG_UNDEFINED || roots.tag() == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    if roots.tag() != TAG_ARRAY && roots.tag() != TAG_FROZEN_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var n = roots.arr_len()
+    if n == 0 {
+        return JsVal.of_undefined()
+    }
+    var seen = List<Str>.new()
+    var out = JsVal.of_array()
+    var i = 0
+    while i < n {
+        var rv = roots.arr_get(i)
+        var r = ""
+        if rv.tag() == TAG_STR {
+            r = rv.as_str()
+        }
+        if !is_execution_world_path(r.clone()) {
+            throw_plain_error("Error", "sandbox-policy: writable directories must be absolute execution-world paths without NUL bytes")
+            return JsVal.of_undefined()
+        }
+        if !sp_list_has(seen, r.clone()) {
+            var owned = r.clone()
+            seen.push(owned.move)
+            out.arr_push(JsVal.of_str(r))
+        }
+        i = i + 1
+    }
+    var _fr = out.freeze()
+    return out
+}
+
+/// Render the cache-safe request policy context string (`renderPolicyContext`).
+pub fn render_policy_context(policy JsVal) Str {
+    var mode_v = sp_gp(policy.share(), "mode")
+    var mode = ""
+    if mode_v.tag() == TAG_STR {
+        mode = mode_v.as_str()
+    }
+    if mode == "read-only" {
+        return "Current DSH file policy: read-only. Any available operation enforced by the DSH file sandbox cannot modify files in the standing mode. Do not refuse a required modification from this policy alone: try an available tool normally and follow any denial and escalation guidance it returns."
+    }
+    if mode == "workspace-write" {
+        var additional = sp_gp(policy.share(), "additionalWritableRoots")
+        var extra = ""
+        if additional.tag() != TAG_UNDEFINED && additional.tag() != TAG_NULL {
+            extra = " Additional writable directories: " + js_json_stringify(additional) + ". On Windows, these additional grants apply to file tools only, not sandboxed processes."
+        }
+        var ws = sp_gp(policy, "workspaceRoot")
+        return "Current DSH file policy: workspace-write. Any available operation enforced by the DSH file sandbox may modify files under the session workspace: " + js_json_stringify(ws) + "." + extra + " Some platform temporary areas may also be writable."
+    }
+    if mode == "danger-full-access" {
+        return "Current DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations."
+    }
+    throw_plain_error("Error", "unreachable sandbox mode: " + mode)
+    return ""
+}
+
+fn sp_is_valid_mode(v JsVal) bool {
+    if v.tag() != TAG_STR {
+        return false
+    }
+    var s = v.as_str()
+    return s == "read-only" || s == "workspace-write" || s == "danger-full-access"
+}
+
+fn sp_make_mode_state_schema() JsVal {
+    var schema = JsVal.of_object()
+    schema.set_str("parse", sp_mk_cb("state_schema_parse", JsVal.of_undefined()))
+    schema.set_str("safeParse", sp_mk_cb("state_schema_safe_parse", JsVal.of_undefined()))
+    return schema
+}
+
+/// Build the Schemastery config schema (`SandboxPolicyService.Config`).
+pub fn sandbox_policy_config_schema() Schema {
+    if _sp_cfg_schema_box.len() == 0 {
+        var mode_opts = List<JsVal>.new()
+        var s_ro = schema_const(JsVal.of_str("read-only"))
+        var s_ww = schema_const(JsVal.of_str("workspace-write"))
+        var s_df = schema_const(JsVal.of_str("danger-full-access"))
+        mode_opts.push(s_ro.raw.share())
+        mode_opts.push(s_ww.raw.share())
+        mode_opts.push(s_df.raw.share())
+        var mode_schema = schema_union(mode_opts).default_val(JsVal.of_str("read-only"))
+
+        var ws_schema = schema_string()
+
+        var empty_arr = JsVal.of_array()
+        var extra_schema = schema_array(schema_string().raw.share()).default_val(empty_arr)
+
+        var fields = JsVal.of_object()
+        fields.set_str("mode", mode_schema.raw.share())
+        fields.set_str("workspaceRoot", ws_schema.raw.share())
+        fields.set_str("additionalWritableRoots", extra_schema.raw.share())
+        var cfg_s = schema_object(fields)
+
+        var std_obj = JsVal.of_object()
+        std_obj.set_str("version", JsVal.of_int(1))
+        std_obj.set_str("vendor", JsVal.of_str("schemastery"))
+        std_obj.set_str("validate", sp_mk_cb("config_validate", JsVal.of_undefined()))
+        cfg_s.raw.set_str("~standard", std_obj)
+        _sp_cfg_schema_box.push(cfg_s.move)
+    }
+    return Schema {
+        raw: _sp_cfg_schema_box.get(0).raw.share(),
+        uid_val: _sp_cfg_schema_box.get(0).uid_val
+    }
+}
+
+fn sp_get_state(self_obj JsVal) JsVal {
+    return proxy_get(self_obj.share(), JsKey.sym(sp_state_sym()), self_obj)
+}
+
+fn sp_session_regs_find(regs JsVal, sess_cid int) int {
+    var i = 0
+    while i < regs.arr_len() {
+        var entry = regs.arr_get(i)
+        if sp_gp(entry, "cid").as_int() == sess_cid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sp_session_workspace_root(st JsVal, session JsVal) Str {
+    if session.tag() != TAG_UNDEFINED && session.tag() != TAG_NULL {
+        var hdr = sp_gp(session, "header")
+        var cwd_v = sp_gp(hdr, "cwd")
+        if cwd_v.tag() != TAG_UNDEFINED {
+            var cwd = ""
+            if cwd_v.tag() == TAG_STR {
+                cwd = cwd_v.as_str()
+            }
+            if !is_execution_world_path(cwd.clone()) {
+                throw_js_val(sandbox_invalid_root_error_create(
+                    cwd,
+                    "the Session working directory must be an absolute execution-world path without NUL bytes",
+                    "sandbox workspace root"
+                ))
+                return ""
+            }
+            return cwd
+        }
+    }
+    return sp_gp(st, "workspaceRoot").as_str()
+}
+
+fn sp_override_of(st JsVal, session JsVal) JsVal {
+    var handle = sp_gp(st, "handle")
+    if handle.tag() == TAG_UNDEFINED || handle.tag() == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    var state_of_fn = sp_gp(handle.share(), "stateOf")
+    var val = sp_call_1(state_of_fn, handle, session)
+    if val.tag() == TAG_NULL || val.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    return val
+}
+
+fn sp_resolve(st JsVal, request JsVal) JsVal {
+    var has_req = request.tag() != TAG_UNDEFINED && request.tag() != TAG_NULL
+    var session = JsVal.of_undefined()
+    var req_mode = JsVal.of_undefined()
+    if has_req {
+        session = sp_gp(request.share(), "session")
+        req_mode = sp_gp(request, "mode")
+    }
+    var has_sess = session.tag() != TAG_UNDEFINED && session.tag() != TAG_NULL
+
+    var extra = sp_gp(st.share(), "additionalWritableRoots")
+    if has_sess {
+        var regs = sp_gp(st.share(), "regs")
+        var idx = sp_session_regs_find(regs.share(), session.container_id())
+        if idx >= 0 {
+            var entry = regs.arr_get(idx)
+            var items = sp_gp(entry, "items")
+            var combined = JsVal.of_array()
+            if extra.tag() == TAG_ARRAY || extra.tag() == TAG_FROZEN_ARRAY {
+                var ei = 0
+                while ei < extra.arr_len() {
+                    combined.arr_push(extra.arr_get(ei))
+                    ei = ei + 1
+                }
+            }
+            var ii = 0
+            while ii < items.arr_len() {
+                combined.arr_push(sp_gp(items.arr_get(ii), "dir"))
+                ii = ii + 1
+            }
+            extra = resolve_additional_writable_roots(combined)
+        }
+    }
+
+    var mode_v = req_mode
+    if mode_v.tag() == TAG_UNDEFINED && has_sess {
+        mode_v = sp_override_of(st.share(), session.share())
+    }
+    if mode_v.tag() == TAG_UNDEFINED {
+        mode_v = sp_gp(st.share(), "defaultMode")
+    }
+
+    var ws = sp_session_workspace_root(st, session.share())
+    var out = JsVal.of_object()
+    out.set_str("mode", mode_v)
+    out.set_str("workspaceRoot", JsVal.of_str(ws))
+    if extra.tag() != TAG_UNDEFINED && extra.tag() != TAG_NULL {
+        out.set_str("additionalWritableRoots", extra)
+    }
+    if has_sess {
+        out.set_str("sessionId", sp_gp(session, "id"))
+    }
+    return out
+}
+
+fn sp_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ctor" {
+        var ctx_js = sp_arg(args, 0)
+        var config = sp_arg(args, 1)
+        var rid = 0
+        var refl = sp_gp(ctx_js.share(), "reflect")
+        if refl.tag() != TAG_UNDEFINED && refl.tag() != TAG_NULL {
+            var rv = sp_gp(refl, "_root_id")
+            if rv.tag() == TAG_INT {
+                rid = rv.as_int()
+            }
+        }
+        var self_obj = Service.construct(this_arg, Context { js_val: ctx_js, root_id: rid }, JsVal.of_str("sandboxPolicy"))
+
+        var mode_v = sp_gp(config.share(), "mode")
+        if mode_v.tag() == TAG_UNDEFINED {
+            mode_v = JsVal.of_str("read-only")
+        }
+        var ws_v = sp_gp(config.share(), "workspaceRoot")
+        var ws = ""
+        if ws_v.tag() == TAG_STR {
+            ws = ws_v.as_str()
+        } else {
+            ws = sp_get_cwd()
+        }
+        if !is_execution_world_path(ws.clone()) {
+            throw_plain_error("Error", "sandbox-policy: workspace root must be an absolute execution-world path without NUL bytes")
+            return self_obj
+        }
+        var extra_raw = sp_gp(config, "additionalWritableRoots")
+        var extra = resolve_additional_writable_roots(extra_raw)
+
+        var st = JsVal.of_object()
+        st.set_str("defaultMode", mode_v.share())
+        st.set_str("workspaceRoot", JsVal.of_str(ws.clone()))
+        st.set_str("additionalWritableRoots", extra.share())
+        st.set_str("regs", JsVal.of_array())
+        st.set_str("handle", JsVal.of_undefined())
+
+        var _st = define_property(self_obj.share(), JsKey.sym(sp_state_sym()), st)
+        self_obj.set_str("defaultMode", mode_v)
+        self_obj.set_str("workspaceRoot", JsVal.of_str(ws))
+        self_obj.set_str("additionalWritableRoots", extra)
+        return self_obj
+    }
+    if op == "service_init" {
+        var st = sp_get_state(this_arg.share())
+        var ctx_js = sp_gp(this_arg.share(), "ctx")
+        var projs = sp_gp(ctx_js.share(), "sessionProjections")
+        var def = JsVal.of_object()
+        def.set_str("key", JsVal.of_str("sandboxMode"))
+        def.set_str("stateVersion", JsVal.of_int(1))
+        def.set_str("stateSchema", sp_make_mode_state_schema())
+        def.set_str("init", sp_mk_cb("proj_init", JsVal.of_undefined()))
+        def.set_str("apply", sp_mk_cb("proj_apply", JsVal.of_undefined()))
+        var reg_p = sp_call_1(sp_gp(projs.share(), "register"), projs, def)
+        var init_state = JsVal.of_object()
+        init_state.set_str("st", st)
+        init_state.set_str("ctx", ctx_js)
+        init_state.set_str("self", this_arg)
+        return promise_then(promise_resolve(reg_p), sp_mk_cb("after_proj_reg", init_state), JsVal.of_undefined())
+    }
+    if op == "after_proj_reg" {
+        var handle = sp_arg(args, 0)
+        var st = sp_gp(state.share(), "st")
+        st.set_str("handle", handle)
+        var ctx_js = sp_gp(state.share(), "ctx")
+        var self_obj = sp_gp(state, "self")
+        var deps = JsVal.of_array()
+        deps.arr_push(JsVal.of_str("systemPrompt"))
+        var _ir = sp_call_2(sp_gp(ctx_js.share(), "inject"), ctx_js, deps, sp_mk_cb("inject_system_prompt", self_obj))
+        return JsVal.of_undefined()
+    }
+    if op == "inject_system_prompt" {
+        var scope_ctx = sp_arg(args, 0)
+        var sp_svc = sp_gp(scope_ctx, "systemPrompt")
+        var order = sp_call_1(sp_gp(sp_svc.share(), "getContextOrder"), sp_svc.share(), JsVal.of_str("SANDBOX_POLICY"))
+        var entry = JsVal.of_object()
+        entry.set_str("name", JsVal.of_str("sandbox:policy"))
+        entry.set_str("order", order)
+        entry.set_str("text", sp_mk_cb("context_text", state))
+        var _cr = sp_call_1(sp_gp(sp_svc.share(), "context"), sp_svc, entry)
+        return JsVal.of_undefined()
+    }
+    if op == "context_text" {
+        var cctx = sp_arg(args, 0)
+        var agent = sp_gp(cctx, "agent")
+        var session = sp_gp(agent, "session")
+        if session.tag() == TAG_UNDEFINED || session.tag() == TAG_NULL {
+            return JsVal.of_str("")
+        }
+        var req = JsVal.of_object()
+        req.set_str("session", session)
+        var policy = sp_resolve(sp_get_state(state), req)
+        return JsVal.of_str(render_policy_context(policy))
+    }
+    if op == "config_validate" {
+        var input = sp_arg(args, 0)
+        var sr = _sp_cfg_schema_box.get(0).standard().validate(input)
+        var res = JsVal.of_object()
+        if sr.ok {
+            res.set_str("value", sr.value.share())
+            return res
+        }
+        var issues = JsVal.of_array()
+        var issue = JsVal.of_object()
+        issue.set_str("message", JsVal.of_str(sr.issue_message(0)))
+        if sr.issue_has_path(0) {
+            issue.set_str("path", sr.issue_path_ref(0))
+        }
+        issues.arr_push(issue)
+        res.set_str("issues", issues)
+        return res
+    }
+    if op == "state_schema_parse" {
+        var v = sp_arg(args, 0)
+        if v.tag() == TAG_NULL || sp_is_valid_mode(v.share()) {
+            return v
+        }
+        throw_plain_error("Error", "invalid sandboxMode projection state")
+        return JsVal.of_undefined()
+    }
+    if op == "state_schema_safe_parse" {
+        var v = sp_arg(args, 0)
+        var res = JsVal.of_object()
+        if v.tag() == TAG_NULL || sp_is_valid_mode(v.share()) {
+            res.set_str("success", JsVal.of_bool(true))
+            res.set_str("data", v)
+        } else {
+            res.set_str("success", JsVal.of_bool(false))
+            var err = JsVal.of_object()
+            err.set_str("message", JsVal.of_str("invalid sandboxMode projection state"))
+            res.set_str("error", err)
+        }
+        return res
+    }
+    if op == "proj_init" {
+        return JsVal.of_null()
+    }
+    if op == "proj_apply" {
+        var cur = sp_arg(args, 0)
+        var ev = sp_arg(args, 1)
+        var ty = sp_gp(ev.share(), "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "sandbox/mode" {
+            return sp_gp(sp_gp(ev, "data"), "mode")
+        }
+        return cur
+    }
+    if op == "resolve" {
+        var st = sp_get_state(this_arg)
+        return sp_resolve(st, sp_arg(args, 0))
+    }
+    if op == "overrideOf" {
+        var st = sp_get_state(this_arg)
+        return sp_override_of(st, sp_arg(args, 0))
+    }
+    if op == "registerWritableRoot" {
+        var session = sp_arg(args, 0)
+        var dir_v = sp_arg(args, 1)
+        var arr = JsVal.of_array()
+        arr.arr_push(dir_v.share())
+        var _val = resolve_additional_writable_roots(arr)
+        var st = sp_get_state(this_arg.share())
+        var ctx_js = sp_gp(this_arg, "ctx")
+        var eff_state = JsVal.of_object()
+        eff_state.set_str("regs", sp_gp(st, "regs"))
+        eff_state.set_str("cid", JsVal.of_int(session.container_id()))
+        eff_state.set_str("dir", dir_v)
+        return sp_call_2(
+            sp_gp(ctx_js.share(), "effect"),
+            ctx_js,
+            sp_mk_cb("root_effect_setup", eff_state),
+            JsVal.of_str("sandboxPolicy.registerWritableRoot()")
+        )
+    }
+    if op == "root_effect_setup" {
+        var regs = sp_gp(state.share(), "regs")
+        var cid = sp_gp(state.share(), "cid").as_int()
+        var dir_v = sp_gp(state, "dir")
+        var idx = sp_session_regs_find(regs.share(), cid)
+        var items = JsVal.of_array()
+        if idx >= 0 {
+            items = sp_gp(regs.arr_get(idx), "items")
+        } else {
+            var entry = JsVal.of_object()
+            entry.set_str("cid", JsVal.of_int(cid))
+            entry.set_str("items", items.share())
+            regs.arr_push(entry)
+        }
+        var gid = _sp_next_grant_id
+        _sp_next_grant_id = _sp_next_grant_id + 1
+        var item = JsVal.of_object()
+        item.set_str("id", JsVal.of_int(gid))
+        item.set_str("dir", dir_v)
+        items.arr_push(item)
+        var disp_st = JsVal.of_object()
+        disp_st.set_str("regs", regs)
+        disp_st.set_str("cid", JsVal.of_int(cid))
+        disp_st.set_str("id", JsVal.of_int(gid))
+        return sp_mk_cb("root_effect_dispose", disp_st)
+    }
+    if op == "root_effect_dispose" {
+        var regs = sp_gp(state.share(), "regs")
+        var cid = sp_gp(state.share(), "cid").as_int()
+        var gid = sp_gp(state, "id").as_int()
+        var idx = sp_session_regs_find(regs.share(), cid)
+        if idx >= 0 {
+            var items = sp_gp(regs.arr_get(idx), "items")
+            var ii = 0
+            while ii < items.arr_len() {
+                if sp_gp(items.arr_get(ii), "id").as_int() == gid {
+                    items.arr_splice_remove_one(ii)
+                    break
+                }
+                ii = ii + 1
+            }
+            if items.arr_len() == 0 {
+                regs.arr_splice_remove_one(idx)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn sp_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpCb { op: op.clone(), state: state })
+}
+
+/// Cordis `SandboxPolicyService` (`export class SandboxPolicyService extends Service`).
+pub type SandboxPolicyService {
+    pub js_val JsVal
+
+    static fn ctor() JsVal {
+        if _sp_ctor_box.len() == 0 {
+            var sub_ctor = Service.define_subclass(
+                "SandboxPolicyService",
+                Service.ctor_js(),
+                SpCb { op: "ctor", state: JsVal.of_undefined() }
+            )
+            var sub_proto = proxy_get(sub_ctor.share(), JsKey.str("prototype"), sub_ctor.share())
+            var _init = define_property(sub_proto.share(), JsKey.sym(sym_init()), sp_mk_cb("service_init", JsVal.of_undefined()))
+            sub_proto.set_str("resolve", sp_mk_cb("resolve", JsVal.of_undefined()))
+            sub_proto.set_str("overrideOf", sp_mk_cb("overrideOf", JsVal.of_undefined()))
+            sub_proto.set_str("registerWritableRoot", sp_mk_cb("registerWritableRoot", JsVal.of_undefined()))
+            var inj = JsVal.of_array()
+            inj.arr_push(JsVal.of_str("sessionProjections"))
+            sub_ctor.set_str("inject", inj)
+            sub_ctor.set_str("Config", sandbox_policy_config_schema().raw)
+            _sp_ctor_box.push(sub_ctor.move)
+        }
+        return _sp_ctor_box.get(0).share()
+    }
+}
