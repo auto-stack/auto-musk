@@ -1,0 +1,618 @@
+// Pure Auto `@deepseek-ai/dsh-user-approval` service & policy projection mirrored from
+// `packages/interaction/user-approval/src/index.ts`
+// (blob df48aca514cbf47509a3a499dbe866a6e9015b89) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use schemastery.index.Schema
+use schemastery.index.schema_const
+use schemastery.index.schema_object
+use schemastery.index.schema_union
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use util_crypto.index.random_uuid
+use dsh_llm.index.create_user_message
+use dsh_scope.index.scope_target
+
+pub use types.ApprovalOutcome
+pub use types.ApprovalRequestEvent
+pub use types.ApprovalRequestId
+pub use types.approval_request_id
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+const NEVER_SENTENCE Str = "Approval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`)."
+const ASK_SENTENCE Str = "Approval prompts are enabled in this session: operations that require approval may ask through the configured answerers; without an available answerer, the request fails closed."
+
+var _ua_state_sym_box List<JsSymbol> = List<JsSymbol>.new()
+var _ua_ctor_box List<JsVal> = List<JsVal>.new()
+var _ua_cfg_schema_box List<Schema> = List<Schema>.new()
+
+/// Every `ApprovalPolicy` discriminant in upstream order (`APPROVAL_POLICIES`).
+pub fn approval_policies() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("ask"))
+    out.arr_push(JsVal.of_str("never"))
+    return out
+}
+
+fn ua_is_valid_policy(v JsVal) bool {
+    if v.tag() != TAG_STR {
+        return false
+    }
+    var s = v.as_str()
+    return s == "ask" || s == "never"
+}
+
+fn ua_is_valid_outcome(v JsVal) bool {
+    if v.tag() != TAG_STR {
+        return false
+    }
+    var s = v.as_str()
+    return s == "allowed-once" || s == "rejected" || s == "cancelled" || s == "unavailable"
+}
+
+fn ua_policy_notice_name(policy Str) Str {
+    if policy == "never" {
+        return "never ask the user for approval"
+    }
+    return "ask the user for approval"
+}
+
+fn ua_state_sym() JsSymbol {
+    if _ua_state_sym_box.len() == 0 {
+        var s = JsSymbol.unique("dsh.userApproval.state")
+        _ua_state_sym_box.push(s.move)
+    }
+    return JsSymbol {
+        id: _ua_state_sym_box.get(0).id,
+        desc: _ua_state_sym_box.get(0).desc.clone(),
+        is_global: _ua_state_sym_box.get(0).is_global,
+        global_key: _ua_state_sym_box.get(0).global_key.clone()
+    }
+}
+
+fn ua_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ua_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ua_call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn ua_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn ua_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn ua_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn ua_call_4(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn ua_get_state(self_obj JsVal) JsVal {
+    return proxy_get(self_obj.share(), JsKey.sym(ua_state_sym()), self_obj)
+}
+
+fn ua_is_valid_approval_state(v JsVal) bool {
+    if v.tag() != TAG_OBJECT {
+        return false
+    }
+    var pol = ua_gp(v.share(), "policy")
+    var pol_ok = pol.tag() == TAG_NULL || ua_is_valid_policy(pol)
+    if !pol_ok {
+        return false
+    }
+    var turn_v = ua_gp(v, "turnOpen")
+    return turn_v.tag() == TAG_BOOL
+}
+
+/// Build the Schemastery config schema (`ApprovalService.Config`).
+pub fn approval_config_schema() Schema {
+    if _ua_cfg_schema_box.len() == 0 {
+        var opts = List<JsVal>.new()
+        opts.push(schema_const(JsVal.of_str("ask")).raw)
+        opts.push(schema_const(JsVal.of_str("never")).raw)
+        var pol_schema = schema_union(opts).default_val(JsVal.of_str("ask"))
+
+        var fields = JsVal.of_object()
+        fields.set_str("policy", pol_schema.raw.share())
+        var cfg_s = schema_object(fields)
+
+        var std_obj = JsVal.of_object()
+        std_obj.set_str("version", JsVal.of_int(1))
+        std_obj.set_str("vendor", JsVal.of_str("schemastery"))
+        std_obj.set_str("validate", ua_mk_cb("config_validate", JsVal.of_undefined()))
+        cfg_s.raw.set_str("~standard", std_obj)
+        _ua_cfg_schema_box.push(cfg_s.move)
+    }
+    return Schema {
+        raw: _ua_cfg_schema_box.get(0).raw.share(),
+        uid_val: _ua_cfg_schema_box.get(0).uid_val
+    }
+}
+
+/// Build the `approvalState` session projection definition.
+pub fn approval_state_definition() JsVal {
+    var schema = JsVal.of_object()
+    schema.set_str("parse", ua_mk_cb("state_schema_parse", JsVal.of_undefined()))
+    schema.set_str("safeParse", ua_mk_cb("state_schema_safe_parse", JsVal.of_undefined()))
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("approvalState"))
+    def.set_str("stateVersion", JsVal.of_int(1))
+    def.set_str("stateSchema", schema)
+    def.set_str("init", ua_mk_cb("proj_init", JsVal.of_undefined()))
+    def.set_str("apply", ua_mk_cb("proj_apply", JsVal.of_undefined()))
+    return def
+}
+
+/// Append a validated `approval/policy` event to `session` (`setApprovalPolicy`).
+pub fn set_approval_policy(session JsVal, policy Str) void {
+    if policy != "ask" && policy != "never" {
+        throw_plain_error("TypeError", "approval policy must be one of \"ask\" or \"never\"")
+        return
+    }
+    var payload = JsVal.of_object()
+    payload.set_str("policy", JsVal.of_str(policy))
+    var append_fn = ua_gp(session.share(), "append")
+    var _ar = ua_call_2(append_fn, session, JsVal.of_str("approval/policy"), payload)
+}
+
+fn ua_state_of(st JsVal, session JsVal) JsVal {
+    var handle = ua_gp(st, "handle")
+    var state_of_fn = ua_gp(handle.share(), "stateOf")
+    return ua_call_1(state_of_fn, handle, session)
+}
+
+fn ua_override_of(st JsVal, session JsVal) JsVal {
+    var cur = ua_state_of(st, session)
+    var pol = ua_gp(cur, "policy")
+    if pol.tag() == TAG_NULL || pol.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    return pol
+}
+
+fn ua_effective_policy(st JsVal, session JsVal) Str {
+    var ov = ua_override_of(st.share(), session)
+    if ov.tag() == TAG_STR {
+        return ov.as_str()
+    }
+    var cfg_pol = ua_gp(st, "defaultPolicy")
+    if cfg_pol.tag() == TAG_STR {
+        return cfg_pol.as_str()
+    }
+    return "ask"
+}
+
+fn ua_decide(self_obj JsVal, st JsVal, req JsVal, session JsVal) JsVal {
+    var sig = ua_gp(req.share(), "signal")
+    var has_sig = sig.tag() != TAG_UNDEFINED && sig.tag() != TAG_NULL
+    if has_sig {
+        var aborted = ua_gp(sig.share(), "aborted").as_bool()
+        if aborted {
+            return promise_resolve(JsVal.of_str("cancelled"))
+        }
+    }
+    if ua_effective_policy(st, session) == "never" {
+        return promise_resolve(JsVal.of_str("rejected"))
+    }
+    var wf_st = JsVal.of_object()
+    wf_st.set_str("ctx", ua_gp(self_obj, "ctx"))
+    wf_st.set_str("req", req)
+    var start_p = promise_then(promise_resolve(JsVal.of_undefined()), ua_mk_cb("decide_invoke", wf_st), JsVal.of_undefined())
+    var answer = promise_then(start_p, ua_mk_cb("decide_normalize", JsVal.of_undefined()), ua_mk_cb("decide_catch", JsVal.of_undefined()))
+    if !has_sig {
+        return answer
+    }
+    var d = promise_with_resolvers()
+    var prom = ua_gp(d.share(), "promise")
+    var res_fn = ua_gp(d, "resolve")
+    var race_st = JsVal.of_object()
+    race_st.set_str("signal", sig.share())
+    race_st.set_str("resolve", res_fn)
+    race_st.set_str("onAbort", JsVal.of_undefined())
+    var on_abort = ua_mk_cb("race_on_abort", race_st.share())
+    race_st.set_str("onAbort", on_abort.share())
+    var opts = JsVal.of_object()
+    opts.set_str("once", JsVal.of_bool(true))
+    var _add = ua_call_3(ua_gp(sig.share(), "addEventListener"), sig, JsVal.of_str("abort"), on_abort, opts)
+    var _t = promise_then(answer, ua_mk_cb("race_on_answer", race_st), JsVal.of_undefined())
+    return prom
+}
+
+fn ua_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ctor" {
+        var ctx_js = ua_arg(args, 0)
+        var config = ua_arg(args, 1)
+        var rid = 0
+        var refl = ua_gp(ctx_js.share(), "reflect")
+        if refl.tag() != TAG_UNDEFINED && refl.tag() != TAG_NULL {
+            var rv = ua_gp(refl, "_root_id")
+            if rv.tag() == TAG_INT {
+                rid = rv.as_int()
+            }
+        }
+        var self_obj = Service.construct(this_arg, Context { js_val: ctx_js, root_id: rid }, JsVal.of_str("approval"))
+        var pol_v = ua_gp(config.share(), "policy")
+        var default_pol = "ask"
+        if pol_v.tag() == TAG_STR {
+            default_pol = pol_v.as_str()
+        }
+        var st = JsVal.of_object()
+        st.set_str("defaultPolicy", JsVal.of_str(default_pol))
+        st.set_str("handle", JsVal.of_undefined())
+        var _st = define_property(self_obj.share(), JsKey.sym(ua_state_sym()), st)
+        self_obj.set_str("config", config)
+        return self_obj
+    }
+    if op == "service_init" {
+        var st = ua_get_state(this_arg.share())
+        var ctx_js = ua_gp(this_arg.share(), "ctx")
+        var projs = ua_gp(ctx_js.share(), "sessionProjections")
+        var reg_p = ua_call_1(ua_gp(projs.share(), "register"), projs, approval_state_definition())
+        var init_st = JsVal.of_object()
+        init_st.set_str("st", st)
+        init_st.set_str("ctx", ctx_js)
+        init_st.set_str("self", this_arg)
+        return promise_then(promise_resolve(reg_p), ua_mk_cb("after_proj_reg", init_st), JsVal.of_undefined())
+    }
+    if op == "after_proj_reg" {
+        var handle = ua_arg(args, 0)
+        var ctx_js = ua_gp(state.share(), "ctx")
+        var fiber = ua_gp(ctx_js.share(), "fiber")
+        var uid_v = ua_gp(fiber, "uid")
+        if uid_v.tag() == TAG_NULL {
+            return JsVal.of_undefined()
+        }
+        var st = ua_gp(state.share(), "st")
+        st.set_str("handle", handle)
+        var self_obj = ua_gp(state, "self")
+        var deps = JsVal.of_array()
+        deps.arr_push(JsVal.of_str("systemPrompt"))
+        var fib = ua_call_2(ua_gp(ctx_js.share(), "inject"), ctx_js, deps, ua_mk_cb("inject_system_prompt", self_obj))
+        var settled = ua_gp(fib.share(), "await_settled")
+        if settled.tag() != TAG_UNDEFINED {
+            return promise_then(promise_resolve(ua_call_0(settled, fib)), ua_mk_cb("noop_undef", JsVal.of_undefined()), JsVal.of_undefined())
+        }
+        return promise_then(promise_resolve(fib), ua_mk_cb("noop_undef", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "noop_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "inject_system_prompt" {
+        var scope_ctx = ua_arg(args, 0)
+        var sp_svc = ua_gp(scope_ctx, "systemPrompt")
+        var order = ua_call_1(ua_gp(sp_svc.share(), "getContextOrder"), sp_svc.share(), JsVal.of_str("APPROVAL_POLICY"))
+        var entry = JsVal.of_object()
+        entry.set_str("name", JsVal.of_str("approval:policy"))
+        entry.set_str("order", order)
+        entry.set_str("text", ua_mk_cb("context_text", state))
+        var _cr = ua_call_1(ua_gp(sp_svc.share(), "context"), sp_svc, entry)
+        return JsVal.of_undefined()
+    }
+    if op == "context_text" {
+        var cctx = ua_arg(args, 0)
+        var agent = ua_gp(cctx, "agent")
+        if agent.tag() == TAG_UNDEFINED || agent.tag() == TAG_NULL {
+            return JsVal.of_str("")
+        }
+        var session = ua_gp(agent, "session")
+        var pol = ua_effective_policy(ua_get_state(state), session)
+        if pol == "never" {
+            return JsVal.of_str(NEVER_SENTENCE)
+        }
+        return JsVal.of_str(ASK_SENTENCE)
+    }
+    if op == "config_validate" {
+        var input = ua_arg(args, 0)
+        var sr = _ua_cfg_schema_box.get(0).standard().validate(input)
+        var res = JsVal.of_object()
+        if sr.ok {
+            res.set_str("value", sr.value.share())
+            return res
+        }
+        var issues = JsVal.of_array()
+        var issue = JsVal.of_object()
+        issue.set_str("message", JsVal.of_str(sr.issue_message(0)))
+        if sr.issue_has_path(0) {
+            issue.set_str("path", sr.issue_path_ref(0))
+        }
+        issues.arr_push(issue)
+        res.set_str("issues", issues)
+        return res
+    }
+    if op == "state_schema_parse" {
+        var v = ua_arg(args, 0)
+        if ua_is_valid_approval_state(v.share()) {
+            return v
+        }
+        throw_plain_error("Error", "invalid approvalState projection state")
+        return JsVal.of_undefined()
+    }
+    if op == "state_schema_safe_parse" {
+        var v = ua_arg(args, 0)
+        var res = JsVal.of_object()
+        if ua_is_valid_approval_state(v.share()) {
+            res.set_str("success", JsVal.of_bool(true))
+            res.set_str("data", v)
+        } else {
+            res.set_str("success", JsVal.of_bool(false))
+            var err = JsVal.of_object()
+            err.set_str("message", JsVal.of_str("invalid approvalState projection state"))
+            res.set_str("error", err)
+        }
+        return res
+    }
+    if op == "proj_init" {
+        var init_st = JsVal.of_object()
+        init_st.set_str("policy", JsVal.of_null())
+        init_st.set_str("turnOpen", JsVal.of_bool(false))
+        return init_st
+    }
+    if op == "proj_apply" {
+        var cur = ua_arg(args, 0)
+        var ev = ua_arg(args, 1)
+        var ty_v = ua_gp(ev.share(), "type")
+        if ty_v.tag() != TAG_STR {
+            return cur
+        }
+        var ty = ty_v.as_str()
+        if ty == "approval/policy" {
+            var next_pol = ua_gp(ua_gp(ev, "data"), "policy")
+            var cur_pol = ua_gp(cur.share(), "policy")
+            if cur_pol.tag() == TAG_STR && next_pol.tag() == TAG_STR && cur_pol.as_str() == next_pol.as_str() {
+                return cur
+            }
+            var out = JsVal.of_object()
+            out.set_str("policy", next_pol)
+            out.set_str("turnOpen", ua_gp(cur, "turnOpen"))
+            return out
+        }
+        if ty == "turn/start" {
+            var is_open = ua_gp(cur.share(), "turnOpen").as_bool()
+            if is_open {
+                return cur
+            }
+            var out = JsVal.of_object()
+            out.set_str("policy", ua_gp(cur, "policy"))
+            out.set_str("turnOpen", JsVal.of_bool(true))
+            return out
+        }
+        if ty == "turn/end" {
+            var is_open = ua_gp(cur.share(), "turnOpen").as_bool()
+            if !is_open {
+                return cur
+            }
+            var out = JsVal.of_object()
+            out.set_str("policy", ua_gp(cur, "policy"))
+            out.set_str("turnOpen", JsVal.of_bool(false))
+            return out
+        }
+        return cur
+    }
+    if op == "overrideOf" {
+        return ua_override_of(ua_get_state(this_arg), ua_arg(args, 0))
+    }
+    if op == "setPolicy" {
+        var agent = ua_arg(args, 0)
+        var pol_v = ua_arg(args, 1)
+        var policy = ""
+        if pol_v.tag() == TAG_STR {
+            policy = pol_v.as_str()
+        }
+        var session = ua_gp(agent.share(), "session")
+        var previous = ua_effective_policy(ua_get_state(this_arg), session.share())
+        if previous == policy {
+            return JsVal.of_undefined()
+        }
+        set_approval_policy(session, policy.clone())
+        var block = JsVal.of_object()
+        block.set_str("type", JsVal.of_str("text"))
+        var notice_text = "The user changed the approval policy from \"" + ua_policy_notice_name(previous) + "\" to \"" + ua_policy_notice_name(policy) + "\"."
+        block.set_str("text", JsVal.of_str(notice_text))
+        var content = JsVal.of_array()
+        content.arr_push(block)
+        var source = JsVal.of_object()
+        source.set_str("kind", JsVal.of_str("user-approval"))
+        var notice_in = JsVal.of_object()
+        notice_in.set_str("content", content)
+        notice_in.set_str("source", source)
+        var notice_msg = create_user_message(notice_in)
+        var _ir = ua_call_1(ua_gp(agent.share(), "inject"), agent, notice_msg)
+        return JsVal.of_undefined()
+    }
+    if op == "request" {
+        var req = ua_arg(args, 0)
+        var st = ua_get_state(this_arg.share())
+        var agent = ua_gp(req.share(), "agent")
+        var session = ua_gp(agent, "session")
+        var cur_st = ua_state_of(st.share(), session.share())
+        var turn_open = ua_gp(cur_st, "turnOpen").as_bool()
+        if !turn_open {
+            return promise_reject(ua_make_plain_err("Error", "approval.request() outside an open turn: the approval/asked + approval/decided audit pair must be turn-enclosed (a bare event between turns is crash-tail garbage on reload). Ask from inside the turn that needs the decision."))
+        }
+        var rid_str = approval_request_id(random_uuid())
+        var asked = JsVal.of_object()
+        asked.set_str("id", JsVal.of_str(rid_str.clone()))
+        asked.set_str("toolName", ua_gp(req.share(), "toolName"))
+        var cid = ua_gp(req.share(), "callId")
+        if cid.tag() != TAG_UNDEFINED {
+            asked.set_str("callId", cid)
+        }
+        var rsn = ua_gp(req.share(), "reason")
+        if rsn.tag() != TAG_UNDEFINED {
+            asked.set_str("reason", rsn)
+        }
+        var threw = false
+        var err_val = JsVal.of_undefined()
+        try {
+            var _ap = ua_call_2(ua_gp(session.share(), "append"), session.share(), JsVal.of_str("approval/asked"), asked)
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err_val)
+        }
+        var dec_p = ua_decide(this_arg, st, req, session.share())
+        var fin_st = JsVal.of_object()
+        fin_st.set_str("session", session)
+        fin_st.set_str("id", JsVal.of_str(rid_str))
+        return promise_then(dec_p, ua_mk_cb("request_after_decide", fin_st), JsVal.of_undefined())
+    }
+    if op == "request_after_decide" {
+        var outcome = ua_arg(args, 0)
+        var session = ua_gp(state.share(), "session")
+        var rid = ua_gp(state, "id")
+        var decided = JsVal.of_object()
+        decided.set_str("id", rid)
+        decided.set_str("outcome", outcome.share())
+        var _ap = ua_call_2(ua_gp(session.share(), "append"), session, JsVal.of_str("approval/decided"), decided)
+        return outcome
+    }
+    if op == "decide_invoke" {
+        var ctx_js = ua_gp(state.share(), "ctx")
+        var req = ua_gp(state, "req")
+        var agent = ua_gp(req.share(), "agent")
+        var target = scope_target(agent.share(), agent)
+        var wf_fn = ua_gp(ctx_js.share(), "waterfall")
+        return ua_call_4(wf_fn, ctx_js, target, JsVal.of_str("approval/request"), req, ua_mk_cb("decide_default", JsVal.of_undefined()))
+    }
+    if op == "decide_default" {
+        return promise_resolve(JsVal.of_str("unavailable"))
+    }
+    if op == "decide_normalize" {
+        var out_v = ua_arg(args, 0)
+        if ua_is_valid_outcome(out_v.share()) {
+            return out_v
+        }
+        return JsVal.of_str("unavailable")
+    }
+    if op == "decide_catch" {
+        return JsVal.of_str("unavailable")
+    }
+    if op == "race_on_abort" {
+        var sig = ua_gp(state.share(), "signal")
+        var on_abort = ua_gp(state.share(), "onAbort")
+        var res_fn = ua_gp(state, "resolve")
+        var _rm = ua_call_2(ua_gp(sig.share(), "removeEventListener"), sig, JsVal.of_str("abort"), on_abort)
+        var _rv = ua_call_1(res_fn, JsVal.of_undefined(), JsVal.of_str("cancelled"))
+        return JsVal.of_undefined()
+    }
+    if op == "race_on_answer" {
+        var outcome = ua_arg(args, 0)
+        var sig = ua_gp(state.share(), "signal")
+        var on_abort = ua_gp(state.share(), "onAbort")
+        var res_fn = ua_gp(state, "resolve")
+        var _rm = ua_call_2(ua_gp(sig.share(), "removeEventListener"), sig, JsVal.of_str("abort"), on_abort)
+        var _rv = ua_call_1(res_fn, JsVal.of_undefined(), outcome)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ua_make_plain_err(name Str, message Str) JsVal {
+    var err_val = JsVal.of_undefined()
+    try {
+        throw_plain_error(name, message)
+    } catch m {
+        err_val = take_thrown_val(m)
+    }
+    return err_val
+}
+
+type UaCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ua_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = UaCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn ua_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), UaCb { op: op.clone(), state: state })
+}
+
+/// Cordis `ApprovalService` (`export class ApprovalService extends Service`).
+pub type ApprovalService {
+    pub js_val JsVal
+
+    static fn ctor() JsVal {
+        if _ua_ctor_box.len() == 0 {
+            var sub_ctor = Service.define_subclass(
+                "ApprovalService",
+                Service.ctor_js(),
+                UaCb { op: "ctor", state: JsVal.of_undefined() }
+            )
+            var sub_proto = proxy_get(sub_ctor.share(), JsKey.str("prototype"), sub_ctor.share())
+            var _init = define_property(sub_proto.share(), JsKey.sym(sym_init()), ua_mk_cb("service_init", JsVal.of_undefined()))
+            sub_proto.set_str("overrideOf", ua_mk_cb("overrideOf", JsVal.of_undefined()))
+            sub_proto.set_str("setPolicy", ua_mk_cb("setPolicy", JsVal.of_undefined()))
+            sub_proto.set_str("request", ua_mk_cb("request", JsVal.of_undefined()))
+            var inj = JsVal.of_array()
+            inj.arr_push(JsVal.of_str("sessionProjections"))
+            sub_ctor.set_str("inject", inj)
+            sub_ctor.set_str("Config", approval_config_schema().raw)
+            _ua_ctor_box.push(sub_ctor.move)
+        }
+        return _ua_ctor_box.get(0).share()
+    }
+}

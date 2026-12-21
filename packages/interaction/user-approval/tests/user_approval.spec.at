@@ -1,0 +1,610 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/user-approval.ts` (PLAN-072).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_scope.index.create_scope
+use dsh_session.index.SESSION_FORMAT_VERSION
+use dsh_session.index.Session
+use dsh_session.index.session_id
+use dsh_session_projection.index.SessionProjectionRegistry
+use dsh_system_prompt.index.js_system_prompt_ctor
+use dsh_user_approval.index.ApprovalService
+use dsh_user_approval.index.approval_policies
+use dsh_user_approval.index.approval_request_id
+use dsh_user_approval.index.set_approval_policy
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+const PROMISE_REJECTED int = 2
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            var v = proxy_get(fields.share(), JsKey.str(kn.clone()), fields.share())
+            if v.tag() != TAG_UNDEFINED {
+                row.set_str(kn, v)
+            }
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn await_promise(p JsVal) JsVal {
+    drain_microtasks()
+    if promise_state(p.share()) == PROMISE_REJECTED {
+        return promise_reason(p)
+    }
+    return promise_value(p)
+}
+
+fn is_rejected(p JsVal) bool {
+    drain_microtasks()
+    return promise_state(p) == PROMISE_REJECTED
+}
+
+fn dispose_fiber(fiber_js JsVal) void {
+    var _r = await_promise(call_0(gp(fiber_js.share(), "dispose"), fiber_js))
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    var i = 0
+    while i + nn <= hn {
+        if hay.slice(i, i + nn) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn find_ctx_entry(assembled JsVal, name Str) JsVal {
+    var arr = gp(assembled, "contexts")
+    var i = 0
+    while i < arr.arr_len() {
+        var entry = arr.arr_get(i)
+        var nm = gp(entry.share(), "name")
+        if nm.tag() == TAG_STR && nm.as_str() == name {
+            return entry
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn make_session(id Str) JsVal {
+    var sid = session_id(id)
+    var hdr = JsVal.of_object()
+    hdr.set_str("version", JsVal.of_int(SESSION_FORMAT_VERSION))
+    hdr.set_str("id", JsVal.of_str(sid.clone()))
+    hdr.set_str("createdAt", JsVal.of_int(0))
+    hdr.set_str("isSeeded", JsVal.of_bool(false))
+    return Session.create(sid, JsVal.of_undefined(), hdr, JsVal.of_undefined(), JsVal.of_undefined()).js_val
+}
+
+fn sp_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "proj_plugin_apply" {
+        var scope_js = arg_at(args, 0)
+        var rid = 0
+        var refl = gp(scope_js.share(), "reflect")
+        if refl.tag() == TAG_OBJECT {
+            var rv = gp(refl, "_root_id")
+            if rv.tag() == TAG_INT {
+                rid = rv.as_int()
+            }
+        }
+        var _p = SessionProjectionRegistry.create(Context { js_val: scope_js, root_id: rid })
+        return JsVal.of_undefined()
+    }
+    if op == "agent_inject" {
+        var msg_in = arg_at(args, 0)
+        var content = gp(msg_in, "content")
+        var text_s = ""
+        if content.arr_len() > 0 {
+            var tv = gp(content.arr_get(0), "text")
+            if tv.tag() == TAG_STR {
+                text_s = tv.as_str()
+            }
+        }
+        state.arr_push(JsVal.of_str(text_s))
+        return JsVal.of_undefined()
+    }
+    if op == "throw_sync" {
+        throw_plain_error("Error", "boom sync")
+        return JsVal.of_undefined()
+    }
+    if op == "return_bogus" {
+        return promise_resolve(JsVal.of_str("bogus"))
+    }
+    if op == "record_allow" {
+        var req = arg_at(args, 0)
+        var tag_s = gp(state.share(), "tag").as_str()
+        var tool_s = gp(req, "toolName").as_str()
+        gp(state, "seen").arr_push(JsVal.of_str(tag_s + ":" + tool_s))
+        return promise_resolve(JsVal.of_str("allowed-once"))
+    }
+    if op == "count_allow" {
+        var n = gp(state.share(), "count").as_int()
+        state.set_str("count", JsVal.of_int(n + 1))
+        return promise_resolve(JsVal.of_str("allowed-once"))
+    }
+    if op == "pending_deferred" {
+        return state
+    }
+    if op == "sig_add" {
+        var listener = arg_at(args, 1)
+        gp(state, "listeners").arr_push(listener)
+        return JsVal.of_undefined()
+    }
+    if op == "sig_remove" {
+        var listener = arg_at(args, 1)
+        var ls = gp(state, "listeners")
+        var i = 0
+        while i < ls.arr_len() {
+            if ls.arr_get(i).same_ref(listener.share()) {
+                ls.arr_splice_remove_one(i)
+                return JsVal.of_undefined()
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpCb { op: op.clone(), state: state })
+}
+
+fn make_agent(session JsVal, notices JsVal) JsVal {
+    var base = JsVal.of_object()
+    base.set_str("session", session)
+    base.set_str("inject", mk_cb("agent_inject", notices))
+    return base
+}
+
+fn make_abort_signal() JsVal {
+    var listeners = JsVal.of_array()
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("listeners", listeners.share())
+    sig.set_str("addEventListener", mk_cb("sig_add", sig.share()))
+    sig.set_str("removeEventListener", mk_cb("sig_remove", sig.share()))
+    return sig
+}
+
+fn fire_abort(sig JsVal) void {
+    sig.set_str("aborted", JsVal.of_bool(true))
+    var ls = gp(sig, "listeners")
+    var snap = JsVal.of_array()
+    var i = 0
+    while i < ls.arr_len() {
+        snap.arr_push(ls.arr_get(i))
+        i = i + 1
+    }
+    var j = 0
+    while j < snap.arr_len() {
+        var _r = call_0(snap.arr_get(j), JsVal.of_undefined())
+        j = j + 1
+    }
+}
+
+fn err_info(e JsVal) JsVal {
+    var out = JsVal.of_object()
+    var nm = gp(e.share(), "name")
+    var msg_v = gp(e, "message")
+    var name_s = ""
+    if nm.tag() == TAG_STR {
+        name_s = nm.as_str()
+    }
+    var has_msg = msg_v.tag() == TAG_STR && msg_v.as_str().len() > 0
+    out.set_str("name", JsVal.of_str(name_s))
+    out.set_str("hasMsg", JsVal.of_bool(has_msg))
+    return out
+}
+
+fn mount_approval(ctx Context, default_policy Str, with_prompt bool) void {
+    var proj_plg = JsVal.of_object()
+    proj_plg.set_str("name", JsVal.of_str("SessionProjectionRegistry"))
+    proj_plg.set_str("apply", mk_cb("proj_plugin_apply", JsVal.of_undefined()))
+    var _f1 = ctx.plugin(proj_plg, JsVal.of_undefined())
+    drain_microtasks()
+    if with_prompt {
+        var sp_cfg = JsVal.of_object()
+        sp_cfg.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+        var _f2 = ctx.plugin(js_system_prompt_ctor(), sp_cfg)
+        drain_microtasks()
+    }
+    var cfg = JsVal.of_object()
+    cfg.set_str("policy", JsVal.of_str(default_policy))
+    var _f3 = ctx.plugin(ApprovalService.ctor(), cfg)
+    drain_microtasks()
+}
+
+fn case_1_v01_vocabulary_policy_and_projection() void {
+    var c = "case_1_v01_vocabulary_policy_and_projection"
+    var rid = approval_request_id("req-123")
+    var sess = make_session("s1")
+    var bad_threw = false
+    var bad_name = ""
+    try {
+        set_approval_policy(sess.share(), "always")
+    } catch m {
+        bad_threw = true
+        var ev = take_thrown_val(m)
+        var nm = gp(ev, "name")
+        if nm.tag() == TAG_STR {
+            bad_name = nm.as_str()
+        }
+    }
+    set_approval_policy(sess.share(), "never")
+    set_approval_policy(sess.share(), "ask")
+    var evs = call_0(gp(sess.share(), "snapshotEvents"), sess.share())
+    var ev_types = JsVal.of_array()
+    var ev_pols = JsVal.of_array()
+    var i = 0
+    while i < evs.arr_len() {
+        var e = evs.arr_get(i)
+        ev_types.arr_push(gp(e.share(), "type"))
+        ev_pols.arr_push(gp(gp(e, "data"), "policy"))
+        i = i + 1
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("rid", JsVal.of_str(rid))
+    f1.set_str("policies", approval_policies())
+    f1.set_str("badThrew", JsVal.of_bool(bad_threw))
+    f1.set_str("badName", JsVal.of_str(bad_name))
+    f1.set_str("evTypes", ev_types)
+    f1.set_str("evPols", ev_pols)
+    emit_trace(c, 1, "vocabulary_and_set_policy", f1)
+
+    var ctx = Context.new()
+    mount_approval(ctx, "ask", false)
+    var appr = ctx.get_prop("approval")
+    var ov_b = call_1(gp(appr.share(), "overrideOf"), appr.share(), sess)
+    var ov_before = "none"
+    if ov_b.tag() == TAG_STR {
+        ov_before = ov_b.as_str()
+    }
+    var s2 = make_session("s2")
+    var ov_e = call_1(gp(appr.share(), "overrideOf"), appr.share(), s2.share())
+    var ov_empty = "none"
+    if ov_e.tag() == TAG_STR {
+        ov_empty = ov_e.as_str()
+    }
+    var t1 = JsVal.of_object()
+    t1.set_str("turn", JsVal.of_int(1))
+    var t1_end = JsVal.of_object()
+    t1_end.set_str("turn", JsVal.of_int(1))
+    var t1_reason = JsVal.of_object()
+    t1_reason.set_str("kind", JsVal.of_str("completed"))
+    t1_end.set_str("reason", t1_reason)
+    var _a1 = call_2(gp(s2.share(), "append"), s2.share(), JsVal.of_str("turn/start"), t1)
+    var _a2 = call_2(gp(s2.share(), "append"), s2.share(), JsVal.of_str("turn/end"), t1_end)
+    var notices = JsVal.of_array()
+    var agent = make_agent(s2.share(), notices.share())
+    var _sp1 = call_2(gp(appr.share(), "setPolicy"), appr.share(), agent.share(), JsVal.of_str("never"))
+    var _sp2 = call_2(gp(appr.share(), "setPolicy"), appr.share(), agent, JsVal.of_str("never"))
+    var ov_a = call_1(gp(appr.share(), "overrideOf"), appr, s2)
+    var ov_after = "none"
+    if ov_a.tag() == TAG_STR {
+        ov_after = ov_a.as_str()
+    }
+    var notice_text = ""
+    if notices.arr_len() > 0 {
+        notice_text = notices.arr_get(0).as_str()
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("ovBefore", JsVal.of_str(ov_before))
+    f2.set_str("ovEmpty", JsVal.of_str(ov_empty))
+    f2.set_str("ovAfter", JsVal.of_str(ov_after))
+    f2.set_str("noticeCount", JsVal.of_int(notices.arr_len()))
+    f2.set_str("noticeText", JsVal.of_str(notice_text))
+    emit_trace(c, 2, "override_and_idempotence", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_service_prompt_context_and_config() void {
+    var c = "case_2_v02_service_prompt_context_and_config"
+    var ctx = Context.new()
+    mount_approval(ctx, "ask", true)
+    var appr = ctx.get_prop("approval")
+    var sp_svc = ctx.get_prop("systemPrompt")
+    var notices = JsVal.of_array()
+    var sess = make_session("sp1")
+    var agent = make_agent(sess, notices.share())
+
+    var bare_asm = await_promise(call_0(gp(sp_svc.share(), "assemble"), sp_svc.share()))
+    var bare_ctx = find_ctx_entry(bare_asm, "approval:policy")
+    var ask_in = JsVal.of_object()
+    ask_in.set_str("agent", agent.share())
+    var ask_asm = await_promise(call_1(gp(sp_svc.share(), "assemble"), sp_svc.share(), ask_in.share()))
+    var ask_ctx = find_ctx_entry(ask_asm, "approval:policy")
+    var ask_text = gp(ask_ctx.share(), "text").as_str()
+    var order_v = call_1(gp(sp_svc.share(), "getContextOrder"), sp_svc.share(), JsVal.of_str("APPROVAL_POLICY"))
+    var ask_order = gp(ask_ctx, "order")
+    if ask_order.tag() == TAG_UNDEFINED {
+        ask_order = JsVal.of_int(-1)
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("order", order_v)
+    f1.set_str("barePresent", JsVal.of_bool(bare_ctx.tag() != TAG_UNDEFINED))
+    f1.set_str("askHasEnabled", JsVal.of_bool(str_contains(ask_text, "enabled")))
+    f1.set_str("askOrder", ask_order)
+    emit_trace(c, 1, "prompt_context_ask_and_bare", f1)
+
+    var _sp1 = call_2(gp(appr.share(), "setPolicy"), appr.share(), agent.share(), JsVal.of_str("never"))
+    var never_asm = await_promise(call_1(gp(sp_svc.share(), "assemble"), sp_svc, ask_in))
+    var never_ctx = find_ctx_entry(never_asm, "approval:policy")
+    var never_text = gp(never_ctx, "text").as_str()
+    var _sp2 = call_2(gp(appr.share(), "setPolicy"), appr, agent, JsVal.of_str("ask"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("neverHasDisabled", JsVal.of_bool(str_contains(never_text, "disabled")))
+    f2.set_str("noticeCount", JsVal.of_int(notices.arr_len()))
+    f2.set_str("notices", notices)
+    emit_trace(c, 2, "prompt_context_never_and_switch_notices", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_request_audit_waterfall_and_containment() void {
+    var c = "case_3_v03_request_audit_waterfall_and_containment"
+    var ctx = Context.new()
+    mount_approval(ctx, "ask", false)
+    var appr = ctx.get_prop("approval")
+
+    var sess = make_session("r1")
+    var agent = make_agent(sess.share(), JsVal.of_array())
+    var r_idle = JsVal.of_object()
+    r_idle.set_str("agent", agent.share())
+    r_idle.set_str("toolName", JsVal.of_str("bash"))
+    var p_idle = call_1(gp(appr.share(), "request"), appr.share(), r_idle.share())
+    var idle_err = JsVal.of_object()
+    if is_rejected(p_idle.share()) {
+        idle_err = err_info(promise_reason(p_idle))
+    }
+    var evs_idle = call_0(gp(sess.share(), "snapshotEvents"), sess.share())
+    var events_after_idle = evs_idle.arr_len()
+
+    var t1 = JsVal.of_object()
+    t1.set_str("turn", JsVal.of_int(1))
+    var _ts = call_2(gp(sess.share(), "append"), sess.share(), JsVal.of_str("turn/start"), t1)
+    var unavail = await_promise(call_1(gp(appr.share(), "request"), appr.share(), r_idle))
+    var evs = call_0(gp(sess.share(), "snapshotEvents"), sess.share())
+    var asked0 = gp(evs.arr_get(1), "data")
+    var decided0 = gp(evs.arr_get(2), "data")
+    var id_a = gp(asked0.share(), "id")
+    var id_d = gp(decided0, "id")
+    var id_match0 = id_a.tag() == TAG_STR && id_d.tag() == TAG_STR && id_a.as_str() == id_d.as_str() && id_a.as_str().len() > 0
+    var has_cid = asked0.has_own(JsKey.str("callId"))
+    var has_rsn = asked0.has_own(JsKey.str("reason"))
+    var omitted_opt = !has_cid && !has_rsn
+
+    var off1 = ctx.events().on(JsVal.of_str("approval/request"), mk_cb("throw_sync", JsVal.of_undefined()), JsVal.of_undefined())
+    var r_edit = JsVal.of_object()
+    r_edit.set_str("agent", agent.share())
+    r_edit.set_str("toolName", JsVal.of_str("edit"))
+    r_edit.set_str("reason", JsVal.of_str("why"))
+    var sync_throw_out = await_promise(call_1(gp(appr.share(), "request"), appr.share(), r_edit.share()))
+    var _o1 = call_0(off1, JsVal.of_undefined())
+
+    var off2 = ctx.events().on(JsVal.of_str("approval/request"), mk_cb("return_bogus", JsVal.of_undefined()), JsVal.of_undefined())
+    var rogue_out = await_promise(call_1(gp(appr.share(), "request"), appr.share(), r_edit))
+    var _o2 = call_0(off2, JsVal.of_undefined())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("idleErr", idle_err)
+    f1.set_str("eventsAfterIdle", JsVal.of_int(events_after_idle))
+    f1.set_str("unavail", unavail)
+    f1.set_str("idMatch0", JsVal.of_bool(id_match0))
+    f1.set_str("omittedOpt", JsVal.of_bool(omitted_opt))
+    f1.set_str("syncThrowOutcome", sync_throw_out)
+    f1.set_str("rogueOutcome", rogue_out)
+    emit_trace(c, 1, "idle_guard_default_and_containment", f1)
+
+    var other_sess = make_session("r2")
+    var other_agent = make_agent(other_sess, JsVal.of_array())
+    var seen_tools = JsVal.of_array()
+    var st_foreign = JsVal.of_object()
+    st_foreign.set_str("tag", JsVal.of_str("foreign"))
+    st_foreign.set_str("seen", seen_tools.share())
+    var st_match = JsVal.of_object()
+    st_match.set_str("tag", JsVal.of_str("match"))
+    st_match.set_str("seen", seen_tools.share())
+
+    var sc_foreign = create_scope(ctx, other_agent, JsVal.of_undefined())
+    var f_ctx = gp(sc_foreign, "ctx")
+    var off_f = call_2(gp(f_ctx.share(), "on"), f_ctx, JsVal.of_str("approval/request"), mk_cb("record_allow", st_foreign))
+    var sc_match = create_scope(ctx, agent.share(), JsVal.of_undefined())
+    var m_ctx = gp(sc_match, "ctx")
+    var off_m = call_2(gp(m_ctx.share(), "on"), m_ctx, JsVal.of_str("approval/request"), mk_cb("record_allow", st_match))
+    var r_write = JsVal.of_object()
+    r_write.set_str("agent", agent)
+    r_write.set_str("toolName", JsVal.of_str("write"))
+    var granted = await_promise(call_1(gp(appr.share(), "request"), appr.share(), r_write.share()))
+    var _om = call_0(off_m, JsVal.of_undefined())
+    var _of = call_0(off_f, JsVal.of_undefined())
+
+    set_approval_policy(sess, "never")
+    var st_pre = JsVal.of_object()
+    st_pre.set_str("tag", JsVal.of_str("prepend"))
+    st_pre.set_str("seen", seen_tools.share())
+    var pre_opts = JsVal.of_object()
+    pre_opts.set_str("prepend", JsVal.of_bool(true))
+    var off_pre = ctx.events().on(JsVal.of_str("approval/request"), mk_cb("record_allow", st_pre), pre_opts)
+    var never_out = await_promise(call_1(gp(appr.share(), "request"), appr, r_write))
+    var _op = call_0(off_pre, JsVal.of_undefined())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("granted", granted)
+    f2.set_str("neverOut", never_out)
+    f2.set_str("seenTools", seen_tools)
+    emit_trace(c, 2, "scoped_dispatch_and_never_short_circuit", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_abort_signal_and_lifecycle() void {
+    var c = "case_4_v04_abort_signal_and_lifecycle"
+    var ctx = Context.new()
+    mount_approval(ctx, "ask", false)
+    var appr = ctx.get_prop("approval")
+
+    var sess = make_session("a1")
+    var agent = make_agent(sess.share(), JsVal.of_array())
+    var t1 = JsVal.of_object()
+    t1.set_str("turn", JsVal.of_int(1))
+    var _ts = call_2(gp(sess.share(), "append"), sess.share(), JsVal.of_str("turn/start"), t1)
+
+    var cnt_st = JsVal.of_object()
+    cnt_st.set_str("count", JsVal.of_int(0))
+    var off = ctx.events().on(JsVal.of_str("approval/request"), mk_cb("count_allow", cnt_st.share()), JsVal.of_undefined())
+    var pre_sig = make_abort_signal()
+    pre_sig.set_str("aborted", JsVal.of_bool(true))
+    var r_pre = JsVal.of_object()
+    r_pre.set_str("agent", agent.share())
+    r_pre.set_str("toolName", JsVal.of_str("rm"))
+    r_pre.set_str("signal", pre_sig)
+    var pre_out = await_promise(call_1(gp(appr.share(), "request"), appr.share(), r_pre))
+    var _o1 = call_0(off, JsVal.of_undefined())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("preOut", pre_out)
+    f1.set_str("askedOnAborted", gp(cnt_st, "count"))
+    emit_trace(c, 1, "pre_aborted_signal", f1)
+
+    var late = promise_with_resolvers()
+    var late_p = gp(late.share(), "promise")
+    var late_res = gp(late, "resolve")
+    var off_late = ctx.events().on(JsVal.of_str("approval/request"), mk_cb("pending_deferred", late_p), JsVal.of_undefined())
+    var sig = make_abort_signal()
+    var r_mid = JsVal.of_object()
+    r_mid.set_str("agent", agent)
+    r_mid.set_str("toolName", JsVal.of_str("rm"))
+    r_mid.set_str("signal", sig.share())
+    var pending = call_1(gp(appr.share(), "request"), appr, r_mid)
+    drain_microtasks()
+    fire_abort(sig)
+    var mid_out = await_promise(pending)
+    var _lr = call_1(late_res, JsVal.of_undefined(), JsVal.of_str("allowed-once"))
+    drain_microtasks()
+    var _o2 = call_0(off_late, JsVal.of_undefined())
+
+    var evs = call_0(gp(sess.share(), "snapshotEvents"), sess)
+    var last_ev = evs.arr_get(evs.arr_len() - 1)
+    var last_outcome = gp(gp(last_ev, "data"), "outcome")
+    dispose_fiber(ctx.fiber().js_val)
+    var after_disp_undef = false
+    try {
+        after_disp_undef = ctx.get_prop("approval").tag() == TAG_UNDEFINED
+    } catch _m {
+        after_disp_undef = true
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("midOut", mid_out)
+    f2.set_str("lastOutcome", last_outcome)
+    f2.set_str("afterDisposeUndefined", JsVal.of_bool(after_disp_undef))
+    emit_trace(c, 2, "mid_flight_abort_and_dispose", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_vocabulary_policy_and_projection()
+    case_2_v02_service_prompt_context_and_config()
+    case_3_v03_request_audit_waterfall_and_containment()
+    case_4_v04_abort_signal_and_lifecycle()
+    print("ALL_SPEC_PASS|4")
+}
