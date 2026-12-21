@@ -8,6 +8,7 @@
 
 use cosmokit.index.JsKey
 use cosmokit.index.JsVal
+use cosmokit.index.omit
 use cordis.index.JsCallable
 use cordis.index.promise_resolve
 use cordis.index.proxy_apply
@@ -70,9 +71,28 @@ fn hi_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
     return proxy_apply(func, this_arg, a)
 }
 
-fn hi_clone_env_obj(src JsVal) JsVal {
+fn hi_policy_flat_names() JsVal {
+    var out = JsVal.of_array()
+    var pnames = hp_policy_env_names()
+    var fields = List<Str>.new()
+    fields.push("httpProxy")
+    fields.push("httpsProxy")
+    fields.push("noProxy")
+    var fi = 0
+    while fi < fields.len() {
+        var names = hi_gp(pnames.share(), fields.get(fi).clone())
+        var ni = 0
+        while ni < names.arr_len() {
+            out.arr_push(names.arr_get(ni))
+            ni = ni + 1
+        }
+        fi = fi + 1
+    }
+    return out
+}
+
+fn hi_clone_env_names(src JsVal, names JsVal) JsVal {
     var out = JsVal.of_object()
-    var names = hp_proxy_env_names()
     var i = 0
     while i < names.arr_len() {
         var name = names.arr_get(i).as_str()
@@ -83,6 +103,10 @@ fn hi_clone_env_obj(src JsVal) JsVal {
         i = i + 1
     }
     return out
+}
+
+fn hi_snapshot_policy_env() JsVal {
+    return hi_clone_env_names(hi_gp(hp_state(), "env"), hi_policy_flat_names())
 }
 
 fn hi_h2_options(options JsVal) JsVal {
@@ -137,7 +161,7 @@ pub fn hp_env_get(name Str) JsVal {
 
 /// Snapshot all 8 `PROXY_ENV_NAMES` in injectable Host Env.
 pub fn hp_env_snapshot() JsVal {
-    return hi_clone_env_obj(hi_gp(hp_state(), "env"))
+    return hi_clone_env_names(hi_gp(hp_state(), "env"), hp_proxy_env_names())
 }
 
 /// Reset global proxy policy/dispatcher/inherited state (for tests).
@@ -167,9 +191,9 @@ pub fn hp_set_global_dispatcher(disp JsVal) void {
 }
 
 fn hi_write_proxy_env(values JsVal) JsVal {
-    var prev = hp_env_snapshot()
+    var names = hi_policy_flat_names()
+    var prev = hi_snapshot_policy_env()
     var env = hi_gp(hp_state(), "env")
-    var names = hp_proxy_env_names()
     var i = 0
     while i < names.arr_len() {
         var name = names.arr_get(i).as_str()
@@ -188,7 +212,7 @@ fn hi_apply_policy_env(policy JsVal) JsVal {
     var st = hp_state()
     var prev_inherited = hi_gp(st.share(), "inherited")
     if prev_inherited.tag() == TAG_UNDEFINED {
-        st.set_str("inherited", hp_env_snapshot())
+        st.set_str("inherited", hi_snapshot_policy_env())
     }
     var published = JsVal.of_object()
     var pnames = hp_policy_env_names()
@@ -419,7 +443,9 @@ pub fn proxy_environment_for_child() JsVal {
         ci = ci + 1
     }
     if bad_proxy {
-        overlay.set_str("NODE_USE_ENV_PROXY", JsVal.of_undefined())
+        var drop_keys = List<JsKey>.new()
+        drop_keys.push(JsKey.str("NODE_USE_ENV_PROXY"))
+        overlay = omit(overlay, true, drop_keys)
     }
     return overlay
 }

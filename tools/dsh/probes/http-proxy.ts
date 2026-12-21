@@ -150,10 +150,12 @@ async function case3(): Promise<void> {
     })
 
     for (const name of PROXY_ENV_NAMES) Reflect.deleteProperty(process.env, name)
+    process.env.ALL_PROXY = 'http://127.0.0.1:9000'
     const d2 = await installProxyFromEnvironment(
       makeEnv({ ALL_PROXY: 'http://127.0.0.1:9000', NO_PROXY: 'corp.test' }),
       () => undefined,
     )
+    const allProxyActive = process.env.ALL_PROXY ?? ''
     const childAll = proxyEnvironmentForChild()
     await d2()
 
@@ -162,6 +164,7 @@ async function case3(): Promise<void> {
       httpLower: childAll.http_proxy ?? '',
       httpsUpper: childAll.HTTPS_PROXY ?? '',
       noProxyLower: childAll.no_proxy ?? '',
+      allProxyUntouched: allProxyActive,
     })
   } finally {
     for (const name of PROXY_ENV_NAMES) {

@@ -140,8 +140,14 @@ class Plan076HttpProxyTest(unittest.TestCase):
             (
                 "keep-node-use-env-proxy-on-socks",
                 "packages/util/http-proxy/src/install.at",
-                "    if bad_proxy {\n        overlay.set_str(\"NODE_USE_ENV_PROXY\", JsVal.of_undefined())\n    }",
-                "    if false {\n        overlay.set_str(\"NODE_USE_ENV_PROXY\", JsVal.of_undefined())\n    }",
+                "    if bad_proxy {\n        var drop_keys = List<JsKey>.new()\n        drop_keys.push(JsKey.str(\"NODE_USE_ENV_PROXY\"))\n        overlay = omit(overlay, true, drop_keys)\n    }",
+                "    if false {\n        var drop_keys = List<JsKey>.new()\n        drop_keys.push(JsKey.str(\"NODE_USE_ENV_PROXY\"))\n        overlay = omit(overlay, true, drop_keys)\n    }",
+            ),
+            (
+                "wipe-all-proxy-during-install",
+                "packages/util/http-proxy/src/install.at",
+                "    var names = hi_policy_flat_names()",
+                "    var names = hp_proxy_env_names()",
             ),
             (
                 "skip-direct-override-displacement",
