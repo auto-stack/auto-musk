@@ -1,0 +1,465 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/fs.ts` (PLAN-066).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_timeout.index.create_abort_controller
+use dsh_llm.index.is_harness_error
+use dsh_fs.index.fs_error_codes
+use dsh_fs.index.fs_error_create
+use dsh_fs.index.fs_error_from_errno
+use dsh_fs.index.fs_target_key
+use dsh_fs.index.fs_version
+use dsh_fs.index.js_file_system_ctor
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(c Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(c))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    say("TRACE|" + js_json_stringify(fields))
+}
+
+fn drain_all() void {
+    var k = 0
+    while k < 16 {
+        drain_microtasks()
+        k = k + 1
+    }
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("val", JsVal.of_undefined())
+    var th = gp(p.share(), "then")
+    if th.tag() == TAG_FUNC {
+        var _t = call_2(th, p, mk_cb("save_ok", box.share()), mk_cb("save_noop", box.share()))
+    }
+    drain_all()
+    return gp(box, "val")
+}
+
+fn await_res(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(true))
+    box.set_str("err", JsVal.of_undefined())
+    var th = gp(p.share(), "then")
+    if th.tag() == TAG_FUNC {
+        var _t = call_2(th, p, mk_cb("save_ok", box.share()), mk_cb("save_err", box.share()))
+    }
+    drain_all()
+    return box
+}
+
+fn str_replace_all(haystack Str, needle Str, repl Str) Str {
+    var hlen = haystack.len()
+    var nlen = needle.len()
+    if nlen == 0 {
+        return haystack
+    }
+    var out = ""
+    var i = 0
+    while i < hlen {
+        if i + nlen <= hlen && haystack.slice(i, i + nlen).to(Str) == needle {
+            out = out + repl
+            i = i + nlen
+        } else {
+            out = out + haystack.slice(i, i + 1).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn spec_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "save_ok" {
+        state.set_str("val", arg_at(args, 0))
+        state.set_str("ok", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "save_err" {
+        state.set_str("err", arg_at(args, 0))
+        state.set_str("ok", JsVal.of_bool(false))
+        return JsVal.of_undefined()
+    }
+    if op == "save_noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "fake_fs_ctor" {
+        var ctx_js = arg_at(args, 0)
+        return call_1(js_file_system_ctor(), this_arg, ctx_js)
+    }
+    if op == "fs_resolve" {
+        var p = arg_at(args, 0).as_str()
+        var o = JsVal.of_object()
+        o.set_str("targetKey", JsVal.of_str(fs_target_key(p.clone())))
+        o.set_str("displayPath", JsVal.of_str(p))
+        return promise_resolve(o)
+    }
+    if op == "fs_stat" {
+        var target = arg_at(args, 0)
+        var key = gp(target, "targetKey").as_str()
+        var content = gp(state, key)
+        if content.tag() == TAG_UNDEFINED {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var o = JsVal.of_object()
+        o.set_str("version", JsVal.of_str(fs_version("v1")))
+        o.set_str("type", JsVal.of_str("file"))
+        o.set_str("size", JsVal.of_int(content.as_str().len()))
+        return promise_resolve(o)
+    }
+    if op == "fs_write_text" {
+        var target = arg_at(args, 0)
+        var content = arg_at(args, 1).as_str()
+        var key = gp(target, "targetKey").as_str()
+        var prev = gp(state.share(), key.clone())
+        var has_prev = prev.tag() != TAG_UNDEFINED
+        state.set_str(key, JsVal.of_str(content.clone()))
+        var o = JsVal.of_object()
+        if has_prev {
+            o.set_str("operation", JsVal.of_str("update"))
+            o.set_str("before", prev)
+        } else {
+            o.set_str("operation", JsVal.of_str("create"))
+            o.set_str("before", JsVal.of_null())
+        }
+        o.set_str("version", JsVal.of_str(fs_version("v2")))
+        o.set_str("after", JsVal.of_str(content))
+        return promise_resolve(o)
+    }
+    if op == "fs_edit_text" {
+        var target = arg_at(args, 0)
+        var edit = arg_at(args, 1)
+        var key = gp(target, "targetKey").as_str()
+        var prev_v = gp(state.share(), key.clone())
+        var content = ""
+        if prev_v.tag() == TAG_STR {
+            content = prev_v.as_str()
+        }
+        var old_s = gp(edit.share(), "oldString").as_str()
+        var new_s = gp(edit, "newString").as_str()
+        var after = str_replace_all(content.clone(), old_s, new_s)
+        state.set_str(key, JsVal.of_str(after.clone()))
+        var o = JsVal.of_object()
+        o.set_str("version", JsVal.of_str(fs_version("v3")))
+        o.set_str("before", JsVal.of_str(content))
+        o.set_str("after", JsVal.of_str(after))
+        return promise_resolve(o)
+    }
+    if op == "fs_read_text" {
+        var target = arg_at(args, 0)
+        var key = gp(target, "targetKey").as_str()
+        return promise_resolve(gp(state, key))
+    }
+    if op == "on_observed" {
+        var t = arg_at(args, 0)
+        var obs = arg_at(args, 1)
+        var rec = JsVal.of_object()
+        rec.set_str("key", gp(t, "targetKey"))
+        rec.set_str("kind", gp(obs, "kind"))
+        state.arr_push(rec)
+        return JsVal.of_undefined()
+    }
+    if op == "on_write_intent" {
+        var o = JsVal.of_object()
+        o.set_str("kind", JsVal.of_str("createIfAbsent"))
+        return o
+    }
+    if op == "undef_next" {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpecCb { op: op, state: state })
+}
+
+fn mk_fake_fs_ctor(files JsVal) JsVal {
+    var ctor = Service.define_subclass("FakeFs", js_file_system_ctor(), SpecCb { op: "fake_fs_ctor", state: JsVal.of_undefined() })
+    var proto = gp(ctor.share(), "prototype")
+    proto.set_str("resolve", mk_cb("fs_resolve", files.share()))
+    proto.set_str("stat", mk_cb("fs_stat", files.share()))
+    proto.set_str("writeText", mk_cb("fs_write_text", files.share()))
+    proto.set_str("editText", mk_cb("fs_edit_text", files.share()))
+    proto.set_str("readText", mk_cb("fs_read_text", files))
+    return ctor
+}
+
+fn errno_err(code Str) JsVal {
+    var e = new_error_with_stack(code + ": injected", "")
+    e.set_str("code", JsVal.of_str(code))
+    return e
+}
+
+fn case_1_v01_branders_and_fs_error() void {
+    var c = "case_1_v01_branders_and_fs_error"
+    var f1 = JsVal.of_object()
+    f1.set_str("targetKey", JsVal.of_str(fs_target_key("k/a.txt")))
+    f1.set_str("version", JsVal.of_str(fs_version("v1")))
+    f1.set_str("codes", fs_error_codes())
+    emit_trace(c, 1, "branders_and_codes", f1)
+
+    var root = new_error_with_stack("EACCES: denied", "")
+    var e1 = fs_error_create("nope", "FS_NOT_FOUND", JsVal.of_undefined())
+    var opts = JsVal.of_object()
+    opts.set_str("cause", root.share())
+    var e2 = fs_error_create("cannot read", "FS_ABORTED", opts)
+
+    var e1o = JsVal.of_object()
+    e1o.set_str("name", gp(e1.share(), "name"))
+    e1o.set_str("code", gp(e1.share(), "code"))
+    e1o.set_str("message", gp(e1.share(), "message"))
+    e1o.set_str("isHarness", JsVal.of_bool(is_harness_error(e1.share())))
+    e1o.set_str("hasCause", JsVal.of_bool(e1.has_own(JsKey.str("cause"))))
+
+    var e2o = JsVal.of_object()
+    e2o.set_str("name", gp(e2.share(), "name"))
+    e2o.set_str("code", gp(e2.share(), "code"))
+    e2o.set_str("message", gp(e2.share(), "message"))
+    e2o.set_str("sameCause", JsVal.of_bool(gp(e2, "cause").container_id() == root.container_id()))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("e1", e1o)
+    f2.set_str("e2", e2o)
+    emit_trace(c, 2, "fs_error_shape", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_2_v02_errno_classification() void {
+    var c = "case_2_v02_errno_classification"
+    var codes = JsVal.of_array()
+    codes.arr_push(JsVal.of_str("ENOENT"))
+    codes.arr_push(JsVal.of_str("ENOTDIR"))
+    codes.arr_push(JsVal.of_str("EACCES"))
+    codes.arr_push(JsVal.of_str("EPERM"))
+    codes.arr_push(JsVal.of_str("EISDIR"))
+    codes.arr_push(JsVal.of_str("ELOOP"))
+    var mapped = JsVal.of_array()
+    var i = 0
+    while i < codes.arr_len() {
+        var code = codes.arr_get(i).as_str()
+        var cause = errno_err(code.clone())
+        var out = fs_error_from_errno("read", "~/a", cause.share())
+        var rec = JsVal.of_object()
+        rec.set_str("input", JsVal.of_str(code))
+        rec.set_str("name", gp(out.share(), "name"))
+        rec.set_str("code", gp(out.share(), "code"))
+        rec.set_str("message", gp(out.share(), "message"))
+        rec.set_str("sameCause", JsVal.of_bool(gp(out, "cause").container_id() == cause.container_id()))
+        mapped.arr_push(rec)
+        i = i + 1
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("mapped", mapped)
+    emit_trace(c, 1, "errno_mapped", f1)
+
+    var typed = fs_error_create("already typed", "FS_TOO_LARGE", JsVal.of_undefined())
+    var plain = new_error_with_stack("defect", "")
+    var num_code = new_error_with_stack("numeric code", "")
+    num_code.set_str("code", JsVal.of_int(1))
+    var str_val = JsVal.of_str("not an error")
+    var f2 = JsVal.of_object()
+    f2.set_str("typedSame", JsVal.of_bool(fs_error_from_errno("read", "a", typed.share()).container_id() == typed.container_id()))
+    f2.set_str("plainSame", JsVal.of_bool(fs_error_from_errno("read", "a", plain.share()).container_id() == plain.container_id()))
+    f2.set_str("numCodeSame", JsVal.of_bool(fs_error_from_errno("read", "a", num_code.share()).container_id() == num_code.container_id()))
+    f2.set_str("strSame", JsVal.of_bool(fs_error_from_errno("read", "a", str_val).as_str() == "not an error"))
+    emit_trace(c, 2, "errno_passthrough", f2)
+    say("CASE_PASS|" + c)
+}
+
+fn case_3_v03_file_system_service_and_defaults() void {
+    var c = "case_3_v03_file_system_service_and_defaults"
+    var files = JsVal.of_object()
+    var ctx = Context.new()
+    var pf = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), mk_fake_fs_ctor(files), JsVal.of_undefined())
+    var _pa = await_p(call_0(gp(pf.share(), "await"), pf))
+    var fs = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("fs"))
+    var target = await_p(call_1(gp(fs.share(), "resolve"), fs.share(), JsVal.of_str("a.txt")))
+    var stat_abs = await_p(call_1(gp(fs.share(), "stat"), fs.share(), target.share()))
+    var w1 = await_p(call_2(gp(fs.share(), "writeText"), fs.share(), target.share(), JsVal.of_str("hi")))
+    var w2 = await_p(call_2(gp(fs.share(), "writeText"), fs.share(), target.share(), JsVal.of_str("hello")))
+    var stat_pres = await_p(call_1(gp(fs.share(), "stat"), fs.share(), target.share()))
+    var edit_req = JsVal.of_object()
+    edit_req.set_str("oldString", JsVal.of_str("ell"))
+    edit_req.set_str("newString", JsVal.of_str("er"))
+    edit_req.set_str("replaceAll", JsVal.of_bool(false))
+    var e1 = await_p(call_2(gp(fs.share(), "editText"), fs.share(), target.share(), edit_req))
+    var read_back = await_p(call_1(gp(fs.share(), "readText"), fs.share(), target.share()))
+    var f1 = JsVal.of_object()
+    f1.set_str("hasFs", JsVal.of_bool(fs.tag() != TAG_UNDEFINED))
+    f1.set_str("sandboxModeUndef", JsVal.of_bool(gp(fs.share(), "sandboxMode").tag() == TAG_UNDEFINED))
+    f1.set_str("hostMapUndef", JsVal.of_bool(call_1(gp(fs.share(), "processPathFromHostPath"), fs.share(), JsVal.of_str("/host/file")).tag() == TAG_UNDEFINED))
+    f1.set_str("statAbsentUndef", JsVal.of_bool(stat_abs.tag() == TAG_UNDEFINED))
+    f1.set_str("w1", w1)
+    f1.set_str("w2", w2)
+    f1.set_str("statPresent", stat_pres)
+    f1.set_str("e1", e1)
+    f1.set_str("readBack", read_back)
+    emit_trace(c, 1, "service_and_crud", f1)
+
+    var ac_ok = create_abort_controller()
+    var wr = await_res(call_3(gp(fs.share(), "watch"), fs.share(), target.share(), mk_cb("save_noop", JsVal.of_undefined()), gp(ac_ok, "signal")))
+    var w_err = gp(wr, "err")
+    var wrej = JsVal.of_object()
+    wrej.set_str("name", gp(w_err.share(), "name"))
+    wrej.set_str("code", gp(w_err.share(), "code"))
+    wrej.set_str("message", gp(w_err, "message"))
+
+    var ac_ab = create_abort_controller()
+    var _ab = call_1(gp(ac_ab.share(), "abort"), ac_ab.share(), new_error_with_stack("stopped", ""))
+    var sync_threw = false
+    var abort_msg = ""
+    try {
+        var _p = call_3(gp(fs.share(), "watch"), fs, target, mk_cb("save_noop", JsVal.of_undefined()), gp(ac_ab, "signal"))
+    } catch m {
+        sync_threw = true
+        var tv = take_thrown_val(m)
+        abort_msg = gp(tv, "message").as_str()
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("watchReject", wrej)
+    f2.set_str("watchSyncThrew", JsVal.of_bool(sync_threw))
+    f2.set_str("watchAbortMsg", JsVal.of_str(abort_msg))
+    emit_trace(c, 2, "watch_defaults", f2)
+    var _df = await_p(call_0(gp(gp(ctx.js_val, "fiber"), "dispose"), gp(ctx.js_val, "fiber")))
+    say("CASE_PASS|" + c)
+}
+
+fn case_4_v04_events_and_lifecycle() void {
+    var c = "case_4_v04_events_and_lifecycle"
+    var files = JsVal.of_object()
+    var ctor = mk_fake_fs_ctor(files)
+    var ctx = Context.new()
+    var pf = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), ctor.share(), JsVal.of_undefined())
+    var _pa = await_p(call_0(gp(pf.share(), "await"), pf.share()))
+    var obs_log = JsVal.of_array()
+    var _l1 = call_2(gp(ctx.js_val.share(), "on"), ctx.js_val.share(), JsVal.of_str("fs/observed"), mk_cb("on_observed", obs_log.share()))
+    var _l2 = call_2(gp(ctx.js_val.share(), "on"), ctx.js_val.share(), JsVal.of_str("fs/write-intent"), mk_cb("on_write_intent", JsVal.of_undefined()))
+    var fs = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("fs"))
+    var t = await_p(call_1(gp(fs.share(), "resolve"), fs, JsVal.of_str("doc.md")))
+    var obs = JsVal.of_object()
+    obs.set_str("kind", JsVal.of_str("present"))
+    obs.set_str("version", JsVal.of_str(fs_version("v9")))
+    var ev_svc = EventsService.from_ctx(ctx)
+    var eargs = List<JsVal>.new()
+    eargs.push(JsVal.of_str("fs/observed"))
+    eargs.push(t.share())
+    eargs.push(obs.move)
+    eargs.push(JsVal.of_undefined())
+    ev_svc.emit(eargs)
+    var wargs = List<JsVal>.new()
+    wargs.push(JsVal.of_str("fs/write-intent"))
+    wargs.push(t.move)
+    wargs.push(JsVal.of_undefined())
+    wargs.push(mk_cb("undef_next", JsVal.of_undefined()))
+    var intent = await_p(promise_resolve(ev_svc.waterfall(wargs)))
+    var f1 = JsVal.of_object()
+    f1.set_str("obsLog", obs_log)
+    f1.set_str("intent", intent)
+    emit_trace(c, 1, "events", f1)
+
+    var dup_rejected = false
+    try {
+        var f2p = call_2(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), ctor, JsVal.of_undefined())
+        var r2 = await_res(call_0(gp(f2p.share(), "await"), f2p))
+        var ok2 = gp(r2, "ok").as_bool()
+        if !ok2 {
+            dup_rejected = true
+        }
+    } catch _m {
+        dup_rejected = true
+    }
+    var before = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("fs")).tag() != TAG_UNDEFINED
+    var _dp = await_p(call_0(gp(pf.share(), "dispose"), pf))
+    var after = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("fs")).tag() != TAG_UNDEFINED
+    var f2 = JsVal.of_object()
+    f2.set_str("dupRejected", JsVal.of_bool(dup_rejected))
+    f2.set_str("presentBefore", JsVal.of_bool(before))
+    f2.set_str("presentAfter", JsVal.of_bool(after))
+    emit_trace(c, 2, "lifecycle", f2)
+    var _df = await_p(call_0(gp(gp(ctx.js_val, "fiber"), "dispose"), gp(ctx.js_val, "fiber")))
+    say("CASE_PASS|" + c)
+}
+
+fn main() int {
+    case_1_v01_branders_and_fs_error()
+    case_2_v02_errno_classification()
+    case_3_v03_file_system_service_and_defaults()
+    case_4_v04_events_and_lifecycle()
+    say("ALL_SPEC_PASS|4")
+    return 0
+}

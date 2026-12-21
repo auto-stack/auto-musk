@@ -1,0 +1,137 @@
+// Pure Auto `@deepseek-ai/dsh-fs` abstract filesystem service definition and barrel entrypoint
+// mirrored from `packages/fs/fs/src/index.ts`
+// (blob 8baff464f937a4caeb89ef2f72b99ee84beb0b7b) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.promise_reject
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+
+// Barrel re-exports mirroring `packages/fs/fs/src/index.ts`
+pub use errno.fs_error_from_errno
+pub use types.fs_target_key
+pub use types.fs_version
+pub use types.fs_error_codes
+pub use types.js_fs_error_proto
+pub use types.js_fs_error_ctor
+pub use types.fs_error_create
+pub use types.is_fs_error
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_FUNC int = 7
+
+const FN_REGULAR int = 0
+
+var _fs_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn fs_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn fs_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn fs_call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn fs_dispatch(op Str, _state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "fs_ctor" {
+        var ctx_js = fs_arg(args, 0)
+        var rid = 0
+        var refl = fs_gp(ctx_js.share(), "reflect")
+        if refl.tag() != TAG_UNDEFINED && refl.tag() != TAG_NULL {
+            var rv = fs_gp(refl, "_root_id")
+            if rv.tag() == TAG_INT {
+                rid = rv.as_int()
+            }
+        }
+        return Service.construct(this_arg, Context { js_val: ctx_js, root_id: rid }, JsVal.of_str("fs"))
+    }
+    if op == "fs_watch" {
+        var signal = fs_arg(args, 2)
+        if signal.tag() != TAG_UNDEFINED && signal.tag() != TAG_NULL {
+            var throw_fn = fs_gp(signal.share(), "throwIfAborted")
+            if throw_fn.tag() == TAG_FUNC {
+                var _ti = fs_call_0(throw_fn, signal)
+            } else {
+                var ab = fs_gp(signal.share(), "aborted")
+                if ab.tag() == TAG_BOOL && ab.as_bool() {
+                    throw_js_val(fs_gp(signal, "reason"))
+                    return JsVal.of_undefined()
+                }
+            }
+        }
+        return promise_reject(fs_error_create(
+            "Filesystem watching is not supported by this provider.",
+            "FS_IO_ERROR",
+            JsVal.of_undefined()
+        ))
+    }
+    if op == "fs_process_path_from_host" {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type FsCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return fs_dispatch(.op, .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FsCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn fs_mk_method(name Str, op Str) JsVal {
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), FsCb { op: op, state: JsVal.of_undefined() })
+}
+
+/// Abstract `FileSystem` Cordis `Service` subclass constructor (`super(ctx, 'fs')`).
+pub fn js_file_system_ctor() JsVal {
+    if _fs_ctor_box.len() == 0 {
+        var ctor = Service.define_subclass("FileSystem", Service.ctor_js(), FsCb { op: "fs_ctor", state: JsVal.of_undefined() })
+        var proto = fs_gp(ctor.share(), "prototype")
+        var _dw = define_data_descriptor(proto.share(), JsKey.str("watch"), fs_mk_method("watch", "fs_watch"), true, false, true)
+        var _dp = define_data_descriptor(proto.share(), JsKey.str("processPathFromHostPath"), fs_mk_method("processPathFromHostPath", "fs_process_path_from_host"), true, false, true)
+        var _ds = define_data_descriptor(proto, JsKey.str("sandboxMode"), JsVal.of_undefined(), false, false, true)
+        _fs_ctor_box.push(ctor.move)
+    }
+    return _fs_ctor_box.get(0).share()
+}
+
+/// Abstract filesystem service wrapper (`FileSystem`, registered as `ctx.fs`).
+pub type FileSystem {
+    pub js_val JsVal
+
+    static fn create(ctx Context) FileSystem {
+        var inst = JsVal.of_object()
+        var self_obj = Service.construct(inst, ctx, JsVal.of_str("fs"))
+        return FileSystem { js_val: self_obj }
+    }
+}
