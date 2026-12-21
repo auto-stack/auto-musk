@@ -1,0 +1,265 @@
+// Pure Auto `@deepseek-ai/dsh-attachment` canonical base64 admission mirrored from
+// `packages/attachment/attachment/src/admission.ts`
+// (blob 8a5b5ab41bb929cf977cb7be7d7f332d01e21022) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.promise_reject
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use error.attachment_error_create
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+const B64_ALPHABET Str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn adm_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn adm_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn b64_val(cp int) int {
+    if cp >= 65 && cp <= 90 {
+        return cp - 65
+    }
+    if cp >= 97 && cp <= 122 {
+        return cp - 97 + 26
+    }
+    if cp >= 48 && cp <= 57 {
+        return cp - 48 + 52
+    }
+    if cp == 43 {
+        return 62
+    }
+    if cp == 47 {
+        return 63
+    }
+    return -1
+}
+
+fn b64_encode(bytes List<int>) Str {
+    var n = bytes.len()
+    var out = ""
+    var i = 0
+    while i < n {
+        var b0 = bytes.get(i)
+        var has1 = i + 1 < n
+        var has2 = i + 2 < n
+        var b1 = 0
+        if has1 {
+            b1 = bytes.get(i + 1)
+        }
+        var b2 = 0
+        if has2 {
+            b2 = bytes.get(i + 2)
+        }
+        var c0 = b0 / 4
+        var c1 = ((b0 % 4) * 16) + (b1 / 16)
+        var c2 = ((b1 % 16) * 4) + (b2 / 64)
+        var c3 = b2 % 64
+        out = out + B64_ALPHABET.slice(c0, c0 + 1)
+        out = out + B64_ALPHABET.slice(c1, c1 + 1)
+        if has1 {
+            out = out + B64_ALPHABET.slice(c2, c2 + 1)
+        } else {
+            out = out + "="
+        }
+        if has2 {
+            out = out + B64_ALPHABET.slice(c3, c3 + 1)
+        } else {
+            out = out + "="
+        }
+        i = i + 3
+    }
+    return out
+}
+
+fn b64_decode_canonical_bytes(data Str) List<int> {
+    var out = List<int>.new()
+    var n = data.len()
+    if n == 0 {
+        return out
+    }
+    if n % 4 != 0 {
+        return List<int>.new()
+    }
+    var i = 0
+    while i < n {
+        var c0 = data.char_at(i).to_codepoint()
+        var c1 = data.char_at(i + 1).to_codepoint()
+        var c2 = data.char_at(i + 2).to_codepoint()
+        var c3 = data.char_at(i + 3).to_codepoint()
+        var v0 = b64_val(c0)
+        var v1 = b64_val(c1)
+        if v0 < 0 || v1 < 0 {
+            return List<int>.new()
+        }
+        out.push((v0 * 4) + (v1 / 16))
+        if c2 == 61 {
+            if c3 != 61 || i + 4 != n {
+                return List<int>.new()
+            }
+            if v1 % 16 != 0 {
+                return List<int>.new()
+            }
+            return out
+        }
+        var v2 = b64_val(c2)
+        if v2 < 0 {
+            return List<int>.new()
+        }
+        out.push(((v1 % 16) * 16) + (v2 / 4))
+        if c3 == 61 {
+            if i + 4 != n {
+                return List<int>.new()
+            }
+            if v2 % 4 != 0 {
+                return List<int>.new()
+            }
+            return out
+        }
+        var v3 = b64_val(c3)
+        if v3 < 0 {
+            return List<int>.new()
+        }
+        out.push(((v2 % 4) * 64) + v3)
+        i = i + 4
+    }
+    return out
+}
+
+/// Approximate `Buffer.byteLength(data, 'base64')` matching Node.js semantics.
+pub fn base64_byte_length(data Str) int {
+    var vals = 0
+    var n = data.len()
+    var i = 0
+    while i < n {
+        var cp = data.char_at(i).to_codepoint()
+        if cp == 61 {
+            break
+        }
+        var is_b64 = b64_val(cp) >= 0 || cp == 45 || cp == 95
+        if is_b64 {
+            vals = vals + 1
+        }
+        i = i + 1
+    }
+    var rem = vals % 4
+    if rem == 1 {
+        return (vals / 4) * 3
+    }
+    return (vals * 3) / 4
+}
+
+fn clone_int_list(src List<int>) List<int> {
+    var out = List<int>.new()
+    var i = 0
+    while i < src.len() {
+        out.push(src.get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn decode_canonical_base64(data Str, reject_empty bool, code Str) JsVal {
+    if data.len() == 0 {
+        if reject_empty {
+            var msg_s = "File upload is not canonical base64."
+            if code == "INVALID_IMAGE_BASE64" {
+                msg_s = "Image upload is not canonical base64."
+            }
+            throw_js_val(attachment_error_create(msg_s, code, JsVal.of_undefined()))
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_view("Uint8Array", JsVal.of_array_buffer(List<int>.new()), 0, 0)
+    }
+    var bytes = b64_decode_canonical_bytes(data.clone())
+    var valid = bytes.len() > 0 && b64_encode(clone_int_list(bytes)) == data
+    if !valid {
+        var msg_s = "File upload is not canonical base64."
+        if code == "INVALID_IMAGE_BASE64" {
+            msg_s = "Image upload is not canonical base64."
+        }
+        throw_js_val(attachment_error_create(msg_s, code, JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var bl = bytes.len()
+    var buf = JsVal.of_array_buffer(bytes)
+    return JsVal.of_view("Uint8Array", buf, 0, bl)
+}
+
+/// Admit one wire image batch (`admitEncodedImages`).
+pub fn admit_encoded_images(attachments JsVal, images JsVal) JsVal {
+    var inputs = JsVal.of_array()
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    try {
+        var i = 0
+        while i < images.arr_len() {
+            var img = images.arr_get(i)
+            var data_v = adm_gp(img.share(), "data")
+            var data_s = ""
+            if data_v.tag() == TAG_STR {
+                data_s = data_v.as_str()
+            }
+            var decoded = decode_canonical_base64(data_s, true, "INVALID_IMAGE_BASE64")
+            var item = JsVal.of_object()
+            item.set_str("data", decoded)
+            item.set_str("mediaType", adm_gp(img.share(), "mediaType"))
+            var nm = adm_gp(img, "name")
+            if nm.tag() != TAG_UNDEFINED {
+                item.set_str("name", nm)
+            }
+            inputs.arr_push(item)
+            i = i + 1
+        }
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(err_val)
+    }
+    return adm_call_1(adm_gp(attachments.share(), "saveImages"), attachments, inputs)
+}
+
+/// Admit one wire file upload (`admitEncodedFile`).
+pub fn admit_encoded_file(attachments JsVal, file JsVal) JsVal {
+    var item = JsVal.of_object()
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    try {
+        var data_v = adm_gp(file.share(), "data")
+        var data_s = ""
+        if data_v.tag() == TAG_STR {
+            data_s = data_v.as_str()
+        }
+        var decoded = decode_canonical_base64(data_s, false, "INVALID_FILE_BASE64")
+        item.set_str("data", decoded)
+        var nm = adm_gp(file, "name")
+        if nm.tag() != TAG_UNDEFINED {
+            item.set_str("name", nm)
+        }
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(err_val)
+    }
+    return adm_call_1(adm_gp(attachments.share(), "saveFile"), attachments, item)
+}

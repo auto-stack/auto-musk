@@ -1,0 +1,571 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/attachment.ts` (PLAN-073).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_attachment.index.AttachmentError
+use dsh_attachment.index.AttachmentStore
+use dsh_attachment.index.admit_encoded_file
+use dsh_attachment.index.admit_encoded_images
+use dsh_attachment.index.attachment_error_create
+use dsh_attachment.index.attachment_id
+use dsh_attachment.index.image_variant_id
+use dsh_attachment.index.is_attachment_error
+use dsh_attachment.index.is_image_admission_error
+use dsh_attachment.index.long_edge_dimensions
+use dsh_attachment.index.request_image_dimensions
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+
+const PROMISE_REJECTED int = 2
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            var v = proxy_get(fields.share(), JsKey.str(kn.clone()), fields.share())
+            if v.tag() != TAG_UNDEFINED {
+                row.set_str(kn, v)
+            }
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn await_promise(p JsVal) JsVal {
+    drain_microtasks()
+    if promise_state(p.share()) == PROMISE_REJECTED {
+        return promise_reason(p)
+    }
+    return promise_value(p)
+}
+
+fn is_rejected(p JsVal) bool {
+    drain_microtasks()
+    return promise_state(p) == PROMISE_REJECTED
+}
+
+fn err_code(err JsVal) Str {
+    var nm = gp(err.share(), "name")
+    var cd = gp(err, "code")
+    var ns = ""
+    if nm.tag() == TAG_STR {
+        ns = nm.as_str()
+    }
+    var cs = ""
+    if cd.tag() == TAG_STR {
+        cs = cd.as_str()
+    }
+    return ns + ":" + cs
+}
+
+fn make_u8(n int) JsVal {
+    var arr = List<int>.new()
+    var i = 0
+    while i < n {
+        arr.push(0)
+        i = i + 1
+    }
+    return JsVal.of_view("Uint8Array", JsVal.of_array_buffer(arr), 0, n)
+}
+
+fn u8_len(d JsVal) int {
+    var bl = d.buffer_byte_length()
+    if bl >= 0 {
+        return bl
+    }
+    var p = gp(d, "byteLength")
+    if p.tag() == TAG_INT {
+        return p.as_int()
+    }
+    return 0
+}
+
+fn sp_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "validate_image" {
+        var inp = arg_at(args, 0)
+        var mt = gp(inp.share(), "mediaType").as_str()
+        var bl = u8_len(gp(inp.share(), "data"))
+        var bstr = js_json_stringify(JsVal.of_int(bl))
+        gp(state, "log").arr_push(JsVal.of_str("val:" + mt + ":" + bstr))
+        var nm = gp(inp, "name")
+        if nm.tag() == TAG_STR && nm.as_str() == "bad.png" {
+            return promise_reject(attachment_error_create("corrupt image", "INVALID_IMAGE", JsVal.of_undefined()))
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "save_image" {
+        var inp = arg_at(args, 0)
+        var mt = gp(inp.share(), "mediaType").as_str()
+        var bl = u8_len(gp(inp.share(), "data"))
+        var bstr = js_json_stringify(JsVal.of_int(bl))
+        gp(state.share(), "log").arr_push(JsVal.of_str("save:" + mt + ":" + bstr))
+        var nid = gp(state.share(), "nextId").as_int()
+        state.set_str("nextId", JsVal.of_int(nid + 1))
+        var ref = JsVal.of_object()
+        ref.set_str("attachmentId", JsVal.of_str(attachment_id("img-" + js_json_stringify(JsVal.of_int(nid)))))
+        ref.set_str("mediaType", JsVal.of_str(mt))
+        ref.set_str("bytes", JsVal.of_int(bl))
+        ref.set_str("width", JsVal.of_int(10))
+        ref.set_str("height", JsVal.of_int(10))
+        var nm = gp(inp, "name")
+        if nm.tag() != TAG_UNDEFINED {
+            ref.set_str("name", nm)
+        }
+        return promise_resolve(ref)
+    }
+    if op == "save_file" {
+        var inp = arg_at(args, 0)
+        var bl = u8_len(gp(inp.share(), "data"))
+        var nm_v = gp(inp, "name")
+        var nm = "file.bin"
+        if nm_v.tag() != TAG_UNDEFINED && nm_v.tag() == TAG_STR {
+            nm = nm_v.as_str()
+        }
+        var ref = JsVal.of_object()
+        ref.set_str("attachmentId", JsVal.of_str(attachment_id("file-1")))
+        ref.set_str("name", JsVal.of_str(nm))
+        ref.set_str("bytes", JsVal.of_int(bl))
+        return promise_resolve(ref)
+    }
+    if op == "throw_aborted" {
+        throw_js_val(state)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpCb { op: op.clone(), state: state })
+}
+
+fn make_store(max_count int, max_bytes int, media_types JsVal, with_files bool) JsVal {
+    var ctx = Context.new()
+    var base_ctor = AttachmentStore.ctor()
+    var base_proto = gp(base_ctor, "prototype")
+    var store = JsVal.of_object_with_proto(base_proto)
+    store.set_str("ctx", ctx.js_val)
+    var limits = JsVal.of_object()
+    limits.set_str("maxImageBytes", JsVal.of_int(100))
+    limits.set_str("maxImagesPerMessage", JsVal.of_int(max_count))
+    limits.set_str("maxMessageImageBytes", JsVal.of_int(max_bytes))
+    limits.set_str("maxImagePixels", JsVal.of_int(10000))
+    limits.set_str("maxImageDimension", JsVal.of_int(200))
+    limits.set_str("mediaTypes", media_types)
+    store.set_str("imageLimits", limits)
+    var st = JsVal.of_object()
+    st.set_str("log", JsVal.of_array())
+    st.set_str("nextId", JsVal.of_int(1))
+    store.set_str("validateImage", mk_cb("validate_image", st.share()))
+    store.set_str("saveImage", mk_cb("save_image", st.share()))
+    if with_files {
+        store.set_str("saveFile", mk_cb("save_file", st.share()))
+    }
+    var wrap = JsVal.of_object()
+    wrap.set_str("store", store)
+    wrap.set_str("state", st)
+    return wrap
+}
+
+fn case_1_v01_brands_and_error_classification() void {
+    var c = "case_1_v01_brands_and_error_classification"
+    var aid = attachment_id("sha-abc")
+    var vid = image_variant_id("var-1")
+    var adm_err = AttachmentError.create("bad b64", "INVALID_IMAGE_BASE64", JsVal.of_undefined()).js_val
+    var stor_err = AttachmentError.create("missing", "ATTACHMENT_NOT_FOUND", JsVal.of_undefined()).js_val
+    var plain_err = new_error_with_stack("foreign", "")
+    plain_err.set_str("code", JsVal.of_str("INVALID_IMAGE"))
+    var non_err = JsVal.of_object()
+    non_err.set_str("code", JsVal.of_str("INVALID_IMAGE"))
+    var unknown_err = new_error_with_stack("other", "")
+    unknown_err.set_str("code", JsVal.of_str("OTHER"))
+
+    var adm_is_err = is_attachment_error(adm_err.share())
+    var f1 = JsVal.of_object()
+    f1.set_str("aid", JsVal.of_str(aid))
+    f1.set_str("vid", JsVal.of_str(vid))
+    f1.set_str("admName", gp(adm_err.share(), "name"))
+    f1.set_str("admCode", gp(adm_err.share(), "code"))
+    f1.set_str("admIsErr", JsVal.of_bool(adm_is_err))
+    f1.set_str("storCode", gp(stor_err.share(), "code"))
+    emit_trace(c, 1, "brands_and_error_fields", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("isAttAdm", JsVal.of_bool(is_attachment_error(adm_err.share())))
+    f2.set_str("isImgAdm", JsVal.of_bool(is_image_admission_error(adm_err)))
+    f2.set_str("isAttStor", JsVal.of_bool(is_attachment_error(stor_err.share())))
+    f2.set_str("isImgStor", JsVal.of_bool(is_image_admission_error(stor_err)))
+    f2.set_str("isAttPlain", JsVal.of_bool(is_attachment_error(plain_err.share())))
+    f2.set_str("isImgPlain", JsVal.of_bool(is_image_admission_error(plain_err)))
+    f2.set_str("isAttNonErr", JsVal.of_bool(is_attachment_error(non_err)))
+    f2.set_str("isAttUnknown", JsVal.of_bool(is_attachment_error(unknown_err)))
+    emit_trace(c, 2, "classification_matrix", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_request_projection_geometry() void {
+    var c = "case_2_v02_request_projection_geometry"
+    var f1 = JsVal.of_object()
+    f1.set_str("noEnlarge", request_image_dimensions(400, 300, 500000))
+    f1.set_str("landscape", request_image_dimensions(2000, 1000, 500000))
+    f1.set_str("portrait", request_image_dimensions(1000, 2000, 500000))
+    f1.set_str("shrinkEdge", request_image_dimensions(1001, 1000, 250000))
+    f1.set_str("tinyBudget", request_image_dimensions(1000, 10, 1))
+    emit_trace(c, 1, "request_image_dimensions_matrix", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("exactFit", long_edge_dimensions(800, 600, 800))
+    f2.set_str("largerEdge", long_edge_dimensions(800, 600, 1200))
+    f2.set_str("landscape", long_edge_dimensions(1600, 900, 800))
+    f2.set_str("portrait", long_edge_dimensions(900, 1600, 800))
+    emit_trace(c, 2, "long_edge_dimensions_matrix", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn clone_str_arr(src JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < src.arr_len() {
+        out.arr_push(src.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn case_3_v03_base64_admission_and_batch_order() void {
+    var c = "case_3_v03_base64_admission_and_batch_order"
+    var mts = JsVal.of_array()
+    mts.arr_push(JsVal.of_str("image/png"))
+    mts.arr_push(JsVal.of_str("image/jpeg"))
+    var wrap = make_store(2, 10, mts, true)
+    var store = gp(wrap.share(), "store")
+    var st = gp(wrap, "state")
+
+    var img0 = JsVal.of_object()
+    img0.set_str("mediaType", JsVal.of_str("image/png"))
+    img0.set_str("data", JsVal.of_str("YWJj"))
+    img0.set_str("name", JsVal.of_str("a.png"))
+    var img1 = JsVal.of_object()
+    img1.set_str("mediaType", JsVal.of_str("image/jpeg"))
+    img1.set_str("data", JsVal.of_str("ZA=="))
+    var imgs = JsVal.of_array()
+    imgs.arr_push(img0)
+    imgs.arr_push(img1)
+    var ok_refs = await_promise(admit_encoded_images(store.share(), imgs))
+    var order_log = clone_str_arr(gp(st.share(), "log"))
+
+    var bad_list = JsVal.of_array()
+    bad_list.arr_push(JsVal.of_str(""))
+    bad_list.arr_push(JsVal.of_str("YWJj "))
+    bad_list.arr_push(JsVal.of_str("AB=="))
+    bad_list.arr_push(JsVal.of_str("YWJj==="))
+    var bad_codes = JsVal.of_array()
+    var bi = 0
+    while bi < bad_list.arr_len() {
+        var bimg = JsVal.of_object()
+        bimg.set_str("mediaType", JsVal.of_str("image/png"))
+        bimg.set_str("data", bad_list.arr_get(bi))
+        var barr = JsVal.of_array()
+        barr.arr_push(bimg)
+        var pb = admit_encoded_images(store.share(), barr)
+        if is_rejected(pb.share()) {
+            bad_codes.arr_push(JsVal.of_str(err_code(promise_reason(pb))))
+        } else {
+            bad_codes.arr_push(JsVal.of_str("ok"))
+        }
+        bi = bi + 1
+    }
+
+    var ef_in = JsVal.of_object()
+    ef_in.set_str("data", JsVal.of_str(""))
+    var empty_file = await_promise(admit_encoded_file(store.share(), ef_in))
+    var nf_in = JsVal.of_object()
+    nf_in.set_str("data", JsVal.of_str("YWJj"))
+    nf_in.set_str("name", JsVal.of_str("doc.txt"))
+    var named_file = await_promise(admit_encoded_file(store.share(), nf_in))
+
+    var ref_ids = JsVal.of_array()
+    var ref_bytes = JsVal.of_array()
+    var ref_has_names = JsVal.of_array()
+    var ri = 0
+    while ri < ok_refs.arr_len() {
+        var r = ok_refs.arr_get(ri)
+        ref_ids.arr_push(gp(r.share(), "attachmentId"))
+        ref_bytes.arr_push(gp(r.share(), "bytes"))
+        ref_has_names.arr_push(JsVal.of_bool(gp(r, "name").tag() != TAG_UNDEFINED))
+        ri = ri + 1
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("refIds", ref_ids)
+    f1.set_str("refBytes", ref_bytes)
+    f1.set_str("refHasNames", ref_has_names)
+    f1.set_str("orderLog", order_log)
+    f1.set_str("badCodes", bad_codes)
+    f1.set_str("emptyFileBytes", gp(empty_file, "bytes"))
+    f1.set_str("namedFileBytes", gp(named_file.share(), "bytes"))
+    f1.set_str("namedFileName", gp(named_file, "name"))
+    emit_trace(c, 1, "canonical_base64_and_order", f1)
+
+    var batch_errs = JsVal.of_array()
+    var b0 = JsVal.of_array()
+    var b0i = 0
+    while b0i < 3 {
+        var it = JsVal.of_object()
+        it.set_str("mediaType", JsVal.of_str("image/png"))
+        it.set_str("data", make_u8(1))
+        b0.arr_push(it)
+        b0i = b0i + 1
+    }
+    var p0 = call_1(gp(store.share(), "saveImages"), store.share(), b0)
+    if is_rejected(p0.share()) {
+        batch_errs.arr_push(JsVal.of_str(err_code(promise_reason(p0))))
+    } else {
+        batch_errs.arr_push(JsVal.of_str("ok"))
+    }
+
+    var b1 = JsVal.of_array()
+    var b1it = JsVal.of_object()
+    b1it.set_str("mediaType", JsVal.of_str("image/png"))
+    b1it.set_str("data", make_u8(11))
+    b1.arr_push(b1it)
+    var p1 = call_1(gp(store.share(), "saveImages"), store.share(), b1)
+    if is_rejected(p1.share()) {
+        batch_errs.arr_push(JsVal.of_str(err_code(promise_reason(p1))))
+    } else {
+        batch_errs.arr_push(JsVal.of_str("ok"))
+    }
+
+    var b2 = JsVal.of_array()
+    var b2it = JsVal.of_object()
+    b2it.set_str("mediaType", JsVal.of_str("image/gif"))
+    b2it.set_str("data", make_u8(1))
+    b2.arr_push(b2it)
+    var p2 = call_1(gp(store.share(), "saveImages"), store.share(), b2)
+    if is_rejected(p2.share()) {
+        batch_errs.arr_push(JsVal.of_str(err_code(promise_reason(p2))))
+    } else {
+        batch_errs.arr_push(JsVal.of_str("ok"))
+    }
+
+    st.set_str("log", JsVal.of_array())
+    var fb = JsVal.of_array()
+    var ok_it = JsVal.of_object()
+    ok_it.set_str("mediaType", JsVal.of_str("image/png"))
+    ok_it.set_str("data", make_u8(2))
+    ok_it.set_str("name", JsVal.of_str("ok.png"))
+    var bad_it = JsVal.of_object()
+    bad_it.set_str("mediaType", JsVal.of_str("image/png"))
+    bad_it.set_str("data", make_u8(2))
+    bad_it.set_str("name", JsVal.of_str("bad.png"))
+    fb.arr_push(ok_it)
+    fb.arr_push(bad_it)
+    var pf = call_1(gp(store.share(), "saveImages"), store, fb)
+    var fail_at_second = ""
+    if is_rejected(pf.share()) {
+        fail_at_second = err_code(promise_reason(pf))
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("batchErrs", batch_errs)
+    f2.set_str("failAtSecond", JsVal.of_str(fail_at_second))
+    f2.set_str("logAfterFail", clone_str_arr(gp(st, "log")))
+    emit_trace(c, 2, "batch_limits_and_validate_first", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_prompt_content_and_default_rejections() void {
+    var c = "case_4_v04_prompt_content_and_default_rejections"
+    var mts = JsVal.of_array()
+    mts.arr_push(JsVal.of_str("image/png"))
+    var wrap = make_store(2, 6, mts, false)
+    var store = gp(wrap, "store")
+
+    var stored_ref = JsVal.of_object()
+    stored_ref.set_str("attachmentId", JsVal.of_str(attachment_id("pre-1")))
+    stored_ref.set_str("mediaType", JsVal.of_str("image/png"))
+    stored_ref.set_str("bytes", JsVal.of_int(3))
+    stored_ref.set_str("width", JsVal.of_int(1))
+    stored_ref.set_str("height", JsVal.of_int(1))
+
+    var file_ref = JsVal.of_object()
+    file_ref.set_str("attachmentId", JsVal.of_str(attachment_id("f-1")))
+    file_ref.set_str("name", JsVal.of_str("n.txt"))
+    file_ref.set_str("bytes", JsVal.of_int(2))
+
+    var content = JsVal.of_array()
+    var pt = JsVal.of_object()
+    pt.set_str("type", JsVal.of_str("text"))
+    pt.set_str("text", JsVal.of_str("hi"))
+    var pf = JsVal.of_object()
+    pf.set_str("type", JsVal.of_str("file"))
+    pf.set_str("attachment", file_ref.share())
+    var ps = JsVal.of_object()
+    ps.set_str("type", JsVal.of_str("image"))
+    ps.set_str("attachment", stored_ref.share())
+    ps.set_str("encodedBytes", JsVal.of_int(3))
+    var pe = JsVal.of_object()
+    pe.set_str("type", JsVal.of_str("image"))
+    pe.set_str("mediaType", JsVal.of_str("image/png"))
+    pe.set_str("data", JsVal.of_str("YWJj"))
+    content.arr_push(pt)
+    content.arr_push(pf)
+    content.arr_push(ps)
+    content.arr_push(pe.share())
+
+    var admitted = await_promise(call_1(gp(store.share(), "admitPromptContent"), store.share(), content))
+    var types_arr = JsVal.of_array()
+    var i = 0
+    while i < admitted.arr_len() {
+        types_arr.arr_push(gp(admitted.arr_get(i), "type"))
+        i = i + 1
+    }
+    var last_ref_bytes = gp(gp(admitted.arr_get(3), "attachment"), "bytes")
+
+    var over_content = JsVal.of_array()
+    var os = JsVal.of_object()
+    os.set_str("type", JsVal.of_str("image"))
+    os.set_str("attachment", stored_ref.share())
+    os.set_str("encodedBytes", JsVal.of_int(4))
+    over_content.arr_push(os)
+    over_content.arr_push(pe)
+    var p_over = call_1(gp(store.share(), "admitPromptContent"), store.share(), over_content)
+    var over_err = ""
+    if is_rejected(p_over.share()) {
+        over_err = err_code(promise_reason(p_over))
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("types", types_arr)
+    f1.set_str("lastRefBytes", last_ref_bytes)
+    f1.set_str("overErr", JsVal.of_str(over_err))
+    emit_trace(c, 1, "admit_prompt_content", f1)
+
+    var default_errs = JsVal.of_array()
+    var sf_in = JsVal.of_object()
+    sf_in.set_str("data", make_u8(1))
+    var p_sf = call_1(gp(store.share(), "saveFile"), store.share(), sf_in)
+    if is_rejected(p_sf.share()) {
+        default_errs.arr_push(JsVal.of_str(err_code(promise_reason(p_sf))))
+    }
+    var tgt = JsVal.of_object()
+    tgt.set_str("width", JsVal.of_int(10))
+    tgt.set_str("height", JsVal.of_int(10))
+    tgt.set_str("maxBytes", JsVal.of_int(100))
+    var p_rr = call_2(gp(store.share(), "readImageRequest"), store.share(), stored_ref.share(), tgt.share())
+    if is_rejected(p_rr.share()) {
+        default_errs.arr_push(JsVal.of_str(err_code(promise_reason(p_rr))))
+    }
+
+    var stop_err = new_error_with_stack("stopped", "")
+    var sig = JsVal.of_object()
+    sig.set_str("throwIfAborted", mk_cb("throw_aborted", stop_err))
+    var abort_thrown = false
+    try {
+        var _ab = call_3(gp(store.share(), "readImageRequest"), store.share(), stored_ref.share(), tgt, sig)
+    } catch m {
+        var ev = take_thrown_val(m)
+        var msg_v = gp(ev, "message")
+        abort_thrown = msg_v.tag() == TAG_STR && msg_v.as_str() == "stopped"
+    }
+
+    var img_hp = call_1(gp(store.share(), "imageHostPath"), store.share(), stored_ref)
+    var file_hp = call_1(gp(store.share(), "fileHostPath"), store.share(), file_ref)
+    var is_err_res = call_1(
+        gp(store.share(), "isAttachmentError"),
+        store,
+        AttachmentError.create("x", "ATTACHMENT_CORRUPT", JsVal.of_undefined()).js_val
+    )
+
+    var f2 = JsVal.of_object()
+    f2.set_str("imgHostPathUndef", JsVal.of_bool(img_hp.tag() == TAG_UNDEFINED))
+    f2.set_str("fileHostPathUndef", JsVal.of_bool(file_hp.tag() == TAG_UNDEFINED))
+    f2.set_str("defaultErrs", default_errs)
+    f2.set_str("abortThrown", JsVal.of_bool(abort_thrown))
+    f2.set_str("storeIsErr", is_err_res)
+    emit_trace(c, 2, "default_unsupported_and_paths", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_brands_and_error_classification()
+    case_2_v02_request_projection_geometry()
+    case_3_v03_base64_admission_and_batch_order()
+    case_4_v04_prompt_content_and_default_rejections()
+    print("ALL_SPEC_PASS|4")
+}
