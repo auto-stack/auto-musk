@@ -1,6 +1,6 @@
 # PLAN-066 · `@deepseek-ai/dsh-fs` 抽象文件系统服务契约、错误分类与品牌标识（整包闭合 3/3）
 
-- **状态**：进行中
+- **状态**：已完成（[交付报告](../reports/066-dsh-fs.md) · [复审](../reviews/066-dsh-fs.md)）
 - **包名**：`@deepseek-ai/dsh-fs`（闭合 `3/3` 源文件；`scc_deferred_sources = []`）
 - **冻结上游**：`D:/github/deepseek-harness` tag `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）
 - **前置计划**：`PLAN-002`, `PLAN-010`, `PLAN-027`, `PLAN-036`, `PLAN-048`, `PLAN-062`, `PLAN-065`
