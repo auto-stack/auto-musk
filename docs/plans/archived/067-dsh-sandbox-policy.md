@@ -1,6 +1,6 @@
 # PLAN-067 · `@deepseek-ai/dsh-sandbox-policy` 沙箱策略服务、会话模式覆盖与运行时上下文（整包闭合 2/2）
 
-- **状态**：进行中
+- **状态**：已完成（基线 `5adf21ea932c4bb752e47f404bbe726876e54f4c`，复审 `VERDICT: PASS`，`blocking_findings: 0`；[交付报告](../../reports/067-dsh-sandbox-policy.md) · [复审](../../reviews/067-dsh-sandbox-policy.md)）
 - **包名**：`@deepseek-ai/dsh-sandbox-policy`（闭合 `2/2` 源文件；`scc_deferred_sources = []`）
 - **冻结上游**：`D:/github/deepseek-harness` tag `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）
 - **前置计划**：`PLAN-010`, `PLAN-022`, `PLAN-027`, `PLAN-036`, `PLAN-048`, `PLAN-049`, `PLAN-052`, `PLAN-053`, `PLAN-056`, `PLAN-065`
