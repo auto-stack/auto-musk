@@ -370,11 +370,38 @@ async function case4(): Promise<void> {
     }
     await reg.unarchiveSession('s1' as SessionId)
     await reg.unpinSession('s1' as SessionId)
+    await ctx.fiber.dispose()
+
+    // Verify headerless partial records sort by Date.parse(createdAt) newest-first during bootstrap.
+    const partOld = join(base, 'part-old')
+    const partNew = join(base, 'part-new')
+    await mkdir(partOld)
+    await mkdir(partNew)
+    const pdom = makeMemoryDomainFacility(
+      {
+        initialized: false,
+        workspaceIds: ['p-old', 'p-new'],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      },
+      new Map([
+        ['p-old', { path: partOld, title: 'part-old', sessionIds: [], createdAt: '2025-02-01T00:00:00.000Z', updatedAt: '2025-02-01T00:00:00.000Z' }],
+        ['p-new', { path: partNew, title: 'part-new', sessionIds: [], createdAt: '2026-07-24T00:00:00.000Z', updatedAt: '2026-07-24T00:00:00.000Z' }],
+      ]),
+    )
+    const pctx = new Context()
+    pctx.provide('storageDomain', pdom.facility)
+    pctx.provide('sessionPersistence', { async list() { return [] } })
+    const preg = new WorkspaceRegistry(pctx)
+    await (preg as unknown as { [Symbol.for('cordis.init')]?: () => Promise<void> })[Symbol.for('cordis.init')]?.()
+    const partialOrder = preg.list().map(w => w.title)
+    await pctx.fiber.dispose()
+
     trace(c, 2, 'archive_stop_and_unarchive', {
       ...afterArch,
       archivedAfterUnarch: [...reg.archivedSessionIds],
+      partialOrder,
     })
-    await ctx.fiber.dispose()
   } finally {
     await rm(base, { recursive: true, force: true })
   }

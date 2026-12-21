@@ -15,6 +15,10 @@ use cordis.index.promise_reject
 use cordis.index.promise_resolve
 use cordis.index.throw_plain_error
 
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
 // ============================================================================
 // Injectable pure-Auto Host VFS & clock state
 // ============================================================================
@@ -124,6 +128,113 @@ pub fn ws_now_iso() Str {
         return ws_iso_from_ms(_ws_clock_ms_box.get(0))
     }
     return ws_iso_from_ms(1700000000000i64)
+}
+
+fn ws_parse_digits(s Str, start int, count int) int {
+    if start < 0 || start + count > s.len() {
+        return -1
+    }
+    var acc = 0
+    var i = 0
+    while i < count {
+        var cp = s.char_at(start + i).to_codepoint()
+        if cp < 48 || cp > 57 {
+            return -1
+        }
+        acc = acc * 10 + (cp - 48)
+        i = i + 1
+    }
+    return acc
+}
+
+/// Parse an ISO-8601 UTC/offset timestamp (`YYYY-MM-DDTHH:mm:ss(.sss)?(Z|±HH:MM)`) into epoch ms
+/// using Hinnant's `days_from_civil` (exact inverse of `ws_iso_from_ms`).
+pub fn ws_parse_iso_ms(iso Str) f64 {
+    if iso.len() < 10 {
+        return 0.0d
+    }
+    var y = ws_parse_digits(iso.clone(), 0, 4)
+    if iso.char_at(4).to_codepoint() != 45 { return 0.0d }
+    var m = ws_parse_digits(iso.clone(), 5, 2)
+    if iso.char_at(7).to_codepoint() != 45 { return 0.0d }
+    var d = ws_parse_digits(iso.clone(), 8, 2)
+    if y < 0 || m < 1 || m > 12 || d < 1 || d > 31 {
+        return 0.0d
+    }
+    var hour = 0
+    var minute = 0
+    var second = 0
+    var ms = 0
+    var tz_offset_min = 0
+    if iso.len() > 10 {
+        var sep = iso.char_at(10).to_codepoint()
+        if sep != 84 && sep != 116 && sep != 32 { return 0.0d }
+        hour = ws_parse_digits(iso.clone(), 11, 2)
+        if iso.len() < 16 || iso.char_at(13).to_codepoint() != 58 { return 0.0d }
+        minute = ws_parse_digits(iso.clone(), 14, 2)
+        if hour < 0 || hour > 23 || minute < 0 || minute > 59 { return 0.0d }
+        var pos = 16
+        if pos < iso.len() && iso.char_at(pos).to_codepoint() == 58 {
+            second = ws_parse_digits(iso.clone(), pos + 1, 2)
+            if second < 0 || second > 60 { return 0.0d }
+            pos = pos + 3
+        }
+        if pos < iso.len() && iso.char_at(pos).to_codepoint() == 46 {
+            pos = pos + 1
+            var digits = 0
+            var frac = 0
+            while pos < iso.len() {
+                var cp = iso.char_at(pos).to_codepoint()
+                if cp < 48 || cp > 57 { break }
+                if digits < 3 {
+                    frac = frac * 10 + (cp - 48)
+                    digits = digits + 1
+                }
+                pos = pos + 1
+            }
+            while digits < 3 {
+                frac = frac * 10
+                digits = digits + 1
+            }
+            ms = frac
+        }
+        if pos < iso.len() {
+            var tz = iso.char_at(pos).to_codepoint()
+            if tz == 43 || tz == 45 {
+                var tzh = ws_parse_digits(iso.clone(), pos + 1, 2)
+                var tzpos = pos + 3
+                if tzpos < iso.len() && iso.char_at(tzpos).to_codepoint() == 58 {
+                    tzpos = tzpos + 1
+                }
+                var tzm = 0
+                if tzpos + 2 <= iso.len() {
+                    tzm = ws_parse_digits(iso, tzpos, 2)
+                }
+                if tzh >= 0 && tzm >= 0 {
+                    var total = tzh * 60 + tzm
+                    if tz == 43 {
+                        tz_offset_min = total
+                    } else {
+                        tz_offset_min = -total
+                    }
+                }
+            }
+        }
+    }
+    var y64 = y.to(i64)
+    var m64 = m.to(i64)
+    var d64 = d.to(i64)
+    if m64 <= 2i64 { y64 = y64 - 1i64 }
+    var era = y64 / 400i64
+    if y64 < 0i64 { era = (y64 - 399i64) / 400i64 }
+    var yoe = y64 - era * 400i64
+    var m_adj = m64 - 3i64
+    if m64 <= 2i64 { m_adj = m64 + 9i64 }
+    var doy = (153i64 * m_adj + 2i64) / 5i64 + d64 - 1i64
+    var doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    var days = era * 146097i64 + doe - 719468i64
+    var secs = days * 86400i64 + hour.to(i64) * 3600i64 + minute.to(i64) * 60i64 + second.to(i64) - tz_offset_min.to(i64) * 60i64
+    return (secs * 1000i64 + ms.to(i64)).to(f64)
 }
 
 /// Compare two strings in UTF-16 code unit order (`a > b`).
@@ -272,16 +383,17 @@ pub fn default_workspace_title(path Str, platform Str) Str {
         n = n - 1
     }
     if rlen > 0 && n <= rlen {
-        var root = norm.slice(0, rlen).to(Str)
+        var root = path.slice(0, rlen).to(Str)
         if ws_is_drive_abs(root.clone()) {
             return root
         }
+        var norm_root = norm.slice(0, rlen).to(Str)
         // UNC root `\\server\share` -> basename is `share`
-        var pos = root.len() - 1
-        while pos >= 0 && root.char_at(pos).to_codepoint() != 92 {
+        var pos = norm_root.len() - 1
+        while pos >= 0 && norm_root.char_at(pos).to_codepoint() != 92 {
             pos = pos - 1
         }
-        var share = root.slice(pos + 1, root.len()).to(Str)
+        var share = norm_root.slice(pos + 1, norm_root.len()).to(Str)
         if share.len() > 0 {
             return share
         }
@@ -599,14 +711,14 @@ pub fn realpath_normalize(path Str) JsVal {
 
 /// Check if an error carries `.code === "ENOENT"`.
 pub fn ws_is_enoent(err JsVal) bool {
-    if err.tag() != 6 {
+    if err.tag() != TAG_OBJECT {
         return false
     }
     if err.find_own_entry_slot(JsKey.str("code")) < 0 {
         return false
     }
     var code_v = err.get_str("code")
-    return code_v.tag() == 4 && code_v.as_str() == "ENOENT"
+    return code_v.tag() == TAG_STR && code_v.as_str() == "ENOENT"
 }
 
 /// Throw helper for TypeError (`fullyQualifiedWorkspacePath` in `initializeDefault`).

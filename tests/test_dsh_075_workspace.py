@@ -145,6 +145,12 @@ class Plan075WorkspaceTest(unittest.TestCase):
                 "        var orig_path = wr_gp(state.share(), \"path\").as_str()",
                 "        var orig_path = wr_gp(state.share(), \"canonical\").as_str()",
             ),
+            (
+                "drop-headerless-createdat-fallback",
+                "packages/workspace/workspace/src/index.at",
+                "    var ca = wr_gp(rec, \"createdAt\")\n    if ca.tag() == TAG_STR {\n        return ws_parse_iso_ms(ca.as_str())\n    }",
+                "    return 0.0d",
+            ),
         )
         with tempfile.TemporaryDirectory(prefix="dsh075-mut-") as td:
             for name, rel_path, target, repl in mutations:
