@@ -265,11 +265,31 @@ async function case4(): Promise<void> {
   } catch (e) {
     abortThrown = (e as Error).message === 'stopped'
   }
+  let readFileStreamErr = ''
+  const rfsIter = store.readFileStream(fileRef)
+  try {
+    for await (const _chunk of rfsIter) {
+      // unreachable
+    }
+  } catch (e) {
+    readFileStreamErr = errCode(e)
+  }
+  let readFileStreamAbort = false
+  const rfsAbortIter = store.readFileStream(fileRef, ac.signal)
+  try {
+    for await (const _chunk of rfsAbortIter) {
+      // unreachable
+    }
+  } catch (e) {
+    readFileStreamAbort = (e as Error).message === 'stopped'
+  }
   trace(c, 2, 'default_unsupported_and_paths', {
     imgHostPathUndef: store.imageHostPath(storedRef) === undefined,
     fileHostPathUndef: store.fileHostPath(fileRef) === undefined,
     defaultErrs,
     abortThrown,
+    readFileStreamErr,
+    readFileStreamAbort,
     storeIsErr: store.isAttachmentError(new AttachmentError('x', 'ATTACHMENT_CORRUPT')),
   })
   await ctx.fiber.dispose()

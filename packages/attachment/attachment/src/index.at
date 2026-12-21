@@ -4,6 +4,7 @@
 
 use cosmokit.index.JsKey
 use cosmokit.index.JsVal
+use cosmokit.index.define_property
 use cordis.index.Context
 use cordis.index.JsCallable
 use cordis.index.Service
@@ -14,6 +15,7 @@ use cordis.index.proxy_apply
 use cordis.index.proxy_get
 use cordis.index.proxy_has
 use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
 use cordis.index.take_thrown_val
 use cordis.index.throw_js_val
 
@@ -397,7 +399,38 @@ fn as_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     }
     if op == "readFileStream" {
         var sig = as_arg(args, 1)
-        var _ok = check_throw_if_aborted(sig)
+        var iter_st = JsVal.of_object()
+        iter_st.set_str("signal", sig)
+        iter_st.set_str("done", JsVal.of_bool(false))
+        var iter = JsVal.of_object()
+        iter.set_str("next", as_mk_cb("read_file_stream_next", iter_st))
+        var _si = define_property(iter.share(), JsKey.sym(sym_async_iterator()), as_mk_cb("return_self", iter.share()))
+        return iter
+    }
+    if op == "return_self" {
+        return state
+    }
+    if op == "read_file_stream_next" {
+        var is_done = as_gp(state.share(), "done").as_bool()
+        if is_done {
+            var res = JsVal.of_object()
+            res.set_str("value", JsVal.of_undefined())
+            res.set_str("done", JsVal.of_bool(true))
+            return promise_resolve(res)
+        }
+        state.set_str("done", JsVal.of_bool(true))
+        var sig = as_gp(state, "signal")
+        var threw = false
+        var err_val = JsVal.of_undefined()
+        try {
+            var _ok = check_throw_if_aborted(sig)
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err_val)
+        }
         return promise_reject(attachment_error_create(
             "The mounted attachment provider cannot read verbatim files.",
             "ATTACHMENT_FILES_UNSUPPORTED",

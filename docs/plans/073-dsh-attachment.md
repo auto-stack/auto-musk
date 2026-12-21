@@ -35,5 +35,5 @@
 
 - 纯 Auto 实现，零 `.rs` / 零 `use.rs` / 零 `extern "C"`，全部跨包依赖仅经 `<pkg>.index.*` 桶入口导入，全部 `JsCallable <= 2` 字段，严格使用具名 `TAG_*` 常量，全部文件 LF-only（`0` CRLF）。
 - `admission.at` 使用纯 Auto RFC 4648 规范化 base64 解码与回编码校验（拒绝非规范填充、空白、非零尾位及图片空载荷；文件空载荷合法返回 0 字节 `Uint8Array`）。
-- `request_projection.at` 使用纯 Auto IEEE-754 `f64` 牛顿迭代 `sqrt`、`floor`、`round` 与向内收缩循环（避免 `int.to_f64()`，统一经 `JsVal.of_int(n).as_f64()`）。
+- `request_projection.at` 使用纯 Auto IEEE-754 `f64` 牛顿迭代 `sqrt`、`floor`、`round` 与向内收缩循环（统一经 `n.to(f64)` 与 `x.to(i64)` 转换）。
 - `error.at` 继承 `dsh_llm.index.js_harness_error_proto` 并以结构化 `code` 集合匹配支持跨包 `is_attachment_error` / `is_image_admission_error`。
