@@ -1,0 +1,733 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/commands.ts` (PLAN-074).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_scope.index.create_scope
+use dsh_attachment.index.AttachmentStore
+use dsh_commands.index.CommandRuntime
+use dsh_commands.index.builtin_command_name
+use dsh_commands.index.builtin_command_tokens
+use dsh_commands.index.command_definition_id
+use dsh_commands.index.command_id
+use dsh_commands.index.parse_command
+use dsh_commands.index.resolve_command
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+const PROMISE_REJECTED int = 2
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_4(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            row.set_str(kn.clone(), gp(fields.share(), kn))
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn is_rejected(p JsVal) bool {
+    return promise_state(p) == PROMISE_REJECTED
+}
+
+fn err_name_and_msg(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var n = gp(err.share(), "name")
+        var m = gp(err, "message")
+        var ns = "Error"
+        if n.tag() == TAG_STR {
+            ns = n.as_str()
+        }
+        var ms = ""
+        if m.tag() == TAG_STR {
+            ms = m.as_str()
+        }
+        return ns + ":" + ms
+    }
+    if err.tag() == TAG_STR {
+        return "non-error:" + err.as_str()
+    }
+    return "non-error:"
+}
+
+fn make_ac() JsVal {
+    var ac = JsVal.of_object()
+    var sig = JsVal.of_object()
+    var listeners = JsVal.of_array()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("reason", JsVal.of_undefined())
+    sig.set_str("_listeners", listeners.share())
+    sig.set_str("addEventListener", mk_cb("sig_add", listeners.share()))
+    sig.set_str("removeEventListener", mk_cb("sig_remove", listeners))
+    ac.set_str("signal", sig.share())
+    ac.set_str("abort", mk_cb("ac_abort", sig))
+    return ac
+}
+
+fn make_fake_agent(id Str, events JsVal) JsVal {
+    var session = JsVal.of_object()
+    session.set_str("append", mk_cb("sess_append", events))
+    var agent = JsVal.of_object()
+    agent.set_str("id", JsVal.of_str(id))
+    agent.set_str("session", session)
+    return agent
+}
+
+fn make_cmd_def(name Str, desc Str, handler JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("name", JsVal.of_str(name))
+    d.set_str("description", JsVal.of_str(desc))
+    d.set_str("handler", handler)
+    return d
+}
+
+fn make_mem_store(ctx Context) JsVal {
+    var limits = JsVal.of_object()
+    var mts = JsVal.of_array()
+    mts.arr_push(JsVal.of_str("image/png"))
+    mts.arr_push(JsVal.of_str("image/jpeg"))
+    limits.set_str("mediaTypes", mts)
+    limits.set_str("maxImageBytes", JsVal.of_int(100))
+    limits.set_str("maxMessageImageBytes", JsVal.of_int(100))
+    limits.set_str("maxImagesPerMessage", JsVal.of_int(2))
+
+    var st = JsVal.of_object()
+    st.set_str("n", JsVal.of_int(0))
+    st.set_str("failNext", JsVal.of_undefined())
+
+    var base_ctor = AttachmentStore.ctor()
+    var base_proto = gp(base_ctor, "prototype")
+    var store = JsVal.of_object_with_proto(base_proto)
+    store.set_str("ctx", ctx.js_val.share())
+    store.set_str("imageLimits", limits)
+    store.set_str("_ms", st.share())
+    store.set_str("validateImage", mk_cb("ms_validate", st.share()))
+    store.set_str("saveImage", mk_cb("ms_save", st.share()))
+    store.set_str("readImage", mk_cb("ms_read", st))
+    var _p = ctx.reflect().provide("attachments", store.share())
+    return store
+}
+
+fn sp_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "sig_add" {
+        var ev_name = arg_at(args, 0)
+        var fn_v = arg_at(args, 1)
+        if ev_name.tag() == TAG_STR && ev_name.as_str() == "abort" {
+            state.arr_push(fn_v)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sig_remove" {
+        var ev_name = arg_at(args, 0)
+        var fn_v = arg_at(args, 1)
+        if ev_name.tag() == TAG_STR && ev_name.as_str() == "abort" {
+            var n = state.arr_len()
+            var i = 0
+            while i < n {
+                if state.arr_get(i).same_ref(fn_v) {
+                    state.arr_splice_remove_one(i)
+                    break
+                }
+                i = i + 1
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "ac_abort" {
+        var reason = arg_at(args, 0)
+        state.set_str("aborted", JsVal.of_bool(true))
+        state.set_str("reason", reason)
+        var listeners = gp(state, "_listeners")
+        var snapshot = List<JsVal>.new()
+        var i = 0
+        while i < listeners.arr_len() {
+            snapshot.push(listeners.arr_get(i))
+            i = i + 1
+        }
+        var j = 0
+        while j < snapshot.len() {
+            var _r = call_0(snapshot.get(j).share(), JsVal.of_undefined())
+            j = j + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sess_append" {
+        var ev_type = arg_at(args, 0)
+        var ev_data = arg_at(args, 1)
+        var row = JsVal.of_object()
+        row.set_str("type", ev_type.share())
+        row.set_str("data", ev_data.share())
+        var idx = state.arr_len()
+        state.arr_push(row)
+        var out = JsVal.of_object()
+        out.set_str("seq", JsVal.of_int(idx))
+        out.set_str("type", ev_type)
+        out.set_str("data", ev_data)
+        return out
+    }
+    if op == "warn_export" {
+        var rec = arg_at(args, 0)
+        var ty = gp(rec.share(), "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "warn" {
+            var args_v = gp(rec, "args")
+            var msg = JsVal.of_str("")
+            if args_v.arr_len() > 0 {
+                msg = args_v.arr_get(0)
+            }
+            state.arr_push(msg)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "obs_sync_throw" {
+        var c = gp(state.share(), "count").as_int() + 1
+        state.set_str("count", JsVal.of_int(c))
+        throw_js_val(new_error_with_stack("sync boom", ""))
+        return JsVal.of_undefined()
+    }
+    if op == "obs_async_rej" {
+        return promise_reject(new_error_with_stack("async boom", ""))
+    }
+    if op == "ret_text" {
+        var r = JsVal.of_object()
+        r.set_str("kind", JsVal.of_str("success"))
+        r.set_str("text", state)
+        return r
+    }
+    if op == "ret_empty_ok" {
+        var r = JsVal.of_object()
+        r.set_str("kind", JsVal.of_str("success"))
+        return r
+    }
+    if op == "echo_handler" {
+        var inv = arg_at(args, 0)
+        var raw = gp(inv, "rawInput").as_str()
+        var r = JsVal.of_object()
+        r.set_str("kind", JsVal.of_str("success"))
+        r.set_str("text", JsVal.of_str("echo:" + raw))
+        r.set_str("sourceEventSeq", JsVal.of_int(3))
+        return r
+    }
+    if op == "boom_handler" {
+        return promise_reject(JsVal.of_str("raw-fail"))
+    }
+    if op == "slow_handler" {
+        return state
+    }
+    if op == "upload_handler" {
+        var inv = arg_at(args, 0)
+        var atts = gp(inv, "attachments")
+        var text = ""
+        var i = 0
+        while i < atts.arr_len() {
+            if i > 0 {
+                text = text + ","
+            }
+            var a = atts.arr_get(i)
+            var ty = gp(a.share(), "type").as_str()
+            var ref_id = gp(gp(a, "attachment"), "id").as_str()
+            if ty == "image" {
+                text = text + "img:" + ref_id
+            } else {
+                text = text + "file:" + ref_id
+            }
+            i = i + 1
+        }
+        var r = JsVal.of_object()
+        r.set_str("kind", JsVal.of_str("success"))
+        r.set_str("text", JsVal.of_str(text))
+        return r
+    }
+    if op == "resolve_receipt" {
+        var rid = arg_at(args, 1)
+        if rid.tag() == TAG_STR && rid.as_str() == "rec-1" {
+            var rf = JsVal.of_object()
+            rf.set_str("id", JsVal.of_str("file-1"))
+            rf.set_str("bytes", JsVal.of_int(3))
+            rf.set_str("name", JsVal.of_str("a.txt"))
+            return rf
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "ms_validate" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "ms_save" {
+        var fail_v = gp(state.share(), "failNext")
+        if fail_v.tag() != TAG_UNDEFINED {
+            state.set_str("failNext", JsVal.of_undefined())
+            return promise_reject(fail_v)
+        }
+        var n = gp(state.share(), "n").as_int() + 1
+        state.set_str("n", JsVal.of_int(n))
+        var inp = arg_at(args, 0)
+        var data = gp(inp.share(), "data")
+        var rf = JsVal.of_object()
+        var id_s = "img-1"
+        if n == 2 { id_s = "img-2" }
+        if n == 3 { id_s = "img-3" }
+        rf.set_str("id", JsVal.of_str(id_s))
+        rf.set_str("mediaType", gp(inp.share(), "mediaType"))
+        rf.set_str("bytes", JsVal.of_int(data.buffer_byte_length()))
+        rf.set_str("width", JsVal.of_int(1))
+        rf.set_str("height", JsVal.of_int(1))
+        var nm = gp(inp, "name")
+        if nm.tag() != TAG_UNDEFINED {
+            rf.set_str("name", nm)
+        }
+        return promise_resolve(rf)
+    }
+    if op == "ms_read" {
+        return promise_reject(new_error_with_stack("unused", ""))
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpCb { op: op.clone(), state: state })
+}
+
+fn case_1_v01_brand_builtin_and_parse() void {
+    var c = "case_1_v01_brand_builtin_and_parse"
+    var def_id = command_definition_id("@deepseek-ai/dsh-command-goal")
+    var cid = command_id("cmd-1")
+    var tokens = builtin_command_tokens()
+    var descs = JsVal.of_array()
+    var d0 = JsVal.of_object()
+    d0.set_str("definitionId", JsVal.of_str(command_definition_id("@deepseek-ai/dsh-command-goal")))
+    d0.set_str("name", JsVal.of_str("mygoal"))
+    d0.set_str("description", JsVal.of_str("Goal"))
+    descs.arr_push(d0)
+    var d1 = JsVal.of_object()
+    d1.set_str("name", JsVal.of_str("目标"))
+    d1.set_str("description", JsVal.of_str("Custom override"))
+    descs.arr_push(d1.share())
+    var d2 = JsVal.of_object()
+    d2.set_str("definitionId", JsVal.of_str(command_definition_id("@deepseek-ai/dsh-plan-mode")))
+    d2.set_str("name", JsVal.of_str("plan"))
+    d2.set_str("description", JsVal.of_str("Plan"))
+    descs.arr_push(d2.share())
+
+    var exact_win = resolve_command("目标", descs.share())
+    var zh_plan = resolve_command("计划", descs.share())
+    var en_goal = resolve_command("goal", descs.share())
+    var missing = resolve_command("nope", descs)
+
+    var bp = builtin_command_name(d2)
+    var bc = builtin_command_name(d1)
+    var ewb = builtin_command_name(exact_win.share())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("defId", JsVal.of_str(def_id))
+    f1.set_str("cid", JsVal.of_str(cid))
+    f1.set_str("zhGoalToken", gp(gp(tokens, "zh"), "goal"))
+    if bp.tag() == TAG_STR { f1.set_str("builtinPlan", bp) } else { f1.set_str("builtinPlan", JsVal.of_null()) }
+    if bc.tag() == TAG_STR { f1.set_str("builtinCustom", bc) } else { f1.set_str("builtinCustom", JsVal.of_null()) }
+    f1.set_str("exactWinName", gp(exact_win, "name"))
+    if ewb.tag() == TAG_STR { f1.set_str("exactWinIsBuiltin", ewb) } else { f1.set_str("exactWinIsBuiltin", JsVal.of_null()) }
+    f1.set_str("zhPlanName", gp(zh_plan, "name"))
+    f1.set_str("enGoalName", gp(en_goal, "name"))
+    f1.set_str("missingUndef", JsVal.of_bool(missing.tag() == TAG_UNDEFINED))
+    emit_trace(c, 1, "brands_and_builtin_resolution", f1)
+
+    var good = JsVal.of_array()
+    var g0 = parse_command("/goal")
+    var g1 = parse_command("/goal  hello\tworld")
+    var g2 = parse_command("/a_b-2\nline")
+    var g3 = parse_command("/z\r\n")
+    if g0.tag() == TAG_UNDEFINED { good.arr_push(JsVal.of_null()) } else { good.arr_push(g0) }
+    if g1.tag() == TAG_UNDEFINED { good.arr_push(JsVal.of_null()) } else { good.arr_push(g1) }
+    if g2.tag() == TAG_UNDEFINED { good.arr_push(JsVal.of_null()) } else { good.arr_push(g2) }
+    if g3.tag() == TAG_UNDEFINED { good.arr_push(JsVal.of_null()) } else { good.arr_push(g3) }
+
+    var bad_all = parse_command("goal").tag() == TAG_UNDEFINED && parse_command(" /goal").tag() == TAG_UNDEFINED && parse_command("/").tag() == TAG_UNDEFINED && parse_command("/Goal").tag() == TAG_UNDEFINED && parse_command("/goal/path").tag() == TAG_UNDEFINED && parse_command("/goal🔥").tag() == TAG_UNDEFINED
+
+    var f2 = JsVal.of_object()
+    f2.set_str("good", good)
+    f2.set_str("badAllUndef", JsVal.of_bool(bad_all))
+    emit_trace(c, 2, "parse_command_matrix", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_registry_scoping_and_observers() void {
+    var c = "case_2_v02_registry_scoping_and_observers"
+    var ctx = Context.new()
+    var warnings = JsVal.of_array()
+    var exp = JsVal.of_object()
+    exp.set_str("export", mk_cb("warn_export", warnings.share()))
+    var _le = ctx.logger_service().exporter(exp)
+
+    var rt = CommandRuntime.create(ctx).js_val
+    var obs_st = JsVal.of_object()
+    obs_st.set_str("count", JsVal.of_int(0))
+    var _o1 = ctx.events().on(JsVal.of_str("commands/change"), mk_cb("obs_sync_throw", obs_st.share()), JsVal.of_undefined())
+    var _o2 = ctx.events().on(JsVal.of_str("commands/change"), mk_cb("obs_async_rej", JsVal.of_undefined()), JsVal.of_undefined())
+
+    var reg_fn = gp(rt.share(), "register")
+    var dz_in = JsVal.of_object()
+    dz_in.set_str("hint", JsVal.of_str("args"))
+    dz_in.set_str("attachments", JsVal.of_bool(false))
+    var dz_def = make_cmd_def("zeta", "Global zeta", mk_cb("ret_text", JsVal.of_str("g-zeta")))
+    dz_def.set_str("input", dz_in)
+    var disp_z = call_1(reg_fn.share(), rt.share(), dz_def)
+
+    var da_in = JsVal.of_object()
+    da_in.set_str("hint", JsVal.of_str("more"))
+    da_in.set_str("attachments", JsVal.of_bool(true))
+    var da_def = make_cmd_def("alpha", "Global alpha", mk_cb("ret_text", JsVal.of_str("g-alpha")))
+    da_def.set_str("input", da_in)
+    var disp_a = call_1(reg_fn.share(), rt.share(), da_def)
+
+    var dup_msg = ""
+    try {
+        var _dup = call_1(reg_fn.share(), rt.share(), make_cmd_def("alpha", "Dup alpha", mk_cb("ret_empty_ok", JsVal.of_undefined())))
+    } catch m {
+        var ev = take_thrown_val(m)
+        var mv = gp(ev, "message")
+        if mv.tag() == TAG_STR { dup_msg = mv.as_str() }
+    }
+
+    var agent_a = make_fake_agent("a", JsVal.of_array())
+    var agent_b = make_fake_agent("b", JsVal.of_array())
+    var scope_a = create_scope(ctx, agent_a.share(), JsVal.of_undefined())
+    var scope_ctx_js = gp(scope_a, "ctx")
+    var scoped_cmds = gp(scope_ctx_js.share(), "commands")
+    var disp_shadow = call_1(gp(scoped_cmds.share(), "register"), scoped_cmds, make_cmd_def("alpha", "Scoped alpha", mk_cb("ret_text", JsVal.of_str("s-alpha"))))
+
+    var list_a = call_1(gp(rt.share(), "list"), rt.share(), agent_a)
+    var before_list = JsVal.of_array()
+    var i = 0
+    while i < list_a.arr_len() {
+        var d = list_a.arr_get(i)
+        var row = JsVal.of_object()
+        row.set_str("name", gp(d.share(), "name"))
+        row.set_str("desc", gp(d.share(), "description"))
+        var att_v = gp(gp(d, "input"), "attachments")
+        row.set_str("hasAtt", JsVal.of_bool(att_v.tag() == TAG_BOOL && att_v.as_bool()))
+        before_list.arr_push(row)
+        i = i + 1
+    }
+    var list_b = call_1(gp(rt.share(), "list"), rt.share(), agent_b.share())
+    var other_list = JsVal.of_array()
+    var j = 0
+    while j < list_b.arr_len() {
+        other_list.arr_push(gp(list_b.arr_get(j), "description"))
+        j = j + 1
+    }
+    drain_microtasks()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("beforeDisposeList", before_list)
+    f1.set_str("otherList", other_list)
+    f1.set_str("hasDupMsg", JsVal.of_bool(dup_msg.find("already registered") >= 0))
+    f1.set_str("changesBeforeDispose", gp(obs_st, "count"))
+    emit_trace(c, 1, "scoping_sort_and_dup", f1)
+
+    var bad_reg_err = ""
+    try {
+        var _b = call_1(reg_fn.share(), rt.share(), make_cmd_def("Bad", "bad", mk_cb("ret_empty_ok", JsVal.of_undefined())))
+    } catch m {
+        bad_reg_err = err_name_and_msg(take_thrown_val(m))
+    }
+    var bad_hint_err = ""
+    try {
+        var bd = make_cmd_def("ok", "ok", mk_cb("ret_empty_ok", JsVal.of_undefined()))
+        var bi = JsVal.of_object()
+        bi.set_str("hint", JsVal.of_str("   "))
+        bd.set_str("input", bi)
+        var _b2 = call_1(reg_fn, rt.share(), bd)
+    } catch m {
+        bad_hint_err = err_name_and_msg(take_thrown_val(m))
+    }
+    var _d1 = call_0(disp_shadow, JsVal.of_undefined())
+    var _d2 = call_0(disp_z, JsVal.of_undefined())
+    var _d3 = call_0(disp_a, JsVal.of_undefined())
+    drain_microtasks()
+    drain_microtasks()
+
+    var after_list = call_1(gp(rt.share(), "list"), rt.share(), agent_b.share())
+    var found_z = call_2(gp(rt.share(), "find"), rt, agent_b, JsVal.of_str("zeta"))
+    var f2 = JsVal.of_object()
+    f2.set_str("afterDisposeLen", JsVal.of_int(after_list.arr_len()))
+    f2.set_str("findMissingUndef", JsVal.of_bool(found_z.tag() == TAG_UNDEFINED))
+    f2.set_str("badRegErr", JsVal.of_str(bad_reg_err))
+    f2.set_str("badHintErr", JsVal.of_str(bad_hint_err))
+    f2.set_str("warnCountPositive", JsVal.of_bool(warnings.arr_len() > 0))
+    emit_trace(c, 2, "disposal_validation_and_warnings", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_execute_lifecycle_abort_and_errors() void {
+    var c = "case_3_v03_execute_lifecycle_abort_and_errors"
+    var ctx = Context.new()
+    var rt = CommandRuntime.create(ctx).js_val
+    var events = JsVal.of_array()
+    var agent = make_fake_agent("agent-1", events.share())
+    var reg_fn = gp(rt.share(), "register")
+    var _r1 = call_1(reg_fn.share(), rt.share(), make_cmd_def("echo", "Echo args", mk_cb("echo_handler", JsVal.of_undefined())))
+    var sec_def = make_cmd_def("secret", "No input log", mk_cb("ret_text", JsVal.of_str("hidden")))
+    sec_def.set_str("recordInput", JsVal.of_bool(false))
+    var _r2 = call_1(reg_fn.share(), rt.share(), sec_def)
+    var _r3 = call_1(reg_fn.share(), rt.share(), make_cmd_def("boom", "Throws", mk_cb("boom_handler", JsVal.of_undefined())))
+    var never_p = gp(promise_with_resolvers(), "promise")
+    var _r4 = call_1(reg_fn, rt.share(), make_cmd_def("slow", "Hangs", mk_cb("slow_handler", never_p)))
+
+    var exec_fn = gp(rt.share(), "execute")
+    var ac0 = make_ac()
+    var sig0 = gp(ac0, "signal")
+    var p_miss = call_4(exec_fn.share(), rt.share(), agent.share(), JsVal.of_str("plain text"), JsVal.of_array(), sig0.share())
+    drain_microtasks()
+    var p_unk = call_4(exec_fn.share(), rt.share(), agent.share(), JsVal.of_str("/missing"), JsVal.of_array(), sig0.share())
+    drain_microtasks()
+    var p_r1 = call_4(exec_fn.share(), rt.share(), agent.share(), JsVal.of_str("/echo  hi"), JsVal.of_array(), sig0.share())
+    drain_microtasks()
+    var p_r2 = call_4(exec_fn.share(), rt.share(), agent.share(), JsVal.of_str("/secret  pw"), JsVal.of_array(), sig0.share())
+    drain_microtasks()
+
+    var r1 = promise_value(p_r1)
+    var r2 = promise_value(p_r2)
+    var ev_types = JsVal.of_array()
+    var i = 0
+    while i < events.arr_len() {
+        ev_types.arr_push(gp(events.arr_get(i), "type"))
+        i = i + 1
+    }
+    var ev0_args = gp(gp(events.arr_get(0), "data"), "args")
+    var ev2_data = gp(events.arr_get(2), "data")
+    var f1 = JsVal.of_object()
+    f1.set_str("missUndef", JsVal.of_bool(promise_value(p_miss).tag() == TAG_UNDEFINED))
+    f1.set_str("unknownUndef", JsVal.of_bool(promise_value(p_unk).tag() == TAG_UNDEFINED))
+    f1.set_str("eventCount", JsVal.of_int(events.arr_len()))
+    f1.set_str("evTypes", ev_types)
+    f1.set_str("r1HasArgs", JsVal.of_bool(ev0_args.tag() == TAG_STR && ev0_args.as_str() == "  hi"))
+    f1.set_str("r1Result", gp(r1.share(), "result"))
+    f1.set_str("r2OmitsArgs", JsVal.of_bool(!proxy_has(ev2_data, JsKey.str("args"))))
+    f1.set_str("r2Result", gp(r2.share(), "result"))
+    f1.set_str("distinctIds", JsVal.of_bool(gp(r1, "commandId").as_str() != gp(r2, "commandId").as_str()))
+    emit_trace(c, 1, "lifecycle_and_record_input", f1)
+
+    var p_boom = call_4(exec_fn.share(), rt.share(), agent.share(), JsVal.of_str("/boom"), JsVal.of_array(), sig0)
+    drain_microtasks()
+    var boom_err = ""
+    if is_rejected(p_boom.share()) {
+        boom_err = err_name_and_msg(promise_reason(p_boom))
+    }
+
+    var ac1 = make_ac()
+    var sig1 = gp(ac1.share(), "signal")
+    var p_slow = call_4(exec_fn, rt, agent, JsVal.of_str("/slow"), JsVal.of_array(), sig1)
+    var _ab = call_1(gp(ac1.share(), "abort"), ac1, new_error_with_stack("stopped", ""))
+    drain_microtasks()
+    var abort_err = ""
+    if is_rejected(p_slow.share()) {
+        abort_err = err_name_and_msg(promise_reason(p_slow))
+    }
+    var last_data = gp(events.arr_get(events.arr_len() - 1), "data")
+    var f2 = JsVal.of_object()
+    f2.set_str("boomErr", JsVal.of_str(boom_err))
+    f2.set_str("abortErr", JsVal.of_str(abort_err))
+    f2.set_str("lastDoneKind", gp(last_data.share(), "kind"))
+    f2.set_str("lastDoneText", gp(last_data, "text"))
+    emit_trace(c, 2, "throw_and_abort_settlement", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_command_attachments_and_receipts() void {
+    var c = "case_4_v04_command_attachments_and_receipts"
+    var ctx = Context.new()
+    var rt = CommandRuntime.create(ctx).js_val
+    var events = JsVal.of_array()
+    var agent = make_fake_agent("agent-1", events.share())
+    var reg_fn = gp(rt.share(), "register")
+    var _r1 = call_1(reg_fn.share(), rt.share(), make_cmd_def("plain", "No attachments", mk_cb("ret_empty_ok", JsVal.of_undefined())))
+    var up_def = make_cmd_def("upload", "Accepts attachments", mk_cb("upload_handler", JsVal.of_undefined()))
+    var up_in = JsVal.of_object()
+    up_in.set_str("hint", JsVal.of_str("files"))
+    up_in.set_str("attachments", JsVal.of_bool(true))
+    up_def.set_str("input", up_in)
+    var _r2 = call_1(reg_fn, rt.share(), up_def)
+
+    var exec_fn = gp(rt.share(), "execute")
+    var ac = make_ac()
+    var sig = gp(ac, "signal")
+
+    var file_sub = JsVal.of_array()
+    var fs0 = JsVal.of_object()
+    fs0.set_str("type", JsVal.of_str("file"))
+    fs0.set_str("receiptId", JsVal.of_str("rec-1"))
+    file_sub.arr_push(fs0)
+
+    var p_no_acc = call_4(exec_fn.share(), rt.share(), agent.share(), JsVal.of_str("/plain"), file_sub.share(), sig.share())
+    drain_microtasks()
+    var p_no_store = call_4(exec_fn.share(), rt.share(), agent.share(), JsVal.of_str("/upload"), file_sub.share(), sig.share())
+    drain_microtasks()
+
+    var store = make_mem_store(ctx)
+    var disp_rec = call_1(gp(rt.share(), "registerFileReceiptResolver"), rt.share(), mk_cb("resolve_receipt", JsVal.of_undefined()))
+
+    var mixed_sub = JsVal.of_array()
+    var m0 = JsVal.of_object()
+    m0.set_str("type", JsVal.of_str("image"))
+    m0.set_str("mediaType", JsVal.of_str("image/png"))
+    m0.set_str("data", JsVal.of_str("YWJj"))
+    m0.set_str("name", JsVal.of_str("pic.png"))
+    mixed_sub.arr_push(m0)
+    mixed_sub.arr_push(fs0)
+    var m2 = JsVal.of_object()
+    m2.set_str("type", JsVal.of_str("image"))
+    m2.set_str("mediaType", JsVal.of_str("image/jpeg"))
+    m2.set_str("data", JsVal.of_str("YQ=="))
+    mixed_sub.arr_push(m2)
+
+    var p_mixed = call_4(exec_fn.share(), rt.share(), agent.share(), JsVal.of_str("/upload"), mixed_sub, sig.share())
+    drain_microtasks()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("noAccept", gp(promise_value(p_no_acc), "result"))
+    f1.set_str("noStore", gp(promise_value(p_no_store), "result"))
+    f1.set_str("mixed", gp(promise_value(p_mixed), "result"))
+    emit_trace(c, 1, "admission_rejections_and_order", f1)
+
+    var miss_sub = JsVal.of_array()
+    var ms0 = JsVal.of_object()
+    ms0.set_str("type", JsVal.of_str("file"))
+    ms0.set_str("receiptId", JsVal.of_str("nope"))
+    miss_sub.arr_push(ms0)
+    var p_miss_rec = call_4(exec_fn.share(), rt.share(), agent.share(), JsVal.of_str("/upload"), miss_sub, sig.share())
+    drain_microtasks()
+
+    var bad_sub = JsVal.of_array()
+    var bs0 = JsVal.of_object()
+    bs0.set_str("type", JsVal.of_str("image"))
+    bs0.set_str("mediaType", JsVal.of_str("image/png"))
+    bs0.set_str("data", JsVal.of_str("!!!"))
+    bad_sub.arr_push(bs0)
+    var p_bad_img = call_4(exec_fn.share(), rt.share(), agent.share(), JsVal.of_str("/upload"), bad_sub, sig.share())
+    drain_microtasks()
+
+    var ms_st = gp(store, "_ms")
+    ms_st.set_str("failNext", new_error_with_stack("disk offline", ""))
+    var ok_img_sub = JsVal.of_array()
+    var oi0 = JsVal.of_object()
+    oi0.set_str("type", JsVal.of_str("image"))
+    oi0.set_str("mediaType", JsVal.of_str("image/png"))
+    oi0.set_str("data", JsVal.of_str("YWJj"))
+    ok_img_sub.arr_push(oi0)
+    var p_non_att = call_4(exec_fn, rt, agent, JsVal.of_str("/upload"), ok_img_sub, sig)
+    drain_microtasks()
+    var non_att_err = ""
+    if is_rejected(p_non_att.share()) {
+        non_att_err = err_name_and_msg(promise_reason(p_non_att))
+    }
+    var _dr = call_0(disp_rec, JsVal.of_undefined())
+    var last_data = gp(events.arr_get(events.arr_len() - 1), "data")
+    var f2 = JsVal.of_object()
+    f2.set_str("missingRec", gp(promise_value(p_miss_rec), "result"))
+    f2.set_str("badImg", gp(promise_value(p_bad_img), "result"))
+    f2.set_str("nonAttErr", JsVal.of_str(non_att_err))
+    f2.set_str("lastDoneText", gp(last_data, "text"))
+    emit_trace(c, 2, "receipt_errors_and_rethrow", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_brand_builtin_and_parse()
+    case_2_v02_registry_scoping_and_observers()
+    case_3_v03_execute_lifecycle_abort_and_errors()
+    case_4_v04_command_attachments_and_receipts()
+    print("ALL_SPEC_PASS|4")
+}
