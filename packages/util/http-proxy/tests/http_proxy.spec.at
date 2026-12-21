@@ -1,0 +1,377 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/http-proxy.ts` (PLAN-076).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_http_proxy.index.bypasses_proxy
+use dsh_http_proxy.index.cleared_proxy_env
+use dsh_http_proxy.index.create_route_dispatcher
+use dsh_http_proxy.index.hp_direct_policy
+use dsh_http_proxy.index.hp_env_get
+use dsh_http_proxy.index.hp_env_set
+use dsh_http_proxy.index.hp_loopback_no_proxy
+use dsh_http_proxy.index.hp_parse_url
+use dsh_http_proxy.index.hp_transport_reset
+use dsh_http_proxy.index.install_proxy_from_environment
+use dsh_http_proxy.index.is_loopback_host
+use dsh_http_proxy.index.is_supported_proxy_url
+use dsh_http_proxy.index.proxy_environment_for_child
+use dsh_http_proxy.index.proxy_for_url
+use dsh_http_proxy.index.proxy_route_for
+use dsh_http_proxy.index.resolve_proxy_policy
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn await_val(p JsVal) JsVal {
+    drain_microtasks()
+    return promise_value(p)
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            row.set_str(kn.clone(), gp(fields.share(), kn))
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn sp_dispatch(op Str, state JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "env_get" {
+        if args.len() == 0 { return JsVal.of_undefined() }
+        var name = args.get(0).as_str()
+        var v = gp(state, name)
+        if v.tag() == TAG_STR {
+            var out = JsVal.of_object()
+            out.set_str("value", v)
+            return out
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "collect_msg" {
+        if args.len() > 0 {
+            state.arr_push(args.get(0).share())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpCb { op: op, state: state })
+}
+
+fn make_env(map_obj JsVal) JsVal {
+    var env = JsVal.of_object()
+    env.set_str("get", mk_cb("env_get", map_obj))
+    return env
+}
+
+fn str_or_empty(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn case_1_v01_loopback_and_bypass() void {
+    var c = "case_1_v01_loopback_and_bypass"
+    var f1 = JsVal.of_object()
+    f1.set_str("localhost", JsVal.of_bool(is_loopback_host("localhost")))
+    f1.set_str("subLocalhost", JsVal.of_bool(is_loopback_host("app.localhost")))
+    f1.set_str("notLocalhost", JsVal.of_bool(is_loopback_host("notlocalhost")))
+    f1.set_str("v4_127_0_0_53", JsVal.of_bool(is_loopback_host("127.0.0.53")))
+    f1.set_str("v4_bad_octet", JsVal.of_bool(is_loopback_host("127.999.1.1")))
+    f1.set_str("v4_1270", JsVal.of_bool(is_loopback_host("1270.0.0.1")))
+    f1.set_str("v4_zero", JsVal.of_bool(is_loopback_host("0.0.0.0")))
+    f1.set_str("v6_loop", JsVal.of_bool(is_loopback_host("[::1]")))
+    f1.set_str("v6_unspec", JsVal.of_bool(is_loopback_host("::")))
+    f1.set_str("mappedDotLoop", JsVal.of_bool(is_loopback_host("::ffff:127.0.0.1")))
+    f1.set_str("mappedHexLoop", JsVal.of_bool(is_loopback_host("::ffff:7f00:1")))
+    f1.set_str("mappedHexNonLoop", JsVal.of_bool(is_loopback_host("::ffff:a00:1")))
+    f1.set_str("external", JsVal.of_bool(is_loopback_host("10.0.0.5")))
+    f1.set_str("loopbackCount", JsVal.of_int(hp_loopback_no_proxy().arr_len()))
+    emit_trace(c, 1, "loopback_host_classification", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("exact", JsVal.of_bool(bypasses_proxy("example.com", hp_parse_url("http://example.com/a"))))
+    f2.set_str("sub", JsVal.of_bool(bypasses_proxy("example.com", hp_parse_url("http://sub.example.com/a"))))
+    f2.set_str("suffixFalse", JsVal.of_bool(bypasses_proxy("example.com", hp_parse_url("http://notexample.com/a"))))
+    f2.set_str("dotPrefix", JsVal.of_bool(bypasses_proxy(".example.com", hp_parse_url("http://sub.example.com/a"))))
+    f2.set_str("starPrefix", JsVal.of_bool(bypasses_proxy("*.example.com", hp_parse_url("http://sub.example.com/a"))))
+    f2.set_str("trailingDot", JsVal.of_bool(bypasses_proxy("example.com", hp_parse_url("http://example.com./a"))))
+    f2.set_str("wildAll", JsVal.of_bool(bypasses_proxy("*", hp_parse_url("http://anything.example/a"))))
+    f2.set_str("defaultHttpPort", JsVal.of_bool(bypasses_proxy("example.com:80", hp_parse_url("http://example.com/a"))))
+    f2.set_str("defaultHttpsPort", JsVal.of_bool(bypasses_proxy("example.com:443", hp_parse_url("https://example.com/a"))))
+    f2.set_str("wrongPort", JsVal.of_bool(bypasses_proxy("example.com:8080", hp_parse_url("http://example.com:9090/a"))))
+    f2.set_str("bareIpv6", JsVal.of_bool(bypasses_proxy("::1", hp_parse_url("http://[::1]:3000/a"))))
+    f2.set_str("bracketIpv6PortOk", JsVal.of_bool(bypasses_proxy("[::1]:3000", hp_parse_url("http://[::1]:3000/a"))))
+    f2.set_str("bracketIpv6PortBad", JsVal.of_bool(bypasses_proxy("[::1]:3000", hp_parse_url("http://[::1]:4000/a"))))
+    f2.set_str("cidrNoMatch", JsVal.of_bool(bypasses_proxy("10.0.0.0/8", hp_parse_url("http://10.1.2.3/a"))))
+    f2.set_str("blankSkipped", JsVal.of_bool(bypasses_proxy(" , , [ , .", hp_parse_url("http://example.com/a"))))
+    emit_trace(c, 2, "bypass_matching_rules", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_resolve_precedence_and_diagnostics() void {
+    var c = "case_2_v02_resolve_precedence_and_diagnostics"
+    var p_url = "http://127.0.0.1:7897"
+    var q_url = "http://127.0.0.1:8080"
+    var dp = hp_direct_policy()
+
+    var r_empty = resolve_proxy_policy(make_env(JsVal.of_object()))
+    var m_both = JsVal.of_object()
+    m_both.set_str("HTTP_PROXY", JsVal.of_str(p_url))
+    m_both.set_str("HTTPS_PROXY", JsVal.of_str(q_url))
+    m_both.set_str("NO_PROXY", JsVal.of_str("example.com"))
+    var r_both = resolve_proxy_policy(make_env(m_both))
+
+    var m_lower = JsVal.of_object()
+    m_lower.set_str("http_proxy", JsVal.of_str(p_url))
+    m_lower.set_str("HTTP_PROXY", JsVal.of_str(q_url))
+    var r_lower = resolve_proxy_policy(make_env(m_lower))
+
+    var m_blank = JsVal.of_object()
+    m_blank.set_str("http_proxy", JsVal.of_str("   "))
+    m_blank.set_str("HTTP_PROXY", JsVal.of_str(p_url))
+    var r_blank = resolve_proxy_policy(make_env(m_blank))
+
+    var m_https = JsVal.of_object()
+    m_https.set_str("HTTPS_PROXY", JsVal.of_str(p_url))
+    var r_https = resolve_proxy_policy(make_env(m_https))
+
+    var m_all = JsVal.of_object()
+    m_all.set_str("ALL_PROXY", JsVal.of_str(p_url))
+    var r_all = resolve_proxy_policy(make_env(m_all))
+
+    var m_star = JsVal.of_object()
+    m_star.set_str("HTTP_PROXY", JsVal.of_str(p_url))
+    m_star.set_str("NO_PROXY", JsVal.of_str("*"))
+    var r_star = resolve_proxy_policy(make_env(m_star))
+
+    var m_dedup = JsVal.of_object()
+    m_dedup.set_str("HTTP_PROXY", JsVal.of_str(p_url))
+    m_dedup.set_str("NO_PROXY", JsVal.of_str("localhost, 127.0.0.1"))
+    var r_dedup = resolve_proxy_policy(make_env(m_dedup))
+
+    var ep = gp(r_empty, "policy")
+    var bp = gp(r_both.share(), "policy")
+    var hp = gp(r_https, "policy")
+    var ap = gp(r_all, "policy")
+    var f1 = JsVal.of_object()
+    f1.set_str("emptyIsDirect", JsVal.of_bool(gp(ep.share(), "source").as_str() == gp(dp, "source").as_str() && gp(ep, "noProxy").as_str() == ""))
+    f1.set_str("bothNoProxy", gp(bp.share(), "noProxy"))
+    f1.set_str("lowerWins", gp(gp(r_lower, "policy"), "httpProxy"))
+    f1.set_str("blankLowerFallsToUpper", gp(gp(r_blank, "policy"), "httpProxy"))
+    f1.set_str("httpsOnlyHttpUnset", JsVal.of_bool(gp(hp.share(), "httpProxy").tag() == TAG_UNDEFINED))
+    f1.set_str("httpsOnlyHttps", gp(hp, "httpsProxy"))
+    f1.set_str("allCoversBoth", JsVal.of_bool(gp(ap.share(), "httpProxy").as_str() == p_url && gp(ap, "httpsProxy").as_str() == p_url))
+    f1.set_str("starPreserved", gp(gp(r_star, "policy"), "noProxy"))
+    f1.set_str("dedupNoProxy", gp(gp(r_dedup, "policy"), "noProxy"))
+    emit_trace(c, 1, "resolve_precedence_and_loopback", f1)
+
+    var m_socks = JsVal.of_object()
+    m_socks.set_str("HTTPS_PROXY", JsVal.of_str("socks5://127.0.0.1:1080"))
+    m_socks.set_str("HTTP_PROXY", JsVal.of_str(p_url))
+    var r_socks = resolve_proxy_policy(make_env(m_socks))
+
+    var m_bad = JsVal.of_object()
+    m_bad.set_str("HTTPS_PROXY", JsVal.of_str("not a url"))
+    m_bad.set_str("ALL_PROXY", JsVal.of_str(p_url))
+    var r_bad = resolve_proxy_policy(make_env(m_bad))
+
+    var m_ftp = JsVal.of_object()
+    m_ftp.set_str("HTTP_PROXY", JsVal.of_str("ftp://proxy.example"))
+    var r_ftp = resolve_proxy_policy(make_env(m_ftp))
+
+    var sd0 = gp(r_socks.share(), "diagnostics").arr_get(0)
+    var sp = gp(r_socks, "policy")
+    var bd0 = gp(r_bad.share(), "diagnostics").arr_get(0)
+    var badp = gp(r_bad, "policy")
+    var fd0 = gp(r_ftp, "diagnostics").arr_get(0)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("socksHttpKept", gp(sp.share(), "httpProxy"))
+    f2.set_str("socksHttpsDirect", JsVal.of_bool(gp(sp, "httpsProxy").tag() == TAG_UNDEFINED))
+    f2.set_str("socksKind", gp(sd0.share(), "kind"))
+    f2.set_str("socksMsg", gp(sd0, "message"))
+    f2.set_str("badHttpsDirect", JsVal.of_bool(gp(badp.share(), "httpsProxy").tag() == TAG_UNDEFINED))
+    f2.set_str("badHttpFromAll", gp(badp, "httpProxy"))
+    f2.set_str("badKind", gp(bd0.share(), "kind"))
+    f2.set_str("badOrigin", gp(bd0, "origin"))
+    f2.set_str("ftpMsg", gp(fd0, "message"))
+    f2.set_str("wsRouteNone", JsVal.of_bool(proxy_for_url(bp, hp_parse_url("ws://example.com/")).tag() == TAG_UNDEFINED))
+    f2.set_str("supportedHttp", JsVal.of_bool(is_supported_proxy_url(p_url)))
+    f2.set_str("supportedSocks", JsVal.of_bool(is_supported_proxy_url("socks5://127.0.0.1:1080")))
+    f2.set_str("supportedBad", JsVal.of_bool(is_supported_proxy_url("not a url")))
+    emit_trace(c, 2, "diagnostics_and_no_fallback_on_refusal", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_child_env_and_cleared_overlay() void {
+    var c = "case_3_v03_child_env_and_cleared_overlay"
+    hp_transport_reset()
+    var cleared = cleared_proxy_env()
+    var ckeys = cleared.own_keys()
+    var all_undef = true
+    var i = 0
+    while i < ckeys.len() {
+        if ckeys.get(i).kind == 0 {
+            if gp(cleared.share(), ckeys.get(i).str_key.clone()).tag() != TAG_UNDEFINED {
+                all_undef = false
+            }
+        }
+        i = i + 1
+    }
+
+    hp_env_set("HTTP_PROXY", "http://127.0.0.1:7897")
+    hp_env_set("HTTPS_PROXY", "socks5://127.0.0.1:1080")
+    var msgs1 = JsVal.of_array()
+    var m1 = JsVal.of_object()
+    m1.set_str("HTTP_PROXY", JsVal.of_str("http://127.0.0.1:7897"))
+    m1.set_str("HTTPS_PROXY", JsVal.of_str("socks5://127.0.0.1:1080"))
+    var d1 = await_val(install_proxy_from_environment(make_env(m1), mk_cb("collect_msg", msgs1.share()), JsVal.of_undefined()))
+    var child_socks = proxy_environment_for_child()
+    var _dr1 = await_val(call_0(d1, JsVal.of_undefined()))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("clearedCount", JsVal.of_int(ckeys.len()))
+    f1.set_str("allClearedUndef", JsVal.of_bool(all_undef))
+    f1.set_str("diagCount", JsVal.of_int(msgs1.arr_len()))
+    f1.set_str("nodeFlagWithheld", JsVal.of_bool(gp(child_socks.share(), "NODE_USE_ENV_PROXY").tag() == TAG_UNDEFINED))
+    f1.set_str("keptSocksUpper", JsVal.of_str(str_or_empty(gp(child_socks.share(), "HTTPS_PROXY"))))
+    f1.set_str("keptHttpUpper", JsVal.of_str(str_or_empty(gp(child_socks, "HTTP_PROXY"))))
+    emit_trace(c, 1, "cleared_overlay_and_socks_child_env", f1)
+
+    hp_transport_reset()
+    var m2 = JsVal.of_object()
+    m2.set_str("ALL_PROXY", JsVal.of_str("http://127.0.0.1:9000"))
+    m2.set_str("NO_PROXY", JsVal.of_str("corp.test"))
+    var d2 = await_val(install_proxy_from_environment(make_env(m2), mk_cb("noop", JsVal.of_undefined()), JsVal.of_undefined()))
+    var child_all = proxy_environment_for_child()
+    var _dr2 = await_val(call_0(d2, JsVal.of_undefined()))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("nodeFlag", JsVal.of_str(str_or_empty(gp(child_all.share(), "NODE_USE_ENV_PROXY"))))
+    f2.set_str("httpLower", JsVal.of_str(str_or_empty(gp(child_all.share(), "http_proxy"))))
+    f2.set_str("httpsUpper", JsVal.of_str(str_or_empty(gp(child_all.share(), "HTTPS_PROXY"))))
+    f2.set_str("noProxyLower", JsVal.of_str(str_or_empty(gp(child_all, "no_proxy"))))
+    emit_trace(c, 2, "all_proxy_child_env_sets_node_flag", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_layered_install_and_dispatcher() void {
+    var c = "case_4_v04_layered_install_and_dispatcher"
+    hp_transport_reset()
+    var before = proxy_route_for(hp_parse_url("https://api.example/v1"))
+
+    var m_outer = JsVal.of_object()
+    m_outer.set_str("HTTP_PROXY", JsVal.of_str("http://127.0.0.1:7001"))
+    m_outer.set_str("NO_PROXY", JsVal.of_str("direct.test"))
+    var d_outer = await_val(install_proxy_from_environment(make_env(m_outer), mk_cb("noop", JsVal.of_undefined()), JsVal.of_undefined()))
+    var outer_ext = proxy_route_for(hp_parse_url("https://api.example/v1"))
+    var outer_loop = proxy_route_for(hp_parse_url("http://127.0.0.2:8080/"))
+    var outer_byp = proxy_route_for(hp_parse_url("https://direct.test/"))
+
+    var d_direct = await_val(install_proxy_from_environment(make_env(JsVal.of_object()), mk_cb("noop", JsVal.of_undefined()), JsVal.of_undefined()))
+    var inner_direct = proxy_route_for(hp_parse_url("https://api.example/v1"))
+    var env_while_direct = str_or_empty(hp_env_get("HTTP_PROXY"))
+    var _dd = await_val(call_0(d_direct, JsVal.of_undefined()))
+
+    var after_direct_disp = proxy_route_for(hp_parse_url("https://api.example/v1"))
+    var env_after_direct_disp = str_or_empty(hp_env_get("HTTP_PROXY"))
+    var _do = await_val(call_0(d_outer, JsVal.of_undefined()))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("beforeProxied", gp(before, "proxied"))
+    var oe_prox = gp(outer_ext.share(), "proxied")
+    f1.set_str("outerExtProxied", oe_prox.share())
+    if oe_prox.as_bool() {
+        f1.set_str("outerExtProxy", gp(outer_ext, "proxy"))
+    } else {
+        f1.set_str("outerExtProxy", JsVal.of_str(""))
+    }
+    f1.set_str("outerLoopProxied", gp(outer_loop, "proxied"))
+    f1.set_str("outerBypProxied", gp(outer_byp, "proxied"))
+    f1.set_str("innerDirectProxied", gp(inner_direct, "proxied"))
+    f1.set_str("envRestoredWhileDirect", JsVal.of_bool(env_while_direct == ""))
+    var add_prox = gp(after_direct_disp.share(), "proxied")
+    f1.set_str("afterDirectDisposeProxied", add_prox.share())
+    if add_prox.as_bool() {
+        f1.set_str("afterDirectDisposeProxy", gp(after_direct_disp, "proxy"))
+    } else {
+        f1.set_str("afterDirectDisposeProxy", JsVal.of_str(""))
+    }
+    f1.set_str("envAfterDirectDispose", JsVal.of_str(env_after_direct_disp))
+    emit_trace(c, 1, "layered_install_and_direct_override", f1)
+
+    var opts = JsVal.of_object()
+    opts.set_str("allowH2", JsVal.of_bool(false))
+    var m_disp = JsVal.of_object()
+    m_disp.set_str("HTTP_PROXY", JsVal.of_str("http://127.0.0.1:7002"))
+    var disp = await_val(create_route_dispatcher(make_env(m_disp), opts.share()))
+    var disp_direct = await_val(create_route_dispatcher(make_env(JsVal.of_object()), opts))
+    var _c1 = await_val(call_0(gp(disp.share(), "close"), disp.share()))
+    var _c2 = await_val(call_0(gp(disp_direct.share(), "close"), disp_direct.share()))
+    var after_outer = proxy_route_for(hp_parse_url("https://api.example/v1"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("outerDisposedDirect", JsVal.of_bool(!(gp(after_outer, "proxied").as_bool())))
+    f2.set_str("dispCreated", JsVal.of_bool(disp.tag() != TAG_UNDEFINED))
+    f2.set_str("dispDirectCreated", JsVal.of_bool(disp_direct.tag() != TAG_UNDEFINED))
+    f2.set_str("envClearedAfterOuter", JsVal.of_bool(hp_env_get("HTTP_PROXY").tag() == TAG_UNDEFINED))
+    emit_trace(c, 2, "route_dispatcher_lifecycle_and_restore", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_loopback_and_bypass()
+    case_2_v02_resolve_precedence_and_diagnostics()
+    case_3_v03_child_env_and_cleared_overlay()
+    case_4_v04_layered_install_and_dispatcher()
+    print("ALL_SPEC_PASS|4")
+}

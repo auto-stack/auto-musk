@@ -1,0 +1,696 @@
+// Pure Auto `@deepseek-ai/dsh-http-proxy/policy` mirrored from
+// `packages/util/http-proxy/src/policy.ts`
+// (blob cf89f0970957f4cebd2411559dc0df41b12c75df) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+fn hp_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn hp_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn hp_is_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12
+}
+
+fn hp_trim(s Str) Str {
+    var start = 0
+    var n = s.len()
+    while start < n && hp_is_ws(s.char_at(start).to_codepoint()) {
+        start = start + 1
+    }
+    var stop = n
+    while stop > start && hp_is_ws(s.char_at(stop - 1).to_codepoint()) {
+        stop = stop - 1
+    }
+    return s.slice(start, stop).to(Str)
+}
+
+fn hp_to_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn hp_to_upper(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 97 && cp <= 122 {
+            out = out + char.from_codepoint(cp - 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn hp_is_alpha(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn hp_is_digit(cp int) bool {
+    return cp >= 48 && cp <= 57
+}
+
+fn hp_is_hex(cp int) bool {
+    return hp_is_digit(cp) || (cp >= 65 && cp <= 70) || (cp >= 97 && cp <= 102)
+}
+
+fn hp_hex_val(cp int) int {
+    if cp >= 48 && cp <= 57 { return cp - 48 }
+    if cp >= 65 && cp <= 70 { return cp - 55 }
+    if cp >= 97 && cp <= 102 { return cp - 87 }
+    return -1
+}
+
+fn hp_starts_with(s Str, prefix Str) bool {
+    if s.len() < prefix.len() { return false }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn hp_ends_with(s Str, suffix Str) bool {
+    if s.len() < suffix.len() { return false }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn hp_index_of_char(s Str, target_cp int, start int) int {
+    var i = start
+    var n = s.len()
+    while i < n {
+        if s.char_at(i).to_codepoint() == target_cp {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn hp_str_list_has(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).clone() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn hp_str_join(xs List<Str>, sep Str) Str {
+    var out = ""
+    var i = 0
+    while i < xs.len() {
+        if i > 0 { out = out + sep }
+        out = out + xs.get(i).clone()
+        i = i + 1
+    }
+    return out
+}
+
+fn hp_split_no_proxy(raw Str) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    var n = raw.len()
+    while i < n {
+        while i < n && (raw.char_at(i).to_codepoint() == 44 || hp_is_ws(raw.char_at(i).to_codepoint())) {
+            i = i + 1
+        }
+        var start = i
+        while i < n && raw.char_at(i).to_codepoint() != 44 && !(hp_is_ws(raw.char_at(i).to_codepoint())) {
+            i = i + 1
+        }
+        if i > start {
+            out.push(raw.slice(start, i).to(Str))
+        }
+    }
+    return out
+}
+
+/// Loopback bypass entries merged into every resolved policy (`LOOPBACK_NO_PROXY`).
+pub fn hp_loopback_no_proxy() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("localhost"))
+    out.arr_push(JsVal.of_str("127.0.0.1"))
+    out.arr_push(JsVal.of_str("::1"))
+    out.arr_push(JsVal.of_str("[::1]"))
+    return out
+}
+
+/// Environment variable names owned by each policy field (`POLICY_ENV_NAMES`).
+pub fn hp_policy_env_names() JsVal {
+    var obj = JsVal.of_object()
+    var hp = JsVal.of_array()
+    hp.arr_push(JsVal.of_str("http_proxy"))
+    hp.arr_push(JsVal.of_str("HTTP_PROXY"))
+    var hsp = JsVal.of_array()
+    hsp.arr_push(JsVal.of_str("https_proxy"))
+    hsp.arr_push(JsVal.of_str("HTTPS_PROXY"))
+    var np = JsVal.of_array()
+    np.arr_push(JsVal.of_str("no_proxy"))
+    np.arr_push(JsVal.of_str("NO_PROXY"))
+    obj.set_str("httpProxy", hp)
+    obj.set_str("httpsProxy", hsp)
+    obj.set_str("noProxy", np)
+    return obj
+}
+
+/// Every environment variable name carrying proxy configuration (`PROXY_ENV_NAMES`).
+pub fn hp_proxy_env_names() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("http_proxy"))
+    out.arr_push(JsVal.of_str("HTTP_PROXY"))
+    out.arr_push(JsVal.of_str("https_proxy"))
+    out.arr_push(JsVal.of_str("HTTPS_PROXY"))
+    out.arr_push(JsVal.of_str("no_proxy"))
+    out.arr_push(JsVal.of_str("NO_PROXY"))
+    out.arr_push(JsVal.of_str("all_proxy"))
+    out.arr_push(JsVal.of_str("ALL_PROXY"))
+    return out
+}
+
+/// Policy that proxies nothing (`DIRECT_POLICY`).
+pub fn hp_direct_policy() JsVal {
+    var obj = JsVal.of_object()
+    obj.set_str("noProxy", JsVal.of_str(""))
+    obj.set_str("source", JsVal.of_str("none"))
+    return obj
+}
+
+fn hp_is_supported_protocol(proto Str) bool {
+    return proto == "http:" || proto == "https:"
+}
+
+fn hp_is_socks_protocol(proto Str) bool {
+    return proto == "socks:" || proto == "socks4:" || proto == "socks4a:" || proto == "socks5:" || proto == "socks5h:"
+}
+
+fn hp_parse_octet(s Str) int {
+    var n = s.len()
+    if n == 0 || n > 3 { return -1 }
+    if n > 1 && s.char_at(0).to_codepoint() == 48 { return -1 }
+    var acc = 0
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if !(hp_is_digit(cp)) { return -1 }
+        acc = acc * 10 + (cp - 48)
+        i = i + 1
+    }
+    if acc > 255 { return -1 }
+    return acc
+}
+
+fn hp_parse_uint(s Str) int {
+    var n = s.len()
+    if n == 0 { return -1 }
+    var acc = 0
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if !(hp_is_digit(cp)) { return -1 }
+        acc = acc * 10 + (cp - 48)
+        if acc > 65535 { return -1 }
+        i = i + 1
+    }
+    return acc
+}
+
+fn hp_is_ipv4_loopback(s Str) bool {
+    // Matches `^127\.OCTET\.OCTET\.OCTET$` with each octet in 0..255.
+    var p0 = hp_index_of_char(s.clone(), 46, 0)
+    if p0 < 0 { return false }
+    var p1 = hp_index_of_char(s.clone(), 46, p0 + 1)
+    if p1 < 0 { return false }
+    var p2 = hp_index_of_char(s.clone(), 46, p1 + 1)
+    if p2 < 0 { return false }
+    if hp_index_of_char(s.clone(), 46, p2 + 1) >= 0 { return false }
+    var o0 = hp_parse_octet(s.slice(0, p0).to(Str))
+    var o1 = hp_parse_octet(s.slice(p0 + 1, p1).to(Str))
+    var o2 = hp_parse_octet(s.slice(p1 + 1, p2).to(Str))
+    var o3 = hp_parse_octet(s.slice(p2 + 1, s.len()).to(Str))
+    return o0 == 127 && o1 >= 0 && o2 >= 0 && o3 >= 0
+}
+
+fn hp_parse_hex_group(s Str) int {
+    var n = s.len()
+    if n < 1 || n > 4 { return -1 }
+    var acc = 0
+    var i = 0
+    while i < n {
+        var hv = hp_hex_val(s.char_at(i).to_codepoint())
+        if hv < 0 { return -1 }
+        acc = acc * 16 + hv
+        i = i + 1
+    }
+    return acc
+}
+
+fn hp_is_mapped_hex_loopback(host Str) bool {
+    // Matches `^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$` with `(high >> 8) == 127`.
+    if !(hp_starts_with(host.clone(), "::ffff:")) { return false }
+    var rest = host.slice(7, host.len()).to(Str)
+    var colon = hp_index_of_char(rest.clone(), 58, 0)
+    if colon < 0 { return false }
+    if hp_index_of_char(rest.clone(), 58, colon + 1) >= 0 { return false }
+    var hi_s = rest.slice(0, colon).to(Str)
+    var lo_s = rest.slice(colon + 1, rest.len()).to(Str)
+    var hi = hp_parse_hex_group(hi_s)
+    var lo = hp_parse_hex_group(lo_s)
+    if hi < 0 || lo < 0 { return false }
+    return (hi / 256) == 127
+}
+
+fn hp_strip_host(hostname Str) Str {
+    var h = hostname
+    if h.len() > 0 && h.char_at(0).to_codepoint() == 91 {
+        h = h.slice(1, h.len()).to(Str)
+    }
+    if h.len() > 0 && h.char_at(h.len() - 1).to_codepoint() == 93 {
+        h = h.slice(0, h.len() - 1).to(Str)
+    }
+    if h.len() > 0 && h.char_at(h.len() - 1).to_codepoint() == 46 {
+        h = h.slice(0, h.len() - 1).to(Str)
+    }
+    return hp_to_lower(h)
+}
+
+fn hp_is_valid_ipv6_inner(inner Str) bool {
+    if inner.len() == 0 { return false }
+    var i = 0
+    while i < inner.len() {
+        var cp = inner.char_at(i).to_codepoint()
+        if !(hp_is_hex(cp)) && cp != 58 && cp != 46 {
+            return false
+        }
+        i = i + 1
+    }
+    return hp_index_of_char(inner, 58, 0) >= 0
+}
+
+fn hp_is_special_scheme(proto Str) bool {
+    return proto == "http:" || proto == "https:" || proto == "ws:" || proto == "wss:" || proto == "ftp:"
+}
+
+/// Pure-Auto URL parser matching the fields used by `dsh-http-proxy` (`URL.parse`).
+/// Returns `JsVal.of_null()` on invalid URLs, else `{ protocol, hostname, port, href }`.
+pub fn hp_parse_url(raw Str) JsVal {
+    var s = hp_trim(raw)
+    if s.len() == 0 { return JsVal.of_null() }
+    // Reject embedded whitespace/control chars in URL authority/body.
+    var wi = 0
+    while wi < s.len() {
+        var wcp = s.char_at(wi).to_codepoint()
+        if wcp <= 32 || wcp == 127 {
+            return JsVal.of_null()
+        }
+        wi = wi + 1
+    }
+    var colon = hp_index_of_char(s.clone(), 58, 0)
+    if colon <= 0 { return JsVal.of_null() }
+    if !(hp_is_alpha(s.char_at(0).to_codepoint())) { return JsVal.of_null() }
+    var si = 1
+    while si < colon {
+        var scp = s.char_at(si).to_codepoint()
+        if !(hp_is_alpha(scp)) && !(hp_is_digit(scp)) && scp != 43 && scp != 45 && scp != 46 {
+            return JsVal.of_null()
+        }
+        si = si + 1
+    }
+    var proto = hp_to_lower(s.slice(0, colon + 1).to(Str))
+    var after = s.slice(colon + 1, s.len()).to(Str)
+    var hostname = ""
+    var port = ""
+    var has_slashes = hp_starts_with(after.clone(), "//")
+    var require_auth = hp_is_special_scheme(proto.clone()) || hp_is_socks_protocol(proto.clone())
+    if require_auth && !has_slashes {
+        return JsVal.of_null()
+    }
+    if has_slashes {
+        var auth_start = 2
+        var auth_end = after.len()
+        var ai = auth_start
+        while ai < after.len() {
+            var acp = after.char_at(ai).to_codepoint()
+            if acp == 47 || acp == 63 || acp == 35 {
+                auth_end = ai
+                break
+            }
+            ai = ai + 1
+        }
+        var authority = after.slice(auth_start, auth_end).to(Str)
+        // Strip optional `user[:pass]@`.
+        var at_pos = -1
+        var ati = 0
+        while ati < authority.len() {
+            if authority.char_at(ati).to_codepoint() == 64 {
+                at_pos = ati
+            }
+            ati = ati + 1
+        }
+        var hostport = authority
+        if at_pos >= 0 {
+            hostport = authority.slice(at_pos + 1, authority.len()).to(Str)
+        }
+        if hostport.len() == 0 {
+            if require_auth { return JsVal.of_null() }
+        } else if hostport.char_at(0).to_codepoint() == 91 {
+            var close = hp_index_of_char(hostport.clone(), 93, 1)
+            if close < 0 { return JsVal.of_null() }
+            var inner = hp_to_lower(hostport.slice(1, close).to(Str))
+            if !(hp_is_valid_ipv6_inner(inner.clone())) { return JsVal.of_null() }
+            hostname = "[" + inner + "]"
+            var rest = hostport.slice(close + 1, hostport.len()).to(Str)
+            if rest.len() > 0 {
+                if rest.char_at(0).to_codepoint() != 58 { return JsVal.of_null() }
+                var pstr = rest.slice(1, rest.len()).to(Str)
+                if pstr.len() > 0 {
+                    var pv = hp_parse_uint(pstr.clone())
+                    if pv < 0 { return JsVal.of_null() }
+                    port = pstr
+                }
+            }
+        } else {
+            var pcol = hp_index_of_char(hostport.clone(), 58, 0)
+            if pcol >= 0 {
+                if hp_index_of_char(hostport.clone(), 58, pcol + 1) >= 0 { return JsVal.of_null() }
+                hostname = hp_to_lower(hostport.slice(0, pcol).to(Str))
+                var pstr = hostport.slice(pcol + 1, hostport.len()).to(Str)
+                if pstr.len() > 0 {
+                    var pv = hp_parse_uint(pstr.clone())
+                    if pv < 0 { return JsVal.of_null() }
+                    port = pstr
+                }
+            } else {
+                hostname = hp_to_lower(hostport)
+            }
+            if require_auth && hostname.len() == 0 {
+                return JsVal.of_null()
+            }
+        }
+        // Normalize default ports for http/https/ws/wss.
+        if (proto == "http:" || proto == "ws:") && port == "80" { port = "" }
+        if (proto == "https:" || proto == "wss:") && port == "443" { port = "" }
+    }
+    var out = JsVal.of_object()
+    out.set_str("protocol", JsVal.of_str(proto))
+    out.set_str("hostname", JsVal.of_str(hostname))
+    out.set_str("port", JsVal.of_str(port))
+    out.set_str("href", JsVal.of_str(s))
+    return out
+}
+
+fn hp_read_env(env JsVal, lower Str) JsVal {
+    var get_fn = hp_gp(env.share(), "get")
+    var names = List<Str>.new()
+    names.push(lower.clone())
+    names.push(hp_to_upper(lower))
+    var i = 0
+    while i < names.len() {
+        var name = names.get(i).clone()
+        var entry = hp_call_1(get_fn.share(), env.share(), JsVal.of_str(name.clone()))
+        var val_v = hp_gp(entry, "value")
+        if val_v.tag() == TAG_STR {
+            var trimmed = hp_trim(val_v.as_str())
+            if trimmed.len() > 0 {
+                var out = JsVal.of_object()
+                out.set_str("name", JsVal.of_str(name))
+                out.set_str("value", JsVal.of_str(trimmed))
+                return out
+            }
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn hp_accept_proxy_url(candidate JsVal, diagnostics JsVal) JsVal {
+    var res = JsVal.of_object()
+    if candidate.tag() == TAG_UNDEFINED {
+        res.set_str("kind", JsVal.of_str("absent"))
+        return res
+    }
+    var name = hp_gp(candidate.share(), "name").as_str()
+    var val = hp_gp(candidate, "value").as_str()
+    var parsed = hp_parse_url(val.clone())
+    if parsed.tag() == TAG_NULL {
+        var d = JsVal.of_object()
+        d.set_str("kind", JsVal.of_str("invalid"))
+        d.set_str("origin", JsVal.of_str(name.clone()))
+        d.set_str("message", JsVal.of_str(name + " is not a valid URL; connecting directly"))
+        diagnostics.arr_push(d)
+        res.set_str("kind", JsVal.of_str("rejected"))
+        return res
+    }
+    var proto = hp_gp(parsed, "protocol").as_str()
+    if hp_is_socks_protocol(proto.clone()) {
+        var d = JsVal.of_object()
+        d.set_str("kind", JsVal.of_str("socks"))
+        d.set_str("origin", JsVal.of_str(name.clone()))
+        d.set_str("message", JsVal.of_str(name + " names a SOCKS proxy, which is not supported; connecting directly for that scheme — set an http:// or https:// proxy URL instead"))
+        diagnostics.arr_push(d)
+        res.set_str("kind", JsVal.of_str("rejected"))
+        return res
+    }
+    if !(hp_is_supported_protocol(proto.clone())) {
+        var d = JsVal.of_object()
+        d.set_str("kind", JsVal.of_str("invalid"))
+        d.set_str("origin", JsVal.of_str(name.clone()))
+        d.set_str("message", JsVal.of_str(name + " uses the unsupported " + proto + "// scheme; connecting directly for that scheme — set an http:// or https:// proxy URL instead"))
+        diagnostics.arr_push(d)
+        res.set_str("kind", JsVal.of_str("rejected"))
+        return res
+    }
+    res.set_str("kind", JsVal.of_str("accepted"))
+    res.set_str("value", JsVal.of_str(val))
+    return res
+}
+
+/// Whether `value` is a parseable `http:` or `https:` proxy URL (`isSupportedProxyUrl`).
+pub fn is_supported_proxy_url(value Str) bool {
+    var parsed = hp_parse_url(value)
+    if parsed.tag() == TAG_NULL { return false }
+    return hp_is_supported_protocol(hp_gp(parsed, "protocol").as_str())
+}
+
+fn hp_resolve_scheme(own JsVal, fb1 JsVal, fb2 JsVal) JsVal {
+    var kind = hp_gp(own.share(), "kind").as_str()
+    if kind == "accepted" {
+        return hp_gp(own, "value")
+    }
+    if kind == "rejected" {
+        return JsVal.of_undefined()
+    }
+    if fb1.tag() != TAG_UNDEFINED { return fb1 }
+    if fb2.tag() != TAG_UNDEFINED { return fb2 }
+    return JsVal.of_undefined()
+}
+
+fn hp_with_loopback(no_proxy JsVal) Str {
+    var raw = ""
+    if no_proxy.tag() == TAG_STR {
+        raw = no_proxy.as_str()
+    }
+    var entries = hp_split_no_proxy(raw)
+    if hp_str_list_has(entries, "*") {
+        return "*"
+    }
+    var present = List<Str>.new()
+    var i = 0
+    while i < entries.len() {
+        present.push(hp_to_lower(entries.get(i).clone()))
+        i = i + 1
+    }
+    var loop_entries = List<Str>.new()
+    loop_entries.push("localhost")
+    loop_entries.push("127.0.0.1")
+    loop_entries.push("::1")
+    loop_entries.push("[::1]")
+    var j = 0
+    while j < loop_entries.len() {
+        var le = loop_entries.get(j).clone()
+        if !(hp_str_list_has(present, le.clone())) {
+            entries.push(le.move)
+        }
+        j = j + 1
+    }
+    return hp_str_join(entries, ",")
+}
+
+fn hp_split_host_port(entry Str) JsVal {
+    var out = JsVal.of_object()
+    if entry.len() > 0 && entry.char_at(0).to_codepoint() == 91 {
+        var close = hp_index_of_char(entry.clone(), 93, 1)
+        if close >= 0 {
+            var host = entry.slice(1, close).to(Str)
+            var rest = entry.slice(close + 1, entry.len()).to(Str)
+            out.set_str("host", JsVal.of_str(host))
+            if rest.len() > 0 && rest.char_at(0).to_codepoint() == 58 {
+                out.set_str("port", JsVal.of_str(rest.slice(1, rest.len()).to(Str)))
+            }
+            return out
+        }
+    }
+    var colon = hp_index_of_char(entry.clone(), 58, 0)
+    if colon >= 0 && hp_index_of_char(entry.clone(), 58, colon + 1) < 0 {
+        out.set_str("host", JsVal.of_str(entry.slice(0, colon).to(Str)))
+        out.set_str("port", JsVal.of_str(entry.slice(colon + 1, entry.len()).to(Str)))
+        return out
+    }
+    out.set_str("host", JsVal.of_str(entry))
+    return out
+}
+
+fn hp_strip_leading_wild(s Str) Str {
+    var h = s
+    if hp_starts_with(h.clone(), "*.") {
+        h = h.slice(2, h.len()).to(Str)
+    } else if h.len() > 0 && h.char_at(0).to_codepoint() == 46 {
+        h = h.slice(1, h.len()).to(Str)
+    }
+    if h.len() > 0 && h.char_at(h.len() - 1).to_codepoint() == 46 {
+        h = h.slice(0, h.len() - 1).to(Str)
+    }
+    return h
+}
+
+/// Whether `hostname` names loopback or unspecified (`isLoopbackHost`).
+pub fn is_loopback_host(hostname Str) bool {
+    var host = hp_strip_host(hostname)
+    if host == "localhost" || hp_ends_with(host.clone(), ".localhost") { return true }
+    if host == "::1" || host == "::" || host == "0.0.0.0" { return true }
+    if hp_is_mapped_hex_loopback(host.clone()) { return true }
+    var tail = host
+    if hp_starts_with(host.clone(), "::ffff:") {
+        tail = host.slice(7, host.len()).to(Str)
+    }
+    return hp_is_ipv4_loopback(tail)
+}
+
+/// Whether `no_proxy` exempts `url` (`bypassesProxy`).
+pub fn bypasses_proxy(no_proxy Str, url JsVal) bool {
+    var host = hp_strip_host(hp_gp(url.share(), "hostname").as_str())
+    var port = hp_gp(url.share(), "port").as_str()
+    var proto = hp_gp(url, "protocol").as_str()
+    if port.len() == 0 {
+        if proto == "https:" {
+            port = "443"
+        } else {
+            port = "80"
+        }
+    }
+    var parts = hp_split_no_proxy(no_proxy)
+    var i = 0
+    while i < parts.len() {
+        var entry = hp_to_lower(hp_trim(parts.get(i).clone()))
+        if entry == "*" { return true }
+        if entry.len() > 0 {
+            var sp = hp_split_host_port(entry)
+            var sp_port = hp_gp(sp.share(), "port")
+            if sp_port.tag() == TAG_UNDEFINED || sp_port.as_str() == port {
+                var candidate = hp_strip_leading_wild(hp_gp(sp, "host").as_str())
+                if candidate.len() > 0 {
+                    if host == candidate || hp_ends_with(host.clone(), "." + candidate) {
+                        return true
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Resolve outbound proxy policy from `env` (`resolveProxyPolicy`).
+pub fn resolve_proxy_policy(env JsVal) JsVal {
+    var diagnostics = JsVal.of_array()
+    var all_cand = hp_accept_proxy_url(hp_read_env(env.share(), "all_proxy"), diagnostics.share())
+    var all_val = JsVal.of_undefined()
+    if hp_gp(all_cand.share(), "kind").as_str() == "accepted" {
+        all_val = hp_gp(all_cand, "value")
+    }
+    var env_http = hp_accept_proxy_url(hp_read_env(env.share(), "http_proxy"), diagnostics.share())
+    var env_https = hp_accept_proxy_url(hp_read_env(env.share(), "https_proxy"), diagnostics.share())
+    var http_proxy = hp_resolve_scheme(env_http, all_val.share(), JsVal.of_undefined())
+    var https_proxy = hp_resolve_scheme(env_https, all_val, http_proxy.share())
+    var out = JsVal.of_object()
+    if http_proxy.tag() == TAG_UNDEFINED && https_proxy.tag() == TAG_UNDEFINED {
+        out.set_str("policy", hp_direct_policy())
+        out.set_str("diagnostics", diagnostics)
+        return out
+    }
+    var np_entry = hp_read_env(env, "no_proxy")
+    var np_raw = JsVal.of_undefined()
+    if np_entry.tag() != TAG_UNDEFINED {
+        np_raw = hp_gp(np_entry, "value")
+    }
+    var policy = JsVal.of_object()
+    if http_proxy.tag() != TAG_UNDEFINED {
+        policy.set_str("httpProxy", http_proxy)
+    }
+    if https_proxy.tag() != TAG_UNDEFINED {
+        policy.set_str("httpsProxy", https_proxy)
+    }
+    policy.set_str("noProxy", JsVal.of_str(hp_with_loopback(np_raw)))
+    policy.set_str("source", JsVal.of_str("env"))
+    out.set_str("policy", policy)
+    out.set_str("diagnostics", diagnostics)
+    return out
+}
+
+/// Resolve proxy URL for one parsed `url` under `policy` (`proxyForUrl`).
+pub fn proxy_for_url(policy JsVal, url JsVal) JsVal {
+    var proto = hp_gp(url.share(), "protocol").as_str()
+    var proxy = JsVal.of_undefined()
+    if proto == "https:" {
+        proxy = hp_gp(policy.share(), "httpsProxy")
+    } else if proto == "http:" {
+        proxy = hp_gp(policy.share(), "httpProxy")
+    }
+    if proxy.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    if is_loopback_host(hp_gp(url.share(), "hostname").as_str()) {
+        return JsVal.of_undefined()
+    }
+    var no_proxy = ""
+    var np_v = hp_gp(policy, "noProxy")
+    if np_v.tag() == TAG_STR {
+        no_proxy = np_v.as_str()
+    }
+    if bypasses_proxy(no_proxy, url) {
+        return JsVal.of_undefined()
+    }
+    return proxy
+}

@@ -1,0 +1,465 @@
+// Pure Auto `@deepseek-ai/dsh-http-proxy/install` mirrored from
+// `packages/util/http-proxy/src/install.ts`
+// (blob c8cafd4ac2a812e10ec7b7e28ee6e87fd0b9441f) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `process.env` and `undici` global/per-request dispatcher calls are abstracted through
+// pure-Auto injectable Host Env & Transport seams (zero native bindings, documented in
+// `upstream/maps/packages/util/http-proxy/src/install.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use policy.hp_parse_url
+use policy.hp_policy_env_names
+use policy.hp_proxy_env_names
+use policy.is_supported_proxy_url
+use policy.proxy_for_url
+use policy.resolve_proxy_policy
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+
+// ============================================================================
+// Pure-Auto injectable Host Env & Undici Dispatcher Seam
+// ============================================================================
+
+var _hp_state_box List<JsVal> = List<JsVal>.new()
+var _hp_next_disp_id List<int> = List<int>.new()
+
+fn hp_state() JsVal {
+    if _hp_state_box.len() == 0 {
+        var st = JsVal.of_object()
+        st.set_str("active", JsVal.of_undefined())
+        st.set_str("inherited", JsVal.of_undefined())
+        st.set_str("installed", JsVal.of_undefined())
+        st.set_str("env", JsVal.of_object())
+        st.set_str("globalDispatcher", JsVal.of_undefined())
+        _hp_state_box.push(st.move)
+    }
+    return _hp_state_box.get(0).share()
+}
+
+fn hp_alloc_disp_id() int {
+    var id = 1
+    if _hp_next_disp_id.len() > 0 {
+        id = _hp_next_disp_id.get(0) + 1
+    }
+    _hp_next_disp_id = List<int>.new()
+    _hp_next_disp_id.push(id)
+    return id
+}
+
+fn hi_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn hi_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn hi_clone_env_obj(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    var names = hp_proxy_env_names()
+    var i = 0
+    while i < names.arr_len() {
+        var name = names.arr_get(i).as_str()
+        var v = hi_gp(src.share(), name.clone())
+        if v.tag() == TAG_STR {
+            out.set_str(name, v)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn hi_h2_options(options JsVal) JsVal {
+    var out = JsVal.of_object()
+    var ah2 = hi_gp(options, "allowH2")
+    if ah2.tag() == TAG_BOOL {
+        out.set_str("allowH2", ah2)
+    }
+    return out
+}
+
+fn hi_make_dispatcher(kind Str, policy JsVal, options JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("id", JsVal.of_int(hp_alloc_disp_id()))
+    st.set_str("kind", JsVal.of_str(kind))
+    st.set_str("policy", policy)
+    st.set_str("h2", hi_h2_options(options))
+    st.set_str("closed", JsVal.of_bool(false))
+    var disp = JsVal.of_object()
+    disp.set_str("id", hi_gp(st.share(), "id"))
+    disp.set_str("kind", hi_gp(st.share(), "kind"))
+    disp.set_str("options", hi_gp(st.share(), "h2"))
+    disp.set_str("route", hi_mk_cb("disp_route", st.share()))
+    disp.set_str("close", hi_mk_cb("disp_close", st.share()))
+    disp.set_str("isClosed", hi_mk_cb("disp_is_closed", st))
+    return disp
+}
+
+/// Reset injectable Host Env map.
+pub fn hp_env_reset() void {
+    var st = hp_state()
+    st.set_str("env", JsVal.of_object())
+}
+
+/// Set an entry in injectable Host Env.
+pub fn hp_env_set(name Str, value Str) void {
+    var env = hi_gp(hp_state(), "env")
+    env.set_str(name, JsVal.of_str(value))
+}
+
+/// Delete an entry from injectable Host Env.
+pub fn hp_env_delete(name Str) void {
+    var env = hi_gp(hp_state(), "env")
+    env.set_str(name, JsVal.of_undefined())
+}
+
+/// Read an entry from injectable Host Env (`undefined` if absent).
+pub fn hp_env_get(name Str) JsVal {
+    var env = hi_gp(hp_state(), "env")
+    return hi_gp(env, name)
+}
+
+/// Snapshot all 8 `PROXY_ENV_NAMES` in injectable Host Env.
+pub fn hp_env_snapshot() JsVal {
+    return hi_clone_env_obj(hi_gp(hp_state(), "env"))
+}
+
+/// Reset global proxy policy/dispatcher/inherited state (for tests).
+pub fn hp_transport_reset() void {
+    var st = hp_state()
+    st.set_str("active", JsVal.of_undefined())
+    st.set_str("inherited", JsVal.of_undefined())
+    st.set_str("installed", JsVal.of_undefined())
+    st.set_str("env", JsVal.of_object())
+    st.set_str("globalDispatcher", hi_make_dispatcher("default-agent", JsVal.of_undefined(), JsVal.of_object()))
+}
+
+/// Get current global dispatcher stand-in.
+pub fn hp_get_global_dispatcher() JsVal {
+    var st = hp_state()
+    var g = hi_gp(st.share(), "globalDispatcher")
+    if g.tag() == TAG_UNDEFINED {
+        g = hi_make_dispatcher("default-agent", JsVal.of_undefined(), JsVal.of_object())
+        st.set_str("globalDispatcher", g.share())
+    }
+    return g
+}
+
+/// Set current global dispatcher stand-in.
+pub fn hp_set_global_dispatcher(disp JsVal) void {
+    hp_state().set_str("globalDispatcher", disp)
+}
+
+fn hi_write_proxy_env(values JsVal) JsVal {
+    var prev = hp_env_snapshot()
+    var env = hi_gp(hp_state(), "env")
+    var names = hp_proxy_env_names()
+    var i = 0
+    while i < names.arr_len() {
+        var name = names.arr_get(i).as_str()
+        var v = hi_gp(values.share(), name.clone())
+        if v.tag() == TAG_STR {
+            env.set_str(name, v)
+        } else {
+            env.set_str(name, JsVal.of_undefined())
+        }
+        i = i + 1
+    }
+    return prev
+}
+
+fn hi_apply_policy_env(policy JsVal) JsVal {
+    var st = hp_state()
+    var prev_inherited = hi_gp(st.share(), "inherited")
+    if prev_inherited.tag() == TAG_UNDEFINED {
+        st.set_str("inherited", hp_env_snapshot())
+    }
+    var published = JsVal.of_object()
+    var pnames = hp_policy_env_names()
+    var fields = List<Str>.new()
+    fields.push("httpProxy")
+    fields.push("httpsProxy")
+    fields.push("noProxy")
+    var fi = 0
+    while fi < fields.len() {
+        var field = fields.get(fi).clone()
+        var val = hi_gp(policy.share(), field.clone())
+        var names = hi_gp(pnames.share(), field)
+        var ni = 0
+        while ni < names.arr_len() {
+            var nm = names.arr_get(ni).as_str()
+            if val.tag() == TAG_STR {
+                published.set_str(nm, val.share())
+            } else {
+                published.set_str(nm, JsVal.of_undefined())
+            }
+            ni = ni + 1
+        }
+        fi = fi + 1
+    }
+    var restore_snap = hi_write_proxy_env(published)
+    var out = JsVal.of_object()
+    out.set_str("prevInherited", prev_inherited)
+    out.set_str("prevEnv", restore_snap)
+    return out
+}
+
+fn hi_dispatch(op Str, state JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "disp_route" {
+        var url_arg = JsVal.of_undefined()
+        if args.len() > 0 { url_arg = args.get(0).share() }
+        var url = url_arg.share()
+        if url_arg.tag() == TAG_STR {
+            url = hp_parse_url(url_arg.as_str())
+        }
+        var pol = hi_gp(state, "policy")
+        if pol.tag() == TAG_UNDEFINED || url.tag() == TAG_NULL || url.tag() == TAG_UNDEFINED {
+            return JsVal.of_undefined()
+        }
+        return proxy_for_url(pol, url)
+    }
+    if op == "disp_close" {
+        state.set_str("closed", JsVal.of_bool(true))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "disp_is_closed" {
+        return hi_gp(state, "closed")
+    }
+    if op == "dispose_noop" {
+        var st = hp_state()
+        st.set_str("active", hi_gp(state, "prevPolicy"))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "dispose_direct_over_active" {
+        var st = hp_state()
+        hp_set_global_dispatcher(hi_gp(state.share(), "prevDispatcher"))
+        st.set_str("active", hi_gp(state.share(), "prevPolicy"))
+        st.set_str("installed", hi_gp(state.share(), "prevInstalled"))
+        var prev_env = hi_gp(state.share(), "prevEnv")
+        if prev_env.tag() != TAG_UNDEFINED {
+            var _r = hi_write_proxy_env(prev_env)
+        }
+        var direct = hi_gp(state, "agent")
+        return hi_call_1(hi_gp(direct.share(), "close"), direct, JsVal.of_undefined())
+    }
+    if op == "dispose_proxied" {
+        var st = hp_state()
+        hp_set_global_dispatcher(hi_gp(state.share(), "prevDispatcher"))
+        st.set_str("active", hi_gp(state.share(), "prevPolicy"))
+        st.set_str("installed", hi_gp(state.share(), "prevInstalled"))
+        var _r = hi_write_proxy_env(hi_gp(state.share(), "prevEnv"))
+        st.set_str("inherited", hi_gp(state.share(), "prevInherited"))
+        var agent = hi_gp(state, "agent")
+        return hi_call_1(hi_gp(agent.share(), "close"), agent, JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type HiCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return hi_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = HiCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn hi_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), HiCb { op: op, state: state })
+}
+
+/// Decide how to send one request and return `{ proxied: true, proxy, dispatcher }` or `{ proxied: false }` (`proxyRouteFor`).
+pub fn proxy_route_for(url JsVal) JsVal {
+    var st = hp_state()
+    var pol = hi_gp(st.share(), "active")
+    var disp = hi_gp(st, "installed")
+    if pol.tag() == TAG_UNDEFINED || disp.tag() == TAG_UNDEFINED {
+        var direct = JsVal.of_object()
+        direct.set_str("proxied", JsVal.of_bool(false))
+        return direct
+    }
+    var proxy = proxy_for_url(pol, url)
+    if proxy.tag() == TAG_UNDEFINED {
+        var direct = JsVal.of_object()
+        direct.set_str("proxied", JsVal.of_bool(false))
+        return direct
+    }
+    var out = JsVal.of_object()
+    out.set_str("proxied", JsVal.of_bool(true))
+    out.set_str("proxy", proxy)
+    out.set_str("dispatcher", disp)
+    return out
+}
+
+fn hi_install_global_proxy(policy JsVal, options JsVal) JsVal {
+    var st = hp_state()
+    var prev_policy = hi_gp(st.share(), "active")
+    if hi_gp(policy.share(), "source").as_str() == "none" {
+        if prev_policy.tag() == TAG_UNDEFINED {
+            st.set_str("active", policy)
+            var dst = JsVal.of_object()
+            dst.set_str("prevPolicy", prev_policy)
+            return promise_resolve(hi_mk_cb("dispose_noop", dst))
+        }
+        var prev_installed = hi_gp(st.share(), "installed")
+        var inherited = hi_gp(st.share(), "inherited")
+        var prev_env = JsVal.of_undefined()
+        if inherited.tag() != TAG_UNDEFINED {
+            prev_env = hi_write_proxy_env(inherited)
+        }
+        var prev_disp = hp_get_global_dispatcher()
+        var direct = hi_make_dispatcher("direct-agent", JsVal.of_undefined(), options)
+        hp_set_global_dispatcher(direct.share())
+        st.set_str("active", policy)
+        st.set_str("installed", JsVal.of_undefined())
+        var dst = JsVal.of_object()
+        dst.set_str("prevDispatcher", prev_disp)
+        dst.set_str("prevPolicy", prev_policy)
+        dst.set_str("prevInstalled", prev_installed)
+        dst.set_str("prevEnv", prev_env)
+        dst.set_str("agent", direct)
+        return promise_resolve(hi_mk_cb("dispose_direct_over_active", dst))
+    }
+    var env_saved = hi_apply_policy_env(policy.share())
+    var prev_disp = hp_get_global_dispatcher()
+    var prev_installed = hi_gp(st.share(), "installed")
+    var agent = hi_make_dispatcher("policy-agent", policy.share(), options)
+    hp_set_global_dispatcher(agent.share())
+    st.set_str("active", policy)
+    st.set_str("installed", agent.share())
+    var dst = JsVal.of_object()
+    dst.set_str("prevDispatcher", prev_disp)
+    dst.set_str("prevPolicy", prev_policy)
+    dst.set_str("prevInstalled", prev_installed)
+    dst.set_str("prevEnv", hi_gp(env_saved.share(), "prevEnv"))
+    dst.set_str("prevInherited", hi_gp(env_saved, "prevInherited"))
+    dst.set_str("agent", agent)
+    return promise_resolve(hi_mk_cb("dispose_proxied", dst))
+}
+
+/// Build proxy environment overlay for a spawned child (`proxyEnvironmentForChild`).
+pub fn proxy_environment_for_child() JsVal {
+    var st = hp_state()
+    var pol = hi_gp(st.share(), "active")
+    var inherited = hi_gp(st, "inherited")
+    if pol.tag() == TAG_UNDEFINED || hi_gp(pol.share(), "source").as_str() == "none" || inherited.tag() == TAG_UNDEFINED {
+        return JsVal.of_object()
+    }
+    var overlay = JsVal.of_object()
+    overlay.set_str("NODE_USE_ENV_PROXY", JsVal.of_str("1"))
+    var pnames = hp_policy_env_names()
+    var fields = List<Str>.new()
+    fields.push("httpProxy")
+    fields.push("httpsProxy")
+    fields.push("noProxy")
+    var fi = 0
+    while fi < fields.len() {
+        var field = fields.get(fi).clone()
+        var resolved = hi_gp(pol.share(), field.clone())
+        var names = hi_gp(pnames.share(), field.clone())
+        var named = false
+        if field != "noProxy" {
+            var chk = 0
+            while chk < names.arr_len() {
+                if hi_gp(inherited.share(), names.arr_get(chk).as_str()).tag() != TAG_UNDEFINED {
+                    named = true
+                }
+                chk = chk + 1
+            }
+        }
+        var ni = 0
+        while ni < names.arr_len() {
+            var nm = names.arr_get(ni).as_str()
+            var target_val = resolved.share()
+            if named {
+                target_val = hi_gp(inherited.share(), nm.clone())
+            }
+            if target_val.tag() == TAG_STR {
+                overlay.set_str(nm, target_val)
+            } else {
+                overlay.set_str(nm, JsVal.of_undefined())
+            }
+            ni = ni + 1
+        }
+        fi = fi + 1
+    }
+    var bad_proxy = false
+    var check_names = List<Str>.new()
+    check_names.push("http_proxy")
+    check_names.push("HTTP_PROXY")
+    check_names.push("https_proxy")
+    check_names.push("HTTPS_PROXY")
+    var ci = 0
+    while ci < check_names.len() {
+        var v = hi_gp(overlay.share(), check_names.get(ci).clone())
+        if v.tag() == TAG_STR && !(is_supported_proxy_url(v.as_str())) {
+            bad_proxy = true
+        }
+        ci = ci + 1
+    }
+    if bad_proxy {
+        overlay.set_str("NODE_USE_ENV_PROXY", JsVal.of_undefined())
+    }
+    return overlay
+}
+
+/// Resolve proxy policy from `env`, report diagnostics via `report`, and install globally (`installProxyFromEnvironment`).
+pub fn install_proxy_from_environment(env JsVal, report JsVal, options JsVal) JsVal {
+    var resolved = resolve_proxy_policy(env)
+    var diagnostics = hi_gp(resolved.share(), "diagnostics")
+    var i = 0
+    while i < diagnostics.arr_len() {
+        var d = diagnostics.arr_get(i)
+        var _r = hi_call_1(report.share(), JsVal.of_undefined(), hi_gp(d, "message"))
+        i = i + 1
+    }
+    var pol = hi_gp(resolved, "policy")
+    var opts = options
+    if opts.tag() == TAG_UNDEFINED { opts = JsVal.of_object() }
+    return hi_install_global_proxy(pol, opts)
+}
+
+/// Build a per-caller dispatcher matching the resolved policy (`createRouteDispatcher`).
+pub fn create_route_dispatcher(env JsVal, options JsVal) JsVal {
+    var resolved = resolve_proxy_policy(env)
+    var pol = hi_gp(resolved, "policy")
+    var opts = options
+    if opts.tag() == TAG_UNDEFINED { opts = JsVal.of_object() }
+    if hi_gp(pol.share(), "source").as_str() == "none" {
+        return promise_resolve(hi_make_dispatcher("direct-agent", JsVal.of_undefined(), opts))
+    }
+    return promise_resolve(hi_make_dispatcher("policy-agent", pol, opts))
+}
+
+/// Environment overlay clearing every proxy variable (`clearedProxyEnv`).
+pub fn cleared_proxy_env() JsVal {
+    var out = JsVal.of_object()
+    var names = hp_proxy_env_names()
+    var i = 0
+    while i < names.arr_len() {
+        out.set_str(names.arr_get(i).as_str(), JsVal.of_undefined())
+        i = i + 1
+    }
+    return out
+}
