@@ -1,0 +1,228 @@
+// Pure Auto `@deepseek-ai/dsh-chunked-list` persistent append-only chunked list mirrored from
+// `packages/util/chunked-list/src/index.ts`
+// (blob 98078079fe383cddb7f2cdec1cd5ab00771a9efd) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+
+/// Maximum elements per immutable chunk (`CHUNK_CAPACITY`).
+pub const CHUNK_CAPACITY int = 64
+
+/// Public structural carrier for `ChunkedList<T>`.
+pub type ChunkedList {
+    pub raw JsVal
+}
+
+fn cl_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cl_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn cl_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn cl_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+/// Append without modifying the input, copying at most one 64-value chunk (`appendChunkedList`).
+pub fn append_chunked_list(head JsVal, value JsVal) JsVal {
+    var is_empty = head.tag() == TAG_UNDEFINED || head.tag() == TAG_NULL
+    if is_empty {
+        var vals = JsVal.of_array()
+        vals.arr_push(value)
+        var node = JsVal.of_object()
+        node.set_str("values", vals)
+        return node
+    }
+    var cur_vals = cl_gp(head.share(), "values")
+    var cur_len = cur_vals.arr_len()
+    if cur_len == CHUNK_CAPACITY {
+        var vals = JsVal.of_array()
+        vals.arr_push(value)
+        var node = JsVal.of_object()
+        node.set_str("values", vals)
+        node.set_str("previous", head)
+        return node
+    }
+    var next_vals = JsVal.of_array()
+    var i = 0
+    while i < cur_len {
+        next_vals.arr_push(cur_vals.arr_get(i))
+        i = i + 1
+    }
+    next_vals.arr_push(value)
+    var node = JsVal.of_object()
+    node.set_str("values", next_vals)
+    var prev = cl_gp(head, "previous")
+    if prev.tag() != TAG_UNDEFINED {
+        node.set_str("previous", prev)
+    }
+    return node
+}
+
+/// Visit all values in insertion order (`iterateChunkedList`), returning a flat array preserving `undefined`.
+pub fn iterate_chunked_list(head JsVal) JsVal {
+    var chunks = JsVal.of_array()
+    var cur = head
+    while cur.tag() != TAG_UNDEFINED && cur.tag() != TAG_NULL {
+        chunks.arr_push(cur.share())
+        cur = cl_gp(cur, "previous")
+    }
+    var out = JsVal.of_array()
+    var ci = chunks.arr_len() - 1
+    while ci >= 0 {
+        var chunk = chunks.arr_get(ci)
+        var vals = cl_gp(chunk, "values")
+        var vi = 0
+        var vn = vals.arr_len()
+        while vi < vn {
+            out.arr_push(vals.arr_get(vi))
+            vi = vi + 1
+        }
+        ci = ci - 1
+    }
+    return out
+}
+
+fn cl_err_msg(m Str) Str {
+    var e = take_thrown_val(m)
+    var msg = cl_gp(e.share(), "message")
+    if msg.tag() == TAG_STR {
+        return msg.as_str()
+    }
+    if e.tag() == TAG_STR {
+        return e.as_str()
+    }
+    return "ZodError: invalid chunked list checkpoint"
+}
+
+fn cl_validate_node(value_schema JsVal, input JsVal) JsVal {
+    if input.tag() != TAG_OBJECT {
+        throw_plain_error("ZodError", "expected object")
+        return JsVal.of_undefined()
+    }
+    var keys = input.own_keys()
+    var ki = 0
+    while ki < keys.len() {
+        if keys.get(ki).kind == 0 {
+            var kn = keys.get(ki).str_key.clone()
+            if input.prop_enumerable(JsKey.str(kn.clone())) {
+                if kn != "values" && kn != "previous" {
+                    throw_plain_error("ZodError", "unrecognized key: " + kn)
+                    return JsVal.of_undefined()
+                }
+            }
+        }
+        ki = ki + 1
+    }
+    var vals = cl_gp(input.share(), "values")
+    if !cl_is_arr(vals.share()) {
+        throw_plain_error("ZodError", "values must be an array")
+        return JsVal.of_undefined()
+    }
+    var vn = vals.arr_len()
+    if vn < 1 || vn > CHUNK_CAPACITY {
+        throw_plain_error("ZodError", "values length must be between 1 and 64")
+        return JsVal.of_undefined()
+    }
+    var parse_fn = cl_gp(value_schema.share(), "parse")
+    var parsed_vals = JsVal.of_array()
+    var i = 0
+    while i < vn {
+        var pv = cl_call_1(parse_fn.share(), value_schema.share(), vals.arr_get(i))
+        parsed_vals.arr_push(pv)
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("values", parsed_vals)
+    var prev = cl_gp(input, "previous")
+    if prev.tag() != TAG_UNDEFINED {
+        out.set_str("previous", cl_validate_node(value_schema, prev))
+    }
+    return out
+}
+
+fn cl_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "parse" {
+        return cl_validate_node(state, cl_arg(args, 0))
+    }
+    if op == "safe_parse" {
+        var failed = false
+        var err_text = ""
+        var data = JsVal.of_undefined()
+        try {
+            data = cl_validate_node(state, cl_arg(args, 0))
+        } catch m {
+            failed = true
+            err_text = cl_err_msg(m)
+        }
+        var res = JsVal.of_object()
+        if failed {
+            res.set_str("success", JsVal.of_bool(false))
+            var err = JsVal.of_object()
+            err.set_str("name", JsVal.of_str("ZodError"))
+            err.set_str("message", JsVal.of_str(err_text))
+            res.set_str("error", err)
+            return res
+        }
+        res.set_str("success", JsVal.of_bool(true))
+        res.set_str("data", data)
+        return res
+    }
+    return JsVal.of_undefined()
+}
+
+type ClCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return cl_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ClCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn cl_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), ClCb { op: op.clone(), state: state })
+}
+
+/// Recursive strict schema validating nonempty `ChunkedList` checkpoints (`chunkedListSchema`).
+pub fn chunked_list_schema(value_schema JsVal) JsVal {
+    var schema = JsVal.of_object()
+    schema.set_str("parse", cl_mk_cb("parse", value_schema.share()))
+    schema.set_str("safeParse", cl_mk_cb("safe_parse", value_schema))
+    return schema
+}

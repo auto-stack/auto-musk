@@ -1,0 +1,291 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/chunked-list.ts` (PLAN-070).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use dsh_chunked_list.index.append_chunked_list
+use dsh_chunked_list.index.chunked_list_schema
+use dsh_chunked_list.index.iterate_chunked_list
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_FLOAT int = 13
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            var v = proxy_get(fields.share(), JsKey.str(kn.clone()), fields.share())
+            if v.tag() != TAG_UNDEFINED {
+                row.set_str(kn, v)
+            }
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn num_schema_parse(_this_arg JsVal, args List<JsVal>) JsVal {
+    var v = JsVal.of_undefined()
+    if args.len() > 0 {
+        v = args.get(0).share()
+    }
+    if v.tag() == TAG_INT || v.tag() == TAG_FLOAT {
+        return v
+    }
+    throw_plain_error("ZodError", "expected number")
+    return JsVal.of_undefined()
+}
+
+type NumSchemaCb as JsCallable {
+    pub op Str
+    pub tag int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "parse" {
+            return num_schema_parse(this_arg, args)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = NumSchemaCb { op: .op.clone(), tag: .tag }
+        return c
+    }
+}
+
+fn make_num_schema() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("parse", register_js_function("parse", 0, false, JsVal.of_undefined(), NumSchemaCb { op: "parse", tag: 0 }))
+    return s
+}
+
+fn case_1_v01_empty_undefined_and_reference() void {
+    var c = "case_1_v01_empty_undefined_and_reference"
+    var empty = iterate_chunked_list(JsVal.of_undefined())
+    var with_undef = iterate_chunked_list(append_chunked_list(JsVal.of_undefined(), JsVal.of_undefined()))
+    var f1 = JsVal.of_object()
+    f1.set_str("emptyLen", JsVal.of_int(empty.arr_len()))
+    f1.set_str("withUndefLen", JsVal.of_int(with_undef.arr_len()))
+    f1.set_str("withUndefIsUndef", JsVal.of_bool(with_undef.arr_get(0).tag() == TAG_UNDEFINED))
+    emit_trace(c, 1, "empty_and_undefined", f1)
+
+    var value = JsVal.of_object()
+    value.set_str("id", JsVal.of_str("first"))
+    var _fr = value.freeze()
+    var fetched = iterate_chunked_list(append_chunked_list(JsVal.of_undefined(), value.share())).arr_get(0)
+    var f2 = JsVal.of_object()
+    f2.set_str("sameRef", JsVal.of_bool(fetched.same_ref(value)))
+    f2.set_str("id", gp(fetched, "id"))
+    emit_trace(c, 2, "reference_identity", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_rollover_and_persistent_prefixes() void {
+    var c = "case_2_v02_rollover_and_persistent_prefixes"
+    var head = JsVal.of_undefined()
+    var prefixes = JsVal.of_array()
+    var v = 0
+    while v < 200 {
+        head = append_chunked_list(head, JsVal.of_int(v))
+        var _fv = gp(head.share(), "values").freeze()
+        var _fh = head.freeze()
+        prefixes.arr_push(head.share())
+        v = v + 1
+    }
+    var p63 = prefixes.arr_get(63)
+    var p64 = prefixes.arr_get(64)
+    var p65 = prefixes.arr_get(65)
+    var all200 = iterate_chunked_list(head)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("totalLen", JsVal.of_int(all200.arr_len()))
+    f1.set_str("first", all200.arr_get(0))
+    f1.set_str("at64", all200.arr_get(64))
+    f1.set_str("last", all200.arr_get(199))
+    f1.set_str("p64PrevIsP63", JsVal.of_bool(gp(p64.share(), "previous").same_ref(p63.share())))
+    f1.set_str("p65PrevIsP63", JsVal.of_bool(gp(p65.share(), "previous").same_ref(p63.share())))
+    f1.set_str("p63ChunkLen", JsVal.of_int(gp(p63, "values").arr_len()))
+    f1.set_str("p64ChunkLen", JsVal.of_int(gp(p64.share(), "values").arr_len()))
+    emit_trace(c, 1, "rollover_sharing", f1)
+
+    var branch = iterate_chunked_list(append_chunked_list(p64, JsVal.of_int(-1)))
+    var kept65 = iterate_chunked_list(p65)
+    var f2 = JsVal.of_object()
+    f2.set_str("branchLen", JsVal.of_int(branch.arr_len()))
+    f2.set_str("branchLast", branch.arr_get(branch.arr_len() - 1))
+    f2.set_str("kept65Len", JsVal.of_int(kept65.arr_len()))
+    f2.set_str("kept65Last", kept65.arr_get(kept65.arr_len() - 1))
+    emit_trace(c, 2, "divergent_append_isolation", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_checkpoint_roundtrip_and_rollover() void {
+    var c = "case_3_v03_checkpoint_roundtrip_and_rollover"
+    var schema = chunked_list_schema(make_num_schema())
+    var parse_fn = gp(schema.share(), "parse")
+    var head = JsVal.of_undefined()
+    var v = 0
+    while v < 130 {
+        head = append_chunked_list(head, JsVal.of_int(v))
+        var round = js_json_parse(js_json_stringify(head))
+        head = call_1(parse_fn.share(), schema.share(), round)
+        v = v + 1
+    }
+    var items = iterate_chunked_list(head.share())
+    var f1 = JsVal.of_object()
+    f1.set_str("len", JsVal.of_int(items.arr_len()))
+    f1.set_str("first", items.arr_get(0))
+    f1.set_str("at63", items.arr_get(63))
+    f1.set_str("at64", items.arr_get(64))
+    f1.set_str("at127", items.arr_get(127))
+    f1.set_str("at128", items.arr_get(128))
+    f1.set_str("last", items.arr_get(129))
+    emit_trace(c, 1, "roundtrip_130", f1)
+
+    var prev = gp(head.share(), "previous")
+    var root = gp(prev.share(), "previous")
+    var f2 = JsVal.of_object()
+    f2.set_str("headLen", JsVal.of_int(gp(head, "values").arr_len()))
+    f2.set_str("prevLen", JsVal.of_int(gp(prev, "values").arr_len()))
+    f2.set_str("rootLen", JsVal.of_int(gp(root.share(), "values").arr_len()))
+    f2.set_str("rootHasPrev", JsVal.of_bool(gp(root, "previous").tag() != TAG_UNDEFINED))
+    emit_trace(c, 2, "chunk_chain_shape", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn make_zeros_65() JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < 65 {
+        out.arr_push(JsVal.of_int(0))
+        i = i + 1
+    }
+    return out
+}
+
+fn arr_one_int(n int) JsVal {
+    var a = JsVal.of_array()
+    a.arr_push(JsVal.of_int(n))
+    return a
+}
+
+fn case_4_v04_schema_rejects_invalid_checkpoints() void {
+    var c = "case_4_v04_schema_rejects_invalid_checkpoints"
+    var schema = chunked_list_schema(make_num_schema())
+    var parse_fn = gp(schema.share(), "parse")
+    var safe_fn = gp(schema.share(), "safeParse")
+    var z65 = make_zeros_65()
+
+    var c0 = JsVal.of_object()
+    c0.set_str("values", JsVal.of_array())
+
+    var c1 = JsVal.of_object()
+    c1.set_str("values", z65.share())
+
+    var bad_str_arr = JsVal.of_array()
+    bad_str_arr.arr_push(JsVal.of_str("invalid"))
+    var c2 = JsVal.of_object()
+    c2.set_str("values", bad_str_arr.share())
+
+    var c3 = JsVal.of_object()
+    c3.set_str("values", arr_one_int(0))
+    c3.set_str("extra", JsVal.of_bool(true))
+
+    var c4 = JsVal.of_object()
+    c4.set_str("values", arr_one_int(0))
+    var p4 = JsVal.of_object()
+    p4.set_str("values", JsVal.of_array())
+    c4.set_str("previous", p4)
+
+    var c5 = JsVal.of_object()
+    c5.set_str("values", arr_one_int(0))
+    var p5 = JsVal.of_object()
+    p5.set_str("values", z65)
+    c5.set_str("previous", p5)
+
+    var c6 = JsVal.of_object()
+    c6.set_str("values", arr_one_int(0))
+    var p6 = JsVal.of_object()
+    p6.set_str("values", bad_str_arr)
+    c6.set_str("previous", p6)
+
+    var c7 = JsVal.of_object()
+    c7.set_str("values", arr_one_int(0))
+    var p7 = JsVal.of_object()
+    p7.set_str("values", arr_one_int(1))
+    p7.set_str("extra", JsVal.of_bool(true))
+    c7.set_str("previous", p7)
+
+    var cases = JsVal.of_array()
+    cases.arr_push(c0)
+    cases.arr_push(c1)
+    cases.arr_push(c2)
+    cases.arr_push(c3)
+    cases.arr_push(c4)
+    cases.arr_push(c5)
+    cases.arr_push(c6)
+    cases.arr_push(c7)
+
+    var rej_flags = JsVal.of_array()
+    var safe_flags = JsVal.of_array()
+    var i = 0
+    while i < cases.arr_len() {
+        var cp = cases.arr_get(i)
+        var rejected = false
+        try {
+            var _p = call_1(parse_fn.share(), schema.share(), cp.share())
+        } catch _m {
+            rejected = true
+        }
+        rej_flags.arr_push(JsVal.of_bool(rejected))
+        var sr = call_1(safe_fn.share(), schema.share(), cp)
+        var ok_v = gp(sr, "success").as_bool()
+        safe_flags.arr_push(JsVal.of_bool(!ok_v))
+        i = i + 1
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("rejectedFlags", rej_flags)
+    emit_trace(c, 1, "parse_rejects_matrix", f1)
+    var f2 = JsVal.of_object()
+    f2.set_str("safeFailFlags", safe_flags)
+    emit_trace(c, 2, "safe_parse_rejects_matrix", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_empty_undefined_and_reference()
+    case_2_v02_rollover_and_persistent_prefixes()
+    case_3_v03_checkpoint_roundtrip_and_rollover()
+    case_4_v04_schema_rejects_invalid_checkpoints()
+    print("ALL_SPEC_PASS|4")
+}
