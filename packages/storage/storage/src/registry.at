@@ -1,0 +1,231 @@
+// Pure Auto `@deepseek-ai/dsh-storage` named backend registry mirrored from
+// `packages/storage/storage/src/registry.ts`
+// (blob 136cecc2271ab5866a4cedc2be14ffbca800942b) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.define_property
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use error.storage_error_create
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+const FN_CLASS int = 5
+
+var _br_sym_box List<JsSymbol> = List<JsSymbol>.new()
+var _br_proto_box List<JsVal> = List<JsVal>.new()
+var _br_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn br_entries_sym() JsSymbol {
+    if _br_sym_box.len() == 0 {
+        var s = JsSymbol.unique("dsh.storage.backendEntries")
+        _br_sym_box.push(s.move)
+    }
+    return JsSymbol {
+        id: _br_sym_box.get(0).id,
+        desc: _br_sym_box.get(0).desc.clone(),
+        is_global: _br_sym_box.get(0).is_global,
+        global_key: _br_sym_box.get(0).global_key.clone()
+    }
+}
+
+fn br_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn br_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn br_entries_of(self_obj JsVal) JsVal {
+    return proxy_get(self_obj.share(), JsKey.sym(br_entries_sym()), self_obj)
+}
+
+fn br_find_index(entries JsVal, name Str) int {
+    var i = 0
+    while i < entries.arr_len() {
+        var entry = entries.arr_get(i)
+        var k = br_gp(entry, "name")
+        if k.tag() == TAG_STR && k.as_str() == name {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn br_join_names(entries JsVal) Str {
+    var n = entries.arr_len()
+    if n == 0 {
+        return "none"
+    }
+    var out = ""
+    var i = 0
+    while i < n {
+        if i > 0 {
+            out = out + ", "
+        }
+        var entry = entries.arr_get(i)
+        out = out + br_gp(entry, "name").as_str()
+        i = i + 1
+    }
+    return out
+}
+
+fn br_snapshot_names(entries JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < entries.arr_len() {
+        var entry = entries.arr_get(i)
+        out.arr_push(br_gp(entry, "name"))
+        i = i + 1
+    }
+    return out
+}
+
+fn br_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ctor" {
+        var inst = JsVal.of_object_with_proto(js_backend_registry_proto())
+        var _dp = define_property(inst.share(), JsKey.sym(br_entries_sym()), JsVal.of_array())
+        return inst
+    }
+    if op == "register" {
+        var name_v = br_arg(args, 0)
+        var name = ""
+        if name_v.tag() == TAG_STR {
+            name = name_v.as_str()
+        }
+        var backend = br_arg(args, 1)
+        var entries = br_entries_of(this_arg)
+        if br_find_index(entries.share(), name.clone()) >= 0 {
+            throw_js_val(storage_error_create(
+                "duplicate-backend",
+                "storage backend '" + name + "' is already registered",
+                JsVal.of_undefined()
+            ))
+            return JsVal.of_undefined()
+        }
+        var rec = JsVal.of_object()
+        rec.set_str("name", JsVal.of_str(name.clone()))
+        rec.set_str("backend", backend.share())
+        entries.arr_push(rec)
+
+        var disp_state = JsVal.of_object()
+        disp_state.set_str("entries", entries)
+        disp_state.set_str("name", JsVal.of_str(name))
+        disp_state.set_str("backend", backend)
+        return br_mk_cb("dispose_backend", disp_state)
+    }
+    if op == "dispose_backend" {
+        var entries = br_gp(state.share(), "entries")
+        var name = br_gp(state.share(), "name").as_str()
+        var target = br_gp(state, "backend")
+        var idx = br_find_index(entries.share(), name)
+        if idx >= 0 {
+            var cur = br_gp(entries.arr_get(idx), "backend")
+            // Stale-disposer guard: remove only if the same backend reference is still active.
+            if cur.same_ref(target) {
+                entries.arr_splice_remove_one(idx)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "get" {
+        var name_v = br_arg(args, 0)
+        var name = ""
+        if name_v.tag() == TAG_STR {
+            name = name_v.as_str()
+        }
+        var entries = br_entries_of(this_arg)
+        var idx = br_find_index(entries.share(), name.clone())
+        if idx < 0 {
+            var reg_list = br_join_names(entries)
+            throw_js_val(storage_error_create(
+                "backend-not-found",
+                "storage backend '" + name + "' is not registered (registered: " + reg_list + ")",
+                JsVal.of_undefined()
+            ))
+            return JsVal.of_undefined()
+        }
+        return br_gp(entries.arr_get(idx), "backend")
+    }
+    if op == "names" {
+        var entries = br_entries_of(this_arg)
+        return br_snapshot_names(entries)
+    }
+    return JsVal.of_undefined()
+}
+
+type BrCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return br_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = BrCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn br_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), BrCb { op: op.clone(), state: state })
+}
+
+/// Shared prototype for `BackendRegistry`.
+pub fn js_backend_registry_proto() JsVal {
+    if _br_proto_box.len() == 0 {
+        var proto = JsVal.of_object()
+        proto.set_str("register", br_mk_cb("register", JsVal.of_undefined()))
+        proto.set_str("get", br_mk_cb("get", JsVal.of_undefined()))
+        proto.set_str("names", br_mk_cb("names", JsVal.of_undefined()))
+        _br_proto_box.push(proto.move)
+    }
+    return _br_proto_box.get(0).share()
+}
+
+/// Shared JS constructor for `BackendRegistry`.
+pub fn js_backend_registry_ctor() JsVal {
+    if _br_ctor_box.len() == 0 {
+        var proto = js_backend_registry_proto()
+        var ctor = register_js_function(
+            "BackendRegistry",
+            FN_CLASS,
+            true,
+            proto.share(),
+            BrCb { op: "ctor", state: JsVal.of_undefined() }
+        )
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), proto.share(), false, false, false)
+        var _dc = define_data_descriptor(proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        _br_ctor_box.push(ctor.move)
+    }
+    return _br_ctor_box.get(0).share()
+}
+
+/// Mutable name -> backend table (`BackendRegistry`).
+pub type BackendRegistry {
+    pub js_val JsVal
+
+    static fn create() BackendRegistry {
+        var inst = JsVal.of_object_with_proto(js_backend_registry_proto())
+        var _dp = define_property(inst.share(), JsKey.sym(br_entries_sym()), JsVal.of_array())
+        return BackendRegistry { js_val: inst }
+    }
+}

@@ -1,0 +1,267 @@
+// Pure Auto `@deepseek-ai/dsh-storage` service hub and package barrel mirrored from
+// `packages/storage/storage/src/index.ts`
+// (blob 9344558e098227ec6301a7ffdcf27b8a5590ca5e) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.define_property
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.Service
+use cordis.index.create_proxy
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+
+pub use backend.KvFacet
+pub use backend.KvUnit
+pub use backend.KvUnitDescriptor
+pub use backend.StorageBackend
+pub use backend.UNIT_NAME_RE_SOURCE
+pub use backend.is_valid_unit_name
+pub use backend.unit_name_re
+pub use error.StorageError
+pub use error.StorageErrorCode
+pub use error.is_storage_error
+pub use error.js_storage_error_ctor
+pub use error.js_storage_error_proto
+pub use error.storage_error_codes
+pub use error.storage_error_create
+pub use registry.BackendRegistry
+pub use registry.js_backend_registry_ctor
+pub use registry.js_backend_registry_proto
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+
+var _st_sym_box List<JsSymbol> = List<JsSymbol>.new()
+var _st_proto_box List<JsVal> = List<JsVal>.new()
+var _st_ctor_box List<JsVal> = List<JsVal>.new()
+
+/// Derive the Cordis lifecycle service key for a named backend plugin.
+pub fn storage_backend_service_key(name Str) Str {
+    return "storage.backend." + name
+}
+
+fn st_forms_sym() JsSymbol {
+    if _st_sym_box.len() == 0 {
+        var s = JsSymbol.unique("dsh.storage.forms")
+        _st_sym_box.push(s.move)
+    }
+    return JsSymbol {
+        id: _st_sym_box.get(0).id,
+        desc: _st_sym_box.get(0).desc.clone(),
+        is_global: _st_sym_box.get(0).is_global,
+        global_key: _st_sym_box.get(0).global_key.clone()
+    }
+}
+
+fn st_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn st_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn st_find_form(forms JsVal, name Str) int {
+    var i = 0
+    while i < forms.arr_len() {
+        var entry = forms.arr_get(i)
+        var k = st_gp(entry, "form")
+        if k.tag() == TAG_STR && k.as_str() == name {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn st_form_get(forms JsVal, name Str) JsVal {
+    var idx = st_find_form(forms.share(), name.clone())
+    if idx < 0 {
+        throw_js_val(storage_error_create(
+            "form-not-mounted",
+            "storage form '" + name + "' is not mounted",
+            JsVal.of_undefined()
+        ))
+        return JsVal.of_undefined()
+    }
+    return st_gp(forms.arr_get(idx), "facility")
+}
+
+type StorageProxy as JsProxyHandler {
+    pub forms JsVal
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if prop.kind == 0 && prop.str_key == "domain" {
+            return st_form_get(.forms.share(), "domain")
+        }
+        return proxy_get(target.share(), prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, _receiver JsVal) bool {
+        if prop.kind == 0 && prop.str_key == "domain" {
+            return false
+        }
+        return proxy_set(target.share(), prop, value, target)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        if prop.kind == 0 && prop.str_key == "domain" {
+            return true
+        }
+        return proxy_has(target.share(), prop)
+    }
+
+    fn trap_apply(_target JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = StorageProxy { forms: .forms.share() }
+        return h
+    }
+}
+
+fn st_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ctor" {
+        var ctx_js = st_arg(args, 0)
+        var rid = 0
+        var refl = st_gp(ctx_js.share(), "reflect")
+        if refl.tag() != TAG_UNDEFINED && refl.tag() != TAG_NULL {
+            var rv = st_gp(refl, "_root_id")
+            if rv.tag() == TAG_INT {
+                rid = rv.as_int()
+            }
+        }
+        var forms = JsVal.of_array()
+        var target = JsVal.of_object_with_proto(js_storage_proto())
+        var proxy = create_proxy(target.share(), StorageProxy { forms: forms.share() })
+        var self_obj = Service.construct(proxy, Context { js_val: ctx_js, root_id: rid }, JsVal.of_str("storage"))
+        var _df = define_property(target.share(), JsKey.sym(st_forms_sym()), forms)
+        target.set_str("backend", BackendRegistry.create().js_val)
+        return self_obj
+    }
+    if op == "mount" {
+        var form_v = st_arg(args, 0)
+        var form = ""
+        if form_v.tag() == TAG_STR {
+            form = form_v.as_str()
+        }
+        var facility = st_arg(args, 1)
+        var forms = proxy_get(this_arg.share(), JsKey.sym(st_forms_sym()), this_arg)
+        if st_find_form(forms.share(), form.clone()) >= 0 {
+            throw_js_val(storage_error_create(
+                "duplicate-mount",
+                "storage form '" + form + "' is already mounted",
+                JsVal.of_undefined()
+            ))
+            return JsVal.of_undefined()
+        }
+        var rec = JsVal.of_object()
+        rec.set_str("form", JsVal.of_str(form.clone()))
+        rec.set_str("facility", facility.share())
+        forms.arr_push(rec)
+
+        var disp_state = JsVal.of_object()
+        disp_state.set_str("forms", forms)
+        disp_state.set_str("form", JsVal.of_str(form))
+        disp_state.set_str("facility", facility)
+        return st_mk_cb("dispose_form", disp_state)
+    }
+    if op == "dispose_form" {
+        var forms = st_gp(state.share(), "forms")
+        var form = st_gp(state.share(), "form").as_str()
+        var target = st_gp(state, "facility")
+        var idx = st_find_form(forms.share(), form)
+        if idx >= 0 {
+            var cur = st_gp(forms.arr_get(idx), "facility")
+            // Stale-disposer guard: remove only if the same facility reference is still mounted.
+            if cur.same_ref(target) {
+                forms.arr_splice_remove_one(idx)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "form" {
+        var form_v = st_arg(args, 0)
+        var form = ""
+        if form_v.tag() == TAG_STR {
+            form = form_v.as_str()
+        }
+        var forms = proxy_get(this_arg.share(), JsKey.sym(st_forms_sym()), this_arg)
+        return st_form_get(forms, form)
+    }
+    return JsVal.of_undefined()
+}
+
+type StCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return st_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn st_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), StCb { op: op.clone(), state: state })
+}
+
+/// Shared prototype for `Storage` service instances (inherits `Service.prototype`).
+pub fn js_storage_proto() JsVal {
+    if _st_proto_box.len() == 0 {
+        var parent_proto = proxy_get(Service.ctor_js(), JsKey.str("prototype"), Service.ctor_js())
+        var proto = JsVal.of_object_with_proto(parent_proto)
+        proto.set_str("mount", st_mk_cb("mount", JsVal.of_undefined()))
+        proto.set_str("form", st_mk_cb("form", JsVal.of_undefined()))
+        _st_proto_box.push(proto.move)
+    }
+    return _st_proto_box.get(0).share()
+}
+
+/// Shared JS constructor for `Storage` (`export class Storage extends Service`).
+pub fn js_storage_ctor() JsVal {
+    if _st_ctor_box.len() == 0 {
+        var ctor = Service.define_subclass(
+            "Storage",
+            Service.ctor_js(),
+            StCb { op: "ctor", state: JsVal.of_undefined() }
+        )
+        var sub_proto = js_storage_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), sub_proto.share(), false, false, false)
+        var _dc = define_data_descriptor(sub_proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        _st_ctor_box.push(ctor.move)
+    }
+    return _st_ctor_box.get(0).share()
+}
+
+/// Cordis `Storage` hub service (`ctx.storage`).
+pub type Storage {
+    pub js_val JsVal
+
+    static fn ctor() JsVal {
+        return js_storage_ctor()
+    }
+}

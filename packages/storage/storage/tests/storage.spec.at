@@ -1,0 +1,301 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/storage.ts` (PLAN-068).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_storage.index.BackendRegistry
+use dsh_storage.index.Storage
+use dsh_storage.index.StorageError
+use dsh_storage.index.UNIT_NAME_RE_SOURCE
+use dsh_storage.index.is_storage_error
+use dsh_storage.index.is_valid_unit_name
+use dsh_storage.index.storage_backend_service_key
+use dsh_storage.index.storage_error_codes
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+const PROMISE_REJECTED int = 2
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            var v = proxy_get(fields.share(), JsKey.str(kn.clone()), fields.share())
+            if v.tag() != TAG_UNDEFINED {
+                row.set_str(kn, v)
+            }
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn await_promise(p JsVal) JsVal {
+    drain_microtasks()
+    if promise_state(p.share()) == PROMISE_REJECTED {
+        return promise_reason(p)
+    }
+    return promise_value(p)
+}
+
+fn dispose_fiber(fiber_js JsVal) void {
+    var disp = gp(fiber_js.share(), "dispose")
+    var p = call_0(disp, fiber_js)
+    var _r = await_promise(p)
+}
+
+fn capture_err_obj(e JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("isStorageError", JsVal.of_bool(is_storage_error(e.share())))
+    out.set_str("name", gp(e.share(), "name"))
+    out.set_str("code", gp(e.share(), "code"))
+    out.set_str("message", gp(e, "message"))
+    return out
+}
+
+fn noop_close(_this_arg JsVal, _args List<JsVal>) JsVal {
+    return JsVal.of_undefined()
+}
+
+type NoopCb as JsCallable {
+    pub op Str
+    pub tag int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return noop_close(this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = NoopCb { op: .op.clone(), tag: .tag }
+        return c
+    }
+}
+
+fn fake_backend(label Str) JsVal {
+    var obj = JsVal.of_object()
+    obj.set_str("label", JsVal.of_str(label))
+    obj.set_str("close", register_js_function("close", 0, false, JsVal.of_undefined(), NoopCb { op: "close", tag: 0 }))
+    return obj
+}
+
+fn case_1_v01_error_and_unit_name_re() void {
+    var c = "case_1_v01_error_and_unit_name_re"
+    var cause_obj = JsVal.of_object()
+    cause_obj.set_str("detail", JsVal.of_str("disk full"))
+    var opts = JsVal.of_object()
+    opts.set_str("cause", cause_obj)
+    var err = StorageError.create("version-mismatch", "bad version", opts).js_val
+
+    var f1 = JsVal.of_object()
+    f1.set_str("codes", storage_error_codes())
+    f1.set_str("name", gp(err.share(), "name"))
+    f1.set_str("code", gp(err.share(), "code"))
+    f1.set_str("message", gp(err.share(), "message"))
+    f1.set_str("causeDetail", gp(gp(err.share(), "cause"), "detail"))
+    f1.set_str("isStorageError", JsVal.of_bool(is_storage_error(err)))
+    emit_trace(c, 1, "storage_error_contract", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("pattern", JsVal.of_str(UNIT_NAME_RE_SOURCE))
+    var samples = JsVal.of_array()
+    samples.arr_push(JsVal.of_bool(is_valid_unit_name("settings")))
+    samples.arr_push(JsVal.of_bool(is_valid_unit_name("a_1_z")))
+    samples.arr_push(JsVal.of_bool(is_valid_unit_name("")))
+    samples.arr_push(JsVal.of_bool(is_valid_unit_name("1abc")))
+    samples.arr_push(JsVal.of_bool(is_valid_unit_name("Bad")))
+    samples.arr_push(JsVal.of_bool(is_valid_unit_name("a-b")))
+    samples.arr_push(JsVal.of_bool(is_valid_unit_name("_priv")))
+    f2.set_str("validFlags", samples)
+    f2.set_str("keyJson", JsVal.of_str(storage_backend_service_key("json")))
+    f2.set_str("keyTenant", JsVal.of_str(storage_backend_service_key("tenant-a")))
+    emit_trace(c, 2, "unit_name_and_service_keys", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_backend_registry_lifecycle() void {
+    var c = "case_2_v02_backend_registry_lifecycle"
+    var reg = BackendRegistry.create().js_val
+    var b_json = fake_backend("json")
+    var b_sql = fake_backend("sqlite")
+
+    var miss_empty = JsVal.of_undefined()
+    try {
+        var _g = call_1(gp(reg.share(), "get"), reg.share(), JsVal.of_str("json"))
+    } catch m {
+        miss_empty = capture_err_obj(take_thrown_val(m))
+    }
+
+    var d_json = call_2(gp(reg.share(), "register"), reg.share(), JsVal.of_str("json"), b_json.share())
+    var _d_sql = call_2(gp(reg.share(), "register"), reg.share(), JsVal.of_str("sqlite"), b_sql.share())
+    var resolved_same = call_1(gp(reg.share(), "get"), reg.share(), JsVal.of_str("json")).same_ref(b_json)
+    var names_both = call_0(gp(reg.share(), "names"), reg.share())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("missEmpty", miss_empty)
+    f1.set_str("resolvedSame", JsVal.of_bool(resolved_same))
+    f1.set_str("namesBoth", names_both)
+    emit_trace(c, 1, "register_get_names", f1)
+
+    var dup_err = JsVal.of_undefined()
+    try {
+        var _d2 = call_2(gp(reg.share(), "register"), reg.share(), JsVal.of_str("json"), fake_backend("dup"))
+    } catch m {
+        dup_err = capture_err_obj(take_thrown_val(m))
+    }
+    var _dr = call_0(d_json, JsVal.of_undefined())
+    var names_after = call_0(gp(reg.share(), "names"), reg.share())
+    var miss_after = JsVal.of_undefined()
+    try {
+        var _g2 = call_1(gp(reg.share(), "get"), reg, JsVal.of_str("json"))
+    } catch m {
+        miss_after = capture_err_obj(take_thrown_val(m))
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("dupErr", dup_err)
+    f2.set_str("namesAfter", names_after)
+    f2.set_str("missAfter", miss_after)
+    emit_trace(c, 2, "duplicate_and_dispose", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_storage_service_and_forms() void {
+    var c = "case_3_v03_storage_service_and_forms"
+    var ctx = Context.new()
+    var _pf = ctx.plugin(Storage.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var st = ctx.get_prop("storage")
+
+    var facility = JsVal.of_object()
+    facility.set_str("marker", JsVal.of_bool(true))
+    var dispose_form = call_2(gp(st.share(), "mount"), st.share(), JsVal.of_str("domain"), facility.share())
+    var form_same = call_1(gp(st.share(), "form"), st.share(), JsVal.of_str("domain")).same_ref(facility.share())
+    var domain_same = gp(st.share(), "domain").same_ref(facility.share())
+    var dup_err = JsVal.of_undefined()
+    try {
+        var _dm = call_2(gp(st.share(), "mount"), st.share(), JsVal.of_str("domain"), facility)
+    } catch m {
+        dup_err = capture_err_obj(take_thrown_val(m))
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("isInstance", JsVal.of_bool(Service.has_instance(Storage.ctor(), st.share())))
+    f1.set_str("formSame", JsVal.of_bool(form_same))
+    f1.set_str("domainSame", JsVal.of_bool(domain_same))
+    f1.set_str("dupErr", dup_err)
+    emit_trace(c, 1, "mount_form_and_domain", f1)
+
+    var _df = call_0(dispose_form, JsVal.of_undefined())
+    var form_miss = JsVal.of_undefined()
+    try {
+        var _fm = call_1(gp(st.share(), "form"), st.share(), JsVal.of_str("domain"))
+    } catch m {
+        form_miss = capture_err_obj(take_thrown_val(m))
+    }
+    var domain_miss = JsVal.of_undefined()
+    try {
+        var _dm2 = gp(st, "domain")
+    } catch m {
+        domain_miss = capture_err_obj(take_thrown_val(m))
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("formMiss", form_miss)
+    f2.set_str("domainMiss", domain_miss)
+    emit_trace(c, 2, "unmount_throws_form_not_mounted", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_stale_disposer_isolation() void {
+    var c = "case_4_v04_stale_disposer_isolation"
+    var ctx = Context.new()
+    var _pf = ctx.plugin(Storage.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var st = ctx.get_prop("storage")
+
+    var first = JsVal.of_object()
+    first.set_str("tag", JsVal.of_str("first"))
+    var second = JsVal.of_object()
+    second.set_str("tag", JsVal.of_str("second"))
+    var stale_mount = call_2(gp(st.share(), "mount"), st.share(), JsVal.of_str("domain"), first)
+    var _sm1 = call_0(stale_mount.share(), JsVal.of_undefined())
+    var _m2 = call_2(gp(st.share(), "mount"), st.share(), JsVal.of_str("domain"), second.share())
+    var _sm2 = call_0(stale_mount, JsVal.of_undefined())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("domainTag", gp(gp(st.share(), "domain"), "tag"))
+    f1.set_str("formSameSecond", JsVal.of_bool(call_1(gp(st.share(), "form"), st.share(), JsVal.of_str("domain")).same_ref(second)))
+    emit_trace(c, 1, "stale_mount_disposer", f1)
+
+    var backend = gp(st, "backend")
+    var b_a = fake_backend("a")
+    var b_b = fake_backend("b")
+    var stale_reg = call_2(gp(backend.share(), "register"), backend.share(), JsVal.of_str("json"), b_a)
+    var _sr1 = call_0(stale_reg.share(), JsVal.of_undefined())
+    var _r2 = call_2(gp(backend.share(), "register"), backend.share(), JsVal.of_str("json"), b_b.share())
+    var _sr2 = call_0(stale_reg, JsVal.of_undefined())
+    var active = call_1(gp(backend.share(), "get"), backend.share(), JsVal.of_str("json"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("backendLabel", gp(active.share(), "label"))
+    f2.set_str("backendSameB", JsVal.of_bool(active.same_ref(b_b)))
+    f2.set_str("names", call_0(gp(backend.share(), "names"), backend))
+    emit_trace(c, 2, "stale_backend_disposer", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_error_and_unit_name_re()
+    case_2_v02_backend_registry_lifecycle()
+    case_3_v03_storage_service_and_forms()
+    case_4_v04_stale_disposer_isolation()
+    print("ALL_SPEC_PASS|4")
+}
