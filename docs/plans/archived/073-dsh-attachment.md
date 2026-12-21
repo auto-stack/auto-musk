@@ -1,6 +1,6 @@
 # PLAN-073 · `@deepseek-ai/dsh-attachment` 附件存储接缝、准入与请求投影几何（整包闭合 6/6）
 
-- **状态**：进行中
+- **状态**：已完成（R1 `FAIL` → `b2149f5` → R2 `VERDICT: PASS`，`blocking_findings: 0`；[报告](../reports/073-dsh-attachment.md) · [复审](../reviews/073-dsh-attachment.md)）
 - **包名**：`@deepseek-ai/dsh-attachment`（闭合 `6/6` 源文件；`scc_deferred_sources = []`；解锁 84 个下游包）
 - **冻结上游**：`D:/github/deepseek-harness` tag `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）
 - **前置计划**：`PLAN-002`, `PLAN-010`, `PLAN-022`, `PLAN-027`, `PLAN-034`, `PLAN-048`
@@ -37,3 +37,11 @@
 - `admission.at` 使用纯 Auto RFC 4648 规范化 base64 解码与回编码校验（拒绝非规范填充、空白、非零尾位及图片空载荷；文件空载荷合法返回 0 字节 `Uint8Array`）。
 - `request_projection.at` 使用纯 Auto IEEE-754 `f64` 牛顿迭代 `sqrt`、`floor`、`round` 与向内收缩循环（统一经 `n.to(f64)` 与 `x.to(i64)` 转换）。
 - `error.at` 继承 `dsh_llm.index.js_harness_error_proto` 并以结构化 `code` 集合匹配支持跨包 `is_attachment_error` / `is_image_admission_error`。
+
+## 验收与复审结果（`b2149f5`）
+
+- `verify.py check-source 073`：PASS（`manifests=397`, `vendor=9`, `symbols=11`, `scc_deferred_sources=[]`）。
+- `verify.py compare 073`：PASS（`vitest=31/31`, `pending=0`, `type_probe=0`, `auto_cases=4`, `traces=8`, `first_diff=null`, `proof.engine="a2r"`, `legacy_dispatches=0`, `bin_sha256=9ef5a979fe4c1374`；`ts-resolved-imports.json` 覆盖全部 5 份运行时 `.ts`）。
+- `tests/test_dsh_073_attachment.py`：`3/3 OK`（`948.899s`）；`tests/test_dsh_011_verify_contract.py`：`4/4 OK`（`299.876s`）。
+- 跨期回归：`072` (`41/41`)、`071` (`32/32`)、`070` (`12/12`)、`027` (`skip(probe)`) 全部 PASS。
+- 独立复审：R1 `28c7449f-52f3-41a6-81f5-88036e490cc4`（`FAIL`, 2 阻塞）→ 修复提交 `b2149f5` → R2 `ff71973e-2ce1-4804-a37c-c8a20134b72d`（`PASS`, `blocking_findings: 0`, `non_blocking_findings: 3`）。
