@@ -1,0 +1,652 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/working-directory.ts` (PLAN-069).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_timeout.index.create_abort_controller
+use dsh_session.index.SESSION_FORMAT_VERSION
+use dsh_session.index.Session
+use dsh_session.index.session_id
+use dsh_session_projection.index.SessionProjectionRegistry
+use dsh_system_prompt.index.js_system_prompt_ctor
+use dsh_working_directory.index.WorkingDirectoryError
+use dsh_working_directory.index.WorkingDirectoryService
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+const PROMISE_REJECTED int = 2
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            var v = proxy_get(fields.share(), JsKey.str(kn.clone()), fields.share())
+            if v.tag() != TAG_UNDEFINED {
+                row.set_str(kn, v)
+            }
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn await_promise(p JsVal) JsVal {
+    drain_microtasks()
+    if promise_state(p.share()) == PROMISE_REJECTED {
+        return promise_reason(p)
+    }
+    return promise_value(p)
+}
+
+fn is_rejected(p JsVal) bool {
+    drain_microtasks()
+    return promise_state(p) == PROMISE_REJECTED
+}
+
+fn dispose_fiber(fiber_js JsVal) void {
+    var disp = gp(fiber_js.share(), "dispose")
+    var p = call_0(disp, fiber_js)
+    var _r = await_promise(p)
+}
+
+fn err_info(e JsVal) JsVal {
+    var out = JsVal.of_object()
+    var nm = gp(e.share(), "name")
+    var cd = gp(e.share(), "code")
+    var msg = gp(e, "message")
+    var name_s = ""
+    if nm.tag() == TAG_STR { name_s = nm.as_str() }
+    var code_s = ""
+    if cd.tag() == TAG_STR { code_s = cd.as_str() }
+    var has_msg = msg.tag() == TAG_STR && msg.as_str().len() > 0
+    out.set_str("name", JsVal.of_str(name_s))
+    out.set_str("code", JsVal.of_str(code_s))
+    out.set_str("hasMsg", JsVal.of_bool(has_msg))
+    return out
+}
+
+fn norm_posix(raw Str, cwd Str) Str {
+    var joined = raw.clone()
+    if raw.len() == 0 || raw.char_at(0).to_codepoint() != 47 {
+        joined = cwd + "/" + raw
+    }
+    var parts = List<Str>.new()
+    var i = 0
+    var n = joined.len()
+    var start = 0
+    while i <= n {
+        var at_end = i == n
+        var is_slash = false
+        if !at_end {
+            is_slash = joined.char_at(i).to_codepoint() == 47
+        }
+        if at_end || is_slash {
+            var seg = joined.slice(start, i)
+            if seg == ".." {
+                if parts.len() > 0 {
+                    var _popped = parts.remove(parts.len() - 1)
+                }
+            } else if seg.len() > 0 && seg != "." {
+                var owned = seg.clone()
+                parts.push(owned.move)
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var out = "/"
+    var k = 0
+    while k < parts.len() {
+        if k > 0 {
+            out = out + "/"
+        }
+        out = out + parts.get(k).clone()
+        k = k + 1
+    }
+    return out
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn spec_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "fs_plugin_apply" {
+        var scope_js = arg_at(args, 0)
+        var rid = 0
+        var refl = gp(scope_js.share(), "reflect")
+        if refl.tag() == TAG_OBJECT {
+            var rv = gp(refl, "_root_id")
+            if rv.tag() == TAG_INT { rid = rv.as_int() }
+        }
+        var inst = JsVal.of_object()
+        var self_obj = Service.construct(inst, Context { js_val: scope_js, root_id: rid }, JsVal.of_str("fs"))
+        self_obj.set_str("resolve", mk_cb("fs_resolve", state.share()))
+        self_obj.set_str("stat", mk_cb("fs_stat", state.share()))
+        self_obj.set_str("processPath", mk_cb("fs_process_path", state))
+        return JsVal.of_undefined()
+    }
+    if op == "fs_resolve" {
+        var p = arg_at(args, 0).as_str()
+        var opts = arg_at(args, 1)
+        var cwd_v = gp(opts, "cwd")
+        var cwd = "/"
+        if cwd_v.tag() == TAG_STR { cwd = cwd_v.as_str() }
+        return promise_resolve(JsVal.of_str(norm_posix(p, cwd)))
+    }
+    if op == "fs_stat" {
+        var target = arg_at(args, 0).as_str()
+        var kind = gp(state, target)
+        if kind.tag() != TAG_STR {
+            return promise_resolve(JsVal.of_null())
+        }
+        var out = JsVal.of_object()
+        out.set_str("type", kind)
+        return promise_resolve(out)
+    }
+    if op == "fs_process_path" {
+        return arg_at(args, 0)
+    }
+    if op == "proj_plugin_apply" {
+        var scope_js = arg_at(args, 0)
+        var rid = 0
+        var refl = gp(scope_js.share(), "reflect")
+        if refl.tag() == TAG_OBJECT {
+            var rv = gp(refl, "_root_id")
+            if rv.tag() == TAG_INT { rid = rv.as_int() }
+        }
+        var _p = SessionProjectionRegistry.create(Context { js_val: scope_js, root_id: rid })
+        return JsVal.of_undefined()
+    }
+    if op == "assert_active" {
+        var is_active = gp(state, "active").as_bool()
+        if !is_active {
+            throw_plain_error("Error", "fiber disposed")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "collect_notice" {
+        var msg = arg_at(args, 0)
+        var src = gp(msg.share(), "source")
+        var kind = gp(src, "kind")
+        var k_s = ""
+        if kind.tag() == TAG_STR { k_s = kind.as_str() }
+        var content = gp(msg, "content")
+        var t_s = ""
+        if content.arr_len() > 0 {
+            var tv = gp(content.arr_get(0), "text")
+            if tv.tag() == TAG_STR { t_s = tv.as_str() }
+        }
+        state.arr_push(JsVal.of_str(k_s + ":" + t_s))
+        return JsVal.of_undefined()
+    }
+    if op == "collect_raw_notice" {
+        var msg = arg_at(args, 0)
+        var content = gp(msg, "content")
+        var t_s = ""
+        if content.arr_len() > 0 {
+            var tv = gp(content.arr_get(0), "text")
+            if tv.tag() == TAG_STR { t_s = tv.as_str() }
+        }
+        state.arr_push(JsVal.of_str(t_s))
+        return JsVal.of_undefined()
+    }
+    if op == "throw_inject" {
+        throw_plain_error("Error", "queue full")
+        return JsVal.of_undefined()
+    }
+    if op == "capture_warn" {
+        state.arr_push(arg_at(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "noop_inject" {
+        return JsVal.of_undefined()
+    }
+    if op == "block_listener" {
+        var req = arg_at(args, 0)
+        var next_fn = arg_at(args, 1)
+        var pv = gp(req, "path")
+        if pv.tag() == TAG_STR && pv.as_str() == "/proj/blocked" {
+            throw_plain_error("Error", "denied by listener")
+        }
+        return call_0(next_fn, JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpecCb { op: op.clone(), state: state })
+}
+
+fn mount_core(ctx Context, entries JsVal, default_dir Str) void {
+    var fs_plg = JsVal.of_object()
+    fs_plg.set_str("name", JsVal.of_str("StubFs"))
+    fs_plg.set_str("apply", mk_cb("fs_plugin_apply", entries))
+    var _f1 = ctx.plugin(fs_plg, JsVal.of_undefined())
+    drain_microtasks()
+
+    var pr_plg = JsVal.of_object()
+    pr_plg.set_str("name", JsVal.of_str("SessionProjectionRegistry"))
+    pr_plg.set_str("apply", mk_cb("proj_plugin_apply", JsVal.of_undefined()))
+    var _f2 = ctx.plugin(pr_plg, JsVal.of_undefined())
+    drain_microtasks()
+
+    var sp_cfg = JsVal.of_object()
+    sp_cfg.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+    var _f3 = ctx.plugin(js_system_prompt_ctor(), sp_cfg)
+    drain_microtasks()
+
+    var wd_cfg = JsVal.of_object()
+    wd_cfg.set_str("defaultDirectory", JsVal.of_str(default_dir))
+    var _f4 = ctx.plugin(WorkingDirectoryService.ctor(), wd_cfg)
+    drain_microtasks()
+}
+
+fn make_session(id Str, has_cwd bool, cwd Str) JsVal {
+    var sid = session_id(id)
+    var hdr = JsVal.of_object()
+    hdr.set_str("version", JsVal.of_int(SESSION_FORMAT_VERSION))
+    hdr.set_str("id", JsVal.of_str(sid.clone()))
+    hdr.set_str("createdAt", JsVal.of_int(0))
+    hdr.set_str("isSeeded", JsVal.of_bool(false))
+    if has_cwd {
+        hdr.set_str("cwd", JsVal.of_str(cwd))
+    }
+    return Session.create(sid, JsVal.of_undefined(), hdr, JsVal.of_undefined(), JsVal.of_undefined()).js_val
+}
+
+fn make_agent(session JsVal, inject_cb JsVal, active_box JsVal) JsVal {
+    var fiber = JsVal.of_object()
+    fiber.set_str("assertActive", mk_cb("assert_active", active_box))
+    var actx = JsVal.of_object()
+    actx.set_str("fiber", fiber)
+    var ag = JsVal.of_object()
+    ag.set_str("session", session)
+    ag.set_str("ctx", actx)
+    ag.set_str("inject", inject_cb)
+    return ag
+}
+
+fn find_ctx_entry(assembly JsVal, target_name Str) JsVal {
+    var contexts = gp(assembly, "contexts")
+    var i = 0
+    while i < contexts.arr_len() {
+        var entry = contexts.arr_get(i)
+        var nm = gp(entry.share(), "name")
+        if nm.tag() == TAG_STR && nm.as_str() == target_name {
+            return entry
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn case_1_v01_defaults_validation_and_get() void {
+    var c = "case_1_v01_defaults_validation_and_get"
+    var cause_obj = JsVal.of_object()
+    cause_obj.set_str("id", JsVal.of_int(7))
+    var opts = JsVal.of_object()
+    opts.set_str("cause", cause_obj)
+    var err = WorkingDirectoryError.create("missing", "WORKING_DIRECTORY_NOT_FOUND", opts).js_val
+
+    var c_bad = Context.new()
+    var rel_rejected = false
+    try {
+        var empty_e = JsVal.of_object()
+        var fs_plg = JsVal.of_object()
+        fs_plg.set_str("name", JsVal.of_str("StubFs"))
+        fs_plg.set_str("apply", mk_cb("fs_plugin_apply", empty_e))
+        var _f1 = c_bad.plugin(fs_plg, JsVal.of_undefined())
+        drain_microtasks()
+        var pr_plg = JsVal.of_object()
+        pr_plg.set_str("name", JsVal.of_str("SessionProjectionRegistry"))
+        pr_plg.set_str("apply", mk_cb("proj_plugin_apply", JsVal.of_undefined()))
+        var _f2 = c_bad.plugin(pr_plg, JsVal.of_undefined())
+        drain_microtasks()
+        var sp_cfg = JsVal.of_object()
+        sp_cfg.set_str("includeHarnessIdentity", JsVal.of_bool(false))
+        var _f3 = c_bad.plugin(js_system_prompt_ctor(), sp_cfg)
+        drain_microtasks()
+        var wd_cfg = JsVal.of_object()
+        wd_cfg.set_str("defaultDirectory", JsVal.of_str("relative/path"))
+        var pf = c_bad.plugin(WorkingDirectoryService.ctor(), wd_cfg)
+        var pf_p = pf.await_settled()
+        drain_microtasks()
+        if is_rejected(pf_p) {
+            rel_rejected = true
+        }
+    } catch _m {
+        rel_rejected = true
+    }
+    var has_svc_bad = c_bad.get_prop("workingDirectory").tag() != TAG_UNDEFINED
+    dispose_fiber(c_bad.fiber().js_val)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("name", gp(err.share(), "name"))
+    f1.set_str("code", gp(err.share(), "code"))
+    f1.set_str("causeId", gp(gp(err, "cause"), "id"))
+    f1.set_str("relRejected", JsVal.of_bool(rel_rejected))
+    f1.set_str("hasSvcAfterBad", JsVal.of_bool(has_svc_bad))
+    emit_trace(c, 1, "error_and_config_validation", f1)
+
+    var ctx = Context.new()
+    var entries = JsVal.of_object()
+    entries.set_str("/proj", JsVal.of_str("directory"))
+    mount_core(ctx, entries, "/fallback")
+    var wd = ctx.get_prop("workingDirectory")
+    var projs = ctx.get_prop("sessionProjections")
+    var s_with = make_session("wd-with", true, "/proj")
+    var s_without = make_session("wd-without", false, "")
+    var ch_pl = JsVal.of_object()
+    ch_pl.set_str("cwd", JsVal.of_str("/moved"))
+    var _ap = call_2(gp(s_with.share(), "append"), s_with.share(), JsVal.of_str("working-directory/change"), ch_pl)
+    var evs = call_0(gp(s_with.share(), "snapshotEvents"), s_with.share())
+    var s_id = gp(s_with.share(), "id").as_str()
+    var s_hdr = gp(s_with.share(), "header")
+    var replayed = Session.create(s_id, evs, s_hdr.share(), JsVal.of_undefined(), JsVal.of_undefined()).js_val
+    var wire = call_2(gp(projs.share(), "viewCheckpoint"), projs, replayed.share(), JsVal.of_str("summary"))
+    var w_wd = gp(wire, "workingDirectory")
+    var w_val = JsVal.of_null()
+    if w_wd.tag() != TAG_UNDEFINED && w_wd.tag() != TAG_NULL {
+        var vv = gp(w_wd, "val")
+        if vv.tag() != TAG_UNDEFINED { w_val = vv }
+    }
+
+    var get_fn = gp(wd.share(), "get")
+    var f2 = JsVal.of_object()
+    f2.set_str("withDir", call_1(get_fn.share(), wd.share(), s_with))
+    f2.set_str("withoutDir", call_1(get_fn.share(), wd.share(), s_without))
+    f2.set_str("replayedDir", call_1(get_fn, wd, replayed))
+    f2.set_str("wireVal", w_val)
+    f2.set_str("originCwd", gp(s_hdr, "cwd"))
+    emit_trace(c, 2, "get_and_replay", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_set_serialize_and_notices() void {
+    var c = "case_2_v02_set_serialize_and_notices"
+    var entries = JsVal.of_object()
+    entries.set_str("/proj", JsVal.of_str("directory"))
+    entries.set_str("/proj/sub", JsVal.of_str("directory"))
+    entries.set_str("/proj/file.txt", JsVal.of_str("file"))
+    entries.set_str("/proj/warned", JsVal.of_str("directory"))
+
+    var ctx = Context.new()
+    mount_core(ctx, entries, "/fallback")
+    var wd = ctx.get_prop("workingDirectory")
+    var set_fn = gp(wd.share(), "set")
+    var get_fn = gp(wd.share(), "get")
+
+    var notices = JsVal.of_array()
+    var active_box = JsVal.of_object()
+    active_box.set_str("active", JsVal.of_bool(true))
+    var s = make_session("wd-set", true, "/proj")
+    var agent = make_agent(s.share(), mk_cb("collect_notice", notices.share()), active_box.share())
+
+    var first = await_promise(call_2(set_fn.share(), wd.share(), agent.share(), JsVal.of_str("sub")))
+    var noop = await_promise(call_2(set_fn.share(), wd.share(), agent.share(), JsVal.of_str("/proj/sub")))
+    var after_set = call_1(get_fn.share(), wd.share(), s.share())
+
+    var empty_p = call_2(set_fn.share(), wd.share(), agent.share(), JsVal.of_str(""))
+    var empty_err = err_info(await_promise(empty_p))
+    var file_p = call_2(set_fn.share(), wd.share(), agent, JsVal.of_str("file.txt"))
+    var file_err = err_info(await_promise(file_p))
+
+    var first_notice = ""
+    if notices.arr_len() > 0 { first_notice = notices.arr_get(0).as_str() }
+    var f1 = JsVal.of_object()
+    f1.set_str("first", first)
+    f1.set_str("noop", noop)
+    f1.set_str("afterSet", after_set)
+    f1.set_str("noticeCount", JsVal.of_int(notices.arr_len()))
+    f1.set_str("firstNotice", JsVal.of_str(first_notice))
+    f1.set_str("emptyErr", empty_err)
+    f1.set_str("fileErr", file_err)
+    emit_trace(c, 1, "set_relative_noop_and_errors", f1)
+
+    var warned = JsVal.of_array()
+    var logger = ctx.get_prop("logger")
+    var orig_warn = gp(logger.share(), "warn")
+    var _sw1 = proxy_set(logger.share(), JsKey.str("warn"), mk_cb("capture_warn", warned.share()), logger.share())
+    var bad_agent = make_agent(s.share(), mk_cb("throw_inject", JsVal.of_undefined()), active_box)
+    var committed = await_promise(call_2(set_fn, wd.share(), bad_agent, JsVal.of_str("/proj/warned")))
+    var _sw2 = proxy_set(logger.share(), JsKey.str("warn"), orig_warn, logger)
+
+    var has_committed = false
+    if warned.arr_len() > 0 {
+        has_committed = str_contains(warned.arr_get(0).as_str(), "\"/proj/warned\"")
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("committed", committed)
+    f2.set_str("currentAfterWarn", call_1(get_fn, wd, s))
+    f2.set_str("warnCount", JsVal.of_int(warned.arr_len()))
+    f2.set_str("warnHasCommitted", JsVal.of_bool(has_committed))
+    emit_trace(c, 2, "notice_failure_warns_without_revert", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_ensure_recovery_and_waterfall() void {
+    var c = "case_3_v03_ensure_recovery_and_waterfall"
+    var entries = JsVal.of_object()
+    entries.set_str("/proj", JsVal.of_str("directory"))
+    entries.set_str("/proj/temp", JsVal.of_str("directory"))
+
+    var ctx = Context.new()
+    mount_core(ctx, entries.share(), "/fallback")
+    var wd = ctx.get_prop("workingDirectory")
+    var ensure_fn = gp(wd.share(), "ensure")
+    var set_fn = gp(wd.share(), "set")
+    var get_fn = gp(wd.share(), "get")
+
+    var notices = JsVal.of_array()
+    var active_box = JsVal.of_object()
+    active_box.set_str("active", JsVal.of_bool(true))
+    var s = make_session("wd-ensure", true, "/proj")
+    var agent = make_agent(s.share(), mk_cb("collect_raw_notice", notices.share()), active_box)
+
+    var initial = await_promise(call_1(ensure_fn.share(), wd.share(), agent.share()))
+    var evs = call_0(gp(s.share(), "snapshotEvents"), s.share())
+    var init_evs = 0
+    var i = 0
+    while i < evs.arr_len() {
+        var ty = gp(evs.arr_get(i), "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "working-directory/change" {
+            init_evs = init_evs + 1
+        }
+        i = i + 1
+    }
+    var _s1 = await_promise(call_2(set_fn.share(), wd.share(), agent.share(), JsVal.of_str("/proj/temp")))
+    entries.set_str("/proj/temp", JsVal.of_undefined())
+    var recovered = await_promise(call_1(ensure_fn.share(), wd.share(), agent.share()))
+
+    var last_notice = ""
+    if notices.arr_len() > 0 { last_notice = notices.arr_get(notices.arr_len() - 1).as_str() }
+    var f1 = JsVal.of_object()
+    f1.set_str("initial", initial)
+    f1.set_str("initialEvents", JsVal.of_int(init_evs))
+    f1.set_str("recovered", recovered)
+    f1.set_str("lastNotice", JsVal.of_str(last_notice))
+    emit_trace(c, 1, "ensure_init_and_recovery", f1)
+
+    entries.set_str("/proj", JsVal.of_undefined())
+    var unavail_err = err_info(await_promise(call_1(ensure_fn, wd.share(), agent.share())))
+    entries.set_str("/proj", JsVal.of_str("directory"))
+    entries.set_str("/proj/blocked", JsVal.of_str("directory"))
+    var _on = call_2(gp(ctx.js_val.share(), "on"), ctx.js_val.share(), JsVal.of_str("working-directory/access"), mk_cb("block_listener", JsVal.of_undefined()))
+    var blocked_rej = is_rejected(call_2(set_fn, wd.share(), agent, JsVal.of_str("/proj/blocked")))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("unavailErr", unavail_err)
+    f2.set_str("blockedRejected", JsVal.of_bool(blocked_rej))
+    f2.set_str("unchangedDir", call_1(get_fn, wd, s))
+    emit_trace(c, 2, "unavailable_and_waterfall_reject", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_system_prompt_cancel_and_dispose() void {
+    var c = "case_4_v04_system_prompt_cancel_and_dispose"
+    var entries = JsVal.of_object()
+    entries.set_str("/proj", JsVal.of_str("directory"))
+    entries.set_str("/proj/gone", JsVal.of_str("directory"))
+
+    var ctx = Context.new()
+    mount_core(ctx, entries.share(), "/fallback")
+    var wd = ctx.get_prop("workingDirectory")
+    var sp = ctx.get_prop("systemPrompt")
+    var asm_fn = gp(sp.share(), "assemble")
+    var set_fn = gp(wd.share(), "set")
+    var ensure_fn = gp(wd.share(), "ensure")
+    var get_fn = gp(wd.share(), "get")
+
+    var active_box = JsVal.of_object()
+    active_box.set_str("active", JsVal.of_bool(true))
+    var s = make_session("wd-sp", true, "/proj")
+    var agent = make_agent(s.share(), mk_cb("noop_inject", JsVal.of_undefined()), active_box.share())
+    var _s1 = await_promise(call_2(set_fn.share(), wd.share(), agent.share(), JsVal.of_str("/proj/gone")))
+    entries.set_str("/proj/gone", JsVal.of_undefined())
+
+    var agentless_asm = await_promise(call_0(asm_fn.share(), sp.share()))
+    var al_entry = find_ctx_entry(agentless_asm, "working-directory:current")
+    var al_text = ""
+    if al_entry.tag() != TAG_UNDEFINED {
+        var tv = gp(al_entry, "text")
+        if tv.tag() == TAG_STR { al_text = tv.as_str() }
+    }
+    var asm_in = JsVal.of_object()
+    asm_in.set_str("agent", agent.share())
+    var asm = await_promise(call_1(asm_fn, sp, asm_in))
+    var wd_entry = find_ctx_entry(asm, "working-directory:current")
+    var e_text = ""
+    var e_interp = true
+    if wd_entry.tag() != TAG_UNDEFINED {
+        var tv2 = gp(wd_entry.share(), "text")
+        if tv2.tag() == TAG_STR { e_text = tv2.as_str() }
+        var iv = gp(wd_entry, "interpolate")
+        e_interp = iv.as_bool()
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("agentlessText", JsVal.of_str(al_text))
+    f1.set_str("entryText", JsVal.of_str(e_text))
+    f1.set_str("entryInterpolate", JsVal.of_bool(e_interp))
+    f1.set_str("dirAfterAssemble", call_1(get_fn, wd.share(), s))
+    emit_trace(c, 1, "assemble_recovery_and_context", f1)
+
+    var ac = create_abort_controller()
+    var _ab = call_1(gp(ac.share(), "abort"), ac.share(), JsVal.of_str("cancelled"))
+    var cancel_rej = is_rejected(call_3(set_fn.share(), wd.share(), agent.share(), JsVal.of_str("/proj"), gp(ac, "signal")))
+    active_box.set_str("active", JsVal.of_bool(false))
+    var inactive_rej = is_rejected(call_2(set_fn, wd.share(), agent.share(), JsVal.of_str("/proj")))
+    dispose_fiber(ctx.fiber().js_val)
+    active_box.set_str("active", JsVal.of_bool(true))
+    var disposed_err = err_info(await_promise(call_1(ensure_fn, wd, agent)))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("cancelRejected", JsVal.of_bool(cancel_rej))
+    f2.set_str("inactiveRejected", JsVal.of_bool(inactive_rej))
+    f2.set_str("disposedErr", disposed_err)
+    emit_trace(c, 2, "cancel_inactive_and_dispose", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_defaults_validation_and_get()
+    case_2_v02_set_serialize_and_notices()
+    case_3_v03_ensure_recovery_and_waterfall()
+    case_4_v04_system_prompt_cancel_and_dispose()
+    print("ALL_SPEC_PASS|4")
+}

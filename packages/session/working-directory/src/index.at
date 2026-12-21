@@ -1,0 +1,916 @@
+// Pure Auto `@deepseek-ai/dsh-working-directory` service mirrored from
+// `packages/session/working-directory/src/index.ts`
+// (blob 6ef5ce027947a3f0dc5e989ab88afdbd483da5cc) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host `process.cwd()` fallback is abstracted through deterministic injectable
+// `working_directory_set_cwd(cwd)` state, and `node:path.isAbsolute` is implemented
+// in pure Auto (POSIX `/` and Win32 drive/UNC), documented in `index.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.promise_all
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_timeout.index.abort_signal_any
+use dsh_timeout.index.create_abort_controller
+use dsh_llm.index.create_user_message
+
+pub use error.WorkingDirectoryError
+pub use error.WorkingDirectoryErrorCode
+pub use error.is_working_directory_error
+pub use error.js_working_directory_error_ctor
+pub use error.js_working_directory_error_proto
+pub use error.working_directory_error_codes
+pub use error.working_directory_error_create
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+
+// Injectable process cwd fallback (boxed to satisfy borrowed-Str A2R codegen).
+var _wd_cwd_box List<Str> = List<Str>.new()
+var _wd_state_sym_box List<JsSymbol> = List<JsSymbol>.new()
+var _wd_ctor_box List<JsVal> = List<JsVal>.new()
+var _wd_cfg_schema_box List<Schema> = List<Schema>.new()
+
+/// Override the injectable fallback `process.cwd()` used when `config.defaultDirectory` is omitted.
+pub fn working_directory_set_cwd(cwd Str) void {
+    _wd_cwd_box = List<Str>.new()
+    var owned = cwd.clone()
+    _wd_cwd_box.push(owned.move)
+}
+
+fn wd_get_cwd() Str {
+    if _wd_cwd_box.len() > 0 {
+        return _wd_cwd_box.get(0).clone()
+    }
+    return "/"
+}
+
+fn wd_state_sym() JsSymbol {
+    if _wd_state_sym_box.len() == 0 {
+        var s = JsSymbol.unique("dsh.workingDirectory.state")
+        _wd_state_sym_box.push(s.move)
+    }
+    return JsSymbol {
+        id: _wd_state_sym_box.get(0).id,
+        desc: _wd_state_sym_box.get(0).desc.clone(),
+        is_global: _wd_state_sym_box.get(0).is_global,
+        global_key: _wd_state_sym_box.get(0).global_key.clone()
+    }
+}
+
+fn wd_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wd_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn wd_call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn wd_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn wd_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn wd_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn wd_is_ascii_alpha(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn wd_is_absolute(p Str) bool {
+    var n = p.len()
+    if n == 0 {
+        return false
+    }
+    var c0 = p.char_at(0).to_codepoint()
+    if c0 == 47 || c0 == 92 {
+        return true
+    }
+    if n >= 3 && wd_is_ascii_alpha(c0) && p.char_at(1).to_codepoint() == 58 {
+        var c2 = p.char_at(2).to_codepoint()
+        if c2 == 92 || c2 == 47 {
+            return true
+        }
+    }
+    return false
+}
+
+fn wd_err_to_str(err JsVal) Str {
+    var msg = wd_gp(err.share(), "message")
+    if msg.tag() == TAG_STR {
+        var nm = wd_gp(err, "name")
+        if nm.tag() == TAG_STR && nm.as_str().len() > 0 {
+            return nm.as_str() + ": " + msg.as_str()
+        }
+        return msg.as_str()
+    }
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    return "[error]"
+}
+
+fn wd_get_state(self_obj JsVal) JsVal {
+    return proxy_get(self_obj.share(), JsKey.sym(wd_state_sym()), self_obj)
+}
+
+/// Build the Schemastery config schema (`WorkingDirectoryService.Config`).
+pub fn working_directory_config_schema() Schema {
+    if _wd_cfg_schema_box.len() == 0 {
+        var fields = JsVal.of_object()
+        fields.set_str("defaultDirectory", schema_string().raw.share())
+        var cfg_s = schema_object(fields)
+        var std_obj = JsVal.of_object()
+        std_obj.set_str("version", JsVal.of_int(1))
+        std_obj.set_str("vendor", JsVal.of_str("schemastery"))
+        std_obj.set_str("validate", wd_mk_cb("config_validate", JsVal.of_undefined()))
+        cfg_s.raw.set_str("~standard", std_obj)
+        _wd_cfg_schema_box.push(cfg_s.move)
+    }
+    return Schema {
+        raw: _wd_cfg_schema_box.get(0).raw.share(),
+        uid_val: _wd_cfg_schema_box.get(0).uid_val
+    }
+}
+
+fn wd_make_directory_schema() JsVal {
+    var schema = JsVal.of_object()
+    schema.set_str("parse", wd_mk_cb("dir_schema_parse", JsVal.of_undefined()))
+    schema.set_str("safeParse", wd_mk_cb("dir_schema_safe_parse", JsVal.of_undefined()))
+    return schema
+}
+
+fn wd_get(st JsVal, session JsVal) Str {
+    var handle = wd_gp(st.share(), "handle")
+    if handle.tag() != TAG_UNDEFINED && handle.tag() != TAG_NULL {
+        var val = wd_call_1(wd_gp(handle.share(), "stateOf"), handle, session)
+        if val.tag() == TAG_STR {
+            return val.as_str()
+        }
+    }
+    return wd_gp(st, "defaultDirectory").as_str()
+}
+
+fn wd_context_text(st JsVal, session JsVal) Str {
+    return "Current working directory: " + js_json_stringify(JsVal.of_str(wd_get(st, session))) + "."
+}
+
+fn wd_assert_active(agent JsVal) void {
+    var a_ctx = wd_gp(agent, "ctx")
+    var fiber = wd_gp(a_ctx, "fiber")
+    var assert_fn = wd_gp(fiber.share(), "assertActive")
+    var _r = wd_call_0(assert_fn, fiber)
+}
+
+fn wd_throw_if_aborted(signal JsVal) void {
+    var t_fn = wd_gp(signal.share(), "throwIfAborted")
+    var _r = wd_call_0(t_fn, signal)
+}
+
+fn wd_pending_find(pending JsVal, cid int) int {
+    var i = 0
+    while i < pending.arr_len() {
+        var entry = pending.arr_get(i)
+        if wd_gp(entry, "cid").as_int() == cid {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn wd_pending_get(pending JsVal, cid int) JsVal {
+    var idx = wd_pending_find(pending.share(), cid)
+    if idx >= 0 {
+        return wd_gp(pending.arr_get(idx), "promise")
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn wd_pending_set(pending JsVal, cid int, p JsVal) void {
+    var idx = wd_pending_find(pending.share(), cid)
+    if idx >= 0 {
+        pending.arr_get(idx).set_str("promise", p)
+        return
+    }
+    var rec = JsVal.of_object()
+    rec.set_str("cid", JsVal.of_int(cid))
+    rec.set_str("promise", p)
+    pending.arr_push(rec)
+}
+
+fn wd_commit(st JsVal, agent JsVal, directory Str, recovered bool, signal JsVal) void {
+    wd_throw_if_aborted(signal)
+    wd_assert_active(agent.share())
+    var session = wd_gp(agent.share(), "session")
+    var previous = wd_get(st.share(), session.share())
+    if previous == directory {
+        return
+    }
+    var payload = JsVal.of_object()
+    payload.set_str("cwd", JsVal.of_str(directory.clone()))
+    var _ap = wd_call_2(wd_gp(session.share(), "append"), session, JsVal.of_str("working-directory/change"), payload)
+
+    var text = ""
+    if recovered {
+        text = "The working directory " + js_json_stringify(JsVal.of_str(previous)) + " is unavailable. The working directory is now " + js_json_stringify(JsVal.of_str(directory.clone())) + "."
+    } else {
+        text = "The working directory changed from " + js_json_stringify(JsVal.of_str(previous)) + " to " + js_json_stringify(JsVal.of_str(directory.clone())) + "."
+    }
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array()
+    content.arr_push(blk)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("working-directory"))
+    var msg_in = JsVal.of_object()
+    msg_in.set_str("content", content)
+    msg_in.set_str("source", src)
+    var notice = create_user_message(msg_in)
+
+    var failed = false
+    var err_val = JsVal.of_undefined()
+    try {
+        var _ir = wd_call_1(wd_gp(agent.share(), "inject"), agent, notice)
+    } catch m {
+        failed = true
+        err_val = take_thrown_val(m)
+    }
+    if failed {
+        var ctx_js = wd_gp(st, "ctx")
+        var logger = wd_gp(ctx_js, "logger")
+        var warn_fn = wd_gp(logger.share(), "warn")
+        var warn_msg = "working-directory: committed " + js_json_stringify(JsVal.of_str(directory)) + ", but could not queue its notice: " + wd_err_to_str(err_val)
+        var _wr = wd_call_1(warn_fn, logger, JsVal.of_str(warn_msg))
+    }
+}
+
+fn wd_directory(st JsVal, path Str, cwd Str, signal JsVal, missing_msg Str, missing_code Str) JsVal {
+    var ctx_js = wd_gp(st.share(), "ctx")
+    var fs = wd_gp(ctx_js, "fs")
+    var res_opts = JsVal.of_object()
+    res_opts.set_str("cwd", JsVal.of_str(cwd))
+    res_opts.set_str("signal", signal.share())
+    var resolve_p = wd_call_2(wd_gp(fs.share(), "resolve"), fs.share(), JsVal.of_str(path), res_opts)
+
+    var s1 = JsVal.of_object()
+    s1.set_str("fs", fs)
+    s1.set_str("signal", signal)
+    s1.set_str("missingMsg", JsVal.of_str(missing_msg))
+    s1.set_str("missingCode", JsVal.of_str(missing_code))
+    return promise_then(promise_resolve(resolve_p), wd_mk_cb("dir_after_resolve", s1), JsVal.of_undefined())
+}
+
+fn wd_serialize(st JsVal, agent JsVal, signal JsVal, action_cb JsVal) JsVal {
+    var session = wd_gp(agent.share(), "session")
+    var cid = session.container_id()
+    var life_sig = wd_gp(wd_gp(st.share(), "lifecycle"), "signal")
+    var control = life_sig.share()
+    if signal.tag() != TAG_UNDEFINED && signal.tag() != TAG_NULL {
+        var sigs = List<JsVal>.new()
+        sigs.push(life_sig)
+        sigs.push(signal)
+        control = abort_signal_any(sigs)
+    }
+
+    var pending = wd_gp(st.share(), "pending")
+    var ops = wd_gp(st, "operations")
+    var prev = wd_pending_get(pending.share(), cid)
+
+    var run_state = JsVal.of_object()
+    run_state.set_str("control", control)
+    run_state.set_str("agent", agent)
+    run_state.set_str("action", action_cb)
+    var operation = promise_then(prev, wd_mk_cb("ser_run", run_state), JsVal.of_undefined())
+
+    var op_box = JsVal.of_object()
+    op_box.set_str("p", JsVal.of_undefined())
+    ops.arr_push(op_box.share())
+    var fin_state = JsVal.of_object()
+    fin_state.set_str("ops", ops)
+    fin_state.set_str("box", op_box.share())
+    var settled = promise_finally(operation, wd_mk_cb("ser_finally", fin_state))
+    op_box.set_str("p", settled.share())
+
+    var swallow = wd_mk_cb("noop_undef", JsVal.of_undefined())
+    wd_pending_set(pending, cid, promise_then(settled.share(), swallow.share(), swallow))
+    return settled
+}
+
+fn wd_run_waterfall(st JsVal, agent JsVal, path_val JsVal, control JsVal, next_cb JsVal) JsVal {
+    var ctx_js = wd_gp(st, "ctx")
+    var req = JsVal.of_object()
+    req.set_str("agent", agent)
+    req.set_str("path", path_val)
+    req.set_str("signal", control)
+    return wd_call_3(
+        wd_gp(ctx_js.share(), "waterfall"),
+        ctx_js,
+        JsVal.of_str("working-directory/access"),
+        req,
+        next_cb
+    )
+}
+
+fn wd_ensure(st JsVal, agent JsVal, signal JsVal) JsVal {
+    var act_state = JsVal.of_object()
+    act_state.set_str("st", st.share())
+    act_state.set_str("agent", agent.share())
+    return wd_serialize(st, agent, signal, wd_mk_cb("ensure_action", act_state))
+}
+
+fn wd_set(st JsVal, agent JsVal, path JsVal, signal JsVal) JsVal {
+    var act_state = JsVal.of_object()
+    act_state.set_str("st", st.share())
+    act_state.set_str("agent", agent.share())
+    act_state.set_str("path", path)
+    return wd_serialize(st, agent, signal, wd_mk_cb("set_action", act_state))
+}
+
+fn wd_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ctor" {
+        var ctx_js = wd_arg(args, 0)
+        var config = wd_arg(args, 1)
+        var rid = 0
+        var refl = wd_gp(ctx_js.share(), "reflect")
+        if refl.tag() != TAG_UNDEFINED && refl.tag() != TAG_NULL {
+            var rv = wd_gp(refl, "_root_id")
+            if rv.tag() == TAG_INT {
+                rid = rv.as_int()
+            }
+        }
+        var self_obj = Service.construct(this_arg, Context { js_val: ctx_js.share(), root_id: rid }, JsVal.of_str("workingDirectory"))
+
+        var dir_v = wd_gp(config, "defaultDirectory")
+        var dir = ""
+        if dir_v.tag() == TAG_STR {
+            dir = dir_v.as_str()
+        } else {
+            dir = wd_get_cwd()
+        }
+        if !wd_is_absolute(dir.clone()) {
+            throw_plain_error("Error", "working-directory: defaultDirectory must be absolute")
+            return self_obj
+        }
+
+        var st = JsVal.of_object()
+        st.set_str("ctx", ctx_js)
+        st.set_str("defaultDirectory", JsVal.of_str(dir.clone()))
+        st.set_str("pending", JsVal.of_array())
+        st.set_str("operations", JsVal.of_array())
+        st.set_str("lifecycle", create_abort_controller())
+        st.set_str("handle", JsVal.of_undefined())
+
+        var _st = define_property(self_obj.share(), JsKey.sym(wd_state_sym()), st)
+        self_obj.set_str("defaultDirectory", JsVal.of_str(dir))
+        return self_obj
+    }
+    if op == "config_validate" {
+        var input = wd_arg(args, 0)
+        var sr = _wd_cfg_schema_box.get(0).standard().validate(input)
+        var res = JsVal.of_object()
+        if sr.ok {
+            res.set_str("value", sr.value.share())
+            return res
+        }
+        var issues = JsVal.of_array()
+        var issue = JsVal.of_object()
+        issue.set_str("message", JsVal.of_str(sr.issue_message(0)))
+        if sr.issue_has_path(0) {
+            issue.set_str("path", sr.issue_path_ref(0))
+        }
+        issues.arr_push(issue)
+        res.set_str("issues", issues)
+        return res
+    }
+    if op == "service_init" {
+        var st = wd_get_state(this_arg)
+        var ctx_js = wd_gp(st.share(), "ctx")
+        var projs = wd_gp(ctx_js, "sessionProjections")
+        var dir_schema = wd_make_directory_schema()
+        var wire = JsVal.of_object()
+        wire.set_str("viewSchema", dir_schema.share())
+        wire.set_str("view", wd_mk_cb("proj_wire_view", JsVal.of_undefined()))
+        var def = JsVal.of_object()
+        def.set_str("key", JsVal.of_str("workingDirectory"))
+        def.set_str("stateVersion", JsVal.of_int(1))
+        def.set_str("stateSchema", dir_schema)
+        def.set_str("init", wd_mk_cb("proj_init", JsVal.of_undefined()))
+        def.set_str("apply", wd_mk_cb("proj_apply", JsVal.of_undefined()))
+        def.set_str("wire", wire)
+        var reg_p = wd_call_1(wd_gp(projs.share(), "register"), projs, def)
+        return promise_then(promise_resolve(reg_p), wd_mk_cb("after_proj_reg", st), JsVal.of_undefined())
+    }
+    if op == "after_proj_reg" {
+        var handle = wd_arg(args, 0)
+        state.set_str("handle", handle)
+        var ctx_js = wd_gp(state.share(), "ctx")
+        var sp = wd_gp(ctx_js.share(), "systemPrompt")
+        var order = wd_call_1(wd_gp(sp.share(), "getContextOrder"), sp.share(), JsVal.of_str("WORKING_DIRECTORY"))
+        var entry = JsVal.of_object()
+        entry.set_str("name", JsVal.of_str("working-directory:current"))
+        entry.set_str("order", order)
+        entry.set_str("required", JsVal.of_bool(true))
+        entry.set_str("interpolate", JsVal.of_bool(false))
+        entry.set_str("text", wd_mk_cb("context_text", state.share()))
+        var _cr = wd_call_1(wd_gp(sp.share(), "context"), sp, entry)
+
+        var on_opts = JsVal.of_object()
+        on_opts.set_str("prepend", JsVal.of_bool(true))
+        var _or = wd_call_3(
+            wd_gp(ctx_js.share(), "on"),
+            ctx_js.share(),
+            JsVal.of_str("system-prompt/assemble"),
+            wd_mk_cb("on_assemble", state.share()),
+            on_opts
+        )
+        var _er = wd_call_1(wd_gp(ctx_js.share(), "effect"), ctx_js, wd_mk_cb("service_effect", state))
+        return JsVal.of_undefined()
+    }
+    if op == "context_text" {
+        var cctx = wd_arg(args, 0)
+        var agent = wd_gp(cctx, "agent")
+        if agent.tag() == TAG_UNDEFINED || agent.tag() == TAG_NULL {
+            return JsVal.of_str("")
+        }
+        return JsVal.of_str(wd_context_text(state, wd_gp(agent, "session")))
+    }
+    if op == "on_assemble" {
+        var _asm = wd_arg(args, 0)
+        var cctx = wd_arg(args, 1)
+        var next_fn = wd_arg(args, 2)
+        var agent = wd_gp(cctx.share(), "agent")
+        if agent.tag() == TAG_UNDEFINED || agent.tag() == TAG_NULL {
+            return wd_call_0(next_fn, JsVal.of_undefined())
+        }
+        var sig = wd_gp(cctx, "signal")
+        var ensure_p = wd_ensure(state.share(), agent.share(), sig)
+        var n_st = JsVal.of_object()
+        n_st.set_str("st", state)
+        n_st.set_str("agent", agent)
+        n_st.set_str("next", next_fn)
+        return promise_then(promise_resolve(ensure_p), wd_mk_cb("assemble_after_ensure", n_st), JsVal.of_undefined())
+    }
+    if op == "assemble_after_ensure" {
+        var next_fn = wd_gp(state.share(), "next")
+        var next_p = wd_call_0(next_fn, JsVal.of_undefined())
+        var f_st = JsVal.of_object()
+        f_st.set_str("st", wd_gp(state.share(), "st"))
+        f_st.set_str("agent", wd_gp(state, "agent"))
+        return promise_then(promise_resolve(next_p), wd_mk_cb("assemble_after_next", f_st), JsVal.of_undefined())
+    }
+    if op == "assemble_after_next" {
+        var assembly = wd_arg(args, 0)
+        var st = wd_gp(state.share(), "st")
+        var agent = wd_gp(state, "agent")
+        var failed = false
+        var err_val = JsVal.of_undefined()
+        try {
+            wd_throw_if_aborted(wd_gp(wd_gp(st.share(), "lifecycle"), "signal"))
+        } catch m {
+            failed = true
+            err_val = take_thrown_val(m)
+        }
+        if failed {
+            return promise_reject(err_val)
+        }
+        var text = wd_context_text(st, wd_gp(agent, "session"))
+        var contexts = wd_gp(assembly.share(), "contexts")
+        var found = false
+        var i = 0
+        while i < contexts.arr_len() {
+            var ce = contexts.arr_get(i)
+            var nm = wd_gp(ce.share(), "name")
+            if nm.tag() == TAG_STR && nm.as_str() == "working-directory:current" {
+                ce.set_str("text", JsVal.of_str(text.clone()))
+                ce.set_str("interpolate", JsVal.of_bool(false))
+                found = true
+                break
+            }
+            i = i + 1
+        }
+        if !found {
+            var added = JsVal.of_object()
+            added.set_str("name", JsVal.of_str("working-directory:current"))
+            added.set_str("text", JsVal.of_str(text))
+            added.set_str("interpolate", JsVal.of_bool(false))
+            var next_ctxs = JsVal.of_array()
+            next_ctxs.arr_push(added)
+            var j = 0
+            while j < contexts.arr_len() {
+                next_ctxs.arr_push(contexts.arr_get(j))
+                j = j + 1
+            }
+            assembly.set_str("contexts", next_ctxs)
+        }
+        return assembly
+    }
+    if op == "service_effect" {
+        return wd_mk_cb("service_dispose", state)
+    }
+    if op == "service_dispose" {
+        var life = wd_gp(state.share(), "lifecycle")
+        var reason = working_directory_error_create(
+            "working-directory service disposed",
+            "WORKING_DIRECTORY_UNAVAILABLE",
+            JsVal.of_undefined()
+        )
+        var _ab = wd_call_1(wd_gp(life.share(), "abort"), life, reason)
+        var ops = wd_gp(state, "operations")
+        var settled_list = JsVal.of_array()
+        var i = 0
+        while i < ops.arr_len() {
+            var p = wd_gp(ops.arr_get(i), "p")
+            var swallow = wd_mk_cb("noop_undef", JsVal.of_undefined())
+            settled_list.arr_push(promise_then(promise_resolve(p), swallow.share(), swallow))
+            i = i + 1
+        }
+        return promise_all(settled_list)
+    }
+    if op == "dir_schema_parse" {
+        var v = wd_arg(args, 0)
+        if v.tag() == TAG_NULL || (v.tag() == TAG_STR && v.as_str().len() > 0 && wd_is_absolute(v.as_str())) {
+            return v
+        }
+        throw_plain_error("Error", "invalid workingDirectory projection state")
+        return JsVal.of_undefined()
+    }
+    if op == "dir_schema_safe_parse" {
+        var v = wd_arg(args, 0)
+        var res = JsVal.of_object()
+        if v.tag() == TAG_NULL || (v.tag() == TAG_STR && v.as_str().len() > 0 && wd_is_absolute(v.as_str())) {
+            res.set_str("success", JsVal.of_bool(true))
+            res.set_str("data", v)
+        } else {
+            res.set_str("success", JsVal.of_bool(false))
+            var err = JsVal.of_object()
+            err.set_str("message", JsVal.of_str("invalid workingDirectory projection state"))
+            res.set_str("error", err)
+        }
+        return res
+    }
+    if op == "proj_init" {
+        var header = wd_arg(args, 0)
+        var cwd_v = wd_gp(header, "cwd")
+        if cwd_v.tag() == TAG_UNDEFINED || cwd_v.tag() == TAG_NULL {
+            return JsVal.of_null()
+        }
+        return cwd_v
+    }
+    if op == "proj_apply" {
+        var cur = wd_arg(args, 0)
+        var ev = wd_arg(args, 1)
+        var ty = wd_gp(ev.share(), "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "working-directory/change" {
+            return wd_gp(wd_gp(ev, "data"), "cwd")
+        }
+        return cur
+    }
+    if op == "proj_wire_view" {
+        return wd_arg(args, 0)
+    }
+    if op == "ser_run" {
+        var control = wd_gp(state.share(), "control")
+        var agent = wd_gp(state.share(), "agent")
+        var action = wd_gp(state, "action")
+        var failed = false
+        var err_val = JsVal.of_undefined()
+        var out = JsVal.of_undefined()
+        try {
+            wd_throw_if_aborted(control.share())
+            wd_assert_active(agent)
+            out = wd_call_1(action, JsVal.of_undefined(), control)
+        } catch m {
+            failed = true
+            err_val = take_thrown_val(m)
+        }
+        if failed {
+            return promise_reject(err_val)
+        }
+        return out
+    }
+    if op == "ser_finally" {
+        var ops = wd_gp(state.share(), "ops")
+        var target = wd_gp(state, "box")
+        var i = 0
+        while i < ops.arr_len() {
+            if ops.arr_get(i).same_ref(target.share()) {
+                ops.arr_splice_remove_one(i)
+                break
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "dir_after_resolve" {
+        var target = wd_arg(args, 0)
+        var fs = wd_gp(state.share(), "fs")
+        var signal = wd_gp(state.share(), "signal")
+        var stat_p = wd_call_2(wd_gp(fs.share(), "stat"), fs.share(), target.share(), signal.share())
+        var s2 = JsVal.of_object()
+        s2.set_str("fs", fs)
+        s2.set_str("target", target)
+        s2.set_str("signal", signal)
+        s2.set_str("missingMsg", wd_gp(state.share(), "missingMsg"))
+        s2.set_str("missingCode", wd_gp(state, "missingCode"))
+        return promise_then(promise_resolve(stat_p), wd_mk_cb("dir_after_stat", s2), JsVal.of_undefined())
+    }
+    if op == "dir_after_stat" {
+        var info = wd_arg(args, 0)
+        var signal = wd_gp(state.share(), "signal")
+        var failed = false
+        var err_val = JsVal.of_undefined()
+        try {
+            wd_throw_if_aborted(signal)
+            var ty = wd_gp(info, "type")
+            if ty.tag() != TAG_STR || ty.as_str() != "directory" {
+                throw_js_val(working_directory_error_create(
+                    wd_gp(state.share(), "missingMsg").as_str(),
+                    wd_gp(state.share(), "missingCode").as_str(),
+                    JsVal.of_undefined()
+                ))
+            }
+        } catch m {
+            failed = true
+            err_val = take_thrown_val(m)
+        }
+        if failed {
+            return promise_reject(err_val)
+        }
+        var fs = wd_gp(state.share(), "fs")
+        var target = wd_gp(state, "target")
+        return wd_call_1(wd_gp(fs.share(), "processPath"), fs, target)
+    }
+    if op == "ensure_action" {
+        var control = wd_arg(args, 0)
+        var st = wd_gp(state.share(), "st")
+        var agent = wd_gp(state, "agent")
+        var inner_st = JsVal.of_object()
+        inner_st.set_str("st", st.share())
+        inner_st.set_str("agent", agent.share())
+        inner_st.set_str("control", control.share())
+        return wd_run_waterfall(st, agent, JsVal.of_null(), control, wd_mk_cb("ensure_inner", inner_st))
+    }
+    if op == "ensure_inner" {
+        var st = wd_gp(state.share(), "st")
+        var agent = wd_gp(state.share(), "agent")
+        var control = wd_gp(state, "control")
+        var session = wd_gp(agent.share(), "session")
+        var current = wd_get(st.share(), session)
+        var ctx_js = wd_gp(st.share(), "ctx")
+        var fs = wd_gp(ctx_js, "fs")
+        var res_opts = JsVal.of_object()
+        res_opts.set_str("signal", control.share())
+        var res_p = wd_call_2(wd_gp(fs.share(), "resolve"), fs.share(), JsVal.of_str(current.clone()), res_opts)
+        var s1 = JsVal.of_object()
+        s1.set_str("st", st)
+        s1.set_str("agent", agent)
+        s1.set_str("control", control)
+        s1.set_str("current", JsVal.of_str(current))
+        s1.set_str("fs", fs)
+        return promise_then(promise_resolve(res_p), wd_mk_cb("ensure_after_resolve", s1), JsVal.of_undefined())
+    }
+    if op == "ensure_after_resolve" {
+        var target = wd_arg(args, 0)
+        var fs = wd_gp(state.share(), "fs")
+        var control = wd_gp(state.share(), "control")
+        var stat_p = wd_call_2(wd_gp(fs.share(), "stat"), fs, target, control.share())
+        var s2 = JsVal.of_object()
+        s2.set_str("st", wd_gp(state.share(), "st"))
+        s2.set_str("agent", wd_gp(state.share(), "agent"))
+        s2.set_str("control", control)
+        s2.set_str("current", wd_gp(state, "current"))
+        return promise_then(promise_resolve(stat_p), wd_mk_cb("ensure_after_stat", s2), JsVal.of_undefined())
+    }
+    if op == "ensure_after_stat" {
+        var info = wd_arg(args, 0)
+        var st = wd_gp(state.share(), "st")
+        var agent = wd_gp(state.share(), "agent")
+        var control = wd_gp(state.share(), "control")
+        var current = wd_gp(state, "current").as_str()
+        var failed = false
+        var err_val = JsVal.of_undefined()
+        var matched = false
+        try {
+            wd_throw_if_aborted(control.share())
+            wd_assert_active(agent.share())
+            var ty = wd_gp(info, "type")
+            if ty.tag() == TAG_STR && ty.as_str() == "directory" {
+                matched = true
+                var session = wd_gp(agent.share(), "session")
+                var handle = wd_gp(st.share(), "handle")
+                var cur_state = wd_call_1(wd_gp(handle.share(), "stateOf"), handle, session.share())
+                if cur_state.tag() == TAG_NULL {
+                    var pl = JsVal.of_object()
+                    pl.set_str("cwd", JsVal.of_str(current.clone()))
+                    var _ap = wd_call_2(wd_gp(session.share(), "append"), session, JsVal.of_str("working-directory/change"), pl)
+                }
+            }
+        } catch m {
+            failed = true
+            err_val = take_thrown_val(m)
+        }
+        if failed {
+            return promise_reject(err_val)
+        }
+        if matched {
+            return JsVal.of_str(current)
+        }
+        var session2 = wd_gp(agent.share(), "session")
+        var hdr_cwd = wd_gp(wd_gp(session2, "header"), "cwd")
+        var original = ""
+        if hdr_cwd.tag() == TAG_STR {
+            original = hdr_cwd.as_str()
+        } else {
+            original = wd_gp(st.share(), "defaultDirectory").as_str()
+        }
+        var miss_msg = "working-directory: directory does not exist: " + js_json_stringify(JsVal.of_str(original.clone())) + "; the current working directory " + js_json_stringify(JsVal.of_str(current)) + " is also unavailable"
+        var dir_p = wd_directory(st.share(), original.clone(), original, control.share(), miss_msg, "WORKING_DIRECTORY_UNAVAILABLE")
+        var c_st = JsVal.of_object()
+        c_st.set_str("st", st)
+        c_st.set_str("agent", agent)
+        c_st.set_str("control", control)
+        return promise_then(dir_p, wd_mk_cb("ensure_commit", c_st), JsVal.of_undefined())
+    }
+    if op == "ensure_commit" {
+        var restored = wd_arg(args, 0).as_str()
+        var st = wd_gp(state.share(), "st")
+        var agent = wd_gp(state.share(), "agent")
+        var control = wd_gp(state, "control")
+        var failed = false
+        var err_val = JsVal.of_undefined()
+        try {
+            wd_commit(st, agent, restored.clone(), true, control)
+        } catch m {
+            failed = true
+            err_val = take_thrown_val(m)
+        }
+        if failed {
+            return promise_reject(err_val)
+        }
+        return JsVal.of_str(restored)
+    }
+    if op == "set_action" {
+        var control = wd_arg(args, 0)
+        var st = wd_gp(state.share(), "st")
+        var agent = wd_gp(state.share(), "agent")
+        var path_v = wd_gp(state, "path")
+        var inner_st = JsVal.of_object()
+        inner_st.set_str("st", st.share())
+        inner_st.set_str("agent", agent.share())
+        inner_st.set_str("path", path_v.share())
+        inner_st.set_str("control", control.share())
+        return wd_run_waterfall(st, agent, path_v, control, wd_mk_cb("set_inner", inner_st))
+    }
+    if op == "set_inner" {
+        var st = wd_gp(state.share(), "st")
+        var agent = wd_gp(state.share(), "agent")
+        var path_v = wd_gp(state.share(), "path")
+        var control = wd_gp(state, "control")
+        var path = ""
+        if path_v.tag() == TAG_STR {
+            path = path_v.as_str()
+        }
+        if path.len() == 0 {
+            return promise_reject(working_directory_error_create(
+                "working-directory: cd must not be empty",
+                "WORKING_DIRECTORY_INVALID",
+                JsVal.of_undefined()
+            ))
+        }
+        var cwd = wd_get(st.share(), wd_gp(agent.share(), "session"))
+        var miss_msg = "working-directory: directory does not exist: " + js_json_stringify(JsVal.of_str(path.clone()))
+        var dir_p = wd_directory(st.share(), path, cwd, control.share(), miss_msg, "WORKING_DIRECTORY_NOT_FOUND")
+        var c_st = JsVal.of_object()
+        c_st.set_str("st", st)
+        c_st.set_str("agent", agent)
+        c_st.set_str("control", control)
+        return promise_then(dir_p, wd_mk_cb("set_commit", c_st), JsVal.of_undefined())
+    }
+    if op == "set_commit" {
+        var directory = wd_arg(args, 0).as_str()
+        var st = wd_gp(state.share(), "st")
+        var agent = wd_gp(state.share(), "agent")
+        var control = wd_gp(state, "control")
+        var failed = false
+        var err_val = JsVal.of_undefined()
+        try {
+            wd_commit(st, agent, directory.clone(), false, control)
+        } catch m {
+            failed = true
+            err_val = take_thrown_val(m)
+        }
+        if failed {
+            return promise_reject(err_val)
+        }
+        return JsVal.of_str(directory)
+    }
+    if op == "get" {
+        return JsVal.of_str(wd_get(wd_get_state(this_arg), wd_arg(args, 0)))
+    }
+    if op == "ensure" {
+        return wd_ensure(wd_get_state(this_arg), wd_arg(args, 0), wd_arg(args, 1))
+    }
+    if op == "set" {
+        return wd_set(wd_get_state(this_arg), wd_arg(args, 0), wd_arg(args, 1), wd_arg(args, 2))
+    }
+    return JsVal.of_undefined()
+}
+
+type WdCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return wd_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WdCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn wd_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), WdCb { op: op.clone(), state: state })
+}
+
+/// Cordis `WorkingDirectoryService` (`export class WorkingDirectoryService extends Service`).
+pub type WorkingDirectoryService {
+    pub js_val JsVal
+
+    static fn ctor() JsVal {
+        if _wd_ctor_box.len() == 0 {
+            var sub_ctor = Service.define_subclass(
+                "WorkingDirectoryService",
+                Service.ctor_js(),
+                WdCb { op: "ctor", state: JsVal.of_undefined() }
+            )
+            var sub_proto = proxy_get(sub_ctor.share(), JsKey.str("prototype"), sub_ctor.share())
+            var _init = define_property(sub_proto.share(), JsKey.sym(sym_init()), wd_mk_cb("service_init", JsVal.of_undefined()))
+            sub_proto.set_str("get", wd_mk_cb("get", JsVal.of_undefined()))
+            sub_proto.set_str("ensure", wd_mk_cb("ensure", JsVal.of_undefined()))
+            sub_proto.set_str("set", wd_mk_cb("set", JsVal.of_undefined()))
+            var inj = JsVal.of_array()
+            inj.arr_push(JsVal.of_str("fs"))
+            inj.arr_push(JsVal.of_str("sessionProjections"))
+            inj.arr_push(JsVal.of_str("systemPrompt"))
+            sub_ctor.set_str("inject", inj)
+            sub_ctor.set_str("Config", working_directory_config_schema().raw)
+            _wd_ctor_box.push(sub_ctor.move)
+        }
+        return _wd_ctor_box.get(0).share()
+    }
+}
