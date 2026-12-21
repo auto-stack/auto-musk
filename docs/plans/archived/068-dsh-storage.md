@@ -1,6 +1,6 @@
 # PLAN-068 · `@deepseek-ai/dsh-storage` 存储中心、后端注册表与数据形态挂载（整包闭合 4/4）
 
-- **状态**：进行中
+- **状态**：已完成（基线 `f60a04b4a3b1e6783ec6007ef7b4cd7cc3ee19e8`，复审 `VERDICT: PASS`，`blocking_findings: 0`；[交付报告](../../reports/068-dsh-storage.md) · [复审](../../reviews/068-dsh-storage.md)）
 - **包名**：`@deepseek-ai/dsh-storage`（闭合 `4/4` 源文件；`scc_deferred_sources = []`）
 - **冻结上游**：`D:/github/deepseek-harness` tag `dsh-v0.2.2-rc.5`（commit `9c2670d3bce5275e0d1610272958121af87787bb`）
 - **前置计划**：`PLAN-010`, `PLAN-022`, `PLAN-027`
