@@ -1,0 +1,655 @@
+// Pure Auto `@deepseek-ai/dsh-storage-domain` plugin & facility mirrored from
+// `packages/storage/storage-domain/src/index.ts`
+// (blob e02b97049a986d7767347e6a415a281151713ebc) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.Schema
+use schemastery.index.schema_dict
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use cordis.index.JsCallable
+use cordis.index.promise_all
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_storage.index.storage_backend_service_key
+
+pub use domain.Domain
+pub use domain.DomainGlobal
+pub use domain.DomainGlobalHandleOf
+pub use domain.KvTable
+pub use domain.domain_impl_create
+pub use error.DomainError
+pub use error.DomainErrorCode
+pub use error.DomainErrorOptions
+pub use error.InvalidRecordDetail
+pub use error.domain_error_codes
+pub use error.domain_error_create
+pub use error.is_domain_error
+pub use error.js_domain_error_ctor
+pub use error.js_domain_error_proto
+pub use events.DomainChanged
+pub use events.DomainChangedBase
+pub use events.DomainChangedDeleted
+pub use events.DomainChangedPut
+pub use domain_spec.DomainGlobalSpec
+pub use domain_spec.DomainSpec
+pub use domain_spec.DomainTableSpec
+pub use domain_spec.GlobalValueOf
+pub use domain_spec.TableKeyOf
+pub use domain_spec.TableValueOf
+pub use domain_spec.define_domain
+pub use domain_spec.descriptor_of
+pub use domain_spec.domain_table
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+/// Cordis plugin name (`export const name = 'storage-domain'`).
+pub const PLUGIN_NAME Str = "storage-domain"
+
+var _sd_cfg_schema_box List<Schema> = List<Schema>.new()
+
+fn sd_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sd_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sd_call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sd_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sd_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sd_err_to_str(err JsVal) Str {
+    var msg_v = sd_gp(err.share(), "message")
+    if msg_v.tag() == TAG_STR {
+        var nm = sd_gp(err, "name")
+        if nm.tag() == TAG_STR && nm.as_str().len() > 0 {
+            return nm.as_str() + ": " + msg_v.as_str()
+        }
+        return msg_v.as_str()
+    }
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    return "[error]"
+}
+
+fn sd_map_find(arr JsVal, key Str) int {
+    var i = 0
+    while i < arr.arr_len() {
+        var k = sd_gp(arr.arr_get(i), "k")
+        if k.tag() == TAG_STR && k.as_str() == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sd_map_set(arr JsVal, key Str, val JsVal) void {
+    var idx = sd_map_find(arr.share(), key.clone())
+    if idx >= 0 {
+        arr.arr_get(idx).set_str("v", val)
+        return
+    }
+    var rec = JsVal.of_object()
+    rec.set_str("k", JsVal.of_str(key))
+    rec.set_str("v", val)
+    arr.arr_push(rec)
+}
+
+fn sd_map_del(arr JsVal, key Str) void {
+    var idx = sd_map_find(arr.share(), key)
+    if idx >= 0 {
+        arr.arr_splice_remove_one(idx)
+    }
+}
+
+fn sd_str_arr_has(arr JsVal, target Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var item = arr.arr_get(i)
+        if item.tag() == TAG_STR && item.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Plugin inject list (`export const inject = ['storage']`).
+pub fn storage_domain_inject() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("storage"))
+    return out
+}
+
+/// Build the Schemastery config schema (`export const Config`).
+pub fn storage_domain_config_schema() Schema {
+    if _sd_cfg_schema_box.len() == 0 {
+        var fields = JsVal.of_object()
+        fields.set_str("backend", schema_string().required(true).raw.share())
+        fields.set_str("routes", schema_dict(schema_string().raw.share()).default_val(JsVal.of_object()).raw.share())
+        var cfg_s = schema_object(fields)
+        var std_obj = JsVal.of_object()
+        std_obj.set_str("version", JsVal.of_int(1))
+        std_obj.set_str("vendor", JsVal.of_str("schemastery"))
+        std_obj.set_str("validate", sd_mk_cb("config_validate", JsVal.of_undefined()))
+        cfg_s.raw.set_str("~standard", std_obj)
+        _sd_cfg_schema_box.push(cfg_s.move)
+    }
+    return Schema {
+        raw: _sd_cfg_schema_box.get(0).raw.share(),
+        uid_val: _sd_cfg_schema_box.get(0).uid_val
+    }
+}
+
+fn sd_parse_record(dname Str, tname Str, key Str, schema JsVal, raw JsVal) JsVal {
+    var threw = false
+    var cause_err = JsVal.of_undefined()
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = sd_call_1(sd_gp(schema.share(), "parse"), schema, raw)
+    } catch m {
+        threw = true
+        cause_err = take_thrown_val(m)
+    }
+    if threw {
+        var slot_desc = ""
+        if tname.len() == 0 {
+            slot_desc = "global"
+        } else {
+            slot_desc = "record '" + key + "' in table '" + tname + "'"
+        }
+        var detail = JsVal.of_object()
+        detail.set_str("table", JsVal.of_str(tname))
+        detail.set_str("key", JsVal.of_str(key))
+        var opts = JsVal.of_object()
+        opts.set_str("detail", detail)
+        opts.set_str("cause", cause_err)
+        throw_js_val(domain_error_create(
+            "invalid-record",
+            "domain '" + dname + "': stored " + slot_desc + " does not match its schema",
+            opts
+        ))
+        return JsVal.of_undefined()
+    }
+    return parsed
+}
+
+fn sd_collect_table_entries(dom_spec JsVal, snapshot JsVal) JsVal {
+    var work = JsVal.of_array()
+    var spec_tables = sd_gp(dom_spec, "tables")
+    var snap_tables = sd_gp(snapshot, "tables")
+    if spec_tables.tag() != TAG_OBJECT {
+        return work
+    }
+    var tkeys = spec_tables.own_keys()
+    var ti = 0
+    while ti < tkeys.len() {
+        if tkeys.get(ti).kind == 0 {
+            var tname = tkeys.get(ti).str_key.clone()
+            if spec_tables.prop_enumerable(JsKey.str(tname.clone())) {
+                var tspec = proxy_get(spec_tables.share(), JsKey.str(tname.clone()), spec_tables.share())
+                var vschema = sd_gp(tspec, "valueSchema")
+                var items = JsVal.of_array()
+                var stbl = sd_gp(snap_tables.share(), tname.clone())
+                if stbl.tag() == TAG_OBJECT {
+                    var rkeys = stbl.own_keys()
+                    var ri = 0
+                    while ri < rkeys.len() {
+                        if rkeys.get(ri).kind == 0 {
+                            var rkey = rkeys.get(ri).str_key.clone()
+                            if stbl.prop_enumerable(JsKey.str(rkey.clone())) {
+                                var rval = proxy_get(stbl.share(), JsKey.str(rkey.clone()), stbl.share())
+                                var rec = JsVal.of_object()
+                                rec.set_str("k", JsVal.of_str(rkey))
+                                rec.set_str("v", rval)
+                                items.arr_push(rec)
+                            }
+                        }
+                        ri = ri + 1
+                    }
+                }
+                var tentry = JsVal.of_object()
+                tentry.set_str("table", JsVal.of_str(tname))
+                tentry.set_str("schema", vschema)
+                tentry.set_str("items", items)
+                work.arr_push(tentry)
+            }
+        }
+        ti = ti + 1
+    }
+    return work
+}
+
+fn sd_validate_step(ctx_state JsVal) JsVal {
+    var fst = sd_gp(ctx_state.share(), "fst")
+    var dom_spec = sd_gp(ctx_state.share(), "spec")
+    var unit = sd_gp(ctx_state.share(), "unit")
+    var snapshot = sd_gp(ctx_state.share(), "snapshot")
+    var work = sd_gp(ctx_state.share(), "work")
+    var built = sd_gp(ctx_state.share(), "built")
+    var ti = sd_gp(ctx_state.share(), "ti").as_int()
+    var ri = sd_gp(ctx_state.share(), "ri").as_int()
+    var cur_recs = sd_gp(ctx_state.share(), "curRecs")
+    var dname = sd_gp(dom_spec.share(), "name").as_str()
+
+    while ti < work.arr_len() {
+        var tw = work.arr_get(ti)
+        var tname = sd_gp(tw.share(), "table").as_str()
+        var vschema = sd_gp(tw.share(), "schema")
+        var items = sd_gp(tw, "items")
+        while ri < items.arr_len() {
+            var item = items.arr_get(ri)
+            var rkey = sd_gp(item.share(), "k").as_str()
+            var raw = sd_gp(item, "v")
+            var threw = false
+            var err_val = JsVal.of_undefined()
+            var parsed = JsVal.of_undefined()
+            try {
+                parsed = sd_parse_record(dname.clone(), tname.clone(), rkey.clone(), vschema.share(), raw)
+            } catch m {
+                threw = true
+                err_val = take_thrown_val(m)
+            }
+            if threw {
+                var policy_v = sd_gp(dom_spec.share(), "invalidRecords")
+                var backup_fn = sd_gp(unit.share(), "backupRecord")
+                var can_backup = policy_v.tag() == TAG_STR && policy_v.as_str() == "backup-and-skip" && backup_fn.tag() != TAG_UNDEFINED
+                if !can_backup {
+                    return promise_reject(err_val)
+                }
+                var bp = sd_call_2(backup_fn, unit.share(), JsVal.of_str(tname.clone()), JsVal.of_str(rkey.clone()))
+                var next_st = JsVal.of_object()
+                next_st.set_str("fst", fst)
+                next_st.set_str("spec", dom_spec)
+                next_st.set_str("unit", unit)
+                next_st.set_str("snapshot", snapshot)
+                next_st.set_str("work", work)
+                next_st.set_str("built", built)
+                next_st.set_str("ti", JsVal.of_int(ti))
+                next_st.set_str("ri", JsVal.of_int(ri + 1))
+                next_st.set_str("curRecs", cur_recs)
+                next_st.set_str("errTable", JsVal.of_str(tname))
+                next_st.set_str("errKey", JsVal.of_str(rkey))
+                next_st.set_str("errCause", sd_gp(err_val, "cause"))
+                return promise_then(promise_resolve(bp), sd_mk_cb("after_backup_skip", next_st), JsVal.of_undefined())
+            }
+            sd_map_set(cur_recs.share(), rkey, parsed)
+            ri = ri + 1
+        }
+        sd_map_set(built.share(), tname, cur_recs)
+        cur_recs = JsVal.of_array()
+        ti = ti + 1
+        ri = 0
+    }
+
+    var global_spec = sd_gp(dom_spec.share(), "global")
+    var global_val = JsVal.of_undefined()
+    if global_spec.tag() != TAG_UNDEFINED {
+        var snap_g = sd_gp(snapshot, "global")
+        if snap_g.tag() == TAG_NULL {
+            global_val = sd_gp(global_spec, "initial")
+        } else {
+            var g_threw = false
+            var g_err = JsVal.of_undefined()
+            try {
+                global_val = sd_parse_record(dname.clone(), "", "", sd_gp(global_spec, "schema"), snap_g)
+            } catch m {
+                g_threw = true
+                g_err = take_thrown_val(m)
+            }
+            if g_threw {
+                return promise_reject(g_err)
+            }
+        }
+    }
+
+    var ctx_js = sd_gp(fst.share(), "ctx")
+    var on_closed_st = JsVal.of_object()
+    on_closed_st.set_str("fst", fst.share())
+    on_closed_st.set_str("name", JsVal.of_str(dname.clone()))
+    var dom = domain_impl_create(ctx_js, dom_spec, unit, built, global_val, sd_mk_cb("on_domain_closed", on_closed_st))
+    sd_map_set(sd_gp(fst, "domains"), dname, dom.share())
+    return promise_resolve(dom)
+}
+
+fn sd_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "config_validate" {
+        var input = sd_arg(args, 0)
+        var sr = _sd_cfg_schema_box.get(0).standard().validate(input)
+        var res = JsVal.of_object()
+        if sr.ok {
+            res.set_str("value", sr.value.share())
+            return res
+        }
+        var issues = JsVal.of_array()
+        var issue = JsVal.of_object()
+        issue.set_str("message", JsVal.of_str(sr.issue_message(0)))
+        if sr.issue_has_path(0) {
+            issue.set_str("path", sr.issue_path_ref(0))
+        }
+        issues.arr_push(issue)
+        res.set_str("issues", issues)
+        return res
+    }
+    if op == "fac_open" {
+        var dom_spec = sd_arg(args, 0)
+        var dname = sd_gp(dom_spec.share(), "name").as_str()
+        var reserved = sd_gp(state.share(), "reserved")
+        if sd_str_arr_has(reserved.share(), dname.clone()) {
+            return promise_reject(domain_error_create(
+                "already-open",
+                "domain '" + dname + "' is already open",
+                JsVal.of_undefined()
+            ))
+        }
+        reserved.arr_push(JsVal.of_str(dname.clone()))
+
+        var cfg = sd_gp(state.share(), "config")
+        var route_map = sd_gp(cfg.share(), "routes")
+        var bname_v = sd_gp(route_map, dname.clone())
+        if bname_v.tag() == TAG_UNDEFINED {
+            bname_v = sd_gp(cfg, "backend")
+        }
+        var bname = bname_v.as_str()
+        var ctx_js = sd_gp(state.share(), "ctx")
+        var storage = sd_gp(ctx_js, "storage")
+        var backend_reg = sd_gp(storage, "backend")
+
+        var threw = false
+        var err_val = JsVal.of_undefined()
+        var open_p = JsVal.of_undefined()
+        try {
+            var backend = sd_call_1(sd_gp(backend_reg.share(), "get"), backend_reg, JsVal.of_str(bname.clone()))
+            var kv = sd_gp(backend, "kv")
+            if kv.tag() == TAG_UNDEFINED || kv.tag() == TAG_NULL {
+                throw_js_val(domain_error_create(
+                    "facet-unsupported",
+                    "backend '" + bname + "' routed for domain '" + dname + "' has no kv facet",
+                    JsVal.of_undefined()
+                ))
+            }
+            open_p = sd_call_1(sd_gp(kv.share(), "open"), kv, descriptor_of(dom_spec.share()))
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            sd_map_del_str(reserved, dname)
+            return promise_reject(err_val)
+        }
+        var ast = JsVal.of_object()
+        ast.set_str("fst", state.share())
+        ast.set_str("spec", dom_spec)
+        var inner_p = promise_then(promise_resolve(open_p), sd_mk_cb("open_after_unit", ast), JsVal.of_undefined())
+        var rel_st = JsVal.of_object()
+        rel_st.set_str("reserved", reserved)
+        rel_st.set_str("name", JsVal.of_str(dname))
+        return promise_then(inner_p, sd_mk_cb("pass_through", JsVal.of_undefined()), sd_mk_cb("release_reserved_reject", rel_st))
+    }
+    if op == "pass_through" {
+        return sd_arg(args, 0)
+    }
+    if op == "release_reserved_reject" {
+        sd_map_del_str(sd_gp(state.share(), "reserved"), sd_gp(state, "name").as_str())
+        return promise_reject(sd_arg(args, 0))
+    }
+    if op == "open_after_unit" {
+        var unit = sd_arg(args, 0)
+        var fst = sd_gp(state.share(), "fst")
+        var dom_spec = sd_gp(state, "spec")
+        var load_threw = false
+        var load_err = JsVal.of_undefined()
+        var load_p = JsVal.of_undefined()
+        try {
+            load_p = sd_call_0(sd_gp(unit.share(), "loadAll"), unit.share())
+        } catch m {
+            load_threw = true
+            load_err = take_thrown_val(m)
+        }
+        if load_threw {
+            var close_p = sd_call_0(sd_gp(unit.share(), "close"), unit)
+            return promise_then(promise_resolve(close_p), sd_mk_cb("rethrow_saved", load_err), JsVal.of_undefined())
+        }
+        var ast = JsVal.of_object()
+        ast.set_str("fst", fst)
+        ast.set_str("spec", dom_spec)
+        ast.set_str("unit", unit.share())
+        var next_p = promise_then(promise_resolve(load_p), sd_mk_cb("open_after_load", ast), JsVal.of_undefined())
+        return promise_then(next_p, sd_mk_cb("pass_through", JsVal.of_undefined()), sd_mk_cb("close_unit_and_reject", unit))
+    }
+    if op == "open_after_load" {
+        var snapshot = sd_arg(args, 0)
+        var dom_spec = sd_gp(state.share(), "spec")
+        var work = sd_collect_table_entries(dom_spec.share(), snapshot.share())
+        var v_st = JsVal.of_object()
+        v_st.set_str("fst", sd_gp(state.share(), "fst"))
+        v_st.set_str("spec", dom_spec)
+        v_st.set_str("unit", sd_gp(state, "unit"))
+        v_st.set_str("snapshot", snapshot)
+        v_st.set_str("work", work)
+        v_st.set_str("built", JsVal.of_array())
+        v_st.set_str("ti", JsVal.of_int(0))
+        v_st.set_str("ri", JsVal.of_int(0))
+        v_st.set_str("curRecs", JsVal.of_array())
+        return sd_validate_step(v_st)
+    }
+    if op == "after_backup_skip" {
+        var moved = sd_arg(args, 0).as_str()
+        var fst = sd_gp(state.share(), "fst")
+        var dom_spec = sd_gp(state.share(), "spec")
+        var dname = sd_gp(dom_spec, "name").as_str()
+        var tname = sd_gp(state.share(), "errTable").as_str()
+        var rkey = sd_gp(state.share(), "errKey").as_str()
+        var cause = sd_gp(state.share(), "errCause")
+        var ctx_js = sd_gp(fst, "ctx")
+        var logger = sd_gp(ctx_js, "logger")
+        var msg_s = "domain '" + dname + "': stored record '" + rkey + "' in table '" + tname + "' failed schema validation; moved to '" + moved + "' and treated as absent. Cause: " + sd_err_to_str(cause)
+        var _er = sd_call_1(dm_gp_warn_err(logger.share(), "error"), logger, JsVal.of_str(msg_s))
+        return sd_validate_step(state)
+    }
+    if op == "close_unit_and_reject" {
+        var orig_err = sd_arg(args, 0)
+        var close_p = sd_call_0(sd_gp(state.share(), "close"), state)
+        return promise_then(promise_resolve(close_p), sd_mk_cb("rethrow_saved", orig_err), JsVal.of_undefined())
+    }
+    if op == "rethrow_saved" {
+        return promise_reject(state)
+    }
+    if op == "on_domain_closed" {
+        var fst = sd_gp(state.share(), "fst")
+        var dname = sd_gp(state, "name").as_str()
+        sd_map_del(sd_gp(fst.share(), "domains"), dname.clone())
+        sd_map_del_str(sd_gp(fst, "reserved"), dname)
+        return JsVal.of_undefined()
+    }
+    if op == "fac_get" {
+        var dname = sd_arg(args, 0).as_str()
+        var domains = sd_gp(state, "domains")
+        var idx = sd_map_find(domains.share(), dname)
+        if idx < 0 {
+            return JsVal.of_undefined()
+        }
+        return sd_gp(domains.arr_get(idx), "v")
+    }
+    if op == "fac_close_all" {
+        var domains = sd_gp(state, "domains")
+        var snap = JsVal.of_array()
+        var si = 0
+        while si < domains.arr_len() {
+            snap.arr_push(sd_gp(domains.arr_get(si), "v"))
+            si = si + 1
+        }
+        var ps = JsVal.of_array()
+        var i = 0
+        while i < snap.arr_len() {
+            var dom = snap.arr_get(i)
+            ps.arr_push(sd_call_0(sd_gp(dom.share(), "close"), dom))
+            i = i + 1
+        }
+        var swallow = sd_mk_cb("noop_undef", JsVal.of_undefined())
+        return promise_then(promise_all(ps), swallow, JsVal.of_undefined())
+    }
+    if op == "plugin_apply" {
+        var ctx_js = sd_arg(args, 0)
+        var cfg = sd_arg(args, 1)
+        var names = JsVal.of_array()
+        var bname = sd_gp(cfg.share(), "backend").as_str()
+        var bkey = storage_backend_service_key(bname)
+        names.arr_push(JsVal.of_str(bkey))
+        var route_map = sd_gp(cfg.share(), "routes")
+        if route_map.tag() == TAG_OBJECT {
+            var rkeys = route_map.own_keys()
+            var ri = 0
+            while ri < rkeys.len() {
+                if rkeys.get(ri).kind == 0 {
+                    var rk = rkeys.get(ri).str_key.clone()
+                    if route_map.prop_enumerable(JsKey.str(rk.clone())) {
+                        var rv = proxy_get(route_map.share(), JsKey.str(rk), route_map.share())
+                        if rv.tag() == TAG_STR {
+                            var sk = storage_backend_service_key(rv.as_str())
+                            if !sd_str_arr_has(names.share(), sk.clone()) {
+                                names.arr_push(JsVal.of_str(sk))
+                            }
+                        }
+                    }
+                }
+                ri = ri + 1
+            }
+        }
+        var inj_fn = sd_gp(ctx_js.share(), "inject")
+        var fiber_js = sd_call_2(inj_fn, ctx_js, names, sd_mk_cb("inject_mount", cfg))
+        var settled = sd_gp(fiber_js.share(), "await_settled")
+        if settled.tag() != TAG_UNDEFINED {
+            return promise_then(promise_resolve(sd_call_0(settled, fiber_js)), sd_mk_cb("noop_undef", JsVal.of_undefined()), JsVal.of_undefined())
+        }
+        return promise_then(promise_resolve(fiber_js), sd_mk_cb("noop_undef", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "inject_mount" {
+        var domain_ctx = sd_arg(args, 0)
+        var facility = domain_facility_create(domain_ctx.share(), state)
+        var eff_st = JsVal.of_object()
+        eff_st.set_str("ctx", domain_ctx.share())
+        eff_st.set_str("facility", facility.share())
+        var _ef = sd_call_1(sd_gp(domain_ctx.share(), "effect"), domain_ctx.share(), sd_mk_cb("mount_effect", eff_st))
+        var _pr = sd_call_2(sd_gp(domain_ctx.share(), "provide"), domain_ctx, JsVal.of_str("storageDomain"), facility)
+        return JsVal.of_undefined()
+    }
+    if op == "mount_effect" {
+        var dctx = sd_gp(state.share(), "ctx")
+        var fac = sd_gp(state, "facility")
+        var storage = sd_gp(dctx, "storage")
+        var unmount = sd_call_2(sd_gp(storage.share(), "mount"), storage, JsVal.of_str("domain"), fac.share())
+        var disp_st = JsVal.of_object()
+        disp_st.set_str("facility", fac)
+        disp_st.set_str("unmount", unmount)
+        return sd_mk_cb("mount_dispose", disp_st)
+    }
+    if op == "mount_dispose" {
+        var fac = sd_gp(state.share(), "facility")
+        var unmount = sd_gp(state, "unmount")
+        var p = sd_call_0(sd_gp(fac.share(), "closeAll"), fac)
+        return promise_then(promise_resolve(p), sd_mk_cb("run_unmount", unmount), JsVal.of_undefined())
+    }
+    if op == "run_unmount" {
+        var _u = sd_call_0(state, JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sd_map_del_str(arr JsVal, target Str) void {
+    var i = 0
+    while i < arr.arr_len() {
+        var item = arr.arr_get(i)
+        if item.tag() == TAG_STR && item.as_str() == target {
+            arr.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn dm_gp_warn_err(logger JsVal, key Str) JsVal {
+    return sd_gp(logger, key)
+}
+
+type SdCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sd_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SdCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn sd_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SdCb { op: op.clone(), state: state })
+}
+
+/// Construct a `DomainFacility` instance directly.
+pub fn domain_facility_create(ctx_js JsVal, config JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js)
+    st.set_str("config", config)
+    st.set_str("domains", JsVal.of_array())
+    st.set_str("reserved", JsVal.of_array())
+    var fac = JsVal.of_object()
+    fac.set_str("open", sd_mk_cb("fac_open", st.share()))
+    fac.set_str("get", sd_mk_cb("fac_get", st.share()))
+    fac.set_str("closeAll", sd_mk_cb("fac_close_all", st))
+    return fac
+}
+
+/// Cordis plugin object `{ name, inject, Config, apply }` for `@deepseek-ai/dsh-storage-domain`.
+pub fn storage_domain_plugin() JsVal {
+    var plg = JsVal.of_object()
+    plg.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    plg.set_str("inject", storage_domain_inject())
+    plg.set_str("Config", storage_domain_config_schema().raw)
+    plg.set_str("apply", sd_mk_cb("plugin_apply", JsVal.of_undefined()))
+    return plg
+}

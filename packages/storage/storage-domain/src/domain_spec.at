@@ -1,0 +1,224 @@
+// Pure Auto `@deepseek-ai/dsh-storage-domain` spec declaration & validation mirrored from
+// `packages/storage/storage-domain/src/spec.ts`
+// (blob 7ae5f512d072c71e90c5187d220b0e35b064bb1b) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+use dsh_storage.index.UNIT_NAME_RE_SOURCE
+use dsh_storage.index.is_valid_unit_name
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_FLOAT int = 13
+
+/// Public structural carrier for `DomainTableSpec`.
+pub type DomainTableSpec {
+    pub raw JsVal
+}
+
+/// Public structural carrier for `DomainGlobalSpec`.
+pub type DomainGlobalSpec {
+    pub raw JsVal
+}
+
+/// Public structural carrier for `DomainSpec`.
+pub type DomainSpec {
+    pub raw JsVal
+}
+
+/// Public structural carrier for `TableKeyOf`.
+pub type TableKeyOf {
+    pub raw JsVal
+}
+
+/// Public structural carrier for `TableValueOf`.
+pub type TableValueOf {
+    pub raw JsVal
+}
+
+/// Public structural carrier for `GlobalValueOf`.
+pub type GlobalValueOf {
+    pub raw JsVal
+}
+
+fn sp_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_is_nonneg_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() >= 0
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f < 0.0d {
+            return false
+        }
+        var as_i = v.as_int()
+        return f == JsVal.of_int(as_i).as_f64()
+    }
+    return false
+}
+
+fn sp_num_str(v JsVal) Str {
+    if v.tag() == TAG_INT {
+        return js_number_to_string(v.as_f64())
+    }
+    if v.tag() == TAG_FLOAT {
+        return js_number_to_string(v.as_f64())
+    }
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return "NaN"
+}
+
+fn sp_re_str() Str {
+    return "/" + UNIT_NAME_RE_SOURCE + "/"
+}
+
+/// Declare one table (`domainTable`).
+pub fn domain_table(schema JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("valueSchema", schema)
+    return out
+}
+
+/// Validate a domain declaration strictly and return it unchanged (`defineDomain`).
+pub fn define_domain(dom_spec JsVal) JsVal {
+    var name_v = sp_gp(dom_spec.share(), "name")
+    var name = ""
+    if name_v.tag() == TAG_STR {
+        name = name_v.as_str()
+    }
+    if !is_valid_unit_name(name.clone()) {
+        throw_plain_error("Error", "domain name '" + name + "' must match " + sp_re_str())
+        return dom_spec
+    }
+    var ver_v = sp_gp(dom_spec.share(), "version")
+    if !sp_is_nonneg_int(ver_v.share()) {
+        throw_plain_error("Error", "domain '" + name + "' version must be a non-negative integer, got " + sp_num_str(ver_v))
+        return dom_spec
+    }
+    var ver = ver_v.as_int()
+    var compat_v = sp_gp(dom_spec.share(), "compatibleVersions")
+    if compat_v.tag() == TAG_ARRAY || compat_v.tag() == TAG_FROZEN_ARRAY {
+        var ci = 0
+        while ci < compat_v.arr_len() {
+            var cv = compat_v.arr_get(ci)
+            if !sp_is_nonneg_int(cv.share()) || cv.as_int() >= ver {
+                throw_plain_error(
+                    "Error",
+                    "domain '" + name + "' compatibleVersions entries must be non-negative integers below version " + js_number_to_string(JsVal.of_int(ver).as_f64()) + ", got " + sp_num_str(cv)
+                )
+                return dom_spec
+            }
+            ci = ci + 1
+        }
+    }
+    var layout_v = sp_gp(dom_spec.share(), "layout")
+    if layout_v.tag() != TAG_UNDEFINED {
+        var layout_s = ""
+        if layout_v.tag() == TAG_STR {
+            layout_s = layout_v.as_str()
+        }
+        if layout_s != "single" && layout_s != "per-record" {
+            throw_plain_error("Error", "domain '" + name + "' layout must be 'single' or 'per-record', got " + layout_s)
+            return dom_spec
+        }
+    }
+    var inv_v = sp_gp(dom_spec.share(), "invalidRecords")
+    if inv_v.tag() != TAG_UNDEFINED {
+        var policy = ""
+        if inv_v.tag() == TAG_STR {
+            policy = inv_v.as_str()
+        }
+        if policy != "backup-and-skip" {
+            throw_plain_error("Error", "domain '" + name + "' invalidRecords must be 'backup-and-skip' when present, got " + policy)
+            return dom_spec
+        }
+    }
+    var tables_v = sp_gp(dom_spec.share(), "tables")
+    if tables_v.tag() == TAG_OBJECT {
+        var keys = tables_v.own_keys()
+        var ki = 0
+        while ki < keys.len() {
+            if keys.get(ki).kind == 0 {
+                var tk = keys.get(ki).str_key.clone()
+                if tables_v.prop_enumerable(JsKey.str(tk.clone())) {
+                    if !is_valid_unit_name(tk.clone()) {
+                        throw_plain_error("Error", "domain '" + name + "' table name '" + tk + "' must match " + sp_re_str())
+                        return dom_spec
+                    }
+                }
+            }
+            ki = ki + 1
+        }
+    }
+    var global_v = sp_gp(dom_spec.share(), "global")
+    if global_v.tag() != TAG_UNDEFINED && global_v.tag() != TAG_NULL {
+        var gschema = sp_gp(global_v, "schema")
+        var safe_fn = sp_gp(gschema.share(), "safeParse")
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_null())
+        var res = proxy_apply(safe_fn, gschema, args)
+        var ok_v = sp_gp(res, "success").as_bool()
+        if ok_v {
+            throw_plain_error(
+                "Error",
+                "domain '" + name + "' global schema must not accept null: null is the medium's \"never written\" sentinel, so a stored null could not round-trip"
+            )
+            return dom_spec
+        }
+    }
+    return dom_spec
+}
+
+/// Project a domain spec onto its backend-facing `KvUnitDescriptor` (`descriptorOf`).
+pub fn descriptor_of(dom_spec JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("name", sp_gp(dom_spec.share(), "name"))
+    out.set_str("version", sp_gp(dom_spec.share(), "version"))
+    var table_names = JsVal.of_array()
+    var tables_v = sp_gp(dom_spec.share(), "tables")
+    if tables_v.tag() == TAG_OBJECT {
+        var keys = tables_v.own_keys()
+        var ki = 0
+        while ki < keys.len() {
+            if keys.get(ki).kind == 0 {
+                var tk = keys.get(ki).str_key.clone()
+                if tables_v.prop_enumerable(JsKey.str(tk.clone())) {
+                    table_names.arr_push(JsVal.of_str(tk))
+                }
+            }
+            ki = ki + 1
+        }
+    }
+    out.set_str("tables", table_names)
+    var global_v = sp_gp(dom_spec.share(), "global")
+    out.set_str("hasGlobal", JsVal.of_bool(global_v.tag() != TAG_UNDEFINED))
+    var layout_v = sp_gp(dom_spec.share(), "layout")
+    if layout_v.tag() != TAG_UNDEFINED {
+        out.set_str("layout", layout_v)
+    }
+    var compat_v = sp_gp(dom_spec, "compatibleVersions")
+    if compat_v.tag() != TAG_UNDEFINED {
+        out.set_str("compatibleVersions", compat_v)
+    }
+    return out
+}

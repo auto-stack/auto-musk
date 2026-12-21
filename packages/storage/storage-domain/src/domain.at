@@ -1,0 +1,678 @@
+// Pure Auto `@deepseek-ai/dsh-storage-domain` runtime (`DomainImpl`, `KvTableImpl`) mirrored from
+// `packages/storage/storage-domain/src/domain.ts`
+// (blob f7450a0b86dccc92a788103c1b7cdb14e196a229) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_storage.index.is_storage_error
+use error.domain_error_create
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+/// Public structural carrier for `DomainGlobal`.
+pub type DomainGlobal {
+    pub raw JsVal
+}
+
+/// Public structural carrier for `DomainGlobalHandleOf`.
+pub type DomainGlobalHandleOf {
+    pub raw JsVal
+}
+
+/// Public structural carrier for `KvTable`.
+pub type KvTable {
+    pub raw JsVal
+}
+
+/// Public structural carrier for `Domain`.
+pub type Domain {
+    pub raw JsVal
+}
+
+fn dm_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn dm_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn dm_call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn dm_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn dm_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn dm_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn dm_err_to_str(err JsVal) Str {
+    var msg_v = dm_gp(err.share(), "message")
+    if msg_v.tag() == TAG_STR {
+        var nm = dm_gp(err, "name")
+        if nm.tag() == TAG_STR && nm.as_str().len() > 0 {
+            return nm.as_str() + ": " + msg_v.as_str()
+        }
+        return msg_v.as_str()
+    }
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    return "[error]"
+}
+
+fn dm_records_find(records JsVal, key Str) int {
+    var i = 0
+    while i < records.arr_len() {
+        var entry = records.arr_get(i)
+        var k = dm_gp(entry, "k")
+        if k.tag() == TAG_STR && k.as_str() == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn dm_records_set(records JsVal, key Str, val JsVal) void {
+    var idx = dm_records_find(records.share(), key.clone())
+    if idx >= 0 {
+        records.arr_get(idx).set_str("v", val)
+        return
+    }
+    var rec = JsVal.of_object()
+    rec.set_str("k", JsVal.of_str(key))
+    rec.set_str("v", val)
+    records.arr_push(rec)
+}
+
+fn dm_assert_readable(st JsVal) void {
+    var closed = dm_gp(st.share(), "closed").as_bool()
+    if closed {
+        var name = dm_gp(st, "name").as_str()
+        throw_js_val(domain_error_create("closed", "domain '" + name + "' is closed", JsVal.of_undefined()))
+        return
+    }
+    var failure = dm_gp(st, "failure")
+    if failure.tag() != TAG_UNDEFINED {
+        throw_js_val(failure)
+    }
+}
+
+fn dm_emit_changed(st JsVal, change JsVal) void {
+    var ctx_js = dm_gp(st.share(), "ctx")
+    var failed = false
+    var err_val = JsVal.of_undefined()
+    try {
+        var _er = dm_call_2(dm_gp(ctx_js.share(), "emit"), ctx_js.share(), JsVal.of_str("domain/changed"), change)
+    } catch m {
+        failed = true
+        err_val = take_thrown_val(m)
+    }
+    if failed {
+        var name = dm_gp(st, "name").as_str()
+        var logger = dm_gp(ctx_js, "logger")
+        var warn_msg = "domain '" + name + "': domain/changed listener failed: " + dm_err_to_str(err_val)
+        var _wr = dm_call_1(dm_gp(logger.share(), "warn"), logger, JsVal.of_str(warn_msg))
+    }
+}
+
+fn dm_enqueue(st JsVal, job_cb JsVal) JsVal {
+    var disposing = dm_gp(st.share(), "disposing").as_bool()
+    if disposing {
+        var name = dm_gp(st, "name").as_str()
+        return promise_reject(domain_error_create("closed", "domain '" + name + "' is closed", JsVal.of_undefined()))
+    }
+    var chain = dm_gp(st.share(), "chain")
+    var run_state = JsVal.of_object()
+    run_state.set_str("st", st.share())
+    run_state.set_str("job", job_cb)
+    var result = promise_then(promise_resolve(chain), dm_mk_cb("enqueue_run", run_state), JsVal.of_undefined())
+    var swallow = dm_mk_cb("noop_undef", JsVal.of_undefined())
+    st.set_str("chain", promise_then(result.share(), swallow.share(), swallow))
+    return result
+}
+
+fn dm_make_change_put(domain_name Str, table_name Str, key Str, value JsVal) JsVal {
+    var ch = JsVal.of_object()
+    ch.set_str("domain", JsVal.of_str(domain_name))
+    ch.set_str("table", JsVal.of_str(table_name))
+    ch.set_str("key", JsVal.of_str(key))
+    ch.set_str("operation", JsVal.of_str("put"))
+    ch.set_str("value", value)
+    return ch
+}
+
+fn dm_make_change_del(domain_name Str, table_name Str, key Str) JsVal {
+    var ch = JsVal.of_object()
+    ch.set_str("domain", JsVal.of_str(domain_name))
+    ch.set_str("table", JsVal.of_str(table_name))
+    ch.set_str("key", JsVal.of_str(key))
+    ch.set_str("operation", JsVal.of_str("deleted"))
+    return ch
+}
+
+fn dm_str_list_has(xs JsVal, target Str) bool {
+    var i = 0
+    while i < xs.arr_len() {
+        var item = xs.arr_get(i)
+        if item.tag() == TAG_STR && item.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+type TableProxy as JsProxyHandler {
+    pub state JsVal
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if prop.kind == 0 && prop.str_key == "size" {
+            dm_assert_readable(dm_gp(.state.share(), "st"))
+            return JsVal.of_int(dm_gp(.state.share(), "records").arr_len())
+        }
+        return proxy_get(target.share(), prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, _receiver JsVal) bool {
+        if prop.kind == 0 && prop.str_key == "size" {
+            return false
+        }
+        return proxy_set(target.share(), prop, value, target)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        if prop.kind == 0 && prop.str_key == "size" {
+            return true
+        }
+        return proxy_has(target.share(), prop)
+    }
+
+    fn trap_apply(_target JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = TableProxy { state: .state.share() }
+        return h
+    }
+}
+
+type DomainProxy as JsProxyHandler {
+    pub st JsVal
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if prop.kind == 0 && prop.str_key == "global" {
+            var gh = dm_gp(.st.share(), "globalHandle")
+            if gh.tag() == TAG_UNDEFINED {
+                var name = dm_gp(.st.share(), "name").as_str()
+                throw_plain_error("Error", "domain '" + name + "' declares no global")
+                return JsVal.of_undefined()
+            }
+            return gh
+        }
+        return proxy_get(target.share(), prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, _receiver JsVal) bool {
+        if prop.kind == 0 && prop.str_key == "global" {
+            return false
+        }
+        return proxy_set(target.share(), prop, value, target)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        if prop.kind == 0 && prop.str_key == "global" {
+            return true
+        }
+        return proxy_has(target.share(), prop)
+    }
+
+    fn trap_apply(_target JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = DomainProxy { st: .st.share() }
+        return h
+    }
+}
+
+fn dm_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "enqueue_run" {
+        var st = dm_gp(state.share(), "st")
+        var job = dm_gp(state, "job")
+        var failure = dm_gp(st.share(), "failure")
+        if failure.tag() != TAG_UNDEFINED {
+            return promise_reject(failure)
+        }
+        var threw = false
+        var err_val = JsVal.of_undefined()
+        var out = JsVal.of_undefined()
+        try {
+            out = dm_call_0(job, JsVal.of_undefined())
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            if is_storage_error(err_val.share()) {
+                var c = dm_gp(err_val.share(), "code")
+                if c.tag() == TAG_STR && c.as_str() == "unknown-state" {
+                    st.set_str("failure", err_val.share())
+                }
+            }
+            return promise_reject(err_val)
+        }
+        return promise_then(
+            promise_resolve(out),
+            dm_mk_cb("enqueue_ok", JsVal.of_undefined()),
+            dm_mk_cb("enqueue_catch", st)
+        )
+    }
+    if op == "enqueue_ok" {
+        return dm_arg(args, 0)
+    }
+    if op == "enqueue_catch" {
+        var err_val = dm_arg(args, 0)
+        if is_storage_error(err_val.share()) {
+            var c = dm_gp(err_val.share(), "code")
+            if c.tag() == TAG_STR && c.as_str() == "unknown-state" {
+                state.set_str("failure", err_val.share())
+            }
+        }
+        return promise_reject(err_val)
+    }
+    if op == "tbl_get" {
+        var st = dm_gp(state.share(), "st")
+        dm_assert_readable(st)
+        var records = dm_gp(state, "records")
+        var key = dm_arg(args, 0).as_str()
+        var idx = dm_records_find(records.share(), key)
+        if idx < 0 {
+            return JsVal.of_undefined()
+        }
+        return dm_gp(records.arr_get(idx), "v")
+    }
+    if op == "tbl_entries" {
+        var st = dm_gp(state.share(), "st")
+        dm_assert_readable(st)
+        var records = dm_gp(state, "records")
+        var out = JsVal.of_array()
+        var i = 0
+        while i < records.arr_len() {
+            var rec = records.arr_get(i)
+            var pair = JsVal.of_array()
+            pair.arr_push(dm_gp(rec.share(), "k"))
+            pair.arr_push(dm_gp(rec, "v"))
+            out.arr_push(pair)
+            i = i + 1
+        }
+        return out
+    }
+    if op == "tbl_keys" {
+        var st = dm_gp(state.share(), "st")
+        dm_assert_readable(st)
+        var records = dm_gp(state, "records")
+        var out = JsVal.of_array()
+        var i = 0
+        while i < records.arr_len() {
+            out.arr_push(dm_gp(records.arr_get(i), "k"))
+            i = i + 1
+        }
+        return out
+    }
+    if op == "tbl_put" {
+        var st = dm_gp(state.share(), "st")
+        var jst = JsVal.of_object()
+        jst.set_str("tbl", state)
+        jst.set_str("key", dm_arg(args, 0))
+        jst.set_str("value", dm_arg(args, 1))
+        return dm_enqueue(st, dm_mk_cb("job_put", jst))
+    }
+    if op == "job_put" {
+        var tbl = dm_gp(state.share(), "tbl")
+        var st = dm_gp(tbl.share(), "st")
+        var unit = dm_gp(st, "unit")
+        var tname = dm_gp(tbl, "tableName")
+        var key = dm_gp(state.share(), "key")
+        var val = dm_gp(state, "value")
+        var p = dm_call_3(dm_gp(unit.share(), "putRecord"), unit, tname, key, val)
+        return promise_then(promise_resolve(p), dm_mk_cb("after_put", state), JsVal.of_undefined())
+    }
+    if op == "after_put" {
+        var tbl = dm_gp(state.share(), "tbl")
+        var st = dm_gp(tbl.share(), "st")
+        var records = dm_gp(tbl.share(), "records")
+        var tname = dm_gp(tbl, "tableName").as_str()
+        var key = dm_gp(state.share(), "key").as_str()
+        var val = dm_gp(state, "value")
+        dm_records_set(records, key.clone(), val.share())
+        var dname = dm_gp(st.share(), "name").as_str()
+        dm_emit_changed(st, dm_make_change_put(dname, tname, key, val))
+        return JsVal.of_undefined()
+    }
+    if op == "tbl_delete" {
+        var st = dm_gp(state.share(), "st")
+        var jst = JsVal.of_object()
+        jst.set_str("tbl", state)
+        jst.set_str("key", dm_arg(args, 0))
+        return dm_enqueue(st, dm_mk_cb("job_delete", jst))
+    }
+    if op == "job_delete" {
+        var tbl = dm_gp(state.share(), "tbl")
+        var records = dm_gp(tbl.share(), "records")
+        var key = dm_gp(state.share(), "key").as_str()
+        if dm_records_find(records, key.clone()) < 0 {
+            return JsVal.of_bool(false)
+        }
+        var st = dm_gp(tbl.share(), "st")
+        var unit = dm_gp(st, "unit")
+        var tname = dm_gp(tbl, "tableName")
+        var p = dm_call_2(dm_gp(unit.share(), "deleteRecord"), unit, tname, JsVal.of_str(key))
+        return promise_then(promise_resolve(p), dm_mk_cb("after_delete", state), JsVal.of_undefined())
+    }
+    if op == "after_delete" {
+        var tbl = dm_gp(state.share(), "tbl")
+        var st = dm_gp(tbl.share(), "st")
+        var records = dm_gp(tbl.share(), "records")
+        var tname = dm_gp(tbl, "tableName").as_str()
+        var key = dm_gp(state, "key").as_str()
+        var idx = dm_records_find(records.share(), key.clone())
+        if idx >= 0 {
+            records.arr_splice_remove_one(idx)
+        }
+        var dname = dm_gp(st.share(), "name").as_str()
+        dm_emit_changed(st, dm_make_change_del(dname, tname, key))
+        return JsVal.of_bool(true)
+    }
+    if op == "tbl_delete_many" {
+        var st = dm_gp(state.share(), "st")
+        var jst = JsVal.of_object()
+        jst.set_str("tbl", state)
+        jst.set_str("keys", dm_arg(args, 0))
+        return dm_enqueue(st, dm_mk_cb("job_delete_many", jst))
+    }
+    if op == "job_delete_many" {
+        var tbl = dm_gp(state.share(), "tbl")
+        var records = dm_gp(tbl.share(), "records")
+        var keys = dm_gp(state.share(), "keys")
+        var present = JsVal.of_array()
+        var i = 0
+        while i < keys.arr_len() {
+            var k = keys.arr_get(i).as_str()
+            if !dm_str_list_has(present.share(), k.clone()) && dm_records_find(records.share(), k.clone()) >= 0 {
+                present.arr_push(JsVal.of_str(k))
+            }
+            i = i + 1
+        }
+        if present.arr_len() == 0 {
+            return JsVal.of_int(0)
+        }
+        var st = dm_gp(tbl.share(), "st")
+        var unit = dm_gp(st, "unit")
+        var tname = dm_gp(tbl, "tableName")
+        var p = dm_call_2(dm_gp(unit.share(), "deleteRecords"), unit, tname, present.share())
+        var ast = JsVal.of_object()
+        ast.set_str("tbl", tbl)
+        ast.set_str("present", present)
+        return promise_then(promise_resolve(p), dm_mk_cb("after_delete_many", ast), JsVal.of_undefined())
+    }
+    if op == "after_delete_many" {
+        var tbl = dm_gp(state.share(), "tbl")
+        var present = dm_gp(state, "present")
+        var st = dm_gp(tbl.share(), "st")
+        var records = dm_gp(tbl.share(), "records")
+        var tname = dm_gp(tbl, "tableName").as_str()
+        var dname = dm_gp(st.share(), "name").as_str()
+        var i = 0
+        while i < present.arr_len() {
+            var k = present.arr_get(i).as_str()
+            var idx = dm_records_find(records.share(), k)
+            if idx >= 0 {
+                records.arr_splice_remove_one(idx)
+            }
+            i = i + 1
+        }
+        var j = 0
+        while j < present.arr_len() {
+            var k2 = present.arr_get(j).as_str()
+            dm_emit_changed(st.share(), dm_make_change_del(dname.clone(), tname.clone(), k2))
+            j = j + 1
+        }
+        return JsVal.of_int(present.arr_len())
+    }
+    if op == "tbl_update" {
+        var st = dm_gp(state.share(), "st")
+        var jst = JsVal.of_object()
+        jst.set_str("tbl", state)
+        jst.set_str("key", dm_arg(args, 0))
+        jst.set_str("fn", dm_arg(args, 1))
+        return dm_enqueue(st, dm_mk_cb("job_update", jst))
+    }
+    if op == "job_update" {
+        var tbl = dm_gp(state.share(), "tbl")
+        var st = dm_gp(tbl.share(), "st")
+        var records = dm_gp(tbl.share(), "records")
+        var tname = dm_gp(tbl.share(), "tableName").as_str()
+        var key = dm_gp(state.share(), "key").as_str()
+        var idx = dm_records_find(records.share(), key.clone())
+        if idx < 0 {
+            var dname = dm_gp(st, "name").as_str()
+            return promise_reject(domain_error_create(
+                "missing-key",
+                "domain '" + dname + "' table '" + tname + "' has no record '" + key + "' to update",
+                JsVal.of_undefined()
+            ))
+        }
+        var cur = dm_gp(records.arr_get(idx), "v")
+        var fn_cb = dm_gp(state, "fn")
+        var next_val = dm_call_1(fn_cb, JsVal.of_undefined(), cur)
+        var unit = dm_gp(st, "unit")
+        var p = dm_call_3(dm_gp(unit.share(), "putRecord"), unit, JsVal.of_str(tname), JsVal.of_str(key.clone()), next_val.share())
+        var ast = JsVal.of_object()
+        ast.set_str("tbl", tbl)
+        ast.set_str("key", JsVal.of_str(key))
+        ast.set_str("next", next_val)
+        return promise_then(promise_resolve(p), dm_mk_cb("after_update", ast), JsVal.of_undefined())
+    }
+    if op == "after_update" {
+        var tbl = dm_gp(state.share(), "tbl")
+        var st = dm_gp(tbl.share(), "st")
+        var records = dm_gp(tbl.share(), "records")
+        var tname = dm_gp(tbl, "tableName").as_str()
+        var dname = dm_gp(st.share(), "name").as_str()
+        var key = dm_gp(state.share(), "key").as_str()
+        var next_val = dm_gp(state, "next")
+        dm_records_set(records, key.clone(), next_val.share())
+        dm_emit_changed(st, dm_make_change_put(dname, tname, key, next_val.share()))
+        return next_val
+    }
+    if op == "global_get" {
+        dm_assert_readable(state.share())
+        return dm_gp(state, "globalValue")
+    }
+    if op == "global_set" {
+        var jst = JsVal.of_object()
+        jst.set_str("st", state.share())
+        jst.set_str("value", dm_arg(args, 0))
+        return dm_enqueue(state, dm_mk_cb("job_global_set", jst))
+    }
+    if op == "job_global_set" {
+        var st = dm_gp(state.share(), "st")
+        var unit = dm_gp(st, "unit")
+        var val = dm_gp(state, "value")
+        var p = dm_call_1(dm_gp(unit.share(), "setGlobal"), unit, val)
+        return promise_then(promise_resolve(p), dm_mk_cb("after_global_set", state), JsVal.of_undefined())
+    }
+    if op == "after_global_set" {
+        var st = dm_gp(state.share(), "st")
+        var val = dm_gp(state, "value")
+        st.set_str("globalValue", val.share())
+        var dname = dm_gp(st.share(), "name").as_str()
+        dm_emit_changed(st, dm_make_change_put(dname, "", "", val))
+        return JsVal.of_undefined()
+    }
+    if op == "dom_table" {
+        var tname = dm_arg(args, 0).as_str()
+        var tables = dm_gp(state.share(), "tables")
+        var idx = dm_records_find(tables.share(), tname.clone())
+        if idx < 0 {
+            var dname = dm_gp(state, "name").as_str()
+            throw_plain_error("Error", "domain '" + dname + "' declares no table '" + tname + "'")
+            return JsVal.of_undefined()
+        }
+        return dm_gp(tables.arr_get(idx), "v")
+    }
+    if op == "dom_close" {
+        var disp = dm_gp(state.share(), "disposal")
+        if disp.tag() != TAG_UNDEFINED {
+            return disp
+        }
+        state.set_str("disposing", JsVal.of_bool(true))
+        var chain = dm_gp(state.share(), "chain")
+        var p = promise_then(promise_resolve(chain), dm_mk_cb("close_after_chain", state.share()), JsVal.of_undefined())
+        state.set_str("disposal", p.share())
+        return p
+    }
+    if op == "close_after_chain" {
+        var unit = dm_gp(state.share(), "unit")
+        var p = dm_call_0(dm_gp(unit.share(), "close"), unit)
+        return promise_then(promise_resolve(p), dm_mk_cb("close_finish", state), JsVal.of_undefined())
+    }
+    if op == "close_finish" {
+        state.set_str("closed", JsVal.of_bool(true))
+        var on_closed = dm_gp(state, "onClosed")
+        var _r = dm_call_0(on_closed, JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type DmCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return dm_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DmCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn dm_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), DmCb { op: op.clone(), state: state })
+}
+
+fn make_table_handle(st JsVal, table_name Str, records JsVal) JsVal {
+    var tstate = JsVal.of_object()
+    tstate.set_str("st", st)
+    tstate.set_str("tableName", JsVal.of_str(table_name))
+    tstate.set_str("records", records)
+    var target = JsVal.of_object()
+    target.set_str("get", dm_mk_cb("tbl_get", tstate.share()))
+    target.set_str("entries", dm_mk_cb("tbl_entries", tstate.share()))
+    target.set_str("keys", dm_mk_cb("tbl_keys", tstate.share()))
+    target.set_str("put", dm_mk_cb("tbl_put", tstate.share()))
+    target.set_str("delete", dm_mk_cb("tbl_delete", tstate.share()))
+    target.set_str("deleteMany", dm_mk_cb("tbl_delete_many", tstate.share()))
+    target.set_str("update", dm_mk_cb("tbl_update", tstate.share()))
+    return create_proxy(target, TableProxy { state: tstate })
+}
+
+/// Construct a `DomainImpl` runtime instance over a validated snapshot.
+pub fn domain_impl_create(
+    ctx_js JsVal,
+    dom_spec JsVal,
+    unit JsVal,
+    table_records JsVal,
+    global_value JsVal,
+    on_closed JsVal
+) JsVal {
+    var dname = dm_gp(dom_spec.share(), "name").as_str()
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js)
+    st.set_str("name", JsVal.of_str(dname.clone()))
+    st.set_str("unit", unit)
+    st.set_str("tables", JsVal.of_array())
+    st.set_str("globalValue", global_value)
+    st.set_str("globalHandle", JsVal.of_undefined())
+    st.set_str("chain", promise_resolve(JsVal.of_undefined()))
+    st.set_str("disposing", JsVal.of_bool(false))
+    st.set_str("failure", JsVal.of_undefined())
+    st.set_str("closed", JsVal.of_bool(false))
+    st.set_str("disposal", JsVal.of_undefined())
+    st.set_str("onClosed", on_closed)
+
+    var tables_arr = dm_gp(st.share(), "tables")
+    var i = 0
+    while i < table_records.arr_len() {
+        var entry = table_records.arr_get(i)
+        var tname = dm_gp(entry.share(), "k").as_str()
+        var recs = dm_gp(entry, "v")
+        dm_records_set(tables_arr.share(), tname.clone(), make_table_handle(st.share(), tname, recs))
+        i = i + 1
+    }
+
+    var global_spec = dm_gp(dom_spec, "global")
+    if global_spec.tag() != TAG_UNDEFINED {
+        var gh = JsVal.of_object()
+        gh.set_str("get", dm_mk_cb("global_get", st.share()))
+        gh.set_str("set", dm_mk_cb("global_set", st.share()))
+        st.set_str("globalHandle", gh)
+    }
+
+    var target = JsVal.of_object()
+    target.set_str("name", JsVal.of_str(dname))
+    target.set_str("table", dm_mk_cb("dom_table", st.share()))
+    target.set_str("close", dm_mk_cb("dom_close", st.share()))
+    return create_proxy(target, DomainProxy { st: st })
+}

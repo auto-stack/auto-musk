@@ -1,0 +1,732 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/storage-domain.ts` (PLAN-071).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_storage.index.Storage
+use dsh_storage.index.StorageError
+use dsh_storage.index.storage_backend_service_key
+use dsh_storage_domain.index.define_domain
+use dsh_storage_domain.index.descriptor_of
+use dsh_storage_domain.index.domain_table
+use dsh_storage_domain.index.is_domain_error
+use dsh_storage_domain.index.storage_domain_plugin
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-19`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+const PROMISE_REJECTED int = 2
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            var v = proxy_get(fields.share(), JsKey.str(kn.clone()), fields.share())
+            if v.tag() != TAG_UNDEFINED {
+                row.set_str(kn, v)
+            }
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn await_promise(p JsVal) JsVal {
+    drain_microtasks()
+    if promise_state(p.share()) == PROMISE_REJECTED {
+        return promise_reason(p)
+    }
+    return promise_value(p)
+}
+
+fn is_rejected(p JsVal) bool {
+    drain_microtasks()
+    return promise_state(p) == PROMISE_REJECTED
+}
+
+fn dispose_fiber(fiber_js JsVal) void {
+    var disp = gp(fiber_js.share(), "dispose")
+    var p = call_0(disp, fiber_js)
+    var _r = await_promise(p)
+}
+
+fn err_obj(err JsVal) JsVal {
+    var out = JsVal.of_object()
+    var nm = gp(err.share(), "name")
+    var name_s = ""
+    if nm.tag() == TAG_STR {
+        name_s = nm.as_str()
+    }
+    var cd = gp(err.share(), "code")
+    var code_s = ""
+    if cd.tag() == TAG_STR {
+        code_s = cd.as_str()
+    }
+    out.set_str("name", JsVal.of_str(name_s))
+    out.set_str("code", JsVal.of_str(code_s))
+    var detail = gp(err, "detail")
+    if detail.tag() != TAG_UNDEFINED {
+        out.set_str("detail", detail)
+    }
+    return out
+}
+
+fn sp_dispatch(op Str, state JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "str_parse" {
+        var v = arg_at(args, 0)
+        if v.tag() == TAG_STR {
+            return v
+        }
+        throw_plain_error("ZodError", "expected string")
+        return JsVal.of_undefined()
+    }
+    if op == "str_safe" {
+        var v = arg_at(args, 0)
+        var res = JsVal.of_object()
+        res.set_str("success", JsVal.of_bool(v.tag() == TAG_STR))
+        return res
+    }
+    if op == "str_null_parse" {
+        var v = arg_at(args, 0)
+        if v.tag() == TAG_STR || v.tag() == TAG_NULL {
+            return v
+        }
+        throw_plain_error("ZodError", "expected string or null")
+        return JsVal.of_undefined()
+    }
+    if op == "str_null_safe" {
+        var v = arg_at(args, 0)
+        var ok = v.tag() == TAG_STR || v.tag() == TAG_NULL
+        var res = JsVal.of_object()
+        res.set_str("success", JsVal.of_bool(ok))
+        return res
+    }
+    if op == "item_parse" {
+        var v = arg_at(args, 0)
+        if v.tag() == TAG_OBJECT {
+            var cv = gp(v.share(), "count")
+            if cv.tag() == TAG_INT || cv.tag() == TAG_FLOAT {
+                var out = JsVal.of_object()
+                out.set_str("count", cv)
+                return out
+            }
+        }
+        throw_plain_error("ZodError", "expected object with numeric count")
+        return JsVal.of_undefined()
+    }
+    if op == "item_safe" {
+        var v = arg_at(args, 0)
+        var ok = false
+        if v.tag() == TAG_OBJECT {
+            var cv = gp(v, "count")
+            ok = cv.tag() == TAG_INT || cv.tag() == TAG_FLOAT
+        }
+        var res = JsVal.of_object()
+        res.set_str("success", JsVal.of_bool(ok))
+        return res
+    }
+    if op == "unit_open" {
+        var unit = JsVal.of_object()
+        unit.set_str("loadAll", mk_cb("unit_load_all", state.share()))
+        unit.set_str("putRecord", mk_cb("unit_put", state.share()))
+        unit.set_str("deleteRecord", mk_cb("unit_del", state.share()))
+        unit.set_str("deleteRecords", mk_cb("unit_del_many", state.share()))
+        unit.set_str("setGlobal", mk_cb("unit_set_global", state.share()))
+        unit.set_str("close", mk_cb("unit_close", state.share()))
+        var with_backup = gp(state, "withBackup").as_bool()
+        if with_backup {
+            unit.set_str("backupRecord", mk_cb("unit_backup", state))
+        }
+        return promise_resolve(unit)
+    }
+    if op == "unit_load_all" {
+        return promise_resolve(gp(state, "initial"))
+    }
+    if op == "unit_put" {
+        var pref = gp(state, "poisonRef")
+        var active = gp(pref, "active").as_bool()
+        if active {
+            return promise_reject(StorageError.create("unknown-state", "medium poisoned", JsVal.of_undefined()).js_val)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "unit_del" {
+        var pref = gp(state, "poisonRef")
+        var active = gp(pref, "active").as_bool()
+        if active {
+            return promise_reject(StorageError.create("unknown-state", "medium poisoned", JsVal.of_undefined()).js_val)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "unit_del_many" {
+        var pref = gp(state, "poisonRef")
+        var active = gp(pref, "active").as_bool()
+        if active {
+            return promise_reject(StorageError.create("unknown-state", "medium poisoned", JsVal.of_undefined()).js_val)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "unit_set_global" {
+        var pref = gp(state, "poisonRef")
+        var active = gp(pref, "active").as_bool()
+        if active {
+            return promise_reject(StorageError.create("unknown-state", "medium poisoned", JsVal.of_undefined()).js_val)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "unit_backup" {
+        var table = arg_at(args, 0).as_str()
+        var key = arg_at(args, 1).as_str()
+        var dest = "backup/" + table + "/" + key + ".bak"
+        gp(state, "backedUp").arr_push(JsVal.of_str(dest.clone()))
+        return promise_resolve(JsVal.of_str(dest))
+    }
+    if op == "unit_close" {
+        var c = gp(state.share(), "closes").as_int()
+        state.set_str("closes", JsVal.of_int(c + 1))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "capture_log" {
+        state.arr_push(arg_at(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "on_changed" {
+        var ev = arg_at(args, 0)
+        var row = JsVal.of_object()
+        row.set_str("domain", gp(ev.share(), "domain"))
+        row.set_str("table", gp(ev.share(), "table"))
+        row.set_str("key", gp(ev.share(), "key"))
+        row.set_str("op", gp(ev, "operation"))
+        gp(state.share(), "events").arr_push(row)
+        var throw_once = gp(state.share(), "throwOnce").as_bool()
+        if throw_once {
+            state.set_str("throwOnce", JsVal.of_bool(false))
+            throw_plain_error("Error", "listener boom")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "inc_count" {
+        var cur = arg_at(args, 0)
+        var n = gp(cur, "count").as_int()
+        var out = JsVal.of_object()
+        out.set_str("count", JsVal.of_int(n + 10))
+        return out
+    }
+    if op == "identity" {
+        return arg_at(args, 0)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpCb { op: op.clone(), state: state })
+}
+
+fn make_str_schema(nullable bool) JsVal {
+    var s = JsVal.of_object()
+    if nullable {
+        s.set_str("parse", mk_cb("str_null_parse", JsVal.of_undefined()))
+        s.set_str("safeParse", mk_cb("str_null_safe", JsVal.of_undefined()))
+    } else {
+        s.set_str("parse", mk_cb("str_parse", JsVal.of_undefined()))
+        s.set_str("safeParse", mk_cb("str_safe", JsVal.of_undefined()))
+    }
+    return s
+}
+
+fn make_item_schema() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("parse", mk_cb("item_parse", JsVal.of_undefined()))
+    s.set_str("safeParse", mk_cb("item_safe", JsVal.of_undefined()))
+    return s
+}
+
+fn make_empty_initial() JsVal {
+    var init = JsVal.of_object()
+    init.set_str("tables", JsVal.of_object())
+    init.set_str("global", JsVal.of_null())
+    return init
+}
+
+fn make_mock_backend(initial JsVal, with_backup bool, fail_unknown bool) JsVal {
+    var pref = JsVal.of_object()
+    pref.set_str("active", JsVal.of_bool(fail_unknown))
+    var st = JsVal.of_object()
+    st.set_str("initial", initial)
+    st.set_str("withBackup", JsVal.of_bool(with_backup))
+    st.set_str("poisonRef", pref.share())
+    st.set_str("backedUp", JsVal.of_array())
+    st.set_str("closes", JsVal.of_int(0))
+
+    var kv = JsVal.of_object()
+    kv.set_str("open", mk_cb("unit_open", st.share()))
+    var backend = JsVal.of_object()
+    backend.set_str("kv", kv)
+    backend.set_str("close", mk_cb("noop", JsVal.of_undefined()))
+
+    var wrap = JsVal.of_object()
+    wrap.set_str("backend", backend)
+    wrap.set_str("state", st)
+    wrap.set_str("poisonRef", pref)
+    return wrap
+}
+
+fn make_spec_simple(name Str, ver int, tables JsVal) JsVal {
+    var sp = JsVal.of_object()
+    sp.set_str("name", JsVal.of_str(name))
+    sp.set_str("version", JsVal.of_int(ver))
+    sp.set_str("tables", tables)
+    return sp
+}
+
+fn make_items_tables() JsVal {
+    var tables = JsVal.of_object()
+    tables.set_str("items", domain_table(make_item_schema()))
+    return tables
+}
+
+fn try_define_domain(sp JsVal) bool {
+    var rejected = false
+    try {
+        var _d = define_domain(sp)
+    } catch _m {
+        rejected = true
+    }
+    return rejected
+}
+
+fn case_1_v01_spec_validation_and_descriptor() void {
+    var c = "case_1_v01_spec_validation_and_descriptor"
+    var compat = JsVal.of_array()
+    compat.arr_push(JsVal.of_int(0))
+    compat.arr_push(JsVal.of_int(1))
+    var gspec = JsVal.of_object()
+    gspec.set_str("schema", make_str_schema(false))
+    gspec.set_str("initial", JsVal.of_str("init"))
+    var sp = JsVal.of_object()
+    sp.set_str("name", JsVal.of_str("sample"))
+    sp.set_str("version", JsVal.of_int(2))
+    sp.set_str("compatibleVersions", compat)
+    sp.set_str("layout", JsVal.of_str("per-record"))
+    sp.set_str("invalidRecords", JsVal.of_str("backup-and-skip"))
+    sp.set_str("global", gspec)
+    sp.set_str("tables", make_items_tables())
+    var dom_spec = define_domain(sp)
+    var desc = descriptor_of(dom_spec)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("descName", gp(desc.share(), "name"))
+    f1.set_str("descVersion", gp(desc.share(), "version"))
+    f1.set_str("descTables", gp(desc.share(), "tables"))
+    f1.set_str("descHasGlobal", gp(desc.share(), "hasGlobal"))
+    f1.set_str("descLayout", gp(desc.share(), "layout"))
+    f1.set_str("descCompat", gp(desc, "compatibleVersions"))
+    emit_trace(c, 1, "valid_spec_and_descriptor", f1)
+
+    var rej = JsVal.of_array()
+    rej.arr_push(JsVal.of_bool(try_define_domain(make_spec_simple("BadName", 1, JsVal.of_object()))))
+    rej.arr_push(JsVal.of_bool(try_define_domain(make_spec_simple("ok", -1, JsVal.of_object()))))
+
+    var b2 = make_spec_simple("ok", 1, JsVal.of_object())
+    var bc = JsVal.of_array()
+    bc.arr_push(JsVal.of_int(1))
+    b2.set_str("compatibleVersions", bc)
+    rej.arr_push(JsVal.of_bool(try_define_domain(b2)))
+
+    var b3 = make_spec_simple("ok", 1, JsVal.of_object())
+    b3.set_str("layout", JsVal.of_str("bad"))
+    rej.arr_push(JsVal.of_bool(try_define_domain(b3)))
+
+    var b4 = make_spec_simple("ok", 1, JsVal.of_object())
+    b4.set_str("invalidRecords", JsVal.of_str("drop"))
+    rej.arr_push(JsVal.of_bool(try_define_domain(b4)))
+
+    var bt = JsVal.of_object()
+    bt.set_str("Bad-Table", domain_table(make_item_schema()))
+    rej.arr_push(JsVal.of_bool(try_define_domain(make_spec_simple("ok", 1, bt))))
+
+    var b6 = make_spec_simple("ok", 1, JsVal.of_object())
+    var bg = JsVal.of_object()
+    bg.set_str("schema", make_str_schema(true))
+    bg.set_str("initial", JsVal.of_null())
+    b6.set_str("global", bg)
+    rej.arr_push(JsVal.of_bool(try_define_domain(b6)))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("rejected", rej)
+    emit_trace(c, 2, "invalid_specs_rejected", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_open_reads_writes_and_events() void {
+    var c = "case_2_v02_open_reads_writes_and_events"
+    var ctx = Context.new()
+    var _s = ctx.plugin(Storage.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var mem = make_mock_backend(make_empty_initial(), false, false)
+    var st_svc = ctx.get_prop("storage")
+    var backend_reg = gp(st_svc.share(), "backend")
+    var _r = call_2(gp(backend_reg.share(), "register"), backend_reg, JsVal.of_str("mem"), gp(mem, "backend"))
+    var _pv = ctx.reflect().provide(storage_backend_service_key("mem"), JsVal.of_bool(true))
+    var cfg = JsVal.of_object()
+    cfg.set_str("backend", JsVal.of_str("mem"))
+    var _pf = ctx.plugin(storage_domain_plugin(), cfg)
+    drain_microtasks()
+
+    var warnings = JsVal.of_array()
+    var logger = ctx.get_prop("logger")
+    var orig_warn = gp(logger.share(), "warn")
+    var _pw = proxy_set(logger.share(), JsKey.str("warn"), mk_cb("capture_log", warnings.share()), logger.share())
+
+    var ev_st = JsVal.of_object()
+    ev_st.set_str("events", JsVal.of_array())
+    ev_st.set_str("throwOnce", JsVal.of_bool(true))
+    var _off = ctx.events().on(JsVal.of_str("domain/changed"), mk_cb("on_changed", ev_st.share()), JsVal.of_undefined())
+
+    var gspec = JsVal.of_object()
+    gspec.set_str("schema", make_str_schema(false))
+    gspec.set_str("initial", JsVal.of_str("seed"))
+    var sp = make_spec_simple("notes", 1, make_items_tables())
+    sp.set_str("global", gspec)
+    var dom_spec = define_domain(sp)
+
+    var dom_fac = gp(st_svc, "domain")
+    var dom = await_promise(call_1(gp(dom_fac.share(), "open"), dom_fac, dom_spec))
+    var tbl = call_1(gp(dom.share(), "table"), dom.share(), JsVal.of_str("items"))
+    var g_handle = gp(dom.share(), "global")
+    var init_global = call_0(gp(g_handle.share(), "get"), g_handle.share())
+    var _gs = await_promise(call_1(gp(g_handle.share(), "set"), g_handle.share(), JsVal.of_str("updated")))
+
+    var v1 = JsVal.of_object()
+    v1.set_str("count", JsVal.of_int(1))
+    var v2 = JsVal.of_object()
+    v2.set_str("count", JsVal.of_int(2))
+    var v3 = JsVal.of_object()
+    v3.set_str("count", JsVal.of_int(3))
+    var _p1 = await_promise(call_2(gp(tbl.share(), "put"), tbl.share(), JsVal.of_str("a"), v1))
+    var _p2 = await_promise(call_2(gp(tbl.share(), "put"), tbl.share(), JsVal.of_str("b"), v2))
+    var _p3 = await_promise(call_2(gp(tbl.share(), "put"), tbl.share(), JsVal.of_str("c"), v3))
+    var next_a = await_promise(call_2(gp(tbl.share(), "update"), tbl.share(), JsVal.of_str("a"), mk_cb("inc_count", JsVal.of_undefined())))
+    var del_missing = await_promise(call_1(gp(tbl.share(), "delete"), tbl.share(), JsVal.of_str("zzz")))
+    var dm_keys = JsVal.of_array()
+    dm_keys.arr_push(JsVal.of_str("b"))
+    dm_keys.arr_push(JsVal.of_str("b"))
+    dm_keys.arr_push(JsVal.of_str("c"))
+    dm_keys.arr_push(JsVal.of_str("missing"))
+    var del_many_count = await_promise(call_1(gp(tbl.share(), "deleteMany"), tbl.share(), dm_keys))
+    var _rw = proxy_set(logger.share(), JsKey.str("warn"), orig_warn, logger)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("initGlobal", init_global)
+    f1.set_str("afterGlobal", call_0(gp(g_handle.share(), "get"), g_handle))
+    f1.set_str("nextA", next_a)
+    f1.set_str("delMissing", del_missing)
+    f1.set_str("delManyCount", del_many_count)
+    f1.set_str("sizeAfter", gp(tbl.share(), "size"))
+    f1.set_str("keysAfter", call_0(gp(tbl.share(), "keys"), tbl))
+    emit_trace(c, 1, "reads_writes_and_counts", f1)
+
+    var events = gp(ev_st, "events")
+    var f2 = JsVal.of_object()
+    f2.set_str("eventCount", JsVal.of_int(events.arr_len()))
+    f2.set_str("events", events)
+    f2.set_str("warnCount", JsVal.of_int(warnings.arr_len()))
+    emit_trace(c, 2, "events_and_listener_containment", f2)
+
+    var _dc = await_promise(call_0(gp(dom.share(), "close"), dom))
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_validation_backup_and_routes() void {
+    var c = "case_3_v03_validation_backup_and_routes"
+    var ctx = Context.new()
+    var _s = ctx.plugin(Storage.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+
+    var bad_item = JsVal.of_object()
+    bad_item.set_str("count", JsVal.of_str("nope"))
+    var mem_items = JsVal.of_object()
+    mem_items.set_str("bad", bad_item.share())
+    var mem_tables = JsVal.of_object()
+    mem_tables.set_str("items", mem_items)
+    var mem_init = JsVal.of_object()
+    mem_init.set_str("tables", mem_tables)
+    mem_init.set_str("global", JsVal.of_null())
+    var mem = make_mock_backend(mem_init, false, false)
+
+    var good_item = JsVal.of_object()
+    good_item.set_str("count", JsVal.of_int(5))
+    var alt_items = JsVal.of_object()
+    alt_items.set_str("bad", bad_item)
+    alt_items.set_str("good", good_item)
+    var alt_tables = JsVal.of_object()
+    alt_tables.set_str("items", alt_items)
+    var alt_init = JsVal.of_object()
+    alt_init.set_str("tables", alt_tables)
+    alt_init.set_str("global", JsVal.of_null())
+    var alt = make_mock_backend(alt_init, true, false)
+
+    var bare = JsVal.of_object()
+    bare.set_str("close", mk_cb("noop", JsVal.of_undefined()))
+
+    var st_svc = ctx.get_prop("storage")
+    var backend_reg = gp(st_svc.share(), "backend")
+    var _r1 = call_2(gp(backend_reg.share(), "register"), backend_reg.share(), JsVal.of_str("mem"), gp(mem, "backend"))
+    var _r2 = call_2(gp(backend_reg.share(), "register"), backend_reg.share(), JsVal.of_str("alt"), gp(alt.share(), "backend"))
+    var _r3 = call_2(gp(backend_reg.share(), "register"), backend_reg, JsVal.of_str("bare"), bare)
+    var _p1 = ctx.reflect().provide(storage_backend_service_key("mem"), JsVal.of_bool(true))
+    var _p2 = ctx.reflect().provide(storage_backend_service_key("alt"), JsVal.of_bool(true))
+    var _p3 = ctx.reflect().provide(storage_backend_service_key("bare"), JsVal.of_bool(true))
+
+    var route_map = JsVal.of_object()
+    route_map.set_str("derived", JsVal.of_str("alt"))
+    route_map.set_str("nokv", JsVal.of_str("bare"))
+    var cfg = JsVal.of_object()
+    cfg.set_str("backend", JsVal.of_str("mem"))
+    cfg.set_str("routes", route_map)
+    var _pf = ctx.plugin(storage_domain_plugin(), cfg)
+    drain_microtasks()
+
+    var errs = JsVal.of_array()
+    var logger = ctx.get_prop("logger")
+    var orig_err = gp(logger.share(), "error")
+    var _pe = proxy_set(logger.share(), JsKey.str("error"), mk_cb("capture_log", errs.share()), logger.share())
+
+    var dom_fac = gp(st_svc, "domain")
+    var inv_err = JsVal.of_object()
+    var p_strict = call_1(gp(dom_fac.share(), "open"), dom_fac.share(), define_domain(make_spec_simple("strict_d", 1, make_items_tables())))
+    if is_rejected(p_strict.share()) {
+        inv_err = err_obj(promise_reason(p_strict))
+    }
+
+    var facet_err = JsVal.of_object()
+    var p_nokv = call_1(gp(dom_fac.share(), "open"), dom_fac.share(), define_domain(make_spec_simple("nokv", 1, make_items_tables())))
+    if is_rejected(p_nokv.share()) {
+        facet_err = err_obj(promise_reason(p_nokv))
+    }
+
+    var derived_sp = make_spec_simple("derived", 1, make_items_tables())
+    derived_sp.set_str("invalidRecords", JsVal.of_str("backup-and-skip"))
+    var derived = await_promise(call_1(gp(dom_fac.share(), "open"), dom_fac.share(), define_domain(derived_sp)))
+    var _re = proxy_set(logger.share(), JsKey.str("error"), orig_err, logger)
+
+    var dup_err = JsVal.of_object()
+    var p_dup = call_1(gp(dom_fac.share(), "open"), dom_fac, define_domain(make_spec_simple("derived", 1, make_items_tables())))
+    if is_rejected(p_dup.share()) {
+        dup_err = err_obj(promise_reason(p_dup))
+    }
+
+    var dtbl = call_1(gp(derived.share(), "table"), derived.share(), JsVal.of_str("items"))
+    var miss_key_err = JsVal.of_object()
+    var p_miss = call_2(gp(dtbl.share(), "update"), dtbl.share(), JsVal.of_str("absent"), mk_cb("identity", JsVal.of_undefined()))
+    if is_rejected(p_miss.share()) {
+        miss_key_err = err_obj(promise_reason(p_miss))
+    }
+
+    var no_global_thrown = false
+    try {
+        var _g = gp(derived.share(), "global")
+    } catch _m {
+        no_global_thrown = true
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("invErr", inv_err)
+    f1.set_str("backedUp", gp(gp(alt, "state"), "backedUp"))
+    f1.set_str("errLogCount", JsVal.of_int(errs.arr_len()))
+    f1.set_str("keptKeys", call_0(gp(dtbl.share(), "keys"), dtbl))
+    emit_trace(c, 1, "validation_and_backup", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("facetErr", facet_err)
+    f2.set_str("dupErr", dup_err)
+    f2.set_str("missKeyErr", miss_key_err)
+    f2.set_str("noGlobalThrown", JsVal.of_bool(no_global_thrown))
+    emit_trace(c, 2, "routes_facet_dup_and_missing", f2)
+
+    var _dc = await_promise(call_0(gp(derived.share(), "close"), derived))
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_quarantine_close_and_unmount() void {
+    var c = "case_4_v04_quarantine_close_and_unmount"
+    var ctx = Context.new()
+    var _s = ctx.plugin(Storage.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var mem = make_mock_backend(make_empty_initial(), false, false)
+    var st_svc = ctx.get_prop("storage")
+    var backend_reg = gp(st_svc.share(), "backend")
+    var _r = call_2(gp(backend_reg.share(), "register"), backend_reg, JsVal.of_str("mem"), gp(mem.share(), "backend"))
+    var _pv = ctx.reflect().provide(storage_backend_service_key("mem"), JsVal.of_bool(true))
+    var cfg = JsVal.of_object()
+    cfg.set_str("backend", JsVal.of_str("mem"))
+    var pf = ctx.plugin(storage_domain_plugin(), cfg)
+    drain_microtasks()
+
+    var dom_spec = define_domain(make_spec_simple("qdom", 1, make_items_tables()))
+    var dom_fac = gp(st_svc.share(), "domain")
+    var dom = await_promise(call_1(gp(dom_fac.share(), "open"), dom_fac.share(), dom_spec.share()))
+    var tbl = call_1(gp(dom.share(), "table"), dom.share(), JsVal.of_str("items"))
+    var v1 = JsVal.of_object()
+    v1.set_str("count", JsVal.of_int(1))
+    var _p1 = await_promise(call_2(gp(tbl.share(), "put"), tbl.share(), JsVal.of_str("ok"), v1))
+
+    var pref = gp(mem.share(), "poisonRef")
+    pref.set_str("active", JsVal.of_bool(true))
+    var v2 = JsVal.of_object()
+    v2.set_str("count", JsVal.of_int(2))
+    var poison_err = JsVal.of_object()
+    var p_bad = call_2(gp(tbl.share(), "put"), tbl.share(), JsVal.of_str("bad"), v2)
+    if is_rejected(p_bad.share()) {
+        poison_err = err_obj(promise_reason(p_bad))
+    }
+
+    var read_q = JsVal.of_object()
+    try {
+        var _g1 = call_1(gp(tbl.share(), "get"), tbl.share(), JsVal.of_str("ok"))
+    } catch m {
+        read_q = err_obj(take_thrown_val(m))
+    }
+
+    var _c1 = await_promise(call_0(gp(dom.share(), "close"), dom.share()))
+    var _c2 = await_promise(call_0(gp(dom.share(), "close"), dom))
+
+    var read_closed = JsVal.of_object()
+    try {
+        var _g2 = call_1(gp(tbl.share(), "get"), tbl, JsVal.of_str("ok"))
+    } catch m {
+        read_closed = err_obj(take_thrown_val(m))
+    }
+
+    var mem_state = gp(mem, "state")
+    var f1 = JsVal.of_object()
+    f1.set_str("poisonErr", poison_err)
+    f1.set_str("readQuarantined", read_q)
+    f1.set_str("readClosed", read_closed)
+    f1.set_str("closeCount", gp(mem_state.share(), "closes"))
+    emit_trace(c, 1, "quarantine_and_close", f1)
+
+    pref.set_str("active", JsVal.of_bool(false))
+    var reopened = await_promise(call_1(gp(dom_fac.share(), "open"), dom_fac.share(), dom_spec))
+    var has_before_unmount = call_1(gp(dom_fac.share(), "get"), dom_fac, JsVal.of_str("qdom")).tag() != TAG_UNDEFINED
+    dispose_fiber(pf.js_val)
+
+    var unmounted_err = JsVal.of_object()
+    try {
+        var _d2 = gp(st_svc, "domain")
+    } catch m {
+        unmounted_err = err_obj(take_thrown_val(m))
+    }
+
+    var reopened_closed = false
+    try {
+        var rtbl = call_1(gp(reopened.share(), "table"), reopened, JsVal.of_str("items"))
+        var _g3 = call_1(gp(rtbl.share(), "get"), rtbl, JsVal.of_str("ok"))
+    } catch m {
+        var ev = take_thrown_val(m)
+        var cd = gp(ev.share(), "code")
+        reopened_closed = is_domain_error(ev) && cd.tag() == TAG_STR && cd.as_str() == "closed"
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("hasBeforeUnmount", JsVal.of_bool(has_before_unmount))
+    f2.set_str("unmountedErr", unmounted_err)
+    f2.set_str("reopenedClosed", JsVal.of_bool(reopened_closed))
+    f2.set_str("totalCloses", gp(mem_state, "closes"))
+    emit_trace(c, 2, "reopen_and_plugin_unmount", f2)
+    dispose_fiber(ctx.fiber().js_val)
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_spec_validation_and_descriptor()
+    case_2_v02_open_reads_writes_and_events()
+    case_3_v03_validation_backup_and_routes()
+    case_4_v04_quarantine_close_and_unmount()
+    print("ALL_SPEC_PASS|4")
+}
