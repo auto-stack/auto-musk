@@ -1,0 +1,1311 @@
+// Pure Auto `@deepseek-ai/dsh-terminal` service registry mirrored from
+// `packages/terminal/terminal/src/index.ts`
+// (blob 2e6e78b6eac484f5271d47715f89dacd19d03ea2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.promise_all
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use types.terminal_session_id_value
+
+pub use error.is_aggregate_error
+pub use error.is_terminal_backend_cleanup_error
+pub use error.is_terminal_error
+pub use error.is_terminal_harness_error
+pub use error.make_aggregate_error
+pub use error.make_terminal_backend_cleanup_error
+pub use error.make_terminal_error
+pub use error.terminal_error_codes
+pub use types.terminal_allowed_signals
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+var _tm_ctor_box List<JsVal> = List<JsVal>.new()
+
+/// Brand one registry-minted string as a `TerminalSessionId`.
+pub fn terminal_session_id(value Str) Str {
+    return terminal_session_id_value(value)
+}
+
+fn tm_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tm_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn tm_is_obj(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_OBJECT
+}
+
+fn tm_is_fn(v JsVal) bool {
+    return v.tag() == TAG_FUNC
+}
+
+fn tm_is_undef_or_null(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_UNDEFINED || t == TAG_NULL
+}
+
+fn tm_call(fn_val JsVal, this_val JsVal, args List<JsVal>) JsVal {
+    return proxy_apply(fn_val, this_val, args)
+}
+
+fn tm_call0(obj JsVal, method Str) JsVal {
+    return proxy_apply(tm_gp(obj.share(), method), obj, List<JsVal>.new())
+}
+
+fn tm_call1(obj JsVal, method Str, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0)
+    return proxy_apply(tm_gp(obj.share(), method), obj, args)
+}
+
+fn tm_call2(obj JsVal, method Str, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0)
+    args.push(a1)
+    return proxy_apply(tm_gp(obj.share(), method), obj, args)
+}
+
+fn tm_plain_err(msg Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("__is_error", JsVal.of_bool(true))
+    e.set_str("name", JsVal.of_str("Error"))
+    e.set_str("message", JsVal.of_str(msg))
+    return e
+}
+
+fn tm_fn(name Str, op Str, state JsVal) JsVal {
+    return register_js_function(name, 0, false, JsVal.of_undefined(), TmCb { op: op, state: state })
+}
+
+// --- Pure Auto AbortController / AbortSignal helpers ---
+
+fn tm_make_abort_controller() JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("reason", JsVal.of_undefined())
+    sig.set_str("_listeners", JsVal.of_array())
+    sig.set_str("throwIfAborted", tm_fn("throwIfAborted", "sig_throw", sig.share()))
+    sig.set_str("addEventListener", tm_fn("addEventListener", "sig_add", sig.share()))
+    var ctrl = JsVal.of_object()
+    ctrl.set_str("signal", sig.share())
+    ctrl.set_str("abort", tm_fn("abort", "ctrl_abort", sig))
+    return ctrl
+}
+
+fn tm_fire_abort(sig JsVal, reason JsVal) void {
+    if tm_gp(sig.share(), "aborted").as_bool() {
+        return
+    }
+    sig.set_str("aborted", JsVal.of_bool(true))
+    var r = reason.share()
+    if r.tag() == TAG_UNDEFINED {
+        r = tm_plain_err("This operation was aborted")
+    }
+    sig.set_str("reason", r)
+    var listeners = tm_gp(sig, "_listeners")
+    var i = 0
+    while i < listeners.arr_len() {
+        var cb = listeners.arr_get(i)
+        if tm_is_fn(cb) {
+            var _res = tm_call(cb, JsVal.of_undefined(), List<JsVal>.new())
+        }
+        i = i + 1
+    }
+}
+
+fn tm_combine_signals(s1 JsVal, s2 JsVal) JsVal {
+    if tm_is_undef_or_null(s1) {
+        return s2
+    }
+    if tm_is_undef_or_null(s2) {
+        return s1
+    }
+    var ctrl = tm_make_abort_controller()
+    var out_sig = tm_gp(ctrl.share(), "signal")
+    if tm_gp(s1.share(), "aborted").as_bool() {
+        tm_fire_abort(out_sig.share(), tm_gp(s1, "reason"))
+        return out_sig
+    }
+    if tm_gp(s2.share(), "aborted").as_bool() {
+        tm_fire_abort(out_sig.share(), tm_gp(s2, "reason"))
+        return out_sig
+    }
+    var fwd1 = tm_fn("onAbort1", "sig_forward", ctrl_pair(out_sig.share(), s1.share()))
+    var fwd2 = tm_fn("onAbort2", "sig_forward", ctrl_pair(out_sig.share(), s2.share()))
+    var add1 = tm_gp(s1.share(), "addEventListener")
+    if tm_is_fn(add1) {
+        var _a1 = tm_call2(s1, "addEventListener", JsVal.of_str("abort"), fwd1)
+    }
+    var add2 = tm_gp(s2.share(), "addEventListener")
+    if tm_is_fn(add2) {
+        var _a2 = tm_call2(s2, "addEventListener", JsVal.of_str("abort"), fwd2)
+    }
+    return out_sig
+}
+
+fn ctrl_pair(out_sig JsVal, src_sig JsVal) JsVal {
+    var p = JsVal.of_object()
+    p.set_str("out", out_sig)
+    p.set_str("src", src_sig)
+    return p
+}
+
+/// Check if `sig` is aborted; returns `{ aborted: bool, reason: JsVal }`.
+fn tm_check_aborted(sig JsVal) JsVal {
+    var res = JsVal.of_object()
+    res.set_str("aborted", JsVal.of_bool(false))
+    res.set_str("reason", JsVal.of_undefined())
+    if tm_is_undef_or_null(sig) {
+        return res
+    }
+    if tm_gp(sig.share(), "aborted").as_bool() {
+        res.set_str("aborted", JsVal.of_bool(true))
+        var r = tm_gp(sig, "reason")
+        if r.tag() == TAG_UNDEFINED {
+            r = tm_plain_err("This operation was aborted")
+        }
+        res.set_str("reason", r)
+    }
+    return res
+}
+
+// --- Pure Auto Promise.allSettled ---
+
+fn tm_all_settled(items JsVal) JsVal {
+    var n = items.arr_len()
+    if n == 0 {
+        return promise_resolve(JsVal.of_array())
+    }
+    var pwr = promise_with_resolvers()
+    var results = JsVal.of_array()
+    var i = 0
+    while i < n {
+        results.arr_push(JsVal.of_undefined())
+        i = i + 1
+    }
+    var st = JsVal.of_object()
+    st.set_str("remaining", JsVal.of_int(n))
+    st.set_str("results", results)
+    st.set_str("resolve", tm_gp(pwr.share(), "resolve"))
+    var j = 0
+    while j < n {
+        var idx = j
+        var slot_ok = JsVal.of_object()
+        slot_ok.set_str("st", st.share())
+        slot_ok.set_str("idx", JsVal.of_int(idx))
+        slot_ok.set_str("ok", JsVal.of_bool(true))
+        var slot_err = JsVal.of_object()
+        slot_err.set_str("st", st.share())
+        slot_err.set_str("idx", JsVal.of_int(idx))
+        slot_err.set_str("ok", JsVal.of_bool(false))
+        var p = promise_resolve(items.arr_get(j))
+        var _t = promise_then(
+            p,
+            tm_fn("onFulfilled", "settled_item", slot_ok),
+            tm_fn("onRejected", "settled_item", slot_err),
+        )
+        j = j + 1
+    }
+    return tm_gp(pwr, "promise")
+}
+
+// --- Array-backed registry helpers (strict reference identity via JsVal.same_ref) ---
+
+fn tm_find_backend_idx(state JsVal, typ Str) int {
+    var arr = tm_gp(state, "backends")
+    var i = 0
+    while i < arr.arr_len() {
+        var entry = arr.arr_get(i)
+        if tm_gp(entry, "type").as_str() == typ {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tm_find_session_idx(state JsVal, id Str) int {
+    var arr = tm_gp(state, "sessions")
+    var i = 0
+    while i < arr.arr_len() {
+        var entry = arr.arr_get(i)
+        if tm_gp(entry, "id").as_str() == id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tm_arr_remove_at(arr JsVal, idx int) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        if i != idx {
+            out.arr_push(arr.arr_get(i))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn tm_owner_has_ref(arr JsVal, owner JsVal) int {
+    var i = 0
+    while i < arr.arr_len() {
+        var entry = arr.arr_get(i)
+        if tm_gp(entry, "owner").same_ref(owner) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tm_is_disposed_owner(state JsVal, owner JsVal) bool {
+    var arr = tm_gp(state, "disposedOwners")
+    var i = 0
+    while i < arr.arr_len() {
+        if arr.arr_get(i).same_ref(owner) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn tm_is_live_owner(state JsVal, owner JsVal) bool {
+    if tm_is_disposed_owner(state.share(), owner.share()) {
+        return false
+    }
+    var ctx = tm_gp(state, "ctx")
+    var get_fn = tm_gp(ctx.share(), "get")
+    if !tm_is_fn(get_fn) {
+        return false
+    }
+    var agents = tm_call1(ctx, "get", JsVal.of_str("agents"))
+    if tm_is_undef_or_null(agents) {
+        return false
+    }
+    var owner_id = tm_gp(owner.share(), "id")
+    var got = tm_call1(agents, "get", owner_id)
+    return got.same_ref(owner)
+}
+
+fn tm_expect_owned(state JsVal, owner JsVal, id Str) JsVal {
+    var idx = tm_find_session_idx(state.share(), id.clone())
+    if idx < 0 {
+        throw_js_val(make_terminal_error("unknown PTY session " + id, "NO_SESSION", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var rec = tm_gp(state, "sessions").arr_get(idx)
+    if !(tm_gp(rec.share(), "owner").same_ref(owner)) {
+        throw_js_val(make_terminal_error("PTY session " + id + " belongs to another agent", "FOREIGN_SESSION", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    return rec
+}
+
+fn tm_snapshot(rec JsVal, include_motd bool, motd Str) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("sessionId", tm_gp(rec.share(), "id"))
+    if tm_gp(rec.share(), "hasName").as_bool() {
+        out.set_str("name", tm_gp(rec.share(), "name"))
+    }
+    out.set_str("type", tm_gp(rec.share(), "type"))
+    var sess = tm_gp(rec, "session")
+    var pid = tm_gp(sess.share(), "pid")
+    if pid.tag() != TAG_UNDEFINED {
+        out.set_str("pid", pid)
+    }
+    out.set_str("status", tm_call0(sess, "status"))
+    if include_motd {
+        out.set_str("motd", JsVal.of_str(motd))
+    }
+    return out
+}
+
+fn tm_remove_pending_spawn(state JsVal, pending JsVal) void {
+    var owner = tm_gp(pending.share(), "owner")
+    var list = tm_gp(state.share(), "pendingSpawns")
+    var i = tm_owner_has_ref(list.share(), owner)
+    if i < 0 {
+        return
+    }
+    var entry = list.arr_get(i)
+    var spawns = tm_gp(entry.share(), "spawns")
+    var kept = JsVal.of_array()
+    var j = 0
+    while j < spawns.arr_len() {
+        var sp = spawns.arr_get(j)
+        if !(sp.same_ref(pending)) {
+            kept.arr_push(sp)
+        }
+        j = j + 1
+    }
+    if kept.arr_len() == 0 {
+        state.set_str("pendingSpawns", tm_arr_remove_at(list, i))
+    } else {
+        entry.set_str("spawns", kept)
+    }
+}
+
+fn tm_release_name(state JsVal, owner JsVal, name Str) void {
+    var list = tm_gp(state.share(), "reservedNames")
+    var i = tm_owner_has_ref(list.share(), owner)
+    if i < 0 {
+        return
+    }
+    var entry = list.arr_get(i)
+    var names = tm_gp(entry.share(), "names")
+    var kept = JsVal.of_array()
+    var j = 0
+    while j < names.arr_len() {
+        var cur = names.arr_get(j)
+        if cur.as_str() != name {
+            kept.arr_push(cur)
+        }
+        j = j + 1
+    }
+    if kept.arr_len() == 0 {
+        state.set_str("reservedNames", tm_arr_remove_at(list, i))
+    } else {
+        entry.set_str("names", kept)
+    }
+}
+
+fn tm_reserve_name(state JsVal, owner JsVal, has_name bool, name Str) void {
+    if !has_name {
+        return
+    }
+    var sessions = tm_gp(state.share(), "sessions")
+    var si = 0
+    while si < sessions.arr_len() {
+        var rec = sessions.arr_get(si)
+        if tm_gp(rec.share(), "owner").same_ref(owner.share()) && tm_gp(rec.share(), "hasName").as_bool() && tm_gp(rec, "name").as_str() == name {
+            throw_js_val(make_terminal_error("PTY session name \"" + name + "\" already exists for this owner", "DUPLICATE_NAME", JsVal.of_undefined()))
+            return
+        }
+        si = si + 1
+    }
+    var list = tm_gp(state.share(), "reservedNames")
+    var idx = tm_owner_has_ref(list.share(), owner.share())
+    if idx >= 0 {
+        var entry = list.arr_get(idx)
+        var names = tm_gp(entry, "names")
+        var j = 0
+        while j < names.arr_len() {
+            if names.arr_get(j).as_str() == name {
+                throw_js_val(make_terminal_error("PTY session name \"" + name + "\" is already being created", "DUPLICATE_NAME", JsVal.of_undefined()))
+                return
+            }
+            j = j + 1
+        }
+        names.arr_push(JsVal.of_str(name))
+    } else {
+        var names = JsVal.of_array()
+        names.arr_push(JsVal.of_str(name))
+        var entry = JsVal.of_object()
+        entry.set_str("owner", owner)
+        entry.set_str("names", names)
+        list.arr_push(entry)
+    }
+}
+
+fn tm_ensure_owner_cleanup(state JsVal, owner JsVal) void {
+    if !tm_is_live_owner(state.share(), owner.share()) {
+        var oid = tm_gp(owner, "id").as_str()
+        throw_js_val(make_terminal_error("agent \"" + oid + "\" is not the registered PTY owner", "OWNER_NOT_LIVE", JsVal.of_undefined()))
+        return
+    }
+    var cleanups = tm_gp(state.share(), "ownerCleanups")
+    if tm_owner_has_ref(cleanups.share(), owner.share()) >= 0 {
+        return
+    }
+    var owner_ctx = tm_gp(owner.share(), "ctx")
+    var st_obj = JsVal.of_object()
+    st_obj.set_str("state", state.share())
+    st_obj.set_str("owner", owner.share())
+    var effect_fn = tm_fn("ownerCleanupEffect", "owner_cleanup_effect", st_obj)
+    var detach = tm_call2(owner_ctx, "effect", effect_fn, JsVal.of_str("pty.ownerCleanup()"))
+    var entry = JsVal.of_object()
+    entry.set_str("owner", owner)
+    entry.set_str("cleanup", detach)
+    cleanups.arr_push(entry)
+}
+
+fn tm_close_records(state JsVal, records JsVal, reason Str) JsVal {
+    var promises = JsVal.of_array()
+    var i = 0
+    while i < records.arr_len() {
+        var rec = records.arr_get(i)
+        var closing = tm_gp(rec.share(), "closing")
+        if tm_is_undef_or_null(closing) {
+            var sess = tm_gp(rec.share(), "session")
+            closing = promise_resolve(tm_call1(sess, "close", JsVal.of_str(reason.clone())))
+            rec.set_str("closing", closing.share())
+        }
+        var wrap = JsVal.of_object()
+        wrap.set_str("state", state.share())
+        wrap.set_str("rec", rec)
+        wrap.set_str("closing", closing.share())
+        var p = promise_then(
+            closing,
+            tm_fn("closeOk", "close_rec_ok", wrap.share()),
+            tm_fn("closeErr", "close_rec_err", wrap),
+        )
+        promises.arr_push(p)
+        i = i + 1
+    }
+    return promise_then(tm_all_settled(promises), tm_fn("finishClose", "close_rec_finish", JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+fn tm_abort_pending_spawns(state JsVal, has_owner bool, owner JsVal, reason JsVal) JsVal {
+    var pending = JsVal.of_array()
+    var list = tm_gp(state.share(), "pendingSpawns")
+    var i = 0
+    while i < list.arr_len() {
+        var entry = list.arr_get(i)
+        if !has_owner || tm_gp(entry.share(), "owner").same_ref(owner.share()) {
+            var spawns = tm_gp(entry, "spawns")
+            var j = 0
+            while j < spawns.arr_len() {
+                pending.arr_push(spawns.arr_get(j))
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    var settled_list = JsVal.of_array()
+    var k = 0
+    while k < pending.arr_len() {
+        var sp = pending.arr_get(k)
+        var ctrl = tm_gp(sp.share(), "controller")
+        var _ab = tm_call1(ctrl, "abort", reason.share())
+        settled_list.arr_push(tm_gp(sp, "settled"))
+        k = k + 1
+    }
+    var pst = JsVal.of_object()
+    pst.set_str("state", state)
+    pst.set_str("pending", pending)
+    return promise_then(promise_all(settled_list), tm_fn("afterAbortSpawns", "abort_spawns_done", pst), JsVal.of_undefined())
+}
+
+fn tm_abort_and_close(state JsVal, has_owner bool, owner JsVal, abort_reason JsVal, close_reason Str) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("state", state.share())
+    st.set_str("hasOwner", JsVal.of_bool(has_owner))
+    st.set_str("owner", owner.share())
+    st.set_str("closeReason", JsVal.of_str(close_reason))
+    st.set_str("failures", JsVal.of_array())
+    var p_abort = tm_abort_pending_spawns(state, has_owner, owner, abort_reason)
+    return promise_then(
+        p_abort,
+        tm_fn("acAfterAbortOk", "ac_after_abort_ok", st.share()),
+        tm_fn("acAfterAbortErr", "ac_after_abort_err", st),
+    )
+}
+
+fn tm_run_ac_close(st JsVal) JsVal {
+    var state = tm_gp(st.share(), "state")
+    var has_owner = tm_gp(st.share(), "hasOwner").as_bool()
+    var owner = tm_gp(st.share(), "owner")
+    var close_reason = tm_gp(st.share(), "closeReason").as_str()
+    var sessions = tm_gp(state.share(), "sessions")
+    var records = JsVal.of_array()
+    var i = 0
+    while i < sessions.arr_len() {
+        var rec = sessions.arr_get(i)
+        if !has_owner || tm_gp(rec.share(), "owner").same_ref(owner.share()) {
+            records.arr_push(rec)
+        }
+        i = i + 1
+    }
+    var p_close = tm_close_records(state, records, close_reason)
+    return promise_then(
+        p_close,
+        tm_fn("acDoneOk", "ac_done_ok", st.share()),
+        tm_fn("acDoneErr", "ac_done_err", st),
+    )
+}
+
+fn tm_dispose_owned(state JsVal, owner JsVal) JsVal {
+    var reason = make_terminal_error("PTY owner is no longer live", "OWNER_NOT_LIVE", JsVal.of_undefined())
+    var p = tm_abort_and_close(state.share(), true, owner.share(), reason, "PTY owner disposed")
+    var fin_st = JsVal.of_object()
+    fin_st.set_str("state", state)
+    fin_st.set_str("owner", owner)
+    return promise_then(
+        p,
+        tm_fn("doOk", "dispose_owned_ok", fin_st.share()),
+        tm_fn("doErr", "dispose_owned_err", fin_st),
+    )
+}
+
+fn tm_dispose_all(state JsVal) JsVal {
+    state.set_str("disposing", JsVal.of_bool(true))
+    var reason = make_terminal_error("PTY service is disposing", "SERVICE_DISPOSING", JsVal.of_undefined())
+    var p = tm_abort_and_close(state.share(), false, JsVal.of_undefined(), reason, "PTY service disposed")
+    var fin_st = JsVal.of_object()
+    fin_st.set_str("state", state)
+    return promise_then(
+        p,
+        tm_fn("daOk", "dispose_all_ok", fin_st.share()),
+        tm_fn("daErr", "dispose_all_err", fin_st),
+    )
+}
+
+fn tm_cleanup_all_finally(state JsVal) JsVal {
+    state.set_str("backends", JsVal.of_array())
+    state.set_str("reservedNames", JsVal.of_array())
+    state.set_str("pendingSpawns", JsVal.of_array())
+    var old_cleanups = tm_gp(state.share(), "ownerCleanups")
+    state.set_str("ownerCleanups", JsVal.of_array())
+    var ps = JsVal.of_array()
+    var i = 0
+    while i < old_cleanups.arr_len() {
+        var entry = old_cleanups.arr_get(i)
+        var fn_val = tm_gp(entry, "cleanup")
+        if tm_is_fn(fn_val) {
+            var res = tm_call(fn_val, JsVal.of_undefined(), List<JsVal>.new())
+            ps.arr_push(promise_resolve(res))
+        }
+        i = i + 1
+    }
+    return promise_all(ps)
+}
+
+fn tm_spawn_finalize_error(ctx JsVal, err JsVal) JsVal {
+    var has_session = tm_gp(ctx.share(), "hasSession").as_bool()
+    var session_id = tm_gp(ctx.share(), "sessionId").as_str()
+    var state = tm_gp(ctx.share(), "state")
+    var cleanup_failure = tm_gp(ctx.share(), "cleanupFailure")
+    if is_terminal_backend_cleanup_error(err.share()) {
+        cleanup_failure = tm_gp(err.share(), "cleanupError")
+        ctx.set_str("cleanupFailure", cleanup_failure.share())
+    }
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    st.set_str("err", err)
+    if has_session && tm_find_session_idx(state, session_id) < 0 {
+        var sess = tm_gp(ctx, "session")
+        var p_close = promise_resolve(tm_call1(sess, "close", JsVal.of_str("PTY spawn rolled back")))
+        return promise_then(
+            p_close,
+            tm_fn("rbOk", "spawn_rb_done_ok", st.share()),
+            tm_fn("rbErr", "spawn_rb_done_err", st),
+        )
+    }
+    return tm_spawn_reject_final(st, false, JsVal.of_undefined())
+}
+
+fn tm_spawn_reject_final(st JsVal, has_rb_err bool, rb_err JsVal) JsVal {
+    var ctx = tm_gp(st.share(), "ctx")
+    var err = tm_gp(st.share(), "err")
+    var caller_sig = tm_gp(ctx.share(), "callerSignal")
+    var res_sig = tm_gp(ctx.share(), "resSignal")
+    var failure = err
+    var chk_c = tm_check_aborted(caller_sig.share())
+    if tm_gp(chk_c.share(), "aborted").as_bool() {
+        failure = tm_gp(chk_c.share(), "reason")
+    } else {
+        var chk_r = tm_check_aborted(res_sig)
+        if tm_gp(chk_r.share(), "aborted").as_bool() {
+            failure = tm_gp(chk_r, "reason")
+        }
+    }
+    var cleanup_failure = tm_gp(ctx.share(), "cleanupFailure")
+    if has_rb_err {
+        cleanup_failure = rb_err.share()
+    }
+    tm_spawn_release(ctx, cleanup_failure)
+    if has_rb_err && !(tm_gp(chk_c, "aborted").as_bool()) {
+        var errs = JsVal.of_array()
+        errs.arr_push(failure)
+        errs.arr_push(rb_err)
+        return promise_reject(make_aggregate_error(errs, "PTY spawn and rollback both failed"))
+    }
+    return promise_reject(failure)
+}
+
+fn tm_spawn_release(ctx JsVal, cleanup_failure JsVal) void {
+    if tm_gp(ctx.share(), "released").as_bool() {
+        return
+    }
+    ctx.set_str("released", JsVal.of_bool(true))
+    var pending = tm_gp(ctx.share(), "pending")
+    pending.set_str("cleanupFailure", cleanup_failure.share())
+    var state = tm_gp(ctx.share(), "state")
+    if cleanup_failure.tag() == TAG_UNDEFINED {
+        tm_remove_pending_spawn(state.share(), pending)
+    }
+    var resolve_fn = tm_gp(ctx.share(), "settlementResolve")
+    var _rs = tm_call(resolve_fn, JsVal.of_undefined(), List<JsVal>.new())
+    if tm_gp(ctx.share(), "hasName").as_bool() {
+        tm_release_name(state, tm_gp(ctx.share(), "owner"), tm_gp(ctx, "name").as_str())
+    }
+}
+
+fn tm_self_state(this_val JsVal) JsVal {
+    return tm_gp(this_val, "_state")
+}
+
+type TmCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        // --- AbortController / AbortSignal ---
+        if .op == "sig_throw" {
+            var chk = tm_check_aborted(.state.share())
+            if tm_gp(chk.share(), "aborted").as_bool() {
+                throw_js_val(tm_gp(chk, "reason"))
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "sig_add" {
+            if tm_arg(args, 0).as_str() == "abort" {
+                var cb = tm_arg(args, 1)
+                tm_gp(.state.share(), "_listeners").arr_push(cb)
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "ctrl_abort" {
+            tm_fire_abort(.state.share(), tm_arg(args, 0))
+            return JsVal.of_undefined()
+        }
+        if .op == "sig_forward" {
+            var out_sig = tm_gp(.state.share(), "out")
+            var src_sig = tm_gp(.state.share(), "src")
+            tm_fire_abort(out_sig, tm_gp(src_sig, "reason"))
+            return JsVal.of_undefined()
+        }
+
+        // --- Promise.allSettled ---
+        if .op == "settled_item" {
+            var st = tm_gp(.state.share(), "st")
+            var idx = tm_gp(.state.share(), "idx").as_int()
+            var ok = tm_gp(.state.share(), "ok").as_bool()
+            var entry = JsVal.of_object()
+            if ok {
+                entry.set_str("status", JsVal.of_str("fulfilled"))
+                entry.set_str("value", tm_arg(args, 0))
+            } else {
+                entry.set_str("status", JsVal.of_str("rejected"))
+                entry.set_str("reason", tm_arg(args, 0))
+            }
+            tm_gp(st.share(), "results").arr_set(idx, entry)
+            var rem = tm_gp(st.share(), "remaining").as_int() - 1
+            st.set_str("remaining", JsVal.of_int(rem))
+            if rem == 0 {
+                var r_fn = tm_gp(st.share(), "resolve")
+                var r_args = List<JsVal>.new()
+                r_args.push(tm_gp(st, "results"))
+                var _r = tm_call(r_fn, JsVal.of_undefined(), r_args)
+            }
+            return JsVal.of_undefined()
+        }
+
+        // --- Constructor / Service Effect ---
+        if .op == "rt_ctor" {
+            var ctx_js = tm_arg(args, 0)
+            var ctx = Context { js_val: ctx_js, root_id: 0 }
+            if _this.tag() == TAG_OBJECT {
+                return TerminalSessionService.construct_base_with_this(_this, ctx).js_val
+            }
+            return TerminalSessionService.construct_base(ctx).js_val
+        }
+        if .op == "teardown_effect" {
+            return tm_fn("disposeAllHook", "teardown_run", .state.share())
+        }
+        if .op == "teardown_run" {
+            return tm_dispose_all(.state.share())
+        }
+        if .op == "owner_cleanup_effect" {
+            return tm_fn("ownerDisposeHook", "owner_cleanup_run", .state.share())
+        }
+        if .op == "owner_cleanup_run" {
+            var state = tm_gp(.state.share(), "state")
+            var owner = tm_gp(.state.share(), "owner")
+            state.get_str("disposedOwners").arr_push(owner.share())
+            var cleanups = tm_gp(state.share(), "ownerCleanups")
+            var ci = tm_owner_has_ref(cleanups.share(), owner.share())
+            if ci >= 0 {
+                state.set_str("ownerCleanups", tm_arr_remove_at(cleanups, ci))
+            }
+            return tm_dispose_owned(state, owner)
+        }
+
+        // --- Public Service Methods ---
+        if .op == "register_backend" {
+            var state = tm_self_state(_this)
+            var backend = tm_arg(args, 0)
+            var typ = tm_gp(backend.share(), "type").as_str()
+            if typ.len() == 0 {
+                throw_plain_error("Error", "pty backend type must be non-empty")
+                return JsVal.of_undefined()
+            }
+            if tm_find_backend_idx(state.share(), typ.clone()) >= 0 {
+                throw_js_val(make_terminal_error("a PTY backend named \"" + typ + "\" is already registered", "DUPLICATE_BACKEND", JsVal.of_undefined()))
+                return JsVal.of_undefined()
+            }
+            var reg_st = JsVal.of_object()
+            reg_st.set_str("state", state.share())
+            reg_st.set_str("type", JsVal.of_str(typ))
+            reg_st.set_str("backend", backend)
+            var ctx = tm_gp(state, "ctx")
+            var dispose = tm_call2(ctx, "effect", tm_fn("regBackendEff", "reg_backend_eff", reg_st), JsVal.of_str("pty.registerBackend()"))
+            return tm_fn("disposeBackend", "dispose_backend", dispose)
+        }
+        if .op == "reg_backend_eff" {
+            var state = tm_gp(.state.share(), "state")
+            var typ = tm_gp(.state.share(), "type").as_str()
+            var backend = tm_gp(.state.share(), "backend")
+            var entry = JsVal.of_object()
+            entry.set_str("type", JsVal.of_str(typ))
+            entry.set_str("backend", backend)
+            tm_gp(state, "backends").arr_push(entry)
+            return tm_fn("unregBackend", "reg_backend_unreg", .state.share())
+        }
+        if .op == "reg_backend_unreg" {
+            var state = tm_gp(.state.share(), "state")
+            var typ = tm_gp(.state.share(), "type").as_str()
+            var backend = tm_gp(.state.share(), "backend")
+            var idx = tm_find_backend_idx(state.share(), typ)
+            if idx >= 0 {
+                var arr = tm_gp(state.share(), "backends")
+                if tm_gp(arr.arr_get(idx), "backend").same_ref(backend) {
+                    state.set_str("backends", tm_arr_remove_at(arr, idx))
+                }
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "dispose_backend" {
+            if tm_is_fn(.state.share()) {
+                var _d = tm_call(.state.share(), JsVal.of_undefined(), List<JsVal>.new())
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "list_backends" {
+            var state = tm_self_state(_this)
+            var arr = tm_gp(state, "backends")
+            var out = JsVal.of_array()
+            var i = 0
+            while i < arr.arr_len() {
+                out.arr_push(tm_gp(arr.arr_get(i), "type"))
+                i = i + 1
+            }
+            return out
+        }
+        if .op == "has_owner_activity" {
+            var state = tm_self_state(_this)
+            var owner = tm_arg(args, 0)
+            var ps = tm_gp(state.share(), "pendingSpawns")
+            var pi = tm_owner_has_ref(ps.share(), owner.share())
+            if pi >= 0 && tm_gp(ps.arr_get(pi), "spawns").arr_len() > 0 {
+                return JsVal.of_bool(true)
+            }
+            var sessions = tm_gp(state, "sessions")
+            var si = 0
+            while si < sessions.arr_len() {
+                if tm_gp(sessions.arr_get(si), "owner").same_ref(owner.share()) {
+                    return JsVal.of_bool(true)
+                }
+                si = si + 1
+            }
+            return JsVal.of_bool(false)
+        }
+        if .op == "list" {
+            var state = tm_self_state(_this)
+            var owner = tm_arg(args, 0)
+            var sessions = tm_gp(state, "sessions")
+            var out = JsVal.of_array()
+            var i = 0
+            while i < sessions.arr_len() {
+                var rec = sessions.arr_get(i)
+                if tm_gp(rec.share(), "owner").same_ref(owner.share()) {
+                    out.arr_push(tm_snapshot(rec, false, ""))
+                }
+                i = i + 1
+            }
+            return out
+        }
+        if .op == "read" {
+            var state = tm_self_state(_this)
+            var owner = tm_arg(args, 0)
+            var id = tm_arg(args, 1).as_str()
+            var req = tm_arg(args, 2)
+            if req.tag() == TAG_UNDEFINED {
+                req = JsVal.of_object()
+            }
+            var rec = tm_expect_owned(state, owner, id)
+            if rec.tag() == TAG_UNDEFINED {
+                return JsVal.of_undefined()
+            }
+            return tm_call1(tm_gp(rec, "session"), "read", req)
+        }
+        if .op == "signal" {
+            var state = tm_self_state(_this)
+            var owner = tm_arg(args, 0)
+            var id = tm_arg(args, 1).as_str()
+            var sig_name = tm_arg(args, 2)
+            var rec = tm_expect_owned(state, owner, id)
+            if rec.tag() == TAG_UNDEFINED {
+                return JsVal.of_undefined()
+            }
+            return tm_call1(tm_gp(rec, "session"), "signal", sig_name)
+        }
+        if .op == "start_send" {
+            var state = tm_self_state(_this)
+            var owner = tm_arg(args, 0)
+            var id = tm_arg(args, 1).as_str()
+            var req = tm_arg(args, 2)
+            var rec = tm_expect_owned(state, owner, id.clone())
+            if rec.tag() == TAG_UNDEFINED {
+                return JsVal.of_undefined()
+            }
+            if !tm_is_undef_or_null(tm_gp(rec.share(), "closing")) {
+                throw_js_val(make_terminal_error("PTY session " + id + " is closing", "SESSION_CLOSING", JsVal.of_undefined()))
+                return JsVal.of_undefined()
+            }
+            if !tm_is_undef_or_null(tm_gp(rec.share(), "active")) {
+                throw_js_val(make_terminal_error("PTY session " + id + " already has an active send", "SEND_ACTIVE", JsVal.of_undefined()))
+                return JsVal.of_undefined()
+            }
+            var op_obj = tm_call1(tm_gp(rec.share(), "session"), "startSend", req)
+            rec.set_str("active", op_obj.share())
+            var clr_fn = tm_fn("clearActive", "clear_active", rec)
+            var _t = promise_then(promise_resolve(tm_gp(op_obj.share(), "done")), clr_fn.share(), clr_fn)
+            return op_obj
+        }
+        if .op == "clear_active" {
+            .state.set_str("active", JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        if .op == "kill" {
+            var state = tm_self_state(_this)
+            var owner = tm_arg(args, 0)
+            var id = tm_arg(args, 1).as_str()
+            var reason_v = tm_arg(args, 2)
+            var reason = "model request"
+            if reason_v.tag() == TAG_STR {
+                reason = reason_v.as_str()
+            }
+            var rec = JsVal.of_undefined()
+            var rec_err = JsVal.of_undefined()
+            var rec_threw = false
+            try {
+                rec = tm_expect_owned(state.share(), owner, id.clone())
+            } catch m {
+                rec_threw = true
+                rec_err = take_thrown_val(m)
+            }
+            if rec_threw {
+                return promise_reject(rec_err)
+            }
+            var existing = tm_gp(rec.share(), "closing")
+            if !tm_is_undef_or_null(existing) {
+                return promise_then(existing, tm_fn("retFalse", "ret_false", JsVal.of_undefined()), JsVal.of_undefined())
+            }
+            var closing = promise_resolve(tm_call1(tm_gp(rec.share(), "session"), "close", JsVal.of_str(reason)))
+            rec.set_str("closing", closing.share())
+            var kst = JsVal.of_object()
+            kst.set_str("state", state)
+            kst.set_str("id", JsVal.of_str(id))
+            kst.set_str("rec", rec)
+            return promise_then(
+                closing,
+                tm_fn("killOk", "kill_ok", kst.share()),
+                tm_fn("killErr", "kill_err", kst),
+            )
+        }
+        if .op == "ret_false" {
+            return JsVal.of_bool(false)
+        }
+        if .op == "kill_ok" {
+            var state = tm_gp(.state.share(), "state")
+            var id = tm_gp(.state.share(), "id").as_str()
+            var idx = tm_find_session_idx(state.share(), id)
+            if idx >= 0 {
+                state.set_str("sessions", tm_arr_remove_at(tm_gp(state.share(), "sessions"), idx))
+            }
+            return JsVal.of_bool(true)
+        }
+        if .op == "kill_err" {
+            tm_gp(.state.share(), "rec").set_str("closing", JsVal.of_undefined())
+            return promise_reject(tm_arg(args, 0))
+        }
+        if .op == "close_records" {
+            var state = tm_self_state(_this)
+            var records = tm_arg(args, 0)
+            var reason = tm_arg(args, 1).as_str()
+            return tm_close_records(state, records, reason)
+        }
+        if .op == "dispose_all" {
+            return tm_dispose_all(tm_self_state(_this))
+        }
+        if .op == "spawn" {
+            var state = tm_self_state(_this)
+            var owner = tm_arg(args, 0)
+            var req = tm_arg(args, 1)
+            var caller_sig = tm_arg(args, 2)
+            if tm_gp(state.share(), "disposing").as_bool() {
+                return promise_reject(make_terminal_error("PTY service is disposing", "SERVICE_DISPOSING", JsVal.of_undefined()))
+            }
+            var chk0 = tm_check_aborted(caller_sig.share())
+            if tm_gp(chk0.share(), "aborted").as_bool() {
+                return promise_reject(tm_gp(chk0, "reason"))
+            }
+            var ec_threw = false
+            var ec_err = JsVal.of_undefined()
+            try {
+                tm_ensure_owner_cleanup(state.share(), owner.share())
+            } catch m {
+                ec_threw = true
+                ec_err = take_thrown_val(m)
+            }
+            if ec_threw {
+                return promise_reject(ec_err)
+            }
+            var typ = tm_gp(req.share(), "type").as_str()
+            var bi = tm_find_backend_idx(state.share(), typ.clone())
+            if bi < 0 {
+                return promise_reject(make_terminal_error("no PTY backend registered for \"" + typ + "\"", "NO_BACKEND", JsVal.of_undefined()))
+            }
+            var backend = tm_gp(tm_gp(state.share(), "backends").arr_get(bi), "backend")
+            var name_v = tm_gp(req.share(), "name")
+            var has_name = name_v.tag() != TAG_UNDEFINED
+            var name = ""
+            if has_name {
+                name = name_v.as_str()
+                if name.len() == 0 {
+                    return promise_reject(tm_plain_err("PTY session name must be non-empty"))
+                }
+            }
+            var rn_threw = false
+            var rn_err = JsVal.of_undefined()
+            try {
+                tm_reserve_name(state.share(), owner.share(), has_name, name.clone())
+            } catch m {
+                rn_threw = true
+                rn_err = take_thrown_val(m)
+            }
+            if rn_threw {
+                return promise_reject(rn_err)
+            }
+            // Reserve pending spawn
+            var ctrl = tm_make_abort_controller()
+            var res_sig = tm_gp(ctrl.share(), "signal")
+            var settlement = promise_with_resolvers()
+            var pending = JsVal.of_object()
+            pending.set_str("owner", owner.share())
+            pending.set_str("controller", ctrl)
+            pending.set_str("settled", tm_gp(settlement.share(), "promise"))
+            pending.set_str("cleanupFailure", JsVal.of_undefined())
+            var ps_list = tm_gp(state.share(), "pendingSpawns")
+            var pi = tm_owner_has_ref(ps_list.share(), owner.share())
+            if pi >= 0 {
+                tm_gp(ps_list.arr_get(pi), "spawns").arr_push(pending.share())
+            } else {
+                var sp_arr = JsVal.of_array()
+                sp_arr.arr_push(pending.share())
+                var pe = JsVal.of_object()
+                pe.set_str("owner", owner.share())
+                pe.set_str("spawns", sp_arr)
+                ps_list.arr_push(pe)
+            }
+            var backend_sig = tm_combine_signals(caller_sig.share(), res_sig.share())
+            var next_id = tm_gp(state.share(), "nextId").as_int() + 1
+            state.set_str("nextId", JsVal.of_int(next_id))
+            var sid = terminal_session_id("pty-" + next_id.to(Str))
+            var spawn_spec = JsVal.of_object()
+            spawn_spec.set_str("sessionId", JsVal.of_str(sid.clone()))
+            spawn_spec.set_str("owner", owner.share())
+            spawn_spec.set_str("type", JsVal.of_str(typ.clone()))
+            if has_name {
+                spawn_spec.set_str("name", JsVal.of_str(name.clone()))
+            }
+            var cwd_v = tm_gp(req, "cwd")
+            if cwd_v.tag() != TAG_UNDEFINED {
+                spawn_spec.set_str("cwd", cwd_v)
+            }
+            spawn_spec.set_str("signal", backend_sig)
+
+            var sctx = JsVal.of_object()
+            sctx.set_str("state", state)
+            sctx.set_str("owner", owner)
+            sctx.set_str("type", JsVal.of_str(typ))
+            sctx.set_str("hasName", JsVal.of_bool(has_name))
+            sctx.set_str("name", JsVal.of_str(name))
+            sctx.set_str("sessionId", JsVal.of_str(sid))
+            sctx.set_str("callerSignal", caller_sig)
+            sctx.set_str("resSignal", res_sig)
+            sctx.set_str("pending", pending)
+            sctx.set_str("settlementResolve", tm_gp(settlement, "resolve"))
+            sctx.set_str("released", JsVal.of_bool(false))
+            sctx.set_str("hasSession", JsVal.of_bool(false))
+            sctx.set_str("session", JsVal.of_undefined())
+            sctx.set_str("cleanupFailure", JsVal.of_undefined())
+
+            var spawn_p = JsVal.of_undefined()
+            var sp_threw = false
+            var sp_err = JsVal.of_undefined()
+            try {
+                spawn_p = tm_call1(backend, "spawn", spawn_spec)
+            } catch m {
+                sp_threw = true
+                sp_err = take_thrown_val(m)
+            }
+            if sp_threw {
+                return tm_spawn_finalize_error(sctx, sp_err)
+            }
+            return promise_then(
+                promise_resolve(spawn_p),
+                tm_fn("spawnOk", "spawn_ok", sctx.share()),
+                tm_fn("spawnErr", "spawn_err", sctx),
+            )
+        }
+        if .op == "spawn_ok" {
+            var sctx = .state.share()
+            var sess = tm_arg(args, 0)
+            sctx.set_str("hasSession", JsVal.of_bool(true))
+            sctx.set_str("session", sess.share())
+            var caller_sig = tm_gp(sctx.share(), "callerSignal")
+            var chk = tm_check_aborted(caller_sig)
+            if tm_gp(chk.share(), "aborted").as_bool() {
+                return tm_spawn_finalize_error(sctx, tm_gp(chk, "reason"))
+            }
+            var state = tm_gp(sctx.share(), "state")
+            if tm_gp(state.share(), "disposing").as_bool() {
+                return tm_spawn_finalize_error(sctx, make_terminal_error("PTY service is disposing", "SERVICE_DISPOSING", JsVal.of_undefined()))
+            }
+            var owner = tm_gp(sctx.share(), "owner")
+            if !tm_is_live_owner(state.share(), owner.share()) {
+                return tm_spawn_finalize_error(sctx, make_terminal_error("PTY owner is no longer live", "OWNER_NOT_LIVE", JsVal.of_undefined()))
+            }
+            var rec = JsVal.of_object()
+            rec.set_str("id", tm_gp(sctx.share(), "sessionId"))
+            rec.set_str("owner", owner)
+            rec.set_str("hasName", tm_gp(sctx.share(), "hasName"))
+            rec.set_str("name", tm_gp(sctx.share(), "name"))
+            rec.set_str("type", tm_gp(sctx.share(), "type"))
+            rec.set_str("session", sess.share())
+            rec.set_str("active", JsVal.of_undefined())
+            rec.set_str("closing", JsVal.of_undefined())
+            tm_gp(state, "sessions").arr_push(rec.share())
+            var motd = tm_gp(sess, "motd").as_str()
+            var snap = tm_snapshot(rec, true, motd)
+            tm_spawn_release(sctx, JsVal.of_undefined())
+            return snap
+        }
+        if .op == "spawn_err" {
+            return tm_spawn_finalize_error(.state.share(), tm_arg(args, 0))
+        }
+        if .op == "spawn_rb_done_ok" {
+            return tm_spawn_reject_final(.state.share(), false, JsVal.of_undefined())
+        }
+        if .op == "spawn_rb_done_err" {
+            return tm_spawn_reject_final(.state.share(), true, tm_arg(args, 0))
+        }
+
+        // --- closeRecords / abortAndClose / disposeOwned / disposeAll continuations ---
+        if .op == "close_rec_ok" {
+            var state = tm_gp(.state.share(), "state")
+            var id = tm_gp(tm_gp(.state.share(), "rec"), "id").as_str()
+            var idx = tm_find_session_idx(state.share(), id)
+            if idx >= 0 {
+                state.set_str("sessions", tm_arr_remove_at(tm_gp(state.share(), "sessions"), idx))
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "close_rec_err" {
+            var rec = tm_gp(.state.share(), "rec")
+            var closing = tm_gp(.state.share(), "closing")
+            if tm_gp(rec.share(), "closing").same_ref(closing) {
+                rec.set_str("closing", JsVal.of_undefined())
+            }
+            return promise_reject(tm_arg(args, 0))
+        }
+        if .op == "close_rec_finish" {
+            var results = tm_arg(args, 0)
+            var failures = JsVal.of_array()
+            var i = 0
+            while i < results.arr_len() {
+                var r = results.arr_get(i)
+                if tm_gp(r.share(), "status").as_str() == "rejected" {
+                    failures.arr_push(tm_gp(r, "reason"))
+                }
+                i = i + 1
+            }
+            var fc = failures.arr_len()
+            if fc > 0 {
+                return promise_reject(make_aggregate_error(failures, "failed to close " + fc.to(Str) + " PTY session(s)"))
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "abort_spawns_done" {
+            var state = tm_gp(.state.share(), "state")
+            var pending = tm_gp(.state.share(), "pending")
+            var failures = JsVal.of_array()
+            var i = 0
+            while i < pending.arr_len() {
+                var sp = pending.arr_get(i)
+                var cf = tm_gp(sp.share(), "cleanupFailure")
+                if cf.tag() != TAG_UNDEFINED {
+                    failures.arr_push(cf)
+                }
+                tm_remove_pending_spawn(state.share(), sp)
+                i = i + 1
+            }
+            if failures.arr_len() > 0 {
+                return promise_reject(make_aggregate_error(failures, "failed to roll back unpublished PTY setup"))
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "ac_after_abort_ok" {
+            return tm_run_ac_close(.state.share())
+        }
+        if .op == "ac_after_abort_err" {
+            tm_gp(.state.share(), "failures").arr_push(tm_arg(args, 0))
+            return tm_run_ac_close(.state.share())
+        }
+        if .op == "ac_done_ok" {
+            var failures = tm_gp(.state.share(), "failures")
+            if failures.arr_len() > 0 {
+                return promise_reject(make_aggregate_error(failures, "failed to clean up PTY lifecycle"))
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "ac_done_err" {
+            var failures = tm_gp(.state.share(), "failures")
+            failures.arr_push(tm_arg(args, 0))
+            return promise_reject(make_aggregate_error(failures, "failed to clean up PTY lifecycle"))
+        }
+        if .op == "dispose_owned_ok" {
+            var state = tm_gp(.state.share(), "state")
+            var owner = tm_gp(.state.share(), "owner")
+            var list = tm_gp(state.share(), "reservedNames")
+            var i = tm_owner_has_ref(list.share(), owner)
+            if i >= 0 {
+                state.set_str("reservedNames", tm_arr_remove_at(list, i))
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "dispose_owned_err" {
+            var state = tm_gp(.state.share(), "state")
+            var owner = tm_gp(.state.share(), "owner")
+            var list = tm_gp(state.share(), "reservedNames")
+            var i = tm_owner_has_ref(list.share(), owner)
+            if i >= 0 {
+                state.set_str("reservedNames", tm_arr_remove_at(list, i))
+            }
+            return promise_reject(tm_arg(args, 0))
+        }
+        if .op == "dispose_all_ok" {
+            return tm_cleanup_all_finally(tm_gp(.state.share(), "state"))
+        }
+        if .op == "dispose_all_err" {
+            var err = tm_arg(args, 0)
+            var p = tm_cleanup_all_finally(tm_gp(.state.share(), "state"))
+            return promise_then(p, tm_fn("rethrowDa", "rethrow_val", err), JsVal.of_undefined())
+        }
+        if .op == "rethrow_val" {
+            return promise_reject(.state.share())
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TmCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+/// Shared prototype for `TerminalSessionService` (inherits `Service.prototype`).
+pub fn js_terminal_session_service_proto() JsVal {
+    return tm_gp(js_terminal_session_service_ctor(), "prototype")
+}
+
+/// JS constructor for `TerminalSessionService`.
+pub fn js_terminal_session_service_ctor() JsVal {
+    if _tm_ctor_box.len() == 0 {
+        var cb JsCallable = TmCb { op: "rt_ctor", state: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("TerminalSessionService", Service.ctor_js(), cb)
+        var p = tm_gp(ctor.share(), "prototype")
+        var u = JsVal.of_undefined()
+        p.set_str("registerBackend", tm_fn("registerBackend", "register_backend", u.share()))
+        p.set_str("listBackends", tm_fn("listBackends", "list_backends", u.share()))
+        p.set_str("spawn", tm_fn("spawn", "spawn", u.share()))
+        p.set_str("hasOwnerActivity", tm_fn("hasOwnerActivity", "has_owner_activity", u.share()))
+        p.set_str("startSend", tm_fn("startSend", "start_send", u.share()))
+        p.set_str("read", tm_fn("read", "read", u.share()))
+        p.set_str("signal", tm_fn("signal", "signal", u.share()))
+        p.set_str("kill", tm_fn("kill", "kill", u.share()))
+        p.set_str("list", tm_fn("list", "list", u.share()))
+        p.set_str("closeRecords", tm_fn("closeRecords", "close_records", u.share()))
+        p.set_str("disposeAll", tm_fn("disposeAll", "dispose_all", u))
+        _tm_ctor_box.push(ctor.move)
+    }
+    return _tm_ctor_box.get(0).share()
+}
+
+/// Owner-scoped persistent PTY registry (`export class TerminalSessionService extends Service`).
+pub type TerminalSessionService {
+    pub js_val JsVal
+
+    static fn ctor_js() JsVal {
+        return js_terminal_session_service_ctor()
+    }
+
+    static fn construct_base_with_this(this_obj JsVal, ctx Context) TerminalSessionService {
+        var state = JsVal.of_object()
+        state.set_str("backends", JsVal.of_array())
+        state.set_str("sessions", JsVal.of_array())
+        state.set_str("reservedNames", JsVal.of_array())
+        state.set_str("pendingSpawns", JsVal.of_array())
+        state.set_str("ownerCleanups", JsVal.of_array())
+        state.set_str("disposedOwners", JsVal.of_array())
+        state.set_str("nextId", JsVal.of_int(0))
+        state.set_str("disposing", JsVal.of_bool(false))
+        state.set_str("ctx", ctx.js_val.share())
+
+        this_obj.set_str("_state", state.share())
+        var self_obj = Service.construct(this_obj, ctx.clone(), JsVal.of_str("terminals"))
+        var _ef = tm_call2(ctx.js_val, "effect", tm_fn("ptyTeardownEff", "teardown_effect", state), JsVal.of_str("pty teardown"))
+        return TerminalSessionService { js_val: self_obj }
+    }
+
+    static fn construct_base(ctx Context) TerminalSessionService {
+        var inst = JsVal.of_object_with_proto(js_terminal_session_service_proto())
+        return TerminalSessionService.construct_base_with_this(inst, ctx)
+    }
+}

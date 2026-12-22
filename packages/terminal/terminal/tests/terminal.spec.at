@@ -1,0 +1,388 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-terminal` (PLAN-092).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_terminal.index.TerminalSessionService
+use dsh_terminal.index.is_aggregate_error
+use dsh_terminal.index.is_terminal_error
+use dsh_terminal.index.is_terminal_harness_error
+use dsh_terminal.index.make_terminal_backend_cleanup_error
+use dsh_terminal.index.make_terminal_error
+use dsh_terminal.index.terminal_session_id
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_call(fn_v JsVal, this_v JsVal, args List<JsVal>) JsVal {
+    return proxy_apply(fn_v, this_v, args)
+}
+
+fn t_call0(obj JsVal, m Str) JsVal {
+    return proxy_apply(t_gp(obj.share(), m), obj, List<JsVal>.new())
+}
+
+fn t_call1(obj JsVal, m Str, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0)
+    return proxy_apply(t_gp(obj.share(), m), obj, args)
+}
+
+fn t_call2(obj JsVal, m Str, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0)
+    args.push(a1)
+    return proxy_apply(t_gp(obj.share(), m), obj, args)
+}
+
+fn t_call3(obj JsVal, m Str, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0)
+    args.push(a1)
+    args.push(a2)
+    return proxy_apply(t_gp(obj.share(), m), obj, args)
+}
+
+fn t_ctx_get(ctx_js JsVal, key Str) JsVal {
+    return t_call1(ctx_js, "get", JsVal.of_str(key))
+}
+
+fn t_fn(name Str, op Str, state JsVal) JsVal {
+    return register_js_function(name, 0, false, JsVal.of_undefined(), TmTestCb { op: op, state: state })
+}
+
+fn t_jbool(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn t_jstr(s Str) Str {
+    return js_json_stringify(JsVal.of_str(s))
+}
+
+fn t_jval(v JsVal) Str {
+    if v.tag() == TAG_UNDEFINED { return "null" }
+    return js_json_stringify(v)
+}
+
+fn t_emit(case_id Str, step int, op Str, fields Str) void {
+    print("TRACE|{\"case\":" + t_jstr(case_id) + ",\"step\":" + step.to(Str) + ",\"op\":" + t_jstr(op) + "," + fields + "}")
+}
+
+fn t_plain_err(msg Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("__is_error", JsVal.of_bool(true))
+    e.set_str("name", JsVal.of_str("Error"))
+    e.set_str("message", JsVal.of_str(msg))
+    return e
+}
+
+type TmTestCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "agents_get" {
+            var id = args.get(0).as_str()
+            var entry = t_gp(.state.share(), id)
+            return entry
+        }
+        if .op == "owner_effect" {
+            // Simple no-op effect disposer matching Cordis scopeFiber.ctx.effect
+            return t_fn("noopDisp", "noop", JsVal.of_undefined())
+        }
+        if .op == "sess_status" {
+            return t_gp(.state.share(), "statusValue")
+        }
+        if .op == "sess_read" {
+            var req = args.get(0)
+            var off = 0
+            var cnt = 0
+            var ov = t_gp(req.share(), "offset")
+            if ov.tag() != TAG_UNDEFINED { off = ov.as_int() }
+            var cv = t_gp(req, "count")
+            if cv.tag() != TAG_UNDEFINED { cnt = cv.as_int() }
+            var out = JsVal.of_object()
+            out.set_str("text", JsVal.of_str(off.to(Str) + ":" + cnt.to(Str)))
+            out.set_str("totalLines", JsVal.of_int(1))
+            out.set_str("lineBegin", JsVal.of_int(0))
+            out.set_str("lineEnd", JsVal.of_int(1))
+            out.set_str("truncated", JsVal.of_bool(false))
+            return out
+        }
+        if .op == "sess_send" {
+            var pwr = promise_with_resolvers()
+            var res_obj = JsVal.of_object()
+            res_obj.set_str("viewport", JsVal.of_str("done"))
+            res_obj.set_str("waitReason", JsVal.of_str("stdin_read"))
+            res_obj.set_str("sessionStatus", t_gp(.state.share(), "statusValue"))
+            res_obj.set_str("truncated", JsVal.of_bool(false))
+            var op_obj = JsVal.of_object()
+            op_obj.set_str("done", t_gp(pwr.share(), "promise"))
+            op_obj.set_str("readOutput", t_fn("readOutput", "send_read", JsVal.of_undefined()))
+            var cancel_st = JsVal.of_object()
+            cancel_st.set_str("resolve", t_gp(pwr, "resolve"))
+            cancel_st.set_str("result", res_obj)
+            op_obj.set_str("cancel", t_fn("cancel", "send_cancel", cancel_st))
+            return op_obj
+        }
+        if .op == "send_read" {
+            var out = JsVal.of_object()
+            out.set_str("delta", JsVal.of_str("delta"))
+            out.set_str("truncated", JsVal.of_bool(false))
+            return out
+        }
+        if .op == "send_cancel" {
+            var r_fn = t_gp(.state.share(), "resolve")
+            var r_args = List<JsVal>.new()
+            r_args.push(t_gp(.state.share(), "result"))
+            var _r = t_call(r_fn, JsVal.of_undefined(), r_args)
+            return JsVal.of_bool(true)
+        }
+        if .op == "sess_close" {
+            var reason = args.get(0)
+            t_gp(.state.share(), "closed").arr_push(reason)
+            if t_gp(.state.share(), "rejectClose").as_bool() {
+                return promise_reject(t_plain_err("close failed"))
+            }
+            var exited = JsVal.of_object()
+            exited.set_str("kind", JsVal.of_str("exited"))
+            exited.set_str("exitCode", JsVal.of_int(0))
+            exited.set_str("signal", JsVal.of_null())
+            .state.set_str("statusValue", exited)
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if .op == "backend_spawn" {
+            var sess = t_make_stub_session()
+            t_gp(.state.share(), "sessions").arr_push(sess.share())
+            return promise_resolve(sess)
+        }
+        if .op == "noop" {
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TmTestCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn t_make_stub_session() JsVal {
+    var st = JsVal.of_object()
+    var running = JsVal.of_object()
+    running.set_str("kind", JsVal.of_str("running"))
+    st.set_str("statusValue", running)
+    st.set_str("closed", JsVal.of_array())
+    st.set_str("rejectClose", JsVal.of_bool(false))
+    st.set_str("motd", JsVal.of_str("stub ready"))
+    st.set_str("pid", JsVal.of_int(123))
+    st.set_str("status", t_fn("status", "sess_status", st.share()))
+    st.set_str("read", t_fn("read", "sess_read", st.share()))
+    st.set_str("startSend", t_fn("startSend", "sess_send", st.share()))
+    st.set_str("close", t_fn("close", "sess_close", st.share()))
+    return st
+}
+
+fn t_make_backend(typ Str) JsVal {
+    var sessions = JsVal.of_array()
+    var st = JsVal.of_object()
+    st.set_str("sessions", sessions.share())
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str(typ))
+    b.set_str("spawn", t_fn("spawn", "backend_spawn", st))
+    var wrap = JsVal.of_object()
+    wrap.set_str("provider", b)
+    wrap.set_str("sessions", sessions)
+    return wrap
+}
+
+fn t_make_agent(raw_id Str) JsVal {
+    var owner_ctx = JsVal.of_object()
+    owner_ctx.set_str("effect", t_fn("effect", "owner_effect", JsVal.of_undefined()))
+    var ag = JsVal.of_object()
+    ag.set_str("id", JsVal.of_str(raw_id))
+    ag.set_str("ctx", owner_ctx)
+    return ag
+}
+
+fn t_make_harness() JsVal {
+    var ctx = Context.new()
+    var agents_map = JsVal.of_object()
+    var agents_svc = JsVal.of_object()
+    agents_svc.set_str("get", t_fn("get", "agents_get", agents_map.share()))
+    var _pa = t_call2(t_gp(ctx.js_val.share(), "reflect"), "provide", JsVal.of_str("agents"), agents_svc)
+    var _svc = TerminalSessionService.construct_base(ctx.clone())
+    var h = JsVal.of_object()
+    h.set_str("ctx", ctx.js_val)
+    h.set_str("agentsMap", agents_map)
+    return h
+}
+
+fn case_1_v01_errors_and_session_id_brand() void {
+    var id = "case_1_v01_errors_and_session_id_brand"
+    var tid = terminal_session_id("pty-1")
+    var err = make_terminal_error("bad", "NO_BACKEND", JsVal.of_undefined())
+    var cleanup = make_terminal_backend_cleanup_error(t_plain_err("spawn boom"), t_plain_err("clean boom"))
+    t_emit(id, 1, "terminal_error", "\"tid\":" + t_jstr(tid) + ",\"name\":" + t_jstr(t_gp(err.share(), "name").as_str()) + ",\"code\":" + t_jstr(t_gp(err.share(), "code").as_str()) + ",\"isTerminal\":" + t_jbool(is_terminal_error(err.share())) + ",\"isHarness\":" + t_jbool(is_terminal_harness_error(err)))
+    t_emit(id, 2, "cleanup_error", "\"name\":" + t_jstr(t_gp(cleanup.share(), "name").as_str()) + ",\"code\":" + t_jstr(t_gp(cleanup.share(), "code").as_str()) + ",\"errCount\":" + t_gp(cleanup.share(), "errors").arr_len().to(Str) + ",\"causeIsAgg\":" + t_jbool(is_aggregate_error(t_gp(cleanup.share(), "cause"))) + ",\"msg\":" + t_jstr(t_gp(cleanup, "message").as_str()))
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_backend_registry_and_dispose() void {
+    var id = "case_2_v02_backend_registry_and_dispose"
+    var h = t_make_harness()
+    var ctx_js = t_gp(h, "ctx")
+    var terms = t_ctx_get(ctx_js.share(), "terminals")
+    var b = t_make_backend("stub")
+    var d1 = t_call1(terms.share(), "registerBackend", t_gp(b, "provider"))
+    var dup_code = ""
+    try {
+        var _dup = t_call1(terms.share(), "registerBackend", t_gp(t_make_backend("stub"), "provider"))
+    } catch m {
+        dup_code = t_gp(take_thrown_val(m), "code").as_str()
+    }
+    var before = t_call0(terms.share(), "listBackends")
+    var emp_threw = false
+    try {
+        var _emp = t_call1(terms.share(), "registerBackend", t_gp(t_make_backend(""), "provider"))
+    } catch m {
+        var _ee = take_thrown_val(m)
+        emp_threw = true
+    }
+    t_emit(id, 1, "registered", "\"before\":" + t_jval(before) + ",\"dupCode\":" + t_jstr(dup_code) + ",\"emptyThrew\":" + t_jbool(emp_threw))
+    var _dr = t_call(d1, JsVal.of_undefined(), List<JsVal>.new())
+    var after = t_call0(terms, "listBackends")
+    t_emit(id, 2, "disposed", "\"after\":" + t_jval(after))
+    var _disp = t_call0(t_gp(ctx_js, "fiber"), "dispose")
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_spawn_fence_and_send_lock() void {
+    var id = "case_3_v03_spawn_fence_and_send_lock"
+    var h = t_make_harness()
+    var ctx_js = t_gp(h.share(), "ctx")
+    var agents_map = t_gp(h, "agentsMap")
+    var terms = t_ctx_get(ctx_js.share(), "terminals")
+    var b = t_make_backend("stub")
+    var _reg = t_call1(terms.share(), "registerBackend", t_gp(b.share(), "provider"))
+    var a1 = t_make_agent("owner-1")
+    var a2 = t_make_agent("owner-2")
+    agents_map.set_str("owner-1", a1.share())
+    agents_map.set_str("owner-2", a2.share())
+
+    var req = JsVal.of_object()
+    req.set_str("type", JsVal.of_str("stub"))
+    req.set_str("name", JsVal.of_str("main"))
+    var sp_p = t_call2(terms.share(), "spawn", a1.share(), req)
+    drain_microtasks()
+    var spawned = promise_value(sp_p)
+    var sid = t_gp(spawned.share(), "sessionId")
+
+    var rreq = JsVal.of_object()
+    rreq.set_str("offset", JsVal.of_int(1))
+    rreq.set_str("count", JsVal.of_int(2))
+    var foreign_code = ""
+    try {
+        var _fr = t_call3(terms.share(), "read", a2, sid.share(), rreq.share())
+    } catch m {
+        foreign_code = t_gp(take_thrown_val(m), "code").as_str()
+    }
+    var read_res = t_call3(terms.share(), "read", a1.share(), sid.share(), rreq)
+
+    var sreq = JsVal.of_object()
+    sreq.set_str("text", JsVal.of_str("hi"))
+    sreq.set_str("submit", JsVal.of_bool(true))
+    var op = t_call3(terms.share(), "startSend", a1.share(), sid.share(), sreq.share())
+    var active_code = ""
+    try {
+        var _dup_s = t_call3(terms.share(), "startSend", a1.share(), sid.share(), sreq)
+    } catch m {
+        active_code = t_gp(take_thrown_val(m), "code").as_str()
+    }
+    var _c = t_call0(op, "cancel")
+    drain_microtasks()
+
+    var kp = t_call3(terms.share(), "kill", a1.share(), sid, JsVal.of_str("done"))
+    drain_microtasks()
+    var killed = promise_value(kp).as_bool()
+    var has_act = t_call1(terms, "hasOwnerActivity", a1).as_bool()
+    var closed0 = t_gp(t_gp(b, "sessions").arr_get(0), "closed").arr_get(0).as_str()
+
+    t_emit(id, 1, "spawn_and_fence", "\"sessionId\":" + t_jstr(t_gp(spawned.share(), "sessionId").as_str()) + ",\"name\":" + t_jstr(t_gp(spawned.share(), "name").as_str()) + ",\"pid\":" + t_gp(spawned.share(), "pid").as_int().to(Str) + ",\"motd\":" + t_jstr(t_gp(spawned, "motd").as_str()) + ",\"readText\":" + t_jstr(t_gp(read_res, "text").as_str()) + ",\"foreignCode\":" + t_jstr(foreign_code))
+    t_emit(id, 2, "send_and_kill", "\"activeCode\":" + t_jstr(active_code) + ",\"killed\":" + t_jbool(killed) + ",\"hasActivityAfter\":" + t_jbool(has_act) + ",\"closeReason\":" + t_jstr(closed0))
+    var _disp = t_call0(t_gp(ctx_js, "fiber"), "dispose")
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_close_retry_and_dispose_cleanup() void {
+    var id = "case_4_v04_close_retry_and_dispose_cleanup"
+    var h = t_make_harness()
+    var ctx_js = t_gp(h.share(), "ctx")
+    var agents_map = t_gp(h, "agentsMap")
+    var terms = t_ctx_get(ctx_js.share(), "terminals")
+    var b = t_make_backend("stub")
+    var _reg = t_call1(terms.share(), "registerBackend", t_gp(b.share(), "provider"))
+    var a1 = t_make_agent("owner")
+    agents_map.set_str("owner", a1.share())
+    var req = JsVal.of_object()
+    req.set_str("type", JsVal.of_str("stub"))
+    var sp_p = t_call2(terms.share(), "spawn", a1.share(), req.share())
+    drain_microtasks()
+    var sp = promise_value(sp_p)
+    var sid = t_gp(sp, "sessionId")
+    var sess = t_gp(b, "sessions").arr_get(0)
+    sess.set_str("rejectClose", JsVal.of_bool(true))
+    var k1_p = t_call3(terms.share(), "kill", a1.share(), sid.share(), JsVal.of_str("fail-1"))
+    drain_microtasks()
+    var first_threw = promise_state(k1_p) == 2
+    sess.set_str("rejectClose", JsVal.of_bool(false))
+    var k2_p = t_call3(terms.share(), "kill", a1.share(), sid, JsVal.of_str("retry-2"))
+    drain_microtasks()
+    var retry_killed = promise_value(k2_p).as_bool()
+    var closed = t_gp(sess, "closed")
+    t_emit(id, 1, "kill_retry", "\"firstKillThrew\":" + t_jbool(first_threw) + ",\"retryKilled\":" + t_jbool(retry_killed) + ",\"closed\":" + t_jval(closed))
+    var _da = t_call0(terms.share(), "disposeAll")
+    drain_microtasks()
+    var after_p = t_call2(terms, "spawn", a1, req)
+    drain_microtasks()
+    var disposing_code = ""
+    if promise_state(after_p) == 2 {
+        disposing_code = t_gp(promise_reason(after_p), "code").as_str()
+    }
+    t_emit(id, 2, "after_dispose", "\"disposingCode\":" + t_jstr(disposing_code))
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_errors_and_session_id_brand()
+    case_2_v02_backend_registry_and_dispose()
+    case_3_v03_spawn_fence_and_send_lock()
+    case_4_v04_close_retry_and_dispose_cleanup()
+    print("ALL_SPEC_PASS|4")
+}
