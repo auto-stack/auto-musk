@@ -1,0 +1,819 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/skill.ts` (PLAN-081).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.promise_state
+use cordis.index.promise_reason
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.create_abort_controller
+use dsh_scope.index.bind_scope_parent
+use dsh_scope.index.create_scope_js
+use dsh_scope.index.scope_of
+use dsh_skill.index.BUNDLED_SKILL_RANK
+use dsh_skill.index.SkillRegistry
+use dsh_skill.index.escape_text
+use dsh_skill.index.is_model_invocable
+use dsh_skill.index.is_skill_name
+use dsh_skill.index.is_user_invocable
+use dsh_skill.index.render_skill_content
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn settle() void {
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+}
+
+fn await_val(p JsVal) JsVal {
+    settle()
+    if promise_state(p.share()) == 2 {
+        throw_js_val(promise_reason(p))
+        return JsVal.of_undefined()
+    }
+    if promise_state(p.share()) == 1 {
+        return promise_value(p)
+    }
+    return p
+}
+
+fn capture_promise_err(p JsVal) JsVal {
+    settle()
+    var out = JsVal.of_object()
+    if promise_state(p.share()) == 2 {
+        var r = promise_reason(p)
+        out.set_str("name", err_name(r.share()))
+        out.set_str("msg", err_msg(r))
+        return out
+    }
+    out.set_str("name", JsVal.of_str("NONE"))
+    out.set_str("msg", JsVal.of_str(""))
+    return out
+}
+
+fn err_name(err JsVal) JsVal {
+    if err.tag() == TAG_OBJECT {
+        var n = gp(err, "name")
+        if n.tag() == TAG_STR { return n }
+    }
+    return JsVal.of_str("Error")
+}
+
+fn err_msg(err JsVal) JsVal {
+    if err.tag() == TAG_OBJECT {
+        var m = gp(err, "message")
+        if m.tag() == TAG_STR { return m }
+    }
+    return JsVal.of_str("")
+}
+
+fn make_err(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg + "\n    at probe (<native>:1:1)")
+}
+
+fn has_substring(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.sub(i, i + nn) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn warnings_contain(warns JsVal, needle Str) bool {
+    var i = 0
+    var n = warns.arr_len()
+    while i < n {
+        var w = warns.arr_get(i)
+        if w.tag() == TAG_STR && has_substring(w.as_str(), needle.clone()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn arr_names(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(gp(arr.arr_get(i), "name"))
+        i = i + 1
+    }
+    return out
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            row.set_str(kn.clone(), gp(fields.share(), kn))
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+type TestCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return tc_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TestCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), TestCb { op: op, state: state })
+}
+
+fn init_svc(svc JsVal) void {
+    var init_fn = proxy_get(svc.share(), JsKey.sym(sym_init()), svc.share())
+    if init_fn.tag() == TAG_FUNC {
+        var _p = call_0(init_fn, svc)
+        settle()
+    }
+}
+
+fn mount_warn_ctx(warns JsVal) Context {
+    var ctx = Context.new()
+    var exp = JsVal.of_object()
+    exp.set_str("export", mk_cb("warn_export", warns))
+    var _le = ctx.logger_service().exporter(exp)
+    return ctx
+}
+
+fn mount_skills(ctx Context, cfg JsVal) JsVal {
+    var svc = SkillRegistry.create(ctx, cfg).js_val
+    init_svc(svc.share())
+    return svc
+}
+
+fn make_inv(m bool, u bool) JsVal {
+    var inv = JsVal.of_object()
+    inv.set_str("modelInvocable", JsVal.of_bool(m))
+    inv.set_str("userInvocable", JsVal.of_bool(u))
+    return inv
+}
+
+fn make_cand(name Str, desc Str, m bool, u bool, src Str, prov Str, rank int, loc Str) JsVal {
+    var c = JsVal.of_object()
+    c.set_str("name", JsVal.of_str(name))
+    c.set_str("description", JsVal.of_str(desc))
+    c.set_str("invocation", make_inv(m, u))
+    c.set_str("source", JsVal.of_str(src))
+    c.set_str("provider", JsVal.of_str(prov))
+    c.set_str("rank", JsVal.of_int(rank))
+    c.set_str("locator", JsVal.of_str(loc))
+    return c
+}
+
+fn make_rt(name Str, desc Str, src Str, content Str) JsVal {
+    var s = JsVal.of_object()
+    s.set_str("name", JsVal.of_str(name))
+    s.set_str("description", JsVal.of_str(desc))
+    s.set_str("source", JsVal.of_str(src))
+    s.set_str("content", JsVal.of_str(content))
+    return s
+}
+
+fn make_err_obj(name Str, msg Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("name", JsVal.of_str(name))
+    o.set_str("msg", JsVal.of_str(msg))
+    return o
+}
+
+fn tc_dispatch(op Str, state JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "warn_export" {
+        var rec = args.get(0).share()
+        var ty = gp(rec.share(), "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "warn" {
+            var rargs = gp(rec, "args")
+            if rargs.arr_len() > 0 {
+                var a0 = rargs.arr_get(0)
+                if a0.tag() == TAG_STR {
+                    state.arr_push(a0)
+                }
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "change_sync_throw" {
+        state.set_str("changes", JsVal.of_int(state.get_str("changes").as_int() + 1))
+        throw_js_val(make_err("sync boom"))
+        return JsVal.of_undefined()
+    }
+    if op == "change_async_throw" {
+        return promise_then(promise_resolve(JsVal.of_undefined()), mk_cb("throw_async_boom", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "throw_async_boom" {
+        throw_js_val(make_err("async boom"))
+        return JsVal.of_undefined()
+    }
+    if op == "change_inc" {
+        state.set_str("changes", JsVal.of_int(state.get_str("changes").as_int() + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "p1_factory" {
+        state.set_str("ctrl", args.get(0).share())
+        var p = JsVal.of_object()
+        p.set_str("name", JsVal.of_str("alpha-prov"))
+        p.set_str("list", mk_cb("p1_list", state.share()))
+        p.set_str("get", mk_cb("p1_get", state))
+        return p
+    }
+    if op == "p1_list" {
+        state.set_str("listCalls", JsVal.of_int(state.get_str("listCalls").as_int() + 1))
+        var arr = JsVal.of_array()
+        arr.arr_push(make_cand("shared-skill", "alpha wins rank 100", true, false, "project-dsh", "alpha-prov", 100, "alpha-loc"))
+        arr.arr_push(make_cand("zeta-skill", "zeta", true, true, "custom", "alpha-prov", 400, "zeta-loc"))
+        return promise_resolve(arr)
+    }
+    if op == "p1_get" {
+        var cand = args.get(0).share()
+        var wrong = state.get_str("wrongName")
+        var def = JsVal.of_object()
+        var wrong_f bool = wrong.is_falsy()
+        if !wrong_f {
+            def.set_str("name", JsVal.of_str("other-name"))
+            def.set_str("description", JsVal.of_str("wrong"))
+            def.set_str("invocation", gp(cand.share(), "invocation"))
+            def.set_str("source", gp(cand.share(), "source"))
+            def.set_str("provider", gp(cand, "provider"))
+            def.set_str("content", JsVal.of_str("oops"))
+            return promise_resolve(def)
+        }
+        def.set_str("name", gp(cand.share(), "name"))
+        def.set_str("description", gp(cand.share(), "description"))
+        def.set_str("invocation", gp(cand.share(), "invocation"))
+        def.set_str("source", gp(cand.share(), "source"))
+        def.set_str("provider", gp(cand.share(), "provider"))
+        def.set_str("content", JsVal.of_str("body:" + gp(cand, "locator").as_str()))
+        return promise_resolve(def)
+    }
+    if op == "p2_factory" {
+        var p = JsVal.of_object()
+        p.set_str("name", JsVal.of_str("beta-prov"))
+        p.set_str("list", mk_cb("p2_list", state))
+        p.set_str("get", mk_cb("ret_undef_async", JsVal.of_undefined()))
+        return p
+    }
+    if op == "p2_list" {
+        var cands = JsVal.of_array()
+        cands.arr_push(make_cand("shared-skill", "beta loses rank 200", true, true, "user-dsh", "beta-prov", 200, "beta-loc"))
+        var obs = JsVal.of_object()
+        obs.set_str("complete", state.get_str("complete"))
+        obs.set_str("candidates", cands)
+        return promise_resolve(obs)
+    }
+    if op == "ret_undef_async" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "ret_empty_arr_async" {
+        return promise_resolve(JsVal.of_array())
+    }
+    if op == "simple_empty_prov" {
+        var p = JsVal.of_object()
+        p.set_str("name", state)
+        p.set_str("list", mk_cb("ret_empty_arr_async", JsVal.of_undefined()))
+        p.set_str("get", mk_cb("ret_undef_async", JsVal.of_undefined()))
+        return p
+    }
+    if op == "bad_obs_prov" {
+        var p = JsVal.of_object()
+        p.set_str("name", JsVal.of_str("bad-obs"))
+        p.set_str("list", mk_cb("bad_obs_list", JsVal.of_undefined()))
+        p.set_str("get", mk_cb("ret_undef_async", JsVal.of_undefined()))
+        return p
+    }
+    if op == "bad_obs_list" {
+        var o = JsVal.of_object()
+        o.set_str("candidates", JsVal.of_str("nope"))
+        o.set_str("complete", JsVal.of_bool(true))
+        return promise_resolve(o)
+    }
+    if op == "bad_cand_prov" {
+        var p = JsVal.of_object()
+        p.set_str("name", JsVal.of_str("bad-cand"))
+        p.set_str("list", mk_cb("bad_cand_list", JsVal.of_undefined()))
+        p.set_str("get", mk_cb("ret_undef_async", JsVal.of_undefined()))
+        return p
+    }
+    if op == "bad_cand_list" {
+        var arr = JsVal.of_array()
+        arr.arr_push(make_cand("valid-name", "ok", true, true, "custom", "other-prov", 100, "x"))
+        return promise_resolve(arr)
+    }
+    if op == "hostile_prov" {
+        var p = JsVal.of_object()
+        p.set_str("name", JsVal.of_str("hostile"))
+        p.set_str("list", mk_cb("hostile_list", JsVal.of_undefined()))
+        p.set_str("get", mk_cb("ret_undef_async", JsVal.of_undefined()))
+        return p
+    }
+    if op == "hostile_list" {
+        var bad = JsVal.of_object()
+        bad.set_str("toString", mk_cb("throw_unrenderable", JsVal.of_undefined()))
+        return promise_reject(bad)
+    }
+    if op == "throw_unrenderable" {
+        throw_js_val(make_err("unrenderable"))
+        return JsVal.of_undefined()
+    }
+    if op == "hang_prov" {
+        var p = JsVal.of_object()
+        p.set_str("name", JsVal.of_str("hang"))
+        p.set_str("list", mk_cb("hang_list", JsVal.of_undefined()))
+        p.set_str("get", mk_cb("ret_undef_async", JsVal.of_undefined()))
+        return p
+    }
+    if op == "hang_list" {
+        var wr = promise_with_resolvers()
+        return wr.get_str("promise")
+    }
+    if op == "pa_factory" {
+        var p = JsVal.of_object()
+        p.set_str("name", JsVal.of_str("p-shared"))
+        p.set_str("list", mk_cb("pa_list", JsVal.of_undefined()))
+        p.set_str("get", mk_cb("pa_get", JsVal.of_undefined()))
+        return p
+    }
+    if op == "pa_list" {
+        var arr = JsVal.of_array()
+        arr.arr_push(make_cand("shared", "presetA shadows global even with worse rank", true, true, "custom", "p-shared", 999, "a"))
+        arr.arr_push(make_cand("from-a", "only in A", true, true, "custom", "p-shared", 100, "a2"))
+        return promise_resolve(arr)
+    }
+    if op == "pa_get" {
+        var cand = args.get(0).share()
+        var def = JsVal.of_object()
+        def.set_str("name", gp(cand.share(), "name"))
+        def.set_str("description", gp(cand.share(), "description"))
+        def.set_str("invocation", gp(cand.share(), "invocation"))
+        def.set_str("source", gp(cand.share(), "source"))
+        def.set_str("provider", gp(cand.share(), "provider"))
+        def.set_str("content", JsVal.of_str("content:" + gp(cand, "locator").as_str()))
+        return promise_resolve(def)
+    }
+    if op == "pb_factory" {
+        state.set_str("ctrl", args.get(0).share())
+        var p = JsVal.of_object()
+        p.set_str("name", JsVal.of_str("p-shared"))
+        p.set_str("list", mk_cb("pb_list", JsVal.of_undefined()))
+        p.set_str("get", mk_cb("ret_undef_async", JsVal.of_undefined()))
+        return p
+    }
+    if op == "pb_list" {
+        var arr = JsVal.of_array()
+        arr.arr_push(make_cand("from-b", "only in B", true, true, "custom", "p-shared", 100, "b"))
+        return promise_resolve(arr)
+    }
+    return JsVal.of_undefined()
+}
+
+fn case_1_v01_name_policy_and_render() void {
+    var c = "case_1_v01_name_policy_and_render"
+    var names = JsVal.of_array()
+    names.arr_push(JsVal.of_str(""))
+    names.arr_push(JsVal.of_str("alpha"))
+    names.arr_push(JsVal.of_str("a-b-2"))
+    names.arr_push(JsVal.of_str("Alpha"))
+    names.arr_push(JsVal.of_str("-lead"))
+    names.arr_push(JsVal.of_str("trail-"))
+    names.arr_push(JsVal.of_str("double--dash"))
+    names.arr_push(JsVal.of_str("with space"))
+    names.arr_push(JsVal.of_str("a_b"))
+    var name_results = JsVal.of_array()
+    var i = 0
+    while i < names.arr_len() {
+        name_results.arr_push(JsVal.of_bool(is_skill_name(names.arr_get(i).as_str())))
+        i = i + 1
+    }
+
+    var s1 = JsVal.of_object()
+    s1.set_str("invocation", make_inv(true, false))
+    var s2 = JsVal.of_object()
+    s2.set_str("invocation", make_inv(false, true))
+    var policies = JsVal.of_array()
+    policies.arr_push(JsVal.of_bool(is_model_invocable(s1.share())))
+    policies.arr_push(JsVal.of_bool(is_user_invocable(s1)))
+    policies.arr_push(JsVal.of_bool(is_model_invocable(s2.share())))
+    policies.arr_push(JsVal.of_bool(is_user_invocable(s2)))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("bundledRank", JsVal.of_int(BUNDLED_SKILL_RANK))
+    f1.set_str("nameResults", name_results)
+    f1.set_str("policies", policies)
+    f1.set_str("escaped", JsVal.of_str(escape_text("a & b <tag>")))
+    emit_trace(c, 1, "name_grammar_and_policy", f1)
+
+    var rendered = JsVal.of_array()
+    var r1 = JsVal.of_object()
+    r1.set_str("name", JsVal.of_str("dir-skill"))
+    r1.set_str("provider", JsVal.of_str("fs"))
+    var b1 = JsVal.of_object()
+    b1.set_str("kind", JsVal.of_str("directory"))
+    b1.set_str("path", JsVal.of_str("/tmp/a&b"))
+    r1.set_str("resourceBase", b1)
+    r1.set_str("content", JsVal.of_str("body <raw> \"kept\""))
+    rendered.arr_push(JsVal.of_str(render_skill_content(r1)))
+
+    var r2 = JsVal.of_object()
+    r2.set_str("name", JsVal.of_str("url-skill"))
+    r2.set_str("provider", JsVal.of_str("http"))
+    var b2 = JsVal.of_object()
+    b2.set_str("kind", JsVal.of_str("url"))
+    b2.set_str("url", JsVal.of_str("https://example.com/a?x=1&y=2"))
+    r2.set_str("resourceBase", b2)
+    r2.set_str("content", JsVal.of_str("url body"))
+    rendered.arr_push(JsVal.of_str(render_skill_content(r2)))
+
+    var r3 = JsVal.of_object()
+    r3.set_str("name", JsVal.of_str("opaque-skill"))
+    r3.set_str("provider", JsVal.of_str("mem"))
+    var b3 = JsVal.of_object()
+    b3.set_str("kind", JsVal.of_str("opaque"))
+    b3.set_str("description", JsVal.of_str("bundle <1>"))
+    r3.set_str("resourceBase", b3)
+    r3.set_str("content", JsVal.of_str("opaque body"))
+    rendered.arr_push(JsVal.of_str(render_skill_content(r3)))
+
+    var r4 = JsVal.of_object()
+    r4.set_str("name", JsVal.of_str("a&\"b\"<c>"))
+    r4.set_str("provider", JsVal.of_str("prov<1>"))
+    r4.set_str("content", JsVal.of_str("verbatim & <x> > y"))
+    rendered.arr_push(JsVal.of_str(render_skill_content(r4)))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("rendered", rendered)
+    emit_trace(c, 2, "render_variants", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_registry_rank_cache_and_invalidation() void {
+    var c = "case_2_v02_registry_rank_cache_and_invalidation"
+    var warns = JsVal.of_array()
+    var ctx = mount_warn_ctx(warns.share())
+    var ch_st = JsVal.of_object()
+    ch_st.set_str("changes", JsVal.of_int(0))
+    var _on1 = ctx.events().on(JsVal.of_str("skills/change"), mk_cb("change_sync_throw", ch_st.share()), JsVal.of_undefined())
+    var _on2 = ctx.events().on(JsVal.of_str("skills/change"), mk_cb("change_async_throw", JsVal.of_undefined()), JsVal.of_undefined())
+
+    var cfg = JsVal.of_object()
+    cfg.set_str("collectCacheMaxEntries", JsVal.of_int(1))
+    var _svc = mount_skills(ctx, cfg)
+    var skills = gp(ctx.js_val.share(), "skills")
+
+    var rt_disp1 = call_1(gp(skills.share(), "register"), skills.share(), make_rt("rt-one", "runtime skill", "runtime", "rt body"))
+    var rt_disp_dup = call_1(gp(skills.share(), "register"), skills.share(), make_rt("rt-one", "dup runtime", "runtime", "dup body"))
+    var _ud = call_0(rt_disp_dup, JsVal.of_undefined())
+
+    var p1_st = JsVal.of_object()
+    p1_st.set_str("listCalls", JsVal.of_int(0))
+    p1_st.set_str("wrongName", JsVal.of_bool(false))
+    p1_st.set_str("ctrl", JsVal.of_undefined())
+    var p1_disp = call_1(gp(skills.share(), "registerProvider"), skills.share(), mk_cb("p1_factory", p1_st.share()))
+
+    var p2_st = JsVal.of_object()
+    p2_st.set_str("complete", JsVal.of_bool(true))
+    var p2_disp = call_1(gp(skills.share(), "registerProvider"), skills.share(), mk_cb("p2_factory", p2_st.share()))
+
+    var w1 = JsVal.of_object()
+    w1.set_str("cwd", JsVal.of_str("/w1"))
+    var w2 = JsVal.of_object()
+    w2.set_str("cwd", JsVal.of_str("/w2"))
+
+    var snap1 = await_val(call_1(gp(skills.share(), "snapshot"), skills.share(), w1.share()))
+    var list2 = await_val(call_1(gp(skills.share(), "list"), skills.share(), w1.share()))
+    var list_calls_hit = p1_st.get_str("listCalls").as_int()
+
+    var p1_ctrl = p1_st.get_str("ctrl")
+    var _inv = call_0(gp(p1_ctrl.share(), "invalidate"), p1_ctrl.share())
+    var list3 = await_val(call_1(gp(skills.share(), "list"), skills.share(), w1.share()))
+    var list_calls_inv = p1_st.get_str("listCalls").as_int()
+
+    p2_st.set_str("complete", JsVal.of_bool(false))
+    var snap_inc = await_val(call_1(gp(skills.share(), "snapshot"), skills.share(), w2.share()))
+    var snap_inc2 = await_val(call_1(gp(skills.share(), "snapshot"), skills.share(), w2.share()))
+    var list_calls_inc = p1_st.get_str("listCalls").as_int()
+    p2_st.set_str("complete", JsVal.of_bool(true))
+    settle()
+
+    var snap1_skills = gp(snap1.share(), "skills")
+    var shared_prov = ""
+    var si = 0
+    while si < snap1_skills.arr_len() {
+        var s = snap1_skills.arr_get(si)
+        if gp(s.share(), "name").as_str() == "shared-skill" {
+            shared_prov = gp(s, "provider").as_str()
+        }
+        si = si + 1
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("snap1Names", arr_names(snap1_skills))
+    f1.set_str("snap1Complete", gp(snap1, "complete"))
+    f1.set_str("list2Names", arr_names(list2))
+    f1.set_str("list3Names", arr_names(list3))
+    f1.set_str("sharedProvider", JsVal.of_str(shared_prov))
+    f1.set_str("listCallsAfterCacheHit", JsVal.of_int(list_calls_hit))
+    f1.set_str("listCallsAfterInvalidate", JsVal.of_int(list_calls_inv))
+    f1.set_str("incompleteFlag", gp(snap_inc, "complete"))
+    f1.set_str("incompleteFlagAgain", gp(snap_inc2, "complete"))
+    f1.set_str("listCallsAfterIncomplete", JsVal.of_int(list_calls_inc))
+    f1.set_str("changes", ch_st.get_str("changes"))
+    f1.set_str("hasDupWarn", JsVal.of_bool(warnings_contain(warns.share(), "runtime skill \"rt-one\" ignored")))
+    f1.set_str("hasShadowWarn", JsVal.of_bool(warnings_contain(warns, "skill \"shared-skill\" from user-dsh ignored")))
+    emit_trace(c, 1, "rank_cache_and_incomplete", f1)
+
+    p1_st.set_str("wrongName", JsVal.of_bool(true))
+    var mismatch_def = await_val(call_2(gp(skills.share(), "get"), skills.share(), JsVal.of_str("shared-skill"), w1.share()))
+    var list_calls_mm = p1_st.get_str("listCalls").as_int()
+    var _lr = await_val(call_1(gp(skills.share(), "list"), skills.share(), w1.share()))
+    var list_calls_mm_ref = p1_st.get_str("listCalls").as_int()
+
+    var ch_before_disp = ch_st.get_str("changes").as_int()
+    var _d1 = call_0(p1_disp, JsVal.of_undefined())
+    var sig_ab_f bool = gp(gp(p1_ctrl.share(), "signal"), "aborted").is_falsy()
+    var sig_aborted = !sig_ab_f
+    var ch_after_p1 = ch_st.get_str("changes").as_int()
+    var _inv2 = call_0(gp(p1_ctrl.share(), "invalidate"), p1_ctrl)
+    var ch_after_stale = ch_st.get_str("changes").as_int()
+    var _d2 = call_0(p2_disp, JsVal.of_undefined())
+    var _dr = call_0(rt_disp1, JsVal.of_undefined())
+    var final_list = await_val(call_1(gp(skills.share(), "list"), skills.share(), w1))
+    var bad_get = await_val(call_1(gp(skills.share(), "get"), skills, JsVal.of_str("BAD NAME")))
+    settle()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("mismatchIsUndefined", JsVal.of_bool(mismatch_def.tag() == TAG_UNDEFINED))
+    f2.set_str("listCallsAfterMismatch", JsVal.of_int(list_calls_mm))
+    f2.set_str("listCallsAfterMismatchRefetch", JsVal.of_int(list_calls_mm_ref))
+    f2.set_str("signalAbortedOnDispose", JsVal.of_bool(sig_aborted))
+    f2.set_str("disposeNotified", JsVal.of_bool(ch_after_p1 > ch_before_disp))
+    f2.set_str("staleInvalidateIgnored", JsVal.of_bool(ch_after_stale == ch_after_p1))
+    f2.set_str("finalLen", JsVal.of_int(final_list.arr_len()))
+    f2.set_str("missingInvalidNameIsUndefined", JsVal.of_bool(bad_get.tag() == TAG_UNDEFINED))
+    emit_trace(c, 2, "mismatch_invalidation_and_dispose", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn try_create_bad_cap(cap JsVal) JsVal {
+    var ctx = Context.new()
+    var cfg = JsVal.of_object()
+    cfg.set_str("collectCacheMaxEntries", cap)
+    var threw = false
+    var ev = JsVal.of_undefined()
+    try {
+        var _s = SkillRegistry.create(ctx, cfg)
+    } catch m {
+        threw = true
+        ev = take_thrown_val(m)
+    }
+    if threw {
+        return make_err_obj(err_name(ev.share()).as_str(), err_msg(ev).as_str())
+    }
+    return make_err_obj("NONE", "")
+}
+
+fn try_reg_provider(skills JsVal, factory JsVal) JsVal {
+    var threw = false
+    var ev = JsVal.of_undefined()
+    try {
+        var _d = call_1(gp(skills.share(), "registerProvider"), skills, factory)
+    } catch m {
+        threw = true
+        ev = take_thrown_val(m)
+    }
+    if threw {
+        return make_err_obj(err_name(ev.share()).as_str(), err_msg(ev).as_str())
+    }
+    return make_err_obj("NONE", "")
+}
+
+fn try_reg_rt(skills JsVal, rt JsVal) JsVal {
+    var threw = false
+    var ev = JsVal.of_undefined()
+    try {
+        var _d = call_1(gp(skills.share(), "register"), skills, rt)
+    } catch m {
+        threw = true
+        ev = take_thrown_val(m)
+    }
+    if threw {
+        return make_err_obj(err_name(ev.share()).as_str(), err_msg(ev).as_str())
+    }
+    return make_err_obj("NONE", "")
+}
+
+fn case_3_v03_validation_and_abort() void {
+    var c = "case_3_v03_validation_and_abort"
+    var bad_caps = JsVal.of_array()
+    bad_caps.arr_push(try_create_bad_cap(JsVal.of_int(0)))
+    bad_caps.arr_push(try_create_bad_cap(JsVal.of_int(-1)))
+    bad_caps.arr_push(try_create_bad_cap(JsVal.of_float(1.5d)))
+    bad_caps.arr_push(try_create_bad_cap(JsVal.of_nan()))
+
+    var warns = JsVal.of_array()
+    var ctx = mount_warn_ctx(warns.share())
+    var _svc = mount_skills(ctx, JsVal.of_undefined())
+    var skills = gp(ctx.js_val.share(), "skills")
+
+    var reserved_err = try_reg_provider(skills.share(), mk_cb("simple_empty_prov", JsVal.of_str("runtime")))
+    var bad_rt_err = try_reg_rt(skills.share(), make_rt("BadName", "x", "runtime", "x"))
+    var empty_desc_err = try_reg_rt(skills.share(), make_rt("ok-name", "", "runtime", "x"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("badCapErrors", bad_caps)
+    f1.set_str("reservedErr", reserved_err)
+    f1.set_str("badRuntimeErr", bad_rt_err)
+    f1.set_str("emptyDescErr", empty_desc_err)
+    emit_trace(c, 1, "config_and_registration_errors", f1)
+
+    var dup_disp = call_1(gp(skills.share(), "registerProvider"), skills.share(), mk_cb("simple_empty_prov", JsVal.of_str("dup")))
+    var dup_err = try_reg_provider(skills.share(), mk_cb("simple_empty_prov", JsVal.of_str("dup")))
+    var _dd = call_0(dup_disp, JsVal.of_undefined())
+
+    var bo_disp = call_1(gp(skills.share(), "registerProvider"), skills.share(), mk_cb("bad_obs_prov", JsVal.of_undefined()))
+    var bad_obs_err = capture_promise_err(call_0(gp(skills.share(), "list"), skills.share()))
+    var _db = call_0(bo_disp, JsVal.of_undefined())
+
+    var bc_disp = call_1(gp(skills.share(), "registerProvider"), skills.share(), mk_cb("bad_cand_prov", JsVal.of_undefined()))
+    var bad_cand_err = capture_promise_err(call_0(gp(skills.share(), "list"), skills.share()))
+    var _dc = call_0(bc_disp, JsVal.of_undefined())
+
+    var h_disp = call_1(gp(skills.share(), "registerProvider"), skills.share(), mk_cb("hostile_prov", JsVal.of_undefined()))
+    var h_snap = await_val(call_0(gp(skills.share(), "snapshot"), skills.share()))
+    var _dh = call_0(h_disp, JsVal.of_undefined())
+
+    var ac = create_abort_controller()
+    var _ab1 = call_1(gp(ac.share(), "abort"), ac.share(), make_err("already stopped"))
+    var pre_opts = JsVal.of_object()
+    pre_opts.set_str("signal", gp(ac, "signal"))
+    var pre_abort_err = capture_promise_err(call_1(gp(skills.share(), "list"), skills.share(), pre_opts))
+
+    var ac_mid = create_abort_controller()
+    var hang_disp = call_1(gp(skills.share(), "registerProvider"), skills.share(), mk_cb("hang_prov", JsVal.of_undefined()))
+    var mid_opts = JsVal.of_object()
+    mid_opts.set_str("signal", gp(ac_mid.share(), "signal"))
+    var mid_p = call_1(gp(skills.share(), "list"), skills, mid_opts)
+    var _ab2 = call_1(gp(ac_mid.share(), "abort"), ac_mid, make_err("mid cancel"))
+    var mid_abort_err = capture_promise_err(mid_p)
+    var _dhg = call_0(hang_disp, JsVal.of_undefined())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("dupErr", dup_err)
+    f2.set_str("badObsErr", bad_obs_err)
+    f2.set_str("badCandErr", bad_cand_err)
+    f2.set_str("hostileComplete", gp(h_snap, "complete"))
+    f2.set_str("hostileWarnLogged", JsVal.of_bool(warnings_contain(warns, "[unrenderable thrown value]")))
+    f2.set_str("preAbortErr", pre_abort_err)
+    f2.set_str("midAbortErr", mid_abort_err)
+    emit_trace(c, 2, "provider_validation_hostile_and_abort", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_scoped_layers_and_recompose() void {
+    var c = "case_4_v04_scoped_layers_and_recompose"
+    var warns = JsVal.of_array()
+    var ctx = mount_warn_ctx(warns)
+    var ch_st = JsVal.of_object()
+    ch_st.set_str("changes", JsVal.of_int(0))
+    var _on = ctx.events().on(JsVal.of_str("skills/change"), mk_cb("change_inc", ch_st.share()), JsVal.of_undefined())
+    var _svc = mount_skills(ctx, JsVal.of_undefined())
+    var skills = gp(ctx.js_val.share(), "skills")
+
+    var ka = JsVal.of_object()
+    ka.set_str("preset", JsVal.of_str("a"))
+    var kb = JsVal.of_object()
+    kb.set_str("preset", JsVal.of_str("b"))
+    var preset_a = create_scope_js(ctx.js_val.share(), ka, JsVal.of_undefined())
+    var preset_b = create_scope_js(ctx.js_val.share(), kb, JsVal.of_undefined())
+    var agent_key = JsVal.of_object()
+    agent_key.set_str("agent", JsVal.of_str("x"))
+    var pa_ctx = gp(preset_a.share(), "ctx")
+    var pb_ctx = gp(preset_b.share(), "ctx")
+    var binding = bind_scope_parent(agent_key.share(), scope_of(pa_ctx.share()))
+
+    var _gr = call_1(gp(skills.share(), "register"), skills.share(), make_rt("shared", "global wins rank", "project-dsh", "global"))
+    var pa_skills = call_1(gp(pa_ctx.share(), "get"), pa_ctx, JsVal.of_str("skills"))
+    var pb_skills = call_1(gp(pb_ctx.share(), "get"), pb_ctx.share(), JsVal.of_str("skills"))
+
+    var _dpa = call_1(gp(pa_skills.share(), "registerProvider"), pa_skills, mk_cb("pa_factory", JsVal.of_undefined()))
+
+    var pb_st = JsVal.of_object()
+    pb_st.set_str("ctrl", JsVal.of_undefined())
+    var pb_disp = call_1(gp(pb_skills.share(), "registerProvider"), pb_skills.share(), mk_cb("pb_factory", pb_st.share()))
+
+    var scoped_dup_err = try_reg_provider(pb_skills, mk_cb("simple_empty_prov", JsVal.of_str("p-shared")))
+
+    var sc_opts = JsVal.of_object()
+    sc_opts.set_str("scope", agent_key)
+    var global_list = await_val(call_0(gp(skills.share(), "list"), skills.share()))
+    var agent_list_a = await_val(call_1(gp(skills.share(), "list"), skills.share(), sc_opts.share()))
+    var agent_shared_def = await_val(call_2(gp(skills.share(), "get"), skills.share(), JsVal.of_str("shared"), sc_opts.share()))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("scopedDupErr", scoped_dup_err)
+    f1.set_str("globalNames", arr_names(global_list))
+    f1.set_str("agentNamesA", arr_names(agent_list_a))
+    f1.set_str("agentSharedContent", gp(agent_shared_def, "content"))
+    emit_trace(c, 1, "scoped_isolation_and_shadow", f1)
+
+    var _rb = call_1(gp(binding.share(), "rebind"), binding, scope_of(pb_ctx))
+    var agent_list_b = await_val(call_1(gp(skills.share(), "list"), skills.share(), sc_opts.share()))
+    var ch_before_disp = ch_st.get_str("changes").as_int()
+    var _dpb = call_0(pb_disp, JsVal.of_undefined())
+    var ch_after_disp = ch_st.get_str("changes").as_int()
+    var agent_list_after = await_val(call_1(gp(skills.share(), "list"), skills, sc_opts))
+    var ch_before_stale = ch_st.get_str("changes").as_int()
+    var pb_ctrl = pb_st.get_str("ctrl")
+    var _inv = call_0(gp(pb_ctrl.share(), "invalidate"), pb_ctrl)
+    var ch_after_stale = ch_st.get_str("changes").as_int()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("agentNamesB", arr_names(agent_list_b))
+    f2.set_str("agentNamesAfterBDisp", arr_names(agent_list_after))
+    f2.set_str("disposeNotified", JsVal.of_bool(ch_after_disp > ch_before_disp))
+    f2.set_str("staleIgnored", JsVal.of_bool(ch_after_stale == ch_before_stale))
+    emit_trace(c, 2, "rebind_dispose_and_stale_control", f2)
+
+    var _da = call_0(gp(preset_a.share(), "dispose"), preset_a)
+    var _db = call_0(gp(preset_b.share(), "dispose"), preset_b)
+    settle()
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_name_policy_and_render()
+    case_2_v02_registry_rank_cache_and_invalidation()
+    case_3_v03_validation_and_abort()
+    case_4_v04_scoped_layers_and_recompose()
+    print("ALL_SPEC_PASS|4")
+}

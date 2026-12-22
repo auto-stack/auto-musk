@@ -1,0 +1,1858 @@
+// Pure Auto `@deepseek-ai/dsh-skill` mirrored from
+// `packages/skill/skill/src/index.ts`
+// (blob 9c6bbf0ccfc87dfce966de1c9e83cb66275066af) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Zero native bindings; preserves layered scope isolation, rank/providerOrder/localOrder
+// tiebreaking, LRU-by-insertion-order collect cache with revision retry cap, AbortSignal
+// racing, validation error contracts, and contained `skills/change` fan-out.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use schemastery.index.Schema
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use util_values.index.assert_never
+use dsh_timeout.index.create_abort_controller
+use dsh_scope.index.create_named_entries
+use dsh_scope.index.create_scoped_layers
+use dsh_scope.index.scope_chain_of
+use dsh_scope.index.scope_of
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+const TAG_FLOAT int = 13
+
+const DEFAULT_COLLECT_CACHE_ENTRIES int = 128
+const MAX_COLLECT_ATTEMPTS int = 2
+const RUNTIME_PROVIDER Str = "runtime"
+const RUNTIME_RANK int = 250
+
+/// Standard precedence rank for packaged skill providers and local bundled roots.
+pub const BUNDLED_SKILL_RANK int = 600
+
+var _sk_proto_box List<JsVal> = List<JsVal>.new()
+var _sk_ctor_box List<JsVal> = List<JsVal>.new()
+var _sk_rt_provider_box List<JsVal> = List<JsVal>.new()
+
+// ===========================================================================
+// Low-level JS helpers
+// ===========================================================================
+
+fn sk_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sk_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sk_call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn sk_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sk_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sk_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sk_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn sk_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn sk_obj_identity_id(v JsVal) int {
+    var wk = v.weak_identity_key()
+    if wk > 0 {
+        return wk
+    }
+    var cid = v.container_id()
+    if cid >= 0 {
+        return cid + 1
+    }
+    return -1
+}
+
+fn sk_make_err(name Str, msg Str) JsVal {
+    var err = new_error_with_stack(msg.clone(), name.clone() + ": " + msg + "\n    at skill (<native>:1:1)")
+    err.set_str("name", JsVal.of_str(name))
+    return err
+}
+
+fn sk_throw_err(name Str, msg Str) void {
+    throw_js_val(sk_make_err(name, msg))
+}
+
+fn sk_f64_is_int(f f64) bool {
+    if f < 0.0d {
+        return sk_f64_is_int(0.0d - f)
+    }
+    if f >= 4503599627370496.0d {
+        return true
+    }
+    var rem = f
+    var chunk = 2251799813685248.0d
+    while chunk >= 2147483648.0d {
+        if rem >= chunk {
+            rem = rem - chunk
+        }
+        chunk = chunk / 2.0d
+    }
+    if rem > 2147483647.0d {
+        return false
+    }
+    var iv = rem.to(int)
+    return iv.to(f64) == rem
+}
+
+fn sk_is_js_integer(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return true
+    }
+    if t != TAG_FLOAT {
+        return false
+    }
+    if !v.is_finite_number() {
+        return false
+    }
+    return sk_f64_is_int(v.as_f64())
+}
+
+fn sk_is_finite_number(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return true
+    }
+    if t != TAG_FLOAT {
+        return false
+    }
+    return v.is_finite_number()
+}
+
+fn sk_num_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    return v.as_f64()
+}
+
+fn sk_error_message(err JsVal) Str {
+    var t = err.tag()
+    if t == TAG_STR {
+        return err.as_str()
+    }
+    if t == TAG_UNDEFINED {
+        return "undefined"
+    }
+    if t == TAG_NULL {
+        return "null"
+    }
+    if t == TAG_BOOL {
+        if err.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_INT {
+        return err.as_int().to(Str)
+    }
+    if t == TAG_FLOAT {
+        return js_number_to_string(err.as_f64())
+    }
+    if t == TAG_ARRAY || t == TAG_FROZEN_ARRAY {
+        var threw_arr = false
+        var out_arr = ""
+        try {
+            var n = err.arr_len()
+            var i = 0
+            while i < n {
+                if i > 0 { out_arr = out_arr + "," }
+                var el = err.arr_get(i)
+                if el.tag() != TAG_UNDEFINED && el.tag() != TAG_NULL {
+                    out_arr = out_arr + sk_error_message(el)
+                }
+                i = i + 1
+            }
+        } catch _e {
+            threw_arr = true
+        }
+        if threw_arr {
+            return "[unrenderable thrown value]"
+        }
+        return out_arr
+    }
+    if t == TAG_OBJECT || t == TAG_FUNC {
+        var threw = false
+        var res = ""
+        try {
+            var ts_fn = sk_gp(err.share(), "toString")
+            if ts_fn.tag() == TAG_FUNC {
+                var r = sk_call_0(ts_fn, err.share())
+                if r.tag() == TAG_STR {
+                    res = r.as_str()
+                } else {
+                    threw = true
+                }
+            } else {
+                var nm = sk_gp(err.share(), "name")
+                var ms = sk_gp(err.share(), "message")
+                if nm.tag() == TAG_STR && ms.tag() == TAG_STR {
+                    var nms = nm.as_str()
+                    var mss = ms.as_str()
+                    if mss.len() == 0 {
+                        res = nms
+                    } else {
+                        res = nms + ": " + mss
+                    }
+                } else if t == TAG_FUNC {
+                    res = "function () { [native code] }"
+                } else {
+                    res = "[object Object]"
+                }
+            }
+        } catch _e {
+            threw = true
+        }
+        if threw {
+            return "[unrenderable thrown value]"
+        }
+        return res
+    }
+    return "[unrenderable thrown value]"
+}
+
+fn sk_to_error(err JsVal) JsVal {
+    var is_err = false
+    if err.tag() == TAG_OBJECT {
+        var check_threw = false
+        try {
+            var nm = sk_gp(err.share(), "name")
+            var ms = sk_gp(err.share(), "message")
+            var st = sk_gp(err.share(), "stack")
+            if nm.tag() == TAG_STR && ms.tag() == TAG_STR && st.tag() == TAG_STR {
+                is_err = true
+            }
+        } catch _e {
+            check_threw = true
+        }
+        if !check_threw && is_err {
+            return err
+        }
+    }
+    return sk_make_err("Error", sk_error_message(err))
+}
+
+fn sk_warn(ctx_js JsVal, msg Str) void {
+    var lg = sk_gp(ctx_js, "logger")
+    if lg.tag() == TAG_OBJECT || lg.tag() == TAG_FUNC {
+        var wfn = sk_gp(lg.share(), "warn")
+        if wfn.tag() == TAG_FUNC {
+            var _w = sk_call_1(wfn, lg, JsVal.of_str(msg))
+        }
+    }
+}
+
+fn sk_shallow_spread_obj(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if is_nullable(src) || src.tag() != TAG_OBJECT {
+        return out
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), sk_gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn sk_json_escape_str(s Str) Str {
+    var out = "\""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var ch = s.char_at(i)
+        var cp = ch.to_codepoint()
+        if cp == 34 {
+            out = out + "\\\""
+        } else if cp == 92 {
+            out = out + "\\\\"
+        } else if cp == 8 {
+            out = out + "\\b"
+        } else if cp == 12 {
+            out = out + "\\f"
+        } else if cp == 10 {
+            out = out + "\\n"
+        } else if cp == 13 {
+            out = out + "\\r"
+        } else if cp == 9 {
+            out = out + "\\t"
+        } else {
+            out = out + s.sub(i, i + 1)
+        }
+        i = i + 1
+    }
+    out = out + "\""
+    return out
+}
+
+fn sk_compare_code_points(left Str, right Str) int {
+    var lu = str_to_utf16(left)
+    var ru = str_to_utf16(right)
+    var ln = lu.len()
+    var rn = ru.len()
+    var lim = ln
+    if rn < lim { lim = rn }
+    var i = 0
+    while i < lim {
+        var lc = lu.get(i)
+        var rc = ru.get(i)
+        if lc < rc { return -1 }
+        if lc > rc { return 1 }
+        i = i + 1
+    }
+    if ln < rn { return -1 }
+    if ln > rn { return 1 }
+    return 0
+}
+
+fn sk_sort_js_array(arr JsVal, cmp_op Str) void {
+    // Stable insertion sort preserving exact tie order.
+    var n = arr.arr_len()
+    var i = 1
+    while i < n {
+        var key = arr.arr_get(i)
+        var j = i - 1
+        while j >= 0 {
+            var cur = arr.arr_get(j)
+            var d = 0
+            if cmp_op == "summary_name" {
+                d = sk_compare_code_points(sk_gp(cur.share(), "name").as_str(), sk_gp(key.share(), "name").as_str())
+            } else {
+                // compareIndexedCandidates
+                var lc = sk_gp(cur.share(), "candidate")
+                var rc = sk_gp(key.share(), "candidate")
+                var lr = sk_num_f64(sk_gp(lc, "rank"))
+                var rr = sk_num_f64(sk_gp(rc, "rank"))
+                var rdiff = lr - rr
+                if rdiff < 0.0d {
+                    d = -1
+                } else if rdiff > 0.0d {
+                    d = 1
+                } else {
+                    var lp = sk_gp(cur.share(), "providerOrder").as_int()
+                    var rp = sk_gp(key.share(), "providerOrder").as_int()
+                    d = lp - rp
+                    if d == 0 {
+                        d = sk_gp(cur.share(), "localOrder").as_int() - sk_gp(key.share(), "localOrder").as_int()
+                    }
+                }
+            }
+            if d > 0 {
+                arr.arr_set(j + 1, cur)
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        arr.arr_set(j + 1, key)
+        i = i + 1
+    }
+}
+
+// ===========================================================================
+// Public pure helpers: isSkillName, isModelInvocable, isUserInvocable,
+// escapeText, renderSkillContent
+// ===========================================================================
+
+/// Return whether a string is a valid kebab-case skill name (`/^[a-z0-9]+(?:-[a-z0-9]+)*$/`).
+pub fn is_skill_name(name Str) bool {
+    var n = name.len()
+    if n == 0 {
+        return false
+    }
+    var seg_len = 0
+    var i = 0
+    while i < n {
+        var cp = name.char_at(i).to_codepoint()
+        if (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) {
+            seg_len = seg_len + 1
+        } else if cp == 45 {
+            if seg_len == 0 {
+                return false
+            }
+            seg_len = 0
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    return seg_len > 0
+}
+
+/// Return whether a skill may be advertised to and loaded by a model.
+pub fn is_model_invocable(skill JsVal) bool {
+    var inv = sk_gp(skill, "invocation")
+    return sk_truthy(sk_gp(inv, "modelInvocable"))
+}
+
+/// Return whether a skill may be advertised to and loaded by a human-facing command.
+pub fn is_user_invocable(skill JsVal) bool {
+    var inv = sk_gp(skill, "invocation")
+    return sk_truthy(sk_gp(inv, "userInvocable"))
+}
+
+fn sk_escape_attr(value Str) Str {
+    var out = ""
+    var n = value.len()
+    var last = 0
+    var i = 0
+    while i < n {
+        var cp = value.char_at(i).to_codepoint()
+        var rep = ""
+        if cp == 38 {
+            rep = "&amp;"
+        } else if cp == 34 {
+            rep = "&quot;"
+        } else if cp == 60 {
+            rep = "&lt;"
+        }
+        if rep.len() > 0 {
+            if i > last {
+                out = out + value.sub(last, i)
+            }
+            out = out + rep
+            last = i + 1
+        }
+        i = i + 1
+    }
+    if last == 0 {
+        return value
+    }
+    if last < n {
+        out = out + value.sub(last, n)
+    }
+    return out
+}
+
+/// Escape model-facing prose embedded inside skill markup.
+pub fn escape_text(value Str) Str {
+    var out = ""
+    var n = value.len()
+    var last = 0
+    var i = 0
+    while i < n {
+        var cp = value.char_at(i).to_codepoint()
+        var rep = ""
+        if cp == 38 {
+            rep = "&amp;"
+        } else if cp == 60 {
+            rep = "&lt;"
+        } else if cp == 62 {
+            rep = "&gt;"
+        }
+        if rep.len() > 0 {
+            if i > last {
+                out = out + value.sub(last, i)
+            }
+            out = out + rep
+            last = i + 1
+        }
+        i = i + 1
+    }
+    if last == 0 {
+        return value
+    }
+    if last < n {
+        out = out + value.sub(last, n)
+    }
+    return out
+}
+
+fn sk_render_resource_hint(skill JsVal) List<Str> {
+    var lines = List<Str>.new()
+    var base = sk_gp(skill.share(), "resourceBase")
+    if base.tag() == TAG_UNDEFINED {
+        var prov = sk_gp(skill, "provider").as_str()
+        lines.push("Resources for this skill are managed by provider \"" + escape_text(prov) + "\".")
+        lines.push("Load referenced resources only as needed.")
+        return lines
+    }
+    var kind_v = sk_gp(base.share(), "kind")
+    var kind = ""
+    if kind_v.tag() == TAG_STR {
+        kind = kind_v.as_str()
+    }
+    if kind == "directory" {
+        lines.push("Base directory for this skill: " + escape_text(sk_gp(base, "path").as_str()))
+        lines.push("Resolve relative paths mentioned by this skill against the base directory before using them. Load referenced resources only as needed.")
+        return lines
+    }
+    if kind == "url" {
+        lines.push("Base URL for this skill: " + escape_text(sk_gp(base, "url").as_str()))
+        lines.push("Resolve relative URLs mentioned by this skill against the base URL before using them. Load referenced resources only as needed.")
+        return lines
+    }
+    if kind == "opaque" {
+        lines.push("Resources for this skill: " + escape_text(sk_gp(base, "description").as_str()))
+        lines.push("Load referenced resources only as needed.")
+        return lines
+    }
+    assert_never(base, JsVal.of_str("SkillResourceBase.kind"))
+    return lines
+}
+
+/// Render one loaded skill for the model as the canonical `<skill_content>` wrapper.
+pub fn render_skill_content(skill JsVal) Str {
+    var name = sk_gp(skill.share(), "name").as_str()
+    var content = sk_gp(skill.share(), "content").as_str()
+    var hint = sk_render_resource_hint(skill)
+    var out = "<skill_content name=\"" + sk_escape_attr(name) + "\">\n<skill_resources>"
+    var i = 0
+    while i < hint.len() {
+        out = out + "\n" + hint.get(i).clone()
+        i = i + 1
+    }
+    out = out + "\n</skill_resources>\n\n<skill_instructions>\n" + content + "\n</skill_instructions>\n</skill_content>"
+    return out
+}
+
+// ===========================================================================
+// Validation helpers
+// ===========================================================================
+
+fn sk_assert_positive_integer(name Str, value JsVal, minimum int) void {
+    if !sk_is_js_integer(value.share()) || sk_num_f64(value) < minimum.to(f64) {
+        sk_throw_err("Error", "skill: " + name + " must be an integer greater than or equal to " + minimum.to(Str))
+    }
+}
+
+fn sk_validate_invocation(invocation JsVal, subject Str) void {
+    if invocation.tag() == TAG_UNDEFINED {
+        return
+    }
+    if invocation.tag() != TAG_OBJECT || sk_is_array(invocation.share()) {
+        sk_throw_err("TypeError", subject + " with a non-object invocation policy")
+        return
+    }
+    if sk_gp(invocation.share(), "modelInvocable").tag() != TAG_BOOL {
+        sk_throw_err("TypeError", subject + " with a non-boolean invocation.modelInvocable")
+        return
+    }
+    if sk_gp(invocation, "userInvocable").tag() != TAG_BOOL {
+        sk_throw_err("TypeError", subject + " with a non-boolean invocation.userInvocable")
+    }
+}
+
+fn sk_normalize_provider_observation(output JsVal, provider_name Str) JsVal {
+    if sk_is_array(output.share()) {
+        var obs = JsVal.of_object()
+        obs.set_str("candidates", output)
+        obs.set_str("complete", JsVal.of_bool(true))
+        return obs
+    }
+    var t = output.tag()
+    if t == TAG_NULL || (t != TAG_OBJECT && t != TAG_FUNC) {
+        sk_throw_err("TypeError", "skill provider \"" + provider_name + "\" list() must return an array or { candidates, complete } observation")
+        return JsVal.of_undefined()
+    }
+    var cands = sk_gp(output.share(), "candidates")
+    var comp = sk_gp(output.share(), "complete")
+    if !sk_is_array(cands) || comp.tag() != TAG_BOOL {
+        sk_throw_err("TypeError", "skill provider \"" + provider_name + "\" list() must return an array or { candidates, complete } observation")
+        return JsVal.of_undefined()
+    }
+    return output
+}
+
+fn sk_validate_candidate(candidate JsVal, provider_name Str) void {
+    var name_v = sk_gp(candidate.share(), "name")
+    if name_v.tag() != TAG_STR {
+        sk_throw_err("TypeError", "skill provider \"" + provider_name + "\" returned a non-string skill name")
+        return
+    }
+    var name = name_v.as_str()
+    if !is_skill_name(name.clone()) {
+        sk_throw_err("Error", "skill provider \"" + provider_name + "\" returned invalid skill name \"" + name + "\"")
+        return
+    }
+    var desc_v = sk_gp(candidate.share(), "description")
+    if desc_v.tag() != TAG_STR {
+        sk_throw_err("TypeError", "skill provider \"" + provider_name + "\" returned skill \"" + name + "\" with a non-string description")
+        return
+    }
+    if desc_v.as_str().len() == 0 {
+        sk_throw_err("Error", "skill provider \"" + provider_name + "\" returned skill \"" + name + "\" without a description")
+        return
+    }
+    var prefix = "skill provider \"" + provider_name + "\" returned skill \"" + name + "\""
+    sk_validate_invocation(sk_gp(candidate.share(), "invocation"), prefix.clone())
+    var wtu = sk_gp(candidate.share(), "whenToUse")
+    if wtu.tag() != TAG_UNDEFINED && wtu.tag() != TAG_STR {
+        sk_throw_err("TypeError", prefix + " with a non-string whenToUse")
+        return
+    }
+    var src = sk_gp(candidate.share(), "source")
+    if src.tag() != TAG_STR {
+        sk_throw_err("TypeError", prefix + " with a non-string source")
+        return
+    }
+    var rank = sk_gp(candidate.share(), "rank")
+    if !sk_is_finite_number(rank) {
+        sk_throw_err("Error", prefix + " with an invalid rank")
+        return
+    }
+    var prov = sk_gp(candidate.share(), "provider")
+    if prov.tag() != TAG_STR {
+        sk_throw_err("TypeError", prefix + " with a non-string provider")
+        return
+    }
+    var prov_s = prov.as_str()
+    if prov_s != provider_name {
+        sk_throw_err("Error", prefix + " for provider \"" + prov_s + "\"")
+        return
+    }
+    var p = sk_gp(candidate, "path")
+    if p.tag() != TAG_UNDEFINED && p.tag() != TAG_STR {
+        sk_throw_err("TypeError", prefix + " with a non-string path")
+    }
+}
+
+fn sk_validate_runtime_skill(skill JsVal) void {
+    var name = sk_gp(skill.share(), "name").as_str()
+    if !is_skill_name(name.clone()) {
+        sk_throw_err("Error", "invalid skill name \"" + name + "\"")
+        return
+    }
+    var desc = sk_gp(skill.share(), "description").as_str()
+    if desc.len() == 0 {
+        sk_throw_err("Error", "skill \"" + name + "\" requires a description")
+        return
+    }
+    sk_validate_invocation(sk_gp(skill, "invocation"), "runtime skill \"" + name + "\"")
+}
+
+fn sk_validate_definition(skill JsVal) void {
+    var name_v = sk_gp(skill.share(), "name")
+    var desc_v = sk_gp(skill.share(), "description")
+    var wtu_v = sk_gp(skill.share(), "whenToUse")
+    var inv_v = sk_gp(skill.share(), "invocation")
+    var src_v = sk_gp(skill.share(), "source")
+    var prov_v = sk_gp(skill.share(), "provider")
+    var content_v = sk_gp(skill.share(), "content")
+    var path_v = sk_gp(skill, "path")
+    if name_v.tag() != TAG_STR {
+        sk_throw_err("TypeError", "loaded skill name must be a string")
+        return
+    }
+    var name = name_v.as_str()
+    if !is_skill_name(name.clone()) {
+        sk_throw_err("Error", "loaded skill has invalid name \"" + name + "\"")
+        return
+    }
+    if desc_v.tag() != TAG_STR {
+        sk_throw_err("TypeError", "loaded skill \"" + name + "\" description must be a string")
+        return
+    }
+    if desc_v.as_str().len() == 0 {
+        sk_throw_err("Error", "loaded skill \"" + name + "\" requires a description")
+        return
+    }
+    sk_validate_invocation(inv_v, "loaded skill \"" + name + "\"")
+    if wtu_v.tag() != TAG_UNDEFINED && wtu_v.tag() != TAG_STR {
+        sk_throw_err("TypeError", "loaded skill \"" + name + "\" whenToUse must be a string")
+        return
+    }
+    if src_v.tag() != TAG_STR {
+        sk_throw_err("TypeError", "loaded skill \"" + name + "\" source must be a string")
+        return
+    }
+    if prov_v.tag() != TAG_STR {
+        sk_throw_err("TypeError", "loaded skill \"" + name + "\" provider must be a string")
+        return
+    }
+    if content_v.tag() != TAG_STR {
+        sk_throw_err("TypeError", "loaded skill \"" + name + "\" content must be a string")
+        return
+    }
+    if path_v.tag() != TAG_UNDEFINED && path_v.tag() != TAG_STR {
+        sk_throw_err("TypeError", "loaded skill \"" + name + "\" path must be a string")
+    }
+}
+
+fn sk_to_summary(skill JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("name", sk_gp(skill.share(), "name"))
+    var p = sk_gp(skill.share(), "path")
+    if p.tag() != TAG_UNDEFINED {
+        out.set_str("path", p)
+    }
+    out.set_str("description", sk_gp(skill.share(), "description"))
+    var wtu = sk_gp(skill.share(), "whenToUse")
+    if wtu.tag() != TAG_UNDEFINED {
+        out.set_str("whenToUse", wtu)
+    }
+    out.set_str("invocation", sk_gp(skill.share(), "invocation"))
+    out.set_str("source", sk_gp(skill.share(), "source"))
+    out.set_str("provider", sk_gp(skill.share(), "provider"))
+    var rb = sk_gp(skill, "resourceBase")
+    if rb.tag() != TAG_UNDEFINED {
+        out.set_str("resourceBase", rb)
+    }
+    return out
+}
+
+fn sk_runtime_candidate(skill JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("name", sk_gp(skill.share(), "name"))
+    out.set_str("description", sk_gp(skill.share(), "description"))
+    var wtu = sk_gp(skill.share(), "whenToUse")
+    if wtu.tag() != TAG_UNDEFINED {
+        out.set_str("whenToUse", wtu)
+    }
+    out.set_str("invocation", sk_gp(skill.share(), "invocation"))
+    out.set_str("source", sk_gp(skill.share(), "source"))
+    out.set_str("provider", sk_gp(skill.share(), "provider"))
+    var rb = sk_gp(skill.share(), "resourceBase")
+    if rb.tag() != TAG_UNDEFINED {
+        out.set_str("resourceBase", rb)
+    }
+    out.set_str("rank", JsVal.of_int(RUNTIME_RANK))
+    out.set_str("locator", skill.share())
+    var p = sk_gp(skill.share(), "path")
+    if p.tag() != TAG_UNDEFINED {
+        out.set_str("path", p)
+    }
+    var meta = sk_gp(skill, "metadata")
+    if meta.tag() != TAG_UNDEFINED {
+        out.set_str("metadata", meta)
+    }
+    return out
+}
+
+// ===========================================================================
+// Abort helpers
+// ===========================================================================
+
+fn sk_signal_aborted(signal JsVal) bool {
+    if is_nullable(signal) || signal.tag() == TAG_UNDEFINED {
+        return false
+    }
+    var ab = sk_gp(signal, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn sk_throw_if_aborted(signal JsVal) void {
+    if sk_signal_aborted(signal.share()) {
+        var reason = sk_gp(signal, "reason")
+        throw_js_val(sk_to_error(reason))
+    }
+}
+
+fn sk_wait_with_abort(pr JsVal, signal JsVal) JsVal {
+    if is_nullable(signal) || signal.tag() == TAG_UNDEFINED {
+        return promise_resolve(pr)
+    }
+    sk_throw_if_aborted(signal.share())
+    var wr = promise_with_resolvers()
+    var out_pr = wr.get_str("promise")
+    var resolve_fn = wr.get_str("resolve")
+    var reject_fn = wr.get_str("reject")
+
+    var ab_data = JsVal.of_object()
+    ab_data.set_str("signal", signal.share())
+    ab_data.set_str("reject", reject_fn.share())
+    var on_abort = sk_mk_cb("abort_fire", ab_data.share())
+    ab_data.set_str("on_abort", on_abort.share())
+
+    var opts = JsVal.of_object()
+    opts.set_str("once", JsVal.of_bool(true))
+    var add_fn = sk_gp(signal.share(), "addEventListener")
+    if add_fn.tag() == TAG_FUNC {
+        var _a = sk_call_3(add_fn, signal, JsVal.of_str("abort"), on_abort, opts)
+    }
+
+    var ful_data = JsVal.of_object()
+    ful_data.set_str("ab", ab_data.share())
+    ful_data.set_str("resolve", resolve_fn)
+    var rej_data = JsVal.of_object()
+    rej_data.set_str("ab", ab_data)
+    rej_data.set_str("reject", reject_fn)
+    var _t = promise_then(
+        promise_resolve(pr),
+        sk_mk_cb("wait_fulfill", ful_data),
+        sk_mk_cb("wait_reject", rej_data),
+    )
+    return out_pr
+}
+
+fn sk_abort_cleanup(ab_data JsVal) void {
+    var sig = ab_data.get_str("signal")
+    var on_ab = ab_data.get_str("on_abort")
+    var rm_fn = sk_gp(sig.share(), "removeEventListener")
+    if rm_fn.tag() == TAG_FUNC {
+        var _r = sk_call_2(rm_fn, sig, JsVal.of_str("abort"), on_ab)
+    }
+}
+
+// ===========================================================================
+// Compact 2-field JsCallable
+// ===========================================================================
+
+type SkCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sk_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SkCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn sk_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SkCb { op: op, state: state })
+}
+
+// ===========================================================================
+// Runtime skill map & SkillLayer
+// ===========================================================================
+
+fn sk_runtime_provider() JsVal {
+    if _sk_rt_provider_box.len() == 0 {
+        var p = JsVal.of_object()
+        p.set_str("name", JsVal.of_str(RUNTIME_PROVIDER))
+        p.set_str("list", sk_mk_cb("rt_prov_list", JsVal.of_undefined()))
+        p.set_str("get", sk_mk_cb("rt_prov_get", JsVal.of_undefined()))
+        _sk_rt_provider_box.push(p.move)
+    }
+    return _sk_rt_provider_box.get(0).share()
+}
+
+fn sk_find_rt_idx(rows JsVal, key Str) int {
+    var n = rows.arr_len()
+    var i = 0
+    while i < n {
+        if rows.arr_get(i).get_str("k").as_str() == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sk_create_runtime_map() JsVal {
+    var rows = JsVal.of_array()
+    var m = JsVal.of_object()
+    m.set_str("_rows", rows.share())
+    m.set_str("size", JsVal.of_int(0))
+    m.set_str("has", sk_mk_cb("rtmap_has", m.share()))
+    m.set_str("get", sk_mk_cb("rtmap_get", m.share()))
+    m.set_str("set", sk_mk_cb("rtmap_set", m.share()))
+    m.set_str("delete", sk_mk_cb("rtmap_delete", m.share()))
+    m.set_str("values", sk_mk_cb("rtmap_values", m.share()))
+    return m
+}
+
+fn sk_create_layer(scope JsVal) JsVal {
+    var dup_st = JsVal.of_object()
+    dup_st.set_str("scoped", JsVal.of_bool(!is_nullable(scope) && scope.tag() != TAG_UNDEFINED))
+    var providers = create_named_entries(sk_mk_cb("dup_prov_err", dup_st))
+    var rt = sk_create_runtime_map()
+    var layer = JsVal.of_object()
+    layer.set_str("providers", providers)
+    layer.set_str("runtime", rt)
+    layer.set_str("isEmpty", sk_mk_cb("layer_is_empty", layer.share()))
+    return layer
+}
+
+fn sk_iter_to_array(it_obj JsVal) JsVal {
+    var out = JsVal.of_array()
+    var nxt = sk_gp(it_obj.share(), "next")
+    while true {
+        var step = sk_call_0(nxt.share(), it_obj.share())
+        if sk_truthy(sk_gp(step.share(), "done")) {
+            break
+        }
+        out.arr_push(sk_gp(step, "value"))
+    }
+    return out
+}
+
+// ===========================================================================
+// Registry state helpers: cache, scope IDs, invalidation, notifyChange
+// ===========================================================================
+
+fn sk_owner_ctx(this_arg JsVal, st JsVal) JsVal {
+    if !is_nullable(this_arg) && this_arg.tag() == TAG_OBJECT {
+        var c = sk_gp(this_arg, "ctx")
+        if !is_nullable(c) && c.tag() != TAG_UNDEFINED {
+            return c
+        }
+    }
+    return st.get_str("root_ctx")
+}
+
+fn sk_scope_id(st JsVal, key JsVal) int {
+    var rows = st.get_str("scope_ids")
+    var kid = sk_obj_identity_id(key.share())
+    var n = rows.arr_len()
+    var i = 0
+    while i < n {
+        var row = rows.arr_get(i)
+        var rk = row.get_str("k")
+        if rk.raw == key.raw || (kid > 0 && sk_obj_identity_id(rk) == kid) {
+            return row.get_str("id").as_int()
+        }
+        i = i + 1
+    }
+    var id = st.get_str("next_scope_id").as_int()
+    st.set_str("next_scope_id", JsVal.of_int(id + 1))
+    var entry = JsVal.of_object()
+    entry.set_str("k", key)
+    entry.set_str("id", JsVal.of_int(id))
+    rows.arr_push(entry)
+    return id
+}
+
+fn sk_collect_cache_key(st JsVal, cwd JsVal, chain JsVal, revision int) Str {
+    var out = "{"
+    if cwd.tag() != TAG_UNDEFINED {
+        out = out + "\"cwd\":" + sk_json_escape_str(cwd.as_str()) + ","
+    }
+    out = out + "\"scopes\":["
+    var n = chain.arr_len()
+    var i = 0
+    while i < n {
+        if i > 0 { out = out + "," }
+        out = out + sk_scope_id(st.share(), chain.arr_get(i)).to(Str)
+        i = i + 1
+    }
+    out = out + "],\"revision\":" + revision.to(Str) + "}"
+    return out
+}
+
+fn sk_cache_get(st JsVal, key Str) JsVal {
+    var rows = st.get_str("cache_rows")
+    var n = rows.arr_len()
+    var i = 0
+    while i < n {
+        var r = rows.arr_get(i)
+        if r.get_str("k").as_str() == key {
+            return r.get_str("v")
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn sk_cache_set(st JsVal, key Str, val JsVal) void {
+    var rows = st.get_str("cache_rows")
+    var n = rows.arr_len()
+    var i = 0
+    while i < n {
+        var r = rows.arr_get(i)
+        if r.get_str("k").as_str() == key {
+            r.set_str("v", val)
+            return
+        }
+        i = i + 1
+    }
+    var entry = JsVal.of_object()
+    entry.set_str("k", JsVal.of_str(key))
+    entry.set_str("v", val)
+    rows.arr_push(entry)
+    var max_entries = st.get_str("collect_cache_max_entries").as_int()
+    if rows.arr_len() > max_entries {
+        rows.arr_splice_remove_one(0)
+    }
+}
+
+fn sk_notify_change(st JsVal) void {
+    var ctx_js = st.get_str("root_ctx")
+    var events = sk_gp(ctx_js.share(), "events")
+    var disp_args = JsVal.of_array()
+    disp_args.arr_push(JsVal.of_str("skills/change"))
+    var listeners = sk_call_2(sk_gp(events.share(), "dispatch"), events, JsVal.of_str("emit"), disp_args)
+    var i = 0
+    var n = listeners.arr_len()
+    while i < n {
+        var cb = listeners.arr_get(i)
+        var threw = false
+        var err_val = JsVal.of_undefined()
+        var returned = JsVal.of_undefined()
+        try {
+            returned = sk_call_0(cb, JsVal.of_undefined())
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            sk_warn(ctx_js.share(), "skills/change listener threw: " + sk_error_message(err_val))
+        } else {
+            var _p = promise_then(
+                promise_resolve(returned),
+                JsVal.of_undefined(),
+                sk_mk_cb("change_rej", ctx_js.share()),
+            )
+        }
+        i = i + 1
+    }
+}
+
+fn sk_invalidate_cache(st JsVal) void {
+    st.set_str("revision", JsVal.of_int(st.get_str("revision").as_int() + 1))
+    st.set_str("cache_rows", JsVal.of_array())
+    sk_notify_change(st)
+}
+
+fn sk_invalidate_entry(st JsVal, entry JsVal) void {
+    var layer = entry.get_str("layer")
+    var prov = entry.get_str("provider")
+    var prov_name = sk_gp(prov.share(), "name").as_str()
+    var provs = layer.get_str("providers")
+    var cur = sk_call_1(sk_gp(provs.share(), "get"), provs, JsVal.of_str(prov_name))
+    if !is_nullable(cur) && cur.tag() != TAG_UNDEFINED {
+        var cur_prov = cur.get_str("provider")
+        if cur_prov.raw == prov.raw {
+            sk_invalidate_cache(st)
+        }
+    }
+}
+
+// ===========================================================================
+// Async collect / layer / provider pipeline
+// ===========================================================================
+
+fn sk_list_layer_step(loop_st JsVal) JsVal {
+    var prov_list = loop_st.get_str("prov_list")
+    var idx = loop_st.get_str("idx").as_int()
+    var n = prov_list.arr_len()
+    if idx >= n {
+        var done_res = JsVal.of_object()
+        done_res.set_str("entries", loop_st.get_str("candidates"))
+        done_res.set_str("cacheable", loop_st.get_str("cacheable"))
+        return promise_resolve(done_res)
+    }
+    var reg = prov_list.arr_get(idx)
+    loop_st.set_str("idx", JsVal.of_int(idx + 1))
+    var prov = reg.get_str("provider")
+    var order = reg.get_str("order")
+    var options = loop_st.get_str("options")
+    var signal = sk_gp(options.share(), "signal")
+
+    var pr = JsVal.of_undefined()
+    var sync_threw = false
+    var sync_err = JsVal.of_undefined()
+    try {
+        var list_fn = sk_gp(prov.share(), "list")
+        var raw_out = sk_call_1(list_fn, prov.share(), options)
+        pr = sk_wait_with_abort(raw_out, signal)
+    } catch m {
+        sync_threw = true
+        sync_err = take_thrown_val(m)
+    }
+    if sync_threw {
+        pr = promise_reject(sync_err)
+    }
+
+    var cb_st = JsVal.of_object()
+    cb_st.set_str("loop", loop_st)
+    cb_st.set_str("provider", prov)
+    cb_st.set_str("order", order)
+    return promise_then(
+        pr,
+        sk_mk_cb("prov_list_ok", cb_st.share()),
+        sk_mk_cb("prov_list_err", cb_st),
+    )
+}
+
+fn sk_list_layer_candidates(st JsVal, layer JsVal, options JsVal) JsVal {
+    var signal = sk_gp(options.share(), "signal")
+    var aborted = false
+    var ab_err = JsVal.of_undefined()
+    try {
+        sk_throw_if_aborted(signal)
+    } catch m {
+        aborted = true
+        ab_err = take_thrown_val(m)
+    }
+    if aborted {
+        return promise_reject(ab_err)
+    }
+
+    var candidates = JsVal.of_array()
+    var rt = layer.get_str("runtime")
+    var rt_vals = sk_call_0(sk_gp(rt.share(), "values"), rt)
+    sk_sort_js_array(rt_vals.share(), "summary_name")
+    var rt_prov = sk_runtime_provider()
+    var rn = rt_vals.arr_len()
+    var ri = 0
+    while ri < rn {
+        var entry = JsVal.of_object()
+        entry.set_str("candidate", sk_runtime_candidate(rt_vals.arr_get(ri)))
+        entry.set_str("provider", rt_prov.share())
+        entry.set_str("providerOrder", JsVal.of_int(-1))
+        entry.set_str("localOrder", JsVal.of_int(ri))
+        entry.set_str("layer", layer.share())
+        candidates.arr_push(entry)
+        ri = ri + 1
+    }
+
+    var provs = layer.get_str("providers")
+    var prov_iter = sk_call_0(sk_gp(provs.share(), "values"), provs)
+    var prov_list = sk_iter_to_array(prov_iter)
+
+    var loop_st = JsVal.of_object()
+    loop_st.set_str("st", st)
+    loop_st.set_str("layer", layer)
+    loop_st.set_str("options", options)
+    loop_st.set_str("candidates", candidates)
+    loop_st.set_str("cacheable", JsVal.of_bool(true))
+    loop_st.set_str("prov_list", prov_list)
+    loop_st.set_str("idx", JsVal.of_int(0))
+    return sk_list_layer_step(loop_st)
+}
+
+fn sk_collect_layer(st JsVal, layer JsVal, options JsVal) JsVal {
+    var pr = sk_list_layer_candidates(st.share(), layer, options)
+    return promise_then(pr, sk_mk_cb("collect_layer_ok", st), JsVal.of_undefined())
+}
+
+fn sk_collect_fresh_step(fst JsVal) JsVal {
+    var layers_arr = fst.get_str("layers_arr")
+    var idx = fst.get_str("idx").as_int()
+    if idx >= layers_arr.arr_len() {
+        var done_res = JsVal.of_object()
+        done_res.set_str("entries", fst.get_str("merged_rows"))
+        done_res.set_str("cacheable", fst.get_str("cacheable"))
+        return promise_resolve(done_res)
+    }
+    var layer = layers_arr.arr_get(idx)
+    fst.set_str("idx", JsVal.of_int(idx + 1))
+    var pr = sk_collect_layer(fst.get_str("st"), layer, fst.get_str("options"))
+    return promise_then(pr, sk_mk_cb("collect_fresh_ok", fst), JsVal.of_undefined())
+}
+
+fn sk_collect_fresh(st JsVal, options JsVal) JsVal {
+    var layers = st.get_str("layers")
+    var arr = JsVal.of_array()
+    arr.arr_push(layers.get_str("global"))
+    var chain_layers = sk_call_1(sk_gp(layers.share(), "chainLayers"), layers, sk_gp(options.share(), "scope"))
+    var cn = chain_layers.arr_len()
+    var ci = 0
+    while ci < cn {
+        arr.arr_push(chain_layers.arr_get(ci))
+        ci = ci + 1
+    }
+    var fst = JsVal.of_object()
+    fst.set_str("st", st)
+    fst.set_str("options", options)
+    fst.set_str("layers_arr", arr)
+    fst.set_str("idx", JsVal.of_int(0))
+    fst.set_str("merged_rows", JsVal.of_array())
+    fst.set_str("cacheable", JsVal.of_bool(true))
+    return sk_collect_fresh_step(fst)
+}
+
+fn sk_collect_attempt(st JsVal, options JsVal, attempt int) JsVal {
+    var rev = st.get_str("revision").as_int()
+    var cwd = sk_gp(options.share(), "cwd")
+    var chain = scope_chain_of(sk_gp(options.share(), "scope"))
+    var key = sk_collect_cache_key(st.share(), cwd, chain, rev)
+    var cached = sk_cache_get(st.share(), key.clone())
+    if cached.tag() != TAG_UNDEFINED {
+        var hit = JsVal.of_object()
+        hit.set_str("entries", cached)
+        hit.set_str("cacheable", JsVal.of_bool(true))
+        return promise_resolve(hit)
+    }
+    var pr = sk_collect_fresh(st.share(), options.share())
+    var cst = JsVal.of_object()
+    cst.set_str("st", st)
+    cst.set_str("options", options)
+    cst.set_str("attempt", JsVal.of_int(attempt))
+    cst.set_str("revision", JsVal.of_int(rev))
+    cst.set_str("key", JsVal.of_str(key))
+    return promise_then(pr, sk_mk_cb("collect_done", cst), JsVal.of_undefined())
+}
+
+fn sk_collect(st JsVal, options JsVal) JsVal {
+    var signal = sk_gp(options.share(), "signal")
+    var aborted = false
+    var ab_err = JsVal.of_undefined()
+    try {
+        sk_throw_if_aborted(signal)
+    } catch m {
+        aborted = true
+        ab_err = take_thrown_val(m)
+    }
+    if aborted {
+        return promise_reject(ab_err)
+    }
+    return sk_collect_attempt(st, options, 1)
+}
+
+fn sk_find_merged_entry(rows JsVal, name Str) JsVal {
+    var n = rows.arr_len()
+    var i = 0
+    while i < n {
+        var r = rows.arr_get(i)
+        if r.get_str("k").as_str() == name {
+            return r.get_str("v")
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+// ===========================================================================
+// Public method implementations
+// ===========================================================================
+
+fn sk_register_provider_impl(st JsVal, caller_ctx JsVal, create_fn JsVal) JsVal {
+    var lifecycle = create_abort_controller()
+    var reg_box = JsVal.of_object()
+    reg_box.set_str("active", JsVal.of_undefined())
+    reg_box.set_str("provider", JsVal.of_undefined())
+    reg_box.set_str("st", st.share())
+
+    var control = JsVal.of_object()
+    control.set_str("signal", sk_gp(lifecycle.share(), "signal"))
+    control.set_str("invalidate", sk_mk_cb("ctrl_invalidate", reg_box.share()))
+
+    var failed = false
+    var thrown_val = JsVal.of_undefined()
+    var disposer = JsVal.of_undefined()
+    try {
+        var provider = sk_call_1(create_fn, JsVal.of_undefined(), control)
+        reg_box.set_str("provider", provider.share())
+        var name_v = sk_gp(provider.share(), "name")
+        var name = name_v.as_str()
+        if name == RUNTIME_PROVIDER {
+            sk_throw_err("Error", "\"" + RUNTIME_PROVIDER + "\" is reserved for runtime skill registrations")
+        }
+        var order = st.get_str("next_provider_order").as_int()
+        st.set_str("next_provider_order", JsVal.of_int(order + 1))
+
+        var act_data = JsVal.of_object()
+        act_data.set_str("name", JsVal.of_str(name))
+        act_data.set_str("provider", provider)
+        act_data.set_str("order", JsVal.of_int(order))
+        act_data.set_str("reg_box", reg_box)
+        act_data.set_str("lifecycle", lifecycle.share())
+
+        var layers = st.get_str("layers")
+        var opts = JsVal.of_object()
+        opts.set_str("label", JsVal.of_str("skills.registerProvider()"))
+        disposer = sk_call_3(
+            sk_gp(layers.share(), "effect"),
+            layers,
+            caller_ctx,
+            sk_mk_cb("eff_ins_provider", act_data),
+            opts,
+        )
+    } catch m {
+        failed = true
+        thrown_val = take_thrown_val(m)
+    }
+    if failed {
+        var _ab = sk_call_1(sk_gp(lifecycle.share(), "abort"), lifecycle, thrown_val.share())
+        throw_js_val(thrown_val)
+    }
+    return disposer
+}
+
+fn sk_register_impl(st JsVal, caller_ctx JsVal, skill JsVal) JsVal {
+    sk_validate_runtime_skill(skill.share())
+    var name = sk_gp(skill.share(), "name").as_str()
+    var layers = st.get_str("layers")
+    var scope = scope_of(caller_ctx.share())
+    var existing = JsVal.of_undefined()
+    if is_nullable(scope) || scope.tag() == TAG_UNDEFINED {
+        existing = layers.get_str("global")
+    } else {
+        existing = sk_call_1(sk_gp(layers.share(), "peek"), layers.share(), scope)
+    }
+    if !is_nullable(existing) && existing.tag() != TAG_UNDEFINED {
+        var rt = existing.get_str("runtime")
+        if sk_truthy(sk_call_1(sk_gp(rt.share(), "has"), rt, JsVal.of_str(name.clone()))) {
+            sk_warn(st.get_str("root_ctx"), "runtime skill \"" + name + "\" ignored because it is already registered")
+            return sk_mk_cb("noop", JsVal.of_undefined())
+        }
+    }
+    var def = sk_shallow_spread_obj(skill)
+    if sk_gp(def.share(), "invocation").tag() == TAG_UNDEFINED {
+        var inv = JsVal.of_object()
+        inv.set_str("modelInvocable", JsVal.of_bool(true))
+        inv.set_str("userInvocable", JsVal.of_bool(true))
+        def.set_str("invocation", inv)
+    }
+    if sk_gp(def.share(), "provider").tag() == TAG_UNDEFINED {
+        def.set_str("provider", JsVal.of_str(RUNTIME_PROVIDER))
+    }
+    var act_data = JsVal.of_object()
+    act_data.set_str("name", JsVal.of_str(name))
+    act_data.set_str("def", def)
+    var opts = JsVal.of_object()
+    opts.set_str("label", JsVal.of_str("skills.register()"))
+    return sk_call_3(
+        sk_gp(layers.share(), "effect"),
+        layers,
+        caller_ctx,
+        sk_mk_cb("eff_ins_runtime", act_data),
+        opts,
+    )
+}
+
+fn sk_snapshot_impl(st JsVal, options JsVal) JsVal {
+    var pr = sk_collect(st, options)
+    return promise_then(pr, sk_mk_cb("snapshot_ok", JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+fn sk_list_impl(st JsVal, options JsVal) JsVal {
+    var pr = sk_snapshot_impl(st, options)
+    return promise_then(pr, sk_mk_cb("list_ok", JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+fn sk_get_impl(st JsVal, name_v JsVal, options JsVal) JsVal {
+    if name_v.tag() != TAG_STR || !is_skill_name(name_v.as_str()) {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var pr = sk_collect(st.share(), options.share())
+    var gst = JsVal.of_object()
+    gst.set_str("st", st)
+    gst.set_str("name", name_v)
+    gst.set_str("options", options)
+    return promise_then(pr, sk_mk_cb("get_after_collect", gst), JsVal.of_undefined())
+}
+
+// ===========================================================================
+// Centralized dispatcher
+// ===========================================================================
+
+fn sk_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "rt_ctor" {
+        var ctx_js = sk_arg(args, 0)
+        var config = sk_arg(args, 1)
+        var root_id = sk_gp(ctx_js.share(), "_root_id").as_int()
+        var ctx = Context { js_val: ctx_js, root_id: root_id }
+        return SkillRegistry.create(ctx, config).js_val
+    }
+    if op == "change_rej" {
+        sk_warn(state, "skills/change listener rejected: " + sk_error_message(sk_arg(args, 0)))
+        return JsVal.of_undefined()
+    }
+    if op == "dup_prov_err" {
+        var pname = sk_arg(args, 0).as_str()
+        if sk_truthy(state.get_str("scoped")) {
+            return sk_make_err("Error", "a skill provider named \"" + pname + "\" is already registered in this scope")
+        }
+        return sk_make_err("Error", "a skill provider named \"" + pname + "\" is already registered")
+    }
+    if op == "rtmap_has" {
+        var k = sk_arg(args, 0).as_str()
+        return JsVal.of_bool(sk_find_rt_idx(state.get_str("_rows"), k) >= 0)
+    }
+    if op == "rtmap_get" {
+        var k = sk_arg(args, 0).as_str()
+        var rows = state.get_str("_rows")
+        var idx = sk_find_rt_idx(rows.share(), k)
+        if idx < 0 { return JsVal.of_undefined() }
+        return rows.arr_get(idx).get_str("v")
+    }
+    if op == "rtmap_set" {
+        var k = sk_arg(args, 0).as_str()
+        var v = sk_arg(args, 1)
+        var rows = state.get_str("_rows")
+        var idx = sk_find_rt_idx(rows.share(), k)
+        if idx >= 0 {
+            rows.arr_get(idx).set_str("v", v)
+            return state
+        }
+        var entry = JsVal.of_object()
+        entry.set_str("k", JsVal.of_str(k))
+        entry.set_str("v", v)
+        rows.arr_push(entry)
+        state.set_str("size", JsVal.of_int(rows.arr_len()))
+        return state
+    }
+    if op == "rtmap_delete" {
+        var k = sk_arg(args, 0).as_str()
+        var rows = state.get_str("_rows")
+        var idx = sk_find_rt_idx(rows.share(), k)
+        if idx < 0 { return JsVal.of_bool(false) }
+        rows.arr_splice_remove_one(idx)
+        state.set_str("size", JsVal.of_int(rows.arr_len()))
+        return JsVal.of_bool(true)
+    }
+    if op == "rtmap_values" {
+        var rows = state.get_str("_rows")
+        var out = JsVal.of_array()
+        var i = 0
+        while i < rows.arr_len() {
+            out.arr_push(rows.arr_get(i).get_str("v"))
+            i = i + 1
+        }
+        return out
+    }
+    if op == "layer_is_empty" {
+        var provs = state.get_str("providers")
+        var p_empty = sk_truthy(sk_call_0(sk_gp(provs.share(), "isEmpty"), provs))
+        var rt_size = state.get_str("runtime").get_str("size").as_int()
+        return JsVal.of_bool(p_empty && rt_size == 0)
+    }
+    if op == "create_layer" {
+        return sk_create_layer(sk_arg(args, 0))
+    }
+    if op == "on_layer_change" {
+        sk_invalidate_cache(state.get_str("st"))
+        return JsVal.of_undefined()
+    }
+    if op == "rt_prov_list" {
+        return promise_resolve(JsVal.of_array())
+    }
+    if op == "rt_prov_get" {
+        var cand = sk_arg(args, 0)
+        return promise_resolve(sk_gp(cand, "locator"))
+    }
+    if op == "abort_fire" {
+        sk_abort_cleanup(state.share())
+        var reason = sk_gp(state.get_str("signal"), "reason")
+        var _r = sk_call_1(state.get_str("reject"), JsVal.of_undefined(), sk_to_error(reason))
+        return JsVal.of_undefined()
+    }
+    if op == "wait_fulfill" {
+        sk_abort_cleanup(state.get_str("ab"))
+        var _r = sk_call_1(state.get_str("resolve"), JsVal.of_undefined(), sk_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "wait_reject" {
+        sk_abort_cleanup(state.get_str("ab"))
+        var _r = sk_call_1(state.get_str("reject"), JsVal.of_undefined(), sk_to_error(sk_arg(args, 0)))
+        return JsVal.of_undefined()
+    }
+    if op == "ctrl_invalidate" {
+        var active = state.get_str("active")
+        if !is_nullable(active) && active.tag() != TAG_UNDEFINED {
+            var layer = active.get_str("layer")
+            var name = active.get_str("name").as_str()
+            var provs = layer.get_str("providers")
+            var cur = sk_call_1(sk_gp(provs.share(), "get"), provs, JsVal.of_str(name))
+            if !is_nullable(cur) && cur.tag() != TAG_UNDEFINED {
+                if cur.get_str("provider").raw == state.get_str("provider").raw {
+                    sk_invalidate_cache(state.get_str("st"))
+                }
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "eff_ins_provider" {
+        var layer = sk_arg(args, 0)
+        var name = state.get_str("name").as_str()
+        var prov = state.get_str("provider")
+        var order = state.get_str("order")
+        var entry = JsVal.of_object()
+        entry.set_str("provider", prov)
+        entry.set_str("order", order)
+        var provs = layer.get_str("providers")
+        var undo = sk_call_2(sk_gp(provs.share(), "insert"), provs, JsVal.of_str(name.clone()), entry)
+        var active = JsVal.of_object()
+        active.set_str("layer", layer)
+        active.set_str("name", JsVal.of_str(name.clone()))
+        state.get_str("reg_box").set_str("active", active)
+
+        var udata = JsVal.of_object()
+        udata.set_str("reg_box", state.get_str("reg_box"))
+        udata.set_str("undo", undo)
+        udata.set_str("lifecycle", state.get_str("lifecycle"))
+        udata.set_str("name", JsVal.of_str(name))
+        return sk_mk_cb("eff_undo_provider", udata)
+    }
+    if op == "eff_undo_provider" {
+        state.get_str("reg_box").set_str("active", JsVal.of_undefined())
+        var undo = state.get_str("undo")
+        var _u = sk_call_0(undo, JsVal.of_undefined())
+        var lc = state.get_str("lifecycle")
+        var msg = "skill provider \"" + state.get_str("name").as_str() + "\" disposed"
+        var _ab = sk_call_1(sk_gp(lc.share(), "abort"), lc, sk_make_err("Error", msg))
+        return JsVal.of_undefined()
+    }
+    if op == "eff_ins_runtime" {
+        var layer = sk_arg(args, 0)
+        var rt = layer.get_str("runtime")
+        var name = state.get_str("name")
+        var _s = sk_call_2(sk_gp(rt.share(), "set"), rt.share(), name.share(), state.get_str("def"))
+        var udata = JsVal.of_object()
+        udata.set_str("rt", rt)
+        udata.set_str("name", name)
+        return sk_mk_cb("eff_undo_runtime", udata)
+    }
+    if op == "eff_undo_runtime" {
+        var rt = state.get_str("rt")
+        var _d = sk_call_1(sk_gp(rt.share(), "delete"), rt, state.get_str("name"))
+        return JsVal.of_undefined()
+    }
+    if op == "prov_list_ok" {
+        var output = sk_arg(args, 0)
+        var loop_st = state.get_str("loop")
+        if output.tag() != TAG_UNDEFINED {
+            var prov = state.get_str("provider")
+            var prov_name = sk_gp(prov.share(), "name").as_str()
+            var obs = sk_normalize_provider_observation(output, prov_name.clone())
+            if !sk_truthy(sk_gp(obs.share(), "complete")) {
+                loop_st.set_str("cacheable", JsVal.of_bool(false))
+            }
+            var cands = sk_gp(obs, "candidates")
+            var target = loop_st.get_str("candidates")
+            var order = state.get_str("order")
+            var layer = loop_st.get_str("layer")
+            var cn = cands.arr_len()
+            var ci = 0
+            while ci < cn {
+                var c = cands.arr_get(ci)
+                sk_validate_candidate(c.share(), prov_name.clone())
+                var entry = JsVal.of_object()
+                entry.set_str("candidate", c)
+                entry.set_str("provider", prov.share())
+                entry.set_str("providerOrder", order.share())
+                entry.set_str("localOrder", JsVal.of_int(ci))
+                entry.set_str("layer", layer.share())
+                target.arr_push(entry)
+                ci = ci + 1
+            }
+        }
+        return sk_list_layer_step(loop_st)
+    }
+    if op == "prov_list_err" {
+        var err = sk_arg(args, 0)
+        var loop_st = state.get_str("loop")
+        var options = loop_st.get_str("options")
+        var signal = sk_gp(options, "signal")
+        if sk_signal_aborted(signal.share()) {
+            throw_js_val(sk_to_error(sk_gp(signal, "reason")))
+            return JsVal.of_undefined()
+        }
+        loop_st.set_str("cacheable", JsVal.of_bool(false))
+        var prov_name = sk_gp(state.get_str("provider"), "name").as_str()
+        sk_warn(loop_st.get_str("st").get_str("root_ctx"), "skill provider \"" + prov_name + "\" skipped: " + sk_error_message(err))
+        return sk_list_layer_step(loop_st)
+    }
+    if op == "collect_layer_ok" {
+        var collected = sk_arg(args, 0)
+        var entries = collected.get_str("entries")
+        sk_sort_js_array(entries.share(), "indexed")
+        var seen = JsVal.of_array()
+        var out = JsVal.of_array()
+        var root_ctx = state.get_str("root_ctx")
+        var i = 0
+        var n = entries.arr_len()
+        while i < n {
+            var entry = entries.arr_get(i)
+            var skill = entry.get_str("candidate")
+            var name = sk_gp(skill.share(), "name").as_str()
+            var dup = false
+            var j = 0
+            while j < seen.arr_len() {
+                if seen.arr_get(j).as_str() == name {
+                    dup = true
+                    break
+                }
+                j = j + 1
+            }
+            if dup {
+                var src = sk_gp(skill, "source").as_str()
+                sk_warn(root_ctx.share(), "skill \"" + name + "\" from " + src + " ignored because a higher-priority skill already exists")
+            } else {
+                seen.arr_push(JsVal.of_str(name))
+                out.arr_push(entry)
+            }
+            i = i + 1
+        }
+        var res = JsVal.of_object()
+        res.set_str("entries", out)
+        res.set_str("cacheable", collected.get_str("cacheable"))
+        return res
+    }
+    if op == "collect_fresh_ok" {
+        var collected = sk_arg(args, 0)
+        if !sk_truthy(collected.get_str("cacheable")) {
+            state.set_str("cacheable", JsVal.of_bool(false))
+        }
+        var merged_rows = state.get_str("merged_rows")
+        var entries = collected.get_str("entries")
+        var i = 0
+        var n = entries.arr_len()
+        while i < n {
+            var entry = entries.arr_get(i)
+            var name = sk_gp(entry.get_str("candidate"), "name").as_str()
+            var idx = sk_find_rt_idx(merged_rows.share(), name.clone())
+            if idx >= 0 {
+                merged_rows.arr_get(idx).set_str("v", entry)
+            } else {
+                var row = JsVal.of_object()
+                row.set_str("k", JsVal.of_str(name))
+                row.set_str("v", entry)
+                merged_rows.arr_push(row)
+            }
+            i = i + 1
+        }
+        return sk_collect_fresh_step(state)
+    }
+    if op == "collect_done" {
+        var result = sk_arg(args, 0)
+        var st = state.get_str("st")
+        var options = state.get_str("options")
+        sk_throw_if_aborted(sk_gp(options.share(), "signal"))
+        var rev = state.get_str("revision").as_int()
+        var cur_rev = st.get_str("revision").as_int()
+        if rev != cur_rev {
+            var attempt = state.get_str("attempt").as_int()
+            if attempt < MAX_COLLECT_ATTEMPTS {
+                return sk_collect_attempt(st, options, attempt + 1)
+            }
+            var uncached = JsVal.of_object()
+            uncached.set_str("entries", result.get_str("entries"))
+            uncached.set_str("cacheable", JsVal.of_bool(false))
+            return uncached
+        }
+        if sk_truthy(result.get_str("cacheable")) {
+            sk_cache_set(st, state.get_str("key").as_str(), result.get_str("entries"))
+        }
+        return result
+    }
+    if op == "snapshot_ok" {
+        var collected = sk_arg(args, 0)
+        var rows = collected.get_str("entries")
+        var skills = JsVal.of_array()
+        var i = 0
+        var n = rows.arr_len()
+        while i < n {
+            var entry = rows.arr_get(i).get_str("v")
+            skills.arr_push(sk_to_summary(entry.get_str("candidate")))
+            i = i + 1
+        }
+        sk_sort_js_array(skills.share(), "summary_name")
+        var snap = JsVal.of_object()
+        snap.set_str("skills", skills)
+        snap.set_str("complete", collected.get_str("cacheable"))
+        return snap
+    }
+    if op == "list_ok" {
+        return sk_gp(sk_arg(args, 0), "skills")
+    }
+    if op == "get_after_collect" {
+        var collected = sk_arg(args, 0)
+        var options = state.get_str("options")
+        var signal = sk_gp(options.share(), "signal")
+        sk_throw_if_aborted(signal.share())
+        var name = state.get_str("name").as_str()
+        var match_entry = sk_find_merged_entry(collected.get_str("entries"), name)
+        if match_entry.tag() == TAG_UNDEFINED {
+            return JsVal.of_undefined()
+        }
+        var prov = match_entry.get_str("provider")
+        var cand = match_entry.get_str("candidate")
+        var pr = JsVal.of_undefined()
+        var sync_threw = false
+        var sync_err = JsVal.of_undefined()
+        try {
+            var raw_def = sk_call_2(sk_gp(prov.share(), "get"), prov, cand, options)
+            pr = sk_wait_with_abort(raw_def, signal)
+        } catch m {
+            sync_threw = true
+            sync_err = take_thrown_val(m)
+        }
+        if sync_threw {
+            pr = promise_reject(sync_err)
+        }
+        var dst = JsVal.of_object()
+        dst.set_str("st", state.get_str("st"))
+        dst.set_str("match", match_entry)
+        return promise_then(pr, sk_mk_cb("get_after_load", dst), JsVal.of_undefined())
+    }
+    if op == "get_after_load" {
+        var def = sk_arg(args, 0)
+        if def.tag() == TAG_UNDEFINED {
+            return JsVal.of_undefined()
+        }
+        sk_validate_definition(def.share())
+        var match_entry = state.get_str("match")
+        var cand_name = sk_gp(match_entry.get_str("candidate"), "name").as_str()
+        var def_name = sk_gp(def.share(), "name").as_str()
+        if def_name != cand_name {
+            sk_invalidate_entry(state.get_str("st"), match_entry)
+            return JsVal.of_undefined()
+        }
+        return def
+    }
+    // Public Service methods:
+    var st = sk_gp(this_arg.share(), "_sk_state")
+    var caller_ctx = sk_owner_ctx(this_arg, st.share())
+    if op == "registerProvider" {
+        return sk_register_provider_impl(st, caller_ctx, sk_arg(args, 0))
+    }
+    if op == "register" {
+        return sk_register_impl(st, caller_ctx, sk_arg(args, 0))
+    }
+    if op == "list" {
+        var opts = sk_arg(args, 0)
+        if opts.tag() == TAG_UNDEFINED { opts = JsVal.of_object() }
+        return sk_list_impl(st, opts)
+    }
+    if op == "snapshot" {
+        var opts = sk_arg(args, 0)
+        if opts.tag() == TAG_UNDEFINED { opts = JsVal.of_object() }
+        return sk_snapshot_impl(st, opts)
+    }
+    if op == "get" {
+        var opts = sk_arg(args, 1)
+        if opts.tag() == TAG_UNDEFINED { opts = JsVal.of_object() }
+        return sk_get_impl(st, sk_arg(args, 0), opts)
+    }
+    return JsVal.of_undefined()
+}
+
+// ===========================================================================
+// SkillRegistry Cordis Service
+// ===========================================================================
+
+/// Schemastery schema for `SkillRegistry.Config`.
+pub fn skill_registry_config_schema() Schema {
+    var dict = JsVal.of_object()
+    var num = schema_number().default_val(JsVal.of_int(DEFAULT_COLLECT_CACHE_ENTRIES))
+    dict.set_str("collectCacheMaxEntries", num.raw)
+    return schema_object(dict)
+}
+
+/// Shared prototype for `SkillRegistry` (inherits `Service.prototype`).
+pub fn js_skill_registry_proto() JsVal {
+    if _sk_proto_box.len() == 0 {
+        var p = JsVal.of_object_with_proto(sk_gp(Service.ctor_js(), "prototype"))
+        p.set_str("registerProvider", sk_mk_cb("registerProvider", JsVal.of_undefined()))
+        p.set_str("register", sk_mk_cb("register", JsVal.of_undefined()))
+        p.set_str("list", sk_mk_cb("list", JsVal.of_undefined()))
+        p.set_str("snapshot", sk_mk_cb("snapshot", JsVal.of_undefined()))
+        p.set_str("get", sk_mk_cb("get", JsVal.of_undefined()))
+        _sk_proto_box.push(p.move)
+    }
+    return _sk_proto_box.get(0).share()
+}
+
+/// JS constructor for `SkillRegistry` with static `Config`.
+pub fn js_skill_registry_ctor() JsVal {
+    if _sk_ctor_box.len() == 0 {
+        var cb JsCallable = SkCb { op: "rt_ctor", state: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("SkillRegistry", Service.ctor_js(), cb)
+        var sub_proto = js_skill_registry_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), sub_proto.share(), false, false, false)
+        var _dc = define_data_descriptor(sub_proto.share(), JsKey.str("constructor"), ctor.share(), true, false, true)
+        var _cfg = define_data_descriptor(ctor.share(), JsKey.str("Config"), skill_registry_config_schema().raw, true, false, true)
+        _sk_ctor_box.push(ctor.move)
+    }
+    return _sk_ctor_box.get(0).share()
+}
+
+/// Layered skill provider registry (`export class SkillRegistry extends Service`).
+pub type SkillRegistry {
+    pub js_val JsVal
+
+    static fn ctor_js() JsVal {
+        return js_skill_registry_ctor()
+    }
+
+    static fn create(ctx Context, config JsVal) SkillRegistry {
+        var max_v = JsVal.of_int(DEFAULT_COLLECT_CACHE_ENTRIES)
+        if !is_nullable(config) && config.tag() != TAG_UNDEFINED {
+            var cfg_max = sk_gp(config, "collectCacheMaxEntries")
+            if cfg_max.tag() != TAG_UNDEFINED {
+                max_v = cfg_max
+            }
+        }
+        sk_assert_positive_integer("collectCacheMaxEntries", max_v.share(), 1)
+
+        var max_f = sk_num_f64(max_v)
+        if max_f > 2147483647.0d {
+            max_f = 2147483647.0d
+        }
+        var st = JsVal.of_object()
+        st.set_str("root_ctx", ctx.js_val.share())
+        st.set_str("collect_cache_max_entries", JsVal.of_int(max_f.to(int)))
+        st.set_str("cache_rows", JsVal.of_array())
+        st.set_str("revision", JsVal.of_int(0))
+        st.set_str("next_provider_order", JsVal.of_int(0))
+        st.set_str("scope_ids", JsVal.of_array())
+        st.set_str("next_scope_id", JsVal.of_int(1))
+
+        var cb_st = JsVal.of_object()
+        cb_st.set_str("st", st.share())
+        var layers = create_scoped_layers(
+            sk_mk_cb("create_layer", JsVal.of_undefined()),
+            sk_mk_cb("on_layer_change", cb_st),
+        )
+        st.set_str("layers", layers)
+
+        var inst = JsVal.of_object_with_proto(js_skill_registry_proto())
+        var _ds = define_data_descriptor(inst.share(), JsKey.str("_sk_state"), st, true, false, true)
+        var self_obj = Service.construct(inst, ctx, JsVal.of_str("skills"))
+        return SkillRegistry { js_val: self_obj }
+    }
+}
