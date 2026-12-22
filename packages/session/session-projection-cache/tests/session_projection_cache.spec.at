@@ -1,0 +1,871 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/session-projection-cache.ts` (PLAN-078).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_session.index.SessionStore
+use dsh_session.index.session_id
+use dsh_session.index.session_log_offset
+use dsh_session.index.session_seq
+use dsh_session_projection.index.SessionProjectionRegistry
+use dsh_session_projection_cache.index.SessionProjectionCache
+use dsh_session_projection_cache.index.checkpoint_record_schema
+use dsh_session_projection_cache.index.checkpoint_row_schema
+use dsh_session_projection_cache.index.projection_cache_domain_spec
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const PROMISE_REJECTED int = 2
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn settle() void {
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+}
+
+fn has_own(obj JsVal, key Str) bool {
+    var keys = obj.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 && keys.get(i).str_key == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn err_name(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var n = gp(err, "name")
+        if n.tag() == TAG_STR { return n.as_str() }
+        return "Error"
+    }
+    return "non-error"
+}
+
+fn err_msg(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var m = gp(err, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    return ""
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            row.set_str(kn.clone(), gp(fields.share(), kn))
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn map_find(arr JsVal, key Str) int {
+    var i = 0
+    while i < arr.arr_len() {
+        if gp(arr.arr_get(i), "k").as_str() == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn map_get(arr JsVal, key Str) JsVal {
+    var idx = map_find(arr.share(), key)
+    if idx < 0 { return JsVal.of_undefined() }
+    return gp(arr.arr_get(idx), "v")
+}
+
+fn map_set(arr JsVal, key Str, val JsVal) void {
+    var idx = map_find(arr.share(), key.clone())
+    if idx >= 0 {
+        arr.arr_get(idx).set_str("v", val)
+        return
+    }
+    var row = JsVal.of_object()
+    row.set_str("k", JsVal.of_str(key))
+    row.set_str("v", val)
+    arr.arr_push(row)
+}
+
+fn spc_t_dispatch(op Str, state JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "tbl_get" {
+        var id = args.get(0).as_str()
+        return map_get(gp(state, "data"), id)
+    }
+    if op == "tbl_put" {
+        var id = args.get(0).as_str()
+        var value = args.get(1).share()
+        if gp(state.share(), "failNextPut").as_bool() {
+            state.set_str("failNextPut", JsVal.of_bool(false))
+            return promise_reject(new_error_with_stack("disk full", ""))
+        }
+        var schema = checkpoint_record_schema()
+        var threw = false
+        var err_val = JsVal.of_undefined()
+        var parsed = JsVal.of_undefined()
+        try {
+            parsed = call_1(gp(schema.share(), "parse"), schema, value)
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err_val)
+        }
+        map_set(gp(state.share(), "data"), id, parsed)
+        var pc = gp(state.share(), "putCount").as_int() + 1
+        state.set_str("putCount", JsVal.of_int(pc))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "dom_table" {
+        return gp(state, "table")
+    }
+    if op == "dom_close" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "sd_open" {
+        return promise_resolve(state)
+    }
+    if op == "warn_export" {
+        var rec = args.get(0).share()
+        var ty = gp(rec.share(), "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "warn" {
+            var args_v = gp(rec, "args")
+            if args_v.arr_len() > 0 {
+                state.arr_push(args_v.arr_get(0))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "owner_plugin" {
+        var inner_ctx = args.get(0).share()
+        var inner_sessions = gp(inner_ctx, "sessions")
+        var s = call_1(gp(inner_sessions.share(), "create"), inner_sessions, JsVal.of_str(session_id("s-wp")))
+        state.set_str("session", s)
+        return JsVal.of_undefined()
+    }
+    if op == "init_zero" { return JsVal.of_int(0) }
+    if op == "init_null" { return JsVal.of_null() }
+    if op == "init_empty_str" { return JsVal.of_str("") }
+    if op == "init_nan" { return JsVal.of_nan() }
+    if op == "identity" { return args.get(0).share() }
+    if op == "apply_add" {
+        var s = args.get(0).share()
+        var ev = args.get(1).share()
+        if gp(ev.share(), "type").as_str() == "test/add" {
+            var cur = 0.0d
+            if s.tag() == TAG_INT { cur = s.as_int().to(f64) }
+            if s.tag() == TAG_FLOAT { cur = s.as_f64() }
+            var nv = gp(gp(ev, "data"), "n")
+            var add = 0.0d
+            if nv.tag() == TAG_INT { add = nv.as_int().to(f64) }
+            if nv.tag() == TAG_FLOAT { add = nv.as_f64() }
+            var sum = cur + add
+            return JsVal.of_int(sum.to(int))
+        }
+        return s
+    }
+    if op == "parse_num" {
+        var v = args.get(0).share()
+        if v.tag() != TAG_INT && v.tag() != TAG_FLOAT {
+            throw_plain_error("Error", "expected number")
+        }
+        return v
+    }
+    if op == "parse_num_nonneg" {
+        var v = args.get(0).share()
+        var n = -1.0d
+        if v.tag() == TAG_INT { n = v.as_int().to(f64) }
+        if v.tag() == TAG_FLOAT { n = v.as_f64() }
+        if n < 0.0d {
+            throw_plain_error("Error", "expected non-negative number")
+        }
+        return v
+    }
+    if op == "parse_str" {
+        var v = args.get(0).share()
+        if v.tag() != TAG_STR { throw_plain_error("Error", "expected string") }
+        return v
+    }
+    if op == "parse_str_or_null" {
+        var v = args.get(0).share()
+        if v.tag() != TAG_STR && v.tag() != TAG_NULL { throw_plain_error("Error", "expected string or null") }
+        return v
+    }
+    if op == "parse_any" {
+        return args.get(0).share()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpcTCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spc_t_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpcTCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpcTCb { op: op, state: state })
+}
+
+fn make_fake_storage_state() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("data", JsVal.of_array())
+    st.set_str("putCount", JsVal.of_int(0))
+    st.set_str("failNextPut", JsVal.of_bool(false))
+    return st
+}
+
+fn make_fake_storage_domain(state JsVal) JsVal {
+    var tbl = JsVal.of_object()
+    tbl.set_str("get", mk_cb("tbl_get", state.share()))
+    tbl.set_str("put", mk_cb("tbl_put", state))
+    var dom = JsVal.of_object()
+    dom.set_str("table", mk_cb("dom_table", tbl_box(tbl)))
+    dom.set_str("close", mk_cb("dom_close", JsVal.of_undefined()))
+    var sd = JsVal.of_object()
+    sd.set_str("open", mk_cb("sd_open", dom))
+    return sd
+}
+
+fn tbl_box(tbl JsVal) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("table", tbl)
+    return b
+}
+
+fn init_svc(svc JsVal) void {
+    var init_fn = proxy_get(svc.share(), JsKey.sym(sym_init()), svc.share())
+    if init_fn.tag() == TAG_FUNC {
+        var _p = call_0(init_fn, svc)
+        settle()
+    }
+}
+
+fn make_cfg() JsVal {
+    var cfg = JsVal.of_object()
+    cfg.set_str("writeEveryEvents", JsVal.of_int(3))
+    cfg.set_str("writeIntervalMs", JsVal.of_int(5000))
+    return cfg
+}
+
+fn make_header(id Str, version int, created_at int, has_cwd bool, cwd Str, is_seeded bool) JsVal {
+    var h = JsVal.of_object()
+    h.set_str("version", JsVal.of_int(version))
+    h.set_str("id", JsVal.of_str(session_id(id)))
+    h.set_str("createdAt", JsVal.of_int(created_at))
+    h.set_str("isSeeded", JsVal.of_bool(is_seeded))
+    if has_cwd {
+        h.set_str("cwd", JsVal.of_str(cwd))
+    }
+    return h
+}
+
+fn make_add_event(seq int, n int) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("n", JsVal.of_int(n))
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("test/add"))
+    ev.set_str("seq", session_seq(JsVal.of_int(seq)))
+    ev.set_str("time", JsVal.of_int(100 + seq))
+    ev.set_str("data", d)
+    return ev
+}
+
+fn make_schema(parse_op Str) JsVal {
+    var s = JsVal.of_object()
+    s.set_str("parse", mk_cb(parse_op, JsVal.of_undefined()))
+    return s
+}
+
+fn make_wire(parse_op Str) JsVal {
+    var w = JsVal.of_object()
+    w.set_str("viewSchema", make_schema(parse_op))
+    w.set_str("view", mk_cb("identity", JsVal.of_undefined()))
+    return w
+}
+
+fn register_proj(sp JsVal, def JsVal) void {
+    var _p = call_1(gp(sp.share(), "register"), sp, def)
+    settle()
+}
+
+fn mount_base(ctx Context, store_st JsVal, warns JsVal) void {
+    var _p1 = ctx.reflect().provide("storageDomain", make_fake_storage_domain(store_st))
+    if warns.tag() != TAG_UNDEFINED {
+        var exp = JsVal.of_object()
+        exp.set_str("export", mk_cb("warn_export", warns))
+        var _le = ctx.logger_service().exporter(exp)
+    }
+    var s1 = SessionStore.create(ctx).js_val
+    init_svc(s1)
+    var s2 = SessionProjectionRegistry.create(ctx).js_val
+    init_svc(s2)
+}
+
+fn mount_cache(ctx Context) void {
+    var s3 = SessionProjectionCache.create(ctx, make_cfg()).js_val
+    init_svc(s3)
+}
+
+fn case_1_v01_spec_schema_and_opaque_json() void {
+    var c = "case_1_v01_spec_schema_and_opaque_json"
+    var opaque_val = JsVal.of_object()
+    var proto_inner = JsVal.of_object()
+    proto_inner.set_str("kept", JsVal.of_str("yes"))
+    var _d1 = define_data_descriptor(opaque_val.share(), JsKey.str("__proto__"), proto_inner, true, true, true)
+    var ctor_inner = JsVal.of_object()
+    ctor_inner.set_str("tag", JsVal.of_str("ctor"))
+    opaque_val.set_str("constructor", ctor_inner)
+
+    var row_schema = checkpoint_row_schema()
+    var r1_in = JsVal.of_object()
+    r1_in.set_str("ver", JsVal.of_int(1))
+    r1_in.set_str("seq", JsVal.of_int(-1))
+    r1_in.set_str("val", opaque_val)
+    var row_neg1 = call_1(gp(row_schema.share(), "parse"), row_schema.share(), r1_in)
+
+    var r2_val = JsVal.of_object()
+    r2_val.set_str("ok", JsVal.of_bool(true))
+    var r2_in = JsVal.of_object()
+    r2_in.set_str("ver", JsVal.of_int(2))
+    r2_in.set_str("seq", JsVal.of_int(4))
+    r2_in.set_str("val", r2_val)
+    var row_pos = call_1(gp(row_schema.share(), "parse"), row_schema.share(), r2_in)
+
+    var bad_nan = false
+    try {
+        var bn = JsVal.of_object()
+        bn.set_str("ver", JsVal.of_int(1))
+        bn.set_str("seq", JsVal.of_int(0))
+        bn.set_str("val", JsVal.of_nan())
+        var _x = call_1(gp(row_schema.share(), "parse"), row_schema.share(), bn)
+    } catch m {
+        var _e1 = take_thrown_val(m)
+        bad_nan = true
+    }
+
+    var bad_neg_zero = false
+    try {
+        var nz_obj = JsVal.of_object()
+        nz_obj.set_str("z", JsVal.of_neg_zero())
+        var bnz = JsVal.of_object()
+        bnz.set_str("ver", JsVal.of_int(1))
+        bnz.set_str("seq", JsVal.of_int(0))
+        bnz.set_str("val", nz_obj)
+        var _x = call_1(gp(row_schema.share(), "parse"), row_schema.share(), bnz)
+    } catch m {
+        var _e2 = take_thrown_val(m)
+        bad_neg_zero = true
+    }
+
+    var bad_undef = false
+    try {
+        var bu = JsVal.of_object()
+        bu.set_str("ver", JsVal.of_int(1))
+        bu.set_str("seq", JsVal.of_int(0))
+        bu.set_str("val", JsVal.of_undefined())
+        var _x = call_1(gp(row_schema.share(), "parse"), row_schema.share(), bu)
+    } catch m {
+        var _e3 = take_thrown_val(m)
+        bad_undef = true
+    }
+
+    var dom_spec = projection_cache_domain_spec()
+    var v1 = gp(row_neg1.share(), "val")
+    var f1 = JsVal.of_object()
+    f1.set_str("specName", gp(dom_spec.share(), "name"))
+    f1.set_str("specVersion", gp(dom_spec.share(), "version"))
+    f1.set_str("compatVersions", gp(dom_spec.share(), "compatibleVersions"))
+    f1.set_str("invalidRecords", gp(dom_spec.share(), "invalidRecords"))
+    f1.set_str("layout", gp(dom_spec, "layout"))
+    f1.set_str("rowNeg1Seq", gp(row_neg1, "seq"))
+    f1.set_str("rowPosSeq", gp(row_pos, "seq"))
+    f1.set_str("hasProto", JsVal.of_bool(has_own(v1.share(), "__proto__")))
+    f1.set_str("hasCtor", JsVal.of_bool(has_own(v1, "constructor")))
+    f1.set_str("badNan", JsVal.of_bool(bad_nan))
+    f1.set_str("badNegZero", JsVal.of_bool(bad_neg_zero))
+    f1.set_str("badUndef", JsVal.of_bool(bad_undef))
+    emit_trace(c, 1, "spec_identity_and_row_schema", f1)
+
+    var cyclic = JsVal.of_object()
+    cyclic.set_str("self", cyclic.share())
+    var bad_cycle = false
+    try {
+        var bc = JsVal.of_object()
+        bc.set_str("ver", JsVal.of_int(1))
+        bc.set_str("seq", JsVal.of_int(0))
+        bc.set_str("val", cyclic)
+        var _x = call_1(gp(row_schema.share(), "parse"), row_schema, bc)
+    } catch m {
+        var _e4 = take_thrown_val(m)
+        bad_cycle = true
+    }
+
+    var ctx = Context.new()
+    var store_st = make_fake_storage_state()
+    mount_base(ctx, store_st, JsVal.of_undefined())
+    mount_cache(ctx)
+    var sessions = gp(ctx.js_val.share(), "sessions")
+    var sample = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str(session_id("s-inh")))
+    var cur_ver = gp(gp(sample, "header"), "version").as_int()
+    var cache = gp(ctx.js_val.share(), "sessionProjectionCache")
+    var unseeded_err = ""
+    try {
+        var _cs = call_3(
+            gp(cache.share(), "coldSnapshot"),
+            cache,
+            make_header("s-inh", cur_ver, 50, false, "", false),
+            session_log_offset(JsVal.of_int(1)),
+            JsVal.of_array(),
+        )
+    } catch m {
+        unseeded_err = err_msg(take_thrown_val(m))
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("badCycle", JsVal.of_bool(bad_cycle))
+    f2.set_str("unseededErr", JsVal.of_str(unseeded_err))
+    emit_trace(c, 2, "unseeded_nonzero_cut_and_cycle", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_write_policy_and_fail_soft() void {
+    var c = "case_2_v02_write_policy_and_fail_soft"
+    var warns = JsVal.of_array()
+    var ctx = Context.new()
+    var store_st = make_fake_storage_state()
+    mount_base(ctx, store_st.share(), warns.share())
+    var sp = gp(ctx.js_val.share(), "sessionProjections")
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("counter"))
+    def.set_str("stateVersion", JsVal.of_int(1))
+    def.set_str("stateSchema", make_schema("parse_num"))
+    def.set_str("init", mk_cb("init_zero", JsVal.of_undefined()))
+    def.set_str("apply", mk_cb("apply_add", JsVal.of_undefined()))
+    def.set_str("wire", make_wire("parse_num"))
+    register_proj(sp.share(), def)
+    mount_cache(ctx)
+
+    var sessions = gp(ctx.js_val.share(), "sessions")
+    var cache = gp(ctx.js_val.share(), "sessionProjectionCache")
+    var owner_slot = JsVal.of_object()
+    var owner_fn = mk_cb("owner_plugin", owner_slot.share())
+    var owner_inj = JsVal.of_array()
+    owner_inj.arr_push(JsVal.of_str("sessions"))
+    owner_fn.set_str("inject", owner_inj)
+    var owner_fiber = call_1(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), owner_fn)
+    settle()
+    var session = gp(owner_slot, "session")
+    var after_create_puts = gp(store_st.share(), "putCount").as_int()
+    var hdr = gp(session.share(), "header")
+    var after_create_snap = call_1(gp(cache.share(), "cachedSnapshot"), cache.share(), hdr.share())
+    var after_create_as_of = -99
+    if after_create_snap.tag() != TAG_UNDEFINED {
+        after_create_as_of = gp(after_create_snap, "asOfSeq").as_int()
+    }
+
+    var d1 = JsVal.of_object()
+    d1.set_str("n", JsVal.of_int(1))
+    var _e1 = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("test/add"), d1)
+    var d2 = JsVal.of_object()
+    d2.set_str("n", JsVal.of_int(2))
+    var _e2 = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("test/add"), d2)
+    settle()
+    var after_two_puts = gp(store_st.share(), "putCount").as_int()
+
+    var d3 = JsVal.of_object()
+    d3.set_str("n", JsVal.of_int(3))
+    var _e3 = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("test/add"), d3)
+    settle()
+    var after_three_puts = gp(store_st.share(), "putCount").as_int()
+    var s3 = call_1(gp(cache.share(), "cachedSnapshot"), cache.share(), hdr.share())
+    var after_three_counter = gp(gp(s3, "values"), "counter").as_int()
+
+    var te1 = JsVal.of_object()
+    te1.set_str("turn", JsVal.of_int(1))
+    var _t1 = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("turn/end"), te1)
+    settle()
+    var after_turn_end_puts = gp(store_st.share(), "putCount").as_int()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("afterCreatePuts", JsVal.of_int(after_create_puts))
+    f1.set_str("afterCreateAsOf", JsVal.of_int(after_create_as_of))
+    f1.set_str("afterTwoPuts", JsVal.of_int(after_two_puts))
+    f1.set_str("afterThreePuts", JsVal.of_int(after_three_puts))
+    f1.set_str("afterThreeCounter", JsVal.of_int(after_three_counter))
+    f1.set_str("afterTurnEndPuts", JsVal.of_int(after_turn_end_puts))
+    emit_trace(c, 1, "create_turn_end_and_count_threshold", f1)
+
+    store_st.set_str("failNextPut", JsVal.of_bool(true))
+    var te2 = JsVal.of_object()
+    te2.set_str("turn", JsVal.of_int(2))
+    var _t2 = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("turn/end"), te2)
+    settle()
+    var warned_te = false
+    var wi = 0
+    while wi < warns.arr_len() {
+        var ws = warns.arr_get(wi).as_str()
+        if ws.contains("turn/end") && ws.contains("failed (cache stays stale)") {
+            warned_te = true
+        }
+        wi = wi + 1
+    }
+
+    var d4 = JsVal.of_object()
+    d4.set_str("n", JsVal.of_int(4))
+    var _e4 = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("test/add"), d4)
+    var _od = call_0(gp(owner_fiber.share(), "dispose"), owner_fiber)
+    settle()
+    var after_detach_puts = gp(store_st, "putCount").as_int()
+    var s_det = call_1(gp(cache.share(), "cachedSnapshot"), cache.share(), hdr)
+    var after_detach_counter = gp(gp(s_det, "values"), "counter").as_int()
+
+    var bad_def = JsVal.of_object()
+    bad_def.set_str("key", JsVal.of_str("badJson"))
+    bad_def.set_str("stateVersion", JsVal.of_int(1))
+    bad_def.set_str("stateSchema", make_schema("parse_any"))
+    bad_def.set_str("init", mk_cb("init_nan", JsVal.of_undefined()))
+    bad_def.set_str("apply", mk_cb("identity", JsVal.of_undefined()))
+    register_proj(sp, bad_def)
+    var bad_session = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str(session_id("s-bad")))
+    settle()
+    var wp = call_1(gp(cache.share(), "write"), cache, bad_session)
+    settle()
+    var non_json_name = ""
+    var non_json_has_msg = false
+    if promise_state(wp.share()) == PROMISE_REJECTED {
+        var err = promise_reason(wp)
+        non_json_name = err_name(err.share())
+        non_json_has_msg = err_msg(err).contains("not losslessly JSON-serializable")
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("warnedTurnEnd", JsVal.of_bool(warned_te))
+    f2.set_str("afterDetachPuts", JsVal.of_int(after_detach_puts))
+    f2.set_str("afterDetachCounter", JsVal.of_int(after_detach_counter))
+    f2.set_str("nonJsonName", JsVal.of_str(non_json_name))
+    f2.set_str("nonJsonHasMsg", JsVal.of_bool(non_json_has_msg))
+    emit_trace(c, 2, "detach_fail_soft_and_non_json_reject", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn make_row(ver int, seq int, val JsVal) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("ver", JsVal.of_int(ver))
+    r.set_str("seq", JsVal.of_int(seq))
+    r.set_str("val", val)
+    return r
+}
+
+fn case_3_v03_listing_identity_and_predecessor() void {
+    var c = "case_3_v03_listing_identity_and_predecessor"
+    var ctx = Context.new()
+    var store_st = make_fake_storage_state()
+    mount_base(ctx, store_st.share(), JsVal.of_undefined())
+    var sp = gp(ctx.js_val.share(), "sessionProjections")
+
+    var dt = JsVal.of_object()
+    dt.set_str("key", JsVal.of_str("title"))
+    dt.set_str("stateVersion", JsVal.of_int(1))
+    dt.set_str("stateSchema", make_schema("parse_str_or_null"))
+    dt.set_str("init", mk_cb("init_null", JsVal.of_undefined()))
+    dt.set_str("apply", mk_cb("identity", JsVal.of_undefined()))
+    dt.set_str("wire", make_wire("parse_str_or_null"))
+    register_proj(sp.share(), dt)
+
+    var dc = JsVal.of_object()
+    dc.set_str("key", JsVal.of_str("counter"))
+    dc.set_str("stateVersion", JsVal.of_int(1))
+    dc.set_str("stateSchema", make_schema("parse_num"))
+    dc.set_str("init", mk_cb("init_zero", JsVal.of_undefined()))
+    dc.set_str("apply", mk_cb("identity", JsVal.of_undefined()))
+    dc.set_str("wire", make_wire("parse_num"))
+    register_proj(sp.share(), dc)
+
+    var dh = JsVal.of_object()
+    dh.set_str("key", JsVal.of_str("hostOnly"))
+    dh.set_str("stateVersion", JsVal.of_int(1))
+    dh.set_str("stateSchema", make_schema("parse_str"))
+    dh.set_str("init", mk_cb("init_empty_str", JsVal.of_undefined()))
+    dh.set_str("apply", mk_cb("identity", JsVal.of_undefined()))
+    register_proj(sp, dh)
+    mount_cache(ctx)
+
+    var sessions = gp(ctx.js_val.share(), "sessions")
+    var ref_s = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str(session_id("s-ref")))
+    var cur_ver = gp(gp(ref_s, "header"), "version").as_int()
+    var data = gp(store_st, "data")
+
+    var id_mix = JsVal.of_object()
+    id_mix.set_str("formatVersion", JsVal.of_int(cur_ver))
+    id_mix.set_str("createdAt", JsVal.of_int(1000))
+    id_mix.set_str("cwd", JsVal.of_str("/repo"))
+    id_mix.set_str("isSeeded", JsVal.of_bool(false))
+    id_mix.set_str("inheritedEventCount", JsVal.of_int(0))
+    var rows_mix = JsVal.of_object()
+    rows_mix.set_str("title", make_row(1, 5, JsVal.of_str("Hello")))
+    rows_mix.set_str("counter", make_row(1, 2, JsVal.of_int(9)))
+    rows_mix.set_str("hostOnly", make_row(1, 1, JsVal.of_str("secret")))
+    var rec_mix = JsVal.of_object()
+    rec_mix.set_str("identity", id_mix)
+    rec_mix.set_str("rows", rows_mix)
+    map_set(data.share(), "s-mix", rec_mix)
+
+    var id_old = JsVal.of_object()
+    id_old.set_str("formatVersion", JsVal.of_int(cur_ver - 1))
+    id_old.set_str("createdAt", JsVal.of_int(2000))
+    id_old.set_str("isSeeded", JsVal.of_bool(false))
+    var rows_old = JsVal.of_object()
+    rows_old.set_str("title", make_row(1, 3, JsVal.of_str("Old Title")))
+    rows_old.set_str("counter", make_row(1, 3, JsVal.of_int(7)))
+    var rec_old = JsVal.of_object()
+    rec_old.set_str("identity", id_old)
+    rec_old.set_str("rows", rows_old)
+    map_set(data.share(), "s-pred-old", rec_old)
+
+    var id_none = JsVal.of_object()
+    id_none.set_str("createdAt", JsVal.of_int(3000))
+    id_none.set_str("isSeeded", JsVal.of_bool(false))
+    var rows_none = JsVal.of_object()
+    rows_none.set_str("title", make_row(1, 1, JsVal.of_str("No Fmt")))
+    var rec_none = JsVal.of_object()
+    rec_none.set_str("identity", id_none)
+    rec_none.set_str("rows", rows_none)
+    map_set(data.share(), "s-pred-none", rec_none)
+
+    var id_curr = JsVal.of_object()
+    id_curr.set_str("formatVersion", JsVal.of_int(cur_ver))
+    id_curr.set_str("createdAt", JsVal.of_int(4000))
+    id_curr.set_str("isSeeded", JsVal.of_bool(false))
+    var rows_curr = JsVal.of_object()
+    rows_curr.set_str("title", make_row(1, 1, JsVal.of_str("Curr Title")))
+    var rec_curr = JsVal.of_object()
+    rec_curr.set_str("identity", id_curr)
+    rec_curr.set_str("rows", rows_curr)
+    map_set(data.share(), "s-pred-curr", rec_curr)
+
+    var id_newer = JsVal.of_object()
+    id_newer.set_str("formatVersion", JsVal.of_int(cur_ver + 1))
+    id_newer.set_str("createdAt", JsVal.of_int(5000))
+    id_newer.set_str("isSeeded", JsVal.of_bool(false))
+    var rows_newer = JsVal.of_object()
+    rows_newer.set_str("title", make_row(1, 1, JsVal.of_str("Newer Title")))
+    var rec_newer = JsVal.of_object()
+    rec_newer.set_str("identity", id_newer)
+    rec_newer.set_str("rows", rows_newer)
+    map_set(data, "s-pred-newer", rec_newer)
+
+    var cache = gp(ctx.js_val.share(), "sessionProjectionCache")
+    var mix = call_1(gp(cache.share(), "cachedSnapshot"), cache.share(), make_header("s-mix", cur_ver, 1000, true, "/repo", false))
+    var mix_moved = call_1(gp(cache.share(), "cachedSnapshot"), cache.share(), make_header("s-mix", cur_ver, 1000, true, "/other", false))
+    var none_snap = call_1(gp(cache.share(), "cachedSnapshot"), cache.share(), make_header("s-pred-none", cur_ver, 3000, false, "", false))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("mixAsOf", gp(mix.share(), "asOfSeq"))
+    f1.set_str("mixTitle", gp(gp(mix.share(), "values"), "title"))
+    f1.set_str("mixCounter", gp(gp(mix.share(), "values"), "counter"))
+    f1.set_str("mixHasHostOnly", JsVal.of_bool(has_own(gp(mix, "values"), "hostOnly")))
+    f1.set_str("movedIsUndefined", JsVal.of_bool(mix_moved.tag() == TAG_UNDEFINED))
+    f1.set_str("noFmtSnapIsUndefined", JsVal.of_bool(none_snap.tag() == TAG_UNDEFINED))
+    emit_trace(c, 1, "lowest_watermark_and_host_only_excluded", f1)
+
+    var old_p = call_1(gp(cache.share(), "cachedPredecessorTitle"), cache.share(), make_header("s-pred-old", cur_ver, 2000, false, "", false))
+    var none_p = call_1(gp(cache.share(), "cachedPredecessorTitle"), cache.share(), make_header("s-pred-none", cur_ver, 3000, false, "", false))
+    var curr_p = call_1(gp(cache.share(), "cachedPredecessorTitle"), cache.share(), make_header("s-pred-curr", cur_ver, 4000, false, "", false))
+    var newer_p = call_1(gp(cache.share(), "cachedPredecessorTitle"), cache.share(), make_header("s-pred-newer", cur_ver, 5000, false, "", false))
+    var seeded_p = call_1(gp(cache.share(), "cachedPredecessorTitle"), cache, make_header("s-pred-old", cur_ver, 2000, false, "", true))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("oldAsOf", gp(old_p.share(), "asOfSeq"))
+    f2.set_str("oldTitle", gp(gp(old_p.share(), "values"), "title"))
+    f2.set_str("oldHasCounter", JsVal.of_bool(has_own(gp(old_p, "values"), "counter")))
+    f2.set_str("noneTitle", gp(gp(none_p, "values"), "title"))
+    f2.set_str("currIsUndefined", JsVal.of_bool(curr_p.tag() == TAG_UNDEFINED))
+    f2.set_str("newerIsUndefined", JsVal.of_bool(newer_p.tag() == TAG_UNDEFINED))
+    f2.set_str("seededMismatchIsUndefined", JsVal.of_bool(seeded_p.tag() == TAG_UNDEFINED))
+    emit_trace(c, 2, "predecessor_title_guards", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_hydrate_retry_and_cold_snapshot() void {
+    var c = "case_4_v04_hydrate_retry_and_cold_snapshot"
+    var warns = JsVal.of_array()
+    var ctx = Context.new()
+    var store_st = make_fake_storage_state()
+    mount_base(ctx, store_st.share(), warns.share())
+    var sp = gp(ctx.js_val.share(), "sessionProjections")
+    var ds = JsVal.of_object()
+    ds.set_str("key", JsVal.of_str("strictVal"))
+    ds.set_str("stateVersion", JsVal.of_int(1))
+    ds.set_str("stateSchema", make_schema("parse_num_nonneg"))
+    ds.set_str("init", mk_cb("init_zero", JsVal.of_undefined()))
+    ds.set_str("apply", mk_cb("apply_add", JsVal.of_undefined()))
+    ds.set_str("wire", make_wire("parse_num"))
+    register_proj(sp, ds)
+    mount_cache(ctx)
+
+    var sessions = gp(ctx.js_val.share(), "sessions")
+    var s_hyd = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str(session_id("s-hyd")))
+    var hdr = gp(s_hyd.share(), "header")
+    var cur_ver = gp(hdr.share(), "version").as_int()
+    var data = gp(store_st.share(), "data")
+
+    var id_h = JsVal.of_object()
+    id_h.set_str("formatVersion", JsVal.of_int(cur_ver))
+    id_h.set_str("createdAt", gp(hdr, "createdAt"))
+    id_h.set_str("isSeeded", JsVal.of_bool(false))
+    id_h.set_str("inheritedEventCount", JsVal.of_int(0))
+    var rows_h = JsVal.of_object()
+    rows_h.set_str("strictVal", make_row(1, 0, JsVal.of_int(-99)))
+    var rec_h = JsVal.of_object()
+    rec_h.set_str("identity", id_h)
+    rec_h.set_str("rows", rows_h)
+    map_set(data.share(), "s-hyd", rec_h)
+
+    var evs = JsVal.of_array()
+    evs.arr_push(make_add_event(0, 3))
+    evs.arr_push(make_add_event(1, 4))
+    var cache = gp(ctx.js_val.share(), "sessionProjectionCache")
+    var hyd_snap = call_2(gp(cache.share(), "hydratePrepared"), cache.share(), s_hyd, evs.share())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("hydAsOf", gp(hyd_snap.share(), "asOfSeq"))
+    f1.set_str("hydVal", gp(gp(hyd_snap, "values"), "strictVal"))
+    emit_trace(c, 1, "hydrate_prepared_retry_on_malformed_row", f1)
+
+    var id_c = JsVal.of_object()
+    id_c.set_str("formatVersion", JsVal.of_int(cur_ver))
+    id_c.set_str("createdAt", JsVal.of_int(7000))
+    id_c.set_str("isSeeded", JsVal.of_bool(false))
+    id_c.set_str("inheritedEventCount", JsVal.of_int(0))
+    var rows_c = JsVal.of_object()
+    rows_c.set_str("strictVal", make_row(1, 0, JsVal.of_int(100)))
+    var rec_c = JsVal.of_object()
+    rec_c.set_str("identity", id_c)
+    rec_c.set_str("rows", rows_c)
+    map_set(data, "s-cold", rec_c)
+
+    var cold1 = call_3(
+        gp(cache.share(), "coldSnapshot"),
+        cache.share(),
+        make_header("s-cold", cur_ver, 7000, false, "", false),
+        session_log_offset(JsVal.of_int(0)),
+        evs.share(),
+    )
+    settle()
+
+    store_st.set_str("failNextPut", JsVal.of_bool(true))
+    var cold2 = call_3(
+        gp(cache.share(), "coldSnapshot"),
+        cache,
+        make_header("s-cold2", cur_ver, 8000, false, "", false),
+        session_log_offset(JsVal.of_int(0)),
+        evs,
+    )
+    settle()
+    var warned_cold = false
+    var wi = 0
+    while wi < warns.arr_len() {
+        var ws = warns.arr_get(wi).as_str()
+        if ws.contains("cold-read write-back") && ws.contains("failed (cache stays stale)") {
+            warned_cold = true
+        }
+        wi = wi + 1
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("cold1Val", gp(gp(cold1.share(), "values"), "strictVal"))
+    f2.set_str("cold1AsOf", gp(cold1, "asOfSeq"))
+    f2.set_str("cold2Val", gp(gp(cold2, "values"), "strictVal"))
+    f2.set_str("warnedCold", JsVal.of_bool(warned_cold))
+    emit_trace(c, 2, "cold_snapshot_seed_and_fail_soft_writeback", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_spec_schema_and_opaque_json()
+    case_2_v02_write_policy_and_fail_soft()
+    case_3_v03_listing_identity_and_predecessor()
+    case_4_v04_hydrate_retry_and_cold_snapshot()
+    print("ALL_SPEC_PASS|4")
+}

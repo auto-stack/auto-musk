@@ -1,0 +1,287 @@
+// Pure Auto `@deepseek-ai/dsh-session-projection-cache/src/spec` mirrored from
+// `packages/session/session-projection-cache/src/spec.ts`
+// (blob 8da5b250bf60829b74694d8c7b49f846f4e36b61) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use util_values.index.is_json_value
+use dsh_session.index.session_log_offset
+use dsh_session.index.session_seq
+use dsh_storage_domain.index.define_domain
+use dsh_storage_domain.index.domain_table
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+/// Inferred identity record bound to one stored projection-cache entry (`CheckpointIdentity`).
+pub type CheckpointIdentity {
+    pub raw JsVal
+}
+
+/// Inferred stored per-session projection-cache record (`CheckpointRecord`).
+pub type CheckpointRecord {
+    pub raw JsVal
+}
+
+var _pc_row_schema_box List<JsVal> = List<JsVal>.new()
+var _pc_ident_schema_box List<JsVal> = List<JsVal>.new()
+var _pc_rec_schema_box List<JsVal> = List<JsVal>.new()
+var _pc_domain_spec_box List<JsVal> = List<JsVal>.new()
+
+fn pc_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == 1 {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pc_define_own(obj JsVal, key Str, val JsVal) void {
+    var _r = define_data_descriptor(obj, JsKey.str(key), val, true, true, true)
+}
+
+fn pc_is_plain_record_obj(v JsVal) bool {
+    return v.tag() == TAG_OBJECT
+}
+
+fn pc_is_safe_int_min(v JsVal, min_val i64) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(i64) >= min_val
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f < min_val.to(f64) || f > MAX_SAFE_INT_F64 {
+            return false
+        }
+        return f.to(i64).to(f64) == f
+    }
+    return false
+}
+
+fn pc_num_i64(v JsVal) i64 {
+    if v.tag() == TAG_INT { return v.as_int().to(i64) }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(i64) }
+    return 0i64
+}
+
+fn pc_ok(data JsVal) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("success", JsVal.of_bool(true))
+    r.set_str("data", data)
+    return r
+}
+
+fn pc_fail(msg Str) JsVal {
+    var err = new_error_with_stack(msg, "")
+    var r = JsVal.of_object()
+    r.set_str("success", JsVal.of_bool(false))
+    r.set_str("error", err)
+    return r
+}
+
+fn pc_safe_parse_row(val JsVal) JsVal {
+    if !(pc_is_plain_record_obj(val.share())) {
+        return pc_fail("checkpointRow: expected object")
+    }
+    var ver_v = pc_gp(val.share(), "ver")
+    if !(pc_is_safe_int_min(ver_v.share(), 0i64)) {
+        return pc_fail("checkpointRow.ver: expected non-negative integer")
+    }
+    var seq_v = pc_gp(val.share(), "seq")
+    if !(pc_is_safe_int_min(seq_v.share(), -1i64)) {
+        return pc_fail("checkpointRow.seq: expected integer >= -1")
+    }
+    var val_v = pc_gp(val, "val")
+    if !(is_json_value(val_v.share())) {
+        return pc_fail("checkpoint state must be losslessly JSON-serializable")
+    }
+    var seq_out = seq_v.share()
+    if pc_num_i64(seq_v.share()) != -1i64 {
+        seq_out = session_seq(seq_v)
+    }
+    var out = JsVal.of_object()
+    out.set_str("ver", ver_v)
+    out.set_str("seq", seq_out)
+    out.set_str("val", val_v)
+    return pc_ok(out)
+}
+
+fn pc_safe_parse_identity(val JsVal) JsVal {
+    if !(pc_is_plain_record_obj(val.share())) {
+        return pc_fail("checkpointIdentity: expected object")
+    }
+    var out = JsVal.of_object()
+    var fv = pc_gp(val.share(), "formatVersion")
+    if fv.tag() != TAG_UNDEFINED {
+        if !(pc_is_safe_int_min(fv.share(), 0i64)) {
+            return pc_fail("checkpointIdentity.formatVersion: expected non-negative integer")
+        }
+        out.set_str("formatVersion", fv)
+    }
+    var ca = pc_gp(val.share(), "createdAt")
+    if !(pc_is_safe_int_min(ca.share(), 0i64)) {
+        return pc_fail("checkpointIdentity.createdAt: expected non-negative integer")
+    }
+    out.set_str("createdAt", ca)
+    var cwd = pc_gp(val.share(), "cwd")
+    if cwd.tag() != TAG_UNDEFINED {
+        if cwd.tag() != TAG_STR {
+            return pc_fail("checkpointIdentity.cwd: expected string")
+        }
+        out.set_str("cwd", cwd)
+    }
+    var seeded = pc_gp(val.share(), "isSeeded")
+    if seeded.tag() != TAG_UNDEFINED {
+        if seeded.tag() != TAG_BOOL {
+            return pc_fail("checkpointIdentity.isSeeded: expected boolean")
+        }
+        out.set_str("isSeeded", seeded)
+    }
+    var inh = pc_gp(val, "inheritedEventCount")
+    if inh.tag() != TAG_UNDEFINED {
+        if !(pc_is_safe_int_min(inh.share(), 0i64)) {
+            return pc_fail("checkpointIdentity.inheritedEventCount: expected non-negative integer")
+        }
+        out.set_str("inheritedEventCount", session_log_offset(inh))
+    }
+    return pc_ok(out)
+}
+
+fn pc_safe_parse_record(val JsVal) JsVal {
+    if !(pc_is_plain_record_obj(val.share())) {
+        return pc_fail("checkpointRecord: expected object")
+    }
+    var id_res = pc_safe_parse_identity(pc_gp(val.share(), "identity"))
+    if !(pc_gp(id_res.share(), "success").as_bool()) {
+        return id_res
+    }
+    var raw_rows = pc_gp(val, "rows")
+    if !(pc_is_plain_record_obj(raw_rows.share())) {
+        return pc_fail("checkpointRecord.rows: expected record object")
+    }
+    var out_rows = JsVal.of_object()
+    var keys = raw_rows.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            var r_res = pc_safe_parse_row(pc_gp(raw_rows.share(), kn.clone()))
+            if !(pc_gp(r_res.share(), "success").as_bool()) {
+                return r_res
+            }
+            pc_define_own(out_rows.share(), kn, pc_gp(r_res, "data"))
+        }
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("identity", pc_gp(id_res, "data"))
+    out.set_str("rows", out_rows)
+    return pc_ok(out)
+}
+
+fn pc_unwrap(res JsVal) JsVal {
+    if pc_gp(res.share(), "success").as_bool() {
+        return pc_gp(res, "data")
+    }
+    throw_js_val(pc_gp(res, "error"))
+    return JsVal.of_undefined()
+}
+
+fn pc_dispatch(op Str, _state JsVal, _this JsVal, args List<JsVal>) JsVal {
+    var v = JsVal.of_undefined()
+    if args.len() > 0 { v = args.get(0).share() }
+    if op == "row_safe" { return pc_safe_parse_row(v) }
+    if op == "row_parse" { return pc_unwrap(pc_safe_parse_row(v)) }
+    if op == "id_safe" { return pc_safe_parse_identity(v) }
+    if op == "id_parse" { return pc_unwrap(pc_safe_parse_identity(v)) }
+    if op == "rec_safe" { return pc_safe_parse_record(v) }
+    if op == "rec_parse" { return pc_unwrap(pc_safe_parse_record(v)) }
+    return JsVal.of_undefined()
+}
+
+type PcSpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pc_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PcSpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn pc_mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), PcSpecCb { op: op, state: JsVal.of_undefined() })
+}
+
+/// Zod-equivalent schema for one persisted checkpoint row (`checkpointRow`).
+pub fn checkpoint_row_schema() JsVal {
+    if _pc_row_schema_box.len() == 0 {
+        var s = JsVal.of_object()
+        s.set_str("safeParse", pc_mk_cb("row_safe"))
+        s.set_str("parse", pc_mk_cb("row_parse"))
+        _pc_row_schema_box.push(s.move)
+    }
+    return _pc_row_schema_box.get(0).share()
+}
+
+/// Zod-equivalent schema for stored-log lifecycle identity (`checkpointIdentity`).
+pub fn checkpoint_identity_schema() JsVal {
+    if _pc_ident_schema_box.len() == 0 {
+        var s = JsVal.of_object()
+        s.set_str("safeParse", pc_mk_cb("id_safe"))
+        s.set_str("parse", pc_mk_cb("id_parse"))
+        _pc_ident_schema_box.push(s.move)
+    }
+    return _pc_ident_schema_box.get(0).share()
+}
+
+/// Zod-equivalent schema for one per-session checkpoint record (`checkpointRecord`).
+pub fn checkpoint_record_schema() JsVal {
+    if _pc_rec_schema_box.len() == 0 {
+        var s = JsVal.of_object()
+        s.set_str("safeParse", pc_mk_cb("rec_safe"))
+        s.set_str("parse", pc_mk_cb("rec_parse"))
+        _pc_rec_schema_box.push(s.move)
+    }
+    return _pc_rec_schema_box.get(0).share()
+}
+
+/// The `session_projcache` domain spec (`projectionCacheDomainSpec`).
+pub fn projection_cache_domain_spec() JsVal {
+    if _pc_domain_spec_box.len() == 0 {
+        var compat = JsVal.of_array()
+        compat.arr_push(JsVal.of_int(3))
+        compat.arr_push(JsVal.of_int(4))
+        compat.arr_push(JsVal.of_int(5))
+        compat.arr_push(JsVal.of_int(6))
+        var tables = JsVal.of_object()
+        tables.set_str("sessions", domain_table(checkpoint_record_schema()))
+        var raw = JsVal.of_object()
+        raw.set_str("name", JsVal.of_str("session_projcache"))
+        raw.set_str("version", JsVal.of_int(7))
+        raw.set_str("compatibleVersions", compat)
+        raw.set_str("invalidRecords", JsVal.of_str("backup-and-skip"))
+        raw.set_str("layout", JsVal.of_str("per-record"))
+        raw.set_str("tables", tables)
+        _pc_domain_spec_box.push(define_domain(raw))
+    }
+    return _pc_domain_spec_box.get(0).share()
+}

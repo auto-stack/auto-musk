@@ -1,0 +1,808 @@
+// Pure Auto `@deepseek-ai/dsh-session-projection-cache` mirrored from
+// `packages/session/session-projection-cache/src/index.ts`
+// (blob 10119d26a3519d693e30e139efbc0fffe7be9637) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.define_property
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use util_values.index.snapshot_json_value
+use dsh_session.index.session_log_offset
+use dsh_session_projection.index.SessionProjectionRegistry
+use dsh_storage_domain.index.KvTable
+
+pub use cache_spec.CheckpointIdentity
+pub use cache_spec.CheckpointRecord
+pub use cache_spec.checkpoint_identity_schema
+pub use cache_spec.checkpoint_record_schema
+pub use cache_spec.checkpoint_row_schema
+pub use cache_spec.projection_cache_domain_spec
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+
+const PREDECESSOR_TITLE_KEY Str = "title"
+
+var _spc_proto_box List<JsVal> = List<JsVal>.new()
+var _spc_ctor_box List<JsVal> = List<JsVal>.new()
+var _spc_config_box List<JsVal> = List<JsVal>.new()
+
+// Injectable host timer seam (pure Auto has no Node `setTimeout`/`clearTimeout` loop).
+var _spc_timer_box List<JsVal> = List<JsVal>.new()
+
+fn spc_timer_state() JsVal {
+    if _spc_timer_box.len() == 0 {
+        var st = JsVal.of_object()
+        st.set_str("nextId", JsVal.of_int(0))
+        st.set_str("queue", JsVal.of_array())
+        st.set_str("hooks", JsVal.of_undefined())
+        _spc_timer_box.push(st.move)
+    }
+    return _spc_timer_box.get(0).share()
+}
+
+fn spc_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == 1 {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn spc_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn spc_call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn spc_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn spc_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn spc_call_4(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn spc_call_5(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal, a4 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    a.push(a4.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn spc_has_own(obj JsVal, key Str) bool {
+    var keys = obj.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 && keys.get(i).str_key == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn spc_num_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn spc_is_num(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_INT || t == TAG_FLOAT
+}
+
+fn spc_err_str(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var name_v = spc_gp(err.share(), "name")
+        var msg_v = spc_gp(err, "message")
+        var ns = "Error"
+        if name_v.tag() == TAG_STR { ns = name_v.as_str() }
+        if msg_v.tag() == TAG_STR {
+            if msg_v.as_str().len() == 0 { return ns }
+            return ns + ": " + msg_v.as_str()
+        }
+        return ns
+    }
+    if err.tag() == TAG_STR { return err.as_str() }
+    return "error"
+}
+
+fn spc_warn(rt_st JsVal, msg Str) void {
+    var ctx_js = spc_gp(rt_st, "ctx_js")
+    var lg = spc_gp(ctx_js, "logger")
+    if lg.tag() == TAG_OBJECT || lg.tag() == TAG_FUNC {
+        var wfn = spc_gp(lg.share(), "warn")
+        if wfn.tag() == TAG_FUNC {
+            var _w = spc_call_1(wfn, lg, JsVal.of_str(msg))
+        }
+    }
+}
+
+/// Reset the injectable timer seam and drop any armed default timers.
+pub fn spc_timer_reset() void {
+    var st = spc_timer_state()
+    st.set_str("nextId", JsVal.of_int(0))
+    st.set_str("queue", JsVal.of_array())
+    st.set_str("hooks", JsVal.of_undefined())
+}
+
+/// Install custom `(schedule_fn, clear_fn)` host timer hooks.
+pub fn spc_set_timer_hooks(schedule_fn JsVal, clear_fn JsVal) void {
+    var pair = JsVal.of_object()
+    pair.set_str("schedule", schedule_fn)
+    pair.set_str("clear", clear_fn)
+    spc_timer_state().set_str("hooks", pair)
+}
+
+/// Count currently armed timers in the default queue.
+pub fn spc_pending_timer_count() int {
+    return spc_gp(spc_timer_state(), "queue").arr_len()
+}
+
+/// Fire the earliest armed timer in the default queue (returns true if one fired).
+pub fn spc_fire_next_timer() bool {
+    var q = spc_gp(spc_timer_state(), "queue")
+    if q.arr_len() == 0 {
+        return false
+    }
+    var entry = q.arr_get(0)
+    q.arr_splice_remove_one(0)
+    var cb = spc_gp(entry, "cb")
+    if cb.tag() == TAG_FUNC {
+        var _r = spc_call_0(cb, JsVal.of_undefined())
+    }
+    return true
+}
+
+fn spc_set_timeout(cb JsVal, delay_ms JsVal) JsVal {
+    var st = spc_timer_state()
+    var hooks = spc_gp(st.share(), "hooks")
+    if hooks.tag() != TAG_UNDEFINED {
+        var sfn = spc_gp(hooks, "schedule")
+        return spc_call_2(sfn, JsVal.of_undefined(), cb, delay_ms)
+    }
+    var next_id = spc_gp(st.share(), "nextId").as_int() + 1
+    st.set_str("nextId", JsVal.of_int(next_id))
+    var handle = JsVal.of_int(next_id)
+    var entry = JsVal.of_object()
+    entry.set_str("id", handle.share())
+    entry.set_str("cb", cb)
+    entry.set_str("delay", delay_ms)
+    spc_gp(st, "queue").arr_push(entry)
+    return handle
+}
+
+fn spc_clear_timeout(handle JsVal) void {
+    if handle.tag() == TAG_UNDEFINED { return }
+    var st = spc_timer_state()
+    var hooks = spc_gp(st.share(), "hooks")
+    if hooks.tag() != TAG_UNDEFINED {
+        var cfn = spc_gp(hooks, "clear")
+        var _r = spc_call_1(cfn, JsVal.of_undefined(), handle)
+        return
+    }
+    if handle.tag() != TAG_INT { return }
+    var target = handle.as_int()
+    var q = spc_gp(st, "queue")
+    var i = 0
+    while i < q.arr_len() {
+        var entry = q.arr_get(i)
+        if spc_gp(entry, "id").as_int() == target {
+            q.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+// Dirty-state map stored as JsVal array of `{ k: session, v: { pending, timer } }`.
+fn spc_dirty_find(arr JsVal, session JsVal) int {
+    var i = 0
+    while i < arr.arr_len() {
+        if spc_gp(arr.arr_get(i), "k").same_ref(session) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn spc_dirty_get(arr JsVal, session JsVal) JsVal {
+    var idx = spc_dirty_find(arr.share(), session)
+    if idx < 0 { return JsVal.of_undefined() }
+    return spc_gp(arr.arr_get(idx), "v")
+}
+
+fn spc_dirty_set(arr JsVal, session JsVal, state JsVal) void {
+    var idx = spc_dirty_find(arr.share(), session.share())
+    if idx >= 0 {
+        arr.arr_get(idx).set_str("v", state)
+        return
+    }
+    var row = JsVal.of_object()
+    row.set_str("k", session)
+    row.set_str("v", state)
+    arr.arr_push(row)
+}
+
+fn spc_dirty_del(arr JsVal, session JsVal) void {
+    var idx = spc_dirty_find(arr.share(), session)
+    if idx >= 0 {
+        arr.arr_splice_remove_one(idx)
+    }
+}
+
+fn spc_dirty_clear(arr JsVal) void {
+    while arr.arr_len() > 0 {
+        arr.arr_splice_remove_one(arr.arr_len() - 1)
+    }
+}
+
+fn spc_lifecycle_identity_of(header JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("formatVersion", spc_gp(header.share(), "version"))
+    out.set_str("createdAt", spc_gp(header.share(), "createdAt"))
+    var cwd = spc_gp(header.share(), "cwd")
+    if cwd.tag() != TAG_UNDEFINED {
+        out.set_str("cwd", cwd)
+    }
+    out.set_str("isSeeded", spc_gp(header, "isSeeded"))
+    return out
+}
+
+fn spc_identity_of(header JsVal, inherited_event_count JsVal) JsVal {
+    var cut = session_log_offset(inherited_event_count)
+    var is_seeded_v = spc_gp(header.share(), "isSeeded")
+    var is_seeded = is_seeded_v.tag() == TAG_BOOL && is_seeded_v.as_bool()
+    if !is_seeded && spc_num_f64(cut.share()) != 0.0d {
+        throw_plain_error("Error", "unseeded projection-cache identity inherited event count must be 0")
+    }
+    var out = spc_lifecycle_identity_of(header)
+    out.set_str("inheritedEventCount", cut)
+    return out
+}
+
+fn spc_lifecycle_identity_matches(stored JsVal, expected JsVal) bool {
+    var s_ca = spc_gp(stored.share(), "createdAt")
+    var e_ca = spc_gp(expected.share(), "createdAt")
+    if !(spc_is_num(s_ca.share())) || !(spc_is_num(e_ca.share())) { return false }
+    if spc_num_f64(s_ca) != spc_num_f64(e_ca) { return false }
+
+    var s_cwd = spc_gp(stored.share(), "cwd")
+    var e_cwd = spc_gp(expected.share(), "cwd")
+    if s_cwd.tag() == TAG_UNDEFINED && e_cwd.tag() == TAG_UNDEFINED {
+        // ok
+    } else if s_cwd.tag() == TAG_STR && e_cwd.tag() == TAG_STR && s_cwd.as_str() == e_cwd.as_str() {
+        // ok
+    } else {
+        return false
+    }
+
+    var s_seed_v = spc_gp(stored, "isSeeded")
+    var s_seed = false
+    if s_seed_v.tag() == TAG_BOOL { s_seed = s_seed_v.as_bool() }
+    var e_seed_v = spc_gp(expected, "isSeeded")
+    var e_seed = false
+    if e_seed_v.tag() == TAG_BOOL { e_seed = e_seed_v.as_bool() }
+    return s_seed == e_seed
+}
+
+fn spc_current_lifecycle_matches(stored JsVal, expected JsVal) bool {
+    var s_fv = spc_gp(stored.share(), "formatVersion")
+    var e_fv = spc_gp(expected.share(), "formatVersion")
+    if !(spc_is_num(s_fv.share())) || !(spc_is_num(e_fv.share())) { return false }
+    if spc_num_f64(s_fv) != spc_num_f64(e_fv) { return false }
+    return spc_lifecycle_identity_matches(stored, expected)
+}
+
+fn spc_predecessor_identity_matches(stored JsVal, expected JsVal) bool {
+    var s_fv = spc_gp(stored.share(), "formatVersion")
+    var e_fv = spc_gp(expected.share(), "formatVersion")
+    var pred = false
+    if s_fv.tag() == TAG_UNDEFINED {
+        pred = true
+    } else if spc_is_num(s_fv.share()) && spc_is_num(e_fv.share()) && spc_num_f64(s_fv) < spc_num_f64(e_fv) {
+        pred = true
+    }
+    return pred && spc_lifecycle_identity_matches(stored, expected)
+}
+
+fn spc_identity_matches(stored JsVal, expected JsVal) bool {
+    if !(spc_current_lifecycle_matches(stored.share(), expected.share())) {
+        return false
+    }
+    var s_inh_v = spc_gp(stored, "inheritedEventCount")
+    var s_inh = 0.0d
+    if spc_is_num(s_inh_v.share()) { s_inh = spc_num_f64(s_inh_v) }
+    var e_inh = spc_num_f64(spc_gp(expected, "inheritedEventCount"))
+    return s_inh == e_inh
+}
+
+fn spc_require_table(rt_st JsVal) JsVal {
+    var tbl = spc_gp(rt_st, "table")
+    if tbl.tag() == TAG_UNDEFINED {
+        throw_plain_error("Error", "session projection cache is not initialized")
+    }
+    return tbl
+}
+
+fn spc_record_for(rt_st JsVal, id JsVal, expected JsVal) JsVal {
+    var tbl = spc_require_table(rt_st)
+    var rec = spc_call_1(spc_gp(tbl.share(), "get"), tbl, id)
+    if rec.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+    if spc_identity_matches(spc_gp(rec.share(), "identity"), expected) {
+        return rec
+    }
+    return JsVal.of_undefined()
+}
+
+fn spc_view_record(rt_st JsVal, record JsVal, keys JsVal) JsVal {
+    var sp = spc_gp(spc_gp(rt_st, "ctx_js"), "sessionProjections")
+    var rows = spc_gp(record, "rows")
+    var values = spc_call_2(spc_gp(sp.share(), "viewCheckpoint"), sp, rows.share(), keys)
+    var has_as_of = false
+    var as_of = JsVal.of_undefined()
+    var as_of_num = 0.0d
+    var rkeys = rows.own_keys()
+    var i = 0
+    while i < rkeys.len() {
+        if rkeys.get(i).kind == 0 {
+            var kn = rkeys.get(i).str_key.clone()
+            if spc_has_own(values.share(), kn.clone()) {
+                var row = spc_gp(rows.share(), kn)
+                var seq_v = spc_gp(row, "seq")
+                var seq_num = spc_num_f64(seq_v.share())
+                if !has_as_of || seq_num < as_of_num {
+                    has_as_of = true
+                    as_of_num = seq_num
+                    as_of = seq_v
+                }
+            }
+        }
+        i = i + 1
+    }
+    if !has_as_of {
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("asOfSeq", as_of)
+    out.set_str("values", values)
+    return out
+}
+
+fn spc_mark_clean(rt_st JsVal, session JsVal) void {
+    var state = spc_dirty_get(spc_gp(rt_st, "dirty"), session)
+    if state.tag() == TAG_UNDEFINED { return }
+    state.set_str("pending", JsVal.of_int(0))
+    var timer = spc_gp(state.share(), "timer")
+    if timer.tag() != TAG_UNDEFINED {
+        spc_clear_timeout(timer)
+        state.set_str("timer", JsVal.of_undefined())
+    }
+}
+
+fn spc_put(rt_st JsVal, id JsVal, identity JsVal, rows JsVal) JsVal {
+    var detached = snapshot_json_value(rows)
+    if detached.tag() == TAG_UNDEFINED {
+        return promise_reject(
+            spc_make_type_error("projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)")
+        )
+    }
+    var tbl = spc_require_table(rt_st)
+    var payload = JsVal.of_object()
+    payload.set_str("identity", identity)
+    payload.set_str("rows", detached)
+    return spc_call_2(spc_gp(tbl.share(), "put"), tbl, id, payload)
+}
+
+fn spc_make_type_error(msg Str) JsVal {
+    var e = JsVal.of_object()
+    var _n = define_data_descriptor(e.share(), JsKey.str("name"), JsVal.of_str("TypeError"), true, false, true)
+    var _m = define_data_descriptor(e.share(), JsKey.str("message"), JsVal.of_str(msg), true, false, true)
+    return e
+}
+
+fn spc_write(rt_st JsVal, session JsVal) JsVal {
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var rows = JsVal.of_undefined()
+    var needs_flush = false
+    var sessions = JsVal.of_undefined()
+    try {
+        var sp = spc_gp(spc_gp(rt_st.share(), "ctx_js"), "sessionProjections")
+        rows = spc_call_1(spc_gp(sp.share(), "checkpoint"), sp, session.share())
+        spc_mark_clean(rt_st.share(), session.share())
+        sessions = spc_gp(spc_gp(rt_st.share(), "ctx_js"), "sessions")
+        var live = spc_call_1(spc_gp(sessions.share(), "get"), sessions.share(), spc_gp(session.share(), "id"))
+        needs_flush = live.same_ref(session.share())
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(err_val)
+    }
+    var pst = JsVal.of_object()
+    pst.set_str("rt", rt_st)
+    pst.set_str("session", session.share())
+    pst.set_str("rows", rows)
+    if needs_flush {
+        var fp = spc_call_1(spc_gp(sessions.share(), "flush"), sessions, session)
+        return promise_then(fp, spc_mk_cb("write_after_flush", pst), JsVal.of_undefined())
+    }
+    return spc_dispatch("write_after_flush", pst, JsVal.of_undefined(), List<JsVal>.new())
+}
+
+fn spc_flush_soft(rt_st JsVal, session JsVal, trigger Str) JsVal {
+    var p = spc_write(rt_st.share(), session.share())
+    var cst = JsVal.of_object()
+    cst.set_str("rt", rt_st)
+    cst.set_str("id", spc_gp(session, "id"))
+    cst.set_str("trigger", JsVal.of_str(trigger))
+    return promise_then(p, spc_mk_cb("noop", JsVal.of_undefined()), spc_mk_cb("flush_soft_catch", cst))
+}
+
+fn spc_install_write_path(rt_st JsVal) void {
+    var ctx_js = spc_gp(rt_st.share(), "ctx_js")
+    var root_id = spc_gp(rt_st.share(), "root_id").as_int()
+    var ctx = Context { js_val: ctx_js.share(), root_id: root_id }
+    var _o1 = ctx.events().on(JsVal.of_str("session/event"), spc_mk_cb("on_session_event", rt_st.share()), JsVal.of_undefined())
+    var _o2 = ctx.events().on(JsVal.of_str("session/created"), spc_mk_cb("on_session_created", rt_st.share()), JsVal.of_undefined())
+    var _o3 = ctx.events().on(JsVal.of_str("session/disposed"), spc_mk_cb("on_session_disposed", rt_st.share()), JsVal.of_undefined())
+    var _ef = spc_call_2(
+        spc_gp(ctx_js.share(), "effect"),
+        ctx_js,
+        spc_mk_cb("timers_effect_factory", rt_st),
+        JsVal.of_str("sessionProjectionCache.timers"),
+    )
+}
+
+fn spc_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "rt_ctor" {
+        var ctx_js = spc_arg(args, 0)
+        var cfg = spc_arg(args, 1)
+        var root_id = spc_gp(ctx_js.share(), "_root_id").as_int()
+        var ctx = Context { js_val: ctx_js, root_id: root_id }
+        return SessionProjectionCache.create(ctx, cfg).js_val
+    }
+    if op == "service_init" {
+        var rt_st = spc_gp(this_arg, "_spc_state")
+        var sd = spc_gp(spc_gp(rt_st.share(), "ctx_js"), "storageDomain")
+        var p = spc_call_1(spc_gp(sd.share(), "open"), sd, projection_cache_domain_spec())
+        return promise_then(p, spc_mk_cb("init_after_open", rt_st), JsVal.of_undefined())
+    }
+    if op == "init_after_open" {
+        var domain = spc_arg(args, 0)
+        var ctx_js = spc_gp(state.share(), "ctx_js")
+        var _ef = spc_call_2(
+            spc_gp(ctx_js.share(), "effect"),
+            ctx_js,
+            spc_mk_cb("domain_close_factory", domain.share()),
+            JsVal.of_str("sessionProjectionCache.domainClose"),
+        )
+        var tbl = spc_call_1(spc_gp(domain.share(), "table"), domain, JsVal.of_str("sessions"))
+        state.set_str("table", tbl)
+        spc_install_write_path(state)
+        return JsVal.of_undefined()
+    }
+    if op == "domain_close_factory" {
+        return spc_mk_cb("domain_close", state)
+    }
+    if op == "domain_close" {
+        return spc_call_0(spc_gp(state.share(), "close"), state)
+    }
+    if op == "timers_effect_factory" {
+        return spc_mk_cb("timers_dispose", state)
+    }
+    if op == "timers_dispose" {
+        var dirty = spc_gp(state, "dirty")
+        var i = 0
+        while i < dirty.arr_len() {
+            var ds = spc_gp(dirty.arr_get(i), "v")
+            var timer = spc_gp(ds, "timer")
+            if timer.tag() != TAG_UNDEFINED {
+                spc_clear_timeout(timer)
+            }
+            i = i + 1
+        }
+        spc_dirty_clear(dirty)
+        return JsVal.of_undefined()
+    }
+    if op == "write_after_flush" {
+        var rt_st = spc_gp(state.share(), "rt")
+        var session = spc_gp(state.share(), "session")
+        var rows = spc_gp(state, "rows")
+        var threw = false
+        var err_val = JsVal.of_undefined()
+        var ident = JsVal.of_undefined()
+        try {
+            ident = spc_identity_of(spc_gp(session.share(), "header"), spc_gp(session.share(), "inheritedEventCount"))
+        } catch m {
+            threw = true
+            err_val = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err_val)
+        }
+        return spc_put(rt_st, spc_gp(session, "id"), ident, rows)
+    }
+    if op == "flush_soft_catch" {
+        var rt_st = spc_gp(state.share(), "rt")
+        var trigger = spc_gp(state.share(), "trigger").as_str()
+        var sid = spc_gp(state, "id").as_str()
+        var err = spc_arg(args, 0)
+        spc_warn(rt_st, "session projection cache: " + trigger + " write for \"" + sid + "\" failed (cache stays stale): " + spc_err_str(err))
+        return JsVal.of_undefined()
+    }
+    if op == "cold_write_catch" {
+        var rt_st = spc_gp(state.share(), "rt")
+        var sid = spc_gp(state, "id").as_str()
+        var err = spc_arg(args, 0)
+        spc_warn(rt_st, "session projection cache: cold-read write-back for \"" + sid + "\" failed (cache stays stale): " + spc_err_str(err))
+        return JsVal.of_undefined()
+    }
+    if op == "interval_fire" {
+        var _p = spc_flush_soft(spc_gp(state.share(), "rt"), spc_gp(state, "session"), "interval")
+        return JsVal.of_undefined()
+    }
+    if op == "on_session_event" {
+        var session = spc_arg(args, 0)
+        var event = spc_arg(args, 1)
+        if spc_gp(event, "type").as_str() == "turn/end" {
+            var _p = spc_flush_soft(state, session, "turn/end")
+            return JsVal.of_undefined()
+        }
+        var dirty = spc_gp(state.share(), "dirty")
+        var ds = spc_dirty_get(dirty.share(), session.share())
+        if ds.tag() == TAG_UNDEFINED {
+            ds = JsVal.of_object()
+            ds.set_str("pending", JsVal.of_int(0))
+            ds.set_str("timer", JsVal.of_undefined())
+            spc_dirty_set(dirty, session.share(), ds.share())
+        }
+        var pending = spc_gp(ds.share(), "pending").as_int() + 1
+        ds.set_str("pending", JsVal.of_int(pending))
+        var cfg = spc_gp(state.share(), "config")
+        if pending.to(f64) >= spc_num_f64(spc_gp(cfg.share(), "writeEveryEvents")) {
+            var _p = spc_flush_soft(state, session, "count threshold")
+            return JsVal.of_undefined()
+        }
+        if spc_gp(ds.share(), "timer").tag() == TAG_UNDEFINED {
+            var ist = JsVal.of_object()
+            ist.set_str("rt", state)
+            ist.set_str("session", session)
+            var h = spc_set_timeout(spc_mk_cb("interval_fire", ist), spc_gp(cfg, "writeIntervalMs"))
+            ds.set_str("timer", h)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_session_created" {
+        var session = spc_arg(args, 0)
+        var _p = spc_flush_soft(state, session, "create")
+        return JsVal.of_undefined()
+    }
+    if op == "on_session_disposed" {
+        var session = spc_arg(args, 0)
+        var _p = spc_flush_soft(state.share(), session.share(), "detach")
+        spc_mark_clean(state.share(), session.share())
+        spc_dirty_del(spc_gp(state, "dirty"), session)
+        return JsVal.of_undefined()
+    }
+    if op == "cachedSnapshot" {
+        var rt_st = spc_gp(this_arg, "_spc_state")
+        var meta = spc_arg(args, 0)
+        var keys = spc_arg(args, 1)
+        var expected = spc_lifecycle_identity_of(meta.share())
+        var tbl = spc_require_table(rt_st.share())
+        var rec = spc_call_1(spc_gp(tbl.share(), "get"), tbl, spc_gp(meta, "id"))
+        if rec.tag() == TAG_UNDEFINED || !(spc_current_lifecycle_matches(spc_gp(rec.share(), "identity"), expected)) {
+            return JsVal.of_undefined()
+        }
+        return spc_view_record(rt_st, rec, keys)
+    }
+    if op == "cachedPredecessorTitle" {
+        var rt_st = spc_gp(this_arg, "_spc_state")
+        var meta = spc_arg(args, 0)
+        var expected = spc_lifecycle_identity_of(meta.share())
+        var tbl = spc_require_table(rt_st.share())
+        var rec = spc_call_1(spc_gp(tbl.share(), "get"), tbl, spc_gp(meta, "id"))
+        if rec.tag() == TAG_UNDEFINED || !(spc_predecessor_identity_matches(spc_gp(rec.share(), "identity"), expected)) {
+            return JsVal.of_undefined()
+        }
+        var keys = JsVal.of_array()
+        keys.arr_push(JsVal.of_str(PREDECESSOR_TITLE_KEY))
+        return spc_view_record(rt_st, rec, keys)
+    }
+    if op == "hydratePrepared" {
+        var rt_st = spc_gp(this_arg, "_spc_state")
+        var session = spc_arg(args, 0)
+        var events = spc_arg(args, 1)
+        var ident = spc_identity_of(spc_gp(session.share(), "header"), spc_gp(session.share(), "inheritedEventCount"))
+        var rec = spc_record_for(rt_st.share(), spc_gp(session.share(), "id"), ident)
+        var sp = spc_gp(spc_gp(rt_st, "ctx_js"), "sessionProjections")
+        var zero = session_log_offset(JsVal.of_int(0))
+        if rec.tag() == TAG_UNDEFINED {
+            return spc_call_4(spc_gp(sp.share(), "hydrate"), sp, session, JsVal.of_object(), events, zero)
+        }
+        var threw = false
+        var out = JsVal.of_undefined()
+        try {
+            out = spc_call_4(spc_gp(sp.share(), "hydrate"), sp.share(), session.share(), spc_gp(rec, "rows"), events.share(), zero.share())
+        } catch m {
+            var _ignored = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            return spc_call_4(spc_gp(sp.share(), "hydrate"), sp, session, JsVal.of_object(), events, zero)
+        }
+        return out
+    }
+    if op == "write" {
+        var rt_st = spc_gp(this_arg, "_spc_state")
+        var session = spc_arg(args, 0)
+        return spc_write(rt_st, session)
+    }
+    if op == "coldSnapshot" {
+        var rt_st = spc_gp(this_arg, "_spc_state")
+        var meta = spc_arg(args, 0)
+        var inh = spc_arg(args, 1)
+        var events = spc_arg(args, 2)
+        var ident = spc_identity_of(meta.share(), inh.share())
+        var mid = spc_gp(meta.share(), "id")
+        var rec = spc_record_for(rt_st.share(), mid.share(), ident.share())
+        var rows = JsVal.of_object()
+        if rec.tag() != TAG_UNDEFINED {
+            rows = spc_gp(rec, "rows")
+        }
+        var sp = spc_gp(spc_gp(rt_st.share(), "ctx_js"), "sessionProjections")
+        var restored = spc_call_5(
+            spc_gp(sp.share(), "restore"),
+            sp,
+            rows,
+            events,
+            session_log_offset(JsVal.of_int(0)),
+            meta,
+            inh,
+        )
+        var wp = spc_put(rt_st.share(), mid.share(), ident, spc_gp(restored.share(), "checkpoint"))
+        var cst = JsVal.of_object()
+        cst.set_str("rt", rt_st)
+        cst.set_str("id", mid)
+        var _wb = promise_then(wp, spc_mk_cb("noop", JsVal.of_undefined()), spc_mk_cb("cold_write_catch", cst))
+        return spc_gp(restored, "snapshot")
+    }
+    return JsVal.of_undefined()
+}
+
+type SpcCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spc_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpcCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn spc_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpcCb { op: op, state: state })
+}
+
+/// Plugin `Config` schema (`z.object({ writeEveryEvents, writeIntervalMs })`).
+pub fn session_projection_cache_config_schema() JsVal {
+    if _spc_config_box.len() == 0 {
+        var fields = JsVal.of_object()
+        fields.set_str("writeEveryEvents", schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).required(true).raw)
+        fields.set_str("writeIntervalMs", schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).required(true).raw)
+        _spc_config_box.push(schema_object(fields).raw)
+    }
+    return _spc_config_box.get(0).share()
+}
+
+/// Shared prototype for `SessionProjectionCache` (inherits `Service.prototype`).
+pub fn js_session_projection_cache_proto() JsVal {
+    if _spc_proto_box.len() == 0 {
+        var p = JsVal.of_object_with_proto(spc_gp(Service.ctor_js(), "prototype"))
+        var _si = define_property(p.share(), JsKey.sym(sym_init()), spc_mk_cb("service_init", JsVal.of_undefined()))
+        p.set_str("cachedSnapshot", spc_mk_cb("cachedSnapshot", JsVal.of_undefined()))
+        p.set_str("cachedPredecessorTitle", spc_mk_cb("cachedPredecessorTitle", JsVal.of_undefined()))
+        p.set_str("hydratePrepared", spc_mk_cb("hydratePrepared", JsVal.of_undefined()))
+        p.set_str("write", spc_mk_cb("write", JsVal.of_undefined()))
+        p.set_str("coldSnapshot", spc_mk_cb("coldSnapshot", JsVal.of_undefined()))
+        _spc_proto_box.push(p.move)
+    }
+    return _spc_proto_box.get(0).share()
+}
+
+/// JS constructor for `SessionProjectionCache` (`static inject = ['storageDomain', 'sessionProjections', 'sessions']`).
+pub fn js_session_projection_cache_ctor() JsVal {
+    if _spc_ctor_box.len() == 0 {
+        var cb JsCallable = SpcCb { op: "rt_ctor", state: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("SessionProjectionCache", Service.ctor_js(), cb)
+        var sub_proto = js_session_projection_cache_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), sub_proto.share(), false, false, false)
+        var _dc = define_data_descriptor(sub_proto.share(), JsKey.str("constructor"), ctor.share(), true, false, true)
+        var inj = JsVal.of_array()
+        inj.arr_push(JsVal.of_str("storageDomain"))
+        inj.arr_push(JsVal.of_str("sessionProjections"))
+        inj.arr_push(JsVal.of_str("sessions"))
+        ctor.set_str("inject", inj)
+        ctor.set_str("Config", session_projection_cache_config_schema())
+        _spc_ctor_box.push(ctor.move)
+    }
+    return _spc_ctor_box.get(0).share()
+}
+
+/// Persisted projection cache service (`export class SessionProjectionCache extends Service`).
+pub type SessionProjectionCache {
+    pub js_val JsVal
+
+    static fn ctor_js() JsVal {
+        return js_session_projection_cache_ctor()
+    }
+
+    static fn create(ctx Context, config JsVal) SessionProjectionCache {
+        var inst = JsVal.of_object_with_proto(js_session_projection_cache_proto())
+        var self_obj = Service.construct(inst, ctx, JsVal.of_str("sessionProjectionCache"))
+        self_obj.set_str("config", config.share())
+        var rt_st = JsVal.of_object()
+        rt_st.set_str("ctx_js", ctx.js_val.share())
+        rt_st.set_str("root_id", JsVal.of_int(ctx.root_id))
+        rt_st.set_str("config", config)
+        rt_st.set_str("table", JsVal.of_undefined())
+        rt_st.set_str("dirty", JsVal.of_array())
+        self_obj.set_str("_spc_state", rt_st)
+        return SessionProjectionCache { js_val: self_obj }
+    }
+}
