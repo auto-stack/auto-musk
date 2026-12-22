@@ -1,0 +1,163 @@
+// Pure Auto `@deepseek-ai/dsh-file-reference/grammar` mirrored from
+// `packages/context/file-reference/src/grammar.ts`
+// (blob 86bb51a843b1c5bce8019671a4d2e61677ee34a2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use types.FileReferenceCandidate
+
+/// Active `@` token ending at the editor cursor.
+pub type ActiveAtToken {
+    pub found bool
+    pub prefix Str
+    pub query Str
+    pub quoted bool
+
+    static fn none() ActiveAtToken {
+        return ActiveAtToken {
+            found: false,
+            prefix: "",
+            query: "",
+            quoted: false
+        }
+    }
+}
+
+/// ECMAScript WhiteSpace / LineTerminator matching `/\s/u`.
+fn is_js_ws(c int) bool {
+    if c == 0x0009 || c == 0x000A || c == 0x000B || c == 0x000C || c == 0x000D || c == 0x0020 {
+        return true
+    }
+    if c == 0x00A0 || c == 0x1680 || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF {
+        return true
+    }
+    if c >= 0x2000 && c <= 0x200A {
+        return true
+    }
+    return false
+}
+
+fn utf16_to_str(units List<int>) Str {
+    var out = ""
+    var n = units.len()
+    var i = 0
+    while i < n {
+        var u = units.get(i)
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < n {
+            var lo = units.get(i + 1)
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                var cp = 65536 + (u - 0xD800) * 1024 + (lo - 0xDC00)
+                out = out + char.from_codepoint(cp).to(Str)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xD800 && u <= 0xDFFF {
+            out = out + char.from_codepoint(0xFFFD).to(Str)
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn slice_u16(units List<int>, start int, end int) Str {
+    var out = List<int>.new()
+    var i = start
+    while i < end {
+        out.push(units.get(i))
+        i = i + 1
+    }
+    return utf16_to_str(out)
+}
+
+/// Extract an `@path` or `@"path with spaces` token at the cursor.
+pub fn active_at_token(line Str, cursor_col int) ActiveAtToken {
+    var all = str_to_utf16(line)
+    var total = all.len()
+    var end = cursor_col
+    if end < 0 {
+        end = total + end
+        if end < 0 {
+            end = 0
+        }
+    }
+    if end > total {
+        end = total
+    }
+    // Try quoted regex first: /(?:^|\s)(@"([^"]*))$/u
+    // The last '"' in beforeCursor cannot have another '"' after it; for a match,
+    // it must be immediately preceded by '@' which itself is at start or preceded by \s.
+    var last_q = end - 1
+    while last_q >= 0 && all.get(last_q) != 34 {
+        last_q = last_q - 1
+    }
+    if last_q >= 1 && all.get(last_q - 1) == 64 {
+        var at_pos = last_q - 1
+        if at_pos == 0 || is_js_ws(all.get(at_pos - 1)) {
+            return ActiveAtToken {
+                found: true,
+                prefix: slice_u16(all, at_pos, end),
+                query: slice_u16(all, last_q + 1, end),
+                quoted: true
+            }
+        }
+    }
+    // Try plain regex: /(?:^|\s)(@([^\s]*))$/u
+    var start = end
+    while start > 0 && !is_js_ws(all.get(start - 1)) {
+        start = start - 1
+    }
+    if start < end && all.get(start) == 64 {
+        return ActiveAtToken {
+            found: true,
+            prefix: slice_u16(all, start, end),
+            query: slice_u16(all, start + 1, end),
+            quoted: false
+        }
+    }
+    return ActiveAtToken.none()
+}
+
+pub fn active_at_token_js(line Str, cursor_col int) JsVal {
+    var tok = active_at_token(line, cursor_col)
+    if !tok.found {
+        return JsVal.of_undefined()
+    }
+    var obj = JsVal.of_object()
+    obj.set_str("prefix", JsVal.of_str(tok.prefix))
+    obj.set_str("query", JsVal.of_str(tok.query))
+    obj.set_str("quoted", JsVal.of_bool(tok.quoted))
+    return obj
+}
+
+/// Format a selected path as prompt text matching `formatFileMention`.
+pub fn format_file_mention(candidate FileReferenceCandidate, preserve_quote bool) JsVal {
+    var is_dir = candidate.kind == "directory"
+    var path = candidate.path.clone()
+    if is_dir {
+        path = path + "/"
+    }
+    var units = str_to_utf16(path.clone())
+    var has_ws = false
+    var i = 0
+    while i < units.len() {
+        var c = units.get(i)
+        if c <= 0x001F || (c >= 0x007F && c <= 0x009F) || c == 34 {
+            return JsVal.of_undefined()
+        }
+        if is_js_ws(c) {
+            has_ws = true
+        }
+        i = i + 1
+    }
+    var quoted = preserve_quote || has_ws
+    if !quoted {
+        return JsVal.of_str("@" + path)
+    }
+    if is_dir {
+        return JsVal.of_str("@\"" + path)
+    }
+    return JsVal.of_str("@\"" + path + "\"")
+}

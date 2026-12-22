@@ -1,0 +1,138 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-file-reference` (PLAN-090).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use dsh_file_reference.index.FILE_REFERENCE_PROMPT
+use dsh_file_reference.index.FileReferenceCandidate
+use dsh_file_reference.index.FileReferenceService
+use dsh_file_reference.index.active_at_token_js
+use dsh_file_reference.index.format_file_mention
+use dsh_file_reference.index.js_file_reference_service_ctor
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_OBJECT int = 6
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_jbool(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn t_jstr(s Str) Str {
+    return js_json_stringify(JsVal.of_str(s))
+}
+
+fn t_jval(v JsVal) Str {
+    if v.tag() == TAG_UNDEFINED {
+        return "null"
+    }
+    return js_json_stringify(v)
+}
+
+fn t_emit(case_id Str, step int, op Str, fields Str) void {
+    print("TRACE|{\"case\":" + t_jstr(case_id) + ",\"step\":" + step.to(Str) + ",\"op\":" + t_jstr(op) + "," + fields + "}")
+}
+
+fn t_ctx_get(ctx_js JsVal, key Str) JsVal {
+    var get_fn = t_gp(ctx_js.share(), "get")
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(key))
+    return proxy_apply(get_fn, ctx_js, args)
+}
+
+type FrStubCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "ctor" {
+            var ctx_js = args.get(0).share()
+            var ctx = Context { js_val: ctx_js, root_id: 0 }
+            if _this.tag() == TAG_OBJECT {
+                return FileReferenceService.construct_base_with_this(_this, ctx).js_val
+            }
+            return FileReferenceService.construct_base(ctx).js_val
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FrStubCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn case_1_v01_active_at_token_plain_and_email() void {
+    var id = "case_1_v01_active_at_token_plain_and_email"
+    var a1 = active_at_token_js("@src/in", 7)
+    var a2 = active_at_token_js("read @foo.ts now", 12)
+    var a3 = active_at_token_js("user@example.com", 16)
+    var a4 = active_at_token_js("@@foo", 5)
+    t_emit(id, 1, "plain", "\"a1\":" + t_jval(a1) + ",\"a2\":" + t_jval(a2))
+    t_emit(id, 2, "boundary", "\"email\":" + t_jval(a3) + ",\"doubleAt\":" + t_jval(a4))
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_active_at_token_quoted() void {
+    var id = "case_2_v02_active_at_token_quoted"
+    var q1 = active_at_token_js("open @\"my dir/fi", 16)
+    var q2 = active_at_token_js("@\"closed\" x", 11)
+    var q3 = active_at_token_js("a\t@\"tab path", 12)
+    var q4 = active_at_token_js("x@\"nope", 7)
+    t_emit(id, 1, "quoted_open", "\"q1\":" + t_jval(q1) + ",\"q3\":" + t_jval(q3))
+    t_emit(id, 2, "quoted_closed", "\"q2\":" + t_jval(q2) + ",\"q4\":" + t_jval(q4))
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_format_file_mention_and_prompt() void {
+    var id = "case_3_v03_format_file_mention_and_prompt"
+    var f1 = format_file_mention(FileReferenceCandidate { path: "src/a.ts", kind: "file" }, false)
+    var f2 = format_file_mention(FileReferenceCandidate { path: "src/a.ts", kind: "file" }, true)
+    var f3 = format_file_mention(FileReferenceCandidate { path: "my dir", kind: "directory" }, false)
+    var f4 = format_file_mention(FileReferenceCandidate { path: "my file.ts", kind: "file" }, false)
+    var f5 = format_file_mention(FileReferenceCandidate { path: "bad\"quote", kind: "file" }, false)
+    var f6 = format_file_mention(FileReferenceCandidate { path: "bad\nctrl", kind: "file" }, false)
+    var f7 = format_file_mention(FileReferenceCandidate { path: "src", kind: "directory" }, false)
+    t_emit(id, 1, "format", "\"f1\":" + t_jval(f1) + ",\"f2\":" + t_jval(f2) + ",\"f3\":" + t_jval(f3) + ",\"f4\":" + t_jval(f4) + ",\"f7\":" + t_jval(f7))
+    t_emit(id, 2, "reject_and_prompt", "\"f5\":" + t_jval(f5) + ",\"f6\":" + t_jval(f6) + ",\"promptLen\":" + FILE_REFERENCE_PROMPT.len().to(Str) + ",\"prompt\":" + t_jstr(FILE_REFERENCE_PROMPT))
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_service_mount_and_dispose() void {
+    var id = "case_4_v04_service_mount_and_dispose"
+    var ctx = Context.new()
+    var ctor = Service.define_subclass("StubFileRef", js_file_reference_service_ctor(), FrStubCb { op: "ctor", state: JsVal.of_undefined() })
+    var fiber = ctx.plugin(ctor, JsVal.of_undefined())
+    drain_microtasks()
+    var svc = t_ctx_get(ctx.js_val.share(), "fileReferences")
+    t_emit(id, 1, "mounted", "\"mounted\":" + t_jbool(svc.tag() != TAG_UNDEFINED))
+    var _fd = fiber.dispose()
+    drain_microtasks()
+    var after = t_ctx_get(ctx.js_val.share(), "fileReferences")
+    t_emit(id, 2, "disposed", "\"mountedAfter\":" + t_jbool(after.tag() != TAG_UNDEFINED))
+    var _cd = ctx.fiber().dispose()
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_active_at_token_plain_and_email()
+    case_2_v02_active_at_token_quoted()
+    case_3_v03_format_file_mention_and_prompt()
+    case_4_v04_service_mount_and_dispose()
+    print("ALL_SPEC_PASS|4")
+}
