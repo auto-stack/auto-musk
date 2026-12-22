@@ -1,0 +1,540 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/session-title.ts` (PLAN-077).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use dsh_timeout.index.create_abort_controller
+use dsh_llm.index.create_user_message
+use dsh_session.index.SessionStore
+use dsh_session.index.session_id
+use dsh_session.index.session_seq
+use dsh_session_projection.index.SessionProjectionRegistry
+use dsh_agent.index.AgentRegistry
+use dsh_session_title.index.SessionTitleService
+use dsh_session_title.index.fallback_session_title
+use dsh_session_title.index.fold_session_title
+use dsh_session_title.index.normalize_session_title
+use dsh_session_title.index.session_title_provider_id
+use dsh_session_title.index.title_projection_definition
+use dsh_session_title.index.truncate_title_utf8
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const PROMISE_REJECTED int = 2
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn settle() void {
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+}
+
+fn await_val(p JsVal) JsVal {
+    settle()
+    return promise_value(p)
+}
+
+fn err_name(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var n = gp(err, "name")
+        if n.tag() == TAG_STR { return n.as_str() }
+        return "Error"
+    }
+    return "non-error"
+}
+
+fn err_msg(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var m = gp(err, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    return ""
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            row.set_str(kn.clone(), gp(fields.share(), kn))
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn make_config() JsVal {
+    var cfg = JsVal.of_object()
+    cfg.set_str("fallbackMaxWords", JsVal.of_int(5))
+    cfg.set_str("fallbackMaxBytes", JsVal.of_int(40))
+    cfg.set_str("maxTitleBytes", JsVal.of_int(80))
+    return cfg
+}
+
+fn make_user_event(text Str) JsVal {
+    var block = JsVal.of_object()
+    block.set_str("type", JsVal.of_str("text"))
+    block.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array()
+    content.arr_push(block)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var input = JsVal.of_object()
+    input.set_str("content", content)
+    input.set_str("source", src)
+    return create_user_message(input)
+}
+
+fn append_user(session JsVal, text Str) JsVal {
+    var opts = JsVal.of_object()
+    opts.set_str("surfaceOp", JsVal.of_str("append"))
+    return call_3(gp(session.share(), "append"), session, JsVal.of_str("user/message"), make_user_event(text), opts)
+}
+
+fn init_svc(svc JsVal) void {
+    var init_fn = proxy_get(svc.share(), JsKey.sym(sym_init()), svc.share())
+    if init_fn.tag() == TAG_FUNC {
+        var _p = call_0(init_fn, svc)
+        settle()
+    }
+}
+
+fn mount_stack(ctx Context) void {
+    var s1 = SessionStore.create(ctx).js_val
+    init_svc(s1)
+    var s2 = SessionProjectionRegistry.create(ctx).js_val
+    init_svc(s2)
+    var s3 = AgentRegistry.create(ctx).js_val
+    init_svc(s3)
+    var s4 = SessionTitleService.create(ctx, make_config()).js_val
+    init_svc(s4)
+}
+
+fn utf8_byte_len(s Str) int {
+    var total = 0
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp <= 127 {
+            total = total + 1
+        } else if cp <= 2047 {
+            total = total + 2
+        } else if cp <= 65535 {
+            total = total + 3
+        } else {
+            total = total + 4
+        }
+        i = i + 1
+    }
+    return total
+}
+
+fn sp_dispatch(op Str, _state JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "prov_auto" {
+        var req = args.get(0).share()
+        var msgs = gp(req, "messages")
+        var seqs = JsVal.of_array()
+        var i = 0
+        while i < msgs.arr_len() {
+            seqs.arr_push(gp(msgs.arr_get(i), "seq"))
+            i = i + 1
+        }
+        var model = JsVal.of_object()
+        model.set_str("provider", JsVal.of_str("mock"))
+        model.set_str("model", JsVal.of_str("m1"))
+        var res = JsVal.of_object()
+        res.set_str("title", JsVal.of_str("Auto " + js_number_to_string(msgs.arr_len().to(f64)) + " msgs"))
+        res.set_str("messageSeqs", seqs)
+        res.set_str("model", model)
+        return promise_resolve(res)
+    }
+    if op == "prov_empty" {
+        var res = JsVal.of_object()
+        res.set_str("title", JsVal.of_str("x"))
+        res.set_str("messageSeqs", JsVal.of_array())
+        return promise_resolve(res)
+    }
+    if op == "prov_bad_order" {
+        var req = args.get(0).share()
+        var msgs = gp(req, "messages")
+        var seqs = JsVal.of_array()
+        var second = msgs.arr_get(0)
+        if msgs.arr_len() > 1 { second = msgs.arr_get(1) }
+        seqs.arr_push(gp(second, "seq"))
+        seqs.arr_push(gp(msgs.arr_get(0), "seq"))
+        var res = JsVal.of_object()
+        res.set_str("title", JsVal.of_str("Bad order"))
+        res.set_str("messageSeqs", seqs)
+        return promise_resolve(res)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpCb { op: op, state: JsVal.of_undefined() })
+}
+
+fn case_1_v01_normalize_utf8_and_fold() void {
+    var c = "case_1_v01_normalize_utf8_and_fold"
+    var mb_err = ""
+    try {
+        var _t = truncate_title_utf8("title", JsVal.of_int(0))
+    } catch m {
+        mb_err = err_msg(take_thrown_val(m))
+    }
+    var mw_err = ""
+    try {
+        var _f = fallback_session_title("title", JsVal.of_float(1.5d), JsVal.of_int(10))
+    } catch m {
+        mw_err = err_msg(take_thrown_val(m))
+    }
+    var esc = char.from_codepoint(27).to(Str)
+    var bel = char.from_codepoint(7).to(Str)
+    var zwsp = char.from_codepoint(8203).to(Str)
+    var raw1 = esc.clone() + "]0;stolen" + bel + esc.clone() + "[31m  Hello\t brave\nnew" + zwsp + " world  "
+    var raw2 = "keep" + esc + "]99;tail"
+    var emoji = char.from_codepoint(128512).to(Str)
+    var emoji_trunc = fallback_session_title(emoji.clone() + emoji, JsVal.of_int(5), JsVal.of_int(5))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("cleaned", JsVal.of_str(normalize_session_title(raw1, JsVal.of_int(80))))
+    f1.set_str("unterminatedOsc", JsVal.of_str(normalize_session_title(raw2, JsVal.of_int(80))))
+    f1.set_str("wordCap", JsVal.of_str(fallback_session_title("one two three four", JsVal.of_int(3), JsVal.of_int(80))))
+    f1.set_str("cjkCap", JsVal.of_str(fallback_session_title("你好世界", JsVal.of_int(5), JsVal.of_int(7))))
+    f1.set_str("emojiBytes", JsVal.of_int(utf8_byte_len(emoji_trunc)))
+    f1.set_str("maxBytesErr", JsVal.of_str(mb_err))
+    f1.set_str("maxWordsErr", JsVal.of_str(mw_err))
+    emit_trace(c, 1, "normalize_escape_and_utf8_caps", f1)
+
+    var def = title_projection_definition()
+    var empty = call_0(gp(def.share(), "init"), JsVal.of_undefined())
+    var ev_data = JsVal.of_object()
+    ev_data.set_str("title", JsVal.of_str("Hello"))
+    var ev_seqs = JsVal.of_array()
+    ev_seqs.arr_push(session_seq(JsVal.of_int(1)))
+    ev_data.set_str("messageSeqs", ev_seqs)
+    var ev_src = JsVal.of_object()
+    ev_src.set_str("kind", JsVal.of_str("fallback"))
+    ev_data.set_str("source", ev_src)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("session/title"))
+    ev.set_str("seq", session_seq(JsVal.of_int(2)))
+    ev.set_str("time", JsVal.of_int(100))
+    ev.set_str("data", ev_data)
+    var applied = call_2(gp(def, "apply"), JsVal.of_undefined(), empty.share(), ev)
+
+    var log = JsVal.of_array()
+    var d1 = JsVal.of_object()
+    d1.set_str("title", JsVal.of_str("First"))
+    var s1 = JsVal.of_array()
+    s1.arr_push(session_seq(JsVal.of_int(0)))
+    d1.set_str("messageSeqs", s1)
+    var src1 = JsVal.of_object()
+    src1.set_str("kind", JsVal.of_str("fallback"))
+    d1.set_str("source", src1)
+    var e1 = JsVal.of_object()
+    e1.set_str("type", JsVal.of_str("session/title"))
+    e1.set_str("seq", session_seq(JsVal.of_int(1)))
+    e1.set_str("time", JsVal.of_int(10))
+    e1.set_str("data", d1)
+    log.arr_push(e1)
+
+    var d2 = JsVal.of_object()
+    d2.set_str("title", JsVal.of_str("Latest"))
+    d2.set_str("messageSeqs", JsVal.of_array())
+    var src2 = JsVal.of_object()
+    src2.set_str("kind", JsVal.of_str("user"))
+    d2.set_str("source", src2)
+    var e2 = JsVal.of_object()
+    e2.set_str("type", JsVal.of_str("session/title"))
+    e2.set_str("seq", session_seq(JsVal.of_int(3)))
+    e2.set_str("time", JsVal.of_int(30))
+    e2.set_str("data", d2)
+    log.arr_push(e2)
+
+    var folded = fold_session_title(log)
+    var f2 = JsVal.of_object()
+    f2.set_str("initNull", JsVal.of_bool(empty.tag() == TAG_NULL))
+    f2.set_str("applied", applied)
+    f2.set_str("foldTitle", gp(folded.share(), "title"))
+    f2.set_str("foldSourceKind", gp(gp(folded.share(), "source"), "kind"))
+    f2.set_str("foldEventSeq", gp(folded.share(), "eventSeq"))
+    f2.set_str("foldFrozen", JsVal.of_bool(folded.is_frozen()))
+    emit_trace(c, 2, "projection_and_fold", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_fallback_rename_and_refresh_unpin() void {
+    var c = "case_2_v02_fallback_rename_and_refresh_unpin"
+    var ctx = Context.new()
+    mount_stack(ctx)
+    var sessions = gp(ctx.js_val.share(), "sessions")
+    var session = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str(session_id("s-fb")))
+    var turn = JsVal.of_object()
+    turn.set_str("turn", JsVal.of_int(1))
+    var _ts = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("turn/start"), turn)
+    var m1 = append_user(session.share(), "  Build\nlog-backed session titles please  ")
+    settle()
+    var svc = gp(ctx.js_val.share(), "sessionTitle")
+    var fb = call_1(gp(svc.share(), "get"), svc.share(), session.share())
+
+    var esc = char.from_codepoint(27).to(Str)
+    var zwsp = char.from_codepoint(8203).to(Str)
+    var inv_name = ""
+    try {
+        var _r = call_2(gp(svc.share(), "rename"), svc.share(), session.share(), JsVal.of_str(esc + "[31m   " + zwsp))
+    } catch m {
+        inv_name = err_name(take_thrown_val(m))
+    }
+    var renamed = call_2(gp(svc.share(), "rename"), svc.share(), session.share(), JsVal.of_str("  Pinned\nTitle  "))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("fbTitle", gp(fb.share(), "title"))
+    f1.set_str("fbSeqs", gp(fb.share(), "messageSeqs"))
+    f1.set_str("fbKind", gp(gp(fb, "source"), "kind"))
+    f1.set_str("m1Seq", gp(m1, "seq"))
+    f1.set_str("invalidName", JsVal.of_str(inv_name))
+    f1.set_str("invalidMatchesClass", JsVal.of_bool(inv_name == "SessionTitleInvalidError"))
+    f1.set_str("renamedTitle", gp(renamed.share(), "title"))
+    f1.set_str("renamedKind", gp(gp(renamed.share(), "source"), "kind"))
+    f1.set_str("renamedSeqs", gp(renamed, "messageSeqs"))
+    emit_trace(c, 1, "fallback_and_rename_pin", f1)
+
+    var m2 = append_user(session.share(), "Second prompt should stay pinned")
+    settle()
+    var still = call_1(gp(svc.share(), "get"), svc.share(), session.share())
+    var unpinned = await_val(call_1(gp(svc.share(), "refresh"), svc, session))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("secondMsgSeq", gp(m2, "seq"))
+    f2.set_str("stillPinnedTitle", gp(still.share(), "title"))
+    f2.set_str("stillPinnedKind", gp(gp(still, "source"), "kind"))
+    f2.set_str("unpinnedTitle", gp(unpinned.share(), "title"))
+    f2.set_str("unpinnedKind", gp(gp(unpinned.share(), "source"), "kind"))
+    f2.set_str("unpinnedSeqs", gp(unpinned, "messageSeqs"))
+    emit_trace(c, 2, "pin_persists_until_refresh_unpin", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_provider_registration_and_validation() void {
+    var c = "case_3_v03_provider_registration_and_validation"
+    var ctx = Context.new()
+    mount_stack(ctx)
+    var svc = gp(ctx.js_val.share(), "sessionTitle")
+
+    var pa = JsVal.of_object()
+    pa.set_str("id", JsVal.of_str(session_title_provider_id("prov-a")))
+    pa.set_str("automatic", JsVal.of_str("all-prompts"))
+    pa.set_str("generate", mk_cb("prov_auto"))
+    var disp1 = call_1(gp(svc.share(), "register"), svc.share(), pa)
+
+    var pb = JsVal.of_object()
+    pb.set_str("id", JsVal.of_str(session_title_provider_id("prov-b")))
+    pb.set_str("automatic", JsVal.of_str("first-prompt"))
+    pb.set_str("generate", mk_cb("prov_empty"))
+    var dup_err = ""
+    try {
+        var _d = call_1(gp(svc.share(), "register"), svc.share(), pb)
+    } catch m {
+        dup_err = err_msg(take_thrown_val(m))
+    }
+
+    var sessions = gp(ctx.js_val.share(), "sessions")
+    var session = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str(session_id("s-prov")))
+    var turn = JsVal.of_object()
+    turn.set_str("turn", JsVal.of_int(1))
+    var _ts = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("turn/start"), turn)
+    var m1 = append_user(session.share(), "Alpha prompt")
+    var rh_cfg = JsVal.of_object()
+    rh_cfg.set_str("provider", JsVal.of_str("mock"))
+    rh_cfg.set_str("model", JsVal.of_str("m1"))
+    var rh_hdr = JsVal.of_object()
+    rh_hdr.set_str("config", rh_cfg)
+    var rh_data = JsVal.of_object()
+    rh_data.set_str("header", rh_hdr)
+    rh_data.set_str("reason", JsVal.of_str("initial"))
+    var _rh = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("request/header"), rh_data)
+    settle()
+    settle()
+    var accepted = call_1(gp(svc.share(), "get"), svc.share(), session.share())
+    var _pin = call_2(gp(svc.share(), "rename"), svc.share(), session.share(), JsVal.of_str("Pinned By User"))
+    var _mpin = append_user(session.share(), "Ignore while pinned")
+    var rh_cfg2 = JsVal.of_object()
+    rh_cfg2.set_str("provider", JsVal.of_str("mock"))
+    rh_cfg2.set_str("model", JsVal.of_str("m1"))
+    var rh_hdr2 = JsVal.of_object()
+    rh_hdr2.set_str("config", rh_cfg2)
+    var rh_data2 = JsVal.of_object()
+    rh_data2.set_str("header", rh_hdr2)
+    rh_data2.set_str("reason", JsVal.of_str("retry"))
+    var _rh2 = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("request/header"), rh_data2)
+    settle()
+    settle()
+    var still_pinned = call_1(gp(svc.share(), "get"), svc.share(), session.share())
+    var _dd1 = await_val(call_0(disp1, JsVal.of_undefined()))
+
+    var asrc = gp(accepted.share(), "source")
+    var f1 = JsVal.of_object()
+    f1.set_str("dupErr", JsVal.of_str(dup_err))
+    f1.set_str("acceptedTitle", gp(accepted.share(), "title"))
+    f1.set_str("acceptedKind", gp(asrc.share(), "kind"))
+    f1.set_str("acceptedProvider", gp(asrc.share(), "provider"))
+    f1.set_str("acceptedModel", gp(gp(asrc, "model"), "model"))
+    f1.set_str("acceptedSeqs", gp(accepted, "messageSeqs"))
+    f1.set_str("m1Seq", gp(m1, "seq"))
+    f1.set_str("stillPinnedTitle", gp(still_pinned.share(), "title"))
+    f1.set_str("stillPinnedKind", gp(gp(still_pinned, "source"), "kind"))
+    emit_trace(c, 1, "provider_dup_and_auto_schedule", f1)
+
+    var pbad = JsVal.of_object()
+    pbad.set_str("id", JsVal.of_str(session_title_provider_id("prov-bad")))
+    pbad.set_str("automatic", JsVal.of_str("all-prompts"))
+    pbad.set_str("generate", mk_cb("prov_bad_order"))
+    var disp_bad = call_1(gp(svc.share(), "register"), svc.share(), pbad)
+    var _m2 = append_user(session.share(), "Beta prompt")
+    var pr = call_1(gp(svc.share(), "refresh"), svc.share(), session.share())
+    settle()
+    var bad_msg = ""
+    if promise_state(pr.share()) == PROMISE_REJECTED {
+        bad_msg = err_msg(promise_reason(pr))
+    }
+    var _dd2 = await_val(call_0(disp_bad, JsVal.of_undefined()))
+    var unchanged = call_1(gp(svc.share(), "get"), svc, session)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("badOrderMsg", JsVal.of_str(bad_msg))
+    f2.set_str("titleUnchanged", gp(unchanged, "title"))
+    emit_trace(c, 2, "provider_rejects_out_of_order_seqs", f2)
+    var _fd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_config_abort_and_disposal() void {
+    var c = "case_4_v04_config_abort_and_disposal"
+    var bad_cfg = JsVal.of_object()
+    bad_cfg.set_str("fallbackMaxWords", JsVal.of_int(5))
+    bad_cfg.set_str("fallbackMaxBytes", JsVal.of_int(90))
+    bad_cfg.set_str("maxTitleBytes", JsVal.of_int(80))
+    var cfg_err = ""
+    try {
+        var _bad = SessionTitleService.create(Context.new(), bad_cfg)
+    } catch m {
+        cfg_err = err_msg(take_thrown_val(m))
+    }
+
+    var ctx = Context.new()
+    mount_stack(ctx)
+    var sessions = gp(ctx.js_val.share(), "sessions")
+    var session = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str(session_id("s-abort")))
+    var turn = JsVal.of_object()
+    turn.set_str("turn", JsVal.of_int(1))
+    var _ts = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("turn/start"), turn)
+    var _m1 = append_user(session.share(), "Abortable title prompt")
+
+    var ac = create_abort_controller()
+    var _ab = call_1(gp(ac.share(), "abort"), ac.share(), new_error_with_stack("caller cancelled", ""))
+    var svc = gp(ctx.js_val.share(), "sessionTitle")
+    var pr = call_2(gp(svc.share(), "refresh"), svc.share(), session.share(), gp(ac, "signal"))
+    settle()
+    var abort_err = ""
+    if promise_state(pr.share()) == PROMISE_REJECTED {
+        abort_err = err_msg(promise_reason(pr))
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("cfgErr", JsVal.of_str(cfg_err))
+    f1.set_str("abortErr", JsVal.of_str(abort_err))
+    emit_trace(c, 1, "config_and_pre_aborted_refresh", f1)
+
+    var _fd = ctx.fiber().dispose()
+    settle()
+    var disposed_err = ""
+    try {
+        var _rn = call_2(gp(svc.share(), "rename"), svc, session, JsVal.of_str("After dispose"))
+    } catch m {
+        disposed_err = err_msg(take_thrown_val(m))
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("disposedErr", JsVal.of_str(disposed_err))
+    emit_trace(c, 2, "service_disposed_rejects_rename", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_normalize_utf8_and_fold()
+    case_2_v02_fallback_rename_and_refresh_unpin()
+    case_3_v03_provider_registration_and_validation()
+    case_4_v04_config_abort_and_disposal()
+    print("ALL_SPEC_PASS|4")
+}

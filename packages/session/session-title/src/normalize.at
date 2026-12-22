@@ -1,0 +1,275 @@
+// Pure Auto `@deepseek-ai/dsh-session-title/normalize` mirrored from
+// `packages/session/session-title/src/normalize.ts`
+// (blob 2891765704bd27f1be560c9d1c4990f17ebf5d43) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsVal
+use cordis.index.throw_plain_error
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_INT int = 3
+const TAG_FLOAT int = 13
+
+fn nm_is_positive_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() > 0
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f <= 0.0d || f > 9007199254740991.0d {
+            return false
+        }
+        return f.to(i64).to(f64) == f
+    }
+    return false
+}
+
+fn nm_to_pos_int(name Str, v JsVal) i64 {
+    if !(nm_is_positive_int(v.share())) {
+        throw_plain_error("Error", name + " must be a positive integer")
+    }
+    if v.tag() == TAG_INT {
+        return v.as_int().to(i64)
+    }
+    return v.as_f64().to(i64)
+}
+
+fn nm_is_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 160 || cp == 5760 || (cp >= 8192 && cp <= 8202) || cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288 || cp == 65279
+}
+
+fn nm_is_control_char(cp int) bool {
+    return (cp >= 0 && cp <= 8) || cp == 11 || cp == 12 || (cp >= 14 && cp <= 31) || (cp >= 127 && cp <= 159)
+}
+
+fn nm_is_directional_control(cp int) bool {
+    return cp == 8203 || cp == 8206 || cp == 8207 || (cp >= 8234 && cp <= 8238) || (cp >= 8288 && cp <= 8292) || (cp >= 8294 && cp <= 8303) || cp == 65279
+}
+
+/// Strip OSC escape sequences (`\x1B]` / `\x9D` through `\x07`, `\x1B\\`, or end-of-string).
+fn nm_strip_osc(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        var is_osc = cp == 157 || (cp == 27 && i + 1 < n && s.char_at(i + 1).to_codepoint() == 93)
+        if is_osc {
+            if cp == 27 {
+                i = i + 2
+            } else {
+                i = i + 1
+            }
+            while i < n {
+                var c2 = s.char_at(i).to_codepoint()
+                if c2 == 7 {
+                    i = i + 1
+                    break
+                }
+                if c2 == 27 && i + 1 < n && s.char_at(i + 1).to_codepoint() == 92 {
+                    i = i + 2
+                    break
+                }
+                i = i + 1
+            }
+        } else {
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/// Strip CSI escape sequences (`(?:\x1B\[|\x9B)[0-?]*[ -/]*[@-~]`).
+fn nm_strip_csi(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        var is_csi = cp == 155 || (cp == 27 && i + 1 < n && s.char_at(i + 1).to_codepoint() == 91)
+        if is_csi {
+            var j = i + 1
+            if cp == 27 { j = i + 2 }
+            while j < n {
+                var pcp = s.char_at(j).to_codepoint()
+                if pcp >= 48 && pcp <= 63 {
+                    j = j + 1
+                } else {
+                    break
+                }
+            }
+            while j < n {
+                var icp = s.char_at(j).to_codepoint()
+                if icp >= 32 && icp <= 47 {
+                    j = j + 1
+                } else {
+                    break
+                }
+            }
+            if j < n {
+                var fcp = s.char_at(j).to_codepoint()
+                if fcp >= 64 && fcp <= 126 {
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        out = out + char.from_codepoint(cp).to(Str)
+        i = i + 1
+    }
+    return out
+}
+
+/// Strip two-byte ESC control sequences (`\x1B[@-_]`).
+fn nm_strip_esc(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 27 && i + 1 < n {
+            var c2 = s.char_at(i + 1).to_codepoint()
+            if c2 >= 64 && c2 <= 95 {
+                i = i + 2
+                continue
+            }
+        }
+        out = out + char.from_codepoint(cp).to(Str)
+        i = i + 1
+    }
+    return out
+}
+
+fn nm_strip_controls(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if !(nm_is_control_char(cp)) {
+            out = out + char.from_codepoint(cp).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn nm_strip_directional(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if !(nm_is_directional_control(cp)) {
+            out = out + char.from_codepoint(cp).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn nm_collapse_ws_trim(s Str) Str {
+    var out = ""
+    var in_ws = true
+    var pending_space = false
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if nm_is_ws(cp) {
+            if !in_ws {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out = out + " "
+                pending_space = false
+            }
+            out = out + char.from_codepoint(cp).to(Str)
+            in_ws = false
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn nm_trim_end(s Str) Str {
+    var stop = s.len()
+    while stop > 0 && nm_is_ws(s.char_at(stop - 1).to_codepoint()) {
+        stop = stop - 1
+    }
+    return s.slice(0, stop).to(Str)
+}
+
+/// Remove controls and produce one trimmed, whitespace-normalized line.
+fn nm_clean_title_text(input Str) Str {
+    var s = nm_strip_osc(input)
+    s = nm_strip_csi(s)
+    s = nm_strip_esc(s)
+    s = nm_strip_controls(s)
+    s = nm_strip_directional(s)
+    return nm_collapse_ws_trim(s)
+}
+
+fn nm_utf8_byte_len_cp(cp int) int {
+    if cp <= 127 { return 1 }
+    if cp <= 2047 { return 2 }
+    if cp <= 65535 { return 3 }
+    return 4
+}
+
+/// Truncate a string to a UTF-8 byte budget without splitting a Unicode scalar (`truncateTitleUtf8`).
+pub fn truncate_title_utf8(input Str, max_bytes JsVal) Str {
+    var budget i64 = nm_to_pos_int("maxBytes", max_bytes)
+    var used i64 = 0i64
+    var out = ""
+    var i = 0
+    var n = input.len()
+    while i < n {
+        var cp = input.char_at(i).to_codepoint()
+        var bytes i64 = nm_utf8_byte_len_cp(cp).to(i64)
+        if used + bytes > budget {
+            break
+        }
+        out = out + char.from_codepoint(cp).to(Str)
+        used = used + bytes
+        i = i + 1
+    }
+    return out
+}
+
+/// Normalize one accepted session title and enforce its UTF-8 byte budget (`normalizeSessionTitle`).
+pub fn normalize_session_title(input Str, max_bytes JsVal) Str {
+    var cleaned = nm_clean_title_text(input)
+    var trunc = truncate_title_utf8(cleaned, max_bytes)
+    return nm_trim_end(trunc)
+}
+
+/// Derive the deterministic first-prompt fallback (`fallbackSessionTitle`).
+pub fn fallback_session_title(input Str, max_words JsVal, max_bytes JsVal) Str {
+    var word_cap i64 = nm_to_pos_int("maxWords", max_words)
+    var cleaned = nm_clean_title_text(input)
+    var words_out = ""
+    var word_count i64 = 0i64
+    var i = 0
+    var n = cleaned.len()
+    while i < n && word_count < word_cap {
+        while i < n && cleaned.char_at(i).to_codepoint() == 32 {
+            i = i + 1
+        }
+        var start = i
+        while i < n && cleaned.char_at(i).to_codepoint() != 32 {
+            i = i + 1
+        }
+        if i > start {
+            if word_count > 0i64 {
+                words_out = words_out + " "
+            }
+            words_out = words_out + cleaned.slice(start, i).to(Str)
+            word_count = word_count + 1i64
+        }
+    }
+    var trunc = truncate_title_utf8(words_out, max_bytes)
+    return nm_trim_end(trunc)
+}
