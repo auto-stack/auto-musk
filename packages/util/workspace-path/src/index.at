@@ -1,0 +1,391 @@
+// Pure Auto `@deepseek-ai/dsh-util-workspace-path` mirrored from
+// `packages/util/workspace-path/src/index.ts`
+// (blob 61f39e6a29f8067c90bdf7fc2c9a6ba3451f049d) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use file_address.encode_uri_component_str
+
+pub use file_address.FileAddress
+pub use file_address.absolute_file_address
+pub use file_address.parse_file_address
+pub use file_address.parse_file_address_js
+pub use file_address.session_file_address
+
+pub type PathParts {
+    pub directory Str
+    pub name Str
+}
+
+fn utf16_to_str(units List<int>) Str {
+    var out = ""
+    var n = units.len()
+    var i = 0
+    while i < n {
+        var u = units.get(i)
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < n {
+            var lo = units.get(i + 1)
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                var cp = 65536 + (u - 0xD800) * 1024 + (lo - 0xDC00)
+                out = out + char.from_codepoint(cp).to(Str)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xD800 && u <= 0xDFFF {
+            out = out + char.from_codepoint(0xFFFD).to(Str)
+        } else {
+            out = out + char.from_codepoint(u).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn slice_u16(units List<int>, start int, end int) Str {
+    var out = List<int>.new()
+    var i = start
+    while i < end {
+        out.push(units.get(i))
+        i = i + 1
+    }
+    return utf16_to_str(out)
+}
+
+fn is_sep(c int) bool {
+    return c == 47 || c == 92
+}
+
+fn is_windows_style_units(u List<int>) bool {
+    if u.len() >= 3 {
+        var c0 = u.get(0)
+        var is_alpha = (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)
+        if is_alpha && u.get(1) == 58 && is_sep(u.get(2)) {
+            return true
+        }
+    }
+    if u.len() >= 2 && u.get(0) == 92 && u.get(1) == 92 {
+        return true
+    }
+    return false
+}
+
+fn trim_trailing_seps(s Str) Str {
+    var u = str_to_utf16(s)
+    var end = u.len()
+    while end > 0 && is_sep(u.get(end - 1)) {
+        end = end - 1
+    }
+    return slice_u16(u, 0, end)
+}
+
+fn replace_backslashes(s Str) Str {
+    var u = str_to_utf16(s)
+    var out = List<int>.new()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c == 92 {
+            out.push(47)
+        } else {
+            out.push(c)
+        }
+        i = i + 1
+    }
+    return utf16_to_str(out)
+}
+
+fn starts_with_str(s Str, prefix Str) bool {
+    var su = str_to_utf16(s)
+    var pu = str_to_utf16(prefix)
+    if su.len() < pu.len() {
+        return false
+    }
+    var i = 0
+    while i < pu.len() {
+        if su.get(i) != pu.get(i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Whether a path is absolute in POSIX, Windows drive, or UNC spelling.
+pub fn is_absolute_workspace_path(path Str) bool {
+    var u = str_to_utf16(path)
+    if u.len() > 0 && u.get(0) == 47 {
+        return true
+    }
+    return is_windows_style_units(u)
+}
+
+/// Resolve a Workspace-relative path against an optional `cwd`.
+pub fn resolve_workspace_path(cwd Str, has_cwd bool, path Str) Str {
+    if is_absolute_workspace_path(path.clone()) {
+        return path
+    }
+    if !has_cwd || cwd.len() == 0 {
+        return path
+    }
+    var cwd_u = str_to_utf16(cwd.clone())
+    var has_bs = false
+    var k = 0
+    while k < cwd_u.len() {
+        if cwd_u.get(k) == 92 {
+            has_bs = true
+            break
+        }
+        k = k + 1
+    }
+    var sep = "/"
+    if is_windows_style_units(cwd_u) && has_bs {
+        sep = "\\"
+    }
+    var base = trim_trailing_seps(cwd)
+    // path.replace(/^(?:\.?[/\\])+/, '')
+    var pu = str_to_utf16(path)
+    var start = 0
+    while start < pu.len() {
+        var c = pu.get(start)
+        if is_sep(c) {
+            start = start + 1
+        } else if c == 46 && start + 1 < pu.len() && is_sep(pu.get(start + 1)) {
+            start = start + 2
+        } else {
+            break
+        }
+    }
+    var rel = slice_u16(pu, start, pu.len())
+    return base + sep + rel
+}
+
+/// Abbreviate a POSIX home directory for display.
+pub fn abbreviate_home_path(path Str, home Str, has_home bool) Str {
+    if !has_home || home.len() == 0 {
+        return path
+    }
+    if is_windows_style_units(str_to_utf16(path.clone())) || is_windows_style_units(str_to_utf16(home.clone())) {
+        return path
+    }
+    var hu = str_to_utf16(home)
+    var h_end = hu.len()
+    while h_end > 0 && hu.get(h_end - 1) == 47 {
+        h_end = h_end - 1
+    }
+    var root = slice_u16(hu, 0, h_end)
+    if root.len() == 0 || root == "/" {
+        return path
+    }
+    var pu = str_to_utf16(path.clone())
+    var p_end = pu.len()
+    while p_end > 0 && pu.get(p_end - 1) == 47 {
+        p_end = p_end - 1
+    }
+    var p_trimmed = slice_u16(pu, 0, p_end)
+    if p_trimmed == root {
+        return "~"
+    }
+    var root_slash = root.clone() + "/"
+    if starts_with_str(path.clone(), root_slash) {
+        return "~" + slice_u16(str_to_utf16(path), str_to_utf16(root).len(), str_to_utf16(path).len())
+    }
+    return path
+}
+
+/// Read the final non-empty segment of a Workspace path for display.
+pub fn workspace_title_of(path Str) Str {
+    var trimmed = trim_trailing_seps(path)
+    var u = str_to_utf16(trimmed)
+    var sep = -1
+    var i = 0
+    while i < u.len() {
+        if is_sep(u.get(i)) {
+            sep = i
+        }
+        i = i + 1
+    }
+    return slice_u16(u, sep + 1, u.len())
+}
+
+/// Split a path into directory prefix (including last separator) and final segment.
+pub fn path_parts_of(path Str) PathParts {
+    var trimmed = trim_trailing_seps(path.clone())
+    if trimmed.len() == 0 {
+        return PathParts { directory: "", name: path }
+    }
+    var u = str_to_utf16(trimmed)
+    var sep = -1
+    var i = 0
+    while i < u.len() {
+        if is_sep(u.get(i)) {
+            sep = i
+        }
+        i = i + 1
+    }
+    var cut = sep + 1
+    return PathParts {
+        directory: slice_u16(u, 0, cut),
+        name: slice_u16(u, cut, u.len())
+    }
+}
+
+/// Build the `dsh-resource://file/session/…` address for a path in a Session.
+pub fn file_address_for(session_id Str, cwd Str, has_cwd bool, path Str) Str {
+    var norm = replace_backslashes(path)
+    if !is_absolute_workspace_path(norm.clone()) {
+        return session_file_address(session_id, norm)
+    }
+    var root = ""
+    if has_cwd {
+        var r_norm = replace_backslashes(cwd)
+        var ru = str_to_utf16(r_norm)
+        var r_end = ru.len()
+        while r_end > 0 && ru.get(r_end - 1) == 47 {
+            r_end = r_end - 1
+        }
+        root = slice_u16(ru, 0, r_end)
+    }
+    if root.len() > 0 && norm == root {
+        return session_file_address(session_id, "")
+    }
+    if root.len() > 0 && starts_with_str(norm.clone(), root.clone() + "/") {
+        var nu = str_to_utf16(norm)
+        var r_len = str_to_utf16(root).len()
+        return session_file_address(session_id, slice_u16(nu, r_len + 1, nu.len()))
+    }
+    return session_file_address(session_id, norm)
+}
+
+/// Strip the workspace root from a workspace-rooted absolute path (display only).
+pub fn relativize_to_cwd(text Str, cwd Str, has_cwd bool) Str {
+    if !has_cwd || cwd.len() == 0 {
+        return text
+    }
+    var root = trim_trailing_seps(cwd)
+    if starts_with_str(text.clone(), root.clone() + "/") || starts_with_str(text.clone(), root.clone() + "\\") {
+        var tu = str_to_utf16(text)
+        var r_len = str_to_utf16(root).len()
+        return slice_u16(tu, r_len + 1, tu.len())
+    }
+    return text
+}
+
+fn to_lower_ascii(s Str) Str {
+    var u = str_to_utf16(s)
+    var out = List<int>.new()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c >= 65 && c <= 90 {
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+        i = i + 1
+    }
+    return utf16_to_str(out)
+}
+
+/// Address a decoded absolute file path through the authenticated file route.
+pub fn file_media_url(base Str, path Str) JsVal {
+    var is_http = starts_with_str(base.clone(), "http:") || starts_with_str(base.clone(), "https:")
+    var is_app = starts_with_str(base.clone(), "dsh-app://app/")
+    if !is_http && !is_app {
+        return JsVal.of_undefined()
+    }
+    if !is_absolute_workspace_path(path.clone()) {
+        return JsVal.of_undefined()
+    }
+    var pu = str_to_utf16(path.clone())
+    if pu.len() >= 2 && is_sep(pu.get(0)) && is_sep(pu.get(1)) {
+        return JsVal.of_undefined()
+    }
+    var i = 0
+    while i < pu.len() {
+        var c = pu.get(i)
+        if c <= 0x1F || c == 0x7F {
+            return JsVal.of_undefined()
+        }
+        i = i + 1
+    }
+    var query = "api/file?path=" + encode_uri_component_str(path, false)
+    if is_app {
+        var bu = str_to_utf16(base)
+        var end = bu.len()
+        var qi = 14
+        while qi < bu.len() {
+            var ch = bu.get(qi)
+            if ch == 63 || ch == 35 {
+                end = qi
+                break
+            }
+            qi = qi + 1
+        }
+        var last_slash = 13
+        var si = 14
+        while si < end {
+            if bu.get(si) == 47 {
+                last_slash = si
+            }
+            si = si + 1
+        }
+        return JsVal.of_str(slice_u16(bu, 0, last_slash + 1) + query)
+    }
+    // http(s): resolve relative to base directory (normalizing scheme/host lowercase and default port)
+    var bu = str_to_utf16(base)
+    var scheme_end = 5
+    var scheme = "http"
+    if starts_with_str(base.clone(), "https:") {
+        scheme_end = 6
+        scheme = "https"
+    }
+    var after = scheme_end
+    while after < bu.len() && bu.get(after) == 47 {
+        after = after + 1
+    }
+    var auth_end = after
+    while auth_end < bu.len() {
+        var ch = bu.get(auth_end)
+        if ch == 47 || ch == 63 || ch == 35 {
+            break
+        }
+        auth_end = auth_end + 1
+    }
+    var authority = to_lower_ascii(slice_u16(bu, after, auth_end))
+    if scheme == "https" && starts_with_str(authority.clone(), "") {
+        var au = str_to_utf16(authority.clone())
+        if au.len() >= 4 && au.get(au.len() - 4) == 58 && au.get(au.len() - 3) == 52 && au.get(au.len() - 2) == 52 && au.get(au.len() - 1) == 51 {
+            authority = slice_u16(au, 0, au.len() - 4)
+        }
+    }
+    if scheme == "http" {
+        var au = str_to_utf16(authority.clone())
+        if au.len() >= 3 && au.get(au.len() - 3) == 58 && au.get(au.len() - 2) == 56 && au.get(au.len() - 1) == 48 {
+            authority = slice_u16(au, 0, au.len() - 3)
+        }
+    }
+    var path_end = auth_end
+    while path_end < bu.len() {
+        var ch = bu.get(path_end)
+        if ch == 63 || ch == 35 {
+            break
+        }
+        path_end = path_end + 1
+    }
+    var dir = "/"
+    if path_end > auth_end {
+        var last_sl = -1
+        var pi = auth_end
+        while pi < path_end {
+            if bu.get(pi) == 47 {
+                last_sl = pi
+            }
+            pi = pi + 1
+        }
+        if last_sl >= auth_end {
+            dir = slice_u16(bu, auth_end, last_sl + 1)
+        }
+    }
+    return JsVal.of_str(scheme + "://" + authority + dir + query)
+}
