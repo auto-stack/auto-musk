@@ -1,6 +1,6 @@
 # PLAN-082: `@deepseek-ai/dsh-subprocess`（子进程服务接缝、错误分类、环境净化与控制通道）
 
-- 状态：实施中
+- 状态：已完成
 - 阶段：R4-G · 网络代理与会话增强
 - 上游基线：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - 整包闭合：`4/4`（`packages/subprocess/subprocess/src/{types,error,control,index}.ts`，`scc_deferred_sources = []`）
