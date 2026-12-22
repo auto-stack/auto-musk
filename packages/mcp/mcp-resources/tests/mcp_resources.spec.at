@@ -1,0 +1,441 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-mcp-resources` (PLAN-087).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_mcp_resources.index.McpResourceRuntime
+use dsh_mcp_resources.index.render_resource_result
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn t_call_0(target JsVal, method Str) JsVal {
+    var fn_v = t_gp(target.share(), method)
+    return proxy_apply(fn_v, target, List<JsVal>.new())
+}
+
+fn t_call_1(target JsVal, method Str, a0 JsVal) JsVal {
+    var fn_v = t_gp(target.share(), method)
+    var args = List<JsVal>.new()
+    args.push(a0)
+    return proxy_apply(fn_v, target, args)
+}
+
+fn t_call_2(target JsVal, method Str, a0 JsVal, a1 JsVal) JsVal {
+    var fn_v = t_gp(target.share(), method)
+    var args = List<JsVal>.new()
+    args.push(a0)
+    args.push(a1)
+    return proxy_apply(fn_v, target, args)
+}
+
+fn t_jbool(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn t_jstr(s Str) Str {
+    return js_json_stringify(JsVal.of_str(s))
+}
+
+fn t_emit(case_id Str, step int, op Str, fields Str) void {
+    print("TRACE|{\"case\":" + t_jstr(case_id) + ",\"step\":" + step.to(Str) + ",\"op\":" + t_jstr(op) + "," + fields + "}")
+}
+
+fn t_err_msg(m Str) Str {
+    var ev = take_thrown_val(m.clone())
+    var mv = t_gp(ev, "message")
+    if mv.tag() == TAG_STR {
+        return mv.as_str()
+    }
+    return m
+}
+
+fn t_has(hay Str, needle Str) bool {
+    var hlen = hay.len()
+    var nlen = needle.len()
+    if nlen == 0 { return true }
+    var i = 0
+    while i + nlen <= hlen {
+        if hay.slice(i, i + nlen) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn t_mock_effect(state JsVal, fn_v JsVal) JsVal {
+    var is_err = false
+    var thrown = JsVal.of_undefined()
+    var disposers = JsVal.of_array()
+    try {
+        var res = proxy_apply(fn_v, JsVal.of_undefined(), List<JsVal>.new())
+        var iter_obj = res.share()
+        var sym_fn = proxy_get(res.share(), JsKey.sym(sym_iterator()), res.share())
+        if sym_fn.tag() != TAG_UNDEFINED {
+            iter_obj = proxy_apply(sym_fn, res.share(), List<JsVal>.new())
+        }
+        var next_fn = t_gp(iter_obj.share(), "next")
+        if next_fn.tag() != TAG_UNDEFINED {
+            var loop_on = true
+            while loop_on {
+                var ir = proxy_apply(next_fn.share(), iter_obj.share(), List<JsVal>.new())
+                var done_f bool = t_gp(ir.share(), "done").is_falsy()
+                if !done_f {
+                    loop_on = false
+                } else {
+                    disposers.arr_push(t_gp(ir, "value"))
+                }
+            }
+        } else {
+            disposers.arr_push(res)
+        }
+    } catch m {
+        is_err = true
+        thrown = take_thrown_val(m)
+    }
+    if is_err {
+        var i = disposers.arr_len() - 1
+        while i >= 0 {
+            var df = disposers.arr_get(i)
+            if df.tag() != TAG_UNDEFINED {
+                var _d = proxy_apply(df, JsVal.of_undefined(), List<JsVal>.new())
+            }
+            i = i - 1
+        }
+        var ev_msg = t_gp(thrown, "message").as_str()
+        throw_plain_error("Error", ev_msg)
+    }
+    return register_js_function("disposeEffect", 0, false, JsVal.of_undefined(), TMockCb { op: "run_disposers", state: disposers })
+}
+
+type TMockCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "noop" {
+            return JsVal.of_undefined()
+        }
+        if .op == "effect" {
+            return t_mock_effect(.state.share(), t_arg(args, 0))
+        }
+        if .op == "run_disposers" {
+            var i = .state.arr_len() - 1
+            while i >= 0 {
+                var df = .state.arr_get(i)
+                if df.tag() != TAG_UNDEFINED {
+                    var _d = proxy_apply(df, JsVal.of_undefined(), List<JsVal>.new())
+                }
+                i = i - 1
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "tools_register" {
+            var tool_def = t_arg(args, 0)
+            var tname = t_gp(tool_def.share(), "name").as_str()
+            var fail_at = t_gp(.state.share(), "failAt")
+            if fail_at.tag() == TAG_STR && fail_at.as_str() == tname {
+                throw_plain_error("Error", "register failed at " + tname)
+            }
+            var map = t_gp(.state.share(), "tools")
+            map.set_str(tname.clone(), tool_def)
+            var rm_st = JsVal.of_object()
+            rm_st.set_str("map", map)
+            rm_st.set_str("name", JsVal.of_str(tname))
+            return register_js_function("rmTool", 0, false, JsVal.of_undefined(), TMockCb { op: "rm_tool", state: rm_st })
+        }
+        if .op == "rm_tool" {
+            var map = t_gp(.state.share(), "map")
+            var nm = t_gp(.state, "name").as_str()
+            var _del = map.delete_own(JsKey.str(nm))
+            return JsVal.of_undefined()
+        }
+        if .op == "inject" {
+            var cb = t_arg(args, 1)
+            var inner = t_gp(.state.share(), "inner")
+            var ia = List<JsVal>.new()
+            ia.push(inner)
+            return proxy_apply(cb, JsVal.of_undefined(), ia)
+        }
+        if .op == "get_order" {
+            return JsVal.of_int(42)
+        }
+        if .op == "section" {
+            .state.set_str("section", t_arg(args, 0))
+            return JsVal.of_undefined()
+        }
+        if .op == "provider_req" {
+            var reqs = t_gp(.state.share(), "reqs")
+            var entry = JsVal.of_object()
+            entry.set_str("tag", t_gp(.state.share(), "tag"))
+            entry.set_str("req", t_arg(args, 0))
+            reqs.arr_push(entry)
+            var res = JsVal.of_object()
+            res.set_str("from", t_gp(.state, "tag"))
+            res.set_str("req", t_arg(args, 0))
+            return res
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TMockCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn t_make_mock_ctx(fail_at JsVal) JsVal {
+    var st = JsVal.of_object()
+    var tools_map = JsVal.of_object()
+    st.set_str("tools", tools_map.share())
+    st.set_str("failAt", fail_at)
+
+    var tools_svc = JsVal.of_object()
+    tools_svc.set_str("register", register_js_function("register", 1, false, JsVal.of_undefined(), TMockCb { op: "tools_register", state: st.share() }))
+
+    var sp_st = JsVal.of_object()
+    var sp = JsVal.of_object()
+    sp.set_str("getSectionOrder", register_js_function("getSectionOrder", 1, false, JsVal.of_undefined(), TMockCb { op: "get_order", state: JsVal.of_undefined() }))
+    sp.set_str("section", register_js_function("section", 1, false, JsVal.of_undefined(), TMockCb { op: "section", state: sp_st.share() }))
+
+    var inner = JsVal.of_object()
+    inner.set_str("systemPrompt", sp)
+    st.set_str("inner", inner)
+
+    var refl = JsVal.of_object()
+    refl.set_str("provide", register_js_function("provide", 3, false, JsVal.of_undefined(), TMockCb { op: "noop", state: JsVal.of_undefined() }))
+    var ctx = JsVal.of_object()
+    ctx.set_str("reflect", refl)
+    ctx.set_str("tools", tools_svc)
+    ctx.set_str("effect", register_js_function("effect", 2, false, JsVal.of_undefined(), TMockCb { op: "effect", state: st.share() }))
+    ctx.set_str("inject", register_js_function("inject", 2, false, JsVal.of_undefined(), TMockCb { op: "inject", state: st.share() }))
+
+    var wrap = JsVal.of_object()
+    wrap.set_str("ctx", ctx)
+    wrap.set_str("toolsMap", tools_map)
+    wrap.set_str("spState", sp_st)
+    return wrap
+}
+
+fn t_make_provider(tag Str, reqs JsVal) JsVal {
+    var pst = JsVal.of_object()
+    pst.set_str("tag", JsVal.of_str(tag))
+    pst.set_str("reqs", reqs)
+    var p = JsVal.of_object()
+    p.set_str("request", register_js_function("request", 2, false, JsVal.of_undefined(), TMockCb { op: "provider_req", state: pst }))
+    return p
+}
+
+fn t_tool_names_csv(tools_map JsVal) Str {
+    var ks = tools_map.own_enumerable_string_keys()
+    var has_l = tools_map.has_own(JsKey.str("list_mcp_resources"))
+    var has_t = tools_map.has_own(JsKey.str("list_mcp_resource_templates"))
+    var has_r = tools_map.has_own(JsKey.str("read_mcp_resource"))
+    return ks.len().to(Str) + ":" + t_jbool(has_l) + ":" + t_jbool(has_t) + ":" + t_jbool(has_r)
+}
+
+fn t_exec_tool(tools_map JsVal, name Str, args JsVal, exec JsVal) JsVal {
+    var td = tools_map.get_str(name)
+    var fn_v = t_gp(td, "execute")
+    var a = List<JsVal>.new()
+    a.push(args)
+    a.push(exec)
+    var p = proxy_apply(fn_v, JsVal.of_undefined(), a)
+    drain_microtasks()
+    return promise_value(p)
+}
+
+fn t_try_exec_tool(tools_map JsVal, name Str, args JsVal, exec JsVal) Str {
+    var td = tools_map.get_str(name)
+    var fn_v = t_gp(td, "execute")
+    var a = List<JsVal>.new()
+    a.push(args)
+    a.push(exec)
+    var p = proxy_apply(fn_v, JsVal.of_undefined(), a)
+    drain_microtasks()
+    var st = promise_state(p.share())
+    if st == 2 {
+        var r = promise_reason(p)
+        var mv = t_gp(r, "message")
+        if mv.tag() == TAG_STR {
+            return mv.as_str()
+        }
+        return "rejected"
+    }
+    return "ok"
+}
+
+fn t_try_register(rt JsVal, server Str, prov JsVal) Str {
+    try {
+        var _d = t_call_2(rt, "register", JsVal.of_str(server), prov)
+        return "ok"
+    } catch m {
+        return t_err_msg(m)
+    }
+}
+
+fn t_prompt_for(sp_st JsVal, scope JsVal) Str {
+    var sec = t_gp(sp_st, "section")
+    var tf = t_gp(sec, "text")
+    var inp = JsVal.of_object()
+    inp.set_str("scope", scope)
+    var args = List<JsVal>.new()
+    args.push(inp)
+    return proxy_apply(tf, JsVal.of_undefined(), args).as_str()
+}
+
+fn case_1_v01_render_binary_and_text() void {
+    var id = "case_1_v01_render_binary_and_text"
+    var c1 = JsVal.of_object()
+    c1.set_str("uri", JsVal.of_str("file:///a.txt"))
+    c1.set_str("text", JsVal.of_str("hello"))
+    var c2 = JsVal.of_object()
+    c2.set_str("uri", JsVal.of_str("file:///b.bin"))
+    c2.set_str("blob", JsVal.of_str("YWJjZA=="))
+    var contents = JsVal.of_array()
+    contents.arr_push(c1)
+    contents.arr_push(c2)
+    var payload = JsVal.of_object()
+    payload.set_str("contents", contents)
+
+    var blocks = render_resource_result("docs", payload)
+    var text = t_gp(blocks.arr_get(0), "text").as_str()
+    var btype = t_gp(blocks.arr_get(0), "type").as_str()
+    t_emit(id, 1, "render_blob", "\"type\":" + t_jstr(btype) + ",\"text\":" + t_jstr(text))
+
+    var empty = JsVal.of_object()
+    empty.set_str("resources", JsVal.of_array())
+    var b2 = render_resource_result("alpha", empty)
+    t_emit(id, 2, "render_plain", "\"text\":" + t_jstr(t_gp(b2.arr_get(0), "text").as_str()) + ",\"hasBlob\":" + t_jbool(t_has(text, "YWJjZA==")))
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_register_tools_and_lifecycle() void {
+    var id = "case_2_v02_register_tools_and_lifecycle"
+    var w = t_make_mock_ctx(JsVal.of_undefined())
+    var ctx = Context { js_val: t_gp(w.share(), "ctx"), root_id: 0 }
+    var rt = McpResourceRuntime.create(ctx).js_val
+    var tmap = t_gp(w.share(), "toolsMap")
+    var reqs = JsVal.of_array()
+
+    var before = t_tool_names_csv(tmap.share())
+    var d1 = t_call_2(rt.share(), "register", JsVal.of_str("beta"), t_make_provider("beta-p", reqs.share()))
+    var d2 = t_call_2(rt.share(), "register", JsVal.of_str("alpha"), t_make_provider("alpha-p", reqs.share()))
+    var after_reg = t_tool_names_csv(tmap.share())
+    var sec = t_gp(t_gp(w.share(), "spState"), "section")
+    var p_text = t_prompt_for(t_gp(w.share(), "spState"), JsVal.of_undefined())
+    t_emit(id, 1, "register_shared", "\"before\":" + t_jstr(before) + ",\"afterReg\":" + t_jstr(after_reg) + ",\"secName\":" + t_jstr(t_gp(sec.share(), "name").as_str()) + ",\"interp\":" + t_jbool(t_gp(sec.share(), "interpolate").as_bool()) + ",\"order\":" + t_gp(sec, "order").as_int().to(Str) + ",\"prompt\":" + t_jstr(p_text))
+
+    var _u1 = proxy_apply(d1, JsVal.of_undefined(), List<JsVal>.new())
+    var mid = t_tool_names_csv(tmap.share())
+    var p_mid = t_prompt_for(t_gp(w.share(), "spState"), JsVal.of_undefined())
+    var _u2 = proxy_apply(d2, JsVal.of_undefined(), List<JsVal>.new())
+    var after_all = t_tool_names_csv(tmap)
+    var p_empty = t_prompt_for(t_gp(w, "spState"), JsVal.of_undefined())
+    t_emit(id, 2, "dispose_shared", "\"mid\":" + t_jstr(mid) + ",\"afterAll\":" + t_jstr(after_all) + ",\"midHasAlpha\":" + t_jbool(t_has(p_mid, "alpha")) + ",\"midHasBeta\":" + t_jbool(t_has(p_mid, "beta")) + ",\"emptyPrompt\":" + t_jstr(p_empty))
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_tool_routing_and_errors() void {
+    var id = "case_3_v03_tool_routing_and_errors"
+    var w = t_make_mock_ctx(JsVal.of_undefined())
+    var ctx = Context { js_val: t_gp(w.share(), "ctx"), root_id: 0 }
+    var rt = McpResourceRuntime.create(ctx).js_val
+    var tmap = t_gp(w.share(), "toolsMap")
+    var reqs = JsVal.of_array()
+    var _d1 = t_call_2(rt.share(), "register", JsVal.of_str("docs"), t_make_provider("docs-p", reqs.share()))
+
+    var exec = JsVal.of_object()
+    exec.set_str("agent", JsVal.of_undefined())
+    var a1 = JsVal.of_object()
+    a1.set_str("server", JsVal.of_str("docs"))
+    var r1 = t_exec_tool(tmap.share(), "list_mcp_resources", a1, exec.share())
+
+    var a2 = JsVal.of_object()
+    a2.set_str("server", JsVal.of_str("docs"))
+    a2.set_str("cursor", JsVal.of_str("c2"))
+    var r2 = t_exec_tool(tmap.share(), "list_mcp_resource_templates", a2, exec.share())
+
+    var a3 = JsVal.of_object()
+    a3.set_str("server", JsVal.of_str("docs"))
+    a3.set_str("uri", JsVal.of_str("doc://1"))
+    var r3 = t_exec_tool(tmap.share(), "read_mcp_resource", a3, exec.share())
+
+    t_emit(id, 1, "route_ops", "\"m1\":" + t_jstr(t_gp(t_gp(r1.share(), "req"), "method").as_str()) + ",\"hasC1\":" + t_jbool(t_gp(r1, "req").has_own(JsKey.str("cursor"))) + ",\"m2\":" + t_jstr(t_gp(t_gp(r2.share(), "req"), "method").as_str()) + ",\"c2\":" + t_jstr(t_gp(t_gp(r2, "req"), "cursor").as_str()) + ",\"m3\":" + t_jstr(t_gp(t_gp(r3.share(), "req"), "method").as_str()) + ",\"u3\":" + t_jstr(t_gp(t_gp(r3, "req"), "uri").as_str()))
+
+    var e_dup = t_try_register(rt, "docs", t_make_provider("docs-p2", reqs))
+    var a_miss = JsVal.of_object()
+    a_miss.set_str("server", JsVal.of_str("missing"))
+    var e_miss = t_try_exec_tool(tmap, "list_mcp_resources", a_miss, exec)
+    t_emit(id, 2, "route_errors", "\"dupErr\":" + t_jstr(e_dup) + ",\"missErr\":" + t_jstr(e_miss))
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_partial_rollback_and_parallel_safe() void {
+    var id = "case_4_v04_partial_rollback_and_parallel_safe"
+    var w = t_make_mock_ctx(JsVal.of_str("read_mcp_resource"))
+    var ctx = Context { js_val: t_gp(w.share(), "ctx"), root_id: 0 }
+    var rt = McpResourceRuntime.create(ctx).js_val
+    var tmap = t_gp(w.share(), "toolsMap")
+    var reqs = JsVal.of_array()
+    var reg_err = t_try_register(rt, "docs", t_make_provider("p", reqs.share()))
+    t_emit(id, 1, "rollback", "\"failed\":" + t_jbool(t_has(reg_err, "read_mcp_resource")) + ",\"afterRollback\":" + t_jstr(t_tool_names_csv(tmap)))
+
+    var w2 = t_make_mock_ctx(JsVal.of_undefined())
+    var ctx2 = Context { js_val: t_gp(w2.share(), "ctx"), root_id: 0 }
+    var rt2 = McpResourceRuntime.create(ctx2).js_val
+    var tmap2 = t_gp(w2.share(), "toolsMap")
+    var _ok = t_call_2(rt2, "register", JsVal.of_str("docs"), t_make_provider("p2", reqs))
+    var la = JsVal.of_object()
+    la.set_str("server", JsVal.of_str("docs"))
+    var l_args = List<JsVal>.new()
+    l_args.push(la.share())
+    var l_args2 = List<JsVal>.new()
+    l_args2.push(la)
+    var ra = JsVal.of_object()
+    ra.set_str("server", JsVal.of_str("docs"))
+    ra.set_str("uri", JsVal.of_str("doc://1"))
+    var r_args = List<JsVal>.new()
+    r_args.push(ra)
+    var c1 = proxy_apply(t_gp(tmap2.get_str("list_mcp_resources"), "isConcurrencySafe"), JsVal.of_undefined(), l_args).as_bool()
+    var c2 = proxy_apply(t_gp(tmap2.get_str("list_mcp_resource_templates"), "isConcurrencySafe"), JsVal.of_undefined(), l_args2).as_bool()
+    var c3 = proxy_apply(t_gp(tmap2.get_str("read_mcp_resource"), "isConcurrencySafe"), JsVal.of_undefined(), r_args).as_bool()
+    t_emit(id, 2, "concurrency_safe", "\"c1\":" + t_jbool(c1) + ",\"c2\":" + t_jbool(c2) + ",\"c3\":" + t_jbool(c3))
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_render_binary_and_text()
+    case_2_v02_register_tools_and_lifecycle()
+    case_3_v03_tool_routing_and_errors()
+    case_4_v04_partial_rollback_and_parallel_safe()
+    print("ALL_SPEC_PASS|4")
+}
