@@ -1,6 +1,6 @@
 # PLAN-088: `@deepseek-ai/dsh-ptc-runtime`（PTC 执行能力抽象接缝与跨语言保留名集合）
 
-- 状态：实施中
+- 状态：已完成
 - 阶段：R4-G · 网络代理与会话增强
 - 上游基线：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - 整包闭合：`2/2`（`packages/ptc-runtime/ptc-runtime/src/{types,index}.ts`，`scc_deferred_sources = []`）
