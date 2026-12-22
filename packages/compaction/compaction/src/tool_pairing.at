@@ -1,0 +1,261 @@
+// Pure Auto `@deepseek-ai/dsh-compaction/tool-pairing` mirrored from
+// `packages/compaction/compaction/src/tool-pairing.ts`
+// (blob ca070851abebd2919a8b06c832b75f72159c1b8d) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FROZEN_ARRAY int = 9
+
+var _tp_cache_box List<JsVal> = List<JsVal>.new()
+
+fn tp_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tp_throw(msg Str) void {
+    throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg + "\n    at tool-pairing (<native>:1:1)"))
+}
+
+fn tp_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn tp_identity_id(v JsVal) int {
+    var wk = v.weak_identity_key()
+    if wk > 0 { return wk }
+    var cid = v.container_id()
+    if cid >= 0 { return cid + 1 }
+    return -1
+}
+
+fn tp_cache_rows() JsVal {
+    if _tp_cache_box.len() == 0 {
+        _tp_cache_box.push(JsVal.of_array())
+    }
+    return _tp_cache_box.get(0).share()
+}
+
+/// Reset module-level tool-pairing cache (test helper).
+pub fn tp_cache_reset() void {
+    if _tp_cache_box.len() == 0 {
+        _tp_cache_box.push(JsVal.of_array())
+    } else {
+        _tp_cache_box.set(0, JsVal.of_array())
+    }
+}
+
+fn tp_cache_find(session JsVal) int {
+    var rows = tp_cache_rows()
+    var sid = tp_identity_id(session.share())
+    var n = rows.arr_len()
+    var i = 0
+    while i < n {
+        var r = rows.arr_get(i)
+        var s = r.get_str("session")
+        if s.raw == session.raw || (sid > 0 && tp_identity_id(s) == sid) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tp_cache_get(session JsVal) JsVal {
+    var idx = tp_cache_find(session)
+    if idx < 0 { return JsVal.of_undefined() }
+    return tp_cache_rows().arr_get(idx).get_str("cache")
+}
+
+fn tp_cache_set(session JsVal, cache JsVal) void {
+    var rows = tp_cache_rows()
+    var idx = tp_cache_find(session.share())
+    if idx >= 0 {
+        rows.arr_get(idx).set_str("cache", cache)
+        return
+    }
+    var row = JsVal.of_object()
+    row.set_str("session", session)
+    row.set_str("cache", cache)
+    rows.arr_push(row)
+}
+
+fn tp_event_delta(ev JsVal) int {
+    var ty = tp_gp(ev.share(), "type")
+    if ty.tag() != TAG_STR { return 0 }
+    var ts = ty.as_str()
+    if ts == "tool/result" {
+        return -1
+    }
+    if ts == "assistant/message" {
+        var data = tp_gp(ev, "data")
+        var msg = tp_gp(data, "message")
+        var content = tp_gp(msg, "content")
+        if !tp_is_arr(content.share()) { return 0 }
+        var count = 0
+        var n = content.arr_len()
+        var i = 0
+        while i < n {
+            var blk = content.arr_get(i)
+            var bty = tp_gp(blk, "type")
+            if bty.tag() == TAG_STR && bty.as_str() == "tool-call" {
+                count = count + 1
+            }
+            i = i + 1
+        }
+        return count
+    }
+    return 0
+}
+
+fn tp_find_seq_idx(idx_rows JsVal, seq int) int {
+    var n = idx_rows.arr_len()
+    var i = 0
+    while i < n {
+        var r = idx_rows.arr_get(i)
+        if r.get_str("seq").as_int() == seq {
+            return r.get_str("pos").as_int()
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tp_set_seq_idx(idx_rows JsVal, seq int, pos int) void {
+    var n = idx_rows.arr_len()
+    var i = 0
+    while i < n {
+        var r = idx_rows.arr_get(i)
+        if r.get_str("seq").as_int() == seq {
+            r.set_str("pos", JsVal.of_int(pos))
+            return
+        }
+        i = i + 1
+    }
+    var row = JsVal.of_object()
+    row.set_str("seq", JsVal.of_int(seq))
+    row.set_str("pos", JsVal.of_int(pos))
+    idx_rows.arr_push(row)
+}
+
+fn tp_extend_cache(session JsVal, cache JsVal, seqs JsVal) JsVal {
+    var cut_balanced = cache.get_str("cutBalanced")
+    var processed = cut_balanced.arr_len() - 1
+    var total_n = seqs.arr_len()
+    var pending_cuts = JsVal.of_array()
+    var in_prog = cache.get_str("inProgressToolCalls").as_int()
+    var ev_at_fn = tp_gp(session.share(), "eventAt")
+
+    // Validate the entire unseen tail before mutating the live cache.
+    var i = processed
+    while i < total_n {
+        var seq_v = seqs.arr_get(i)
+        var seq = seq_v.as_int()
+        var args = List<JsVal>.new()
+        args.push(seq_v)
+        var ev = proxy_apply(ev_at_fn.share(), session.share(), args)
+        if ev.tag() == TAG_UNDEFINED || ev.tag() == TAG_NULL || tp_gp(ev.share(), "seq").as_int() != seq {
+            tp_throw("tool-pairing balance: surface seq " + seq.to(Str) + " has no matching session event (corrupt surface)")
+            return cache
+        }
+        in_prog = in_prog + tp_event_delta(ev)
+        if in_prog < 0 {
+            tp_throw("tool-pairing balance: tool/result at surface seq " + seq.to(Str) + " has no matching tool-call (corrupt surface)")
+            return cache
+        }
+        pending_cuts.arr_push(JsVal.of_bool(in_prog == 0))
+        i = i + 1
+    }
+
+    var idx_rows = cache.get_str("indexBySeq")
+    var offset = 0
+    var pn = pending_cuts.arr_len()
+    while offset < pn {
+        var s = seqs.arr_get(processed + offset).as_int()
+        tp_set_seq_idx(idx_rows.share(), s, processed + offset)
+        cut_balanced.arr_push(pending_cuts.arr_get(offset))
+        offset = offset + 1
+    }
+    cache.set_str("inProgressToolCalls", JsVal.of_int(in_prog))
+    return cache
+}
+
+fn tp_balance_cache(session JsVal) JsVal {
+    var surface = tp_gp(session.share(), "surface")
+    var seqs = tp_gp(surface.share(), "nodes")
+    var generation = tp_gp(surface, "replaceGeneration").as_int()
+    var cached = tp_cache_get(session.share())
+
+    if cached.tag() == TAG_UNDEFINED {
+        var fresh = JsVal.of_object()
+        fresh.set_str("generation", JsVal.of_int(generation))
+        var cuts = JsVal.of_array()
+        cuts.arr_push(JsVal.of_bool(true))
+        fresh.set_str("cutBalanced", cuts)
+        fresh.set_str("indexBySeq", JsVal.of_array())
+        fresh.set_str("inProgressToolCalls", JsVal.of_int(0))
+        var rebuilt = tp_extend_cache(session.share(), fresh, seqs)
+        tp_cache_set(session, rebuilt.share())
+        return rebuilt
+    }
+
+    var cached_gen = cached.get_str("generation").as_int()
+    var cached_len = cached.get_str("cutBalanced").arr_len() - 1
+    var seqs_len = seqs.arr_len()
+    if cached_gen != generation || cached_len > seqs_len {
+        var fresh2 = JsVal.of_object()
+        fresh2.set_str("generation", JsVal.of_int(generation))
+        var cuts2 = JsVal.of_array()
+        cuts2.arr_push(JsVal.of_bool(true))
+        fresh2.set_str("cutBalanced", cuts2)
+        fresh2.set_str("indexBySeq", JsVal.of_array())
+        fresh2.set_str("inProgressToolCalls", JsVal.of_int(0))
+        var rebuilt2 = tp_extend_cache(session.share(), fresh2, seqs)
+        tp_cache_set(session, rebuilt2.share())
+        return rebuilt2
+    }
+    if cached_len < seqs_len {
+        return tp_extend_cache(session, cached, seqs)
+    }
+    return cached
+}
+
+fn tp_cut_balance(cache JsVal, seq int, offset int) bool {
+    var pos = tp_find_seq_idx(cache.get_str("indexBySeq"), seq)
+    if pos < 0 {
+        tp_throw("tool-pairing balance: surface seq " + seq.to(Str) + " not found")
+        return false
+    }
+    var cuts = cache.get_str("cutBalanced")
+    var target = pos + offset
+    if target < 0 || target >= cuts.arr_len() {
+        tp_throw("tool-pairing balance: surface seq " + seq.to(Str) + " not found")
+        return false
+    }
+    var f bool = cuts.arr_get(target).is_falsy()
+    return !f
+}
+
+/// Whether the cut immediately before a current surface sequence is tool-pairing balanced.
+pub fn tool_pairing_balanced_before(session JsVal, seq int) bool {
+    return tp_cut_balance(tp_balance_cache(session), seq, 0)
+}
+
+/// Whether the cut immediately after a current surface sequence is tool-pairing balanced.
+pub fn tool_pairing_balanced_after(session JsVal, seq int) bool {
+    return tp_cut_balance(tp_balance_cache(session), seq, 1)
+}

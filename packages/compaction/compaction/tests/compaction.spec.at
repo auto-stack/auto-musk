@@ -1,0 +1,365 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/compaction.ts` (PLAN-084).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_compaction.index.CompactionEngine
+use dsh_compaction.index.compact_checkpoint_source
+use dsh_compaction.index.compaction_id
+use dsh_compaction.index.is_compact_checkpoint_source
+use dsh_compaction.index.make_manual_compaction_error
+use dsh_compaction.index.tool_pairing_balanced_after
+use dsh_compaction.index.tool_pairing_balanced_before
+use dsh_compaction.index.tp_cache_reset
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn settle() void {
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            row.set_str(kn.clone(), gp(fields.share(), kn))
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn err_obj(name Str, msg Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("name", JsVal.of_str(name))
+    o.set_str("msg", JsVal.of_str(msg))
+    return o
+}
+
+fn try_balanced(session JsVal, seq int, after bool) JsVal {
+    var threw = false
+    var ev = JsVal.of_undefined()
+    try {
+        if after {
+            var _b = tool_pairing_balanced_after(session, seq)
+        } else {
+            var _b = tool_pairing_balanced_before(session, seq)
+        }
+    } catch m {
+        threw = true
+        ev = take_thrown_val(m)
+    }
+    if threw {
+        var n = "Error"
+        var ms = ""
+        if ev.tag() == TAG_OBJECT {
+            var nv = gp(ev.share(), "name")
+            var mv = gp(ev, "message")
+            if nv.tag() == TAG_STR { n = nv.as_str() }
+            if mv.tag() == TAG_STR { ms = mv.as_str() }
+        }
+        return err_obj(n, ms)
+    }
+    return err_obj("NONE", "")
+}
+
+type FakeCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "event_at" {
+            .state.set_str("reads", JsVal.of_int(.state.get_str("reads").as_int() + 1))
+            var target = args.get(0).as_int()
+            var evs = .state.get_str("events")
+            var i = 0
+            while i < evs.arr_len() {
+                var e = evs.arr_get(i)
+                if gp(e.share(), "seq").as_int() == target {
+                    return e
+                }
+                i = i + 1
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "stub_ctor" {
+            var ctx_js = args.get(0).share()
+            var root_id = gp(.state.share(), "root_id").as_int()
+            var ctx = Context { js_val: ctx_js, root_id: root_id }
+            var base = CompactionEngine.construct_base(ctx).js_val
+            base.set_str("compactIfNeeded", mk_cb("ret_null_async", JsVal.of_undefined()))
+            return base
+        }
+        if .op == "ret_null_async" {
+            return promise_resolve(JsVal.of_null())
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FakeCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), FakeCb { op: op, state: state })
+}
+
+fn make_fake_session(events JsVal, nodes JsVal, gen int) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("events", events)
+    st.set_str("reads", JsVal.of_int(0))
+    var surf = JsVal.of_object()
+    surf.set_str("nodes", nodes)
+    surf.set_str("replaceGeneration", JsVal.of_int(gen))
+    var s = JsVal.of_object()
+    s.set_str("eventAt", mk_cb("event_at", st.share()))
+    s.set_str("surface", surf)
+    var box = JsVal.of_object()
+    box.set_str("session", s)
+    box.set_str("state", st)
+    return box
+}
+
+fn make_ev(ty Str, seq int, content JsVal) JsVal {
+    var msg = JsVal.of_object()
+    msg.set_str("content", content)
+    var data = JsVal.of_object()
+    data.set_str("message", msg)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str(ty))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("data", data)
+    return ev
+}
+
+fn make_tc_blk(id Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("tool-call"))
+    b.set_str("id", JsVal.of_str(id))
+    return b
+}
+
+fn case_1_v01_brand_checkpoint_and_error() void {
+    var c = "case_1_v01_brand_checkpoint_and_error"
+    var cid = compaction_id("cmp-42")
+    var src1 = compact_checkpoint_source(cid.clone(), JsVal.of_undefined())
+    var src2 = compact_checkpoint_source(cid.clone(), JsVal.of_str("cmd-7"))
+    var user_src = JsVal.of_object()
+    user_src.set_str("kind", JsVal.of_str("user"))
+    var cause = new_error_with_stack("disk full", "Error: disk full\n    at probe (<native>:1:1)")
+    var opts = JsVal.of_object()
+    opts.set_str("cause", cause.share())
+    var err = make_manual_compaction_error("persistence", "save failed", opts)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("cid", JsVal.of_str(cid))
+    f1.set_str("src1", src1.share())
+    f1.set_str("src1Frozen", JsVal.of_bool(src1.is_frozen()))
+    f1.set_str("src2", src2)
+    f1.set_str("isCp1", JsVal.of_bool(is_compact_checkpoint_source(src1)))
+    f1.set_str("isCpUser", JsVal.of_bool(is_compact_checkpoint_source(user_src)))
+    emit_trace(c, 1, "checkpoint_sources_and_frozen", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("name", gp(err.share(), "name"))
+    f2.set_str("code", gp(err.share(), "code"))
+    f2.set_str("msg", gp(err.share(), "message"))
+    f2.set_str("causeSame", JsVal.of_bool(gp(err, "cause").raw == cause.raw))
+    emit_trace(c, 2, "manual_compaction_error", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_tool_pairing_multi_and_neutral() void {
+    var c = "case_2_v02_tool_pairing_multi_and_neutral"
+    tp_cache_reset()
+    var evs = JsVal.of_array()
+    evs.arr_push(make_ev("user/message", 0, JsVal.of_array()))
+    var tcs = JsVal.of_array()
+    tcs.arr_push(make_tc_blk("c1"))
+    tcs.arr_push(make_tc_blk("c2"))
+    evs.arr_push(make_ev("assistant/message", 1, tcs))
+    evs.arr_push(make_ev("tool/result", 2, JsVal.of_array()))
+    evs.arr_push(make_ev("user/message", 3, JsVal.of_array()))
+    evs.arr_push(make_ev("tool/result", 4, JsVal.of_array()))
+
+    var nodes = JsVal.of_array()
+    nodes.arr_push(JsVal.of_int(0))
+    nodes.arr_push(JsVal.of_int(1))
+    nodes.arr_push(JsVal.of_int(2))
+    nodes.arr_push(JsVal.of_int(3))
+    nodes.arr_push(JsVal.of_int(4))
+    var fake = make_fake_session(evs, nodes, 0)
+    var session = fake.get_str("session")
+    var st = fake.get_str("state")
+
+    var bcuts = JsVal.of_array()
+    var i = 0
+    while i < 5 {
+        bcuts.arr_push(JsVal.of_bool(tool_pairing_balanced_before(session.share(), i)))
+        i = i + 1
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("cuts", bcuts)
+    f1.set_str("readsAfterFirstPass", st.get_str("reads"))
+    emit_trace(c, 1, "before_cuts", f1)
+
+    var acuts = JsVal.of_array()
+    var j = 0
+    while j < 5 {
+        acuts.arr_push(JsVal.of_bool(tool_pairing_balanced_after(session.share(), j)))
+        j = j + 1
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("cuts", acuts)
+    f2.set_str("readsAfterCachedPass", st.get_str("reads"))
+    emit_trace(c, 2, "after_cuts_cached", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_cache_replace_and_corrupt() void {
+    var c = "case_3_v03_cache_replace_and_corrupt"
+    tp_cache_reset()
+    var evs = JsVal.of_array()
+    evs.arr_push(make_ev("user/message", 0, JsVal.of_array()))
+    evs.arr_push(make_ev("user/message", 1, JsVal.of_array()))
+    evs.arr_push(make_ev("tool/result", 2, JsVal.of_array()))
+    evs.arr_push(make_ev("user/message", 3, JsVal.of_array()))
+
+    var n0 = JsVal.of_array()
+    n0.arr_push(JsVal.of_int(0))
+    var fake = make_fake_session(evs.share(), n0, 0)
+    var session = fake.get_str("session")
+    var st = fake.get_str("state")
+    var b0 = tool_pairing_balanced_after(session.share(), 0)
+
+    var n1 = JsVal.of_array()
+    n1.arr_push(JsVal.of_int(0))
+    n1.arr_push(JsVal.of_int(1))
+    gp(session.share(), "surface").set_str("nodes", n1)
+    var b1 = tool_pairing_balanced_after(session.share(), 1)
+    var reads_before = st.get_str("reads").as_int()
+
+    var n2 = JsVal.of_array()
+    n2.arr_push(JsVal.of_int(0))
+    n2.arr_push(JsVal.of_int(1))
+    n2.arr_push(JsVal.of_int(2))
+    gp(session.share(), "surface").set_str("nodes", n2)
+    var oe1 = try_balanced(session.share(), 2, true)
+    var oe2 = try_balanced(session.share(), 2, true)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("b0", JsVal.of_bool(b0))
+    f1.set_str("b1", JsVal.of_bool(b1))
+    f1.set_str("readsBeforeOrphan", JsVal.of_int(reads_before))
+    f1.set_str("orphanErr1", oe1)
+    f1.set_str("orphanErr2", oe2)
+    emit_trace(c, 1, "incremental_and_atomic_orphan_reject", f1)
+
+    var n3 = JsVal.of_array()
+    n3.arr_push(JsVal.of_int(0))
+    n3.arr_push(JsVal.of_int(3))
+    gp(session.share(), "surface").set_str("nodes", n3)
+    gp(session.share(), "surface").set_str("replaceGeneration", JsVal.of_int(1))
+    var b3 = tool_pairing_balanced_after(session.share(), 3)
+    var rem_err = try_balanced(session, 1, true)
+
+    var m_evs = JsVal.of_array()
+    m_evs.arr_push(make_ev("user/message", 0, JsVal.of_array()))
+    var m_nodes = JsVal.of_array()
+    m_nodes.arr_push(JsVal.of_int(1))
+    var m_fake = make_fake_session(m_evs, m_nodes, 0)
+    var miss_err = try_balanced(m_fake.get_str("session"), 1, false)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("b3", JsVal.of_bool(b3))
+    f2.set_str("removedErr", rem_err)
+    f2.set_str("missErr", miss_err)
+    emit_trace(c, 2, "rebuild_on_replace_and_missing_seq", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_service_registration_and_dispose() void {
+    var c = "case_4_v04_service_registration_and_dispose"
+    var ctx = Context.new()
+    var cst = JsVal.of_object()
+    cst.set_str("root_id", JsVal.of_int(ctx.root_id))
+    var cb JsCallable = FakeCb { op: "stub_ctor", state: cst }
+    var ctor = Service.define_subclass("StubCompactionEngine", CompactionEngine.ctor_js(), cb)
+    var fiber = ctx.plugin(ctor, JsVal.of_undefined())
+    settle()
+    var svc = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("compaction"))
+    var mounted_before = svc.tag() != TAG_UNDEFINED
+    var res_p = call_3(gp(svc.share(), "compactIfNeeded"), svc, JsVal.of_object(), JsVal.of_str("pressure"), JsVal.of_object())
+    settle()
+    var is_null = promise_value(res_p).tag() == TAG_NULL
+
+    var f1 = JsVal.of_object()
+    f1.set_str("mountedBefore", JsVal.of_bool(mounted_before))
+    f1.set_str("compactIfNeededIsNull", JsVal.of_bool(is_null))
+    emit_trace(c, 1, "mounts_and_calls_contract", f1)
+
+    var _fd = fiber.dispose()
+    settle()
+    var after = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("compaction"))
+    var f2 = JsVal.of_object()
+    f2.set_str("mountedAfter", JsVal.of_bool(after.tag() != TAG_UNDEFINED))
+    emit_trace(c, 2, "disposes_service", f2)
+    var _cd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_brand_checkpoint_and_error()
+    case_2_v02_tool_pairing_multi_and_neutral()
+    case_3_v03_cache_replace_and_corrupt()
+    case_4_v04_service_registration_and_dispose()
+    print("ALL_SPEC_PASS|4")
+}
