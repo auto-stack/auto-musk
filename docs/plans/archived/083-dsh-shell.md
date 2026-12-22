@@ -1,6 +1,6 @@
 # PLAN-083: `@deepseek-ai/dsh-shell`（抽象 Shell 执行器接缝与退出码解析）
 
-- 状态：实施中
+- 状态：已完成
 - 阶段：R4-G · 网络代理与会话增强
 - 上游基线：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - 整包闭合：`3/3`（`packages/shell/shell/src/{types,render,index}.ts`，`scc_deferred_sources = []`）
