@@ -1,0 +1,255 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-output-retention` (PLAN-086).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_output_retention.index.describe_omitted
+use dsh_output_retention.index.format_retention_notice
+use dsh_output_retention.index.new_item_retainer
+use dsh_output_retention.index.new_text_retainer_head
+use dsh_output_retention.index.new_text_retainer_head_tail
+use dsh_output_retention.index.new_text_retainer_tail
+use dsh_output_retention.index.truncate_without_splitting_surrogate_pair
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_jbool(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn t_jstr(s Str) Str {
+    var out = "\""
+    var i = 0
+    while i < s.len() {
+        var ch = s.slice(i, i + 1)
+        if ch == "\"" {
+            out = out + "\\\""
+        } else if ch == "\\" {
+            out = out + "\\\\"
+        } else if ch == "\n" {
+            out = out + "\\n"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn t_emit(case_id Str, step int, op Str, fields Str) void {
+    print("TRACE|{\"case\":" + t_jstr(case_id) + ",\"step\":" + step.to(Str) + ",\"op\":" + t_jstr(op) + "," + fields + "}")
+}
+
+fn t_err_msg(m Str) Str {
+    var ev = take_thrown_val(m.clone())
+    var mv = t_gp(ev, "message")
+    if mv.tag() == TAG_STR {
+        return mv.as_str()
+    }
+    return m
+}
+
+fn t_try_item_budget(v JsVal) Str {
+    try {
+        var _r = new_item_retainer(v)
+        return "ok"
+    } catch m {
+        return t_err_msg(m)
+    }
+}
+
+fn t_try_text_budget(v JsVal) Str {
+    try {
+        var _r = new_text_retainer_head(v)
+        return "ok"
+    } catch m {
+        return t_err_msg(m)
+    }
+}
+
+fn t_om_json(om JsVal) Str {
+    var k = t_gp(om.share(), "kind").as_str()
+    if k == "exact" {
+        return "{\"kind\":\"exact\",\"count\":" + t_gp(om, "count").as_int().to(Str) + "}"
+    }
+    return "{\"kind\":" + t_jstr(k) + "}"
+}
+
+fn t_arr_bytes(a int, b int, c int, d int, e int) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_int(a))
+    arr.arr_push(JsVal.of_int(b))
+    arr.arr_push(JsVal.of_int(c))
+    arr.arr_push(JsVal.of_int(d))
+    arr.arr_push(JsVal.of_int(e))
+    return arr
+}
+
+fn t_arr_bytes4(a int, b int, c int, d int) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_int(a))
+    arr.arr_push(JsVal.of_int(b))
+    arr.arr_push(JsVal.of_int(c))
+    arr.arr_push(JsVal.of_int(d))
+    return arr
+}
+
+fn t_arr_bytes2(a int, b int) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_int(a))
+    arr.arr_push(JsVal.of_int(b))
+    return arr
+}
+
+type RecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "recovery" {
+            var n = args.get(0).share()
+            var k = t_gp(n.share(), "kept").as_int()
+            var lim = t_gp(n, "limit")
+            var h = t_gp(lim.share(), "head").as_int()
+            var t = t_gp(lim, "tail").as_int()
+            return JsVal.of_str("Kept " + k.to(Str) + " (" + h.to(Str) + "/" + t.to(Str) + ").")
+        }
+        return JsVal.of_str("")
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn case_1_v01_item_retainer_and_budget() void {
+    var id = "case_1_v01_item_retainer_and_budget"
+    var r = new_item_retainer(JsVal.of_int(2))
+    var d1 = r.push(JsVal.of_str("a"))
+    var d2 = r.push(JsVal.of_str("b"))
+    var d3 = r.push(JsVal.of_str("c"))
+    var d4 = r.push(JsVal.of_str("d"))
+    var fin = r.finish()
+    t_emit(id, 1, "item_head", "\"d1k\":" + t_jbool(t_gp(d1.share(), "kept").as_bool()) + ",\"d2t\":" + t_jbool(t_gp(d2.share(), "truncated").as_bool()) + ",\"d3k\":" + t_jbool(t_gp(d3.share(), "kept").as_bool()) + ",\"d3t\":" + t_jbool(t_gp(d3.share(), "truncated").as_bool()) + ",\"seen\":" + t_gp(fin.share(), "seen").as_int().to(Str) + ",\"kept\":" + t_gp(fin.share(), "kept").as_int().to(Str) + ",\"om\":" + t_om_json(t_gp(fin, "omitted")))
+
+    var rz = new_item_retainer(JsVal.of_int(0))
+    var dz = rz.push(JsVal.of_str("x"))
+    var finz = rz.finish()
+    var e_neg = t_try_item_budget(JsVal.of_int(-1))
+    var e_flt = t_try_item_budget(JsVal.of_float(1.5d))
+    var e_txt = t_try_text_budget(JsVal.of_int(-2))
+    t_emit(id, 2, "item_zero_and_err", "\"dzk\":" + t_jbool(t_gp(dz, "kept").as_bool()) + ",\"zOm\":" + t_om_json(t_gp(finz, "omitted")) + ",\"eNeg\":" + t_jstr(e_neg) + ",\"eFlt\":" + t_jstr(e_flt) + ",\"eTxt\":" + t_jstr(e_txt))
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_text_retainer_head_and_tail() void {
+    var id = "case_2_v02_text_retainer_head_and_tail"
+    var rh = new_text_retainer_head(JsVal.of_int(5))
+    var h1 = rh.push(JsVal.of_str("abc"))
+    var h2 = rh.push(JsVal.of_str("defg"))
+    var h3 = rh.push(JsVal.of_str("hi"))
+    var fh = rh.finish()
+    t_emit(id, 1, "text_head", "\"h1k\":" + t_jbool(t_gp(h1, "kept").as_bool()) + ",\"h2k\":" + t_jbool(t_gp(h2.share(), "kept").as_bool()) + ",\"h2t\":" + t_jbool(t_gp(h2, "truncated").as_bool()) + ",\"h3k\":" + t_jbool(t_gp(h3, "kept").as_bool()) + ",\"text\":" + t_jstr(t_gp(fh.share(), "text").as_str()) + ",\"om\":" + t_om_json(t_gp(fh, "omittedBytes")))
+
+    var rt = new_text_retainer_tail(JsVal.of_int(4))
+    var _t1 = rt.push(JsVal.of_str("abcdef"))
+    var _t2 = rt.push(JsVal.of_str("gh"))
+    var ft = rt.finish()
+    var rz = new_text_retainer_head(JsVal.of_int(0))
+    var _z1 = rz.push(JsVal.of_str("abc"))
+    var fz = rz.finish()
+    t_emit(id, 2, "text_tail_and_zero", "\"tailText\":" + t_jstr(t_gp(ft.share(), "text").as_str()) + ",\"tailOm\":" + t_om_json(t_gp(ft, "omittedBytes")) + ",\"zeroText\":" + t_jstr(t_gp(fz.share(), "text").as_str()) + ",\"zeroOm\":" + t_om_json(t_gp(fz, "omittedBytes")))
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_head_tail_and_utf8_boundaries() void {
+    var id = "case_3_v03_head_tail_and_utf8_boundaries"
+    var rht = new_text_retainer_head_tail(JsVal.of_int(3), JsVal.of_int(3))
+    var _p1 = rht.push(JsVal.of_str("0123456789"))
+    var fht = rht.finish()
+
+    // Adjacent split across 2-byte UTF-8 char 'é' (0xC3 0xA9): no omission -> preserved!
+    var rspan = new_text_retainer_head_tail(JsVal.of_int(1), JsVal.of_int(1))
+    var _ps = rspan.push(t_arr_bytes2(0xC3, 0xA9))
+    var fspan = rspan.finish()
+    t_emit(id, 1, "head_tail_basic", "\"text\":" + t_jstr(t_gp(fht.share(), "text").as_str()) + ",\"om\":" + t_om_json(t_gp(fht, "omittedBytes")) + ",\"spanText\":" + t_jstr(t_gp(fspan.share(), "text").as_str()) + ",\"spanTrunc\":" + t_jbool(t_gp(fspan, "truncated").as_bool()))
+
+    // 4-byte emoji '😀' = F0 9F 98 80; head=3 trims 3 bytes; tail=3 trims 3 continuation bytes
+    var re_h = new_text_retainer_head(JsVal.of_int(3))
+    var _eh = re_h.push(t_arr_bytes4(0xF0, 0x9F, 0x98, 0x80))
+    var feh = re_h.finish()
+
+    var re_t = new_text_retainer_tail(JsVal.of_int(3))
+    var _et = re_t.push(t_arr_bytes4(0xF0, 0x9F, 0x98, 0x80))
+    var fet = re_t.finish()
+
+    // Stray continuation run [0x80, 0x80, 0x80, 0x80, 0x41] head=4 left untouched (decodes to 4x U+FFFD)
+    var rstray = new_text_retainer_head(JsVal.of_int(4))
+    var _st = rstray.push(t_arr_bytes(0x80, 0x80, 0x80, 0x80, 0x41))
+    var fstray = rstray.finish()
+    t_emit(id, 2, "utf8_cuts", "\"hText\":" + t_jstr(t_gp(feh.share(), "text").as_str()) + ",\"hOm\":" + t_om_json(t_gp(feh, "omittedBytes")) + ",\"tText\":" + t_jstr(t_gp(fet.share(), "text").as_str()) + ",\"tOm\":" + t_om_json(t_gp(fet, "omittedBytes")) + ",\"strayLen\":" + t_gp(fstray.share(), "text").as_str().len().to(Str) + ",\"strayOm\":" + t_om_json(t_gp(fstray, "omittedBytes")))
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_notices_and_surrogate_truncation() void {
+    var id = "case_4_v04_notices_and_surrogate_truncation"
+    var o_none = JsVal.of_object()
+    o_none.set_str("kind", JsVal.of_str("none"))
+    var o_ex = JsVal.of_object()
+    o_ex.set_str("kind", JsVal.of_str("exact"))
+    o_ex.set_str("count", JsVal.of_int(3))
+    var o_unk = JsVal.of_object()
+    o_unk.set_str("kind", JsVal.of_str("unknown"))
+
+    var s_none = describe_omitted(o_none, "items")
+    var s_ex = describe_omitted(o_ex.share(), "items")
+    var s_unk = describe_omitted(o_unk, "bytes")
+
+    var lim = JsVal.of_object()
+    lim.set_str("head", JsVal.of_int(2))
+    lim.set_str("tail", JsVal.of_int(2))
+    var notice = JsVal.of_object()
+    notice.set_str("scope", JsVal.of_str("bash"))
+    notice.set_str("strategy", JsVal.of_str("headTail"))
+    notice.set_str("unit", JsVal.of_str("bytes"))
+    notice.set_str("limit", lim)
+    notice.set_str("kept", JsVal.of_int(4))
+    notice.set_str("omitted", o_ex)
+
+    var rec_fn = register_js_function("recovery", 1, false, JsVal.of_undefined(), RecCb { op: "recovery", state: JsVal.of_undefined() })
+    var empty_fn = register_js_function("empty", 1, false, JsVal.of_undefined(), RecCb { op: "empty", state: JsVal.of_undefined() })
+    var full = format_retention_notice(notice.share(), rec_fn)
+    var only_om = format_retention_notice(notice, empty_fn)
+    t_emit(id, 1, "notices", "\"none\":" + t_jstr(s_none) + ",\"exact\":" + t_jstr(s_ex) + ",\"unknown\":" + t_jstr(s_unk) + ",\"full\":" + t_jstr(full) + ",\"onlyOm\":" + t_jstr(only_om))
+
+    var emoji_str = "a" + char.from_codepoint(0x1F600).to(Str) + "b"
+    var c1 = truncate_without_splitting_surrogate_pair(emoji_str.clone(), 2)
+    var c2 = truncate_without_splitting_surrogate_pair(emoji_str.clone(), 3)
+    var c3 = truncate_without_splitting_surrogate_pair(emoji_str, 10)
+    t_emit(id, 2, "surrogate_trunc", "\"c1\":" + t_jstr(c1) + ",\"c2\":" + t_jstr(c2) + ",\"c3\":" + t_jstr(c3))
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_item_retainer_and_budget()
+    case_2_v02_text_retainer_head_and_tail()
+    case_3_v03_head_tail_and_utf8_boundaries()
+    case_4_v04_notices_and_surrogate_truncation()
+    print("ALL_SPEC_PASS|4")
+}

@@ -1,0 +1,561 @@
+// Pure Auto `@deepseek-ai/dsh-output-retention` mirrored from
+// `packages/util/output-retention/src/index.ts`
+// (blob 9d90d6b7013331662f79eabab1ca1105e9cf22c1) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn or_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn or_is_non_neg_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_INT {
+        return v.as_int() >= 0
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        return f >= 0.0d && f <= 9007199254740991.0d && f.to(i64).to(f64) == f
+    }
+    return false
+}
+
+fn or_assert_budget(v JsVal, name Str) int {
+    if !or_is_non_neg_int(v.share()) {
+        throw_plain_error("Error", name + " must be a non-negative integer")
+    }
+    var t = v.tag()
+    if t == TAG_NEG_ZERO {
+        return 0
+    }
+    if t == TAG_INT {
+        return v.as_int()
+    }
+    return v.as_f64().to(int)
+}
+
+fn or_min_int(a int, b int) int {
+    if a < b { return a }
+    return b
+}
+
+fn or_max_int(a int, b int) int {
+    if a > b { return a }
+    return b
+}
+
+fn or_omitted_none() JsVal {
+    var o = JsVal.of_object()
+    o.set_str("kind", JsVal.of_str("none"))
+    return o
+}
+
+fn or_omitted_exact(count int) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("kind", JsVal.of_str("exact"))
+    o.set_str("count", JsVal.of_int(count))
+    return o
+}
+
+fn or_push_decision(kept bool, truncated bool) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("kept", JsVal.of_bool(kept))
+    o.set_str("truncated", JsVal.of_bool(truncated))
+    return o
+}
+
+/// Bounded head-retention collector for logical units (`ItemRetainer`).
+pub type ItemRetainer {
+    pub max_items int
+    pub items JsVal
+    pub seen int
+    pub omitted_count int
+
+    fn push(item JsVal) JsVal {
+        .seen = .seen + 1
+        if .items.arr_len() < .max_items {
+            .items.arr_push(item)
+            return or_push_decision(true, false)
+        }
+        .omitted_count = .omitted_count + 1
+        return or_push_decision(false, true)
+    }
+
+    fn finish() JsVal {
+        var truncated = .omitted_count > 0
+        var out = JsVal.of_object()
+        out.set_str("items", .items.share())
+        out.set_str("truncated", JsVal.of_bool(truncated))
+        out.set_str("seen", JsVal.of_int(.seen))
+        out.set_str("kept", JsVal.of_int(.items.arr_len()))
+        if truncated {
+            out.set_str("omitted", or_omitted_exact(.omitted_count))
+        } else {
+            out.set_str("omitted", or_omitted_none())
+        }
+        return out
+    }
+}
+
+pub fn new_item_retainer(max_items JsVal) ItemRetainer {
+    var cap = or_assert_budget(max_items, "maxItems")
+    return ItemRetainer {
+        max_items: cap,
+        items: JsVal.of_array(),
+        seen: 0,
+        omitted_count: 0,
+    }
+}
+
+fn or_cp_to_str(cp int) Str {
+    return char.from_codepoint(cp).to(Str)
+}
+
+/// UTF-8 encode a JS string (matching `TextEncoder`: lone surrogates -> U+FFFD).
+pub fn or_encode_utf8(s Str) List<int> {
+    var units = str_to_utf16(s)
+    var out = List<int>.new()
+    var n = units.len()
+    var i = 0
+    while i < n {
+        var u = units.get(i)
+        var cp = u
+        if u >= 0xD800 && u <= 0xDBFF {
+            if i + 1 < n {
+                var lo = units.get(i + 1)
+                if lo >= 0xDC00 && lo <= 0xDFFF {
+                    cp = 0x10000 + ((u - 0xD800) * 1024) + (lo - 0xDC00)
+                    i = i + 1
+                } else {
+                    cp = 0xFFFD
+                }
+            } else {
+                cp = 0xFFFD
+            }
+        } else if u >= 0xDC00 && u <= 0xDFFF {
+            cp = 0xFFFD
+        }
+        if cp <= 0x7F {
+            out.push(cp)
+        } else if cp <= 0x7FF {
+            out.push(0xC0 | (cp / 64))
+            out.push(0x80 | (cp & 0x3F))
+        } else if cp <= 0xFFFF {
+            out.push(0xE0 | (cp / 4096))
+            out.push(0x80 | ((cp / 64) & 0x3F))
+            out.push(0x80 | (cp & 0x3F))
+        } else {
+            out.push(0xF0 | (cp / 262144))
+            out.push(0x80 | ((cp / 4096) & 0x3F))
+            out.push(0x80 | ((cp / 64) & 0x3F))
+            out.push(0x80 | (cp & 0x3F))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Non-fatal UTF-8 decoder (matches `new TextDecoder()` replacement behavior).
+pub fn or_decode_utf8(bytes List<int>) Str {
+    var out = ""
+    var n = bytes.len()
+    var i = 0
+    while i < n {
+        var b0 = bytes.get(i) & 0xFF
+        if b0 < 0x80 {
+            out = out + or_cp_to_str(b0)
+            i = i + 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 < n {
+                var b1 = bytes.get(i + 1) & 0xFF
+                if (b1 & 0xC0) == 0x80 {
+                    out = out + or_cp_to_str(((b0 & 0x1F) * 64) | (b1 & 0x3F))
+                    i = i + 2
+                    continue
+                }
+            }
+            out = out + or_cp_to_str(0xFFFD)
+            i = i + 1
+        } else if b0 >= 0xE0 && b0 <= 0xEF {
+            var lo1 = 0x80
+            var hi1 = 0xBF
+            if b0 == 0xE0 { lo1 = 0xA0 }
+            if b0 == 0xED { hi1 = 0x9F }
+            if i + 1 < n {
+                var b1 = bytes.get(i + 1) & 0xFF
+                if b1 >= lo1 && b1 <= hi1 {
+                    if i + 2 < n {
+                        var b2 = bytes.get(i + 2) & 0xFF
+                        if (b2 & 0xC0) == 0x80 {
+                            var cp = ((b0 & 0x0F) * 4096) | ((b1 & 0x3F) * 64) | (b2 & 0x3F)
+                            out = out + or_cp_to_str(cp)
+                            i = i + 3
+                            continue
+                        }
+                        out = out + or_cp_to_str(0xFFFD)
+                        i = i + 2
+                        continue
+                    }
+                    out = out + or_cp_to_str(0xFFFD)
+                    i = i + 2
+                    continue
+                }
+            }
+            out = out + or_cp_to_str(0xFFFD)
+            i = i + 1
+        } else if b0 >= 0xF0 && b0 <= 0xF4 {
+            var lo1 = 0x80
+            var hi1 = 0xBF
+            if b0 == 0xF0 { lo1 = 0x90 }
+            if b0 == 0xF4 { hi1 = 0x8F }
+            if i + 1 < n {
+                var b1 = bytes.get(i + 1) & 0xFF
+                if b1 >= lo1 && b1 <= hi1 {
+                    if i + 2 < n {
+                        var b2 = bytes.get(i + 2) & 0xFF
+                        if (b2 & 0xC0) == 0x80 {
+                            if i + 3 < n {
+                                var b3 = bytes.get(i + 3) & 0xFF
+                                if (b3 & 0xC0) == 0x80 {
+                                    var cp = ((b0 & 0x07) * 262144) | ((b1 & 0x3F) * 4096) | ((b2 & 0x3F) * 64) | (b3 & 0x3F)
+                                    out = out + or_cp_to_str(cp)
+                                    i = i + 4
+                                    continue
+                                }
+                                out = out + or_cp_to_str(0xFFFD)
+                                i = i + 3
+                                continue
+                            }
+                            out = out + or_cp_to_str(0xFFFD)
+                            i = i + 3
+                            continue
+                        }
+                        out = out + or_cp_to_str(0xFFFD)
+                        i = i + 2
+                        continue
+                    }
+                    out = out + or_cp_to_str(0xFFFD)
+                    i = i + 2
+                    continue
+                }
+            }
+            out = out + or_cp_to_str(0xFFFD)
+            i = i + 1
+        } else {
+            out = out + or_cp_to_str(0xFFFD)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn or_slice_bytes(bytes List<int>, start int, end int) List<int> {
+    var out = List<int>.new()
+    var i = start
+    while i < end {
+        out.push(bytes.get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn or_trim_trailing_partial_utf8(bytes List<int>) List<int> {
+    var n = bytes.len()
+    var i = n - 1
+    while i >= 0 && (bytes.get(i) & 0xC0) == 0x80 && n - i <= 3 {
+        i = i - 1
+    }
+    if i < 0 {
+        return bytes
+    }
+    var lead = bytes.get(i) & 0xFF
+    var expected = 0
+    if lead < 0x80 {
+        expected = 1
+    } else if lead < 0xE0 {
+        expected = 2
+    } else if lead < 0xF0 {
+        expected = 3
+    } else if lead < 0xF8 {
+        expected = 4
+    }
+    if expected == 0 {
+        return bytes
+    }
+    if n - i < expected {
+        return or_slice_bytes(bytes, 0, i)
+    }
+    return bytes
+}
+
+fn or_trim_leading_continuation_utf8(bytes List<int>) List<int> {
+    var n = bytes.len()
+    var i = 0
+    while i < n && (bytes.get(i) & 0xC0) == 0x80 {
+        i = i + 1
+    }
+    return or_slice_bytes(bytes, i, n)
+}
+
+fn or_omitted_at(prefix_cap int, suffix_cap int, total int) int {
+    var prefix_len = or_min_int(total, prefix_cap)
+    var suffix_len = or_min_int(total - prefix_len, suffix_cap)
+    return total - prefix_len - suffix_len
+}
+
+fn or_bytes_from_js(chunk JsVal) List<int> {
+    var t = chunk.tag()
+    if t == TAG_STR {
+        return or_encode_utf8(chunk.as_str())
+    }
+    var out = List<int>.new()
+    if t == TAG_ARRAY || t == TAG_FROZEN_ARRAY {
+        var i = 0
+        var n = chunk.arr_len()
+        while i < n {
+            out.push(chunk.arr_get(i).as_int() & 0xFF)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/// Bounded byte-oriented text retainer supporting `head`, `tail`, and `headTail` (`TextRetainer`).
+pub type TextRetainer {
+    pub prefix_cap int
+    pub suffix_cap int
+    pub prefix_bytes List<int>
+    pub suffix_bytes List<int>
+    pub total int
+
+    fn push_bytes(bytes List<int>) JsVal {
+        var before = .total
+        var blen = bytes.len()
+        .total = .total + blen
+
+        var room = .prefix_cap - .prefix_bytes.len()
+        var take = or_max_int(0, or_min_int(room, blen))
+        var pi = 0
+        while pi < take {
+            .prefix_bytes.push(bytes.get(pi))
+            pi = pi + 1
+        }
+
+        if .suffix_cap > 0 {
+            var si = 0
+            while si < blen {
+                .suffix_bytes.push(bytes.get(si))
+                si = si + 1
+            }
+            if .suffix_bytes.len() > .suffix_cap {
+                var start = .suffix_bytes.len() - .suffix_cap
+                var next_suf = List<int>.new()
+                var ki = start
+                while ki < .suffix_bytes.len() {
+                    next_suf.push(.suffix_bytes.get(ki))
+                    ki = ki + 1
+                }
+                .suffix_bytes = next_suf
+            }
+        }
+
+        var after_om = or_omitted_at(.prefix_cap, .suffix_cap, .total)
+        var before_om = or_omitted_at(.prefix_cap, .suffix_cap, before)
+        var dropped = after_om > before_om
+        return or_push_decision(!dropped, after_om > 0)
+    }
+
+    fn push(chunk JsVal) JsVal {
+        // Trigger A2R `&mut self` inference for transitive `push_bytes()` mutation.
+        .total = .total
+        return self.push_bytes(or_bytes_from_js(chunk))
+    }
+
+    fn finish() JsVal {
+        var prefix_len = or_min_int(.total, .prefix_cap)
+        var suffix_len = or_min_int(.total - prefix_len, .suffix_cap)
+
+        var prefix = List<int>.new()
+        var pcopy = 0
+        while pcopy < .prefix_bytes.len() {
+            prefix.push(.prefix_bytes.get(pcopy))
+            pcopy = pcopy + 1
+        }
+        var suffix_start = .suffix_bytes.len() - suffix_len
+        var suffix = List<int>.new()
+        var scopy = suffix_start
+        while scopy < .suffix_bytes.len() {
+            suffix.push(.suffix_bytes.get(scopy))
+            scopy = scopy + 1
+        }
+
+        var budget_omitted = or_omitted_at(.prefix_cap, .suffix_cap, .total)
+        var kept_len = 0
+        var text = ""
+        if budget_omitted > 0 {
+            var kept_prefix = or_trim_trailing_partial_utf8(prefix)
+            var kept_suffix = or_trim_leading_continuation_utf8(suffix)
+            kept_len = kept_prefix.len() + kept_suffix.len()
+            text = or_decode_utf8(kept_prefix) + or_decode_utf8(kept_suffix)
+        } else {
+            kept_len = prefix.len() + suffix.len()
+            var joined = List<int>.new()
+            var pi = 0
+            while pi < prefix.len() {
+                joined.push(prefix.get(pi))
+                pi = pi + 1
+            }
+            var si = 0
+            while si < suffix.len() {
+                joined.push(suffix.get(si))
+                si = si + 1
+            }
+            text = or_decode_utf8(joined)
+        }
+
+        var omitted = .total - kept_len
+        var truncated = omitted > 0
+        var out = JsVal.of_object()
+        out.set_str("text", JsVal.of_str(text))
+        out.set_str("truncated", JsVal.of_bool(truncated))
+        if truncated {
+            out.set_str("omittedBytes", or_omitted_exact(omitted))
+        } else {
+            out.set_str("omittedBytes", or_omitted_none())
+        }
+        return out
+    }
+}
+
+pub fn new_text_retainer_head(max_bytes JsVal) TextRetainer {
+    var cap = or_assert_budget(max_bytes, "maxBytes")
+    return TextRetainer {
+        prefix_cap: cap,
+        suffix_cap: 0,
+        prefix_bytes: List<int>.new(),
+        suffix_bytes: List<int>.new(),
+        total: 0,
+    }
+}
+
+pub fn new_text_retainer_tail(max_bytes JsVal) TextRetainer {
+    var cap = or_assert_budget(max_bytes, "maxBytes")
+    return TextRetainer {
+        prefix_cap: 0,
+        suffix_cap: cap,
+        prefix_bytes: List<int>.new(),
+        suffix_bytes: List<int>.new(),
+        total: 0,
+    }
+}
+
+pub fn new_text_retainer_head_tail(head_bytes JsVal, tail_bytes JsVal) TextRetainer {
+    var hc = or_assert_budget(head_bytes, "headBytes")
+    var tc = or_assert_budget(tail_bytes, "tailBytes")
+    return TextRetainer {
+        prefix_cap: hc,
+        suffix_cap: tc,
+        prefix_bytes: List<int>.new(),
+        suffix_bytes: List<int>.new(),
+        total: 0,
+    }
+}
+
+/// Standardized, false-precision-safe omission clause (`describeOmitted`).
+pub fn describe_omitted(omitted JsVal, unit Str) Str {
+    var kind_v = or_gp(omitted.share(), "kind")
+    if kind_v.tag() != TAG_STR {
+        return ""
+    }
+    var kind = kind_v.as_str()
+    if kind == "none" {
+        return ""
+    }
+    if kind == "exact" {
+        var c = or_gp(omitted, "count").as_int()
+        return "Omitted " + c.to(Str) + " " + unit + "."
+    }
+    if kind == "unknown" {
+        return "More " + unit + " were omitted."
+    }
+    return ""
+}
+
+/// Combine standardized omission clause with tool-supplied recovery guidance (`formatRetentionNotice`).
+pub fn format_retention_notice(notice JsVal, recovery JsVal) Str {
+    var om = or_gp(notice.share(), "omitted")
+    var unit = or_gp(notice.share(), "unit").as_str()
+    var p1 = describe_omitted(om, unit)
+    var args = List<JsVal>.new()
+    args.push(notice)
+    var rec_v = proxy_apply(recovery, JsVal.of_undefined(), args)
+    var p2 = ""
+    if rec_v.tag() == TAG_STR {
+        p2 = rec_v.as_str()
+    }
+    if p1.len() > 0 && p2.len() > 0 {
+        return p1 + " " + p2
+    }
+    if p1.len() > 0 {
+        return p1
+    }
+    return p2
+}
+
+/// Cap `text` at `max_chars` UTF-16 code units without introducing a lone high surrogate.
+pub fn truncate_without_splitting_surrogate_pair(text Str, max_chars int) Str {
+    var units = str_to_utf16(text.clone())
+    var ulen = units.len()
+    if ulen <= max_chars {
+        return text
+    }
+    var end = max_chars
+    if end < 0 {
+        end = 0
+    }
+    if end > 0 {
+        var last = units.get(end - 1)
+        if last >= 0xD800 && last <= 0xDBFF {
+            end = end - 1
+        }
+    }
+    var out = ""
+    var i = 0
+    while i < end {
+        var u = units.get(i)
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < end {
+            var lo = units.get(i + 1)
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                var cp = 0x10000 + ((u - 0xD800) * 1024) + (lo - 0xDC00)
+                out = out + or_cp_to_str(cp)
+                i = i + 2
+                continue
+            }
+        }
+        out = out + or_cp_to_str(u)
+        i = i + 1
+    }
+    return out
+}
