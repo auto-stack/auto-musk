@@ -1,0 +1,110 @@
+// Pure Auto `@deepseek-ai/dsh-compaction-image-offload` selection helper mirrored from
+// `packages/compaction/compaction-image-offload/src/image-offload.ts`
+// (blob cc8dbfeae0d18a546cece537bdfdf7d3c34fc146) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FROZEN_ARRAY int = 9
+
+fn io_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn io_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn io_call_1(target JsVal, method Str, arg0 JsVal) JsVal {
+    var fn_v = io_gp(target.share(), method)
+    var args = List<JsVal>.new()
+    args.push(arg0)
+    return proxy_apply(fn_v, target, args)
+}
+
+fn io_call_2(target JsVal, method Str, arg0 JsVal, arg1 JsVal) JsVal {
+    var fn_v = io_gp(target.share(), method)
+    var args = List<JsVal>.new()
+    args.push(arg0)
+    args.push(arg1)
+    return proxy_apply(fn_v, target, args)
+}
+
+/// Record one decision omitting the oldest retained input-image occurrences (`offloadOldestImages`).
+pub fn offload_oldest_images(session JsVal, source_event_seqs JsVal, count int) bool {
+    var targets = JsVal.of_array()
+    var remaining = count
+    if !io_is_array(source_event_seqs.share()) {
+        return false
+    }
+    var n = source_event_seqs.arr_len()
+    var i = 0
+    while i < n {
+        if remaining == 0 {
+            break
+        }
+        var seq_v = source_event_seqs.arr_get(i)
+        var event = io_call_1(session.share(), "eventAt", seq_v.share())
+        var ev_type_v = io_gp(event.share(), "type")
+        var ev_type = ""
+        if ev_type_v.tag() == TAG_STR {
+            ev_type = ev_type_v.as_str()
+        }
+        if ev_type != "user/message" && ev_type != "tool/result" {
+            i = i + 1
+            continue
+        }
+        var message = io_call_1(session.share(), "deriveEventMessage", event)
+        var content = io_gp(message, "content")
+        var image_indexes = JsVal.of_array()
+        var image_index = 0
+        if io_is_array(content.share()) {
+            var bi = 0
+            var blen = content.arr_len()
+            while bi < blen {
+                if remaining == 0 {
+                    break
+                }
+                var block = content.arr_get(bi)
+                var bt_v = io_gp(block.share(), "type")
+                if bt_v.tag() == TAG_STR && bt_v.as_str() == "image" {
+                    var off_v = io_gp(block, "offloaded")
+                    var already = off_v.tag() == TAG_BOOL && off_v.as_bool()
+                    if !already {
+                        image_indexes.arr_push(JsVal.of_int(image_index))
+                        remaining = remaining - 1
+                    }
+                    image_index = image_index + 1
+                }
+                bi = bi + 1
+            }
+        }
+        if image_indexes.arr_len() > 0 {
+            var entry = JsVal.of_object()
+            entry.set_str("seq", seq_v)
+            entry.set_str("imageIndexes", image_indexes)
+            targets.arr_push(entry)
+        }
+        i = i + 1
+    }
+    if targets.arr_len() == 0 {
+        return false
+    }
+    var payload = JsVal.of_object()
+    payload.set_str("targets", targets)
+    var _app = io_call_2(session, "append", JsVal.of_str("image/offload"), payload)
+    return true
+}

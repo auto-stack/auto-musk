@@ -1,0 +1,150 @@
+// Pure Auto `@deepseek-ai/dsh-compaction-image-offload` message projection helper mirrored from
+// `packages/compaction/compaction-image-offload/src/project-message.ts`
+// (blob 17116ffbfe0e7d3cba866ad32c82495e1086e1c4) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+use util_values.index.deep_freeze
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_FLOAT int = 13
+
+fn pm_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pm_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn pm_copy_obj_own(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if src.tag() != TAG_OBJECT {
+        return out
+    }
+    var ks = src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        out.set_str(k.clone(), src.get_str(k))
+        i = i + 1
+    }
+    return out
+}
+
+fn pm_idx_matches(image_index i64, idx_val JsVal) bool {
+    var t = idx_val.tag()
+    if t == TAG_INT {
+        return idx_val.as_int().to(i64) == image_index
+    }
+    if t == TAG_FLOAT {
+        var f = idx_val.as_f64()
+        if f >= 0.0d && f <= 9007199254740991.0d && f.to(i64).to(f64) == f {
+            return f.to(i64) == image_index
+        }
+    }
+    return false
+}
+
+fn pm_idx_label(idx_val JsVal) Str {
+    var t = idx_val.tag()
+    if t == TAG_INT {
+        return idx_val.as_int().to(Str)
+    }
+    if t == TAG_FLOAT {
+        return js_number_to_string(idx_val.as_f64())
+    }
+    if t == TAG_STR {
+        return idx_val.as_str()
+    }
+    return "undefined"
+}
+
+fn pm_visit_blocks(blocks JsVal, indexes JsVal, idx_len int) JsVal {
+    var image_index i64 = 0
+    var selected int = 0
+    var has_next = false
+    var next_arr = JsVal.of_array()
+    var n = blocks.arr_len()
+    var i = 0
+    while i < n {
+        var block = blocks.arr_get(i)
+        var projected = block.share()
+        var changed = false
+        var ty_v = pm_gp(block.share(), "type")
+        if ty_v.tag() == TAG_STR && ty_v.as_str() == "image" {
+            if selected < idx_len {
+                var target_v = indexes.arr_get(selected)
+                if pm_idx_matches(image_index, target_v) {
+                    var off_v = pm_gp(block.share(), "offloaded")
+                    if off_v.tag() == TAG_BOOL && off_v.as_bool() {
+                        throw_plain_error("Error", "image/offload: image index " + image_index.to(Str) + " is already offloaded")
+                    }
+                    var cloned = pm_copy_obj_own(block.share())
+                    cloned.set_str("offloaded", JsVal.of_bool(true))
+                    projected = cloned
+                    changed = true
+                    selected = selected + 1
+                }
+            }
+            image_index = image_index + 1
+        }
+        if changed && !has_next {
+            has_next = true
+            var j = 0
+            while j < i {
+                next_arr.arr_push(blocks.arr_get(j))
+                j = j + 1
+            }
+        }
+        if has_next {
+            next_arr.arr_push(projected)
+        }
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("selected", JsVal.of_int(selected))
+    if has_next {
+        out.set_str("content", next_arr)
+    } else {
+        out.set_str("content", blocks)
+    }
+    return out
+}
+
+/// Project selected image occurrences to immutable offloaded blocks (`offloadMessageImages`).
+pub fn offload_message_images(message JsVal, indexes JsVal) JsVal {
+    var content_in = pm_gp(message.share(), "content")
+    if !pm_is_array(content_in.share()) {
+        throw_plain_error("Error", "image/offload: message content must be an array")
+    }
+    var idx_len = 0
+    if pm_is_array(indexes.share()) {
+        idx_len = indexes.arr_len()
+    }
+    var res = pm_visit_blocks(content_in, indexes.share(), idx_len)
+    var selected = pm_gp(res.share(), "selected").as_int()
+    if selected != idx_len {
+        var missing = pm_idx_label(indexes.arr_get(selected))
+        throw_plain_error("Error", "image/offload: image index " + missing + " does not exist")
+    }
+    var out = pm_copy_obj_own(message)
+    out.set_str("content", pm_gp(res, "content"))
+    return deep_freeze(out)
+}

@@ -1,0 +1,607 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-compaction-image-offload` (PLAN-085).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_llm.index.IMAGE_OFFLOAD_REQUIRED_CODE
+use dsh_llm.index.llm_error_create
+use dsh_compaction_image_offload.index.apply
+use dsh_compaction_image_offload.index.image_offload_projection
+use dsh_compaction_image_offload.index.name
+use dsh_compaction_image_offload.index.offload_message_images
+use dsh_compaction_image_offload.index.offload_oldest_images
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn t_json_escape(s Str) Str {
+    var out = ""
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var ch = s.slice(i, i + 1)
+        if ch == "\"" {
+            out = out + "\\\""
+        } else if ch == "\\" {
+            out = out + "\\\\"
+        } else if ch == "\n" {
+            out = out + "\\n"
+        } else if ch == "\r" {
+            out = out + "\\r"
+        } else if ch == "\t" {
+            out = out + "\\t"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn t_jbool(b bool) Str {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+fn t_jstr(s Str) Str {
+    return "\"" + t_json_escape(s) + "\""
+}
+
+fn t_emit(case_id Str, step int, op Str, fields_body Str) void {
+    print("TRACE|{\"case\":" + t_jstr(case_id) + ",\"step\":" + step.to(Str) + ",\"op\":" + t_jstr(op) + "," + fields_body + "}")
+}
+
+fn t_img(tag Str, offloaded bool) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("image"))
+    b.set_str("tag", JsVal.of_str(tag))
+    if offloaded {
+        b.set_str("offloaded", JsVal.of_bool(true))
+    }
+    return b
+}
+
+fn t_txt(text Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(text))
+    return b
+}
+
+fn t_msg(id Str, blocks JsVal) JsVal {
+    var m = JsVal.of_object()
+    m.set_str("id", JsVal.of_str(id))
+    m.set_str("role", JsVal.of_str("user"))
+    m.set_str("content", blocks)
+    return m
+}
+
+fn t_arr1(a JsVal) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(a)
+    return arr
+}
+
+fn t_arr2(a JsVal, b JsVal) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(a)
+    arr.arr_push(b)
+    return arr
+}
+
+fn t_arr3(a JsVal, b JsVal, c JsVal) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(a)
+    arr.arr_push(b)
+    arr.arr_push(c)
+    return arr
+}
+
+fn t_arr_int1(a int) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_int(a))
+    return arr
+}
+
+fn t_arr_int2(a int, b int) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_int(a))
+    arr.arr_push(JsVal.of_int(b))
+    return arr
+}
+
+fn t_is_off(msg JsVal, idx int) bool {
+    var c = t_gp(msg, "content")
+    var b = c.arr_get(idx)
+    var o = t_gp(b, "offloaded")
+    return o.tag() == TAG_BOOL && o.as_bool()
+}
+
+fn t_block_same(m1 JsVal, m2 JsVal, idx int) bool {
+    var b1 = t_gp(m1, "content").arr_get(idx)
+    var b2 = t_gp(m2, "content").arr_get(idx)
+    return b1.weak_identity_key() == b2.weak_identity_key()
+}
+
+fn t_ev_user(seq int, msg JsVal) JsVal {
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("user/message"))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("data", msg)
+    return ev
+}
+
+fn t_ev_tool(seq int, msg JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("turn", JsVal.of_int(1))
+    d.set_str("step", JsVal.of_int(1))
+    d.set_str("message", msg)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("tool/result"))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("data", d)
+    return ev
+}
+
+fn t_ev_asst(seq int, msg JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("turn", JsVal.of_int(1))
+    d.set_str("step", JsVal.of_int(1))
+    d.set_str("message", msg)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("assistant/message"))
+    ev.set_str("seq", JsVal.of_int(seq))
+    ev.set_str("data", d)
+    return ev
+}
+
+fn t_target(seq int, idxs JsVal) JsVal {
+    var obj = JsVal.of_object()
+    obj.set_str("seq", JsVal.of_int(seq))
+    obj.set_str("imageIndexes", idxs)
+    return obj
+}
+
+fn t_proj_ev(targets JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("targets", targets)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("image/offload"))
+    ev.set_str("seq", JsVal.of_int(99))
+    ev.set_str("data", d)
+    return ev
+}
+
+fn t_proj_ctx(nodes JsVal, events JsVal, base_seq int, msgs JsVal) JsVal {
+    var ctx = JsVal.of_object()
+    ctx.set_str("nodes", nodes)
+    ctx.set_str("events", events)
+    ctx.set_str("baseSeq", JsVal.of_int(base_seq))
+    ctx.set_str("messages", msgs)
+    return ctx
+}
+
+fn t_proj_call(proj JsVal, ev JsVal, pctx JsVal) JsVal {
+    var pfn = t_gp(proj.share(), "project")
+    var args = List<JsVal>.new()
+    args.push(ev)
+    args.push(pctx)
+    return proxy_apply(pfn, proj, args)
+}
+
+fn t_err_text(m Str) Str {
+    var ev = take_thrown_val(m.clone())
+    var nv = t_gp(ev.share(), "name")
+    var mv = t_gp(ev, "message")
+    var name_s = ""
+    if nv.tag() == TAG_STR {
+        name_s = nv.as_str()
+    }
+    var msg_s = m
+    if mv.tag() == TAG_STR {
+        msg_s = mv.as_str()
+    }
+    if name_s != "" {
+        return name_s + ": " + msg_s
+    }
+    return msg_s
+}
+
+fn t_try_offload_msg(msg JsVal, idxs JsVal) Str {
+    try {
+        var _r = offload_message_images(msg, idxs)
+        return "ok"
+    } catch m {
+        return t_err_text(m)
+    }
+}
+
+fn t_try_project(proj JsVal, ev JsVal, pctx JsVal) Str {
+    try {
+        var _r = t_proj_call(proj, ev, pctx)
+        return "ok"
+    } catch m {
+        return t_err_text(m)
+    }
+}
+
+fn t_has_substr(hay Str, needle Str) bool {
+    var hlen = hay.len()
+    var nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    var i = 0
+    while i + nlen <= hlen {
+        if hay.slice(i, i + nlen) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn t_make_fake_session(events JsVal, nodes JsVal, state JsVal) JsVal {
+    var sess = JsVal.of_object()
+    state.set_str("events", events)
+    state.set_str("appends", JsVal.of_array())
+    state.set_str("derived", JsVal.of_object())
+    var surf = JsVal.of_object()
+    surf.set_str("nodes", nodes)
+    sess.set_str("surface", surf)
+    sess.set_str("eventAt", register_js_function("eventAt", 1, false, JsVal.of_undefined(), MockCb { op: "event_at", state: state.share() }))
+    sess.set_str("deriveEventMessage", register_js_function("deriveEventMessage", 1, false, JsVal.of_undefined(), MockCb { op: "derive", state: state.share() }))
+    sess.set_str("append", register_js_function("append", 2, false, JsVal.of_undefined(), MockCb { op: "append", state: state }))
+    return sess
+}
+
+fn t_session_event_at(state JsVal, seq_v JsVal) JsVal {
+    var events = t_gp(state, "events")
+    var idx = seq_v.as_int()
+    if idx >= 0 && idx < events.arr_len() {
+        return events.arr_get(idx)
+    }
+    return JsVal.of_undefined()
+}
+
+fn t_session_derive(state JsVal, ev JsVal) JsVal {
+    var seq_s = t_gp(ev.share(), "seq").as_int().to(Str)
+    var derived = t_gp(state, "derived")
+    if derived.has_own(JsKey.str(seq_s.clone())) {
+        return derived.get_str(seq_s)
+    }
+    var ty = t_gp(ev.share(), "type").as_str()
+    if ty == "user/message" {
+        return t_gp(ev, "data")
+    }
+    if ty == "tool/result" || ty == "assistant/message" {
+        return t_gp(t_gp(ev, "data"), "message")
+    }
+    return JsVal.of_null()
+}
+
+fn t_session_append(state JsVal, ev_type JsVal, data JsVal) JsVal {
+    var appends = t_gp(state.share(), "appends")
+    var rec = JsVal.of_object()
+    rec.set_str("type", ev_type)
+    rec.set_str("data", data.share())
+    appends.arr_push(rec)
+    // Apply to derived messages if image/offload so subsequent calls see updated state
+    var targets = t_gp(data, "targets")
+    var events = t_gp(state.share(), "events")
+    var derived = t_gp(state, "derived")
+    var i = 0
+    while i < targets.arr_len() {
+        var tg = targets.arr_get(i)
+        var seq_i = t_gp(tg.share(), "seq").as_int()
+        var seq_s = seq_i.to(Str)
+        var cur = JsVal.of_undefined()
+        if derived.has_own(JsKey.str(seq_s.clone())) {
+            cur = derived.get_str(seq_s.clone())
+        } else {
+            var ev = events.arr_get(seq_i)
+            if t_gp(ev.share(), "type").as_str() == "user/message" {
+                cur = t_gp(ev, "data")
+            } else {
+                cur = t_gp(t_gp(ev, "data"), "message")
+            }
+        }
+        derived.set_str(seq_s, offload_message_images(cur, t_gp(tg, "imageIndexes")))
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn t_mock_on(state JsVal, ev_name JsVal, listener JsVal) JsVal {
+    var ls = t_gp(state, "listeners")
+    ls.set_str(ev_name.as_str(), listener)
+    return JsVal.of_undefined()
+}
+
+fn t_mock_reg_proj(state JsVal, proj JsVal) JsVal {
+    var ps = t_gp(state, "projections")
+    ps.arr_push(proj)
+    return JsVal.of_undefined()
+}
+
+fn t_mock_next(state JsVal) JsVal {
+    var n = t_gp(state.share(), "nextCount").as_int() + 1
+    state.set_str("nextCount", JsVal.of_int(n))
+    return JsVal.of_str("delegated")
+}
+
+type MockCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "event_at" {
+            return t_session_event_at(.state.share(), t_arg(args, 0))
+        }
+        if .op == "derive" {
+            return t_session_derive(.state.share(), t_arg(args, 0))
+        }
+        if .op == "append" {
+            return t_session_append(.state.share(), t_arg(args, 0), t_arg(args, 1))
+        }
+        if .op == "on" {
+            return t_mock_on(.state.share(), t_arg(args, 0), t_arg(args, 1))
+        }
+        if .op == "reg_proj" {
+            return t_mock_reg_proj(.state.share(), t_arg(args, 0))
+        }
+        if .op == "next" {
+            return t_mock_next(.state.share())
+        }
+        if .op == "throw_aborted" {
+            throw_plain_error("AbortError", "aborted")
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MockCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn t_call_listener(ls JsVal, ev_name Str, payload JsVal, next_fn JsVal) JsVal {
+    var fn_v = t_gp(ls, ev_name)
+    var args = List<JsVal>.new()
+    args.push(payload)
+    args.push(next_fn)
+    return proxy_apply(fn_v, JsVal.of_undefined(), args)
+}
+
+fn t_try_summary(ls JsVal, payload JsVal, next_fn JsVal) Str {
+    try {
+        var _r = t_call_listener(ls, "compaction/summary-error", payload, next_fn)
+        return "ok"
+    } catch m {
+        return t_err_text(m)
+    }
+}
+
+fn case_1_v01_offload_message_images_and_errors() void {
+    var id = "case_1_v01_offload_message_images_and_errors"
+    var blocks = t_arr3(t_txt("hi"), t_img("a", false), t_img("b", false))
+    var orig = t_msg("m1", blocks)
+    var out = offload_message_images(orig.share(), t_arr_int1(1))
+
+    var orig_unchanged = !t_is_off(orig.share(), 1) && !t_is_off(orig.share(), 2)
+    var out_marks = !t_is_off(out.share(), 1) && t_is_off(out.share(), 2)
+    var shared_txt = t_block_same(orig.share(), out.share(), 0)
+    var shared_img0 = t_block_same(orig.share(), out.share(), 1)
+    var changed_img1 = !t_block_same(orig, out.share(), 2)
+    var out_frozen = out.is_frozen() && t_gp(out.share(), "content").is_frozen() && t_gp(out.share(), "content").arr_get(2).is_frozen()
+
+    t_emit(id, 1, "offload_message", "\"origUnchanged\":" + t_jbool(orig_unchanged) + ",\"outImg0Off\":" + t_jbool(t_is_off(out.share(), 1)) + ",\"outImg1Off\":" + t_jbool(t_is_off(out.share(), 2)) + ",\"sharedText\":" + t_jbool(shared_txt) + ",\"sharedImg0\":" + t_jbool(shared_img0) + ",\"changedImg1\":" + t_jbool(changed_img1) + ",\"frozen\":" + t_jbool(out_frozen))
+
+    var err_already = t_try_offload_msg(out.share(), t_arr_int1(1))
+    var err_missing = t_try_offload_msg(out, t_arr_int1(5))
+    t_emit(id, 2, "offload_errors", "\"alreadyOffloadedErr\":" + t_jbool(t_has_substr(err_already, "image index 1 is already offloaded")) + ",\"missingErr\":" + t_jbool(t_has_substr(err_missing, "image index 5 does not exist")) + ",\"outMarksOk\":" + t_jbool(out_marks))
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_projection_validation_and_replay() void {
+    var id = "case_2_v02_projection_validation_and_replay"
+    var proj = image_offload_projection()
+    var u0 = t_ev_user(0, t_msg("u0", t_arr2(t_img("i0", false), t_img("i1", false))))
+    var t1 = t_ev_tool(1, t_msg("t1", t_arr2(t_img("t0", false), t_img("t1", false))))
+    var a2 = t_ev_asst(2, t_msg("a2", t_arr1(t_img("a0", false))))
+    var events = t_arr3(u0, t1, a2)
+    var nodes = t_arr3(JsVal.of_int(0), JsVal.of_int(1), JsVal.of_int(2))
+
+    var ev1 = t_proj_ev(t_arr2(t_target(0, t_arr_int1(0)), t_target(1, t_arr_int1(1))))
+    var res1 = t_proj_call(proj.share(), ev1, t_proj_ctx(nodes.share(), events.share(), 0, JsVal.of_object()))
+    var r1_u0 = res1.get_str("0")
+    var r1_t1 = res1.get_str("1")
+    var ev2 = t_proj_ev(t_arr1(t_target(0, t_arr_int1(1))))
+    var res2 = t_proj_call(proj.share(), ev2, t_proj_ctx(nodes.share(), events.share(), 0, res1))
+    var r2_u0 = res2.get_str("0")
+
+    t_emit(id, 1, "projection_replay", "\"projType\":" + t_jstr(t_gp(proj.share(), "type").as_str()) + ",\"s1u0\":[" + t_jbool(t_is_off(r1_u0.share(), 0)) + "," + t_jbool(t_is_off(r1_u0, 1)) + "],\"s1t1\":[" + t_jbool(t_is_off(r1_t1.share(), 0)) + "," + t_jbool(t_is_off(r1_t1, 1)) + "],\"s2u0\":[" + t_jbool(t_is_off(r2_u0.share(), 0)) + "," + t_jbool(t_is_off(r2_u0, 1)) + "]")
+
+    var ctx0 = t_proj_ctx(nodes.share(), events.share(), 0, JsVal.of_object())
+    var bad_null = JsVal.of_object()
+    bad_null.set_str("type", JsVal.of_str("image/offload"))
+    bad_null.set_str("data", JsVal.of_null())
+    var e_null = t_has_substr(t_try_project(proj.share(), bad_null, ctx0.share()), "nonempty targets")
+
+    var bad_extra = t_proj_ev(t_arr1(t_target(0, t_arr_int1(0))))
+    t_gp(bad_extra.share(), "data").set_str("extra", JsVal.of_bool(true))
+    var e_extra = t_has_substr(t_try_project(proj.share(), bad_extra, ctx0.share()), "nonempty targets")
+
+    var e_dup = t_has_substr(t_try_project(proj.share(), t_proj_ev(t_arr2(t_target(0, t_arr_int1(0)), t_target(0, t_arr_int1(1)))), ctx0.share()), "duplicate target seq 0")
+    var e_inc = t_has_substr(t_try_project(proj.share(), t_proj_ev(t_arr1(t_target(0, t_arr_int2(1, 0)))), ctx0.share()), "strictly increasing")
+    var e_eq = t_has_substr(t_try_project(proj.share(), t_proj_ev(t_arr1(t_target(0, t_arr_int2(0, 0)))), ctx0.share()), "strictly increasing")
+    var e_neg0 = t_has_substr(t_try_project(proj.share(), t_proj_ev(t_arr1(t_target(0, t_arr1(JsVal.of_neg_zero())))), ctx0.share()), "strictly increasing")
+    var e_asst = t_has_substr(t_try_project(proj.share(), t_proj_ev(t_arr1(t_target(2, t_arr_int1(0)))), ctx0.share()), "must be user/message")
+    var e_shadow = t_has_substr(t_try_project(proj, t_proj_ev(t_arr1(t_target(0, t_arr_int1(0)))), t_proj_ctx(t_arr1(JsVal.of_int(1)), events, 0, JsVal.of_object())), "not a current surface node")
+
+    t_emit(id, 2, "projection_reject", "\"rejNull\":" + t_jbool(e_null) + ",\"rejExtra\":" + t_jbool(e_extra) + ",\"rejDup\":" + t_jbool(e_dup) + ",\"rejDesc\":" + t_jbool(e_inc) + ",\"rejEq\":" + t_jbool(e_eq) + ",\"rejNegZero\":" + t_jbool(e_neg0) + ",\"rejAsst\":" + t_jbool(e_asst) + ",\"rejShadow\":" + t_jbool(e_shadow))
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_offload_oldest_images_order_and_skip() void {
+    var id = "case_3_v03_offload_oldest_images_order_and_skip"
+    var u0 = t_ev_user(0, t_msg("u0", t_arr2(t_img("i0", true), t_img("i1", false))))
+    var a1 = t_ev_asst(1, t_msg("a1", t_arr1(t_img("a0", false))))
+    var t2 = t_ev_tool(2, t_msg("t2", t_arr2(t_img("t0", false), t_img("t1", false))))
+    var st = JsVal.of_object()
+    var nodes = t_arr3(JsVal.of_int(0), JsVal.of_int(1), JsVal.of_int(2))
+    var sess = t_make_fake_session(t_arr3(u0, a1, t2), nodes.share(), st.share())
+
+    var ok1 = offload_oldest_images(sess.share(), nodes.share(), 2)
+    var app0 = t_gp(st.share(), "appends").arr_get(0)
+    var tgs0 = t_gp(t_gp(app0, "data"), "targets")
+    var tg0_seq = t_gp(tgs0.arr_get(0), "seq").as_int()
+    var tg0_idx = t_gp(tgs0.arr_get(0), "imageIndexes").arr_get(0).as_int()
+    var tg1_seq = t_gp(tgs0.arr_get(1), "seq").as_int()
+    var tg1_idx = t_gp(tgs0.arr_get(1), "imageIndexes").arr_get(0).as_int()
+
+    t_emit(id, 1, "offload_oldest", "\"ok1\":" + t_jbool(ok1) + ",\"tLen\":" + tgs0.arr_len().to(Str) + ",\"first\":[" + tg0_seq.to(Str) + "," + tg0_idx.to(Str) + "],\"second\":[" + tg1_seq.to(Str) + "," + tg1_idx.to(Str) + "]")
+
+    var ok2 = offload_oldest_images(sess.share(), nodes.share(), 5)
+    var ok3 = offload_oldest_images(sess, nodes, 1)
+    var app1 = t_gp(st.share(), "appends").arr_get(1)
+    var tgs1 = t_gp(t_gp(app1, "data"), "targets")
+    var s2_seq = t_gp(tgs1.arr_get(0), "seq").as_int()
+    var s2_idx = t_gp(tgs1.arr_get(0), "imageIndexes").arr_get(0).as_int()
+
+    t_emit(id, 2, "offload_exhaust", "\"ok2\":" + t_jbool(ok2) + ",\"ok3\":" + t_jbool(ok3) + ",\"totalAppends\":" + t_gp(st, "appends").arr_len().to(Str) + ",\"last\":[" + s2_seq.to(Str) + "," + s2_idx.to(Str) + "]")
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_plugin_apply_request_and_summary_error() void {
+    var id = "case_4_v04_plugin_apply_request_and_summary_error"
+    var mock_st = JsVal.of_object()
+    var ls = JsVal.of_object()
+    var projs = JsVal.of_array()
+    mock_st.set_str("listeners", ls.share())
+    mock_st.set_str("projections", projs.share())
+    mock_st.set_str("nextCount", JsVal.of_int(0))
+
+    var sessions_svc = JsVal.of_object()
+    sessions_svc.set_str("registerMessageProjection", register_js_function("regProj", 1, false, JsVal.of_undefined(), MockCb { op: "reg_proj", state: mock_st.share() }))
+    var ctx_js = JsVal.of_object()
+    ctx_js.set_str("sessions", sessions_svc)
+    ctx_js.set_str("on", register_js_function("on", 2, false, JsVal.of_undefined(), MockCb { op: "on", state: mock_st.share() }))
+    var ctx = Context { js_val: ctx_js, root_id: 0 }
+    apply(ctx)
+
+    var next_fn = register_js_function("next", 0, false, JsVal.of_undefined(), MockCb { op: "next", state: mock_st.share() })
+    var s_st = JsVal.of_object()
+    var u0 = t_ev_user(0, t_msg("u0", t_arr3(t_img("i0", false), t_img("i1", false), t_img("i2", false))))
+    var nodes = t_arr1(JsVal.of_int(0))
+    var sess = t_make_fake_session(t_arr1(u0), nodes.share(), s_st.share())
+    var agent = JsVal.of_object()
+    agent.set_str("session", sess.share())
+
+    var sig_ok = JsVal.of_object()
+    sig_ok.set_str("aborted", JsVal.of_bool(false))
+    var sig_ab = JsVal.of_object()
+    sig_ab.set_str("aborted", JsVal.of_bool(true))
+    sig_ab.set_str("throwIfAborted", register_js_function("throwIfAborted", 0, false, JsVal.of_undefined(), MockCb { op: "throw_aborted", state: JsVal.of_undefined() }))
+
+    var fail_ok = JsVal.of_object()
+    fail_ok.set_str("code", JsVal.of_str(IMAGE_OFFLOAD_REQUIRED_CODE))
+    fail_ok.set_str("offloadImages", JsVal.of_int(1))
+    var p_req_ok = JsVal.of_object()
+    p_req_ok.set_str("agent", agent.share())
+    p_req_ok.set_str("failure", fail_ok.share())
+    p_req_ok.set_str("signal", sig_ok.share())
+    var _r_prom = t_call_listener(ls.share(), "agent/request-error", p_req_ok, next_fn.share())
+
+    var p_req_ab = JsVal.of_object()
+    p_req_ab.set_str("agent", agent.share())
+    p_req_ab.set_str("failure", fail_ok)
+    p_req_ab.set_str("signal", sig_ab.share())
+    var r_ab = t_call_listener(ls.share(), "agent/request-error", p_req_ab, next_fn.share())
+
+    t_emit(id, 1, "plugin_request_error", "\"pluginName\":" + t_jstr(name) + ",\"projRegistered\":" + t_jbool(projs.arr_len() == 1 && t_gp(projs.arr_get(0), "type").as_str() == "image/offload") + ",\"reqAppends\":" + t_gp(s_st.share(), "appends").arr_len().to(Str) + ",\"abortedDelegated\":" + t_jbool(r_ab.tag() == TAG_STR && r_ab.as_str() == "delegated"))
+
+    var err_opts = JsVal.of_object()
+    err_opts.set_str("offloadImages", JsVal.of_int(1))
+    var llm_err = llm_error_create(JsVal.of_str("over budget"), JsVal.of_str(IMAGE_OFFLOAD_REQUIRED_CODE), err_opts)
+    var p_sum_ok = JsVal.of_object()
+    p_sum_ok.set_str("session", sess.share())
+    p_sum_ok.set_str("sourceEventSeqs", nodes.share())
+    p_sum_ok.set_str("error", llm_err.share())
+    p_sum_ok.set_str("signal", sig_ok.share())
+    var r_sum_ok = t_call_listener(ls.share(), "compaction/summary-error", p_sum_ok, next_fn.share())
+
+    var plain_fail = JsVal.of_object()
+    plain_fail.set_str("offloadImages", JsVal.of_int(1))
+    var plain_err = JsVal.of_object()
+    plain_err.set_str("message", JsVal.of_str("boom"))
+    plain_err.set_str("code", JsVal.of_str(IMAGE_OFFLOAD_REQUIRED_CODE))
+    plain_err.set_str("failure", plain_fail)
+    var p_sum_plain = JsVal.of_object()
+    p_sum_plain.set_str("session", sess.share())
+    p_sum_plain.set_str("sourceEventSeqs", nodes.share())
+    p_sum_plain.set_str("error", plain_err)
+    p_sum_plain.set_str("signal", sig_ok.share())
+    var r_sum_plain = t_call_listener(ls.share(), "compaction/summary-error", p_sum_plain, next_fn.share())
+
+    var p_sum_ok2 = JsVal.of_object()
+    p_sum_ok2.set_str("session", sess.share())
+    p_sum_ok2.set_str("sourceEventSeqs", nodes.share())
+    p_sum_ok2.set_str("error", llm_err.share())
+    p_sum_ok2.set_str("signal", sig_ok.share())
+    var _r_sum_ok2 = t_call_listener(ls.share(), "compaction/summary-error", p_sum_ok2, next_fn.share())
+
+    var p_sum_ex = JsVal.of_object()
+    p_sum_ex.set_str("session", sess.share())
+    p_sum_ex.set_str("sourceEventSeqs", nodes.share())
+    p_sum_ex.set_str("error", llm_err.share())
+    p_sum_ex.set_str("signal", sig_ok)
+    var r_sum_ex = t_call_listener(ls.share(), "compaction/summary-error", p_sum_ex, next_fn.share())
+
+    var p_sum_ab = JsVal.of_object()
+    p_sum_ab.set_str("session", sess)
+    p_sum_ab.set_str("sourceEventSeqs", nodes)
+    p_sum_ab.set_str("error", llm_err)
+    p_sum_ab.set_str("signal", sig_ab)
+    var ab_err = t_try_summary(ls, p_sum_ab, next_fn)
+
+    t_emit(id, 2, "plugin_summary_error", "\"sumOk\":" + t_jbool(r_sum_ok.tag() == TAG_BOOL && r_sum_ok.as_bool()) + ",\"sumExhaustedDelegated\":" + t_jbool(r_sum_ex.tag() == TAG_STR && r_sum_ex.as_str() == "delegated") + ",\"sumPlainDelegated\":" + t_jbool(r_sum_plain.tag() == TAG_STR && r_sum_plain.as_str() == "delegated") + ",\"sumAbortThrew\":" + t_jbool(t_has_substr(ab_err, "AbortError")) + ",\"totalAppends\":" + t_gp(s_st, "appends").arr_len().to(Str) + ",\"nextCount\":" + t_gp(mock_st, "nextCount").as_int().to(Str))
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_offload_message_images_and_errors()
+    case_2_v02_projection_validation_and_replay()
+    case_3_v03_offload_oldest_images_order_and_skip()
+    case_4_v04_plugin_apply_request_and_summary_error()
+    print("ALL_SPEC_PASS|4")
+}

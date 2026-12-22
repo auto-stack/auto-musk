@@ -1,0 +1,201 @@
+// Pure Auto `@deepseek-ai/dsh-compaction-image-offload` durable projection mirrored from
+// `packages/compaction/compaction-image-offload/src/projection.ts`
+// (blob 1dd0e81bd03688cf554df9bb12e62358feb2d38f) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use project_message.offload_message_images
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_FLOAT int = 13
+
+var _proj_box List<JsVal> = List<JsVal>.new()
+
+fn pr_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pr_is_record(value JsVal) bool {
+    return value.tag() == TAG_OBJECT
+}
+
+fn pr_is_array(value JsVal) bool {
+    var t = value.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+/// Canonical non-negative safe integer check (rejects -0 via TAG_NEG_ZERO=11, NaN, Inf, floats).
+fn pr_is_index(value JsVal) bool {
+    var t = value.tag()
+    if t == TAG_INT {
+        return value.as_int() >= 0
+    }
+    if t == TAG_FLOAT {
+        var f = value.as_f64()
+        return f >= 0.0d && f <= 9007199254740991.0d && f.to(i64).to(f64) == f
+    }
+    return false
+}
+
+fn pr_index_i64(value JsVal) i64 {
+    if value.tag() == TAG_INT {
+        return value.as_int().to(i64)
+    }
+    return value.as_f64().to(i64)
+}
+
+fn pr_i64_list_has(items List<i64>, needle i64) bool {
+    var i = 0
+    while i < items.len() {
+        if items.get(i) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn pr_arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pr_project_event(event JsVal, context JsVal) JsVal {
+    var data = pr_gp(event, "data")
+    if !pr_is_record(data.share()) {
+        throw_plain_error("Error", "image/offload: data must contain a nonempty targets array")
+    }
+    var data_keys = data.own_enumerable_string_keys()
+    var targets = pr_gp(data.share(), "targets")
+    if data_keys.len() != 1 || !pr_is_array(targets.share()) || targets.arr_len() == 0 {
+        throw_plain_error("Error", "image/offload: data must contain a nonempty targets array")
+    }
+    var messages = JsVal.of_object()
+    var nodes_arr = pr_gp(context.share(), "nodes")
+    var node_seqs = List<i64>.new()
+    if pr_is_array(nodes_arr.share()) {
+        var ni = 0
+        while ni < nodes_arr.arr_len() {
+            var nv = nodes_arr.arr_get(ni)
+            if pr_is_index(nv.share()) {
+                node_seqs.push(pr_index_i64(nv))
+            }
+            ni = ni + 1
+        }
+    }
+    var events = pr_gp(context.share(), "events")
+    var base_seq_v = pr_gp(context.share(), "baseSeq")
+    var base_seq i64 = 0
+    if pr_is_index(base_seq_v.share()) {
+        base_seq = pr_index_i64(base_seq_v)
+    }
+    var ctx_msgs = pr_gp(context, "messages")
+
+    var ti = 0
+    var tlen = targets.arr_len()
+    while ti < tlen {
+        var target = targets.arr_get(ti)
+        if !pr_is_record(target.share()) {
+            throw_plain_error("Error", "image/offload: each target must contain a seq and nonempty imageIndexes")
+        }
+        var tkeys = target.own_enumerable_string_keys()
+        var seq_v = pr_gp(target.share(), "seq")
+        var idxs_v = pr_gp(target.share(), "imageIndexes")
+        if tkeys.len() != 2 || !pr_is_index(seq_v.share()) || !pr_is_array(idxs_v.share()) || idxs_v.arr_len() == 0 {
+            throw_plain_error("Error", "image/offload: each target must contain a seq and nonempty imageIndexes")
+        }
+        var seq = pr_index_i64(seq_v)
+        var seq_str = seq.to(Str)
+        if messages.has_own(JsKey.str(seq_str.clone())) {
+            throw_plain_error("Error", "image/offload: duplicate target seq " + seq_str)
+        }
+        if !pr_i64_list_has(node_seqs, seq) {
+            throw_plain_error("Error", "image/offload: target seq " + seq_str + " is not a current surface node")
+        }
+        var ev_idx = seq - base_seq
+        var source = JsVal.of_undefined()
+        if pr_is_array(events.share()) && ev_idx >= 0 && ev_idx < events.arr_len().to(i64) {
+            source = events.arr_get(ev_idx.to(int))
+        }
+        var src_type_v = pr_gp(source.share(), "type")
+        var src_type = ""
+        if src_type_v.tag() == TAG_STR {
+            src_type = src_type_v.as_str()
+        }
+        if src_type != "user/message" && src_type != "tool/result" {
+            throw_plain_error("Error", "image/offload: target seq " + seq_str + " must be user/message or tool/result")
+        }
+        var prev i64 = -1
+        var ii = 0
+        var ilen = idxs_v.arr_len()
+        while ii < ilen {
+            var idx_v = idxs_v.arr_get(ii)
+            if !pr_is_index(idx_v.share()) {
+                throw_plain_error("Error", "image/offload: imageIndexes must be strictly increasing non-negative safe integers")
+            }
+            var cur = pr_index_i64(idx_v)
+            if cur <= prev {
+                throw_plain_error("Error", "image/offload: imageIndexes must be strictly increasing non-negative safe integers")
+            }
+            prev = cur
+            ii = ii + 1
+        }
+        var message = JsVal.of_undefined()
+        if ctx_msgs.tag() == TAG_OBJECT && ctx_msgs.has_own(JsKey.str(seq_str.clone())) {
+            message = ctx_msgs.get_str(seq_str.clone())
+        } else if src_type == "user/message" {
+            message = pr_gp(source, "data")
+        } else {
+            message = pr_gp(pr_gp(source, "data"), "message")
+        }
+        messages.set_str(seq_str, offload_message_images(message, idxs_v))
+        ti = ti + 1
+    }
+    return messages
+}
+
+type ProjCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "project" {
+            return pr_project_event(pr_arg_at(args, 0), pr_arg_at(args, 1))
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ProjCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+/// Atomic validation and reconstruction shared by live sessions and detached replay.
+pub fn image_offload_projection() JsVal {
+    if _proj_box.len() > 0 {
+        return _proj_box.get(0).share()
+    }
+    var obj = JsVal.of_object()
+    obj.set_str("type", JsVal.of_str("image/offload"))
+    obj.set_str("project", register_js_function("project", 2, false, JsVal.of_undefined(), ProjCb { op: "project", state: JsVal.of_undefined() }))
+    _proj_box.push(obj.share())
+    return obj
+}

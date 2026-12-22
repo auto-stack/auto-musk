@@ -1,0 +1,174 @@
+// Pure Auto `@deepseek-ai/dsh-compaction-image-offload` plugin barrel mirrored from
+// `packages/compaction/compaction-image-offload/src/index.ts`
+// (blob f6f68eaff50f365e641041868bfab425b4a9caaf) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_llm.index.IMAGE_OFFLOAD_REQUIRED_CODE
+use dsh_llm.index.is_llm_error
+
+pub use image_offload.offload_oldest_images
+pub use project_message.offload_message_images
+pub use projection.image_offload_projection
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FLOAT int = 13
+
+pub const name Str = "compaction-image-offload"
+
+pub fn plugin_inject() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str("agents"))
+    arr.arr_push(JsVal.of_str("sessions"))
+    return arr
+}
+
+fn cio_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cio_arg_at(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn cio_call_0(target JsVal, method Str) JsVal {
+    var fn_v = cio_gp(target.share(), method)
+    var args = List<JsVal>.new()
+    return proxy_apply(fn_v, target, args)
+}
+
+fn cio_call_1(target JsVal, method Str, arg0 JsVal) JsVal {
+    var fn_v = cio_gp(target.share(), method)
+    var args = List<JsVal>.new()
+    args.push(arg0)
+    return proxy_apply(fn_v, target, args)
+}
+
+fn cio_call_2(fn_v JsVal, this_v JsVal, arg0 JsVal, arg1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(arg0)
+    args.push(arg1)
+    return proxy_apply(fn_v, this_v, args)
+}
+
+fn cio_call_next(next_fn JsVal) JsVal {
+    var args = List<JsVal>.new()
+    return proxy_apply(next_fn, JsVal.of_undefined(), args)
+}
+
+fn cio_offload_count(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int()
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64().to(int)
+    }
+    return 0
+}
+
+fn cio_handle_request_error(payload JsVal, next_fn JsVal) JsVal {
+    var failure = cio_gp(payload.share(), "failure")
+    var code_v = cio_gp(failure.share(), "code")
+    var offload_v = cio_gp(failure, "offloadImages")
+    var signal = cio_gp(payload.share(), "signal")
+    var aborted_v = cio_gp(signal, "aborted")
+    var is_aborted = aborted_v.tag() == TAG_BOOL && aborted_v.as_bool()
+    if code_v.tag() != TAG_STR || code_v.as_str() != IMAGE_OFFLOAD_REQUIRED_CODE || offload_v.tag() == TAG_UNDEFINED || is_aborted {
+        return cio_call_next(next_fn)
+    }
+    var agent = cio_gp(payload, "agent")
+    var session = cio_gp(agent, "session")
+    var surface = cio_gp(session.share(), "surface")
+    var nodes = cio_gp(surface, "nodes")
+    if !offload_oldest_images(session, nodes, cio_offload_count(offload_v)) {
+        return cio_call_next(next_fn)
+    }
+    var action = JsVal.of_object()
+    action.set_str("kind", JsVal.of_str("retry"))
+    return promise_resolve(action)
+}
+
+fn cio_handle_summary_error(payload JsVal, next_fn JsVal) JsVal {
+    var err = cio_gp(payload.share(), "error")
+    if !is_llm_error(err.share()) {
+        return cio_call_next(next_fn)
+    }
+    var code_v = cio_gp(err.share(), "code")
+    var failure = cio_gp(err, "failure")
+    var offload_v = cio_gp(failure, "offloadImages")
+    if code_v.tag() != TAG_STR || code_v.as_str() != IMAGE_OFFLOAD_REQUIRED_CODE || offload_v.tag() == TAG_UNDEFINED {
+        return cio_call_next(next_fn)
+    }
+    var signal = cio_gp(payload.share(), "signal")
+    var st = signal.tag()
+    if st != TAG_UNDEFINED && st != TAG_NULL {
+        var throw_fn = cio_gp(signal.share(), "throwIfAborted")
+        if throw_fn.tag() != TAG_UNDEFINED {
+            var _t = cio_call_0(signal, "throwIfAborted")
+        }
+    }
+    var session = cio_gp(payload.share(), "session")
+    var seqs = cio_gp(payload, "sourceEventSeqs")
+    if !offload_oldest_images(session, seqs, cio_offload_count(offload_v)) {
+        return cio_call_next(next_fn)
+    }
+    return JsVal.of_bool(true)
+}
+
+type CioCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "request_error" {
+            return cio_handle_request_error(cio_arg_at(args, 0), cio_arg_at(args, 1))
+        }
+        if .op == "summary_error" {
+            return cio_handle_summary_error(cio_arg_at(args, 0), cio_arg_at(args, 1))
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CioCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+/// Mount agent and summary recovery listeners without configuration (`apply`).
+pub fn apply(ctx Context) void {
+    var sessions = cio_gp(ctx.js_val.share(), "sessions")
+    var _reg = cio_call_1(sessions, "registerMessageProjection", image_offload_projection())
+    var on_fn = cio_gp(ctx.js_val.share(), "on")
+    var _l1 = cio_call_2(
+        on_fn.share(),
+        ctx.js_val.share(),
+        JsVal.of_str("agent/request-error"),
+        register_js_function("onRequestError", 2, false, JsVal.of_undefined(), CioCb { op: "request_error", state: JsVal.of_undefined() }),
+    )
+    var _l2 = cio_call_2(
+        on_fn,
+        ctx.js_val,
+        JsVal.of_str("compaction/summary-error"),
+        register_js_function("onSummaryError", 2, false, JsVal.of_undefined(), CioCb { op: "summary_error", state: JsVal.of_undefined() }),
+    )
+}
