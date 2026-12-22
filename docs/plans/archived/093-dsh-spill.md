@@ -1,6 +1,6 @@
 # PLAN-093: `@deepseek-ai/dsh-spill`
 
-- 状态: 进行中
+- 状态: 已完成
 - 上游包: `@deepseek-ai/dsh-spill` (`packages/spill/spill`)
 - 固定提交: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - 源码文件: `src/types.ts`、`src/index.ts` (2/2)
