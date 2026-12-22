@@ -1,0 +1,298 @@
+// Auto dual-side probe mirror for `tools/dsh/probes/shell.ts` (PLAN-083).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_shell.index.DSH_ENV_PREFIX
+use dsh_shell.index.ShellExecutor
+use dsh_shell.index.parse_exit_status
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn settle() void {
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+    drain_microtasks()
+}
+
+fn has_substring(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.sub(i, i + nn) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn emit_trace(case_name Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(case_name))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind == 0 {
+            var kn = keys.get(i).str_key.clone()
+            row.set_str(kn.clone(), gp(fields.share(), kn))
+        }
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+type ShStubCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        if .op == "stub_ctor" {
+            var ctx_js = args.get(0).share()
+            var root_id = gp(.state.share(), "root_id").as_int()
+            var ctx = Context { js_val: ctx_js, root_id: root_id }
+            var base = ShellExecutor.construct_base(ctx).js_val
+            base.set_str("resolve", mk_cb("stub_resolve", JsVal.of_undefined()))
+            base.set_str("execute", mk_cb("stub_execute", JsVal.of_undefined()))
+            return base
+        }
+        if .op == "stub_resolve" {
+            var req = args.get(0).share()
+            var out = JsVal.of_object()
+            out.set_str("command", gp(req.share(), "command"))
+            var wd = gp(req.share(), "workdir")
+            if wd.tag() == TAG_UNDEFINED { wd = JsVal.of_str("/stub") }
+            out.set_str("workdir", wd)
+            var tm = gp(req.share(), "timeoutMs")
+            if tm.tag() == TAG_UNDEFINED { tm = JsVal.of_int(1000) }
+            out.set_str("timeoutMs", tm)
+            var oe = gp(req.share(), "onExpiry")
+            if oe.tag() == TAG_UNDEFINED { oe = JsVal.of_str("kill") }
+            out.set_str("onExpiry", oe)
+            var sm = gp(req, "stdoutMaxBytes")
+            if sm.tag() == TAG_UNDEFINED { sm = JsVal.of_int(64000) }
+            out.set_str("stdoutMaxBytes", sm)
+            return out
+        }
+        if .op == "stub_execute" {
+            var sp = args.get(0).share()
+            var proc = JsVal.of_object()
+            proc.set_str("status", JsVal.of_str("running"))
+            proc.set_str("exitCode", JsVal.of_null())
+            proc.set_str("signal", JsVal.of_null())
+            proc.set_str("done", promise_resolve(JsVal.of_undefined()))
+            proc.set_str("kill", mk_cb("proc_kill", proc.share()))
+            proc.set_str("result", mk_cb("proc_result", sp))
+            return promise_resolve(proc)
+        }
+        if .op == "proc_kill" {
+            if gp(.state.share(), "status").as_str() != "running" {
+                return JsVal.of_bool(false)
+            }
+            .state.set_str("status", JsVal.of_str("killed"))
+            return JsVal.of_bool(true)
+        }
+        if .op == "proc_result" {
+            var so = JsVal.of_object()
+            so.set_str("text", JsVal.of_str("ok"))
+            so.set_str("truncated", JsVal.of_bool(false))
+            var se = JsVal.of_object()
+            se.set_str("text", JsVal.of_str(""))
+            se.set_str("truncated", JsVal.of_bool(false))
+            var r = JsVal.of_object()
+            r.set_str("exitCode", JsVal.of_int(0))
+            r.set_str("signal", JsVal.of_null())
+            r.set_str("timedOut", JsVal.of_bool(false))
+            r.set_str("aborted", JsVal.of_bool(false))
+            r.set_str("timeoutMs", gp(.state, "timeoutMs"))
+            r.set_str("stdout", so)
+            r.set_str("stderr", se)
+            return promise_resolve(r)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ShStubCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), ShStubCb { op: op, state: state })
+}
+
+fn make_stub_ctor(name Str, root_id int) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("root_id", JsVal.of_int(root_id))
+    var cb JsCallable = ShStubCb { op: "stub_ctor", state: st }
+    return Service.define_subclass(name, ShellExecutor.ctor_js(), cb)
+}
+
+fn case_1_v01_parse_exit_codes() void {
+    var c = "case_1_v01_parse_exit_codes"
+    var f1 = JsVal.of_object()
+    f1.set_str("prefix", JsVal.of_str(DSH_ENV_PREFIX))
+    f1.set_str("clean", parse_exit_status("hi\n\n"))
+    f1.set_str("empty", parse_exit_status(""))
+    f1.set_str("noNewlineExit", parse_exit_status("[exit code: 5]"))
+    f1.set_str("noNewlineSig", parse_exit_status("[killed by signal: SIGKILL]"))
+    emit_trace(c, 1, "clean_and_missing_leading_newline", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("exit3", parse_exit_status("oops\n[exit code: 3]"))
+    f2.set_str("exit0", parse_exit_status("done\n[exit code: 0]"))
+    f2.set_str("timeoutKept", parse_exit_status("slow\n[timed out after 100ms]\n[exit code: 143]"))
+    emit_trace(c, 2, "nonzero_exit_and_timeout_body", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_2_v02_parse_signal_precedence() void {
+    var c = "case_2_v02_parse_signal_precedence"
+    var f1 = JsVal.of_object()
+    f1.set_str("sigkill", parse_exit_status("gone\n[killed by signal: SIGKILL]"))
+    f1.set_str("sigterm", parse_exit_status("stop\n[killed by signal: SIGTERM]"))
+    f1.set_str("multiMarker", parse_exit_status("line\n[exit code: 9]\n[killed by signal: SIGINT]"))
+    emit_trace(c, 1, "signal_kills", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("emptySig", parse_exit_status("x\n[killed by signal: ]"))
+    f2.set_str("nonDigitExit", parse_exit_status("x\n[exit code: abc]"))
+    f2.set_str("trailingText", parse_exit_status("x\n[exit code: 2] trailing"))
+    f2.set_str("bracketInSig", parse_exit_status("x\n[killed by signal: SIG[1]]"))
+    emit_trace(c, 2, "malformed_markers_stay_body", f2)
+    print("CASE_PASS|" + c)
+}
+
+fn case_3_v03_executor_mount_and_resolve() void {
+    var c = "case_3_v03_executor_mount_and_resolve"
+    var ctx = Context.new()
+    var fiber = ctx.plugin(make_stub_ctor("StubExecutor", ctx.root_id), JsVal.of_undefined())
+    settle()
+    var sh = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("shell"))
+    var req = JsVal.of_object()
+    req.set_str("command", JsVal.of_str("echo hi"))
+    var sp = call_1(gp(sh.share(), "resolve"), sh.share(), req)
+    var sm = gp(sh.share(), "sandboxMode")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("command", gp(sp.share(), "command"))
+    f1.set_str("workdir", gp(sp.share(), "workdir"))
+    f1.set_str("timeoutMs", gp(sp.share(), "timeoutMs"))
+    f1.set_str("onExpiry", gp(sp.share(), "onExpiry"))
+    f1.set_str("stdoutMaxBytes", gp(sp.share(), "stdoutMaxBytes"))
+    f1.set_str("sandboxModeIsUndefined", JsVal.of_bool(sm.tag() == TAG_UNDEFINED))
+    emit_trace(c, 1, "mounts_and_resolves_defaults", f1)
+
+    var proc_p = call_1(gp(sh.share(), "execute"), sh, sp)
+    settle()
+    var proc = promise_value(proc_p)
+    var res_p = call_0(gp(proc.share(), "result"), proc.share())
+    settle()
+    var res = promise_value(res_p)
+    var kill1 = call_0(gp(proc.share(), "kill"), proc.share())
+    var kill2 = call_0(gp(proc.share(), "kill"), proc.share())
+    var f2 = JsVal.of_object()
+    f2.set_str("exitCode", gp(res.share(), "exitCode"))
+    f2.set_str("stdoutText", gp(gp(res, "stdout"), "text"))
+    f2.set_str("kill1", kill1)
+    f2.set_str("kill2", kill2)
+    f2.set_str("statusAfterKill", gp(proc, "status"))
+    emit_trace(c, 2, "executes_and_kills_idempotently", f2)
+
+    var _fd = fiber.dispose()
+    settle()
+    var _cd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn case_4_v04_duplicate_and_dispose() void {
+    var c = "case_4_v04_duplicate_and_dispose"
+    var ctx = Context.new()
+    var fiber = ctx.plugin(make_stub_ctor("StubExecutor", ctx.root_id), JsVal.of_undefined())
+    settle()
+    var sh = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("shell"))
+    var f1 = JsVal.of_object()
+    f1.set_str("mountedBefore", JsVal.of_bool(sh.tag() != TAG_UNDEFINED))
+    f1.set_str("sandboxModeIsUndefined", JsVal.of_bool(gp(sh, "sandboxMode").tag() == TAG_UNDEFINED))
+    emit_trace(c, 1, "mounted_before_dup", f1)
+
+    var dup_threw = false
+    var dup_mentions = false
+    try {
+        var f2_obj = ctx.plugin(make_stub_ctor("SecondExecutor", ctx.root_id), JsVal.of_undefined())
+        settle()
+        var sp2 = f2_obj.await_settled()
+        settle()
+        if promise_state(sp2.share()) == 2 {
+            dup_threw = true
+            var r = promise_reason(sp2)
+            var rmsg = gp(r, "message")
+            if rmsg.tag() == TAG_STR {
+                dup_mentions = has_substring(rmsg.as_str(), "service \"shell\" has been registered")
+            }
+        }
+    } catch m {
+        dup_threw = true
+        var ev = take_thrown_val(m)
+        var msg = gp(ev, "message")
+        if msg.tag() == TAG_STR {
+            dup_mentions = has_substring(msg.as_str(), "service \"shell\" has been registered")
+        }
+    }
+    var _fd = fiber.dispose()
+    settle()
+    var after_sh = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("shell"))
+    var f2 = JsVal.of_object()
+    f2.set_str("dupThrew", JsVal.of_bool(dup_threw))
+    f2.set_str("dupMentionsShell", JsVal.of_bool(dup_mentions))
+    f2.set_str("mountedAfter", JsVal.of_bool(after_sh.tag() != TAG_UNDEFINED))
+    emit_trace(c, 2, "rejects_duplicate_and_unmounts", f2)
+    var _cd = ctx.fiber().dispose()
+    print("CASE_PASS|" + c)
+}
+
+fn main() void {
+    case_1_v01_parse_exit_codes()
+    case_2_v02_parse_signal_precedence()
+    case_3_v03_executor_mount_and_resolve()
+    case_4_v04_duplicate_and_dispose()
+    print("ALL_SPEC_PASS|4")
+}
