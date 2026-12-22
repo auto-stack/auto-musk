@@ -1,0 +1,277 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-jobs` (PLAN-089).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_jobs.index.JobRegistry
+use dsh_jobs.index.is_job_error
+use dsh_jobs.index.is_job_harness_error
+use dsh_jobs.index.job_error_base_check
+use dsh_jobs.index.job_error_codes
+use dsh_jobs.index.job_id
+use dsh_jobs.index.js_job_registry_ctor
+use dsh_jobs.index.make_job_error
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn t_jbool(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn t_jstr(s Str) Str {
+    return js_json_stringify(JsVal.of_str(s))
+}
+
+fn t_emit(case_id Str, step int, op Str, fields Str) void {
+    print("TRACE|{\"case\":" + t_jstr(case_id) + ",\"step\":" + step.to(Str) + ",\"op\":" + t_jstr(op) + "," + fields + "}")
+}
+
+fn t_err_msg(m Str) Str {
+    var ev = take_thrown_val(m.clone())
+    var mv = t_gp(ev, "message")
+    if mv.tag() == TAG_STR {
+        return mv.as_str()
+    }
+    return m
+}
+
+fn t_make_job(id Str, label Str, owner Str, status Str, has_owner bool) JsVal {
+    var j = JsVal.of_object()
+    j.set_str("id", JsVal.of_str(id))
+    j.set_str("label", JsVal.of_str(label))
+    if has_owner {
+        j.set_str("owner", JsVal.of_str(owner))
+    }
+    j.set_str("status", JsVal.of_str(status))
+    return j
+}
+
+type JbTestCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "stub_list" {
+            return t_gp(.state.share(), "jobs")
+        }
+        if .op == "stub_kill" {
+            var jid = t_arg(args, 0).as_str()
+            var owner = t_arg(args, 1).as_str()
+            var reason = t_arg(args, 2).as_str()
+            var kills = t_gp(.state.share(), "kills")
+            var rec = JsVal.of_object()
+            rec.set_str("id", JsVal.of_str(jid.clone()))
+            rec.set_str("owner", JsVal.of_str(owner))
+            rec.set_str("reason", JsVal.of_str(reason))
+            kills.arr_push(rec)
+            var fail_id = t_gp(.state, "failId")
+            if fail_id.tag() == TAG_STR && fail_id.as_str() == jid {
+                throw_plain_error("Error", "producer refused")
+            }
+            return JsVal.of_str("requested")
+        }
+        if .op == "stub_ctor" {
+            var ctx_js = t_arg(args, 0)
+            var ctx = Context { js_val: ctx_js, root_id: 0 }
+            var inst = JsVal.of_object_with_proto(t_gp(js_job_registry_ctor(), "prototype"))
+            inst.set_str("list", register_js_function("list", 0, false, JsVal.of_undefined(), JbTestCb { op: "stub_list", state: .state.share() }))
+            inst.set_str("kill", register_js_function("kill", 0, false, JsVal.of_undefined(), JbTestCb { op: "stub_kill", state: .state.share() }))
+            return JobRegistry.construct_subclass(ctx, inst).js_val
+        }
+        if .op == "on" {
+            var ev_name = t_arg(args, 0).as_str()
+            t_gp(.state.share(), "listeners").set_str(ev_name, t_arg(args, 1))
+            return JsVal.of_undefined()
+        }
+        if .op == "warn" {
+            t_gp(.state.share(), "warnings").arr_push(t_arg(args, 0))
+            return JsVal.of_undefined()
+        }
+        if .op == "next_empty" {
+            return promise_resolve(JsVal.of_array())
+        }
+        if .op == "next_other" {
+            var o = JsVal.of_object()
+            o.set_str("kind", JsVal.of_str("other"))
+            o.set_str("items", JsVal.of_array())
+            var a = JsVal.of_array()
+            a.arr_push(o)
+            return promise_resolve(a)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = JbTestCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn case_1_v01_brand_and_job_error_codes() void {
+    var id = "case_1_v01_brand_and_job_error_codes"
+    var bid = job_id("bash-0123456789abcdef")
+    var codes = job_error_codes()
+    var cause = JsVal.of_object()
+    cause.set_str("why", JsVal.of_str("cap"))
+    var opts = JsVal.of_object()
+    opts.set_str("cause", cause)
+    var err = make_job_error("limit reached", "JOB_LIMIT_REACHED", opts)
+    t_emit(id, 1, "brand_and_codes", "\"id\":" + t_jstr(bid) + ",\"count\":" + codes.len().to(Str) + ",\"first\":" + t_jstr(codes.get(0).clone()) + ",\"last\":" + t_jstr(codes.get(6).clone()))
+    t_emit(id, 2, "job_error", "\"name\":" + t_jstr(t_gp(err.share(), "name").as_str()) + ",\"code\":" + t_jstr(t_gp(err.share(), "code").as_str()) + ",\"isJobErr\":" + t_jbool(is_job_error(err.share())) + ",\"isHarnessErr\":" + t_jbool(is_job_harness_error(err.share())) + ",\"hasCause\":" + t_jbool(err.has_own(JsKey.str("cause"))) + ",\"baseOk\":" + t_jbool(job_error_base_check("m", "JOB_NOT_FOUND")))
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_direct_seam_load_fence() void {
+    var id = "case_2_v02_direct_seam_load_fence"
+    var ctx = Context.new()
+    var err_msg = ""
+    try {
+        var ctor = js_job_registry_ctor()
+        var args = List<JsVal>.new()
+        args.push(ctx.js_val.share())
+        var _r = proxy_apply(ctor, JsVal.of_undefined(), args)
+        err_msg = "ok"
+    } catch m {
+        err_msg = t_err_msg(m)
+    }
+    var get_fn = t_gp(ctx.js_val.share(), "get")
+    var gargs = List<JsVal>.new()
+    gargs.push(JsVal.of_str("jobs"))
+    var after_jobs = proxy_apply(get_fn, ctx.js_val.share(), gargs)
+    var _cd = ctx.fiber().dispose()
+    t_emit(id, 1, "direct_load", "\"threw\":" + t_jbool(err_msg != "ok") + ",\"msg\":" + t_jstr(err_msg))
+    t_emit(id, 2, "fence_ctx", "\"emptyAfter\":" + t_jbool(after_jobs.tag() == TAG_UNDEFINED))
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_archive_activity_filtering() void {
+    var id = "case_3_v03_archive_activity_filtering"
+    var jobs = JsVal.of_array()
+    jobs.arr_push(t_make_job("j-run", "build", "s1", "running", true))
+    jobs.arr_push(t_make_job("j-stop", "lint", "s1", "stopping", true))
+    jobs.arr_push(t_make_job("j-done", "test", "s1", "completed", true))
+    jobs.arr_push(t_make_job("j-unowned", "bg", "", "running", false))
+    jobs.arr_push(t_make_job("j-foreign", "other", "s2", "running", true))
+
+    var st = JsVal.of_object()
+    st.set_str("jobs", jobs)
+    st.set_str("kills", JsVal.of_array())
+    st.set_str("listeners", JsVal.of_object())
+    st.set_str("warnings", JsVal.of_array())
+
+    var logger = JsVal.of_object()
+    logger.set_str("warn", register_js_function("warn", 0, false, JsVal.of_undefined(), JbTestCb { op: "warn", state: st.share() }))
+    var ctx_js = JsVal.of_object()
+    ctx_js.set_str("logger", logger)
+    ctx_js.set_str("on", register_js_function("on", 0, false, JsVal.of_undefined(), JbTestCb { op: "on", state: st.share() }))
+    var refl = JsVal.of_object()
+    refl.set_str("provide", register_js_function("provide", 0, false, JsVal.of_undefined(), JbTestCb { op: "noop", state: JsVal.of_undefined() }))
+    ctx_js.set_str("reflect", refl)
+
+    var inst = JsVal.of_object_with_proto(t_gp(js_job_registry_ctor(), "prototype"))
+    inst.set_str("list", register_js_function("list", 0, false, JsVal.of_undefined(), JbTestCb { op: "stub_list", state: st.share() }))
+    inst.set_str("kill", register_js_function("kill", 0, false, JsVal.of_undefined(), JbTestCb { op: "stub_kill", state: st.share() }))
+    var _rt = JobRegistry.construct_subclass(Context { js_val: ctx_js, root_id: 0 }, inst)
+
+    var act_fn = t_gp(t_gp(st.share(), "listeners"), "workspace/session-activity")
+    var p1 = JsVal.of_object()
+    p1.set_str("sessionId", JsVal.of_str("s1"))
+    var args1 = List<JsVal>.new()
+    args1.push(p1)
+    args1.push(register_js_function("next", 0, false, JsVal.of_undefined(), JbTestCb { op: "next_other", state: JsVal.of_undefined() }))
+    var res1_p = proxy_apply(act_fn.share(), JsVal.of_undefined(), args1)
+    drain_microtasks()
+    var res1 = promise_value(res1_p)
+    var own = res1.arr_get(0)
+    var own_items = t_gp(own.share(), "items")
+    t_emit(id, 1, "activity_s1", "\"len\":" + res1.arr_len().to(Str) + ",\"kind\":" + t_jstr(t_gp(own, "kind").as_str()) + ",\"ids\":[" + t_jstr(t_gp(own_items.arr_get(0), "id").as_str()) + "," + t_jstr(t_gp(own_items.arr_get(1), "id").as_str()) + "],\"nextKind\":" + t_jstr(t_gp(res1.arr_get(1), "kind").as_str()))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("sessionId", JsVal.of_str("s3"))
+    var args2 = List<JsVal>.new()
+    args2.push(p2)
+    args2.push(register_js_function("next", 0, false, JsVal.of_undefined(), JbTestCb { op: "next_empty", state: JsVal.of_undefined() }))
+    var res2_p = proxy_apply(act_fn, JsVal.of_undefined(), args2)
+    drain_microtasks()
+    var res2 = promise_value(res2_p)
+    t_emit(id, 2, "activity_s3", "\"len\":" + res2.arr_len().to(Str))
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_archive_stop_kills_and_isolates_errors() void {
+    var id = "case_4_v04_archive_stop_kills_and_isolates_errors"
+    var jobs = JsVal.of_array()
+    jobs.arr_push(t_make_job("j-bad", "bad", "s1", "running", true))
+    jobs.arr_push(t_make_job("j-good", "good", "s1", "stopping", true))
+    jobs.arr_push(t_make_job("j-done", "done", "s1", "failed", true))
+
+    var st = JsVal.of_object()
+    st.set_str("jobs", jobs)
+    st.set_str("kills", JsVal.of_array())
+    st.set_str("listeners", JsVal.of_object())
+    st.set_str("warnings", JsVal.of_array())
+    st.set_str("failId", JsVal.of_str("j-bad"))
+
+    var logger = JsVal.of_object()
+    logger.set_str("warn", register_js_function("warn", 0, false, JsVal.of_undefined(), JbTestCb { op: "warn", state: st.share() }))
+    var ctx_js = JsVal.of_object()
+    ctx_js.set_str("logger", logger)
+    ctx_js.set_str("on", register_js_function("on", 0, false, JsVal.of_undefined(), JbTestCb { op: "on", state: st.share() }))
+    var refl = JsVal.of_object()
+    refl.set_str("provide", register_js_function("provide", 0, false, JsVal.of_undefined(), JbTestCb { op: "noop", state: JsVal.of_undefined() }))
+    ctx_js.set_str("reflect", refl)
+
+    var inst = JsVal.of_object_with_proto(t_gp(js_job_registry_ctor(), "prototype"))
+    inst.set_str("list", register_js_function("list", 0, false, JsVal.of_undefined(), JbTestCb { op: "stub_list", state: st.share() }))
+    inst.set_str("kill", register_js_function("kill", 0, false, JsVal.of_undefined(), JbTestCb { op: "stub_kill", state: st.share() }))
+    var _rt = JobRegistry.construct_subclass(Context { js_val: ctx_js, root_id: 0 }, inst)
+
+    var stop_fn = t_gp(t_gp(st.share(), "listeners"), "workspace/session-stop")
+    var p1 = JsVal.of_object()
+    p1.set_str("sessionId", JsVal.of_str("s1"))
+    var args1 = List<JsVal>.new()
+    args1.push(p1)
+    var _sr = proxy_apply(stop_fn, JsVal.of_undefined(), args1)
+
+    var kills = t_gp(st.share(), "kills")
+    var warns = t_gp(st, "warnings")
+    t_emit(id, 1, "stop_kills", "\"killCount\":" + kills.arr_len().to(Str) + ",\"k0\":" + t_jstr(t_gp(kills.arr_get(0), "id").as_str()) + ",\"k1\":" + t_jstr(t_gp(kills.arr_get(1), "id").as_str()) + ",\"reason\":" + t_jstr(t_gp(kills.arr_get(1), "reason").as_str()))
+    t_emit(id, 2, "stop_warns", "\"warnCount\":" + warns.arr_len().to(Str) + ",\"warnHasBad\":" + t_jbool(warns.arr_get(0).as_str() == "jobs: killing \"j-bad\" for an archived Session failed: Error: producer refused"))
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_brand_and_job_error_codes()
+    case_2_v02_direct_seam_load_fence()
+    case_3_v03_archive_activity_filtering()
+    case_4_v04_archive_stop_kills_and_isolates_errors()
+    print("ALL_SPEC_PASS|4")
+}

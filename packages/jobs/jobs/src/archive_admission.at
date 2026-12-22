@@ -1,0 +1,205 @@
+// Pure Auto `@deepseek-ai/dsh-jobs` archive-admission helper mirrored from
+// `packages/jobs/jobs/src/archive-admission.ts`
+// (blob a7e876b0117f738803edfc43b62474430afd77df) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+fn jaa_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn jaa_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn jaa_call_1(target JsVal, method Str, a0 JsVal) JsVal {
+    var fn_v = jaa_gp(target.share(), method)
+    var args = List<JsVal>.new()
+    args.push(a0)
+    return proxy_apply(fn_v, target, args)
+}
+
+fn jaa_call_2(fn_v JsVal, this_v JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0)
+    args.push(a1)
+    return proxy_apply(fn_v, this_v, args)
+}
+
+fn jaa_call_3(target JsVal, method Str, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var fn_v = jaa_gp(target.share(), method)
+    var args = List<JsVal>.new()
+    args.push(a0)
+    args.push(a1)
+    args.push(a2)
+    return proxy_apply(fn_v, target, args)
+}
+
+fn jaa_running_jobs(registry JsVal, owner JsVal) JsVal {
+    var owner_str = ""
+    if owner.tag() == TAG_STR {
+        owner_str = owner.as_str()
+    }
+    var list = jaa_call_1(registry, "list", owner)
+    var out = JsVal.of_array()
+    var n = list.arr_len()
+    var i = 0
+    while i < n {
+        var job = list.arr_get(i)
+        var j_owner = jaa_gp(job.share(), "owner")
+        var j_status = jaa_gp(job.share(), "status")
+        if j_owner.tag() == TAG_STR && j_owner.as_str() == owner_str && j_status.tag() == TAG_STR {
+            var st = j_status.as_str()
+            if st == "running" || st == "stopping" {
+                out.arr_push(job)
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn jaa_warn(ctx_js JsVal, msg Str) void {
+    var logger = jaa_gp(ctx_js, "logger")
+    if logger.tag() != TAG_UNDEFINED && logger.tag() != TAG_NULL {
+        var warn_fn = jaa_gp(logger.share(), "warn")
+        if warn_fn.tag() != TAG_UNDEFINED {
+            var args = List<JsVal>.new()
+            args.push(JsVal.of_str(msg))
+            var _w = proxy_apply(warn_fn, logger, args)
+        }
+    }
+}
+
+fn jaa_err_str(m Str) Str {
+    var ev = take_thrown_val(m.clone())
+    var nv = jaa_gp(ev.share(), "name")
+    var mv = jaa_gp(ev, "message")
+    if nv.tag() == TAG_STR && mv.tag() == TAG_STR {
+        return nv.as_str() + ": " + mv.as_str()
+    }
+    if mv.tag() == TAG_STR {
+        return mv.as_str()
+    }
+    return m
+}
+
+type JaaCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "activity" {
+            var payload = jaa_arg(args, 0)
+            var next_fn = jaa_arg(args, 1)
+            var session_id = jaa_gp(payload, "sessionId")
+            var jobs = jaa_running_jobs(jaa_gp(.state.share(), "registry"), session_id)
+            var rest_p = promise_resolve(proxy_apply(next_fn, JsVal.of_undefined(), List<JsVal>.new()))
+            var cb_st = JsVal.of_object()
+            cb_st.set_str("jobs", jobs)
+            var then_cb = register_js_function("mergeActivity", 0, false, JsVal.of_undefined(), JaaCb { op: "merge_activity", state: cb_st })
+            return promise_then(rest_p, then_cb, JsVal.of_undefined())
+        }
+        if .op == "merge_activity" {
+            var rest = jaa_arg(args, 0)
+            var jobs = jaa_gp(.state.share(), "jobs")
+            if jobs.arr_len() == 0 {
+                return rest
+            }
+            var items = JsVal.of_array()
+            var i = 0
+            while i < jobs.arr_len() {
+                var j = jobs.arr_get(i)
+                var it = JsVal.of_object()
+                it.set_str("id", jaa_gp(j.share(), "id"))
+                it.set_str("label", jaa_gp(j, "label"))
+                items.arr_push(it)
+                i = i + 1
+            }
+            var own = JsVal.of_object()
+            own.set_str("kind", JsVal.of_str("job"))
+            own.set_str("items", items)
+            var out = JsVal.of_array()
+            out.arr_push(own)
+            var k = 0
+            while k < rest.arr_len() {
+                out.arr_push(rest.arr_get(k))
+                k = k + 1
+            }
+            return out
+        }
+        if .op == "stop" {
+            var payload = jaa_arg(args, 0)
+            var session_id = jaa_gp(payload, "sessionId")
+            var registry = jaa_gp(.state.share(), "registry")
+            var ctx_js = jaa_gp(.state.share(), "ctx")
+            var jobs = jaa_running_jobs(registry.share(), session_id.share())
+            var i = 0
+            while i < jobs.arr_len() {
+                var job = jobs.arr_get(i)
+                var jid = jaa_gp(job, "id")
+                var jid_str = jid.as_str()
+                var failed = false
+                var emsg = ""
+                try {
+                    var _k = jaa_call_3(registry.share(), "kill", jid, session_id.share(), JsVal.of_str("session archived"))
+                } catch m {
+                    failed = true
+                    emsg = jaa_err_str(m)
+                }
+                if failed {
+                    jaa_warn(ctx_js.share(), "jobs: killing \"" + jid_str + "\" for an archived Session failed: " + emsg)
+                }
+                i = i + 1
+            }
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = JaaCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+/// Answer `workspace/session-activity` and `workspace/session-stop` for the registry's fiber (`installJobArchiveAdmission`).
+pub fn install_job_archive_admission(ctx Context, registry JsVal) void {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.js_val.share())
+    st.set_str("registry", registry)
+    var on_fn = jaa_gp(ctx.js_val.share(), "on")
+    var _l1 = jaa_call_2(
+        on_fn.share(),
+        ctx.js_val.share(),
+        JsVal.of_str("workspace/session-activity"),
+        register_js_function("onSessionActivity", 0, false, JsVal.of_undefined(), JaaCb { op: "activity", state: st.share() }),
+    )
+    var _l2 = jaa_call_2(
+        on_fn,
+        ctx.js_val,
+        JsVal.of_str("workspace/session-stop"),
+        register_js_function("onSessionStop", 0, false, JsVal.of_undefined(), JaaCb { op: "stop", state: st }),
+    )
+}
