@@ -1,0 +1,189 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-spill` (PLAN-093).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_spill.index.SPILL_SOURCE_SESSION_REFERENCE
+use dsh_spill.index.SPILL_SOURCE_TOOL
+use dsh_spill.index.SpillStore
+use dsh_spill.index.js_spill_store_ctor
+use dsh_spill.index.spill_locator
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_OBJECT int = 6
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_jbool(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn t_jstr(s Str) Str {
+    return js_json_stringify(JsVal.of_str(s))
+}
+
+fn t_emit(case_id Str, step int, op Str, fields Str) void {
+    print("TRACE|{\"case\":" + t_jstr(case_id) + ",\"step\":" + step.to(Str) + ",\"op\":" + t_jstr(op) + "," + fields + "}")
+}
+
+fn t_ctx_get(ctx_js JsVal, key Str) JsVal {
+    var get_fn = t_gp(ctx_js.share(), "get")
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(key))
+    return proxy_apply(get_fn, ctx_js, args)
+}
+
+type SpStubCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "save_text" {
+            var input = args.get(0).share()
+            .state.set_str("last", input.share())
+            var suggested = t_gp(input.share(), "suggestedName").as_str()
+            var content = t_gp(input, "content").as_str()
+            var out = JsVal.of_object()
+            out.set_str("locator", JsVal.of_str(spill_locator("/stub/" + suggested)))
+            out.set_str("bytes", JsVal.of_int(content.len()))
+            out.set_str("retrievalHint", JsVal.of_str("Use the stub reader."))
+            return promise_resolve(out)
+        }
+        if .op == "ctor" {
+            var ctx_js = args.get(0).share()
+            var ctx = Context { js_val: ctx_js, root_id: 0 }
+            var inst = JsVal.of_undefined()
+            if _this.tag() == TAG_OBJECT {
+                inst = SpillStore.construct_base_with_this(_this, ctx).js_val
+            } else {
+                inst = SpillStore.construct_base(ctx).js_val
+            }
+            inst.set_str("saveText", register_js_function("saveText", 0, false, JsVal.of_undefined(), SpStubCb { op: "save_text", state: inst.share() }))
+            return inst
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpStubCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn t_make_stub_ctor() JsVal {
+    return Service.define_subclass("StubStore", js_spill_store_ctor(), SpStubCb { op: "ctor", state: JsVal.of_undefined() })
+}
+
+fn t_make_request(content Str) JsVal {
+    var owner = JsVal.of_object()
+    owner.set_str("sessionId", JsVal.of_str("s1"))
+    var source = JsVal.of_object()
+    source.set_str("kind", JsVal.of_str(SPILL_SOURCE_TOOL))
+    source.set_str("toolName", JsVal.of_str("web_fetch"))
+    source.set_str("callId", JsVal.of_str("c1"))
+    source.set_str("label", JsVal.of_str("result"))
+    var req = JsVal.of_object()
+    req.set_str("owner", owner)
+    req.set_str("source", source)
+    req.set_str("suggestedName", JsVal.of_str("web_fetch.txt"))
+    req.set_str("content", JsVal.of_str(content))
+    return req
+}
+
+fn case_1_v01_spill_locator_brand() void {
+    var id = "case_1_v01_spill_locator_brand"
+    var loc = spill_locator("/tmp/spill-1.txt")
+    t_emit(id, 1, "brand", "\"loc\":" + t_jstr(loc) + ",\"toolKind\":" + t_jstr(SPILL_SOURCE_TOOL) + ",\"refKind\":" + t_jstr(SPILL_SOURCE_SESSION_REFERENCE) + ",\"ctorName\":" + t_jstr(t_gp(js_spill_store_ctor(), "name").as_str()))
+    var loc2 = spill_locator("dsh://spill/abc")
+    t_emit(id, 2, "opaque", "\"loc2\":" + t_jstr(loc2))
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_register_and_save_text() void {
+    var id = "case_2_v02_register_and_save_text"
+    var ctx = Context.new()
+    var ctor = t_make_stub_ctor()
+    var fiber = ctx.plugin(ctor, JsVal.of_undefined())
+    drain_microtasks()
+    var svc = t_ctx_get(ctx.js_val.share(), "spillStore")
+    var args = List<JsVal>.new()
+    args.push(t_make_request("hello"))
+    var p = proxy_apply(t_gp(svc.share(), "saveText"), svc.share(), args)
+    drain_microtasks()
+    var r = promise_value(p)
+    var last = t_gp(svc.share(), "last")
+    t_emit(id, 1, "save_ref", "\"locator\":" + t_jstr(t_gp(r.share(), "locator").as_str()) + ",\"bytes\":" + t_gp(r.share(), "bytes").as_int().to(Str) + ",\"hint\":" + t_jstr(t_gp(r, "retrievalHint").as_str()))
+    t_emit(id, 2, "last_input", "\"content\":" + t_jstr(t_gp(last, "content").as_str()) + ",\"isInst\":" + t_jbool(Service.has_instance(ctor, svc)))
+    var _fd = fiber.dispose()
+    var _cd = ctx.fiber().dispose()
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_reject_duplicate_service() void {
+    var id = "case_3_v03_reject_duplicate_service"
+    var ctx = Context.new()
+    var ctor = t_make_stub_ctor()
+    var f1 = ctx.plugin(ctor.share(), JsVal.of_undefined())
+    drain_microtasks()
+    var rej = false
+    try {
+        var f2 = ctx.plugin(ctor, JsVal.of_undefined())
+        drain_microtasks()
+        var st = f2.state()
+        if st == 3 || promise_state(f2.js_val) == 2 {
+            rej = true
+        }
+    } catch m {
+        var _e = take_thrown_val(m)
+        rej = true
+    }
+    var svc = t_ctx_get(ctx.js_val.share(), "spillStore")
+    t_emit(id, 1, "dup_check", "\"rejected\":" + t_jbool(rej))
+    t_emit(id, 2, "first_kept", "\"stillMounted\":" + t_jbool(svc.tag() != TAG_UNDEFINED))
+    var _fd = f1.dispose()
+    var _cd = ctx.fiber().dispose()
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_dispose_releases_service() void {
+    var id = "case_4_v04_dispose_releases_service"
+    var ctx = Context.new()
+    var ctor = t_make_stub_ctor()
+    var fiber = ctx.plugin(ctor.share(), JsVal.of_undefined())
+    drain_microtasks()
+    var before = t_ctx_get(ctx.js_val.share(), "spillStore")
+    t_emit(id, 1, "before_dispose", "\"mounted\":" + t_jbool(before.tag() != TAG_UNDEFINED) + ",\"isInst\":" + t_jbool(Service.has_instance(ctor, before)))
+    var _fd = fiber.dispose()
+    drain_microtasks()
+    var after = t_ctx_get(ctx.js_val.share(), "spillStore")
+    t_emit(id, 2, "after_dispose", "\"mountedAfter\":" + t_jbool(after.tag() != TAG_UNDEFINED))
+    var _cd = ctx.fiber().dispose()
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_spill_locator_brand()
+    case_2_v02_register_and_save_text()
+    case_3_v03_reject_duplicate_service()
+    case_4_v04_dispose_releases_service()
+    print("ALL_SPEC_PASS|4")
+}
