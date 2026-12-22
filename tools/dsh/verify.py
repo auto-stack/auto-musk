@@ -3968,6 +3968,67 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_4_v04_scoped_layers_and_recompose", (1, 2)),
         ),
     ),
+    "082": PlanSpec(
+        plan_id="082",
+        lock_key="082",
+        map_rel="upstream/maps/packages/subprocess/subprocess/src/index.toml",
+        target_module="index",
+        target_rel="packages/subprocess/subprocess/src/index.at",
+        test_rel="packages/subprocess/subprocess/tests/subprocess.spec.at",
+        upstream_filter="@deepseek-ai/dsh-subprocess...",
+        upstream_spec_rel=(
+            ""
+            if sys.platform == "win32"
+            else "packages/subprocess/subprocess/tests/service.spec.ts"
+        ),
+        extra_upstream_specs=(
+            ()
+            if sys.platform == "win32"
+            else (
+                "packages/subprocess/subprocess/tests/control.spec.ts",
+                "packages/subprocess/subprocess/tests/egress.spec.ts",
+                "packages/subprocess/subprocess/tests/error.spec.ts",
+            )
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-subprocess",
+        tsconfig_expected_path="./packages/subprocess/subprocess/src",
+        expected_vitest_count=0 if sys.platform == "win32" else 16,
+        expected_vitest_pending=0,
+        expected_vitest_total_count=0 if sys.platform == "win32" else 16,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("dsh_error", "packages/util/error"),
+            ("dsh_http_proxy", "packages/util/http-proxy"),
+            ("dsh_subprocess", "packages/subprocess/subprocess"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\""),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/subprocess.ts",
+        type_probe_rel="tools/dsh/probes/subprocess-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-error...",
+            "@deepseek-ai/dsh-http-proxy...",
+            "@deepseek-ai/dsh-launch-environment...",
+            "@deepseek-ai/dsh-subprocess...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_node_types=True,
+        ts_typeprobe_exact_optional=False,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_v01_error_codes_and_classes", (1, 2)),
+            ("case_2_v02_sensitive_env_and_scrub", (1, 2)),
+            ("case_3_v03_control_channel_marker", (1, 2)),
+            ("case_4_v04_service_registration_and_dup", (1, 2)),
+        ),
+    ),
 }
 
 

@@ -1,0 +1,192 @@
+// Pure Auto `@deepseek-ai/dsh-subprocess` barrel and service seam mirrored from
+// `packages/subprocess/subprocess/src/index.ts`
+// (blob b134ffb6c1048599fd057125bea3acef01c2640b) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.proxy_get
+use dsh_http_proxy.index.proxy_environment_for_child
+
+pub use types.DSH_ENV_PREFIX
+pub use error.SubprocessError
+pub use error.SubprocessExecutableNotFoundError
+pub use error.is_harness_error_js
+pub use error.is_subprocess_error_code
+pub use error.is_subprocess_error_js
+pub use error.make_harness_error_js
+pub use error.make_subprocess_error_js
+pub use error.make_subprocess_executable_not_found_error_js
+pub use error.subprocess_error_codes
+pub use error.subprocess_spawn_failure
+pub use control.SUBPROCESS_CONTROL_ENV
+pub use control.SUBPROCESS_CONTROL_FD
+pub use control.open_inherited_control_channel
+pub use control.sp_control_reset
+pub use control.sp_env_delete
+pub use control.sp_env_get
+pub use control.sp_env_reset
+pub use control.sp_env_set
+pub use control.sp_env_snapshot
+pub use control.sp_set_control_fd_opener
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+/// Pattern source matching credential-shaped env names (`/KEY|PASSWORD|SECRET|TOKEN/i`).
+pub const SENSITIVE_ENV_PATTERN_SOURCE Str = "KEY|PASSWORD|SECRET|TOKEN"
+
+var _sp_rt_proto_box List<JsVal> = List<JsVal>.new()
+var _sp_rt_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn spi_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn spi_ascii_upper(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 97 && cp <= 122 {
+            out = out + char.from_codepoint(cp - 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn spi_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.sub(i, i + nn) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn spi_starts_with(hay Str, prefix Str) bool {
+    var pn = prefix.len()
+    if pn > hay.len() { return false }
+    return hay.sub(0, pn) == prefix
+}
+
+/// Whether an env variable name matches `SENSITIVE_ENV_PATTERN` (`/KEY|PASSWORD|SECRET|TOKEN/i`).
+pub fn is_sensitive_env_name(name Str) bool {
+    var up = spi_ascii_upper(name)
+    return spi_contains(up.clone(), "KEY") || spi_contains(up.clone(), "PASSWORD") || spi_contains(up.clone(), "SECRET") || spi_contains(up, "TOKEN")
+}
+
+/// Scrub `parent_env` (dropping credential-shaped and `DSH_*` keys case-insensitively)
+/// and overlay `proxyEnvironmentForChild()` from `@deepseek-ai/dsh-http-proxy`.
+pub fn scrubbed_parent_env_from(parent_env JsVal) JsVal {
+    var env = JsVal.of_object()
+    var keys = parent_env.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var v = spi_gp(parent_env.share(), k.clone())
+        if v.tag() == TAG_STR {
+            var up = spi_ascii_upper(k.clone())
+            if !is_sensitive_env_name(k.clone()) && !spi_starts_with(up, DSH_ENV_PREFIX) {
+                env.set_str(k, v)
+            }
+        }
+        i = i + 1
+    }
+    var overlay = proxy_environment_for_child()
+    var okeys = overlay.own_enumerable_string_keys()
+    var j = 0
+    while j < okeys.len() {
+        var ok = okeys.get(j).clone()
+        var ov = spi_gp(overlay.share(), ok.clone())
+        if ov.tag() == TAG_UNDEFINED {
+            var _del = env.delete_own(JsKey.str(ok))
+        } else if ov.tag() == TAG_STR {
+            env.set_str(ok, ov)
+        }
+        j = j + 1
+    }
+    return env
+}
+
+/// Return a scrubbed child environment sourced from the host env seam plus proxy overlay.
+pub fn scrubbed_parent_env() JsVal {
+    return scrubbed_parent_env_from(sp_env_snapshot())
+}
+
+type SpRtCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        if .op == "rt_ctor" {
+            var ctx_js = JsVal.of_undefined()
+            if args.len() > 0 { ctx_js = args.get(0).share() }
+            var root_id = spi_gp(ctx_js.share(), "_root_id").as_int()
+            var ctx = Context { js_val: ctx_js, root_id: root_id }
+            return SubprocessRuntime.construct_base(ctx).js_val
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpRtCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+/// Shared prototype for `SubprocessRuntime` (inherits `Service.prototype`).
+pub fn js_subprocess_runtime_proto() JsVal {
+    if _sp_rt_proto_box.len() == 0 {
+        var p = JsVal.of_object_with_proto(spi_gp(Service.ctor_js(), "prototype"))
+        _sp_rt_proto_box.push(p.move)
+    }
+    return _sp_rt_proto_box.get(0).share()
+}
+
+/// JS constructor for `SubprocessRuntime`.
+pub fn js_subprocess_runtime_ctor() JsVal {
+    if _sp_rt_ctor_box.len() == 0 {
+        var cb JsCallable = SpRtCb { op: "rt_ctor", state: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("SubprocessRuntime", Service.ctor_js(), cb)
+        var sub_proto = js_subprocess_runtime_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), sub_proto.share(), false, false, false)
+        var _dc = define_data_descriptor(sub_proto.share(), JsKey.str("constructor"), ctor.share(), true, false, true)
+        _sp_rt_ctor_box.push(ctor.move)
+    }
+    return _sp_rt_ctor_box.get(0).share()
+}
+
+/// Abstract subprocess service base (`export abstract class SubprocessRuntime extends Service`).
+pub type SubprocessRuntime {
+    pub js_val JsVal
+
+    static fn ctor_js() JsVal {
+        return js_subprocess_runtime_ctor()
+    }
+
+    static fn construct_base(ctx Context) SubprocessRuntime {
+        var inst = JsVal.of_object_with_proto(js_subprocess_runtime_proto())
+        var self_obj = Service.construct(inst, ctx, JsVal.of_str("subprocess"))
+        return SubprocessRuntime { js_val: self_obj }
+    }
+}

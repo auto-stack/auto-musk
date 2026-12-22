@@ -1,0 +1,118 @@
+// Pure Auto `@deepseek-ai/dsh-subprocess/control` mirrored from
+// `packages/subprocess/subprocess/src/control.ts`
+// (blob b454c6f75c085b7b69ab0fc9c48c8159c064f6e0) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+// Host-fd seam: `node:net` `Socket({ fd: 7 })` and `process.env` are exposed via
+// injectable seam functions documented in `upstream/maps/packages/subprocess/subprocess/src/control.toml` `[gaps]`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+/// Child descriptor reserved for the optional subprocess control channel.
+pub const SUBPROCESS_CONTROL_FD int = 7
+
+/// Private launch marker consumed before a Node child executes application code.
+pub const SUBPROCESS_CONTROL_ENV Str = "DSH_SUBPROCESS_CONTROL"
+
+var _sp_state_box List<JsVal> = List<JsVal>.new()
+
+fn spc_state() JsVal {
+    if _sp_state_box.len() == 0 {
+        var st = JsVal.of_object()
+        st.set_str("env", JsVal.of_object())
+        st.set_str("fd_opener", JsVal.of_undefined())
+        _sp_state_box.push(st.move)
+    }
+    return _sp_state_box.get(0).share()
+}
+
+fn spc_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn spc_err(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg + "\n    at control (<native>:1:1)")
+}
+
+/// Reset the injectable subprocess host environment table.
+pub fn sp_env_reset() void {
+    spc_state().set_str("env", JsVal.of_object())
+}
+
+/// Set an entry in the injectable subprocess host environment table.
+pub fn sp_env_set(name Str, value Str) void {
+    spc_gp(spc_state(), "env").set_str(name, JsVal.of_str(value))
+}
+
+/// Delete an entry from the injectable subprocess host environment table.
+pub fn sp_env_delete(name Str) void {
+    var _del = spc_gp(spc_state(), "env").delete_own(JsKey.str(name))
+}
+
+/// Read an entry from the injectable subprocess host environment table.
+pub fn sp_env_get(name Str) JsVal {
+    return spc_gp(spc_gp(spc_state(), "env"), name)
+}
+
+/// Return a shallow copy of the injectable subprocess host environment table.
+pub fn sp_env_snapshot() JsVal {
+    var env = spc_gp(spc_state(), "env")
+    var out = JsVal.of_object()
+    var keys = env.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var v = spc_gp(env.share(), k.clone())
+        if v.tag() == TAG_STR {
+            out.set_str(k, v)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Install a host fd-7 duplex opener callback for `open_inherited_control_channel`.
+pub fn sp_set_control_fd_opener(opener JsVal) void {
+    spc_state().set_str("fd_opener", opener)
+}
+
+/// Clear the installed host fd-7 opener callback.
+pub fn sp_control_reset() void {
+    spc_state().set_str("fd_opener", JsVal.of_undefined())
+}
+
+/// Consume `DSH_SUBPROCESS_CONTROL` and open the inherited control pipe at fd 7.
+pub fn open_inherited_control_channel() JsVal {
+    var marker = sp_env_get(SUBPROCESS_CONTROL_ENV)
+    sp_env_delete(SUBPROCESS_CONTROL_ENV)
+    if marker.tag() != TAG_STR || marker.as_str() != "pipe" {
+        throw_js_val(spc_err("subprocess control channel was not inherited"))
+        return JsVal.of_undefined()
+    }
+    var opener = spc_gp(spc_state(), "fd_opener")
+    if opener.tag() != TAG_FUNC {
+        throw_js_val(spc_err("host seam unavailable: node:net Socket({ fd: 7 })"))
+        return JsVal.of_undefined()
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("fd", JsVal.of_int(SUBPROCESS_CONTROL_FD))
+    opts.set_str("readable", JsVal.of_bool(true))
+    opts.set_str("writable", JsVal.of_bool(true))
+    opts.set_str("allowHalfOpen", JsVal.of_bool(true))
+    var args = List<JsVal>.new()
+    args.push(opts.move)
+    return proxy_apply(opener, JsVal.of_undefined(), args)
+}
