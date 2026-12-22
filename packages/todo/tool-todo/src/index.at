@@ -1,0 +1,446 @@
+// Pure Auto `@deepseek-ai/dsh-tool-todo` mirrored from
+// `packages/todo/tool-todo/src/index.ts`
+// (blob 0f59f7be17899156b622d1fb98e6952f1153aa39) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.js_number_to_string
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_boolean
+use schemastery.index.schema_object
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use dsh_tools.index.define_tool
+
+pub use types.TodoItem
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at:5-20`.
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+
+/// Plugin name (`export const name = 'tool-todo'`).
+pub const PLUGIN_NAME Str = "tool-todo"
+
+const DESCRIPTION_HEAD Str = "Record and update a task list to plan multi-step work and show progress; skip it for trivial single-step tasks. Add one todo per concrete step before you start. "
+const DESCRIPTION_PARALLEL Str = "While work remains, keep the todos being worked on `in_progress`, several only when work runs in parallel. "
+const DESCRIPTION_SINGLE Str = "While work remains, keep exactly one todo `in_progress`. "
+const DESCRIPTION_TAIL Str = "Mark each todo `completed` as soon as it is done."
+
+var _tt_cfg_box List<JsVal> = List<JsVal>.new()
+var _tt_proj_schema_box List<JsVal> = List<JsVal>.new()
+
+/// Required service injections (`export const inject = ['tools', 'sessionProjections']`).
+pub fn tool_todo_inject() JsVal {
+    var inj = JsVal.of_array()
+    inj.arr_push(JsVal.of_str("tools"))
+    inj.arr_push(JsVal.of_str("sessionProjections"))
+    return inj
+}
+
+/// Plugin configuration schema (`export const Config`).
+pub fn tool_todo_config_schema() JsVal {
+    if _tt_cfg_box.len() == 0 {
+        var fields = JsVal.of_object()
+        fields.set_str("allowParallelInProgress", schema_boolean().required(true).raw)
+        _tt_cfg_box.push(schema_object(fields).raw)
+    }
+    return _tt_cfg_box.get(0).share()
+}
+
+fn tt_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEFINED || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tt_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn tt_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn tt_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn tt_is_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 160 || cp == 65279 || cp == 8232 || cp == 8233
+}
+
+fn tt_trim(s Str) Str {
+    var n = s.len()
+    var lo = 0
+    while lo < n && tt_is_ws(s.char_at(lo).to_codepoint()) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && tt_is_ws(s.char_at(hi - 1).to_codepoint()) {
+        hi = hi - 1
+    }
+    if lo == 0 && hi == n {
+        return s
+    }
+    return s.sub(lo, hi)
+}
+
+fn tt_describe(allow_parallel bool) Str {
+    if allow_parallel {
+        return DESCRIPTION_HEAD + DESCRIPTION_PARALLEL + DESCRIPTION_TAIL
+    }
+    return DESCRIPTION_HEAD + DESCRIPTION_SINGLE + DESCRIPTION_TAIL
+}
+
+fn tt_statuses_arr() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str("pending"))
+    arr.arr_push(JsVal.of_str("in_progress"))
+    arr.arr_push(JsVal.of_str("completed"))
+    return arr
+}
+
+fn tt_is_valid_status(s Str) bool {
+    return s == "pending" || s == "in_progress" || s == "completed"
+}
+
+fn tt_parse_todos_projection(v JsVal) JsVal {
+    if v.tag() == TAG_NULL {
+        return v
+    }
+    var t = v.tag()
+    if t != TAG_ARRAY && t != TAG_FROZEN_ARRAY {
+        throw_plain_error("Error", "Invalid todos projection state")
+    }
+    var i = 0
+    while i < v.arr_len() {
+        var item = v.arr_get(i)
+        if item.tag() != TAG_OBJECT {
+            throw_plain_error("Error", "Invalid todo item")
+        }
+        var content = tt_gp(item.share(), "content")
+        var status = tt_gp(item, "status")
+        if content.tag() != TAG_STR || status.tag() != TAG_STR || !(tt_is_valid_status(status.as_str())) {
+            throw_plain_error("Error", "Invalid todo item fields")
+        }
+        i = i + 1
+    }
+    return v
+}
+
+/// Wire and state schema for the `todos` projection (`TodoItem[] | null`).
+pub fn todos_projection_schema() JsVal {
+    if _tt_proj_schema_box.len() == 0 {
+        var s = JsVal.of_object()
+        s.set_str("parse", tt_mk_cb("parse_todos_proj", JsVal.of_undefined()))
+        _tt_proj_schema_box.push(s.move)
+    }
+    return _tt_proj_schema_box.get(0).share()
+}
+
+fn tt_to_todo_list(raw JsVal, allow_parallel bool) JsVal {
+    var todos = JsVal.of_array()
+    var seen = JsVal.of_array()
+    var active = 0
+    var i = 0
+    while i < raw.arr_len() {
+        var item = raw.arr_get(i)
+        var raw_content = tt_gp(item.share(), "content").as_str()
+        var content = tt_trim(raw_content)
+        if content.len() == 0 {
+            throw_plain_error("Error", "invalid todo: `content` must be a non-empty string")
+        }
+        var j = 0
+        while j < seen.arr_len() {
+            if seen.arr_get(j).as_str() == content {
+                throw_plain_error("Error", "invalid todos: duplicate content " + js_json_stringify(JsVal.of_str(content)))
+            }
+            j = j + 1
+        }
+        seen.arr_push(JsVal.of_str(content.clone()))
+        var status = tt_gp(item, "status").as_str()
+        if status == "in_progress" {
+            active = active + 1
+        }
+        var out_item = JsVal.of_object()
+        out_item.set_str("content", JsVal.of_str(content))
+        out_item.set_str("status", JsVal.of_str(status))
+        todos.arr_push(out_item)
+        i = i + 1
+    }
+    if !allow_parallel && active > 1 {
+        throw_plain_error("Error", "invalid todos: at most one task may be in_progress (got " + js_number_to_string(active.to(f64)) + ")")
+    }
+    return todos
+}
+
+fn tt_count_status(todos JsVal, target Str) int {
+    var n = 0
+    var i = 0
+    while i < todos.arr_len() {
+        if tt_gp(todos.arr_get(i), "status").as_str() == target {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn tt_clone_todos(todos JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < todos.arr_len() {
+        var it = todos.arr_get(i)
+        var cp = JsVal.of_object()
+        cp.set_str("content", tt_gp(it.share(), "content"))
+        cp.set_str("status", tt_gp(it, "status"))
+        out.arr_push(cp)
+        i = i + 1
+    }
+    return out
+}
+
+fn tt_build_tool_def(allow_parallel bool) JsVal {
+    var item_props = JsVal.of_object()
+    var content_p = JsVal.of_object()
+    content_p.set_str("type", JsVal.of_str("string"))
+    content_p.set_str("required", JsVal.of_bool(true))
+    content_p.set_str("description", JsVal.of_str("What the task is — a short imperative line."))
+    item_props.set_str("content", content_p)
+
+    var status_p = JsVal.of_object()
+    status_p.set_str("type", JsVal.of_str("string"))
+    status_p.set_str("required", JsVal.of_bool(true))
+    status_p.set_str("enum", tt_statuses_arr())
+    status_p.set_str("description", JsVal.of_str("pending (not started) | in_progress (now) | completed (done)."))
+    item_props.set_str("status", status_p)
+
+    var items_schema = JsVal.of_object()
+    items_schema.set_str("type", JsVal.of_str("object"))
+    items_schema.set_str("additionalProperties", JsVal.of_bool(false))
+    items_schema.set_str("properties", item_props)
+
+    var todos_param = JsVal.of_object()
+    todos_param.set_str("type", JsVal.of_str("array"))
+    todos_param.set_str("required", JsVal.of_bool(true))
+    todos_param.set_str("description", JsVal.of_str("The COMPLETE task list, replacing any previous list."))
+    todos_param.set_str("items", items_schema)
+
+    var params = JsVal.of_object()
+    params.set_str("todos", todos_param)
+
+    var out_item_props = JsVal.of_object()
+    var oc = JsVal.of_object()
+    oc.set_str("type", JsVal.of_str("string"))
+    oc.set_str("required", JsVal.of_bool(true))
+    out_item_props.set_str("content", oc)
+    var os = JsVal.of_object()
+    os.set_str("type", JsVal.of_str("string"))
+    os.set_str("required", JsVal.of_bool(true))
+    os.set_str("enum", tt_statuses_arr())
+    out_item_props.set_str("status", os)
+
+    var out_items = JsVal.of_object()
+    out_items.set_str("type", JsVal.of_str("object"))
+    out_items.set_str("additionalProperties", JsVal.of_bool(false))
+    out_items.set_str("properties", out_item_props)
+
+    var out_todos = JsVal.of_object()
+    out_todos.set_str("type", JsVal.of_str("array"))
+    out_todos.set_str("required", JsVal.of_bool(true))
+    out_todos.set_str("items", out_items)
+
+    var count_props = JsVal.of_object()
+    var cp = JsVal.of_object()
+    cp.set_str("type", JsVal.of_str("integer"))
+    cp.set_str("required", JsVal.of_bool(true))
+    count_props.set_str("pending", cp)
+    var cip = JsVal.of_object()
+    cip.set_str("type", JsVal.of_str("integer"))
+    cip.set_str("required", JsVal.of_bool(true))
+    count_props.set_str("inProgress", cip)
+    var cc = JsVal.of_object()
+    cc.set_str("type", JsVal.of_str("integer"))
+    cc.set_str("required", JsVal.of_bool(true))
+    count_props.set_str("completed", cc)
+
+    var out_counts = JsVal.of_object()
+    out_counts.set_str("type", JsVal.of_str("object"))
+    out_counts.set_str("additionalProperties", JsVal.of_bool(false))
+    out_counts.set_str("required", JsVal.of_bool(true))
+    out_counts.set_str("properties", count_props)
+
+    var out_props = JsVal.of_object()
+    out_props.set_str("todos", out_todos)
+    out_props.set_str("counts", out_counts)
+
+    var out_schema = JsVal.of_object()
+    out_schema.set_str("type", JsVal.of_str("object"))
+    out_schema.set_str("additionalProperties", JsVal.of_bool(false))
+    out_schema.set_str("properties", out_props)
+
+    var output = JsVal.of_object()
+    output.set_str("schema", out_schema)
+    output.set_str("render", tt_mk_cb("render", JsVal.of_undefined()))
+
+    var raw_def = JsVal.of_object()
+    raw_def.set_str("name", JsVal.of_str("todo_write"))
+    raw_def.set_str("description", JsVal.of_str(tt_describe(allow_parallel)))
+    raw_def.set_str("parameters", params)
+    raw_def.set_str("output", output)
+    raw_def.set_str("execute", tt_mk_cb("execute", JsVal.of_bool(allow_parallel)))
+    raw_def.set_str("presentCall", tt_mk_cb("present_call", JsVal.of_undefined()))
+    return define_tool(raw_def)
+}
+
+fn tt_dispatch(op Str, state JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "parse_todos_proj" {
+        return tt_parse_todos_projection(tt_arg(args, 0))
+    }
+    if op == "init_null" {
+        return JsVal.of_null()
+    }
+    if op == "identity" {
+        return tt_arg(args, 0)
+    }
+    if op == "proj_apply" {
+        var cur = tt_arg(args, 0)
+        var ev = tt_arg(args, 1)
+        var etype = tt_gp(ev.share(), "type").as_str()
+        if etype == "todo/write" {
+            return tt_gp(tt_gp(ev, "data"), "todos")
+        }
+        if etype == "turn/start" {
+            return JsVal.of_null()
+        }
+        return cur
+    }
+    if op == "render" {
+        var value = tt_arg(args, 1)
+        var counts = tt_gp(value, "counts")
+        var p = js_number_to_string(tt_gp(counts.share(), "pending").as_int().to(f64))
+        var ip = js_number_to_string(tt_gp(counts.share(), "inProgress").as_int().to(f64))
+        var c = js_number_to_string(tt_gp(counts, "completed").as_int().to(f64))
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str("Updated todo list: " + p + " pending, " + ip + " in progress, " + c + " completed."))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        return arr
+    }
+    if op == "present_call" {
+        var a = tt_arg(args, 0)
+        var out = JsVal.of_object()
+        out.set_str("card", JsVal.of_str("generic"))
+        out.set_str("title", JsVal.of_str("Update todo list"))
+        out.set_str("kind", JsVal.of_str("other"))
+        out.set_str("rawInput", tt_gp(a, "todos"))
+        return out
+    }
+    if op == "execute" {
+        var call_args = tt_arg(args, 0)
+        var exec = tt_arg(args, 1)
+        var allow_parallel = state.as_bool()
+        var todos = tt_to_todo_list(tt_gp(call_args, "todos"), allow_parallel)
+        var agent = tt_gp(exec, "agent")
+        if agent.tag() == TAG_UNDEFINED || agent.tag() == TAG_NULL {
+            throw_plain_error("Error", "todo_write requires an owning agent session")
+        }
+        var session = tt_gp(agent, "session")
+        var ev_data = JsVal.of_object()
+        ev_data.set_str("todos", todos.share())
+        var _a = tt_call_2(tt_gp(session.share(), "append"), session, JsVal.of_str("todo/write"), ev_data)
+        var counts = JsVal.of_object()
+        counts.set_str("pending", JsVal.of_int(tt_count_status(todos.share(), "pending")))
+        counts.set_str("inProgress", JsVal.of_int(tt_count_status(todos.share(), "in_progress")))
+        counts.set_str("completed", JsVal.of_int(tt_count_status(todos.share(), "completed")))
+        var res = JsVal.of_object()
+        res.set_str("todos", tt_clone_todos(todos))
+        res.set_str("counts", counts)
+        return promise_resolve(res)
+    }
+    if op == "apply_after_reg" {
+        var ctx_js = tt_gp(state.share(), "ctx")
+        var allow_parallel = tt_gp(state, "allowParallel").as_bool()
+        var tools = tt_gp(ctx_js, "tools")
+        var _r = tt_call_1(tt_gp(tools.share(), "register"), tools, tt_build_tool_def(allow_parallel))
+        return JsVal.of_undefined()
+    }
+    if op == "apply_fn" {
+        var ctx_js = tt_arg(args, 0)
+        var cfg = tt_arg(args, 1)
+        return apply(ctx_js, cfg)
+    }
+    return JsVal.of_undefined()
+}
+
+type TtCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return tt_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TtCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn tt_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), TtCb { op: op, state: state })
+}
+
+/// Register the `todo_write` tool on `ctx.tools` and the `todos` projection on `ctx.sessionProjections`.
+pub fn apply(ctx_js JsVal, config JsVal) JsVal {
+    var allow_parallel = tt_gp(config, "allowParallelInProgress").as_bool()
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", todos_projection_schema())
+    wire.set_str("view", tt_mk_cb("identity", JsVal.of_undefined()))
+    wire.set_str("summary", JsVal.of_bool(false))
+
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("todos"))
+    def.set_str("stateSchema", todos_projection_schema())
+    def.set_str("init", tt_mk_cb("init_null", JsVal.of_undefined()))
+    def.set_str("apply", tt_mk_cb("proj_apply", JsVal.of_undefined()))
+    def.set_str("wire", wire)
+    def.set_str("stateVersion", JsVal.of_int(2))
+
+    var sp = tt_gp(ctx_js.share(), "sessionProjections")
+    var p = tt_call_1(tt_gp(sp.share(), "register"), sp, def)
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js)
+    st.set_str("allowParallel", JsVal.of_bool(allow_parallel))
+    return promise_then(p, tt_mk_cb("apply_after_reg", st), JsVal.of_undefined())
+}
+
+/// Namespace plugin object (`{ name, inject, Config, apply }`).
+pub fn tool_todo_plugin() JsVal {
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    p.set_str("inject", tool_todo_inject())
+    p.set_str("Config", tool_todo_config_schema())
+    p.set_str("apply", tt_mk_cb("apply_fn", JsVal.of_undefined()))
+    return p
+}
