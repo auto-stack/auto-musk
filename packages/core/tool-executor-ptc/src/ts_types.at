@@ -1,0 +1,698 @@
+// Pure Auto `@deepseek-ai/dsh-tool-executor-ptc/ts-types` mirrored from
+// `packages/core/tool-executor-ptc/src/ts-types.ts`
+// (blob 8026c847d25a26d296b98ef8a681686b9fd77407) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use dsh_tools.index.assert_supported_json_schema
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+
+/// Internal PTC mode projection: the model-facing schema plus the canonical output schema.
+pub type ToolSdkSchema {
+    pub js_val JsVal
+}
+
+fn ts_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ts_has_own(obj JsVal, key Str) bool {
+    if is_nullable(obj) || obj.tag() != TAG_OBJECT {
+        return false
+    }
+    return obj.find_own_entry_slot(JsKey.str(key)) >= 0
+}
+
+fn ts_is_ident_start(cp int) bool {
+    if cp >= 65 && cp <= 90 { return true }
+    if cp >= 97 && cp <= 122 { return true }
+    return cp == 95 || cp == 36
+}
+
+fn ts_is_ident_cont(cp int) bool {
+    if ts_is_ident_start(cp) { return true }
+    return cp >= 48 && cp <= 57
+}
+
+fn ts_is_bare_ident(name Str) bool {
+    var n = name.len()
+    if n == 0 {
+        return false
+    }
+    if !(ts_is_ident_start(name.char_at(0).to_codepoint())) {
+        return false
+    }
+    var i = 1
+    while i < n {
+        if !(ts_is_ident_cont(name.char_at(i).to_codepoint())) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn ts_render_key(name Str) Str {
+    if ts_is_bare_ident(name.clone()) {
+        return name
+    }
+    return js_json_stringify(JsVal.of_str(name))
+}
+
+fn ts_pad(indent int) Str {
+    var out = ""
+    var i = 0
+    while i < indent {
+        out = out + "  "
+        i = i + 1
+    }
+    return out
+}
+
+fn ts_is_es_ws(cp int) bool {
+    if cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 {
+        return true
+    }
+    if cp == 160 || cp == 65279 || cp == 8232 || cp == 8233 {
+        return true
+    }
+    return cp == 5760 || (cp >= 8192 && cp <= 8202) || cp == 8239 || cp == 8287 || cp == 12288
+}
+
+fn ts_collapse_ws_trim(s Str) Str {
+    var n = s.len()
+    var out = ""
+    var pending_space = false
+    var started = false
+    var i = 0
+    while i < n {
+        var ch = s.char_at(i)
+        var cp = ch.to_codepoint()
+        if ts_is_es_ws(cp) {
+            if started {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out = out + " "
+                pending_space = false
+            }
+            out = out + ch.to(Str)
+            started = true
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ts_escape_jsdoc_closer(s Str) Str {
+    var n = s.len()
+    var out = ""
+    var i = 0
+    while i < n {
+        var c0 = s.char_at(i)
+        if c0.to_codepoint() == 42 && i + 1 < n && s.char_at(i + 1).to_codepoint() == 47 {
+            out = out + "*\\/"
+            i = i + 2
+        } else {
+            out = out + c0.to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn ts_doc_lines(desc JsVal, indent int) List<Str> {
+    var out = List<Str>.new()
+    if desc.tag() != TAG_STR {
+        return out
+    }
+    var raw = desc.as_str()
+    if raw.len() == 0 {
+        return out
+    }
+    var collapsed = ts_escape_jsdoc_closer(ts_collapse_ws_trim(raw))
+    out.push(ts_pad(indent) + "/** " + collapsed + " */")
+    return out
+}
+
+fn ts_render_constrained_scalar(node JsVal, ty Str) Str {
+    var broad = ty
+    if ty == "integer" {
+        broad = "number"
+    }
+    if ts_has_own(node.share(), "const") {
+        return js_json_stringify(ts_gp(node, "const"))
+    }
+    if ts_has_own(node.share(), "enum") {
+        var ev = ts_gp(node, "enum")
+        var out = ""
+        var i = 0
+        while i < ev.arr_len() {
+            if i > 0 {
+                out = out + " | "
+            }
+            out = out + js_json_stringify(ev.arr_get(i))
+            i = i + 1
+        }
+        return out
+    }
+    return broad
+}
+
+fn ts_str_has_union_or_inter(s Str) bool {
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 124 || cp == 38 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ts_doc_from_parts(parts JsVal) JsVal {
+    var has_ui = false
+    var i = 0
+    while i < parts.arr_len() {
+        var p = parts.arr_get(i)
+        if p.tag() == TAG_STR {
+            if ts_str_has_union_or_inter(p.as_str()) {
+                has_ui = true
+            }
+        } else {
+            var sub = ts_gp(p, "hasUI")
+            if sub.tag() == TAG_BOOL && sub.as_bool() {
+                has_ui = true
+            }
+        }
+        i = i + 1
+    }
+    var doc = JsVal.of_object()
+    doc.set_str("parts", parts)
+    doc.set_str("hasUI", JsVal.of_bool(has_ui))
+    return doc
+}
+
+fn ts_doc_single(s Str) JsVal {
+    var parts = JsVal.of_array()
+    parts.arr_push(JsVal.of_str(s))
+    return ts_doc_from_parts(parts)
+}
+
+fn ts_flatten_doc(doc JsVal) Str {
+    var chunks = List<Str>.new()
+    var stack = JsVal.of_array()
+    stack.arr_push(doc)
+    while stack.arr_len() > 0 {
+        var top_idx = stack.arr_len() - 1
+        var cur_task = stack.arr_get(top_idx)
+        stack.arr_splice_remove_one(top_idx)
+        if cur_task.tag() == TAG_STR {
+            chunks.push(cur_task.as_str())
+        } else {
+            var parts = ts_gp(cur_task, "parts")
+            var i = parts.arr_len() - 1
+            while i >= 0 {
+                stack.arr_push(parts.arr_get(i))
+                i = i - 1
+            }
+        }
+    }
+    var out = ""
+    var j = 0
+    while j < chunks.len() {
+        out = out + chunks.get(j).clone()
+        j = j + 1
+    }
+    return out
+}
+
+fn ts_new_frame(node JsVal, indent int) JsVal {
+    var f = JsVal.of_object()
+    f.set_str("node", node)
+    f.set_str("indent", JsVal.of_int(indent))
+    f.set_str("phase", JsVal.of_str("start"))
+    f.set_str("kind", JsVal.of_str(""))
+    f.set_str("children", JsVal.of_array())
+    f.set_str("childIndex", JsVal.of_int(0))
+    f.set_str("childDocs", JsVal.of_array())
+    f.set_str("entryKeys", JsVal.of_array())
+    f.set_str("entryVals", JsVal.of_array())
+    return f
+}
+
+fn ts_arr_has_str(arr JsVal, target Str) bool {
+    if arr.tag() != TAG_ARRAY {
+        return false
+    }
+    var i = 0
+    while i < arr.arr_len() {
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_STR && v.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ts_render_supported_schema(schema JsVal, indent int) JsVal {
+    var frames = JsVal.of_array()
+    frames.arr_push(ts_new_frame(schema, indent))
+    var root_doc = JsVal.of_undefined()
+
+    while frames.arr_len() > 0 {
+        var top_idx = frames.arr_len() - 1
+        var frame = frames.arr_get(top_idx)
+        var phase = ts_gp(frame.share(), "phase").as_str()
+        if phase == "children" {
+            var cidx = ts_gp(frame.share(), "childIndex").as_int()
+            var children = ts_gp(frame.share(), "children")
+            if cidx < children.arr_len() {
+                var child = children.arr_get(cidx)
+                frame.set_str("childIndex", JsVal.of_int(cidx + 1))
+                frames.arr_push(ts_new_frame(ts_gp(child.share(), "node"), ts_gp(child, "indent").as_int()))
+            } else {
+                var kind = ts_gp(frame.share(), "kind").as_str()
+                var cdocs = ts_gp(frame.share(), "childDocs")
+                var res = JsVal.of_undefined()
+                if kind == "oneOf" {
+                    var parts = JsVal.of_array()
+                    var i = 0
+                    while i < cdocs.arr_len() {
+                        if i > 0 {
+                            parts.arr_push(JsVal.of_str(" | "))
+                        }
+                        parts.arr_push(cdocs.arr_get(i))
+                        i = i + 1
+                    }
+                    res = ts_doc_from_parts(parts)
+                } else {
+                    if kind == "array" {
+                        var child_doc = cdocs.arr_get(0)
+                        var parts = JsVal.of_array()
+                        if ts_gp(child_doc.share(), "hasUI").as_bool() {
+                            parts.arr_push(JsVal.of_str("("))
+                            parts.arr_push(child_doc)
+                            parts.arr_push(JsVal.of_str(")[]"))
+                        } else {
+                            parts.arr_push(child_doc)
+                            parts.arr_push(JsVal.of_str("[]"))
+                        }
+                        res = ts_doc_from_parts(parts)
+                    } else {
+                        var fnode = ts_gp(frame.share(), "node")
+                        var findent = ts_gp(frame.share(), "indent").as_int()
+                        var req = ts_gp(fnode.share(), "required")
+                        var ekeys = ts_gp(frame.share(), "entryKeys")
+                        var evals = ts_gp(frame.share(), "entryVals")
+                        var parts = JsVal.of_array()
+                        parts.arr_push(JsVal.of_str("{"))
+                        var i = 0
+                        while i < ekeys.arr_len() {
+                            var nm = ekeys.arr_get(i).as_str()
+                            var prop = evals.arr_get(i)
+                            var cdoc = cdocs.arr_get(i)
+                            var dlines = ts_doc_lines(ts_gp(prop, "description"), findent + 1)
+                            var d = 0
+                            while d < dlines.len() {
+                                parts.arr_push(JsVal.of_str("\n"))
+                                parts.arr_push(JsVal.of_str(dlines.get(d).clone()))
+                                d = d + 1
+                            }
+                            var opt_mark = "?"
+                            if ts_arr_has_str(req.share(), nm.clone()) {
+                                opt_mark = ""
+                            }
+                            parts.arr_push(JsVal.of_str("\n"))
+                            parts.arr_push(JsVal.of_str(ts_pad(findent + 1) + ts_render_key(nm) + opt_mark + ": "))
+                            parts.arr_push(cdoc)
+                            parts.arr_push(JsVal.of_str(";"))
+                            i = i + 1
+                        }
+                        parts.arr_push(JsVal.of_str("\n"))
+                        parts.arr_push(JsVal.of_str(ts_pad(findent) + "}"))
+                        var declared = ts_doc_from_parts(parts)
+                        var ap = ts_gp(fnode, "additionalProperties")
+                        if ap.tag() == TAG_BOOL && !(ap.as_bool()) {
+                            res = declared
+                        } else {
+                            var wparts = JsVal.of_array()
+                            wparts.arr_push(declared)
+                            wparts.arr_push(JsVal.of_str(" & Record<string, JsonValue>"))
+                            res = ts_doc_from_parts(wparts)
+                        }
+                    }
+                }
+                frames.arr_splice_remove_one(top_idx)
+                if frames.arr_len() == 0 {
+                    root_doc = res
+                } else {
+                    var parent = frames.arr_get(frames.arr_len() - 1)
+                    ts_gp(parent, "childDocs").arr_push(res)
+                }
+            }
+        } else {
+            var node = ts_gp(frame.share(), "node")
+            var findent = ts_gp(frame.share(), "indent").as_int()
+            var one_of = ts_gp(node.share(), "oneOf")
+            if one_of.tag() != TAG_UNDEFINED {
+                frame.set_str("kind", JsVal.of_str("oneOf"))
+                var children = JsVal.of_array()
+                var i = 0
+                while i < one_of.arr_len() {
+                    var c = JsVal.of_object()
+                    c.set_str("node", one_of.arr_get(i))
+                    c.set_str("indent", JsVal.of_int(findent))
+                    children.arr_push(c)
+                    i = i + 1
+                }
+                frame.set_str("children", children)
+                frame.set_str("childIndex", JsVal.of_int(0))
+                frame.set_str("childDocs", JsVal.of_array())
+                frame.set_str("phase", JsVal.of_str("children"))
+            } else {
+                var ty_v = ts_gp(node.share(), "type")
+                if ty_v.tag() == TAG_UNDEFINED {
+                    var res = ts_doc_single("JsonValue")
+                    frames.arr_splice_remove_one(top_idx)
+                    if frames.arr_len() == 0 {
+                        root_doc = res
+                    } else {
+                        ts_gp(frames.arr_get(frames.arr_len() - 1), "childDocs").arr_push(res)
+                    }
+                } else {
+                    var ty = ty_v.as_str()
+                    if ty == "string" || ty == "number" || ty == "integer" || ty == "boolean" || ty == "null" {
+                        var res = ts_doc_single(ts_render_constrained_scalar(node, ty))
+                        frames.arr_splice_remove_one(top_idx)
+                        if frames.arr_len() == 0 {
+                            root_doc = res
+                        } else {
+                            ts_gp(frames.arr_get(frames.arr_len() - 1), "childDocs").arr_push(res)
+                        }
+                    } else {
+                        if ty == "array" {
+                            var items = ts_gp(node, "items")
+                            if items.tag() == TAG_UNDEFINED {
+                                var res = ts_doc_single("JsonValue[]")
+                                frames.arr_splice_remove_one(top_idx)
+                                if frames.arr_len() == 0 {
+                                    root_doc = res
+                                } else {
+                                    ts_gp(frames.arr_get(frames.arr_len() - 1), "childDocs").arr_push(res)
+                                }
+                            } else {
+                                frame.set_str("kind", JsVal.of_str("array"))
+                                var children = JsVal.of_array()
+                                var c = JsVal.of_object()
+                                c.set_str("node", items)
+                                c.set_str("indent", JsVal.of_int(findent))
+                                children.arr_push(c)
+                                frame.set_str("children", children)
+                                frame.set_str("childIndex", JsVal.of_int(0))
+                                frame.set_str("childDocs", JsVal.of_array())
+                                frame.set_str("phase", JsVal.of_str("children"))
+                            }
+                        } else {
+                            if ty == "object" {
+                                var ap = ts_gp(node.share(), "additionalProperties")
+                                var is_open = !(ap.tag() == TAG_BOOL && !(ap.as_bool()))
+                                var props = ts_gp(node, "properties")
+                                var ekeys = JsVal.of_array()
+                                var evals = JsVal.of_array()
+                                var children = JsVal.of_array()
+                                if props.tag() == TAG_OBJECT {
+                                    var ks = props.own_enumerable_string_keys()
+                                    var i = 0
+                                    while i < ks.len() {
+                                        var k = ks.get(i).clone()
+                                        var pv = ts_gp(props.share(), k.clone())
+                                        ekeys.arr_push(JsVal.of_str(k))
+                                        evals.arr_push(pv.share())
+                                        var c = JsVal.of_object()
+                                        c.set_str("node", pv)
+                                        c.set_str("indent", JsVal.of_int(findent + 1))
+                                        children.arr_push(c)
+                                        i = i + 1
+                                    }
+                                }
+                                if ekeys.arr_len() == 0 {
+                                    var empty_ts = "Record<string, never>"
+                                    if is_open {
+                                        empty_ts = "Record<string, JsonValue>"
+                                    }
+                                    var res = ts_doc_single(empty_ts)
+                                    frames.arr_splice_remove_one(top_idx)
+                                    if frames.arr_len() == 0 {
+                                        root_doc = res
+                                    } else {
+                                        ts_gp(frames.arr_get(frames.arr_len() - 1), "childDocs").arr_push(res)
+                                    }
+                                } else {
+                                    frame.set_str("kind", JsVal.of_str("object"))
+                                    frame.set_str("entryKeys", ekeys)
+                                    frame.set_str("entryVals", evals)
+                                    frame.set_str("children", children)
+                                    frame.set_str("childIndex", JsVal.of_int(0))
+                                    frame.set_str("childDocs", JsVal.of_array())
+                                    frame.set_str("phase", JsVal.of_str("children"))
+                                }
+                            } else {
+                                var res = ts_doc_single("unknown")
+                                frames.arr_splice_remove_one(top_idx)
+                                if frames.arr_len() == 0 {
+                                    root_doc = res
+                                } else {
+                                    ts_gp(frames.arr_get(frames.arr_len() - 1), "childDocs").arr_push(res)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root_doc.tag() == TAG_UNDEFINED {
+        return ts_doc_single("unknown")
+    }
+    return root_doc
+}
+
+/// Map one enforced JSON-Schema node to a TypeScript type literal (`jsonSchemaToTs`).
+pub fn json_schema_to_ts(schema JsVal, indent int) Str {
+    var ok = true
+    try {
+        assert_supported_json_schema(schema.share())
+    } catch m {
+        var _e = take_thrown_val(m)
+        ok = false
+    }
+    if !ok {
+        return "unknown"
+    }
+    return ts_flatten_doc(ts_render_supported_schema(schema, indent))
+}
+
+fn ts_render_sdk_instructions(program_format Str) Str {
+    var prog_desc = "the program to execute"
+    if program_format == "function-body" {
+        prog_desc = "the body of an async TypeScript function (erasable syntax only — no `enum` or namespaces; type annotations are advisory, the code runs type-stripped)"
+    }
+    return "## Writing code for run_code\n\n`run_code` takes two required arguments: `code`, " + prog_desc + ", and `description`, a short summary of what the program does. The declarations below are SDK bindings for this program. A declaration does not make its name a directly callable tool; only names supplied as separate tool schemas may be called directly."
+}
+
+fn ts_render_sdk_program_instructions(program_format Str) Str {
+    var out_inst = "Only values emitted as program output enter the conversation."
+    if program_format == "function-body" {
+        out_inst = "Emit results with `return` and/or `console.log(...)`. Only what you print or return is program output."
+    }
+    return "Inside the program:\n\n- Call tools as `await tools.name(args)` — quoted access for exotic names: `tools[\"my-tool\"](args)`. Every call resolves to the tool's typed canonical JSON value. Tool arguments must be lossless JSON.\n- A FAILED tool call rejects with `ToolCallError`, whose `toolName` identifies the failed tool and whose `message` is human-readable — `try/catch` it to handle and continue.\n- Independent read-only calls MAY overlap under `Promise.all` (safe calls run concurrently; mutating calls run alone, in submission order). Sequence dependent work with `await`.\n- " + out_inst + " A successful tool result containing an image is attached after the run so you can inspect it on the next step; every other intermediate result stays out of the conversation, so extract just what you need.\n\nProgram-only SDK bindings:"
+}
+
+fn ts_accepts_example_string(schema JsVal, value Str) bool {
+    if is_nullable(schema.share()) {
+        return false
+    }
+    var ty = ts_gp(schema.share(), "type")
+    if ty.tag() != TAG_STR || ty.as_str() != "string" {
+        return false
+    }
+    var cv = ts_gp(schema.share(), "const")
+    if cv.tag() != TAG_UNDEFINED {
+        if cv.tag() != TAG_STR || cv.as_str() != value {
+            return false
+        }
+    }
+    var ev = ts_gp(schema, "enum")
+    if ev.tag() != TAG_UNDEFINED {
+        return ts_arr_has_str(ev, value)
+    }
+    return true
+}
+
+fn ts_render_bash_example(sorted JsVal, program_format Str) Str {
+    var bash = JsVal.of_undefined()
+    var i = 0
+    while i < sorted.arr_len() {
+        var s = sorted.arr_get(i)
+        var nm = ts_gp(s.share(), "name")
+        if nm.tag() == TAG_STR && nm.as_str() == "bash" {
+            bash = s
+            break
+        }
+        i = i + 1
+    }
+    if bash.tag() == TAG_UNDEFINED {
+        return ""
+    }
+    var params = ts_gp(bash, "parameters")
+    if ts_gp(params.share(), "type").tag() != TAG_STR || ts_gp(params.share(), "type").as_str() != "object" {
+        return ""
+    }
+    var req = ts_gp(params.share(), "required")
+    if req.tag() == TAG_ARRAY {
+        var ri = 0
+        while ri < req.arr_len() {
+            var rn = req.arr_get(ri).as_str()
+            if rn != "command" && rn != "description" {
+                return ""
+            }
+            ri = ri + 1
+        }
+    }
+    var props = ts_gp(params, "properties")
+    if !(ts_accepts_example_string(ts_gp(props.share(), "command"), "pwd")) {
+        return ""
+    }
+    var needs_desc = ts_arr_has_str(req, "description")
+    if needs_desc && !(ts_accepts_example_string(ts_gp(props, "description"), "Show current directory")) {
+        return ""
+    }
+    var desc_part = ""
+    if needs_desc {
+        desc_part = "description: 'Show current directory', "
+    }
+    var prog = "console.log(await tools.bash({ " + desc_part + "command: 'pwd' }))"
+    if program_format == "function-body" {
+        prog = "return await tools.bash({ " + desc_part + "command: 'pwd' })"
+    }
+    return " When no separate `bash` schema is supplied, invoke a declared `bash` binding inside `run_code`:\n\n`run_code({ code: \"" + prog + "\", description: \"Show current directory\" })`"
+}
+
+fn ts_str_gt(a Str, b Str) bool {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var na = ua.len()
+    var nb = ub.len()
+    var lim = na
+    if nb < lim {
+        lim = nb
+    }
+    var i = 0
+    while i < lim {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca != cb {
+            return ca > cb
+        }
+        i = i + 1
+    }
+    return na > nb
+}
+
+fn ts_sort_schemas_by_name(schemas JsVal) JsVal {
+    var sorted = JsVal.of_array()
+    var i = 0
+    while i < schemas.arr_len() {
+        sorted.arr_push(schemas.arr_get(i))
+        i = i + 1
+    }
+    var n = sorted.arr_len()
+    i = 1
+    while i < n {
+        var cur = sorted.arr_get(i)
+        var cur_name = ts_gp(cur.share(), "name").as_str()
+        var j = i - 1
+        while j >= 0 && ts_str_gt(ts_gp(sorted.arr_get(j), "name").as_str(), cur_name.clone()) {
+            sorted.arr_set(j + 1, sorted.arr_get(j))
+            j = j - 1
+        }
+        sorted.arr_set(j + 1, cur)
+        i = i + 1
+    }
+    return sorted
+}
+
+/// Render the full `tools:sdk` TypeScript prompt section (`renderToolsSdk`).
+pub fn render_tools_sdk(schemas JsVal, program_format Str) Str {
+    var fmt = program_format
+    if fmt.len() == 0 {
+        fmt = "function-body"
+    }
+    var sorted = ts_sort_schemas_by_name(schemas)
+    var args_members = List<Str>.new()
+    var out_members = List<Str>.new()
+    var i = 0
+    while i < sorted.arr_len() {
+        var s = sorted.arr_get(i)
+        var nm = ts_gp(s.share(), "name").as_str()
+        var dlines = ts_doc_lines(ts_gp(s.share(), "description"), 1)
+        var d = 0
+        while d < dlines.len() {
+            args_members.push(dlines.get(d).clone())
+            d = d + 1
+        }
+        var rkey = ts_render_key(nm)
+        args_members.push(ts_pad(1) + rkey.clone() + ": " + json_schema_to_ts(ts_gp(s.share(), "parameters"), 1) + ";")
+        out_members.push(ts_pad(1) + rkey + ": " + json_schema_to_ts(ts_gp(s, "output"), 1) + ";")
+        i = i + 1
+    }
+    var args_map = "interface ToolArgsMap {}"
+    if args_members.len() > 0 {
+        var body = ""
+        i = 0
+        while i < args_members.len() {
+            if i > 0 { body = body + "\n" }
+            body = body + args_members.get(i).clone()
+            i = i + 1
+        }
+        args_map = "interface ToolArgsMap {\n" + body + "\n}"
+    }
+    var out_map = "interface ToolOutputMap {}"
+    if out_members.len() > 0 {
+        var body = ""
+        i = 0
+        while i < out_members.len() {
+            if i > 0 { body = body + "\n" }
+            body = body + out_members.get(i).clone()
+            i = i + 1
+        }
+        out_map = "interface ToolOutputMap {\n" + body + "\n}"
+    }
+    var err_decl = "declare class ToolCallError extends Error {\n  readonly name: \"ToolCallError\";\n  readonly toolName: ToolName;\n}"
+    var tools_decl = "declare const tools: {\n  [K in ToolName]: (args: ToolArgsMap[K]) => Promise<ToolOutputMap[K]>;\n}"
+    var decl = args_map + "\n\n" + out_map + "\n\ntype ToolName = keyof ToolOutputMap\n\n" + err_decl + "\n\n" + tools_decl
+    var json_val = "type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }"
+    var inst = ts_render_sdk_instructions(fmt.clone())
+    var prog_inst = ts_render_sdk_program_instructions(fmt.clone())
+    var bash_ex = ts_render_bash_example(sorted, fmt)
+    return inst + bash_ex + "\n\n" + prog_inst + "\n\n```ts\n" + json_val + "\n\n" + decl + "\n```"
+}

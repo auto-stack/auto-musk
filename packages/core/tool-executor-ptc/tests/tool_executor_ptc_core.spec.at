@@ -1,0 +1,419 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-tool-executor-ptc` core (PLAN-100).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use dsh_llm.index.js_harness_error_ctor
+use dsh_tool_executor_ptc.config.parse_config
+use dsh_tool_executor_ptc.errors.is_code_reset_failed_error
+use dsh_tool_executor_ptc.errors.is_code_run_failed_error
+use dsh_tool_executor_ptc.errors.new_code_reset_failed_error
+use dsh_tool_executor_ptc.errors.new_code_run_failed_error
+use dsh_tool_executor_ptc.errors.new_tool_call_limit_exceeded_error
+use dsh_tool_executor_ptc.py_types.json_schema_to_py
+use dsh_tool_executor_ptc.py_types.render_tools_sdk_py
+use dsh_tool_executor_ptc.ts_types.json_schema_to_ts
+use dsh_tool_executor_ptc.ts_types.render_tools_sdk
+
+const TAG_OBJECT int = 6
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var o = JsVal.of_object()
+    o.set_str("case", JsVal.of_str(case_id))
+    o.set_str("step", JsVal.of_int(step))
+    o.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        o.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(o))
+}
+
+fn has_proto(v JsVal, target JsVal) bool {
+    if v.tag() != TAG_OBJECT {
+        return false
+    }
+    var cur = v.get_proto()
+    while cur.tag() == TAG_OBJECT {
+        if cur.raw == target.raw {
+            return true
+        }
+        cur = cur.get_proto()
+    }
+    return false
+}
+
+fn str_idx(hay Str, needle Str) int {
+    var hlen = hay.len()
+    var nlen = needle.len()
+    if nlen == 0 { return 0 }
+    if nlen > hlen { return -1 }
+    var i = 0
+    while i <= hlen - nlen {
+        if hay.slice(i, i + nlen) == needle {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn str_has(hay Str, needle Str) bool {
+    return str_idx(hay, needle) >= 0
+}
+
+fn repeat_str(s Str, count int) Str {
+    var out = ""
+    var i = 0
+    while i < count {
+        out = out + s
+        i = i + 1
+    }
+    return out
+}
+
+fn mk_type(ty Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str(ty))
+    return o
+}
+
+fn mk_tool(name Str, desc Str, params JsVal, output JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("name", JsVal.of_str(name))
+    o.set_str("description", JsVal.of_str(desc))
+    o.set_str("parameters", params)
+    o.set_str("output", output)
+    return o
+}
+
+fn case_1_v01_errors_and_config_schema() void {
+    var id = "case_1_v01_errors_and_config_schema"
+    var lim = new_tool_call_limit_exceeded_error(10, 11, 1024)
+    var run_err = new_code_run_failed_error("boom")
+    var rst_err = new_code_reset_failed_error("reset-fail")
+    var h_proto = gp(js_harness_error_ctor(), "prototype")
+    var f1 = JsVal.of_object()
+    f1.set_str("lim_name", gp(lim.share(), "name"))
+    f1.set_str("lim_is_err", JsVal.of_bool(lim.get_proto().tag() == TAG_OBJECT))
+    f1.set_str("lim_msg", gp(lim, "message"))
+    f1.set_str("run_name", gp(run_err.share(), "name"))
+    f1.set_str("run_code", gp(run_err.share(), "code"))
+    f1.set_str("run_is_harness", JsVal.of_bool(has_proto(run_err.share(), h_proto.share()) && is_code_run_failed_error(run_err)))
+    f1.set_str("rst_name", gp(rst_err.share(), "name"))
+    f1.set_str("rst_code", gp(rst_err.share(), "code"))
+    f1.set_str("rst_is_harness", JsVal.of_bool(has_proto(rst_err.share(), h_proto) && is_code_reset_failed_error(rst_err)))
+    emit_trace(id, 1, "error_classes", f1)
+
+    var dflt = parse_config(JsVal.of_object())
+    var raw_c = JsVal.of_object()
+    raw_c.set_str("maxSubCallsPerMinute", JsVal.of_int(42))
+    raw_c.set_str("maxParallelSubCalls", JsVal.of_int(3))
+    var custom = parse_config(raw_c)
+    var zero_err = false
+    try {
+        var zc = JsVal.of_object()
+        zc.set_str("maxSubCallsPerMinute", JsVal.of_int(0))
+        var _bad = parse_config(zc)
+    } catch m {
+        var _e = take_thrown_val(m)
+        zero_err = true
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("dflt_per_min", gp(dflt.share(), "maxSubCallsPerMinute"))
+    f2.set_str("dflt_par", gp(dflt, "maxParallelSubCalls"))
+    f2.set_str("custom_per_min", gp(custom.share(), "maxSubCallsPerMinute"))
+    f2.set_str("custom_par", gp(custom, "maxParallelSubCalls"))
+    f2.set_str("zero_err", JsVal.of_bool(zero_err))
+    emit_trace(id, 2, "config_schema", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_ts_types_schema_and_sdk() void {
+    var id = "case_2_v02_ts_types_schema_and_sdk"
+    var path_p = mk_type("string")
+    path_p.set_str("description", JsVal.of_str("File path */ end"))
+    var mode_p = mk_type("string")
+    var mode_enum = JsVal.of_array()
+    mode_enum.arr_push(JsVal.of_str("r"))
+    mode_enum.arr_push(JsVal.of_str("w"))
+    mode_p.set_str("enum", mode_enum)
+    var props = JsVal.of_object()
+    props.set_str("path", path_p)
+    props.set_str("mode", mode_p)
+    props.set_str("x-flag", mk_type("boolean"))
+    var req = JsVal.of_array()
+    req.arr_push(JsVal.of_str("path"))
+    var obj_s = mk_type("object")
+    obj_s.set_str("additionalProperties", JsVal.of_bool(false))
+    obj_s.set_str("required", req)
+    obj_s.set_str("properties", props)
+
+    var du_arr = JsVal.of_array()
+    var i = 0
+    while i < 12 {
+        var b = mk_type("string")
+        b.set_str("const", JsVal.of_str("v" + i.to(Str)))
+        du_arr.arr_push(b)
+        i = i + 1
+    }
+    var du = JsVal.of_object()
+    du.set_str("oneOf", du_arr)
+
+    var lit_s = mk_type("string")
+    lit_s.set_str("const", JsVal.of_str("ok"))
+    var au_one = JsVal.of_array()
+    au_one.arr_push(mk_type("string"))
+    au_one.arr_push(mk_type("number"))
+    var au_items = JsVal.of_object()
+    au_items.set_str("oneOf", au_one)
+    var au_s = mk_type("array")
+    au_s.set_str("items", au_items)
+    var ce_s = mk_type("object")
+    ce_s.set_str("additionalProperties", JsVal.of_bool(false))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("str", JsVal.of_str(json_schema_to_ts(mk_type("string"), 0)))
+    f1.set_str("int_t", JsVal.of_str(json_schema_to_ts(mk_type("integer"), 0)))
+    f1.set_str("lit", JsVal.of_str(json_schema_to_ts(lit_s, 0)))
+    f1.set_str("arr_u", JsVal.of_str(json_schema_to_ts(au_s, 0)))
+    f1.set_str("open_empty", JsVal.of_str(json_schema_to_ts(mk_type("object"), 0)))
+    f1.set_str("closed_empty", JsVal.of_str(json_schema_to_ts(ce_s, 0)))
+    f1.set_str("obj", JsVal.of_str(json_schema_to_ts(obj_s, 1)))
+    f1.set_str("bad", JsVal.of_str(json_schema_to_ts(mk_type("bogus"), 0)))
+    f1.set_str("deep_len", JsVal.of_int(json_schema_to_ts(du, 0).len()))
+    emit_trace(id, 1, "json_schema_to_ts", f1)
+
+    var bp = JsVal.of_object()
+    bp.set_str("command", mk_type("string"))
+    var breq = JsVal.of_array()
+    breq.arr_push(JsVal.of_str("command"))
+    var bparams = mk_type("object")
+    bparams.set_str("additionalProperties", JsVal.of_bool(false))
+    bparams.set_str("required", breq)
+    bparams.set_str("properties", bp)
+    var bash = mk_tool("bash", "Run shell command", bparams, mk_type("string"))
+    var eparams = mk_type("object")
+    eparams.set_str("additionalProperties", JsVal.of_bool(false))
+    eparams.set_str("properties", JsVal.of_object())
+    var exotic = mk_tool("a-tool", "Exotic */ tool", eparams, mk_type("null"))
+
+    var s1 = JsVal.of_array()
+    s1.arr_push(bash.share())
+    s1.arr_push(exotic.share())
+    var s2 = JsVal.of_array()
+    s2.arr_push(exotic)
+    s2.arr_push(bash)
+    var sdk_fb = render_tools_sdk(s1.share(), "function-body")
+    var sdk_rev = render_tools_sdk(s2, "function-body")
+    var sdk_repl = render_tools_sdk(s1, "repl")
+    var sdk_empty = render_tools_sdk(JsVal.of_array(), "function-body")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("sdk_fb_eq_rev", JsVal.of_bool(sdk_fb == sdk_rev))
+    f2.set_str("sdk_fb_has_ret", JsVal.of_bool(str_has(sdk_fb.clone(), "return await tools.bash({ command: 'pwd' })")))
+    f2.set_str("sdk_repl_has_log", JsVal.of_bool(str_has(sdk_repl.clone(), "console.log(await tools.bash({ command: 'pwd' }))")))
+    f2.set_str("sdk_fb_has_exotic", JsVal.of_bool(str_has(sdk_fb.clone(), "\"a-tool\"")))
+    f2.set_str("sdk_fb_len", JsVal.of_int(sdk_fb.len()))
+    f2.set_str("sdk_repl_len", JsVal.of_int(sdk_repl.len()))
+    f2.set_str("sdk_empty_len", JsVal.of_int(sdk_empty.len()))
+    emit_trace(id, 2, "render_tools_sdk", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_py_types_scalars_and_typeddict() void {
+    var id = "case_3_v03_py_types_scalars_and_typeddict"
+    var deep_arr = mk_type("string")
+    var i = 0
+    while i < 185 {
+        var wrap = mk_type("array")
+        wrap.set_str("items", deep_arr)
+        deep_arr = wrap
+        i = i + 1
+    }
+    var bt = mk_type("boolean")
+    bt.set_str("const", JsVal.of_bool(true))
+    var bf = mk_type("boolean")
+    bf.set_str("const", JsVal.of_bool(false))
+    var bi = mk_type("integer")
+    bi.set_str("const", JsVal.of_float(1152921504606846976.0d))
+    var be = mk_type("number")
+    var e21 = 1.0d
+    var ej = 0
+    while ej < 21 {
+        e21 = e21 * 10.0d
+        ej = ej + 1
+    }
+    be.set_str("const", JsVal.of_float(e21))
+    var op = JsVal.of_object()
+    op.set_str("a", mk_type("string"))
+    var ocf = mk_type("object")
+    ocf.set_str("properties", op)
+    var oo_arr = JsVal.of_array()
+    oo_arr.arr_push(ocf.share())
+    oo_arr.arr_push(mk_type("null"))
+    var oocf = JsVal.of_object()
+    oocf.set_str("oneOf", oo_arr)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("b_true", JsVal.of_str(json_schema_to_py(bt)))
+    f1.set_str("b_false", JsVal.of_str(json_schema_to_py(bf)))
+    f1.set_str("big_int", JsVal.of_str(json_schema_to_py(bi)))
+    f1.set_str("big_e21", JsVal.of_str(json_schema_to_py(be)))
+    f1.set_str("obj_cf", JsVal.of_str(json_schema_to_py(ocf)))
+    f1.set_str("oneof_cf", JsVal.of_str(json_schema_to_py(oocf)))
+    f1.set_str("bad", JsVal.of_str(json_schema_to_py(mk_type("bogus"))))
+    f1.set_str("deep_has_any", JsVal.of_bool(str_has(json_schema_to_py(deep_arr), "Any")))
+    emit_trace(id, 1, "json_schema_to_py", f1)
+
+    var np = JsVal.of_object()
+    np.set_str("n", mk_type("integer"))
+    var nreq = JsVal.of_array()
+    nreq.arr_push(JsVal.of_str("n"))
+    var nested = mk_type("object")
+    nested.set_str("required", nreq)
+    nested.set_str("properties", np)
+    var path_p = mk_type("string")
+    path_p.set_str("description", JsVal.of_str("Target path"))
+    var rprops = JsVal.of_object()
+    rprops.set_str("path", path_p)
+    rprops.set_str("nested", nested)
+    var rreq = JsVal.of_array()
+    rreq.arr_push(JsVal.of_str("path"))
+    var rparams = mk_type("object")
+    rparams.set_str("additionalProperties", JsVal.of_bool(false))
+    rparams.set_str("required", rreq)
+    rparams.set_str("properties", rprops)
+    var rout = mk_type("object")
+    rout.set_str("additionalProperties", JsVal.of_bool(false))
+    rout.set_str("properties", JsVal.of_object())
+    var t_read = mk_tool("read_file", "Read a file", rparams, rout)
+
+    var cp = JsVal.of_object()
+    cp.set_str("a", mk_type("string"))
+    var cparams = mk_type("object")
+    cparams.set_str("properties", cp)
+    var t_cls = mk_tool("class", "Reserved tool", cparams, mk_type("string"))
+
+    var hp = mk_type("object")
+    hp.set_str("additionalProperties", JsVal.of_bool(false))
+    hp.set_str("properties", JsVal.of_object())
+    var t_hid = mk_tool("_hidden", "Underscore tool", hp, mk_type("null"))
+
+    var all = JsVal.of_array()
+    all.arr_push(t_read)
+    all.arr_push(t_cls.share())
+    all.arr_push(t_hid.share())
+    var sub = JsVal.of_array()
+    sub.arr_push(t_cls)
+    sub.arr_push(t_hid)
+    var sdk = render_tools_sdk_py(all)
+    var sub_only = render_tools_sdk_py(sub)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("has_async", JsVal.of_bool(str_has(sdk.clone(), "async def read_file(self, args: ReadFileArgs) -> ReadFileOutput:")))
+    f2.set_str("has_doc_indented", JsVal.of_bool(str_has(sdk.clone(), "        \"\"\"Read a file\"\"\"")))
+    f2.set_str("has_nested_before", JsVal.of_bool(str_idx(sdk.clone(), "class ReadFileArgsNested(TypedDict):") < str_idx(sdk.clone(), "class ReadFileArgs(TypedDict):")))
+    f2.set_str("has_not_req", JsVal.of_bool(str_has(sdk.clone(), "nested: NotRequired[ReadFileArgsNested]")))
+    f2.set_str("has_open_comment", JsVal.of_bool(str_has(sdk.clone(), "# Additional keys beyond those declared are allowed.")))
+    f2.set_str("has_pass_empty", JsVal.of_bool(str_has(sdk.clone(), "class ReadFileOutput(TypedDict):\n    pass")))
+    f2.set_str("has_sub_reserved", JsVal.of_bool(str_has(sdk.clone(), "# tools[\"class\"](")))
+    f2.set_str("has_sub_hidden", JsVal.of_bool(str_has(sdk.clone(), "# tools[\"_hidden\"](")))
+    f2.set_str("sub_only_has_pass", JsVal.of_bool(str_has(sub_only, "class Tools(Protocol):\n    pass\n")))
+    f2.set_str("sdk_len", JsVal.of_int(sdk.len()))
+    emit_trace(id, 2, "render_tools_sdk_py", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_py_types_unicode_and_escaping() void {
+    var id = "case_4_v04_py_types_unicode_and_escaping"
+    var p1 = JsVal.of_object()
+    p1.set_str("路径", mk_type("string"))
+    p1.set_str("match", mk_type("string"))
+    var r1 = JsVal.of_array()
+    r1.arr_push(JsVal.of_str("路径"))
+    r1.arr_push(JsVal.of_str("match"))
+    var pm1 = mk_type("object")
+    pm1.set_str("additionalProperties", JsVal.of_bool(false))
+    pm1.set_str("required", r1)
+    pm1.set_str("properties", p1)
+    var d1 = "Line" + char.from_codepoint(0).to(Str) + "nul" + char.from_codepoint(7).to(Str) + "bell\t\"q\"\\end"
+    var t1 = mk_tool("路径", d1, pm1, mk_type("string"))
+
+    var p2 = JsVal.of_object()
+    p2.set_str("ﬁeld", mk_type("string"))
+    var pm2 = mk_type("object")
+    pm2.set_str("properties", p2)
+    var t2 = mk_tool("ﬁeld", "NFKC ligature", pm2, mk_type("string"))
+
+    var p3 = JsVal.of_object()
+    p3.set_str("__token", mk_type("string"))
+    var pm3 = mk_type("object")
+    pm3.set_str("properties", p3)
+    var t3 = mk_tool("mangled", "Double underscore field", pm3, mk_type("string"))
+
+    var p4 = JsVal.of_object()
+    p4.set_str("__debug__", mk_type("string"))
+    var pm4 = mk_type("object")
+    pm4.set_str("properties", p4)
+    var t4 = mk_tool("dbg", "Debug field", pm4, mk_type("string"))
+
+    var all = JsVal.of_array()
+    all.arr_push(t1)
+    all.arr_push(t2)
+    all.arr_push(t3)
+    all.arr_push(t4)
+    var sdk = render_tools_sdk_py(all)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("cjk_bare", JsVal.of_bool(str_has(sdk.clone(), "async def 路径(self, args: 路径Args) -> 路径Output:")))
+    f1.set_str("soft_kw_kept", JsVal.of_bool(str_has(sdk.clone(), "    match: str")))
+    f1.set_str("nfkc_tool_sub", JsVal.of_bool(str_has(sdk.clone(), "# tools[\"ﬁeld\"](")))
+    f1.set_str("nfkc_field_degraded", JsVal.of_bool(str_has(sdk.clone(), "args: dict[str, Any]) -> str:")))
+    f1.set_str("mangled_degraded", JsVal.of_bool(str_has(sdk.clone(), "async def mangled(self, args: dict[str, Any]) -> str:")))
+    f1.set_str("debug_degraded", JsVal.of_bool(str_has(sdk.clone(), "async def dbg(self, args: dict[str, Any]) -> str:")))
+    f1.set_str("nul_escaped", JsVal.of_bool(str_has(sdk.clone(), "\\\\x00nul\\\\x07bell")))
+    f1.set_str("quote_escaped", JsVal.of_bool(str_has(sdk, "\\\"q\\\"\\\\end")))
+    emit_trace(id, 1, "unicode_and_nfkc_rules", f1)
+
+    var ep = mk_type("object")
+    ep.set_str("additionalProperties", JsVal.of_bool(false))
+    ep.set_str("properties", JsVal.of_object())
+    var long_a = mk_tool("tool_" + repeat_str("a", 130), "", ep.share(), mk_type("string"))
+    var long_b = mk_tool("tool_" + repeat_str("a", 131), "", ep, mk_type("string"))
+    var ls = JsVal.of_array()
+    ls.arr_push(long_a)
+    ls.arr_push(long_b)
+    var cap_sdk = render_tools_sdk_py(ls)
+    var empty_sdk = render_tools_sdk_py(JsVal.of_array())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("empty_eq", JsVal.of_bool(str_has(empty_sdk.clone(), "from typing import Protocol\n")))
+    f2.set_str("empty_pass", JsVal.of_bool(str_has(empty_sdk, "class Tools(Protocol):\n    pass\n")))
+    f2.set_str("has_cap_suffix2", JsVal.of_bool(str_has(cap_sdk.clone(), "2(TypedDict):")))
+    f2.set_str("cap_has_ellipsis", JsVal.of_bool(str_has(cap_sdk.clone(), ": ...")))
+    f2.set_str("cap_len", JsVal.of_int(cap_sdk.len()))
+    emit_trace(id, 2, "capping_collisions_and_empty", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_errors_and_config_schema()
+    case_2_v02_ts_types_schema_and_sdk()
+    case_3_v03_py_types_scalars_and_typeddict()
+    case_4_v04_py_types_unicode_and_escaping()
+    print("ALL_SPEC_PASS|4")
+}

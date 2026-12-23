@@ -1,0 +1,992 @@
+// Pure Auto `@deepseek-ai/dsh-tool-executor-ptc/py-types` mirrored from
+// `packages/core/tool-executor-ptc/src/py-types.ts`
+// (blob 2d5e9d9e5ae9718a2d490225af42ddf2490e7f43) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use dsh_tools.index.assert_supported_json_schema
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+const PY_MAX_CLASS_NAME_BASE int = 120
+const PY_MAX_LIST_NESTING int = 180
+
+fn py_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn py_has_own(obj JsVal, key Str) bool {
+    if is_nullable(obj) || obj.tag() != TAG_OBJECT {
+        return false
+    }
+    return obj.find_own_entry_slot(JsKey.str(key)) >= 0
+}
+
+fn py_pad(indent int) Str {
+    var out = ""
+    var i = 0
+    while i < indent {
+        out = out + "    "
+        i = i + 1
+    }
+    return out
+}
+
+fn py_cp_str(cp int) Str {
+    return char.from_codepoint(cp).to(Str)
+}
+
+fn py_hex2(n int) Str {
+    var digits = "0123456789abcdef"
+    var hi = (n / 16) % 16
+    var lo = n % 16
+    return digits.char_at(hi).to(Str) + digits.char_at(lo).to(Str)
+}
+
+fn py_is_reserved(name Str) bool {
+    if name == "False" || name == "None" || name == "True" || name == "and" || name == "as" { return true }
+    if name == "assert" || name == "async" || name == "await" || name == "break" || name == "class" { return true }
+    if name == "continue" || name == "def" || name == "del" || name == "elif" || name == "else" { return true }
+    if name == "except" || name == "finally" || name == "for" || name == "from" || name == "global" { return true }
+    if name == "if" || name == "import" || name == "in" || name == "is" || name == "lambda" { return true }
+    if name == "nonlocal" || name == "not" || name == "or" || name == "pass" || name == "raise" { return true }
+    if name == "return" || name == "try" || name == "while" || name == "with" || name == "yield" { return true }
+    return name == "__debug__"
+}
+
+fn py_is_es_ws(cp int) bool {
+    if cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 { return true }
+    if cp == 160 || cp == 65279 || cp == 8232 || cp == 8233 { return true }
+    return cp == 5760 || (cp >= 8192 && cp <= 8202) || cp == 8239 || cp == 8287 || cp == 12288
+}
+
+fn py_is_unprintable(cp int) bool {
+    if cp >= 0 && cp <= 8 { return true }
+    if cp >= 14 && cp <= 31 { return true }
+    if cp >= 127 && cp <= 159 { return true }
+    return false
+}
+
+fn py_is_xid_start(cp int) bool {
+    if cp >= 65 && cp <= 90 { return true }
+    if cp >= 97 && cp <= 122 { return true }
+    if cp == 95 { return true }
+    if cp == 170 || cp == 181 || cp == 186 { return true }
+    if cp >= 192 && cp <= 214 { return true }
+    if cp >= 216 && cp <= 246 { return true }
+    if cp >= 248 && cp <= 705 { return true }
+    if cp >= 710 && cp <= 721 { return true }
+    if cp >= 736 && cp <= 740 { return true }
+    if cp >= 880 && cp <= 884 { return true }
+    if cp >= 886 && cp <= 887 { return true }
+    if cp >= 890 && cp <= 893 { return true }
+    if cp >= 902 && cp <= 974 { return true }
+    if cp >= 1024 && cp <= 1153 { return true }
+    if cp >= 1162 && cp <= 1327 { return true }
+    if cp >= 4352 && cp <= 4607 { return true }
+    if cp >= 12352 && cp <= 12543 { return true }
+    if cp >= 12549 && cp <= 12591 { return true }
+    if cp >= 12593 && cp <= 12686 { return true }
+    if cp >= 13312 && cp <= 19903 { return true }
+    if cp >= 19968 && cp <= 40959 { return true }
+    if cp >= 44032 && cp <= 55203 { return true }
+    if cp >= 64256 && cp <= 64262 { return true }
+    if cp >= 65313 && cp <= 65338 { return true }
+    if cp >= 65345 && cp <= 65370 { return true }
+    if cp >= 66928 && cp <= 66967 { return true }
+    if cp >= 123536 && cp <= 123583 { return true }
+    if cp >= 124112 && cp <= 124159 { return true }
+    return false
+}
+
+fn py_is_xid_continue(cp int) bool {
+    if py_is_xid_start(cp) { return true }
+    if cp >= 48 && cp <= 57 { return true }
+    if cp == 183 { return true }
+    if cp >= 768 && cp <= 879 { return true }
+    if cp == 8204 || cp == 8205 { return true }
+    if cp >= 65296 && cp <= 65305 { return true }
+    if cp == 65343 { return true }
+    return false
+}
+
+fn py_nfkc_decompose_cp(cp int, out JsVal) void {
+    if cp == 64256 { out.arr_push(JsVal.of_int(102)); out.arr_push(JsVal.of_int(102)); return }
+    if cp == 64257 { out.arr_push(JsVal.of_int(102)); out.arr_push(JsVal.of_int(105)); return }
+    if cp == 64258 { out.arr_push(JsVal.of_int(102)); out.arr_push(JsVal.of_int(108)); return }
+    if cp == 64259 { out.arr_push(JsVal.of_int(102)); out.arr_push(JsVal.of_int(102)); out.arr_push(JsVal.of_int(105)); return }
+    if cp == 64260 { out.arr_push(JsVal.of_int(102)); out.arr_push(JsVal.of_int(102)); out.arr_push(JsVal.of_int(108)); return }
+    if cp == 64261 { out.arr_push(JsVal.of_int(115)); out.arr_push(JsVal.of_int(116)); return }
+    if cp == 64262 { out.arr_push(JsVal.of_int(115)); out.arr_push(JsVal.of_int(116)); return }
+    if cp >= 65281 && cp <= 65374 { out.arr_push(JsVal.of_int(cp - 65248)); return }
+    if cp == 178 { out.arr_push(JsVal.of_int(50)); return }
+    if cp == 179 { out.arr_push(JsVal.of_int(51)); return }
+    if cp == 185 { out.arr_push(JsVal.of_int(49)); return }
+    if cp == 8486 { out.arr_push(JsVal.of_int(937)); return }
+    if cp == 8490 { out.arr_push(JsVal.of_int(75)); return }
+    if cp == 8491 { out.arr_push(JsVal.of_int(197)); return }
+    if cp == 197 { out.arr_push(JsVal.of_int(65)); out.arr_push(JsVal.of_int(778)); return }
+    if cp == 314 { out.arr_push(JsVal.of_int(108)); out.arr_push(JsVal.of_int(769)); return }
+    if cp >= 44032 && cp <= 55203 {
+        var sidx = cp - 44032
+        var l = 4352 + (sidx / 588)
+        var v = 4449 + ((sidx % 588) / 28)
+        var t = 4519 + (sidx % 28)
+        out.arr_push(JsVal.of_int(l))
+        out.arr_push(JsVal.of_int(v))
+        if t > 4519 {
+            out.arr_push(JsVal.of_int(t))
+        }
+        return
+    }
+    out.arr_push(JsVal.of_int(cp))
+}
+
+fn py_compose_pair(a int, b int) int {
+    if a >= 4352 && a <= 4370 && b >= 4449 && b <= 4469 {
+        return 44032 + ((a - 4352) * 21 + (b - 4449)) * 28
+    }
+    if a >= 44032 && a <= 55203 && (a - 44032) % 28 == 0 && b >= 4520 && b <= 4546 {
+        return a + (b - 4519)
+    }
+    if b == 769 {
+        if a == 108 { return 314 }
+        if a == 76 { return 313 }
+        if a == 97 { return 225 }
+        if a == 65 { return 193 }
+        if a == 101 { return 233 }
+        if a == 69 { return 201 }
+        if a == 105 { return 237 }
+        if a == 73 { return 205 }
+        if a == 111 { return 243 }
+        if a == 79 { return 211 }
+        if a == 117 { return 250 }
+        if a == 85 { return 218 }
+        if a == 99 { return 263 }
+        if a == 67 { return 262 }
+        if a == 110 { return 324 }
+        if a == 78 { return 323 }
+        if a == 115 { return 347 }
+        if a == 83 { return 346 }
+        if a == 122 { return 378 }
+        if a == 90 { return 377 }
+    }
+    if b == 778 {
+        if a == 65 { return 197 }
+        if a == 97 { return 229 }
+    }
+    return -1
+}
+
+fn py_nfkc(s Str) Str {
+    var dec = JsVal.of_array()
+    var n = s.len()
+    var i = 0
+    while i < n {
+        py_nfkc_decompose_cp(s.char_at(i).to_codepoint(), dec.share())
+        i = i + 1
+    }
+    var comp = JsVal.of_array()
+    i = 0
+    while i < dec.arr_len() {
+        var cp = dec.arr_get(i).as_int()
+        if comp.arr_len() > 0 {
+            var last_idx = comp.arr_len() - 1
+            var merged = py_compose_pair(comp.arr_get(last_idx).as_int(), cp)
+            if merged >= 0 {
+                comp.arr_set(last_idx, JsVal.of_int(merged))
+            } else {
+                comp.arr_push(JsVal.of_int(cp))
+            }
+        } else {
+            comp.arr_push(JsVal.of_int(cp))
+        }
+        i = i + 1
+    }
+    var out = ""
+    i = 0
+    while i < comp.arr_len() {
+        out = out + py_cp_str(comp.arr_get(i).as_int())
+        i = i + 1
+    }
+    return out
+}
+
+fn py_is_bare_identifier(name Str) bool {
+    var n = name.len()
+    if n == 0 {
+        return false
+    }
+    if !(py_is_xid_start(name.char_at(0).to_codepoint())) {
+        return false
+    }
+    var i = 1
+    while i < n {
+        if !(py_is_xid_continue(name.char_at(i).to_codepoint())) {
+            return false
+        }
+        i = i + 1
+    }
+    return py_nfkc(name.clone()) == name
+}
+
+fn py_upper_first_cp(part Str) Str {
+    if part.len() == 0 {
+        return ""
+    }
+    var first = part.char_at(0).to(Str).to_upper()
+    var tail = ""
+    var i = 1
+    while i < part.len() {
+        tail = tail + part.char_at(i).to(Str)
+        i = i + 1
+    }
+    return first + tail
+}
+
+fn py_camel_case(raw Str) Str {
+    var joined = ""
+    var part = ""
+    var i = 0
+    var n = raw.len()
+    while i < n {
+        var ch = raw.char_at(i)
+        var cp = ch.to_codepoint()
+        if !(py_is_xid_continue(cp)) || cp == 95 {
+            if part.len() > 0 {
+                joined = joined + py_upper_first_cp(part)
+                part = ""
+            }
+        } else {
+            part = part + ch.to(Str)
+        }
+        i = i + 1
+    }
+    if part.len() > 0 {
+        joined = joined + py_upper_first_cp(part)
+    }
+    var norm = py_nfkc(joined)
+    if norm.len() > 0 && py_is_xid_start(norm.char_at(0).to_codepoint()) {
+        return norm
+    }
+    return py_nfkc("Tool" + norm)
+}
+
+fn py_cap_class_name_base(base Str) Str {
+    var n = base.len()
+    var units = 0
+    var out = ""
+    var i = 0
+    while i < n {
+        var ch = base.char_at(i)
+        var cp = ch.to_codepoint()
+        var w = 1
+        if cp >= 65536 {
+            w = 2
+        }
+        if units + w > PY_MAX_CLASS_NAME_BASE {
+            break
+        }
+        out = out + ch.to(Str)
+        units = units + w
+        i = i + 1
+    }
+    return out
+}
+
+fn py_child_class_name(base Str, segment Str) Str {
+    return py_cap_class_name_base(py_nfkc(base + segment))
+}
+
+fn py_str_in_arr(arr JsVal, target Str) bool {
+    if arr.tag() != TAG_ARRAY {
+        return false
+    }
+    var i = 0
+    while i < arr.arr_len() {
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_STR && v.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn py_map_get_int(map_obj JsVal, key Str, fallback int) int {
+    var v = py_gp(map_obj, key)
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return fallback
+}
+
+fn py_allocate_class_name(base Str, state JsVal) Str {
+    var capped = py_cap_class_name_base(base)
+    var used = py_gp(state.share(), "usedClassNames")
+    var counters = py_gp(state, "nextClassCounter")
+    var name = capped.clone()
+    if py_str_in_arr(used.share(), name.clone()) {
+        var n = py_map_get_int(counters.share(), capped.clone(), 2)
+        while py_str_in_arr(used.share(), capped.clone() + n.to(Str)) {
+            n = n + 1
+        }
+        name = capped.clone() + n.to(Str)
+        counters.set_str(capped, JsVal.of_int(n + 1))
+    }
+    used.arr_push(JsVal.of_str(name.clone()))
+    return name
+}
+
+fn py_describe(schema JsVal) JsVal {
+    var desc = py_gp(schema, "description")
+    if desc.tag() != TAG_STR {
+        return JsVal.of_undefined()
+    }
+    var s = desc.as_str()
+    var n = s.len()
+    var raw = ""
+    var pending_space = false
+    var started = false
+    var i = 0
+    while i < n {
+        var ch = s.char_at(i)
+        var cp = ch.to_codepoint()
+        if py_is_es_ws(cp) {
+            if started {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                raw = raw + " "
+                pending_space = false
+            }
+            if py_is_unprintable(cp) {
+                raw = raw + "\\x" + py_hex2(cp)
+            } else {
+                raw = raw + ch.to(Str)
+            }
+            started = true
+        }
+        i = i + 1
+    }
+    if raw.len() == 0 {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_str(raw)
+}
+
+fn py_doc_lines(desc JsVal, indent int) List<Str> {
+    var out = List<Str>.new()
+    var holder = JsVal.of_object()
+    holder.set_str("description", desc)
+    var collapsed_v = py_describe(holder)
+    if collapsed_v.tag() != TAG_STR {
+        return out
+    }
+    var c = collapsed_v.as_str()
+    var escaped = ""
+    var i = 0
+    while i < c.len() {
+        var ch = c.char_at(i)
+        var cp = ch.to_codepoint()
+        if cp == 92 {
+            escaped = escaped + "\\\\"
+        } else {
+            if cp == 34 {
+                escaped = escaped + "\\\""
+            } else {
+                escaped = escaped + ch.to(Str)
+            }
+        }
+        i = i + 1
+    }
+    out.push(py_pad(indent) + "\"\"\"" + escaped + "\"\"\"")
+    return out
+}
+
+fn py_big_mul2(digits JsVal) void {
+    var carry = 0
+    var i = 0
+    while i < digits.arr_len() {
+        var v = digits.arr_get(i).as_int() * 2 + carry
+        digits.arr_set(i, JsVal.of_int(v % 10))
+        carry = v / 10
+        i = i + 1
+    }
+    while carry > 0 {
+        digits.arr_push(JsVal.of_int(carry % 10))
+        carry = carry / 10
+    }
+}
+
+fn py_big_add_bit(digits JsVal, bit int) void {
+    var carry = bit
+    var i = 0
+    while i < digits.arr_len() && carry > 0 {
+        var v = digits.arr_get(i).as_int() + carry
+        digits.arr_set(i, JsVal.of_int(v % 10))
+        carry = v / 10
+        i = i + 1
+    }
+    while carry > 0 {
+        digits.arr_push(JsVal.of_int(carry % 10))
+        carry = carry / 10
+    }
+}
+
+fn py_bigint_str_from_f64(val f64) Str {
+    var neg = false
+    var x = val
+    if x < 0.0d {
+        neg = true
+        x = -x
+    }
+    if x == 0.0d {
+        return "0"
+    }
+    var exp = 0
+    var m = x
+    while m >= 2.0d {
+        m = m / 2.0d
+        exp = exp + 1
+    }
+    var digits = JsVal.of_array()
+    digits.arr_push(JsVal.of_int(0))
+    var k = 0
+    while k <= exp {
+        py_big_mul2(digits.share())
+        if m >= 1.0d {
+            py_big_add_bit(digits.share(), 1)
+            m = m - 1.0d
+        }
+        m = m * 2.0d
+        k = k + 1
+    }
+    var out = ""
+    if neg {
+        out = "-"
+    }
+    var i = digits.arr_len() - 1
+    while i >= 0 {
+        out = out + digits.arr_get(i).as_int().to(Str)
+        i = i - 1
+    }
+    return out
+}
+
+fn py_is_integral_f64(f f64) bool {
+    if f != f || (f - f) != 0.0d {
+        return false
+    }
+    var af = f
+    if af < 0.0d {
+        af = -af
+    }
+    if af >= 4503599627370496.0d {
+        return true
+    }
+    var iv = f.to(i64)
+    return iv.to(f64) == f
+}
+
+fn py_scalar(value JsVal) Str {
+    var t = value.tag()
+    if t == TAG_BOOL {
+        if value.as_bool() {
+            return "True"
+        }
+        return "False"
+    }
+    if t == TAG_STR {
+        return js_json_stringify(value)
+    }
+    if t == TAG_INT {
+        return value.as_int().to(Str)
+    }
+    if t == TAG_FLOAT {
+        var f = value.as_f64()
+        var af = f
+        if af < 0.0d { af = -af }
+        if py_is_integral_f64(f) && af > 9007199254740991.0d {
+            return py_bigint_str_from_f64(f)
+        }
+        return js_number_to_string(f)
+    }
+    return js_json_stringify(value)
+}
+
+fn py_add_typing(state JsVal, sym Str) void {
+    var arr = py_gp(state, "typing")
+    if !(py_str_in_arr(arr.share(), sym.clone())) {
+        arr.arr_push(JsVal.of_str(sym))
+    }
+}
+
+fn py_render_constrained_scalar(node JsVal, broad Str, state JsVal) Str {
+    if py_has_own(node.share(), "const") {
+        py_add_typing(state, "Literal")
+        return "Literal[" + py_scalar(py_gp(node, "const")) + "]"
+    }
+    if py_has_own(node.share(), "enum") {
+        py_add_typing(state, "Literal")
+        var ev = py_gp(node, "enum")
+        var out = ""
+        var i = 0
+        while i < ev.arr_len() {
+            if i > 0 { out = out + ", " }
+            out = out + py_scalar(ev.arr_get(i))
+            i = i + 1
+        }
+        return "Literal[" + out + "]"
+    }
+    return broad
+}
+
+fn py_new_frame(schema JsVal, class_name Str, list_depth int) JsVal {
+    var f = JsVal.of_object()
+    f.set_str("schema", schema)
+    f.set_str("className", JsVal.of_str(class_name))
+    f.set_str("phase", JsVal.of_str("start"))
+    f.set_str("kind", JsVal.of_str(""))
+    f.set_str("listDepth", JsVal.of_int(list_depth))
+    f.set_str("children", JsVal.of_array())
+    f.set_str("childIndex", JsVal.of_int(0))
+    f.set_str("childTypes", JsVal.of_array())
+    f.set_str("entryKeys", JsVal.of_array())
+    f.set_str("entryVals", JsVal.of_array())
+    f.set_str("allocated", JsVal.of_str(""))
+    return f
+}
+
+fn py_field_name_ok(name Str) bool {
+    if !(py_is_bare_identifier(name.clone())) {
+        return false
+    }
+    if py_is_reserved(name.clone()) {
+        return false
+    }
+    var n = name.len()
+    if n >= 2 && name.char_at(0).to_codepoint() == 95 && name.char_at(1).to_codepoint() == 95 {
+        var ends_dunder = n >= 4 && name.char_at(n - 1).to_codepoint() == 95 && name.char_at(n - 2).to_codepoint() == 95
+        if !ends_dunder {
+            return false
+        }
+    }
+    return true
+}
+
+fn py_render_type(schema JsVal, class_name Str, state JsVal) Str {
+    var ok = true
+    try {
+        assert_supported_json_schema(schema.share())
+    } catch m {
+        var _e = take_thrown_val(m)
+        ok = false
+    }
+    if !ok {
+        py_add_typing(state, "Any")
+        return "Any"
+    }
+
+    var frames = JsVal.of_array()
+    frames.arr_push(py_new_frame(schema, class_name.clone(), 0))
+    var result = "Any"
+
+    while frames.arr_len() > 0 {
+        var top_idx = frames.arr_len() - 1
+        var frame = frames.arr_get(top_idx)
+        var phase = py_gp(frame.share(), "phase").as_str()
+        if phase == "children" {
+            var cidx = py_gp(frame.share(), "childIndex").as_int()
+            var children = py_gp(frame.share(), "children")
+            if cidx < children.arr_len() {
+                var child = children.arr_get(cidx)
+                frame.set_str("childIndex", JsVal.of_int(cidx + 1))
+                frames.arr_push(py_new_frame(
+                    py_gp(child.share(), "schema"),
+                    py_gp(child.share(), "className").as_str(),
+                    py_gp(child, "listDepth").as_int()
+                ))
+            } else {
+                var kind = py_gp(frame.share(), "kind").as_str()
+                var ctypes = py_gp(frame.share(), "childTypes")
+                var rendered = "Any"
+                if kind == "oneOf" {
+                    var u = ""
+                    var i = 0
+                    while i < ctypes.arr_len() {
+                        if i > 0 { u = u + " | " }
+                        u = u + ctypes.arr_get(i).as_str()
+                        i = i + 1
+                    }
+                    rendered = u
+                } else {
+                    if kind == "array" {
+                        var inner = "Any"
+                        if ctypes.arr_len() > 0 {
+                            inner = ctypes.arr_get(0).as_str()
+                        }
+                        rendered = "list[" + inner + "]"
+                    } else {
+                        var fnode = py_gp(frame.share(), "schema")
+                        var alloc_name = py_gp(frame.share(), "allocated").as_str()
+                        var req = py_gp(fnode.share(), "required")
+                        var ekeys = py_gp(frame.share(), "entryKeys")
+                        var evals = py_gp(frame.share(), "entryVals")
+                        var lines = List<Str>.new()
+                        lines.push("class " + alloc_name + "(TypedDict):")
+                        var i = 0
+                        while i < ekeys.arr_len() {
+                            var field = ekeys.arr_get(i).as_str()
+                            var fschema = evals.arr_get(i)
+                            var ftype = ctypes.arr_get(i).as_str()
+                            var desc_v = py_describe(fschema)
+                            if desc_v.tag() == TAG_STR {
+                                lines.push(py_pad(1) + "# " + desc_v.as_str())
+                            }
+                            if py_str_in_arr(req.share(), field.clone()) {
+                                lines.push(py_pad(1) + field + ": " + ftype)
+                            } else {
+                                py_add_typing(state.share(), "NotRequired")
+                                lines.push(py_pad(1) + field + ": NotRequired[" + ftype + "]")
+                            }
+                            i = i + 1
+                        }
+                        var ap = py_gp(fnode, "additionalProperties")
+                        if !(ap.tag() == TAG_BOOL && !(ap.as_bool())) {
+                            lines.push(py_pad(1) + "# Additional keys beyond those declared are allowed.")
+                        }
+                        if lines.len() == 1 {
+                            lines.push(py_pad(1) + "pass")
+                        }
+                        var body = ""
+                        i = 0
+                        while i < lines.len() {
+                            if i > 0 { body = body + "\n" }
+                            body = body + lines.get(i).clone()
+                            i = i + 1
+                        }
+                        py_gp(state.share(), "classes").arr_push(JsVal.of_str(body))
+                        rendered = alloc_name
+                    }
+                }
+                frames.arr_splice_remove_one(top_idx)
+                if frames.arr_len() == 0 {
+                    result = rendered
+                } else {
+                    py_gp(frames.arr_get(frames.arr_len() - 1), "childTypes").arr_push(JsVal.of_str(rendered))
+                }
+            }
+        } else {
+            frame.set_str("phase", JsVal.of_str("children"))
+            var node = py_gp(frame.share(), "schema")
+            var fname = py_gp(frame.share(), "className").as_str()
+            var ldepth = py_gp(frame.share(), "listDepth").as_int()
+            var one_of = py_gp(node.share(), "oneOf")
+            if one_of.tag() != TAG_UNDEFINED {
+                frame.set_str("kind", JsVal.of_str("oneOf"))
+                var children = JsVal.of_array()
+                var i = 0
+                while i < one_of.arr_len() {
+                    var c = JsVal.of_object()
+                    c.set_str("schema", one_of.arr_get(i))
+                    c.set_str("className", JsVal.of_str(py_child_class_name(fname.clone(), (i + 1).to(Str))))
+                    c.set_str("listDepth", JsVal.of_int(ldepth))
+                    children.arr_push(c)
+                    i = i + 1
+                }
+                frame.set_str("children", children)
+            } else {
+                var ty_v = py_gp(node.share(), "type")
+                if ty_v.tag() == TAG_UNDEFINED {
+                    py_add_typing(state.share(), "Any")
+                    frames.arr_splice_remove_one(top_idx)
+                    if frames.arr_len() == 0 {
+                        result = "Any"
+                    } else {
+                        py_gp(frames.arr_get(frames.arr_len() - 1), "childTypes").arr_push(JsVal.of_str("Any"))
+                    }
+                } else {
+                    var ty = ty_v.as_str()
+                    var scalar_res = ""
+                    var is_scalar = true
+                    if ty == "string" { scalar_res = py_render_constrained_scalar(node.share(), "str", state.share()) }
+                    else {
+                        if ty == "number" { scalar_res = py_render_constrained_scalar(node.share(), "float", state.share()) }
+                        else {
+                            if ty == "integer" { scalar_res = py_render_constrained_scalar(node.share(), "int", state.share()) }
+                            else {
+                                if ty == "boolean" { scalar_res = py_render_constrained_scalar(node.share(), "bool", state.share()) }
+                                else {
+                                    if ty == "null" { scalar_res = "None" }
+                                    else { is_scalar = false }
+                                }
+                            }
+                        }
+                    }
+                    if is_scalar {
+                        frames.arr_splice_remove_one(top_idx)
+                        if frames.arr_len() == 0 {
+                            result = scalar_res
+                        } else {
+                            py_gp(frames.arr_get(frames.arr_len() - 1), "childTypes").arr_push(JsVal.of_str(scalar_res))
+                        }
+                    } else {
+                        if ty == "array" {
+                            var items = py_gp(node, "items")
+                            if items.tag() == TAG_UNDEFINED {
+                                py_add_typing(state.share(), "Any")
+                                frames.arr_splice_remove_one(top_idx)
+                                if frames.arr_len() == 0 {
+                                    result = "list[Any]"
+                                } else {
+                                    py_gp(frames.arr_get(frames.arr_len() - 1), "childTypes").arr_push(JsVal.of_str("list[Any]"))
+                                }
+                            } else {
+                                if ldepth >= PY_MAX_LIST_NESTING {
+                                    py_add_typing(state.share(), "Any")
+                                    frames.arr_splice_remove_one(top_idx)
+                                    if frames.arr_len() == 0 {
+                                        result = "Any"
+                                    } else {
+                                        py_gp(frames.arr_get(frames.arr_len() - 1), "childTypes").arr_push(JsVal.of_str("Any"))
+                                    }
+                                } else {
+                                    frame.set_str("kind", JsVal.of_str("array"))
+                                    var children = JsVal.of_array()
+                                    var c = JsVal.of_object()
+                                    c.set_str("schema", items)
+                                    c.set_str("className", JsVal.of_str(fname))
+                                    c.set_str("listDepth", JsVal.of_int(ldepth + 1))
+                                    children.arr_push(c)
+                                    frame.set_str("children", children)
+                                }
+                            }
+                        } else {
+                            if ty == "object" {
+                                var props = py_gp(node.share(), "properties")
+                                var ekeys = JsVal.of_array()
+                                var evals = JsVal.of_array()
+                                var all_ok = true
+                                if props.tag() == TAG_OBJECT {
+                                    var ks = props.own_enumerable_string_keys()
+                                    var i = 0
+                                    while i < ks.len() {
+                                        var k = ks.get(i).clone()
+                                        if !(py_field_name_ok(k.clone())) {
+                                            all_ok = false
+                                        }
+                                        ekeys.arr_push(JsVal.of_str(k.clone()))
+                                        evals.arr_push(py_gp(props.share(), k))
+                                        i = i + 1
+                                    }
+                                }
+                                var ap = py_gp(node, "additionalProperties")
+                                var is_open = !(ap.tag() == TAG_BOOL && !(ap.as_bool()))
+                                if class_name.len() == 0 || !all_ok || (ekeys.arr_len() == 0 && is_open) {
+                                    py_add_typing(state.share(), "Any")
+                                    frames.arr_splice_remove_one(top_idx)
+                                    if frames.arr_len() == 0 {
+                                        result = "dict[str, Any]"
+                                    } else {
+                                        py_gp(frames.arr_get(frames.arr_len() - 1), "childTypes").arr_push(JsVal.of_str("dict[str, Any]"))
+                                    }
+                                } else {
+                                    var alloc = py_allocate_class_name(fname, state.share())
+                                    py_add_typing(state.share(), "TypedDict")
+                                    frame.set_str("kind", JsVal.of_str("typeddict"))
+                                    frame.set_str("allocated", JsVal.of_str(alloc.clone()))
+                                    frame.set_str("entryKeys", ekeys.share())
+                                    frame.set_str("entryVals", evals.share())
+                                    var children = JsVal.of_array()
+                                    var i = 0
+                                    while i < ekeys.arr_len() {
+                                        var c = JsVal.of_object()
+                                        c.set_str("schema", evals.arr_get(i))
+                                        c.set_str("className", JsVal.of_str(py_child_class_name(alloc.clone(), py_camel_case(ekeys.arr_get(i).as_str()))))
+                                        c.set_str("listDepth", JsVal.of_int(1))
+                                        children.arr_push(c)
+                                        i = i + 1
+                                    }
+                                    frame.set_str("children", children)
+                                }
+                            } else {
+                                py_add_typing(state.share(), "Any")
+                                frames.arr_splice_remove_one(top_idx)
+                                if frames.arr_len() == 0 {
+                                    result = "Any"
+                                } else {
+                                    py_gp(frames.arr_get(frames.arr_len() - 1), "childTypes").arr_push(JsVal.of_str("Any"))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return result
+}
+
+fn py_new_state() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("classes", JsVal.of_array())
+    st.set_str("usedClassNames", JsVal.of_array())
+    st.set_str("nextClassCounter", JsVal.of_object())
+    var typing = JsVal.of_array()
+    st.set_str("typing", typing)
+    return st
+}
+
+/// Map one JSON-Schema node to a context-free Python type expression (`jsonSchemaToPy`).
+pub fn json_schema_to_py(schema JsVal) Str {
+    return py_render_type(schema, "", py_new_state())
+}
+
+fn py_str_gt(a Str, b Str) bool {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var na = ua.len()
+    var nb = ub.len()
+    var lim = na
+    if nb < lim {
+        lim = nb
+    }
+    var i = 0
+    while i < lim {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca != cb {
+            return ca > cb
+        }
+        i = i + 1
+    }
+    return na > nb
+}
+
+fn py_sort_schemas_by_name(schemas JsVal) JsVal {
+    var sorted = JsVal.of_array()
+    var i = 0
+    while i < schemas.arr_len() {
+        sorted.arr_push(schemas.arr_get(i))
+        i = i + 1
+    }
+    var n = sorted.arr_len()
+    i = 1
+    while i < n {
+        var cur = sorted.arr_get(i)
+        var cur_name = py_gp(cur.share(), "name").as_str()
+        var j = i - 1
+        while j >= 0 && py_str_gt(py_gp(sorted.arr_get(j), "name").as_str(), cur_name.clone()) {
+            sorted.arr_set(j + 1, sorted.arr_get(j))
+            j = j - 1
+        }
+        sorted.arr_set(j + 1, cur)
+        i = i + 1
+    }
+    return sorted
+}
+
+fn py_sdk_instructions() Str {
+    return "## Writing code for run_code\n\n`run_code` takes two required arguments: `code`, the program to execute, and `description`, a short summary of what the program does. At run time exactly two of the names declared below are bound: `tools` and `ToolCallError`. Everything else is a STATIC STUB describing argument and return types — in particular the `TypedDict` classes do NOT exist at run time, so build arguments as plain `dict`/`list` JSON values: `await tools.name({\"field\": 1})`, never `FooArgs(field=1)`, which raises `NameError`. Inside the program:\n\n- Call tools as `await tools.name(args)` — subscript access for exotic, reserved, or underscore-leading names: `await tools[\"my-tool\"](args)`. Every call resolves to the tool's typed canonical JSON value (each method's return type below). Tool arguments must be lossless JSON.\n- A FAILED tool call raises `ToolCallError`, whose `toolName` identifies the failed tool and whose message is human-readable — wrap in `try/except` to handle and continue.\n- Independent read-only calls MAY overlap under `asyncio.gather` (safe calls run concurrently; mutating calls run alone, in submission order). Sequence dependent work with `await`.\n- Only values emitted as program output enter the conversation. A successful tool result containing an image is attached after the run so you can inspect it on the next step; every other intermediate result stays out of the conversation, so extract just what you need.\n\nThe available tools:"
+}
+
+/// Render the full `tools:sdk` Python prompt section (`renderToolsSdkPy`).
+pub fn render_tools_sdk_py(schemas JsVal) Str {
+    var sorted = py_sort_schemas_by_name(schemas)
+    var st = py_new_state()
+    py_add_typing(st.share(), "Protocol")
+    var members = List<Str>.new()
+    var statements = 0
+    var i = 0
+    while i < sorted.arr_len() {
+        var s = sorted.arr_get(i)
+        var nm = py_gp(s.share(), "name").as_str()
+        var cc = py_camel_case(nm.clone())
+        var arg_type = py_render_type(py_gp(s.share(), "parameters"), cc.clone() + "Args", st.share())
+        var out_type = py_render_type(py_gp(s.share(), "output"), cc + "Output", st.share())
+        var starts_us = nm.len() > 0 && nm.char_at(0).to_codepoint() == 95
+        if py_is_bare_identifier(nm.clone()) && !(py_is_reserved(nm.clone())) && !starts_us {
+            var doc = py_doc_lines(py_gp(s, "description"), 2)
+            if doc.len() > 0 {
+                members.push(py_pad(1) + "async def " + nm + "(self, args: " + arg_type + ") -> " + out_type + ":")
+                var d = 0
+                while d < doc.len() {
+                    members.push(doc.get(d).clone())
+                    d = d + 1
+                }
+            } else {
+                members.push(py_pad(1) + "async def " + nm + "(self, args: " + arg_type + ") -> " + out_type + ": ...")
+            }
+            statements = statements + 1
+        } else {
+            members.push(py_pad(1) + "# tools[" + js_json_stringify(JsVal.of_str(nm)) + "](args: " + arg_type + ") -> " + out_type)
+            var desc_v = py_describe(s)
+            if desc_v.tag() == TAG_STR {
+                members.push(py_pad(1) + "#   " + desc_v.as_str())
+            }
+        }
+        i = i + 1
+    }
+    var body = ""
+    if statements == 0 {
+        body = py_pad(1) + "pass"
+        i = 0
+        while i < members.len() {
+            body = body + "\n" + members.get(i).clone()
+            i = i + 1
+        }
+    } else {
+        i = 0
+        while i < members.len() {
+            if i > 0 { body = body + "\n" }
+            body = body + members.get(i).clone()
+            i = i + 1
+        }
+    }
+    var typing_arr = py_gp(st.share(), "typing")
+    var imports = ""
+    var order = List<Str>.new()
+    order.push("Any")
+    order.push("Literal")
+    order.push("NotRequired")
+    order.push("Protocol")
+    order.push("TypedDict")
+    i = 0
+    while i < order.len() {
+        var sym = order.get(i).clone()
+        if py_str_in_arr(typing_arr.share(), sym.clone()) {
+            if imports.len() > 0 { imports = imports + ", " }
+            imports = imports + sym
+        }
+        i = i + 1
+    }
+    var classes = py_gp(st, "classes")
+    var class_block = ""
+    if classes.arr_len() > 0 {
+        i = 0
+        while i < classes.arr_len() {
+            class_block = class_block + classes.arr_get(i).as_str() + "\n\n"
+            i = i + 1
+        }
+    }
+    var err_decl = "class ToolCallError(Exception):\n    toolName: str"
+    var decl = "from typing import " + imports + "\n\n" + err_decl + "\n\n" + class_block + "class Tools(Protocol):\n" + body + "\n\ntools: Tools"
+    return py_sdk_instructions() + "\n\n```python\n" + decl + "\n```"
+}
