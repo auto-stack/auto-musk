@@ -1,0 +1,439 @@
+// Pure Auto `@deepseek-ai/dsh-tool-executor-ptc` plugin entrypoint and barrel mirrored from
+// `packages/core/tool-executor-ptc/src/index.ts`
+// (blob 6dd807d7b9a8be4ce63a3827bbd1ad274f87be7d) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_llm.index.create_user_message
+use dsh_tools.index.create_tool_not_found_error
+use dsh_tools.index.project_tool_schema
+use dsh_tools.pipeline.ToolExecutionPipeline
+use dsh_tools.pipeline.execute_tool_batch
+use dsh_tools.pipeline.tool_error_message
+use ptc.require_ptc_runtime_js
+
+pub use dsh_tools.index.RUN_CODE_NAME
+pub use config.Config
+pub use config.config_schema
+pub use config.parse_config
+pub use errors.ToolCallLimitExceededError
+pub use errors.CodeRunFailedError
+pub use errors.CodeResetFailedError
+pub use errors.js_tool_call_limit_exceeded_error_ctor
+pub use errors.js_code_run_failed_error_ctor
+pub use errors.js_code_reset_failed_error_ctor
+pub use errors.new_tool_call_limit_exceeded_error
+pub use errors.new_code_run_failed_error
+pub use errors.new_code_reset_failed_error
+pub use errors.is_tool_call_limit_exceeded_error
+pub use errors.is_code_run_failed_error
+pub use errors.is_code_reset_failed_error
+pub use runtime_types.PtcDispatchLog
+pub use types.PtcDispatchStartEventData
+pub use types.PtcDispatchEventData
+pub use ts_types.ToolSdkSchema
+pub use ts_types.json_schema_to_ts
+pub use ts_types.render_tools_sdk
+pub use py_types.json_schema_to_py
+pub use py_types.render_tools_sdk_py
+pub use ptc_calls.PtcCalls
+pub use ptc_calls.js_ptc_calls_ctor
+pub use ptc.PtcSdkLanguage
+pub use ptc.require_ptc_runtime
+pub use ptc.create_run_code_tool
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+const FN_REGULAR int = 0
+const FN_ARROW int = 1
+const FN_CLASS int = 5
+
+/// Cordis plugin name (`name`).
+pub const PLUGIN_NAME Str = "ptc-tool-executor"
+
+/// Required Cordis services (`inject`).
+pub fn plugin_inject() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str("tools"))
+    arr.arr_push(JsVal.of_str("systemPrompt"))
+    arr.arr_push(JsVal.of_str("ptcRuntime"))
+    return arr
+}
+
+var _pe_proto_box List<JsVal> = List<JsVal>.new()
+var _pe_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn pe_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pe_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pe_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn pe_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pe_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pe_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    args.push(a2.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pe_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn pe_ctx_root_id(ctx_js JsVal) int {
+    var refl = pe_gp(ctx_js, "reflect")
+    if is_nullable(refl) {
+        return 0
+    }
+    var rid = pe_gp(refl, "_root_id")
+    if rid.tag() == 3 {
+        return rid.as_int()
+    }
+    return 0
+}
+
+fn pe_ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: pe_ctx_root_id(ctx_js)
+    }
+}
+
+fn pe_mk_fn(name Str, op Str, state JsVal) JsVal {
+    var cb JsCallable = PtcExecCb { op: op, state: state }
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+fn pe_default_max_parallel_fn() JsVal {
+    var cb JsCallable = PtcExecCb { op: "default_max_parallel", state: JsVal.of_undefined() }
+    return register_js_function("maxParallel", FN_ARROW, false, JsVal.of_undefined(), cb)
+}
+
+fn pe_require_transport(st JsVal) JsVal {
+    var existing = pe_gp(st.share(), "ptcTransport")
+    if existing.tag() != TAG_UNDEFINED {
+        return existing
+    }
+    var ctx = pe_ctx_of_js(pe_gp(st.share(), "ctx"))
+    var pipeline = pe_gp(st.share(), "pipeline")
+    var cfg = pe_gp(st.share(), "config")
+    var calls = pe_gp(st.share(), "calls")
+    var tr = create_run_code_tool(ctx, pipeline, cfg, calls)
+    st.set_str("ptcTransport", tr.share())
+    return tr
+}
+
+fn pe_render_sdk(st JsVal, tools JsVal) JsVal {
+    var ctx_js = pe_gp(st, "ctx")
+    var runtime = require_ptc_runtime_js(ctx_js)
+    var lang = pe_gp(runtime.share(), "language").as_str()
+    var fmt = pe_gp(runtime, "programFormat").as_str()
+    var projected = JsVal.of_array()
+    if !is_nullable(tools) && tools.tag() != TAG_UNDEFINED {
+        var n = tools.arr_len()
+        var i = 0
+        while i < n {
+            var def = tools.arr_get(i)
+            var sch = project_tool_schema(def.share(), false)
+            var out_def = pe_gp(def, "output")
+            sch.set_str("output", pe_gp(out_def, "schema"))
+            projected.arr_push(sch)
+            i = i + 1
+        }
+    }
+    if lang == "python" {
+        return JsVal.of_str(render_tools_sdk_py(projected))
+    }
+    return JsVal.of_str(render_tools_sdk(projected, fmt))
+}
+
+fn pe_describe_impl(st JsVal) JsVal {
+    var schemas = JsVal.of_array()
+    schemas.arr_push(project_tool_schema(pe_require_transport(st), false))
+    var known = JsVal.of_array()
+    known.arr_push(JsVal.of_str(RUN_CODE_NAME))
+    var out = JsVal.of_object()
+    out.set_str("schemas", schemas)
+    out.set_str("knownNames", known)
+    return out
+}
+
+fn pe_execute_impl(st JsVal, input JsVal) JsVal {
+    var pipeline = pe_gp(st.share(), "pipeline")
+    var max_parallel = pe_gp(st, "maxParallel")
+    return execute_tool_batch(input, pipeline, max_parallel)
+}
+
+fn pe_reset_impl(st JsVal, agent JsVal) JsVal {
+    var ctx_js = pe_gp(st.share(), "ctx")
+    var runtime = JsVal.of_undefined()
+    var rt_threw = false
+    var rt_err = JsVal.of_undefined()
+    try {
+        runtime = require_ptc_runtime_js(ctx_js)
+    } catch m {
+        rt_threw = true
+        rt_err = take_thrown_val(m)
+    }
+    if rt_threw {
+        return promise_reject(rt_err)
+    }
+    if !pe_is_truthy(pe_gp(runtime.share(), "retainsState")) {
+        return promise_reject(new_code_reset_failed_error("The PTC runtime does not retain an environment"))
+    }
+    var calls = pe_gp(st, "calls")
+    var session = pe_gp(agent.share(), "session")
+    var sid = pe_gp(session, "id")
+    var rbox = JsVal.of_object()
+    rbox.set_str("runtime", runtime)
+    rbox.set_str("agent", agent)
+    var reset_fn = pe_gp(calls.share(), "reset")
+    var p = pe_call_3(
+        reset_fn,
+        calls,
+        sid,
+        pe_mk_fn("releaseAgent", "reset_release", rbox.share()),
+        pe_mk_fn("notifyAgent", "reset_notify", rbox)
+    )
+    return promise_then(p, JsVal.of_undefined(), pe_mk_fn("wrapResetErr", "reset_wrap_err", JsVal.of_undefined()))
+}
+
+fn pe_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "default_max_parallel" {
+        return JsVal.of_int(10)
+    }
+    if op == "sdk_text" {
+        return pe_render_sdk(state, pe_arg(args, 0))
+    }
+    if op == "source_get" {
+        var name = pe_arg(args, 0).as_str()
+        if name == RUN_CODE_NAME {
+            return pe_require_transport(state)
+        }
+        var tools = pe_gp(state, "tools")
+        var exec_fn = pe_gp(tools.share(), "executable")
+        return pe_call_3(exec_fn, tools, JsVal.of_str(name), pe_arg(args, 1), pe_arg(args, 2))
+    }
+    if op == "source_reject" {
+        var name = pe_arg(args, 0).as_str()
+        var nested = pe_is_truthy(pe_arg(args, 1))
+        if !nested && name != RUN_CODE_NAME {
+            var msg = "only `" + RUN_CODE_NAME + "` is callable directly \u{2014} call `" + name.clone() + "` from inside a `" + RUN_CODE_NAME + "` program instead"
+            return create_tool_not_found_error(name, JsVal.of_str(msg))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "reset_release" {
+        var rt = pe_gp(state.share(), "runtime")
+        var ag = pe_gp(state, "agent")
+        var rel = pe_gp(rt.share(), "release")
+        return pe_call_1(rel, rt, ag)
+    }
+    if op == "reset_notify" {
+        var ag = pe_gp(state, "agent")
+        var inj = pe_gp(ag.share(), "inject")
+        var text_blk = JsVal.of_object()
+        text_blk.set_str("type", JsVal.of_str("text"))
+        text_blk.set_str("text", JsVal.of_str("Program environment reset; retained variables cleared. Completed tool effects remain."))
+        var content = JsVal.of_array()
+        content.arr_push(text_blk)
+        var src = JsVal.of_object()
+        src.set_str("kind", JsVal.of_str("ptc-mode"))
+        var msg_in = JsVal.of_object()
+        msg_in.set_str("content", content)
+        msg_in.set_str("source", src)
+        var _r = pe_call_1(inj, ag, create_user_message(msg_in))
+        return JsVal.of_undefined()
+    }
+    if op == "reset_wrap_err" {
+        var msg = "Program environment reset failed: " + tool_error_message(pe_arg(args, 0)) + ". State may not be cleared; retry the host reset before running more code."
+        return promise_reject(new_code_reset_failed_error(msg))
+    }
+    if op == "ctor" {
+        var ctx_js = pe_arg(args, 0)
+        var cfg = pe_arg(args, 1)
+        var mp = pe_arg(args, 2)
+        var target = this_arg
+        if target.tag() != TAG_OBJECT {
+            target = JsVal.of_object_with_proto(js_ptc_executor_proto())
+        }
+        return pe_init_instance(target, ctx_js, cfg, mp)
+    }
+    var st = pe_gp(this_arg, "_pe_state")
+    if op == "describe" {
+        return pe_describe_impl(st)
+    }
+    if op == "execute" {
+        return pe_execute_impl(st, pe_arg(args, 0))
+    }
+    if op == "reset" {
+        return pe_reset_impl(st, pe_arg(args, 0))
+    }
+    return JsVal.of_undefined()
+}
+
+type PtcExecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pe_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PtcExecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn pe_init_instance(inst JsVal, ctx_js JsVal, raw_cfg JsVal, max_parallel_js JsVal) JsVal {
+    var cfg_in = raw_cfg
+    if cfg_in.tag() == TAG_UNDEFINED {
+        cfg_in = JsVal.of_object()
+    }
+    var parsed_cfg = parse_config(cfg_in)
+    var mp = max_parallel_js
+    if mp.tag() == TAG_UNDEFINED {
+        mp = pe_default_max_parallel_fn()
+    }
+    var ctx = pe_ctx_of_js(ctx_js.share())
+    var calls = PtcCalls.create(ctx)
+    var tools = pe_gp(ctx_js.share(), "tools")
+    var sys_prompt = pe_gp(ctx_js.share(), "systemPrompt")
+    var gso = pe_gp(sys_prompt.share(), "getSectionOrder")
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("tools", tools.share())
+    st.set_str("config", parsed_cfg)
+    st.set_str("calls", calls.js_val)
+    st.set_str("maxParallel", mp)
+    st.set_str("ptcTransport", JsVal.of_undefined())
+
+    var ptc_only_sec = JsVal.of_object()
+    ptc_only_sec.set_str("name", JsVal.of_str("tools:ptc-only"))
+    ptc_only_sec.set_str("order", pe_call_1(gso.share(), sys_prompt.share(), JsVal.of_str("PTC_ONLY")))
+    ptc_only_sec.set_str("text", JsVal.of_str("`" + RUN_CODE_NAME + "` is the only tool you can call directly \u{2014} a tool call naming any other tool fails. Reach every tool the SDK declares below from inside the program."))
+    ptc_only_sec.set_str("interpolate", JsVal.of_bool(false))
+
+    var sdk_sec = JsVal.of_object()
+    sdk_sec.set_str("name", JsVal.of_str("tools:sdk"))
+    sdk_sec.set_str("order", pe_call_1(gso, sys_prompt, JsVal.of_str("TOOLS_SDK")))
+    sdk_sec.set_str("text", pe_mk_fn("sdkText", "sdk_text", st.share()))
+    sdk_sec.set_str("interpolate", JsVal.of_bool(false))
+
+    var sections = JsVal.of_array()
+    sections.arr_push(ptc_only_sec)
+    sections.arr_push(sdk_sec)
+
+    var src = JsVal.of_object()
+    src.set_str("get", pe_mk_fn("get", "source_get", st.share()))
+    src.set_str("reject", pe_mk_fn("reject", "source_reject", JsVal.of_undefined()))
+    var pipeline = ToolExecutionPipeline.create(pe_ctx_of_js(ctx_js), src)
+    st.set_str("pipeline", pipeline.js_val)
+
+    var _dp = define_data_descriptor(inst.share(), JsKey.str("_pe_state"), st, true, false, true)
+    inst.set_str("sections", sections)
+    return inst
+}
+
+pub fn js_ptc_executor_proto() JsVal {
+    if _pe_proto_box.len() == 0 {
+        var p = JsVal.of_object()
+        p.set_str("describe", pe_mk_fn("describe", "describe", JsVal.of_undefined()))
+        p.set_str("execute", pe_mk_fn("execute", "execute", JsVal.of_undefined()))
+        p.set_str("reset", pe_mk_fn("reset", "reset", JsVal.of_undefined()))
+        _pe_proto_box.push(p.move)
+    }
+    return _pe_proto_box.get(0).share()
+}
+
+pub fn js_ptc_executor_ctor() JsVal {
+    if _pe_ctor_box.len() == 0 {
+        var cb JsCallable = PtcExecCb { op: "ctor", state: JsVal.of_undefined() }
+        var ctor = register_js_function("PtcExecutor", FN_CLASS, true, JsVal.of_undefined(), cb)
+        var proto = js_ptc_executor_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), proto.share(), false, false, false)
+        var _dc = define_data_descriptor(proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        _pe_ctor_box.push(ctor.move)
+    }
+    return _pe_ctor_box.get(0).share()
+}
+
+/// Runs programs whose nested tool calls use the shared guarded invocation pipeline (`PtcExecutor`).
+pub type PtcExecutor {
+    pub js_val JsVal
+
+    static fn create(ctx Context, config JsVal, max_parallel JsVal) PtcExecutor {
+        var inst = JsVal.of_object_with_proto(js_ptc_executor_proto())
+        var ctx_js = ctx.js_val.share()
+        var res = pe_init_instance(inst, ctx_js, config, max_parallel)
+        return PtcExecutor { js_val: res }
+    }
+
+    static fn ctor_js() JsVal {
+        return js_ptc_executor_ctor()
+    }
+
+    fn describe(_tools JsVal) JsVal {
+        return pe_describe_impl(pe_gp(.js_val.share(), "_pe_state"))
+    }
+
+    fn execute(input JsVal) JsVal {
+        return pe_execute_impl(pe_gp(.js_val.share(), "_pe_state"), input)
+    }
+
+    fn reset(agent JsVal) JsVal {
+        return pe_reset_impl(pe_gp(.js_val.share(), "_pe_state"), agent)
+    }
+}
+
+/// Select PTC execution in the mounting scope (`apply`).
+pub fn apply(ctx Context, config JsVal) void {
+    var ctx_js = ctx.js_val.share()
+    var exec = PtcExecutor.create(ctx, config, JsVal.of_undefined())
+    var tools = pe_gp(ctx_js, "tools")
+    var set_fn = pe_gp(tools.share(), "setExecutor")
+    var _r = pe_call_1(set_fn, tools, exec.js_val)
+}

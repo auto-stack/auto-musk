@@ -1,0 +1,1085 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-tool-executor-ptc` (PLAN-101).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.create_abort_controller
+use dsh_llm.index.tool_call_id
+use dsh_session.index.SessionStore
+use dsh_session_projection.index.SessionProjectionRegistry
+use dsh_sandbox_policy.index.SandboxPolicyService
+use dsh_sandbox_policy.index.set_sandbox_mode
+use dsh_system_prompt.index.js_system_prompt_ctor
+use dsh_tools.index.define_tool
+use dsh_tools.index.js_tools_service_ctor
+use dsh_tool_executor_ptc.index.PtcCalls
+use dsh_tool_executor_ptc.index.PtcExecutor
+use dsh_tool_executor_ptc.index.PLUGIN_NAME
+use dsh_tool_executor_ptc.index.apply
+use dsh_tool_executor_ptc.index.create_run_code_tool
+use dsh_tool_executor_ptc.index.is_code_reset_failed_error
+use dsh_tool_executor_ptc.index.is_code_run_failed_error
+use dsh_tool_executor_ptc.index.plugin_inject
+use dsh_tool_executor_ptc.index.require_ptc_runtime
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn await_p(p JsVal) JsVal {
+    drain_microtasks()
+    return promise_value(p)
+}
+
+fn await_err(p JsVal) JsVal {
+    drain_microtasks()
+    return promise_reason(p)
+}
+
+fn is_rejected(p JsVal) bool {
+    drain_microtasks()
+    return promise_state(p) == 2
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn str_cmp(a Str, b Str) int {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var n = ua.len()
+    if ub.len() < n { n = ub.len() }
+    var i = 0
+    while i < n {
+        if ua.get(i) < ub.get(i) { return -1 }
+        if ua.get(i) > ub.get(i) { return 1 }
+        i = i + 1
+    }
+    if ua.len() < ub.len() { return -1 }
+    if ua.len() > ub.len() { return 1 }
+    return 0
+}
+
+fn sorted_keys(obj JsVal) JsVal {
+    var ks = obj.own_enumerable_string_keys()
+    var out = List<Str>.new()
+    var i = 0
+    while i < ks.len() {
+        out.push(ks.get(i).clone())
+        i = i + 1
+    }
+    var a = 1
+    while a < out.len() {
+        var cur = out.get(a).clone()
+        var j = a - 1
+        while j >= 0 && str_cmp(out.get(j).clone(), cur.clone()) > 0 {
+            out.set(j + 1, out.get(j).clone())
+            j = j - 1
+        }
+        out.set(j + 1, cur.move)
+        a = a + 1
+    }
+    var arr = JsVal.of_array()
+    var k = 0
+    while k < out.len() {
+        arr.arr_push(JsVal.of_str(out.get(k).clone()))
+        k = k + 1
+    }
+    return arr
+}
+
+fn ctx_of_js(ctx_js JsVal) Context {
+    var refl = gp(ctx_js.share(), "reflect")
+    var rid = 0
+    if !is_nullable(refl) {
+        var rv = gp(refl, "_root_id")
+        if rv.tag() == 3 { rid = rv.as_int() }
+    }
+    return Context { js_val: ctx_js, root_id: rid }
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn mk_fn(name Str, op Str, st JsVal) JsVal {
+    return register_js_function(name, 0, false, JsVal.of_undefined(), SpecCb { op: op, st: st })
+}
+
+fn sp_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "mode_fn" {
+        var pol = gp(st.share(), "policy")
+        var sess = gp(st, "session")
+        var opt = JsVal.of_object()
+        opt.set_str("session", sess)
+        var res = call_1(gp(pol.share(), "resolve"), pol, opt)
+        return gp(res, "mode")
+    }
+    if op == "c1_first" {
+        st.set_str("oldSignal", arg_at(args, 0))
+        return gp(gp(st, "cleanup"), "promise")
+    }
+    if op == "c1_second" {
+        st.set_str("nextStarted", JsVal.of_bool(true))
+        return call_0(gp(st, "modeFn"), JsVal.of_undefined())
+    }
+    if op == "c1_fail_rel" {
+        throw_js_val(new_error_with_stack("release failed", ""))
+        return JsVal.of_undefined()
+    }
+    if op == "c1_blocked_body" {
+        st.set_str("blockedBodyRan", JsVal.of_bool(true))
+        return JsVal.of_str("bad")
+    }
+    if op == "c1_ok_rel" {
+        return JsVal.of_undefined()
+    }
+    if op == "c1_notify" {
+        st.set_str("notified", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "c1_fresh" {
+        return JsVal.of_str("fresh")
+    }
+    if op == "c1_x" {
+        return JsVal.of_str("x")
+    }
+    if op == "override_get" {
+        var k = arg_at(args, 0).as_str()
+        if k == "ptcRuntime" {
+            return gp(st, "curRuntime")
+        }
+        if k == "workingDirectory" {
+            var wd = gp(st, "workingDir")
+            if wd.tag() != TAG_UNDEFINED {
+                return wd
+            }
+        }
+        return call_1(gp(st.share(), "origGet"), gp(st, "ctx"), arg_at(args, 0))
+    }
+    if op == "noop_resolve" {
+        var inp = arg_at(args, 0)
+        var out = JsVal.of_object()
+        var ks = inp.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var key = ks.get(i).clone()
+            out.set_str(key.clone(), inp.get_str(key))
+            i = i + 1
+        }
+        out.set_str("timeoutMs", JsVal.of_int(60000))
+        return out
+    }
+    if op == "noop_run" {
+        var r = JsVal.of_object()
+        r.set_str("logs", JsVal.of_array())
+        r.set_str("value", JsVal.of_str("ok"))
+        return promise_resolve(r)
+    }
+    if op == "greet_render" {
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(arg_at(args, 1).as_str()))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        return arr
+    }
+    if op == "greet_exec" {
+        return promise_resolve(JsVal.of_str("hi " + gp(arg_at(args, 0), "name").as_str()))
+    }
+    if op == "echo_safe" {
+        return JsVal.of_bool(true)
+    }
+    if op == "echo_render" {
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", gp(arg_at(args, 1), "echoed"))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        return arr
+    }
+    if op == "echo_exec" {
+        var o = JsVal.of_object()
+        o.set_str("echoed", gp(arg_at(args, 0), "msg"))
+        return promise_resolve(o)
+    }
+    if op == "img_render" {
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("image"))
+        blk.set_str("mediaType", JsVal.of_str("image/png"))
+        blk.set_str("data", JsVal.of_str("AAAA"))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        return arr
+    }
+    if op == "img_exec" {
+        return promise_resolve(JsVal.of_str("img-ok"))
+    }
+    if op == "on_disp_log" {
+        var disp = arg_at(args, 0)
+        if gp(disp.share(), "name").as_str() == "echo" {
+            throw_js_val(new_error_with_stack("spill boom", ""))
+        }
+        return gp(disp, "content")
+    }
+    if op == "on_post_exec" {
+        var ex = arg_at(args, 0)
+        var res = arg_at(args, 1)
+        if gp(ex, "name").as_str() == "img_tool" && !is_truthy(gp(res, "isError")) {
+            var blk = JsVal.of_object()
+            blk.set_str("type", JsVal.of_str("text"))
+            blk.set_str("text", JsVal.of_str("extra-ctx"))
+            var cnt = JsVal.of_array()
+            cnt.arr_push(blk)
+            var src = JsVal.of_object()
+            src.set_str("kind", JsVal.of_str("tool"))
+            var msg = JsVal.of_object()
+            msg.set_str("role", JsVal.of_str("user"))
+            msg.set_str("content", cnt)
+            msg.set_str("source", src)
+            var ac = JsVal.of_array()
+            ac.arr_push(msg)
+            var dec = JsVal.of_object()
+            dec.set_str("kind", JsVal.of_str("accept"))
+            dec.set_str("additionalContexts", ac)
+            return dec
+        }
+        return call_0(arg_at(args, 2), JsVal.of_undefined())
+    }
+    if op == "on_sess_ev" {
+        var ev = arg_at(args, 1)
+        var ty = gp(ev.share(), "type").as_str()
+        if ty == "tool/ptc-dispatch-start" || ty == "tool/ptc-dispatch" {
+            var nm = gp(gp(ev, "data"), "name").as_str()
+            gp(st, "events").arr_push(JsVal.of_str(ty + ":" + nm))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "wd_ensure" {
+        return promise_resolve(JsVal.of_str("/work"))
+    }
+    if op == "c3_run" {
+        var rt_spec = arg_at(args, 0)
+        var fns = gp(gp(rt_spec, "bindings").arr_get(0), "functions")
+        var echo_fn = gp(fns.share(), "echo")
+        var img_fn = gp(fns.share(), "img_tool")
+        var mode = gp(st.share(), "stepMode").as_str()
+        var ctx_b = JsVal.of_object()
+        ctx_b.set_str("st", st)
+        ctx_b.set_str("fns", fns.share())
+        ctx_b.set_str("echo_fn", echo_fn.share())
+        ctx_b.set_str("img_fn", img_fn)
+        if mode == "bridge" {
+            var e_in = JsVal.of_object()
+            e_in.set_str("msg", JsVal.of_str("hi"))
+            var p1 = call_1(echo_fn, fns, e_in)
+            return promise_then(p1, mk_fn("c3BAfterEcho", "c3_bridge_after_echo", ctx_b), JsVal.of_undefined())
+        }
+        var p_bad = call_1(echo_fn, fns, JsVal.of_undefined())
+        return promise_then(p_bad, JsVal.of_undefined(), mk_fn("c3LAfterBad", "c3_limit_after_bad", ctx_b))
+    }
+    if op == "c3_bridge_after_echo" {
+        var e_res = arg_at(args, 0)
+        st.set_str("echoed", gp(e_res, "echoed"))
+        var img_fn = gp(st.share(), "img_fn")
+        var fns = gp(st.share(), "fns")
+        var p2 = call_1(img_fn, fns, JsVal.of_object())
+        return promise_then(p2, mk_fn("c3BAfterImg", "c3_bridge_after_img", st), JsVal.of_undefined())
+    }
+    if op == "c3_bridge_after_img" {
+        var im_res = arg_at(args, 0)
+        var v = JsVal.of_object()
+        v.set_str("ok", gp(st, "echoed"))
+        v.set_str("im", im_res)
+        var logs = JsVal.of_array()
+        logs.arr_push(JsVal.of_str("log1"))
+        var out = JsVal.of_object()
+        out.set_str("logs", logs)
+        out.set_str("value", v)
+        return out
+    }
+    if op == "c3_limit_after_bad" {
+        var bm = gp(arg_at(args, 0), "message").as_str()
+        var real_st = gp(st.share(), "st")
+        real_st.set_str("badJsonErr", JsVal.of_bool(str_contains(bm, "tool arguments must be lossless JSON")))
+        var ok_in = JsVal.of_object()
+        ok_in.set_str("msg", JsVal.of_str("ok"))
+        var echo_fn = gp(st.share(), "echo_fn")
+        var fns = gp(st.share(), "fns")
+        var p_ok = call_1(echo_fn, fns, ok_in)
+        return promise_then(p_ok, mk_fn("c3LAfterOk", "c3_limit_after_ok", st), JsVal.of_undefined())
+    }
+    if op == "c3_limit_after_ok" {
+        var ok_res = arg_at(args, 0)
+        var real_st = gp(st.share(), "st")
+        real_st.set_str("okCall", gp(ok_res, "echoed"))
+        var ov_in = JsVal.of_object()
+        ov_in.set_str("msg", JsVal.of_str("over"))
+        var echo_fn = gp(st.share(), "echo_fn")
+        var fns = gp(st.share(), "fns")
+        var p_ov = call_1(echo_fn, fns, ov_in)
+        return promise_then(p_ov, JsVal.of_undefined(), mk_fn("c3LAfterOver", "c3_limit_after_over", st))
+    }
+    if op == "c3_limit_after_over" {
+        var lm = gp(arg_at(args, 0), "message").as_str()
+        var real_st = gp(st, "st")
+        real_st.set_str("limitHit", JsVal.of_bool(str_contains(lm, "exceeded its limit of 2 tool calls")))
+        var logs2 = JsVal.of_array()
+        logs2.arr_push(JsVal.of_str("partial"))
+        var err2 = JsVal.of_object()
+        err2.set_str("kind", JsVal.of_str("abort"))
+        err2.set_str("message", JsVal.of_str("aborted"))
+        var out2 = JsVal.of_object()
+        out2.set_str("logs", logs2)
+        out2.set_str("error", err2)
+        return out2
+    }
+    if op == "c4_run" {
+        var ac = gp(st, "activeAbortCtrl")
+        if ac.tag() != TAG_UNDEFINED {
+            var _ab = call_0(gp(ac.share(), "abort"), ac)
+        }
+        var err = JsVal.of_object()
+        err.set_str("kind", JsVal.of_str("abort"))
+        err.set_str("message", JsVal.of_str("stop"))
+        var out = JsVal.of_object()
+        out.set_str("logs", JsVal.of_array())
+        out.set_str("error", err)
+        return promise_resolve(out)
+    }
+    if op == "c4_release" {
+        var cnt = gp(st.share(), "releaseCalls").as_int() + 1
+        st.set_str("releaseCalls", JsVal.of_int(cnt))
+        if is_truthy(gp(st, "releaseShouldFail")) {
+            throw_js_val(new_error_with_stack("boom", ""))
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "c4_inject" {
+        gp(st, "notices").arr_push(arg_at(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "noop_void" {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn install_ctx_get_override(ctx_js JsVal, st JsVal) void {
+    var orig_get = gp(ctx_js.share(), "get")
+    st.set_str("origGet", orig_get)
+    st.set_str("ctx", ctx_js.share())
+    var _ok bool = proxy_set(ctx_js.share(), JsKey.str("get"), mk_fn("get", "override_get", st), ctx_js)
+}
+
+fn case_1_v01_ptc_calls_lifecycle() void {
+    var id = "case_1_v01_ptc_calls_lifecycle"
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var _ss = SessionStore.create(ctx_of_js(ctx_js.share()))
+    var _pr = SessionProjectionRegistry.create(ctx_of_js(ctx_js.share()))
+    var sp_cfg = JsVal.of_object()
+    sp_cfg.set_str("mode", JsVal.of_str("workspace-write"))
+    var _pf = ctx_of_js(ctx_js.share()).registry().plugin(SandboxPolicyService.ctor(), sp_cfg)
+    drain_microtasks()
+
+    var sessions = gp(ctx_js.share(), "sessions")
+    var session = call_1(gp(sessions.share(), "create"), sessions.share(), JsVal.of_str("ptc-calls"))
+    var other = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str("another"))
+    var policy = gp(ctx_js.share(), "sandboxPolicy")
+    var calls = PtcCalls.create(ctx_of_js(ctx_js.share()))
+    var sid = gp(session.share(), "id").as_str()
+    var mode_st = JsVal.of_object()
+    mode_st.set_str("policy", policy)
+    mode_st.set_str("session", session.share())
+    var mode_fn = mk_fn("mode", "mode_fn", mode_st)
+    var signal = gp(create_abort_controller(), "signal")
+
+    var cleanup = promise_with_resolvers()
+    var st = JsVal.of_object()
+    st.set_str("cleanup", cleanup.share())
+    st.set_str("modeFn", mode_fn.share())
+    st.set_str("oldSignal", JsVal.of_undefined())
+    st.set_str("nextStarted", JsVal.of_bool(false))
+    st.set_str("blockedBodyRan", JsVal.of_bool(false))
+    st.set_str("notified", JsVal.of_bool(false))
+
+    var first = calls.run(sid.clone(), signal.share(), mode_fn.share(), mk_fn("first", "c1_first", st.share()))
+    var ev1 = JsVal.of_object()
+    ev1.set_str("turn", JsVal.of_int(1))
+    var _a1 = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("turn/start"), ev1)
+    set_sandbox_mode(other, "read-only")
+    var other_ok = !is_truthy(gp(gp(st.share(), "oldSignal"), "aborted"))
+    set_sandbox_mode(session.share(), "workspace-write")
+    var same_ok = !is_truthy(gp(gp(st.share(), "oldSignal"), "aborted"))
+    set_sandbox_mode(session.share(), "read-only")
+    var changed_aborted = is_truthy(gp(gp(st.share(), "oldSignal"), "aborted"))
+
+    var second = calls.run(sid.clone(), signal.share(), mode_fn.share(), mk_fn("second", "c1_second", st.share()))
+    var waited = !is_truthy(gp(st.share(), "nextStarted"))
+    set_sandbox_mode(session, "danger-full-access")
+    var _cr = call_1(gp(cleanup.share(), "resolve"), JsVal.of_undefined(), JsVal.of_undefined())
+    var _f = await_p(first)
+    var second_mode = await_p(second).as_str()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("other_ok", JsVal.of_bool(other_ok))
+    f1.set_str("same_ok", JsVal.of_bool(same_ok))
+    f1.set_str("changed_aborted", JsVal.of_bool(changed_aborted))
+    f1.set_str("waited_for_cleanup", JsVal.of_bool(waited))
+    f1.set_str("second_mode", JsVal.of_str(second_mode))
+    emit(id, 1, "mode_change_and_cleanup", f1)
+
+    var rst1 = calls.reset(sid.clone(), mk_fn("failRel", "c1_fail_rel", JsVal.of_undefined()), JsVal.of_undefined())
+    var reset_failed = false
+    if is_rejected(rst1.share()) {
+        reset_failed = str_contains(gp(await_err(rst1), "message").as_str(), "release failed")
+    }
+    var blk = calls.run(sid.clone(), signal.share(), mode_fn.share(), mk_fn("blk", "c1_blocked_body", st.share()))
+    var blk_is_crf = false
+    var blk_has_hint = false
+    if is_rejected(blk.share()) {
+        var berr = await_err(blk)
+        blk_is_crf = is_code_run_failed_error(berr.share())
+        blk_has_hint = str_contains(gp(berr, "message").as_str(), "Ask the host to reset it before running more code")
+    }
+    var rst2 = calls.reset(sid.clone(), mk_fn("okRel", "c1_ok_rel", JsVal.of_undefined()), mk_fn("notify", "c1_notify", st.share()))
+    var _r2 = await_p(rst2)
+    var rec = await_p(calls.run(sid.clone(), signal.share(), mode_fn.share(), mk_fn("fresh", "c1_fresh", JsVal.of_undefined()))).as_str()
+
+    var _dp = await_p(Fiber.from_ctx(ctx_of_js(ctx_js)).dispose())
+    var dr = calls.run(sid.clone(), signal, mode_fn, mk_fn("x", "c1_x", JsVal.of_undefined()))
+    var dr_err = false
+    if is_rejected(dr.share()) {
+        dr_err = str_contains(gp(await_err(dr), "message").as_str(), "PTC tool executor disposed")
+    }
+    var ds = calls.reset(sid, mk_fn("okRel", "c1_ok_rel", JsVal.of_undefined()), JsVal.of_undefined())
+    var ds_err = false
+    if is_rejected(ds.share()) {
+        ds_err = str_contains(gp(await_err(ds), "message").as_str(), "PTC tool executor disposed")
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("reset_failed", JsVal.of_bool(reset_failed))
+    f2.set_str("blocked_is_code_run_failed", JsVal.of_bool(blk_is_crf))
+    f2.set_str("blocked_has_hint", JsVal.of_bool(blk_has_hint))
+    f2.set_str("blocked_body_ran", gp(st.share(), "blockedBodyRan"))
+    f2.set_str("notified", gp(st, "notified"))
+    f2.set_str("recovered", JsVal.of_str(rec))
+    f2.set_str("disposed_run_err", JsVal.of_bool(dr_err))
+    f2.set_str("disposed_reset_err", JsVal.of_bool(ds_err))
+    emit(id, 2, "reset_failure_recovery_and_dispose", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_executor_sections_schema_and_direct_reject() void {
+    var id = "case_2_v02_executor_sections_schema_and_direct_reject"
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var _f1 = ctx_of_js(ctx_js.share()).registry().plugin(js_system_prompt_ctor(), JsVal.of_undefined())
+    var _f2 = ctx_of_js(ctx_js.share()).registry().plugin(js_tools_service_ctor(), JsVal.of_undefined())
+    drain_microtasks()
+
+    var g_name = JsVal.of_object()
+    g_name.set_str("type", JsVal.of_str("string"))
+    g_name.set_str("required", JsVal.of_bool(true))
+    var g_params = JsVal.of_object()
+    g_params.set_str("name", g_name)
+    var g_out_sch = JsVal.of_object()
+    g_out_sch.set_str("type", JsVal.of_str("string"))
+    var g_out = JsVal.of_object()
+    g_out.set_str("schema", g_out_sch)
+    g_out.set_str("render", mk_fn("render", "greet_render", JsVal.of_undefined()))
+    var g_in = JsVal.of_object()
+    g_in.set_str("name", JsVal.of_str("greet"))
+    g_in.set_str("description", JsVal.of_str("Greet user"))
+    g_in.set_str("parameters", g_params)
+    g_in.set_str("output", g_out)
+    g_in.set_str("execute", mk_fn("execute", "greet_exec", JsVal.of_undefined()))
+    var greet = define_tool(g_in)
+    var tools = gp(ctx_js.share(), "tools")
+    var _reg = call_1(gp(tools.share(), "register"), tools, greet.share())
+
+    var tmo = JsVal.of_object()
+    tmo.set_str("defaultMs", JsVal.of_int(120000))
+    tmo.set_str("maxMs", JsVal.of_int(300000))
+    var ts_rt = JsVal.of_object()
+    ts_rt.set_str("language", JsVal.of_str("typescript"))
+    ts_rt.set_str("programFormat", JsVal.of_str("function-body"))
+    ts_rt.set_str("retainsState", JsVal.of_bool(false))
+    ts_rt.set_str("executionInstructions", JsVal.of_str("Use await."))
+    ts_rt.set_str("sandboxMode", JsVal.of_str("workspace-write"))
+    ts_rt.set_str("timeout", tmo)
+    ts_rt.set_str("resolve", mk_fn("resolve", "noop_resolve", JsVal.of_undefined()))
+    ts_rt.set_str("run", mk_fn("run", "noop_run", JsVal.of_undefined()))
+    ts_rt.set_str("release", mk_fn("release", "noop_void", JsVal.of_undefined()))
+
+    var ov_st = JsVal.of_object()
+    ov_st.set_str("curRuntime", ts_rt)
+    ov_st.set_str("workingDir", JsVal.of_undefined())
+    install_ctx_get_override(ctx_js.share(), ov_st.share())
+
+    var exec = PtcExecutor.create(ctx_of_js(ctx_js.share()), JsVal.of_object(), JsVal.of_undefined())
+    var g_arr = JsVal.of_array()
+    g_arr.arr_push(greet.share())
+    var ts_desc = exec.describe(g_arr.share())
+    var ts_sch = gp(ts_desc.share(), "schemas").arr_get(0)
+    var ts_dstr = gp(ts_sch.share(), "description").as_str()
+    var ts_props = sorted_keys(gp(gp(ts_sch, "parameters"), "properties"))
+
+    var py_rt = JsVal.of_object()
+    py_rt.set_str("language", JsVal.of_str("python"))
+    py_rt.set_str("programFormat", JsVal.of_str("repl"))
+    py_rt.set_str("retainsState", JsVal.of_bool(false))
+    py_rt.set_str("executionInstructions", JsVal.of_str(""))
+    py_rt.set_str("resolve", mk_fn("resolve", "noop_resolve", JsVal.of_undefined()))
+    py_rt.set_str("run", mk_fn("run", "noop_run", JsVal.of_undefined()))
+    py_rt.set_str("release", mk_fn("release", "noop_void", JsVal.of_undefined()))
+    ov_st.set_str("curRuntime", py_rt)
+
+    var py_desc = exec.describe(g_arr.share())
+    var py_sch = gp(py_desc, "schemas").arr_get(0)
+    var py_dstr = gp(py_sch.share(), "description").as_str()
+    var py_props = sorted_keys(gp(gp(py_sch, "parameters"), "properties"))
+    var secs = gp(exec.js_val.share(), "sections")
+    var sec0 = secs.arr_get(0)
+    var sec1 = secs.arr_get(1)
+    var sec1_text = call_1(gp(sec1.share(), "text"), JsVal.of_undefined(), g_arr.share()).as_str()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("plugin_name", JsVal.of_str(PLUGIN_NAME))
+    f1.set_str("inject_len", JsVal.of_int(plugin_inject().arr_len()))
+    f1.set_str("known_names", gp(ts_desc, "knownNames"))
+    f1.set_str("ts_has_fn", JsVal.of_bool(str_contains(ts_dstr.clone(), "BODY of an async function")))
+    f1.set_str("ts_has_instr", JsVal.of_bool(str_contains(ts_dstr.clone(), "Use await.")))
+    f1.set_str("ts_has_esc", JsVal.of_bool(str_contains(ts_dstr, "sandbox escalation approves")))
+    f1.set_str("ts_props", ts_props)
+    f1.set_str("py_has_python", JsVal.of_bool(str_contains(py_dstr.clone(), "Execute a Python program")))
+    f1.set_str("py_has_instr", JsVal.of_bool(str_contains(py_dstr.clone(), "Use await.")))
+    f1.set_str("py_has_esc", JsVal.of_bool(str_contains(py_dstr, "sandbox escalation approves")))
+    f1.set_str("py_props", py_props)
+    f1.set_str("sec0_name", gp(sec0.share(), "name"))
+    f1.set_str("sec0_has_only", JsVal.of_bool(str_contains(gp(sec0, "text").as_str(), "`run_code` is the only tool you can call directly")))
+    f1.set_str("sec1_name", gp(sec1, "name"))
+    f1.set_str("sec1_has_py", JsVal.of_bool(str_contains(sec1_text, "async def greet")))
+    emit(id, 1, "sections_and_dynamic_describe", f1)
+
+    ov_st.set_str("curRuntime", JsVal.of_undefined())
+    var miss_err = false
+    try {
+        var _d = exec.describe(g_arr.share())
+    } catch m {
+        miss_err = str_contains(gp(take_thrown_val(m), "message").as_str(), "mode \"ptc\" requires a PTC runtime")
+    }
+    var ruby_rt = JsVal.of_object()
+    ruby_rt.set_str("language", JsVal.of_str("ruby"))
+    ruby_rt.set_str("programFormat", JsVal.of_str("repl"))
+    ruby_rt.set_str("retainsState", JsVal.of_bool(false))
+    ov_st.set_str("curRuntime", ruby_rt)
+    var unsup_err = false
+    try {
+        var _d2 = exec.describe(g_arr)
+    } catch m {
+        unsup_err = str_contains(gp(take_thrown_val(m), "message").as_str(), "no SDK renderer registered for runtime language \"ruby\"")
+    }
+    var ts_rt2 = JsVal.of_object()
+    ts_rt2.set_str("language", JsVal.of_str("typescript"))
+    ts_rt2.set_str("programFormat", JsVal.of_str("function-body"))
+    ts_rt2.set_str("retainsState", JsVal.of_bool(false))
+    ts_rt2.set_str("executionInstructions", JsVal.of_str(""))
+    ts_rt2.set_str("resolve", mk_fn("resolve", "noop_resolve", JsVal.of_undefined()))
+    ts_rt2.set_str("run", mk_fn("run", "noop_run", JsVal.of_undefined()))
+    ts_rt2.set_str("release", mk_fn("release", "noop_void", JsVal.of_undefined()))
+    ov_st.set_str("curRuntime", ts_rt2)
+    apply(ctx_of_js(ctx_js.share()), JsVal.of_object())
+
+    var c1_args = JsVal.of_object()
+    c1_args.set_str("name", JsVal.of_str("a"))
+    var c1 = JsVal.of_object()
+    c1.set_str("type", JsVal.of_str("tool-call"))
+    c1.set_str("id", JsVal.of_str(tool_call_id("c1")))
+    c1.set_str("name", JsVal.of_str("greet"))
+    c1.set_str("arguments", JsVal.of_str(js_json_stringify(c1_args)))
+    var calls_arr = JsVal.of_array()
+    calls_arr.arr_push(c1)
+    var b_in = JsVal.of_object()
+    b_in.set_str("calls", calls_arr)
+    b_in.set_str("signal", gp(create_abort_controller(), "signal"))
+    var batch = await_p(exec.execute(b_in))
+    var r0 = gp(gp(batch, "results").arr_get(0), "result")
+    var r0_err = is_truthy(gp(r0.share(), "isError"))
+    var r0_msg = false
+    if r0_err {
+        r0_msg = str_contains(gp(gp(r0, "error"), "message").as_str(), "only `run_code` is callable directly")
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("missing_err", JsVal.of_bool(miss_err))
+    f2.set_str("unsupported_err", JsVal.of_bool(unsup_err))
+    f2.set_str("direct_is_err", JsVal.of_bool(r0_err))
+    f2.set_str("direct_has_msg", JsVal.of_bool(r0_msg))
+    emit(id, 2, "runtime_errors_and_direct_reject", f2)
+    var _dp = await_p(Fiber.from_ctx(ctx_of_js(ctx_js)).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_run_code_bridge_scheduler_and_limit() void {
+    var id = "case_3_v03_run_code_bridge_scheduler_and_limit"
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var _ss = SessionStore.create(ctx_of_js(ctx_js.share()))
+    var _f1 = ctx_of_js(ctx_js.share()).registry().plugin(js_system_prompt_ctor(), JsVal.of_undefined())
+    var _f2 = ctx_of_js(ctx_js.share()).registry().plugin(js_tools_service_ctor(), JsVal.of_undefined())
+    drain_microtasks()
+
+    var sessions = gp(ctx_js.share(), "sessions")
+    var session = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str("ptc-bridge"))
+    var agent = JsVal.of_object()
+    agent.set_str("session", session)
+    agent.set_str("ctx", ctx_js.share())
+    agent.set_str("inject", mk_fn("inject", "noop_void", JsVal.of_undefined()))
+
+    var e_msg = JsVal.of_object()
+    e_msg.set_str("type", JsVal.of_str("string"))
+    e_msg.set_str("required", JsVal.of_bool(true))
+    var e_params = JsVal.of_object()
+    e_params.set_str("msg", e_msg)
+    var e_props = JsVal.of_object()
+    var e_ps = JsVal.of_object()
+    e_ps.set_str("type", JsVal.of_str("string"))
+    e_props.set_str("echoed", e_ps)
+    var e_out_sch = JsVal.of_object()
+    e_out_sch.set_str("type", JsVal.of_str("object"))
+    e_out_sch.set_str("additionalProperties", JsVal.of_bool(false))
+    e_out_sch.set_str("properties", e_props)
+    var e_out = JsVal.of_object()
+    e_out.set_str("schema", e_out_sch)
+    e_out.set_str("render", mk_fn("render", "echo_render", JsVal.of_undefined()))
+    var e_in = JsVal.of_object()
+    e_in.set_str("name", JsVal.of_str("echo"))
+    e_in.set_str("description", JsVal.of_str("Echo text"))
+    e_in.set_str("isConcurrencySafe", mk_fn("isSafe", "echo_safe", JsVal.of_undefined()))
+    e_in.set_str("parameters", e_params)
+    e_in.set_str("output", e_out)
+    e_in.set_str("execute", mk_fn("execute", "echo_exec", JsVal.of_undefined()))
+
+    var i_out_sch = JsVal.of_object()
+    i_out_sch.set_str("type", JsVal.of_str("string"))
+    var i_out = JsVal.of_object()
+    i_out.set_str("schema", i_out_sch)
+    i_out.set_str("render", mk_fn("render", "img_render", JsVal.of_undefined()))
+    var i_in = JsVal.of_object()
+    i_in.set_str("name", JsVal.of_str("img_tool"))
+    i_in.set_str("description", JsVal.of_str("Return image"))
+    i_in.set_str("parameters", JsVal.of_object())
+    i_in.set_str("output", i_out)
+    i_in.set_str("execute", mk_fn("execute", "img_exec", JsVal.of_undefined()))
+
+    var tools = gp(ctx_js.share(), "tools")
+    var _r_e = call_1(gp(tools.share(), "register"), tools.share(), define_tool(e_in))
+    var _r_i = call_1(gp(tools.share(), "register"), tools, define_tool(i_in))
+
+    var ev_st = JsVal.of_object()
+    ev_st.set_str("events", JsVal.of_array())
+    var _l1 = EventsService.from_ctx(ctx_of_js(ctx_js.share())).on(JsVal.of_str("tools/ptc-dispatch-log"), mk_fn("dl", "on_disp_log", JsVal.of_undefined()), JsVal.of_object())
+    var _l2 = EventsService.from_ctx(ctx_of_js(ctx_js.share())).on(JsVal.of_str("tools/post-execute"), mk_fn("pe", "on_post_exec", JsVal.of_undefined()), JsVal.of_object())
+    var ev_opts = JsVal.of_object()
+    ev_opts.set_str("global", JsVal.of_bool(true))
+    var _l3 = EventsService.from_ctx(ctx_of_js(ctx_js.share())).on(JsVal.of_str("session/event"), mk_fn("se", "on_sess_ev", ev_st.share()), ev_opts)
+
+    var rst = JsVal.of_object()
+    rst.set_str("stepMode", JsVal.of_str("bridge"))
+    rst.set_str("badJsonErr", JsVal.of_bool(false))
+    rst.set_str("okCall", JsVal.of_str(""))
+    rst.set_str("limitHit", JsVal.of_bool(false))
+
+    var tmo = JsVal.of_object()
+    tmo.set_str("defaultMs", JsVal.of_int(60000))
+    tmo.set_str("maxMs", JsVal.of_int(120000))
+    var rt = JsVal.of_object()
+    rt.set_str("language", JsVal.of_str("typescript"))
+    rt.set_str("programFormat", JsVal.of_str("function-body"))
+    rt.set_str("retainsState", JsVal.of_bool(false))
+    rt.set_str("executionInstructions", JsVal.of_str(""))
+    rt.set_str("timeout", tmo)
+    rt.set_str("resolve", mk_fn("resolve", "noop_resolve", JsVal.of_undefined()))
+    rt.set_str("run", mk_fn("run", "c3_run", rst.share()))
+    rt.set_str("release", mk_fn("release", "noop_void", JsVal.of_undefined()))
+
+    var wd = JsVal.of_object()
+    wd.set_str("ensure", mk_fn("ensure", "wd_ensure", JsVal.of_undefined()))
+    var ov_st = JsVal.of_object()
+    ov_st.set_str("curRuntime", rt)
+    ov_st.set_str("workingDir", wd)
+    install_ctx_get_override(ctx_js.share(), ov_st)
+
+    var cfg = JsVal.of_object()
+    cfg.set_str("maxSubCallsPerMinute", JsVal.of_int(2))
+    cfg.set_str("maxParallelSubCalls", JsVal.of_int(2))
+    var exec = PtcExecutor.create(ctx_of_js(ctx_js.share()), cfg.share(), JsVal.of_undefined())
+
+    var rc1_args = JsVal.of_object()
+    rc1_args.set_str("code", JsVal.of_str("x"))
+    rc1_args.set_str("description", JsVal.of_str("Run bridge"))
+    var rc1 = JsVal.of_object()
+    rc1.set_str("type", JsVal.of_str("tool-call"))
+    rc1.set_str("id", JsVal.of_str(tool_call_id("rc1")))
+    rc1.set_str("name", JsVal.of_str("run_code"))
+    rc1.set_str("arguments", JsVal.of_str(js_json_stringify(rc1_args)))
+    var calls1 = JsVal.of_array()
+    calls1.arr_push(rc1)
+    var b1_in = JsVal.of_object()
+    b1_in.set_str("calls", calls1)
+    b1_in.set_str("agent", agent.share())
+    b1_in.set_str("signal", gp(create_abort_controller(), "signal"))
+    var b1 = await_p(exec.execute(b1_in))
+    var r1 = gp(gp(b1.share(), "results").arr_get(0), "result")
+    var r1_err = is_truthy(gp(r1.share(), "isError"))
+    var r1_text = ""
+    if !r1_err {
+        r1_text = gp(gp(r1.share(), "content").arr_get(0), "text").as_str()
+    }
+    var r1_add = gp(b1, "additionalContexts")
+    var def_cnt = 0
+    if r1_add.tag() == TAG_ARRAY {
+        def_cnt = r1_add.arr_len()
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("is_err", JsVal.of_bool(r1_err))
+    f1.set_str("event_count", JsVal.of_int(gp(ev_st, "events").arr_len()))
+    f1.set_str("deferred_count", JsVal.of_int(def_cnt))
+    f1.set_str("render_has_log", JsVal.of_bool(str_contains(r1_text.clone(), "log1")))
+    f1.set_str("render_has_ok", JsVal.of_bool(str_contains(r1_text, "\"ok\": \"hi\"")))
+    emit(id, 1, "bridge_dispatch_log_and_deferrals", f1)
+
+    rst.set_str("stepMode", JsVal.of_str("limit"))
+    var rc2_args = JsVal.of_object()
+    rc2_args.set_str("code", JsVal.of_str("y"))
+    rc2_args.set_str("description", JsVal.of_str("Hit limit"))
+    var rc2 = JsVal.of_object()
+    rc2.set_str("type", JsVal.of_str("tool-call"))
+    rc2.set_str("id", JsVal.of_str(tool_call_id("rc2")))
+    rc2.set_str("name", JsVal.of_str("run_code"))
+    rc2.set_str("arguments", JsVal.of_str(js_json_stringify(rc2_args)))
+    var calls2 = JsVal.of_array()
+    calls2.arr_push(rc2)
+    var b2_in = JsVal.of_object()
+    b2_in.set_str("calls", calls2)
+    b2_in.set_str("agent", agent)
+    b2_in.set_str("signal", gp(create_abort_controller(), "signal"))
+    var b2 = await_p(exec.execute(b2_in))
+    var r2 = gp(gp(b2, "results").arr_get(0), "result")
+    var r2_err = is_truthy(gp(r2.share(), "isError"))
+    var r2_msg = ""
+    if r2_err { r2_msg = gp(gp(r2, "error"), "message").as_str() }
+
+    var rc_def = create_run_code_tool(ctx_of_js(ctx_js.share()), JsVal.of_object(), cfg, PtcCalls.create(ctx_of_js(ctx_js.share())).js_val)
+    var ren_fn = gp(gp(rc_def, "output"), "render")
+    var sbx_p = JsVal.of_object()
+    sbx_p.set_str("mode", JsVal.of_str("read-only"))
+    sbx_p.set_str("denied", JsVal.of_bool(true))
+    sbx_p.set_str("enforcement", JsVal.of_str("partial"))
+    var v_part = JsVal.of_object()
+    v_part.set_str("logs", JsVal.of_array())
+    v_part.set_str("sandbox", sbx_p)
+    var ren_part = gp(call_2(ren_fn.share(), JsVal.of_undefined(), JsVal.of_object(), v_part).arr_get(0), "text").as_str()
+    var v_emp = JsVal.of_object()
+    v_emp.set_str("logs", JsVal.of_array())
+    var ren_emp = gp(call_2(ren_fn, JsVal.of_undefined(), JsVal.of_object(), v_emp).arr_get(0), "text").as_str()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("bad_json_err", gp(rst.share(), "badJsonErr"))
+    f2.set_str("ok_call", gp(rst.share(), "okCall"))
+    f2.set_str("limit_hit", gp(rst, "limitHit"))
+    f2.set_str("outer_is_err", JsVal.of_bool(r2_err))
+    f2.set_str("outer_has_limit", JsVal.of_bool(str_contains(r2_msg.clone(), "exceeded its limit of 2 tool calls")))
+    f2.set_str("outer_has_logs", JsVal.of_bool(str_contains(r2_msg, "Captured output:\npartial")))
+    f2.set_str("render_partial", JsVal.of_bool(str_contains(ren_part.clone(), "partial on this host")))
+    f2.set_str("render_denied", JsVal.of_bool(str_contains(ren_part, "denied an operation")))
+    f2.set_str("render_empty", JsVal.of_bool(ren_emp == "(run_code completed with no output)"))
+    emit(id, 2, "limit_json_reject_and_output_render", f2)
+    var _dp = await_p(Fiber.from_ctx(ctx_of_js(ctx_js)).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_escalation_abort_and_reset() void {
+    var id = "case_4_v04_escalation_abort_and_reset"
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var _ss = SessionStore.create(ctx_of_js(ctx_js.share()))
+    var _f1 = ctx_of_js(ctx_js.share()).registry().plugin(js_system_prompt_ctor(), JsVal.of_undefined())
+    var _f2 = ctx_of_js(ctx_js.share()).registry().plugin(js_tools_service_ctor(), JsVal.of_undefined())
+    drain_microtasks()
+
+    var sessions = gp(ctx_js.share(), "sessions")
+    var session = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str("ptc-rst"))
+    var rst_st = JsVal.of_object()
+    rst_st.set_str("activeAbortCtrl", JsVal.of_undefined())
+    rst_st.set_str("releaseCalls", JsVal.of_int(0))
+    rst_st.set_str("releaseShouldFail", JsVal.of_bool(false))
+    rst_st.set_str("notices", JsVal.of_array())
+
+    var agent = JsVal.of_object()
+    agent.set_str("session", session)
+    agent.set_str("ctx", ctx_js.share())
+    agent.set_str("inject", mk_fn("inject", "c4_inject", rst_st.share()))
+
+    var cur_rt = JsVal.of_object()
+    cur_rt.set_str("language", JsVal.of_str("typescript"))
+    cur_rt.set_str("programFormat", JsVal.of_str("function-body"))
+    cur_rt.set_str("retainsState", JsVal.of_bool(false))
+    cur_rt.set_str("executionInstructions", JsVal.of_str(""))
+    cur_rt.set_str("resolve", mk_fn("resolve", "noop_resolve", JsVal.of_undefined()))
+    cur_rt.set_str("run", mk_fn("run", "c4_run", rst_st.share()))
+    cur_rt.set_str("release", mk_fn("release", "c4_release", rst_st.share()))
+
+    var wd = JsVal.of_object()
+    wd.set_str("ensure", mk_fn("ensure", "wd_ensure", JsVal.of_undefined()))
+    var ov_st = JsVal.of_object()
+    ov_st.set_str("curRuntime", cur_rt.share())
+    ov_st.set_str("workingDir", wd)
+    install_ctx_get_override(ctx_js.share(), ov_st)
+
+    var exec = PtcExecutor.create(ctx_of_js(ctx_js.share()), JsVal.of_object(), JsVal.of_undefined())
+
+    var d_args = JsVal.of_object()
+    d_args.set_str("code", JsVal.of_str("x"))
+    d_args.set_str("description", JsVal.of_str("   "))
+    var d_call = JsVal.of_object()
+    d_call.set_str("type", JsVal.of_str("tool-call"))
+    d_call.set_str("id", JsVal.of_str(tool_call_id("d1")))
+    d_call.set_str("name", JsVal.of_str("run_code"))
+    d_call.set_str("arguments", JsVal.of_str(js_json_stringify(d_args)))
+    var d_arr = JsVal.of_array()
+    d_arr.arr_push(d_call)
+    var d_in = JsVal.of_object()
+    d_in.set_str("calls", d_arr)
+    d_in.set_str("signal", gp(create_abort_controller(), "signal"))
+    var rd = gp(gp(await_p(exec.execute(d_in)), "results").arr_get(0), "result")
+
+    var t1_args = JsVal.of_object()
+    t1_args.set_str("code", JsVal.of_str("x"))
+    t1_args.set_str("description", JsVal.of_str("tmo"))
+    t1_args.set_str("timeoutMs", JsVal.of_int(1000))
+    var t1_call = JsVal.of_object()
+    t1_call.set_str("type", JsVal.of_str("tool-call"))
+    t1_call.set_str("id", JsVal.of_str(tool_call_id("t1")))
+    t1_call.set_str("name", JsVal.of_str("run_code"))
+    t1_call.set_str("arguments", JsVal.of_str(js_json_stringify(t1_args)))
+    var t1_arr = JsVal.of_array()
+    t1_arr.arr_push(t1_call)
+    var t1_in = JsVal.of_object()
+    t1_in.set_str("calls", t1_arr)
+    t1_in.set_str("signal", gp(create_abort_controller(), "signal"))
+    var rt1 = gp(gp(await_p(exec.execute(t1_in)), "results").arr_get(0), "result")
+
+    var tmo = JsVal.of_object()
+    tmo.set_str("defaultMs", JsVal.of_int(60000))
+    tmo.set_str("maxMs", JsVal.of_int(120000))
+    cur_rt.set_str("timeout", tmo)
+    var t2_args = JsVal.of_object()
+    t2_args.set_str("code", JsVal.of_str("x"))
+    t2_args.set_str("description", JsVal.of_str("tmo"))
+    t2_args.set_str("timeoutMs", JsVal.of_int(-5))
+    var t2_call = JsVal.of_object()
+    t2_call.set_str("type", JsVal.of_str("tool-call"))
+    t2_call.set_str("id", JsVal.of_str(tool_call_id("t2")))
+    t2_call.set_str("name", JsVal.of_str("run_code"))
+    t2_call.set_str("arguments", JsVal.of_str(js_json_stringify(t2_args)))
+    var t2_arr = JsVal.of_array()
+    t2_arr.arr_push(t2_call)
+    var t2_in = JsVal.of_object()
+    t2_in.set_str("calls", t2_arr)
+    t2_in.set_str("signal", gp(create_abort_controller(), "signal"))
+    var rt2 = gp(gp(await_p(exec.execute(t2_in)), "results").arr_get(0), "result")
+
+    var ac1 = create_abort_controller()
+    rst_st.set_str("activeAbortCtrl", ac1.share())
+    var a1_args = JsVal.of_object()
+    a1_args.set_str("code", JsVal.of_str("x"))
+    a1_args.set_str("description", JsVal.of_str("ab"))
+    var a1_call = JsVal.of_object()
+    a1_call.set_str("type", JsVal.of_str("tool-call"))
+    a1_call.set_str("id", JsVal.of_str(tool_call_id("a1")))
+    a1_call.set_str("name", JsVal.of_str("run_code"))
+    a1_call.set_str("arguments", JsVal.of_str(js_json_stringify(a1_args)))
+    var a1_arr = JsVal.of_array()
+    a1_arr.arr_push(a1_call)
+    var a1_in = JsVal.of_object()
+    a1_in.set_str("calls", a1_arr)
+    a1_in.set_str("signal", gp(ac1, "signal"))
+    var ra1 = gp(gp(await_p(exec.execute(a1_in)), "results").arr_get(0), "result")
+
+    cur_rt.set_str("retainsState", JsVal.of_bool(true))
+    var ac2 = create_abort_controller()
+    rst_st.set_str("activeAbortCtrl", ac2.share())
+    var a2_args = JsVal.of_object()
+    a2_args.set_str("code", JsVal.of_str("x"))
+    a2_args.set_str("description", JsVal.of_str("ab"))
+    var a2_call = JsVal.of_object()
+    a2_call.set_str("type", JsVal.of_str("tool-call"))
+    a2_call.set_str("id", JsVal.of_str(tool_call_id("a2")))
+    a2_call.set_str("name", JsVal.of_str("run_code"))
+    a2_call.set_str("arguments", JsVal.of_str(js_json_stringify(a2_args)))
+    var a2_arr = JsVal.of_array()
+    a2_arr.arr_push(a2_call)
+    var a2_in = JsVal.of_object()
+    a2_in.set_str("calls", a2_arr)
+    a2_in.set_str("signal", gp(ac2, "signal"))
+    var ra2 = gp(gp(await_p(exec.execute(a2_in)), "results").arr_get(0), "result")
+    rst_st.set_str("activeAbortCtrl", JsVal.of_undefined())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("desc_err", JsVal.of_bool(is_truthy(gp(rd.share(), "isError")) && str_contains(gp(gp(rd, "error"), "message").as_str(), "invalid description")))
+    f1.set_str("no_tmo_err", JsVal.of_bool(is_truthy(gp(rt1.share(), "isError")) && str_contains(gp(gp(rt1, "error"), "message").as_str(), "timeoutMs is not available")))
+    f1.set_str("bad_tmo_err", JsVal.of_bool(is_truthy(gp(rt2.share(), "isError")) && str_contains(gp(gp(rt2, "error"), "message").as_str(), "invalid timeoutMs")))
+    f1.set_str("abort_code_no", gp(gp(gp(ra1.share(), "error"), "info"), "code"))
+    f1.set_str("abort_msg_no_retain", gp(gp(ra1, "error"), "message"))
+    f1.set_str("abort_msg_retain", gp(gp(ra2, "error"), "message"))
+    emit(id, 1, "validation_abort_and_sandbox_error", f1)
+
+    cur_rt.set_str("retainsState", JsVal.of_bool(false))
+    var p_nr = exec.reset(agent.share())
+    var nr_err = false
+    if is_rejected(p_nr.share()) {
+        var ne = await_err(p_nr)
+        nr_err = is_code_reset_failed_error(ne.share()) && str_contains(gp(ne, "message").as_str(), "does not retain")
+    }
+    cur_rt.set_str("retainsState", JsVal.of_bool(true))
+    var rt_chk = require_ptc_runtime(ctx_of_js(ctx_js.share()))
+    var _ok1 = await_p(exec.reset(agent.share()))
+    var ret_rel = gp(rst_st.share(), "releaseCalls").as_int() == 1
+    var n0 = gp(rst_st.share(), "notices").arr_get(0)
+    var n_kind = gp(gp(n0.share(), "source"), "kind").as_str()
+    var n_has = str_contains(gp(gp(n0, "content").arr_get(0), "text").as_str(), "retained variables cleared")
+
+    rst_st.set_str("releaseShouldFail", JsVal.of_bool(true))
+    var p_fl = exec.reset(agent.share())
+    var fl_is = false
+    var fl_msg = false
+    if is_rejected(p_fl.share()) {
+        var fe = await_err(p_fl)
+        fl_is = is_code_reset_failed_error(fe.share())
+        fl_msg = str_contains(gp(fe, "message").as_str(), "Program environment reset failed: boom")
+    }
+    rst_st.set_str("releaseShouldFail", JsVal.of_bool(false))
+    var _ok2 = await_p(exec.reset(agent))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("has_rt", JsVal.of_bool(gp(rt_chk, "language").as_str() == "typescript"))
+    f2.set_str("non_retain_err", JsVal.of_bool(nr_err))
+    f2.set_str("retain_released", JsVal.of_bool(ret_rel))
+    f2.set_str("notice_kind", JsVal.of_str(n_kind))
+    f2.set_str("notice_has_text", JsVal.of_bool(n_has))
+    f2.set_str("fail_is_reset_err", JsVal.of_bool(fl_is))
+    f2.set_str("fail_has_msg", JsVal.of_bool(fl_msg))
+    f2.set_str("retry_ok", JsVal.of_bool(gp(rst_st, "releaseCalls").as_int() == 3))
+    emit(id, 2, "reset_lifecycle", f2)
+    var _dp = await_p(Fiber.from_ctx(ctx_of_js(ctx_js)).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1_v01_ptc_calls_lifecycle()
+    case_2_v02_executor_sections_schema_and_direct_reject()
+    case_3_v03_run_code_bridge_scheduler_and_limit()
+    case_4_v04_escalation_abort_and_reset()
+    print("ALL_SPEC_PASS|4")
+}

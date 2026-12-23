@@ -1,0 +1,2090 @@
+// Pure Auto `@deepseek-ai/dsh-tool-executor-ptc/ptc` mirrored from
+// `packages/core/tool-executor-ptc/src/ptc.ts`
+// (blob f509c261e53d218c169ea0451baf0ccc681aa9a2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_original
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_brand.index.brand_string
+use dsh_llm.index.create_user_message
+use dsh_llm.index.js_new_harness_error
+use dsh_sandbox.index.approve_escalation
+use dsh_sandbox.index.escalation_targets
+use dsh_sandbox.index.validate_escalation_args
+use util_values.index.deep_freeze
+use util_values.index.snapshot_json_value
+use dsh_timeout.index.create_abort_controller
+use dsh_tools.index.RUN_CODE_NAME as TOOLS_RUN_CODE_NAME
+use dsh_tools.index.TOOL_ABORTED
+use dsh_tools.index.define_tool
+use dsh_tools.index.parameter_schema_spec_to_json_schema
+use dsh_tools.pipeline.tool_error_message
+use dsh_scope.index.scope_target
+use errors.is_tool_call_limit_exceeded_error
+use errors.new_code_run_failed_error
+use errors.new_tool_call_limit_exceeded_error
+use ptc_calls.ptc_promise_all_settled
+use ptc_calls.ptc_promise_race
+
+pub use dsh_tools.index.RUN_CODE_NAME
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+
+const FN_REGULAR int = 0
+
+/// Languages with both a transport schema and an SDK renderer (`PtcSdkLanguage`).
+pub type PtcSdkLanguage {
+    pub value Str
+}
+
+const JSON_INDENT Str = "  "
+const MAX_JSON_INDENT_CHARS int = 10
+
+const RUN_CODE_DESCRIPTION_PARAM_DESCRIPTION Str = "Clear, concise description of what this program does in active voice, 5-10 words (shown in the UI). Examples: \"Count TODO markers across packages\"; \"Read failing test and its fixture\"; \"Rename config key in every cordis.yml\"."
+
+fn pt_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pt_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pt_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn pt_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pt_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pt_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    args.push(a2.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pt_call_4(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    args.push(a2.move)
+    args.push(a3.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pt_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn pt_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn pt_ctx_root_id(ctx_js JsVal) int {
+    var refl = pt_gp(ctx_js, "reflect")
+    if is_nullable(refl) {
+        return 0
+    }
+    var rid = pt_gp(refl, "_root_id")
+    if rid.tag() == TAG_INT {
+        return rid.as_int()
+    }
+    return 0
+}
+
+fn pt_ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: pt_ctx_root_id(ctx_js)
+    }
+}
+
+fn pt_ctx_get(ctx_js JsVal, name Str) JsVal {
+    var gfn = pt_gp(ctx_js.share(), "get")
+    if gfn.tag() == TAG_FUNC {
+        return pt_call_1(gfn, ctx_js, JsVal.of_str(name))
+    }
+    return JsVal.of_undefined()
+}
+
+fn pt_is_ws_cp(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 160 || cp == 65279
+}
+
+fn pt_trim(s Str) Str {
+    var n = s.len()
+    var lo = 0
+    while lo < n && pt_is_ws_cp(s.char_at(lo).to_codepoint()) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && pt_is_ws_cp(s.char_at(hi - 1).to_codepoint()) {
+        hi = hi - 1
+    }
+    if lo == hi {
+        return ""
+    }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn pt_is_finite_pos(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() > 0
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        return f == f && (f - f) == 0.0d && f > 0.0d
+    }
+    return false
+}
+
+fn pt_to_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64()
+    }
+    if t == TAG_NEG_ZERO {
+        return 0.0d
+    }
+    return 0.0d
+}
+
+fn pt_floor_int(x f64) int {
+    var n = x.to(int)
+    if n.to(f64) > x {
+        return n - 1
+    }
+    return n
+}
+
+fn pt_value_to_string(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_UNDEFINED { return "undefined" }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_NAN { return "NaN" }
+    if t == TAG_POS_INF { return "Infinity" }
+    if t == TAG_NEG_INF { return "-Infinity" }
+    if t == TAG_FLOAT { return js_number_to_string(v.as_f64()) }
+    if t == TAG_OBJECT || t == TAG_FUNC || pt_is_arr(v.share()) {
+        var msg = pt_gp(v.share(), "message")
+        if msg.tag() == TAG_STR {
+            return pt_gp(v.share(), "name").as_str() + ": " + msg.as_str()
+        }
+        return "[object Object]"
+    }
+    return ""
+}
+
+fn pt_copy_own_enum(dst JsVal, src JsVal) void {
+    if is_nullable(src) || (src.tag() != TAG_OBJECT && !pt_is_arr(src.share())) {
+        return
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), pt_gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+fn pt_repeat_indent(depth int) Str {
+    var out = ""
+    var i = 0
+    while i < depth {
+        out = out + JSON_INDENT
+        i = i + 1
+    }
+    return out
+}
+
+fn pt_id_of(v JsVal) int {
+    var wk = v.weak_identity_key()
+    if wk > 0 {
+        return wk
+    }
+    var cid = v.container_id()
+    if cid >= 0 {
+        return cid + 1
+    }
+    return -1
+}
+
+fn pt_same_obj(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == TAG_UNDEFINED && tb == TAG_UNDEFINED { return true }
+    if ta == TAG_NULL && tb == TAG_NULL { return true }
+    if a.raw == b.raw { return true }
+    var ia = pt_id_of(a)
+    var ib = pt_id_of(b)
+    return ia > 0 && ia == ib
+}
+
+fn pt_arr_contains_same(arr JsVal, target JsVal) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        if pt_same_obj(arr.arr_get(i), target.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn pt_arr_remove_same(arr JsVal, target JsVal) void {
+    var next = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        var item = arr.arr_get(i)
+        if !pt_same_obj(item.share(), target.share()) {
+            next.arr_push(item)
+        }
+        i = i + 1
+    }
+    var m = arr.arr_len()
+    while m > 0 {
+        arr.arr_splice_remove_one(m - 1)
+        m = m - 1
+    }
+    var j = 0
+    while j < next.arr_len() {
+        arr.arr_push(next.arr_get(j))
+        j = j + 1
+    }
+}
+
+fn pt_wmap_get(arr JsVal, key JsVal) JsVal {
+    var i = 0
+    while i < arr.arr_len() {
+        var pair = arr.arr_get(i)
+        if pt_same_obj(pt_gp(pair.share(), "k"), key.share()) {
+            return pt_gp(pair, "v")
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn pt_wmap_set(arr JsVal, key JsVal, val JsVal) void {
+    var i = 0
+    while i < arr.arr_len() {
+        var pair = arr.arr_get(i)
+        if pt_same_obj(pt_gp(pair.share(), "k"), key.share()) {
+            pair.set_str("v", val)
+            return
+        }
+        i = i + 1
+    }
+    var entry = JsVal.of_object()
+    entry.set_str("k", key)
+    entry.set_str("v", val)
+    arr.arr_push(entry)
+}
+
+fn pt_arr_shift(arr JsVal) JsVal {
+    if arr.arr_len() == 0 {
+        return JsVal.of_undefined()
+    }
+    var first = arr.arr_get(0)
+    arr.arr_splice_remove_one(0)
+    return first
+}
+
+fn pt_mk_flavor(description Str, code_description Str) JsVal {
+    var f = JsVal.of_object()
+    f.set_str("description", JsVal.of_str(description))
+    f.set_str("codeDescription", JsVal.of_str(code_description))
+    return f
+}
+
+fn pt_build_flavor(language Str, program_desc Str, output_instr Str, code_desc Str) JsVal {
+    var desc = "Execute a " + language + " program against the available tools. Takes two required arguments: `code`, " + program_desc + ", and `description`, a short summary of what the program does. Call tools as `await tools.name(args)` per the declarations in the system prompt. " + output_instr + " Image-bearing subtool results are attached after the run."
+    return pt_mk_flavor(desc, code_desc)
+}
+
+fn pt_default_flavor(language Str) JsVal {
+    return pt_build_flavor(
+        language.clone(),
+        "the program to execute",
+        "Curate the program output.",
+        "The " + language + " program to execute, following this tool's execution instructions."
+    )
+}
+
+fn pt_typescript_flavor() JsVal {
+    return pt_default_flavor("TypeScript")
+}
+
+fn pt_typescript_function_flavor() JsVal {
+    return pt_build_flavor(
+        "TypeScript",
+        "the BODY of an async function (erasable syntax only; top-level `await` and `return` work)",
+        "Only what you print or return is program output \u{2014} curate it.",
+        "The program: the body of an async TypeScript function."
+    )
+}
+
+fn pt_python_flavor() JsVal {
+    return pt_default_flavor("Python")
+}
+
+fn pt_resolve_flavor(runtime JsVal) JsVal {
+    var lang = pt_gp(runtime.share(), "language").as_str()
+    if lang == "typescript" {
+        var fmt = pt_gp(runtime, "programFormat")
+        if fmt.tag() == TAG_STR && fmt.as_str() == "function-body" {
+            return pt_typescript_function_flavor()
+        }
+        return pt_typescript_flavor()
+    }
+    return pt_python_flavor()
+}
+
+fn pt_is_supported_lang(lang Str) bool {
+    return lang == "typescript" || lang == "python"
+}
+
+fn pt_escalation_guidance(mode JsVal) Str {
+    if mode.tag() == TAG_UNDEFINED {
+        return ""
+    }
+    return " A sandbox escalation approves this complete program for one execution only. Nested tools retain their own policies and approvals. Request wider access only after evidence of a denial. Earlier effects may already have completed: inspect them before explicitly retrying. Programs are never replayed automatically."
+}
+
+fn pt_run_code_controls() JsVal {
+    var out = JsVal.of_object()
+    var tmo = JsVal.of_object()
+    tmo.set_str("type", JsVal.of_str("number"))
+    tmo.set_str("description", JsVal.of_str("Positive elapsed-time budget in milliseconds, capped by the deployment maximum."))
+    out.set_str("timeoutMs", tmo)
+
+    var sp = JsVal.of_object()
+    sp.set_str("type", JsVal.of_str("string"))
+    sp.set_str("enum", escalation_targets())
+    sp.set_str("description", JsVal.of_str("Wider sandbox mode for this complete program execution; requires justification and approval."))
+    out.set_str("sandbox_permissions", sp)
+
+    var ju = JsVal.of_object()
+    ju.set_str("type", JsVal.of_str("string"))
+    ju.set_str("description", JsVal.of_str("Reason this complete program needs wider access, shown to the user for approval. Use the language of the user\u{2019}s current request."))
+    out.set_str("justification", ju)
+    return out
+}
+
+fn pt_control_parameters(runtime JsVal) JsVal {
+    var out = JsVal.of_object()
+    var controls = pt_run_code_controls()
+    var tmo = pt_gp(runtime.share(), "timeout")
+    if tmo.tag() != TAG_UNDEFINED {
+        var t = JsVal.of_object()
+        t.set_str("type", JsVal.of_str("number"))
+        var def_ms = pt_value_to_string(pt_gp(tmo.share(), "defaultMs"))
+        var max_ms = pt_value_to_string(pt_gp(tmo, "maxMs"))
+        t.set_str("description", JsVal.of_str("Positive elapsed-time budget in milliseconds, including nested tool and approval waits. Default " + def_ms + "; capped at " + max_ms + ". Zero does not disable the deadline."))
+        out.set_str("timeoutMs", t)
+    }
+    var sm = pt_gp(runtime, "sandboxMode")
+    if sm.tag() != TAG_UNDEFINED {
+        out.set_str("sandbox_permissions", pt_gp(controls.share(), "sandbox_permissions"))
+        out.set_str("justification", pt_gp(controls, "justification"))
+    }
+    return out
+}
+
+fn pt_dynamic_description(ctx_js JsVal) JsVal {
+    var runtime = require_ptc_runtime_js(ctx_js)
+    var instructions = pt_gp(runtime.share(), "executionInstructions")
+    var flavor = pt_resolve_flavor(runtime.share())
+    var desc = pt_gp(flavor, "description").as_str()
+    if pt_is_truthy(instructions.share()) && instructions.tag() == TAG_STR {
+        desc = desc + " " + instructions.as_str()
+    }
+    desc = desc + " Each program starts in the Session's current directory. Running programs keep their initial directory."
+    desc = desc + pt_escalation_guidance(pt_gp(runtime, "sandboxMode"))
+    return JsVal.of_str(desc)
+}
+
+fn pt_dynamic_parameters(ctx_js JsVal) JsVal {
+    var runtime = require_ptc_runtime_js(ctx_js)
+    var flavor = pt_resolve_flavor(runtime.share())
+    var p_spec = JsVal.of_object()
+    var code_spec = JsVal.of_object()
+    code_spec.set_str("type", JsVal.of_str("string"))
+    code_spec.set_str("required", JsVal.of_bool(true))
+    code_spec.set_str("description", pt_gp(flavor, "codeDescription"))
+    p_spec.set_str("code", code_spec)
+
+    var desc_spec = JsVal.of_object()
+    desc_spec.set_str("type", JsVal.of_str("string"))
+    desc_spec.set_str("required", JsVal.of_bool(true))
+    desc_spec.set_str("description", JsVal.of_str(RUN_CODE_DESCRIPTION_PARAM_DESCRIPTION))
+    p_spec.set_str("description", desc_spec)
+
+    var ctrls = pt_control_parameters(runtime)
+    pt_copy_own_enum(p_spec.share(), ctrls)
+    return parameter_schema_spec_to_json_schema(p_spec)
+}
+
+/// Read the active runtime from a JS context, rejecting missing providers and unsupported languages.
+pub fn require_ptc_runtime_js(ctx_js JsVal) JsVal {
+    var runtime = pt_ctx_get(ctx_js, "ptcRuntime")
+    if runtime.tag() == TAG_UNDEFINED {
+        throw_js_val(new_error_with_stack("dsh-tools: mode \"ptc\" requires a PTC runtime \u{2014} load a ctx.ptcRuntime implementation (e.g. @deepseek-ai/dsh-ptc-runtime-node) or load @deepseek-ai/dsh-tool-executor-native", ""))
+        return JsVal.of_undefined()
+    }
+    var lang_v = pt_gp(runtime.share(), "language")
+    var lang = ""
+    if lang_v.tag() == TAG_STR {
+        lang = lang_v.as_str()
+    }
+    if lang_v.tag() != TAG_STR || !pt_is_supported_lang(lang.clone()) {
+        var lang_json = js_json_stringify(lang_v)
+        throw_js_val(new_error_with_stack("dsh-tools: no SDK renderer registered for runtime language " + lang_json + " (known: \"typescript\", \"python\")", ""))
+        return JsVal.of_undefined()
+    }
+    return runtime
+}
+
+/// Read the active runtime (`requirePtcRuntime`).
+pub fn require_ptc_runtime(ctx Context) JsVal {
+    return require_ptc_runtime_js(ctx.js_val.share())
+}
+
+fn pt_json_normalize_args(value JsVal) JsVal {
+    var snapshot = JsVal.of_undefined()
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    try {
+        snapshot = snapshot_json_value(value)
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        var emsg = pt_value_to_string(err_val.share())
+        var mprop = pt_gp(err_val, "message")
+        if mprop.tag() == TAG_STR {
+            emsg = mprop.as_str()
+        }
+        throw_js_val(new_error_with_stack("tool arguments must be lossless JSON: " + emsg, ""))
+        return JsVal.of_undefined()
+    }
+    if snapshot.tag() == TAG_UNDEFINED {
+        throw_js_val(new_error_with_stack("tool arguments must be lossless JSON (call the tool with an arguments object, e.g. `{}`)", ""))
+        return JsVal.of_undefined()
+    }
+    var logged = snapshot_json_value(snapshot.share())
+    if logged.tag() == TAG_UNDEFINED {
+        throw_js_val(new_error_with_stack("tool arguments could not be detached for durable logging", ""))
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("dispatched", snapshot)
+    out.set_str("logged", logged)
+    return out
+}
+
+fn pt_render_json_value(value JsVal) Str {
+    var chunks = List<Str>.new()
+    var tasks = JsVal.of_array()
+    var init_t = JsVal.of_object()
+    init_t.set_str("kind", JsVal.of_str("value"))
+    init_t.set_str("value", value)
+    init_t.set_str("depth", JsVal.of_int(0))
+    init_t.set_str("compact", JsVal.of_bool(false))
+    tasks.arr_push(init_t)
+
+    while tasks.arr_len() > 0 {
+        var last_idx = tasks.arr_len() - 1
+        var cur_task = tasks.arr_get(last_idx)
+        tasks.arr_splice_remove_one(last_idx)
+
+        var kind = pt_gp(cur_task.share(), "kind").as_str()
+        if kind == "text" {
+            chunks.push(pt_gp(cur_task, "text").as_str())
+        } else {
+            var current = pt_gp(cur_task.share(), "value")
+            var ct = current.tag()
+            if ct == TAG_NULL || ct == TAG_BOOL || ct == TAG_INT || ct == TAG_FLOAT || ct == TAG_NEG_ZERO || ct == TAG_NAN || ct == TAG_POS_INF || ct == TAG_NEG_INF {
+                chunks.push(pt_value_to_string(current))
+            } else if ct == TAG_STR {
+                chunks.push(js_json_stringify(current))
+            } else {
+                var depth = pt_gp(cur_task.share(), "depth").as_int()
+                var compact = pt_is_truthy(pt_gp(cur_task, "compact")) || (depth + 1) * JSON_INDENT.len() > MAX_JSON_INDENT_CHARS
+                var child_depth = depth + 1
+                if pt_is_arr(current.share()) {
+                    chunks.push("[")
+                    var alen = current.arr_len()
+                    if alen == 0 {
+                        chunks.push("]")
+                    } else {
+                        var close_t = JsVal.of_object()
+                        close_t.set_str("kind", JsVal.of_str("text"))
+                        var close_s = "]"
+                        if !compact {
+                            close_s = "\n" + pt_repeat_indent(depth) + "]"
+                        }
+                        close_t.set_str("text", JsVal.of_str(close_s))
+                        tasks.arr_push(close_t)
+                        var idx = alen - 1
+                        while idx >= 0 {
+                            var item = current.arr_get(idx)
+                            if item.tag() == TAG_UNDEFINED {
+                                throw_js_val(new_error_with_stack("cannot render a sparse JSON array", ""))
+                                return ""
+                            }
+                            var vt = JsVal.of_object()
+                            vt.set_str("kind", JsVal.of_str("value"))
+                            vt.set_str("value", item)
+                            vt.set_str("depth", JsVal.of_int(child_depth))
+                            vt.set_str("compact", JsVal.of_bool(compact))
+                            tasks.arr_push(vt)
+
+                            var sep_t = JsVal.of_object()
+                            sep_t.set_str("kind", JsVal.of_str("text"))
+                            var sep_s = ""
+                            if compact {
+                                if idx != 0 { sep_s = "," }
+                            } else {
+                                if idx == 0 {
+                                    sep_s = "\n" + pt_repeat_indent(child_depth)
+                                } else {
+                                    sep_s = ",\n" + pt_repeat_indent(child_depth)
+                                }
+                            }
+                            sep_t.set_str("text", JsVal.of_str(sep_s))
+                            tasks.arr_push(sep_t)
+                            idx = idx - 1
+                        }
+                    }
+                } else {
+                    var keys = current.own_enumerable_string_keys()
+                    chunks.push("{")
+                    var klen = keys.len()
+                    if klen == 0 {
+                        chunks.push("}")
+                    } else {
+                        var close_o = JsVal.of_object()
+                        close_o.set_str("kind", JsVal.of_str("text"))
+                        var close_os = "}"
+                        if !compact {
+                            close_os = "\n" + pt_repeat_indent(depth) + "}"
+                        }
+                        close_o.set_str("text", JsVal.of_str(close_os))
+                        tasks.arr_push(close_o)
+                        var kidx = klen - 1
+                        while kidx >= 0 {
+                            var k = keys.get(kidx).clone()
+                            var kitem = current.get_str(k.clone())
+                            if kitem.tag() == TAG_UNDEFINED {
+                                throw_js_val(new_error_with_stack("cannot render an undefined JSON object property", ""))
+                                return ""
+                            }
+                            var ovt = JsVal.of_object()
+                            ovt.set_str("kind", JsVal.of_str("value"))
+                            ovt.set_str("value", kitem)
+                            ovt.set_str("depth", JsVal.of_int(child_depth))
+                            ovt.set_str("compact", JsVal.of_bool(compact))
+                            tasks.arr_push(ovt)
+
+                            var osep_t = JsVal.of_object()
+                            osep_t.set_str("kind", JsVal.of_str("text"))
+                            var kjson = js_json_stringify(JsVal.of_str(k))
+                            var osep_s = ""
+                            if compact {
+                                if kidx == 0 {
+                                    osep_s = kjson + ":"
+                                } else {
+                                    osep_s = "," + kjson + ":"
+                                }
+                            } else {
+                                if kidx == 0 {
+                                    osep_s = "\n" + pt_repeat_indent(child_depth) + kjson + ": "
+                                } else {
+                                    osep_s = ",\n" + pt_repeat_indent(child_depth) + kjson + ": "
+                                }
+                            }
+                            osep_t.set_str("text", JsVal.of_str(osep_s))
+                            tasks.arr_push(osep_t)
+                            kidx = kidx - 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var out = ""
+    var ci = 0
+    while ci < chunks.len() {
+        out = out + chunks.get(ci).clone()
+        ci = ci + 1
+    }
+    return out
+}
+
+fn pt_render_value(value JsVal) Str {
+    if value.tag() == TAG_STR {
+        return value.as_str()
+    }
+    return pt_render_json_value(value)
+}
+
+fn pt_resolve_working_directory(ctx_js JsVal, exec JsVal, signal JsVal) JsVal {
+    var agent = pt_gp(exec.share(), "agent")
+    if agent.tag() == TAG_UNDEFINED {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var dirs = pt_ctx_get(ctx_js, "workingDirectory")
+    if dirs.tag() == TAG_UNDEFINED {
+        return promise_reject(new_error_with_stack("dsh-tools: run_code with an Agent requires workingDirectory", ""))
+    }
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var p = JsVal.of_undefined()
+    try {
+        var ensure_fn = pt_gp(dirs.share(), "ensure")
+        p = promise_resolve(pt_call_2(ensure_fn, dirs, agent, signal))
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(err_val)
+    }
+    return p
+}
+
+fn pt_resolve_sandbox_policy(ctx_js JsVal, exec JsVal) JsVal {
+    var policy = pt_ctx_get(ctx_js, "sandboxPolicy")
+    if policy.tag() == TAG_UNDEFINED {
+        throw_js_val(new_error_with_stack("dsh-tools: confined PTC runtime requires sandboxPolicy", ""))
+        return JsVal.of_undefined()
+    }
+    var opt = JsVal.of_object()
+    var agent = pt_gp(exec, "agent")
+    if agent.tag() != TAG_UNDEFINED {
+        opt.set_str("session", pt_gp(agent, "session"))
+    }
+    var res_fn = pt_gp(policy.share(), "resolve")
+    return pt_call_1(res_fn, policy, opt)
+}
+
+fn pt_content_has_image(content JsVal) bool {
+    if !pt_is_arr(content.share()) {
+        return false
+    }
+    var i = 0
+    while i < content.arr_len() {
+        var blk = content.arr_get(i)
+        var ty = pt_gp(blk, "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "image" {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn pt_mk_fn(name Str, op Str, state JsVal) JsVal {
+    var cb JsCallable = PtcCb { op: op, state: state }
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+fn pt_wakeup(rstate JsVal) void {
+    var release = pt_gp(rstate.share(), "wake")
+    rstate.set_str("wake", JsVal.of_undefined())
+    if release.tag() == TAG_FUNC {
+        var _r = pt_call_0(release, JsVal.of_undefined())
+    }
+}
+
+fn pt_drive_step(rstate JsVal) void {
+    var commit_queue = pt_gp(rstate.share(), "commitQueue")
+    var pending_queue = pt_gp(rstate.share(), "pendingQueue")
+    var in_flight = pt_gp(rstate.share(), "inFlight")
+    var run_controller = pt_gp(rstate.share(), "runController")
+    var run_sig = pt_gp(run_controller, "signal")
+    var max_parallel = pt_gp(rstate.share(), "maxParallel").as_int()
+
+    // Create wakeup promise before inspecting state so wakeups cannot be lost.
+    var d = promise_with_resolvers()
+    rstate.set_str("wake", pt_gp(d.share(), "resolve"))
+    var wake_p = pt_gp(d, "promise")
+
+    // 1. Head-of-line commit cursor.
+    if commit_queue.arr_len() > 0 {
+        var commit_head = commit_queue.arr_get(0)
+        if pt_is_truthy(pt_gp(commit_head.share(), "settled")) {
+            var _sh = pt_arr_shift(commit_queue)
+            var commit_fn = pt_gp(commit_head.share(), "commit")
+            var cbox = JsVal.of_object()
+            cbox.set_str("rstate", rstate)
+            cbox.set_str("entry", commit_head.share())
+            var c_p = promise_resolve(pt_call_0(commit_fn, commit_head))
+            var _next = promise_then(
+                c_p,
+                pt_mk_fn("afterCommit", "drive_after_commit", cbox.share()),
+                pt_mk_fn("afterCommitErr", "drive_fail", rstate_or_box(cbox))
+            )
+            return
+        }
+    }
+
+    // 2. Start next pending dispatch if capacity allows (or abandon if run aborted).
+    if pending_queue.arr_len() > 0 {
+        var head = pending_queue.arr_get(0)
+        if pt_is_truthy(pt_gp(run_sig, "aborted")) {
+            var _sh2 = pt_arr_shift(pending_queue)
+            var abandon_fn = pt_gp(head.share(), "abandon")
+            var _ab = pt_call_0(abandon_fn, head)
+            pt_drive_step(rstate)
+            return
+        }
+        var classify_fn = pt_gp(head.share(), "classify")
+        var mode_val = pt_call_0(classify_fn, head.share())
+        var mode = "exclusive"
+        if mode_val.tag() == TAG_STR {
+            mode = mode_val.as_str()
+        }
+        var excl_active = pt_is_truthy(pt_gp(rstate.share(), "exclusiveActive"))
+        var inflight_len = in_flight.arr_len()
+        var has_cap = false
+        if !excl_active {
+            if mode == "exclusive" {
+                has_cap = inflight_len == 0
+            } else {
+                has_cap = inflight_len < max_parallel
+            }
+        }
+        if has_cap {
+            if mode == "exclusive" {
+                rstate.set_str("exclusiveActive", JsVal.of_bool(true))
+            }
+            head.set_str("mode", JsVal.of_str(mode))
+            var _sh3 = pt_arr_shift(pending_queue)
+            commit_queue.arr_push(head.share())
+            var start_fn = pt_gp(head.share(), "start")
+            var sbox = JsVal.of_object()
+            sbox.set_str("rstate", rstate)
+            sbox.set_str("entry", head.share())
+            var s_p = promise_resolve(pt_call_0(start_fn, head))
+            var _snext = promise_then(
+                s_p,
+                pt_mk_fn("afterStart", "drive_after_start", sbox.share()),
+                pt_mk_fn("afterStartErr", "drive_fail", sbox)
+            )
+            return
+        }
+    }
+
+    // 3. Quiescence check.
+    if pending_queue.arr_len() == 0 && commit_queue.arr_len() == 0 && in_flight.arr_len() == 0 {
+        var dres = pt_gp(rstate.share(), "driverResolve")
+        rstate.set_str("driving", JsVal.of_bool(false))
+        rstate.set_str("wake", JsVal.of_undefined())
+        if dres.tag() == TAG_FUNC {
+            var _dr = pt_call_0(dres, JsVal.of_undefined())
+        }
+        return
+    }
+
+    // 4. Sleep until woken by submission or flight settlement.
+    var _wp = promise_then(
+        wake_p,
+        pt_mk_fn("driveWake", "drive_wake", rstate.share()),
+        pt_mk_fn("driveWakeErr", "drive_wake", rstate)
+    )
+}
+
+fn rstate_or_box(box JsVal) JsVal {
+    return box
+}
+
+fn pt_drive(rstate JsVal) JsVal {
+    if pt_is_truthy(pt_gp(rstate.share(), "driving")) {
+        return pt_gp(rstate, "driverRun")
+    }
+    rstate.set_str("driving", JsVal.of_bool(true))
+    var d = promise_with_resolvers()
+    var dp = pt_gp(d.share(), "promise")
+    rstate.set_str("driverRun", dp.share())
+    rstate.set_str("driverResolve", pt_gp(d.share(), "resolve"))
+    rstate.set_str("driverReject", pt_gp(d, "reject"))
+    pt_drive_step(rstate)
+    return dp
+}
+
+fn pt_drain_log_work(rstate JsVal, resolve_fn JsVal) void {
+    var log_work = pt_gp(rstate.share(), "logWork")
+    if log_work.arr_len() == 0 {
+        var _r = pt_call_0(resolve_fn, JsVal.of_undefined())
+        return
+    }
+    var snap = JsVal.of_array()
+    var i = 0
+    while i < log_work.arr_len() {
+        snap.arr_push(log_work.arr_get(i))
+        i = i + 1
+    }
+    var db = JsVal.of_object()
+    db.set_str("rstate", rstate)
+    db.set_str("resolve", resolve_fn)
+    var _p = promise_then(
+        ptc_promise_all_settled(snap),
+        pt_mk_fn("drainLogLoop", "drain_log_loop", db.share()),
+        pt_mk_fn("drainLogLoopErr", "drain_log_loop", db)
+    )
+}
+
+fn pt_drain_dispatches(rstate JsVal) JsVal {
+    var d = promise_with_resolvers()
+    var resolve_fn = pt_gp(d.share(), "resolve")
+    var db = JsVal.of_object()
+    db.set_str("rstate", rstate.share())
+    db.set_str("resolve", resolve_fn)
+    var _p = promise_then(
+        pt_drive(rstate),
+        pt_mk_fn("drainAfterDrive", "drain_log_loop", db.share()),
+        pt_mk_fn("drainAfterDriveErr", "drain_log_loop", db)
+    )
+    return pt_gp(d, "promise")
+}
+
+fn pt_shape_dispatch_log(ctx_js JsVal, tools JsVal, logger JsVal, dispatch JsVal) JsVal {
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    var wf_p = JsVal.of_undefined()
+    try {
+        var carrier = scope_target(tools, pt_gp(dispatch.share(), "agent"))
+        var ev_svc = EventsService.from_ctx(pt_ctx_of_js(ctx_js))
+        var wargs = List<JsVal>.new()
+        wargs.push(carrier.move)
+        wargs.push(JsVal.of_str("tools/ptc-dispatch-log"))
+        wargs.push(dispatch.share())
+        wargs.push(pt_mk_fn("defaultLog", "shape_log_default", pt_gp(dispatch.share(), "content")))
+        wf_p = promise_resolve(ev_svc.waterfall(wargs))
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    if threw {
+        pt_warn_shape_log(logger, dispatch.share(), err_val)
+        return promise_resolve(pt_gp(dispatch, "content"))
+    }
+    var sb = JsVal.of_object()
+    sb.set_str("logger", logger)
+    sb.set_str("dispatch", dispatch)
+    return promise_then(wf_p, JsVal.of_undefined(), pt_mk_fn("shapeLogErr", "shape_log_err", sb))
+}
+
+fn pt_warn_shape_log(logger JsVal, dispatch JsVal, err_val JsVal) void {
+    var name = pt_gp(dispatch.share(), "name").as_str()
+    var msg = "tools: ptc-dispatch-log listener failed for " + name + ": " + tool_error_message(err_val) + "; logging the original settled content"
+    if !is_nullable(logger) {
+        var warn_fn = pt_gp(logger.share(), "warn")
+        if warn_fn.tag() == TAG_FUNC {
+            var _u = pt_call_1(warn_fn, logger, JsVal.of_str(msg))
+        }
+    }
+}
+
+fn pt_run_over(rstate JsVal) bool {
+    var rc = pt_gp(rstate, "runController")
+    return pt_is_truthy(pt_gp(pt_gp(rc, "signal"), "aborted"))
+}
+
+fn pt_binding_call(bstate JsVal, raw_args JsVal) JsVal {
+    var rstate = pt_gp(bstate.share(), "rstate")
+    var schema = pt_gp(bstate.share(), "schema")
+    var name = pt_gp(schema.share(), "name").as_str()
+    var rc = pt_gp(rstate.share(), "runController")
+    var rsig = pt_gp(rc.share(), "signal")
+
+    if pt_run_over(rstate.share()) {
+        var reason = pt_value_to_string(pt_gp(rsig, "reason"))
+        return promise_reject(new_error_with_stack("run_code run is over (" + reason + "); " + name + " not dispatched", ""))
+    }
+
+    var n = pt_gp(rstate.share(), "toolCallAttempts").as_int() + 1
+    rstate.set_str("toolCallAttempts", JsVal.of_int(n))
+    var max_sub_f = pt_to_f64(pt_gp(rstate.share(), "maxSubCalls"))
+    var is_inf = pt_gp(rstate.share(), "maxSubCalls").tag() == TAG_POS_INF
+    if !is_inf && n.to(f64) > max_sub_f {
+        var max_sub_i = pt_gp(rstate.share(), "maxSubCalls").as_int()
+        var per_min = pt_gp(rstate, "maxSubCallsPerMinute").as_int()
+        var err = new_tool_call_limit_exceeded_error(max_sub_i, n, per_min)
+        var ab = pt_gp(rc.share(), "abort")
+        if ab.tag() == TAG_FUNC {
+            var _a = pt_call_1(ab, rc, err.share())
+        }
+        return promise_reject(err)
+    }
+
+    var norm_threw = false
+    var norm_err = JsVal.of_undefined()
+    var normalized = JsVal.of_undefined()
+    try {
+        normalized = pt_json_normalize_args(raw_args)
+    } catch m {
+        norm_threw = true
+        norm_err = take_thrown_val(m)
+    }
+    if norm_threw {
+        return promise_reject(norm_err)
+    }
+
+    var exec = pt_gp(rstate.share(), "exec")
+    var call_id = pt_gp(exec.share(), "callId").as_str()
+    var sub_call_id = brand_string(call_id + ":ptc:" + n.to(Str))
+    var input = JsVal.of_object()
+    input.set_str("callId", JsVal.of_str(sub_call_id.clone()))
+    input.set_str("rootCallId", pt_gp(exec.share(), "rootCallId"))
+    input.set_str("name", JsVal.of_str(name.clone()))
+    input.set_str("schema", schema)
+    input.set_str("arguments", pt_gp(normalized.share(), "dispatched"))
+    var agent = pt_gp(exec.share(), "agent")
+    if agent.tag() != TAG_UNDEFINED {
+        input.set_str("agent", agent)
+    }
+    var tool_set = pt_gp(exec.share(), "toolSet")
+    if tool_set.tag() != TAG_UNDEFINED {
+        input.set_str("toolSet", tool_set)
+    }
+    input.set_str("parent", pt_gp(exec.share(), "token"))
+    input.set_str("signal", rsig)
+
+    var d = promise_with_resolvers()
+    var estate = JsVal.of_object()
+    estate.set_str("rstate", rstate.share())
+    estate.set_str("exec", exec)
+    estate.set_str("input", input)
+    estate.set_str("normalized", normalized)
+    estate.set_str("subCallId", JsVal.of_str(sub_call_id))
+    estate.set_str("name", JsVal.of_str(name.clone()))
+    estate.set_str("resolve", pt_gp(d.share(), "resolve"))
+    estate.set_str("reject", pt_gp(d.share(), "reject"))
+    estate.set_str("parked", JsVal.of_undefined())
+
+    var entry = JsVal.of_object()
+    entry.set_str("flight", promise_resolve(JsVal.of_undefined()))
+    entry.set_str("settled", JsVal.of_bool(false))
+    entry.set_str("classify", pt_mk_fn("classify", "entry_classify", estate.share()))
+    entry.set_str("abandon", pt_mk_fn("abandon", "entry_abandon", estate.share()))
+    entry.set_str("start", pt_mk_fn("start", "entry_start", estate.share()))
+    entry.set_str("commit", pt_mk_fn("commit", "entry_commit", estate.share()))
+    estate.set_str("entry", entry.share())
+
+    var pq = pt_gp(rstate.share(), "pendingQueue")
+    pq.arr_push(entry)
+    pt_wakeup(rstate.share())
+    var _dr = pt_drive(rstate.share())
+
+    var after_b = JsVal.of_object()
+    after_b.set_str("rstate", rstate)
+    after_b.set_str("name", JsVal.of_str(name))
+    return promise_then(pt_gp(d, "promise"), pt_mk_fn("afterOutcome", "binding_after_outcome", after_b), JsVal.of_undefined())
+}
+
+fn pt_settle_entry(estate JsVal, result JsVal) void {
+    var rstate = pt_gp(estate.share(), "rstate")
+    var exec = pt_gp(estate.share(), "exec")
+    var normalized = pt_gp(estate.share(), "normalized")
+    var sub_call_id = pt_gp(estate.share(), "subCallId").as_str()
+    var name = pt_gp(estate.share(), "name").as_str()
+    var resolve_fn = pt_gp(estate, "resolve")
+
+    var is_err = pt_is_truthy(pt_gp(result.share(), "isError"))
+    var outcome = JsVal.of_object()
+    outcome.set_str("isError", JsVal.of_bool(is_err))
+    if is_err {
+        outcome.set_str("message", pt_gp(pt_gp(result.share(), "error"), "message"))
+    } else {
+        outcome.set_str("value", pt_gp(result.share(), "value"))
+    }
+    var _r = pt_call_1(resolve_fn, JsVal.of_undefined(), outcome)
+
+    var agent = pt_gp(exec.share(), "agent")
+    if agent.tag() == TAG_UNDEFINED {
+        return
+    }
+    var disp = JsVal.of_object()
+    disp.set_str("exec", exec.share())
+    disp.set_str("agent", agent.share())
+    disp.set_str("subCallId", JsVal.of_str(sub_call_id.clone()))
+    disp.set_str("name", JsVal.of_str(name.clone()))
+    disp.set_str("isError", JsVal.of_bool(is_err))
+    disp.set_str("content", pt_gp(result.share(), "content"))
+
+    var ctx_js = pt_gp(rstate.share(), "ctx")
+    var tools = pt_gp(rstate.share(), "tools")
+    var logger = pt_gp(rstate.share(), "logger")
+    var log_work = pt_gp(rstate, "logWork")
+
+    var shaped_p = pt_shape_dispatch_log(ctx_js, tools, logger, disp)
+    var lbox = JsVal.of_object()
+    lbox.set_str("exec", exec)
+    lbox.set_str("agent", agent)
+    lbox.set_str("subCallId", JsVal.of_str(sub_call_id))
+    lbox.set_str("name", JsVal.of_str(name))
+    lbox.set_str("loggedArgs", pt_gp(normalized, "logged"))
+    lbox.set_str("result", result)
+    lbox.set_str("isError", JsVal.of_bool(is_err))
+    lbox.set_str("logWork", log_work.share())
+
+    var ltask = promise_then(shaped_p, pt_mk_fn("appendDispatch", "log_append_dispatch", lbox), JsVal.of_undefined())
+    var fbox = JsVal.of_object()
+    fbox.set_str("logWork", log_work.share())
+    fbox.set_str("taskRef", JsVal.of_undefined())
+    var tracked = promise_then(
+        ltask,
+        pt_mk_fn("logDoneOk", "log_task_done", fbox.share()),
+        pt_mk_fn("logDoneErr", "log_task_done", fbox.share())
+    )
+    fbox.set_str("taskRef", tracked.share())
+    log_work.arr_push(tracked)
+}
+
+fn pt_finish_run_result(cstate JsVal, result JsVal) JsVal {
+    var runtime = pt_gp(cstate.share(), "runtime")
+    var exec = pt_gp(cstate.share(), "exec")
+    var rstate = pt_gp(cstate, "rstate")
+    var rc = pt_gp(rstate, "runController")
+    var err = pt_gp(result.share(), "error")
+    if pt_is_truthy(err.share()) {
+        var reason = pt_gp(pt_gp(rc, "signal"), "reason")
+        var has_limit = is_tool_call_limit_exceeded_error(reason.share())
+        var err_kind = pt_gp(err.share(), "kind").as_str()
+        var err_msg = pt_gp(err.share(), "message").as_str()
+        if err_kind == "abort" && pt_is_truthy(pt_gp(pt_gp(exec, "signal"), "aborted")) && !has_limit {
+            var ab_msg = "tool call aborted"
+            if pt_is_truthy(pt_gp(runtime, "retainsState")) {
+                ab_msg = "tool call aborted: " + err_msg
+            }
+            var herr = js_new_harness_error(ab_msg, TOOL_ABORTED, JsVal.of_undefined())
+            herr.set_str("name", JsVal.of_str("AbortError"))
+            return promise_reject(herr)
+        }
+        var logs = pt_gp(result.share(), "logs")
+        var logs_text = ""
+        if pt_is_arr(logs.share()) && logs.arr_len() > 0 {
+            var lj = ""
+            var i = 0
+            while i < logs.arr_len() {
+                if i > 0 { lj = lj + "\n" }
+                lj = lj + logs.arr_get(i).as_str()
+                i = i + 1
+            }
+            logs_text = "\nCaptured output:\n" + lj
+        }
+        var sbx = pt_gp(result, "sandbox")
+        var sbx_text = ""
+        var denied_guid = ""
+        if sbx.tag() != TAG_UNDEFINED {
+            var s_mode = pt_gp(sbx.share(), "mode").as_str()
+            var s_enf = pt_gp(sbx.share(), "enforcement")
+            var s_den = pt_is_truthy(pt_gp(sbx, "denied"))
+            sbx_text = "\nFile sandbox: " + s_mode
+            if s_enf.tag() != TAG_UNDEFINED {
+                sbx_text = sbx_text + "; enforcement: " + s_enf.as_str()
+            }
+            if s_den {
+                sbx_text = sbx_text + "; operation denied"
+                denied_guid = pt_escalation_guidance(pt_gp(runtime, "sandboxMode"))
+            }
+            sbx_text = sbx_text + "."
+        }
+        var fail_text = err_msg.clone()
+        if has_limit {
+            var lmsg = pt_gp(reason, "message").as_str()
+            if lmsg != err_msg {
+                fail_text = lmsg + "\n" + err_msg
+            }
+        }
+        return promise_reject(new_code_run_failed_error("code run failed (" + err_kind + "): " + fail_text + logs_text + sbx_text + denied_guid))
+    }
+    var out = JsVal.of_object()
+    out.set_str("logs", pt_gp(result.share(), "logs"))
+    var sbx_ok = pt_gp(result.share(), "sandbox")
+    if sbx_ok.tag() != TAG_UNDEFINED {
+        out.set_str("sandbox", sbx_ok)
+    }
+    var val_ok = pt_gp(result, "value")
+    if val_ok.tag() != TAG_UNDEFINED {
+        out.set_str("result", val_ok)
+    }
+    return promise_resolve(out)
+}
+
+fn pt_execute_run(cstate JsVal, call_signal JsVal) JsVal {
+    var ctx_js = pt_gp(cstate.share(), "ctx")
+    var args = pt_gp(cstate.share(), "args")
+    var exec = pt_gp(cstate.share(), "exec")
+    var runtime = pt_gp(cstate.share(), "runtime")
+
+    var v_threw = false
+    var v_err = JsVal.of_undefined()
+    var standing_policy = JsVal.of_undefined()
+    var perm = pt_gp(args.share(), "sandbox_permissions")
+    var just = pt_gp(args.share(), "justification")
+    var tmo = pt_gp(args.share(), "timeoutMs")
+    try {
+        validate_escalation_args(perm.share(), just.share())
+        if tmo.tag() != TAG_UNDEFINED && pt_gp(runtime.share(), "timeout").tag() == TAG_UNDEFINED {
+            throw_js_val(new_error_with_stack("timeoutMs is not available for this PTC runtime", ""))
+        }
+        if tmo.tag() != TAG_UNDEFINED && !pt_is_finite_pos(tmo.share()) {
+            throw_js_val(new_error_with_stack("invalid timeoutMs: expected a positive finite number", ""))
+        }
+        if pt_gp(runtime.share(), "sandboxMode").tag() != TAG_UNDEFINED {
+            standing_policy = pt_resolve_sandbox_policy(ctx_js.share(), exec.share())
+        }
+        if perm.tag() != TAG_UNDEFINED && just.tag() != TAG_UNDEFINED && standing_policy.tag() == TAG_UNDEFINED {
+            throw_js_val(new_error_with_stack("sandbox_permissions is not available for this PTC runtime", ""))
+        }
+    } catch m {
+        v_threw = true
+        v_err = take_thrown_val(m)
+    }
+    if v_threw {
+        return promise_reject(v_err)
+    }
+
+    var pstate = JsVal.of_object()
+    pt_copy_own_enum(pstate.share(), cstate)
+    pstate.set_str("callSignal", call_signal.share())
+    pstate.set_str("standingPolicy", standing_policy.share())
+    pstate.set_str("policy", standing_policy.share())
+
+    if perm.tag() != TAG_UNDEFINED && just.tag() != TAG_UNDEFINED {
+        var req = JsVal.of_object()
+        req.set_str("requestedMode", perm)
+        req.set_str("justification", just)
+        req.set_str("effectiveMode", pt_gp(standing_policy, "mode"))
+        req.set_str("subject", JsVal.of_str("program"))
+        var appr = JsVal.of_object()
+        appr.set_str("approver", pt_ctx_get(ctx_js, "approval"))
+        appr.set_str("agent", pt_gp(exec.share(), "agent"))
+        appr.set_str("callId", pt_gp(exec, "callId"))
+        appr.set_str("toolName", JsVal.of_str(TOOLS_RUN_CODE_NAME))
+        appr.set_str("signal", call_signal)
+        return promise_then(
+            approve_escalation(req, appr),
+            pt_mk_fn("afterApprove", "exec_after_approve", pstate),
+            JsVal.of_undefined()
+        )
+    }
+    return pt_after_policy(pstate)
+}
+
+fn pt_after_policy(pstate JsVal) JsVal {
+    var ctx_js = pt_gp(pstate.share(), "ctx")
+    var exec = pt_gp(pstate.share(), "exec")
+    var call_signal = pt_gp(pstate.share(), "callSignal")
+    var exec_wd = JsVal.of_object()
+    pt_copy_own_enum(exec_wd.share(), exec)
+    exec_wd.set_str("signal", call_signal)
+    return promise_then(
+        pt_resolve_working_directory(ctx_js, exec_wd.share(), pt_gp(exec_wd, "signal")),
+        pt_mk_fn("afterCwd", "exec_after_cwd", pstate),
+        JsVal.of_undefined()
+    )
+}
+
+fn pt_after_cwd(pstate JsVal, cwd JsVal) JsVal {
+    var call_signal = pt_gp(pstate.share(), "callSignal")
+    var ab_threw = false
+    var ab_err = JsVal.of_undefined()
+    try {
+        var throw_fn = pt_gp(call_signal.share(), "throwIfAborted")
+        if throw_fn.tag() == TAG_FUNC {
+            var _t = pt_call_0(throw_fn, call_signal.share())
+        }
+    } catch m {
+        ab_threw = true
+        ab_err = take_thrown_val(m)
+    }
+    if ab_threw {
+        return promise_reject(ab_err)
+    }
+
+    var ctx_js = pt_gp(pstate.share(), "ctx")
+    var tools = pt_gp(pstate.share(), "tools")
+    var logger = pt_gp(pstate.share(), "logger")
+    var executor = pt_gp(pstate.share(), "executor")
+    var exec = pt_gp(pstate.share(), "exec")
+    var args = pt_gp(pstate.share(), "args")
+    var runtime = pt_gp(pstate.share(), "runtime")
+    var standing_policy = pt_gp(pstate.share(), "standingPolicy")
+    var policy = pt_gp(pstate.share(), "policy")
+    var max_per_min = pt_gp(pstate.share(), "maxSubCallsPerMinute").as_int()
+    var max_parallel = pt_gp(pstate.share(), "maxParallel").as_int()
+    var state_owners = pt_gp(pstate, "stateOwners")
+
+    var run_controller = create_abort_controller()
+    var ob = JsVal.of_object()
+    ob.set_str("runController", run_controller.share())
+    ob.set_str("callSignal", call_signal.share())
+    var on_outer_abort = pt_mk_fn("onOuterAbort", "on_outer_abort", ob)
+    var add_l = pt_gp(call_signal.share(), "addEventListener")
+    if add_l.tag() == TAG_FUNC {
+        var opts = JsVal.of_object()
+        opts.set_str("once", JsVal.of_bool(true))
+        var _a = pt_call_3(add_l, call_signal.share(), JsVal.of_str("abort"), on_outer_abort.share(), opts)
+    }
+
+    var rstate = JsVal.of_object()
+    rstate.set_str("ctx", ctx_js)
+    rstate.set_str("tools", tools.share())
+    rstate.set_str("logger", logger)
+    rstate.set_str("executor", executor)
+    rstate.set_str("exec", exec.share())
+    rstate.set_str("runController", run_controller.share())
+    rstate.set_str("callSignal", call_signal.share())
+    rstate.set_str("onOuterAbort", on_outer_abort.share())
+    rstate.set_str("toolCallAttempts", JsVal.of_int(0))
+    rstate.set_str("maxSubCalls", JsVal.of_int(0))
+    rstate.set_str("maxSubCallsPerMinute", JsVal.of_int(max_per_min))
+    rstate.set_str("maxParallel", JsVal.of_int(max_parallel))
+    rstate.set_str("pendingQueue", JsVal.of_array())
+    rstate.set_str("inFlight", JsVal.of_array())
+    rstate.set_str("logWork", JsVal.of_array())
+    rstate.set_str("commitQueue", JsVal.of_array())
+    rstate.set_str("exclusiveActive", JsVal.of_bool(false))
+    rstate.set_str("driving", JsVal.of_bool(false))
+    rstate.set_str("driverRun", promise_resolve(JsVal.of_undefined()))
+    rstate.set_str("wake", JsVal.of_undefined())
+
+    // Build null-prototype `functions` namespace with enumerable bindings.
+    var functions = JsVal.of_object_null_proto()
+    var schemas_fn = pt_gp(tools.share(), "schemas")
+    var schemas = pt_call_2(schemas_fn, tools, pt_gp(exec.share(), "agent"), pt_gp(exec.share(), "toolSet"))
+    var si = 0
+    while si < schemas.arr_len() {
+        var sch = deep_freeze(schemas.arr_get(si))
+        var sname = pt_gp(sch.share(), "name").as_str()
+        var bs = JsVal.of_object()
+        bs.set_str("rstate", rstate.share())
+        bs.set_str("schema", sch)
+        var bfn = pt_mk_fn(sname.clone(), "binding_call", bs)
+        var _dp = define_data_descriptor(functions.share(), JsKey.str(sname), bfn, false, true, false)
+        si = si + 1
+    }
+
+    var run_p = JsVal.of_undefined()
+    var setup_threw = false
+    var setup_err = JsVal.of_undefined()
+    try {
+        var agent = pt_gp(exec.share(), "agent")
+        if agent.tag() != TAG_UNDEFINED {
+            var runtimes = pt_wmap_get(state_owners.share(), agent.share())
+            if runtimes.tag() == TAG_UNDEFINED {
+                runtimes = JsVal.of_array()
+                pt_wmap_set(state_owners, agent.share(), runtimes.share())
+            }
+            var provider = runtime.share()
+            var guard = 0
+            while guard < 64 {
+                var orig = proxy_get(provider.share(), JsKey.sym(sym_original()), provider.share())
+                if orig.tag() == TAG_UNDEFINED {
+                    guard = 64
+                } else {
+                    provider = orig
+                    guard = guard + 1
+                }
+            }
+            if !pt_arr_contains_same(runtimes.share(), provider.share()) {
+                var rbox = JsVal.of_object()
+                rbox.set_str("runtime", runtime.share())
+                rbox.set_str("agent", agent.share())
+                var agent_ctx = pt_gp(agent.share(), "ctx")
+                var _eff = Fiber.from_ctx(pt_ctx_of_js(agent_ctx)).effect(
+                    pt_mk_fn("ptcRetainedEnv", "retained_env_effect", rbox),
+                    "PTC retained environment"
+                )
+                runtimes.arr_push(provider)
+            }
+        }
+
+        var resolve_in = JsVal.of_object()
+        resolve_in.set_str("program", pt_gp(args.share(), "code"))
+        var has_same_mode = false
+        if agent.tag() != TAG_UNDEFINED {
+            var pm = JsVal.of_undefined()
+            var sm = JsVal.of_undefined()
+            if policy.tag() != TAG_UNDEFINED { pm = pt_gp(policy.share(), "mode") }
+            if standing_policy.tag() != TAG_UNDEFINED { sm = pt_gp(standing_policy, "mode") }
+            if pm.tag() == sm.tag() {
+                if pm.tag() == TAG_UNDEFINED {
+                    has_same_mode = true
+                } else if pm.tag() == TAG_STR && pm.as_str() == sm.as_str() {
+                    has_same_mode = true
+                }
+            }
+        }
+        if has_same_mode {
+            resolve_in.set_str("stateOwner", agent)
+        }
+        var binding_spec = JsVal.of_object()
+        binding_spec.set_str("global", JsVal.of_str("tools"))
+        binding_spec.set_str("functions", functions)
+        var err_cls = JsVal.of_object()
+        err_cls.set_str("name", JsVal.of_str("ToolCallError"))
+        err_cls.set_str("memberNameProperty", JsVal.of_str("toolName"))
+        binding_spec.set_str("errorClass", err_cls)
+        var bindings = JsVal.of_array()
+        bindings.arr_push(binding_spec)
+        resolve_in.set_str("bindings", bindings)
+        resolve_in.set_str("signal", pt_gp(run_controller.share(), "signal"))
+        if cwd.tag() != TAG_UNDEFINED {
+            resolve_in.set_str("cwd", cwd)
+        }
+        if policy.tag() != TAG_UNDEFINED {
+            resolve_in.set_str("sandboxPolicy", policy)
+        }
+        var tmo = pt_gp(args, "timeoutMs")
+        if tmo.tag() != TAG_UNDEFINED {
+            resolve_in.set_str("timeoutMs", tmo)
+        }
+
+        var resolve_fn = pt_gp(runtime.share(), "resolve")
+        var run_spec = pt_call_1(resolve_fn, runtime.share(), resolve_in)
+        var spec_tmo = pt_gp(run_spec.share(), "timeoutMs")
+        if spec_tmo.tag() == TAG_NULL {
+            rstate.set_str("maxSubCalls", JsVal.of_pos_inf())
+        } else {
+            var limit = pt_floor_int(pt_to_f64(spec_tmo) / 60000.0d * max_per_min.to(f64))
+            rstate.set_str("maxSubCalls", JsVal.of_int(limit))
+        }
+        var run_fn = pt_gp(runtime.share(), "run")
+        run_p = promise_resolve(pt_call_1(run_fn, runtime.share(), run_spec))
+    } catch m {
+        setup_threw = true
+        setup_err = take_thrown_val(m)
+    }
+
+    var fin_box = JsVal.of_object()
+    fin_box.set_str("rstate", rstate.share())
+    fin_box.set_str("runtime", runtime)
+    fin_box.set_str("exec", exec)
+    fin_box.set_str("callSignal", call_signal)
+    fin_box.set_str("onOuterAbort", on_outer_abort)
+
+    if setup_threw {
+        var ab_fn = pt_gp(run_controller.share(), "abort")
+        if ab_fn.tag() == TAG_FUNC {
+            var _a = pt_call_1(ab_fn, run_controller, JsVal.of_str("run_code settled"))
+        }
+        var rbox = JsVal.of_object()
+        rbox.set_str("finBox", fin_box)
+        rbox.set_str("err", setup_err)
+        return promise_then(
+            pt_drain_dispatches(rstate),
+            pt_mk_fn("afterDrainErr", "exec_rethrow_after_drain", rbox),
+            JsVal.of_undefined()
+        )
+    }
+
+    var settled_p = promise_then(
+        run_p,
+        pt_mk_fn("afterRunOk", "exec_after_run_ok", fin_box.share()),
+        pt_mk_fn("afterRunErr", "exec_after_run_err", fin_box)
+    )
+    return settled_p
+}
+
+fn pt_cleanup_outer_listener(fin_box JsVal) void {
+    var cs = pt_gp(fin_box.share(), "callSignal")
+    var cb = pt_gp(fin_box, "onOuterAbort")
+    var rm = pt_gp(cs.share(), "removeEventListener")
+    if rm.tag() == TAG_FUNC {
+        var _r = pt_call_2(rm, cs, JsVal.of_str("abort"), cb)
+    }
+}
+
+fn pt_single(key Str, val JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str(key, val)
+    return o
+}
+
+fn pt_dispatch(op Str, state JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "shape_log_default" {
+        return promise_resolve(state)
+    }
+    if op == "shape_log_err" {
+        var logger = pt_gp(state.share(), "logger")
+        var dispatch = pt_gp(state, "dispatch")
+        pt_warn_shape_log(logger, dispatch.share(), pt_arg(args, 0))
+        return pt_gp(dispatch, "content")
+    }
+    if op == "on_outer_abort" {
+        var rc = pt_gp(state.share(), "runController")
+        var cs = pt_gp(state, "callSignal")
+        var ab = pt_gp(rc.share(), "abort")
+        if ab.tag() == TAG_FUNC {
+            var _a = pt_call_1(ab, rc, pt_gp(cs, "reason"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "retained_env_effect" {
+        return pt_mk_fn("releaseRetained", "retained_env_release", state)
+    }
+    if op == "retained_env_release" {
+        var rt = pt_gp(state.share(), "runtime")
+        var ag = pt_gp(state, "agent")
+        var rel = pt_gp(rt.share(), "release")
+        return pt_call_1(rel, rt, ag)
+    }
+    if op == "drive_after_commit" {
+        var rstate = pt_gp(state.share(), "rstate")
+        var entry = pt_gp(state, "entry")
+        var m = pt_gp(entry, "mode")
+        if m.tag() == TAG_STR && m.as_str() == "exclusive" {
+            rstate.set_str("exclusiveActive", JsVal.of_bool(false))
+        }
+        pt_drive_step(rstate)
+        return JsVal.of_undefined()
+    }
+    if op == "drive_after_start" {
+        var rstate = pt_gp(state.share(), "rstate")
+        var entry = pt_gp(state, "entry")
+        var in_flight = pt_gp(rstate.share(), "inFlight")
+        var flight_raw = pt_gp(entry, "flight")
+        var tracked = JsVal.of_undefined()
+        var holder = JsVal.of_object()
+        holder.set_str("rstate", rstate.share())
+        holder.set_str("inFlight", in_flight.share())
+        holder.set_str("self", JsVal.of_undefined())
+        tracked = promise_then(
+            flight_raw,
+            pt_mk_fn("flightDoneOk", "flight_done", holder.share()),
+            pt_mk_fn("flightDoneErr", "flight_done", holder.share())
+        )
+        holder.set_str("self", tracked.share())
+        in_flight.arr_push(tracked)
+        pt_drive_step(rstate)
+        return JsVal.of_undefined()
+    }
+    if op == "drive_fail" {
+        var rstate = pt_gp(state, "rstate")
+        rstate.set_str("driving", JsVal.of_bool(false))
+        rstate.set_str("wake", JsVal.of_undefined())
+        var drej = pt_gp(rstate, "driverReject")
+        if drej.tag() == TAG_FUNC {
+            var _r = pt_call_1(drej, JsVal.of_undefined(), pt_arg(args, 0))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "flight_done" {
+        var in_flight = pt_gp(state.share(), "inFlight")
+        var self_p = pt_gp(state.share(), "self")
+        var rstate = pt_gp(state, "rstate")
+        pt_arr_remove_same(in_flight, self_p)
+        pt_wakeup(rstate)
+        return JsVal.of_undefined()
+    }
+    if op == "drive_wake" {
+        pt_drive_step(state)
+        return JsVal.of_undefined()
+    }
+    if op == "drain_log_loop" {
+        pt_drain_log_work(pt_gp(state.share(), "rstate"), pt_gp(state, "resolve"))
+        return JsVal.of_undefined()
+    }
+    if op == "binding_call" {
+        return pt_binding_call(state, pt_arg(args, 0))
+    }
+    if op == "binding_after_outcome" {
+        var rstate = pt_gp(state.share(), "rstate")
+        var name = pt_gp(state, "name").as_str()
+        var outcome = pt_arg(args, 0)
+        if pt_run_over(rstate.share()) {
+            var reason = pt_value_to_string(pt_gp(pt_gp(pt_gp(rstate, "runController"), "signal"), "reason"))
+            return promise_reject(new_error_with_stack("run_code run is over (" + reason + "); " + name + " result discarded", ""))
+        }
+        if pt_is_truthy(pt_gp(outcome.share(), "isError")) {
+            return promise_reject(new_error_with_stack(pt_gp(outcome, "message").as_str(), ""))
+        }
+        return pt_gp(outcome, "value")
+    }
+    if op == "entry_classify" {
+        var executor = pt_gp(pt_gp(state.share(), "rstate"), "executor")
+        var input = pt_gp(state, "input")
+        var em_fn = pt_gp(executor.share(), "executionMode")
+        var res = pt_call_1(em_fn, executor, input)
+        return pt_gp(res, "kind")
+    }
+    if op == "entry_abandon" {
+        var rstate = pt_gp(state.share(), "rstate")
+        var name = pt_gp(state.share(), "name").as_str()
+        var rej = pt_gp(state, "reject")
+        var reason = pt_value_to_string(pt_gp(pt_gp(pt_gp(rstate, "runController"), "signal"), "reason"))
+        var _r = pt_call_1(rej, JsVal.of_undefined(), new_error_with_stack("run_code run is over (" + reason + "); " + name + " tool call abandoned", ""))
+        return JsVal.of_undefined()
+    }
+    if op == "entry_start" {
+        var rstate = pt_gp(state.share(), "rstate")
+        var exec = pt_gp(state.share(), "exec")
+        var input = pt_gp(state.share(), "input")
+        var normalized = pt_gp(state.share(), "normalized")
+        var sub_call_id = pt_gp(state.share(), "subCallId").as_str()
+        var name = pt_gp(state.share(), "name").as_str()
+        var agent = pt_gp(exec.share(), "agent")
+        if agent.tag() != TAG_UNDEFINED {
+            var sess = pt_gp(agent, "session")
+            var ap_fn = pt_gp(sess.share(), "append")
+            var ev_data = JsVal.of_object()
+            ev_data.set_str("rootCallId", pt_gp(exec.share(), "rootCallId"))
+            ev_data.set_str("parentCallId", pt_gp(exec, "callId"))
+            ev_data.set_str("subCallId", JsVal.of_str(sub_call_id))
+            ev_data.set_str("name", JsVal.of_str(name))
+            ev_data.set_str("arguments", pt_gp(normalized, "logged"))
+            var _ap = pt_call_2(ap_fn, sess, JsVal.of_str("tool/ptc-dispatch-start"), ev_data)
+        }
+        var executor = pt_gp(rstate, "executor")
+        var prep_fn = pt_gp(executor.share(), "prepare")
+        return promise_then(
+            promise_resolve(pt_call_1(prep_fn, executor, input)),
+            pt_mk_fn("afterPrepare", "entry_after_prepare", state),
+            JsVal.of_undefined()
+        )
+    }
+    if op == "entry_after_prepare" {
+        var prepared = pt_arg(args, 0)
+        var entry = pt_gp(state.share(), "entry")
+        var kind = pt_gp(prepared.share(), "kind").as_str()
+        if kind == "dispatch" {
+            var executor = pt_gp(pt_gp(state.share(), "rstate"), "executor")
+            var disp_fn = pt_gp(executor.share(), "dispatch")
+            var pexec = pt_gp(prepared, "exec")
+            var pbox = JsVal.of_object()
+            pbox.set_str("estate", state)
+            pbox.set_str("pexec", pexec.share())
+            var flight = promise_then(
+                promise_resolve(pt_call_1(disp_fn, executor, pexec)),
+                pt_mk_fn("afterDispatch", "entry_after_dispatch", pbox),
+                JsVal.of_undefined()
+            )
+            entry.set_str("flight", flight)
+            return JsVal.of_undefined()
+        }
+        var parked = JsVal.of_object()
+        parked.set_str("kind", JsVal.of_str(kind))
+        parked.set_str("exec", pt_gp(prepared.share(), "exec"))
+        parked.set_str("result", pt_gp(prepared, "result"))
+        state.set_str("parked", parked)
+        entry.set_str("settled", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "entry_after_dispatch" {
+        var outcome = pt_arg(args, 0)
+        var estate = pt_gp(state.share(), "estate")
+        var entry = pt_gp(estate.share(), "entry")
+        var parked = JsVal.of_object()
+        parked.set_str("kind", pt_gp(outcome.share(), "kind"))
+        parked.set_str("exec", pt_gp(state, "pexec"))
+        parked.set_str("result", pt_gp(outcome, "result"))
+        estate.set_str("parked", parked)
+        entry.set_str("settled", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "entry_commit" {
+        var parked = pt_gp(state.share(), "parked")
+        if parked.tag() == TAG_UNDEFINED {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var executor = pt_gp(pt_gp(state.share(), "rstate"), "executor")
+        var comp_fn = pt_gp(executor.share(), "complete")
+        return promise_then(
+            promise_resolve(pt_call_2(comp_fn, executor, pt_gp(parked.share(), "exec"), parked)),
+            pt_mk_fn("afterComplete", "entry_after_complete", state),
+            JsVal.of_undefined()
+        )
+    }
+    if op == "entry_after_complete" {
+        var result = pt_arg(args, 0)
+        var exec = pt_gp(state.share(), "exec")
+        var rstate = pt_gp(state.share(), "rstate")
+        var is_err = pt_is_truthy(pt_gp(result.share(), "isError"))
+        if !is_err && pt_content_has_image(pt_gp(result.share(), "content")) {
+            var msg_in = JsVal.of_object()
+            msg_in.set_str("content", pt_gp(result.share(), "content"))
+            msg_in.set_str("source", pt_single("kind", JsVal.of_str("ptc-mode")))
+            var def_fn = pt_gp(exec.share(), "deferContext")
+            var _d1 = pt_call_1(def_fn, exec.share(), create_user_message(msg_in))
+        }
+        var add_ctxs = pt_gp(result.share(), "additionalContexts")
+        if pt_is_arr(add_ctxs.share()) {
+            var i = 0
+            while i < add_ctxs.arr_len() {
+                var def_fn2 = pt_gp(exec.share(), "deferContext")
+                var _d2 = pt_call_1(def_fn2, exec.share(), add_ctxs.arr_get(i))
+                i = i + 1
+            }
+        }
+        if pt_is_truthy(pt_gp(result.share(), "concludesTurn")) {
+            var ct_fn = pt_gp(exec.share(), "concludeTurn")
+            var _ct = pt_call_0(ct_fn, exec)
+        }
+        pt_settle_entry(state, result)
+        var log_work = pt_gp(rstate.share(), "logWork")
+        var max_parallel = pt_gp(rstate.share(), "maxParallel").as_int()
+        if log_work.arr_len() > max_parallel {
+            var lpb = JsVal.of_object()
+            lpb.set_str("logWork", log_work.share())
+            lpb.set_str("maxParallel", JsVal.of_int(max_parallel))
+            return promise_then(ptc_promise_race(log_work), pt_mk_fn("logBp", "log_backpressure", lpb), JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "log_backpressure" {
+        var log_work = pt_gp(state.share(), "logWork")
+        var max_parallel = pt_gp(state.share(), "maxParallel").as_int()
+        if log_work.arr_len() > max_parallel {
+            return promise_then(ptc_promise_race(log_work), pt_mk_fn("logBp", "log_backpressure", state), JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "log_append_dispatch" {
+        var logged = pt_arg(args, 0)
+        var exec = pt_gp(state.share(), "exec")
+        var agent = pt_gp(state.share(), "agent")
+        var sub_call_id = pt_gp(state.share(), "subCallId").as_str()
+        var name = pt_gp(state.share(), "name").as_str()
+        var logged_args = pt_gp(state.share(), "loggedArgs")
+        var result = pt_gp(state.share(), "result")
+        var is_err = pt_is_truthy(pt_gp(state, "isError"))
+
+        var ev_data = JsVal.of_object()
+        ev_data.set_str("rootCallId", pt_gp(exec.share(), "rootCallId"))
+        ev_data.set_str("parentCallId", pt_gp(exec, "callId"))
+        ev_data.set_str("subCallId", JsVal.of_str(sub_call_id))
+        ev_data.set_str("name", JsVal.of_str(name))
+        ev_data.set_str("arguments", logged_args)
+        ev_data.set_str("isError", JsVal.of_bool(is_err))
+        var err_obj = pt_gp(result.share(), "error")
+        if err_obj.tag() != TAG_UNDEFINED {
+            var info = pt_gp(err_obj, "info")
+            if info.tag() != TAG_UNDEFINED {
+                ev_data.set_str("error", info)
+            }
+        }
+        ev_data.set_str("content", logged)
+        var meta = pt_gp(result, "meta")
+        if meta.tag() != TAG_UNDEFINED {
+            ev_data.set_str("meta", meta)
+        }
+        var sess = pt_gp(agent, "session")
+        var ap_fn = pt_gp(sess.share(), "append")
+        var _ap = pt_call_2(ap_fn, sess, JsVal.of_str("tool/ptc-dispatch"), ev_data)
+        return JsVal.of_undefined()
+    }
+    if op == "log_task_done" {
+        var lw = pt_gp(state.share(), "logWork")
+        var tref = pt_gp(state, "taskRef")
+        pt_arr_remove_same(lw, tref)
+        return JsVal.of_undefined()
+    }
+    if op == "exec_after_approve" {
+        var approved = pt_arg(args, 0)
+        var np = JsVal.of_object()
+        pt_copy_own_enum(np.share(), pt_gp(state.share(), "standingPolicy"))
+        np.set_str("mode", approved)
+        state.set_str("policy", np)
+        return pt_after_policy(state)
+    }
+    if op == "exec_after_cwd" {
+        return pt_after_cwd(state, pt_arg(args, 0))
+    }
+    if op == "exec_rethrow_after_drain" {
+        var fin_box = pt_gp(state.share(), "finBox")
+        pt_cleanup_outer_listener(fin_box)
+        return promise_reject(pt_gp(state, "err"))
+    }
+    if op == "exec_after_run_ok" {
+        var result = pt_arg(args, 0)
+        var rstate = pt_gp(state.share(), "rstate")
+        var rc = pt_gp(rstate.share(), "runController")
+        var ab = pt_gp(rc.share(), "abort")
+        if ab.tag() == TAG_FUNC {
+            var _a = pt_call_1(ab, rc, JsVal.of_str("run_code settled"))
+        }
+        var w = JsVal.of_object()
+        w.set_str("finBox", state)
+        w.set_str("result", result)
+        return promise_then(
+            pt_drain_dispatches(rstate),
+            pt_mk_fn("afterDrainOk", "exec_after_drain_ok", w),
+            JsVal.of_undefined()
+        )
+    }
+    if op == "exec_after_run_err" {
+        var err = pt_arg(args, 0)
+        var rstate = pt_gp(state.share(), "rstate")
+        var rc = pt_gp(rstate.share(), "runController")
+        var ab = pt_gp(rc.share(), "abort")
+        if ab.tag() == TAG_FUNC {
+            var _a = pt_call_1(ab, rc, JsVal.of_str("run_code settled"))
+        }
+        var w = JsVal.of_object()
+        w.set_str("finBox", state)
+        w.set_str("err", err)
+        return promise_then(
+            pt_drain_dispatches(rstate),
+            pt_mk_fn("afterDrainErr", "exec_after_drain_err", w),
+            JsVal.of_undefined()
+        )
+    }
+    if op == "exec_after_drain_ok" {
+        var fin_box = pt_gp(state.share(), "finBox")
+        var result = pt_gp(state, "result")
+        pt_cleanup_outer_listener(fin_box.share())
+        return pt_finish_run_result(fin_box, result)
+    }
+    if op == "exec_after_drain_err" {
+        var fin_box = pt_gp(state.share(), "finBox")
+        pt_cleanup_outer_listener(fin_box)
+        return promise_reject(pt_gp(state, "err"))
+    }
+    if op == "output_render" {
+        var value = pt_arg(args, 1)
+        var rendered = ""
+        var rv = pt_gp(value.share(), "result")
+        if rv.tag() != TAG_UNDEFINED {
+            rendered = pt_render_value(rv)
+        }
+        var logs_joined = ""
+        var logs = pt_gp(value.share(), "logs")
+        if pt_is_arr(logs.share()) {
+            var i = 0
+            while i < logs.arr_len() {
+                if i > 0 { logs_joined = logs_joined + "\n" }
+                logs_joined = logs_joined + logs.arr_get(i).as_str()
+                i = i + 1
+            }
+        }
+        var parts = List<Str>.new()
+        if logs_joined.len() > 0 {
+            parts.push(logs_joined.move)
+        }
+        if rendered.len() > 0 {
+            parts.push(rendered.move)
+        }
+        var sbx = pt_gp(value, "sandbox")
+        if sbx.tag() != TAG_UNDEFINED {
+            var enf = pt_gp(sbx.share(), "enforcement")
+            if enf.tag() == TAG_STR && enf.as_str() == "partial" {
+                parts.push("File sandbox enforcement is partial on this host.")
+            }
+            if pt_is_truthy(pt_gp(sbx.share(), "denied")) {
+                var rt = pt_ctx_get(state, "ptcRuntime")
+                var rmode = JsVal.of_undefined()
+                if rt.tag() != TAG_UNDEFINED {
+                    rmode = pt_gp(rt, "sandboxMode")
+                }
+                parts.push("The " + pt_gp(sbx, "mode").as_str() + " file sandbox denied an operation." + pt_escalation_guidance(rmode))
+            }
+        }
+        var text = "(run_code completed with no output)"
+        if parts.len() > 0 {
+            text = ""
+            var pi = 0
+            while pi < parts.len() {
+                if pi > 0 { text = text + "\n" }
+                text = text + parts.get(pi).clone()
+                pi = pi + 1
+            }
+        }
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(text))
+        var out = JsVal.of_array()
+        out.arr_push(blk)
+        return out
+    }
+    if op == "tool_execute" {
+        var call_args = pt_arg(args, 0)
+        var exec = pt_arg(args, 1)
+        var desc_v = pt_gp(call_args.share(), "description")
+        if desc_v.tag() != TAG_STR || pt_trim(desc_v.as_str()).len() == 0 {
+            return promise_reject(new_error_with_stack("invalid description: expected a non-empty string", ""))
+        }
+        var ctx_js = pt_gp(state.share(), "ctx")
+        var runtime = JsVal.of_undefined()
+        var rt_threw = false
+        var rt_err = JsVal.of_undefined()
+        try {
+            runtime = require_ptc_runtime_js(ctx_js.share())
+        } catch m {
+            rt_threw = true
+            rt_err = take_thrown_val(m)
+        }
+        if rt_threw {
+            return promise_reject(rt_err)
+        }
+        var cstate = JsVal.of_object()
+        pt_copy_own_enum(cstate.share(), state)
+        cstate.set_str("args", call_args)
+        cstate.set_str("exec", exec.share())
+        cstate.set_str("runtime", runtime.share())
+
+        var agent = pt_gp(exec.share(), "agent")
+        var sm = pt_gp(runtime.share(), "sandboxMode")
+        var rs = pt_is_truthy(pt_gp(runtime.share(), "retainsState"))
+        if agent.tag() == TAG_UNDEFINED || (sm.tag() == TAG_UNDEFINED && !rs) {
+            return pt_execute_run(cstate, pt_gp(exec, "signal"))
+        }
+        var calls = pt_gp(state, "calls")
+        var run_fn = pt_gp(calls.share(), "run")
+        var sid = pt_gp(pt_gp(agent, "session"), "id")
+        var sig = pt_gp(exec.share(), "signal")
+        var mbox = JsVal.of_object()
+        mbox.set_str("ctx", ctx_js)
+        mbox.set_str("exec", exec)
+        mbox.set_str("runtime", runtime)
+        return pt_call_4(
+            run_fn,
+            calls,
+            sid,
+            sig,
+            pt_mk_fn("readMode", "tool_read_mode", mbox),
+            pt_mk_fn("runBody", "tool_run_body", cstate)
+        )
+    }
+    if op == "tool_read_mode" {
+        var rt = pt_gp(state.share(), "runtime")
+        if pt_gp(rt, "sandboxMode").tag() == TAG_UNDEFINED {
+            return JsVal.of_undefined()
+        }
+        var pol = pt_resolve_sandbox_policy(pt_gp(state.share(), "ctx"), pt_gp(state, "exec"))
+        return pt_gp(pol, "mode")
+    }
+    if op == "tool_run_body" {
+        return pt_execute_run(state, pt_arg(args, 0))
+    }
+    if op == "tool_present_call" {
+        var cargs = pt_arg(args, 0)
+        var out = JsVal.of_object()
+        out.set_str("card", JsVal.of_str("generic"))
+        out.set_str("title", pt_gp(cargs.share(), "description"))
+        out.set_str("kind", JsVal.of_str("execute"))
+        out.set_str("rawInput", pt_gp(cargs, "code"))
+        return out
+    }
+    return JsVal.of_undefined()
+}
+
+type PtcCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pt_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PtcCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+type RunCodeDefProxy as JsProxyHandler {
+    pub ctx_js JsVal
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if prop.kind == 0 {
+            if prop.str_key == "description" {
+                return pt_dynamic_description(.ctx_js.share())
+            }
+            if prop.str_key == "parameters" {
+                return pt_dynamic_parameters(.ctx_js.share())
+            }
+        }
+        return proxy_get(target, prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        return proxy_set(target, prop, value, receiver)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return proxy_apply(target, this_arg, args)
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var c JsProxyHandler = RunCodeDefProxy { ctx_js: .ctx_js.share() }
+        return c
+    }
+}
+
+fn pt_build_output_schema() JsVal {
+    var logs_items = JsVal.of_object()
+    logs_items.set_str("type", JsVal.of_str("string"))
+    var logs_prop = JsVal.of_object()
+    logs_prop.set_str("type", JsVal.of_str("array"))
+    logs_prop.set_str("required", JsVal.of_bool(true))
+    logs_prop.set_str("items", logs_items)
+
+    var mode_enum = JsVal.of_array()
+    mode_enum.arr_push(JsVal.of_str("read-only"))
+    mode_enum.arr_push(JsVal.of_str("workspace-write"))
+    mode_enum.arr_push(JsVal.of_str("danger-full-access"))
+    var mode_prop = JsVal.of_object()
+    mode_prop.set_str("type", JsVal.of_str("string"))
+    mode_prop.set_str("required", JsVal.of_bool(true))
+    mode_prop.set_str("enum", mode_enum)
+
+    var denied_prop = JsVal.of_object()
+    denied_prop.set_str("type", JsVal.of_str("boolean"))
+    denied_prop.set_str("required", JsVal.of_bool(true))
+
+    var enf_enum = JsVal.of_array()
+    enf_enum.arr_push(JsVal.of_str("full"))
+    enf_enum.arr_push(JsVal.of_str("partial"))
+    var enf_prop = JsVal.of_object()
+    enf_prop.set_str("type", JsVal.of_str("string"))
+    enf_prop.set_str("enum", enf_enum)
+
+    var sbx_props = JsVal.of_object()
+    sbx_props.set_str("mode", mode_prop)
+    sbx_props.set_str("denied", denied_prop)
+    sbx_props.set_str("enforcement", enf_prop)
+
+    var sbx_prop = JsVal.of_object()
+    sbx_prop.set_str("type", JsVal.of_str("object"))
+    sbx_prop.set_str("additionalProperties", JsVal.of_bool(false))
+    sbx_prop.set_str("properties", sbx_props)
+
+    var props = JsVal.of_object()
+    props.set_str("logs", logs_prop)
+    props.set_str("result", pt_single("type", JsVal.of_str("json")))
+    props.set_str("sandbox", sbx_prop)
+
+    var schema = JsVal.of_object()
+    schema.set_str("type", JsVal.of_str("object"))
+    schema.set_str("additionalProperties", JsVal.of_bool(false))
+    schema.set_str("properties", props)
+    return schema
+}
+
+/// Build the reserved `run_code` transport outside registered capabilities (`createRunCodeTool`).
+pub fn create_run_code_tool(ctx Context, executor JsVal, config JsVal, calls JsVal) JsVal {
+    var ctx_js = ctx.js_val.share()
+    var tools = pt_gp(ctx_js.share(), "tools")
+    var logger = pt_gp(ctx_js.share(), "logger")
+    var max_per_min = pt_gp(config.share(), "maxSubCallsPerMinute").as_int()
+    var max_parallel = pt_gp(config, "maxParallelSubCalls").as_int()
+
+    var ts_flavor = pt_typescript_flavor()
+    var params = JsVal.of_object()
+    var code_p = JsVal.of_object()
+    code_p.set_str("type", JsVal.of_str("string"))
+    code_p.set_str("required", JsVal.of_bool(true))
+    code_p.set_str("description", pt_gp(ts_flavor.share(), "codeDescription"))
+    params.set_str("code", code_p)
+
+    var desc_p = JsVal.of_object()
+    desc_p.set_str("type", JsVal.of_str("string"))
+    desc_p.set_str("required", JsVal.of_bool(true))
+    desc_p.set_str("description", JsVal.of_str(RUN_CODE_DESCRIPTION_PARAM_DESCRIPTION))
+    params.set_str("description", desc_p)
+    pt_copy_own_enum(params.share(), pt_run_code_controls())
+
+    var output = JsVal.of_object()
+    output.set_str("schema", pt_build_output_schema())
+    output.set_str("render", pt_mk_fn("render", "output_render", ctx_js.share()))
+
+    var tstate = JsVal.of_object()
+    tstate.set_str("ctx", ctx_js.share())
+    tstate.set_str("tools", tools)
+    tstate.set_str("logger", logger)
+    tstate.set_str("executor", executor)
+    tstate.set_str("calls", calls)
+    tstate.set_str("maxSubCallsPerMinute", JsVal.of_int(max_per_min))
+    tstate.set_str("maxParallel", JsVal.of_int(max_parallel))
+    tstate.set_str("stateOwners", JsVal.of_array())
+
+    var def_in = JsVal.of_object()
+    def_in.set_str("name", JsVal.of_str(TOOLS_RUN_CODE_NAME))
+    def_in.set_str("description", pt_gp(ts_flavor, "description"))
+    def_in.set_str("parameters", params)
+    def_in.set_str("output", output)
+    def_in.set_str("execute", pt_mk_fn("execute", "tool_execute", tstate))
+    def_in.set_str("presentCall", pt_mk_fn("presentCall", "tool_present_call", JsVal.of_undefined()))
+
+    var base_def = define_tool(def_in)
+    var handler JsProxyHandler = RunCodeDefProxy { ctx_js: ctx_js }
+    return create_proxy(base_def, handler)
+}

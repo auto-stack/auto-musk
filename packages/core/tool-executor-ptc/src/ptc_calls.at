@@ -1,0 +1,733 @@
+// Pure Auto `@deepseek-ai/dsh-tool-executor-ptc/ptc-calls` mirrored from
+// `packages/core/tool-executor-ptc/src/ptc-calls.ts`
+// (blob c06eb0e67d3e183aea8db6bb7d353a72c42c4a12) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.EventsService
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_timeout.index.abort_signal_any
+use dsh_timeout.index.create_abort_controller
+use dsh_tools.pipeline.tool_error_message
+use errors.new_code_run_failed_error
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+const FN_REGULAR int = 0
+const FN_CLASS int = 5
+
+var _ptc_calls_proto_box List<JsVal> = List<JsVal>.new()
+var _ptc_calls_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn pc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pc_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pc_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn pc_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pc_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn pc_ctx_root_id(ctx_js JsVal) int {
+    var refl = pc_gp(ctx_js, "reflect")
+    if is_nullable(refl) {
+        return 0
+    }
+    var rid = pc_gp(refl, "_root_id")
+    if rid.tag() == 3 {
+        return rid.as_int()
+    }
+    return 0
+}
+
+fn pc_ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: pc_ctx_root_id(ctx_js)
+    }
+}
+
+fn pc_str_in_keys(keys List<Str>, key Str) bool {
+    var n = keys.len()
+    var i = 0
+    while i < n {
+        if keys.get(i).clone() == key {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn pc_map_get(map_obj JsVal, key Str) JsVal {
+    var keys = map_obj.own_enumerable_string_keys()
+    if !pc_str_in_keys(keys, key.clone()) {
+        return JsVal.of_undefined()
+    }
+    return map_obj.get_str(key)
+}
+
+fn pc_map_set(map_obj JsVal, key Str, val JsVal) void {
+    map_obj.set_str(key, val)
+}
+
+fn pc_map_delete(map_obj JsVal, key Str) void {
+    var keys = map_obj.own_enumerable_string_keys()
+    if !pc_str_in_keys(keys, key.clone()) {
+        return
+    }
+    var _ok bool = map_obj.delete_own(JsKey.str(key))
+}
+
+fn pc_arr_remove_same(arr JsVal, target JsVal) void {
+    var n = arr.arr_len()
+    var next = JsVal.of_array()
+    var i = 0
+    while i < n {
+        var item = arr.arr_get(i)
+        if item.raw != target.raw {
+            next.arr_push(item)
+        }
+        i = i + 1
+    }
+    // Replace contents in place so references stay valid.
+    var m = arr.arr_len()
+    while m > 0 {
+        arr.arr_splice_remove_one(m - 1)
+        m = m - 1
+    }
+    var j = 0
+    while j < next.arr_len() {
+        arr.arr_push(next.arr_get(j))
+        j = j + 1
+    }
+}
+
+fn pc_abort_controller(ctrl JsVal, reason JsVal) void {
+    var ab = pc_gp(ctrl.share(), "abort")
+    if ab.tag() == TAG_FUNC {
+        var _r = pc_call_1(ab, ctrl, reason)
+    }
+}
+
+fn pc_signal_aborted(sig JsVal) bool {
+    return pc_is_truthy(pc_gp(sig, "aborted"))
+}
+
+fn pc_mk_fn(name Str, op Str, state JsVal) JsVal {
+    var cb JsCallable = PtcCallsCb { op: op, state: state }
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Pure Auto `Promise.allSettled` helper shared across `tool-executor-ptc`.
+pub fn ptc_promise_all_settled(items JsVal) JsVal {
+    var n = items.arr_len()
+    if n == 0 {
+        return promise_resolve(JsVal.of_array())
+    }
+    var d = promise_with_resolvers()
+    var results = JsVal.of_array()
+    var i = 0
+    while i < n {
+        results.arr_push(JsVal.of_undefined())
+        i = i + 1
+    }
+    var st = JsVal.of_object()
+    st.set_str("remaining", JsVal.of_int(n))
+    st.set_str("results", results)
+    st.set_str("resolve", pc_gp(d.share(), "resolve"))
+
+    i = 0
+    while i < n {
+        var entry = JsVal.of_object()
+        entry.set_str("st", st.share())
+        entry.set_str("idx", JsVal.of_int(i))
+        var on_ok = pc_mk_fn("settledOk", "all_settled_ok", entry.share())
+        var on_err = pc_mk_fn("settledErr", "all_settled_err", entry)
+        var _p = promise_then(promise_resolve(items.arr_get(i)), on_ok, on_err)
+        i = i + 1
+    }
+    return pc_gp(d, "promise")
+}
+
+/// Pure Auto `Promise.race` helper shared across `tool-executor-ptc`.
+pub fn ptc_promise_race(items JsVal) JsVal {
+    var d = promise_with_resolvers()
+    var res_fn = pc_gp(d.share(), "resolve")
+    var rej_fn = pc_gp(d.share(), "reject")
+    var n = items.arr_len()
+    var i = 0
+    while i < n {
+        var _p = promise_then(promise_resolve(items.arr_get(i)), res_fn.share(), rej_fn.share())
+        i = i + 1
+    }
+    return pc_gp(d, "promise")
+}
+
+fn pc_all_settled_settle(entry JsVal, status Str, val JsVal) JsVal {
+    var st = pc_gp(entry.share(), "st")
+    var idx = pc_gp(entry, "idx").as_int()
+    var results = pc_gp(st.share(), "results")
+    var rec = JsVal.of_object()
+    rec.set_str("status", JsVal.of_str(status.clone()))
+    if status == "fulfilled" {
+        rec.set_str("value", val)
+    } else {
+        rec.set_str("reason", val)
+    }
+    results.arr_set(idx, rec)
+    var rem = pc_gp(st.share(), "remaining").as_int() - 1
+    st.set_str("remaining", JsVal.of_int(rem))
+    if rem == 0 {
+        var res_fn = pc_gp(st, "resolve")
+        var _r = pc_call_1(res_fn, JsVal.of_undefined(), results)
+    }
+    return JsVal.of_undefined()
+}
+
+fn pc_collect_all_calls(calls_map JsVal) JsVal {
+    var out = JsVal.of_array()
+    var keys = calls_map.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var bucket = calls_map.get_str(keys.get(i).clone())
+        var j = 0
+        while j < bucket.arr_len() {
+            out.arr_push(bucket.arr_get(j))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn pc_collect_all_reset_dones(resets_map JsVal) JsVal {
+    var out = JsVal.of_array()
+    var keys = resets_map.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var reset_rec = resets_map.get_str(keys.get(i).clone())
+        out.arr_push(pc_gp(reset_rec, "done"))
+        i = i + 1
+    }
+    return out
+}
+
+fn pc_run_admit(st JsVal, session_id Str, signal JsVal, mode_fn JsVal, run_fn JsVal, resolve_fn JsVal, reject_fn JsVal) void {
+    // Check resets first.
+    var resets = pc_gp(st.share(), "resets")
+    var reset = pc_map_get(resets, session_id.clone())
+    if reset.tag() != TAG_UNDEFINED {
+        var w = JsVal.of_object()
+        w.set_str("st", st)
+        w.set_str("sessionId", JsVal.of_str(session_id))
+        w.set_str("signal", signal)
+        w.set_str("modeFn", mode_fn)
+        w.set_str("runFn", run_fn)
+        w.set_str("resolve", resolve_fn)
+        w.set_str("reject", reject_fn)
+        var _p = promise_then(
+            pc_gp(reset, "done"),
+            pc_mk_fn("afterResetOk", "run_after_reset_ok", w.share()),
+            pc_mk_fn("afterResetErr", "run_after_reset_err", w)
+        )
+        return
+    }
+
+    // Check aborted pending calls for this session.
+    var calls_map = pc_gp(st.share(), "calls")
+    var bucket = pc_map_get(calls_map.share(), session_id.clone())
+    var pending_dones = JsVal.of_array()
+    if bucket.tag() != TAG_UNDEFINED {
+        var i = 0
+        while i < bucket.arr_len() {
+            var call_rec = bucket.arr_get(i)
+            if pc_signal_aborted(pc_gp(call_rec.share(), "signal")) {
+                pending_dones.arr_push(pc_gp(call_rec, "done"))
+            }
+            i = i + 1
+        }
+    }
+    if pending_dones.arr_len() > 0 {
+        var w2 = JsVal.of_object()
+        w2.set_str("st", st)
+        w2.set_str("sessionId", JsVal.of_str(session_id))
+        w2.set_str("signal", signal)
+        w2.set_str("modeFn", mode_fn)
+        w2.set_str("runFn", run_fn)
+        w2.set_str("resolve", resolve_fn)
+        w2.set_str("reject", reject_fn)
+        var _p2 = promise_then(
+            promise_all(pending_dones),
+            pc_mk_fn("afterPending", "run_after_pending", w2.share()),
+            pc_mk_fn("afterPendingErr", "run_after_pending_err", w2)
+        )
+        return
+    }
+
+    // signal.throwIfAborted()
+    var ab_threw = false
+    var ab_err = JsVal.of_undefined()
+    try {
+        var throw_fn = pc_gp(signal.share(), "throwIfAborted")
+        if throw_fn.tag() == TAG_FUNC {
+            var _t = pc_call_0(throw_fn, signal.share())
+        }
+    } catch m {
+        ab_threw = true
+        ab_err = take_thrown_val(m)
+    }
+    if ab_threw {
+        var _rej = pc_call_1(reject_fn, JsVal.of_undefined(), ab_err)
+        return
+    }
+
+    if pc_is_truthy(pc_gp(st.share(), "disposed")) {
+        var _rej2 = pc_call_1(reject_fn, JsVal.of_undefined(), new_error_with_stack("PTC tool executor disposed", ""))
+        return
+    }
+
+    // Evaluate mode() after preceding cleanup.
+    var mode_val = JsVal.of_undefined()
+    var mode_threw = false
+    var mode_err = JsVal.of_undefined()
+    try {
+        if mode_fn.tag() == TAG_FUNC {
+            mode_val = pc_call_0(mode_fn, JsVal.of_undefined())
+        }
+    } catch m {
+        mode_threw = true
+        mode_err = take_thrown_val(m)
+    }
+    if mode_threw {
+        var _rej3 = pc_call_1(reject_fn, JsVal.of_undefined(), mode_err)
+        return
+    }
+
+    var controller = create_abort_controller()
+    var done_res = promise_with_resolvers()
+    var sigs = List<JsVal>.new()
+    sigs.push(signal.move)
+    sigs.push(pc_gp(controller.share(), "signal"))
+    var current_signal = abort_signal_any(sigs)
+
+    var call_rec = JsVal.of_object()
+    call_rec.set_str("mode", mode_val)
+    call_rec.set_str("controller", controller)
+    call_rec.set_str("signal", current_signal.share())
+    call_rec.set_str("done", pc_gp(done_res.share(), "promise"))
+
+    var cur_bucket = pc_map_get(calls_map.share(), session_id.clone())
+    if cur_bucket.tag() == TAG_UNDEFINED {
+        cur_bucket = JsVal.of_array()
+        pc_map_set(calls_map, session_id.clone(), cur_bucket.share())
+    }
+    cur_bucket.arr_push(call_rec.share())
+
+    var run_promise = JsVal.of_undefined()
+    var run_threw = false
+    var run_err = JsVal.of_undefined()
+    try {
+        run_promise = promise_resolve(pc_call_1(run_fn, JsVal.of_undefined(), current_signal))
+    } catch m {
+        run_threw = true
+        run_err = take_thrown_val(m)
+    }
+
+    var fin = JsVal.of_object()
+    fin.set_str("st", st)
+    fin.set_str("sessionId", JsVal.of_str(session_id))
+    fin.set_str("call", call_rec)
+    fin.set_str("doneResolve", pc_gp(done_res, "resolve"))
+    fin.set_str("resolve", resolve_fn)
+    fin.set_str("reject", reject_fn)
+
+    if run_threw {
+        var _f = pc_run_finalize(fin, false, run_err)
+        return
+    }
+    var _p3 = promise_then(
+        run_promise,
+        pc_mk_fn("runOk", "run_fin_ok", fin.share()),
+        pc_mk_fn("runErr", "run_fin_err", fin)
+    )
+}
+
+fn pc_run_finalize(fin JsVal, ok bool, val JsVal) JsVal {
+    var st = pc_gp(fin.share(), "st")
+    var session_id = pc_gp(fin.share(), "sessionId").as_str()
+    var call_rec = pc_gp(fin.share(), "call")
+    var done_resolve = pc_gp(fin.share(), "doneResolve")
+    var resolve_fn = pc_gp(fin.share(), "resolve")
+    var reject_fn = pc_gp(fin, "reject")
+
+    var calls_map = pc_gp(st, "calls")
+    var bucket = pc_map_get(calls_map.share(), session_id.clone())
+    if bucket.tag() != TAG_UNDEFINED {
+        pc_arr_remove_same(bucket.share(), call_rec)
+        if bucket.arr_len() == 0 {
+            pc_map_delete(calls_map, session_id)
+        }
+    }
+    var _dr = pc_call_1(done_resolve, JsVal.of_undefined(), JsVal.of_undefined())
+    if ok {
+        var _r = pc_call_1(resolve_fn, JsVal.of_undefined(), val)
+    } else {
+        var _j = pc_call_1(reject_fn, JsVal.of_undefined(), val)
+    }
+    return JsVal.of_undefined()
+}
+
+fn pc_run_impl(st JsVal, session_id Str, signal JsVal, mode_fn JsVal, run_fn JsVal) JsVal {
+    var d = promise_with_resolvers()
+    var resolve_fn = pc_gp(d.share(), "resolve")
+    var reject_fn = pc_gp(d.share(), "reject")
+    pc_run_admit(st, session_id, signal, mode_fn, run_fn, resolve_fn, reject_fn)
+    return pc_gp(d, "promise")
+}
+
+fn pc_reset_impl(st JsVal, session_id Str, release_fn JsVal, notify_fn JsVal) JsVal {
+    if pc_is_truthy(pc_gp(st.share(), "disposed")) {
+        return promise_reject(new_error_with_stack("PTC tool executor disposed", ""))
+    }
+    var resets = pc_gp(st.share(), "resets")
+    var previous = pc_map_get(resets.share(), session_id.clone())
+    if previous.tag() != TAG_UNDEFINED && !pc_is_truthy(pc_gp(previous.share(), "settled")) {
+        return pc_gp(previous, "done")
+    }
+
+    var d = promise_with_resolvers()
+    var done_promise = pc_gp(d.share(), "promise")
+    var reset_rec = JsVal.of_object()
+    reset_rec.set_str("done", done_promise.share())
+    reset_rec.set_str("settled", JsVal.of_bool(false))
+    pc_map_set(resets, session_id.clone(), reset_rec.share())
+
+    // Snapshot and abort all active calls for this session.
+    var calls_map = pc_gp(st.share(), "calls")
+    var bucket = pc_map_get(calls_map, session_id.clone())
+    var waiters = JsVal.of_array()
+    var rel_p = promise_then(promise_resolve(JsVal.of_undefined()), release_fn, JsVal.of_undefined())
+    waiters.arr_push(rel_p)
+    if bucket.tag() != TAG_UNDEFINED {
+        var snap = JsVal.of_array()
+        var i = 0
+        while i < bucket.arr_len() {
+            snap.arr_push(bucket.arr_get(i))
+            i = i + 1
+        }
+        i = 0
+        while i < snap.arr_len() {
+            var call_rec = snap.arr_get(i)
+            pc_abort_controller(pc_gp(call_rec.share(), "controller"), new_error_with_stack("PTC environment reset", ""))
+            waiters.arr_push(pc_gp(call_rec, "done"))
+            i = i + 1
+        }
+    }
+
+    var rs = JsVal.of_object()
+    rs.set_str("st", st)
+    rs.set_str("sessionId", JsVal.of_str(session_id))
+    rs.set_str("reset", reset_rec)
+    rs.set_str("notify", notify_fn)
+    rs.set_str("resolve", pc_gp(d.share(), "resolve"))
+    rs.set_str("reject", pc_gp(d, "reject"))
+
+    var all_p = ptc_promise_all_settled(waiters)
+    var after_p = promise_then(all_p, pc_mk_fn("resetCheck", "reset_check", rs.share()), JsVal.of_undefined())
+    var _end_p = promise_then(
+        after_p,
+        pc_mk_fn("resetOk", "reset_ok", rs.share()),
+        pc_mk_fn("resetErr", "reset_err", rs)
+    )
+    return done_promise
+}
+
+fn pc_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "all_settled_ok" {
+        return pc_all_settled_settle(state, "fulfilled", pc_arg(args, 0))
+    }
+    if op == "all_settled_err" {
+        return pc_all_settled_settle(state, "rejected", pc_arg(args, 0))
+    }
+    if op == "on_session_event" {
+        var session = pc_arg(args, 0)
+        var event = pc_arg(args, 1)
+        if pc_gp(event.share(), "type").tag() != TAG_STR || pc_gp(event.share(), "type").as_str() != "sandbox/mode" {
+            return JsVal.of_undefined()
+        }
+        var sid = pc_gp(session, "id").as_str()
+        var next_mode_v = pc_gp(pc_gp(event, "data"), "mode")
+        var next_mode = ""
+        if next_mode_v.tag() == TAG_STR {
+            next_mode = next_mode_v.as_str()
+        }
+        var calls_map = pc_gp(state, "calls")
+        var bucket = pc_map_get(calls_map, sid)
+        if bucket.tag() != TAG_UNDEFINED {
+            var i = 0
+            while i < bucket.arr_len() {
+                var call_rec = bucket.arr_get(i)
+                var cm = pc_gp(call_rec.share(), "mode")
+                if cm.tag() != TAG_UNDEFINED {
+                    var cm_str = ""
+                    if cm.tag() == TAG_STR {
+                        cm_str = cm.as_str()
+                    }
+                    if cm_str != next_mode {
+                        pc_abort_controller(pc_gp(call_rec, "controller"), new_error_with_stack("sandbox mode changed", ""))
+                    }
+                }
+                i = i + 1
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "effect_register" {
+        return pc_mk_fn("disposePtcCalls", "effect_dispose", state)
+    }
+    if op == "effect_dispose" {
+        state.set_str("disposed", JsVal.of_bool(true))
+        var all_calls = pc_collect_all_calls(pc_gp(state.share(), "calls"))
+        var waiters = JsVal.of_array()
+        var i = 0
+        while i < all_calls.arr_len() {
+            var call_rec = all_calls.arr_get(i)
+            pc_abort_controller(pc_gp(call_rec.share(), "controller"), new_error_with_stack("PTC tool executor disposed", ""))
+            waiters.arr_push(pc_gp(call_rec, "done"))
+            i = i + 1
+        }
+        var reset_dones = pc_collect_all_reset_dones(pc_gp(state, "resets"))
+        var j = 0
+        while j < reset_dones.arr_len() {
+            waiters.arr_push(reset_dones.arr_get(j))
+            j = j + 1
+        }
+        return ptc_promise_all_settled(waiters)
+    }
+    if op == "run_after_reset_ok" {
+        pc_run_admit(
+            pc_gp(state.share(), "st"),
+            pc_gp(state.share(), "sessionId").as_str(),
+            pc_gp(state.share(), "signal"),
+            pc_gp(state.share(), "modeFn"),
+            pc_gp(state.share(), "runFn"),
+            pc_gp(state.share(), "resolve"),
+            pc_gp(state, "reject")
+        )
+        return JsVal.of_undefined()
+    }
+    if op == "run_after_reset_err" {
+        var err = pc_arg(args, 0)
+        var msg = "Program environment unavailable: " + tool_error_message(err) + ". Ask the host to reset it before running more code."
+        var rej = pc_gp(state, "reject")
+        var _r = pc_call_1(rej, JsVal.of_undefined(), new_code_run_failed_error(msg))
+        return JsVal.of_undefined()
+    }
+    if op == "run_after_pending" {
+        pc_run_admit(
+            pc_gp(state.share(), "st"),
+            pc_gp(state.share(), "sessionId").as_str(),
+            pc_gp(state.share(), "signal"),
+            pc_gp(state.share(), "modeFn"),
+            pc_gp(state.share(), "runFn"),
+            pc_gp(state.share(), "resolve"),
+            pc_gp(state, "reject")
+        )
+        return JsVal.of_undefined()
+    }
+    if op == "run_after_pending_err" {
+        var rej = pc_gp(state, "reject")
+        var _r = pc_call_1(rej, JsVal.of_undefined(), pc_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "run_fin_ok" {
+        return pc_run_finalize(state, true, pc_arg(args, 0))
+    }
+    if op == "run_fin_err" {
+        return pc_run_finalize(state, false, pc_arg(args, 0))
+    }
+    if op == "reset_check" {
+        var results = pc_arg(args, 0)
+        var i = 0
+        while i < results.arr_len() {
+            var item = results.arr_get(i)
+            var status = pc_gp(item.share(), "status")
+            if status.tag() == TAG_STR && status.as_str() == "rejected" {
+                return promise_reject(pc_gp(item, "reason"))
+            }
+            i = i + 1
+        }
+        var notify_fn = pc_gp(state, "notify")
+        if notify_fn.tag() == TAG_FUNC {
+            var n_threw = false
+            var n_err = JsVal.of_undefined()
+            try {
+                var _n = pc_call_0(notify_fn, JsVal.of_undefined())
+            } catch m {
+                n_threw = true
+                n_err = take_thrown_val(m)
+            }
+            if n_threw {
+                return promise_reject(n_err)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "reset_ok" {
+        var st = pc_gp(state.share(), "st")
+        var sid = pc_gp(state.share(), "sessionId").as_str()
+        var reset_rec = pc_gp(state.share(), "reset")
+        var resolve_fn = pc_gp(state, "resolve")
+        reset_rec.set_str("settled", JsVal.of_bool(true))
+        pc_map_delete(pc_gp(st, "resets"), sid)
+        var _r = pc_call_1(resolve_fn, JsVal.of_undefined(), JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "reset_err" {
+        var reset_rec = pc_gp(state.share(), "reset")
+        var reject_fn = pc_gp(state, "reject")
+        reset_rec.set_str("settled", JsVal.of_bool(true))
+        // Intentionally retain failed reset entry in `resets` until a later reset succeeds.
+        var _j = pc_call_1(reject_fn, JsVal.of_undefined(), pc_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "ctor" {
+        var ctx_js = pc_arg(args, 0)
+        var target = this_arg
+        if target.tag() != TAG_OBJECT {
+            target = JsVal.of_object_with_proto(js_ptc_calls_proto())
+        }
+        return pc_init_instance(target, ctx_js)
+    }
+    var self_st = pc_gp(this_arg, "_pc_state")
+    if op == "method_run" {
+        var sid = pc_arg(args, 0).as_str()
+        return pc_run_impl(self_st, sid, pc_arg(args, 1), pc_arg(args, 2), pc_arg(args, 3))
+    }
+    if op == "method_reset" {
+        var sid = pc_arg(args, 0).as_str()
+        return pc_reset_impl(self_st, sid, pc_arg(args, 1), pc_arg(args, 2))
+    }
+    return JsVal.of_undefined()
+}
+
+type PtcCallsCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pc_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PtcCallsCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn pc_init_instance(inst JsVal, ctx_js JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("calls", JsVal.of_object_null_proto())
+    st.set_str("resets", JsVal.of_object_null_proto())
+    st.set_str("disposed", JsVal.of_bool(false))
+    var _dp = define_data_descriptor(inst.share(), JsKey.str("_pc_state"), st.share(), true, false, true)
+
+    var ev_opts = JsVal.of_object()
+    ev_opts.set_str("global", JsVal.of_bool(true))
+    var _unsub = EventsService.from_ctx(pc_ctx_of_js(ctx_js.share())).on(
+        JsVal.of_str("session/event"),
+        pc_mk_fn("onSessionEvent", "on_session_event", st.share()),
+        ev_opts
+    )
+    var _eff = Fiber.from_ctx(pc_ctx_of_js(ctx_js)).effect(
+        pc_mk_fn("ptcCallsEffect", "effect_register", st),
+        "PTC calls"
+    )
+    return inst
+}
+
+pub fn js_ptc_calls_proto() JsVal {
+    if _ptc_calls_proto_box.len() == 0 {
+        var p = JsVal.of_object()
+        p.set_str("run", pc_mk_fn("run", "method_run", JsVal.of_undefined()))
+        p.set_str("reset", pc_mk_fn("reset", "method_reset", JsVal.of_undefined()))
+        _ptc_calls_proto_box.push(p.move)
+    }
+    return _ptc_calls_proto_box.get(0).share()
+}
+
+pub fn js_ptc_calls_ctor() JsVal {
+    if _ptc_calls_ctor_box.len() == 0 {
+        var cb JsCallable = PtcCallsCb { op: "ctor", state: JsVal.of_undefined() }
+        var ctor = register_js_function("PtcCalls", FN_CLASS, true, JsVal.of_undefined(), cb)
+        var proto = js_ptc_calls_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), proto.share(), false, false, false)
+        var _dc = define_data_descriptor(proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        _ptc_calls_ctor_box.push(ctor.move)
+    }
+    return _ptc_calls_ctor_box.get(0).share()
+}
+
+/// Serializes recovery with complete calls, including their nested-tool cleanup (`PtcCalls`).
+pub type PtcCalls {
+    pub js_val JsVal
+
+    static fn create(ctx Context) PtcCalls {
+        var inst = JsVal.of_object_with_proto(js_ptc_calls_proto())
+        var ctx_js = ctx.js_val.share()
+        var res = pc_init_instance(inst, ctx_js)
+        return PtcCalls { js_val: res }
+    }
+
+    static fn ctor_js() JsVal {
+        return js_ptc_calls_ctor()
+    }
+
+    fn run(session_id Str, signal JsVal, mode_fn JsVal, run_fn JsVal) JsVal {
+        var st = pc_gp(.js_val.share(), "_pc_state")
+        return pc_run_impl(st, session_id, signal, mode_fn, run_fn)
+    }
+
+    fn reset(session_id Str, release_fn JsVal, notify_fn JsVal) JsVal {
+        var st = pc_gp(.js_val.share(), "_pc_state")
+        return pc_reset_impl(st, session_id, release_fn, notify_fn)
+    }
+}
