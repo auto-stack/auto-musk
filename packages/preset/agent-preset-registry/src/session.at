@@ -1,0 +1,119 @@
+// Pure Auto `@deepseek-ai/dsh-agent-preset-registry/session` mirrored from
+// `packages/preset/agent-preset-registry/src/session.ts`
+// (blob fd920bd7c771785b3365c57ec796e3ea1bfbbb55) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn ss_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ss_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ss_is_valid_preset_state(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_STR || t == TAG_NULL
+}
+
+fn ss_dispatch(op Str, _this JsVal, args List<JsVal>) JsVal {
+    if op == "schema_parse" {
+        var v = ss_arg(args, 0)
+        if !ss_is_valid_preset_state(v.share()) {
+            throw_js_val(new_error_with_stack("Invalid input: expected string or null", ""))
+            return JsVal.of_undefined()
+        }
+        return v
+    }
+    if op == "schema_safe_parse" {
+        var v = ss_arg(args, 0)
+        var out = JsVal.of_object()
+        if ss_is_valid_preset_state(v.share()) {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+            return out
+        }
+        out.set_str("success", JsVal.of_bool(false))
+        out.set_str("error", new_error_with_stack("Invalid input: expected string or null", ""))
+        return out
+    }
+    if op == "proj_init" {
+        var header = ss_arg(args, 0)
+        var ap = ss_gp(header, "agentPreset")
+        if ap.tag() == TAG_STR {
+            return ap
+        }
+        return JsVal.of_null()
+    }
+    if op == "proj_apply" {
+        var state = ss_arg(args, 0)
+        var ev = ss_arg(args, 1)
+        var et = ss_gp(ev.share(), "type")
+        if et.tag() == TAG_STR && et.as_str() == "agent-preset/selected" {
+            return ss_gp(ss_gp(ev, "data"), "agentPreset")
+        }
+        return state
+    }
+    if op == "wire_view" {
+        return ss_arg(args, 0)
+    }
+    return JsVal.of_undefined()
+}
+
+type SessionProjCb as JsCallable {
+    pub op Str
+    pub pad int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ss_dispatch(.op.clone(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SessionProjCb { op: .op.clone(), pad: .pad }
+        return c
+    }
+}
+
+fn ss_mk_fn(name Str, op Str) JsVal {
+    var cb JsCallable = SessionProjCb { op: op, pad: 0 }
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Current Session preset, initialized from its header and advanced by selection events
+/// (`agentPresetProjectionDefinition`).
+pub fn agent_preset_projection_definition() JsVal {
+    var schema = JsVal.of_object()
+    schema.set_str("parse", ss_mk_fn("parse", "schema_parse"))
+    schema.set_str("safeParse", ss_mk_fn("safeParse", "schema_safe_parse"))
+
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", schema.share())
+    wire.set_str("view", ss_mk_fn("view", "wire_view"))
+
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("agentPreset"))
+    def.set_str("stateSchema", schema)
+    def.set_str("init", ss_mk_fn("init", "proj_init"))
+    def.set_str("apply", ss_mk_fn("apply", "proj_apply"))
+    def.set_str("wire", wire)
+    def.set_str("stateVersion", JsVal.of_int(1))
+    return def
+}

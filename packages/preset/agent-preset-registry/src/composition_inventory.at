@@ -1,0 +1,298 @@
+// Pure Auto `@deepseek-ai/dsh-agent-preset-registry/composition-inventory` mirrored from
+// `packages/preset/agent-preset-registry/src/composition-inventory.ts`
+// (blob fdeac70a3c2093e7bed2ff390286a6a565aaec3b) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.FiberState
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.sym_iterator
+use cordis.index.take_thrown_val
+use loader.index.is_js_expr
+use definition.entry_list_problem
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+
+/// Effective enablement of one composition row (`CompositionRowEnablement`).
+pub type CompositionRowEnablement {
+    pub js_val JsVal
+}
+
+/// Evaluate one `!!js` disabled expression (`DisabledExpressionEvaluator`).
+pub type DisabledExpressionEvaluator {
+    pub js_val JsVal
+}
+
+/// One plugin row a preset composition names (`AgentPresetCompositionRow`).
+pub type AgentPresetCompositionRow {
+    pub js_val JsVal
+}
+
+/// One preset's roster identity beside its composition rows (`AgentPresetComposition`).
+pub type AgentPresetComposition {
+    pub js_val JsVal
+}
+
+/// Active module references and isolation diagnostics for one retained preset revision (`AgentPresetInspection`).
+pub type AgentPresetInspection {
+    pub js_val JsVal
+}
+
+fn ci_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ci_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn ci_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn ci_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn ci_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn ci_id_of(v JsVal) int {
+    var wk = v.weak_identity_key()
+    if wk > 0 {
+        return wk
+    }
+    var cid = v.container_id()
+    if cid >= 0 {
+        return cid + 1
+    }
+    return -1
+}
+
+fn ci_same_obj(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == TAG_UNDEFINED && tb == TAG_UNDEFINED { return true }
+    if ta == TAG_NULL && tb == TAG_NULL { return true }
+    if a.raw == b.raw { return true }
+    var ia = ci_id_of(a)
+    var ib = ci_id_of(b)
+    return ia > 0 && ia == ib
+}
+
+fn ci_entries_array(tree JsVal) JsVal {
+    var entries_fn = ci_gp(tree.share(), "entries")
+    if entries_fn.tag() != TAG_FUNC {
+        return JsVal.of_array()
+    }
+    var res = ci_call_0(entries_fn, tree)
+    if ci_is_arr(res.share()) {
+        return res
+    }
+    var out = JsVal.of_array()
+    var iter_fn = proxy_get(res.share(), JsKey.sym(sym_iterator()), res.share())
+    if iter_fn.tag() != TAG_FUNC {
+        return out
+    }
+    var it = ci_call_0(iter_fn, res)
+    var next_fn = ci_gp(it.share(), "next")
+    if next_fn.tag() != TAG_FUNC {
+        return out
+    }
+    var guard = 0
+    while guard < 100000 {
+        var step = ci_call_0(next_fn.share(), it.share())
+        if ci_is_truthy(ci_gp(step.share(), "done")) {
+            return out
+        }
+        out.arr_push(ci_gp(step, "value"))
+        guard = guard + 1
+    }
+    return out
+}
+
+/// Read active module references without exposing Loader entries (`activeCompositionModules`).
+pub fn active_composition_modules(tree JsVal) JsVal {
+    var modules = JsVal.of_array()
+    var entries = ci_entries_array(tree.share())
+    var active_state = FiberState.ACTIVE()
+    var n = entries.arr_len()
+    var i = 0
+    while i < n {
+        var entry = entries.arr_get(i)
+        var opts = ci_gp(entry.share(), "options")
+        var is_grp = ci_is_truthy(ci_gp(opts.share(), "group"))
+        var is_dis = ci_is_truthy(ci_gp(entry.share(), "disabled"))
+        var fib = ci_gp(entry.share(), "fiber")
+        var is_active = false
+        if !is_nullable(fib) {
+            var st = ci_gp(fib, "state")
+            if st.tag() == TAG_INT && st.as_int() == active_state {
+                is_active = true
+            }
+        }
+        if !is_grp && !is_dis && is_active {
+            var owner_tree = ci_gp(ci_gp(entry, "parent"), "tree")
+            var base_url = ci_gp(ci_gp(owner_tree.share(), "ctx"), "baseUrl")
+            var rec = JsVal.of_object()
+            rec.set_str("moduleName", ci_gp(opts, "name"))
+            if base_url.tag() != TAG_UNDEFINED {
+                rec.set_str("baseUrl", base_url)
+            }
+            rec.set_str("useHostBase", JsVal.of_bool(ci_same_obj(owner_tree, tree.share())))
+            modules.arr_push(rec)
+        }
+        i = i + 1
+    }
+    return modules
+}
+
+// State encoding: 0 = false, 1 = true, 2 = "conditional".
+fn ci_disabled_contribution(value JsVal, eval_fn JsVal) int {
+    if is_js_expr(value.share()) {
+        var expr = ci_gp(value, "__jsExpr")
+        var threw = false
+        var res = JsVal.of_undefined()
+        try {
+            res = ci_call_1(eval_fn, JsVal.of_undefined(), expr)
+        } catch m {
+            var _e = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            return 2
+        }
+        if ci_is_truthy(res) {
+            return 1
+        }
+        return 0
+    }
+    if ci_is_truthy(value) {
+        return 1
+    }
+    return 0
+}
+
+fn ci_combine_disabled(outer int, own int) int {
+    if outer == 1 || own == 1 {
+        return 1
+    }
+    if outer == 2 || own == 2 {
+        return 2
+    }
+    return 0
+}
+
+fn ci_flatten_rows(rows JsVal, outer_disabled int, eval_fn JsVal, found JsVal) void {
+    var n = rows.arr_len()
+    var i = 0
+    while i < n {
+        var row = rows.arr_get(i)
+        var raw_dis = ci_gp(row.share(), "disabled")
+        var own_dis = ci_disabled_contribution(raw_dis.share(), eval_fn.share())
+        var disabled = ci_combine_disabled(outer_disabled, own_dis)
+        var grp_v = ci_gp(row.share(), "group")
+        if grp_v.tag() == 2 && grp_v.as_bool() {
+            ci_flatten_rows(ci_gp(row, "config"), disabled, eval_fn.share(), found.share())
+        } else {
+            var rec = JsVal.of_object()
+            var id_v = ci_gp(row.share(), "id")
+            if id_v.tag() == TAG_STR && id_v.as_str() != "" {
+                rec.set_str("entryId", id_v)
+            } else {
+                rec.set_str("entryId", JsVal.of_null())
+            }
+            rec.set_str("moduleName", ci_gp(row, "name"))
+            if disabled == 1 {
+                rec.set_str("enabled", JsVal.of_bool(false))
+            } else if disabled == 2 {
+                rec.set_str("enabled", JsVal.of_str("conditional"))
+            } else {
+                rec.set_str("enabled", JsVal.of_bool(true))
+            }
+            if is_js_expr(raw_dis.share()) {
+                rec.set_str("condition", ci_gp(raw_dis, "__jsExpr"))
+            }
+            found.arr_push(rec)
+        }
+        i = i + 1
+    }
+}
+
+/// Flatten declared child plugins for diagnostics before a successful activation (`definitionComposition`).
+pub fn definition_composition(rows JsVal, eval_fn JsVal) JsVal {
+    var problem = entry_list_problem(rows.share(), "")
+    if problem.tag() != TAG_UNDEFINED {
+        var br = JsVal.of_object()
+        br.set_str("broken", problem)
+        return br
+    }
+    var found = JsVal.of_array()
+    ci_flatten_rows(rows, 0, eval_fn, found.share())
+    var out = JsVal.of_object()
+    out.set_str("rows", found)
+    return out
+}
+
+/// Plugin rows of one live standing composition, in Loader-entry order (`mountedCompositionRows`).
+pub fn mounted_composition_rows(tree JsVal) JsVal {
+    var found = JsVal.of_array()
+    var owner = ci_gp(ci_gp(ci_gp(tree.share(), "ctx"), "fiber"), "entry")
+    var prefix = ""
+    if !is_nullable(owner) {
+        var oid = ci_gp(owner, "id")
+        if oid.tag() == TAG_STR {
+            prefix = oid.as_str() + ":"
+        }
+    }
+    var plen = prefix.len()
+    var entries = ci_entries_array(tree)
+    var n = entries.arr_len()
+    var i = 0
+    while i < n {
+        var entry = entries.arr_get(i)
+        var opts = ci_gp(entry.share(), "options")
+        if !ci_is_truthy(ci_gp(opts.share(), "group")) {
+            var eid = ci_gp(entry.share(), "id").as_str()
+            var stripped = eid.clone()
+            if plen > 0 {
+                if eid.len() >= plen {
+                    stripped = eid.slice(plen, eid.len()).to(Str)
+                } else {
+                    stripped = ""
+                }
+            }
+            var rec = JsVal.of_object()
+            rec.set_str("entryId", JsVal.of_str(stripped))
+            rec.set_str("moduleName", ci_gp(opts.share(), "name"))
+            rec.set_str("enabled", JsVal.of_bool(!ci_is_truthy(ci_gp(entry.share(), "disabled"))))
+            var raw_dis = ci_gp(opts, "disabled")
+            if is_js_expr(raw_dis.share()) {
+                rec.set_str("condition", ci_gp(raw_dis, "__jsExpr"))
+            }
+            var fib = ci_gp(entry, "fiber")
+            if !is_nullable(fib) {
+                rec.set_str("fiberState", ci_gp(fib, "state"))
+            }
+            found.arr_push(rec)
+        }
+        i = i + 1
+    }
+    return found
+}
