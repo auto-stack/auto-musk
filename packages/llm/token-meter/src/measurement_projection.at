@@ -1,0 +1,359 @@
+// Pure Auto `@deepseek-ai/dsh-token-meter/measurement-projection` mirrored from
+// `packages/llm/token-meter/src/measurement-projection.ts`
+// (blob 84d76dd2cf7c4f271ab1698b05ee280ec6e315d7) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm.index.BlockAssembler
+use dsh_llm.index.assemble_assistant_stream
+use dsh_session.index.canonical_header
+use dsh_session.index.derive_event_message
+use dsh_session.index.session_seq
+use estimate.ROLE_OVERHEAD
+use estimate.estimate_content
+use estimate.estimate_message
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+fn mp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn mp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn mp_has_own(obj JsVal, key Str) bool {
+    if is_nullable(obj) || obj.tag() != TAG_OBJECT {
+        return false
+    }
+    return obj.find_own_entry_slot(JsKey.str(key)) >= 0
+}
+
+fn mp_is_num(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        return f == f
+    }
+    return false
+}
+
+fn mp_parse_seq(v JsVal) JsVal {
+    var t = v.tag()
+    if t != TAG_INT && t != TAG_FLOAT {
+        return JsVal.of_undefined()
+    }
+    var ok = true
+    var out = JsVal.of_undefined()
+    try {
+        out = session_seq(v)
+    } catch m {
+        var _e = take_thrown_val(m)
+        ok = false
+    }
+    if !ok {
+        return JsVal.of_undefined()
+    }
+    return out
+}
+
+fn mp_is_valid_usage(v JsVal) bool {
+    if v.tag() != TAG_OBJECT {
+        return false
+    }
+    if !(mp_has_own(v.share(), "inputTokens")) || !(mp_is_num(mp_gp(v.share(), "inputTokens"))) {
+        return false
+    }
+    if !(mp_has_own(v.share(), "outputTokens")) || !(mp_is_num(mp_gp(v.share(), "outputTokens"))) {
+        return false
+    }
+    var opt_keys = List<Str>.new()
+    opt_keys.push("totalTokens")
+    opt_keys.push("cacheReadTokens")
+    opt_keys.push("cacheWriteTokens")
+    opt_keys.push("reasoningTokens")
+    var i = 0
+    while i < opt_keys.len() {
+        var k = opt_keys.get(i).clone()
+        if mp_has_own(v.share(), k.clone()) {
+            var ov = mp_gp(v.share(), k)
+            if ov.tag() != TAG_UNDEFINED && !(mp_is_num(ov)) {
+                return false
+            }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn mp_parse_state(v JsVal) JsVal {
+    if v.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var ks = v.own_enumerable_string_keys()
+    if ks.len() != 4 {
+        return JsVal.of_undefined()
+    }
+    if !(mp_has_own(v.share(), "headerSeq")) || !(mp_has_own(v.share(), "stepStart")) || !(mp_has_own(v.share(), "anchor")) || !(mp_has_own(v.share(), "invalidSeq")) {
+        return JsVal.of_undefined()
+    }
+    var hs_raw = mp_gp(v.share(), "headerSeq")
+    var hs = JsVal.of_null()
+    if hs_raw.tag() != TAG_NULL {
+        hs = mp_parse_seq(hs_raw)
+        if hs.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+    }
+    var ss_raw = mp_gp(v.share(), "stepStart")
+    var ss = JsVal.of_null()
+    if ss_raw.tag() != TAG_NULL {
+        if ss_raw.tag() != TAG_OBJECT || ss_raw.own_enumerable_string_keys().len() != 2 {
+            return JsVal.of_undefined()
+        }
+        var tv = mp_gp(ss_raw.share(), "turn")
+        var sv = mp_gp(ss_raw, "step")
+        if !(mp_is_num(tv.share())) || !(mp_is_num(sv.share())) { return JsVal.of_undefined() }
+        ss = JsVal.of_object()
+        ss.set_str("turn", tv)
+        ss.set_str("step", sv)
+    }
+    var an_raw = mp_gp(v.share(), "anchor")
+    var an = JsVal.of_null()
+    if an_raw.tag() != TAG_NULL {
+        if an_raw.tag() != TAG_OBJECT || an_raw.own_enumerable_string_keys().len() != 3 {
+            return JsVal.of_undefined()
+        }
+        var ahs_raw = mp_gp(an_raw.share(), "headerSeq")
+        var ahs = JsVal.of_null()
+        if ahs_raw.tag() != TAG_NULL {
+            ahs = mp_parse_seq(ahs_raw)
+            if ahs.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+        }
+        var at_v = mp_gp(an_raw.share(), "assistantTokens")
+        if !(mp_is_num(at_v.share())) { return JsVal.of_undefined() }
+        var au_raw = mp_gp(an_raw, "usage")
+        if au_raw.tag() != TAG_NULL && !(mp_is_valid_usage(au_raw.share())) {
+            return JsVal.of_undefined()
+        }
+        an = JsVal.of_object()
+        an.set_str("headerSeq", ahs)
+        an.set_str("assistantTokens", at_v)
+        an.set_str("usage", au_raw)
+    }
+    var is_raw = mp_gp(v, "invalidSeq")
+    var iseq = JsVal.of_null()
+    if is_raw.tag() != TAG_NULL {
+        iseq = mp_parse_seq(is_raw)
+        if iseq.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+    }
+    var out = JsVal.of_object()
+    out.set_str("headerSeq", hs)
+    out.set_str("stepStart", ss)
+    out.set_str("anchor", an)
+    out.set_str("invalidSeq", iseq)
+    return out
+}
+
+fn mp_init_state() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("headerSeq", JsVal.of_null())
+    s.set_str("stepStart", JsVal.of_null())
+    s.set_str("anchor", JsVal.of_null())
+    s.set_str("invalidSeq", JsVal.of_null())
+    return s
+}
+
+fn mp_clone_state(s JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("headerSeq", mp_gp(s.share(), "headerSeq"))
+    out.set_str("stepStart", mp_gp(s.share(), "stepStart"))
+    out.set_str("anchor", mp_gp(s.share(), "anchor"))
+    out.set_str("invalidSeq", mp_gp(s, "invalidSeq"))
+    return out
+}
+
+/// Advance one measurement prefix without mutating `state` (`advanceMeasurement`).
+pub fn advance_measurement(state JsVal, event JsVal) JsVal {
+    var ev_type = mp_gp(event.share(), "type")
+    if ev_type.tag() != TAG_STR {
+        return state
+    }
+    var et = ev_type.as_str()
+    var seq = mp_gp(event.share(), "seq")
+    var data = mp_gp(event.share(), "data")
+    if et == "request/header" {
+        var _ch = canonical_header(mp_gp(data, "header"))
+        var next = mp_clone_state(state)
+        next.set_str("headerSeq", seq)
+        return next
+    }
+    if et == "step/start" {
+        var cur = mp_gp(state.share(), "stepStart")
+        if cur.tag() != TAG_NULL {
+            throw_js_val(new_error_with_stack(
+                "token meter: step/start at seq " + seq.as_int().to(Str) + " arrived before turn " + mp_gp(cur.share(), "turn").as_int().to(Str) + "/step " + mp_gp(cur, "step").as_int().to(Str) + " ended",
+                ""
+            ))
+            return JsVal.of_undefined()
+        }
+        var ss = JsVal.of_object()
+        ss.set_str("turn", mp_gp(data.share(), "turn"))
+        ss.set_str("step", mp_gp(data, "step"))
+        var next = mp_clone_state(state)
+        next.set_str("stepStart", ss)
+        return next
+    }
+    if et == "step/end" {
+        var cur = mp_gp(state.share(), "stepStart")
+        var dt = mp_gp(data.share(), "turn").as_int()
+        var ds = mp_gp(data, "step").as_int()
+        if cur.tag() == TAG_NULL || mp_gp(cur.share(), "turn").as_int() != dt || mp_gp(cur, "step").as_int() != ds {
+            throw_js_val(new_error_with_stack(
+                "token meter: step/end at seq " + seq.as_int().to(Str) + " has no matching step/start event",
+                ""
+            ))
+            return JsVal.of_undefined()
+        }
+        var next = mp_clone_state(state)
+        next.set_str("stepStart", JsVal.of_null())
+        return next
+    }
+    if et == "assistant/message" {
+        var cur = mp_gp(state.share(), "stepStart")
+        var dt = mp_gp(data.share(), "turn").as_int()
+        var ds = mp_gp(data.share(), "step").as_int()
+        if cur.tag() == TAG_NULL || mp_gp(cur.share(), "turn").as_int() != dt || mp_gp(cur, "step").as_int() != ds {
+            throw_js_val(new_error_with_stack(
+                "token meter: assistant/message at seq " + seq.as_int().to(Str) + " has no matching step/start event",
+                ""
+            ))
+            return JsVal.of_undefined()
+        }
+        var assistant_tokens = 0
+        var usage_val = JsVal.of_null()
+        var d_usage = mp_gp(data.share(), "usage")
+        var hs = mp_gp(state.share(), "headerSeq")
+        if d_usage.tag() != TAG_UNDEFINED && hs.tag() != TAG_NULL {
+            var blocks = assemble_assistant_stream(mp_gp(data, "stream"), BlockAssembler.new()).blocks()
+            if blocks.arr_len() > 0 {
+                assistant_tokens = estimate_content(blocks) + ROLE_OVERHEAD
+            }
+            usage_val = d_usage
+        } else {
+            var msg = derive_event_message(event, JsVal.of_undefined())
+            if !(is_nullable(msg.share())) {
+                assistant_tokens = estimate_message(msg)
+            }
+        }
+        var an = JsVal.of_object()
+        an.set_str("headerSeq", hs)
+        an.set_str("assistantTokens", JsVal.of_int(assistant_tokens))
+        an.set_str("usage", usage_val)
+        var next = mp_clone_state(state)
+        next.set_str("anchor", an)
+        return next
+    }
+    return state
+}
+
+fn mp_dispatch(op Str, _st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "state_parse" {
+        var v = mp_parse_state(mp_arg(args, 0))
+        if v.tag() == TAG_UNDEFINED {
+            throw_js_val(new_error_with_stack("Invalid tokenMeasurement projection state", ""))
+        }
+        return v
+    }
+    if op == "state_safe_parse" {
+        var v = mp_parse_state(mp_arg(args, 0))
+        var out = JsVal.of_object()
+        if v.tag() != TAG_UNDEFINED {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+        } else {
+            out.set_str("success", JsVal.of_bool(false))
+            var err = JsVal.of_object()
+            err.set_str("message", JsVal.of_str("Invalid tokenMeasurement projection state"))
+            out.set_str("error", err)
+        }
+        return out
+    }
+    if op == "proj_init" {
+        return mp_init_state()
+    }
+    if op == "proj_apply" {
+        var state = mp_arg(args, 0)
+        var event = mp_arg(args, 1)
+        if mp_gp(state.share(), "invalidSeq").tag() != TAG_NULL {
+            return state
+        }
+        var failed = false
+        var res = JsVal.of_undefined()
+        try {
+            res = advance_measurement(state.share(), event.share())
+        } catch m {
+            var _e = take_thrown_val(m)
+            failed = true
+        }
+        if failed {
+            var next = mp_clone_state(state)
+            next.set_str("invalidSeq", mp_gp(event, "seq"))
+            return next
+        }
+        return res
+    }
+    return JsVal.of_undefined()
+}
+
+type MpCb as JsCallable {
+    pub op Str
+    pub pad int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return mp_dispatch(.op.clone(), JsVal.of_undefined(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MpCb { op: .op.clone(), pad: .pad }
+        return c
+    }
+}
+
+fn mp_mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), MpCb { op: op, pad: 0 })
+}
+
+/// Build `measurementProjectionDefinition` (`key: 'tokenMeasurement'`, `stateVersion: 2`).
+pub fn measurement_projection_definition() JsVal {
+    var schema = JsVal.of_object()
+    schema.set_str("parse", mp_mk_cb("state_parse"))
+    schema.set_str("safeParse", mp_mk_cb("state_safe_parse"))
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("tokenMeasurement"))
+    def.set_str("stateVersion", JsVal.of_int(2))
+    def.set_str("stateSchema", schema)
+    def.set_str("init", mp_mk_cb("proj_init"))
+    def.set_str("apply", mp_mk_cb("proj_apply"))
+    return def
+}

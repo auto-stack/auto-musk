@@ -1,0 +1,808 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-token-meter` index & projections (PLAN-099).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm.index.AssistantStreamAccumulator
+use dsh_llm.index.create_message
+use dsh_llm.index.create_system_message
+use dsh_llm.index.create_user_message
+use dsh_session.index.Session
+use dsh_session.index.SessionStore
+use dsh_session.index.canonical_header
+use dsh_session.index.session_id
+use dsh_session.index.session_log_offset
+use dsh_session_projection.index.SessionProjectionRegistry
+use dsh_compaction_image_offload.index.image_offload_projection
+use dsh_token_meter.index.TokenMeter
+use dsh_token_meter.index.advance_measurement
+use dsh_token_meter.index.context_breakdown_projection_definition
+use dsh_token_meter.index.fold_surface_projection
+use dsh_token_meter.index.measurement_projection_definition
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn await_p(p JsVal) JsVal {
+    var p2 = promise_then(p, JsVal.of_undefined(), JsVal.of_undefined())
+    drain_microtasks()
+    if promise_state(p2.share()) == 2 {
+        throw_js_val(promise_reason(p2))
+    }
+    return promise_value(p2)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var o = JsVal.of_object()
+    o.set_str("case", JsVal.of_str(case_id))
+    o.set_str("step", JsVal.of_int(step))
+    o.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        o.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(o))
+}
+
+fn str_has(hay Str, needle Str) bool {
+    var hlen = hay.len()
+    var nlen = needle.len()
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    var i = 0
+    while i <= hlen - nlen {
+        var sub = hay.slice(i, i + nlen)
+        if sub == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn catch_msg(op Str, st JsVal, a0 JsVal, a1 JsVal) Str {
+    var msg = "OK"
+    try {
+        if op == "fold" {
+            var _r = fold_surface_projection(a0, a1)
+        } else {
+            if op == "advance" {
+                var _r = advance_measurement(a0, a1)
+            } else {
+                if op == "new_tm_bad_cfg" {
+                    var ctx = Context { js_val: st, root_id: 0 }
+                    var _tm = TokenMeter.create(ctx, a0)
+                } else {
+                    if op == "measure" {
+                        var _r = call_1(gp(st.share(), "measure"), st, a0)
+                    }
+                }
+            }
+        }
+    } catch m {
+        var err = take_thrown_val(m)
+        var em = gp(err, "message")
+        if em.tag() == TAG_STR {
+            msg = em.as_str()
+        } else {
+            msg = "THROWN"
+        }
+    }
+    return msg
+}
+
+fn make_ev(seq int, ty Str, data JsVal, sop JsVal) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("type", JsVal.of_str(ty))
+    e.set_str("seq", JsVal.of_int(seq))
+    e.set_str("time", JsVal.of_int(seq))
+    e.set_str("data", data)
+    if sop.tag() != TAG_UNDEFINED {
+        e.set_str("surfaceOp", sop)
+    }
+    return e
+}
+
+fn make_user_msg(text Str) JsVal {
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(text))
+    var cnt = JsVal.of_array()
+    cnt.arr_push(b)
+    var mi = JsVal.of_object()
+    mi.set_str("source", src)
+    mi.set_str("content", cnt)
+    return create_user_message(mi)
+}
+
+fn make_asst_msg(provider Str, model Str, text Str) JsVal {
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("model"))
+    src.set_str("provider", JsVal.of_str(provider))
+    src.set_str("model", JsVal.of_str(model))
+    var cnt = JsVal.of_array()
+    if text.len() > 0 {
+        var b = JsVal.of_object()
+        b.set_str("type", JsVal.of_str("text"))
+        b.set_str("text", JsVal.of_str(text))
+        cnt.arr_push(b)
+    }
+    var mi = JsVal.of_object()
+    mi.set_str("role", JsVal.of_str("assistant"))
+    mi.set_str("content", cnt)
+    mi.set_str("source", src)
+    return create_message(mi)
+}
+
+fn make_usage_stream(usage JsVal) JsVal {
+    var inner = JsVal.of_object()
+    inner.set_str("type", JsVal.of_str("usage"))
+    inner.set_str("usage", usage)
+    var ev = JsVal.of_object()
+    ev.set_str("type", JsVal.of_str("chunk"))
+    ev.set_str("time", JsVal.of_int(0))
+    ev.set_str("chunk", inner)
+    var arr = JsVal.of_array()
+    arr.arr_push(ev)
+    return arr
+}
+
+fn make_text_stream(text Str, usage JsVal) JsVal {
+    var acc = AssistantStreamAccumulator.new()
+    var c0 = JsVal.of_object()
+    c0.set_str("type", JsVal.of_str("block-start"))
+    c0.set_str("index", JsVal.of_int(0))
+    c0.set_str("blockType", JsVal.of_str("text"))
+    var e0 = JsVal.of_object()
+    e0.set_str("time", JsVal.of_int(0))
+    e0.set_str("chunk", c0)
+    acc.push(e0)
+
+    var c1 = JsVal.of_object()
+    c1.set_str("type", JsVal.of_str("text-delta"))
+    c1.set_str("index", JsVal.of_int(0))
+    c1.set_str("text", JsVal.of_str(text))
+    var e1 = JsVal.of_object()
+    e1.set_str("time", JsVal.of_int(1))
+    e1.set_str("chunk", c1)
+    acc.push(e1)
+
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(text))
+    var c2 = JsVal.of_object()
+    c2.set_str("type", JsVal.of_str("block-end"))
+    c2.set_str("index", JsVal.of_int(0))
+    c2.set_str("block", blk)
+    var e2 = JsVal.of_object()
+    e2.set_str("time", JsVal.of_int(2))
+    e2.set_str("chunk", c2)
+    acc.push(e2)
+
+    var next_t = 3
+    if usage.tag() != TAG_UNDEFINED {
+        var cu = JsVal.of_object()
+        cu.set_str("type", JsVal.of_str("usage"))
+        cu.set_str("usage", usage)
+        var eu = JsVal.of_object()
+        eu.set_str("time", JsVal.of_int(next_t))
+        eu.set_str("chunk", cu)
+        acc.push(eu)
+        next_t = next_t + 1
+    }
+
+    var rs = JsVal.of_object()
+    rs.set_str("kind", JsVal.of_str("stop"))
+    var cf = JsVal.of_object()
+    cf.set_str("type", JsVal.of_str("finish"))
+    cf.set_str("reason", rs)
+    var ef = JsVal.of_object()
+    ef.set_str("time", JsVal.of_int(next_t))
+    ef.set_str("chunk", cf)
+    acc.push(ef)
+
+    return acc.snapshot()
+}
+
+fn stub_dispatch(op Str, _st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "img_pricing" {
+        var prov = args.get(0).share()
+        var model = args.get(1).share()
+        if prov.tag() == TAG_STR && prov.as_str() == "mock" && model.tag() == TAG_STR && model.as_str() == "vision" {
+            var p = JsVal.of_object()
+            p.set_str("priceImages", mk_stub_cb("price_images"))
+            return p
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "price_images" {
+        var imgs = args.get(0).share()
+        var out = JsVal.of_array()
+        var i = 0
+        while i < imgs.arr_len() {
+            var img = imgs.arr_get(i)
+            var off = gp(img, "offloaded")
+            var is_off = off.tag() == 2 && off.as_bool()
+            var row = JsVal.of_object()
+            if is_off {
+                row.set_str("visualTokens", JsVal.of_int(0))
+                row.set_str("text", JsVal.of_str("[offloaded]"))
+            } else {
+                row.set_str("visualTokens", JsVal.of_int(120))
+                row.set_str("text", JsVal.of_str("[img]"))
+            }
+            out.arr_push(row)
+            i = i + 1
+        }
+        return out
+    }
+    if op == "file_text" {
+        var ref_o = args.get(0).share()
+        var nm = gp(ref_o, "name")
+        if nm.tag() == TAG_STR {
+            return JsVal.of_str("FILE:" + nm.as_str())
+        }
+        return JsVal.of_str("FILE:x")
+    }
+    return JsVal.of_undefined()
+}
+
+type StubCb as JsCallable {
+    pub op Str
+    pub pad int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return stub_dispatch(.op.clone(), JsVal.of_undefined(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StubCb { op: .op.clone(), pad: .pad }
+        return c
+    }
+}
+
+fn mk_stub_cb(op Str) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), StubCb { op: op, pad: 0 })
+}
+
+fn opt_obj(sop JsVal, srcs JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("surfaceOp", sop)
+    if srcs.tag() != TAG_UNDEFINED {
+        o.set_str("sourceEventSeqs", srcs)
+    }
+    return o
+}
+
+fn append_ev(sess JsVal, ty Str, data JsVal, opts JsVal) JsVal {
+    if opts.tag() == TAG_UNDEFINED {
+        return call_2(gp(sess.share(), "append"), sess, JsVal.of_str(ty), data)
+    }
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str(ty))
+    a.push(data.move)
+    a.push(opts.move)
+    return proxy_apply(gp(sess.share(), "append"), sess, a)
+}
+
+fn is_obj_frozen(v JsVal) bool {
+    return v.is_frozen()
+}
+
+fn case_1_v01_usage_and_pressure_projections() void {
+    var id = "case_1_v01_usage_and_pressure_projections"
+    var sr = JsVal.of_object()
+    sr.set_str("start", JsVal.of_int(0))
+    sr.set_str("end", JsVal.of_int(1))
+    var cd = JsVal.of_object()
+    cd.set_str("shadowedRange", sr)
+    cd.set_str("shadowedTokenCount", JsVal.of_int(30))
+    var claim_ev = make_ev(0, "compaction/summary", cd, JsVal.of_undefined())
+    var armed = fold_surface_projection(JsVal.of_undefined(), claim_ev)
+    var repl_msg = make_user_msg("sum")
+    var rop = JsVal.of_object()
+    rop.set_str("op", JsVal.of_str("replace"))
+    rop.set_str("startSeq", JsVal.of_int(0))
+    rop.set_str("endSeq", JsVal.of_int(1))
+    var repl_ev = make_ev(2, "user/message", repl_msg.share(), rop)
+    var matched = fold_surface_projection(gp(armed.share(), "claim"), repl_ev.share())
+    var unarmed = fold_surface_projection(JsVal.of_undefined(), repl_ev)
+    var bop = JsVal.of_object()
+    bop.set_str("op", JsVal.of_str("replace"))
+    bop.set_str("startSeq", JsVal.of_int(2))
+    bop.set_str("endSeq", JsVal.of_int(3))
+    var bad_ev = make_ev(3, "user/message", repl_msg, bop)
+    var bad_err = catch_msg("fold", JsVal.of_undefined(), gp(armed.share(), "claim"), bad_ev)
+
+    var a_claim = gp(armed.share(), "claim")
+    var f1 = JsVal.of_object()
+    f1.set_str("armed_delta", gp(armed.share(), "deltaTokens"))
+    f1.set_str("armed_start", gp(a_claim.share(), "start"))
+    f1.set_str("armed_end", gp(a_claim.share(), "end"))
+    f1.set_str("armed_tokens", gp(a_claim, "tokens"))
+    f1.set_str("matched_delta", gp(matched.share(), "deltaTokens"))
+    f1.set_str("matched_has_claim", JsVal.of_bool(gp(matched, "claim").tag() != TAG_UNDEFINED))
+    f1.set_str("unarmed_delta", gp(unarmed, "deltaTokens"))
+    f1.set_str("bad_has_msg", JsVal.of_bool(str_has(bad_err, "has no adjacent shadow price")))
+    emit_trace(id, 1, "fold_surface_projection", f1)
+
+    var ctx = Context.new()
+    var _s = SessionStore.create(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id })
+    var _p = SessionProjectionRegistry.create(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id })
+    var fiber = await_p(call_1(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), TokenMeter.ctor_js()))
+    var sessions = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("sessions"))
+    var sess = call_0(gp(sessions.share(), "create"), sessions.share())
+    var rcd = JsVal.of_object()
+    rcd.set_str("contextWindow", JsVal.of_int(1000))
+    var _r0 = append_ev(sess.share(), "request/context", rcd, JsVal.of_undefined())
+    var _r1 = append_ev(sess.share(), "user/message", make_user_msg("hello"), opt_obj(JsVal.of_str("append"), JsVal.of_undefined()))
+    var ss = JsVal.of_object()
+    ss.set_str("turn", JsVal.of_int(1))
+    ss.set_str("step", JsVal.of_int(1))
+    var _r2 = append_ev(sess.share(), "step/start", ss.share(), JsVal.of_undefined())
+    var u1 = JsVal.of_object()
+    u1.set_str("inputTokens", JsVal.of_int(100))
+    u1.set_str("cacheReadTokens", JsVal.of_int(20))
+    u1.set_str("outputTokens", JsVal.of_int(10))
+    var att = JsVal.of_object()
+    att.set_str("turn", JsVal.of_int(1))
+    att.set_str("step", JsVal.of_int(1))
+    att.set_str("stream", make_usage_stream(u1))
+    var _r3 = append_ev(sess.share(), "assistant/attempt", att, JsVal.of_undefined())
+    var rt = JsVal.of_object()
+    rt.set_str("turn", JsVal.of_int(1))
+    rt.set_str("step", JsVal.of_int(1))
+    rt.set_str("attempt", JsVal.of_int(2))
+    var _r4 = append_ev(sess.share(), "llm/retry-started", rt, JsVal.of_undefined())
+    var u2 = JsVal.of_object()
+    u2.set_str("inputTokens", JsVal.of_int(110))
+    u2.set_str("cacheReadTokens", JsVal.of_int(25))
+    u2.set_str("cacheWriteTokens", JsVal.of_int(5))
+    u2.set_str("outputTokens", JsVal.of_int(15))
+    var am = JsVal.of_object()
+    am.set_str("turn", JsVal.of_int(1))
+    am.set_str("step", JsVal.of_int(1))
+    am.set_str("stream", make_usage_stream(u2.share()))
+    am.set_str("message", make_asst_msg("mock", "mock", ""))
+    am.set_str("usage", u2)
+    var _r5 = append_ev(sess.share(), "assistant/message", am, opt_obj(JsVal.of_str("append"), JsVal.of_undefined()))
+    var _r6 = append_ev(sess.share(), "step/end", ss, JsVal.of_undefined())
+
+    var projs = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("sessionProjections"))
+    var snap = call_1(gp(projs.share(), "snapshot"), projs.share(), sess.share())
+    var vals = gp(snap, "values")
+    var tu = gp(vals.share(), "tokenUsage")
+    var cp = gp(vals, "contextPressure")
+    var tm = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("tokenMeter"))
+    var svc_cp = call_1(gp(tm.share(), "contextPressure"), tm, sess.share())
+    var before_rows = call_1(gp(projs.share(), "checkpoint"), projs.share(), sess.share())
+    var _d = await_p(call_0(gp(fiber.share(), "dispose"), fiber))
+    var after_undef = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("tokenMeter")).tag() == TAG_UNDEFINED
+    var ts = JsVal.of_object()
+    ts.set_str("turn", JsVal.of_int(1))
+    var _r7 = append_ev(sess.share(), "turn/start", ts, JsVal.of_undefined())
+    var after_rows = call_1(gp(projs.share(), "checkpoint"), projs.share(), sess.share())
+    var new_sess = call_0(gp(sessions.share(), "create"), sessions)
+    var new_rows = call_1(gp(projs.share(), "checkpoint"), projs, new_sess)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("tu_in", gp(tu.share(), "uncachedInputTokens"))
+    f2.set_str("tu_out", gp(tu.share(), "outputTokens"))
+    f2.set_str("tu_cr", gp(tu.share(), "cacheReadTokens"))
+    f2.set_str("tu_cw", gp(tu, "cacheWriteTokens"))
+    f2.set_str("cp_cw", gp(cp.share(), "contextWindow"))
+    f2.set_str("cp_pt", gp(cp.share(), "pressureTokens"))
+    f2.set_str("cp_proj", gp(cp, "projectedTokens"))
+    f2.set_str("svc_pt", gp(svc_cp.share(), "pressureTokens"))
+    f2.set_str("svc_cw", gp(svc_cp, "contextWindow"))
+    f2.set_str("disposed_undef", JsVal.of_bool(after_undef))
+    f2.set_str("kept_len", JsVal.of_int(before_rows.own_enumerable_string_keys().len()))
+    f2.set_str("after_keys_len", JsVal.of_int(after_rows.own_enumerable_string_keys().len()))
+    f2.set_str("new_keys_len", JsVal.of_int(new_rows.own_enumerable_string_keys().len()))
+    emit_trace(id, 2, "token_usage_and_pressure_units", f2)
+    var root_f = gp(ctx.js_val.share(), "fiber")
+    var _df = await_p(call_0(gp(root_f.share(), "dispose"), root_f))
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_breakdown_and_measurement_projections() void {
+    var id = "case_2_v02_breakdown_and_measurement_projections"
+    var ctx = Context.new()
+    var _s = SessionStore.create(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id })
+    var _p = SessionProjectionRegistry.create(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id })
+    var _m = await_p(call_1(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), TokenMeter.ctor_js()))
+    var sessions = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("sessions"))
+    var sess = call_0(gp(sessions.share(), "create"), sessions)
+    var sm = JsVal.of_object()
+    sm.set_str("turn", JsVal.of_int(1))
+    sm.set_str("step", JsVal.of_int(1))
+    sm.set_str("message", create_system_message("You are terse."))
+    var sys_ev = append_ev(sess.share(), "system/message", sm, opt_obj(JsVal.of_str("append"), JsVal.of_undefined()))
+    var sys_seq = gp(sys_ev, "seq")
+    var u_ev = append_ev(sess.share(), "user/message", make_user_msg("question"), opt_obj(JsVal.of_str("append"), JsVal.of_undefined()))
+    var u_seq = gp(u_ev, "seq")
+    var cfg = JsVal.of_object()
+    cfg.set_str("provider", JsVal.of_str("mock"))
+    cfg.set_str("model", JsVal.of_str("m1"))
+    var tool = JsVal.of_object()
+    tool.set_str("name", JsVal.of_str("bash"))
+    tool.set_str("description", JsVal.of_str("run a command"))
+    var params = JsVal.of_object()
+    params.set_str("type", JsVal.of_str("object"))
+    params.set_str("properties", JsVal.of_object())
+    tool.set_str("parameters", params)
+    var tools = JsVal.of_array()
+    tools.arr_push(tool)
+    var raw_hdr = JsVal.of_object()
+    raw_hdr.set_str("config", cfg)
+    raw_hdr.set_str("tools", tools)
+    var hd = JsVal.of_object()
+    hd.set_str("header", canonical_header(raw_hdr))
+    hd.set_str("reason", JsVal.of_str("initial"))
+    var _h = append_ev(sess.share(), "request/header", hd, JsVal.of_undefined())
+
+    var projs = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("sessionProjections"))
+    var b1 = gp(gp(call_1(gp(projs.share(), "snapshot"), projs.share(), sess.share()), "values"), "contextBreakdown")
+    var sr = JsVal.of_object()
+    sr.set_str("start", u_seq.share())
+    sr.set_str("end", u_seq.share())
+    var seqs = JsVal.of_array()
+    seqs.arr_push(u_seq.share())
+    var csd = JsVal.of_object()
+    csd.set_str("compactionId", JsVal.of_str("c1"))
+    csd.set_str("summary", JsVal.of_str("sum"))
+    csd.set_str("shadowedRange", sr)
+    csd.set_str("shadowedSeqs", seqs.share())
+    csd.set_str("shadowedTokenCount", gp(b1.share(), "messageTokens"))
+    var _cs = append_ev(sess.share(), "compaction/summary", csd, JsVal.of_undefined())
+    var rop = JsVal.of_object()
+    rop.set_str("op", JsVal.of_str("replace"))
+    rop.set_str("startSeq", u_seq.share())
+    rop.set_str("endSeq", u_seq.share())
+    var _ru = append_ev(sess.share(), "user/message", make_user_msg("sum"), opt_obj(rop, seqs))
+    var b2 = gp(gp(call_1(gp(projs.share(), "snapshot"), projs, sess), "values"), "contextBreakdown")
+    var bd_def = context_breakdown_projection_definition()
+    var bd_ss = gp(bd_def, "stateSchema")
+    var bad_obj = JsVal.of_object()
+    bad_obj.set_str("systems", JsVal.of_str("bad"))
+    var bad_ok = gp(call_1(gp(bd_ss.share(), "safeParse"), bd_ss, bad_obj), "success")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("b1_sys", gp(b1.share(), "systemTokens"))
+    f1.set_str("b1_tools", gp(b1.share(), "toolsTokens"))
+    f1.set_str("b1_msg", gp(b1, "messageTokens"))
+    f1.set_str("b2_sys", gp(b2.share(), "systemTokens"))
+    f1.set_str("b2_tools", gp(b2.share(), "toolsTokens"))
+    f1.set_str("b2_msg", gp(b2, "messageTokens"))
+    f1.set_str("sys_seq", sys_seq)
+    f1.set_str("bad_state_ok", bad_ok)
+    emit_trace(id, 1, "context_breakdown_projection", f1)
+    var root_f = gp(ctx.js_val.share(), "fiber")
+    var _df = await_p(call_0(gp(root_f.share(), "dispose"), root_f))
+
+    var def = measurement_projection_definition()
+    var st = call_0(gp(def.share(), "init"), def.share())
+    var c2 = JsVal.of_object()
+    c2.set_str("provider", JsVal.of_str("mock"))
+    c2.set_str("model", JsVal.of_str("m1"))
+    var rh2 = JsVal.of_object()
+    rh2.set_str("config", c2)
+    var h2d = JsVal.of_object()
+    h2d.set_str("header", canonical_header(rh2))
+    h2d.set_str("reason", JsVal.of_str("initial"))
+    st = call_2(gp(def.share(), "apply"), def.share(), st, make_ev(0, "request/header", h2d, JsVal.of_undefined()))
+    var ss = JsVal.of_object()
+    ss.set_str("turn", JsVal.of_int(1))
+    ss.set_str("step", JsVal.of_int(1))
+    st = call_2(gp(def.share(), "apply"), def.share(), st, make_ev(1, "step/start", ss.share(), JsVal.of_undefined()))
+    var u = JsVal.of_object()
+    u.set_str("inputTokens", JsVal.of_int(50))
+    u.set_str("outputTokens", JsVal.of_int(10))
+    var amd = JsVal.of_object()
+    amd.set_str("turn", JsVal.of_int(1))
+    amd.set_str("step", JsVal.of_int(1))
+    amd.set_str("stream", make_text_stream("hello world", JsVal.of_undefined()))
+    amd.set_str("message", make_asst_msg("mock", "m1", "hello world"))
+    amd.set_str("usage", u)
+    st = call_2(gp(def.share(), "apply"), def.share(), st, make_ev(2, "assistant/message", amd, JsVal.of_str("append")))
+    st = call_2(gp(def.share(), "apply"), def.share(), st, make_ev(3, "step/end", ss, JsVal.of_undefined()))
+
+    var bamd = JsVal.of_object()
+    bamd.set_str("turn", JsVal.of_int(1))
+    bamd.set_str("step", JsVal.of_int(2))
+    bamd.set_str("stream", JsVal.of_array())
+    bamd.set_str("message", make_asst_msg("mock", "m1", ""))
+    var bad_ev = make_ev(4, "assistant/message", bamd, JsVal.of_str("append"))
+    var st_inv = call_2(gp(def.share(), "apply"), def.share(), st.share(), bad_ev.share())
+    var ss2 = JsVal.of_object()
+    ss2.set_str("turn", JsVal.of_int(2))
+    ss2.set_str("step", JsVal.of_int(1))
+    var st_sticky = call_2(gp(def.share(), "apply"), def.share(), st_inv.share(), make_ev(5, "step/start", ss2, JsVal.of_undefined()))
+    var dir_err = catch_msg("advance", JsVal.of_undefined(), st.share(), bad_ev)
+    var mp_ss = gp(def, "stateSchema")
+    var sp_ok = gp(call_1(gp(mp_ss.share(), "safeParse"), mp_ss, st.share()), "success")
+    var an = gp(st.share(), "anchor")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("hdr_seq", gp(st.share(), "headerSeq"))
+    f2.set_str("step_null", JsVal.of_bool(gp(st, "stepStart").tag() == TAG_NULL))
+    f2.set_str("anchor_tokens", gp(an.share(), "assistantTokens"))
+    f2.set_str("anchor_in", gp(gp(an, "usage"), "inputTokens"))
+    f2.set_str("invalid_seq", gp(st_inv, "invalidSeq"))
+    f2.set_str("sticky_seq", gp(st_sticky, "invalidSeq"))
+    f2.set_str("direct_err_match", JsVal.of_bool(str_has(dir_err, "no matching step/start")))
+    f2.set_str("safe_parse_ok", sp_ok)
+    emit_trace(id, 2, "measurement_projection_unit", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_token_meter_measure_and_anchors() void {
+    var id = "case_3_v03_token_meter_measure_and_anchors"
+    var ctx = Context.new()
+    var _reg = SessionProjectionRegistry.create(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id })
+    var svc = TokenMeter.create(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id }, JsVal.of_undefined()).js_val
+    var s_empty = Session.create(session_id("tm-empty"), JsVal.of_array(), JsVal.of_undefined(), session_log_offset(JsVal.of_int(0)), JsVal.of_array()).js_val
+    var m0 = call_1(gp(svc.share(), "measure"), svc.share(), s_empty)
+    var s_det = Session.create(session_id("tm-det"), JsVal.of_array(), JsVal.of_undefined(), session_log_offset(JsVal.of_int(0)), JsVal.of_array()).js_val
+    var u_msg = make_user_msg("first")
+    var _u1 = append_ev(s_det.share(), "user/message", u_msg.share(), opt_obj(JsVal.of_str("append"), JsVal.of_undefined()))
+    var snap1 = call_1(gp(svc.share(), "measure"), svc.share(), s_det.share())
+    var _u2 = append_ev(s_det.share(), "user/message", make_user_msg("second"), opt_obj(JsVal.of_str("append"), JsVal.of_undefined()))
+    var snap2 = call_1(gp(svc.share(), "measure"), svc.share(), s_det)
+    var s1_nodes = gp(snap1.share(), "nodes")
+    var s1_sum = 0
+    var i = 0
+    while i < s1_nodes.arr_len() {
+        s1_sum = s1_sum + gp(s1_nodes.arr_get(i), "tokens").as_int()
+        i = i + 1
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("m0_rev", gp(m0.share(), "logRevision"))
+    f1.set_str("m0_kind", gp(gp(m0.share(), "baseline"), "kind"))
+    f1.set_str("m0_total", gp(m0.share(), "totalTokens"))
+    f1.set_str("m0_frozen", JsVal.of_bool(is_obj_frozen(m0.share()) && is_obj_frozen(gp(m0.share(), "baseline")) && is_obj_frozen(gp(m0, "nodes"))))
+    f1.set_str("s1_rev", gp(snap1.share(), "logRevision"))
+    f1.set_str("s1_len", JsVal.of_int(s1_nodes.arr_len()))
+    f1.set_str("s1_sum_eq", JsVal.of_bool(s1_sum == gp(snap1, "surfaceTokens").as_int()))
+    f1.set_str("s2_rev", gp(snap2.share(), "logRevision"))
+    f1.set_str("s2_len", JsVal.of_int(gp(snap2, "nodes").arr_len()))
+    f1.set_str("est_user", call_1(gp(svc.share(), "estimateMessage"), svc.share(), u_msg))
+    emit_trace(id, 1, "empty_and_detached_snapshot", f1)
+
+    var s_anc = Session.create(session_id("tm-anc"), JsVal.of_array(), JsVal.of_undefined(), session_log_offset(JsVal.of_int(0)), JsVal.of_array()).js_val
+    var sm = JsVal.of_object()
+    sm.set_str("turn", JsVal.of_int(1))
+    sm.set_str("step", JsVal.of_int(1))
+    sm.set_str("message", create_system_message("sys"))
+    var _sa0 = append_ev(s_anc.share(), "system/message", sm, opt_obj(JsVal.of_str("append"), JsVal.of_undefined()))
+    var _sa1 = append_ev(s_anc.share(), "user/message", make_user_msg("before"), opt_obj(JsVal.of_str("append"), JsVal.of_undefined()))
+    var c1 = JsVal.of_object()
+    c1.set_str("provider", JsVal.of_str("mock"))
+    c1.set_str("model", JsVal.of_str("m1"))
+    var t1 = JsVal.of_object()
+    t1.set_str("name", JsVal.of_str("read"))
+    t1.set_str("description", JsVal.of_str("read"))
+    var p1 = JsVal.of_object()
+    p1.set_str("type", JsVal.of_str("object"))
+    t1.set_str("parameters", p1)
+    var ts1 = JsVal.of_array()
+    ts1.arr_push(t1)
+    var rh1 = JsVal.of_object()
+    rh1.set_str("config", c1)
+    rh1.set_str("tools", ts1)
+    var hdr = canonical_header(rh1)
+    var ss = JsVal.of_object()
+    ss.set_str("turn", JsVal.of_int(1))
+    ss.set_str("step", JsVal.of_int(1))
+    var _sa2 = append_ev(s_anc.share(), "step/start", ss.share(), JsVal.of_undefined())
+    var hd = JsVal.of_object()
+    hd.set_str("header", hdr)
+    hd.set_str("reason", JsVal.of_str("initial"))
+    var _sa3 = append_ev(s_anc.share(), "request/header", hd, JsVal.of_undefined())
+    var usage = JsVal.of_object()
+    usage.set_str("inputTokens", JsVal.of_int(100))
+    usage.set_str("cacheReadTokens", JsVal.of_int(10))
+    usage.set_str("cacheWriteTokens", JsVal.of_int(5))
+    usage.set_str("outputTokens", JsVal.of_int(20))
+    usage.set_str("reasoningTokens", JsVal.of_int(8))
+    var am = JsVal.of_object()
+    am.set_str("turn", JsVal.of_int(1))
+    am.set_str("step", JsVal.of_int(1))
+    am.set_str("stream", make_text_stream("short", usage.share()))
+    am.set_str("message", make_asst_msg("mock", "m1", "a much longer rewritten durable assistant answer"))
+    am.set_str("usage", usage)
+    var _sa4 = append_ev(s_anc.share(), "assistant/message", am, opt_obj(JsVal.of_str("append"), JsVal.of_undefined()))
+    var _sa5 = append_ev(s_anc.share(), "step/end", ss, JsVal.of_undefined())
+
+    var logged = call_1(gp(svc.share(), "measure"), svc.share(), s_anc.share())
+    var big_desc = ""
+    var k = 0
+    while k < 60 {
+        big_desc = big_desc + "large override "
+        k = k + 1
+    }
+    var c2 = JsVal.of_object()
+    c2.set_str("provider", JsVal.of_str("mock"))
+    c2.set_str("model", JsVal.of_str("m2"))
+    var t2 = JsVal.of_object()
+    t2.set_str("name", JsVal.of_str("read"))
+    t2.set_str("description", JsVal.of_str(big_desc))
+    var p2 = JsVal.of_object()
+    p2.set_str("type", JsVal.of_str("object"))
+    t2.set_str("parameters", p2)
+    var ts2 = JsVal.of_array()
+    ts2.arr_push(t2)
+    var rh2 = JsVal.of_object()
+    rh2.set_str("config", c2)
+    rh2.set_str("tools", ts2)
+    var ov = call_2(gp(svc.share(), "measure"), svc, s_anc, canonical_header(rh2))
+    var lb = gp(logged.share(), "baseline")
+    var lt = gp(logged.share(), "totalTokens").as_int()
+    var lbt = gp(lb.share(), "tokens").as_int()
+    var ld = gp(logged.share(), "surfaceDeltaTokens").as_int()
+    var f2 = JsVal.of_object()
+    f2.set_str("base_kind", gp(lb, "kind"))
+    f2.set_str("base_tokens", JsVal.of_int(lbt))
+    f2.set_str("delta_pos", JsVal.of_bool(ld > 0))
+    f2.set_str("total_eq", JsVal.of_bool(lt == lbt + ld))
+    f2.set_str("ov_gt", JsVal.of_bool(gp(ov.share(), "totalTokens").as_int() > lt))
+    f2.set_str("ov_surf_eq", JsVal.of_bool(gp(ov, "surfaceTokens").as_int() == gp(logged, "surfaceTokens").as_int()))
+    emit_trace(id, 2, "usage_anchor_and_override", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_route_pricing_offload_and_errors() void {
+    var id = "case_4_v04_route_pricing_offload_and_errors"
+    var ctx = Context.new()
+    var _s = SessionStore.create(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id })
+    var _p = SessionProjectionRegistry.create(Context { js_val: ctx.js_val.share(), root_id: ctx.root_id })
+    var llm_stub = JsVal.of_object()
+    llm_stub.set_str("imageRequestPricing", mk_stub_cb("img_pricing"))
+    llm_stub.set_str("fileRequestText", mk_stub_cb("file_text"))
+    var _pl = call_2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("llm"), llm_stub)
+    var _m = await_p(call_1(gp(ctx.js_val.share(), "plugin"), ctx.js_val.share(), TokenMeter.ctor_js()))
+    var sessions = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("sessions"))
+    var _reg_io = call_1(gp(sessions.share(), "registerMessageProjection"), sessions.share(), image_offload_projection())
+    var sess = call_0(gp(sessions.share(), "create"), sessions)
+    var cfg = JsVal.of_object()
+    cfg.set_str("provider", JsVal.of_str("mock"))
+    cfg.set_str("model", JsVal.of_str("vision"))
+    var rh = JsVal.of_object()
+    rh.set_str("config", cfg)
+    var hd = JsVal.of_object()
+    hd.set_str("header", canonical_header(rh))
+    hd.set_str("reason", JsVal.of_str("initial"))
+    var _h = append_ev(sess.share(), "request/header", hd, JsVal.of_undefined())
+
+    var img_ref = JsVal.of_object()
+    img_ref.set_str("attachmentId", JsVal.of_str("sha256:00000001"))
+    img_ref.set_str("mediaType", JsVal.of_str("image/png"))
+    img_ref.set_str("bytes", JsVal.of_int(2048))
+    img_ref.set_str("width", JsVal.of_int(800))
+    img_ref.set_str("height", JsVal.of_int(800))
+    img_ref.set_str("name", JsVal.of_str("a.png"))
+    var file_ref = JsVal.of_object()
+    file_ref.set_str("attachmentId", JsVal.of_str("sha256:00000002"))
+    file_ref.set_str("name", JsVal.of_str("doc.txt"))
+    file_ref.set_str("bytes", JsVal.of_int(500))
+    var bt = JsVal.of_object()
+    bt.set_str("type", JsVal.of_str("text"))
+    bt.set_str("text", JsVal.of_str("look"))
+    var bi = JsVal.of_object()
+    bi.set_str("type", JsVal.of_str("image"))
+    bi.set_str("attachment", img_ref)
+    var bf = JsVal.of_object()
+    bf.set_str("type", JsVal.of_str("file"))
+    bf.set_str("attachment", file_ref)
+    var cnt = JsVal.of_array()
+    cnt.arr_push(bt)
+    cnt.arr_push(bi)
+    cnt.arr_push(bf)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var mi = JsVal.of_object()
+    mi.set_str("source", src)
+    mi.set_str("content", cnt)
+    var msg_ev = append_ev(sess.share(), "user/message", create_user_message(mi), opt_obj(JsVal.of_str("append"), JsVal.of_undefined()))
+    var msg_seq = gp(msg_ev, "seq")
+    var tm = call_1(gp(ctx.js_val.share(), "get"), ctx.js_val.share(), JsVal.of_str("tokenMeter"))
+    var before = call_1(gp(tm.share(), "measure"), tm.share(), sess.share())
+    var idxs = JsVal.of_array()
+    idxs.arr_push(JsVal.of_int(0))
+    var tgt = JsVal.of_object()
+    tgt.set_str("seq", msg_seq)
+    tgt.set_str("imageIndexes", idxs)
+    var tgts = JsVal.of_array()
+    tgts.arr_push(tgt)
+    var od = JsVal.of_object()
+    od.set_str("targets", tgts)
+    var _off = append_ev(sess.share(), "image/offload", od, JsVal.of_undefined())
+    var after = call_1(gp(tm.share(), "measure"), tm, sess)
+    var b_surf = gp(before.share(), "surfaceTokens").as_int()
+    var a_surf = gp(after.share(), "surfaceTokens").as_int()
+    var b_h = gp(gp(before, "nodes").arr_get(0), "heuristicTokens").as_int()
+    var a_h = gp(gp(after, "nodes").arr_get(0), "heuristicTokens").as_int()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("before_surf", JsVal.of_int(b_surf))
+    f1.set_str("after_surf", JsVal.of_int(a_surf))
+    f1.set_str("after_lt_before", JsVal.of_bool(a_surf < b_surf))
+    f1.set_str("heuristic_same", JsVal.of_bool(a_h == b_h))
+    emit_trace(id, 1, "route_pricing_and_image_offload", f1)
+    var root_f = gp(ctx.js_val.share(), "fiber")
+    var _df = await_p(call_0(gp(root_f.share(), "dispose"), root_f))
+
+    var cfg_ctx = Context.new()
+    var _r = SessionProjectionRegistry.create(Context { js_val: cfg_ctx.js_val.share(), root_id: cfg_ctx.root_id })
+    var bad_cfg = JsVal.of_object()
+    bad_cfg.set_str("contextWindow", JsVal.of_int(100))
+    var cfg_err = catch_msg("new_tm_bad_cfg", cfg_ctx.js_val.share(), bad_cfg, JsVal.of_undefined())
+    var err_ctx = Context.new()
+    var _r2 = SessionProjectionRegistry.create(Context { js_val: err_ctx.js_val.share(), root_id: err_ctx.root_id })
+    var err_svc = TokenMeter.create(Context { js_val: err_ctx.js_val.share(), root_id: err_ctx.root_id }, JsVal.of_undefined()).js_val
+    var bad_sess = Session.create(session_id("tm-bad"), JsVal.of_array(), JsVal.of_undefined(), session_log_offset(JsVal.of_int(0)), JsVal.of_array()).js_val
+    var bmd = JsVal.of_object()
+    bmd.set_str("turn", JsVal.of_int(1))
+    bmd.set_str("step", JsVal.of_int(1))
+    bmd.set_str("stream", JsVal.of_array())
+    bmd.set_str("message", make_asst_msg("mock", "m1", "oops"))
+    var _ba = append_ev(bad_sess.share(), "assistant/message", bmd, opt_obj(JsVal.of_str("append"), JsVal.of_undefined()))
+    var e1 = catch_msg("measure", err_svc.share(), bad_sess.share(), JsVal.of_undefined())
+    var e2 = catch_msg("measure", err_svc, bad_sess, JsVal.of_undefined())
+    var f2 = JsVal.of_object()
+    f2.set_str("cfg_err", JsVal.of_str(cfg_err))
+    f2.set_str("e1_match", JsVal.of_bool(str_has(e1, "no matching step/start")))
+    f2.set_str("e2_match", JsVal.of_bool(str_has(e2, "no matching step/start")))
+    emit_trace(id, 2, "config_reject_and_error_replay", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_usage_and_pressure_projections()
+    case_2_v02_breakdown_and_measurement_projections()
+    case_3_v03_token_meter_measure_and_anchors()
+    case_4_v04_route_pricing_offload_and_errors()
+    print("ALL_SPEC_PASS|4")
+}

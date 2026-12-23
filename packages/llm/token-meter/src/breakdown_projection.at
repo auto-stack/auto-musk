@@ -1,0 +1,491 @@
+// Pure Auto `@deepseek-ai/dsh-token-meter/breakdown-projection` mirrored from
+// `packages/llm/token-meter/src/breakdown-projection.ts`
+// (blob 3dd540e184458fa81f917486418af67275a55482) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_session.index.canonical_header
+use dsh_session.index.derive_event_message
+use dsh_session.index.is_surface_event
+use dsh_session.index.session_seq
+use estimate.estimate_message
+use estimate.estimate_tools_tokens
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+fn bp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn bp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn bp_has_own(obj JsVal, key Str) bool {
+    if is_nullable(obj) || obj.tag() != TAG_OBJECT {
+        return false
+    }
+    return obj.find_own_entry_slot(JsKey.str(key)) >= 0
+}
+
+fn bp_is_nonneg_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() >= 0
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f < 0.0d || f > 9007199254740991.0d {
+            return false
+        }
+        var iv = f.to(i64)
+        return iv.to(f64) == f
+    }
+    return false
+}
+
+fn bp_parse_seq(v JsVal) JsVal {
+    var t = v.tag()
+    if t != TAG_INT && t != TAG_FLOAT {
+        return JsVal.of_undefined()
+    }
+    var ok = true
+    var out = JsVal.of_undefined()
+    try {
+        out = session_seq(v)
+    } catch m {
+        var _e = take_thrown_val(m)
+        ok = false
+    }
+    if !ok {
+        return JsVal.of_undefined()
+    }
+    return out
+}
+
+fn bp_parse_breakdown(v JsVal) JsVal {
+    if v.tag() != TAG_OBJECT || v.own_enumerable_string_keys().len() != 3 {
+        return JsVal.of_undefined()
+    }
+    if !(bp_has_own(v.share(), "systemTokens")) || !(bp_has_own(v.share(), "toolsTokens")) || !(bp_has_own(v.share(), "messageTokens")) {
+        return JsVal.of_undefined()
+    }
+    var st = bp_gp(v.share(), "systemTokens")
+    var tt = bp_gp(v.share(), "toolsTokens")
+    var mt = bp_gp(v, "messageTokens")
+    if !(bp_is_nonneg_int(st.share())) || !(bp_is_nonneg_int(tt.share())) || !(bp_is_nonneg_int(mt.share())) {
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("systemTokens", st)
+    out.set_str("toolsTokens", tt)
+    out.set_str("messageTokens", mt)
+    return out
+}
+
+fn bp_parse_state(v JsVal) JsVal {
+    if v.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var ks = v.own_enumerable_string_keys()
+    var has_claim = bp_has_own(v.share(), "claim")
+    if has_claim {
+        if ks.len() != 4 { return JsVal.of_undefined() }
+    } else {
+        if ks.len() != 3 { return JsVal.of_undefined() }
+    }
+    if !(bp_has_own(v.share(), "systems")) || !(bp_has_own(v.share(), "surfaceTokens")) || !(bp_has_own(v.share(), "breakdown")) {
+        return JsVal.of_undefined()
+    }
+    var sys_raw = bp_gp(v.share(), "systems")
+    if sys_raw.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+    var sys_out = JsVal.of_array()
+    var i = 0
+    while i < sys_raw.arr_len() {
+        var row = sys_raw.arr_get(i)
+        if row.tag() != TAG_OBJECT || row.own_enumerable_string_keys().len() != 2 { return JsVal.of_undefined() }
+        if !(bp_has_own(row.share(), "seq")) || !(bp_has_own(row.share(), "tokens")) { return JsVal.of_undefined() }
+        var sq = bp_parse_seq(bp_gp(row.share(), "seq"))
+        var tk = bp_gp(row, "tokens")
+        if sq.tag() == TAG_UNDEFINED || !(bp_is_nonneg_int(tk.share())) { return JsVal.of_undefined() }
+        var nr = JsVal.of_object()
+        nr.set_str("seq", sq)
+        nr.set_str("tokens", tk)
+        sys_out.arr_push(nr)
+        i = i + 1
+    }
+    var sf = bp_gp(v.share(), "surfaceTokens")
+    if !(bp_is_nonneg_int(sf.share())) { return JsVal.of_undefined() }
+    var bd = bp_parse_breakdown(bp_gp(v.share(), "breakdown"))
+    if bd.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+    var out = JsVal.of_object()
+    out.set_str("systems", sys_out)
+    out.set_str("surfaceTokens", sf)
+    if has_claim {
+        var c_raw = bp_gp(v, "claim")
+        if c_raw.tag() != TAG_UNDEFINED {
+            if c_raw.tag() != TAG_OBJECT || c_raw.own_enumerable_string_keys().len() != 4 { return JsVal.of_undefined() }
+            if !(bp_has_own(c_raw.share(), "start")) || !(bp_has_own(c_raw.share(), "end")) || !(bp_has_own(c_raw.share(), "tokens")) || !(bp_has_own(c_raw.share(), "systemSeqs")) {
+                return JsVal.of_undefined()
+            }
+            var cs = bp_parse_seq(bp_gp(c_raw.share(), "start"))
+            var ce = bp_parse_seq(bp_gp(c_raw.share(), "end"))
+            var ct = bp_gp(c_raw.share(), "tokens")
+            var cseqs_raw = bp_gp(c_raw, "systemSeqs")
+            if cs.tag() == TAG_UNDEFINED || ce.tag() == TAG_UNDEFINED || !(bp_is_nonneg_int(ct.share())) || cseqs_raw.tag() != TAG_ARRAY {
+                return JsVal.of_undefined()
+            }
+            var cseqs = JsVal.of_array()
+            i = 0
+            while i < cseqs_raw.arr_len() {
+                var sq2 = bp_parse_seq(cseqs_raw.arr_get(i))
+                if sq2.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+                cseqs.arr_push(sq2)
+                i = i + 1
+            }
+            var co = JsVal.of_object()
+            co.set_str("start", cs)
+            co.set_str("end", ce)
+            co.set_str("tokens", ct)
+            co.set_str("systemSeqs", cseqs)
+            out.set_str("claim", co)
+        }
+    }
+    out.set_str("breakdown", bd)
+    return out
+}
+
+fn bp_seq_in_arr(arr JsVal, target int) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        if arr.arr_get(i).as_int() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn bp_without_claim(state JsVal) JsVal {
+    if bp_gp(state.share(), "claim").tag() == TAG_UNDEFINED {
+        return state
+    }
+    var out = JsVal.of_object()
+    out.set_str("systems", bp_gp(state.share(), "systems"))
+    out.set_str("surfaceTokens", bp_gp(state.share(), "surfaceTokens"))
+    out.set_str("breakdown", bp_gp(state, "breakdown"))
+    return out
+}
+
+fn bp_max_zero(n int) int {
+    if n < 0 { return 0 }
+    return n
+}
+
+fn bp_place_surface_event(state JsVal, claim JsVal, event JsVal, tokens int) JsVal {
+    var op = bp_gp(event.share(), "surfaceOp")
+    var seq = bp_gp(event.share(), "seq").as_int()
+    var is_sys = bp_gp(event, "type").as_str() == "system/message"
+    var systems = bp_gp(state.share(), "systems")
+    var surf_tokens = bp_gp(state, "surfaceTokens").as_int()
+
+    var node = JsVal.of_object()
+    node.set_str("seq", JsVal.of_int(seq))
+    node.set_str("tokens", JsVal.of_int(tokens))
+
+    if op.tag() == TAG_STR && op.as_str() == "append" {
+        var next_sys = systems
+        if is_sys {
+            next_sys = JsVal.of_array()
+            var i = 0
+            while i < systems.arr_len() {
+                next_sys.arr_push(systems.arr_get(i))
+                i = i + 1
+            }
+            next_sys.arr_push(node)
+        }
+        var res = JsVal.of_object()
+        res.set_str("systems", next_sys)
+        res.set_str("surfaceTokens", JsVal.of_int(surf_tokens + tokens))
+        return res
+    }
+
+    var op_start = bp_gp(op.share(), "startSeq").as_int()
+    var op_end = bp_gp(op, "endSeq").as_int()
+    if claim.tag() != TAG_UNDEFINED {
+        var cs = bp_gp(claim.share(), "start").as_int()
+        var ce = bp_gp(claim.share(), "end").as_int()
+        if cs != op_start || ce != op_end {
+            throw_js_val(new_error_with_stack(
+                "context breakdown: replace at seq " + seq.to(Str) + " over range " + op_start.to(Str) + "-" + op_end.to(Str) + " has no adjacent shadow price (armed claim covers " + cs.to(Str) + "-" + ce.to(Str) + ")",
+                ""
+            ))
+            return JsVal.of_undefined()
+        }
+        if is_sys {
+            throw_js_val(new_error_with_stack(
+                "context breakdown: replace at seq " + seq.to(Str) + " puts a system message in place of a metered range; its order among the surviving system prompts is unknown",
+                ""
+            ))
+            return JsVal.of_undefined()
+        }
+        var shadowed = bp_gp(claim.share(), "systemSeqs")
+        var next_sys = JsVal.of_array()
+        var i = 0
+        while i < systems.arr_len() {
+            var item = systems.arr_get(i)
+            if !(bp_seq_in_arr(shadowed.share(), bp_gp(item.share(), "seq").as_int())) {
+                next_sys.arr_push(item)
+            }
+            i = i + 1
+        }
+        var c_tok = bp_gp(claim, "tokens").as_int()
+        var res = JsVal.of_object()
+        res.set_str("systems", next_sys)
+        res.set_str("surfaceTokens", JsVal.of_int(surf_tokens + tokens - c_tok))
+        return res
+    }
+
+    var idx = -1
+    if op_start == op_end {
+        var i = 0
+        while i < systems.arr_len() {
+            if bp_gp(systems.arr_get(i), "seq").as_int() == op_start {
+                idx = i
+                break
+            }
+            i = i + 1
+        }
+    }
+    if idx < 0 {
+        var res = JsVal.of_object()
+        res.set_str("systems", systems)
+        res.set_str("surfaceTokens", JsVal.of_int(surf_tokens))
+        return res
+    }
+    var replaced_tok = bp_gp(systems.arr_get(idx), "tokens").as_int()
+    var next_sys = JsVal.of_array()
+    var i = 0
+    while i < systems.arr_len() {
+        if i == idx {
+            if is_sys {
+                next_sys.arr_push(node.share())
+            }
+        } else {
+            next_sys.arr_push(systems.arr_get(i))
+        }
+        i = i + 1
+    }
+    var res = JsVal.of_object()
+    res.set_str("systems", next_sys)
+    res.set_str("surfaceTokens", JsVal.of_int(surf_tokens + tokens - replaced_tok))
+    return res
+}
+
+fn bp_with_totals(state JsVal, totals JsVal) JsVal {
+    var surf_tokens = bp_max_zero(bp_gp(totals.share(), "surfaceTokens").as_int())
+    var systems = bp_gp(totals, "systems")
+    var sys_tokens = 0
+    var i = systems.arr_len() - 1
+    while i >= 0 {
+        var tk = bp_gp(systems.arr_get(i), "tokens").as_int()
+        if tk > 0 {
+            sys_tokens = tk
+            break
+        }
+        i = i - 1
+    }
+    var msg_tokens = bp_max_zero(surf_tokens - sys_tokens)
+    var prev_bd = bp_gp(state, "breakdown")
+    var bd = prev_bd.share()
+    if sys_tokens != bp_gp(prev_bd.share(), "systemTokens").as_int() || msg_tokens != bp_gp(prev_bd.share(), "messageTokens").as_int() {
+        bd = JsVal.of_object()
+        bd.set_str("systemTokens", JsVal.of_int(sys_tokens))
+        bd.set_str("toolsTokens", bp_gp(prev_bd, "toolsTokens"))
+        bd.set_str("messageTokens", JsVal.of_int(msg_tokens))
+    }
+    var out = JsVal.of_object()
+    out.set_str("systems", systems)
+    out.set_str("surfaceTokens", JsVal.of_int(surf_tokens))
+    out.set_str("breakdown", bd)
+    return out
+}
+
+fn bp_dispatch(op Str, _st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "state_parse" {
+        var v = bp_parse_state(bp_arg(args, 0))
+        if v.tag() == TAG_UNDEFINED {
+            throw_js_val(new_error_with_stack("Invalid contextBreakdown projection state", ""))
+        }
+        return v
+    }
+    if op == "state_safe_parse" {
+        var v = bp_parse_state(bp_arg(args, 0))
+        var out = JsVal.of_object()
+        if v.tag() != TAG_UNDEFINED {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+        } else {
+            out.set_str("success", JsVal.of_bool(false))
+            var err = JsVal.of_object()
+            err.set_str("message", JsVal.of_str("Invalid contextBreakdown projection state"))
+            out.set_str("error", err)
+        }
+        return out
+    }
+    if op == "view_parse" {
+        var v = bp_parse_breakdown(bp_arg(args, 0))
+        if v.tag() == TAG_UNDEFINED {
+            throw_js_val(new_error_with_stack("Invalid contextBreakdown projection view", ""))
+        }
+        return v
+    }
+    if op == "view_safe_parse" {
+        var v = bp_parse_breakdown(bp_arg(args, 0))
+        var out = JsVal.of_object()
+        if v.tag() != TAG_UNDEFINED {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+        } else {
+            out.set_str("success", JsVal.of_bool(false))
+            var err = JsVal.of_object()
+            err.set_str("message", JsVal.of_str("Invalid contextBreakdown projection view"))
+            out.set_str("error", err)
+        }
+        return out
+    }
+    if op == "proj_init" {
+        var bd = JsVal.of_object()
+        bd.set_str("systemTokens", JsVal.of_int(0))
+        bd.set_str("toolsTokens", JsVal.of_int(0))
+        bd.set_str("messageTokens", JsVal.of_int(0))
+        var s = JsVal.of_object()
+        s.set_str("systems", JsVal.of_array())
+        s.set_str("surfaceTokens", JsVal.of_int(0))
+        s.set_str("breakdown", bd)
+        return s
+    }
+    if op == "proj_apply" {
+        var state = bp_arg(args, 0)
+        var event = bp_arg(args, 1)
+        var ev_type = bp_gp(event.share(), "type")
+        var et = ""
+        if ev_type.tag() == TAG_STR { et = ev_type.as_str() }
+        if et == "compaction/summary" || et == "compaction/prune" {
+            var data = bp_gp(event, "data")
+            var shadowed = bp_gp(data.share(), "shadowedSeqs")
+            var systems = bp_gp(state.share(), "systems")
+            var sys_seqs = JsVal.of_array()
+            var i = 0
+            while i < systems.arr_len() {
+                var sseq = bp_gp(systems.arr_get(i), "seq").as_int()
+                if bp_seq_in_arr(shadowed.share(), sseq) {
+                    sys_seqs.arr_push(session_seq(JsVal.of_int(sseq)))
+                }
+                i = i + 1
+            }
+            var range = bp_gp(data.share(), "shadowedRange")
+            var claim = JsVal.of_object()
+            claim.set_str("start", session_seq(bp_gp(range.share(), "start")))
+            claim.set_str("end", session_seq(bp_gp(range, "end")))
+            claim.set_str("tokens", bp_gp(data, "shadowedTokenCount"))
+            claim.set_str("systemSeqs", sys_seqs)
+            var out = JsVal.of_object()
+            out.set_str("systems", systems)
+            out.set_str("surfaceTokens", bp_gp(state.share(), "surfaceTokens"))
+            out.set_str("claim", claim)
+            out.set_str("breakdown", bp_gp(state, "breakdown"))
+            return out
+        }
+        var orig_claim = bp_gp(state.share(), "claim")
+        var unclaimed = bp_without_claim(state)
+        if et == "request/header" {
+            var tools_tokens = estimate_tools_tokens(canonical_header(bp_gp(bp_gp(event, "data"), "header")))
+            var prev_bd = bp_gp(unclaimed.share(), "breakdown")
+            if tools_tokens == bp_gp(prev_bd.share(), "toolsTokens").as_int() {
+                return unclaimed
+            }
+            var bd = JsVal.of_object()
+            bd.set_str("systemTokens", bp_gp(prev_bd.share(), "systemTokens"))
+            bd.set_str("toolsTokens", JsVal.of_int(tools_tokens))
+            bd.set_str("messageTokens", bp_gp(prev_bd, "messageTokens"))
+            var out = JsVal.of_object()
+            out.set_str("systems", bp_gp(unclaimed.share(), "systems"))
+            out.set_str("surfaceTokens", bp_gp(unclaimed, "surfaceTokens"))
+            out.set_str("breakdown", bd)
+            return out
+        }
+        if !(is_surface_event(event.share())) {
+            return unclaimed
+        }
+        var msg = derive_event_message(event.share(), JsVal.of_undefined())
+        var tokens = 0
+        if !(is_nullable(msg.share())) {
+            tokens = estimate_message(msg)
+        }
+        var totals = bp_place_surface_event(unclaimed.share(), orig_claim, event, tokens)
+        return bp_with_totals(unclaimed, totals)
+    }
+    if op == "proj_view" {
+        return bp_gp(bp_arg(args, 0), "breakdown")
+    }
+    return JsVal.of_undefined()
+}
+
+type BpCb as JsCallable {
+    pub op Str
+    pub pad int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return bp_dispatch(.op.clone(), JsVal.of_undefined(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = BpCb { op: .op.clone(), pad: .pad }
+        return c
+    }
+}
+
+fn bp_mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), BpCb { op: op, pad: 0 })
+}
+
+/// Build `contextBreakdownProjectionDefinition` (`key: 'contextBreakdown'`, `stateVersion: 6`).
+pub fn context_breakdown_projection_definition() JsVal {
+    var state_schema = JsVal.of_object()
+    state_schema.set_str("parse", bp_mk_cb("state_parse"))
+    state_schema.set_str("safeParse", bp_mk_cb("state_safe_parse"))
+    var view_schema = JsVal.of_object()
+    view_schema.set_str("parse", bp_mk_cb("view_parse"))
+    view_schema.set_str("safeParse", bp_mk_cb("view_safe_parse"))
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", view_schema)
+    wire.set_str("view", bp_mk_cb("proj_view"))
+    wire.set_str("summary", JsVal.of_bool(false))
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("contextBreakdown"))
+    def.set_str("stateVersion", JsVal.of_int(6))
+    def.set_str("stateSchema", state_schema)
+    def.set_str("init", bp_mk_cb("proj_init"))
+    def.set_str("apply", bp_mk_cb("proj_apply"))
+    def.set_str("wire", wire)
+    return def
+}

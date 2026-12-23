@@ -1,0 +1,567 @@
+// Pure Auto `@deepseek-ai/dsh-token-meter/usage-projection` mirrored from
+// `packages/llm/token-meter/src/usage-projection.ts`
+// (blob 52268889ec9528fc3298d4221d36ffb5049de0a2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm.index.last_assistant_stream_chunk
+use dsh_session.index.session_seq
+use surface_projection.fold_surface_projection
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+fn up_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn up_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn up_has_own(obj JsVal, key Str) bool {
+    if is_nullable(obj) || obj.tag() != TAG_OBJECT {
+        return false
+    }
+    return obj.find_own_entry_slot(JsKey.str(key)) >= 0
+}
+
+fn up_is_nonneg_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int() >= 0 }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f < 0.0d || f > 9007199254740991.0d { return false }
+        return f.to(i64).to(f64) == f
+    }
+    return false
+}
+
+fn up_is_pos_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int() > 0 }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f <= 0.0d || f > 9007199254740991.0d { return false }
+        return f.to(i64).to(f64) == f
+    }
+    return false
+}
+
+fn up_parse_seq(v JsVal) JsVal {
+    var t = v.tag()
+    if t != TAG_INT && t != TAG_FLOAT { return JsVal.of_undefined() }
+    var ok = true
+    var out = JsVal.of_undefined()
+    try {
+        out = session_seq(v)
+    } catch m {
+        var _e = take_thrown_val(m)
+        ok = false
+    }
+    if !ok { return JsVal.of_undefined() }
+    return out
+}
+
+fn up_zero_buckets() JsVal {
+    var b = JsVal.of_object()
+    b.set_str("uncachedInputTokens", JsVal.of_int(0))
+    b.set_str("outputTokens", JsVal.of_int(0))
+    b.set_str("cacheReadTokens", JsVal.of_int(0))
+    b.set_str("cacheWriteTokens", JsVal.of_int(0))
+    return b
+}
+
+fn up_buckets_from(usage JsVal) JsVal {
+    var cr = up_gp(usage.share(), "cacheReadTokens")
+    var cr_i = 0
+    if cr.tag() != TAG_UNDEFINED { cr_i = cr.as_int() }
+    var cw = up_gp(usage.share(), "cacheWriteTokens")
+    var cw_i = 0
+    if cw.tag() != TAG_UNDEFINED { cw_i = cw.as_int() }
+    var b = JsVal.of_object()
+    b.set_str("uncachedInputTokens", up_gp(usage.share(), "inputTokens"))
+    b.set_str("outputTokens", up_gp(usage, "outputTokens"))
+    b.set_str("cacheReadTokens", JsVal.of_int(cr_i))
+    b.set_str("cacheWriteTokens", JsVal.of_int(cw_i))
+    return b
+}
+
+fn up_buckets_equal(a JsVal, b JsVal) bool {
+    if up_gp(a.share(), "uncachedInputTokens").as_int() != up_gp(b.share(), "uncachedInputTokens").as_int() { return false }
+    if up_gp(a.share(), "outputTokens").as_int() != up_gp(b.share(), "outputTokens").as_int() { return false }
+    if up_gp(a.share(), "cacheReadTokens").as_int() != up_gp(b.share(), "cacheReadTokens").as_int() { return false }
+    return up_gp(a, "cacheWriteTokens").as_int() == up_gp(b, "cacheWriteTokens").as_int()
+}
+
+fn up_add_replacing(totals JsVal, prev JsVal, next JsVal) JsVal {
+    var pi = 0
+    var po = 0
+    var pcr = 0
+    var pcw = 0
+    if prev.tag() != TAG_UNDEFINED {
+        pi = up_gp(prev.share(), "uncachedInputTokens").as_int()
+        po = up_gp(prev.share(), "outputTokens").as_int()
+        pcr = up_gp(prev.share(), "cacheReadTokens").as_int()
+        pcw = up_gp(prev, "cacheWriteTokens").as_int()
+    }
+    var out = JsVal.of_object()
+    out.set_str("uncachedInputTokens", JsVal.of_int(up_gp(totals.share(), "uncachedInputTokens").as_int() - pi + up_gp(next.share(), "uncachedInputTokens").as_int()))
+    out.set_str("outputTokens", JsVal.of_int(up_gp(totals.share(), "outputTokens").as_int() - po + up_gp(next.share(), "outputTokens").as_int()))
+    out.set_str("cacheReadTokens", JsVal.of_int(up_gp(totals.share(), "cacheReadTokens").as_int() - pcr + up_gp(next.share(), "cacheReadTokens").as_int()))
+    out.set_str("cacheWriteTokens", JsVal.of_int(up_gp(totals, "cacheWriteTokens").as_int() - pcw + up_gp(next, "cacheWriteTokens").as_int()))
+    return out
+}
+
+fn up_pressure_from(usage JsVal) int {
+    var inp = up_gp(usage.share(), "inputTokens").as_int()
+    var cr = up_gp(usage.share(), "cacheReadTokens")
+    var cr_i = 0
+    if cr.tag() != TAG_UNDEFINED { cr_i = cr.as_int() }
+    var cw = up_gp(usage, "cacheWriteTokens")
+    var cw_i = 0
+    if cw.tag() != TAG_UNDEFINED { cw_i = cw.as_int() }
+    return inp + cr_i + cw_i
+}
+
+fn up_usage_of(event JsVal) JsVal {
+    var et_v = up_gp(event.share(), "type")
+    if et_v.tag() != TAG_STR { return JsVal.of_undefined() }
+    var et = et_v.as_str()
+    var data = up_gp(event, "data")
+    if et == "assistant/message" {
+        var du = up_gp(data.share(), "usage")
+        if du.tag() != TAG_UNDEFINED { return du }
+    }
+    if et != "assistant/message" && et != "assistant/attempt" {
+        return JsVal.of_undefined()
+    }
+    var ch = last_assistant_stream_chunk(up_gp(data, "stream"), "usage")
+    if is_nullable(ch.share()) { return JsVal.of_undefined() }
+    return up_gp(ch, "usage")
+}
+
+fn up_parse_usage_buckets(v JsVal) JsVal {
+    if v.tag() != TAG_OBJECT || v.own_enumerable_string_keys().len() != 4 { return JsVal.of_undefined() }
+    if !(up_has_own(v.share(), "uncachedInputTokens")) || !(up_has_own(v.share(), "outputTokens")) || !(up_has_own(v.share(), "cacheReadTokens")) || !(up_has_own(v.share(), "cacheWriteTokens")) {
+        return JsVal.of_undefined()
+    }
+    var ui = up_gp(v.share(), "uncachedInputTokens")
+    var uo = up_gp(v.share(), "outputTokens")
+    var cr = up_gp(v.share(), "cacheReadTokens")
+    var cw = up_gp(v, "cacheWriteTokens")
+    if !(up_is_nonneg_int(ui.share())) || !(up_is_nonneg_int(uo.share())) || !(up_is_nonneg_int(cr.share())) || !(up_is_nonneg_int(cw.share())) {
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("uncachedInputTokens", ui)
+    out.set_str("outputTokens", uo)
+    out.set_str("cacheReadTokens", cr)
+    out.set_str("cacheWriteTokens", cw)
+    return out
+}
+
+fn up_parse_usage_state(v JsVal) JsVal {
+    if v.tag() != TAG_OBJECT || v.own_enumerable_string_keys().len() != 2 { return JsVal.of_undefined() }
+    if !(up_has_own(v.share(), "totals")) || !(up_has_own(v.share(), "last")) { return JsVal.of_undefined() }
+    var totals = up_parse_usage_buckets(up_gp(v.share(), "totals"))
+    if totals.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+    var last_raw = up_gp(v, "last")
+    var last = JsVal.of_null()
+    if last_raw.tag() != TAG_NULL {
+        if last_raw.tag() != TAG_OBJECT || last_raw.own_enumerable_string_keys().len() != 3 { return JsVal.of_undefined() }
+        if !(up_has_own(last_raw.share(), "turn")) || !(up_has_own(last_raw.share(), "step")) || !(up_has_own(last_raw.share(), "buckets")) { return JsVal.of_undefined() }
+        var tv = up_gp(last_raw.share(), "turn")
+        var sv = up_gp(last_raw.share(), "step")
+        var bk = up_parse_usage_buckets(up_gp(last_raw, "buckets"))
+        if !(up_is_nonneg_int(tv.share())) || !(up_is_nonneg_int(sv.share())) || bk.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+        last = JsVal.of_object()
+        last.set_str("turn", tv)
+        last.set_str("step", sv)
+        last.set_str("buckets", bk)
+    }
+    var out = JsVal.of_object()
+    out.set_str("totals", totals)
+    out.set_str("last", last)
+    return out
+}
+
+fn up_parse_pressure_view(v JsVal) JsVal {
+    if v.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    var ks = v.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        if k != "pressureTokens" && k != "projectedTokens" && k != "contextWindow" { return JsVal.of_undefined() }
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    var pt = up_gp(v.share(), "pressureTokens")
+    if pt.tag() != TAG_UNDEFINED {
+        if !(up_is_nonneg_int(pt.share())) { return JsVal.of_undefined() }
+        out.set_str("pressureTokens", pt)
+    }
+    var prt = up_gp(v.share(), "projectedTokens")
+    if prt.tag() != TAG_UNDEFINED {
+        if !(up_is_nonneg_int(prt.share())) { return JsVal.of_undefined() }
+        out.set_str("projectedTokens", prt)
+    }
+    var cw = up_gp(v, "contextWindow")
+    if cw.tag() != TAG_UNDEFINED {
+        if !(up_is_pos_int(cw.share())) { return JsVal.of_undefined() }
+        out.set_str("contextWindow", cw)
+    }
+    return out
+}
+
+fn up_parse_pressure_state(v JsVal) JsVal {
+    if v.tag() != TAG_OBJECT { return JsVal.of_undefined() }
+    var ks = v.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        if k != "contextWindow" && k != "pressureTokens" && k != "surfaceTokens" && k != "sampledSurfaceTokens" && k != "claim" {
+            return JsVal.of_undefined()
+        }
+        i = i + 1
+    }
+    if !(up_has_own(v.share(), "surfaceTokens")) { return JsVal.of_undefined() }
+    var st_v = up_gp(v.share(), "surfaceTokens")
+    if !(up_is_nonneg_int(st_v.share())) { return JsVal.of_undefined() }
+    var out = JsVal.of_object()
+    var cw = up_gp(v.share(), "contextWindow")
+    if cw.tag() != TAG_UNDEFINED {
+        if !(up_is_pos_int(cw.share())) { return JsVal.of_undefined() }
+        out.set_str("contextWindow", cw)
+    }
+    var pt = up_gp(v.share(), "pressureTokens")
+    if pt.tag() != TAG_UNDEFINED {
+        if !(up_is_nonneg_int(pt.share())) { return JsVal.of_undefined() }
+        out.set_str("pressureTokens", pt)
+    }
+    out.set_str("surfaceTokens", st_v)
+    var sst = up_gp(v.share(), "sampledSurfaceTokens")
+    if sst.tag() != TAG_UNDEFINED {
+        if !(up_is_nonneg_int(sst.share())) { return JsVal.of_undefined() }
+        out.set_str("sampledSurfaceTokens", sst)
+    }
+    var cl = up_gp(v, "claim")
+    if cl.tag() != TAG_UNDEFINED {
+        if cl.tag() != TAG_OBJECT || cl.own_enumerable_string_keys().len() != 3 { return JsVal.of_undefined() }
+        if !(up_has_own(cl.share(), "start")) || !(up_has_own(cl.share(), "end")) || !(up_has_own(cl.share(), "tokens")) { return JsVal.of_undefined() }
+        var cs = up_parse_seq(up_gp(cl.share(), "start"))
+        var ce = up_parse_seq(up_gp(cl.share(), "end"))
+        var ct = up_gp(cl, "tokens")
+        if cs.tag() == TAG_UNDEFINED || ce.tag() == TAG_UNDEFINED || !(up_is_nonneg_int(ct.share())) { return JsVal.of_undefined() }
+        var co = JsVal.of_object()
+        co.set_str("start", cs)
+        co.set_str("end", ce)
+        co.set_str("tokens", ct)
+        out.set_str("claim", co)
+    }
+    return out
+}
+
+fn up_clone_pressure_state(s JsVal, keep_cw bool, keep_claim bool) JsVal {
+    var out = JsVal.of_object()
+    if keep_cw {
+        var cw = up_gp(s.share(), "contextWindow")
+        if cw.tag() != TAG_UNDEFINED { out.set_str("contextWindow", cw) }
+    }
+    var pt = up_gp(s.share(), "pressureTokens")
+    if pt.tag() != TAG_UNDEFINED { out.set_str("pressureTokens", pt) }
+    out.set_str("surfaceTokens", up_gp(s.share(), "surfaceTokens"))
+    var sst = up_gp(s.share(), "sampledSurfaceTokens")
+    if sst.tag() != TAG_UNDEFINED { out.set_str("sampledSurfaceTokens", sst) }
+    if keep_claim {
+        var cl = up_gp(s, "claim")
+        if cl.tag() != TAG_UNDEFINED { out.set_str("claim", cl) }
+    }
+    return out
+}
+
+fn up_dispatch(op Str, _st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "tu_state_parse" {
+        var v = up_parse_usage_state(up_arg(args, 0))
+        if v.tag() == TAG_UNDEFINED { throw_js_val(new_error_with_stack("Invalid tokenUsage projection state", "")) }
+        return v
+    }
+    if op == "tu_state_safe" {
+        var v = up_parse_usage_state(up_arg(args, 0))
+        var out = JsVal.of_object()
+        if v.tag() != TAG_UNDEFINED {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+        } else {
+            out.set_str("success", JsVal.of_bool(false))
+            var e = JsVal.of_object()
+            e.set_str("message", JsVal.of_str("Invalid tokenUsage projection state"))
+            out.set_str("error", e)
+        }
+        return out
+    }
+    if op == "tu_view_parse" {
+        var v = up_parse_usage_buckets(up_arg(args, 0))
+        if v.tag() == TAG_UNDEFINED { throw_js_val(new_error_with_stack("Invalid tokenUsage projection view", "")) }
+        return v
+    }
+    if op == "tu_view_safe" {
+        var v = up_parse_usage_buckets(up_arg(args, 0))
+        var out = JsVal.of_object()
+        if v.tag() != TAG_UNDEFINED {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+        } else {
+            out.set_str("success", JsVal.of_bool(false))
+            var e = JsVal.of_object()
+            e.set_str("message", JsVal.of_str("Invalid tokenUsage projection view"))
+            out.set_str("error", e)
+        }
+        return out
+    }
+    if op == "tu_init" {
+        var s = JsVal.of_object()
+        s.set_str("totals", up_zero_buckets())
+        s.set_str("last", JsVal.of_null())
+        return s
+    }
+    if op == "tu_apply" {
+        var state = up_arg(args, 0)
+        var event = up_arg(args, 1)
+        var et_v = up_gp(event.share(), "type")
+        if et_v.tag() != TAG_STR { return state }
+        var et = et_v.as_str()
+        var data = up_gp(event.share(), "data")
+        if et == "llm/retry-started" {
+            var last = up_gp(state.share(), "last")
+            if last.tag() != TAG_NULL && up_gp(last.share(), "turn").as_int() == up_gp(data.share(), "turn").as_int() && up_gp(last, "step").as_int() == up_gp(data, "step").as_int() {
+                var out = JsVal.of_object()
+                out.set_str("totals", up_gp(state, "totals"))
+                out.set_str("last", JsVal.of_null())
+                return out
+            }
+            return state
+        }
+        if et != "assistant/message" && et != "assistant/attempt" {
+            return state
+        }
+        var sample = up_usage_of(event)
+        if sample.tag() == TAG_UNDEFINED { return state }
+        var turn = up_gp(data.share(), "turn").as_int()
+        var step = up_gp(data, "step").as_int()
+        var buckets = up_buckets_from(sample)
+        var last = up_gp(state.share(), "last")
+        var prev = JsVal.of_undefined()
+        if last.tag() != TAG_NULL && up_gp(last.share(), "turn").as_int() == turn && up_gp(last.share(), "step").as_int() == step {
+            prev = up_gp(last, "buckets")
+        }
+        if prev.tag() != TAG_UNDEFINED && up_buckets_equal(prev.share(), buckets.share()) {
+            return state
+        }
+        var new_last = JsVal.of_object()
+        new_last.set_str("turn", JsVal.of_int(turn))
+        new_last.set_str("step", JsVal.of_int(step))
+        new_last.set_str("buckets", buckets.share())
+        var out = JsVal.of_object()
+        out.set_str("totals", up_add_replacing(up_gp(state, "totals"), prev, buckets))
+        out.set_str("last", new_last)
+        return out
+    }
+    if op == "tu_view" {
+        return up_gp(up_arg(args, 0), "totals")
+    }
+    if op == "cp_state_parse" {
+        var v = up_parse_pressure_state(up_arg(args, 0))
+        if v.tag() == TAG_UNDEFINED { throw_js_val(new_error_with_stack("Invalid contextPressure projection state", "")) }
+        return v
+    }
+    if op == "cp_state_safe" {
+        var v = up_parse_pressure_state(up_arg(args, 0))
+        var out = JsVal.of_object()
+        if v.tag() != TAG_UNDEFINED {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+        } else {
+            out.set_str("success", JsVal.of_bool(false))
+            var e = JsVal.of_object()
+            e.set_str("message", JsVal.of_str("Invalid contextPressure projection state"))
+            out.set_str("error", e)
+        }
+        return out
+    }
+    if op == "cp_view_parse" {
+        var v = up_parse_pressure_view(up_arg(args, 0))
+        if v.tag() == TAG_UNDEFINED { throw_js_val(new_error_with_stack("Invalid contextPressure projection view", "")) }
+        return v
+    }
+    if op == "cp_view_safe" {
+        var v = up_parse_pressure_view(up_arg(args, 0))
+        var out = JsVal.of_object()
+        if v.tag() != TAG_UNDEFINED {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+        } else {
+            out.set_str("success", JsVal.of_bool(false))
+            var e = JsVal.of_object()
+            e.set_str("message", JsVal.of_str("Invalid contextPressure projection view"))
+            out.set_str("error", e)
+        }
+        return out
+    }
+    if op == "cp_init" {
+        var s = JsVal.of_object()
+        s.set_str("surfaceTokens", JsVal.of_int(0))
+        return s
+    }
+    if op == "cp_apply" {
+        var state = up_arg(args, 0)
+        var event = up_arg(args, 1)
+        var old_claim = up_gp(state.share(), "claim")
+        var fold = fold_surface_projection(old_claim.share(), event.share())
+        var next = state.share()
+        var et_v = up_gp(event.share(), "type")
+        if et_v.tag() == TAG_STR && et_v.as_str() == "request/context" {
+            var new_cw = up_gp(up_gp(event.share(), "data"), "contextWindow")
+            var old_cw = up_gp(state.share(), "contextWindow")
+            var changed = false
+            if new_cw.tag() != old_cw.tag() {
+                changed = true
+            } else {
+                if new_cw.tag() != TAG_UNDEFINED && new_cw.as_int() != old_cw.as_int() {
+                    changed = true
+                }
+            }
+            if changed {
+                if new_cw.tag() != TAG_UNDEFINED {
+                    next = up_clone_pressure_state(next, false, true)
+                    next.set_str("contextWindow", new_cw)
+                } else {
+                    next = up_clone_pressure_state(next, false, true)
+                }
+            }
+        }
+        var usage = up_usage_of(event)
+        if usage.tag() != TAG_UNDEFINED {
+            var pt = up_pressure_from(usage)
+            var cur_pt = up_gp(next.share(), "pressureTokens")
+            var cur_sst = up_gp(next.share(), "sampledSurfaceTokens")
+            var cur_st = up_gp(next.share(), "surfaceTokens").as_int()
+            if cur_pt.tag() == TAG_UNDEFINED || cur_pt.as_int() != pt || cur_sst.tag() == TAG_UNDEFINED || cur_sst.as_int() != cur_st {
+                next = up_clone_pressure_state(next, true, true)
+                next.set_str("pressureTokens", JsVal.of_int(pt))
+                next.set_str("sampledSurfaceTokens", JsVal.of_int(cur_st))
+            }
+        }
+        var delta = up_gp(fold.share(), "deltaTokens").as_int()
+        if delta != 0 {
+            var cur_st = up_gp(next.share(), "surfaceTokens").as_int()
+            next = up_clone_pressure_state(next, true, true)
+            next.set_str("surfaceTokens", JsVal.of_int(cur_st + delta))
+        }
+        var new_claim = up_gp(fold, "claim")
+        if old_claim.tag() == TAG_UNDEFINED && new_claim.tag() == TAG_UNDEFINED {
+            return next
+        }
+        var out = up_clone_pressure_state(next, true, false)
+        if new_claim.tag() != TAG_UNDEFINED {
+            out.set_str("claim", new_claim)
+        }
+        return out
+    }
+    if op == "cp_view" {
+        var s = up_arg(args, 0)
+        var out = JsVal.of_object()
+        var cw = up_gp(s.share(), "contextWindow")
+        if cw.tag() != TAG_UNDEFINED { out.set_str("contextWindow", cw) }
+        var pt = up_gp(s.share(), "pressureTokens")
+        if pt.tag() != TAG_UNDEFINED {
+            out.set_str("pressureTokens", pt.share())
+            var sst = up_gp(s.share(), "sampledSurfaceTokens")
+            if sst.tag() != TAG_UNDEFINED {
+                var proj = pt.as_int() + up_gp(s, "surfaceTokens").as_int() - sst.as_int()
+                if proj < 0 { proj = 0 }
+                out.set_str("projectedTokens", JsVal.of_int(proj))
+            }
+        }
+        return out
+    }
+    return JsVal.of_undefined()
+}
+
+type UpCb as JsCallable {
+    pub op Str
+    pub pad int
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return up_dispatch(.op.clone(), JsVal.of_undefined(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = UpCb { op: .op.clone(), pad: .pad }
+        return c
+    }
+}
+
+fn up_mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), UpCb { op: op, pad: 0 })
+}
+
+/// Build `tokenUsageProjectionDefinition` (`key: 'tokenUsage'`, `stateVersion: 2`).
+pub fn token_usage_projection_definition() JsVal {
+    var state_schema = JsVal.of_object()
+    state_schema.set_str("parse", up_mk_cb("tu_state_parse"))
+    state_schema.set_str("safeParse", up_mk_cb("tu_state_safe"))
+    var view_schema = JsVal.of_object()
+    view_schema.set_str("parse", up_mk_cb("tu_view_parse"))
+    view_schema.set_str("safeParse", up_mk_cb("tu_view_safe"))
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", view_schema)
+    wire.set_str("view", up_mk_cb("tu_view"))
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("tokenUsage"))
+    def.set_str("stateVersion", JsVal.of_int(2))
+    def.set_str("stateSchema", state_schema)
+    def.set_str("init", up_mk_cb("tu_init"))
+    def.set_str("apply", up_mk_cb("tu_apply"))
+    def.set_str("wire", wire)
+    return def
+}
+
+/// Build `contextPressureProjectionDefinition` (`key: 'contextPressure'`, `stateVersion: 5`).
+pub fn context_pressure_projection_definition() JsVal {
+    var state_schema = JsVal.of_object()
+    state_schema.set_str("parse", up_mk_cb("cp_state_parse"))
+    state_schema.set_str("safeParse", up_mk_cb("cp_state_safe"))
+    var view_schema = JsVal.of_object()
+    view_schema.set_str("parse", up_mk_cb("cp_view_parse"))
+    view_schema.set_str("safeParse", up_mk_cb("cp_view_safe"))
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", view_schema)
+    wire.set_str("view", up_mk_cb("cp_view"))
+    wire.set_str("summary", JsVal.of_bool(false))
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("contextPressure"))
+    def.set_str("stateVersion", JsVal.of_int(5))
+    def.set_str("stateSchema", state_schema)
+    def.set_str("init", up_mk_cb("cp_init"))
+    def.set_str("apply", up_mk_cb("cp_apply"))
+    def.set_str("wire", wire)
+    return def
+}

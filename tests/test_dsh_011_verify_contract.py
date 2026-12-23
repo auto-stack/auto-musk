@@ -270,7 +270,7 @@ class Plan011VerifyContractTest(unittest.TestCase):
             ).stdout.strip()
 
             virtual_leaf = f"""
-[leaves."099"]
+[leaves."999"]
 name = "schemastery-probe"
 package_json = "vendor/schemastery/package.json"
 package_json_blob = "{schema_pkg_blob}"
@@ -290,9 +290,9 @@ map = "upstream/maps/vendor/cosmokit/src/index.toml"
             )
             self.assertEqual(p_ok.returncode, 0, msg=f"{p_ok.stdout}\n{p_ok.stderr}")
             graph = json.loads((out_ok / "workspace-graph.json").read_text(encoding="utf-8"))
-            self.assertEqual(graph["leaves"]["099"]["resolved_runtime_edges"], ["vendor/cosmokit/src/index.ts"])
-            self.assertEqual(graph["leaves"]["099"]["type_imports"], ["@standard-schema/spec"])
-            # 008 & 009 share types.ts and 018..022 share schemastery/src/index.ts with virtual 099.
+            self.assertEqual(graph["leaves"]["999"]["resolved_runtime_edges"], ["vendor/cosmokit/src/index.ts"])
+            self.assertEqual(graph["leaves"]["999"]["type_imports"], ["@standard-schema/spec"])
+            # 008 & 009 share types.ts and 018..022 share schemastery/src/index.ts with virtual 999.
             orig_sources = {v["source"] for v in tomllib.loads(orig_lock)["leaves"].values()}
             expected_unique = len(orig_sources | {"vendor/schemastery/src/index.ts"})
             self.assertEqual(graph["unique_source_count"], expected_unique)

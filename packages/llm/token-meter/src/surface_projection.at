@@ -1,0 +1,85 @@
+// Pure Auto `@deepseek-ai/dsh-token-meter/surface-projection` mirrored from
+// `packages/llm/token-meter/src/surface-projection.ts`
+// (blob b23d31e1926d74318c20dcecfdc2a4089eca4e98) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use dsh_session.index.derive_event_message
+use dsh_session.index.is_surface_event
+use dsh_session.index.session_seq
+use estimate.estimate_message
+
+const TAG_STR int = 4
+
+fn sp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+/// Fold one committed event onto a running surface-token total (`foldSurfaceProjection`).
+pub fn fold_surface_projection(claim JsVal, event JsVal) JsVal {
+    var ev_type = sp_gp(event.share(), "type")
+    var et = ""
+    if ev_type.tag() == TAG_STR {
+        et = ev_type.as_str()
+    }
+    if et == "compaction/summary" || et == "compaction/prune" {
+        var data = sp_gp(event, "data")
+        var range = sp_gp(data.share(), "shadowedRange")
+        var c = JsVal.of_object()
+        c.set_str("start", session_seq(sp_gp(range.share(), "start")))
+        c.set_str("end", session_seq(sp_gp(range, "end")))
+        c.set_str("tokens", sp_gp(data, "shadowedTokenCount"))
+        var out = JsVal.of_object()
+        out.set_str("deltaTokens", JsVal.of_int(0))
+        out.set_str("claim", c)
+        return out
+    }
+    if !(is_surface_event(event.share())) {
+        var out = JsVal.of_object()
+        out.set_str("deltaTokens", JsVal.of_int(0))
+        out.set_str("claim", JsVal.of_undefined())
+        return out
+    }
+    var msg = derive_event_message(event.share(), JsVal.of_undefined())
+    var tokens = 0
+    if !(is_nullable(msg.share())) {
+        tokens = estimate_message(msg)
+    }
+    var op = sp_gp(event.share(), "surfaceOp")
+    if op.tag() == TAG_STR && op.as_str() == "append" {
+        var out = JsVal.of_object()
+        out.set_str("deltaTokens", JsVal.of_int(tokens))
+        out.set_str("claim", JsVal.of_undefined())
+        return out
+    }
+    if is_nullable(claim.share()) {
+        var out = JsVal.of_object()
+        out.set_str("deltaTokens", JsVal.of_int(0))
+        out.set_str("claim", JsVal.of_undefined())
+        return out
+    }
+    var c_start = sp_gp(claim.share(), "start").as_int()
+    var c_end = sp_gp(claim.share(), "end").as_int()
+    var op_start = sp_gp(op.share(), "startSeq").as_int()
+    var op_end = sp_gp(op, "endSeq").as_int()
+    if c_start != op_start || c_end != op_end {
+        var seq = sp_gp(event, "seq").as_int()
+        throw_js_val(new_error_with_stack(
+            "token surface: replace at seq " + seq.to(Str) + " over range " + op_start.to(Str) + "-" + op_end.to(Str) + " has no adjacent shadow price (armed claim covers " + c_start.to(Str) + "-" + c_end.to(Str) + ")",
+            ""
+        ))
+        return JsVal.of_undefined()
+    }
+    var c_tokens = sp_gp(claim, "tokens").as_int()
+    var out = JsVal.of_object()
+    out.set_str("deltaTokens", JsVal.of_int(tokens - c_tokens))
+    out.set_str("claim", JsVal.of_undefined())
+    return out
+}
