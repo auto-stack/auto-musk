@@ -1,0 +1,835 @@
+// Pure Auto `@deepseek-ai/dsh-user-questions/projection` mirrored from
+// `packages/interaction/user-questions/src/projection.ts`
+// (blob 06287b8429f3c8d089102b4b0a0c4fffdb33d6d1) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm.index.tool_call_id
+use dsh_session.index.TOOL_OUTCOME_UNKNOWN
+use dsh_session.index.session_log_offset
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+const FN_REGULAR int = 0
+
+pub const ASK_USER_QUESTION_TOOL Str = "ask_user_question"
+pub const TIMED_WAIT_PARAMETER Str = "timeout"
+
+fn pr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pr_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pr_has_own(obj JsVal, key Str) bool {
+    if is_nullable(obj) || obj.tag() != TAG_OBJECT {
+        return false
+    }
+    return obj.find_own_entry_slot(JsKey.str(key)) >= 0
+}
+
+fn pr_is_record(v JsVal) bool {
+    return v.tag() == TAG_OBJECT
+}
+
+fn pr_str_list_contains(items List<Str>, target Str) bool {
+    var i = 0
+    while i < items.len() {
+        if items.get(i).clone() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn pr_throw_error(msg Str) void {
+    throw_js_val(new_error_with_stack(msg, ""))
+}
+
+fn pr_try_json_parse(text Str) JsVal {
+    var out = JsVal.of_object()
+    var ok = true
+    var val = JsVal.of_undefined()
+    try {
+        val = js_json_parse(text)
+    } catch m {
+        var _e = take_thrown_val(m)
+        ok = false
+    }
+    out.set_str("ok", JsVal.of_bool(ok))
+    out.set_str("value", val)
+    return out
+}
+
+var _pr_empty_view_box List<JsVal> = List<JsVal>.new()
+
+fn pr_empty_view() JsVal {
+    if _pr_empty_view_box.len() == 0 {
+        var v = JsVal.of_object()
+        v.set_str("active", JsVal.of_array())
+        v.set_str("settled", JsVal.of_array())
+        _pr_empty_view_box.push(v.move)
+    }
+    return _pr_empty_view_box.get(0).share()
+}
+
+fn pr_initial_fold() JsVal {
+    var f = JsVal.of_object()
+    f.set_str("timed", JsVal.of_bool(false))
+    f.set_str("questions", pr_empty_view())
+    return f
+}
+
+fn pr_clone_option(opt JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("label", pr_gp(opt.share(), "label"))
+    var desc = pr_gp(opt, "description")
+    if desc.tag() == TAG_STR {
+        out.set_str("description", desc)
+    }
+    return out
+}
+
+fn pr_is_valid_tool_option(v JsVal) bool {
+    if !(pr_is_record(v.share())) { return false }
+    if !(pr_has_own(v.share(), "label")) || pr_gp(v.share(), "label").tag() != TAG_STR { return false }
+    if pr_has_own(v.share(), "description") {
+        var d = pr_gp(v, "description")
+        if d.tag() != TAG_UNDEFINED && d.tag() != TAG_STR { return false }
+    }
+    return true
+}
+
+fn pr_is_valid_tool_question(v JsVal) bool {
+    if !(pr_is_record(v.share())) { return false }
+    if !(pr_has_own(v.share(), "id")) || pr_gp(v.share(), "id").tag() != TAG_STR { return false }
+    if !(pr_has_own(v.share(), "question")) || pr_gp(v.share(), "question").tag() != TAG_STR { return false }
+    if pr_has_own(v.share(), "header") {
+        var h = pr_gp(v.share(), "header")
+        if h.tag() != TAG_UNDEFINED && h.tag() != TAG_STR { return false }
+    }
+    if pr_has_own(v.share(), "multi_select") {
+        var ms = pr_gp(v.share(), "multi_select")
+        if ms.tag() != TAG_UNDEFINED && ms.tag() != TAG_BOOL { return false }
+    }
+    if pr_has_own(v.share(), "options") {
+        var opts = pr_gp(v, "options")
+        if opts.tag() != TAG_UNDEFINED {
+            if opts.tag() != TAG_ARRAY { return false }
+            var i = 0
+            while i < opts.arr_len() {
+                if !(pr_is_valid_tool_option(opts.arr_get(i))) { return false }
+                i = i + 1
+            }
+        }
+    }
+    return true
+}
+
+fn pr_normalize_tool_question(q JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("id", pr_gp(q.share(), "id"))
+    out.set_str("question", pr_gp(q.share(), "question"))
+    var h = pr_gp(q.share(), "header")
+    if h.tag() == TAG_STR {
+        out.set_str("header", h)
+    }
+    var opts = pr_gp(q.share(), "options")
+    if opts.tag() == TAG_ARRAY {
+        var norm_opts = JsVal.of_array()
+        var i = 0
+        while i < opts.arr_len() {
+            norm_opts.arr_push(pr_clone_option(opts.arr_get(i)))
+            i = i + 1
+        }
+        out.set_str("options", norm_opts)
+    }
+    var ms = pr_gp(q, "multi_select")
+    if ms.tag() == TAG_BOOL {
+        out.set_str("multiSelect", ms)
+    }
+    return out
+}
+
+fn pr_parse_answer_item(v JsVal, strict bool) JsVal {
+    var fail_res = JsVal.of_undefined()
+    if !(pr_is_record(v.share())) { return fail_res }
+    if strict {
+        var keys = v.own_enumerable_string_keys()
+        var ki = 0
+        while ki < keys.len() {
+            var k = keys.get(ki).clone()
+            if k != "id" && k != "selected" && k != "custom" { return fail_res }
+            ki = ki + 1
+        }
+    }
+    var id_v = pr_gp(v.share(), "id")
+    if id_v.tag() != TAG_STR { return fail_res }
+    var sel_v = pr_gp(v.share(), "selected")
+    if sel_v.tag() != TAG_ARRAY { return fail_res }
+    var norm_sel = JsVal.of_array()
+    var i = 0
+    while i < sel_v.arr_len() {
+        var s = sel_v.arr_get(i)
+        if s.tag() != TAG_STR { return fail_res }
+        norm_sel.arr_push(s)
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("id", id_v)
+    out.set_str("selected", norm_sel)
+    var custom_v = pr_gp(v, "custom")
+    if custom_v.tag() != TAG_UNDEFINED {
+        if custom_v.tag() != TAG_STR { return fail_res }
+        out.set_str("custom", custom_v)
+    }
+    return out
+}
+
+fn pr_parse_strict_option(v JsVal) JsVal {
+    if !(pr_is_record(v.share())) { return JsVal.of_undefined() }
+    var keys = v.own_enumerable_string_keys()
+    var ki = 0
+    while ki < keys.len() {
+        var k = keys.get(ki).clone()
+        if k != "label" && k != "description" { return JsVal.of_undefined() }
+        ki = ki + 1
+    }
+    var lbl = pr_gp(v.share(), "label")
+    if lbl.tag() != TAG_STR { return JsVal.of_undefined() }
+    var out = JsVal.of_object()
+    out.set_str("label", lbl)
+    var d = pr_gp(v, "description")
+    if d.tag() != TAG_UNDEFINED {
+        if d.tag() != TAG_STR { return JsVal.of_undefined() }
+        out.set_str("description", d)
+    }
+    return out
+}
+
+fn pr_parse_strict_question(v JsVal) JsVal {
+    if !(pr_is_record(v.share())) { return JsVal.of_undefined() }
+    var keys = v.own_enumerable_string_keys()
+    var ki = 0
+    while ki < keys.len() {
+        var k = keys.get(ki).clone()
+        if k != "id" && k != "question" && k != "detail" && k != "header" && k != "options" && k != "multiSelect" {
+            return JsVal.of_undefined()
+        }
+        ki = ki + 1
+    }
+    var id_v = pr_gp(v.share(), "id")
+    var q_v = pr_gp(v.share(), "question")
+    if id_v.tag() != TAG_STR || q_v.tag() != TAG_STR { return JsVal.of_undefined() }
+    var out = JsVal.of_object()
+    out.set_str("id", id_v)
+    out.set_str("question", q_v)
+    var det = pr_gp(v.share(), "detail")
+    if det.tag() != TAG_UNDEFINED {
+        if det.tag() != TAG_STR { return JsVal.of_undefined() }
+        out.set_str("detail", det)
+    }
+    var hdr = pr_gp(v.share(), "header")
+    if hdr.tag() != TAG_UNDEFINED {
+        if hdr.tag() != TAG_STR { return JsVal.of_undefined() }
+        out.set_str("header", hdr)
+    }
+    var opts = pr_gp(v.share(), "options")
+    if opts.tag() != TAG_UNDEFINED {
+        if opts.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+        var norm_opts = JsVal.of_array()
+        var i = 0
+        while i < opts.arr_len() {
+            var no = pr_parse_strict_option(opts.arr_get(i))
+            if no.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+            norm_opts.arr_push(no)
+            i = i + 1
+        }
+        out.set_str("options", norm_opts)
+    }
+    var ms = pr_gp(v, "multiSelect")
+    if ms.tag() != TAG_UNDEFINED {
+        if ms.tag() != TAG_BOOL { return JsVal.of_undefined() }
+        out.set_str("multiSelect", ms)
+    }
+    return out
+}
+
+fn pr_parse_view(v JsVal, err_box JsVal) JsVal {
+    if !(pr_is_record(v.share())) { return JsVal.of_undefined() }
+    var keys = v.own_enumerable_string_keys()
+    if keys.len() != 2 { return JsVal.of_undefined() }
+    if !(pr_has_own(v.share(), "active")) || !(pr_has_own(v.share(), "settled")) { return JsVal.of_undefined() }
+    var active = pr_gp(v.share(), "active")
+    var settled = pr_gp(v, "settled")
+    if active.tag() != TAG_ARRAY || settled.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+
+    var norm_active = JsVal.of_array()
+    var seen_ids = List<Str>.new()
+    var i = 0
+    while i < active.arr_len() {
+        var row = active.arr_get(i)
+        if !(pr_is_record(row.share())) { return JsVal.of_undefined() }
+        var rkeys = row.own_enumerable_string_keys()
+        if rkeys.len() != 3 { return JsVal.of_undefined() }
+        if !(pr_has_own(row.share(), "callId")) || !(pr_has_own(row.share(), "questions")) || !(pr_has_own(row.share(), "state")) {
+            return JsVal.of_undefined()
+        }
+        var cid = pr_gp(row.share(), "callId")
+        if cid.tag() != TAG_STR || cid.as_str().len() < 1 { return JsVal.of_undefined() }
+        var cid_s = cid.as_str()
+        if pr_str_list_contains(seen_ids, cid_s.clone()) {
+            err_box.set_str("msg", JsVal.of_str("callIds must be unique"))
+            return JsVal.of_undefined()
+        }
+        seen_ids.push(cid_s.clone())
+        var st_v = pr_gp(row.share(), "state")
+        if st_v.tag() != TAG_STR || (st_v.as_str() != "open" && st_v.as_str() != "continued") {
+            return JsVal.of_undefined()
+        }
+        var qs = pr_gp(row, "questions")
+        if qs.tag() != TAG_ARRAY || qs.arr_len() < 1 { return JsVal.of_undefined() }
+        var norm_qs = JsVal.of_array()
+        var qi = 0
+        while qi < qs.arr_len() {
+            var nq = pr_parse_strict_question(qs.arr_get(qi))
+            if nq.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+            norm_qs.arr_push(nq)
+            qi = qi + 1
+        }
+        var nrows = JsVal.of_object()
+        nrows.set_str("callId", JsVal.of_str(tool_call_id(cid_s)))
+        nrows.set_str("questions", norm_qs)
+        nrows.set_str("state", st_v)
+        norm_active.arr_push(nrows)
+        i = i + 1
+    }
+
+    var norm_settled = JsVal.of_array()
+    i = 0
+    while i < settled.arr_len() {
+        var row = settled.arr_get(i)
+        if !(pr_is_record(row.share())) { return JsVal.of_undefined() }
+        var rkeys = row.own_enumerable_string_keys()
+        if rkeys.len() != 2 { return JsVal.of_undefined() }
+        if !(pr_has_own(row.share(), "callId")) || !(pr_has_own(row.share(), "answers")) {
+            return JsVal.of_undefined()
+        }
+        var cid = pr_gp(row.share(), "callId")
+        if cid.tag() != TAG_STR || cid.as_str().len() < 1 { return JsVal.of_undefined() }
+        var ans = pr_gp(row, "answers")
+        if ans.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+        var norm_ans = JsVal.of_array()
+        var ai = 0
+        while ai < ans.arr_len() {
+            var na = pr_parse_answer_item(ans.arr_get(ai), true)
+            if na.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+            norm_ans.arr_push(na)
+            ai = ai + 1
+        }
+        var ns = JsVal.of_object()
+        ns.set_str("callId", JsVal.of_str(tool_call_id(cid.as_str())))
+        ns.set_str("answers", norm_ans)
+        norm_settled.arr_push(ns)
+        i = i + 1
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("active", norm_active)
+    out.set_str("settled", norm_settled)
+    return out
+}
+
+fn pr_parse_state(v JsVal, err_box JsVal) JsVal {
+    if !(pr_is_record(v.share())) { return JsVal.of_undefined() }
+    var keys = v.own_enumerable_string_keys()
+    if keys.len() != 3 { return JsVal.of_undefined() }
+    if !(pr_has_own(v.share(), "inheritedEventCount")) || !(pr_has_own(v.share(), "timed")) || !(pr_has_own(v.share(), "questions")) {
+        return JsVal.of_undefined()
+    }
+    var iec = pr_gp(v.share(), "inheritedEventCount")
+    var iec_tag = iec.tag()
+    if iec_tag != TAG_INT && iec_tag != TAG_FLOAT { return JsVal.of_undefined() }
+    var iec_off = JsVal.of_undefined()
+    var ok_off = true
+    try {
+        iec_off = session_log_offset(iec)
+    } catch m {
+        var _e = take_thrown_val(m)
+        ok_off = false
+    }
+    if !ok_off { return JsVal.of_undefined() }
+    var timed = pr_gp(v.share(), "timed")
+    if timed.tag() != TAG_BOOL { return JsVal.of_undefined() }
+    var qs = pr_parse_view(pr_gp(v, "questions"), err_box)
+    if qs.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+    var out = JsVal.of_object()
+    out.set_str("inheritedEventCount", iec_off)
+    out.set_str("timed", timed)
+    out.set_str("questions", qs)
+    return out
+}
+
+/// True only for an `ask_user_question` schema whose parameters declare `timeout`.
+pub fn is_timed_ask_user_question_schema(tool JsVal) bool {
+    var nm = pr_gp(tool.share(), "name")
+    if nm.tag() != TAG_STR || nm.as_str() != ASK_USER_QUESTION_TOOL {
+        return false
+    }
+    var params = pr_gp(tool, "parameters")
+    var props = pr_gp(params, "properties")
+    if !(pr_is_record(props.share())) {
+        return false
+    }
+    return pr_has_own(props, TIMED_WAIT_PARAMETER)
+}
+
+/// Parse logged `ask_user_question` arguments into normalized question items, or `undefined` (`null`).
+pub fn questions_of(arguments_text Str) JsVal {
+    var pr = pr_try_json_parse(arguments_text)
+    if !(pr_gp(pr.share(), "ok").as_bool()) {
+        return JsVal.of_null()
+    }
+    var parsed = pr_gp(pr, "value")
+    if !(pr_is_record(parsed.share())) {
+        return JsVal.of_null()
+    }
+    var qs = pr_gp(parsed, "questions")
+    if qs.tag() != TAG_ARRAY || qs.arr_len() < 1 {
+        return JsVal.of_null()
+    }
+    var out = JsVal.of_array()
+    var i = 0
+    while i < qs.arr_len() {
+        var q = qs.arr_get(i)
+        if !(pr_is_valid_tool_question(q.share())) {
+            return JsVal.of_null()
+        }
+        out.arr_push(pr_normalize_tool_question(q))
+        i = i + 1
+    }
+    return out
+}
+
+fn pr_first_text_block(content JsVal) JsVal {
+    if content.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+    var i = 0
+    while i < content.arr_len() {
+        var b = content.arr_get(i)
+        var tp = pr_gp(b.share(), "type")
+        if tp.tag() == TAG_STR && tp.as_str() == "text" {
+            return pr_gp(b, "text")
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn pr_is_pending_result(content JsVal) bool {
+    var tx = pr_first_text_block(content)
+    if tx.tag() != TAG_STR { return false }
+    var pr = pr_try_json_parse(tx.as_str())
+    if !(pr_gp(pr.share(), "ok").as_bool()) { return false }
+    var v = pr_gp(pr, "value")
+    if !(pr_is_record(v.share())) { return false }
+    var p = pr_gp(v, "pending")
+    return p.tag() == TAG_BOOL && p.as_bool()
+}
+
+fn pr_answer_batch_of(content JsVal) JsVal {
+    var tx = pr_first_text_block(content)
+    if tx.tag() != TAG_STR { return JsVal.of_null() }
+    var pr = pr_try_json_parse(tx.as_str())
+    if !(pr_gp(pr.share(), "ok").as_bool()) { return JsVal.of_null() }
+    var v = pr_gp(pr, "value")
+    if !(pr_is_record(v.share())) { return JsVal.of_null() }
+    var ans = pr_gp(v, "answers")
+    if ans.tag() != TAG_ARRAY { return JsVal.of_null() }
+    var out = JsVal.of_array()
+    var i = 0
+    while i < ans.arr_len() {
+        var item = pr_parse_answer_item(ans.arr_get(i), true)
+        if item.tag() == TAG_UNDEFINED { return JsVal.of_null() }
+        out.arr_push(item)
+        i = i + 1
+    }
+    return out
+}
+
+fn pr_active_has(active JsVal, cid Str) bool {
+    var i = 0
+    while i < active.arr_len() {
+        var row = active.arr_get(i)
+        var c = pr_gp(row, "callId")
+        if c.tag() == TAG_STR && c.as_str() == cid {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn pr_filter_out_active(active JsVal, cid Str) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < active.arr_len() {
+        var row = active.arr_get(i)
+        var c = pr_gp(row.share(), "callId")
+        if c.tag() != TAG_STR || c.as_str() != cid {
+            out.arr_push(row)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn pr_settle_question(v JsVal, cid Str, answers JsVal) JsVal {
+    var active = pr_gp(v.share(), "active")
+    var found = JsVal.of_undefined()
+    var i = 0
+    while i < active.arr_len() {
+        var row = active.arr_get(i)
+        var c = pr_gp(row.share(), "callId")
+        if c.tag() == TAG_STR && c.as_str() == cid {
+            found = row
+            break
+        }
+        i = i + 1
+    }
+    if found.tag() == TAG_UNDEFINED {
+        return v
+    }
+    var settled_next = JsVal.of_array()
+    var old_settled = pr_gp(v, "settled")
+    i = 0
+    while i < old_settled.arr_len() {
+        settled_next.arr_push(old_settled.arr_get(i))
+        i = i + 1
+    }
+    var entry = JsVal.of_object()
+    entry.set_str("callId", pr_gp(found, "callId"))
+    entry.set_str("answers", answers)
+    settled_next.arr_push(entry)
+    var out = JsVal.of_object()
+    out.set_str("active", pr_filter_out_active(active, cid))
+    out.set_str("settled", settled_next)
+    return out
+}
+
+/// Apply one Session event to this Session's question fold (`applyUserQuestionEvent`).
+pub fn apply_user_question_event(fold JsVal, event JsVal) JsVal {
+    var v = pr_gp(fold.share(), "questions")
+    var ev_type = pr_gp(event.share(), "type")
+    if ev_type.tag() != TAG_STR {
+        return fold
+    }
+    var et = ev_type.as_str()
+    var data = pr_gp(event, "data")
+    if et == "request/header" {
+        var header = pr_gp(data, "header")
+        var tools = pr_gp(header, "tools")
+        var timed = false
+        if tools.tag() == TAG_ARRAY {
+            var i = 0
+            while i < tools.arr_len() {
+                var tool = tools.arr_get(i)
+                if pr_is_record(tool.share()) && pr_gp(tool.share(), "name").tag() == TAG_STR && pr_is_record(pr_gp(tool.share(), "parameters")) {
+                    if is_timed_ask_user_question_schema(tool) {
+                        timed = true
+                        break
+                    }
+                }
+                i = i + 1
+            }
+        }
+        var old_timed = pr_gp(fold.share(), "timed").as_bool()
+        if timed == old_timed {
+            return fold
+        }
+        var out = JsVal.of_object()
+        out.set_str("timed", JsVal.of_bool(timed))
+        out.set_str("questions", v)
+        return out
+    }
+    if et == "tool/call" {
+        var old_timed = pr_gp(fold.share(), "timed").as_bool()
+        if !old_timed { return fold }
+        var nm = pr_gp(data.share(), "name")
+        if nm.tag() != TAG_STR || nm.as_str() != ASK_USER_QUESTION_TOOL { return fold }
+        var raw_args = pr_gp(data.share(), "arguments")
+        if raw_args.tag() != TAG_STR { return fold }
+        var qs = questions_of(raw_args.as_str())
+        if qs.tag() == TAG_NULL { return fold }
+        var cid = pr_gp(data, "callId")
+        var cid_s = cid.as_str()
+        var next_active = pr_filter_out_active(pr_gp(v.share(), "active"), cid_s)
+        var row = JsVal.of_object()
+        row.set_str("callId", cid)
+        row.set_str("questions", qs)
+        row.set_str("state", JsVal.of_str("open"))
+        next_active.arr_push(row)
+        var next_v = JsVal.of_object()
+        next_v.set_str("active", next_active)
+        next_v.set_str("settled", pr_gp(v, "settled"))
+        var out = JsVal.of_object()
+        out.set_str("timed", JsVal.of_bool(old_timed))
+        out.set_str("questions", next_v)
+        return out
+    }
+    if et == "tool/result" {
+        var msg = pr_gp(data.share(), "message")
+        var cid = pr_gp(msg.share(), "toolCallId")
+        var cid_s = cid.as_str()
+        var active = pr_gp(v.share(), "active")
+        if !(pr_active_has(active.share(), cid_s.clone())) {
+            return fold
+        }
+        var content = pr_gp(msg.share(), "content")
+        var err_obj = pr_gp(data, "error")
+        var err_code = pr_gp(err_obj.share(), "code")
+        var is_unknown = err_code.tag() == TAG_STR && err_code.as_str() == TOOL_OUTCOME_UNKNOWN
+        if pr_is_pending_result(content.share()) || is_unknown {
+            var next_active = JsVal.of_array()
+            var i = 0
+            while i < active.arr_len() {
+                var row = active.arr_get(i)
+                var rc = pr_gp(row.share(), "callId")
+                if rc.tag() == TAG_STR && rc.as_str() == cid_s {
+                    var nrow = JsVal.of_object()
+                    nrow.set_str("callId", rc)
+                    nrow.set_str("questions", pr_gp(row, "questions"))
+                    nrow.set_str("state", JsVal.of_str("continued"))
+                    next_active.arr_push(nrow)
+                } else {
+                    next_active.arr_push(row)
+                }
+                i = i + 1
+            }
+            var next_v = JsVal.of_object()
+            next_v.set_str("active", next_active)
+            next_v.set_str("settled", pr_gp(v, "settled"))
+            var out = JsVal.of_object()
+            out.set_str("timed", pr_gp(fold, "timed"))
+            out.set_str("questions", next_v)
+            return out
+        }
+        var is_err_v = pr_gp(msg, "isError")
+        var is_err = is_err_v.tag() == TAG_BOOL && is_err_v.as_bool()
+        var answers = JsVal.of_null()
+        if err_obj.tag() == TAG_UNDEFINED && !is_err {
+            answers = pr_answer_batch_of(content)
+        }
+        var next_v = JsVal.of_undefined()
+        if answers.tag() == TAG_NULL {
+            next_v = JsVal.of_object()
+            next_v.set_str("active", pr_filter_out_active(active, cid_s))
+            next_v.set_str("settled", pr_gp(v, "settled"))
+        } else {
+            next_v = pr_settle_question(v, cid_s, answers)
+        }
+        var out = JsVal.of_object()
+        out.set_str("timed", pr_gp(fold, "timed"))
+        out.set_str("questions", next_v)
+        return out
+    }
+    if et == "tool/ptc-dispatch" {
+        var nm = pr_gp(data.share(), "name")
+        var is_err = pr_gp(data.share(), "isError").tag() == TAG_BOOL && pr_gp(data.share(), "isError").as_bool()
+        var content = pr_gp(data.share(), "content")
+        if nm.tag() != TAG_STR || nm.as_str() != ASK_USER_QUESTION_TOOL || is_err || !(pr_is_pending_result(content)) {
+            return fold
+        }
+        var qs = questions_of(js_json_stringify(pr_gp(data.share(), "arguments")))
+        if qs.tag() == TAG_NULL { return fold }
+        var cid = pr_gp(data, "subCallId")
+        var cid_s = cid.as_str()
+        var next_active = pr_filter_out_active(pr_gp(v.share(), "active"), cid_s)
+        var row = JsVal.of_object()
+        row.set_str("callId", cid)
+        row.set_str("questions", qs)
+        row.set_str("state", JsVal.of_str("continued"))
+        next_active.arr_push(row)
+        var next_v = JsVal.of_object()
+        next_v.set_str("active", next_active)
+        next_v.set_str("settled", pr_gp(v, "settled"))
+        var out = JsVal.of_object()
+        out.set_str("timed", pr_gp(fold, "timed"))
+        out.set_str("questions", next_v)
+        return out
+    }
+    if et == "user/message" {
+        var src = pr_gp(data.share(), "source")
+        var kind = pr_gp(src.share(), "kind")
+        if kind.tag() != TAG_STR || kind.as_str() != "user-question-reply" {
+            return fold
+        }
+        var cid = pr_gp(src, "callId").as_str()
+        var answers = pr_answer_batch_of(pr_gp(data, "content"))
+        if answers.tag() == TAG_NULL {
+            answers = JsVal.of_array()
+        }
+        var next_v = pr_settle_question(v.share(), cid, answers)
+        if next_v.raw == v.raw {
+            return fold
+        }
+        var out = JsVal.of_object()
+        out.set_str("timed", pr_gp(fold, "timed"))
+        out.set_str("questions", next_v)
+        return out
+    }
+    return fold
+}
+
+/// Fold a whole Session event list into its `UserQuestionProjectionView`.
+pub fn fold_user_questions(events JsVal) JsVal {
+    var fold = pr_initial_fold()
+    var i = 0
+    while i < events.arr_len() {
+        fold = apply_user_question_event(fold, events.arr_get(i))
+        i = i + 1
+    }
+    return pr_gp(fold, "questions")
+}
+
+fn pr_dispatch(op Str, _st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "state_parse" {
+        var eb = JsVal.of_object()
+        eb.set_str("msg", JsVal.of_str("Invalid userQuestions projection state"))
+        var v = pr_parse_state(pr_arg(args, 0), eb.share())
+        if v.tag() == TAG_UNDEFINED { pr_throw_error(pr_gp(eb, "msg").as_str()) }
+        return v
+    }
+    if op == "state_safe_parse" {
+        var eb = JsVal.of_object()
+        eb.set_str("msg", JsVal.of_str("Invalid userQuestions projection state"))
+        var v = pr_parse_state(pr_arg(args, 0), eb.share())
+        var out = JsVal.of_object()
+        if v.tag() != TAG_UNDEFINED {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+        } else {
+            out.set_str("success", JsVal.of_bool(false))
+            var err = JsVal.of_object()
+            err.set_str("message", pr_gp(eb, "msg"))
+            out.set_str("error", err)
+        }
+        return out
+    }
+    if op == "view_parse" {
+        var eb = JsVal.of_object()
+        eb.set_str("msg", JsVal.of_str("Invalid userQuestions projection view"))
+        var v = pr_parse_view(pr_arg(args, 0), eb.share())
+        if v.tag() == TAG_UNDEFINED { pr_throw_error(pr_gp(eb, "msg").as_str()) }
+        return v
+    }
+    if op == "view_safe_parse" {
+        var eb = JsVal.of_object()
+        eb.set_str("msg", JsVal.of_str("Invalid userQuestions projection view"))
+        var v = pr_parse_view(pr_arg(args, 0), eb.share())
+        var out = JsVal.of_object()
+        if v.tag() != TAG_UNDEFINED {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+        } else {
+            out.set_str("success", JsVal.of_bool(false))
+            var err = JsVal.of_object()
+            err.set_str("message", pr_gp(eb, "msg"))
+            out.set_str("error", err)
+        }
+        return out
+    }
+    if op == "proj_init" {
+        var o = pr_initial_fold()
+        o.set_str("inheritedEventCount", pr_arg(args, 1))
+        return o
+    }
+    if op == "proj_apply" {
+        var state = pr_arg(args, 0)
+        var event = pr_arg(args, 1)
+        var seq = pr_gp(event.share(), "seq").as_int()
+        var iec = pr_gp(state.share(), "inheritedEventCount").as_int()
+        if seq < iec {
+            return state
+        }
+        var next_fold = apply_user_question_event(state.share(), event)
+        if next_fold.raw == state.raw {
+            return state
+        }
+        var out = JsVal.of_object()
+        out.set_str("inheritedEventCount", pr_gp(state, "inheritedEventCount"))
+        out.set_str("timed", pr_gp(next_fold.share(), "timed"))
+        out.set_str("questions", pr_gp(next_fold, "questions"))
+        return out
+    }
+    if op == "proj_view" {
+        return pr_gp(pr_arg(args, 0), "questions")
+    }
+    return JsVal.of_undefined()
+}
+
+type PrCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pr_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PrCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn pr_mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PrCb { op: op, state: JsVal.of_undefined() })
+}
+
+/// Build `userQuestionProjectionDefinition` (`key: 'userQuestions'`, `stateVersion: 2`).
+pub fn user_question_projection_definition() JsVal {
+    var state_schema = JsVal.of_object()
+    state_schema.set_str("parse", pr_mk_cb("state_parse"))
+    state_schema.set_str("safeParse", pr_mk_cb("state_safe_parse"))
+
+    var view_schema = JsVal.of_object()
+    view_schema.set_str("parse", pr_mk_cb("view_parse"))
+    view_schema.set_str("safeParse", pr_mk_cb("view_safe_parse"))
+
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", view_schema)
+    wire.set_str("view", pr_mk_cb("proj_view"))
+
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("userQuestions"))
+    def.set_str("stateVersion", JsVal.of_int(2))
+    def.set_str("stateSchema", state_schema)
+    def.set_str("init", pr_mk_cb("proj_init"))
+    def.set_str("apply", pr_mk_cb("proj_apply"))
+    def.set_str("wire", wire)
+    return def
+}
