@@ -1,0 +1,141 @@
+// Pure Auto `@deepseek-ai/dsh-token-meter/route-pricing` mirrored from
+// `packages/llm/token-meter/src/route-pricing.ts`
+// (blob 03a1c519c387faf59751d3ac7a9cccf8eb8a0f31) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use estimate.estimate_content
+
+fn rp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rp_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn rp_text_block_tokens(text JsVal) int {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", text)
+    var arr = JsVal.of_array()
+    arr.arr_push(b)
+    return estimate_content(arr)
+}
+
+/// Price one ordered surface under its model-request attachment projection.
+pub fn price_surface(nodes JsVal, pricing JsVal, file_text JsVal) JsVal {
+    var has_pricing = !(is_nullable(pricing.share()))
+    var has_file_fn = !(is_nullable(file_text.share()))
+    var images = JsVal.of_array()
+    var has_files = false
+    var i = 0
+    while i < nodes.arr_len() {
+        var node = nodes.arr_get(i)
+        if has_pricing {
+            var nimgs = rp_gp(node.share(), "images")
+            var j = 0
+            while j < nimgs.arr_len() {
+                images.arr_push(nimgs.arr_get(j))
+                j = j + 1
+            }
+        }
+        if has_file_fn && !has_files {
+            if rp_gp(node, "files").arr_len() > 0 {
+                has_files = true
+            }
+        }
+        i = i + 1
+    }
+
+    var img_count = images.arr_len()
+    if (!has_pricing || img_count == 0) && !has_files {
+        var total = 0
+        var pub_nodes = JsVal.of_array()
+        i = 0
+        while i < nodes.arr_len() {
+            var node = nodes.arr_get(i)
+            var h = rp_gp(node.share(), "heuristicTokens").as_int()
+            total = total + h
+            var pn = JsVal.of_object()
+            pn.set_str("seq", rp_gp(node, "seq"))
+            pn.set_str("tokens", JsVal.of_int(h))
+            pn.set_str("heuristicTokens", JsVal.of_int(h))
+            pub_nodes.arr_push(pn)
+            i = i + 1
+        }
+        var out = JsVal.of_object()
+        out.set_str("nodes", pub_nodes)
+        out.set_str("surfaceTokens", JsVal.of_int(total))
+        return out
+    }
+
+    var prices = JsVal.of_array()
+    if has_pricing {
+        prices = rp_call_1(rp_gp(pricing.share(), "priceImages"), pricing, images)
+        if prices.arr_len() != img_count {
+            throw_js_val(new_error_with_stack(
+                "token meter: route image pricing answered " + prices.arr_len().to(Str) + " prices for " + img_count.to(Str) + " occurrences",
+                ""
+            ))
+            return JsVal.of_undefined()
+        }
+    }
+
+    var cursor = 0
+    var surface_total = 0
+    var pub_nodes = JsVal.of_array()
+    i = 0
+    while i < nodes.arr_len() {
+        var node = nodes.arr_get(i)
+        var tokens = rp_gp(node.share(), "heuristicTokens").as_int()
+        var h_tokens = tokens
+        if has_file_fn {
+            var nfiles = rp_gp(node.share(), "files")
+            if nfiles.arr_len() > 0 {
+                tokens = tokens - rp_gp(node.share(), "fileStructuralTokens").as_int()
+                var fi = 0
+                while fi < nfiles.arr_len() {
+                    var txt = rp_call_1(file_text.share(), JsVal.of_undefined(), nfiles.arr_get(fi))
+                    tokens = tokens + rp_text_block_tokens(txt)
+                    fi = fi + 1
+                }
+            }
+        }
+        if has_pricing {
+            var nimgs = rp_gp(node.share(), "images")
+            if nimgs.arr_len() > 0 {
+                tokens = tokens - rp_gp(node.share(), "imageStructuralTokens").as_int()
+                var oi = 0
+                while oi < nimgs.arr_len() {
+                    var price = prices.arr_get(cursor)
+                    cursor = cursor + 1
+                    var vis = rp_gp(price.share(), "visualTokens").as_int()
+                    tokens = tokens + vis + rp_text_block_tokens(rp_gp(price, "text"))
+                    oi = oi + 1
+                }
+            }
+        }
+        surface_total = surface_total + tokens
+        var pn = JsVal.of_object()
+        pn.set_str("seq", rp_gp(node, "seq"))
+        pn.set_str("tokens", JsVal.of_int(tokens))
+        pn.set_str("heuristicTokens", JsVal.of_int(h_tokens))
+        pub_nodes.arr_push(pn)
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("nodes", pub_nodes)
+    out.set_str("surfaceTokens", JsVal.of_int(surface_total))
+    return out
+}

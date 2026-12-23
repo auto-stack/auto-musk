@@ -1,0 +1,133 @@
+// Pure Auto `@deepseek-ai/dsh-token-meter/surface-fold` mirrored from
+// `packages/llm/token-meter/src/surface-fold.ts`
+// (blob 22235ba03217f4271a76dd03dd94c5258e34dee1) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use dsh_session.index.derive_event_message
+use estimate.estimate_message
+use estimate.estimate_structural_block
+
+const TAG_ARRAY int = 5
+const TAG_STR int = 4
+
+fn sf_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sf_analyze_node(seq int, message JsVal) JsVal {
+    var images = JsVal.of_array()
+    var files = JsVal.of_array()
+    var heuristic = 0
+    var img_tokens = 0
+    var file_tokens = 0
+    if !(is_nullable(message.share())) {
+        heuristic = estimate_message(message.share())
+        var content = sf_gp(message, "content")
+        if content.tag() == TAG_ARRAY {
+            var i = 0
+            while i < content.arr_len() {
+                var block = content.arr_get(i)
+                var tp = sf_gp(block.share(), "type")
+                if tp.tag() == TAG_STR {
+                    var tps = tp.as_str()
+                    if tps == "image" {
+                        images.arr_push(block.share())
+                        img_tokens = img_tokens + estimate_structural_block(block)
+                    } else {
+                        if tps == "file" {
+                            files.arr_push(sf_gp(block.share(), "attachment"))
+                            file_tokens = file_tokens + estimate_structural_block(block)
+                        }
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+    var node = JsVal.of_object()
+    node.set_str("seq", JsVal.of_int(seq))
+    node.set_str("heuristicTokens", JsVal.of_int(heuristic))
+    node.set_str("imageStructuralTokens", JsVal.of_int(img_tokens))
+    node.set_str("fileStructuralTokens", JsVal.of_int(file_tokens))
+    node.set_str("images", images)
+    node.set_str("files", files)
+    return node
+}
+
+/// Validate and price one surface event without mutating `nodes`.
+pub fn plan_surface_tokens(nodes JsVal, event JsVal) JsVal {
+    var seq = sf_gp(event.share(), "seq").as_int()
+    var msg = derive_event_message(event.share(), JsVal.of_undefined())
+    var node = sf_analyze_node(seq, msg)
+    var tokens = sf_gp(node.share(), "heuristicTokens").as_int()
+    var op = sf_gp(event, "surfaceOp")
+    var plan = JsVal.of_object()
+    plan.set_str("tokens", JsVal.of_int(tokens))
+    plan.set_str("node", node)
+    if op.tag() == TAG_STR && op.as_str() == "append" {
+        plan.set_str("deltaTokens", JsVal.of_int(tokens))
+        plan.set_str("target", JsVal.of_str("append"))
+        return plan
+    }
+    var start_seq = sf_gp(op.share(), "startSeq").as_int()
+    var end_seq = sf_gp(op, "endSeq").as_int()
+    var start_idx = -1
+    var end_idx = -1
+    var i = 0
+    while i < nodes.arr_len() {
+        var cseq = sf_gp(nodes.arr_get(i), "seq").as_int()
+        if start_idx == -1 && cseq == start_seq {
+            start_idx = i
+        }
+        if end_idx == -1 && cseq == end_seq {
+            end_idx = i
+        }
+        i = i + 1
+    }
+    if start_idx == -1 || end_idx == -1 || start_idx > end_idx {
+        throw_js_val(new_error_with_stack(
+            "token surface: replace at seq " + seq.to(Str) + " has invalid current range " + start_seq.to(Str) + "-" + end_seq.to(Str),
+            ""
+        ))
+        return JsVal.of_undefined()
+    }
+    var removed = 0
+    i = start_idx
+    while i <= end_idx {
+        removed = removed + sf_gp(nodes.arr_get(i), "heuristicTokens").as_int()
+        i = i + 1
+    }
+    var target = JsVal.of_object()
+    target.set_str("startIdx", JsVal.of_int(start_idx))
+    target.set_str("endIdx", JsVal.of_int(end_idx))
+    plan.set_str("deltaTokens", JsVal.of_int(tokens - removed))
+    plan.set_str("target", target)
+    return plan
+}
+
+/// Apply one validated plan to `nodes` in place.
+pub fn commit_surface_tokens(nodes JsVal, plan JsVal) void {
+    var target = sf_gp(plan.share(), "target")
+    var node = sf_gp(plan, "node")
+    if target.tag() == TAG_STR && target.as_str() == "append" {
+        nodes.arr_push(node)
+        return
+    }
+    var start_idx = sf_gp(target.share(), "startIdx").as_int()
+    var end_idx = sf_gp(target, "endIdx").as_int()
+    nodes.arr_set(start_idx, node)
+    var to_remove = end_idx - start_idx
+    var r = 0
+    while r < to_remove {
+        nodes.arr_splice_remove_one(start_idx + 1)
+        r = r + 1
+    }
+}

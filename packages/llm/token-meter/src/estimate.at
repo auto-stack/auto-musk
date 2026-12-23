@@ -1,0 +1,144 @@
+// Pure Auto `@deepseek-ai/dsh-token-meter/estimate` mirrored from
+// `packages/llm/token-meter/src/estimate.ts`
+// (blob ca54abf6b225a251dad09d61cbcbc90dea57dcd2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+
+const TAG_ARRAY int = 5
+const TAG_STR int = 4
+
+const CHARS_PER_TOKEN int = 4
+const BLOCK_OVERHEAD int = 4
+
+/// Role-field framing overhead added to every priced message.
+pub const ROLE_OVERHEAD int = 4
+
+fn est_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn est_utf16_len(s Str) int {
+    return str_to_utf16(s).len()
+}
+
+fn est_ceil_div_4(n int) int {
+    if n <= 0 {
+        return 0
+    }
+    return (n + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN
+}
+
+/// Structural JSON price of one block outside typed pricing arms.
+pub fn estimate_structural_block(block JsVal) int {
+    var tp = est_gp(block.share(), "type")
+    if tp.tag() == TAG_STR && tp.as_str() == "image" {
+        var ref_obj = JsVal.of_object()
+        var ks = block.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            if k != "offloaded" {
+                ref_obj.set_str(k.clone(), block.get_str(k))
+            }
+            i = i + 1
+        }
+        return BLOCK_OVERHEAD + est_ceil_div_4(est_utf16_len(js_json_stringify(ref_obj)))
+    }
+    return BLOCK_OVERHEAD + est_ceil_div_4(est_utf16_len(js_json_stringify(block)))
+}
+
+/// Price content blocks recursively under the fixed density heuristic.
+pub fn estimate_content(blocks JsVal) int {
+    var tokens = 0
+    if blocks.tag() != TAG_ARRAY {
+        return 0
+    }
+    var i = 0
+    while i < blocks.arr_len() {
+        var block = blocks.arr_get(i)
+        var tp = est_gp(block.share(), "type")
+        var tps = ""
+        if tp.tag() == TAG_STR {
+            tps = tp.as_str()
+        }
+        if tps == "text" || tps == "reasoning" {
+            var txt = est_gp(block, "text")
+            var tlen = 0
+            if txt.tag() == TAG_STR {
+                tlen = est_utf16_len(txt.as_str())
+            }
+            tokens = tokens + est_ceil_div_4(tlen) + BLOCK_OVERHEAD
+        } else {
+            if tps == "tool-call" {
+                var nm = est_gp(block.share(), "name")
+                var ag = est_gp(block, "arguments")
+                var nlen = 0
+                var alen = 0
+                if nm.tag() == TAG_STR {
+                    nlen = est_utf16_len(nm.as_str())
+                }
+                if ag.tag() == TAG_STR {
+                    alen = est_utf16_len(ag.as_str())
+                }
+                tokens = tokens + est_ceil_div_4(nlen) + est_ceil_div_4(alen) + BLOCK_OVERHEAD
+            } else {
+                tokens = tokens + estimate_structural_block(block)
+            }
+        }
+        i = i + 1
+    }
+    return tokens
+}
+
+/// Price the rendered system prompt (`system/message` surface node).
+pub fn estimate_system_message(message JsVal) int {
+    var content = est_gp(message, "content")
+    if content.tag() != TAG_ARRAY || content.arr_len() == 0 {
+        return 0
+    }
+    var characters = 0
+    var i = 0
+    while i < content.arr_len() {
+        var block = content.arr_get(i)
+        var tp = est_gp(block.share(), "type")
+        if tp.tag() == TAG_STR && tp.as_str() == "text" {
+            var txt = est_gp(block, "text")
+            if txt.tag() == TAG_STR {
+                characters = characters + est_utf16_len(txt.as_str())
+            }
+        } else {
+            characters = characters + est_utf16_len(js_json_stringify(block))
+        }
+        i = i + 1
+    }
+    return est_ceil_div_4(characters) + ROLE_OVERHEAD
+}
+
+/// Heuristically price one model-visible message.
+pub fn estimate_message(message JsVal) int {
+    var role = est_gp(message.share(), "role")
+    if role.tag() == TAG_STR && role.as_str() == "system" {
+        return estimate_system_message(message)
+    }
+    return estimate_content(est_gp(message, "content")) + ROLE_OVERHEAD
+}
+
+/// Price the tool-schema part of a canonical request envelope.
+pub fn estimate_tools_tokens(header JsVal) int {
+    if is_nullable(header.share()) {
+        return 0
+    }
+    var tools = est_gp(header, "tools")
+    if tools.tag() != TAG_ARRAY || tools.arr_len() == 0 {
+        return 0
+    }
+    return est_ceil_div_4(est_utf16_len(js_json_stringify(tools))) + BLOCK_OVERHEAD
+}

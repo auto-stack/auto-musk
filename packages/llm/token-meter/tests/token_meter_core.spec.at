@@ -1,0 +1,572 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-token-meter` core (PLAN-098).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.JsCallable
+use dsh_llm.index.create_user_message
+use dsh_token_meter.estimate.ROLE_OVERHEAD
+use dsh_token_meter.estimate.estimate_content
+use dsh_token_meter.estimate.estimate_message
+use dsh_token_meter.estimate.estimate_structural_block
+use dsh_token_meter.estimate.estimate_system_message
+use dsh_token_meter.estimate.estimate_tools_tokens
+use dsh_token_meter.surface_fold.commit_surface_tokens
+use dsh_token_meter.surface_fold.plan_surface_tokens
+use dsh_token_meter.route_pricing.price_surface
+use dsh_token_meter.turn_usage.derive_turn_token_usage
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var o = JsVal.of_object()
+    o.set_str("case", JsVal.of_str(case_id))
+    o.set_str("step", JsVal.of_int(step))
+    o.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        o.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(o))
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), TmCb { op: op, state: st })
+}
+
+fn tm_dispatch(op Str, _st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "price_images_250" {
+        var imgs = args.get(0).share()
+        var out = JsVal.of_array()
+        var i = 0
+        while i < imgs.arr_len() {
+            var p = JsVal.of_object()
+            p.set_str("visualTokens", JsVal.of_int(250))
+            p.set_str("text", JsVal.of_str("[image]"))
+            out.arr_push(p)
+            i = i + 1
+        }
+        return out
+    }
+    if op == "price_images_empty" {
+        return JsVal.of_array()
+    }
+    if op == "file_text" {
+        var ref_o = args.get(0).share()
+        var nm = gp(ref_o, "name")
+        if nm.tag() == TAG_STR {
+            return JsVal.of_str("FILE:" + nm.as_str())
+        }
+        return JsVal.of_str("FILE:x")
+    }
+    return JsVal.of_undefined()
+}
+
+type TmCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return tm_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TmCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn make_ev(seq int, ty Str, data JsVal, sop JsVal) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("type", JsVal.of_str(ty))
+    e.set_str("seq", JsVal.of_int(seq))
+    e.set_str("time", JsVal.of_int(seq))
+    e.set_str("data", data)
+    if sop.tag() != TAG_UNDEFINED {
+        e.set_str("surfaceOp", sop)
+    }
+    return e
+}
+
+fn make_text_block(text Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(text))
+    return b
+}
+
+fn make_user_ev(seq int, text Str, sop JsVal) JsVal {
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var cnt = JsVal.of_array()
+    cnt.arr_push(make_text_block(text))
+    var mi = JsVal.of_object()
+    mi.set_str("source", src)
+    mi.set_str("content", cnt)
+    return make_ev(seq, "user/message", create_user_message(mi), sop)
+}
+
+fn make_asst_msg(prov Str, model Str, text Str) JsVal {
+    var src = JsVal.of_object()
+    src.set_str("provider", JsVal.of_str(prov))
+    src.set_str("model", JsVal.of_str(model))
+    var cnt = JsVal.of_array()
+    cnt.arr_push(make_text_block(text))
+    var m = JsVal.of_object()
+    m.set_str("role", JsVal.of_str("assistant"))
+    m.set_str("id", JsVal.of_str("m-" + prov + "-" + model))
+    m.set_str("source", src)
+    m.set_str("content", cnt)
+    return m
+}
+
+fn make_usage_ev(seq int, ty Str, turn int, step int, usage JsVal, stream JsVal, msg JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("turn", JsVal.of_int(turn))
+    d.set_str("step", JsVal.of_int(step))
+    if usage.tag() != TAG_UNDEFINED {
+        d.set_str("usage", usage)
+    }
+    if stream.tag() != TAG_UNDEFINED {
+        d.set_str("stream", stream)
+    }
+    if msg.tag() != TAG_UNDEFINED {
+        d.set_str("message", msg)
+    }
+    return make_ev(seq, ty, d, JsVal.of_undefined())
+}
+
+fn make_stream_usage(usage JsVal) JsVal {
+    var inner = JsVal.of_object()
+    inner.set_str("type", JsVal.of_str("usage"))
+    inner.set_str("usage", usage)
+    var c = JsVal.of_object()
+    c.set_str("type", JsVal.of_str("chunk"))
+    c.set_str("time", JsVal.of_int(2))
+    c.set_str("chunk", inner)
+    var s = JsVal.of_array()
+    s.arr_push(c)
+    return s
+}
+
+fn make_ts_ev(seq int, ty Str, turn int, step int, with_step bool, with_reason bool) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("turn", JsVal.of_int(turn))
+    if with_step {
+        d.set_str("step", JsVal.of_int(step))
+    }
+    if with_reason {
+        var r = JsVal.of_object()
+        r.set_str("kind", JsVal.of_str("completed"))
+        d.set_str("reason", r)
+    }
+    return make_ev(seq, ty, d, JsVal.of_undefined())
+}
+
+fn case_1_v01_estimate_blocks_messages_and_tools() void {
+    var cid = "case_1_v01_estimate_blocks_messages_and_tools"
+    var text_b = make_text_block("hello")
+    var cjk_b = make_text_block("你好世界测试")
+    var reason_b = JsVal.of_object()
+    reason_b.set_str("type", JsVal.of_str("reasoning"))
+    reason_b.set_str("text", JsVal.of_str("abcdefgh"))
+    var tool_b = JsVal.of_object()
+    tool_b.set_str("type", JsVal.of_str("tool-call"))
+    tool_b.set_str("id", JsVal.of_str("tc1"))
+    tool_b.set_str("name", JsVal.of_str("read_file"))
+    tool_b.set_str("arguments", JsVal.of_str("{\"path\":\"a.ts\"}"))
+
+    var att = JsVal.of_object()
+    att.set_str("id", JsVal.of_str("img1"))
+    att.set_str("mediaType", JsVal.of_str("image/png"))
+    att.set_str("size", JsVal.of_int(10))
+    att.set_str("sha256", JsVal.of_str("abc"))
+    var img_plain = JsVal.of_object()
+    img_plain.set_str("type", JsVal.of_str("image"))
+    img_plain.set_str("attachment", att.share())
+    var img_off = JsVal.of_object()
+    img_off.set_str("type", JsVal.of_str("image"))
+    img_off.set_str("attachment", att)
+    img_off.set_str("offloaded", JsVal.of_bool(true))
+
+    var custom_b = JsVal.of_object()
+    custom_b.set_str("type", JsVal.of_str("custom-x"))
+    custom_b.set_str("payload", JsVal.of_int(123))
+
+    var mixed = JsVal.of_array()
+    mixed.arr_push(text_b.share())
+    mixed.arr_push(cjk_b.share())
+    mixed.arr_push(reason_b)
+    mixed.arr_push(tool_b)
+    mixed.arr_push(custom_b.share())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("role_overhead", JsVal.of_int(ROLE_OVERHEAD))
+    f1.set_str("content_mixed", JsVal.of_int(estimate_content(mixed)))
+    f1.set_str("img_plain", JsVal.of_int(estimate_structural_block(img_plain.share())))
+    f1.set_str("img_off_eq", JsVal.of_bool(estimate_structural_block(img_plain) == estimate_structural_block(img_off)))
+    emit_trace(cid.clone(), 1, "estimate_blocks", f1)
+
+    var sys_empty = JsVal.of_object()
+    sys_empty.set_str("role", JsVal.of_str("system"))
+    sys_empty.set_str("content", JsVal.of_array())
+
+    var st_cnt = JsVal.of_array()
+    st_cnt.arr_push(make_text_block("Be helpful."))
+    var sys_text = JsVal.of_object()
+    sys_text.set_str("role", JsVal.of_str("system"))
+    sys_text.set_str("content", st_cnt)
+
+    var sm_cnt = JsVal.of_array()
+    sm_cnt.arr_push(make_text_block("Hi "))
+    sm_cnt.arr_push(custom_b)
+    var sys_mixed = JsVal.of_object()
+    sys_mixed.set_str("role", JsVal.of_str("system"))
+    sys_mixed.set_str("content", sm_cnt)
+
+    var u_cnt = JsVal.of_array()
+    u_cnt.arr_push(text_b)
+    u_cnt.arr_push(cjk_b)
+    var u_src = JsVal.of_object()
+    u_src.set_str("kind", JsVal.of_str("user"))
+    var user_msg = JsVal.of_object()
+    user_msg.set_str("role", JsVal.of_str("user"))
+    user_msg.set_str("id", JsVal.of_str("u1"))
+    user_msg.set_str("source", u_src)
+    user_msg.set_str("content", u_cnt)
+
+    var hcfg = JsVal.of_object()
+    hcfg.set_str("provider", JsVal.of_str("p"))
+    hcfg.set_str("model", JsVal.of_str("m"))
+    var hdr_empty = JsVal.of_object()
+    hdr_empty.set_str("config", hcfg.share())
+    hdr_empty.set_str("tools", JsVal.of_array())
+
+    var bash_p = JsVal.of_object()
+    bash_p.set_str("type", JsVal.of_str("object"))
+    bash_p.set_str("properties", JsVal.of_object())
+    var bash_t = JsVal.of_object()
+    bash_t.set_str("name", JsVal.of_str("bash"))
+    bash_t.set_str("description", JsVal.of_str("Run shell"))
+    bash_t.set_str("parameters", bash_p)
+    var t_arr = JsVal.of_array()
+    t_arr.arr_push(bash_t)
+    var hdr_tools = JsVal.of_object()
+    hdr_tools.set_str("config", hcfg)
+    hdr_tools.set_str("tools", t_arr)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("sys_empty", JsVal.of_int(estimate_system_message(sys_empty)))
+    f2.set_str("sys_text", JsVal.of_int(estimate_system_message(sys_text.share())))
+    f2.set_str("sys_mixed", JsVal.of_int(estimate_system_message(sys_mixed)))
+    f2.set_str("msg_sys", JsVal.of_int(estimate_message(sys_text)))
+    f2.set_str("msg_user", JsVal.of_int(estimate_message(user_msg)))
+    f2.set_str("tools_undef", JsVal.of_int(estimate_tools_tokens(JsVal.of_undefined())))
+    f2.set_str("tools_empty", JsVal.of_int(estimate_tools_tokens(hdr_empty)))
+    f2.set_str("tools_some", JsVal.of_int(estimate_tools_tokens(hdr_tools)))
+    emit_trace(cid.clone(), 2, "estimate_messages_and_tools", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2_v02_surface_fold_and_route_pricing() void {
+    var cid = "case_2_v02_surface_fold_and_route_pricing"
+    var nodes = JsVal.of_array()
+    var p1 = plan_surface_tokens(nodes.share(), make_user_ev(1, "first", JsVal.of_str("append")))
+    commit_surface_tokens(nodes.share(), p1.share())
+    var p2 = plan_surface_tokens(nodes.share(), make_user_ev(2, "second message here", JsVal.of_str("append")))
+    commit_surface_tokens(nodes.share(), p2.share())
+    var r12 = JsVal.of_object()
+    r12.set_str("startSeq", JsVal.of_int(1))
+    r12.set_str("endSeq", JsVal.of_int(2))
+    var p3 = plan_surface_tokens(nodes.share(), make_user_ev(3, "summary", r12))
+    commit_surface_tokens(nodes.share(), p3.share())
+
+    var r910 = JsVal.of_object()
+    r910.set_str("startSeq", JsVal.of_int(9))
+    r910.set_str("endSeq", JsVal.of_int(10))
+    var bad_range = ""
+    try {
+        var _bp = plan_surface_tokens(nodes.share(), make_user_ev(4, "summary", r910))
+    } catch m {
+        bad_range = gp(take_thrown_val(m), "message").as_str()
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("p1_delta", gp(p1, "deltaTokens"))
+    f1.set_str("p2_delta", gp(p2, "deltaTokens"))
+    f1.set_str("p3_delta", gp(p3, "deltaTokens"))
+    f1.set_str("after_len", JsVal.of_int(nodes.arr_len()))
+    f1.set_str("after_seq", gp(nodes.arr_get(0), "seq"))
+    f1.set_str("bad_range_err", JsVal.of_str(bad_range))
+    emit_trace(cid.clone(), 1, "surface_plan_commit", f1)
+
+    var iref = JsVal.of_object()
+    iref.set_str("id", JsVal.of_str("i1"))
+    iref.set_str("mediaType", JsVal.of_str("image/png"))
+    iref.set_str("size", JsVal.of_int(10))
+    iref.set_str("sha256", JsVal.of_str("aa"))
+    var iblk = JsVal.of_object()
+    iblk.set_str("type", JsVal.of_str("image"))
+    iblk.set_str("attachment", iref)
+
+    var fref = JsVal.of_object()
+    fref.set_str("id", JsVal.of_str("f1"))
+    fref.set_str("name", JsVal.of_str("note.txt"))
+    fref.set_str("mediaType", JsVal.of_str("text/plain"))
+    fref.set_str("size", JsVal.of_int(42))
+    var fblk = JsVal.of_object()
+    fblk.set_str("type", JsVal.of_str("file"))
+    fblk.set_str("attachment", fref)
+
+    var mcnt = JsVal.of_array()
+    mcnt.arr_push(make_text_block("look"))
+    mcnt.arr_push(iblk)
+    mcnt.arr_push(fblk)
+    var msrc = JsVal.of_object()
+    msrc.set_str("kind", JsVal.of_str("user"))
+    var min = JsVal.of_object()
+    min.set_str("source", msrc)
+    min.set_str("content", mcnt)
+    var rnodes = JsVal.of_array()
+    var mp = plan_surface_tokens(rnodes.share(), make_ev(5, "user/message", create_user_message(min), JsVal.of_str("append")))
+    commit_surface_tokens(rnodes.share(), mp)
+
+    var base_p = price_surface(rnodes.share(), JsVal.of_undefined(), JsVal.of_undefined())
+    var pr_ok = JsVal.of_object()
+    pr_ok.set_str("priceImages", mk_cb("price_images_250", JsVal.of_undefined()))
+    var route_p = price_surface(rnodes.share(), pr_ok, mk_cb("file_text", JsVal.of_undefined()))
+
+    var pr_bad = JsVal.of_object()
+    pr_bad.set_str("priceImages", mk_cb("price_images_empty", JsVal.of_undefined()))
+    var mismatch_err = ""
+    try {
+        var _mp2 = price_surface(rnodes, pr_bad, JsVal.of_undefined())
+    } catch m {
+        mismatch_err = gp(take_thrown_val(m), "message").as_str()
+    }
+
+    var base_n0 = gp(gp(base_p.share(), "nodes").arr_get(0), "tokens").as_int()
+    var route_h0 = gp(gp(route_p.share(), "nodes").arr_get(0), "heuristicTokens").as_int()
+    var f2 = JsVal.of_object()
+    f2.set_str("base_total", gp(base_p, "surfaceTokens"))
+    f2.set_str("route_total", gp(route_p, "surfaceTokens"))
+    f2.set_str("route_heuristic_kept", JsVal.of_bool(route_h0 == base_n0))
+    f2.set_str("mismatch_err", JsVal.of_str(mismatch_err))
+    emit_trace(cid.clone(), 2, "route_pricing", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3_v03_turn_usage_valid_and_retries() void {
+    var cid = "case_3_v03_turn_usage_valid_and_retries"
+    var s1_u = JsVal.of_object()
+    s1_u.set_str("inputTokens", JsVal.of_int(1))
+    s1_u.set_str("outputTokens", JsVal.of_int(1))
+    s1_u.set_str("totalTokens", JsVal.of_int(2))
+    var m1_u = JsVal.of_object()
+    m1_u.set_str("inputTokens", JsVal.of_int(10))
+    m1_u.set_str("outputTokens", JsVal.of_int(5))
+    m1_u.set_str("cacheReadTokens", JsVal.of_int(20))
+    m1_u.set_str("cacheWriteTokens", JsVal.of_int(4))
+    m1_u.set_str("reasoningTokens", JsVal.of_int(2))
+    m1_u.set_str("totalTokens", JsVal.of_int(39))
+    var evs1 = JsVal.of_array()
+    evs1.arr_push(make_ts_ev(0, "turn/start", 1, 0, false, false))
+    evs1.arr_push(make_ts_ev(1, "step/start", 1, 1, true, false))
+    evs1.arr_push(make_usage_ev(2, "assistant/message", 1, 1, m1_u, make_stream_usage(s1_u), make_asst_msg("p1", "m1", "hi")))
+    evs1.arr_push(make_ts_ev(3, "step/end", 1, 1, true, false))
+    evs1.arr_push(make_ts_ev(4, "turn/end", 1, 0, false, true))
+    var u1 = derive_turn_token_usage(evs1)
+
+    var s2_u = JsVal.of_object()
+    s2_u.set_str("inputTokens", JsVal.of_int(10))
+    s2_u.set_str("outputTokens", JsVal.of_int(5))
+    s2_u.set_str("cacheReadTokens", JsVal.of_int(3))
+    s2_u.set_str("cacheWriteTokens", JsVal.of_int(2))
+    var evs2 = JsVal.of_array()
+    evs2.arr_push(make_ts_ev(0, "turn/start", 1, 0, false, false))
+    evs2.arr_push(make_ts_ev(1, "step/start", 1, 1, true, false))
+    evs2.arr_push(make_usage_ev(2, "assistant/message", 1, 1, JsVal.of_undefined(), make_stream_usage(s2_u), make_asst_msg("p1", "m1", "hi")))
+    evs2.arr_push(make_ts_ev(3, "step/end", 1, 1, true, false))
+    evs2.arr_push(make_ts_ev(4, "turn/end", 1, 0, false, true))
+    var u2 = derive_turn_token_usage(evs2)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("u1_ok", JsVal.of_bool(u1.tag() != TAG_UNDEFINED))
+    f1.set_str("u1_in", gp(u1.share(), "uncachedInputTokens"))
+    f1.set_str("u1_out", gp(u1.share(), "outputTokens"))
+    f1.set_str("u1_total", gp(u1.share(), "totalTokens"))
+    f1.set_str("u1_cr", gp(u1.share(), "cacheReadTokens"))
+    f1.set_str("u1_cw", gp(u1.share(), "cacheWriteTokens"))
+    f1.set_str("u1_rs", gp(u1.share(), "reasoningTokens"))
+    f1.set_str("u1_routes", JsVal.of_int(gp(u1, "routes").arr_len()))
+    f1.set_str("u2_total", gp(u2, "totalTokens"))
+    emit_trace(cid.clone(), 1, "turn_usage_single_step", f1)
+
+    var att_u = JsVal.of_object()
+    att_u.set_str("inputTokens", JsVal.of_int(5))
+    att_u.set_str("outputTokens", JsVal.of_int(2))
+    att_u.set_str("totalTokens", JsVal.of_int(7))
+    var m2_u = JsVal.of_object()
+    m2_u.set_str("inputTokens", JsVal.of_int(10))
+    m2_u.set_str("outputTokens", JsVal.of_int(4))
+    m2_u.set_str("totalTokens", JsVal.of_int(14))
+    var m3_u = JsVal.of_object()
+    m3_u.set_str("inputTokens", JsVal.of_int(6))
+    m3_u.set_str("outputTokens", JsVal.of_int(3))
+    m3_u.set_str("totalTokens", JsVal.of_int(9))
+    var evs_m = JsVal.of_array()
+    evs_m.arr_push(make_ts_ev(0, "turn/start", 1, 0, false, false))
+    evs_m.arr_push(make_ts_ev(1, "step/start", 1, 1, true, false))
+    evs_m.arr_push(make_usage_ev(2, "assistant/attempt", 1, 1, JsVal.of_undefined(), make_stream_usage(att_u), JsVal.of_undefined()))
+    evs_m.arr_push(make_ts_ev(3, "llm/retry", 1, 1, true, false))
+    evs_m.arr_push(make_ts_ev(4, "llm/retry-started", 1, 1, true, false))
+    evs_m.arr_push(make_usage_ev(5, "assistant/message", 1, 1, m2_u, JsVal.of_undefined(), make_asst_msg("p1", "m1", "ok")))
+    evs_m.arr_push(make_ts_ev(6, "step/end", 1, 1, true, false))
+    evs_m.arr_push(make_ts_ev(7, "step/start", 1, 2, true, false))
+    evs_m.arr_push(make_usage_ev(8, "assistant/message", 1, 2, m3_u, JsVal.of_undefined(), make_asst_msg("p1", "m1", "again")))
+    evs_m.arr_push(make_ts_ev(9, "step/end", 1, 2, true, false))
+    evs_m.arr_push(make_ts_ev(10, "turn/end", 1, 0, false, true))
+    var u_multi = derive_turn_token_usage(evs_m)
+
+    var d1_u = JsVal.of_object()
+    d1_u.set_str("inputTokens", JsVal.of_int(10))
+    d1_u.set_str("outputTokens", JsVal.of_int(4))
+    d1_u.set_str("cacheReadTokens", JsVal.of_int(2))
+    d1_u.set_str("cacheWriteTokens", JsVal.of_int(1))
+    d1_u.set_str("reasoningTokens", JsVal.of_int(1))
+    d1_u.set_str("totalTokens", JsVal.of_int(17))
+    var d2_u = JsVal.of_object()
+    d2_u.set_str("inputTokens", JsVal.of_int(5))
+    d2_u.set_str("outputTokens", JsVal.of_int(2))
+    d2_u.set_str("totalTokens", JsVal.of_int(7))
+    var evs_d = JsVal.of_array()
+    evs_d.arr_push(make_ts_ev(0, "turn/start", 1, 0, false, false))
+    evs_d.arr_push(make_ts_ev(1, "step/start", 1, 1, true, false))
+    evs_d.arr_push(make_usage_ev(2, "assistant/message", 1, 1, d1_u, JsVal.of_undefined(), make_asst_msg("p1", "m1", "a")))
+    evs_d.arr_push(make_ts_ev(3, "step/end", 1, 1, true, false))
+    evs_d.arr_push(make_ts_ev(4, "step/start", 1, 2, true, false))
+    evs_d.arr_push(make_usage_ev(5, "assistant/message", 1, 2, d2_u, JsVal.of_undefined(), make_asst_msg("p2", "m2", "b")))
+    evs_d.arr_push(make_ts_ev(6, "step/end", 1, 2, true, false))
+    evs_d.arr_push(make_ts_ev(7, "turn/end", 1, 0, false, true))
+    var u_drop = derive_turn_token_usage(evs_d)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("retry_total", gp(u_multi.share(), "totalTokens"))
+    f2.set_str("retry_has_routes", JsVal.of_bool(gp(u_multi, "routes").tag() != TAG_UNDEFINED))
+    f2.set_str("drop_total", gp(u_drop.share(), "totalTokens"))
+    f2.set_str("drop_has_cr", JsVal.of_bool(u_drop.share().find_own_entry_slot(JsKey.str("cacheReadTokens")) >= 0))
+    f2.set_str("drop_has_rs", JsVal.of_bool(u_drop.share().find_own_entry_slot(JsKey.str("reasoningTokens")) >= 0))
+    f2.set_str("drop_routes_len", JsVal.of_int(gp(u_drop, "routes").arr_len()))
+    emit_trace(cid.clone(), 2, "turn_usage_retries_and_multi", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4_v04_turn_usage_fail_closed_and_overflow() void {
+    var cid = "case_4_v04_turn_usage_fail_closed_and_overflow"
+    var e_no_start = JsVal.of_array()
+    e_no_start.arr_push(make_ts_ev(0, "turn/end", 1, 0, false, true))
+    var e_no_end = JsVal.of_array()
+    e_no_end.arr_push(make_ts_ev(0, "turn/start", 1, 0, false, false))
+    var e_trail = JsVal.of_array()
+    e_trail.arr_push(make_ts_ev(0, "turn/start", 1, 0, false, false))
+    e_trail.arr_push(make_ts_ev(1, "turn/end", 1, 0, false, true))
+    e_trail.arr_push(make_ts_ev(2, "step/start", 1, 1, true, false))
+    var e_miss_u = JsVal.of_array()
+    e_miss_u.arr_push(make_ts_ev(0, "turn/start", 1, 0, false, false))
+    e_miss_u.arr_push(make_ts_ev(1, "step/start", 1, 1, true, false))
+    e_miss_u.arr_push(make_ts_ev(2, "step/end", 1, 1, true, false))
+    e_miss_u.arr_push(make_ts_ev(3, "turn/end", 1, 0, false, true))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("no_start", JsVal.of_bool(derive_turn_token_usage(e_no_start).tag() == TAG_UNDEFINED))
+    f1.set_str("no_end", JsVal.of_bool(derive_turn_token_usage(e_no_end).tag() == TAG_UNDEFINED))
+    f1.set_str("trailing", JsVal.of_bool(derive_turn_token_usage(e_trail).tag() == TAG_UNDEFINED))
+    f1.set_str("missing_usage", JsVal.of_bool(derive_turn_token_usage(e_miss_u).tag() == TAG_UNDEFINED))
+    emit_trace(cid.clone(), 1, "fail_closed_boundaries", f1)
+
+    var br_u = JsVal.of_object()
+    br_u.set_str("inputTokens", JsVal.of_int(10))
+    br_u.set_str("outputTokens", JsVal.of_int(2))
+    br_u.set_str("reasoningTokens", JsVal.of_int(3))
+    br_u.set_str("totalTokens", JsVal.of_int(12))
+    var e_br = JsVal.of_array()
+    e_br.arr_push(make_ts_ev(0, "turn/start", 1, 0, false, false))
+    e_br.arr_push(make_ts_ev(1, "step/start", 1, 1, true, false))
+    e_br.arr_push(make_usage_ev(2, "assistant/message", 1, 1, br_u, JsVal.of_undefined(), make_asst_msg("p1", "m1", "x")))
+    e_br.arr_push(make_ts_ev(3, "step/end", 1, 1, true, false))
+    e_br.arr_push(make_ts_ev(4, "turn/end", 1, 0, false, true))
+
+    var bt_u = JsVal.of_object()
+    bt_u.set_str("inputTokens", JsVal.of_int(10))
+    bt_u.set_str("outputTokens", JsVal.of_int(2))
+    bt_u.set_str("cacheReadTokens", JsVal.of_int(1))
+    bt_u.set_str("cacheWriteTokens", JsVal.of_int(1))
+    bt_u.set_str("totalTokens", JsVal.of_int(15))
+    var e_bt = JsVal.of_array()
+    e_bt.arr_push(make_ts_ev(0, "turn/start", 1, 0, false, false))
+    e_bt.arr_push(make_ts_ev(1, "step/start", 1, 1, true, false))
+    e_bt.arr_push(make_usage_ev(2, "assistant/message", 1, 1, bt_u, JsVal.of_undefined(), make_asst_msg("p1", "m1", "x")))
+    e_bt.arr_push(make_ts_ev(3, "step/end", 1, 1, true, false))
+    e_bt.arr_push(make_ts_ev(4, "turn/end", 1, 0, false, true))
+
+    var mc_u = JsVal.of_object()
+    mc_u.set_str("inputTokens", JsVal.of_int(10))
+    mc_u.set_str("outputTokens", JsVal.of_int(2))
+    mc_u.set_str("cacheReadTokens", JsVal.of_int(1))
+    var e_mc = JsVal.of_array()
+    e_mc.arr_push(make_ts_ev(0, "turn/start", 1, 0, false, false))
+    e_mc.arr_push(make_ts_ev(1, "step/start", 1, 1, true, false))
+    e_mc.arr_push(make_usage_ev(2, "assistant/message", 1, 1, mc_u, JsVal.of_undefined(), make_asst_msg("p1", "m1", "x")))
+    e_mc.arr_push(make_ts_ev(3, "step/end", 1, 1, true, false))
+    e_mc.arr_push(make_ts_ev(4, "turn/end", 1, 0, false, true))
+
+    var ov1_u = JsVal.of_object()
+    ov1_u.set_str("inputTokens", JsVal.of_float(9007199254740991.0d))
+    ov1_u.set_str("outputTokens", JsVal.of_int(0))
+    ov1_u.set_str("totalTokens", JsVal.of_float(9007199254740991.0d))
+    var ov2_u = JsVal.of_object()
+    ov2_u.set_str("inputTokens", JsVal.of_int(1))
+    ov2_u.set_str("outputTokens", JsVal.of_int(0))
+    ov2_u.set_str("totalTokens", JsVal.of_int(1))
+    var e_ov = JsVal.of_array()
+    e_ov.arr_push(make_ts_ev(0, "turn/start", 1, 0, false, false))
+    e_ov.arr_push(make_ts_ev(1, "step/start", 1, 1, true, false))
+    e_ov.arr_push(make_usage_ev(2, "assistant/message", 1, 1, ov1_u, JsVal.of_undefined(), make_asst_msg("p1", "m1", "a")))
+    e_ov.arr_push(make_ts_ev(3, "step/end", 1, 1, true, false))
+    e_ov.arr_push(make_ts_ev(4, "step/start", 1, 2, true, false))
+    e_ov.arr_push(make_usage_ev(5, "assistant/message", 1, 2, ov2_u, JsVal.of_undefined(), make_asst_msg("p1", "m1", "b")))
+    e_ov.arr_push(make_ts_ev(6, "step/end", 1, 2, true, false))
+    e_ov.arr_push(make_ts_ev(7, "turn/end", 1, 0, false, true))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("bad_reason", JsVal.of_bool(derive_turn_token_usage(e_br).tag() == TAG_UNDEFINED))
+    f2.set_str("bad_total", JsVal.of_bool(derive_turn_token_usage(e_bt).tag() == TAG_UNDEFINED))
+    f2.set_str("missing_cache_total", JsVal.of_bool(derive_turn_token_usage(e_mc).tag() == TAG_UNDEFINED))
+    f2.set_str("overflow", JsVal.of_bool(derive_turn_token_usage(e_ov).tag() == TAG_UNDEFINED))
+    emit_trace(cid.clone(), 2, "fail_closed_counts_and_overflow", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() {
+    case_1_v01_estimate_blocks_messages_and_tools()
+    case_2_v02_surface_fold_and_route_pricing()
+    case_3_v03_turn_usage_valid_and_retries()
+    case_4_v04_turn_usage_fail_closed_and_overflow()
+    print("ALL_SPEC_PASS|4")
+}

@@ -1,0 +1,510 @@
+// Pure Auto `@deepseek-ai/dsh-token-meter/turn-usage` mirrored from
+// `packages/llm/token-meter/src/turn-usage.ts`
+// (blob 56c1adc54bca2673d563da9d4313b5fed2ec6d21) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use dsh_llm.index.last_assistant_stream_chunk
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+fn tu_max_safe_i64() i64 {
+    return 9007199254740991i64
+}
+
+fn tu_max_i32_i64() i64 {
+    return 2147483647i64
+}
+
+/// One provider/model route that contributed a billed request attempt.
+pub type TurnTokenUsageRoute {
+    pub provider Str
+    pub model Str
+}
+
+/// Exact provider-reported token accounting for every attempt in one completed Turn.
+pub type TurnTokenUsage {
+    pub js_val JsVal
+}
+
+fn tu_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tu_i64_to_js(v i64) JsVal {
+    if v >= 0i64 && v <= tu_max_i32_i64() {
+        return JsVal.of_int(v.to(int))
+    }
+    return JsVal.of_float(v.to(f64))
+}
+
+/// Check if `value` is a non-negative JS safe integer; returns `{ ok, val_i64 }`.
+fn tu_check_count(v JsVal) JsVal {
+    var out = JsVal.of_object()
+    var t = v.tag()
+    if t == TAG_INT {
+        var n = v.as_int()
+        if n >= 0 {
+            out.set_str("ok", JsVal.of_bool(true))
+            out.set_str("val", JsVal.of_float(n.to(f64)))
+            return out
+        }
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f == f && f >= 0.0d && f <= 9007199254740991.0d {
+            var iv = f.to(i64)
+            if iv.to(f64) == f && iv >= 0i64 && iv <= tu_max_safe_i64() {
+                out.set_str("ok", JsVal.of_bool(true))
+                out.set_str("val", JsVal.of_float(f))
+                return out
+            }
+        }
+    }
+    out.set_str("ok", JsVal.of_bool(false))
+    out.set_str("val", JsVal.of_float(0.0d))
+    return out
+}
+
+fn tu_read_i64(v JsVal) i64 {
+    if v.tag() == TAG_INT {
+        return v.as_int().to(i64)
+    }
+    return v.as_f64().to(i64)
+}
+
+fn tu_safe_add(a i64, b i64) bool {
+    return a >= 0i64 && b >= 0i64 && b <= tu_max_safe_i64() - a
+}
+
+fn tu_message_route(message JsVal) JsVal {
+    var src = tu_gp(message, "source")
+    var prov = tu_gp(src.share(), "provider")
+    var model = tu_gp(src, "model")
+    if prov.tag() == TAG_STR && model.tag() == TAG_STR {
+        var ps = prov.as_str()
+        var ms = model.as_str()
+        if ps.len() > 0 && ms.len() > 0 {
+            var r = JsVal.of_object()
+            r.set_str("provider", JsVal.of_str(ps))
+            r.set_str("model", JsVal.of_str(ms))
+            return r
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn tu_stream_usage(stream JsVal) JsVal {
+    var chunk = last_assistant_stream_chunk(stream, "usage")
+    if is_nullable(chunk.share()) {
+        return JsVal.of_undefined()
+    }
+    return tu_gp(chunk, "usage")
+}
+
+fn tu_normalize_usage(usage JsVal, route JsVal) JsVal {
+    if is_nullable(usage.share()) || usage.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var inp_c = tu_check_count(tu_gp(usage.share(), "inputTokens"))
+    var out_c = tu_check_count(tu_gp(usage.share(), "outputTokens"))
+    if !(tu_gp(inp_c.share(), "ok").as_bool()) || !(tu_gp(out_c.share(), "ok").as_bool()) {
+        return JsVal.of_undefined()
+    }
+    var inp = tu_read_i64(tu_gp(inp_c, "val"))
+    var outp = tu_read_i64(tu_gp(out_c, "val"))
+
+    var cr_raw = tu_gp(usage.share(), "cacheReadTokens")
+    var has_cr = cr_raw.tag() != TAG_UNDEFINED
+    var cr = 0i64
+    if has_cr {
+        var cr_c = tu_check_count(cr_raw)
+        if !(tu_gp(cr_c.share(), "ok").as_bool()) { return JsVal.of_undefined() }
+        cr = tu_read_i64(tu_gp(cr_c, "val"))
+    }
+
+    var cw_raw = tu_gp(usage.share(), "cacheWriteTokens")
+    var has_cw = cw_raw.tag() != TAG_UNDEFINED
+    var cw = 0i64
+    if has_cw {
+        var cw_c = tu_check_count(cw_raw)
+        if !(tu_gp(cw_c.share(), "ok").as_bool()) { return JsVal.of_undefined() }
+        cw = tu_read_i64(tu_gp(cw_c, "val"))
+    }
+
+    var rs_raw = tu_gp(usage.share(), "reasoningTokens")
+    var has_rs = rs_raw.tag() != TAG_UNDEFINED
+    var rs = 0i64
+    if has_rs {
+        var rs_c = tu_check_count(rs_raw)
+        if !(tu_gp(rs_c.share(), "ok").as_bool()) { return JsVal.of_undefined() }
+        rs = tu_read_i64(tu_gp(rs_c, "val"))
+        if rs > outp { return JsVal.of_undefined() }
+    }
+
+    var known_prompt = inp
+    if has_cr {
+        if !(tu_safe_add(known_prompt, cr)) { return JsVal.of_undefined() }
+        known_prompt = known_prompt + cr
+    }
+    if has_cw {
+        if !(tu_safe_add(known_prompt, cw)) { return JsVal.of_undefined() }
+        known_prompt = known_prompt + cw
+    }
+
+    var tot_raw = tu_gp(usage, "totalTokens")
+    var exact_total = 0i64
+    if tot_raw.tag() != TAG_UNDEFINED {
+        var tot_c = tu_check_count(tot_raw)
+        if !(tu_gp(tot_c.share(), "ok").as_bool()) { return JsVal.of_undefined() }
+        var tot = tu_read_i64(tu_gp(tot_c, "val"))
+        if tot < outp { return JsVal.of_undefined() }
+        var exact_prompt = tot - outp
+        if exact_prompt < known_prompt { return JsVal.of_undefined() }
+        if has_cr && has_cw && exact_prompt != known_prompt { return JsVal.of_undefined() }
+        exact_total = tot
+    } else {
+        if !has_cr || !has_cw { return JsVal.of_undefined() }
+        if !(tu_safe_add(known_prompt, outp)) { return JsVal.of_undefined() }
+        exact_total = known_prompt + outp
+    }
+
+    var res = JsVal.of_object()
+    res.set_str("inputTokens", tu_i64_to_js(inp))
+    res.set_str("outputTokens", tu_i64_to_js(outp))
+    res.set_str("totalTokens", tu_i64_to_js(exact_total))
+    if has_cr {
+        res.set_str("cacheReadTokens", tu_i64_to_js(cr))
+    }
+    if has_cw {
+        res.set_str("cacheWriteTokens", tu_i64_to_js(cw))
+    }
+    if has_rs {
+        res.set_str("reasoningTokens", tu_i64_to_js(rs))
+    }
+    if route.tag() != TAG_UNDEFINED {
+        res.set_str("route", route)
+    }
+    return res
+}
+
+fn tu_route_key(r JsVal) Str {
+    return tu_gp(r.share(), "provider").as_str() + "\0" + tu_gp(r, "model").as_str()
+}
+
+fn tu_aggregate_attempts(attempts JsVal) JsVal {
+    var n = attempts.arr_len()
+    if n == 0 {
+        return JsVal.of_undefined()
+    }
+    var sum_in = 0i64
+    var sum_out = 0i64
+    var sum_tot = 0i64
+    var all_cr = true
+    var sum_cr = 0i64
+    var all_cw = true
+    var sum_cw = 0i64
+    var all_rs = true
+    var sum_rs = 0i64
+    var all_rt = true
+    var route_keys = List<Str>.new()
+    var route_vals = JsVal.of_array()
+
+    var i = 0
+    while i < n {
+        var a = attempts.arr_get(i)
+        var ai = tu_read_i64(tu_gp(a.share(), "inputTokens"))
+        var ao = tu_read_i64(tu_gp(a.share(), "outputTokens"))
+        var at = tu_read_i64(tu_gp(a.share(), "totalTokens"))
+        if !(tu_safe_add(sum_in, ai)) || !(tu_safe_add(sum_out, ao)) || !(tu_safe_add(sum_tot, at)) {
+            return JsVal.of_undefined()
+        }
+        sum_in = sum_in + ai
+        sum_out = sum_out + ao
+        sum_tot = sum_tot + at
+
+        var cr = tu_gp(a.share(), "cacheReadTokens")
+        if cr.tag() == TAG_UNDEFINED {
+            all_cr = false
+        } else {
+            if all_cr {
+                var crv = tu_read_i64(cr)
+                sum_cr = sum_cr + crv
+            }
+        }
+
+        var cw = tu_gp(a.share(), "cacheWriteTokens")
+        if cw.tag() == TAG_UNDEFINED {
+            all_cw = false
+        } else {
+            if all_cw {
+                var cwv = tu_read_i64(cw)
+                sum_cw = sum_cw + cwv
+            }
+        }
+
+        var rs = tu_gp(a.share(), "reasoningTokens")
+        if rs.tag() == TAG_UNDEFINED {
+            all_rs = false
+        } else {
+            if all_rs {
+                var rsv = tu_read_i64(rs)
+                sum_rs = sum_rs + rsv
+            }
+        }
+
+        var rt = tu_gp(a, "route")
+        if rt.tag() == TAG_UNDEFINED {
+            all_rt = false
+        } else {
+            if all_rt {
+                var rk = tu_route_key(rt.share())
+                var found = false
+                var j = 0
+                while j < route_keys.len() {
+                    if route_keys.get(j).clone() == rk {
+                        found = true
+                        break
+                    }
+                    j = j + 1
+                }
+                if !found {
+                    route_keys.push(rk.move)
+                    route_vals.arr_push(rt)
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("uncachedInputTokens", tu_i64_to_js(sum_in))
+    out.set_str("outputTokens", tu_i64_to_js(sum_out))
+    out.set_str("totalTokens", tu_i64_to_js(sum_tot))
+    if all_cr {
+        out.set_str("cacheReadTokens", tu_i64_to_js(sum_cr))
+    }
+    if all_cw {
+        out.set_str("cacheWriteTokens", tu_i64_to_js(sum_cw))
+    }
+    if all_rs {
+        out.set_str("reasoningTokens", tu_i64_to_js(sum_rs))
+    }
+    if all_rt {
+        out.set_str("routes", route_vals)
+    }
+    return out
+}
+
+fn tu_close_open(state_kind Str, state_sample JsVal, route JsVal, attempts JsVal) bool {
+    if state_kind != "open" || state_sample.tag() == TAG_UNDEFINED {
+        return false
+    }
+    var norm = tu_normalize_usage(state_sample, route)
+    if norm.tag() == TAG_UNDEFINED {
+        return false
+    }
+    attempts.arr_push(norm)
+    return true
+}
+
+/// Fold one complete Turn's durable attempt lifecycle into exact token accounting.
+pub fn derive_turn_token_usage(events JsVal) JsVal {
+    if events.tag() != TAG_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var state_kind = "idle"
+    var state_turn = 0
+    var state_step = 0
+    var state_by = ""
+    var state_sample = JsVal.of_undefined()
+    var attempts = JsVal.of_array()
+    var has_turn = false
+    var turn = 0
+    var saw_end = false
+    var invalid = false
+
+    var i = 0
+    while i < events.arr_len() {
+        if invalid {
+            break
+        }
+        var ev = events.arr_get(i)
+        var et_v = tu_gp(ev.share(), "type")
+        if et_v.tag() != TAG_STR {
+            i = i + 1
+            continue
+        }
+        var et = et_v.as_str()
+        var data = tu_gp(ev, "data")
+        if et == "turn/start" {
+            if has_turn || state_kind != "idle" {
+                invalid = true
+            } else {
+                has_turn = true
+                turn = tu_gp(data, "turn").as_int()
+            }
+            i = i + 1
+            continue
+        }
+        if !has_turn {
+            invalid = true
+            break
+        }
+        if et == "turn/end" {
+            if tu_gp(data, "turn").as_int() != turn || state_kind != "idle" || saw_end {
+                invalid = true
+            } else {
+                saw_end = true
+            }
+            i = i + 1
+            continue
+        }
+        if saw_end {
+            invalid = true
+            break
+        }
+        if et == "step/start" {
+            if tu_gp(data.share(), "turn").as_int() != turn || state_kind != "idle" {
+                invalid = true
+            } else {
+                state_kind = "open"
+                state_turn = turn
+                state_step = tu_gp(data, "step").as_int()
+                state_by = ""
+                state_sample = JsVal.of_undefined()
+            }
+            i = i + 1
+            continue
+        }
+        if et == "llm/retry-started" {
+            var rt = tu_gp(data.share(), "turn").as_int()
+            var rs = tu_gp(data, "step").as_int()
+            if rt != turn || state_kind != "settled" || state_by != "retry" || state_turn != rt || state_step != rs {
+                invalid = true
+            } else {
+                state_kind = "open"
+                state_turn = turn
+                state_step = rs
+                state_by = ""
+                state_sample = JsVal.of_undefined()
+            }
+            i = i + 1
+            continue
+        }
+        if et == "assistant/attempt" {
+            var at = tu_gp(data.share(), "turn").as_int()
+            var ast = tu_gp(data.share(), "step").as_int()
+            if at != turn || state_kind != "open" || state_turn != at || state_step != ast {
+                invalid = true
+                i = i + 1
+                continue
+            }
+            var su = tu_stream_usage(tu_gp(data, "stream"))
+            if su.tag() != TAG_UNDEFINED {
+                state_sample = su
+            }
+            if !(tu_close_open(state_kind.clone(), state_sample.share(), JsVal.of_undefined(), attempts.share())) {
+                invalid = true
+            } else {
+                state_kind = "finishClosed"
+                state_turn = turn
+                state_step = ast
+                state_by = ""
+                state_sample = JsVal.of_undefined()
+            }
+            i = i + 1
+            continue
+        }
+        if et == "assistant/message" {
+            var mt = tu_gp(data.share(), "turn").as_int()
+            var ms = tu_gp(data.share(), "step").as_int()
+            if mt != turn || state_kind != "open" || state_turn != mt || state_step != ms {
+                invalid = true
+                i = i + 1
+                continue
+            }
+            var sample = tu_gp(data.share(), "usage")
+            if sample.tag() == TAG_UNDEFINED {
+                sample = tu_stream_usage(tu_gp(data.share(), "stream"))
+            }
+            if sample.tag() != TAG_UNDEFINED {
+                state_sample = sample
+            }
+            var route = tu_message_route(tu_gp(data, "message"))
+            if !(tu_close_open(state_kind.clone(), state_sample.share(), route, attempts.share())) {
+                invalid = true
+            } else {
+                state_kind = "settled"
+                state_turn = turn
+                state_step = ms
+                state_by = "message"
+                state_sample = JsVal.of_undefined()
+            }
+            i = i + 1
+            continue
+        }
+        if et == "llm/retry" {
+            var lt = tu_gp(data.share(), "turn").as_int()
+            var ls = tu_gp(data, "step").as_int()
+            if lt != turn || state_kind == "idle" || state_turn != lt || state_step != ls {
+                invalid = true
+                i = i + 1
+                continue
+            }
+            if state_kind == "settled" {
+                invalid = true
+            } else {
+                if state_kind == "open" {
+                    if !(tu_close_open(state_kind.clone(), state_sample.share(), JsVal.of_undefined(), attempts.share())) {
+                        invalid = true
+                    }
+                }
+            }
+            if !invalid {
+                state_kind = "settled"
+                state_turn = turn
+                state_step = ls
+                state_by = "retry"
+                state_sample = JsVal.of_undefined()
+            }
+            i = i + 1
+            continue
+        }
+        if et == "step/end" {
+            var st_t = tu_gp(data.share(), "turn").as_int()
+            var st_s = tu_gp(data, "step").as_int()
+            if st_t != turn || state_kind == "idle" || state_turn != st_t || state_step != st_s {
+                invalid = true
+                i = i + 1
+                continue
+            }
+            if state_kind == "open" {
+                if !(tu_close_open(state_kind.clone(), state_sample.share(), JsVal.of_undefined(), attempts.share())) {
+                    invalid = true
+                }
+            }
+            if !invalid {
+                state_kind = "idle"
+                state_by = ""
+                state_sample = JsVal.of_undefined()
+            }
+        }
+        i = i + 1
+    }
+
+    if invalid || !saw_end || state_kind != "idle" {
+        return JsVal.of_undefined()
+    }
+    return tu_aggregate_attempts(attempts)
+}
