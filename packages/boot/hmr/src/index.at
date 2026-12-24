@@ -406,12 +406,14 @@ fn dhmr_glob_match_at(pat Str, pi int, txt Str, ti int) bool {
             var is_double = p_idx + 1 < pn && pat.slice(p_idx + 1, p_idx + 2).to(Str) == "*"
             if is_double {
                 var next_pi = p_idx + 2
-                if next_pi < pn && pat.slice(next_pi, next_pi + 1).to(Str) == "/" {
+                var slash_after = next_pi < pn && pat.slice(next_pi, next_pi + 1).to(Str) == "/"
+                if slash_after {
                     next_pi = next_pi + 1
                 }
                 var k = t_idx
                 while k <= tn {
-                    if dhmr_glob_match_at(pat.clone(), next_pi, txt.clone(), k) {
+                    var at_seg = !slash_after || k == t_idx || txt.slice(k - 1, k).to(Str) == "/"
+                    if at_seg && dhmr_glob_match_at(pat.clone(), next_pi, txt.clone(), k) {
                         return true
                     }
                     k = k + 1
@@ -752,20 +754,77 @@ fn dhmr_emit_event(ctx_js JsVal, name Str, payload JsVal) void {
     }
 }
 
-fn dhmr_await_p(p JsVal) JsVal {
+fn dhmr_settle_p(p JsVal) JsVal {
+    var out = JsVal.of_object()
     if is_nullable(p) || p.tag() != TAG_OBJECT {
-        return p
+        out.set_str("state", JsVal.of_int(1))
+        out.set_str("val", p)
+        out.set_str("err", JsVal.of_undefined())
+        return out
     }
     if promise_state(p.share()) == 0 {
         drain_microtasks()
     }
     var st = promise_state(p.share())
-    if st == 1 { return promise_value(p) }
-    if st == 2 { return JsVal.of_undefined() }
-    var p2 = promise_then(p, JsVal.of_undefined(), JsVal.of_undefined())
-    drain_microtasks()
-    if promise_state(p2.share()) == 1 { return promise_value(p2) }
-    return JsVal.of_undefined()
+    if st == 0 {
+        var p2 = promise_then(p.share(), JsVal.of_undefined(), JsVal.of_undefined())
+        drain_microtasks()
+        st = promise_state(p2.share())
+        if st == 1 {
+            out.set_str("state", JsVal.of_int(1))
+            out.set_str("val", promise_value(p2))
+            out.set_str("err", JsVal.of_undefined())
+            return out
+        }
+        if st == 2 {
+            out.set_str("state", JsVal.of_int(2))
+            out.set_str("val", JsVal.of_undefined())
+            out.set_str("err", promise_reason(p2))
+            return out
+        }
+        out.set_str("state", JsVal.of_int(st))
+        out.set_str("val", p)
+        out.set_str("err", JsVal.of_undefined())
+        return out
+    }
+    if st == 1 {
+        out.set_str("state", JsVal.of_int(1))
+        out.set_str("val", promise_value(p))
+        out.set_str("err", JsVal.of_undefined())
+        return out
+    }
+    out.set_str("state", JsVal.of_int(2))
+    out.set_str("val", JsVal.of_undefined())
+    out.set_str("err", promise_reason(p))
+    return out
+}
+
+fn dhmr_runtime_fibers(rt JsVal) JsVal {
+    if is_nullable(rt) {
+        return JsVal.of_array()
+    }
+    var rfs = dhmr_gp(rt, "fibers")
+    if rfs.tag() == TAG_ARRAY {
+        return rfs
+    }
+    if !is_nullable(rfs) {
+        var vfn = dhmr_gp(rfs.share(), "values")
+        if vfn.tag() == TAG_FUNC {
+            var res = dhmr_call_0(vfn, rfs)
+            if res.tag() == TAG_ARRAY {
+                return res
+            }
+        }
+    }
+    return JsVal.of_array()
+}
+
+fn dhmr_await_p(p JsVal) JsVal {
+    var s = dhmr_settle_p(p)
+    if dhmr_gp(s.share(), "state").as_int() == 2 {
+        return JsVal.of_undefined()
+    }
+    return dhmr_gp(s, "val")
 }
 
 fn dhmr_namespace_of(job JsVal) JsVal {
@@ -1198,8 +1257,11 @@ fn dhmr_entry_resolve(internal JsVal, ns_urls JsVal, name Str, base_url Str, mod
         if ver == "v1" {
             var rf = dhmr_gp(internal.share(), "resolve")
             if rf.tag() == TAG_FUNC {
-                var r = dhmr_await_p(dhmr_call_3(rf, internal, JsVal.of_str(name.clone()), JsVal.of_str(base_url.clone()), JsVal.of_object()))
-                return dhmr_opt_str(dhmr_gp(r, "url"))
+                var sr = dhmr_settle_p(dhmr_call_3(rf, internal, JsVal.of_str(name.clone()), JsVal.of_str(base_url.clone()), JsVal.of_object()))
+                if dhmr_gp(sr.share(), "state").as_int() == 2 {
+                    throw_js_val(dhmr_gp(sr, "err"))
+                }
+                return dhmr_opt_str(dhmr_gp(dhmr_gp(sr, "val"), "url"))
             }
         } else {
             var rsf = dhmr_gp(internal.share(), "resolveSync")
@@ -1342,11 +1404,12 @@ fn dhmr_try_import(imp_fn JsVal, loader JsVal, fname Str, outer_stack JsVal) JsV
     var val = JsVal.of_undefined()
     try {
         var p = dhmr_call_2(imp_fn, loader, JsVal.of_str(fname), outer_stack)
-        if !is_nullable(p) && p.tag() == TAG_OBJECT && promise_state(p.share()) == 2 {
-            err = promise_reason(p)
+        var sp = dhmr_settle_p(p)
+        if dhmr_gp(sp.share(), "state").as_int() == 2 {
+            err = dhmr_gp(sp, "err")
             threw = true
         } else {
-            val = dhmr_await_p(p)
+            val = dhmr_gp(sp, "val")
         }
     } catch m {
         err = take_thrown_val(m)
@@ -1381,8 +1444,9 @@ fn dhmr_try_refresh(rf JsVal, inc JsVal) JsVal {
     var err = JsVal.of_undefined()
     try {
         var rp = dhmr_call_0(rf, inc)
-        if !is_nullable(rp) && rp.tag() == TAG_OBJECT && promise_state(rp.share()) == 2 {
-            err = promise_reason(rp)
+        var srp = dhmr_settle_p(rp)
+        if dhmr_gp(srp.share(), "state").as_int() == 2 {
+            err = dhmr_gp(srp, "err")
             threw = true
         }
     } catch m {
@@ -1492,30 +1556,28 @@ fn dhmr_partial_reload(st JsVal) JsVal {
         var prev_p = dhmr_gp(rinfo.share(), "previous")
         var rt2 = dhmr_gp(rinfo.share(), "runtime")
         var fibers = JsVal.of_array()
-        var rt_fibers = dhmr_gp(rt2.share(), "fibers")
-        if rt_fibers.tag() == TAG_ARRAY {
-            var fi = 0
-            while fi < rt_fibers.arr_len() {
-                var f = rt_fibers.arr_get(fi)
-                var f_ent = dhmr_gp(f.share(), "entry")
-                var ent_match = JsVal.of_undefined()
-                var cfg_val = dhmr_gp(f.share(), "rawConfig")
-                if !is_nullable(f_ent) {
-                    var ef = dhmr_gp(f_ent.share(), "fiber")
-                    var euid = dhmr_gp(ef, "uid")
-                    var fuid = dhmr_gp(f.share(), "uid")
-                    if euid.tag() == TAG_INT && fuid.tag() == TAG_INT && euid.as_int() == fuid.as_int() {
-                        ent_match = f_ent.share()
-                        cfg_val = dhmr_gp(dhmr_gp(f_ent, "options"), "config")
-                    }
+        var rt_fibers = dhmr_runtime_fibers(rt2.share())
+        var fi = 0
+        while fi < rt_fibers.arr_len() {
+            var f = rt_fibers.arr_get(fi)
+            var f_ent = dhmr_gp(f.share(), "entry")
+            var ent_match = JsVal.of_undefined()
+            var cfg_val = dhmr_gp(f.share(), "rawConfig")
+            if !is_nullable(f_ent) {
+                var ef = dhmr_gp(f_ent.share(), "fiber")
+                var euid = dhmr_gp(ef, "uid")
+                var fuid = dhmr_gp(f.share(), "uid")
+                if euid.tag() == TAG_INT && fuid.tag() == TAG_INT && euid.as_int() == fuid.as_int() {
+                    ent_match = f_ent.share()
+                    cfg_val = dhmr_gp(dhmr_gp(f_ent, "options"), "config")
                 }
-                var fpack = JsVal.of_object()
-                fpack.set_str("fiber", f)
-                fpack.set_str("entry", ent_match)
-                fpack.set_str("config", cfg_val)
-                fibers.arr_push(fpack)
-                fi = fi + 1
             }
+            var fpack = JsVal.of_object()
+            fpack.set_str("fiber", f)
+            fpack.set_str("entry", ent_match)
+            fpack.set_str("config", cfg_val)
+            fibers.arr_push(fpack)
+            fi = fi + 1
         }
         var ir = dhmr_try_import(imp_fn.share(), loader.share(), fname.clone(), outer_stack.share())
         var threw = dhmr_is_truthy(dhmr_gp(ir.share(), "threw"))
@@ -1857,7 +1919,11 @@ fn dhmr_plan_replacement(st JsVal, stale JsVal, roots JsVal) JsVal {
     if hm_v.tag() == TAG_ARRAY {
         host_mods = hm_v
     } else if hm_v.tag() == TAG_FUNC {
-        var hm_res = dhmr_await_p(dhmr_call_0(hm_v, JsVal.of_undefined()))
+        var hm_sr = dhmr_settle_p(dhmr_call_0(hm_v, JsVal.of_undefined()))
+        if dhmr_gp(hm_sr.share(), "state").as_int() == 2 {
+            throw_js_val(dhmr_gp(hm_sr, "err"))
+        }
+        var hm_res = dhmr_gp(hm_sr, "val")
         if hm_res.tag() == TAG_ARRAY {
             host_mods = hm_res
         }
@@ -1905,14 +1971,12 @@ fn dhmr_plan_replacement(st JsVal, stale JsVal, roots JsVal) JsVal {
             while pj < ps.arr_len() {
                 var pl = ps.arr_get(pj)
                 var rt = dhmr_registry_get(ctx_js.share(), pl.share())
-                var rfs = dhmr_gp(rt, "fibers")
-                if rfs.tag() == TAG_ARRAY {
-                    var fk = 0
-                    while fk < rfs.arr_len() {
-                        dhmr_arr_add_ref(run_plugins.share(), pl.share())
-                        dhmr_arr_add_ref(run_fibers.share(), rfs.arr_get(fk))
-                        fk = fk + 1
-                    }
+                var rfs = dhmr_runtime_fibers(rt)
+                var fk = 0
+                while fk < rfs.arr_len() {
+                    dhmr_arr_add_ref(run_plugins.share(), pl.share())
+                    dhmr_arr_add_ref(run_fibers.share(), rfs.arr_get(fk))
+                    fk = fk + 1
                 }
                 pj = pj + 1
             }
@@ -1931,8 +1995,10 @@ fn dhmr_plan_replacement(st JsVal, stale JsVal, roots JsVal) JsVal {
                 } else {
                     var ent = dhmr_gp(cur_f.share(), "entry")
                     if !is_nullable(ent) && dhmr_arr_has_ref(managed.share(), ent.share()) && dhmr_arr_has_ref(run_fibers.share(), cur_f.share()) {
-                        var ef = dhmr_gp(dhmr_gp(dhmr_gp(ent, "fiber"), "ctx"), "fiber")
-                        if ef.same_ref(cur_f) {
+                        var ef_wrap = dhmr_gp(ent, "fiber")
+                        var ef_inner = dhmr_gp(dhmr_gp(ef_wrap.share(), "ctx"), "fiber")
+                        var ef_uid = dhmr_gp(ef_wrap, "uid")
+                        if ef_inner.same_ref(cur_f) || (ef_uid.tag() == TAG_INT && ef_uid.as_int() == fuid.as_int()) {
                             found_owner = true
                         }
                     }
@@ -2019,6 +2085,100 @@ fn dhmr_stop_planned(st JsVal, plan JsVal) void {
     }
 }
 
+fn dhmr_invalidate_manifest(st JsVal, manifest Str) void {
+    var pm_box = dhmr_gp(st, "manifests")
+    if is_nullable(pm_box) {
+        return
+    }
+    var pm = PackageManifests {
+        directories: dhmr_gp(pm_box.share(), "directories"),
+        configurations: dhmr_gp(pm_box.share(), "configurations"),
+        disposed: false,
+        hooks_installed: true,
+        clear_count: dhmr_gp(pm_box.share(), "clearCount").as_int()
+    }
+    var pm2 = pm.invalidate(manifest)
+    pm_box.set_str("directories", pm2.directories)
+    pm_box.set_str("configurations", pm2.configurations)
+    pm_box.set_str("clearCount", JsVal.of_int(pm2.clear_count))
+}
+
+fn dhmr_warn_contained(ctx_js JsVal, step Str, err JsVal) void {
+    dhmr_log_2(ctx_js.share(), "warn", "%s failed; module replacement was not completed", JsVal.of_str(step))
+    dhmr_log(ctx_js, "warn", err)
+}
+
+fn dhmr_evict_dropped(st JsVal, dropped JsVal, kept JsVal) void {
+    if dropped.arr_len() == 0 {
+        return
+    }
+    var internal = dhmr_gp(st.share(), "internal")
+    var host_mods = dhmr_gp(st.share(), "externals")
+    var hm_v = dhmr_gp(st.share(), "hostModules")
+    if hm_v.tag() == TAG_ARRAY {
+        host_mods = hm_v
+    } else if hm_v.tag() == TAG_FUNC {
+        var hm_sr = dhmr_settle_p(dhmr_call_0(hm_v, JsVal.of_undefined()))
+        if dhmr_gp(hm_sr.share(), "state").as_int() == 2 {
+            throw_js_val(dhmr_gp(hm_sr, "err"))
+        }
+        var hm_res = dhmr_gp(hm_sr, "val")
+        if hm_res.tag() == TAG_ARRAY {
+            host_mods = hm_res
+        }
+    }
+    var raw_urls = dhmr_profile_modules(internal.share(), dropped.share())
+    var filtered = JsVal.of_array()
+    var i = 0
+    while i < raw_urls.arr_len() {
+        var u = dhmr_opt_str(raw_urls.arr_get(i))
+        var fname = dhmr_norm_slashes(dhmr_file_url_to_path(u.clone()))
+        var skip = dhmr_arr_has_str(host_mods.share(), u.clone())
+        var ki = 0
+        while ki < kept.arr_len() && !skip {
+            if dhmr_starts_with(fname.clone(), dhmr_opt_str(kept.arr_get(ki))) {
+                skip = true
+            }
+            ki = ki + 1
+        }
+        if !skip {
+            filtered.arr_push(JsVal.of_str(u.clone()))
+            var ms = dhmr_package_manifests(u, dropped.share())
+            var mi = 0
+            while mi < ms.arr_len() {
+                dhmr_invalidate_manifest(st.share(), dhmr_opt_str(ms.arr_get(mi)))
+                mi = mi + 1
+            }
+        }
+        i = i + 1
+    }
+    if filtered.arr_len() > 0 {
+        var _ev = dhmr_evict(internal, filtered)
+    }
+}
+
+fn dhmr_expire_failed_imports(st JsVal, internal JsVal, roots JsVal) void {
+    var ri = 0
+    while ri < roots.arr_len() {
+        dhmr_invalidate_manifest(st.share(), dhmr_join(dhmr_opt_str(roots.arr_get(ri)), "package.json"))
+        ri = ri + 1
+    }
+    var pmods = dhmr_profile_modules(internal.share(), roots)
+    var failed = JsVal.of_array()
+    var i = 0
+    while i < pmods.arr_len() {
+        var u = dhmr_opt_str(pmods.arr_get(i))
+        var job = dhmr_esm_job(internal.share(), u.clone())
+        if !is_nullable(job) && dhmr_namespace_of(job).tag() == TAG_UNDEFINED {
+            failed.arr_push(JsVal.of_str(u))
+        }
+        i = i + 1
+    }
+    if failed.arr_len() > 0 {
+        var _ev = dhmr_evict(internal, failed)
+    }
+}
+
 fn dhmr_reconcile_profile(st JsVal, required_ids JsVal) JsVal {
     if _dhmr_exec_depth == 0 {
         return promise_reject(new_error_with_stack("HMR profile reconciliation must run inside runExclusive", ""))
@@ -2073,13 +2233,14 @@ fn dhmr_reconcile_profile(st JsVal, required_ids JsVal) JsVal {
     try {
         patches = read_profile_patches("dsh", profile, JsVal.of_undefined())
         compared_at = mf.now()
-        cmp_roots = dhmr_profile_roots(pdir.clone())
-        var pmods = dhmr_profile_modules(internal.share(), cmp_roots.share())
-        var cmp = mf.compare(pmods)
-        cmp_seen = dhmr_gp(cmp.share(), "seen")
-        var stale = dhmr_gp(cmp, "stale")
-        has_cmp = true
-        if !has_esm {
+        try {
+            var rts = dhmr_profile_roots(pdir.clone())
+            var pmods = dhmr_profile_modules(internal.share(), rts.share())
+            var cmp = mf.compare(pmods)
+            cmp_roots = rts
+            cmp_seen = dhmr_gp(cmp.share(), "seen")
+            var stale = dhmr_gp(cmp, "stale")
+            has_cmp = true
             var si = 0
             while si < stale.arr_len() {
                 var pm = JsVal.of_object()
@@ -2088,17 +2249,40 @@ fn dhmr_reconcile_profile(st JsVal, required_ids JsVal) JsVal {
                 pending.arr_push(pm)
                 si = si + 1
             }
-        } else if stale.arr_len() > 0 {
-            var plan = dhmr_plan_replacement(st.share(), stale, cmp_roots.share())
-            dhmr_stop_planned(st.share(), plan.share())
-            pending = dhmr_gp(plan, "pending")
+            if has_esm && stale.arr_len() > 0 {
+                try {
+                    var plan = dhmr_plan_replacement(st.share(), stale, cmp_roots.share())
+                    dhmr_stop_planned(st.share(), plan.share())
+                    pending = dhmr_gp(plan, "pending")
+                } catch m_plan {
+                    dhmr_warn_contained(ctx_js.share(), "planning module replacement", take_thrown_val(m_plan))
+                }
+            }
+        } catch m_cmp {
+            dhmr_warn_contained(ctx_js.share(), "comparing loaded modules with disk", take_thrown_val(m_cmp))
+        }
+        if has_esm {
+            try {
+                var exp_roots = cmp_roots.share()
+                if !has_cmp {
+                    exp_roots = JsVal.of_array()
+                    exp_roots.arr_push(JsVal.of_str(dhmr_join(dhmr_canonical_path(pdir.clone()), "")))
+                }
+                dhmr_expire_failed_imports(st.share(), internal.share(), exp_roots)
+            } catch m_exp {
+                dhmr_warn_contained(ctx_js.share(), "expiring failed imports", take_thrown_val(m_exp))
+            }
         }
         var rec_opts = JsVal.of_object()
         rec_opts.set_str("requiredIds", required_ids)
         rec_opts.set_str("running", running)
         var owner_root = dhmr_gp(owner.share(), "root")
         if is_nullable(owner_root) { owner_root = owner.share() }
-        var rres = dhmr_await_p(recompose_profile(dhmr_ctx_of_js(owner_root), patches, "dsh", rec_opts))
+        var rs = dhmr_settle_p(recompose_profile(dhmr_ctx_of_js(owner_root), patches, "dsh", rec_opts))
+        if dhmr_gp(rs.share(), "state").as_int() == 2 {
+            throw_js_val(dhmr_gp(rs, "err"))
+        }
+        var rres = dhmr_gp(rs, "val")
         var warnings = dhmr_gp(rres.share(), "warnings")
         if warnings.tag() != TAG_ARRAY { warnings = JsVal.of_array() }
         var restart_reason = dhmr_gp(rres, "restartReason")
@@ -2116,7 +2300,7 @@ fn dhmr_reconcile_profile(st JsVal, required_ids JsVal) JsVal {
         threw_main = true
     }
 
-    if has_cmp {
+    try {
         var kept_pkgs = JsVal.of_undefined()
         if get_fn.tag() == TAG_FUNC {
             kept_pkgs = dhmr_call_1(get_fn, owner, JsVal.of_str("pluginPackages"))
@@ -2131,23 +2315,29 @@ fn dhmr_reconcile_profile(st JsVal, required_ids JsVal) JsVal {
             }
             mi = mi + 1
         }
-        if dropped.arr_len() > 0 {
-            var d_urls = dhmr_profile_modules(internal.share(), dropped)
-            var _ev = dhmr_evict(internal.share(), d_urls)
+        dhmr_evict_dropped(st.share(), dropped, kept)
+    } catch m_drop {
+        dhmr_warn_contained(ctx_js.share(), "evicting dropped packages", take_thrown_val(m_drop))
+    }
+
+    if has_cmp {
+        try {
+            var retained = JsVal.of_array()
+            var pi = 0
+            while pi < pending.arr_len() {
+                retained.arr_push(dhmr_gp(pending.arr_get(pi), "url"))
+                pi = pi + 1
+            }
+            var obs_opts = JsVal.of_object()
+            obs_opts.set_str("seen", cmp_seen)
+            obs_opts.set_str("retained", retained)
+            obs_opts.set_str("at", JsVal.of_int(compared_at))
+            var mf2 = mf.observe(dhmr_profile_modules(internal, cmp_roots), obs_opts)
+            mf_box.set_str("records", mf2.records)
+            mf_box.set_str("observedAt", JsVal.of_int(mf2.observed_at))
+        } catch m_obs {
+            dhmr_warn_contained(ctx_js, "recording loaded module files", take_thrown_val(m_obs))
         }
-        var retained = JsVal.of_array()
-        var pi = 0
-        while pi < pending.arr_len() {
-            retained.arr_push(dhmr_gp(pending.arr_get(pi), "url"))
-            pi = pi + 1
-        }
-        var obs_opts = JsVal.of_object()
-        obs_opts.set_str("seen", cmp_seen)
-        obs_opts.set_str("retained", retained)
-        obs_opts.set_str("at", JsVal.of_int(compared_at))
-        var mf2 = mf.observe(dhmr_profile_modules(internal, cmp_roots), obs_opts)
-        mf_box.set_str("records", mf2.records)
-        mf_box.set_str("observedAt", JsVal.of_int(mf2.observed_at))
     }
 
     if threw_main {
@@ -2297,14 +2487,22 @@ fn dhmr_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         if threw {
             return promise_reject(err)
         }
-        if !is_nullable(res) && res.tag() == TAG_OBJECT && promise_state(res.share()) == 2 {
-            return res
+        var sres = dhmr_settle_p(res)
+        if dhmr_gp(sres.share(), "state").as_int() == 2 {
+            return promise_reject(dhmr_gp(sres, "err"))
         }
-        return promise_resolve(dhmr_await_p(res))
+        return promise_resolve(dhmr_gp(sres, "val"))
     }
     if op == "reload_cb" {
         var st = dhmr_gp(state.share(), "state")
         var rf = dhmr_gp(state, "refresh")
+        var app_rdy = dhmr_settle_p(dhmr_gp(st.share(), "applicationReady"))
+        if dhmr_gp(app_rdy.share(), "state").as_int() == 2 {
+            return promise_reject(dhmr_gp(app_rdy, "err"))
+        }
+        if !dhmr_is_truthy(dhmr_gp(app_rdy, "val")) {
+            return promise_resolve(JsVal.of_undefined())
+        }
         return dhmr_run_exclusive(st, rf)
     }
     if op == "dispose_cfg" {
@@ -2351,33 +2549,168 @@ fn dhmr_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         if cfn.tag() == TAG_FUNC {
             var _c = dhmr_call_0(cfn, w)
         }
+        var pm_box = dhmr_gp(state, "manifests")
+        if !is_nullable(pm_box) {
+            pm_box.set_str("disposed", JsVal.of_bool(true))
+        }
         return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "w_on_change" {
+        var raw_p = dhmr_opt_str(dhmr_arg(args, 0))
+        var cfg = dhmr_gp(state.share(), "config")
+        var ign = dhmr_gp(cfg, "ignored")
+        var wb = dhmr_opt_str(dhmr_gp(state.share(), "watchBaseDir"))
+        var rel = dhmr_relative_path(wb, raw_p.clone())
+        if dsh_hmr_picomatch(ign, rel) {
+            return JsVal.of_undefined()
+        }
+        var app_rdy = dhmr_settle_p(dhmr_gp(state.share(), "applicationReady"))
+        if dhmr_gp(app_rdy.share(), "state").as_int() == 1 && !dhmr_is_truthy(dhmr_gp(app_rdy, "val")) {
+            return JsVal.of_undefined()
+        }
+        var batch = JsVal.of_array()
+        batch.arr_push(JsVal.of_str(raw_p))
+        var _r = dhmr_handle_change_batch(state, batch)
+        return JsVal.of_undefined()
+    }
+    if op == "w_on_ready" {
+        state.set_str("state", JsVal.of_str("resolved"))
+        var rv = dhmr_gp(state, "resolve")
+        return dhmr_call_0(rv, JsVal.of_undefined())
+    }
+    if op == "w_on_error" {
+        var err = dhmr_arg(args, 0)
+        if dhmr_opt_str(dhmr_gp(state.share(), "state")) == "pending" {
+            state.set_str("state", JsVal.of_str("rejected"))
+            var rj = dhmr_gp(state, "reject")
+            return dhmr_call_1(rj, JsVal.of_undefined(), err)
+        }
+        dhmr_log(dhmr_gp(state, "ctx"), "warn", err)
+        return JsVal.of_undefined()
+    }
+    if op == "prof_on_ready" {
+        var st = dhmr_gp(state.share(), "state")
+        var pdir = dhmr_opt_str(dhmr_gp(state.share(), "pdir"))
+        var internal = dhmr_gp(st.share(), "internal")
+        var mf_box = dhmr_gp(st.share(), "files")
+        var ctx_js = dhmr_gp(st, "ctx")
+        var threw_o = false
+        var err_o = JsVal.of_undefined()
+        try {
+            var mf = ModuleFiles {
+                records: dhmr_gp(mf_box.share(), "records"),
+                observed_at: dhmr_gp(mf_box.share(), "observedAt").as_int()
+            }
+            var rts = dhmr_profile_roots(pdir)
+            var mf2 = mf.observe(dhmr_profile_modules(internal, rts), JsVal.of_object())
+            mf_box.set_str("records", mf2.records)
+            mf_box.set_str("observedAt", JsVal.of_int(mf2.observed_at))
+        } catch m_o {
+            err_o = take_thrown_val(m_o)
+            threw_o = true
+        }
+        if threw_o {
+            dhmr_log(ctx_js, "warn", err_o)
+        }
+        var rv = dhmr_gp(state, "resolve")
+        if rv.tag() == TAG_FUNC {
+            var _rr = dhmr_call_1(rv, JsVal.of_undefined(), JsVal.of_bool(true))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "prof_unsub" {
+        var unsub = dhmr_gp(state.share(), "unsub")
+        if unsub.tag() == TAG_FUNC {
+            var _u = dhmr_call_0(unsub, JsVal.of_undefined())
+        }
+        var rv = dhmr_gp(state, "resolve")
+        if rv.tag() == TAG_FUNC {
+            var _r = dhmr_call_1(rv, JsVal.of_undefined(), JsVal.of_bool(false))
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "prof_refresh_all" {
+        return dhmr_reconcile_profile(state, JsVal.of_array())
     }
     if op == "svc_init" {
         var st = dhmr_gp(this_arg, "_dhmr_state")
         var owner = dhmr_gp(st.share(), "ownerContext")
+        var ctx_js = dhmr_gp(st.share(), "ctx")
+        var internal = dhmr_gp(st.share(), "internal")
+        var host = dhmr_get_host()
+        var main_url = dhmr_opt_str(dhmr_gp(host.share(), "mainEntry"))
+        if main_url != "" {
+            var exts = dhmr_load_dependencies(internal.share(), main_url.clone(), JsVal.of_array(), false)
+            st.set_str("externals", exts)
+            var hmods = dhmr_load_dependencies(internal, main_url, JsVal.of_array(), true)
+            st.set_str("hostModules", hmods)
+        }
         var get_fn = dhmr_gp(owner.share(), "get")
         var profile = JsVal.of_undefined()
         if get_fn.tag() == TAG_FUNC {
             profile = dhmr_call_1(get_fn.share(), owner.share(), JsVal.of_str("profileContext"))
         }
+        var ef = dhmr_gp(ctx_js.share(), "effect")
         if !is_nullable(profile) {
             var ready = dhmr_call_1(get_fn, owner, JsVal.of_str("appReady"))
             if is_nullable(ready) {
                 return promise_reject(new_error_with_stack("Profile HMR requires application readiness", ""))
             }
+            var started = promise_with_resolvers()
+            st.set_str("applicationReady", dhmr_gp(started.share(), "promise"))
+            var pdir = dhmr_opt_str(dhmr_gp(profile.share(), "dir"))
+            var phome = dhmr_opt_str(dhmr_gp(profile.share(), "home"))
+            var ppatch = dhmr_opt_str(dhmr_gp(profile, "patchPath"))
+            var rbox = JsVal.of_object()
+            rbox.set_str("state", st.share())
+            rbox.set_str("pdir", JsVal.of_str(pdir.clone()))
+            rbox.set_str("resolve", dhmr_gp(started.share(), "resolve"))
+            var on_rdy_fn = dhmr_gp(ready.share(), "onReady")
+            if on_rdy_fn.tag() == TAG_FUNC {
+                var unsub = dhmr_call_1(on_rdy_fn, ready, dhmr_mk_fn("profOnReady", "prof_on_ready", rbox.share()))
+                rbox.set_str("unsub", unsub)
+            }
+            if ef.tag() == TAG_FUNC {
+                var _eu = dhmr_call_2(ef.share(), ctx_js.share(), dhmr_mk_fn("profUnsub", "prof_unsub", rbox), JsVal.of_str("dsh-hmr.appReady"))
+            }
+            var pref = dhmr_mk_fn("profRefresh", "prof_refresh_all", st.share())
+            if ppatch != "" {
+                var _w1 = dhmr_await_p(dhmr_watch_config_method(st.share(), ppatch, pref.share()))
+            }
+            if phome != "" {
+                var _w2 = dhmr_await_p(dhmr_watch_config_method(st.share(), dhmr_join(phome, PROFILE_PATCH_FILENAME), pref.share()))
+            }
+            if pdir != "" {
+                var _w3 = dhmr_await_p(dhmr_watch_config_method(st.share(), dhmr_join(pdir, "package.json"), pref))
+            }
         }
-        var watch_fn = dhmr_gp(dhmr_get_host(), "watch")
+        var watch_fn = dhmr_gp(host, "watch")
         if watch_fn.tag() == TAG_FUNC {
             var cfg = dhmr_gp(st.share(), "config")
             var roots = dhmr_gp(cfg.share(), "root")
             if roots.tag() != TAG_ARRAY { roots = JsVal.of_array() }
-            var w = dhmr_call_2(watch_fn, JsVal.of_undefined(), roots, cfg)
-            st.set_str("watcher", w)
+            var w = dhmr_call_2(watch_fn, JsVal.of_undefined(), roots.share(), cfg)
+            st.set_str("watcher", w.share())
+            var on_fn = dhmr_gp(w.share(), "on")
+            if on_fn.tag() == TAG_FUNC {
+                var _oc = dhmr_call_2(on_fn.share(), w.share(), JsVal.of_str("change"), dhmr_mk_fn("onChange", "w_on_change", st.share()))
+                var wst = JsVal.of_object()
+                var rdy = promise_with_resolvers()
+                var init_st = "pending"
+                if roots.arr_len() == 0 { init_st = "resolved" }
+                wst.set_str("state", JsVal.of_str(init_st))
+                wst.set_str("ctx", ctx_js.share())
+                wst.set_str("resolve", dhmr_gp(rdy.share(), "resolve"))
+                wst.set_str("reject", dhmr_gp(rdy, "reject"))
+                var _oe = dhmr_call_2(on_fn, w.share(), JsVal.of_str("error"), dhmr_mk_fn("onError", "w_on_error", wst.share()))
+                var once_fn = dhmr_gp(w.share(), "once")
+                if once_fn.tag() == TAG_FUNC && roots.arr_len() > 0 {
+                    var _or = dhmr_call_2(once_fn, w, JsVal.of_str("ready"), dhmr_mk_fn("onReady", "w_on_ready", wst))
+                }
+            }
         }
-        var ef = dhmr_gp(dhmr_gp(st.share(), "ctx"), "effect")
         if ef.tag() == TAG_FUNC {
-            var _ed = dhmr_call_2(ef, dhmr_gp(st.share(), "ctx"), dhmr_mk_fn("closeHmr", "dispose_hmr", st), JsVal.of_str("dsh-hmr.init()"))
+            var _ed = dhmr_call_2(ef, ctx_js, dhmr_mk_fn("closeHmr", "dispose_hmr", st), JsVal.of_str("dsh-hmr.init()"))
         }
         return promise_resolve(JsVal.of_undefined())
     }
@@ -2506,5 +2839,14 @@ pub type Hmr {
     fn dispose() void {
         var st = dhmr_gp(.js_val, "_dhmr_state")
         st.set_str("closing", JsVal.of_bool(true))
+        var w = dhmr_gp(st.share(), "watcher")
+        var cfn = dhmr_gp(w.share(), "close")
+        if cfn.tag() == TAG_FUNC {
+            var _c = dhmr_call_0(cfn, w)
+        }
+        var pm_box = dhmr_gp(st, "manifests")
+        if !is_nullable(pm_box) {
+            pm_box.set_str("disposed", JsVal.of_bool(true))
+        }
     }
 }

@@ -19,6 +19,7 @@ use cordis.index.proxy_apply
 use cordis.index.proxy_get
 use cordis.index.proxy_set
 use cordis.index.register_js_function
+use cordis.index.sym_init
 use cordis.index.take_thrown_val
 use cordis.index.throw_js_val
 use app_boot.index.boot
@@ -157,6 +158,19 @@ type SpecCb as JsCallable {
         }
         if op == "stat_is_dir" { return JsVal.of_bool(true) }
         if op == "realpath_id" { return arg_at(args, 0) }
+        if op == "mk_watcher_cap" {
+            var w = JsVal.of_object()
+            w.set_str("on", mk_fn("on", "w_on_cap", .state.share()))
+            w.set_str("once", mk_fn("once", "w_once_ready", JsVal.of_undefined()))
+            w.set_str("close", mk_fn("close", "noop_p", JsVal.of_undefined()))
+            return w
+        }
+        if op == "w_on_cap" {
+            if opt_str(arg_at(args, 0)) == "change" && !is_nullable(.state) {
+                .state.set_str("onChange", arg_at(args, 1))
+            }
+            return JsVal.of_undefined()
+        }
         if op == "mk_watcher" {
             var w = JsVal.of_object()
             w.set_str("on", mk_fn("on", "noop", JsVal.of_undefined()))
@@ -340,10 +354,21 @@ fn case_2_v02_watch_config_and_change_dispatch() void {
     emit(id, 1, "watch_config_dedup_and_reregister", f1)
 
     var _x2 = await_p(call_0(d2, JsVal.of_undefined()))
-    var batch = JsVal.of_array()
-    batch.arr_push(JsVal.of_str("/virtual/note.txt"))
-    var _cb = await_p(hmr.handle_change_batch(batch))
+    var wcap = JsVal.of_object()
+    var dhost = JsVal.of_object()
+    dhost.set_str("watch", mk_fn("watch", "mk_watcher_cap", wcap.share()))
+    set_dsh_hmr_host(dhost)
+    var init_fn = proxy_get(hmr.js_val.share(), JsKey.sym(sym_init()), hmr.js_val.share())
+    if init_fn.tag() == TAG_FUNC {
+        var _ip = await_p(call_0(init_fn, hmr.js_val.share()))
+    }
+    var on_chg = gp(wcap, "onChange")
+    if on_chg.tag() == TAG_FUNC {
+        var _em = call_1(on_chg, JsVal.of_undefined(), JsVal.of_str("/virtual/note.txt"))
+    }
+    drain_microtasks()
     var emitted = chg.arr_len() == 1 && str_contains(opt_str(chg.arr_get(0)), "/note.txt")
+    reset_dsh_hmr_host()
     reset_watch_config_host()
     var _dp = await_p(Fiber.from_ctx(ctx).dispose())
 
@@ -410,7 +435,7 @@ fn case_3_v03_partial_reload_and_rollback() void {
     var _sb = proxy_set(ctx.js_val.share(), JsKey.str("baseUrl"), JsVal.of_str("file:///virtual/"), ctx.js_val.share())
 
     var reg = gp(ctx.js_val.share(), "registry")
-    var wrap = call_2(gp(reg.share(), "plugin"), reg, ns1, JsVal.of_object())
+    var wrap = call_2(gp(reg.share(), "plugin"), reg.share(), ns1, JsVal.of_object())
     var fb1 = gp(gp(wrap.share(), "ctx"), "fiber")
     var _se1 = proxy_set(fb1.share(), JsKey.str("entry"), entry.share(), fb1)
     var _sf1 = proxy_set(entry.share(), JsKey.str("fiber"), wrap, entry.share())
@@ -421,12 +446,17 @@ fn case_3_v03_partial_reload_and_rollback() void {
     stashed.arr_push(JsVal.of_str(mod_url.clone()))
     hst.set_str("stashed", stashed)
     var _pr1 = await_p(hmr.partial_reload())
-    var ns_updated = gp(entry, "moduleNamespace").same_ref(ns2)
+    var ns_updated = gp(entry.share(), "moduleNamespace").same_ref(ns2.share())
+    var f_same = gp(entry, "fiber").same_ref(wrap)
+    var entry_fiber_replaced = !f_same
+    var new_rt_reg = !is_nullable(call_1(gp(reg.share(), "get"), reg.share(), ns2.share()))
     var has_mod = lc.get_str(mod_url.clone()).tag() != 0
     var f1 = JsVal.of_object()
     f1.set_str("entry_ns_updated", JsVal.of_bool(ns_updated))
     f1.set_str("reload_event_count", JsVal.of_int(rels.arr_len()))
     f1.set_str("cache_has_mod", JsVal.of_bool(has_mod))
+    f1.set_str("entry_fiber_replaced", JsVal.of_bool(entry_fiber_replaced))
+    f1.set_str("new_runtime_registered", JsVal.of_bool(new_rt_reg))
     f1.set_str("reloaded_ok", JsVal.of_bool(ns_updated && rels.arr_len() == 1))
     emit(id, 1, "partial_reload_success", f1)
 
@@ -438,6 +468,7 @@ fn case_3_v03_partial_reload_and_rollback() void {
     var pr2 = hmr.partial_reload()
     var imp_failed = promise_state(pr2) == 2
     var restored = lc.get_str(mod_url).same_ref(before_fail)
+    var prev_rt_intact = !is_nullable(call_1(gp(reg.share(), "get"), reg, ns2))
     var warned = false
     var wi = 0
     while wi < warns.arr_len() {
@@ -451,6 +482,7 @@ fn case_3_v03_partial_reload_and_rollback() void {
     var f2 = JsVal.of_object()
     f2.set_str("import_failed", JsVal.of_bool(imp_failed))
     f2.set_str("cache_restored", JsVal.of_bool(restored))
+    f2.set_str("prev_runtime_intact", JsVal.of_bool(prev_rt_intact))
     f2.set_str("warned_error", JsVal.of_bool(warned))
     emit(id, 2, "partial_reload_failure_rollback", f2)
     print("CASE_PASS|" + id)

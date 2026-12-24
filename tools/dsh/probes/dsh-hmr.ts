@@ -219,10 +219,14 @@ async function case3(): Promise<void> {
   const partial = Reflect.get(hmr, 'partialReload') as () => Promise<void>
   await partial.call(hmr)
   const reloadedOk = entry.moduleNamespace === ns2 && reloads.length === 1
+  const entryFiberReplaced = entry.fiber !== wrapper
+  const newRuntimeRegistered = ctx.registry.get(ns2 as never) !== undefined
   emit(id, 1, 'partial_reload_success', {
     entry_ns_updated: entry.moduleNamespace === ns2,
     reload_event_count: reloads.length,
     cache_has_mod: loadCache.has(modUrl),
+    entry_fiber_replaced: entryFiberReplaced,
+    new_runtime_registered: newRuntimeRegistered,
     reloaded_ok: reloadedOk,
   })
 
@@ -236,12 +240,14 @@ async function case3(): Promise<void> {
     importFailed = true
   }
   const cacheRestored = loadCache.get(modUrl) === cachedBeforeFail
+  const prevRuntimeIntact = ctx.registry.get(ns2 as never) !== undefined
   const warnedErr = warns.some((w) => w === 'syntax boom' || (typeof w === 'string' && w.includes('syntax boom')))
   await ctx.fiber.dispose()
   rmSync(root, { recursive: true, force: true })
   emit(id, 2, 'partial_reload_failure_rollback', {
     import_failed: importFailed,
     cache_restored: cacheRestored,
+    prev_runtime_intact: prevRuntimeIntact,
     warned_error: warnedErr,
   })
   console.log(`CASE_PASS|${id}`)
