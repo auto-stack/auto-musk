@@ -1,0 +1,606 @@
+// Pure Auto `@deepseek-ai/dsh-hmr/package-manifest` mirrored from
+// `packages/boot/hmr/src/package-manifest.ts`
+// (blob 8bf58746a7b734e1546136912ad01b1fa589a689) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+var _pm_host_box List<JsVal> = List<JsVal>.new()
+var _pm_host_set bool = false
+
+fn pm_opt_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn pm_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pm_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn pm_norm_slashes(p Str) Str {
+    var out = ""
+    var i = 0
+    while i < p.len() {
+        var ch = p.slice(i, i + 1).to(Str)
+        if ch == "\\" { out = out + "/" } else { out = out + ch }
+        i = i + 1
+    }
+    return out
+}
+
+fn pm_starts_with(s Str, prefix Str) bool {
+    if prefix.len() > s.len() { return false }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn pm_dirname(p Str) Str {
+    var n = pm_norm_slashes(p)
+    var last = -1
+    var i = 0
+    while i < n.len() {
+        if n.slice(i, i + 1).to(Str) == "/" {
+            last = i
+        }
+        i = i + 1
+    }
+    if last < 0 { return "." }
+    if last == 0 { return "/" }
+    if last == 2 && n.slice(1, 2).to(Str) == ":" {
+        return n.slice(0, 3).to(Str)
+    }
+    return n.slice(0, last).to(Str)
+}
+
+fn pm_basename(p Str) Str {
+    var n = pm_norm_slashes(p)
+    var last = -1
+    var i = 0
+    while i < n.len() {
+        if n.slice(i, i + 1).to(Str) == "/" {
+            last = i
+        }
+        i = i + 1
+    }
+    if last < 0 { return n }
+    return n.slice(last + 1, n.len()).to(Str)
+}
+
+fn pm_join(dir Str, name Str) Str {
+    var d = pm_norm_slashes(dir)
+    if d.len() > 0 && d.slice(d.len() - 1, d.len()).to(Str) == "/" {
+        return d + name
+    }
+    return d + "/" + name
+}
+
+fn pm_is_well_formed(s Str) bool {
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 0xD800 && cp <= 0xDFFF {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn pm_hex_val(cp int) int {
+    if cp >= 48 && cp <= 57 { return cp - 48 }
+    if cp >= 65 && cp <= 70 { return cp - 55 }
+    if cp >= 97 && cp <= 102 { return cp - 87 }
+    return -1
+}
+
+fn pm_parse_u4(s Str, n int, pos int) int {
+    if pos + 4 > n { return -1 }
+    var d0 = pm_hex_val(s.char_at(pos).to_codepoint())
+    var d1 = pm_hex_val(s.char_at(pos + 1).to_codepoint())
+    var d2 = pm_hex_val(s.char_at(pos + 2).to_codepoint())
+    var d3 = pm_hex_val(s.char_at(pos + 3).to_codepoint())
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { return -1 }
+    return ((d0 * 16 + d1) * 16 + d2) * 16 + d3
+}
+
+fn pm_is_checked_key(k Str) bool {
+    return k == "name" || k == "type" || k == "exports" || k == "imports"
+}
+
+fn pm_preprocess_json_surrogates(src Str, path Str, base Str, spec_s Str) JsVal {
+    var n = src.len()
+    var i = 0
+    var out = ""
+    var in_str = false
+    var str_is_key = false
+    var str_is_direct_val = false
+    var cur_key = ""
+    var key_buf = ""
+    var depth = 0
+    var top_is_obj = false
+    var expect_key = false
+    var main_bad = false
+
+    while i < n {
+        var cp = src.char_at(i).to_codepoint()
+        if !in_str {
+            if cp == 34 {
+                in_str = true
+                str_is_key = depth == 1 && top_is_obj && expect_key
+                str_is_direct_val = depth == 1 && top_is_obj && !expect_key
+                if str_is_key {
+                    key_buf = ""
+                }
+                out = out + "\""
+            } else {
+                if cp == 123 {
+                    if depth == 0 {
+                        top_is_obj = true
+                        expect_key = true
+                        cur_key = ""
+                    }
+                    depth = depth + 1
+                } else if cp == 91 {
+                    if depth == 0 {
+                        top_is_obj = false
+                    }
+                    depth = depth + 1
+                } else if cp == 125 || cp == 93 {
+                    if depth > 0 {
+                        depth = depth - 1
+                    }
+                } else if cp == 58 {
+                    if depth == 1 && top_is_obj {
+                        expect_key = false
+                    }
+                } else if cp == 44 {
+                    if depth == 1 && top_is_obj {
+                        expect_key = true
+                        cur_key = ""
+                    }
+                }
+                out = out + char.from_codepoint(cp).to(Str)
+            }
+            i = i + 1
+        } else {
+            if cp == 34 {
+                in_str = false
+                if str_is_key {
+                    cur_key = key_buf.clone()
+                }
+                str_is_key = false
+                str_is_direct_val = false
+                out = out + "\""
+                i = i + 1
+            } else if cp == 92 && i + 1 < n {
+                var esc = src.char_at(i + 1).to_codepoint()
+                if esc == 117 && i + 6 <= n {
+                    var u = pm_parse_u4(src.clone(), n, i + 2)
+                    if u >= 0xD800 && u <= 0xDBFF {
+                        var has_pair = false
+                        var lo = -1
+                        if i + 12 <= n && src.char_at(i + 6).to_codepoint() == 92 && src.char_at(i + 7).to_codepoint() == 117 {
+                            lo = pm_parse_u4(src.clone(), n, i + 8)
+                            if lo >= 0xDC00 && lo <= 0xDFFF {
+                                has_pair = true
+                            }
+                        }
+                        if has_pair {
+                            var combined = 0x10000 + ((u - 0xD800) * 1024) + (lo - 0xDC00)
+                            var ch_s = char.from_codepoint(combined).to(Str)
+                            out = out + ch_s.clone()
+                            if str_is_key {
+                                key_buf = key_buf + ch_s
+                            }
+                            i = i + 12
+                        } else {
+                            if str_is_direct_val && pm_is_checked_key(cur_key.clone()) {
+                                pm_throw_invalid_config(path.clone(), base.clone(), spec_s.clone())
+                            }
+                            if str_is_direct_val && cur_key == "main" {
+                                main_bad = true
+                            }
+                            out = out + "?"
+                            if str_is_key {
+                                key_buf = key_buf + "?"
+                            }
+                            i = i + 6
+                        }
+                    } else if u >= 0xDC00 && u <= 0xDFFF {
+                        if str_is_direct_val && pm_is_checked_key(cur_key.clone()) {
+                            pm_throw_invalid_config(path.clone(), base.clone(), spec_s.clone())
+                        }
+                        if str_is_direct_val && cur_key == "main" {
+                            main_bad = true
+                        }
+                        out = out + "?"
+                        if str_is_key {
+                            key_buf = key_buf + "?"
+                        }
+                        i = i + 6
+                    } else {
+                        out = out + src.slice(i, i + 6).to(Str)
+                        if str_is_key && u >= 0 {
+                            key_buf = key_buf + char.from_codepoint(u).to(Str)
+                        }
+                        i = i + 6
+                    }
+                } else {
+                    out = out + src.slice(i, i + 2).to(Str)
+                    if str_is_key {
+                        key_buf = key_buf + char.from_codepoint(esc).to(Str)
+                    }
+                    i = i + 2
+                }
+            } else {
+                var ch_s = char.from_codepoint(cp).to(Str)
+                out = out + ch_s.clone()
+                if str_is_key {
+                    key_buf = key_buf + ch_s
+                }
+                i = i + 1
+            }
+        }
+    }
+
+    var res = JsVal.of_object()
+    res.set_str("text", JsVal.of_str(out))
+    res.set_str("main_bad", JsVal.of_bool(main_bad))
+    return res
+}
+
+fn pm_file_url_to_path(url Str) Str {
+    if pm_starts_with(url.clone(), "file:///") {
+        var rest = url.slice(8, url.len()).to(Str)
+        if rest.len() >= 2 && rest.slice(1, 2).to(Str) == ":" {
+            return rest
+        }
+        return "/" + rest
+    }
+    if pm_starts_with(url.clone(), "file://") {
+        return url.slice(7, url.len()).to(Str)
+    }
+    return url
+}
+
+fn pm_strip_bom(src Str) Str {
+    if src.len() > 0 && src.char_at(0).to_codepoint() == 0xFEFF {
+        return src.slice(1, src.len()).to(Str)
+    }
+    return src
+}
+
+fn pm_throw_invalid_config(path Str, base Str, specifier Str) void {
+    var importing = ""
+    if base != "" {
+        var bpath = base.clone()
+        if pm_starts_with(base.clone(), "file:") {
+            bpath = pm_file_url_to_path(base)
+        }
+        importing = " while importing \"" + specifier + "\" from " + bpath
+    }
+    var err = new_error_with_stack("Invalid package config " + path + importing + ".", "")
+    err.set_str("code", JsVal.of_str("ERR_INVALID_PACKAGE_CONFIG"))
+    throw_js_val(err)
+}
+
+/// Configure deterministic host hooks `{ readFile, isInvalidUtf8, realpath }` for `PackageManifests`.
+pub fn set_package_manifest_host(host JsVal) void {
+    if !is_nullable(host) && host.tag() == TAG_OBJECT {
+        if _pm_host_box.len() == 0 {
+            _pm_host_box.push(host.move)
+        } else {
+            _pm_host_box.set(0, host.move)
+        }
+        _pm_host_set = true
+    } else {
+        _pm_host_set = false
+    }
+}
+
+/// Reset custom host hooks for `PackageManifests`.
+pub fn reset_package_manifest_host() void {
+    _pm_host_set = false
+}
+
+fn pm_get_host() JsVal {
+    if _pm_host_set && _pm_host_box.len() > 0 {
+        return _pm_host_box.get(0).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pm_norm_field(v JsVal) JsVal {
+    var t = v.tag()
+    if t == TAG_STR || t == TAG_OBJECT || t == TAG_ARRAY {
+        return v
+    }
+    return JsVal.of_undefined()
+}
+
+fn pm_ser_field(v JsVal) JsVal {
+    var t = v.tag()
+    if t == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    if t == TAG_STR {
+        return v
+    }
+    return JsVal.of_str(js_json_stringify(v))
+}
+
+fn pm_arr_has_str(arr JsVal, val Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        if pm_opt_str(arr.arr_get(i)) == val {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn pm_arr_add_str(arr JsVal, val Str) void {
+    if !pm_arr_has_str(arr.share(), val.clone()) {
+        arr.arr_push(JsVal.of_str(val))
+    }
+}
+
+fn pm_check_well_formed_field(fields JsVal, key Str, path Str, base Str, spec_s Str) void {
+    var v = pm_gp(fields, key)
+    if v.tag() == TAG_STR && !pm_is_well_formed(v.as_str()) {
+        pm_throw_invalid_config(path, base, spec_s)
+    }
+}
+
+/// Pure Auto equivalent of `PackageManifests.readPackageConfigFromDisk`.
+pub fn read_package_config_from_disk(path Str, raw_source JsVal, is_utf8_ok bool, base Str, spec_s Str) JsVal {
+    if raw_source.tag() != TAG_STR {
+        return JsVal.of_undefined()
+    }
+    if !is_utf8_ok {
+        pm_throw_invalid_config(path.clone(), base.clone(), spec_s.clone())
+    }
+    var src = pm_strip_bom(raw_source.as_str())
+    var pre = pm_preprocess_json_surrogates(src, path.clone(), base.clone(), spec_s.clone())
+    var clean_src = pm_opt_str(pm_gp(pre.share(), "text"))
+    var main_bad_v = pm_gp(pre, "main_bad")
+    var main_bad = main_bad_v.tag() == 2 && main_bad_v.as_bool()
+    var parsed = JsVal.of_undefined()
+    var bad_json = false
+    try {
+        parsed = js_json_parse(clean_src)
+    } catch m {
+        var _e = take_thrown_val(m)
+        bad_json = true
+    }
+    if bad_json || is_nullable(parsed) || parsed.tag() != TAG_OBJECT {
+        pm_throw_invalid_config(path.clone(), base.clone(), spec_s.clone())
+    }
+    var name_v = pm_gp(parsed.share(), "name")
+    var type_v = pm_gp(parsed.share(), "type")
+    if name_v.tag() != TAG_UNDEFINED && name_v.tag() != TAG_STR {
+        pm_throw_invalid_config(path.clone(), base.clone(), spec_s.clone())
+    }
+    if type_v.tag() != TAG_UNDEFINED && type_v.tag() != TAG_STR {
+        pm_throw_invalid_config(path.clone(), base.clone(), spec_s.clone())
+    }
+    pm_check_well_formed_field(parsed.share(), "name", path.clone(), base.clone(), spec_s.clone())
+    pm_check_well_formed_field(parsed.share(), "type", path.clone(), base.clone(), spec_s.clone())
+    pm_check_well_formed_field(parsed.share(), "exports", path.clone(), base.clone(), spec_s.clone())
+    pm_check_well_formed_field(parsed.share(), "imports", path.clone(), base.clone(), spec_s.clone())
+
+    var data = JsVal.of_object()
+    var out_name = JsVal.of_undefined()
+    if name_v.tag() == TAG_STR {
+        out_name = name_v.share()
+        data.set_str("name", name_v)
+    }
+    var main_v = pm_gp(parsed.share(), "main")
+    var out_main = JsVal.of_undefined()
+    if !main_bad && main_v.tag() == TAG_STR && pm_is_well_formed(main_v.as_str()) {
+        out_main = main_v.share()
+        data.set_str("main", main_v)
+    }
+    var out_type = "none"
+    if type_v.tag() == TAG_STR {
+        var ts = type_v.as_str()
+        if ts == "module" || ts == "commonjs" {
+            out_type = ts
+        }
+    }
+    data.set_str("type", JsVal.of_str(out_type.clone()))
+    var exports_v = pm_norm_field(pm_gp(parsed.share(), "exports"))
+    var imports_v = pm_norm_field(pm_gp(parsed, "imports"))
+    if exports_v.tag() != TAG_UNDEFINED {
+        data.set_str("exports", exports_v.share())
+    }
+    if imports_v.tag() != TAG_UNDEFINED {
+        data.set_str("imports", imports_v.share())
+    }
+
+    var serialized = JsVal.of_array()
+    serialized.arr_push(out_name)
+    serialized.arr_push(out_main)
+    serialized.arr_push(JsVal.of_str(out_type))
+    serialized.arr_push(pm_ser_field(imports_v))
+    serialized.arr_push(pm_ser_field(exports_v))
+    serialized.arr_push(JsVal.of_str(path))
+
+    var out = JsVal.of_object()
+    out.set_str("data", data)
+    out.set_str("serialized", serialized)
+    return out
+}
+
+fn pm_is_within(path Str, dir Str) bool {
+    var np = pm_norm_slashes(path)
+    var nd = pm_norm_slashes(dir)
+    if np == nd { return true }
+    return pm_starts_with(np, pm_join(nd, ""))
+}
+
+fn pm_read_from_host(manifest Str, base Str, spec_s Str) JsVal {
+    var host = pm_get_host()
+    var read_fn = pm_gp(host.share(), "readFile")
+    if read_fn.tag() != TAG_FUNC {
+        return JsVal.of_undefined()
+    }
+    var raw = pm_call_1(read_fn, JsVal.of_undefined(), JsVal.of_str(manifest.clone()))
+    var utf8_ok = true
+    var bad_fn = pm_gp(host, "isInvalidUtf8")
+    if bad_fn.tag() == TAG_FUNC {
+        var bres = pm_call_1(bad_fn, JsVal.of_undefined(), JsVal.of_str(manifest.clone()))
+        if bres.tag() == 2 && bres.as_bool() {
+            utf8_ok = false
+        }
+    }
+    return read_package_config_from_disk(manifest, raw, utf8_ok, base, spec_s)
+}
+
+/// Package manifest cache invalidator (`PackageManifests`).
+pub type PackageManifests {
+    pub directories JsVal
+    pub configurations JsVal
+    pub disposed bool
+    pub hooks_installed bool
+    pub clear_count int
+
+    static fn create() PackageManifests {
+        return PackageManifests {
+            directories: JsVal.of_array(),
+            configurations: JsVal.of_object(),
+            disposed: false,
+            hooks_installed: false,
+            clear_count: 0
+        }
+    }
+
+    fn is_in_invalidated_dir(path Str) bool {
+        var parent = pm_dirname(path.clone())
+        var real = parent.clone()
+        var host = pm_get_host()
+        var rp_fn = pm_gp(host, "realpath")
+        if rp_fn.tag() == TAG_FUNC {
+            var threw = false
+            var r = JsVal.of_undefined()
+            try {
+                r = pm_call_1(rp_fn, JsVal.of_undefined(), JsVal.of_str(parent))
+            } catch m {
+                var _e = take_thrown_val(m)
+                threw = true
+            }
+            if !threw && r.tag() == TAG_STR {
+                real = r.as_str()
+            }
+        }
+        var target = pm_join(real, pm_basename(path))
+        var i = 0
+        while i < .directories.arr_len() {
+            if pm_is_within(target.clone(), pm_opt_str(.directories.arr_get(i))) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn invalidate(manifest Str) PackageManifests {
+        var dir = pm_dirname(manifest)
+        var next_dirs = JsVal.of_array()
+        var i = 0
+        while i < .directories.arr_len() {
+            pm_arr_add_str(next_dirs.share(), pm_opt_str(.directories.arr_get(i)))
+            i = i + 1
+        }
+        pm_arr_add_str(next_dirs.share(), dir)
+        return PackageManifests {
+            directories: next_dirs,
+            configurations: JsVal.of_object(),
+            disposed: false,
+            hooks_installed: true,
+            clear_count: .clear_count + 1
+        }
+    }
+
+    fn read_package_json(manifest Str, base Str, spec_s Str) JsVal {
+        if !self.is_in_invalidated_dir(manifest.clone()) {
+            return JsVal.of_undefined()
+        }
+        return pm_read_from_host(manifest, base, spec_s)
+    }
+
+    fn find_nearest(path Str, include_root bool) JsVal {
+        var dir = pm_dirname(path)
+        var done = false
+        var out = JsVal.of_undefined()
+        var guard = 0
+        while !done && guard < 128 {
+            var manifest = pm_join(dir.clone(), "package.json")
+            var parent = pm_dirname(dir.clone())
+            if pm_basename(dir.clone()) == "node_modules" || (!include_root && parent == dir) {
+                var r1 = JsVal.of_object()
+                r1.set_str("path", JsVal.of_str(manifest))
+                out = r1
+                done = true
+            } else if !self.is_in_invalidated_dir(manifest.clone()) {
+                out = JsVal.of_str(manifest)
+                done = true
+            } else {
+                var cfg = pm_read_from_host(manifest.clone(), "", "")
+                if cfg.tag() != TAG_UNDEFINED {
+                    var r2 = JsVal.of_object()
+                    r2.set_str("path", JsVal.of_str(manifest))
+                    r2.set_str("configuration", cfg)
+                    out = r2
+                    done = true
+                } else if parent == dir {
+                    var r3 = JsVal.of_object()
+                    r3.set_str("path", JsVal.of_str(manifest))
+                    out = r3
+                    done = true
+                } else {
+                    dir = parent
+                }
+            }
+            guard = guard + 1
+        }
+        return out
+    }
+
+    fn dispose() PackageManifests {
+        return PackageManifests {
+            directories: .directories,
+            configurations: .configurations,
+            disposed: true,
+            hooks_installed: false,
+            clear_count: .clear_count
+        }
+    }
+}

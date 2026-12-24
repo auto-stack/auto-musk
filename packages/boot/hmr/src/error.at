@@ -1,0 +1,241 @@
+// Pure Auto `@deepseek-ai/dsh-hmr` error formatter mirrored from
+// `packages/boot/hmr/src/error.ts`
+// (blob cfcf971c04a6742f17490a20a3d66388dc233530) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+var _bhmr_read_hook List<JsVal> = List<JsVal>.new()
+var _bhmr_read_hook_set bool = false
+
+fn berr_opt_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn berr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn berr_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+/// Configure a deterministic file-read hook `(file: string) => string` for `handle_error`.
+pub fn set_boot_hmr_read_file_hook(cb JsVal) void {
+    if cb.tag() == TAG_FUNC {
+        if _bhmr_read_hook.len() == 0 {
+            _bhmr_read_hook.push(cb.move)
+        } else {
+            _bhmr_read_hook.set(0, cb.move)
+        }
+        _bhmr_read_hook_set = true
+    } else {
+        _bhmr_read_hook_set = false
+    }
+}
+
+/// Clear the custom file-read hook.
+pub fn reset_boot_hmr_read_file_hook() void {
+    _bhmr_read_hook_set = false
+}
+
+/// Strict esbuild `BuildFailure` guard matching `packages/boot/hmr/src/error.ts`.
+pub fn is_build_failure(e JsVal) bool {
+    if is_nullable(e) || e.tag() != TAG_OBJECT {
+        return false
+    }
+    var errs = berr_gp(e, "errors")
+    if errs.tag() != TAG_ARRAY {
+        return false
+    }
+    var n = errs.arr_len()
+    var i = 0
+    while i < n {
+        var item = errs.arr_get(i)
+        if is_nullable(item) || item.tag() != TAG_OBJECT {
+            return false
+        }
+        if berr_gp(item, "text").tag() != TAG_STR {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn berr_split_lines(src Str) List<Str> {
+    var out = List<Str>.new()
+    var start = 0
+    var n = src.len()
+    var i = 0
+    while i < n {
+        var ch = src.slice(i, i + 1).to(Str)
+        if ch == "\n" {
+            var end = i
+            if end > start && src.slice(end - 1, end).to(Str) == "\r" {
+                end = end - 1
+            }
+            out.push(src.slice(start, end).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var tail_end = n
+    if tail_end > start && src.slice(tail_end - 1, tail_end).to(Str) == "\r" {
+        tail_end = tail_end - 1
+    }
+    out.push(src.slice(start, tail_end).to(Str))
+    return out
+}
+
+fn berr_pad_left(s Str, width int) Str {
+    var out = s.clone()
+    while out.len() < width {
+        out = " " + out
+    }
+    return out
+}
+
+fn berr_repeat(ch Str, count int) Str {
+    var out = ""
+    var i = 0
+    while i < count {
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+/// Pure Auto equivalent of `@babel/code-frame` `codeFrameColumns`.
+pub fn code_frame_columns(source Str, line int, col int, message Str) Str {
+    var lines = berr_split_lines(source)
+    var total = lines.len()
+    var start = line - 2
+    if start < 1 { start = 1 }
+    var end = line + 3
+    if end > total { end = total }
+    var width = end.to(Str).len()
+    var out = ""
+    var ln = start
+    while ln <= end {
+        var content = lines.get(ln - 1).clone()
+        var is_target = ln == line
+        var gutter = "  "
+        if is_target { gutter = "> " }
+        var row = gutter + berr_pad_left(ln.to(Str), width) + " | " + content
+        if out == "" {
+            out = row
+        } else {
+            out = out + "\n" + row
+        }
+        if is_target {
+            var caret_col = col
+            if caret_col < 1 { caret_col = 1 }
+            var pad = "  " + berr_repeat(" ", width) + " | " + berr_repeat(" ", caret_col - 1) + "^"
+            if message != "" {
+                pad = pad + " " + message
+            }
+            out = out + "\n" + pad
+        }
+        ln = ln + 1
+    }
+    return out
+}
+
+fn berr_warn(ctx_js JsVal, val JsVal) void {
+    var lg = berr_gp(ctx_js, "logger")
+    if is_nullable(lg) {
+        return
+    }
+    var wfn = berr_gp(lg.share(), "warn")
+    if wfn.tag() == TAG_FUNC {
+        var _r = berr_call_1(wfn, lg, val)
+    }
+}
+
+fn berr_enoent(file Str) JsVal {
+    var err = new_error_with_stack("ENOENT: no such file or directory, open '" + file + "'", "")
+    err.set_str("code", JsVal.of_str("ENOENT"))
+    return err
+}
+
+fn berr_format_one(ctx_js JsVal, error JsVal) void {
+    var loc = berr_gp(error.share(), "location")
+    var f_is_loc = !is_nullable(loc) && loc.tag() == TAG_OBJECT
+    if !f_is_loc {
+        berr_warn(ctx_js, berr_gp(error, "text"))
+        return
+    }
+    var file = berr_opt_str(berr_gp(loc.share(), "file"))
+    var line_v = berr_gp(loc.share(), "line")
+    var col_v = berr_gp(loc, "column")
+    var line = 1
+    if line_v.tag() == TAG_INT { line = line_v.as_int() }
+    var col = 1
+    if col_v.tag() == TAG_INT { col = col_v.as_int() }
+    var text = berr_opt_str(berr_gp(error, "text"))
+    var source = ""
+    var threw = false
+    var caught = JsVal.of_undefined()
+    try {
+        if !_bhmr_read_hook_set || _bhmr_read_hook.len() == 0 {
+            caught = berr_enoent(file.clone())
+            threw = true
+        } else {
+            var hook = _bhmr_read_hook.get(0).share()
+            var r = berr_call_1(hook, JsVal.of_undefined(), JsVal.of_str(file.clone()))
+            if r.tag() == TAG_STR {
+                source = r.as_str()
+            } else {
+                caught = berr_enoent(file.clone())
+                threw = true
+            }
+        }
+    } catch m {
+        caught = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        berr_warn(ctx_js, caught)
+        return
+    }
+    var formatted = code_frame_columns(source, line, col, text)
+    var msg = "File: " + file + ":" + line.to(Str) + ":" + col.to(Str) + "\n" + formatted
+    berr_warn(ctx_js, JsVal.of_str(msg))
+}
+
+/// Log HMR build failures with code frames when source locations are available (`handleError`).
+pub fn handle_error(ctx Context, e JsVal) void {
+    var ctx_js = ctx.js_val.share()
+    if !is_build_failure(e.share()) {
+        berr_warn(ctx_js, e)
+        return
+    }
+    var errs = berr_gp(e, "errors")
+    var n = errs.arr_len()
+    var i = 0
+    while i < n {
+        berr_format_one(ctx_js.share(), errs.arr_get(i))
+        i = i + 1
+    }
+}

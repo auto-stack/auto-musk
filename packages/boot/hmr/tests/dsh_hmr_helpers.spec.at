@@ -1,0 +1,399 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-hmr` helpers (PLAN-109).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_hmr.error.handle_error
+use dsh_hmr.error.reset_boot_hmr_read_file_hook
+use dsh_hmr.error.set_boot_hmr_read_file_hook
+use dsh_hmr.module_files.ModuleFiles
+use dsh_hmr.module_files.module_files_list_has
+use dsh_hmr.module_files.module_files_seen_get
+use dsh_hmr.module_files.reset_module_files_host
+use dsh_hmr.module_files.set_module_files_host
+use dsh_hmr.package_manifest.PackageManifests
+use dsh_hmr.package_manifest.read_package_config_from_disk
+use dsh_hmr.watch_config.reset_watch_config_host
+use dsh_hmr.watch_config.set_watch_config_host
+use dsh_hmr.watch_config.watch_config
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+fn opt_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn await_p(p JsVal) JsVal {
+    var p2 = promise_then(p, JsVal.of_undefined(), JsVal.of_undefined())
+    drain_microtasks()
+    return promise_value(p2)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var op = .op.clone()
+        if op == "warn_push" {
+            .state.arr_push(arg_at(args, 0))
+            return JsVal.of_undefined()
+        }
+        if op == "read_broken" {
+            var p = opt_str(arg_at(args, 0))
+            if p == "/virtual/broken.ts" {
+                return JsVal.of_str("const broken = ;\n")
+            }
+            var err = new_error_with_stack("ENOENT: missing", "")
+            err.set_str("code", JsVal.of_str("ENOENT"))
+            throw_js_val(err)
+        }
+        if op == "date_now" {
+            return JsVal.of_int(10000)
+        }
+        if op == "marker_now" {
+            return JsVal.of_int(10000)
+        }
+        if op == "stat_of" {
+            var p = opt_str(arg_at(args, 0))
+            return gp(.state, p)
+        }
+        if op == "stat_is_dir" {
+            var p = opt_str(arg_at(args, 0))
+            if p == "/virtual/regular" {
+                return JsVal.of_bool(false)
+            }
+            return JsVal.of_bool(true)
+        }
+        if op == "realpath_id" {
+            return arg_at(args, 0)
+        }
+        if op == "mk_watcher" {
+            var w = JsVal.of_object()
+            w.set_str("on", mk_fn("on", "noop", JsVal.of_undefined()))
+            w.set_str("once", mk_fn("once", "w_once_ready", JsVal.of_undefined()))
+            w.set_str("close", mk_fn("close", "noop_p", JsVal.of_undefined()))
+            return w
+        }
+        if op == "w_once_ready" {
+            if opt_str(arg_at(args, 0)) == "ready" {
+                var cb = arg_at(args, 1)
+                var _r = call_0(cb, JsVal.of_undefined())
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "noop_p" {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if op == "noop" {
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_fn(name Str, op Str, state JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, state: state }
+    return register_js_function(name, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn case_1_v01_error_strict_guard_and_frames() void {
+    var id = "case_1_v01_error_strict_guard_and_frames"
+    var warns = JsVal.of_array()
+    var lg = JsVal.of_object()
+    lg.set_str("warn", mk_fn("warn", "warn_push", warns.share()))
+    var ctx = Context.new()
+    var _ok = proxy_set(ctx.js_val.share(), JsKey.str("logger"), lg, ctx.js_val.share())
+
+    handle_error(ctx, JsVal.of_null())
+    handle_error(ctx, JsVal.of_str("failure"))
+    handle_error(ctx, JsVal.of_object())
+    var e_null = JsVal.of_object()
+    e_null.set_str("errors", JsVal.of_null())
+    handle_error(ctx, e_null)
+    var a1 = JsVal.of_array()
+    a1.arr_push(JsVal.of_null())
+    var e1 = JsVal.of_object()
+    e1.set_str("errors", a1)
+    handle_error(ctx, e1)
+    var a2 = JsVal.of_array()
+    a2.arr_push(JsVal.of_int(7))
+    var e2 = JsVal.of_object()
+    e2.set_str("errors", a2)
+    handle_error(ctx, e2)
+    var a3 = JsVal.of_array()
+    a3.arr_push(JsVal.of_object())
+    var e3 = JsVal.of_object()
+    e3.set_str("errors", a3)
+    handle_error(ctx, e3)
+    var bad_item = JsVal.of_object()
+    bad_item.set_str("text", JsVal.of_int(7))
+    var a4 = JsVal.of_array()
+    a4.arr_push(bad_item)
+    var e_non_str = JsVal.of_object()
+    e_non_str.set_str("errors", a4)
+    handle_error(ctx, e_non_str.share())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("warn_count", JsVal.of_int(warns.arr_len()))
+    f1.set_str("non_string_text_forwarded", JsVal.of_bool(warns.arr_get(7).same_ref(e_non_str)))
+    emit(id, 1, "unrecognized_forwarded", f1)
+
+    var warns2 = JsVal.of_array()
+    var lg2 = JsVal.of_object()
+    lg2.set_str("warn", mk_fn("warn", "warn_push", warns2.share()))
+    var _ok2 = proxy_set(ctx.js_val.share(), JsKey.str("logger"), lg2, ctx.js_val.share())
+    set_boot_hmr_read_file_hook(mk_fn("readFile", "read_broken", JsVal.of_undefined()))
+    var bf_list = JsVal.of_array()
+    var b1 = JsVal.of_object()
+    b1.set_str("text", JsVal.of_str("without location"))
+    bf_list.arr_push(b1)
+    var loc2 = JsVal.of_object()
+    loc2.set_str("file", JsVal.of_str("/virtual/broken.ts"))
+    loc2.set_str("line", JsVal.of_int(1))
+    loc2.set_str("column", JsVal.of_int(15))
+    var b2 = JsVal.of_object()
+    b2.set_str("text", JsVal.of_str("unexpected token"))
+    b2.set_str("location", loc2)
+    bf_list.arr_push(b2)
+    var loc3 = JsVal.of_object()
+    loc3.set_str("file", JsVal.of_str("/virtual/missing.ts"))
+    loc3.set_str("line", JsVal.of_int(1))
+    loc3.set_str("column", JsVal.of_int(1))
+    var b3 = JsVal.of_object()
+    b3.set_str("text", JsVal.of_str("source disappeared"))
+    b3.set_str("location", loc3)
+    bf_list.arr_push(b3)
+    var bf = JsVal.of_object()
+    bf.set_str("errors", bf_list)
+    handle_error(ctx, bf)
+    reset_boot_hmr_read_file_hook()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("warn_count", JsVal.of_int(warns2.arr_len()))
+    f2.set_str("first_text", warns2.arr_get(0))
+    f2.set_str("second_has_message", JsVal.of_bool(str_contains(opt_str(warns2.arr_get(1)), "unexpected token")))
+    f2.set_str("third_code", gp(warns2.arr_get(2), "code"))
+    emit(id, 2, "locations_and_enoent", f2)
+    var _dp = await_p(Fiber.from_ctx(ctx).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_module_files_clock_compare_observe() void {
+    var id = "case_2_v02_module_files_clock_compare_observe"
+    var stats = JsVal.of_object()
+    var s1 = JsVal.of_object()
+    s1.set_str("ino", JsVal.of_int(10))
+    s1.set_str("size", JsVal.of_int(19))
+    s1.set_str("mtimeMs", JsVal.of_int(10000))
+    stats.set_str("/virtual/a.mjs", s1)
+    var host = JsVal.of_object()
+    host.set_str("dateNow", mk_fn("dateNow", "date_now", JsVal.of_undefined()))
+    host.set_str("markerNow", mk_fn("markerNow", "marker_now", JsVal.of_undefined()))
+    host.set_str("statOf", mk_fn("statOf", "stat_of", stats.share()))
+    set_module_files_host(host)
+
+    var mf = ModuleFiles.create()
+    var t0 = mf.now()
+    var urls = JsVal.of_array()
+    urls.arr_push(JsVal.of_str("file:///virtual/a.mjs"))
+    urls.arr_push(JsVal.of_str("file:///virtual/b.mjs"))
+    var c1 = mf.compare(urls)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("clock_positive", JsVal.of_bool(t0 > 0))
+    f1.set_str("u2_missing_stale", JsVal.of_bool(module_files_list_has(gp(c1.share(), "stale"), "file:///virtual/b.mjs")))
+    f1.set_str("u2_seen_undefined", JsVal.of_bool(module_files_seen_get(gp(c1.share(), "seen"), "file:///virtual/b.mjs").tag() == TAG_UNDEFINED))
+    f1.set_str("u1_seen_present", JsVal.of_bool(module_files_seen_get(gp(c1.share(), "seen"), "file:///virtual/a.mjs").tag() == TAG_STR))
+    emit(id, 1, "initial_clock_and_compare", f1)
+
+    var u1_arr = JsVal.of_array()
+    u1_arr.arr_push(JsVal.of_str("file:///virtual/a.mjs"))
+    var obs_opts = JsVal.of_object()
+    obs_opts.set_str("seen", gp(c1, "seen"))
+    obs_opts.set_str("at", JsVal.of_int(t0))
+    var mf2 = mf.observe(u1_arr.share(), obs_opts)
+    var c2 = mf2.compare(u1_arr.share())
+    var s1_new = JsVal.of_object()
+    s1_new.set_str("ino", JsVal.of_int(10))
+    s1_new.set_str("size", JsVal.of_int(23))
+    s1_new.set_str("mtimeMs", JsVal.of_int(10001))
+    stats.set_str("/virtual/a.mjs", s1_new)
+    var c3 = mf2.compare(u1_arr)
+    reset_module_files_host()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("unchanged_stale", JsVal.of_bool(module_files_list_has(gp(c2, "stale"), "file:///virtual/a.mjs")))
+    f2.set_str("changed_stale", JsVal.of_bool(module_files_list_has(gp(c3, "stale"), "file:///virtual/a.mjs")))
+    emit(id, 2, "observe_and_detect_change", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_package_manifest_parse_and_scope() void {
+    var id = "case_3_v03_package_manifest_parse_and_scope"
+    var manifest = "/virtual/pkg/package.json"
+    var parsed = read_package_config_from_disk(manifest, JsVal.of_str("\u{FEFF}{\"name\":\"pkg\",\"type\":\"module\",\"exports\":\"./a.mjs\"}"), true, "", "")
+    var data = gp(parsed.share(), "data")
+    var f1 = JsVal.of_object()
+    f1.set_str("has_parsed", JsVal.of_bool(parsed.tag() != TAG_UNDEFINED))
+    f1.set_str("type_val", gp(data.share(), "type"))
+    f1.set_str("exports_val", gp(data, "exports"))
+    f1.set_str("serialized_len", JsVal.of_int(gp(parsed, "serialized").arr_len()))
+    emit(id, 1, "parse_bom_and_fields", f1)
+
+    var bad_code = ""
+    try {
+        var _b = read_package_config_from_disk(manifest, JsVal.of_str("{\"type\":1}"), true, "data:text/javascript,export{}", "pkg")
+    } catch m {
+        var e = take_thrown_val(m)
+        bad_code = opt_str(gp(e, "code"))
+    }
+    var lone_code = ""
+    try {
+        var _l = read_package_config_from_disk(manifest, JsVal.of_str("{\"name\":\"\\ud800\"}"), true, "", "")
+    } catch m {
+        var e2 = take_thrown_val(m)
+        lone_code = opt_str(gp(e2, "code"))
+    }
+    var pm = PackageManifests.create().invalidate(manifest).dispose()
+    var _pm_ok = pm.disposed
+
+    var f2 = JsVal.of_object()
+    f2.set_str("bad_type_code", JsVal.of_str(bad_code))
+    f2.set_str("lone_surrogate_code", JsVal.of_str(lone_code))
+    emit(id, 2, "invalid_configs_and_dispose", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_watch_config_lifecycle_and_errors() void {
+    var id = "case_4_v04_watch_config_lifecycle_and_errors"
+    var host = JsVal.of_object()
+    host.set_str("statIsDir", mk_fn("statIsDir", "stat_is_dir", JsVal.of_undefined()))
+    host.set_str("realpath", mk_fn("realpath", "realpath_id", JsVal.of_undefined()))
+    host.set_str("watch", mk_fn("watch", "mk_watcher", JsVal.of_undefined()))
+    set_watch_config_host(host)
+
+    var ctx = Context.new()
+    var p_par = watch_config(ctx, "/virtual/regular/plugins.yml", JsVal.of_object(), mk_fn("ref", "noop", JsVal.of_undefined()))
+    var par_err = false
+    if promise_state(p_par.share()) == 2 {
+        var e = promise_reason(p_par)
+        par_err = str_contains(opt_str(gp(e, "message")), "config watch parent is not a directory")
+    }
+
+    var target = "/virtual/plugins.yml"
+    var disp1 = await_p(watch_config(ctx, target, JsVal.of_object(), mk_fn("ref", "noop", JsVal.of_undefined())))
+    var p_dup = watch_config(ctx, target, JsVal.of_object(), mk_fn("ref", "noop", JsVal.of_undefined()))
+    var dup_err = false
+    if promise_state(p_dup.share()) == 2 {
+        var e2 = promise_reason(p_dup)
+        dup_err = str_contains(opt_str(gp(e2, "message")), "config path already registered")
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("parent_not_dir_err", JsVal.of_bool(par_err))
+    f1.set_str("duplicate_path_err", JsVal.of_bool(dup_err))
+    emit(id, 1, "guards_and_duplicate", f1)
+
+    var _d1 = await_p(call_0(disp1, JsVal.of_undefined()))
+    var disp2 = await_p(watch_config(ctx, target, JsVal.of_object(), mk_fn("ref", "noop", JsVal.of_undefined())))
+    var p_dup2 = watch_config(ctx, target, JsVal.of_object(), mk_fn("ref", "noop", JsVal.of_undefined()))
+    var dup_while_reregistered = false
+    if promise_state(p_dup2.share()) == 2 {
+        var e3 = promise_reason(p_dup2)
+        dup_while_reregistered = str_contains(opt_str(gp(e3, "message")), "config path already registered")
+    }
+    var _d2 = await_p(call_0(disp2.share(), JsVal.of_undefined()))
+    var disp3 = await_p(watch_config(ctx, target, JsVal.of_object(), mk_fn("ref", "noop", JsVal.of_undefined())))
+    var _d3 = await_p(call_0(disp3.share(), JsVal.of_undefined()))
+    reset_watch_config_host()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("reregister_is_fn", JsVal.of_bool(disp2.tag() == TAG_FUNC))
+    f2.set_str("dup_while_reregistered", JsVal.of_bool(dup_while_reregistered))
+    f2.set_str("third_register_is_fn", JsVal.of_bool(disp3.tag() == TAG_FUNC))
+    emit(id, 2, "dispose_and_reregister", f2)
+    var _dp = await_p(Fiber.from_ctx(ctx).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1_v01_error_strict_guard_and_frames()
+    case_2_v02_module_files_clock_compare_observe()
+    case_3_v03_package_manifest_parse_and_scope()
+    case_4_v04_watch_config_lifecycle_and_errors()
+    print("ALL_SPEC_PASS|4")
+}
