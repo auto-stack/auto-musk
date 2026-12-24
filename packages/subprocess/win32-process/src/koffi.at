@@ -1,0 +1,528 @@
+// Pure Auto `@deepseek-ai/dsh-win32-process` lazy Koffi access mirrored from
+// `packages/subprocess/win32-process/src/koffi.ts`
+// (blob 4fd21407d3c81551491147b1bb1638782c5bb7ac) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Native Koffi FFI is abstracted through a deterministic pure-Auto host seam registered
+// via `@deepseek-ai/dsh-lazy-require` (zero native bindings, documented in `koffi.toml`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use dsh_lazy_require.index.create_lazy_require
+use dsh_lazy_require.index.lazy_require_register_module
+use dsh_lazy_require.index.lazy_require_reset_host
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+var _koffi_loader_box List<JsVal> = List<JsVal>.new()
+var _koffi_default_installed bool = false
+var _koffi_custom_override bool = false
+var _koffi_mock_keys List<Str> = List<Str>.new()
+var _koffi_mock_fns List<JsVal> = List<JsVal>.new()
+
+fn kf_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn kf_throw_error(msg Str) void {
+    var e = new_error_with_stack(msg, "")
+    throw_js_val(e)
+}
+
+fn kf_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn kf_trim_leading_zeros(s Str) Str {
+    var n = s.len()
+    var i = 0
+    while i + 1 < n {
+        if s.slice(i, i + 1).to(Str) == "0" {
+            i = i + 1
+        } else {
+            return s.slice(i, n).to(Str)
+        }
+    }
+    return s
+}
+
+fn kf_hex_digit(ch Str) int {
+    if ch == "0" { return 0 }
+    if ch == "1" { return 1 }
+    if ch == "2" { return 2 }
+    if ch == "3" { return 3 }
+    if ch == "4" { return 4 }
+    if ch == "5" { return 5 }
+    if ch == "6" { return 6 }
+    if ch == "7" { return 7 }
+    if ch == "8" { return 8 }
+    if ch == "9" { return 9 }
+    if ch == "a" || ch == "A" { return 10 }
+    if ch == "b" || ch == "B" { return 11 }
+    if ch == "c" || ch == "C" { return 12 }
+    if ch == "d" || ch == "D" { return 13 }
+    if ch == "e" || ch == "E" { return 14 }
+    if ch == "f" || ch == "F" { return 15 }
+    return -1
+}
+
+fn kf_dec_mul_add(dec Str, mul int, add int) Str {
+    var n = dec.len()
+    var digits = List<int>.new()
+    var i = n - 1
+    var carry = add
+    while i >= 0 {
+        var d = kf_hex_digit(dec.slice(i, i + 1).to(Str))
+        var prod = d * mul + carry
+        digits.push(prod % 10)
+        carry = prod / 10
+        i = i - 1
+    }
+    while carry > 0 {
+        digits.push(carry % 10)
+        carry = carry / 10
+    }
+    var out = ""
+    var j = digits.len() - 1
+    while j >= 0 {
+        out = out + digits.get(j).to(Str)
+        j = j - 1
+    }
+    return kf_trim_leading_zeros(out)
+}
+
+fn kf_hex_to_dec(hex_str Str) Str {
+    var acc = "0"
+    var n = hex_str.len()
+    var i = 0
+    while i < n {
+        var d = kf_hex_digit(hex_str.slice(i, i + 1).to(Str))
+        if d >= 0 {
+            acc = kf_dec_mul_add(acc, 16, d)
+        }
+        i = i + 1
+    }
+    return acc
+}
+
+/// Normalize a pointer-like value into a canonical unsigned decimal string (`"0"` for NULL).
+pub fn koffi_ptr_to_dec(val JsVal) Str {
+    var t = val.tag()
+    if t == TAG_NULL || t == TAG_UNDEFINED {
+        return "0"
+    }
+    if t == TAG_INT {
+        var iv = val.as_int()
+        if iv <= 0 { return "0" }
+        return iv.to(Str)
+    }
+    if val.is_finite_number() {
+        var fv f64 = val.as_f64()
+        if fv <= 0.0d { return "0" }
+        var fs = fv.to(Str)
+        var n = fs.len()
+        var i = 0
+        while i < n {
+            if fs.slice(i, i + 1).to(Str) == "." {
+                return kf_trim_leading_zeros(fs.slice(0, i).to(Str))
+            }
+            i = i + 1
+        }
+        return kf_trim_leading_zeros(fs)
+    }
+    if t == TAG_OBJECT {
+        var mark = kf_gp(val.share(), "__win32_ptr")
+        if kf_is_truthy(mark) {
+            var d = kf_gp(val, "dec")
+            if d.tag() == TAG_STR {
+                return kf_trim_leading_zeros(d.as_str())
+            }
+        }
+        return "0"
+    }
+    if t == TAG_STR {
+        var raw = val.as_str()
+        if raw == "" { return "0" }
+        var n = raw.len()
+        if raw.slice(n - 1, n).to(Str) == "n" {
+            raw = raw.slice(0, n - 1).to(Str)
+            n = raw.len()
+        }
+        if n >= 2 && raw.slice(0, 2).to(Str) == "0x" {
+            return kf_hex_to_dec(raw.slice(2, n).to(Str))
+        }
+        if n >= 2 && raw.slice(0, 2).to(Str) == "0X" {
+            return kf_hex_to_dec(raw.slice(2, n).to(Str))
+        }
+        return kf_trim_leading_zeros(raw)
+    }
+    return "0"
+}
+
+/// Construct a pure-Auto 64-bit native pointer object from an unsigned decimal or `0x` hex string.
+pub fn koffi_make_ptr(raw_addr Str) JsVal {
+    var dec = koffi_ptr_to_dec(JsVal.of_str(raw_addr))
+    var o = JsVal.of_object()
+    o.set_str("__win32_ptr", JsVal.of_bool(true))
+    o.set_str("dec", JsVal.of_str(dec))
+    return o
+}
+
+fn kf_type_size_align(ty JsVal) JsVal {
+    var size = 8
+    var align = 8
+    if ty.tag() == TAG_STR {
+        var s = ty.as_str()
+        if s == "uint32" || s == "int" || s == "int32" {
+            size = 4
+            align = 4
+        } else if s == "uint16" || s == "int16" {
+            size = 2
+            align = 2
+        } else if s == "uint8" || s == "int8" {
+            size = 1
+            align = 1
+        } else if s == "str16" || s == "void*" {
+            size = 8
+            align = 8
+        }
+    } else if ty.tag() == TAG_OBJECT {
+        var sz = kf_gp(ty.share(), "size")
+        var al = kf_gp(ty, "align")
+        if sz.tag() == TAG_INT { size = sz.as_int() }
+        if al.tag() == TAG_INT { align = al.as_int() }
+    }
+    var out = JsVal.of_object()
+    out.set_str("size", JsVal.of_int(size))
+    out.set_str("align", JsVal.of_int(align))
+    return out
+}
+
+fn kf_is_ptr_type(ty JsVal) bool {
+    if ty.tag() == TAG_STR {
+        var s = ty.as_str()
+        return s == "str16" || s == "void*"
+    }
+    if ty.tag() == TAG_OBJECT {
+        var kind = kf_gp(ty, "__koffi")
+        return kind.tag() == TAG_STR && kind.as_str() == "pointer"
+    }
+    return false
+}
+
+fn kf_align_up(offset int, align int) int {
+    if align <= 1 { return offset }
+    var rem = offset % align
+    if rem == 0 { return offset }
+    return offset + (align - rem)
+}
+
+fn kf_compute_struct(name Str, fields JsVal) JsVal {
+    var fnames = fields.own_enumerable_string_keys()
+    var offset = 0
+    var max_align = 1
+    var i = 0
+    while i < fnames.len() {
+        var fk = fnames.get(i).clone()
+        var fty = kf_gp(fields.share(), fk)
+        var sa = kf_type_size_align(fty)
+        var sz = kf_gp(sa.share(), "size").as_int()
+        var al = kf_gp(sa, "align").as_int()
+        if al > max_align {
+            max_align = al
+        }
+        offset = kf_align_up(offset, al)
+        offset = offset + sz
+        i = i + 1
+    }
+    var total_size = kf_align_up(offset, max_align)
+    var st = JsVal.of_object()
+    st.set_str("__koffi", JsVal.of_str("struct"))
+    st.set_str("name", JsVal.of_str(name))
+    st.set_str("fields", fields)
+    st.set_str("size", JsVal.of_int(total_size))
+    st.set_str("align", JsVal.of_int(max_align))
+    return st
+}
+
+fn kf_mock_key(lib_name Str, fn_name Str) Str {
+    return lib_name + "::" + fn_name
+}
+
+fn kf_find_mock_idx(key Str) int {
+    var i = 0
+    while i < _koffi_mock_keys.len() {
+        if _koffi_mock_keys.get(i).clone() == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Register a mock native function for `(lib_name, fn_name)` (use `"<process>"` for `koffi.load(null)`).
+pub fn win32_koffi_set_mock_fn(lib_name Str, fn_name Str, f JsVal) void {
+    var key = kf_mock_key(lib_name, fn_name)
+    var idx = kf_find_mock_idx(key.clone())
+    if idx >= 0 {
+        _koffi_mock_fns.set(idx, f.move)
+        return
+    }
+    _koffi_mock_keys.push(key.move)
+    _koffi_mock_fns.push(f.move)
+}
+
+fn kf_dispatch_bound(lib_name Str, fn_name Str, this_arg JsVal, args List<JsVal>) JsVal {
+    var key = kf_mock_key(lib_name.clone(), fn_name.clone())
+    var idx = kf_find_mock_idx(key)
+    if idx >= 0 {
+        var f = _koffi_mock_fns.get(idx).share()
+        if f.tag() == TAG_FUNC {
+            return proxy_apply(f, this_arg, args)
+        }
+    }
+    kf_throw_error("Win32 native function not mocked in pure-Auto host seam: " + lib_name + "!" + fn_name)
+    return JsVal.of_undefined()
+}
+
+fn kf_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "pointer" {
+        var target = JsVal.of_str("void")
+        if args.len() > 0 { target = args.get(0).share() }
+        var p = JsVal.of_object()
+        p.set_str("__koffi", JsVal.of_str("pointer"))
+        p.set_str("target", target)
+        p.set_str("size", JsVal.of_int(8))
+        p.set_str("align", JsVal.of_int(8))
+        return p
+    }
+    if op == "struct" {
+        var sname = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            sname = args.get(0).as_str()
+        }
+        var fields = JsVal.of_object()
+        if args.len() > 1 && args.get(1).tag() == TAG_OBJECT {
+            fields = args.get(1).share()
+        }
+        return kf_compute_struct(sname, fields)
+    }
+    if op == "alloc" {
+        var ty = JsVal.of_str("void*")
+        if args.len() > 0 { ty = args.get(0).share() }
+        var count = 1
+        if args.len() > 1 && args.get(1).tag() == TAG_INT {
+            count = args.get(1).as_int()
+        }
+        var slot = JsVal.of_object()
+        slot.set_str("__koffi_slot", JsVal.of_bool(true))
+        slot.set_str("ty", ty)
+        slot.set_str("count", JsVal.of_int(count))
+        slot.set_str("ptr_val", JsVal.of_str("0"))
+        slot.set_str("u32_val", JsVal.of_int(0))
+        slot.set_str("fields", JsVal.of_object())
+        return slot
+    }
+    if op == "encode" {
+        if args.len() < 3 {
+            kf_throw_error("koffi.encode expects (slot, type, value)")
+            return JsVal.of_undefined()
+        }
+        var slot = args.get(0).share()
+        var ty = args.get(1).share()
+        var val = args.get(2).share()
+        if kf_is_ptr_type(ty.share()) {
+            slot.set_str("ptr_val", JsVal.of_str(koffi_ptr_to_dec(val)))
+            return JsVal.of_undefined()
+        }
+        if ty.tag() == TAG_STR {
+            var ts = ty.as_str()
+            if ts == "uint32" || ts == "int" || ts == "int32" || ts == "uint16" || ts == "uint8" {
+                slot.set_str("u32_val", val)
+                return JsVal.of_undefined()
+            }
+        }
+        if ty.tag() == TAG_OBJECT && kf_gp(ty.share(), "__koffi").tag() == TAG_STR && kf_gp(ty, "__koffi").as_str() == "struct" {
+            var target_fields = kf_gp(slot, "fields")
+            if val.tag() == TAG_OBJECT {
+                var ks = val.own_enumerable_string_keys()
+                var i = 0
+                while i < ks.len() {
+                    var k = ks.get(i).clone()
+                    target_fields.set_str(k.clone(), kf_gp(val.share(), k))
+                    i = i + 1
+                }
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "decode" {
+        if args.len() < 2 {
+            kf_throw_error("koffi.decode expects (slot, type)")
+            return JsVal.of_undefined()
+        }
+        var slot = args.get(0).share()
+        var ty = args.get(1).share()
+        if kf_is_ptr_type(ty.share()) {
+            var pv = kf_gp(slot, "ptr_val")
+            var dec = "0"
+            if pv.tag() == TAG_STR {
+                dec = kf_trim_leading_zeros(pv.as_str())
+            }
+            if dec == "0" || dec == "" {
+                return JsVal.of_null()
+            }
+            return koffi_make_ptr(dec)
+        }
+        if ty.tag() == TAG_STR {
+            var ts = ty.as_str()
+            if ts == "uint32" || ts == "int" || ts == "int32" || ts == "uint16" || ts == "uint8" {
+                return kf_gp(slot, "u32_val")
+            }
+        }
+        if ty.tag() == TAG_OBJECT && kf_gp(ty.share(), "__koffi").tag() == TAG_STR && kf_gp(ty.share(), "__koffi").as_str() == "struct" {
+            var schema_fields = kf_gp(ty, "fields")
+            var stored_fields = kf_gp(slot, "fields")
+            var out = JsVal.of_object()
+            var ks = schema_fields.own_enumerable_string_keys()
+            var i = 0
+            while i < ks.len() {
+                var fk = ks.get(i).clone()
+                var fty = kf_gp(schema_fields.share(), fk.clone())
+                var fv = kf_gp(stored_fields.share(), fk.clone())
+                if kf_is_ptr_type(fty) {
+                    var pdec = koffi_ptr_to_dec(fv)
+                    if pdec == "0" {
+                        out.set_str(fk, JsVal.of_null())
+                    } else {
+                        out.set_str(fk, koffi_make_ptr(pdec))
+                    }
+                } else {
+                    if fv.tag() == TAG_UNDEFINED || fv.tag() == TAG_NULL {
+                        out.set_str(fk, JsVal.of_int(0))
+                    } else {
+                        out.set_str(fk, fv)
+                    }
+                }
+                i = i + 1
+            }
+            return out
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "load" {
+        var lib_name = "<process>"
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            lib_name = args.get(0).as_str()
+        }
+        var lst = JsVal.of_object()
+        lst.set_str("lib_name", JsVal.of_str(lib_name.clone()))
+        var lib = JsVal.of_object()
+        lib.set_str("__koffi_lib", JsVal.of_str(lib_name))
+        lib.set_str("func", kf_mk_cb("lib_func", lst))
+        return lib
+    }
+    if op == "lib_func" {
+        var lib_name = kf_gp(st, "lib_name").as_str()
+        var fn_name = ""
+        if args.len() >= 4 && args.get(1).tag() == TAG_STR {
+            fn_name = args.get(1).as_str()
+        } else if args.len() >= 1 && args.get(0).tag() == TAG_STR {
+            fn_name = args.get(0).as_str()
+        }
+        var bst = JsVal.of_object()
+        bst.set_str("lib_name", JsVal.of_str(lib_name))
+        bst.set_str("fn_name", JsVal.of_str(fn_name))
+        return kf_mk_cb("bound_fn", bst)
+    }
+    if op == "bound_fn" {
+        var lib_name = kf_gp(st.share(), "lib_name").as_str()
+        var fn_name = kf_gp(st, "fn_name").as_str()
+        return kf_dispatch_bound(lib_name, fn_name, this_arg, args)
+    }
+    return JsVal.of_undefined()
+}
+
+type KoffiCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return kf_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = KoffiCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn kf_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = KoffiCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+fn kf_build_default_module() JsVal {
+    var m = JsVal.of_object()
+    m.set_str("pointer", kf_mk_cb("pointer", JsVal.of_object()))
+    m.set_str("struct", kf_mk_cb("struct", JsVal.of_object()))
+    m.set_str("alloc", kf_mk_cb("alloc", JsVal.of_object()))
+    m.set_str("encode", kf_mk_cb("encode", JsVal.of_object()))
+    m.set_str("decode", kf_mk_cb("decode", JsVal.of_object()))
+    m.set_str("load", kf_mk_cb("load", JsVal.of_object()))
+    return m
+}
+
+/// Reset the pure-Auto Koffi host seam and mock bindings.
+pub fn win32_koffi_reset_host() void {
+    _koffi_loader_box = List<JsVal>.new()
+    _koffi_default_installed = false
+    _koffi_custom_override = false
+    _koffi_mock_keys = List<Str>.new()
+    _koffi_mock_fns = List<JsVal>.new()
+    lazy_require_reset_host()
+}
+
+/// Install a custom Koffi host module in the lazy-require registry.
+pub fn win32_koffi_set_module(koffi_mod JsVal) void {
+    _koffi_custom_override = true
+    _koffi_default_installed = true
+    _koffi_loader_box = List<JsVal>.new()
+    lazy_require_register_module("koffi", koffi_mod)
+}
+
+/// Ensure the default pure-Auto Koffi host module is registered in lazy-require.
+pub fn win32_koffi_install_default() void {
+    if !_koffi_default_installed && !_koffi_custom_override {
+        lazy_require_register_module("koffi", kf_build_default_module())
+        _koffi_default_installed = true
+    }
+}
+
+/// Load Koffi lazily on the first Win32 native operation (`requireKoffi`).
+pub fn require_koffi() JsVal {
+    win32_koffi_install_default()
+    if _koffi_loader_box.len() == 0 {
+        var loader = create_lazy_require("koffi", JsVal.of_str("file:///packages/subprocess/win32-process/src/koffi.ts"))
+        _koffi_loader_box.push(loader.move)
+    }
+    var loader_fn = _koffi_loader_box.get(0).share()
+    return proxy_apply(loader_fn, JsVal.of_undefined(), List<JsVal>.new())
+}

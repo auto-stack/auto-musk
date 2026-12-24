@@ -1,0 +1,197 @@
+// Pure Auto `@deepseek-ai/dsh-win32-process` CRT control stdio encoding mirrored from
+// `packages/subprocess/win32-process/src/control-stdio.ts`
+// (blob 225b15b05f6312e0246280c5aa1ac85ea37dd579) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use ffi.win32_ptr_dec
+
+const TAG_INT int = 3
+const HANDLE_BYTES int = 8
+const FOPEN int = 1
+const FPIPE int = 8
+const FDEV int = 64
+const FILE_TYPE_CHAR int = 2
+const FILE_TYPE_PIPE int = 3
+
+fn cs_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cs_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn cs_throw_error(msg Str) void {
+    var e = new_error_with_stack(msg, "")
+    throw_js_val(e)
+}
+
+fn cs_digit_val(ch Str) int {
+    if ch == "0" { return 0 }
+    if ch == "1" { return 1 }
+    if ch == "2" { return 2 }
+    if ch == "3" { return 3 }
+    if ch == "4" { return 4 }
+    if ch == "5" { return 5 }
+    if ch == "6" { return 6 }
+    if ch == "7" { return 7 }
+    if ch == "8" { return 8 }
+    if ch == "9" { return 9 }
+    return 0
+}
+
+fn cs_dec_divmod_256(dec Str) JsVal {
+    var q = ""
+    var rem = 0
+    var n = dec.len()
+    var i = 0
+    while i < n {
+        var cur = rem * 10 + cs_digit_val(dec.slice(i, i + 1).to(Str))
+        var qd = cur / 256
+        rem = cur % 256
+        if q != "" || qd > 0 {
+            q = q + qd.to(Str)
+        }
+        i = i + 1
+    }
+    if q == "" {
+        q = "0"
+    }
+    var out = JsVal.of_object()
+    out.set_str("q", JsVal.of_str(q))
+    out.set_str("r", JsVal.of_int(rem))
+    return out
+}
+
+fn cs_write_u32_le(bytes JsVal, offset int, val int) void {
+    bytes.arr_set(offset, JsVal.of_int(val % 256))
+    bytes.arr_set(offset + 1, JsVal.of_int((val / 256) % 256))
+    bytes.arr_set(offset + 2, JsVal.of_int((val / 65536) % 256))
+    bytes.arr_set(offset + 3, JsVal.of_int((val / 16777216) % 256))
+}
+
+fn cs_write_u64_le_dec(bytes JsVal, offset int, dec Str) void {
+    var cur = dec
+    var i = 0
+    while i < HANDLE_BYTES {
+        var dm = cs_dec_divmod_256(cur)
+        bytes.arr_set(offset + i, cs_gp(dm.share(), "r"))
+        cur = cs_gp(dm, "q").as_str()
+        i = i + 1
+    }
+}
+
+fn cs_nibble_hex(v int) Str {
+    if v == 0 { return "0" }
+    if v == 1 { return "1" }
+    if v == 2 { return "2" }
+    if v == 3 { return "3" }
+    if v == 4 { return "4" }
+    if v == 5 { return "5" }
+    if v == 6 { return "6" }
+    if v == 7 { return "7" }
+    if v == 8 { return "8" }
+    if v == 9 { return "9" }
+    if v == 10 { return "a" }
+    if v == 11 { return "b" }
+    if v == 12 { return "c" }
+    if v == 13 { return "d" }
+    if v == 14 { return "e" }
+    return "f"
+}
+
+/// Serialize a buffer returned by `inherited_control_stdio` as lowercase hex.
+pub fn win32_buf_to_hex(buf JsVal) Str {
+    var bytes = cs_gp(buf, "bytes")
+    var out = ""
+    var n = bytes.arr_len()
+    var i = 0
+    while i < n {
+        var b = bytes.arr_get(i).as_int()
+        out = out + cs_nibble_hex((b / 16) % 16) + cs_nibble_hex(b % 16)
+        i = i + 1
+    }
+    return out
+}
+
+/// Encode the CRT's descriptor table before the child runtime allocates descriptors.
+/// Empty slots remain closed (`INVALID_HANDLE = 0xffffffffffffffffn`).
+pub fn inherited_control_stdio(api JsVal, stdio JsVal) JsVal {
+    var ctrl = cs_gp(stdio.share(), "control")
+    var ctrl_fd = cs_gp(ctrl.share(), "fileDescriptor").as_int()
+    var count = ctrl_fd + 1
+    var handle_offset = 4 + count
+    var total = handle_offset + count * HANDLE_BYTES
+
+    var bytes = JsVal.of_array()
+    var z = 0
+    while z < total {
+        bytes.arr_push(JsVal.of_int(0))
+        z = z + 1
+    }
+
+    cs_write_u32_le(bytes.share(), 0, count)
+
+    var idx = 0
+    while idx < count {
+        var slot_off = handle_offset + idx * HANDLE_BYTES
+        var bi = 0
+        while bi < HANDLE_BYTES {
+            bytes.arr_set(slot_off + bi, JsVal.of_int(255))
+            bi = bi + 1
+        }
+        idx = idx + 1
+    }
+
+    var fds = List<int>.new()
+    fds.push(0)
+    fds.push(1)
+    fds.push(2)
+    fds.push(ctrl_fd)
+
+    var handles = List<JsVal>.new()
+    handles.push(cs_gp(stdio.share(), "stdin"))
+    handles.push(cs_gp(stdio.share(), "stdout"))
+    handles.push(cs_gp(stdio, "stderr"))
+    handles.push(cs_gp(ctrl, "handle"))
+
+    var get_ft = cs_gp(api.share(), "getFileType")
+    var ei = 0
+    while ei < fds.len() {
+        var fd = fds.get(ei)
+        var handle = handles.get(ei).share()
+        var kind_v = cs_call_1(get_ft.share(), api.share(), handle.share())
+        var kind = 0
+        if kind_v.tag() == TAG_INT {
+            kind = kind_v.as_int()
+        }
+        if fd == ctrl_fd && kind != FILE_TYPE_PIPE {
+            cs_throw_error("subprocess control descriptor is not a Windows pipe")
+        }
+        var extra = 0
+        if kind == FILE_TYPE_PIPE {
+            extra = FPIPE
+        } else if kind == FILE_TYPE_CHAR {
+            extra = FDEV
+        }
+        bytes.arr_set(4 + fd, JsVal.of_int(FOPEN + extra))
+        cs_write_u64_le_dec(bytes.share(), handle_offset + fd * HANDLE_BYTES, win32_ptr_dec(handle))
+        ei = ei + 1
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("length", JsVal.of_int(total))
+    out.set_str("bytes", bytes)
+    return out
+}
