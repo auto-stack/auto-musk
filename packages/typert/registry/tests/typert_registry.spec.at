@@ -1,0 +1,674 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-typert-registry` (PLAN-108).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_typert_registry.index.js_typert_registry_ctor
+use dsh_typert_registry.index.typert_endpoint
+use dsh_typert_registry.index.typert_key
+use dsh_typert_registry.index.typert_package_key
+use dsh_typert_registry.client.index.client_inject
+use dsh_typert_registry.client.index.client_registry_plugin
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+
+fn opt_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn await_p(p JsVal) JsVal {
+    var p2 = promise_then(p, JsVal.of_undefined(), JsVal.of_undefined())
+    drain_microtasks()
+    return promise_value(p2)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var op = .op.clone()
+        if op == "schema_create" {
+            var n = gp(.state.share(), "count").as_int()
+            .state.set_str("count", JsVal.of_int(n + 1))
+            return gp(.state, "schema")
+        }
+        if op == "const_schema" {
+            return .state.share()
+        }
+        if op == "push_change" {
+            var ch = arg_at(args, 0)
+            var label = opt_str(gp(ch.share(), "kind")) + ":" + opt_str(gp(ch, "key"))
+            .state.arr_push(JsVal.of_str(label))
+            return JsVal.of_undefined()
+        }
+        if op == "throw_observer" {
+            throw_js_val(new_error_with_stack("observer failed", ""))
+        }
+        if op == "inc_count" {
+            var n = gp(.state.share(), "n").as_int()
+            .state.set_str("n", JsVal.of_int(n + 1))
+            return JsVal.of_undefined()
+        }
+        if op == "warn_push" {
+            var w = arg_at(args, 0)
+            var msg = opt_str(w.share())
+            if msg == "" {
+                msg = opt_str(gp(w, "message"))
+            }
+            .state.arr_push(JsVal.of_str(msg))
+            return JsVal.of_undefined()
+        }
+        if op == "resolve_match_async" {
+            if opt_str(arg_at(args, 0)) == opt_str(gp(.state.share(), "want")) {
+                return promise_resolve(gp(.state, "val"))
+            }
+            return promise_resolve(JsVal.of_undefined())
+        }
+        if op == "resolve_match_sync" {
+            if opt_str(arg_at(args, 0)) == opt_str(gp(.state.share(), "want")) {
+                return gp(.state, "val")
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "client_ident" {
+            if arg_at(args, 0).same_ref(gp(.state.share(), "val")) {
+                return gp(.state, "want")
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "proto_resolve" {
+            return JsVal.of_str("prototype-id")
+        }
+        if op == "noop" {
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_fn(name Str, op Str, state JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, state: state }
+    return register_js_function(name, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn throws_msg(f JsVal, substr Str) bool {
+    var threw = false
+    var matched = false
+    try {
+        var _r = call_0(f, JsVal.of_undefined())
+    } catch m {
+        var e = take_thrown_val(m)
+        threw = true
+        matched = str_contains(opt_str(gp(e, "message")), substr)
+    }
+    return threw && matched
+}
+
+type ThunkCb as JsCallable {
+    pub op Str
+    pub target JsVal
+    pub arg0 JsVal
+    pub arg1 JsVal
+
+    fn invoke(_this JsVal, _args List<JsVal>) JsVal {
+        var op = .op.clone()
+        if op == "call_1" {
+            return call_1(.target.share(), JsVal.of_undefined(), .arg0.share())
+        }
+        if op == "call_1_on" {
+            return call_1(gp(.target.share(), opt_str(.arg1.share())), .target.share(), .arg0.share())
+        }
+        if op == "call_2_on" {
+            return call_2(gp(.target.share(), "register"), .target.share(), .arg0.share(), .arg1.share())
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ThunkCb { op: .op.clone(), target: .target.share(), arg0: .arg0.share(), arg1: .arg1.share() }
+        return c
+    }
+}
+
+fn throws_m1(obj JsVal, method Str, arg0 JsVal, substr Str) bool {
+    var cb JsCallable = ThunkCb { op: "call_1_on", target: obj, arg0: arg0, arg1: JsVal.of_str(method) }
+    return throws_msg(register_js_function("t", 0, false, JsVal.of_undefined(), cb), substr)
+}
+
+fn throws_m2_reg(obj JsVal, arg0 JsVal, arg1 JsVal, substr Str) bool {
+    var cb JsCallable = ThunkCb { op: "call_2_on", target: obj, arg0: arg0, arg1: arg1 }
+    return throws_msg(register_js_function("t", 0, false, JsVal.of_undefined(), cb), substr)
+}
+
+fn mk_zod_str() JsVal {
+    var def = JsVal.of_object()
+    def.set_str("type", JsVal.of_str("string"))
+    var s = JsVal.of_object()
+    s.set_str("def", def)
+    return s
+}
+
+fn mk_zod_obj_name_str() JsVal {
+    var shape = JsVal.of_object()
+    shape.set_str("name", mk_zod_str())
+    var def = JsVal.of_object()
+    def.set_str("type", JsVal.of_str("object"))
+    def.set_str("shape", shape)
+    var s = JsVal.of_object()
+    s.set_str("def", def)
+    return s
+}
+
+fn mk_base_contrib(schema_fn JsVal, invs JsVal) JsVal {
+    var sc = JsVal.of_object()
+    sc.set_str("name", JsVal.of_str("ToolInput"))
+    sc.set_str("create", schema_fn)
+    var schemas = JsVal.of_array()
+    schemas.arr_push(sc)
+
+    var svc = JsVal.of_object()
+    svc.set_str("key", JsVal.of_str("tools"))
+    svc.set_str("exportName", JsVal.of_str("ToolRuntime"))
+    var svcs = JsVal.of_array()
+    svcs.arr_push(svc)
+    var model = JsVal.of_object()
+    model.set_str("services", svcs)
+    model.set_str("events", JsVal.of_array())
+    model.set_str("objects", JsVal.of_array())
+
+    var c = JsVal.of_object()
+    c.set_str("package", JsVal.of_str("@deepseek-ai/dsh-tools"))
+    c.set_str("face", JsVal.of_str("host"))
+    c.set_str("schemas", schemas)
+    c.set_str("invocations", invs)
+    c.set_str("model", model)
+    return c
+}
+
+fn mk_inv(id_str Str, method_str Str) JsVal {
+    var codec = JsVal.of_object()
+    codec.set_str("mode", JsVal.of_str("src-json"))
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str("request"))
+    p.set_str("wire", JsVal.of_str("request"))
+    p.set_str("source", JsVal.of_str("json"))
+    p.set_str("codec", codec.share())
+    var params = JsVal.of_array()
+    params.arr_push(p)
+    var inv_kind = JsVal.of_object()
+    inv_kind.set_str("kind", JsVal.of_str("direct"))
+    var d = JsVal.of_object()
+    d.set_str("id", JsVal.of_str(id_str))
+    d.set_str("service", JsVal.of_str("goals"))
+    d.set_str("namespace", JsVal.of_str("goals"))
+    d.set_str("method", JsVal.of_str(method_str))
+    d.set_str("invocation", inv_kind)
+    d.set_str("parameters", params)
+    d.set_str("result", codec)
+    return d
+}
+
+fn make_ctx() Context {
+    var ctx = Context.new()
+    var _f = ctx.registry().plugin(js_typert_registry_ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    return ctx
+}
+
+fn case_1_v01_schemas_packages_and_json_schema() void {
+    var id = "case_1_v01_schemas_packages_and_json_schema"
+    var ctx = make_ctx()
+    var typert = gp(ctx.js_val.share(), "typert")
+
+    var schema = mk_zod_obj_name_str()
+    var cst = JsVal.of_object()
+    cst.set_str("count", JsVal.of_int(0))
+    cst.set_str("schema", schema.share())
+    var contrib = mk_base_contrib(mk_fn("create", "schema_create", cst.share()), JsVal.of_array())
+    var disp = call_1(gp(typert.share(), "register"), typert.share(), contrib)
+
+    var dup_face = throws_m1(typert.share(), "register", mk_base_contrib(mk_fn("c", "const_schema", schema.share()), JsVal.of_array()), "package face")
+    var dup_s1 = JsVal.of_object()
+    dup_s1.set_str("name", JsVal.of_str("Same"))
+    dup_s1.set_str("create", mk_fn("c", "const_schema", mk_zod_str()))
+    var dup_s2 = JsVal.of_object()
+    dup_s2.set_str("name", JsVal.of_str("Same"))
+    dup_s2.set_str("create", mk_fn("c", "const_schema", mk_zod_str()))
+    var dup_arr = JsVal.of_array()
+    dup_arr.arr_push(dup_s1)
+    dup_arr.arr_push(dup_s2)
+    var dup_batch = mk_base_contrib(mk_fn("c", "const_schema", schema.share()), JsVal.of_array())
+    dup_batch.set_str("package", JsVal.of_str("@fixture/dup"))
+    dup_batch.set_str("schemas", dup_arr)
+    var dup_batch_err = throws_m1(typert.share(), "register", dup_batch, "already registered")
+    var bad_pkg = mk_base_contrib(mk_fn("c", "const_schema", schema.share()), JsVal.of_array())
+    bad_pkg.set_str("package", JsVal.of_str("bad#pkg"))
+    var bad_pkg_err = throws_m1(typert.share(), "register", bad_pkg, "invalid package name")
+    var bad_face = mk_base_contrib(mk_fn("c", "const_schema", schema), JsVal.of_array())
+    bad_face.set_str("face", JsVal.of_str("worker"))
+    var bad_face_err = throws_m1(typert.share(), "register", bad_face, "invalid face")
+
+    var fh = JsVal.of_object()
+    fh.set_str("face", JsVal.of_str("host"))
+    var fc = JsVal.of_object()
+    fc.set_str("face", JsVal.of_str("client"))
+    var f1 = JsVal.of_object()
+    f1.set_str("schema_key", JsVal.of_str(typert_key("@deepseek-ai/dsh-tools", "ToolInput")))
+    f1.set_str("package_key", JsVal.of_str(typert_package_key("@deepseek-ai/dsh-tools", "host")))
+    f1.set_str("create_before_get", gp(cst.share(), "count"))
+    f1.set_str("list_host_len", JsVal.of_int(call_1(gp(typert.share(), "listPackages"), typert.share(), fh).arr_len()))
+    f1.set_str("list_client_len", JsVal.of_int(call_1(gp(typert.share(), "listPackages"), typert.share(), fc).arr_len()))
+    f1.set_str("dup_face_rejected", JsVal.of_bool(dup_face))
+    f1.set_str("dup_batch_rejected", JsVal.of_bool(dup_batch_err))
+    f1.set_str("dup_batch_absent", JsVal.of_bool(call_1(gp(typert.share(), "getPackage"), typert.share(), JsVal.of_str("@fixture/dup")).tag() == TAG_UNDEFINED))
+    f1.set_str("bad_pkg_rejected", JsVal.of_bool(bad_pkg_err))
+    f1.set_str("bad_face_rejected", JsVal.of_bool(bad_face_err))
+    emit(id, 1, "register_and_query", f1)
+
+    var r1 = call_1(gp(typert.share(), "resolve"), typert.share(), JsVal.of_str("@deepseek-ai/dsh-tools#ToolInput"))
+    var calls_after_1 = gp(cst.share(), "count")
+    var r2 = call_1(gp(typert.share(), "resolve"), typert.share(), JsVal.of_str("@deepseek-ai/dsh-tools#ToolInput"))
+    var js1 = call_1(gp(typert.share(), "toJSONSchema"), typert.share(), JsVal.of_str("@deepseek-ai/dsh-tools#ToolInput"))
+    var js2 = call_1(gp(typert.share(), "toJSONSchema"), typert.share(), JsVal.of_str("@deepseek-ai/dsh-tools#ToolInput"))
+    var missing_err = throws_m1(typert.share(), "resolve", JsVal.of_str("@deepseek-ai/dsh-tools#Missing"), "contributes no schema named \"Missing\"")
+    var absent_err = throws_m1(typert.share(), "resolve", JsVal.of_str("@fixture/absent#Value"), "has no registered contribution")
+    var bad_key_err = throws_m1(typert.share(), "resolve", JsVal.of_str("invalid"), "expected \"<package>#<name>\"")
+    var _d = await_p(call_0(disp, JsVal.of_undefined()))
+
+    var is_same_js = js1.same_ref(js2)
+    var f2 = JsVal.of_object()
+    f2.set_str("resolved_name", gp(r1.share(), "name"))
+    f2.set_str("calls_after_first", calls_after_1)
+    f2.set_str("calls_after_second", gp(cst, "count"))
+    f2.set_str("same_schema_ref", JsVal.of_bool(gp(r1, "schema").same_ref(gp(r2, "schema"))))
+    f2.set_str("json_type", gp(js1.share(), "type"))
+    f2.set_str("prop_name_type", gp(gp(gp(js1, "properties"), "name"), "type"))
+    f2.set_str("fresh_instance", JsVal.of_bool(!is_same_js))
+    f2.set_str("missing_schema_err", JsVal.of_bool(missing_err))
+    f2.set_str("absent_pkg_err", JsVal.of_bool(absent_err))
+    f2.set_str("bad_key_err", JsVal.of_bool(bad_key_err))
+    f2.set_str("disposed_absent", JsVal.of_bool(call_1(gp(typert.share(), "get"), typert, JsVal.of_str("@deepseek-ai/dsh-tools#ToolInput")).tag() == TAG_UNDEFINED))
+    emit(id, 2, "lazy_resolve_and_json_schema", f2)
+    var _dp = await_p(Fiber.from_ctx(ctx).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_local_and_remote_invocations() void {
+    var id = "case_2_v02_local_and_remote_invocations"
+    var ctx = make_ctx()
+    var typert = gp(ctx.js_val.share(), "typert")
+    var local = gp(typert.share(), "local")
+    var remotes = gp(typert.share(), "remotes")
+
+    var desc = mk_inv("@fixture/remote#goals/create", "create")
+    var lchanges = JsVal.of_array()
+    var _ls = call_1(gp(local.share(), "subscribe"), local.share(), mk_fn("sub", "push_change", lchanges.share()))
+    var seen_before = gp(local.share(), "hasSeen")
+    var sb = call_1(seen_before, local.share(), JsVal.of_str("goals/create"))
+    var invs = JsVal.of_array()
+    invs.arr_push(desc.share())
+    var disp_l = call_1(gp(typert.share(), "register"), typert.share(), mk_base_contrib(mk_fn("c", "const_schema", mk_zod_str()), invs))
+
+    var d1_arr = JsVal.of_array()
+    d1_arr.arr_push(mk_inv("@fixture/r#a", "create"))
+    d1_arr.arr_push(mk_inv("@fixture/r#b", "create"))
+    var rdup1 = JsVal.of_object()
+    rdup1.set_str("package", JsVal.of_str("@fixture/dup-ep"))
+    rdup1.set_str("descriptors", d1_arr)
+    var dup_ep = throws_m1(remotes.share(), "register", rdup1, "endpoint \"goals/create\" is already registered")
+
+    var d2_arr = JsVal.of_array()
+    d2_arr.arr_push(mk_inv("@fixture/remote#goals/create", "create"))
+    d2_arr.arr_push(mk_inv("@fixture/remote#goals/create", "rename"))
+    var rdup2 = JsVal.of_object()
+    rdup2.set_str("package", JsVal.of_str("@fixture/dup-id"))
+    rdup2.set_str("descriptors", d2_arr)
+    var dup_id = throws_m1(remotes.share(), "register", rdup2, "invocation id \"@fixture/remote#goals/create\" is already registered")
+
+    var list_while = call_0(gp(local.share(), "list"), local.share()).arr_len()
+    var _dl = await_p(call_0(disp_l, JsVal.of_undefined()))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("endpoint", JsVal.of_str(typert_endpoint(desc.share())))
+    f1.set_str("seen_before", sb)
+    f1.set_str("list_len_while", JsVal.of_int(list_while))
+    f1.set_str("dup_endpoint_err", JsVal.of_bool(dup_ep))
+    f1.set_str("dup_id_err", JsVal.of_bool(dup_id))
+    f1.set_str("seen_after_dispose", call_1(gp(local.share(), "hasSeen"), local.share(), JsVal.of_str("goals/create")))
+    f1.set_str("list_len_after", JsVal.of_int(call_0(gp(local.share(), "list"), local).arr_len()))
+    f1.set_str("local_changes", lchanges)
+    emit(id, 1, "local_atomic_and_has_seen", f1)
+
+    var bm_arr = JsVal.of_array()
+    bm_arr.arr_push(mk_inv("@fixture/bad#m", "create#v2"))
+    var bm = JsVal.of_object()
+    bm.set_str("package", JsVal.of_str("@fixture/bad-m"))
+    bm.set_str("descriptors", bm_arr)
+    var bad_method = throws_m1(remotes.share(), "register", bm, "RPC endpoint segment characters")
+
+    var bc_d = mk_inv("@fixture/bad#c", "create")
+    var cancel = JsVal.of_object()
+    cancel.set_str("parameter", JsVal.of_str("abort"))
+    bc_d.set_str("cancellation", cancel)
+    var bc_arr = JsVal.of_array()
+    bc_arr.arr_push(bc_d)
+    var bc = JsVal.of_object()
+    bc.set_str("package", JsVal.of_str("@fixture/bad-c"))
+    bc.set_str("descriptors", bc_arr)
+    var bad_cancel = throws_m1(remotes.share(), "register", bc, "cancellation parameter")
+
+    var bmode_d = mk_inv("@fixture/bad#mode", "create")
+    bmode_d.set_str("mode", JsVal.of_str("duplex"))
+    var bmode_arr = JsVal.of_array()
+    bmode_arr.arr_push(bmode_d)
+    var bmode = JsVal.of_object()
+    bmode.set_str("package", JsVal.of_str("@fixture/bad-mode"))
+    bmode.set_str("descriptors", bmode_arr)
+    var bad_mode = throws_m1(remotes.share(), "register", bmode, "mode must be \"stream\"")
+
+    var bs_d = mk_inv("@fixture/bad#s", "create")
+    var ctx_inv = JsVal.of_object()
+    ctx_inv.set_str("kind", JsVal.of_str("context"))
+    ctx_inv.set_str("context", JsVal.of_str("probeFixture"))
+    ctx_inv.set_str("wire", JsVal.of_str("scopeId"))
+    var srcj = JsVal.of_object()
+    srcj.set_str("mode", JsVal.of_str("src-json"))
+    ctx_inv.set_str("codec", srcj)
+    var scp = JsVal.of_object()
+    scp.set_str("context", JsVal.of_str("probeFixture"))
+    scp.set_str("wire", JsVal.of_str("agentId"))
+    bs_d.set_str("invocation", ctx_inv)
+    bs_d.set_str("scope", scp)
+    var bs_arr = JsVal.of_array()
+    bs_arr.arr_push(bs_d)
+    var bs = JsVal.of_object()
+    bs.set_str("package", JsVal.of_str("@fixture/bad-scope"))
+    bs.set_str("descriptors", bs_arr)
+    var bad_scope = throws_m1(remotes.share(), "register", bs, "Context receiver cannot declare a direct scope projection")
+
+    var warns = JsVal.of_array()
+    var lg = JsVal.of_object()
+    lg.set_str("warn", mk_fn("warn", "warn_push", warns.share()))
+    var _okl = proxy_set(ctx.js_val.share(), JsKey.str("logger"), lg, ctx.js_val.share())
+    var obs_st = JsVal.of_object()
+    obs_st.set_str("n", JsVal.of_int(0))
+    var _rs1 = call_1(gp(remotes.share(), "subscribe"), remotes.share(), mk_fn("badSub", "throw_observer", JsVal.of_undefined()))
+    var _rs2 = call_1(gp(remotes.share(), "subscribe"), remotes.share(), mk_fn("goodSub", "inc_count", obs_st.share()))
+    var rem_arr = JsVal.of_array()
+    rem_arr.arr_push(desc)
+    var rem_c = JsVal.of_object()
+    rem_c.set_str("package", JsVal.of_str("@fixture/remote"))
+    rem_c.set_str("descriptors", rem_arr)
+    var disp_r = call_1(gp(remotes.share(), "register"), remotes.share(), rem_c)
+    var rem_while = call_0(gp(remotes.share(), "list"), remotes.share()).arr_len()
+    var _dr = await_p(call_0(disp_r, JsVal.of_undefined()))
+    var has_warn = false
+    var wi = 0
+    while wi < warns.arr_len() {
+        if str_contains(opt_str(warns.arr_get(wi)), "observer failed") {
+            has_warn = true
+        }
+        wi = wi + 1
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("bad_method_err", JsVal.of_bool(bad_method))
+    f2.set_str("bad_cancel_err", JsVal.of_bool(bad_cancel))
+    f2.set_str("bad_mode_err", JsVal.of_bool(bad_mode))
+    f2.set_str("bad_scope_err", JsVal.of_bool(bad_scope))
+    f2.set_str("remote_len_while", JsVal.of_int(rem_while))
+    f2.set_str("remote_len_after", JsVal.of_int(call_0(gp(remotes.share(), "list"), remotes).arr_len()))
+    f2.set_str("second_observer_called", gp(obs_st, "n"))
+    f2.set_str("warn_has_observer_error", JsVal.of_bool(has_warn))
+    emit(id, 2, "remote_validation_and_observer_containment", f2)
+    var _dp = await_p(Fiber.from_ctx(ctx).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_lookup_and_context_providers() void {
+    var id = "case_3_v03_lookup_and_context_providers"
+    var ctx = make_ctx()
+    var typert = gp(ctx.js_val.share(), "typert")
+    var lookups = gp(typert.share(), "lookups")
+    var contexts = gp(typert, "contexts")
+
+    var fb = JsVal.of_object()
+    fb.set_str("id", JsVal.of_str("fallback"))
+    var cfg_obj = JsVal.of_object()
+    cfg_obj.set_str("id", JsVal.of_str("configured"))
+    var cfg_st = JsVal.of_object()
+    cfg_st.set_str("want", JsVal.of_str("configured"))
+    cfg_st.set_str("val", cfg_obj.share())
+    var fb_st = JsVal.of_object()
+    fb_st.set_str("want", JsVal.of_str("fallback"))
+    fb_st.set_str("val", fb.share())
+
+    var disp_res = call_2(gp(lookups.share(), "configure"), lookups.share(), JsVal.of_str("probeFixture"), mk_fn("cfg", "resolve_match_async", cfg_st))
+    var absent_before = call_1(gp(lookups.share(), "get"), lookups.share(), JsVal.of_str("probeFixture")).tag() == TAG_UNDEFINED
+    var prov = JsVal.of_object()
+    prov.set_str("parameter", JsVal.of_str("agent"))
+    prov.set_str("wire", JsVal.of_str("agentId"))
+    prov.set_str("resource", JsVal.of_str("probeRes"))
+    prov.set_str("hostTypeSymbol", JsVal.of_str("@fixture/agent#Agent"))
+    prov.set_str("wireTypeSymbol", JsVal.of_str("@fixture/session#SessionId"))
+    prov.set_str("resolve", mk_fn("fb", "resolve_match_sync", fb_st))
+    var disp_prov = call_2(gp(lookups.share(), "register"), lookups.share(), JsVal.of_str("probeFixture"), prov.share())
+    var lk1 = call_1(gp(lookups.share(), "get"), lookups.share(), JsVal.of_str("probeFixture"))
+    var cfg_got = await_p(call_1(gp(lk1.share(), "resolve"), lk1.share(), JsVal.of_str("configured")))
+    var kept_res = gp(lk1, "resource")
+    var _dres = await_p(call_0(disp_res, JsVal.of_undefined()))
+    var lk2 = call_1(gp(lookups.share(), "get"), lookups.share(), JsVal.of_str("probeFixture"))
+    var fb_got = call_1(gp(lk2.share(), "resolve"), lk2, JsVal.of_str("fallback"))
+    var _dprov = await_p(call_0(disp_prov, JsVal.of_undefined()))
+
+    var bad_prov = JsVal.of_object()
+    bad_prov.set_str("parameter", JsVal.of_str("session"))
+    bad_prov.set_str("wire", JsVal.of_str("agentId"))
+    bad_prov.set_str("hostTypeSymbol", JsVal.of_str("@fixture/agent#Agent"))
+    bad_prov.set_str("wireTypeSymbol", JsVal.of_str("@fixture/session#SessionId"))
+    bad_prov.set_str("resolve", mk_fn("noop", "noop", JsVal.of_undefined()))
+    var changed_err = throws_m2_reg(lookups.share(), JsVal.of_str("probeFixture"), bad_prov, "changed its wire declaration during this registry lifetime")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("absent_before_provider", JsVal.of_bool(absent_before))
+    f1.set_str("configured_match", JsVal.of_bool(cfg_got.same_ref(cfg_obj)))
+    f1.set_str("kept_resource", kept_res)
+    f1.set_str("fallback_match", JsVal.of_bool(fb_got.same_ref(fb)))
+    f1.set_str("defs_len", JsVal.of_int(call_0(gp(lookups.share(), "definitions"), lookups.share()).arr_len()))
+    f1.set_str("keys_len_after", JsVal.of_int(call_0(gp(lookups.share(), "keys"), lookups).arr_len()))
+    f1.set_str("changed_decl_err", JsVal.of_bool(changed_err))
+    emit(id, 1, "lookup_provider_and_async_resolver", f1)
+
+    var sfb = JsVal.of_object()
+    var scfg = JsVal.of_object()
+    var cchanges = JsVal.of_array()
+    var _cs = call_1(gp(contexts.share(), "subscribe"), contexts.share(), mk_fn("sub", "push_change", cchanges.share()))
+    var hcfg_st = JsVal.of_object()
+    hcfg_st.set_str("want", JsVal.of_str("cfg"))
+    hcfg_st.set_str("val", scfg.share())
+    var hfb_st = JsVal.of_object()
+    hfb_st.set_str("want", JsVal.of_str("fb"))
+    hfb_st.set_str("val", sfb.share())
+    var disp_hcfg = call_2(gp(contexts.share(), "configureHost"), contexts.share(), JsVal.of_str("probeCtx"), mk_fn("hc", "resolve_match_async", hcfg_st))
+    var had = JsVal.of_object()
+    had.set_str("wire", JsVal.of_str("agentId"))
+    had.set_str("wireTypeSymbol", JsVal.of_str("@fixture/session#SessionId"))
+    had.set_str("resource", JsVal.of_str("probeRes"))
+    had.set_str("resolve", mk_fn("hfb", "resolve_match_sync", hfb_st.share()))
+    var disp_h = call_2(gp(contexts.share(), "registerHost"), contexts.share(), JsVal.of_str("probeCtx"), had)
+    var cad = JsVal.of_object()
+    cad.set_str("identity", mk_fn("cid", "client_ident", hfb_st.share()))
+    cad.set_str("resolve", mk_fn("cres", "resolve_match_sync", hfb_st))
+    var disp_c = call_2(gp(contexts.share(), "registerClient"), contexts.share(), JsVal.of_str("probeCtx"), cad)
+
+    var gh1 = call_1(gp(contexts.share(), "getHost"), contexts.share(), JsVal.of_str("probeCtx"))
+    var host_cfg_got = await_p(call_1(gp(gh1.share(), "resolve"), gh1.share(), JsVal.of_str("cfg")))
+    var host_res_kind = gp(gh1, "resource")
+    var gc1 = call_1(gp(contexts.share(), "getClient"), contexts.share(), JsVal.of_str("probeCtx"))
+    var client_ident = call_1(gp(gc1.share(), "identity"), gc1, sfb.share())
+    var _dhcfg = await_p(call_0(disp_hcfg, JsVal.of_undefined()))
+    var gh2 = call_1(gp(contexts.share(), "getHost"), contexts.share(), JsVal.of_str("probeCtx"))
+    var host_fb_got = call_1(gp(gh2.share(), "resolve"), gh2, JsVal.of_str("fb"))
+    var _dc = await_p(call_0(disp_c, JsVal.of_undefined()))
+    var _dh = await_p(call_0(disp_h, JsVal.of_undefined()))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("host_cfg_match", JsVal.of_bool(host_cfg_got.same_ref(scfg)))
+    f2.set_str("host_resource", host_res_kind)
+    f2.set_str("client_ident", client_ident)
+    f2.set_str("host_fb_match", JsVal.of_bool(host_fb_got.same_ref(sfb)))
+    f2.set_str("host_after_dispose", JsVal.of_bool(call_1(gp(contexts.share(), "getHost"), contexts.share(), JsVal.of_str("probeCtx")).tag() == TAG_UNDEFINED))
+    f2.set_str("client_after_dispose", JsVal.of_bool(call_1(gp(contexts.share(), "getClient"), contexts, JsVal.of_str("probeCtx")).tag() == TAG_UNDEFINED))
+    f2.set_str("change_count", JsVal.of_int(cchanges.arr_len()))
+    emit(id, 2, "context_host_and_client_adapters", f2)
+    var _dp = await_p(Fiber.from_ctx(ctx).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_resource_registry_and_client_entry() void {
+    var id = "case_4_v04_resource_registry_and_client_entry"
+    var ctx = make_ctx()
+    var resources = gp(gp(ctx.js_val.share(), "typert"), "resources")
+    var rchanges = JsVal.of_array()
+    var _rs = call_1(gp(resources.share(), "subscribe"), resources.share(), mk_fn("sub", "push_change", rchanges.share()))
+
+    var global_decl = JsVal.of_object()
+    global_decl.set_str("field", JsVal.of_str("globalId"))
+    var reserved_err = throws_m2_reg(resources.share(), JsVal.of_str("global"), global_decl, "reserved for the built-in global resource")
+    var opaque_err = throws_m2_reg(resources.share(), JsVal.of_str("probeRes"), JsVal.of_object(), "declares neither a field nor a resolve function")
+
+    var fd = JsVal.of_object()
+    fd.set_str("field", JsVal.of_str("fixtureId"))
+    var disp_f = call_2(gp(resources.share(), "register"), resources.share(), JsVal.of_str("probeRes"), fd)
+    var field_val = gp(call_1(gp(resources.share(), "get"), resources.share(), JsVal.of_str("probeRes")), "field")
+    var fd2 = JsVal.of_object()
+    fd2.set_str("field", JsVal.of_str("otherId"))
+    var dup_res_err = throws_m2_reg(resources.share(), JsVal.of_str("probeRes"), fd2, "already registered")
+    var _df = await_p(call_0(disp_f, JsVal.of_undefined()))
+
+    var proto = JsVal.of_object()
+    proto.set_str("resolve", mk_fn("resolve", "proto_resolve", JsVal.of_undefined()))
+    var proto_inst = JsVal.of_object_with_proto(proto)
+    var disp_p = call_2(gp(resources.share(), "register"), resources.share(), JsVal.of_str("probeRes"), proto_inst)
+    var pr_rec = call_1(gp(resources.share(), "get"), resources.share(), JsVal.of_str("probeRes"))
+    var proto_val = call_1(gp(pr_rec.share(), "resolve"), pr_rec, JsVal.of_object())
+    var _dp2 = await_p(call_0(disp_p, JsVal.of_undefined()))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("reserved_err", JsVal.of_bool(reserved_err))
+    f1.set_str("opaque_err", JsVal.of_bool(opaque_err))
+    f1.set_str("field_value", field_val)
+    f1.set_str("dup_res_err", JsVal.of_bool(dup_res_err))
+    f1.set_str("proto_value", proto_val)
+    f1.set_str("entries_after", JsVal.of_int(call_0(gp(resources.share(), "entries"), resources).arr_len()))
+    f1.set_str("change_count", JsVal.of_int(rchanges.arr_len()))
+    emit(id, 1, "resource_field_resolver_and_global_reserved", f1)
+    var _d1 = await_p(Fiber.from_ctx(ctx).dispose())
+
+    var client_ctx = Context.new()
+    var _cf = client_ctx.registry().plugin(client_registry_plugin(), JsVal.of_undefined())
+    drain_microtasks()
+    var c_typert = gp(client_ctx.js_val.share(), "typert")
+    var f2 = JsVal.of_object()
+    f2.set_str("inject_len", JsVal.of_int(client_inject().arr_len()))
+    f2.set_str("has_typert", JsVal.of_bool(c_typert.tag() != TAG_UNDEFINED))
+    f2.set_str("initial_list_len", JsVal.of_int(call_0(gp(c_typert.share(), "list"), c_typert).arr_len()))
+    emit(id, 2, "client_entry_and_dispose", f2)
+    var _d2 = await_p(Fiber.from_ctx(client_ctx).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1_v01_schemas_packages_and_json_schema()
+    case_2_v02_local_and_remote_invocations()
+    case_3_v03_lookup_and_context_providers()
+    case_4_v04_resource_registry_and_client_entry()
+    print("ALL_SPEC_PASS|4")
+}
