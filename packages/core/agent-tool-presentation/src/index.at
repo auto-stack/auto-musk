@@ -1,0 +1,209 @@
+// Pure Auto `@deepseek-ai/dsh-agent-tool-presentation` mirrored from
+// `packages/core/agent-tool-presentation/src/index.ts`
+// (blob 59d36daf7613c458e732ea478c8cf8659478668c) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.Schema
+use schemastery.index.schema_const
+use schemastery.index.schema_object
+use schemastery.index.schema_union
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_tool_executor_native.index.PLUGIN_NAME as NATIVE_PLUGIN_NAME
+use dsh_tool_executor_native.index.plugin_inject as native_plugin_inject
+use dsh_tool_executor_native.index.apply as native_apply
+use dsh_tool_executor_ptc.index.PLUGIN_NAME as PTC_PLUGIN_NAME
+use dsh_tool_executor_ptc.index.plugin_inject as ptc_plugin_inject
+use dsh_tool_executor_ptc.index.apply as ptc_apply
+
+const FN_REGULAR int = 0
+const TAG_UNDEFINED int = 0
+const TAG_OBJECT int = 6
+
+/// Cordis plugin name (`name`).
+pub const PLUGIN_NAME Str = "tool-presentation"
+
+/// Required Cordis services (`inject`).
+/// Native selection does not require a program runtime; the PTC child waits
+/// for its runtime before registering an executor in this scope.
+pub fn plugin_inject() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str("tools"))
+    return arr
+}
+
+/// Plugin config (`Config`).
+pub type Config {
+    pub mode Str
+    pub js_val JsVal
+}
+
+var _atp_cfg_schema_box List<Schema> = List<Schema>.new()
+
+fn atp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn atp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn atp_ctx_root_id(ctx_js JsVal) int {
+    var refl = atp_gp(ctx_js, "reflect")
+    if is_nullable(refl) {
+        return 0
+    }
+    var rid = atp_gp(refl, "_root_id")
+    if rid.tag() == 3 {
+        return rid.as_int()
+    }
+    return 0
+}
+
+fn atp_ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: atp_ctx_root_id(ctx_js)
+    }
+}
+
+fn atp_make_standard_result(raw JsVal) JsVal {
+    var res = config_schema().standard().validate(raw)
+    var out = JsVal.of_object()
+    if res.ok {
+        out.set_str("value", res.value)
+        return out
+    }
+    var issues = JsVal.of_array()
+    var issue = JsVal.of_object()
+    issue.set_str("message", JsVal.of_str(res.issue_message(0)))
+    if res.issue_has_path(0) {
+        issue.set_str("path", res.issue_path_ref(0))
+    }
+    issues.arr_push(issue)
+    out.set_str("issues", issues)
+    return out
+}
+
+type AtpCb as JsCallable {
+    pub op Str
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var op = .op.clone()
+        if op == "config_validate" {
+            return atp_make_standard_result(atp_arg(args, 0))
+        }
+        if op == "native_apply" {
+            var ctx_js = atp_arg(args, 0)
+            native_apply(atp_ctx_of_js(ctx_js))
+            return JsVal.of_undefined()
+        }
+        if op == "ptc_apply" {
+            var ctx_js = atp_arg(args, 0)
+            var cfg = atp_arg(args, 1)
+            if cfg.tag() == TAG_UNDEFINED {
+                cfg = JsVal.of_object()
+            }
+            ptc_apply(atp_ctx_of_js(ctx_js), cfg)
+            return JsVal.of_undefined()
+        }
+        if op == "apply" {
+            var ctx_js = atp_arg(args, 0)
+            var cfg = atp_arg(args, 1)
+            apply(atp_ctx_of_js(ctx_js), cfg)
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AtpCb { op: .op.clone() }
+        return c
+    }
+}
+
+fn atp_mk_fn(name Str, op Str) JsVal {
+    var cb JsCallable = AtpCb { op: op }
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Build the Schemastery configuration schema (`Config`) with Standard Schema support.
+pub fn config_schema() Schema {
+    if _atp_cfg_schema_box.len() == 0 {
+        var mode_opts = List<JsVal>.new()
+        var s_native = schema_const(JsVal.of_str("native"))
+        var s_ptc = schema_const(JsVal.of_str("ptc"))
+        mode_opts.push(s_native.raw.share())
+        mode_opts.push(s_ptc.raw.share())
+        var mode_schema = schema_union(mode_opts).required(true)
+
+        var fields = JsVal.of_object()
+        fields.set_str("mode", mode_schema.raw.share())
+        var cfg_s = schema_object(fields)
+
+        var std_obj = JsVal.of_object()
+        std_obj.set_str("version", JsVal.of_int(1))
+        std_obj.set_str("vendor", JsVal.of_str("schemastery"))
+        std_obj.set_str("validate", atp_mk_fn("validate", "config_validate"))
+        cfg_s.raw.set_str("~standard", std_obj)
+        _atp_cfg_schema_box.push(cfg_s.move)
+    }
+    return Schema {
+        raw: _atp_cfg_schema_box.get(0).raw.share(),
+        uid_val: _atp_cfg_schema_box.get(0).uid_val
+    }
+}
+
+/// Validate a raw presentation config object via `config_schema()`.
+pub fn parse_config(raw JsVal) JsVal {
+    return config_schema().call(raw)
+}
+
+fn native_plugin() JsVal {
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str(NATIVE_PLUGIN_NAME))
+    p.set_str("inject", native_plugin_inject())
+    p.set_str("apply", atp_mk_fn("apply", "native_apply"))
+    return p
+}
+
+fn ptc_plugin() JsVal {
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str(PTC_PLUGIN_NAME))
+    p.set_str("inject", ptc_plugin_inject())
+    p.set_str("apply", atp_mk_fn("apply", "ptc_apply"))
+    return p
+}
+
+/// Declare the tool presentation for every agent this composition covers (`apply`).
+pub fn apply(ctx Context, config JsVal) void {
+    var mode_val = JsVal.of_undefined()
+    if config.tag() == TAG_OBJECT {
+        mode_val = atp_gp(config, "mode")
+    }
+    var target = ptc_plugin()
+    if mode_val.as_str() == "native" {
+        target = native_plugin()
+    }
+    var _fiber = ctx.registry().plugin(target, JsVal.of_undefined())
+}
+
+/// Build the Cordis plugin object `{ name, inject, Config, apply }`.
+pub fn agent_tool_presentation_plugin() JsVal {
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    p.set_str("inject", plugin_inject())
+    p.set_str("Config", config_schema().raw)
+    p.set_str("apply", atp_mk_fn("apply", "apply"))
+    return p
+}

@@ -1,0 +1,494 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-agent-tool-presentation` (PLAN-106).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_scope.index.create_scope_js
+use dsh_session.index.session_id
+use dsh_system_prompt.index.js_system_prompt_ctor
+use dsh_ptc_runtime.index.PtcRuntime
+use dsh_ptc_runtime.index.js_ptc_runtime_ctor
+use dsh_tools.index.RUN_CODE_NAME
+use dsh_tools.index.define_tool
+use dsh_tools.index.js_tools_service_ctor
+use dsh_tool_executor_native.index.PLUGIN_NAME as NATIVE_PLUGIN_NAME
+use dsh_tool_executor_native.index.plugin_inject as native_plugin_inject
+use dsh_tool_executor_native.index.apply as native_apply
+use dsh_agent_tool_presentation.index.PLUGIN_NAME
+use dsh_agent_tool_presentation.index.agent_tool_presentation_plugin
+use dsh_agent_tool_presentation.index.parse_config
+use dsh_agent_tool_presentation.index.plugin_inject
+
+const TAG_UNDEFINED int = 0
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+const FN_REGULAR int = 0
+const FN_CLASS int = 5
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ctx_of_js(ctx_js JsVal) Context {
+    var refl = gp(ctx_js.share(), "reflect")
+    var rid = 0
+    if !is_nullable(refl) {
+        var r = gp(refl, "_root_id")
+        if r.tag() == 3 {
+            rid = r.as_int()
+        }
+    }
+    return Context { js_val: ctx_js.share(), root_id: rid }
+}
+
+fn await_p(p JsVal) JsVal {
+    var p2 = promise_then(p, JsVal.of_undefined(), JsVal.of_undefined())
+    drain_microtasks()
+    return promise_value(p2)
+}
+
+fn is_rejected(p JsVal) bool {
+    drain_microtasks()
+    return promise_state(p) == 2
+}
+
+fn await_err(p JsVal) JsVal {
+    drain_microtasks()
+    return promise_reason(p)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var op = .op.clone()
+        if op == "stub_ctor" {
+            var ctx_js = arg_at(args, 0)
+            var inst = this_arg
+            if inst.tag() != TAG_OBJECT {
+                var proto = gp(js_stub_runtime_ctor(), "prototype")
+                inst = JsVal.of_object_with_proto(proto)
+            }
+            var base = PtcRuntime.construct_base_with_this(inst, ctx_of_js(ctx_js)).js_val
+            base.set_str("language", JsVal.of_str("typescript"))
+            base.set_str("isolation", JsVal.of_str("stub"))
+            return base
+        }
+        if op == "stub_resolve" {
+            var req = arg_at(args, 0)
+            var out = JsVal.of_object()
+            var ks = req.own_enumerable_string_keys()
+            var i = 0
+            while i < ks.len() {
+                var k = ks.get(i).clone()
+                out.set_str(k.clone(), req.get_str(k))
+                i = i + 1
+            }
+            var cwd = gp(req.share(), "cwd")
+            if cwd.tag() == TAG_UNDEFINED {
+                out.set_str("cwd", JsVal.of_str("/stub"))
+            }
+            var tmo = gp(req, "timeoutMs")
+            if tmo.tag() == TAG_UNDEFINED {
+                out.set_str("timeoutMs", JsVal.of_int(120000))
+            }
+            return out
+        }
+        if op == "stub_run" {
+            var r = JsVal.of_object()
+            r.set_str("logs", JsVal.of_array())
+            return promise_resolve(r)
+        }
+        if op == "native_apply" {
+            native_apply(ctx_of_js(arg_at(args, 0)))
+            return JsVal.of_undefined()
+        }
+        if op == "echo_render" {
+            var blk = JsVal.of_object()
+            blk.set_str("type", JsVal.of_str("text"))
+            blk.set_str("text", arg_at(args, 1))
+            var arr = JsVal.of_array()
+            arr.arr_push(blk)
+            return arr
+        }
+        if op == "echo_exec" {
+            return promise_resolve(gp(arg_at(args, 0), "value"))
+        }
+        if op == "mount_scope" {
+            var host_ctx = arg_at(args, 0)
+            var agent = gp(.state.share(), "agent")
+            var scoped = create_scope_js(host_ctx, agent, JsVal.of_undefined())
+            .state.set_str("inner", gp(scoped, "ctx"))
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_fn(name Str, op Str, state JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, state: state }
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+var _stub_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn js_stub_runtime_ctor() JsVal {
+    if _stub_ctor_box.len() == 0 {
+        var parent = js_ptc_runtime_ctor()
+        var parent_proto = gp(parent.share(), "prototype")
+        var proto = JsVal.of_object_with_proto(parent_proto)
+        proto.set_str("resolve", mk_fn("resolve", "stub_resolve", JsVal.of_undefined()))
+        proto.set_str("run", mk_fn("run", "stub_run", JsVal.of_undefined()))
+        var cb JsCallable = SpecCb { op: "stub_ctor", state: JsVal.of_undefined() }
+        var ctor = register_js_function("StubRuntime", FN_CLASS, true, parent, cb)
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), proto.share(), false, false, false)
+        var _dc = define_data_descriptor(proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        _stub_ctor_box.push(ctor.move)
+    }
+    return _stub_ctor_box.get(0).share()
+}
+
+fn native_host_plugin() JsVal {
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str(NATIVE_PLUGIN_NAME))
+    p.set_str("inject", native_plugin_inject())
+    p.set_str("apply", mk_fn("apply", "native_apply", JsVal.of_undefined()))
+    return p
+}
+
+fn make_echo_tool() JsVal {
+    var val_p = JsVal.of_object()
+    val_p.set_str("type", JsVal.of_str("string"))
+    val_p.set_str("required", JsVal.of_bool(true))
+    var params = JsVal.of_object()
+    params.set_str("value", val_p)
+
+    var out_sch = JsVal.of_object()
+    out_sch.set_str("type", JsVal.of_str("string"))
+    var out = JsVal.of_object()
+    out.set_str("schema", out_sch)
+    out.set_str("render", mk_fn("render", "echo_render", JsVal.of_undefined()))
+
+    var def = JsVal.of_object()
+    def.set_str("name", JsVal.of_str("echo"))
+    def.set_str("description", JsVal.of_str("Echo tool."))
+    def.set_str("parameters", params)
+    def.set_str("output", out)
+    def.set_str("execute", mk_fn("execute", "echo_exec", JsVal.of_undefined()))
+    return define_tool(def)
+}
+
+fn make_host(with_runtime bool) Context {
+    var ctx = Context.new()
+    var _f1 = ctx.registry().plugin(js_system_prompt_ctor(), JsVal.of_undefined())
+    var _f2 = ctx.registry().plugin(js_tools_service_ctor(), JsVal.of_undefined())
+    var _f3 = ctx.registry().plugin(native_host_plugin(), JsVal.of_undefined())
+    if with_runtime {
+        var _f4 = ctx.registry().plugin(js_stub_runtime_ctor(), JsVal.of_undefined())
+    }
+    drain_microtasks()
+
+    var tools = gp(ctx.js_val.share(), "tools")
+    var reg_fn = gp(tools.share(), "register")
+    var _r = call_1(reg_fn, tools, make_echo_tool())
+    return ctx
+}
+
+fn mount_row(ctx Context, mode_str Str, id Str) JsVal {
+    var agent = JsVal.of_object()
+    agent.set_str("id", JsVal.of_str(session_id(id)))
+    var st = JsVal.of_object()
+    st.set_str("agent", agent.share())
+    st.set_str("inner", JsVal.of_undefined())
+
+    var inj = JsVal.of_array()
+    inj.arr_push(JsVal.of_str("tools"))
+    inj.arr_push(JsVal.of_str("systemPrompt"))
+    var holder = JsVal.of_object()
+    holder.set_str("inject", inj)
+    holder.set_str("apply", mk_fn("mountScope", "mount_scope", st.share()))
+
+    var _fiber = ctx.registry().plugin(holder, JsVal.of_undefined())
+    drain_microtasks()
+
+    var inner_js = gp(st, "inner")
+    var cfg = JsVal.of_object()
+    cfg.set_str("mode", JsVal.of_str(mode_str))
+    var row_fiber = ctx_of_js(inner_js).registry().plugin(agent_tool_presentation_plugin(), cfg)
+    drain_microtasks()
+
+    var out = JsVal.of_object()
+    out.set_str("agent", agent)
+    out.set_str("row", row_fiber.js_val)
+    return out
+}
+
+fn assemble_for(ctx Context, opts JsVal) JsVal {
+    var sp = gp(ctx.js_val.share(), "systemPrompt")
+    var af = gp(sp.share(), "assemble")
+    return call_1(af, sp, opts)
+}
+
+fn scope_opts(agent JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("scope", agent)
+    return o
+}
+
+fn tool_names_of(asm JsVal) JsVal {
+    var arr = JsVal.of_array()
+    var tools = gp(asm, "tools")
+    var i = 0
+    while i < tools.arr_len() {
+        arr.arr_push(gp(tools.arr_get(i), "name"))
+        i = i + 1
+    }
+    return arr
+}
+
+fn find_section_text(asm JsVal, sec_name Str) Str {
+    var secs = gp(asm, "sections")
+    var i = 0
+    while i < secs.arr_len() {
+        var s = secs.arr_get(i)
+        if gp(s.share(), "name").as_str() == sec_name {
+            return gp(s, "text").as_str()
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn has_section(asm JsVal, sec_name Str) bool {
+    var secs = gp(asm, "sections")
+    var i = 0
+    while i < secs.arr_len() {
+        var s = secs.arr_get(i)
+        if gp(s, "name").as_str() == sec_name {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn throws_parse_config(raw JsVal) bool {
+    var threw = false
+    try {
+        var _r = parse_config(raw)
+    } catch m {
+        var _e = take_thrown_val(m)
+        threw = true
+    }
+    return threw
+}
+
+fn case_1_v01_config_and_metadata() void {
+    var id = "case_1_v01_config_and_metadata"
+    var plugin = agent_tool_presentation_plugin()
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    f1.set_str("inject", plugin_inject())
+    f1.set_str("has_apply", JsVal.of_bool(gp(plugin.share(), "apply").tag() == TAG_FUNC))
+    f1.set_str("has_config", JsVal.of_bool(gp(plugin, "Config").tag() == TAG_OBJECT))
+    emit(id, 1, "metadata", f1)
+
+    var cfg_native = JsVal.of_object()
+    cfg_native.set_str("mode", JsVal.of_str("native"))
+    var cfg_ptc = JsVal.of_object()
+    cfg_ptc.set_str("mode", JsVal.of_str("ptc"))
+    var cfg_both = JsVal.of_object()
+    cfg_both.set_str("mode", JsVal.of_str("both"))
+
+    var native_threw = throws_parse_config(cfg_native)
+    var ptc_threw = throws_parse_config(cfg_ptc)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("native_ok", JsVal.of_bool(!native_threw))
+    f2.set_str("ptc_ok", JsVal.of_bool(!ptc_threw))
+    f2.set_str("both_rejected", JsVal.of_bool(throws_parse_config(cfg_both)))
+    f2.set_str("empty_obj_rejected", JsVal.of_bool(throws_parse_config(JsVal.of_object())))
+    f2.set_str("missing_rejected", JsVal.of_bool(throws_parse_config(JsVal.of_undefined())))
+    emit(id, 2, "config_validation", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_scoped_isolation_ptc_and_native() void {
+    var id = "case_2_v02_scoped_isolation_ptc_and_native"
+    var ctx = make_host(true)
+    var coded = mount_row(ctx, "ptc", "coded")
+    var plain = mount_row(ctx, "native", "plain")
+
+    var coded_asm = await_p(assemble_for(ctx, scope_opts(gp(coded, "agent"))))
+    var plain_asm = await_p(assemble_for(ctx, scope_opts(gp(plain, "agent"))))
+    var coded_tools = tool_names_of(coded_asm.share())
+    var coded_sdk = find_section_text(coded_asm, "tools:sdk")
+    var rc_match = coded_tools.arr_len() == 1 && coded_tools.arr_get(0).as_str() == RUN_CODE_NAME
+
+    var f1 = JsVal.of_object()
+    f1.set_str("coded_tools", coded_tools)
+    f1.set_str("coded_has_sdk_echo", JsVal.of_bool(str_contains(coded_sdk, "echo")))
+    f1.set_str("coded_run_code_match", JsVal.of_bool(rc_match))
+    f1.set_str("plain_tools", tool_names_of(plain_asm.share()))
+    f1.set_str("plain_has_sdk", JsVal.of_bool(has_section(plain_asm, "tools:sdk")))
+    emit(id, 1, "scoped_assemblies", f1)
+
+    var host_asm = await_p(assemble_for(ctx, JsVal.of_object()))
+    var f2 = JsVal.of_object()
+    f2.set_str("host_tools", tool_names_of(host_asm.share()))
+    f2.set_str("host_has_sdk", JsVal.of_bool(has_section(host_asm, "tools:sdk")))
+    emit(id, 2, "host_assembly", f2)
+
+    var _dp = await_p(Fiber.from_ctx(ctx).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_dispose_unloads_selected_scope() void {
+    var id = "case_3_v03_dispose_unloads_selected_scope"
+    var ctx = make_host(true)
+    var mounted = mount_row(ctx, "ptc", "agent")
+    var agent = gp(mounted.share(), "agent")
+    var row = gp(mounted, "row")
+
+    var before = await_p(assemble_for(ctx, scope_opts(agent.share())))
+    var f1 = JsVal.of_object()
+    f1.set_str("tools", tool_names_of(before.share()))
+    f1.set_str("has_sdk", JsVal.of_bool(has_section(before, "tools:sdk")))
+    emit(id, 1, "before_dispose", f1)
+
+    var disp = gp(row.share(), "dispose")
+    var _d = await_p(call_0(disp, row))
+
+    var p_after = assemble_for(ctx, scope_opts(agent))
+    var rejected = false
+    var has_msg = false
+    if is_rejected(p_after.share()) {
+        rejected = true
+        var err = await_err(p_after)
+        has_msg = str_contains(gp(err, "message").as_str(), "selected tool executor is unavailable")
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("rejected", JsVal.of_bool(rejected))
+    f2.set_str("has_unavailable_msg", JsVal.of_bool(has_msg))
+    emit(id, 2, "after_dispose", f2)
+
+    var _dp = await_p(Fiber.from_ctx(ctx).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_waits_for_runtime_and_activates() void {
+    var id = "case_4_v04_waits_for_runtime_and_activates"
+    var ctx = make_host(false)
+    var mounted = mount_row(ctx, "ptc", "agent")
+    var agent = gp(mounted.share(), "agent")
+    var row = gp(mounted, "row")
+
+    var waiting = await_p(assemble_for(ctx, scope_opts(agent.share())))
+    var row_ctx = gp(row.share(), "ctx")
+    var get_fn = gp(row_ctx.share(), "get")
+    var rt_before = call_1(get_fn, row_ctx, JsVal.of_str("ptcRuntime"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("runtime_undefined", JsVal.of_bool(rt_before.tag() == TAG_UNDEFINED))
+    f1.set_str("tools", tool_names_of(waiting.share()))
+    f1.set_str("has_sdk", JsVal.of_bool(has_section(waiting, "tools:sdk")))
+    emit(id, 1, "waiting_for_runtime", f1)
+
+    var _rt_f = ctx.registry().plugin(js_stub_runtime_ctor(), JsVal.of_undefined())
+    drain_microtasks()
+
+    var row_ctx2 = gp(row.share(), "ctx")
+    var get_fn2 = gp(row_ctx2.share(), "get")
+    var rt_after = call_1(get_fn2, row_ctx2, JsVal.of_str("ptcRuntime"))
+    var active = await_p(assemble_for(ctx, scope_opts(agent)))
+    var active_sdk = find_section_text(active, "tools:sdk")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("runtime_defined", JsVal.of_bool(rt_after.tag() != TAG_UNDEFINED))
+    f2.set_str("tools", tool_names_of(active.share()))
+    f2.set_str("has_sdk_echo", JsVal.of_bool(str_contains(active_sdk, "echo")))
+    emit(id, 2, "after_runtime_arrives", f2)
+
+    var _dp = await_p(Fiber.from_ctx(ctx).dispose())
+    print("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1_v01_config_and_metadata()
+    case_2_v02_scoped_isolation_ptc_and_native()
+    case_3_v03_dispose_unloads_selected_scope()
+    case_4_v04_waits_for_runtime_and_activates()
+    print("ALL_SPEC_PASS|4")
+}
