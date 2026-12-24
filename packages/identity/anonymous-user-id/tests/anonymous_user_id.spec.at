@@ -1,0 +1,177 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-anonymous-user-id` (PLAN-105).
+
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.register_js_function
+use dsh_anonymous_user_id.index.ANONYMOUS_USER_ID_FILE_NAME
+use dsh_anonymous_user_id.index.anonymous_user_id_reset_all
+use dsh_anonymous_user_id.index.anonymous_user_id_set_default_env
+use dsh_anonymous_user_id.index.anonymous_user_id_vfs_block
+use dsh_anonymous_user_id.index.anonymous_user_id_vfs_exists
+use dsh_anonymous_user_id.index.anonymous_user_id_vfs_read
+use dsh_anonymous_user_id.index.anonymous_user_id_vfs_rm
+use dsh_anonymous_user_id.index.anonymous_user_id_vfs_write
+use dsh_anonymous_user_id.index.get_or_create_anonymous_user_id
+use dsh_anonymous_user_id.index.is_valid_uuid
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn env_with_home(home Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("DSH_HOME", JsVal.of_str(home))
+    return e
+}
+
+fn opts_with_home(home Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("env", env_with_home(home))
+    return o
+}
+
+fn cb_dispatch(op Str, st JsVal, _args List<JsVal>) JsVal {
+    if op == "plant_winner" {
+        var file = st.get_str("file").as_str()
+        var winner = st.get_str("winner").as_str()
+        anonymous_user_id_vfs_write(file, winner + "\n")
+        return JsVal.of_str("ffffffff-0000-4000-8000-000000000000")
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        return cb_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_fn(name Str, op Str, st JsVal) JsVal {
+    return register_js_function(name, 0, false, JsVal.of_undefined(), SpecCb { op: op, st: st })
+}
+
+fn case_1_v01_create_persist_and_nested_dir() void {
+    var id = "case_1_v01_create_persist_and_nested_dir"
+    anonymous_user_id_reset_all()
+    var h1 = "C:/mock-aui/home1"
+    var id1 = get_or_create_anonymous_user_id(opts_with_home(h1))
+    var raw1 = anonymous_user_id_vfs_read(h1 + "/" + ANONYMOUS_USER_ID_FILE_NAME).as_str()
+    var f1 = JsVal.of_object()
+    f1.set_str("file_name", JsVal.of_str(ANONYMOUS_USER_ID_FILE_NAME))
+    f1.set_str("id_valid", JsVal.of_bool(is_valid_uuid(id1.clone())))
+    f1.set_str("file_matches", JsVal.of_bool(raw1 == id1.clone() + "\n"))
+    emit(id, 1, "create_and_persist", f1)
+
+    var h2 = "C:/mock-aui/nested/sub/home2"
+    var id2 = get_or_create_anonymous_user_id(opts_with_home(h2))
+    var raw2 = anonymous_user_id_vfs_read(h2 + "/" + ANONYMOUS_USER_ID_FILE_NAME).as_str()
+    var f2 = JsVal.of_object()
+    f2.set_str("nested_valid", JsVal.of_bool(is_valid_uuid(id2.clone())))
+    f2.set_str("nested_matches", JsVal.of_bool(raw2 == id2.clone() + "\n"))
+    f2.set_str("distinct_homes", JsVal.of_bool(id1 != id2))
+    emit(id, 2, "nested_dir_and_distinct", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_read_existing_and_corrupt_overwrite() void {
+    var id = "case_2_v02_read_existing_and_corrupt_overwrite"
+    anonymous_user_id_reset_all()
+    var h1 = "C:/mock-aui/existing"
+    var existing = "01234567-89ab-4cde-8f01-23456789abcd"
+    anonymous_user_id_vfs_write(h1 + "/" + ANONYMOUS_USER_ID_FILE_NAME, "  " + existing.clone() + "\n\n")
+    var got1 = get_or_create_anonymous_user_id(opts_with_home(h1))
+    var f1 = JsVal.of_object()
+    f1.set_str("got", JsVal.of_str(got1.clone()))
+    f1.set_str("matched_existing", JsVal.of_bool(got1 == existing))
+    emit(id, 1, "read_existing_trimmed", f1)
+
+    var h2 = "C:/mock-aui/corrupt"
+    var file2 = h2 + "/" + ANONYMOUS_USER_ID_FILE_NAME
+    anonymous_user_id_vfs_write(file2.clone(), "not-a-uuid\n")
+    var got2 = get_or_create_anonymous_user_id(opts_with_home(h2))
+    var raw2 = anonymous_user_id_vfs_read(file2).as_str()
+    var f2 = JsVal.of_object()
+    f2.set_str("fresh_valid", JsVal.of_bool(is_valid_uuid(got2.clone())))
+    f2.set_str("overwrote_file", JsVal.of_bool(raw2 == got2 + "\n"))
+    emit(id, 2, "overwrite_corrupt", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_concurrent_winner_and_blocked_home() void {
+    var id = "case_3_v03_concurrent_winner_and_blocked_home"
+    anonymous_user_id_reset_all()
+    var h1 = "C:/mock-aui/race"
+    var file1 = h1 + "/" + ANONYMOUS_USER_ID_FILE_NAME
+    var winner = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    var st = JsVal.of_object()
+    st.set_str("file", JsVal.of_str(file1))
+    st.set_str("winner", JsVal.of_str(winner.clone()))
+    var opts = opts_with_home(h1)
+    opts.set_str("randomUUID", mk_fn("plant_winner", "plant_winner", st))
+    var got1 = get_or_create_anonymous_user_id(opts)
+    var f1 = JsVal.of_object()
+    f1.set_str("got", JsVal.of_str(got1.clone()))
+    f1.set_str("adopted_winner", JsVal.of_bool(got1 == winner))
+    emit(id, 1, "concurrent_wx_winner", f1)
+
+    var blocked = "C:/mock-aui/blocked"
+    anonymous_user_id_vfs_block(blocked.clone())
+    var got2 = get_or_create_anonymous_user_id(opts_with_home(blocked.clone()))
+    var f2 = JsVal.of_object()
+    f2.set_str("blocked_valid", JsVal.of_bool(is_valid_uuid(got2)))
+    f2.set_str("file_exists", JsVal.of_bool(anonymous_user_id_vfs_exists(blocked + "/" + ANONYMOUS_USER_ID_FILE_NAME)))
+    emit(id, 2, "blocked_home_best_effort", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_memoize_and_default_env() void {
+    var id = "case_4_v04_memoize_and_default_env"
+    anonymous_user_id_reset_all()
+    var h1 = "C:/mock-aui/memo"
+    var file1 = h1 + "/" + ANONYMOUS_USER_ID_FILE_NAME
+    var first = get_or_create_anonymous_user_id(opts_with_home(h1.clone()))
+    anonymous_user_id_vfs_rm(file1)
+    var second = get_or_create_anonymous_user_id(opts_with_home(h1))
+    var f1 = JsVal.of_object()
+    f1.set_str("valid", JsVal.of_bool(is_valid_uuid(first.clone())))
+    f1.set_str("memo_same_after_rm", JsVal.of_bool(first == second))
+    emit(id, 1, "deletion_proof_memo", f1)
+
+    var h2 = "C:/mock-aui/defenv"
+    anonymous_user_id_set_default_env(env_with_home(h2.clone()))
+    var def_id = get_or_create_anonymous_user_id(JsVal.of_undefined())
+    var raw = anonymous_user_id_vfs_read(h2 + "/" + ANONYMOUS_USER_ID_FILE_NAME).as_str()
+    var f2 = JsVal.of_object()
+    f2.set_str("default_env_valid", JsVal.of_bool(is_valid_uuid(def_id.clone())))
+    f2.set_str("persisted_in_default_env", JsVal.of_bool(raw == def_id + "\n"))
+    emit(id, 2, "default_env_fallback", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1_v01_create_persist_and_nested_dir()
+    case_2_v02_read_existing_and_corrupt_overwrite()
+    case_3_v03_concurrent_winner_and_blocked_home()
+    case_4_v04_memoize_and_default_env()
+    print("ALL_SPEC_PASS|4")
+}

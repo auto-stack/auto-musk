@@ -1,0 +1,308 @@
+// Pure Auto `@deepseek-ai/dsh-anonymous-user-id` mirrored from
+// `packages/identity/anonymous-user-id/src/index.ts`
+// (blob cc60fb580f9ffd76e04d4e181054c512f5e3c6f9) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Host `node:fs`, `node:crypto`, and `process.env` are abstracted through pure-Auto
+// injectable VFS/env seams (zero native bindings, documented in `index.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use home_paths.index.resolve_dsh_home
+use util_crypto.index.random_uuid
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+/// A harness-home-scoped anonymous user id (`AnonymousUserId`).
+pub type AnonymousUserId {
+    pub value Str
+}
+
+/// Ambient hooks for locating and generating the id (`AnonymousUserIdOptions`).
+pub type AnonymousUserIdOptions {
+    pub js_val JsVal
+}
+
+/// File inside the harness home storing the id (`ANONYMOUS_USER_ID_FILE_NAME`).
+pub const ANONYMOUS_USER_ID_FILE_NAME Str = ".anonymous-user-id"
+
+var _aui_memo_keys List<Str> = List<Str>.new()
+var _aui_memo_vals List<Str> = List<Str>.new()
+var _aui_vfs_keys List<Str> = List<Str>.new()
+var _aui_vfs_vals List<Str> = List<Str>.new()
+var _aui_vfs_blocked List<Str> = List<Str>.new()
+var _aui_default_env_box List<JsVal> = List<JsVal>.new()
+
+fn aui_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn aui_norm_path(p Str) Str {
+    var out = ""
+    var n = p.len()
+    var i = 0
+    while i < n {
+        var ch = p.slice(i, i + 1).to(Str)
+        if ch == "\\" {
+            out = out + "/"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    while out.len() > 1 && out.slice(out.len() - 1, out.len()).to(Str) == "/" {
+        out = out.slice(0, out.len() - 1).to(Str)
+    }
+    return out
+}
+
+fn aui_join(dir Str, name Str) Str {
+    var d = aui_norm_path(dir)
+    if d == "" { return name }
+    if d == "/" { return "/" + name }
+    return d + "/" + name
+}
+
+fn aui_starts_with(s Str, prefix Str) bool {
+    var np = prefix.len()
+    if s.len() < np { return false }
+    return s.slice(0, np).to(Str) == prefix
+}
+
+fn aui_list_find(list List<Str>, key Str) int {
+    var i = 0
+    while i < list.len() {
+        if list.get(i).clone() == key {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn aui_is_blocked(file_path Str) bool {
+    var norm = aui_norm_path(file_path)
+    var i = 0
+    while i < _aui_vfs_blocked.len() {
+        var b = _aui_vfs_blocked.get(i).clone()
+        if norm == b || aui_starts_with(norm.clone(), b + "/") {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn aui_is_ws_cp(u int) bool {
+    if u == 9 || u == 10 || u == 11 || u == 12 || u == 13 || u == 32 { return true }
+    if u == 160 || u == 5760 || u == 65279 || u == 8232 || u == 8233 || u == 8239 || u == 8287 || u == 12288 { return true }
+    return u >= 8192 && u <= 8202
+}
+
+fn aui_trim(s Str) Str {
+    var units = str_to_utf16(s.clone())
+    var n = units.len()
+    var lo = 0
+    while lo < n && aui_is_ws_cp(units.get(lo)) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && aui_is_ws_cp(units.get(hi - 1)) {
+        hi = hi - 1
+    }
+    if lo == 0 && hi == n {
+        return s
+    }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn aui_is_hex(ch Str) bool {
+    if ch == "0" || ch == "1" || ch == "2" || ch == "3" || ch == "4" || ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9" {
+        return true
+    }
+    if ch == "a" || ch == "b" || ch == "c" || ch == "d" || ch == "e" || ch == "f" {
+        return true
+    }
+    if ch == "A" || ch == "B" || ch == "C" || ch == "D" || ch == "E" || ch == "F" {
+        return true
+    }
+    return false
+}
+
+/// Validate `/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i`.
+pub fn is_valid_uuid(s Str) bool {
+    if s.len() != 36 {
+        return false
+    }
+    var i = 0
+    while i < 36 {
+        var ch = s.slice(i, i + 1).to(Str)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if ch != "-" { return false }
+        } else {
+            if !aui_is_hex(ch) { return false }
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Reset memo table, VFS contents, blocked paths, and default env seam.
+pub fn anonymous_user_id_reset_all() void {
+    _aui_memo_keys = List<Str>.new()
+    _aui_memo_vals = List<Str>.new()
+    _aui_vfs_keys = List<Str>.new()
+    _aui_vfs_vals = List<Str>.new()
+    _aui_vfs_blocked = List<Str>.new()
+    _aui_default_env_box = List<JsVal>.new()
+}
+
+/// Write a file directly into the pure-Auto VFS.
+pub fn anonymous_user_id_vfs_write(path Str, content Str) void {
+    var k = aui_norm_path(path)
+    var idx = aui_list_find(_aui_vfs_keys, k.clone())
+    if idx >= 0 {
+        _aui_vfs_vals.set(idx, content.clone())
+        return
+    }
+    _aui_vfs_keys.push(k.move)
+    _aui_vfs_vals.push(content.clone())
+}
+
+/// Read a file from the pure-Auto VFS (returns `undefined` if absent).
+pub fn anonymous_user_id_vfs_read(path Str) JsVal {
+    var k = aui_norm_path(path)
+    var idx = aui_list_find(_aui_vfs_keys, k)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_str(_aui_vfs_vals.get(idx).clone())
+}
+
+/// Return true if a file exists in the pure-Auto VFS.
+pub fn anonymous_user_id_vfs_exists(path Str) bool {
+    var k = aui_norm_path(path)
+    return aui_list_find(_aui_vfs_keys, k) >= 0
+}
+
+/// Remove a file from the pure-Auto VFS.
+pub fn anonymous_user_id_vfs_rm(path Str) void {
+    var k = aui_norm_path(path)
+    var idx = aui_list_find(_aui_vfs_keys, k)
+    if idx >= 0 {
+        var _rk = _aui_vfs_keys.remove(idx)
+        var _rv = _aui_vfs_vals.remove(idx)
+    }
+}
+
+/// Mark a path as blocked (simulating a file occupying a home dir or read-only home).
+pub fn anonymous_user_id_vfs_block(path Str) void {
+    var k = aui_norm_path(path)
+    if aui_list_find(_aui_vfs_blocked, k.clone()) < 0 {
+        _aui_vfs_blocked.push(k.move)
+    }
+}
+
+/// Configure the fallback environment object consulted when `options.env` is omitted.
+pub fn anonymous_user_id_set_default_env(env JsVal) void {
+    _aui_default_env_box = List<JsVal>.new()
+    if !is_nullable(env) && env.tag() == TAG_OBJECT {
+        _aui_default_env_box.push(env.move)
+    }
+}
+
+fn aui_read_persisted_id(file Str) Str {
+    var raw = anonymous_user_id_vfs_read(file)
+    if raw.tag() != TAG_STR {
+        return ""
+    }
+    var trimmed = aui_trim(raw.as_str())
+    if is_valid_uuid(trimmed.clone()) {
+        return trimmed
+    }
+    return ""
+}
+
+fn aui_try_write_wx(file Str, content Str) bool {
+    if aui_is_blocked(file.clone()) {
+        return false
+    }
+    if anonymous_user_id_vfs_exists(file.clone()) {
+        return false
+    }
+    anonymous_user_id_vfs_write(file, content)
+    return true
+}
+
+fn aui_try_overwrite(file Str, content Str) bool {
+    if aui_is_blocked(file.clone()) {
+        return false
+    }
+    anonymous_user_id_vfs_write(file, content)
+    return true
+}
+
+fn aui_default_env() JsVal {
+    if _aui_default_env_box.len() > 0 {
+        return _aui_default_env_box.get(0).share()
+    }
+    return JsVal.of_object()
+}
+
+/// Return the harness home's anonymous user id, creating and persisting one on first use
+/// (`getOrCreateAnonymousUserId`).
+pub fn get_or_create_anonymous_user_id(options JsVal) Str {
+    var env = JsVal.of_undefined()
+    var gen_fn = JsVal.of_undefined()
+    if !is_nullable(options) && options.tag() == TAG_OBJECT {
+        var opt_env = aui_gp(options.share(), "env")
+        if !is_nullable(opt_env) {
+            env = opt_env
+        }
+        var opt_gen = aui_gp(options, "randomUUID")
+        if opt_gen.tag() == TAG_FUNC {
+            gen_fn = opt_gen
+        }
+    }
+    if is_nullable(env.share()) {
+        env = aui_default_env()
+    }
+    var home = resolve_dsh_home(JsVal.of_undefined(), env)
+    var file = aui_join(home, ANONYMOUS_USER_ID_FILE_NAME)
+    var cached_idx = aui_list_find(_aui_memo_keys, file.clone())
+    if cached_idx >= 0 {
+        return _aui_memo_vals.get(cached_idx).clone()
+    }
+
+    var id = aui_read_persisted_id(file.clone())
+    if id == "" {
+        var created = ""
+        if gen_fn.tag() == TAG_FUNC {
+            created = proxy_apply(gen_fn, JsVal.of_undefined(), List<JsVal>.new()).as_str()
+        } else {
+            created = random_uuid()
+        }
+        var line = created.clone() + "\n"
+        var wx_ok = aui_try_write_wx(file.clone(), line.clone())
+        if wx_ok {
+            id = created
+        } else {
+            id = aui_read_persisted_id(file.clone())
+            if id == "" {
+                var _ov = aui_try_overwrite(file.clone(), line)
+                id = created
+            }
+        }
+    }
+    _aui_memo_keys.push(file.move)
+    _aui_memo_vals.push(id.clone())
+    return id
+}
