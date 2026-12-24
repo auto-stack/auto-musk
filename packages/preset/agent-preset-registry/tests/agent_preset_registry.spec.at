@@ -1,0 +1,736 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-agent-preset-registry` (PLAN-103).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use loader.index.Group
+use loader.index.Loader
+use dsh_scope.index.create_scope_js
+use dsh_session.index.SessionStore
+use dsh_session.index.session_id
+use dsh_session_projection.index.SessionProjectionRegistry
+use dsh_agent.index.AgentRegistry
+use dsh_agent_preset_registry.index.AgentPresetRegistry
+use dsh_agent_preset_registry.index.audit_rows
+use dsh_agent_preset_registry.index.leaked_services
+use dsh_agent_preset_registry.index.mount_preset
+use dsh_agent_preset_registry.index.mounted_composition_rows
+use dsh_agent_preset_registry.index.service_for_mount
+use dsh_agent_preset_registry.index.sym_async_dispose
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var nh = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > nh { return false }
+    var i = 0
+    while i + nn <= nh {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn str_starts_with(s Str, prefix Str) bool {
+    var np = prefix.len()
+    if s.len() < np { return false }
+    return s.slice(0, np).to(Str) == prefix
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_p(p JsVal) JsVal {
+    var guard = 0
+    while promise_state(p.share()) == 0 && guard < 200 {
+        drain_microtasks()
+        guard = guard + 1
+    }
+    if promise_state(p.share()) == 2 {
+        throw_js_val(promise_reason(p))
+        return JsVal.of_undefined()
+    }
+    return promise_value(p)
+}
+
+fn await_err(p JsVal) JsVal {
+    var guard = 0
+    while promise_state(p.share()) == 0 && guard < 200 {
+        drain_microtasks()
+        guard = guard + 1
+    }
+    var out = JsVal.of_object()
+    if promise_state(p.share()) == 2 {
+        out.set_str("rejected", JsVal.of_bool(true))
+        out.set_str("err", promise_reason(p))
+    } else {
+        out.set_str("rejected", JsVal.of_bool(false))
+        out.set_str("err", JsVal.of_undefined())
+    }
+    return out
+}
+
+fn err_code_of(err JsVal) JsVal {
+    var c = gp(err, "code")
+    if c.tag() == TAG_STR {
+        return c
+    }
+    return JsVal.of_null()
+}
+
+fn err_msg_of(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    var m = gp(err, "message")
+    if m.tag() == TAG_STR { return m.as_str() }
+    return ""
+}
+
+fn dispose_ctx(ctx_js JsVal) void {
+    var fib = gp(ctx_js, "fiber")
+    var d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    var _u = d
+}
+
+fn dispose_scope(scope JsVal) void {
+    var d = await_p(call_0(gp(scope.share(), "dispose"), scope))
+    var _u = d
+}
+
+fn mk_err_with_cause(msg Str, cause JsVal) JsVal {
+    var e = new_error_with_stack(msg, "")
+    e.set_str("cause", cause)
+    return e
+}
+
+fn mk_agg_err(msg Str, errs JsVal) JsVal {
+    var e = new_error_with_stack(msg, "")
+    e.set_str("name", JsVal.of_str("AggregateError"))
+    e.set_str("errors", errs)
+    return e
+}
+
+fn cb_dispatch(op Str, st JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "parent_apply" {
+        var owner = arg_at(args, 0)
+        var entry = gp(gp(owner.share(), "fiber"), "entry")
+        var prev_tree = gp(entry.share(), "subtree")
+        var prev_group = gp(entry.share(), "subgroup")
+        var scope = create_scope_js(owner, JsVal.of_object(), JsVal.of_undefined())
+        st.set_str("scope", scope.share())
+        var plugins = JsVal.of_array()
+        var row = JsVal.of_object()
+        row.set_str("id", JsVal.of_str("child"))
+        row.set_str("name", JsVal.of_str("missing"))
+        row.set_str("disabled", JsVal.of_bool(true))
+        plugins.arr_push(row)
+        var pctx = JsVal.of_object()
+        pctx.set_str("st", st)
+        pctx.set_str("entry", entry)
+        pctx.set_str("prev_tree", prev_tree)
+        pctx.set_str("prev_group", prev_group)
+        return promise_then(
+            mount_preset(gp(scope, "ctx"), "owned", plugins),
+            mk_fn("parent_after_mount", "parent_after_mount", pctx),
+            JsVal.of_undefined()
+        )
+    }
+    if op == "parent_after_mount" {
+        var mount = arg_at(args, 0)
+        var out_st = gp(st.share(), "st")
+        var entry = gp(st.share(), "entry")
+        var prev_tree = gp(st.share(), "prev_tree")
+        var prev_group = gp(st, "prev_group")
+        var tree = gp(mount, "tree")
+        var ents = call_0(gp(tree.share(), "entries"), tree.share())
+        var e0 = ents.arr_get(0)
+        out_st.set_str("entry_id", gp(e0, "id"))
+        var mrows = mounted_composition_rows(tree.share())
+        out_st.set_str("row_entry_id", gp(mrows.arr_get(0), "entryId"))
+        var cur_tree = gp(entry.share(), "subtree")
+        var cur_grp = gp(entry, "subgroup")
+        var kt = (cur_tree.tag() == TAG_UNDEFINED && prev_tree.tag() == TAG_UNDEFINED) || cur_tree.same_ref(prev_tree)
+        var kg = (cur_grp.tag() == TAG_UNDEFINED && prev_group.tag() == TAG_UNDEFINED) || cur_grp.same_ref(prev_group)
+        out_st.set_str("kept_subtree", JsVal.of_bool(kt))
+        out_st.set_str("kept_subgroup", JsVal.of_bool(kg))
+        var root_g = gp(tree.share(), "root")
+        var r0 = gp(root_g.share(), "data").arr_get(0)
+        var ch = JsVal.of_object()
+        ch.set_str("id", JsVal.of_str("child"))
+        ch.set_str("group", root_g)
+        ch.set_str("legacy", r0.share())
+        ch.set_str("options", r0)
+        var _c = call_1(gp(tree.share(), "commit"), tree, ch)
+        return JsVal.of_undefined()
+    }
+    if op == "str_fail" {
+        throw_js_val(JsVal.of_str("string rejection"))
+        return JsVal.of_undefined()
+    }
+    if op == "agg_fail" {
+        var inner_errs = JsVal.of_array()
+        inner_errs.arr_push(JsVal.of_str("nested member"))
+        var inner_agg = mk_agg_err("nested aggregate", inner_errs)
+        var outer_errs = JsVal.of_array()
+        outer_errs.arr_push(new_error_with_stack("first member", ""))
+        outer_errs.arr_push(mk_err_with_cause("wrapped member", inner_agg))
+        throw_js_val(mk_agg_err("aggregate rejection", outer_errs))
+        return JsVal.of_undefined()
+    }
+    if op == "leaker_apply" {
+        var owner = arg_at(args, 0)
+        var _d = call_2(gp(owner.share(), "provide"), owner, JsVal.of_str("leakedSvc"), JsVal.of_str("bad"))
+        return JsVal.of_undefined()
+    }
+    if op == "iso_apply" {
+        var owner = arg_at(args, 0)
+        var iso_ctx = call_2(gp(owner.share(), "isolate"), owner, JsVal.of_str("isoSvc"), JsVal.of_symbol(JsSymbol.unique("iso")))
+        var _d = call_2(gp(iso_ctx.share(), "provide"), iso_ctx, JsVal.of_str("isoSvc"), JsVal.of_str("iso-val"))
+        return JsVal.of_undefined()
+    }
+    if op == "leak_iso_apply" {
+        var owner = arg_at(args, 0)
+        var leak_scope = create_scope_js(owner.share(), JsVal.of_object(), JsVal.of_undefined())
+        st.set_str("owner", owner)
+        st.set_str("leak_scope", leak_scope.share())
+        var mp = mount_preset(gp(leak_scope, "ctx"), "leaky", arr_of_1(mk_row("lk", "cordis:leaker", JsVal.of_undefined())))
+        return promise_then(mp, mk_fn("li_leak_ok", "li_leak_ok", st.share()), mk_fn("li_leak_err", "li_leak_err", st))
+    }
+    if op == "li_leak_ok" {
+        st.set_str("leak_rejected", JsVal.of_bool(false))
+        st.set_str("leak_has_msg", JsVal.of_bool(false))
+        return li_start_iso(st)
+    }
+    if op == "li_leak_err" {
+        var err = arg_at(args, 0)
+        st.set_str("leak_rejected", JsVal.of_bool(true))
+        st.set_str("leak_has_msg", JsVal.of_bool(str_contains(err_msg_of(err), "Preset services require isolate realms: leakedSvc")))
+        return li_start_iso(st)
+    }
+    if op == "li_iso_ok" {
+        var iso_mount = arg_at(args, 0)
+        var root_ctx = gp(st.share(), "root_ctx")
+        st.set_str("iso_leaked", leaked_services(root_ctx.share(), gp(iso_mount.share(), "fiber")))
+        st.set_str("iso_svc_value", service_for_mount(root_ctx, iso_mount, "isoSvc"))
+        return JsVal.of_undefined()
+    }
+    if op == "on_tools_change" {
+        var n = gp(st.share(), "count").as_int() + 1
+        st.set_str("count", JsVal.of_int(n))
+        if n == 1 {
+            throw_js_val(new_error_with_stack("observer boom", ""))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_preset_selected" {
+        var ev = JsVal.of_object()
+        ev.set_str("sid", arg_at(args, 0))
+        ev.set_str("preset", arg_at(args, 1))
+        st.arr_push(ev)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        return cb_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_fn(name Str, op Str, st JsVal) JsVal {
+    return register_js_function(name, 0, false, JsVal.of_undefined(), SpecCb { op: op, st: st })
+}
+
+fn li_start_iso(st JsVal) JsVal {
+    var owner = gp(st.share(), "owner")
+    var iso_scope = create_scope_js(owner, JsVal.of_object(), JsVal.of_undefined())
+    st.set_str("iso_scope", iso_scope.share())
+    var mp = mount_preset(gp(iso_scope, "ctx"), "iso", arr_of_1(mk_row("ip", "cordis:isoProv", JsVal.of_undefined())))
+    return promise_then(mp, mk_fn("li_iso_ok", "li_iso_ok", st), JsVal.of_undefined())
+}
+
+fn mk_plugin(op Str, st JsVal, inj JsVal) JsVal {
+    var p = JsVal.of_object()
+    if inj.tag() != TAG_UNDEFINED {
+        p.set_str("inject", inj)
+    }
+    p.set_str("apply", mk_fn(op.clone(), op, st))
+    return p
+}
+
+fn setup_harness(default_id Str, has_selected bool, selected_default Str) JsVal {
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var rid = gp(gp(ctx_js.share(), "reflect"), "_root_id").as_int()
+    var _lp = call_2(gp(ctx_js.share(), "plugin"), ctx_js.share(), Loader.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var ldr = gp(ctx_js.share(), "loader")
+    var bi = gp(ldr, "builtins")
+    bi.set_str("group", Group.ctor())
+    bi.set_str("contrib", mk_plugin("noop", JsVal.of_undefined(), JsVal.of_undefined()))
+    bi.set_str("contribB", mk_plugin("noop", JsVal.of_undefined(), JsVal.of_undefined()))
+
+    var _ss = SessionStore.create(Context { js_val: ctx_js.share(), root_id: rid })
+    var _sp = SessionProjectionRegistry.create(Context { js_val: ctx_js.share(), root_id: rid })
+    var _ag = call_1(gp(ctx_js.share(), "plugin"), ctx_js.share(), AgentRegistry.plugin())
+
+    var cfg = JsVal.of_object()
+    cfg.set_str("default", JsVal.of_str(default_id))
+    if has_selected {
+        cfg.set_str("selectedDefault", JsVal.of_str(selected_default))
+    }
+    var _ap = call_2(gp(ctx_js.share(), "plugin"), ctx_js.share(), AgentPresetRegistry.ctor_js(), cfg)
+    drain_microtasks()
+    return ctx_js
+}
+
+fn mk_row(eid Str, name Str, disabled JsVal) JsVal {
+    var r = JsVal.of_object()
+    if eid != "" {
+        r.set_str("id", JsVal.of_str(eid))
+    }
+    r.set_str("name", JsVal.of_str(name))
+    if disabled.tag() != TAG_UNDEFINED {
+        r.set_str("disabled", disabled)
+    }
+    return r
+}
+
+fn mk_def(id Str, plugins JsVal) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("id", JsVal.of_str(id))
+    d.set_str("plugins", plugins)
+    return d
+}
+
+fn arr_of_1(a JsVal) JsVal {
+    var o = JsVal.of_array()
+    o.arr_push(a)
+    return o
+}
+
+fn case_1_v01_mount_audit_and_leaked_services() void {
+    var id = "case_1_v01_mount_audit_and_leaked_services"
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var _lp = call_2(gp(ctx_js.share(), "plugin"), ctx_js.share(), Loader.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var ldr = gp(ctx_js.share(), "loader")
+    var bi = gp(ldr.share(), "builtins")
+    bi.set_str("group", Group.ctor())
+
+    var ures = await_err(mount_preset(ctx_js.share(), "unscoped", JsVal.of_array()))
+    var unscoped_rej = is_truthy(gp(ures.share(), "rejected"))
+    var unscoped_has = str_contains(err_msg_of(gp(ures, "err")), "requires a scope")
+
+    var pst = JsVal.of_object()
+    bi.set_str("parent", mk_plugin("parent_apply", pst.share(), arr_of_1(JsVal.of_str("loader"))))
+    var lroot = gp(ldr.share(), "root")
+    var _u1 = await_p(call_1(gp(lroot.share(), "update"), lroot, arr_of_1(mk_row("parent", "cordis:parent", JsVal.of_undefined()))))
+    var _la = await_p(call_0(gp(ldr.share(), "await"), ldr))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("unscoped_rejected", JsVal.of_bool(unscoped_rej))
+    f1.set_str("unscoped_has_msg", JsVal.of_bool(unscoped_has))
+    f1.set_str("entry_id", gp(pst.share(), "entry_id"))
+    f1.set_str("row_entry_id", gp(pst.share(), "row_entry_id"))
+    f1.set_str("kept_subtree", gp(pst.share(), "kept_subtree"))
+    f1.set_str("kept_subgroup", gp(pst.share(), "kept_subgroup"))
+    emit(id, 1, "unscoped_and_owner_preserve", f1)
+    dispose_scope(gp(pst, "scope"))
+
+    var ctx2 = Context.new()
+    var ctx2_js = ctx2.js_val.share()
+    var _lp2 = call_2(gp(ctx2_js.share(), "plugin"), ctx2_js.share(), Loader.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    var ldr2 = gp(ctx2_js.share(), "loader")
+    var bi2 = gp(ldr2.share(), "builtins")
+    bi2.set_str("stringFailure", mk_fn("stringFailure", "str_fail", JsVal.of_undefined()))
+    bi2.set_str("aggregateFailure", mk_fn("aggregateFailure", "agg_fail", JsVal.of_undefined()))
+    bi2.set_str("waiting", mk_plugin("noop", JsVal.of_undefined(), arr_of_1(JsVal.of_str("unavailableForAudit"))))
+    bi2.set_str("leaker", mk_plugin("leaker_apply", JsVal.of_undefined(), JsVal.of_undefined()))
+    bi2.set_str("isoProv", mk_plugin("iso_apply", JsVal.of_undefined(), JsVal.of_undefined()))
+
+    var rows2 = JsVal.of_array()
+    rows2.arr_push(mk_row("missing", "cordis:missingBuiltin", JsVal.of_undefined()))
+    rows2.arr_push(mk_row("disabled", "cordis:missingBuiltin", JsVal.of_bool(true)))
+    rows2.arr_push(mk_row("string", "cordis:stringFailure", JsVal.of_undefined()))
+    rows2.arr_push(mk_row("aggregate", "cordis:aggregateFailure", JsVal.of_undefined()))
+    rows2.arr_push(mk_row("waiting", "cordis:waiting", JsVal.of_undefined()))
+    var lroot2 = gp(ldr2, "root")
+    var _u2 = await_p(call_1(gp(lroot2.share(), "update"), lroot2.share(), rows2))
+    var audit = await_p(audit_rows(gp(lroot2, "tree")))
+
+    var li_st = JsVal.of_object()
+    li_st.set_str("root_ctx", ctx2_js.share())
+    var li_fib = call_1(gp(ctx2_js.share(), "plugin"), ctx2_js.share(), mk_plugin("leak_iso_apply", li_st.share(), arr_of_1(JsVal.of_str("loader"))))
+    var _li_aw = await_p(call_0(gp(li_fib.share(), "await"), li_fib))
+    dispose_scope(gp(li_st.share(), "leak_scope"))
+    dispose_scope(gp(li_st.share(), "iso_scope"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("failed", gp(audit.share(), "failed"))
+    f2.set_str("pending", gp(audit, "pending"))
+    f2.set_str("leak_rejected", gp(li_st.share(), "leak_rejected"))
+    f2.set_str("leak_has_msg", gp(li_st.share(), "leak_has_msg"))
+    f2.set_str("iso_leaked", gp(li_st.share(), "iso_leaked"))
+    f2.set_str("iso_svc_value", gp(li_st, "iso_svc_value"))
+    emit(id, 2, "audit_and_leaked_services", f2)
+    dispose_ctx(ctx_js)
+    dispose_ctx(ctx2_js)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_register_roster_and_read_document() void {
+    var id = "case_2_v02_register_roster_and_read_document"
+    var ctx_ov = setup_harness("standard", true, "override")
+    var ov_def_id = gp(gp(ctx_ov.share(), "agentPresets"), "defaultId")
+    dispose_ctx(ctx_ov)
+
+    var ctx = setup_harness("standard", false, "")
+    var reg = gp(ctx.share(), "agentPresets")
+
+    var er = await_err(call_1(gp(reg.share(), "register"), reg.share(), mk_def("   ", JsVal.of_array())))
+    var _rb = await_p(call_1(gp(reg.share(), "register"), reg.share(), mk_def("broken", arr_of_1(mk_row("", "missing-preset-plugin-for-test", JsVal.of_undefined())))))
+
+    var dstd = mk_def("standard", arr_of_1(mk_row("c", "cordis:contrib", JsVal.of_undefined())))
+    dstd.set_str("name", JsVal.of_str("Standard"))
+    dstd.set_str("description", JsVal.of_str("General"))
+    dstd.set_str("order", JsVal.of_int(2))
+    var _rs = await_p(call_1(gp(reg.share(), "register"), reg.share(), dstd))
+
+    var demp = mk_def("empty", arr_of_1(mk_row("off", "missing", JsVal.of_bool(true))))
+    demp.set_str("order", JsVal.of_int(1))
+    var _re = await_p(call_1(gp(reg.share(), "register"), reg.share(), demp))
+
+    var dr = await_err(call_1(gp(reg.share(), "register"), reg.share(), mk_def("standard", JsVal.of_array())))
+
+    var listed = await_p(call_0(gp(reg.share(), "list"), reg.share()))
+    var list_ids = JsVal.of_array()
+    var li = 0
+    while li < listed.arr_len() {
+        list_ids.arr_push(gp(listed.arr_get(li), "id"))
+        li = li + 1
+    }
+    var res_def = await_p(call_0(gp(reg.share(), "resolve"), reg.share()))
+    var res_br = await_p(call_1(gp(reg.share(), "resolve"), reg.share(), JsVal.of_str("broken")))
+    var br_v = gp(res_br, "broken")
+    var roster = await_p(call_0(gp(reg.share(), "remoteExportList"), reg.share()))
+    var presets = gp(roster, "presets")
+    var roster_defs = JsVal.of_array()
+    var ri = 0
+    while ri < presets.arr_len() {
+        var r = presets.arr_get(ri)
+        var rec = JsVal.of_object()
+        rec.set_str("id", gp(r.share(), "id"))
+        rec.set_str("isDefault", gp(r, "isDefault"))
+        roster_defs.arr_push(rec)
+        ri = ri + 1
+    }
+    var res_abs = await_err(call_1(gp(reg.share(), "resolve"), reg.share(), JsVal.of_str("absent")))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("default_override_id", ov_def_id)
+    f1.set_str("default_id", gp(reg.share(), "defaultId"))
+    f1.set_str("empty_rejected", gp(er.share(), "rejected"))
+    f1.set_str("empty_has_msg", JsVal.of_bool(err_msg_of(gp(er, "err")) == "Preset id must not be empty"))
+    f1.set_str("dup_rejected", gp(dr.share(), "rejected"))
+    f1.set_str("dup_has_msg", JsVal.of_bool(err_msg_of(gp(dr, "err")) == "Duplicate agent preset: standard"))
+    f1.set_str("list_ids", list_ids)
+    f1.set_str("resolve_default", res_def)
+    f1.set_str("resolve_broken_has_flag", JsVal.of_bool(br_v.tag() == TAG_STR && br_v.as_str().len() > 0))
+    f1.set_str("roster_defaults", roster_defs)
+    f1.set_str("resolve_absent_code", err_code_of(gp(res_abs, "err")))
+    emit(id, 1, "default_id_and_register_validation", f1)
+
+    var jexpr = JsVal.of_object()
+    jexpr.set_str("__jsExpr", JsVal.of_str("process.platform !== 'win32'"))
+    var ddoc = mk_def("doc_test", arr_of_1(mk_row("windows-only", "missing", jexpr)))
+    ddoc.set_str("name", JsVal.of_str("Doc"))
+    ddoc.set_str("description", JsVal.of_str("Desc"))
+    var _rd = await_p(call_1(gp(reg.share(), "register"), reg.share(), ddoc))
+    var doc = await_p(call_1(gp(reg.share(), "readDocument"), reg.share(), JsVal.of_str("doc_test")))
+    var dcontent = gp(doc.share(), "content").as_str()
+    var rd_abs = await_err(call_1(gp(reg.share(), "readDocument"), reg.share(), JsVal.of_str("absent")))
+    var inv = await_p(call_0(gp(reg.share(), "compositionInventory"), reg))
+    var inv_sum = JsVal.of_array()
+    var ii = 0
+    while ii < inv.arr_len() {
+        var r = inv.arr_get(ii)
+        var srec = JsVal.of_object()
+        srec.set_str("id", gp(r.share(), "id"))
+        srec.set_str("isDefault", gp(r.share(), "isDefault"))
+        srec.set_str("has_broken", JsVal.of_bool(gp(r.share(), "broken").tag() == TAG_STR))
+        srec.set_str("rows", gp(r, "rows"))
+        inv_sum.arr_push(srec)
+        ii = ii + 1
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("doc_preset", gp(doc.share(), "agentPreset"))
+    f2.set_str("doc_name", gp(doc.share(), "name"))
+    f2.set_str("doc_desc", gp(doc, "description"))
+    f2.set_str("doc_has_js_expr_key", JsVal.of_bool(str_contains(dcontent.clone(), "__jsExpr")))
+    f2.set_str("doc_has_js_tag", JsVal.of_bool(str_contains(dcontent.clone(), "disabled: !!js process.platform !== 'win32'")))
+    f2.set_str("doc_starts_ok", JsVal.of_bool(str_starts_with(dcontent, "- id: windows-only\n  name: missing\n")))
+    f2.set_str("read_absent_code", err_code_of(gp(rd_abs, "err")))
+    f2.set_str("inv_summary", inv_sum)
+    emit(id, 2, "read_document_and_inventory", f2)
+    dispose_ctx(ctx)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_retain_rebind_compose_from_and_acquire_scope() void {
+    var id = "case_3_v03_retain_rebind_compose_from_and_acquire_scope"
+    var ctx = setup_harness("standard", false, "")
+    var reg = gp(ctx.share(), "agentPresets")
+
+    var unreg1 = await_p(call_1(gp(reg.share(), "register"), reg.share(), mk_def("standard", arr_of_1(mk_row("c1", "cordis:contrib", JsVal.of_undefined())))))
+    var scope1 = create_scope_js(ctx.share(), JsVal.of_object(), JsVal.of_undefined())
+    var m1 = await_p(call_1(gp(reg.share(), "mount"), reg.share(), gp(scope1.share(), "ctx")))
+    var lease1 = await_p(call_1(gp(reg.share(), "acquireScope"), reg.share(), JsVal.of_str("standard")))
+    var key1 = gp(lease1.share(), "key")
+
+    var _d1 = await_p(call_0(unreg1, JsVal.of_undefined()))
+    var unreg2 = await_p(call_1(gp(reg.share(), "register"), reg.share(), mk_def("standard", arr_of_1(mk_row("c2", "cordis:contribB", JsVal.of_undefined())))))
+    var lease2 = await_p(call_1(gp(reg.share(), "acquireScope"), reg.share(), JsVal.of_str("standard")))
+    var key_same = gp(lease2.share(), "key").same_ref(key1)
+    var key_diff = !key_same
+    var count_after_replace = call_0(gp(reg.share(), "inspectCompositions"), reg.share()).arr_len()
+
+    var child = create_scope_js(ctx.share(), JsVal.of_object(), JsVal.of_undefined())
+    var inherited = call_2(gp(reg.share(), "composeFrom"), reg.share(), gp(child.share(), "ctx"), gp(scope1.share(), "ctx"))
+
+    var dup_child = false
+    try {
+        var _x = call_2(gp(reg.share(), "composeFrom"), reg.share(), gp(child.share(), "ctx"), gp(scope1.share(), "ctx"))
+    } catch m {
+        dup_child = err_msg_of(take_thrown_val(m)) == "Child already joined a preset"
+    }
+    var unscoped_child = false
+    try {
+        var _x2 = call_2(gp(reg.share(), "composeFrom"), reg.share(), ctx.share(), gp(scope1.share(), "ctx"))
+    } catch m {
+        unscoped_child = err_msg_of(take_thrown_val(m)) == "Child preset binding requires a scope"
+    }
+
+    dispose_scope(scope1)
+    var count_after_parent = call_0(gp(reg.share(), "inspectCompositions"), reg.share()).arr_len()
+    dispose_scope(child)
+    var ad_key = JsKey.sym(sym_async_dispose())
+    var _ld1a = await_p(call_0(proxy_get(lease1.share(), ad_key.clone_key(), lease1.share()), lease1.share()))
+    var _ld1b = await_p(call_0(proxy_get(lease1.share(), ad_key.clone_key(), lease1.share()), lease1))
+    var count_after_cl1 = call_0(gp(reg.share(), "inspectCompositions"), reg.share()).arr_len()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("mounted_id", gp(m1, "id"))
+    f1.set_str("key_diff", JsVal.of_bool(key_diff))
+    f1.set_str("count_after_replace", JsVal.of_int(count_after_replace))
+    f1.set_str("inherited", inherited)
+    f1.set_str("dup_child_threw", JsVal.of_bool(dup_child))
+    f1.set_str("unscoped_child_threw", JsVal.of_bool(unscoped_child))
+    f1.set_str("count_after_parent_dispose", JsVal.of_int(count_after_parent))
+    f1.set_str("count_after_child_and_lease1", JsVal.of_int(count_after_cl1))
+    emit(id, 1, "mount_replace_retain_and_compose_from", f1)
+
+    var _rm = await_p(call_1(gp(reg.share(), "register"), reg.share(), mk_def("minimal", arr_of_1(mk_row("m", "cordis:contrib", JsVal.of_undefined())))))
+    var tc_st = JsVal.of_object()
+    tc_st.set_str("count", JsVal.of_int(0))
+    var _on = call_2(gp(ctx.share(), "on"), ctx.share(), JsVal.of_str("tools/change"), mk_fn("tc", "on_tools_change", tc_st.share()))
+    var scope2 = create_scope_js(ctx.share(), JsVal.of_object(), JsVal.of_undefined())
+    var _m2 = await_p(call_2(gp(reg.share(), "mount"), reg.share(), gp(scope2.share(), "ctx"), JsVal.of_str("standard")))
+    var rec = await_p(call_2(gp(reg.share(), "recompose"), reg.share(), gp(scope2.share(), "ctx"), JsVal.of_str("minimal")))
+    var root_insp = call_1(gp(reg.share(), "inspectCompositions"), reg.share(), ctx.share())
+    var s2_insp_raw = call_1(gp(reg.share(), "inspectCompositions"), reg.share(), gp(scope2.share(), "ctx"))
+    var s2_insp = JsVal.of_array()
+    var si = 0
+    while si < s2_insp_raw.arr_len() {
+        s2_insp.arr_push(gp(s2_insp_raw.arr_get(si), "id"))
+        si = si + 1
+    }
+    var pf_child = create_scope_js(ctx.share(), JsVal.of_object(), JsVal.of_undefined())
+    var pf = call_2(gp(reg.share(), "composeFrom"), reg.share(), gp(pf_child, "ctx"), ctx.share())
+    var _ld2 = await_p(call_0(proxy_get(lease2.share(), ad_key, lease2.share()), lease2))
+    var _d2 = await_p(call_0(unreg2, JsVal.of_undefined()))
+    var count_final = call_0(gp(reg.share(), "inspectCompositions"), reg.share()).arr_len()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("recomposed_id", gp(rec, "id"))
+    f2.set_str("composed_preset", call_1(gp(reg.share(), "composedPreset"), reg, gp(scope2.share(), "ctx")))
+    f2.set_str("tools_change_count", gp(tc_st, "count"))
+    f2.set_str("root_inspect_len", JsVal.of_int(root_insp.arr_len()))
+    f2.set_str("scope2_inspect", s2_insp)
+    f2.set_str("preset_free_is_undef", JsVal.of_bool(pf.tag() == TAG_UNDEFINED))
+    f2.set_str("count_final", JsVal.of_int(count_final))
+    emit(id, 2, "recompose_tools_change_and_lease_dispose", f2)
+    dispose_scope(scope2)
+    dispose_ctx(ctx)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_select_serialization_and_turn_lock() void {
+    var id = "case_4_v04_select_serialization_and_turn_lock"
+    var ctx = setup_harness("standard", false, "")
+    var reg = gp(ctx.share(), "agentPresets")
+    var _rs = await_p(call_1(gp(reg.share(), "register"), reg.share(), mk_def("standard", arr_of_1(mk_row("s", "cordis:contrib", JsVal.of_undefined())))))
+    var unreg_min1 = await_p(call_1(gp(reg.share(), "register"), reg.share(), mk_def("minimal", arr_of_1(mk_row("m1", "cordis:contrib", JsVal.of_undefined())))))
+    var _rb = await_p(call_1(gp(reg.share(), "register"), reg.share(), mk_def("broken", arr_of_1(mk_row("b", "missing-plugin-broken", JsVal.of_undefined())))))
+
+    var events = JsVal.of_array()
+    var _on = call_2(gp(ctx.share(), "on"), ctx.share(), JsVal.of_str("agent-preset/selected"), mk_fn("ev", "on_preset_selected", events.share()))
+
+    var sessions = gp(ctx.share(), "sessions")
+    var session = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str(session_id("s1")))
+    var agent_scope = create_scope_js(ctx.share(), JsVal.of_object(), JsVal.of_undefined())
+    var agent = JsVal.of_object()
+    agent.set_str("id", JsVal.of_str("s1"))
+    agent.set_str("session", session.share())
+    agent.set_str("ctx", gp(agent_scope.share(), "ctx"))
+    var _m = await_p(call_2(gp(reg.share(), "mount"), reg.share(), gp(agent_scope.share(), "ctx"), JsVal.of_str("standard")))
+
+    var sel1 = await_p(call_2(gp(reg.share(), "select"), reg.share(), agent.share(), JsVal.of_str("minimal")))
+    var c1 = events.arr_len()
+    var sel2 = await_p(call_2(gp(reg.share(), "select"), reg.share(), agent.share(), JsVal.of_str("minimal")))
+    var c2 = events.arr_len()
+    var _dm = await_p(call_0(unreg_min1, JsVal.of_undefined()))
+    var _rm2 = await_p(call_1(gp(reg.share(), "register"), reg.share(), mk_def("minimal", arr_of_1(mk_row("m2", "cordis:contribB", JsVal.of_undefined())))))
+    var sel3 = await_p(call_2(gp(reg.share(), "select"), reg.share(), agent.share(), JsVal.of_str("minimal")))
+    var c3 = events.arr_len()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("sel1", sel1)
+    f1.set_str("sel2", sel2)
+    f1.set_str("sel3", sel3)
+    f1.set_str("session_preset", call_1(gp(reg.share(), "presetForSession"), reg.share(), session.share()))
+    f1.set_str("count_after_1", JsVal.of_int(c1))
+    f1.set_str("count_after_repeat", JsVal.of_int(c2))
+    f1.set_str("count_after_replace", JsVal.of_int(c3))
+    f1.set_str("last_event", events.arr_get(events.arr_len() - 1))
+    emit(id, 1, "select_blank_idempotent_and_event", f1)
+
+    var p_br = call_2(gp(reg.share(), "select"), reg.share(), agent.share(), JsVal.of_str("broken"))
+    var p_st = call_2(gp(reg.share(), "select"), reg.share(), agent.share(), JsVal.of_str("standard"))
+    var r0 = await_err(p_br)
+    var s0_status = JsVal.of_str("fulfilled")
+    var first_code = JsVal.of_null()
+    if is_truthy(gp(r0.share(), "rejected")) {
+        s0_status = JsVal.of_str("rejected")
+        first_code = err_code_of(gp(r0, "err"))
+    }
+    var r1 = await_err(p_st.share())
+    var s1_status = JsVal.of_str("fulfilled")
+    var second_val = JsVal.of_null()
+    if is_truthy(gp(r1, "rejected")) {
+        s1_status = JsVal.of_str("rejected")
+    } else {
+        second_val = promise_value(p_st)
+    }
+
+    var td = JsVal.of_object()
+    td.set_str("turn", JsVal.of_int(1))
+    var _ap = call_2(gp(session.share(), "append"), session.share(), JsVal.of_str("turn/start"), td)
+    var lck = await_err(call_2(gp(reg.share(), "select"), reg.share(), agent, JsVal.of_str("minimal")))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("first_status", s0_status)
+    f2.set_str("first_code", first_code)
+    f2.set_str("second_status", s1_status)
+    f2.set_str("second_val", second_val)
+    f2.set_str("composed_after", call_1(gp(reg.share(), "composedPreset"), reg.share(), gp(agent_scope.share(), "ctx")))
+    f2.set_str("session_after", call_1(gp(reg.share(), "presetForSession"), reg, session))
+    f2.set_str("locked_code", err_code_of(gp(lck.share(), "err")))
+    f2.set_str("locked_msg", JsVal.of_str(err_msg_of(gp(lck, "err"))))
+    emit(id, 2, "concurrent_select_recovery_and_locked", f2)
+    dispose_scope(agent_scope)
+    dispose_ctx(ctx)
+    print("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1_v01_mount_audit_and_leaked_services()
+    case_2_v02_register_roster_and_read_document()
+    case_3_v03_retain_rebind_compose_from_and_acquire_scope()
+    case_4_v04_select_serialization_and_turn_lock()
+    print("ALL_SPEC_PASS|4")
+}

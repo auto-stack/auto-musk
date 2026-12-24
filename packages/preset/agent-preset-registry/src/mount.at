@@ -1,0 +1,647 @@
+// Pure Auto `@deepseek-ai/dsh-agent-preset-registry/mount` mirrored from
+// `packages/preset/agent-preset-registry/src/mount.ts`
+// (blob 32c36a5e39c527d7ddaf5097b0bde3496a1d8aa9) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_isolate
+use cordis.index.sym_iterator
+use cordis.index.take_thrown_val
+use loader.index.EntryTree
+use app_boot.index.prepare_profile_entries
+use dsh_scope.index.scope_of
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_SYMBOL int = 8
+const TAG_FROZEN_ARRAY int = 9
+const KEY_SYM int = 1
+const FN_REGULAR int = 0
+
+/// One live revision shared by Agents and scoped readers (`PresetMount`).
+pub type PresetMount {
+    pub js_val JsVal
+}
+
+/// Rows that did not reach a usable state, each rendered as one diagnostic line (`RowAudit`).
+pub type RowAudit {
+    pub js_val JsVal
+}
+
+fn mt_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn mt_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn mt_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn mt_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn mt_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn mt_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn mt_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn mt_sym_matches_key(sym_val JsVal, k JsKey) bool {
+    if sym_val.tag() != TAG_SYMBOL || k.kind != KEY_SYM {
+        return false
+    }
+    var s = sym_val.as_sym()
+    if s.is_global || k.sym_global {
+        return s.is_global && k.sym_global && s.global_key == k.sym_gkey
+    }
+    return s.id == k.sym_id
+}
+
+fn mt_str_cmp(a Str, b Str) int {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var na = ua.len()
+    var nb = ub.len()
+    var n = na
+    if nb < n { n = nb }
+    var i = 0
+    while i < n {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        i = i + 1
+    }
+    if na < nb { return -1 }
+    if na > nb { return 1 }
+    return 0
+}
+
+fn mt_sort_str_arr(arr JsVal) void {
+    var n = arr.arr_len()
+    var i = 1
+    while i < n {
+        var cur = arr.arr_get(i)
+        var cs = cur.as_str()
+        var j = i - 1
+        while j >= 0 && mt_str_cmp(arr.arr_get(j).as_str(), cs.clone()) > 0 {
+            arr.arr_set(j + 1, arr.arr_get(j))
+            j = j - 1
+        }
+        arr.arr_set(j + 1, cur)
+        i = i + 1
+    }
+}
+
+fn mt_join(arr JsVal, sep Str) Str {
+    var n = arr.arr_len()
+    var out = ""
+    var i = 0
+    while i < n {
+        if i > 0 { out = out + sep.clone() }
+        out = out + arr.arr_get(i).as_str()
+        i = i + 1
+    }
+    return out
+}
+
+fn mt_replace_all_nl(text Str) Str {
+    var out = ""
+    var n = text.len()
+    var i = 0
+    while i < n {
+        var ch = text.slice(i, i + 1).to(Str)
+        if ch == "\n" {
+            out = out + "\n  "
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn mt_err_to_string(err JsVal) Str {
+    var t = err.tag()
+    if t == TAG_STR { return err.as_str() }
+    if t == TAG_UNDEFINED { return "undefined" }
+    if t == 1 { return "null" }
+    if t == 2 {
+        if err.as_bool() { return "true" }
+        return "false"
+    }
+    if t == 3 { return err.as_int().to(Str) }
+    if t == 11 { return js_number_to_string(err.as_f64()) }
+    if t == 10 { return "0" }
+    var name_v = mt_gp(err.share(), "name")
+    var msg_v = mt_gp(err.share(), "message")
+    if name_v.tag() == TAG_STR && msg_v.tag() == TAG_STR {
+        if msg_v.as_str() == "" { return name_v.as_str() }
+        return name_v.as_str() + ": " + msg_v.as_str()
+    }
+    if msg_v.tag() == TAG_STR { return msg_v.as_str() }
+    var ts_fn = mt_gp(err.share(), "toString")
+    if ts_fn.tag() == TAG_FUNC {
+        var ts = mt_call_0(ts_fn, err)
+        if ts.tag() == TAG_STR { return ts.as_str() }
+    }
+    return "[object Object]"
+}
+
+fn mt_is_error_like(v JsVal) bool {
+    if is_nullable(v) || v.tag() != TAG_OBJECT {
+        return false
+    }
+    var msg_v = mt_gp(v.share(), "message")
+    var name_v = mt_gp(v, "name")
+    return msg_v.tag() == TAG_STR && name_v.tag() == TAG_STR
+}
+
+fn mt_is_aggregate_error(v JsVal) bool {
+    if is_nullable(v) || v.tag() != TAG_OBJECT {
+        return false
+    }
+    var name_v = mt_gp(v.share(), "name")
+    var errs_v = mt_gp(v, "errors")
+    return name_v.tag() == TAG_STR && name_v.as_str() == "AggregateError" && mt_is_arr(errs_v)
+}
+
+fn mt_detail_branches(err JsVal) JsVal {
+    if mt_is_aggregate_error(err.share()) {
+        return mt_gp(err, "errors")
+    }
+    var cause = mt_gp(err, "cause")
+    if mt_is_aggregate_error(cause.share()) {
+        return mt_gp(cause, "errors")
+    }
+    return JsVal.of_array()
+}
+
+fn mt_mount_detail(err JsVal) Str {
+    if !mt_is_error_like(err.share()) {
+        return mt_err_to_string(err)
+    }
+    var msg = mt_gp(err.share(), "message").as_str()
+    var branches = mt_detail_branches(err)
+    var n = branches.arr_len()
+    if n == 0 {
+        return msg
+    }
+    var out = msg
+    var i = 0
+    while i < n {
+        out = out + "\n- " + mt_replace_all_nl(mt_mount_detail(branches.arr_get(i)))
+        i = i + 1
+    }
+    return out
+}
+
+fn mt_within_fiber(fiber JsVal, root JsVal) bool {
+    if is_nullable(fiber) || is_nullable(root) {
+        return false
+    }
+    var cur = fiber
+    var guard = 0
+    while guard < 4096 {
+        if cur.same_ref(root.share()) {
+            return true
+        }
+        var par = mt_gp(mt_gp(cur.share(), "parent"), "fiber")
+        if is_nullable(par) {
+            return false
+        }
+        if par.same_ref(cur) {
+            return false
+        }
+        cur = par
+        guard = guard + 1
+    }
+    return false
+}
+
+fn mt_entries_array(tree JsVal) JsVal {
+    var entries_fn = mt_gp(tree.share(), "entries")
+    if entries_fn.tag() != TAG_FUNC {
+        return JsVal.of_array()
+    }
+    var res = mt_call_0(entries_fn, tree)
+    if mt_is_arr(res.share()) {
+        return res
+    }
+    var out = JsVal.of_array()
+    var iter_fn = proxy_get(res.share(), JsKey.sym(sym_iterator()), res.share())
+    if iter_fn.tag() != TAG_FUNC {
+        return out
+    }
+    var it = mt_call_0(iter_fn, res)
+    var next_fn = mt_gp(it.share(), "next")
+    if next_fn.tag() != TAG_FUNC {
+        return out
+    }
+    var guard = 0
+    while guard < 100000 {
+        var step = mt_call_0(next_fn.share(), it.share())
+        if mt_is_truthy(mt_gp(step.share(), "done")) {
+            return out
+        }
+        out.arr_push(mt_gp(step, "value"))
+        guard = guard + 1
+    }
+    return out
+}
+
+fn mt_root_id_of(ctx_js JsVal) int {
+    var refl = mt_gp(ctx_js.share(), "reflect")
+    var rid_v = mt_gp(refl, "_root_id")
+    if rid_v.tag() == 3 {
+        return rid_v.as_int()
+    }
+    return 0
+}
+
+fn mt_row_prefix(entry JsVal) Str {
+    var opts = mt_gp(entry.share(), "options")
+    var eid = mt_gp(opts.share(), "id").as_str()
+    var ename = mt_gp(opts, "name").as_str()
+    return eid + " (" + ename + "): "
+}
+
+fn mt_entry_missing_injects(fiber JsVal) JsVal {
+    var missing = JsVal.of_array()
+    var inj = mt_gp(fiber.share(), "inject")
+    if is_nullable(inj) || inj.tag() != TAG_OBJECT {
+        return missing
+    }
+    var fctx = mt_gp(fiber, "ctx")
+    var get_fn = mt_gp(fctx.share(), "get")
+    var keys = inj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var found = JsVal.of_undefined()
+        if get_fn.tag() == TAG_FUNC {
+            found = mt_call_1(get_fn.share(), fctx.share(), JsVal.of_str(k.clone()))
+        } else {
+            found = mt_gp(fctx.share(), k.clone())
+        }
+        if found.tag() == TAG_UNDEFINED {
+            missing.arr_push(JsVal.of_str(k))
+        }
+        i = i + 1
+    }
+    return missing
+}
+
+fn mt_call_fiber_await(fiber JsVal, entry JsVal, failed JsVal) JsVal {
+    var out = JsVal.of_object()
+    var await_fn = mt_gp(fiber.share(), "await")
+    var p = JsVal.of_undefined()
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    try {
+        p = mt_call_0(await_fn, fiber)
+    } catch m {
+        err_val = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        failed.arr_push(JsVal.of_str(mt_row_prefix(entry) + mt_mount_detail(err_val)))
+        out.set_str("ok", JsVal.of_bool(false))
+        return out
+    }
+    out.set_str("ok", JsVal.of_bool(true))
+    out.set_str("p", p)
+    return out
+}
+
+fn mt_audit_step(st JsVal) JsVal {
+    var entries = mt_gp(st.share(), "entries")
+    var failed = mt_gp(st.share(), "failed")
+    var pending = mt_gp(st.share(), "pending")
+    var idx = mt_gp(st.share(), "idx").as_int()
+    var n = entries.arr_len()
+    while idx < n {
+        var entry = entries.arr_get(idx)
+        idx = idx + 1
+        if !mt_is_truthy(mt_gp(entry.share(), "disabled")) {
+            var fiber = mt_gp(entry.share(), "fiber")
+            if is_nullable(fiber) {
+                failed.arr_push(JsVal.of_str(mt_row_prefix(entry) + "never started"))
+            } else {
+                st.set_str("idx", JsVal.of_int(idx))
+                st.set_str("cur_entry", entry.share())
+                st.set_str("cur_fiber", fiber.share())
+                var res = mt_call_fiber_await(fiber, entry, failed.share())
+                if mt_is_truthy(mt_gp(res.share(), "ok")) {
+                    var p = mt_gp(res, "p")
+                    return promise_then(
+                        promise_resolve(p),
+                        mt_mk_cb("audit_fiber_ok", st.share()),
+                        mt_mk_cb("audit_fiber_err", st)
+                    )
+                }
+            }
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("failed", failed)
+    out.set_str("pending", pending)
+    return promise_resolve(out)
+}
+
+fn mt_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "audit_after_tree" {
+        var tree = mt_gp(st, "tree")
+        var ast = JsVal.of_object()
+        ast.set_str("entries", mt_entries_array(tree))
+        ast.set_str("failed", JsVal.of_array())
+        ast.set_str("pending", JsVal.of_array())
+        ast.set_str("idx", JsVal.of_int(0))
+        return mt_audit_step(ast)
+    }
+    if op == "audit_fiber_ok" {
+        var entry = mt_gp(st.share(), "cur_entry")
+        var fiber = mt_gp(st.share(), "cur_fiber")
+        var missing = mt_entry_missing_injects(fiber)
+        if missing.arr_len() > 0 {
+            var pending = mt_gp(st.share(), "pending")
+            pending.arr_push(JsVal.of_str(mt_row_prefix(entry) + "waiting for " + mt_join(missing, ", ")))
+        }
+        return mt_audit_step(st)
+    }
+    if op == "audit_fiber_err" {
+        var err = mt_arg(args, 0)
+        var entry = mt_gp(st.share(), "cur_entry")
+        var failed = mt_gp(st.share(), "failed")
+        failed.arr_push(JsVal.of_str(mt_row_prefix(entry) + mt_mount_detail(err)))
+        return mt_audit_step(st)
+    }
+    if op == "mount_after_fiber_await" {
+        var ctx_js = mt_gp(st.share(), "ctx")
+        var id = mt_gp(st.share(), "id").as_str()
+        var plugins = mt_gp(st.share(), "plugins")
+
+        var owner = mt_gp(mt_gp(ctx_js.share(), "fiber"), "entry")
+        var has_owner = !is_nullable(owner)
+        var prev_subtree = JsVal.of_undefined()
+        var prev_subgroup = JsVal.of_undefined()
+        if has_owner {
+            prev_subtree = mt_gp(owner.share(), "subtree")
+            prev_subgroup = mt_gp(owner.share(), "subgroup")
+        }
+
+        var rid = mt_root_id_of(ctx_js.share())
+        var tree = EntryTree.new_noop(Context { js_val: ctx_js.share(), root_id: rid })
+        tree.js_val.set_str("commit", mt_mk_cb("noop", JsVal.of_undefined()))
+
+        if has_owner {
+            if prev_subtree.tag() == TAG_UNDEFINED {
+                var _ds = owner.delete_own(JsKey.str("subtree"))
+            } else {
+                var _ps = proxy_set(owner.share(), JsKey.str("subtree"), prev_subtree, owner.share())
+            }
+            if prev_subgroup.tag() == TAG_UNDEFINED {
+                var _dg = owner.delete_own(JsKey.str("subgroup"))
+            } else {
+                var _pg = proxy_set(owner.share(), JsKey.str("subgroup"), prev_subgroup, owner.share())
+            }
+        }
+
+        var tree_root = mt_gp(tree.js_val.share(), "root")
+        var eff_fn = mt_gp(ctx_js.share(), "effect")
+        var eff_cb = mt_mk_cb("mount_effect", tree_root.share())
+        var _eff = mt_call_2(eff_fn, ctx_js.share(), eff_cb, JsVal.of_str("agent-preset.tree"))
+
+        var base_url = mt_gp(ctx_js.share(), "baseUrl")
+        var prepared = JsVal.of_undefined()
+        var p_threw = false
+        var p_err = JsVal.of_undefined()
+        try {
+            prepared = prepare_profile_entries(ctx_js.share(), plugins, base_url, JsVal.of_undefined())
+        } catch m {
+            p_err = take_thrown_val(m)
+            p_threw = true
+        }
+        if p_threw {
+            return promise_reject(p_err)
+        }
+
+        var mst = JsVal.of_object()
+        mst.set_str("ctx", ctx_js)
+        mst.set_str("id", JsVal.of_str(id))
+        mst.set_str("tree", tree.js_val.share())
+
+        var upd_fn = mt_gp(tree_root.share(), "update")
+        var upd_p = mt_call_1(upd_fn, tree_root, prepared)
+        return promise_then(promise_resolve(upd_p), mt_mk_cb("mount_after_update", mst), JsVal.of_undefined())
+    }
+    if op == "mount_effect" {
+        return mt_mk_cb("mount_stop_root", st)
+    }
+    if op == "mount_stop_root" {
+        var stop_fn = mt_gp(st.share(), "stop")
+        if stop_fn.tag() == TAG_FUNC {
+            return mt_call_0(stop_fn, st)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "mount_after_update" {
+        var tree = mt_gp(st.share(), "tree")
+        return promise_then(audit_rows(tree), mt_mk_cb("mount_after_audit", st), JsVal.of_undefined())
+    }
+    if op == "mount_after_audit" {
+        var audit = mt_arg(args, 0)
+        var ctx_js = mt_gp(st.share(), "ctx")
+        var id = mt_gp(st.share(), "id").as_str()
+        var tree = mt_gp(st.share(), "tree")
+        var fib = mt_gp(ctx_js.share(), "fiber")
+        var leaked = leaked_services(ctx_js.share(), fib.share())
+        var failed = mt_gp(audit, "failed")
+        if failed.arr_len() > 0 {
+            return promise_reject(new_error_with_stack(mt_join(failed, "\n"), ""))
+        }
+        if leaked.arr_len() > 0 {
+            return promise_reject(new_error_with_stack("Preset services require isolate realms: " + mt_join(leaked, ", "), ""))
+        }
+        var out = JsVal.of_object()
+        out.set_str("presetId", JsVal.of_str(id))
+        out.set_str("fiber", fib)
+        out.set_str("tree", tree)
+        out.set_str("key", scope_of(ctx_js))
+        return promise_resolve(out)
+    }
+    return JsVal.of_undefined()
+}
+
+type MountCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return mt_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MountCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mt_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = MountCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Service names the mounted subtree published into the root realm (`leakedServices`).
+pub fn leaked_services(ctx JsVal, mount_fiber JsVal) JsVal {
+    var store = mt_gp(mt_gp(ctx.share(), "reflect"), "store")
+    var root_ctx = mt_gp(ctx, "root")
+    var root_iso = proxy_get(root_ctx.share(), JsKey.sym(sym_isolate()), root_ctx)
+    var leaked = JsVal.of_array()
+    if is_nullable(store) || store.tag() != TAG_OBJECT {
+        return leaked
+    }
+    var keys = store.own_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = JsKey {
+            kind: keys.get(i).kind,
+            str_key: keys.get(i).str_key.clone(),
+            sym_id: keys.get(i).sym_id,
+            sym_desc: keys.get(i).sym_desc.clone(),
+            sym_global: keys.get(i).sym_global,
+            sym_gkey: keys.get(i).sym_gkey.clone(),
+        }
+        if k.kind == KEY_SYM {
+            var k_lookup = JsKey {
+                kind: keys.get(i).kind,
+                str_key: keys.get(i).str_key.clone(),
+                sym_id: keys.get(i).sym_id,
+                sym_desc: keys.get(i).sym_desc.clone(),
+                sym_global: keys.get(i).sym_global,
+                sym_gkey: keys.get(i).sym_gkey.clone(),
+            }
+            var impl_rec = proxy_get(store.share(), k_lookup, store.share())
+            if !is_nullable(impl_rec) {
+                var ifib = mt_gp(mt_gp(impl_rec.share(), "ctx"), "fiber")
+                if mt_within_fiber(ifib, mount_fiber.share()) {
+                    var iname = mt_gp(impl_rec, "name")
+                    if iname.tag() == TAG_STR {
+                        var root_key = mt_gp(root_iso.share(), iname.as_str())
+                        if mt_sym_matches_key(root_key, k) {
+                            leaked.arr_push(iname)
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    mt_sort_str_arr(leaked.share())
+    return leaked
+}
+
+/// Read a service implementation owned by one retained preset, including isolated realms (`serviceForMount`).
+pub fn service_for_mount(ctx JsVal, mount JsVal, name Str) JsVal {
+    var store = mt_gp(mt_gp(ctx, "reflect"), "store")
+    var mfib = mt_gp(mount, "fiber")
+    if is_nullable(store) || store.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var keys = store.own_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = JsKey {
+            kind: keys.get(i).kind,
+            str_key: keys.get(i).str_key.clone(),
+            sym_id: keys.get(i).sym_id,
+            sym_desc: keys.get(i).sym_desc.clone(),
+            sym_global: keys.get(i).sym_global,
+            sym_gkey: keys.get(i).sym_gkey.clone(),
+        }
+        if k.kind == KEY_SYM {
+            var impl_rec = proxy_get(store.share(), k, store.share())
+            if !is_nullable(impl_rec) {
+                var iname = mt_gp(impl_rec.share(), "name")
+                if iname.tag() == TAG_STR && iname.as_str() == name {
+                    var ifib = mt_gp(mt_gp(impl_rec.share(), "ctx"), "fiber")
+                    if mt_within_fiber(ifib, mfib.share()) {
+                        return mt_gp(impl_rec, "value")
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+/// Audit the rows of a mounted subtree (`auditRows`).
+pub fn audit_rows(tree JsVal) JsVal {
+    var await_fn = mt_gp(tree.share(), "await")
+    var p = JsVal.of_undefined()
+    if await_fn.tag() == TAG_FUNC {
+        p = mt_call_0(await_fn, tree.share())
+    }
+    var st = JsVal.of_object()
+    st.set_str("tree", tree)
+    return promise_then(promise_resolve(p), mt_mk_cb("audit_after_tree", st), JsVal.of_undefined())
+}
+
+/// Load and audit one revision under its registry-owned scope (`mountPreset`).
+pub fn mount_preset(ctx JsVal, id Str, plugins JsVal) JsVal {
+    var key = scope_of(ctx.share())
+    if is_nullable(key) {
+        return promise_reject(new_error_with_stack("agent-preset: mounting requires a scope", ""))
+    }
+    var fib = mt_gp(ctx.share(), "fiber")
+    var await_fn = mt_gp(fib.share(), "await")
+    var p = mt_call_0(await_fn, fib)
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx)
+    st.set_str("id", JsVal.of_str(id))
+    st.set_str("plugins", plugins)
+    return promise_then(promise_resolve(p), mt_mk_cb("mount_after_fiber_await", st), JsVal.of_undefined())
+}
