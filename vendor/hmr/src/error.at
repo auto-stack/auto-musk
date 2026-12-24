@@ -1,0 +1,244 @@
+// Pure Auto `@deepseek-ai/cordis-plugin-hmr` error formatter mirrored from
+// `vendor/hmr/src/error.ts`
+// (blob 05e9984278c2f3a4f6b3c664e6b4ebc809133bf5) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+var _hmr_read_file_hook List<JsVal> = List<JsVal>.new()
+var _hmr_read_file_hook_set bool = false
+
+fn err_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn err_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn err_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+/// Configure a deterministic file-read hook `(file: string) => string` for `handle_error`.
+pub fn set_hmr_read_file_hook(cb JsVal) void {
+    if cb.tag() == TAG_FUNC {
+        if _hmr_read_file_hook.len() == 0 {
+            _hmr_read_file_hook.push(cb.move)
+        } else {
+            _hmr_read_file_hook.set(0, cb.move)
+        }
+        _hmr_read_file_hook_set = true
+    } else {
+        _hmr_read_file_hook_set = false
+    }
+}
+
+/// Clear the custom file-read hook.
+pub fn reset_hmr_read_file_hook() void {
+    _hmr_read_file_hook_set = false
+}
+
+/// Check whether `e` resembles an esbuild `BuildFailure`.
+pub fn is_build_failure(e JsVal) bool {
+    if is_nullable(e) || e.tag() != TAG_OBJECT {
+        return false
+    }
+    var errs = err_gp(e, "errors")
+    if errs.tag() != TAG_ARRAY {
+        return false
+    }
+    var n = errs.arr_len()
+    var i = 0
+    while i < n {
+        var item = errs.arr_get(i)
+        if !err_is_truthy(err_gp(item, "text")) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn err_split_lines(src Str) List<Str> {
+    var out = List<Str>.new()
+    var start = 0
+    var n = src.len()
+    var i = 0
+    while i < n {
+        var ch = src.slice(i, i + 1).to(Str)
+        if ch == "\n" {
+            var end = i
+            if end > start && src.slice(end - 1, end).to(Str) == "\r" {
+                end = end - 1
+            }
+            out.push(src.slice(start, end).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var tail_end = n
+    if tail_end > start && src.slice(tail_end - 1, tail_end).to(Str) == "\r" {
+        tail_end = tail_end - 1
+    }
+    out.push(src.slice(start, tail_end).to(Str))
+    return out
+}
+
+fn err_pad_left(s Str, width int) Str {
+    var out = s.clone()
+    while out.len() < width {
+        out = " " + out
+    }
+    return out
+}
+
+fn err_repeat(ch Str, count int) Str {
+    var out = ""
+    var i = 0
+    while i < count {
+        out = out + ch
+        i = i + 1
+    }
+    return out
+}
+
+fn err_int_str(n int) Str {
+    return n.to(Str)
+}
+
+/// Pure Auto equivalent of `@babel/code-frame` `codeFrameColumns`.
+pub fn code_frame_columns(source Str, line int, col int, message Str) Str {
+    var lines = err_split_lines(source)
+    var total = lines.len()
+    var start = line - 2
+    if start < 1 { start = 1 }
+    var end = line + 3
+    if end > total { end = total }
+    var width = err_int_str(end).len()
+    var out = ""
+    var ln = start
+    while ln <= end {
+        var content = lines.get(ln - 1).clone()
+        var is_target = ln == line
+        var gutter = "  "
+        if is_target {
+            gutter = "> "
+        }
+        var row = gutter + err_pad_left(err_int_str(ln), width) + " | " + content
+        if out == "" {
+            out = row
+        } else {
+            out = out + "\n" + row
+        }
+        if is_target {
+            var caret_col = col
+            if caret_col < 1 { caret_col = 1 }
+            var pad = "  " + err_repeat(" ", width) + " | " + err_repeat(" ", caret_col - 1) + "^"
+            if message != "" {
+                pad = pad + " " + message
+            }
+            out = out + "\n" + pad
+        }
+        ln = ln + 1
+    }
+    return out
+}
+
+fn err_log_warn(ctx_js JsVal, val JsVal) void {
+    var lg = err_gp(ctx_js, "logger")
+    if is_nullable(lg) {
+        return
+    }
+    var warn_fn = err_gp(lg.share(), "warn")
+    if warn_fn.tag() == TAG_FUNC {
+        var _r = err_call_1(warn_fn, lg, val)
+    }
+}
+
+fn err_opt_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn err_read_file_text(file Str) Str {
+    if _hmr_read_file_hook_set && _hmr_read_file_hook.len() > 0 {
+        var hook = _hmr_read_file_hook.get(0).share()
+        var r = err_call_1(hook, JsVal.of_undefined(), JsVal.of_str(file))
+        return err_opt_str(r)
+    }
+    return ""
+}
+
+fn err_format_single(ctx_js JsVal, error JsVal) void {
+    var loc = err_gp(error.share(), "location")
+    if !err_is_truthy(loc) {
+        err_log_warn(ctx_js, err_gp(error, "text"))
+        return
+    }
+    var file = err_opt_str(err_gp(loc.share(), "file"))
+    var line_v = err_gp(loc.share(), "line")
+    var col_v = err_gp(loc, "column")
+    var line = 1
+    if line_v.tag() == TAG_INT { line = line_v.as_int() }
+    var col = 1
+    if col_v.tag() == TAG_INT { col = col_v.as_int() }
+    var text = err_opt_str(err_gp(error, "text"))
+    var threw = false
+    var caught = JsVal.of_undefined()
+    var source = ""
+    try {
+        if !_hmr_read_file_hook_set {
+            caught = new_error_with_stack("ENOENT: no file reader configured for " + file, "")
+            threw = true
+        } else {
+            source = err_read_file_text(file.clone())
+        }
+    } catch m {
+        caught = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        err_log_warn(ctx_js, caught)
+        return
+    }
+    var formatted = code_frame_columns(source, line, col, text)
+    var msg = "File: " + file + ":" + err_int_str(line) + ":" + err_int_str(col) + "\n" + formatted
+    err_log_warn(ctx_js, JsVal.of_str(msg))
+}
+
+/// Log HMR build failures with code frames when source locations are available (`handleError`).
+pub fn handle_error(ctx Context, e JsVal) void {
+    var ctx_js = ctx.js_val.share()
+    if !is_build_failure(e.share()) {
+        err_log_warn(ctx_js, e)
+        return
+    }
+    var errs = err_gp(e, "errors")
+    var n = errs.arr_len()
+    var i = 0
+    while i < n {
+        err_format_single(ctx_js.share(), errs.arr_get(i))
+        i = i + 1
+    }
+}

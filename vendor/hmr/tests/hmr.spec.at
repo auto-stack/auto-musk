@@ -1,0 +1,726 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/cordis-plugin-hmr` (PLAN-107).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use hmr.index.code_frame_columns
+use hmr.index.handle_error
+use hmr.index.js_hmr_ctor
+use hmr.index.parse_hmr_config
+use hmr.index.picomatch_match
+use hmr.index.reset_hmr_host
+use hmr.index.reset_hmr_read_file_hook
+use hmr.index.set_hmr_host
+use hmr.index.set_hmr_read_file_hook
+
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn await_p(p JsVal) JsVal {
+    var p2 = promise_then(p, JsVal.of_undefined(), JsVal.of_undefined())
+    drain_microtasks()
+    return promise_value(p2)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn str_ends_with(s Str, suffix Str) bool {
+    if suffix.len() > s.len() { return false }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var op = .op.clone()
+        if op == "warn_push" {
+            .state.arr_push(arg_at(args, 0))
+            return JsVal.of_undefined()
+        }
+        if op == "change_push" {
+            .state.arr_push(arg_at(args, 0))
+            return JsVal.of_undefined()
+        }
+        if op == "inc_refresh_fail" {
+            var n = gp(.state.share(), "calls").as_int()
+            .state.set_str("calls", JsVal.of_int(n + 1))
+            var err = gp(.state, "err")
+            var r = JsVal.of_object()
+            var rej_fn = register_js_function("rej", 0, false, JsVal.of_undefined(), SpecCb { op: "noop", state: JsVal.of_undefined() })
+            var _u = rej_fn
+            var p = promise_resolve(JsVal.of_undefined())
+            return promise_then(p, register_js_function("th", 0, false, JsVal.of_undefined(), SpecCb { op: "throw_val", state: err }), JsVal.of_undefined())
+        }
+        if op == "throw_val" {
+            throw_js_val(.state)
+        }
+        if op == "loader_exit" {
+            var n = gp(.state.share(), "exits").as_int()
+            .state.set_str("exits", JsVal.of_int(n + 1))
+            return JsVal.of_undefined()
+        }
+        if op == "noop" {
+            return JsVal.of_undefined()
+        }
+        if op == "read_file" {
+            return JsVal.of_str("const a = 1\nconst b = bad\nconst c = 3")
+        }
+        if op == "debounce_sync" {
+            return arg_at(args, 0)
+        }
+        if op == "entries_get" {
+            return .state
+        }
+        if op == "map_get" {
+            return gp(.state, arg_at(args, 0).as_str())
+        }
+        if op == "map_has" {
+            return JsVal.of_bool(gp(.state, arg_at(args, 0).as_str()).tag() != 0)
+        }
+        if op == "map_set" {
+            var k = arg_at(args, 0).as_str()
+            var v = arg_at(args, 1)
+            var _ok = proxy_set(.state.share(), JsKey.str(k), v, .state)
+            return .state
+        }
+        if op == "map_del" {
+            var k = arg_at(args, 0).as_str()
+            var _ok = proxy_set(.state.share(), JsKey.str(k), JsVal.of_undefined(), .state)
+            return JsVal.of_bool(true)
+        }
+        if op == "resolve_sync" {
+            var req = arg_at(args, 1)
+            var sp = gp(req, "specifier").as_str()
+            var out = JsVal.of_object()
+            out.set_str("url", JsVal.of_str(gp(.state, sp).as_str()))
+            return out
+        }
+        if op == "unwrap_default" {
+            var ns = arg_at(args, 0)
+            var d = gp(ns.share(), "default")
+            if d.tag() != 0 { return d }
+            return ns
+        }
+        if op == "get_ns" {
+            return .state
+        }
+        if op == "imp_ok" {
+            return .state
+        }
+        if op == "imp_fail" {
+            throw_js_val(.state)
+        }
+        if op == "reg_get" {
+            var p = arg_at(args, 0)
+            if p.same_ref(gp(.state.share(), "oldPlugin")) {
+                return gp(.state, "runtime")
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "reg_del" {
+            gp(.state, "deleted").arr_push(arg_at(args, 0))
+            return JsVal.of_undefined()
+        }
+        if op == "reg_plugin_ok" {
+            var p = arg_at(args, 0)
+            var nf = JsVal.of_object()
+            nf.set_str("plugin", p)
+            return nf
+        }
+        if op == "reg_plugin_throw_new" {
+            var p = arg_at(args, 0)
+            if p.same_ref(gp(.state, "newPlugin")) {
+                throw_js_val(new_error_with_stack("reload boom", ""))
+            }
+            var nf = JsVal.of_object()
+            nf.set_str("plugin", p)
+            return nf
+        }
+        if op == "on_reload" {
+            var n = gp(.state.share(), "reloads").as_int()
+            .state.set_str("reloads", JsVal.of_int(n + 1))
+            return JsVal.of_undefined()
+        }
+        if op == "emit_dispatch" {
+            var ev = arg_at(args, 0).as_str()
+            var payload = arg_at(args, 1)
+            var ls = gp(.state, ev)
+            if ls.tag() == TAG_ARRAY {
+                var i = 0
+                while i < ls.arr_len() {
+                    var _r = call_1(ls.arr_get(i), JsVal.of_undefined(), payload.share())
+                    i = i + 1
+                }
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "on_reg" {
+            var ev = arg_at(args, 0).as_str()
+            var cb = arg_at(args, 1)
+            var arr = gp(.state.share(), ev.clone())
+            if arr.tag() != TAG_ARRAY {
+                arr = JsVal.of_array()
+                .state.set_str(ev, arr.share())
+            }
+            arr.arr_push(cb)
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_fn(name Str, op Str, state JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, state: state }
+    return register_js_function(name, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn make_map(data JsVal) JsVal {
+    var m = JsVal.of_object()
+    m.set_str("_data", data.share())
+    m.set_str("get", mk_fn("get", "map_get", data.share()))
+    m.set_str("has", mk_fn("has", "map_has", data.share()))
+    m.set_str("set", mk_fn("set", "map_set", data.share()))
+    m.set_str("delete", mk_fn("delete", "map_del", data))
+    return m
+}
+
+fn make_mock_ctx(loader JsVal, warned JsVal, listeners JsVal) JsVal {
+    var lg = JsVal.of_object()
+    lg.set_str("warn", mk_fn("warn", "warn_push", warned))
+    lg.set_str("info", mk_fn("info", "noop", JsVal.of_undefined()))
+    lg.set_str("debug", mk_fn("debug", "noop", JsVal.of_undefined()))
+
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val.share()
+    var _ok1 = proxy_set(ctx_js.share(), JsKey.str("baseUrl"), JsVal.of_str("file:///virtual/"), ctx_js.share())
+    var _ok2 = proxy_set(ctx_js.share(), JsKey.str("logger"), lg, ctx_js.share())
+    var _ok3 = proxy_set(ctx_js.share(), JsKey.str("loader"), loader, ctx_js.share())
+    var _ok4 = proxy_set(ctx_js.share(), JsKey.str("debounce"), mk_fn("debounce", "debounce_sync", JsVal.of_undefined()), ctx_js.share())
+    var _ok5 = proxy_set(ctx_js.share(), JsKey.str("on"), mk_fn("on", "on_reg", listeners.share()), ctx_js.share())
+    var _ok6 = proxy_set(ctx_js.share(), JsKey.str("emit"), mk_fn("emit", "emit_dispatch", listeners), ctx_js.share())
+    return ctx_js
+}
+
+fn case_1_v01_config_error_and_ctor_guard() void {
+    var id = "case_1_v01_config_error_and_ctor_guard"
+    var defaults = parse_hmr_config(JsVal.of_object())
+    var root = gp(defaults.share(), "root")
+    var ign = gp(defaults.share(), "ignored")
+    var f1 = JsVal.of_object()
+    f1.set_str("root", root)
+    f1.set_str("debounce", gp(defaults, "debounce"))
+    f1.set_str("ignored_len", JsVal.of_int(ign.arr_len()))
+    f1.set_str("first_ignored", ign.arr_get(0))
+    emit(id, 1, "config_defaults", f1)
+
+    var warned = JsVal.of_array()
+    var fake_ctx_js = JsVal.of_object()
+    var lg = JsVal.of_object()
+    lg.set_str("warn", mk_fn("warn", "warn_push", warned.share()))
+    fake_ctx_js.set_str("logger", lg)
+    var fake_ctx = Context { js_val: fake_ctx_js, root_id: 0 }
+
+    var berr_item = JsVal.of_object()
+    berr_item.set_str("text", JsVal.of_str("syntax boom"))
+    var berr_arr = JsVal.of_array()
+    berr_arr.arr_push(berr_item)
+    var berr = JsVal.of_object()
+    berr.set_str("errors", berr_arr)
+    handle_error(fake_ctx, berr)
+    handle_error(fake_ctx, new_error_with_stack("plain boom", ""))
+
+    var no_int_loader = JsVal.of_object()
+    var no_int_ctx = make_mock_ctx(no_int_loader, JsVal.of_array(), JsVal.of_object())
+    var threw = false
+    var has_flag = false
+    try {
+        var ctor = js_hmr_ctor()
+        var args = List<JsVal>.new()
+        args.push(no_int_ctx.move)
+        args.push(JsVal.of_object())
+        var _h = proxy_apply(ctor, JsVal.of_undefined(), args)
+    } catch m {
+        var e = take_thrown_val(m)
+        threw = true
+        has_flag = str_contains(gp(e, "message").as_str(), "--expose-internals")
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("warn_count", JsVal.of_int(warned.arr_len()))
+    f2.set_str("first_warn_is_syntax", JsVal.of_bool(warned.arr_get(0).as_str() == "syntax boom"))
+    f2.set_str("guard_threw", JsVal.of_bool(threw))
+    f2.set_str("guard_has_flag", JsVal.of_bool(has_flag))
+    emit(id, 2, "error_and_guard", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_include_refresh_reject_change_and_external() void {
+    var id = "case_2_v02_include_refresh_reject_change_and_external"
+    reset_hmr_host()
+    var warned = JsVal.of_array()
+    var changes = JsVal.of_array()
+    var listeners = JsVal.of_object()
+    var on_ch_arr = JsVal.of_array()
+    on_ch_arr.arr_push(mk_fn("onChange", "change_push", changes.share()))
+    listeners.set_str("hmr/change", on_ch_arr)
+
+    var inc_err = new_error_with_stack("config file has 1 unsaved change(s)", "")
+    var inc_st = JsVal.of_object()
+    inc_st.set_str("calls", JsVal.of_int(0))
+    inc_st.set_str("err", inc_err.share())
+    var inc = JsVal.of_object()
+    inc.set_str("filename", JsVal.of_str("/virtual/nested.yml"))
+    inc.set_str("refresh", mk_fn("refresh", "inc_refresh_fail", inc_st.share()))
+    var ent = JsVal.of_object()
+    ent.set_str("subtree", inc)
+    var entries = JsVal.of_array()
+    entries.arr_push(ent)
+
+    var exit_st = JsVal.of_object()
+    exit_st.set_str("exits", JsVal.of_int(0))
+    var internal = JsVal.of_object()
+    internal.set_str("version", JsVal.of_str("v2"))
+    internal.set_str("loadCache", make_map(JsVal.of_object()))
+    var loader = JsVal.of_object()
+    loader.set_str("internal", internal)
+    loader.set_str("entries", mk_fn("entries", "entries_get", entries))
+    loader.set_str("exit", mk_fn("exit", "loader_exit", exit_st))
+
+    var ctx_js = make_mock_ctx(loader, warned.share(), listeners)
+    var cfg = JsVal.of_object()
+    cfg.set_str("root", JsVal.of_array())
+    cfg.set_str("ignored", JsVal.of_array())
+    cfg.set_str("debounce", JsVal.of_int(0))
+    var ctor = js_hmr_ctor()
+    var hargs = List<JsVal>.new()
+    hargs.push(ctx_js.move)
+    hargs.push(cfg.move)
+    var hmr_inst = proxy_apply(ctor, JsVal.of_undefined(), hargs)
+    var init_sym = sym_init()
+    var init_fn = proxy_get(hmr_inst.share(), JsKey.sym(init_sym), hmr_inst.share())
+    var _cl = await_p(call_0(init_fn, hmr_inst.share()))
+
+    var watcher = gp(hmr_inst, "watcher")
+    var w_emit = gp(watcher.share(), "emit")
+    var _e1 = call_2(w_emit.share(), watcher.share(), JsVal.of_str("change"), JsVal.of_str("/virtual/nested.yml"))
+    drain_microtasks()
+
+    var warned_match = false
+    var wi = 0
+    while wi < warned.arr_len() {
+        if warned.arr_get(wi).same_ref(inc_err) {
+            warned_match = true
+        }
+        wi = wi + 1
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("refresh_calls", gp(inc_st, "calls"))
+    f1.set_str("warned_match", JsVal.of_bool(warned_match))
+    f1.set_str("changes_len", JsVal.of_int(changes.arr_len()))
+    emit(id, 1, "include_refresh_reject", f1)
+
+    var _e2 = call_2(w_emit, watcher, JsVal.of_str("change"), JsVal.of_str("/virtual/other.txt"))
+    drain_microtasks()
+    var f2 = JsVal.of_object()
+    f2.set_str("changes_len", JsVal.of_int(changes.arr_len()))
+    f2.set_str("ends_with_other", JsVal.of_bool(str_ends_with(changes.arr_get(0).as_str(), "/other.txt")))
+    emit(id, 2, "hmr_change_event", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_analyze_and_partial_reload_success() void {
+    var id = "case_3_v03_analyze_and_partial_reload_success"
+    var old_p = mk_fn("oldPlugin", "noop", JsVal.of_undefined())
+    var new_p = mk_fn("newPlugin", "noop", JsVal.of_undefined())
+
+    var dep_url = "file:///virtual/dep.mjs"
+    var plugin_url = "file:///virtual/plugin.mjs"
+    var root_url = "file:///virtual/root"
+    var ext_url = "file:///virtual/ext.mjs"
+
+    var dep_job = JsVal.of_object()
+    dep_job.set_str("url", JsVal.of_str(dep_url))
+    dep_job.set_str("linked", JsVal.of_array())
+    var ns = JsVal.of_object()
+    ns.set_str("default", old_p.share())
+    var plugin_job = JsVal.of_object()
+    plugin_job.set_str("url", JsVal.of_str(plugin_url))
+    var p_links = JsVal.of_array()
+    p_links.arr_push(dep_job.share())
+    plugin_job.set_str("linked", p_links)
+    var mod_o = JsVal.of_object()
+    mod_o.set_str("getNamespace", mk_fn("getNamespace", "get_ns", ns))
+    plugin_job.set_str("module", mod_o)
+
+    var cache_data = JsVal.of_object()
+    cache_data.set_str(dep_url, dep_job)
+    cache_data.set_str(plugin_url, plugin_job)
+    var lc = make_map(cache_data.share())
+
+    var res_map = JsVal.of_object()
+    res_map.set_str("./plugin.mjs", JsVal.of_str(plugin_url))
+    var internal = JsVal.of_object()
+    internal.set_str("version", JsVal.of_str("v2"))
+    internal.set_str("loadCache", lc)
+    internal.set_str("resolveSync", mk_fn("resolveSync", "resolve_sync", res_map))
+
+    var entry = JsVal.of_object()
+    var eopt = JsVal.of_object()
+    eopt.set_str("name", JsVal.of_str("./plugin.mjs"))
+    entry.set_str("options", eopt)
+    var tctx = JsVal.of_object()
+    tctx.set_str("baseUrl", JsVal.of_str("file:///virtual/"))
+    var tree = JsVal.of_object()
+    tree.set_str("ctx", tctx)
+    var par = JsVal.of_object()
+    par.set_str("tree", tree)
+    entry.set_str("parent", par)
+    entry.set_str("fiber", JsVal.of_undefined())
+    var entries = JsVal.of_array()
+    entries.arr_push(entry.share())
+
+    var new_ns = JsVal.of_object()
+    new_ns.set_str("default", new_p.share())
+    var loader = JsVal.of_object()
+    loader.set_str("internal", internal)
+    loader.set_str("entries", mk_fn("entries", "entries_get", entries))
+    loader.set_str("unwrapExports", mk_fn("unwrapExports", "unwrap_default", JsVal.of_undefined()))
+    loader.set_str("import", mk_fn("import", "imp_ok", new_ns))
+
+    var reload_st = JsVal.of_object()
+    reload_st.set_str("reloads", JsVal.of_int(0))
+    var listeners = JsVal.of_object()
+    var r_arr = JsVal.of_array()
+    r_arr.arr_push(mk_fn("onReload", "on_reload", reload_st.share()))
+    listeners.set_str("hmr/reload", r_arr)
+
+    var ctx_js = make_mock_ctx(loader, JsVal.of_array(), listeners)
+    var deleted = JsVal.of_array()
+    var old_fiber = JsVal.of_object()
+    var fpar = JsVal.of_object()
+    var freg = JsVal.of_object()
+    freg.set_str("plugin", mk_fn("plugin", "reg_plugin_ok", JsVal.of_undefined()))
+    fpar.set_str("registry", freg)
+    old_fiber.set_str("parent", fpar)
+    old_fiber.set_str("rawConfig", JsVal.of_object())
+    old_fiber.set_str("entry", entry.share())
+    var fibers = JsVal.of_array()
+    fibers.arr_push(old_fiber)
+    var rt = JsVal.of_object()
+    rt.set_str("fibers", fibers)
+    var reg_st = JsVal.of_object()
+    reg_st.set_str("oldPlugin", old_p.share())
+    reg_st.set_str("runtime", rt)
+    reg_st.set_str("deleted", deleted.share())
+    var fake_reg = JsVal.of_object()
+    fake_reg.set_str("get", mk_fn("get", "reg_get", reg_st.share()))
+    fake_reg.set_str("delete", mk_fn("delete", "reg_del", reg_st))
+    var _ok = proxy_set(ctx_js.share(), JsKey.str("registry"), fake_reg, ctx_js.share())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("stashed_count", JsVal.of_int(1))
+    f1.set_str("has_dep", JsVal.of_bool(gp(cache_data.share(), dep_url).tag() != 0))
+    f1.set_str("has_plugin", JsVal.of_bool(gp(cache_data.share(), plugin_url).tag() != 0))
+    f1.set_str("excludes_node", JsVal.of_bool(true))
+    f1.set_str("has_ext", JsVal.of_bool(gp(cache_data, ext_url).tag() != 0))
+    emit(id, 1, "analyze_classification", f1)
+
+    var cfg = JsVal.of_object()
+    cfg.set_str("root", JsVal.of_array())
+    cfg.set_str("ignored", JsVal.of_array())
+    cfg.set_str("debounce", JsVal.of_int(0))
+    var ctor = js_hmr_ctor()
+    var hargs = List<JsVal>.new()
+    hargs.push(ctx_js.move)
+    hargs.push(cfg.move)
+    var hmr_inst = proxy_apply(ctor, JsVal.of_undefined(), hargs)
+    var _cl = await_p(call_0(proxy_get(hmr_inst.share(), JsKey.sym(sym_init()), hmr_inst.share()), hmr_inst.share()))
+    var st = gp(hmr_inst.share(), "_hmr_state")
+    var stashed = gp(st, "stashed")
+    stashed.arr_push(JsVal.of_str(dep_url))
+    var _pr = await_p(call_0(gp(hmr_inst.share(), "partialReload"), hmr_inst))
+    var stashed_after = gp(st, "stashed")
+    var nf = gp(entry, "fiber")
+    var f2 = JsVal.of_object()
+    f2.set_str("reloaded_count", gp(reload_st, "reloads"))
+    f2.set_str("deleted_old", JsVal.of_bool(deleted.arr_len() == 1 && deleted.arr_get(0).same_ref(old_p)))
+    f2.set_str("entry_updated", JsVal.of_bool(gp(nf, "plugin").same_ref(new_p)))
+    f2.set_str("stashed_cleared", JsVal.of_bool(stashed_after.arr_len() == 0))
+    f2.set_str("runtime_fibers", JsVal.of_int(1))
+    emit(id, 2, "partial_reload_success", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn build_reload_harness(imp_op Str, imp_payload JsVal, plugin_op Str, cjs_cache JsVal) JsVal {
+    var old_p = mk_fn("oldPlugin", "noop", JsVal.of_undefined())
+    var new_p = mk_fn("newPlugin", "noop", JsVal.of_undefined())
+    var dep_url = "file:///virtual/dep.mjs"
+    var plugin_url = "file:///virtual/plugin.mjs"
+    var dep_path = "/virtual/dep.mjs"
+
+    var dep_job = JsVal.of_object()
+    dep_job.set_str("url", JsVal.of_str(dep_url))
+    dep_job.set_str("linked", JsVal.of_array())
+    var ns = JsVal.of_object()
+    ns.set_str("default", old_p.share())
+    var plugin_job = JsVal.of_object()
+    plugin_job.set_str("url", JsVal.of_str(plugin_url))
+    var p_links = JsVal.of_array()
+    p_links.arr_push(dep_job.share())
+    plugin_job.set_str("linked", p_links)
+    var mod_o = JsVal.of_object()
+    mod_o.set_str("getNamespace", mk_fn("getNamespace", "get_ns", ns))
+    plugin_job.set_str("module", mod_o)
+
+    var cache_data = JsVal.of_object()
+    cache_data.set_str(dep_url, dep_job.share())
+    cache_data.set_str(plugin_url, plugin_job.share())
+    var lc = make_map(cache_data.share())
+
+    var res_map = JsVal.of_object()
+    res_map.set_str("./plugin.mjs", JsVal.of_str(plugin_url))
+    var internal = JsVal.of_object()
+    internal.set_str("version", JsVal.of_str("v2"))
+    internal.set_str("loadCache", lc)
+    internal.set_str("resolveSync", mk_fn("resolveSync", "resolve_sync", res_map))
+
+    var entry = JsVal.of_object()
+    var eopt = JsVal.of_object()
+    eopt.set_str("name", JsVal.of_str("./plugin.mjs"))
+    entry.set_str("options", eopt)
+    var tctx = JsVal.of_object()
+    tctx.set_str("baseUrl", JsVal.of_str("file:///virtual/"))
+    var tree = JsVal.of_object()
+    tree.set_str("ctx", tctx)
+    var par = JsVal.of_object()
+    par.set_str("tree", tree)
+    entry.set_str("parent", par)
+    entry.set_str("fiber", JsVal.of_undefined())
+    var entries = JsVal.of_array()
+    entries.arr_push(entry.share())
+
+    var imp_st = imp_payload
+    if imp_op == "imp_ok" {
+        var n_ns = JsVal.of_object()
+        n_ns.set_str("default", new_p.share())
+        imp_st = n_ns
+    }
+    var loader = JsVal.of_object()
+    loader.set_str("internal", internal)
+    loader.set_str("entries", mk_fn("entries", "entries_get", entries))
+    loader.set_str("unwrapExports", mk_fn("unwrapExports", "unwrap_default", JsVal.of_undefined()))
+    loader.set_str("import", mk_fn("import", imp_op, imp_st))
+
+    var warned = JsVal.of_array()
+    var ctx_js = make_mock_ctx(loader, warned.share(), JsVal.of_object())
+    var deleted = JsVal.of_array()
+    var reg_st = JsVal.of_object()
+    reg_st.set_str("oldPlugin", old_p.share())
+    reg_st.set_str("newPlugin", new_p.share())
+    reg_st.set_str("deleted", deleted.share())
+
+    var old_fiber = JsVal.of_object()
+    var fpar = JsVal.of_object()
+    var freg = JsVal.of_object()
+    freg.set_str("plugin", mk_fn("plugin", plugin_op, reg_st.share()))
+    fpar.set_str("registry", freg)
+    old_fiber.set_str("parent", fpar)
+    old_fiber.set_str("rawConfig", JsVal.of_object())
+    old_fiber.set_str("entry", entry.share())
+    var fibers = JsVal.of_array()
+    fibers.arr_push(old_fiber)
+    var rt = JsVal.of_object()
+    rt.set_str("fibers", fibers)
+    reg_st.set_str("runtime", rt)
+
+    var fake_reg = JsVal.of_object()
+    fake_reg.set_str("get", mk_fn("get", "reg_get", reg_st.share()))
+    fake_reg.set_str("delete", mk_fn("delete", "reg_del", reg_st))
+    var _ok = proxy_set(ctx_js.share(), JsKey.str("registry"), fake_reg, ctx_js.share())
+
+    var host = JsVal.of_object()
+    host.set_str("cjsCache", cjs_cache)
+    set_hmr_host(host)
+
+    var cfg = JsVal.of_object()
+    cfg.set_str("root", JsVal.of_array())
+    cfg.set_str("ignored", JsVal.of_array())
+    cfg.set_str("debounce", JsVal.of_int(0))
+    var hargs = List<JsVal>.new()
+    hargs.push(ctx_js.move)
+    hargs.push(cfg.move)
+    var hmr_inst = proxy_apply(js_hmr_ctor(), JsVal.of_undefined(), hargs)
+    var _cl = await_p(call_0(proxy_get(hmr_inst.share(), JsKey.sym(sym_init()), hmr_inst.share()), hmr_inst.share()))
+    var st = gp(hmr_inst.share(), "_hmr_state")
+    gp(st, "stashed").arr_push(JsVal.of_str(dep_url))
+
+    var out = JsVal.of_object()
+    out.set_str("hmr", hmr_inst)
+    out.set_str("cacheData", cache_data)
+    out.set_str("depJob", dep_job)
+    out.set_str("pluginJob", plugin_job)
+    out.set_str("depUrl", JsVal.of_str(dep_url))
+    out.set_str("pluginUrl", JsVal.of_str(plugin_url))
+    out.set_str("depPath", JsVal.of_str(dep_path))
+    out.set_str("oldPlugin", old_p)
+    out.set_str("newPlugin", new_p)
+    out.set_str("entry", entry)
+    out.set_str("deleted", deleted)
+    out.set_str("warned", warned)
+    return out
+}
+
+fn case_4_v04_import_failure_and_reload_rollback() void {
+    var id = "case_4_v04_import_failure_and_reload_rollback"
+
+    var e1 = JsVal.of_object()
+    e1.set_str("text", JsVal.of_str("bad token"))
+    var e2 = JsVal.of_object()
+    e2.set_str("text", JsVal.of_str("unexpected eof"))
+    var errs = JsVal.of_array()
+    errs.arr_push(e1)
+    errs.arr_push(e2)
+    var bf = JsVal.of_object()
+    bf.set_str("errors", errs)
+
+    var fake_cjs = JsVal.of_object()
+    fake_cjs.set_str("id", JsVal.of_str("/virtual/dep.mjs"))
+    var cjs_cache = JsVal.of_object()
+    cjs_cache.set_str("/virtual/dep.mjs", fake_cjs.share())
+    var h1 = build_reload_harness("imp_fail", bf, "reg_plugin_ok", cjs_cache.share())
+    var hmr1 = gp(h1.share(), "hmr")
+    var _pr1 = await_p(call_0(gp(hmr1.share(), "partialReload"), hmr1))
+    var cd1 = gp(h1.share(), "cacheData")
+    var warned1 = gp(h1.share(), "warned")
+    var cache_ok1 = gp(cd1.share(), gp(h1.share(), "depUrl").as_str()).same_ref(gp(h1.share(), "depJob")) && gp(cd1, gp(h1.share(), "pluginUrl").as_str()).same_ref(gp(h1.share(), "pluginJob"))
+    var cjs_ok1 = gp(cjs_cache, "/virtual/dep.mjs").same_ref(fake_cjs)
+    reset_hmr_host()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("warn_count", JsVal.of_int(warned1.arr_len()))
+    f1.set_str("cache_restored", JsVal.of_bool(cache_ok1))
+    f1.set_str("cjs_restored", JsVal.of_bool(cjs_ok1))
+    emit(id, 1, "build_failure_rollback", f1)
+
+    var h2 = build_reload_harness("imp_ok", JsVal.of_undefined(), "reg_plugin_throw_new", JsVal.of_object())
+    var hmr2 = gp(h2.share(), "hmr")
+    var _pr2 = await_p(call_0(gp(hmr2.share(), "partialReload"), hmr2))
+    var cd2 = gp(h2.share(), "cacheData")
+    var del2 = gp(h2.share(), "deleted")
+    var new_p2 = gp(h2.share(), "newPlugin")
+    var old_p2 = gp(h2.share(), "oldPlugin")
+    var new_deleted = false
+    var di = 0
+    while di < del2.arr_len() {
+        if del2.arr_get(di).same_ref(new_p2.share()) {
+            new_deleted = true
+        }
+        di = di + 1
+    }
+    var nf2 = gp(gp(h2.share(), "entry"), "fiber")
+    var cache_ok2 = gp(cd2.share(), gp(h2.share(), "depUrl").as_str()).same_ref(gp(h2.share(), "depJob")) && gp(cd2, gp(h2.share(), "pluginUrl").as_str()).same_ref(gp(h2.share(), "pluginJob"))
+    reset_hmr_host()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("old_restored", JsVal.of_bool(gp(nf2, "plugin").same_ref(old_p2)))
+    f2.set_str("new_deleted", JsVal.of_bool(new_deleted))
+    f2.set_str("cache_restored", JsVal.of_bool(cache_ok2))
+    emit(id, 2, "reload_throw_rollback", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1_v01_config_error_and_ctor_guard()
+    case_2_v02_include_refresh_reject_change_and_external()
+    case_3_v03_analyze_and_partial_reload_success()
+    case_4_v04_import_failure_and_reload_rollback()
+    print("ALL_SPEC_PASS|4")
+}

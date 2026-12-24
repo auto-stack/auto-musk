@@ -1,0 +1,1459 @@
+// Pure Auto `@deepseek-ai/cordis-plugin-hmr` mirrored from
+// `vendor/hmr/src/index.ts`
+// (blob f7a49cbffe81eab438aa7c408bf81d895b0f34d3) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use schemastery.index.Schema
+use schemastery.index.schema_array
+use schemastery.index.schema_natural
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+
+pub use error.code_frame_columns
+pub use error.handle_error
+pub use error.is_build_failure
+pub use error.reset_hmr_read_file_hook
+pub use error.set_hmr_read_file_hook
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+const FN_REGULAR int = 0
+const FN_ARROW int = 1
+
+var _hmr_cfg_box List<Schema> = List<Schema>.new()
+var _hmr_ctor_box List<JsVal> = List<JsVal>.new()
+var _hmr_host_box List<JsVal> = List<JsVal>.new()
+var _hmr_host_set bool = false
+
+fn hmr_opt_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return ""
+}
+
+fn hmr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn hmr_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn hmr_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn hmr_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn hmr_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn hmr_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    args.push(a2.move)
+    return proxy_apply(f, this_arg, args)
+}
+
+fn hmr_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn hmr_ctx_root_id(ctx_js JsVal) int {
+    var refl = hmr_gp(ctx_js, "reflect")
+    if is_nullable(refl) {
+        return 0
+    }
+    var rid = hmr_gp(refl, "_root_id")
+    if rid.tag() == TAG_INT {
+        return rid.as_int()
+    }
+    return 0
+}
+
+fn hmr_ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: hmr_ctx_root_id(ctx_js)
+    }
+}
+
+fn hmr_starts_with(s Str, prefix Str) bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn hmr_str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn hmr_norm_slashes(p Str) Str {
+    var out = ""
+    var i = 0
+    while i < p.len() {
+        var ch = p.slice(i, i + 1).to(Str)
+        if ch == "\\" {
+            out = out + "/"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn hmr_is_abs(p Str) bool {
+    var n = hmr_norm_slashes(p)
+    if hmr_starts_with(n.clone(), "/") {
+        return true
+    }
+    if n.len() >= 3 && n.slice(1, 3).to(Str) == ":/" {
+        return true
+    }
+    return false
+}
+
+fn hmr_split_path(p Str) List<Str> {
+    var n = hmr_norm_slashes(p)
+    var out = List<Str>.new()
+    var start = 0
+    var i = 0
+    while i < n.len() {
+        if n.slice(i, i + 1).to(Str) == "/" {
+            if i > start {
+                out.push(n.slice(start, i).to(Str))
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < n.len() {
+        out.push(n.slice(start, n.len()).to(Str))
+    }
+    return out
+}
+
+fn hmr_resolve_path(base Str, rel Str) Str {
+    var r = hmr_norm_slashes(rel.clone())
+    var combined = r.clone()
+    if !hmr_is_abs(r.clone()) {
+        var b = hmr_norm_slashes(base)
+        combined = b + "/" + r
+    }
+    var drive = ""
+    var rest = combined.clone()
+    if combined.len() >= 2 && combined.slice(1, 2).to(Str) == ":" {
+        drive = combined.slice(0, 2).to(Str)
+        rest = combined.slice(2, combined.len()).to(Str)
+    }
+    var parts = hmr_split_path(rest)
+    var stack = List<Str>.new()
+    var i = 0
+    while i < parts.len() {
+        var seg = parts.get(i).clone()
+        if seg == "." || seg == "" {
+            var _skip = 0
+        } else if seg == ".." {
+            if stack.len() > 0 {
+                var trimmed = List<Str>.new()
+                var ti = 0
+                while ti < stack.len() - 1 {
+                    trimmed.push(stack.get(ti).clone())
+                    ti = ti + 1
+                }
+                stack = trimmed
+            }
+        } else {
+            stack.push(seg.move)
+        }
+        i = i + 1
+    }
+    var joined = ""
+    var j = 0
+    while j < stack.len() {
+        joined = joined + "/" + stack.get(j).clone()
+        j = j + 1
+    }
+    if joined == "" {
+        joined = "/"
+    }
+    return drive + joined
+}
+
+fn hmr_relative_path(from_dir Str, to_path Str) Str {
+    var a_full = hmr_resolve_path("/", from_dir)
+    var b_full = hmr_resolve_path("/", to_path)
+    var a_parts = hmr_split_path(a_full)
+    var b_parts = hmr_split_path(b_full)
+    var common = 0
+    var min_len = a_parts.len()
+    if b_parts.len() < min_len { min_len = b_parts.len() }
+    var done = false
+    while common < min_len && !done {
+        if a_parts.get(common).clone() == b_parts.get(common).clone() {
+            common = common + 1
+        } else {
+            done = true
+        }
+    }
+    var out = ""
+    var up = a_parts.len() - common
+    var u = 0
+    while u < up {
+        if out == "" { out = ".." } else { out = out + "/.." }
+        u = u + 1
+    }
+    var k = common
+    while k < b_parts.len() {
+        var seg = b_parts.get(k).clone()
+        if out == "" { out = seg } else { out = out + "/" + seg }
+        k = k + 1
+    }
+    return out
+}
+
+pub fn hmr_path_to_file_url(p Str) Str {
+    var n = hmr_resolve_path("/", p)
+    if hmr_starts_with(n.clone(), "/") {
+        return "file://" + n
+    }
+    return "file:///" + n
+}
+
+pub fn hmr_file_url_to_path(url Str) Str {
+    if hmr_starts_with(url.clone(), "file:///") {
+        var rest = url.slice(8, url.len()).to(Str)
+        if rest.len() >= 2 && rest.slice(1, 2).to(Str) == ":" {
+            return rest
+        }
+        return "/" + rest
+    }
+    if hmr_starts_with(url.clone(), "file://") {
+        return url.slice(7, url.len()).to(Str)
+    }
+    return url
+}
+
+fn hmr_url_dir(base_url Str) Str {
+    if base_url == "" {
+        return "/"
+    }
+    var p = hmr_file_url_to_path(base_url)
+    var n = hmr_norm_slashes(p)
+    var last = -1
+    var i = 0
+    while i < n.len() {
+        if n.slice(i, i + 1).to(Str) == "/" {
+            last = i
+        }
+        i = i + 1
+    }
+    if last <= 0 {
+        return "/"
+    }
+    return n.slice(0, last).to(Str)
+}
+
+fn hmr_glob_match_at(pat Str, pi int, txt Str, ti int) bool {
+    var pn = pat.len()
+    var tn = txt.len()
+    var p_idx = pi
+    var t_idx = ti
+    while p_idx < pn && t_idx < tn {
+        var pc = pat.slice(p_idx, p_idx + 1).to(Str)
+        if pc == "*" {
+            if p_idx + 1 < pn && pat.slice(p_idx + 1, p_idx + 2).to(Str) == "*" {
+                var next_pi = p_idx + 2
+                if next_pi < pn && pat.slice(next_pi, next_pi + 1).to(Str) == "/" {
+                    next_pi = next_pi + 1
+                }
+                var k = t_idx
+                while k <= tn {
+                    if hmr_glob_match_at(pat.clone(), next_pi, txt.clone(), k) {
+                        return true
+                    }
+                    k = k + 1
+                }
+                return false
+            }
+            var k2 = t_idx
+            while k2 <= tn {
+                if hmr_glob_match_at(pat.clone(), p_idx + 1, txt.clone(), k2) {
+                    return true
+                }
+                if k2 < tn && txt.slice(k2, k2 + 1).to(Str) == "/" {
+                    return false
+                }
+                k2 = k2 + 1
+            }
+            return false
+        }
+        if pc == "?" {
+            if txt.slice(t_idx, t_idx + 1).to(Str) == "/" {
+                return false
+            }
+            p_idx = p_idx + 1
+            t_idx = t_idx + 1
+        } else if pc == txt.slice(t_idx, t_idx + 1).to(Str) {
+            p_idx = p_idx + 1
+            t_idx = t_idx + 1
+        } else {
+            return false
+        }
+    }
+    while p_idx < pn {
+        if pat.slice(p_idx, p_idx + 1).to(Str) == "*" {
+            p_idx = p_idx + 1
+        } else if p_idx == pn - 1 && pat.slice(p_idx, p_idx + 1).to(Str) == "/" {
+            p_idx = p_idx + 1
+        } else {
+            return false
+        }
+    }
+    return t_idx == tn
+}
+
+/// Pure Auto matcher covering the glob subset used by HMR `ignored` patterns.
+pub fn picomatch_match(patterns JsVal, raw_path Str) bool {
+    var p = hmr_norm_slashes(raw_path)
+    if hmr_starts_with(p.clone(), "./") {
+        p = p.slice(2, p.len()).to(Str)
+    }
+    if patterns.tag() != TAG_ARRAY {
+        return false
+    }
+    var n = patterns.arr_len()
+    var i = 0
+    while i < n {
+        var pat = hmr_norm_slashes(hmr_opt_str(patterns.arr_get(i)))
+        if hmr_glob_match_at(pat.clone(), 0, p.clone(), 0) {
+            return true
+        }
+        if hmr_glob_match_at(pat + "/**", 0, p.clone(), 0) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn hmr_arr_has_str(arr JsVal, val Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        if hmr_opt_str(arr.arr_get(i)) == val {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn hmr_arr_add_str(arr JsVal, val Str) void {
+    if !hmr_arr_has_str(arr.share(), val.clone()) {
+        arr.arr_push(JsVal.of_str(val))
+    }
+}
+
+fn hmr_arr_del_str(arr JsVal, val Str) JsVal {
+    var next = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        var cur = hmr_opt_str(arr.arr_get(i))
+        if cur != val {
+            next.arr_push(JsVal.of_str(cur))
+        }
+        i = i + 1
+    }
+    return next
+}
+
+fn hmr_is_excluded(url Str) bool {
+    return hmr_starts_with(url.clone(), "node:") || hmr_str_contains(url, "/node_modules/")
+}
+
+fn hmr_clone_arr(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn hmr_load_deps_walk(job JsVal, ignored JsVal, deps JsVal) void {
+    if is_nullable(job) || job.tag() != TAG_OBJECT {
+        return
+    }
+    var url = hmr_opt_str(hmr_gp(job.share(), "url"))
+    if url == "" {
+        return
+    }
+    if hmr_arr_has_str(ignored.share(), url.clone()) || hmr_arr_has_str(deps.share(), url.clone()) {
+        return
+    }
+    if hmr_is_excluded(url.clone()) {
+        return
+    }
+    deps.arr_push(JsVal.of_str(url))
+    var linked = hmr_gp(job, "linked")
+    if linked.tag() == TAG_ARRAY {
+        var i = 0
+        while i < linked.arr_len() {
+            hmr_load_deps_walk(linked.arr_get(i), ignored.share(), deps.share())
+            i = i + 1
+        }
+    }
+}
+
+/// Recursively collect module dependency URLs from a `ModuleJob` (`loadDependencies`).
+pub fn load_dependencies(job JsVal, ignored JsVal) JsVal {
+    var deps = JsVal.of_array()
+    var ign = ignored
+    if ign.tag() != TAG_ARRAY {
+        ign = JsVal.of_array()
+    }
+    hmr_load_deps_walk(job, ign, deps.share())
+    return promise_resolve(deps)
+}
+
+/// Set host hooks `{ watch, realpath, argv1, cjsCache }` for deterministic HMR testing.
+pub fn set_hmr_host(host JsVal) void {
+    if !is_nullable(host) && host.tag() == TAG_OBJECT {
+        if _hmr_host_box.len() == 0 {
+            _hmr_host_box.push(host.move)
+        } else {
+            _hmr_host_box.set(0, host.move)
+        }
+        _hmr_host_set = true
+    } else {
+        _hmr_host_set = false
+    }
+}
+
+/// Reset custom HMR host hooks.
+pub fn reset_hmr_host() void {
+    _hmr_host_set = false
+}
+
+fn hmr_get_host() JsVal {
+    if _hmr_host_set && _hmr_host_box.len() > 0 {
+        return _hmr_host_box.get(0).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn hmr_mk_emitter_watcher() JsVal {
+    var w = JsVal.of_object()
+    w.set_str("_listeners", JsVal.of_object())
+    w.set_str("closed", JsVal.of_bool(false))
+    w.set_str("on", hmr_mk_fn("on", "w_on", w.share()))
+    w.set_str("once", hmr_mk_fn("once", "w_once", w.share()))
+    w.set_str("emit", hmr_mk_fn("emit", "w_emit", w.share()))
+    w.set_str("close", hmr_mk_fn("close", "w_close", w.share()))
+    return w
+}
+
+fn hmr_log(ctx_js JsVal, level Str, msg JsVal) void {
+    var lg = hmr_gp(ctx_js, "logger")
+    if is_nullable(lg) {
+        return
+    }
+    var fn_v = hmr_gp(lg.share(), level)
+    if fn_v.tag() == TAG_FUNC {
+        var _r = hmr_call_1(fn_v, lg, msg)
+    }
+}
+
+fn hmr_map_get(m JsVal, k Str) JsVal {
+    if is_nullable(m) {
+        return JsVal.of_undefined()
+    }
+    var get_fn = hmr_gp(m.share(), "get")
+    if get_fn.tag() == TAG_FUNC {
+        return hmr_call_1(get_fn, m, JsVal.of_str(k))
+    }
+    return hmr_gp(m, k)
+}
+
+fn hmr_map_has(m JsVal, k Str) bool {
+    if is_nullable(m) {
+        return false
+    }
+    var has_fn = hmr_gp(m.share(), "has")
+    if has_fn.tag() == TAG_FUNC {
+        return hmr_is_truthy(hmr_call_1(has_fn, m, JsVal.of_str(k)))
+    }
+    return hmr_gp(m, k).tag() != TAG_UNDEFINED
+}
+
+fn hmr_map_set(m JsVal, k Str, v JsVal) void {
+    if is_nullable(m) {
+        return
+    }
+    var set_fn = hmr_gp(m.share(), "set")
+    if set_fn.tag() == TAG_FUNC {
+        var _r = hmr_call_2(set_fn, m, JsVal.of_str(k), v)
+        return
+    }
+    var _ok = proxy_set(m.share(), JsKey.str(k), v, m)
+}
+
+fn hmr_map_delete(m JsVal, k Str) void {
+    if is_nullable(m) {
+        return
+    }
+    var del_fn = hmr_gp(m.share(), "delete")
+    if del_fn.tag() == TAG_FUNC {
+        var _r = hmr_call_1(del_fn, m, JsVal.of_str(k))
+        return
+    }
+    var _ok = proxy_set(m.share(), JsKey.str(k), JsVal.of_undefined(), m)
+}
+
+fn hmr_get_linked_urls(st JsVal, url Str) JsVal {
+    var internal = hmr_gp(st, "internal")
+    var cache = hmr_gp(internal, "loadCache")
+    var job = hmr_map_get(cache, url)
+    var out = JsVal.of_array()
+    if is_nullable(job) || job.tag() != TAG_OBJECT {
+        return out
+    }
+    var linked = hmr_gp(job, "linked")
+    if linked.tag() == TAG_ARRAY {
+        var i = 0
+        while i < linked.arr_len() {
+            var ch = linked.arr_get(i)
+            var cu = hmr_gp(ch, "url")
+            if cu.tag() == TAG_STR {
+                out.arr_push(cu)
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn hmr_analyze_changes_impl(st JsVal) void {
+    var stashed = hmr_gp(st.share(), "stashed")
+    var externals = hmr_gp(st.share(), "externals")
+    var accepted = hmr_clone_arr(stashed.share())
+    var declined = hmr_clone_arr(externals)
+    var pending = JsVal.of_array()
+
+    var i = 0
+    while i < stashed.arr_len() {
+        var u = hmr_opt_str(stashed.arr_get(i))
+        var children = hmr_get_linked_urls(st.share(), u)
+        var j = 0
+        while j < children.arr_len() {
+            var ch = hmr_opt_str(children.arr_get(j))
+            var skip = hmr_arr_has_str(accepted.share(), ch.clone()) || hmr_arr_has_str(declined.share(), ch.clone()) || hmr_is_excluded(ch.clone())
+            if !skip {
+                pending.arr_push(JsVal.of_str(ch))
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    while pending.arr_len() > 0 {
+        var idx = 0
+        var has_update = false
+        while idx < pending.arr_len() {
+            var url = hmr_opt_str(pending.arr_get(idx))
+            var children = hmr_get_linked_urls(st.share(), url.clone())
+            var is_declined = true
+            var is_accepted = false
+            var c = 0
+            while c < children.arr_len() && !is_accepted {
+                var child = hmr_opt_str(children.arr_get(c))
+                var skip_c = hmr_arr_has_str(declined.share(), child.clone()) || hmr_is_excluded(child.clone())
+                if !skip_c {
+                    if hmr_arr_has_str(accepted.share(), child.clone()) {
+                        is_accepted = true
+                    } else {
+                        is_declined = false
+                        if !hmr_arr_has_str(pending.share(), child.clone()) {
+                            has_update = true
+                            pending.arr_push(JsVal.of_str(child))
+                        }
+                    }
+                }
+                c = c + 1
+            }
+            if is_accepted || is_declined {
+                has_update = true
+                pending = hmr_arr_del_str(pending.share(), url.clone())
+                if is_accepted {
+                    hmr_arr_add_str(accepted.share(), url)
+                } else {
+                    hmr_arr_add_str(declined.share(), url)
+                }
+            } else {
+                idx = idx + 1
+            }
+        }
+        if !has_update {
+            var rem = 0
+            while rem < pending.arr_len() {
+                hmr_arr_add_str(declined.share(), hmr_opt_str(pending.arr_get(rem)))
+                rem = rem + 1
+            }
+            pending = JsVal.of_array()
+        }
+    }
+
+    st.set_str("accepted", accepted)
+    st.set_str("declined", declined)
+}
+
+fn hmr_resolve_specifier(internal JsVal, spec_name Str, parent_url Str) JsVal {
+    var ver = hmr_opt_str(hmr_gp(internal.share(), "version"))
+    var attrs = JsVal.of_object()
+    if ver == "v1" {
+        var r_fn = hmr_gp(internal.share(), "resolve")
+        return hmr_call_3(r_fn, internal, JsVal.of_str(spec_name), JsVal.of_str(parent_url), attrs)
+    }
+    var rs_fn = hmr_gp(internal.share(), "resolveSync")
+    var req = JsVal.of_object()
+    req.set_str("specifier", JsVal.of_str(spec_name))
+    req.set_str("attributes", attrs)
+    return promise_resolve(hmr_call_2(rs_fn, internal, JsVal.of_str(parent_url), req))
+}
+
+fn hmr_try_resolve_url(internal JsVal, name_str Str, base_url Str) JsVal {
+    var res = JsVal.of_undefined()
+    var ok = true
+    try {
+        var p = hmr_resolve_specifier(internal, name_str, base_url)
+        if !is_nullable(p) && p.tag() == TAG_OBJECT && proxy_get(p.share(), JsKey.str("then"), p.share()).tag() == TAG_FUNC {
+            var st = promise_state(p.share())
+            if st == 1 {
+                res = promise_value(p)
+            } else {
+                res = p
+            }
+        } else {
+            res = p
+        }
+    } catch m {
+        var _e = take_thrown_val(m)
+        ok = false
+    }
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(ok))
+    out.set_str("res", res)
+    return out
+}
+
+fn hmr_try_unwrap(loader JsVal, ns JsVal) JsVal {
+    var uw = hmr_gp(loader.share(), "unwrapExports")
+    if uw.tag() == TAG_FUNC {
+        return hmr_call_1(uw, loader, ns)
+    }
+    return ns
+}
+
+fn hmr_reload_fibers(plugin JsVal, runtime JsVal, outer_stack JsVal) void {
+    if is_nullable(runtime) {
+        return
+    }
+    var fibers = hmr_gp(runtime, "fibers")
+    if fibers.tag() != TAG_ARRAY {
+        return
+    }
+    var snap = hmr_clone_arr(fibers)
+    var i = 0
+    while i < snap.arr_len() {
+        var old_fiber = snap.arr_get(i)
+        var par = hmr_gp(old_fiber.share(), "parent")
+        var reg = hmr_gp(par, "registry")
+        var p_fn = hmr_gp(reg.share(), "plugin")
+        var raw_cfg = hmr_gp(old_fiber.share(), "rawConfig")
+        var next_fiber = hmr_call_3(p_fn, reg, plugin.share(), raw_cfg, outer_stack.share())
+        var entry = hmr_gp(old_fiber, "entry")
+        if !is_nullable(next_fiber) && next_fiber.tag() == TAG_OBJECT {
+            var _ok1 = proxy_set(next_fiber.share(), JsKey.str("entry"), entry.share(), next_fiber.share())
+        }
+        if !is_nullable(entry) && entry.tag() == TAG_OBJECT {
+            var _ok2 = proxy_set(entry.share(), JsKey.str("fiber"), next_fiber, entry)
+        }
+        i = i + 1
+    }
+}
+
+fn hmr_try_delete_plugin(ctx_js JsVal, plugin JsVal) void {
+    var reg = hmr_gp(ctx_js.share(), "registry")
+    var del_fn = hmr_gp(reg.share(), "delete")
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        var _r = hmr_call_1(del_fn, reg, plugin)
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        hmr_log(ctx_js, "warn", err)
+    }
+}
+
+fn hmr_try_reload_one(ctx_js JsVal, new_plugin JsVal, runtime JsVal, outer_stack JsVal) JsVal {
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        hmr_reload_fibers(new_plugin, runtime, outer_stack)
+    } catch m {
+        err = take_thrown_val(m)
+        threw = true
+    }
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(!threw))
+    out.set_str("err", err)
+    return out
+}
+
+fn hmr_try_import(loader JsVal, filename Str, outer_stack JsVal) JsVal {
+    var imp_fn = hmr_gp(loader.share(), "import")
+    var threw = false
+    var val = JsVal.of_undefined()
+    try {
+        var r = hmr_call_2(imp_fn, loader, JsVal.of_str(filename), outer_stack)
+        if !is_nullable(r) && r.tag() == TAG_OBJECT && promise_state(r.share()) == 2 {
+            val = promise_reason(r)
+            threw = true
+        } else if !is_nullable(r) && r.tag() == TAG_OBJECT && promise_state(r.share()) == 1 {
+            val = promise_value(r)
+        } else {
+            val = r
+        }
+    } catch m {
+        val = take_thrown_val(m)
+        threw = true
+    }
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(!threw))
+    out.set_str("val", val)
+    return out
+}
+
+fn hmr_finalize_partial_reload(st JsVal, reloads JsVal, attempts JsVal, esm_backup JsVal, cjs_backup JsVal, cjs_cache JsVal) void {
+    var ctx_js = hmr_gp(st.share(), "ctx")
+    var internal = hmr_gp(st.share(), "internal")
+    var load_cache = hmr_gp(internal, "loadCache")
+    var outer_stack = hmr_gp(st.share(), "getOuterStack")
+    var failed = false
+    var i = 0
+    while i < reloads.arr_len() && !failed {
+        var rec = reloads.arr_get(i)
+        var rt = hmr_gp(rec.share(), "runtime")
+        if !is_nullable(rt) {
+            var old_plugin = hmr_gp(rec.share(), "plugin")
+            var fname = hmr_opt_str(hmr_gp(rec.share(), "filename"))
+            var new_plugin = hmr_gp(attempts.share(), fname)
+            hmr_try_delete_plugin(ctx_js.share(), old_plugin)
+            var rr = hmr_try_reload_one(ctx_js.share(), new_plugin, rt, outer_stack.share())
+            if !hmr_is_truthy(hmr_gp(rr.share(), "ok")) {
+                hmr_log(ctx_js.share(), "warn", hmr_gp(rr, "err"))
+                failed = true
+            }
+        }
+        i = i + 1
+    }
+    if failed {
+        hmr_rollback_caches(load_cache, esm_backup, cjs_cache, cjs_backup)
+        var k = 0
+        while k < reloads.arr_len() {
+            var rec2 = reloads.arr_get(k)
+            var rt2 = hmr_gp(rec2.share(), "runtime")
+            if !is_nullable(rt2) {
+                var fname2 = hmr_opt_str(hmr_gp(rec2.share(), "filename"))
+                var new_p = hmr_gp(attempts.share(), fname2)
+                var old_p = hmr_gp(rec2, "plugin")
+                hmr_try_delete_plugin(ctx_js.share(), new_p)
+                var _rb = hmr_try_reload_one(ctx_js.share(), old_p, rt2, outer_stack.share())
+            }
+            k = k + 1
+        }
+        return
+    }
+    var emit_fn = hmr_gp(ctx_js.share(), "emit")
+    if emit_fn.tag() == TAG_FUNC {
+        var _er = hmr_call_2(emit_fn, ctx_js, JsVal.of_str("hmr/reload"), reloads)
+    }
+    st.set_str("stashed", JsVal.of_array())
+}
+
+fn hmr_rollback_caches(load_cache JsVal, esm_backup JsVal, cjs_cache JsVal, cjs_backup JsVal) void {
+    var eks = esm_backup.own_enumerable_string_keys()
+    var i = 0
+    while i < eks.len() {
+        var u = eks.get(i).clone()
+        hmr_map_set(load_cache.share(), u.clone(), esm_backup.get_str(u))
+        i = i + 1
+    }
+    if !is_nullable(cjs_cache) && cjs_cache.tag() == TAG_OBJECT {
+        var cks = cjs_backup.own_enumerable_string_keys()
+        var j = 0
+        while j < cks.len() {
+            var fp = cks.get(j).clone()
+            var _ok = proxy_set(cjs_cache.share(), JsKey.str(fp.clone()), cjs_backup.get_str(fp), cjs_cache.share())
+            j = j + 1
+        }
+    }
+}
+
+fn hmr_partial_reload_impl(st JsVal) JsVal {
+    hmr_analyze_changes_impl(st.share())
+    var ctx_js = hmr_gp(st.share(), "ctx")
+    var loader = hmr_gp(ctx_js.share(), "loader")
+    var internal = hmr_gp(st.share(), "internal")
+    var load_cache = hmr_gp(internal.share(), "loadCache")
+    var accepted = hmr_gp(st.share(), "accepted")
+    var declined = hmr_gp(st.share(), "declined")
+    var outer_stack = hmr_gp(st.share(), "getOuterStack")
+
+    var entries_fn = hmr_gp(loader.share(), "entries")
+    var entries = JsVal.of_array()
+    if entries_fn.tag() == TAG_FUNC {
+        entries = hmr_call_0(entries_fn, loader.share())
+    }
+    var name_map = JsVal.of_object()
+    var ei = 0
+    while ei < entries.arr_len() {
+        var ent = entries.arr_get(ei)
+        var par = hmr_gp(ent.share(), "parent")
+        var tree = hmr_gp(par, "tree")
+        var tctx = hmr_gp(tree, "ctx")
+        var base_url = hmr_opt_str(hmr_gp(tctx, "baseUrl"))
+        var opt = hmr_gp(ent, "options")
+        var ename = hmr_opt_str(hmr_gp(opt, "name"))
+        if ename != "" {
+            var bucket = name_map.get_str(base_url.clone())
+            if bucket.tag() != TAG_ARRAY {
+                bucket = JsVal.of_array()
+                name_map.set_str(base_url, bucket.share())
+            }
+            hmr_arr_add_str(bucket, ename)
+        }
+        ei = ei + 1
+    }
+
+    var pending_jobs = JsVal.of_array()
+    var bks = name_map.own_enumerable_string_keys()
+    var bi = 0
+    while bi < bks.len() {
+        var burl = bks.get(bi).clone()
+        var names = name_map.get_str(burl.clone())
+        var ni = 0
+        while ni < names.arr_len() {
+            var pname = hmr_opt_str(names.arr_get(ni))
+            var rv = hmr_try_resolve_url(internal.share(), pname, burl.clone())
+            if !hmr_is_truthy(hmr_gp(rv.share(), "ok")) {
+                hmr_log(ctx_js.share(), "warn", hmr_gp(rv, "res"))
+            } else {
+                var rres = hmr_gp(rv, "res")
+                var rurl = hmr_opt_str(hmr_gp(rres, "url"))
+                if rurl != "" && !hmr_arr_has_str(declined.share(), rurl.clone()) {
+                    var job = hmr_map_get(load_cache.share(), rurl.clone())
+                    if !is_nullable(job) && job.tag() == TAG_OBJECT {
+                        var mod_obj = hmr_gp(job.share(), "module")
+                        var ns = JsVal.of_undefined()
+                        if !is_nullable(mod_obj) {
+                            var gns = hmr_gp(mod_obj.share(), "getNamespace")
+                            if gns.tag() == TAG_FUNC {
+                                ns = hmr_call_0(gns, mod_obj)
+                            }
+                        }
+                        var plg = hmr_try_unwrap(loader.share(), ns)
+                        if !is_nullable(plg) && plg.tag() != TAG_UNDEFINED {
+                            var pj = JsVal.of_object()
+                            pj.set_str("job", job)
+                            pj.set_str("plugin", plg)
+                            pj.set_str("url", JsVal.of_str(rurl.clone()))
+                            pending_jobs.arr_push(pj)
+                            hmr_arr_add_str(declined.share(), rurl)
+                        }
+                    }
+                }
+            }
+            ni = ni + 1
+        }
+        bi = bi + 1
+    }
+
+    var reloads = JsVal.of_array()
+    var reg = hmr_gp(ctx_js.share(), "registry")
+    var reg_get = hmr_gp(reg.share(), "get")
+    var pi = 0
+    while pi < pending_jobs.arr_len() {
+        var pj = pending_jobs.arr_get(pi)
+        var job = hmr_gp(pj.share(), "job")
+        var plg = hmr_gp(pj.share(), "plugin")
+        var jurl = hmr_opt_str(hmr_gp(pj, "url"))
+        declined = hmr_arr_del_str(declined.share(), jurl.clone())
+        var deps = JsVal.of_array()
+        hmr_load_deps_walk(job, declined.share(), deps.share())
+        hmr_arr_add_str(declined.share(), jurl.clone())
+        var hit = false
+        var di = 0
+        while di < deps.arr_len() && !hit {
+            if hmr_arr_has_str(accepted.share(), hmr_opt_str(deps.arr_get(di))) {
+                hit = true
+            }
+            di = di + 1
+        }
+        if hit {
+            var dj = 0
+            while dj < deps.arr_len() {
+                hmr_arr_add_str(accepted.share(), hmr_opt_str(deps.arr_get(dj)))
+                dj = dj + 1
+            }
+            var rt = JsVal.of_undefined()
+            if reg_get.tag() == TAG_FUNC {
+                rt = hmr_call_1(reg_get, reg.share(), plg.share())
+            }
+            var rec = JsVal.of_object()
+            rec.set_str("plugin", plg)
+            rec.set_str("filename", JsVal.of_str(jurl))
+            rec.set_str("runtime", rt)
+            reloads.arr_push(rec)
+        }
+        pi = pi + 1
+    }
+
+    var esm_backup = JsVal.of_object()
+    var cjs_backup = JsVal.of_object()
+    var host = hmr_get_host()
+    var cjs_cache = hmr_gp(host, "cjsCache")
+    var ai = 0
+    while ai < accepted.arr_len() {
+        var fname = hmr_opt_str(accepted.arr_get(ai))
+        var old_job = hmr_map_get(load_cache.share(), fname.clone())
+        esm_backup.set_str(fname.clone(), old_job)
+        hmr_map_delete(load_cache.share(), fname.clone())
+        if !is_nullable(cjs_cache) && cjs_cache.tag() == TAG_OBJECT {
+            var fp = hmr_file_url_to_path(fname)
+            var existing = hmr_gp(cjs_cache.share(), fp.clone())
+            if existing.tag() != TAG_UNDEFINED {
+                cjs_backup.set_str(fp.clone(), existing)
+                var _dk = proxy_set(cjs_cache.share(), JsKey.str(fp), JsVal.of_undefined(), cjs_cache.share())
+            }
+        }
+        ai = ai + 1
+    }
+
+    var attempts = JsVal.of_object()
+    var imp_err = false
+    var imp_fail_val = JsVal.of_undefined()
+    var ri = 0
+    while ri < reloads.arr_len() && !imp_err {
+        var rec = reloads.arr_get(ri)
+        var fname = hmr_opt_str(hmr_gp(rec, "filename"))
+        var ir = hmr_try_import(loader.share(), fname.clone(), outer_stack.share())
+        if !hmr_is_truthy(hmr_gp(ir.share(), "ok")) {
+            imp_err = true
+            imp_fail_val = hmr_gp(ir, "val")
+        } else {
+            var ns_val = hmr_gp(ir, "val")
+            attempts.set_str(fname, hmr_try_unwrap(loader.share(), ns_val))
+        }
+        ri = ri + 1
+    }
+    if imp_err {
+        handle_error(hmr_ctx_of_js(ctx_js), imp_fail_val)
+        hmr_rollback_caches(load_cache, esm_backup, cjs_cache, cjs_backup)
+        return promise_resolve(JsVal.of_undefined())
+    }
+
+    hmr_finalize_partial_reload(st, reloads, attempts, esm_backup, cjs_backup, cjs_cache)
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn hmr_handle_change(st JsVal, rel_path Str) JsVal {
+    var ctx_js = hmr_gp(st.share(), "ctx")
+    var loader = hmr_gp(ctx_js.share(), "loader")
+    var internal = hmr_gp(st.share(), "internal")
+    var watch_base = hmr_opt_str(hmr_gp(st.share(), "watchBaseDir"))
+    var base_dir = hmr_opt_str(hmr_gp(st.share(), "baseDir"))
+    var filename = hmr_resolve_path(watch_base, rel_path.clone())
+    var configured = hmr_resolve_path(base_dir, rel_path)
+    var url = hmr_path_to_file_url(filename.clone())
+
+    var externals = hmr_gp(st.share(), "externals")
+    if hmr_arr_has_str(externals, url.clone()) {
+        var exit_fn = hmr_gp(loader.share(), "exit")
+        if exit_fn.tag() == TAG_FUNC {
+            var _xr = hmr_call_0(exit_fn, loader)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+
+    var load_cache = hmr_gp(internal, "loadCache")
+    if hmr_map_has(load_cache, url.clone()) {
+        var stashed = hmr_gp(st.share(), "stashed")
+        hmr_arr_add_str(stashed, url)
+        var pr_fn = hmr_gp(st, "partialReloadDebounced")
+        if pr_fn.tag() == TAG_FUNC {
+            var _pr = hmr_call_0(pr_fn, JsVal.of_undefined())
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+
+    var entries_fn = hmr_gp(loader.share(), "entries")
+    var entries = JsVal.of_array()
+    if entries_fn.tag() == TAG_FUNC {
+        entries = hmr_call_0(entries_fn, loader)
+    }
+    var i = 0
+    while i < entries.arr_len() {
+        var ent = entries.arr_get(i)
+        var inc = hmr_gp(ent, "subtree")
+        if !is_nullable(inc) && inc.tag() == TAG_OBJECT {
+            var inc_file = hmr_opt_str(hmr_gp(inc.share(), "filename"))
+            if inc_file == filename || inc_file == configured {
+                var ref_fn = hmr_gp(inc.share(), "refresh")
+                if ref_fn.tag() == TAG_FUNC {
+                    var rp = hmr_call_0(ref_fn, inc)
+                    return promise_then(rp, JsVal.of_undefined(), hmr_mk_fn("warnIncErr", "warn_inc_err", ctx_js))
+                }
+                return promise_resolve(JsVal.of_undefined())
+            }
+        }
+        i = i + 1
+    }
+
+    var emit_fn = hmr_gp(ctx_js.share(), "emit")
+    if emit_fn.tag() == TAG_FUNC {
+        var _er = hmr_call_2(emit_fn, ctx_js, JsVal.of_str("hmr/change"), JsVal.of_str(url))
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn hmr_init_impl(inst JsVal) JsVal {
+    var st = hmr_gp(inst.share(), "_hmr_state")
+    var ctx_js = hmr_gp(st.share(), "ctx")
+    var cfg = hmr_gp(st.share(), "config")
+    var base_dir = hmr_opt_str(hmr_gp(st.share(), "baseDir"))
+    var root = hmr_gp(cfg.share(), "root")
+    if root.tag() != TAG_ARRAY {
+        root = JsVal.of_array()
+        root.arr_push(JsVal.of_str("."))
+    }
+    var ignored = hmr_gp(cfg.share(), "ignored")
+    if ignored.tag() != TAG_ARRAY {
+        ignored = JsVal.of_array()
+    }
+    var debounce_ms = 100
+    var db_v = hmr_gp(cfg, "debounce")
+    if db_v.tag() == TAG_INT {
+        debounce_ms = db_v.as_int()
+    }
+
+    var host = hmr_get_host()
+    var watch_base = base_dir.clone()
+    var rp_fn = hmr_gp(host.share(), "realpath")
+    if rp_fn.tag() == TAG_FUNC {
+        var rp_res = hmr_call_1(rp_fn, host.share(), JsVal.of_str(base_dir))
+        if rp_res.tag() == TAG_STR {
+            watch_base = rp_res.as_str()
+        } else if !is_nullable(rp_res) && promise_state(rp_res.share()) == 1 {
+            watch_base = hmr_opt_str(promise_value(rp_res))
+        }
+    }
+    st.set_str("watchBaseDir", JsVal.of_str(watch_base.clone()))
+
+    var externals = JsVal.of_array()
+    var argv1 = hmr_gp(host.share(), "argv1")
+    if argv1.tag() == TAG_STR && argv1.as_str() != "" {
+        var main_url = hmr_path_to_file_url(hmr_resolve_path("/", argv1.as_str()))
+        var internal = hmr_gp(st.share(), "internal")
+        var main_job = hmr_map_get(hmr_gp(internal, "loadCache"), main_url)
+        if !is_nullable(main_job) && main_job.tag() == TAG_OBJECT {
+            hmr_load_deps_walk(main_job, JsVal.of_array(), externals.share())
+        }
+    }
+    st.set_str("externals", externals)
+
+    var watcher = JsVal.of_undefined()
+    var watch_fn = hmr_gp(host, "watch")
+    if watch_fn.tag() == TAG_FUNC {
+        var wopts = JsVal.of_object()
+        wopts.set_str("cwd", JsVal.of_str(watch_base))
+        wopts.set_str("ignored", hmr_mk_fn("ignored", "match_ignored", st.share()))
+        wopts.set_str("ignoreInitial", JsVal.of_bool(true))
+        watcher = hmr_call_2(watch_fn, JsVal.of_undefined(), root.share(), wopts)
+    } else {
+        watcher = hmr_mk_emitter_watcher()
+    }
+    st.set_str("watcher", watcher.share())
+    var _dw = define_data_descriptor(inst, JsKey.str("watcher"), watcher.share(), true, false, true)
+
+    var db_fn = hmr_gp(ctx_js.share(), "debounce")
+    if db_fn.tag() == TAG_FUNC {
+        var pr_cb = hmr_mk_fn("partialReload", "partial_reload", st.share())
+        st.set_str("partialReloadDebounced", hmr_call_2(db_fn, ctx_js, pr_cb, JsVal.of_int(debounce_ms)))
+    } else {
+        st.set_str("partialReloadDebounced", hmr_mk_fn("partialReload", "partial_reload", st.share()))
+    }
+
+    var on_fn = hmr_gp(watcher.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var _c = hmr_call_2(on_fn, watcher.share(), JsVal.of_str("change"), hmr_mk_fn("onChange", "on_change", st.share()))
+    }
+
+    var rdy = promise_with_resolvers()
+    var rdy_state = JsVal.of_object()
+    rdy_state.set_str("state", JsVal.of_str("pending"))
+    rdy_state.set_str("resolve", hmr_gp(rdy.share(), "resolve"))
+    rdy_state.set_str("reject", hmr_gp(rdy.share(), "reject"))
+    rdy_state.set_str("ctx", hmr_gp(st.share(), "ctx"))
+
+    if root.arr_len() == 0 {
+        rdy_state.set_str("state", JsVal.of_str("resolved"))
+        var _rv = hmr_call_0(hmr_gp(rdy.share(), "resolve"), JsVal.of_undefined())
+    } else {
+        var once_fn = hmr_gp(watcher.share(), "once")
+        if once_fn.tag() == TAG_FUNC {
+            var _ro = hmr_call_2(once_fn, watcher.share(), JsVal.of_str("ready"), hmr_mk_fn("onReady", "on_ready", rdy_state.share()))
+        }
+    }
+    if on_fn.tag() == TAG_FUNC {
+        var _re = hmr_call_2(on_fn, watcher.share(), JsVal.of_str("error"), hmr_mk_fn("onError", "on_error", rdy_state))
+    }
+
+    var cleanup = hmr_mk_fn("closeWatcher", "close_watcher", st)
+    return promise_then(hmr_gp(rdy, "promise"), hmr_mk_fn("retCleanup", "ret_cleanup", cleanup), JsVal.of_undefined())
+}
+
+fn hmr_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "config_validate" {
+        var res = config_schema().standard().validate(hmr_arg(args, 0))
+        var out = JsVal.of_object()
+        if res.ok {
+            out.set_str("value", res.value)
+            return out
+        }
+        var issues = JsVal.of_array()
+        var issue = JsVal.of_object()
+        issue.set_str("message", JsVal.of_str(res.issue_message(0)))
+        if res.issue_has_path(0) {
+            issue.set_str("path", res.issue_path_ref(0))
+        }
+        issues.arr_push(issue)
+        out.set_str("issues", issues)
+        return out
+    }
+    if op == "ctor" {
+        var ctx_js = hmr_arg(args, 0)
+        var raw_cfg = hmr_arg(args, 1)
+        var target = this_arg
+        if target.tag() != TAG_OBJECT {
+            target = JsVal.of_object_with_proto(hmr_gp(js_hmr_ctor(), "prototype"))
+        }
+        var self_obj = Service.construct(target, hmr_ctx_of_js(ctx_js.share()), JsVal.of_str("hmr"))
+        var loader = hmr_gp(ctx_js.share(), "loader")
+        var internal = hmr_gp(loader, "internal")
+        if !hmr_is_truthy(internal) {
+            throw_js_val(new_error_with_stack("--expose-internals is required for HMR service", ""))
+        }
+        var cfg = raw_cfg
+        if cfg.tag() != TAG_OBJECT {
+            cfg = JsVal.of_object()
+        }
+        var base_opt = hmr_opt_str(hmr_gp(cfg.share(), "base"))
+        if base_opt == "" { base_opt = "." }
+        var ctx_base = hmr_opt_str(hmr_gp(ctx_js.share(), "baseUrl"))
+        var base_dir = hmr_resolve_path(hmr_url_dir(ctx_base), base_opt)
+        var st = JsVal.of_object()
+        st.set_str("ctx", ctx_js)
+        st.set_str("config", cfg.share())
+        st.set_str("internal", internal)
+        st.set_str("baseDir", JsVal.of_str(base_dir.clone()))
+        st.set_str("watchBaseDir", JsVal.of_str(base_dir.clone()))
+        st.set_str("externals", JsVal.of_array())
+        st.set_str("accepted", JsVal.of_array())
+        st.set_str("declined", JsVal.of_array())
+        st.set_str("stashed", JsVal.of_array())
+        st.set_str("getOuterStack", hmr_mk_fn("getOuterStack", "outer_stack", JsVal.of_undefined()))
+        var _ds = define_data_descriptor(self_obj.share(), JsKey.str("_hmr_state"), st, true, false, true)
+        self_obj.set_str("baseDir", JsVal.of_str(base_dir))
+        self_obj.set_str("config", cfg)
+        self_obj.set_str("getOuterStack", hmr_mk_fn("getOuterStack", "outer_stack", JsVal.of_undefined()))
+        return self_obj
+    }
+    if op == "svc_init" {
+        return hmr_init_impl(this_arg)
+    }
+    if op == "outer_stack" {
+        return JsVal.of_array()
+    }
+    if op == "get_linked" {
+        var st = hmr_gp(this_arg, "_hmr_state")
+        return promise_resolve(hmr_get_linked_urls(st, hmr_opt_str(hmr_arg(args, 0))))
+    }
+    if op == "analyze_changes" {
+        hmr_analyze_changes_impl(hmr_gp(this_arg, "_hmr_state"))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "partial_reload_method" {
+        return hmr_partial_reload_impl(hmr_gp(this_arg, "_hmr_state"))
+    }
+    if op == "partial_reload" {
+        return hmr_partial_reload_impl(state)
+    }
+    if op == "on_change" {
+        return hmr_handle_change(state, hmr_opt_str(hmr_arg(args, 0)))
+    }
+    if op == "warn_inc_err" {
+        hmr_log(state, "warn", hmr_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "match_ignored" {
+        var cfg = hmr_gp(state.share(), "config")
+        var ign = hmr_gp(cfg, "ignored")
+        var wb = hmr_opt_str(hmr_gp(state, "watchBaseDir"))
+        var rel = hmr_relative_path(wb, hmr_opt_str(hmr_arg(args, 0)))
+        return JsVal.of_bool(picomatch_match(ign, rel))
+    }
+    if op == "on_ready" {
+        state.set_str("state", JsVal.of_str("resolved"))
+        var rv = hmr_gp(state, "resolve")
+        return hmr_call_0(rv, JsVal.of_undefined())
+    }
+    if op == "on_error" {
+        var err = hmr_arg(args, 0)
+        if hmr_opt_str(hmr_gp(state.share(), "state")) == "pending" {
+            state.set_str("state", JsVal.of_str("rejected"))
+            var rj = hmr_gp(state, "reject")
+            return hmr_call_1(rj, JsVal.of_undefined(), err)
+        }
+        hmr_log(hmr_gp(state, "ctx"), "warn", err)
+        return JsVal.of_undefined()
+    }
+    if op == "close_watcher" {
+        var w = hmr_gp(state, "watcher")
+        var cfn = hmr_gp(w.share(), "close")
+        if cfn.tag() == TAG_FUNC {
+            return hmr_call_0(cfn, w)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "ret_cleanup" {
+        return state
+    }
+    if op == "w_on" {
+        var ev = hmr_opt_str(hmr_arg(args, 0))
+        var cb = hmr_arg(args, 1)
+        var ls = hmr_gp(state, "_listeners")
+        var arr = ls.get_str(ev.clone())
+        if arr.tag() != TAG_ARRAY {
+            arr = JsVal.of_array()
+            ls.set_str(ev, arr.share())
+        }
+        arr.arr_push(cb)
+        return state
+    }
+    if op == "w_once" {
+        var ev = hmr_opt_str(hmr_arg(args, 0))
+        var cb = hmr_arg(args, 1)
+        var ls = hmr_gp(state, "_listeners")
+        var arr = ls.get_str(ev.clone())
+        if arr.tag() != TAG_ARRAY {
+            arr = JsVal.of_array()
+            ls.set_str(ev, arr.share())
+        }
+        var wrap = JsVal.of_object()
+        wrap.set_str("cb", cb)
+        wrap.set_str("once", JsVal.of_bool(true))
+        arr.arr_push(wrap)
+        return state
+    }
+    if op == "w_emit" {
+        var ev = hmr_opt_str(hmr_arg(args, 0))
+        var payload = hmr_arg(args, 1)
+        var ls = hmr_gp(state, "_listeners")
+        var arr = ls.get_str(ev.clone())
+        if arr.tag() != TAG_ARRAY {
+            return JsVal.of_bool(false)
+        }
+        var next = JsVal.of_array()
+        var snap = hmr_clone_arr(arr.share())
+        var i = 0
+        while i < snap.arr_len() {
+            var item = snap.arr_get(i)
+            if item.tag() == TAG_FUNC {
+                var _r = hmr_call_1(item.share(), JsVal.of_undefined(), payload.share())
+                next.arr_push(item)
+            } else {
+                var cb = hmr_gp(item, "cb")
+                if cb.tag() == TAG_FUNC {
+                    var _r2 = hmr_call_1(cb, JsVal.of_undefined(), payload.share())
+                }
+            }
+            i = i + 1
+        }
+        ls.set_str(ev, next)
+        return JsVal.of_bool(snap.arr_len() > 0)
+    }
+    if op == "w_close" {
+        state.set_str("closed", JsVal.of_bool(true))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type HmrCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return hmr_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = HmrCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn hmr_mk_fn(name Str, op Str, state JsVal) JsVal {
+    var cb JsCallable = HmrCb { op: op, state: state }
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Build the Schemastery configuration schema (`Hmr.Config`) with Standard Schema support.
+pub fn config_schema() Schema {
+    if _hmr_cfg_box.len() == 0 {
+        var def_roots = JsVal.of_array()
+        def_roots.arr_push(JsVal.of_str("."))
+        var def_ign = JsVal.of_array()
+        def_ign.arr_push(JsVal.of_str("**/node_modules"))
+        def_ign.arr_push(JsVal.of_str("**/.*"))
+        def_ign.arr_push(JsVal.of_str("cache"))
+        def_ign.arr_push(JsVal.of_str("data"))
+
+        var fields = JsVal.of_object()
+        fields.set_str("base", schema_string().raw.share())
+        fields.set_str("root", schema_array(schema_string().raw.share()).default_val(def_roots).raw.share())
+        fields.set_str("ignored", schema_array(schema_string().raw.share()).default_val(def_ign).raw.share())
+        fields.set_str("debounce", schema_natural().default_val(JsVal.of_int(100)).raw.share())
+        var cfg_s = schema_object(fields)
+
+        var std_obj = JsVal.of_object()
+        std_obj.set_str("version", JsVal.of_int(1))
+        std_obj.set_str("vendor", JsVal.of_str("schemastery"))
+        std_obj.set_str("validate", hmr_mk_fn("validate", "config_validate", JsVal.of_undefined()))
+        cfg_s.raw.set_str("~standard", std_obj)
+        _hmr_cfg_box.push(cfg_s.move)
+    }
+    return Schema {
+        raw: _hmr_cfg_box.get(0).raw.share(),
+        uid_val: _hmr_cfg_box.get(0).uid_val
+    }
+}
+
+/// Validate and apply defaults to an HMR config object.
+pub fn parse_hmr_config(raw JsVal) JsVal {
+    return config_schema().call(raw)
+}
+
+/// JS constructor for `Hmr` (`Service` `"hmr"`, injects `["loader", "timer"]`).
+pub fn js_hmr_ctor() JsVal {
+    if _hmr_ctor_box.len() == 0 {
+        var cb JsCallable = HmrCb { op: "ctor", state: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("Hmr", Service.ctor_js(), cb)
+        var inj = JsVal.of_array()
+        inj.arr_push(JsVal.of_str("loader"))
+        inj.arr_push(JsVal.of_str("timer"))
+        ctor.set_str("inject", inj)
+        ctor.set_str("Config", config_schema().raw)
+        var p = hmr_gp(ctor.share(), "prototype")
+        p.set_str("getLinked", hmr_mk_fn("getLinked", "get_linked", JsVal.of_undefined()))
+        p.set_str("analyzeChanges", hmr_mk_fn("analyzeChanges", "analyze_changes", JsVal.of_undefined()))
+        p.set_str("partialReload", hmr_mk_fn("partialReload", "partial_reload_method", JsVal.of_undefined()))
+        var _di = define_data_descriptor(p, JsKey.sym(sym_init()), hmr_mk_fn("init", "svc_init", JsVal.of_undefined()), true, false, true)
+        _hmr_ctor_box.push(ctor.move)
+    }
+    return _hmr_ctor_box.get(0).share()
+}
+
+/// Typed handle to the `Hmr` Cordis service.
+pub type Hmr {
+    pub js_val JsVal
+
+    static fn ctor_js() JsVal {
+        return js_hmr_ctor()
+    }
+
+    static fn from_js(v JsVal) Hmr {
+        return Hmr { js_val: v }
+    }
+
+    fn get_linked(url Str) JsVal {
+        var f = hmr_gp(.js_val.share(), "getLinked")
+        return hmr_call_1(f, .js_val.share(), JsVal.of_str(url))
+    }
+
+    fn partial_reload() JsVal {
+        var f = hmr_gp(.js_val.share(), "partialReload")
+        return hmr_call_0(f, .js_val.share())
+    }
+}
