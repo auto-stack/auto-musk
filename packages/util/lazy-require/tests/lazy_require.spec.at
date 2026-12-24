@@ -1,0 +1,226 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-lazy-require` (PLAN-104).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_lazy_require.index.create_lazy_require
+use dsh_lazy_require.index.lazy_require_register_module
+use dsh_lazy_require.index.lazy_require_reset_host
+
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var nh = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > nh { return false }
+    var i = 0
+    while i + nn <= nh {
+        if hay.slice(i, i + nn).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn err_msg(e JsVal) Str {
+    if e.tag() == TAG_STR { return e.as_str() }
+    var m = gp(e, "message")
+    if m.tag() == TAG_STR { return m.as_str() }
+    return ""
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn cb_dispatch(op Str, st JsVal, _args List<JsVal>) JsVal {
+    if op == "load_obj" {
+        var c = gp(st.share(), "loads").as_int() + 1
+        st.set_str("loads", JsVal.of_int(c))
+        var out = JsVal.of_object()
+        out.set_str("value", JsVal.of_int(42))
+        return out
+    }
+    if op == "load_retry" {
+        var c = gp(st.share(), "loads").as_int() + 1
+        st.set_str("loads", JsVal.of_int(c))
+        var out = JsVal.of_object()
+        out.set_str("recovered", JsVal.of_bool(true))
+        return out
+    }
+    if op == "load_zero" {
+        var c = gp(st.share(), "loads").as_int() + 1
+        st.set_str("loads", JsVal.of_int(c))
+        return JsVal.of_int(0)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        return cb_dispatch(.op.clone(), .st.share(), args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_fn(name Str, op Str, st JsVal) JsVal {
+    return register_js_function(name, 0, false, JsVal.of_undefined(), SpecCb { op: op, st: st })
+}
+
+fn case_1_v01_lazy_init_and_cache_success() void {
+    var id = "case_1_v01_lazy_init_and_cache_success"
+    lazy_require_reset_host()
+    var st = JsVal.of_object()
+    st.set_str("loads", JsVal.of_int(0))
+    lazy_require_register_module("file:///mock/mod/value.cjs", mk_fn("load_obj", "load_obj", st.share()))
+    var load = create_lazy_require("./value.cjs", JsVal.of_str("file:///mock/mod/index.js"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("loads_before", gp(st.share(), "loads"))
+    emit(id, 1, "deferred_before_first_call", f1)
+
+    var first = call_0(load.share(), JsVal.of_undefined())
+    var second = call_0(load.share(), JsVal.of_undefined())
+    var third = call_0(load, JsVal.of_undefined())
+    var same12 = first.same_ref(second)
+    var same13 = first.same_ref(third)
+    var f2 = JsVal.of_object()
+    f2.set_str("value", gp(first, "value"))
+    f2.set_str("same_1_2", JsVal.of_bool(same12))
+    f2.set_str("same_1_3", JsVal.of_bool(same13))
+    f2.set_str("loads_after", gp(st, "loads"))
+    emit(id, 2, "cached_same_reference", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_failed_load_not_cached() void {
+    var id = "case_2_v02_failed_load_not_cached"
+    lazy_require_reset_host()
+    var load = create_lazy_require("./missing.cjs", JsVal.of_str("file:///mock/mod/index.js"))
+
+    var t1 = false
+    var m1 = false
+    try {
+        var _r1 = call_0(load.share(), JsVal.of_undefined())
+    } catch m {
+        t1 = true
+        m1 = str_contains(err_msg(take_thrown_val(m)), "missing.cjs")
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("threw", JsVal.of_bool(t1))
+    f1.set_str("mentions_spec", JsVal.of_bool(m1))
+    emit(id, 1, "first_failure", f1)
+
+    var t2 = false
+    var m2 = false
+    try {
+        var _r2 = call_0(load, JsVal.of_undefined())
+    } catch m {
+        t2 = true
+        m2 = str_contains(err_msg(take_thrown_val(m)), "missing.cjs")
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("threw", JsVal.of_bool(t2))
+    f2.set_str("mentions_spec", JsVal.of_bool(m2))
+    emit(id, 2, "second_failure_not_cached", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_retry_succeeds_after_failure() void {
+    var id = "case_3_v03_retry_succeeds_after_failure"
+    lazy_require_reset_host()
+    var st = JsVal.of_object()
+    st.set_str("loads", JsVal.of_int(0))
+    var load = create_lazy_require("./late.cjs", JsVal.of_str("file:///mock/mod/index.js"))
+
+    var t1 = false
+    try {
+        var _r1 = call_0(load.share(), JsVal.of_undefined())
+    } catch m {
+        var _e = take_thrown_val(m)
+        t1 = true
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("first_threw", JsVal.of_bool(t1))
+    f1.set_str("loads_after_fail", gp(st.share(), "loads"))
+    emit(id, 1, "fail_before_install", f1)
+
+    lazy_require_register_module("file:///mock/mod/late.cjs", mk_fn("load_retry", "load_retry", st.share()))
+    var r2 = call_0(load.share(), JsVal.of_undefined())
+    var r3 = call_0(load, JsVal.of_undefined())
+    var f2 = JsVal.of_object()
+    f2.set_str("recovered", gp(r2.share(), "recovered"))
+    f2.set_str("same_2_3", JsVal.of_bool(r2.same_ref(r3)))
+    f2.set_str("loads_final", gp(st, "loads"))
+    emit(id, 2, "retry_and_cache", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_falsy_value_cached_and_url_object() void {
+    var id = "case_4_v04_falsy_value_cached_and_url_object"
+    lazy_require_reset_host()
+    var st = JsVal.of_object()
+    st.set_str("loads", JsVal.of_int(0))
+    lazy_require_register_module("file:///mock/mod/zero.cjs", mk_fn("load_zero", "load_zero", st.share()))
+    var url_obj = JsVal.of_object()
+    url_obj.set_str("href", JsVal.of_str("file:///mock/mod/index.js"))
+    var load = create_lazy_require("./zero.cjs", url_obj)
+
+    var v1 = call_0(load.share(), JsVal.of_undefined())
+    var f1 = JsVal.of_object()
+    f1.set_str("first_value", v1)
+    f1.set_str("loads_after_1", gp(st.share(), "loads"))
+    emit(id, 1, "url_object_and_falsy_load", f1)
+
+    var v2 = call_0(load, JsVal.of_undefined())
+    var f2 = JsVal.of_object()
+    f2.set_str("second_value", v2)
+    f2.set_str("loads_after_2", gp(st, "loads"))
+    emit(id, 2, "falsy_value_cached", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1_v01_lazy_init_and_cache_success()
+    case_2_v02_failed_load_not_cached()
+    case_3_v03_retry_succeeds_after_failure()
+    case_4_v04_falsy_value_cached_and_url_object()
+    print("ALL_SPEC_PASS|4")
+}
