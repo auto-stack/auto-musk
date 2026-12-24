@@ -10,8 +10,11 @@ use cosmokit.index.str_to_utf16
 use schemastery.index.js_json_stringify
 use cordis.index.Context
 use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
 use cordis.index.Service
+use cordis.index.create_proxy
 use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
 use cordis.index.promise_resolve
 use cordis.index.proxy_apply
 use cordis.index.proxy_get
@@ -419,12 +422,15 @@ fn tr_report_observer_error(ctx_js JsVal, change JsVal, err JsVal) void {
 }
 
 fn tr_effect_register(ctx_js JsVal, setup_cb JsVal, cleanup_cb JsVal, label Str) JsVal {
-    var _r = tr_call_0(setup_cb, JsVal.of_undefined())
     var ef = tr_gp(ctx_js.share(), "effect")
     if ef.tag() == TAG_FUNC {
-        var eff_fn = tr_mk_fn("typertEffect", "ret_cleanup", cleanup_cb)
+        var box = JsVal.of_object()
+        box.set_str("setup", setup_cb)
+        box.set_str("cleanup", cleanup_cb)
+        var eff_fn = tr_mk_fn("typertEffect", "run_effect", box)
         return tr_call_2(ef, ctx_js, eff_fn, JsVal.of_str(label))
     }
+    var _r = tr_call_0(setup_cb, JsVal.of_undefined())
     return cleanup_cb
 }
 
@@ -775,7 +781,7 @@ fn tr_make_resources_view(ctx_js JsVal, store JsVal) JsVal {
     return v
 }
 
-fn tr_reg_contribution(st JsVal, contribution JsVal) JsVal {
+fn tr_reg_contribution(st JsVal, caller_ctx JsVal, contribution JsVal) JsVal {
     var pkg = tr_opt_str(tr_gp(contribution.share(), "package"))
     tr_validate_segment("package name", pkg.clone())
     var face = tr_gp(contribution.share(), "face")
@@ -838,7 +844,7 @@ fn tr_reg_contribution(st JsVal, contribution JsVal) JsVal {
     box.set_str("invocations", invs)
     box.set_str("owner", JsVal.of_object())
     return tr_effect_register(
-        tr_gp(st, "ctx"),
+        caller_ctx,
         tr_mk_fn("regSetup", "contrib_setup", box.share()),
         tr_mk_fn("regCleanup", "contrib_cleanup", box),
         "typert.register()"
@@ -908,16 +914,17 @@ fn tr_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         st.set_str("lookupStore", lkstore.share())
         st.set_str("contextStore", cstore.share())
         st.set_str("resourceStore", resstore.share())
-        var _ds = define_data_descriptor(self_obj.share(), JsKey.str("_tr_state"), st, true, false, true)
-        self_obj.set_str("local", tr_make_local_view(ctx_js.share(), lstore))
-        self_obj.set_str("remotes", tr_make_remotes_view(ctx_js.share(), rstore))
-        self_obj.set_str("lookups", tr_make_lookups_view(ctx_js.share(), lkstore))
-        self_obj.set_str("contexts", tr_make_contexts_view(ctx_js.share(), cstore))
-        self_obj.set_str("resources", tr_make_resources_view(ctx_js, resstore))
-        return self_obj
+        var _ds = define_data_descriptor(self_obj.share(), JsKey.str("_tr_state"), st.share(), true, false, true)
+        var handler JsProxyHandler = TypertProxyHandler { state: st }
+        var wrapped = create_proxy(self_obj, handler)
+        var refl = tr_gp(ctx_js.share(), "reflect")
+        var set_fn = tr_gp(refl.share(), "set")
+        var _sr = tr_call_2(set_fn, refl, JsVal.of_str("typert"), wrapped.share())
+        return wrapped
     }
-    if op == "ret_cleanup" {
-        return state
+    if op == "run_effect" {
+        var _r = tr_call_0(tr_gp(state.share(), "setup"), JsVal.of_undefined())
+        return tr_gp(state, "cleanup")
     }
     if op == "sub_setup" {
         var ls = tr_gp(tr_gp(state.share(), "src"), "listeners")
@@ -1024,7 +1031,18 @@ fn tr_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         return JsVal.of_undefined()
     }
     if op == "delegate_resolve" {
-        return promise_resolve(tr_call_1(state, JsVal.of_undefined(), tr_arg(args, 0)))
+        var threw = false
+        var res = JsVal.of_undefined()
+        try {
+            res = tr_call_1(state, JsVal.of_undefined(), tr_arg(args, 0))
+        } catch m {
+            res = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            return promise_reject(res)
+        }
+        return promise_resolve(res)
     }
     if op == "lookup_get" {
         return tr_lookup_get(tr_gp(state, "store"), tr_opt_str(tr_arg(args, 0)))
@@ -1284,7 +1302,12 @@ fn tr_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         )
     }
     if op == "m_register" {
-        return tr_reg_contribution(tr_gp(this_arg, "_tr_state"), tr_arg(args, 0))
+        var st = tr_gp(this_arg.share(), "_tr_state")
+        var caller_ctx = tr_gp(this_arg, "ctx")
+        if is_nullable(caller_ctx) {
+            caller_ctx = tr_gp(st.share(), "ctx")
+        }
+        return tr_reg_contribution(st, caller_ctx, tr_arg(args, 0))
     }
     if op == "m_get" {
         var st = tr_gp(this_arg, "_tr_state")
@@ -1340,6 +1363,56 @@ fn tr_dispatch(op Str, state JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         return zod_to_json_schema(tr_gp(rec, "schema"))
     }
     return JsVal.of_undefined()
+}
+
+type TypertProxyHandler as JsProxyHandler {
+    pub state JsVal
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if prop.kind == 0 {
+            var k = prop.str_key.clone()
+            var is_view = k == "local" || k == "remotes" || k == "lookups" || k == "contexts" || k == "resources"
+            if is_view {
+                var caller_ctx = tr_gp(receiver.share(), "ctx")
+                if is_nullable(caller_ctx) {
+                    caller_ctx = tr_gp(.state.share(), "ctx")
+                }
+                if k == "local" {
+                    return tr_make_local_view(caller_ctx, tr_gp(.state.share(), "localStore"))
+                }
+                if k == "remotes" {
+                    return tr_make_remotes_view(caller_ctx, tr_gp(.state.share(), "remoteStore"))
+                }
+                if k == "lookups" {
+                    return tr_make_lookups_view(caller_ctx, tr_gp(.state.share(), "lookupStore"))
+                }
+                if k == "contexts" {
+                    return tr_make_contexts_view(caller_ctx, tr_gp(.state.share(), "contextStore"))
+                }
+                if k == "resources" {
+                    return tr_make_resources_view(caller_ctx, tr_gp(.state.share(), "resourceStore"))
+                }
+            }
+        }
+        return proxy_get(target, prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        return proxy_set(target, prop, value, receiver)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return proxy_apply(target, this_arg, args)
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = TypertProxyHandler { state: .state.share() }
+        return h
+    }
 }
 
 type TrCb as JsCallable {

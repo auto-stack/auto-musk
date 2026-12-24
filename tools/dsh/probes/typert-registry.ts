@@ -226,6 +226,20 @@ async function case2(): Promise<void> {
     const disposeRem = ctx.typert.remotes.register({ package: '@fixture/remote', descriptors: [desc] })
     const remWhile = ctx.typert.remotes.list().length
     await disposeRem()
+
+    const childDesc = mkInv('@fixture/child#goals/child', 'child')
+    const childFiber = ctx.plugin({
+      inject: ['typert'],
+      apply(child: Context) {
+        child.typert.register(baseContribution(z.string(), [mkInv('@fixture/child-local#goals/l', 'l')]))
+        child.typert.remotes.register({ package: '@fixture/child-rem', descriptors: [childDesc] })
+      },
+    })
+    await childFiber
+    const childActive = ctx.typert.local.get('goals/l') !== undefined && ctx.typert.remotes.get('goals/child') !== undefined
+    await childFiber.dispose()
+    const childWithdrawn = ctx.typert.local.get('goals/l') === undefined && ctx.typert.remotes.get('goals/child') === undefined
+
     emit(id, 2, 'remote_validation_and_observer_containment', {
       bad_method_err: badMethod,
       bad_cancel_err: badCancel,
@@ -235,6 +249,8 @@ async function case2(): Promise<void> {
       remote_len_after: ctx.typert.remotes.list().length,
       second_observer_called: observed,
       warn_has_observer_error: warns.some(w => w.includes('observer failed')),
+      child_fiber_active: childActive,
+      child_fiber_withdrawn: childWithdrawn,
     })
   } finally {
     await ctx.fiber.dispose()
