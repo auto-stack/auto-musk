@@ -1,0 +1,414 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-attachment-local` Part 1 (PLAN-113).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use dsh_attachment.index.attachment_error_create
+use dsh_attachment_local.compression_limiter.compression_failure
+use dsh_attachment_local.compression_limiter.create_compression_limiter
+use dsh_attachment_local.encoding.WEBP_ENCODING_EFFORT
+use dsh_attachment_local.encoding.encode_first_within_limit
+use dsh_attachment_local.encoding.image_encoding_qualities
+use dsh_attachment_local.encoding.is_exhausted_encoding
+use dsh_attachment_local.image.detect_image
+use dsh_attachment_local.image.encoded_alpha_is_compatible
+use dsh_attachment_local.image.probe_image
+use dsh_attachment_local.normalization.can_pass_through_normalization
+use dsh_attachment_local.normalization.normalize_image
+use dsh_attachment_local.sharp.attachment_local_reset_sharp_host
+use dsh_attachment_local.sharp.make_synth_image
+use dsh_attachment_local.sharp.require_sharp
+
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn make_meta(format Str, w int, h int, depth Str, space Str, has_alpha bool) JsVal {
+    var m = JsVal.of_object()
+    m.set_str("format", JsVal.of_str(format))
+    m.set_str("width", JsVal.of_int(w))
+    m.set_str("height", JsVal.of_int(h))
+    m.set_str("pages", JsVal.of_int(1))
+    m.set_str("depth", JsVal.of_str(depth))
+    m.set_str("space", JsVal.of_str(space))
+    m.set_str("hasProfile", JsVal.of_bool(false))
+    m.set_str("hasAlpha", JsVal.of_bool(has_alpha))
+    return m
+}
+
+fn make_policy(max_pixels int, max_dim int, max_bytes int) JsVal {
+    var p = JsVal.of_object()
+    p.set_str("maxPixels", JsVal.of_int(max_pixels))
+    p.set_str("maxDimension", JsVal.of_int(max_dim))
+    p.set_str("maxBytes", JsVal.of_int(max_bytes))
+    return p
+}
+
+fn make_detected(mt Str, w int, h int, anim bool, carries bool, depth Str, space Str, has_alpha bool) JsVal {
+    var d = JsVal.of_object()
+    d.set_str("mediaType", JsVal.of_str(mt))
+    d.set_str("width", JsVal.of_int(w))
+    d.set_str("height", JsVal.of_int(h))
+    d.set_str("animated", JsVal.of_bool(anim))
+    d.set_str("carriesMetadata", JsVal.of_bool(carries))
+    d.set_str("depth", JsVal.of_str(depth))
+    d.set_str("space", JsVal.of_str(space))
+    d.set_str("hasAlpha", JsVal.of_bool(has_alpha))
+    return d
+}
+
+fn mk_byte_buf(n int) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("byteLength", JsVal.of_int(n))
+    return o
+}
+
+fn track_task(st JsVal, label Str) void {
+    var act = gp(st.share(), "active").as_int() + 1
+    st.set_str("active", JsVal.of_int(act))
+    var ma = gp(st.share(), "maxActive").as_int()
+    if act > ma {
+        st.set_str("maxActive", JsVal.of_int(act))
+    }
+    gp(st.share(), "order").arr_push(JsVal.of_str(label))
+    st.set_str("active", JsVal.of_int(act - 1))
+}
+
+fn spec_dispatch(op Str, st JsVal, _this JsVal, _args List<JsVal>) JsVal {
+    if op == "task1" {
+        track_task(st, "t1")
+        return promise_resolve(JsVal.of_str("a"))
+    }
+    if op == "task2" {
+        track_task(st, "t2")
+        throw_js_val(new_error_with_stack("sync-boom", ""))
+        return JsVal.of_undefined()
+    }
+    if op == "task3" {
+        track_task(st, "t3")
+        throw_js_val(JsVal.of_str("raw-str"))
+        return JsVal.of_undefined()
+    }
+    if op == "enc_cand" {
+        var c = gp(st.share(), "calls").as_int() + 1
+        st.set_str("calls", JsVal.of_int(c))
+        var out = JsVal.of_object()
+        out.set_str("data", mk_byte_buf(gp(st, "len").as_int()))
+        return promise_resolve(out)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, st: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn mk_cand(counter_st JsVal, n int) JsVal {
+    var cst = JsVal.of_object()
+    cst.set_str("calls", gp(counter_st.share(), "calls"))
+    // Use shared counter box via a wrapper object.
+    var fn_val = register_js_function("enc_cand", 0, false, JsVal.of_undefined(), CandCb { counter: counter_st, len: n })
+    return fn_val
+}
+
+type CandCb as JsCallable {
+    pub counter JsVal
+    pub len int
+
+    fn invoke(_this JsVal, _args List<JsVal>) JsVal {
+        var c = gp(.counter.share(), "calls").as_int() + 1
+        .counter.set_str("calls", JsVal.of_int(c))
+        var out = JsVal.of_object()
+        out.set_str("data", mk_byte_buf(.len))
+        return promise_resolve(out)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CandCb { counter: .counter.share(), len: .len }
+        return c
+    }
+}
+
+fn case_1_v01_limiter_and_encoding_ladder() void {
+    var id = "case_1_v01_limiter_and_encoding_ladder"
+    var orig_err = new_error_with_stack("boom", "")
+    var norm_non_err = compression_failure(JsVal.of_str("raw-str"))
+    var limiter = create_compression_limiter(1)
+    var run_fn = gp(limiter.share(), "run")
+
+    var tst = JsVal.of_object()
+    tst.set_str("active", JsVal.of_int(0))
+    tst.set_str("maxActive", JsVal.of_int(0))
+    tst.set_str("order", JsVal.of_array())
+
+    var p1 = call_1(run_fn.share(), limiter.share(), mk_cb("task1", tst.share()))
+    var p2 = call_1(run_fn.share(), limiter.share(), mk_cb("task2", tst.share()))
+    var p3 = call_1(run_fn, limiter, mk_cb("task3", tst.share()))
+    drain_microtasks()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("same_err_ref", JsVal.of_bool(compression_failure(orig_err.share()).same_ref(orig_err)))
+    f1.set_str("non_err_msg", gp(norm_non_err.share(), "message"))
+    f1.set_str("non_err_has_cause", JsVal.of_bool(proxy_has(norm_non_err.share(), JsKey.str("cause"))))
+    f1.set_str("non_err_cause", gp(norm_non_err, "cause"))
+    f1.set_str("max_active", gp(tst.share(), "maxActive"))
+    f1.set_str("order", gp(tst, "order"))
+    f1.set_str("r1", promise_value(p1))
+    f1.set_str("r2_msg", gp(promise_reason(p2), "message"))
+    f1.set_str("r3_msg", gp(promise_reason(p3), "message"))
+    emit(id, 1, "compression_limiter", f1)
+
+    var c1 = JsVal.of_object()
+    c1.set_str("calls", JsVal.of_int(0))
+    var a1 = JsVal.of_array()
+    a1.arr_push(mk_cand(c1.share(), 50))
+    a1.arr_push(mk_cand(c1.share(), 40))
+    a1.arr_push(mk_cand(c1.share(), 30))
+    var fp = encode_first_within_limit(a1, 100)
+    drain_microtasks()
+    var first_res = promise_value(fp)
+    var first_exh = is_exhausted_encoding(first_res.share())
+    var first_len = 0
+    if first_exh {
+        first_len = gp(gp(gp(first_res, "smallest"), "data"), "byteLength").as_int()
+    } else {
+        first_len = gp(gp(first_res, "data"), "byteLength").as_int()
+    }
+
+    var c2 = JsVal.of_object()
+    c2.set_str("calls", JsVal.of_int(0))
+    var a2 = JsVal.of_array()
+    a2.arr_push(mk_cand(c2.share(), 120))
+    a2.arr_push(mk_cand(c2.share(), 90))
+    a2.arr_push(mk_cand(c2.share(), 110))
+    var ep = encode_first_within_limit(a2, 50)
+    drain_microtasks()
+    var exh_res = promise_value(ep)
+    var exh_flag = is_exhausted_encoding(exh_res.share())
+    var exh_len = 0
+    if exh_flag {
+        exh_len = gp(gp(gp(exh_res, "smallest"), "data"), "byteLength").as_int()
+    } else {
+        exh_len = gp(gp(exh_res, "data"), "byteLength").as_int()
+    }
+
+    var emp_p = encode_first_within_limit(JsVal.of_array(), 100)
+    drain_microtasks()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("qualities", image_encoding_qualities())
+    f2.set_str("effort", JsVal.of_int(WEBP_ENCODING_EFFORT))
+    f2.set_str("first_calls", gp(c1, "calls"))
+    f2.set_str("first_len", JsVal.of_int(first_len))
+    f2.set_str("first_exhausted", JsVal.of_bool(first_exh))
+    f2.set_str("exh_calls", gp(c2, "calls"))
+    f2.set_str("exh_exhausted", JsVal.of_bool(exh_flag))
+    f2.set_str("exh_smallest_len", JsVal.of_int(exh_len))
+    f2.set_str("empty_msg", gp(promise_reason(emp_p), "message"))
+    emit(id, 2, "encoding_ladder_and_limit", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_image_probe_detect_and_alpha() void {
+    var id = "case_2_v02_image_probe_detect_and_alpha"
+    attachment_local_reset_sharp_host()
+    var png8x6 = make_synth_image(make_meta("png", 8, 6, "uchar", "srgb", false), 200)
+    var png10x10 = make_synth_image(make_meta("png", 10, 10, "uchar", "srgb", false), 250)
+    var png10x6 = make_synth_image(make_meta("png", 10, 6, "uchar", "srgb", false), 220)
+    var bad_bytes = JsVal.of_object()
+    bad_bytes.set_str("byteLength", JsVal.of_int(3))
+
+    var pp = probe_image(png8x6)
+    var bad_pp = probe_image(bad_bytes.share())
+    drain_microtasks()
+    var probed = promise_value(pp)
+
+    var o_jf = JsVal.of_object()
+    o_jf.set_str("mediaType", JsVal.of_str("image/jpeg"))
+    o_jf.set_str("hasAlpha", JsVal.of_bool(false))
+    var o_wf = JsVal.of_object()
+    o_wf.set_str("mediaType", JsVal.of_str("image/webp"))
+    o_wf.set_str("hasAlpha", JsVal.of_bool(false))
+    var o_wt = JsVal.of_object()
+    o_wt.set_str("mediaType", JsVal.of_str("image/webp"))
+    o_wt.set_str("hasAlpha", JsVal.of_bool(true))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("a_undef", JsVal.of_bool(encoded_alpha_is_compatible(JsVal.of_undefined(), o_jf.share())))
+    f1.set_str("a_webp_drop", JsVal.of_bool(encoded_alpha_is_compatible(JsVal.of_bool(true), o_wf)))
+    f1.set_str("a_jpeg_drop", JsVal.of_bool(encoded_alpha_is_compatible(JsVal.of_bool(true), o_jf)))
+    f1.set_str("a_webp_add", JsVal.of_bool(encoded_alpha_is_compatible(JsVal.of_bool(false), o_wt.share())))
+    f1.set_str("a_webp_keep", JsVal.of_bool(encoded_alpha_is_compatible(JsVal.of_bool(true), o_wt)))
+    f1.set_str("valid_media", gp(probed.share(), "mediaType"))
+    f1.set_str("valid_w", gp(probed.share(), "width"))
+    f1.set_str("valid_h", gp(probed.share(), "height"))
+    f1.set_str("valid_anim", gp(probed.share(), "animated"))
+    f1.set_str("valid_meta", gp(probed, "carriesMetadata"))
+    f1.set_str("invalid_code", gp(promise_reason(bad_pp), "code"))
+    emit(id, 1, "alpha_compat_and_probe", f1)
+
+    var lim_px = JsVal.of_object()
+    lim_px.set_str("maxPixels", JsVal.of_int(50))
+    var p_px = detect_image(png10x10, lim_px)
+
+    var lim_d8 = JsVal.of_object()
+    lim_d8.set_str("maxDimension", JsVal.of_int(8))
+    var p_d8 = detect_image(png10x6.share(), lim_d8)
+
+    var lim_d10 = JsVal.of_object()
+    lim_d10.set_str("maxDimension", JsVal.of_int(10))
+    var p_d10 = detect_image(png10x6, lim_d10)
+
+    var p_bad = detect_image(bad_bytes, JsVal.of_undefined())
+    drain_microtasks()
+    var exact = promise_value(p_d10)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("pixels_code", gp(promise_reason(p_px), "code"))
+    f2.set_str("dim_code", gp(promise_reason(p_d8), "code"))
+    f2.set_str("exact_w", gp(exact.share(), "width"))
+    f2.set_str("exact_h", gp(exact, "height"))
+    f2.set_str("bad_code", gp(promise_reason(p_bad), "code"))
+    emit(id, 2, "detect_limits", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_normalization_passthrough_and_resize() void {
+    var id = "case_3_v03_normalization_passthrough_and_resize"
+    attachment_local_reset_sharp_host()
+    var policy = make_policy(1000, 20, 1000)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("clean", JsVal.of_bool(can_pass_through_normalization(make_detected("image/png", 8, 6, false, false, "uchar", "srgb", false), 500, policy.share())))
+    f1.set_str("gif", JsVal.of_bool(can_pass_through_normalization(make_detected("image/gif", 8, 6, false, false, "uchar", "srgb", false), 500, policy.share())))
+    f1.set_str("animated", JsVal.of_bool(can_pass_through_normalization(make_detected("image/png", 8, 6, true, false, "uchar", "srgb", false), 500, policy.share())))
+    f1.set_str("metadata", JsVal.of_bool(can_pass_through_normalization(make_detected("image/png", 8, 6, false, true, "uchar", "srgb", false), 500, policy.share())))
+    f1.set_str("ushort", JsVal.of_bool(can_pass_through_normalization(make_detected("image/png", 8, 6, false, false, "ushort", "srgb", false), 500, policy.share())))
+    f1.set_str("over_bytes", JsVal.of_bool(can_pass_through_normalization(make_detected("image/png", 8, 6, false, false, "uchar", "srgb", false), 1001, policy.share())))
+    f1.set_str("over_pixels", JsVal.of_bool(can_pass_through_normalization(make_detected("image/png", 40, 30, false, false, "uchar", "srgb", false), 500, policy.share())))
+    f1.set_str("over_dim", JsVal.of_bool(can_pass_through_normalization(make_detected("image/png", 21, 1, false, false, "uchar", "srgb", false), 500, policy)))
+    emit(id, 1, "passthrough_matrix", f1)
+
+    var png8x6 = make_synth_image(make_meta("png", 8, 6, "uchar", "srgb", false), 200)
+    var dp8 = detect_image(png8x6.share(), JsVal.of_undefined())
+    drain_microtasks()
+    var det8 = promise_value(dp8)
+    var pt_p = normalize_image(png8x6.share(), det8, make_policy(10000, 100, 100000))
+    drain_microtasks()
+    var pt_res = promise_value(pt_p)
+
+    var png40x20 = make_synth_image(make_meta("png", 40, 20, "uchar", "srgb", false), 800)
+    var dp40 = detect_image(png40x20.share(), JsVal.of_undefined())
+    drain_microtasks()
+    var det40 = promise_value(dp40)
+    var rz_p = normalize_image(png40x20, det40, make_policy(10000, 20, 100000))
+    drain_microtasks()
+    var rz_res = promise_value(rz_p)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("same_ref", JsVal.of_bool(gp(pt_res.share(), "data").same_ref(png8x6)))
+    f2.set_str("pt_media", gp(pt_res.share(), "mediaType"))
+    f2.set_str("pt_w", gp(pt_res.share(), "width"))
+    f2.set_str("pt_h", gp(pt_res, "height"))
+    f2.set_str("rz_media", gp(rz_res.share(), "mediaType"))
+    f2.set_str("rz_w", gp(rz_res.share(), "width"))
+    f2.set_str("rz_h", gp(rz_res, "height"))
+    emit(id, 2, "normalize_passthrough_and_resize", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_normalization_errors_and_lazy_sharp() void {
+    var id = "case_4_v04_normalization_errors_and_lazy_sharp"
+    attachment_local_reset_sharp_host()
+    var policy = make_policy(1000, 20, 1000)
+    var bad_bytes = JsVal.of_object()
+    bad_bytes.set_str("byteLength", JsVal.of_int(3))
+
+    var p1 = normalize_image(bad_bytes.share(), make_detected("image/png", 5000, 5000, false, false, "float", "srgb", false), policy.share())
+    var p2 = normalize_image(bad_bytes.share(), make_detected("image/png", 5000, 5000, false, false, "ushort", "srgb", false), policy.share())
+    var p3 = normalize_image(bad_bytes, make_detected("image/jpeg", 5000, 5000, false, false, "uchar", "srgb", false), policy)
+    drain_microtasks()
+    var r1 = promise_reason(p1)
+    var r2 = promise_reason(p2)
+    var r3 = promise_reason(p3)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("err1_code", gp(r1.share(), "code"))
+    f1.set_str("err1_msg", gp(r1, "message"))
+    f1.set_str("err2_code", gp(r2.share(), "code"))
+    f1.set_str("err2_msg", gp(r2, "message"))
+    f1.set_str("err3_code", gp(r3.share(), "code"))
+    f1.set_str("err3_msg", gp(r3, "message"))
+    emit(id, 1, "normalize_error_labels", f1)
+
+    var s1 = require_sharp()
+    var s2 = require_sharp()
+    var ae = attachment_error_create("bad", "INVALID_IMAGE", JsVal.of_undefined())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("sharp_same_ref", JsVal.of_bool(s1.same_ref(s2)))
+    f2.set_str("att_same_ref", JsVal.of_bool(compression_failure(ae.share()).same_ref(ae)))
+    emit(id, 2, "verify_mismatch_and_lazy_sharp", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_limiter_and_encoding_ladder()
+    case_2_v02_image_probe_detect_and_alpha()
+    case_3_v03_normalization_passthrough_and_resize()
+    case_4_v04_normalization_errors_and_lazy_sharp()
+    print("ALL_SPEC_PASS|4")
+}

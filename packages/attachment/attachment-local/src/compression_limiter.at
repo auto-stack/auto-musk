@@ -1,0 +1,224 @@
+// Pure Auto `@deepseek-ai/dsh-attachment-local` compression limiter mirrored from
+// `packages/attachment/attachment-local/src/compression-limiter.ts`
+// (blob 26cc1c6ecb4375a6abb69c3e702a07d2fb1aac2e) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn cl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cl_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn cl_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn cl_is_error_instance(v JsVal) bool {
+    if v.tag() != TAG_OBJECT {
+        return false
+    }
+    var nm = cl_gp(v.share(), "name")
+    var ms = cl_gp(v.share(), "message")
+    var st = cl_gp(v, "stack")
+    return nm.tag() == TAG_STR && ms.tag() == TAG_STR && st.tag() == TAG_STR
+}
+
+/// Preserve Error rejections and normalize non-Error native binding values.
+pub fn compression_failure(reason JsVal) JsVal {
+    if cl_is_error_instance(reason.share()) {
+        return reason
+    }
+    var err = new_error_with_stack("Image compression task rejected with a non-Error value.", "")
+    var _dc = define_data_descriptor(err.share(), JsKey.str("cause"), reason, true, false, true)
+    return err
+}
+
+fn cl_shift_waiter(waiting JsVal) JsVal {
+    var n = waiting.arr_len()
+    if n == 0 {
+        return JsVal.of_undefined()
+    }
+    var first = waiting.arr_get(0)
+    var next_arr = JsVal.of_array()
+    var i = 1
+    while i < n {
+        next_arr.arr_push(waiting.arr_get(i))
+        i = i + 1
+    }
+    return cl_make_shift_res(first, next_arr)
+}
+
+fn cl_make_shift_res(head JsVal, rest JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("head", head)
+    o.set_str("rest", rest)
+    return o
+}
+
+fn cl_release(lim_st JsVal) void {
+    var cur = cl_gp(lim_st.share(), "active").as_int()
+    lim_st.set_str("active", JsVal.of_int(cur - 1))
+    var waiting = cl_gp(lim_st.share(), "waiting")
+    if waiting.arr_len() > 0 {
+        var sr = cl_shift_waiter(waiting)
+        var head = cl_gp(sr.share(), "head")
+        var rest = cl_gp(sr, "rest")
+        lim_st.set_str("waiting", rest)
+        var _r = cl_call_0(head, JsVal.of_undefined())
+    }
+}
+
+fn cl_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "run" {
+        var task_fn = JsVal.of_undefined()
+        if args.len() > 0 { task_fn = args.get(0).share() }
+        var pwr = promise_with_resolvers()
+        var promise = cl_gp(pwr.share(), "promise")
+        var resolve = cl_gp(pwr.share(), "resolve")
+        var reject = cl_gp(pwr, "reject")
+
+        var sst = JsVal.of_object()
+        sst.set_str("lim_st", st.share())
+        sst.set_str("task_fn", task_fn)
+        sst.set_str("resolve", resolve)
+        sst.set_str("reject", reject)
+        var starter = cl_mk_cb("start", sst)
+
+        var active = cl_gp(st.share(), "active").as_int()
+        var conc = cl_gp(st.share(), "concurrency").as_int()
+        if active < conc {
+            var _s = cl_call_0(starter, JsVal.of_undefined())
+        } else {
+            var waiting = cl_gp(st, "waiting")
+            waiting.arr_push(starter)
+        }
+        return promise
+    }
+    if op == "start" {
+        var lim_st = cl_gp(st.share(), "lim_st")
+        var active = cl_gp(lim_st.share(), "active").as_int()
+        lim_st.set_str("active", JsVal.of_int(active + 1))
+
+        var inv = cl_mk_cb("invoke_task", st.share())
+        var on_ok = cl_mk_cb("on_ok", st.share())
+        var on_err = cl_mk_cb("on_err", st)
+        var p1 = promise_then(promise_resolve(JsVal.of_undefined()), inv, JsVal.of_undefined())
+        var _p2 = promise_then(p1, on_ok, on_err)
+        return JsVal.of_undefined()
+    }
+    if op == "invoke_task" {
+        var task_fn = cl_gp(st, "task_fn")
+        var caught = ""
+        var out = JsVal.of_undefined()
+        try {
+            out = cl_call_0(task_fn, JsVal.of_undefined())
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            var err_val = take_thrown_val(caught)
+            var _rej = cl_reject_through_err(err_val)
+            return _rej
+        }
+        return out
+    }
+    if op == "on_ok" {
+        var lim_st = cl_gp(st.share(), "lim_st")
+        var resolve = cl_gp(st, "resolve")
+        var val = JsVal.of_undefined()
+        if args.len() > 0 { val = args.get(0).share() }
+        cl_release(lim_st)
+        var _r = cl_call_1(resolve, JsVal.of_undefined(), val)
+        return JsVal.of_undefined()
+    }
+    if op == "on_err" {
+        var lim_st = cl_gp(st.share(), "lim_st")
+        var reject = cl_gp(st, "reject")
+        var reason = JsVal.of_undefined()
+        if args.len() > 0 { reason = args.get(0).share() }
+        cl_release(lim_st)
+        var _r = cl_call_1(reject, JsVal.of_undefined(), compression_failure(reason))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+fn cl_reject_through_err(err JsVal) JsVal {
+    var pwr = promise_with_resolvers()
+    var rej = cl_gp(pwr.share(), "reject")
+    var _r = cl_call_1(rej, JsVal.of_undefined(), err)
+    return cl_gp(pwr, "promise")
+}
+
+type LimCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return cl_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LimCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn cl_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = LimCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Create a FIFO concurrency limiter (`new CompressionLimiter(concurrency)`).
+pub fn create_compression_limiter(concurrency int) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("concurrency", JsVal.of_int(concurrency))
+    st.set_str("active", JsVal.of_int(0))
+    st.set_str("waiting", JsVal.of_array())
+    var obj = JsVal.of_object()
+    var _dc = define_data_descriptor(obj.share(), JsKey.str("concurrency"), JsVal.of_int(concurrency), false, true, false)
+    obj.set_str("run", cl_mk_cb("run", st))
+    return obj
+}
+
+/// Auto structural facade for `CompressionLimiter`.
+pub type CompressionLimiter {
+    pub concurrency int
+    inner JsVal
+
+    static fn new(concurrency int) CompressionLimiter {
+        return CompressionLimiter {
+            concurrency: concurrency,
+            inner: create_compression_limiter(concurrency)
+        }
+    }
+
+    fn run(task_fn JsVal) JsVal {
+        var rf = cl_gp(.inner.share(), "run")
+        return cl_call_1(rf, .inner.share(), task_fn)
+    }
+}

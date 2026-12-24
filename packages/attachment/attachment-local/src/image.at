@@ -1,0 +1,267 @@
+// Pure Auto `@deepseek-ai/dsh-attachment-local` raster inspection mirrored from
+// `packages/attachment/attachment-local/src/image.ts`
+// (blob 402f076840cd31062dbf7cd1a21e92450f2fd500) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_attachment.index.attachment_error_create
+use dsh_attachment.index.is_attachment_error
+use sharp.require_sharp
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn im_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn im_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn im_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn im_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn im_media_type(format JsVal) Str {
+    if format.tag() != TAG_STR { return "" }
+    var f = format.as_str()
+    if f == "png" { return "image/png" }
+    if f == "jpeg" { return "image/jpeg" }
+    if f == "webp" { return "image/webp" }
+    if f == "gif" { return "image/gif" }
+    return ""
+}
+
+fn im_carries_retained_metadata(metadata JsVal) bool {
+    if im_gp(metadata.share(), "exif").tag() != TAG_UNDEFINED { return true }
+    if im_gp(metadata.share(), "xmp").tag() != TAG_UNDEFINED { return true }
+    if im_gp(metadata.share(), "iptc").tag() != TAG_UNDEFINED { return true }
+    if im_gp(metadata.share(), "icc").tag() != TAG_UNDEFINED { return true }
+    if im_is_truthy(im_gp(metadata.share(), "hasProfile")) { return true }
+    if im_gp(metadata.share(), "tifftagPhotoshop").tag() != TAG_UNDEFINED { return true }
+    if im_gp(metadata.share(), "comments").tag() != TAG_UNDEFINED { return true }
+    if im_gp(metadata, "orientation").tag() != TAG_UNDEFINED { return true }
+    return false
+}
+
+fn im_invalid_err(cause JsVal) JsVal {
+    if cause.tag() == TAG_UNDEFINED {
+        return attachment_error_create("Unsupported or malformed image data.", "INVALID_IMAGE", JsVal.of_undefined())
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("cause", cause)
+    return attachment_error_create("Unsupported or malformed image data.", "INVALID_IMAGE", opts)
+}
+
+fn im_wrap_err(err JsVal) JsVal {
+    if is_attachment_error(err.share()) {
+        return promise_reject(err)
+    }
+    return promise_reject(im_invalid_err(err))
+}
+
+/// Check alpha metadata for bytes produced by this package's encoders.
+pub fn encoded_alpha_is_compatible(source_has_alpha JsVal, output JsVal) bool {
+    if source_has_alpha.tag() == TAG_UNDEFINED {
+        return true
+    }
+    var src_a = im_is_truthy(source_has_alpha)
+    var out_a = im_is_truthy(im_gp(output.share(), "hasAlpha"))
+    if out_a == src_a {
+        return true
+    }
+    var mt = im_gp(output, "mediaType")
+    return src_a && !out_a && mt.tag() == TAG_STR && mt.as_str() == "image/webp"
+}
+
+fn im_map_metadata(metadata JsVal) JsVal {
+    var mt = im_media_type(im_gp(metadata.share(), "format"))
+    if mt == "" {
+        return promise_reject(im_invalid_err(JsVal.of_undefined()))
+    }
+    var orient = im_gp(metadata.share(), "orientation")
+    var transposed = orient.tag() == TAG_INT && orient.as_int() >= 5
+    var w = im_gp(metadata.share(), "width")
+    var h = im_gp(metadata.share(), "height")
+    var pages_v = im_gp(metadata.share(), "pages")
+    var pages = 1
+    if pages_v.tag() == TAG_INT {
+        pages = pages_v.as_int()
+    }
+    var out = JsVal.of_object()
+    out.set_str("mediaType", JsVal.of_str(mt))
+    if transposed {
+        out.set_str("width", h)
+        out.set_str("height", w)
+    } else {
+        out.set_str("width", w)
+        out.set_str("height", h)
+    }
+    out.set_str("animated", JsVal.of_bool(pages > 1))
+    out.set_str("carriesMetadata", JsVal.of_bool(im_carries_retained_metadata(metadata.share())))
+    out.set_str("depth", im_gp(metadata.share(), "depth"))
+    out.set_str("space", im_gp(metadata.share(), "space"))
+    out.set_str("hasAlpha", JsVal.of_bool(im_is_truthy(im_gp(metadata, "hasAlpha"))))
+    return out
+}
+
+fn im_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "map_meta" {
+        return im_map_metadata(args.get(0).share())
+    }
+    if op == "wrap_invalid" {
+        return im_wrap_err(args.get(0).share())
+    }
+    if op == "after_detect_meta" {
+        var detected = args.get(0).share()
+        var limits = im_gp(st.share(), "limits")
+        var image = im_gp(st, "image")
+        var w = im_gp(detected.share(), "width").as_int()
+        var h = im_gp(detected.share(), "height").as_int()
+        if limits.tag() == TAG_OBJECT {
+            var mp = im_gp(limits.share(), "maxPixels")
+            if mp.tag() != TAG_UNDEFINED {
+                var px = w.to(f64) * h.to(f64)
+                var lim_px = mp.as_f64()
+                if px > lim_px {
+                    return promise_reject(attachment_error_create("Image exceeds the configured decoded-pixel limit.", "IMAGE_TOO_MANY_PIXELS", JsVal.of_undefined()))
+                }
+            }
+            var md = im_gp(limits, "maxDimension")
+            if md.tag() != TAG_UNDEFINED {
+                var side = w
+                if h > side { side = h }
+                if side > md.as_int() {
+                    return promise_reject(attachment_error_create("Image exceeds the configured per-side pixel limit.", "IMAGE_DIMENSION_TOO_LARGE", JsVal.of_undefined()))
+                }
+            }
+        }
+        var raw_fn = im_gp(image.share(), "raw")
+        var raw_pipe = im_call_0(raw_fn, image)
+        var tb_fn = im_gp(raw_pipe.share(), "toBuffer")
+        var raw_p = im_call_0(tb_fn, raw_pipe)
+        var rst = JsVal.of_object()
+        rst.set_str("detected", detected)
+        return promise_then(promise_resolve(raw_p), im_mk_cb("return_detected", rst), JsVal.of_undefined())
+    }
+    if op == "return_detected" {
+        return im_gp(st, "detected")
+    }
+    return JsVal.of_undefined()
+}
+
+type ImCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return im_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ImCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn im_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = ImCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+fn im_sharp_opts() JsVal {
+    var o = JsVal.of_object()
+    o.set_str("failOn", JsVal.of_str("error"))
+    o.set_str("limitInputPixels", JsVal.of_bool(false))
+    return o
+}
+
+fn im_image_metadata(image JsVal) JsVal {
+    var mf = im_gp(image.share(), "metadata")
+    var p = im_call_0(mf, image)
+    return promise_then(promise_resolve(p), im_mk_cb("map_meta", JsVal.of_object()), JsVal.of_undefined())
+}
+
+/// Parse a supported raster's header and return its intrinsic metadata without decoding pixels.
+pub fn probe_image(data JsVal) JsVal {
+    // Load Sharp BEFORE wrapping errors so lazy-require failures propagate unwrapped.
+    var sharp_fn = JsVal.of_undefined()
+    var load_caught = ""
+    try {
+        sharp_fn = require_sharp()
+    } catch m {
+        load_caught = m
+    }
+    if load_caught != "" {
+        return promise_reject(take_thrown_val(load_caught))
+    }
+
+    var caught = ""
+    var meta_p = JsVal.of_undefined()
+    try {
+        var image = im_call_2(sharp_fn, JsVal.of_undefined(), data, im_sharp_opts())
+        meta_p = im_image_metadata(image)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return im_wrap_err(take_thrown_val(caught))
+    }
+    return promise_then(meta_p, JsVal.of_undefined(), im_mk_cb("wrap_invalid", JsVal.of_object()))
+}
+
+/// Fully decode a supported raster and return its intrinsic metadata.
+pub fn detect_image(data JsVal, limits JsVal) JsVal {
+    // Load Sharp BEFORE wrapping errors so lazy-require failures propagate unwrapped.
+    var sharp_fn = JsVal.of_undefined()
+    var load_caught = ""
+    try {
+        sharp_fn = require_sharp()
+    } catch m {
+        load_caught = m
+    }
+    if load_caught != "" {
+        return promise_reject(take_thrown_val(load_caught))
+    }
+
+    var caught = ""
+    var res_p = JsVal.of_undefined()
+    try {
+        var image = im_call_2(sharp_fn, JsVal.of_undefined(), data, im_sharp_opts())
+        var meta_p = im_image_metadata(image.share())
+        var ast = JsVal.of_object()
+        ast.set_str("limits", limits)
+        ast.set_str("image", image)
+        res_p = promise_then(meta_p, im_mk_cb("after_detect_meta", ast), JsVal.of_undefined())
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return im_wrap_err(take_thrown_val(caught))
+    }
+    return promise_then(res_p, JsVal.of_undefined(), im_mk_cb("wrap_invalid", JsVal.of_object()))
+}

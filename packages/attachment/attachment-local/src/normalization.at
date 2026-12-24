@@ -1,0 +1,300 @@
+// Pure Auto `@deepseek-ai/dsh-attachment-local` image normalization mirrored from
+// `packages/attachment/attachment-local/src/normalization.ts`
+// (blob 2d3557b19a5420c0e70053c342fd2cd453a28871) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_attachment.index.attachment_error_create
+use dsh_attachment.index.is_attachment_error
+use dsh_attachment.index.request_image_dimensions
+use encoding.encode_first_within_limit
+use encoding.encoding_ladder
+use encoding.is_exhausted_encoding
+use image.detect_image
+use image.encoded_alpha_is_compatible
+use sharp.require_sharp
+
+const TAG_INT int = 3
+const FN_REGULAR int = 0
+
+fn nm_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn nm_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn nm_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn nm_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn nm_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn nm_max_int(a int, b int) int {
+    if a >= b { return a }
+    return b
+}
+
+fn nm_floor(x f64) int {
+    var tr i64 = x.to(i64)
+    if x < tr.to(f64) {
+        return (tr - 1i64).to(int)
+    }
+    return tr.to(int)
+}
+
+fn nm_upper_ascii(s Str) Str {
+    var out = ""
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 97 && cp <= 122 {
+            out = out + char.from_codepoint(cp - 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn nm_byte_len(data JsVal) int {
+    var bl = nm_gp(data.share(), "byteLength")
+    if bl.tag() == TAG_INT { return bl.as_int() }
+    var ln = nm_gp(data, "length")
+    if ln.tag() == TAG_INT { return ln.as_int() }
+    return 0
+}
+
+/// Whether bytes already satisfy the normalization requirements (`canPassThroughNormalization`).
+pub fn can_pass_through_normalization(detected JsVal, bytes int, policy JsVal) bool {
+    var mt = nm_gp(detected.share(), "mediaType").as_str()
+    var animated = nm_is_truthy(nm_gp(detected.share(), "animated"))
+    var carries = nm_is_truthy(nm_gp(detected.share(), "carriesMetadata"))
+    var depth = nm_gp(detected.share(), "depth").as_str()
+    var space = nm_gp(detected.share(), "space").as_str()
+    var w = nm_gp(detected.share(), "width").as_int()
+    var h = nm_gp(detected, "height").as_int()
+    var max_bytes = nm_gp(policy.share(), "maxBytes").as_int()
+    var max_pixels = nm_gp(policy.share(), "maxPixels").as_f64()
+    var max_dim = nm_gp(policy, "maxDimension").as_int()
+
+    return mt != "image/gif" && !animated && !carries && depth == "uchar" && space == "srgb" && bytes <= max_bytes && (w.to(f64) * h.to(f64) <= max_pixels) && nm_max_int(w, h) <= max_dim
+}
+
+fn nm_initial_dimensions(detected JsVal, policy JsVal) JsVal {
+    var w = nm_gp(detected.share(), "width").as_int()
+    var h = nm_gp(detected, "height").as_int()
+    var max_pixels = nm_gp(policy.share(), "maxPixels").as_int()
+    var max_dim = nm_gp(policy, "maxDimension").as_int()
+    var budgeted = request_image_dimensions(w, h, max_pixels)
+    var bw = nm_gp(budgeted.share(), "width").as_int()
+    var bh = nm_gp(budgeted.share(), "height").as_int()
+    var long_edge = nm_max_int(bw, bh)
+    if long_edge <= max_dim {
+        return budgeted
+    }
+    var scale = max_dim.to(f64) / long_edge.to(f64)
+    var out = JsVal.of_object()
+    out.set_str("width", JsVal.of_int(nm_max_int(1, nm_floor(bw.to(f64) * scale))))
+    out.set_str("height", JsVal.of_int(nm_max_int(1, nm_floor(bh.to(f64) * scale))))
+    return out
+}
+
+fn nm_source_label(detected JsVal) Str {
+    var mt = nm_gp(detected.share(), "mediaType").as_str()
+    var depth = nm_gp(detected, "depth").as_str()
+    if mt == "image/png" && depth != "uchar" {
+        if depth == "ushort" {
+            return "16-bit PNG"
+        }
+        return depth + " PNG"
+    }
+    var sub = mt.clone()
+    if mt.len() > 6 {
+        sub = mt.slice(6, mt.len()).to(Str)
+    }
+    return depth + " " + nm_upper_ascii(sub)
+}
+
+fn nm_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "after_encode" {
+        var encoded = args.get(0).share()
+        var chosen = encoded.share()
+        if is_exhausted_encoding(encoded.share()) {
+            chosen = nm_gp(encoded, "smallest")
+        }
+        var exp_alpha = nm_gp(st, "expectedAlpha")
+        var det_p = detect_image(nm_gp(chosen.share(), "data"), JsVal.of_undefined())
+        var vst = JsVal.of_object()
+        vst.set_str("image", chosen)
+        vst.set_str("expectedAlpha", exp_alpha)
+        return promise_then(det_p, nm_mk_cb("verify_detected", vst), JsVal.of_undefined())
+    }
+    if op == "verify_detected" {
+        var detected = args.get(0).share()
+        var image = nm_gp(st.share(), "image")
+        var exp_alpha = nm_gp(st, "expectedAlpha")
+        var bad = false
+        if nm_gp(detected.share(), "mediaType").as_str() != nm_gp(image.share(), "mediaType").as_str() { bad = true }
+        if nm_gp(detected.share(), "width").as_int() != nm_gp(image.share(), "width").as_int() { bad = true }
+        if nm_gp(detected.share(), "height").as_int() != nm_gp(image.share(), "height").as_int() { bad = true }
+        if nm_is_truthy(nm_gp(detected.share(), "animated")) { bad = true }
+        if nm_is_truthy(nm_gp(detected.share(), "carriesMetadata")) { bad = true }
+        if nm_gp(detected.share(), "depth").as_str() != "uchar" { bad = true }
+        if nm_gp(detected.share(), "space").as_str() != "srgb" { bad = true }
+        var compat = encoded_alpha_is_compatible(exp_alpha, detected)
+        if !compat { bad = true }
+        if bad {
+            return promise_reject(attachment_error_create(
+                "Image normalization did not produce a single-frame 8-bit sRGB image with matching metadata.",
+                "ATTACHMENT_WRITE_FAILED",
+                JsVal.of_undefined(),
+            ))
+        }
+        return image
+    }
+    if op == "wrap_convert_err" {
+        var err = args.get(0).share()
+        if is_attachment_error(err.share()) {
+            return promise_reject(err)
+        }
+        var label = nm_gp(st, "label").as_str()
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err)
+        return promise_reject(attachment_error_create(
+            "The " + label + " could not be converted to the normalized 8-bit sRGB form.",
+            "ATTACHMENT_WRITE_FAILED",
+            opts,
+        ))
+    }
+    return JsVal.of_undefined()
+}
+
+type NmCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return nm_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = NmCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn nm_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = NmCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+fn nm_prepared_pipeline(sharp_fn JsVal, data JsVal, width int, height int) JsVal {
+    var sopts = JsVal.of_object()
+    sopts.set_str("failOn", JsVal.of_str("error"))
+    sopts.set_str("limitInputPixels", JsVal.of_bool(false))
+    var pipe0 = nm_call_2(sharp_fn, JsVal.of_undefined(), data, sopts)
+    var rot_fn = nm_gp(pipe0.share(), "rotate")
+    var pipe1 = nm_call_0(rot_fn, pipe0)
+    var cs_fn = nm_gp(pipe1.share(), "toColourspace")
+    var pipe2 = nm_call_1(cs_fn, pipe1, JsVal.of_str("srgb"))
+    var ropts = JsVal.of_object()
+    ropts.set_str("width", JsVal.of_int(width))
+    ropts.set_str("height", JsVal.of_int(height))
+    ropts.set_str("fit", JsVal.of_str("inside"))
+    ropts.set_str("withoutEnlargement", JsVal.of_bool(true))
+    var res_fn = nm_gp(pipe2.share(), "resize")
+    return nm_call_1(res_fn, pipe2, ropts)
+}
+
+/// Produce the persisted provider-independent normalized version of one fully decoded source.
+pub fn normalize_image(data JsVal, detected JsVal, policy JsVal) JsVal {
+    if can_pass_through_normalization(detected.share(), nm_byte_len(data.share()), policy.share()) {
+        var pass = JsVal.of_object()
+        pass.set_str("data", data)
+        pass.set_str("mediaType", nm_gp(detected.share(), "mediaType"))
+        pass.set_str("width", nm_gp(detected.share(), "width"))
+        pass.set_str("height", nm_gp(detected, "height"))
+        return promise_resolve(pass)
+    }
+
+    // Load Sharp BEFORE wrapping conversion failures so lazy-require errors propagate unwrapped.
+    var sharp_fn = JsVal.of_undefined()
+    var load_caught = ""
+    try {
+        sharp_fn = require_sharp()
+    } catch m {
+        load_caught = m
+    }
+    if load_caught != "" {
+        return promise_reject(take_thrown_val(load_caught))
+    }
+
+    var label = nm_source_label(detected.share())
+    var err_st = JsVal.of_object()
+    err_st.set_str("label", JsVal.of_str(label.clone()))
+    var on_err = nm_mk_cb("wrap_convert_err", err_st)
+
+    var caught = ""
+    var res_p = JsVal.of_undefined()
+    try {
+        var dims = nm_initial_dimensions(detected.share(), policy.share())
+        var w = nm_gp(dims.share(), "width").as_int()
+        var h = nm_gp(dims, "height").as_int()
+        var prepared = nm_prepared_pipeline(sharp_fn, data, w, h)
+        var has_alpha = nm_is_truthy(nm_gp(detected.share(), "hasAlpha"))
+        var ladder = encoding_ladder(prepared, has_alpha)
+        var max_bytes = nm_gp(policy, "maxBytes").as_int()
+        var enc_p = encode_first_within_limit(ladder, max_bytes)
+        var exp_alpha = nm_gp(detected.share(), "hasAlpha")
+        if nm_gp(detected, "mediaType").as_str() == "image/gif" {
+            exp_alpha = JsVal.of_undefined()
+        }
+        var ast = JsVal.of_object()
+        ast.set_str("expectedAlpha", exp_alpha)
+        res_p = promise_then(enc_p, nm_mk_cb("after_encode", ast), JsVal.of_undefined())
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        var ev = take_thrown_val(caught)
+        if is_attachment_error(ev.share()) {
+            return promise_reject(ev)
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", ev)
+        return promise_reject(attachment_error_create(
+            "The " + label + " could not be converted to the normalized 8-bit sRGB form.",
+            "ATTACHMENT_WRITE_FAILED",
+            opts,
+        ))
+    }
+    return promise_then(res_p, JsVal.of_undefined(), on_err)
+}

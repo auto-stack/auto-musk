@@ -1,0 +1,202 @@
+// Pure Auto `@deepseek-ai/dsh-attachment-local` encoding ladder mirrored from
+// `packages/attachment/attachment-local/src/encoding.ts`
+// (blob 1b16aafb30b7ac6fbcd0ce67a2a450294fb354ab) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+
+const TAG_INT int = 3
+const FN_REGULAR int = 0
+
+/// Fixed lossy-WebP effort; deeper search costs 3-4x encode time for about 5% size.
+pub const WEBP_ENCODING_EFFORT int = 0
+
+/// Shared quality ladder for both encoders (`[85, 75, 60]`).
+pub fn image_encoding_qualities() JsVal {
+    var q = JsVal.of_array()
+    q.arr_push(JsVal.of_int(85))
+    q.arr_push(JsVal.of_int(75))
+    q.arr_push(JsVal.of_int(60))
+    return q
+}
+
+fn enc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn enc_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn enc_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn enc_byte_len(candidate JsVal) int {
+    var data = enc_gp(candidate, "data")
+    var bl = enc_gp(data.share(), "byteLength")
+    if bl.tag() == TAG_INT {
+        return bl.as_int()
+    }
+    var ln = enc_gp(data, "length")
+    if ln.tag() == TAG_INT {
+        return ln.as_int()
+    }
+    return 0
+}
+
+fn enc_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "ladder_step" {
+        var prepared = enc_gp(st.share(), "prepared")
+        var media_type = enc_gp(st.share(), "mediaType").as_str()
+        var quality = enc_gp(st, "quality").as_int()
+
+        var clone_fn = enc_gp(prepared.share(), "clone")
+        var cloned = enc_call_0(clone_fn, prepared)
+        var encoded = JsVal.of_undefined()
+        if media_type == "image/webp" {
+            var wopts = JsVal.of_object()
+            wopts.set_str("quality", JsVal.of_int(quality))
+            wopts.set_str("effort", JsVal.of_int(WEBP_ENCODING_EFFORT))
+            var wfn = enc_gp(cloned.share(), "webp")
+            encoded = enc_call_1(wfn, cloned, wopts)
+        } else {
+            var jopts = JsVal.of_object()
+            jopts.set_str("quality", JsVal.of_int(quality))
+            var jfn = enc_gp(cloned.share(), "jpeg")
+            encoded = enc_call_1(jfn, cloned, jopts)
+        }
+        var tb_opts = JsVal.of_object()
+        tb_opts.set_str("resolveWithObject", JsVal.of_bool(true))
+        var tb_fn = enc_gp(encoded.share(), "toBuffer")
+        var p = enc_call_1(tb_fn, encoded, tb_opts)
+
+        var mst = JsVal.of_object()
+        mst.set_str("mediaType", JsVal.of_str(media_type))
+        return promise_then(p, enc_mk_cb("map_output", mst), JsVal.of_undefined())
+    }
+    if op == "map_output" {
+        var raw = args.get(0).share()
+        var data = enc_gp(raw.share(), "data")
+        var info = enc_gp(raw, "info")
+        var out = JsVal.of_object()
+        out.set_str("data", data)
+        out.set_str("mediaType", enc_gp(st, "mediaType"))
+        out.set_str("width", enc_gp(info.share(), "width"))
+        out.set_str("height", enc_gp(info, "height"))
+        return out
+    }
+    if op == "after_attempt" {
+        var cand = args.get(0).share()
+        var max_bytes = enc_gp(st.share(), "max_bytes").as_int()
+        var c_len = enc_byte_len(cand.share())
+        if c_len <= max_bytes {
+            return cand
+        }
+        var prev = enc_gp(st.share(), "smallest")
+        var next_smallest = cand
+        if prev.tag() != 0 {
+            var p_len = enc_byte_len(prev.share())
+            if c_len >= p_len {
+                next_smallest = prev
+            }
+        }
+        var attempts = enc_gp(st.share(), "attempts")
+        var next_idx = enc_gp(st, "next_idx").as_int()
+        if next_idx >= attempts.arr_len() {
+            var exh = JsVal.of_object()
+            exh.set_str("smallest", next_smallest)
+            return exh
+        }
+        return enc_run_step(attempts, next_idx, max_bytes, next_smallest)
+    }
+    return JsVal.of_undefined()
+}
+
+fn enc_run_step(attempts JsVal, idx int, max_bytes int, smallest JsVal) JsVal {
+    var fn_val = attempts.arr_get(idx)
+    var caught = ""
+    var p = JsVal.of_undefined()
+    try {
+        p = enc_call_0(fn_val, JsVal.of_undefined())
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return promise_reject(take_thrown_val(caught))
+    }
+    var nst = JsVal.of_object()
+    nst.set_str("attempts", attempts)
+    nst.set_str("next_idx", JsVal.of_int(idx + 1))
+    nst.set_str("max_bytes", JsVal.of_int(max_bytes))
+    nst.set_str("smallest", smallest)
+    return promise_then(promise_resolve(p), enc_mk_cb("after_attempt", nst), JsVal.of_undefined())
+}
+
+type EncCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return enc_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EncCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn enc_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = EncCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Build the lazy quality ladder for one prepared pipeline (`encodingLadder`).
+pub fn encoding_ladder(prepared JsVal, has_alpha bool) JsVal {
+    var media_type = "image/jpeg"
+    if has_alpha {
+        media_type = "image/webp"
+    }
+    var qs = image_encoding_qualities()
+    var out = JsVal.of_array()
+    var i = 0
+    while i < qs.arr_len() {
+        var sst = JsVal.of_object()
+        sst.set_str("prepared", prepared.share())
+        sst.set_str("mediaType", JsVal.of_str(media_type.clone()))
+        sst.set_str("quality", qs.arr_get(i))
+        out.arr_push(enc_mk_cb("ladder_step", sst))
+        i = i + 1
+    }
+    return out
+}
+
+/// Execute encoding candidates in preference order and stop after the first fitting output.
+pub fn encode_first_within_limit(attempts JsVal, max_bytes int) JsVal {
+    if attempts.arr_len() == 0 {
+        return promise_reject(new_error_with_stack("image encoding requires at least one candidate", ""))
+    }
+    return enc_run_step(attempts, 0, max_bytes, JsVal.of_undefined())
+}
+
+/// Whether a lazy encoding result exhausted every candidate at one size.
+pub fn is_exhausted_encoding(result JsVal) bool {
+    return proxy_has(result, JsKey.str("smallest"))
+}

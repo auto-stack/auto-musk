@@ -1,0 +1,375 @@
+// Pure Auto `@deepseek-ai/dsh-attachment-local` lazy Sharp access mirrored from
+// `packages/attachment/attachment-local/src/sharp.ts`
+// (blob 798b21ae4b531d4e32dffe708a1f9c69f7cd1eea) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Native Sharp/libvips raster decoding and encoding are abstracted through a deterministic
+// pure-Auto host seam registered via `@deepseek-ai/dsh-lazy-require` (zero native bindings,
+// documented in `sharp.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_lazy_require.index.create_lazy_require
+use dsh_lazy_require.index.lazy_require_register_module
+use dsh_lazy_require.index.lazy_require_reset_host
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+var _sharp_loader_box List<JsVal> = List<JsVal>.new()
+var _sharp_default_installed bool = false
+var _sharp_custom_override bool = false
+
+fn sh_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sh_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn sh_floor(x f64) int {
+    var tr i64 = x.to(i64)
+    if x < tr.to(f64) {
+        return (tr - 1i64).to(int)
+    }
+    return tr.to(int)
+}
+
+fn sh_round(x f64) int {
+    return sh_floor(x + 0.5d)
+}
+
+fn sh_max_int(a int, b int) int {
+    if a >= b { return a }
+    return b
+}
+
+fn sh_clone_obj(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if src.tag() != TAG_OBJECT {
+        return out
+    }
+    var ks = src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        out.set_str(k.clone(), sh_gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+/// Construct a deterministic pure-Auto synthetic image container accepted by the default Sharp host seam.
+pub fn make_synth_image(meta JsVal, byte_len int) JsVal {
+    var img = JsVal.of_object()
+    img.set_str("__synth_img", JsVal.of_bool(true))
+    img.set_str("byteLength", JsVal.of_int(byte_len))
+    img.set_str("meta", sh_clone_obj(meta))
+    return img
+}
+
+fn sh_default_encoded_bytes(src_meta JsVal, width int, height int, media_type Str, quality int) int {
+    var qmap = sh_gp(src_meta.share(), "bytes_by_quality")
+    if qmap.tag() == TAG_OBJECT {
+        var qk = "q" + quality.to(Str)
+        var qv = sh_gp(qmap, qk)
+        if qv.tag() == TAG_INT {
+            return qv.as_int()
+        }
+    }
+    var px = width.to(f64) * height.to(f64)
+    var q_factor = quality.to(f64) / 100.0d
+    var fmt_factor = 0.25d
+    if media_type == "image/webp" {
+        fmt_factor = 0.20d
+    }
+    var est = sh_floor(px * q_factor * fmt_factor) + 64
+    if est < 64 { return 64 }
+    return est
+}
+
+fn sh_make_pipeline(st JsVal) JsVal {
+    var p = JsVal.of_object()
+    p.set_str("__sharp_pipeline", JsVal.of_bool(true))
+    p.set_str("metadata", sh_mk_cb("metadata", st.share()))
+    p.set_str("raw", sh_mk_cb("raw", st.share()))
+    p.set_str("rotate", sh_mk_cb("rotate", st.share()))
+    p.set_str("toColourspace", sh_mk_cb("toColourspace", st.share()))
+    p.set_str("resize", sh_mk_cb("resize", st.share()))
+    p.set_str("clone", sh_mk_cb("clone", st.share()))
+    p.set_str("jpeg", sh_mk_cb("jpeg", st.share()))
+    p.set_str("webp", sh_mk_cb("webp", st))
+    return p
+}
+
+fn sh_clone_state(st JsVal) JsVal {
+    var ns = JsVal.of_object()
+    ns.set_str("valid", sh_gp(st.share(), "valid"))
+    ns.set_str("meta", sh_clone_obj(sh_gp(st.share(), "meta")))
+    ns.set_str("out_fmt", sh_gp(st.share(), "out_fmt"))
+    ns.set_str("out_quality", sh_gp(st.share(), "out_quality"))
+    ns.set_str("out_effort", sh_gp(st, "out_effort"))
+    return ns
+}
+
+fn sh_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "sharp_factory" {
+        return sh_mk_cb("sharp_ctor", JsVal.of_object())
+    }
+    if op == "sharp_ctor" {
+        var data = JsVal.of_undefined()
+        if args.len() > 0 { data = args.get(0).share() }
+        var pst = JsVal.of_object()
+        var valid = false
+        var meta = JsVal.of_object()
+        if data.tag() == TAG_OBJECT && sh_is_truthy(sh_gp(data.share(), "__synth_img")) {
+            valid = true
+            meta = sh_clone_obj(sh_gp(data, "meta"))
+        }
+        pst.set_str("valid", JsVal.of_bool(valid))
+        pst.set_str("meta", meta)
+        pst.set_str("out_fmt", JsVal.of_undefined())
+        pst.set_str("out_quality", JsVal.of_int(80))
+        pst.set_str("out_effort", JsVal.of_int(0))
+        return sh_make_pipeline(pst)
+    }
+    if op == "metadata" {
+        var valid = sh_is_truthy(sh_gp(st.share(), "valid"))
+        var meta = sh_gp(st, "meta")
+        if !valid || sh_is_truthy(sh_gp(meta.share(), "__decode_fail")) {
+            return promise_reject(new_error_with_stack("Input buffer contains unsupported image format", ""))
+        }
+        return promise_resolve(sh_clone_obj(meta))
+    }
+    if op == "raw" {
+        var rst = sh_clone_state(st)
+        var r = JsVal.of_object()
+        r.set_str("toBuffer", sh_mk_cb("raw_to_buffer", rst))
+        return r
+    }
+    if op == "raw_to_buffer" {
+        var valid = sh_is_truthy(sh_gp(st.share(), "valid"))
+        var meta = sh_gp(st, "meta")
+        if !valid || sh_is_truthy(sh_gp(meta.share(), "__raw_fail")) {
+            return promise_reject(new_error_with_stack("Input buffer has corrupt header", ""))
+        }
+        var w = sh_gp(meta.share(), "width").as_int()
+        var h = sh_gp(meta.share(), "height").as_int()
+        var ch = 3
+        if sh_is_truthy(sh_gp(meta, "hasAlpha")) { ch = 4 }
+        var buf = JsVal.of_object()
+        buf.set_str("byteLength", JsVal.of_int(w * h * ch))
+        return promise_resolve(buf)
+    }
+    if op == "rotate" {
+        var ns = sh_clone_state(st)
+        var meta = sh_gp(ns.share(), "meta")
+        var orient = sh_gp(meta.share(), "orientation")
+        if orient.tag() == TAG_INT && orient.as_int() >= 5 {
+            var ow = sh_gp(meta.share(), "width")
+            var oh = sh_gp(meta.share(), "height")
+            meta.set_str("width", oh)
+            meta.set_str("height", ow)
+        }
+        meta.set_str("orientation", JsVal.of_undefined())
+        meta.set_str("exif", JsVal.of_undefined())
+        meta.set_str("xmp", JsVal.of_undefined())
+        meta.set_str("iptc", JsVal.of_undefined())
+        meta.set_str("icc", JsVal.of_undefined())
+        meta.set_str("hasProfile", JsVal.of_bool(false))
+        meta.set_str("tifftagPhotoshop", JsVal.of_undefined())
+        meta.set_str("comments", JsVal.of_undefined())
+        meta.set_str("pages", JsVal.of_int(1))
+        return sh_make_pipeline(ns)
+    }
+    if op == "toColourspace" {
+        var ns = sh_clone_state(st)
+        var meta = sh_gp(ns.share(), "meta")
+        var cs = "srgb"
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            cs = args.get(0).as_str()
+        }
+        meta.set_str("space", JsVal.of_str(cs))
+        meta.set_str("depth", JsVal.of_str("uchar"))
+        return sh_make_pipeline(ns)
+    }
+    if op == "resize" {
+        var ns = sh_clone_state(st.share())
+        if !sh_is_truthy(sh_gp(st, "valid")) {
+            return sh_make_pipeline(ns)
+        }
+        var meta = sh_gp(ns.share(), "meta")
+        if args.len() > 0 && args.get(0).tag() == TAG_OBJECT {
+            var ropts = args.get(0).share()
+            var cur_w = sh_gp(meta.share(), "width").as_int()
+            var cur_h = sh_gp(meta.share(), "height").as_int()
+            var req_w_v = sh_gp(ropts.share(), "width")
+            var req_h_v = sh_gp(ropts.share(), "height")
+            var no_enlarge = sh_is_truthy(sh_gp(ropts, "withoutEnlargement"))
+            if req_w_v.tag() == TAG_INT && req_h_v.tag() == TAG_INT {
+                var rw = req_w_v.as_int()
+                var rh = req_h_v.as_int()
+                var sx = rw.to(f64) / cur_w.to(f64)
+                var sy = rh.to(f64) / cur_h.to(f64)
+                var s = sx
+                if sy < s { s = sy }
+                if no_enlarge && s > 1.0d { s = 1.0d }
+                var nw = sh_max_int(1, sh_round(cur_w.to(f64) * s))
+                var nh = sh_max_int(1, sh_round(cur_h.to(f64) * s))
+                meta.set_str("width", JsVal.of_int(nw))
+                meta.set_str("height", JsVal.of_int(nh))
+            }
+        }
+        return sh_make_pipeline(ns)
+    }
+    if op == "clone" {
+        return sh_make_pipeline(sh_clone_state(st))
+    }
+    if op == "jpeg" {
+        var ns = sh_clone_state(st)
+        ns.set_str("out_fmt", JsVal.of_str("jpeg"))
+        if args.len() > 0 && args.get(0).tag() == TAG_OBJECT {
+            var qv = sh_gp(args.get(0).share(), "quality")
+            if qv.tag() == TAG_INT { ns.set_str("out_quality", qv) }
+        }
+        var enc = JsVal.of_object()
+        enc.set_str("toBuffer", sh_mk_cb("enc_to_buffer", ns))
+        return enc
+    }
+    if op == "webp" {
+        var ns = sh_clone_state(st)
+        ns.set_str("out_fmt", JsVal.of_str("webp"))
+        if args.len() > 0 && args.get(0).tag() == TAG_OBJECT {
+            var opts = args.get(0).share()
+            var qv = sh_gp(opts.share(), "quality")
+            var ev = sh_gp(opts, "effort")
+            if qv.tag() == TAG_INT { ns.set_str("out_quality", qv) }
+            if ev.tag() == TAG_INT { ns.set_str("out_effort", ev) }
+        }
+        var enc = JsVal.of_object()
+        enc.set_str("toBuffer", sh_mk_cb("enc_to_buffer", ns))
+        return enc
+    }
+    if op == "enc_to_buffer" {
+        var valid = sh_is_truthy(sh_gp(st.share(), "valid"))
+        var src_meta = sh_gp(st.share(), "meta")
+        if !valid || sh_is_truthy(sh_gp(src_meta.share(), "__encode_fail")) {
+            return promise_reject(new_error_with_stack("encoder fault", ""))
+        }
+        var fmt = sh_gp(st.share(), "out_fmt").as_str()
+        var quality = sh_gp(st, "out_quality").as_int()
+        var w = sh_gp(src_meta.share(), "width").as_int()
+        var h = sh_gp(src_meta.share(), "height").as_int()
+        var media_type = "image/jpeg"
+        if fmt == "webp" { media_type = "image/webp" }
+        var out_meta = JsVal.of_object()
+        out_meta.set_str("format", JsVal.of_str(fmt))
+        out_meta.set_str("width", JsVal.of_int(w))
+        out_meta.set_str("height", JsVal.of_int(h))
+        out_meta.set_str("pages", JsVal.of_int(1))
+        out_meta.set_str("depth", JsVal.of_str("uchar"))
+        out_meta.set_str("space", JsVal.of_str("srgb"))
+        out_meta.set_str("hasProfile", JsVal.of_bool(false))
+        out_meta.set_str("hasAlpha", sh_gp(src_meta.share(), "hasAlpha"))
+        if fmt == "jpeg" {
+            out_meta.set_str("hasAlpha", JsVal.of_bool(false))
+        }
+        if sh_gp(src_meta.share(), "__override_out_alpha").tag() == TAG_BOOL {
+            out_meta.set_str("hasAlpha", sh_gp(src_meta.share(), "__override_out_alpha"))
+        }
+        if sh_gp(src_meta.share(), "__override_out_depth").tag() == TAG_STR {
+            out_meta.set_str("depth", sh_gp(src_meta.share(), "__override_out_depth"))
+        }
+        if sh_gp(src_meta.share(), "__override_out_space").tag() == TAG_STR {
+            out_meta.set_str("space", sh_gp(src_meta.share(), "__override_out_space"))
+        }
+        if sh_gp(src_meta.share(), "__override_out_width").tag() == TAG_INT {
+            out_meta.set_str("width", sh_gp(src_meta.share(), "__override_out_width"))
+        }
+        if sh_gp(src_meta.share(), "__override_out_height").tag() == TAG_INT {
+            out_meta.set_str("height", sh_gp(src_meta.share(), "__override_out_height"))
+        }
+        var blen = sh_default_encoded_bytes(src_meta, w, h, media_type, quality)
+        var data = make_synth_image(out_meta, blen)
+        var info = JsVal.of_object()
+        info.set_str("width", JsVal.of_int(w))
+        info.set_str("height", JsVal.of_int(h))
+        var res = JsVal.of_object()
+        res.set_str("data", data)
+        res.set_str("info", info)
+        return promise_resolve(res)
+    }
+    return JsVal.of_undefined()
+}
+
+type SharpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sh_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SharpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sh_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SharpCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Reset the pure-Auto Sharp host seam.
+pub fn attachment_local_reset_sharp_host() void {
+    _sharp_loader_box = List<JsVal>.new()
+    _sharp_default_installed = false
+    _sharp_custom_override = false
+    lazy_require_reset_host()
+}
+
+/// Install a custom Sharp module (or throwing factory) in the lazy-require registry.
+pub fn attachment_local_set_sharp_module(sharp_mod JsVal) void {
+    _sharp_custom_override = true
+    _sharp_default_installed = true
+    _sharp_loader_box = List<JsVal>.new()
+    lazy_require_register_module("sharp", sharp_mod)
+}
+
+/// Ensure the default pure-Auto Sharp host module is registered in lazy-require.
+pub fn attachment_local_install_default_sharp() void {
+    if !_sharp_default_installed && !_sharp_custom_override {
+        var factory = sh_mk_cb("sharp_factory", JsVal.of_object())
+        lazy_require_register_module("sharp", factory)
+        _sharp_default_installed = true
+    }
+}
+
+/// Load Sharp on the first raster operation and retain its callable export (`requireSharp`).
+pub fn require_sharp() JsVal {
+    attachment_local_install_default_sharp()
+    if _sharp_loader_box.len() == 0 {
+        var loader = create_lazy_require("sharp", JsVal.of_str("file:///packages/attachment/attachment-local/src/sharp.ts"))
+        _sharp_loader_box.push(loader.move)
+    }
+    var loader_fn = _sharp_loader_box.get(0).share()
+    return proxy_apply(loader_fn, JsVal.of_undefined(), List<JsVal>.new())
+}
