@@ -23,6 +23,7 @@ const TAG_NULL int = 1
 const TAG_BOOL int = 2
 const TAG_INT int = 3
 const TAG_STR int = 4
+const TAG_ARRAY int = 5
 const TAG_OBJECT int = 6
 const TAG_FUNC int = 7
 const FN_REGULAR int = 0
@@ -32,6 +33,10 @@ var _koffi_default_installed bool = false
 var _koffi_custom_override bool = false
 var _koffi_mock_keys List<Str> = List<Str>.new()
 var _koffi_mock_fns List<JsVal> = List<JsVal>.new()
+var _koffi_alloc_count int = 0
+var _koffi_free_count int = 0
+var _koffi_on_alloc_box List<JsVal> = List<JsVal>.new()
+var _koffi_on_free_box List<JsVal> = List<JsVal>.new()
 
 fn kf_gp(obj JsVal, key Str) JsVal {
     if is_nullable(obj) {
@@ -333,12 +338,45 @@ fn kf_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         }
         var slot = JsVal.of_object()
         slot.set_str("__koffi_slot", JsVal.of_bool(true))
-        slot.set_str("ty", ty)
+        slot.set_str("__freed", JsVal.of_bool(false))
+        slot.set_str("ty", ty.share())
         slot.set_str("count", JsVal.of_int(count))
         slot.set_str("ptr_val", JsVal.of_str("0"))
         slot.set_str("u32_val", JsVal.of_int(0))
         slot.set_str("fields", JsVal.of_object())
+        if ty.tag() == TAG_STR && ty.as_str() == "uint8" {
+            var rb = JsVal.of_array()
+            var ri = 0
+            while ri < count {
+                rb.arr_push(JsVal.of_int(0))
+                ri = ri + 1
+            }
+            slot.set_str("raw_bytes", rb)
+        }
+        _koffi_alloc_count = _koffi_alloc_count + 1
+        if _koffi_on_alloc_box.len() > 0 {
+            var cb = _koffi_on_alloc_box.get(0).share()
+            var oa = List<JsVal>.new()
+            oa.push(slot.share())
+            oa.push(ty)
+            oa.push(JsVal.of_int(count))
+            var _oar = proxy_apply(cb, JsVal.of_undefined(), oa)
+        }
         return slot
+    }
+    if op == "free" {
+        if args.len() > 0 && args.get(0).tag() == TAG_OBJECT {
+            var slot = args.get(0).share()
+            slot.set_str("__freed", JsVal.of_bool(true))
+            _koffi_free_count = _koffi_free_count + 1
+            if _koffi_on_free_box.len() > 0 {
+                var cb = _koffi_on_free_box.get(0).share()
+                var fa = List<JsVal>.new()
+                fa.push(slot)
+                var _ofr = proxy_apply(cb, JsVal.of_undefined(), fa)
+            }
+        }
+        return JsVal.of_undefined()
     }
     if op == "encode" {
         if args.len() < 3 {
@@ -354,6 +392,34 @@ fn kf_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         }
         if ty.tag() == TAG_STR {
             var ts = ty.as_str()
+            if ts == "uint8" {
+                var src_arr = JsVal.of_undefined()
+                if val.tag() == TAG_ARRAY {
+                    src_arr = val.share()
+                } else if val.tag() == TAG_OBJECT {
+                    var bv = kf_gp(val.share(), "bytes")
+                    if bv.tag() == TAG_ARRAY {
+                        src_arr = bv
+                    }
+                }
+                if src_arr.tag() == TAG_ARRAY {
+                    var copy_len = src_arr.arr_len()
+                    if args.len() >= 4 && args.get(3).tag() == TAG_INT {
+                        var req_len = args.get(3).as_int()
+                        if req_len < copy_len {
+                            copy_len = req_len
+                        }
+                    }
+                    var rb = JsVal.of_array()
+                    var ci = 0
+                    while ci < copy_len {
+                        rb.arr_push(src_arr.arr_get(ci))
+                        ci = ci + 1
+                    }
+                    slot.set_str("raw_bytes", rb)
+                    return JsVal.of_undefined()
+                }
+            }
             if ts == "uint32" || ts == "int" || ts == "int32" || ts == "uint16" || ts == "uint8" {
                 slot.set_str("u32_val", val)
                 return JsVal.of_undefined()
@@ -393,6 +459,21 @@ fn kf_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         }
         if ty.tag() == TAG_STR {
             var ts = ty.as_str()
+            if ts == "uint8" && args.len() >= 3 && args.get(2).tag() == TAG_INT {
+                var rlen = args.get(2).as_int()
+                var rb = kf_gp(slot, "raw_bytes")
+                var res = JsVal.of_array()
+                var ri = 0
+                while ri < rlen {
+                    if rb.tag() == TAG_ARRAY && ri < rb.arr_len() {
+                        res.arr_push(rb.arr_get(ri))
+                    } else {
+                        res.arr_push(JsVal.of_int(0))
+                    }
+                    ri = ri + 1
+                }
+                return res
+            }
             if ts == "uint32" || ts == "int" || ts == "int32" || ts == "uint16" || ts == "uint8" {
                 return kf_gp(slot, "u32_val")
             }
@@ -408,11 +489,15 @@ fn kf_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
                 var fty = kf_gp(schema_fields.share(), fk.clone())
                 var fv = kf_gp(stored_fields.share(), fk.clone())
                 if kf_is_ptr_type(fty) {
-                    var pdec = koffi_ptr_to_dec(fv)
-                    if pdec == "0" {
-                        out.set_str(fk, JsVal.of_null())
+                    if fv.tag() == TAG_OBJECT && kf_is_truthy(kf_gp(fv.share(), "__koffi_slot")) {
+                        out.set_str(fk, fv)
                     } else {
-                        out.set_str(fk, koffi_make_ptr(pdec))
+                        var pdec = koffi_ptr_to_dec(fv)
+                        if pdec == "0" {
+                            out.set_str(fk, JsVal.of_null())
+                        } else {
+                            out.set_str(fk, koffi_make_ptr(pdec))
+                        }
                     }
                 } else {
                     if fv.tag() == TAG_UNDEFINED || fv.tag() == TAG_NULL {
@@ -484,10 +569,37 @@ fn kf_build_default_module() JsVal {
     m.set_str("pointer", kf_mk_cb("pointer", JsVal.of_object()))
     m.set_str("struct", kf_mk_cb("struct", JsVal.of_object()))
     m.set_str("alloc", kf_mk_cb("alloc", JsVal.of_object()))
+    m.set_str("free", kf_mk_cb("free", JsVal.of_object()))
     m.set_str("encode", kf_mk_cb("encode", JsVal.of_object()))
     m.set_str("decode", kf_mk_cb("decode", JsVal.of_object()))
     m.set_str("load", kf_mk_cb("load", JsVal.of_object()))
     return m
+}
+
+/// Number of `koffi.alloc` calls since the last reset.
+pub fn win32_koffi_alloc_count() int {
+    return _koffi_alloc_count
+}
+
+/// Number of `koffi.free` calls since the last reset.
+pub fn win32_koffi_free_count() int {
+    return _koffi_free_count
+}
+
+/// Register an optional hook invoked on each `koffi.alloc(ty, count)` call.
+pub fn win32_koffi_set_on_alloc(f JsVal) void {
+    _koffi_on_alloc_box = List<JsVal>.new()
+    if f.tag() == TAG_FUNC {
+        _koffi_on_alloc_box.push(f.move)
+    }
+}
+
+/// Register an optional hook invoked on each `koffi.free(slot)` call.
+pub fn win32_koffi_set_on_free(f JsVal) void {
+    _koffi_on_free_box = List<JsVal>.new()
+    if f.tag() == TAG_FUNC {
+        _koffi_on_free_box.push(f.move)
+    }
 }
 
 /// Reset the pure-Auto Koffi host seam and mock bindings.
@@ -497,6 +609,10 @@ pub fn win32_koffi_reset_host() void {
     _koffi_custom_override = false
     _koffi_mock_keys = List<Str>.new()
     _koffi_mock_fns = List<JsVal>.new()
+    _koffi_alloc_count = 0
+    _koffi_free_count = 0
+    _koffi_on_alloc_box = List<JsVal>.new()
+    _koffi_on_free_box = List<JsVal>.new()
     lazy_require_reset_host()
 }
 

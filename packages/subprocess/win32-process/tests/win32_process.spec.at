@@ -1,0 +1,778 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-win32-process` Part 2 (PLAN-112).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_win32_process.index.CREATE_SUSPENDED
+use dsh_win32_process.index.CREATE_UNICODE_ENVIRONMENT
+use dsh_win32_process.index.ERROR_BROKEN_PIPE
+use dsh_win32_process.index.ERROR_NO_DATA
+use dsh_win32_process.index.JOBOBJECT_BASIC_ACCOUNTING_ACTIVE_PROCESSES_OFFSET
+use dsh_win32_process.index.WAIT_TIMEOUT
+use dsh_win32_process.index.build_command_line
+use dsh_win32_process.index.close_handle_checked
+use dsh_win32_process.index.drain_pipe
+use dsh_win32_process.index.is_job_empty
+use dsh_win32_process.index.poll_process_exit
+use dsh_win32_process.index.probe_current_token_job_support
+use dsh_win32_process.index.process_information_type
+use dsh_win32_process.index.quote_arg
+use dsh_win32_process.index.require_koffi
+use dsh_win32_process.index.spawn_current_token_job_process
+use dsh_win32_process.index.spawn_inherited_job_process
+use dsh_win32_process.index.spawn_piped_process
+use dsh_win32_process.index.startup_info_type
+use dsh_win32_process.index.terminate_job
+use dsh_win32_process.index.wait_for_process_exit
+use dsh_win32_process.index.win32_ffi_reset_cache
+use dsh_win32_process.index.win32_koffi_reset_host
+use dsh_win32_process.index.win32_ptr
+use dsh_win32_process.index.win32_ptr_dec
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn nibble_hex(v int) Str {
+    if v == 0 { return "0" }
+    if v == 1 { return "1" }
+    if v == 2 { return "2" }
+    if v == 3 { return "3" }
+    if v == 4 { return "4" }
+    if v == 5 { return "5" }
+    if v == 6 { return "6" }
+    if v == 7 { return "7" }
+    if v == 8 { return "8" }
+    if v == 9 { return "9" }
+    if v == 10 { return "a" }
+    if v == 11 { return "b" }
+    if v == 12 { return "c" }
+    if v == 13 { return "d" }
+    if v == 14 { return "e" }
+    return "f"
+}
+
+fn arr_to_hex(arr JsVal) Str {
+    var out = ""
+    var i = 0
+    while i < arr.arr_len() {
+        var b = arr.arr_get(i).as_int()
+        out = out + nibble_hex((b / 16) % 16) + nibble_hex(b % 16)
+        i = i + 1
+    }
+    return out
+}
+
+fn encode_pi(slot JsVal, h_proc Str, h_thread Str, pid int, tid int) void {
+    var kf = require_koffi()
+    var enc_fn = gp(kf, "encode")
+    var vals = JsVal.of_object()
+    vals.set_str("hProcess", win32_ptr(h_proc))
+    vals.set_str("hThread", win32_ptr(h_thread))
+    vals.set_str("dwProcessId", JsVal.of_int(pid))
+    vals.set_str("dwThreadId", JsVal.of_int(tid))
+    var _r = call_3(enc_fn, JsVal.of_undefined(), slot, process_information_type(), vals)
+}
+
+fn encode_ptr_slot(slot JsVal, addr Str) void {
+    var kf = require_koffi()
+    var ptr_fn = gp(kf.share(), "pointer")
+    var enc_fn = gp(kf, "encode")
+    var pvoid = call_1(ptr_fn, JsVal.of_undefined(), JsVal.of_str("void"))
+    var _r = call_3(enc_fn, JsVal.of_undefined(), slot, pvoid, win32_ptr(addr))
+}
+
+fn encode_u32_slot(slot JsVal, val int) void {
+    var kf = require_koffi()
+    var enc_fn = gp(kf, "encode")
+    var _r = call_3(enc_fn, JsVal.of_undefined(), slot, JsVal.of_str("uint32"), JsVal.of_int(val))
+}
+
+fn spec_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "ret_0" { return JsVal.of_int(0) }
+    if op == "ret_1" { return JsVal.of_int(1) }
+    if op == "ret_2" { return JsVal.of_int(2) }
+    if op == "ret_3" { return JsVal.of_int(3) }
+    if op == "ret_5" { return JsVal.of_int(5) }
+    if op == "ret_6" { return JsVal.of_int(6) }
+    if op == "ret_u32_max" { return JsVal.of_float(4294967295.0d) }
+    if op == "ret_ptr_0" { return win32_ptr("0") }
+    if op == "ret_ptr_11" { return win32_ptr("11") }
+    if op == "ret_ptr_12" { return win32_ptr("12") }
+    if op == "ret_ptr_13" { return win32_ptr("13") }
+    if op == "ret_ptr_14" { return win32_ptr("14") }
+    if op == "ret_ptr_50" { return win32_ptr("50") }
+    if op == "ret_ptr_70" { return win32_ptr("70") }
+    if op == "ret_broken_pipe" { return JsVal.of_int(ERROR_BROKEN_PIPE) }
+    if op == "ret_no_data" { return JsVal.of_int(ERROR_NO_DATA) }
+    if op == "ret_invalid_fd" { return win32_ptr("0xfffffffffffffffe") }
+    if op == "create_pipe_seq" {
+        var n = gp(st.share(), "next").as_int()
+        encode_ptr_slot(args.get(0).share(), n.to(Str))
+        encode_ptr_slot(args.get(1).share(), (n + 1).to(Str))
+        st.set_str("next", JsVal.of_int(n + 2))
+        return JsVal.of_int(1)
+    }
+    if op == "create_proc_piped_ok" {
+        encode_pi(args.get(10).share(), "90", "91", 4242, 5252)
+        return JsVal.of_int(1)
+    }
+    if op == "close_record" {
+        var arr = gp(st, "closed")
+        arr.arr_push(JsVal.of_str(win32_ptr_dec(args.get(0).share())))
+        return JsVal.of_int(1)
+    }
+    if op == "close_set_err" {
+        st.set_str("err", gp(st.share(), "new_err"))
+        return JsVal.of_int(1)
+    }
+    if op == "read_st_err" {
+        return gp(st, "err")
+    }
+    if op == "close_single" {
+        st.set_str("closed", JsVal.of_str(win32_ptr_dec(args.get(0).share())))
+        return JsVal.of_int(1)
+    }
+    if op == "drain_peek" {
+        var step = gp(st.share(), "step").as_int() + 1
+        st.set_str("step", JsVal.of_int(step))
+        if step == 1 {
+            encode_u32_slot(args.get(4).share(), 0)
+            return JsVal.of_int(1)
+        }
+        if step == 2 {
+            encode_u32_slot(args.get(4).share(), 5)
+            return JsVal.of_int(1)
+        }
+        return JsVal.of_int(0)
+    }
+    if op == "drain_read" {
+        var buf = args.get(1).share()
+        var wfn = gp(buf.share(), "write")
+        var _w = call_2(wfn, buf, JsVal.of_str("hello"), JsVal.of_str("utf8"))
+        encode_u32_slot(args.get(3).share(), 5)
+        return JsVal.of_int(1)
+    }
+    if op == "wait_exit_code_17" {
+        encode_u32_slot(args.get(1).share(), 17)
+        return JsVal.of_int(1)
+    }
+    if op == "wait_exit_code_42" {
+        encode_u32_slot(args.get(1).share(), 42)
+        return JsVal.of_int(1)
+    }
+    if op == "uv_100_plus" {
+        var fd = args.get(0).as_int()
+        return win32_ptr((100 + fd).to(Str))
+    }
+    if op == "uv_300_plus" {
+        var fd = args.get(0).as_int()
+        return win32_ptr((300 + fd).to(Str))
+    }
+    if op == "std_100_minus" {
+        var sel = args.get(0).as_int()
+        return win32_ptr((100 - sel).to(Str))
+    }
+    if op == "std_200_minus" {
+        var sel = args.get(0).as_int()
+        return win32_ptr((200 - sel).to(Str))
+    }
+    if op == "inh_record" {
+        var arr = gp(st, "events")
+        var hdec = win32_ptr_dec(args.get(0).share())
+        var fl = args.get(2).as_int()
+        arr.arr_push(JsVal.of_str(hdec + ":" + fl.to(Str)))
+        return JsVal.of_int(1)
+    }
+    if op == "inh_set_err_on_zero" {
+        if args.get(2).as_int() == 0 {
+            st.set_str("err", JsVal.of_int(77))
+        }
+        return JsVal.of_int(1)
+    }
+    if op == "ct_create_proc" {
+        st.set_str("flags", args.get(5).share())
+        var env_buf = args.get(6).share()
+        var ts_fn = gp(env_buf.share(), "toString")
+        st.set_str("env_hex", call_1(ts_fn, env_buf, JsVal.of_str("hex")))
+        var si_ptr = args.get(8).share()
+        var kf = require_koffi()
+        var dec_fn = gp(kf, "decode")
+        var si = call_2(dec_fn.share(), JsVal.of_undefined(), si_ptr, startup_info_type())
+        var cb_len = gp(si.share(), "cbReserved2")
+        var lp_ptr = gp(si, "lpReserved2")
+        var raw_arr = call_3(dec_fn, JsVal.of_undefined(), lp_ptr, JsVal.of_str("uint8"), cb_len)
+        st.set_str("ctrl_hex", JsVal.of_str(arr_to_hex(raw_arr)))
+        gp(st, "life").arr_push(JsVal.of_str("create"))
+        encode_pi(args.get(9).share(), "60", "61", 1234, 5678)
+        return JsVal.of_int(1)
+    }
+    if op == "life_assign" {
+        gp(st, "life").arr_push(JsVal.of_str("assign"))
+        return JsVal.of_int(1)
+    }
+    if op == "life_resume" {
+        gp(st, "life").arr_push(JsVal.of_str("resume"))
+        return JsVal.of_int(0)
+    }
+    if op == "life_close" {
+        gp(st, "life").arr_push(JsVal.of_str("close:" + win32_ptr_dec(args.get(0).share())))
+        return JsVal.of_int(1)
+    }
+    if op == "inh_create_proc" {
+        st.set_str("flags", args.get(6).share())
+        var si_ptr = args.get(9).share()
+        var kf = require_koffi()
+        var dec_fn = gp(kf, "decode")
+        var si = call_2(dec_fn, JsVal.of_undefined(), si_ptr, startup_info_type())
+        st.set_str("ctrl_len", gp(si, "cbReserved2"))
+        encode_pi(args.get(10).share(), "80", "81", 2345, 6789)
+        return JsVal.of_int(1)
+    }
+    if op == "create_proc_40_41" {
+        encode_pi(args.get(10).share(), "40", "41", 99, 100)
+        return JsVal.of_int(1)
+    }
+    if op == "mark_terminated" {
+        st.set_str("terminated", JsVal.of_bool(true))
+        return JsVal.of_int(1)
+    }
+    if op == "poll_wait" {
+        if win32_ptr_dec(args.get(0).share()) == "1" {
+            return JsVal.of_int(WAIT_TIMEOUT)
+        }
+        return JsVal.of_int(0)
+    }
+    if op == "query_job" {
+        var info = args.get(2).share()
+        var wfn = gp(info.share(), "writeUInt32LE")
+        var cnt = 2
+        if win32_ptr_dec(args.get(0).share()) == "2" { cnt = 0 }
+        var _w = call_2(wfn, info, JsVal.of_int(cnt), JsVal.of_int(JOBOBJECT_BASIC_ACCOUNTING_ACTIVE_PROCESSES_OFFSET))
+        return JsVal.of_int(1)
+    }
+    if op == "ok_if_2" {
+        if win32_ptr_dec(args.get(0).share()) == "2" {
+            return JsVal.of_int(1)
+        }
+        return JsVal.of_int(0)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, st: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn case_1_v01_quote_and_command_line() void {
+    var id = "case_1_v01_quote_and_command_line"
+    var quoted = JsVal.of_array()
+    quoted.arr_push(JsVal.of_str(quote_arg("")))
+    quoted.arr_push(JsVal.of_str(quote_arg("a")))
+    quoted.arr_push(JsVal.of_str(quote_arg("a b")))
+    quoted.arr_push(JsVal.of_str(quote_arg("a\"b")))
+    quoted.arr_push(JsVal.of_str(quote_arg("a\\b")))
+    quoted.arr_push(JsVal.of_str(quote_arg("a b\\")))
+    quoted.arr_push(JsVal.of_str(quote_arg("a b\\\\")))
+    quoted.arr_push(JsVal.of_str(quote_arg("a\\\\\"b")))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("quoted", quoted)
+    emit(id, 1, "quote_vectors", f1)
+
+    var args = List<Str>.new()
+    args.push("a b")
+    args.push("c")
+    var f2 = JsVal.of_object()
+    f2.set_str("cmd_line", JsVal.of_str(build_command_line("C:\\Program Files\\tool.exe", args)))
+    emit(id, 2, "build_command_line", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_piped_spawn_drain_and_wait() void {
+    var id = "case_2_v02_piped_spawn_drain_and_wait"
+    win32_ffi_reset_cache()
+    win32_koffi_reset_host()
+
+    var ok_st = JsVal.of_object()
+    ok_st.set_str("next", JsVal.of_int(10))
+    ok_st.set_str("closed", JsVal.of_array())
+    var ok_api = JsVal.of_object()
+    ok_api.set_str("createPipe", mk_cb("create_pipe_seq", ok_st.share()))
+    ok_api.set_str("setHandleInformation", mk_cb("ret_1", JsVal.of_object()))
+    ok_api.set_str("createProcessAsUserW", mk_cb("create_proc_piped_ok", JsVal.of_object()))
+    ok_api.set_str("closeHandle", mk_cb("close_record", ok_st.share()))
+    ok_api.set_str("terminateProcess", mk_cb("ret_1", JsVal.of_object()))
+    ok_api.set_str("getLastError", mk_cb("ret_0", JsVal.of_object()))
+    ok_api.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+
+    var ok_args = JsVal.of_array()
+    ok_args.arr_push(JsVal.of_str("a b"))
+    var ok_opts = JsVal.of_object()
+    ok_opts.set_str("command", JsVal.of_str("tool.exe"))
+    ok_opts.set_str("args", ok_args)
+    ok_opts.set_str("cwd", JsVal.of_str("C:\\work"))
+    ok_opts.set_str("token", win32_ptr("7"))
+    var spawned = spawn_piped_process(ok_api, ok_opts)
+
+    var fail_st = JsVal.of_object()
+    fail_st.set_str("next", JsVal.of_int(100))
+    fail_st.set_str("closed", JsVal.of_array())
+    var fail_api = JsVal.of_object()
+    fail_api.set_str("createPipe", mk_cb("create_pipe_seq", fail_st.share()))
+    fail_api.set_str("setHandleInformation", mk_cb("ret_1", JsVal.of_object()))
+    fail_api.set_str("createProcessAsUserW", mk_cb("ret_0", JsVal.of_object()))
+    fail_api.set_str("closeHandle", mk_cb("close_record", fail_st.share()))
+    fail_api.set_str("getLastError", mk_cb("ret_2", JsVal.of_object()))
+    fail_api.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+    var fail_opts = JsVal.of_object()
+    fail_opts.set_str("command", JsVal.of_str("missing.exe"))
+    fail_opts.set_str("args", JsVal.of_array())
+    fail_opts.set_str("cwd", JsVal.of_str("C:\\work"))
+    fail_opts.set_str("token", win32_ptr("7"))
+
+    var fail_api_name = ""
+    var fail_code = -1
+    var c1 = ""
+    try {
+        var _unused = spawn_piped_process(fail_api, fail_opts)
+    } catch m {
+        c1 = m
+    }
+    if c1 != "" {
+        var ev1 = take_thrown_val(c1)
+        fail_api_name = gp(ev1.share(), "api").as_str()
+        fail_code = gp(ev1, "win32Code").as_int()
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("pid", gp(spawned.share(), "pid"))
+    f1.set_str("process", JsVal.of_str(win32_ptr_dec(gp(spawned.share(), "process"))))
+    f1.set_str("stdoutRead", JsVal.of_str(win32_ptr_dec(gp(spawned.share(), "stdoutRead"))))
+    f1.set_str("stderrRead", JsVal.of_str(win32_ptr_dec(gp(spawned, "stderrRead"))))
+    f1.set_str("closed_ok", gp(ok_st, "closed"))
+    f1.set_str("fail_api", JsVal.of_str(fail_api_name))
+    f1.set_str("fail_code", JsVal.of_int(fail_code))
+    f1.set_str("closed_fail", gp(fail_st, "closed"))
+    emit(id, 1, "spawn_piped_success_and_failure", f1)
+
+    var dr_st = JsVal.of_object()
+    dr_st.set_str("step", JsVal.of_int(0))
+    dr_st.set_str("closed", JsVal.of_str(""))
+    var dr_api = JsVal.of_object()
+    dr_api.set_str("peekNamedPipe", mk_cb("drain_peek", dr_st.share()))
+    dr_api.set_str("readFile", mk_cb("drain_read", JsVal.of_object()))
+    dr_api.set_str("getLastError", mk_cb("ret_broken_pipe", JsVal.of_object()))
+    dr_api.set_str("closeHandle", mk_cb("close_single", dr_st.share()))
+    dr_api.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+    var dr_p = drain_pipe(dr_api, win32_ptr("200"))
+    var out_buf = promise_value(dr_p)
+    var dr_ts = gp(out_buf.share(), "toString")
+    var drained_text = call_1(dr_ts, out_buf, JsVal.of_str("utf8"))
+
+    var nd_st = JsVal.of_object()
+    nd_st.set_str("closed", JsVal.of_str(""))
+    var nd_api = JsVal.of_object()
+    nd_api.set_str("peekNamedPipe", mk_cb("ret_0", JsVal.of_object()))
+    nd_api.set_str("getLastError", mk_cb("ret_no_data", JsVal.of_object()))
+    nd_api.set_str("closeHandle", mk_cb("close_single", nd_st.share()))
+    nd_api.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+    var nd_p = drain_pipe(nd_api, win32_ptr("201"))
+    var nd_buf = promise_value(nd_p)
+
+    var w_st = JsVal.of_object()
+    w_st.set_str("closed", JsVal.of_str(""))
+    var w_api = JsVal.of_object()
+    w_api.set_str("waitForSingleObject", mk_cb("ret_0", JsVal.of_object()))
+    w_api.set_str("getExitCodeProcess", mk_cb("wait_exit_code_17", JsVal.of_object()))
+    w_api.set_str("closeHandle", mk_cb("close_single", w_st.share()))
+    w_api.set_str("getLastError", mk_cb("ret_0", JsVal.of_object()))
+    w_api.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+    var exit_code = wait_for_process_exit(w_api, win32_ptr("300"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("drained_text", drained_text)
+    f2.set_str("drained_closed", gp(dr_st.share(), "closed"))
+    f2.set_str("peek_steps", gp(dr_st, "step"))
+    f2.set_str("nodata_len", gp(nd_buf, "length"))
+    f2.set_str("nodata_closed", gp(nd_st, "closed"))
+    f2.set_str("exit_code", exit_code)
+    f2.set_str("waited_closed", gp(w_st, "closed"))
+    emit(id, 2, "drain_and_wait", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_job_processes_control_and_env() void {
+    var id = "case_3_v03_job_processes_control_and_env"
+    win32_ffi_reset_cache()
+    win32_koffi_reset_host()
+
+    var ct_st = JsVal.of_object()
+    ct_st.set_str("flags", JsVal.of_int(0))
+    ct_st.set_str("env_hex", JsVal.of_str(""))
+    ct_st.set_str("ctrl_hex", JsVal.of_str(""))
+    ct_st.set_str("events", JsVal.of_array())
+    ct_st.set_str("life", JsVal.of_array())
+    var ct_api = JsVal.of_object()
+    ct_api.set_str("createJobObjectW", mk_cb("ret_ptr_50", JsVal.of_object()))
+    ct_api.set_str("setInformationJobObject", mk_cb("ret_1", JsVal.of_object()))
+    ct_api.set_str("uvGetOsfhandle", mk_cb("uv_100_plus", JsVal.of_object()))
+    ct_api.set_str("getFileType", mk_cb("ret_3", JsVal.of_object()))
+    ct_api.set_str("setHandleInformation", mk_cb("inh_record", ct_st.share()))
+    ct_api.set_str("createProcessW", mk_cb("ct_create_proc", ct_st.share()))
+    ct_api.set_str("assignProcessToJobObject", mk_cb("life_assign", ct_st.share()))
+    ct_api.set_str("resumeThread", mk_cb("life_resume", ct_st.share()))
+    ct_api.set_str("closeHandle", mk_cb("life_close", ct_st.share()))
+    ct_api.set_str("getLastError", mk_cb("ret_0", JsVal.of_object()))
+    ct_api.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+
+    var ct_args = JsVal.of_array()
+    ct_args.arr_push(JsVal.of_str("x y"))
+    var ct_env = JsVal.of_object()
+    ct_env.set_str("b", JsVal.of_str("2"))
+    ct_env.set_str("A", JsVal.of_str("1"))
+    var ct_stdio = JsVal.of_object()
+    ct_stdio.set_str("stdin", JsVal.of_int(4))
+    ct_stdio.set_str("stdout", JsVal.of_int(5))
+    ct_stdio.set_str("stderr", JsVal.of_int(6))
+    ct_stdio.set_str("control", JsVal.of_int(7))
+    var ct_opts = JsVal.of_object()
+    ct_opts.set_str("command", JsVal.of_str("probe.exe"))
+    ct_opts.set_str("applicationName", JsVal.of_str("C:\\resolved\\probe.exe"))
+    ct_opts.set_str("args", ct_args)
+    ct_opts.set_str("cwd", JsVal.of_str("C:\\work"))
+    ct_opts.set_str("env", ct_env)
+    ct_opts.set_str("stdio", ct_stdio)
+    var ct_res = spawn_current_token_job_process(ct_api, ct_opts)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("pid", gp(ct_res.share(), "pid"))
+    f1.set_str("process", JsVal.of_str(win32_ptr_dec(gp(ct_res.share(), "process"))))
+    f1.set_str("job", JsVal.of_str(win32_ptr_dec(gp(ct_res, "job"))))
+    f1.set_str("expected_flags_ok", JsVal.of_bool(gp(ct_st.share(), "flags").as_int() == CREATE_SUSPENDED + CREATE_UNICODE_ENVIRONMENT))
+    f1.set_str("env_hex", gp(ct_st.share(), "env_hex"))
+    f1.set_str("ctrl_hex", gp(ct_st.share(), "ctrl_hex"))
+    f1.set_str("inh_events", gp(ct_st.share(), "events"))
+    f1.set_str("life_events", gp(ct_st, "life"))
+    emit(id, 1, "current_token_job_spawn", f1)
+
+    var inh_st = JsVal.of_object()
+    inh_st.set_str("flags", JsVal.of_int(0))
+    inh_st.set_str("ctrl_len", JsVal.of_int(0))
+    inh_st.set_str("closed", JsVal.of_str(""))
+    var inh_api = JsVal.of_object()
+    inh_api.set_str("createJobObjectW", mk_cb("ret_ptr_70", JsVal.of_object()))
+    inh_api.set_str("setInformationJobObject", mk_cb("ret_1", JsVal.of_object()))
+    inh_api.set_str("getStdHandle", mk_cb("std_200_minus", JsVal.of_object()))
+    inh_api.set_str("uvGetOsfhandle", mk_cb("uv_300_plus", JsVal.of_object()))
+    inh_api.set_str("getFileType", mk_cb("ret_3", JsVal.of_object()))
+    inh_api.set_str("setHandleInformation", mk_cb("ret_1", JsVal.of_object()))
+    inh_api.set_str("createProcessAsUserW", mk_cb("inh_create_proc", inh_st.share()))
+    inh_api.set_str("assignProcessToJobObject", mk_cb("ret_1", JsVal.of_object()))
+    inh_api.set_str("resumeThread", mk_cb("ret_0", JsVal.of_object()))
+    inh_api.set_str("closeHandle", mk_cb("close_single", inh_st.share()))
+    inh_api.set_str("getLastError", mk_cb("ret_0", JsVal.of_object()))
+    inh_api.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+    var inh_opts = JsVal.of_object()
+    inh_opts.set_str("command", JsVal.of_str("child.exe"))
+    inh_opts.set_str("args", JsVal.of_array())
+    inh_opts.set_str("cwd", JsVal.of_str("C:\\work"))
+    inh_opts.set_str("token", win32_ptr("9"))
+    inh_opts.set_str("controlFileDescriptor", JsVal.of_int(7))
+    var inh_res = spawn_inherited_job_process(inh_api.share(), inh_opts)
+    inh_st.set_str("closed", JsVal.of_str(""))
+    probe_current_token_job_support(inh_api)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("pid", gp(inh_res, "pid"))
+    f2.set_str("flags_suspended", JsVal.of_bool(gp(inh_st.share(), "flags").as_int() == CREATE_SUSPENDED))
+    f2.set_str("ctrl_len", gp(inh_st.share(), "ctrl_len"))
+    f2.set_str("probe_closed", gp(inh_st, "closed"))
+    emit(id, 2, "inherited_job_and_probe", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_failure_cleanup_poll_and_job_ops() void {
+    var id = "case_4_v04_failure_cleanup_poll_and_job_ops"
+    win32_ffi_reset_cache()
+    win32_koffi_reset_host()
+
+    // 1. GetStdHandle error captured before Job close mutates lastError
+    var st1 = JsVal.of_object()
+    st1.set_str("err", JsVal.of_int(5))
+    st1.set_str("new_err", JsVal.of_int(99))
+    var api1 = JsVal.of_object()
+    api1.set_str("createJobObjectW", mk_cb("ret_ptr_11", JsVal.of_object()))
+    api1.set_str("setInformationJobObject", mk_cb("ret_1", JsVal.of_object()))
+    api1.set_str("getStdHandle", mk_cb("ret_ptr_0", JsVal.of_object()))
+    api1.set_str("closeHandle", mk_cb("close_set_err", st1.share()))
+    api1.set_str("getLastError", mk_cb("read_st_err", st1))
+    api1.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+    var o1 = JsVal.of_object()
+    o1.set_str("command", JsVal.of_str("x"))
+    o1.set_str("args", JsVal.of_array())
+    o1.set_str("cwd", JsVal.of_str("C:\\w"))
+    o1.set_str("token", win32_ptr("1"))
+    var e1_code = -1
+    var c1 = ""
+    try {
+        var _u1 = spawn_inherited_job_process(api1, o1)
+    } catch m {
+        c1 = m
+    }
+    if c1 != "" {
+        e1_code = gp(take_thrown_val(c1), "win32Code").as_int()
+    }
+
+    // 2. CreateProcessAsUserW error captured before inherit restore mutates lastError
+    var st2 = JsVal.of_object()
+    st2.set_str("err", JsVal.of_int(2))
+    var api2 = JsVal.of_object()
+    api2.set_str("createJobObjectW", mk_cb("ret_ptr_12", JsVal.of_object()))
+    api2.set_str("setInformationJobObject", mk_cb("ret_1", JsVal.of_object()))
+    api2.set_str("getStdHandle", mk_cb("std_100_minus", JsVal.of_object()))
+    api2.set_str("setHandleInformation", mk_cb("inh_set_err_on_zero", st2.share()))
+    api2.set_str("createProcessAsUserW", mk_cb("ret_0", JsVal.of_object()))
+    api2.set_str("closeHandle", mk_cb("ret_1", JsVal.of_object()))
+    api2.set_str("getLastError", mk_cb("read_st_err", st2))
+    api2.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+    var o2 = JsVal.of_object()
+    o2.set_str("command", JsVal.of_str("x"))
+    o2.set_str("args", JsVal.of_array())
+    o2.set_str("cwd", JsVal.of_str("C:\\w"))
+    o2.set_str("token", win32_ptr("1"))
+    var e2_code = -1
+    var c2 = ""
+    try {
+        var _u2 = spawn_inherited_job_process(api2, o2)
+    } catch m {
+        c2 = m
+    }
+    if c2 != "" {
+        e2_code = gp(take_thrown_val(c2), "win32Code").as_int()
+    }
+
+    // 3. AssignProcessToJobObject failure
+    var st3 = JsVal.of_object()
+    st3.set_str("terminated", JsVal.of_bool(false))
+    st3.set_str("closed", JsVal.of_array())
+    var api3 = JsVal.of_object()
+    api3.set_str("createJobObjectW", mk_cb("ret_ptr_13", JsVal.of_object()))
+    api3.set_str("setInformationJobObject", mk_cb("ret_1", JsVal.of_object()))
+    api3.set_str("getStdHandle", mk_cb("std_100_minus", JsVal.of_object()))
+    api3.set_str("setHandleInformation", mk_cb("ret_1", JsVal.of_object()))
+    api3.set_str("createProcessAsUserW", mk_cb("create_proc_40_41", JsVal.of_object()))
+    api3.set_str("assignProcessToJobObject", mk_cb("ret_0", JsVal.of_object()))
+    api3.set_str("terminateProcess", mk_cb("mark_terminated", st3.share()))
+    api3.set_str("closeHandle", mk_cb("close_record", st3.share()))
+    api3.set_str("getLastError", mk_cb("ret_5", JsVal.of_object()))
+    api3.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+    var o3 = JsVal.of_object()
+    o3.set_str("command", JsVal.of_str("x"))
+    o3.set_str("args", JsVal.of_array())
+    o3.set_str("cwd", JsVal.of_str("C:\\w"))
+    o3.set_str("token", win32_ptr("1"))
+    var e3_api = ""
+    var e3_code = -1
+    var c3 = ""
+    try {
+        var _u3 = spawn_inherited_job_process(api3, o3)
+    } catch m {
+        c3 = m
+    }
+    if c3 != "" {
+        var ev3 = take_thrown_val(c3)
+        e3_api = gp(ev3.share(), "api").as_str()
+        e3_code = gp(ev3, "win32Code").as_int()
+    }
+
+    // 4. ResumeThread failure
+    var st4 = JsVal.of_object()
+    st4.set_str("closed", JsVal.of_array())
+    var api4 = JsVal.of_object()
+    api4.set_str("createJobObjectW", mk_cb("ret_ptr_13", JsVal.of_object()))
+    api4.set_str("setInformationJobObject", mk_cb("ret_1", JsVal.of_object()))
+    api4.set_str("getStdHandle", mk_cb("std_100_minus", JsVal.of_object()))
+    api4.set_str("setHandleInformation", mk_cb("ret_1", JsVal.of_object()))
+    api4.set_str("createProcessAsUserW", mk_cb("create_proc_40_41", JsVal.of_object()))
+    api4.set_str("assignProcessToJobObject", mk_cb("ret_1", JsVal.of_object()))
+    api4.set_str("resumeThread", mk_cb("ret_u32_max", JsVal.of_object()))
+    api4.set_str("closeHandle", mk_cb("close_record", st4.share()))
+    api4.set_str("getLastError", mk_cb("ret_6", JsVal.of_object()))
+    api4.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+    var o4 = JsVal.of_object()
+    o4.set_str("command", JsVal.of_str("x"))
+    o4.set_str("args", JsVal.of_array())
+    o4.set_str("cwd", JsVal.of_str("C:\\w"))
+    o4.set_str("token", win32_ptr("1"))
+    var e4_api = ""
+    var e4_code = -1
+    var c4 = ""
+    try {
+        var _u4 = spawn_inherited_job_process(api4, o4)
+    } catch m {
+        c4 = m
+    }
+    if c4 != "" {
+        var ev4 = take_thrown_val(c4)
+        e4_api = gp(ev4.share(), "api").as_str()
+        e4_code = gp(ev4, "win32Code").as_int()
+    }
+
+    // 5. Invalid carrier handles rejected
+    var api5 = JsVal.of_object()
+    api5.set_str("createJobObjectW", mk_cb("ret_ptr_14", JsVal.of_object()))
+    api5.set_str("setInformationJobObject", mk_cb("ret_1", JsVal.of_object()))
+    api5.set_str("uvGetOsfhandle", mk_cb("ret_invalid_fd", JsVal.of_object()))
+    api5.set_str("closeHandle", mk_cb("ret_1", JsVal.of_object()))
+    api5.set_str("getLastError", mk_cb("ret_0", JsVal.of_object()))
+    api5.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+    var s5 = JsVal.of_object()
+    s5.set_str("stdin", JsVal.of_int(4))
+    s5.set_str("stdout", JsVal.of_int(5))
+    s5.set_str("stderr", JsVal.of_int(6))
+    var o5 = JsVal.of_object()
+    o5.set_str("command", JsVal.of_str("x"))
+    o5.set_str("applicationName", JsVal.of_str("C:\\x"))
+    o5.set_str("args", JsVal.of_array())
+    o5.set_str("cwd", JsVal.of_str("C:\\w"))
+    o5.set_str("env", JsVal.of_object())
+    o5.set_str("stdio", s5)
+    var bad_fd_msg = ""
+    var c5 = ""
+    try {
+        var _u5 = spawn_current_token_job_process(api5, o5)
+    } catch m {
+        c5 = m
+    }
+    if c5 != "" {
+        bad_fd_msg = gp(take_thrown_val(c5), "message").as_str()
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("err1_code", JsVal.of_int(e1_code))
+    f1.set_str("err2_code", JsVal.of_int(e2_code))
+    f1.set_str("err3_api", JsVal.of_str(e3_api))
+    f1.set_str("err3_code", JsVal.of_int(e3_code))
+    f1.set_str("terminated", gp(st3.share(), "terminated"))
+    f1.set_str("assign_closed", gp(st3, "closed"))
+    f1.set_str("err4_api", JsVal.of_str(e4_api))
+    f1.set_str("err4_code", JsVal.of_int(e4_code))
+    f1.set_str("resume_closed", gp(st4, "closed"))
+    f1.set_str("bad_fd_msg", JsVal.of_str(bad_fd_msg))
+    emit(id, 1, "failure_capture_and_cleanup", f1)
+
+    // Lifecycle ops
+    var ops_api = JsVal.of_object()
+    ops_api.set_str("waitForSingleObject", mk_cb("poll_wait", JsVal.of_object()))
+    ops_api.set_str("getExitCodeProcess", mk_cb("wait_exit_code_42", JsVal.of_object()))
+    ops_api.set_str("queryInformationJobObject", mk_cb("query_job", JsVal.of_object()))
+    ops_api.set_str("terminateJobObject", mk_cb("ok_if_2", JsVal.of_object()))
+    ops_api.set_str("closeHandle", mk_cb("ok_if_2", JsVal.of_object()))
+    ops_api.set_str("getLastError", mk_cb("ret_6", JsVal.of_object()))
+    ops_api.set_str("formatMessageW", mk_cb("ret_0", JsVal.of_object()))
+
+    var p_to = poll_process_exit(ops_api.share(), win32_ptr("1"))
+    var p_done = poll_process_exit(ops_api.share(), win32_ptr("2"))
+    var empty_t = is_job_empty(ops_api.share(), win32_ptr("2"))
+    var empty_f = is_job_empty(ops_api.share(), win32_ptr("3"))
+    terminate_job(ops_api.share(), win32_ptr("2"), 9)
+    close_handle_checked(ops_api.share(), win32_ptr("2"), "ok-label")
+    var close_err_msg = ""
+    var c6 = ""
+    try {
+        close_handle_checked(ops_api, win32_ptr("3"), "bad-label")
+    } catch m {
+        c6 = m
+    }
+    if c6 != "" {
+        close_err_msg = gp(take_thrown_val(c6), "message").as_str()
+    }
+
+    var p_to_out = p_to
+    if p_to_out.tag() == TAG_UNDEFINED { p_to_out = JsVal.of_null() }
+    var p_done_out = p_done
+    if p_done_out.tag() == TAG_UNDEFINED { p_done_out = JsVal.of_null() }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("poll_timeout", p_to_out)
+    f2.set_str("poll_done", p_done_out)
+    f2.set_str("empty_true", JsVal.of_bool(empty_t))
+    f2.set_str("empty_false", JsVal.of_bool(empty_f))
+    f2.set_str("close_err_msg", JsVal.of_str(close_err_msg))
+    emit(id, 2, "poll_job_and_close_ops", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_quote_and_command_line()
+    case_2_v02_piped_spawn_drain_and_wait()
+    case_3_v03_job_processes_control_and_env()
+    case_4_v04_failure_cleanup_poll_and_job_ops()
+    print("ALL_SPEC_PASS|4")
+}
