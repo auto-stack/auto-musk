@@ -10,6 +10,7 @@ use cordis.index.JsCallable
 use cordis.index.drain_microtasks
 use cordis.index.new_error_with_stack
 use cordis.index.promise_reason
+use cordis.index.promise_reject
 use cordis.index.promise_resolve
 use cordis.index.promise_state
 use cordis.index.promise_then
@@ -138,10 +139,19 @@ type SpecCb as JsCallable {
         }
         if op == "mk_watcher" {
             var w = JsVal.of_object()
-            w.set_str("on", mk_fn("on", "noop", JsVal.of_undefined()))
+            w.set_str("on", mk_fn("on", "w_on_capture", .state.share()))
             w.set_str("once", mk_fn("once", "w_once_ready", JsVal.of_undefined()))
             w.set_str("close", mk_fn("close", "noop_p", JsVal.of_undefined()))
             return w
+        }
+        if op == "w_on_capture" {
+            if opt_str(arg_at(args, 0)) == "change" && !is_nullable(.state) {
+                .state.set_str("onChange", arg_at(args, 1))
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "reject_boom" {
+            return promise_reject(new_error_with_stack("reload boom", ""))
         }
         if op == "w_once_ready" {
             if opt_str(arg_at(args, 0)) == "ready" {
@@ -292,12 +302,15 @@ fn case_2_v02_module_files_clock_compare_observe() void {
     s1_new.set_str("size", JsVal.of_int(23))
     s1_new.set_str("mtimeMs", JsVal.of_int(10001))
     stats.set_str("/virtual/a.mjs", s1_new)
-    var c3 = mf2.compare(u1_arr)
+    var c3 = mf2.compare(u1_arr.share())
+    var mf3 = mf2.refresh(u1_arr.share())
+    var c4 = mf3.compare(u1_arr)
     reset_module_files_host()
 
     var f2 = JsVal.of_object()
     f2.set_str("unchanged_stale", JsVal.of_bool(module_files_list_has(gp(c2, "stale"), "file:///virtual/a.mjs")))
     f2.set_str("changed_stale", JsVal.of_bool(module_files_list_has(gp(c3, "stale"), "file:///virtual/a.mjs")))
+    f2.set_str("after_refresh_stale", JsVal.of_bool(module_files_list_has(gp(c4, "stale"), "file:///virtual/a.mjs")))
     emit(id, 2, "observe_and_detect_change", f2)
     print("CASE_PASS|" + id)
 }
@@ -340,10 +353,11 @@ fn case_3_v03_package_manifest_parse_and_scope() void {
 
 fn case_4_v04_watch_config_lifecycle_and_errors() void {
     var id = "case_4_v04_watch_config_lifecycle_and_errors"
+    var wc_cap = JsVal.of_object()
     var host = JsVal.of_object()
     host.set_str("statIsDir", mk_fn("statIsDir", "stat_is_dir", JsVal.of_undefined()))
     host.set_str("realpath", mk_fn("realpath", "realpath_id", JsVal.of_undefined()))
-    host.set_str("watch", mk_fn("watch", "mk_watcher", JsVal.of_undefined()))
+    host.set_str("watch", mk_fn("watch", "mk_watcher", wc_cap.share()))
     set_watch_config_host(host)
 
     var ctx = Context.new()
@@ -377,7 +391,24 @@ fn case_4_v04_watch_config_lifecycle_and_errors() void {
         dup_while_reregistered = str_contains(opt_str(gp(e3, "message")), "config path already registered")
     }
     var _d2 = await_p(call_0(disp2.share(), JsVal.of_undefined()))
-    var disp3 = await_p(watch_config(ctx, target, JsVal.of_object(), mk_fn("ref", "noop", JsVal.of_undefined())))
+    var wc_warns = JsVal.of_array()
+    var wc_lg = JsVal.of_object()
+    wc_lg.set_str("warn", mk_fn("warn", "warn_push", wc_warns.share()))
+    var _ok_lg = proxy_set(ctx.js_val.share(), JsKey.str("logger"), wc_lg, ctx.js_val.share())
+    var disp3 = await_p(watch_config(ctx, target, JsVal.of_object(), mk_fn("ref", "reject_boom", JsVal.of_undefined())))
+    var on_chg = gp(wc_cap, "onChange")
+    if on_chg.tag() == TAG_FUNC {
+        var _c = call_1(on_chg, JsVal.of_undefined(), JsVal.of_str(target))
+    }
+    var rejected_refresh_logged = false
+    var wi = 0
+    while wi < wc_warns.arr_len() {
+        var msg = opt_str(gp(wc_warns.arr_get(wi), "message"))
+        if str_contains(msg, "reload boom") {
+            rejected_refresh_logged = true
+        }
+        wi = wi + 1
+    }
     var _d3 = await_p(call_0(disp3.share(), JsVal.of_undefined()))
     reset_watch_config_host()
 
@@ -385,6 +416,7 @@ fn case_4_v04_watch_config_lifecycle_and_errors() void {
     f2.set_str("reregister_is_fn", JsVal.of_bool(disp2.tag() == TAG_FUNC))
     f2.set_str("dup_while_reregistered", JsVal.of_bool(dup_while_reregistered))
     f2.set_str("third_register_is_fn", JsVal.of_bool(disp3.tag() == TAG_FUNC))
+    f2.set_str("rejected_refresh_logged", JsVal.of_bool(rejected_refresh_logged))
     emit(id, 2, "dispose_and_reregister", f2)
     var _dp = await_p(Fiber.from_ctx(ctx).dispose())
     print("CASE_PASS|" + id)

@@ -73,9 +73,12 @@ async function case2(): Promise<void> {
     const c2 = mf.compare([u1])
     writeFileSync(f1, 'export const a = 22222\n')
     const c3 = mf.compare([u1])
+    mf.refresh([u1])
+    const c4 = mf.compare([u1])
     emit(id, 2, 'observe_and_detect_change', {
       unchanged_stale: c2.stale.has(u1),
       changed_stale: c3.stale.has(u1),
+      after_refresh_stale: c4.stale.has(u1),
     })
   } finally {
     rmSync(root, { recursive: true, force: true })
@@ -163,12 +166,22 @@ async function case4(): Promise<void> {
       dupWhileReregistered = err instanceof Error && err.message.includes('config path already registered')
     }
     await disp2()
-    const disp3 = await watchConfig(ctx, target, {}, () => {})
+    const warns: unknown[] = []
+    ctx.logger.warn = ((m: unknown) => { warns.push(m) }) as typeof ctx.logger.warn
+    writeFileSync(target, 'v1\n')
+    const disp3 = await watchConfig(ctx, target, { awaitWriteFinish: false }, () => Promise.reject(new Error('reload boom')))
+    writeFileSync(target, 'v2\n')
+    const deadline = Date.now() + 5000
+    while (Date.now() < deadline && !warns.some((w) => w instanceof Error && w.message.includes('reload boom'))) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    const rejectedRefreshLogged = warns.some((w) => w instanceof Error && w.message.includes('reload boom'))
     await disp3()
     emit(id, 2, 'dispose_and_reregister', {
       reregister_is_fn: typeof disp2 === 'function',
       dup_while_reregistered: dupWhileReregistered,
       third_register_is_fn: typeof disp3 === 'function',
+      rejected_refresh_logged: rejectedRefreshLogged,
     })
   } finally {
     await ctx.fiber.dispose()
