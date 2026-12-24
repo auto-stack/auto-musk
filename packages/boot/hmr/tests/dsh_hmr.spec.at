@@ -1,0 +1,568 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-hmr` service (PLAN-110).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.Fiber
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_then
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use app_boot.index.boot
+use app_boot.index.reset_resolution_vfs
+use app_boot.index.vfs_mkdir
+use app_boot.index.vfs_write_text
+use dsh_hmr.index.Hmr
+use dsh_hmr.index.config_schema
+use dsh_hmr.index.js_dsh_hmr_ctor
+use dsh_hmr.index.parse_hmr_config
+use dsh_hmr.index.reset_dsh_hmr_host
+use dsh_hmr.index.reset_watch_config_host
+use dsh_hmr.index.set_dsh_hmr_host
+use dsh_hmr.index.set_watch_config_host
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+fn opt_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn arg_at(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn await_p(p JsVal) JsVal {
+    var p2 = promise_then(p, JsVal.of_undefined(), JsVal.of_undefined())
+    drain_microtasks()
+    return promise_value(p2)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    var hn = hay.len()
+    var nn = needle.len()
+    if nn == 0 { return true }
+    if nn > hn { return false }
+    var i = 0
+    while i <= hn - nn {
+        if hay.slice(i, i + nn).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), fields.get_str(k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn mk_internal(load_cache JsVal) JsVal {
+    var it = JsVal.of_object()
+    it.set_str("version", JsVal.of_str("v2"))
+    it.set_str("loadCache", load_cache)
+    return it
+}
+
+fn mk_loader(internal JsVal, entries JsVal, imp_cb JsVal) JsVal {
+    var l = JsVal.of_object()
+    l.set_str("internal", internal)
+    l.set_str("entries", mk_fn("entries", "ret_val", entries))
+    l.set_str("unwrapExports", mk_fn("unwrapExports", "ret_arg0", JsVal.of_undefined()))
+    l.set_str("import", imp_cb)
+    l.set_str("await", mk_fn("await", "noop_p", JsVal.of_undefined()))
+    l.set_str("exit", mk_fn("exit", "noop", JsVal.of_undefined()))
+    return l
+}
+
+fn new_hmr(ctx_js JsVal, cfg JsVal) Hmr {
+    var ctor = js_dsh_hmr_ctor()
+    var inst = call_2(ctor, JsVal.of_undefined(), ctx_js, cfg)
+    return Hmr.from_js(inst)
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(_this JsVal, args List<JsVal>) JsVal {
+        var op = .op.clone()
+        if op == "noop" { return JsVal.of_undefined() }
+        if op == "noop_p" { return promise_resolve(JsVal.of_undefined()) }
+        if op == "ret_val" { return .state.share() }
+        if op == "ret_arg0" { return arg_at(args, 0) }
+        if op == "ret_true" { return JsVal.of_bool(true) }
+        if op == "ret_false" { return JsVal.of_bool(false) }
+        if op == "ret_arr" { return JsVal.of_array() }
+        if op == "push_warn" {
+            .state.arr_push(arg_at(args, 0))
+            return JsVal.of_undefined()
+        }
+        if op == "emit_cap" {
+            var ev = opt_str(arg_at(args, 0))
+            if ev == "hmr/change" {
+                .state.arr_push(arg_at(args, 1))
+            }
+            if ev == "hmr/reload" {
+                .state.arr_push(arg_at(args, 1))
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "stat_is_dir" { return JsVal.of_bool(true) }
+        if op == "realpath_id" { return arg_at(args, 0) }
+        if op == "mk_watcher" {
+            var w = JsVal.of_object()
+            w.set_str("on", mk_fn("on", "noop", JsVal.of_undefined()))
+            w.set_str("once", mk_fn("once", "w_once_ready", JsVal.of_undefined()))
+            w.set_str("close", mk_fn("close", "noop_p", JsVal.of_undefined()))
+            return w
+        }
+        if op == "w_once_ready" {
+            if opt_str(arg_at(args, 0)) == "ready" {
+                var _r = call_0(arg_at(args, 1), JsVal.of_undefined())
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "c1_op1" {
+            var order = gp(.state.share(), "order")
+            order.arr_push(JsVal.of_str("a"))
+            var hmr = Hmr.from_js(gp(.state.share(), "hmr"))
+            var np = hmr.run_exclusive(mk_fn("nested", "noop", JsVal.of_undefined()))
+            if promise_state(np.share()) == 2 {
+                var msg = opt_str(gp(promise_reason(np), "message"))
+                .state.set_str("nestedErr", JsVal.of_bool(str_contains(msg, "HMR transactions cannot be nested")))
+            }
+            return promise_reject(new_error_with_stack("boom", ""))
+        }
+        if op == "c1_op2" {
+            .state.arr_push(JsVal.of_str("b"))
+            return promise_resolve(JsVal.of_int(42))
+        }
+        if op == "c3_import" {
+            var mode = gp(.state.share(), "mode").as_int()
+            if mode == 2 {
+                var lc = gp(.state.share(), "loadCache")
+                var ns2 = gp(.state.share(), "ns2")
+                var job2 = JsVal.of_object()
+                job2.set_str("url", arg_at(args, 0))
+                job2.set_str("linked", JsVal.of_array())
+                var m2 = JsVal.of_object()
+                m2.set_str("getNamespace", mk_fn("getNs", "ret_val", ns2.share()))
+                m2.set_str("getStatus", mk_fn("getSt", "ret_val", JsVal.of_int(4)))
+                job2.set_str("module", m2)
+                lc.set_str(opt_str(arg_at(args, 0)), job2)
+                return promise_resolve(ns2)
+            }
+            var bf = JsVal.of_object()
+            var errs = JsVal.of_array()
+            var e0 = JsVal.of_object()
+            e0.set_str("text", JsVal.of_str("syntax boom"))
+            errs.arr_push(e0)
+            bf.set_str("errors", errs)
+            throw_js_val(bf)
+        }
+        if op == "c4_ctx_get" {
+            return gp(.state, opt_str(arg_at(args, 0)))
+        }
+        if op == "c4_exists" {
+            var p = opt_str(arg_at(args, 0))
+            return JsVal.of_bool(p == "/virtual/profile/package.json" || p == "/virtual/profile/mod.mjs")
+        }
+        if op == "c4_read" {
+            var p = opt_str(arg_at(args, 0))
+            if p == "/virtual/profile/package.json" {
+                return JsVal.of_str("{\"name\":\"test-prof\",\"type\":\"module\",\"dsh\":{\"profile\":{\"bundles\":[]}}}")
+            }
+            var err = new_error_with_stack("ENOENT", "")
+            err.set_str("code", JsVal.of_str("ENOENT"))
+            throw_js_val(err)
+        }
+        if op == "reconcile_profile" {
+            var h = Hmr.from_js(.state)
+            return h.reconcile_profile(JsVal.of_array())
+        }
+        if op == "c4_on_ready" {
+            var _r = call_0(arg_at(args, 0), JsVal.of_undefined())
+            return mk_fn("unsub", "noop", JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn mk_fn(name Str, op Str, state JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, state: state }
+    return register_js_function(name, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn case_1_v01_config_and_exclusive_queue() void {
+    var id = "case_1_v01_config_and_exclusive_queue"
+    var cfg = parse_hmr_config(JsVal.of_object())
+    var ctx_no = Context.new()
+    var bad_loader = JsVal.of_object()
+    var _sl = proxy_set(ctx_no.js_val.share(), JsKey.str("loader"), bad_loader, ctx_no.js_val.share())
+    var _sb = proxy_set(ctx_no.js_val.share(), JsKey.str("baseUrl"), JsVal.of_str("file:///virtual/"), ctx_no.js_val.share())
+    var missing_internal_err = false
+    try {
+        var _h = new_hmr(ctx_no.js_val.share(), cfg.share())
+    } catch m {
+        var e = take_thrown_val(m)
+        missing_internal_err = str_contains(opt_str(gp(e, "message")), "--expose-internals is required for HMR service")
+    }
+    var _d0 = await_p(Fiber.from_ctx(ctx_no).dispose())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("root_len", JsVal.of_int(gp(cfg.share(), "root").arr_len()))
+    f1.set_str("root_first", gp(cfg.share(), "root").arr_get(0))
+    f1.set_str("debounce", gp(cfg.share(), "debounce"))
+    f1.set_str("ignored_len", JsVal.of_int(gp(cfg.share(), "ignored").arr_len()))
+    f1.set_str("missing_internal_err", JsVal.of_bool(missing_internal_err))
+    emit(id, 1, "config_and_ctor_guard", f1)
+
+    var ctx = Context.new()
+    var ldr = mk_loader(mk_internal(JsVal.of_object()), JsVal.of_array(), mk_fn("imp", "noop_p", JsVal.of_undefined()))
+    var _sl2 = proxy_set(ctx.js_val.share(), JsKey.str("loader"), ldr, ctx.js_val.share())
+    var _sb2 = proxy_set(ctx.js_val.share(), JsKey.str("baseUrl"), JsVal.of_str("file:///virtual/"), ctx.js_val.share())
+    var hmr = new_hmr(ctx.js_val.share(), cfg)
+    var order = JsVal.of_array()
+    var st1 = JsVal.of_object()
+    st1.set_str("order", order.share())
+    st1.set_str("hmr", hmr.js_val.share())
+    st1.set_str("nestedErr", JsVal.of_bool(false))
+    var p1 = hmr.run_exclusive(mk_fn("op1", "c1_op1", st1.share()))
+    var p2 = hmr.run_exclusive(mk_fn("op2", "c1_op2", order.share()))
+    drain_microtasks()
+    var r1_caught = promise_state(p1) == 2
+    var r2_val = 0
+    if promise_state(p2.share()) == 1 {
+        var rv = promise_value(p2)
+        if rv.tag() == TAG_INT { r2_val = rv.as_int() }
+    }
+    var order_ok = order.arr_len() == 2 && opt_str(order.arr_get(0)) == "a" && opt_str(order.arr_get(1)) == "b"
+    hmr.dispose()
+    var pd = hmr.run_exclusive(mk_fn("after", "noop_p", JsVal.of_undefined()))
+    drain_microtasks()
+    var disposed_err = false
+    if promise_state(pd.share()) == 2 {
+        disposed_err = str_contains(opt_str(gp(promise_reason(pd), "message")), "HMR is disposed")
+    }
+    var _dp = await_p(Fiber.from_ctx(ctx).dispose())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("order_ok", JsVal.of_bool(order_ok))
+    f2.set_str("nested_err", gp(st1, "nestedErr"))
+    f2.set_str("recovered_r1", JsVal.of_bool(r1_caught))
+    f2.set_str("second_result", JsVal.of_int(r2_val))
+    f2.set_str("disposed_err", JsVal.of_bool(disposed_err))
+    emit(id, 2, "exclusive_queue_and_guards", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_watch_config_and_change_dispatch() void {
+    var id = "case_2_v02_watch_config_and_change_dispatch"
+    var whost = JsVal.of_object()
+    whost.set_str("statIsDir", mk_fn("statIsDir", "stat_is_dir", JsVal.of_undefined()))
+    whost.set_str("realpath", mk_fn("realpath", "realpath_id", JsVal.of_undefined()))
+    whost.set_str("watch", mk_fn("watch", "mk_watcher", JsVal.of_undefined()))
+    set_watch_config_host(whost)
+
+    var ctx = Context.new()
+    var chg = JsVal.of_array()
+    var _se = proxy_set(ctx.js_val.share(), JsKey.str("emit"), mk_fn("emit", "emit_cap", chg.share()), ctx.js_val.share())
+    var ldr = mk_loader(mk_internal(JsVal.of_object()), JsVal.of_array(), mk_fn("imp", "noop_p", JsVal.of_undefined()))
+    var _sl = proxy_set(ctx.js_val.share(), JsKey.str("loader"), ldr, ctx.js_val.share())
+    var _sb = proxy_set(ctx.js_val.share(), JsKey.str("baseUrl"), JsVal.of_str("file:///virtual/"), ctx.js_val.share())
+    var hmr = new_hmr(ctx.js_val.share(), parse_hmr_config(JsVal.of_object()))
+
+    var cfg_file = "/virtual/patch.yml"
+    var d1 = await_p(hmr.watch_config(cfg_file, mk_fn("rf", "noop_p", JsVal.of_undefined())))
+    var pd = hmr.watch_config(cfg_file, mk_fn("rf", "noop_p", JsVal.of_undefined()))
+    var dup_err = false
+    if promise_state(pd.share()) == 2 {
+        dup_err = str_contains(opt_str(gp(promise_reason(pd), "message")), "config path already registered")
+    }
+    var _x1 = await_p(call_0(d1, JsVal.of_undefined()))
+    var d2 = await_p(hmr.watch_config(cfg_file, mk_fn("rf", "noop_p", JsVal.of_undefined())))
+    var f1 = JsVal.of_object()
+    f1.set_str("dup_rejected", JsVal.of_bool(dup_err))
+    f1.set_str("reregister_is_fn", JsVal.of_bool(d2.tag() == TAG_FUNC))
+    emit(id, 1, "watch_config_dedup_and_reregister", f1)
+
+    var _x2 = await_p(call_0(d2, JsVal.of_undefined()))
+    var batch = JsVal.of_array()
+    batch.arr_push(JsVal.of_str("/virtual/note.txt"))
+    var _cb = await_p(hmr.handle_change_batch(batch))
+    var emitted = chg.arr_len() == 1 && str_contains(opt_str(chg.arr_get(0)), "/note.txt")
+    reset_watch_config_host()
+    var _dp = await_p(Fiber.from_ctx(ctx).dispose())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("emitted_hmr_change", JsVal.of_bool(emitted))
+    f2.set_str("change_event_count", JsVal.of_int(chg.arr_len()))
+    emit(id, 2, "change_event_emitted", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_partial_reload_and_rollback() void {
+    var id = "case_3_v03_partial_reload_and_rollback"
+    var mod_url = "file:///virtual/plugin.mjs"
+    var ctx = Context.new()
+    var warns = JsVal.of_array()
+    var lg = JsVal.of_object()
+    lg.set_str("warn", mk_fn("warn", "push_warn", warns.share()))
+    lg.set_str("info", mk_fn("info", "noop", JsVal.of_undefined()))
+    var _slg = proxy_set(ctx.js_val.share(), JsKey.str("logger"), lg, ctx.js_val.share())
+    var rels = JsVal.of_array()
+    var _sem = proxy_set(ctx.js_val.share(), JsKey.str("emit"), mk_fn("emit", "emit_cap", rels.share()), ctx.js_val.share())
+
+    var ns1 = JsVal.of_object()
+    ns1.set_str("name", JsVal.of_str("p"))
+    ns1.set_str("version", JsVal.of_int(1))
+    ns1.set_str("apply", mk_fn("apply", "noop", JsVal.of_undefined()))
+    var ns2 = JsVal.of_object()
+    ns2.set_str("name", JsVal.of_str("p"))
+    ns2.set_str("version", JsVal.of_int(2))
+    ns2.set_str("apply", mk_fn("apply", "noop", JsVal.of_undefined()))
+
+    var entry = JsVal.of_object()
+    var opts = JsVal.of_object()
+    opts.set_str("name", JsVal.of_str(mod_url.clone()))
+    opts.set_str("config", JsVal.of_object())
+    var tctx = JsVal.of_object()
+    tctx.set_str("baseUrl", JsVal.of_str("file:///virtual/"))
+    var tree = JsVal.of_object()
+    tree.set_str("ctx", tctx)
+    var par = JsVal.of_object()
+    par.set_str("tree", tree)
+    entry.set_str("options", opts)
+    entry.set_str("parent", par)
+    entry.set_str("moduleNamespace", ns1.share())
+
+    var job1 = JsVal.of_object()
+    job1.set_str("url", JsVal.of_str(mod_url.clone()))
+    job1.set_str("linked", JsVal.of_array())
+    var m1 = JsVal.of_object()
+    m1.set_str("getNamespace", mk_fn("getNs", "ret_val", ns1.share()))
+    m1.set_str("getStatus", mk_fn("getSt", "ret_val", JsVal.of_int(4)))
+    job1.set_str("module", m1)
+    var lc = JsVal.of_object()
+    lc.set_str(mod_url.clone(), job1)
+
+    var imp_st = JsVal.of_object()
+    imp_st.set_str("mode", JsVal.of_int(2))
+    imp_st.set_str("loadCache", lc.share())
+    imp_st.set_str("ns2", ns2.share())
+    var entries = JsVal.of_array()
+    entries.arr_push(entry.share())
+    var ldr = mk_loader(mk_internal(lc.share()), entries, mk_fn("import", "c3_import", imp_st.share()))
+    var _sl = proxy_set(ctx.js_val.share(), JsKey.str("loader"), ldr, ctx.js_val.share())
+    var _sb = proxy_set(ctx.js_val.share(), JsKey.str("baseUrl"), JsVal.of_str("file:///virtual/"), ctx.js_val.share())
+
+    var reg = gp(ctx.js_val.share(), "registry")
+    var wrap = call_2(gp(reg.share(), "plugin"), reg, ns1, JsVal.of_object())
+    var fb1 = gp(gp(wrap.share(), "ctx"), "fiber")
+    var _se1 = proxy_set(fb1.share(), JsKey.str("entry"), entry.share(), fb1)
+    var _sf1 = proxy_set(entry.share(), JsKey.str("fiber"), wrap, entry.share())
+
+    var hmr = new_hmr(ctx.js_val.share(), parse_hmr_config(JsVal.of_object()))
+    var hst = gp(hmr.js_val.share(), "_dhmr_state")
+    var stashed = JsVal.of_array()
+    stashed.arr_push(JsVal.of_str(mod_url.clone()))
+    hst.set_str("stashed", stashed)
+    var _pr1 = await_p(hmr.partial_reload())
+    var ns_updated = gp(entry, "moduleNamespace").same_ref(ns2)
+    var has_mod = lc.get_str(mod_url.clone()).tag() != 0
+    var f1 = JsVal.of_object()
+    f1.set_str("entry_ns_updated", JsVal.of_bool(ns_updated))
+    f1.set_str("reload_event_count", JsVal.of_int(rels.arr_len()))
+    f1.set_str("cache_has_mod", JsVal.of_bool(has_mod))
+    f1.set_str("reloaded_ok", JsVal.of_bool(ns_updated && rels.arr_len() == 1))
+    emit(id, 1, "partial_reload_success", f1)
+
+    var before_fail = lc.get_str(mod_url.clone())
+    imp_st.set_str("mode", JsVal.of_int(3))
+    var stashed2 = JsVal.of_array()
+    stashed2.arr_push(JsVal.of_str(mod_url.clone()))
+    hst.set_str("stashed", stashed2)
+    var pr2 = hmr.partial_reload()
+    var imp_failed = promise_state(pr2) == 2
+    var restored = lc.get_str(mod_url).same_ref(before_fail)
+    var warned = false
+    var wi = 0
+    while wi < warns.arr_len() {
+        if str_contains(opt_str(warns.arr_get(wi)), "syntax boom") {
+            warned = true
+        }
+        wi = wi + 1
+    }
+    var _dp = await_p(Fiber.from_ctx(ctx).dispose())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("import_failed", JsVal.of_bool(imp_failed))
+    f2.set_str("cache_restored", JsVal.of_bool(restored))
+    f2.set_str("warned_error", JsVal.of_bool(warned))
+    emit(id, 2, "partial_reload_failure_rollback", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_profile_reconciliation_and_pending() void {
+    var id = "case_4_v04_profile_reconciliation_and_pending"
+    var ctx = Context.new()
+    var ldr = mk_loader(mk_internal(JsVal.of_object()), JsVal.of_array(), mk_fn("imp", "noop_p", JsVal.of_undefined()))
+    var _sl = proxy_set(ctx.js_val.share(), JsKey.str("loader"), ldr, ctx.js_val.share())
+    var _sb = proxy_set(ctx.js_val.share(), JsKey.str("baseUrl"), JsVal.of_str("file:///virtual/"), ctx.js_val.share())
+    var hmr = new_hmr(ctx.js_val.share(), parse_hmr_config(JsVal.of_object()))
+
+    var p_no_ex = hmr.reconcile_profile(JsVal.of_array())
+    var need_ex = false
+    if promise_state(p_no_ex.share()) == 2 {
+        need_ex = str_contains(opt_str(gp(promise_reason(p_no_ex), "message")), "HMR profile reconciliation must run inside runExclusive")
+    }
+    var st_no_prof = JsVal.of_object()
+    var _sg = proxy_set(ctx.js_val.share(), JsKey.str("get"), mk_fn("get", "c4_ctx_get", st_no_prof), ctx.js_val.share())
+    var p_no_prof = hmr.run_exclusive(mk_fn("rec", "reconcile_profile", hmr.js_val.share()))
+    drain_microtasks()
+    var need_prof = false
+    if promise_state(p_no_prof.share()) == 2 {
+        need_prof = str_contains(opt_str(gp(promise_reason(p_no_prof), "message")), "HMR profile reconciliation requires profileContext")
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("must_run_exclusive_err", JsVal.of_bool(need_ex))
+    f1.set_str("requires_profile_context_err", JsVal.of_bool(need_prof))
+    emit(id, 1, "reconcile_guards", f1)
+
+    var host = JsVal.of_object()
+    host.set_str("realpath", mk_fn("realpath", "realpath_id", JsVal.of_undefined()))
+    host.set_str("existsSync", mk_fn("existsSync", "c4_exists", JsVal.of_undefined()))
+    host.set_str("readFileSync", mk_fn("readFileSync", "c4_read", JsVal.of_undefined()))
+    host.set_str("readdirSync", mk_fn("readdirSync", "ret_arr", JsVal.of_undefined()))
+    host.set_str("lstatIsSymlink", mk_fn("lstatIsSymlink", "ret_false", JsVal.of_undefined()))
+    set_dsh_hmr_host(host)
+
+    var mod_url = "file:///virtual/profile/mod.mjs"
+    var lc2 = JsVal.of_object()
+    var job = JsVal.of_object()
+    job.set_str("url", JsVal.of_str(mod_url.clone()))
+    job.set_str("linked", JsVal.of_array())
+    var mm = JsVal.of_object()
+    mm.set_str("getNamespace", mk_fn("getNs", "ret_val", JsVal.of_object()))
+    mm.set_str("getStatus", mk_fn("getSt", "ret_val", JsVal.of_int(4)))
+    job.set_str("module", mm)
+    lc2.set_str(mod_url.clone(), job)
+
+    var prof = JsVal.of_object()
+    prof.set_str("name", JsVal.of_str("test-prof"))
+    prof.set_str("dir", JsVal.of_str("/virtual/profile"))
+    prof.set_str("patchPath", JsVal.of_str("/virtual/profile/cordis.patch.yml"))
+    prof.set_str("installAnchor", JsVal.of_str("/virtual/profile/package.json"))
+    prof.set_str("cwd", JsVal.of_str("/virtual/profile"))
+    prof.set_str("home", JsVal.of_str("/virtual/home"))
+    prof.set_str("startedBundles", JsVal.of_array())
+    prof.set_str("overlays", JsVal.of_array())
+    prof.set_str("telemetryDisabledEnv", JsVal.of_undefined())
+    reset_resolution_vfs()
+    vfs_mkdir("/virtual/profile", true)
+    vfs_mkdir("/virtual/home", true)
+    vfs_write_text("/virtual/profile/package.json", "{\"name\":\"test-prof\",\"type\":\"module\",\"dsh\":{\"profile\":{\"bundles\":[]}}}")
+    vfs_write_text("/virtual/profile/cordis.yml", "[]\n")
+    var ready = JsVal.of_object()
+    ready.set_str("onReady", mk_fn("onReady", "c4_on_ready", JsVal.of_undefined()))
+    var ctx2_js = await_p(boot("dsh", "/virtual/profile/cordis.yml", JsVal.of_array(), JsVal.of_undefined(), JsVal.of_undefined()))
+    var ldr2 = gp(ctx2_js.share(), "loader")
+    var _si = proxy_set(ldr2.share(), JsKey.str("internal"), mk_internal(lc2), ldr2)
+    var prov_fn = gp(ctx2_js.share(), "provide")
+    if prov_fn.tag() == TAG_FUNC {
+        var _p1 = call_2(prov_fn.share(), ctx2_js.share(), JsVal.of_str("profileContext"), prof)
+        var _p2 = call_2(prov_fn, ctx2_js.share(), JsVal.of_str("appReady"), ready)
+    }
+    var hmr2 = new_hmr(ctx2_js.share(), parse_hmr_config(JsVal.of_object()))
+    var hst2 = gp(hmr2.js_val.share(), "_dhmr_state")
+    var exts = JsVal.of_array()
+    exts.arr_push(JsVal.of_str(mod_url))
+    hst2.set_str("externals", exts)
+    var rec_p = hmr2.run_exclusive(mk_fn("rec2", "reconcile_profile", hmr2.js_val.share()))
+    drain_microtasks()
+    var rec_ok = promise_state(rec_p.share()) == 1
+    var rec = JsVal.of_object()
+    if rec_ok { rec = promise_value(rec_p) }
+    var warnings = gp(rec.share(), "warnings")
+    var pending = gp(rec, "pending")
+    var pending_count = 0
+    var pending_reason = ""
+    if pending.tag() == 5 {
+        pending_count = pending.arr_len()
+        if pending_count > 0 {
+            pending_reason = opt_str(gp(pending.arr_get(0), "reason"))
+        }
+    }
+    reset_dsh_hmr_host()
+    var fb2 = gp(ctx2_js, "fiber")
+    var _dp1 = await_p(call_0(gp(fb2.share(), "dispose"), fb2))
+    var _dp2 = await_p(Fiber.from_ctx(ctx).dispose())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("has_warnings_arr", JsVal.of_bool(warnings.tag() == 5))
+    f2.set_str("pending_count", JsVal.of_int(pending_count))
+    f2.set_str("pending_reason", JsVal.of_str(pending_reason))
+    emit(id, 2, "reconcile_pending_host_module", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1_v01_config_and_exclusive_queue()
+    case_2_v02_watch_config_and_change_dispatch()
+    case_3_v03_partial_reload_and_rollback()
+    case_4_v04_profile_reconciliation_and_pending()
+    print("ALL_SPEC_PASS|4")
+}
