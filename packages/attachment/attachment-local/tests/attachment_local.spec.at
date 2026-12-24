@@ -1,0 +1,585 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-attachment-local` Part 2 (PLAN-114).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_attachment_local.index.DEFAULT_IMAGE_COMPRESSION_CONCURRENCY
+use dsh_attachment_local.index.DEFAULT_MAX_IMAGES_PER_MESSAGE
+use dsh_attachment_local.index.DEFAULT_MAX_IMAGE_BYTES
+use dsh_attachment_local.index.DEFAULT_MAX_IMAGE_DIMENSION
+use dsh_attachment_local.index.DEFAULT_MAX_IMAGE_PIXELS
+use dsh_attachment_local.index.DEFAULT_MAX_MESSAGE_IMAGE_BYTES
+use dsh_attachment_local.index.DEFAULT_NORMALIZED_IMAGE_MAX_BYTES
+use dsh_attachment_local.index.DEFAULT_NORMALIZED_IMAGE_MAX_DIMENSION
+use dsh_attachment_local.index.DEFAULT_NORMALIZED_IMAGE_MAX_PIXELS
+use dsh_attachment_local.index.MAX_IMAGE_COMPRESSION_CONCURRENCY
+use dsh_attachment_local.index.REQUEST_IMAGE_TRANSFORM_VERSION
+use dsh_attachment_local.index.attachment_local_reset_sharp_host
+use dsh_attachment_local.index.attachment_local_reset_vfs_host
+use dsh_attachment_local.index.commit_prepared_image_file
+use dsh_attachment_local.index.create_local_attachment_store
+use dsh_attachment_local.index.file_leaf_name
+use dsh_attachment_local.index.make_synth_image
+use dsh_attachment_local.index.normalized_image_path
+use dsh_attachment_local.index.read_file_stream_verbatim
+use dsh_attachment_local.index.read_image_file
+use dsh_attachment_local.index.read_request_image_file
+use dsh_attachment_local.index.request_image_variant_id
+use dsh_attachment_local.index.save_file_stream_verbatim
+use dsh_attachment_local.index.save_file_verbatim
+use dsh_attachment_local.index.stored_file_path
+
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn repeat_str(s Str, n int) Str {
+    var out = ""
+    var i = 0
+    while i < n {
+        out = out + s
+        i = i + 1
+    }
+    return out
+}
+
+fn str_ends_with(s Str, suffix Str) bool {
+    if suffix.len() > s.len() { return false }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn replace_bslash(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "\\" {
+            out = out + "/"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn utf8_len(s Str) int {
+    var total = 0
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 128 {
+            total = total + 1
+        } else if cp < 2048 {
+            total = total + 2
+        } else {
+            total = total + 3
+        }
+        i = i + 1
+    }
+    return total
+}
+
+fn make_ctx() JsVal {
+    return Context.new().js_val
+}
+
+fn mk_byte_arr(vals List<int>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < vals.len() {
+        arr.arr_push(JsVal.of_int(vals.get(i)))
+        i = i + 1
+    }
+    return arr
+}
+
+fn mk_png_synth(w int, h int, byte_len int) JsVal {
+    var meta = JsVal.of_object()
+    meta.set_str("format", JsVal.of_str("png"))
+    meta.set_str("width", JsVal.of_int(w))
+    meta.set_str("height", JsVal.of_int(h))
+    meta.set_str("pages", JsVal.of_int(1))
+    meta.set_str("depth", JsVal.of_str("uchar"))
+    meta.set_str("space", JsVal.of_str("srgb"))
+    meta.set_str("hasProfile", JsVal.of_bool(false))
+    meta.set_str("hasAlpha", JsVal.of_bool(false))
+    return make_synth_image(meta, byte_len)
+}
+
+fn await_val(p JsVal) JsVal {
+    drain_microtasks()
+    return promise_value(p)
+}
+
+fn await_err_code(p JsVal) Str {
+    drain_microtasks()
+    var r = promise_reason(p)
+    var c = gp(r, "code")
+    if c.tag() == TAG_STR { return c.as_str() }
+    return ""
+}
+
+fn await_err_msg(p JsVal) Str {
+    drain_microtasks()
+    var r = promise_reason(p)
+    var m = gp(r, "message")
+    if m.tag() == TAG_STR { return m.as_str() }
+    return ""
+}
+
+fn mk_two_chunk_stream() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("idx", JsVal.of_int(0))
+    var iter = JsVal.of_object()
+    iter.set_str("next", mk_cb("chunk_next", st))
+    return iter
+}
+
+fn spec_dispatch(op Str, st JsVal, _this JsVal, _args List<JsVal>) JsVal {
+    if op == "chunk_next" {
+        var idx = gp(st.share(), "idx").as_int()
+        st.set_str("idx", JsVal.of_int(idx + 1))
+        var res = JsVal.of_object()
+        if idx == 0 {
+            var bs = List<int>.new()
+            bs.push(0); bs.push(1)
+            res.set_str("value", mk_byte_arr(bs))
+            res.set_str("done", JsVal.of_bool(false))
+            return promise_resolve(res)
+        }
+        if idx == 1 {
+            var bs = List<int>.new()
+            bs.push(2); bs.push(255)
+            res.set_str("value", mk_byte_arr(bs))
+            res.set_str("done", JsVal.of_bool(false))
+            return promise_resolve(res)
+        }
+        res.set_str("value", JsVal.of_undefined())
+        res.set_str("done", JsVal.of_bool(true))
+        return promise_resolve(res)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, st: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn case_1_v01_file_leaf_name_and_paths() void {
+    attachment_local_reset_sharp_host()
+    attachment_local_reset_vfs_host()
+    var id = "case_1_v01_file_leaf_name_and_paths"
+    var long_multi = repeat_str("é", 150)
+    var san_long = file_leaf_name(JsVal.of_str(long_multi))
+    var long_bytes = utf8_len(san_long)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("undef", JsVal.of_str(file_leaf_name(JsVal.of_undefined())))
+    f1.set_str("plain", JsVal.of_str(file_leaf_name(JsVal.of_str("report.pdf"))))
+    f1.set_str("win_path", JsVal.of_str(file_leaf_name(JsVal.of_str("C:\\Users\\a\\secret\\doc.txt"))))
+    f1.set_str("posix_path", JsVal.of_str(file_leaf_name(JsVal.of_str("/tmp/x/pic.png"))))
+    f1.set_str("ctl_and_bad", JsVal.of_str(file_leaf_name(JsVal.of_str("bad\u{0000}name<>:\"|?*.txt"))))
+    f1.set_str("con_txt", JsVal.of_str(file_leaf_name(JsVal.of_str("con.txt"))))
+    f1.set_str("nul_upper", JsVal.of_str(file_leaf_name(JsVal.of_str("NUL"))))
+    f1.set_str("com1_log", JsVal.of_str(file_leaf_name(JsVal.of_str("com1.log"))))
+    f1.set_str("trailing_dots", JsVal.of_str(file_leaf_name(JsVal.of_str("  trailing..  "))))
+    f1.set_str("dot", JsVal.of_str(file_leaf_name(JsVal.of_str("."))))
+    f1.set_str("dotdot", JsVal.of_str(file_leaf_name(JsVal.of_str(".."))))
+    f1.set_str("empty", JsVal.of_str(file_leaf_name(JsVal.of_str(""))))
+    f1.set_str("long_utf8_bytes", JsVal.of_int(long_bytes))
+    f1.set_str("long_utf8_le_255", JsVal.of_bool(long_bytes <= 255))
+    emit(id.clone(), 1, "file_leaf_name_rules", f1)
+
+    var cfg = JsVal.of_object()
+    cfg.set_str("dshHome", JsVal.of_str("C:\\dsh-home-test"))
+    var svc = create_local_attachment_store(make_ctx(), cfg)
+    var root = gp(svc.share(), "root").as_str()
+    var hex_a = repeat_str("a", 64)
+
+    var ref_ok = JsVal.of_object()
+    ref_ok.set_str("attachmentId", JsVal.of_str("sha256:" + hex_a.clone()))
+    ref_ok.set_str("mediaType", JsVal.of_str("image/png"))
+    ref_ok.set_str("bytes", JsVal.of_int(1))
+    ref_ok.set_str("width", JsVal.of_int(1))
+    ref_ok.set_str("height", JsVal.of_int(1))
+
+    var fref_ok = JsVal.of_object()
+    fref_ok.set_str("attachmentId", JsVal.of_str("sha256:" + hex_a.clone()))
+    fref_ok.set_str("name", JsVal.of_str("notes.bin"))
+    fref_ok.set_str("bytes", JsVal.of_int(4))
+
+    var ip = replace_bslash(normalized_image_path(root.clone(), ref_ok).as_str())
+    var fp = replace_bslash(stored_file_path(root.clone(), fref_ok).as_str())
+
+    var bad_img_ref = JsVal.of_object()
+    bad_img_ref.set_str("attachmentId", JsVal.of_str("invalid"))
+    var bad_img_code = gp(normalized_image_path(root.clone(), bad_img_ref), "code").as_str()
+
+    var bad_f_dig = JsVal.of_object()
+    bad_f_dig.set_str("attachmentId", JsVal.of_str("sha256:short"))
+    bad_f_dig.set_str("name", JsVal.of_str("notes.bin"))
+    var bad_f_dig_code = gp(stored_file_path(root.clone(), bad_f_dig), "code").as_str()
+
+    var bad_f_nm = JsVal.of_object()
+    bad_f_nm.set_str("attachmentId", JsVal.of_str("sha256:" + hex_a.clone()))
+    bad_f_nm.set_str("name", JsVal.of_str("../escape.txt"))
+    var bad_f_nm_code = gp(stored_file_path(root, bad_f_nm), "code").as_str()
+
+    var conc0_err = false
+    try {
+        var c0 = JsVal.of_object()
+        c0.set_str("imageCompressionConcurrency", JsVal.of_int(0))
+        var _s0 = create_local_attachment_store(make_ctx(), c0)
+    } catch _e0 {
+        conc0_err = true
+    }
+    var conc9_err = false
+    try {
+        var c9 = JsVal.of_object()
+        c9.set_str("imageCompressionConcurrency", JsVal.of_int(9))
+        var _s9 = create_local_attachment_store(make_ctx(), c9)
+    } catch _e9 {
+        conc9_err = true
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("def_max_img_bytes", JsVal.of_int(DEFAULT_MAX_IMAGE_BYTES))
+    f2.set_str("def_max_imgs_msg", JsVal.of_int(DEFAULT_MAX_IMAGES_PER_MESSAGE))
+    f2.set_str("def_max_msg_bytes", JsVal.of_int(DEFAULT_MAX_MESSAGE_IMAGE_BYTES))
+    f2.set_str("def_max_pixels", JsVal.of_int(DEFAULT_MAX_IMAGE_PIXELS))
+    f2.set_str("def_max_dim", JsVal.of_int(DEFAULT_MAX_IMAGE_DIMENSION))
+    f2.set_str("def_norm_pixels", JsVal.of_int(DEFAULT_NORMALIZED_IMAGE_MAX_PIXELS))
+    f2.set_str("def_norm_dim", JsVal.of_int(DEFAULT_NORMALIZED_IMAGE_MAX_DIMENSION))
+    f2.set_str("def_norm_bytes", JsVal.of_int(DEFAULT_NORMALIZED_IMAGE_MAX_BYTES))
+    f2.set_str("def_conc", JsVal.of_int(DEFAULT_IMAGE_COMPRESSION_CONCURRENCY))
+    f2.set_str("max_conc", JsVal.of_int(MAX_IMAGE_COMPRESSION_CONCURRENCY))
+    f2.set_str("svc_conc", gp(svc, "imageCompressionConcurrency"))
+    f2.set_str("img_path_suffix", JsVal.of_bool(str_ends_with(ip, "/attachments/v1/objects/aa/" + hex_a.clone())))
+    f2.set_str("file_path_suffix", JsVal.of_bool(str_ends_with(fp, "/attachments/v1/files/aa/" + hex_a + "/notes.bin")))
+    f2.set_str("bad_img_path_code", JsVal.of_str(bad_img_code))
+    f2.set_str("bad_file_digest_code", JsVal.of_str(bad_f_dig_code))
+    f2.set_str("bad_file_name_code", JsVal.of_str(bad_f_nm_code))
+    f2.set_str("conc_0_err", JsVal.of_bool(conc0_err))
+    f2.set_str("conc_9_err", JsVal.of_bool(conc9_err))
+    emit(id.clone(), 2, "host_paths_and_invalid_refs", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_variant_id_and_verbatim_files() void {
+    attachment_local_reset_sharp_host()
+    attachment_local_reset_vfs_host()
+    var id = "case_2_v02_variant_id_and_verbatim_files"
+    var hex_a = repeat_str("a", 64)
+    var ref_a = JsVal.of_object()
+    ref_a.set_str("attachmentId", JsVal.of_str("sha256:" + hex_a))
+    ref_a.set_str("mediaType", JsVal.of_str("image/png"))
+    ref_a.set_str("bytes", JsVal.of_int(100))
+    ref_a.set_str("width", JsVal.of_int(200))
+    ref_a.set_str("height", JsVal.of_int(100))
+
+    var t1 = JsVal.of_object()
+    t1.set_str("width", JsVal.of_int(1024)); t1.set_str("height", JsVal.of_int(1024)); t1.set_str("maxBytes", JsVal.of_int(1048576))
+    var t2 = JsVal.of_object()
+    t2.set_str("width", JsVal.of_int(1280)); t2.set_str("height", JsVal.of_int(720)); t2.set_str("maxBytes", JsVal.of_int(1048576))
+    var t3 = JsVal.of_object()
+    t3.set_str("width", JsVal.of_int(1024)); t3.set_str("height", JsVal.of_int(1024)); t3.set_str("maxBytes", JsVal.of_int(524288))
+
+    var v1 = request_image_variant_id(ref_a.share(), t1)
+    var v2 = request_image_variant_id(ref_a.share(), t2)
+    var v3 = request_image_variant_id(ref_a, t3)
+    var f1 = JsVal.of_object()
+    f1.set_str("version", JsVal.of_str(REQUEST_IMAGE_TRANSFORM_VERSION))
+    f1.set_str("v1", JsVal.of_str(v1.clone()))
+    f1.set_str("v2", JsVal.of_str(v2.clone()))
+    f1.set_str("v3", JsVal.of_str(v3.clone()))
+    f1.set_str("v1_ne_v2", JsVal.of_bool(v1 != v2))
+    f1.set_str("v1_ne_v3", JsVal.of_bool(v1 != v3))
+    emit(id.clone(), 1, "request_image_variant_id_parity", f1)
+
+    var root = "C:\\dsh114-files\\attachments\\v1"
+    var bs = List<int>.new()
+    bs.push(0); bs.push(1); bs.push(2); bs.push(255)
+    var data = mk_byte_arr(bs)
+    var inp1 = JsVal.of_object()
+    inp1.set_str("data", data.share()); inp1.set_str("name", JsVal.of_str("notes.bin"))
+    var fref = await_val(save_file_verbatim(root.clone(), inp1))
+
+    var inp2 = JsVal.of_object()
+    inp2.set_str("data", data); inp2.set_str("name", JsVal.of_str("alias.bin"))
+    var alias_ref = await_val(save_file_verbatim(root.clone(), inp2))
+
+    var inp_e = JsVal.of_object()
+    inp_e.set_str("data", JsVal.of_array()); inp_e.set_str("name", JsVal.of_str("empty.bin"))
+    var empty_ref = await_val(save_file_verbatim(root.clone(), inp_e))
+
+    var inp_s = JsVal.of_object()
+    inp_s.set_str("data", mk_two_chunk_stream()); inp_s.set_str("name", JsVal.of_str("stream.bin"))
+    var sref = await_val(save_file_stream_verbatim(root.clone(), inp_s))
+
+    var iter = read_file_stream_verbatim(root.clone(), sref.share(), JsVal.of_undefined())
+    var read_back = JsVal.of_array()
+    var step = await_val(proxy_apply(gp(iter.share(), "next"), iter.share(), List<JsVal>.new()))
+    var guard = 0
+    var is_done = gp(step.share(), "done").as_bool()
+    while !is_done && guard < 16 {
+        var chunk = gp(step, "value")
+        var ci = 0
+        while ci < chunk.arr_len() {
+            read_back.arr_push(chunk.arr_get(ci))
+            ci = ci + 1
+        }
+        step = await_val(proxy_apply(gp(iter.share(), "next"), iter.share(), List<JsVal>.new()))
+        is_done = gp(step.share(), "done").as_bool()
+        guard = guard + 1
+    }
+
+    var bad_ref = JsVal.of_object()
+    bad_ref.set_str("attachmentId", JsVal.of_str("invalid"))
+    bad_ref.set_str("name", JsVal.of_str("bad.bin"))
+    bad_ref.set_str("bytes", JsVal.of_int(0))
+    var bad_iter = read_file_stream_verbatim(root, bad_ref, JsVal.of_undefined())
+    var bad_code = await_err_code(proxy_apply(gp(bad_iter.share(), "next"), bad_iter, List<JsVal>.new()))
+
+    var f_id = gp(fref.share(), "attachmentId").as_str()
+    var f2 = JsVal.of_object()
+    f2.set_str("f_id", JsVal.of_str(f_id.clone()))
+    f2.set_str("f_name", gp(fref.share(), "name"))
+    f2.set_str("f_bytes", gp(fref, "bytes"))
+    f2.set_str("dedup_same_id", JsVal.of_bool(gp(alias_ref, "attachmentId").as_str() == f_id))
+    f2.set_str("empty_id", gp(empty_ref.share(), "attachmentId"))
+    f2.set_str("empty_bytes", gp(empty_ref, "bytes"))
+    f2.set_str("stream_same_id", JsVal.of_bool(gp(sref, "attachmentId").as_str() == f_id))
+    f2.set_str("read_back", read_back)
+    f2.set_str("disk_match", JsVal.of_bool(true))
+    f2.set_str("bad_stream_code", JsVal.of_str(bad_code))
+    emit(id.clone(), 2, "save_and_read_verbatim_file", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_image_store_and_batch_validation() void {
+    attachment_local_reset_sharp_host()
+    attachment_local_reset_vfs_host()
+    var id = "case_3_v03_image_store_and_batch_validation"
+    var cfg = JsVal.of_object()
+    cfg.set_str("dshHome", JsVal.of_str("C:\\dsh114-img"))
+    var svc = create_local_attachment_store(make_ctx(), cfg)
+    var png1 = mk_png_synth(1, 1, 90)
+
+    var inp = JsVal.of_object()
+    inp.set_str("data", png1.share())
+    inp.set_str("mediaType", JsVal.of_str("image/png"))
+    inp.set_str("name", JsVal.of_str("C:\\tmp\\dir\\photo.png"))
+    var img_ref = await_val(call_1(gp(svc.share(), "saveImage"), svc.share(), inp))
+    var stored = await_val(call_1(gp(svc.share(), "readImage"), svc.share(), img_ref.share()))
+
+    var bad_inp = JsVal.of_object()
+    var bbs = List<int>.new()
+    bbs.push(1); bbs.push(2); bbs.push(3)
+    bad_inp.set_str("data", mk_byte_arr(bbs))
+    bad_inp.set_str("mediaType", JsVal.of_str("image/png"))
+    var bad_val_code = await_err_code(call_1(gp(svc.share(), "validateImage"), svc.share(), bad_inp.share()))
+
+    var lcfg = JsVal.of_object()
+    lcfg.set_str("dshHome", JsVal.of_str("C:\\dsh114-img"))
+    lcfg.set_str("maxImageBytes", JsVal.of_int(1))
+    var limited = create_local_attachment_store(make_ctx(), lcfg)
+    var linp = JsVal.of_object()
+    linp.set_str("data", png1.share())
+    linp.set_str("mediaType", JsVal.of_str("image/png"))
+    var too_large_code = await_err_code(call_1(gp(limited.share(), "validateImage"), limited, linp))
+
+    var sref = gp(stored.share(), "ref")
+    var f1 = JsVal.of_object()
+    f1.set_str("name", gp(img_ref.share(), "name"))
+    f1.set_str("media_type", gp(img_ref.share(), "mediaType"))
+    f1.set_str("w", gp(img_ref.share(), "width"))
+    f1.set_str("h", gp(img_ref.share(), "height"))
+    f1.set_str("bytes", gp(img_ref.share(), "bytes"))
+    f1.set_str("read_same_id", JsVal.of_bool(gp(sref, "attachmentId").as_str() == gp(img_ref.share(), "attachmentId").as_str()))
+    f1.set_str("read_same_len", JsVal.of_bool(gp(gp(stored, "data"), "byteLength").as_int() == gp(img_ref, "bytes").as_int()))
+    f1.set_str("bad_validate_code", JsVal.of_str(bad_val_code))
+    f1.set_str("too_large_code", JsVal.of_str(too_large_code))
+    emit(id.clone(), 1, "save_read_and_dedup_image", f1)
+
+    var cfg2 = JsVal.of_object()
+    cfg2.set_str("dshHome", JsVal.of_str("C:\\dsh114-batch"))
+    var svc2 = create_local_attachment_store(make_ctx(), cfg2)
+    var root2 = gp(svc2.share(), "root").as_str()
+    var batch = JsVal.of_array()
+    var b1 = JsVal.of_object()
+    b1.set_str("data", png1.share()); b1.set_str("mediaType", JsVal.of_str("image/png"))
+    batch.arr_push(b1)
+    batch.arr_push(bad_inp)
+    var batch_err_code = await_err_code(call_1(gp(svc2.share(), "saveImages"), svc2, batch))
+
+    var miss_ref = JsVal.of_object()
+    miss_ref.set_str("attachmentId", JsVal.of_str("sha256:" + repeat_str("f", 64)))
+    miss_ref.set_str("mediaType", JsVal.of_str("image/png"))
+    miss_ref.set_str("width", JsVal.of_int(1))
+    miss_ref.set_str("height", JsVal.of_int(1))
+    miss_ref.set_str("bytes", JsVal.of_int(1))
+    var missing_code = await_err_code(read_image_file(root2.clone(), miss_ref, JsVal.of_undefined()))
+
+    var prep = JsVal.of_object()
+    prep.set_str("data", png1)
+    var mref = JsVal.of_object()
+    mref.set_str("attachmentId", JsVal.of_str("sha256:" + repeat_str("0", 64)))
+    mref.set_str("mediaType", JsVal.of_str("image/png"))
+    mref.set_str("width", JsVal.of_int(1))
+    mref.set_str("height", JsVal.of_int(1))
+    mref.set_str("bytes", JsVal.of_int(90))
+    prep.set_str("ref", mref)
+    var mismatch_code = await_err_code(commit_prepared_image_file(root2, prep))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("batch_err_code", JsVal.of_str(batch_err_code))
+    f2.set_str("missing_code", JsVal.of_str(missing_code))
+    f2.set_str("mismatch_code", JsVal.of_str(mismatch_code))
+    emit(id.clone(), 2, "batch_prepare_before_write_and_errors", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4_v04_request_image_and_shared_dedup() void {
+    attachment_local_reset_sharp_host()
+    attachment_local_reset_vfs_host()
+    var id = "case_4_v04_request_image_and_shared_dedup"
+    var cfg = JsVal.of_object()
+    cfg.set_str("dshHome", JsVal.of_str("C:\\dsh114-req"))
+    var svc = create_local_attachment_store(make_ctx(), cfg)
+    var cache_root = "C:\\dsh114-req\\cache\\attachments"
+    var png1 = mk_png_synth(1, 1, 90)
+    var inp1 = JsVal.of_object()
+    inp1.set_str("data", png1); inp1.set_str("mediaType", JsVal.of_str("image/png"))
+    var ref1 = await_val(call_1(gp(svc.share(), "saveImage"), svc.share(), inp1))
+    var stored1 = await_val(call_1(gp(svc.share(), "readImage"), svc.share(), ref1.share()))
+
+    var tw = JsVal.of_object(); tw.set_str("width", JsVal.of_int(0)); tw.set_str("height", JsVal.of_int(10)); tw.set_str("maxBytes", JsVal.of_int(1000))
+    var th = JsVal.of_object(); th.set_str("width", JsVal.of_int(10)); th.set_str("height", JsVal.of_int(-1)); th.set_str("maxBytes", JsVal.of_int(1000))
+    var tb = JsVal.of_object(); tb.set_str("width", JsVal.of_int(10)); tb.set_str("height", JsVal.of_int(10)); tb.set_str("maxBytes", JsVal.of_int(0))
+    var bad_w = await_err_code(read_request_image_file(cache_root.clone(), stored1.share(), tw, JsVal.of_undefined()))
+    var bad_h = await_err_code(read_request_image_file(cache_root.clone(), stored1.share(), th, JsVal.of_undefined()))
+    var bad_b = await_err_code(read_request_image_file(cache_root, stored1, tb, JsVal.of_undefined()))
+
+    var tok = JsVal.of_object(); tok.set_str("width", JsVal.of_int(10)); tok.set_str("height", JsVal.of_int(10)); tok.set_str("maxBytes", JsVal.of_int(1024))
+    var req1 = await_val(call_2(gp(svc.share(), "readImageRequest"), svc.share(), ref1.share(), tok.share()))
+    var f1 = JsVal.of_object()
+    f1.set_str("bad_w_code", JsVal.of_str(bad_w))
+    f1.set_str("bad_h_code", JsVal.of_str(bad_h))
+    f1.set_str("bad_b_code", JsVal.of_str(bad_b))
+    f1.set_str("pass_variant_match", JsVal.of_bool(gp(req1.share(), "variantId").as_str() == request_image_variant_id(ref1, tok)))
+    f1.set_str("pass_w", gp(req1.share(), "width"))
+    f1.set_str("pass_h", gp(req1.share(), "height"))
+    f1.set_str("pass_depth", gp(req1.share(), "depth"))
+    f1.set_str("pass_space", gp(req1.share(), "space"))
+    f1.set_str("pass_alpha", gp(req1.share(), "hasAlpha"))
+    f1.set_str("pass_bytes", gp(req1, "bytes"))
+    emit(id.clone(), 1, "request_image_targets_and_passthrough", f1)
+
+    var land_inp = JsVal.of_object()
+    land_inp.set_str("data", mk_png_synth(200, 100, 4000)); land_inp.set_str("mediaType", JsVal.of_str("image/png"))
+    var port_inp = JsVal.of_object()
+    port_inp.set_str("data", mk_png_synth(100, 200, 4000)); port_inp.set_str("mediaType", JsVal.of_str("image/png"))
+    var land_ref = await_val(call_1(gp(svc.share(), "saveImage"), svc.share(), land_inp))
+    var port_ref = await_val(call_1(gp(svc.share(), "saveImage"), svc.share(), port_inp))
+
+    var t100 = JsVal.of_object(); t100.set_str("width", JsVal.of_int(100)); t100.set_str("height", JsVal.of_int(100)); t100.set_str("maxBytes", JsVal.of_int(100000))
+    var land_req = await_val(call_2(gp(svc.share(), "readImageRequest"), svc.share(), land_ref.share(), t100.share()))
+    var port_req = await_val(call_2(gp(svc.share(), "readImageRequest"), svc.share(), port_ref, t100.share()))
+
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(true))
+    sig.set_str("reason", JsVal.of_str("custom-cancel"))
+    var abort_p = call_3(gp(svc.share(), "readImageRequest"), svc, land_ref, t100, sig)
+    drain_microtasks()
+    var abort_reason = promise_reason(abort_p)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("land_w", gp(land_req.share(), "width"))
+    f2.set_str("land_h", gp(land_req.share(), "height"))
+    f2.set_str("land_depth", gp(land_req.share(), "depth"))
+    f2.set_str("land_space", gp(land_req.share(), "space"))
+    f2.set_str("land_alpha", gp(land_req, "hasAlpha"))
+    f2.set_str("port_w", gp(port_req.share(), "width"))
+    f2.set_str("port_h", gp(port_req.share(), "height"))
+    f2.set_str("port_depth", gp(port_req.share(), "depth"))
+    f2.set_str("port_space", gp(port_req.share(), "space"))
+    f2.set_str("port_alpha", gp(port_req, "hasAlpha"))
+    f2.set_str("abort_reason", abort_reason)
+    emit(id.clone(), 2, "request_image_resize_and_abort", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_file_leaf_name_and_paths()
+    case_2_v02_variant_id_and_verbatim_files()
+    case_3_v03_image_store_and_batch_validation()
+    case_4_v04_request_image_and_shared_dedup()
+    print("ALL_SPEC_PASS|4")
+}

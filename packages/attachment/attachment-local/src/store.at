@@ -1,0 +1,1625 @@
+// Pure Auto `@deepseek-ai/dsh-attachment-local` content-addressed store mirrored from
+// `packages/attachment/attachment-local/src/store.ts`
+// (blob 88ab2c9d275e5ed94c32489c43016e1668fe7ae8) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Node `node:crypto` SHA-256 is implemented directly in pure Auto (FIPS 180-4 with 16-bit
+// `(hi, lo)` half-words to avoid signed 32-bit overflow). Node `node:fs` / `node:fs/promises`
+// durable filesystem operations are abstracted through a deterministic pure-Auto in-memory
+// VFS host seam (zero native bindings, documented in `store.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_array_buffer_source
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use dsh_attachment.index.attachment_error_create
+use dsh_attachment.index.attachment_id
+use dsh_attachment.index.is_attachment_error
+use home_paths.index.hp_dirname
+use home_paths.index.hp_join
+use home_paths.index.hp_resolve
+use image.detect_image
+use image.probe_image
+use normalization.normalize_image
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const FN_REGULAR int = 0
+
+// POSIX permission bits (Auto does not support 0o octal literals).
+const MODE_DIR_PRIVATE int = 448   // 0o700
+const MODE_FILE_PRIVATE int = 384  // 0o600
+const MODE_FILE_READONLY int = 256 // 0o400
+
+const HEX_LOWER Str = "0123456789abcdef"
+
+// ============================================================================
+// Pure-Auto FIPS 180-4 SHA-256 (u16 [hi, lo] pairs — zero i32 overflow)
+// ============================================================================
+
+fn st_pow2(e int) int {
+    var r = 1
+    var i = 0
+    while i < e {
+        r = r * 2
+        i = i + 1
+    }
+    return r
+}
+
+fn st_u16_not(a int) int {
+    return 65535 - (a % 65536)
+}
+
+fn st_u16_and(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) == 1 && (y % 2) == 1 {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn st_u16_xor(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) != (y % 2) {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn st_u32_rotr_hi(hi int, lo int, n int) int {
+    if n == 0 { return hi }
+    if n == 16 { return lo }
+    if n < 16 {
+        var p = st_pow2(n)
+        var q = st_pow2(16 - n)
+        return (hi / p) + ((lo % p) * q)
+    }
+    var m = n - 16
+    var p2 = st_pow2(m)
+    var q2 = st_pow2(16 - m)
+    return (lo / p2) + ((hi % p2) * q2)
+}
+
+fn st_u32_rotr_lo(hi int, lo int, n int) int {
+    if n == 0 { return lo }
+    if n == 16 { return hi }
+    if n < 16 {
+        var p = st_pow2(n)
+        var q = st_pow2(16 - n)
+        return (lo / p) + ((hi % p) * q)
+    }
+    var m = n - 16
+    var p2 = st_pow2(m)
+    var q2 = st_pow2(16 - m)
+    return (hi / p2) + ((lo % p2) * q2)
+}
+
+fn st_u32_shr_hi(hi int, _lo int, n int) int {
+    if n >= 16 { return 0 }
+    return hi / st_pow2(n)
+}
+
+fn st_u32_shr_lo(hi int, lo int, n int) int {
+    if n >= 16 {
+        return hi / st_pow2(n - 16)
+    }
+    var p = st_pow2(n)
+    var q = st_pow2(16 - n)
+    return (lo / p) + ((hi % p) * q)
+}
+
+fn st_u32_add_hi(a_hi int, a_lo int, b_hi int, b_lo int) int {
+    var carry = (a_lo + b_lo) / 65536
+    return (a_hi + b_hi + carry) % 65536
+}
+
+fn st_u32_add_lo(_a_hi int, a_lo int, _b_hi int, b_lo int) int {
+    return (a_lo + b_lo) % 65536
+}
+
+fn st_u16_hex4(v int) Str {
+    var n0 = (v / 4096) % 16
+    var n1 = (v / 256) % 16
+    var n2 = (v / 16) % 16
+    var n3 = v % 16
+    return HEX_LOWER.slice(n0, n0 + 1).to(Str) + HEX_LOWER.slice(n1, n1 + 1).to(Str) + HEX_LOWER.slice(n2, n2 + 1).to(Str) + HEX_LOWER.slice(n3, n3 + 1).to(Str)
+}
+
+fn st_push_pair(hi List<int>, lo List<int>, h int, l int) void {
+    hi.push(h)
+    lo.push(l)
+}
+
+/// Encode a UTF-8 JS string into raw byte values (`0..255`).
+pub fn st_str_to_utf8_bytes(s Str) List<int> {
+    var units = str_to_utf16(s)
+    var out = List<int>.new()
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        var did_pair = false
+        if u >= 55296 && u <= 56319 && (i + 1) < n {
+            var u2 = units.get(i + 1)
+            if u2 >= 56320 && u2 <= 57343 {
+                var cp = 65536 + ((u - 55296) * 1024) + (u2 - 56320)
+                out.push(240 + (cp / 262144))
+                out.push(128 + ((cp / 4096) % 64))
+                out.push(128 + ((cp / 64) % 64))
+                out.push(128 + (cp % 64))
+                i = i + 2
+                did_pair = true
+            }
+        }
+        if !did_pair {
+            if u < 128 {
+                out.push(u)
+            } else if u < 2048 {
+                out.push(192 + (u / 64))
+                out.push(128 + (u % 64))
+            } else {
+                out.push(224 + (u / 4096))
+                out.push(128 + ((u / 64) % 64))
+                out.push(128 + (u % 64))
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/// Compute lowercase FIPS 180-4 SHA-256 hex digest of raw byte list (`0..255`).
+pub fn sha256_bytes_hex(raw List<int>) Str {
+    var bytes = List<int>.new()
+    var ri = 0
+    while ri < raw.len() {
+        var b = raw.get(ri) % 256
+        if b < 0 { b = b + 256 }
+        bytes.push(b)
+        ri = ri + 1
+    }
+    var orig_bytes = bytes.len()
+    bytes.push(128)
+    while (bytes.len() % 64) != 56 {
+        bytes.push(0)
+    }
+    var bit_len_hi = orig_bytes / 536870912
+    var bit_len_lo_hi = ((orig_bytes % 536870912) * 8) / 65536
+    var bit_len_lo_lo = ((orig_bytes % 536870912) * 8) % 65536
+    bytes.push((bit_len_hi / 16777216) % 256)
+    bytes.push((bit_len_hi / 65536) % 256)
+    bytes.push((bit_len_hi / 256) % 256)
+    bytes.push(bit_len_hi % 256)
+    bytes.push((bit_len_lo_hi / 256) % 256)
+    bytes.push(bit_len_lo_hi % 256)
+    bytes.push((bit_len_lo_lo / 256) % 256)
+    bytes.push(bit_len_lo_lo % 256)
+
+    var khi = List<int>.new()
+    var klo = List<int>.new()
+    st_push_pair(khi, klo, 0x428a, 0x2f98)
+    st_push_pair(khi, klo, 0x7137, 0x4491)
+    st_push_pair(khi, klo, 0xb5c0, 0xfbcf)
+    st_push_pair(khi, klo, 0xe9b5, 0xdba5)
+    st_push_pair(khi, klo, 0x3956, 0xc25b)
+    st_push_pair(khi, klo, 0x59f1, 0x11f1)
+    st_push_pair(khi, klo, 0x923f, 0x82a4)
+    st_push_pair(khi, klo, 0xab1c, 0x5ed5)
+    st_push_pair(khi, klo, 0xd807, 0xaa98)
+    st_push_pair(khi, klo, 0x1283, 0x5b01)
+    st_push_pair(khi, klo, 0x2431, 0x85be)
+    st_push_pair(khi, klo, 0x550c, 0x7dc3)
+    st_push_pair(khi, klo, 0x72be, 0x5d74)
+    st_push_pair(khi, klo, 0x80de, 0xb1fe)
+    st_push_pair(khi, klo, 0x9bdc, 0x06a7)
+    st_push_pair(khi, klo, 0xc19b, 0xf174)
+    st_push_pair(khi, klo, 0xe49b, 0x69c1)
+    st_push_pair(khi, klo, 0xefbe, 0x4786)
+    st_push_pair(khi, klo, 0x0fc1, 0x9dc6)
+    st_push_pair(khi, klo, 0x240c, 0xa1cc)
+    st_push_pair(khi, klo, 0x2de9, 0x2c6f)
+    st_push_pair(khi, klo, 0x4a74, 0x84aa)
+    st_push_pair(khi, klo, 0x5cb0, 0xa9dc)
+    st_push_pair(khi, klo, 0x76f9, 0x88da)
+    st_push_pair(khi, klo, 0x983e, 0x5152)
+    st_push_pair(khi, klo, 0xa831, 0xc66d)
+    st_push_pair(khi, klo, 0xb003, 0x27c8)
+    st_push_pair(khi, klo, 0xbf59, 0x7fc7)
+    st_push_pair(khi, klo, 0xc6e0, 0x0bf3)
+    st_push_pair(khi, klo, 0xd5a7, 0x9147)
+    st_push_pair(khi, klo, 0x06ca, 0x6351)
+    st_push_pair(khi, klo, 0x1429, 0x2967)
+    st_push_pair(khi, klo, 0x27b7, 0x0a85)
+    st_push_pair(khi, klo, 0x2e1b, 0x2138)
+    st_push_pair(khi, klo, 0x4d2c, 0x6dfc)
+    st_push_pair(khi, klo, 0x5338, 0x0d13)
+    st_push_pair(khi, klo, 0x650a, 0x7354)
+    st_push_pair(khi, klo, 0x766a, 0x0abb)
+    st_push_pair(khi, klo, 0x81c2, 0xc92e)
+    st_push_pair(khi, klo, 0x9272, 0x2c85)
+    st_push_pair(khi, klo, 0xa2bf, 0xe8a1)
+    st_push_pair(khi, klo, 0xa81a, 0x664b)
+    st_push_pair(khi, klo, 0xc24b, 0x8b70)
+    st_push_pair(khi, klo, 0xc76c, 0x51a3)
+    st_push_pair(khi, klo, 0xd192, 0xe819)
+    st_push_pair(khi, klo, 0xd699, 0x0624)
+    st_push_pair(khi, klo, 0xf40e, 0x3585)
+    st_push_pair(khi, klo, 0x106a, 0xa070)
+    st_push_pair(khi, klo, 0x19a4, 0xc116)
+    st_push_pair(khi, klo, 0x1e37, 0x6c08)
+    st_push_pair(khi, klo, 0x2748, 0x774c)
+    st_push_pair(khi, klo, 0x34b0, 0xbcb5)
+    st_push_pair(khi, klo, 0x391c, 0x0cb3)
+    st_push_pair(khi, klo, 0x4ed8, 0xaa4a)
+    st_push_pair(khi, klo, 0x5b9c, 0xca4f)
+    st_push_pair(khi, klo, 0x682e, 0x6ff3)
+    st_push_pair(khi, klo, 0x748f, 0x82ee)
+    st_push_pair(khi, klo, 0x78a5, 0x636f)
+    st_push_pair(khi, klo, 0x84c8, 0x7814)
+    st_push_pair(khi, klo, 0x8cc7, 0x0208)
+    st_push_pair(khi, klo, 0x90be, 0xfffa)
+    st_push_pair(khi, klo, 0xa450, 0x6ceb)
+    st_push_pair(khi, klo, 0xbef9, 0xa3f7)
+    st_push_pair(khi, klo, 0xc671, 0x78f2)
+
+    var hhi = List<int>.new()
+    var hlo = List<int>.new()
+    st_push_pair(hhi, hlo, 0x6a09, 0xe667)
+    st_push_pair(hhi, hlo, 0xbb67, 0xae85)
+    st_push_pair(hhi, hlo, 0x3c6e, 0xf372)
+    st_push_pair(hhi, hlo, 0xa54f, 0xf53a)
+    st_push_pair(hhi, hlo, 0x510e, 0x527f)
+    st_push_pair(hhi, hlo, 0x9b05, 0x688c)
+    st_push_pair(hhi, hlo, 0x1f83, 0xd9ab)
+    st_push_pair(hhi, hlo, 0x5be0, 0xcd19)
+
+    var off = 0
+    while off < bytes.len() {
+        var whi = List<int>.new()
+        var wlo = List<int>.new()
+        var i = 0
+        while i < 16 {
+            var base_b = off + (i * 4)
+            whi.push((bytes.get(base_b) * 256) + bytes.get(base_b + 1))
+            wlo.push((bytes.get(base_b + 2) * 256) + bytes.get(base_b + 3))
+            i = i + 1
+        }
+        while i < 64 {
+            var x1_hi = whi.get(i - 15)
+            var x1_lo = wlo.get(i - 15)
+            var s0_hi = st_u16_xor(st_u16_xor(st_u32_rotr_hi(x1_hi, x1_lo, 7), st_u32_rotr_hi(x1_hi, x1_lo, 18)), st_u32_shr_hi(x1_hi, x1_lo, 3))
+            var s0_lo = st_u16_xor(st_u16_xor(st_u32_rotr_lo(x1_hi, x1_lo, 7), st_u32_rotr_lo(x1_hi, x1_lo, 18)), st_u32_shr_lo(x1_hi, x1_lo, 3))
+            var x2_hi = whi.get(i - 2)
+            var x2_lo = wlo.get(i - 2)
+            var s1_hi = st_u16_xor(st_u16_xor(st_u32_rotr_hi(x2_hi, x2_lo, 17), st_u32_rotr_hi(x2_hi, x2_lo, 19)), st_u32_shr_hi(x2_hi, x2_lo, 10))
+            var s1_lo = st_u16_xor(st_u16_xor(st_u32_rotr_lo(x2_hi, x2_lo, 17), st_u32_rotr_lo(x2_hi, x2_lo, 19)), st_u32_shr_lo(x2_hi, x2_lo, 10))
+
+            var w16_hi = whi.get(i - 16)
+            var w16_lo = wlo.get(i - 16)
+            var w7_hi = whi.get(i - 7)
+            var w7_lo = wlo.get(i - 7)
+            var t1_hi = st_u32_add_hi(w16_hi, w16_lo, s0_hi, s0_lo)
+            var t1_lo = st_u32_add_lo(w16_hi, w16_lo, s0_hi, s0_lo)
+            var t2_hi = st_u32_add_hi(t1_hi, t1_lo, w7_hi, w7_lo)
+            var t2_lo = st_u32_add_lo(t1_hi, t1_lo, w7_hi, w7_lo)
+            whi.push(st_u32_add_hi(t2_hi, t2_lo, s1_hi, s1_lo))
+            wlo.push(st_u32_add_lo(t2_hi, t2_lo, s1_hi, s1_lo))
+            i = i + 1
+        }
+
+        var a_hi = hhi.get(0)
+        var a_lo = hlo.get(0)
+        var b_hi = hhi.get(1)
+        var b_lo = hlo.get(1)
+        var c_hi = hhi.get(2)
+        var c_lo = hlo.get(2)
+        var d_hi = hhi.get(3)
+        var d_lo = hlo.get(3)
+        var e_hi = hhi.get(4)
+        var e_lo = hlo.get(4)
+        var f_hi = hhi.get(5)
+        var f_lo = hlo.get(5)
+        var g_hi = hhi.get(6)
+        var g_lo = hlo.get(6)
+        var h_hi = hhi.get(7)
+        var h_lo = hlo.get(7)
+
+        var r = 0
+        while r < 64 {
+            var S1_hi = st_u16_xor(st_u16_xor(st_u32_rotr_hi(e_hi, e_lo, 6), st_u32_rotr_hi(e_hi, e_lo, 11)), st_u32_rotr_hi(e_hi, e_lo, 25))
+            var S1_lo = st_u16_xor(st_u16_xor(st_u32_rotr_lo(e_hi, e_lo, 6), st_u32_rotr_lo(e_hi, e_lo, 11)), st_u32_rotr_lo(e_hi, e_lo, 25))
+            var ch_hi = st_u16_xor(st_u16_and(e_hi, f_hi), st_u16_and(st_u16_not(e_hi), g_hi))
+            var ch_lo = st_u16_xor(st_u16_and(e_lo, f_lo), st_u16_and(st_u16_not(e_lo), g_lo))
+
+            var u1_hi = st_u32_add_hi(h_hi, h_lo, S1_hi, S1_lo)
+            var u1_lo = st_u32_add_lo(h_hi, h_lo, S1_hi, S1_lo)
+            var u2_hi = st_u32_add_hi(u1_hi, u1_lo, ch_hi, ch_lo)
+            var u2_lo = st_u32_add_lo(u1_hi, u1_lo, ch_hi, ch_lo)
+            var u3_hi = st_u32_add_hi(u2_hi, u2_lo, khi.get(r), klo.get(r))
+            var u3_lo = st_u32_add_lo(u2_hi, u2_lo, khi.get(r), klo.get(r))
+            var temp1_hi = st_u32_add_hi(u3_hi, u3_lo, whi.get(r), wlo.get(r))
+            var temp1_lo = st_u32_add_lo(u3_hi, u3_lo, whi.get(r), wlo.get(r))
+
+            var S0_hi = st_u16_xor(st_u16_xor(st_u32_rotr_hi(a_hi, a_lo, 2), st_u32_rotr_hi(a_hi, a_lo, 13)), st_u32_rotr_hi(a_hi, a_lo, 22))
+            var S0_lo = st_u16_xor(st_u16_xor(st_u32_rotr_lo(a_hi, a_lo, 2), st_u32_rotr_lo(a_hi, a_lo, 13)), st_u32_rotr_lo(a_hi, a_lo, 22))
+            var maj_hi = st_u16_xor(st_u16_xor(st_u16_and(a_hi, b_hi), st_u16_and(a_hi, c_hi)), st_u16_and(b_hi, c_hi))
+            var maj_lo = st_u16_xor(st_u16_xor(st_u16_and(a_lo, b_lo), st_u16_and(a_lo, c_lo)), st_u16_and(b_lo, c_lo))
+            var temp2_hi = st_u32_add_hi(S0_hi, S0_lo, maj_hi, maj_lo)
+            var temp2_lo = st_u32_add_lo(S0_hi, S0_lo, maj_hi, maj_lo)
+
+            h_hi = g_hi
+            h_lo = g_lo
+            g_hi = f_hi
+            g_lo = f_lo
+            f_hi = e_hi
+            f_lo = e_lo
+            e_hi = st_u32_add_hi(d_hi, d_lo, temp1_hi, temp1_lo)
+            e_lo = st_u32_add_lo(d_hi, d_lo, temp1_hi, temp1_lo)
+            d_hi = c_hi
+            d_lo = c_lo
+            c_hi = b_hi
+            c_lo = b_lo
+            b_hi = a_hi
+            b_lo = a_lo
+            a_hi = st_u32_add_hi(temp1_hi, temp1_lo, temp2_hi, temp2_lo)
+            a_lo = st_u32_add_lo(temp1_hi, temp1_lo, temp2_hi, temp2_lo)
+            r = r + 1
+        }
+
+        hhi.set(0, st_u32_add_hi(hhi.get(0), hlo.get(0), a_hi, a_lo))
+        hlo.set(0, st_u32_add_lo(hhi.get(0), hlo.get(0), a_hi, a_lo))
+        hhi.set(1, st_u32_add_hi(hhi.get(1), hlo.get(1), b_hi, b_lo))
+        hlo.set(1, st_u32_add_lo(hhi.get(1), hlo.get(1), b_hi, b_lo))
+        hhi.set(2, st_u32_add_hi(hhi.get(2), hlo.get(2), c_hi, c_lo))
+        hlo.set(2, st_u32_add_lo(hhi.get(2), hlo.get(2), c_hi, c_lo))
+        hhi.set(3, st_u32_add_hi(hhi.get(3), hlo.get(3), d_hi, d_lo))
+        hlo.set(3, st_u32_add_lo(hhi.get(3), hlo.get(3), d_hi, d_lo))
+        hhi.set(4, st_u32_add_hi(hhi.get(4), hlo.get(4), e_hi, e_lo))
+        hlo.set(4, st_u32_add_lo(hhi.get(4), hlo.get(4), e_hi, e_lo))
+        hhi.set(5, st_u32_add_hi(hhi.get(5), hlo.get(5), f_hi, f_lo))
+        hlo.set(5, st_u32_add_lo(hhi.get(5), hlo.get(5), f_hi, f_lo))
+        hhi.set(6, st_u32_add_hi(hhi.get(6), hlo.get(6), g_hi, g_lo))
+        hlo.set(6, st_u32_add_lo(hhi.get(6), hlo.get(6), g_hi, g_lo))
+        hhi.set(7, st_u32_add_hi(hhi.get(7), hlo.get(7), h_hi, h_lo))
+        hlo.set(7, st_u32_add_lo(hhi.get(7), hlo.get(7), h_hi, h_lo))
+
+        off = off + 64
+    }
+
+    var hex = ""
+    var k = 0
+    while k < 8 {
+        hex = hex + st_u16_hex4(hhi.get(k)) + st_u16_hex4(hlo.get(k))
+        k = k + 1
+    }
+    return hex
+}
+
+/// Compute lowercase FIPS 180-4 SHA-256 hex digest of a UTF-8 string.
+pub fn sha256_str_hex(input Str) Str {
+    return sha256_bytes_hex(st_str_to_utf8_bytes(input))
+}
+
+fn st_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn st_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn st_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn st_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn st_synth_canonical_str(img JsVal) Str {
+    var bl = st_gp(img.share(), "byteLength").as_int()
+    var meta = st_gp(img.share(), "meta")
+    var fmt = st_gp(meta.share(), "format")
+    var fs = ""
+    if fmt.tag() == TAG_STR { fs = fmt.as_str() }
+    var w = st_gp(meta.share(), "width")
+    var wi = 0
+    if w.tag() == TAG_INT { wi = w.as_int() }
+    var h = st_gp(meta.share(), "height")
+    var hi = 0
+    if h.tag() == TAG_INT { hi = h.as_int() }
+    var d = st_gp(meta.share(), "depth")
+    var ds = ""
+    if d.tag() == TAG_STR { ds = d.as_str() }
+    var sp = st_gp(meta.share(), "space")
+    var sps = ""
+    if sp.tag() == TAG_STR { sps = sp.as_str() }
+    var ha = "0"
+    if st_is_truthy(st_gp(meta.share(), "hasAlpha")) { ha = "1" }
+    var seed = st_gp(meta, "seed")
+    var seeds = ""
+    if seed.tag() == TAG_STR { seeds = seed.as_str() }
+    if seed.tag() == TAG_INT { seeds = seed.as_int().to(Str) }
+    return "synth:" + bl.to(Str) + ":" + fs + ":" + wi.to(Str) + "x" + hi.to(Str) + ":" + ds + ":" + sps + ":" + ha + ":" + seeds
+}
+
+/// Extract raw bytes (`List<int>`) from a JS byte array or Uint8Array.
+pub fn st_extract_bytes(data JsVal) List<int> {
+    if is_array_buffer_source(data.share()) {
+        return data.buffer_bytes()
+    }
+    var out = List<int>.new()
+    var t = data.tag()
+    if t == TAG_ARRAY || t == TAG_FROZEN_ARRAY {
+        var i = 0
+        var n = data.arr_len()
+        while i < n {
+            var el = data.arr_get(i)
+            if el.tag() == TAG_INT {
+                var b = el.as_int() % 256
+                if b < 0 { b = b + 256 }
+                out.push(b)
+            } else {
+                out.push(0)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if t == TAG_STR {
+        return st_str_to_utf8_bytes(data.as_str())
+    }
+    if t == TAG_OBJECT && st_is_truthy(st_gp(data.share(), "__synth_img")) {
+        return st_str_to_utf8_bytes(st_synth_canonical_str(data))
+    }
+    return out
+}
+
+/// Byte length of a `Uint8Array`, byte array, or synthetic image object.
+pub fn st_data_byte_len(data JsVal) int {
+    if is_array_buffer_source(data.share()) {
+        return data.buffer_byte_length()
+    }
+    var t = data.tag()
+    if t == TAG_ARRAY || t == TAG_FROZEN_ARRAY {
+        return data.arr_len()
+    }
+    if t == TAG_OBJECT {
+        var bl = st_gp(data.share(), "byteLength")
+        if bl.tag() == TAG_INT { return bl.as_int() }
+        var ln = st_gp(data, "length")
+        if ln.tag() == TAG_INT { return ln.as_int() }
+    }
+    if t == TAG_STR {
+        return st_str_to_utf8_bytes(data.as_str()).len()
+    }
+    return 0
+}
+
+/// Deterministic SHA-256 hex digest for a JS byte array, string, or synthetic image.
+pub fn sha256_data_hex(data JsVal) Str {
+    return sha256_bytes_hex(st_extract_bytes(data))
+}
+
+/// Concat two JS byte-carrying objects (preserving synthetic image marker when applicable).
+pub fn st_clone_js_data(data JsVal) JsVal {
+    if data.tag() == TAG_OBJECT && st_is_truthy(st_gp(data.share(), "__synth_img")) {
+        var out = JsVal.of_object()
+        out.set_str("__synth_img", JsVal.of_bool(true))
+        out.set_str("byteLength", st_gp(data.share(), "byteLength"))
+        var src_meta = st_gp(data, "meta")
+        var meta = JsVal.of_object()
+        if src_meta.tag() == TAG_OBJECT {
+            var ks = src_meta.own_enumerable_string_keys()
+            var i = 0
+            while i < ks.len() {
+                var k = ks.get(i).clone()
+                meta.set_str(k.clone(), st_gp(src_meta.share(), k))
+                i = i + 1
+            }
+        }
+        out.set_str("meta", meta)
+        return out
+    }
+    var bs = st_extract_bytes(data)
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < bs.len() {
+        arr.arr_push(JsVal.of_int(bs.get(i)))
+        i = i + 1
+    }
+    return arr
+}
+
+// ============================================================================
+// Pure-Auto Durable In-Memory VFS Host Seam
+// ============================================================================
+
+var _st_win32 bool = true
+var _st_uuid_seq int = 0
+var _st_durable_homes List<Str> = List<Str>.new()
+var _st_dir_paths List<Str> = List<Str>.new()
+var _st_dir_modes List<int> = List<int>.new()
+var _st_file_paths List<Str> = List<Str>.new()
+var _st_file_modes List<int> = List<int>.new()
+var _st_file_data List<JsVal> = List<JsVal>.new()
+var _st_sync_log List<Str> = List<Str>.new()
+var _st_err_paths List<Str> = List<Str>.new()
+var _st_err_ops List<Str> = List<Str>.new()
+var _st_err_codes List<Str> = List<Str>.new()
+
+/// Reset the pure-Auto durable attachment VFS host state.
+pub fn attachment_local_reset_vfs_host() void {
+    _st_win32 = true
+    _st_uuid_seq = 0
+    _st_durable_homes = List<Str>.new()
+    _st_dir_paths = List<Str>.new()
+    _st_dir_modes = List<int>.new()
+    _st_file_paths = List<Str>.new()
+    _st_file_modes = List<int>.new()
+    _st_file_data = List<JsVal>.new()
+    _st_sync_log = List<Str>.new()
+    _st_err_paths = List<Str>.new()
+    _st_err_ops = List<Str>.new()
+    _st_err_codes = List<Str>.new()
+}
+
+/// Toggle simulated platform (`true` = Win32 skips directory fsync, `false` = POSIX fsyncs dirs).
+pub fn attachment_local_set_vfs_win32(win32 bool) void {
+    _st_win32 = win32
+}
+
+/// Inject an errno fault (e.g. `"EACCES"`, `"EIO"`, `"ENOENT"`) for `op` (`"read"`, `"write"`, `"link"`, `"chmod"`, `"mkdir"`, `"sync"`, `"any"`) at `path`.
+pub fn attachment_local_vfs_inject_error(path Str, op Str, code Str) void {
+    _st_err_paths.push(hp_resolve(path))
+    _st_err_ops.push(op.clone())
+    _st_err_codes.push(code.clone())
+}
+
+fn st_next_uuid() Str {
+    _st_uuid_seq = _st_uuid_seq + 1
+    var n = _st_uuid_seq.to(Str)
+    return "00000000-0000-4000-8000-" + n
+}
+
+fn st_find_str(xs List<Str>, target Str) int {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).clone() == target {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn st_find_err_code(path Str, op Str) Str {
+    var norm = hp_resolve(path)
+    var i = 0
+    while i < _st_err_paths.len() {
+        if _st_err_paths.get(i).clone() == norm {
+            var eop = _st_err_ops.get(i).clone()
+            if eop == op || eop == "any" {
+                return _st_err_codes.get(i).clone()
+            }
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+fn st_make_errno(code Str, msg Str) JsVal {
+    var e = new_error_with_stack(msg, "")
+    e.set_str("code", JsVal.of_str(code))
+    return e
+}
+
+fn st_has_durable_home(home Str) bool {
+    return st_find_str(_st_durable_homes, home) >= 0
+}
+
+/// Check whether a file or directory exists in the pure-Auto VFS.
+pub fn attachment_local_vfs_exists(path Str) bool {
+    var norm = hp_resolve(path)
+    if st_find_str(_st_file_paths, norm.clone()) >= 0 { return true }
+    if st_find_str(_st_dir_paths, norm) >= 0 { return true }
+    return false
+}
+
+/// Read raw stored data from the pure-Auto VFS (`undefined` if missing).
+pub fn attachment_local_vfs_get_file(path Str) JsVal {
+    var norm = hp_resolve(path)
+    var idx = st_find_str(_st_file_paths, norm)
+    if idx < 0 { return JsVal.of_undefined() }
+    return _st_file_data.get(idx).share()
+}
+
+/// Get the POSIX mode stored for a VFS file (`-1` if missing).
+pub fn attachment_local_vfs_file_mode(path Str) int {
+    var norm = hp_resolve(path)
+    var idx = st_find_str(_st_file_paths, norm)
+    if idx < 0 { return -1 }
+    return _st_file_modes.get(idx)
+}
+
+/// Seed or overwrite a file in the pure-Auto VFS (useful for corruption / dedup / cache tests).
+pub fn attachment_local_vfs_put_file(path Str, data JsVal, mode int) void {
+    var norm = hp_resolve(path)
+    var parent = hp_dirname(norm.clone())
+    if parent != "" && parent != norm && st_find_str(_st_dir_paths, parent.clone()) < 0 {
+        _st_dir_paths.push(parent.move)
+        _st_dir_modes.push(MODE_DIR_PRIVATE)
+    }
+    var idx = st_find_str(_st_file_paths, norm.clone())
+    if idx >= 0 {
+        _st_file_data.set(idx, data)
+        _st_file_modes.set(idx, mode)
+    } else {
+        _st_file_paths.push(norm.move)
+        _st_file_modes.push(mode)
+        _st_file_data.push(data.move)
+    }
+}
+
+/// Remove a file from the pure-Auto VFS (returns `true` if removed).
+pub fn attachment_local_vfs_rm_file(path Str) bool {
+    var norm = hp_resolve(path)
+    var idx = st_find_str(_st_file_paths, norm)
+    if idx < 0 { return false }
+    var _p = _st_file_paths.remove(idx)
+    var _m = _st_file_modes.remove(idx)
+    var _d = _st_file_data.remove(idx)
+    return true
+}
+
+/// Remove all files whose resolved path begins with `prefix`.
+pub fn attachment_local_vfs_rm_tree(prefix Str) void {
+    var norm = hp_resolve(prefix)
+    var i = _st_file_paths.len() - 1
+    while i >= 0 {
+        var fp = _st_file_paths.get(i).clone()
+        if fp == norm || (fp.len() > norm.len() && fp.slice(0, norm.len()).to(Str) == norm) {
+            var _p = _st_file_paths.remove(i)
+            var _m = _st_file_modes.remove(i)
+            var _d = _st_file_data.remove(i)
+        }
+        i = i - 1
+    }
+    var j = _st_dir_paths.len() - 1
+    while j >= 0 {
+        var dp = _st_dir_paths.get(j).clone()
+        if dp == norm || (dp.len() > norm.len() && dp.slice(0, norm.len()).to(Str) == norm) {
+            var _dp = _st_dir_paths.remove(j)
+            var _dm = _st_dir_modes.remove(j)
+        }
+        j = j - 1
+    }
+}
+
+/// Count files currently located under a directory prefix (e.g. `tmp` staging cleanup check).
+pub fn attachment_local_vfs_count_prefix(prefix Str) int {
+    var norm = hp_resolve(prefix)
+    var count = 0
+    var i = 0
+    while i < _st_file_paths.len() {
+        var fp = _st_file_paths.get(i).clone()
+        if fp.len() > norm.len() && fp.slice(0, norm.len()).to(Str) == norm {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    return count
+}
+
+/// Snapshot of directories synced via `syncDirectory` (empty on Win32).
+pub fn attachment_local_vfs_sync_log() JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < _st_sync_log.len() {
+        out.arr_push(JsVal.of_str(_st_sync_log.get(i).clone()))
+        i = i + 1
+    }
+    return out
+}
+
+/// Helper for `request_image.at`: write a cached file atomically into the pure-Auto VFS.
+pub fn vfs_write_cached(path Str, data JsVal) JsVal {
+    var norm = hp_resolve(path)
+    var parent = hp_dirname(norm.clone())
+    var err_mk = st_mkdir_recursive(parent.clone(), MODE_DIR_PRIVATE)
+    if err_mk.tag() != TAG_UNDEFINED {
+        return promise_reject(err_mk)
+    }
+    var tmp_path = norm + "." + st_next_uuid() + ".tmp"
+    var err_w = st_find_err_code(tmp_path.clone(), "write")
+    if err_w != "" {
+        return promise_reject(st_make_errno(err_w, err_w + ": write failed"))
+    }
+    attachment_local_vfs_put_file(tmp_path.clone(), data, MODE_FILE_PRIVATE)
+    var moved_data = attachment_local_vfs_get_file(tmp_path.clone())
+    attachment_local_vfs_put_file(norm, moved_data, MODE_FILE_PRIVATE)
+    var _rm = attachment_local_vfs_rm_file(tmp_path)
+    return promise_resolve(JsVal.of_undefined())
+}
+
+/// Helper for `request_image.at` / `file_store.at`: read a file from the pure-Auto VFS.
+pub fn vfs_read_file_raw(path Str) JsVal {
+    var norm = hp_resolve(path)
+    var err_r = st_find_err_code(norm.clone(), "read")
+    if err_r != "" {
+        return st_make_errno(err_r, err_r + ": read failed at " + norm)
+    }
+    var idx = st_find_str(_st_file_paths, norm.clone())
+    if idx < 0 {
+        return st_make_errno("ENOENT", "ENOENT: no such file or directory, open '" + norm + "'")
+    }
+    var ok = JsVal.of_object()
+    ok.set_str("__vfs_ok", JsVal.of_bool(true))
+    ok.set_str("data", _st_file_data.get(idx).share())
+    return ok
+}
+
+fn st_is_vfs_ok(res JsVal) bool {
+    return res.tag() == TAG_OBJECT && st_is_truthy(st_gp(res, "__vfs_ok"))
+}
+
+fn st_mkdir_recursive(dir_path Str, mode int) JsVal {
+    var norm = hp_resolve(dir_path)
+    var ecode = st_find_err_code(norm.clone(), "mkdir")
+    if ecode != "" {
+        return st_make_errno(ecode, ecode + ": mkdir failed at " + norm)
+    }
+    var cur = norm.clone()
+    var stack = List<Str>.new()
+    var guard = 0
+    while guard < 64 {
+        if st_find_str(_st_dir_paths, cur.clone()) >= 0 {
+            break
+        }
+        stack.push(cur.clone())
+        var parent = hp_dirname(cur.clone())
+        if parent == cur || parent == "" {
+            break
+        }
+        cur = parent
+        guard = guard + 1
+    }
+    var i = stack.len() - 1
+    while i >= 0 {
+        var d = stack.get(i).clone()
+        if st_find_str(_st_dir_paths, d.clone()) < 0 {
+            _st_dir_paths.push(d.move)
+            _st_dir_modes.push(mode)
+        }
+        i = i - 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn st_sync_directory(dir_path Str) JsVal {
+    if _st_win32 {
+        return JsVal.of_undefined()
+    }
+    var norm = hp_resolve(dir_path)
+    var ecode = st_find_err_code(norm.clone(), "sync")
+    if ecode != "" {
+        return st_make_errno(ecode, ecode + ": fsync failed at " + norm)
+    }
+    _st_sync_log.push(norm.move)
+    return JsVal.of_undefined()
+}
+
+fn st_fs_root_of(norm Str) Str {
+    if _st_win32 {
+        if norm.len() >= 3 && norm.slice(1, 2).to(Str) == ":" {
+            return norm.slice(0, 3).to(Str)
+        }
+        if norm.len() >= 1 && (norm.slice(0, 1).to(Str) == "\\" || norm.slice(0, 1).to(Str) == "/") {
+            return "\\"
+        }
+        return "C:\\"
+    }
+    return "/"
+}
+
+fn st_ensure_durable_directory(path Str, boundary Str) JsVal {
+    var target = hp_resolve(path)
+    var stop = hp_resolve(boundary)
+    var err_mk = st_mkdir_recursive(target.clone(), MODE_DIR_PRIVATE)
+    if err_mk.tag() != TAG_UNDEFINED { return err_mk }
+    var didx = st_find_str(_st_dir_paths, target.clone())
+    if didx >= 0 { _st_dir_modes.set(didx, MODE_DIR_PRIVATE) }
+    var level = target
+    var guard = 0
+    while level != stop && guard < 64 {
+        var parent = hp_dirname(level.clone())
+        var err_s = st_sync_directory(parent.clone())
+        if err_s.tag() != TAG_UNDEFINED { return err_s }
+        if parent == level { return JsVal.of_undefined() }
+        level = parent
+        guard = guard + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn st_ensure_durable_home(path Str) JsVal {
+    var home = hp_resolve(path)
+    if !st_has_durable_home(home.clone()) {
+        var err_d = st_ensure_durable_directory(home.clone(), st_fs_root_of(home.clone()))
+        if err_d.tag() != TAG_UNDEFINED {
+            var out = JsVal.of_object()
+            out.set_str("err", err_d)
+            return out
+        }
+        _st_durable_homes.push(home.clone())
+    }
+    var ok = JsVal.of_object()
+    ok.set_str("home", JsVal.of_str(home))
+    return ok
+}
+
+fn st_check_abort(signal JsVal) JsVal {
+    if is_nullable(signal) {
+        return JsVal.of_undefined()
+    }
+    var fn_v = st_gp(signal.share(), "throwIfAborted")
+    if fn_v.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var caught = ""
+    try {
+        var _r = st_call_0(fn_v, signal)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return take_thrown_val(caught)
+    }
+    return JsVal.of_undefined()
+}
+
+fn st_throw_if_aborted_flag(signal JsVal) JsVal {
+    if is_nullable(signal) { return JsVal.of_undefined() }
+    var ab = st_gp(signal.share(), "aborted")
+    if !st_is_truthy(ab) {
+        return JsVal.of_undefined()
+    }
+    var r = st_check_abort(signal.share())
+    if r.tag() != TAG_UNDEFINED { return r }
+    var reason = st_gp(signal, "reason")
+    if reason.tag() != TAG_UNDEFINED { return reason }
+    return new_error_with_stack("The operation was aborted.", "")
+}
+
+// ============================================================================
+// Pure-Auto Store Implementation
+// ============================================================================
+
+fn st_is_hex64(s Str) bool {
+    if s.len() != 64 { return false }
+    var i = 0
+    while i < 64 {
+        var cp = s.char_at(i).to_codepoint()
+        var ok = (cp >= 48 && cp <= 57) || (cp >= 97 && cp <= 102)
+        if !ok { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn st_trim_ascii_ws(s Str) Str {
+    var start = 0
+    var end = s.len()
+    while start < end {
+        var cp = s.char_at(start).to_codepoint()
+        if cp == 32 || cp == 9 || cp == 10 || cp == 13 {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        var cp = s.char_at(end - 1).to_codepoint()
+        if cp == 32 || cp == 9 || cp == 10 || cp == 13 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    return s.slice(start, end).to(Str)
+}
+
+fn st_last_sep_index(s Str) int {
+    var idx = -1
+    var i = 0
+    while i < s.len() {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch == "/" || ch == "\\" {
+            idx = i
+        }
+        i = i + 1
+    }
+    return idx
+}
+
+fn st_strip_ctl(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 32 && cp != 127 {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn st_display_name(value JsVal) JsVal {
+    if value.tag() != TAG_STR {
+        return JsVal.of_undefined()
+    }
+    var raw = value.as_str()
+    var last_sep = st_last_sep_index(raw.clone())
+    var leaf = raw.slice(last_sep + 1, raw.len()).to(Str)
+    var clean = st_trim_ascii_ws(st_strip_ctl(leaf))
+    if clean.len() > 255 {
+        clean = clean.slice(0, 255).to(Str)
+    }
+    if clean == "" {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_str(clean)
+}
+
+fn st_ensure_reference(ref_val JsVal) Str {
+    var id_v = st_gp(ref_val, "attachmentId")
+    if id_v.tag() != TAG_STR { return "" }
+    var id_s = id_v.as_str()
+    if id_s.len() != 71 || id_s.slice(0, 7).to(Str) != "sha256:" {
+        return ""
+    }
+    var hex = id_s.slice(7, 71).to(Str)
+    if !st_is_hex64(hex.clone()) { return "" }
+    return hex
+}
+
+/// Derive the absolute immutable-object path for one normalized attachment (`normalizedImagePath`).
+pub fn normalized_image_path(root Str, ref_val JsVal) JsVal {
+    var sha = st_ensure_reference(ref_val)
+    if sha == "" {
+        return attachment_error_create("Attachment reference is invalid.", "INVALID_ATTACHMENT_REF", JsVal.of_undefined())
+    }
+    var parts = List<Str>.new()
+    parts.push(root.clone())
+    parts.push("objects")
+    parts.push(sha.slice(0, 2).to(Str))
+    parts.push(sha.move)
+    return JsVal.of_str(hp_join(parts))
+}
+
+fn st_invalid_ref_err() JsVal {
+    return attachment_error_create("Attachment reference is invalid.", "INVALID_ATTACHMENT_REF", JsVal.of_undefined())
+}
+
+fn st_publish_staged_object(root Str, target Str, staged_path Str, boundary Str, sha256 Str) JsVal {
+    var parent = hp_dirname(target.clone())
+    var err_d = st_ensure_durable_directory(parent.clone(), boundary)
+    if err_d.tag() != TAG_UNDEFINED {
+        var _rm = attachment_local_vfs_rm_file(staged_path)
+        if is_attachment_error(err_d.share()) { return promise_reject(err_d) }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err_d)
+        return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+    }
+    var err_link = st_find_err_code(target.clone(), "link")
+    if err_link != "" {
+        var _rm = attachment_local_vfs_rm_file(staged_path)
+        var le = st_make_errno(err_link, err_link + ": link failed at " + target)
+        var opts = JsVal.of_object()
+        opts.set_str("cause", le)
+        return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+    }
+    var norm_target = hp_resolve(target.clone())
+    var existing_idx = st_find_str(_st_file_paths, norm_target.clone())
+    if existing_idx >= 0 {
+        var existing_digest = sha256_data_hex(_st_file_data.get(existing_idx).share())
+        if existing_digest != sha256 {
+            var _rm = attachment_local_vfs_rm_file(staged_path)
+            return promise_reject(attachment_error_create(
+                "Stored attachment failed integrity verification.",
+                "ATTACHMENT_CORRUPT",
+                JsVal.of_undefined(),
+            ))
+        }
+    } else {
+        var staged_data = attachment_local_vfs_get_file(staged_path.clone())
+        attachment_local_vfs_put_file(norm_target.clone(), staged_data, MODE_FILE_PRIVATE)
+    }
+    // Windows shares read-only across hard links, so unlink staging before chmod(target, 0o400).
+    var _rm_st = attachment_local_vfs_rm_file(staged_path)
+    var err_ch = st_find_err_code(norm_target.clone(), "chmod")
+    if err_ch != "" {
+        var ce = st_make_errno(err_ch, err_ch + ": chmod failed at " + norm_target)
+        var opts = JsVal.of_object()
+        opts.set_str("cause", ce)
+        return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+    }
+    var tidx = st_find_str(_st_file_paths, norm_target)
+    if tidx >= 0 {
+        _st_file_modes.set(tidx, MODE_FILE_READONLY)
+    }
+    var stop = hp_resolve(root)
+    var level = parent
+    var guard = 0
+    while level != stop && guard < 64 {
+        var err_s = st_sync_directory(level.clone())
+        if err_s.tag() != TAG_UNDEFINED {
+            var opts = JsVal.of_object()
+            opts.set_str("cause", err_s)
+            return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+        }
+        var next_level = hp_dirname(level.clone())
+        if next_level == level { break }
+        level = next_level
+        guard = guard + 1
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn st_stage_bytes(root Str, data JsVal) JsVal {
+    var root_abs = hp_resolve(root)
+    var tmp_parts = List<Str>.new()
+    tmp_parts.push(root_abs.clone())
+    tmp_parts.push("tmp")
+    var staging = hp_join(tmp_parts)
+
+    var home_dir = hp_dirname(hp_dirname(root_abs))
+    var home_res = st_ensure_durable_home(home_dir)
+    if home_res.has_own(JsKey.str("err")) {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", st_gp(home_res, "err"))
+        var out = JsVal.of_object()
+        out.set_str("err", attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+        return out
+    }
+    var boundary = st_gp(home_res, "home").as_str()
+    var err_d = st_ensure_durable_directory(staging.clone(), boundary.clone())
+    if err_d.tag() != TAG_UNDEFINED {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err_d)
+        var out = JsVal.of_object()
+        out.set_str("err", attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+        return out
+    }
+    var tparts = List<Str>.new()
+    tparts.push(staging.move)
+    tparts.push(st_next_uuid())
+    var temporary = hp_join(tparts)
+    var err_w = st_find_err_code(temporary.clone(), "write")
+    if err_w != "" {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", st_make_errno(err_w, err_w + ": write failed"))
+        var out = JsVal.of_object()
+        out.set_str("err", attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+        return out
+    }
+    var cloned = st_clone_js_data(data.share())
+    var sha = sha256_data_hex(data.share())
+    var blen = st_data_byte_len(data)
+    attachment_local_vfs_put_file(temporary.clone(), cloned, MODE_FILE_PRIVATE)
+    var ok = JsVal.of_object()
+    ok.set_str("path", JsVal.of_str(temporary))
+    ok.set_str("boundary", JsVal.of_str(boundary))
+    ok.set_str("sha256", JsVal.of_str(sha))
+    ok.set_str("bytes", JsVal.of_int(blen))
+    return ok
+}
+
+/// Publish one immutable content-addressed object (`publishImmutableObject`).
+pub fn publish_immutable_object(root Str, target Str, data JsVal, sha256 Str) JsVal {
+    var staged = st_stage_bytes(root.clone(), data)
+    if staged.has_own(JsKey.str("err")) {
+        return promise_reject(st_gp(staged, "err"))
+    }
+    var spath = st_gp(staged.share(), "path").as_str()
+    var bnd = st_gp(staged.share(), "boundary").as_str()
+    var got_sha = st_gp(staged, "sha256").as_str()
+    if got_sha != sha256 {
+        var _rm = attachment_local_vfs_rm_file(spath)
+        return promise_reject(attachment_error_create(
+            "Attachment bytes do not match their publication digest.",
+            "ATTACHMENT_CORRUPT",
+            JsVal.of_undefined(),
+        ))
+    }
+    return st_publish_staged_object(root, target, spath, bnd, got_sha)
+}
+
+/// Publish another durable hard-link name for an existing immutable object (`publishImmutableAlias`).
+pub fn publish_immutable_alias(root Str, source Str, target Str, sha256 Str) JsVal {
+    var norm_src = hp_resolve(source)
+    var norm_dst = hp_resolve(target)
+    var parent = hp_dirname(norm_dst.clone())
+    var root_abs = hp_resolve(root)
+    var home_dir = hp_dirname(hp_dirname(root_abs.clone()))
+    var home_res = st_ensure_durable_home(home_dir)
+    if home_res.has_own(JsKey.str("err")) {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", st_gp(home_res, "err"))
+        return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+    }
+    var boundary = st_gp(home_res, "home").as_str()
+    var err_d = st_ensure_durable_directory(parent.clone(), boundary)
+    if err_d.tag() != TAG_UNDEFINED {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err_d)
+        return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+    }
+    var err_link = st_find_err_code(norm_dst.clone(), "link")
+    if err_link != "" {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", st_make_errno(err_link, err_link + ": alias link failed"))
+        return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+    }
+    var existing_idx = st_find_str(_st_file_paths, norm_dst.clone())
+    if existing_idx >= 0 {
+        var existing_digest = sha256_data_hex(_st_file_data.get(existing_idx).share())
+        if existing_digest != sha256 {
+            return promise_reject(attachment_error_create(
+                "Stored attachment failed integrity verification.",
+                "ATTACHMENT_CORRUPT",
+                JsVal.of_undefined(),
+            ))
+        }
+    } else {
+        var src_idx = st_find_str(_st_file_paths, norm_src.clone())
+        if src_idx < 0 {
+            var opts = JsVal.of_object()
+            opts.set_str("cause", st_make_errno("ENOENT", "ENOENT: source object missing: " + norm_src))
+            return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+        }
+        var src_data = st_clone_js_data(_st_file_data.get(src_idx).share())
+        attachment_local_vfs_put_file(norm_dst.clone(), src_data, MODE_FILE_READONLY)
+    }
+    var tidx = st_find_str(_st_file_paths, norm_dst)
+    if tidx >= 0 { _st_file_modes.set(tidx, MODE_FILE_READONLY) }
+    var level = parent
+    var guard = 0
+    while level != root_abs && guard < 64 {
+        var err_s = st_sync_directory(level.clone())
+        if err_s.tag() != TAG_UNDEFINED {
+            var opts = JsVal.of_object()
+            opts.set_str("cause", err_s)
+            return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+        }
+        var next_level = hp_dirname(level.clone())
+        if next_level == level { break }
+        level = next_level
+        guard = guard + 1
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn st_drain_async_iter(st JsVal, step_val JsVal) JsVal {
+    var iter = st_gp(st.share(), "iter")
+    var signal = st_gp(st.share(), "signal")
+    var abort_err = st_throw_if_aborted_flag(signal.share())
+    if abort_err.tag() != TAG_UNDEFINED {
+        var _rm = attachment_local_vfs_rm_file(st_gp(st, "temporary").as_str())
+        return promise_reject(abort_err)
+    }
+    var done = st_is_truthy(st_gp(step_val.share(), "done"))
+    if done {
+        var buf = st_gp(st.share(), "buf")
+        var sha = sha256_bytes_hex(st_extract_bytes(buf.share()))
+        var blen = buf.arr_len()
+        var temp = st_gp(st.share(), "temporary").as_str()
+        attachment_local_vfs_put_file(temp.clone(), buf, MODE_FILE_PRIVATE)
+        var target_for = st_gp(st.share(), "targetFor")
+        var caught = ""
+        var target_v = JsVal.of_undefined()
+        try {
+            var targs = List<JsVal>.new()
+            targs.push(JsVal.of_str(sha.clone()))
+            targs.push(JsVal.of_int(blen))
+            target_v = proxy_apply(target_for, JsVal.of_undefined(), targs)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            var _rm = attachment_local_vfs_rm_file(temp)
+            return promise_reject(take_thrown_val(caught))
+        }
+        var root = st_gp(st.share(), "root").as_str()
+        var bnd = st_gp(st, "boundary").as_str()
+        var pub_p = st_publish_staged_object(root, target_v.as_str(), temp, bnd, sha.clone())
+        var rst = JsVal.of_object()
+        rst.set_str("sha256", JsVal.of_str(sha))
+        rst.set_str("bytes", JsVal.of_int(blen))
+        return promise_then(pub_p, st_mk_cb("stream_pub_done", rst), JsVal.of_undefined())
+    }
+    var chunk = st_gp(step_val, "value")
+    var cbytes = st_extract_bytes(chunk)
+    var buf = st_gp(st.share(), "buf")
+    var i = 0
+    while i < cbytes.len() {
+        buf.arr_push(JsVal.of_int(cbytes.get(i)))
+        i = i + 1
+    }
+    return st_next_chunk(st)
+}
+
+fn st_next_chunk(st JsVal) JsVal {
+    var iter = st_gp(st.share(), "iter")
+    var next_fn = st_gp(iter.share(), "next")
+    var caught = ""
+    var np = JsVal.of_undefined()
+    try {
+        np = st_call_0(next_fn, iter)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        var ev = take_thrown_val(caught)
+        var _rm = attachment_local_vfs_rm_file(st_gp(st.share(), "temporary").as_str())
+        var sig = st_gp(st, "signal")
+        if is_attachment_error(ev.share()) || (!is_nullable(sig) && st_is_truthy(st_gp(sig, "aborted"))) {
+            return promise_reject(ev)
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", ev)
+        return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+    }
+    return promise_then(
+        promise_resolve(np),
+        st_mk_cb("stream_step", st.share()),
+        st_mk_cb("stream_err", st),
+    )
+}
+
+/// Publish one immutable content-addressed object from an async iterable (`publishImmutableObjectStream`).
+pub fn publish_immutable_object_stream(root Str, data JsVal, target_for JsVal, signal JsVal) JsVal {
+    var root_abs = hp_resolve(root.clone())
+    var tmp_parts = List<Str>.new()
+    tmp_parts.push(root_abs.clone())
+    tmp_parts.push("tmp")
+    var staging = hp_join(tmp_parts)
+    var home_dir = hp_dirname(hp_dirname(root_abs))
+    var home_res = st_ensure_durable_home(home_dir)
+    if home_res.has_own(JsKey.str("err")) {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", st_gp(home_res, "err"))
+        return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+    }
+    var boundary = st_gp(home_res, "home").as_str()
+    var err_d = st_ensure_durable_directory(staging.clone(), boundary.clone())
+    if err_d.tag() != TAG_UNDEFINED {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err_d)
+        return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+    }
+    var tparts = List<Str>.new()
+    tparts.push(staging.move)
+    tparts.push(st_next_uuid())
+    var temporary = hp_join(tparts)
+    attachment_local_vfs_put_file(temporary.clone(), JsVal.of_array(), MODE_FILE_PRIVATE)
+
+    var iter = JsVal.of_undefined()
+    var iter_fn = proxy_get(data.share(), JsKey.sym(sym_async_iterator()), data.share())
+    if iter_fn.tag() != TAG_UNDEFINED {
+        iter = st_call_0(iter_fn, data)
+    } else {
+        iter = data
+    }
+    var sst = JsVal.of_object()
+    sst.set_str("root", JsVal.of_str(root))
+    sst.set_str("temporary", JsVal.of_str(temporary))
+    sst.set_str("boundary", JsVal.of_str(boundary))
+    sst.set_str("targetFor", target_for)
+    sst.set_str("signal", signal)
+    sst.set_str("iter", iter)
+    sst.set_str("buf", JsVal.of_array())
+    return st_next_chunk(sst)
+}
+
+fn st_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "after_detect" {
+        var detected = args.get(0).share()
+        var declared = st_gp(st.share(), "declaredMediaType").as_str()
+        if st_gp(detected.share(), "mediaType").as_str() != declared {
+            return promise_reject(attachment_error_create(
+                "Declared image type does not match its bytes.",
+                "IMAGE_TYPE_MISMATCH",
+                JsVal.of_undefined(),
+            ))
+        }
+        var data = st_gp(st.share(), "data")
+        var policy = st_gp(st.share(), "policy")
+        var norm_p = normalize_image(data, detected.share(), policy)
+        var ast = JsVal.of_object()
+        ast.set_str("detected", detected)
+        ast.set_str("name", st_gp(st, "name"))
+        return promise_then(norm_p, st_mk_cb("after_normalize", ast), JsVal.of_undefined())
+    }
+    if op == "after_normalize" {
+        var normalized = args.get(0).share()
+        var detected = st_gp(st.share(), "detected")
+        var name_v = st_gp(st, "name")
+        var ndata = st_gp(normalized.share(), "data")
+        var sha = sha256_data_hex(ndata.share())
+        var nw = st_gp(normalized.share(), "width").as_int()
+        var nh = st_gp(normalized.share(), "height").as_int()
+        var dw = st_gp(detected.share(), "width").as_int()
+        var dh = st_gp(detected, "height").as_int()
+
+        var ref_obj = JsVal.of_object()
+        ref_obj.set_str("attachmentId", JsVal.of_str(attachment_id("sha256:" + sha)))
+        ref_obj.set_str("mediaType", st_gp(normalized, "mediaType"))
+        ref_obj.set_str("width", JsVal.of_int(nw))
+        ref_obj.set_str("height", JsVal.of_int(nh))
+        ref_obj.set_str("bytes", JsVal.of_int(st_data_byte_len(ndata.share())))
+        var disp = st_display_name(name_v)
+        if disp.tag() != TAG_UNDEFINED {
+            ref_obj.set_str("name", disp)
+        }
+        if dw != nw || dh != nh {
+            var od = JsVal.of_object()
+            od.set_str("width", JsVal.of_int(dw))
+            od.set_str("height", JsVal.of_int(dh))
+            ref_obj.set_str("originalDimensions", od)
+        }
+        var out = JsVal.of_object()
+        out.set_str("data", ndata)
+        out.set_str("ref", ref_obj)
+        return out
+    }
+    if op == "return_ref" {
+        return st_gp(st, "ref")
+    }
+    if op == "after_prepare_save" {
+        var prepared = args.get(0).share()
+        var root = st_gp(st, "root").as_str()
+        return commit_prepared_image_file(root, prepared)
+    }
+    if op == "after_read_probe" {
+        var meta = args.get(0).share()
+        var ref_val = st_gp(st.share(), "ref")
+        var data = st_gp(st.share(), "data")
+        var signal = st_gp(st, "signal")
+        var abort_err = st_throw_if_aborted_flag(signal)
+        if abort_err.tag() != TAG_UNDEFINED {
+            return promise_reject(abort_err)
+        }
+        var bad = false
+        if st_gp(meta.share(), "mediaType").as_str() != st_gp(ref_val.share(), "mediaType").as_str() { bad = true }
+        if st_data_byte_len(data.share()) != st_gp(ref_val.share(), "bytes").as_int() { bad = true }
+        if st_gp(meta.share(), "width").as_int() != st_gp(ref_val.share(), "width").as_int() { bad = true }
+        if st_gp(meta, "height").as_int() != st_gp(ref_val.share(), "height").as_int() { bad = true }
+        if bad {
+            return promise_reject(attachment_error_create(
+                "Stored attachment metadata does not match its reference.",
+                "ATTACHMENT_CORRUPT",
+                JsVal.of_undefined(),
+            ))
+        }
+        var out = JsVal.of_object()
+        out.set_str("ref", ref_val)
+        out.set_str("data", data)
+        return out
+    }
+    if op == "stream_step" {
+        var sv = args.get(0).share()
+        return st_drain_async_iter(st, sv)
+    }
+    if op == "stream_err" {
+        var ev = args.get(0).share()
+        var _rm = attachment_local_vfs_rm_file(st_gp(st.share(), "temporary").as_str())
+        var sig = st_gp(st, "signal")
+        if is_attachment_error(ev.share()) || (!is_nullable(sig) && st_is_truthy(st_gp(sig, "aborted"))) {
+            return promise_reject(ev)
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", ev)
+        return promise_reject(attachment_error_create("Unable to persist attachment.", "ATTACHMENT_WRITE_FAILED", opts))
+    }
+    if op == "stream_pub_done" {
+        var out = JsVal.of_object()
+        out.set_str("sha256", st_gp(st.share(), "sha256"))
+        out.set_str("bytes", st_gp(st, "bytes"))
+        return out
+    }
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type StoreCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return st_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StoreCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn st_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = StoreCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Decode, normalize, and verify one submitted image without touching storage (`prepareImageFile`).
+pub fn prepare_image_file(input JsVal, limits JsVal, policy JsVal) JsVal {
+    var data = st_gp(input.share(), "data")
+    var blen = st_data_byte_len(data.share())
+    var max_bytes = st_gp(limits.share(), "maxImageBytes").as_int()
+    if blen > max_bytes {
+        return promise_reject(attachment_error_create(
+            "Image exceeds the configured byte limit.",
+            "IMAGE_TOO_LARGE",
+            JsVal.of_undefined(),
+        ))
+    }
+    if blen == 0 {
+        return promise_reject(attachment_error_create(
+            "Image is empty.",
+            "INVALID_IMAGE",
+            JsVal.of_undefined(),
+        ))
+    }
+    var det_limits = JsVal.of_object()
+    det_limits.set_str("maxPixels", st_gp(limits.share(), "maxImagePixels"))
+    det_limits.set_str("maxDimension", st_gp(limits, "maxImageDimension"))
+    var det_p = detect_image(data.share(), det_limits)
+    var dst = JsVal.of_object()
+    dst.set_str("data", data)
+    dst.set_str("declaredMediaType", st_gp(input.share(), "mediaType"))
+    dst.set_str("policy", policy)
+    dst.set_str("name", st_gp(input, "name"))
+    return promise_then(det_p, st_mk_cb("after_detect", dst), JsVal.of_undefined())
+}
+
+/// Run the full admission policy for one image without touching storage (`validateImageFile`).
+pub fn validate_image_file(input JsVal, limits JsVal, policy JsVal) JsVal {
+    return promise_then(
+        prepare_image_file(input, limits, policy),
+        st_mk_cb("noop", JsVal.of_object()),
+        JsVal.of_undefined(),
+    )
+}
+
+/// Publish one already verified normalized image (`commitPreparedImageFile`).
+pub fn commit_prepared_image_file(root Str, prepared JsVal) JsVal {
+    var normalized = st_gp(prepared.share(), "data")
+    var ref_val = st_gp(prepared, "ref")
+    var sha = st_ensure_reference(ref_val.share())
+    if sha == "" {
+        return promise_reject(st_invalid_ref_err())
+    }
+    var got_sha = sha256_data_hex(normalized.share())
+    var got_len = st_data_byte_len(normalized.share())
+    if got_sha != sha || got_len != st_gp(ref_val.share(), "bytes").as_int() {
+        return promise_reject(attachment_error_create(
+            "Prepared attachment bytes do not match their reference.",
+            "ATTACHMENT_CORRUPT",
+            JsVal.of_undefined(),
+        ))
+    }
+    var target_v = normalized_image_path(root.clone(), ref_val.share())
+    if target_v.tag() != TAG_STR {
+        return promise_reject(target_v)
+    }
+    var pub_p = publish_immutable_object(root, target_v.as_str(), normalized, sha)
+    var rst = JsVal.of_object()
+    rst.set_str("ref", ref_val)
+    return promise_then(pub_p, st_mk_cb("return_ref", rst), JsVal.of_undefined())
+}
+
+/// Decode, normalize, and publish one image (`saveImageFile`).
+pub fn save_image_file(root Str, input JsVal, limits JsVal, policy JsVal) JsVal {
+    var prep_p = prepare_image_file(input, limits, policy)
+    var ast = JsVal.of_object()
+    ast.set_str("root", JsVal.of_str(root))
+    return promise_then(prep_p, st_mk_cb("after_prepare_save", ast), JsVal.of_undefined())
+}
+
+/// Read and verify one content-addressed image (`readImageFile`).
+pub fn read_image_file(root Str, ref_val JsVal, signal JsVal) JsVal {
+    var abort0 = st_throw_if_aborted_flag(signal.share())
+    if abort0.tag() != TAG_UNDEFINED {
+        return promise_reject(abort0)
+    }
+    var sha = st_ensure_reference(ref_val.share())
+    if sha == "" {
+        return promise_reject(st_invalid_ref_err())
+    }
+    var path_v = normalized_image_path(root, ref_val.share())
+    if path_v.tag() != TAG_STR {
+        return promise_reject(path_v)
+    }
+    var read_res = vfs_read_file_raw(path_v.as_str())
+    var abort1 = st_throw_if_aborted_flag(signal.share())
+    if abort1.tag() != TAG_UNDEFINED {
+        return promise_reject(abort1)
+    }
+    if !st_is_vfs_ok(read_res.share()) {
+        var code_v = st_gp(read_res.share(), "code")
+        if code_v.tag() == TAG_STR && code_v.as_str() == "ENOENT" {
+            return promise_reject(attachment_error_create(
+                "Attachment object is missing.",
+                "ATTACHMENT_NOT_FOUND",
+                JsVal.of_undefined(),
+            ))
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", read_res)
+        return promise_reject(attachment_error_create(
+            "Unable to read image attachment.",
+            "ATTACHMENT_READ_FAILED",
+            opts,
+        ))
+    }
+    var data = st_gp(read_res, "data")
+    if sha256_data_hex(data.share()) != sha {
+        return promise_reject(attachment_error_create(
+            "Stored attachment failed integrity verification.",
+            "ATTACHMENT_CORRUPT",
+            JsVal.of_undefined(),
+        ))
+    }
+    var probe_p = probe_image(data.share())
+    var pst = JsVal.of_object()
+    pst.set_str("ref", ref_val)
+    pst.set_str("data", data)
+    pst.set_str("signal", signal)
+    return promise_then(probe_p, st_mk_cb("after_read_probe", pst), JsVal.of_undefined())
+}

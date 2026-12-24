@@ -1,0 +1,427 @@
+// Pure Auto `@deepseek-ai/dsh-attachment-local` deterministic request images mirrored from
+// `packages/attachment/attachment-local/src/request-image.ts`
+// (blob 74d4934b2faad1b7262ac5bee30e538eac0342d7) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Node `node:crypto` SHA-256 uses the exact FIPS 180-4 implementation from `store.at`.
+// Cache filesystem I/O uses the pure-Auto durable VFS host seam from `store.at`
+// (zero native bindings, documented in `request-image.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_attachment.index.attachment_error_create
+use dsh_attachment.index.image_variant_id
+use encoding.WEBP_ENCODING_EFFORT
+use encoding.encode_first_within_limit
+use encoding.encoding_ladder
+use encoding.image_encoding_qualities
+use encoding.is_exhausted_encoding
+use home_paths.index.hp_join
+use image.detect_image
+use image.encoded_alpha_is_compatible
+use image.probe_image
+use sharp.require_sharp
+use store.sha256_str_hex
+use store.st_data_byte_len
+use store.vfs_read_file_raw
+use store.vfs_write_cached
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+/// Transform version included in every cache and upload-index identity.
+pub const REQUEST_IMAGE_TRANSFORM_VERSION Str = "request-image-v6"
+
+fn ri_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ri_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn ri_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn ri_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ri_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ri_is_positive_safe_int(v JsVal) bool {
+    if v.tag() == TAG_INT {
+        return v.as_int() > 0
+    }
+    return false
+}
+
+fn ri_validate_target(target JsVal) JsVal {
+    if !ri_is_positive_safe_int(ri_gp(target.share(), "width")) {
+        return attachment_error_create("Image request width must be a positive integer.", "INVALID_ATTACHMENT_REF", JsVal.of_undefined())
+    }
+    if !ri_is_positive_safe_int(ri_gp(target.share(), "height")) {
+        return attachment_error_create("Image request height must be a positive integer.", "INVALID_ATTACHMENT_REF", JsVal.of_undefined())
+    }
+    if !ri_is_positive_safe_int(ri_gp(target, "maxBytes")) {
+        return attachment_error_create("Image request maxBytes must be a positive integer.", "INVALID_ATTACHMENT_REF", JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+fn ri_json_escape(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var ch = s.slice(i, i + 1).to(Str)
+        var cp = s.char_at(i).to_codepoint()
+        if ch == "\"" {
+            out = out + "\\\""
+        } else if ch == "\\" {
+            out = out + "\\\\"
+        } else if cp == 10 {
+            out = out + "\\n"
+        } else if cp == 13 {
+            out = out + "\\r"
+        } else if cp == 9 {
+            out = out + "\\t"
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ri_int_array_json(arr JsVal) Str {
+    var out = "["
+    var i = 0
+    while i < arr.arr_len() {
+        if i > 0 { out = out + "," }
+        out = out + arr.arr_get(i).as_int().to(Str)
+        i = i + 1
+    }
+    return out + "]"
+}
+
+fn ri_descriptor(attachment JsVal, target JsVal) Str {
+    var id_s = ri_gp(attachment, "attachmentId").as_str()
+    var tw = ri_gp(target.share(), "width").as_int()
+    var th = ri_gp(target.share(), "height").as_int()
+    var mb = ri_gp(target, "maxBytes").as_int()
+    var qs_json = ri_int_array_json(image_encoding_qualities())
+    return "{\"transformVersion\":\"" + REQUEST_IMAGE_TRANSFORM_VERSION + "\",\"attachmentId\":\"" + ri_json_escape(id_s) + "\",\"targetWidth\":" + tw.to(Str) + ",\"targetHeight\":" + th.to(Str) + ",\"encodedByteBudget\":" + mb.to(Str) + ",\"encoding\":{\"webpQualities\":" + qs_json.clone() + ",\"webpEffort\":" + WEBP_ENCODING_EFFORT.to(Str) + ",\"jpegQualities\":" + qs_json + ",\"order\":[\"alpha:webp\",\"opaque:jpeg\"],\"colourspace\":\"srgb\"}}"
+}
+
+/// Complete deterministic identity for one attachment and route-chosen request target (`requestImageVariantId`).
+pub fn request_image_variant_id(attachment JsVal, target JsVal) Str {
+    var desc = ri_descriptor(attachment, target)
+    return image_variant_id("sha256:" + sha256_str_hex(desc))
+}
+
+/// Cache file path matching upstream `join(root, 'request-images', hash.slice(0, 2), hash)`.
+pub fn request_image_cache_path(root Str, hash Str) Str {
+    var parts = List<Str>.new()
+    parts.push(root.clone())
+    parts.push("request-images")
+    parts.push(hash.slice(0, 2).to(Str))
+    parts.push(hash.clone())
+    return hp_join(parts)
+}
+
+fn ri_check_abort(signal JsVal) JsVal {
+    if is_nullable(signal) { return JsVal.of_undefined() }
+    var ab = ri_gp(signal.share(), "aborted")
+    if !ri_is_truthy(ab) { return JsVal.of_undefined() }
+    var fn_v = ri_gp(signal.share(), "throwIfAborted")
+    if fn_v.tag() != TAG_UNDEFINED {
+        var caught = ""
+        try {
+            var _r = ri_call_0(fn_v, signal.share())
+        } catch m {
+            caught = m
+        }
+        if caught != "" { return take_thrown_val(caught) }
+    }
+    var reason = ri_gp(signal, "reason")
+    if reason.tag() != TAG_UNDEFINED { return reason }
+    return new_error_with_stack("The operation was aborted.", "")
+}
+
+fn ri_build_result(variant_id Str, ref_val JsVal, version JsVal) JsVal {
+    var data = ri_gp(version.share(), "data")
+    var out = JsVal.of_object()
+    out.set_str("variantId", JsVal.of_str(variant_id))
+    out.set_str("attachment", ref_val)
+    out.set_str("data", data.share())
+    out.set_str("mediaType", ri_gp(version.share(), "mediaType"))
+    out.set_str("bytes", JsVal.of_int(st_data_byte_len(data)))
+    out.set_str("width", ri_gp(version.share(), "width"))
+    out.set_str("height", ri_gp(version.share(), "height"))
+    out.set_str("depth", JsVal.of_str("uchar"))
+    out.set_str("space", JsVal.of_str("srgb"))
+    out.set_str("hasAlpha", ri_gp(version, "hasAlpha"))
+    return out
+}
+
+fn ri_source_pipeline(attachment JsVal) JsVal {
+    var sharp_fn = require_sharp()
+    var sopts = JsVal.of_object()
+    sopts.set_str("failOn", JsVal.of_str("error"))
+    sopts.set_str("limitInputPixels", JsVal.of_bool(false))
+    var pipe0 = ri_call_2(sharp_fn, JsVal.of_undefined(), ri_gp(attachment, "data"), sopts)
+    var cs_fn = ri_gp(pipe0.share(), "toColourspace")
+    return ri_call_1(cs_fn, pipe0, JsVal.of_str("srgb"))
+}
+
+fn ri_resize_pipeline(attachment JsVal, target JsVal) JsVal {
+    var ref_val = ri_gp(attachment.share(), "ref")
+    var by_width = ri_gp(ref_val.share(), "width").as_int() >= ri_gp(ref_val, "height").as_int()
+    var pipe = ri_source_pipeline(attachment)
+    var ropts = JsVal.of_object()
+    if by_width {
+        ropts.set_str("width", ri_gp(target, "width"))
+    } else {
+        ropts.set_str("height", ri_gp(target, "height"))
+    }
+    ropts.set_str("withoutEnlargement", JsVal.of_bool(true))
+    var rf = ri_gp(pipe.share(), "resize")
+    return ri_call_1(rf, pipe, ropts)
+}
+
+fn ri_create_request_image(attachment JsVal, target JsVal, has_alpha bool) JsVal {
+    var ref_val = ri_gp(attachment.share(), "ref")
+    var data = ri_gp(attachment.share(), "data")
+    var tw = ri_gp(target.share(), "width").as_int()
+    var th = ri_gp(target.share(), "height").as_int()
+    var mb = ri_gp(target.share(), "maxBytes").as_int()
+    var sw = ri_gp(ref_val.share(), "width").as_int()
+    var sh = ri_gp(ref_val.share(), "height").as_int()
+    if tw >= sw && th >= sh && st_data_byte_len(data.share()) <= mb {
+        var pass = JsVal.of_object()
+        pass.set_str("data", data)
+        pass.set_str("mediaType", ri_gp(ref_val, "mediaType"))
+        pass.set_str("width", JsVal.of_int(sw))
+        pass.set_str("height", JsVal.of_int(sh))
+        pass.set_str("__passthrough", JsVal.of_bool(true))
+        return promise_resolve(pass)
+    }
+    var pipe = ri_resize_pipeline(attachment, target)
+    var ladder = encoding_ladder(pipe, has_alpha)
+    var ep = encode_first_within_limit(ladder, mb)
+    return promise_then(ep, ri_mk_cb("unwrap_encoded", JsVal.of_object()), JsVal.of_undefined())
+}
+
+fn ri_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "unwrap_encoded" {
+        var res = args.get(0).share()
+        if is_exhausted_encoding(res.share()) {
+            return ri_gp(res, "smallest")
+        }
+        return res
+    }
+    if op == "after_source_probe" {
+        var source = args.get(0).share()
+        var root = ri_gp(st.share(), "root").as_str()
+        var attachment = ri_gp(st.share(), "attachment")
+        var target = ri_gp(st.share(), "target")
+        var signal = ri_gp(st, "signal")
+        var ref_val = ri_gp(attachment.share(), "ref")
+        var variant_id = request_image_variant_id(ref_val.share(), target.share())
+        var hash = variant_id.slice(7, variant_id.len()).to(Str)
+        var cpath = request_image_cache_path(root, hash)
+        var src_alpha = ri_is_truthy(ri_gp(source, "hasAlpha"))
+
+        var cst = JsVal.of_object()
+        cst.set_str("variantId", JsVal.of_str(variant_id))
+        cst.set_str("attachment", attachment)
+        cst.set_str("target", target)
+        cst.set_str("signal", signal)
+        cst.set_str("cachePath", JsVal.of_str(cpath.clone()))
+        cst.set_str("sourceAlpha", JsVal.of_bool(src_alpha))
+
+        var read_res = vfs_read_file_raw(cpath)
+        var is_ok = read_res.tag() == TAG_OBJECT && ri_is_truthy(ri_gp(read_res.share(), "__vfs_ok"))
+        if !is_ok {
+            var code_v = ri_gp(read_res, "code")
+            if code_v.tag() != TAG_STR || code_v.as_str() != "ENOENT" {
+                var abort_err = ri_check_abort(ri_gp(cst.share(), "signal"))
+                if abort_err.tag() != TAG_UNDEFINED { return promise_reject(abort_err) }
+            }
+            return ri_create_and_finish(cst, JsVal.of_undefined())
+        }
+        var cdata = ri_gp(read_res, "data")
+        var pst = JsVal.of_object()
+        pst.set_str("ctx", cst)
+        pst.set_str("cdata", cdata.share())
+        var pp = probe_image(cdata)
+        return promise_then(pp, ri_mk_cb("after_cache_probe", pst.share()), ri_mk_cb("cache_miss_err", pst))
+    }
+    if op == "after_cache_probe" {
+        var detected = args.get(0).share()
+        var ctx = ri_gp(st.share(), "ctx")
+        var cdata = ri_gp(st, "cdata")
+        var target = ri_gp(ctx.share(), "target")
+        var src_alpha = ri_gp(ctx.share(), "sourceAlpha")
+        var valid = true
+        if ri_gp(detected.share(), "depth").as_str() != "uchar" { valid = false }
+        if ri_gp(detected.share(), "space").as_str() != "srgb" { valid = false }
+        if ri_gp(detected.share(), "width").as_int() > ri_gp(target.share(), "width").as_int() { valid = false }
+        if ri_gp(detected.share(), "height").as_int() > ri_gp(target, "height").as_int() { valid = false }
+        if !encoded_alpha_is_compatible(src_alpha, detected.share()) { valid = false }
+        if !valid {
+            return ri_create_and_finish(ctx, JsVal.of_undefined())
+        }
+        var cached = JsVal.of_object()
+        cached.set_str("data", cdata)
+        cached.set_str("mediaType", ri_gp(detected.share(), "mediaType"))
+        cached.set_str("width", ri_gp(detected.share(), "width"))
+        cached.set_str("height", ri_gp(detected.share(), "height"))
+        cached.set_str("hasAlpha", ri_gp(detected, "hasAlpha"))
+        return ri_create_and_finish(ctx, cached)
+    }
+    if op == "cache_miss_err" {
+        var ctx = ri_gp(st, "ctx")
+        var abort_err = ri_check_abort(ri_gp(ctx.share(), "signal"))
+        if abort_err.tag() != TAG_UNDEFINED { return promise_reject(abort_err) }
+        return ri_create_and_finish(ctx, JsVal.of_undefined())
+    }
+    if op == "after_create" {
+        var created = args.get(0).share()
+        var is_pass = ri_is_truthy(ri_gp(created.share(), "__passthrough"))
+        if is_pass {
+            var ver = JsVal.of_object()
+            ver.set_str("data", ri_gp(created.share(), "data"))
+            ver.set_str("mediaType", ri_gp(created.share(), "mediaType"))
+            ver.set_str("width", ri_gp(created.share(), "width"))
+            ver.set_str("height", ri_gp(created, "height"))
+            ver.set_str("hasAlpha", ri_gp(st.share(), "sourceAlpha"))
+            return ri_finalize(st, ver, false)
+        }
+        var det_p = detect_image(ri_gp(created.share(), "data"), JsVal.of_undefined())
+        var vst = JsVal.of_object()
+        vst.set_str("ctx", st)
+        vst.set_str("created", created)
+        return promise_then(det_p, ri_mk_cb("after_verify", vst), JsVal.of_undefined())
+    }
+    if op == "after_verify" {
+        var detected = args.get(0).share()
+        var ctx = ri_gp(st.share(), "ctx")
+        var created = ri_gp(st, "created")
+        var src_alpha = ri_gp(ctx.share(), "sourceAlpha")
+        var bad = false
+        if ri_gp(detected.share(), "depth").as_str() != "uchar" { bad = true }
+        if ri_gp(detected.share(), "space").as_str() != "srgb" { bad = true }
+        if ri_gp(detected.share(), "width").as_int() != ri_gp(created.share(), "width").as_int() { bad = true }
+        if ri_gp(detected.share(), "height").as_int() != ri_gp(created.share(), "height").as_int() { bad = true }
+        if ri_gp(detected.share(), "mediaType").as_str() != ri_gp(created.share(), "mediaType").as_str() { bad = true }
+        if !encoded_alpha_is_compatible(src_alpha, detected.share()) { bad = true }
+        if bad {
+            return promise_reject(attachment_error_create(
+                "Encoded model-request image does not match its verified 8-bit sRGB metadata.",
+                "ATTACHMENT_WRITE_FAILED",
+                JsVal.of_undefined(),
+            ))
+        }
+        var ver = JsVal.of_object()
+        ver.set_str("data", ri_gp(created.share(), "data"))
+        ver.set_str("mediaType", ri_gp(created.share(), "mediaType"))
+        ver.set_str("width", ri_gp(created.share(), "width"))
+        ver.set_str("height", ri_gp(created, "height"))
+        ver.set_str("hasAlpha", ri_gp(detected, "hasAlpha"))
+        return ri_finalize(ctx, ver, true)
+    }
+    if op == "return_result" {
+        return st
+    }
+    return JsVal.of_undefined()
+}
+
+fn ri_finalize(ctx JsVal, version JsVal, should_write bool) JsVal {
+    var abort_err = ri_check_abort(ri_gp(ctx.share(), "signal"))
+    if abort_err.tag() != TAG_UNDEFINED {
+        return promise_reject(abort_err)
+    }
+    var variant_id = ri_gp(ctx.share(), "variantId").as_str()
+    var ref_val = ri_gp(ri_gp(ctx.share(), "attachment"), "ref")
+    var result = ri_build_result(variant_id, ref_val, version.share())
+    if should_write {
+        var cpath = ri_gp(ctx, "cachePath").as_str()
+        var wp = vfs_write_cached(cpath, ri_gp(version, "data"))
+        return promise_then(wp, ri_mk_cb("return_result", result), JsVal.of_undefined())
+    }
+    return promise_resolve(result)
+}
+
+fn ri_create_and_finish(ctx JsVal, cached JsVal) JsVal {
+    if cached.tag() != TAG_UNDEFINED {
+        return ri_finalize(ctx, cached, false)
+    }
+    var att = ri_gp(ctx.share(), "attachment")
+    var target = ri_gp(ctx.share(), "target")
+    var src_alpha = ri_is_truthy(ri_gp(ctx.share(), "sourceAlpha"))
+    var cp = ri_create_request_image(att, target, src_alpha)
+    return promise_then(cp, ri_mk_cb("after_create", ctx), JsVal.of_undefined())
+}
+
+type ReqImgCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ri_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ReqImgCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ri_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = ReqImgCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Generate or reuse one request image below the local attachment cache root (`readRequestImageFile`).
+pub fn read_request_image_file(root Str, attachment JsVal, target JsVal, signal JsVal) JsVal {
+    var abort0 = ri_check_abort(signal.share())
+    if abort0.tag() != TAG_UNDEFINED {
+        return promise_reject(abort0)
+    }
+    var val_err = ri_validate_target(target.share())
+    if val_err.tag() != TAG_UNDEFINED {
+        return promise_reject(val_err)
+    }
+    var probe_p = probe_image(ri_gp(attachment.share(), "data"))
+    var st = JsVal.of_object()
+    st.set_str("root", JsVal.of_str(root))
+    st.set_str("attachment", attachment)
+    st.set_str("target", target)
+    st.set_str("signal", signal)
+    return promise_then(probe_p, ri_mk_cb("after_source_probe", st), JsVal.of_undefined())
+}

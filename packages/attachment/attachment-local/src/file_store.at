@@ -1,0 +1,518 @@
+// Pure Auto `@deepseek-ai/dsh-attachment-local` verbatim file store mirrored from
+// `packages/attachment/attachment-local/src/file-store.ts`
+// (blob cf4c56edb10329daff8716f6ed9c8f65cc4c57b9) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Filesystem streaming uses the pure-Auto durable VFS host seam from `store.at`
+// (zero native bindings, documented in `file-store.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use dsh_attachment.index.attachment_error_create
+use dsh_attachment.index.attachment_id
+use home_paths.index.hp_join
+use store.publish_immutable_alias
+use store.publish_immutable_object
+use store.publish_immutable_object_stream
+use store.sha256_bytes_hex
+use store.sha256_data_hex
+use store.st_data_byte_len
+use store.st_extract_bytes
+use store.st_str_to_utf8_bytes
+use store.vfs_read_file_raw
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+const READ_CHUNK_BYTES int = 65536
+
+fn fs_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn fs_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn fs_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn fs_is_hex64(s Str) bool {
+    if s.len() != 64 { return false }
+    var i = 0
+    while i < 64 {
+        var cp = s.char_at(i).to_codepoint()
+        var ok = (cp >= 48 && cp <= 57) || (cp >= 97 && cp <= 102)
+        if !ok { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn fs_ascii_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn fs_strip_trailing_dots_spaces(s Str) Str {
+    var end = s.len()
+    while end > 0 {
+        var cp = s.char_at(end - 1).to_codepoint()
+        if cp == 46 || cp == 32 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    return s.slice(0, end).to(Str)
+}
+
+fn fs_trim_ws(s Str) Str {
+    var start = 0
+    var end = s.len()
+    while start < end {
+        var cp = s.char_at(start).to_codepoint()
+        if cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 || cp == 160 {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        var cp = s.char_at(end - 1).to_codepoint()
+        if cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 || cp == 160 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    return s.slice(start, end).to(Str)
+}
+
+fn fs_is_windows_device_name(name Str) bool {
+    var dot = -1
+    var i = 0
+    while i < name.len() {
+        if name.slice(i, i + 1).to(Str) == "." {
+            dot = i
+            break
+        }
+        i = i + 1
+    }
+    var stem = name
+    if dot >= 0 {
+        stem = name.slice(0, dot).to(Str)
+    }
+    stem = fs_ascii_lower(fs_strip_trailing_dots_spaces(stem))
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" {
+        return true
+    }
+    if stem.len() == 4 {
+        var prefix = stem.slice(0, 3).to(Str)
+        var d = stem.char_at(3).to_codepoint()
+        if (prefix == "com" || prefix == "lpt") && d >= 49 && d <= 57 {
+            return true
+        }
+    }
+    return false
+}
+
+fn fs_utf8_prefix(value Str, max_bytes int) Str {
+    var bytes = 0
+    var out = ""
+    var i = 0
+    var n = value.len()
+    while i < n {
+        var cp = value.char_at(i).to_codepoint()
+        var ch_bytes = 1
+        var step = 1
+        if cp >= 55296 && cp <= 56319 && (i + 1) < n {
+            var next_cp = value.char_at(i + 1).to_codepoint()
+            if next_cp >= 56320 && next_cp <= 57343 {
+                ch_bytes = 4
+                step = 2
+            }
+        } else if cp >= 2048 {
+            ch_bytes = 3
+        } else if cp >= 128 {
+            ch_bytes = 2
+        }
+        if bytes + ch_bytes > max_bytes {
+            break
+        }
+        out = out + value.slice(i, i + step).to(Str)
+        bytes = bytes + ch_bytes
+        i = i + step
+    }
+    return out
+}
+
+/// Sanitize one caller display name into a safe stored leaf name (`fileLeafName`).
+pub fn file_leaf_name(value JsVal) Str {
+    if value.tag() != TAG_STR {
+        return "file"
+    }
+    var raw = value.as_str()
+    var last_sep = -1
+    var i = 0
+    while i < raw.len() {
+        var ch = raw.slice(i, i + 1).to(Str)
+        if ch == "/" || ch == "\\" {
+            last_sep = i
+        }
+        i = i + 1
+    }
+    var leaf = raw.slice(last_sep + 1, raw.len()).to(Str)
+    var filtered = ""
+    var j = 0
+    while j < leaf.len() {
+        var cp = leaf.char_at(j).to_codepoint()
+        var ch = leaf.slice(j, j + 1).to(Str)
+        if cp < 32 || cp == 127 {
+            var _drop = 0
+        } else if ch == "<" || ch == ">" || ch == ":" || ch == "\"" || ch == "|" || ch == "?" || ch == "*" {
+            filtered = filtered + "_"
+        } else {
+            filtered = filtered + ch
+        }
+        j = j + 1
+    }
+    var clean = fs_strip_trailing_dots_spaces(fs_trim_ws(filtered))
+    if fs_is_windows_device_name(clean.clone()) {
+        clean = "_" + clean
+    }
+    clean = fs_strip_trailing_dots_spaces(fs_utf8_prefix(clean, 255))
+    if clean == "" || clean == "." || clean == ".." {
+        return "file"
+    }
+    return clean
+}
+
+fn fs_ensure_file_reference(ref_val JsVal) Str {
+    var id_v = fs_gp(ref_val.share(), "attachmentId")
+    var name_v = fs_gp(ref_val, "name")
+    if id_v.tag() != TAG_STR || name_v.tag() != TAG_STR {
+        return ""
+    }
+    var id_s = id_v.as_str()
+    if id_s.len() != 71 || id_s.slice(0, 7).to(Str) != "sha256:" {
+        return ""
+    }
+    var hex = id_s.slice(7, 71).to(Str)
+    if !fs_is_hex64(hex.clone()) {
+        return ""
+    }
+    var name_s = name_v.as_str()
+    if name_s != file_leaf_name(JsVal.of_str(name_s.clone())) {
+        return ""
+    }
+    return hex
+}
+
+/// Derive the absolute immutable-object path for one stored file (`storedFilePath`).
+pub fn stored_file_path(root Str, ref_val JsVal) JsVal {
+    var sha = fs_ensure_file_reference(ref_val.share())
+    if sha == "" {
+        return attachment_error_create(
+            "File attachment reference is invalid.",
+            "INVALID_ATTACHMENT_REF",
+            JsVal.of_undefined(),
+        )
+    }
+    var parts = List<Str>.new()
+    parts.push(root.clone())
+    parts.push("files")
+    parts.push(sha.slice(0, 2).to(Str))
+    parts.push(sha.move)
+    parts.push(fs_gp(ref_val, "name").as_str())
+    return JsVal.of_str(hp_join(parts))
+}
+
+fn fs_object_path(root Str, sha Str) Str {
+    var parts = List<Str>.new()
+    parts.push(root.clone())
+    parts.push("file-objects")
+    parts.push(sha.slice(0, 2).to(Str))
+    parts.push(sha.clone())
+    return hp_join(parts)
+}
+
+fn fs_check_abort(signal JsVal) JsVal {
+    if is_nullable(signal) {
+        return JsVal.of_undefined()
+    }
+    var ab = fs_gp(signal.share(), "aborted")
+    if !fs_is_truthy(ab) {
+        return JsVal.of_undefined()
+    }
+    var fn_v = fs_gp(signal.share(), "throwIfAborted")
+    if fn_v.tag() != TAG_UNDEFINED {
+        var caught = ""
+        try {
+            var _r = fs_call_0(fn_v, signal.share())
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return take_thrown_val(caught)
+        }
+    }
+    var reason = fs_gp(signal, "reason")
+    if reason.tag() != TAG_UNDEFINED { return reason }
+    return new_error_with_stack("The operation was aborted.", "")
+}
+
+fn fs_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "after_save_obj" {
+        var root = fs_gp(st.share(), "root").as_str()
+        var obj_path = fs_gp(st.share(), "objPath").as_str()
+        var ref_val = fs_gp(st.share(), "ref")
+        var sha = fs_gp(st, "sha").as_str()
+        var alias_p = stored_file_path(root.clone(), ref_val.share())
+        if alias_p.tag() != TAG_STR {
+            return promise_reject(alias_p)
+        }
+        var p = publish_immutable_alias(root, obj_path, alias_p.as_str(), sha)
+        var rst = JsVal.of_object()
+        rst.set_str("ref", ref_val)
+        return promise_then(p, fs_mk_cb("return_ref", rst), JsVal.of_undefined())
+    }
+    if op == "target_for_stream" {
+        var sha = args.get(0).as_str()
+        var root = fs_gp(st, "root").as_str()
+        return JsVal.of_str(fs_object_path(root, sha))
+    }
+    if op == "after_stream_obj" {
+        var stored = args.get(0).share()
+        var sha = fs_gp(stored.share(), "sha256").as_str()
+        var bytes = fs_gp(stored, "bytes").as_int()
+        var root = fs_gp(st.share(), "root").as_str()
+        var name = fs_gp(st.share(), "name").as_str()
+        var sig = fs_gp(st, "signal")
+        var abort_err = fs_check_abort(sig.share())
+        if abort_err.tag() != TAG_UNDEFINED {
+            return promise_reject(abort_err)
+        }
+        var ref_obj = JsVal.of_object()
+        ref_obj.set_str("attachmentId", JsVal.of_str(attachment_id("sha256:" + sha)))
+        ref_obj.set_str("name", JsVal.of_str(name))
+        ref_obj.set_str("bytes", JsVal.of_int(bytes))
+        var alias_p = stored_file_path(root.clone(), ref_obj.share())
+        if alias_p.tag() != TAG_STR {
+            return promise_reject(alias_p)
+        }
+        var p = publish_immutable_alias(root.clone(), fs_object_path(root, sha.clone()), alias_p.as_str(), sha)
+        var rst = JsVal.of_object()
+        rst.set_str("ref", ref_obj)
+        rst.set_str("signal", sig)
+        return promise_then(p, fs_mk_cb("after_stream_alias", rst), JsVal.of_undefined())
+    }
+    if op == "after_stream_alias" {
+        var sig = fs_gp(st.share(), "signal")
+        var abort_err = fs_check_abort(sig)
+        if abort_err.tag() != TAG_UNDEFINED {
+            return promise_reject(abort_err)
+        }
+        return fs_gp(st, "ref")
+    }
+    if op == "return_ref" {
+        return fs_gp(st, "ref")
+    }
+    if op == "return_self" {
+        return st
+    }
+    if op == "read_stream_next" {
+        var sig = fs_gp(st.share(), "signal")
+        var abort_err = fs_check_abort(sig.share())
+        if abort_err.tag() != TAG_UNDEFINED {
+            return promise_reject(abort_err)
+        }
+        var done = fs_is_truthy(fs_gp(st.share(), "done"))
+        if done {
+            var res = JsVal.of_object()
+            res.set_str("value", JsVal.of_undefined())
+            res.set_str("done", JsVal.of_bool(true))
+            return promise_resolve(res)
+        }
+        var opened = fs_is_truthy(fs_gp(st.share(), "opened"))
+        if !opened {
+            st.set_str("opened", JsVal.of_bool(true))
+            var ref_val = fs_gp(st.share(), "ref")
+            var sha = fs_ensure_file_reference(ref_val.share())
+            if sha == "" {
+                st.set_str("done", JsVal.of_bool(true))
+                return promise_reject(attachment_error_create(
+                    "File attachment reference is invalid.",
+                    "INVALID_ATTACHMENT_REF",
+                    JsVal.of_undefined(),
+                ))
+            }
+            var root = fs_gp(st.share(), "root").as_str()
+            var path_v = stored_file_path(root, ref_val)
+            if path_v.tag() != TAG_STR {
+                st.set_str("done", JsVal.of_bool(true))
+                return promise_reject(path_v)
+            }
+            var read_res = vfs_read_file_raw(path_v.as_str())
+            var is_ok = read_res.tag() == TAG_OBJECT && fs_is_truthy(fs_gp(read_res.share(), "__vfs_ok"))
+            if !is_ok {
+                st.set_str("done", JsVal.of_bool(true))
+                var code_v = fs_gp(read_res.share(), "code")
+                if code_v.tag() == TAG_STR && code_v.as_str() == "ENOENT" {
+                    return promise_reject(attachment_error_create(
+                        "File attachment object is missing.",
+                        "ATTACHMENT_NOT_FOUND",
+                        JsVal.of_undefined(),
+                    ))
+                }
+                var opts = JsVal.of_object()
+                opts.set_str("cause", read_res)
+                return promise_reject(attachment_error_create(
+                    "Unable to read file attachment.",
+                    "ATTACHMENT_READ_FAILED",
+                    opts,
+                ))
+            }
+            var bytes_list = st_extract_bytes(fs_gp(read_res, "data"))
+            var arr = JsVal.of_array()
+            var i = 0
+            while i < bytes_list.len() {
+                arr.arr_push(JsVal.of_int(bytes_list.get(i)))
+                i = i + 1
+            }
+            st.set_str("bytes", arr)
+            st.set_str("offset", JsVal.of_int(0))
+            st.set_str("expectedSha", JsVal.of_str(sha))
+        }
+        var bytes = fs_gp(st.share(), "bytes")
+        var offset = fs_gp(st.share(), "offset").as_int()
+        var total = bytes.arr_len()
+        if offset < total {
+            var end = offset + READ_CHUNK_BYTES
+            if end > total { end = total }
+            var chunk = JsVal.of_array()
+            var i = offset
+            while i < end {
+                chunk.arr_push(bytes.arr_get(i))
+                i = i + 1
+            }
+            st.set_str("offset", JsVal.of_int(end))
+            var res = JsVal.of_object()
+            res.set_str("value", chunk)
+            res.set_str("done", JsVal.of_bool(false))
+            return promise_resolve(res)
+        }
+        st.set_str("done", JsVal.of_bool(true))
+        var ref_val = fs_gp(st.share(), "ref")
+        var expected_sha = fs_gp(st, "expectedSha").as_str()
+        var expected_bytes = fs_gp(ref_val, "bytes").as_int()
+        var got_sha = sha256_bytes_hex(st_extract_bytes(bytes))
+        if total != expected_bytes || got_sha != expected_sha {
+            return promise_reject(attachment_error_create(
+                "Stored file attachment failed integrity verification.",
+                "ATTACHMENT_CORRUPT",
+                JsVal.of_undefined(),
+            ))
+        }
+        var done_res = JsVal.of_object()
+        done_res.set_str("value", JsVal.of_undefined())
+        done_res.set_str("done", JsVal.of_bool(true))
+        return promise_resolve(done_res)
+    }
+    return JsVal.of_undefined()
+}
+
+type FileStoreCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return fs_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FileStoreCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn fs_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = FileStoreCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Commit one file byte-for-byte below a versioned attachment root (`saveFileVerbatim`).
+pub fn save_file_verbatim(root Str, input JsVal) JsVal {
+    var data = fs_gp(input.share(), "data")
+    var sha = sha256_data_hex(data.share())
+    var name = file_leaf_name(fs_gp(input, "name"))
+    var blen = st_data_byte_len(data.share())
+    var ref_obj = JsVal.of_object()
+    ref_obj.set_str("attachmentId", JsVal.of_str(attachment_id("sha256:" + sha)))
+    ref_obj.set_str("name", JsVal.of_str(name))
+    ref_obj.set_str("bytes", JsVal.of_int(blen))
+    var obj_path = fs_object_path(root.clone(), sha.clone())
+    var pub_p = publish_immutable_object(root.clone(), obj_path.clone(), data, sha.clone())
+    var ast = JsVal.of_object()
+    ast.set_str("root", JsVal.of_str(root))
+    ast.set_str("objPath", JsVal.of_str(obj_path))
+    ast.set_str("ref", ref_obj)
+    ast.set_str("sha", JsVal.of_str(sha))
+    return promise_then(pub_p, fs_mk_cb("after_save_obj", ast), JsVal.of_undefined())
+}
+
+/// Commit one file byte-for-byte from bounded chunks (`saveFileStreamVerbatim`).
+pub fn save_file_stream_verbatim(root Str, input JsVal) JsVal {
+    var name = file_leaf_name(fs_gp(input.share(), "name"))
+    var data = fs_gp(input.share(), "data")
+    var sig = fs_gp(input, "signal")
+    var tst = JsVal.of_object()
+    tst.set_str("root", JsVal.of_str(root.clone()))
+    var pub_p = publish_immutable_object_stream(root.clone(), data, fs_mk_cb("target_for_stream", tst), sig.share())
+    var ast = JsVal.of_object()
+    ast.set_str("root", JsVal.of_str(root))
+    ast.set_str("name", JsVal.of_str(name))
+    ast.set_str("signal", sig)
+    return promise_then(pub_p, fs_mk_cb("after_stream_obj", ast), JsVal.of_undefined())
+}
+
+/// Read one stored file in bounded chunks and verify byte count and digest (`readFileStreamVerbatim`).
+pub fn read_file_stream_verbatim(root Str, ref_val JsVal, signal JsVal) JsVal {
+    var iter_st = JsVal.of_object()
+    iter_st.set_str("root", JsVal.of_str(root))
+    iter_st.set_str("ref", ref_val)
+    iter_st.set_str("signal", signal)
+    iter_st.set_str("opened", JsVal.of_bool(false))
+    iter_st.set_str("done", JsVal.of_bool(false))
+    var iter = JsVal.of_object()
+    iter.set_str("next", fs_mk_cb("read_stream_next", iter_st))
+    var _si = define_property(iter.share(), JsKey.sym(sym_async_iterator()), fs_mk_cb("return_self", iter.share()))
+    return iter
+}
