@@ -43,13 +43,13 @@ async function case1(): Promise<void> {
     c_401: e401.code,
     c_402: e402.code,
     c_429: e429.code,
-    d_429: e429.providerRetryAfterMs,
-    id_429: e429.requestId,
+    d_429: e429.failure.providerRetryAfterMs,
+    id_429: e429.failure.requestId,
     c_ctx: eCtx.code,
     c_400: e400.code,
     c_over: eOver.code,
     c_418: e418.code,
-    s_418: e418.status,
+    s_418: e418.failure.status,
   })
   console.log(`CASE_PASS|${id}`)
 }
