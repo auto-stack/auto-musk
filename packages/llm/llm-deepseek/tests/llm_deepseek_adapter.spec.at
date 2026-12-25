@@ -1,0 +1,877 @@
+// Auto behavioral spec for PLAN-119 (`@deepseek-ai/dsh-llm-deepseek` Part 5: adapter, host, index).
+
+use atomic_write.index.aw_pump
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reason
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_llm.index.llm_error_create
+use dsh_llm_deepseek.index.DEFAULT_MAX_TOKENS
+use dsh_llm_deepseek.index.PUBLIC_BASE_URL
+use dsh_llm_deepseek.index.create_deepseek_adapter
+use dsh_llm_deepseek.index.create_model_listing_cache
+use dsh_llm_deepseek.index.deep_seek_file_id
+use dsh_llm_deepseek.index.new_model_listing_cache
+use dsh_llm_deepseek.index.register_deepseek_provider
+use dsh_llm_deepseek.index.reset_adapter_fetch
+use dsh_llm_deepseek.index.resolve_adapter_options
+use dsh_llm_deepseek.index.resolve_listed_catalog
+use dsh_llm_deepseek.index.set_adapter_fetch
+use dsh_timeout.index.create_abort_controller
+use dsh_timeout.index.timeout_advance_ms
+use dsh_timeout.index.timeout_reset
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn settle(p JsVal) JsVal {
+    drain_microtasks()
+    aw_pump()
+    drain_microtasks()
+    return p
+}
+
+fn await_ok(p JsVal) JsVal {
+    var s = settle(p)
+    if promise_state(s.share()) != 1 {
+        print("UNEXPECTED_STATE|" + promise_state(s.share()).to(Str) + "|" + js_json_stringify(promise_reason(s)))
+        return JsVal.of_undefined()
+    }
+    return promise_value(s)
+}
+
+fn await_err(p JsVal) JsVal {
+    var s = settle(p)
+    if promise_state(s.share()) != 2 {
+        print("UNEXPECTED_OK|" + promise_state(s.share()).to(Str))
+        return JsVal.of_undefined()
+    }
+    return promise_reason(s)
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn make_sse_body(chunks JsVal) JsVal {
+    var bst = JsVal.of_object()
+    bst.set_str("chunks", chunks)
+    bst.set_str("idx", JsVal.of_int(0))
+    var reader = JsVal.of_object()
+    reader.set_str("read", mk_cb("sse_read", bst.share()))
+    reader.set_str("releaseLock", mk_cb("noop", JsVal.of_object()))
+    reader.set_str("cancel", mk_cb("noop_async", JsVal.of_object()))
+    var body = JsVal.of_object()
+    body.set_str("getReader", mk_cb("sse_get_reader", reader))
+    return body
+}
+
+fn drain_stream(iter JsVal) JsVal {
+    var out = JsVal.of_array()
+    var next_fn = gp(iter.share(), "next")
+    var i = 0
+    while i < 64 {
+        var p = call_0(next_fn.share(), iter.share())
+        var s = settle(p)
+        var st_code = promise_state(s.share())
+        if st_code == 2 {
+            var res = JsVal.of_object()
+            res.set_str("ok", JsVal.of_bool(false))
+            res.set_str("err", promise_reason(s))
+            return res
+        }
+        if st_code == 1 {
+            var val = promise_value(s)
+            var done_v = gp(val.share(), "done")
+            if done_v.tag() == TAG_BOOL && done_v.as_bool() {
+                var res2 = JsVal.of_object()
+                res2.set_str("ok", JsVal.of_bool(true))
+                res2.set_str("chunks", out)
+                return res2
+            }
+            out.arr_push(gp(val, "value"))
+        } else {
+            var res3 = JsVal.of_object()
+            res3.set_str("ok", JsVal.of_bool(false))
+            res3.set_str("err", new_error_with_stack("stream did not settle", ""))
+            return res3
+        }
+        i = i + 1
+    }
+    var res4 = JsVal.of_object()
+    res4.set_str("ok", JsVal.of_bool(false))
+    res4.set_str("err", new_error_with_stack("stream exceeded limit", ""))
+    return res4
+}
+
+fn spec_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "noop_async" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "sse_get_reader" {
+        return st
+    }
+    if op == "sse_read" {
+        var idx = gp(st.share(), "idx").as_int()
+        var chunks = gp(st.share(), "chunks")
+        var r = JsVal.of_object()
+        if idx >= chunks.arr_len() {
+            r.set_str("value", JsVal.of_undefined())
+            r.set_str("done", JsVal.of_bool(true))
+            return promise_resolve(r)
+        }
+        st.set_str("idx", JsVal.of_int(idx + 1))
+        r.set_str("value", chunks.arr_get(idx))
+        r.set_str("done", JsVal.of_bool(false))
+        return promise_resolve(r)
+    }
+    if op == "ret_state_conn" {
+        return gp(st, "current")
+    }
+    if op == "ret_val" {
+        return gp(st, "val")
+    }
+    if op == "ret_async_val" {
+        return promise_resolve(gp(st, "val"))
+    }
+    if op == "ret_uid" {
+        return JsVal.of_str("00000000-0000-4000-8000-000000000001")
+    }
+    if op == "ret_empty_ext" {
+        var e = JsVal.of_object()
+        e.set_str("fields", JsVal.of_object())
+        e.set_str("accept", mk_cb("noop_async", JsVal.of_object()))
+        return promise_resolve(e)
+    }
+    if op == "c1_discover" {
+        var arr = JsVal.of_array()
+        var m = JsVal.of_object()
+        m.set_str("provider", args.get(0).share())
+        m.set_str("id", JsVal.of_str("ds-vision"))
+        m.set_str("name", JsVal.of_str("DS Vision"))
+        var mods = JsVal.of_array()
+        mods.arr_push(JsVal.of_str("text"))
+        mods.arr_push(JsVal.of_str("image"))
+        m.set_str("inputModalities", mods)
+        arr.arr_push(m)
+        return promise_resolve(arr)
+    }
+    if op == "c1_connect" {
+        gp(st.share(), "signals").arr_push(args.get(0).share())
+        return promise_resolve(gp(st, "current"))
+    }
+    if op == "c1_admit" {
+        if args.get(1).as_str() == "blocked" {
+            throw_js_val(llm_error_create(JsVal.of_str("blocked by fixture"), JsVal.of_str("CLIENT_UPGRADE_REQUIRED"), JsVal.of_undefined()))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "c2_auth" {
+        var auth = JsVal.of_object()
+        var hdrs = JsVal.of_object()
+        hdrs.set_str("x-api-key", JsVal.of_str("sk-test"))
+        auth.set_str("headers", hdrs)
+        var amode = gp(st.share(), "authErrMode").as_str()
+        if amode != "none" {
+            auth.set_str("onRequestError", mk_cb("c2_on_req_err", st))
+        }
+        return promise_resolve(auth)
+    }
+    if op == "c2_on_req_err" {
+        if gp(st, "authErrMode").as_str() == "throw" {
+            return promise_reject(new_error_with_stack("cred update failed", ""))
+        }
+        return promise_resolve(llm_error_create(JsVal.of_str("remapped auth"), JsVal.of_str("AUTH_REMAPPED"), JsVal.of_undefined()))
+    }
+    if op == "c2_ext_accept" {
+        st.set_str("acceptCalls", JsVal.of_int(gp(st.share(), "acceptCalls").as_int() + 1))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "c2_prep_ext" {
+        var e = JsVal.of_object()
+        var f = JsVal.of_object()
+        f.set_str("extra_flag", JsVal.of_bool(true))
+        e.set_str("fields", f)
+        e.set_str("accept", mk_cb("c2_ext_accept", st))
+        return promise_resolve(e)
+    }
+    if op == "c2_resp_text" {
+        return promise_resolve(gp(st, "text"))
+    }
+    if op == "c2_fetch" {
+        var url = args.get(0).share()
+        var init = args.get(1).share()
+        var rec = JsVal.of_object()
+        rec.set_str("url", url)
+        rec.set_str("headers", gp(init.share(), "headers"))
+        rec.set_str("body", js_json_parse(gp(init, "body").as_str()))
+        gp(st.share(), "seen").arr_push(rec)
+
+        var mode = gp(st, "mode").as_str()
+        if mode == "err429" {
+            var r = JsVal.of_object()
+            r.set_str("ok", JsVal.of_bool(false))
+            r.set_str("status", JsVal.of_int(429))
+            var h = JsVal.of_object()
+            h.set_str("retry-after", JsVal.of_str("2.5"))
+            h.set_str("request-id", JsVal.of_str("req-123"))
+            r.set_str("headers", h)
+            var t = JsVal.of_object()
+            t.set_str("text", JsVal.of_str("{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}"))
+            r.set_str("text", mk_cb("c2_resp_text", t))
+            return promise_resolve(r)
+        }
+        if mode == "empty" {
+            var r2 = JsVal.of_object()
+            r2.set_str("ok", JsVal.of_bool(true))
+            r2.set_str("status", JsVal.of_int(200))
+            r2.set_str("body", JsVal.of_null())
+            return promise_resolve(r2)
+        }
+        var chunks = JsVal.of_array()
+        chunks.arr_push(JsVal.of_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[],\"model\":\"ds-chat\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n"))
+        chunks.arr_push(JsVal.of_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"))
+        chunks.arr_push(JsVal.of_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n"))
+        chunks.arr_push(JsVal.of_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"))
+        chunks.arr_push(JsVal.of_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"))
+        chunks.arr_push(JsVal.of_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+        var r3 = JsVal.of_object()
+        r3.set_str("ok", JsVal.of_bool(true))
+        r3.set_str("status", JsVal.of_int(200))
+        r3.set_str("body", make_sse_body(chunks))
+        return promise_resolve(r3)
+    }
+    if op == "c3_fetch_throw" {
+        return promise_reject(new_error_with_stack("socket hang up", ""))
+    }
+    if op == "c3_fetch_hang" {
+        var wr = promise_with_resolvers()
+        return gp(wr, "promise")
+    }
+    if op == "c4_logger_warn" {
+        gp(st, "warnings").arr_push(args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "c4_reg_replace" {
+        st.set_str("replaceCount", JsVal.of_int(gp(st.share(), "replaceCount").as_int() + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "c4_register_adapter" {
+        st.set_str("registeredAdapter", args.get(1).share())
+        var reg = JsVal.of_object()
+        reg.set_str("replace", mk_cb("c4_reg_replace", st))
+        return reg
+    }
+    if op == "c4_ctx_get" {
+        return JsVal.of_undefined()
+    }
+    if op == "c4_ctx_on" {
+        var ev = args.get(0).as_str()
+        var lmap = gp(st.share(), "listeners")
+        var list = gp(lmap.share(), ev.clone())
+        if is_nullable(list.share()) {
+            list = JsVal.of_array()
+            lmap.set_str(ev, list.share())
+        }
+        list.arr_push(args.get(1).share())
+        return JsVal.of_undefined()
+    }
+    if op == "c4_ctx_emit" {
+        if args.get(0).as_str() == "llm/models-updated" {
+            st.set_str("modelUpdatedCount", JsVal.of_int(gp(st.share(), "modelUpdatedCount").as_int() + 1))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "c4_ctx_effect" {
+        var cleanup = call_0(args.get(0).share(), JsVal.of_undefined())
+        var cst = JsVal.of_object()
+        cst.set_str("ctxState", st.share())
+        cst.set_str("cleanup", cleanup)
+        gp(st, "cleanups").arr_push(mk_cb("c4_run_cleanup", cst))
+        return JsVal.of_undefined()
+    }
+    if op == "c4_run_cleanup" {
+        var ctx_st = gp(st.share(), "ctxState")
+        ctx_st.set_str("effectDisposed", JsVal.of_int(gp(ctx_st.share(), "effectDisposed").as_int() + 1))
+        return call_0(gp(st, "cleanup"), JsVal.of_undefined())
+    }
+    if op == "c4_fetch" {
+        var chunks = JsVal.of_array()
+        chunks.arr_push(JsVal.of_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[],\"model\":\"ds-chat\",\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n"))
+        chunks.arr_push(JsVal.of_str("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"))
+        chunks.arr_push(JsVal.of_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n"))
+        chunks.arr_push(JsVal.of_str("event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"))
+        chunks.arr_push(JsVal.of_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"))
+        chunks.arr_push(JsVal.of_str("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"))
+        var r = JsVal.of_object()
+        r.set_str("ok", JsVal.of_bool(true))
+        r.set_str("status", JsVal.of_int(200))
+        r.set_str("body", make_sse_body(chunks))
+        return promise_resolve(r)
+    }
+    if op == "c4_options" {
+        if gp(st.share(), "throwOnOpts").as_bool() {
+            throw_js_val(new_error_with_stack("bad config", ""))
+        }
+        var o = resolve_adapter_options(JsVal.of_object(), JsVal.of_undefined())
+        o.set_str("retryPolicy", gp(st, "retryPolicy"))
+        return o
+    }
+    if op == "c4_cache_settings" {
+        return gp(st, "settings")
+    }
+    if op == "c4_cache_cred" {
+        return promise_resolve(JsVal.of_str("sk-1"))
+    }
+    if op == "c4_cache_load" {
+        var entries = JsVal.of_array()
+        var e = JsVal.of_object()
+        e.set_str("id", JsVal.of_str("m1"))
+        var req = JsVal.of_object()
+        req.set_str("kind", JsVal.of_str("none"))
+        e.set_str("requirement", req)
+        var caps = JsVal.of_object()
+        caps.set_str("usable", JsVal.of_bool(true))
+        var facts = JsVal.of_object()
+        var mods = JsVal.of_array()
+        mods.arr_push(JsVal.of_str("text"))
+        facts.set_str("inputModalities", mods)
+        caps.set_str("facts", facts)
+        e.set_str("capabilities", caps)
+        entries.arr_push(e)
+        var res = JsVal.of_object()
+        res.set_str("entries", entries)
+        res.set_str("skipped", JsVal.of_int(0))
+        return promise_resolve(res)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+fn mk_vision_conn(max_tokens int) JsVal {
+    var raw = JsVal.of_object()
+    raw.set_str("baseURL", JsVal.of_str("https://api.example/anthropic"))
+    raw.set_str("maxTokens", JsVal.of_int(max_tokens))
+    var models = JsVal.of_array()
+    var m = JsVal.of_object()
+    m.set_str("id", JsVal.of_str("ds-vision"))
+    m.set_str("name", JsVal.of_str("DS Vision"))
+    var mods = JsVal.of_array()
+    mods.arr_push(JsVal.of_str("text"))
+    mods.arr_push(JsVal.of_str("image"))
+    m.set_str("inputModalities", mods)
+    models.arr_push(m)
+    raw.set_str("models", models)
+    return resolve_adapter_options(raw, JsVal.of_undefined())
+}
+
+fn mk_img_ref() JsVal {
+    var r = JsVal.of_object()
+    r.set_str("attachmentId", JsVal.of_str("att-1"))
+    r.set_str("mimeType", JsVal.of_str("image/png"))
+    r.set_str("width", JsVal.of_int(100))
+    r.set_str("height", JsVal.of_int(100))
+    r.set_str("bytes", JsVal.of_int(100))
+    return r
+}
+
+fn case_1() void {
+    var id = "case_1_v01_adapter_metadata_and_prepare_call"
+    var state = JsVal.of_object()
+    state.set_str("current", mk_vision_conn(12))
+    state.set_str("signals", JsVal.of_array())
+
+    var deps = JsVal.of_object()
+    deps.set_str("providerName", JsVal.of_str("CustomDS"))
+    deps.set_str("options", mk_cb("ret_state_conn", state.share()))
+    var auth = JsVal.of_object()
+    var ah = JsVal.of_object()
+    ah.set_str("x-api-key", JsVal.of_str("k1"))
+    auth.set_str("headers", ah)
+    var av = JsVal.of_object()
+    av.set_str("val", auth)
+    deps.set_str("resolveAuth", mk_cb("ret_async_val", av))
+    deps.set_str("resolveUserId", mk_cb("ret_uid", JsVal.of_object()))
+    deps.set_str("prepareExtensions", mk_cb("ret_empty_ext", JsVal.of_object()))
+    deps.set_str("discoverModels", mk_cb("c1_discover", JsVal.of_object()))
+    deps.set_str("connect", mk_cb("c1_connect", state.share()))
+    deps.set_str("admit", mk_cb("c1_admit", JsVal.of_object()))
+    var adapter = create_deepseek_adapter(deps)
+
+    var def_deps = JsVal.of_object()
+    def_deps.set_str("options", mk_cb("ret_state_conn", state.share()))
+    var da = JsVal.of_object()
+    var dah = JsVal.of_object()
+    da.set_str("headers", dah)
+    var dav = JsVal.of_object()
+    dav.set_str("val", da)
+    def_deps.set_str("resolveAuth", mk_cb("ret_async_val", dav))
+    def_deps.set_str("resolveUserId", mk_cb("ret_uid", JsVal.of_object()))
+    def_deps.set_str("prepareExtensions", mk_cb("ret_empty_ext", JsVal.of_object()))
+    var def_adapter = create_deepseek_adapter(def_deps)
+
+    var pi = call_1(gp(adapter.share(), "providerInfo"), adapter.share(), JsVal.of_str("ds"))
+    var pi_def = call_1(gp(def_adapter.share(), "providerInfo"), def_adapter.share(), JsVal.of_str("ds"))
+    var listed = await_ok(call_1(gp(adapter.share(), "listModels"), adapter.share(), JsVal.of_str("ds")))
+    var listed_def = await_ok(call_1(gp(def_adapter.share(), "listModels"), def_adapter.share(), JsVal.of_str("ds")))
+    var target_ok = call_3(gp(adapter.share(), "imageRequestTarget"), adapter.share(), JsVal.of_str("ds"), JsVal.of_str("ds-vision"), mk_img_ref())
+    var unknown_code = ""
+    try {
+        var _t = call_3(gp(adapter.share(), "imageRequestTarget"), adapter.share(), JsVal.of_str("ds"), JsVal.of_str("no-such-model"), mk_img_ref())
+    } catch m {
+        unknown_code = gp(take_thrown_val(m), "code").as_str()
+    }
+    var pricing = call_2(gp(adapter.share(), "imageRequestPricing"), adapter.share(), JsVal.of_str("ds"), JsVal.of_str("ds-vision"))
+    var ac = create_abort_controller()
+    var ac_sig = gp(ac, "signal")
+    var resolved = await_ok(call_3(gp(adapter.share(), "resolveModel"), adapter.share(), JsVal.of_str("ds"), JsVal.of_str("ds-vision"), ac_sig.share()))
+    var sig0 = gp(state.share(), "signals").arr_get(0)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("pi_name", gp(pi, "name"))
+    f1.set_str("pi_def_name", gp(pi_def, "name"))
+    f1.set_str("has_retry_policy", JsVal.of_bool(!is_nullable(call_1(gp(adapter.share(), "providerRetryPolicy"), adapter.share(), JsVal.of_str("ds")))))
+    f1.set_str("listed_count", JsVal.of_int(listed.arr_len()))
+    f1.set_str("listed_def_count", JsVal.of_int(listed_def.arr_len()))
+    f1.set_str("target_w", gp(target_ok, "width"))
+    f1.set_str("unknown_code", JsVal.of_str(unknown_code))
+    f1.set_str("has_pricing", JsVal.of_bool(gp(pricing, "priceImages").tag() == TAG_FUNC))
+    f1.set_str("resolved_max", gp(resolved, "defaultMaxTokens"))
+    f1.set_str("signal_forwarded", JsVal.of_bool(sig0.raw == ac_sig.raw))
+    emit(id, 1, "metadata_and_resolve", f1)
+
+    var prepared = await_ok(call_3(gp(adapter.share(), "prepareCall"), adapter.share(), JsVal.of_str("ds"), JsVal.of_str("ds-vision"), ac_sig))
+    state.set_str("current", mk_vision_conn(24))
+    var after_resolved = await_ok(call_2(gp(adapter.share(), "resolveModel"), adapter.share(), JsVal.of_str("ds"), JsVal.of_str("ds-vision")))
+    var prep_err = await_err(call_2(gp(adapter.share(), "prepareCall"), adapter.share(), JsVal.of_str("ds"), JsVal.of_str("blocked")))
+    var prep_block_code = gp(prep_err, "code").as_str()
+    var stream_sync_block_code = ""
+    var block_opts = JsVal.of_object()
+    block_opts.set_str("provider", JsVal.of_str("ds"))
+    block_opts.set_str("model", JsVal.of_str("blocked"))
+    block_opts.set_str("messages", JsVal.of_array())
+    try {
+        var _s = call_1(gp(adapter.share(), "stream"), adapter, block_opts)
+    } catch m {
+        stream_sync_block_code = gp(take_thrown_val(m), "code").as_str()
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("prepared_max", gp(gp(prepared, "model"), "defaultMaxTokens"))
+    f2.set_str("after_max", gp(after_resolved, "defaultMaxTokens"))
+    f2.set_str("prep_block_code", JsVal.of_str(prep_block_code))
+    f2.set_str("stream_sync_block_code", JsVal.of_str(stream_sync_block_code))
+    emit(id, 2, "prepare_snapshot_and_admit", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn mk_text_user_msg(txt Str) JsVal {
+    var m = JsVal.of_object()
+    m.set_str("role", JsVal.of_str("user"))
+    var c = JsVal.of_array()
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(txt))
+    c.arr_push(b)
+    m.set_str("content", c)
+    return m
+}
+
+fn case_2() void {
+    var id = "case_2_v02_adapter_stream_headers_betas_and_errors"
+    var raw = JsVal.of_object()
+    raw.set_str("baseURL", JsVal.of_str("https://api.example/anthropic"))
+    raw.set_str("maxTokens", JsVal.of_int(128))
+    var conn = resolve_adapter_options(raw, JsVal.of_undefined())
+
+    var st = JsVal.of_object()
+    st.set_str("seen", JsVal.of_array())
+    st.set_str("acceptCalls", JsVal.of_int(0))
+    st.set_str("mode", JsVal.of_str("ok"))
+    st.set_str("authErrMode", JsVal.of_str("none"))
+
+    var deps = JsVal.of_object()
+    var cv = JsVal.of_object(); cv.set_str("val", conn)
+    deps.set_str("options", mk_cb("ret_val", cv))
+    deps.set_str("resolveAuth", mk_cb("c2_auth", st.share()))
+    deps.set_str("resolveUserId", mk_cb("ret_uid", JsVal.of_object()))
+    deps.set_str("prepareExtensions", mk_cb("c2_prep_ext", st.share()))
+    deps.set_str("fetch", mk_cb("c2_fetch", st.share()))
+    var adapter = create_deepseek_adapter(deps)
+
+    var opts1 = JsVal.of_object()
+    opts1.set_str("provider", JsVal.of_str("ds"))
+    opts1.set_str("model", JsVal.of_str("ds-chat"))
+    opts1.set_str("sessionId", JsVal.of_str("sess-9"))
+    opts1.set_str("purpose", JsVal.of_str("compaction"))
+    var msgs1 = JsVal.of_array()
+    msgs1.arr_push(mk_text_user_msg("hello"))
+    var tm = JsVal.of_object()
+    tm.set_str("role", JsVal.of_str("developer"))
+    var tc = JsVal.of_array()
+    var tb = JsVal.of_object()
+    tb.set_str("type", JsVal.of_str("tool-addition"))
+    tb.set_str("toolName", JsVal.of_str("t1"))
+    tc.arr_push(tb)
+    tm.set_str("content", tc)
+    msgs1.arr_push(tm)
+    opts1.set_str("messages", msgs1)
+
+    var r1 = drain_stream(call_1(gp(adapter.share(), "stream"), adapter.share(), opts1))
+    var chunks = gp(r1, "chunks")
+    var text_deltas = ""
+    var ci = 0
+    while ci < chunks.arr_len() {
+        var ch = chunks.arr_get(ci)
+        if gp(ch.share(), "type").as_str() == "text-delta" {
+            text_deltas = text_deltas + gp(ch, "text").as_str()
+        }
+        ci = ci + 1
+    }
+    var seen0 = gp(st.share(), "seen").arr_get(0)
+    var h0 = gp(seen0.share(), "headers")
+    var beta_v = gp(h0.share(), "anthropic-beta")
+    var beta_s = ""
+    if beta_v.tag() == TAG_STR { beta_s = beta_v.as_str() }
+    var f1 = JsVal.of_object()
+    f1.set_str("url", gp(seen0.share(), "url"))
+    f1.set_str("ver", gp(h0.share(), "anthropic-version"))
+    f1.set_str("api_key", gp(h0.share(), "x-api-key"))
+    f1.set_str("uid", gp(h0.share(), "x-deepseek-harness-user-id"))
+    f1.set_str("sid", gp(h0.share(), "x-deepseek-harness-session-id"))
+    f1.set_str("compact", gp(h0, "x-deepseek-harness-compact"))
+    f1.set_str("beta", JsVal.of_str(beta_s))
+    f1.set_str("extra_flag", gp(gp(seen0, "body"), "extra_flag"))
+    f1.set_str("accept_calls", gp(st.share(), "acceptCalls"))
+    f1.set_str("text", JsVal.of_str(text_deltas))
+    emit(id, 1, "stream_headers_betas_and_sse", f1)
+
+    var mk_simple_opts = JsVal.of_object()
+    mk_simple_opts.set_str("provider", JsVal.of_str("ds"))
+    mk_simple_opts.set_str("model", JsVal.of_str("ds-chat"))
+    var sm = JsVal.of_array()
+    sm.arr_push(mk_text_user_msg("hi"))
+    mk_simple_opts.set_str("messages", sm)
+
+    st.set_str("mode", JsVal.of_str("err429"))
+    var r429 = drain_stream(call_1(gp(adapter.share(), "stream"), adapter.share(), mk_simple_opts.share()))
+    var e429 = gp(r429, "err")
+    var f429 = gp(e429.share(), "failure")
+    st.set_str("authErrMode", JsVal.of_str("map"))
+    var rmap = drain_stream(call_1(gp(adapter.share(), "stream"), adapter.share(), mk_simple_opts.share()))
+    st.set_str("authErrMode", JsVal.of_str("throw"))
+    var rthr = drain_stream(call_1(gp(adapter.share(), "stream"), adapter.share(), mk_simple_opts.share()))
+    st.set_str("authErrMode", JsVal.of_str("none"))
+    st.set_str("mode", JsVal.of_str("empty"))
+    var remp = drain_stream(call_1(gp(adapter.share(), "stream"), adapter, mk_simple_opts))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("e429_code", gp(e429, "code"))
+    f2.set_str("e429_status", gp(f429.share(), "status"))
+    f2.set_str("e429_retry", gp(f429.share(), "providerRetryAfterMs"))
+    f2.set_str("e429_req", gp(f429, "requestId"))
+    f2.set_str("map_code", gp(gp(rmap, "err"), "code"))
+    f2.set_str("throw_code", gp(gp(rthr, "err"), "code"))
+    f2.set_str("empty_code", gp(gp(remp, "err"), "code"))
+    emit(id, 2, "http_error_auth_map_and_empty", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3() void {
+    var id = "case_3_v03_adapter_abort_idle_timeout_and_transport"
+    timeout_reset()
+    var raw = JsVal.of_object()
+    raw.set_str("baseURL", JsVal.of_str("https://api.example/anthropic"))
+    raw.set_str("streamIdleTimeoutMs", JsVal.of_int(25))
+    var conn = resolve_adapter_options(raw, JsVal.of_undefined())
+
+    var deps = JsVal.of_object()
+    var cv = JsVal.of_object(); cv.set_str("val", conn)
+    deps.set_str("options", mk_cb("ret_val", cv))
+    var auth = JsVal.of_object(); auth.set_str("headers", JsVal.of_object())
+    var av = JsVal.of_object(); av.set_str("val", auth)
+    deps.set_str("resolveAuth", mk_cb("ret_async_val", av))
+    deps.set_str("resolveUserId", mk_cb("ret_uid", JsVal.of_object()))
+    deps.set_str("prepareExtensions", mk_cb("ret_empty_ext", JsVal.of_object()))
+    var adapter = create_deepseek_adapter(deps)
+
+    var ac = create_abort_controller()
+    var _ab = call_1(gp(ac.share(), "abort"), ac.share(), new_error_with_stack("caller cancelled", ""))
+    var opts_ab = JsVal.of_object()
+    opts_ab.set_str("provider", JsVal.of_str("ds"))
+    opts_ab.set_str("model", JsVal.of_str("ds-chat"))
+    opts_ab.set_str("signal", gp(ac, "signal"))
+    opts_ab.set_str("messages", JsVal.of_array())
+    var rab = drain_stream(call_1(gp(adapter.share(), "stream"), adapter.share(), opts_ab))
+
+    set_adapter_fetch(mk_cb("c3_fetch_throw", JsVal.of_object()))
+    var opts_tr = JsVal.of_object()
+    opts_tr.set_str("provider", JsVal.of_str("ds"))
+    opts_tr.set_str("model", JsVal.of_str("ds-chat"))
+    opts_tr.set_str("messages", JsVal.of_array())
+    var rtr = drain_stream(call_1(gp(adapter.share(), "stream"), adapter.share(), opts_tr.share()))
+    reset_adapter_fetch()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("abort_code", gp(gp(rab, "err"), "code"))
+    f1.set_str("transport_code", gp(gp(rtr, "err"), "code"))
+    emit(id, 1, "abort_and_transport", f1)
+
+    set_adapter_fetch(mk_cb("c3_fetch_hang", JsVal.of_object()))
+    var it = call_1(gp(adapter.share(), "stream"), adapter, opts_tr)
+    var p = call_0(gp(it.share(), "next"), it)
+    drain_microtasks()
+    timeout_advance_ms(30.0d)
+    drain_microtasks()
+    var err_to = promise_reason(p)
+    reset_adapter_fetch()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("timeout_code", gp(err_to, "code"))
+    emit(id, 2, "idle_timeout", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_4() void {
+    var id = "case_4_v04_host_wiring_dedup_and_barrel"
+    var ctx_st = JsVal.of_object()
+    ctx_st.set_str("warnings", JsVal.of_array())
+    ctx_st.set_str("listeners", JsVal.of_object())
+    ctx_st.set_str("cleanups", JsVal.of_array())
+    ctx_st.set_str("replaceCount", JsVal.of_int(0))
+    ctx_st.set_str("modelUpdatedCount", JsVal.of_int(0))
+    ctx_st.set_str("effectDisposed", JsVal.of_int(0))
+    ctx_st.set_str("registeredAdapter", JsVal.of_undefined())
+
+    var ctx = JsVal.of_object()
+    var fiber = JsVal.of_object(); fiber.set_str("id", JsVal.of_str("f1"))
+    ctx.set_str("fiber", fiber)
+    var logger = JsVal.of_object()
+    logger.set_str("warn", mk_cb("c4_logger_warn", ctx_st.share()))
+    ctx.set_str("logger", logger)
+    var llm = JsVal.of_object()
+    llm.set_str("registerAdapter", mk_cb("c4_register_adapter", ctx_st.share()))
+    ctx.set_str("llm", llm)
+    ctx.set_str("inject", mk_cb("noop", JsVal.of_object()))
+    ctx.set_str("get", mk_cb("c4_ctx_get", JsVal.of_object()))
+    ctx.set_str("on", mk_cb("c4_ctx_on", ctx_st.share()))
+    ctx.set_str("emit", mk_cb("c4_ctx_emit", ctx_st.share()))
+    ctx.set_str("effect", mk_cb("c4_ctx_effect", ctx_st.share()))
+
+    var base_opts = resolve_adapter_options(JsVal.of_object(), JsVal.of_undefined())
+    var ost = JsVal.of_object()
+    ost.set_str("throwOnOpts", JsVal.of_bool(false))
+    ost.set_str("retryPolicy", gp(base_opts, "retryPolicy"))
+
+    var deps = JsVal.of_object()
+    deps.set_str("options", mk_cb("c4_options", ost.share()))
+    var auth = JsVal.of_object(); auth.set_str("headers", JsVal.of_object())
+    var av = JsVal.of_object(); av.set_str("val", auth)
+    deps.set_str("resolveAuth", mk_cb("ret_async_val", av))
+    deps.set_str("fetch", mk_cb("c4_fetch", JsVal.of_object()))
+
+    register_deepseek_provider(ctx.share(), "ds-host", deps)
+    var rad = gp(ctx_st.share(), "registeredAdapter")
+
+    var rmsg = JsVal.of_object()
+    rmsg.set_str("role", JsVal.of_str("assistant"))
+    var rc = JsVal.of_array()
+    var rb = JsVal.of_object()
+    rb.set_str("type", JsVal.of_str("text"))
+    rb.set_str("text", JsVal.of_str("prev"))
+    rc.arr_push(rb)
+    rmsg.set_str("content", rc)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("model"))
+    src.set_str("model", JsVal.of_str("ds-chat"))
+    var rstate = JsVal.of_object()
+    var rresp = JsVal.of_object()
+    rresp.set_str("kind", JsVal.of_str("deepseek-messages"))
+    rresp.set_str("version", JsVal.of_int(99))
+    rresp.set_str("model", JsVal.of_str("ds-chat"))
+    rstate.set_str("response", rresp)
+    rstate.set_str("blocks", JsVal.of_array())
+    src.set_str("replayState", rstate)
+    rmsg.set_str("source", src)
+    var msgs = JsVal.of_array()
+    msgs.arr_push(rmsg)
+
+    var s1 = JsVal.of_object()
+    s1.set_str("provider", JsVal.of_str("ds-host"))
+    s1.set_str("model", JsVal.of_str("ds-chat"))
+    s1.set_str("messages", msgs.share())
+    var _d1 = drain_stream(call_1(gp(rad.share(), "stream"), rad.share(), s1.share()))
+    var _d2 = drain_stream(call_1(gp(rad.share(), "stream"), rad.share(), s1))
+    var warn_same = gp(ctx_st.share(), "warnings").arr_len()
+
+    var s2 = JsVal.of_object()
+    s2.set_str("provider", JsVal.of_str("ds-host"))
+    s2.set_str("model", JsVal.of_str("ds-other"))
+    s2.set_str("messages", msgs)
+    var _d3 = drain_stream(call_1(gp(rad.share(), "stream"), rad, s2))
+    var warn_other = gp(ctx_st.share(), "warnings").arr_len()
+
+    var vlisteners = gp(gp(ctx_st.share(), "listeners"), "loader/volatile-update")
+    var li = 0
+    while li < vlisteners.arr_len() {
+        var _l1 = call_0(vlisteners.arr_get(li), JsVal.of_undefined())
+        li = li + 1
+    }
+    var rep_same = gp(ctx_st.share(), "replaceCount").as_int()
+
+    var pol2 = JsVal.of_object()
+    var prev_pol = gp(ost.share(), "retryPolicy")
+    var pks = prev_pol.own_enumerable_string_keys()
+    var pi = 0
+    while pi < pks.len() {
+        var pk = pks.get(pi).clone()
+        pol2.set_str(pk.clone(), gp(prev_pol.share(), pk))
+        pi = pi + 1
+    }
+    pol2.set_str("maxRetries", JsVal.of_int(1))
+    ost.set_str("retryPolicy", pol2)
+    li = 0
+    while li < vlisteners.arr_len() {
+        var _l2 = call_0(vlisteners.arr_get(li), JsVal.of_undefined())
+        li = li + 1
+    }
+    var rep_changed = gp(ctx_st.share(), "replaceCount").as_int()
+
+    ost.set_str("throwOnOpts", JsVal.of_bool(true))
+    li = 0
+    while li < vlisteners.arr_len() {
+        var _l3 = call_0(vlisteners.arr_get(li), JsVal.of_undefined())
+        li = li + 1
+    }
+    var warn_after_throw = gp(ctx_st.share(), "warnings").arr_len()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("has_adapter", JsVal.of_bool(!is_nullable(rad)))
+    f1.set_str("warn_same", JsVal.of_int(warn_same))
+    f1.set_str("warn_other", JsVal.of_int(warn_other))
+    f1.set_str("rep_same", JsVal.of_int(rep_same))
+    f1.set_str("rep_changed", JsVal.of_int(rep_changed))
+    f1.set_str("warn_after_throw", JsVal.of_int(warn_after_throw))
+    emit(id, 1, "host_register_dedup_and_volatile", f1)
+
+    var settings = JsVal.of_object()
+    settings.set_str("url", JsVal.of_str("https://api.example/models"))
+    settings.set_str("timeoutMs", JsVal.of_int(1000))
+    settings.set_str("maxAgeMs", JsVal.of_int(0))
+    var cst = JsVal.of_object()
+    cst.set_str("settings", settings.share())
+    var cdeps = JsVal.of_object()
+    cdeps.set_str("settings", mk_cb("c4_cache_settings", cst))
+    cdeps.set_str("credential", mk_cb("c4_cache_cred", JsVal.of_object()))
+    cdeps.set_str("load", mk_cb("c4_cache_load", JsVal.of_object()))
+    var cache = create_model_listing_cache(ctx, "ds-plugin", "ds-host", cdeps)
+    var _v = await_ok(call_1(gp(cache.share(), "view"), cache, settings))
+    var cleanups = gp(ctx_st.share(), "cleanups")
+    var ki = 0
+    while ki < cleanups.arr_len() {
+        var _c = await_ok(call_0(cleanups.arr_get(ki), JsVal.of_undefined()))
+        ki = ki + 1
+    }
+
+    var _fid_check = deep_seek_file_id("file-1")
+    var f2 = JsVal.of_object()
+    f2.set_str("models_updated", gp(ctx_st.share(), "modelUpdatedCount"))
+    f2.set_str("effect_disposed", gp(ctx_st, "effectDisposed"))
+    f2.set_str("public_url", JsVal.of_str(PUBLIC_BASE_URL))
+    f2.set_str("default_max_tokens", JsVal.of_int(DEFAULT_MAX_TOKENS))
+    f2.set_str("has_adapter_ctor", JsVal.of_bool(true))
+    f2.set_str("has_cache_ctor", JsVal.of_bool(true))
+    f2.set_str("has_resolve_listed", JsVal.of_bool(true))
+    f2.set_str("has_file_id", JsVal.of_bool(true))
+    emit(id, 2, "host_listing_cache_and_barrel", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+}

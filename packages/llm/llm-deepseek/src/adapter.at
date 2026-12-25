@@ -1,0 +1,1135 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` Messages transport adapter mirrored from
+// `packages/llm/llm-deepseek/src/adapter.ts`
+// (blob a6129f26fd39efc9188f41c4b547326618b94802) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Global `fetch` is abstracted via `dependencies.fetch` or the pure-Auto injectable
+// `set_adapter_fetch` seam (zero native bindings, documented in `adapter.toml` `[gaps]`).
+
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_llm.index.attribution_headers
+use dsh_llm.index.is_llm_error
+use dsh_llm.index.js_llm_adapter_proto
+use dsh_llm.index.llm_error_create
+use dsh_llm.index.llm_error_from_failure
+use dsh_timeout.index.abort_signal_any
+use dsh_timeout.index.create_abort_controller
+use dsh_timeout.index.idle_watchdog
+use dsh_timeout.index.sym_dispose
+use dsh_timeout.index.timeout_of
+use file_store.create_deepseek_file_store
+use images.image_pricing
+use images.inline_images
+use images.prepare_file_ids
+use images.prepare_images
+use messages_api.MESSAGES_FILES_BETA
+use messages_api.MESSAGES_TOOL_CHANGES_BETA
+use messages_api.messages_api_root
+use model_info.model_info
+use request_extensions.prepare_request_extensions
+use request_files.create_request_files
+use request_files.is_file_resolution_failure
+use request_pricing.resolve_request_image_target
+use schemastery.index.js_json_parse
+use serialize.serialize
+use sse.parse_sse
+use translate.translate
+use transport.provider_error
+use transport.provider_error_detail
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Structural carrier for `DeepSeekAdapter`.
+pub type DeepSeekAdapter {
+    pub js_val JsVal
+}
+
+var _ad_fetch_box List<JsVal> = List<JsVal>.new()
+
+/// Configure the fallback pure-Auto `fetch` seam used when `dependencies.fetch` is absent.
+pub fn set_adapter_fetch(fetch_fn JsVal) void {
+    _ad_fetch_box = List<JsVal>.new()
+    if fetch_fn.tag() == TAG_FUNC {
+        _ad_fetch_box.push(fetch_fn.move)
+    }
+}
+
+/// Clear the fallback pure-Auto `fetch` seam.
+pub fn reset_adapter_fetch() void {
+    _ad_fetch_box = List<JsVal>.new()
+}
+
+fn ad_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ad_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn ad_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ad_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ad_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ad_copy_props(dst JsVal, src JsVal) void {
+    if is_nullable(src) || src.tag() != TAG_OBJECT {
+        return
+    }
+    var ks = src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        dst.set_str(k.clone(), ad_gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+fn ad_to_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    if v.tag() == TAG_INT { return v.as_int().to(Str) }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(Str) }
+    if v.tag() == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    return ""
+}
+
+fn ad_is_aborted(sig JsVal) bool {
+    if is_nullable(sig) { return false }
+    var ab = ad_gp(sig, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn ad_throw_if_aborted(sig JsVal) bool {
+    if !ad_is_aborted(sig.share()) {
+        return false
+    }
+    var r = ad_gp(sig, "reason")
+    if is_nullable(r) {
+        r = new_error_with_stack("This operation was aborted", "")
+    }
+    throw_js_val(r)
+    return true
+}
+
+fn ad_get_options(deps JsVal) JsVal {
+    return ad_call_0(ad_gp(deps, "options"), JsVal.of_undefined())
+}
+
+fn ad_connect(deps JsVal, sig JsVal) JsVal {
+    var conn_fn = ad_gp(deps.share(), "connect")
+    if conn_fn.tag() == TAG_FUNC {
+        var caught = ""
+        var p = JsVal.of_undefined()
+        try {
+            p = ad_call_1(conn_fn, JsVal.of_undefined(), sig)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        return promise_resolve(p)
+    }
+    var caught2 = ""
+    var opts = JsVal.of_undefined()
+    try {
+        opts = ad_get_options(deps)
+    } catch m {
+        caught2 = m
+    }
+    if caught2 != "" {
+        return promise_reject(take_thrown_val(caught2))
+    }
+    return promise_resolve(opts)
+}
+
+fn ad_maybe_admit(deps JsVal, conn JsVal, model Str) void {
+    var admit_fn = ad_gp(deps, "admit")
+    if admit_fn.tag() == TAG_FUNC {
+        var _ignored = ad_call_2(admit_fn, JsVal.of_undefined(), conn, JsVal.of_str(model))
+    }
+}
+
+fn ad_resolve_fetch(deps JsVal) JsVal {
+    var f = ad_gp(deps, "fetch")
+    if f.tag() == TAG_FUNC {
+        return f
+    }
+    if _ad_fetch_box.len() > 0 {
+        return _ad_fetch_box.get(0).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ad_has_file_ids(file_ids JsVal) bool {
+    if is_nullable(file_ids) || file_ids.tag() != TAG_OBJECT {
+        return false
+    }
+    var sz = ad_gp(file_ids.share(), "size")
+    if sz.tag() == TAG_INT && sz.as_int() > 0 {
+        return true
+    }
+    if sz.tag() == TAG_FLOAT && sz.as_f64() > 0.0d {
+        return true
+    }
+    var ks = file_ids.own_enumerable_string_keys()
+    return ks.len() > 0
+}
+
+fn ad_has_tool_changes(body JsVal) bool {
+    var msgs = ad_gp(body, "messages")
+    if is_nullable(msgs) || msgs.tag() != TAG_ARRAY {
+        return false
+    }
+    var i = 0
+    while i < msgs.arr_len() {
+        var msg = msgs.arr_get(i)
+        var content = ad_gp(msg, "content")
+        if !is_nullable(content) && content.tag() == TAG_ARRAY {
+            var j = 0
+            while j < content.arr_len() {
+                var blk = content.arr_get(j)
+                var bt = ad_gp(blk, "type")
+                if bt.tag() == TAG_STR {
+                    var bts = bt.as_str()
+                    if bts == "tool_addition" || bts == "tool_removal" {
+                        return true
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ad_find_model(conn JsVal, model_id Str) JsVal {
+    var models = ad_gp(conn, "models")
+    if is_nullable(models) || models.tag() != TAG_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var i = 0
+    while i < models.arr_len() {
+        var entry = models.arr_get(i)
+        var id_v = ad_gp(entry.share(), "id")
+        if id_v.tag() == TAG_STR && id_v.as_str() == model_id {
+            return entry
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn ad_safe_json_parse(text Str) JsVal {
+    var caught = ""
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = js_json_parse(text)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return JsVal.of_undefined()
+    }
+    return parsed
+}
+
+fn ad_iter_done() JsVal {
+    var res = JsVal.of_object()
+    res.set_str("value", JsVal.of_undefined())
+    res.set_str("done", JsVal.of_bool(true))
+    return res
+}
+
+fn ad_wrap_auth_error(auth JsVal, err JsVal) JsVal {
+    var on_err = ad_gp(auth, "onRequestError")
+    if on_err.tag() != TAG_FUNC {
+        return promise_reject(err)
+    }
+    var caught = ""
+    var mapped_p = JsVal.of_undefined()
+    try {
+        mapped_p = ad_call_1(on_err, JsVal.of_undefined(), err.share())
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return promise_reject(err)
+    }
+    var wst = JsVal.of_object()
+    wst.set_str("orig", err)
+    return promise_then(promise_resolve(mapped_p), ad_mk_cb("auth_map_ok", JsVal.of_object()), ad_mk_cb("auth_map_fail", wst))
+}
+
+fn ad_request_fail(rst JsVal, err JsVal) JsVal {
+    rst.set_str("done", JsVal.of_bool(true))
+    var auth = ad_gp(rst, "auth")
+    if is_nullable(auth) {
+        return promise_reject(err)
+    }
+    return ad_wrap_auth_error(auth, err)
+}
+
+fn ad_finish_generate(gst JsVal) void {
+    var closed_v = ad_gp(gst.share(), "closed")
+    if closed_v.tag() == TAG_BOOL && closed_v.as_bool() {
+        return
+    }
+    gst.set_str("closed", JsVal.of_bool(true))
+    var wd = ad_gp(gst.share(), "watchdog")
+    if !is_nullable(wd) {
+        var disp_fn = ad_gp(wd.share(), "dispose")
+        if disp_fn.tag() == TAG_FUNC {
+            var _d = ad_call_0(disp_fn, wd)
+        }
+    }
+    var consumer = ad_gp(gst.share(), "consumer")
+    if !is_nullable(consumer) {
+        var abort_fn = ad_gp(consumer.share(), "abort")
+        if abort_fn.tag() == TAG_FUNC {
+            var _a = ad_call_0(abort_fn, consumer)
+        }
+    }
+    var inner = ad_gp(gst, "inner")
+    if !is_nullable(inner) {
+        var ret_fn = ad_gp(inner.share(), "return")
+        if ret_fn.tag() == TAG_FUNC {
+            var caught = ""
+            var rp = JsVal.of_undefined()
+            try {
+                rp = ad_call_1(ret_fn, inner, JsVal.of_undefined())
+            } catch m {
+                caught = m
+            }
+            if caught == "" {
+                var _sw = promise_then(promise_resolve(rp), ad_mk_cb("noop", JsVal.of_object()), ad_mk_cb("noop", JsVal.of_object()))
+            }
+        }
+    }
+}
+
+fn ad_map_generate_error(gst JsVal, err JsVal) JsVal {
+    var wd = ad_gp(gst.share(), "watchdog")
+    if !is_nullable(wd) {
+        var wd_sig = ad_gp(wd, "signal")
+        var to_reason = timeout_of(wd_sig, JsVal.of_str("MESSAGES_IDLE"))
+        if !is_nullable(to_reason) {
+            var o1 = JsVal.of_object()
+            o1.set_str("cause", err)
+            return llm_error_create(JsVal.of_str("DeepSeek Messages stream idle timeout"), JsVal.of_str("TIMEOUT"), o1)
+        }
+    }
+    var opts = ad_gp(gst, "options")
+    var opt_sig = ad_gp(opts, "signal")
+    if ad_is_aborted(opt_sig) {
+        var o2 = JsVal.of_object()
+        o2.set_str("cause", err)
+        return llm_error_create(JsVal.of_str("DeepSeek Messages request aborted"), JsVal.of_str("ABORTED"), o2)
+    }
+    if is_llm_error(err.share()) {
+        return err
+    }
+    var o3 = JsVal.of_object()
+    o3.set_str("cause", err)
+    return llm_error_create(JsVal.of_str("DeepSeek Messages transport failed"), JsVal.of_str("TRANSPORT"), o3)
+}
+
+fn ad_attempt_start(rst JsVal) JsVal {
+    var sig = ad_gp(rst.share(), "signal")
+    if ad_is_aborted(sig.share()) {
+        var r = ad_gp(sig, "reason")
+        if is_nullable(r) {
+            r = new_error_with_stack("This operation was aborted", "")
+        }
+        return ad_request_fail(rst, r)
+    }
+    var files = ad_gp(rst.share(), "files")
+    var _ba = ad_call_0(ad_gp(files.share(), "beginAttempt"), files)
+    var inline_b = ad_gp(rst.share(), "inline").as_bool()
+    if !inline_b {
+        var caught = ""
+        var fid_p = JsVal.of_undefined()
+        try {
+            fid_p = prepare_file_ids(ad_gp(rst.share(), "messages"), ad_gp(rst.share(), "versions"), files)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            var err = take_thrown_val(caught)
+            if is_file_resolution_failure(err.share()) {
+                rst.set_str("inline", JsVal.of_bool(true))
+                return ad_attempt_start(rst)
+            }
+            return ad_request_fail(rst, err)
+        }
+        return promise_then(promise_resolve(fid_p), ad_mk_cb("req_file_ids_ok", rst.share()), ad_mk_cb("req_file_ids_err", rst))
+    }
+    return ad_after_file_ids(rst, JsVal.of_undefined())
+}
+
+fn ad_after_file_ids(rst JsVal, file_ids JsVal) JsVal {
+    rst.set_str("fileIds", file_ids.share())
+    var inline_b = ad_gp(rst.share(), "inline").as_bool()
+    var messages = ad_gp(rst.share(), "messages")
+    var versions = ad_gp(rst.share(), "versions")
+    var conn = ad_gp(rst.share(), "connection")
+    var history = messages.share()
+    if inline_b {
+        var caught_in = ""
+        try {
+            history = inline_images(messages, versions.share(), conn.share())
+        } catch m {
+            caught_in = m
+        }
+        if caught_in != "" {
+            return ad_request_fail(rst, take_thrown_val(caught_in))
+        }
+    }
+    var opts = ad_gp(rst.share(), "options")
+    var deps = ad_gp(rst.share(), "deps")
+    var img_acc = ad_gp(rst.share(), "imageAccess")
+    var caught_s = ""
+    var body = JsVal.of_undefined()
+    try {
+        body = serialize(opts.share(), conn.share(), history, versions, img_acc, ad_mk_cb("on_replay_degrade", rst.share()), file_ids)
+    } catch m {
+        caught_s = m
+    }
+    if caught_s != "" {
+        return ad_request_fail(rst, take_thrown_val(caught_s))
+    }
+    rst.set_str("body", body.share())
+    var req_id_obj = JsVal.of_object()
+    req_id_obj.set_str("signal", ad_gp(rst.share(), "signal"))
+    var sid_v = ad_gp(opts.share(), "sessionId")
+    if !is_nullable(sid_v) {
+        req_id_obj.set_str("sessionId", JsVal.of_str(ad_to_str(sid_v)))
+    }
+    var purp_v = ad_gp(opts, "purpose")
+    if !is_nullable(purp_v) {
+        req_id_obj.set_str("purpose", purp_v)
+    }
+    rst.set_str("requestIdentity", req_id_obj.share())
+    var prep_ext = ad_gp(deps, "prepareExtensions")
+    var ext_p = prepare_request_extensions(
+        body,
+        req_id_obj,
+        prep_ext,
+        ad_mk_cb("on_ext_omitted", rst.share()),
+        ad_mk_cb("on_ext_unaccepted", rst.share())
+    )
+    return promise_then(promise_resolve(ext_p), ad_mk_cb("req_ext_ok", rst.share()), ad_mk_cb("req_err", rst))
+}
+
+fn ad_after_extensions(rst JsVal, extensions JsVal) JsVal {
+    var sig = ad_gp(rst.share(), "signal")
+    if ad_is_aborted(sig.share()) {
+        var r = ad_gp(sig, "reason")
+        if is_nullable(r) {
+            r = new_error_with_stack("This operation was aborted", "")
+        }
+        return ad_request_fail(rst, r)
+    }
+    rst.set_str("extensions", extensions.share())
+    var conn = ad_gp(rst.share(), "connection")
+    var deps = ad_gp(rst.share(), "deps")
+    var opts = ad_gp(rst.share(), "options")
+    var auth = ad_gp(rst.share(), "auth")
+    var body = ad_gp(rst.share(), "body")
+    var file_ids = ad_gp(rst.share(), "fileIds")
+    var req_id_obj = ad_gp(rst.share(), "requestIdentity")
+
+    var betas = List<Str>.new()
+    if ad_has_file_ids(file_ids) {
+        var bf = MESSAGES_FILES_BETA
+        betas.push(bf.move)
+    }
+    if ad_has_tool_changes(body) {
+        var bt = MESSAGES_TOOL_CHANGES_BETA
+        betas.push(bt.move)
+    }
+
+    var headers = JsVal.of_object()
+    ad_copy_props(headers.share(), attribution_headers(JsVal.of_undefined()))
+    headers.set_str("content-type", JsVal.of_str("application/json"))
+    headers.set_str("accept", JsVal.of_str("text/event-stream"))
+    ad_copy_props(headers.share(), ad_gp(auth, "headers"))
+    headers.set_str("anthropic-version", JsVal.of_str("2023-06-01"))
+    if betas.len() > 0 {
+        var bstr = ""
+        var bi = 0
+        while bi < betas.len() {
+            if bi > 0 { bstr = bstr + "," }
+            bstr = bstr + betas.get(bi).clone()
+            bi = bi + 1
+        }
+        headers.set_str("anthropic-beta", JsVal.of_str(bstr))
+    }
+    var uid = ad_call_0(ad_gp(deps.share(), "resolveUserId"), JsVal.of_undefined())
+    headers.set_str("x-deepseek-harness-user-id", uid)
+    var sid_v = ad_gp(opts, "sessionId")
+    if !is_nullable(sid_v) {
+        headers.set_str("x-deepseek-harness-session-id", JsVal.of_str(ad_to_str(sid_v)))
+    }
+    var purp_v = ad_gp(req_id_obj, "purpose")
+    if purp_v.tag() == TAG_STR && purp_v.as_str() == "compaction" {
+        headers.set_str("x-deepseek-harness-compact", JsVal.of_str("1"))
+    }
+
+    var fetch_fn = ad_resolve_fetch(deps)
+    if fetch_fn.tag() != TAG_FUNC {
+        return ad_request_fail(rst, new_error_with_stack("DeepSeekAdapter: fetch seam not configured", ""))
+    }
+    var base_url = ad_gp(conn, "baseURL").as_str()
+    var url = messages_api_root(base_url) + "/messages"
+    var init = JsVal.of_object()
+    init.set_str("method", JsVal.of_str("POST"))
+    init.set_str("signal", sig)
+    init.set_str("body", ad_gp(extensions, "payload"))
+    init.set_str("redirect", JsVal.of_str("error"))
+    init.set_str("headers", headers)
+
+    var caught = ""
+    var fp = JsVal.of_undefined()
+    try {
+        fp = ad_call_2(fetch_fn, JsVal.of_undefined(), JsVal.of_str(url), init)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return ad_request_fail(rst, take_thrown_val(caught))
+    }
+    return promise_then(promise_resolve(fp), ad_mk_cb("req_fetch_ok", rst.share()), ad_mk_cb("req_err", rst))
+}
+
+fn ad_pull_stream(rst JsVal) JsVal {
+    var iter = ad_gp(rst.share(), "streamIter")
+    var nxt_fn = ad_gp(iter.share(), "next")
+    var caught = ""
+    var p = JsVal.of_undefined()
+    try {
+        p = ad_call_0(nxt_fn, iter)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return ad_request_fail(rst, take_thrown_val(caught))
+    }
+    return promise_then(promise_resolve(p), ad_mk_cb("req_stream_next_ok", rst.share()), ad_mk_cb("req_err", rst))
+}
+
+fn ad_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "self_iter" {
+        return this_arg
+    }
+    if op == "image_access" {
+        var deps = ad_gp(st, "deps")
+        var ra_fn = ad_gp(deps.share(), "resolveAttachments")
+        if ra_fn.tag() != TAG_FUNC {
+            return JsVal.of_undefined()
+        }
+        var attachments = ad_call_0(ra_fn, JsVal.of_undefined())
+        if is_nullable(attachments.share()) {
+            return JsVal.of_undefined()
+        }
+        var ria_fn = ad_gp(deps, "resolveImageAccess")
+        if ria_fn.tag() != TAG_FUNC {
+            return JsVal.of_undefined()
+        }
+        var img_ref = JsVal.of_undefined()
+        if args.len() > 0 { img_ref = args.get(0).share() }
+        return ad_call_2(ria_fn, JsVal.of_undefined(), attachments, img_ref)
+    }
+    if op == "provider_info" {
+        var deps = ad_gp(st, "deps")
+        var pname = ad_gp(deps, "providerName")
+        var name_s = "DeepSeek"
+        if pname.tag() == TAG_STR {
+            name_s = pname.as_str()
+        }
+        var out = JsVal.of_object()
+        var prov = JsVal.of_str("")
+        if args.len() > 0 { prov = args.get(0).share() }
+        out.set_str("id", prov)
+        out.set_str("name", JsVal.of_str(name_s))
+        return out
+    }
+    if op == "provider_retry_policy" {
+        var deps = ad_gp(st, "deps")
+        return ad_gp(ad_get_options(deps), "retryPolicy")
+    }
+    if op == "list_models" {
+        var deps = ad_gp(st, "deps")
+        var dm_fn = ad_gp(deps, "discoverModels")
+        if dm_fn.tag() != TAG_FUNC {
+            return promise_resolve(JsVal.of_array())
+        }
+        var prov = JsVal.of_str("")
+        if args.len() > 0 { prov = args.get(0).share() }
+        var caught = ""
+        var p = JsVal.of_undefined()
+        try {
+            p = ad_call_1(dm_fn, JsVal.of_undefined(), prov)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        return promise_resolve(p)
+    }
+    if op == "resolve_model" {
+        var deps = ad_gp(st, "deps")
+        var prov = args.get(0).share()
+        var model = args.get(1).share()
+        var sig = JsVal.of_undefined()
+        if args.len() > 2 { sig = args.get(2).share() }
+        var rst = JsVal.of_object()
+        rst.set_str("provider", prov)
+        rst.set_str("model", model)
+        return promise_then(ad_connect(deps, sig), ad_mk_cb("resolve_model_ok", rst), ad_mk_cb("rethrow", JsVal.of_object()))
+    }
+    if op == "resolve_model_ok" {
+        var conn = args.get(0).share()
+        return model_info(conn, ad_gp(st.share(), "provider").as_str(), ad_gp(st, "model").as_str())
+    }
+    if op == "rethrow" {
+        return promise_reject(args.get(0).share())
+    }
+    if op == "image_request_pricing" {
+        var deps = ad_gp(st.share(), "deps")
+        var img_acc = ad_gp(st, "imageAccess")
+        var model_s = args.get(1).as_str()
+        return image_pricing(ad_get_options(deps), model_s, img_acc)
+    }
+    if op == "image_request_target" {
+        var deps = ad_gp(st, "deps")
+        var model_s = args.get(1).as_str()
+        var img_ref = args.get(2).share()
+        var entry = ad_find_model(ad_get_options(deps), model_s.clone())
+        if is_nullable(entry.share()) {
+            throw_js_val(llm_error_create(
+                JsVal.of_str("DeepSeek model \"" + model_s + "\" has no declared image projection"),
+                JsVal.of_str("UNKNOWN_MODEL"),
+                JsVal.of_undefined()
+            ))
+            return JsVal.of_undefined()
+        }
+        return resolve_request_image_target(entry, img_ref)
+    }
+    if op == "prepare_call" {
+        var deps = ad_gp(st.share(), "deps")
+        var prov = args.get(0).share()
+        var model = args.get(1).share()
+        var sig = JsVal.of_undefined()
+        if args.len() > 2 { sig = args.get(2).share() }
+        var pst = JsVal.of_object()
+        pst.set_str("self", st)
+        pst.set_str("provider", prov)
+        pst.set_str("model", model)
+        return promise_then(ad_connect(deps, sig), ad_mk_cb("prepare_call_ok", pst), ad_mk_cb("rethrow", JsVal.of_object()))
+    }
+    if op == "prepare_call_ok" {
+        var conn = args.get(0).share()
+        var self_st = ad_gp(st.share(), "self")
+        var deps = ad_gp(self_st.share(), "deps")
+        var prov_s = ad_gp(st.share(), "provider").as_str()
+        var model_s = ad_gp(st, "model").as_str()
+        ad_maybe_admit(deps, conn.share(), model_s.clone())
+        var gcb_st = JsVal.of_object()
+        gcb_st.set_str("self", self_st)
+        gcb_st.set_str("connection", conn.share())
+        var out = JsVal.of_object()
+        out.set_str("model", model_info(conn, prov_s, model_s))
+        out.set_str("stream", ad_mk_cb("prepared_stream", gcb_st))
+        return out
+    }
+    if op == "prepared_stream" {
+        var self_st = ad_gp(st.share(), "self")
+        var conn = ad_gp(st, "connection")
+        var opts = args.get(0).share()
+        return ad_create_generate_iter(self_st, opts, conn)
+    }
+    if op == "stream" {
+        var deps = ad_gp(st.share(), "deps")
+        var opts = args.get(0).share()
+        var conn = ad_get_options(deps.share())
+        var model_s = ad_gp(opts.share(), "model").as_str()
+        ad_maybe_admit(deps, conn.share(), model_s)
+        return ad_create_generate_iter(st, opts, conn)
+    }
+    if op == "gen_next" {
+        var closed_v = ad_gp(st.share(), "closed")
+        if closed_v.tag() == TAG_BOOL && closed_v.as_bool() {
+            return promise_resolve(ad_iter_done())
+        }
+        var inited = ad_gp(st.share(), "inited")
+        if !(inited.tag() == TAG_BOOL && inited.as_bool()) {
+            st.set_str("inited", JsVal.of_bool(true))
+            var opts = ad_gp(st.share(), "options")
+            var conn = ad_gp(st.share(), "connection")
+            var self_st = ad_gp(st.share(), "self")
+            var consumer = create_abort_controller()
+            var c_sig = ad_gp(consumer.share(), "signal")
+            var opt_sig = ad_gp(opts.share(), "signal")
+            var sig = c_sig.share()
+            if !is_nullable(opt_sig.share()) {
+                var srcs = List<JsVal>.new()
+                srcs.push(c_sig.move)
+                srcs.push(opt_sig.move)
+                sig = abort_signal_any(srcs)
+            }
+            var idle_ms = ad_gp(conn.share(), "streamIdleTimeoutMs")
+            var caught_wd = ""
+            var wd = JsVal.of_undefined()
+            try {
+                wd = idle_watchdog(sig, idle_ms, "MESSAGES_IDLE")
+            } catch m {
+                caught_wd = m
+            }
+            if caught_wd != "" {
+                st.set_str("consumer", consumer)
+                ad_finish_generate(st.share())
+                return promise_reject(ad_map_generate_error(st, take_thrown_val(caught_wd)))
+            }
+            st.set_str("consumer", consumer)
+            st.set_str("watchdog", wd.share())
+            var wd_sig = ad_gp(wd.share(), "signal")
+            var inner = ad_create_request_iter(self_st, opts, conn, wd_sig, ad_mk_cb("gen_pulse", st.share()))
+            st.set_str("inner", inner)
+        }
+        var wd = ad_gp(st.share(), "watchdog")
+        var inner = ad_gp(st.share(), "inner")
+        var next_p = ad_call_1(ad_gp(wd.share(), "next"), wd, inner)
+        return promise_then(promise_resolve(next_p), ad_mk_cb("gen_next_ok", st.share()), ad_mk_cb("gen_next_err", st))
+    }
+    if op == "gen_pulse" {
+        var wd = ad_gp(st, "watchdog")
+        if !is_nullable(wd) {
+            var pfn = ad_gp(wd.share(), "pulse")
+            if pfn.tag() == TAG_FUNC {
+                var _p = ad_call_0(pfn, wd)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "gen_next_ok" {
+        var res = args.get(0).share()
+        var done_v = ad_gp(res.share(), "done")
+        if done_v.tag() == TAG_BOOL && done_v.as_bool() {
+            ad_finish_generate(st)
+            return ad_iter_done()
+        }
+        return res
+    }
+    if op == "gen_next_err" {
+        var err = args.get(0).share()
+        var mapped = ad_map_generate_error(st.share(), err)
+        ad_finish_generate(st)
+        return promise_reject(mapped)
+    }
+    if op == "gen_return" {
+        ad_finish_generate(st)
+        return promise_resolve(ad_iter_done())
+    }
+    if op == "req_next" {
+        var done_v = ad_gp(st.share(), "done")
+        if done_v.tag() == TAG_BOOL && done_v.as_bool() {
+            return promise_resolve(ad_iter_done())
+        }
+        var stream_iter = ad_gp(st.share(), "streamIter")
+        if !is_nullable(stream_iter) {
+            return ad_pull_stream(st)
+        }
+        var started = ad_gp(st.share(), "started")
+        if started.tag() == TAG_BOOL && started.as_bool() {
+            return promise_resolve(ad_iter_done())
+        }
+        st.set_str("started", JsVal.of_bool(true))
+        var sig = ad_gp(st.share(), "signal")
+        if ad_is_aborted(sig.share()) {
+            st.set_str("done", JsVal.of_bool(true))
+            var r = ad_gp(sig, "reason")
+            if is_nullable(r) {
+                r = new_error_with_stack("This operation was aborted", "")
+            }
+            return promise_reject(r)
+        }
+        var opts = ad_gp(st.share(), "options")
+        var conn = ad_gp(st.share(), "connection")
+        var deps = ad_gp(st.share(), "deps")
+        var img_acc = ad_gp(st.share(), "imageAccess")
+        var ra_fn = ad_gp(deps, "resolveAttachments")
+        var attachments = JsVal.of_undefined()
+        if ra_fn.tag() == TAG_FUNC {
+            attachments = ad_call_0(ra_fn, JsVal.of_undefined())
+        }
+        var caught_pi = ""
+        var pi_p = JsVal.of_undefined()
+        try {
+            pi_p = prepare_images(ad_gp(opts.share(), "messages"), conn, ad_gp(opts, "model").as_str(), attachments, img_acc, sig)
+        } catch m {
+            caught_pi = m
+        }
+        if caught_pi != "" {
+            st.set_str("done", JsVal.of_bool(true))
+            return promise_reject(take_thrown_val(caught_pi))
+        }
+        return promise_then(promise_resolve(pi_p), ad_mk_cb("req_images_ok", st.share()), ad_mk_cb("req_pre_auth_err", st))
+    }
+    if op == "req_pre_auth_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        return promise_reject(args.get(0).share())
+    }
+    if op == "req_images_ok" {
+        var prep = args.get(0).share()
+        st.set_str("messages", ad_gp(prep.share(), "messages"))
+        st.set_str("versions", ad_gp(prep, "versions"))
+        var deps = ad_gp(st.share(), "deps")
+        var conn = ad_gp(st.share(), "connection")
+        var auth_fn = ad_gp(deps, "resolveAuth")
+        var caught = ""
+        var ap = JsVal.of_undefined()
+        try {
+            ap = ad_call_1(auth_fn, JsVal.of_undefined(), conn)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            st.set_str("done", JsVal.of_bool(true))
+            return promise_reject(take_thrown_val(caught))
+        }
+        return promise_then(promise_resolve(ap), ad_mk_cb("req_auth_ok", st.share()), ad_mk_cb("req_pre_auth_err", st))
+    }
+    if op == "req_auth_ok" {
+        var auth = args.get(0).share()
+        st.set_str("auth", auth.share())
+        var conn = ad_gp(st.share(), "connection")
+        var fc = JsVal.of_object()
+        fc.set_str("baseURL", ad_gp(conn.share(), "baseURL"))
+        fc.set_str("headers", ad_gp(auth, "headers"))
+        var timeout_v = ad_gp(conn.share(), "filesApiTimeoutMs")
+        var timeout_f = 0.0d
+        if timeout_v.tag() == TAG_INT { timeout_f = timeout_v.as_int().to(f64) }
+        if timeout_v.tag() == TAG_FLOAT { timeout_f = timeout_v.as_f64() }
+        var files = create_request_files(
+            ad_gp(st.share(), "filesStore"),
+            fc,
+            ad_gp(conn, "filePolicy"),
+            timeout_f,
+            ad_gp(st.share(), "signal"),
+            ad_gp(st.share(), "activity")
+        )
+        st.set_str("files", files)
+        return ad_attempt_start(st)
+    }
+    if op == "req_file_ids_ok" {
+        return ad_after_file_ids(st, args.get(0).share())
+    }
+    if op == "req_file_ids_err" {
+        var err = args.get(0).share()
+        if is_file_resolution_failure(err.share()) {
+            st.set_str("inline", JsVal.of_bool(true))
+            return ad_attempt_start(st)
+        }
+        return ad_request_fail(st, err)
+    }
+    if op == "on_replay_degrade" {
+        var deps = ad_gp(st.share(), "deps")
+        var cb = ad_gp(deps, "onReplayDegrade")
+        if cb.tag() == TAG_FUNC {
+            var opts = ad_gp(st, "options")
+            var payload = JsVal.of_object()
+            payload.set_str("provider", ad_gp(opts.share(), "provider"))
+            payload.set_str("model", ad_gp(opts, "model"))
+            payload.set_str("reason", args.get(0).share())
+            var _i = ad_call_1(cb, JsVal.of_undefined(), payload)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_ext_omitted" {
+        var deps = ad_gp(st.share(), "deps")
+        var cb = ad_gp(deps, "onExtensionsOmitted")
+        if cb.tag() == TAG_FUNC {
+            var opts = ad_gp(st, "options")
+            var payload = JsVal.of_object()
+            payload.set_str("provider", ad_gp(opts.share(), "provider"))
+            payload.set_str("model", ad_gp(opts, "model"))
+            payload.set_str("fields", args.get(0).share())
+            payload.set_str("error", args.get(1).share())
+            var _i = ad_call_1(cb, JsVal.of_undefined(), payload)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_ext_unaccepted" {
+        var deps = ad_gp(st.share(), "deps")
+        var cb = ad_gp(deps, "onExtensionsUnaccepted")
+        if cb.tag() == TAG_FUNC {
+            var opts = ad_gp(st, "options")
+            var payload = JsVal.of_object()
+            payload.set_str("provider", ad_gp(opts.share(), "provider"))
+            payload.set_str("model", ad_gp(opts, "model"))
+            payload.set_str("error", args.get(0).share())
+            var _i = ad_call_1(cb, JsVal.of_undefined(), payload)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "req_ext_ok" {
+        return ad_after_extensions(st, args.get(0).share())
+    }
+    if op == "req_fetch_ok" {
+        var response = args.get(0).share()
+        st.set_str("response", response.share())
+        var ok_v = ad_gp(response.share(), "ok")
+        if ok_v.tag() == TAG_BOOL && ok_v.as_bool() {
+            var exts = ad_gp(st.share(), "extensions")
+            var acc_fn = ad_gp(exts.share(), "accept")
+            var ap = promise_resolve(JsVal.of_undefined())
+            var caught = ""
+            try {
+                ap = ad_call_0(acc_fn, exts)
+            } catch m {
+                caught = m
+            }
+            if caught != "" {
+                return ad_request_fail(st, take_thrown_val(caught))
+            }
+            return promise_then(promise_resolve(ap), ad_mk_cb("req_accept_ok", st.share()), ad_mk_cb("req_err", st))
+        }
+        var txt_fn = ad_gp(response.share(), "text")
+        var caught_t = ""
+        var tp = JsVal.of_undefined()
+        try {
+            tp = ad_call_0(txt_fn, response)
+        } catch m {
+            caught_t = m
+        }
+        if caught_t != "" {
+            return ad_request_fail(st, take_thrown_val(caught_t))
+        }
+        return promise_then(promise_resolve(tp), ad_mk_cb("req_err_text_ok", st.share()), ad_mk_cb("req_err", st))
+    }
+    if op == "req_err_text_ok" {
+        var text_s = args.get(0).as_str()
+        st.set_str("errText", JsVal.of_str(text_s.clone()))
+        var raw = ad_safe_json_parse(text_s)
+        st.set_str("errRaw", raw.share())
+        var detail = provider_error_detail(raw)
+        st.set_str("errDetail", JsVal.of_str(detail.clone()))
+        var files = ad_gp(st.share(), "files")
+        var retry_fn = ad_gp(files.share(), "retry")
+        var caught = ""
+        var rp = JsVal.of_undefined()
+        try {
+            rp = ad_call_1(retry_fn, files, JsVal.of_str(detail))
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return ad_request_fail(st, take_thrown_val(caught))
+        }
+        return promise_then(promise_resolve(rp), ad_mk_cb("req_retry_ok", st.share()), ad_mk_cb("req_err", st))
+    }
+    if op == "req_retry_ok" {
+        var should_retry = args.get(0).share()
+        if should_retry.tag() == TAG_BOOL && should_retry.as_bool() {
+            return ad_attempt_start(st)
+        }
+        var response = ad_gp(st.share(), "response")
+        var status = ad_gp(response.share(), "status")
+        var headers = ad_gp(response, "headers")
+        var raw = ad_gp(st.share(), "errRaw")
+        var detail = ad_gp(st.share(), "errDetail").as_str()
+        var text_s = ad_gp(st.share(), "errText").as_str()
+        var failure_err = provider_error(raw, status.share(), headers)
+        var base_msg = ad_gp(failure_err.share(), "message").as_str()
+        var files = ad_gp(st.share(), "files")
+        var msg_v = ad_call_3(ad_gp(files.share(), "errorMessage"), files, status, JsVal.of_str(base_msg), JsVal.of_str(detail))
+        var orig_fail = ad_gp(failure_err, "failure")
+        var cloned_fail = JsVal.of_object()
+        ad_copy_props(cloned_fail.share(), orig_fail)
+        cloned_fail.set_str("message", msg_v)
+        var opts = JsVal.of_object()
+        opts.set_str("cause", new_error_with_stack(text_s, ""))
+        return ad_request_fail(st, llm_error_from_failure(cloned_fail, opts))
+    }
+    if op == "req_accept_ok" {
+        var response = ad_gp(st.share(), "response")
+        var body = ad_gp(response, "body")
+        if is_nullable(body.share()) {
+            return ad_request_fail(st, llm_error_create(
+                JsVal.of_str("DeepSeek Messages returned no response body"),
+                JsVal.of_str("EMPTY_RESPONSE"),
+                JsVal.of_undefined()
+            ))
+        }
+        var activity = ad_gp(st.share(), "activity")
+        var opts = ad_gp(st.share(), "options")
+        var model_s = ad_gp(opts, "model").as_str()
+        var stream_iter = translate(parse_sse(body, activity), model_s)
+        st.set_str("streamIter", stream_iter)
+        return ad_pull_stream(st)
+    }
+    if op == "req_stream_next_ok" {
+        var res = args.get(0).share()
+        var done_v = ad_gp(res.share(), "done")
+        if done_v.tag() == TAG_BOOL && done_v.as_bool() {
+            st.set_str("done", JsVal.of_bool(true))
+            return ad_iter_done()
+        }
+        return res
+    }
+    if op == "req_err" {
+        return ad_request_fail(st, args.get(0).share())
+    }
+    if op == "req_return" {
+        st.set_str("done", JsVal.of_bool(true))
+        var stream_iter = ad_gp(st, "streamIter")
+        if !is_nullable(stream_iter) {
+            var ret_fn = ad_gp(stream_iter.share(), "return")
+            if ret_fn.tag() == TAG_FUNC {
+                var _ignored = ad_call_0(ret_fn, stream_iter)
+            }
+        }
+        return promise_resolve(ad_iter_done())
+    }
+    if op == "auth_map_ok" {
+        return promise_reject(args.get(0).share())
+    }
+    if op == "auth_map_fail" {
+        return promise_reject(ad_gp(st, "orig"))
+    }
+    return JsVal.of_undefined()
+}
+
+type AdCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ad_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AdCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ad_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = AdCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+fn ad_create_request_iter(self_st JsVal, opts JsVal, conn JsVal, sig JsVal, activity JsVal) JsVal {
+    var rst = JsVal.of_object()
+    rst.set_str("deps", ad_gp(self_st.share(), "deps"))
+    rst.set_str("filesStore", ad_gp(self_st.share(), "files"))
+    rst.set_str("imageAccess", ad_gp(self_st, "imageAccess"))
+    rst.set_str("options", opts)
+    rst.set_str("connection", conn)
+    rst.set_str("signal", sig)
+    rst.set_str("activity", activity)
+    rst.set_str("started", JsVal.of_bool(false))
+    rst.set_str("done", JsVal.of_bool(false))
+    rst.set_str("inline", JsVal.of_bool(false))
+    rst.set_str("auth", JsVal.of_undefined())
+    rst.set_str("streamIter", JsVal.of_undefined())
+    var it = JsVal.of_object()
+    it.set_str("next", ad_mk_cb("req_next", rst.share()))
+    it.set_str("return", ad_mk_cb("req_return", rst))
+    it.set_prop(JsKey.sym(sym_async_iterator()), ad_mk_cb("self_iter", JsVal.of_object()))
+    return it
+}
+
+fn ad_create_generate_iter(self_st JsVal, opts JsVal, conn JsVal) JsVal {
+    var gst = JsVal.of_object()
+    gst.set_str("self", self_st)
+    gst.set_str("options", opts)
+    gst.set_str("connection", conn)
+    gst.set_str("inited", JsVal.of_bool(false))
+    gst.set_str("closed", JsVal.of_bool(false))
+    gst.set_str("consumer", JsVal.of_undefined())
+    gst.set_str("watchdog", JsVal.of_undefined())
+    gst.set_str("inner", JsVal.of_undefined())
+    var it = JsVal.of_object()
+    it.set_str("next", ad_mk_cb("gen_next", gst.share()))
+    it.set_str("return", ad_mk_cb("gen_return", gst))
+    it.set_prop(JsKey.sym(sym_async_iterator()), ad_mk_cb("self_iter", JsVal.of_object()))
+    return it
+}
+
+/// Construct a `DeepSeekAdapter` extending `LlmAdapter` (`new DeepSeekAdapter(dependencies)`).
+pub fn create_deepseek_adapter(dependencies JsVal) JsVal {
+    var files_fn = ad_gp(dependencies.share(), "resolveFiles")
+    var files = JsVal.of_undefined()
+    if files_fn.tag() == TAG_FUNC {
+        files = ad_call_0(files_fn, JsVal.of_undefined())
+    }
+    if is_nullable(files.share()) {
+        files = create_deepseek_file_store(JsVal.of_undefined())
+    }
+    var st = JsVal.of_object()
+    st.set_str("deps", dependencies)
+    st.set_str("files", files)
+    var img_acc = ad_mk_cb("image_access", st.share())
+    st.set_str("imageAccess", img_acc)
+
+    var adapter = JsVal.of_object_with_proto(js_llm_adapter_proto())
+    adapter.set_str("providerInfo", ad_mk_cb("provider_info", st.share()))
+    adapter.set_str("providerRetryPolicy", ad_mk_cb("provider_retry_policy", st.share()))
+    adapter.set_str("listModels", ad_mk_cb("list_models", st.share()))
+    adapter.set_str("resolveModel", ad_mk_cb("resolve_model", st.share()))
+    adapter.set_str("imageRequestPricing", ad_mk_cb("image_request_pricing", st.share()))
+    adapter.set_str("imageRequestTarget", ad_mk_cb("image_request_target", st.share()))
+    adapter.set_str("prepareCall", ad_mk_cb("prepare_call", st.share()))
+    adapter.set_str("stream", ad_mk_cb("stream", st))
+    return adapter
+}

@@ -1,0 +1,442 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` host wiring mirrored from
+// `packages/llm/llm-deepseek/src/host.ts`
+// (blob c9e89cad8e31303901ed945c4a92c1666d29d847) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `Date.now()` and stderr `console.error`/`console.warn` are abstracted via pure-Auto
+// injectable clock/log seams (zero native bindings, documented in `host.toml` `[gaps]`).
+
+use adapter.create_deepseek_adapter
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_anonymous_user_id.index.get_or_create_anonymous_user_id
+use dsh_llm.index.resolve_image_attachment_access
+use listing_cache.new_model_listing_cache
+use util_values.index.deep_equal_json
+
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+var _host_info_logs List<JsVal> = List<JsVal>.new()
+var _host_warn_logs List<JsVal> = List<JsVal>.new()
+var _host_now_box List<JsVal> = List<JsVal>.new()
+
+/// Reset captured host info/warn logs and optional custom clock seam.
+pub fn host_reset_logs() void {
+    _host_info_logs = List<JsVal>.new()
+    _host_warn_logs = List<JsVal>.new()
+    _host_now_box = List<JsVal>.new()
+}
+
+/// Return and clear captured `console.error` (info) diagnostic entries.
+pub fn host_take_info_logs() JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < _host_info_logs.len() {
+        out.arr_push(_host_info_logs.get(i).share())
+        i = i + 1
+    }
+    _host_info_logs = List<JsVal>.new()
+    return out
+}
+
+/// Return and clear captured `console.warn` diagnostic entries.
+pub fn host_take_warn_logs() JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < _host_warn_logs.len() {
+        out.arr_push(_host_warn_logs.get(i).share())
+        i = i + 1
+    }
+    _host_warn_logs = List<JsVal>.new()
+    return out
+}
+
+/// Configure the optional pure-Auto `now` clock seam for `create_model_listing_cache`.
+pub fn host_set_now(now_fn JsVal) void {
+    _host_now_box = List<JsVal>.new()
+    if now_fn.tag() == TAG_FUNC {
+        _host_now_box.push(now_fn.move)
+    }
+}
+
+fn h_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn h_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn h_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn h_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn h_arr_has_str(arr JsVal, needle Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_STR && v.as_str() == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn h_join_str_array(arr JsVal, sep Str) Str {
+    if is_nullable(arr) || arr.tag() != TAG_ARRAY {
+        return ""
+    }
+    var out = ""
+    var i = 0
+    while i < arr.arr_len() {
+        if i > 0 { out = out + sep }
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_STR {
+            out = out + v.as_str()
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn h_copy_if_present(dst JsVal, src JsVal, key Str) void {
+    var v = h_gp(src, key.clone())
+    if !is_nullable(v.share()) {
+        dst.set_str(key, v)
+    }
+}
+
+fn h_logger_warn_1(ctx JsVal, msg Str) void {
+    var logger = h_gp(ctx, "logger")
+    if is_nullable(logger.share()) { return }
+    var wfn = h_gp(logger.share(), "warn")
+    if wfn.tag() == TAG_FUNC {
+        var _w = h_call_1(wfn, logger, JsVal.of_str(msg))
+    }
+}
+
+fn h_logger_warn_val(ctx JsVal, val JsVal) void {
+    var logger = h_gp(ctx, "logger")
+    if is_nullable(logger.share()) { return }
+    var wfn = h_gp(logger.share(), "warn")
+    if wfn.tag() == TAG_FUNC {
+        var _w = h_call_1(wfn, logger, val)
+    }
+}
+
+fn h_logger_warn_2(ctx JsVal, msg Str, err JsVal) void {
+    var logger = h_gp(ctx, "logger")
+    if is_nullable(logger.share()) { return }
+    var wfn = h_gp(logger.share(), "warn")
+    if wfn.tag() == TAG_FUNC {
+        var _w = h_call_2(wfn, logger, JsVal.of_str(msg), err)
+    }
+}
+
+fn h_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "cache_now" {
+        if _host_now_box.len() > 0 {
+            var nfn = _host_now_box.get(0).share()
+            return h_call_0(nfn, JsVal.of_undefined())
+        }
+        return JsVal.of_int(0)
+    }
+    if op == "cache_info" {
+        var entry = JsVal.of_array()
+        entry.arr_push(h_gp(st, "tag"))
+        if args.len() > 0 { entry.arr_push(args.get(0).share()) }
+        _host_info_logs.push(entry.move)
+        return JsVal.of_undefined()
+    }
+    if op == "cache_warn" {
+        var entry = JsVal.of_array()
+        entry.arr_push(h_gp(st, "tag"))
+        if args.len() > 0 { entry.arr_push(args.get(0).share()) }
+        _host_warn_logs.push(entry.move)
+        return JsVal.of_undefined()
+    }
+    if op == "cache_changed" {
+        var ctx = h_gp(st.share(), "ctx")
+        var emit_fn = h_gp(ctx.share(), "emit")
+        if emit_fn.tag() == TAG_FUNC {
+            var _e = h_call_2(emit_fn, ctx, JsVal.of_str("llm/models-updated"), h_gp(st, "provider"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "cache_dispose_effect" {
+        return h_mk_cb("cache_dispose_run", st)
+    }
+    if op == "cache_dispose_run" {
+        var cache = h_gp(st, "cache")
+        return h_call_0(h_gp(cache.share(), "dispose"), cache)
+    }
+    if op == "settings_inject" {
+        var child = args.get(0).share()
+        var cst = JsVal.of_object()
+        cst.set_str("child", child.share())
+        cst.set_str("fiber", h_gp(h_gp(st, "ctx"), "fiber"))
+        var eff_fn = h_gp(child.share(), "effect")
+        if eff_fn.tag() == TAG_FUNC {
+            var _e = h_call_1(eff_fn, child, h_mk_cb("settings_configure", cst))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "settings_configure" {
+        var child = h_gp(st.share(), "child")
+        var settings = h_gp(child, "settings")
+        if is_nullable(settings.share()) { return JsVal.of_undefined() }
+        var cfg_fn = h_gp(settings.share(), "configure")
+        if cfg_fn.tag() == TAG_FUNC {
+            var cfg = JsVal.of_object()
+            cfg.set_str("auto", JsVal.of_bool(false))
+            return h_call_2(cfg_fn, settings, cfg, h_gp(st, "fiber"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "resolve_user_id" {
+        var cached = h_gp(st.share(), "userId")
+        if cached.tag() == TAG_STR && cached.as_str().len() > 0 {
+            return cached
+        }
+        var uid = get_or_create_anonymous_user_id(JsVal.of_undefined())
+        var uid_v = JsVal.of_str(uid)
+        st.set_str("userId", uid_v.share())
+        return uid_v
+    }
+    if op == "on_replay_degrade" {
+        var info = args.get(0).share()
+        var prov = h_gp(info.share(), "provider").as_str()
+        var model = h_gp(info.share(), "model").as_str()
+        var reason = h_gp(info, "reason").as_str()
+        var key = prov.clone() + "/" + model.clone() + char.from_codepoint(0).to(Str) + reason.clone()
+        var seen = h_gp(st.share(), "degradedReplays")
+        if h_arr_has_str(seen.share(), key.clone()) {
+            return JsVal.of_undefined()
+        }
+        seen.arr_push(JsVal.of_str(key))
+        var msg = "llm-deepseek: unusable Messages replay state on assistant history for route \"" + prov + "/" + model + "\"; sending provider-neutral content (" + reason + ")"
+        h_logger_warn_1(h_gp(st, "ctx"), msg)
+        return JsVal.of_undefined()
+    }
+    if op == "on_ext_omitted" {
+        var info = args.get(0).share()
+        var prov = h_gp(info.share(), "provider").as_str()
+        var model = h_gp(info.share(), "model").as_str()
+        var route = prov + "/" + model
+        var seen = h_gp(st.share(), "omittedRoutes")
+        if h_arr_has_str(seen.share(), route.clone()) {
+            return JsVal.of_undefined()
+        }
+        seen.arr_push(JsVal.of_str(route.clone()))
+        var fields_s = h_join_str_array(h_gp(info.share(), "fields"), ", ")
+        var msg = "llm-deepseek: sending route \"" + route + "\" without request extension fields " + fields_s + " because they failed to serialize: %o"
+        h_logger_warn_2(h_gp(st, "ctx"), msg, h_gp(info, "error"))
+        return JsVal.of_undefined()
+    }
+    if op == "on_ext_unaccepted" {
+        var info = args.get(0).share()
+        var prov = h_gp(info.share(), "provider").as_str()
+        var model = h_gp(info.share(), "model").as_str()
+        var route = prov + "/" + model
+        var seen = h_gp(st.share(), "unacceptedRoutes")
+        if h_arr_has_str(seen.share(), route.clone()) {
+            return JsVal.of_undefined()
+        }
+        seen.arr_push(JsVal.of_str(route.clone()))
+        var msg = "llm-deepseek: route \"" + route + "\" request extension acceptance failed; contributors resend on a later request: %o"
+        h_logger_warn_2(h_gp(st, "ctx"), msg, h_gp(info, "error"))
+        return JsVal.of_undefined()
+    }
+    if op == "resolve_attachments" {
+        var ctx = h_gp(st, "ctx")
+        var gfn = h_gp(ctx.share(), "get")
+        if gfn.tag() == TAG_FUNC {
+            return h_call_1(gfn, ctx, JsVal.of_str("attachments"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "map_host_path" {
+        var ctx = h_gp(st, "ctx")
+        var gfn = h_gp(ctx.share(), "get")
+        if gfn.tag() != TAG_FUNC { return JsVal.of_undefined() }
+        var fss = h_call_1(gfn, ctx, JsVal.of_str("fs"))
+        if is_nullable(fss.share()) { return JsVal.of_undefined() }
+        var mfn = h_gp(fss.share(), "processPathFromHostPath")
+        if mfn.tag() != TAG_FUNC { return JsVal.of_undefined() }
+        return h_call_1(mfn, fss, args.get(0).share())
+    }
+    if op == "resolve_image_access" {
+        var attachments = args.get(0).share()
+        var img_ref = args.get(1).share()
+        return resolve_image_attachment_access(attachments, h_mk_cb("map_host_path", st), img_ref)
+    }
+    if op == "noop_accept_ext" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "prepare_extensions" {
+        var ctx = h_gp(st, "ctx")
+        var gfn = h_gp(ctx.share(), "get")
+        if gfn.tag() == TAG_FUNC {
+            var svc = h_call_1(gfn, ctx, JsVal.of_str("deepseekLlmApiExtensions"))
+            if !is_nullable(svc.share()) {
+                var pfn = h_gp(svc.share(), "prepare")
+                if pfn.tag() == TAG_FUNC {
+                    return h_call_1(pfn, svc, args.get(0).share())
+                }
+            }
+        }
+        var empty = JsVal.of_object()
+        empty.set_str("fields", JsVal.of_object())
+        empty.set_str("accept", h_mk_cb("noop_accept_ext", JsVal.of_object()))
+        return promise_resolve(empty)
+    }
+    if op == "on_volatile_update" {
+        var deps = h_gp(st.share(), "deps")
+        var opts_fn = h_gp(deps, "options")
+        var caught = ""
+        var policy = JsVal.of_undefined()
+        try {
+            policy = h_gp(h_call_0(opts_fn, JsVal.of_undefined()), "retryPolicy")
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            h_logger_warn_val(h_gp(st, "ctx"), take_thrown_val(caught))
+            return JsVal.of_undefined()
+        }
+        var prev = h_gp(st.share(), "registeredPolicy")
+        if deep_equal_json(policy.share(), prev) {
+            return JsVal.of_undefined()
+        }
+        var reg = h_gp(st.share(), "registration")
+        var prov_arr = JsVal.of_array()
+        prov_arr.arr_push(h_gp(st.share(), "provider"))
+        var _rep = h_call_1(h_gp(reg.share(), "replace"), reg, prov_arr)
+        st.set_str("registeredPolicy", policy)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type HostCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return h_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = HostCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn h_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = HostCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Own a route's listing refreshes, stderr diagnostics, and catalog-change notifications
+/// (`createModelListingCache`).
+pub fn create_model_listing_cache(ctx JsVal, owner Str, provider Str, dependencies JsVal) JsVal {
+    var tag = "[" + owner + "]"
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    st.set_str("owner", JsVal.of_str(owner.clone()))
+    st.set_str("provider", JsVal.of_str(provider))
+    st.set_str("tag", JsVal.of_str(tag))
+
+    var deps = JsVal.of_object()
+    h_copy_if_present(deps.share(), dependencies.share(), "settings")
+    h_copy_if_present(deps.share(), dependencies.share(), "credential")
+    h_copy_if_present(deps.share(), dependencies, "load")
+    deps.set_str("now", h_mk_cb("cache_now", st.share()))
+    deps.set_str("info", h_mk_cb("cache_info", st.share()))
+    deps.set_str("warn", h_mk_cb("cache_warn", st.share()))
+    deps.set_str("changed", h_mk_cb("cache_changed", st.share()))
+
+    var cache = new_model_listing_cache(deps)
+    st.set_str("cache", cache.share())
+
+    var eff_fn = h_gp(ctx.share(), "effect")
+    if eff_fn.tag() == TAG_FUNC {
+        var _e = h_call_2(eff_fn, ctx, h_mk_cb("cache_dispose_effect", st), JsVal.of_str(owner + ": model listing"))
+    }
+    return cache
+}
+
+/// Register one provider with request-local transport services and live retry policy
+/// (`registerDeepSeekProvider`).
+pub fn register_deepseek_provider(ctx JsVal, provider Str, dependencies JsVal) void {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    st.set_str("provider", JsVal.of_str(provider.clone()))
+    st.set_str("deps", dependencies.share())
+    st.set_str("userId", JsVal.of_undefined())
+    st.set_str("degradedReplays", JsVal.of_array())
+    st.set_str("omittedRoutes", JsVal.of_array())
+    st.set_str("unacceptedRoutes", JsVal.of_array())
+
+    var inj_fn = h_gp(ctx.share(), "inject")
+    if inj_fn.tag() == TAG_FUNC {
+        var req_svcs = JsVal.of_array()
+        req_svcs.arr_push(JsVal.of_str("settings"))
+        var _inj = h_call_2(inj_fn, ctx.share(), req_svcs, h_mk_cb("settings_inject", st.share()))
+    }
+
+    var adapter_opts = JsVal.of_object()
+    h_copy_if_present(adapter_opts.share(), dependencies.share(), "options")
+    h_copy_if_present(adapter_opts.share(), dependencies.share(), "resolveAuth")
+    h_copy_if_present(adapter_opts.share(), dependencies.share(), "providerName")
+    h_copy_if_present(adapter_opts.share(), dependencies.share(), "discoverModels")
+    h_copy_if_present(adapter_opts.share(), dependencies.share(), "connect")
+    h_copy_if_present(adapter_opts.share(), dependencies.share(), "admit")
+    h_copy_if_present(adapter_opts.share(), dependencies.share(), "fetch")
+    h_copy_if_present(adapter_opts.share(), dependencies.share(), "resolveFiles")
+    adapter_opts.set_str("resolveUserId", h_mk_cb("resolve_user_id", st.share()))
+    adapter_opts.set_str("onReplayDegrade", h_mk_cb("on_replay_degrade", st.share()))
+    adapter_opts.set_str("onExtensionsOmitted", h_mk_cb("on_ext_omitted", st.share()))
+    adapter_opts.set_str("onExtensionsUnaccepted", h_mk_cb("on_ext_unaccepted", st.share()))
+    adapter_opts.set_str("resolveAttachments", h_mk_cb("resolve_attachments", st.share()))
+    adapter_opts.set_str("resolveImageAccess", h_mk_cb("resolve_image_access", st.share()))
+    adapter_opts.set_str("prepareExtensions", h_mk_cb("prepare_extensions", st.share()))
+
+    var adapter = create_deepseek_adapter(adapter_opts)
+    var llm = h_gp(ctx.share(), "llm")
+    var prov_arr = JsVal.of_array()
+    prov_arr.arr_push(JsVal.of_str(provider))
+    var registration = h_call_2(h_gp(llm.share(), "registerAdapter"), llm, prov_arr, adapter)
+    st.set_str("registration", registration)
+
+    var registered_policy = h_gp(h_call_0(h_gp(dependencies, "options"), JsVal.of_undefined()), "retryPolicy")
+    st.set_str("registeredPolicy", registered_policy)
+
+    var on_fn = h_gp(ctx.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var _on = h_call_2(on_fn, ctx, JsVal.of_str("loader/volatile-update"), h_mk_cb("on_volatile_update", st))
+    }
+}
