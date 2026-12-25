@@ -1,0 +1,254 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek-account` config mirrored from
+// `packages/llm/llm-deepseek-account/src/config.ts`
+// (blob acf1d3f07a83c32f2c5ba5a35d717d4f191a5312) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.is_volatile
+use cosmokit.index.volatile_get
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm_deepseek.index.catalog_model_fields
+use dsh_llm_deepseek.index.deep_seek_config_fields
+use dsh_llm_deepseek.index.model_listing_config_fields
+use dsh_llm_deepseek.index.model_listing_url
+use dsh_llm_deepseek.index.resolve_adapter_options as resolve_protocol_options
+use dsh_llm_deepseek.index.resolve_listing_timing
+use schemastery.index.schema_array
+use schemastery.index.schema_const
+use schemastery.index.schema_dict
+use schemastery.index.schema_object
+use schemastery.index.schema_union
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+/// Structural carrier for `Config`.
+pub type Config {
+    pub js_val JsVal
+}
+
+/// Structural carrier for `AccountOptions`.
+pub type AccountOptions {
+    pub js_val JsVal
+}
+
+/// Structural carrier for `ResolvedAccountOptions`.
+pub type ResolvedAccountOptions {
+    pub js_val JsVal
+}
+
+fn dac_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn dac_unwrap_volatile(v JsVal) JsVal {
+    if is_volatile(v.share()) {
+        return volatile_get(v)
+    }
+    if v.tag() == TAG_OBJECT {
+        var gfn = dac_gp(v.share(), "get")
+        if gfn.tag() == TAG_FUNC {
+            return proxy_apply(gfn, v, List<JsVal>.new())
+        }
+    }
+    return v
+}
+
+fn dac_throw_error(msg Str, cause JsVal) void {
+    var err = new_error_with_stack(msg.clone(), "Error: " + msg)
+    if cause.tag() != TAG_UNDEFINED {
+        err.set_str("cause", cause)
+    }
+    throw_js_val(err)
+}
+
+fn dac_error_string(err JsVal) Str {
+    if is_nullable(err.share()) {
+        return "undefined"
+    }
+    if err.tag() == TAG_OBJECT {
+        var nm = dac_gp(err.share(), "name")
+        var ms = dac_gp(err.share(), "message")
+        if ms.tag() == TAG_STR {
+            var prefix = "Error"
+            if nm.tag() == TAG_STR && nm.as_str().len() > 0 {
+                prefix = nm.as_str()
+            }
+            if ms.as_str().len() > 0 {
+                return prefix + ": " + ms.as_str()
+            }
+            return prefix
+        }
+    }
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    return "Error"
+}
+
+fn dac_copy_fields_into(target JsVal, src JsVal, skip_key Str) void {
+    if is_nullable(src.share()) || src.tag() != TAG_OBJECT {
+        return
+    }
+    var ks = src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        if skip_key.len() == 0 || k != skip_key {
+            target.set_str(k.clone(), dac_gp(src.share(), k))
+        }
+        i = i + 1
+    }
+}
+
+/// Account route configuration schema (`Config`).
+pub fn config_schema() JsVal {
+    var fields = JsVal.of_object()
+    dac_copy_fields_into(fields.share(), deep_seek_config_fields(), "models")
+    dac_copy_fields_into(fields.share(), model_listing_config_fields(), "")
+
+    var ov_fields = JsVal.of_object()
+    dac_copy_fields_into(ov_fields.share(), catalog_model_fields(), "")
+    var mod_items = List<JsVal>.new()
+    var m_text = schema_const(JsVal.of_str("text")).raw
+    var m_image = schema_const(JsVal.of_str("image")).raw
+    mod_items.push(m_text.move)
+    mod_items.push(m_image.move)
+    // No default, unlike a models entry: an absent list materializes as [], which reads as inherited.
+    ov_fields.set_str("inputModalities", schema_array(schema_union(mod_items).raw).raw)
+
+    var model_ov = schema_object(ov_fields).raw
+    fields.set_str("modelOverrides", schema_dict(model_ov).default_val(JsVal.of_object()).volatile().raw)
+    return schema_object(fields).raw
+}
+
+/// Read the current value behind every reference of a validated Config (`plainAccountOptions`).
+pub fn plain_account_options(config JsVal) JsVal {
+    var out = JsVal.of_object()
+    if is_nullable(config.share()) || config.tag() != TAG_OBJECT {
+        return out
+    }
+    var ks = config.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        out.set_str(k.clone(), dac_unwrap_volatile(dac_gp(config.share(), k)))
+        i = i + 1
+    }
+    return out
+}
+
+fn resolve_override(id Str, raw_ov JsVal) JsVal {
+    if id.len() == 0 {
+        dac_throw_error("llm-deepseek-account: modelOverrides keys must be non-empty model ids", JsVal.of_undefined())
+        return JsVal.of_object()
+    }
+    var ov = raw_ov.share()
+    if !is_nullable(ov.share()) && ov.tag() == TAG_OBJECT && ov.has_own(JsKey.str("id")) {
+        dac_throw_error("llm-deepseek-account: modelOverrides." + id + " sets \"id\", which is its key", JsVal.of_undefined())
+        return JsVal.of_object()
+    }
+    var declared = JsVal.of_object()
+    if !is_nullable(ov.share()) && ov.tag() == TAG_OBJECT {
+        var ks = ov.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            var v = dac_gp(ov.share(), k.clone())
+            if v.tag() == TAG_UNDEFINED || (v.tag() == TAG_ARRAY && v.arr_len() == 0) {
+                i = i + 1
+                continue
+            }
+            declared.set_str(k, v)
+            i = i + 1
+        }
+    }
+
+    var stand_in = JsVal.of_object()
+    var default_mods = JsVal.of_array()
+    default_mods.arr_push(JsVal.of_str("text"))
+    default_mods.arr_push(JsVal.of_str("image"))
+    stand_in.set_str("inputModalities", default_mods)
+    dac_copy_fields_into(stand_in.share(), declared.share(), "")
+    stand_in.set_str("id", JsVal.of_str(id.clone()))
+
+    var models = JsVal.of_array()
+    models.arr_push(stand_in)
+    var probe = JsVal.of_object()
+    probe.set_str("models", models)
+
+    var caught = ""
+    try {
+        var _ok = resolve_protocol_options(probe, JsVal.of_undefined())
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        var err_val = take_thrown_val(caught)
+        var msg = "llm-deepseek-account: modelOverrides." + id + " is invalid: " + dac_error_string(err_val.share())
+        dac_throw_error(msg, err_val)
+        return JsVal.of_object()
+    }
+    return declared
+}
+
+/// Resolve raw account settings to validated protocol, catalog, and override facts (`resolveAccountOptions`).
+pub fn resolve_account_options(options JsVal, environment JsVal) JsVal {
+    if !is_nullable(options.share()) && options.tag() == TAG_OBJECT && options.has_own(JsKey.str("models")) {
+        dac_throw_error(
+            "llm-deepseek-account: models is no longer configurable; the account /models listing supplies the catalog. Remove models from this entry and adjust single models with modelOverrides.<model id>",
+            JsVal.of_undefined()
+        )
+        return JsVal.of_undefined()
+    }
+    var timing = resolve_listing_timing(options.share(), "llm-deepseek-account")
+    var protocol_opts = JsVal.of_object()
+    if !is_nullable(options.share()) && options.tag() == TAG_OBJECT {
+        var ks = options.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            if k != "modelsTimeoutMs" && k != "modelsMaxAgeMs" && k != "modelOverrides" {
+                protocol_opts.set_str(k.clone(), dac_gp(options.share(), k))
+            }
+            i = i + 1
+        }
+    }
+    var protocol = resolve_protocol_options(protocol_opts, environment)
+
+    var catalog = JsVal.of_object()
+    var base_url = dac_gp(protocol.share(), "baseURL").as_str()
+    catalog.set_str("url", JsVal.of_str(model_listing_url(base_url)))
+    catalog.set_str("timeoutMs", dac_gp(timing.share(), "timeoutMs"))
+    catalog.set_str("maxAgeMs", dac_gp(timing, "maxAgeMs"))
+
+    var resolved_overrides = JsVal.of_object()
+    var raw_ovs = dac_gp(options, "modelOverrides")
+    if !is_nullable(raw_ovs.share()) && raw_ovs.tag() == TAG_OBJECT {
+        var oks = raw_ovs.own_enumerable_string_keys()
+        var oi = 0
+        while oi < oks.len() {
+            var oid = oks.get(oi).clone()
+            var rov = dac_gp(raw_ovs.share(), oid.clone())
+            resolved_overrides.set_str(oid.clone(), resolve_override(oid, rov))
+            oi = oi + 1
+        }
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("protocol", protocol)
+    out.set_str("catalog", catalog)
+    out.set_str("modelOverrides", resolved_overrides)
+    return out
+}

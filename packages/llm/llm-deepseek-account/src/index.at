@@ -1,0 +1,476 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek-account` plugin entry mirrored from
+// `packages/llm/llm-deepseek-account/src/index.ts`
+// (blob bda73bcedacde195596d74ed601ec683fd3f58ca) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Global `fetch` for listing requests and `console.warn` are abstracted via pure-Auto
+// injectable seams (zero native bindings, documented in `index.toml` `[gaps]`).
+
+pub use config.Config
+pub use config.config_schema
+pub use config.plain_account_options
+pub use config.resolve_account_options
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_launch_environment.index.launch_environment_of
+use dsh_llm.index.ACCOUNT_QUOTA_EXCEEDED_CODE
+use dsh_llm.index.QUOTA_EXCEEDED_CODE
+use dsh_llm.index.app_identity
+use dsh_llm.index.is_llm_error
+use dsh_llm.index.llm_error_create
+use dsh_llm_deepseek.index.catalog_model_info
+use dsh_llm_deepseek.index.create_model_listing_cache
+use dsh_llm_deepseek.index.refuse_listed_model
+use dsh_llm_deepseek.index.register_deepseek_provider
+use dsh_llm_deepseek.index.reject_deepseek_account_token
+use dsh_llm_deepseek.index.request_model_listing
+use dsh_llm_deepseek.index.resolve_adapter_options as resolve_protocol_options
+use dsh_llm_deepseek.index.resolve_deepseek_account_token
+use dsh_llm_deepseek.index.resolve_listed_catalog
+
+pub const name Str = "llm-deepseek-account"
+
+const PROVIDER Str = "deepseek-account"
+const TOKEN_HEADER Str = "x-dsh-auth-token"
+const LOG_TAG Str = "[llm-deepseek-account]"
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+var _da_fetch_box List<JsVal> = List<JsVal>.new()
+var _da_warn_logs List<JsVal> = List<JsVal>.new()
+
+/// Return plugin `inject` service list (`["llm"]`).
+pub fn inject_services() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str("llm"))
+    return arr
+}
+
+/// Configure the pure-Auto `fetch` seam used by `request_model_listing`.
+pub fn set_account_listing_fetch(fetch_fn JsVal) void {
+    _da_fetch_box = List<JsVal>.new()
+    if fetch_fn.tag() == TAG_FUNC {
+        _da_fetch_box.push(fetch_fn.move)
+    }
+}
+
+/// Clear the pure-Auto `fetch` seam for listing requests.
+pub fn reset_account_listing_fetch() void {
+    _da_fetch_box = List<JsVal>.new()
+}
+
+/// Reset captured `[llm-deepseek-account]` console warnings.
+pub fn account_reset_logs() void {
+    _da_warn_logs = List<JsVal>.new()
+}
+
+/// Return and clear captured `[llm-deepseek-account]` console warnings.
+pub fn account_take_warn_logs() JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < _da_warn_logs.len() {
+        out.arr_push(_da_warn_logs.get(i).share())
+        i = i + 1
+    }
+    _da_warn_logs = List<JsVal>.new()
+    return out
+}
+
+fn da_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn da_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn da_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn da_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn da_ctx_struct(ctx_js JsVal) Context {
+    var rid = 0
+    var refl = da_gp(ctx_js.share(), "reflect")
+    if !is_nullable(refl) {
+        var rv = da_gp(refl, "_root_id")
+        if rv.tag() == TAG_INT {
+            rid = rv.as_int()
+        }
+    }
+    return Context { js_val: ctx_js, root_id: rid }
+}
+
+fn da_settings(st JsVal) JsVal {
+    var cfg = da_gp(st.share(), "config")
+    var env = da_gp(st, "environment")
+    return resolve_account_options(plain_account_options(cfg), env)
+}
+
+fn da_copy_obj(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if is_nullable(src.share()) || src.tag() != TAG_OBJECT {
+        return out
+    }
+    var ks = src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        out.set_str(k.clone(), da_gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn da_failure_opts_with_cause(error JsVal) JsVal {
+    var opts = JsVal.of_object()
+    var failure = da_gp(error.share(), "failure")
+    if !is_nullable(failure.share()) && failure.tag() == TAG_OBJECT {
+        var sv = da_gp(failure.share(), "status")
+        if sv.tag() != TAG_UNDEFINED { opts.set_str("status", sv) }
+        var rv = da_gp(failure.share(), "providerRetryAfterMs")
+        if rv.tag() != TAG_UNDEFINED { opts.set_str("providerRetryAfterMs", rv) }
+        var qv = da_gp(failure.share(), "requestId")
+        if qv.tag() != TAG_UNDEFINED { opts.set_str("requestId", qv) }
+        var ov = da_gp(failure.share(), "offloadImages")
+        if ov.tag() != TAG_UNDEFINED { opts.set_str("offloadImages", ov) }
+    }
+    opts.set_str("cause", error)
+    return opts
+}
+
+fn da_settings_ns(ctx_js JsVal) Str {
+    var fiber = da_gp(ctx_js, "fiber")
+    if !is_nullable(fiber.share()) {
+        var entry = da_gp(fiber, "entry")
+        if !is_nullable(entry.share()) {
+            var opts = da_gp(entry, "options")
+            if !is_nullable(opts.share()) {
+                var id_v = da_gp(opts, "id")
+                if id_v.tag() == TAG_STR && id_v.as_str().len() > 0 {
+                    return id_v.as_str()
+                }
+            }
+        }
+    }
+    return name
+}
+
+fn da_connection_of(st JsVal, listing_view JsVal) JsVal {
+    var resolved = da_settings(st.share())
+    var protocol = da_gp(resolved.share(), "protocol")
+    var listing = JsVal.of_undefined()
+    if !is_nullable(listing_view.share()) {
+        listing = da_gp(listing_view, "listing")
+    }
+    var entries = JsVal.of_undefined()
+    if !is_nullable(listing.share()) {
+        entries = da_gp(listing.share(), "entries")
+    }
+    var input = JsVal.of_object()
+    input.set_str("listing", entries)
+    input.set_str("supported", da_gp(st.share(), "supported"))
+    input.set_str("overrides", da_gp(resolved, "modelOverrides"))
+    input.set_str("routeMaxTokens", da_gp(protocol.share(), "maxTokens"))
+    input.set_str("clientVersion", da_gp(app_identity(), "version"))
+    var result = resolve_listed_catalog(input)
+
+    var prev = da_gp(st.share(), "loggedListing")
+    var same = false
+    if is_nullable(listing.share()) && is_nullable(prev.share()) {
+        same = true
+    } else if !is_nullable(listing.share()) && !is_nullable(prev.share()) && listing.same_ref(prev) {
+        same = true
+    }
+    if !same {
+        st.set_str("loggedListing", listing)
+        var problems = da_gp(result.share(), "problems")
+        if !is_nullable(problems.share()) && problems.tag() == TAG_ARRAY {
+            var pi = 0
+            while pi < problems.arr_len() {
+                var item = JsVal.of_array()
+                item.arr_push(JsVal.of_str(LOG_TAG))
+                item.arr_push(problems.arr_get(pi))
+                _da_warn_logs.push(item.move)
+                pi = pi + 1
+            }
+        }
+    }
+
+    var out = da_copy_obj(protocol)
+    out.set_str("models", da_gp(result.share(), "resolution"))
+    out.set_str("catalog", result)
+    return out
+}
+
+fn da_discovered(st JsVal, listing_view JsVal) JsVal {
+    var conn = da_connection_of(st.share(), listing_view)
+    var catalog = da_gp(conn.share(), "catalog")
+    var ov_errs = da_gp(catalog, "overrideErrors")
+    var has_err = false
+    var err_str = ""
+    if !is_nullable(ov_errs.share()) && ov_errs.tag() == TAG_ARRAY && ov_errs.arr_len() > 0 {
+        has_err = true
+        var i = 0
+        while i < ov_errs.arr_len() {
+            if i > 0 { err_str = err_str + "; " }
+            err_str = err_str + ov_errs.arr_get(i).as_str()
+            i = i + 1
+        }
+    }
+    var prev_has = da_gp(st.share(), "hasReportedError").as_bool()
+    var prev_str = da_gp(st.share(), "reportedError").as_str()
+    if has_err != prev_has || (has_err && err_str != prev_str) {
+        st.set_str("hasReportedError", JsVal.of_bool(has_err))
+        st.set_str("reportedError", JsVal.of_str(err_str.clone()))
+        var dir = da_gp(st.share(), "directory")
+        var repl = da_gp(dir.share(), "replace")
+        if repl.tag() == TAG_FUNC {
+            var next_entry = da_copy_obj(da_gp(st, "entry"))
+            if has_err {
+                next_entry.set_str("error", JsVal.of_str(err_str))
+            }
+            var list = JsVal.of_array()
+            list.arr_push(next_entry)
+            var _r = da_call_1(repl, dir, list)
+        }
+    }
+    return conn
+}
+
+fn da_map_models(provider Str, models JsVal, badges JsVal) JsVal {
+    var out = JsVal.of_array()
+    if is_nullable(models.share()) || models.tag() != TAG_ARRAY {
+        return out
+    }
+    var i = 0
+    while i < models.arr_len() {
+        var m = models.arr_get(i)
+        var badge = JsVal.of_undefined()
+        if !is_nullable(badges.share()) && badges.tag() == TAG_OBJECT {
+            var mid = da_gp(m.share(), "id").as_str()
+            badge = da_gp(badges.share(), mid)
+        }
+        out.arr_push(catalog_model_info(provider, m, badge))
+        i = i + 1
+    }
+    return out
+}
+
+fn da_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "rethrow" {
+        return promise_reject(args.get(0).share())
+    }
+    if op == "ret_state" {
+        return st.share()
+    }
+    if op == "cache_settings" {
+        return da_gp(da_settings(st), "catalog")
+    }
+    if op == "cache_credential" {
+        var url = args.get(0).as_str()
+        return resolve_deepseek_account_token(da_gp(st, "ctx"), url)
+    }
+    if op == "cache_load" {
+        var url = args.get(0).as_str()
+        var token = args.get(1).share()
+        var sig = args.get(2).share()
+        var headers = JsVal.of_object()
+        headers.set_str(TOKEN_HEADER, token)
+        var fetch_fn = JsVal.of_undefined()
+        if _da_fetch_box.len() > 0 {
+            fetch_fn = _da_fetch_box.get(0).share()
+        }
+        return request_model_listing(url, headers, sig, fetch_fn)
+    }
+    if op == "prov_options" {
+        var catalog = da_gp(st.share(), "catalog")
+        var cur = da_call_0(da_gp(catalog.share(), "current"), catalog)
+        return da_connection_of(st, cur)
+    }
+    if op == "prov_connect" {
+        var sig = JsVal.of_undefined()
+        if args.len() > 0 { sig = args.get(0).share() }
+        var catalog = da_gp(st.share(), "catalog")
+        var cat_cfg = da_gp(da_settings(st.share()), "catalog")
+        var vp = da_call_2(da_gp(catalog.share(), "view"), catalog, cat_cfg, sig)
+        return promise_then(promise_resolve(vp), da_mk_cb("connect_ok", st), da_mk_cb("rethrow", JsVal.of_object()))
+    }
+    if op == "connect_ok" {
+        return da_connection_of(st, args.get(0).share())
+    }
+    if op == "prov_auth" {
+        var conn = args.get(0).share()
+        var base_url = da_gp(conn, "baseURL").as_str()
+        var ctx_js = da_gp(st.share(), "ctx")
+        var tp = resolve_deepseek_account_token(ctx_js, base_url)
+        return promise_then(promise_resolve(tp), da_mk_cb("after_auth_token", st), da_mk_cb("rethrow", JsVal.of_object()))
+    }
+    if op == "after_auth_token" {
+        var token = args.get(0).share()
+        if is_nullable(token.share()) {
+            return promise_reject(llm_error_create(
+                JsVal.of_str("Sign in to DeepSeek to use the account provider. The request destination must allow account authentication."),
+                JsVal.of_str("ACCOUNT_SIGN_IN_REQUIRED"),
+                JsVal.of_undefined()
+            ))
+        }
+        var hdrs = JsVal.of_object()
+        hdrs.set_str(TOKEN_HEADER, token.share())
+        var err_st = JsVal.of_object()
+        err_st.set_str("ctx", da_gp(st, "ctx"))
+        err_st.set_str("token", token)
+        var out = JsVal.of_object()
+        out.set_str("headers", hdrs)
+        out.set_str("onRequestError", da_mk_cb("on_request_error", err_st))
+        return out
+    }
+    if op == "on_request_error" {
+        var error = args.get(0).share()
+        if !is_llm_error(error.share()) {
+            return promise_resolve(error)
+        }
+        var code = da_gp(error.share(), "code").as_str()
+        if code == QUOTA_EXCEEDED_CODE {
+            var msg = da_gp(error.share(), "message")
+            var opts = da_failure_opts_with_cause(error)
+            return promise_resolve(llm_error_create(msg, JsVal.of_str(ACCOUNT_QUOTA_EXCEEDED_CODE), opts))
+        }
+        var status_v = da_gp(da_gp(error.share(), "failure"), "status")
+        if status_v.tag() != TAG_INT || status_v.as_int() != 401 {
+            return promise_resolve(error)
+        }
+        var msg2 = da_gp(error.share(), "message")
+        var opts2 = da_failure_opts_with_cause(error)
+        var rejected = llm_error_create(msg2, JsVal.of_str("ACCOUNT_TOKEN_INVALID"), opts2)
+        var rp = reject_deepseek_account_token(da_gp(st.share(), "ctx"), da_gp(st, "token").as_str())
+        var ret = da_mk_cb("ret_state", rejected)
+        return promise_then(promise_resolve(rp), ret.share(), ret)
+    }
+    if op == "prov_admit" {
+        var conn = args.get(0).share()
+        var model = args.get(1).as_str()
+        var refusals = da_gp(da_gp(conn, "catalog"), "refusals")
+        var refusal = da_gp(refusals, model.clone())
+        refuse_listed_model(model, refusal)
+        return JsVal.of_undefined()
+    }
+    if op == "prov_discover" {
+        var prov = args.get(0).as_str()
+        var catalog = da_gp(st.share(), "catalog")
+        var cat_cfg = da_gp(da_settings(st.share()), "catalog")
+        var vp = da_call_1(da_gp(catalog.share(), "view"), catalog, cat_cfg)
+        var dst = JsVal.of_object()
+        dst.set_str("st", st)
+        dst.set_str("provider", JsVal.of_str(prov))
+        return promise_then(promise_resolve(vp), da_mk_cb("discover_ok", dst), da_mk_cb("rethrow", JsVal.of_object()))
+    }
+    if op == "discover_ok" {
+        var listing_view = args.get(0).share()
+        var auth_v = da_gp(listing_view.share(), "authenticated")
+        if !(auth_v.tag() == TAG_BOOL && auth_v.as_bool()) {
+            return JsVal.of_array()
+        }
+        var base_st = da_gp(st.share(), "st")
+        var prov = da_gp(st, "provider").as_str()
+        var conn = da_discovered(base_st, listing_view)
+        var cat = da_gp(conn, "catalog")
+        return da_map_models(prov, da_gp(cat.share(), "offered"), da_gp(cat, "badges"))
+    }
+    return JsVal.of_undefined()
+}
+
+type DaAccCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return da_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DaAccCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn da_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = DaAccCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Register the DeepSeek account provider plugin (`apply`).
+pub fn apply(ctx JsVal, config JsVal) void {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    st.set_str("config", config)
+    st.set_str("environment", launch_environment_of(da_ctx_struct(ctx.share())))
+    st.set_str("loggedListing", JsVal.of_undefined())
+    st.set_str("hasReportedError", JsVal.of_bool(false))
+    st.set_str("reportedError", JsVal.of_str(""))
+
+    // Validate eagerly on mount.
+    var _initial = da_settings(st.share())
+    var supported = da_gp(resolve_protocol_options(JsVal.of_object(), JsVal.of_undefined()), "models")
+    st.set_str("supported", supported)
+
+    var cache_deps = JsVal.of_object()
+    cache_deps.set_str("settings", da_mk_cb("cache_settings", st.share()))
+    cache_deps.set_str("credential", da_mk_cb("cache_credential", st.share()))
+    cache_deps.set_str("load", da_mk_cb("cache_load", st.share()))
+    var catalog = create_model_listing_cache(ctx.share(), name, PROVIDER, cache_deps)
+    st.set_str("catalog", catalog)
+
+    var entry = JsVal.of_object()
+    entry.set_str("provider", JsVal.of_str(PROVIDER))
+    entry.set_str("displayName", JsVal.of_str("DeepSeek Account"))
+    entry.set_str("settingsNs", JsVal.of_str(da_settings_ns(ctx.share())))
+    entry.set_str("settingsPath", JsVal.of_array())
+    st.set_str("entry", entry.share())
+
+    var directory = JsVal.of_undefined()
+    var llm = da_gp(ctx.share(), "llm")
+    var reg_cfg_fn = da_gp(llm.share(), "registerConfigurableProviders")
+    if reg_cfg_fn.tag() == TAG_FUNC {
+        var provs = JsVal.of_array()
+        provs.arr_push(entry)
+        directory = da_call_1(reg_cfg_fn, llm, provs)
+    }
+    st.set_str("directory", directory)
+
+    var pdeps = JsVal.of_object()
+    pdeps.set_str("providerName", JsVal.of_str("DeepSeek Account"))
+    pdeps.set_str("options", da_mk_cb("prov_options", st.share()))
+    pdeps.set_str("connect", da_mk_cb("prov_connect", st.share()))
+    pdeps.set_str("resolveAuth", da_mk_cb("prov_auth", st.share()))
+    pdeps.set_str("admit", da_mk_cb("prov_admit", st.share()))
+    pdeps.set_str("discoverModels", da_mk_cb("prov_discover", st))
+    register_deepseek_provider(ctx, PROVIDER, pdeps)
+}
