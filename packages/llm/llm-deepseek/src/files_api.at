@@ -1,0 +1,838 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` Files API client mirrored from
+// `packages/llm/llm-deepseek/src/files-api.ts`
+// (blob 9aa1f005d74c31f56d35aeea279f23c4d72bc2bb) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Uses injected `fetch` seam and pure-Auto ISO-8601 UTC/offset parser, FormData,
+// and case-insensitive Headers carriers (documented in `files-api.toml` `[gaps]`).
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_llm.index.attribution_headers
+use dsh_llm.index.llm_error_create
+use file_id.deep_seek_file_id
+use messages_api.MESSAGES_FILES_BETA
+use messages_api.messages_api_root
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Minimum provider-supported file lifetime (`MIN_FILE_EXPIRY_SECONDS`).
+pub const MIN_FILE_EXPIRY_SECONDS int = 3600
+/// Maximum provider-supported file lifetime (`MAX_FILE_EXPIRY_SECONDS`).
+pub const MAX_FILE_EXPIRY_SECONDS int = 2592000
+/// Maximum Files API upload size (`MAX_FILE_UPLOAD_BYTES`).
+pub const MAX_FILE_UPLOAD_BYTES int = 134217728
+/// Current per-key file-count quota (`MAX_STORED_FILE_COUNT`).
+pub const MAX_STORED_FILE_COUNT int = 10000
+/// Current per-key storage quota (`MAX_STORED_FILE_BYTES`).
+pub const MAX_STORED_FILE_BYTES f64 = 26843545600.0d
+
+/// Structural carrier for `DeepSeekFilesError`.
+pub type DeepSeekFilesError {
+    pub js_val JsVal
+}
+
+/// Structural carrier for `DeepSeekFilesClient`.
+pub type DeepSeekFilesClient {
+    pub js_val JsVal
+}
+
+fn fa_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn fa_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn fa_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn fa_to_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn fa_contains(hay Str, needle Str) bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > hay.len() { return false }
+    var limit = hay.len() - needle.len()
+    var i = 0
+    while i <= limit {
+        if hay.slice(i, i + needle.len()).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn fa_floor_f64(x f64) f64 {
+    if x < 0.0d {
+        var t = x.to(i64).to(f64)
+        if t > x { return t - 1.0d }
+        return t
+    }
+    return x.to(i64).to(f64)
+}
+
+fn fa_is_nonneg_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() >= 0
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if !(f == f) { return false }
+        if f < 0.0d || f > 9007199254740991.0d { return false }
+        return f == fa_floor_f64(f)
+    }
+    return false
+}
+
+fn fa_num_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    return -1.0d
+}
+
+fn fa_parse_digits(s Str, start int, count int) int {
+    if start + count > s.len() { return -1 }
+    var val = 0
+    var i = 0
+    while i < count {
+        var cp = s.char_at(start + i).to_codepoint()
+        if cp < 48 || cp > 57 { return -1 }
+        val = val * 10 + (cp - 48)
+        i = i + 1
+    }
+    return val
+}
+
+fn fa_is_leap_year(y int) bool {
+    if (y % 400) == 0 { return true }
+    if (y % 100) == 0 { return false }
+    return (y % 4) == 0
+}
+
+fn fa_days_in_month(y int, m int) int {
+    if m == 2 {
+        if fa_is_leap_year(y) { return 29 }
+        return 28
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    return 31
+}
+
+// Howard Hinnant civil-to-days algorithm (days since 1970-01-01).
+fn fa_days_from_civil(y_in int, m int, d int) i64 {
+    var y = y_in.to(i64)
+    if m <= 2 { y = y - 1 }
+    var era = y / 400
+    if y < 0 && (y % 400) != 0 { era = era - 1 }
+    var yoe = y - era * 400
+    var mp = m.to(i64)
+    if m > 2 { mp = mp - 3 } else { mp = mp + 9 }
+    var doy = (153 * mp + 2) / 5 + d.to(i64) - 1
+    var doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+/// Parse ISO-8601 `YYYY-MM-DDTHH:mm:ss(.sss)?(Z|[+-]HH:MM)` to Unix epoch seconds (`f64`, or `-1.0d`).
+fn fa_parse_iso_epoch_sec(s Str) f64 {
+    if s.len() < 20 { return -1.0d }
+    if s.char_at(4).to_codepoint() != 45 || s.char_at(7).to_codepoint() != 45 { return -1.0d }
+    var sep = s.char_at(10).to_codepoint()
+    if sep != 84 && sep != 116 && sep != 32 { return -1.0d }
+    if s.char_at(13).to_codepoint() != 58 || s.char_at(16).to_codepoint() != 58 { return -1.0d }
+    var year = fa_parse_digits(s.clone(), 0, 4)
+    var month = fa_parse_digits(s.clone(), 5, 2)
+    var day = fa_parse_digits(s.clone(), 8, 2)
+    var hour = fa_parse_digits(s.clone(), 11, 2)
+    var minute = fa_parse_digits(s.clone(), 14, 2)
+    var second = fa_parse_digits(s.clone(), 17, 2)
+    if year < 0 || month < 1 || month > 12 || day < 1 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+        return -1.0d
+    }
+    if day > fa_days_in_month(year, month) { return -1.0d }
+    var pos = 19
+    if pos < s.len() && s.char_at(pos).to_codepoint() == 46 {
+        pos = pos + 1
+        var frac_start = pos
+        while pos < s.len() {
+            var fc = s.char_at(pos).to_codepoint()
+            if fc >= 48 && fc <= 57 { pos = pos + 1 } else { break }
+        }
+        if pos == frac_start { return -1.0d }
+    }
+    if pos >= s.len() { return -1.0d }
+    var offset_sec i64 = 0
+    var tz = s.char_at(pos).to_codepoint()
+    if tz == 90 || tz == 122 {
+        pos = pos + 1
+    } else if tz == 43 || tz == 45 {
+        var oh = fa_parse_digits(s.clone(), pos + 1, 2)
+        if oh < 0 || oh > 23 { return -1.0d }
+        pos = pos + 3
+        var om = 0
+        if pos < s.len() && s.char_at(pos).to_codepoint() == 58 {
+            om = fa_parse_digits(s.clone(), pos + 1, 2)
+            if om < 0 || om > 59 { return -1.0d }
+            pos = pos + 3
+        } else if pos + 2 <= s.len() {
+            om = fa_parse_digits(s.clone(), pos, 2)
+            if om < 0 || om > 59 { return -1.0d }
+            pos = pos + 2
+        }
+        var total_off = (oh * 3600 + om * 60).to(i64)
+        if tz == 43 { offset_sec = -total_off } else { offset_sec = total_off }
+    } else {
+        return -1.0d
+    }
+    if pos != s.len() { return -1.0d }
+    var days = fa_days_from_civil(year, month, day)
+    var secs = days * 86400 + (hour * 3600 + minute * 60 + second).to(i64) + offset_sec
+    if secs < 0 { return -1.0d }
+    return secs.to(f64)
+}
+
+fn fa_hex_digit(n int) Str {
+    var h = "0123456789ABCDEF"
+    return h.slice(n, n + 1).to(Str)
+}
+
+fn fa_byte_pct(b int) Str {
+    return "%" + fa_hex_digit((b / 16) % 16) + fa_hex_digit(b % 16)
+}
+
+/// RFC 3986 `encodeURIComponent` for UTF-8 strings.
+fn fa_encode_uri_component(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        var is_unreserved = (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) || cp == 45 || cp == 95 || cp == 46 || cp == 33 || cp == 126 || cp == 42 || cp == 39 || cp == 40 || cp == 41
+        if is_unreserved {
+            out = out + char.from_codepoint(cp).to(Str)
+        } else if cp < 128 {
+            out = out + fa_byte_pct(cp)
+        } else if cp < 2048 {
+            out = out + fa_byte_pct(192 + (cp / 64)) + fa_byte_pct(128 + (cp % 64))
+        } else if cp < 65536 {
+            out = out + fa_byte_pct(224 + (cp / 4096)) + fa_byte_pct(128 + ((cp / 64) % 64)) + fa_byte_pct(128 + (cp % 64))
+        } else {
+            out = out + fa_byte_pct(240 + (cp / 262144)) + fa_byte_pct(128 + ((cp / 4096) % 64)) + fa_byte_pct(128 + ((cp / 64) % 64)) + fa_byte_pct(128 + (cp % 64))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// WHATWG `application/x-www-form-urlencoded` encoding for `URLSearchParams` values.
+fn fa_encode_query_value(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 32 {
+            out = out + "+"
+        } else if (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) || cp == 42 || cp == 45 || cp == 46 || cp == 95 {
+            out = out + char.from_codepoint(cp).to(Str)
+        } else if cp < 128 {
+            out = out + fa_byte_pct(cp)
+        } else if cp < 2048 {
+            out = out + fa_byte_pct(192 + (cp / 64)) + fa_byte_pct(128 + (cp % 64))
+        } else if cp < 65536 {
+            out = out + fa_byte_pct(224 + (cp / 4096)) + fa_byte_pct(128 + ((cp / 64) % 64)) + fa_byte_pct(128 + (cp % 64))
+        } else {
+            out = out + fa_byte_pct(240 + (cp / 262144)) + fa_byte_pct(128 + ((cp / 4096) % 64)) + fa_byte_pct(128 + ((cp / 64) % 64)) + fa_byte_pct(128 + (cp % 64))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn fa_byte_len(data JsVal) int {
+    if data.tag() == TAG_ARRAY { return data.arr_len() }
+    if data.tag() == TAG_OBJECT {
+        var bl = fa_gp(data.share(), "byteLength")
+        if bl.tag() == TAG_INT { return bl.as_int() }
+        var l = fa_gp(data, "length")
+        if l.tag() == TAG_INT { return l.as_int() }
+    }
+    return 0
+}
+
+fn fa_copy_bytes(data JsVal) JsVal {
+    var out = JsVal.of_array()
+    if data.tag() == TAG_ARRAY {
+        var i = 0
+        while i < data.arr_len() {
+            out.arr_push(data.arr_get(i))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/// Construct a `DeepSeekFilesError` with HTTP status-to-code mapping.
+pub fn create_deepseek_files_error(message Str, status int, detail Str) JsVal {
+    var code = "FILES_API"
+    if status == 401 || status == 403 {
+        code = "AUTH"
+    } else if status == 429 {
+        code = "RATE_LIMIT"
+    } else if status >= 500 {
+        code = "SERVER"
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("status", JsVal.of_int(status))
+    var err = llm_error_create(JsVal.of_str(message), JsVal.of_str(code), opts)
+    err.set_str("name", JsVal.of_str("DeepSeekFilesError"))
+    err.set_str("detail", JsVal.of_str(detail))
+    err.set_str("__isDeepSeekFilesError", JsVal.of_bool(true))
+    return err
+}
+
+/// Check whether `err` is a `DeepSeekFilesError`.
+pub fn is_deepseek_files_error(err JsVal) bool {
+    if err.tag() != TAG_OBJECT { return false }
+    var flag = fa_gp(err, "__isDeepSeekFilesError")
+    if flag.tag() == TAG_BOOL {
+        return flag.as_bool()
+    }
+    return false
+}
+
+/// Whether an upload failure reports a provider storage or file-count quota (`isFilesQuotaError`).
+pub fn is_files_quota_error(err JsVal) bool {
+    if !is_deepseek_files_error(err.share()) {
+        return false
+    }
+    var d_v = fa_gp(err, "detail")
+    if d_v.tag() != TAG_STR {
+        return false
+    }
+    var low = fa_to_lower(d_v.as_str())
+    return fa_contains(low.clone(), "quota") || fa_contains(low.clone(), "storage") || fa_contains(low.clone(), "stored files") || fa_contains(low.clone(), "file count") || fa_contains(low, "too many files")
+}
+
+fn fa_invalid_response(operation Str) JsVal {
+    return llm_error_create(
+        JsVal.of_str("DeepSeek Files API returned an invalid " + operation + " response."),
+        JsVal.of_str("INVALID_RESPONSE"),
+        JsVal.of_undefined(),
+    )
+}
+
+fn fa_parse_file_object(val JsVal, operation Str) JsVal {
+    if val.tag() != TAG_OBJECT {
+        throw_js_val(fa_invalid_response(operation))
+        return JsVal.of_undefined()
+    }
+    var id_v = fa_gp(val.share(), "id")
+    var type_v = fa_gp(val.share(), "type")
+    var mime_v = fa_gp(val.share(), "mime_type")
+    var size_v = fa_gp(val.share(), "size_bytes")
+    var created_v = fa_gp(val.share(), "created_at")
+    var name_v = fa_gp(val, "filename")
+
+    var created_sec = -1.0d
+    if created_v.tag() == TAG_STR {
+        created_sec = fa_parse_iso_epoch_sec(created_v.as_str())
+    }
+    var ok = id_v.tag() == TAG_STR && id_v.as_str().len() > 0
+    ok = ok && type_v.tag() == TAG_STR && type_v.as_str() == "file"
+    ok = ok && mime_v.tag() == TAG_STR
+    ok = ok && fa_is_nonneg_safe_int(size_v.share())
+    ok = ok && created_sec >= 0.0d
+    ok = ok && name_v.tag() == TAG_STR && name_v.as_str().len() > 0
+    if !ok {
+        throw_js_val(fa_invalid_response(operation))
+        return JsVal.of_undefined()
+    }
+    var obj = JsVal.of_object()
+    obj.set_str("id", JsVal.of_str(deep_seek_file_id(id_v.as_str())))
+    obj.set_str("bytes", size_v)
+    obj.set_str("createdAt", JsVal.of_float(created_sec))
+    obj.set_str("filename", name_v)
+    return obj
+}
+
+fn fa_provider_error_detail(val JsVal) JsVal {
+    var out = JsVal.of_object()
+    if val.tag() != TAG_OBJECT {
+        out.set_str("detail", JsVal.of_str(""))
+        return out
+    }
+    var err_obj = fa_gp(val, "error")
+    if err_obj.tag() != TAG_OBJECT {
+        out.set_str("detail", JsVal.of_str(""))
+        return out
+    }
+    var code_v = fa_gp(err_obj.share(), "code")
+    var type_v = fa_gp(err_obj.share(), "type")
+    var msg_v = fa_gp(err_obj, "message")
+    var detail = ""
+    if code_v.tag() == TAG_STR { detail = code_v.as_str() }
+    if type_v.tag() == TAG_STR {
+        if detail.len() > 0 { detail = detail + " " }
+        detail = detail + type_v.as_str()
+    }
+    if msg_v.tag() == TAG_STR {
+        out.set_str("message", msg_v.share())
+        if detail.len() > 0 { detail = detail + " " }
+        detail = detail + msg_v.as_str()
+    }
+    out.set_str("detail", JsVal.of_str(detail))
+    return out
+}
+
+fn fa_make_headers(auth_headers JsVal) JsVal {
+    var store = JsVal.of_object()
+    var attr = attribution_headers(JsVal.of_undefined())
+    if attr.tag() == TAG_OBJECT {
+        var aks = attr.own_enumerable_string_keys()
+        var i = 0
+        while i < aks.len() {
+            var k = aks.get(i).clone()
+            store.set_str(fa_to_lower(k.clone()), fa_gp(attr.share(), k))
+            i = i + 1
+        }
+    }
+    if auth_headers.tag() == TAG_OBJECT {
+        var hks = auth_headers.own_enumerable_string_keys()
+        var j = 0
+        while j < hks.len() {
+            var hk = hks.get(j).clone()
+            store.set_str(fa_to_lower(hk.clone()), fa_gp(auth_headers.share(), hk))
+            j = j + 1
+        }
+    }
+    store.set_str("anthropic-version", JsVal.of_str("2023-06-01"))
+    store.set_str("anthropic-beta", JsVal.of_str(MESSAGES_FILES_BETA))
+    var hst = JsVal.of_object()
+    hst.set_str("store", store.share())
+    var obj = JsVal.of_object()
+    obj.set_str("get", fa_mk_cb("hdr_get", hst.share()))
+    obj.set_str("has", fa_mk_cb("hdr_has", hst.share()))
+    obj.set_str("keys", fa_mk_cb("hdr_keys", hst.share()))
+    obj.set_str("raw", store)
+    return obj
+}
+
+fn fa_make_form(media_type Str, filename Str, expires_sec int, data JsVal) JsVal {
+    var fields = JsVal.of_object()
+    fields.set_str("expires_after[anchor]", JsVal.of_str("created_at"))
+    fields.set_str("expires_after[seconds]", JsVal.of_str(expires_sec.to(Str)))
+    var blob = JsVal.of_object()
+    blob.set_str("data", fa_copy_bytes(data.share()))
+    blob.set_str("size", JsVal.of_int(fa_byte_len(data)))
+    blob.set_str("type", JsVal.of_str(media_type))
+    blob.set_str("name", JsVal.of_str(filename))
+    fields.set_str("file", blob)
+    var fst = JsVal.of_object()
+    fst.set_str("fields", fields.share())
+    var obj = JsVal.of_object()
+    obj.set_str("get", fa_mk_cb("form_get", fst))
+    obj.set_str("fields", fields)
+    return obj
+}
+
+fn fa_response_json(response JsVal, operation Str) JsVal {
+    var jfn = fa_gp(response.share(), "json")
+    var status = fa_gp(response.share(), "status").as_int()
+    var caught = ""
+    var p = JsVal.of_undefined()
+    try {
+        p = fa_call_0(jfn, response)
+    } catch m {
+        caught = m
+    }
+    var rst = JsVal.of_object()
+    rst.set_str("operation", JsVal.of_str(operation))
+    rst.set_str("status", JsVal.of_int(status))
+    if caught != "" {
+        return promise_reject(fa_wrap_json_err(take_thrown_val(caught), operation, status))
+    }
+    return promise_then(promise_resolve(p), JsVal.of_undefined(), fa_mk_cb("resp_json_err", rst))
+}
+
+fn fa_wrap_json_err(err JsVal, operation Str, status int) JsVal {
+    var name_v = fa_gp(err.share(), "name")
+    var is_syn = name_v.tag() == TAG_STR && name_v.as_str() == "SyntaxError"
+    if !is_syn {
+        return err
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("status", JsVal.of_int(status))
+    opts.set_str("cause", err)
+    return llm_error_create(
+        JsVal.of_str("DeepSeek Files API returned invalid JSON for " + operation + " (HTTP " + status.to(Str) + ")."),
+        JsVal.of_str("INVALID_RESPONSE"),
+        opts,
+    )
+}
+
+fn fa_is_aborted(signal JsVal) bool {
+    if is_nullable(signal) { return false }
+    var ab = fa_gp(signal, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn fa_request(st JsVal, path Str, init JsVal, signal JsVal) JsVal {
+    var base_url = fa_gp(st.share(), "baseURL").as_str()
+    var auth_headers = fa_gp(st.share(), "authHeaders")
+    var fetch_fn = fa_gp(st, "fetchImpl")
+    var req_init = JsVal.of_object()
+    if init.tag() == TAG_OBJECT {
+        var ks = init.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            req_init.set_str(k.clone(), fa_gp(init.share(), k))
+            i = i + 1
+        }
+    }
+    req_init.set_str("redirect", JsVal.of_str("error"))
+    req_init.set_str("headers", fa_make_headers(auth_headers))
+    if !is_nullable(signal) {
+        req_init.set_str("signal", signal.share())
+    }
+    var url = base_url.clone() + path
+    var caught = ""
+    var p = JsVal.of_undefined()
+    try {
+        p = fa_call_2(fetch_fn, JsVal.of_undefined(), JsVal.of_str(url), req_init)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        var err = take_thrown_val(caught)
+        if fa_is_aborted(signal) {
+            return promise_reject(err)
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err)
+        return promise_reject(llm_error_create(JsVal.of_str("DeepSeek Files API request to " + base_url + " failed"), JsVal.of_str("TRANSPORT"), opts))
+    }
+    var fst = JsVal.of_object()
+    fst.set_str("baseURL", JsVal.of_str(base_url))
+    fst.set_str("signal", signal)
+    return promise_then(promise_resolve(p), fa_mk_cb("req_ok", JsVal.of_object()), fa_mk_cb("req_fetch_err", fst))
+}
+
+fn fa_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "hdr_get" {
+        var store = fa_gp(st, "store")
+        var key = fa_to_lower(args.get(0).as_str())
+        var v = fa_gp(store, key)
+        if v.tag() == TAG_UNDEFINED { return JsVal.of_null() }
+        return v
+    }
+    if op == "hdr_has" {
+        var store = fa_gp(st, "store")
+        var key = fa_to_lower(args.get(0).as_str())
+        return JsVal.of_bool(store.has_own(JsKey.str(key)))
+    }
+    if op == "hdr_keys" {
+        var store = fa_gp(st, "store")
+        var ks = store.own_enumerable_string_keys()
+        var arr = JsVal.of_array()
+        var i = 0
+        while i < ks.len() {
+            arr.arr_push(JsVal.of_str(ks.get(i).clone()))
+            i = i + 1
+        }
+        return arr
+    }
+    if op == "form_get" {
+        var fields = fa_gp(st, "fields")
+        var key = args.get(0).as_str()
+        var v = fa_gp(fields, key)
+        if v.tag() == TAG_UNDEFINED { return JsVal.of_null() }
+        return v
+    }
+    if op == "resp_json_err" {
+        var operation = fa_gp(st.share(), "operation").as_str()
+        var status = fa_gp(st, "status").as_int()
+        return promise_reject(fa_wrap_json_err(args.get(0).share(), operation, status))
+    }
+    if op == "req_fetch_err" {
+        var base_url = fa_gp(st.share(), "baseURL").as_str()
+        var signal = fa_gp(st, "signal")
+        var err = args.get(0).share()
+        if fa_is_aborted(signal) {
+            return promise_reject(err)
+        }
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err)
+        return promise_reject(llm_error_create(JsVal.of_str("DeepSeek Files API request to " + base_url + " failed"), JsVal.of_str("TRANSPORT"), opts))
+    }
+    if op == "req_ok" {
+        var resp = args.get(0).share()
+        var ok_v = fa_gp(resp.share(), "ok")
+        if ok_v.tag() == TAG_BOOL && ok_v.as_bool() {
+            return resp
+        }
+        var status = fa_gp(resp.share(), "status").as_int()
+        var jfn = fa_gp(resp.share(), "json")
+        var est = JsVal.of_object()
+        est.set_str("status", JsVal.of_int(status))
+        var caught = ""
+        var p = JsVal.of_undefined()
+        try {
+            p = fa_call_0(jfn, resp)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(create_deepseek_files_error("DeepSeek Files API error (HTTP " + status.to(Str) + ")", status, ""))
+        }
+        return promise_then(promise_resolve(p), fa_mk_cb("req_err_body", est.share()), fa_mk_cb("req_err_no_body", est))
+    }
+    if op == "req_err_body" {
+        var status = fa_gp(st, "status").as_int()
+        var info = fa_provider_error_detail(args.get(0).share())
+        var msg_v = fa_gp(info.share(), "message")
+        var detail = fa_gp(info, "detail").as_str()
+        var msg = "DeepSeek Files API error (HTTP " + status.to(Str) + ")"
+        if msg_v.tag() == TAG_STR {
+            msg = msg_v.as_str()
+        }
+        return promise_reject(create_deepseek_files_error(msg, status, detail))
+    }
+    if op == "req_err_no_body" {
+        var status = fa_gp(st, "status").as_int()
+        return promise_reject(create_deepseek_files_error("DeepSeek Files API error (HTTP " + status.to(Str) + ")", status, ""))
+    }
+    if op == "upload" {
+        var input = args.get(0).share()
+        var data = fa_gp(input.share(), "data")
+        var media_type = fa_gp(input.share(), "mediaType").as_str()
+        var fname = fa_gp(input.share(), "filename").as_str()
+        var exp_v = fa_gp(input.share(), "expiresAfterSeconds")
+        var signal = fa_gp(input, "signal")
+        if fa_byte_len(data.share()) > MAX_FILE_UPLOAD_BYTES {
+            return promise_reject(llm_error_create(JsVal.of_str("DeepSeek Files API upload exceeds 128 MiB."), JsVal.of_str("INVALID_REQUEST"), JsVal.of_undefined()))
+        }
+        var exp_ok = fa_is_nonneg_safe_int(exp_v.share())
+        var exp_f = fa_num_f64(exp_v)
+        if !exp_ok || exp_f < MIN_FILE_EXPIRY_SECONDS.to(f64) || exp_f > MAX_FILE_EXPIRY_SECONDS.to(f64) {
+            return promise_reject(llm_error_create(JsVal.of_str("DeepSeek file expiry must be between 3600 and 2592000 seconds."), JsVal.of_str("INVALID_REQUEST"), JsVal.of_undefined()))
+        }
+        var exp_i = exp_f.to(int)
+        var init = JsVal.of_object()
+        init.set_str("method", JsVal.of_str("POST"))
+        init.set_str("body", fa_make_form(media_type, fname, exp_i, data))
+        var ust = JsVal.of_object()
+        ust.set_str("exp", JsVal.of_int(exp_i))
+        return promise_then(fa_request(st, "/files", init, signal), fa_mk_cb("upload_resp", ust), JsVal.of_undefined())
+    }
+    if op == "upload_resp" {
+        return promise_then(fa_response_json(args.get(0).share(), "upload"), fa_mk_cb("upload_parsed", st), JsVal.of_undefined())
+    }
+    if op == "upload_parsed" {
+        var exp_i = fa_gp(st, "exp").as_int()
+        var caught = ""
+        var file = JsVal.of_undefined()
+        try {
+            file = fa_parse_file_object(args.get(0).share(), "upload")
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var created = fa_num_f64(fa_gp(file.share(), "createdAt"))
+        file.set_str("expiresAt", JsVal.of_float(created + exp_i.to(f64)))
+        return file
+    }
+    if op == "list" {
+        var opts = JsVal.of_object()
+        if args.len() > 0 && args.get(0).tag() == TAG_OBJECT {
+            opts = args.get(0).share()
+        }
+        var after_v = fa_gp(opts.share(), "after")
+        var limit_v = fa_gp(opts.share(), "limit")
+        var signal = fa_gp(opts, "signal")
+        var qs = ""
+        if after_v.tag() == TAG_STR {
+            qs = "after_id=" + fa_encode_query_value(after_v.as_str())
+        }
+        if limit_v.tag() == TAG_INT {
+            if qs.len() > 0 { qs = qs + "&" }
+            qs = qs + "limit=" + limit_v.as_int().to(Str)
+        } else if limit_v.tag() == TAG_FLOAT {
+            if qs.len() > 0 { qs = qs + "&" }
+            qs = qs + "limit=" + limit_v.as_f64().to(i64).to(Str)
+        }
+        var init = JsVal.of_object()
+        init.set_str("method", JsVal.of_str("GET"))
+        return promise_then(fa_request(st, "/files?" + qs, init, signal), fa_mk_cb("list_resp", JsVal.of_object()), JsVal.of_undefined())
+    }
+    if op == "list_resp" {
+        return promise_then(fa_response_json(args.get(0).share(), "list"), fa_mk_cb("list_parsed", JsVal.of_object()), JsVal.of_undefined())
+    }
+    if op == "list_parsed" {
+        var wire = args.get(0).share()
+        if wire.tag() != TAG_OBJECT {
+            return promise_reject(fa_invalid_response("list"))
+        }
+        var data_v = fa_gp(wire.share(), "data")
+        var first_v = fa_gp(wire.share(), "first_id")
+        var last_v = fa_gp(wire.share(), "last_id")
+        var more_v = fa_gp(wire, "has_more")
+        var first_ok = is_nullable(first_v.share()) || first_v.tag() == TAG_STR
+        var last_ok = is_nullable(last_v.share()) || last_v.tag() == TAG_STR
+        if data_v.tag() != TAG_ARRAY || more_v.tag() != TAG_BOOL || !first_ok || !last_ok {
+            return promise_reject(fa_invalid_response("list"))
+        }
+        var items = JsVal.of_array()
+        var i = 0
+        while i < data_v.arr_len() {
+            var caught = ""
+            var item = JsVal.of_undefined()
+            try {
+                item = fa_parse_file_object(data_v.arr_get(i), "list")
+            } catch m {
+                caught = m
+            }
+            if caught != "" {
+                return promise_reject(take_thrown_val(caught))
+            }
+            items.arr_push(item)
+            i = i + 1
+        }
+        var out = JsVal.of_object()
+        out.set_str("data", items)
+        if first_v.tag() == TAG_STR {
+            out.set_str("firstId", JsVal.of_str(deep_seek_file_id(first_v.as_str())))
+        }
+        if last_v.tag() == TAG_STR {
+            out.set_str("lastId", JsVal.of_str(deep_seek_file_id(last_v.as_str())))
+        }
+        out.set_str("hasMore", more_v)
+        return out
+    }
+    if op == "retrieve" {
+        var fid = args.get(0).as_str()
+        var signal = JsVal.of_undefined()
+        if args.len() > 1 { signal = args.get(1).share() }
+        var init = JsVal.of_object()
+        init.set_str("method", JsVal.of_str("GET"))
+        return promise_then(fa_request(st, "/files/" + fa_encode_uri_component(fid), init, signal), fa_mk_cb("retrieve_resp", JsVal.of_object()), JsVal.of_undefined())
+    }
+    if op == "retrieve_resp" {
+        return promise_then(fa_response_json(args.get(0).share(), "retrieve"), fa_mk_cb("retrieve_parsed", JsVal.of_object()), JsVal.of_undefined())
+    }
+    if op == "retrieve_parsed" {
+        var caught = ""
+        var file = JsVal.of_undefined()
+        try {
+            file = fa_parse_file_object(args.get(0).share(), "retrieve")
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        return file
+    }
+    if op == "delete" {
+        var fid = args.get(0).as_str()
+        var signal = JsVal.of_undefined()
+        if args.len() > 1 { signal = args.get(1).share() }
+        var init = JsVal.of_object()
+        init.set_str("method", JsVal.of_str("DELETE"))
+        var dst = JsVal.of_object()
+        dst.set_str("fileId", JsVal.of_str(fid.clone()))
+        return promise_then(fa_request(st, "/files/" + fa_encode_uri_component(fid), init, signal), fa_mk_cb("delete_resp", dst), JsVal.of_undefined())
+    }
+    if op == "delete_resp" {
+        return promise_then(fa_response_json(args.get(0).share(), "delete"), fa_mk_cb("delete_parsed", st), JsVal.of_undefined())
+    }
+    if op == "delete_parsed" {
+        var expected_id = fa_gp(st, "fileId").as_str()
+        var wire = args.get(0).share()
+        if wire.tag() != TAG_OBJECT {
+            return promise_reject(fa_invalid_response("delete"))
+        }
+        var id_v = fa_gp(wire.share(), "id")
+        var type_v = fa_gp(wire, "type")
+        if id_v.tag() != TAG_STR || id_v.as_str() != expected_id || type_v.tag() != TAG_STR || type_v.as_str() != "file_deleted" {
+            return promise_reject(fa_invalid_response("delete"))
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type FaCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return fa_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FaCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn fa_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = FaCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Create a direct DeepSeek Files API client (`DeepSeekFilesClient`).
+pub fn create_deepseek_files_client(options JsVal) JsVal {
+    var base_raw = fa_gp(options.share(), "baseURL").as_str()
+    var auth_headers = fa_gp(options.share(), "headers")
+    var fetch_fn = fa_gp(options, "fetch")
+    var st = JsVal.of_object()
+    st.set_str("baseURL", JsVal.of_str(messages_api_root(base_raw)))
+    st.set_str("authHeaders", auth_headers)
+    st.set_str("fetchImpl", fetch_fn)
+    var obj = JsVal.of_object()
+    obj.set_str("upload", fa_mk_cb("upload", st.share()))
+    obj.set_str("list", fa_mk_cb("list", st.share()))
+    obj.set_str("retrieve", fa_mk_cb("retrieve", st.share()))
+    obj.set_str("delete", fa_mk_cb("delete", st))
+    return obj
+}

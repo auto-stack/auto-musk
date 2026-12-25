@@ -1,0 +1,774 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` file store mirrored from
+// `packages/llm/llm-deepseek/src/file-store.ts`
+// (blob da6f87654a3fde7001c91748e04174c6b1d9eb10) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_llm.index.llm_error_create
+use dsh_timeout.index.create_abort_controller
+use files_api.create_deepseek_files_client
+use files_api.is_files_quota_error
+use messages_api.messages_api_root
+use schemastery.index.js_json_stringify
+use upload_index.create_deepseek_upload_index
+use upload_index.deep_seek_file_scope
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Shared Files-store limit for each request image (`MAX_IMAGE_BYTES`).
+pub const MAX_IMAGE_BYTES int = 33554432
+const OWNED_FILE_PREFIX Str = "dsh-"
+
+/// Structural carrier for `DeepSeekFileStore`.
+pub type DeepSeekFileStore {
+    pub js_val JsVal
+}
+
+fn fs_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn fs_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn fs_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn fs_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn fs_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn fs_call_4(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn fs_nul() Str {
+    return char.from_codepoint(0).to(Str)
+}
+
+fn fs_num_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn fs_is_aborted(signal JsVal) bool {
+    if is_nullable(signal) { return false }
+    var ab = fs_gp(signal, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn fs_is_error_like(v JsVal) bool {
+    if v.tag() != TAG_OBJECT { return false }
+    var name_v = fs_gp(v.share(), "name")
+    var msg_v = fs_gp(v, "message")
+    return name_v.tag() == TAG_STR && msg_v.tag() == TAG_STR
+}
+
+fn fs_abort_reason(signal JsVal) JsVal {
+    var reason = fs_gp(signal, "reason")
+    if fs_is_error_like(reason.share()) {
+        return reason
+    }
+    var err = new_error_with_stack("DeepSeek file upload cancelled with a non-Error reason.", "")
+    err.set_str("cause", reason)
+    return err
+}
+
+fn fs_upload_failure(error JsVal) JsVal {
+    if fs_is_error_like(error.share()) {
+        return error
+    }
+    var err = new_error_with_stack("DeepSeek file upload failed with a non-Error reason.", "")
+    err.set_str("cause", error)
+    return err
+}
+
+fn fs_str_gt(a Str, b Str) bool {
+    var al = a.len()
+    var bl = b.len()
+    var lim = al
+    if bl < lim { lim = bl }
+    var i = 0
+    while i < lim {
+        var ca = a.char_at(i).to_codepoint()
+        var cb = b.char_at(i).to_codepoint()
+        if ca != cb {
+            return ca > cb
+        }
+        i = i + 1
+    }
+    return al > bl
+}
+
+fn fs_sort_strings(arr List<Str>) List<Str> {
+    var n = arr.len()
+    var i = 1
+    while i < n {
+        var cur = arr.get(i).clone()
+        var j = i - 1
+        while j >= 0 && fs_str_gt(arr.get(j).clone(), cur.clone()) {
+            arr.set(j + 1, arr.get(j).clone())
+            j = j - 1
+        }
+        arr.set(j + 1, cur.move)
+        i = i + 1
+    }
+    return arr
+}
+
+fn fs_file_scope(connection JsVal) Str {
+    var base_url = fs_gp(connection.share(), "baseURL").as_str()
+    var headers = fs_gp(connection, "headers")
+    var pairs = JsVal.of_array()
+    if headers.tag() == TAG_OBJECT {
+        var ks = fs_sort_strings(headers.own_enumerable_string_keys())
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            var pair = JsVal.of_array()
+            pair.arr_push(JsVal.of_str(k.clone()))
+            pair.arr_push(fs_gp(headers.share(), k))
+            pairs.arr_push(pair)
+            i = i + 1
+        }
+    }
+    return deep_seek_file_scope(messages_api_root(base_url), js_json_stringify(pairs))
+}
+
+fn fs_ext(media_type Str) Str {
+    if media_type == "image/png" { return "png" }
+    if media_type == "image/jpeg" { return "jpeg" }
+    if media_type == "image/webp" { return "webp" }
+    return "gif"
+}
+
+fn fs_filename(version JsVal) Str {
+    var att = fs_gp(version.share(), "attachment")
+    var att_id = fs_gp(att, "attachmentId").as_str()
+    var var_id = fs_gp(version.share(), "variantId").as_str()
+    var mt = fs_gp(version, "mediaType").as_str()
+    var att_part = att_id.slice(7, 23).to(Str)
+    var var_part = var_id.slice(7, 15).to(Str)
+    return OWNED_FILE_PREFIX + att_part + "-" + var_part + "." + fs_ext(mt)
+}
+
+fn fs_client(store_st JsVal, connection JsVal) JsVal {
+    var opts = JsVal.of_object()
+    opts.set_str("baseURL", fs_gp(connection.share(), "baseURL"))
+    opts.set_str("headers", fs_gp(connection, "headers"))
+    var ffn = fs_gp(store_st, "fetchImpl")
+    if !is_nullable(ffn) {
+        opts.set_str("fetch", ffn)
+    }
+    return create_deepseek_files_client(opts)
+}
+
+fn fs_now(store_st JsVal) f64 {
+    var nfn = fs_gp(store_st, "now")
+    return fs_num_f64(fs_call_0(nfn, JsVal.of_undefined()))
+}
+
+fn fs_byte_len(data JsVal) int {
+    if data.tag() == TAG_ARRAY { return data.arr_len() }
+    if data.tag() == TAG_OBJECT {
+        var bl = fs_gp(data.share(), "byteLength")
+        if bl.tag() == TAG_INT { return bl.as_int() }
+        var l = fs_gp(data, "length")
+        if l.tag() == TAG_INT { return l.as_int() }
+    }
+    return 0
+}
+
+fn fs_starts_with(s Str, prefix Str) bool {
+    if prefix.len() > s.len() { return false }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn fs_sort_owned_and_cap(owned JsVal, count int) JsVal {
+    var n = owned.arr_len()
+    var items = List<JsVal>.new()
+    var i = 0
+    while i < n {
+        items.push(owned.arr_get(i))
+        i = i + 1
+    }
+    var a = 1
+    while a < n {
+        var cur = items.get(a).share()
+        var cur_t = fs_num_f64(fs_gp(cur.share(), "createdAt"))
+        var j = a - 1
+        while j >= 0 && fs_num_f64(fs_gp(items.get(j).share(), "createdAt")) > cur_t {
+            items.set(j + 1, items.get(j).share())
+            j = j - 1
+        }
+        items.set(j + 1, cur.move)
+        a = a + 1
+    }
+    var keep = count
+    if keep > n { keep = n }
+    if keep < 0 { keep = 0 }
+    var out = JsVal.of_array()
+    var k = 0
+    while k < keep {
+        out.arr_push(items.get(k).share())
+        k = k + 1
+    }
+    return out
+}
+
+fn fs_release_waiter(op_rec JsVal, w_state JsVal, cancelled_reason JsVal) void {
+    var rel = fs_gp(w_state.share(), "released").as_bool()
+    if rel { return }
+    w_state.set_str("released", JsVal.of_bool(true))
+    var waiters = fs_gp(op_rec.share(), "waiters").as_int() - 1
+    op_rec.set_str("waiters", JsVal.of_int(waiters))
+    var settled = fs_gp(op_rec.share(), "settled").as_bool()
+    if cancelled_reason.tag() != TAG_UNDEFINED && waiters == 0 && !settled {
+        var ctrl = fs_gp(op_rec, "controller")
+        var afn = fs_gp(ctrl.share(), "abort")
+        var _a = fs_call_1(afn, ctrl, cancelled_reason)
+    }
+}
+
+fn fs_wait_for_upload(op_rec JsVal, signal JsVal) JsVal {
+    if fs_is_aborted(signal.share()) {
+        return promise_reject(fs_gp(signal, "reason"))
+    }
+    var waiters = fs_gp(op_rec.share(), "waiters").as_int() + 1
+    op_rec.set_str("waiters", JsVal.of_int(waiters))
+    var w_state = JsVal.of_object()
+    w_state.set_str("released", JsVal.of_bool(false))
+    var p = fs_gp(op_rec.share(), "promise")
+    if is_nullable(signal.share()) {
+        var fst = JsVal.of_object()
+        fst.set_str("opRec", op_rec)
+        fst.set_str("wState", w_state)
+        return promise_finally(p, fs_mk_cb("wait_fin", fst))
+    }
+    var pwr = promise_with_resolvers()
+    var resolve_fn = fs_gp(pwr.share(), "resolve")
+    var reject_fn = fs_gp(pwr.share(), "reject")
+    var promise = fs_gp(pwr, "promise")
+
+    var ast = JsVal.of_object()
+    ast.set_str("opRec", op_rec.share())
+    ast.set_str("wState", w_state.share())
+    ast.set_str("signal", signal.share())
+    ast.set_str("reject", reject_fn.share())
+    var abort_cb = fs_mk_cb("wait_abort", ast)
+
+    var ael = fs_gp(signal.share(), "addEventListener")
+    if ael.tag() != TAG_UNDEFINED {
+        var once = JsVal.of_object()
+        once.set_str("once", JsVal.of_bool(true))
+        var _ad = fs_call_3(ael, signal.share(), JsVal.of_str("abort"), abort_cb.share(), once)
+    }
+
+    var ost = JsVal.of_object()
+    ost.set_str("opRec", op_rec.share())
+    ost.set_str("wState", w_state.share())
+    ost.set_str("signal", signal.share())
+    ost.set_str("abortCb", abort_cb.share())
+    ost.set_str("resolve", resolve_fn)
+
+    var est = JsVal.of_object()
+    est.set_str("opRec", op_rec)
+    est.set_str("wState", w_state)
+    est.set_str("signal", signal)
+    est.set_str("abortCb", abort_cb)
+    est.set_str("reject", reject_fn)
+
+    var _t = promise_then(p, fs_mk_cb("wait_ok", ost), fs_mk_cb("wait_err", est))
+    return promise
+}
+
+fn fs_do_upload(ust JsVal) JsVal {
+    var client = fs_gp(ust.share(), "client")
+    var version = fs_gp(ust.share(), "version")
+    var policy = fs_gp(ust.share(), "policy")
+    var signal = fs_gp(ust.share(), "signal")
+    var uin = JsVal.of_object()
+    uin.set_str("data", fs_gp(version.share(), "data"))
+    uin.set_str("mediaType", fs_gp(version.share(), "mediaType"))
+    uin.set_str("filename", JsVal.of_str(fs_filename(version.share())))
+    uin.set_str("expiresAfterSeconds", fs_gp(policy, "expiresAfterSeconds"))
+    uin.set_str("signal", signal)
+    var ufn = fs_gp(client.share(), "upload")
+    return promise_then(fs_call_1(ufn, client, uin), fs_mk_cb("after_upload_raw", ust), JsVal.of_undefined())
+}
+
+fn fs_delete_seq(client JsVal, owned JsVal, idx int, signal JsVal) JsVal {
+    if idx >= owned.arr_len() {
+        return promise_resolve(JsVal.of_int(owned.arr_len()))
+    }
+    var item = owned.arr_get(idx)
+    var dfn = fs_gp(client.share(), "delete")
+    var next_st = JsVal.of_object()
+    next_st.set_str("client", client.share())
+    next_st.set_str("owned", owned)
+    next_st.set_str("idx", JsVal.of_int(idx + 1))
+    next_st.set_str("signal", signal.share())
+    return promise_then(fs_call_2(dfn, client, fs_gp(item, "id"), signal), fs_mk_cb("reclaim_del_next", next_st), JsVal.of_undefined())
+}
+
+fn fs_reclaim_page(client JsVal, count int, after_v JsVal, owned JsVal, signal JsVal) JsVal {
+    var lopts = JsVal.of_object()
+    if after_v.tag() == TAG_STR {
+        lopts.set_str("after", after_v.share())
+    }
+    lopts.set_str("limit", JsVal.of_int(1000))
+    if !is_nullable(signal.share()) {
+        lopts.set_str("signal", signal.share())
+    }
+    var lfn = fs_gp(client.share(), "list")
+    var pst = JsVal.of_object()
+    pst.set_str("client", client.share())
+    pst.set_str("count", JsVal.of_int(count))
+    pst.set_str("after", after_v)
+    pst.set_str("owned", owned)
+    pst.set_str("signal", signal)
+    return promise_then(fs_call_1(lfn, client, lopts), fs_mk_cb("reclaim_page_done", pst), JsVal.of_undefined())
+}
+
+fn fs_reclaim_oldest_owned(store_st JsVal, connection JsVal, count int, signal JsVal) JsVal {
+    var client = fs_client(store_st, connection)
+    return fs_reclaim_page(client, count, JsVal.of_undefined(), JsVal.of_array(), signal)
+}
+
+fn fs_release_all_loop(store_st JsVal, connection JsVal, total int, signal JsVal) JsVal {
+    var rst = JsVal.of_object()
+    rst.set_str("storeSt", store_st.share())
+    rst.set_str("connection", connection.share())
+    rst.set_str("total", JsVal.of_int(total))
+    rst.set_str("signal", signal.share())
+    return promise_then(fs_reclaim_oldest_owned(store_st, connection, 1000, signal), fs_mk_cb("release_all_step", rst), JsVal.of_undefined())
+}
+
+fn fs_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "wait_fin" {
+        fs_release_waiter(fs_gp(st.share(), "opRec"), fs_gp(st, "wState"), JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "wait_abort" {
+        var reason = fs_abort_reason(fs_gp(st.share(), "signal"))
+        fs_release_waiter(fs_gp(st.share(), "opRec"), fs_gp(st.share(), "wState"), reason.share())
+        var rfn = fs_gp(st, "reject")
+        var _r = fs_call_1(rfn, JsVal.of_undefined(), reason)
+        return JsVal.of_undefined()
+    }
+    if op == "wait_ok" {
+        var sig = fs_gp(st.share(), "signal")
+        var rel_fn = fs_gp(sig.share(), "removeEventListener")
+        if rel_fn.tag() != TAG_UNDEFINED {
+            var _rm = fs_call_2(rel_fn, sig, JsVal.of_str("abort"), fs_gp(st.share(), "abortCb"))
+        }
+        fs_release_waiter(fs_gp(st.share(), "opRec"), fs_gp(st.share(), "wState"), JsVal.of_undefined())
+        var res_fn = fs_gp(st, "resolve")
+        var _r = fs_call_1(res_fn, JsVal.of_undefined(), args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "wait_err" {
+        var sig = fs_gp(st.share(), "signal")
+        var rel_fn = fs_gp(sig.share(), "removeEventListener")
+        if rel_fn.tag() != TAG_UNDEFINED {
+            var _rm = fs_call_2(rel_fn, sig, JsVal.of_str("abort"), fs_gp(st.share(), "abortCb"))
+        }
+        fs_release_waiter(fs_gp(st.share(), "opRec"), fs_gp(st.share(), "wState"), JsVal.of_undefined())
+        var rej_fn = fs_gp(st, "reject")
+        var _r = fs_call_1(rej_fn, JsVal.of_undefined(), fs_upload_failure(args.get(0).share()))
+        return JsVal.of_undefined()
+    }
+    if op == "shared_ok" {
+        st.set_str("settled", JsVal.of_bool(true))
+        return args.get(0).share()
+    }
+    if op == "shared_err" {
+        st.set_str("settled", JsVal.of_bool(true))
+        return promise_reject(fs_upload_failure(args.get(0).share()))
+    }
+    if op == "inflight_evict" {
+        var inflight = fs_gp(st.share(), "inflight")
+        var key = fs_gp(st.share(), "key").as_str()
+        var op_rec = fs_gp(st, "opRec")
+        var cur = fs_gp(inflight.share(), key.clone())
+        if cur.same_ref(op_rec) {
+            inflight.set_str(key, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "ensure_uploaded" {
+        var version = args.get(0).share()
+        var connection = args.get(1).share()
+        var policy = args.get(2).share()
+        var signal = JsVal.of_undefined()
+        if args.len() > 3 { signal = args.get(3).share() }
+        if fs_is_aborted(signal.share()) {
+            return promise_reject(fs_gp(signal, "reason"))
+        }
+        var scope = fs_file_scope(connection.share())
+        var key = scope.clone() + fs_nul() + fs_gp(version.share(), "variantId").as_str()
+        var inflight = fs_gp(st.share(), "inflight")
+        var active = fs_gp(inflight.share(), key.clone())
+        if active.tag() == TAG_OBJECT {
+            var act_ctrl = fs_gp(active.share(), "controller")
+            if fs_is_aborted(fs_gp(act_ctrl, "signal")) {
+                inflight.set_str(key.clone(), JsVal.of_undefined())
+                active = JsVal.of_undefined()
+            }
+        }
+        if active.tag() == TAG_OBJECT {
+            return fs_wait_for_upload(active, signal)
+        }
+        var ctrl = create_abort_controller()
+        var ctrl_sig = fs_gp(ctrl.share(), "signal")
+        var op_rec = JsVal.of_object()
+        op_rec.set_str("controller", ctrl)
+        op_rec.set_str("settled", JsVal.of_bool(false))
+        op_rec.set_str("waiters", JsVal.of_int(0))
+
+        var est = JsVal.of_object()
+        est.set_str("storeSt", st)
+        est.set_str("version", version.share())
+        est.set_str("connection", connection)
+        est.set_str("policy", policy.share())
+        est.set_str("signal", ctrl_sig)
+        est.set_str("scope", JsVal.of_str(scope))
+
+        var base_p = JsVal.of_undefined()
+        var bytes = fs_num_f64(fs_gp(version.share(), "bytes"))
+        if bytes > MAX_IMAGE_BYTES.to(f64) {
+            base_p = promise_reject(llm_error_create(JsVal.of_str("DeepSeek image exceeds the 32 MiB per-image limit."), JsVal.of_str("INVALID_REQUEST"), JsVal.of_undefined()))
+        } else {
+            var store_st = fs_gp(est.share(), "storeSt")
+            var index = fs_gp(store_st.share(), "index")
+            var now = fs_now(store_st)
+            var margin_ms = fs_num_f64(fs_gp(policy, "refreshMarginSeconds")) * 1000.0d
+            est.set_str("marginMs", JsVal.of_float(margin_ms))
+            var gfn = fs_gp(index.share(), "get")
+            base_p = promise_then(
+                fs_call_4(gfn, index, fs_gp(est.share(), "scope"), fs_gp(version, "variantId"), JsVal.of_float(now), JsVal.of_float(margin_ms)),
+                fs_mk_cb("after_cache_get", est),
+                JsVal.of_undefined(),
+            )
+        }
+        var sp = promise_then(base_p, fs_mk_cb("shared_ok", op_rec.share()), fs_mk_cb("shared_err", op_rec.share()))
+        op_rec.set_str("promise", sp.share())
+        inflight.set_str(key.clone(), op_rec.share())
+        var ev_st = JsVal.of_object()
+        ev_st.set_str("inflight", inflight)
+        ev_st.set_str("key", JsVal.of_str(key))
+        ev_st.set_str("opRec", op_rec.share())
+        var _fin = promise_then(promise_finally(sp, fs_mk_cb("inflight_evict", ev_st)), JsVal.of_undefined(), fs_mk_cb("noop", JsVal.of_object()))
+        return fs_wait_for_upload(op_rec, signal)
+    }
+    if op == "after_cache_get" {
+        var cached = args.get(0).share()
+        if cached.tag() == TAG_OBJECT {
+            var hit = JsVal.of_object()
+            hit.set_str("record", cached)
+            hit.set_str("uploaded", JsVal.of_bool(false))
+            return hit
+        }
+        var store_st = fs_gp(st.share(), "storeSt")
+        var connection = fs_gp(st.share(), "connection")
+        var client = fs_client(store_st, connection)
+        st.set_str("client", client)
+        return promise_then(
+            fs_do_upload(st.share()),
+            fs_mk_cb("after_candidate", st.share()),
+            fs_mk_cb("upload_catch", st),
+        )
+    }
+    if op == "after_upload_raw" {
+        var remote = args.get(0).share()
+        var version = fs_gp(st.share(), "version")
+        var scope = fs_gp(st, "scope")
+        var data_len = fs_byte_len(fs_gp(version.share(), "data"))
+        var rem_bytes = fs_num_f64(fs_gp(remote.share(), "bytes"))
+        if rem_bytes != data_len.to(f64) {
+            return promise_reject(llm_error_create(JsVal.of_str("DeepSeek Files API upload response does not match the submitted image."), JsVal.of_str("INVALID_RESPONSE"), JsVal.of_undefined()))
+        }
+        var att = fs_gp(version.share(), "attachment")
+        var rec = JsVal.of_object()
+        rec.set_str("scope", scope)
+        rec.set_str("attachmentId", fs_gp(att, "attachmentId"))
+        rec.set_str("variantId", fs_gp(version, "variantId"))
+        rec.set_str("fileId", fs_gp(remote.share(), "id"))
+        rec.set_str("bytes", fs_gp(remote.share(), "bytes"))
+        rec.set_str("createdAt", JsVal.of_float(fs_num_f64(fs_gp(remote.share(), "createdAt")) * 1000.0d))
+        rec.set_str("expiresAt", JsVal.of_float(fs_num_f64(fs_gp(remote, "expiresAt")) * 1000.0d))
+        return rec
+    }
+    if op == "upload_catch" {
+        var err = args.get(0).share()
+        if !is_files_quota_error(err.share()) {
+            return promise_reject(err)
+        }
+        var store_st = fs_gp(st.share(), "storeSt")
+        var connection = fs_gp(st.share(), "connection")
+        var policy = fs_gp(st.share(), "policy")
+        var signal = fs_gp(st.share(), "signal")
+        var batch = fs_gp(policy, "quotaCleanupBatch").as_int()
+        var qst = JsVal.of_object()
+        qst.set_str("ust", st)
+        qst.set_str("origErr", err)
+        return promise_then(fs_reclaim_oldest_owned(store_st, connection, batch, signal), fs_mk_cb("after_quota_reclaim", qst), JsVal.of_undefined())
+    }
+    if op == "after_quota_reclaim" {
+        var deleted = args.get(0).as_int()
+        if deleted == 0 {
+            return promise_reject(fs_gp(st, "origErr"))
+        }
+        var ust = fs_gp(st, "ust")
+        return promise_then(fs_do_upload(ust.share()), fs_mk_cb("after_candidate", ust), JsVal.of_undefined())
+    }
+    if op == "after_candidate" {
+        var candidate = args.get(0).share()
+        var store_st = fs_gp(st.share(), "storeSt")
+        var index = fs_gp(store_st.share(), "index")
+        var now = fs_now(store_st)
+        var margin_ms = fs_gp(st.share(), "marginMs")
+        var cfn = fs_gp(index.share(), "commit")
+        var cst = JsVal.of_object()
+        cst.set_str("client", fs_gp(st.share(), "client"))
+        cst.set_str("candidate", candidate.share())
+        cst.set_str("signal", fs_gp(st, "signal"))
+        return promise_then(fs_call_3(cfn, index, candidate, JsVal.of_float(now), margin_ms), fs_mk_cb("after_commit", cst), JsVal.of_undefined())
+    }
+    if op == "after_commit" {
+        var committed = args.get(0).share()
+        var accepted = fs_gp(committed.share(), "accepted").as_bool()
+        var rec = fs_gp(committed, "record")
+        var ret = JsVal.of_object()
+        ret.set_str("record", rec)
+        ret.set_str("uploaded", JsVal.of_bool(accepted))
+        if accepted {
+            return ret
+        }
+        var client = fs_gp(st.share(), "client")
+        var candidate = fs_gp(st.share(), "candidate")
+        var signal = fs_gp(st, "signal")
+        var dfn = fs_gp(client.share(), "delete")
+        var rst = JsVal.of_object()
+        rst.set_str("ret", ret)
+        return promise_then(fs_call_2(dfn, client, fs_gp(candidate, "fileId"), signal), fs_mk_cb("return_ret", rst.share()), fs_mk_cb("return_ret", rst))
+    }
+    if op == "return_ret" {
+        return fs_gp(st, "ret")
+    }
+    if op == "invalidate" {
+        var gens = args.get(0).share()
+        var connection = args.get(1).share()
+        var index = fs_gp(st, "index")
+        var rfn = fs_gp(index.share(), "remove")
+        return fs_call_2(rfn, index, JsVal.of_str(fs_file_scope(connection)), gens)
+    }
+    if op == "release" {
+        var version = args.get(0).share()
+        var connection = args.get(1).share()
+        var policy = args.get(2).share()
+        var signal = JsVal.of_undefined()
+        if args.len() > 3 { signal = args.get(3).share() }
+        var scope = fs_file_scope(connection.share())
+        var index = fs_gp(st.share(), "index")
+        var now = fs_now(st.share())
+        var margin_ms = fs_num_f64(fs_gp(policy, "refreshMarginSeconds")) * 1000.0d
+        var gfn = fs_gp(index.share(), "get")
+        var rst = JsVal.of_object()
+        rst.set_str("storeSt", st)
+        rst.set_str("connection", connection)
+        rst.set_str("scope", JsVal.of_str(scope.clone()))
+        rst.set_str("variantId", fs_gp(version.share(), "variantId"))
+        rst.set_str("signal", signal)
+        return promise_then(
+            fs_call_4(gfn, index, JsVal.of_str(scope), fs_gp(version, "variantId"), JsVal.of_float(now), JsVal.of_float(margin_ms)),
+            fs_mk_cb("release_after_get", rst),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "release_after_get" {
+        var rec = args.get(0).share()
+        if rec.tag() != TAG_OBJECT {
+            return JsVal.of_bool(false)
+        }
+        var store_st = fs_gp(st.share(), "storeSt")
+        var connection = fs_gp(st.share(), "connection")
+        var signal = fs_gp(st.share(), "signal")
+        var client = fs_client(store_st.share(), connection)
+        var dfn = fs_gp(client.share(), "delete")
+        var dst = JsVal.of_object()
+        dst.set_str("index", fs_gp(store_st, "index"))
+        dst.set_str("scope", fs_gp(st.share(), "scope"))
+        dst.set_str("variantId", fs_gp(st, "variantId"))
+        dst.set_str("fileId", fs_gp(rec.share(), "fileId"))
+        return promise_then(fs_call_2(dfn, client, fs_gp(rec, "fileId"), signal), fs_mk_cb("release_after_del", dst), JsVal.of_undefined())
+    }
+    if op == "release_after_del" {
+        var index = fs_gp(st.share(), "index")
+        var gen = JsVal.of_object()
+        gen.set_str("variantId", fs_gp(st.share(), "variantId"))
+        gen.set_str("fileId", fs_gp(st, "fileId"))
+        var gens = JsVal.of_array()
+        gens.arr_push(gen)
+        var rfn = fs_gp(index.share(), "remove")
+        return promise_then(fs_call_2(rfn, index, fs_gp(st.share(), "scope"), gens), fs_mk_cb("return_true", JsVal.of_object()), JsVal.of_undefined())
+    }
+    if op == "return_true" {
+        return JsVal.of_bool(true)
+    }
+    if op == "reclaim_oldest_owned" {
+        var connection = args.get(0).share()
+        var count = args.get(1).as_int()
+        var signal = JsVal.of_undefined()
+        if args.len() > 2 { signal = args.get(2).share() }
+        return fs_reclaim_oldest_owned(st, connection, count, signal)
+    }
+    if op == "reclaim_page_done" {
+        var page = args.get(0).share()
+        var client = fs_gp(st.share(), "client")
+        var count = fs_gp(st.share(), "count").as_int()
+        var after_v = fs_gp(st.share(), "after")
+        var owned = fs_gp(st.share(), "owned")
+        var signal = fs_gp(st, "signal")
+        var data = fs_gp(page.share(), "data")
+        var i = 0
+        while i < data.arr_len() {
+            var file = data.arr_get(i)
+            var fn_str = fs_gp(file.share(), "filename").as_str()
+            if fs_starts_with(fn_str, OWNED_FILE_PREFIX) {
+                var entry = JsVal.of_object()
+                entry.set_str("id", fs_gp(file.share(), "id"))
+                entry.set_str("createdAt", fs_gp(file, "createdAt"))
+                owned.arr_push(entry)
+            }
+            i = i + 1
+        }
+        var capped = fs_sort_owned_and_cap(owned, count)
+        var has_more = fs_gp(page.share(), "hasMore").as_bool()
+        var last_v = fs_gp(page, "lastId")
+        var same_cursor = last_v.tag() == TAG_STR && after_v.tag() == TAG_STR && last_v.as_str() == after_v.as_str()
+        if !has_more || last_v.tag() != TAG_STR || same_cursor {
+            return fs_delete_seq(client, capped, 0, signal)
+        }
+        return fs_reclaim_page(client, count, last_v, capped, signal)
+    }
+    if op == "reclaim_del_next" {
+        return fs_delete_seq(fs_gp(st.share(), "client"), fs_gp(st.share(), "owned"), fs_gp(st.share(), "idx").as_int(), fs_gp(st, "signal"))
+    }
+    if op == "release_all" {
+        var connection = args.get(0).share()
+        var signal = JsVal.of_undefined()
+        if args.len() > 1 { signal = args.get(1).share() }
+        return fs_release_all_loop(st, connection, 0, signal)
+    }
+    if op == "release_all_step" {
+        var deleted = args.get(0).as_int()
+        var total = fs_gp(st.share(), "total").as_int() + deleted
+        var store_st = fs_gp(st.share(), "storeSt")
+        var connection = fs_gp(st.share(), "connection")
+        var signal = fs_gp(st, "signal")
+        if deleted < 1000 {
+            var index = fs_gp(store_st, "index")
+            var cfn = fs_gp(index.share(), "clear")
+            var cst = JsVal.of_object()
+            cst.set_str("total", JsVal.of_int(total))
+            return promise_then(fs_call_1(cfn, index, JsVal.of_str(fs_file_scope(connection))), fs_mk_cb("return_total", cst), JsVal.of_undefined())
+        }
+        return fs_release_all_loop(store_st, connection, total, signal)
+    }
+    if op == "return_total" {
+        return fs_gp(st, "total")
+    }
+    return JsVal.of_undefined()
+}
+
+type FsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return fs_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn fs_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = FsCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Construct a user-scoped durable file-id store for the DeepSeek route (`DeepSeekFileStore`).
+pub fn create_deepseek_file_store(options JsVal) JsVal {
+    var opts = JsVal.of_object()
+    if options.tag() == TAG_OBJECT {
+        opts = options
+    }
+    var index = fs_gp(opts.share(), "index")
+    if is_nullable(index.share()) {
+        index = create_deepseek_upload_index(JsVal.of_undefined())
+    }
+    var now_fn = fs_gp(opts.share(), "now")
+    var fetch_fn = fs_gp(opts, "fetch")
+    var st = JsVal.of_object()
+    st.set_str("index", index)
+    st.set_str("now", now_fn)
+    st.set_str("fetchImpl", fetch_fn)
+    st.set_str("inflight", JsVal.of_object())
+    var obj = JsVal.of_object()
+    obj.set_str("ensureUploaded", fs_mk_cb("ensure_uploaded", st.share()))
+    obj.set_str("invalidate", fs_mk_cb("invalidate", st.share()))
+    obj.set_str("release", fs_mk_cb("release", st.share()))
+    obj.set_str("reclaimOldestOwned", fs_mk_cb("reclaim_oldest_owned", st.share()))
+    obj.set_str("releaseAll", fs_mk_cb("release_all", st))
+    return obj
+}

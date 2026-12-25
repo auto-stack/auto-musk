@@ -1,0 +1,576 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` upload index mirrored from
+// `packages/llm/llm-deepseek/src/upload-index.ts`
+// (blob 27a8ea89e780f01f556f5fb92b0fa09d348998da) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Uses `atomic_write.index` in-memory VFS + FIPS 180-4 SHA-256 and `home_paths.index`
+// path resolution (documented in `upload-index.toml` `[gaps]`).
+
+use atomic_write.index.WriteFileAtomicOptions
+use atomic_write.index.aw_mkdir
+use atomic_write.index.aw_read_file
+use atomic_write.index.sha256_hex
+use atomic_write.index.with_file_lock
+use atomic_write.index.write_file_atomic
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_attachment.index.image_variant_id
+use file_id.deep_seek_file_id
+use file_id.deep_seek_file_scope_id
+use home_paths.index.hp_dirname
+use home_paths.index.hp_join
+use home_paths.index.resolve_dsh_home
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+// Decimal equivalents of POSIX modes 0o600 and 0o700.
+const UI_MODE_FILE int = 384
+const UI_MODE_DIR int = 448
+
+/// Structural carrier for `DeepSeekUploadIndex`.
+pub type DeepSeekUploadIndex {
+    pub js_val JsVal
+}
+
+fn ui_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ui_nul() Str {
+    return char.from_codepoint(0).to(Str)
+}
+
+fn ui_is_lower_hex(s Str, expected_len int) bool {
+    if s.len() != expected_len {
+        return false
+    }
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        var is_digit = cp >= 48 && cp <= 57
+        var is_hex = cp >= 97 && cp <= 102
+        if !is_digit && !is_hex {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn ui_is_sha256_prefixed(s Str) bool {
+    if s.len() != 71 {
+        return false
+    }
+    if s.slice(0, 7).to(Str) != "sha256:" {
+        return false
+    }
+    return ui_is_lower_hex(s.slice(7, 71).to(Str), 64)
+}
+
+fn ui_floor_f64(x f64) f64 {
+    if x < 0.0d {
+        var t = x.to(i64).to(f64)
+        if t > x { return t - 1.0d }
+        return t
+    }
+    return x.to(i64).to(f64)
+}
+
+fn ui_is_nonneg_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() >= 0
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if !(f == f) { return false }
+        if f < 0.0d || f > 9007199254740991.0d { return false }
+        return f == ui_floor_f64(f)
+    }
+    return false
+}
+
+fn ui_num_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    if v.tag() == TAG_FLOAT {
+        return v.as_f64()
+    }
+    return -1.0d
+}
+
+fn ui_strip_trailing_slashes(s Str) Str {
+    var end = s.len()
+    while end > 0 && s.char_at(end - 1).to_codepoint() == 47 {
+        end = end - 1
+    }
+    if end == s.len() {
+        return s
+    }
+    return s.slice(0, end).to(Str)
+}
+
+fn ui_make_invalid_err(msg Str, cause_v JsVal) JsVal {
+    var err = new_error_with_stack(msg, "")
+    err.set_str("name", JsVal.of_str("InvalidUploadIndexError"))
+    err.set_str("__isInvalidUploadIndex", JsVal.of_bool(true))
+    if cause_v.tag() != TAG_UNDEFINED {
+        err.set_str("cause", cause_v)
+    }
+    return err
+}
+
+fn ui_is_invalid_err(err JsVal) bool {
+    if err.tag() != TAG_OBJECT {
+        return false
+    }
+    var flag = ui_gp(err, "__isInvalidUploadIndex")
+    if flag.tag() == 2 {
+        return flag.as_bool()
+    }
+    return false
+}
+
+fn ui_is_enoent(err JsVal) bool {
+    if err.tag() != TAG_OBJECT {
+        return false
+    }
+    var code = ui_gp(err, "code")
+    return code.tag() == TAG_STR && code.as_str() == "ENOENT"
+}
+
+/// Derive a non-secret stable index namespace without persisting or logging authentication headers (`deepSeekFileScope`).
+pub fn deep_seek_file_scope(base_url Str, credentials Str) Str {
+    var stripped = ui_strip_trailing_slashes(base_url)
+    var payload = stripped + ui_nul() + credentials
+    return deep_seek_file_scope_id(sha256_hex(payload))
+}
+
+fn ui_parse_record(val JsVal) JsVal {
+    if val.tag() != TAG_OBJECT {
+        throw_js_val(ui_make_invalid_err("llm-deepseek: upload index contains a non-object record", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var scope_v = ui_gp(val.share(), "scope")
+    var att_v = ui_gp(val.share(), "attachmentId")
+    var var_v = ui_gp(val.share(), "variantId")
+    var fid_v = ui_gp(val.share(), "fileId")
+    var bytes_v = ui_gp(val.share(), "bytes")
+    var created_v = ui_gp(val.share(), "createdAt")
+    var expires_v = ui_gp(val, "expiresAt")
+
+    var ok = scope_v.tag() == TAG_STR && ui_is_lower_hex(scope_v.as_str(), 64)
+    ok = ok && att_v.tag() == TAG_STR && ui_is_sha256_prefixed(att_v.as_str())
+    ok = ok && var_v.tag() == TAG_STR && ui_is_sha256_prefixed(var_v.as_str())
+    ok = ok && fid_v.tag() == TAG_STR && fid_v.as_str().len() > 0
+    ok = ok && ui_is_nonneg_safe_int(bytes_v.share())
+    ok = ok && ui_is_nonneg_safe_int(created_v.share())
+    ok = ok && ui_is_nonneg_safe_int(expires_v.share())
+
+    if !ok {
+        throw_js_val(ui_make_invalid_err("llm-deepseek: upload index contains an invalid record", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+
+    var rec = JsVal.of_object()
+    rec.set_str("scope", JsVal.of_str(deep_seek_file_scope_id(scope_v.as_str())))
+    rec.set_str("attachmentId", JsVal.of_str(att_v.as_str()))
+    rec.set_str("variantId", JsVal.of_str(image_variant_id(var_v.as_str())))
+    rec.set_str("fileId", JsVal.of_str(deep_seek_file_id(fid_v.as_str())))
+    rec.set_str("bytes", bytes_v)
+    rec.set_str("createdAt", created_v)
+    rec.set_str("expiresAt", expires_v)
+    return rec
+}
+
+fn ui_parse_index(text Str) JsVal {
+    var caught = ""
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = js_json_parse(text)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        throw_js_val(ui_make_invalid_err("llm-deepseek: upload index is not valid JSON", take_thrown_val(caught)))
+        return JsVal.of_undefined()
+    }
+    if parsed.tag() != TAG_OBJECT {
+        throw_js_val(ui_make_invalid_err("llm-deepseek: upload index is not an object", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var ver_v = ui_gp(parsed.share(), "formatVersion")
+    var recs_v = ui_gp(parsed, "records")
+    if ver_v.tag() != TAG_INT || ver_v.as_int() != 3 || recs_v.tag() != TAG_ARRAY {
+        throw_js_val(ui_make_invalid_err("llm-deepseek: unsupported upload index format", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var out_recs = JsVal.of_array()
+    var seen = JsVal.of_object()
+    var i = 0
+    var n = recs_v.arr_len()
+    while i < n {
+        var r = ui_parse_record(recs_v.arr_get(i))
+        var k = ui_gp(r.share(), "scope").as_str() + ui_nul() + ui_gp(r.share(), "variantId").as_str()
+        if seen.has_own(JsKey.str(k.clone())) {
+            throw_js_val(ui_make_invalid_err("llm-deepseek: upload index contains duplicate mappings", JsVal.of_undefined()))
+            return JsVal.of_undefined()
+        }
+        seen.set_str(k, JsVal.of_bool(true))
+        out_recs.arr_push(r)
+        i = i + 1
+    }
+    var idx = JsVal.of_object()
+    idx.set_str("formatVersion", JsVal.of_int(3))
+    idx.set_str("records", out_recs)
+    return idx
+}
+
+fn ui_reusable(rec JsVal, now f64, refresh_margin_ms f64) bool {
+    var exp = ui_num_f64(ui_gp(rec, "expiresAt"))
+    return (exp - now) > refresh_margin_ms
+}
+
+fn ui_empty_index() JsVal {
+    var idx = JsVal.of_object()
+    idx.set_str("formatVersion", JsVal.of_int(3))
+    idx.set_str("records", JsVal.of_array())
+    return idx
+}
+
+fn ui_load_sync(path Str) JsVal {
+    var caught = ""
+    var raw = JsVal.of_undefined()
+    try {
+        raw = aw_read_file(path)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        var err = take_thrown_val(caught)
+        if ui_is_enoent(err.share()) {
+            return ui_empty_index()
+        }
+        throw_js_val(err)
+        return ui_empty_index()
+    }
+    var text = ""
+    if raw.tag() == TAG_STR {
+        text = raw.as_str()
+    }
+    var p_caught = ""
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = ui_parse_index(text)
+    } catch m2 {
+        p_caught = m2
+    }
+    if p_caught != "" {
+        var perr = take_thrown_val(p_caught)
+        if ui_is_invalid_err(perr.share()) {
+            return ui_empty_index()
+        }
+        throw_js_val(perr)
+        return ui_empty_index()
+    }
+    return parsed
+}
+
+fn ui_save_async(path Str, idx JsVal) JsVal {
+    var opts = WriteFileAtomicOptions {
+        mode: UI_MODE_FILE,
+        dir_mode: JsVal.of_int(UI_MODE_DIR),
+    }
+    var text = js_json_stringify(idx) + "\n"
+    return write_file_atomic(path, JsVal.of_str(text), opts)
+}
+
+fn ui_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "get" {
+        var path = ui_gp(st, "path").as_str()
+        var scope = args.get(0).as_str()
+        var var_id = args.get(1).as_str()
+        var now = ui_num_f64(args.get(2).share())
+        var margin = ui_num_f64(args.get(3).share())
+        var caught = ""
+        var idx = JsVal.of_undefined()
+        try {
+            idx = ui_load_sync(path)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var recs = ui_gp(idx, "records")
+        var i = 0
+        while i < recs.arr_len() {
+            var r = recs.arr_get(i)
+            var rs = ui_gp(r.share(), "scope").as_str()
+            var rv = ui_gp(r.share(), "variantId").as_str()
+            if rs == scope && rv == var_id {
+                if ui_reusable(r.share(), now, margin) {
+                    return promise_resolve(r)
+                }
+                return promise_resolve(JsVal.of_undefined())
+            }
+            i = i + 1
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "commit" {
+        var path = ui_gp(st.share(), "path").as_str()
+        var candidate = args.get(0).share()
+        var now_v = args.get(1).share()
+        var margin_v = args.get(2).share()
+        var caught = ""
+        try {
+            aw_mkdir(hp_dirname(path.clone()), true, UI_MODE_DIR)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var cst = JsVal.of_object()
+        cst.set_str("path", JsVal.of_str(path.clone()))
+        cst.set_str("candidate", candidate)
+        cst.set_str("now", now_v)
+        cst.set_str("margin", margin_v)
+        return with_file_lock(path, ui_mk_cb("commit_locked", cst), JsVal.of_undefined())
+    }
+    if op == "commit_locked" {
+        var path = ui_gp(st.share(), "path").as_str()
+        var candidate = ui_gp(st.share(), "candidate")
+        var now = ui_num_f64(ui_gp(st.share(), "now"))
+        var margin = ui_num_f64(ui_gp(st, "margin"))
+        var c_scope = ui_gp(candidate.share(), "scope").as_str()
+        var c_var = ui_gp(candidate.share(), "variantId").as_str()
+        var caught = ""
+        var idx = JsVal.of_undefined()
+        try {
+            idx = ui_load_sync(path.clone())
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var recs = ui_gp(idx, "records")
+        var i = 0
+        while i < recs.arr_len() {
+            var r = recs.arr_get(i)
+            var rs = ui_gp(r.share(), "scope").as_str()
+            var rv = ui_gp(r.share(), "variantId").as_str()
+            if rs == c_scope && rv == c_var && ui_reusable(r.share(), now, margin) {
+                var out_dup = JsVal.of_object()
+                out_dup.set_str("record", r)
+                out_dup.set_str("accepted", JsVal.of_bool(false))
+                return promise_resolve(out_dup)
+            }
+            i = i + 1
+        }
+        var next_recs = JsVal.of_array()
+        var j = 0
+        while j < recs.arr_len() {
+            var r2 = recs.arr_get(j)
+            var rs2 = ui_gp(r2.share(), "scope").as_str()
+            var rv2 = ui_gp(r2.share(), "variantId").as_str()
+            var is_same = rs2 == c_scope && rv2 == c_var
+            if ui_reusable(r2.share(), now, margin) && !is_same {
+                next_recs.arr_push(r2)
+            }
+            j = j + 1
+        }
+        next_recs.arr_push(candidate.share())
+        var next_idx = JsVal.of_object()
+        next_idx.set_str("formatVersion", JsVal.of_int(3))
+        next_idx.set_str("records", next_recs)
+        var rst = JsVal.of_object()
+        rst.set_str("record", candidate)
+        return promise_then(ui_save_async(path, next_idx), ui_mk_cb("commit_done", rst), JsVal.of_undefined())
+    }
+    if op == "commit_done" {
+        var out_ok = JsVal.of_object()
+        out_ok.set_str("record", ui_gp(st, "record"))
+        out_ok.set_str("accepted", JsVal.of_bool(true))
+        return out_ok
+    }
+    if op == "remove" {
+        var path = ui_gp(st, "path").as_str()
+        var scope = args.get(0).as_str()
+        var gens = args.get(1).share()
+        var caught = ""
+        try {
+            aw_mkdir(hp_dirname(path.clone()), true, UI_MODE_DIR)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var rst = JsVal.of_object()
+        rst.set_str("path", JsVal.of_str(path.clone()))
+        rst.set_str("scope", JsVal.of_str(scope))
+        rst.set_str("gens", gens)
+        return with_file_lock(path, ui_mk_cb("remove_locked", rst), JsVal.of_undefined())
+    }
+    if op == "remove_locked" {
+        var path = ui_gp(st.share(), "path").as_str()
+        var scope = ui_gp(st.share(), "scope").as_str()
+        var gens = ui_gp(st, "gens")
+        var inv = JsVal.of_object()
+        if gens.tag() == TAG_ARRAY {
+            var gi = 0
+            while gi < gens.arr_len() {
+                var g = gens.arr_get(gi)
+                var gk = ui_gp(g.share(), "variantId").as_str() + ui_nul() + ui_gp(g, "fileId").as_str()
+                inv.set_str(gk, JsVal.of_bool(true))
+                gi = gi + 1
+            }
+        }
+        var caught = ""
+        var idx = JsVal.of_undefined()
+        try {
+            idx = ui_load_sync(path.clone())
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var recs = ui_gp(idx, "records")
+        var next_recs = JsVal.of_array()
+        var i = 0
+        while i < recs.arr_len() {
+            var r = recs.arr_get(i)
+            var rs = ui_gp(r.share(), "scope").as_str()
+            var rk = ui_gp(r.share(), "variantId").as_str() + ui_nul() + ui_gp(r.share(), "fileId").as_str()
+            var drop = rs == scope && inv.has_own(JsKey.str(rk))
+            if !drop {
+                next_recs.arr_push(r)
+            }
+            i = i + 1
+        }
+        if next_recs.arr_len() != recs.arr_len() {
+            var next_idx = JsVal.of_object()
+            next_idx.set_str("formatVersion", JsVal.of_int(3))
+            next_idx.set_str("records", next_recs)
+            return ui_save_async(path, next_idx)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "clear" {
+        var path = ui_gp(st, "path").as_str()
+        var scope = args.get(0).as_str()
+        var caught = ""
+        try {
+            aw_mkdir(hp_dirname(path.clone()), true, UI_MODE_DIR)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var cst = JsVal.of_object()
+        cst.set_str("path", JsVal.of_str(path.clone()))
+        cst.set_str("scope", JsVal.of_str(scope))
+        return with_file_lock(path, ui_mk_cb("clear_locked", cst), JsVal.of_undefined())
+    }
+    if op == "clear_locked" {
+        var path = ui_gp(st.share(), "path").as_str()
+        var scope = ui_gp(st, "scope").as_str()
+        var caught = ""
+        var idx = JsVal.of_undefined()
+        try {
+            idx = ui_load_sync(path.clone())
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var recs = ui_gp(idx, "records")
+        var next_recs = JsVal.of_array()
+        var i = 0
+        while i < recs.arr_len() {
+            var r = recs.arr_get(i)
+            var rs = ui_gp(r.share(), "scope").as_str()
+            if rs != scope {
+                next_recs.arr_push(r)
+            }
+            i = i + 1
+        }
+        if next_recs.arr_len() != recs.arr_len() {
+            var next_idx = JsVal.of_object()
+            next_idx.set_str("formatVersion", JsVal.of_int(3))
+            next_idx.set_str("records", next_recs)
+            return ui_save_async(path, next_idx)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type UiCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ui_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = UiCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ui_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = UiCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Construct an atomic local index shared by every DeepSeek session in this DSH home (`DeepSeekUploadIndex`).
+pub fn create_deepseek_upload_index(path_v JsVal) JsVal {
+    var path = ""
+    if path_v.tag() == TAG_STR {
+        path = path_v.as_str()
+    } else {
+        var segs = List<Str>.new()
+        segs.push(resolve_dsh_home(JsVal.of_undefined(), JsVal.of_undefined()))
+        segs.push("llm-deepseek")
+        segs.push("files-v3.json")
+        path = hp_join(segs)
+    }
+    var st = JsVal.of_object()
+    st.set_str("path", JsVal.of_str(path.clone()))
+    var obj = JsVal.of_object()
+    obj.set_str("path", JsVal.of_str(path))
+    obj.set_str("get", ui_mk_cb("get", st.share()))
+    obj.set_str("commit", ui_mk_cb("commit", st.share()))
+    obj.set_str("remove", ui_mk_cb("remove", st.share()))
+    obj.set_str("clear", ui_mk_cb("clear", st))
+    return obj
+}

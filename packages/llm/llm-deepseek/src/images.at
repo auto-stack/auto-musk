@@ -1,0 +1,337 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` image preparation mirrored from
+// `packages/llm/llm-deepseek/src/images.ts`
+// (blob 9d72f4c5dc083dd7e867a84a76c98edbedfb9150) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_llm.index.IMAGE_OFFLOAD_REQUIRED_CODE
+use dsh_llm.index.content_has_image
+use dsh_llm.index.llm_error_create
+use dsh_llm.index.offloaded_image_text
+use dsh_llm.index.project_offloaded_images
+use dsh_llm.index.required_image_offload
+use request_pricing.deep_seek_image_request_pricing
+use request_pricing.resolve_request_image_target
+
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+/// Re-exported image pricing resolver (`imagePricing`).
+pub fn image_pricing(connection JsVal, model_id Str, resolve_access JsVal) JsVal {
+    return deep_seek_image_request_pricing(connection, model_id, resolve_access)
+}
+
+fn img_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn img_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn img_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn img_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn img_bounds(connection JsVal, representation Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("representation", JsVal.of_str(representation.clone()))
+    if representation == "raw" {
+        b.set_str("maxBytes", img_gp(connection.share(), "maxRequestFilesBytes"))
+        b.set_str("byteQuantum", img_gp(connection.share(), "imageOffloadByteQuantum"))
+    } else {
+        b.set_str("maxBytes", img_gp(connection.share(), "maxInlineRequestImageBytes"))
+        b.set_str("byteQuantum", img_gp(connection.share(), "inlineImageOffloadByteQuantum"))
+    }
+    b.set_str("maxImages", img_gp(connection.share(), "maxImagesPerRequest"))
+    b.set_str("countQuantum", img_gp(connection, "imageOffloadCountQuantum"))
+    return b
+}
+
+fn img_arr_has_str(arr JsVal, target Str) bool {
+    if arr.tag() != TAG_ARRAY { return false }
+    var i = 0
+    while i < arr.arr_len() {
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_STR && v.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn img_find_model(connection JsVal, model_id Str) JsVal {
+    var models = img_gp(connection, "models")
+    if models.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+    var i = 0
+    while i < models.arr_len() {
+        var m = models.arr_get(i)
+        var id_v = img_gp(m.share(), "id")
+        if id_v.tag() == TAG_STR && id_v.as_str() == model_id {
+            return m
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn img_read_next(st JsVal) JsVal {
+    var refs = img_gp(st.share(), "refs")
+    var idx = img_gp(st.share(), "idx").as_int()
+    var versions = img_gp(st.share(), "versions")
+    if idx >= refs.arr_len() {
+        var messages = img_gp(st.share(), "messages")
+        var connection = img_gp(st, "connection")
+        var offload = img_required_offload(messages.share(), versions.share(), connection, "raw")
+        if offload > 0 {
+            var opts = JsVal.of_object()
+            opts.set_str("offloadImages", JsVal.of_int(offload))
+            return promise_reject(llm_error_create(
+                JsVal.of_str("DeepSeek Messages raw request images exceed the route budget; " + offload.to(Str) + " more oldest occurrence(s) must be offloaded."),
+                JsVal.of_str(IMAGE_OFFLOAD_REQUIRED_CODE),
+                opts,
+            ))
+        }
+        var out = JsVal.of_object()
+        out.set_str("messages", messages)
+        out.set_str("versions", versions)
+        return promise_resolve(out)
+    }
+    var img_ref = refs.arr_get(idx)
+    var aid = img_gp(img_ref.share(), "attachmentId").as_str()
+    if versions.has_own(JsKey.str(aid.clone())) {
+        st.set_str("idx", JsVal.of_int(idx + 1))
+        return img_read_next(st)
+    }
+    var attachments = img_gp(st.share(), "attachments")
+    var model = img_gp(st.share(), "model")
+    var signal = img_gp(st.share(), "signal")
+    var target = resolve_request_image_target(model, img_ref.share())
+    var rfn = img_gp(attachments.share(), "readImageRequest")
+    st.set_str("curAid", JsVal.of_str(aid))
+    st.set_str("idx", JsVal.of_int(idx + 1))
+    return promise_then(img_call_3(rfn, attachments, img_ref, target, signal), img_mk_cb("read_one_done", st), JsVal.of_undefined())
+}
+
+fn img_resolve_next(st JsVal) JsVal {
+    var items = img_gp(st.share(), "items")
+    var idx = img_gp(st.share(), "idx").as_int()
+    var ids = img_gp(st.share(), "ids")
+    if idx >= items.arr_len() {
+        return promise_resolve(ids)
+    }
+    var item = items.arr_get(idx)
+    var aid = img_gp(item.share(), "aid").as_str()
+    var version = img_gp(item.share(), "version")
+    var loc = img_gp(item, "location")
+    var files = img_gp(st.share(), "files")
+    var rfn = img_gp(files.share(), "resolve")
+    st.set_str("curAid", JsVal.of_str(aid))
+    st.set_str("idx", JsVal.of_int(idx + 1))
+    return promise_then(img_call_2(rfn, files, version, loc), img_mk_cb("resolve_one_done", st), JsVal.of_undefined())
+}
+
+fn img_required_offload(messages JsVal, versions JsVal, connection JsVal, representation Str) int {
+    var vst = JsVal.of_object()
+    vst.set_str("versions", versions)
+    return required_image_offload(messages, img_bounds(connection, representation), img_mk_cb("version_bytes", vst))
+}
+
+fn img_assert_fit(messages JsVal, versions JsVal, connection JsVal, representation Str) void {
+    var offload = img_required_offload(messages, versions, connection, representation.clone())
+    if offload > 0 {
+        var opts = JsVal.of_object()
+        opts.set_str("offloadImages", JsVal.of_int(offload))
+        throw_js_val(llm_error_create(
+            JsVal.of_str("DeepSeek Messages " + representation + " request images exceed the route budget; " + offload.to(Str) + " more oldest occurrence(s) must be offloaded."),
+            JsVal.of_str(IMAGE_OFFLOAD_REQUIRED_CODE),
+            opts,
+        ))
+    }
+}
+
+fn img_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "offload_placeholder" {
+        var img_ref = args.get(0).share()
+        var access = img_gp(st, "access")
+        var acc = img_call_1(access, JsVal.of_undefined(), img_ref.share())
+        return JsVal.of_str(offloaded_image_text(img_ref, acc))
+    }
+    if op == "version_bytes" {
+        var blk = args.get(0).share()
+        var att = img_gp(blk, "attachment")
+        var aid = img_gp(att, "attachmentId").as_str()
+        var versions = img_gp(st, "versions")
+        var ver = img_gp(versions, aid)
+        return img_gp(ver, "bytes")
+    }
+    if op == "read_one_done" {
+        var aid = img_gp(st.share(), "curAid").as_str()
+        var versions = img_gp(st.share(), "versions")
+        versions.set_str(aid, args.get(0).share())
+        return img_read_next(st)
+    }
+    if op == "resolve_one_done" {
+        var aid = img_gp(st.share(), "curAid").as_str()
+        var ids = img_gp(st.share(), "ids")
+        ids.set_str(aid, args.get(0).share())
+        return img_resolve_next(st)
+    }
+    return JsVal.of_undefined()
+}
+
+type ImgCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return img_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ImgCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn img_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = ImgCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Normalize retained image references before converting Messages content (`prepareImages`).
+pub fn prepare_images(history JsVal, connection JsVal, model_id Str, attachments JsVal, access JsVal, signal JsVal) JsVal {
+    var versions = JsVal.of_object()
+    var pst = JsVal.of_object()
+    pst.set_str("access", access)
+    var messages = project_offloaded_images(history, img_mk_cb("offload_placeholder", pst))
+    var any_img = false
+    var mi = 0
+    while mi < messages.arr_len() {
+        var msg = messages.arr_get(mi)
+        if content_has_image(img_gp(msg, "content")) {
+            any_img = true
+        }
+        mi = mi + 1
+    }
+    if !any_img {
+        var empty_out = JsVal.of_object()
+        empty_out.set_str("messages", messages)
+        empty_out.set_str("versions", versions)
+        return promise_resolve(empty_out)
+    }
+    var model = img_find_model(connection.share(), model_id)
+    var has_vision = model.tag() == TAG_OBJECT && img_arr_has_str(img_gp(model.share(), "inputModalities"), "image")
+    if !has_vision || is_nullable(attachments.share()) {
+        return promise_reject(llm_error_create(JsVal.of_str("DeepSeek Messages image input requires a vision model and attachment service"), JsVal.of_str("UNSUPPORTED_CONTENT"), JsVal.of_undefined()))
+    }
+    var bad_role = false
+    var refs = JsVal.of_array()
+    var r_i = 0
+    while r_i < messages.arr_len() {
+        var m2 = messages.arr_get(r_i)
+        var role = img_gp(m2.share(), "role").as_str()
+        var content = img_gp(m2, "content")
+        if role != "user" && role != "tool" && content_has_image(content.share()) {
+            bad_role = true
+        }
+        if content.tag() == TAG_ARRAY {
+            var bi = 0
+            while bi < content.arr_len() {
+                var blk = content.arr_get(bi)
+                var bt = img_gp(blk.share(), "type")
+                if bt.tag() == TAG_STR && bt.as_str() == "image" {
+                    refs.arr_push(img_gp(blk, "attachment"))
+                }
+                bi = bi + 1
+            }
+        }
+        r_i = r_i + 1
+    }
+    if bad_role {
+        return promise_reject(llm_error_create(JsVal.of_str("DeepSeek Messages supports images only in user messages and tool results"), JsVal.of_str("UNSUPPORTED_CONTENT"), JsVal.of_undefined()))
+    }
+    var st = JsVal.of_object()
+    st.set_str("messages", messages)
+    st.set_str("versions", versions)
+    st.set_str("refs", refs)
+    st.set_str("idx", JsVal.of_int(0))
+    st.set_str("attachments", attachments)
+    st.set_str("model", model)
+    st.set_str("connection", connection)
+    st.set_str("signal", signal)
+    return img_read_next(st)
+}
+
+/// Require logged offload before retrying images that exceed the inline budget (`inlineImages`).
+pub fn inline_images(messages JsVal, versions JsVal, connection JsVal) JsVal {
+    img_assert_fit(messages.share(), versions, connection, "base64")
+    return messages
+}
+
+/// Resolve retained images to Files ids, recording every occurrence for failure diagnostics (`prepareFileIds`).
+pub fn prepare_file_ids(messages JsVal, versions JsVal, files JsVal) JsVal {
+    var items = JsVal.of_array()
+    var mi = 0
+    while mi < messages.arr_len() {
+        var msg = messages.arr_get(mi)
+        var content = img_gp(msg, "content")
+        var img_idx = 0
+        if content.tag() == TAG_ARRAY {
+            var bi = 0
+            while bi < content.arr_len() {
+                var blk = content.arr_get(bi)
+                var bt = img_gp(blk.share(), "type")
+                if bt.tag() == TAG_STR && bt.as_str() == "image" {
+                    img_idx = img_idx + 1
+                    var att = img_gp(blk, "attachment")
+                    var aid = img_gp(att, "attachmentId").as_str()
+                    var loc = JsVal.of_object()
+                    loc.set_str("message", JsVal.of_int(mi + 1))
+                    loc.set_str("image", JsVal.of_int(img_idx))
+                    var item = JsVal.of_object()
+                    item.set_str("aid", JsVal.of_str(aid.clone()))
+                    item.set_str("version", img_gp(versions.share(), aid))
+                    item.set_str("location", loc)
+                    items.arr_push(item)
+                }
+                bi = bi + 1
+            }
+        }
+        mi = mi + 1
+    }
+    var st = JsVal.of_object()
+    st.set_str("items", items)
+    st.set_str("idx", JsVal.of_int(0))
+    st.set_str("ids", JsVal.of_object())
+    st.set_str("files", files)
+    return img_resolve_next(st)
+}
