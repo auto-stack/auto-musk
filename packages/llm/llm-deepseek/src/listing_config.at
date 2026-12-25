@@ -1,0 +1,104 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` model listing config mirrored from
+// `packages/llm/llm-deepseek/src/listing-config.ts`
+// (blob d58ac00378b46ec5219e99669027040853f54503) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_timeout.index.MAX_TIMER_DELAY_F64
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+use schemastery.index.schema_number
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_FLOAT int = 13
+
+/// Default deadline of one model-listing request and of a first-use wait (`DEFAULT_MODELS_TIMEOUT_MS`).
+pub const DEFAULT_MODELS_TIMEOUT_MS int = 5000
+/// Default interval between automatic listing refreshes after first use (`DEFAULT_MODELS_MAX_AGE_MS`).
+pub const DEFAULT_MODELS_MAX_AGE_MS int = 600000
+
+fn lc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn lc_floor_f64(x f64) f64 {
+    if x < 0.0d {
+        var t = x.to(i64).to(f64)
+        if t > x { return t - 1.0d }
+        return t
+    }
+    return x.to(i64).to(f64)
+}
+
+fn lc_is_finite_num(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT { return true }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        return f == f && (f - f) == 0.0d
+    }
+    return false
+}
+
+fn lc_is_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT { return true }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if !(f == f) { return false }
+        if f < -9007199254740991.0d || f > 9007199254740991.0d { return false }
+        return f == lc_floor_f64(f)
+    }
+    return false
+}
+
+fn lc_num_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+/// Schemas of the `ModelListingConfig` fields (`modelListingConfigFields`).
+pub fn model_listing_config_fields() JsVal {
+    var f = JsVal.of_object()
+    f.set_str("modelsTimeoutMs", schema_number().min_f64(0.0d).max_f64(MAX_TIMER_DELAY_F64).default_val(JsVal.of_int(DEFAULT_MODELS_TIMEOUT_MS)).volatile().raw)
+    f.set_str("modelsMaxAgeMs", schema_number().step_int(1).min_int(0).max_f64(9007199254740991.0d).default_val(JsVal.of_int(DEFAULT_MODELS_MAX_AGE_MS)).volatile().raw)
+    return f
+}
+
+/// Validate listing timing (`resolveListingTiming`).
+pub fn resolve_listing_timing(options JsVal, owner Str) JsVal {
+    var t_v = lc_gp(options.share(), "modelsTimeoutMs")
+    var m_v = lc_gp(options, "modelsMaxAgeMs")
+    var timeout_v = JsVal.of_int(DEFAULT_MODELS_TIMEOUT_MS)
+    if t_v.tag() != TAG_UNDEFINED {
+        timeout_v = t_v
+    }
+    var max_age_v = JsVal.of_int(DEFAULT_MODELS_MAX_AGE_MS)
+    if m_v.tag() != TAG_UNDEFINED {
+        max_age_v = m_v
+    }
+    var t_ok = lc_is_finite_num(timeout_v.share())
+    var t_f = lc_num_f64(timeout_v.share())
+    if !t_ok || t_f <= 0.0d || t_f > MAX_TIMER_DELAY_F64 {
+        throw_js_val(new_error_with_stack(owner + ": modelsTimeoutMs must be a positive finite number no greater than " + MAX_TIMER_DELAY_MS.to(Str), ""))
+        return JsVal.of_undefined()
+    }
+    var m_ok = lc_is_safe_int(max_age_v.share())
+    var m_f = lc_num_f64(max_age_v.share())
+    if !m_ok || m_f < 0.0d {
+        throw_js_val(new_error_with_stack(owner + ": modelsMaxAgeMs must be a non-negative safe integer", ""))
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("timeoutMs", timeout_v)
+    out.set_str("maxAgeMs", max_age_v)
+    return out
+}

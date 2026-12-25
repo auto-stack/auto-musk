@@ -1,0 +1,677 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` model listing mirrored from
+// `packages/llm/llm-deepseek/src/listing.ts`
+// (blob d25ecd03fcdb33b4f848e2695cf1adc0ac353188) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Uses an injected `fetch` seam and pure-Auto codepoint length / Unicode character-class
+// subset checks (documented in `listing.toml` `[gaps]`).
+
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_llm.index.app_identity
+use dsh_llm.index.attribution_headers
+use dsh_llm.index.llm_error_create
+use dsh_timeout.index.timeout_of
+use schemastery.index.js_json_parse
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Longest badge text this build displays (`MAX_BADGE_TEXT_LENGTH`).
+pub const MAX_BADGE_TEXT_LENGTH int = 12
+/// Code of a listing deadline's timeout reason (`LISTING_TIMEOUT`).
+pub const LISTING_TIMEOUT Str = "MODEL_LISTING_TIMEOUT"
+
+fn lst_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn lst_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn lst_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn lst_to_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn lst_starts_with(s Str, prefix Str) bool {
+    if prefix.len() > s.len() { return false }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn lst_ends_with(s Str, suffix Str) bool {
+    if suffix.len() > s.len() { return false }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn lst_make_type_error(msg Str) JsVal {
+    var err = new_error_with_stack(msg, "")
+    err.set_str("name", JsVal.of_str("TypeError"))
+    return err
+}
+
+/// The `/models` listing endpoint at the origin of `base_url` (`modelListingURL`).
+pub fn model_listing_url(base_url Str) Str {
+    var low = lst_to_lower(base_url.clone())
+    var scheme = ""
+    var rest = ""
+    if lst_starts_with(low.clone(), "https://") {
+        scheme = "https"
+        rest = base_url.slice(8, base_url.len()).to(Str)
+    } else if lst_starts_with(low, "http://") {
+        scheme = "http"
+        rest = base_url.slice(7, base_url.len()).to(Str)
+    } else {
+        throw_js_val(lst_make_type_error("Invalid URL"))
+        return ""
+    }
+    var end = rest.len()
+    var i = 0
+    while i < rest.len() {
+        var cp = rest.char_at(i).to_codepoint()
+        if cp == 47 || cp == 63 || cp == 35 {
+            end = i
+            break
+        }
+        i = i + 1
+    }
+    var auth = lst_to_lower(rest.slice(0, end).to(Str))
+    if auth.len() == 0 {
+        throw_js_val(lst_make_type_error("Invalid URL"))
+        return ""
+    }
+    if scheme == "http" && lst_ends_with(auth.clone(), ":80") {
+        auth = auth.slice(0, auth.len() - 3).to(Str)
+    } else if scheme == "https" && lst_ends_with(auth.clone(), ":443") {
+        auth = auth.slice(0, auth.len() - 4).to(Str)
+    }
+    return scheme + "://" + auth + "/models"
+}
+
+fn lst_floor_f64(x f64) f64 {
+    if x < 0.0d {
+        var t = x.to(i64).to(f64)
+        if t > x { return t - 1.0d }
+        return t
+    }
+    return x.to(i64).to(f64)
+}
+
+fn lst_is_pos_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int() > 0 }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if !(f == f) { return false }
+        if f <= 0.0d || f > 9007199254740991.0d { return false }
+        return f == lst_floor_f64(f)
+    }
+    return false
+}
+
+fn lst_is_fields(v JsVal) bool {
+    return v.tag() == TAG_OBJECT
+}
+
+fn lst_optional_fields(v JsVal) JsVal {
+    if is_nullable(v.share()) {
+        return JsVal.of_undefined()
+    }
+    if v.tag() == TAG_OBJECT {
+        return v
+    }
+    return JsVal.of_bool(false)
+}
+
+fn lst_known_modalities(v JsVal) JsVal {
+    if v.tag() != TAG_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_array()
+    var seen_text = false
+    var seen_image = false
+    var i = 0
+    while i < v.arr_len() {
+        var item = v.arr_get(i)
+        if item.tag() == TAG_STR {
+            var s = item.as_str()
+            if s == "text" && !seen_text {
+                seen_text = true
+                out.arr_push(JsVal.of_str("text"))
+            } else if s == "image" && !seen_image {
+                seen_image = true
+                out.arr_push(JsVal.of_str("image"))
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn lst_arr_has_str(arr JsVal, target Str) bool {
+    if arr.tag() != TAG_ARRAY { return false }
+    var i = 0
+    while i < arr.arr_len() {
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_STR && v.as_str() == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn lst_is_whitespace_cp(cp int) bool {
+    return cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 || cp == 160 || cp == 5760 || (cp >= 8192 && cp <= 8202) || cp == 8232 || cp == 8233 || cp == 8239 || cp == 8287 || cp == 12288 || cp == 65279
+}
+
+fn lst_is_ignorable_cp(cp int) bool {
+    return cp == 173 || cp == 847 || cp == 1564 || cp == 6068 || cp == 6069 || (cp >= 6155 && cp <= 6159) || (cp >= 8203 && cp <= 8207) || (cp >= 8234 && cp <= 8238) || (cp >= 8288 && cp <= 8303) || cp == 65279
+}
+
+fn lst_is_unreadable_badge_cp(cp int) bool {
+    if cp <= 31 || (cp >= 127 && cp <= 159) { return true }
+    if cp == 8232 || cp == 8233 { return true }
+    if cp == 1564 || cp == 8206 || cp == 8207 || (cp >= 8234 && cp <= 8238) || (cp >= 8294 && cp <= 8297) { return true }
+    return false
+}
+
+fn lst_trim(s Str) Str {
+    var start = 0
+    var end = s.len()
+    while start < end && lst_is_whitespace_cp(s.char_at(start).to_codepoint()) {
+        start = start + 1
+    }
+    while end > start && lst_is_whitespace_cp(s.char_at(end - 1).to_codepoint()) {
+        end = end - 1
+    }
+    if start == 0 && end == s.len() { return s }
+    return s.slice(start, end).to(Str)
+}
+
+fn lst_has_unreadable(s Str) bool {
+    var i = 0
+    while i < s.len() {
+        if lst_is_unreadable_badge_cp(s.char_at(i).to_codepoint()) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn lst_has_visible(s Str) bool {
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if !lst_is_whitespace_cp(cp) && !lst_is_ignorable_cp(cp) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn lst_is_lower_alpha(cp int) bool {
+    return cp >= 97 && cp <= 122
+}
+
+fn lst_is_lower_alnum(cp int) bool {
+    return lst_is_lower_alpha(cp) || (cp >= 48 && cp <= 57)
+}
+
+fn lst_is_language_id(s Str) bool {
+    var n = s.len()
+    if n < 2 { return false }
+    var i = 0
+    while i < n && lst_is_lower_alpha(s.char_at(i).to_codepoint()) {
+        i = i + 1
+    }
+    if i < 2 || i > 8 { return false }
+    while i < n {
+        if s.char_at(i).to_codepoint() != 45 { return false }
+        i = i + 1
+        var seg_start = i
+        while i < n && lst_is_lower_alnum(s.char_at(i).to_codepoint()) {
+            i = i + 1
+        }
+        var seg_len = i - seg_start
+        if seg_len < 1 || seg_len > 8 { return false }
+    }
+    return true
+}
+
+fn lst_badge_text(v JsVal) JsVal {
+    if v.tag() != TAG_STR { return JsVal.of_undefined() }
+    var raw = v.as_str()
+    var trimmed = lst_trim(raw.clone())
+    if trimmed.len() <= MAX_BADGE_TEXT_LENGTH && lst_has_visible(trimmed.clone()) && !lst_has_unreadable(raw) {
+        return JsVal.of_str(trimmed)
+    }
+    return JsVal.of_undefined()
+}
+
+fn lst_localized_badge_text(v JsVal) JsVal {
+    if v.tag() == TAG_STR {
+        return lst_badge_text(v)
+    }
+    if !lst_is_fields(v.share()) {
+        return JsVal.of_undefined()
+    }
+    var ks = v.own_enumerable_string_keys()
+    var out = JsVal.of_object()
+    var has_en = false
+    var i = 0
+    while i < ks.len() {
+        var lang = ks.get(i).clone()
+        var txt = lst_badge_text(lst_gp(v.share(), lang.clone()))
+        if !lst_is_language_id(lang.clone()) || txt.tag() != TAG_STR {
+            return JsVal.of_undefined()
+        }
+        if lang == "en" { has_en = true }
+        out.set_str(lang, txt)
+        i = i + 1
+    }
+    if !has_en {
+        return JsVal.of_undefined()
+    }
+    return out
+}
+
+fn lst_requirement_of(entry JsVal, product Str) JsVal {
+    var out = JsVal.of_object()
+    var reqs_v = lst_gp(entry, "client_requirements")
+    if reqs_v.tag() == TAG_UNDEFINED {
+        out.set_str("kind", JsVal.of_str("none"))
+        return out
+    }
+    if !lst_is_fields(reqs_v.share()) {
+        out.set_str("kind", JsVal.of_str("invalid"))
+        return out
+    }
+    var decl_v = lst_gp(reqs_v, product)
+    if decl_v.tag() == TAG_UNDEFINED {
+        out.set_str("kind", JsVal.of_str("none"))
+        return out
+    }
+    if !lst_is_fields(decl_v.share()) {
+        out.set_str("kind", JsVal.of_str("invalid"))
+        return out
+    }
+    var min_v = lst_gp(decl_v, "min_version")
+    if min_v.tag() == TAG_UNDEFINED {
+        out.set_str("kind", JsVal.of_str("none"))
+        return out
+    }
+    if min_v.tag() == TAG_STR && min_v.as_str().len() > 0 {
+        out.set_str("kind", JsVal.of_str("min-version"))
+        out.set_str("version", min_v)
+        return out
+    }
+    out.set_str("kind", JsVal.of_str("invalid"))
+    return out
+}
+
+fn lst_badge_of(entry JsVal, product Str) JsVal {
+    var own_meta = "client_metadata[\"" + product.clone() + "\"]"
+    var meta = lst_optional_fields(lst_gp(entry, "client_metadata"))
+    if meta.tag() == TAG_BOOL {
+        var r1 = JsVal.of_object()
+        r1.set_str("kind", JsVal.of_str("invalid"))
+        r1.set_str("reason", JsVal.of_str("client_metadata is not an object"))
+        return r1
+    }
+    var own = JsVal.of_undefined()
+    if meta.tag() == TAG_OBJECT {
+        own = lst_optional_fields(lst_gp(meta, product))
+    }
+    if own.tag() == TAG_BOOL {
+        var r2 = JsVal.of_object()
+        r2.set_str("kind", JsVal.of_str("invalid"))
+        r2.set_str("reason", JsVal.of_str(own_meta + " is not an object"))
+        return r2
+    }
+    var decl = JsVal.of_undefined()
+    if own.tag() == TAG_OBJECT {
+        decl = lst_optional_fields(lst_gp(own, "badge"))
+    }
+    if decl.tag() == TAG_BOOL {
+        var r3 = JsVal.of_object()
+        r3.set_str("kind", JsVal.of_str("invalid"))
+        r3.set_str("reason", JsVal.of_str(own_meta + ".badge is not an object"))
+        return r3
+    }
+    if decl.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var txt = lst_localized_badge_text(lst_gp(decl.share(), "text"))
+    if txt.tag() == TAG_UNDEFINED {
+        var r4 = JsVal.of_object()
+        r4.set_str("kind", JsVal.of_str("invalid"))
+        r4.set_str("reason", JsVal.of_str(own_meta + ".badge.text is not a string or an object of lowercase language ids including \"en\", each text 1 to " + MAX_BADGE_TEXT_LENGTH.to(Str) + " characters on one line"))
+        return r4
+    }
+    var tone_v = lst_gp(decl, "tone")
+    var tone = "neutral"
+    if tone_v.tag() == TAG_STR {
+        var ts = tone_v.as_str()
+        if ts == "neutral" || ts == "info" || ts == "success" || ts == "warning" {
+            tone = ts
+        }
+    }
+    var badge = JsVal.of_object()
+    badge.set_str("text", txt)
+    badge.set_str("tone", JsVal.of_str(tone))
+    var out = JsVal.of_object()
+    out.set_str("kind", JsVal.of_str("badge"))
+    out.set_str("badge", badge)
+    return out
+}
+
+fn lst_unusable(reason Str) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("usable", JsVal.of_bool(false))
+    out.set_str("reason", JsVal.of_str(reason))
+    return out
+}
+
+fn lst_capabilities_of(entry JsVal) JsVal {
+    var api_caps = lst_gp(entry.share(), "api_capabilities")
+    var messages = JsVal.of_undefined()
+    if lst_is_fields(api_caps.share()) {
+        messages = lst_gp(api_caps, "anthropic_messages")
+    }
+    if !lst_is_fields(messages.share()) {
+        return lst_unusable("declares no api_capabilities.anthropic_messages")
+    }
+    var out_mod_v = lst_gp(entry.share(), "output_modalities")
+    var outputs = JsVal.of_undefined()
+    if out_mod_v.tag() == TAG_UNDEFINED {
+        outputs = JsVal.of_array()
+        outputs.arr_push(JsVal.of_str("text"))
+    } else {
+        outputs = lst_known_modalities(out_mod_v)
+    }
+    if !lst_arr_has_str(outputs, "text") {
+        return lst_unusable("declares no text output")
+    }
+    var in_mod_v = lst_gp(entry.share(), "input_modalities")
+    var inputs = JsVal.of_undefined()
+    if in_mod_v.tag() == TAG_UNDEFINED {
+        inputs = JsVal.of_array()
+        inputs.arr_push(JsVal.of_str("text"))
+    } else {
+        inputs = lst_known_modalities(in_mod_v)
+    }
+    if inputs.tag() != TAG_ARRAY || inputs.arr_len() == 0 {
+        return lst_unusable("declares no input modality DeepSeek Harness supports")
+    }
+    var cw_v = lst_gp(entry.share(), "context_window")
+    var mo_v = lst_gp(entry, "max_output_tokens")
+    if cw_v.tag() != TAG_UNDEFINED && !lst_is_pos_safe_int(cw_v.share()) {
+        return lst_unusable("declares an invalid context_window or max_output_tokens")
+    }
+    if mo_v.tag() != TAG_UNDEFINED && !lst_is_pos_safe_int(mo_v.share()) {
+        return lst_unusable("declares an invalid context_window or max_output_tokens")
+    }
+    var facts = JsVal.of_object()
+    facts.set_str("inputModalities", inputs)
+    if cw_v.tag() != TAG_UNDEFINED { facts.set_str("contextWindow", cw_v) }
+    if mo_v.tag() != TAG_UNDEFINED { facts.set_str("maxOutputTokens", mo_v) }
+    var pu_v = lst_gp(messages.share(), "system_prompt_update")
+    if !is_nullable(pu_v.share()) {
+        if pu_v.tag() == TAG_STR && pu_v.as_str() == "in-history" {
+            facts.set_str("systemPromptUpdate", JsVal.of_str("in-history"))
+        } else {
+            facts.set_str("systemPromptUpdate", JsVal.of_str("leading-only"))
+        }
+    }
+    var tu_v = lst_gp(messages, "tool_update")
+    if !is_nullable(tu_v.share()) {
+        if tu_v.tag() == TAG_STR && (tu_v.as_str() == "in-history" || tu_v.as_str() == "addition-only") {
+            facts.set_str("toolUpdate", tu_v)
+        } else {
+            facts.set_str("toolUpdate", JsVal.of_str("leading-only"))
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("usable", JsVal.of_bool(true))
+    out.set_str("facts", facts)
+    return out
+}
+
+/// Decode one `/models` body entry by entry (`parseModelListing`).
+pub fn parse_model_listing(body JsVal) JsVal {
+    if !lst_is_fields(body.share()) {
+        throw_js_val(llm_error_create(JsVal.of_str("DeepSeek model listing has no \"data\" array"), JsVal.of_str("INVALID_RESPONSE"), JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var data = lst_gp(body, "data")
+    if data.tag() != TAG_ARRAY {
+        throw_js_val(llm_error_create(JsVal.of_str("DeepSeek model listing has no \"data\" array"), JsVal.of_str("INVALID_RESPONSE"), JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var product = lst_gp(app_identity(), "product").as_str()
+    var entries = JsVal.of_array()
+    var seen = JsVal.of_object()
+    var n = data.arr_len()
+    var i = 0
+    while i < n {
+        var row = data.arr_get(i)
+        var skip = !lst_is_fields(row.share())
+        var id_s = ""
+        if !skip {
+            var id_v = lst_gp(row.share(), "id")
+            if id_v.tag() != TAG_STR || id_v.as_str().len() == 0 {
+                skip = true
+            } else {
+                id_s = id_v.as_str()
+                if seen.has_own(JsKey.str(id_s.clone())) {
+                    skip = true
+                }
+            }
+        }
+        if !skip {
+            seen.set_str(id_s.clone(), JsVal.of_bool(true))
+            var ent = JsVal.of_object()
+            ent.set_str("id", JsVal.of_str(id_s))
+            var name_v = lst_gp(row.share(), "name")
+            if name_v.tag() == TAG_STR && name_v.as_str().len() > 0 {
+                ent.set_str("name", name_v)
+            }
+            ent.set_str("requirement", lst_requirement_of(row.share(), product.clone()))
+            ent.set_str("capabilities", lst_capabilities_of(row.share()))
+            var badge = lst_badge_of(row, product.clone())
+            if badge.tag() != TAG_UNDEFINED {
+                ent.set_str("badge", badge)
+            }
+            entries.arr_push(ent)
+        }
+        i = i + 1
+    }
+    if entries.arr_len() == 0 {
+        throw_js_val(llm_error_create(JsVal.of_str("DeepSeek model listing contains no model entry"), JsVal.of_str("INVALID_RESPONSE"), JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    var skipped = n - entries.arr_len()
+    out.set_str("entries", entries)
+    out.set_str("skipped", JsVal.of_int(skipped))
+    return out
+}
+
+fn lst_is_aborted(signal JsVal) bool {
+    if is_nullable(signal) { return false }
+    var ab = lst_gp(signal, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn lst_classify_fetch_err(url Str, signal JsVal, err JsVal) JsVal {
+    var expired = timeout_of(signal.share(), JsVal.of_str(LISTING_TIMEOUT))
+    var opts = JsVal.of_object()
+    opts.set_str("cause", err)
+    if expired.tag() != TAG_UNDEFINED {
+        var ms_v = lst_gp(expired, "timeoutMs")
+        var ms_s = ""
+        if ms_v.tag() == TAG_INT { ms_s = ms_v.as_int().to(Str) }
+        else if ms_v.tag() == TAG_FLOAT { ms_s = ms_v.as_f64().to(i64).to(Str) }
+        return llm_error_create(JsVal.of_str("DeepSeek model listing request to " + url + " timed out after " + ms_s + " ms"), JsVal.of_str("TIMEOUT"), opts)
+    }
+    if lst_is_aborted(signal) {
+        return llm_error_create(JsVal.of_str("DeepSeek model listing request to " + url + " was aborted"), JsVal.of_str("ABORTED"), opts)
+    }
+    return llm_error_create(JsVal.of_str("could not reach " + url), JsVal.of_str("TRANSPORT"), opts)
+}
+
+fn lst_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "after_fetch" {
+        var resp = args.get(0).share()
+        st.set_str("resp", resp.share())
+        var tfn = lst_gp(resp.share(), "text")
+        var caught = ""
+        var p = JsVal.of_undefined()
+        try {
+            p = lst_call_0(tfn, resp)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(lst_classify_fetch_err(lst_gp(st.share(), "url").as_str(), lst_gp(st, "signal"), take_thrown_val(caught)))
+        }
+        return promise_then(promise_resolve(p), lst_mk_cb("after_text", st.share()), lst_mk_cb("fetch_err", st))
+    }
+    if op == "fetch_err" {
+        return promise_reject(lst_classify_fetch_err(lst_gp(st.share(), "url").as_str(), lst_gp(st, "signal"), args.get(0).share()))
+    }
+    if op == "after_text" {
+        var text = args.get(0).as_str()
+        var url = lst_gp(st.share(), "url").as_str()
+        var resp = lst_gp(st, "resp")
+        var ok_v = lst_gp(resp.share(), "ok")
+        var is_ok = ok_v.tag() == TAG_BOOL && ok_v.as_bool()
+        if !is_ok {
+            var status = lst_gp(resp, "status").as_int()
+            var opts = JsVal.of_object()
+            opts.set_str("status", JsVal.of_int(status))
+            return promise_reject(llm_error_create(JsVal.of_str(url + " answered HTTP " + status.to(Str)), JsVal.of_str("HTTP_" + status.to(Str)), opts))
+        }
+        var p_caught = ""
+        var body = JsVal.of_undefined()
+        try {
+            body = js_json_parse(text)
+        } catch m {
+            p_caught = m
+        }
+        if p_caught != "" {
+            var jopts = JsVal.of_object()
+            jopts.set_str("cause", take_thrown_val(p_caught))
+            return promise_reject(llm_error_create(JsVal.of_str(url + " did not answer with JSON"), JsVal.of_str("INVALID_RESPONSE"), jopts))
+        }
+        var l_caught = ""
+        var listing = JsVal.of_undefined()
+        try {
+            listing = parse_model_listing(body)
+        } catch m2 {
+            l_caught = m2
+        }
+        if l_caught != "" {
+            return promise_reject(take_thrown_val(l_caught))
+        }
+        return listing
+    }
+    return JsVal.of_undefined()
+}
+
+type LstCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return lst_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LstCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn lst_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = LstCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Request and decode one model listing (`requestModelListing`).
+pub fn request_model_listing(url Str, headers JsVal, signal JsVal, fetch_impl JsVal) JsVal {
+    var merged_hdrs = JsVal.of_object()
+    var attr = attribution_headers(JsVal.of_undefined())
+    if attr.tag() == TAG_OBJECT {
+        var aks = attr.own_enumerable_string_keys()
+        var i = 0
+        while i < aks.len() {
+            var k = aks.get(i).clone()
+            merged_hdrs.set_str(k.clone(), lst_gp(attr.share(), k))
+            i = i + 1
+        }
+    }
+    merged_hdrs.set_str("accept", JsVal.of_str("application/json"))
+    if headers.tag() == TAG_OBJECT {
+        var hks = headers.own_enumerable_string_keys()
+        var j = 0
+        while j < hks.len() {
+            var hk = hks.get(j).clone()
+            merged_hdrs.set_str(hk.clone(), lst_gp(headers.share(), hk))
+            j = j + 1
+        }
+    }
+    var init = JsVal.of_object()
+    init.set_str("method", JsVal.of_str("GET"))
+    init.set_str("redirect", JsVal.of_str("error"))
+    init.set_str("signal", signal.share())
+    init.set_str("headers", merged_hdrs)
+    var st = JsVal.of_object()
+    st.set_str("url", JsVal.of_str(url.clone()))
+    st.set_str("signal", signal.share())
+    var caught = ""
+    var p = JsVal.of_undefined()
+    try {
+        p = lst_call_2(fetch_impl, JsVal.of_undefined(), JsVal.of_str(url.clone()), init)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return promise_reject(lst_classify_fetch_err(url, signal, take_thrown_val(caught)))
+    }
+    return promise_then(promise_resolve(p), lst_mk_cb("after_fetch", st.share()), lst_mk_cb("fetch_err", st))
+}

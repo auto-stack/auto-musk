@@ -1,0 +1,522 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` listed catalog resolver mirrored from
+// `packages/llm/llm-deepseek/src/listed-catalog.ts`
+// (blob 5dbe68d91fc4093ddedb57fe2d679102301a57e1) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Uses a built-in pure-Auto SemVer 2.0 validator & precedence comparator
+// (documented in `listed-catalog.toml` `[gaps]`).
+
+use config.resolve_adapter_options
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_llm.index.app_identity
+use dsh_llm.index.llm_error_create
+use util_values.index.assert_never
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+
+fn cat_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cat_err_str(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_OBJECT {
+        var name_v = cat_gp(err.share(), "name")
+        var msg_v = cat_gp(err, "message")
+        if name_v.tag() == TAG_STR && msg_v.tag() == TAG_STR {
+            if msg_v.as_str().len() > 0 {
+                return name_v.as_str() + ": " + msg_v.as_str()
+            }
+            return name_v.as_str()
+        }
+        if msg_v.tag() == TAG_STR { return msg_v.as_str() }
+    }
+    return "Error"
+}
+
+fn cat_str_cmp(a Str, b Str) int {
+    var al = a.len()
+    var bl = b.len()
+    var lim = al
+    if bl < lim { lim = bl }
+    var i = 0
+    while i < lim {
+        var ca = a.char_at(i).to_codepoint()
+        var cb = b.char_at(i).to_codepoint()
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        i = i + 1
+    }
+    if al < bl { return -1 }
+    if al > bl { return 1 }
+    return 0
+}
+
+fn cat_is_digits(s Str) bool {
+    if s.len() == 0 { return false }
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn cat_is_ident_chars(s Str) bool {
+    if s.len() == 0 { return false }
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        var ok = (cp >= 48 && cp <= 57) || (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || cp == 45
+        if !ok { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn cat_split_dot(s Str) List<Str> {
+    var out = List<Str>.new()
+    var start = 0
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == 46 {
+            out.push(s.slice(start, i).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s.slice(start, s.len()).to(Str))
+    return out
+}
+
+fn cat_parse_uint_no_leading_zero(s Str) i64 {
+    if !cat_is_digits(s.clone()) { return -1 }
+    if s.len() > 1 && s.char_at(0).to_codepoint() == 48 { return -1 }
+    var v i64 = 0
+    var i = 0
+    while i < s.len() {
+        v = v * 10 + (s.char_at(i).to_codepoint() - 48).to(i64)
+        i = i + 1
+    }
+    return v
+}
+
+fn cat_parse_semver(raw Str) JsVal {
+    var s = raw
+    if s.len() > 0 && (s.char_at(0).to_codepoint() == 118 || s.char_at(0).to_codepoint() == 86) {
+        s = s.slice(1, s.len()).to(Str)
+    }
+    // Strip +build metadata (validated only for non-empty ident chars).
+    var plus_pos = -1
+    var i = 0
+    while i < s.len() {
+        if s.char_at(i).to_codepoint() == 43 {
+            plus_pos = i
+            break
+        }
+        i = i + 1
+    }
+    if plus_pos >= 0 {
+        var build = s.slice(plus_pos + 1, s.len()).to(Str)
+        var b_parts = cat_split_dot(build)
+        var bi = 0
+        while bi < b_parts.len() {
+            if !cat_is_ident_chars(b_parts.get(bi).clone()) { return JsVal.of_undefined() }
+            bi = bi + 1
+        }
+        s = s.slice(0, plus_pos).to(Str)
+    }
+    var dash_pos = -1
+    var j = 0
+    while j < s.len() {
+        if s.char_at(j).to_codepoint() == 45 {
+            dash_pos = j
+            break
+        }
+        j = j + 1
+    }
+    var core = s.clone()
+    var pre = JsVal.of_array()
+    if dash_pos >= 0 {
+        core = s.slice(0, dash_pos).to(Str)
+        var pre_str = s.slice(dash_pos + 1, s.len()).to(Str)
+        var p_parts = cat_split_dot(pre_str)
+        var pi = 0
+        while pi < p_parts.len() {
+            var pid = p_parts.get(pi).clone()
+            if !cat_is_ident_chars(pid.clone()) { return JsVal.of_undefined() }
+            if cat_is_digits(pid.clone()) && pid.len() > 1 && pid.char_at(0).to_codepoint() == 48 {
+                return JsVal.of_undefined()
+            }
+            pre.arr_push(JsVal.of_str(pid))
+            pi = pi + 1
+        }
+    }
+    var c_parts = cat_split_dot(core)
+    if c_parts.len() != 3 { return JsVal.of_undefined() }
+    var maj = cat_parse_uint_no_leading_zero(c_parts.get(0).clone())
+    var min = cat_parse_uint_no_leading_zero(c_parts.get(1).clone())
+    var pat = cat_parse_uint_no_leading_zero(c_parts.get(2).clone())
+    if maj < 0 || min < 0 || pat < 0 { return JsVal.of_undefined() }
+    var out = JsVal.of_object()
+    out.set_str("major", JsVal.of_float(maj.to(f64)))
+    out.set_str("minor", JsVal.of_float(min.to(f64)))
+    out.set_str("patch", JsVal.of_float(pat.to(f64)))
+    out.set_str("pre", pre)
+    return out
+}
+
+fn cat_cmp_num(a f64, b f64) int {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    return 0
+}
+
+fn cat_semver_gte(a_str Str, b_str Str) bool {
+    var a = cat_parse_semver(a_str)
+    var b = cat_parse_semver(b_str)
+    if a.tag() != TAG_OBJECT || b.tag() != TAG_OBJECT { return false }
+    var c = cat_cmp_num(cat_gp(a.share(), "major").as_f64(), cat_gp(b.share(), "major").as_f64())
+    if c != 0 { return c > 0 }
+    c = cat_cmp_num(cat_gp(a.share(), "minor").as_f64(), cat_gp(b.share(), "minor").as_f64())
+    if c != 0 { return c > 0 }
+    c = cat_cmp_num(cat_gp(a.share(), "patch").as_f64(), cat_gp(b.share(), "patch").as_f64())
+    if c != 0 { return c > 0 }
+    var ap = cat_gp(a, "pre")
+    var bp = cat_gp(b, "pre")
+    var al = ap.arr_len()
+    var bl = bp.arr_len()
+    if al == 0 && bl == 0 { return true }
+    if al == 0 { return true }
+    if bl == 0 { return false }
+    var lim = al
+    if bl < lim { lim = bl }
+    var i = 0
+    while i < lim {
+        var ai = ap.arr_get(i).as_str()
+        var bi = bp.arr_get(i).as_str()
+        if ai != bi {
+            var an = cat_is_digits(ai.clone())
+            var bn = cat_is_digits(bi.clone())
+            if an && bn {
+                return cat_cmp_num(cat_parse_uint_no_leading_zero(ai).to(f64), cat_parse_uint_no_leading_zero(bi).to(f64)) > 0
+            }
+            if an { return false }
+            if bn { return true }
+            return cat_str_cmp(ai, bi) > 0
+        }
+        i = i + 1
+    }
+    return al >= bl
+}
+
+fn cat_arr_has_str(arr JsVal, target Str) bool {
+    if arr.tag() != TAG_ARRAY { return false }
+    var i = 0
+    while i < arr.arr_len() {
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_STR && v.as_str() == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn cat_copy_obj_into(dst JsVal, src JsVal) JsVal {
+    if src.tag() != TAG_OBJECT { return dst }
+    var ks = src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        dst.set_str(k.clone(), cat_gp(src.share(), k))
+        i = i + 1
+    }
+    return dst
+}
+
+fn cat_layered(model JsVal, layer JsVal) JsVal {
+    var merged = JsVal.of_object()
+    merged = cat_copy_obj_into(merged, model)
+    merged = cat_copy_obj_into(merged, layer.share())
+    if !cat_arr_has_str(cat_gp(merged.share(), "inputModalities"), "image") {
+        var next = JsVal.of_object()
+        var l_has_pix = cat_gp(layer.share(), "imagePixelBudget").tag() != TAG_UNDEFINED
+        var l_has_bytes = cat_gp(layer, "imageMaxBytes").tag() != TAG_UNDEFINED
+        var ks = merged.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            var drop = (k == "imagePixelBudget" && !l_has_pix) || (k == "imageMaxBytes" && !l_has_bytes)
+            if !drop {
+                next.set_str(k.clone(), cat_gp(merged.share(), k))
+            }
+            i = i + 1
+        }
+        return next
+    }
+    return merged
+}
+
+fn cat_listed(base JsVal, entry JsVal, facts JsVal, route_max_tokens JsVal) JsVal {
+    var inherited = JsVal.of_object()
+    var pu_fact = cat_gp(facts.share(), "systemPromptUpdate")
+    var tu_fact = cat_gp(facts.share(), "toolUpdate")
+    var drop_pu = pu_fact.tag() == TAG_STR && pu_fact.as_str() == "leading-only"
+    var drop_tu = tu_fact.tag() == TAG_STR && tu_fact.as_str() == "leading-only"
+    if base.tag() == TAG_OBJECT {
+        var ks = base.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            var skip = (k == "systemPromptUpdate" && drop_pu) || (k == "toolUpdate" && drop_tu)
+            if !skip {
+                inherited.set_str(k.clone(), cat_gp(base.share(), k))
+            }
+            i = i + 1
+        }
+    }
+    var layer = JsVal.of_object()
+    var name_v = cat_gp(entry, "name")
+    if name_v.tag() != TAG_UNDEFINED { layer.set_str("name", name_v) }
+    var cw_v = cat_gp(facts.share(), "contextWindow")
+    if cw_v.tag() != TAG_UNDEFINED { layer.set_str("contextWindow", cw_v) }
+    var mo_v = cat_gp(facts.share(), "maxOutputTokens")
+    if mo_v.tag() != TAG_UNDEFINED {
+        var rm = 0.0d
+        if route_max_tokens.tag() == 13 { rm = route_max_tokens.as_f64() } else { rm = route_max_tokens.as_int().to(f64) }
+        var mo = 0.0d
+        if mo_v.tag() == 13 { mo = mo_v.as_f64() } else { mo = mo_v.as_int().to(f64) }
+        var cap = rm
+        if mo < cap { cap = mo }
+        if cap >= 0.0d && cap <= 2147483647.0d {
+            layer.set_str("maxTokens", JsVal.of_int(cap.to(int)))
+        } else {
+            layer.set_str("maxTokens", JsVal.of_float(cap))
+        }
+    }
+    if pu_fact.tag() == TAG_STR && pu_fact.as_str() == "in-history" {
+        layer.set_str("systemPromptUpdate", JsVal.of_str("in-history"))
+    }
+    if tu_fact.tag() == TAG_STR && tu_fact.as_str() != "leading-only" {
+        layer.set_str("toolUpdate", tu_fact)
+    }
+    var in_mods = cat_gp(facts, "inputModalities")
+    var mods_copy = JsVal.of_array()
+    var mi = 0
+    while mi < in_mods.arr_len() {
+        mods_copy.arr_push(in_mods.arr_get(mi))
+        mi = mi + 1
+    }
+    layer.set_str("inputModalities", mods_copy)
+    return cat_layered(inherited, layer)
+}
+
+fn cat_with_override(model JsVal, overrides JsVal, override_errors JsVal) JsVal {
+    var mid = cat_gp(model.share(), "id").as_str()
+    var ov = cat_gp(overrides, mid.clone())
+    if ov.tag() == TAG_UNDEFINED { return model }
+    var candidate = cat_layered(model.share(), ov)
+    var cfg = JsVal.of_object()
+    var arr = JsVal.of_array()
+    arr.arr_push(candidate.share())
+    cfg.set_str("models", arr)
+    var caught = ""
+    try {
+        var _ok = resolve_adapter_options(cfg, JsVal.of_undefined())
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        override_errors.arr_push(JsVal.of_str("modelOverrides." + mid + " does not apply (" + cat_err_str(take_thrown_val(caught)) + ")"))
+        return model
+    }
+    return candidate
+}
+
+fn cat_unsupported_refusal() JsVal {
+    var r = JsVal.of_object()
+    r.set_str("kind", JsVal.of_str("unsupported"))
+    return r
+}
+
+fn cat_gate_of(entry JsVal, known bool, client_version Str, problems JsVal) JsVal {
+    var req = cat_gp(entry.share(), "requirement")
+    var kind = cat_gp(req.share(), "kind").as_str()
+    if kind == "none" {
+        if known { return JsVal.of_undefined() }
+        return cat_unsupported_refusal()
+    }
+    if kind == "min-version" {
+        var ver = cat_gp(req, "version").as_str()
+        if cat_parse_semver(ver.clone()).tag() == TAG_OBJECT {
+            if cat_semver_gte(client_version, ver.clone()) {
+                return JsVal.of_undefined()
+            }
+            var r = JsVal.of_object()
+            r.set_str("kind", JsVal.of_str("upgrade-required"))
+            r.set_str("requiredVersion", JsVal.of_str(ver))
+            return r
+        }
+    } else if kind != "invalid" {
+        assert_never(req, JsVal.of_str("model listing client requirement"))
+        return cat_unsupported_refusal()
+    }
+    var eid = cat_gp(entry, "id").as_str()
+    problems.arr_push(JsVal.of_str("model \"" + eid + "\" declares an unreadable client requirement"))
+    return cat_unsupported_refusal()
+}
+
+/// Resolve a route's catalog from its listing (`resolveListedCatalog`).
+pub fn resolve_listed_catalog(input JsVal) JsVal {
+    var listing_v = cat_gp(input.share(), "listing")
+    var supported_arr = cat_gp(input.share(), "supported")
+    var overrides = cat_gp(input.share(), "overrides")
+    var route_max_tokens = cat_gp(input.share(), "routeMaxTokens")
+    var client_version = cat_gp(input, "clientVersion").as_str()
+
+    var supported_map = JsVal.of_object()
+    var si = 0
+    while si < supported_arr.arr_len() {
+        var sm = supported_arr.arr_get(si)
+        supported_map.set_str(cat_gp(sm.share(), "id").as_str(), sm)
+        si = si + 1
+    }
+    var problems = JsVal.of_array()
+    var override_errors = JsVal.of_array()
+    var refusals = JsVal.of_object()
+    var badges = JsVal.of_object()
+
+    if listing_v.tag() == TAG_UNDEFINED {
+        var mapped = JsVal.of_array()
+        var i = 0
+        while i < supported_arr.arr_len() {
+            mapped.arr_push(cat_with_override(supported_arr.arr_get(i), overrides.share(), override_errors.share()))
+            i = i + 1
+        }
+        var cfg = JsVal.of_object()
+        cfg.set_str("models", mapped)
+        var res_models = cat_gp(resolve_adapter_options(cfg, JsVal.of_undefined()), "models")
+        var out_none = JsVal.of_object()
+        out_none.set_str("offered", res_models.share())
+        out_none.set_str("resolution", res_models)
+        out_none.set_str("refusals", refusals)
+        out_none.set_str("badges", badges)
+        out_none.set_str("problems", problems)
+        out_none.set_str("overrideErrors", override_errors)
+        return out_none
+    }
+
+    var offered_raw = JsVal.of_array()
+    var offered_ids = JsVal.of_object()
+    var listed_ids = JsVal.of_object()
+    var ei = 0
+    while ei < listing_v.arr_len() {
+        var entry = listing_v.arr_get(ei)
+        var eid = cat_gp(entry.share(), "id").as_str()
+        listed_ids.set_str(eid.clone(), JsVal.of_str("1"))
+        var known = supported_map.has_own(JsKey.str(eid.clone()))
+        var refusal = cat_gate_of(entry.share(), known, client_version.clone(), problems.share())
+        if refusal.tag() != TAG_UNDEFINED {
+            refusals.set_str(eid, refusal)
+        } else {
+            var caps = cat_gp(entry.share(), "capabilities")
+            var usable = cat_gp(caps.share(), "usable").as_bool()
+            if !usable {
+                problems.arr_push(JsVal.of_str("model \"" + eid + "\" " + cat_gp(caps, "reason").as_str()))
+                refusals.set_str(eid, cat_unsupported_refusal())
+            } else {
+                var base = JsVal.of_object()
+                base.set_str("id", JsVal.of_str(eid.clone()))
+                if known {
+                    base = cat_gp(supported_map.share(), eid.clone())
+                }
+                var built = cat_listed(base, entry.share(), cat_gp(caps, "facts"), route_max_tokens.share())
+                offered_raw.arr_push(cat_with_override(built, overrides.share(), override_errors.share()))
+                offered_ids.set_str(eid.clone(), JsVal.of_str("1"))
+                var badge = cat_gp(entry, "badge")
+                if badge.tag() != TAG_UNDEFINED {
+                    var bk = cat_gp(badge.share(), "kind").as_str()
+                    if bk == "badge" {
+                        badges.set_str(eid, cat_gp(badge, "badge"))
+                    } else if bk == "invalid" {
+                        problems.arr_push(JsVal.of_str("model \"" + eid + "\" shows no badge: " + cat_gp(badge, "reason").as_str()))
+                    } else {
+                        assert_never(badge, JsVal.of_str("listed badge"))
+                    }
+                }
+            }
+        }
+        ei = ei + 1
+    }
+
+    var ov_keys = overrides.own_enumerable_string_keys()
+    var oi = 0
+    while oi < ov_keys.len() {
+        var oid = ov_keys.get(oi).clone()
+        if !listed_ids.has_own(JsKey.str(oid.clone())) && !supported_map.has_own(JsKey.str(oid.clone())) {
+            override_errors.arr_push(JsVal.of_str("modelOverrides names \"" + oid + "\", which neither the model listing nor the built-in catalog describes"))
+        }
+        oi = oi + 1
+    }
+
+    var all_models = JsVal.of_array()
+    var ai = 0
+    while ai < offered_raw.arr_len() {
+        all_models.arr_push(offered_raw.arr_get(ai))
+        ai = ai + 1
+    }
+    var fi = 0
+    while fi < supported_arr.arr_len() {
+        var sm2 = supported_arr.arr_get(fi)
+        var sid = cat_gp(sm2.share(), "id").as_str()
+        if !offered_ids.has_own(JsKey.str(sid)) {
+            all_models.arr_push(cat_with_override(sm2, overrides.share(), override_errors.share()))
+        }
+        fi = fi + 1
+    }
+    var final_cfg = JsVal.of_object()
+    final_cfg.set_str("models", all_models)
+    var resolution = cat_gp(resolve_adapter_options(final_cfg, JsVal.of_undefined()), "models")
+    var offered = JsVal.of_array()
+    var ki = 0
+    while ki < offered_raw.arr_len() {
+        offered.arr_push(resolution.arr_get(ki))
+        ki = ki + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("offered", offered)
+    out.set_str("resolution", resolution)
+    out.set_str("refusals", refusals)
+    out.set_str("badges", badges)
+    out.set_str("problems", problems)
+    out.set_str("overrideErrors", override_errors)
+    return out
+}
+
+/// Refuse a listed model this build cannot serve, before any network I/O (`refuseListedModel`).
+pub fn refuse_listed_model(model Str, refusal JsVal) void {
+    if refusal.tag() == TAG_UNDEFINED { return }
+    var version = cat_gp(app_identity(), "version").as_str()
+    var kind = cat_gp(refusal.share(), "kind").as_str()
+    if kind == "upgrade-required" {
+        var req_ver = cat_gp(refusal, "requiredVersion").as_str()
+        throw_js_val(llm_error_create(JsVal.of_str("DeepSeek model \"" + model + "\" requires DeepSeek Harness " + req_ver + " or later; current version is " + version), JsVal.of_str("CLIENT_UPGRADE_REQUIRED"), JsVal.of_undefined()))
+        return
+    }
+    if kind == "unsupported" {
+        throw_js_val(llm_error_create(JsVal.of_str("DeepSeek model \"" + model + "\" is not supported by DeepSeek Harness; current version is " + version), JsVal.of_str("MODEL_UNSUPPORTED"), JsVal.of_undefined()))
+        return
+    }
+    assert_never(refusal, JsVal.of_str("listed catalog refusal"))
+}

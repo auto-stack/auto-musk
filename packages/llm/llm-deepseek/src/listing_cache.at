@@ -1,0 +1,599 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` model listing cache mirrored from
+// `packages/llm/llm-deepseek/src/listing-cache.ts`
+// (blob 71173f509ddd873c8fdd7b1fb7c5071771ef41d2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Uses `atomic_write.index.{sha256_hex, aw_set_timeout, aw_clear_timeout}` virtual timer
+// and SHA-256 seams (documented in `listing-cache.toml` `[gaps]`).
+
+use atomic_write.index.aw_clear_timeout
+use atomic_write.index.aw_set_timeout
+use atomic_write.index.sha256_hex
+use cordis.index.JsCallable
+use cordis.index.promise_all
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_timeout.index.MAX_TIMER_DELAY_F64
+use dsh_timeout.index.create_abort_controller
+use dsh_timeout.index.deadline
+use listing.LISTING_TIMEOUT
+use util_values.index.deep_equal_json
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Structural carrier for `ModelListingCache`.
+pub type ModelListingCache {
+    pub js_val JsVal
+}
+
+fn lca_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn lca_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn lca_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn lca_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn lca_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn lca_num_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn lca_now(st JsVal) f64 {
+    var deps = lca_gp(st, "deps")
+    var nfn = lca_gp(deps, "now")
+    return lca_num_f64(lca_call_0(nfn, JsVal.of_undefined()))
+}
+
+fn lca_err_str(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_OBJECT {
+        var name_v = lca_gp(err.share(), "name")
+        var msg_v = lca_gp(err, "message")
+        if name_v.tag() == TAG_STR && msg_v.tag() == TAG_STR {
+            if msg_v.as_str().len() > 0 {
+                return name_v.as_str() + ": " + msg_v.as_str()
+            }
+            return name_v.as_str()
+        }
+        if msg_v.tag() == TAG_STR { return msg_v.as_str() }
+    }
+    return "Error"
+}
+
+fn lca_is_aborted(signal JsVal) bool {
+    if is_nullable(signal) { return false }
+    var ab = lca_gp(signal, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn lca_current(st JsVal) JsVal {
+    var scope = lca_gp(st.share(), "scope")
+    var listing = lca_gp(st, "listing")
+    var out = JsVal.of_object()
+    out.set_str("authenticated", JsVal.of_bool(scope.tag() != TAG_UNDEFINED))
+    if listing.tag() != TAG_UNDEFINED {
+        out.set_str("listing", listing)
+    }
+    return out
+}
+
+fn lca_clear_timer(st JsVal) void {
+    var tid = lca_gp(st.share(), "timer").as_int()
+    if tid > 0 {
+        aw_clear_timeout(tid)
+        st.set_str("timer", JsVal.of_int(0))
+    }
+}
+
+fn lca_abort_request(st JsVal) void {
+    var req = lca_gp(st, "request")
+    if req.tag() == TAG_OBJECT {
+        var afn = lca_gp(req.share(), "abort")
+        var _a = lca_call_0(afn, req)
+    }
+}
+
+fn lca_rescope(st JsVal, scope JsVal) void {
+    lca_clear_timer(st.share())
+    lca_abort_request(st.share())
+    st.set_str("scope", scope)
+    st.set_str("listing", JsVal.of_undefined())
+    st.set_str("settledAt", JsVal.of_undefined())
+    st.set_str("inflight", JsVal.of_undefined())
+    st.set_str("failing", JsVal.of_bool(false))
+    var gen = lca_gp(st.share(), "generation").as_int() + 1
+    st.set_str("generation", JsVal.of_int(gen))
+}
+
+fn lca_notify(st JsVal) void {
+    var deps = lca_gp(st, "deps")
+    var cfn = lca_gp(deps.share(), "changed")
+    var caught = ""
+    try {
+        var _c = lca_call_0(cfn, JsVal.of_undefined())
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        var wfn = lca_gp(deps, "warn")
+        var _w = lca_call_1(wfn, JsVal.of_undefined(), JsVal.of_str("model listing change notification failed (" + lca_err_str(take_thrown_val(caught)) + "); reload the model catalog"))
+    }
+}
+
+fn lca_add_pending(st JsVal, p JsVal) void {
+    lca_gp(st, "pending").arr_push(p)
+}
+
+fn lca_remove_pending(st JsVal, p JsVal) void {
+    var pending = lca_gp(st.share(), "pending")
+    var next = JsVal.of_array()
+    var i = 0
+    while i < pending.arr_len() {
+        var cur = pending.arr_get(i)
+        if !cur.same_ref(p.share()) {
+            next.arr_push(cur)
+        }
+        i = i + 1
+    }
+    st.set_str("pending", next)
+}
+
+fn lca_schedule(st JsVal, settings JsVal) void {
+    lca_clear_timer(st.share())
+    var closed = lca_gp(st.share(), "closed").as_bool()
+    var max_age = lca_num_f64(lca_gp(settings.share(), "maxAgeMs"))
+    if closed || max_age == 0.0d {
+        return
+    }
+    var settled_v = lca_gp(st.share(), "settledAt")
+    var age = 0.0d
+    if settled_v.tag() != TAG_UNDEFINED {
+        age = lca_now(st.share()) - lca_num_f64(settled_v)
+    }
+    var delay_f = max_age - age
+    if delay_f < 1.0d { delay_f = 1.0d }
+    if delay_f > MAX_TIMER_DELAY_F64 { delay_f = MAX_TIMER_DELAY_F64 }
+    var tst = JsVal.of_object()
+    tst.set_str("st", st.share())
+    tst.set_str("settings", settings)
+    var tid = aw_set_timeout(delay_f.to(int), lca_mk_cb("timer_fire", tst))
+    st.set_str("timer", JsVal.of_int(tid))
+}
+
+fn lca_abandonable(work_p JsVal, signal JsVal) JsVal {
+    if is_nullable(signal.share()) {
+        return work_p
+    }
+    var pwr = promise_with_resolvers()
+    var res_fn = lca_gp(pwr.share(), "resolve")
+    var rej_fn = lca_gp(pwr.share(), "reject")
+    var out_p = lca_gp(pwr, "promise")
+    var state = JsVal.of_object()
+    state.set_str("done", JsVal.of_bool(false))
+
+    var ast = JsVal.of_object()
+    ast.set_str("state", state.share())
+    ast.set_str("signal", signal.share())
+    ast.set_str("reject", rej_fn.share())
+    var ab_cb = lca_mk_cb("ab_abort", ast)
+
+    var ael = lca_gp(signal.share(), "addEventListener")
+    if ael.tag() != TAG_UNDEFINED {
+        var once = JsVal.of_object(); once.set_str("once", JsVal.of_bool(true))
+        var _a = lca_call_3(ael, signal.share(), JsVal.of_str("abort"), ab_cb.share(), once)
+    }
+
+    var ost = JsVal.of_object()
+    ost.set_str("state", state.share())
+    ost.set_str("signal", signal.share())
+    ost.set_str("abCb", ab_cb.share())
+    ost.set_str("resolve", res_fn)
+    var est = JsVal.of_object()
+    est.set_str("state", state)
+    est.set_str("signal", signal)
+    est.set_str("abCb", ab_cb)
+    est.set_str("reject", rej_fn)
+    var _t = promise_then(work_p, lca_mk_cb("ab_ok", ost), lca_mk_cb("ab_err", est))
+    return out_p
+}
+
+fn lca_start(st JsVal, settings JsVal, cred Str) JsVal {
+    var existing = lca_gp(st.share(), "inflight")
+    if existing.tag() != TAG_UNDEFINED {
+        return existing
+    }
+    lca_clear_timer(st.share())
+    var gen = lca_gp(st.share(), "generation").as_int() + 1
+    st.set_str("generation", JsVal.of_int(gen))
+    var req = create_abort_controller()
+    var req_sig = lca_gp(req.share(), "signal")
+    st.set_str("request", req)
+    var timeout_v = lca_gp(settings.share(), "timeoutMs")
+    var limit = deadline(req_sig, timeout_v, LISTING_TIMEOUT)
+    var limit_sig = lca_gp(limit.share(), "signal")
+
+    var deps = lca_gp(st.share(), "deps")
+    var load_fn = lca_gp(deps, "load")
+    var url = lca_gp(settings.share(), "url").as_str()
+    var caught = ""
+    var load_p = JsVal.of_undefined()
+    try {
+        load_p = lca_call_3(load_fn, JsVal.of_undefined(), JsVal.of_str(url.clone()), JsVal.of_str(cred), limit_sig)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        load_p = promise_reject(take_thrown_val(caught))
+    }
+
+    var rst = JsVal.of_object()
+    rst.set_str("st", st.share())
+    rst.set_str("settings", settings.share())
+    rst.set_str("gen", JsVal.of_int(gen))
+    rst.set_str("url", JsVal.of_str(url))
+    var handled = promise_then(promise_resolve(load_p), lca_mk_cb("load_ok", rst.share()), lca_mk_cb("load_err", rst))
+
+    var fst = JsVal.of_object()
+    fst.set_str("st", st.share())
+    fst.set_str("settings", settings)
+    fst.set_str("gen", JsVal.of_int(gen))
+    fst.set_str("limit", limit)
+    var run_p = promise_finally(handled, lca_mk_cb("load_fin", fst.share()))
+    fst.set_str("run", run_p.share())
+    st.set_str("inflight", run_p.share())
+    lca_add_pending(st, run_p.share())
+    return run_p
+}
+
+fn lca_refresh(st JsVal, previous JsVal) JsVal {
+    var deps = lca_gp(st.share(), "deps")
+    var sfn = lca_gp(deps, "settings")
+    var next = JsVal.of_undefined()
+    var caught = ""
+    try {
+        next = lca_call_0(sfn, JsVal.of_undefined())
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return lca_refresh_err(st, previous, take_thrown_val(caught))
+    }
+    if next.tag() == TAG_UNDEFINED {
+        lca_rescope(st.share(), lca_gp(st.share(), "scope"))
+        lca_notify(st)
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var was_auth = lca_gp(lca_current(st.share()), "authenticated").as_bool()
+    var rfst = JsVal.of_object()
+    rfst.set_str("st", st.share())
+    rfst.set_str("settings", next.share())
+    rfst.set_str("wasAuth", JsVal.of_bool(was_auth))
+    return promise_then(
+        lca_view(st, next, JsVal.of_undefined()),
+        lca_mk_cb("refresh_ok", rfst.share()),
+        lca_mk_cb("refresh_err", rfst),
+    )
+}
+
+fn lca_refresh_err(st JsVal, settings JsVal, err JsVal) JsVal {
+    var closed = lca_gp(st.share(), "closed").as_bool()
+    if closed {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var failing = lca_gp(st.share(), "failing").as_bool()
+    if !failing {
+        var deps = lca_gp(st.share(), "deps")
+        var wfn = lca_gp(deps, "warn")
+        var _w = lca_call_1(wfn, JsVal.of_undefined(), JsVal.of_str("model listing refresh failed (" + lca_err_str(err) + "); keeping the previous catalog; check listing configuration and credentials"))
+    }
+    st.set_str("failing", JsVal.of_bool(true))
+    st.set_str("settledAt", JsVal.of_float(lca_now(st.share())))
+    var inf = lca_gp(st.share(), "inflight")
+    if inf.tag() == TAG_UNDEFINED {
+        lca_schedule(st, settings)
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn lca_view(st JsVal, settings JsVal, signal JsVal) JsVal {
+    var deps = lca_gp(st.share(), "deps")
+    var cfn = lca_gp(deps, "credential")
+    var url = lca_gp(settings.share(), "url").as_str()
+    var vst = JsVal.of_object()
+    vst.set_str("st", st)
+    vst.set_str("settings", settings)
+    vst.set_str("signal", signal)
+    return promise_then(promise_resolve(lca_call_1(cfn, JsVal.of_undefined(), JsVal.of_str(url))), lca_mk_cb("view_after_cred", vst), JsVal.of_undefined())
+}
+
+fn lca_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "current" {
+        return lca_current(st)
+    }
+    if op == "view" {
+        var settings = args.get(0).share()
+        var signal = JsVal.of_undefined()
+        if args.len() > 1 { signal = args.get(1).share() }
+        return lca_view(st, settings, signal)
+    }
+    if op == "view_after_cred" {
+        var cred_v = args.get(0).share()
+        var outer = lca_gp(st.share(), "st")
+        var settings = lca_gp(st.share(), "settings")
+        var signal = lca_gp(st, "signal")
+        if lca_is_aborted(signal.share()) {
+            return promise_reject(lca_gp(signal, "reason"))
+        }
+        var closed = lca_gp(outer.share(), "closed").as_bool()
+        if closed {
+            return lca_current(outer)
+        }
+        var new_scope = JsVal.of_undefined()
+        if cred_v.tag() == TAG_STR {
+            var url = lca_gp(settings.share(), "url").as_str()
+            new_scope = JsVal.of_str(url + "\n" + sha256_hex(cred_v.as_str()))
+        }
+        var cur_scope = lca_gp(outer.share(), "scope")
+        var same_scope = (new_scope.tag() == TAG_UNDEFINED && cur_scope.tag() == TAG_UNDEFINED) || (new_scope.tag() == TAG_STR && cur_scope.tag() == TAG_STR && new_scope.as_str() == cur_scope.as_str())
+        if !same_scope {
+            lca_rescope(outer.share(), new_scope)
+        }
+        if cred_v.tag() == TAG_STR {
+            var settled_v = lca_gp(outer.share(), "settledAt")
+            if settled_v.tag() == TAG_UNDEFINED {
+                var ast = JsVal.of_object()
+                ast.set_str("st", outer.share())
+                return promise_then(lca_abandonable(lca_start(outer, settings, cred_v.as_str()), signal), lca_mk_cb("view_ret", ast), JsVal.of_undefined())
+            }
+            var max_age = lca_num_f64(lca_gp(settings.share(), "maxAgeMs"))
+            var age = lca_now(outer.share()) - lca_num_f64(settled_v)
+            if age >= max_age {
+                var _bg = lca_start(outer.share(), settings, cred_v.as_str())
+            }
+        }
+        return lca_current(outer)
+    }
+    if op == "view_ret" {
+        return lca_current(lca_gp(st, "st"))
+    }
+    if op == "invalidate" {
+        lca_rescope(st.share(), lca_gp(st.share(), "scope"))
+        return JsVal.of_undefined()
+    }
+    if op == "dispose" {
+        st.set_str("closed", JsVal.of_bool(true))
+        var gen = lca_gp(st.share(), "generation").as_int() + 1
+        st.set_str("generation", JsVal.of_int(gen))
+        lca_clear_timer(st.share())
+        lca_abort_request(st.share())
+        var pending = lca_gp(st, "pending")
+        var wrapped = JsVal.of_array()
+        var i = 0
+        while i < pending.arr_len() {
+            wrapped.arr_push(promise_then(pending.arr_get(i), lca_mk_cb("noop", JsVal.of_object()), lca_mk_cb("noop", JsVal.of_object())))
+            i = i + 1
+        }
+        return promise_then(promise_all(wrapped), lca_mk_cb("noop", JsVal.of_object()), JsVal.of_undefined())
+    }
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "ab_abort" {
+        var state = lca_gp(st.share(), "state")
+        var done = lca_gp(state.share(), "done").as_bool()
+        if done { return JsVal.of_undefined() }
+        state.set_str("done", JsVal.of_bool(true))
+        var rej = lca_gp(st.share(), "reject")
+        var _r = lca_call_1(rej, JsVal.of_undefined(), lca_gp(lca_gp(st, "signal"), "reason"))
+        return JsVal.of_undefined()
+    }
+    if op == "ab_ok" {
+        var state = lca_gp(st.share(), "state")
+        var sig = lca_gp(st.share(), "signal")
+        var rm = lca_gp(sig.share(), "removeEventListener")
+        if rm.tag() != TAG_UNDEFINED {
+            var _rm = lca_call_2(rm, sig, JsVal.of_str("abort"), lca_gp(st.share(), "abCb"))
+        }
+        var done = lca_gp(state.share(), "done").as_bool()
+        if done { return JsVal.of_undefined() }
+        state.set_str("done", JsVal.of_bool(true))
+        var res = lca_gp(st, "resolve")
+        var _r = lca_call_1(res, JsVal.of_undefined(), args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "ab_err" {
+        var state = lca_gp(st.share(), "state")
+        var sig = lca_gp(st.share(), "signal")
+        var rm = lca_gp(sig.share(), "removeEventListener")
+        if rm.tag() != TAG_UNDEFINED {
+            var _rm = lca_call_2(rm, sig, JsVal.of_str("abort"), lca_gp(st.share(), "abCb"))
+        }
+        var done = lca_gp(state.share(), "done").as_bool()
+        if done { return JsVal.of_undefined() }
+        state.set_str("done", JsVal.of_bool(true))
+        var rej = lca_gp(st, "reject")
+        var _r = lca_call_1(rej, JsVal.of_undefined(), args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "load_ok" {
+        var listing = args.get(0).share()
+        var outer = lca_gp(st.share(), "st")
+        var gen = lca_gp(st.share(), "gen").as_int()
+        var url = lca_gp(st, "url").as_str()
+        if gen != lca_gp(outer.share(), "generation").as_int() {
+            return JsVal.of_undefined()
+        }
+        var prev = lca_gp(outer.share(), "listing")
+        var changed = !deep_equal_json(prev, listing.share())
+        outer.set_str("listing", listing.share())
+        outer.set_str("settledAt", JsVal.of_float(lca_now(outer.share())))
+        outer.set_str("failing", JsVal.of_bool(false))
+        var deps = lca_gp(outer.share(), "deps")
+        var ifn = lca_gp(deps, "info")
+        var ec = lca_gp(listing.share(), "entries").arr_len()
+        var sc = lca_gp(listing, "skipped").as_int()
+        var _i = lca_call_1(ifn, JsVal.of_undefined(), JsVal.of_str("model listing from " + url + " loaded " + ec.to(Str) + " model(s), skipped " + sc.to(Str) + " row(s)"))
+        if changed {
+            lca_notify(outer)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "load_err" {
+        var err = args.get(0).share()
+        var outer = lca_gp(st.share(), "st")
+        var gen = lca_gp(st.share(), "gen").as_int()
+        var url = lca_gp(st, "url").as_str()
+        if gen != lca_gp(outer.share(), "generation").as_int() {
+            return JsVal.of_undefined()
+        }
+        var failing = lca_gp(outer.share(), "failing").as_bool()
+        if !failing {
+            var fallback = "keeping the previous catalog"
+            if lca_gp(outer.share(), "listing").tag() == TAG_UNDEFINED {
+                fallback = "using the bundled catalog"
+            }
+            var deps = lca_gp(outer.share(), "deps")
+            var wfn = lca_gp(deps, "warn")
+            var _w = lca_call_1(wfn, JsVal.of_undefined(), JsVal.of_str("model listing from " + url + " failed (" + lca_err_str(err) + "); " + fallback))
+        }
+        outer.set_str("settledAt", JsVal.of_float(lca_now(outer.share())))
+        outer.set_str("failing", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "load_fin" {
+        var outer = lca_gp(st.share(), "st")
+        var settings = lca_gp(st.share(), "settings")
+        var gen = lca_gp(st.share(), "gen").as_int()
+        var limit = lca_gp(st.share(), "limit")
+        var run_p = lca_gp(st, "run")
+        var dfn = lca_gp(limit.share(), "dispose")
+        var _d = lca_call_0(dfn, limit)
+        lca_remove_pending(outer.share(), run_p.share())
+        var cur_inf = lca_gp(outer.share(), "inflight")
+        if cur_inf.same_ref(run_p) {
+            outer.set_str("inflight", JsVal.of_undefined())
+        }
+        if gen == lca_gp(outer.share(), "generation").as_int() {
+            lca_schedule(outer, settings)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "timer_fire" {
+        var outer = lca_gp(st.share(), "st")
+        var settings = lca_gp(st, "settings")
+        outer.set_str("timer", JsVal.of_int(0))
+        var ref_p = lca_refresh(outer.share(), settings)
+        var pst = JsVal.of_object()
+        pst.set_str("st", outer.share())
+        var wrapped = promise_finally(ref_p, lca_mk_cb("refresh_fin", pst.share()))
+        pst.set_str("p", wrapped.share())
+        lca_add_pending(outer, wrapped)
+        return JsVal.of_undefined()
+    }
+    if op == "refresh_fin" {
+        lca_remove_pending(lca_gp(st.share(), "st"), lca_gp(st, "p"))
+        return JsVal.of_undefined()
+    }
+    if op == "refresh_ok" {
+        var outer = lca_gp(st.share(), "st")
+        var settings = lca_gp(st.share(), "settings")
+        var was_auth = lca_gp(st, "wasAuth").as_bool()
+        var closed = lca_gp(outer.share(), "closed").as_bool()
+        if closed { return JsVal.of_undefined() }
+        var now_auth = lca_gp(lca_current(outer.share()), "authenticated").as_bool()
+        if was_auth && !now_auth {
+            lca_notify(outer.share())
+        }
+        var inf = lca_gp(outer.share(), "inflight")
+        if inf.tag() == TAG_UNDEFINED {
+            lca_schedule(outer, settings)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "refresh_err" {
+        return lca_refresh_err(lca_gp(st.share(), "st"), lca_gp(st, "settings"), args.get(0).share())
+    }
+    return JsVal.of_undefined()
+}
+
+type LcaCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return lca_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LcaCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn lca_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = LcaCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Construct a credential-scoped `/models` cache (`ModelListingCache`).
+pub fn create_model_listing_cache(dependencies JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("deps", dependencies)
+    st.set_str("scope", JsVal.of_undefined())
+    st.set_str("listing", JsVal.of_undefined())
+    st.set_str("settledAt", JsVal.of_undefined())
+    st.set_str("inflight", JsVal.of_undefined())
+    st.set_str("request", JsVal.of_undefined())
+    st.set_str("generation", JsVal.of_int(0))
+    st.set_str("failing", JsVal.of_bool(false))
+    st.set_str("closed", JsVal.of_bool(false))
+    st.set_str("timer", JsVal.of_int(0))
+    st.set_str("pending", JsVal.of_array())
+    var obj = JsVal.of_object()
+    obj.set_str("current", lca_mk_cb("current", st.share()))
+    obj.set_str("view", lca_mk_cb("view", st.share()))
+    obj.set_str("invalidate", lca_mk_cb("invalidate", st.share()))
+    obj.set_str("dispose", lca_mk_cb("dispose", st))
+    return obj
+}
