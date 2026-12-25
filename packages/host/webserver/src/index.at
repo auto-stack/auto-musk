@@ -1,0 +1,1097 @@
+// Pure Auto `@deepseek-ai/dsh-host-webserver` core mirrored from
+// `packages/host/webserver/src/index.ts`
+// (blob 6d613e8a4982470dffb75a3a02ccf07470f0f677) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Node socket/TLS/gzip HTTP carrier (`node:http`, `node:https`, `node:fs/promises`,
+// `compression`, `negotiator`, `upgrade` Duplex tracking) requires Node TCP/TLS
+// runtime primitives outside Auto stdlib; documented in `index.toml` `[gaps]` and
+// verified via upstream Vitest (`packages/host/webserver/tests/webserver.spec.ts`).
+
+pub use injections.IndexInjection
+pub use injections.IndexInjectionPlacement
+pub use injections.READY_MARKUP
+pub use injections.escape_html_attribute
+pub use injections.render_index_injections
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_accessor
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.register_getter_backing
+use schemastery.index.Schema
+use schemastery.index.SchemaOptions
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_call_with_transform
+use schemastery.index.schema_const
+use schemastery.index.schema_natural
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_transform
+use schemastery.index.schema_union
+use schemastery.index.throw_js_error
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Default compression mode (`DEFAULT_COMPRESSION`).
+pub const DEFAULT_COMPRESSION Str = "none"
+/// Default gzip DEFLATE level (`DEFAULT_COMPRESSION_LEVEL`).
+pub const DEFAULT_COMPRESSION_LEVEL int = 1
+/// Default gzip threshold in bytes (`DEFAULT_COMPRESSION_THRESHOLD_BYTES`).
+pub const DEFAULT_COMPRESSION_THRESHOLD_BYTES int = 1024
+/// Methods a resource answers (`RESOURCE_METHODS`).
+pub const RESOURCE_METHODS Str = "GET, HEAD"
+
+var _ws_proto_box List<JsVal> = List<JsVal>.new()
+var _ws_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn ws_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ws_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ws_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn ws_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ws_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ws_cp_to_lower(cp int) int {
+    if cp >= 65 && cp <= 90 {
+        return cp + 32
+    }
+    return cp
+}
+
+fn ws_to_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + ws_lower_char(cp)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ws_lower_char(cp int) Str {
+    var alpha = "abcdefghijklmnopqrstuvwxyz"
+    var idx = cp - 65
+    if idx >= 0 && idx < 26 {
+        return alpha.slice(idx, idx + 1).to(Str)
+    }
+    return ""
+}
+
+fn ws_is_ws_cp(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 12 || cp == 11
+}
+
+fn ws_is_digit_cp(cp int) bool {
+    return cp >= 48 && cp <= 57
+}
+
+fn ws_hex_val(cp int) int {
+    if cp >= 48 && cp <= 57 { return cp - 48 }
+    if cp >= 97 && cp <= 102 { return cp - 97 + 10 }
+    if cp >= 65 && cp <= 70 { return cp - 65 + 10 }
+    return -1
+}
+
+fn ws_to_hex(n int) Str {
+    if n == 0 { return "0" }
+    var digits = "0123456789abcdef"
+    var v = n
+    var out = ""
+    while v > 0 {
+        var d = v % 16
+        out = digits.slice(d, d + 1).to(Str) + out
+        v = v / 16
+    }
+    return out
+}
+
+fn ws_index_of_cp(s Str, target_cp int) int {
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if s.char_at(i).to_codepoint() == target_cp {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ws_last_index_of_cp(s Str, target_cp int) int {
+    var i = s.len() - 1
+    while i >= 0 {
+        if s.char_at(i).to_codepoint() == target_cp {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn ws_starts_with(s Str, prefix Str) bool {
+    if s.len() < prefix.len() { return false }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn ws_ends_with(s Str, suffix Str) bool {
+    if s.len() < suffix.len() { return false }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn ws_split_cp(s Str, sep_cp int) List<Str> {
+    var parts = List<Str>.new()
+    var start = 0
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if s.char_at(i).to_codepoint() == sep_cp {
+            var part = s.slice(start, i).to(Str)
+            parts.push(part.move)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var last = s.slice(start, n).to(Str)
+    parts.push(last.move)
+    return parts
+}
+
+fn ws_parse_ipv4_octets(s Str) JsVal {
+    if s.len() == 0 || ws_index_of_cp(s.clone(), 37) >= 0 {
+        return JsVal.of_undefined()
+    }
+    var parts = ws_split_cp(s, 46)
+    if parts.len() != 4 {
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_array()
+    var i = 0
+    while i < 4 {
+        var seg = parts.get(i).clone()
+        var slen = seg.len()
+        if slen == 0 || slen > 3 {
+            return JsVal.of_undefined()
+        }
+        if slen > 1 && seg.char_at(0).to_codepoint() == 48 {
+            return JsVal.of_undefined()
+        }
+        var val = 0
+        var j = 0
+        while j < slen {
+            var cp = seg.char_at(j).to_codepoint()
+            if !ws_is_digit_cp(cp) {
+                return JsVal.of_undefined()
+            }
+            val = val * 10 + (cp - 48)
+            j = j + 1
+        }
+        if val > 255 {
+            return JsVal.of_undefined()
+        }
+        out.arr_push(JsVal.of_int(val))
+        i = i + 1
+    }
+    return out
+}
+
+fn ws_parse_hex_group(seg Str) int {
+    var slen = seg.len()
+    if slen == 0 || slen > 4 {
+        return -1
+    }
+    var val = 0
+    var i = 0
+    while i < slen {
+        var hv = ws_hex_val(seg.char_at(i).to_codepoint())
+        if hv < 0 { return -1 }
+        val = val * 16 + hv
+        i = i + 1
+    }
+    return val
+}
+
+fn ws_find_double_colon(s Str) int {
+    var i = 0
+    var n = s.len()
+    while i + 1 < n {
+        if s.char_at(i).to_codepoint() == 58 && s.char_at(i + 1).to_codepoint() == 58 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ws_with_hex_tail(bare Str) JsVal {
+    var last_colon = ws_last_index_of_cp(bare.clone(), 58)
+    if last_colon < 0 {
+        return JsVal.of_undefined()
+    }
+    var tail = bare.slice(last_colon + 1, bare.len()).to(Str)
+    if ws_index_of_cp(tail.clone(), 46) < 0 {
+        return JsVal.of_str(bare)
+    }
+    var octs = ws_parse_ipv4_octets(tail)
+    if is_nullable(octs.share()) {
+        return JsVal.of_undefined()
+    }
+    var a = octs.arr_get(0).as_int()
+    var b = octs.arr_get(1).as_int()
+    var c = octs.arr_get(2).as_int()
+    var d = octs.arr_get(3).as_int()
+    var high = a * 256 + b
+    var low = c * 256 + d
+    var head = bare.slice(0, last_colon + 1).to(Str)
+    return JsVal.of_str(head + ws_to_hex(high) + ":" + ws_to_hex(low))
+}
+
+fn ws_valid_zone(zone Str) bool {
+    var n = zone.len()
+    if n == 0 { return false }
+    var i = 0
+    while i < n {
+        var cp = zone.char_at(i).to_codepoint()
+        if cp == 37 || cp == 91 || cp == 93 || cp == 47 || ws_is_ws_cp(cp) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn ws_parse_ipv6_groups(host Str) JsVal {
+    if host.len() < 2 {
+        return JsVal.of_undefined()
+    }
+    var zone_at = ws_index_of_cp(host.clone(), 37)
+    var bare = host.clone()
+    if zone_at >= 0 {
+        var zone = host.slice(zone_at + 1, host.len()).to(Str)
+        if !ws_valid_zone(zone) {
+            return JsVal.of_undefined()
+        }
+        bare = host.slice(0, zone_at).to(Str)
+    }
+    if bare.len() < 2 {
+        return JsVal.of_undefined()
+    }
+    var rewritten = ws_with_hex_tail(bare)
+    if is_nullable(rewritten.share()) {
+        return JsVal.of_undefined()
+    }
+    var text = rewritten.as_str()
+    var dc = ws_find_double_colon(text.clone())
+    var groups = JsVal.of_array()
+    if dc < 0 {
+        var parts = ws_split_cp(text, 58)
+        if parts.len() != 8 {
+            return JsVal.of_undefined()
+        }
+        var i = 0
+        while i < 8 {
+            var gv = ws_parse_hex_group(parts.get(i).clone())
+            if gv < 0 { return JsVal.of_undefined() }
+            groups.arr_push(JsVal.of_int(gv))
+            i = i + 1
+        }
+        return groups
+    }
+    var left_s = text.slice(0, dc).to(Str)
+    var right_s = text.slice(dc + 2, text.len()).to(Str)
+    if ws_find_double_colon(right_s.clone()) >= 0 {
+        return JsVal.of_undefined()
+    }
+    if ws_ends_with(left_s.clone(), ":") || ws_starts_with(right_s.clone(), ":") {
+        return JsVal.of_undefined()
+    }
+    var left_vals = List<int>.new()
+    if left_s.len() > 0 {
+        var lparts = ws_split_cp(left_s, 58)
+        var li = 0
+        while li < lparts.len() {
+            var lgv = ws_parse_hex_group(lparts.get(li).clone())
+            if lgv < 0 { return JsVal.of_undefined() }
+            left_vals.push(lgv)
+            li = li + 1
+        }
+    }
+    var right_vals = List<int>.new()
+    if right_s.len() > 0 {
+        var rparts = ws_split_cp(right_s, 58)
+        var ri = 0
+        while ri < rparts.len() {
+            var rgv = ws_parse_hex_group(rparts.get(ri).clone())
+            if rgv < 0 { return JsVal.of_undefined() }
+            right_vals.push(rgv)
+            ri = ri + 1
+        }
+    }
+    var total = left_vals.len() + right_vals.len()
+    if total >= 8 {
+        return JsVal.of_undefined()
+    }
+    var li2 = 0
+    while li2 < left_vals.len() {
+        groups.arr_push(JsVal.of_int(left_vals.get(li2)))
+        li2 = li2 + 1
+    }
+    var zeros = 8 - total
+    var zi = 0
+    while zi < zeros {
+        groups.arr_push(JsVal.of_int(0))
+        zi = zi + 1
+    }
+    var ri2 = 0
+    while ri2 < right_vals.len() {
+        groups.arr_push(JsVal.of_int(right_vals.get(ri2)))
+        ri2 = ri2 + 1
+    }
+    return groups
+}
+
+fn ws_is_ip(host Str) int {
+    if !is_nullable(ws_parse_ipv4_octets(host.clone())) {
+        return 4
+    }
+    if !is_nullable(ws_parse_ipv6_groups(host)) {
+        return 6
+    }
+    return 0
+}
+
+fn ws_parse_ip_literal(host Str) JsVal {
+    var octs = ws_parse_ipv4_octets(host.clone())
+    if !is_nullable(octs.share()) {
+        var v4 = JsVal.of_object()
+        v4.set_str("kind", JsVal.of_int(4))
+        v4.set_str("octets", octs)
+        return v4
+    }
+    var grps = ws_parse_ipv6_groups(host)
+    if is_nullable(grps.share()) {
+        return JsVal.of_undefined()
+    }
+    var mapped = grps.arr_get(0).as_int() == 0 && grps.arr_get(1).as_int() == 0 && grps.arr_get(2).as_int() == 0 && grps.arr_get(3).as_int() == 0 && grps.arr_get(4).as_int() == 0 && grps.arr_get(5).as_int() == 65535
+    if mapped {
+        var g6 = grps.arr_get(6).as_int()
+        var g7 = grps.arr_get(7).as_int()
+        var mo = JsVal.of_array()
+        mo.arr_push(JsVal.of_int(g6 / 256))
+        mo.arr_push(JsVal.of_int(g6 % 256))
+        mo.arr_push(JsVal.of_int(g7 / 256))
+        mo.arr_push(JsVal.of_int(g7 % 256))
+        var mv4 = JsVal.of_object()
+        mv4.set_str("kind", JsVal.of_int(4))
+        mv4.set_str("octets", mo)
+        return mv4
+    }
+    var v6 = JsVal.of_object()
+    v6.set_str("kind", JsVal.of_int(6))
+    v6.set_str("groups", grps)
+    return v6
+}
+
+fn ws_format_ipv4(octs JsVal) Str {
+    return octs.arr_get(0).as_int().to(Str) + "." + octs.arr_get(1).as_int().to(Str) + "." + octs.arr_get(2).as_int().to(Str) + "." + octs.arr_get(3).as_int().to(Str)
+}
+
+fn ws_format_ipv6(grps JsVal) Str {
+    var best_start = -1
+    var best_len = 0
+    var cur_start = -1
+    var cur_len = 0
+    var i = 0
+    while i < 8 {
+        if grps.arr_get(i).as_int() == 0 {
+            if cur_start < 0 {
+                cur_start = i
+                cur_len = 1
+            } else {
+                cur_len = cur_len + 1
+            }
+            if cur_len > best_len {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_start = -1
+            cur_len = 0
+        }
+        i = i + 1
+    }
+    if best_len < 2 {
+        best_start = -1
+        best_len = 0
+    }
+    var out = ""
+    var k = 0
+    while k < 8 {
+        if k == best_start {
+            out = out + "::"
+            k = k + best_len
+            continue
+        }
+        if k > 0 && k != best_start + best_len {
+            out = out + ":"
+        }
+        out = out + ws_to_hex(grps.arr_get(k).as_int())
+        k = k + 1
+    }
+    return out
+}
+
+fn ws_new_error(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg)
+}
+
+fn ws_not_literal_error(value Str) JsVal {
+    return ws_new_error(
+        "webserver: host " + js_json_stringify(JsVal.of_str(value)) + " is not a concrete IPv4 or IPv6 address literal"
+    )
+}
+
+fn ws_wildcard_error(value Str) JsVal {
+    return ws_new_error(
+        "webserver: host " + js_json_stringify(JsVal.of_str(value)) + " is an unspecified (wildcard) address, which is not supported: binding every interface would expose remote code execution to the network; bind one concrete IPv4 or IPv6 address of a local interface instead"
+    )
+}
+
+fn ws_is_wildcard_parsed(parsed JsVal) bool {
+    var kind = ws_gp(parsed.share(), "kind").as_int()
+    if kind == 4 {
+        var octs = ws_gp(parsed, "octets")
+        var i = 0
+        while i < 4 {
+            if octs.arr_get(i).as_int() != 0 { return false }
+            i = i + 1
+        }
+        return true
+    }
+    var grps = ws_gp(parsed, "groups")
+    var j = 0
+    while j < 8 {
+        if grps.arr_get(j).as_int() != 0 { return false }
+        j = j + 1
+    }
+    return true
+}
+
+/// Whether a bind address requests every interface at once (`isWildcardHost`).
+pub fn is_wildcard_host(host Str) bool {
+    var parsed = ws_parse_ip_literal(host)
+    if is_nullable(parsed.share()) {
+        return false
+    }
+    return ws_is_wildcard_parsed(parsed)
+}
+
+/// Whether a bind address names the local loopback authority (`isLoopbackHost`).
+pub fn is_loopback_host(host Str) bool {
+    var parsed = ws_parse_ip_literal(host)
+    if is_nullable(parsed.share()) {
+        return false
+    }
+    var kind = ws_gp(parsed.share(), "kind").as_int()
+    if kind == 4 {
+        var octs = ws_gp(parsed, "octets")
+        return octs.arr_get(0).as_int() == 127
+    }
+    var grps = ws_gp(parsed, "groups")
+    var i = 0
+    while i < 7 {
+        if grps.arr_get(i).as_int() != 0 { return false }
+        i = i + 1
+    }
+    return grps.arr_get(7).as_int() == 1
+}
+
+/// Canonical text of the address a bind literal names (`normalizeBindAddress`).
+pub fn normalize_bind_address(host Str) Str {
+    var parsed = ws_parse_ip_literal(host.clone())
+    if is_nullable(parsed.share()) {
+        throw_js_val(ws_not_literal_error(host))
+        return ""
+    }
+    var kind = ws_gp(parsed.share(), "kind").as_int()
+    if kind == 4 {
+        return ws_format_ipv4(ws_gp(parsed, "octets"))
+    }
+    return ws_format_ipv6(ws_gp(parsed, "groups"))
+}
+
+/// URL host form of a bind address (`bindUrlHost`).
+pub fn bind_url_host(host Str) JsVal {
+    var zone_at = ws_index_of_cp(host.clone(), 37)
+    var bare = host.clone()
+    if zone_at >= 0 {
+        bare = host.slice(0, zone_at).to(Str)
+    }
+    var is_loop = is_loopback_host(bare.clone())
+    if !is_loop && zone_at >= 0 {
+        return JsVal.of_undefined()
+    }
+    var text = host
+    if is_loop {
+        text = normalize_bind_address(bare)
+    }
+    if ws_is_ip(text.clone()) == 6 {
+        return JsVal.of_str("[" + text + "]")
+    }
+    return JsVal.of_str(text)
+}
+
+fn ws_validate_host_cb(cb_name Str, value JsVal, options SchemaOptions) JsVal {
+    if cb_name == "validate_host" {
+        var s = value.as_str()
+        var parsed = ws_parse_ip_literal(s.clone())
+        if is_nullable(parsed.share()) {
+            throw_js_error(ws_not_literal_error(s))
+            return JsVal.of_undefined()
+        }
+        if ws_is_wildcard_parsed(parsed) {
+            throw_js_error(ws_wildcard_error(s))
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_str(s)
+    }
+    return value
+}
+
+/// Schemastery schema for `WebServer.Config`.
+pub fn config_schema() JsVal {
+    var fields = JsVal.of_object()
+    fields.set_str(
+        "host",
+        schema_transform(schema_string().raw, "validate_host", true).required(true).raw
+    )
+    fields.set_str(
+        "port",
+        schema_natural().max_int(65535).required(true).raw
+    )
+    var tls_fields = JsVal.of_object()
+    tls_fields.set_str("certFile", schema_string().required(true).raw)
+    tls_fields.set_str("keyFile", schema_string().required(true).raw)
+    fields.set_str(
+        "tls",
+        schema_object(tls_fields).default_val(JsVal.of_undefined()).raw
+    )
+    var modes = List<JsVal>.new()
+    modes.push(schema_const(JsVal.of_str("none")).raw)
+    modes.push(schema_const(JsVal.of_str("gzip")).raw)
+    fields.set_str(
+        "compression",
+        schema_union(modes).default_val(JsVal.of_str(DEFAULT_COMPRESSION)).raw
+    )
+    fields.set_str(
+        "compressionLevel",
+        schema_number().step_int(1).min_int(0).max_int(9).default_val(JsVal.of_int(DEFAULT_COMPRESSION_LEVEL)).raw
+    )
+    fields.set_str(
+        "compressionThresholdBytes",
+        schema_natural().default_val(JsVal.of_int(DEFAULT_COMPRESSION_THRESHOLD_BYTES)).raw
+    )
+    return schema_object(fields).raw
+}
+
+/// Validate and resolve a raw `WebServer.Config` object (`WebServer.Config(raw)`).
+pub fn resolve_config(raw JsVal) JsVal {
+    var sc = Schema.from_options(config_schema())
+    return schema_call_with_transform(sc, raw, SchemaOptions.empty(), ws_validate_host_cb)
+}
+
+fn ws_extract_pathname(url_str Str) Str {
+    var rest = url_str
+    var scheme_end = -1
+    var n = rest.len()
+    var i = 0
+    while i + 2 < n {
+        if rest.char_at(i).to_codepoint() == 58 && rest.char_at(i + 1).to_codepoint() == 47 && rest.char_at(i + 2).to_codepoint() == 47 {
+            scheme_end = i + 3
+            break
+        }
+        i = i + 1
+    }
+    if scheme_end >= 0 {
+        var after = rest.slice(scheme_end, n).to(Str)
+        var slash = ws_index_of_cp(after.clone(), 47)
+        if slash < 0 {
+            return "/"
+        }
+        rest = after.slice(slash, after.len()).to(Str)
+    }
+    var end = rest.len()
+    var q = ws_index_of_cp(rest.clone(), 63)
+    if q >= 0 && q < end { end = q }
+    var h = ws_index_of_cp(rest.clone(), 35)
+    if h >= 0 && h < end { end = h }
+    var out = rest.slice(0, end).to(Str)
+    if out.len() == 0 {
+        return "/"
+    }
+    return out
+}
+
+fn ws_make_headers(init_obj JsVal) JsVal {
+    var store = JsVal.of_object()
+    if !is_nullable(init_obj.share()) {
+        if init_obj.tag() == TAG_OBJECT {
+            var get_fn = ws_gp(init_obj.share(), "get")
+            var entries_fn = ws_gp(init_obj.share(), "entries")
+            if get_fn.tag() == TAG_FUNC && entries_fn.tag() == TAG_FUNC {
+                var it = ws_call_0(entries_fn, init_obj.share())
+                var next_fn = ws_gp(it.share(), "next")
+                if next_fn.tag() == TAG_FUNC {
+                    while true {
+                        var step = ws_call_0(next_fn.share(), it.share())
+                        if ws_gp(step.share(), "done").as_bool() { break }
+                        var pair = ws_gp(step, "value")
+                        var k = ws_to_lower(pair.arr_get(0).as_str())
+                        var v = pair.arr_get(1)
+                        store.set_str(k, v)
+                    }
+                }
+            } else {
+                var ks = init_obj.own_enumerable_string_keys()
+                var i = 0
+                while i < ks.len() {
+                    var k = ks.get(i).clone()
+                    store.set_str(ws_to_lower(k.clone()), ws_gp(init_obj.share(), k))
+                    i = i + 1
+                }
+            }
+        }
+    }
+    var h = JsVal.of_object()
+    h.set_str("_map", store.share())
+    h.set_str("get", ws_mk_cb("hdr_get", store.share()))
+    h.set_str("has", ws_mk_cb("hdr_has", store))
+    return h
+}
+
+fn ws_make_response(body JsVal, status int, status_text Str, headers JsVal) JsVal {
+    var res = JsVal.of_object()
+    res.set_str("status", JsVal.of_int(status))
+    res.set_str("statusText", JsVal.of_str(status_text))
+    res.set_str("headers", ws_make_headers(headers))
+    res.set_str("body", body)
+    return res
+}
+
+fn ws_find_route_in_map(map_obj JsVal, path Str) JsVal {
+    if !map_obj.has_own(JsKey.str(path.clone())) {
+        return JsVal.of_undefined()
+    }
+    return ws_gp(map_obj, path)
+}
+
+fn ws_match_route(state JsVal, pathname Str) JsVal {
+    var exact = ws_gp(state.share(), "exact")
+    var ex = ws_find_route_in_map(exact, pathname.clone())
+    if !is_nullable(ex.share()) {
+        return ex
+    }
+    var prefixes = ws_gp(state, "prefixes")
+    var keys = prefixes.own_enumerable_string_keys()
+    var best = JsVal.of_undefined()
+    var best_len = -1
+    var i = 0
+    while i < keys.len() {
+        var prefix = keys.get(i).clone()
+        var route = ws_gp(prefixes.share(), prefix.clone())
+        if !is_nullable(route.share()) {
+            var hit = pathname == prefix || ws_starts_with(pathname.clone(), prefix.clone() + "/")
+            if hit && prefix.len() > best_len {
+                best = route
+                best_len = prefix.len()
+            }
+        }
+        i = i + 1
+    }
+    return best
+}
+
+fn ws_responder_for(state JsVal, pathname Str) JsVal {
+    var matched = ws_match_route(state.share(), pathname)
+    if !is_nullable(matched.share()) {
+        return matched
+    }
+    return ws_gp(state, "fallback")
+}
+
+fn ws_has_resource_prop(responder JsVal) bool {
+    if is_nullable(responder.share()) { return false }
+    if responder.tag() != TAG_OBJECT { return false }
+    return responder.has_own(JsKey.str("resource"))
+}
+
+fn ws_is_promise(v JsVal) bool {
+    if is_nullable(v.share()) { return false }
+    if v.tag() != TAG_OBJECT { return false }
+    return ws_gp(v, "then").tag() == TAG_FUNC
+}
+
+fn ws_dispatch(op Str, state JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "svc_ctor" {
+        return create_web_server(ws_arg(args, 0), ws_arg(args, 1))
+    }
+    if op == "hdr_get" {
+        var name = ws_to_lower(ws_arg(args, 0).as_str())
+        if !state.has_own(JsKey.str(name.clone())) {
+            return JsVal.of_null()
+        }
+        var v = ws_gp(state, name)
+        if is_nullable(v.share()) {
+            return JsVal.of_null()
+        }
+        return v
+    }
+    if op == "hdr_has" {
+        var name = ws_to_lower(ws_arg(args, 0).as_str())
+        if !state.has_own(JsKey.str(name.clone())) {
+            return JsVal.of_bool(false)
+        }
+        return JsVal.of_bool(!is_nullable(ws_gp(state, name)))
+    }
+    if op == "get_origin" {
+        var cfg = ws_gp(state.share(), "config")
+        var host_val = ws_gp(cfg, "host").as_str()
+        var url_host = bind_url_host(host_val.clone())
+        if is_nullable(url_host.share()) {
+            throw_js_val(ws_new_error(
+                "webserver: bind address " + js_json_stringify(JsVal.of_str(host_val)) + " carries an interface zone id, which no URL can express"
+            ))
+            return JsVal.of_undefined()
+        }
+        var lp = ws_gp(state.share(), "listenedPort")
+        if is_nullable(lp.share()) {
+            throw_js_val(ws_new_error("webserver: origin read before the listener bound a port"))
+            return JsVal.of_undefined()
+        }
+        var proto = ws_gp(state, "protocol").as_str()
+        return JsVal.of_str(proto + "//" + url_host.as_str() + ":" + lp.as_int().to(Str))
+    }
+    if op == "register" {
+        var route = ws_arg(args, 0)
+        var kind = ws_gp(route.share(), "kind").as_str()
+        var path = ws_gp(route.share(), "path").as_str()
+        var table_key = "prefixes"
+        if kind == "exact" {
+            table_key = "exact"
+        }
+        var table = ws_gp(state, table_key)
+        if !is_nullable(ws_find_route_in_map(table.share(), path.clone())) {
+            throw_js_val(ws_new_error("webserver: duplicate " + kind + " route \"" + path + "\""))
+            return JsVal.of_undefined()
+        }
+        table.set_str(path.clone(), route)
+        var dstate = JsVal.of_object()
+        dstate.set_str("table", table)
+        dstate.set_str("path", JsVal.of_str(path))
+        return ws_mk_cb("dispose_map_entry", dstate)
+    }
+    if op == "register_upgrade" {
+        var route = ws_arg(args, 0)
+        var path = ws_gp(route.share(), "path").as_str()
+        var upgrades = ws_gp(state, "upgrades")
+        if !is_nullable(ws_find_route_in_map(upgrades.share(), path.clone())) {
+            throw_js_val(ws_new_error("webserver: duplicate upgrade route \"" + path + "\""))
+            return JsVal.of_undefined()
+        }
+        upgrades.set_str(path.clone(), route)
+        var dstate = JsVal.of_object()
+        dstate.set_str("table", upgrades)
+        dstate.set_str("path", JsVal.of_str(path))
+        return ws_mk_cb("dispose_map_entry", dstate)
+    }
+    if op == "dispose_map_entry" {
+        var table = ws_gp(state.share(), "table")
+        var path = ws_gp(state, "path").as_str()
+        table.set_str(path, JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "register_fallback" {
+        var fb = ws_arg(args, 0)
+        var cur = ws_gp(state.share(), "fallback")
+        if !is_nullable(cur) {
+            throw_js_val(ws_new_error("webserver: fallback already registered"))
+            return JsVal.of_undefined()
+        }
+        state.set_str("fallback", fb)
+        return ws_mk_cb("dispose_fallback", state)
+    }
+    if op == "dispose_fallback" {
+        state.set_str("fallback", JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "read_resource" {
+        var request = ws_arg(args, 0)
+        var peer = ws_arg(args, 1)
+        var method = ws_gp(request.share(), "method").as_str()
+        if method != "GET" && method != "HEAD" {
+            var hdrs = JsVal.of_object()
+            hdrs.set_str("allow", JsVal.of_str(RESOURCE_METHODS))
+            return promise_resolve(ws_make_response(JsVal.of_null(), 405, "", hdrs))
+        }
+        var pathname = ws_extract_pathname(ws_gp(request.share(), "url").as_str())
+        var responder = ws_responder_for(state, pathname)
+        if !ws_has_resource_prop(responder.share()) {
+            return promise_resolve(ws_make_response(JsVal.of_null(), 404, "", JsVal.of_object()))
+        }
+        var res_fn = ws_gp(responder.share(), "resource")
+        var resp_v = ws_call_2(res_fn, responder, request, peer)
+        var resp_p = resp_v.share()
+        if !ws_is_promise(resp_v) {
+            resp_p = promise_resolve(resp_p)
+        }
+        if method == "GET" {
+            return resp_p
+        }
+        return promise_then(resp_p, ws_mk_cb("head_strip", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "head_strip" {
+        var resp = ws_arg(args, 0)
+        var body = ws_gp(resp.share(), "body")
+        var out_state = resp
+        if !is_nullable(body.share()) {
+            var cancel_fn = ws_gp(body.share(), "cancel")
+            if cancel_fn.tag() == TAG_FUNC {
+                var cv = ws_call_0(cancel_fn, body)
+                if ws_is_promise(cv.share()) {
+                    return promise_then(cv, ws_mk_cb("head_build", out_state), JsVal.of_undefined())
+                }
+            }
+        }
+        return ws_head_build_response(out_state)
+    }
+    if op == "head_build" {
+        return ws_head_build_response(state)
+    }
+    if op == "tap_index" {
+        var transform = ws_arg(args, 0)
+        var taps = ws_gp(state, "indexTaps")
+        taps.arr_push(transform.share())
+        var dstate = JsVal.of_object()
+        dstate.set_str("taps", taps)
+        dstate.set_str("transform", transform)
+        return ws_mk_cb("dispose_tap", dstate)
+    }
+    if op == "dispose_tap" {
+        var taps = ws_gp(state.share(), "taps")
+        var target = ws_gp(state, "transform")
+        var n = taps.arr_len()
+        var found = -1
+        var i = 0
+        while i < n {
+            if taps.arr_get(i).same_ref(target.share()) {
+                found = i
+                break
+            }
+            i = i + 1
+        }
+        if found >= 0 {
+            taps.arr_splice_remove_one(found)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "apply_index_taps" {
+        var html = ws_arg(args, 0).as_str()
+        var taps = ws_gp(state, "indexTaps")
+        var i = 0
+        var n = taps.arr_len()
+        while i < n {
+            var tf = taps.arr_get(i)
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str(html))
+            html = proxy_apply(tf, JsVal.of_undefined(), a).as_str()
+            i = i + 1
+        }
+        return JsVal.of_str(html)
+    }
+    if op == "collect_index_injections" {
+        var peer = ws_arg(args, 0)
+        var table = JsVal.of_array()
+        var ctx = ws_gp(state, "ctx")
+        var emit_fn = ws_gp(ctx.share(), "emit")
+        if emit_fn.tag() == TAG_FUNC {
+            var _u = ws_call_3(emit_fn, ctx, JsVal.of_str("webserver/index-inject"), table.share(), peer)
+        }
+        return table
+    }
+    if op == "render_index" {
+        var html = ws_arg(args, 0).as_str()
+        var peer = ws_arg(args, 1)
+        var table = JsVal.of_array()
+        var ctx = ws_gp(state.share(), "ctx")
+        var emit_fn = ws_gp(ctx.share(), "emit")
+        if emit_fn.tag() == TAG_FUNC {
+            var _u = ws_call_3(emit_fn, ctx, JsVal.of_str("webserver/index-inject"), table.share(), peer)
+        }
+        var rendered = render_index_injections(html, table)
+        var taps = ws_gp(state, "indexTaps")
+        var i = 0
+        var n = taps.arr_len()
+        while i < n {
+            var tf = taps.arr_get(i)
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str(rendered))
+            rendered = proxy_apply(tf, JsVal.of_undefined(), a).as_str()
+            i = i + 1
+        }
+        return JsVal.of_str(rendered)
+    }
+    return JsVal.of_undefined()
+}
+
+fn ws_head_build_response(resp JsVal) JsVal {
+    var status = ws_gp(resp.share(), "status").as_int()
+    var status_text_v = ws_gp(resp.share(), "statusText")
+    var status_text = ""
+    if status_text_v.tag() == TAG_STR {
+        status_text = status_text_v.as_str()
+    }
+    var headers = ws_gp(resp, "headers")
+    return ws_make_response(JsVal.of_null(), status, status_text, headers)
+}
+
+type WsCb as JsCallable {
+    pub op Str
+    pub state JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ws_dispatch(.op.clone(), .state.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WsCb { op: .op.clone(), state: .state.share() }
+        return c
+    }
+}
+
+fn ws_mk_cb(op Str, state JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), WsCb { op: op, state: state })
+}
+
+/// Shared prototype for `WebServer` (inherits `Service.prototype`).
+pub fn js_web_server_proto() JsVal {
+    if _ws_proto_box.len() == 0 {
+        var p = JsVal.of_object_with_proto(ws_gp(Service.ctor_js(), "prototype"))
+        var g_port = register_getter_backing(JsKey.str("_listenedPort"), 0)
+        var g_host = register_getter_backing(JsKey.str("_host"), 0)
+        var g_proto = register_getter_backing(JsKey.str("_protocol"), 0)
+        p = define_accessor(p, JsKey.str("port"), g_port, -1, false, true)
+        p = define_accessor(p, JsKey.str("host"), g_host, -1, false, true)
+        p = define_accessor(p, JsKey.str("protocol"), g_proto, -1, false, true)
+        _ws_proto_box.push(p.move)
+    }
+    return _ws_proto_box.get(0).share()
+}
+
+/// JS constructor for `WebServer`.
+pub fn js_web_server_ctor() JsVal {
+    if _ws_ctor_box.len() == 0 {
+        var cb JsCallable = WsCb { op: "svc_ctor", state: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("WebServer", Service.ctor_js(), cb)
+        var sub_proto = js_web_server_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), sub_proto.share(), false, false, false)
+        var _dc = define_data_descriptor(sub_proto.share(), JsKey.str("constructor"), ctor.share(), true, false, true)
+        var _cfg = define_data_descriptor(ctor.share(), JsKey.str("Config"), config_schema(), true, true, true)
+        _ws_ctor_box.push(ctor.move)
+    }
+    return _ws_ctor_box.get(0).share()
+}
+
+/// Construct a `WebServer` service bound to `ctx` (`new WebServer(ctx, config)`).
+pub fn create_web_server(ctx_js JsVal, config JsVal) JsVal {
+    var root_id = 0
+    var refl = ws_gp(ctx_js.share(), "reflect")
+    if !is_nullable(refl) {
+        var rv = ws_gp(refl, "_root_id")
+        if rv.tag() == TAG_INT { root_id = rv.as_int() }
+    }
+    var ctx = Context { js_val: ctx_js.share(), root_id: root_id }
+    var inst = JsVal.of_object_with_proto(js_web_server_proto())
+    var self_obj = Service.construct(inst, ctx, JsVal.of_str("webServer"))
+
+    var tls_raw = ws_gp(config.share(), "tls")
+    var proto = "http:"
+    if !is_nullable(tls_raw) && tls_raw.tag() == TAG_OBJECT {
+        proto = "https:"
+    }
+    var host = ws_gp(config.share(), "host").as_str()
+
+    self_obj.set_str("_listenedPort", JsVal.of_undefined())
+    self_obj.set_str("_host", JsVal.of_str(host))
+    self_obj.set_str("_protocol", JsVal.of_str(proto))
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js)
+    st.set_str("config", config)
+    st.set_str("protocol", JsVal.of_str(proto))
+    st.set_str("listenedPort", JsVal.of_undefined())
+    st.set_str("exact", JsVal.of_object())
+    st.set_str("prefixes", JsVal.of_object())
+    st.set_str("upgrades", JsVal.of_object())
+    st.set_str("indexTaps", JsVal.of_array())
+    st.set_str("fallback", JsVal.of_undefined())
+
+    self_obj.set_str("getOrigin", ws_mk_cb("get_origin", st.share()))
+    self_obj.set_str("register", ws_mk_cb("register", st.share()))
+    self_obj.set_str("registerUpgrade", ws_mk_cb("register_upgrade", st.share()))
+    self_obj.set_str("registerFallback", ws_mk_cb("register_fallback", st.share()))
+    self_obj.set_str("readResource", ws_mk_cb("read_resource", st.share()))
+    self_obj.set_str("tapIndex", ws_mk_cb("tap_index", st.share()))
+    self_obj.set_str("applyIndexTaps", ws_mk_cb("apply_index_taps", st.share()))
+    self_obj.set_str("collectIndexInjections", ws_mk_cb("collect_index_injections", st.share()))
+    self_obj.set_str("renderIndex", ws_mk_cb("render_index", st))
+    return self_obj
+}

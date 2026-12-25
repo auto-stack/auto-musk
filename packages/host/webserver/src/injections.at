@@ -1,0 +1,223 @@
+// Pure Auto `@deepseek-ai/dsh-host-webserver` structured index injections mirrored from
+// `packages/host/webserver/src/injections.ts`
+// (blob 79734fd34a2bb08a20fe903460749b0615795b20) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+
+/// Tail script settling the boot-readiness deferred (`__DSH_BOOT_READY__`).
+pub const READY_MARKUP Str = "<script>(globalThis.__DSH_BOOT_READY__ ??= Promise.withResolvers()).resolve()</script>"
+
+/// Structural carrier for `IndexInjectionPlacement` (`'head' | 'body'`).
+pub type IndexInjectionPlacement {
+    pub raw JsVal
+}
+
+/// Structural carrier for `IndexInjection`.
+pub type IndexInjection {
+    pub raw JsVal
+}
+
+fn inj_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn inj_cp_to_lower(cp int) int {
+    if cp >= 65 && cp <= 90 {
+        return cp + 32
+    }
+    return cp
+}
+
+fn inj_is_ws_cp(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 12 || cp == 11
+}
+
+/// Escape a row value before placing it in a quoted HTML attribute (`escapeHtmlAttribute`).
+pub fn escape_html_attribute(value Str) Str {
+    var out = ""
+    var i = 0
+    var n = value.len()
+    while i < n {
+        var cp = value.char_at(i).to_codepoint()
+        if cp == 38 {
+            out = out + "&amp;"
+        } else if cp == 34 {
+            out = out + "&quot;"
+        } else if cp == 60 {
+            out = out + "&lt;"
+        } else if cp == 62 {
+            out = out + "&gt;"
+        } else {
+            out = out + value.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn escape_json_lt(json_text Str) Str {
+    var out = ""
+    var i = 0
+    var n = json_text.len()
+    while i < n {
+        var cp = json_text.char_at(i).to_codepoint()
+        if cp == 60 {
+            out = out + "\\u003c"
+        } else {
+            out = out + json_text.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn render_row(row JsVal) JsVal {
+    var kind_v = inj_gp(row.share(), "kind")
+    var kind = ""
+    if kind_v.tag() == TAG_STR {
+        kind = kind_v.as_str()
+    }
+    var out = JsVal.of_object()
+    if kind == "global" {
+        var name_raw = inj_gp(row.share(), "name")
+        var val_raw = inj_gp(row.share(), "value")
+        var name_json = escape_json_lt(js_json_stringify(name_raw))
+        var val_json = "undefined"
+        if val_raw.tag() != TAG_UNDEFINED {
+            val_json = escape_json_lt(js_json_stringify(val_raw))
+        }
+        out.set_str("placement", JsVal.of_str("head"))
+        out.set_str("markup", JsVal.of_str("<script>globalThis[" + name_json + "] = " + val_json + "</script>"))
+        return out
+    }
+    if kind == "script" {
+        var placement = inj_gp(row.share(), "placement").as_str()
+        var text = inj_gp(row.share(), "text").as_str()
+        out.set_str("placement", JsVal.of_str(placement))
+        out.set_str("markup", JsVal.of_str("<script>" + text + "</script>"))
+        return out
+    }
+    if kind == "script-src" {
+        var placement = inj_gp(row.share(), "placement").as_str()
+        var src = inj_gp(row.share(), "src").as_str()
+        out.set_str("placement", JsVal.of_str(placement))
+        out.set_str("markup", JsVal.of_str("<script src=\"" + escape_html_attribute(src) + "\"></script>"))
+        return out
+    }
+    if kind == "script-preload" {
+        var src = inj_gp(row.share(), "src").as_str()
+        out.set_str("placement", JsVal.of_str("head"))
+        out.set_str("markup", JsVal.of_str("<link rel=\"preload\" as=\"script\" href=\"" + escape_html_attribute(src) + "\">"))
+        return out
+    }
+    if kind == "style" {
+        var text = inj_gp(row.share(), "text").as_str()
+        out.set_str("placement", JsVal.of_str("head"))
+        out.set_str("markup", JsVal.of_str("<style>" + text + "</style>"))
+        return out
+    }
+    if kind == "html" {
+        var placement = inj_gp(row.share(), "placement").as_str()
+        var html_frag = inj_gp(row.share(), "html").as_str()
+        out.set_str("placement", JsVal.of_str(placement))
+        out.set_str("markup", JsVal.of_str(html_frag))
+        return out
+    }
+    var err_msg = "webserver: unknown index injection row " + js_json_stringify(row)
+    throw_js_val(new_error_with_stack(err_msg.clone(), "Error: " + err_msg))
+    return out
+}
+
+fn find_open_tag_end(html Str, tag_name Str) int {
+    var n = html.len()
+    var tn = tag_name.len()
+    var i = 0
+    while i < n {
+        if html.char_at(i).to_codepoint() == 60 {
+            if i + 1 + tn < n {
+                var matched = true
+                var j = 0
+                while j < tn {
+                    var hcp = inj_cp_to_lower(html.char_at(i + 1 + j).to_codepoint())
+                    var tcp = inj_cp_to_lower(tag_name.char_at(j).to_codepoint())
+                    if hcp != tcp {
+                        matched = false
+                        break
+                    }
+                    j = j + 1
+                }
+                if matched {
+                    var pos = i + 1 + tn
+                    var next_cp = html.char_at(pos).to_codepoint()
+                    if next_cp == 62 {
+                        return pos + 1
+                    }
+                    if inj_is_ws_cp(next_cp) {
+                        var k = pos + 1
+                        while k < n {
+                            if html.char_at(k).to_codepoint() == 62 {
+                                return k + 1
+                            }
+                            k = k + 1
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+/// Render rows into an index.html body (`renderIndexInjections`).
+pub fn render_index_injections(html Str, rows JsVal) Str {
+    var head = ""
+    var body = ""
+    if !is_nullable(rows.share()) {
+        var n = rows.arr_len()
+        var i = 0
+        while i < n {
+            var row = rows.arr_get(i)
+            var rendered = render_row(row)
+            var placement = inj_gp(rendered.share(), "placement").as_str()
+            var markup = inj_gp(rendered, "markup").as_str()
+            if placement == "head" {
+                head = head + markup
+            } else {
+                body = body + markup
+            }
+            i = i + 1
+        }
+    }
+    body = body + READY_MARKUP
+    var out = html
+    if head != "" {
+        var head_end = find_open_tag_end(out.clone(), "head")
+        if head_end < 0 {
+            out = head + out
+        } else {
+            out = out.slice(0, head_end).to(Str) + head + out.slice(head_end, out.len()).to(Str)
+        }
+    }
+    if body != "" {
+        var body_end = find_open_tag_end(out.clone(), "body")
+        if body_end < 0 {
+            out = out + body
+        } else {
+            out = out.slice(0, body_end).to(Str) + body + out.slice(body_end, out.len()).to(Str)
+        }
+    }
+    return out
+}
