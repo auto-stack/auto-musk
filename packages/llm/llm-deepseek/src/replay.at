@@ -1,0 +1,152 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` replay metadata mirrored from
+// `packages/llm/llm-deepseek/src/replay.ts`
+// (blob 7d00df728d09cdf2386b33faf7498ef6d098884f) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm.index.is_llm_error
+use dsh_llm.index.llm_error_create
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+
+/// Structural carrier for `ReplayBlock`.
+pub type ReplayBlock {
+    pub js_val JsVal
+}
+
+fn rpl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rpl_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+/// Reject malformed JSON objects at provider and durable-data reads (`object`).
+pub fn wire_object(value JsVal, code JsVal) JsVal {
+    var err_code = "MALFORMED_RESPONSE"
+    if code.tag() == TAG_STR {
+        err_code = code.as_str()
+    }
+    if value.tag() != TAG_OBJECT {
+        throw_js_val(llm_error_create(JsVal.of_str("DeepSeek Messages expected a JSON object"), JsVal.of_str(err_code), JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    return value
+}
+
+/// Construct response metadata without duplicating assistant text (`replayState`).
+pub fn replay_state(model Str, blocks JsVal) JsVal {
+    var response = JsVal.of_object()
+    response.set_str("kind", JsVal.of_str("deepseek-messages"))
+    response.set_str("version", JsVal.of_int(1))
+    response.set_str("model", JsVal.of_str(model))
+    var out = JsVal.of_object()
+    out.set_str("response", response)
+    out.set_str("blocks", blocks)
+    return out
+}
+
+fn rpl_fail(detail Str) void {
+    throw_js_val(llm_error_create(JsVal.of_str("DeepSeek Messages replay: " + detail), JsVal.of_str("INVALID_REPLAY_STATE"), JsVal.of_undefined()))
+}
+
+fn rpl_validate(message JsVal, model Str) JsVal {
+    var source = rpl_gp(message.share(), "source")
+    var kind_v = rpl_gp(source.share(), "kind")
+    var state_v = rpl_gp(source.share(), "replayState")
+    if kind_v.tag() != TAG_STR || kind_v.as_str() != "model" || state_v.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var inv = JsVal.of_str("INVALID_REPLAY_STATE")
+    var envelope = wire_object(state_v, inv.share())
+    var response = wire_object(rpl_gp(envelope.share(), "response"), inv.share())
+    var r_kind = rpl_gp(response.share(), "kind")
+    var r_ver = rpl_gp(response.share(), "version")
+    if r_kind.tag() != TAG_STR || r_kind.as_str() != "deepseek-messages" || r_ver.tag() != TAG_INT || r_ver.as_int() != 1 {
+        rpl_fail("unsupported kind or version")
+        return JsVal.of_undefined()
+    }
+    var r_model = rpl_gp(response.share(), "model")
+    var s_model = rpl_gp(source, "model")
+    if r_model.tag() != TAG_STR || s_model.tag() != TAG_STR || r_model.as_str() != s_model.as_str() {
+        rpl_fail("model does not match assistant source model")
+        return JsVal.of_undefined()
+    }
+    var raw_blocks = rpl_gp(envelope, "blocks")
+    var content = rpl_gp(message, "content")
+    if raw_blocks.tag() != TAG_ARRAY || raw_blocks.arr_len() != content.arr_len() {
+        rpl_fail("block count mismatch")
+        return JsVal.of_undefined()
+    }
+    var out_blocks = JsVal.of_array()
+    var i = 0
+    while i < raw_blocks.arr_len() {
+        var blk = wire_object(raw_blocks.arr_get(i), inv.share())
+        var b_type_v = rpl_gp(blk.share(), "type")
+        var c_type_v = rpl_gp(content.arr_get(i), "type")
+        var b_type = ""
+        if b_type_v.tag() == TAG_STR { b_type = b_type_v.as_str() }
+        var c_type = ""
+        if c_type_v.tag() == TAG_STR { c_type = c_type_v.as_str() }
+        if b_type != c_type || (b_type != "text" && b_type != "reasoning" && b_type != "tool-call") {
+            rpl_fail("block type mismatch")
+            return JsVal.of_undefined()
+        }
+        var sig_v = rpl_gp(blk, "signature")
+        if sig_v.tag() != TAG_UNDEFINED && (b_type != "reasoning" || sig_v.tag() != TAG_STR) {
+            rpl_fail("invalid signature")
+            return JsVal.of_undefined()
+        }
+        var entry = JsVal.of_object()
+        entry.set_str("type", JsVal.of_str(b_type))
+        if sig_v.tag() == TAG_STR {
+            entry.set_str("signature", sig_v)
+        }
+        out_blocks.arr_push(entry)
+        i = i + 1
+    }
+    if r_model.as_str() == model {
+        return out_blocks
+    }
+    return JsVal.of_undefined()
+}
+
+/// Validate native replay, discarding unusable metadata before serializing durable content (`readReplay`).
+pub fn read_replay(message JsVal, model Str, on_degrade JsVal) JsVal {
+    var caught = ""
+    var res = JsVal.of_undefined()
+    try {
+        res = rpl_validate(message, model)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        var err = take_thrown_val(caught)
+        var code_v = rpl_gp(err.share(), "code")
+        var is_inv = is_llm_error(err.share()) && code_v.tag() == TAG_STR && code_v.as_str() == "INVALID_REPLAY_STATE"
+        if !is_inv {
+            throw_js_val(err)
+            return JsVal.of_undefined()
+        }
+        if !is_nullable(on_degrade) {
+            var _d = rpl_call_1(on_degrade, JsVal.of_undefined(), rpl_gp(err, "message"))
+        }
+        return JsVal.of_undefined()
+    }
+    return res
+}

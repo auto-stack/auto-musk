@@ -1,0 +1,381 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` SSE framing mirrored from
+// `packages/llm/llm-deepseek/src/sse.ts`
+// (blob cec99869a264dc65f775663285d3fc47a382afde) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Upstream delegates framing to `eventsource-parser/stream` + `TextDecoderStream`.
+// Pure Auto implements an RFC-compatible incremental UTF-8 decoder + SSE frame parser
+// directly (zero native bindings, documented in `sse.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use cosmokit.index.is_array_buffer_source
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use dsh_llm.index.llm_error_create
+use schemastery.index.js_json_parse
+use replay.wire_object
+use transport.provider_error
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FROZEN_ARRAY int = 9
+const FN_REGULAR int = 0
+
+fn sse_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sse_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn sse_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn sse_extract_bytes(chunk JsVal) List<int> {
+    if is_array_buffer_source(chunk.share()) {
+        return chunk.buffer_bytes()
+    }
+    var out = List<int>.new()
+    var t = chunk.tag()
+    if t == TAG_ARRAY || t == TAG_FROZEN_ARRAY {
+        var i = 0
+        while i < chunk.arr_len() {
+            var el = chunk.arr_get(i)
+            if el.tag() == TAG_INT {
+                out.push(el.as_int() % 256)
+            } else {
+                out.push(0)
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn sse_decode_utf8_push(st JsVal, chunk JsVal) Str {
+    if chunk.tag() == TAG_STR {
+        return chunk.as_str()
+    }
+    var pending = sse_gp(st.share(), "utf8Pending")
+    var bytes = List<int>.new()
+    var pi = 0
+    while pi < pending.arr_len() {
+        bytes.push(pending.arr_get(pi).as_int())
+        pi = pi + 1
+    }
+    var fresh = sse_extract_bytes(chunk)
+    var fi = 0
+    while fi < fresh.len() {
+        var b = fresh.get(fi)
+        if b < 0 { b = b + 256 }
+        bytes.push(b)
+        fi = fi + 1
+    }
+    var out = ""
+    var next_pending = JsVal.of_array()
+    var i = 0
+    var n = bytes.len()
+    while i < n {
+        var b0 = bytes.get(i)
+        if b0 < 128 {
+            out = out + char.from_codepoint(b0).to(Str)
+            i = i + 1
+        } else if b0 >= 194 && b0 <= 223 {
+            if i + 1 >= n {
+                next_pending.arr_push(JsVal.of_int(b0))
+                break
+            }
+            var b1 = bytes.get(i + 1)
+            var cp = ((b0 - 192) * 64) + (b1 - 128)
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 2
+        } else if b0 >= 224 && b0 <= 239 {
+            if i + 2 >= n {
+                var r = i
+                while r < n {
+                    next_pending.arr_push(JsVal.of_int(bytes.get(r)))
+                    r = r + 1
+                }
+                break
+            }
+            var b1 = bytes.get(i + 1)
+            var b2 = bytes.get(i + 2)
+            var cp = ((b0 - 224) * 4096) + ((b1 - 128) * 64) + (b2 - 128)
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 3
+        } else if b0 >= 240 && b0 <= 244 {
+            if i + 3 >= n {
+                var r = i
+                while r < n {
+                    next_pending.arr_push(JsVal.of_int(bytes.get(r)))
+                    r = r + 1
+                }
+                break
+            }
+            var b1 = bytes.get(i + 1)
+            var b2 = bytes.get(i + 2)
+            var b3 = bytes.get(i + 3)
+            var cp = ((b0 - 240) * 262144) + ((b1 - 128) * 4096) + ((b2 - 128) * 64) + (b3 - 128)
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 4
+        } else {
+            out = out + char.from_codepoint(65533).to(Str)
+            i = i + 1
+        }
+    }
+    st.set_str("utf8Pending", next_pending)
+    return out
+}
+
+fn sse_feed_line(st JsVal, line Str, activity JsVal) void {
+    if line.len() == 0 {
+        var has_data = sse_is_truthy(sse_gp(st.share(), "hasData"))
+        if has_data {
+            var ev_obj = JsVal.of_object()
+            ev_obj.set_str("data", sse_gp(st.share(), "dataBuf"))
+            var ev_name = sse_gp(st.share(), "eventName")
+            if ev_name.tag() == TAG_STR {
+                ev_obj.set_str("event", ev_name)
+            }
+            var q = sse_gp(st.share(), "queue")
+            q.arr_push(ev_obj)
+        }
+        st.set_str("hasData", JsVal.of_bool(false))
+        st.set_str("dataBuf", JsVal.of_str(""))
+        st.set_str("eventName", JsVal.of_undefined())
+        return
+    }
+    if line.slice(0, 1).to(Str) == ":" {
+        if !is_nullable(activity) {
+            var _a = sse_call_0(activity, JsVal.of_undefined())
+        }
+        return
+    }
+    var colon = -1
+    var i = 0
+    while i < line.len() {
+        if line.slice(i, i + 1).to(Str) == ":" {
+            colon = i
+            break
+        }
+        i = i + 1
+    }
+    var field = line.clone()
+    var val = ""
+    if colon >= 0 {
+        field = line.slice(0, colon).to(Str)
+        var vstart = colon + 1
+        if vstart < line.len() && line.slice(vstart, vstart + 1).to(Str) == " " {
+            vstart = vstart + 1
+        }
+        val = line.slice(vstart, line.len()).to(Str)
+    }
+    if field == "data" {
+        var has_d = sse_is_truthy(sse_gp(st.share(), "hasData"))
+        if has_d {
+            st.set_str("dataBuf", JsVal.of_str(sse_gp(st.share(), "dataBuf").as_str() + "\n" + val))
+        } else {
+            st.set_str("hasData", JsVal.of_bool(true))
+            st.set_str("dataBuf", JsVal.of_str(val))
+        }
+    } else if field == "event" {
+        st.set_str("eventName", JsVal.of_str(val))
+    }
+}
+
+fn sse_feed_text(st JsVal, text Str, activity JsVal) void {
+    var buf = sse_gp(st.share(), "lineBuf").as_str() + text
+    var start = 0
+    var i = 0
+    while i < buf.len() {
+        var ch = buf.slice(i, i + 1).to(Str)
+        if ch == "\n" {
+            var line = buf.slice(start, i).to(Str)
+            if line.len() > 0 && line.slice(line.len() - 1, line.len()).to(Str) == "\r" {
+                line = line.slice(0, line.len() - 1).to(Str)
+            }
+            sse_feed_line(st.share(), line, activity.share())
+            start = i + 1
+        } else if ch == "\r" {
+            if i + 1 < buf.len() {
+                var line = buf.slice(start, i).to(Str)
+                sse_feed_line(st.share(), line, activity.share())
+                if buf.slice(i + 1, i + 2).to(Str) == "\n" {
+                    i = i + 1
+                }
+                start = i + 1
+            } else {
+                break
+            }
+        }
+        i = i + 1
+    }
+    st.set_str("lineBuf", JsVal.of_str(buf.slice(start, buf.len()).to(Str)))
+}
+
+fn sse_emit_frame(frame JsVal, activity JsVal) JsVal {
+    if !is_nullable(activity) {
+        var _a = sse_call_0(activity, JsVal.of_undefined())
+    }
+    var data_s = sse_gp(frame.share(), "data").as_str()
+    var caught = ""
+    var raw = JsVal.of_undefined()
+    try {
+        raw = js_json_parse(data_s)
+    } catch m {
+        caught = m
+    }
+    if caught != "" {
+        return promise_reject(llm_error_create(JsVal.of_str("DeepSeek Messages SSE contains invalid JSON"), JsVal.of_str("MALFORMED_RESPONSE"), JsVal.of_undefined()))
+    }
+    var obj_caught = ""
+    var ev = JsVal.of_undefined()
+    try {
+        ev = wire_object(raw, JsVal.of_undefined())
+    } catch m {
+        obj_caught = m
+    }
+    if obj_caught != "" {
+        return promise_reject(take_thrown_val(obj_caught))
+    }
+    var ty_v = sse_gp(ev.share(), "type")
+    var fe_v = sse_gp(frame, "event")
+    var mismatch = ty_v.tag() != TAG_STR
+    if !mismatch && fe_v.tag() != TAG_UNDEFINED {
+        mismatch = fe_v.tag() != TAG_STR || fe_v.as_str() != ty_v.as_str()
+    }
+    if mismatch {
+        return promise_reject(llm_error_create(JsVal.of_str("DeepSeek Messages SSE event type mismatch"), JsVal.of_str("MALFORMED_RESPONSE"), JsVal.of_undefined()))
+    }
+    if ty_v.as_str() == "error" {
+        return promise_reject(provider_error(ev, JsVal.of_undefined(), JsVal.of_undefined()))
+    }
+    var out = JsVal.of_object()
+    out.set_str("value", ev)
+    out.set_str("done", JsVal.of_bool(false))
+    return promise_resolve(out)
+}
+
+fn sse_pop_queue(st JsVal) JsVal {
+    var q = sse_gp(st.share(), "queue")
+    var first = q.arr_get(0)
+    var rest = JsVal.of_array()
+    var i = 1
+    while i < q.arr_len() {
+        rest.arr_push(q.arr_get(i))
+        i = i + 1
+    }
+    st.set_str("queue", rest)
+    return first
+}
+
+fn sse_pump(st JsVal) JsVal {
+    var q = sse_gp(st.share(), "queue")
+    if q.arr_len() > 0 {
+        var frame = sse_pop_queue(st.share())
+        return sse_emit_frame(frame, sse_gp(st, "activity"))
+    }
+    var eof = sse_is_truthy(sse_gp(st.share(), "eof"))
+    if eof {
+        var done_res = JsVal.of_object()
+        done_res.set_str("value", JsVal.of_undefined())
+        done_res.set_str("done", JsVal.of_bool(true))
+        return promise_resolve(done_res)
+    }
+    var reader = sse_gp(st.share(), "reader")
+    var next_fn = sse_gp(reader.share(), "next")
+    if next_fn.tag() == TAG_UNDEFINED {
+        next_fn = sse_gp(reader.share(), "read")
+    }
+    var p = sse_call_0(next_fn, reader)
+    return promise_then(promise_resolve(p), sse_mk_cb("after_chunk", st), JsVal.of_undefined())
+}
+
+fn sse_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "return_self" {
+        return st
+    }
+    if op == "next" {
+        return sse_pump(st)
+    }
+    if op == "after_chunk" {
+        var step = args.get(0).share()
+        var done = sse_is_truthy(sse_gp(step.share(), "done"))
+        if done {
+            st.set_str("eof", JsVal.of_bool(true))
+            return sse_pump(st)
+        }
+        var chunk = sse_gp(step, "value")
+        var text = sse_decode_utf8_push(st.share(), chunk)
+        sse_feed_text(st.share(), text, sse_gp(st.share(), "activity"))
+        return sse_pump(st)
+    }
+    return JsVal.of_undefined()
+}
+
+type SseCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sse_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SseCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sse_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SseCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Decode complete SSE frames without treating an unterminated tail as an event (`parseSse`).
+pub fn parse_sse(body JsVal, activity JsVal) JsVal {
+    var reader = JsVal.of_undefined()
+    var get_reader = sse_gp(body.share(), "getReader")
+    if get_reader.tag() != TAG_UNDEFINED {
+        reader = sse_call_0(get_reader, body)
+    } else {
+        var iter_fn = proxy_get(body.share(), JsKey.sym(sym_async_iterator()), body.share())
+        if iter_fn.tag() != TAG_UNDEFINED {
+            reader = sse_call_0(iter_fn, body)
+        } else {
+            reader = body
+        }
+    }
+    var st = JsVal.of_object()
+    st.set_str("reader", reader)
+    st.set_str("activity", activity)
+    st.set_str("utf8Pending", JsVal.of_array())
+    st.set_str("lineBuf", JsVal.of_str(""))
+    st.set_str("hasData", JsVal.of_bool(false))
+    st.set_str("dataBuf", JsVal.of_str(""))
+    st.set_str("eventName", JsVal.of_undefined())
+    st.set_str("queue", JsVal.of_array())
+    st.set_str("eof", JsVal.of_bool(false))
+
+    var iter = JsVal.of_object()
+    iter.set_str("next", sse_mk_cb("next", st))
+    var _si = define_property(iter.share(), JsKey.sym(sym_async_iterator()), sse_mk_cb("return_self", iter.share()))
+    return iter
+}

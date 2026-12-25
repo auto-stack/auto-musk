@@ -1,0 +1,538 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` request serializer mirrored from
+// `packages/llm/llm-deepseek/src/serialize.ts`
+// (blob f08412c0e9f20deef48c164be5784b24d0f49b11) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use dsh_llm.index.llm_error_create
+use dsh_llm.index.request_image_handle_text
+use schemastery.index.js_json_parse
+use util_crypto.index.bytes_to_base64
+use replay.read_replay
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+
+fn sz_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sz_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn sz_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn sz_unsupported(kind Str) void {
+    throw_js_val(llm_error_create(JsVal.of_str("DeepSeek Messages cannot represent " + kind), JsVal.of_str("UNSUPPORTED_CONTENT"), JsVal.of_undefined()))
+}
+
+fn sz_invalid_req(msg Str) void {
+    throw_js_val(llm_error_create(JsVal.of_str(msg), JsVal.of_str("INVALID_REQUEST"), JsVal.of_undefined()))
+}
+
+fn sz_map_get(m JsVal, key Str) JsVal {
+    if is_nullable(m) {
+        return JsVal.of_undefined()
+    }
+    var gfn = sz_gp(m.share(), "get")
+    if gfn.tag() != TAG_UNDEFINED {
+        return sz_call_1(gfn, m, JsVal.of_str(key))
+    }
+    return sz_gp(m, key)
+}
+
+fn sz_tool_input(raw Str) JsVal {
+    var caught = ""
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = js_json_parse(raw)
+    } catch m {
+        caught = m
+    }
+    if caught != "" || parsed.tag() != TAG_OBJECT {
+        return JsVal.of_object()
+    }
+    return parsed
+}
+
+fn sz_find_model(connection JsVal, model_id Str) JsVal {
+    var models = sz_gp(connection, "models")
+    if models.tag() != TAG_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var i = 0
+    while i < models.arr_len() {
+        var entry = models.arr_get(i)
+        var id_v = sz_gp(entry.share(), "id")
+        if id_v.tag() == TAG_STR && id_v.as_str() == model_id {
+            return entry
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn sz_assistant(message JsVal, model Str, on_degrade JsVal) JsVal {
+    var replay = read_replay(message.share(), model, on_degrade)
+    var content = sz_gp(message, "content")
+    var out = JsVal.of_array()
+    var i = 0
+    while i < content.arr_len() {
+        var block = content.arr_get(i)
+        var ty = sz_gp(block.share(), "type").as_str()
+        if ty == "text" {
+            var txt = sz_gp(block, "text").as_str()
+            if txt.len() > 0 {
+                var tb = JsVal.of_object()
+                tb.set_str("type", JsVal.of_str("text"))
+                tb.set_str("text", JsVal.of_str(txt))
+                out.arr_push(tb)
+            }
+        } else if ty == "reasoning" {
+            var rb = JsVal.of_object()
+            rb.set_str("type", JsVal.of_str("thinking"))
+            rb.set_str("thinking", sz_gp(block, "text"))
+            if replay.tag() == TAG_ARRAY && i < replay.arr_len() {
+                var sig = sz_gp(replay.arr_get(i), "signature")
+                if sig.tag() == TAG_STR {
+                    rb.set_str("signature", sig)
+                }
+            }
+            out.arr_push(rb)
+        } else if ty == "tool-call" {
+            var ub = JsVal.of_object()
+            ub.set_str("type", JsVal.of_str("tool_use"))
+            ub.set_str("id", sz_gp(block.share(), "id"))
+            ub.set_str("name", sz_gp(block.share(), "name"))
+            ub.set_str("input", sz_tool_input(sz_gp(block, "arguments").as_str()))
+            out.arr_push(ub)
+        } else {
+            sz_unsupported("assistant content " + ty)
+            return out
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sz_input(blocks JsVal, images JsVal, access JsVal, file_ids JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < blocks.arr_len() {
+        var block = blocks.arr_get(i)
+        var ty = sz_gp(block.share(), "type").as_str()
+        if ty == "text" {
+            var txt = sz_gp(block, "text").as_str()
+            if txt.len() > 0 {
+                var tb = JsVal.of_object()
+                tb.set_str("type", JsVal.of_str("text"))
+                tb.set_str("text", JsVal.of_str(txt))
+                out.arr_push(tb)
+            }
+        } else if ty == "reasoning" || ty == "tool-call" {
+            var _skip = 0
+        } else if ty == "image" {
+            var att_ref = sz_gp(block, "attachment")
+            var att_id = sz_gp(att_ref.share(), "attachmentId").as_str()
+            var version = sz_map_get(images.share(), att_id.clone())
+            if is_nullable(version) {
+                sz_invalid_req("DeepSeek Messages request image is missing")
+                return out
+            }
+            var has_file_ids = !is_nullable(file_ids)
+            var file_id = JsVal.of_undefined()
+            if has_file_ids {
+                file_id = sz_map_get(file_ids.share(), att_id)
+                if is_nullable(file_id) {
+                    sz_invalid_req("DeepSeek Messages request file id is missing")
+                    return out
+                }
+            }
+            var acc = JsVal.of_undefined()
+            if !is_nullable(access) {
+                acc = sz_call_1(access.share(), JsVal.of_undefined(), att_ref.share())
+            }
+            var handle_b = JsVal.of_object()
+            handle_b.set_str("type", JsVal.of_str("text"))
+            handle_b.set_str("text", JsVal.of_str(request_image_handle_text(att_ref, version.share(), acc)))
+            out.arr_push(handle_b)
+
+            var img_b = JsVal.of_object()
+            img_b.set_str("type", JsVal.of_str("image"))
+            var src = JsVal.of_object()
+            if is_nullable(file_id) {
+                src.set_str("type", JsVal.of_str("base64"))
+                src.set_str("media_type", sz_gp(version.share(), "mediaType"))
+                src.set_str("data", JsVal.of_str(bytes_to_base64(sz_gp(version, "data"))))
+            } else {
+                src.set_str("type", JsVal.of_str("file"))
+                src.set_str("file_id", file_id)
+            }
+            img_b.set_str("source", src)
+            out.arr_push(img_b)
+        } else {
+            sz_unsupported("user/tool-result content " + ty)
+            return out
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sz_flush_system_updates(messages JsVal, system_updates JsVal) void {
+    if system_updates.arr_len() == 0 {
+        return
+    }
+    var n = messages.arr_len()
+    if n == 0 || sz_gp(messages.arr_get(n - 1), "role").as_str() != "user" {
+        sz_unsupported("system update without a preceding user or tool-result turn")
+        return
+    }
+    var i = 0
+    while i < system_updates.arr_len() {
+        messages.arr_push(system_updates.arr_get(i))
+        i = i + 1
+    }
+}
+
+fn sz_str_list_has(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).clone() == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn sz_str_list_remove(xs List<Str>, target Str) bool {
+    var i = 0
+    while i < xs.len() {
+        if xs.get(i).clone() == target {
+            var _r = xs.remove(i)
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+/// Serialize one complete request using already prepared image bytes (`serialize`).
+pub fn serialize(options JsVal, connection JsVal, history JsVal, images JsVal, access JsVal, on_replay_degrade JsVal, file_ids JsVal) JsVal {
+    var model_id = sz_gp(options.share(), "model").as_str()
+    var model = sz_find_model(connection.share(), model_id.clone())
+    var spu = sz_gp(model.share(), "systemPromptUpdate")
+    var in_history = spu.tag() == TAG_STR && spu.as_str() == "in-history"
+
+    var messages = JsVal.of_array()
+    var has_history_sys = false
+    var history_sys = ""
+    var system_updates = JsVal.of_array()
+
+    var hi = 0
+    while hi < history.arr_len() {
+        var msg = history.arr_get(hi)
+        var role = sz_gp(msg.share(), "role").as_str()
+        var mcontent = sz_gp(msg.share(), "content")
+        var did_continue = false
+
+        if role == "developer" {
+            var dcontent = JsVal.of_array()
+            var di = 0
+            while di < mcontent.arr_len() {
+                var blk = mcontent.arr_get(di)
+                var bty = sz_gp(blk.share(), "type").as_str()
+                if bty == "text" {
+                    var txt = sz_gp(blk, "text").as_str()
+                    if txt.len() > 0 {
+                        var db = JsVal.of_object()
+                        db.set_str("type", JsVal.of_str("text"))
+                        db.set_str("text", JsVal.of_str(txt))
+                        dcontent.arr_push(db)
+                    }
+                } else if bty == "tool-addition" {
+                    var tref = JsVal.of_object()
+                    tref.set_str("type", JsVal.of_str("tool_reference"))
+                    tref.set_str("name", sz_gp(blk, "toolName"))
+                    var db = JsVal.of_object()
+                    db.set_str("type", JsVal.of_str("tool_addition"))
+                    db.set_str("tool", tref)
+                    dcontent.arr_push(db)
+                } else if bty == "tool-removal" {
+                    var tref = JsVal.of_object()
+                    tref.set_str("type", JsVal.of_str("tool_reference"))
+                    tref.set_str("name", sz_gp(blk, "toolName"))
+                    var db = JsVal.of_object()
+                    db.set_str("type", JsVal.of_str("tool_removal"))
+                    db.set_str("tool", tref)
+                    dcontent.arr_push(db)
+                } else {
+                    sz_unsupported("developer content " + bty)
+                    return JsVal.of_undefined()
+                }
+                di = di + 1
+            }
+            if dcontent.arr_len() > 0 {
+                var su = JsVal.of_object()
+                su.set_str("role", JsVal.of_str("system"))
+                su.set_str("content", dcontent)
+                system_updates.arr_push(su)
+            }
+            did_continue = true
+        }
+
+        if !did_continue {
+            var ci = 0
+            while ci < mcontent.arr_len() {
+                var cty = sz_gp(mcontent.arr_get(ci), "type").as_str()
+                if cty == "tool-addition" || cty == "tool-removal" {
+                    sz_unsupported("tool-change blocks outside developer messages")
+                    return JsVal.of_undefined()
+                }
+                ci = ci + 1
+            }
+        }
+
+        if !did_continue && role == "system" {
+            var joined = ""
+            var si = 0
+            while si < mcontent.arr_len() {
+                var sb = mcontent.arr_get(si)
+                var sty = sz_gp(sb.share(), "type").as_str()
+                if sty != "text" {
+                    sz_unsupported("non-text system message")
+                    return JsVal.of_undefined()
+                }
+                joined = joined + sz_gp(sb, "text").as_str()
+                si = si + 1
+            }
+            if in_history && messages.arr_len() > 0 {
+                if joined.len() == 0 {
+                    sz_unsupported("empty in-history system update")
+                    return JsVal.of_undefined()
+                }
+                var sc = JsVal.of_array()
+                var stb = JsVal.of_object()
+                stb.set_str("type", JsVal.of_str("text"))
+                stb.set_str("text", JsVal.of_str(joined))
+                sc.arr_push(stb)
+                var su = JsVal.of_object()
+                su.set_str("role", JsVal.of_str("system"))
+                su.set_str("content", sc)
+                system_updates.arr_push(su)
+            } else {
+                has_history_sys = true
+                history_sys = joined
+            }
+            did_continue = true
+        }
+
+        if !did_continue {
+            var content = JsVal.of_array()
+            if role == "assistant" {
+                content = sz_assistant(msg, model_id.clone(), on_replay_degrade.share())
+            } else if role == "tool" {
+                var tr = JsVal.of_object()
+                tr.set_str("type", JsVal.of_str("tool_result"))
+                tr.set_str("tool_use_id", sz_gp(msg.share(), "toolCallId"))
+                tr.set_str("content", sz_input(mcontent, images.share(), access.share(), file_ids.share()))
+                var ie = sz_gp(msg, "isError")
+                if ie.tag() != TAG_UNDEFINED {
+                    tr.set_str("is_error", ie)
+                }
+                content.arr_push(tr)
+            } else {
+                content = sz_input(mcontent, images.share(), access.share(), file_ids.share())
+            }
+            if (role == "user" || role == "assistant") && content.arr_len() == 0 {
+                did_continue = true
+            }
+            if !did_continue {
+                if role == "assistant" {
+                    sz_flush_system_updates(messages.share(), system_updates.share())
+                    system_updates = JsVal.of_array()
+                }
+                var wire_role = role
+                if role == "tool" { wire_role = "user" }
+                var mlen = messages.arr_len()
+                if mlen > 0 && sz_gp(messages.arr_get(mlen - 1), "role").as_str() == wire_role {
+                    var prev_c = sz_gp(messages.arr_get(mlen - 1), "content")
+                    var ki = 0
+                    while ki < content.arr_len() {
+                        prev_c.arr_push(content.arr_get(ki))
+                        ki = ki + 1
+                    }
+                } else {
+                    var wm = JsVal.of_object()
+                    wm.set_str("role", JsVal.of_str(wire_role))
+                    wm.set_str("content", content)
+                    messages.arr_push(wm)
+                }
+            }
+        }
+        hi = hi + 1
+    }
+
+    sz_flush_system_updates(messages.share(), system_updates)
+
+    var pending = List<Str>.new()
+    var mi = 0
+    while mi < messages.arr_len() {
+        var wm = messages.arr_get(mi)
+        var wrole = sz_gp(wm.share(), "role").as_str()
+        var wcontent = sz_gp(wm.share(), "content")
+        if wrole == "assistant" {
+            pending = List<Str>.new()
+            var ci = 0
+            while ci < wcontent.arr_len() {
+                var cb = wcontent.arr_get(ci)
+                if sz_gp(cb.share(), "type").as_str() == "tool_use" {
+                    var cid = sz_gp(cb, "id").as_str()
+                    if sz_str_list_has(pending, cid.clone()) {
+                        sz_invalid_req("DeepSeek Messages duplicate tool call id")
+                        return JsVal.of_undefined()
+                    }
+                    pending.push(cid.move)
+                }
+                ci = ci + 1
+            }
+        } else if wrole == "user" {
+            var results = JsVal.of_array()
+            var others = JsVal.of_array()
+            var ci = 0
+            while ci < wcontent.arr_len() {
+                var cb = wcontent.arr_get(ci)
+                if sz_gp(cb.share(), "type").as_str() == "tool_result" {
+                    var tuid = sz_gp(cb.share(), "tool_use_id").as_str()
+                    if !sz_str_list_remove(pending, tuid) {
+                        sz_invalid_req("DeepSeek Messages tool result has no matching call")
+                        return JsVal.of_undefined()
+                    }
+                    results.arr_push(cb)
+                } else {
+                    others.arr_push(cb)
+                }
+                ci = ci + 1
+            }
+            if pending.len() > 0 {
+                sz_invalid_req("DeepSeek Messages tool calls need immediate results")
+                return JsVal.of_undefined()
+            }
+            var oi = 0
+            while oi < others.arr_len() {
+                results.arr_push(others.arr_get(oi))
+                oi = oi + 1
+            }
+            wm.set_str("content", results)
+        }
+        mi = mi + 1
+    }
+    if pending.len() > 0 {
+        sz_invalid_req("DeepSeek Messages history ends with unresolved tools")
+        return JsVal.of_undefined()
+    }
+
+    var defaults = sz_gp(connection.share(), "defaults")
+    var d_think = sz_gp(defaults.share(), "thinking")
+    var d_eff = sz_gp(defaults, "reasoningEffort")
+    var opt_eff = sz_gp(options.share(), "reasoningEffort")
+    var effort = "high"
+    if opt_eff.tag() != TAG_UNDEFINED {
+        effort = opt_eff.as_str()
+    } else if d_eff.tag() != TAG_UNDEFINED {
+        effort = d_eff.as_str()
+    } else if d_think.tag() == TAG_STR && d_think.as_str() == "disabled" {
+        effort = "off"
+    }
+    var think_disabled = d_think.tag() == TAG_STR && d_think.as_str() == "disabled"
+    var valid_eff = effort == "off" || effort == "low" || effort == "high" || effort == "max"
+    if !valid_eff || (think_disabled && effort != "off") {
+        throw_js_val(llm_error_create(JsVal.of_str("DeepSeek Messages does not support reasoning effort " + effort), JsVal.of_str("UNSUPPORTED_REASONING_EFFORT"), JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+
+    var opt_sys_v = sz_gp(options.share(), "system")
+    var sys_text = ""
+    if opt_sys_v.tag() == TAG_STR && opt_sys_v.as_str().len() > 0 {
+        sys_text = opt_sys_v.as_str()
+    }
+    if has_history_sys && history_sys.len() > 0 {
+        if sys_text.len() > 0 {
+            sys_text = sys_text + "\n\n"
+        }
+        sys_text = sys_text + history_sys
+    }
+
+    var max_tok_v = sz_gp(options.share(), "maxTokens")
+    if max_tok_v.tag() == TAG_UNDEFINED {
+        max_tok_v = sz_gp(model, "maxTokens")
+    }
+    if max_tok_v.tag() == TAG_UNDEFINED {
+        max_tok_v = sz_gp(connection, "maxTokens")
+    }
+
+    var thinking_obj = JsVal.of_object()
+    if effort == "off" {
+        thinking_obj.set_str("type", JsVal.of_str("disabled"))
+    } else {
+        thinking_obj.set_str("type", JsVal.of_str("enabled"))
+    }
+
+    var req = JsVal.of_object()
+    req.set_str("model", JsVal.of_str(model_id))
+    req.set_str("stream", JsVal.of_bool(true))
+    req.set_str("max_tokens", max_tok_v)
+    req.set_str("messages", messages)
+    req.set_str("thinking", thinking_obj)
+    if effort != "off" {
+        var oc = JsVal.of_object()
+        oc.set_str("effort", JsVal.of_str(effort))
+        req.set_str("output_config", oc)
+    }
+    if sys_text.len() > 0 {
+        req.set_str("system", JsVal.of_str(sys_text))
+    }
+    var temp_v = sz_gp(options.share(), "temperature")
+    if temp_v.tag() != TAG_UNDEFINED {
+        req.set_str("temperature", temp_v)
+    }
+    var stop_v = sz_gp(options.share(), "stop")
+    if stop_v.tag() != TAG_UNDEFINED {
+        req.set_str("stop_sequences", stop_v)
+    }
+    var tools_v = sz_gp(options, "tools")
+    if tools_v.tag() != TAG_UNDEFINED {
+        var wt_arr = JsVal.of_array()
+        var ti = 0
+        while ti < tools_v.arr_len() {
+            var tool = tools_v.arr_get(ti)
+            var wt = JsVal.of_object()
+            wt.set_str("name", sz_gp(tool.share(), "name"))
+            wt.set_str("description", sz_gp(tool.share(), "description"))
+            wt.set_str("input_schema", sz_gp(tool.share(), "parameters"))
+            var dl = sz_gp(tool, "deferLoading")
+            if dl.tag() == TAG_BOOL && dl.as_bool() {
+                wt.set_str("defer_loading", JsVal.of_bool(true))
+            }
+            wt_arr.arr_push(wt)
+            ti = ti + 1
+        }
+        req.set_str("tools", wt_arr)
+    }
+    return req
+}

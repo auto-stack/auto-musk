@@ -1,0 +1,547 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` stream translator mirrored from
+// `packages/llm/llm-deepseek/src/translate.ts`
+// (blob b92f5f3c212e734bf808e360a83a2865f5a5b432) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_property
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm.index.llm_error_create
+use dsh_llm.index.tool_call_id
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use replay.replay_state
+use replay.wire_object
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn tl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tl_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn tl_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+/// Decode a required string from provider JSON (`string`).
+pub fn wire_string(value JsVal) Str {
+    if value.tag() != TAG_STR {
+        throw_js_val(llm_error_create(JsVal.of_str("DeepSeek Messages expected a string field"), JsVal.of_str("MALFORMED_RESPONSE"), JsVal.of_undefined()))
+        return ""
+    }
+    return value.as_str()
+}
+
+fn tl_malformed(detail Str) void {
+    throw_js_val(llm_error_create(JsVal.of_str("DeepSeek Messages stream: " + detail), JsVal.of_str("MALFORMED_RESPONSE"), JsVal.of_undefined()))
+}
+
+fn tl_index_of(event JsVal) int {
+    var iv = tl_gp(event, "index")
+    if iv.tag() != TAG_INT || iv.as_int() < 0 {
+        tl_malformed("invalid block index")
+        return -1
+    }
+    return iv.as_int()
+}
+
+fn tl_update_usage_field(usage JsVal, fields JsVal, wire_k Str, local_k Str) void {
+    var v = tl_gp(fields, wire_k.clone())
+    if v.tag() == TAG_UNDEFINED {
+        return
+    }
+    if v.tag() != TAG_INT || v.as_int() < 0 {
+        tl_malformed("invalid " + wire_k)
+        return
+    }
+    usage.set_str(local_k, v)
+}
+
+fn tl_update_usage(usage JsVal, raw JsVal) void {
+    var fields = wire_object(raw, JsVal.of_undefined())
+    tl_update_usage_field(usage.share(), fields.share(), "input_tokens", "inputTokens")
+    tl_update_usage_field(usage.share(), fields.share(), "output_tokens", "outputTokens")
+    tl_update_usage_field(usage.share(), fields.share(), "cache_read_input_tokens", "cacheReadTokens")
+    tl_update_usage_field(usage, fields, "cache_creation_input_tokens", "cacheWriteTokens")
+}
+
+fn tl_clone_obj(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if src.tag() != TAG_OBJECT {
+        return out
+    }
+    var ks = src.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        out.set_str(k.clone(), tl_gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn tl_start_block(event JsVal, index int) JsVal {
+    var native = wire_object(tl_gp(event, "content_block"), JsVal.of_undefined())
+    var ty_v = tl_gp(native.share(), "type")
+    var ty = ""
+    if ty_v.tag() == TAG_STR { ty = ty_v.as_str() }
+    var content = JsVal.of_object()
+    var rpl = JsVal.of_object()
+    if ty == "text" {
+        content.set_str("type", JsVal.of_str("text"))
+        content.set_str("text", JsVal.of_str(wire_string(tl_gp(native, "text"))))
+        rpl.set_str("type", JsVal.of_str("text"))
+    } else if ty == "thinking" {
+        content.set_str("type", JsVal.of_str("reasoning"))
+        content.set_str("text", JsVal.of_str(wire_string(tl_gp(native.share(), "thinking"))))
+        rpl.set_str("type", JsVal.of_str("reasoning"))
+        var sig_v = tl_gp(native, "signature")
+        if sig_v.tag() != TAG_UNDEFINED {
+            rpl.set_str("signature", JsVal.of_str(wire_string(sig_v)))
+        }
+    } else if ty == "tool_use" {
+        var tid = tool_call_id(wire_string(tl_gp(native.share(), "id")))
+        var tname = wire_string(tl_gp(native.share(), "name"))
+        var tinput = js_json_stringify(wire_object(tl_gp(native, "input"), JsVal.of_undefined()))
+        if tid.len() == 0 || tname.len() == 0 {
+            tl_malformed("empty tool identity")
+            return JsVal.of_undefined()
+        }
+        content.set_str("type", JsVal.of_str("tool-call"))
+        content.set_str("id", JsVal.of_str(tid))
+        content.set_str("name", JsVal.of_str(tname))
+        content.set_str("arguments", JsVal.of_str(tinput))
+        rpl.set_str("type", JsVal.of_str("tool-call"))
+    } else {
+        throw_js_val(llm_error_create(JsVal.of_str("DeepSeek Messages does not support response block " + ty), JsVal.of_str("UNSUPPORTED_CONTENT"), JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var blk = JsVal.of_object()
+    blk.set_str("index", JsVal.of_int(index))
+    blk.set_str("content", content)
+    blk.set_str("replay", rpl)
+    blk.set_str("closed", JsVal.of_bool(false))
+    blk.set_str("json", JsVal.of_str(""))
+    return blk
+}
+
+fn tl_delta_chunk(blk JsVal, raw JsVal) JsVal {
+    var delta = wire_object(raw, JsVal.of_undefined())
+    var dty_v = tl_gp(delta.share(), "type")
+    var dty = ""
+    if dty_v.tag() == TAG_STR { dty = dty_v.as_str() }
+    var content = tl_gp(blk.share(), "content")
+    var cty = tl_gp(content.share(), "type").as_str()
+    var bidx = tl_gp(blk.share(), "index")
+    if dty == "text_delta" && cty == "text" {
+        var txt = wire_string(tl_gp(delta, "text"))
+        content.set_str("text", JsVal.of_str(tl_gp(content.share(), "text").as_str() + txt.clone()))
+        var ch = JsVal.of_object()
+        ch.set_str("type", JsVal.of_str("text-delta"))
+        ch.set_str("index", bidx)
+        ch.set_str("text", JsVal.of_str(txt))
+        return ch
+    }
+    if dty == "thinking_delta" && cty == "reasoning" {
+        var txt = wire_string(tl_gp(delta, "thinking"))
+        content.set_str("text", JsVal.of_str(tl_gp(content.share(), "text").as_str() + txt.clone()))
+        var ch = JsVal.of_object()
+        ch.set_str("type", JsVal.of_str("reasoning-delta"))
+        ch.set_str("index", bidx)
+        ch.set_str("text", JsVal.of_str(txt))
+        return ch
+    }
+    if dty == "signature_delta" && cty == "reasoning" {
+        var rpl = tl_gp(blk, "replay")
+        var prev_v = tl_gp(rpl.share(), "signature")
+        var prev = ""
+        if prev_v.tag() == TAG_STR { prev = prev_v.as_str() }
+        rpl.set_str("signature", JsVal.of_str(prev + wire_string(tl_gp(delta, "signature"))))
+        return JsVal.of_undefined()
+    }
+    if dty == "input_json_delta" && cty == "tool-call" {
+        var partial = wire_string(tl_gp(delta, "partial_json"))
+        blk.set_str("json", JsVal.of_str(tl_gp(blk.share(), "json").as_str() + partial.clone()))
+        var ch = JsVal.of_object()
+        ch.set_str("type", JsVal.of_str("tool-call-delta"))
+        ch.set_str("index", bidx)
+        ch.set_str("id", tl_gp(content, "id"))
+        ch.set_str("argumentsDelta", JsVal.of_str(partial))
+        return ch
+    }
+    tl_malformed("unsupported delta " + dty + " for " + cty)
+    return JsVal.of_undefined()
+}
+
+fn tl_refusal(details JsVal) JsVal {
+    var msg = "DeepSeek refused to answer under its content safety review"
+    if details.tag() == TAG_OBJECT {
+        var exp = tl_gp(details, "explanation")
+        if exp.tag() == TAG_STR && exp.as_str().len() > 0 {
+            msg = msg + ": " + exp.as_str()
+        }
+    }
+    return llm_error_create(JsVal.of_str(msg), JsVal.of_str("CONTENT_REFUSED"), JsVal.of_undefined())
+}
+
+fn tl_stop_reason(raw JsVal) JsVal {
+    var rs = ""
+    if raw.tag() == TAG_STR { rs = raw.as_str() }
+    var out = JsVal.of_object()
+    if rs == "end_turn" || rs == "stop_sequence" {
+        out.set_str("kind", JsVal.of_str("stop"))
+        return out
+    }
+    if rs == "tool_use" {
+        out.set_str("kind", JsVal.of_str("tool-calls"))
+        return out
+    }
+    if rs == "max_tokens" {
+        out.set_str("kind", JsVal.of_str("max-tokens"))
+        return out
+    }
+    tl_malformed("unsupported stop reason " + rs)
+    return JsVal.of_undefined()
+}
+
+fn tl_find_block(blocks JsVal, wire_idx int) JsVal {
+    var key = wire_idx.to(Str)
+    return tl_gp(blocks, key)
+}
+
+fn tl_is_content_event(ty Str) bool {
+    return ty == "content_block_start" || ty == "content_block_delta" || ty == "content_block_stop" || ty == "message_delta" || ty == "message_stop"
+}
+
+fn tl_handle_event(st JsVal, ev JsVal) void {
+    var q = tl_gp(st.share(), "queue")
+    var ty_v = tl_gp(ev.share(), "type")
+    var ty = ""
+    if ty_v.tag() == TAG_STR { ty = ty_v.as_str() }
+    var started = tl_is_truthy(tl_gp(st.share(), "started"))
+    var usage = tl_gp(st.share(), "usage")
+    var blocks = tl_gp(st.share(), "blocks")
+    var block_order = tl_gp(st.share(), "blockOrder")
+
+    if ty == "message_start" {
+        if started {
+            tl_malformed("duplicate message_start")
+            return
+        }
+        var msg = wire_object(tl_gp(ev, "message"), JsVal.of_undefined())
+        tl_update_usage(usage, tl_gp(msg, "usage"))
+        st.set_str("started", JsVal.of_bool(true))
+        return
+    }
+    if !tl_is_content_event(ty.clone()) {
+        return
+    }
+    if !started {
+        tl_malformed("event precedes message_start")
+        return
+    }
+    if ty == "content_block_start" {
+        var wire_idx = tl_index_of(ev.share())
+        var existing = tl_find_block(blocks.share(), wire_idx)
+        var reason_v = tl_gp(st.share(), "reason")
+        if existing.tag() != TAG_UNDEFINED || reason_v.tag() != TAG_UNDEFINED {
+            tl_malformed("block starts after settlement or repeats an index")
+            return
+        }
+        var blk = tl_start_block(ev, block_order.arr_len())
+        blocks.set_str(wire_idx.to(Str), blk.share())
+        block_order.arr_push(blk.share())
+        var content = tl_gp(blk.share(), "content")
+        var cty = tl_gp(content.share(), "type").as_str()
+        var bidx = tl_gp(blk, "index")
+
+        var bs = JsVal.of_object()
+        bs.set_str("type", JsVal.of_str("block-start"))
+        bs.set_str("index", bidx.share())
+        bs.set_str("blockType", JsVal.of_str(cty.clone()))
+        q.arr_push(bs)
+
+        if cty == "text" || cty == "reasoning" {
+            var txt = tl_gp(content, "text").as_str()
+            if txt.len() > 0 {
+                var dc = JsVal.of_object()
+                if cty == "text" {
+                    dc.set_str("type", JsVal.of_str("text-delta"))
+                } else {
+                    dc.set_str("type", JsVal.of_str("reasoning-delta"))
+                }
+                dc.set_str("index", bidx)
+                dc.set_str("text", JsVal.of_str(txt))
+                q.arr_push(dc)
+            }
+        } else {
+            var tc = JsVal.of_object()
+            tc.set_str("type", JsVal.of_str("tool-call-delta"))
+            tc.set_str("index", bidx)
+            tc.set_str("id", tl_gp(content.share(), "id"))
+            tc.set_str("name", tl_gp(content, "name"))
+            tc.set_str("argumentsDelta", JsVal.of_str(""))
+            q.arr_push(tc)
+        }
+        return
+    }
+    if ty == "content_block_delta" || ty == "content_block_stop" {
+        var blk = tl_find_block(blocks, tl_index_of(ev.share()))
+        if blk.tag() == TAG_UNDEFINED || tl_is_truthy(tl_gp(blk.share(), "closed")) {
+            tl_malformed("delta/stop without an open block")
+            return
+        }
+        if ty == "content_block_delta" {
+            var ch = tl_delta_chunk(blk, tl_gp(ev, "delta"))
+            if ch.tag() != TAG_UNDEFINED {
+                q.arr_push(ch)
+            }
+        } else {
+            blk.set_str("closed", JsVal.of_bool(true))
+            var content = tl_gp(blk.share(), "content")
+            if tl_gp(content.share(), "type").as_str() == "tool-call" {
+                var jstr = tl_gp(blk.share(), "json").as_str()
+                if jstr.len() > 0 {
+                    content.set_str("arguments", JsVal.of_str(jstr))
+                }
+            }
+            var be = JsVal.of_object()
+            be.set_str("type", JsVal.of_str("block-end"))
+            be.set_str("index", tl_gp(blk, "index"))
+            be.set_str("block", tl_clone_obj(content))
+            q.arr_push(be)
+        }
+        return
+    }
+    if ty == "message_delta" {
+        var delta = wire_object(tl_gp(ev.share(), "delta"), JsVal.of_undefined())
+        var sr = tl_gp(delta.share(), "stop_reason")
+        if sr.tag() == TAG_STR && sr.as_str() == "refusal" {
+            st.set_str("refused", tl_refusal(tl_gp(delta, "stop_details")))
+        } else if !is_nullable(sr) {
+            st.set_str("reason", tl_stop_reason(sr))
+        }
+        var uv = tl_gp(ev, "usage")
+        if uv.tag() != TAG_UNDEFINED {
+            tl_update_usage(usage, uv)
+        }
+        return
+    }
+    // message_stop
+    var inp_t = tl_gp(usage.share(), "inputTokens").as_int()
+    var out_t = tl_gp(usage.share(), "outputTokens").as_int()
+    var cr_v = tl_gp(usage.share(), "cacheReadTokens")
+    var cr_t = 0
+    if cr_v.tag() == TAG_INT { cr_t = cr_v.as_int() }
+    var cw_v = tl_gp(usage.share(), "cacheWriteTokens")
+    var cw_t = 0
+    if cw_v.tag() == TAG_INT { cw_t = cw_v.as_int() }
+    usage.set_str("totalTokens", JsVal.of_int(inp_t + out_t + cr_t + cw_t))
+
+    var refused_v = tl_gp(st.share(), "refused")
+    if refused_v.tag() != TAG_UNDEFINED {
+        var uc = JsVal.of_object()
+        uc.set_str("type", JsVal.of_str("usage"))
+        uc.set_str("usage", usage)
+        q.arr_push(uc)
+        st.set_str("pendingErr", refused_v)
+        st.set_str("finished", JsVal.of_bool(true))
+        return
+    }
+    var reason_v = tl_gp(st.share(), "reason")
+    var any_open = false
+    var oi = 0
+    while oi < block_order.arr_len() {
+        if !tl_is_truthy(tl_gp(block_order.arr_get(oi), "closed")) {
+            any_open = true
+        }
+        oi = oi + 1
+    }
+    if reason_v.tag() == TAG_UNDEFINED || any_open {
+        tl_malformed("message_stop without settled blocks and stop reason")
+        return
+    }
+    var rkind = tl_gp(reason_v.share(), "kind").as_str()
+    if block_order.arr_len() == 0 && rkind == "stop" {
+        throw_js_val(llm_error_create(JsVal.of_str("DeepSeek Messages returned no content"), JsVal.of_str("EMPTY_RESPONSE"), JsVal.of_undefined()))
+        return
+    }
+    if rkind != "max-tokens" {
+        var vi = 0
+        while vi < block_order.arr_len() {
+            var content = tl_gp(block_order.arr_get(vi), "content")
+            if tl_gp(content.share(), "type").as_str() == "tool-call" {
+                var args_s = tl_gp(content, "arguments").as_str()
+                var pcaught = ""
+                var parsed = JsVal.of_undefined()
+                try {
+                    parsed = js_json_parse(args_s)
+                } catch m {
+                    pcaught = m
+                }
+                if pcaught != "" {
+                    tl_malformed("tool input is invalid JSON")
+                    return
+                }
+                var _wo = wire_object(parsed, JsVal.of_undefined())
+            }
+            vi = vi + 1
+        }
+    }
+    var rpl_arr = JsVal.of_array()
+    var ri = 0
+    while ri < block_order.arr_len() {
+        rpl_arr.arr_push(tl_gp(block_order.arr_get(ri), "replay"))
+        ri = ri + 1
+    }
+    var uc = JsVal.of_object()
+    uc.set_str("type", JsVal.of_str("usage"))
+    uc.set_str("usage", usage)
+    q.arr_push(uc)
+
+    var fc = JsVal.of_object()
+    fc.set_str("type", JsVal.of_str("finish"))
+    fc.set_str("reason", reason_v)
+    fc.set_str("replayState", replay_state(tl_gp(st.share(), "model").as_str(), rpl_arr))
+    q.arr_push(fc)
+    st.set_str("finished", JsVal.of_bool(true))
+}
+
+fn tl_pop_queue(st JsVal) JsVal {
+    var q = tl_gp(st.share(), "queue")
+    var first = q.arr_get(0)
+    var rest = JsVal.of_array()
+    var i = 1
+    while i < q.arr_len() {
+        rest.arr_push(q.arr_get(i))
+        i = i + 1
+    }
+    st.set_str("queue", rest)
+    return first
+}
+
+fn tl_pump(st JsVal) JsVal {
+    var q = tl_gp(st.share(), "queue")
+    if q.arr_len() > 0 {
+        var res = JsVal.of_object()
+        res.set_str("value", tl_pop_queue(st))
+        res.set_str("done", JsVal.of_bool(false))
+        return promise_resolve(res)
+    }
+    var pending_err = tl_gp(st.share(), "pendingErr")
+    if pending_err.tag() != TAG_UNDEFINED {
+        st.set_str("pendingErr", JsVal.of_undefined())
+        return promise_reject(pending_err)
+    }
+    if tl_is_truthy(tl_gp(st.share(), "finished")) {
+        var done_res = JsVal.of_object()
+        done_res.set_str("value", JsVal.of_undefined())
+        done_res.set_str("done", JsVal.of_bool(true))
+        return promise_resolve(done_res)
+    }
+    var iter = tl_gp(st.share(), "iter")
+    var np = tl_call_0(tl_gp(iter.share(), "next"), iter)
+    return promise_then(promise_resolve(np), tl_mk_cb("after_event", st), JsVal.of_undefined())
+}
+
+fn tl_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "return_self" {
+        return st
+    }
+    if op == "next" {
+        return tl_pump(st)
+    }
+    if op == "after_event" {
+        var step = args.get(0).share()
+        if tl_is_truthy(tl_gp(step.share(), "done")) {
+            st.set_str("finished", JsVal.of_bool(true))
+            return promise_reject(llm_error_create(JsVal.of_str("DeepSeek Messages stream ended before message_stop"), JsVal.of_str("STREAM_CLOSED"), JsVal.of_undefined()))
+        }
+        var ev = tl_gp(step, "value")
+        var caught = ""
+        try {
+            tl_handle_event(st.share(), ev)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            st.set_str("finished", JsVal.of_bool(true))
+            return promise_reject(take_thrown_val(caught))
+        }
+        return tl_pump(st)
+    }
+    return JsVal.of_undefined()
+}
+
+type TlCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return tl_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TlCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn tl_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = TlCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Translate decoded SSE data into the Harness stream protocol (`translate`).
+pub fn translate(events JsVal, model Str) JsVal {
+    var iter = JsVal.of_undefined()
+    var iter_fn = proxy_get(events.share(), JsKey.sym(sym_async_iterator()), events.share())
+    if iter_fn.tag() != TAG_UNDEFINED {
+        iter = tl_call_0(iter_fn, events)
+    } else {
+        iter = events
+    }
+    var usage = JsVal.of_object()
+    usage.set_str("inputTokens", JsVal.of_int(0))
+    usage.set_str("outputTokens", JsVal.of_int(0))
+
+    var st = JsVal.of_object()
+    st.set_str("iter", iter)
+    st.set_str("model", JsVal.of_str(model))
+    st.set_str("blocks", JsVal.of_object())
+    st.set_str("blockOrder", JsVal.of_array())
+    st.set_str("usage", usage)
+    st.set_str("started", JsVal.of_bool(false))
+    st.set_str("reason", JsVal.of_undefined())
+    st.set_str("refused", JsVal.of_undefined())
+    st.set_str("pendingErr", JsVal.of_undefined())
+    st.set_str("finished", JsVal.of_bool(false))
+    st.set_str("queue", JsVal.of_array())
+
+    var out = JsVal.of_object()
+    out.set_str("next", tl_mk_cb("next", st))
+    var _si = define_property(out.share(), JsKey.sym(sym_async_iterator()), tl_mk_cb("return_self", out.share()))
+    return out
+}

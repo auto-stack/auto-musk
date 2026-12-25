@@ -1,0 +1,683 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-llm-deepseek` Part 2 (PLAN-116).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.promise_reason
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_attachment.index.attachment_id
+use dsh_llm.index.tool_call_id
+use dsh_llm_deepseek.config.resolve_adapter_options
+use dsh_llm_deepseek.messages_api.MESSAGES_FILES_BETA
+use dsh_llm_deepseek.messages_api.MESSAGES_TOOL_CHANGES_BETA
+use dsh_llm_deepseek.messages_api.messages_api_root
+use dsh_llm_deepseek.replay.read_replay
+use dsh_llm_deepseek.replay.replay_state
+use dsh_llm_deepseek.request_extensions.prepare_request_extensions
+use dsh_llm_deepseek.serialize.serialize
+use dsh_llm_deepseek.sse.parse_sse
+use dsh_llm_deepseek.translate.translate
+use dsh_llm_deepseek.transport.provider_error
+use dsh_llm_deepseek.transport.provider_error_detail
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+
+var _spec_pulses int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn str_to_utf8_bytes(s Str) List<int> {
+    var out = List<int>.new()
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp < 128 {
+            out.push(cp)
+        } else if cp < 2048 {
+            out.push(192 + (cp / 64))
+            out.push(128 + (cp % 64))
+        } else {
+            out.push(224 + (cp / 4096))
+            out.push(128 + ((cp / 64) % 64))
+            out.push(128 + (cp % 64))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn mk_byte_iter(bytes List<int>) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < bytes.len() {
+        var b = JsVal.of_array()
+        b.arr_push(JsVal.of_int(bytes.get(i)))
+        arr.arr_push(b)
+        i = i + 1
+    }
+    var st = JsVal.of_object()
+    st.set_str("chunks", arr)
+    st.set_str("idx", JsVal.of_int(0))
+    var it = JsVal.of_object()
+    it.set_str("next", mk_cb("iter_next", st))
+    return it
+}
+
+fn mk_ev_iter(events JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("chunks", events)
+    st.set_str("idx", JsVal.of_int(0))
+    var it = JsVal.of_object()
+    it.set_str("next", mk_cb("iter_next", st))
+    return it
+}
+
+fn spec_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "iter_next" {
+        var idx = gp(st.share(), "idx").as_int()
+        var chunks = gp(st.share(), "chunks")
+        var res = JsVal.of_object()
+        if idx >= chunks.arr_len() {
+            res.set_str("value", JsVal.of_undefined())
+            res.set_str("done", JsVal.of_bool(true))
+            return promise_resolve(res)
+        }
+        st.set_str("idx", JsVal.of_int(idx + 1))
+        res.set_str("value", chunks.arr_get(idx))
+        res.set_str("done", JsVal.of_bool(false))
+        return promise_resolve(res)
+    }
+    if op == "pulse" {
+        _spec_pulses = _spec_pulses + 1
+        return JsVal.of_undefined()
+    }
+    if op == "push_msg" {
+        var arr = gp(st, "arr")
+        arr.arr_push(args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "push_err_msg" {
+        var arr = gp(st, "arr")
+        arr.arr_push(gp(args.get(0).share(), "message"))
+        return JsVal.of_undefined()
+    }
+    if op == "ext_ok_prep" {
+        var fields = JsVal.of_object()
+        fields.set_str("extra", JsVal.of_int(42))
+        var o = JsVal.of_object()
+        o.set_str("fields", fields)
+        o.set_str("accept", mk_cb("ext_accept_boom", JsVal.of_object()))
+        return promise_resolve(o)
+    }
+    if op == "ext_accept_boom" {
+        return promise_reject(new_error_with_stack("acc-boom", ""))
+    }
+    if op == "ext_col_prep" {
+        var fields = JsVal.of_object()
+        fields.set_str("model", JsVal.of_str("override"))
+        var o = JsVal.of_object()
+        o.set_str("fields", fields)
+        o.set_str("accept", mk_cb("noop", JsVal.of_object()))
+        return promise_resolve(o)
+    }
+    if op == "ext_throw_prep" {
+        return promise_reject(new_error_with_stack("prep-boom", ""))
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, st: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn mk_err_raw(code Str, ty Str, msg Str) JsVal {
+    var e = JsVal.of_object()
+    if code != "" { e.set_str("code", JsVal.of_str(code)) }
+    if ty != "" { e.set_str("type", JsVal.of_str(ty)) }
+    if msg != "" { e.set_str("message", JsVal.of_str(msg)) }
+    var env = JsVal.of_object()
+    env.set_str("error", e)
+    return env
+}
+
+fn case_1_v01_transport_and_messages_api() void {
+    var id = "case_1_v01_transport_and_messages_api"
+    var f1 = JsVal.of_object()
+    f1.set_str("files_beta", JsVal.of_str(MESSAGES_FILES_BETA))
+    f1.set_str("tool_beta", JsVal.of_str(MESSAGES_TOOL_CHANGES_BETA))
+    f1.set_str("r_base", JsVal.of_str(messages_api_root("https://api.deepseek.com/anthropic")))
+    f1.set_str("r_slash", JsVal.of_str(messages_api_root("https://api.deepseek.com/anthropic/")))
+    f1.set_str("r_v1", JsVal.of_str(messages_api_root("https://gw.example/v1")))
+    f1.set_str("r_v1_slash", JsVal.of_str(messages_api_root("https://gw.example/v1/")))
+    f1.set_str("r_v2", JsVal.of_str(messages_api_root("https://gw.example/custom/v2")))
+    emit(id.clone(), 1, "messages_api_root_and_betas", f1)
+
+    var e401 = provider_error(mk_err_raw("", "", "bad token"), JsVal.of_int(401), JsVal.of_undefined())
+    var e402 = provider_error(mk_err_raw("", "", "billing"), JsVal.of_int(402), JsVal.of_undefined())
+    var hdrs = JsVal.of_object()
+    hdrs.set_str("retry-after", JsVal.of_str("2.5"))
+    hdrs.set_str("x-request-id", JsVal.of_str("req-123"))
+    var e429 = provider_error(mk_err_raw("", "", "slow down"), JsVal.of_int(429), hdrs)
+    var e_ctx = provider_error(mk_err_raw("context_length_exceeded", "", "too long"), JsVal.of_int(400), JsVal.of_undefined())
+    var e400 = provider_error(mk_err_raw("", "", "bad req"), JsVal.of_int(400), JsVal.of_undefined())
+    var e_over = provider_error(mk_err_raw("", "overloaded_error", "busy"), JsVal.of_undefined(), JsVal.of_undefined())
+    var e418 = provider_error(mk_err_raw("", "", "teapot"), JsVal.of_int(418), JsVal.of_undefined())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("detail", JsVal.of_str(provider_error_detail(mk_err_raw("c1", "t1", "m1"))))
+    f2.set_str("c_401", gp(e401, "code"))
+    f2.set_str("c_402", gp(e402, "code"))
+    f2.set_str("c_429", gp(e429.share(), "code"))
+    f2.set_str("d_429", gp(e429.share(), "providerRetryAfterMs"))
+    f2.set_str("id_429", gp(e429, "requestId"))
+    f2.set_str("c_ctx", gp(e_ctx, "code"))
+    f2.set_str("c_400", gp(e400, "code"))
+    f2.set_str("c_over", gp(e_over, "code"))
+    f2.set_str("c_418", gp(e418.share(), "code"))
+    f2.set_str("s_418", gp(e418, "status"))
+    emit(id.clone(), 2, "provider_error_classification", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_replay_and_extensions() void {
+    var id = "case_2_v02_replay_and_extensions"
+    var rb0 = JsVal.of_object(); rb0.set_str("type", JsVal.of_str("reasoning")); rb0.set_str("signature", JsVal.of_str("sig-1"))
+    var rb1 = JsVal.of_object(); rb1.set_str("type", JsVal.of_str("text"))
+    var rbs = JsVal.of_array(); rbs.arr_push(rb0); rbs.arr_push(rb1)
+    var env = replay_state("deepseek-flash", rbs)
+
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("model"))
+    src.set_str("model", JsVal.of_str("deepseek-flash"))
+    src.set_str("replayState", env)
+    var c0 = JsVal.of_object(); c0.set_str("type", JsVal.of_str("reasoning")); c0.set_str("text", JsVal.of_str("think"))
+    var c1 = JsVal.of_object(); c1.set_str("type", JsVal.of_str("text")); c1.set_str("text", JsVal.of_str("hi"))
+    var cont = JsVal.of_array(); cont.arr_push(c0); cont.arr_push(c1)
+    var msg = JsVal.of_object()
+    msg.set_str("role", JsVal.of_str("assistant"))
+    msg.set_str("source", src)
+    msg.set_str("content", cont.share())
+
+    var own = read_replay(msg.share(), "deepseek-flash", JsVal.of_undefined())
+    var cross = read_replay(msg, "deepseek-v4-pro", JsVal.of_undefined())
+
+    var reasons = JsVal.of_array()
+    var dst = JsVal.of_object(); dst.set_str("arr", reasons.share())
+    var on_deg = mk_cb("push_msg", dst)
+
+    var b1_arr = JsVal.of_array()
+    var b1_0 = JsVal.of_object(); b1_0.set_str("type", JsVal.of_str("text"))
+    b1_arr.arr_push(b1_0)
+    var bad_src1 = JsVal.of_object()
+    bad_src1.set_str("kind", JsVal.of_str("model"))
+    bad_src1.set_str("model", JsVal.of_str("deepseek-flash"))
+    bad_src1.set_str("replayState", replay_state("deepseek-flash", b1_arr))
+    var bad1 = JsVal.of_object(); bad1.set_str("role", JsVal.of_str("assistant")); bad1.set_str("source", bad_src1); bad1.set_str("content", cont.share())
+    var _r1 = read_replay(bad1, "deepseek-flash", on_deg.share())
+
+    var b2_arr = JsVal.of_array()
+    var b2_0 = JsVal.of_object(); b2_0.set_str("type", JsVal.of_str("reasoning"))
+    var b2_1 = JsVal.of_object(); b2_1.set_str("type", JsVal.of_str("text")); b2_1.set_str("signature", JsVal.of_str("bad"))
+    b2_arr.arr_push(b2_0); b2_arr.arr_push(b2_1)
+    var bad_src2 = JsVal.of_object()
+    bad_src2.set_str("kind", JsVal.of_str("model"))
+    bad_src2.set_str("model", JsVal.of_str("deepseek-flash"))
+    bad_src2.set_str("replayState", replay_state("deepseek-flash", b2_arr))
+    var bad2 = JsVal.of_object(); bad2.set_str("role", JsVal.of_str("assistant")); bad2.set_str("source", bad_src2); bad2.set_str("content", cont)
+    var _r2 = read_replay(bad2, "deepseek-flash", on_deg)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("own_len", JsVal.of_int(own.arr_len()))
+    f1.set_str("own_sig", gp(own.arr_get(0), "signature"))
+    f1.set_str("cross_undef", JsVal.of_bool(cross.tag() == TAG_UNDEFINED))
+    f1.set_str("degrade_reasons", reasons)
+    emit(id.clone(), 1, "replay_validation", f1)
+
+    var unacc = JsVal.of_array()
+    var ust = JsVal.of_object(); ust.set_str("arr", unacc.share())
+    var body = JsVal.of_object(); body.set_str("model", JsVal.of_str("deepseek-flash"))
+    var opts = JsVal.of_object(); opts.set_str("purpose", JsVal.of_str("chat"))
+    var p_ok = prepare_request_extensions(body.share(), opts.share(), mk_cb("ext_ok_prep", JsVal.of_object()), JsVal.of_undefined(), mk_cb("push_err_msg", ust))
+    drain_microtasks()
+    var ok_ext = promise_value(p_ok)
+    var _pa = call_0(gp(ok_ext.share(), "accept"), ok_ext.share())
+    drain_microtasks()
+
+    var p_col = prepare_request_extensions(body.share(), opts.share(), mk_cb("ext_col_prep", JsVal.of_object()), JsVal.of_undefined(), JsVal.of_undefined())
+    drain_microtasks()
+    var col_code = gp(promise_reason(p_col), "code")
+
+    var p_prep = prepare_request_extensions(body, opts, mk_cb("ext_throw_prep", JsVal.of_object()), JsVal.of_undefined(), JsVal.of_undefined())
+    drain_microtasks()
+    var prep_code = gp(promise_reason(p_prep), "code")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("payload", gp(ok_ext, "payload"))
+    f2.set_str("unacc", unacc)
+    f2.set_str("col_code", col_code)
+    f2.set_str("prep_code", prep_code)
+    emit(id.clone(), 2, "request_extensions", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn mk_text_block(txt Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(txt))
+    return b
+}
+
+fn map_types(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(gp(arr.arr_get(i), "type"))
+        i = i + 1
+    }
+    return out
+}
+
+fn case_3_v03_serialize_turns_and_validation() void {
+    var id = "case_3_v03_serialize_turns_and_validation"
+    var conn = resolve_adapter_options(JsVal.of_object(), JsVal.of_undefined())
+
+    var h = JsVal.of_array()
+    var m0_c = JsVal.of_array(); m0_c.arr_push(mk_text_block("base-sys"))
+    var m0 = JsVal.of_object(); m0.set_str("role", JsVal.of_str("system")); m0.set_str("content", m0_c)
+    h.arr_push(m0)
+
+    var m1_c = JsVal.of_array(); m1_c.arr_push(mk_text_block("hello"))
+    var m1 = JsVal.of_object(); m1.set_str("role", JsVal.of_str("user")); m1.set_str("content", m1_c)
+    h.arr_push(m1)
+
+    var da = JsVal.of_object(); da.set_str("type", JsVal.of_str("tool-addition")); da.set_str("toolName", JsVal.of_str("search"))
+    var dr = JsVal.of_object(); dr.set_str("type", JsVal.of_str("tool-removal")); dr.set_str("toolName", JsVal.of_str("old"))
+    var m2_c = JsVal.of_array(); m2_c.arr_push(da); m2_c.arr_push(dr)
+    var m2 = JsVal.of_object(); m2.set_str("role", JsVal.of_str("developer")); m2.set_str("content", m2_c)
+    h.arr_push(m2)
+
+    var rbs = JsVal.of_array()
+    var r0 = JsVal.of_object(); r0.set_str("type", JsVal.of_str("reasoning")); r0.set_str("signature", JsVal.of_str("s9"))
+    var r1 = JsVal.of_object(); r1.set_str("type", JsVal.of_str("text"))
+    var r2 = JsVal.of_object(); r2.set_str("type", JsVal.of_str("tool-call"))
+    rbs.arr_push(r0); rbs.arr_push(r1); rbs.arr_push(r2)
+    var asrc = JsVal.of_object()
+    asrc.set_str("kind", JsVal.of_str("model"))
+    asrc.set_str("model", JsVal.of_str("deepseek-flash"))
+    asrc.set_str("replayState", replay_state("deepseek-flash", rbs))
+    var ac0 = JsVal.of_object(); ac0.set_str("type", JsVal.of_str("reasoning")); ac0.set_str("text", JsVal.of_str("plan"))
+    var ac1 = mk_text_block("")
+    var ac2 = JsVal.of_object()
+    ac2.set_str("type", JsVal.of_str("tool-call"))
+    ac2.set_str("id", JsVal.of_str(tool_call_id("c1")))
+    ac2.set_str("name", JsVal.of_str("search"))
+    ac2.set_str("arguments", JsVal.of_str("{bad"))
+    var m3_c = JsVal.of_array(); m3_c.arr_push(ac0); m3_c.arr_push(ac1); m3_c.arr_push(ac2)
+    var m3 = JsVal.of_object(); m3.set_str("role", JsVal.of_str("assistant")); m3.set_str("source", asrc); m3.set_str("content", m3_c)
+    h.arr_push(m3)
+
+    var m4_c = JsVal.of_array(); m4_c.arr_push(mk_text_block("fail"))
+    var m4 = JsVal.of_object()
+    m4.set_str("role", JsVal.of_str("tool"))
+    m4.set_str("toolCallId", JsVal.of_str(tool_call_id("c1")))
+    m4.set_str("isError", JsVal.of_bool(true))
+    m4.set_str("content", m4_c)
+    h.arr_push(m4)
+
+    var m5_c = JsVal.of_array(); m5_c.arr_push(mk_text_block("next"))
+    var m5 = JsVal.of_object(); m5.set_str("role", JsVal.of_str("user")); m5.set_str("content", m5_c)
+    h.arr_push(m5)
+
+    var tool = JsVal.of_object()
+    tool.set_str("name", JsVal.of_str("search"))
+    tool.set_str("description", JsVal.of_str("s"))
+    var tparams = JsVal.of_object(); tparams.set_str("type", JsVal.of_str("object"))
+    tool.set_str("parameters", tparams)
+    tool.set_str("deferLoading", JsVal.of_bool(true))
+    var tools = JsVal.of_array(); tools.arr_push(tool)
+    var stops = JsVal.of_array(); stops.arr_push(JsVal.of_str("END"))
+
+    var opts = JsVal.of_object()
+    opts.set_str("model", JsVal.of_str("deepseek-flash"))
+    opts.set_str("system", JsVal.of_str("top-sys"))
+    opts.set_str("temperature", JsVal.of_float(0.5d))
+    opts.set_str("stop", stops)
+    opts.set_str("tools", tools)
+
+    var wire = serialize(opts, conn.share(), h, JsVal.of_object(), JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined())
+    var msgs = gp(wire.share(), "messages")
+    var roles = JsVal.of_array()
+    var ri = 0
+    while ri < msgs.arr_len() {
+        roles.arr_push(gp(msgs.arr_get(ri), "role"))
+        ri = ri + 1
+    }
+    var wm1 = gp(msgs.arr_get(1), "content")
+    var wm2 = gp(msgs.arr_get(2), "content")
+    var wm3 = gp(msgs.arr_get(3), "content")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("system", gp(wire.share(), "system"))
+    f1.set_str("roles", roles)
+    f1.set_str("msg1_types", map_types(wm1))
+    f1.set_str("msg2_types", map_types(wm2.share()))
+    f1.set_str("msg2_sig", gp(wm2.arr_get(0), "signature"))
+    f1.set_str("msg2_input", gp(wm2.arr_get(1), "input"))
+    f1.set_str("msg3_types", map_types(wm3))
+    f1.set_str("defer", gp(gp(wire.share(), "tools").arr_get(0), "defer_loading"))
+    f1.set_str("effort", gp(gp(wire.share(), "output_config"), "effort"))
+    f1.set_str("stop", gp(wire, "stop_sequences"))
+    emit(id.clone(), 1, "serialize_full_conversation", f1)
+
+    var aid = attachment_id("sha256:img00001")
+    var img_ref = JsVal.of_object()
+    img_ref.set_str("attachmentId", JsVal.of_str(aid.clone()))
+    img_ref.set_str("mediaType", JsVal.of_str("image/png"))
+    img_ref.set_str("bytes", JsVal.of_int(4))
+    img_ref.set_str("width", JsVal.of_int(1))
+    img_ref.set_str("height", JsVal.of_int(1))
+
+    var raw_bs = JsVal.of_array()
+    raw_bs.arr_push(JsVal.of_int(1)); raw_bs.arr_push(JsVal.of_int(2)); raw_bs.arr_push(JsVal.of_int(3)); raw_bs.arr_push(JsVal.of_int(255))
+    var req_img = JsVal.of_object()
+    req_img.set_str("variantId", JsVal.of_str("sha256:v1"))
+    req_img.set_str("attachment", img_ref.share())
+    req_img.set_str("data", raw_bs)
+    req_img.set_str("mediaType", JsVal.of_str("image/png"))
+    req_img.set_str("bytes", JsVal.of_int(4))
+    req_img.set_str("width", JsVal.of_int(1))
+    req_img.set_str("height", JsVal.of_int(1))
+    var img_map = JsVal.of_object(); img_map.set_str(aid.clone(), req_img)
+    var file_map = JsVal.of_object(); file_map.set_str(aid, JsVal.of_str("file-abc"))
+
+    var u_ib = JsVal.of_object(); u_ib.set_str("type", JsVal.of_str("image")); u_ib.set_str("attachment", img_ref)
+    var u_c = JsVal.of_array(); u_c.arr_push(u_ib)
+    var u_m = JsVal.of_object(); u_m.set_str("role", JsVal.of_str("user")); u_m.set_str("content", u_c)
+    var u_h = JsVal.of_array(); u_h.arr_push(u_m)
+
+    var o_img = JsVal.of_object(); o_img.set_str("model", JsVal.of_str("deepseek-flash"))
+    var w_in = serialize(o_img.share(), conn.share(), u_h.share(), img_map.share(), JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined())
+    var w_fl = serialize(o_img, conn.share(), u_h, img_map, JsVal.of_undefined(), JsVal.of_undefined(), file_map)
+    var in_src = gp(gp(gp(w_in, "messages").arr_get(0), "content").arr_get(1), "source")
+    var fl_src = gp(gp(gp(w_fl, "messages").arr_get(0), "content").arr_get(1), "source")
+
+    var dis_cfg = JsVal.of_object(); dis_cfg.set_str("thinking", JsVal.of_str("disabled")); dis_cfg.set_str("reasoningEffort", JsVal.of_str("off"))
+    var dis_conn = resolve_adapter_options(dis_cfg, JsVal.of_undefined())
+    var eff_err = ""
+    try {
+        var oe = JsVal.of_object(); oe.set_str("model", JsVal.of_str("deepseek-flash")); oe.set_str("reasoningEffort", JsVal.of_str("high"))
+        var _x = serialize(oe, dis_conn, JsVal.of_array(), JsVal.of_object(), JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined())
+    } catch m {
+        eff_err = gp(take_thrown_val(m), "code").as_str()
+    }
+
+    var dup_err = ""
+    try {
+        var d0 = JsVal.of_object(); d0.set_str("type", JsVal.of_str("tool-call")); d0.set_str("id", JsVal.of_str("d")); d0.set_str("name", JsVal.of_str("a")); d0.set_str("arguments", JsVal.of_str("{}"))
+        var d1 = JsVal.of_object(); d1.set_str("type", JsVal.of_str("tool-call")); d1.set_str("id", JsVal.of_str("d")); d1.set_str("name", JsVal.of_str("b")); d1.set_str("arguments", JsVal.of_str("{}"))
+        var dc = JsVal.of_array(); dc.arr_push(d0); dc.arr_push(d1)
+        var ds = JsVal.of_object(); ds.set_str("kind", JsVal.of_str("model")); ds.set_str("model", JsVal.of_str("deepseek-flash"))
+        var dm = JsVal.of_object(); dm.set_str("role", JsVal.of_str("assistant")); dm.set_str("source", ds); dm.set_str("content", dc)
+        var dh = JsVal.of_array(); dh.arr_push(dm)
+        var od = JsVal.of_object(); od.set_str("model", JsVal.of_str("deepseek-flash"))
+        var _x = serialize(od, conn.share(), dh, JsVal.of_object(), JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined())
+    } catch m {
+        dup_err = gp(take_thrown_val(m), "code").as_str()
+    }
+
+    var unres_err = ""
+    try {
+        var u0 = JsVal.of_object(); u0.set_str("type", JsVal.of_str("tool-call")); u0.set_str("id", JsVal.of_str("u")); u0.set_str("name", JsVal.of_str("a")); u0.set_str("arguments", JsVal.of_str("{}"))
+        var uc = JsVal.of_array(); uc.arr_push(u0)
+        var us = JsVal.of_object(); us.set_str("kind", JsVal.of_str("model")); us.set_str("model", JsVal.of_str("deepseek-flash"))
+        var um = JsVal.of_object(); um.set_str("role", JsVal.of_str("assistant")); um.set_str("source", us); um.set_str("content", uc)
+        var uh = JsVal.of_array(); uh.arr_push(um)
+        var ou = JsVal.of_object(); ou.set_str("model", JsVal.of_str("deepseek-flash"))
+        var _x = serialize(ou, conn, uh, JsVal.of_object(), JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined())
+    } catch m {
+        unres_err = gp(take_thrown_val(m), "code").as_str()
+    }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("inline_type", gp(in_src.share(), "type"))
+    f2.set_str("inline_data", gp(in_src, "data"))
+    f2.set_str("file_type", gp(fl_src.share(), "type"))
+    f2.set_str("file_id", gp(fl_src, "file_id"))
+    f2.set_str("eff_err", JsVal.of_str(eff_err))
+    f2.set_str("dup_err", JsVal.of_str(dup_err))
+    f2.set_str("unres_err", JsVal.of_str(unres_err))
+    emit(id.clone(), 2, "serialize_images_and_errors", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn drain_sse_err(raw Str) Str {
+    var it = parse_sse(mk_byte_iter(str_to_utf8_bytes(raw)), JsVal.of_undefined())
+    var p = call_0(gp(it.share(), "next"), it)
+    drain_microtasks()
+    return gp(promise_reason(p), "code").as_str()
+}
+
+fn drain_tr_err(events JsVal) Str {
+    var it = translate(mk_ev_iter(events), "deepseek-flash")
+    var guard = 0
+    while guard < 16 {
+        var p = call_0(gp(it.share(), "next"), it.share())
+        drain_microtasks()
+        if promise_state(p.share()) == 2 {
+            return gp(promise_reason(p), "code").as_str()
+        }
+        var is_done = gp(promise_value(p), "done").as_bool()
+        if is_done {
+            return ""
+        }
+        guard = guard + 1
+    }
+    return ""
+}
+
+fn case_4_v04_sse_and_translate_stream() void {
+    var id = "case_4_v04_sse_and_translate_stream"
+    _spec_pulses = 0
+    var raw = ": ping\n\ndata: {\"type\":\"message_start\",\"text\":\"你好\"}\n\ndata: {\"type\":\"trailing"
+    var it = parse_sse(mk_byte_iter(str_to_utf8_bytes(raw)), mk_cb("pulse", JsVal.of_object()))
+    var evs = JsVal.of_array()
+    var guard = 0
+    while guard < 16 {
+        var p = call_0(gp(it.share(), "next"), it.share())
+        drain_microtasks()
+        var step = promise_value(p)
+        var is_done = gp(step.share(), "done").as_bool()
+        if is_done { break }
+        evs.arr_push(gp(step, "value"))
+        guard = guard + 1
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("pulses", JsVal.of_int(_spec_pulses))
+    f1.set_str("ev_count", JsVal.of_int(evs.arr_len()))
+    f1.set_str("ev_text", gp(evs.arr_get(0), "text"))
+    f1.set_str("bad_json_code", JsVal.of_str(drain_sse_err("data: not-json\n\n")))
+    f1.set_str("mismatch_code", JsVal.of_str(drain_sse_err("event: ping\ndata: {\"type\":\"other\"}\n\n")))
+    f1.set_str("in_band_code", JsVal.of_str(drain_sse_err("data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n")))
+    emit(id.clone(), 1, "parse_sse_framing", f1)
+
+    // ok stream
+    var ok_evs = JsVal.of_array()
+    var u0 = JsVal.of_object(); u0.set_str("input_tokens", JsVal.of_int(10)); u0.set_str("output_tokens", JsVal.of_int(0)); u0.set_str("cache_read_input_tokens", JsVal.of_int(2))
+    var msg0 = JsVal.of_object(); msg0.set_str("usage", u0)
+    var ev0 = JsVal.of_object(); ev0.set_str("type", JsVal.of_str("message_start")); ev0.set_str("message", msg0)
+    ok_evs.arr_push(ev0)
+
+    var evp = JsVal.of_object(); evp.set_str("type", JsVal.of_str("ping"))
+    ok_evs.arr_push(evp)
+
+    var cb0 = JsVal.of_object(); cb0.set_str("type", JsVal.of_str("thinking")); cb0.set_str("thinking", JsVal.of_str("hmm"))
+    var ev1 = JsVal.of_object(); ev1.set_str("type", JsVal.of_str("content_block_start")); ev1.set_str("index", JsVal.of_int(0)); ev1.set_str("content_block", cb0)
+    ok_evs.arr_push(ev1)
+
+    var d0 = JsVal.of_object(); d0.set_str("type", JsVal.of_str("signature_delta")); d0.set_str("signature", JsVal.of_str("sigA"))
+    var ev2 = JsVal.of_object(); ev2.set_str("type", JsVal.of_str("content_block_delta")); ev2.set_str("index", JsVal.of_int(0)); ev2.set_str("delta", d0)
+    ok_evs.arr_push(ev2)
+
+    var ev3 = JsVal.of_object(); ev3.set_str("type", JsVal.of_str("content_block_stop")); ev3.set_str("index", JsVal.of_int(0))
+    ok_evs.arr_push(ev3)
+
+    var cb1 = JsVal.of_object(); cb1.set_str("type", JsVal.of_str("tool_use")); cb1.set_str("id", JsVal.of_str("tc1")); cb1.set_str("name", JsVal.of_str("fn")); cb1.set_str("input", JsVal.of_object())
+    var ev4 = JsVal.of_object(); ev4.set_str("type", JsVal.of_str("content_block_start")); ev4.set_str("index", JsVal.of_int(1)); ev4.set_str("content_block", cb1)
+    ok_evs.arr_push(ev4)
+
+    var d1 = JsVal.of_object(); d1.set_str("type", JsVal.of_str("input_json_delta")); d1.set_str("partial_json", JsVal.of_str("{\"a\":1}"))
+    var ev5 = JsVal.of_object(); ev5.set_str("type", JsVal.of_str("content_block_delta")); ev5.set_str("index", JsVal.of_int(1)); ev5.set_str("delta", d1)
+    ok_evs.arr_push(ev5)
+
+    var ev6 = JsVal.of_object(); ev6.set_str("type", JsVal.of_str("content_block_stop")); ev6.set_str("index", JsVal.of_int(1))
+    ok_evs.arr_push(ev6)
+
+    var md = JsVal.of_object(); md.set_str("stop_reason", JsVal.of_str("tool_use"))
+    var u1 = JsVal.of_object(); u1.set_str("output_tokens", JsVal.of_int(5))
+    var ev7 = JsVal.of_object(); ev7.set_str("type", JsVal.of_str("message_delta")); ev7.set_str("delta", md); ev7.set_str("usage", u1)
+    ok_evs.arr_push(ev7)
+
+    var ev8 = JsVal.of_object(); ev8.set_str("type", JsVal.of_str("message_stop"))
+    ok_evs.arr_push(ev8)
+
+    var tit = translate(mk_ev_iter(ok_evs), "deepseek-flash")
+    var chunk_types = JsVal.of_array()
+    var total_tokens = 0
+    var finish_reason = ""
+    var replay_sig = ""
+    var tg = 0
+    while tg < 20 {
+        var p = call_0(gp(tit.share(), "next"), tit.share())
+        drain_microtasks()
+        var step = promise_value(p)
+        var is_done = gp(step.share(), "done").as_bool()
+        if is_done { break }
+        var ch = gp(step, "value")
+        var ct = gp(ch.share(), "type").as_str()
+        chunk_types.arr_push(JsVal.of_str(ct.clone()))
+        if ct == "usage" {
+            total_tokens = gp(gp(ch, "usage"), "totalTokens").as_int()
+        } else if ct == "finish" {
+            finish_reason = gp(gp(ch.share(), "reason"), "kind").as_str()
+            replay_sig = gp(gp(gp(ch, "replayState"), "blocks").arr_get(0), "signature").as_str()
+        }
+        tg = tg + 1
+    }
+
+    // refusal stream
+    var ref_evs = JsVal.of_array()
+    var ru = JsVal.of_object(); ru.set_str("input_tokens", JsVal.of_int(3)); ru.set_str("output_tokens", JsVal.of_int(1))
+    var rm = JsVal.of_object(); rm.set_str("usage", ru)
+    var re0 = JsVal.of_object(); re0.set_str("type", JsVal.of_str("message_start")); re0.set_str("message", rm)
+    var sd = JsVal.of_object(); sd.set_str("explanation", JsVal.of_str("blocked"))
+    var rmd = JsVal.of_object(); rmd.set_str("stop_reason", JsVal.of_str("refusal")); rmd.set_str("stop_details", sd)
+    var re1 = JsVal.of_object(); re1.set_str("type", JsVal.of_str("message_delta")); re1.set_str("delta", rmd)
+    var re2 = JsVal.of_object(); re2.set_str("type", JsVal.of_str("message_stop"))
+    ref_evs.arr_push(re0); ref_evs.arr_push(re1); ref_evs.arr_push(re2)
+    var rit = translate(mk_ev_iter(ref_evs), "deepseek-flash")
+    var ref_saw_usage = false
+    var ref_code = ""
+    var rg = 0
+    while rg < 8 {
+        var p = call_0(gp(rit.share(), "next"), rit.share())
+        drain_microtasks()
+        if promise_state(p.share()) == 2 {
+            ref_code = gp(promise_reason(p), "code").as_str()
+            break
+        }
+        var step = promise_value(p)
+        var is_done = gp(step.share(), "done").as_bool()
+        if is_done { break }
+        if gp(gp(step, "value"), "type").as_str() == "usage" { ref_saw_usage = true }
+        rg = rg + 1
+    }
+
+    // empty stream
+    var emp_evs = JsVal.of_array()
+    var eu = JsVal.of_object(); eu.set_str("input_tokens", JsVal.of_int(1)); eu.set_str("output_tokens", JsVal.of_int(0))
+    var em = JsVal.of_object(); em.set_str("usage", eu)
+    var ee0 = JsVal.of_object(); ee0.set_str("type", JsVal.of_str("message_start")); ee0.set_str("message", em)
+    var emd = JsVal.of_object(); emd.set_str("stop_reason", JsVal.of_str("end_turn"))
+    var ee1 = JsVal.of_object(); ee1.set_str("type", JsVal.of_str("message_delta")); ee1.set_str("delta", emd)
+    var ee2 = JsVal.of_object(); ee2.set_str("type", JsVal.of_str("message_stop"))
+    emp_evs.arr_push(ee0); emp_evs.arr_push(ee1); emp_evs.arr_push(ee2)
+
+    // eof stream
+    var eof_evs = JsVal.of_array()
+    var fu = JsVal.of_object(); fu.set_str("input_tokens", JsVal.of_int(1)); fu.set_str("output_tokens", JsVal.of_int(0))
+    var fm = JsVal.of_object(); fm.set_str("usage", fu)
+    var fe0 = JsVal.of_object(); fe0.set_str("type", JsVal.of_str("message_start")); fe0.set_str("message", fm)
+    eof_evs.arr_push(fe0)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("chunk_types", chunk_types)
+    f2.set_str("total_tokens", JsVal.of_int(total_tokens))
+    f2.set_str("finish_reason", JsVal.of_str(finish_reason))
+    f2.set_str("replay_sig", JsVal.of_str(replay_sig))
+    f2.set_str("ref_saw_usage", JsVal.of_bool(ref_saw_usage))
+    f2.set_str("ref_code", JsVal.of_str(ref_code))
+    f2.set_str("empty_code", JsVal.of_str(drain_tr_err(emp_evs)))
+    f2.set_str("eof_code", JsVal.of_str(drain_tr_err(eof_evs)))
+    emit(id.clone(), 2, "translate_stream_events", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_transport_and_messages_api()
+    case_2_v02_replay_and_extensions()
+    case_3_v03_serialize_turns_and_validation()
+    case_4_v04_sse_and_translate_stream()
+    print("ALL_SPEC_PASS|4")
+}

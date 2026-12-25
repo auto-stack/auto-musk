@@ -1,0 +1,187 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` error normalization mirrored from
+// `packages/llm/llm-deepseek/src/transport.ts`
+// (blob 9ff4eef57774083ce61f60b00a5aa9e43d042f6b) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `Retry-After` HTTP-date fallback uses a pure-Auto parser stub (numeric seconds are parsed
+// exactly; RFC 7231 date strings return NaN unless pre-computed, documented in `transport.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use dsh_llm.index.is_context_window_exceeded_error
+use dsh_llm.index.is_quota_exceeded_error
+use dsh_llm.index.llm_error_create
+use dsh_llm.index.provider_request_id
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+fn tr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tr_get_header(headers JsVal, name Str) JsVal {
+    if is_nullable(headers) {
+        return JsVal.of_undefined()
+    }
+    var gfn = tr_gp(headers.share(), "get")
+    if gfn.tag() != TAG_UNDEFINED {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(name))
+        return proxy_apply(gfn, headers, a)
+    }
+    return tr_gp(headers, name)
+}
+
+fn tr_parse_retry_after_ms(raw Str) f64 {
+    if raw.len() == 0 {
+        return -1.0d
+    }
+    var seen_dot = false
+    var seen_digit = false
+    var int_part = 0.0d
+    var frac_part = 0.0d
+    var frac_div = 1.0d
+    var i = 0
+    while i < raw.len() {
+        var cp = raw.char_at(i).to_codepoint()
+        if cp >= 48 && cp <= 57 {
+            seen_digit = true
+            var d = (cp - 48).to(f64)
+            if !seen_dot {
+                int_part = int_part * 10.0d + d
+            } else {
+                frac_div = frac_div * 10.0d
+                frac_part = frac_part + d / frac_div
+            }
+        } else if cp == 46 && !seen_dot && seen_digit {
+            seen_dot = true
+        } else {
+            return -1.0d
+        }
+        i = i + 1
+    }
+    if !seen_digit || (seen_dot && frac_div == 1.0d) {
+        return -1.0d
+    }
+    return (int_part + frac_part) * 1000.0d
+}
+
+/// Read only provider error fields used by bounded Files recovery (`providerErrorDetail`).
+pub fn provider_error_detail(raw JsVal) Str {
+    if raw.tag() != TAG_OBJECT {
+        return ""
+    }
+    var err_obj = tr_gp(raw, "error")
+    if err_obj.tag() != TAG_OBJECT {
+        return ""
+    }
+    var out = ""
+    var code_v = tr_gp(err_obj.share(), "code")
+    if code_v.tag() == TAG_STR {
+        out = code_v.as_str()
+    }
+    var type_v = tr_gp(err_obj.share(), "type")
+    if type_v.tag() == TAG_STR {
+        if out.len() > 0 { out = out + " " }
+        out = out + type_v.as_str()
+    }
+    var msg_v = tr_gp(err_obj, "message")
+    if msg_v.tag() == TAG_STR {
+        if out.len() > 0 { out = out + " " }
+        out = out + msg_v.as_str()
+    }
+    return out
+}
+
+/// Classify a provider error without trusting arbitrary response fields (`providerError`).
+pub fn provider_error(raw JsVal, status JsVal, headers JsVal) JsVal {
+    var envelope = JsVal.of_object()
+    if raw.tag() == TAG_OBJECT {
+        envelope = raw
+    }
+    var err_obj = tr_gp(envelope, "error")
+    if err_obj.tag() != TAG_OBJECT {
+        err_obj = JsVal.of_object()
+    }
+
+    var has_status = status.tag() == TAG_INT
+    var status_i = 0
+    if has_status {
+        status_i = status.as_int()
+    }
+
+    var msg_v = tr_gp(err_obj.share(), "message")
+    var message = ""
+    if msg_v.tag() == TAG_STR {
+        message = msg_v.as_str()
+    } else if has_status {
+        message = "DeepSeek Messages request failed (" + status_i.to(Str) + ")"
+    } else {
+        message = "DeepSeek Messages request failed (stream error)"
+    }
+
+    var type_v = tr_gp(err_obj.share(), "type")
+    var err_type = ""
+    if type_v.tag() == TAG_STR {
+        err_type = type_v.as_str()
+    }
+    var code_v = tr_gp(err_obj, "code")
+    var err_code_s = ""
+    if code_v.tag() == TAG_STR {
+        err_code_s = code_v.as_str()
+    }
+    var detail = err_type.clone() + " " + err_code_s + " " + message.clone()
+
+    var out_code = "SERVER"
+    if (has_status && (status_i == 401 || status_i == 403)) || err_type == "authentication_error" || err_type == "permission_error" {
+        out_code = "AUTH"
+    } else if is_quota_exceeded_error(detail.clone()) || (has_status && status_i == 402) {
+        out_code = "QUOTA"
+    } else if (has_status && status_i == 429) || err_type == "rate_limit_error" {
+        out_code = "RATE_LIMIT"
+    } else if is_context_window_exceeded_error(detail) {
+        out_code = "CONTEXT_WINDOW_EXCEEDED"
+    } else if (has_status && (status_i == 400 || status_i == 413)) || err_type == "invalid_request_error" {
+        out_code = "INVALID_REQUEST"
+    } else if (has_status && status_i >= 500) || err_type == "api_error" || err_type == "overloaded_error" {
+        out_code = "SERVER"
+    } else if !has_status {
+        out_code = "SERVER"
+    } else {
+        out_code = "HTTP_" + status_i.to(Str)
+    }
+
+    var opts = JsVal.of_object()
+    if has_status {
+        opts.set_str("status", JsVal.of_int(status_i))
+    }
+
+    var req_id_v = tr_get_header(headers.share(), "request-id")
+    if is_nullable(req_id_v) {
+        req_id_v = tr_get_header(headers.share(), "x-request-id")
+    }
+    if is_nullable(req_id_v) {
+        req_id_v = tr_get_header(headers.share(), "x-deepseek-request-id")
+    }
+    if req_id_v.tag() == TAG_STR && req_id_v.as_str().len() > 0 {
+        opts.set_str("requestId", JsVal.of_str(provider_request_id(req_id_v.as_str())))
+    }
+
+    var retry_v = tr_get_header(headers, "retry-after")
+    if retry_v.tag() == TAG_STR {
+        var delay = tr_parse_retry_after_ms(retry_v.as_str())
+        if delay > 0.0d {
+            opts.set_str("providerRetryAfterMs", JsVal.of_float(delay))
+        }
+    }
+
+    return llm_error_create(JsVal.of_str(message), JsVal.of_str(out_code), opts)
+}
