@@ -73,6 +73,7 @@ class PlanSpec:
     required_trace_keys: tuple[str, ...] = ("op",)
     extra_upstream_specs: tuple[str, ...] = ()
     vitest_exclude_names: tuple[str, ...] = ()
+    vitest_extra_args: tuple[str, ...] = ()
     auto_rt_budget: int | None = None
 
 
@@ -6390,8 +6391,12 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("dsh_timeout", "packages/util/timeout"),
             ("util_values", "packages/util/values"),
             ("util_crypto", "packages/util/crypto"),
+            ("atomic_write", "packages/util/atomic-write"),
             ("dsh_typert_protocol", "packages/typert/protocol"),
             ("dsh_llm", "packages/llm/llm"),
+            ("dsh_credentials", "packages/credentials/credentials"),
+            ("dsh_authorization", "packages/credentials/authorization"),
+            ("dsh_host_webserver", "packages/host/webserver"),
             ("dsh_deepseek_account", "packages/credentials/deepseek-account"),
         ),
         forbidden_tokens=("use.rs", "extern \"C\"", "prop_own_value"),
@@ -6422,6 +6427,77 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_2_protocol_requests_errors_and_limits", (1, 2)),
             ("case_3_details_and_notifications", (1, 2)),
             ("case_4_account_tasks_and_logout_retry", (1, 2)),
+        ),
+    ),
+    "124": PlanSpec(
+        plan_id="124",
+        lock_key="124",
+        map_rel="upstream/maps/packages/credentials/deepseek-account/src/index.toml",
+        target_module="index",
+        target_rel="packages/credentials/deepseek-account/src/index.at",
+        test_rel="packages/credentials/deepseek-account/tests/dsh_deepseek_account.spec.at",
+        upstream_filter="@deepseek-ai/dsh-deepseek-account...",
+        upstream_spec_rel="packages/credentials/deepseek-account/tests/account.spec.ts",
+        extra_upstream_specs=(
+            "packages/credentials/deepseek-account/tests/origins.spec.ts",
+            "packages/credentials/deepseek-account/tests/notifications.spec.ts",
+            "packages/credentials/deepseek-account/tests/authorization-response.spec.ts",
+            "packages/credentials/deepseek-account/tests/diagnostics.spec.ts",
+            "packages/credentials/deepseek-account/tests/remote.spec.ts",
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-deepseek-account",
+        tsconfig_expected_path="./packages/credentials/deepseek-account/src/index.ts",
+        expected_vitest_count=269,
+        expected_vitest_pending=0,
+        expected_vitest_total_count=269,
+        expected_auto_cases=4,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("dsh_brand", "packages/util/brand"),
+            ("dsh_error", "packages/util/error"),
+            ("dsh_timeout", "packages/util/timeout"),
+            ("util_values", "packages/util/values"),
+            ("util_crypto", "packages/util/crypto"),
+            ("atomic_write", "packages/util/atomic-write"),
+            ("dsh_typert_protocol", "packages/typert/protocol"),
+            ("dsh_llm", "packages/llm/llm"),
+            ("dsh_credentials", "packages/credentials/credentials"),
+            ("dsh_authorization", "packages/credentials/authorization"),
+            ("dsh_host_webserver", "packages/host/webserver"),
+            ("dsh_deepseek_account", "packages/credentials/deepseek-account"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\"", "prop_own_value"),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/dsh-deepseek-account.ts",
+        type_probe_rel="tools/dsh/probes/dsh-deepseek-account-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/schemastery...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-brand...",
+            "@deepseek-ai/dsh-error...",
+            "@deepseek-ai/dsh-util-values...",
+            "@deepseek-ai/dsh-llm...",
+            "@deepseek-ai/dsh-credentials...",
+            "@deepseek-ai/dsh-credentials-local...",
+            "@deepseek-ai/dsh-authorization...",
+            "@deepseek-ai/dsh-host-webserver...",
+            "@deepseek-ai/dsh-typert-protocol...",
+            "@deepseek-ai/dsh-deepseek-account...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=True,
+        ts_typeprobe_node_types=True,
+        ts_typeprobe_exact_optional=False,
+        ts_node_flags=("--experimental-transform-types",),
+        vitest_extra_args=("--no-file-parallelism", "--maxWorkers=1", "--retry=2"),
+        expected_case_steps=(
+            ("case_1_config_init_and_state", (1, 2)),
+            ("case_2_resolve_token_and_platform_session", (1, 2)),
+            ("case_3_profile_balance_notifications_and_expiry", (1, 2)),
+            ("case_4_signin_callback_cancel_and_signout", (1, 2)),
         ),
     ),
 }
@@ -8463,6 +8539,7 @@ def compare(
                         f"--outputFile={vitest_json}",
                         "-t",
                         pat,
+                        *spec.vitest_extra_args,
                     ]
                     vitest_cmd.extend(one_cmd)
                     vitest_proc = run_cmd(one_cmd, cwd=rc_dir, env=pnpm_env)
@@ -8519,6 +8596,8 @@ def compare(
                 elif spec.vitest_exclude_names:
                     excl_pattern = "^(?!.*(?:" + "|".join(re.escape(n) for n in spec.vitest_exclude_names) + ")).*$"
                     vitest_cmd.extend(["-t", excl_pattern])
+                if spec.vitest_extra_args:
+                    vitest_cmd.extend(spec.vitest_extra_args)
                 vitest_proc = run_cmd(vitest_cmd, cwd=rc_dir, env=pnpm_env)
                 vitest_exit = vitest_proc.returncode
                 if vitest_proc.returncode != 0 or not vitest_json.is_file():

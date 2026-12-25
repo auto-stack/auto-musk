@@ -1,0 +1,43 @@
+import DeepSeekAccount, {
+  type AccountClientMetadata,
+  type AccountDetails,
+  type AccountLinks,
+  type AccountNotification,
+  type AccountNotificationAction,
+  type AccountNotificationBatch,
+  type AccountNotificationEvent,
+  type AccountNotificationId,
+  type AccountProfile,
+  type AccountUpdate,
+  type AccountUserId,
+  type AccountView,
+  type AccountWallet,
+  type Config,
+  type PlatformSession,
+  type SignInAttemptId,
+  type SignInAttemptView,
+  type SignInErrorCode,
+} from './rc/packages/credentials/deepseek-account/src/index.ts'
+
+export function checkSignatures(
+  cfg: Config,
+  a: AccountClientMetadata,
+  b: AccountDetails,
+  c: AccountLinks,
+  d: AccountNotification,
+  e: AccountNotificationAction,
+  f: AccountNotificationBatch,
+  g: AccountNotificationEvent,
+  h: AccountNotificationId,
+  i: AccountProfile,
+  j: AccountUpdate,
+  k: AccountUserId,
+  l: AccountView,
+  m: AccountWallet,
+  n: PlatformSession,
+  o: SignInAttemptId,
+  p: SignInAttemptView,
+  q: SignInErrorCode,
+): void {
+  void [DeepSeekAccount, cfg, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q]
+}
