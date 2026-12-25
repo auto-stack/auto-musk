@@ -1,0 +1,442 @@
+// Pure Auto dual-side probe suite for `@deepseek-ai/dsh-llm-deepseek` Part 1 (PLAN-115).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_value
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_attachment.index.attachment_id
+use dsh_launch_environment.index.create_launch_environment_snapshot
+use dsh_launch_environment.index.dsh_launch_environment_key
+use dsh_llm_deepseek.config.PUBLIC_BASE_URL
+use dsh_llm_deepseek.config.is_built_in_catalog
+use dsh_llm_deepseek.config.resolve_adapter_options
+use dsh_llm_deepseek.credential.deepseek_api_key_configured
+use dsh_llm_deepseek.credential.reject_deepseek_account_token
+use dsh_llm_deepseek.credential.resolve_deepseek_account_token
+use dsh_llm_deepseek.credential.resolve_deepseek_api_key
+use dsh_llm_deepseek.defaults.DEFAULT_CONTEXT_WINDOW
+use dsh_llm_deepseek.defaults.DEFAULT_FILE_EXPIRY_SECONDS
+use dsh_llm_deepseek.defaults.DEFAULT_FILE_QUOTA_CLEANUP_BATCH
+use dsh_llm_deepseek.defaults.DEFAULT_FILE_REFRESH_MARGIN_SECONDS
+use dsh_llm_deepseek.defaults.DEFAULT_FILES_API_TIMEOUT_MS
+use dsh_llm_deepseek.defaults.DEFAULT_IMAGE_OFFLOAD_BYTE_QUANTUM
+use dsh_llm_deepseek.defaults.DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM
+use dsh_llm_deepseek.defaults.DEFAULT_INLINE_IMAGE_OFFLOAD_BYTE_QUANTUM
+use dsh_llm_deepseek.defaults.DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES
+use dsh_llm_deepseek.defaults.DEFAULT_MAX_TOKENS
+use dsh_llm_deepseek.defaults.DEFAULT_STREAM_IDLE_TIMEOUT_MS
+use dsh_llm_deepseek.image_tokens.deep_seek_image_tokens
+use dsh_llm_deepseek.image_tokens.deep_seek_request_image_dimensions
+use dsh_llm_deepseek.model_info.catalog_model_info
+use dsh_llm_deepseek.model_info.model_info
+use dsh_llm_deepseek.models.default_models
+use dsh_llm_deepseek.request_pricing.DEFAULT_LOW_DETAIL_IMAGE_PIXEL_BUDGET
+use dsh_llm_deepseek.request_pricing.DEFAULT_MAX_IMAGES_PER_REQUEST
+use dsh_llm_deepseek.request_pricing.DEFAULT_MAX_REQUEST_FILES_BYTES
+use dsh_llm_deepseek.request_pricing.DEFAULT_REQUEST_IMAGE_MAX_BYTES
+use dsh_llm_deepseek.request_pricing.REQUEST_IMAGE_MAX_DIMENSION
+use dsh_llm_deepseek.request_pricing.deep_seek_image_request_pricing
+use dsh_llm_deepseek.request_pricing.resolve_request_image_target
+use cordis.index.promise_reason
+use cordis.index.proxy_apply
+
+const TAG_STR int = 4
+const TAG_UNDEFINED int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit(c Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(c))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var ks = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < ks.len() {
+        var k = ks.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn make_env(key Str, val Str) JsVal {
+    var vals = JsVal.of_object()
+    if key != "" {
+        vals.set_str(key, JsVal.of_str(val))
+    }
+    var layer = JsVal.of_object()
+    layer.set_str("source", JsVal.of_str("process"))
+    layer.set_str("values", vals)
+    var layers = JsVal.of_array()
+    layers.arr_push(layer)
+    return create_launch_environment_snapshot(layers)
+}
+
+fn err_msg_cfg(cfg JsVal) Str {
+    var msg = ""
+    try {
+        var _r = resolve_adapter_options(cfg, JsVal.of_undefined())
+    } catch m {
+        var ev = take_thrown_val(m)
+        var mv = gp(ev, "message")
+        if mv.tag() == TAG_STR {
+            msg = mv.as_str()
+        }
+    }
+    return msg
+}
+
+fn spec_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "cred_resolve_undef" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "cred_describe_false" {
+        var o = JsVal.of_object()
+        o.set_str("configured", JsVal.of_bool(false))
+        return promise_resolve(o)
+    }
+    if op == "acct_resolve_tok" {
+        var ep = args.get(0).as_str()
+        return promise_resolve(JsVal.of_str("tok:" + ep))
+    }
+    if op == "acct_reject_fail" {
+        return promise_reject(new_error_with_stack("storage failed", ""))
+    }
+    if op == "ret_access" {
+        return st
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op, st: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ctx_provide(ctx_js JsVal, key Str, val JsVal) void {
+    var _p = call_2(gp(ctx_js.share(), "provide"), ctx_js, JsVal.of_str(key), val)
+}
+
+fn make_ctx_with_env(key Str, val Str) JsVal {
+    var ctx = Context.new()
+    ctx_provide(ctx.js_val.share(), dsh_launch_environment_key(), make_env(key, val))
+    return ctx.js_val
+}
+
+fn case_1_v01_defaults_models_and_config() void {
+    var id = "case_1_v01_defaults_models_and_config"
+    var resolved = resolve_adapter_options(JsVal.of_object(), JsVal.of_undefined())
+    var models = gp(resolved, "models")
+
+    var m0 = models.arr_get(0)
+    var m0_custom = JsVal.of_object()
+    m0_custom.set_str("id", gp(m0.share(), "id"))
+    m0_custom.set_str("name", gp(m0.share(), "name"))
+    m0_custom.set_str("contextWindow", JsVal.of_int(524288))
+    m0_custom.set_str("systemPromptUpdate", gp(m0.share(), "systemPromptUpdate"))
+    m0_custom.set_str("toolUpdate", gp(m0.share(), "toolUpdate"))
+    m0_custom.set_str("inputModalities", gp(m0.share(), "inputModalities"))
+    m0_custom.set_str("imageMaxBytes", gp(m0, "imageMaxBytes"))
+    var custom_models = JsVal.of_array()
+    custom_models.arr_push(m0_custom)
+    custom_models.arr_push(models.arr_get(1))
+
+    var def_ms = default_models()
+    var model_ids = JsVal.of_array()
+    var i = 0
+    while i < def_ms.arr_len() {
+        model_ids.arr_push(gp(def_ms.arr_get(i), "id"))
+        i = i + 1
+    }
+    var cloned_cfg = JsVal.of_object()
+    cloned_cfg.set_str("models", def_ms)
+    var cloned_res = resolve_adapter_options(cloned_cfg, JsVal.of_undefined())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("public_base_url", JsVal.of_str(PUBLIC_BASE_URL))
+    f1.set_str("stream_idle", JsVal.of_int(DEFAULT_STREAM_IDLE_TIMEOUT_MS))
+    f1.set_str("ctx_window", JsVal.of_int(DEFAULT_CONTEXT_WINDOW))
+    f1.set_str("max_tokens", JsVal.of_int(DEFAULT_MAX_TOKENS))
+    f1.set_str("max_inline_bytes", JsVal.of_int(DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES))
+    f1.set_str("offload_byte_q", JsVal.of_int(DEFAULT_IMAGE_OFFLOAD_BYTE_QUANTUM))
+    f1.set_str("inline_offload_q", JsVal.of_int(DEFAULT_INLINE_IMAGE_OFFLOAD_BYTE_QUANTUM))
+    f1.set_str("offload_count_q", JsVal.of_int(DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM))
+    f1.set_str("file_expiry", JsVal.of_int(DEFAULT_FILE_EXPIRY_SECONDS))
+    f1.set_str("file_refresh", JsVal.of_int(DEFAULT_FILE_REFRESH_MARGIN_SECONDS))
+    f1.set_str("file_batch", JsVal.of_int(DEFAULT_FILE_QUOTA_CLEANUP_BATCH))
+    f1.set_str("files_timeout", JsVal.of_int(DEFAULT_FILES_API_TIMEOUT_MS))
+    f1.set_str("model_ids", model_ids)
+    f1.set_str("builtin_default", JsVal.of_bool(is_built_in_catalog(models)))
+    f1.set_str("builtin_cloned", JsVal.of_bool(is_built_in_catalog(gp(cloned_res, "models"))))
+    f1.set_str("builtin_custom", JsVal.of_bool(is_built_in_catalog(custom_models)))
+    f1.set_str("builtin_empty", JsVal.of_bool(is_built_in_catalog(JsVal.of_array())))
+    emit(id.clone(), 1, "defaults_and_builtin_catalog", f1)
+
+    var env_res = resolve_adapter_options(JsVal.of_object(), make_env("DEEPSEEK_BASE_URL", "https://gw.example/anthropic"))
+    var c_proto = JsVal.of_object(); c_proto.set_str("protocol", JsVal.of_str("x"))
+    var c_think = JsVal.of_object(); c_think.set_str("thinking", JsVal.of_str("disabled")); c_think.set_str("reasoningEffort", JsVal.of_str("high"))
+    var c_det_m = JsVal.of_object(); c_det_m.set_str("id", JsVal.of_str("m")); c_det_m.set_str("imageDetail", JsVal.of_str("high"))
+    var c_det_arr = JsVal.of_array(); c_det_arr.arr_push(c_det_m)
+    var c_det = JsVal.of_object(); c_det.set_str("models", c_det_arr)
+    var c_off = JsVal.of_object(); c_off.set_str("maxRequestFilesBytes", JsVal.of_int(100)); c_off.set_str("imageOffloadByteQuantum", JsVal.of_int(101))
+    var c_ref = JsVal.of_object(); c_ref.set_str("fileExpiresAfterSeconds", JsVal.of_int(3600)); c_ref.set_str("fileRefreshMarginSeconds", JsVal.of_int(3600))
+    var c_bq = JsVal.of_object(); c_bq.set_str("baseURL", JsVal.of_str("https://api.deepseek.com/anthropic?x=1"))
+    var c_bc = JsVal.of_object(); c_bc.set_str("baseURL", JsVal.of_str("https://u:p@api.deepseek.com/anthropic"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("env_base_url", gp(env_res, "baseURL"))
+    f2.set_str("err_protocol", JsVal.of_str(err_msg_cfg(c_proto)))
+    f2.set_str("err_thinking_off", JsVal.of_str(err_msg_cfg(c_think)))
+    f2.set_str("err_image_detail", JsVal.of_str(err_msg_cfg(c_det)))
+    f2.set_str("err_offload_gt_max", JsVal.of_str(err_msg_cfg(c_off)))
+    f2.set_str("err_refresh_ge_exp", JsVal.of_str(err_msg_cfg(c_ref)))
+    f2.set_str("err_base_query", JsVal.of_str(err_msg_cfg(c_bq)))
+    f2.set_str("err_base_cred", JsVal.of_str(err_msg_cfg(c_bc)))
+    emit(id.clone(), 2, "config_resolution_and_validation", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_2_v02_model_info_and_credentials() void {
+    var id = "case_2_v02_model_info_and_credentials"
+    var conn = resolve_adapter_options(JsVal.of_object(), JsVal.of_undefined())
+    var dis_cfg = JsVal.of_object(); dis_cfg.set_str("thinking", JsVal.of_str("disabled")); dis_cfg.set_str("reasoningEffort", JsVal.of_str("off"))
+    var dis_conn = resolve_adapter_options(dis_cfg, JsVal.of_undefined())
+    var low_cfg = JsVal.of_object(); low_cfg.set_str("reasoningEffort", JsVal.of_str("low"))
+    var low_conn = resolve_adapter_options(low_cfg, JsVal.of_undefined())
+
+    var m_emb = JsVal.of_object(); m_emb.set_str("id", JsVal.of_str("embedded-model"))
+    var min_info = catalog_model_info("deepseek-official", m_emb, JsVal.of_undefined())
+
+    var m_fl = JsVal.of_object(); m_fl.set_str("id", JsVal.of_str("deepseek-flash")); m_fl.set_str("name", JsVal.of_str("DeepSeek-V4.1-Flash"))
+    var badge = JsVal.of_object(); badge.set_str("text", JsVal.of_str("1017")); badge.set_str("tone", JsVal.of_str("info"))
+    var badged_info = catalog_model_info("deepseek-official", m_fl, badge)
+
+    var fl_info = model_info(conn.share(), "deepseek", "deepseek-flash")
+    var un_info = model_info(conn, "deepseek", "unlisted-model")
+    var dis_info = model_info(dis_conn, "deepseek", "deepseek-flash")
+    var low_info = model_info(low_conn, "deepseek", "deepseek-v4-pro")
+
+    var fl_reas = gp(fl_info.share(), "reasoning")
+    var dis_reas = gp(dis_info, "reasoning")
+    var low_reas = gp(low_info, "reasoning")
+    var f1 = JsVal.of_object()
+    f1.set_str("min_mods", gp(min_info.share(), "inputModalities"))
+    f1.set_str("min_name", gp(min_info, "name"))
+    f1.set_str("badge_text", gp(gp(badged_info, "badge"), "text"))
+    f1.set_str("flash_mods", gp(fl_info.share(), "inputModalities"))
+    f1.set_str("flash_spu", gp(fl_info.share(), "systemPromptUpdate"))
+    f1.set_str("flash_tu", gp(fl_info, "toolUpdate"))
+    f1.set_str("flash_def_eff", gp(fl_reas.share(), "defaultEffort"))
+    f1.set_str("flash_eff_count", JsVal.of_int(gp(fl_reas, "efforts").arr_len()))
+    f1.set_str("unlisted_mods", gp(un_info, "inputModalities"))
+    f1.set_str("dis_def_eff", gp(dis_reas.share(), "defaultEffort"))
+    f1.set_str("dis_eff_count", JsVal.of_int(gp(dis_reas, "efforts").arr_len()))
+    f1.set_str("low_def_eff", gp(low_reas, "defaultEffort"))
+    emit(id.clone(), 1, "catalog_and_model_info", f1)
+
+    var ref_name = "TEST_DEEPSEEK_KEY"
+    var ctx_env = make_ctx_with_env(ref_name.clone(), "  valid-key  ")
+    var p_ek = resolve_deepseek_api_key(ctx_env.share(), ref_name.clone())
+    var p_ec = deepseek_api_key_configured(ctx_env, ref_name.clone())
+    drain_microtasks()
+    var env_key = promise_value(p_ek)
+    var env_cfg = promise_value(p_ec)
+
+    var ctx_bad = make_ctx_with_env(ref_name.clone(), "bad key")
+    var p_bk = resolve_deepseek_api_key(ctx_bad, ref_name.clone())
+    drain_microtasks()
+    var bad_code = gp(promise_reason(p_bk), "code")
+
+    var ctx_cred = Context.new()
+    ctx_provide(ctx_cred.js_val.share(), dsh_launch_environment_key(), make_env(ref_name.clone(), "ambient-key"))
+    var creds_svc = JsVal.of_object()
+    creds_svc.set_str("resolve", mk_cb("cred_resolve_undef", JsVal.of_object()))
+    creds_svc.set_str("describe", mk_cb("cred_describe_false", JsVal.of_object()))
+    ctx_provide(ctx_cred.js_val.share(), "credentials", creds_svc)
+    var acct_svc = JsVal.of_object()
+    acct_svc.set_str("resolveToken", mk_cb("acct_resolve_tok", JsVal.of_object()))
+    acct_svc.set_str("rejectToken", mk_cb("acct_reject_fail", JsVal.of_object()))
+    ctx_provide(ctx_cred.js_val.share(), "deepseekAccount", acct_svc)
+
+    var p_ak = resolve_deepseek_api_key(ctx_cred.js_val.share(), ref_name.clone())
+    var p_ac = deepseek_api_key_configured(ctx_cred.js_val.share(), ref_name)
+    var p_tok = resolve_deepseek_account_token(ctx_cred.js_val.share(), "https://allowed.test")
+    var p_rej = reject_deepseek_account_token(ctx_cred.js_val, "old-token")
+    drain_microtasks()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("env_key", env_key)
+    f2.set_str("env_cfg", env_cfg)
+    f2.set_str("bad_code", bad_code)
+    f2.set_str("auth_key_undef", JsVal.of_bool(promise_value(p_ak).tag() == TAG_UNDEFINED))
+    f2.set_str("auth_cfg", promise_value(p_ac))
+    f2.set_str("acct_tok", promise_value(p_tok))
+    f2.set_str("rej_undef", JsVal.of_bool(promise_value(p_rej).tag() == TAG_UNDEFINED))
+    emit(id.clone(), 2, "credential_resolution", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn case_3_v03_image_tokens_calculator() void {
+    var id = "case_3_v03_image_tokens_calculator"
+    var f1 = JsVal.of_object()
+    f1.set_str("t_100_100", JsVal.of_int(deep_seek_image_tokens(100, 100)))
+    f1.set_str("t_544_544", JsVal.of_int(deep_seek_image_tokens(544, 544)))
+    f1.set_str("t_640_480", JsVal.of_int(deep_seek_image_tokens(640, 480)))
+    f1.set_str("t_800_800", JsVal.of_int(deep_seek_image_tokens(800, 800)))
+    f1.set_str("t_1920_1080", JsVal.of_int(deep_seek_image_tokens(1920, 1080)))
+    f1.set_str("t_5000_5000", JsVal.of_int(deep_seek_image_tokens(5000, 5000)))
+    f1.set_str("t_9000_1", JsVal.of_int(deep_seek_image_tokens(9000, 1)))
+    f1.set_str("t_1_9000", JsVal.of_int(deep_seek_image_tokens(1, 9000)))
+    f1.set_str("t_12_1123", JsVal.of_int(deep_seek_image_tokens(12, 1123)))
+    f1.set_str("t_89_2076", JsVal.of_int(deep_seek_image_tokens(89, 2076)))
+    emit(id.clone(), 1, "token_counts_matrix", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("d_800_800", deep_seek_request_image_dimensions(800, 800))
+    f2.set_str("d_1224_1429", deep_seek_request_image_dimensions(1224, 1429))
+    f2.set_str("d_1224_1429_src_tok", JsVal.of_int(deep_seek_image_tokens(1224, 1429)))
+    f2.set_str("d_1224_1429_sent_tok", JsVal.of_int(deep_seek_image_tokens(1187, 1386)))
+    f2.set_str("d_1303_1303", deep_seek_request_image_dimensions(1303, 1303))
+    f2.set_str("d_2048_1024", deep_seek_request_image_dimensions(2048, 1024))
+    f2.set_str("d_3840_2160", deep_seek_request_image_dimensions(3840, 2160))
+    f2.set_str("d_1080_2400", deep_seek_request_image_dimensions(1080, 2400))
+    emit(id.clone(), 2, "request_image_dimensions_matrix", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn mk_dims(w int, h int) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("width", JsVal.of_int(w))
+    o.set_str("height", JsVal.of_int(h))
+    return o
+}
+
+fn case_4_v04_request_pricing_and_targets() void {
+    var id = "case_4_v04_request_pricing_and_targets"
+    var mods = JsVal.of_array()
+    mods.arr_push(JsVal.of_str("text"))
+    mods.arr_push(JsVal.of_str("image"))
+    var vm = JsVal.of_object()
+    vm.set_str("id", JsVal.of_str("vision"))
+    vm.set_str("inputModalities", mods.share())
+
+    var lm = JsVal.of_object()
+    lm.set_str("id", JsVal.of_str("vision"))
+    lm.set_str("inputModalities", mods.share())
+    lm.set_str("imagePixelBudget", JsVal.of_str("low"))
+
+    var cm = JsVal.of_object()
+    cm.set_str("id", JsVal.of_str("vision"))
+    cm.set_str("inputModalities", mods)
+    cm.set_str("imagePixelBudget", JsVal.of_int(640000))
+    cm.set_str("imageMaxBytes", JsVal.of_int(50000))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("def_max_req_files", JsVal.of_int(DEFAULT_MAX_REQUEST_FILES_BYTES))
+    f1.set_str("def_max_imgs_req", JsVal.of_int(DEFAULT_MAX_IMAGES_PER_REQUEST))
+    f1.set_str("def_low_budget", JsVal.of_int(DEFAULT_LOW_DETAIL_IMAGE_PIXEL_BUDGET))
+    f1.set_str("def_req_max_bytes", JsVal.of_int(DEFAULT_REQUEST_IMAGE_MAX_BYTES))
+    f1.set_str("max_dim", JsVal.of_int(REQUEST_IMAGE_MAX_DIMENSION))
+    f1.set_str("t_default", resolve_request_image_target(vm.share(), mk_dims(1920, 1080)))
+    f1.set_str("t_cap_wide", resolve_request_image_target(vm.share(), mk_dims(8192, 1)))
+    f1.set_str("t_cap_tall", resolve_request_image_target(vm.share(), mk_dims(1, 8192)))
+    f1.set_str("t_low", resolve_request_image_target(lm, mk_dims(4096, 4096)))
+    f1.set_str("t_custom", resolve_request_image_target(cm, mk_dims(4096, 4096)))
+    emit(id.clone(), 1, "request_targets", f1)
+
+    var tm = JsVal.of_object(); tm.set_str("id", JsVal.of_str("text-only"))
+    var ms = JsVal.of_array(); ms.arr_push(vm); ms.arr_push(tm)
+    var cfg = JsVal.of_object(); cfg.set_str("models", ms)
+    var conn = resolve_adapter_options(cfg, JsVal.of_undefined())
+
+    var img_ref = JsVal.of_object()
+    img_ref.set_str("attachmentId", JsVal.of_str(attachment_id("sha256:photo000")))
+    img_ref.set_str("mediaType", JsVal.of_str("image/png"))
+    img_ref.set_str("bytes", JsVal.of_int(1024))
+    img_ref.set_str("width", JsVal.of_int(1920))
+    img_ref.set_str("height", JsVal.of_int(1080))
+    img_ref.set_str("name", JsVal.of_str("photo"))
+
+    var small_ref = JsVal.of_object()
+    small_ref.set_str("attachmentId", JsVal.of_str(attachment_id("sha256:first000")))
+    small_ref.set_str("mediaType", JsVal.of_str("image/png"))
+    small_ref.set_str("bytes", JsVal.of_int(1024))
+    small_ref.set_str("width", JsVal.of_int(800))
+    small_ref.set_str("height", JsVal.of_int(800))
+    small_ref.set_str("name", JsVal.of_str("first"))
+
+    var access = JsVal.of_object()
+    access.set_str("readonlyPath", JsVal.of_str("/world/attachments/photo.png"))
+
+    var b_img = JsVal.of_object(); b_img.set_str("type", JsVal.of_str("image")); b_img.set_str("attachment", img_ref)
+    var b_off = JsVal.of_object(); b_off.set_str("type", JsVal.of_str("image")); b_off.set_str("attachment", small_ref); b_off.set_str("offloaded", JsVal.of_bool(true))
+
+    var arr_single = JsVal.of_array(); arr_single.arr_push(b_img.share())
+    var arr_pair = JsVal.of_array(); arr_pair.arr_push(b_off); arr_pair.arr_push(b_img)
+
+    var p_unl = deep_seek_image_request_pricing(conn.share(), "unlisted", JsVal.of_undefined())
+    var r_unl = call_1(gp(p_unl.share(), "priceImages"), p_unl, arr_single.share())
+    var p_txt = deep_seek_image_request_pricing(conn.share(), "text-only", JsVal.of_undefined())
+    var r_txt = call_1(gp(p_txt.share(), "priceImages"), p_txt, arr_single)
+    var p_vis = deep_seek_image_request_pricing(conn, "vision", mk_cb("ret_access", access))
+    var r_vis = call_1(gp(p_vis.share(), "priceImages"), p_vis, arr_pair)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("unlisted", r_unl.arr_get(0))
+    f2.set_str("text_only", r_txt.arr_get(0))
+    f2.set_str("offloaded", r_vis.arr_get(0))
+    f2.set_str("retained", r_vis.arr_get(1))
+    emit(id.clone(), 2, "request_image_pricing", f2)
+    print("CASE_PASS|" + id)
+}
+
+fn main() void {
+    case_1_v01_defaults_models_and_config()
+    case_2_v02_model_info_and_credentials()
+    case_3_v03_image_tokens_calculator()
+    case_4_v04_request_pricing_and_targets()
+    print("ALL_SPEC_PASS|4")
+}

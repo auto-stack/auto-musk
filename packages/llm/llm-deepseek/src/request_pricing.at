@@ -1,0 +1,212 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` request-image pricing mirrored from
+// `packages/llm/llm-deepseek/src/request-pricing.ts`
+// (blob df7416b3698e0fd97c10ba7d2f0501fe8e56be72) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_attachment.index.long_edge_dimensions
+use dsh_attachment.index.request_image_dimensions
+use dsh_llm.index.offloaded_image_text
+use dsh_llm.index.request_image_handle_text
+use dsh_llm.index.text_only_image_text
+use image_tokens.deep_seek_image_tokens
+use image_tokens.deep_seek_request_image_dimensions
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+/// Default bound on accumulated file-referenced image bytes per request (128 MiB).
+pub const DEFAULT_MAX_REQUEST_FILES_BYTES int = 134217728
+/// Provider request image-count limit.
+pub const DEFAULT_MAX_IMAGES_PER_REQUEST int = 600
+/// Total-pixel budget matching provider low-detail image input (`512 * 512`).
+pub const DEFAULT_LOW_DETAIL_IMAGE_PIXEL_BUDGET int = 262144
+/// Encoded-byte target for one deterministic model-request image (2 MiB).
+pub const DEFAULT_REQUEST_IMAGE_MAX_BYTES int = 2097152
+/// Provider per-side limit for a request carrying 15 or more images.
+pub const REQUEST_IMAGE_MAX_DIMENSION int = 4096
+
+fn rp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rp_is_truthy(v JsVal) bool {
+    var f bool = v.is_falsy()
+    return !f
+}
+
+fn rp_max_int(a int, b int) int {
+    if a >= b { return a }
+    return b
+}
+
+fn rp_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn rp_arr_includes_str(arr JsVal, target Str) bool {
+    if arr.tag() != TAG_ARRAY {
+        return false
+    }
+    var i = 0
+    while i < arr.arr_len() {
+        var el = arr.arr_get(i)
+        if el.tag() == TAG_STR && el.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn rp_find_model(connection JsVal, model_id Str) JsVal {
+    var models = rp_gp(connection, "models")
+    if models.tag() != TAG_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var i = 0
+    while i < models.arr_len() {
+        var entry = models.arr_get(i)
+        var id_v = rp_gp(entry.share(), "id")
+        if id_v.tag() == TAG_STR && id_v.as_str() == model_id {
+            return entry
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+/// Resolve the encoded-byte target one DeepSeek model route applies to every request image.
+pub fn resolve_request_image_max_bytes(model JsVal) int {
+    var v = rp_gp(model, "imageMaxBytes")
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return DEFAULT_REQUEST_IMAGE_MAX_BYTES
+}
+
+/// Resolve the deterministic request target one DeepSeek model route chooses for one source image.
+pub fn resolve_request_image_target(model JsVal, source JsVal) JsVal {
+    var budget_v = rp_gp(model.share(), "imagePixelBudget")
+    var w = rp_gp(source.share(), "width").as_int()
+    var h = rp_gp(source, "height").as_int()
+    var projected = JsVal.of_undefined()
+    if budget_v.tag() == TAG_UNDEFINED {
+        projected = deep_seek_request_image_dimensions(w, h)
+    } else if budget_v.tag() == TAG_STR && budget_v.as_str() == "low" {
+        projected = request_image_dimensions(w, h, DEFAULT_LOW_DETAIL_IMAGE_PIXEL_BUDGET)
+    } else {
+        projected = request_image_dimensions(w, h, budget_v.as_int())
+    }
+    var pw = rp_gp(projected.share(), "width").as_int()
+    var ph = rp_gp(projected.share(), "height").as_int()
+    var capped = projected
+    if rp_max_int(pw, ph) > REQUEST_IMAGE_MAX_DIMENSION {
+        capped = long_edge_dimensions(w, h, REQUEST_IMAGE_MAX_DIMENSION)
+    }
+    var out = JsVal.of_object()
+    out.set_str("width", rp_gp(capped.share(), "width"))
+    out.set_str("height", rp_gp(capped, "height"))
+    out.set_str("maxBytes", JsVal.of_int(resolve_request_image_max_bytes(model)))
+    return out
+}
+
+fn rp_text_only_price(block JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("visualTokens", JsVal.of_int(0))
+    out.set_str("text", JsVal.of_str(text_only_image_text(rp_gp(block, "attachment"))))
+    return out
+}
+
+fn rp_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "price_text_only" {
+        var images = args.get(0).share()
+        var out = JsVal.of_array()
+        var i = 0
+        while i < images.arr_len() {
+            out.arr_push(rp_text_only_price(images.arr_get(i)))
+            i = i + 1
+        }
+        return out
+    }
+    if op == "price_vision" {
+        var images = args.get(0).share()
+        var catalog_model = rp_gp(st.share(), "catalogModel")
+        var resolve_access = rp_gp(st, "resolveAccess")
+        var has_resolver = !is_nullable(resolve_access)
+        var out = JsVal.of_array()
+        var i = 0
+        while i < images.arr_len() {
+            var block = images.arr_get(i)
+            var att_ref = rp_gp(block.share(), "attachment")
+            var offloaded = rp_is_truthy(rp_gp(block, "offloaded"))
+            var access = JsVal.of_undefined()
+            if has_resolver {
+                access = rp_call_1(resolve_access.share(), JsVal.of_undefined(), att_ref.share())
+            }
+            var item = JsVal.of_object()
+            if offloaded {
+                item.set_str("visualTokens", JsVal.of_int(0))
+                item.set_str("text", JsVal.of_str(offloaded_image_text(att_ref, access)))
+            } else {
+                var target = resolve_request_image_target(catalog_model.share(), att_ref.share())
+                var tw = rp_gp(target.share(), "width").as_int()
+                var th = rp_gp(target.share(), "height").as_int()
+                item.set_str("visualTokens", JsVal.of_int(deep_seek_image_tokens(tw, th)))
+                item.set_str("text", JsVal.of_str(request_image_handle_text(att_ref, target, access)))
+            }
+            out.arr_push(item)
+            i = i + 1
+        }
+        return out
+    }
+    return JsVal.of_undefined()
+}
+
+type RpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return rp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn rp_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = RpCb { op: op, st: st }
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), cb)
+}
+
+/// Build the request-image pricing for one DeepSeek route (`deepSeekImageRequestPricing`).
+pub fn deep_seek_image_request_pricing(connection JsVal, model_id Str, resolve_access JsVal) JsVal {
+    var catalog_model = rp_find_model(connection, model_id)
+    var out = JsVal.of_object()
+    if catalog_model.tag() != TAG_OBJECT || !rp_arr_includes_str(rp_gp(catalog_model.share(), "inputModalities"), "image") {
+        out.set_str("priceImages", rp_mk_cb("price_text_only", JsVal.of_object()))
+        return out
+    }
+    var st = JsVal.of_object()
+    st.set_str("catalogModel", catalog_model)
+    st.set_str("resolveAccess", resolve_access)
+    out.set_str("priceImages", rp_mk_cb("price_vision", st))
+    return out
+}

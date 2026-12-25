@@ -1,0 +1,182 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` vision-token calculator mirrored from
+// `packages/llm/llm-deepseek/src/image-tokens.ts`
+// (blob dfef215ee644cedd39a7c45d8d107a74ef9c9c96) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use dsh_attachment.index.long_edge_dimensions
+
+const PATCH_SIZE int = 14
+const DOWNSAMPLE_RATIO int = 3
+const MAX_IMAGE_TOKENS int = 1024
+const MIN_PIXELS f64 = 295936.0d // 544 * 544
+const CELL_SIZE int = 42 // PATCH_SIZE * DOWNSAMPLE_RATIO
+
+fn it_floor(x f64) int {
+    var tr i64 = x.to(i64)
+    if x < tr.to(f64) {
+        return (tr - 1i64).to(int)
+    }
+    return tr.to(int)
+}
+
+fn it_trunc(x f64) int {
+    var tr i64 = x.to(i64)
+    return tr.to(int)
+}
+
+fn it_int_div(value int, divisor int) int {
+    return it_floor(value.to(f64) / divisor.to(f64))
+}
+
+fn it_ceil_div(value int, divisor int) int {
+    return it_floor((value + divisor - 1).to(f64) / divisor.to(f64))
+}
+
+fn it_sqrt_f64(x f64) f64 {
+    if x <= 0.0d {
+        return 0.0d
+    }
+    var g = x
+    if x > 1.0d {
+        g = x * 0.5d
+    } else {
+        g = 1.0d
+    }
+    var i = 0
+    while i < 64 {
+        var next = 0.5d * (g + x / g)
+        if next == g {
+            return next
+        }
+        g = next
+        i = i + 1
+    }
+    return g
+}
+
+fn it_grid_tokens(grid_height int, grid_width int) int {
+    return grid_height * (grid_width + 1) + 2
+}
+
+fn it_grid_cells(padded_len int) int {
+    return it_ceil_div(it_int_div(padded_len, PATCH_SIZE), DOWNSAMPLE_RATIO)
+}
+
+fn it_mk_resize(gh int, gw int, bh int, bw int, nt int) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("gridHeight", JsVal.of_int(gh))
+    o.set_str("gridWidth", JsVal.of_int(gw))
+    o.set_str("bestHeight", JsVal.of_int(bh))
+    o.set_str("bestWidth", JsVal.of_int(bw))
+    o.set_str("numTokens", JsVal.of_int(nt))
+    return o
+}
+
+fn it_gp(obj JsVal, key Str) int {
+    return proxy_get(obj.share(), JsKey.str(key), obj).as_int()
+}
+
+fn it_solve_resize_ratio(height int, width int, budget int) JsVal {
+    var aspect = height.to(f64) / width.to(f64)
+    var ideal_grid_width = it_sqrt_f64((budget - 2).to(f64) / aspect + 0.25d) - 0.5d
+    var ideal_grid_height = ideal_grid_width * aspect
+    var best_height = 0
+    var best_width = 0
+    if ideal_grid_width < 1.0d {
+        var solved_gw = 1
+        var solved_gh = it_int_div(budget - 2, solved_gw + 1)
+        best_width = solved_gw * CELL_SIZE
+        best_height = solved_gh * CELL_SIZE
+    } else if ideal_grid_height < 1.0d {
+        var solved_gh = 1
+        var solved_gw = it_int_div(budget - 2, solved_gh) - 1
+        best_width = solved_gw * CELL_SIZE
+        best_height = solved_gh * CELL_SIZE
+    } else {
+        var solved_gw = it_trunc(ideal_grid_width)
+        var solved_gh = it_trunc(ideal_grid_height)
+        var sx = (solved_gw * CELL_SIZE).to(f64) / width.to(f64)
+        var sy = (solved_gh * CELL_SIZE).to(f64) / height.to(f64)
+        var scale = sx
+        if sy < scale { scale = sy }
+        best_width = it_trunc(width.to(f64) * scale / PATCH_SIZE.to(f64)) * PATCH_SIZE
+        best_height = it_trunc(height.to(f64) * scale / PATCH_SIZE.to(f64)) * PATCH_SIZE
+    }
+    var gh = it_grid_cells(best_height)
+    var gw = it_grid_cells(best_width)
+    return it_mk_resize(gh, gw, best_height, best_width, it_grid_tokens(gh, gw))
+}
+
+fn it_safe_resize(height int, width int, padded_height int, padded_width int) JsVal {
+    var gh = it_grid_cells(padded_height)
+    var gw = it_grid_cells(padded_width)
+    var direct_tokens = it_grid_tokens(gh, gw)
+    if direct_tokens <= MAX_IMAGE_TOKENS {
+        return it_mk_resize(gh, gw, padded_height, padded_width, direct_tokens)
+    }
+    var solved = it_solve_resize_ratio(height, width, MAX_IMAGE_TOKENS)
+    if it_gp(solved.share(), "numTokens") > MAX_IMAGE_TOKENS {
+        throw_js_val(new_error_with_stack("deepseek image tokens: no grid fits the token budget for " + width.to(Str) + "x" + height.to(Str), ""))
+    }
+    return solved
+}
+
+fn it_resize_once(width int, height int) JsVal {
+    var scaled_w = width
+    var scaled_h = height
+    var pixels = scaled_w.to(f64) * scaled_h.to(f64)
+    if pixels < MIN_PIXELS && pixels > 0.0d {
+        var scale = it_sqrt_f64(MIN_PIXELS / pixels)
+        scaled_w = it_trunc(scaled_w.to(f64) * scale)
+        scaled_h = it_trunc(scaled_h.to(f64) * scale)
+    }
+    var padded_w = it_ceil_div(scaled_w, PATCH_SIZE) * PATCH_SIZE
+    var padded_h = it_ceil_div(scaled_h, PATCH_SIZE) * PATCH_SIZE
+    return it_safe_resize(scaled_h, scaled_w, padded_h, padded_w)
+}
+
+fn it_same_resize(a JsVal, b JsVal) bool {
+    if it_gp(a.share(), "gridHeight") != it_gp(b.share(), "gridHeight") { return false }
+    if it_gp(a.share(), "gridWidth") != it_gp(b.share(), "gridWidth") { return false }
+    if it_gp(a.share(), "bestHeight") != it_gp(b.share(), "bestHeight") { return false }
+    if it_gp(a.share(), "bestWidth") != it_gp(b.share(), "bestWidth") { return false }
+    return it_gp(a, "numTokens") == it_gp(b, "numTokens")
+}
+
+/// Request dimensions to encode (`deepSeekRequestImageDimensions`).
+pub fn deep_seek_request_image_dimensions(width int, height int) JsVal {
+    var padded_w = it_ceil_div(width, PATCH_SIZE) * PATCH_SIZE
+    var padded_h = it_ceil_div(height, PATCH_SIZE) * PATCH_SIZE
+    if it_grid_tokens(it_grid_cells(padded_h), it_grid_cells(padded_w)) <= MAX_IMAGE_TOKENS {
+        var same = JsVal.of_object()
+        same.set_str("width", JsVal.of_int(width))
+        same.set_str("height", JsVal.of_int(height))
+        return same
+    }
+    var solved = it_solve_resize_ratio(height, width, MAX_IMAGE_TOKENS)
+    var long_edge = it_gp(solved.share(), "bestHeight")
+    if width >= height {
+        long_edge = it_gp(solved, "bestWidth")
+    }
+    return long_edge_dimensions(width, height, long_edge)
+}
+
+/// Vision tokens DeepSeek charges for one request image (`deepSeekImageTokens`).
+pub fn deep_seek_image_tokens(width int, height int) int {
+    var result = it_resize_once(width, height)
+    var iteration = 1
+    while iteration < 10 {
+        var next = it_resize_once(it_gp(result.share(), "bestWidth"), it_gp(result.share(), "bestHeight"))
+        if it_same_resize(next.share(), result) {
+            return it_gp(next, "numTokens")
+        }
+        result = next
+        iteration = iteration + 1
+    }
+    throw_js_val(new_error_with_stack("deepseek image tokens: resize did not converge for " + width.to(Str) + "x" + height.to(Str), ""))
+    return 0
+}

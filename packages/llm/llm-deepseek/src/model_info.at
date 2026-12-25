@@ -1,0 +1,154 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` model info mirrored from
+// `packages/llm/llm-deepseek/src/model-info.ts`
+// (blob 094da6a273ce4ba9b0e560836215a2119db0f635) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use dsh_llm.index.reasoning_effort_id
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+
+fn mi_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn mi_mk_effort(id_s Str, name_s Str, desc_s Str) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("id", JsVal.of_str(reasoning_effort_id(id_s)))
+    o.set_str("name", JsVal.of_str(name_s))
+    o.set_str("description", JsVal.of_str(desc_s))
+    return o
+}
+
+fn mi_reasoning_efforts() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(mi_mk_effort("off", "Off", "Use for simple tasks that do not need reasoning."))
+    arr.arr_push(mi_mk_effort("low", "Low", "Prefer for routine or latency-sensitive tasks."))
+    arr.arr_push(mi_mk_effort("high", "High", "The default balance for most tasks."))
+    arr.arr_push(mi_mk_effort("max", "Max", "Reserve for the hardest quality-first tasks."))
+    return arr
+}
+
+fn mi_off_only_efforts() JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(mi_mk_effort("off", "Off", "Use for simple tasks that do not need reasoning."))
+    return arr
+}
+
+fn mi_find_model(connection JsVal, model_id Str) JsVal {
+    var models = mi_gp(connection, "models")
+    if models.tag() != TAG_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var i = 0
+    while i < models.arr_len() {
+        var entry = models.arr_get(i)
+        var id_v = mi_gp(entry.share(), "id")
+        if id_v.tag() == TAG_STR && id_v.as_str() == model_id {
+            return entry
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+/// Advertise one catalog entry (`catalogModelInfo`).
+pub fn catalog_model_info(provider Str, model JsVal, badge JsVal) JsVal {
+    var id_v = mi_gp(model.share(), "id")
+    var name_v = mi_gp(model.share(), "name")
+    var desc_v = mi_gp(model.share(), "description")
+    var mods_v = mi_gp(model, "inputModalities")
+
+    var out = JsVal.of_object()
+    out.set_str("provider", JsVal.of_str(provider))
+    out.set_str("id", id_v.share())
+    if name_v.tag() != TAG_UNDEFINED {
+        out.set_str("name", name_v)
+    } else {
+        out.set_str("name", id_v)
+    }
+    if desc_v.tag() != TAG_UNDEFINED {
+        out.set_str("description", desc_v)
+    }
+    if mods_v.tag() != TAG_UNDEFINED {
+        out.set_str("inputModalities", mods_v)
+    } else {
+        var dm = JsVal.of_array()
+        dm.arr_push(JsVal.of_str("text"))
+        out.set_str("inputModalities", dm)
+    }
+    if badge.tag() != TAG_UNDEFINED {
+        out.set_str("badge", badge)
+    }
+    return out
+}
+
+/// Resolve model capabilities against one configuration generation (`modelInfo`).
+pub fn model_info(connection JsVal, provider Str, model_id Str) JsVal {
+    var configured = mi_find_model(connection.share(), model_id.clone())
+    var out = JsVal.of_object()
+    if configured.tag() != TAG_OBJECT {
+        out.set_str("provider", JsVal.of_str(provider))
+        out.set_str("id", JsVal.of_str(model_id.clone()))
+        out.set_str("name", JsVal.of_str(model_id))
+        var tm = JsVal.of_array()
+        tm.arr_push(JsVal.of_str("text"))
+        out.set_str("inputModalities", tm)
+    } else {
+        out = catalog_model_info(provider, configured.share(), JsVal.of_undefined())
+    }
+
+    var cw_v = mi_gp(configured.share(), "contextWindow")
+    var ctx_obj = JsVal.of_object()
+    if cw_v.tag() != TAG_UNDEFINED {
+        ctx_obj.set_str("contextWindow", cw_v)
+    } else {
+        ctx_obj.set_str("contextWindow", mi_gp(connection.share(), "defaultContextWindow"))
+    }
+    out.set_str("context", ctx_obj)
+
+    var mt_v = mi_gp(configured.share(), "maxTokens")
+    if mt_v.tag() != TAG_UNDEFINED {
+        out.set_str("defaultMaxTokens", mt_v)
+    } else {
+        out.set_str("defaultMaxTokens", mi_gp(connection.share(), "maxTokens"))
+    }
+
+    var spu = mi_gp(configured.share(), "systemPromptUpdate")
+    if spu.tag() != TAG_UNDEFINED {
+        out.set_str("systemPromptUpdate", spu)
+    }
+    var tu = mi_gp(configured, "toolUpdate")
+    if tu.tag() != TAG_UNDEFINED {
+        out.set_str("toolUpdate", tu)
+    }
+
+    var defaults = mi_gp(connection, "defaults")
+    var thinking = mi_gp(defaults.share(), "thinking")
+    var reasoning = JsVal.of_object()
+    if thinking.tag() == TAG_STR && thinking.as_str() == "disabled" {
+        reasoning.set_str("efforts", mi_off_only_efforts())
+        reasoning.set_str("defaultEffort", JsVal.of_str(reasoning_effort_id("off")))
+    } else {
+        reasoning.set_str("efforts", mi_reasoning_efforts())
+        var eff_v = mi_gp(defaults, "reasoningEffort")
+        var def_eff = "high"
+        if eff_v.tag() == TAG_STR {
+            var es = eff_v.as_str()
+            if es == "off" { def_eff = "off" }
+            else if es == "low" { def_eff = "low" }
+            else if es == "max" { def_eff = "max" }
+        }
+        reasoning.set_str("defaultEffort", JsVal.of_str(reasoning_effort_id(def_eff)))
+    }
+    out.set_str("reasoning", reasoning)
+    return out
+}

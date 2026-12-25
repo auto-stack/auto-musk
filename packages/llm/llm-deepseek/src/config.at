@@ -1,0 +1,606 @@
+// Pure Auto `@deepseek-ai/dsh-llm-deepseek` config & resolution mirrored from
+// `packages/llm/llm-deepseek/src/config.ts`
+// (blob 630ccea010c8216df0f24525eea4ecb26662bb3a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Node `new URL()` validation for `baseURL` is implemented via a pure-Auto HTTP(S) URL parser
+// (zero native bindings, documented in `config.toml` `[gaps]`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.is_volatile
+use cosmokit.index.volatile_get
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.throw_js_val
+use dsh_llm.index.resolve_retry_policy
+use dsh_llm.index.retry_policy_schema
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+use schemastery.index.Schema
+use schemastery.index.schema_array
+use schemastery.index.schema_const
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_union
+use util_values.index.deep_equal_json
+use defaults.DEFAULT_CONTEXT_WINDOW
+use defaults.DEFAULT_FILE_EXPIRY_SECONDS
+use defaults.DEFAULT_FILE_QUOTA_CLEANUP_BATCH
+use defaults.DEFAULT_FILE_REFRESH_MARGIN_SECONDS
+use defaults.DEFAULT_FILES_API_TIMEOUT_MS
+use defaults.DEFAULT_IMAGE_OFFLOAD_BYTE_QUANTUM
+use defaults.DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM
+use defaults.DEFAULT_INLINE_IMAGE_OFFLOAD_BYTE_QUANTUM
+use defaults.DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES
+use defaults.DEFAULT_MAX_TOKENS
+use defaults.DEFAULT_STREAM_IDLE_TIMEOUT_MS
+use models.default_models
+use request_pricing.DEFAULT_MAX_IMAGES_PER_REQUEST
+use request_pricing.DEFAULT_MAX_REQUEST_FILES_BYTES
+use request_pricing.DEFAULT_REQUEST_IMAGE_MAX_BYTES
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 8
+
+/// Public API default; the internal endpoint comes from `$DEEPSEEK_BASE_URL`.
+pub const PUBLIC_BASE_URL Str = "https://api.deepseek.com/anthropic"
+
+const BASE_URL_ENV Str = "DEEPSEEK_BASE_URL"
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+fn cf_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cf_throw(msg Str) void {
+    throw_js_val(new_error_with_stack(msg, ""))
+}
+
+fn cf_is_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var x = v.as_f64()
+        var tr i64 = x.to(i64)
+        var diff = x - tr.to(f64)
+        if diff != 0.0d { return false }
+        if x < -MAX_SAFE_INT_F64 || x > MAX_SAFE_INT_F64 { return false }
+        return true
+    }
+    return false
+}
+
+fn cf_as_num(v JsVal) f64 {
+    if v.tag() == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    return v.as_f64()
+}
+
+fn cf_is_finite_num(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var x = v.as_f64()
+        return x == x && x > -1.0d / 0.0d && x < 1.0d / 0.0d
+    }
+    return false
+}
+
+fn cf_ascii_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn cf_arr_has_str(arr JsVal, target Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var el = arr.arr_get(i)
+        if el.tag() == TAG_STR && el.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn cf_validate_base_url(raw Str) void {
+    // Reject empty or control/whitespace characters.
+    var i = 0
+    while i < raw.len() {
+        var cp = raw.char_at(i).to_codepoint()
+        if cp <= 32 || cp == 127 {
+            cf_throw("Invalid URL: " + raw)
+            return
+        }
+        i = i + 1
+    }
+    var sep_idx = -1
+    var k = 0
+    while k + 2 < raw.len() {
+        if raw.slice(k, k + 3).to(Str) == "://" {
+            sep_idx = k
+            break
+        }
+        k = k + 1
+    }
+    if sep_idx <= 0 {
+        cf_throw("Invalid URL: " + raw)
+        return
+    }
+    var scheme = cf_ascii_lower(raw.slice(0, sep_idx).to(Str))
+    if scheme != "http" && scheme != "https" {
+        cf_throw("llm-deepseek: Messages baseURL must be an HTTP(S) root without credentials, query, or fragment")
+        return
+    }
+    var rest = raw.slice(sep_idx + 3, raw.len()).to(Str)
+    var auth_end = rest.len()
+    var j = 0
+    while j < rest.len() {
+        var ch = rest.slice(j, j + 1).to(Str)
+        if ch == "/" || ch == "?" || ch == "#" {
+            auth_end = j
+            break
+        }
+        j = j + 1
+    }
+    var authority = rest.slice(0, auth_end).to(Str)
+    if authority.len() == 0 {
+        cf_throw("Invalid URL: " + raw)
+        return
+    }
+    var a = 0
+    while a < authority.len() {
+        if authority.slice(a, a + 1).to(Str) == "@" {
+            cf_throw("llm-deepseek: Messages baseURL must be an HTTP(S) root without credentials, query, or fragment")
+            return
+        }
+        a = a + 1
+    }
+    var m = auth_end
+    while m < rest.len() {
+        var ch = rest.slice(m, m + 1).to(Str)
+        if ch == "?" || ch == "#" {
+            cf_throw("llm-deepseek: Messages baseURL must be an HTTP(S) root without credentials, query, or fragment")
+            return
+        }
+        m = m + 1
+    }
+}
+
+/// Read the current value behind every reference of a validated Config (`plainOptions`).
+pub fn plain_options(config JsVal) JsVal {
+    var out = JsVal.of_object()
+    if config.tag() != TAG_OBJECT {
+        return out
+    }
+    var keys = config.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var v = cf_gp(config.share(), k.clone())
+        if is_volatile(v.share()) {
+            out.set_str(k, volatile_get(v))
+        } else {
+            out.set_str(k, v)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Schemas of catalog-entry fields other than `id` and `inputModalities` (`catalogModelFields`).
+pub fn catalog_model_fields() JsVal {
+    var f = JsVal.of_object()
+    f.set_str("name", schema_string().raw)
+    f.set_str("description", schema_string().raw)
+    f.set_str("contextWindow", schema_number().step_int(1).min_int(1).raw)
+    f.set_str("maxTokens", schema_number().step_int(1).min_int(1).raw)
+
+    var pb = List<JsVal>.new()
+    pb.push(schema_number().step_int(1).min_int(1).raw)
+    pb.push(schema_const(JsVal.of_str("low")).raw)
+    f.set_str("imagePixelBudget", schema_union(pb).raw)
+
+    f.set_str("imageMaxBytes", schema_number().step_int(1).min_int(1).raw)
+    f.set_str("systemPromptUpdate", schema_const(JsVal.of_str("in-history")).raw)
+
+    var tu = List<JsVal>.new()
+    tu.push(schema_const(JsVal.of_str("in-history")).raw)
+    tu.push(schema_const(JsVal.of_str("addition-only")).raw)
+    f.set_str("toolUpdate", schema_union(tu).raw)
+    return f
+}
+
+fn cf_catalog_model_schema() Schema {
+    var d = catalog_model_fields()
+    d.set_str("id", schema_string().required_default().raw)
+    var mods = List<JsVal>.new()
+    mods.push(schema_const(JsVal.of_str("text")).raw)
+    mods.push(schema_const(JsVal.of_str("image")).raw)
+    var def_mods = JsVal.of_array()
+    def_mods.arr_push(JsVal.of_str("text"))
+    d.set_str("inputModalities", schema_array(schema_union(mods).raw).min_int(1).default_val(def_mods).raw)
+    return schema_object(d)
+}
+
+/// Shared schema fields for Messages protocol options (`deepSeekConfigFields`).
+pub fn deep_seek_config_fields() JsVal {
+    var f = JsVal.of_object()
+    f.set_str("baseURL", schema_string().volatile().raw)
+
+    var th = List<JsVal>.new()
+    th.push(schema_const(JsVal.of_str("enabled")).raw)
+    th.push(schema_const(JsVal.of_str("disabled")).raw)
+    f.set_str("thinking", schema_union(th).volatile().raw)
+
+    var eff = List<JsVal>.new()
+    eff.push(schema_const(JsVal.of_str("off")).raw)
+    eff.push(schema_const(JsVal.of_str("low")).raw)
+    eff.push(schema_const(JsVal.of_str("high")).raw)
+    eff.push(schema_const(JsVal.of_str("max")).raw)
+    f.set_str("reasoningEffort", schema_union(eff).volatile().raw)
+
+    f.set_str("maxTokens", schema_number().step_int(1).min_int(1).max_f64(MAX_SAFE_INT_F64).default_val(JsVal.of_int(DEFAULT_MAX_TOKENS)).volatile().raw)
+    f.set_str("defaultContextWindow", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEFAULT_CONTEXT_WINDOW)).volatile().raw)
+    f.set_str("models", schema_array(cf_catalog_model_schema().raw).default_val(default_models()).volatile().raw)
+    f.set_str("streamIdleTimeoutMs", schema_number().min_f64(0.0d).max_f64(MAX_TIMER_DELAY_MS.to(f64)).default_val(JsVal.of_int(DEFAULT_STREAM_IDLE_TIMEOUT_MS)).volatile().raw)
+    f.set_str("maxRequestFilesBytes", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEFAULT_MAX_REQUEST_FILES_BYTES)).volatile().raw)
+    f.set_str("maxInlineRequestImageBytes", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES)).volatile().raw)
+    f.set_str("maxImagesPerRequest", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEFAULT_MAX_IMAGES_PER_REQUEST)).volatile().raw)
+    f.set_str("imageOffloadByteQuantum", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEFAULT_IMAGE_OFFLOAD_BYTE_QUANTUM)).volatile().raw)
+    f.set_str("inlineImageOffloadByteQuantum", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEFAULT_INLINE_IMAGE_OFFLOAD_BYTE_QUANTUM)).volatile().raw)
+    f.set_str("imageOffloadCountQuantum", schema_number().step_int(1).min_int(1).default_val(JsVal.of_int(DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM)).volatile().raw)
+    f.set_str("filesApiTimeoutMs", schema_number().min_f64(0.0d).max_f64(MAX_TIMER_DELAY_MS.to(f64)).default_val(JsVal.of_int(DEFAULT_FILES_API_TIMEOUT_MS)).volatile().raw)
+    f.set_str("fileExpiresAfterSeconds", schema_number().step_int(1).min_int(3600).max_int(2592000).default_val(JsVal.of_int(DEFAULT_FILE_EXPIRY_SECONDS)).volatile().raw)
+    f.set_str("fileRefreshMarginSeconds", schema_number().step_int(1).min_int(0).default_val(JsVal.of_int(DEFAULT_FILE_REFRESH_MARGIN_SECONDS)).volatile().raw)
+    f.set_str("fileQuotaCleanupBatch", schema_number().step_int(1).min_int(1).max_int(1000).default_val(JsVal.of_int(DEFAULT_FILE_QUOTA_CLEANUP_BATCH)).volatile().raw)
+    f.set_str("retryPolicy", retry_policy_schema().volatile().raw)
+    return f
+}
+
+/// Complete plugin `Config` Schemastery object schema.
+pub fn config_schema() Schema {
+    return schema_object(deep_seek_config_fields())
+}
+
+fn cf_resolve_models(raw_models JsVal) JsVal {
+    var src = raw_models
+    if src.tag() == TAG_UNDEFINED {
+        src = default_models()
+    }
+    var seen = List<Str>.new()
+    var out = JsVal.of_array()
+    var i = 0
+    while i < src.arr_len() {
+        var model = src.arr_get(i)
+        if proxy_has(model.share(), JsKey.str("imageDetail")) && model.has_own(JsKey.str("imageDetail")) {
+            cf_throw("llm-deepseek: catalog model imageDetail is no longer supported; use imagePixelBudget")
+            return out
+        }
+        var id_s = cf_gp(model.share(), "id").as_str()
+        if id_s.len() == 0 {
+            cf_throw("llm-deepseek: catalog model ids must be non-empty")
+            return out
+        }
+        var name_v = cf_gp(model.share(), "name")
+        if name_v.tag() != TAG_UNDEFINED && name_v.as_str().len() == 0 {
+            cf_throw("llm-deepseek: catalog model \"" + id_s + "\" has an empty name")
+            return out
+        }
+        var cw_v = cf_gp(model.share(), "contextWindow")
+        if cw_v.tag() != TAG_UNDEFINED && (!cf_is_safe_int(cw_v.share()) || cf_as_num(cw_v.share()) <= 0.0d) {
+            cf_throw("llm-deepseek: catalog model \"" + id_s + "\" contextWindow must be a positive integer")
+            return out
+        }
+        var mt_v = cf_gp(model.share(), "maxTokens")
+        if mt_v.tag() != TAG_UNDEFINED && (!cf_is_safe_int(mt_v.share()) || cf_as_num(mt_v.share()) <= 0.0d) {
+            cf_throw("llm-deepseek: catalog model \"" + id_s + "\" maxTokens must be a positive integer")
+            return out
+        }
+        var mods_v = cf_gp(model.share(), "inputModalities")
+        var mods = JsVal.of_array()
+        if mods_v.tag() == TAG_UNDEFINED {
+            mods.arr_push(JsVal.of_str("text"))
+        } else {
+            mods = mods_v
+        }
+        if mods.arr_len() == 0 {
+            cf_throw("llm-deepseek: catalog model \"" + id_s + "\" inputModalities must not be empty")
+            return out
+        }
+        var has_image = false
+        var seen_mods = List<Str>.new()
+        var mi = 0
+        while mi < mods.arr_len() {
+            var mv = mods.arr_get(mi)
+            if mv.tag() != TAG_STR {
+                cf_throw("llm-deepseek: catalog model \"" + id_s + "\" inputModalities must contain only \"text\" and \"image\"")
+                return out
+            }
+            var ms = mv.as_str()
+            if ms != "text" && ms != "image" {
+                cf_throw("llm-deepseek: catalog model \"" + id_s + "\" inputModalities must contain only \"text\" and \"image\"")
+                return out
+            }
+            var dup = false
+            var si = 0
+            while si < seen_mods.len() {
+                if seen_mods.get(si).clone() == ms { dup = true }
+                si = si + 1
+            }
+            if dup {
+                cf_throw("llm-deepseek: catalog model \"" + id_s + "\" inputModalities must not contain duplicates")
+                return out
+            }
+            seen_mods.push(ms.clone())
+            if ms == "image" { has_image = true }
+            mi = mi + 1
+        }
+        var ipb_v = cf_gp(model.share(), "imagePixelBudget")
+        var imb_v = cf_gp(model.share(), "imageMaxBytes")
+        if !has_image && (ipb_v.tag() != TAG_UNDEFINED || imb_v.tag() != TAG_UNDEFINED) {
+            cf_throw("llm-deepseek: text-only catalog model \"" + id_s + "\" cannot declare image request limits")
+            return out
+        }
+        if ipb_v.tag() != TAG_UNDEFINED {
+            var is_low = ipb_v.tag() == TAG_STR && ipb_v.as_str() == "low"
+            if !is_low && (!cf_is_safe_int(ipb_v.share()) || cf_as_num(ipb_v.share()) <= 0.0d) {
+                cf_throw("llm-deepseek: catalog model \"" + id_s + "\" imagePixelBudget must be \"low\" or a positive safe integer")
+                return out
+            }
+        }
+        if imb_v.tag() != TAG_UNDEFINED && (!cf_is_safe_int(imb_v.share()) || cf_as_num(imb_v.share()) <= 0.0d) {
+            cf_throw("llm-deepseek: catalog model \"" + id_s + "\" imageMaxBytes must be a positive safe integer")
+            return out
+        }
+        var spu_v = cf_gp(model.share(), "systemPromptUpdate")
+        if spu_v.tag() != TAG_UNDEFINED {
+            if spu_v.tag() != TAG_STR || spu_v.as_str() != "in-history" {
+                cf_throw("llm-deepseek: catalog model \"" + id_s + "\" systemPromptUpdate must be \"in-history\" when present")
+                return out
+            }
+        }
+        var tu_v = cf_gp(model.share(), "toolUpdate")
+        if tu_v.tag() != TAG_UNDEFINED {
+            var ts = ""
+            if tu_v.tag() == TAG_STR { ts = tu_v.as_str() }
+            if ts != "in-history" && ts != "addition-only" {
+                cf_throw("llm-deepseek: catalog model \"" + id_s + "\" toolUpdate must be \"in-history\" or \"addition-only\" when present")
+                return out
+            }
+        }
+        var seen_dup = false
+        var di = 0
+        while di < seen.len() {
+            if seen.get(di).clone() == id_s { seen_dup = true }
+            di = di + 1
+        }
+        if seen_dup {
+            cf_throw("llm-deepseek: duplicate catalog model \"" + id_s + "\"")
+            return out
+        }
+        seen.push(id_s.clone())
+
+        var entry = JsVal.of_object()
+        entry.set_str("id", JsVal.of_str(id_s))
+        if name_v.tag() != TAG_UNDEFINED { entry.set_str("name", name_v) }
+        var desc_v = cf_gp(model.share(), "description")
+        if desc_v.tag() != TAG_UNDEFINED { entry.set_str("description", desc_v) }
+        if cw_v.tag() != TAG_UNDEFINED { entry.set_str("contextWindow", cw_v) }
+        if mt_v.tag() != TAG_UNDEFINED { entry.set_str("maxTokens", mt_v) }
+        if spu_v.tag() != TAG_UNDEFINED { entry.set_str("systemPromptUpdate", spu_v) }
+        if tu_v.tag() != TAG_UNDEFINED { entry.set_str("toolUpdate", tu_v) }
+        var mods_copy = JsVal.of_array()
+        var ci = 0
+        while ci < mods.arr_len() {
+            mods_copy.arr_push(mods.arr_get(ci))
+            ci = ci + 1
+        }
+        entry.set_str("inputModalities", mods_copy)
+        if has_image {
+            if ipb_v.tag() != TAG_UNDEFINED { entry.set_str("imagePixelBudget", ipb_v) }
+            if imb_v.tag() != TAG_UNDEFINED {
+                entry.set_str("imageMaxBytes", imb_v)
+            } else {
+                entry.set_str("imageMaxBytes", JsVal.of_int(DEFAULT_REQUEST_IMAGE_MAX_BYTES))
+            }
+        }
+        out.arr_push(entry)
+        i = i + 1
+    }
+    return out
+}
+
+/// Whether a resolved catalog equals the built-in catalog (`isBuiltInCatalog`).
+pub fn is_built_in_catalog(models JsVal) bool {
+    return deep_equal_json(models, cf_resolve_models(default_models()))
+}
+
+/// Validate raw config and produce resolved protocol options (`resolveAdapterOptions`).
+pub fn resolve_adapter_options(config JsVal, environment JsVal) JsVal {
+    if config.tag() == TAG_OBJECT && config.has_own(JsKey.str("protocol")) {
+        cf_throw("llm-deepseek: protocol is not configurable; remove it and use a Messages-compatible baseURL")
+        return JsVal.of_undefined()
+    }
+    var thinking_v = cf_gp(config.share(), "thinking")
+    var effort_v = cf_gp(config.share(), "reasoningEffort")
+    if thinking_v.tag() == TAG_STR && thinking_v.as_str() == "disabled" && effort_v.tag() != TAG_UNDEFINED {
+        var es = ""
+        if effort_v.tag() == TAG_STR { es = effort_v.as_str() }
+        if es != "off" {
+            cf_throw("llm-deepseek: only reasoningEffort \"off\" can be configured when thinking is disabled")
+            return JsVal.of_undefined()
+        }
+    }
+    var dcw_v = cf_gp(config.share(), "defaultContextWindow")
+    if dcw_v.tag() != TAG_UNDEFINED && (!cf_is_safe_int(dcw_v.share()) || cf_as_num(dcw_v.share()) <= 0.0d) {
+        cf_throw("llm-deepseek: defaultContextWindow must be a positive integer")
+        return JsVal.of_undefined()
+    }
+    var mt_v = cf_gp(config.share(), "maxTokens")
+    if mt_v.tag() != TAG_UNDEFINED && (!cf_is_safe_int(mt_v.share()) || cf_as_num(mt_v.share()) <= 0.0d) {
+        cf_throw("llm-deepseek: maxTokens must be a positive safe integer")
+        return JsVal.of_undefined()
+    }
+    var idle_v = cf_gp(config.share(), "streamIdleTimeoutMs")
+    var idle = JsVal.of_int(DEFAULT_STREAM_IDLE_TIMEOUT_MS)
+    if idle_v.tag() != TAG_UNDEFINED { idle = idle_v }
+    if !cf_is_finite_num(idle.share()) || cf_as_num(idle.share()) <= 0.0d || cf_as_num(idle.share()) > MAX_TIMER_DELAY_MS.to(f64) {
+        cf_throw("llm-deepseek: streamIdleTimeoutMs must be a positive finite number no greater than " + MAX_TIMER_DELAY_MS.to(Str))
+        return JsVal.of_undefined()
+    }
+    var mrfb_v = cf_gp(config.share(), "maxRequestFilesBytes")
+    var mrfb = JsVal.of_int(DEFAULT_MAX_REQUEST_FILES_BYTES)
+    if mrfb_v.tag() != TAG_UNDEFINED { mrfb = mrfb_v }
+    if !cf_is_safe_int(mrfb.share()) || cf_as_num(mrfb.share()) <= 0.0d {
+        cf_throw("llm-deepseek: maxRequestFilesBytes must be a positive safe integer")
+        return JsVal.of_undefined()
+    }
+    var mirib_v = cf_gp(config.share(), "maxInlineRequestImageBytes")
+    var mirib = JsVal.of_int(DEFAULT_MAX_INLINE_REQUEST_IMAGE_BYTES)
+    if mirib_v.tag() != TAG_UNDEFINED { mirib = mirib_v }
+    if !cf_is_safe_int(mirib.share()) || cf_as_num(mirib.share()) <= 0.0d {
+        cf_throw("llm-deepseek: maxInlineRequestImageBytes must be a positive safe integer")
+        return JsVal.of_undefined()
+    }
+    var mipr_v = cf_gp(config.share(), "maxImagesPerRequest")
+    var mipr = JsVal.of_int(DEFAULT_MAX_IMAGES_PER_REQUEST)
+    if mipr_v.tag() != TAG_UNDEFINED { mipr = mipr_v }
+    if !cf_is_safe_int(mipr.share()) || cf_as_num(mipr.share()) <= 0.0d {
+        cf_throw("llm-deepseek: maxImagesPerRequest must be a positive safe integer")
+        return JsVal.of_undefined()
+    }
+    var iobq_v = cf_gp(config.share(), "imageOffloadByteQuantum")
+    var iobq = JsVal.of_int(DEFAULT_IMAGE_OFFLOAD_BYTE_QUANTUM)
+    if iobq_v.tag() != TAG_UNDEFINED { iobq = iobq_v }
+    if !cf_is_safe_int(iobq.share()) || cf_as_num(iobq.share()) <= 0.0d {
+        cf_throw("llm-deepseek: imageOffloadByteQuantum must be a positive safe integer")
+        return JsVal.of_undefined()
+    }
+    if cf_as_num(iobq.share()) > cf_as_num(mrfb.share()) {
+        cf_throw("llm-deepseek: imageOffloadByteQuantum must not exceed maxRequestFilesBytes")
+        return JsVal.of_undefined()
+    }
+    var iiobq_v = cf_gp(config.share(), "inlineImageOffloadByteQuantum")
+    var iiobq = JsVal.of_int(DEFAULT_INLINE_IMAGE_OFFLOAD_BYTE_QUANTUM)
+    if iiobq_v.tag() != TAG_UNDEFINED { iiobq = iiobq_v }
+    if !cf_is_safe_int(iiobq.share()) || cf_as_num(iiobq.share()) <= 0.0d {
+        cf_throw("llm-deepseek: inlineImageOffloadByteQuantum must be a positive safe integer")
+        return JsVal.of_undefined()
+    }
+    if cf_as_num(iiobq.share()) > cf_as_num(mirib.share()) {
+        cf_throw("llm-deepseek: inlineImageOffloadByteQuantum must not exceed maxInlineRequestImageBytes")
+        return JsVal.of_undefined()
+    }
+    var iocq_v = cf_gp(config.share(), "imageOffloadCountQuantum")
+    var iocq = JsVal.of_int(DEFAULT_IMAGE_OFFLOAD_COUNT_QUANTUM)
+    if iocq_v.tag() != TAG_UNDEFINED { iocq = iocq_v }
+    if !cf_is_safe_int(iocq.share()) || cf_as_num(iocq.share()) <= 0.0d {
+        cf_throw("llm-deepseek: imageOffloadCountQuantum must be a positive safe integer")
+        return JsVal.of_undefined()
+    }
+    if cf_as_num(iocq.share()) > cf_as_num(mipr.share()) {
+        cf_throw("llm-deepseek: imageOffloadCountQuantum must not exceed maxImagesPerRequest")
+        return JsVal.of_undefined()
+    }
+    var fato_v = cf_gp(config.share(), "filesApiTimeoutMs")
+    var fato = JsVal.of_int(DEFAULT_FILES_API_TIMEOUT_MS)
+    if fato_v.tag() != TAG_UNDEFINED { fato = fato_v }
+    if !cf_is_finite_num(fato.share()) || cf_as_num(fato.share()) <= 0.0d || cf_as_num(fato.share()) > MAX_TIMER_DELAY_MS.to(f64) {
+        cf_throw("llm-deepseek: filesApiTimeoutMs must be a positive finite number no greater than " + MAX_TIMER_DELAY_MS.to(Str))
+        return JsVal.of_undefined()
+    }
+    var feas_v = cf_gp(config.share(), "fileExpiresAfterSeconds")
+    var feas = JsVal.of_int(DEFAULT_FILE_EXPIRY_SECONDS)
+    if feas_v.tag() != TAG_UNDEFINED { feas = feas_v }
+    if !cf_is_safe_int(feas.share()) || cf_as_num(feas.share()) < 3600.0d || cf_as_num(feas.share()) > 2592000.0d {
+        cf_throw("llm-deepseek: fileExpiresAfterSeconds must be an integer from 3600 through 2592000")
+        return JsVal.of_undefined()
+    }
+    var frms_v = cf_gp(config.share(), "fileRefreshMarginSeconds")
+    var frms = JsVal.of_int(DEFAULT_FILE_REFRESH_MARGIN_SECONDS)
+    if frms_v.tag() != TAG_UNDEFINED { frms = frms_v }
+    if !cf_is_safe_int(frms.share()) || cf_as_num(frms.share()) < 0.0d || cf_as_num(frms.share()) >= cf_as_num(feas.share()) {
+        cf_throw("llm-deepseek: fileRefreshMarginSeconds must be a non-negative integer below fileExpiresAfterSeconds")
+        return JsVal.of_undefined()
+    }
+    var fqcb_v = cf_gp(config.share(), "fileQuotaCleanupBatch")
+    var fqcb = JsVal.of_int(DEFAULT_FILE_QUOTA_CLEANUP_BATCH)
+    if fqcb_v.tag() != TAG_UNDEFINED { fqcb = fqcb_v }
+    if !cf_is_safe_int(fqcb.share()) || cf_as_num(fqcb.share()) < 1.0d || cf_as_num(fqcb.share()) > 1000.0d {
+        cf_throw("llm-deepseek: fileQuotaCleanupBatch must be an integer from 1 through 1000")
+        return JsVal.of_undefined()
+    }
+
+    var base_url = PUBLIC_BASE_URL
+    var base_v = cf_gp(config.share(), "baseURL")
+    if base_v.tag() != TAG_UNDEFINED {
+        base_url = base_v.as_str()
+    } else if !is_nullable(environment) {
+        var gfn = cf_gp(environment.share(), "get")
+        if gfn.tag() != TAG_UNDEFINED {
+            var a = List<JsVal>.new()
+            a.push(JsVal.of_str(BASE_URL_ENV))
+            var env_hit = proxy_apply(gfn, environment, a)
+            if !is_nullable(env_hit) {
+                var ev = cf_gp(env_hit, "value")
+                if ev.tag() == TAG_STR {
+                    base_url = ev.as_str()
+                }
+            }
+        }
+    }
+    cf_validate_base_url(base_url.clone())
+
+    var defaults_obj = JsVal.of_object()
+    if thinking_v.tag() != TAG_UNDEFINED { defaults_obj.set_str("thinking", thinking_v) }
+    if effort_v.tag() != TAG_UNDEFINED { defaults_obj.set_str("reasoningEffort", effort_v) }
+
+    var file_policy = JsVal.of_object()
+    file_policy.set_str("expiresAfterSeconds", feas)
+    file_policy.set_str("refreshMarginSeconds", frms)
+    file_policy.set_str("quotaCleanupBatch", fqcb)
+
+    var out = JsVal.of_object()
+    out.set_str("baseURL", JsVal.of_str(base_url))
+    out.set_str("defaults", defaults_obj)
+    if mt_v.tag() != TAG_UNDEFINED { out.set_str("maxTokens", mt_v) } else { out.set_str("maxTokens", JsVal.of_int(DEFAULT_MAX_TOKENS)) }
+    if dcw_v.tag() != TAG_UNDEFINED { out.set_str("defaultContextWindow", dcw_v) } else { out.set_str("defaultContextWindow", JsVal.of_int(DEFAULT_CONTEXT_WINDOW)) }
+    out.set_str("models", cf_resolve_models(cf_gp(config.share(), "models")))
+    out.set_str("streamIdleTimeoutMs", idle)
+    out.set_str("maxRequestFilesBytes", mrfb)
+    out.set_str("maxInlineRequestImageBytes", mirib)
+    out.set_str("maxImagesPerRequest", mipr)
+    out.set_str("imageOffloadByteQuantum", iobq)
+    out.set_str("inlineImageOffloadByteQuantum", iiobq)
+    out.set_str("imageOffloadCountQuantum", iocq)
+    out.set_str("filesApiTimeoutMs", fato)
+    out.set_str("filePolicy", file_policy)
+    out.set_str("retryPolicy", resolve_retry_policy(cf_gp(config, "retryPolicy"), "llm-deepseek: retryPolicy"))
+    return out
+}
