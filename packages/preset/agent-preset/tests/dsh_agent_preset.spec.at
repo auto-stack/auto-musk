@@ -1,0 +1,247 @@
+// Auto behavioral spec for PLAN-137 (`@deepseek-ai/dsh-agent-preset`, 1/1 complete, closes `packages/preset/` 3/3).
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.new_error_with_stack
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_agent_preset.index.agent_preset_config_schema
+use dsh_agent_preset.index.js_agent_preset_ctor
+use loader.index.entry_group_key
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "on_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        st.set_str("err", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "stub_register" {
+        var cfg = args.get(0).share()
+        var pid = gp(cfg.share(), "id")
+        gp(st.share(), "registered").arr_push(cfg)
+        var d_st = JsVal.of_object()
+        d_st.set_str("id", pid)
+        d_st.set_str("disposed", gp(st, "disposed"))
+        return promise_resolve(mk_cb("stub_dispose", d_st))
+    }
+    if op == "stub_dispose" {
+        gp(st.share(), "disposed").arr_push(gp(st, "id"))
+        return JsVal.of_undefined()
+    }
+    if op == "stub_reject" {
+        return promise_reject(new_error_with_stack("preset conflict", "Error: preset conflict"))
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("on_ok", box.share()), mk_cb("on_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn make_preset_cfg(id Str, name Str, ord int) JsVal {
+    var c = JsVal.of_object()
+    c.set_str("id", JsVal.of_str(id))
+    c.set_str("name", JsVal.of_str(name))
+    c.set_str("order", JsVal.of_int(ord))
+    c.set_str("plugins", JsVal.of_array())
+    return c
+}
+
+fn case_1() void {
+    var cid = "case_1_static_metadata_and_entry_group"
+    var ctor = js_agent_preset_ctor()
+    var eg_v = proxy_get(ctor.share(), JsKey.sym(entry_group_key()), ctor.share())
+    var f1 = JsVal.of_object()
+    f1.set_str("inject", gp(ctor.share(), "inject"))
+    f1.set_str("entry_group", eg_v)
+    emit_trace(cid, 1, "static_meta", f1)
+
+    var s = agent_preset_config_schema()
+    var valid = s.standard().validate(make_preset_cfg("std", "Standard", 1))
+    var miss_id = JsVal.of_object(); miss_id.set_str("plugins", JsVal.of_array())
+    var bad_id = s.standard().validate(miss_id)
+    var miss_p = JsVal.of_object(); miss_p.set_str("id", JsVal.of_str("x"))
+    var bad_plugins = s.standard().validate(miss_p)
+    var f2 = JsVal.of_object()
+    f2.set_str("valid_ok", JsVal.of_bool(valid.issue_count() == 0))
+    f2.set_str("missing_id_rejected", JsVal.of_bool(bad_id.issue_count() > 0))
+    f2.set_str("missing_plugins_rejected", JsVal.of_bool(bad_plugins.issue_count() > 0))
+    emit_trace(cid, 2, "config_validation", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_mount_registers_preset_and_disposes"
+    var ctx = Context.new().js_val
+    var reg_list = JsVal.of_array()
+    var disp_list = JsVal.of_array()
+    var sst = JsVal.of_object()
+    sst.set_str("registered", reg_list.share())
+    sst.set_str("disposed", disp_list.share())
+    var svc = JsVal.of_object()
+    svc.set_str("register", mk_cb("stub_register", sst))
+    var _p = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("agentPresets"), svc)
+
+    var cfg = make_preset_cfg("minimal", "Minimal", 10)
+    var fib = call_2(gp(ctx.share(), "plugin"), ctx.share(), js_agent_preset_ctor(), cfg)
+    var _w = await_p(fib.share())
+    var first_id = ""
+    if reg_list.arr_len() > 0 {
+        var fid_v = gp(reg_list.arr_get(0), "id")
+        if !is_nullable(fid_v.share()) {
+            first_id = fid_v.as_str()
+        }
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("registered_count", JsVal.of_int(reg_list.arr_len()))
+    f1.set_str("registered_id", JsVal.of_str(first_id))
+    f1.set_str("disposed_count", JsVal.of_int(disp_list.arr_len()))
+    emit_trace(cid, 1, "mounted", f1)
+
+    var _df = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    var f2 = JsVal.of_object()
+    f2.set_str("disposed", disp_list)
+    emit_trace(cid, 2, "disposed", f2)
+    var rf = gp(ctx, "fiber")
+    var _d = await_p(call_0(gp(rf.share(), "dispose"), rf))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_register_rejection_fails_fiber"
+    var ctx = Context.new().js_val
+    var svc = JsVal.of_object()
+    svc.set_str("register", mk_cb("stub_reject", JsVal.of_undefined()))
+    var _p = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("agentPresets"), svc)
+
+    var fib = call_2(gp(ctx.share(), "plugin"), ctx.share(), js_agent_preset_ctor(), make_preset_cfg("dup", "Dup", 2))
+    var r = await_p(fib.share())
+    var ok_v = gp(r.share(), "ok")
+    var msg = ""
+    if !ok_v.as_bool() {
+        msg = gp(gp(r, "err"), "message").as_str()
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("rejected", JsVal.of_bool(!ok_v.as_bool()))
+    f1.set_str("message", JsVal.of_str(msg))
+    emit_trace(cid, 1, "register_rejected", f1)
+
+    var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    var f2 = JsVal.of_object()
+    f2.set_str("disposed_after_reject", JsVal.of_bool(true))
+    emit_trace(cid, 2, "cleanup_ok", f2)
+    var rf = gp(ctx, "fiber")
+    var _dr = await_p(call_0(gp(rf.share(), "dispose"), rf))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_multiple_presets_independent_lifecycle"
+    var ctx = Context.new().js_val
+    var reg_list = JsVal.of_array()
+    var disp_list = JsVal.of_array()
+    var sst = JsVal.of_object()
+    sst.set_str("registered", reg_list.share())
+    sst.set_str("disposed", disp_list.share())
+    var svc = JsVal.of_object()
+    svc.set_str("register", mk_cb("stub_register", sst))
+    var _p = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("agentPresets"), svc)
+
+    var fib1 = call_2(gp(ctx.share(), "plugin"), ctx.share(), js_agent_preset_ctor(), make_preset_cfg("p1", "One", 1))
+    var _w1 = await_p(fib1.share())
+    var fib2 = call_2(gp(ctx.share(), "plugin"), ctx.share(), js_agent_preset_ctor(), make_preset_cfg("p2", "Two", 2))
+    var _w2 = await_p(fib2.share())
+    var _d1 = await_p(call_0(gp(fib1.share(), "dispose"), fib1))
+    var f1 = JsVal.of_object()
+    f1.set_str("registered_count", JsVal.of_int(reg_list.arr_len()))
+    f1.set_str("disposed_after_first", disp_list.share())
+    emit_trace(cid, 1, "first_disposed", f1)
+
+    var _d2 = await_p(call_0(gp(fib2.share(), "dispose"), fib2))
+    var f2 = JsVal.of_object()
+    f2.set_str("disposed_after_second", disp_list)
+    emit_trace(cid, 2, "second_disposed", f2)
+    var rf = gp(ctx, "fiber")
+    var _dr = await_p(call_0(gp(rf.share(), "dispose"), rf))
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}
