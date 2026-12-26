@@ -1,0 +1,365 @@
+// Pure Auto `@deepseek-ai/dsh-compaction-tool-result-pruner` service mirrored from
+// `packages/compaction/compaction-tool-result-pruner/src/index.ts`
+// (blob 5f536bfc9b9848d2de0c807c9c8d255cd45914b8) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+pub use config.PRUNE_MARKER
+pub use config.code_point_length
+pub use config.defaults_config
+pub use config.resolve_config
+pub use types.tool_result_pruner_types_marker
+
+use config.join_code_point_head_tail
+use config.split_code_points
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use dsh_llm.index.freeze_message
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+/// Structural carrier for `ToolResultPruner`.
+pub type ToolResultPruner {
+    pub js_val JsVal
+}
+
+var _pr_proto_box List<JsVal> = List<JsVal>.new()
+var _pr_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn pr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pr_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pr_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn pr_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn pr_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn pr_throw_err(msg Str) void {
+    throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+}
+
+fn pr_shallow_clone_with(src JsVal, override_key Str, override_val JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if k != override_key {
+            out.set_str(k.clone(), pr_gp(src.share(), k))
+        }
+        i = i + 1
+    }
+    out.set_str(override_key, override_val)
+    return out
+}
+
+/// Plugin runtime configuration schema (`ToolResultPruner.Config`).
+pub fn config_schema() JsVal {
+    var defs = defaults_config()
+    var fields = JsVal.of_object()
+    fields.set_str("thresholdChars", schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).default_val(pr_gp(defs.share(), "thresholdChars")).raw)
+    fields.set_str("headChars", schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(0)).default_val(pr_gp(defs.share(), "headChars")).raw)
+    fields.set_str("tailChars", schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(0)).default_val(pr_gp(defs, "tailChars")).raw)
+    return schema_object(fields).raw
+}
+
+fn pr_measure_content(blocks JsVal) int {
+    var chars = 0
+    var i = 0
+    while i < blocks.arr_len() {
+        var block = blocks.arr_get(i)
+        var btype = pr_gp(block.share(), "type")
+        if btype.tag() == TAG_STR && btype.as_str() == "text" {
+            var txt = pr_gp(block, "text").as_str()
+            chars = chars + code_point_length(txt)
+        }
+        i = i + 1
+    }
+    return chars
+}
+
+fn pr_max_int(a int, b int) int {
+    if a > b { return a }
+    return b
+}
+
+fn pr_min_int(a int, b int) int {
+    if a < b { return a }
+    return b
+}
+
+fn pr_prune_content(cfg JsVal, blocks JsVal) JsVal {
+    var threshold = pr_gp(cfg.share(), "thresholdChars").as_int()
+    var head_chars = pr_gp(cfg.share(), "headChars").as_int()
+    var tail_chars = pr_gp(cfg, "tailChars").as_int()
+
+    var total_chars = pr_measure_content(blocks.share())
+    if total_chars <= threshold {
+        return JsVal.of_null()
+    }
+
+    var removed_start = head_chars
+    var removed_end = total_chars - tail_chars
+    var pruned = JsVal.of_array()
+    var consumed = 0
+    var marker_inserted = false
+
+    var i = 0
+    while i < blocks.arr_len() {
+        var block = blocks.arr_get(i)
+        var btype = pr_gp(block.share(), "type")
+        if btype.tag() != TAG_STR || btype.as_str() != "text" {
+            pruned.arr_push(block)
+            i = i + 1
+            continue
+        }
+
+        var points = split_code_points(pr_gp(block.share(), "text").as_str())
+        var plen = points.len()
+        var block_start = consumed
+        var block_end = block_start + plen
+        var head_end = pr_min_int(plen, pr_max_int(0, removed_start - block_start))
+        var tail_start = pr_min_int(plen, pr_max_int(0, removed_end - block_start))
+        var intersects = block_start < removed_end && block_end > removed_start
+        var marker = ""
+        if intersects && !marker_inserted {
+            marker = PRUNE_MARKER
+            marker_inserted = true
+        }
+        var text = join_code_point_head_tail(points, head_end, marker, tail_start)
+        if text.len() > 0 {
+            pruned.arr_push(pr_shallow_clone_with(block, "text", JsVal.of_str(text)))
+        }
+        consumed = block_end
+        i = i + 1
+    }
+
+    if !marker_inserted {
+        pr_throw_err("tool-result prune: failed to locate the removed text span")
+        return JsVal.of_null()
+    }
+    var chars_after = pr_measure_content(pruned.share())
+    if chars_after > threshold || chars_after >= total_chars {
+        pr_throw_err("tool-result prune: replacement must be smaller and within threshold")
+        return JsVal.of_null()
+    }
+    return pruned
+}
+
+fn pr_prune_session(st JsVal, this_arg JsVal, session JsVal) JsVal {
+    var call_ctx = pr_gp(this_arg, "ctx")
+    var ctx_js = call_ctx
+    if is_nullable(ctx_js.share()) {
+        ctx_js = pr_gp(st.share(), "ctx")
+    }
+    var cfg = pr_gp(st, "config")
+    var token_meter = pr_gp(ctx_js, "tokenMeter")
+
+    var surface = pr_gp(session.share(), "surface")
+    var nodes = pr_gp(surface, "nodes")
+    var snap = JsVal.of_array()
+    var ni = 0
+    while ni < nodes.arr_len() {
+        snap.arr_push(nodes.arr_get(ni))
+        ni = ni + 1
+    }
+
+    var candidates = JsVal.of_array()
+    var ci = 0
+    while ci < snap.arr_len() {
+        var seq = snap.arr_get(ci)
+        var event = pr_call_1(pr_gp(session.share(), "eventAt"), session.share(), seq.share())
+        if !is_nullable(event.share()) {
+            var etype = pr_gp(event.share(), "type")
+            if etype.tag() == TAG_STR && etype.as_str() == "tool/result" {
+                var cand = JsVal.of_object()
+                cand.set_str("seq", seq)
+                cand.set_str("event", event)
+                candidates.arr_push(cand)
+            }
+        }
+        ci = ci + 1
+    }
+
+    var pruned_entries = JsVal.of_array()
+    var chars_removed = 0
+    var k = 0
+    while k < candidates.arr_len() {
+        var cand = candidates.arr_get(k)
+        var seq = pr_gp(cand.share(), "seq")
+        var event = pr_gp(cand, "event")
+        var original = pr_call_1(pr_gp(session.share(), "deriveEventMessage"), session.share(), event.share())
+        var orig_content = pr_gp(original.share(), "content")
+        var new_content = pr_prune_content(cfg.share(), orig_content.share())
+        if !is_nullable(new_content.share()) {
+            var chars_before = pr_measure_content(orig_content)
+            var chars_after = pr_measure_content(new_content.share())
+            var next_msg = pr_shallow_clone_with(original.share(), "content", new_content)
+            var message = freeze_message(next_msg)
+
+            var shadowed_range = JsVal.of_object()
+            shadowed_range.set_str("start", seq.share())
+            shadowed_range.set_str("end", seq.share())
+            var shadowed_seqs = JsVal.of_array()
+            shadowed_seqs.arr_push(seq.share())
+            var est_tokens = pr_call_1(pr_gp(token_meter.share(), "estimateMessage"), token_meter.share(), original)
+            var prune_data = JsVal.of_object()
+            prune_data.set_str("shadowedRange", shadowed_range)
+            prune_data.set_str("shadowedSeqs", shadowed_seqs)
+            prune_data.set_str("shadowedTokenCount", est_tokens)
+            var _sp = pr_call_2(pr_gp(session.share(), "append"), session.share(), JsVal.of_str("compaction/prune"), prune_data)
+
+            var ev_data = pr_gp(event, "data")
+            var rep_data = pr_shallow_clone_with(ev_data.share(), "message", message)
+            var surf_op = JsVal.of_object()
+            surf_op.set_str("op", JsVal.of_str("replace"))
+            surf_op.set_str("startSeq", seq.share())
+            surf_op.set_str("endSeq", seq.share())
+            var src_seqs = JsVal.of_array()
+            src_seqs.arr_push(seq.share())
+            var rep_opts = JsVal.of_object()
+            rep_opts.set_str("surfaceOp", surf_op)
+            rep_opts.set_str("sourceEventSeqs", src_seqs)
+            var replacement = pr_call_3(pr_gp(session.share(), "append"), session.share(), JsVal.of_str("tool/result"), rep_data, rep_opts)
+
+            var call_id = pr_gp(pr_gp(pr_gp(ev_data.share(), "message"), "source"), "callId")
+            var entry = JsVal.of_object()
+            entry.set_str("originalSeq", seq)
+            entry.set_str("replacementSeq", pr_gp(replacement, "seq"))
+            entry.set_str("callId", call_id)
+            entry.set_str("charsBefore", JsVal.of_int(chars_before))
+            entry.set_str("charsAfter", JsVal.of_int(chars_after))
+            pruned_entries.arr_push(entry)
+            chars_removed = chars_removed + (chars_before - chars_after)
+        }
+        k = k + 1
+    }
+
+    var res = JsVal.of_object()
+    res.set_str("pruned", pruned_entries)
+    res.set_str("charsRemoved", JsVal.of_int(chars_removed))
+    return res
+}
+
+fn pr_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "svc_ctor" {
+        return create_tool_result_pruner(pr_arg(args, 0), pr_arg(args, 1))
+    }
+    if op == "measureContent" {
+        return JsVal.of_int(pr_measure_content(pr_arg(args, 0)))
+    }
+    if op == "pruneContent" {
+        return pr_prune_content(pr_gp(st, "config"), pr_arg(args, 0))
+    }
+    if op == "pruneSession" {
+        return pr_prune_session(st, this_arg, pr_arg(args, 0))
+    }
+    return JsVal.of_undefined()
+}
+
+type PrCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pr_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PrCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn pr_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PrCb { op: op, st: st })
+}
+
+/// Shared prototype for `ToolResultPruner` (inherits `Service.prototype`).
+pub fn js_tool_result_pruner_proto() JsVal {
+    if _pr_proto_box.len() == 0 {
+        var p = JsVal.of_object_with_proto(pr_gp(Service.ctor_js(), "prototype"))
+        _pr_proto_box.push(p.move)
+    }
+    return _pr_proto_box.get(0).share()
+}
+
+/// JS constructor for `ToolResultPruner` (`export class ToolResultPruner extends Service`).
+pub fn js_tool_result_pruner_ctor() JsVal {
+    if _pr_ctor_box.len() == 0 {
+        var cb JsCallable = PrCb { op: "svc_ctor", st: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("ToolResultPruner", Service.ctor_js(), cb)
+        var sub_proto = js_tool_result_pruner_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), sub_proto.share(), false, false, false)
+        var _dc = define_data_descriptor(sub_proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        var inj = JsVal.of_array()
+        inj.arr_push(JsVal.of_str("tokenMeter"))
+        var _di = define_data_descriptor(ctor.share(), JsKey.str("inject"), inj, true, false, true)
+        var _cf = define_data_descriptor(ctor.share(), JsKey.str("Config"), config_schema(), true, true, true)
+        _pr_ctor_box.push(ctor.move)
+    }
+    return _pr_ctor_box.get(0).share()
+}
+
+/// Construct a `ToolResultPruner` bound to `ctx` (`new ToolResultPruner(ctx, config)`).
+pub fn create_tool_result_pruner(ctx_js JsVal, config JsVal) JsVal {
+    var root_id = 0
+    var refl = pr_gp(ctx_js.share(), "reflect")
+    if !is_nullable(refl) {
+        var rv = pr_gp(refl, "_root_id")
+        if rv.tag() == TAG_INT { root_id = rv.as_int() }
+    }
+    var ctx = Context { js_val: ctx_js.share(), root_id: root_id }
+    var inst = JsVal.of_object_with_proto(js_tool_result_pruner_proto())
+    var self_obj = Service.construct(inst, ctx, JsVal.of_str("toolResultPruner"))
+    var resolved = resolve_config(config)
+    var _dc = define_data_descriptor(self_obj.share(), JsKey.str("config"), resolved.share(), false, true, true)
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js)
+    st.set_str("config", resolved)
+    self_obj.set_str("measureContent", pr_mk_cb("measureContent", st.share()))
+    self_obj.set_str("pruneContent", pr_mk_cb("pruneContent", st.share()))
+    self_obj.set_str("pruneSession", pr_mk_cb("pruneSession", st))
+    return self_obj
+}

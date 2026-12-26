@@ -1,0 +1,499 @@
+// Auto behavioral spec for PLAN-130 (`@deepseek-ai/dsh-compaction-tool-result-pruner`, 3/3 complete).
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_compaction_tool_result_pruner.index.PRUNE_MARKER
+use dsh_compaction_tool_result_pruner.index.code_point_length
+use dsh_compaction_tool_result_pruner.index.create_tool_result_pruner
+use dsh_compaction_tool_result_pruner.index.defaults_config
+use dsh_compaction_tool_result_pruner.index.js_tool_result_pruner_ctor
+use dsh_compaction_tool_result_pruner.index.resolve_config
+use schemastery.index.js_json_stringify
+
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn str_contains(s Str, needle Str) bool {
+    var n = s.len()
+    var m = needle.len()
+    if m == 0 { return true }
+    if m > n { return false }
+    var i = 0
+    while i + m <= n {
+        if s.slice(i, i + m).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn repeat_str(s Str, count int) Str {
+    var out = ""
+    var i = 0
+    while i < count {
+        out = out + s
+        i = i + 1
+    }
+    return out
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn sp_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "on_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        st.set_str("err", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "eventAt" {
+        var seq = args.get(0).as_int()
+        var events = gp(st, "events")
+        if seq >= 0 && seq < events.arr_len() {
+            return events.arr_get(seq)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "deriveEventMessage" {
+        return gp(gp(args.get(0).share(), "data"), "message")
+    }
+    if op == "append" {
+        var events = gp(st.share(), "events")
+        var surface = gp(st, "surface")
+        var seq = events.arr_len()
+        var ev_type = args.get(0).share()
+        var ev_data = args.get(1).share()
+        var ev = JsVal.of_object()
+        ev.set_str("seq", JsVal.of_int(seq))
+        ev.set_str("type", ev_type)
+        ev.set_str("data", ev_data)
+        if args.len() > 2 && !is_nullable(args.get(2).share()) {
+            var opts = args.get(2).share()
+            var okeys = opts.own_enumerable_string_keys()
+            var oi = 0
+            while oi < okeys.len() {
+                var ok = okeys.get(oi).clone()
+                ev.set_str(ok.clone(), gp(opts.share(), ok))
+                oi = oi + 1
+            }
+            var sop = gp(opts, "surfaceOp")
+            if sop.tag() == TAG_STR && sop.as_str() == "append" {
+                surface.arr_push(JsVal.of_int(seq))
+            } else if !is_nullable(sop.share()) {
+                var kind = gp(sop.share(), "op")
+                if kind.tag() == TAG_STR && kind.as_str() == "replace" {
+                    var start_seq = gp(sop, "startSeq").as_int()
+                    var si = 0
+                    while si < surface.arr_len() {
+                        if surface.arr_get(si).as_int() == start_seq {
+                            surface.arr_set(si, JsVal.of_int(seq))
+                            break
+                        }
+                        si = si + 1
+                    }
+                }
+            }
+        }
+        events.arr_push(ev.share())
+        return ev
+    }
+    if op == "estimateMessage" {
+        var content = gp(args.get(0).share(), "content")
+        var n = 0
+        var i = 0
+        while i < content.arr_len() {
+            var b = content.arr_get(i)
+            var bt = gp(b.share(), "type")
+            if bt.tag() == TAG_STR && bt.as_str() == "text" {
+                n = n + code_point_length(gp(b, "text").as_str())
+            }
+            i = i + 1
+        }
+        return JsVal.of_int(n)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("on_ok", box.share()), mk_cb("on_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn make_meter() JsVal {
+    var m = JsVal.of_object()
+    m.set_str("estimateMessage", mk_cb("estimateMessage", JsVal.of_undefined()))
+    return m
+}
+
+fn make_fake_session() JsVal {
+    var events = JsVal.of_array()
+    var surface_nodes = JsVal.of_array()
+    var st = JsVal.of_object()
+    st.set_str("events", events.share())
+    st.set_str("surface", surface_nodes.share())
+    var surf_obj = JsVal.of_object()
+    surf_obj.set_str("nodes", surface_nodes.share())
+    var session = JsVal.of_object()
+    session.set_str("surface", surf_obj)
+    session.set_str("eventAt", mk_cb("eventAt", st.share()))
+    session.set_str("deriveEventMessage", mk_cb("deriveEventMessage", st.share()))
+    session.set_str("append", mk_cb("append", st))
+    var out = JsVal.of_object()
+    out.set_str("session", session)
+    out.set_str("events", events)
+    out.set_str("surface", surface_nodes)
+    return out
+}
+
+fn capture_resolve_err(cfg JsVal) Str {
+    try {
+        var _r = resolve_config(cfg)
+        return ""
+    } catch ex {
+        var ev = take_thrown_val(ex)
+        return gp(ev, "message").as_str()
+    }
+}
+
+fn small_cfg() JsVal {
+    var c = JsVal.of_object()
+    c.set_str("thresholdChars", JsVal.of_int(50))
+    c.set_str("headChars", JsVal.of_int(4))
+    c.set_str("tailChars", JsVal.of_int(3))
+    return c
+}
+
+fn mk_text_block(text Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(text))
+    return b
+}
+
+fn arr_contains_int(arr JsVal, target int) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        if arr.arr_get(i).as_int() == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn case_1() void {
+    var cid = "case_1_config_defaults_and_validation"
+    var raw = JsVal.of_object()
+    raw.set_str("thresholdChars", JsVal.of_int(100))
+    raw.set_str("headChars", JsVal.of_int(20))
+    raw.set_str("tailChars", JsVal.of_int(10))
+    var resolved = resolve_config(raw.share())
+    raw.set_str("headChars", JsVal.of_int(1))
+    var defs = defaults_config()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("defaults", defs.share())
+    f1.set_str("defaults_frozen", JsVal.of_bool(defs.is_frozen()))
+    f1.set_str("resolved", resolved.share())
+    f1.set_str("resolved_frozen", JsVal.of_bool(resolved.is_frozen()))
+    f1.set_str("marker_len", JsVal.of_int(code_point_length(PRUNE_MARKER)))
+    emit_trace(cid, 1, "defaults_and_immutability", f1)
+
+    var c_zero = JsVal.of_object(); c_zero.set_str("thresholdChars", JsVal.of_int(0))
+    var c_neg = JsVal.of_object(); c_neg.set_str("headChars", JsVal.of_int(-1))
+    var c_flt = JsVal.of_object(); c_flt.set_str("tailChars", JsVal.of_float(1.5d))
+    var c_over = JsVal.of_object()
+    c_over.set_str("thresholdChars", JsVal.of_int(50))
+    c_over.set_str("headChars", JsVal.of_int(20))
+    c_over.set_str("tailChars", JsVal.of_int(20))
+    var c_unk = JsVal.of_object(); c_unk.set_str("maxChars", JsVal.of_int(10))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("zero_threshold", JsVal.of_bool(str_contains(capture_resolve_err(c_zero), "positive integer")))
+    f2.set_str("neg_head", JsVal.of_bool(str_contains(capture_resolve_err(c_neg), "non-negative integer")))
+    f2.set_str("float_tail", JsVal.of_bool(str_contains(capture_resolve_err(c_flt), "non-negative integer")))
+    f2.set_str("budget_over", JsVal.of_bool(str_contains(capture_resolve_err(c_over), "headChars + marker + tailChars")))
+    f2.set_str("unknown_key", JsVal.of_bool(str_contains(capture_resolve_err(c_unk), "unknown key \"maxChars\"")))
+    emit_trace(cid, 2, "validation_errors", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_codepoints_emoji_and_rich_blocks"
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val
+    var _pv = call_2(gp(ctx_js.share(), "provide"), ctx_js.share(), JsVal.of_str("tokenMeter"), make_meter())
+    var pruner = create_tool_result_pruner(ctx_js.share(), small_cfg())
+
+    var short_blocks = JsVal.of_array()
+    short_blocks.arr_push(mk_text_block("a😀b"))
+    var r_ign = JsVal.of_object()
+    r_ign.set_str("type", JsVal.of_str("reasoning"))
+    r_ign.set_str("text", JsVal.of_str("ignored"))
+    short_blocks.arr_push(r_ign)
+
+    var exact_blocks = JsVal.of_array()
+    exact_blocks.arr_push(mk_text_block(repeat_str("x", 50)))
+
+    var emoji_blocks = JsVal.of_array()
+    emoji_blocks.arr_push(mk_text_block(repeat_str("😀", 60)))
+
+    var emoji_pruned = call_1(gp(pruner.share(), "pruneContent"), pruner.share(), emoji_blocks.share())
+    var emoji_text = gp(emoji_pruned.arr_get(0), "text").as_str()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("short_len", call_1(gp(pruner.share(), "measureContent"), pruner.share(), short_blocks.share()))
+    f1.set_str("short_pruned", call_1(gp(pruner.share(), "pruneContent"), pruner.share(), short_blocks))
+    f1.set_str("exact_len", call_1(gp(pruner.share(), "measureContent"), pruner.share(), exact_blocks.share()))
+    f1.set_str("exact_pruned", call_1(gp(pruner.share(), "pruneContent"), pruner.share(), exact_blocks))
+    f1.set_str("emoji_before", call_1(gp(pruner.share(), "measureContent"), pruner.share(), emoji_blocks))
+    f1.set_str("emoji_after", call_1(gp(pruner.share(), "measureContent"), pruner.share(), emoji_pruned))
+    f1.set_str("emoji_text", JsVal.of_str(emoji_text.clone()))
+    f1.set_str("emoji_has_fffd", JsVal.of_bool(str_contains(emoji_text, char.from_codepoint(0xFFFD).to(Str))))
+    emit_trace(cid, 1, "measure_boundary_and_emoji", f1)
+
+    var reasoning = JsVal.of_object()
+    reasoning.set_str("type", JsVal.of_str("reasoning"))
+    reasoning.set_str("text", JsVal.of_str("private-rich-block"))
+    var nested_call = JsVal.of_object()
+    nested_call.set_str("type", JsVal.of_str("tool-call"))
+    nested_call.set_str("id", JsVal.of_str("nested"))
+    nested_call.set_str("name", JsVal.of_str("nested"))
+    nested_call.set_str("arguments", JsVal.of_str("{}"))
+    var mixed_in = JsVal.of_array()
+    mixed_in.arr_push(mk_text_block(repeat_str("A", 40)))
+    mixed_in.arr_push(reasoning)
+    mixed_in.arr_push(mk_text_block(repeat_str("B", 30)))
+    mixed_in.arr_push(nested_call)
+    mixed_in.arr_push(mk_text_block(repeat_str("C", 30)))
+    var mixed = call_1(gp(pruner.share(), "pruneContent"), pruner, mixed_in)
+    var mixed_types = JsVal.of_array()
+    var mi = 0
+    while mi < mixed.arr_len() {
+        mixed_types.arr_push(gp(mixed.arr_get(mi), "type"))
+        mi = mi + 1
+    }
+
+    var zctx = Context.new()
+    var zctx_js = zctx.js_val
+    var _zpv = call_2(gp(zctx_js.share(), "provide"), zctx_js.share(), JsVal.of_str("tokenMeter"), make_meter())
+    var zcfg = JsVal.of_object()
+    zcfg.set_str("thresholdChars", JsVal.of_int(code_point_length(PRUNE_MARKER)))
+    zcfg.set_str("headChars", JsVal.of_int(0))
+    zcfg.set_str("tailChars", JsVal.of_int(0))
+    var zpruner = create_tool_result_pruner(zctx_js, zcfg)
+    var zin = JsVal.of_array()
+    zin.arr_push(mk_text_block(repeat_str("x", 100)))
+    var zres = call_1(gp(zpruner.share(), "pruneContent"), zpruner.share(), zin)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("mixed_len", JsVal.of_int(mixed.arr_len()))
+    f2.set_str("mixed_types", mixed_types)
+    f2.set_str("mixed_0", gp(mixed.arr_get(0), "text"))
+    f2.set_str("mixed_3", gp(mixed.arr_get(3), "text"))
+    f2.set_str("zero_text", gp(zres.arr_get(0), "text"))
+    f2.set_str("zero_after", call_1(gp(zpruner.share(), "measureContent"), zpruner, zres))
+    emit_trace(cid, 2, "rich_blocks_and_zero_head_tail", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_session_prune_shadow_price_and_idempotence"
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val
+    var _pv = call_2(gp(ctx_js.share(), "provide"), ctx_js.share(), JsVal.of_str("tokenMeter"), make_meter())
+    var pruner = create_tool_result_pruner(ctx_js, small_cfg())
+
+    var fs = make_fake_session()
+    var session = gp(fs.share(), "session")
+    var events = gp(fs.share(), "events")
+    var surface = gp(fs, "surface")
+
+    var app_opt = JsVal.of_object(); app_opt.set_str("surfaceOp", JsVal.of_str("append"))
+
+    var s_a = JsVal.of_object(); s_a.set_str("kind", JsVal.of_str("tool")); s_a.set_str("callId", JsVal.of_str("a"))
+    var c_a = JsVal.of_array(); c_a.arr_push(mk_text_block(repeat_str("A", 100)))
+    var m_a = JsVal.of_object(); m_a.set_str("role", JsVal.of_str("tool")); m_a.set_str("toolCallId", JsVal.of_str("a")); m_a.set_str("source", s_a); m_a.set_str("content", c_a)
+    var err_a = JsVal.of_object(); err_a.set_str("code", JsVal.of_str("EXIT_1"))
+    var ext_a = JsVal.of_object(); ext_a.set_str("k", JsVal.of_str("v"))
+    var d_a = JsVal.of_object(); d_a.set_str("turn", JsVal.of_int(1)); d_a.set_str("step", JsVal.of_int(1)); d_a.set_str("isError", JsVal.of_bool(true)); d_a.set_str("error", err_a); d_a.set_str("extra", ext_a); d_a.set_str("message", m_a)
+    var seq_a = gp(call_3(gp(session.share(), "append"), session.share(), JsVal.of_str("tool/result"), d_a, app_opt.share()), "seq").as_int()
+
+    var s_b = JsVal.of_object(); s_b.set_str("kind", JsVal.of_str("tool")); s_b.set_str("callId", JsVal.of_str("b"))
+    var c_b = JsVal.of_array(); c_b.arr_push(mk_text_block("short"))
+    var m_b = JsVal.of_object(); m_b.set_str("role", JsVal.of_str("tool")); m_b.set_str("toolCallId", JsVal.of_str("b")); m_b.set_str("source", s_b); m_b.set_str("content", c_b)
+    var d_b = JsVal.of_object(); d_b.set_str("turn", JsVal.of_int(2)); d_b.set_str("step", JsVal.of_int(1)); d_b.set_str("message", m_b)
+    var _rb = call_3(gp(session.share(), "append"), session.share(), JsVal.of_str("tool/result"), d_b, app_opt.share())
+
+    var s_c = JsVal.of_object(); s_c.set_str("kind", JsVal.of_str("tool")); s_c.set_str("callId", JsVal.of_str("c"))
+    var c_c = JsVal.of_array(); c_c.arr_push(mk_text_block(repeat_str("C", 80)))
+    var m_c = JsVal.of_object(); m_c.set_str("role", JsVal.of_str("tool")); m_c.set_str("toolCallId", JsVal.of_str("c")); m_c.set_str("source", s_c); m_c.set_str("content", c_c)
+    var d_c = JsVal.of_object(); d_c.set_str("turn", JsVal.of_int(3)); d_c.set_str("step", JsVal.of_int(1)); d_c.set_str("message", m_c)
+    var seq_c = gp(call_3(gp(session.share(), "append"), session.share(), JsVal.of_str("tool/result"), d_c, app_opt), "seq").as_int()
+
+    var first = call_1(gp(pruner.share(), "pruneSession"), pruner.share(), session.share())
+    var f_pruned = gp(first.share(), "pruned")
+    var call_ids = JsVal.of_array()
+    var c_before = JsVal.of_array()
+    var c_after = JsVal.of_array()
+    var i = 0
+    while i < f_pruned.arr_len() {
+        var e = f_pruned.arr_get(i)
+        call_ids.arr_push(gp(e.share(), "callId"))
+        c_before.arr_push(gp(e.share(), "charsBefore"))
+        c_after.arr_push(gp(e, "charsAfter"))
+        i = i + 1
+    }
+    var rep_seq = gp(f_pruned.arr_get(0), "replacementSeq").as_int()
+    var prune_ev = events.arr_get(rep_seq - 1)
+    var rep_ev = events.arr_get(rep_seq)
+    var p_data = gp(prune_ev.share(), "data")
+    var r_data = gp(rep_ev.share(), "data")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("call_ids", call_ids)
+    f1.set_str("chars_before", c_before)
+    f1.set_str("chars_after", c_after)
+    f1.set_str("chars_removed", gp(first, "charsRemoved"))
+    f1.set_str("shadow_type", gp(prune_ev, "type"))
+    f1.set_str("shadow_range", gp(p_data.share(), "shadowedRange"))
+    f1.set_str("shadow_seqs", gp(p_data.share(), "shadowedSeqs"))
+    f1.set_str("shadow_tokens", gp(p_data, "shadowedTokenCount"))
+    f1.set_str("rep_surface_op", gp(rep_ev.share(), "surfaceOp"))
+    f1.set_str("rep_source_seqs", gp(rep_ev, "sourceEventSeqs"))
+    f1.set_str("rep_extra", gp(r_data.share(), "extra"))
+    f1.set_str("rep_msg_frozen", JsVal.of_bool(gp(r_data, "message").is_frozen()))
+    f1.set_str("surface_has_orig_a", JsVal.of_bool(arr_contains_int(surface.share(), seq_a)))
+    f1.set_str("surface_has_orig_c", JsVal.of_bool(arr_contains_int(surface, seq_c)))
+    emit_trace(cid, 1, "first_pass_and_shadow_price", f1)
+
+    var second = call_1(gp(pruner.share(), "pruneSession"), pruner, session)
+    var f2 = JsVal.of_object()
+    f2.set_str("second_pruned_len", JsVal.of_int(gp(second.share(), "pruned").arr_len()))
+    f2.set_str("second_chars_removed", gp(second, "charsRemoved"))
+    emit_trace(cid, 2, "second_pass_converged", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_plugin_mount_and_config_schema"
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val
+    var _pv = call_2(gp(ctx_js.share(), "provide"), ctx_js.share(), JsVal.of_str("tokenMeter"), make_meter())
+    var cfg = JsVal.of_object()
+    cfg.set_str("thresholdChars", JsVal.of_int(100))
+    cfg.set_str("headChars", JsVal.of_int(20))
+    cfg.set_str("tailChars", JsVal.of_int(10))
+    var ctor = js_tool_result_pruner_ctor()
+    var _m = await_p(call_2(gp(ctx_js.share(), "plugin"), ctx_js.share(), ctor.share(), cfg))
+    var svc = gp(ctx_js.share(), "toolResultPruner")
+    var svc_cfg = gp(svc.share(), "config")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("mounted", JsVal.of_bool(!is_nullable(svc)))
+    f1.set_str("config", svc_cfg.share())
+    f1.set_str("config_frozen", JsVal.of_bool(svc_cfg.is_frozen()))
+    f1.set_str("inject", gp(ctor.share(), "inject"))
+    emit_trace(cid, 1, "mounted_config", f1)
+
+    var ctx2 = Context.new()
+    var ctx2_js = ctx2.js_val
+    var _pv2 = call_2(gp(ctx2_js.share(), "provide"), ctx2_js.share(), JsVal.of_str("tokenMeter"), make_meter())
+    var bad_cfg = JsVal.of_object(); bad_cfg.set_str("maxChars", JsVal.of_int(100))
+    var stale_msg = ""
+    var box = await_p(call_2(gp(ctx2_js.share(), "plugin"), ctx2_js.share(), ctor, bad_cfg))
+    var ok_v = gp(box.share(), "ok")
+    if !ok_v.as_bool() {
+        stale_msg = gp(gp(box, "err"), "message").as_str()
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("mentions_unknown_key", JsVal.of_bool(str_contains(stale_msg, "unknown key \"maxChars\"")))
+    emit_trace(cid, 2, "stale_config_rejected", f2)
+
+    var fib1 = gp(ctx_js, "fiber")
+    var _d1 = await_p(proxy_apply(gp(fib1.share(), "dispose"), fib1, List<JsVal>.new()))
+    var fib2 = gp(ctx2_js, "fiber")
+    var _d2 = await_p(proxy_apply(gp(fib2.share(), "dispose"), fib2, List<JsVal>.new()))
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

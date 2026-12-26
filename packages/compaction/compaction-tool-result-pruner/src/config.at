@@ -1,0 +1,204 @@
+// Pure Auto `@deepseek-ai/dsh-compaction-tool-result-pruner` config resolution
+// mirrored from `packages/compaction/compaction-tool-result-pruner/src/config.ts`
+// (blob 3a2a376ea3a15ffadb9fd9aa542a2e2380a09fcb) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use util_values.index.deep_freeze
+
+const TAG_INT int = 3
+const TAG_OBJECT int = 6
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+
+/// Fixed marker substituted for every removed middle span (`PRUNE_MARKER`).
+pub const PRUNE_MARKER Str = "\n\n[... tool result middle pruned ...]\n\n"
+
+var _defaults_box List<JsVal> = List<JsVal>.new()
+
+fn cfg_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cfg_throw_err(msg Str) void {
+    throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+}
+
+/// Convert a string into Unicode scalar code points, pairing UTF-16 surrogate pairs
+/// (and mapping lone surrogates to U+FFFD) to match JS `Array.from(text)`.
+pub fn split_code_points(text Str) List<int> {
+    var units = str_to_utf16(text)
+    var cps = List<int>.new()
+    var n = units.len()
+    var i = 0
+    while i < n {
+        var u = units.get(i)
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < n {
+            var lo = units.get(i + 1)
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                var cp = 65536 + (u - 0xD800) * 1024 + (lo - 0xDC00)
+                cps.push(cp)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xD800 && u <= 0xDFFF {
+            cps.push(0xFFFD)
+        } else {
+            cps.push(u)
+        }
+        i = i + 1
+    }
+    return cps
+}
+
+/// Join `[0, head_end)`, `marker`, and `[tail_start, len)` from a code-point list.
+pub fn join_code_point_head_tail(cps List<int>, head_end int, marker Str, tail_start int) Str {
+    var out = ""
+    var n = cps.len()
+    var i = 0
+    while i < head_end && i < n {
+        out = out + char.from_codepoint(cps.get(i)).to(Str)
+        i = i + 1
+    }
+    out = out + marker
+    var j = tail_start
+    while j < n {
+        out = out + char.from_codepoint(cps.get(j)).to(Str)
+        j = j + 1
+    }
+    return out
+}
+
+/// Count Unicode code points without splitting surrogate pairs (`codePointLength`).
+pub fn code_point_length(text Str) int {
+    return split_code_points(text).len()
+}
+
+/// Detached deeply immutable default pruning budgets (`DEFAULTS`).
+pub fn defaults_config() JsVal {
+    if _defaults_box.len() == 0 {
+        var d = JsVal.of_object()
+        d.set_str("thresholdChars", JsVal.of_int(8192))
+        d.set_str("headChars", JsVal.of_int(4096))
+        d.set_str("tailChars", JsVal.of_int(1024))
+        var frozen = deep_freeze(d)
+        _defaults_box.push(frozen.move)
+    }
+    return _defaults_box.get(0).share()
+}
+
+fn cfg_is_integer(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT || t == TAG_NEG_ZERO {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f >= -9007199254740991.0d && f <= 9007199254740991.0d {
+            var iv = f.to(int)
+            return iv.to(f64) == f
+        }
+    }
+    return false
+}
+
+fn cfg_int_value(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int()
+    }
+    if t == TAG_NEG_ZERO {
+        return 0
+    }
+    return v.as_f64().to(int)
+}
+
+fn cfg_display_value(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_FLOAT { return v.as_f64().to(Str) }
+    if t == TAG_NAN { return "NaN" }
+    if t == TAG_POS_INF { return "Infinity" }
+    if t == TAG_NEG_INF { return "-Infinity" }
+    if t == 4 { return v.as_str() }
+    if t == 2 {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == 1 { return "null" }
+    if t == 0 { return "undefined" }
+    return "[object Object]"
+}
+
+fn cfg_assert_positive_int(name Str, value JsVal) int {
+    if !cfg_is_integer(value.share()) || cfg_int_value(value.share()) <= 0 {
+        cfg_throw_err("ToolResultPruneConfig: " + name + " (" + cfg_display_value(value) + ") must be a positive integer")
+        return 0
+    }
+    return cfg_int_value(value)
+}
+
+fn cfg_assert_non_negative_int(name Str, value JsVal) int {
+    if !cfg_is_integer(value.share()) || cfg_int_value(value.share()) < 0 {
+        cfg_throw_err("ToolResultPruneConfig: " + name + " (" + cfg_display_value(value) + ") must be a non-negative integer")
+        return 0
+    }
+    return cfg_int_value(value)
+}
+
+/// Resolve and validate pruning budgets, returning a detached deeply frozen config (`resolveConfig`).
+pub fn resolve_config(config JsVal) JsVal {
+    var raw = config
+    if is_nullable(raw.share()) {
+        raw = JsVal.of_object()
+    }
+    if raw.tag() == TAG_OBJECT {
+        var keys = raw.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            if k != "thresholdChars" && k != "headChars" && k != "tailChars" {
+                cfg_throw_err("ToolResultPruneConfig: unknown key \"" + k + "\" (allowed: thresholdChars, headChars, tailChars)")
+                return JsVal.of_undefined()
+            }
+            i = i + 1
+        }
+    }
+
+    var defs = defaults_config()
+    var th_v = cfg_gp(raw.share(), "thresholdChars")
+    if is_nullable(th_v.share()) { th_v = cfg_gp(defs.share(), "thresholdChars") }
+    var hd_v = cfg_gp(raw.share(), "headChars")
+    if is_nullable(hd_v.share()) { hd_v = cfg_gp(defs.share(), "headChars") }
+    var tl_v = cfg_gp(raw, "tailChars")
+    if is_nullable(tl_v.share()) { tl_v = cfg_gp(defs, "tailChars") }
+
+    var threshold = cfg_assert_positive_int("thresholdChars", th_v)
+    var head = cfg_assert_non_negative_int("headChars", hd_v)
+    var tail = cfg_assert_non_negative_int("tailChars", tl_v)
+
+    var emitted = head + code_point_length(PRUNE_MARKER) + tail
+    if emitted > threshold {
+        cfg_throw_err("ToolResultPruneConfig: headChars + marker + tailChars (" + emitted.to(Str) + ") must be at most thresholdChars (" + threshold.to(Str) + ")")
+        return JsVal.of_undefined()
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("thresholdChars", JsVal.of_int(threshold))
+    out.set_str("headChars", JsVal.of_int(head))
+    out.set_str("tailChars", JsVal.of_int(tail))
+    return deep_freeze(out)
+}
