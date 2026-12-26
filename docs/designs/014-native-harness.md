@@ -86,10 +86,16 @@ PLAN-001 建立最小机器可读基线。`upstream/dsh.lock` 固定 tag、commi
 | 会话 | `packages/core/session`、`packages/session/session-persistence-jsonl`、历史格式转换包 | 当前格式 V4。DSH 写入 → Musk 续写 → DSH 再读，并反向测试。比较事件、序号、工具配对、请求投影、修复与拒绝路径。对副本测试损坏与迁移 |
 | 模型和循环 | `packages/llm/llm`、`llm-deepseek`、`packages/core/agent-loop/src/agent.ts` | 逐项核对请求、增量、用量、终止原因、attempt、重试、steer、取消和工具批次。ReactLoopAgent 的方法、分支与发布顺序逐项映射 |
 | 工具 | `packages/core/tools/src/executor.ts`、`pipeline.ts` 及工具所属包 | 保留原工具名、参数、schema、审批、拒绝次序、并发限制、执行前后策略与结果格式。工具副作用用隔离夹具核实 |
-| CLI | `apps/cli`、`packages/bundle/headless/src/json-stream.ts` | 原 flags、环境变量、默认目录、stdin、stdout、stderr 和退出码。原脚本只替换可执行文件，逐条验证 session、status、thinking、text、tool_call、tool_result、final 及错误输出 |
-| 桌面与客户端 | `apps/desktop`、`apps/desktop-host`、`apps/web`、`packages/client` | AutoUI 原生承接组件职责、信息层级、操作路径、焦点、快捷键、状态与生命周期。通过同任务真窗与进程树验证。保留 Musk 品牌和可用资源的来源记录 |
+| CLI | `apps/cli`、`packages/bundle/headless/src/json-stream.ts` | 保持上游可观测契约（flags、子命令、环境变量、默认目录、stdin/stdout/stderr、`json-stream` 帧格式与退出码）；底层 CLI 框架与 OS I/O 能力（HTTP/SSE、FS、子进程/PTY 等）直接迁移到 Auto 自研/原生生态（旧 Musk / `auto-ai` / `auto-shell` 的 CLI 生态及原生绑定），不复刻 Node/JS 生态库（如 `commander`）。原脚本只替换可执行文件，逐条验证 session、status、thinking、text、tool_call、tool_result、final 及错误输出 |
+| 桌面与客户端 | `apps/desktop`、`apps/desktop-host`、`apps/web`、`packages/client` | 不逐层复刻上游 Electron 壳（`apps/desktop`）和 React 包树（`packages/client/*`）；以 `packages/api/gateway` 与前端 Store/交互契约为界，用 **AutoUI 原生（Iced + wgpu）** 作为 Desktop 主线在 **Widget 级** 复刻组件职责、信息层级、操作路径、焦点、快捷键、状态与生命周期；流式 Markdown 与富文本复用 **AutoDown**，复用旧 Musk `src/front/` 已沉淀的 `@mention` 输入、消息流、工具卡、审批卡、文件树、侧栏与双端 `ports/` 资产并做 DSH 样式与协议适配；同一套 AutoUI `.at` 单源的 Vue 后端顺带承接 `apps/web`（不走 Vue+Electron 替代 Desktop）。通过同任务真窗与进程树验证，保留 Musk 品牌和可用资源的来源记录 |
 
 端到端固定样本先跑未修改的上游，再用同一份输入运行 Auto。对照实际消费者收到的请求、磁盘记录与终态。时间、临时根和随机 ID 可按事先列明的规则归一化，ID 必须一一映射。默认值、事件顺序、空值与缺字段、数字精度、错误分类和输出字节不能被归一化掩盖。
+
+### 3.1 生态迁移与复刻边界（CLI / 宿主 / Desktop）
+
+1. **纯逻辑与协议层（R1～R4）**：继续逐包、逐符号、逐分支源码级复刻与双端差分（`vendor/*`、`packages/core/*`、`packages/llm/*`、`packages/session/*`、`packages/api/*` 等）。
+2. **CLI 与 OS 宿主边界（R5）**：只复刻上层 CLI/Headless 可观测契约，底层通过清晰的宿主边界切换到 Auto 自研 CLI 生态与原生网络/磁盘/子进程/PTY 实现，避免在真实运行期再套 Node/JS 模拟外壳。
+3. **Desktop 与 Web 客户端（R6）**：Widget 级 + 协议级复刻；Desktop 主线固定为 AutoUI 原生（Iced + wgpu）+ AutoDown + 旧 Musk `.at` 组件复用（保住启动/内存/能耗优势）；同一套 `.at` 单源顺带产出 Vue 版 `apps/web`；后端 `packages/api/gateway` 对齐后，可用上游原版 `apps/web` 直连 Musk 原生后端做全链路协议对拍验证。
 
 ## 4. Auto 能力缺口与 Rust 边界
 

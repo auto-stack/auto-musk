@@ -257,9 +257,16 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | R2-C · Cordis（已完成：`PLAN-024`～`027`） | 按运行时依赖环组织实施，单列类型与可选依赖 | 已交付并落地 `main`：全部 9 个源文件、`service` 与 `index` 28 项导出及 `cordis-core-lifecycle.spec.ts` 12/12 通过 |
 | R3-A · 装配底座（已完成：`PLAN-028`～`032`） | `vendor/` 的 loader、group、timer、logger-console、include 全 5 包 17 文件（R3-B：`app-boot` / `cmdline` / `settings` 待立项） | R3-A 全部 5 项已通过独立复审并快进合入 `main`；R3-B 衔接未修改的 DSH 配置与最小已移植服务完成组装，整套 headless 激活待 R5 |
 | R4 · 核心能力 | 依赖图中的其余工具、Session V4、请求投影、LLM 类型和适配器、工具执行器与策略、ReactLoopAgent | 同一会话双向续读；同一模型流、错误、并发工具和取消序列逐分支一致。每个上游文件有移植或明确缺口记录 |
-| R5 · CLI | 补齐 base 与 headless 的真实依赖闭包、启动参数、配置与输出投影 | 原脚本替换可执行文件跑通。比较 stdout、stderr、退出码和工作目录副作用。启动 CLI 同负载能效对照 |
-| R6 · 扩展与客户端 | 按官方包实际依赖接入工具、审批、上下文、Skills、MCP、子 Agent、SDK、ACP 等。处理客户端、桌面宿主及平台模块 | 原始扩展配置、前后端协议与真窗用例可重放。桌面与后端分别测量。R5 用到的包随 R5 提前交付 |
+| R5 · CLI | 上层对齐 `apps/cli` 与 `bundle/headless` 契约，底层 CLI 与真实 HTTP/SSE/FS/PTY/子进程宿主迁移至 Auto 自研/原生生态（不复刻 Node/JS 生态库） | 原脚本替换可执行文件跑通，比较 stdout、stderr、退出码和工作目录副作用；启动 CLI 同负载能效对照 |
+| R6 · 扩展与客户端 | 按实际依赖接入扩展与 `packages/api/*` 网关；客户端不搬 Electron/React，基于 AutoUI 原生（Iced + wgpu）+ AutoDown 与旧 Musk `.at` 组件做 Widget 级复刻与样式适配，同一 `.at` 单源顺带产出 `apps/web` | 原始扩展配置、前后端协议与真窗用例可重放；桌面与后端分别测量。R5 用到的包随 R5 提前交付 |
 | R7 · 发布和跟踪 | Windows、Linux、macOS 分平台验证，固定上游更新演练 | 每个平台给出兼容矩阵、未覆盖范围、性能和能耗原值、依赖与许可证。按提交差异完成一次移植更新和回归 |
+
+### 并行推进时机（CLI 与 Desktop 切入窗口）
+
+1. **CLI / 真实 LLM 对话闭环（现阶段即可并行）**：`packages/core/`（10/10）、`packages/llm/`（`llm`/`llm-deepseek`/`api-key`/`account`/`retry`/`token-meter`）与 `packages/boot/`（`app-boot`/`cmdline`/`config-editor`/`hmr`）已闭合，`bundle/headless` 依赖已完 5/6。可立即与 R4 剩余工具/扩展包并行开启：真实 OS 宿主桥接（HTTP/SSE 接 `adapter.at` `fetch` 接缝、真实异步时钟、真实本地 FS）+ `session-persistence-jsonl` / `storage-json` + 自研 CLI 壳，先拉通真机多轮对话与落盘闭环，后续 R4 工具包即插即验。
+2. **Desktop / Client 并行（分两道门禁）**：
+   - **门禁 1（现阶段即可并行，Mock 协议驱动）**：冻结 RC `9c2670d3` 的 `api/gateway` 与前端交互形态已固定，可先行基于 AutoUI(Iced) + AutoDown 迁移改造旧 Musk Widget（侧栏、对话流、Mention 输入、审批/工具卡、Diff/设置面板）并做 DSH 样式与布局适配，提前暴露和消解 Iced 渲染/交互细节。
+   - **门禁 2（真机联调门禁）**：当 R4/R5 交付 `packages/api/gateway` 及核心 controller（`session`/`workspace`/`settings`/`terminal`/`job-controller` 等）、真实 HTTP/WS 宿主绑定（接 `packages/host/webserver`）与 `session-persistence-jsonl` / `storage-json` 后，立即进入真机前后端联调，并可先用 DSH 原版 `apps/web` 直连 Musk 原生后端做“裁判前端”协议对拍。
 
 <a id="history"></a>
 <a id="m1--windows-原生-headless-闭环"></a>
