@@ -263,9 +263,11 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 
 ### 并行推进时机（CLI 与 Desktop 切入窗口）
 
+> **确认顺序（2026-12-26）**：在 R4 底层持续推进的同时，**优先启动 CLI 路线**；**待 CLI 路线完成后**，再启动 **Desktop 门禁 1（Mock 协议驱动）**；待 `packages/api/gateway` 与真实 HTTP/WS 宿主就绪后切入 **Desktop 门禁 2（真机联调）**。
+
 1. **CLI / 真实 LLM 对话闭环（现阶段即可并行）**：`packages/core/`（10/10）、`packages/llm/`（`llm`/`llm-deepseek`/`api-key`/`account`/`retry`/`token-meter`）与 `packages/boot/`（`app-boot`/`cmdline`/`config-editor`/`hmr`）已闭合，`bundle/headless` 依赖已完 5/6。可立即与 R4 剩余工具/扩展包并行开启：真实 OS 宿主桥接（HTTP/SSE 接 `adapter.at` `fetch` 接缝、真实异步时钟、真实本地 FS）+ `session-persistence-jsonl` / `storage-json` + 自研 CLI 壳，先拉通真机多轮对话与落盘闭环，后续 R4 工具包即插即验。
 2. **Desktop / Client 并行（分两道门禁）**：
-   - **门禁 1（现阶段即可并行，Mock 协议驱动）**：冻结 RC `9c2670d3` 的 `api/gateway` 与前端交互形态已固定，可先行基于 AutoUI(Iced) + AutoDown 迁移改造旧 Musk Widget（侧栏、对话流、Mention 输入、审批/工具卡、Diff/设置面板）并做 DSH 样式与布局适配，提前暴露和消解 Iced 渲染/交互细节。
+   - **门禁 1（在 CLI 路线完成后启动，Mock 协议驱动）**：不等待全部后端和网关收口；冻结 RC `9c2670d3` 的 `api/gateway` 与前端交互形态已固定，基于 AutoUI(Iced) + AutoDown 迁移改造旧 Musk Widget（侧栏、对话流、Mention 输入、审批/工具卡、Diff/设置面板）并做 DSH 样式与布局适配，提前暴露和消解 Iced 渲染/交互细节。
    - **门禁 2（真机联调门禁）**：当 R4/R5 交付 `packages/api/gateway` 及核心 controller（`session`/`workspace`/`settings`/`terminal`/`job-controller` 等）、真实 HTTP/WS 宿主绑定（接 `packages/host/webserver`）与 `session-persistence-jsonl` / `storage-json` 后，立即进入真机前后端联调，并可先用 DSH 原版 `apps/web` 直连 Musk 原生后端做“裁判前端”协议对拍。
 
 <a id="history"></a>
