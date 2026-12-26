@@ -1,0 +1,541 @@
+// Pure Auto `@deepseek-ai/dsh-shell-env` mirrored from
+// `packages/shell/shell-env/src/index.ts`
+// (blob ee84bf764b41ab0859bcce37907c4a5c20d6add6) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:sea` / `process.execPath` are abstracted via `set_shell_env_runtime` /
+// `reset_shell_env_runtime` and `node:path.dirname` uses `home_paths.index.hp_dirname`
+// (zero native bindings, documented honestly in `index.toml` `[gaps]`).
+
+pub use error.is_shell_env_error
+pub use error.js_shell_env_error_ctor
+pub use error.js_shell_env_error_proto
+pub use error.shell_env_error_codes
+pub use error.shell_env_error_create
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use dsh_shell.index.DSH_ENV_PREFIX
+use home_paths.index.DSH_HOME_ENV
+use home_paths.index.hp_dirname
+use home_paths.index.resolve_dsh_home
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+
+pub const name Str = "shell-env"
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Structural carrier for `ShellEnvRegistry`.
+pub type ShellEnvRegistry {
+    pub js_val JsVal
+}
+
+var _se_runtime_box List<JsVal> = List<JsVal>.new()
+var _se_is_sea bool = false
+var _se_proto_box List<JsVal> = List<JsVal>.new()
+var _se_ctor_box List<JsVal> = List<JsVal>.new()
+
+/// Return plugin `inject` service list (`[]`).
+pub fn inject_services() JsVal {
+    return JsVal.of_array()
+}
+
+/// Plugin runtime configuration schema (`Config`).
+pub fn config_schema() JsVal {
+    var fields = JsVal.of_object()
+    fields.set_str("dshHome", schema_string().raw)
+    return schema_object(fields).raw
+}
+
+/// Configure the pure-Auto runtime seam for `process.execPath` and `node:sea`.
+pub fn set_shell_env_runtime(exec_path Str, is_sea bool) void {
+    _se_runtime_box = List<JsVal>.new()
+    _se_runtime_box.push(JsVal.of_str(exec_path))
+    _se_is_sea = is_sea
+}
+
+/// Restore the default pure-Auto runtime seam (`exec_path = "node"`, `is_sea = false`).
+pub fn reset_shell_env_runtime() void {
+    _se_runtime_box = List<JsVal>.new()
+    _se_is_sea = false
+}
+
+fn se_exec_path() Str {
+    if _se_runtime_box.len() > 0 {
+        return _se_runtime_box.get(0).as_str()
+    }
+    return "node"
+}
+
+fn se_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn se_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn se_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn se_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn se_throw_err(msg Str) void {
+    throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+}
+
+fn se_is_ws(ch int) bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+fn se_trim(s Str) Str {
+    var n = s.len()
+    var l = 0
+    while l < n && se_is_ws(s.char_at(l).to_codepoint()) {
+        l = l + 1
+    }
+    var r = n
+    while r > l && se_is_ws(s.char_at(r - 1).to_codepoint()) {
+        r = r - 1
+    }
+    if l == 0 && r == n {
+        return s
+    }
+    return s.slice(l, r).to(Str)
+}
+
+fn se_starts_with(s Str, prefix Str) bool {
+    var pn = prefix.len()
+    if s.len() < pn { return false }
+    return s.slice(0, pn).to(Str) == prefix
+}
+
+fn se_is_upper_alpha(ch int) bool {
+    return ch >= 65 && ch <= 90
+}
+
+fn se_is_key_suffix_char(ch int) bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 48 && ch <= 57) || ch == 95
+}
+
+fn se_is_valid_key_suffix(suffix Str) bool {
+    if suffix.len() == 0 { return false }
+    if !se_is_upper_alpha(suffix.char_at(0).to_codepoint()) { return false }
+    var i = 1
+    while i < suffix.len() {
+        if !se_is_key_suffix_char(suffix.char_at(i).to_codepoint()) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn se_is_reserved_key(key Str) bool {
+    if key == DSH_HOME_ENV { return true }
+    if key == DSH_ENV_PREFIX + "SHELL" { return true }
+    if key == DSH_ENV_PREFIX + "SESSION_ID" { return true }
+    if key == DSH_ENV_PREFIX + "PROFILE" { return true }
+    if key == DSH_ENV_PREFIX + "PROFILE_DIR" { return true }
+    if key == DSH_ENV_PREFIX + "INSTALL_DIR" { return true }
+    if key == DSH_ENV_PREFIX + "NODE_EXECUTABLE" { return true }
+    return false
+}
+
+fn se_str_gt(a Str, b Str) bool {
+    var an = a.len()
+    var bn = b.len()
+    var m = an
+    if bn < m { m = bn }
+    var i = 0
+    while i < m {
+        var ca = a.char_at(i).to_codepoint()
+        var cb = b.char_at(i).to_codepoint()
+        if ca != cb {
+            return ca > cb
+        }
+        i = i + 1
+    }
+    return an > bn
+}
+
+fn se_sort_strings(items List<Str>) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    while i < items.len() {
+        var cur = items.get(i).clone()
+        out.push(cur.move)
+        i = i + 1
+    }
+    var n = out.len()
+    var a = 0
+    while a < n {
+        var b = a + 1
+        while b < n {
+            var sa = out.get(a).clone()
+            var sb = out.get(b).clone()
+            if se_str_gt(sa.clone(), sb.clone()) {
+                out.set(a, sb.move)
+                out.set(b, sa.move)
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    return out
+}
+
+fn se_sort_js_by_field(arr JsVal, field Str) JsVal {
+    var n = arr.arr_len()
+    var items = List<JsVal>.new()
+    var i = 0
+    while i < n {
+        var elem = arr.arr_get(i)
+        items.push(elem.move)
+        i = i + 1
+    }
+    var a = 0
+    while a < n {
+        var b = a + 1
+        while b < n {
+            var ka = se_gp(items.get(a).share(), field.clone()).as_str()
+            var kb = se_gp(items.get(b).share(), field.clone()).as_str()
+            if se_str_gt(ka, kb) {
+                var va = items.get(a).share()
+                var vb = items.get(b).share()
+                items.set(a, vb.move)
+                items.set(b, va.move)
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    var out = JsVal.of_array()
+    var j = 0
+    while j < n {
+        out.arr_push(items.get(j).share())
+        j = j + 1
+    }
+    return out
+}
+
+fn se_dirname(anchor Str) Str {
+    var d = hp_dirname(anchor.clone())
+    var has_bs = false
+    var i = 0
+    while i < anchor.len() {
+        if anchor.slice(i, i + 1).to(Str) == "\\" { has_bs = true }
+        i = i + 1
+    }
+    if has_bs { return d }
+    var out = ""
+    var j = 0
+    while j < d.len() {
+        var ch = d.slice(j, j + 1).to(Str)
+        if ch == "\\" { out = out + "/" } else { out = out + ch }
+        j = j + 1
+    }
+    return out
+}
+
+fn se_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "svc_ctor" {
+        var ctx_js = args.get(0).share()
+        var cfg = JsVal.of_undefined()
+        if args.len() > 1 { cfg = args.get(1).share() }
+        return create_shell_env_registry(ctx_js, cfg)
+    }
+    if op == "register" {
+        var contributor = args.get(0).share()
+        var call_ctx = se_gp(this_arg.share(), "ctx")
+        var ctx_js = call_ctx
+        if is_nullable(ctx_js.share()) {
+            ctx_js = se_gp(st.share(), "ctx")
+        }
+        var est = JsVal.of_object()
+        est.set_str("st", st)
+        est.set_str("contributor", contributor)
+        var dispose_promise = se_call_2(se_gp(ctx_js.share(), "effect"), ctx_js, se_mk_cb("effect_setup", est), JsVal.of_str("bashEnv.register()"))
+        return se_mk_cb("sync_disposer", dispose_promise)
+    }
+    if op == "sync_disposer" {
+        var _d = se_call_0(st, JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "effect_setup" {
+        var reg_st = se_gp(st.share(), "st")
+        var contributor = se_gp(st.share(), "contributor")
+        var cname = se_gp(contributor.share(), "name").as_str()
+        if se_trim(cname.clone()).len() == 0 {
+            se_throw_err("bash env contributor name must be non-empty")
+            return JsVal.of_undefined()
+        }
+        var contributors = se_gp(reg_st.share(), "contributors")
+        if contributors.has_own(JsKey.str(cname.clone())) {
+            se_throw_err("bash env contributor \"" + cname + "\" is already registered")
+            return JsVal.of_undefined()
+        }
+        var key_owners = se_gp(reg_st.share(), "keyOwners")
+        var vars_obj = se_gp(contributor.share(), "variables")
+        var keys = JsVal.of_array()
+        if !is_nullable(vars_obj.share()) && vars_obj.tag() == TAG_OBJECT {
+            var vks = vars_obj.own_enumerable_string_keys()
+            var vi = 0
+            while vi < vks.len() {
+                var k = vks.get(vi).clone()
+                var v = se_gp(vars_obj.share(), k.clone())
+                var prefix_ok = se_starts_with(k.clone(), DSH_ENV_PREFIX)
+                var suffix = ""
+                if prefix_ok {
+                    suffix = k.slice(DSH_ENV_PREFIX.len(), k.len()).to(Str)
+                }
+                if !prefix_ok || !se_is_valid_key_suffix(suffix) {
+                    se_throw_err("bash env contributor \"" + cname + "\" declared invalid key \"" + k + "\"")
+                    return JsVal.of_undefined()
+                }
+                if se_is_reserved_key(k.clone()) {
+                    se_throw_err("bash env contributor \"" + cname + "\" cannot own reserved key \"" + k + "\"")
+                    return JsVal.of_undefined()
+                }
+                var desc_v = se_gp(v, "description")
+                var desc_s = ""
+                if desc_v.tag() == TAG_STR {
+                    desc_s = desc_v.as_str()
+                }
+                if se_trim(desc_s).len() == 0 {
+                    se_throw_err("bash env contributor \"" + cname + "\" must describe \"" + k + "\"")
+                    return JsVal.of_undefined()
+                }
+                if key_owners.has_own(JsKey.str(k.clone())) {
+                    var owner = se_gp(key_owners.share(), k.clone()).as_str()
+                    se_throw_err("bash env key \"" + k + "\" is already owned by contributor \"" + owner + "\"; contributor \"" + cname + "\" cannot also own it")
+                    return JsVal.of_undefined()
+                }
+                keys.arr_push(JsVal.of_str(k))
+                vi = vi + 1
+            }
+        }
+        contributors.set_str(cname.clone(), contributor)
+        var ki = 0
+        while ki < keys.arr_len() {
+            key_owners.set_str(keys.arr_get(ki).as_str(), JsVal.of_str(cname.clone()))
+            ki = ki + 1
+        }
+        var cst = JsVal.of_object()
+        cst.set_str("st", reg_st)
+        cst.set_str("name", JsVal.of_str(cname))
+        cst.set_str("keys", keys)
+        return se_mk_cb("effect_cleanup", cst)
+    }
+    if op == "effect_cleanup" {
+        var reg_st = se_gp(st.share(), "st")
+        var cname = se_gp(st.share(), "name").as_str()
+        var keys = se_gp(st, "keys")
+        var contributors = se_gp(reg_st.share(), "contributors")
+        var _dc = contributors.delete_own(JsKey.str(cname))
+        var key_owners = se_gp(reg_st, "keyOwners")
+        var ki = 0
+        while ki < keys.arr_len() {
+            var _dk = key_owners.delete_own(JsKey.str(keys.arr_get(ki).as_str()))
+            ki = ki + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "collect" {
+        var execution = args.get(0).share()
+        var values = JsVal.of_object()
+        values.set_str(DSH_HOME_ENV, se_gp(st.share(), "dshHome"))
+        values.set_str(DSH_ENV_PREFIX + "SHELL", JsVal.of_str("1"))
+        if !_se_is_sea {
+            values.set_str(DSH_ENV_PREFIX + "NODE_EXECUTABLE", JsVal.of_str(se_exec_path()))
+        }
+        var agent = se_gp(execution.share(), "agent")
+        if !is_nullable(agent.share()) {
+            var sid = se_gp(se_gp(se_gp(agent, "session"), "header"), "id")
+            values.set_str(DSH_ENV_PREFIX + "SESSION_ID", sid)
+        }
+        var ctx_js = se_gp(st.share(), "ctx")
+        var get_fn = se_gp(ctx_js.share(), "get")
+        if get_fn.tag() == TAG_FUNC {
+            var profile = se_call_1(get_fn, ctx_js, JsVal.of_str("profileContext"))
+            if !is_nullable(profile.share()) {
+                values.set_str(DSH_ENV_PREFIX + "PROFILE", se_gp(profile.share(), "name"))
+                values.set_str(DSH_ENV_PREFIX + "PROFILE_DIR", se_gp(profile.share(), "dir"))
+                var anchor = se_gp(profile, "installAnchor").as_str()
+                values.set_str(DSH_ENV_PREFIX + "INSTALL_DIR", JsVal.of_str(se_dirname(anchor)))
+            }
+        }
+
+        var contributors = se_gp(st, "contributors")
+        var cnames = se_sort_strings(contributors.own_enumerable_string_keys())
+        var ci = 0
+        while ci < cnames.len() {
+            var cname = cnames.get(ci).clone()
+            var contrib = se_gp(contributors.share(), cname.clone())
+            var vars_obj = se_gp(contrib.share(), "variables")
+            var resolved = se_call_1(se_gp(contrib.share(), "resolve"), contrib, execution.share())
+            if !is_nullable(resolved.share()) && resolved.tag() == TAG_OBJECT {
+                var rks = resolved.own_enumerable_string_keys()
+                var ri = 0
+                while ri < rks.len() {
+                    var rk = rks.get(ri).clone()
+                    if is_nullable(vars_obj.share()) || !vars_obj.has_own(JsKey.str(rk.clone())) {
+                        var err1 = shell_env_error_create(
+                            "bash env contributor \"" + cname + "\" returned undeclared key \"" + rk + "\"",
+                            "SHELL_ENV_CONTRIBUTION_INVALID"
+                        )
+                        throw_js_val(err1)
+                        return JsVal.of_undefined()
+                    }
+                    var rv = se_gp(resolved.share(), rk.clone())
+                    if rv.tag() != TAG_STR {
+                        var err2 = shell_env_error_create(
+                            "bash env contributor \"" + cname + "\" returned a non-string value for \"" + rk + "\"",
+                            "SHELL_ENV_CONTRIBUTION_INVALID"
+                        )
+                        throw_js_val(err2)
+                        return JsVal.of_undefined()
+                    }
+                    values.set_str(rk, rv)
+                    ri = ri + 1
+                }
+            }
+            ci = ci + 1
+        }
+
+        var sorted_keys = se_sort_strings(values.own_enumerable_string_keys())
+        var out = JsVal.of_object()
+        var oi = 0
+        while oi < sorted_keys.len() {
+            var ok = sorted_keys.get(oi).clone()
+            out.set_str(ok.clone(), se_gp(values.share(), ok))
+            oi = oi + 1
+        }
+        var _fz = out.freeze()
+        return out
+    }
+    if op == "list" {
+        var contributors = se_gp(st, "contributors")
+        var cnames = contributors.own_enumerable_string_keys()
+        var items = JsVal.of_array()
+        var ci = 0
+        while ci < cnames.len() {
+            var cname = cnames.get(ci).clone()
+            var contrib = se_gp(contributors.share(), cname.clone())
+            var vars_obj = se_gp(contrib, "variables")
+            if !is_nullable(vars_obj.share()) && vars_obj.tag() == TAG_OBJECT {
+                var vks = vars_obj.own_enumerable_string_keys()
+                var vi = 0
+                while vi < vks.len() {
+                    var vk = vks.get(vi).clone()
+                    var entry = JsVal.of_object()
+                    entry.set_str("contributor", JsVal.of_str(cname.clone()))
+                    entry.set_str("description", se_gp(se_gp(vars_obj.share(), vk.clone()), "description"))
+                    entry.set_str("key", JsVal.of_str(vk))
+                    items.arr_push(entry)
+                    vi = vi + 1
+                }
+            }
+            ci = ci + 1
+        }
+        return se_sort_js_by_field(items, "key")
+    }
+    return JsVal.of_undefined()
+}
+
+type SeCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return se_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SeCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn se_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SeCb { op: op, st: st })
+}
+
+/// Shared prototype for `ShellEnvRegistry` (inherits `Service.prototype`).
+pub fn js_shell_env_registry_proto() JsVal {
+    if _se_proto_box.len() == 0 {
+        var p = JsVal.of_object_with_proto(se_gp(Service.ctor_js(), "prototype"))
+        _se_proto_box.push(p.move)
+    }
+    return _se_proto_box.get(0).share()
+}
+
+/// JS constructor for `ShellEnvRegistry` (`export class ShellEnvRegistry extends Service`).
+pub fn js_shell_env_registry_ctor() JsVal {
+    if _se_ctor_box.len() == 0 {
+        var cb JsCallable = SeCb { op: "svc_ctor", st: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("ShellEnvRegistry", Service.ctor_js(), cb)
+        var sub_proto = js_shell_env_registry_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), sub_proto.share(), false, false, false)
+        var _dc = define_data_descriptor(sub_proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        _se_ctor_box.push(ctor.move)
+    }
+    return _se_ctor_box.get(0).share()
+}
+
+/// Construct a `ShellEnvRegistry` bound to `ctx` (`new ShellEnvRegistry(ctx, config)`).
+pub fn create_shell_env_registry(ctx_js JsVal, config JsVal) JsVal {
+    var root_id = 0
+    var refl = se_gp(ctx_js.share(), "reflect")
+    if !is_nullable(refl) {
+        var rv = se_gp(refl, "_root_id")
+        if rv.tag() == TAG_INT { root_id = rv.as_int() }
+    }
+    var ctx = Context { js_val: ctx_js.share(), root_id: root_id }
+    var inst = JsVal.of_object_with_proto(js_shell_env_registry_proto())
+    var self_obj = Service.construct(inst, ctx, JsVal.of_str("shellEnv"))
+
+    var cfg_home = JsVal.of_undefined()
+    if !is_nullable(config.share()) && config.tag() == TAG_OBJECT {
+        cfg_home = se_gp(config, "dshHome")
+    }
+    var resolved_home = resolve_dsh_home(cfg_home, JsVal.of_undefined())
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js)
+    st.set_str("dshHome", JsVal.of_str(resolved_home))
+    st.set_str("contributors", JsVal.of_object())
+    st.set_str("keyOwners", JsVal.of_object())
+    self_obj.set_str("register", se_mk_cb("register", st.share()))
+    self_obj.set_str("collect", se_mk_cb("collect", st.share()))
+    self_obj.set_str("list", se_mk_cb("list", st))
+    return self_obj
+}
+
+/// Load the shell-env plugin: register the `ctx.shellEnv` registry service (`apply`).
+pub fn apply(ctx JsVal, config JsVal) void {
+    var _svc = create_shell_env_registry(ctx, config)
+}
