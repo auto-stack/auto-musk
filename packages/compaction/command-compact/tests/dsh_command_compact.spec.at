@@ -1,0 +1,336 @@
+// Auto behavioral spec for PLAN-134 (`@deepseek-ai/dsh-command-compact`, 1/1 complete).
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_command_compact.index.apply
+use dsh_command_compact.index.inject_services
+use dsh_command_compact.index.name as plugin_name
+use dsh_compaction.index.make_manual_compaction_error
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "on_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        st.set_str("err", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "mark_unreg" {
+        st.arr_push(JsVal.of_str("unregistered"))
+        return JsVal.of_undefined()
+    }
+    if op == "mark_disposed" {
+        gp(st.share(), "flag").set_str("disposed", JsVal.of_bool(true))
+        gp(st, "order").arr_push(JsVal.of_str("disposed"))
+        return JsVal.of_undefined()
+    }
+    if op == "register_cmd" {
+        gp(st.share(), "slot").set_str("cmd", args.get(0).share())
+        return mk_cb("mark_unreg", gp(st, "order"))
+    }
+    if op == "compact_null" {
+        return promise_resolve(JsVal.of_null())
+    }
+    if op == "compact_success" {
+        st.set_str("seenCmdId", args.get(2).share())
+        var seqs = JsVal.of_array()
+        seqs.arr_push(JsVal.of_int(1))
+        seqs.arr_push(JsVal.of_int(2))
+        seqs.arr_push(JsVal.of_int(3))
+        var r = JsVal.of_object()
+        r.set_str("shadowedSeqs", seqs)
+        r.set_str("shadowedTokenCount", JsVal.of_int(420))
+        r.set_str("summarySeq", JsVal.of_int(9))
+        return promise_resolve(r)
+    }
+    if op == "compact_manual_err" {
+        return promise_reject(make_manual_compaction_error(gp(st, "code").as_str(), "detail", JsVal.of_undefined()))
+    }
+    if op == "compact_abort_err" {
+        return promise_reject(new_error_with_stack("underlying abort", "Error: underlying abort"))
+    }
+    if op == "compact_boom" {
+        return promise_reject(new_error_with_stack("boom unexpected", "Error: boom unexpected"))
+    }
+    if op == "compact_deferred" {
+        return st
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("on_ok", box.share()), mk_cb("on_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn make_harness(compact_cb JsVal) JsVal {
+    var ctx = Context.new().js_val
+    var order = JsVal.of_array()
+    var slot = JsVal.of_object()
+    var reg_st = JsVal.of_object()
+    reg_st.set_str("slot", slot.share())
+    reg_st.set_str("order", order.share())
+    var cmds = JsVal.of_object()
+    cmds.set_str("register", mk_cb("register_cmd", reg_st))
+    var _p1 = proxy_apply(gp(ctx.share(), "provide"), ctx.share(), list_2(JsVal.of_str("commands"), cmds))
+    var comp = JsVal.of_object()
+    comp.set_str("compactNow", compact_cb)
+    var _p2 = proxy_apply(gp(ctx.share(), "provide"), ctx.share(), list_2(JsVal.of_str("compaction"), comp))
+
+    var plugin = JsVal.of_object()
+    plugin.set_str("inject", inject_services())
+    plugin.set_str("apply", mk_cb_apply(ctx.share()))
+    var fb = await_p(call_1(gp(ctx.share(), "plugin"), ctx.share(), plugin))
+    var out = JsVal.of_object()
+    out.set_str("ctx", ctx)
+    out.set_str("cmd", gp(slot, "cmd"))
+    out.set_str("order", order)
+    out.set_str("fiber", gp(fb, "val"))
+    return out
+}
+
+fn list_2(a0 JsVal, a1 JsVal) List<JsVal> {
+    var l = List<JsVal>.new()
+    l.push(a0.move)
+    l.push(a1.move)
+    return l
+}
+
+type ApplyCb as JsCallable {
+    pub tag Str
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        apply(args.get(0).share())
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ApplyCb { tag: .tag.clone() }
+        return c
+    }
+}
+
+fn mk_cb_apply(_ctx JsVal) JsVal {
+    return register_js_function("apply", FN_REGULAR, false, JsVal.of_undefined(), ApplyCb { tag: "a" })
+}
+
+fn make_inv(raw_input Str, cmd_id Str, aborted bool) JsVal {
+    var sig = JsVal.of_object(); sig.set_str("aborted", JsVal.of_bool(aborted))
+    var ag = JsVal.of_object(); ag.set_str("id", JsVal.of_str("agent-1"))
+    var inv = JsVal.of_object()
+    inv.set_str("rawInput", JsVal.of_str(raw_input))
+    inv.set_str("commandId", JsVal.of_str(cmd_id))
+    inv.set_str("agent", ag)
+    inv.set_str("signal", sig)
+    return inv
+}
+
+fn case_1() void {
+    var cid = "case_1_meta_args_and_null_result"
+    var h = make_harness(mk_cb("compact_null", JsVal.of_undefined()))
+    var cmd = gp(h.share(), "cmd")
+    var bad_arg = gp(await_p(call_1(gp(cmd.share(), "handler"), cmd.share(), make_inv("  extra  ", "c1", false))), "val")
+    var empty_res = gp(await_p(call_1(gp(cmd.share(), "handler"), cmd.share(), make_inv("   ", "c2", false))), "val")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("plugin_name", JsVal.of_str(plugin_name))
+    f1.set_str("inject", inject_services())
+    f1.set_str("cmd_name", gp(cmd.share(), "name"))
+    f1.set_str("def_id", gp(cmd, "definitionId"))
+    f1.set_str("bad_arg", bad_arg)
+    emit_trace(cid, 1, "meta_and_arg_rejection", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("empty_res", empty_res)
+    emit_trace(cid, 2, "null_result", f2)
+
+    var fib = gp(h, "fiber")
+    var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_success_accounting"
+    var sst = JsVal.of_object()
+    var h = make_harness(mk_cb("compact_success", sst.share()))
+    var cmd = gp(h.share(), "cmd")
+    var res = gp(await_p(call_1(gp(cmd.share(), "handler"), cmd.share(), make_inv("", "cmd-42", false))), "val")
+    var f1 = JsVal.of_object()
+    f1.set_str("seen_cmd_id", gp(sst, "seenCmdId"))
+    f1.set_str("res", res)
+    emit_trace(cid, 1, "success_result", f1)
+
+    var res2 = gp(await_p(call_1(gp(cmd.share(), "handler"), cmd, make_inv("", "cmd-43", false))), "val")
+    var f2 = JsVal.of_object()
+    f2.set_str("kind", gp(res2.share(), "kind"))
+    f2.set_str("seq", gp(res2, "sourceEventSeq"))
+    emit_trace(cid, 2, "second_success", f2)
+
+    var fib = gp(h, "fiber")
+    var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_error_mapping_and_rethrow"
+    var codes = JsVal.of_array()
+    codes.arr_push(JsVal.of_str("busy"))
+    codes.arr_push(JsVal.of_str("cancelled"))
+    codes.arr_push(JsVal.of_str("changed"))
+    codes.arr_push(JsVal.of_str("summary"))
+    codes.arr_push(JsVal.of_str("commit"))
+    codes.arr_push(JsVal.of_str("persistence"))
+    var mapped = JsVal.of_object()
+    var i = 0
+    while i < codes.arr_len() {
+        var code = codes.arr_get(i).as_str()
+        var cst = JsVal.of_object(); cst.set_str("code", JsVal.of_str(code.clone()))
+        var h = make_harness(mk_cb("compact_manual_err", cst))
+        var cmd = gp(h.share(), "cmd")
+        var r = gp(await_p(call_1(gp(cmd.share(), "handler"), cmd, make_inv("", "c-" + code.clone(), false))), "val")
+        mapped.set_str(code, r)
+        var fib = gp(h, "fiber")
+        var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+        i = i + 1
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("mapped", mapped)
+    emit_trace(cid, 1, "all_six_codes", f1)
+
+    var h_ab = make_harness(mk_cb("compact_abort_err", JsVal.of_undefined()))
+    var cmd_ab = gp(h_ab.share(), "cmd")
+    var ab_res = gp(await_p(call_1(gp(cmd_ab.share(), "handler"), cmd_ab, make_inv("", "c-ab", true))), "val")
+    var fib_ab = gp(h_ab, "fiber")
+    var _dab = await_p(call_0(gp(fib_ab.share(), "dispose"), fib_ab))
+
+    var h_unk = make_harness(mk_cb("compact_boom", JsVal.of_undefined()))
+    var cmd_unk = gp(h_unk.share(), "cmd")
+    var b_unk = await_p(call_1(gp(cmd_unk.share(), "handler"), cmd_unk, make_inv("", "c-unk", false)))
+    var rethrown = ""
+    var ok_v = gp(b_unk.share(), "ok")
+    if !ok_v.as_bool() {
+        rethrown = gp(gp(b_unk, "err"), "message").as_str()
+    }
+    var fib_unk = gp(h_unk, "fiber")
+    var _dunk = await_p(call_0(gp(fib_unk.share(), "dispose"), fib_unk))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("ab_res", ab_res)
+    f2.set_str("rethrown", JsVal.of_str(rethrown))
+    emit_trace(cid, 2, "abort_and_unexpected", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_lifo_dispose_and_drain"
+    var def = promise_with_resolvers()
+    var op_p = gp(def.share(), "promise")
+    var resolve_op = gp(def, "resolve")
+    var h = make_harness(mk_cb("compact_deferred", op_p))
+    var cmd = gp(h.share(), "cmd")
+    var order = gp(h.share(), "order")
+    var fib = gp(h, "fiber")
+
+    var in_flight = call_1(gp(cmd.share(), "handler"), cmd, make_inv("", "c-drain", false))
+    var flag = JsVal.of_object(); flag.set_str("disposed", JsVal.of_bool(false))
+    var mst = JsVal.of_object(); mst.set_str("flag", flag.share()); mst.set_str("order", order.share())
+    var disp_p = promise_then(call_0(gp(fib.share(), "dispose"), fib), mk_cb("mark_disposed", mst), JsVal.of_undefined())
+    drain_microtasks()
+
+    var first_ev = ""
+    if order.arr_len() > 0 { first_ev = order.arr_get(0).as_str() }
+    var f1 = JsVal.of_object()
+    f1.set_str("unregistered_first", JsVal.of_bool(first_ev == "unregistered"))
+    f1.set_str("disposed_yet", gp(flag.share(), "disposed"))
+    emit_trace(cid, 1, "before_inflight_resolves", f1)
+
+    var _res = call_1(resolve_op, JsVal.of_undefined(), JsVal.of_null())
+    var _w1 = await_p(in_flight)
+    var _w2 = await_p(disp_p)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("disposed", gp(flag, "disposed"))
+    f2.set_str("order", order)
+    emit_trace(cid, 2, "after_inflight_resolves", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}
