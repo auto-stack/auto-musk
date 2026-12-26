@@ -1,0 +1,296 @@
+// Auto behavioral spec for PLAN-138 (`@deepseek-ai/dsh-tool-working-directory`, 1/1 complete).
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_tool_working_directory.index.apply
+use dsh_tool_working_directory.index.inject_services
+use dsh_tool_working_directory.index.name as plugin_name
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "on_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        st.set_str("err", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "apply_plugin" {
+        apply(args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "register_tool" {
+        gp(st.share(), "slot").set_str("tool", args.get(0).share())
+        return mk_cb("unreg", gp(st, "events"))
+    }
+    if op == "unreg" {
+        st.arr_push(JsVal.of_str("unregistered"))
+        return JsVal.of_undefined()
+    }
+    if op == "wd_ensure" {
+        var ev = JsVal.of_object()
+        ev.set_str("op", JsVal.of_str("ensure"))
+        ev.set_str("agentId", gp(args.get(0).share(), "id"))
+        gp(st.share(), "calls").arr_push(ev)
+        return promise_resolve(JsVal.of_str("/work/initial"))
+    }
+    if op == "wd_set" {
+        var ev = JsVal.of_object()
+        ev.set_str("op", JsVal.of_str("set"))
+        ev.set_str("agentId", gp(args.get(0).share(), "id"))
+        ev.set_str("cd", args.get(1).share())
+        gp(st.share(), "calls").arr_push(ev)
+        return promise_resolve(JsVal.of_str("/work/sub"))
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("on_ok", box.share()), mk_cb("on_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn make_harness() JsVal {
+    var ctx = Context.new().js_val
+    var slot = JsVal.of_object()
+    var events = JsVal.of_array()
+    var calls = JsVal.of_array()
+
+    var t_st = JsVal.of_object()
+    t_st.set_str("slot", slot.share())
+    t_st.set_str("events", events.share())
+    var tools = JsVal.of_object()
+    tools.set_str("register", mk_cb("register_tool", t_st))
+    var _p1 = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("tools"), tools)
+
+    var w_st = JsVal.of_object()
+    w_st.set_str("calls", calls.share())
+    var wd = JsVal.of_object()
+    wd.set_str("ensure", mk_cb("wd_ensure", w_st.share()))
+    wd.set_str("set", mk_cb("wd_set", w_st))
+    var _p2 = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("workingDirectory"), wd)
+
+    var plugin = JsVal.of_object()
+    plugin.set_str("name", JsVal.of_str(plugin_name))
+    plugin.set_str("inject", inject_services())
+    plugin.set_str("apply", mk_cb("apply_plugin", JsVal.of_undefined()))
+    var fib = call_1(gp(ctx.share(), "plugin"), ctx.share(), plugin)
+    var _w = await_p(fib.share())
+
+    var out = JsVal.of_object()
+    out.set_str("ctx", ctx)
+    out.set_str("slot", slot)
+    out.set_str("events", events)
+    out.set_str("calls", calls)
+    out.set_str("fiber", fib)
+    return out
+}
+
+fn make_exec(with_agent bool) JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    var ex = JsVal.of_object()
+    ex.set_str("signal", sig)
+    if with_agent {
+        var ag = JsVal.of_object()
+        ag.set_str("id", JsVal.of_str("agent-1"))
+        ex.set_str("agent", ag)
+    }
+    return ex
+}
+
+fn case_1() void {
+    var cid = "case_1_metadata_and_tool_schema"
+    var h = make_harness()
+    var tool = gp(gp(h.share(), "slot"), "tool")
+    var f1 = JsVal.of_object()
+    f1.set_str("plugin_name", JsVal.of_str(plugin_name))
+    f1.set_str("inject", inject_services())
+    f1.set_str("tool_name", gp(tool.share(), "name"))
+    f1.set_str("registered", JsVal.of_bool(!is_nullable(tool.share())))
+    emit_trace(cid, 1, "metadata", f1)
+
+    var rendered = JsVal.of_null()
+    var params = JsVal.of_null()
+    if !is_nullable(tool.share()) {
+        params = gp(tool.share(), "parameters")
+        var out_def = gp(tool, "output")
+        var rv = JsVal.of_object()
+        rv.set_str("cwd", JsVal.of_str("/demo"))
+        rendered = call_2(gp(out_def.share(), "render"), out_def, JsVal.of_object(), rv)
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("parameters", params)
+    f2.set_str("rendered", rendered)
+    emit_trace(cid, 2, "schema_and_render", f2)
+    var fib = gp(h, "fiber")
+    var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_ensure_and_set_paths"
+    var h = make_harness()
+    var tool = gp(gp(h.share(), "slot"), "tool")
+    var r1 = JsVal.of_null()
+    var r2 = JsVal.of_null()
+    if !is_nullable(tool.share()) {
+        var b1 = await_p(call_2(gp(tool.share(), "execute"), tool.share(), JsVal.of_object(), make_exec(true)))
+        if gp(b1.share(), "ok").as_bool() { r1 = gp(b1, "val") }
+        var a2 = JsVal.of_object()
+        a2.set_str("cd", JsVal.of_str("sub"))
+        var b2 = await_p(call_2(gp(tool.share(), "execute"), tool, a2, make_exec(true)))
+        if gp(b2.share(), "ok").as_bool() { r2 = gp(b2, "val") }
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("ensure_result", r1)
+    f1.set_str("set_result", r2)
+    emit_trace(cid, 1, "results", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("calls", gp(h.share(), "calls"))
+    emit_trace(cid, 2, "calls", f2)
+    var fib = gp(h, "fiber")
+    var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_missing_agent_and_empty_cd_errors"
+    var h = make_harness()
+    var tool = gp(gp(h.share(), "slot"), "tool")
+    var e1_name = ""
+    var e1_msg = ""
+    var e2_name = ""
+    var e2_msg = ""
+    if !is_nullable(tool.share()) {
+        var b1 = await_p(call_2(gp(tool.share(), "execute"), tool.share(), JsVal.of_object(), make_exec(false)))
+        var ok1 = gp(b1.share(), "ok")
+        if !ok1.as_bool() {
+            var err1 = gp(b1, "err")
+            e1_name = gp(err1.share(), "name").as_str()
+            e1_msg = gp(err1, "message").as_str()
+        }
+        var a2 = JsVal.of_object()
+        a2.set_str("cd", JsVal.of_str(""))
+        var b2 = await_p(call_2(gp(tool.share(), "execute"), tool, a2, make_exec(true)))
+        var ok2 = gp(b2.share(), "ok")
+        if !ok2.as_bool() {
+            var err2 = gp(b2, "err")
+            e2_name = gp(err2.share(), "name").as_str()
+            e2_msg = gp(err2, "message").as_str()
+        }
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(e1_name))
+    f1.set_str("message", JsVal.of_str(e1_msg))
+    emit_trace(cid, 1, "missing_agent", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("name", JsVal.of_str(e2_name))
+    f2.set_str("message", JsVal.of_str(e2_msg))
+    emit_trace(cid, 2, "empty_cd", f2)
+    var fib = gp(h, "fiber")
+    var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_dispose_unregisters_tool"
+    var h = make_harness()
+    var events = gp(h.share(), "events")
+    var f1 = JsVal.of_object()
+    f1.set_str("before_events", JsVal.of_int(events.arr_len()))
+    f1.set_str("has_tool", JsVal.of_bool(!is_nullable(gp(gp(h.share(), "slot"), "tool"))))
+    emit_trace(cid, 1, "before_dispose", f1)
+
+    var fib = gp(h, "fiber")
+    var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    var f2 = JsVal.of_object()
+    f2.set_str("after_events", events)
+    emit_trace(cid, 2, "after_dispose", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}
