@@ -1,0 +1,376 @@
+// Pure Auto port of `@deepseek-ai/dsh-storage-json` atomic writer & in-memory VFS seam
+// (`packages/storage/storage-json/src/atomic.ts`, blob 9ef8bc41c162ced5c3e3c8be76b95b9ef369452a)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+var _vfs_box List<JsVal> = List<JsVal>.new()
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn vfs_state() JsVal {
+    if _vfs_box.len() == 0 {
+        var st = JsVal.of_object()
+        st.set_str("files", JsVal.of_object())
+        st.set_str("dirs", JsVal.of_object())
+        st.set_str("platform", JsVal.of_str("win32"))
+        st.set_str("nowStamp", JsVal.of_str("202612270000"))
+        st.set_str("uuidSeq", JsVal.of_int(0))
+        st.set_str("hooks", JsVal.of_object())
+        _vfs_box.push(st.move)
+    }
+    return _vfs_box.get(0).share()
+}
+
+pub fn vfs_reset() void {
+    var st = vfs_state()
+    st.set_str("files", JsVal.of_object())
+    st.set_str("dirs", JsVal.of_object())
+    st.set_str("platform", JsVal.of_str("win32"))
+    st.set_str("nowStamp", JsVal.of_str("202612270000"))
+    st.set_str("uuidSeq", JsVal.of_int(0))
+    st.set_str("hooks", JsVal.of_object())
+}
+
+pub fn vfs_set_hooks(hooks JsVal) void {
+    var st = vfs_state()
+    if is_nullable(hooks.share()) {
+        st.set_str("hooks", JsVal.of_object())
+    } else {
+        st.set_str("hooks", hooks)
+    }
+}
+
+pub fn vfs_set_platform(plat Str) void {
+    vfs_state().set_str("platform", JsVal.of_str(plat))
+}
+
+pub fn vfs_set_now_stamp(stamp Str) void {
+    vfs_state().set_str("nowStamp", JsVal.of_str(stamp))
+}
+
+pub fn vfs_now_stamp() Str {
+    return gp(vfs_state(), "nowStamp").as_str()
+}
+
+fn str_contains(s Str, needle Str) bool {
+    var n = s.len()
+    var m = needle.len()
+    if m == 0 { return true }
+    if m > n { return false }
+    var i = 0
+    while i <= n - m {
+        if s.slice(i, i + m).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn norm_path(raw Str) Str {
+    var out = ""
+    var i = 0
+    var n = raw.len()
+    var prev_slash = false
+    while i < n {
+        var ch = raw.slice(i, i + 1).to(Str)
+        if ch == "\\" { ch = "/" }
+        if ch == "/" {
+            if !prev_slash {
+                out = out + "/"
+                prev_slash = true
+            }
+        } else {
+            out = out + ch
+            prev_slash = false
+        }
+        i = i + 1
+    }
+    var olen = out.len()
+    if olen > 1 && out.slice(olen - 1, olen).to(Str) == "/" {
+        out = out.slice(0, olen - 1).to(Str)
+    }
+    return out
+}
+
+pub fn vfs_dirname(path Str) Str {
+    var p = norm_path(path)
+    var i = p.len() - 1
+    while i >= 0 {
+        if p.slice(i, i + 1).to(Str) == "/" {
+            if i == 0 { return "/" }
+            return p.slice(0, i).to(Str)
+        }
+        i = i - 1
+    }
+    return "."
+}
+
+pub fn vfs_join(a Str, b Str) Str {
+    if a == "" || a == "." { return norm_path(b) }
+    var na = norm_path(a)
+    var nb = norm_path(b)
+    if nb == "" { return na }
+    if nb.slice(0, 1).to(Str) == "/" { nb = nb.slice(1, nb.len()).to(Str) }
+    if na == "/" { return "/" + nb }
+    return na + "/" + nb
+}
+
+fn make_errno(code Str, message Str) JsVal {
+    var e = new_error_with_stack(message.clone(), "Error: " + message)
+    e.set_str("code", JsVal.of_str(code))
+    return e
+}
+
+fn ensure_parents(dir Str) void {
+    var d = norm_path(dir)
+    if d == "" || d == "." { return }
+    var dirs = gp(vfs_state(), "dirs")
+    var cur = d
+    while cur != "" && cur != "." {
+        dirs.set_str(cur.clone(), JsVal.of_bool(true))
+        if cur == "/" { return }
+        var par = vfs_dirname(cur.clone())
+        if par == cur { return }
+        cur = par
+    }
+}
+
+pub fn vfs_mkdir(dir Str) void {
+    ensure_parents(dir)
+}
+
+pub fn vfs_exists(path Str) bool {
+    var p = norm_path(path)
+    var st = vfs_state()
+    if gp(st.share(), "files").has_own(JsKey.str(p.clone())) {
+        return true
+    }
+    return gp(st, "dirs").has_own(JsKey.str(p))
+}
+
+pub fn vfs_read_sync(path Str) JsVal {
+    var p = norm_path(path)
+    var files = gp(vfs_state(), "files")
+    if !files.has_own(JsKey.str(p.clone())) {
+        return JsVal.of_undefined()
+    }
+    return gp(files, p)
+}
+
+pub fn vfs_write_sync(path Str, text Str) void {
+    var p = norm_path(path)
+    ensure_parents(vfs_dirname(p.clone()))
+    var files = gp(vfs_state(), "files")
+    files.set_str(p, JsVal.of_str(text))
+}
+
+pub fn vfs_read_file(path Str) JsVal {
+    var p = norm_path(path)
+    var files = gp(vfs_state(), "files")
+    if !files.has_own(JsKey.str(p.clone())) {
+        return promise_reject(make_errno("ENOENT", "ENOENT: no such file or directory, open '" + p + "'"))
+    }
+    return promise_resolve(gp(files, p))
+}
+
+pub fn vfs_readdir(dir Str) JsVal {
+    var d = norm_path(dir)
+    var st = vfs_state()
+    var dirs = gp(st.share(), "dirs")
+    if !dirs.has_own(JsKey.str(d.clone())) {
+        return promise_reject(make_errno("ENOENT", "ENOENT: no such file or directory, scandir '" + d + "'"))
+    }
+    var prefix = d + "/"
+    if d == "/" { prefix = "/" }
+    var plen = prefix.len()
+    var seen = List<Str>.new()
+    var out = JsVal.of_array()
+
+    var dkeys = dirs.own_enumerable_string_keys()
+    var i = 0
+    while i < dkeys.len() {
+        var dk = dkeys.get(i).clone()
+        if dk.len() > plen && dk.slice(0, plen).to(Str) == prefix {
+            var rest = dk.slice(plen, dk.len()).to(Str)
+            if !str_contains(rest.clone(), "/") {
+                var dup = false
+                var j = 0
+                while j < seen.len() {
+                    if seen.get(j).clone() == rest { dup = true }
+                    j = j + 1
+                }
+                if !dup {
+                    seen.push(rest.clone())
+                    var ent = JsVal.of_object()
+                    ent.set_str("name", JsVal.of_str(rest))
+                    ent.set_str("isDir", JsVal.of_bool(true))
+                    out.arr_push(ent)
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    var files = gp(st, "files")
+    var fkeys = files.own_enumerable_string_keys()
+    var fi = 0
+    while fi < fkeys.len() {
+        var fk = fkeys.get(fi).clone()
+        if fk.len() > plen && fk.slice(0, plen).to(Str) == prefix {
+            var rest = fk.slice(plen, fk.len()).to(Str)
+            if !str_contains(rest.clone(), "/") {
+                var ent = JsVal.of_object()
+                ent.set_str("name", JsVal.of_str(rest))
+                ent.set_str("isDir", JsVal.of_bool(false))
+                out.arr_push(ent)
+            }
+        }
+        fi = fi + 1
+    }
+    return promise_resolve(out)
+}
+
+pub fn vfs_rename(from Str, to_path Str) JsVal {
+    var src = norm_path(from)
+    var dst = norm_path(to_path)
+    var st = vfs_state()
+    var hook = gp(gp(st.share(), "hooks"), "onRename")
+    if !is_nullable(hook.share()) {
+        var err = call_2(hook, JsVal.of_undefined(), JsVal.of_str(src.clone()), JsVal.of_str(dst.clone()))
+        if !is_nullable(err.share()) {
+            return promise_reject(err)
+        }
+    }
+    var files = gp(st, "files")
+    if !files.has_own(JsKey.str(src.clone())) {
+        return promise_reject(make_errno("ENOENT", "ENOENT: no such file or directory, rename '" + src + "' -> '" + dst + "'"))
+    }
+    var data = gp(files.share(), src.clone())
+    ensure_parents(vfs_dirname(dst.clone()))
+    files.set_str(dst, data)
+    files.delete_own(JsKey.str(src))
+    return promise_resolve(JsVal.of_undefined())
+}
+
+pub fn vfs_rm(path Str) JsVal {
+    var p = norm_path(path)
+    var st = vfs_state()
+    var hook = gp(gp(st.share(), "hooks"), "onRm")
+    if !is_nullable(hook.share()) {
+        var err = call_1(hook, JsVal.of_undefined(), JsVal.of_str(p.clone()))
+        if !is_nullable(err.share()) {
+            return promise_reject(err)
+        }
+    }
+    var files = gp(st, "files")
+    if files.has_own(JsKey.str(p.clone())) {
+        files.delete_own(JsKey.str(p))
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn next_tmp_name(dir Str) Str {
+    var st = vfs_state()
+    var seq = gp(st.share(), "uuidSeq").as_int() + 1
+    st.set_str("uuidSeq", JsVal.of_int(seq))
+    return vfs_join(dir, ".tmp-" + seq.to_str() + ".tmp")
+}
+
+fn atomic_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "after_rename" {
+        var dir = gp(st, "dir").as_str()
+        return fsync_directory(dir)
+    }
+    if op == "on_write_err" {
+        var err = JsVal.of_undefined()
+        if args.len() > 0 { err = args.get(0).share() }
+        var tmp = gp(st, "tmp").as_str()
+        var _r = vfs_rm(tmp)
+        return promise_reject(err)
+    }
+    return JsVal.of_undefined()
+}
+
+type AtomicCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return atomic_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AtomicCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), AtomicCb { op: op, st: st })
+}
+
+pub fn fsync_directory(path Str) JsVal {
+    var d = norm_path(path)
+    var st = vfs_state()
+    if gp(st.share(), "platform").as_str() == "win32" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var hook = gp(gp(st, "hooks"), "onFsyncDir")
+    if !is_nullable(hook.share()) {
+        var err = call_1(hook, JsVal.of_undefined(), JsVal.of_str(d))
+        if !is_nullable(err.share()) {
+            return promise_reject(err)
+        }
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+pub fn write_atomic(path Str, data Str) JsVal {
+    var p = norm_path(path)
+    var dir = vfs_dirname(p.clone())
+    var tmp = next_tmp_name(dir.clone())
+    var st = vfs_state()
+    var hook = gp(gp(st.share(), "hooks"), "onWrite")
+    if !is_nullable(hook.share()) {
+        var err = call_2(hook, JsVal.of_undefined(), JsVal.of_str(p.clone()), JsVal.of_str(tmp.clone()))
+        if !is_nullable(err.share()) {
+            var _rm = vfs_rm(tmp)
+            return promise_reject(err)
+        }
+    }
+    vfs_write_sync(tmp.clone(), data)
+    var cb_st = JsVal.of_object()
+    cb_st.set_str("dir", JsVal.of_str(dir))
+    cb_st.set_str("tmp", JsVal.of_str(tmp.clone()))
+    var ren_p = vfs_rename(tmp, p)
+    return promise_then(ren_p, mk_cb("after_rename", cb_st.share()), mk_cb("on_write_err", cb_st))
+}

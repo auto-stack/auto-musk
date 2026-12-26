@@ -1,0 +1,256 @@
+// Pure Auto port of `@deepseek-ai/dsh-storage-json` unit/record JSON format
+// (`packages/storage/storage-json/src/format.ts`, blob 0f31c4cfb445f55f164bfb6a290af87b63d8385f)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_storage.index.storage_error_create
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn is_num(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_INT || t == TAG_FLOAT || t == TAG_NEG_ZERO
+}
+
+fn num_eq(a JsVal, b JsVal) bool {
+    if !is_num(a.share()) || !is_num(b.share()) { return false }
+    if a.tag() == TAG_INT && b.tag() == TAG_INT {
+        return a.as_int() == b.as_int()
+    }
+    return a.as_f64() == b.as_f64()
+}
+
+fn arr_includes_num(arr JsVal, target JsVal) bool {
+    if !is_arr(arr.share()) { return false }
+    var i = 0
+    while i < arr.arr_len() {
+        if num_eq(arr.arr_get(i), target.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn spaces(n int) Str {
+    var s = ""
+    var i = 0
+    while i < n {
+        s = s + " "
+        i = i + 1
+    }
+    return s
+}
+
+fn pretty_json(v JsVal, indent int) Str {
+    if is_arr(v.share()) {
+        var n = v.arr_len()
+        if n == 0 { return "[]" }
+        var out = "[\n"
+        var i = 0
+        while i < n {
+            if i > 0 { out = out + ",\n" }
+            var el = v.arr_get(i)
+            var elt = el.tag()
+            var rendered = "null"
+            if elt != TAG_UNDEFINED {
+                rendered = pretty_json(el, indent + 2)
+            }
+            out = out + spaces(indent + 2) + rendered
+            i = i + 1
+        }
+        return out + "\n" + spaces(indent) + "]"
+    }
+    if v.tag() == TAG_OBJECT {
+        var keys = v.own_enumerable_string_keys()
+        var out_items = List<Str>.new()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var val = gp(v.share(), k.clone())
+            if val.tag() != TAG_UNDEFINED {
+                var line = spaces(indent + 2) + js_json_stringify(JsVal.of_str(k)) + ": " + pretty_json(val, indent + 2)
+                out_items.push(line.move)
+            }
+            i = i + 1
+        }
+        if out_items.len() == 0 { return "{}" }
+        var body = "{\n"
+        var j = 0
+        while j < out_items.len() {
+            if j > 0 { body = body + ",\n" }
+            body = body + out_items.get(j).clone()
+            j = j + 1
+        }
+        return body + "\n" + spaces(indent) + "}"
+    }
+    return js_json_stringify(v)
+}
+
+pub fn serialize(name Str, state JsVal) Str {
+    var unit_hdr = JsVal.of_object()
+    unit_hdr.set_str("name", JsVal.of_str(name))
+    unit_hdr.set_str("version", gp(state.share(), "version"))
+    var tables = JsVal.of_object()
+    var src_tables = gp(state.share(), "tables")
+    var tkeys = src_tables.own_enumerable_string_keys()
+    var i = 0
+    while i < tkeys.len() {
+        var tk = tkeys.get(i).clone()
+        var recs = gp(src_tables.share(), tk.clone())
+        var out_recs = JsVal.of_object()
+        var rkeys = recs.own_enumerable_string_keys()
+        var j = 0
+        while j < rkeys.len() {
+            var rk = rkeys.get(j).clone()
+            out_recs.set_str(rk.clone(), gp(recs.share(), rk))
+            j = j + 1
+        }
+        tables.set_str(tk, out_recs)
+        i = i + 1
+    }
+    var doc = JsVal.of_object()
+    doc.set_str("unit", unit_hdr)
+    doc.set_str("global", gp(state, "global"))
+    doc.set_str("tables", tables)
+    return pretty_json(doc, 0) + "\n"
+}
+
+fn try_parse_json(text Str) JsVal {
+    var out = JsVal.of_object()
+    var parsed = JsVal.of_undefined()
+    var threw = false
+    var thrown = JsVal.of_undefined()
+    try {
+        parsed = js_json_parse(text)
+    } catch m {
+        threw = true
+        thrown = take_thrown_val(m)
+    }
+    if threw {
+        out.set_str("ok", JsVal.of_bool(false))
+        out.set_str("err", thrown)
+        return out
+    }
+    out.set_str("ok", JsVal.of_bool(true))
+    out.set_str("val", parsed)
+    return out
+}
+
+pub fn parse(text Str, descriptor JsVal) JsVal {
+    var u_name = gp(descriptor.share(), "name").as_str()
+    var d_ver = gp(descriptor.share(), "version")
+    var compat = gp(descriptor.share(), "compatibleVersions")
+    var d_tables = gp(descriptor, "tables")
+
+    var pr = try_parse_json(text)
+    var pr_ok = gp(pr.share(), "ok")
+    if !pr_ok.as_bool() {
+        var cause = gp(pr, "err")
+        var opt = JsVal.of_object()
+        opt.set_str("cause", cause)
+        throw_js_val(storage_error_create("malformed-medium", "unit '" + u_name + "': file is not valid JSON", opt))
+        return JsVal.of_undefined()
+    }
+    var doc = gp(pr, "val")
+    if doc.tag() != TAG_OBJECT {
+        throw_js_val(storage_error_create("malformed-medium", "unit '" + u_name + "': file is not a JSON object", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var unit = gp(doc.share(), "unit")
+    if unit.tag() != TAG_OBJECT || gp(unit.share(), "name").tag() != TAG_STR || gp(unit.share(), "name").as_str() != u_name || !is_num(gp(unit.share(), "version")) {
+        throw_js_val(storage_error_create("malformed-medium", "unit '" + u_name + "': missing or foreign unit header", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var version = gp(unit, "version")
+    if !num_eq(version.share(), d_ver.share()) && !arr_includes_num(compat, version.share()) {
+        throw_js_val(storage_error_create("version-mismatch", "unit '" + u_name + "': stored version " + js_json_stringify(version) + " is not accepted by version " + js_json_stringify(d_ver), JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var tables = gp(doc.share(), "tables")
+    if tables.tag() != TAG_OBJECT {
+        throw_js_val(storage_error_create("malformed-medium", "unit '" + u_name + "': tables is not an object", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var global_v = gp(doc, "global")
+    if is_nullable(global_v.share()) {
+        global_v = JsVal.of_null()
+    }
+    var out_tables = JsVal.of_object()
+    var i = 0
+    while i < d_tables.arr_len() {
+        var tname = d_tables.arr_get(i).as_str()
+        var recs = gp(tables.share(), tname.clone())
+        if recs.tag() == TAG_UNDEFINED {
+            out_tables.set_str(tname, JsVal.of_object())
+        } else if recs.tag() != TAG_OBJECT {
+            throw_js_val(storage_error_create("malformed-medium", "unit '" + u_name + "': table '" + tname + "' is not an object", JsVal.of_undefined()))
+            return JsVal.of_undefined()
+        } else {
+            var copy = JsVal.of_object()
+            var rkeys = recs.own_enumerable_string_keys()
+            var j = 0
+            while j < rkeys.len() {
+                var rk = rkeys.get(j).clone()
+                copy.set_str(rk.clone(), gp(recs.share(), rk))
+                j = j + 1
+            }
+            out_tables.set_str(tname, copy)
+        }
+        i = i + 1
+    }
+    var state = JsVal.of_object()
+    state.set_str("version", version)
+    state.set_str("global", global_v)
+    state.set_str("tables", out_tables)
+    return state
+}
+
+pub fn serialize_record(version JsVal, value JsVal) Str {
+    var doc = JsVal.of_object()
+    doc.set_str("version", version)
+    doc.set_str("record", value)
+    return pretty_json(doc, 0) + "\n"
+}
+
+pub fn parse_record(text Str, versions JsVal) JsVal {
+    var pr = try_parse_json(text)
+    var pr_ok = gp(pr.share(), "ok")
+    if !pr_ok.as_bool() {
+        return JsVal.of_undefined()
+    }
+    var doc = gp(pr, "val")
+    if doc.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var stamped = gp(doc.share(), "version")
+    if !is_num(stamped.share()) || !arr_includes_num(versions, stamped) {
+        return JsVal.of_undefined()
+    }
+    return gp(doc, "record")
+}

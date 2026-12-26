@@ -1,0 +1,359 @@
+// Pure Auto port of `@deepseek-ai/dsh-storage-json` single-file unit
+// (`packages/storage/storage-json/src/single-unit.ts`, blob b30fa7f33ab84dc4552849a1daf5ffb7680f5ab2)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_storage.index.storage_error_create
+use atomic.vfs_join
+use atomic.vfs_read_file
+use atomic.write_atomic
+use format.parse
+use format.serialize
+
+const TAG_UNDEFINED int = 0
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn clone_tables(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    var tkeys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < tkeys.len() {
+        var tk = tkeys.get(i).clone()
+        var recs = gp(src.share(), tk.clone())
+        var copy = JsVal.of_object()
+        var rkeys = recs.own_enumerable_string_keys()
+        var j = 0
+        while j < rkeys.len() {
+            var rk = rkeys.get(j).clone()
+            copy.set_str(rk.clone(), gp(recs.share(), rk))
+            j = j + 1
+        }
+        out.set_str(tk, copy)
+        i = i + 1
+    }
+    return out
+}
+
+fn make_empty_state(descriptor JsVal) JsVal {
+    var tables = JsVal.of_object()
+    var d_tables = gp(descriptor.share(), "tables")
+    var i = 0
+    while i < d_tables.arr_len() {
+        tables.set_str(d_tables.arr_get(i).as_str(), JsVal.of_object())
+        i = i + 1
+    }
+    var st = JsVal.of_object()
+    st.set_str("version", gp(descriptor, "version"))
+    st.set_str("global", JsVal.of_null())
+    st.set_str("tables", tables)
+    return st
+}
+
+fn check_open(ust JsVal) JsVal {
+    var closed = gp(ust.share(), "closed")
+    if closed.as_bool() {
+        var u_name = gp(gp(ust, "descriptor"), "name").as_str()
+        return storage_error_create("closed", "unit '" + u_name + "' is closed", JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+fn get_table(ust JsVal, table Str) JsVal {
+    var tables = gp(gp(ust.share(), "state"), "tables")
+    if !tables.has_own(JsKey.str(table.clone())) {
+        return JsVal.of_undefined()
+    }
+    return gp(tables, table)
+}
+
+fn remove_inflight(ust JsVal, id int) void {
+    var arr = gp(ust, "inFlight")
+    var i = 0
+    while i < arr.arr_len() {
+        if gp(arr.arr_get(i), "id").as_int() == id {
+            arr.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn drain_inflight(ust JsVal) JsVal {
+    var arr = gp(ust, "inFlight")
+    var ps = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        ps.arr_push(gp(arr.arr_get(i), "promise"))
+        i = i + 1
+    }
+    if ps.arr_len() == 0 {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var safe_ps = JsVal.of_array()
+    var j = 0
+    while j < ps.arr_len() {
+        safe_ps.arr_push(promise_then(ps.arr_get(j), mk_cb("noop", JsVal.of_undefined()), mk_cb("noop", JsVal.of_undefined())))
+        j = j + 1
+    }
+    return promise_all(safe_ps)
+}
+
+fn publish_unit(ust JsVal) JsVal {
+    var desc = gp(ust.share(), "descriptor")
+    var path = gp(ust.share(), "path").as_str()
+    var state = gp(ust.share(), "state")
+    var u_name = gp(desc, "name").as_str()
+    var write = write_atomic(path, serialize(u_name, state))
+    var id = gp(ust.share(), "nextId").as_int() + 1
+    ust.set_str("nextId", JsVal.of_int(id))
+    var rec = JsVal.of_object()
+    rec.set_str("id", JsVal.of_int(id))
+    rec.set_str("promise", write.share())
+    gp(ust.share(), "inFlight").arr_push(rec)
+    var rm_st = JsVal.of_object()
+    rm_st.set_str("ust", ust)
+    rm_st.set_str("id", JsVal.of_int(id))
+    var _tr = promise_then(write.share(), mk_cb("rm_inflight", rm_st.share()), mk_cb("rm_inflight", rm_st))
+    return write
+}
+
+fn su_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "rm_inflight" {
+        remove_inflight(gp(st.share(), "ust"), gp(st, "id").as_int())
+        return JsVal.of_undefined()
+    }
+    if op == "load_all" {
+        var cerr = check_open(st.share())
+        if cerr.tag() != TAG_UNDEFINED { return promise_reject(cerr) }
+        var state = gp(st, "state")
+        var out = JsVal.of_object()
+        out.set_str("tables", clone_tables(gp(state.share(), "tables")))
+        out.set_str("global", gp(state, "global"))
+        return promise_resolve(out)
+    }
+    if op == "put_record" {
+        var cerr = check_open(st.share())
+        if cerr.tag() != TAG_UNDEFINED { return promise_reject(cerr) }
+        var table = args.get(0).as_str()
+        var key = args.get(1).as_str()
+        var value = args.get(2).share()
+        var recs = get_table(st.share(), table.clone())
+        if is_nullable(recs.share()) {
+            var u_name = gp(gp(st, "descriptor"), "name").as_str()
+            return promise_reject(new_error_with_stack("unit '" + u_name + "' does not declare table '" + table + "'", "Error: unit '" + u_name + "' does not declare table '" + table + "'"))
+        }
+        var had_key = recs.has_own(JsKey.str(key.clone()))
+        var prev = gp(recs.share(), key.clone())
+        recs.set_str(key.clone(), value)
+        var rb = JsVal.of_object()
+        rb.set_str("recs", recs)
+        rb.set_str("key", JsVal.of_str(key))
+        rb.set_str("hadKey", JsVal.of_bool(had_key))
+        rb.set_str("prev", prev)
+        var wp = publish_unit(st)
+        return promise_then(wp, mk_cb("noop", JsVal.of_undefined()), mk_cb("rollback_put", rb))
+    }
+    if op == "rollback_put" {
+        var err = args.get(0).share()
+        var recs = gp(st.share(), "recs")
+        var key = gp(st.share(), "key").as_str()
+        if gp(st.share(), "hadKey").as_bool() {
+            recs.set_str(key, gp(st, "prev"))
+        } else {
+            recs.delete_own(JsKey.str(key))
+        }
+        return promise_reject(err)
+    }
+    if op == "delete_record" {
+        var table = args.get(0).share()
+        var ks = JsVal.of_array()
+        ks.arr_push(args.get(1).share())
+        var da = List<JsVal>.new()
+        da.push(table.move)
+        da.push(ks.move)
+        return su_dispatch("delete_records", st, JsVal.of_undefined(), da)
+    }
+    if op == "delete_records" {
+        var cerr = check_open(st.share())
+        if cerr.tag() != TAG_UNDEFINED { return promise_reject(cerr) }
+        var table = args.get(0).as_str()
+        var keys = args.get(1).share()
+        var recs = get_table(st.share(), table.clone())
+        if is_nullable(recs.share()) {
+            var u_name = gp(gp(st, "descriptor"), "name").as_str()
+            return promise_reject(new_error_with_stack("unit '" + u_name + "' does not declare table '" + table + "'", "Error: unit '" + u_name + "' does not declare table '" + table + "'"))
+        }
+        var removed = JsVal.of_object()
+        var removed_count = 0
+        var i = 0
+        while i < keys.arr_len() {
+            var k = keys.arr_get(i).as_str()
+            if recs.has_own(JsKey.str(k.clone())) {
+                removed.set_str(k.clone(), gp(recs.share(), k.clone()))
+                recs.delete_own(JsKey.str(k))
+                removed_count = removed_count + 1
+            }
+            i = i + 1
+        }
+        if removed_count == 0 {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var rb = JsVal.of_object()
+        rb.set_str("recs", recs)
+        rb.set_str("removed", removed)
+        var wp = publish_unit(st)
+        return promise_then(wp, mk_cb("noop", JsVal.of_undefined()), mk_cb("rollback_del", rb))
+    }
+    if op == "rollback_del" {
+        var err = args.get(0).share()
+        var recs = gp(st.share(), "recs")
+        var removed = gp(st, "removed")
+        var ks = removed.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            recs.set_str(k.clone(), gp(removed.share(), k))
+            i = i + 1
+        }
+        return promise_reject(err)
+    }
+    if op == "set_global" {
+        var cerr = check_open(st.share())
+        if cerr.tag() != TAG_UNDEFINED { return promise_reject(cerr) }
+        var desc = gp(st.share(), "descriptor")
+        var has_g = gp(desc.share(), "hasGlobal")
+        if has_g.is_falsy() {
+            var u_name = gp(desc, "name").as_str()
+            return promise_reject(new_error_with_stack("unit '" + u_name + "' does not declare a global slot", "Error: unit '" + u_name + "' does not declare a global slot"))
+        }
+        var state = gp(st.share(), "state")
+        var prev = gp(state.share(), "global")
+        state.set_str("global", args.get(0).share())
+        var rb = JsVal.of_object()
+        rb.set_str("state", state)
+        rb.set_str("prev", prev)
+        var wp = publish_unit(st)
+        return promise_then(wp, mk_cb("noop", JsVal.of_undefined()), mk_cb("rollback_global", rb))
+    }
+    if op == "rollback_global" {
+        var err = args.get(0).share()
+        gp(st.share(), "state").set_str("global", gp(st, "prev"))
+        return promise_reject(err)
+    }
+    if op == "close" {
+        var already = gp(st.share(), "closed")
+        if already.as_bool() {
+            return drain_inflight(st)
+        }
+        st.set_str("closed", JsVal.of_bool(true))
+        var dp = drain_inflight(st.share())
+        return promise_then(dp, mk_cb("call_on_close", gp(st, "onClose")), JsVal.of_undefined())
+    }
+    if op == "call_on_close" {
+        if !is_nullable(st.share()) {
+            var _c = call_0(st, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "open_ok" {
+        var text = args.get(0).as_str()
+        var desc = gp(st.share(), "descriptor")
+        var state = JsVal.of_undefined()
+        var threw = false
+        var thrown = JsVal.of_undefined()
+        try {
+            state = parse(text, desc.share())
+        } catch m {
+            threw = true
+            thrown = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(thrown)
+        }
+        state.set_str("version", gp(desc.share(), "version"))
+        return make_unit_obj(desc, gp(st.share(), "path").as_str(), state, gp(st, "onClose"))
+    }
+    if op == "open_err" {
+        var err = args.get(0).share()
+        if gp(err.share(), "code").as_str() != "ENOENT" {
+            return promise_reject(err)
+        }
+        var desc = gp(st.share(), "descriptor")
+        var state = make_empty_state(desc.share())
+        return make_unit_obj(desc, gp(st.share(), "path").as_str(), state, gp(st, "onClose"))
+    }
+    return JsVal.of_undefined()
+}
+
+type SuCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return su_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SuCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SuCb { op: op, st: st })
+}
+
+fn make_unit_obj(descriptor JsVal, path Str, state JsVal, on_close JsVal) JsVal {
+    var ust = JsVal.of_object()
+    ust.set_str("descriptor", descriptor)
+    ust.set_str("path", JsVal.of_str(path))
+    ust.set_str("state", state)
+    ust.set_str("onClose", on_close)
+    ust.set_str("closed", JsVal.of_bool(false))
+    ust.set_str("inFlight", JsVal.of_array())
+    ust.set_str("nextId", JsVal.of_int(0))
+
+    var obj = JsVal.of_object()
+    obj.set_str("loadAll", mk_cb("load_all", ust.share()))
+    obj.set_str("putRecord", mk_cb("put_record", ust.share()))
+    obj.set_str("deleteRecord", mk_cb("delete_record", ust.share()))
+    obj.set_str("deleteRecords", mk_cb("delete_records", ust.share()))
+    obj.set_str("setGlobal", mk_cb("set_global", ust.share()))
+    obj.set_str("close", mk_cb("close", ust))
+    return obj
+}
+
+pub fn open_single_unit(descriptor JsVal, root Str, on_close JsVal) JsVal {
+    var u_name = gp(descriptor.share(), "name").as_str()
+    var path = vfs_join(root, u_name + ".json")
+    var cb_st = JsVal.of_object()
+    cb_st.set_str("descriptor", descriptor)
+    cb_st.set_str("path", JsVal.of_str(path.clone()))
+    cb_st.set_str("onClose", on_close)
+    var rp = vfs_read_file(path)
+    return promise_then(rp, mk_cb("open_ok", cb_st.share()), mk_cb("open_err", cb_st))
+}

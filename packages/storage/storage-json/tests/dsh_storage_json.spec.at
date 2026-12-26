@@ -1,0 +1,373 @@
+// Auto behavioral spec for PLAN-140 (`@deepseek-ai/dsh-storage-json`, 5/5 complete).
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_storage.index.js_storage_ctor
+use dsh_storage_json.index.apply
+use dsh_storage_json.index.create_json_storage_backend
+use dsh_storage_json.index.inject_services
+use dsh_storage_json.index.name as plugin_name
+use dsh_storage_json.index.parse
+use dsh_storage_json.index.parse_record
+use dsh_storage_json.index.serialize
+use dsh_storage_json.index.serialize_record
+use dsh_storage_json.index.storage_json_config_schema
+use dsh_storage_json.index.vfs_exists
+use dsh_storage_json.index.vfs_read_sync
+use dsh_storage_json.index.vfs_reset
+use dsh_storage_json.index.vfs_set_hooks
+use dsh_storage_json.index.vfs_set_now_stamp
+use dsh_storage_json.index.vfs_write_sync
+use schemastery.index.js_json_stringify
+
+const TAG_UNDEFINED int = 0
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "on_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        st.set_str("err", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "apply_plugin" {
+        apply(args.get(0).share(), args.get(1).share())
+        return JsVal.of_undefined()
+    }
+    if op == "fail_write" {
+        var e = JsVal.of_object()
+        e.set_str("message", JsVal.of_str("disk full"))
+        return e
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("on_ok", box.share()), mk_cb("on_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn make_desc(name Str, ver int, layout Str, has_g bool, compat JsVal) JsVal {
+    var tbls = JsVal.of_array()
+    tbls.arr_push(JsVal.of_str("items"))
+    var d = JsVal.of_object()
+    d.set_str("name", JsVal.of_str(name))
+    d.set_str("version", JsVal.of_int(ver))
+    d.set_str("tables", tbls)
+    d.set_str("hasGlobal", JsVal.of_bool(has_g))
+    if layout != "" { d.set_str("layout", JsVal.of_str(layout)) }
+    if !is_nullable(compat.share()) { d.set_str("compatibleVersions", compat) }
+    return d
+}
+
+fn str_contains(s Str, needle Str) bool {
+    var n = s.len()
+    var m = needle.len()
+    if m == 0 { return true }
+    if m > n { return false }
+    var i = 0
+    while i <= n - m {
+        if s.slice(i, i + m).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn str_or_empty(v JsVal) Str {
+    if v.tag() == 4 { return v.as_str() }
+    return ""
+}
+
+fn err_code_of(text Str, desc JsVal) Str {
+    var threw = false
+    var thrown = JsVal.of_undefined()
+    try {
+        var _r = parse(text, desc)
+    } catch m {
+        threw = true
+        thrown = take_thrown_val(m)
+    }
+    if !threw { return "" }
+    return str_or_empty(gp(thrown, "code"))
+}
+
+fn case_1() void {
+    var cid = "case_1_format_single_and_per_record"
+    var items = JsVal.of_object()
+    var r1 = JsVal.of_object(); r1.set_str("n", JsVal.of_int(1))
+    items.set_str("a", r1)
+    var tbls = JsVal.of_object(); tbls.set_str("items", items)
+    var g = JsVal.of_object(); g.set_str("flag", JsVal.of_bool(true))
+    var state = JsVal.of_object()
+    state.set_str("version", JsVal.of_int(1))
+    state.set_str("global", g)
+    state.set_str("tables", tbls)
+
+    var text = serialize("demo", state)
+    var compat = JsVal.of_array(); compat.arr_push(JsVal.of_int(1))
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = parse(text.clone(), make_desc("demo", 2, "", true, compat))
+    } catch m {
+        var _t = take_thrown_val(m)
+    }
+    var bad_json = err_code_of("{bad", make_desc("demo", 2, "", true, JsVal.of_undefined()))
+    var bad_hdr = err_code_of("{\"unit\":{\"name\":\"other\",\"version\":2},\"tables\":{}}", make_desc("demo", 2, "", true, JsVal.of_undefined()))
+    var bad_ver = err_code_of(text.clone(), make_desc("demo", 2, "", true, JsVal.of_undefined()))
+    var arr_tbl = err_code_of("{\"unit\":{\"name\":\"demo\",\"version\":2},\"tables\":[]}", make_desc("demo", 2, "", true, JsVal.of_undefined()))
+    var f1 = JsVal.of_object()
+    f1.set_str("parsed_version", gp(parsed.share(), "version"))
+    f1.set_str("parsed_item_a", gp(gp(gp(parsed, "tables"), "items"), "a"))
+    f1.set_str("bad_json", JsVal.of_str(bad_json))
+    f1.set_str("bad_hdr", JsVal.of_str(bad_hdr))
+    f1.set_str("bad_ver", JsVal.of_str(bad_ver))
+    f1.set_str("arr_tbl", JsVal.of_str(arr_tbl))
+    emit_trace(cid, 1, "single_format", f1)
+
+    var rec_v = JsVal.of_object(); rec_v.set_str("ok", JsVal.of_bool(true))
+    var rec_txt = serialize_record(JsVal.of_int(2), rec_v)
+    var vs = JsVal.of_array(); vs.arr_push(JsVal.of_int(2))
+    var vs_old = JsVal.of_array(); vs_old.arr_push(JsVal.of_int(3))
+    var pr_ok = parse_record(rec_txt.clone(), vs.share())
+    var pr_stale = parse_record(rec_txt, vs_old)
+    var pr_bad = parse_record("not-json", vs)
+    var f2 = JsVal.of_object()
+    f2.set_str("ok_val", pr_ok)
+    f2.set_str("stale_undef", JsVal.of_bool(pr_stale.tag() == TAG_UNDEFINED))
+    f2.set_str("bad_undef", JsVal.of_bool(pr_bad.tag() == TAG_UNDEFINED))
+    emit_trace(cid, 2, "record_format", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_single_layout_crud_reopen_and_guards"
+    vfs_reset()
+    var be = create_json_storage_backend("/vfs/single")
+    var kv = gp(be.share(), "kv")
+    var d1 = make_desc("u1", 1, "single", true, JsVal.of_undefined())
+    var u1 = gp(await_p(call_1(gp(kv.share(), "open"), kv.share(), d1.share())), "val")
+    var init_all = gp(await_p(call_0(gp(u1.share(), "loadAll"), u1.share())), "val")
+
+    var va = JsVal.of_object(); va.set_str("x", JsVal.of_int(1))
+    var vb = JsVal.of_object(); vb.set_str("x", JsVal.of_int(2))
+    var _pa = await_p(call_3(gp(u1.share(), "putRecord"), u1.share(), JsVal.of_str("items"), JsVal.of_str("a"), va))
+    var _pb = await_p(call_3(gp(u1.share(), "putRecord"), u1.share(), JsVal.of_str("items"), JsVal.of_str("b"), vb))
+    var gv = JsVal.of_object(); gv.set_str("g", JsVal.of_str("hi"))
+    var _sg = await_p(call_1(gp(u1.share(), "setGlobal"), u1.share(), gv))
+
+    var dks = JsVal.of_array()
+    dks.arr_push(JsVal.of_str("a"))
+    dks.arr_push(JsVal.of_str("a"))
+    dks.arr_push(JsVal.of_str("missing"))
+    var _dr = await_p(call_2(gp(u1.share(), "deleteRecords"), u1.share(), JsVal.of_str("items"), dks))
+
+    var dup_open = await_p(call_1(gp(kv.share(), "open"), kv.share(), d1.share()))
+    var dup_ok = gp(dup_open, "ok").as_bool()
+    var _cu1 = await_p(call_0(gp(u1.share(), "close"), u1.share()))
+    var after_close = await_p(call_0(gp(u1.share(), "loadAll"), u1))
+    var ac_code = str_or_empty(gp(gp(after_close, "err"), "code"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("init_global", gp(init_all, "global"))
+    f1.set_str("dup_rejected", JsVal.of_bool(!dup_ok))
+    f1.set_str("closed_code", JsVal.of_str(ac_code))
+    emit_trace(cid, 1, "single_crud_and_guards", f1)
+
+    var compat = JsVal.of_array(); compat.arr_push(JsVal.of_int(1))
+    var u2 = gp(await_p(call_1(gp(kv.share(), "open"), kv, make_desc("u1", 2, "single", true, compat))), "val")
+    var loaded = JsVal.of_undefined()
+    if !is_nullable(u2.share()) {
+        loaded = gp(await_p(call_0(gp(u2.share(), "loadAll"), u2.share())), "val")
+        var _cu2 = await_p(call_0(gp(u2.share(), "close"), u2))
+    }
+    var _cb = await_p(call_0(gp(be.share(), "close"), be))
+    var f2 = JsVal.of_object()
+    f2.set_str("reopened", loaded)
+    emit_trace(cid, 2, "single_reopen", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_per_record_layout_legacy_bootstrap_and_backup"
+    vfs_reset()
+    vfs_set_now_stamp("202612270000")
+    var leg_recs = JsVal.of_object()
+    var lv = JsVal.of_object(); lv.set_str("from", JsVal.of_str("legacy"))
+    leg_recs.set_str("leg1", lv)
+    var leg_t = JsVal.of_object(); leg_t.set_str("items", leg_recs)
+    var leg_s = JsVal.of_object()
+    leg_s.set_str("version", JsVal.of_int(1))
+    leg_s.set_str("global", JsVal.of_null())
+    leg_s.set_str("tables", leg_t)
+    vfs_write_sync("/vfs/pr/u2.json", serialize("u2", leg_s))
+
+    var be = create_json_storage_backend("/vfs/pr")
+    var kv = gp(be.share(), "kv")
+    var compat = JsVal.of_array(); compat.arr_push(JsVal.of_int(1))
+    var u = gp(await_p(call_1(gp(kv.share(), "open"), kv, make_desc("u2", 2, "per-record", true, compat))), "val")
+    var loaded = JsVal.of_undefined()
+    var bad_key_ok = true
+    var moved = ""
+    var after = JsVal.of_undefined()
+    if !is_nullable(u.share()) {
+        loaded = gp(await_p(call_0(gp(u.share(), "loadAll"), u.share())), "val")
+        var bad_key_res = await_p(call_3(gp(u.share(), "putRecord"), u.share(), JsVal.of_str("items"), JsVal.of_str("../bad"), JsVal.of_object()))
+        bad_key_ok = gp(bad_key_res, "ok").as_bool()
+
+        var nv = JsVal.of_object(); nv.set_str("v", JsVal.of_int(9))
+        var _pn = await_p(call_3(gp(u.share(), "putRecord"), u.share(), JsVal.of_str("items"), JsVal.of_str("k2"), nv))
+        var _sg = await_p(call_1(gp(u.share(), "setGlobal"), u.share(), JsVal.of_str("gval")))
+    }
+    var legacy_kept = vfs_exists("/vfs/pr/u2.json")
+    var f1 = JsVal.of_object()
+    f1.set_str("boot_items", gp(gp(loaded, "tables"), "items"))
+    f1.set_str("legacy_kept", JsVal.of_bool(legacy_kept))
+    f1.set_str("unsafe_key_rejected", JsVal.of_bool(!bad_key_ok))
+    emit_trace(cid, 1, "bootstrap_and_guard", f1)
+
+    if !is_nullable(u.share()) {
+        moved = str_or_empty(gp(await_p(call_2(gp(u.share(), "backupRecord"), u.share(), JsVal.of_str("items"), JsVal.of_str("leg1"))), "val"))
+        after = gp(await_p(call_0(gp(u.share(), "loadAll"), u.share())), "val")
+        var _cu = await_p(call_0(gp(u.share(), "close"), u))
+    }
+    var _cb = await_p(call_0(gp(be.share(), "close"), be))
+    var f2 = JsVal.of_object()
+    f2.set_str("has_bak_suffix", JsVal.of_bool(str_contains(moved.clone(), ".bak.")))
+    f2.set_str("after_tables", gp(after.share(), "tables"))
+    f2.set_str("after_global", gp(after, "global"))
+    emit_trace(cid, 2, "backup_and_reload", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_cordis_plugin_lifecycle_and_validation"
+    vfs_reset()
+    var s = storage_json_config_schema()
+    var miss_bad = s.standard().validate(JsVal.of_object()).issue_count() > 0
+
+    var ctx = Context.new().js_val
+    var _sp = await_p(call_1(gp(ctx.share(), "plugin"), ctx.share(), js_storage_ctor()))
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str(plugin_name))
+    p.set_str("inject", inject_services())
+    p.set_str("apply", mk_cb("apply_plugin", JsVal.of_undefined()))
+    var pcfg = JsVal.of_object()
+    pcfg.set_str("root", JsVal.of_str("/vfs/plug"))
+    var fib = call_2(gp(ctx.share(), "plugin"), ctx.share(), p, pcfg)
+    var _wp = await_p(fib.share())
+
+    var stor = gp(ctx.share(), "storage")
+    var reg = gp(stor, "backend")
+    var be = call_1(gp(reg.share(), "get"), reg, JsVal.of_str("json"))
+    var kv = gp(be.share(), "kv")
+    var bad_name = await_p(call_1(gp(kv.share(), "open"), kv.share(), make_desc("bad/name", 1, "single", false, JsVal.of_undefined())))
+    var bad_code = str_or_empty(gp(gp(bad_name, "err"), "code"))
+    var f1 = JsVal.of_object()
+    f1.set_str("plugin_name", JsVal.of_str(plugin_name))
+    f1.set_str("inject", inject_services())
+    f1.set_str("missing_root_rejected", JsVal.of_bool(miss_bad))
+    f1.set_str("registered", JsVal.of_bool(!is_nullable(be.share())))
+    f1.set_str("bad_unit_code", JsVal.of_str(bad_code))
+    emit_trace(cid, 1, "mounted_and_validation", f1)
+
+    var unit = gp(await_p(call_1(gp(kv.share(), "open"), kv, make_desc("live", 1, "single", false, JsVal.of_undefined()))), "val")
+    var _df = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    var after_disp = await_p(call_0(gp(unit.share(), "loadAll"), unit))
+    var after_code = str_or_empty(gp(gp(after_disp, "err"), "code"))
+    var f2 = JsVal.of_object()
+    f2.set_str("after_dispose_code", JsVal.of_str(after_code))
+    emit_trace(cid, 2, "disposed", f2)
+    var rf = gp(ctx, "fiber")
+    var _dr = await_p(call_0(gp(rf.share(), "dispose"), rf))
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

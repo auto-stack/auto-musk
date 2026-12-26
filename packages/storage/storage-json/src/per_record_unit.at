@@ -1,0 +1,679 @@
+// Pure Auto port of `@deepseek-ai/dsh-storage-json` per-record directory unit
+// (`packages/storage/storage-json/src/per-record-unit.ts`, blob 3284f64aba88dd845312ab844037488a6cf97f86)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_parse
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_storage.index.storage_error_create
+use atomic.fsync_directory
+use atomic.vfs_dirname
+use atomic.vfs_join
+use atomic.vfs_mkdir
+use atomic.vfs_now_stamp
+use atomic.vfs_read_file
+use atomic.vfs_readdir
+use atomic.vfs_rename
+use atomic.vfs_rm
+use atomic.write_atomic
+use format.parse_record
+use format.serialize_record
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn is_num(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_INT || t == TAG_FLOAT || t == TAG_NEG_ZERO
+}
+
+fn is_safe_cp(cp int) bool {
+    if cp >= 97 && cp <= 122 { return true }
+    if cp >= 65 && cp <= 90 { return true }
+    if cp >= 48 && cp <= 57 { return true }
+    return cp == 95 || cp == 45
+}
+
+pub fn is_safe_key(key Str) bool {
+    var n = key.len()
+    if n == 0 { return false }
+    var i = 0
+    while i < n {
+        if !is_safe_cp(key.char_at(i).to_codepoint()) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn assert_safe_key_err(u_name Str, key Str) JsVal {
+    if !is_safe_key(key.clone()) {
+        var msg = "unit '" + u_name + "': per-record key '" + key + "' is not path-safe (must match /^[a-zA-Z0-9_-]+$/)"
+        return new_error_with_stack(msg.clone(), "Error: " + msg)
+    }
+    return JsVal.of_undefined()
+}
+
+fn accepted_stamps(desc JsVal) JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(gp(desc.share(), "version"))
+    var compat = gp(desc, "compatibleVersions")
+    if !is_nullable(compat.share()) {
+        var i = 0
+        while i < compat.arr_len() {
+            out.arr_push(compat.arr_get(i))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn arr_includes_num(arr JsVal, target JsVal) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var el = arr.arr_get(i)
+        if is_num(el.share()) && is_num(target.share()) {
+            if el.tag() == TAG_INT && target.tag() == TAG_INT {
+                if el.as_int() == target.as_int() { return true }
+            } else if el.as_f64() == target.as_f64() {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn has_table(desc JsVal, table Str) bool {
+    var ts = gp(desc, "tables")
+    var i = 0
+    while i < ts.arr_len() {
+        if ts.arr_get(i).as_str() == table {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn check_open(ust JsVal) JsVal {
+    var closed = gp(ust.share(), "closed")
+    if closed.as_bool() {
+        var u_name = gp(gp(ust, "descriptor"), "name").as_str()
+        return storage_error_create("closed", "unit '" + u_name + "' is closed", JsVal.of_undefined())
+    }
+    var unusable = gp(ust, "unusable")
+    if !is_nullable(unusable.share()) {
+        return unusable
+    }
+    return JsVal.of_undefined()
+}
+
+fn remove_inflight(ust JsVal, id int) void {
+    var arr = gp(ust, "inFlight")
+    var i = 0
+    while i < arr.arr_len() {
+        if gp(arr.arr_get(i), "id").as_int() == id {
+            arr.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn track_write(ust JsVal, p JsVal) JsVal {
+    var id = gp(ust.share(), "nextId").as_int() + 1
+    ust.set_str("nextId", JsVal.of_int(id))
+    var rec = JsVal.of_object()
+    rec.set_str("id", JsVal.of_int(id))
+    rec.set_str("promise", p.share())
+    gp(ust.share(), "inFlight").arr_push(rec)
+    var rm_st = JsVal.of_object()
+    rm_st.set_str("ust", ust)
+    rm_st.set_str("id", JsVal.of_int(id))
+    var _tr = promise_then(p.share(), mk_cb("rm_inflight", rm_st.share()), mk_cb("rm_inflight", rm_st))
+    return p
+}
+
+fn drain_inflight(ust JsVal) JsVal {
+    var arr = gp(ust, "inFlight")
+    if arr.arr_len() == 0 {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var safe_ps = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        var wp = gp(arr.arr_get(i), "promise")
+        safe_ps.arr_push(promise_then(wp, mk_cb("noop", JsVal.of_undefined()), mk_cb("noop", JsVal.of_undefined())))
+        i = i + 1
+    }
+    return promise_all(safe_ps)
+}
+
+fn write_document(desc JsVal, path Str, value JsVal) JsVal {
+    var text = serialize_record(gp(desc, "version"), value)
+    vfs_mkdir(vfs_dirname(path.clone()))
+    return write_atomic(path, text)
+}
+
+fn read_record_p(path Str, versions JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("versions", versions)
+    return promise_then(vfs_read_file(path), mk_cb("parse_rec_ok", st), mk_cb("ret_undef", JsVal.of_undefined()))
+}
+
+fn load_table_records(records JsVal, versions JsVal, dir Str) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("records", records)
+    st.set_str("versions", versions)
+    st.set_str("dir", JsVal.of_str(dir.clone()))
+    return promise_then(vfs_readdir(dir), mk_cb("load_tbl_files", st), mk_cb("noop", JsVal.of_undefined()))
+}
+
+fn bootstrap_legacy(desc JsVal, dir Str, state JsVal) JsVal {
+    var u_name = gp(desc.share(), "name").as_str()
+    var legacy_path = vfs_join(vfs_dirname(dir), u_name + ".json")
+    var st = JsVal.of_object()
+    st.set_str("desc", desc)
+    st.set_str("dir", JsVal.of_str(dir))
+    st.set_str("state", state)
+    return promise_then(vfs_read_file(legacy_path), mk_cb("boot_read_ok", st), mk_cb("boot_read_err", JsVal.of_undefined()))
+}
+
+fn stage_next(ctx_st JsVal) JsVal {
+    var idx = gp(ctx_st.share(), "idx").as_int()
+    var keys = gp(ctx_st.share(), "keys")
+    if idx >= keys.arr_len() {
+        var staged = gp(ctx_st.share(), "staged")
+        if staged.arr_len() == 0 {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var dir = gp(ctx_st.share(), "dir").as_str()
+        return promise_then(fsync_directory(dir), mk_cb("cleanup_staged", ctx_st.share()), mk_cb("stage_failed", ctx_st))
+    }
+    var key = keys.arr_get(idx).as_str()
+    ctx_st.set_str("idx", JsVal.of_int(idx + 1))
+    var from = vfs_join(gp(ctx_st.share(), "dir").as_str(), key + ".json")
+    var to_path = from.clone() + ".deleting"
+    ctx_st.set_str("curFrom", JsVal.of_str(from.clone()))
+    ctx_st.set_str("curTo", JsVal.of_str(to_path.clone()))
+    return promise_then(vfs_rename(from, to_path), mk_cb("stage_ren_ok", ctx_st.share()), mk_cb("stage_ren_err", ctx_st))
+}
+
+fn restore_next(rst JsVal) JsVal {
+    var idx = gp(rst.share(), "idx").as_int()
+    var staged = gp(rst.share(), "staged")
+    if idx >= staged.arr_len() {
+        if staged.arr_len() > 0 {
+            var dir = gp(rst.share(), "dir").as_str()
+            return promise_then(fsync_directory(dir), mk_cb("restore_done", rst.share()), mk_cb("restore_fsync_err", rst))
+        }
+        return finish_restore(rst)
+    }
+    var item = staged.arr_get(idx)
+    rst.set_str("idx", JsVal.of_int(idx + 1))
+    var from = gp(item.share(), "from").as_str()
+    var to_path = gp(item, "to").as_str()
+    return promise_then(vfs_rename(to_path, from), mk_cb("restore_step_ok", rst.share()), mk_cb("restore_step_err", rst))
+}
+
+fn finish_restore(rst JsVal) JsVal {
+    var failures = gp(rst.share(), "failures")
+    var orig_err = gp(rst.share(), "origErr")
+    if failures.arr_len() == 0 {
+        return promise_reject(orig_err)
+    }
+    var ust = gp(rst, "ust")
+    var u_name = gp(gp(ust.share(), "descriptor"), "name").as_str()
+    var all_errs = JsVal.of_array()
+    all_errs.arr_push(orig_err)
+    var i = 0
+    while i < failures.arr_len() {
+        all_errs.arr_push(failures.arr_get(i))
+        i = i + 1
+    }
+    var cause = new_error_with_stack("batch delete failed and restoration failed", "AggregateError: batch delete failed and restoration failed")
+    cause.set_str("name", JsVal.of_str("AggregateError"))
+    cause.set_str("errors", all_errs)
+    var opt = JsVal.of_object()
+    opt.set_str("cause", cause)
+    var unusable = storage_error_create("unknown-state", "unit '" + u_name + "' could not restore a failed batch delete; its state is unknown", opt)
+    ust.set_str("unusable", unusable.share())
+    return promise_reject(unusable)
+}
+
+fn pr_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "ret_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "rm_inflight" {
+        remove_inflight(gp(st.share(), "ust"), gp(st, "id").as_int())
+        return JsVal.of_undefined()
+    }
+    if op == "parse_rec_ok" {
+        return parse_record(args.get(0).as_str(), gp(st, "versions"))
+    }
+    if op == "load_tbl_files" {
+        var files = args.get(0).share()
+        var records = gp(st.share(), "records")
+        var versions = gp(st.share(), "versions")
+        var dir = gp(st, "dir").as_str()
+        var ps = JsVal.of_array()
+        var i = 0
+        while i < files.arr_len() {
+            var file = files.arr_get(i)
+            var fname = gp(file, "name").as_str()
+            if fname.len() > 5 && fname.slice(fname.len() - 5, fname.len()).to(Str) == ".json" {
+                var key = fname.slice(0, fname.len() - 5).to(Str)
+                if is_safe_key(key.clone()) {
+                    var rec_st = JsVal.of_object()
+                    rec_st.set_str("records", records.share())
+                    rec_st.set_str("key", JsVal.of_str(key))
+                    var p = promise_then(read_record_p(vfs_join(dir.clone(), fname), versions.share()), mk_cb("set_loaded_rec", rec_st), JsVal.of_undefined())
+                    ps.arr_push(p)
+                }
+            }
+            i = i + 1
+        }
+        if ps.arr_len() == 0 { return promise_resolve(JsVal.of_undefined()) }
+        return promise_all(ps)
+    }
+    if op == "set_loaded_rec" {
+        var val = args.get(0).share()
+        if val.tag() != TAG_UNDEFINED {
+            gp(st.share(), "records").set_str(gp(st, "key").as_str(), val)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "boot_read_err" {
+        var err = args.get(0).share()
+        if gp(err.share(), "code").as_str() != "ENOENT" {
+            return promise_reject(err)
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "boot_read_ok" {
+        var text = args.get(0).as_str()
+        var desc = gp(st.share(), "desc")
+        var dir = gp(st.share(), "dir").as_str()
+        var state = gp(st, "state")
+        var doc = JsVal.of_undefined()
+        var threw = false
+        try {
+            doc = js_json_parse(text)
+        } catch m {
+            threw = true
+            var _t = take_thrown_val(m)
+        }
+        if threw || doc.tag() != TAG_OBJECT {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var unit = gp(doc.share(), "unit")
+        var u_name = gp(desc.share(), "name").as_str()
+        if unit.tag() != TAG_OBJECT || gp(unit.share(), "name").tag() != TAG_STR || gp(unit.share(), "name").as_str() != u_name {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var stamped = gp(unit, "version")
+        if !is_num(stamped.share()) || !arr_includes_num(accepted_stamps(desc.share()), stamped) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var tables = gp(doc, "tables")
+        if tables.tag() != TAG_OBJECT {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var state_tables = gp(state, "tables")
+        var ps = JsVal.of_array()
+        var tkeys = tables.own_enumerable_string_keys()
+        var ti = 0
+        while ti < tkeys.len() {
+            var tk = tkeys.get(ti).clone()
+            if state_tables.has_own(JsKey.str(tk.clone())) {
+                var target = gp(state_tables.share(), tk.clone())
+                var recs = gp(tables.share(), tk.clone())
+                var rkeys = recs.own_enumerable_string_keys()
+                var ri = 0
+                while ri < rkeys.len() {
+                    var rk = rkeys.get(ri).clone()
+                    var val = gp(recs.share(), rk.clone())
+                    target.set_str(rk.clone(), val.share())
+                    var path = vfs_join(vfs_join(dir.clone(), tk.clone()), rk + ".json")
+                    ps.arr_push(write_document(desc.share(), path, val))
+                    ri = ri + 1
+                }
+            }
+            ti = ti + 1
+        }
+        if ps.arr_len() == 0 { return promise_resolve(JsVal.of_undefined()) }
+        return promise_all(ps)
+    }
+    if op == "load_dir_ok" {
+        var entries = args.get(0).share()
+        var desc = gp(st.share(), "desc")
+        var dir = gp(st.share(), "dir").as_str()
+        var state = gp(st.share(), "state")
+        var versions = accepted_stamps(desc.share())
+        var state_tables = gp(state.share(), "tables")
+        var has_g = gp(desc.share(), "hasGlobal").as_bool()
+        var ps = JsVal.of_array()
+        var has_new = false
+        var i = 0
+        while i < entries.arr_len() {
+            var entry = entries.arr_get(i)
+            var ename = gp(entry.share(), "name").as_str()
+            var is_dir = gp(entry, "isDir").as_bool()
+            if is_dir && state_tables.has_own(JsKey.str(ename.clone())) {
+                has_new = true
+                ps.arr_push(load_table_records(gp(state_tables.share(), ename.clone()), versions.share(), vfs_join(dir.clone(), ename)))
+            } else if ename == "global.json" && has_g {
+                has_new = true
+                var gst = JsVal.of_object()
+                gst.set_str("state", state.share())
+                ps.arr_push(promise_then(read_record_p(vfs_join(dir.clone(), "global.json"), versions.share()), mk_cb("set_loaded_global", gst), JsVal.of_undefined()))
+            }
+            i = i + 1
+        }
+        var fin_st = JsVal.of_object()
+        fin_st.set_str("desc", desc)
+        fin_st.set_str("dir", JsVal.of_str(dir))
+        fin_st.set_str("state", state)
+        fin_st.set_str("hasNew", JsVal.of_bool(has_new))
+        var all_p = promise_resolve(JsVal.of_undefined())
+        if ps.arr_len() > 0 { all_p = promise_all(ps) }
+        return promise_then(all_p, mk_cb("load_finish", fin_st), JsVal.of_undefined())
+    }
+    if op == "load_dir_err" {
+        var err = args.get(0).share()
+        if gp(err.share(), "code").as_str() != "ENOENT" {
+            return promise_reject(err)
+        }
+        var fin_st = JsVal.of_object()
+        fin_st.set_str("desc", gp(st.share(), "desc"))
+        fin_st.set_str("dir", gp(st.share(), "dir"))
+        fin_st.set_str("state", gp(st, "state"))
+        fin_st.set_str("hasNew", JsVal.of_bool(false))
+        return pr_dispatch("load_finish", fin_st, JsVal.of_undefined(), List<JsVal>.new())
+    }
+    if op == "set_loaded_global" {
+        var v = args.get(0).share()
+        if v.tag() != TAG_UNDEFINED {
+            gp(st, "state").set_str("global", v)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "load_finish" {
+        var state = gp(st.share(), "state")
+        var has_new = gp(st.share(), "hasNew")
+        var bp = promise_resolve(JsVal.of_undefined())
+        if !has_new.as_bool() {
+            bp = bootstrap_legacy(gp(st.share(), "desc"), gp(st, "dir").as_str(), state.share())
+        }
+        return promise_then(bp, mk_cb("ret_load_out", state), JsVal.of_undefined())
+    }
+    if op == "ret_load_out" {
+        var out = JsVal.of_object()
+        out.set_str("tables", gp(st.share(), "tables"))
+        out.set_str("global", gp(st, "global"))
+        return out
+    }
+    if op == "load_all" {
+        var cerr = check_open(st.share())
+        if cerr.tag() != TAG_UNDEFINED { return promise_reject(cerr) }
+        var desc = gp(st.share(), "descriptor")
+        var dir = gp(st, "dir").as_str()
+        var tables = JsVal.of_object()
+        var d_tables = gp(desc.share(), "tables")
+        var i = 0
+        while i < d_tables.arr_len() {
+            tables.set_str(d_tables.arr_get(i).as_str(), JsVal.of_object())
+            i = i + 1
+        }
+        var state = JsVal.of_object()
+        state.set_str("version", gp(desc.share(), "version"))
+        state.set_str("global", JsVal.of_null())
+        state.set_str("tables", tables)
+        var lst = JsVal.of_object()
+        lst.set_str("desc", desc)
+        lst.set_str("dir", JsVal.of_str(dir.clone()))
+        lst.set_str("state", state)
+        return promise_then(vfs_readdir(dir), mk_cb("load_dir_ok", lst.share()), mk_cb("load_dir_err", lst))
+    }
+    if op == "put_record" {
+        var cerr = check_open(st.share())
+        if cerr.tag() != TAG_UNDEFINED { return promise_reject(cerr) }
+        var table = args.get(0).as_str()
+        var key = args.get(1).as_str()
+        var value = args.get(2).share()
+        var desc = gp(st.share(), "descriptor")
+        var u_name = gp(desc.share(), "name").as_str()
+        var kerr = assert_safe_key_err(u_name.clone(), key.clone())
+        if kerr.tag() != TAG_UNDEFINED { return promise_reject(kerr) }
+        if !has_table(desc.share(), table.clone()) {
+            return promise_reject(new_error_with_stack("unit '" + u_name + "' does not declare table '" + table + "'", "Error: unit '" + u_name + "' does not declare table '" + table + "'"))
+        }
+        var path = vfs_join(vfs_join(gp(st.share(), "dir").as_str(), table), key + ".json")
+        return track_write(st, write_document(desc, path, value))
+    }
+    if op == "delete_record" {
+        var table = args.get(0).share()
+        var ks = JsVal.of_array()
+        ks.arr_push(args.get(1).share())
+        var da = List<JsVal>.new()
+        da.push(table.move)
+        da.push(ks.move)
+        return pr_dispatch("delete_records", st, JsVal.of_undefined(), da)
+    }
+    if op == "delete_records" {
+        var cerr = check_open(st.share())
+        if cerr.tag() != TAG_UNDEFINED { return promise_reject(cerr) }
+        var table = args.get(0).as_str()
+        var raw_keys = args.get(1).share()
+        var desc = gp(st.share(), "descriptor")
+        var u_name = gp(desc.share(), "name").as_str()
+        if !has_table(desc, table.clone()) {
+            return promise_reject(new_error_with_stack("unit '" + u_name + "' does not declare table '" + table + "'", "Error: unit '" + u_name + "' does not declare table '" + table + "'"))
+        }
+        var uniq = JsVal.of_array()
+        var seen = List<Str>.new()
+        var i = 0
+        while i < raw_keys.arr_len() {
+            var k = raw_keys.arr_get(i).as_str()
+            var kerr = assert_safe_key_err(u_name.clone(), k.clone())
+            if kerr.tag() != TAG_UNDEFINED { return promise_reject(kerr) }
+            var dup = false
+            var j = 0
+            while j < seen.len() {
+                if seen.get(j).clone() == k { dup = true }
+                j = j + 1
+            }
+            if !dup {
+                seen.push(k.clone())
+                uniq.arr_push(JsVal.of_str(k))
+            }
+            i = i + 1
+        }
+        var dir = vfs_join(gp(st.share(), "dir").as_str(), table)
+        var dst = JsVal.of_object()
+        dst.set_str("ust", st.share())
+        dst.set_str("dir", JsVal.of_str(dir))
+        dst.set_str("keys", uniq)
+        dst.set_str("idx", JsVal.of_int(0))
+        dst.set_str("staged", JsVal.of_array())
+        return track_write(st, stage_next(dst))
+    }
+    if op == "stage_ren_ok" {
+        var pair = JsVal.of_object()
+        pair.set_str("from", gp(st.share(), "curFrom"))
+        pair.set_str("to", gp(st.share(), "curTo"))
+        gp(st.share(), "staged").arr_push(pair)
+        return stage_next(st)
+    }
+    if op == "stage_ren_err" {
+        var err = args.get(0).share()
+        if gp(err.share(), "code").as_str() == "ENOENT" {
+            return stage_next(st)
+        }
+        var rst = JsVal.of_object()
+        rst.set_str("ust", gp(st.share(), "ust"))
+        rst.set_str("dir", gp(st.share(), "dir"))
+        rst.set_str("staged", gp(st, "staged"))
+        rst.set_str("idx", JsVal.of_int(0))
+        rst.set_str("origErr", err)
+        rst.set_str("failures", JsVal.of_array())
+        return restore_next(rst)
+    }
+    if op == "stage_failed" {
+        var err = args.get(0).share()
+        var rst = JsVal.of_object()
+        rst.set_str("ust", gp(st.share(), "ust"))
+        rst.set_str("dir", gp(st.share(), "dir"))
+        rst.set_str("staged", gp(st, "staged"))
+        rst.set_str("idx", JsVal.of_int(0))
+        rst.set_str("origErr", err)
+        rst.set_str("failures", JsVal.of_array())
+        return restore_next(rst)
+    }
+    if op == "restore_step_ok" {
+        return restore_next(st)
+    }
+    if op == "restore_step_err" {
+        gp(st.share(), "failures").arr_push(args.get(0).share())
+        return restore_next(st)
+    }
+    if op == "restore_done" {
+        return finish_restore(st)
+    }
+    if op == "restore_fsync_err" {
+        gp(st.share(), "failures").arr_push(args.get(0).share())
+        return finish_restore(st)
+    }
+    if op == "cleanup_staged" {
+        var staged = gp(st, "staged")
+        var ps = JsVal.of_array()
+        var i = 0
+        while i < staged.arr_len() {
+            var tp = gp(staged.arr_get(i), "to").as_str()
+            ps.arr_push(promise_then(vfs_rm(tp), mk_cb("noop", JsVal.of_undefined()), mk_cb("noop", JsVal.of_undefined())))
+            i = i + 1
+        }
+        if ps.arr_len() == 0 { return promise_resolve(JsVal.of_undefined()) }
+        return promise_then(promise_all(ps), mk_cb("noop", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "backup_record" {
+        var cerr = check_open(st.share())
+        if cerr.tag() != TAG_UNDEFINED { return promise_reject(cerr) }
+        var table = args.get(0).as_str()
+        var key = args.get(1).as_str()
+        var desc = gp(st.share(), "descriptor")
+        var u_name = gp(desc.share(), "name").as_str()
+        var kerr = assert_safe_key_err(u_name.clone(), key.clone())
+        if kerr.tag() != TAG_UNDEFINED { return promise_reject(kerr) }
+        if !has_table(desc, table.clone()) {
+            return promise_reject(new_error_with_stack("unit '" + u_name + "' does not declare table '" + table + "'", "Error: unit '" + u_name + "' does not declare table '" + table + "'"))
+        }
+        var path = vfs_join(vfs_join(gp(st.share(), "dir").as_str(), table), key + ".json")
+        var moved = path.clone() + ".bak." + vfs_now_stamp()
+        var p = promise_then(vfs_rename(path, moved.clone()), mk_cb("ret_moved", JsVal.of_str(moved)), JsVal.of_undefined())
+        return track_write(st, p)
+    }
+    if op == "ret_moved" {
+        return st
+    }
+    if op == "set_global" {
+        var cerr = check_open(st.share())
+        if cerr.tag() != TAG_UNDEFINED { return promise_reject(cerr) }
+        var desc = gp(st.share(), "descriptor")
+        var has_g = gp(desc.share(), "hasGlobal")
+        if has_g.is_falsy() {
+            var u_name = gp(desc, "name").as_str()
+            return promise_reject(new_error_with_stack("unit '" + u_name + "' does not declare a global slot", "Error: unit '" + u_name + "' does not declare a global slot"))
+        }
+        var path = vfs_join(gp(st.share(), "dir").as_str(), "global.json")
+        return track_write(st, write_document(desc, path, args.get(0).share()))
+    }
+    if op == "close" {
+        var already = gp(st.share(), "closed")
+        if already.as_bool() {
+            return drain_inflight(st)
+        }
+        st.set_str("closed", JsVal.of_bool(true))
+        var dp = drain_inflight(st.share())
+        return promise_then(dp, mk_cb("call_on_close", gp(st, "onClose")), JsVal.of_undefined())
+    }
+    if op == "call_on_close" {
+        if !is_nullable(st.share()) {
+            var _c = call_0(st, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type PrCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pr_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PrCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PrCb { op: op, st: st })
+}
+
+pub fn open_per_record_unit(descriptor JsVal, root Str, on_close JsVal) JsVal {
+    var u_name = gp(descriptor.share(), "name").as_str()
+    var dir = vfs_join(root, u_name)
+    var ust = JsVal.of_object()
+    ust.set_str("descriptor", descriptor)
+    ust.set_str("dir", JsVal.of_str(dir))
+    ust.set_str("onClose", on_close)
+    ust.set_str("closed", JsVal.of_bool(false))
+    ust.set_str("unusable", JsVal.of_undefined())
+    ust.set_str("inFlight", JsVal.of_array())
+    ust.set_str("nextId", JsVal.of_int(0))
+
+    var obj = JsVal.of_object()
+    obj.set_str("loadAll", mk_cb("load_all", ust.share()))
+    obj.set_str("putRecord", mk_cb("put_record", ust.share()))
+    obj.set_str("deleteRecord", mk_cb("delete_record", ust.share()))
+    obj.set_str("deleteRecords", mk_cb("delete_records", ust.share()))
+    obj.set_str("backupRecord", mk_cb("backup_record", ust.share()))
+    obj.set_str("setGlobal", mk_cb("set_global", ust.share()))
+    obj.set_str("close", mk_cb("close", ust))
+    return promise_resolve(obj)
+}
