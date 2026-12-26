@@ -1,0 +1,1455 @@
+// Pure Auto port of `@deepseek-ai/dsh-tool-skill`
+// (`packages/skill/tool-skill/src/index.ts`, blob f08fb8206433bb40ec415c65e9a50382386a3bd0)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `node:crypto` SHA-256 is implemented inline in pure Auto (FIPS 180-4 with 16-bit
+// `(hi, lo)` half-words to avoid signed 32-bit overflow).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm.index.create_user_message
+use dsh_session.index.session_seq
+use dsh_tools.index.define_tool
+use dsh_skill.index.escape_text
+use dsh_skill.index.is_model_invocable
+use dsh_skill.index.is_skill_name
+use dsh_skill.index.is_user_invocable
+use dsh_skill.index.render_skill_content
+
+pub const name Str = "tool-skill"
+pub const DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH int = 500
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+const HEX_LOWER Str = "0123456789abcdef"
+
+// ============================================================================
+// Pure-Auto FIPS 180-4 SHA-256 (u16 [hi, lo] pairs — zero i32 overflow)
+// ============================================================================
+
+fn sh_pow2(e int) int {
+    var r = 1
+    var i = 0
+    while i < e {
+        r = r * 2
+        i = i + 1
+    }
+    return r
+}
+
+fn sh_u16_not(a int) int {
+    return 65535 - (a % 65536)
+}
+
+fn sh_u16_and(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) == 1 && (y % 2) == 1 {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn sh_u16_xor(a int, b int) int {
+    var x = a % 65536
+    var y = b % 65536
+    var res = 0
+    var bit = 1
+    var i = 0
+    while i < 16 {
+        if (x % 2) != (y % 2) {
+            res = res + bit
+        }
+        x = x / 2
+        y = y / 2
+        bit = bit * 2
+        i = i + 1
+    }
+    return res
+}
+
+fn sh_u32_rotr_hi(hi int, lo int, n int) int {
+    if n == 0 { return hi }
+    if n == 16 { return lo }
+    if n < 16 {
+        var p = sh_pow2(n)
+        var q = sh_pow2(16 - n)
+        return (hi / p) + ((lo % p) * q)
+    }
+    var m = n - 16
+    var p2 = sh_pow2(m)
+    var q2 = sh_pow2(16 - m)
+    return (lo / p2) + ((hi % p2) * q2)
+}
+
+fn sh_u32_rotr_lo(hi int, lo int, n int) int {
+    if n == 0 { return lo }
+    if n == 16 { return hi }
+    if n < 16 {
+        var p = sh_pow2(n)
+        var q = sh_pow2(16 - n)
+        return (lo / p) + ((hi % p) * q)
+    }
+    var m = n - 16
+    var p2 = sh_pow2(m)
+    var q2 = sh_pow2(16 - m)
+    return (hi / p2) + ((lo % p2) * q2)
+}
+
+fn sh_u32_shr_hi(hi int, _lo int, n int) int {
+    if n >= 16 { return 0 }
+    return hi / sh_pow2(n)
+}
+
+fn sh_u32_shr_lo(hi int, lo int, n int) int {
+    if n >= 16 {
+        return hi / sh_pow2(n - 16)
+    }
+    var p = sh_pow2(n)
+    var q = sh_pow2(16 - n)
+    return (lo / p) + ((hi % p) * q)
+}
+
+fn sh_u32_add_hi(a_hi int, a_lo int, b_hi int, b_lo int) int {
+    var carry = (a_lo + b_lo) / 65536
+    return (a_hi + b_hi + carry) % 65536
+}
+
+fn sh_u32_add_lo(_a_hi int, a_lo int, _b_hi int, b_lo int) int {
+    return (a_lo + b_lo) % 65536
+}
+
+fn sh_u16_hex4(v int) Str {
+    var n0 = (v / 4096) % 16
+    var n1 = (v / 256) % 16
+    var n2 = (v / 16) % 16
+    var n3 = v % 16
+    return HEX_LOWER.slice(n0, n0 + 1).to(Str) + HEX_LOWER.slice(n1, n1 + 1).to(Str) + HEX_LOWER.slice(n2, n2 + 1).to(Str) + HEX_LOWER.slice(n3, n3 + 1).to(Str)
+}
+
+fn sh_push_pair(hi List<int>, lo List<int>, h int, l int) void {
+    hi.push(h)
+    lo.push(l)
+}
+
+fn sh_str_to_utf8_bytes(s Str) List<int> {
+    var units = str_to_utf16(s)
+    var out = List<int>.new()
+    var i = 0
+    var n = units.len()
+    while i < n {
+        var u = units.get(i)
+        var did_pair = false
+        if u >= 55296 && u <= 56319 && (i + 1) < n {
+            var u2 = units.get(i + 1)
+            if u2 >= 56320 && u2 <= 57343 {
+                var cp = 65536 + ((u - 55296) * 1024) + (u2 - 56320)
+                out.push(240 + (cp / 262144))
+                out.push(128 + ((cp / 4096) % 64))
+                out.push(128 + ((cp / 64) % 64))
+                out.push(128 + (cp % 64))
+                i = i + 2
+                did_pair = true
+            }
+        }
+        if !did_pair {
+            if u < 128 {
+                out.push(u)
+            } else if u < 2048 {
+                out.push(192 + (u / 64))
+                out.push(128 + (u % 64))
+            } else {
+                out.push(224 + (u / 4096))
+                out.push(128 + ((u / 64) % 64))
+                out.push(128 + (u % 64))
+            }
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn sha256_str_hex(input Str) Str {
+    var bytes = sh_str_to_utf8_bytes(input)
+    var orig_bytes = bytes.len()
+    bytes.push(128)
+    while (bytes.len() % 64) != 56 {
+        bytes.push(0)
+    }
+    var bit_len_hi = orig_bytes / 536870912
+    var bit_len_lo_hi = ((orig_bytes % 536870912) * 8) / 65536
+    var bit_len_lo_lo = ((orig_bytes % 536870912) * 8) % 65536
+    bytes.push((bit_len_hi / 16777216) % 256)
+    bytes.push((bit_len_hi / 65536) % 256)
+    bytes.push((bit_len_hi / 256) % 256)
+    bytes.push(bit_len_hi % 256)
+    bytes.push((bit_len_lo_hi / 256) % 256)
+    bytes.push(bit_len_lo_hi % 256)
+    bytes.push((bit_len_lo_lo / 256) % 256)
+    bytes.push(bit_len_lo_lo % 256)
+
+    var khi = List<int>.new()
+    var klo = List<int>.new()
+    sh_push_pair(khi, klo, 0x428a, 0x2f98)
+    sh_push_pair(khi, klo, 0x7137, 0x4491)
+    sh_push_pair(khi, klo, 0xb5c0, 0xfbcf)
+    sh_push_pair(khi, klo, 0xe9b5, 0xdba5)
+    sh_push_pair(khi, klo, 0x3956, 0xc25b)
+    sh_push_pair(khi, klo, 0x59f1, 0x11f1)
+    sh_push_pair(khi, klo, 0x923f, 0x82a4)
+    sh_push_pair(khi, klo, 0xab1c, 0x5ed5)
+    sh_push_pair(khi, klo, 0xd807, 0xaa98)
+    sh_push_pair(khi, klo, 0x1283, 0x5b01)
+    sh_push_pair(khi, klo, 0x2431, 0x85be)
+    sh_push_pair(khi, klo, 0x550c, 0x7dc3)
+    sh_push_pair(khi, klo, 0x72be, 0x5d74)
+    sh_push_pair(khi, klo, 0x80de, 0xb1fe)
+    sh_push_pair(khi, klo, 0x9bdc, 0x06a7)
+    sh_push_pair(khi, klo, 0xc19b, 0xf174)
+    sh_push_pair(khi, klo, 0xe49b, 0x69c1)
+    sh_push_pair(khi, klo, 0xefbe, 0x4786)
+    sh_push_pair(khi, klo, 0x0fc1, 0x9dc6)
+    sh_push_pair(khi, klo, 0x240c, 0xa1cc)
+    sh_push_pair(khi, klo, 0x2de9, 0x2c6f)
+    sh_push_pair(khi, klo, 0x4a74, 0x84aa)
+    sh_push_pair(khi, klo, 0x5cb0, 0xa9dc)
+    sh_push_pair(khi, klo, 0x76f9, 0x88da)
+    sh_push_pair(khi, klo, 0x983e, 0x5152)
+    sh_push_pair(khi, klo, 0xa831, 0xc66d)
+    sh_push_pair(khi, klo, 0xb003, 0x27c8)
+    sh_push_pair(khi, klo, 0xbf59, 0x7fc7)
+    sh_push_pair(khi, klo, 0xc6e0, 0x0bf3)
+    sh_push_pair(khi, klo, 0xd5a7, 0x9147)
+    sh_push_pair(khi, klo, 0x06ca, 0x6351)
+    sh_push_pair(khi, klo, 0x1429, 0x2967)
+    sh_push_pair(khi, klo, 0x27b7, 0x0a85)
+    sh_push_pair(khi, klo, 0x2e1b, 0x2138)
+    sh_push_pair(khi, klo, 0x4d2c, 0x6dfc)
+    sh_push_pair(khi, klo, 0x5338, 0x0d13)
+    sh_push_pair(khi, klo, 0x650a, 0x7354)
+    sh_push_pair(khi, klo, 0x766a, 0x0abb)
+    sh_push_pair(khi, klo, 0x81c2, 0xc92e)
+    sh_push_pair(khi, klo, 0x9272, 0x2c85)
+    sh_push_pair(khi, klo, 0xa2bf, 0xe8a1)
+    sh_push_pair(khi, klo, 0xa81a, 0x664b)
+    sh_push_pair(khi, klo, 0xc24b, 0x8b70)
+    sh_push_pair(khi, klo, 0xc76c, 0x51a3)
+    sh_push_pair(khi, klo, 0xd192, 0xe819)
+    sh_push_pair(khi, klo, 0xd699, 0x0624)
+    sh_push_pair(khi, klo, 0xf40e, 0x3585)
+    sh_push_pair(khi, klo, 0x106a, 0xa070)
+    sh_push_pair(khi, klo, 0x19a4, 0xc116)
+    sh_push_pair(khi, klo, 0x1e37, 0x6c08)
+    sh_push_pair(khi, klo, 0x2748, 0x774c)
+    sh_push_pair(khi, klo, 0x34b0, 0xbcb5)
+    sh_push_pair(khi, klo, 0x391c, 0x0cb3)
+    sh_push_pair(khi, klo, 0x4ed8, 0xaa4a)
+    sh_push_pair(khi, klo, 0x5b9c, 0xca4f)
+    sh_push_pair(khi, klo, 0x682e, 0x6ff3)
+    sh_push_pair(khi, klo, 0x748f, 0x82ee)
+    sh_push_pair(khi, klo, 0x78a5, 0x636f)
+    sh_push_pair(khi, klo, 0x84c8, 0x7814)
+    sh_push_pair(khi, klo, 0x8cc7, 0x0208)
+    sh_push_pair(khi, klo, 0x90be, 0xfffa)
+    sh_push_pair(khi, klo, 0xa450, 0x6ceb)
+    sh_push_pair(khi, klo, 0xbef9, 0xa3f7)
+    sh_push_pair(khi, klo, 0xc671, 0x78f2)
+
+    var hhi = List<int>.new()
+    var hlo = List<int>.new()
+    sh_push_pair(hhi, hlo, 0x6a09, 0xe667)
+    sh_push_pair(hhi, hlo, 0xbb67, 0xae85)
+    sh_push_pair(hhi, hlo, 0x3c6e, 0xf372)
+    sh_push_pair(hhi, hlo, 0xa54f, 0xf53a)
+    sh_push_pair(hhi, hlo, 0x510e, 0x527f)
+    sh_push_pair(hhi, hlo, 0x9b05, 0x688c)
+    sh_push_pair(hhi, hlo, 0x1f83, 0xd9ab)
+    sh_push_pair(hhi, hlo, 0x5be0, 0xcd19)
+
+    var off = 0
+    while off < bytes.len() {
+        var whi = List<int>.new()
+        var wlo = List<int>.new()
+        var i = 0
+        while i < 16 {
+            var base_b = off + (i * 4)
+            whi.push((bytes.get(base_b) * 256) + bytes.get(base_b + 1))
+            wlo.push((bytes.get(base_b + 2) * 256) + bytes.get(base_b + 3))
+            i = i + 1
+        }
+        while i < 64 {
+            var x1_hi = whi.get(i - 15)
+            var x1_lo = wlo.get(i - 15)
+            var s0_hi = sh_u16_xor(sh_u16_xor(sh_u32_rotr_hi(x1_hi, x1_lo, 7), sh_u32_rotr_hi(x1_hi, x1_lo, 18)), sh_u32_shr_hi(x1_hi, x1_lo, 3))
+            var s0_lo = sh_u16_xor(sh_u16_xor(sh_u32_rotr_lo(x1_hi, x1_lo, 7), sh_u32_rotr_lo(x1_hi, x1_lo, 18)), sh_u32_shr_lo(x1_hi, x1_lo, 3))
+            var x2_hi = whi.get(i - 2)
+            var x2_lo = wlo.get(i - 2)
+            var s1_hi = sh_u16_xor(sh_u16_xor(sh_u32_rotr_hi(x2_hi, x2_lo, 17), sh_u32_rotr_hi(x2_hi, x2_lo, 19)), sh_u32_shr_hi(x2_hi, x2_lo, 10))
+            var s1_lo = sh_u16_xor(sh_u16_xor(sh_u32_rotr_lo(x2_hi, x2_lo, 17), sh_u32_rotr_lo(x2_hi, x2_lo, 19)), sh_u32_shr_lo(x2_hi, x2_lo, 10))
+            var w16_hi = whi.get(i - 16)
+            var w16_lo = wlo.get(i - 16)
+            var w7_hi = whi.get(i - 7)
+            var w7_lo = wlo.get(i - 7)
+            var t1_hi = sh_u32_add_hi(w16_hi, w16_lo, s0_hi, s0_lo)
+            var t1_lo = sh_u32_add_lo(w16_hi, w16_lo, s0_hi, s0_lo)
+            var t2_hi = sh_u32_add_hi(t1_hi, t1_lo, w7_hi, w7_lo)
+            var t2_lo = sh_u32_add_lo(t1_hi, t1_lo, w7_hi, w7_lo)
+            whi.push(sh_u32_add_hi(t2_hi, t2_lo, s1_hi, s1_lo))
+            wlo.push(sh_u32_add_lo(t2_hi, t2_lo, s1_hi, s1_lo))
+            i = i + 1
+        }
+
+        var a_hi = hhi.get(0)
+        var a_lo = hlo.get(0)
+        var b_hi = hhi.get(1)
+        var b_lo = hlo.get(1)
+        var c_hi = hhi.get(2)
+        var c_lo = hlo.get(2)
+        var d_hi = hhi.get(3)
+        var d_lo = hlo.get(3)
+        var e_hi = hhi.get(4)
+        var e_lo = hlo.get(4)
+        var f_hi = hhi.get(5)
+        var f_lo = hlo.get(5)
+        var g_hi = hhi.get(6)
+        var g_lo = hlo.get(6)
+        var h_hi = hhi.get(7)
+        var h_lo = hlo.get(7)
+
+        var r = 0
+        while r < 64 {
+            var S1_hi = sh_u16_xor(sh_u16_xor(sh_u32_rotr_hi(e_hi, e_lo, 6), sh_u32_rotr_hi(e_hi, e_lo, 11)), sh_u32_rotr_hi(e_hi, e_lo, 25))
+            var S1_lo = sh_u16_xor(sh_u16_xor(sh_u32_rotr_lo(e_hi, e_lo, 6), sh_u32_rotr_lo(e_hi, e_lo, 11)), sh_u32_rotr_lo(e_hi, e_lo, 25))
+            var ch_hi = sh_u16_xor(sh_u16_and(e_hi, f_hi), sh_u16_and(sh_u16_not(e_hi), g_hi))
+            var ch_lo = sh_u16_xor(sh_u16_and(e_lo, f_lo), sh_u16_and(sh_u16_not(e_lo), g_lo))
+            var u1_hi = sh_u32_add_hi(h_hi, h_lo, S1_hi, S1_lo)
+            var u1_lo = sh_u32_add_lo(h_hi, h_lo, S1_hi, S1_lo)
+            var u2_hi = sh_u32_add_hi(u1_hi, u1_lo, ch_hi, ch_lo)
+            var u2_lo = sh_u32_add_lo(u1_hi, u1_lo, ch_hi, ch_lo)
+            var u3_hi = sh_u32_add_hi(u2_hi, u2_lo, khi.get(r), klo.get(r))
+            var u3_lo = sh_u32_add_lo(u2_hi, u2_lo, khi.get(r), klo.get(r))
+            var temp1_hi = sh_u32_add_hi(u3_hi, u3_lo, whi.get(r), wlo.get(r))
+            var temp1_lo = sh_u32_add_lo(u3_hi, u3_lo, whi.get(r), wlo.get(r))
+
+            var S0_hi = sh_u16_xor(sh_u16_xor(sh_u32_rotr_hi(a_hi, a_lo, 2), sh_u32_rotr_hi(a_hi, a_lo, 13)), sh_u32_rotr_hi(a_hi, a_lo, 22))
+            var S0_lo = sh_u16_xor(sh_u16_xor(sh_u32_rotr_lo(a_hi, a_lo, 2), sh_u32_rotr_lo(a_hi, a_lo, 13)), sh_u32_rotr_lo(a_hi, a_lo, 22))
+            var maj_hi = sh_u16_xor(sh_u16_xor(sh_u16_and(a_hi, b_hi), sh_u16_and(a_hi, c_hi)), sh_u16_and(b_hi, c_hi))
+            var maj_lo = sh_u16_xor(sh_u16_xor(sh_u16_and(a_lo, b_lo), sh_u16_and(a_lo, c_lo)), sh_u16_and(b_lo, c_lo))
+            var temp2_hi = sh_u32_add_hi(S0_hi, S0_lo, maj_hi, maj_lo)
+            var temp2_lo = sh_u32_add_lo(S0_hi, S0_lo, maj_hi, maj_lo)
+
+            h_hi = g_hi
+            h_lo = g_lo
+            g_hi = f_hi
+            g_lo = f_lo
+            f_hi = e_hi
+            f_lo = e_lo
+            e_hi = sh_u32_add_hi(d_hi, d_lo, temp1_hi, temp1_lo)
+            e_lo = sh_u32_add_lo(d_hi, d_lo, temp1_hi, temp1_lo)
+            d_hi = c_hi
+            d_lo = c_lo
+            c_hi = b_hi
+            c_lo = b_lo
+            b_hi = a_hi
+            b_lo = a_lo
+            a_hi = sh_u32_add_hi(temp1_hi, temp1_lo, temp2_hi, temp2_lo)
+            a_lo = sh_u32_add_lo(temp1_hi, temp1_lo, temp2_hi, temp2_lo)
+            r = r + 1
+        }
+
+        hhi.set(0, sh_u32_add_hi(hhi.get(0), hlo.get(0), a_hi, a_lo))
+        hlo.set(0, sh_u32_add_lo(hhi.get(0), hlo.get(0), a_hi, a_lo))
+        hhi.set(1, sh_u32_add_hi(hhi.get(1), hlo.get(1), b_hi, b_lo))
+        hlo.set(1, sh_u32_add_lo(hhi.get(1), hlo.get(1), b_hi, b_lo))
+        hhi.set(2, sh_u32_add_hi(hhi.get(2), hlo.get(2), c_hi, c_lo))
+        hlo.set(2, sh_u32_add_lo(hhi.get(2), hlo.get(2), c_hi, c_lo))
+        hhi.set(3, sh_u32_add_hi(hhi.get(3), hlo.get(3), d_hi, d_lo))
+        hlo.set(3, sh_u32_add_lo(hhi.get(3), hlo.get(3), d_hi, d_lo))
+        hhi.set(4, sh_u32_add_hi(hhi.get(4), hlo.get(4), e_hi, e_lo))
+        hlo.set(4, sh_u32_add_lo(hhi.get(4), hlo.get(4), e_hi, e_lo))
+        hhi.set(5, sh_u32_add_hi(hhi.get(5), hlo.get(5), f_hi, f_lo))
+        hlo.set(5, sh_u32_add_lo(hhi.get(5), hlo.get(5), f_hi, f_lo))
+        hhi.set(6, sh_u32_add_hi(hhi.get(6), hlo.get(6), g_hi, g_lo))
+        hlo.set(6, sh_u32_add_lo(hhi.get(6), hlo.get(6), g_hi, g_lo))
+        hhi.set(7, sh_u32_add_hi(hhi.get(7), hlo.get(7), h_hi, h_lo))
+        hlo.set(7, sh_u32_add_lo(hhi.get(7), hlo.get(7), h_hi, h_lo))
+
+        off = off + 64
+    }
+
+    var hex = ""
+    var k = 0
+    while k < 8 {
+        hex = hex + sh_u16_hex4(hhi.get(k)) + sh_u16_hex4(hlo.get(k))
+        k = k + 1
+    }
+    return hex
+}
+
+// ============================================================================
+// JS & object helpers
+// ============================================================================
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn is_num_tag(t int) bool {
+    return t == TAG_INT || t == TAG_FLOAT || t == TAG_NEG_ZERO
+}
+
+fn strict_eq(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if is_num_tag(ta) && is_num_tag(tb) {
+        if ta == TAG_INT && tb == TAG_INT { return a.as_int() == b.as_int() }
+        var fa = 0.0d
+        if ta == TAG_INT { fa = a.as_int().to(f64) }
+        else if ta == TAG_FLOAT { fa = a.as_f64() }
+        var fb = 0.0d
+        if tb == TAG_INT { fb = b.as_int().to(f64) }
+        else if tb == TAG_FLOAT { fb = b.as_f64() }
+        return fa == fb
+    }
+    if ta != tb { return false }
+    if ta == TAG_UNDEFINED || ta == 1 { return true }
+    if ta == TAG_BOOL { return a.as_bool() == b.as_bool() }
+    if ta == TAG_STR { return a.as_str() == b.as_str() }
+    return a.same_ref(b)
+}
+
+fn f64_is_int(f f64) bool {
+    if f < 0.0d {
+        return f64_is_int(0.0d - f)
+    }
+    if f >= 4503599627370496.0d {
+        return true
+    }
+    var rem = f
+    var chunk = 2251799813685248.0d
+    while chunk >= 2147483648.0d {
+        if rem >= chunk {
+            rem = rem - chunk
+        }
+        chunk = chunk / 2.0d
+    }
+    if rem > 2147483647.0d {
+        return false
+    }
+    var iv = rem.to(int)
+    return iv.to(f64) == rem
+}
+
+fn is_js_integer(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT { return true }
+    if t == TAG_NEG_ZERO { return true }
+    if t != TAG_FLOAT { return false }
+    if !v.is_finite_number() { return false }
+    return f64_is_int(v.as_f64())
+}
+
+fn num_to_int(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int() }
+    if t == TAG_NEG_ZERO { return 0 }
+    if t == TAG_FLOAT { return v.as_f64().to(int) }
+    return 0
+}
+
+fn make_err(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg)
+}
+
+fn assert_positive_integer(field Str, value JsVal, minimum int) void {
+    if !is_js_integer(value.share()) || num_to_int(value) < minimum {
+        throw_js_val(make_err("tool-skill: " + field + " must be an integer greater than or equal to " + minimum.to(Str)))
+    }
+}
+
+fn clone_obj_shallow(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn clone_decision_with_messages(decision JsVal, messages JsVal) JsVal {
+    var out = clone_obj_shallow(decision)
+    out.set_str("messages", messages)
+    return out
+}
+
+fn check_throw_if_aborted(signal JsVal) JsVal {
+    if is_nullable(signal.share()) {
+        return JsVal.of_undefined()
+    }
+    var fn_v = gp(signal.share(), "throwIfAborted")
+    if !is_nullable(fn_v.share()) {
+        var threw = false
+        var err = JsVal.of_undefined()
+        try {
+            var _r = call_0(fn_v, signal)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            return err
+        }
+        return JsVal.of_undefined()
+    }
+    var aborted = gp(signal.share(), "aborted")
+    if aborted.tag() == TAG_BOOL && aborted.as_bool() {
+        var reason = gp(signal, "reason")
+        if reason.tag() != TAG_UNDEFINED {
+            return reason
+        }
+        return make_err("This operation was aborted")
+    }
+    return JsVal.of_undefined()
+}
+
+// ============================================================================
+// Plugin metadata & config schema
+// ============================================================================
+
+pub fn inject_services() JsVal {
+    var a = JsVal.of_array()
+    a.arr_push(JsVal.of_str("agents"))
+    a.arr_push(JsVal.of_str("tools"))
+    a.arr_push(JsVal.of_str("skills"))
+    a.arr_push(JsVal.of_str("workingDirectory"))
+    return a
+}
+
+pub fn tool_skill_config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("catalogDescriptionMaxLength", schema_number().default_val(JsVal.of_int(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH)).raw)
+    return schema_object(dict)
+}
+
+// ============================================================================
+// Description normalization, digesting, history & gesture parsing
+// ============================================================================
+
+fn is_ws_cp(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 || cp == 160 || cp == 8232 || cp == 8233 || cp == 65279
+}
+
+fn is_skill_char_cp(cp int) bool {
+    return (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57)
+}
+
+fn catalog_description(value Str, max_length int) Str {
+    var n = value.len()
+    var out = ""
+    var in_ws = false
+    var started = false
+    var i = 0
+    while i < n {
+        var cp = value.char_at(i).to_codepoint()
+        if is_ws_cp(cp) {
+            if started {
+                in_ws = true
+            }
+        } else {
+            if in_ws {
+                out = out + " "
+                in_ws = false
+            }
+            out = out + value.slice(i, i + 1).to(Str)
+            started = true
+        }
+        i = i + 1
+    }
+    if out.len() <= max_length {
+        return out
+    }
+    return out.slice(0, max_length - 3).to(Str) + "..."
+}
+
+fn catalog_source_entries(skills JsVal, max_length int) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    var n = skills.arr_len()
+    while i < n {
+        var sk = skills.arr_get(i)
+        var ent = JsVal.of_object()
+        ent.set_str("name", gp(sk.share(), "name"))
+        ent.set_str("description", JsVal.of_str(catalog_description(gp(sk, "description").as_str(), max_length)))
+        out.arr_push(ent)
+        i = i + 1
+    }
+    return out
+}
+
+fn incomplete_catalog_notice() Str {
+    return "Some skills could not be checked. Only confirmed skills are listed; a lower-priority definition of the same name may be selected when a preferred source is unavailable. Discovery will be retried on the next request."
+}
+
+fn push_catalog_entries_lines(lines List<Str>, entries JsVal) void {
+    var i = 0
+    var n = entries.arr_len()
+    while i < n {
+        var e = entries.arr_get(i)
+        var nm = gp(e.share(), "name").as_str()
+        var desc = escape_text(gp(e, "description").as_str())
+        var line = "- `" + nm + "`: " + desc
+        lines.push(line.move)
+        i = i + 1
+    }
+}
+
+fn join_lines(lines List<Str>) Str {
+    var out = ""
+    var i = 0
+    var n = lines.len()
+    while i < n {
+        if i > 0 {
+            out = out + "\n"
+        }
+        out = out + lines.get(i).clone()
+        i = i + 1
+    }
+    return out
+}
+
+fn render_catalog_message(entries JsVal, incomplete bool) JsVal {
+    var lines = List<Str>.new()
+    lines.push("<system-reminder>")
+    if entries.arr_len() == 0 {
+        lines.push("No skills could be confirmed in this discovery attempt.")
+    } else {
+        lines.push("A skill is a reusable set of task-specific instructions. The following skills are available in this session:")
+    }
+    lines.push("")
+    lines.push("<available_skills>")
+    push_catalog_entries_lines(lines, entries.share())
+    lines.push("</available_skills>")
+    lines.push("")
+    if incomplete {
+        lines.push(incomplete_catalog_notice())
+        lines.push("")
+    }
+    if entries.arr_len() == 0 {
+        lines.push("Wait for an updated catalog before calling the `skill` tool. Do not infer skill instructions from an empty catalog.")
+    } else {
+        lines.push("If the user names a skill, or the task clearly matches a skill's description, call the `skill` tool with the exact skill name before taking task actions. Load all applicable skills, then follow their full instructions. This catalog contains summaries only; do not infer or follow a skill's instructions until it has been loaded.")
+    }
+    lines.push("A user may also invoke a skill directly; its <skill_content> block then appears in this conversation. Follow it, and do not call the `skill` tool again for that skill.")
+    lines.push("</system-reminder>")
+
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(join_lines(lines)))
+    var content = JsVal.of_array()
+    content.arr_push(blk)
+
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("skill-catalog"))
+    src.set_str("form", JsVal.of_str("catalog"))
+    src.set_str("entries", entries)
+    if incomplete {
+        src.set_str("incomplete", JsVal.of_bool(true))
+    }
+
+    var opts = JsVal.of_object()
+    opts.set_str("content", content)
+    opts.set_str("source", src)
+    return create_user_message(opts)
+}
+
+fn render_catalog_update(entries JsVal, incomplete bool) JsVal {
+    var lines = List<Str>.new()
+    lines.push("<system-reminder>")
+    if incomplete {
+        lines.push("Skill discovery is incomplete. This catalog of currently available skills replaces every earlier available-skills list in this session:")
+    } else {
+        lines.push("The available skill catalog changed. This complete catalog replaces every earlier available-skills list in this session:")
+    }
+    lines.push("")
+    lines.push("<available_skills>")
+    push_catalog_entries_lines(lines, entries.share())
+    lines.push("</available_skills>")
+    lines.push("")
+    if incomplete {
+        lines.push(incomplete_catalog_notice())
+        lines.push("")
+    }
+    if entries.arr_len() == 0 {
+        if incomplete {
+            lines.push("No skills could be confirmed in this discovery attempt. Do not use names from earlier skill catalogs.")
+        } else {
+            lines.push("No skills are currently available through the `skill` tool. Do not use names from earlier skill catalogs.")
+        }
+        lines.push("A user may still invoke a skill directly; its <skill_content> block then appears in this conversation. Follow it, and do not call the `skill` tool for it.")
+    } else {
+        lines.push("Use only names in this replacement catalog. If the user names a listed skill, or the task clearly matches its description, call the `skill` tool with the exact name before acting.")
+        lines.push("A user may also invoke a skill directly; its <skill_content> block then appears in this conversation. Follow it, and do not call the `skill` tool again for that skill.")
+    }
+    lines.push("</system-reminder>")
+
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(join_lines(lines)))
+    var content = JsVal.of_array()
+    content.arr_push(blk)
+
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("skill-catalog"))
+    src.set_str("form", JsVal.of_str("catalog"))
+    src.set_str("update", JsVal.of_bool(true))
+    src.set_str("entries", entries)
+    if incomplete {
+        src.set_str("incomplete", JsVal.of_bool(true))
+    }
+
+    var opts = JsVal.of_object()
+    opts.set_str("content", content)
+    opts.set_str("source", src)
+    return create_user_message(opts)
+}
+
+fn digest_catalog_entries(entries JsVal, incomplete bool) Str {
+    var canonical = ""
+    var i = 0
+    var n = entries.arr_len()
+    while i < n {
+        if i > 0 {
+            canonical = canonical + "\n"
+        }
+        var e = entries.arr_get(i)
+        var pair = JsVal.of_array()
+        pair.arr_push(gp(e.share(), "name"))
+        pair.arr_push(gp(e, "description"))
+        canonical = canonical + js_json_stringify(pair)
+        i = i + 1
+    }
+    var prefix = ""
+    if incomplete {
+        prefix = "incomplete\n"
+    }
+    return sha256_str_hex(prefix + canonical)
+}
+
+fn read_catalog_entries(source JsVal) JsVal {
+    if is_nullable(source.share()) {
+        return JsVal.of_undefined()
+    }
+    var entries = gp(source, "entries")
+    if !is_arr(entries.share()) {
+        return JsVal.of_undefined()
+    }
+    var readable = JsVal.of_array()
+    var i = 0
+    var n = entries.arr_len()
+    while i < n {
+        var entry = entries.arr_get(i)
+        if entry.tag() != TAG_OBJECT || is_arr(entry.share()) {
+            return JsVal.of_undefined()
+        }
+        var nm = gp(entry.share(), "name")
+        var desc = gp(entry, "description")
+        if nm.tag() != TAG_STR || nm.as_str() == "" || desc.tag() != TAG_STR {
+            return JsVal.of_undefined()
+        }
+        var item = JsVal.of_object()
+        item.set_str("name", nm)
+        item.set_str("description", desc)
+        readable.arr_push(item)
+        i = i + 1
+    }
+    return readable
+}
+
+fn nodes_contain_seq(nodes JsVal, seq_v JsVal) bool {
+    if is_nullable(nodes.share()) { return false }
+    var i = 0
+    var n = nodes.arr_len()
+    while i < n {
+        if strict_eq(nodes.arr_get(i), seq_v.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn catalog_history(agent JsVal) JsVal {
+    var session = gp(agent, "session")
+    var nodes = gp(gp(session.share(), "surface"), "nodes")
+    var seq_len = gp(session.share(), "seq").as_int()
+    var published = false
+    var idx = seq_len - 1
+    while idx >= 0 {
+        var ev = call_1(gp(session.share(), "eventAt"), session.share(), session_seq(JsVal.of_int(idx)))
+        if ev.tag() == TAG_UNDEFINED {
+            var out_err = JsVal.of_object()
+            out_err.set_str("err", make_err("skill catalog cannot read seq " + idx.to(Str) + " below the current Session length"))
+            return out_err
+        }
+        var ty = gp(ev.share(), "type")
+        var data = gp(ev.share(), "data")
+        var src = gp(data, "source")
+        var kind = gp(src.share(), "kind")
+        if ty.tag() == TAG_STR && ty.as_str() == "user/message" && kind.tag() == TAG_STR && kind.as_str() == "skill-catalog" {
+            var entries = read_catalog_entries(src.share())
+            if entries.tag() != TAG_UNDEFINED {
+                var inc = gp(src, "incomplete")
+                var incomplete = inc.tag() == TAG_BOOL && inc.as_bool()
+                var digest = digest_catalog_entries(entries, incomplete)
+                published = true
+                if nodes_contain_seq(nodes.share(), gp(ev, "seq")) {
+                    var res = JsVal.of_object()
+                    res.set_str("visibleDigest", JsVal.of_str(digest))
+                    res.set_str("published", JsVal.of_bool(true))
+                    return res
+                }
+            }
+        }
+        idx = idx - 1
+    }
+    var res = JsVal.of_object()
+    res.set_str("published", JsVal.of_bool(published))
+    return res
+}
+
+fn find_catalog_message(messages JsVal) JsVal {
+    var i = 0
+    var n = messages.arr_len()
+    while i < n {
+        var msg = messages.arr_get(i)
+        var src = gp(msg.share(), "source")
+        var kind = gp(src.share(), "kind")
+        if kind.tag() == TAG_STR && kind.as_str() == "skill-catalog" {
+            var entries = read_catalog_entries(src.share())
+            if entries.tag() != TAG_UNDEFINED {
+                var inc = gp(src, "incomplete")
+                var res = JsVal.of_object()
+                res.set_str("message", msg)
+                res.set_str("entries", entries)
+                res.set_str("incomplete", JsVal.of_bool(inc.tag() == TAG_BOOL && inc.as_bool()))
+                return res
+            }
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn invoked_skill_names(messages JsVal) JsVal {
+    var names = List<Str>.new()
+    var mi = 0
+    var mn = messages.arr_len()
+    while mi < mn {
+        var msg = messages.arr_get(mi)
+        var kind = gp(gp(msg.share(), "source"), "kind")
+        if kind.tag() == TAG_STR && kind.as_str() == "user" {
+            var content = gp(msg, "content")
+            var bi = 0
+            var bn = content.arr_len()
+            while bi < bn {
+                var blk = content.arr_get(bi)
+                var bty = gp(blk.share(), "type")
+                if bty.tag() == TAG_STR && bty.as_str() == "text" {
+                    var txt = gp(blk, "text").as_str()
+                    var tn = txt.len()
+                    var pos = 0
+                    while pos < tn {
+                        var at_boundary = pos == 0 || is_ws_cp(txt.char_at(pos - 1).to_codepoint())
+                        if at_boundary && txt.char_at(pos).to_codepoint() == 47 {
+                            var j = pos + 1
+                            var seg_len = 0
+                            var valid = false
+                            while j < tn && is_skill_char_cp(txt.char_at(j).to_codepoint()) {
+                                seg_len = seg_len + 1
+                                j = j + 1
+                            }
+                            if seg_len > 0 {
+                                valid = true
+                                while valid && j < tn && txt.char_at(j).to_codepoint() == 45 {
+                                    var h = j + 1
+                                    var h_len = 0
+                                    while h < tn && is_skill_char_cp(txt.char_at(h).to_codepoint()) {
+                                        h_len = h_len + 1
+                                        h = h + 1
+                                    }
+                                    if h_len == 0 {
+                                        valid = false
+                                    } else {
+                                        j = h
+                                    }
+                                }
+                            }
+                            if valid && (j == tn || is_ws_cp(txt.char_at(j).to_codepoint())) {
+                                var sname = txt.slice(pos + 1, j).to(Str)
+                                var dup = false
+                                var di = 0
+                                while di < names.len() {
+                                    if names.get(di).clone() == sname { dup = true }
+                                    di = di + 1
+                                }
+                                if !dup {
+                                    names.push(sname.move)
+                                }
+                                // Advance to `j` (not `j + 1`): `(?=\s|$)` is zero-width so adjacent `/a /b` shares whitespace.
+                                pos = j
+                            } else {
+                                pos = pos + 1
+                            }
+                        } else {
+                            pos = pos + 1
+                        }
+                    }
+                }
+                bi = bi + 1
+            }
+        }
+        mi = mi + 1
+    }
+    var out = JsVal.of_array()
+    var ni = 0
+    while ni < names.len() {
+        out.arr_push(JsVal.of_str(names.get(ni).clone()))
+        ni = ni + 1
+    }
+    return out
+}
+
+// ============================================================================
+// Tool & listener dispatch
+// ============================================================================
+
+fn build_skill_output_schema() JsVal {
+    var dir_props = JsVal.of_object()
+    var dk = JsVal.of_object(); dk.set_str("type", JsVal.of_str("string")); dk.set_str("required", JsVal.of_bool(true)); dk.set_str("const", JsVal.of_str("directory"))
+    var dp = JsVal.of_object(); dp.set_str("type", JsVal.of_str("string")); dp.set_str("required", JsVal.of_bool(true))
+    dir_props.set_str("kind", dk)
+    dir_props.set_str("path", dp)
+    var dir_obj = JsVal.of_object()
+    dir_obj.set_str("type", JsVal.of_str("object"))
+    dir_obj.set_str("additionalProperties", JsVal.of_bool(false))
+    dir_obj.set_str("properties", dir_props)
+
+    var url_props = JsVal.of_object()
+    var uk = JsVal.of_object(); uk.set_str("type", JsVal.of_str("string")); uk.set_str("required", JsVal.of_bool(true)); uk.set_str("const", JsVal.of_str("url"))
+    var uu = JsVal.of_object(); uu.set_str("type", JsVal.of_str("string")); uu.set_str("required", JsVal.of_bool(true))
+    url_props.set_str("kind", uk)
+    url_props.set_str("url", uu)
+    var url_obj = JsVal.of_object()
+    url_obj.set_str("type", JsVal.of_str("object"))
+    url_obj.set_str("additionalProperties", JsVal.of_bool(false))
+    url_obj.set_str("properties", url_props)
+
+    var op_props = JsVal.of_object()
+    var ok = JsVal.of_object(); ok.set_str("type", JsVal.of_str("string")); ok.set_str("required", JsVal.of_bool(true)); ok.set_str("const", JsVal.of_str("opaque"))
+    var od = JsVal.of_object(); od.set_str("type", JsVal.of_str("string")); od.set_str("required", JsVal.of_bool(true))
+    op_props.set_str("kind", ok)
+    op_props.set_str("description", od)
+    var op_obj = JsVal.of_object()
+    op_obj.set_str("type", JsVal.of_str("object"))
+    op_obj.set_str("additionalProperties", JsVal.of_bool(false))
+    op_obj.set_str("properties", op_props)
+
+    var one_of = JsVal.of_array()
+    one_of.arr_push(dir_obj)
+    one_of.arr_push(url_obj)
+    one_of.arr_push(op_obj)
+    var rb = JsVal.of_object()
+    rb.set_str("oneOf", one_of)
+
+    var nm = JsVal.of_object(); nm.set_str("type", JsVal.of_str("string")); nm.set_str("required", JsVal.of_bool(true))
+    var pr = JsVal.of_object(); pr.set_str("type", JsVal.of_str("string")); pr.set_str("required", JsVal.of_bool(true))
+    var ct = JsVal.of_object(); ct.set_str("type", JsVal.of_str("string")); ct.set_str("required", JsVal.of_bool(true))
+
+    var props = JsVal.of_object()
+    props.set_str("name", nm)
+    props.set_str("provider", pr)
+    props.set_str("resourceBase", rb)
+    props.set_str("content", ct)
+
+    var schema = JsVal.of_object()
+    schema.set_str("type", JsVal.of_str("object"))
+    schema.set_str("additionalProperties", JsVal.of_bool(false))
+    schema.set_str("properties", props)
+    return schema
+}
+
+fn gesture_next_skill(gst JsVal) JsVal {
+    var idx = gp(gst.share(), "idx").as_int()
+    var names = gp(gst.share(), "names")
+    if idx >= names.arr_len() {
+        var inj = gp(gst.share(), "injections")
+        var dec = gp(gst, "decision")
+        if inj.arr_len() == 0 {
+            return promise_resolve(dec)
+        }
+        var out_msgs = JsVal.of_array()
+        var orig_msgs = gp(dec.share(), "messages")
+        var i = 0
+        while i < orig_msgs.arr_len() {
+            out_msgs.arr_push(orig_msgs.arr_get(i))
+            i = i + 1
+        }
+        var j = 0
+        while j < inj.arr_len() {
+            out_msgs.arr_push(inj.arr_get(j))
+            j = j + 1
+        }
+        return promise_resolve(clone_decision_with_messages(dec, out_msgs))
+    }
+    var sname = names.arr_get(idx).as_str()
+    gst.set_str("idx", JsVal.of_int(idx + 1))
+    gst.set_str("curName", JsVal.of_str(sname.clone()))
+    var skills = gp(gst.share(), "skills")
+    var lookup = gp(gst.share(), "lookup")
+    var p = promise_resolve(call_2(gp(skills.share(), "get"), skills, JsVal.of_str(sname), lookup))
+    return promise_then(p, mk_cb("gesture_got_skill", gst), JsVal.of_undefined())
+}
+
+fn ts_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "tool_render" {
+        var val = JsVal.of_undefined()
+        if args.len() > 1 { val = args.get(1).share() }
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(render_skill_content(val)))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        return arr
+    }
+    if op == "tool_present_call" {
+        var targs = args.get(0).share()
+        var sname = gp(targs, "name").as_str()
+        var card = JsVal.of_object()
+        card.set_str("card", JsVal.of_str("generic"))
+        card.set_str("title", JsVal.of_str("Load skill " + sname))
+        card.set_str("kind", JsVal.of_str("read"))
+        card.set_str("rawInput", JsVal.of_str(sname))
+        return card
+    }
+    if op == "tool_execute" {
+        var targs = args.get(0).share()
+        var exec = args.get(1).share()
+        var sname = gp(targs, "name").as_str()
+        if !is_skill_name(sname.clone()) {
+            return promise_reject(make_err("invalid skill name \"" + sname + "\""))
+        }
+        var agent = gp(exec.share(), "agent")
+        var sig = gp(exec, "signal")
+        var est = JsVal.of_object()
+        est.set_str("ctx", st.share())
+        est.set_str("name", JsVal.of_str(sname))
+        est.set_str("agent", agent.share())
+        est.set_str("signal", sig.share())
+        var cwd_p = promise_resolve(JsVal.of_undefined())
+        if agent.tag() != TAG_UNDEFINED {
+            var wd = gp(st, "workingDirectory")
+            cwd_p = promise_resolve(call_2(gp(wd.share(), "ensure"), wd, agent, sig))
+        }
+        return promise_then(cwd_p, mk_cb("exec_after_cwd", est), JsVal.of_undefined())
+    }
+    if op == "exec_after_cwd" {
+        var cwd = args.get(0).share()
+        var lookup = JsVal.of_object()
+        lookup.set_str("cwd", cwd)
+        lookup.set_str("signal", gp(st.share(), "signal"))
+        lookup.set_str("scope", gp(st.share(), "agent"))
+        st.set_str("lookup", lookup.share())
+        var skills = gp(gp(st.share(), "ctx"), "skills")
+        var list_p = promise_resolve(call_1(gp(skills.share(), "list"), skills, lookup))
+        return promise_then(list_p, mk_cb("exec_after_list", st), JsVal.of_undefined())
+    }
+    if op == "exec_after_list" {
+        var list = args.get(0).share()
+        var sname = gp(st.share(), "name").as_str()
+        var found = JsVal.of_undefined()
+        var i = 0
+        while i < list.arr_len() {
+            var item = list.arr_get(i)
+            if gp(item.share(), "name").as_str() == sname {
+                found = item
+                i = list.arr_len()
+            } else {
+                i = i + 1
+            }
+        }
+        if found.tag() == TAG_UNDEFINED {
+            return promise_reject(make_err("skill \"" + sname + "\" is unknown or no longer available"))
+        }
+        if !is_model_invocable(found) {
+            return promise_reject(make_err("skill \"" + sname + "\" is not available for model invocation"))
+        }
+        var skills = gp(gp(st.share(), "ctx"), "skills")
+        var lookup = gp(st.share(), "lookup")
+        var get_p = promise_resolve(call_2(gp(skills.share(), "get"), skills, JsVal.of_str(sname), lookup))
+        return promise_then(get_p, mk_cb("exec_after_get", st), JsVal.of_undefined())
+    }
+    if op == "exec_after_get" {
+        var skill = args.get(0).share()
+        var sname = gp(st, "name").as_str()
+        if is_nullable(skill.share()) {
+            return promise_reject(make_err("skill \"" + sname + "\" is unknown or no longer available"))
+        }
+        if !is_model_invocable(skill.share()) {
+            return promise_reject(make_err("skill \"" + sname + "\" is not available for model invocation"))
+        }
+        var out = JsVal.of_object()
+        out.set_str("name", gp(skill.share(), "name"))
+        out.set_str("provider", gp(skill.share(), "provider"))
+        var rb = gp(skill.share(), "resourceBase")
+        if rb.tag() != TAG_UNDEFINED {
+            out.set_str("resourceBase", clone_obj_shallow(rb))
+        }
+        out.set_str("content", gp(skill, "content"))
+        return out
+    }
+    if op == "on_gesture" {
+        var ev = args.get(0).share()
+        var next_fn = args.get(1).share()
+        var gst = JsVal.of_object()
+        gst.set_str("ctx", st.share())
+        gst.set_str("agent", gp(ev.share(), "agent"))
+        gst.set_str("messages", gp(ev.share(), "messages"))
+        gst.set_str("signal", gp(ev, "signal"))
+        var np = promise_resolve(call_0(next_fn, JsVal.of_undefined()))
+        return promise_then(np, mk_cb("gesture_after_next", gst), JsVal.of_undefined())
+    }
+    if op == "gesture_after_next" {
+        var decision = args.get(0).share()
+        var dkind = gp(decision.share(), "kind")
+        if dkind.tag() == TAG_STR && dkind.as_str() == "reject" {
+            return decision
+        }
+        var names = invoked_skill_names(gp(st.share(), "messages"))
+        if names.arr_len() == 0 {
+            return decision
+        }
+        var sig = gp(st.share(), "signal")
+        var ab_err = check_throw_if_aborted(sig.share())
+        if ab_err.tag() != TAG_UNDEFINED {
+            return promise_reject(ab_err)
+        }
+        var ctx = gp(st.share(), "ctx")
+        var agent = gp(st.share(), "agent")
+        st.set_str("decision", decision)
+        st.set_str("names", names)
+        st.set_str("skills", gp(ctx.share(), "skills"))
+        var wd = gp(ctx, "workingDirectory")
+        var cwd_p = promise_resolve(call_2(gp(wd.share(), "ensure"), wd, agent, sig))
+        return promise_then(cwd_p, mk_cb("gesture_after_cwd", st), JsVal.of_undefined())
+    }
+    if op == "gesture_after_cwd" {
+        var cwd = args.get(0).share()
+        var lookup = JsVal.of_object()
+        lookup.set_str("cwd", cwd)
+        lookup.set_str("signal", gp(st.share(), "signal"))
+        lookup.set_str("scope", gp(st.share(), "agent"))
+        st.set_str("lookup", lookup)
+        st.set_str("idx", JsVal.of_int(0))
+        st.set_str("injections", JsVal.of_array())
+        return gesture_next_skill(st)
+    }
+    if op == "gesture_got_skill" {
+        var skill = args.get(0).share()
+        var ab_err = check_throw_if_aborted(gp(st.share(), "signal"))
+        if ab_err.tag() != TAG_UNDEFINED {
+            return promise_reject(ab_err)
+        }
+        if !is_nullable(skill.share()) && is_user_invocable(skill.share()) {
+            var blk = JsVal.of_object()
+            blk.set_str("type", JsVal.of_str("text"))
+            blk.set_str("text", JsVal.of_str(render_skill_content(skill)))
+            var content = JsVal.of_array()
+            content.arr_push(blk)
+            var src = JsVal.of_object()
+            src.set_str("kind", JsVal.of_str("skill-invocation"))
+            src.set_str("name", gp(st.share(), "curName"))
+            src.set_str("form", JsVal.of_str("instructions"))
+            var opts = JsVal.of_object()
+            opts.set_str("content", content)
+            opts.set_str("source", src)
+            gp(st.share(), "injections").arr_push(create_user_message(opts))
+        }
+        return gesture_next_skill(st)
+    }
+    if op == "on_catalog" {
+        var ev = args.get(0).share()
+        var next_fn = args.get(1).share()
+        var cst = JsVal.of_object()
+        cst.set_str("ctx", gp(st.share(), "ctx"))
+        cst.set_str("skillTool", gp(st.share(), "skillTool"))
+        cst.set_str("maxLen", gp(st, "maxLen"))
+        cst.set_str("agent", gp(ev.share(), "agent"))
+        cst.set_str("signal", gp(ev, "signal"))
+        var np = promise_resolve(call_0(next_fn, JsVal.of_undefined()))
+        return promise_then(np, mk_cb("catalog_after_next", cst), JsVal.of_undefined())
+    }
+    if op == "catalog_after_next" {
+        var decision = args.get(0).share()
+        var dkind = gp(decision.share(), "kind")
+        if dkind.tag() == TAG_STR && dkind.as_str() == "reject" {
+            return decision
+        }
+        var sig = gp(st.share(), "signal")
+        var ab_err = check_throw_if_aborted(sig.share())
+        if ab_err.tag() != TAG_UNDEFINED {
+            return promise_reject(ab_err)
+        }
+        var ctx = gp(st.share(), "ctx")
+        var skill_tool = gp(st.share(), "skillTool")
+        var agent = gp(st.share(), "agent")
+        var tools = gp(ctx.share(), "tools")
+        var got_tool = call_2(gp(tools.share(), "get"), tools, gp(skill_tool.share(), "name"), agent.share())
+        var tool_visible = got_tool.same_ref(skill_tool)
+        st.set_str("decision", decision)
+        if !tool_visible {
+            var empty_snap = JsVal.of_object()
+            empty_snap.set_str("skills", JsVal.of_array())
+            empty_snap.set_str("complete", JsVal.of_bool(true))
+            var sa = List<JsVal>.new()
+            sa.push(empty_snap.move)
+            return ts_dispatch("catalog_after_snap", st, JsVal.of_undefined(), sa)
+        }
+        var wd = gp(ctx, "workingDirectory")
+        var cwd_p = promise_resolve(call_2(gp(wd.share(), "ensure"), wd, agent, sig))
+        return promise_then(cwd_p, mk_cb("catalog_after_cwd", st), JsVal.of_undefined())
+    }
+    if op == "catalog_after_cwd" {
+        var cwd = args.get(0).share()
+        var lookup = JsVal.of_object()
+        lookup.set_str("cwd", cwd)
+        lookup.set_str("signal", gp(st.share(), "signal"))
+        lookup.set_str("scope", gp(st.share(), "agent"))
+        var skills = gp(gp(st.share(), "ctx"), "skills")
+        var snap_p = promise_resolve(call_1(gp(skills.share(), "snapshot"), skills, lookup))
+        return promise_then(snap_p, mk_cb("catalog_after_snap", st), JsVal.of_undefined())
+    }
+    if op == "catalog_after_snap" {
+        var snapshot = args.get(0).share()
+        var ab_err = check_throw_if_aborted(gp(st.share(), "signal"))
+        if ab_err.tag() != TAG_UNDEFINED {
+            return promise_reject(ab_err)
+        }
+        var raw_skills = gp(snapshot.share(), "skills")
+        var invocable = JsVal.of_array()
+        var i = 0
+        while i < raw_skills.arr_len() {
+            var sk = raw_skills.arr_get(i)
+            if is_model_invocable(sk.share()) {
+                invocable.arr_push(sk)
+            }
+            i = i + 1
+        }
+        var max_len = gp(st.share(), "maxLen").as_int()
+        var entries = catalog_source_entries(invocable.share(), max_len)
+        var comp = gp(snapshot, "complete")
+        var incomplete = !(comp.tag() == TAG_BOOL && comp.as_bool())
+        var digest = digest_catalog_entries(entries.share(), incomplete)
+        var hist = catalog_history(gp(st.share(), "agent"))
+        var herr = gp(hist.share(), "err")
+        if herr.tag() != TAG_UNDEFINED {
+            return promise_reject(herr)
+        }
+        var decision = gp(st, "decision")
+        var d_msgs = gp(decision.share(), "messages")
+        var existing = find_catalog_message(d_msgs.share())
+        var vis_dig = gp(hist.share(), "visibleDigest")
+        var published = gp(hist, "published").as_bool()
+
+        if vis_dig.tag() == TAG_STR && vis_dig.as_str() == digest {
+            if existing.tag() == TAG_UNDEFINED {
+                return decision
+            }
+            var ex_id = gp(gp(existing, "message"), "id")
+            var filtered = JsVal.of_array()
+            var fi = 0
+            while fi < d_msgs.arr_len() {
+                var m = d_msgs.arr_get(fi)
+                if !strict_eq(gp(m.share(), "id"), ex_id.share()) {
+                    filtered.arr_push(m)
+                }
+                fi = fi + 1
+            }
+            return clone_decision_with_messages(decision, filtered)
+        }
+        if existing.tag() != TAG_UNDEFINED {
+            var ex_dig = digest_catalog_entries(gp(existing.share(), "entries"), gp(existing.share(), "incomplete").as_bool())
+            if ex_dig == digest {
+                return decision
+            }
+        }
+        if !published && invocable.arr_len() == 0 && !incomplete {
+            if existing.tag() == TAG_UNDEFINED {
+                return decision
+            }
+            var ex_id2 = gp(gp(existing, "message"), "id")
+            var filtered2 = JsVal.of_array()
+            var fi2 = 0
+            while fi2 < d_msgs.arr_len() {
+                var m2 = d_msgs.arr_get(fi2)
+                if !strict_eq(gp(m2.share(), "id"), ex_id2.share()) {
+                    filtered2.arr_push(m2)
+                }
+                fi2 = fi2 + 1
+            }
+            return clone_decision_with_messages(decision, filtered2)
+        }
+        var catalog = JsVal.of_undefined()
+        if published {
+            catalog = render_catalog_update(entries, incomplete)
+        } else {
+            catalog = render_catalog_message(entries, incomplete)
+        }
+        var next_msgs = JsVal.of_array()
+        if existing.tag() == TAG_UNDEFINED {
+            var ai = 0
+            while ai < d_msgs.arr_len() {
+                next_msgs.arr_push(d_msgs.arr_get(ai))
+                ai = ai + 1
+            }
+            next_msgs.arr_push(catalog)
+        } else {
+            var ex_id3 = gp(gp(existing, "message"), "id")
+            var ri = 0
+            while ri < d_msgs.arr_len() {
+                var m3 = d_msgs.arr_get(ri)
+                if strict_eq(gp(m3.share(), "id"), ex_id3.share()) {
+                    next_msgs.arr_push(catalog.share())
+                } else {
+                    next_msgs.arr_push(m3)
+                }
+                ri = ri + 1
+            }
+        }
+        return clone_decision_with_messages(decision, next_msgs)
+    }
+    return JsVal.of_undefined()
+}
+
+type TsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ts_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TsCb { op: op, st: st })
+}
+
+pub fn apply(ctx JsVal, config JsVal) void {
+    var raw_max = JsVal.of_undefined()
+    if !is_nullable(config.share()) {
+        raw_max = gp(config, "catalogDescriptionMaxLength")
+    }
+    var max_v = JsVal.of_int(DEFAULT_CATALOG_DESCRIPTION_MAX_LENGTH)
+    if raw_max.tag() != TAG_UNDEFINED {
+        max_v = raw_max
+    }
+    assert_positive_integer("catalogDescriptionMaxLength", max_v.share(), 3)
+    var max_len = num_to_int(max_v)
+
+    var name_param = JsVal.of_object()
+    name_param.set_str("type", JsVal.of_str("string"))
+    name_param.set_str("required", JsVal.of_bool(true))
+    name_param.set_str("description", JsVal.of_str("The exact skill name from the available skills list."))
+    var params = JsVal.of_object()
+    params.set_str("name", name_param)
+
+    var output = JsVal.of_object()
+    output.set_str("schema", build_skill_output_schema())
+    output.set_str("render", mk_cb("tool_render", JsVal.of_undefined()))
+
+    var def = JsVal.of_object()
+    def.set_str("name", JsVal.of_str("skill"))
+    def.set_str("description", JsVal.of_str("Load the full instructions for a skill. Call it before acting on a task that names or clearly matches a skill in the session skill catalog."))
+    def.set_str("parameters", params)
+    def.set_str("output", output)
+    def.set_str("execute", mk_cb("tool_execute", ctx.share()))
+    def.set_str("presentCall", mk_cb("tool_present_call", JsVal.of_undefined()))
+
+    var skill_tool = define_tool(def)
+    var tools = gp(ctx.share(), "tools")
+    var _reg = call_1(gp(tools.share(), "register"), tools, skill_tool.share())
+
+    // Register user `/name` gesture listener first so waterfall appends instructions AFTER the catalog.
+    var _on1 = call_2(gp(ctx.share(), "on"), ctx.share(), JsVal.of_str("agent/pre-step"), mk_cb("on_gesture", ctx.share()))
+
+    // Register visibility-matched durable catalog listener second.
+    var cst = JsVal.of_object()
+    cst.set_str("ctx", ctx.share())
+    cst.set_str("skillTool", skill_tool)
+    cst.set_str("maxLen", JsVal.of_int(max_len))
+    var _on2 = call_2(gp(ctx.share(), "on"), ctx, JsVal.of_str("agent/pre-step"), mk_cb("on_catalog", cst))
+}
