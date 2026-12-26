@@ -1,0 +1,382 @@
+// Auto behavioral spec for PLAN-136 (`@deepseek-ai/dsh-persona`, 1/1 complete).
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_persona.index.PERSONA_PREFIX_SECTION
+use dsh_persona.index.PERSONA_SUFFIX_SECTION
+use dsh_persona.index.apply
+use dsh_persona.index.inject_services
+use dsh_persona.index.name as plugin_name
+use dsh_persona.index.persona_config_schema
+use dsh_scope.index.create_scope_js
+use dsh_system_prompt.index.js_system_prompt_ctor
+use dsh_system_prompt.index.render_prompt
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    return hay.find(needle) >= 0
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "on_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        st.set_str("err", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "apply_persona" {
+        apply(args.get(0).share(), args.get(1).share())
+        return JsVal.of_undefined()
+    }
+    if op == "apply_direct" {
+        var s = create_scope_js(args.get(0).share(), st, JsVal.of_undefined())
+        var pcfg = JsVal.of_object()
+        pcfg.set_str("prefix", JsVal.of_str("Scoped identity."))
+        apply(gp(s, "ctx"), pcfg)
+        return JsVal.of_undefined()
+    }
+    if op == "std_validate" {
+        var r = persona_config_schema().standard().validate(args.get(0).share())
+        var out = JsVal.of_object()
+        if r.issue_count() > 0 {
+            var iss = JsVal.of_array()
+            var it = JsVal.of_object()
+            it.set_str("message", JsVal.of_str(r.issue_message(0)))
+            iss.arr_push(it)
+            out.set_str("issues", iss)
+        } else {
+            out.set_str("value", r.value)
+        }
+        return out
+    }
+    if op == "var_local" {
+        return JsVal.of_str("/local")
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("on_ok", box.share()), mk_cb("on_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn make_persona_plugin() JsVal {
+    var cfg_s = persona_config_schema().raw
+    var std = JsVal.of_object()
+    std.set_str("version", JsVal.of_int(1))
+    std.set_str("vendor", JsVal.of_str("schemastery"))
+    std.set_str("validate", mk_cb("std_validate", JsVal.of_undefined()))
+    cfg_s.set_str("~standard", std)
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str(plugin_name))
+    p.set_str("inject", inject_services())
+    p.set_str("Config", cfg_s)
+    p.set_str("apply", mk_cb("apply_persona", JsVal.of_undefined()))
+    return p
+}
+
+fn setup_ctx(prefix Str, suffix Str, has_suffix bool) JsVal {
+    var ctx = Context.new().js_val
+    var cfg = JsVal.of_object()
+    cfg.set_str("personaPrefix", JsVal.of_str(prefix))
+    if has_suffix {
+        cfg.set_str("personaSuffix", JsVal.of_str(suffix))
+    }
+    var _fb = await_p(call_2(gp(ctx.share(), "plugin"), ctx.share(), js_system_prompt_ctor(), cfg))
+    return ctx
+}
+
+fn find_section(sections JsVal, target Str) JsVal {
+    var i = 0
+    while i < sections.arr_len() {
+        var s = sections.arr_get(i)
+        if gp(s.share(), "name").as_str() == target {
+            return s
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn assemble_scope(ctx JsVal, key JsVal) JsVal {
+    var sp = gp(ctx, "systemPrompt")
+    var opt = JsVal.of_object()
+    if !is_nullable(key.share()) {
+        opt.set_str("scope", key)
+    }
+    return gp(await_p(call_1(gp(sp.share(), "assemble"), sp, opt)), "val")
+}
+
+fn case_1() void {
+    var cid = "case_1_metadata_schema_and_unscoped_reject"
+    var schema = persona_config_schema()
+    var valid_in = JsVal.of_object()
+    valid_in.set_str("prefix", JsVal.of_str("Hello"))
+    var parsed = schema.call(valid_in)
+
+    var v_res = schema.standard().validate(JsVal.of_object())
+    var missing_rejected = v_res.issue_count() > 0
+
+    var defs = JsVal.of_object()
+    defs.set_str("prefix", gp(parsed.share(), "prefix"))
+    defs.set_str("suffix", gp(parsed.share(), "suffix"))
+    defs.set_str("complete", gp(parsed.share(), "complete"))
+    defs.set_str("includeRuntimeContext", gp(parsed, "includeRuntimeContext"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(plugin_name))
+    f1.set_str("inject", inject_services())
+    f1.set_str("prefix_section", JsVal.of_str(PERSONA_PREFIX_SECTION))
+    f1.set_str("suffix_section", JsVal.of_str(PERSONA_SUFFIX_SECTION))
+    f1.set_str("parsed_defaults", defs)
+    f1.set_str("missing_rejected", JsVal.of_bool(missing_rejected))
+    emit_trace(cid, 1, "metadata_and_schema", f1)
+
+    var ctx = setup_ctx("deployment identity", "", false)
+    var pcfg = JsVal.of_object()
+    pcfg.set_str("prefix", JsVal.of_str("composition identity"))
+    var res = await_p(call_2(gp(ctx.share(), "plugin"), ctx.share(), make_persona_plugin(), pcfg))
+    var collided = false
+    var ok_v = gp(res.share(), "ok")
+    if !ok_v.as_bool() {
+        var msg = gp(gp(res, "err"), "message").as_str()
+        collided = str_contains(msg, "\"deployment:persona-prefix\" is already registered")
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("collided", JsVal.of_bool(collided))
+    emit_trace(cid, 2, "unscoped_reject", f2)
+    var fib = gp(ctx, "fiber")
+    var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_scoped_shadow_interpolate_and_dispose"
+    var ctx = setup_ctx("Deployment.", "Global workspace.", true)
+    var sp = gp(ctx.share(), "systemPrompt")
+    var _v = call_2(gp(sp.share(), "variable"), sp.share(), JsVal.of_str("cwd"), mk_cb("var_local", JsVal.of_undefined()))
+    var gsec = JsVal.of_object()
+    gsec.set_str("name", JsVal.of_str("guidance"))
+    gsec.set_str("order", JsVal.of_int(100))
+    gsec.set_str("text", JsVal.of_str("Use tools."))
+    var _s = call_1(gp(sp.share(), "section"), sp, gsec)
+
+    var key = JsVal.of_object()
+    key.set_str("agent", JsVal.of_str("environment"))
+    var scope = create_scope_js(ctx.share(), key.share(), JsVal.of_undefined())
+    var sctx = gp(scope, "ctx")
+    var pcfg = JsVal.of_object()
+    pcfg.set_str("prefix", JsVal.of_str("Preset."))
+    pcfg.set_str("suffix", JsVal.of_str("Workspace {{cwd}}."))
+    var fib = call_2(gp(sctx.share(), "plugin"), sctx, make_persona_plugin(), pcfg)
+    var _w = await_p(fib.share())
+
+    var asm = assemble_scope(ctx.share(), key.share())
+    var suf_entry = find_section(gp(asm.share(), "sections"), PERSONA_SUFFIX_SECTION)
+    var suf_raw = ""
+    if !is_nullable(suf_entry.share()) {
+        suf_raw = gp(suf_entry, "text").as_str()
+    }
+    var glob_ren = render_prompt(assemble_scope(ctx.share(), JsVal.of_undefined()))
+    var f1 = JsVal.of_object()
+    f1.set_str("suffix_raw", JsVal.of_str(suf_raw))
+    f1.set_str("rendered_scoped", JsVal.of_str(render_prompt(asm)))
+    f1.set_str("global_has_default", JsVal.of_bool(str_contains(glob_ren, "Global workspace.")))
+    emit_trace(cid, 1, "scoped_mounted", f1)
+
+    var _df = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    var restored = render_prompt(assemble_scope(ctx.share(), key))
+    var f2 = JsVal.of_object()
+    f2.set_str("has_deployment", JsVal.of_bool(str_contains(restored.clone(), "Deployment.")))
+    f2.set_str("has_global_suffix", JsVal.of_bool(str_contains(restored.clone(), "Global workspace.")))
+    f2.set_str("has_local_suffix", JsVal.of_bool(str_contains(restored, "Workspace /local.")))
+    emit_trace(cid, 2, "scoped_disposed", f2)
+    var rfib = gp(ctx, "fiber")
+    var _d = await_p(call_0(gp(rfib.share(), "dispose"), rfib))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_complete_and_empty_shadow"
+    var ctx = setup_ctx("deployment identity", "Global workspace.", true)
+    var sp = gp(ctx.share(), "systemPrompt")
+    var extra = JsVal.of_object()
+    extra.set_str("name", JsVal.of_str("global:extra"))
+    extra.set_str("order", JsVal.of_int(100))
+    extra.set_str("text", JsVal.of_str("global guidance"))
+    var _e = call_1(gp(sp.share(), "section"), sp, extra)
+
+    var k1 = JsVal.of_object()
+    k1.set_str("agent", JsVal.of_str("complete-a"))
+    var s1 = create_scope_js(ctx.share(), k1.share(), JsVal.of_undefined())
+    var s1ctx = gp(s1, "ctx")
+    var c1 = JsVal.of_object()
+    c1.set_str("prefix", JsVal.of_str("Only this."))
+    c1.set_str("suffix", JsVal.of_str("dropped-suffix"))
+    c1.set_str("complete", JsVal.of_bool(true))
+    var _w1 = await_p(call_2(gp(s1ctx.share(), "plugin"), s1ctx, make_persona_plugin(), c1))
+    var a1 = assemble_scope(ctx.share(), k1)
+    var f1 = JsVal.of_object()
+    f1.set_str("sections", gp(a1.share(), "sections"))
+    f1.set_str("rendered", JsVal.of_str(render_prompt(a1)))
+    emit_trace(cid, 1, "complete_persona", f1)
+
+    var k2 = JsVal.of_object()
+    k2.set_str("agent", JsVal.of_str("empty-a"))
+    var s2 = create_scope_js(ctx.share(), k2.share(), JsVal.of_undefined())
+    var s2ctx = gp(s2, "ctx")
+    var c2 = JsVal.of_object()
+    c2.set_str("prefix", JsVal.of_str(""))
+    var _w2 = await_p(call_2(gp(s2ctx.share(), "plugin"), s2ctx, make_persona_plugin(), c2))
+    var a2 = assemble_scope(ctx.share(), k2)
+    var a2_secs = gp(a2, "sections")
+    var p_ent = find_section(a2_secs.share(), PERSONA_PREFIX_SECTION)
+    var s_ent = find_section(a2_secs, PERSONA_SUFFIX_SECTION)
+    var ga = assemble_scope(ctx.share(), JsVal.of_undefined())
+    var gp_ent = find_section(gp(ga, "sections"), PERSONA_PREFIX_SECTION)
+    var p_val = JsVal.of_null()
+    if !is_nullable(p_ent.share()) { p_val = gp(p_ent, "text") }
+    var s_val = JsVal.of_null()
+    if !is_nullable(s_ent.share()) { s_val = gp(s_ent, "text") }
+    var gp_val = JsVal.of_null()
+    if !is_nullable(gp_ent.share()) { gp_val = gp(gp_ent, "text") }
+    var f2 = JsVal.of_object()
+    f2.set_str("prefix_text", p_val)
+    f2.set_str("suffix_text", s_val)
+    f2.set_str("global_prefix", gp_val)
+    emit_trace(cid, 2, "empty_shadow", f2)
+    var rfib = gp(ctx, "fiber")
+    var _d = await_p(call_0(gp(rfib.share(), "dispose"), rfib))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_runtime_context_suppression_and_direct_apply"
+    var ctx = setup_ctx("deployment identity", "", false)
+    var sp = gp(ctx.share(), "systemPrompt")
+    var pol = JsVal.of_object()
+    pol.set_str("name", JsVal.of_str("policy"))
+    pol.set_str("order", JsVal.of_int(1))
+    pol.set_str("text", JsVal.of_str("global policy"))
+    var _p = call_1(gp(sp.share(), "context"), sp, pol)
+
+    var k1 = JsVal.of_object()
+    k1.set_str("agent", JsVal.of_str("suppress-a"))
+    var s1 = create_scope_js(ctx.share(), k1.share(), JsVal.of_undefined())
+    var s1ctx = gp(s1, "ctx")
+    var c1 = JsVal.of_object()
+    c1.set_str("prefix", JsVal.of_str("Only this."))
+    c1.set_str("includeRuntimeContext", JsVal.of_bool(false))
+    var fib = call_2(gp(s1ctx.share(), "plugin"), s1ctx, make_persona_plugin(), c1)
+    var _w1 = await_p(fib.share())
+    var sup = assemble_scope(ctx.share(), k1.share())
+    var glob = assemble_scope(ctx.share(), JsVal.of_undefined())
+    var _df = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    var after = assemble_scope(ctx.share(), k1)
+    var f1 = JsVal.of_object()
+    f1.set_str("suppressed_count", JsVal.of_int(gp(sup, "contexts").arr_len()))
+    f1.set_str("global_count", JsVal.of_int(gp(glob, "contexts").arr_len()))
+    f1.set_str("restored_count", JsVal.of_int(gp(after, "contexts").arr_len()))
+    emit_trace(cid, 1, "suppress_lifecycle", f1)
+
+    var k2 = JsVal.of_object()
+    k2.set_str("agent", JsVal.of_str("direct-a"))
+    var dp = JsVal.of_object()
+    dp.set_str("inject", inject_services())
+    dp.set_str("apply", mk_cb("apply_direct", k2.share()))
+    var _w2 = await_p(call_1(gp(ctx.share(), "plugin"), ctx.share(), dp))
+    var dasm = assemble_scope(ctx.share(), k2)
+    var dsuf = find_section(gp(dasm.share(), "sections"), PERSONA_SUFFIX_SECTION)
+    var dsuf_val = JsVal.of_null()
+    if !is_nullable(dsuf.share()) { dsuf_val = gp(dsuf, "text") }
+    var f2 = JsVal.of_object()
+    f2.set_str("context_count", JsVal.of_int(gp(dasm, "contexts").arr_len()))
+    f2.set_str("suffix_text", dsuf_val)
+    emit_trace(cid, 2, "direct_apply_defaults", f2)
+    var rfib = gp(ctx, "fiber")
+    var _d = await_p(call_0(gp(rfib.share(), "dispose"), rfib))
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}
