@@ -254,12 +254,16 @@ async function case4(): Promise<void> {
   ctx3.web.registerSearchProvider(makeSearchProvider('other', true, () => Promise.resolve(searchResult('other'))))
   const envRes = await ctx3.web.search({ query: 'q' })
   const err = new WebError('boom', 'WEB_INVALID_URL')
+  const binding = web.typertRemote
   emit(id, 2, 'readiness_selection_failure_env_and_error', {
     sr_on_selection_failure: srFail,
     env_selected: envRes.content,
     err_name: err.name,
     err_code: err.code,
     err_is_error: err instanceof Error,
+    typert_service_key: binding.serviceKey,
+    typert_namespace: binding.namespace,
+    typert_frozen: Object.isFrozen(binding),
   })
   await ctx.fiber.dispose()
   await ctx2.fiber.dispose()
