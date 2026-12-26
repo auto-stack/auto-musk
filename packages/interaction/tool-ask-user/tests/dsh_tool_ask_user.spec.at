@@ -1,0 +1,394 @@
+// Auto behavioral spec for PLAN-139 (`@deepseek-ai/dsh-tool-ask-user`, 2/2 complete, closes `packages/interaction/` 5/5).
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_tool_ask_user.index.apply
+use dsh_tool_ask_user.index.inject_services
+use dsh_tool_ask_user.index.name as plugin_name
+use dsh_tool_ask_user.index.tool_ask_user_config_schema
+use schemastery.index.js_json_stringify
+
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "on_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        st.set_str("err", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "apply_plugin" {
+        apply(args.get(0).share(), args.get(1).share())
+        return JsVal.of_undefined()
+    }
+    if op == "register_tool" {
+        gp(st.share(), "slot").set_str("tool", args.get(0).share())
+        return mk_cb("unreg", gp(st, "events"))
+    }
+    if op == "unreg" {
+        st.arr_push(JsVal.of_str("unregistered"))
+        return JsVal.of_undefined()
+    }
+    if op == "uq_ask" {
+        var req = args.get(0).share()
+        var rec = JsVal.of_object()
+        rec.set_str("method", JsVal.of_str("ask"))
+        rec.set_str("questions", gp(req.share(), "questions"))
+        rec.set_str("hasAgent", JsVal.of_bool(!is_nullable(gp(req.share(), "agent"))))
+        rec.set_str("wait", gp(req, "wait"))
+        gp(st.share(), "calls").arr_push(rec)
+        return promise_resolve(make_stub_answer())
+    }
+    if op == "uq_ask_timed" {
+        var req = args.get(0).share()
+        var call_id = args.get(1).share()
+        var ms = args.get(2).share()
+        var rec = JsVal.of_object()
+        rec.set_str("method", JsVal.of_str("askTimed"))
+        rec.set_str("callId", call_id.share())
+        rec.set_str("ms", ms)
+        rec.set_str("questions", gp(req, "questions"))
+        gp(st.share(), "calls").arr_push(rec)
+        if gp(st, "pending").as_bool() {
+            var p = JsVal.of_object()
+            p.set_str("pending", JsVal.of_bool(true))
+            p.set_str("callId", call_id)
+            return promise_resolve(p)
+        }
+        return promise_resolve(make_stub_answer())
+    }
+    return JsVal.of_undefined()
+}
+
+fn make_stub_answer() JsVal {
+    var sel = JsVal.of_array()
+    sel.arr_push(JsVal.of_str("Option A"))
+    var a1 = JsVal.of_object()
+    a1.set_str("id", JsVal.of_str("q1"))
+    a1.set_str("selected", sel)
+    a1.set_str("custom", JsVal.of_str("note"))
+    var ans = JsVal.of_array()
+    ans.arr_push(a1)
+    var out = JsVal.of_object()
+    out.set_str("answers", ans)
+    return out
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("on_ok", box.share()), mk_cb("on_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn make_harness(cfg JsVal, pending_mode bool) JsVal {
+    var ctx = Context.new().js_val
+    var slot = JsVal.of_object()
+    var events = JsVal.of_array()
+    var calls = JsVal.of_array()
+
+    var t_st = JsVal.of_object()
+    t_st.set_str("slot", slot.share())
+    t_st.set_str("events", events.share())
+    var tools = JsVal.of_object()
+    tools.set_str("register", mk_cb("register_tool", t_st))
+    var _p1 = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("tools"), tools)
+
+    var u_st = JsVal.of_object()
+    u_st.set_str("calls", calls.share())
+    u_st.set_str("pending", JsVal.of_bool(pending_mode))
+    var uq = JsVal.of_object()
+    uq.set_str("ask", mk_cb("uq_ask", u_st.share()))
+    uq.set_str("askTimed", mk_cb("uq_ask_timed", u_st))
+    var _p2 = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("userQuestions"), uq)
+
+    var plugin = JsVal.of_object()
+    plugin.set_str("name", JsVal.of_str(plugin_name))
+    plugin.set_str("inject", inject_services())
+    plugin.set_str("apply", mk_cb("apply_plugin", JsVal.of_undefined()))
+    var fib = call_2(gp(ctx.share(), "plugin"), ctx.share(), plugin, cfg)
+    var _w = await_p(fib.share())
+
+    var out = JsVal.of_object()
+    out.set_str("ctx", ctx)
+    out.set_str("slot", slot)
+    out.set_str("events", events)
+    out.set_str("calls", calls)
+    out.set_str("fiber", fib)
+    return out
+}
+
+fn make_q(id Str, multi bool, with_header bool) JsVal {
+    var q = JsVal.of_object()
+    q.set_str("id", JsVal.of_str(id))
+    q.set_str("question", JsVal.of_str("Pick one?"))
+    if with_header {
+        q.set_str("header", JsVal.of_str("Confirm"))
+    }
+    var opt = JsVal.of_object()
+    opt.set_str("label", JsVal.of_str("Option A"))
+    var opts = JsVal.of_array()
+    opts.arr_push(opt)
+    q.set_str("options", opts)
+    if multi {
+        q.set_str("multi_select", JsVal.of_bool(true))
+    }
+    return q
+}
+
+fn make_exec(call_id Str, with_agent bool) JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    var ex = JsVal.of_object()
+    ex.set_str("callId", JsVal.of_str(call_id))
+    ex.set_str("signal", sig)
+    if with_agent {
+        var ag = JsVal.of_object()
+        ag.set_str("id", JsVal.of_str("agent-1"))
+        ex.set_str("agent", ag)
+    }
+    return ex
+}
+
+fn case_1() void {
+    var cid = "case_1_metadata_config_and_legacy_schema"
+    var s = tool_ask_user_config_schema()
+    var def = s.call(JsVal.of_object())
+    var c_neg = JsVal.of_object(); c_neg.set_str("timeout", JsVal.of_int(-1))
+    var c_min = JsVal.of_object(); c_min.set_str("timeout", JsVal.of_int(1))
+    var c_max = JsVal.of_object(); c_max.set_str("timeout", JsVal.of_int(2147483))
+    var c_zero = JsVal.of_object(); c_zero.set_str("timeout", JsVal.of_int(0))
+    var c_flt = JsVal.of_object(); c_flt.set_str("timeout", JsVal.of_float(1.5d))
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(plugin_name))
+    f1.set_str("inject", inject_services())
+    f1.set_str("defaults", def)
+    f1.set_str("neg_ok", JsVal.of_bool(s.standard().validate(c_neg).issue_count() == 0))
+    f1.set_str("min_ok", JsVal.of_bool(s.standard().validate(c_min).issue_count() == 0))
+    f1.set_str("max_ok", JsVal.of_bool(s.standard().validate(c_max).issue_count() == 0))
+    f1.set_str("zero_bad", JsVal.of_bool(s.standard().validate(c_zero).issue_count() > 0))
+    f1.set_str("float_bad", JsVal.of_bool(s.standard().validate(c_flt).issue_count() > 0))
+    emit_trace(cid, 1, "metadata_and_config", f1)
+
+    var h = make_harness(JsVal.of_undefined(), false)
+    var tool = gp(gp(h.share(), "slot"), "tool")
+    var has_timeout = false
+    var rendered = JsVal.of_null()
+    if !is_nullable(tool.share()) {
+        has_timeout = !is_nullable(gp(gp(gp(tool.share(), "parameters"), "properties"), "timeout"))
+        var out_def = gp(tool, "output")
+        rendered = call_2(gp(out_def.share(), "render"), out_def, JsVal.of_object(), make_stub_answer())
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("has_timeout", JsVal.of_bool(has_timeout))
+    f2.set_str("rendered", rendered)
+    emit_trace(cid, 2, "legacy_schema", f2)
+    var fib = gp(h, "fiber")
+    var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_legacy_execute_and_dispose"
+    var h = make_harness(JsVal.of_undefined(), false)
+    var tool = gp(gp(h.share(), "slot"), "tool")
+    var res = JsVal.of_null()
+    if !is_nullable(tool.share()) {
+        var qs = JsVal.of_array()
+        qs.arr_push(make_q("q1", true, true))
+        var a = JsVal.of_object()
+        a.set_str("questions", qs)
+        var b = await_p(call_2(gp(tool.share(), "execute"), tool, a, make_exec("c1", true)))
+        if gp(b.share(), "ok").as_bool() { res = gp(b, "val") }
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("res", res)
+    f1.set_str("calls", gp(h.share(), "calls"))
+    emit_trace(cid, 1, "legacy_execute", f1)
+
+    var fib = gp(h, "fiber")
+    var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    var f2 = JsVal.of_object()
+    f2.set_str("disposed", JsVal.of_bool(true))
+    emit_trace(cid, 2, "after_dispose", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_timed_schema_answer_and_pending"
+    var cfg = JsVal.of_object()
+    cfg.set_str("mode", JsVal.of_str("timed"))
+    cfg.set_str("timeout", JsVal.of_int(45))
+
+    var h1 = make_harness(cfg.share(), false)
+    var t1 = gp(gp(h1.share(), "slot"), "tool")
+    var to_desc = ""
+    var r1 = JsVal.of_null()
+    if !is_nullable(t1.share()) {
+        var td_v = gp(gp(gp(gp(t1.share(), "parameters"), "properties"), "timeout"), "description")
+        if !is_nullable(td_v.share()) {
+            to_desc = td_v.as_str()
+        }
+        var qs1 = JsVal.of_array()
+        qs1.arr_push(make_q("q1", false, false))
+        var a1 = JsVal.of_object()
+        a1.set_str("questions", qs1)
+        var b1 = await_p(call_2(gp(t1.share(), "execute"), t1, a1, make_exec("call-ans", true)))
+        if gp(b1.share(), "ok").as_bool() { r1 = gp(b1, "val") }
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("to_desc", JsVal.of_str(to_desc))
+    f1.set_str("res", r1)
+    f1.set_str("calls", gp(h1.share(), "calls"))
+    emit_trace(cid, 1, "timed_answered", f1)
+    var fib1 = gp(h1, "fiber")
+    var _d1 = await_p(call_0(gp(fib1.share(), "dispose"), fib1))
+
+    var h2 = make_harness(cfg, true)
+    var t2 = gp(gp(h2.share(), "slot"), "tool")
+    var r2 = JsVal.of_null()
+    if !is_nullable(t2.share()) {
+        var qs2 = JsVal.of_array()
+        qs2.arr_push(make_q("q1", false, false))
+        var a2 = JsVal.of_object()
+        a2.set_str("questions", qs2)
+        var b2 = await_p(call_2(gp(t2.share(), "execute"), t2, a2, make_exec("call-pend", true)))
+        if gp(b2.share(), "ok").as_bool() { r2 = gp(b2, "val") }
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("res", r2)
+    emit_trace(cid, 2, "timed_pending", f2)
+    var fib2 = gp(h2, "fiber")
+    var _d2 = await_p(call_0(gp(fib2.share(), "dispose"), fib2))
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_timed_indefinite_and_validation_errors"
+    var cfg = JsVal.of_object()
+    cfg.set_str("mode", JsVal.of_str("timed"))
+    cfg.set_str("timeout", JsVal.of_int(-1))
+    var h = make_harness(cfg, false)
+    var t = gp(gp(h.share(), "slot"), "tool")
+    var r_indef = JsVal.of_null()
+    var err_no_agent = ""
+    var err_dup = ""
+    var err_bad_to = ""
+    if !is_nullable(t.share()) {
+        var qs_ok = JsVal.of_array(); qs_ok.arr_push(make_q("q1", false, false))
+        var a_ok = JsVal.of_object(); a_ok.set_str("questions", qs_ok)
+        var b_ok = await_p(call_2(gp(t.share(), "execute"), t.share(), a_ok, make_exec("call-indef", true)))
+        if gp(b_ok.share(), "ok").as_bool() { r_indef = gp(b_ok, "val") }
+
+        var qs_na = JsVal.of_array(); qs_na.arr_push(make_q("q1", false, false))
+        var a_na = JsVal.of_object(); a_na.set_str("questions", qs_na); a_na.set_str("timeout", JsVal.of_int(10))
+        var b_na = await_p(call_2(gp(t.share(), "execute"), t.share(), a_na, make_exec("call-na", false)))
+        var ok_na = gp(b_na.share(), "ok")
+        if !ok_na.as_bool() { err_no_agent = gp(gp(b_na, "err"), "message").as_str() }
+
+        var qs_dup = JsVal.of_array(); qs_dup.arr_push(make_q("q1", false, false)); qs_dup.arr_push(make_q("q1", false, false))
+        var a_dup = JsVal.of_object(); a_dup.set_str("questions", qs_dup); a_dup.set_str("timeout", JsVal.of_int(10))
+        var b_dup = await_p(call_2(gp(t.share(), "execute"), t.share(), a_dup, make_exec("call-dup", true)))
+        var ok_dup = gp(b_dup.share(), "ok")
+        if !ok_dup.as_bool() { err_dup = gp(gp(b_dup, "err"), "message").as_str() }
+
+        var qs_bt = JsVal.of_array(); qs_bt.arr_push(make_q("q1", false, false))
+        var a_bt = JsVal.of_object(); a_bt.set_str("questions", qs_bt); a_bt.set_str("timeout", JsVal.of_int(0))
+        var b_bt = await_p(call_2(gp(t.share(), "execute"), t, a_bt, make_exec("call-bt", true)))
+        var ok_bt = gp(b_bt.share(), "ok")
+        if !ok_bt.as_bool() { err_bad_to = gp(gp(b_bt, "err"), "message").as_str() }
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("indef_res", r_indef)
+    f1.set_str("calls", gp(h.share(), "calls"))
+    emit_trace(cid, 1, "indefinite", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("err_no_agent", JsVal.of_str(err_no_agent))
+    f2.set_str("err_dup", JsVal.of_str(err_dup))
+    f2.set_str("err_bad_to", JsVal.of_str(err_bad_to))
+    emit_trace(cid, 2, "validation_errors", f2)
+    var fib = gp(h, "fiber")
+    var _d = await_p(call_0(gp(fib.share(), "dispose"), fib))
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

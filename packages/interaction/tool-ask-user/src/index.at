@@ -1,0 +1,272 @@
+// Pure Auto port of `@deepseek-ai/dsh-tool-ask-user` (`packages/interaction/tool-ask-user/src/index.ts`).
+// Source blob: ec810319d225734a5fee3cb72f4aa25701bf581a @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_union
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_tools.index.define_tool
+use timed.SKIPPED_ANSWER_GUIDANCE
+use timed.register_timed_ask_user
+
+pub const name Str = "tool-ask-user"
+
+const LEGACY_DESCRIPTION Str = "Ask the user a concise question when you need confirmation, a choice, or missing information before proceeding. An answer item with empty selected and no custom means the user skipped that question: continue without it, do not ask it again, and do not treat the skip as permission."
+
+const TAG_UNDEFINED int = 0
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+pub fn inject_services() JsVal {
+    var a = JsVal.of_array()
+    a.arr_push(JsVal.of_str("tools"))
+    a.arr_push(JsVal.of_str("userQuestions"))
+    return a
+}
+
+pub fn tool_ask_user_config_schema() Schema {
+    var modes = List<JsVal>.new()
+    modes.push(JsVal.of_str("legacy"))
+    modes.push(JsVal.of_str("timed"))
+    var mode_s = schema_union(modes).default_val(JsVal.of_str("legacy"))
+
+    var timeouts = List<JsVal>.new()
+    timeouts.push(JsVal.of_int(-1))
+    var pos_int = schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).max(JsVal.of_int(2147483))
+    timeouts.push(pos_int.raw.share())
+    var timeout_s = schema_union(timeouts).default_val(JsVal.of_int(120))
+
+    var dict = JsVal.of_object()
+    dict.set_str("mode", mode_s.raw)
+    dict.set_str("timeout", timeout_s.raw)
+    return schema_object(dict)
+}
+
+fn clone_selected(sel JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < sel.arr_len() {
+        out.arr_push(sel.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn legacy_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "render" {
+        var val = JsVal.of_undefined()
+        if args.len() > 1 { val = args.get(1).share() }
+        var block = JsVal.of_object()
+        block.set_str("type", JsVal.of_str("text"))
+        block.set_str("text", JsVal.of_str(js_json_stringify(val)))
+        var arr = JsVal.of_array()
+        arr.arr_push(block)
+        return arr
+    }
+    if op == "map_answers" {
+        var res = JsVal.of_undefined()
+        if args.len() > 0 { res = args.get(0).share() }
+        var src_ans = gp(res, "answers")
+        var out_ans = JsVal.of_array()
+        var i = 0
+        while i < src_ans.arr_len() {
+            var a = src_ans.arr_get(i)
+            var item = JsVal.of_object()
+            item.set_str("id", gp(a.share(), "id"))
+            item.set_str("selected", clone_selected(gp(a.share(), "selected")))
+            var cust = gp(a, "custom")
+            if cust.tag() != TAG_UNDEFINED {
+                item.set_str("custom", cust)
+            }
+            out_ans.arr_push(item)
+            i = i + 1
+        }
+        var out = JsVal.of_object()
+        out.set_str("answers", out_ans)
+        return out
+    }
+    if op == "execute" {
+        var targs = JsVal.of_undefined()
+        var exec = JsVal.of_undefined()
+        if args.len() > 0 { targs = args.get(0).share() }
+        if args.len() > 1 { exec = args.get(1).share() }
+        var qs = gp(targs, "questions")
+        var mapped = JsVal.of_array()
+        var i = 0
+        while i < qs.arr_len() {
+            var q = qs.arr_get(i)
+            var item = JsVal.of_object()
+            item.set_str("id", gp(q.share(), "id"))
+            item.set_str("question", gp(q.share(), "question"))
+            var hdr = gp(q.share(), "header")
+            if hdr.tag() != TAG_UNDEFINED {
+                item.set_str("header", hdr)
+            }
+            var opts = gp(q.share(), "options")
+            if opts.tag() != TAG_UNDEFINED {
+                item.set_str("options", opts)
+            }
+            var ms = gp(q, "multi_select")
+            if ms.tag() != TAG_UNDEFINED {
+                item.set_str("multiSelect", ms)
+            }
+            mapped.arr_push(item)
+            i = i + 1
+        }
+        var req = JsVal.of_object()
+        req.set_str("questions", mapped)
+        var agent = gp(exec.share(), "agent")
+        if agent.tag() != TAG_UNDEFINED {
+            req.set_str("agent", agent)
+        }
+        req.set_str("signal", gp(exec, "signal"))
+        var uq = gp(st, "userQuestions")
+        var p = promise_resolve(call_1(gp(uq.share(), "ask"), uq, req))
+        return promise_then(p, mk_cb("map_answers", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type LegacyCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return legacy_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LegacyCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), LegacyCb { op: op, st: st })
+}
+
+pub fn apply(ctx JsVal, config JsVal) void {
+    var _keep_guidance = SKIPPED_ANSWER_GUIDANCE
+    if !is_nullable(config.share()) && gp(config.share(), "mode").as_str() == "timed" {
+        register_timed_ask_user(ctx, gp(config, "timeout"))
+        return
+    }
+
+    var opt_label = JsVal.of_object()
+    opt_label.set_str("type", JsVal.of_str("string"))
+    opt_label.set_str("required", JsVal.of_bool(true))
+    opt_label.set_str("description", JsVal.of_str("Short user-facing option label."))
+    var opt_desc = JsVal.of_object()
+    opt_desc.set_str("type", JsVal.of_str("string"))
+    opt_desc.set_str("description", JsVal.of_str("One sentence explaining the tradeoff or impact."))
+    var opt_props = JsVal.of_object()
+    opt_props.set_str("label", opt_label)
+    opt_props.set_str("description", opt_desc)
+    var opt_item = JsVal.of_object()
+    opt_item.set_str("type", JsVal.of_str("object"))
+    opt_item.set_str("additionalProperties", JsVal.of_bool(true))
+    opt_item.set_str("properties", opt_props)
+
+    var p_id = JsVal.of_object()
+    p_id.set_str("type", JsVal.of_str("string"))
+    p_id.set_str("required", JsVal.of_bool(true))
+    p_id.set_str("description", JsVal.of_str("Stable id for this question; echoed in the answer."))
+    var p_q = JsVal.of_object()
+    p_q.set_str("type", JsVal.of_str("string"))
+    p_q.set_str("required", JsVal.of_bool(true))
+    p_q.set_str("description", JsVal.of_str("The specific question to ask the user."))
+    var p_h = JsVal.of_object()
+    p_h.set_str("type", JsVal.of_str("string"))
+    p_h.set_str("description", JsVal.of_str("Optional short heading for the question, such as \"Confirm\" or \"Choose Mode\"."))
+    var p_o = JsVal.of_object()
+    p_o.set_str("type", JsVal.of_str("array"))
+    p_o.set_str("description", JsVal.of_str("Optional choices to show the user. If you recommend one, put it first and append \"(Recommended)\" to that label."))
+    p_o.set_str("items", opt_item)
+    var p_m = JsVal.of_object()
+    p_m.set_str("type", JsVal.of_str("boolean"))
+    p_m.set_str("description", JsVal.of_str("Whether the user may select more than one option. Defaults to false."))
+
+    var q_props = JsVal.of_object()
+    q_props.set_str("id", p_id)
+    q_props.set_str("question", p_q)
+    q_props.set_str("header", p_h)
+    q_props.set_str("options", p_o)
+    q_props.set_str("multi_select", p_m)
+    var q_item = JsVal.of_object()
+    q_item.set_str("type", JsVal.of_str("object"))
+    q_item.set_str("additionalProperties", JsVal.of_bool(true))
+    q_item.set_str("properties", q_props)
+
+    var q_param = JsVal.of_object()
+    q_param.set_str("type", JsVal.of_str("array"))
+    q_param.set_str("required", JsVal.of_bool(true))
+    q_param.set_str("description", JsVal.of_str("Questions to ask the user before continuing."))
+    q_param.set_str("items", q_item)
+    var params = JsVal.of_object()
+    params.set_str("questions", q_param)
+
+    var ans_id = JsVal.of_object()
+    ans_id.set_str("type", JsVal.of_str("string"))
+    ans_id.set_str("required", JsVal.of_bool(true))
+    var sel_items = JsVal.of_object()
+    sel_items.set_str("type", JsVal.of_str("string"))
+    var ans_sel = JsVal.of_object()
+    ans_sel.set_str("type", JsVal.of_str("array"))
+    ans_sel.set_str("required", JsVal.of_bool(true))
+    ans_sel.set_str("items", sel_items)
+    var ans_cust = JsVal.of_object()
+    ans_cust.set_str("type", JsVal.of_str("string"))
+    var ans_item_props = JsVal.of_object()
+    ans_item_props.set_str("id", ans_id)
+    ans_item_props.set_str("selected", ans_sel)
+    ans_item_props.set_str("custom", ans_cust)
+    var ans_item = JsVal.of_object()
+    ans_item.set_str("type", JsVal.of_str("object"))
+    ans_item.set_str("additionalProperties", JsVal.of_bool(false))
+    ans_item.set_str("properties", ans_item_props)
+    var ans_arr = JsVal.of_object()
+    ans_arr.set_str("type", JsVal.of_str("array"))
+    ans_arr.set_str("required", JsVal.of_bool(true))
+    ans_arr.set_str("items", ans_item)
+    var ans_props = JsVal.of_object()
+    ans_props.set_str("answers", ans_arr)
+    var out_schema = JsVal.of_object()
+    out_schema.set_str("type", JsVal.of_str("object"))
+    out_schema.set_str("additionalProperties", JsVal.of_bool(false))
+    out_schema.set_str("properties", ans_props)
+
+    var output = JsVal.of_object()
+    output.set_str("schema", out_schema)
+    output.set_str("render", mk_cb("render", JsVal.of_undefined()))
+
+    var tool_spec = JsVal.of_object()
+    tool_spec.set_str("name", JsVal.of_str("ask_user_question"))
+    tool_spec.set_str("description", JsVal.of_str(LEGACY_DESCRIPTION))
+    tool_spec.set_str("parameters", params)
+    tool_spec.set_str("output", output)
+    tool_spec.set_str("execute", mk_cb("execute", ctx.share()))
+
+    var tool = define_tool(tool_spec)
+    var tools = gp(ctx, "tools")
+    var _r = call_1(gp(tools.share(), "register"), tools, tool)
+}

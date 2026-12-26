@@ -1,0 +1,425 @@
+// Pure Auto port of `@deepseek-ai/dsh-tool-ask-user` timed mode (`packages/interaction/tool-ask-user/src/timed.ts`).
+// Source blob: 9f3260ddcd08188675f98245c20e06bedf24744e @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use dsh_tools.index.define_tool
+use dsh_user_questions.index.TIMED_WAIT_PARAMETER
+
+pub const SKIPPED_ANSWER_GUIDANCE Str = "An answer item with empty selected and no custom means the user skipped that question: continue without it, do not ask it again, and do not treat the skip as permission."
+
+const TIMED_DESCRIPTION Str = "Ask brief, direct, self-contained questions about missing information, preferences, or decisions. Use user-facing terms; assume no knowledge of background work or internal names. Use distinct stable question IDs. An answer item with empty selected and no custom means the user skipped that question: continue without it, do not ask it again, and do not treat the skip as permission. A pending result instead means no answer batch arrived before the timeout and the user can still answer."
+
+const PENDING_NOTICE Str = "No answer batch arrived before the timeout. This is pending, not a skipped answer. Continue useful independent work. The user can still answer; their reply will be a user message identified as answer_to_pending_question with this callId and the original questions. Do not treat this as permission."
+
+const TIMEOUT_ERR_MSG Str = "timeout must be -1 or a positive integer up to 2147483 seconds"
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn copy_own_props(dst JsVal, src JsVal) void {
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+fn try_parse_timeout(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        var n = v.as_int()
+        if n == -1 || (n >= 1 && n <= 2147483) {
+            return n
+        }
+        return -999999
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || (f - f) != 0.0d {
+            return -999999
+        }
+        var n = f.to(int)
+        if n.to(f64) != f {
+            return -999999
+        }
+        if n == -1 || (n >= 1 && n <= 2147483) {
+            return n
+        }
+    }
+    return -999999
+}
+
+fn validate_question_ids(questions JsVal) Str {
+    var seen = List<Str>.new()
+    var i = 0
+    while i < questions.arr_len() {
+        var q = questions.arr_get(i)
+        var qid = gp(q, "id").as_str()
+        var j = 0
+        while j < seen.len() {
+            if seen.get(j).clone() == qid {
+                return "question id " + js_json_stringify(JsVal.of_str(qid)) + " must be unique within this call"
+            }
+            j = j + 1
+        }
+        seen.push(qid.move)
+        i = i + 1
+    }
+    return ""
+}
+
+fn clone_option(opt JsVal) JsVal {
+    var out = JsVal.of_object()
+    copy_own_props(out.share(), opt)
+    return out
+}
+
+fn clone_selected(sel JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < sel.arr_len() {
+        out.arr_push(sel.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn question_request(questions JsVal, exec JsVal) JsVal {
+    var mapped = JsVal.of_array()
+    var i = 0
+    while i < questions.arr_len() {
+        var q = questions.arr_get(i)
+        var item = JsVal.of_object()
+        item.set_str("id", gp(q.share(), "id"))
+        item.set_str("question", gp(q.share(), "question"))
+        var hdr = gp(q.share(), "header")
+        if hdr.tag() != TAG_UNDEFINED {
+            item.set_str("header", hdr)
+        }
+        var opts = gp(q.share(), "options")
+        if opts.tag() != TAG_UNDEFINED {
+            var cloned_opts = JsVal.of_array()
+            var j = 0
+            while j < opts.arr_len() {
+                cloned_opts.arr_push(clone_option(opts.arr_get(j)))
+                j = j + 1
+            }
+            item.set_str("options", cloned_opts)
+        }
+        var ms = gp(q, "multi_select")
+        if ms.tag() != TAG_UNDEFINED {
+            item.set_str("multiSelect", ms)
+        }
+        mapped.arr_push(item)
+        i = i + 1
+    }
+    var req = JsVal.of_object()
+    req.set_str("questions", mapped)
+    var agent = gp(exec.share(), "agent")
+    if agent.tag() != TAG_UNDEFINED {
+        req.set_str("agent", agent)
+    }
+    req.set_str("signal", gp(exec, "signal"))
+    return req
+}
+
+fn answer_result(result JsVal) JsVal {
+    var src_ans = gp(result, "answers")
+    var out_ans = JsVal.of_array()
+    var i = 0
+    while i < src_ans.arr_len() {
+        var a = src_ans.arr_get(i)
+        var item = JsVal.of_object()
+        item.set_str("id", gp(a.share(), "id"))
+        item.set_str("selected", clone_selected(gp(a.share(), "selected")))
+        var cust = gp(a, "custom")
+        if cust.tag() != TAG_UNDEFINED {
+            item.set_str("custom", cust)
+        }
+        out_ans.arr_push(item)
+        i = i + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("answers", out_ans)
+    return out
+}
+
+fn timed_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "render" {
+        var val = JsVal.of_undefined()
+        if args.len() > 1 { val = args.get(1).share() }
+        var block = JsVal.of_object()
+        block.set_str("type", JsVal.of_str("text"))
+        block.set_str("text", JsVal.of_str(js_json_stringify(val)))
+        var arr = JsVal.of_array()
+        arr.arr_push(block)
+        return arr
+    }
+    if op == "map_timed_res" {
+        var res = JsVal.of_undefined()
+        if args.len() > 0 { res = args.get(0).share() }
+        if res.has_own(JsKey.str("pending")) {
+            var out = JsVal.of_object()
+            copy_own_props(out.share(), res)
+            out.set_str("message", JsVal.of_str(PENDING_NOTICE))
+            return out
+        }
+        return answer_result(res)
+    }
+    if op == "map_answer_res" {
+        var res = JsVal.of_undefined()
+        if args.len() > 0 { res = args.get(0).share() }
+        return answer_result(res)
+    }
+    if op == "execute" {
+        var targs = JsVal.of_undefined()
+        var exec = JsVal.of_undefined()
+        if args.len() > 0 { targs = args.get(0).share() }
+        if args.len() > 1 { exec = args.get(1).share() }
+        var raw_to = gp(targs.share(), "timeout")
+        var to_val = gp(st.share(), "defaultTimeout")
+        if !is_nullable(raw_to.share()) {
+            to_val = raw_to
+        }
+        var timeout = try_parse_timeout(to_val)
+        if timeout == -999999 {
+            return promise_reject(new_error_with_stack(TIMEOUT_ERR_MSG, "Error: " + TIMEOUT_ERR_MSG))
+        }
+        var qs = gp(targs, "questions")
+        var dup_err = validate_question_ids(qs.share())
+        if dup_err != "" {
+            return promise_reject(new_error_with_stack(dup_err.clone(), "Error: " + dup_err))
+        }
+        var req = question_request(qs, exec.share())
+        var ctx = gp(st, "ctx")
+        var uq = gp(ctx, "userQuestions")
+        var call_id = gp(exec.share(), "callId")
+        if timeout != -1 {
+            var agent = gp(exec, "agent")
+            if agent.tag() == TAG_UNDEFINED {
+                return promise_reject(new_error_with_stack("timed questions require a live agent", "Error: timed questions require a live agent"))
+            }
+            var req2 = JsVal.of_object()
+            copy_own_props(req2.share(), req)
+            req2.set_str("agent", agent)
+            var p = promise_resolve(call_3(gp(uq.share(), "askTimed"), uq, req2, call_id, JsVal.of_int(timeout * 1000)))
+            return promise_then(p, mk_cb("map_timed_res", JsVal.of_undefined()), JsVal.of_undefined())
+        }
+        var wait_obj = JsVal.of_object()
+        wait_obj.set_str("callId", call_id)
+        var req_w = JsVal.of_object()
+        copy_own_props(req_w.share(), req)
+        req_w.set_str("wait", wait_obj)
+        var p2 = promise_resolve(call_1(gp(uq.share(), "ask"), uq, req_w))
+        return promise_then(p2, mk_cb("map_answer_res", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type TimedCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return timed_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TimedCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TimedCb { op: op, st: st })
+}
+
+fn build_questions_param(desc Str) JsVal {
+    var opt_label = JsVal.of_object()
+    opt_label.set_str("type", JsVal.of_str("string"))
+    opt_label.set_str("required", JsVal.of_bool(true))
+    opt_label.set_str("description", JsVal.of_str("Short user-facing option label."))
+    var opt_desc = JsVal.of_object()
+    opt_desc.set_str("type", JsVal.of_str("string"))
+    opt_desc.set_str("description", JsVal.of_str("One sentence explaining the tradeoff or impact."))
+    var opt_props = JsVal.of_object()
+    opt_props.set_str("label", opt_label)
+    opt_props.set_str("description", opt_desc)
+    var opt_item = JsVal.of_object()
+    opt_item.set_str("type", JsVal.of_str("object"))
+    opt_item.set_str("additionalProperties", JsVal.of_bool(true))
+    opt_item.set_str("properties", opt_props)
+
+    var p_id = JsVal.of_object()
+    p_id.set_str("type", JsVal.of_str("string"))
+    p_id.set_str("required", JsVal.of_bool(true))
+    p_id.set_str("description", JsVal.of_str("Stable id for this question; echoed in the answer."))
+    var p_q = JsVal.of_object()
+    p_q.set_str("type", JsVal.of_str("string"))
+    p_q.set_str("required", JsVal.of_bool(true))
+    p_q.set_str("description", JsVal.of_str("The specific question to ask the user."))
+    var p_h = JsVal.of_object()
+    p_h.set_str("type", JsVal.of_str("string"))
+    p_h.set_str("description", JsVal.of_str("Optional short heading for the question, such as \"Confirm\" or \"Choose Mode\"."))
+    var p_o = JsVal.of_object()
+    p_o.set_str("type", JsVal.of_str("array"))
+    p_o.set_str("description", JsVal.of_str("Optional choices to show the user. If you recommend one, put it first and append \"(Recommended)\" to that label."))
+    p_o.set_str("items", opt_item)
+    var p_m = JsVal.of_object()
+    p_m.set_str("type", JsVal.of_str("boolean"))
+    p_m.set_str("description", JsVal.of_str("Whether the user may select more than one option. Defaults to false."))
+
+    var q_props = JsVal.of_object()
+    q_props.set_str("id", p_id)
+    q_props.set_str("question", p_q)
+    q_props.set_str("header", p_h)
+    q_props.set_str("options", p_o)
+    q_props.set_str("multi_select", p_m)
+    var q_item = JsVal.of_object()
+    q_item.set_str("type", JsVal.of_str("object"))
+    q_item.set_str("additionalProperties", JsVal.of_bool(true))
+    q_item.set_str("properties", q_props)
+
+    var q_param = JsVal.of_object()
+    q_param.set_str("type", JsVal.of_str("array"))
+    q_param.set_str("required", JsVal.of_bool(true))
+    q_param.set_str("description", JsVal.of_str(desc))
+    q_param.set_str("items", q_item)
+    return q_param
+}
+
+pub fn register_timed_ask_user(ctx JsVal, timeout_arg JsVal) void {
+    var eff = timeout_arg
+    if eff.tag() == TAG_UNDEFINED {
+        eff = JsVal.of_int(120)
+    }
+    var default_timeout = try_parse_timeout(eff)
+    if default_timeout == -999999 {
+        throw_js_val(new_error_with_stack(TIMEOUT_ERR_MSG, "Error: " + TIMEOUT_ERR_MSG))
+    }
+
+    var params = JsVal.of_object()
+    params.set_str("questions", build_questions_param("Questions to ask the user."))
+    var to_param = JsVal.of_object()
+    to_param.set_str("type", JsVal.of_str("integer"))
+    to_param.set_str("description", JsVal.of_str("Wait seconds for the entire batch (default " + default_timeout.to_str() + "); omit unless the user specifies a duration. Use -1 only when an answer is required before proceeding."))
+    params.set_str(TIMED_WAIT_PARAMETER, to_param)
+
+    var pend_enum = JsVal.of_array()
+    pend_enum.arr_push(JsVal.of_bool(true))
+    var pend_flag = JsVal.of_object()
+    pend_flag.set_str("type", JsVal.of_str("boolean"))
+    pend_flag.set_str("enum", pend_enum)
+    pend_flag.set_str("required", JsVal.of_bool(true))
+    pend_flag.set_str("description", JsVal.of_str("True when the foreground wait expired before the user submitted an answer batch. The questions remain answerable; this is not a skipped answer."))
+    var pend_call = JsVal.of_object()
+    pend_call.set_str("type", JsVal.of_str("string"))
+    pend_call.set_str("required", JsVal.of_bool(true))
+    pend_call.set_str("description", JsVal.of_str("Tool call whose unanswered questions remain pending."))
+    var pend_msg = JsVal.of_object()
+    pend_msg.set_str("type", JsVal.of_str("string"))
+    pend_msg.set_str("required", JsVal.of_bool(true))
+    pend_msg.set_str("description", JsVal.of_str("How to continue while the questions stay answerable."))
+    var pend_props = JsVal.of_object()
+    pend_props.set_str("pending", pend_flag)
+    pend_props.set_str("callId", pend_call)
+    pend_props.set_str("message", pend_msg)
+    var pend_branch = JsVal.of_object()
+    pend_branch.set_str("type", JsVal.of_str("object"))
+    pend_branch.set_str("additionalProperties", JsVal.of_bool(false))
+    pend_branch.set_str("properties", pend_props)
+
+    var ans_id = JsVal.of_object()
+    ans_id.set_str("type", JsVal.of_str("string"))
+    ans_id.set_str("required", JsVal.of_bool(true))
+    ans_id.set_str("description", JsVal.of_str("Stable question id echoed from the request."))
+    var sel_items = JsVal.of_object()
+    sel_items.set_str("type", JsVal.of_str("string"))
+    var ans_sel = JsVal.of_object()
+    ans_sel.set_str("type", JsVal.of_str("array"))
+    ans_sel.set_str("required", JsVal.of_bool(true))
+    ans_sel.set_str("items", sel_items)
+    ans_sel.set_str("description", JsVal.of_str("Selected option labels. Empty with no custom means the user explicitly skipped this question."))
+    var ans_cust = JsVal.of_object()
+    ans_cust.set_str("type", JsVal.of_str("string"))
+    ans_cust.set_str("description", JsVal.of_str("Optional free-form answer; omitted for a skipped question."))
+    var ans_item_props = JsVal.of_object()
+    ans_item_props.set_str("id", ans_id)
+    ans_item_props.set_str("selected", ans_sel)
+    ans_item_props.set_str("custom", ans_cust)
+    var ans_item = JsVal.of_object()
+    ans_item.set_str("type", JsVal.of_str("object"))
+    ans_item.set_str("additionalProperties", JsVal.of_bool(false))
+    ans_item.set_str("properties", ans_item_props)
+    var ans_arr = JsVal.of_object()
+    ans_arr.set_str("type", JsVal.of_str("array"))
+    ans_arr.set_str("required", JsVal.of_bool(true))
+    ans_arr.set_str("description", JsVal.of_str("Submitted answer batch with one item per question. A skipped question has empty selected and no custom; unlike pending, the user has completed the batch."))
+    ans_arr.set_str("items", ans_item)
+    var ans_props = JsVal.of_object()
+    ans_props.set_str("answers", ans_arr)
+    var ans_branch = JsVal.of_object()
+    ans_branch.set_str("type", JsVal.of_str("object"))
+    ans_branch.set_str("additionalProperties", JsVal.of_bool(false))
+    ans_branch.set_str("properties", ans_props)
+
+    var one_of = JsVal.of_array()
+    one_of.arr_push(pend_branch)
+    one_of.arr_push(ans_branch)
+    var out_schema = JsVal.of_object()
+    out_schema.set_str("oneOf", one_of)
+
+    var output = JsVal.of_object()
+    output.set_str("schema", out_schema)
+    output.set_str("render", mk_cb("render", JsVal.of_undefined()))
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    st.set_str("defaultTimeout", JsVal.of_int(default_timeout))
+
+    var tool_spec = JsVal.of_object()
+    tool_spec.set_str("name", JsVal.of_str("ask_user_question"))
+    tool_spec.set_str("description", JsVal.of_str(TIMED_DESCRIPTION))
+    tool_spec.set_str("parameters", params)
+    tool_spec.set_str("output", output)
+    tool_spec.set_str("execute", mk_cb("execute", st))
+
+    var tool = define_tool(tool_spec)
+    var tools = gp(ctx, "tools")
+    var _r = call_1(gp(tools.share(), "register"), tools, tool)
+}
