@@ -1,0 +1,772 @@
+// Pure Auto `@deepseek-ai/dsh-headless/json-stream` mirrored from
+// `packages/bundle/headless/src/json-stream.ts`
+// (blob fb4b34337a198c61a9a32530f26bdcf17eb1f641) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_llm.index.last_assistant_stream_chunk
+use runner_internals.get_runner_cwd
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+const FN_REGULAR int = 0
+
+/// Default per-string and per-key cap applied to every bounded projected payload.
+pub const MAX_STRING_BYTES int = 8192
+
+/// Default cap on one projected event's serialized bytes, newline included; `final` is exempt.
+pub const MAX_EVENT_BYTES int = 32768
+
+const LINE_TERMINATOR_BYTES int = 1
+const MAX_DEPTH int = 64
+
+fn js_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn js_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn js_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn js_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn js_write_sink(sink JsVal, chunk Str) void {
+    var w = js_gp(sink.share(), "write")
+    if w.tag() == TAG_FUNC {
+        var _w = js_call_1(w, sink, JsVal.of_str(chunk))
+    }
+}
+
+/// Set an own data property directly so literal `"__proto__"` stays plain data.
+fn js_set_own_data(obj JsVal, key Str, val JsVal) void {
+    if key == "__proto__" {
+        var _d = define_data_descriptor(obj, JsKey.str(key), val, true, true, true)
+    } else {
+        obj.set_str(key, val)
+    }
+}
+
+/// Compute UTF-8 byte length of a string using UTF-16 code units (lone surrogates count as 3 bytes).
+pub fn utf8_byte_length(text Str) int {
+    var units = str_to_utf16(text)
+    var n = units.len()
+    var bytes = 0
+    var i = 0
+    while i < n {
+        var u = units.get(i)
+        if u <= 127 {
+            bytes = bytes + 1
+            i = i + 1
+        } else if u <= 2047 {
+            bytes = bytes + 2
+            i = i + 1
+        } else if u >= 55296 && u <= 56319 && i + 1 < n {
+            var lo = units.get(i + 1)
+            if lo >= 56320 && lo <= 57343 {
+                bytes = bytes + 4
+                i = i + 2
+            } else {
+                // Lone high surrogate -> U+FFFD (3 UTF-8 bytes)
+                bytes = bytes + 3
+                i = i + 1
+            }
+        } else {
+            bytes = bytes + 3
+            i = i + 1
+        }
+    }
+    return bytes
+}
+
+/// Truncate one UTF-8 string to `max_bytes`, dropping a split trailing character.
+pub fn truncate_utf8(text Str, max_bytes int) Str {
+    if max_bytes <= 0 {
+        return ""
+    }
+    var units = str_to_utf16(text)
+    var n = units.len()
+    var used = 0
+    var out = ""
+    var i = 0
+    while i < n {
+        var u = units.get(i)
+        var step_bytes = 0
+        var cp = u
+        var step_units = 1
+        if u <= 127 {
+            step_bytes = 1
+        } else if u <= 2047 {
+            step_bytes = 2
+        } else if u >= 55296 && u <= 56319 && i + 1 < n {
+            var lo = units.get(i + 1)
+            if lo >= 56320 && lo <= 57343 {
+                step_bytes = 4
+                step_units = 2
+                cp = 65536 + ((u - 55296) * 1024) + (lo - 56320)
+            } else {
+                step_bytes = 3
+                cp = 65533
+            }
+        } else if u >= 55296 && u <= 57343 {
+            step_bytes = 3
+            cp = 65533
+        } else {
+            step_bytes = 3
+        }
+        if used + step_bytes > max_bytes {
+            break
+        }
+        used = used + step_bytes
+        out = out + char.from_codepoint(cp).to(Str)
+        i = i + step_units
+    }
+    return out
+}
+
+fn js_bound_key(key Str, max_bytes int, state JsVal) Str {
+    if utf8_byte_length(key) <= max_bytes {
+        return key
+    }
+    state.set_str("truncated", JsVal.of_bool(true))
+    return truncate_utf8(key, max_bytes)
+}
+
+fn js_bound_value(value JsVal, max_bytes int, state JsVal, depth int) JsVal {
+    var t = value.tag()
+    if t == TAG_STR {
+        var s = value.as_str()
+        if utf8_byte_length(s) <= max_bytes {
+            return value
+        }
+        state.set_str("truncated", JsVal.of_bool(true))
+        return JsVal.of_str(truncate_utf8(s, max_bytes))
+    }
+    if t == TAG_ARRAY {
+        if depth >= MAX_DEPTH {
+            state.set_str("truncated", JsVal.of_bool(true))
+            return JsVal.of_str("[truncated: depth]")
+        }
+        var out = JsVal.of_array()
+        var n = value.arr_len()
+        var i = 0
+        while i < n {
+            out.arr_push(js_bound_value(value.arr_get(i), max_bytes, state.share(), depth + 1))
+            i = i + 1
+        }
+        return out
+    }
+    if t == TAG_OBJECT {
+        if depth >= MAX_DEPTH {
+            state.set_str("truncated", JsVal.of_bool(true))
+            return JsVal.of_str("[truncated: depth]")
+        }
+        var bounded = JsVal.of_object()
+        var keys = value.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var bk = js_bound_key(k.clone(), max_bytes, state.share())
+            var item = js_gp(value.share(), k)
+            var bitem = js_bound_value(item, max_bytes, state.share(), depth + 1)
+            js_set_own_data(bounded.share(), bk, bitem)
+            i = i + 1
+        }
+        return bounded
+    }
+    return value
+}
+
+fn js_bound_json_event(event JsVal, max_string_bytes int) JsVal {
+    var state = JsVal.of_object()
+    state.set_str("truncated", JsVal.of_bool(false))
+    var bounded = js_bound_value(event, max_string_bytes, state.share(), 0)
+    if bounded.tag() == TAG_OBJECT && js_gp(state, "truncated").tag() == TAG_BOOL && js_gp(state, "truncated").as_bool() {
+        bounded.set_str("truncated", JsVal.of_bool(true))
+    }
+    return bounded
+}
+
+fn js_is_json_scalar(val JsVal) bool {
+    var t = val.tag()
+    return t != TAG_ARRAY && t != TAG_OBJECT && t != TAG_FUNC
+}
+
+/// Serialize a JSON object safely including own literal `"__proto__"` keys.
+pub fn js_safe_stringify(val JsVal) Str {
+    var t = val.tag()
+    if t == TAG_OBJECT {
+        var keys = val.own_enumerable_string_keys()
+        var has_proto = false
+        var i = 0
+        while i < keys.len() {
+            if keys.get(i) == "__proto__" {
+                has_proto = true
+                break
+            }
+            i = i + 1
+        }
+        var s = "{"
+        var first = true
+        i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var v = js_gp(val.share(), k.clone())
+            var vt = v.tag()
+            if vt == TAG_UNDEFINED || vt == TAG_FUNC {
+                i = i + 1
+                continue
+            }
+            if !first {
+                s = s + ","
+            }
+            first = false
+            s = s + js_json_stringify(JsVal.of_str(k)) + ":" + js_safe_stringify(v)
+            i = i + 1
+        }
+        var _hp = has_proto
+        return s + "}"
+    }
+    if t == TAG_ARRAY {
+        var s2 = "["
+        var n = val.arr_len()
+        var j = 0
+        while j < n {
+            if j > 0 {
+                s2 = s2 + ","
+            }
+            var item = val.arr_get(j)
+            var it = item.tag()
+            if it == TAG_UNDEFINED || it == TAG_FUNC {
+                s2 = s2 + "null"
+            } else {
+                s2 = s2 + js_safe_stringify(item)
+            }
+            j = j + 1
+        }
+        return s2 + "]"
+    }
+    if t == TAG_NAN || t == TAG_POS_INF || t == TAG_NEG_INF {
+        return "null"
+    }
+    return js_json_stringify(val)
+}
+
+/// Serialize one projected payload under both per-string and whole-line byte caps.
+pub fn bound_json_line(event JsVal, max_string_bytes int, max_event_bytes int) Str {
+    var limit = max_event_bytes - LINE_TERMINATOR_BYTES
+    var bounded = js_bound_json_event(event, max_string_bytes)
+    var line = js_safe_stringify(bounded.share())
+    if utf8_byte_length(line) <= limit {
+        return line
+    }
+    var scalars = JsVal.of_object()
+    var keys = bounded.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var v = js_gp(bounded.share(), k.clone())
+        if js_is_json_scalar(v.share()) {
+            js_set_own_data(scalars.share(), k, v)
+        }
+        i = i + 1
+    }
+    scalars.set_str("truncated", JsVal.of_bool(true))
+    var short = js_safe_stringify(scalars)
+    if utf8_byte_length(short) <= limit {
+        return short
+    }
+    var minimal = JsVal.of_object()
+    minimal.set_str("type", js_gp(bounded, "type"))
+    minimal.set_str("truncated", JsVal.of_bool(true))
+    return js_safe_stringify(minimal)
+}
+
+/// Convenience wrapper with upstream default caps (`MAX_STRING_BYTES`, `MAX_EVENT_BYTES`).
+pub fn bound_json_line_default(event JsVal) Str {
+    return bound_json_line(event, MAX_STRING_BYTES, MAX_EVENT_BYTES)
+}
+
+/// Detect whether a JSON token stream contains a number literal overflowing IEEE 754 f64.
+fn js_has_non_finite_number_literal(raw Str) bool {
+    var units = str_to_utf16(raw)
+    var n = units.len()
+    var i = 0
+    var in_str = false
+    while i < n {
+        var c = units.get(i)
+        if in_str {
+            if c == 92 {
+                i = i + 2
+                continue
+            }
+            if c == 34 {
+                in_str = false
+            }
+            i = i + 1
+            continue
+        }
+        if c == 34 {
+            in_str = true
+            i = i + 1
+            continue
+        }
+        if (c >= 48 && c <= 57) || c == 45 {
+            var start = i
+            if c == 45 { i = i + 1 }
+            var int_digits = 0
+            var lead_zero = true
+            while i < n && units.get(i) >= 48 && units.get(i) <= 57 {
+                if units.get(i) != 48 { lead_zero = false }
+                if !lead_zero { int_digits = int_digits + 1 }
+                i = i + 1
+            }
+            if i < n && units.get(i) == 46 {
+                i = i + 1
+                while i < n && units.get(i) >= 48 && units.get(i) <= 57 {
+                    i = i + 1
+                }
+            }
+            var has_exp = false
+            var exp_neg = false
+            var exp_val = 0
+            var exp_overflow = false
+            if i < n && (units.get(i) == 101 || units.get(i) == 69) {
+                has_exp = true
+                i = i + 1
+                if i < n && (units.get(i) == 43 || units.get(i) == 45) {
+                    exp_neg = (units.get(i) == 45)
+                    i = i + 1
+                }
+                while i < n && units.get(i) >= 48 && units.get(i) <= 57 {
+                    var d = units.get(i) - 48
+                    if exp_val < 100000 {
+                        exp_val = exp_val * 10 + d
+                    } else {
+                        exp_overflow = true
+                    }
+                    i = i + 1
+                }
+            }
+            if !has_exp && int_digits > 309 {
+                return true
+            }
+            if has_exp && !exp_neg && (exp_overflow || (!lead_zero && int_digits + exp_val > 310)) {
+                return true
+            }
+            var _st = start
+            continue
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn js_tree_has_non_finite(val JsVal) bool {
+    var t = val.tag()
+    if t == TAG_NAN || t == TAG_POS_INF || t == TAG_NEG_INF {
+        return true
+    }
+    if t == TAG_FLOAT {
+        var x = val.as_f64()
+        var diff = x - x
+        if diff != 0.0d {
+            return true
+        }
+        return false
+    }
+    if t == TAG_ARRAY {
+        var n = val.arr_len()
+        var i = 0
+        while i < n {
+            if js_tree_has_non_finite(val.arr_get(i)) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+    if t == TAG_OBJECT {
+        var keys = val.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            if js_tree_has_non_finite(js_gp(val.share(), keys.get(i).clone())) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+    return false
+}
+
+fn parse_arguments(raw Str) JsVal {
+    if raw == "" {
+        return JsVal.of_object()
+    }
+    if js_has_non_finite_number_literal(raw.clone()) {
+        return JsVal.of_str(raw)
+    }
+    var threw = false
+    var parsed = JsVal.of_undefined()
+    try {
+        parsed = js_json_parse(raw.clone())
+    } catch m {
+        threw = true
+        var _e = take_thrown_val(m)
+    }
+    if threw {
+        return JsVal.of_str(raw)
+    }
+    if js_tree_has_non_finite(parsed.share()) {
+        return JsVal.of_str(raw)
+    }
+    return parsed
+}
+
+fn result_text(blocks JsVal) Str {
+    if blocks.tag() != TAG_ARRAY {
+        return ""
+    }
+    var out = ""
+    var n = blocks.arr_len()
+    var i = 0
+    while i < n {
+        var b = blocks.arr_get(i)
+        var bt = js_gp(b.share(), "type")
+        var bx = js_gp(b, "text")
+        if bt.tag() == TAG_STR && bt.as_str() == "text" && bx.tag() == TAG_STR {
+            out = out + bx.as_str()
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn stream_usage(stream JsVal) JsVal {
+    var chunk = last_assistant_stream_chunk(stream, "usage")
+    if is_nullable(chunk) {
+        return JsVal.of_undefined()
+    }
+    return js_gp(chunk, "usage")
+}
+
+fn js_sum_opt_num(a JsVal, b JsVal) JsVal {
+    if a.tag() == TAG_UNDEFINED || b.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    if a.tag() == TAG_INT && b.tag() == TAG_INT {
+        return JsVal.of_int(a.as_int() + b.as_int())
+    }
+    return JsVal.of_float(a.as_f64() + b.as_f64())
+}
+
+fn js_set_if_defined(obj JsVal, key Str, val JsVal) void {
+    if val.tag() != TAG_UNDEFINED {
+        obj.set_str(key, val)
+    }
+}
+
+fn add_usage(state JsVal, next JsVal) JsVal {
+    var out = JsVal.of_object()
+    var prev_u = js_gp(state.share(), "usage")
+    var prev_c = js_gp(state, "complete")
+    var comp = prev_c.tag() == TAG_BOOL && prev_c.as_bool()
+    if next.tag() == TAG_UNDEFINED {
+        out.set_str("usage", prev_u)
+        out.set_str("complete", JsVal.of_bool(false))
+        return out
+    }
+    if prev_u.tag() == TAG_UNDEFINED {
+        out.set_str("usage", next)
+        out.set_str("complete", JsVal.of_bool(comp))
+        return out
+    }
+    var merged = JsVal.of_object()
+    merged.set_str("inputTokens", js_sum_opt_num(js_gp(prev_u.share(), "inputTokens"), js_gp(next.share(), "inputTokens")))
+    merged.set_str("outputTokens", js_sum_opt_num(js_gp(prev_u.share(), "outputTokens"), js_gp(next.share(), "outputTokens")))
+    js_set_if_defined(merged.share(), "totalTokens", js_sum_opt_num(js_gp(prev_u.share(), "totalTokens"), js_gp(next.share(), "totalTokens")))
+    js_set_if_defined(merged.share(), "cacheReadTokens", js_sum_opt_num(js_gp(prev_u.share(), "cacheReadTokens"), js_gp(next.share(), "cacheReadTokens")))
+    js_set_if_defined(merged.share(), "cacheWriteTokens", js_sum_opt_num(js_gp(prev_u.share(), "cacheWriteTokens"), js_gp(next.share(), "cacheWriteTokens")))
+    js_set_if_defined(merged.share(), "reasoningTokens", js_sum_opt_num(js_gp(prev_u, "reasoningTokens"), js_gp(next, "reasoningTokens")))
+    out.set_str("usage", merged)
+    out.set_str("complete", JsVal.of_bool(comp))
+    return out
+}
+
+fn new_usage_state() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("usage", JsVal.of_undefined())
+    st.set_str("complete", JsVal.of_bool(true))
+    return st
+}
+
+fn js_emit(st JsVal, event JsVal) void {
+    var sink = js_gp(st.share(), "sink")
+    var msb = js_gp(st, "maxStringBytes").as_int()
+    js_write_sink(sink, bound_json_line(event, msb, MAX_EVENT_BYTES) + "\n")
+}
+
+fn js_on_session_event(st JsVal, session JsVal, event JsVal) void {
+    var agent = js_gp(st.share(), "agent")
+    var agent_sess = js_gp(agent, "session")
+    if !session.same_ref(agent_sess) {
+        return
+    }
+    var et_v = js_gp(event.share(), "type")
+    if et_v.tag() != TAG_STR {
+        return
+    }
+    var et = et_v.as_str()
+    var data = js_gp(event.share(), "data")
+    if et == "turn/start" {
+        var ev1 = JsVal.of_object()
+        ev1.set_str("type", JsVal.of_str("status"))
+        ev1.set_str("phase", JsVal.of_str("turn_start"))
+        ev1.set_str("turn", js_gp(data, "turn"))
+        js_emit(st, ev1)
+        return
+    }
+    if et == "step/start" {
+        var ev2 = JsVal.of_object()
+        ev2.set_str("type", JsVal.of_str("status"))
+        ev2.set_str("phase", JsVal.of_str("step_start"))
+        ev2.set_str("turn", js_gp(data.share(), "turn"))
+        ev2.set_str("step", js_gp(data, "step"))
+        js_emit(st, ev2)
+        return
+    }
+    if et == "assistant/attempt" {
+        var next_st = add_usage(js_gp(st.share(), "stepUsage"), stream_usage(js_gp(data, "stream")))
+        st.set_str("stepUsage", next_st)
+        return
+    }
+    if et == "assistant/message" {
+        var u = js_gp(data.share(), "usage")
+        if u.tag() == TAG_UNDEFINED {
+            u = stream_usage(js_gp(data.share(), "stream"))
+        }
+        st.set_str("stepUsage", add_usage(js_gp(st.share(), "stepUsage"), u))
+        var msg = js_gp(data, "message")
+        var content = js_gp(msg, "content")
+        if content.tag() == TAG_ARRAY {
+            var n = content.arr_len()
+            var i = 0
+            while i < n {
+                var blk = content.arr_get(i)
+                var bt = js_gp(blk.share(), "type")
+                if bt.tag() == TAG_STR {
+                    var bts = bt.as_str()
+                    if bts == "reasoning" {
+                        var ev3 = JsVal.of_object()
+                        ev3.set_str("type", JsVal.of_str("thinking"))
+                        ev3.set_str("text", js_gp(blk, "text"))
+                        js_emit(st.share(), ev3)
+                    } else if bts == "text" {
+                        var ev4 = JsVal.of_object()
+                        ev4.set_str("type", JsVal.of_str("text"))
+                        ev4.set_str("text", js_gp(blk, "text"))
+                        js_emit(st.share(), ev4)
+                    }
+                }
+                i = i + 1
+            }
+        }
+        return
+    }
+    if et == "step/end" {
+        var su = js_gp(st.share(), "stepUsage")
+        var usage = js_gp(su.share(), "usage")
+        var comp_v = js_gp(su, "complete")
+        var complete = comp_v.tag() == TAG_BOOL && comp_v.as_bool()
+        st.set_str("stepUsage", new_usage_state())
+        var ev5 = JsVal.of_object()
+        ev5.set_str("type", JsVal.of_str("status"))
+        ev5.set_str("phase", JsVal.of_str("step_end"))
+        ev5.set_str("turn", js_gp(data.share(), "turn"))
+        ev5.set_str("step", js_gp(data, "step"))
+        if complete && usage.tag() != TAG_UNDEFINED {
+            ev5.set_str("usage", usage)
+        }
+        js_emit(st, ev5)
+        return
+    }
+    if et == "turn/end" {
+        var ev6 = JsVal.of_object()
+        ev6.set_str("type", JsVal.of_str("status"))
+        ev6.set_str("phase", JsVal.of_str("turn_end"))
+        ev6.set_str("turn", js_gp(data.share(), "turn"))
+        ev6.set_str("reason", js_gp(data, "reason"))
+        js_emit(st, ev6)
+        return
+    }
+    if et == "tool/call" {
+        var raw_args = js_gp(data.share(), "arguments")
+        var raw_s = ""
+        if raw_args.tag() == TAG_STR {
+            raw_s = raw_args.as_str()
+        }
+        var ev7 = JsVal.of_object()
+        ev7.set_str("type", JsVal.of_str("tool_call"))
+        ev7.set_str("callId", js_gp(data.share(), "callId"))
+        ev7.set_str("tool", js_gp(data, "name"))
+        ev7.set_str("input", parse_arguments(raw_s))
+        js_emit(st, ev7)
+        return
+    }
+    if et == "tool/result" {
+        var op_v = js_gp(event, "surfaceOp")
+        if op_v.tag() != TAG_STR || op_v.as_str() != "append" {
+            return
+        }
+        var rmsg = js_gp(data.share(), "message")
+        var is_err_v = js_gp(rmsg.share(), "isError")
+        var status = "completed"
+        if is_err_v.tag() == TAG_BOOL && is_err_v.as_bool() {
+            status = "error"
+        }
+        var ev8 = JsVal.of_object()
+        ev8.set_str("type", JsVal.of_str("tool_result"))
+        ev8.set_str("callId", js_gp(rmsg.share(), "toolCallId"))
+        ev8.set_str("status", JsVal.of_str(status))
+        ev8.set_str("result", JsVal.of_str(result_text(js_gp(rmsg, "content"))))
+        var err_v = js_gp(data, "error")
+        if err_v.tag() != TAG_UNDEFINED {
+            ev8.set_str("error", err_v)
+        }
+        js_emit(st, ev8)
+        return
+    }
+}
+
+type JsonStreamCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .op == "on_event" {
+            var sess = JsVal.of_undefined()
+            var ev = JsVal.of_undefined()
+            if args.len() > 0 { sess = args.get(0).share() }
+            if args.len() > 1 { ev = args.get(1).share() }
+            js_on_session_event(.st.share(), sess, ev)
+            return JsVal.of_undefined()
+        }
+        if .op == "finish" {
+            var disp = js_gp(.st.share(), "disposed")
+            if disp.tag() == TAG_BOOL && disp.as_bool() {
+                return JsVal.of_undefined()
+            }
+            var text = JsVal.of_str("")
+            if args.len() > 0 { text = args.get(0).share() }
+            var reason = JsVal.of_null()
+            if args.len() > 1 && args.get(1).tag() != TAG_UNDEFINED {
+                reason = args.get(1).share()
+            }
+            var agent = js_gp(.st.share(), "agent")
+            var fin = JsVal.of_object()
+            fin.set_str("type", JsVal.of_str("final"))
+            fin.set_str("sessionId", js_gp(agent, "id"))
+            fin.set_str("reason", reason)
+            fin.set_str("text", text)
+            var sink = js_gp(.st.share(), "sink")
+            // The final answer is the lossless terminal contract, so it is not truncated.
+            js_write_sink(sink, js_json_stringify(fin) + "\n")
+            return JsVal.of_undefined()
+        }
+        if .op == "dispose" {
+            .st.set_str("disposed", JsVal.of_bool(true))
+            var stop = js_gp(.st.share(), "stopSession")
+            if stop.tag() == TAG_FUNC {
+                var _s = js_call_0(stop, JsVal.of_undefined())
+            }
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = JsonStreamCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn js_mk_cb(name Str, op Str, st JsVal) JsVal {
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), JsonStreamCb { op: op, st: st })
+}
+
+/// Project one Agent's run as newline-delimited JSON on `sink`.
+pub fn project_json_run(ctx Context, agent JsVal, sink JsVal, options JsVal) JsVal {
+    var msb = MAX_STRING_BYTES
+    var cwd_s = get_runner_cwd()
+    if !is_nullable(options) && options.tag() == TAG_OBJECT {
+        var opt_msb = js_gp(options.share(), "maxStringBytes")
+        if opt_msb.tag() == TAG_INT {
+            msb = opt_msb.as_int()
+        }
+        var opt_cwd = js_gp(options, "cwd")
+        if opt_cwd.tag() == TAG_STR {
+            cwd_s = opt_cwd.as_str()
+        }
+    }
+    var st = JsVal.of_object()
+    st.set_str("agent", agent.share())
+    st.set_str("sink", sink.share())
+    st.set_str("maxStringBytes", JsVal.of_int(msb))
+    st.set_str("disposed", JsVal.of_bool(false))
+    st.set_str("stepUsage", new_usage_state())
+    st.set_str("stopSession", JsVal.of_undefined())
+
+    var open = JsVal.of_object()
+    open.set_str("type", JsVal.of_str("session"))
+    open.set_str("sessionId", js_gp(agent, "id"))
+    open.set_str("cwd", JsVal.of_str(cwd_s))
+    js_emit(st.share(), open)
+
+    var ctx_js = ctx.js_val.share()
+    var on_fn = js_gp(ctx_js.share(), "on")
+    var cb = js_mk_cb("onSessionEvent", "on_event", st.share())
+    var stop = js_call_2(on_fn, ctx_js, JsVal.of_str("session/event"), cb)
+    st.set_str("stopSession", stop)
+
+    var handle = JsVal.of_object()
+    handle.set_str("finish", js_mk_cb("finish", "finish", st.share()))
+    handle.set_str("dispose", js_mk_cb("dispose", "dispose", st))
+    return handle
+}

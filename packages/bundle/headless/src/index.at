@@ -1,0 +1,1158 @@
+// Pure Auto `@deepseek-ai/dsh-headless` mirrored from
+// `packages/bundle/headless/src/index.ts`
+// (blob bc98d7ae6b77fd2588509daadceb75d164ad22e4) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_boolean
+use schemastery.index.schema_const
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use schemastery.index.schema_union
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use brand.index.brand_string
+use util_crypto.index.random_uuid
+use dsh_timeout.index.sym_dispose
+use dsh_llm.index.create_user_message
+use dsh_agent.index.install_model_selection
+use dsh_user_approval.index.approval_policies
+use dsh_user_approval.index.set_approval_policy
+use runner_internals.internals as runner_internals_fn
+
+pub use json_stream.MAX_EVENT_BYTES
+pub use json_stream.MAX_STRING_BYTES
+pub use json_stream.bound_json_line
+pub use json_stream.bound_json_line_default
+pub use json_stream.project_json_run
+pub use json_stream.truncate_utf8
+pub use json_stream.utf8_byte_length
+pub use startup.HEADLESS_STARTUP_SERVICE
+pub use startup.STARTUP_PLUGIN_NAME
+pub use startup.apply_startup
+pub use startup.headless_startup_plugin
+pub use startup.json_requested
+pub use startup.startup_inject
+pub use runner_internals.configure_runner_internals
+pub use runner_internals.get_runner_cwd
+pub use runner_internals.internals as runner_internals
+pub use runner_internals.reset_internals as reset_runner_internals
+pub use runner_internals.set_runner_cwd
+pub use startup_internals.internals as startup_internals
+pub use startup_internals.reset_internals as reset_startup_internals
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Stable Cordis plugin name.
+pub const PLUGIN_NAME Str = "headless-runner"
+
+/// Core services required before the one-shot turn can start.
+pub fn headless_inject() JsVal {
+    var inj = JsVal.of_array()
+    inj.arr_push(JsVal.of_str("agentDefaultModel"))
+    inj.arr_push(JsVal.of_str("agents"))
+    inj.arr_push(JsVal.of_str("sessions"))
+    return inj
+}
+
+/// Plugin config schema for `headless-runner`.
+pub fn headless_config_schema() Schema {
+    var props = JsVal.of_object()
+    props.set_str("task", schema_string().raw)
+    props.set_str("sessionId", schema_string().raw)
+    props.set_str("json", schema_boolean().raw)
+    props.set_str("permissionMode", schema_string().raw)
+    var ap_list = List<JsVal>.new()
+    var pols = approval_policies()
+    var i = 0
+    while i < pols.arr_len() {
+        var sc = schema_const(pols.arr_get(i))
+        ap_list.push(sc.raw)
+        i = i + 1
+    }
+    props.set_str("approvalPolicy", schema_union(ap_list).raw)
+    return schema_object(props)
+}
+
+fn hl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn hl_gp_sym(obj JsVal, sym JsSymbol) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.sym(sym), obj)
+}
+
+fn hl_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn hl_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn hl_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn hl_write_sink(sink JsVal, chunk Str) void {
+    var w = hl_gp(sink.share(), "write")
+    if w.tag() == TAG_FUNC {
+        var _w = hl_call_1(w, sink, JsVal.of_str(chunk))
+    }
+}
+
+fn hl_trim(s Str) Str {
+    var u = str_to_utf16(s)
+    var n = u.len()
+    var lo = 0
+    while lo < n {
+        var c = u.get(lo)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 || c == 160 || c == 65279 {
+            lo = lo + 1
+        } else {
+            break
+        }
+    }
+    var hi = n
+    while hi > lo {
+        var c2 = u.get(hi - 1)
+        if c2 == 32 || c2 == 9 || c2 == 10 || c2 == 13 || c2 == 11 || c2 == 12 || c2 == 160 || c2 == 65279 {
+            hi = hi - 1
+        } else {
+            break
+        }
+    }
+    if lo == 0 && hi == n {
+        return s
+    }
+    var out = ""
+    var i = lo
+    while i < hi {
+        out = out + char.from_codepoint(u.get(i)).to(Str)
+        i = i + 1
+    }
+    return out
+}
+
+fn hl_ends_with_nl(s Str) bool {
+    var u = str_to_utf16(s)
+    if u.len() == 0 {
+        return false
+    }
+    return u.get(u.len() - 1) == 10
+}
+
+fn hl_make_error(msg Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("Error"))
+    e.set_str("message", JsVal.of_str(msg))
+    return e
+}
+
+fn hl_error_message(err JsVal) Str {
+    if err.tag() == TAG_OBJECT {
+        var m = hl_gp(err.share(), "message")
+        if m.tag() == TAG_STR {
+            return m.as_str()
+        }
+    }
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    return js_json_stringify(err)
+}
+
+fn hl_ctx_root_id_of(ctx_js JsVal) int {
+    var refl_js = hl_gp(ctx_js.share(), "reflect")
+    if is_nullable(refl_js) {
+        return 0
+    }
+    var rid_v = hl_gp(refl_js, "_root_id")
+    if rid_v.tag() == TAG_INT {
+        return rid_v.as_int()
+    }
+    return 0
+}
+
+fn hl_ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: hl_ctx_root_id_of(ctx_js)
+    }
+}
+
+fn hl_ctx_get(ctx_js JsVal, key Str) JsVal {
+    var gf = hl_gp(ctx_js.share(), "get")
+    if gf.tag() != TAG_FUNC {
+        return JsVal.of_undefined()
+    }
+    return hl_call_1(gf, ctx_js, JsVal.of_str(key))
+}
+
+fn hl_session_seq(session JsVal) int {
+    var sv = hl_gp(session.share(), "seq")
+    if sv.tag() == TAG_INT {
+        return sv.as_int()
+    }
+    var gs = hl_gp(session.share(), "getSeq")
+    if gs.tag() == TAG_FUNC {
+        var gv = hl_call_0(gs, session)
+        if gv.tag() == TAG_INT {
+            return gv.as_int()
+        }
+    }
+    return 0
+}
+
+fn hl_session_event_at(session JsVal, seq int) JsVal {
+    var ea = hl_gp(session.share(), "eventAt")
+    if ea.tag() != TAG_FUNC {
+        return JsVal.of_undefined()
+    }
+    return hl_call_1(ea, session, JsVal.of_int(seq))
+}
+
+fn hl_shallow_copy(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if is_nullable(src) || src.tag() != TAG_OBJECT {
+        return out
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), hl_gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn hl_arr_includes_str(arr JsVal, target Str) bool {
+    if arr.tag() != TAG_ARRAY {
+        return false
+    }
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var item = arr.arr_get(i)
+        if item.tag() == TAG_STR && item.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn hl_join_text_blocks(blocks JsVal) Str {
+    if blocks.tag() != TAG_ARRAY {
+        return ""
+    }
+    var out = ""
+    var n = blocks.arr_len()
+    var i = 0
+    while i < n {
+        var b = blocks.arr_get(i)
+        var bt = hl_gp(b.share(), "type")
+        var tx = hl_gp(b, "text")
+        if bt.tag() == TAG_STR && bt.as_str() == "text" && tx.tag() == TAG_STR {
+            out = out + tx.as_str()
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn hl_summarize(session JsVal, first_seq int) JsVal {
+    var started = false
+    var text = ""
+    var reason = JsVal.of_undefined()
+    var length = hl_session_seq(session.share())
+    var seq = first_seq
+    while seq < length {
+        var ev = hl_session_event_at(session.share(), seq)
+        if ev.tag() == TAG_UNDEFINED {
+            throw_plain_error("Error", "headless summary cannot read seq " + seq.to(Str) + " below captured length " + length.to(Str))
+            return JsVal.of_undefined()
+        }
+        var et_v = hl_gp(ev.share(), "type")
+        if et_v.tag() == TAG_STR {
+            var et = et_v.as_str()
+            if et == "turn/start" {
+                started = true
+                reason = JsVal.of_undefined()
+                seq = seq + 1
+                continue
+            }
+            if started {
+                var data = hl_gp(ev, "data")
+                if et == "assistant/message" {
+                    var msg = hl_gp(data, "message")
+                    var joined = hl_join_text_blocks(hl_gp(msg, "content"))
+                    if joined != "" {
+                        text = joined
+                    }
+                } else if et == "turn/end" {
+                    reason = hl_gp(data, "reason")
+                }
+            }
+        }
+        seq = seq + 1
+    }
+    var out = JsVal.of_object()
+    out.set_str("text", JsVal.of_str(text))
+    out.set_str("reason", reason)
+    return out
+}
+
+fn hl_live_events(session JsVal) JsVal {
+    var arr = JsVal.of_array()
+    var length = hl_session_seq(session.share())
+    var seq = 0
+    while seq < length {
+        var ev = hl_session_event_at(session.share(), seq)
+        if ev.tag() == TAG_UNDEFINED {
+            throw_plain_error("Error", "headless adoption cannot read seq " + seq.to(Str) + " below captured length " + length.to(Str))
+            return arr
+        }
+        arr.arr_push(ev)
+        seq = seq + 1
+    }
+    return arr
+}
+
+fn hl_current_preset(header JsVal, events JsVal, session_id Str) JsVal {
+    var preset = hl_gp(header, "agentPreset")
+    var n = events.arr_len()
+    var i = 0
+    while i < n {
+        var ev = events.arr_get(i)
+        var et = hl_gp(ev.share(), "type")
+        if et.tag() == TAG_STR && et.as_str() == "agent-preset/selected" {
+            var data = hl_gp(ev, "data")
+            var sel = hl_gp(data, "agentPreset")
+            if sel.tag() != TAG_STR || sel.as_str() == "" {
+                throw_plain_error("Error", "session \"" + session_id + "\" records a malformed agent-preset/selected event and cannot be adopted")
+                return JsVal.of_undefined()
+            }
+            preset = sel
+        }
+        i = i + 1
+    }
+    return preset
+}
+
+fn hl_assert_adoptable(header JsVal, events JsVal, session_id Str, cwd Str) void {
+    var preset = hl_current_preset(header.share(), events, session_id.clone())
+    if preset.tag() != TAG_UNDEFINED {
+        var ps = ""
+        if preset.tag() == TAG_STR { ps = preset.as_str() }
+        throw_plain_error("Error", "session \"" + session_id + "\" runs under agent preset \"" + ps + "\", which the one-shot runner does not compose")
+        return
+    }
+    var origin = hl_gp(header.share(), "origin")
+    if origin.tag() == TAG_STR && origin.as_str() == "subagent" {
+        throw_plain_error("Error", "session \"" + session_id + "\" is a subagent session and cannot be driven directly")
+        return
+    }
+    var hcwd = hl_gp(header, "cwd")
+    if hcwd.tag() == TAG_UNDEFINED {
+        throw_plain_error("Error", "session \"" + session_id + "\" recorded no working directory, so it cannot be adopted")
+        return
+    }
+    if hcwd.tag() != TAG_STR || hcwd.as_str() != cwd {
+        var hs = ""
+        if hcwd.tag() == TAG_STR { hs = hcwd.as_str() }
+        throw_plain_error("Error", "session \"" + session_id + "\" was recorded in \"" + hs + "\", not \"" + cwd + "\"")
+        return
+    }
+}
+
+fn hl_fail(io JsVal, error JsVal, json bool) void {
+    var message = hl_error_message(error)
+    if json {
+        var ev = JsVal.of_object()
+        ev.set_str("type", JsVal.of_str("error"))
+        ev.set_str("message", JsVal.of_str(message.clone()))
+        hl_write_sink(hl_gp(io.share(), "stdout"), bound_json_line_default(ev) + "\n")
+    }
+    hl_write_sink(hl_gp(io.share(), "stderr"), "dsh: " + message + "\n")
+    var exit_fn = hl_gp(io, "exit")
+    if exit_fn.tag() == TAG_FUNC {
+        var _e = hl_call_1(exit_fn, JsVal.of_undefined(), JsVal.of_int(1))
+    }
+}
+
+fn hl_close_reasoning(rst JsVal) void {
+    var open_v = hl_gp(rst.share(), "open")
+    if open_v.tag() != TAG_BOOL || !open_v.as_bool() {
+        return
+    }
+    var ewn = hl_gp(rst.share(), "endsWithNewline")
+    if ewn.tag() != TAG_BOOL || !ewn.as_bool() {
+        hl_write_sink(hl_gp(rst.share(), "stderr"), "\n")
+    }
+    rst.set_str("open", JsVal.of_bool(false))
+    rst.set_str("endsWithNewline", JsVal.of_bool(true))
+}
+
+fn hl_on_stream_frame(rst JsVal, payload JsVal) void {
+    var agent = hl_gp(rst.share(), "agent")
+    var subject = hl_gp(payload.share(), "agent")
+    if !subject.same_ref(agent) {
+        return
+    }
+    var frame = hl_gp(payload, "frame")
+    var ft_v = hl_gp(frame.share(), "type")
+    if ft_v.tag() != TAG_STR {
+        return
+    }
+    var ft = ft_v.as_str()
+    if ft == "start" || ft == "end" {
+        hl_close_reasoning(rst)
+        return
+    }
+    var chunk = hl_gp(frame, "chunk")
+    var ct_v = hl_gp(chunk.share(), "type")
+    if ct_v.tag() != TAG_STR {
+        return
+    }
+    var ct = ct_v.as_str()
+    if ct == "reasoning-delta" {
+        var tv = hl_gp(chunk, "text")
+        if tv.tag() != TAG_STR || tv.as_str() == "" {
+            return
+        }
+        var txt = tv.as_str()
+        var open_v = hl_gp(rst.share(), "open")
+        if open_v.tag() != TAG_BOOL || !open_v.as_bool() {
+            hl_write_sink(hl_gp(rst.share(), "stderr"), "dsh: reasoning:\n")
+            rst.set_str("open", JsVal.of_bool(true))
+        }
+        hl_write_sink(hl_gp(rst.share(), "stderr"), txt.clone())
+        rst.set_str("endsWithNewline", JsVal.of_bool(hl_ends_with_nl(txt)))
+        return
+    }
+    if ct == "block-start" {
+        var bt = hl_gp(chunk, "blockType")
+        if bt.tag() != TAG_STR || bt.as_str() != "reasoning" {
+            hl_close_reasoning(rst)
+        }
+        return
+    }
+    if ct == "block-end" {
+        var blk = hl_gp(chunk, "block")
+        var bbt = hl_gp(blk, "type")
+        if bbt.tag() != TAG_STR || bbt.as_str() != "reasoning" {
+            hl_close_reasoning(rst)
+        }
+        return
+    }
+    if ct == "usage" {
+        return
+    }
+    if ct == "text-delta" || ct == "tool-call-delta" || ct == "finish" {
+        hl_close_reasoning(rst)
+        return
+    }
+}
+
+fn hl_is_session_not_found(err JsVal) bool {
+    if err.tag() != TAG_OBJECT {
+        return false
+    }
+    var nm = hl_gp(err.share(), "name")
+    var cd = hl_gp(err, "code")
+    return nm.tag() == TAG_STR && nm.as_str() == "SessionQueryError" && cd.tag() == TAG_STR && cd.as_str() == "SESSION_QUERY_SESSION_NOT_FOUND"
+}
+
+fn hl_dispose_resource(res JsVal) void {
+    if is_nullable(res) {
+        return
+    }
+    var df = hl_gp_sym(res.share(), sym_dispose())
+    if df.tag() == TAG_FUNC {
+        var _d = hl_call_0(df, res)
+    }
+}
+
+fn hl_run_cleanup(st JsVal) void {
+    var s1 = hl_gp(st.share(), "stopErrors")
+    if s1.tag() == TAG_FUNC { var _d1 = hl_call_0(s1, JsVal.of_undefined()) }
+    var s2 = hl_gp(st.share(), "stopTerminals")
+    if s2.tag() == TAG_FUNC { var _d2 = hl_call_0(s2, JsVal.of_undefined()) }
+    var proj = hl_gp(st.share(), "projection")
+    if proj.tag() == TAG_OBJECT {
+        var pd = hl_gp(proj.share(), "dispose")
+        if pd.tag() == TAG_FUNC { var _d3 = hl_call_0(pd, proj) }
+    }
+}
+
+fn hl_stop_reasoning(st JsVal) void {
+    var sr = hl_gp(st.share(), "stopReasoning")
+    if sr.tag() == TAG_FUNC {
+        var _r = hl_call_0(sr, JsVal.of_undefined())
+        st.set_str("stopReasoning", JsVal.of_undefined())
+    }
+}
+
+fn hl_make_cb(name Str, op Str, st JsVal) JsVal {
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), HeadlessCb { op: op, st: st })
+}
+
+fn hl_after_agent(st JsVal, agent JsVal) JsVal {
+    st.set_str("agent", agent.share())
+    var cfg = hl_gp(st.share(), "config")
+    var sid_v = hl_gp(cfg.share(), "sessionId")
+    var cwd_s = hl_gp(st.share(), "cwd").as_str()
+    var session_id = hl_gp(st.share(), "sessionId").as_str()
+    var io = hl_gp(st.share(), "io")
+    var ctx_js = hl_gp(st.share(), "ctx")
+
+    // Re-check after whenIdle for resumed sessions.
+    var threw = false
+    var thrown = JsVal.of_undefined()
+    if sid_v.tag() != TAG_UNDEFINED {
+        try {
+            var sess0 = hl_gp(agent.share(), "session")
+            hl_assert_adoptable(hl_gp(sess0.share(), "header"), hl_live_events(sess0), session_id, cwd_s)
+        } catch m {
+            threw = true
+            thrown = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(thrown)
+        }
+    }
+    var perm_mode = hl_gp(st.share(), "permissionMode")
+    var permissions = hl_gp(st.share(), "permissions")
+    if perm_mode.tag() == TAG_STR && !is_nullable(permissions) {
+        var set_fn = hl_gp(permissions.share(), "set")
+        if set_fn.tag() == TAG_FUNC {
+            var _sp = hl_call_2(set_fn, permissions, hl_gp(agent.share(), "session"), perm_mode)
+        }
+    }
+    var approval_pol = hl_gp(st.share(), "approvalPolicy")
+    var approval = hl_gp(st.share(), "approval")
+    if approval_pol.tag() == TAG_STR {
+        var sess1 = hl_gp(agent.share(), "session")
+        var cur_ovr = JsVal.of_undefined()
+        if !is_nullable(approval) {
+            var ov_fn = hl_gp(approval.share(), "overrideOf")
+            if ov_fn.tag() == TAG_FUNC {
+                cur_ovr = hl_call_1(ov_fn, approval, sess1.share())
+            }
+        }
+        if cur_ovr.tag() != TAG_STR || cur_ovr.as_str() != approval_pol.as_str() {
+            set_approval_policy(sess1, approval_pol.as_str())
+        }
+    }
+    var sess = hl_gp(agent.share(), "session")
+    st.set_str("firstSeq", JsVal.of_int(hl_session_seq(sess)))
+
+    var json_flag = hl_gp(cfg, "json")
+    var is_json = json_flag.tag() == TAG_BOOL && json_flag.as_bool()
+    var proj = JsVal.of_undefined()
+    if is_json {
+        var opts = JsVal.of_object()
+        opts.set_str("cwd", JsVal.of_str(cwd_s))
+        proj = project_json_run(hl_ctx_of_js(ctx_js.share()), agent.share(), hl_gp(io.share(), "stdout"), opts)
+        st.set_str("projection", proj.share())
+    } else {
+        var rst = JsVal.of_object()
+        rst.set_str("agent", agent.share())
+        rst.set_str("stderr", hl_gp(io, "stderr"))
+        rst.set_str("open", JsVal.of_bool(false))
+        rst.set_str("endsWithNewline", JsVal.of_bool(true))
+        var stop_raw = hl_call_2(hl_gp(ctx_js.share(), "on"), ctx_js.share(), JsVal.of_str("agent/assistant-stream"), hl_make_cb("onStream", "on_stream", rst.share()))
+        rst.set_str("dispose", stop_raw)
+        st.set_str("stopReasoning", hl_make_cb("stopReasoning", "stop_reasoning", rst))
+    }
+
+    st.set_str("failure", JsVal.of_undefined())
+    var on_fn = hl_gp(ctx_js.share(), "on")
+    st.set_str("stopErrors", hl_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("agent/error"), hl_make_cb("onAgentError", "on_agent_error", st.share())))
+    st.set_str("stopTerminals", hl_call_2(on_fn, ctx_js.share(), JsVal.of_str("session/event"), hl_make_cb("onTerminal", "on_terminal", st.share())))
+
+    var task_s = hl_gp(st.share(), "task").as_str()
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(task_s))
+    var content = JsVal.of_array()
+    content.arr_push(blk)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("user"))
+    var msg_in = JsVal.of_object()
+    msg_in.set_str("content", content)
+    msg_in.set_str("source", src)
+    var user_msg = create_user_message(msg_in)
+
+    var threw2 = false
+    var thrown2 = JsVal.of_undefined()
+    try {
+        var _fu = hl_call_1(hl_gp(agent.share(), "followup"), agent.share(), user_msg)
+    } catch m2 {
+        threw2 = true
+        thrown2 = take_thrown_val(m2)
+    }
+    if threw2 {
+        hl_stop_reasoning(st.share())
+        hl_run_cleanup(st)
+        return promise_reject(thrown2)
+    }
+    return hl_wait_idle_loop(st)
+}
+
+fn hl_wait_idle_loop(st JsVal) JsVal {
+    var agent = hl_gp(st.share(), "agent")
+    var wi = hl_call_0(hl_gp(agent.share(), "whenIdle"), agent)
+    return promise_then(promise_resolve(wi), hl_make_cb("afterIdle", "after_idle", st.share()), hl_make_cb("idleErr", "idle_err", st))
+}
+
+fn hl_finish_after_idle(st JsVal) JsVal {
+    hl_stop_reasoning(st.share())
+    var sessions = hl_gp(st.share(), "sessions")
+    var agent = hl_gp(st.share(), "agent")
+    var fl = hl_call_1(hl_gp(sessions.share(), "flush"), sessions, hl_gp(agent, "session"))
+    return promise_then(promise_resolve(fl), hl_make_cb("afterFlush", "after_flush", st.share()), hl_make_cb("idleErr", "idle_err", st))
+}
+
+fn hl_do_after_flush(st JsVal) JsVal {
+    var fail_obj = hl_gp(st.share(), "failure")
+    if fail_obj.tag() == TAG_OBJECT {
+        var err = hl_gp(fail_obj, "error")
+        hl_run_cleanup(st)
+        return promise_reject(err)
+    }
+    var agent = hl_gp(st.share(), "agent")
+    var sess = hl_gp(agent, "session")
+    var first_seq = hl_gp(st.share(), "firstSeq").as_int()
+    var outcome = JsVal.of_undefined()
+    var threw = false
+    var thrown = JsVal.of_undefined()
+    try {
+        outcome = hl_summarize(sess, first_seq)
+    } catch m {
+        threw = true
+        thrown = take_thrown_val(m)
+    }
+    if threw {
+        hl_run_cleanup(st)
+        return promise_reject(thrown)
+    }
+    var text = hl_gp(outcome.share(), "text").as_str()
+    var reason = hl_gp(outcome, "reason")
+    var proj = hl_gp(st.share(), "projection")
+    var io = hl_gp(st.share(), "io")
+    if proj.tag() == TAG_OBJECT {
+        var fin_fn = hl_gp(proj.share(), "finish")
+        if fin_fn.tag() == TAG_FUNC {
+            var _f = hl_call_2(fin_fn, proj, JsVal.of_str(text), reason.share())
+        }
+    } else {
+        hl_write_sink(hl_gp(io.share(), "stdout"), text + "\n")
+    }
+    var ok = false
+    if reason.tag() == TAG_OBJECT {
+        var rk = hl_gp(reason.share(), "kind")
+        if rk.tag() == TAG_STR {
+            var rks = rk.as_str()
+            if rks == "error" {
+                var re = hl_gp(reason, "error")
+                var rc = hl_gp(re.share(), "code").as_str()
+                var rm = hl_gp(re, "message").as_str()
+                hl_write_sink(hl_gp(io.share(), "stderr"), "dsh: " + rc + ": " + rm + "\n")
+            } else if rks == "completed" {
+                ok = true
+            }
+        }
+    }
+    var exit_code = 1
+    if ok { exit_code = 0 }
+    var exit_fn = hl_gp(io, "exit")
+    hl_run_cleanup(st)
+    if exit_fn.tag() == TAG_FUNC {
+        var _ex = hl_call_1(exit_fn, JsVal.of_undefined(), JsVal.of_int(exit_code))
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn hl_step_after_loader(st JsVal) JsVal {
+    var ctx_js = hl_gp(st.share(), "ctx")
+    var cfg = hl_gp(st.share(), "config")
+    var agents = hl_ctx_get(ctx_js.share(), "agents")
+    var default_model = hl_ctx_get(ctx_js.share(), "agentDefaultModel")
+    var sessions = hl_ctx_get(ctx_js.share(), "sessions")
+    if is_nullable(agents) || is_nullable(default_model) || is_nullable(sessions) {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    st.set_str("agents", agents.share())
+    st.set_str("sessions", sessions.share())
+
+    var sid_v = hl_gp(cfg.share(), "sessionId")
+    if sid_v.tag() == TAG_STR && hl_trim(sid_v.as_str()) == "" {
+        return promise_reject(hl_make_error("headless-runner: sessionId must not be blank"))
+    }
+    var startup = hl_ctx_get(ctx_js.share(), "headlessStartup")
+    var perm_mode = hl_gp(startup.share(), "permissionMode")
+    if perm_mode.tag() == TAG_UNDEFINED {
+        perm_mode = hl_gp(cfg.share(), "permissionMode")
+    }
+    var approval_pol = hl_gp(startup.share(), "approvalPolicy")
+    if approval_pol.tag() == TAG_UNDEFINED {
+        approval_pol = hl_gp(cfg.share(), "approvalPolicy")
+    }
+    var approval = hl_ctx_get(ctx_js.share(), "approval")
+    var permissions = hl_ctx_get(ctx_js.share(), "permissionPresets")
+    st.set_str("permissionMode", perm_mode.share())
+    st.set_str("approvalPolicy", approval_pol.share())
+    st.set_str("approval", approval)
+    st.set_str("permissions", permissions.share())
+
+    if perm_mode.tag() != TAG_UNDEFINED {
+        if is_nullable(permissions) {
+            return promise_reject(hl_make_error("headless --permission-mode requires the permissionPresets service"))
+        }
+        var threw_p = false
+        var err_p = JsVal.of_undefined()
+        try {
+            var _rp = hl_call_1(hl_gp(permissions.share(), "resolve"), permissions, perm_mode)
+        } catch mp {
+            threw_p = true
+            err_p = take_thrown_val(mp)
+        }
+        if threw_p {
+            return promise_reject(err_p)
+        }
+    }
+    if approval_pol.tag() != TAG_UNDEFINED && is_nullable(approval) {
+        return promise_reject(hl_make_error("headless --approval-policy requires the approval service"))
+    }
+    var req_roots = hl_gp(startup, "additionalWritableRoots")
+    if req_roots.tag() == TAG_ARRAY && req_roots.arr_len() > 0 {
+        var policy = hl_ctx_get(ctx_js.share(), "sandboxPolicy")
+        var missing_root = is_nullable(policy)
+        if !missing_root {
+            var allowed = hl_gp(policy, "additionalWritableRoots")
+            var ri = 0
+            while ri < req_roots.arr_len() {
+                var rr = req_roots.arr_get(ri)
+                if rr.tag() != TAG_STR || !hl_arr_includes_str(allowed.share(), rr.as_str()) {
+                    missing_root = true
+                    break
+                }
+                ri = ri + 1
+            }
+        }
+        if missing_root {
+            return promise_reject(hl_make_error("headless --add-dir requires the sandbox-policy row to include headlessStartup.additionalWritableRoots; check the profile overlays"))
+        }
+    }
+
+    var task_v = hl_gp(cfg, "task")
+    var task_p = JsVal.of_undefined()
+    if task_v.tag() == TAG_UNDEFINED || (task_v.tag() == TAG_STR && task_v.as_str() == "-") {
+        var ri_obj = runner_internals_fn()
+        var rs_fn = hl_gp(ri_obj.share(), "readStdin")
+        task_p = promise_resolve(hl_call_0(rs_fn, ri_obj))
+    } else {
+        task_p = promise_resolve(task_v)
+    }
+    var sel = hl_call_0(hl_gp(default_model.share(), "currentSelection"), default_model)
+    st.set_str("selection", sel)
+    return promise_then(task_p, hl_make_cb("afterTask", "after_task", st), JsVal.of_undefined())
+}
+
+fn hl_step_after_task(st JsVal, task_val JsVal) JsVal {
+    var task_s = ""
+    if task_val.tag() == TAG_STR {
+        task_s = task_val.as_str()
+    }
+    if hl_trim(task_s.clone()) == "" {
+        return promise_reject(hl_make_error("a task is required, for example: dsh --profile headless \"run the tests\""))
+    }
+    st.set_str("task", JsVal.of_str(task_s))
+    var cfg = hl_gp(st.share(), "config")
+    var sid_v = hl_gp(cfg, "sessionId")
+    var sid = ""
+    if sid_v.tag() == TAG_STR {
+        sid = brand_string(sid_v.as_str())
+    } else {
+        sid = brand_string("session-" + random_uuid())
+    }
+    st.set_str("sessionId", JsVal.of_str(sid))
+
+    var ctx_js = hl_gp(st.share(), "ctx")
+    var fs = hl_ctx_get(ctx_js, "fs")
+    if is_nullable(fs) {
+        return hl_step_with_cwd(st, JsVal.of_str(get_runner_cwd()))
+    }
+    st.set_str("fs", fs.share())
+    var rp = hl_call_1(hl_gp(fs.share(), "resolve"), fs, JsVal.of_str("."))
+    return promise_then(promise_resolve(rp), hl_make_cb("afterFsResolve", "after_fs_resolve", st), JsVal.of_undefined())
+}
+
+fn hl_step_with_cwd(st JsVal, cwd_val JsVal) JsVal {
+    var cwd_s = cwd_val.as_str()
+    st.set_str("cwd", JsVal.of_str(cwd_s.clone()))
+    var cfg = hl_gp(st.share(), "config")
+    var sid_v = hl_gp(cfg, "sessionId")
+    var session_id = hl_gp(st.share(), "sessionId").as_str()
+    var agents = hl_gp(st.share(), "agents")
+    var sel = hl_gp(st.share(), "selection")
+    var agent_opts = hl_shallow_copy(sel)
+    var setup_cb = hl_make_cb("setup", "setup_agent", st.share())
+
+    if sid_v.tag() == TAG_UNDEFINED {
+        var meta = JsVal.of_object()
+        meta.set_str("cwd", JsVal.of_str(cwd_s))
+        var co = JsVal.of_object()
+        co.set_str("sessionId", JsVal.of_str(session_id))
+        co.set_str("meta", meta)
+        co.set_str("agentOptions", agent_opts)
+        co.set_str("setup", setup_cb)
+        var cp = hl_call_1(hl_gp(agents.share(), "create"), agents, co)
+        return promise_then(promise_resolve(cp), hl_make_cb("afterCreate", "after_create", st), JsVal.of_undefined())
+    }
+
+    // Resume path (`resolveAgent`)
+    var ctx_js = hl_gp(st.share(), "ctx")
+    if is_nullable(hl_ctx_get(ctx_js.share(), "sessionPersistence")) {
+        return promise_reject(hl_make_error("headless --session-id requires the sessionPersistence service; the Session would not survive this process"))
+    }
+    var query = hl_ctx_get(ctx_js, "sessionQuery")
+    if is_nullable(query) {
+        return promise_reject(hl_make_error("headless --session-id requires the sessionQuery service; dsh-base provides it"))
+    }
+    var live = hl_call_1(hl_gp(agents.share(), "get"), agents, JsVal.of_str(session_id.clone()))
+    if !is_nullable(live) {
+        var threw_l = false
+        var err_l = JsVal.of_undefined()
+        try {
+            var lsess = hl_gp(live, "session")
+            hl_assert_adoptable(hl_gp(lsess.share(), "header"), hl_live_events(lsess), session_id.clone(), cwd_s)
+        } catch ml {
+            threw_l = true
+            err_l = take_thrown_val(ml)
+        }
+        if threw_l {
+            return promise_reject(err_l)
+        }
+        return promise_reject(hl_make_error("session \"" + session_id + "\" is live in this process, so the one-shot runner cannot own an exclusive run interval"))
+    }
+    st.set_str("agentOptions", agent_opts)
+    st.set_str("setupCb", setup_cb)
+    var op = hl_call_1(hl_gp(query.share(), "observeSession"), query, JsVal.of_str(session_id))
+    return promise_then(promise_resolve(op), hl_make_cb("afterObserve", "after_observe", st.share()), hl_make_cb("queryErr", "query_err", st))
+}
+
+fn hl_wait_agent_idle_then_run(st JsVal, agent JsVal) JsVal {
+    var wi = hl_call_0(hl_gp(agent.share(), "whenIdle"), agent.share())
+    st.set_str("pendingAgent", agent)
+    return promise_then(promise_resolve(wi), hl_make_cb("afterFirstIdle", "after_first_idle", st), JsVal.of_undefined())
+}
+
+type HeadlessCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .op == "plugin_apply" {
+            if args.len() >= 2 {
+                apply(hl_ctx_of_js(args.get(0).share()), args.get(1).share())
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "after_loader" {
+            return hl_step_after_loader(.st)
+        }
+        if .op == "after_task" {
+            var tv = JsVal.of_undefined()
+            if args.len() > 0 { tv = args.get(0).share() }
+            return hl_step_after_task(.st, tv)
+        }
+        if .op == "after_fs_resolve" {
+            var resolved = JsVal.of_undefined()
+            if args.len() > 0 { resolved = args.get(0).share() }
+            var fs = hl_gp(.st.share(), "fs")
+            var pp = hl_call_1(hl_gp(fs.share(), "processPath"), fs, resolved)
+            return hl_step_with_cwd(.st, pp)
+        }
+        if .op == "setup_agent" {
+            var actx = JsVal.of_undefined()
+            var ag = JsVal.of_undefined()
+            if args.len() > 0 { actx = args.get(0).share() }
+            if args.len() > 1 { ag = args.get(1).share() }
+            var cfg = hl_gp(.st.share(), "config")
+            if hl_gp(cfg, "sessionId").tag() != TAG_UNDEFINED {
+                var model_svc = hl_gp(ag, "model")
+                var prev = hl_call_0(hl_gp(model_svc.share(), "current"), model_svc.share())
+                var sel = hl_gp(.st, "selection")
+                var conf = hl_shallow_copy(sel)
+                if hl_gp(conf.share(), "reasoningEffort").tag() == TAG_UNDEFINED && prev.tag() == TAG_OBJECT {
+                    var pp = hl_gp(prev.share(), "provider")
+                    var pm = hl_gp(prev.share(), "model")
+                    var pr = hl_gp(prev, "reasoningEffort")
+                    var cp = hl_gp(conf.share(), "provider")
+                    var cm = hl_gp(conf.share(), "model")
+                    var same_prov = pp.tag() == TAG_STR && cp.tag() == TAG_STR && pp.as_str() == cp.as_str()
+                    var same_mod = pm.tag() == TAG_STR && cm.tag() == TAG_STR && pm.as_str() == cm.as_str()
+                    if same_prov && same_mod && pr.tag() != TAG_UNDEFINED {
+                        conf.set_str("reasoningEffort", pr)
+                    }
+                }
+                var _sl = hl_call_1(hl_gp(model_svc.share(), "select"), model_svc, conf)
+            }
+            install_model_selection(hl_ctx_of_js(actx))
+            return JsVal.of_undefined()
+        }
+        if .op == "after_create" {
+            var handle = args.get(0).share()
+            return hl_wait_agent_idle_then_run(.st, hl_gp(handle, "agent"))
+        }
+        if .op == "after_observe" {
+            var obs = args.get(0).share()
+            var sid = hl_gp(.st.share(), "sessionId").as_str()
+            var cwd_s = hl_gp(.st.share(), "cwd").as_str()
+            var threw = false
+            var thrown = JsVal.of_undefined()
+            try {
+                hl_assert_adoptable(hl_gp(obs.share(), "header"), hl_gp(obs.share(), "events"), sid.clone(), cwd_s)
+            } catch m {
+                threw = true
+                thrown = take_thrown_val(m)
+            }
+            if threw {
+                hl_dispose_resource(obs)
+                if hl_is_session_not_found(thrown.share()) {
+                    return promise_reject(hl_make_error("session \"" + sid + "\" does not exist; omit --session-id to start a new Session"))
+                }
+                return promise_reject(thrown)
+            }
+            .st.set_str("obs", obs)
+            var agents = hl_gp(.st.share(), "agents")
+            var ro = JsVal.of_object()
+            ro.set_str("resumeSessionId", JsVal.of_str(sid))
+            ro.set_str("agentOptions", hl_gp(.st.share(), "agentOptions"))
+            ro.set_str("setup", hl_gp(.st.share(), "setupCb"))
+            var rp = hl_call_1(hl_gp(agents.share(), "resume"), agents, ro)
+            return promise_then(promise_resolve(rp), hl_make_cb("afterResume", "after_resume", .st.share()), hl_make_cb("resumeErr", "resume_err", .st))
+        }
+        if .op == "after_resume" {
+            var obs = hl_gp(.st.share(), "obs")
+            var handle = args.get(0).share()
+            var ag = hl_gp(handle, "agent")
+            var sid = hl_gp(.st.share(), "sessionId").as_str()
+            var cwd_s = hl_gp(.st.share(), "cwd").as_str()
+            var threw = false
+            var thrown = JsVal.of_undefined()
+            try {
+                var sess = hl_gp(ag.share(), "session")
+                hl_assert_adoptable(hl_gp(sess.share(), "header"), hl_live_events(sess), sid.clone(), cwd_s)
+            } catch m {
+                threw = true
+                thrown = take_thrown_val(m)
+            }
+            hl_dispose_resource(obs)
+            if threw {
+                if hl_is_session_not_found(thrown.share()) {
+                    return promise_reject(hl_make_error("session \"" + sid + "\" does not exist; omit --session-id to start a new Session"))
+                }
+                return promise_reject(thrown)
+            }
+            return hl_wait_agent_idle_then_run(.st, ag)
+        }
+        if .op == "resume_err" {
+            hl_dispose_resource(hl_gp(.st.share(), "obs"))
+            var err = args.get(0).share()
+            var sid = hl_gp(.st, "sessionId").as_str()
+            if hl_is_session_not_found(err.share()) {
+                return promise_reject(hl_make_error("session \"" + sid + "\" does not exist; omit --session-id to start a new Session"))
+            }
+            return promise_reject(err)
+        }
+        if .op == "query_err" {
+            var err2 = args.get(0).share()
+            var sid2 = hl_gp(.st, "sessionId").as_str()
+            if hl_is_session_not_found(err2.share()) {
+                return promise_reject(hl_make_error("session \"" + sid2 + "\" does not exist; omit --session-id to start a new Session"))
+            }
+            return promise_reject(err2)
+        }
+        if .op == "after_first_idle" {
+            var ag = hl_gp(.st.share(), "pendingAgent")
+            return hl_after_agent(.st, ag)
+        }
+        if .op == "on_stream" {
+            if args.len() > 0 {
+                hl_on_stream_frame(.st, args.get(0).share())
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "stop_reasoning" {
+            var df = hl_gp(.st.share(), "dispose")
+            if df.tag() == TAG_FUNC {
+                var _d = hl_call_0(df, JsVal.of_undefined())
+            }
+            hl_close_reasoning(.st)
+            return JsVal.of_undefined()
+        }
+        if .op == "on_agent_error" {
+            var payload = args.get(0).share()
+            var ag = hl_gp(.st.share(), "agent")
+            if hl_gp(payload.share(), "agent").same_ref(ag.share()) {
+                var f = JsVal.of_object()
+                f.set_str("error", hl_gp(payload, "error"))
+                f.set_str("atOffset", JsVal.of_int(hl_session_seq(hl_gp(ag, "session"))))
+                .st.set_str("failure", f)
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "on_terminal" {
+            var sess = args.get(0).share()
+            var ev = args.get(1).share()
+            var ag = hl_gp(.st.share(), "agent")
+            var ag_sess = hl_gp(ag, "session")
+            var fail_obj = hl_gp(.st.share(), "failure")
+            if sess.same_ref(ag_sess) && fail_obj.tag() == TAG_OBJECT {
+                var et = hl_gp(ev.share(), "type")
+                var es = hl_gp(ev, "seq")
+                var off = hl_gp(fail_obj, "atOffset")
+                if et.tag() == TAG_STR && et.as_str() == "turn/end" && es.tag() == TAG_INT && off.tag() == TAG_INT && es.as_int() >= off.as_int() {
+                    .st.set_str("failure", JsVal.of_undefined())
+                }
+            }
+            return JsVal.of_undefined()
+        }
+        if .op == "after_idle" {
+            var ag = hl_gp(.st.share(), "agent")
+            var idle_seq = hl_session_seq(hl_gp(ag.share(), "session"))
+            .st.set_str("idleSeq", JsVal.of_int(idle_seq))
+            var ctx_js = hl_gp(.st.share(), "ctx")
+            var subagents = hl_ctx_get(ctx_js, "subagents")
+            if is_nullable(subagents) {
+                var st_v = hl_gp(ag.share(), "status")
+                if st_v.tag() == TAG_STR && st_v.as_str() == "idle" && hl_session_seq(hl_gp(ag, "session")) == idle_seq {
+                    return hl_finish_after_idle(.st)
+                }
+                return hl_wait_idle_loop(.st)
+            }
+            var wp = hl_call_1(hl_gp(subagents.share(), "waitForTreeWork"), subagents, ag)
+            return promise_then(promise_resolve(wp), hl_make_cb("afterSub", "after_sub", .st.share()), hl_make_cb("idleErr", "idle_err", .st))
+        }
+        if .op == "after_sub" {
+            var had_work = false
+            if args.len() > 0 && args.get(0).tag() == TAG_BOOL {
+                had_work = args.get(0).as_bool()
+            }
+            var ag = hl_gp(.st.share(), "agent")
+            var idle_seq = hl_gp(.st.share(), "idleSeq").as_int()
+            var st_v = hl_gp(ag.share(), "status")
+            if !had_work && st_v.tag() == TAG_STR && st_v.as_str() == "idle" && hl_session_seq(hl_gp(ag, "session")) == idle_seq {
+                return hl_finish_after_idle(.st)
+            }
+            return hl_wait_idle_loop(.st)
+        }
+        if .op == "after_flush" {
+            return hl_do_after_flush(.st)
+        }
+        if .op == "idle_err" {
+            var err3 = args.get(0).share()
+            hl_stop_reasoning(.st.share())
+            hl_run_cleanup(.st)
+            return promise_reject(err3)
+        }
+        if .op == "catch_run" {
+            var err4 = args.get(0).share()
+            var io = hl_gp(.st.share(), "io")
+            var cfg = hl_gp(.st, "config")
+            var json_v = hl_gp(cfg, "json")
+            hl_fail(io, err4, json_v.tag() == TAG_BOOL && json_v.as_bool())
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = HeadlessCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Mount the one-shot direct driver.
+pub fn apply(ctx Context, config JsVal) void {
+    var ctx_js = ctx.js_val.share()
+    var exit_fn = hl_ctx_get(ctx_js.share(), "appExit")
+    if is_nullable(exit_fn) {
+        throw_plain_error("Error", "headless-runner: the launcher must provide ctx.appExit before the tree mounts")
+        return
+    }
+    var ri = runner_internals_fn()
+    var io = JsVal.of_object()
+    io.set_str("stdout", hl_gp(ri.share(), "stdout"))
+    io.set_str("stderr", hl_gp(ri, "stderr"))
+    io.set_str("exit", exit_fn)
+
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("config", config)
+    st.set_str("io", io)
+    st.set_str("stopReasoning", JsVal.of_undefined())
+    st.set_str("stopErrors", JsVal.of_undefined())
+    st.set_str("stopTerminals", JsVal.of_undefined())
+    st.set_str("projection", JsVal.of_undefined())
+
+    var loader = hl_ctx_get(ctx_js, "loader")
+    var boot_p = promise_resolve(JsVal.of_undefined())
+    if !is_nullable(loader) {
+        var af = hl_gp(loader.share(), "await")
+        if af.tag() == TAG_FUNC {
+            boot_p = promise_resolve(hl_call_0(af, loader))
+        }
+    }
+    var run_p = promise_then(boot_p, hl_make_cb("afterLoader", "after_loader", st.share()), JsVal.of_undefined())
+    var _c = promise_then(run_p, JsVal.of_undefined(), hl_make_cb("catchRun", "catch_run", st))
+}
+
+/// Cordis plugin record for `@deepseek-ai/dsh-headless`.
+pub fn headless_runner_plugin() JsVal {
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str(PLUGIN_NAME))
+    p.set_str("inject", headless_inject())
+    p.set_str("Config", headless_config_schema().raw)
+    p.set_str("apply", hl_make_cb("apply", "plugin_apply", JsVal.of_object()))
+    return p
+}

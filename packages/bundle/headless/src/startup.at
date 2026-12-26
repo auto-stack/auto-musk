@@ -1,0 +1,653 @@
+// Pure Auto `@deepseek-ai/dsh-headless/startup` mirrored from
+// `packages/bundle/headless/src/startup.ts`
+// (blob 1283d537fcfe99e3572951a63153ad4eb67cf1cd) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Per Design 014 §3.1, the CLI argument parser is implemented in pure Auto
+// compatible with `cmdline.index.parse_cmdline(ctx, program)` without depending
+// on Node `commander`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use cmdline.index.parse_cmdline
+use dsh_user_approval.index.approval_policies
+use json_stream.bound_json_line_default
+use startup_internals.internals
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Stable Cordis plugin name.
+pub const STARTUP_PLUGIN_NAME Str = "headless-startup"
+
+/// Service provided by this plugin and injected by the one-shot runner.
+pub const HEADLESS_STARTUP_SERVICE Str = "headlessStartup"
+
+/// Services required before the task can be resolved.
+pub fn startup_inject() JsVal {
+    var inj = JsVal.of_array()
+    inj.arr_push(JsVal.of_str("cmdlineArgs"))
+    return inj
+}
+
+fn st_ctx_root_id_of(ctx_js JsVal) int {
+    var refl_js = st_gp(ctx_js.share(), "reflect")
+    if is_nullable(refl_js) {
+        return 0
+    }
+    var rid_v = st_gp(refl_js, "_root_id")
+    if rid_v.tag() == TAG_INT {
+        return rid_v.as_int()
+    }
+    return 0
+}
+
+fn st_ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: st_ctx_root_id_of(ctx_js)
+    }
+}
+
+fn st_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn st_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn st_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn st_trim(s Str) Str {
+    var u = str_to_utf16(s)
+    var n = u.len()
+    var lo = 0
+    while lo < n {
+        var c = u.get(lo)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 || c == 160 || c == 65279 {
+            lo = lo + 1
+        } else {
+            break
+        }
+    }
+    var hi = n
+    while hi > lo {
+        var c2 = u.get(hi - 1)
+        if c2 == 32 || c2 == 9 || c2 == 10 || c2 == 13 || c2 == 11 || c2 == 12 || c2 == 160 || c2 == 65279 {
+            hi = hi - 1
+        } else {
+            break
+        }
+    }
+    if lo == 0 && hi == n {
+        return s
+    }
+    var out = ""
+    var i = lo
+    while i < hi {
+        out = out + char.from_codepoint(u.get(i)).to(Str)
+        i = i + 1
+    }
+    return out
+}
+
+fn st_has_nul(s Str) bool {
+    var u = str_to_utf16(s)
+    var i = 0
+    while i < u.len() {
+        if u.get(i) == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn st_is_absolute(path Str) bool {
+    var u = str_to_utf16(path)
+    var n = u.len()
+    if n == 0 {
+        return false
+    }
+    var c0 = u.get(0)
+    // POSIX root '/' or Windows root '\'
+    if c0 == 47 || c0 == 92 {
+        return true
+    }
+    // Windows drive path e.g. C:\ or C:/
+    if n >= 3 && ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) && u.get(1) == 58 {
+        var c2 = u.get(2)
+        if c2 == 92 || c2 == 47 {
+            return true
+        }
+    }
+    return false
+}
+
+fn st_starts_with(s Str, prefix Str) bool {
+    var su = str_to_utf16(s)
+    var pu = str_to_utf16(prefix)
+    if pu.len() > su.len() {
+        return false
+    }
+    var i = 0
+    while i < pu.len() {
+        if su.get(i) != pu.get(i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn st_strip_error_prefix(msg Str) Str {
+    if st_starts_with(msg.clone(), "error: ") {
+        return msg.slice(7, msg.len()).to(Str)
+    }
+    return msg
+}
+
+fn st_make_commander_error(exit_code int, code Str, msg Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("CommanderError"))
+    e.set_str("code", JsVal.of_str(code))
+    e.set_str("exitCode", JsVal.of_int(exit_code))
+    e.set_str("message", JsVal.of_str(msg))
+    return e
+}
+
+fn st_arr_contains_str(arr JsVal, target Str) bool {
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var item = arr.arr_get(i)
+        if item.tag() == TAG_STR && item.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn st_dedupe_str_array(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = arr.arr_len()
+    var i = 0
+    while i < n {
+        var item = arr.arr_get(i)
+        if item.tag() == TAG_STR {
+            var s = item.as_str()
+            if !st_arr_contains_str(out.share(), s.clone()) {
+                out.arr_push(JsVal.of_str(s))
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn st_help_text() Str {
+    var s = "Usage: dsh --profile headless [options] [task...]\n\n"
+    s = s + "Answer one task and exit; the answer goes to stdout and diagnostics to stderr.\n\n"
+    s = s + "Arguments:\n"
+    s = s + "  task                       the task text; multiple words are joined by spaces, and `-` reads stdin\n\n"
+    s = s + "Options:\n"
+    s = s + "  --json                     write newline-delimited run events to stdout instead of the final message\n"
+    s = s + "  --session-id <id>          adopt the persisted Session with this id; an unknown id is an error\n"
+    s = s + "  --permission-mode <preset> select a configured permission preset for this task, including on resume\n"
+    s = s + "  --approval-policy <policy> set approval behavior after selecting the permission preset (choices: \"ask\", \"never\")\n"
+    s = s + "  --add-dir <path>           allow an additional physical absolute directory under workspace-write (repeatable)\n"
+    s = s + "  -h, --help                 show this help\n\n"
+    s = s + "Examples:\n"
+    s = s + "  dsh --profile headless \"run the tests\"          answer one task and exit\n"
+    s = s + "  echo \"run the tests\" | dsh --profile headless   read the task from stdin\n"
+    s = s + "  dsh --profile headless --json \"run the tests\"   emit machine-readable run events\n"
+    s = s + "  dsh --profile headless --session-id session-… \"continue\"   resume an existing Session\n"
+    s = s + "  dsh --profile headless --permission-mode workspace-write --add-dir /repo/.git \"commit the fix\"\n"
+    s = s + "                                                        grant shared Git metadata for this task\n"
+    return s
+}
+
+/// Whether the raw invocation asks for the machine-readable stream.
+pub fn json_requested(argv JsVal) bool {
+    if argv.tag() != TAG_ARRAY {
+        return false
+    }
+    var n = argv.arr_len()
+    var i = 0
+    while i < n {
+        var v = argv.arr_get(i)
+        if v.tag() == TAG_STR {
+            var a = v.as_str()
+            if a == "--" {
+                return false
+            }
+            if a == "--json" {
+                return true
+            }
+            if a == "--session-id" || a == "--permission-mode" || a == "--approval-policy" || a == "--add-dir" {
+                i = i + 1
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn st_split_eq(s Str) JsVal {
+    var u = str_to_utf16(s)
+    var n = u.len()
+    var i = 0
+    while i < n {
+        if u.get(i) == 61 {
+            var res = JsVal.of_object()
+            res.set_str("flag", JsVal.of_str(s.slice(0, i).to(Str)))
+            res.set_str("value", JsVal.of_str(s.slice(i + 1, n).to(Str)))
+            return res
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn st_call_prog_error(prog JsVal, msg Str, code Str) void {
+    var err_fn = st_gp(prog.share(), "error")
+    var eopts = JsVal.of_object()
+    eopts.set_str("code", JsVal.of_str(code))
+    var a = List<JsVal>.new()
+    a.push(JsVal.of_str(msg))
+    a.push(eopts.move)
+    var _r = proxy_apply(err_fn, prog, a)
+}
+
+fn st_write_out(prog JsVal, text Str) void {
+    var oc = st_gp(prog.share(), "_outputCfg")
+    if oc.tag() == TAG_OBJECT {
+        var wo = st_gp(oc.share(), "writeOut")
+        if wo.tag() == TAG_FUNC {
+            var _w = st_call_1(wo, oc, JsVal.of_str(text))
+            return
+        }
+    }
+    var si = internals()
+    var so = st_gp(si, "stdout")
+    var wf = st_gp(so.share(), "write")
+    if wf.tag() == TAG_FUNC {
+        var _w2 = st_call_1(wf, so, JsVal.of_str(text))
+    }
+}
+
+fn st_write_err(prog JsVal, text Str) void {
+    var oc = st_gp(prog.share(), "_outputCfg")
+    if oc.tag() == TAG_OBJECT {
+        var we = st_gp(oc.share(), "writeErr")
+        if we.tag() == TAG_FUNC {
+            var _w = st_call_1(we, oc, JsVal.of_str(text))
+            return
+        }
+    }
+}
+
+fn st_do_parse(prog JsVal, argv JsVal) void {
+    var opts = JsVal.of_object()
+    var pos_args = JsVal.of_array()
+    var policies = approval_policies()
+    var n = argv.arr_len()
+    var i = 0
+    var after_sep = false
+    while i < n {
+        var av = argv.arr_get(i)
+        var a = ""
+        if av.tag() == TAG_STR {
+            a = av.as_str()
+        }
+        if !after_sep && a == "--" {
+            after_sep = true
+            i = i + 1
+            continue
+        }
+        if !after_sep && (a == "-h" || a == "--help") {
+            st_write_out(prog.share(), st_help_text())
+            throw_js_val(st_make_commander_error(0, "commander.helpDisplayed", "(outputHelp)"))
+            return
+        }
+        if !after_sep && a == "--json" {
+            opts.set_str("json", JsVal.of_bool(true))
+            i = i + 1
+            continue
+        }
+        if !after_sep && (a == "--session-id" || a == "--permission-mode" || a == "--approval-policy" || a == "--add-dir") {
+            if i + 1 >= n {
+                st_call_prog_error(prog, "error: option '" + a + " <value>' argument missing", "commander.optionMissingArgument")
+                return
+            }
+            var val_s = argv.arr_get(i + 1).as_str()
+            i = i + 2
+            if a == "--session-id" {
+                opts.set_str("sessionId", JsVal.of_str(val_s))
+            } else if a == "--permission-mode" {
+                opts.set_str("permissionMode", JsVal.of_str(val_s))
+            } else if a == "--approval-policy" {
+                if !st_arr_contains_str(policies.share(), val_s.clone()) {
+                    st_call_prog_error(prog, "error: option '--approval-policy <policy>' argument '" + val_s + "' is invalid. Allowed choices are ask, never.", "commander.invalidArgument")
+                    return
+                }
+                opts.set_str("approvalPolicy", JsVal.of_str(val_s))
+            } else if a == "--add-dir" {
+                var dirs = st_gp(opts.share(), "addDir")
+                if dirs.tag() != TAG_ARRAY {
+                    dirs = JsVal.of_array()
+                }
+                dirs.arr_push(JsVal.of_str(val_s))
+                opts.set_str("addDir", dirs)
+            }
+            continue
+        }
+        if !after_sep && st_starts_with(a.clone(), "--") {
+            var sp = st_split_eq(a.clone())
+            if sp.tag() == TAG_OBJECT {
+                var fl = st_gp(sp.share(), "flag").as_str()
+                var fv = st_gp(sp, "value").as_str()
+                if fl == "--session-id" {
+                    opts.set_str("sessionId", JsVal.of_str(fv))
+                    i = i + 1
+                    continue
+                }
+                if fl == "--permission-mode" {
+                    opts.set_str("permissionMode", JsVal.of_str(fv))
+                    i = i + 1
+                    continue
+                }
+                if fl == "--approval-policy" {
+                    if !st_arr_contains_str(policies.share(), fv.clone()) {
+                        st_call_prog_error(prog, "error: option '--approval-policy <policy>' argument '" + fv + "' is invalid. Allowed choices are ask, never.", "commander.invalidArgument")
+                        return
+                    }
+                    opts.set_str("approvalPolicy", JsVal.of_str(fv))
+                    i = i + 1
+                    continue
+                }
+                if fl == "--add-dir" {
+                    var dirs2 = st_gp(opts.share(), "addDir")
+                    if dirs2.tag() != TAG_ARRAY {
+                        dirs2 = JsVal.of_array()
+                    }
+                    dirs2.arr_push(JsVal.of_str(fv))
+                    opts.set_str("addDir", dirs2)
+                    i = i + 1
+                    continue
+                }
+            }
+            st_call_prog_error(prog, "error: unknown option '" + a + "'", "commander.unknownOption")
+            return
+        }
+        if !after_sep && st_starts_with(a.clone(), "-") && a != "-" {
+            st_call_prog_error(prog, "error: unknown option '" + a + "'", "commander.unknownOption")
+            return
+        }
+        pos_args.arr_push(JsVal.of_str(a))
+        i = i + 1
+    }
+    prog.set_str("args", pos_args)
+    prog.set_str("_parsedOpts", opts)
+    var ah = st_gp(prog.share(), "_actionHandler")
+    if ah.tag() == TAG_FUNC {
+        var _r = st_call_0(ah, prog)
+    }
+}
+
+fn st_join_args(arr JsVal) Str {
+    var n = arr.arr_len()
+    var out = ""
+    var i = 0
+    while i < n {
+        if i > 0 { out = out + " " }
+        var v = arr.arr_get(i)
+        if v.tag() == TAG_STR {
+            out = out + v.as_str()
+        }
+        i = i + 1
+    }
+    return out
+}
+
+type StartupCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        if .op == "name" {
+            return JsVal.of_str("dsh --profile headless")
+        }
+        if .op == "opts" {
+            var po = st_gp(.st.share(), "_parsedOpts")
+            if po.tag() == TAG_OBJECT { return po }
+            return JsVal.of_object()
+        }
+        if .op == "configure_output" {
+            if args.len() > 0 {
+                .st.set_str("_outputCfg", args.get(0).share())
+            }
+            return .st.share()
+        }
+        if .op == "exit_override" {
+            return .st.share()
+        }
+        if .op == "default_error" {
+            var msg = ""
+            var code = "commander.error"
+            if args.len() > 0 && args.get(0).tag() == TAG_STR {
+                msg = args.get(0).as_str()
+            }
+            if args.len() > 1 && args.get(1).tag() == TAG_OBJECT {
+                var c = st_gp(args.get(1).share(), "code")
+                if c.tag() == TAG_STR { code = c.as_str() }
+            }
+            st_write_err(.st.share(), msg + "\n")
+            throw_js_val(st_make_commander_error(1, code, msg))
+            return JsVal.of_undefined()
+        }
+        if .op == "json_error" {
+            var msg2 = ""
+            var code2 = "commander.error"
+            if args.len() > 0 && args.get(0).tag() == TAG_STR {
+                msg2 = args.get(0).as_str()
+            }
+            if args.len() > 1 && args.get(1).tag() == TAG_OBJECT {
+                var c2 = st_gp(args.get(1).share(), "code")
+                if c2.tag() == TAG_STR { code2 = c2.as_str() }
+            }
+            var ev = JsVal.of_object()
+            ev.set_str("type", JsVal.of_str("error"))
+            ev.set_str("message", JsVal.of_str(st_strip_error_prefix(msg2.clone())))
+            var payload = bound_json_line_default(ev)
+            var si = internals()
+            var so = st_gp(si, "stdout")
+            var wf = st_gp(so.share(), "write")
+            if wf.tag() == TAG_FUNC {
+                var _w = st_call_1(wf, so, JsVal.of_str(payload + "\n"))
+            }
+            throw_js_val(st_make_commander_error(1, code2, msg2))
+            return JsVal.of_undefined()
+        }
+        if .op == "parse" {
+            var argv = JsVal.of_array()
+            if args.len() > 0 && args.get(0).tag() == TAG_ARRAY {
+                argv = args.get(0).share()
+            }
+            st_do_parse(.st.share(), argv)
+            return .st.share()
+        }
+        if .op == "action" {
+            var prog = st_gp(.st.share(), "program")
+            var ctx_js = st_gp(.st.share(), "ctx")
+            var pargs = st_gp(prog.share(), "args")
+            var plen = pargs.arr_len()
+            if plen > 1 && st_arr_contains_str(pargs.share(), "-") {
+                st_call_prog_error(prog, "error: `-` must be the only task argument", "commander.error")
+                return JsVal.of_undefined()
+            }
+            var joined = st_join_args(pargs)
+            if plen > 0 && st_trim(joined.clone()) == "" {
+                st_call_prog_error(prog, "error: a task is required, for example: dsh --profile headless \"run the tests\"", "commander.error")
+                return JsVal.of_undefined()
+            }
+            var task_val = JsVal.of_undefined()
+            if plen > 0 {
+                task_val = JsVal.of_str(joined)
+            }
+            if task_val.tag() == TAG_UNDEFINED {
+                var si2 = internals()
+                var tty_fn = st_gp(si2.share(), "stdinIsTty")
+                var is_tty = false
+                if tty_fn.tag() == TAG_FUNC {
+                    var tv = st_call_0(tty_fn, si2)
+                    if tv.tag() == TAG_BOOL {
+                        is_tty = tv.as_bool()
+                    }
+                }
+                if is_tty {
+                    st_call_prog_error(prog, "error: a task is required, for example: dsh --profile headless \"run the tests\"", "commander.error")
+                    return JsVal.of_undefined()
+                }
+            }
+            var opts = st_gp(prog.share(), "_parsedOpts")
+            var session_id = st_gp(opts.share(), "sessionId")
+            if session_id.tag() == TAG_STR && st_trim(session_id.as_str()) == "" {
+                st_call_prog_error(prog, "error: --session-id requires a non-empty session id", "commander.error")
+                return JsVal.of_undefined()
+            }
+            var perm_mode = st_gp(opts.share(), "permissionMode")
+            if perm_mode.tag() == TAG_STR && st_trim(perm_mode.as_str()) == "" {
+                st_call_prog_error(prog, "error: --permission-mode requires a non-empty preset name", "commander.error")
+                return JsVal.of_undefined()
+            }
+            var add_dirs = st_gp(opts.share(), "addDir")
+            if add_dirs.tag() == TAG_ARRAY {
+                var di = 0
+                while di < add_dirs.arr_len() {
+                    var dv = add_dirs.arr_get(di)
+                    if dv.tag() == TAG_STR {
+                        var ds = dv.as_str()
+                        if !st_is_absolute(ds.clone()) || st_has_nul(ds) {
+                            st_call_prog_error(prog, "error: --add-dir requires an absolute directory path in the execution environment", "commander.error")
+                            return JsVal.of_undefined()
+                        }
+                    }
+                    di = di + 1
+                }
+            }
+            var vals = JsVal.of_object()
+            vals.set_str("task", task_val)
+            vals.set_str("sessionId", session_id)
+            var json_v = st_gp(opts.share(), "json")
+            vals.set_str("json", JsVal.of_bool(json_v.tag() == TAG_BOOL && json_v.as_bool()))
+            if perm_mode.tag() == TAG_STR {
+                vals.set_str("permissionMode", JsVal.of_str(st_trim(perm_mode.as_str())))
+            }
+            var ap_v = st_gp(opts, "approvalPolicy")
+            if ap_v.tag() == TAG_STR {
+                vals.set_str("approvalPolicy", ap_v)
+            }
+            if add_dirs.tag() == TAG_ARRAY {
+                vals.set_str("additionalWritableRoots", st_dedupe_str_array(add_dirs))
+            }
+            var prov_fn = st_gp(ctx_js.share(), "provide")
+            var pa = List<JsVal>.new()
+            pa.push(JsVal.of_str(HEADLESS_STARTUP_SERVICE))
+            pa.push(vals.move)
+            var _pv = proxy_apply(prov_fn, ctx_js, pa)
+            return JsVal.of_undefined()
+        }
+        if .op == "plugin_apply" {
+            if args.len() > 0 {
+                var cjs = args.get(0).share()
+                var refl = st_gp(cjs.share(), "reflect")
+                var _ok = refl
+                apply_startup(st_ctx_of_js(cjs))
+            }
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StartupCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn st_mk_cb(name Str, op Str, st JsVal) JsVal {
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), StartupCb { op: op, st: st })
+}
+
+fn st_make_program() JsVal {
+    var prog = JsVal.of_object()
+    prog.set_str("commands", JsVal.of_array())
+    prog.set_str("args", JsVal.of_array())
+    prog.set_str("_parsedOpts", JsVal.of_object())
+    prog.set_str("name", st_mk_cb("name", "name", prog.share()))
+    prog.set_str("opts", st_mk_cb("opts", "opts", prog.share()))
+    prog.set_str("configureOutput", st_mk_cb("configureOutput", "configure_output", prog.share()))
+    prog.set_str("exitOverride", st_mk_cb("exitOverride", "exit_override", prog.share()))
+    prog.set_str("error", st_mk_cb("error", "default_error", prog.share()))
+    prog.set_str("parse", st_mk_cb("parse", "parse", prog.share()))
+    return prog
+}
+
+/// Parse and provide the one-shot task as an ordinary Cordis service.
+pub fn apply_startup(ctx Context) void {
+    var prog = st_make_program()
+    var ctx_js = ctx.js_val.share()
+    var get_fn = st_gp(ctx_js.share(), "get")
+    var cmdline_svc = st_call_1(get_fn, ctx_js.share(), JsVal.of_str("cmdlineArgs"))
+    var raw_argv = JsVal.of_array()
+    if !is_nullable(cmdline_svc) {
+        var argv_get = st_gp(cmdline_svc.share(), "get")
+        if argv_get.tag() == TAG_FUNC {
+            var rv = st_call_0(argv_get, cmdline_svc)
+            if rv.tag() == TAG_ARRAY {
+                raw_argv = rv
+            }
+        }
+    }
+    if json_requested(raw_argv) {
+        prog.set_str("error", st_mk_cb("error", "json_error", prog.share()))
+    }
+    var ast = JsVal.of_object()
+    ast.set_str("program", prog.share())
+    ast.set_str("ctx", ctx_js)
+    prog.set_str("_actionHandler", st_mk_cb("action", "action", ast))
+    parse_cmdline(ctx, prog)
+}
+
+/// Cordis plugin record for `@deepseek-ai/dsh-headless/startup`.
+pub fn headless_startup_plugin() JsVal {
+    var p = JsVal.of_object()
+    p.set_str("name", JsVal.of_str(STARTUP_PLUGIN_NAME))
+    p.set_str("inject", startup_inject())
+    p.set_str("apply", st_mk_cb("apply", "plugin_apply", JsVal.of_object()))
+    return p
+}

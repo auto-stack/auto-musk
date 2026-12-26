@@ -1,0 +1,100 @@
+// Pure Auto `@deepseek-ai/dsh-headless/runner-internals` mirrored from
+// `packages/bundle/headless/src/runner-internals.ts`
+// (blob 1411995cd5422de14654748c43c9b49613b656d9) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Process stdio and cwd are kept as pure-Auto injectable seams so tests and the
+// C2 native OS host can bind real streams without adding public package API.
+
+use cosmokit.index.JsVal
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.register_js_function
+
+const FN_REGULAR int = 0
+const TAG_STR int = 4
+
+var _ri_box List<JsVal> = List<JsVal>.new()
+var _ri_cwd_box List<Str> = List<Str>.new()
+
+type RunnerInternalsCb as JsCallable {
+    pub op Str
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        var _a = args
+        if .op == "noop_write" {
+            return JsVal.of_bool(true)
+        }
+        if .op == "read_stdin" {
+            return promise_resolve(JsVal.of_str(""))
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RunnerInternalsCb { op: .op.clone() }
+        return c
+    }
+}
+
+fn ri_mk_cb(name Str, op Str) JsVal {
+    return register_js_function(name, FN_REGULAR, false, JsVal.of_undefined(), RunnerInternalsCb { op: op })
+}
+
+fn ri_make_default_stream(name Str) JsVal {
+    var s = JsVal.of_object()
+    s.set_str("write", ri_mk_cb(name, "noop_write"))
+    return s
+}
+
+fn ri_build_default() JsVal {
+    var obj = JsVal.of_object()
+    obj.set_str("stdout", ri_make_default_stream("stdout.write"))
+    obj.set_str("stderr", ri_make_default_stream("stderr.write"))
+    obj.set_str("readStdin", ri_mk_cb("readStdin", "read_stdin"))
+    return obj
+}
+
+/// Process streams the runner reads and writes; tests and C2 host substitute captures.
+pub fn internals() JsVal {
+    if _ri_box.len() == 0 {
+        _ri_box.push(ri_build_default())
+    }
+    return _ri_box.get(0).share()
+}
+
+/// Reset runner internals back to the default pure-Auto seams.
+pub fn reset_internals() void {
+    _ri_box = List<JsVal>.new()
+    _ri_box.push(ri_build_default())
+    _ri_cwd_box = List<Str>.new()
+}
+
+/// Configure the process cwd fallback used when no `fs` service is mounted.
+pub fn set_runner_cwd(cwd Str) void {
+    _ri_cwd_box = List<Str>.new()
+    var c = cwd.clone()
+    _ri_cwd_box.push(c.move)
+}
+
+/// Read the configured process cwd fallback (defaults to `"."`).
+pub fn get_runner_cwd() Str {
+    if _ri_cwd_box.len() > 0 {
+        return _ri_cwd_box.get(0).clone()
+    }
+    return "."
+}
+
+/// Replace default stdout/stderr/readStdin on the shared internals object if given.
+pub fn configure_runner_internals(stdout JsVal, stderr JsVal, read_stdin JsVal) void {
+    var obj = internals()
+    if stdout.tag() != 0 {
+        obj.set_str("stdout", stdout)
+    }
+    if stderr.tag() != 0 {
+        obj.set_str("stderr", stderr)
+    }
+    if read_stdin.tag() != 0 {
+        obj.set_str("readStdin", read_stdin)
+    }
+}
