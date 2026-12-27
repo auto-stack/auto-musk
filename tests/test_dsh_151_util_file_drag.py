@@ -16,6 +16,19 @@ UPSTREAM = Path("D:/github/deepseek-harness")
 COMMIT = "9c2670d3bce5275e0d1610272958121af87787bb"
 
 
+ISO_ROOT_DIRS = ("upstream", "vendor", "packages", "tools")
+
+
+def _make_isolated_root(dest: Path) -> Path:
+    for rel in ISO_ROOT_DIRS:
+        shutil.copytree(
+            ROOT / rel,
+            dest / rel,
+            ignore=shutil.ignore_patterns("__pycache__", ".tmp-*", "target"),
+        )
+    return dest
+
+
 def _run_verify(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-B", str(VERIFY), *args],
@@ -55,12 +68,7 @@ class Plan151UtilFileDragTest(unittest.TestCase):
 
     def test_02_negative_tamper_rejected(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dsh-151-tamper-") as td:
-            tmp_root = Path(td) / "repo"
-            shutil.copytree(
-                ROOT,
-                tmp_root,
-                ignore=shutil.ignore_patterns(".git", ".tmp-*", "__pycache__", "target"),
-            )
+            tmp_root = _make_isolated_root(Path(td) / "repo")
             lock_p = tmp_root / "upstream" / "dsh.lock"
             lock_txt = lock_p.read_text(encoding="utf-8")
             tampered = lock_txt.replace(
@@ -122,12 +130,7 @@ class Plan151UtilFileDragTest(unittest.TestCase):
         def run_one(mut: tuple[str, str, str, str]) -> tuple[str, int, str]:
             name, rel, old, new = mut
             with tempfile.TemporaryDirectory(prefix=f"dsh-151-mut-{name}-") as td:
-                tmp_root = Path(td) / "repo"
-                shutil.copytree(
-                    ROOT,
-                    tmp_root,
-                    ignore=shutil.ignore_patterns(".git", ".tmp-*", "__pycache__", "target"),
-                )
+                tmp_root = _make_isolated_root(Path(td) / "repo")
                 target = tmp_root / rel
                 txt = target.read_text(encoding="utf-8")
                 self.assertEqual(txt.count(old), 1, f"anchor for {name} must be unique")
