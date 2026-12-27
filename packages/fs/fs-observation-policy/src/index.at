@@ -1,0 +1,223 @@
+// Pure Auto port of `@deepseek-ai/dsh-fs-observation-policy`
+// (`packages/fs/fs-observation-policy/src/index.ts`, blob a0bd5031c46e9cb22f630d82d9d6f606250c67f9)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use dsh_fs.index.fs_error_create
+
+pub const name Str = "fs-observation-policy"
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn op_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn op_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn op_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn op_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn op_owner(actor JsVal) JsVal {
+    if is_nullable(actor.share()) { return JsVal.of_undefined() }
+    var agent = op_gp(actor, "agent")
+    if is_nullable(agent.share()) { return JsVal.of_undefined() }
+    var sess = op_gp(agent, "session")
+    var t = sess.tag()
+    if t == TAG_OBJECT || t == TAG_FUNC {
+        return sess
+    }
+    return JsVal.of_undefined()
+}
+
+fn gate_find_entry(gate JsVal, owner JsVal) JsVal {
+    var owners = op_gp(gate, "owners")
+    var i = 0
+    while i < owners.arr_len() {
+        var entry = owners.arr_get(i)
+        if op_gp(entry.share(), "owner").same_ref(owner.share()) {
+            return entry
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn gate_get(gate JsVal, owner JsVal, target_key Str) JsVal {
+    var entry = gate_find_entry(gate, owner)
+    if is_nullable(entry.share()) {
+        return JsVal.of_undefined()
+    }
+    var by_target = op_gp(entry, "byTarget")
+    if !by_target.has_own(JsKey.str(target_key.clone())) {
+        return JsVal.of_undefined()
+    }
+    return op_gp(by_target, target_key)
+}
+
+fn gate_set(gate JsVal, owner JsVal, target_key Str, observation JsVal) void {
+    var entry = gate_find_entry(gate.share(), owner.share())
+    if is_nullable(entry.share()) {
+        var created = JsVal.of_object()
+        created.set_str("owner", owner)
+        created.set_str("byTarget", JsVal.of_object())
+        op_gp(gate, "owners").arr_push(created.share())
+        entry = created
+    }
+    op_gp(entry, "byTarget").set_str(target_key, observation)
+}
+
+fn gate_clear(gate JsVal) void {
+    gate.set_str("owners", JsVal.of_array())
+}
+
+fn gate_write_intent(gate JsVal, target JsVal, actor JsVal) JsVal {
+    var owner = op_owner(actor)
+    var prior = JsVal.of_undefined()
+    if !is_nullable(owner.share()) {
+        var tkey = op_str(op_gp(target, "targetKey"))
+        prior = gate_get(gate, owner, tkey)
+    }
+    var out = JsVal.of_object()
+    if !is_nullable(prior.share()) && op_str(op_gp(prior.share(), "kind")) == "present" {
+        out.set_str("kind", JsVal.of_str("replaceIfVersion"))
+        out.set_str("version", op_gp(prior, "version"))
+        return out
+    }
+    out.set_str("kind", JsVal.of_str("createIfAbsent"))
+    return out
+}
+
+fn gate_require_present(gate JsVal, target JsVal, actor JsVal, verb Str) JsVal {
+    var owner = op_owner(actor)
+    var display = op_str(op_gp(target.share(), "displayPath"))
+    var prior = JsVal.of_undefined()
+    if !is_nullable(owner.share()) {
+        var tkey = op_str(op_gp(target, "targetKey"))
+        prior = gate_get(gate, owner.share(), tkey)
+    }
+    if is_nullable(owner) || is_nullable(prior.share()) {
+        var msg = verb + " requires reading \"" + display + "\" first"
+        throw_js_val(fs_error_create(msg, "FS_NOT_OBSERVED", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    if op_str(op_gp(prior.share(), "kind")) == "absent" {
+        var msg2 = "cannot " + verb + " \"" + display + "\": not found"
+        throw_js_val(fs_error_create(msg2, "FS_NOT_FOUND", JsVal.of_undefined()))
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("version", op_gp(prior, "version"))
+    return out
+}
+
+fn gate_observe(gate JsVal, target JsVal, observation JsVal, actor JsVal) void {
+    var owner = op_owner(actor)
+    if !is_nullable(owner.share()) {
+        var tkey = op_str(op_gp(target, "targetKey"))
+        gate_set(gate, owner, tkey, observation)
+    }
+}
+
+fn op_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "effect_init" {
+        return op_mk_cb("effect_dispose", st)
+    }
+    if op == "effect_dispose" {
+        gate_clear(st)
+        return JsVal.of_undefined()
+    }
+    if op == "on_write" {
+        var call_st = JsVal.of_object()
+        call_st.set_str("gate", st)
+        call_st.set_str("target", op_arg(args, 0))
+        call_st.set_str("actor", op_arg(args, 1))
+        return promise_then(promise_resolve(JsVal.of_undefined()), op_mk_cb("write_th", call_st), JsVal.of_undefined())
+    }
+    if op == "write_th" {
+        return gate_write_intent(op_gp(st.share(), "gate"), op_gp(st.share(), "target"), op_gp(st, "actor"))
+    }
+    if op == "on_edit" {
+        var call_st = JsVal.of_object()
+        call_st.set_str("gate", st)
+        call_st.set_str("target", op_arg(args, 0))
+        call_st.set_str("actor", op_arg(args, 1))
+        return promise_then(promise_resolve(JsVal.of_undefined()), op_mk_cb("edit_th", call_st), JsVal.of_undefined())
+    }
+    if op == "edit_th" {
+        return gate_require_present(op_gp(st.share(), "gate"), op_gp(st.share(), "target"), op_gp(st, "actor"), "edit")
+    }
+    if op == "on_delete" {
+        var call_st = JsVal.of_object()
+        call_st.set_str("gate", st)
+        call_st.set_str("target", op_arg(args, 0))
+        call_st.set_str("actor", op_arg(args, 1))
+        return promise_then(promise_resolve(JsVal.of_undefined()), op_mk_cb("delete_th", call_st), JsVal.of_undefined())
+    }
+    if op == "delete_th" {
+        return gate_require_present(op_gp(st.share(), "gate"), op_gp(st.share(), "target"), op_gp(st, "actor"), "delete")
+    }
+    if op == "on_observed" {
+        gate_observe(st, op_arg(args, 0), op_arg(args, 1), op_arg(args, 2))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type OpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return op_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = OpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn op_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), OpCb { op: op, st: st })
+}
+
+/// Register the four `fs/*` observation-policy listeners on `ctx`.
+pub fn apply(ctx_js JsVal) void {
+    var gate = JsVal.of_object()
+    gate.set_str("owners", JsVal.of_array())
+
+    var eff_fn = op_gp(ctx_js.share(), "effect")
+    var _e = op_call_2(eff_fn, ctx_js.share(), op_mk_cb("effect_init", gate.share()), JsVal.of_str("fs-observation-policy observed-state teardown"))
+
+    var on_fn = op_gp(ctx_js.share(), "on")
+    var _l1 = op_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("fs/write-intent"), op_mk_cb("on_write", gate.share()))
+    var _l2 = op_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("fs/edit-intent"), op_mk_cb("on_edit", gate.share()))
+    var _l3 = op_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("fs/delete-intent"), op_mk_cb("on_delete", gate.share()))
+    var _l4 = op_call_2(on_fn, ctx_js, JsVal.of_str("fs/observed"), op_mk_cb("on_observed", gate))
+}
