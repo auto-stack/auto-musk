@@ -1,0 +1,167 @@
+// Pure Auto port of `@deepseek-ai/dsh-jobs-local/ring`
+// (`packages/jobs/jobs-local/src/ring.ts`, blob fb4bcb3c5b05f7afb34a3dbed838ea81ef1a35f4)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use dsh_output_retention.index.or_decode_utf8
+use dsh_output_retention.index.or_encode_utf8
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FLOAT int = 13
+
+fn rg_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rg_int(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(int) }
+    return 0
+}
+
+fn utf8_tail(text Str, max_bytes int) JsVal {
+    var raw = or_encode_utf8(text)
+    var rlen = raw.len()
+    var start = rlen - max_bytes
+    if start < 0 { start = 0 }
+    while start < rlen && (raw.get(start) & 0xc0) == 0x80 {
+        start = start + 1
+    }
+    var tail = List<int>.new()
+    var i = start
+    while i < rlen {
+        tail.push(raw.get(i))
+        i = i + 1
+    }
+    var tail_len = tail.len()
+    var decoded = or_decode_utf8(tail)
+    var out = JsVal.of_object()
+    out.set_str("text", JsVal.of_str(decoded))
+    out.set_str("bytes", JsVal.of_int(tail_len))
+    return out
+}
+
+fn shift_chunks(chunks JsVal) JsVal {
+    var next = JsVal.of_array()
+    var i = 1
+    var n = chunks.arr_len()
+    while i < n {
+        next.arr_push(chunks.arr_get(i))
+        i = i + 1
+    }
+    return next
+}
+
+/// Create a fresh bounded `OutputRing` state object.
+pub fn output_ring_create() JsVal {
+    var r = JsVal.of_object()
+    r.set_str("chunks", JsVal.of_array())
+    r.set_str("retainedBytes", JsVal.of_int(0))
+    r.set_str("total", JsVal.of_int(0))
+    r.set_str("earliest", JsVal.of_int(0))
+    return r
+}
+
+/// Drop retained head chunks until the ring fits `cap`.
+pub fn output_ring_trim(ring JsVal, cap int) void {
+    var chunks = rg_gp(ring.share(), "chunks")
+    var retained = rg_int(rg_gp(ring.share(), "retainedBytes"))
+    while retained > cap && chunks.arr_len() > 1 {
+        var dropped = chunks.arr_get(0)
+        retained = retained - rg_int(rg_gp(dropped, "bytes"))
+        chunks = shift_chunks(chunks)
+    }
+    ring.set_str("chunks", chunks.share())
+    ring.set_str("retainedBytes", JsVal.of_int(retained))
+
+    if chunks.arr_len() == 1 {
+        var single = chunks.arr_get(0)
+        var s_bytes = rg_int(rg_gp(single.share(), "bytes"))
+        if s_bytes > cap {
+            var tail = utf8_tail(rg_gp(single.share(), "text").as_str(), cap)
+            var t_bytes = rg_int(rg_gp(tail.share(), "bytes"))
+            var s_at = rg_int(rg_gp(single.share(), "at"))
+            single.set_str("at", JsVal.of_int(s_at + (s_bytes - t_bytes)))
+            single.set_str("text", rg_gp(tail, "text"))
+            single.set_str("bytes", JsVal.of_int(t_bytes))
+            single.set_str("gapBefore", JsVal.of_bool(true))
+            ring.set_str("retainedBytes", JsVal.of_int(t_bytes))
+        }
+    }
+
+    if chunks.arr_len() > 0 {
+        ring.set_str("earliest", rg_gp(chunks.arr_get(0), "at"))
+    } else {
+        ring.set_str("earliest", rg_gp(ring.share(), "total"))
+    }
+}
+
+/// Append one chunk and trim the head to `cap`. Returns false when empty.
+pub fn output_ring_append(ring JsVal, text Str, options JsVal, cap int) bool {
+    if text.len() == 0 {
+        return false
+    }
+    var bytes = or_encode_utf8(text.clone()).len()
+    var total = rg_int(rg_gp(ring.share(), "total"))
+    var retained = rg_int(rg_gp(ring.share(), "retainedBytes"))
+
+    var chunk = JsVal.of_object()
+    chunk.set_str("at", JsVal.of_int(total))
+    chunk.set_str("text", JsVal.of_str(text))
+    chunk.set_str("bytes", JsVal.of_int(bytes))
+    if !is_nullable(options.share()) {
+        var ch = rg_gp(options.share(), "channel")
+        if ch.tag() == TAG_STR {
+            chunk.set_str("channel", ch)
+        }
+        var gb = rg_gp(options, "gapBefore")
+        if gb.tag() == TAG_BOOL && gb.as_bool() {
+            chunk.set_str("gapBefore", JsVal.of_bool(true))
+        }
+    }
+    rg_gp(ring.share(), "chunks").arr_push(chunk)
+    ring.set_str("total", JsVal.of_int(total + bytes))
+    ring.set_str("retainedBytes", JsVal.of_int(retained + bytes))
+    output_ring_trim(ring, cap)
+    return true
+}
+
+/// Read retained chunks overlapping `[from, total)` as fresh wire chunks.
+pub fn output_ring_read_from(ring JsVal, from_off int) JsVal {
+    var chunks = rg_gp(ring.share(), "chunks")
+    var out = JsVal.of_array()
+    var i = 0
+    var n = chunks.arr_len()
+    while i < n {
+        var c = chunks.arr_get(i)
+        var c_at = rg_int(rg_gp(c.share(), "at"))
+        var c_bytes = rg_int(rg_gp(c.share(), "bytes"))
+        if c_at + c_bytes > from_off {
+            var copy = JsVal.of_object()
+            copy.set_str("at", JsVal.of_int(c_at))
+            copy.set_str("text", rg_gp(c.share(), "text"))
+            var ch = rg_gp(c.share(), "channel")
+            if ch.tag() == TAG_STR {
+                copy.set_str("channel", ch)
+            }
+            var gb = rg_gp(c, "gapBefore")
+            if gb.tag() == TAG_BOOL && gb.as_bool() {
+                copy.set_str("gapBefore", JsVal.of_bool(true))
+            }
+            out.arr_push(copy)
+        }
+        i = i + 1
+    }
+    var earliest = rg_int(rg_gp(ring.share(), "earliest"))
+    var res = JsVal.of_object()
+    res.set_str("chunks", out)
+    res.set_str("next", rg_gp(ring, "total"))
+    res.set_str("lossy", JsVal.of_bool(from_off < earliest))
+    return res
+}

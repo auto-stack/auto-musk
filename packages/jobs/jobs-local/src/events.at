@@ -1,0 +1,254 @@
+// Pure Auto port of `@deepseek-ai/dsh-jobs-local/events`
+// (`packages/jobs/jobs-local/src/events.ts`, blob 8c13e4dd9c9498ed08c2a6a61f833db7f6405319)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_scope.index.create_anonymous_entries
+use dsh_scope.index.scope_of
+
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn ev_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ev_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn ev_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ev_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ev_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ev_err_str(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_OBJECT {
+        var m = ev_gp(err.share(), "message")
+        var nm = ev_gp(err, "name")
+        if nm.tag() == TAG_STR && m.tag() == TAG_STR {
+            return nm.as_str() + ": " + m.as_str()
+        }
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    return "error"
+}
+
+fn ev_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "layer_is_empty" {
+        var ctrl = ev_gp(st.share(), "controllers")
+        var scoped = ev_gp(st, "scoped")
+        var c_empty = ev_call_0(ev_gp(ctrl.share(), "isEmpty"), ctrl)
+        var s_empty = ev_call_0(ev_gp(scoped.share(), "isEmpty"), scoped)
+        var cb = c_empty.tag() == TAG_BOOL && c_empty.as_bool()
+        var sb = s_empty.tag() == TAG_BOOL && s_empty.as_bool()
+        return JsVal.of_bool(cb && sb)
+    }
+    if op == "sub_layer_append" {
+        var layer = args.get(0).share()
+        var scoped = ev_gp(layer, "scoped")
+        return ev_call_1(ev_gp(scoped.share(), "append"), scoped, st)
+    }
+    if op == "sub_unscoped_effect" {
+        var hub = ev_gp(st.share(), "hub")
+        var list = ev_gp(hub, "unscoped")
+        var sub = ev_gp(st.share(), "sub")
+        list.arr_push(sub.share())
+        return ev_mk_cb("sub_unscoped_undo", st)
+    }
+    if op == "sub_unscoped_undo" {
+        var hub = ev_gp(st.share(), "hub")
+        var list = ev_gp(hub.share(), "unscoped")
+        var sub = ev_gp(st, "sub")
+        var i = 0
+        while i < list.arr_len() {
+            var cur = list.arr_get(i)
+            if cur.same_ref(sub.share()) {
+                var next = JsVal.of_array()
+                var k = 0
+                while k < list.arr_len() {
+                    if k != i {
+                        next.arr_push(list.arr_get(k))
+                    }
+                    k = k + 1
+                }
+                hub.set_str("unscoped", next)
+                return JsVal.of_undefined()
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type EvCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ev_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = EvCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ev_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), EvCb { op: op, st: st })
+}
+
+/// Create one `JobLayer` holding anonymous `controllers` and `scoped` subscription tables.
+pub fn job_layer_create() JsVal {
+    var layer = JsVal.of_object()
+    layer.set_str("controllers", create_anonymous_entries())
+    layer.set_str("scoped", create_anonymous_entries())
+    layer.set_str("isEmpty", ev_mk_cb("layer_is_empty", layer.share()))
+    return layer
+}
+
+/// Create one `JobEventHub` sharing `layers` and reporting listener failures via `warn_fn`.
+pub fn job_event_hub_create(layers JsVal, warn_fn JsVal) JsVal {
+    var hub = JsVal.of_object()
+    hub.set_str("layers", layers)
+    hub.set_str("warn", warn_fn)
+    hub.set_str("unscoped", JsVal.of_array())
+    return hub
+}
+
+/// Register one listener as an effect of `ctx`.
+pub fn job_event_hub_subscribe(hub JsVal, ctx_js JsVal, filter JsVal, listener JsVal) JsVal {
+    var sub = JsVal.of_object()
+    sub.set_str("filter", filter.share())
+    sub.set_str("listener", listener)
+
+    var owners_v = ev_gp(filter.share(), "owners")
+    if owners_v.tag() == TAG_STR && owners_v.as_str() == "scope" {
+        var layers = ev_gp(hub, "layers")
+        var opts = JsVal.of_object()
+        opts.set_str("label", JsVal.of_str("jobs.events.subscribe()"))
+        return ev_call_3(ev_gp(layers.share(), "effect"), layers, ctx_js, ev_mk_cb("sub_layer_append", sub), opts)
+    }
+
+    var eff_st = JsVal.of_object()
+    eff_st.set_str("hub", hub)
+    eff_st.set_str("sub", sub)
+    return ev_call_2(
+        ev_gp(ctx_js.share(), "effect"),
+        ctx_js,
+        ev_mk_cb("sub_unscoped_effect", eff_st),
+        JsVal.of_str("jobs.events.subscribe()"),
+    )
+}
+
+fn hub_deliver(hub JsVal, sub JsVal, event JsVal) void {
+    var listener = ev_gp(sub, "listener")
+    var failed = false
+    var caught = JsVal.of_undefined()
+    try {
+        var _u = ev_call_1(listener, JsVal.of_undefined(), event.share())
+    } catch m {
+        failed = true
+        caught = take_thrown_val(m)
+    }
+    if failed {
+        var ev_ty = ev_gp(event, "type")
+        var ty_s = "unknown"
+        if ev_ty.tag() == TAG_STR { ty_s = ev_ty.as_str() }
+        var warn_fn = ev_gp(hub, "warn")
+        var _w = ev_call_1(warn_fn, JsVal.of_undefined(), JsVal.of_str("jobs: event listener threw on " + ty_s + ": " + ev_err_str(caught)))
+    }
+}
+
+fn hub_deliver_table(hub JsVal, table JsVal, event JsVal) void {
+    var iter = ev_call_0(ev_gp(table.share(), "values"), table)
+    var next_fn = ev_gp(iter.share(), "next")
+    while true {
+        var step = ev_call_0(next_fn.share(), iter.share())
+        var done = ev_gp(step.share(), "done")
+        if done.tag() == TAG_BOOL && done.as_bool() {
+            break
+        }
+        hub_deliver(hub.share(), ev_gp(step, "value"), event.share())
+    }
+}
+
+/// Deliver one event to every matching subscription with per-listener containment.
+pub fn job_event_hub_emit(hub JsVal, event JsVal, owner JsVal) void {
+    var owner_id = JsVal.of_undefined()
+    if !is_nullable(owner.share()) {
+        owner_id = ev_gp(owner.share(), "id")
+    }
+
+    var unscoped = ev_gp(hub.share(), "unscoped")
+    var snap = JsVal.of_array()
+    var si = 0
+    while si < unscoped.arr_len() {
+        snap.arr_push(unscoped.arr_get(si))
+        si = si + 1
+    }
+    var i = 0
+    while i < snap.arr_len() {
+        var sub = snap.arr_get(i)
+        var filter = ev_gp(sub.share(), "filter")
+        var has_owner = filter.has_own(JsKey.str("owner"))
+        var skip = false
+        if has_owner && owner_id.tag() != 0 {
+            var f_owner = ev_gp(filter, "owner")
+            if f_owner.tag() == TAG_STR && owner_id.tag() == TAG_STR {
+                if f_owner.as_str() != owner_id.as_str() { skip = true }
+            } else if !f_owner.same_ref(owner_id.share()) {
+                skip = true
+            }
+        }
+        if !skip {
+            hub_deliver(hub.share(), sub, event.share())
+        }
+        i = i + 1
+    }
+
+    var layers = ev_gp(hub.share(), "layers")
+    var global_layer = ev_gp(layers.share(), "global")
+    hub_deliver_table(hub.share(), ev_gp(global_layer, "scoped"), event.share())
+
+    var scope = JsVal.of_undefined()
+    if !is_nullable(owner.share()) {
+        scope = scope_of(ev_gp(owner, "ctx"))
+    }
+    var chain = ev_call_1(ev_gp(layers.share(), "chainLayers"), layers, scope)
+    var ci = 0
+    while ci < chain.arr_len() {
+        var layer = chain.arr_get(ci)
+        hub_deliver_table(hub.share(), ev_gp(layer, "scoped"), event.share())
+        ci = ci + 1
+    }
+}

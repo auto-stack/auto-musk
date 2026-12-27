@@ -66,6 +66,7 @@ class PlanSpec:
     ts_typeprobe_relaxed_any: bool = False
     ts_typeprobe_node_types: bool = False
     ts_typeprobe_exact_optional: bool = False
+    ts_typeprobe_cordis_dts: bool = False
     extra_ts_probe_files: tuple[tuple[str, str], ...] = ()
     auto_pac_deps: tuple[tuple[str, str], ...] = ()
     expected_case_steps: tuple[tuple[str, tuple[int, ...]], ...] = ()
@@ -7636,6 +7637,67 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_5_compact_now_manual_and_errors", (1, 2)),
         ),
     ),
+    "145": PlanSpec(
+        plan_id="145",
+        lock_key="145",
+        map_rel="upstream/maps/packages/jobs/jobs-local/src/index.toml",
+        target_module="index",
+        target_rel="packages/jobs/jobs-local/src/index.at",
+        test_rel="packages/jobs/jobs-local/tests/dsh_jobs_local.spec.at",
+        upstream_filter="@deepseek-ai/dsh-jobs-local...",
+        upstream_spec_rel="packages/jobs/jobs-local/tests/jobs.spec.ts",
+        extra_upstream_specs=(
+            "packages/jobs/jobs-local/tests/events.spec.ts",
+            "packages/jobs/jobs-local/tests/loader-composition.spec.ts",
+            "packages/jobs/jobs-local/tests/pump.spec.ts",
+            "packages/jobs/jobs-local/tests/ring.spec.ts",
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-jobs-local",
+        tsconfig_expected_path="./packages/jobs/jobs-local/src",
+        expected_vitest_count=109,
+        expected_vitest_pending=0,
+        expected_vitest_total_count=109,
+        expected_auto_cases=6,
+        auto_rt_budget=33_554_432,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("dsh_error", "packages/util/error"),
+            ("util_crypto", "packages/util/crypto"),
+            ("dsh_timeout", "packages/util/timeout"),
+            ("dsh_output_retention", "packages/util/output-retention"),
+            ("dsh_scope", "packages/core/scope"),
+            ("dsh_jobs", "packages/jobs/jobs"),
+            ("dsh_jobs_local", "packages/jobs/jobs-local"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\"", "prop_own_value"),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/dsh-jobs-local.ts",
+        type_probe_rel="tools/dsh/probes/dsh-jobs-local-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cosmokit...",
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/dsh-scope...",
+            "@deepseek-ai/dsh-timeout...",
+            "@deepseek-ai/dsh-jobs...",
+            "@deepseek-ai/dsh-jobs-local...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=False,
+        ts_typeprobe_cordis_dts=True,
+        ts_typeprobe_node_types=True,
+        ts_typeprobe_exact_optional=False,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_output_ring_utf8_and_trim", (1, 2)),
+            ("case_2_event_hub_routing_and_containment", (1, 2)),
+            ("case_3_pump_drain_and_spill", (1, 2)),
+            ("case_4_registry_start_isolation_and_read", (1, 2)),
+            ("case_5_kill_wait_and_guard_source", (1, 2)),
+            ("case_6_teardown_throwing_cancel", (1, 2)),
+        ),
+    ),
 }
 
 
@@ -9811,6 +9873,13 @@ def compare(
                             else:
                                 resolved_targets.append(f"./rc/{clean_t}")
                         mapped_paths[alias] = resolved_targets
+                if spec.ts_typeprobe_cordis_dts:
+                    cordis_b = run_cmd(["node", str(tsc_js), "-b", str(rc_dir / "vendor" / "cordis")], cwd=rc_dir)
+                    if cordis_b.returncode != 0:
+                        raise VerifyError(
+                            f"cordis declaration build failed (exit {cordis_b.returncode}):\n{cordis_b.stdout}\n{cordis_b.stderr}"
+                        )
+                    mapped_paths["@deepseek-ai/cordis"] = ["./rc/vendor/cordis/lib/types/index.d.ts"]
                 if spec.ts_typeprobe_node_types:
                     types_root = (
                         rc_dir / "node_modules" / "@types"

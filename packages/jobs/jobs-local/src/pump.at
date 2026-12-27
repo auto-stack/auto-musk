@@ -1,0 +1,197 @@
+// Pure Auto port of `@deepseek-ai/dsh-jobs-local/pump`
+// (`packages/jobs/jobs-local/src/pump.ts`, blob 4cd98e0dea2ed182ad9af515f125a6159ad6f574)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use dsh_timeout.index.deadline
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+fn pm_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pm_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn pm_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn pm_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn pm_is_pos_finite(v JsVal) bool {
+    if v.tag() == TAG_INT { return v.as_int() > 0 }
+    if v.tag() == TAG_FLOAT {
+        return v.is_finite_number() && v.as_f64() > 0.0d
+    }
+    return false
+}
+
+fn pm_drain(states JsVal, sink JsVal) void {
+    var i = 0
+    var n = states.arr_len()
+    while i < n {
+        var entry = states.arr_get(i)
+        var source = pm_gp(entry.share(), "source")
+        var cursor = pm_gp(entry.share(), "cursor")
+        var read = pm_call_1(pm_gp(source.share(), "read"), source.share(), cursor)
+        entry.set_str("cursor", pm_gp(read.share(), "nextOffset"))
+        var _sp = pm_call_2(pm_gp(sink.share(), "spill"), sink.share(), JsVal.of_int(i), pm_gp(read.share(), "spillPath"))
+        var text_v = pm_gp(read.share(), "text")
+        if text_v.tag() == TAG_STR && text_v.as_str().len() > 0 {
+            var ch = pm_gp(source, "channel")
+            var lossy_v = pm_gp(read, "lossy")
+            var is_lossy = lossy_v.tag() == TAG_BOOL && lossy_v.as_bool()
+            if ch.tag() == 0 && !is_lossy {
+                var _a = pm_call_1(pm_gp(sink.share(), "append"), sink.share(), text_v)
+            } else {
+                var opts = JsVal.of_object()
+                if ch.tag() != 0 {
+                    opts.set_str("channel", ch)
+                }
+                if is_lossy {
+                    opts.set_str("gapBefore", JsVal.of_bool(true))
+                }
+                var _a = pm_call_2(pm_gp(sink.share(), "append"), sink.share(), text_v, opts)
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn pm_finish(st JsVal) void {
+    st.set_str("settled", JsVal.of_bool(true))
+    var dl = pm_gp(st.share(), "dl")
+    if !is_nullable(dl.share()) {
+        var dfn = pm_gp(dl.share(), "dispose")
+        var _d = pm_call_0(dfn, dl)
+        st.set_str("dl", JsVal.of_undefined())
+    }
+    var wake = pm_gp(st.share(), "wake")
+    if wake.tag() == 7 {
+        st.set_str("wake", JsVal.of_undefined())
+        var _w = pm_call_0(wake, JsVal.of_undefined())
+    }
+}
+
+fn pm_loop(st JsVal) void {
+    var settled_v = pm_gp(st.share(), "settled")
+    if settled_v.tag() == TAG_BOOL && settled_v.as_bool() {
+        pm_drain(pm_gp(st.share(), "states"), pm_gp(st.share(), "sink"))
+        var res_fn = pm_gp(st, "resolveDone")
+        var _r = pm_call_0(res_fn, JsVal.of_undefined())
+        return
+    }
+    pm_drain(pm_gp(st.share(), "states"), pm_gp(st.share(), "sink"))
+    var dl = deadline(JsVal.of_undefined(), pm_gp(st.share(), "pollMs"), "PUMP_POLL")
+    var sig = pm_gp(dl.share(), "signal")
+    var wr = promise_with_resolvers()
+    st.set_str("dl", dl)
+    st.set_str("wake", pm_gp(wr.share(), "resolve"))
+    var on_abort = pm_mk_cb("on_timer", st.share())
+    var _add = pm_call_2(pm_gp(sig.share(), "addEventListener"), sig, JsVal.of_str("abort"), on_abort)
+    var wp = pm_gp(wr, "promise")
+    var _t = promise_then(wp, pm_mk_cb("on_woke", st), JsVal.of_undefined())
+}
+
+fn pm_dispatch(op Str, st JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+    if op == "finish" {
+        pm_finish(st)
+        return JsVal.of_undefined()
+    }
+    if op == "on_timer" {
+        var wake = pm_gp(st.share(), "wake")
+        st.set_str("dl", JsVal.of_undefined())
+        if wake.tag() == 7 {
+            st.set_str("wake", JsVal.of_undefined())
+            var _w = pm_call_0(wake, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_woke" {
+        st.set_str("dl", JsVal.of_undefined())
+        st.set_str("wake", JsVal.of_undefined())
+        pm_loop(st)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type PmCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pm_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PmCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn pm_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PmCb { op: op, st: st })
+}
+
+/// Start the registry-owned pull pump over `sources`, draining until `until` settles.
+pub fn start_pump(sources JsVal, sink JsVal, poll_ms JsVal, until JsVal) JsVal {
+    if !pm_is_pos_finite(poll_ms.share()) {
+        var msg = "invalid pump pollMs: expected a positive finite number of milliseconds"
+        throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+        return JsVal.of_undefined()
+    }
+    var states = JsVal.of_array()
+    var i = 0
+    while i < sources.arr_len() {
+        var entry = JsVal.of_object()
+        entry.set_str("source", sources.arr_get(i))
+        entry.set_str("cursor", JsVal.of_int(0))
+        states.arr_push(entry)
+        i = i + 1
+    }
+
+    var done_wr = promise_with_resolvers()
+    var st = JsVal.of_object()
+    st.set_str("states", states)
+    st.set_str("sink", sink)
+    st.set_str("pollMs", poll_ms)
+    st.set_str("settled", JsVal.of_bool(false))
+    st.set_str("dl", JsVal.of_undefined())
+    st.set_str("wake", JsVal.of_undefined())
+    st.set_str("resolveDone", pm_gp(done_wr.share(), "resolve"))
+
+    var fin_cb = pm_mk_cb("finish", st.share())
+    var _u = promise_then(promise_resolve(until), fin_cb.share(), fin_cb)
+    pm_loop(st)
+
+    var handle = JsVal.of_object()
+    handle.set_str("done", pm_gp(done_wr, "promise"))
+    return handle
+}
