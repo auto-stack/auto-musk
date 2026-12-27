@@ -1,0 +1,634 @@
+// Pure Auto port of `@deepseek-ai/dsh-util-ripgrep`
+// (`packages/util/ripgrep/src/index.ts`, blob e9ca71e63618acc75b8cd3308d38c42e423354f8)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Pure Auto has no Node `process`, `node:fs`, or `@vscode/ripgrep` globals;
+// `set_rg_host_env` / `reset_rg_path_cache` provide a deterministic host seam
+// mirroring `process.execPath`, `process.platform`, `'pkg' in process`,
+// `process.versions.electron`, `existsSync`, and `@vscode/ripgrep` `.rgPath`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.sym_iterator
+use cordis.index.take_thrown_val
+use dsh_output_retention.index.or_decode_utf8
+
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FUNCTION int = 7
+const FN_REGULAR int = 0
+
+/// Exit facts and whether the line consumer requested early termination.
+pub type RipgrepLinesResult {
+    pub raw JsVal
+}
+
+var _rg_path_cache List<JsVal> = List<JsVal>.new()
+var _rg_host_box List<JsVal> = List<JsVal>.new()
+
+/// Configure the pure-Auto host environment seam for `resolve_rg_path`.
+/// Supported properties on `env`:
+/// - `execPath` (Str): current executable path
+/// - `platform` (Str): `"win32"` | `"linux"` | `"darwin"`
+/// - `hasPkg` (bool): mirrors `'pkg' in process`
+/// - `isElectron` (bool): mirrors `process.versions.electron !== undefined`
+/// - `existsSync` (fn(path) -> bool): sidecar existence probe
+/// - `depRgPath` (Str): packaged `@vscode/ripgrep` path
+/// - `depError` (JsVal): optional error rejected when importing `@vscode/ripgrep`
+pub fn set_rg_host_env(env JsVal) void {
+    if _rg_host_box.len() == 0 {
+        _rg_host_box.push(env)
+    } else {
+        _rg_host_box.set(0, env)
+    }
+    _rg_path_cache = List<JsVal>.new()
+}
+
+/// Clear the memoized `resolve_rg_path` promise and reset host seam to defaults.
+pub fn reset_rg_path_cache() void {
+    _rg_path_cache = List<JsVal>.new()
+    _rg_host_box = List<JsVal>.new()
+}
+
+fn rg_host_env() JsVal {
+    if _rg_host_box.len() > 0 {
+        return _rg_host_box.get(0).share()
+    }
+    var d = JsVal.of_object()
+    d.set_str("execPath", JsVal.of_str("/runtime/node"))
+    d.set_str("platform", JsVal.of_str("linux"))
+    d.set_str("hasPkg", JsVal.of_bool(false))
+    d.set_str("isElectron", JsVal.of_bool(false))
+    d.set_str("depRgPath", JsVal.of_str("/node_modules/@vscode/ripgrep/bin/rg"))
+    return d
+}
+
+fn rg_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rg_gp_sym(obj JsVal, sym JsSymbol) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.sym(sym), obj)
+}
+
+fn rg_str(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return fallback
+}
+
+fn rg_bool(v JsVal, fallback bool) bool {
+    if v.tag() == TAG_BOOL { return v.as_bool() }
+    return fallback
+}
+
+fn rg_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn rg_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn rg_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn rg_is_truthy(v JsVal) bool {
+    var t = v.tag()
+    if t == 0 || t == 1 { return false }
+    if t == TAG_BOOL { return v.as_bool() }
+    if t == 3 { return v.as_int() != 0 }
+    if t == 4 { return v.as_str().len() > 0 }
+    if t == 11 { return false }
+    if t == 13 {
+        var f = v.as_f64()
+        return f != 0.0d && v.is_finite_number()
+    }
+    return true
+}
+
+fn rg_push_utf8(bytes List<int>, cp int) void {
+    if cp <= 0x7f {
+        bytes.push(cp)
+        return
+    }
+    if cp <= 0x7ff {
+        bytes.push(0xc0 | (cp / 64))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    if cp <= 0xffff {
+        bytes.push(0xe0 | (cp / 4096))
+        bytes.push(0x80 | ((cp / 64) & 0x3f))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    bytes.push(0xf0 | (cp / 262144))
+    bytes.push(0x80 | ((cp / 4096) & 0x3f))
+    bytes.push(0x80 | ((cp / 64) & 0x3f))
+    bytes.push(0x80 | (cp & 0x3f))
+}
+
+fn rg_utf16_slice(units List<int>, start_idx int, end_excl int) Str {
+    if start_idx >= end_excl { return "" }
+    var bytes = List<int>.new()
+    var i = start_idx
+    while i < end_excl {
+        var u = units.get(i)
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < end_excl {
+            var lo = units.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                var cp = 0x10000 + ((u - 0xd800) * 1024) + (lo - 0xdc00)
+                rg_push_utf8(bytes, cp)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xd800 && u <= 0xdfff {
+            rg_push_utf8(bytes, 0xfffd)
+        } else {
+            rg_push_utf8(bytes, u)
+        }
+        i = i + 1
+    }
+    return or_decode_utf8(bytes)
+}
+
+fn rg_win32_sidecar(exec_path Str) Str {
+    var units = str_to_utf16(exec_path)
+    var n = units.len()
+    while n > 0 && (units.get(n - 1) == 0x5c || units.get(n - 1) == 0x2f) {
+        n = n - 1
+    }
+    var last_sep = -1
+    var i = n - 1
+    while i >= 0 {
+        var u = units.get(i)
+        if u == 0x5c || u == 0x2f {
+            last_sep = i
+            break
+        }
+        i = i - 1
+    }
+    var base_start = last_sep + 1
+    var last_dot = -1
+    var j = n - 1
+    while j > base_start {
+        if units.get(j) == 0x2e {
+            last_dot = j
+            break
+        }
+        j = j - 1
+    }
+    var name_end = n
+    if last_dot > base_start { name_end = last_dot }
+    var name = rg_utf16_slice(units, base_start, name_end)
+    var sidecar_base = name + "-rg.exe"
+    if last_sep < 0 { return sidecar_base }
+    var dir = rg_utf16_slice(units, 0, last_sep)
+    if dir == "" { return "\\" + sidecar_base }
+    return dir + "\\" + sidecar_base
+}
+
+fn rg_replace_asar(p Str) Str {
+    var units = str_to_utf16(p.clone())
+    var n = units.len()
+    var i = 0
+    while i + 5 < n {
+        if units.get(i) == 0x2e && units.get(i + 1) == 0x61 && units.get(i + 2) == 0x73 && units.get(i + 3) == 0x61 && units.get(i + 4) == 0x72 {
+            var next_u = units.get(i + 5)
+            if next_u == 0x2f || next_u == 0x5c {
+                var head = rg_utf16_slice(units, 0, i)
+                var tail = rg_utf16_slice(units, i + 5, n)
+                return head + ".asar.unpacked" + tail
+            }
+        }
+        i = i + 1
+    }
+    return p
+}
+
+fn rg_index_of(s Str, sep Str) int {
+    var su = str_to_utf16(s)
+    var pu = str_to_utf16(sep)
+    if pu.len() == 0 { return 0 }
+    if pu.len() > su.len() { return -1 }
+    var target = pu.get(0)
+    var i = 0
+    while i <= su.len() - pu.len() {
+        if su.get(i) == target {
+            var ok = true
+            var j = 1
+            while j < pu.len() {
+                if su.get(i + j) != pu.get(j) {
+                    ok = false
+                    break
+                }
+                j = j + 1
+            }
+            if ok { return i }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn rg_slice_u(s Str, start_idx int, end_excl int) Str {
+    var u = str_to_utf16(s)
+    var e = end_excl
+    if e < 0 || e > u.len() { e = u.len() }
+    return rg_utf16_slice(u, start_idx, e)
+}
+
+fn rg_settle_one(p JsVal) JsVal {
+    var cb = rg_mk_cb("noop_settle", JsVal.of_undefined())
+    return promise_then(p, cb.share(), cb)
+}
+
+fn rg_all_settled_2(p1 JsVal, p2 JsVal) JsVal {
+    var list = JsVal.of_array()
+    list.arr_push(rg_settle_one(p1))
+    list.arr_push(rg_settle_one(p2))
+    return promise_all(list)
+}
+
+fn rg_copy_spec_with_argv(spawn_spec JsVal, new_argv JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = spawn_spec.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), rg_gp(spawn_spec.share(), k))
+        i = i + 1
+    }
+    out.set_str("argv", new_argv)
+    return out
+}
+
+fn rg_call_terminate(handle JsVal) void {
+    var tf = rg_gp(handle.share(), "terminate")
+    if tf.tag() == TAG_FUNCTION {
+        var _t = rg_call_0(tf, handle)
+    }
+}
+
+fn rg_call_wait_for_exit(handle JsVal) JsVal {
+    var wf = rg_gp(handle.share(), "waitForExit")
+    if wf.tag() == TAG_FUNCTION {
+        return promise_resolve(rg_call_0(wf, handle))
+    }
+    return promise_resolve(JsVal.of_bool(true))
+}
+
+fn rg_call_destroy(stdout JsVal) void {
+    var df = rg_gp(stdout.share(), "destroy")
+    if df.tag() == TAG_FUNCTION {
+        var _d = rg_call_0(df, stdout)
+    }
+}
+
+fn rg_pump_next(st JsVal) void {
+    var iter = rg_gp(st.share(), "iter")
+    var next_fn = rg_gp(iter.share(), "next")
+    var failed = false
+    var caught = JsVal.of_undefined()
+    var next_p = JsVal.of_undefined()
+    try {
+        next_p = promise_resolve(rg_call_0(next_fn, iter))
+    } catch m {
+        failed = true
+        caught = take_thrown_val(m)
+    }
+    if failed {
+        var rej = rg_gp(st, "readRej")
+        var _r = rg_call_1(rej, JsVal.of_undefined(), caught)
+        return
+    }
+    var _t = promise_then(
+        next_p,
+        rg_mk_cb("read_step", st.share()),
+        rg_mk_cb("read_fail", st),
+    )
+}
+
+fn rg_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop_settle" {
+        return JsVal.of_undefined()
+    }
+    if op == "resolve_path_body" {
+        var env = rg_host_env()
+        var exec_path = rg_str(rg_gp(env.share(), "execPath"), "/runtime/node")
+        var platform = rg_str(rg_gp(env.share(), "platform"), "linux")
+        var has_pkg = rg_bool(rg_gp(env.share(), "hasPkg"), false)
+        var is_electron = rg_bool(rg_gp(env.share(), "isElectron"), false)
+        var sidecar = exec_path.clone() + "-rg"
+        if platform == "win32" {
+            sidecar = rg_win32_sidecar(exec_path)
+        }
+        if has_pkg {
+            var exists_fn = rg_gp(env.share(), "existsSync")
+            var exists_ok = false
+            if exists_fn.tag() == TAG_FUNCTION {
+                exists_ok = rg_is_truthy(rg_call_1(exists_fn, JsVal.of_undefined(), JsVal.of_str(sidecar.clone())))
+            }
+            if exists_ok {
+                return JsVal.of_str(sidecar)
+            }
+        }
+        var dep_err = rg_gp(env.share(), "depError")
+        if !is_nullable(dep_err.share()) {
+            return promise_reject(dep_err)
+        }
+        var dep_path = rg_str(rg_gp(env, "depRgPath"), "/node_modules/@vscode/ripgrep/bin/rg")
+        if !is_electron {
+            return JsVal.of_str(dep_path)
+        }
+        return JsVal.of_str(rg_replace_asar(dep_path))
+    }
+    if op == "spawn_after_path" {
+        var executable = rg_arg(args, 0)
+        var subprocess = rg_gp(st.share(), "subprocess")
+        var spawn_spec = rg_gp(st, "spec")
+        var old_argv = rg_gp(spawn_spec.share(), "argv")
+        var new_argv = JsVal.of_array()
+        new_argv.arr_push(executable)
+        new_argv.arr_push(JsVal.of_str("--no-config"))
+        if old_argv.tag() == TAG_ARRAY {
+            var i = 0
+            while i < old_argv.arr_len() {
+                new_argv.arr_push(old_argv.arr_get(i))
+                i = i + 1
+            }
+        }
+        var merged = rg_copy_spec_with_argv(spawn_spec, new_argv)
+        var spawn_fn = rg_gp(subprocess.share(), "spawn")
+        var failed = false
+        var caught = JsVal.of_undefined()
+        var out = JsVal.of_undefined()
+        try {
+            out = rg_call_1(spawn_fn, subprocess, merged)
+        } catch m {
+            failed = true
+            caught = take_thrown_val(m)
+        }
+        if failed {
+            return promise_reject(caught)
+        }
+        return out
+    }
+    if op == "no_stdout_reject" {
+        var msg = "ripgrep requires piped stdout"
+        return promise_reject(new_error_with_stack(msg.clone(), "Error: " + msg))
+    }
+    if op == "read_fail" {
+        var rej = rg_gp(st, "readRej")
+        var _r = rg_call_1(rej, JsVal.of_undefined(), rg_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "read_step" {
+        var item = rg_arg(args, 0)
+        var done_flag = rg_is_truthy(rg_gp(item.share(), "done"))
+        var handle = rg_gp(st.share(), "handle")
+        var on_line = rg_gp(st.share(), "onLine")
+        if done_flag {
+            var pending = rg_str(rg_gp(st.share(), "pending"), "")
+            var pend_u = str_to_utf16(pending.clone())
+            if pend_u.len() > 0 {
+                var failed = false
+                var caught = JsVal.of_undefined()
+                var keep = JsVal.of_undefined()
+                try {
+                    keep = rg_call_1(on_line, JsVal.of_undefined(), JsVal.of_str(pending))
+                } catch m {
+                    failed = true
+                    caught = take_thrown_val(m)
+                }
+                if failed {
+                    var rej = rg_gp(st, "readRej")
+                    var _r = rg_call_1(rej, JsVal.of_undefined(), caught)
+                    return JsVal.of_undefined()
+                }
+                if !rg_is_truthy(keep) {
+                    st.set_str("stopped", JsVal.of_bool(true))
+                    rg_call_terminate(handle)
+                }
+            }
+            var res_fn = rg_gp(st, "readRes")
+            var _ok = rg_call_1(res_fn, JsVal.of_undefined(), JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        var stopped_now = rg_bool(rg_gp(st.share(), "stopped"), false)
+        if stopped_now {
+            rg_pump_next(st)
+            return JsVal.of_undefined()
+        }
+        var chunk = rg_str(rg_gp(item, "value"), "")
+        var pending = rg_str(rg_gp(st.share(), "pending"), "") + chunk
+        var sep = rg_str(rg_gp(st.share(), "separator"), "\n")
+        var sep_len = str_to_utf16(sep.clone()).len()
+        while true {
+            var idx = rg_index_of(pending.clone(), sep.clone())
+            if idx == -1 { break }
+            var line = rg_slice_u(pending.clone(), 0, idx)
+            pending = rg_slice_u(pending, idx + sep_len, -1)
+            var failed = false
+            var caught = JsVal.of_undefined()
+            var keep = JsVal.of_undefined()
+            try {
+                keep = rg_call_1(on_line.share(), JsVal.of_undefined(), JsVal.of_str(line))
+            } catch m {
+                failed = true
+                caught = take_thrown_val(m)
+            }
+            if failed {
+                var rej = rg_gp(st, "readRej")
+                var _r = rg_call_1(rej, JsVal.of_undefined(), caught)
+                return JsVal.of_undefined()
+            }
+            if !rg_is_truthy(keep) {
+                st.set_str("stopped", JsVal.of_bool(true))
+                pending = ""
+                rg_call_terminate(handle.share())
+                break
+            }
+        }
+        st.set_str("pending", JsVal.of_str(pending))
+        rg_pump_next(st)
+        return JsVal.of_undefined()
+    }
+    if op == "pair_ok" {
+        var pair = rg_arg(args, 0)
+        var outcome = pair.arr_get(1)
+        st.set_str("completed", JsVal.of_bool(true))
+        st.set_str("outcome", outcome)
+        var reading = rg_gp(st.share(), "reading")
+        var handle = rg_gp(st.share(), "handle")
+        var done_p = rg_gp(handle, "done")
+        return promise_then(
+            rg_all_settled_2(reading, done_p),
+            rg_mk_cb("finally_wait_ok", st),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "pair_err" {
+        var err = rg_arg(args, 0)
+        st.set_str("err", err)
+        var handle = rg_gp(st.share(), "handle")
+        var stdout = rg_gp(st.share(), "stdout")
+        var completed_flag = rg_bool(rg_gp(st.share(), "completed"), false)
+        if !completed_flag {
+            rg_call_terminate(handle.share())
+            rg_call_destroy(stdout)
+        }
+        var reading = rg_gp(st.share(), "reading")
+        var done_p = rg_gp(handle, "done")
+        return promise_then(
+            rg_all_settled_2(reading, done_p),
+            rg_mk_cb("finally_wait_err", st),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "finally_wait_ok" {
+        var handle = rg_gp(st.share(), "handle")
+        return promise_then(
+            rg_call_wait_for_exit(handle),
+            rg_mk_cb("finish_ok", st),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "finally_wait_err" {
+        var handle = rg_gp(st.share(), "handle")
+        return promise_then(
+            rg_call_wait_for_exit(handle),
+            rg_mk_cb("finish_err", st),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "finish_ok" {
+        var out = JsVal.of_object()
+        out.set_str("outcome", rg_gp(st.share(), "outcome"))
+        out.set_str("stopped", rg_gp(st, "stopped"))
+        return out
+    }
+    if op == "finish_err" {
+        return promise_reject(rg_gp(st, "err"))
+    }
+    return JsVal.of_undefined()
+}
+
+type RgCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return rg_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RgCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn rg_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), RgCb { op: op, st: st })
+}
+
+/// Resolve the packaged ripgrep executable lazily, once per process.
+pub fn resolve_rg_path() JsVal {
+    if _rg_path_cache.len() > 0 {
+        return _rg_path_cache.get(0).share()
+    }
+    var p = promise_then(
+        promise_resolve(JsVal.of_undefined()),
+        rg_mk_cb("resolve_path_body", JsVal.of_undefined()),
+        JsVal.of_undefined(),
+    )
+    _rg_path_cache.push(p.share())
+    return p
+}
+
+/// Start packaged ripgrep with explicit subprocess settings, prepending `[executable, "--no-config"]`.
+pub fn spawn_ripgrep(subprocess JsVal, spawn_spec JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("subprocess", subprocess)
+    st.set_str("spec", spawn_spec)
+    return promise_then(
+        resolve_rg_path(),
+        rg_mk_cb("spawn_after_path", st),
+        JsVal.of_undefined(),
+    )
+}
+
+/// Read UTF-8 stdout records without retaining complete output, respecting early stop and process quiescence.
+pub fn read_ripgrep_lines(handle JsVal, separator Str, on_line JsVal) JsVal {
+    var stdout = rg_gp(handle.share(), "stdout")
+    if is_nullable(stdout.share()) {
+        rg_call_terminate(handle.share())
+        var done_p = rg_gp(handle.share(), "done")
+        var wait_p = rg_call_wait_for_exit(handle)
+        return promise_then(
+            rg_all_settled_2(done_p, wait_p),
+            rg_mk_cb("no_stdout_reject", JsVal.of_undefined()),
+            JsVal.of_undefined(),
+        )
+    }
+    var set_enc = rg_gp(stdout.share(), "setEncoding")
+    if set_enc.tag() == TAG_FUNCTION {
+        var _se = rg_call_1(set_enc, stdout.share(), JsVal.of_str("utf8"))
+    }
+    var iter_fn = rg_gp_sym(stdout.share(), sym_async_iterator())
+    if iter_fn.tag() != TAG_FUNCTION {
+        iter_fn = rg_gp_sym(stdout.share(), sym_iterator())
+    }
+    var iter = JsVal.of_undefined()
+    if iter_fn.tag() == TAG_FUNCTION {
+        iter = rg_call_0(iter_fn, stdout.share())
+    }
+
+    var wr = promise_with_resolvers()
+    var reading = rg_gp(wr.share(), "promise")
+    var st = JsVal.of_object()
+    st.set_str("handle", handle.share())
+    st.set_str("stdout", stdout)
+    st.set_str("iter", iter)
+    st.set_str("separator", JsVal.of_str(separator))
+    st.set_str("onLine", on_line)
+    st.set_str("pending", JsVal.of_str(""))
+    st.set_str("stopped", JsVal.of_bool(false))
+    st.set_str("completed", JsVal.of_bool(false))
+    st.set_str("reading", reading.share())
+    st.set_str("readRes", rg_gp(wr.share(), "resolve"))
+    st.set_str("readRej", rg_gp(wr, "reject"))
+
+    rg_pump_next(st.share())
+
+    var pair_list = JsVal.of_array()
+    pair_list.arr_push(reading)
+    pair_list.arr_push(rg_gp(handle, "done"))
+    return promise_then(
+        promise_all(pair_list),
+        rg_mk_cb("pair_ok", st.share()),
+        rg_mk_cb("pair_err", st),
+    )
+}

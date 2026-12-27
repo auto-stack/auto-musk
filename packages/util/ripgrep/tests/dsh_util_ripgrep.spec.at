@@ -1,0 +1,478 @@
+// Auto behavioral spec for PLAN-152 (`@deepseek-ai/dsh-util-ripgrep`, 1/1 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.throw_js_val
+use schemastery.index.js_json_stringify
+use dsh_output_retention.index.or_decode_utf8
+use dsh_util_ripgrep.index.read_ripgrep_lines
+use dsh_util_ripgrep.index.reset_rg_path_cache
+use dsh_util_ripgrep.index.resolve_rg_path
+use dsh_util_ripgrep.index.set_rg_host_env
+use dsh_util_ripgrep.index.spawn_ripgrep
+
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FUNCTION int = 7
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn s_or(v JsVal, d Str) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return d
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn make_stream(chunks JsVal, stay_open bool) JsVal {
+    var sst = JsVal.of_object()
+    sst.set_str("chunks", chunks)
+    sst.set_str("idx", JsVal.of_int(0))
+    sst.set_str("stayOpen", JsVal.of_bool(stay_open))
+    sst.set_str("destroyed", JsVal.of_bool(false))
+    var s = JsVal.of_object()
+    s.set_str("destroyed", JsVal.of_bool(false))
+    sst.set_str("self", s.share())
+    s.set_str("setEncoding", mk_cb("stream_set_enc", sst.share()))
+    s.set_str("destroy", mk_cb("stream_destroy", sst.share()))
+    var _si = proxy_set(s.share(), JsKey.sym(sym_async_iterator()), mk_cb("stream_iter", sst), s.share())
+    return s
+}
+
+fn make_handle(stdout JsVal, done_p JsVal, wait_cb JsVal) JsVal {
+    var hst = JsVal.of_object()
+    hst.set_str("termCount", JsVal.of_int(0))
+    hst.set_str("waitCount", JsVal.of_int(0))
+    hst.set_str("waitCb", wait_cb)
+    var h = JsVal.of_object()
+    h.set_str("stdout", stdout)
+    h.set_str("done", done_p)
+    h.set_str("terminate", mk_cb("h_terminate", hst.share()))
+    h.set_str("waitForExit", mk_cb("h_wait", hst.share()))
+    h.set_str("_st", hst)
+    return h
+}
+
+fn ok_outcome() JsVal {
+    var o = JsVal.of_object()
+    o.set_str("exitCode", JsVal.of_int(0))
+    o.set_str("signal", JsVal.of_null())
+    return promise_resolve(o)
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "stream_set_enc" { return JsVal.of_undefined() }
+    if op == "stream_destroy" {
+        st.set_str("destroyed", JsVal.of_bool(true))
+        var self_obj = gp(st.share(), "self")
+        self_obj.set_str("destroyed", JsVal.of_bool(true))
+        var pending_res = gp(st.share(), "openRes")
+        if pending_res.tag() == TAG_FUNCTION {
+            var done_item = JsVal.of_object(); done_item.set_str("done", JsVal.of_bool(true))
+            var a = List<JsVal>.new(); a.push(done_item)
+            var _r = proxy_apply(pending_res, JsVal.of_undefined(), a)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "stream_iter" {
+        var it = JsVal.of_object()
+        it.set_str("next", mk_cb("stream_next", st))
+        return it
+    }
+    if op == "stream_next" {
+        var idx = gp(st.share(), "idx").as_int()
+        var chunks = gp(st.share(), "chunks")
+        if idx < chunks.arr_len() {
+            st.set_str("idx", JsVal.of_int(idx + 1))
+            var item = JsVal.of_object()
+            item.set_str("done", JsVal.of_bool(false))
+            item.set_str("value", chunks.arr_get(idx))
+            return promise_resolve(item)
+        }
+        var stay_open = gp(st.share(), "stayOpen").as_bool()
+        var destroyed = gp(st.share(), "destroyed").as_bool()
+        if stay_open && !destroyed {
+            var wr = promise_with_resolvers()
+            st.set_str("openRes", gp(wr.share(), "resolve"))
+            return gp(wr, "promise")
+        }
+        var done_item = JsVal.of_object()
+        done_item.set_str("done", JsVal.of_bool(true))
+        return promise_resolve(done_item)
+    }
+    if op == "h_terminate" {
+        var c = gp(st.share(), "termCount").as_int()
+        st.set_str("termCount", JsVal.of_int(c + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "h_wait" {
+        var c = gp(st.share(), "waitCount").as_int()
+        st.set_str("waitCount", JsVal.of_int(c + 1))
+        var cb = gp(st, "waitCb")
+        if cb.tag() == TAG_FUNCTION {
+            return proxy_apply(cb, JsVal.of_undefined(), List<JsVal>.new())
+        }
+        return promise_resolve(JsVal.of_bool(true))
+    }
+    if op == "spawn_capture" {
+        st.set_str("captured", sp_arg(args, 0))
+        return gp(st, "child")
+    }
+    if op == "spawn_throw" {
+        var msg = "cannot spawn"
+        throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+        return JsVal.of_undefined()
+    }
+    if op == "push_true" {
+        st.arr_push(sp_arg(args, 0))
+        return JsVal.of_bool(true)
+    }
+    if op == "push_false" {
+        st.arr_push(sp_arg(args, 0))
+        return JsVal.of_bool(false)
+    }
+    if op == "count_true" {
+        var nv = gp(st.share(), "n")
+        var c = 0
+        if nv.tag() == 3 { c = nv.as_int() }
+        st.set_str("n", JsVal.of_int(c + 1))
+        return JsVal.of_bool(true)
+    }
+    if op == "cb_throw" {
+        var msg = "consumer failed"
+        throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+        return JsVal.of_undefined()
+    }
+    if op == "delayed_wait" {
+        var enter_res = gp(st.share(), "enterRes")
+        var a = List<JsVal>.new(); a.push(JsVal.of_undefined())
+        var _e = proxy_apply(enter_res, JsVal.of_undefined(), a)
+        return gp(st, "gatePromise")
+    }
+    if op == "mark_settled" {
+        st.set_str("settled", JsVal.of_bool(true))
+        return sp_arg(args, 0)
+    }
+    if op == "exists_rec_true" {
+        st.arr_push(sp_arg(args, 0))
+        return JsVal.of_bool(true)
+    }
+    if op == "exists_rec_false" {
+        st.arr_push(sp_arg(args, 0))
+        return JsVal.of_bool(false)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn assert_eq_str(got Str, want Str, label Str) void {
+    if got != want {
+        throw_js_val(new_error_with_stack(label + ": got=" + got + " want=" + want, "AssertionError"))
+    }
+}
+
+fn verify_host_resolution_branches() void {
+    // 1. Linux pkg sidecar
+    var calls1 = JsVal.of_array()
+    var e1 = JsVal.of_object()
+    e1.set_str("execPath", JsVal.of_str("/runtime/dsh"))
+    e1.set_str("platform", JsVal.of_str("linux"))
+    e1.set_str("hasPkg", JsVal.of_bool(true))
+    e1.set_str("isElectron", JsVal.of_bool(false))
+    e1.set_str("existsSync", mk_cb("exists_rec_true", calls1.share()))
+    e1.set_str("depRgPath", JsVal.of_str("/node_modules/@vscode/ripgrep/bin/rg"))
+    set_rg_host_env(e1)
+    assert_eq_str(s_or(gp(await_box(resolve_rg_path()), "val"), ""), "/runtime/dsh-rg", "linux_sidecar")
+    assert_eq_str(s_or(calls1.arr_get(0), ""), "/runtime/dsh-rg", "linux_sidecar_probe")
+
+    // 2. Win32 pkg sidecar
+    var calls2 = JsVal.of_array()
+    var e2 = JsVal.of_object()
+    e2.set_str("execPath", JsVal.of_str("C:\\runtime\\deepseek-harness-sdk-runtime-win-x64.exe"))
+    e2.set_str("platform", JsVal.of_str("win32"))
+    e2.set_str("hasPkg", JsVal.of_bool(true))
+    e2.set_str("isElectron", JsVal.of_bool(false))
+    e2.set_str("existsSync", mk_cb("exists_rec_true", calls2.share()))
+    e2.set_str("depRgPath", JsVal.of_str("/node_modules/@vscode/ripgrep/bin/rg"))
+    set_rg_host_env(e2)
+    assert_eq_str(s_or(gp(await_box(resolve_rg_path()), "val"), ""), "C:\\runtime\\deepseek-harness-sdk-runtime-win-x64-rg.exe", "win32_sidecar")
+
+    // 3. Ordinary Node does not probe existsSync
+    var calls3 = JsVal.of_array()
+    var e3 = JsVal.of_object()
+    e3.set_str("execPath", JsVal.of_str("/runtime/node"))
+    e3.set_str("platform", JsVal.of_str("linux"))
+    e3.set_str("hasPkg", JsVal.of_bool(false))
+    e3.set_str("isElectron", JsVal.of_bool(false))
+    e3.set_str("existsSync", mk_cb("exists_rec_true", calls3.share()))
+    e3.set_str("depRgPath", JsVal.of_str("/node_modules/@vscode/ripgrep/bin/rg"))
+    set_rg_host_env(e3)
+    assert_eq_str(s_or(gp(await_box(resolve_rg_path()), "val"), ""), "/node_modules/@vscode/ripgrep/bin/rg", "ordinary_node")
+    if calls3.arr_len() != 0 { throw_js_val(new_error_with_stack("existsSync called without pkg", "AssertionError")) }
+
+    // 4. Pkg without sidecar falls back to dependency
+    var calls4 = JsVal.of_array()
+    var e4 = JsVal.of_object()
+    e4.set_str("execPath", JsVal.of_str("/runtime/dsh"))
+    e4.set_str("platform", JsVal.of_str("linux"))
+    e4.set_str("hasPkg", JsVal.of_bool(true))
+    e4.set_str("isElectron", JsVal.of_bool(false))
+    e4.set_str("existsSync", mk_cb("exists_rec_false", calls4.share()))
+    e4.set_str("depRgPath", JsVal.of_str("/node_modules/@vscode/ripgrep/bin/rg"))
+    set_rg_host_env(e4)
+    assert_eq_str(s_or(gp(await_box(resolve_rg_path()), "val"), ""), "/node_modules/@vscode/ripgrep/bin/rg", "pkg_no_sidecar")
+
+    // 5. Electron ASAR rewrite
+    var e5 = JsVal.of_object()
+    e5.set_str("execPath", JsVal.of_str("/runtime/electron"))
+    e5.set_str("platform", JsVal.of_str("darwin"))
+    e5.set_str("hasPkg", JsVal.of_bool(false))
+    e5.set_str("isElectron", JsVal.of_bool(true))
+    e5.set_str("depRgPath", JsVal.of_str("/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@vscode/ripgrep/bin/rg"))
+    set_rg_host_env(e5)
+    assert_eq_str(s_or(gp(await_box(resolve_rg_path()), "val"), ""), "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar.unpacked/dsh/node_modules/@vscode/ripgrep/bin/rg", "electron_asar")
+
+    reset_rg_path_cache()
+}
+
+fn case_1() void {
+    var cid = "case_1_resolve_and_spawn"
+    verify_host_resolution_branches()
+
+    var p1 = resolve_rg_path()
+    var p2 = resolve_rg_path()
+    var same_p = p1.same_ref(p2)
+    var resolved = s_or(gp(await_box(p1), "val"), "")
+
+    var child = make_handle(JsVal.of_undefined(), ok_outcome(), JsVal.of_undefined())
+    var cap_st = JsVal.of_object()
+    cap_st.set_str("child", child.share())
+    var sub = JsVal.of_object()
+    sub.set_str("spawn", mk_cb("spawn_capture", cap_st.share()))
+
+    var orig_argv = JsVal.of_array()
+    orig_argv.arr_push(JsVal.of_str("--files"))
+    orig_argv.arr_push(JsVal.of_str("--hidden"))
+    var spawn_spec = JsVal.of_object()
+    spawn_spec.set_str("argv", orig_argv.share())
+    spawn_spec.set_str("cwd", JsVal.of_str("/workspace"))
+    spawn_spec.set_str("graceMs", JsVal.of_int(5))
+
+    var sp_box = await_box(spawn_ripgrep(sub, spawn_spec))
+    var spawned = gp(sp_box, "val")
+    var captured = gp(cap_st, "captured")
+    var cap_argv = gp(captured.share(), "argv")
+    var trailing = JsVal.of_array()
+    var i = 2
+    while i < cap_argv.arr_len() {
+        trailing.arr_push(cap_argv.arr_get(i))
+        i = i + 1
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("samePromise", JsVal.of_bool(same_p))
+    f1.set_str("resolvedNonEmpty", JsVal.of_bool(resolved.len() > 0))
+    f1.set_str("sameChild", JsVal.of_bool(spawned.same_ref(child)))
+    f1.set_str("argv0MatchesResolved", JsVal.of_bool(s_or(cap_argv.arr_get(0), "") == resolved))
+    f1.set_str("argv1", cap_argv.arr_get(1))
+    f1.set_str("trailingArgs", trailing)
+    f1.set_str("origArgvLen", JsVal.of_int(orig_argv.arr_len()))
+    f1.set_str("cwd", gp(captured.share(), "cwd"))
+    f1.set_str("graceMs", gp(captured, "graceMs"))
+    emit_trace(cid, 1, "memo_and_spawn_argv", f1)
+
+    var bad_sub = JsVal.of_object()
+    bad_sub.set_str("spawn", mk_cb("spawn_throw", JsVal.of_undefined()))
+    var bad_spec = JsVal.of_object()
+    bad_spec.set_str("argv", JsVal.of_array())
+    bad_spec.set_str("cwd", JsVal.of_str("/"))
+    bad_spec.set_str("graceMs", JsVal.of_int(1))
+    var err_box = await_box(spawn_ripgrep(bad_sub, bad_spec))
+    var f2 = JsVal.of_object()
+    f2.set_str("spawnErr", gp(gp(err_box, "reason"), "message"))
+    emit_trace(cid, 2, "sync_spawn_failure", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn nul_sep() Str {
+    var b = List<int>.new(); b.push(0)
+    return or_decode_utf8(b)
+}
+
+fn case_2() void {
+    var cid = "case_2_streaming_and_early_stop"
+    var sep0 = nul_sep()
+    var c1 = JsVal.of_array()
+    c1.arr_push(JsVal.of_str("雪" + sep0.clone()))
+    c1.arr_push(JsVal.of_str("two" + sep0.clone() + "tail"))
+    var h1 = make_handle(make_stream(c1, false), ok_outcome(), JsVal.of_undefined())
+    var lines1 = JsVal.of_array()
+    var b1 = await_box(read_ripgrep_lines(h1.share(), sep0, mk_cb("push_true", lines1.share())))
+    var r1 = gp(b1, "val")
+
+    var h_emp = make_handle(make_stream(JsVal.of_array(), false), ok_outcome(), JsVal.of_undefined())
+    var emp_cnt = JsVal.of_object(); emp_cnt.set_str("n", JsVal.of_int(0))
+    var b_emp = await_box(read_ripgrep_lines(h_emp, "\n", mk_cb("count_true", emp_cnt.share())))
+    var r_emp = gp(b_emp, "val")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("lines", lines1)
+    f1.set_str("stopped", gp(r1.share(), "stopped"))
+    f1.set_str("exitCode", gp(gp(r1, "outcome"), "exitCode"))
+    f1.set_str("termCount", gp(gp(h1.share(), "_st"), "termCount"))
+    f1.set_str("waitCount", gp(gp(h1, "_st"), "waitCount"))
+    f1.set_str("emptyStopped", gp(r_emp, "stopped"))
+    f1.set_str("emptyCalls", gp(emp_cnt, "n"))
+    emit_trace(cid, 1, "utf8_nul_and_empty", f1)
+
+    var c2 = JsVal.of_array()
+    c2.arr_push(JsVal.of_str("one\ntwo\n"))
+    c2.arr_push(JsVal.of_str("three\n"))
+    var h2 = make_handle(make_stream(c2, false), ok_outcome(), JsVal.of_undefined())
+    var seen2 = JsVal.of_array()
+    var b2 = await_box(read_ripgrep_lines(h2.share(), "\n", mk_cb("push_false", seen2.share())))
+    var r2 = gp(b2, "val")
+
+    var c3 = JsVal.of_array(); c3.arr_push(JsVal.of_str("last"))
+    var h3 = make_handle(make_stream(c3, false), ok_outcome(), JsVal.of_undefined())
+    var seen3 = JsVal.of_array()
+    var b3 = await_box(read_ripgrep_lines(h3.share(), "\n", mk_cb("push_false", seen3.share())))
+    var r3 = gp(b3, "val")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("seen2", seen2)
+    f2.set_str("stopped2", gp(r2, "stopped"))
+    f2.set_str("term2", gp(gp(h2, "_st"), "termCount"))
+    f2.set_str("seen3", seen3)
+    f2.set_str("stopped3", gp(r3, "stopped"))
+    f2.set_str("term3", gp(gp(h3, "_st"), "termCount"))
+    emit_trace(cid, 2, "early_stop_and_final_stop", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_error_cleanup_and_quiescence"
+    var h_no = make_handle(JsVal.of_undefined(), promise_reject(new_error_with_stack("launch failure", "Error: launch failure")), JsVal.of_undefined())
+    var b_no = await_box(read_ripgrep_lines(h_no.share(), "\n", mk_cb("count_true", JsVal.of_object())))
+
+    var c_cb = JsVal.of_array(); c_cb.arr_push(JsVal.of_str("line\n"))
+    var h_cb = make_handle(make_stream(c_cb, false), ok_outcome(), JsVal.of_undefined())
+    var b_cb = await_box(read_ripgrep_lines(h_cb.share(), "\n", mk_cb("cb_throw", JsVal.of_undefined())))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("noOutErr", gp(gp(b_no, "reason"), "message"))
+    f1.set_str("noOutTerm", gp(gp(h_no.share(), "_st"), "termCount"))
+    f1.set_str("noOutWait", gp(gp(h_no, "_st"), "waitCount"))
+    f1.set_str("cbErr", gp(gp(b_cb, "reason"), "message"))
+    f1.set_str("cbTerm", gp(gp(h_cb.share(), "_st"), "termCount"))
+    f1.set_str("cbWait", gp(gp(h_cb, "_st"), "waitCount"))
+    emit_trace(cid, 1, "missing_stdout_and_cb_failure", f1)
+
+    var open_out = make_stream(JsVal.of_array(), true)
+    var h_prov = make_handle(open_out.share(), promise_reject(new_error_with_stack("provider failed", "Error: provider failed")), JsVal.of_undefined())
+    var b_prov = await_box(read_ripgrep_lines(h_prov.share(), "\n", mk_cb("count_true", JsVal.of_object())))
+
+    var gate_wr = promise_with_resolvers()
+    var enter_wr = promise_with_resolvers()
+    var wst = JsVal.of_object()
+    wst.set_str("enterRes", gp(enter_wr, "resolve"))
+    wst.set_str("gatePromise", gp(gate_wr.share(), "promise"))
+    var c_w = JsVal.of_array(); c_w.arr_push(JsVal.of_str("line\n"))
+    var h_wait = make_handle(make_stream(c_w, false), ok_outcome(), mk_cb("delayed_wait", wst))
+    var set_box = JsVal.of_object(); set_box.set_str("settled", JsVal.of_bool(false))
+    var _pw = promise_then(read_ripgrep_lines(h_wait, "\n", mk_cb("count_true", JsVal.of_object())), mk_cb("mark_settled", set_box.share()), JsVal.of_undefined())
+    drain_microtasks()
+    var settled_before = gp(set_box.share(), "settled").as_bool()
+    var rel_args = List<JsVal>.new(); rel_args.push(JsVal.of_bool(true))
+    var _rel = proxy_apply(gp(gate_wr, "resolve"), JsVal.of_undefined(), rel_args)
+    drain_microtasks()
+    var settled_after = gp(set_box, "settled").as_bool()
+
+    var f2 = JsVal.of_object()
+    f2.set_str("provErr", gp(gp(b_prov, "reason"), "message"))
+    f2.set_str("openOutDestroyed", gp(open_out, "destroyed"))
+    f2.set_str("provTerm", gp(gp(h_prov, "_st"), "termCount"))
+    f2.set_str("settledBefore", JsVal.of_bool(settled_before))
+    f2.set_str("settledAfter", JsVal.of_bool(settled_after))
+    emit_trace(cid, 2, "provider_failure_and_quiescence", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
