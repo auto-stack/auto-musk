@@ -1,0 +1,407 @@
+// Pure Auto port of `@deepseek-ai/dsh-session-stats/projection`
+// (`packages/session/session-stats/src/projection.ts`, blob 39b8916dd482025e80bdb3a72ca4b74b2a614eed)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use dsh_llm.index.assistant_stream_first_token_time
+
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+fn ss_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ss_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn ss_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn ss_is_num(v JsVal) bool {
+    var t = v.tag()
+    return (t == TAG_INT) || (t == TAG_FLOAT && v.is_finite_number())
+}
+
+fn ss_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn ss_num(v f64) JsVal {
+    if v >= -2147483648.0d && v <= 2147483647.0d {
+        var i = v.to(int)
+        if i.to(f64) == v { return JsVal.of_int(i) }
+    }
+    return JsVal.of_float(v)
+}
+
+fn ss_is_nonneg_num(v JsVal) bool {
+    if !ss_is_num(v.share()) { return false }
+    return ss_f64(v) >= 0.0d
+}
+
+fn ss_is_nonneg_int(v JsVal) bool {
+    if v.tag() == TAG_INT { return v.as_int() >= 0 }
+    if v.tag() != TAG_FLOAT || !v.is_finite_number() { return false }
+    var f = v.as_f64()
+    if f < 0.0d || f > 9007199254740991.0d { return false }
+    var rem = f
+    if rem >= 4503599627370496.0d { return true }
+    var chunk = 2251799813685248.0d
+    while chunk >= 2147483648.0d {
+        if rem >= chunk { rem = rem - chunk }
+        chunk = chunk / 2.0d
+    }
+    if rem > 2147483647.0d { return false }
+    return rem.to(int).to(f64) == rem
+}
+
+fn ss_has_only_keys(obj JsVal, allowed List<Str>) bool {
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var found = false
+        var j = 0
+        while j < allowed.len() {
+            if allowed.get(j) == k {
+                found = true
+                break
+            }
+            j = j + 1
+        }
+        if !found { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn ss_validate_totals(val JsVal, strict bool) bool {
+    if val.tag() != TAG_OBJECT { return false }
+    if strict {
+        var allowed = List<Str>.new()
+        allowed.push("turns"); allowed.push("steps"); allowed.push("llmMs"); allowed.push("toolMs")
+        allowed.push("ttftMs"); allowed.push("ttftSteps"); allowed.push("decodeMs"); allowed.push("decodeTokens")
+        if !ss_has_only_keys(val.share(), allowed) { return false }
+    }
+    if !ss_is_nonneg_int(ss_gp(val.share(), "turns")) { return false }
+    if !ss_is_nonneg_int(ss_gp(val.share(), "steps")) { return false }
+    if !ss_is_nonneg_num(ss_gp(val.share(), "llmMs")) { return false }
+    if !ss_is_nonneg_num(ss_gp(val.share(), "toolMs")) { return false }
+    if !ss_is_nonneg_num(ss_gp(val.share(), "ttftMs")) { return false }
+    if !ss_is_nonneg_int(ss_gp(val.share(), "ttftSteps")) { return false }
+    if !ss_is_nonneg_num(ss_gp(val.share(), "decodeMs")) { return false }
+    if !ss_is_nonneg_num(ss_gp(val, "decodeTokens")) { return false }
+    return true
+}
+
+fn ss_validate_state(val JsVal) bool {
+    if !ss_validate_totals(val.share(), false) { return false }
+    var allowed = List<Str>.new()
+    allowed.push("turns"); allowed.push("steps"); allowed.push("llmMs"); allowed.push("toolMs")
+    allowed.push("ttftMs"); allowed.push("ttftSteps"); allowed.push("decodeMs"); allowed.push("decodeTokens")
+    allowed.push("lastTurn"); allowed.push("openStep"); allowed.push("pendingCalls")
+    if !ss_has_only_keys(val.share(), allowed) { return false }
+
+    var lt = ss_gp(val.share(), "lastTurn")
+    if lt.tag() != TAG_NULL && !ss_is_nonneg_int(lt) { return false }
+
+    var os = ss_gp(val.share(), "openStep")
+    if os.tag() != TAG_NULL {
+        if os.tag() != TAG_OBJECT { return false }
+        if !ss_is_nonneg_int(ss_gp(os.share(), "turn")) { return false }
+        if !ss_is_nonneg_int(ss_gp(os.share(), "step")) { return false }
+        if !ss_is_nonneg_num(ss_gp(os.share(), "startTime")) { return false }
+        var ft = ss_gp(os, "firstTokenTime")
+        if ft.tag() != TAG_NULL && !ss_is_nonneg_num(ft) { return false }
+    }
+
+    var pc = ss_gp(val, "pendingCalls")
+    if pc.tag() != TAG_OBJECT { return false }
+    var pkeys = pc.own_enumerable_string_keys()
+    var pi = 0
+    while pi < pkeys.len() {
+        var pk = pkeys.get(pi).clone()
+        if !ss_is_nonneg_num(ss_gp(pc.share(), pk)) { return false }
+        pi = pi + 1
+    }
+    return true
+}
+
+fn ss_safe_result(ok bool, val JsVal, msg Str) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("success", JsVal.of_bool(ok))
+    if ok {
+        out.set_str("data", val)
+    } else {
+        out.set_str("error", new_error_with_stack(msg.clone(), "Error: " + msg))
+    }
+    return out
+}
+
+fn ss_usage_output_tokens(usage JsVal) JsVal {
+    if usage.tag() != TAG_OBJECT { return JsVal.of_null() }
+    var v = ss_gp(usage, "outputTokens")
+    if ss_is_nonneg_num(v.share()) {
+        return ss_num(ss_f64(v))
+    }
+    return JsVal.of_null()
+}
+
+fn ss_max0(x f64) f64 {
+    if x < 0.0d { return 0.0d }
+    return x
+}
+
+fn ss_clone_state(st JsVal) JsVal {
+    var n = JsVal.of_object()
+    n.set_str("turns", ss_gp(st.share(), "turns"))
+    n.set_str("steps", ss_gp(st.share(), "steps"))
+    n.set_str("llmMs", ss_gp(st.share(), "llmMs"))
+    n.set_str("toolMs", ss_gp(st.share(), "toolMs"))
+    n.set_str("ttftMs", ss_gp(st.share(), "ttftMs"))
+    n.set_str("ttftSteps", ss_gp(st.share(), "ttftSteps"))
+    n.set_str("decodeMs", ss_gp(st.share(), "decodeMs"))
+    n.set_str("decodeTokens", ss_gp(st.share(), "decodeTokens"))
+    n.set_str("lastTurn", ss_gp(st.share(), "lastTurn"))
+    n.set_str("openStep", ss_gp(st.share(), "openStep"))
+    n.set_str("pendingCalls", ss_gp(st, "pendingCalls"))
+    return n
+}
+
+fn ss_copy_obj_except(src JsVal, drop_key Str, has_drop bool) JsVal {
+    var out = JsVal.of_object()
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if !has_drop || k != drop_key {
+            out.set_str(k.clone(), ss_gp(src.share(), k))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ss_init() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("turns", JsVal.of_int(0))
+    s.set_str("steps", JsVal.of_int(0))
+    s.set_str("llmMs", JsVal.of_int(0))
+    s.set_str("toolMs", JsVal.of_int(0))
+    s.set_str("ttftMs", JsVal.of_int(0))
+    s.set_str("ttftSteps", JsVal.of_int(0))
+    s.set_str("decodeMs", JsVal.of_int(0))
+    s.set_str("decodeTokens", JsVal.of_int(0))
+    s.set_str("lastTurn", JsVal.of_null())
+    s.set_str("openStep", JsVal.of_null())
+    s.set_str("pendingCalls", JsVal.of_object())
+    return s
+}
+
+fn ss_view(st JsVal) JsVal {
+    var v = JsVal.of_object()
+    v.set_str("turns", ss_gp(st.share(), "turns"))
+    v.set_str("steps", ss_gp(st.share(), "steps"))
+    v.set_str("llmMs", ss_gp(st.share(), "llmMs"))
+    v.set_str("toolMs", ss_gp(st.share(), "toolMs"))
+    v.set_str("ttftMs", ss_gp(st.share(), "ttftMs"))
+    v.set_str("ttftSteps", ss_gp(st.share(), "ttftSteps"))
+    v.set_str("decodeMs", ss_gp(st.share(), "decodeMs"))
+    v.set_str("decodeTokens", ss_gp(st, "decodeTokens"))
+    return v
+}
+
+fn ss_apply(st JsVal, ev JsVal) JsVal {
+    var etype = ss_str(ss_gp(ev.share(), "type"))
+    var ev_time = ss_f64(ss_gp(ev.share(), "time"))
+    var data = ss_gp(ev, "data")
+
+    if etype == "step/start" {
+        var open = JsVal.of_object()
+        open.set_str("turn", ss_gp(data.share(), "turn"))
+        open.set_str("step", ss_gp(data, "step"))
+        open.set_str("startTime", ss_num(ev_time))
+        open.set_str("firstTokenTime", JsVal.of_null())
+        var next = ss_clone_state(st)
+        next.set_str("openStep", open)
+        return next
+    }
+    if etype == "assistant/attempt" {
+        var open = ss_gp(st.share(), "openStep")
+        if is_nullable(open.share()) { return st }
+        if ss_f64(ss_gp(open.share(), "turn")) != ss_f64(ss_gp(data.share(), "turn")) { return st }
+        if ss_f64(ss_gp(open.share(), "step")) != ss_f64(ss_gp(data.share(), "step")) { return st }
+        if !is_nullable(ss_gp(open.share(), "firstTokenTime")) { return st }
+        var first = assistant_stream_first_token_time(ss_gp(data, "stream"))
+        if is_nullable(first.share()) { return st }
+        var next_open = JsVal.of_object()
+        next_open.set_str("turn", ss_gp(open.share(), "turn"))
+        next_open.set_str("step", ss_gp(open.share(), "step"))
+        next_open.set_str("startTime", ss_gp(open, "startTime"))
+        next_open.set_str("firstTokenTime", first)
+        var next = ss_clone_state(st)
+        next.set_str("openStep", next_open)
+        return next
+    }
+    if etype == "assistant/message" {
+        var open = ss_gp(st.share(), "openStep")
+        if is_nullable(open.share()) { return st }
+        if ss_f64(ss_gp(open.share(), "turn")) != ss_f64(ss_gp(data.share(), "turn")) { return st }
+        if ss_f64(ss_gp(open.share(), "step")) != ss_f64(ss_gp(data.share(), "step")) { return st }
+        var ft = ss_gp(open.share(), "firstTokenTime")
+        if is_nullable(ft.share()) {
+            var from_stream = assistant_stream_first_token_time(ss_gp(data.share(), "stream"))
+            if !is_nullable(from_stream.share()) { ft = from_stream } else { ft = JsVal.of_null() }
+        }
+        var start_t = ss_f64(ss_gp(open, "startTime"))
+        var next = ss_clone_state(st.share())
+        next.set_str("llmMs", ss_num(ss_f64(ss_gp(st.share(), "llmMs")) + ss_max0(ev_time - start_t)))
+        next.set_str("openStep", JsVal.of_null())
+        if !is_nullable(ft.share()) {
+            var ft_f = ss_f64(ft)
+            next.set_str("ttftMs", ss_num(ss_f64(ss_gp(st.share(), "ttftMs")) + ss_max0(ft_f - start_t)))
+            next.set_str("ttftSteps", ss_num(ss_f64(ss_gp(st.share(), "ttftSteps")) + 1.0d))
+            var out_tok = ss_usage_output_tokens(ss_gp(data, "usage"))
+            if !is_nullable(out_tok.share()) {
+                next.set_str("decodeMs", ss_num(ss_f64(ss_gp(st.share(), "decodeMs")) + ss_max0(ev_time - ft_f)))
+                next.set_str("decodeTokens", ss_num(ss_f64(ss_gp(st, "decodeTokens")) + ss_f64(out_tok)))
+            }
+        }
+        return next
+    }
+    if etype == "tool/call" {
+        var cid = ss_str(ss_gp(data, "callId"))
+        var pc = ss_copy_obj_except(ss_gp(st.share(), "pendingCalls"), "", false)
+        pc.set_str(cid, ss_num(ev_time))
+        var next = ss_clone_state(st)
+        next.set_str("pendingCalls", pc)
+        return next
+    }
+    if etype == "tool/result" {
+        var cid = ss_str(ss_gp(ss_gp(ss_gp(data, "message"), "source"), "callId"))
+        var old_pc = ss_gp(st.share(), "pendingCalls")
+        if !old_pc.has_own(JsKey.str(cid.clone())) { return st }
+        var disp = ss_f64(ss_gp(old_pc.share(), cid.clone()))
+        var next_pc = ss_copy_obj_except(old_pc, cid, true)
+        var next = ss_clone_state(st.share())
+        next.set_str("toolMs", ss_num(ss_f64(ss_gp(st, "toolMs")) + ss_max0(ev_time - disp)))
+        next.set_str("pendingCalls", next_pc)
+        return next
+    }
+    if etype == "step/end" {
+        var turn_v = ss_gp(data, "turn")
+        var last_t = ss_gp(st.share(), "lastTurn")
+        var same_turn = !is_nullable(last_t.share()) && ss_f64(last_t) == ss_f64(turn_v.share())
+        var turns = ss_f64(ss_gp(st.share(), "turns"))
+        if !same_turn { turns = turns + 1.0d }
+        var steps = ss_f64(ss_gp(st.share(), "steps")) + 1.0d
+        var next = ss_clone_state(st)
+        next.set_str("turns", ss_num(turns))
+        next.set_str("steps", ss_num(steps))
+        next.set_str("lastTurn", turn_v)
+        next.set_str("openStep", JsVal.of_null())
+        return next
+    }
+    if etype == "turn/end" {
+        var pc = ss_gp(st.share(), "pendingCalls")
+        if pc.own_enumerable_string_keys().len() == 0 {
+            return st
+        }
+        var next = ss_clone_state(st)
+        next.set_str("pendingCalls", JsVal.of_object())
+        return next
+    }
+    return st
+}
+
+fn ss_dispatch(op Str, _st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "state_parse" {
+        var v = ss_arg(args, 0)
+        if !ss_validate_state(v.share()) {
+            throw_js_val(new_error_with_stack("invalid sessionStats state", "Error: invalid sessionStats state"))
+        }
+        return v
+    }
+    if op == "state_safe_parse" {
+        var v = ss_arg(args, 0)
+        if ss_validate_state(v.share()) { return ss_safe_result(true, v, "") }
+        return ss_safe_result(false, JsVal.of_undefined(), "invalid sessionStats state")
+    }
+    if op == "view_parse" {
+        var v = ss_arg(args, 0)
+        if !ss_validate_totals(v.share(), true) {
+            throw_js_val(new_error_with_stack("invalid sessionStats view", "Error: invalid sessionStats view"))
+        }
+        return v
+    }
+    if op == "view_safe_parse" {
+        var v = ss_arg(args, 0)
+        if ss_validate_totals(v.share(), true) { return ss_safe_result(true, v, "") }
+        return ss_safe_result(false, JsVal.of_undefined(), "invalid sessionStats view")
+    }
+    if op == "proj_init" { return ss_init() }
+    if op == "proj_apply" { return ss_apply(ss_arg(args, 0), ss_arg(args, 1)) }
+    if op == "proj_view" { return ss_view(ss_arg(args, 0)) }
+    return JsVal.of_undefined()
+}
+
+type SsCb as JsCallable {
+    pub op Str
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ss_dispatch(.op.clone(), JsVal.of_undefined(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SsCb { op: .op.clone() }
+        return c
+    }
+}
+
+fn ss_mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SsCb { op: op })
+}
+
+/// The `sessionStats` unit registered on `ctx.sessionProjections`.
+pub fn session_stats_projection_definition() JsVal {
+    var state_schema = JsVal.of_object()
+    state_schema.set_str("parse", ss_mk_cb("state_parse"))
+    state_schema.set_str("safeParse", ss_mk_cb("state_safe_parse"))
+
+    var view_schema = JsVal.of_object()
+    view_schema.set_str("parse", ss_mk_cb("view_parse"))
+    view_schema.set_str("safeParse", ss_mk_cb("view_safe_parse"))
+
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", view_schema)
+    wire.set_str("view", ss_mk_cb("proj_view"))
+    wire.set_str("summary", JsVal.of_bool(false))
+
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("sessionStats"))
+    def.set_str("stateVersion", JsVal.of_int(1))
+    def.set_str("stateSchema", state_schema)
+    def.set_str("init", ss_mk_cb("proj_init"))
+    def.set_str("apply", ss_mk_cb("proj_apply"))
+    def.set_str("wire", wire)
+    return def
+}
