@@ -1,0 +1,1550 @@
+// Pure Auto port of `@deepseek-ai/dsh-plugin-market-index`
+// (`packages/util/plugin-market-index/src/index.ts`, blob ecfdfcc01005abc9b884d2b64f89f1828323ce60)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.str_to_utf16
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use schemastery.index.js_json_stringify
+use dsh_output_retention.index.or_decode_utf8
+
+pub use types.MarketDeclaration
+pub use types.MarketEngines
+pub use types.MarketIndex
+pub use types.MarketIndexMetadata
+pub use types.MarketInstallTarget
+pub use types.MarketPlugin
+pub use types.MarketPluginMetadata
+pub use types.MarketRepository
+pub use types.MarketSortKeyDeclaration
+pub use types.MarketSource
+pub use types.MarketVersion
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+const PACKAGE_NAME_MAX_LENGTH int = 214
+/// Largest decoded payload of an inline `data:` icon, in bytes.
+pub const MAX_INLINE_ICON_BYTES int = 32768
+const MAX_PUBLISH_TIMESTAMP f64 = 100000000000.0d
+
+/// An index that violates format 1; `path` is the JSON path of the offending value.
+pub type MarketIndexError {
+    pub path Str
+    pub reason Str
+    pub message Str
+    pub raw JsVal
+}
+
+/// Construct a `MarketIndexError` JS error object (`name = "MarketIndexError"`, `path`, `reason`, `message`).
+pub fn new_market_index_error(path Str, reason Str) JsVal {
+    var msg = path.clone() + " " + reason.clone()
+    var err = new_error_with_stack(msg.clone(), "MarketIndexError: " + msg)
+    err.set_str("name", JsVal.of_str("MarketIndexError"))
+    err.set_str("path", JsVal.of_str(path))
+    err.set_str("reason", JsVal.of_str(reason))
+    return err
+}
+
+fn pm_fail(path Str, reason Str) JsVal {
+    throw_js_val(new_market_index_error(path, reason))
+    return JsVal.of_undefined()
+}
+
+fn pm_gp(obj JsVal, key Str) JsVal {
+    if obj.tag() == TAG_UNDEF || obj.tag() == TAG_NULL { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pm_has_own(obj JsVal, key Str) bool {
+    return obj.has_own(JsKey.str(key))
+}
+
+fn pm_push_utf8(bytes List<int>, cp int) void {
+    if cp <= 0x7f { bytes.push(cp); return }
+    if cp <= 0x7ff {
+        bytes.push(0xc0 | (cp / 64))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    if cp <= 0xffff {
+        bytes.push(0xe0 | (cp / 4096))
+        bytes.push(0x80 | ((cp / 64) & 0x3f))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    bytes.push(0xf0 | (cp / 262144))
+    bytes.push(0x80 | ((cp / 4096) & 0x3f))
+    bytes.push(0x80 | ((cp / 64) & 0x3f))
+    bytes.push(0x80 | (cp & 0x3f))
+}
+
+fn pm_utf16_slice(units List<int>, start_idx int, end_excl int) Str {
+    if start_idx >= end_excl { return "" }
+    var bytes = List<int>.new()
+    var i = start_idx
+    while i < end_excl {
+        var u = units.get(i)
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < end_excl {
+            var lo = units.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                var cp = 0x10000 + ((u - 0xd800) * 1024) + (lo - 0xdc00)
+                pm_push_utf8(bytes, cp)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xd800 && u <= 0xdfff { pm_push_utf8(bytes, 0xfffd) }
+        else { pm_push_utf8(bytes, u) }
+        i = i + 1
+    }
+    return or_decode_utf8(bytes)
+}
+
+fn pm_is_ws(u int) bool {
+    return u == 0x20 || u == 0x09 || u == 0x0a || u == 0x0d || u == 0x0b || u == 0x0c || u == 0xa0 || u == 0x1680 || (u >= 0x2000 && u <= 0x200a) || u == 0x2028 || u == 0x2029 || u == 0x202f || u == 0x205f || u == 0x3000 || u == 0xfeff
+}
+
+fn pm_trim(s Str) Str {
+    var u = str_to_utf16(s)
+    var a = 0
+    var b = u.len()
+    while a < b && pm_is_ws(u.get(a)) { a = a + 1 }
+    while b > a && pm_is_ws(u.get(b - 1)) { b = b - 1 }
+    return pm_utf16_slice(u, a, b)
+}
+
+fn pm_ascii_lower(s Str) Str {
+    var u = str_to_utf16(s)
+    var out = List<int>.new()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c >= 0x41 && c <= 0x5a { c = c + 32 }
+        if c >= 0xd800 && c <= 0xdbff && i + 1 < u.len() {
+            var lo = u.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                var cp = 0x10000 + ((c - 0xd800) * 1024) + (lo - 0xdc00)
+                pm_push_utf8(out, cp)
+                i = i + 2
+                continue
+            }
+        }
+        if c >= 0xd800 && c <= 0xdfff { pm_push_utf8(out, 0xfffd) }
+        else { pm_push_utf8(out, c) }
+        i = i + 1
+    }
+    return or_decode_utf8(out)
+}
+
+fn pm_starts_with(s Str, pfx Str) bool {
+    var su = str_to_utf16(s)
+    var pu = str_to_utf16(pfx)
+    if pu.len() > su.len() { return false }
+    var i = 0
+    while i < pu.len() {
+        if su.get(i) != pu.get(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn pm_ends_with(s Str, sfx Str) bool {
+    var su = str_to_utf16(s)
+    var pu = str_to_utf16(sfx)
+    if pu.len() > su.len() { return false }
+    var off = su.len() - pu.len()
+    var i = 0
+    while i < pu.len() {
+        if su.get(off + i) != pu.get(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn pm_split_char(s Str, ch int) List<Str> {
+    var u = str_to_utf16(s)
+    var out = List<Str>.new()
+    var start = 0
+    var i = 0
+    while i < u.len() {
+        if u.get(i) == ch {
+            var part = pm_utf16_slice(u, start, i)
+            out.push(part.move)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var tail = pm_utf16_slice(u, start, u.len())
+    out.push(tail.move)
+    return out
+}
+
+fn pm_contains_char(s Str, ch int) bool {
+    var u = str_to_utf16(s)
+    var i = 0
+    while i < u.len() {
+        if u.get(i) == ch { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn pm_is_digit(c int) bool { return c >= 0x30 && c <= 0x39 }
+fn pm_is_lower(c int) bool { return c >= 0x61 && c <= 0x7a }
+fn pm_is_alpha(c int) bool { return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) }
+fn pm_is_alnum(c int) bool { return pm_is_alpha(c) || pm_is_digit(c) }
+fn pm_is_hex_lower(c int) bool { return pm_is_digit(c) || (c >= 0x61 && c <= 0x66) }
+
+fn pm_is_language_id(s Str) bool {
+    var parts = pm_split_char(s, 0x2d)
+    if parts.len() == 0 { return false }
+    var p0 = str_to_utf16(parts.get(0).clone())
+    if p0.len() < 2 || p0.len() > 8 { return false }
+    var i = 0
+    while i < p0.len() {
+        if !pm_is_lower(p0.get(i)) { return false }
+        i = i + 1
+    }
+    var k = 1
+    while k < parts.len() {
+        var pk = str_to_utf16(parts.get(k).clone())
+        if pk.len() < 1 || pk.len() > 8 { return false }
+        var j = 0
+        while j < pk.len() {
+            var c = pk.get(j)
+            if !pm_is_lower(c) && !pm_is_digit(c) { return false }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    return true
+}
+
+fn pm_is_pkg_part(u List<int>, start_idx int, end_excl int) bool {
+    if start_idx >= end_excl { return false }
+    var c0 = u.get(start_idx)
+    if !pm_is_lower(c0) && !pm_is_digit(c0) { return false }
+    var i = start_idx + 1
+    while i < end_excl {
+        var c = u.get(i)
+        var ok = pm_is_lower(c) || pm_is_digit(c) || c == 0x2e || c == 0x5f || c == 0x7e || c == 0x2d
+        if !ok { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn pm_is_package_name(s Str) bool {
+    var u = str_to_utf16(s)
+    if u.len() == 0 || u.len() > PACKAGE_NAME_MAX_LENGTH { return false }
+    if u.get(0) == 0x40 {
+        var slash = -1
+        var i = 1
+        while i < u.len() {
+            if u.get(i) == 0x2f { slash = i; break }
+            i = i + 1
+        }
+        if slash < 2 || slash >= u.len() - 1 { return false }
+        return pm_is_pkg_part(u, 1, slash) && pm_is_pkg_part(u, slash + 1, u.len())
+    }
+    return pm_is_pkg_part(u, 0, u.len())
+}
+
+fn pm_is_commit(s Str) bool {
+    var u = str_to_utf16(s)
+    if u.len() != 40 { return false }
+    var i = 0
+    while i < 40 {
+        if !pm_is_hex_lower(u.get(i)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn pm_is_path_segment(s Str) bool {
+    if s == "" || s == "." || s == ".." { return false }
+    var u = str_to_utf16(s)
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        var ok = pm_is_alnum(c) || c == 0x2e || c == 0x5f || c == 0x40 || c == 0x2b || c == 0x2d
+        if !ok { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// =========================================================================
+// Pure-Auto SemVer 2.0.0 exact validator, rcompare, and validRange
+// =========================================================================
+
+fn pm_is_numeric_ident(s Str) bool {
+    var u = str_to_utf16(s)
+    if u.len() == 0 { return false }
+    if u.len() > 1 && u.get(0) == 0x30 { return false }
+    var i = 0
+    while i < u.len() {
+        if !pm_is_digit(u.get(i)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn pm_is_all_digits(s Str) bool {
+    var u = str_to_utf16(s)
+    if u.len() == 0 { return false }
+    var i = 0
+    while i < u.len() {
+        if !pm_is_digit(u.get(i)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn pm_is_semver_exact(s Str) bool {
+    var u = str_to_utf16(s.clone())
+    var n = u.len()
+    var plus_pos = -1
+    var i = 0
+    while i < n {
+        if u.get(i) == 0x2b { plus_pos = i; break }
+        i = i + 1
+    }
+    var main_pre_end = n
+    if plus_pos >= 0 {
+        main_pre_end = plus_pos
+        var build = pm_utf16_slice(u, plus_pos + 1, n)
+        var bparts = pm_split_char(build, 0x2e)
+        var bi = 0
+        while bi < bparts.len() {
+            var bp = str_to_utf16(bparts.get(bi).clone())
+            if bp.len() == 0 { return false }
+            var bj = 0
+            while bj < bp.len() {
+                var c = bp.get(bj)
+                if !pm_is_alnum(c) && c != 0x2d { return false }
+                bj = bj + 1
+            }
+            bi = bi + 1
+        }
+    }
+    var dash_pos = -1
+    var k = 0
+    while k < main_pre_end {
+        if u.get(k) == 0x2d { dash_pos = k; break }
+        k = k + 1
+    }
+    var core_end = main_pre_end
+    if dash_pos >= 0 {
+        core_end = dash_pos
+        var pre = pm_utf16_slice(u, dash_pos + 1, main_pre_end)
+        var pparts = pm_split_char(pre, 0x2e)
+        var pi = 0
+        while pi < pparts.len() {
+            var ps = pparts.get(pi).clone()
+            var pu = str_to_utf16(ps.clone())
+            if pu.len() == 0 { return false }
+            var has_non_dig = false
+            var pj = 0
+            while pj < pu.len() {
+                var c = pu.get(pj)
+                if !pm_is_alnum(c) && c != 0x2d { return false }
+                if !pm_is_digit(c) { has_non_dig = true }
+                pj = pj + 1
+            }
+            if !has_non_dig {
+                if pu.len() > 1 && pu.get(0) == 0x30 { return false }
+            }
+            pi = pi + 1
+        }
+    }
+    var core = pm_utf16_slice(u, 0, core_end)
+    var cparts = pm_split_char(core, 0x2e)
+    if cparts.len() != 3 { return false }
+    return pm_is_numeric_ident(cparts.get(0).clone()) && pm_is_numeric_ident(cparts.get(1).clone()) && pm_is_numeric_ident(cparts.get(2).clone())
+}
+
+fn pm_cmp_dec_str(a Str, b Str) int {
+    var au = str_to_utf16(a)
+    var bu = str_to_utf16(b)
+    if au.len() != bu.len() {
+        if au.len() < bu.len() { return -1 }
+        return 1
+    }
+    var i = 0
+    while i < au.len() {
+        var ac = au.get(i)
+        var bc = bu.get(i)
+        if ac != bc {
+            if ac < bc { return -1 }
+            return 1
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn pm_cmp_ascii_str(a Str, b Str) int {
+    var au = str_to_utf16(a)
+    var bu = str_to_utf16(b)
+    var m = au.len()
+    if bu.len() < m { m = bu.len() }
+    var i = 0
+    while i < m {
+        var ac = au.get(i)
+        var bc = bu.get(i)
+        if ac != bc {
+            if ac < bc { return -1 }
+            return 1
+        }
+        i = i + 1
+    }
+    if au.len() < bu.len() { return -1 }
+    if au.len() > bu.len() { return 1 }
+    return 0
+}
+
+fn pm_semver_core_and_pre(s Str) JsVal {
+    var u = str_to_utf16(s)
+    var end = u.len()
+    var i = 0
+    while i < u.len() {
+        if u.get(i) == 0x2b { end = i; break }
+        i = i + 1
+    }
+    var dash = -1
+    var k = 0
+    while k < end {
+        if u.get(k) == 0x2d { dash = k; break }
+        k = k + 1
+    }
+    var core_s = pm_utf16_slice(u, 0, end)
+    var pre_s = ""
+    if dash >= 0 {
+        core_s = pm_utf16_slice(u, 0, dash)
+        pre_s = pm_utf16_slice(u, dash + 1, end)
+    }
+    var o = JsVal.of_object()
+    o.set_str("core", JsVal.of_str(core_s))
+    o.set_str("pre", JsVal.of_str(pre_s))
+    return o
+}
+
+fn pm_semver_compare(a Str, b Str) int {
+    var pa = pm_semver_core_and_pre(a)
+    var pb = pm_semver_core_and_pre(b)
+    var ac = pm_split_char(pm_gp(pa.share(), "core").as_str(), 0x2e)
+    var bc = pm_split_char(pm_gp(pb.share(), "core").as_str(), 0x2e)
+    var i = 0
+    while i < 3 {
+        var d = pm_cmp_dec_str(ac.get(i).clone(), bc.get(i).clone())
+        if d != 0 { return d }
+        i = i + 1
+    }
+    var apre = pm_gp(pa, "pre").as_str()
+    var bpre = pm_gp(pb, "pre").as_str()
+    if apre == "" && bpre == "" { return 0 }
+    if apre == "" { return 1 }
+    if bpre == "" { return -1 }
+    var ap = pm_split_char(apre, 0x2e)
+    var bp = pm_split_char(bpre, 0x2e)
+    var m = ap.len()
+    if bp.len() < m { m = bp.len() }
+    var j = 0
+    while j < m {
+        var as1 = ap.get(j).clone()
+        var bs1 = bp.get(j).clone()
+        var anum = pm_is_all_digits(as1.clone())
+        var bnum = pm_is_all_digits(bs1.clone())
+        if anum && bnum {
+            var dn = pm_cmp_dec_str(as1, bs1)
+            if dn != 0 { return dn }
+        } else if anum {
+            return -1
+        } else if bnum {
+            return 1
+        } else {
+            var ds = pm_cmp_ascii_str(as1, bs1)
+            if ds != 0 { return ds }
+        }
+        j = j + 1
+    }
+    if ap.len() < bp.len() { return -1 }
+    if ap.len() > bp.len() { return 1 }
+    return 0
+}
+
+fn pm_is_xr_part(s Str) bool {
+    if s == "*" || s == "x" || s == "X" { return true }
+    return pm_is_numeric_ident(s)
+}
+
+fn pm_is_partial_ver(raw Str) bool {
+    var s = raw
+    if pm_starts_with(s.clone(), "v") || pm_starts_with(s.clone(), "V") || pm_starts_with(s.clone(), "=") {
+        var u0 = str_to_utf16(s)
+        s = pm_utf16_slice(u0, 1, u0.len())
+    }
+    var u = str_to_utf16(s.clone())
+    if u.len() == 0 { return false }
+    var plus_pos = -1
+    var i = 0
+    while i < u.len() {
+        if u.get(i) == 0x2b { plus_pos = i; break }
+        i = i + 1
+    }
+    var main_end = u.len()
+    if plus_pos >= 0 {
+        main_end = plus_pos
+        var build = pm_utf16_slice(u, plus_pos + 1, u.len())
+        var bparts = pm_split_char(build, 0x2e)
+        var bi = 0
+        while bi < bparts.len() {
+            var bp = str_to_utf16(bparts.get(bi).clone())
+            if bp.len() == 0 { return false }
+            var bj = 0
+            while bj < bp.len() {
+                var c = bp.get(bj)
+                if !pm_is_alnum(c) && c != 0x2d { return false }
+                bj = bj + 1
+            }
+            bi = bi + 1
+        }
+    }
+    var dash_pos = -1
+    var k = 0
+    while k < main_end {
+        if u.get(k) == 0x2d { dash_pos = k; break }
+        k = k + 1
+    }
+    var core_end = main_end
+    if dash_pos >= 0 {
+        core_end = dash_pos
+        var pre = pm_utf16_slice(u, dash_pos + 1, main_end)
+        var pparts = pm_split_char(pre, 0x2e)
+        var pi = 0
+        while pi < pparts.len() {
+            var ps = pparts.get(pi).clone()
+            var pu = str_to_utf16(ps)
+            if pu.len() == 0 { return false }
+            var pj = 0
+            while pj < pu.len() {
+                var c = pu.get(pj)
+                if !pm_is_alnum(c) && c != 0x2d { return false }
+                pj = pj + 1
+            }
+            pi = pi + 1
+        }
+    }
+    var core = pm_utf16_slice(u, 0, core_end)
+    var cparts = pm_split_char(core, 0x2e)
+    if cparts.len() < 1 || cparts.len() > 3 { return false }
+    var ci = 0
+    while ci < cparts.len() {
+        if !pm_is_xr_part(cparts.get(ci).clone()) { return false }
+        ci = ci + 1
+    }
+    return true
+}
+
+fn pm_split_ws_tokens(s Str) List<Str> {
+    var u = str_to_utf16(s)
+    var out = List<Str>.new()
+    var i = 0
+    while i < u.len() {
+        while i < u.len() && pm_is_ws(u.get(i)) { i = i + 1 }
+        if i >= u.len() { break }
+        var start = i
+        while i < u.len() && !pm_is_ws(u.get(i)) { i = i + 1 }
+        var tok = pm_utf16_slice(u, start, i)
+        out.push(tok.move)
+    }
+    return out
+}
+
+fn pm_is_valid_comparator_token(tok Str) bool {
+    if tok == "*" || tok == "x" || tok == "X" { return true }
+    var u = str_to_utf16(tok.clone())
+    var off = 0
+    if u.len() >= 2 {
+        var c0 = u.get(0)
+        var c1 = u.get(1)
+        if (c0 == 0x3e || c0 == 0x3c) && c1 == 0x3d { off = 2 }
+        else if c0 == 0x7e && c1 == 0x3e { off = 2 }
+    }
+    if off == 0 && u.len() >= 1 {
+        var c0 = u.get(0)
+        if c0 == 0x3e || c0 == 0x3c || c0 == 0x3d || c0 == 0x5e || c0 == 0x7e { off = 1 }
+    }
+    var rest = pm_utf16_slice(u, off, u.len())
+    return pm_is_partial_ver(rest)
+}
+
+fn pm_is_valid_semver_clause(clause Str) bool {
+    var trimmed = pm_trim(clause)
+    if trimmed == "" || trimmed == "*" { return true }
+    var raw_toks = pm_split_ws_tokens(trimmed)
+    var toks = List<Str>.new()
+    var i = 0
+    while i < raw_toks.len() {
+        var t = raw_toks.get(i).clone()
+        if (t == ">=" || t == "<=" || t == ">" || t == "<" || t == "=" || t == "^" || t == "~" || t == "~>") && i + 1 < raw_toks.len() {
+            var merged = t + raw_toks.get(i + 1).clone()
+            toks.push(merged.move)
+            i = i + 2
+            continue
+        }
+        toks.push(t.move)
+        i = i + 1
+    }
+    var k = 0
+    while k < toks.len() {
+        if k + 2 < toks.len() && toks.get(k + 1) == "-" {
+            if !pm_is_partial_ver(toks.get(k).clone()) || !pm_is_partial_ver(toks.get(k + 2).clone()) {
+                return false
+            }
+            k = k + 3
+            continue
+        }
+        if !pm_is_valid_comparator_token(toks.get(k).clone()) { return false }
+        k = k + 1
+    }
+    return true
+}
+
+fn pm_semver_valid_range(range_s Str) bool {
+    var u = str_to_utf16(range_s.clone())
+    var clauses = List<Str>.new()
+    var start = 0
+    var i = 0
+    while i < u.len() {
+        if u.get(i) == 0x7c && i + 1 < u.len() && u.get(i + 1) == 0x7c {
+            var cl = pm_utf16_slice(u, start, i)
+            clauses.push(cl.move)
+            i = i + 2
+            start = i
+            continue
+        }
+        i = i + 1
+    }
+    var tail = pm_utf16_slice(u, start, u.len())
+    clauses.push(tail.move)
+    var any_ok = false
+    var ci = 0
+    while ci < clauses.len() {
+        if !pm_is_valid_semver_clause(clauses.get(ci).clone()) { return false }
+        any_ok = true
+        ci = ci + 1
+    }
+    return any_ok
+}
+
+// =========================================================================
+// Pure-Auto WHATWG URL parser & relative URL resolver
+// =========================================================================
+
+fn pm_scheme_end(u List<int>) int {
+    if u.len() < 2 || !pm_is_alpha(u.get(0)) { return -1 }
+    var i = 1
+    while i < u.len() {
+        var c = u.get(i)
+        if c == 0x3a { return i }
+        var ok = pm_is_alnum(c) || c == 0x2b || c == 0x2d || c == 0x2e
+        if !ok { return -1 }
+        i = i + 1
+    }
+    return -1
+}
+
+fn pm_is_special_scheme(proto Str) bool {
+    return proto == "http:" || proto == "https:" || proto == "ws:" || proto == "wss:" || proto == "ftp:" || proto == "file:"
+}
+
+fn pm_default_port(proto Str) Str {
+    if proto == "http:" || proto == "ws:" { return "80" }
+    if proto == "https:" || proto == "wss:" { return "443" }
+    if proto == "ftp:" { return "21" }
+    return ""
+}
+
+fn pm_validate_host(host Str) bool {
+    var u = str_to_utf16(host)
+    if u.len() == 0 { return false }
+    if u.get(0) == 0x5b {
+        if u.len() < 3 || u.get(u.len() - 1) != 0x5d { return false }
+        var i = 1
+        while i < u.len() - 1 {
+            var c = u.get(i)
+            var ok = pm_is_alnum(c) || c == 0x3a || c == 0x2e
+            if !ok { return false }
+            i = i + 1
+        }
+        return true
+    }
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c <= 0x20 || c == 0x23 || c == 0x2f || c == 0x3a || c == 0x3c || c == 0x3e || c == 0x3f || c == 0x40 || c == 0x5b || c == 0x5c || c == 0x5d || c == 0x5e || c == 0x7c {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn pm_normalize_path(raw_path Str) Str {
+    var p = raw_path
+    if !pm_starts_with(p.clone(), "/") { p = "/" + p }
+    var segs = pm_split_char(p, 0x2f)
+    var stack = List<Str>.new()
+    var i = 1
+    while i < segs.len() {
+        var seg = segs.get(i).clone()
+        var is_last = i == segs.len() - 1
+        if seg == "." {
+            if is_last { stack.push("") }
+        } else if seg == ".." {
+            if stack.len() > 0 {
+                var rebuilt = List<Str>.new()
+                var k = 0
+                while k < stack.len() - 1 {
+                    var item = stack.get(k).clone()
+                    rebuilt.push(item.move)
+                    k = k + 1
+                }
+                stack = rebuilt
+            }
+            if is_last { stack.push("") }
+        } else {
+            stack.push(seg.move)
+        }
+        i = i + 1
+    }
+    if stack.len() == 0 { return "/" }
+    var out = ""
+    var j = 0
+    while j < stack.len() {
+        out = out + "/" + stack.get(j).clone()
+        j = j + 1
+    }
+    return out
+}
+
+fn pm_parse_abs_url(raw Str) JsVal {
+    var s = pm_trim(raw)
+    var u = str_to_utf16(s.clone())
+    var colon = pm_scheme_end(u)
+    var bad = JsVal.of_object(); bad.set_str("ok", JsVal.of_bool(false))
+    if colon < 0 { return bad }
+    var proto = pm_ascii_lower(pm_utf16_slice(u, 0, colon + 1))
+
+    // Split #fragment and ?query first on opaque or hierarchical tail
+    var hash_pos = -1
+    var i = colon + 1
+    while i < u.len() {
+        if u.get(i) == 0x23 { hash_pos = i; break }
+        i = i + 1
+    }
+    var frag_part = ""
+    var before_hash_end = u.len()
+    if hash_pos >= 0 {
+        frag_part = pm_utf16_slice(u, hash_pos, u.len())
+        before_hash_end = hash_pos
+    }
+    var q_pos = -1
+    var q = colon + 1
+    while q < before_hash_end {
+        if u.get(q) == 0x3f { q_pos = q; break }
+        q = q + 1
+    }
+    var query_part = ""
+    var body_end = before_hash_end
+    if q_pos >= 0 {
+        query_part = pm_utf16_slice(u, q_pos, before_hash_end)
+        body_end = q_pos
+    }
+
+    if !pm_is_special_scheme(proto.clone()) {
+        var opaque_body = pm_utf16_slice(u, colon + 1, body_end)
+        var res = JsVal.of_object()
+        res.set_str("ok", JsVal.of_bool(true))
+        res.set_str("protocol", JsVal.of_str(proto.clone()))
+        res.set_str("username", JsVal.of_str(""))
+        res.set_str("password", JsVal.of_str(""))
+        res.set_str("host", JsVal.of_str(""))
+        res.set_str("origin", JsVal.of_str("null"))
+        res.set_str("pathname", JsVal.of_str(opaque_body.clone()))
+        res.set_str("href", JsVal.of_str(proto + opaque_body + query_part + frag_part))
+        return res
+    }
+
+    if proto == "file:" {
+        if colon + 2 >= body_end || u.get(colon + 1) != 0x2f || u.get(colon + 2) != 0x2f { return bad }
+        var rest_start = colon + 3
+        var path_raw = pm_utf16_slice(u, rest_start, body_end)
+        var norm_p = pm_normalize_path(path_raw)
+        var res = JsVal.of_object()
+        res.set_str("ok", JsVal.of_bool(true))
+        res.set_str("protocol", JsVal.of_str("file:"))
+        res.set_str("username", JsVal.of_str(""))
+        res.set_str("password", JsVal.of_str(""))
+        res.set_str("host", JsVal.of_str(""))
+        res.set_str("origin", JsVal.of_str("null"))
+        res.set_str("pathname", JsVal.of_str(norm_p.clone()))
+        res.set_str("href", JsVal.of_str("file://" + norm_p + query_part + frag_part))
+        return res
+    }
+
+    // Special network scheme: must have //
+    if colon + 2 >= body_end || u.get(colon + 1) != 0x2f || u.get(colon + 2) != 0x2f { return bad }
+    var auth_start = colon + 3
+    var path_start = body_end
+    var k = auth_start
+    while k < body_end {
+        if u.get(k) == 0x2f || u.get(k) == 0x5c { path_start = k; break }
+        k = k + 1
+    }
+    var auth_raw = pm_utf16_slice(u, auth_start, path_start)
+    var auth_u = str_to_utf16(auth_raw.clone())
+    var at_pos = -1
+    var ai = auth_u.len() - 1
+    while ai >= 0 {
+        if auth_u.get(ai) == 0x40 { at_pos = ai; break }
+        ai = ai - 1
+    }
+    var user = ""
+    var pass = ""
+    var hostport = auth_raw
+    if at_pos >= 0 {
+        var userinfo = pm_utf16_slice(auth_u, 0, at_pos)
+        var ui_u = str_to_utf16(userinfo.clone())
+        var uc = -1
+        var j = 0
+        while j < ui_u.len() {
+            if ui_u.get(j) == 0x3a { uc = j; break }
+            j = j + 1
+        }
+        if uc >= 0 {
+            user = pm_utf16_slice(ui_u, 0, uc)
+            pass = pm_utf16_slice(ui_u, uc + 1, ui_u.len())
+        } else {
+            user = userinfo
+        }
+        hostport = pm_utf16_slice(auth_u, at_pos + 1, auth_u.len())
+    }
+
+    var hp_u = str_to_utf16(hostport.clone())
+    var port_colon = -1
+    if hp_u.len() > 0 && hp_u.get(0) == 0x5b {
+        var close_b = -1
+        var bi = 1
+        while bi < hp_u.len() {
+            if hp_u.get(bi) == 0x5d { close_b = bi; break }
+            bi = bi + 1
+        }
+        if close_b < 0 { return bad }
+        if close_b + 1 < hp_u.len() {
+            if hp_u.get(close_b + 1) != 0x3a { return bad }
+            port_colon = close_b + 1
+        }
+    } else {
+        var pi = hp_u.len() - 1
+        while pi >= 0 {
+            if hp_u.get(pi) == 0x3a { port_colon = pi; break }
+            pi = pi - 1
+        }
+    }
+    var hostname = hostport
+    var port = ""
+    if port_colon >= 0 {
+        hostname = pm_utf16_slice(hp_u, 0, port_colon)
+        port = pm_utf16_slice(hp_u, port_colon + 1, hp_u.len())
+        if port != "" {
+            if !pm_is_all_digits(port.clone()) { return bad }
+        }
+    }
+    var low_host = pm_ascii_lower(hostname)
+    if !pm_validate_host(low_host.clone()) { return bad }
+    var eff_port = port
+    if eff_port == pm_default_port(proto.clone()) { eff_port = "" }
+    var host_final = low_host
+    if eff_port != "" { host_final = host_final + ":" + eff_port }
+
+    var raw_path = "/"
+    if path_start < body_end {
+        raw_path = pm_utf16_slice(u, path_start, body_end)
+    }
+    var norm_path = pm_normalize_path(raw_path)
+    var auth_out = host_final.clone()
+    if user != "" || pass != "" {
+        if pass != "" { auth_out = user.clone() + ":" + pass.clone() + "@" + auth_out }
+        else { auth_out = user.clone() + "@" + auth_out }
+    }
+    var origin = proto.clone() + "//" + host_final.clone()
+    var href = proto.clone() + "//" + auth_out + norm_path.clone() + query_part + frag_part
+
+    var res = JsVal.of_object()
+    res.set_str("ok", JsVal.of_bool(true))
+    res.set_str("protocol", JsVal.of_str(proto))
+    res.set_str("username", JsVal.of_str(user))
+    res.set_str("password", JsVal.of_str(pass))
+    res.set_str("host", JsVal.of_str(host_final))
+    res.set_str("origin", JsVal.of_str(origin))
+    res.set_str("pathname", JsVal.of_str(norm_path))
+    res.set_str("href", JsVal.of_str(href))
+    return res
+}
+
+fn pm_resolve_url(raw Str, base_url JsVal) JsVal {
+    var s = pm_trim(raw)
+    var u = str_to_utf16(s.clone())
+    if pm_scheme_end(u) >= 0 {
+        return pm_parse_abs_url(s)
+    }
+    var base_proto = pm_gp(base_url.share(), "protocol").as_str()
+    if pm_starts_with(s.clone(), "//") {
+        return pm_parse_abs_url(base_proto + s)
+    }
+    var base_host = pm_gp(base_url.share(), "host").as_str()
+    var base_path = pm_gp(base_url, "pathname").as_str()
+    var prefix = base_proto.clone() + "//" + base_host
+    if pm_starts_with(s.clone(), "/") {
+        return pm_parse_abs_url(prefix + s)
+    }
+    if s == "" {
+        return pm_parse_abs_url(prefix + base_path)
+    }
+    var bp_u = str_to_utf16(base_path.clone())
+    var last_slash = -1
+    var i = bp_u.len() - 1
+    while i >= 0 {
+        if bp_u.get(i) == 0x2f { last_slash = i; break }
+        i = i - 1
+    }
+    var dir = "/"
+    if last_slash >= 0 { dir = pm_utf16_slice(bp_u, 0, last_slash + 1) }
+    return pm_parse_abs_url(prefix + dir + s)
+}
+
+// =========================================================================
+// Market Index format 1 validation
+// =========================================================================
+
+fn pm_object_at(val JsVal, path Str) JsVal {
+    if val.tag() != TAG_OBJECT {
+        return pm_fail(path, "must be an object")
+    }
+    return val
+}
+
+fn pm_has_non_ws(s Str) bool {
+    var u = str_to_utf16(s)
+    var i = 0
+    while i < u.len() {
+        if !pm_is_ws(u.get(i)) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn pm_string_at(val JsVal, path Str) Str {
+    if val.tag() != TAG_STR {
+        var _f = pm_fail(path, "must be a string with a non-whitespace character")
+        return ""
+    }
+    var s = val.as_str()
+    if !pm_has_non_ws(s.clone()) {
+        var _f = pm_fail(path, "must be a string with a non-whitespace character")
+        return ""
+    }
+    return s
+}
+
+fn pm_localized_text(val JsVal, path Str) JsVal {
+    if val.tag() == TAG_STR {
+        return JsVal.of_str(pm_string_at(val, path))
+    }
+    var obj = pm_object_at(val, path.clone())
+    var out = JsVal.of_object()
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var lang = keys.get(i).clone()
+        if !pm_is_language_id(lang.clone()) {
+            return pm_fail(path.clone() + "." + lang, "must be keyed by a lowercase language id")
+        }
+        var txt = pm_string_at(pm_gp(obj.share(), lang.clone()), path.clone() + "." + lang.clone())
+        out.set_str(lang, JsVal.of_str(txt))
+        i = i + 1
+    }
+    if !pm_has_own(out.share(), "en") {
+        return pm_fail(path, "must contain en")
+    }
+    return out
+}
+
+fn pm_declarations(val JsVal, path Str, is_sort bool) JsVal {
+    var obj = pm_object_at(val, path.clone())
+    var out = JsVal.of_object()
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var id = keys.get(i).clone()
+        if id == "" {
+            return pm_fail(path, "must not declare an empty id")
+        }
+        var at = path.clone() + "." + id.clone()
+        var mem = pm_object_at(pm_gp(obj.share(), id.clone()), at.clone())
+        var entry = JsVal.of_object()
+        if is_sort {
+            var ord = pm_gp(mem.share(), "order")
+            if ord.tag() != TAG_STR || (ord.as_str() != "asc" && ord.as_str() != "desc") {
+                return pm_fail(at + ".order", "must be \"asc\" or \"desc\"")
+            }
+            entry.set_str("title", pm_localized_text(pm_gp(mem, "title"), at + ".title"))
+            entry.set_str("order", ord)
+        } else {
+            entry.set_str("title", pm_localized_text(pm_gp(mem, "title"), at + ".title"))
+        }
+        out.set_str(id, entry)
+        i = i + 1
+    }
+    return out
+}
+
+fn pm_index_metadata(val JsVal, path Str) JsVal {
+    var obj = JsVal.of_object()
+    if val.tag() != TAG_UNDEF {
+        obj = pm_object_at(val, path.clone())
+    }
+    var cats = JsVal.of_object()
+    if pm_has_own(obj.share(), "categories") {
+        cats = pm_declarations(pm_gp(obj.share(), "categories"), path.clone() + ".categories", false)
+    }
+    var labs = JsVal.of_object()
+    if pm_has_own(obj.share(), "labels") {
+        labs = pm_declarations(pm_gp(obj.share(), "labels"), path.clone() + ".labels", false)
+    }
+    var sks = JsVal.of_object()
+    if pm_has_own(obj.share(), "sortKeys") {
+        sks = pm_declarations(pm_gp(obj, "sortKeys"), path + ".sortKeys", true)
+    }
+    var out = JsVal.of_object()
+    out.set_str("categories", cats)
+    out.set_str("labels", labs)
+    out.set_str("sortKeys", sks)
+    return out
+}
+
+fn pm_declared_id(val JsVal, path Str, declared JsVal) Str {
+    var id = pm_string_at(val, path.clone())
+    if !pm_has_own(declared, id.clone()) {
+        var qid = js_json_stringify(JsVal.of_str(id))
+        var _f = pm_fail(path, "references undeclared id " + qid)
+        return ""
+    }
+    return id
+}
+
+fn pm_is_finite_num(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT || t == TAG_NEG_ZERO { return true }
+    if t == TAG_FLOAT { return v.is_finite_number() }
+    return false
+}
+
+fn pm_plugin_metadata(val JsVal, path Str, idx_meta JsVal) JsVal {
+    var obj = JsVal.of_object()
+    if val.tag() != TAG_UNDEF && val.tag() != TAG_NULL {
+        obj = pm_object_at(val, path.clone())
+    }
+    var out = JsVal.of_object()
+    if pm_has_own(obj.share(), "category") {
+        var cv = pm_gp(obj.share(), "category")
+        if cv.tag() != TAG_NULL {
+            var cid = pm_declared_id(cv, path.clone() + ".category", pm_gp(idx_meta.share(), "categories"))
+            out.set_str("category", JsVal.of_str(cid))
+        }
+    }
+    var keywords = JsVal.of_array()
+    if pm_has_own(obj.share(), "keywords") {
+        var kv = pm_gp(obj.share(), "keywords")
+        if kv.tag() != TAG_NULL {
+            if kv.tag() != TAG_ARRAY {
+                return pm_fail(path.clone() + ".keywords", "must be an array")
+            }
+            var ki = 0
+            while ki < kv.arr_len() {
+                var kw = kv.arr_get(ki)
+                if kw.tag() != TAG_STR {
+                    return pm_fail(path.clone() + ".keywords[" + ki.to(Str) + "]", "must be a string")
+                }
+                keywords.arr_push(kw)
+                ki = ki + 1
+            }
+        }
+    }
+    var labels = JsVal.of_array()
+    if pm_has_own(obj.share(), "labels") {
+        var lv = pm_gp(obj.share(), "labels")
+        if lv.tag() != TAG_NULL {
+            if lv.tag() != TAG_ARRAY {
+                return pm_fail(path.clone() + ".labels", "must be an array")
+            }
+            var seen_l = JsVal.of_object()
+            var li = 0
+            while li < lv.arr_len() {
+                var lid = pm_declared_id(lv.arr_get(li), path.clone() + ".labels[" + li.to(Str) + "]", pm_gp(idx_meta.share(), "labels"))
+                if pm_has_own(seen_l.share(), lid.clone()) {
+                    return pm_fail(path.clone() + ".labels", "must not repeat a label")
+                }
+                seen_l.set_str(lid.clone(), JsVal.of_bool(true))
+                labels.arr_push(JsVal.of_str(lid))
+                li = li + 1
+            }
+        }
+    }
+    var sort_keys = JsVal.of_object()
+    if pm_has_own(obj.share(), "sortKeys") {
+        var sv = pm_gp(obj, "sortKeys")
+        if sv.tag() != TAG_NULL {
+            var sobj = pm_object_at(sv, path.clone() + ".sortKeys")
+            var skeys = sobj.own_enumerable_string_keys()
+            var decl_sk = pm_gp(idx_meta, "sortKeys")
+            var si = 0
+            while si < skeys.len() {
+                var sid = skeys.get(si).clone()
+                var _ok = pm_declared_id(JsVal.of_str(sid.clone()), path.clone() + ".sortKeys." + sid.clone(), decl_sk.share())
+                var sval = pm_gp(sobj.share(), sid.clone())
+                if sval.tag() != TAG_NULL {
+                    if !pm_is_finite_num(sval.share()) {
+                        return pm_fail(path.clone() + ".sortKeys." + sid, "must be a finite number")
+                    }
+                    sort_keys.set_str(sid, sval)
+                }
+                si = si + 1
+            }
+        }
+    }
+    out.set_str("keywords", keywords)
+    out.set_str("labels", labels)
+    out.set_str("sortKeys", sort_keys)
+    return out
+}
+
+fn pm_http_url(val JsVal, path Str, allow_http bool) JsVal {
+    var text = pm_string_at(val, path.clone())
+    var parsed = pm_parse_abs_url(text)
+    var ok_flag = pm_gp(parsed.share(), "ok").as_bool()
+    if !ok_flag {
+        return pm_fail(path, "must be an absolute URL")
+    }
+    var proto = pm_gp(parsed.share(), "protocol").as_str()
+    if allow_http {
+        if proto != "https:" && proto != "http:" {
+            return pm_fail(path, "must use https: or http:")
+        }
+    } else {
+        if proto != "https:" {
+            return pm_fail(path, "must use https:")
+        }
+    }
+    var user = pm_gp(parsed.share(), "username").as_str()
+    var pass = pm_gp(parsed.share(), "password").as_str()
+    if user != "" || pass != "" {
+        return pm_fail(path, "must not contain credentials")
+    }
+    var href = pm_gp(parsed.share(), "href").as_str()
+    if pm_contains_char(href.clone(), 0x3f) || pm_contains_char(href, 0x23) {
+        return pm_fail(path, "must not contain a query or fragment")
+    }
+    return parsed
+}
+
+fn pm_homepage_url(val JsVal, path Str) Str {
+    var text = pm_string_at(val, path.clone())
+    var parsed = pm_parse_abs_url(text)
+    var ok_flag = pm_gp(parsed.share(), "ok").as_bool()
+    if !ok_flag {
+        var _f = pm_fail(path, "must be an absolute URL")
+        return ""
+    }
+    var proto = pm_gp(parsed.share(), "protocol").as_str()
+    if proto != "https:" && proto != "http:" {
+        var _f = pm_fail(path, "must use https: or http:")
+        return ""
+    }
+    return pm_gp(parsed, "href").as_str()
+}
+
+fn pm_git_url(val JsVal, path Str) Str {
+    var raw_s = ""
+    if val.tag() == TAG_STR { raw_s = val.as_str() }
+    var parsed = pm_http_url(val, path.clone(), false)
+    var href = pm_gp(parsed.share(), "href").as_str()
+    if href != raw_s {
+        var _f = pm_fail(path, "must be a canonical URL")
+        return ""
+    }
+    var pn = pm_gp(parsed, "pathname").as_str()
+    // Must match /^(?:\/[^/]+){2,}$/u -> starts with /, no empty segments, >= 2 segments
+    var segs = pm_split_char(pn.clone(), 0x2f)
+    if segs.len() < 3 || segs.get(0) != "" {
+        var _f = pm_fail(path, "must name a repository with at least two path segments")
+        return ""
+    }
+    var i = 1
+    while i < segs.len() {
+        if segs.get(i) == "" {
+            var _f = pm_fail(path, "must name a repository with at least two path segments")
+            return ""
+        }
+        i = i + 1
+    }
+    var low_pn = pm_ascii_lower(pn)
+    if pm_ends_with(low_pn.clone(), ".tgz") || pm_ends_with(low_pn, ".tar.gz") {
+        var _f = pm_fail(path, "must name a repository, not a tarball")
+        return ""
+    }
+    return href
+}
+
+fn pm_package_path(val JsVal, path Str) Str {
+    var text = pm_string_at(val, path.clone())
+    var segs = pm_split_char(text.clone(), 0x2f)
+    var i = 0
+    while i < segs.len() {
+        if !pm_is_path_segment(segs.get(i).clone()) {
+            var _f = pm_fail(path, "must be a relative directory of letters, digits, and ._@+- segments without . or ..")
+            return ""
+        }
+        i = i + 1
+    }
+    return text
+}
+
+fn pm_repository(val JsVal, path Str) JsVal {
+    var obj = pm_object_at(val, path.clone())
+    var url = pm_gp(pm_http_url(pm_gp(obj.share(), "url"), path.clone() + ".url", true), "href").as_str()
+    var out = JsVal.of_object()
+    out.set_str("url", JsVal.of_str(url))
+    if pm_has_own(obj.share(), "directory") {
+        var dir = pm_package_path(pm_gp(obj, "directory"), path + ".directory")
+        out.set_str("directory", JsVal.of_str(dir))
+    }
+    return out
+}
+
+fn pm_source(val JsVal, path Str) JsVal {
+    var obj = pm_object_at(val, path.clone())
+    var ty_v = pm_gp(obj.share(), "type")
+    var ty = ""
+    if ty_v.tag() == TAG_STR { ty = ty_v.as_str() }
+    if ty == "npm" {
+        var out = JsVal.of_object()
+        out.set_str("type", JsVal.of_str("npm"))
+        if pm_has_own(obj.share(), "registry") {
+            var reg = pm_gp(pm_http_url(pm_gp(obj, "registry"), path + ".registry", true), "href").as_str()
+            out.set_str("registry", JsVal.of_str(reg))
+        }
+        return out
+    }
+    if ty == "git" {
+        var commit = pm_string_at(pm_gp(obj.share(), "commit"), path.clone() + ".commit")
+        if !pm_is_commit(commit.clone()) {
+            return pm_fail(path + ".commit", "must be a lowercase 40-hex-digit commit SHA")
+        }
+        var has_p = pm_has_own(obj.share(), "path")
+        var pdir = ""
+        if has_p {
+            pdir = pm_package_path(pm_gp(obj.share(), "path"), path.clone() + ".path")
+        }
+        var gurl = pm_git_url(pm_gp(obj, "url"), path + ".url")
+        var out = JsVal.of_object()
+        out.set_str("type", JsVal.of_str("git"))
+        out.set_str("url", JsVal.of_str(gurl))
+        out.set_str("commit", JsVal.of_str(commit))
+        if has_p { out.set_str("path", JsVal.of_str(pdir)) }
+        return out
+    }
+    return pm_fail(path + ".type", "must be \"npm\" or \"git\"")
+}
+
+fn pm_engines(val JsVal, path Str) JsVal {
+    var obj = pm_object_at(val, path.clone())
+    var out = JsVal.of_object()
+    if pm_has_own(obj.share(), "dsh") {
+        var at = path + ".dsh"
+        var range_s = pm_string_at(pm_gp(obj, "dsh"), at.clone())
+        if pm_starts_with(range_s.clone(), "workspace:") {
+            return pm_fail(at, "must not be a workspace: range")
+        }
+        if !pm_semver_valid_range(range_s.clone()) {
+            return pm_fail(at, "must be a SemVer range")
+        }
+        out.set_str("dsh", JsVal.of_str(range_s))
+    }
+    return out
+}
+
+fn pm_is_b64_char(c int) bool {
+    return pm_is_alnum(c) || c == 0x2b || c == 0x2f
+}
+
+fn pm_is_valid_base64_range(u List<int>, start_idx int, end_excl int) bool {
+    var n = end_excl - start_idx
+    if n == 0 || (n % 4) != 0 { return false }
+    var pad = 0
+    if u.get(end_excl - 1) == 0x3d {
+        pad = 1
+        if n >= 2 && u.get(end_excl - 2) == 0x3d { pad = 2 }
+    }
+    var i = start_idx
+    while i < end_excl - pad {
+        if !pm_is_b64_char(u.get(i)) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn pm_icon(val JsVal, path Str, idx_url JsVal) Str {
+    var text = pm_string_at(val, path.clone())
+    if pm_starts_with(text.clone(), "data:") {
+        var pfx_len = 0
+        if pm_starts_with(text.clone(), "data:image/svg+xml;base64,") { pfx_len = 26 }
+        else if pm_starts_with(text.clone(), "data:image/png;base64,") { pfx_len = 22 }
+        else if pm_starts_with(text.clone(), "data:image/jpeg;base64,") { pfx_len = 23 }
+        else if pm_starts_with(text.clone(), "data:image/webp;base64,") { pfx_len = 23 }
+        if pfx_len == 0 {
+            var _f = pm_fail(path, "must be a base64 SVG, PNG, JPEG, or WebP data URL")
+            return ""
+        }
+        var tu = str_to_utf16(text.clone())
+        var tn = tu.len()
+        if !pm_is_valid_base64_range(tu, pfx_len, tn) {
+            var _f = pm_fail(path, "must be a base64 SVG, PNG, JPEG, or WebP data URL")
+            return ""
+        }
+        var plen = tn - pfx_len
+        var pad = 0
+        if plen >= 2 && tu.get(tn - 1) == 0x3d && tu.get(tn - 2) == 0x3d { pad = 2 }
+        else if plen >= 1 && tu.get(tn - 1) == 0x3d { pad = 1 }
+        var bytes = (plen / 4) * 3 - pad
+        if bytes > MAX_INLINE_ICON_BYTES {
+            var _f = pm_fail(path, "must not exceed 32 KiB of decoded bytes")
+            return ""
+        }
+        return text
+    }
+    var resolved = pm_resolve_url(text, idx_url.share())
+    var ok_flag = pm_gp(resolved.share(), "ok").as_bool()
+    if !ok_flag {
+        var _f = pm_fail(path, "must be a URL reference")
+        return ""
+    }
+    var r_proto = pm_gp(resolved.share(), "protocol").as_str()
+    var r_origin = pm_gp(resolved.share(), "origin").as_str()
+    var i_origin = pm_gp(idx_url, "origin").as_str()
+    if r_proto != "https:" && (r_origin == "null" || r_origin != i_origin) {
+        var _f = pm_fail(path, "must resolve to https or the index origin")
+        return ""
+    }
+    return pm_gp(resolved, "href").as_str()
+}
+
+fn pm_is_valid_timestamp(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int() >= 0 }
+    if t == TAG_NEG_ZERO { return true }
+    if t != TAG_FLOAT || !v.is_finite_number() { return false }
+    var f = v.as_f64()
+    if f < 0.0d || f >= MAX_PUBLISH_TIMESTAMP { return false }
+    var rem = f
+    var chunk = 68719476736.0d
+    while chunk >= 2147483648.0d {
+        if rem >= chunk { rem = rem - chunk }
+        chunk = chunk / 2.0d
+    }
+    if rem > 2147483647.0d { return false }
+    return rem.to(int).to(f64) == rem
+}
+
+fn pm_market_version(val JsVal, path Str) JsVal {
+    var obj = pm_object_at(val, path.clone())
+    var version = pm_string_at(pm_gp(obj.share(), "version"), path.clone() + ".version")
+    if !pm_is_semver_exact(version.clone()) {
+        return pm_fail(path + ".version", "must be an exact SemVer version")
+    }
+    var ts = pm_gp(obj.share(), "publishTimestamp")
+    if !pm_is_valid_timestamp(ts.share()) {
+        return pm_fail(path + ".publishTimestamp", "must be an integer number of Unix seconds in [0, 10^11)")
+    }
+    var src = pm_source(pm_gp(obj.share(), "source"), path.clone() + ".source")
+    var eng = JsVal.of_object()
+    if pm_has_own(obj.share(), "engines") {
+        eng = pm_engines(pm_gp(obj, "engines"), path + ".engines")
+    }
+    var out = JsVal.of_object()
+    out.set_str("version", JsVal.of_str(version))
+    out.set_str("publishTimestamp", ts)
+    out.set_str("source", src)
+    out.set_str("engines", eng)
+    return out
+}
+
+fn pm_versions(val JsVal, path Str) JsVal {
+    if val.tag() != TAG_ARRAY || val.arr_len() == 0 {
+        return pm_fail(path, "must be a non-empty array")
+    }
+    var seen = JsVal.of_object()
+    var parsed = List<JsVal>.new()
+    var i = 0
+    while i < val.arr_len() {
+        var at = path.clone() + "[" + i.to(Str) + "]"
+        var entry = pm_market_version(val.arr_get(i), at.clone())
+        var vstr = pm_gp(entry.share(), "version").as_str()
+        if pm_has_own(seen.share(), vstr.clone()) {
+            return pm_fail(at + ".version", "duplicates " + vstr)
+        }
+        seen.set_str(vstr, JsVal.of_bool(true))
+        parsed.push(entry.move)
+        i = i + 1
+    }
+    // Stable insertion sort in descending SemVer precedence (semver.rcompare).
+    var n = parsed.len()
+    var k = 1
+    while k < n {
+        var cur = parsed.get(k).share()
+        var cur_v = pm_gp(cur.share(), "version").as_str()
+        var j = k - 1
+        while j >= 0 {
+            var prev = parsed.get(j).share()
+            var prev_v = pm_gp(prev.share(), "version").as_str()
+            if pm_semver_compare(prev_v, cur_v.clone()) < 0 {
+                parsed.set(j + 1, prev)
+                j = j - 1
+            } else {
+                break
+            }
+        }
+        parsed.set(j + 1, cur)
+        k = k + 1
+    }
+    var out = JsVal.of_array()
+    var m = 0
+    while m < parsed.len() {
+        out.arr_push(parsed.get(m).share())
+        m = m + 1
+    }
+    return out
+}
+
+fn pm_plugin(val JsVal, path Str, idx_meta JsVal, idx_url JsVal) JsVal {
+    var obj = pm_object_at(val, path.clone())
+    var name = pm_string_at(pm_gp(obj.share(), "name"), path.clone() + ".name")
+    if !pm_is_package_name(name.clone()) {
+        return pm_fail(path + ".name", "must be a valid npm package name")
+    }
+    var out = JsVal.of_object()
+    out.set_str("name", JsVal.of_str(name))
+    if pm_has_own(obj.share(), "title") {
+        out.set_str("title", pm_localized_text(pm_gp(obj.share(), "title"), path.clone() + ".title"))
+    }
+    if pm_has_own(obj.share(), "description") {
+        out.set_str("description", pm_localized_text(pm_gp(obj.share(), "description"), path.clone() + ".description"))
+    }
+    if pm_has_own(obj.share(), "icon") {
+        out.set_str("icon", JsVal.of_str(pm_icon(pm_gp(obj.share(), "icon"), path.clone() + ".icon", idx_url)))
+    }
+    if pm_has_own(obj.share(), "author") {
+        out.set_str("author", JsVal.of_str(pm_string_at(pm_gp(obj.share(), "author"), path.clone() + ".author")))
+    }
+    if pm_has_own(obj.share(), "homepage") {
+        out.set_str("homepage", JsVal.of_str(pm_homepage_url(pm_gp(obj.share(), "homepage"), path.clone() + ".homepage")))
+    }
+    if pm_has_own(obj.share(), "repository") {
+        out.set_str("repository", pm_repository(pm_gp(obj.share(), "repository"), path.clone() + ".repository"))
+    }
+    out.set_str("metadata", pm_plugin_metadata(pm_gp(obj.share(), "metadata"), path.clone() + ".metadata", idx_meta))
+    out.set_str("versions", pm_versions(pm_gp(obj, "versions"), path + ".versions"))
+    return out
+}
+
+/// Validate a parsed format-1 index; throws `MarketIndexError` for the first violated rule.
+pub fn parse_market_index(val JsVal, index_url Str) JsVal {
+    var base = pm_parse_abs_url(index_url.clone())
+    var base_ok = pm_gp(base.share(), "ok").as_bool()
+    if !base_ok {
+        var qurl = js_json_stringify(JsVal.of_str(index_url))
+        return pm_fail("$", "index URL " + qurl + " must be an absolute URL")
+    }
+    var obj = pm_object_at(val, "$")
+    var fmt = pm_gp(obj.share(), "format")
+    var fmt_ok = (fmt.tag() == TAG_INT && fmt.as_int() == 1) || (fmt.tag() == TAG_FLOAT && fmt.as_f64() == 1.0d)
+    if !fmt_ok {
+        return pm_fail("$.format", "must be 1")
+    }
+    var metadata = pm_index_metadata(pm_gp(obj.share(), "metadata"), "$.metadata")
+    var raw_plugins = pm_gp(obj.share(), "plugins")
+    if raw_plugins.tag() != TAG_ARRAY {
+        return pm_fail("$.plugins", "must be an array")
+    }
+    var seen_names = JsVal.of_object()
+    var plugins = JsVal.of_array()
+    var i = 0
+    while i < raw_plugins.arr_len() {
+        var p = pm_plugin(raw_plugins.arr_get(i), "$.plugins[" + i.to(Str) + "]", metadata.share(), base.share())
+        var pname = pm_gp(p.share(), "name").as_str()
+        if pm_has_own(seen_names.share(), pname.clone()) {
+            return pm_fail("$.plugins[" + i.to(Str) + "].name", "duplicates " + pname)
+        }
+        seen_names.set_str(pname, JsVal.of_bool(true))
+        plugins.arr_push(p)
+        i = i + 1
+    }
+    var title = pm_localized_text(pm_gp(obj.share(), "title"), "$.title")
+    var out = JsVal.of_object()
+    out.set_str("format", JsVal.of_int(1))
+    out.set_str("title", title)
+    if pm_has_own(obj.share(), "description") {
+        out.set_str("description", pm_localized_text(pm_gp(obj, "description"), "$.description"))
+    }
+    out.set_str("metadata", metadata)
+    out.set_str("plugins", plugins)
+    return out
+}
+
+/// Build the arguments that install one exact version (`npm` or `git`).
+pub fn market_install_target(name Str, ver JsVal) JsVal {
+    var from_src = pm_gp(ver.share(), "source")
+    var version = pm_gp(ver, "version").as_str()
+    var ty = pm_gp(from_src.share(), "type").as_str()
+    var out = JsVal.of_object()
+    if ty == "npm" {
+        out.set_str("spec", JsVal.of_str(name + "@" + version))
+        var reg = pm_gp(from_src, "registry")
+        if reg.tag() == TAG_STR {
+            out.set_str("registry", reg)
+        }
+        return out
+    }
+    var url = pm_gp(from_src.share(), "url").as_str()
+    var repo = url.clone()
+    if !pm_ends_with(url, ".git") { repo = repo + ".git" }
+    var commit = pm_gp(from_src.share(), "commit").as_str()
+    var p = pm_gp(from_src, "path")
+    var suffix = ""
+    if p.tag() == TAG_STR { suffix = "&path:/" + p.as_str() }
+    out.set_str("spec", JsVal.of_str("git+" + repo + "#" + commit + suffix))
+    return out
+}
