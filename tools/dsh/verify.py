@@ -8154,6 +8154,56 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_3_install_targets_and_origins", (1, 2)),
         ),
     ),
+    "154": PlanSpec(
+        plan_id="154",
+        lock_key="154",
+        map_rel="upstream/maps/packages/util/plugin-detail/src/index.toml",
+        target_module="index",
+        target_rel="packages/util/plugin-detail/src/index.at",
+        test_rel="packages/util/plugin-detail/tests/dsh_plugin_detail.spec.at",
+        upstream_filter="@deepseek-ai/dsh-plugin-detail...",
+        upstream_spec_rel="packages/util/plugin-detail/tests/document.spec.ts",
+        extra_upstream_specs=(
+            "packages/util/plugin-detail/tests/files.spec.ts",
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-plugin-detail",
+        tsconfig_expected_path="./packages/util/plugin-detail/src",
+        vitest_exclude_names=(
+            ("reads package files and README names, and refuses paths whose real location leaves the package",)
+            if sys.platform == "win32"
+            else ()
+        ),
+        expected_vitest_count=12 if sys.platform == "win32" else 13,
+        expected_vitest_pending=1 if sys.platform == "win32" else 0,
+        expected_vitest_total_count=13,
+        expected_auto_cases=3,
+        auto_rt_budget=33_554_432,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("dsh_output_retention", "packages/util/output-retention"),
+            ("dsh_plugin_detail", "packages/util/plugin-detail"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\"", "prop_own_value"),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/dsh-plugin-detail.ts",
+        type_probe_rel="tools/dsh/probes/dsh-plugin-detail-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/dsh-plugin-detail...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=False,
+        ts_typeprobe_cordis_dts=True,
+        ts_typeprobe_node_types=True,
+        ts_typeprobe_exact_optional=False,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_language_markdown_and_images", (1, 2)),
+            ("case_2_read_package_document", (1, 2)),
+            ("case_3_readme_order_and_cdn_fetch", (1, 2)),
+        ),
+    ),
 }
 
 

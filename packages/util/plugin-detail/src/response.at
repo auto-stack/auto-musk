@@ -1,0 +1,134 @@
+// Pure Auto port of `@deepseek-ai/dsh-plugin-detail/response`
+// (`packages/util/plugin-detail/src/response.ts`, blob 08cdf2af5db0c9cd914af98888319c6df10ad8e8)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_output_retention.index.or_decode_utf8
+
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+/// An image read beside a detail document (`{ bytes, mediaType }`).
+pub type DetailImage {
+    pub raw JsVal
+}
+
+fn rp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rp_ascii_lower(s Str) Str {
+    var u = str_to_utf16(s)
+    var bs = List<int>.new()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c >= 0x41 && c <= 0x5a { c = c + 32 }
+        bs.push(c)
+        i = i + 1
+    }
+    return or_decode_utf8(bs)
+}
+
+fn rp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn rp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "hdr_get" {
+        var key_v = rp_arg(args, 0)
+        if key_v.tag() != TAG_STR { return JsVal.of_null() }
+        var low = rp_ascii_lower(key_v.as_str())
+        if !st.has_own(JsKey.str(low.clone())) { return JsVal.of_null() }
+        return rp_gp(st, low)
+    }
+    return JsVal.of_undefined()
+}
+
+type RpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return rp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn rp_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), RpCb { op: op, st: st })
+}
+
+fn rp_failure_status(reason Str) int {
+    if reason == "too-large" { return 413 }
+    if reason == "network" { return 502 }
+    if reason == "denied" { return 403 }
+    if reason == "git-unavailable" { return 503 }
+    if reason == "invalid" { return 400 }
+    return 500
+}
+
+/// Build the sandboxed HTTP response of a detail image route matching `detailImageResponse`.
+pub fn detail_image_response(outcome JsVal, cache_control Str) JsVal {
+    var status = 404
+    var body = JsVal.of_str("not found")
+    var content_type = "text/plain; charset=utf-8"
+
+    if outcome.tag() == TAG_OBJECT {
+        status = 200
+        var src_bytes = rp_gp(outcome.share(), "bytes")
+        var copied = JsVal.of_array()
+        if src_bytes.tag() == TAG_ARRAY {
+            var i = 0
+            while i < src_bytes.arr_len() {
+                copied.arr_push(src_bytes.arr_get(i))
+                i = i + 1
+            }
+        }
+        body = copied
+        var mt = rp_gp(outcome, "mediaType")
+        if mt.tag() == TAG_STR { content_type = mt.as_str() }
+    } else if outcome.tag() == TAG_STR {
+        var r = outcome.as_str()
+        status = rp_failure_status(r.clone())
+        body = JsVal.of_str(r)
+    } else if outcome.tag() == TAG_UNDEF {
+        status = 404
+        body = JsVal.of_str("not found")
+    }
+
+    var cc = "no-store"
+    if status == 200 { cc = cache_control }
+
+    var hdr_map = JsVal.of_object()
+    hdr_map.set_str("content-type", JsVal.of_str(content_type))
+    hdr_map.set_str("cache-control", JsVal.of_str(cc))
+    hdr_map.set_str("x-content-type-options", JsVal.of_str("nosniff"))
+    hdr_map.set_str("content-security-policy", JsVal.of_str("sandbox; default-src 'none'; style-src 'unsafe-inline'"))
+
+    var headers = JsVal.of_object()
+    headers.set_str("get", rp_mk_cb("hdr_get", hdr_map.share()))
+    headers.set_str("_map", hdr_map)
+
+    var resp = JsVal.of_object()
+    resp.set_str("status", JsVal.of_int(status))
+    resp.set_str("ok", JsVal.of_bool(status >= 200 && status < 300))
+    resp.set_str("body", body)
+    resp.set_str("headers", headers)
+    return resp
+}

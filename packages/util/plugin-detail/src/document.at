@@ -1,0 +1,743 @@
+// Pure Auto port of `@deepseek-ai/dsh-plugin-detail/document`
+// (`packages/util/plugin-detail/src/document.ts`, blob 79dcf64568060f0d679e97fbf3c7686d69a88719)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use schemastery.index.js_json_parse
+use dsh_output_retention.index.or_decode_utf8
+use files.join_path
+use files.new_detail_failure
+use files.pd_bytes_to_str
+
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+/// A package's detail document carrier (`{ origin, path, markdown }`).
+pub type PackageDocument {
+    pub raw JsVal
+}
+
+fn doc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn doc_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn doc_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move); a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn doc_push_utf8(bytes List<int>, cp int) void {
+    if cp <= 0x7f { bytes.push(cp); return }
+    if cp <= 0x7ff {
+        bytes.push(0xc0 | (cp / 64))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    if cp <= 0xffff {
+        bytes.push(0xe0 | (cp / 4096))
+        bytes.push(0x80 | ((cp / 64) & 0x3f))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    bytes.push(0xf0 | (cp / 262144))
+    bytes.push(0x80 | ((cp / 4096) & 0x3f))
+    bytes.push(0x80 | ((cp / 64) & 0x3f))
+    bytes.push(0x80 | (cp & 0x3f))
+}
+
+fn doc_utf16_slice(u List<int>, a int, b int) Str {
+    if a >= b { return "" }
+    var bs = List<int>.new()
+    var i = a
+    while i < b {
+        var c = u.get(i)
+        if c >= 0xd800 && c <= 0xdbff && i + 1 < b {
+            var lo = u.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                doc_push_utf8(bs, 0x10000 + ((c - 0xd800) * 1024) + (lo - 0xdc00))
+                i = i + 2
+                continue
+            }
+        }
+        if c >= 0xd800 && c <= 0xdfff { doc_push_utf8(bs, 0xfffd) }
+        else { doc_push_utf8(bs, c) }
+        i = i + 1
+    }
+    return or_decode_utf8(bs)
+}
+
+fn doc_ascii_lower(s Str) Str {
+    var u = str_to_utf16(s)
+    var bs = List<int>.new()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c >= 0x41 && c <= 0x5a { c = c + 32 }
+        if c >= 0xd800 && c <= 0xdbff && i + 1 < u.len() {
+            var lo = u.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                doc_push_utf8(bs, 0x10000 + ((c - 0xd800) * 1024) + (lo - 0xdc00))
+                i = i + 2
+                continue
+            }
+        }
+        if c >= 0xd800 && c <= 0xdfff { doc_push_utf8(bs, 0xfffd) }
+        else { doc_push_utf8(bs, c) }
+        i = i + 1
+    }
+    return or_decode_utf8(bs)
+}
+
+fn doc_ascii_upper(s Str) Str {
+    var u = str_to_utf16(s)
+    var bs = List<int>.new()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c >= 0x61 && c <= 0x7a { c = c - 32 }
+        doc_push_utf8(bs, c)
+        i = i + 1
+    }
+    return or_decode_utf8(bs)
+}
+
+fn doc_split_char(s Str, ch int) List<Str> {
+    var u = str_to_utf16(s)
+    var out = List<Str>.new()
+    var start = 0
+    var i = 0
+    while i < u.len() {
+        if u.get(i) == ch {
+            var p = doc_utf16_slice(u, start, i)
+            out.push(p.move)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var tail = doc_utf16_slice(u, start, u.len())
+    out.push(tail.move)
+    return out
+}
+
+fn doc_is_lower(c int) bool { return c >= 0x61 && c <= 0x7a }
+fn doc_is_digit(c int) bool { return c >= 0x30 && c <= 0x39 }
+fn doc_is_alpha(c int) bool { return (c >= 0x41 && c <= 0x5a) || (c >= 0x61 && c <= 0x7a) }
+
+fn doc_is_ws(u int) bool {
+    return u == 0x20 || u == 0x09 || u == 0x0a || u == 0x0d || u == 0x0b || u == 0x0c || u == 0xa0 || u == 0x1680 || (u >= 0x2000 && u <= 0x200a) || u == 0x2028 || u == 0x2029 || u == 0x202f || u == 0x205f || u == 0x3000 || u == 0xfeff
+}
+
+fn doc_has_non_ws(s Str) bool {
+    var u = str_to_utf16(s)
+    var i = 0
+    while i < u.len() {
+        if !doc_is_ws(u.get(i)) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn doc_is_language_id(s Str) bool {
+    var parts = doc_split_char(s, 0x2d)
+    if parts.len() == 0 { return false }
+    var p0 = str_to_utf16(parts.get(0).clone())
+    if p0.len() < 2 || p0.len() > 8 { return false }
+    var i = 0
+    while i < p0.len() {
+        if !doc_is_lower(p0.get(i)) { return false }
+        i = i + 1
+    }
+    var k = 1
+    while k < parts.len() {
+        var pk = str_to_utf16(parts.get(k).clone())
+        if pk.len() < 1 || pk.len() > 8 { return false }
+        var j = 0
+        while j < pk.len() {
+            var c = pk.get(j)
+            if !doc_is_lower(c) && !doc_is_digit(c) { return false }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    return true
+}
+
+fn doc_starts_with(s Str, pfx Str) bool {
+    var su = str_to_utf16(s)
+    var pu = str_to_utf16(pfx)
+    if pu.len() > su.len() { return false }
+    var i = 0
+    while i < pu.len() {
+        if su.get(i) != pu.get(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn doc_ends_with(s Str, sfx Str) bool {
+    var su = str_to_utf16(s)
+    var pu = str_to_utf16(sfx)
+    if pu.len() > su.len() { return false }
+    var off = su.len() - pu.len()
+    var i = 0
+    while i < pu.len() {
+        if su.get(off + i) != pu.get(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn doc_has_scheme(s Str) bool {
+    var u = str_to_utf16(s)
+    if u.len() < 2 || !doc_is_alpha(u.get(0)) { return false }
+    var i = 1
+    while i < u.len() {
+        var c = u.get(i)
+        if c == 0x3a { return true }
+        var ok = doc_is_alpha(c) || doc_is_digit(c) || c == 0x2b || c == 0x2d || c == 0x2e
+        if !ok { return false }
+        i = i + 1
+    }
+    return false
+}
+
+fn doc_contains_char(s Str, ch int) bool {
+    var u = str_to_utf16(s)
+    var i = 0
+    while i < u.len() {
+        if u.get(i) == ch { return true }
+        i = i + 1
+    }
+    return false
+}
+
+/// The languages a document is chosen in: the language, each shorter prefix, then English.
+pub fn language_chain(language Str) JsVal {
+    var id = doc_ascii_lower(language.clone())
+    if !doc_is_language_id(id.clone()) {
+        var msg = "Not a language id: " + language
+        throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+        return JsVal.of_array()
+    }
+    var parts = doc_split_char(id, 0x2d)
+    var out = JsVal.of_array()
+    var seen = JsVal.of_object()
+    var idx = 0
+    while idx < parts.len() {
+        var take = parts.len() - idx
+        var pref = ""
+        var j = 0
+        while j < take {
+            if j > 0 { pref = pref + "-" }
+            pref = pref + parts.get(j).clone()
+            j = j + 1
+        }
+        if !seen.has_own(JsKey.str(pref.clone())) {
+            seen.set_str(pref.clone(), JsVal.of_bool(true))
+            out.arr_push(JsVal.of_str(pref))
+        }
+        idx = idx + 1
+    }
+    if !seen.has_own(JsKey.str("en")) {
+        out.arr_push(JsVal.of_str("en"))
+    }
+    return out
+}
+
+/// Validate a locale `meta.detail` value: `/`-separated Markdown path relative to package root.
+pub fn detail_path(val JsVal, label Str) JsVal {
+    if val.tag() == TAG_UNDEF { return JsVal.of_undefined() }
+    if val.tag() != TAG_STR || !doc_has_non_ws(val.as_str()) {
+        throw_js_val(new_detail_failure("invalid", label + " must be a non-empty string"))
+        return JsVal.of_undefined()
+    }
+    var s = val.as_str()
+    var bad_rel = doc_contains_char(s.clone(), 0x5c) || doc_has_scheme(s.clone())
+    if !bad_rel {
+        var segs = doc_split_char(s.clone(), 0x2f)
+        var i = 0
+        while i < segs.len() {
+            var seg = segs.get(i).clone()
+            if seg == "" || seg == "." || seg == ".." {
+                bad_rel = true
+                break
+            }
+            i = i + 1
+        }
+    }
+    if bad_rel {
+        throw_js_val(new_detail_failure("invalid", label + " must be a relative path inside the package"))
+        return JsVal.of_undefined()
+    }
+    var low = doc_ascii_lower(s.clone())
+    if !doc_ends_with(low.clone(), ".md") && !doc_ends_with(low, ".markdown") {
+        throw_js_val(new_detail_failure("invalid", label + " must name a Markdown file"))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_str(s)
+}
+
+/// Decode a Markdown document: UTF-8 without leading BOM or leading YAML front matter block.
+pub fn markdown_of(bytes JsVal) Str {
+    var text = pd_bytes_to_str(bytes)
+    var u = str_to_utf16(text.clone())
+    var start = 0
+    if u.len() > 0 && u.get(0) == 0xfeff { start = 1 }
+    // Check /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/u
+    if start + 4 <= u.len() && u.get(start) == 0x2d && u.get(start + 1) == 0x2d && u.get(start + 2) == 0x2d {
+        var after_open = -1
+        if u.get(start + 3) == 0x0a { after_open = start + 4 }
+        else if u.get(start + 3) == 0x0d && start + 4 < u.len() && u.get(start + 4) == 0x0a { after_open = start + 5 }
+        if after_open >= 0 {
+            var i = after_open
+            while i < u.len() {
+                var nl_end = -1
+                if u.get(i) == 0x0a { nl_end = i + 1 }
+                else if u.get(i) == 0x0d && i + 1 < u.len() && u.get(i + 1) == 0x0a { nl_end = i + 2 }
+                if nl_end >= 0 && nl_end + 3 <= u.len() && u.get(nl_end) == 0x2d && u.get(nl_end + 1) == 0x2d && u.get(nl_end + 2) == 0x2d {
+                    var k = nl_end + 3
+                    while k < u.len() && (u.get(k) == 0x20 || u.get(k) == 0x09) { k = k + 1 }
+                    if k == u.len() {
+                        return ""
+                    }
+                    if u.get(k) == 0x0a {
+                        return doc_utf16_slice(u, k + 1, u.len())
+                    }
+                    if u.get(k) == 0x0d && k + 1 < u.len() && u.get(k + 1) == 0x0a {
+                        return doc_utf16_slice(u, k + 2, u.len())
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+    if start == 0 { return text }
+    return doc_utf16_slice(u, start, u.len())
+}
+
+fn doc_locale_candidates(lang Str) JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str(lang.clone()))
+    var parts = doc_split_char(lang.clone(), 0x2d)
+    if parts.len() == 2 {
+        var b = parts.get(0).clone()
+        var r = parts.get(1).clone()
+        var bu = str_to_utf16(b.clone())
+        var ru = str_to_utf16(r.clone())
+        if (bu.len() == 2 || bu.len() == 3) && ru.len() == 2 {
+            var all_lo = true
+            var i = 0
+            while i < bu.len() { if !doc_is_lower(bu.get(i)) { all_lo = false }; i = i + 1 }
+            var j = 0
+            while j < ru.len() { if !doc_is_lower(ru.get(j)) { all_lo = false }; j = j + 1 }
+            if all_lo {
+                var alt = b + "-" + doc_ascii_upper(r)
+                if alt != lang { out.arr_push(JsVal.of_str(alt)) }
+            }
+        }
+    }
+    return out
+}
+
+fn doc_next_locale_read(st JsVal) JsVal {
+    var li = doc_gp(st.share(), "langIdx").as_int()
+    var langs = doc_gp(st.share(), "languages")
+    if li >= langs.arr_len() {
+        // Fallback to readme
+        var files = doc_gp(st.share(), "files")
+        var readme_fn = doc_gp(files.share(), "readme")
+        var dir = doc_gp(st.share(), "dir")
+        var max_b = doc_gp(st.share(), "maxBytes")
+        var sig = doc_gp(st, "signal")
+        return promise_then(
+            promise_resolve(doc_call_3(readme_fn, files, dir, max_b, sig)),
+            doc_mk_cb("doc_readme_done", JsVal.of_undefined()),
+            JsVal.of_undefined(),
+        )
+    }
+    var ni = doc_gp(st.share(), "nameIdx").as_int()
+    var cands = doc_gp(st.share(), "cands")
+    if is_nullable(cands.share()) || ni >= cands.arr_len() {
+        var lang = langs.arr_get(li).as_str()
+        cands = doc_locale_candidates(lang)
+        st.set_str("cands", cands.share())
+        st.set_str("nameIdx", JsVal.of_int(0))
+        ni = 0
+    }
+    var name = cands.arr_get(ni).as_str()
+    st.set_str("nameIdx", JsVal.of_int(ni + 1))
+    var dir = doc_gp(st.share(), "dir").as_str()
+    var path = join_path(dir, "locale/" + name + ".json")
+    st.set_str("curLocalePath", JsVal.of_str(path.clone()))
+    var files = doc_gp(st.share(), "files")
+    var read_fn = doc_gp(files.share(), "read")
+    var max_b = doc_gp(st.share(), "maxBytes")
+    var sig = doc_gp(st.share(), "signal")
+    return promise_then(
+        promise_resolve(doc_call_3(read_fn, files, JsVal.of_str(path), max_b, sig)),
+        doc_mk_cb("doc_locale_got", st),
+        JsVal.of_undefined(),
+    )
+}
+
+fn doc_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "doc_locale_got" {
+        var bytes = doc_arg(args, 0)
+        if is_nullable(bytes.share()) {
+            var ni = doc_gp(st.share(), "nameIdx").as_int()
+            var cands = doc_gp(st.share(), "cands")
+            if ni >= cands.arr_len() {
+                var li = doc_gp(st.share(), "langIdx").as_int()
+                st.set_str("langIdx", JsVal.of_int(li + 1))
+                st.set_str("cands", JsVal.of_undefined())
+                st.set_str("nameIdx", JsVal.of_int(0))
+            }
+            return doc_next_locale_read(st)
+        }
+        var lpath = doc_gp(st.share(), "curLocalePath").as_str()
+        var text = pd_bytes_to_str(bytes)
+        var parsed = JsVal.of_undefined()
+        var parse_failed = false
+        var parse_err = JsVal.of_undefined()
+        try {
+            parsed = js_json_parse(text)
+        } catch m {
+            parse_failed = true
+            parse_err = take_thrown_val(m)
+        }
+        if parse_failed {
+            var emsg = "Invalid JSON"
+            var mv = doc_gp(parse_err, "message")
+            if mv.tag() == TAG_STR { emsg = mv.as_str() }
+            return promise_reject(new_detail_failure("invalid", lpath + ": " + emsg))
+        }
+        var meta = JsVal.of_undefined()
+        if parsed.tag() == TAG_OBJECT {
+            meta = doc_gp(parsed, "meta")
+        }
+        var raw_detail = JsVal.of_undefined()
+        if meta.tag() == TAG_OBJECT {
+            raw_detail = doc_gp(meta, "detail")
+        }
+        var detail = JsVal.of_undefined()
+        var det_failed = false
+        var det_err = JsVal.of_undefined()
+        try {
+            detail = detail_path(raw_detail, lpath + ": meta.detail")
+        } catch m {
+            det_failed = true
+            det_err = take_thrown_val(m)
+        }
+        if det_failed {
+            return promise_reject(det_err)
+        }
+        if detail.tag() == TAG_STR {
+            var dir = doc_gp(st.share(), "dir").as_str()
+            var dpath = join_path(dir, detail.as_str())
+            var dst = JsVal.of_object(); dst.set_str("path", JsVal.of_str(dpath.clone()))
+            var files = doc_gp(st.share(), "files")
+            var read_fn = doc_gp(files.share(), "read")
+            var max_b = doc_gp(st.share(), "maxBytes")
+            var sig = doc_gp(st, "signal")
+            return promise_then(
+                promise_resolve(doc_call_3(read_fn, files, JsVal.of_str(dpath), max_b, sig)),
+                doc_mk_cb("doc_detail_file_got", dst),
+                JsVal.of_undefined(),
+            )
+        }
+        // Locale file existed without meta.detail: break inner names loop, move to next language
+        var li = doc_gp(st.share(), "langIdx").as_int()
+        st.set_str("langIdx", JsVal.of_int(li + 1))
+        st.set_str("cands", JsVal.of_undefined())
+        st.set_str("nameIdx", JsVal.of_int(0))
+        return doc_next_locale_read(st)
+    }
+    if op == "doc_detail_file_got" {
+        var bytes = doc_arg(args, 0)
+        var dpath = doc_gp(st, "path").as_str()
+        if is_nullable(bytes.share()) {
+            return promise_reject(new_detail_failure("invalid", dpath + ", named by meta.detail, does not exist"))
+        }
+        var out = JsVal.of_object()
+        out.set_str("origin", JsVal.of_str("locale"))
+        out.set_str("path", JsVal.of_str(dpath))
+        out.set_str("markdown", JsVal.of_str(markdown_of(bytes)))
+        return out
+    }
+    if op == "doc_readme_done" {
+        var found = doc_arg(args, 0)
+        if is_nullable(found.share()) { return JsVal.of_undefined() }
+        var out = JsVal.of_object()
+        out.set_str("origin", JsVal.of_str("readme"))
+        out.set_str("path", doc_gp(found.share(), "path"))
+        out.set_str("markdown", JsVal.of_str(markdown_of(doc_gp(found, "bytes"))))
+        return out
+    }
+    return JsVal.of_undefined()
+}
+
+type DocCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return doc_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = DocCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn doc_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), DocCb { op: op, st: st })
+}
+
+/// Read a package's detail document (`meta.detail` along `languages`, or README fallback).
+pub fn read_package_document(files JsVal, dir Str, languages JsVal, max_bytes int, signal JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("files", files)
+    st.set_str("dir", JsVal.of_str(dir))
+    st.set_str("languages", languages)
+    st.set_str("maxBytes", JsVal.of_int(max_bytes))
+    st.set_str("signal", signal)
+    st.set_str("langIdx", JsVal.of_int(0))
+    st.set_str("nameIdx", JsVal.of_int(0))
+    st.set_str("cands", JsVal.of_undefined())
+    return doc_next_locale_read(st)
+}
+
+fn doc_hex_val(c int) int {
+    if c >= 0x30 && c <= 0x39 { return c - 0x30 }
+    if c >= 0x41 && c <= 0x46 { return c - 0x41 + 10 }
+    if c >= 0x61 && c <= 0x66 { return c - 0x61 + 10 }
+    return -1
+}
+
+fn doc_decode_uri_component(s Str) JsVal {
+    var u = str_to_utf16(s)
+    var out_bytes = List<int>.new()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c == 0x25 {
+            if i + 2 >= u.len() {
+                var bad = JsVal.of_object(); bad.set_str("ok", JsVal.of_bool(false)); return bad
+            }
+            var h1 = doc_hex_val(u.get(i + 1))
+            var h2 = doc_hex_val(u.get(i + 2))
+            if h1 < 0 || h2 < 0 {
+                var bad = JsVal.of_object(); bad.set_str("ok", JsVal.of_bool(false)); return bad
+            }
+            var b0 = h1 * 16 + h2
+            if b0 < 0x80 {
+                out_bytes.push(b0)
+                i = i + 3
+                continue
+            }
+            var need = 0
+            if b0 >= 0xc2 && b0 <= 0xdf { need = 2 }
+            else if b0 >= 0xe0 && b0 <= 0xef { need = 3 }
+            else if b0 >= 0xf0 && b0 <= 0xf4 { need = 4 }
+            else {
+                var bad = JsVal.of_object(); bad.set_str("ok", JsVal.of_bool(false)); return bad
+            }
+            if i + need * 3 > u.len() {
+                var bad = JsVal.of_object(); bad.set_str("ok", JsVal.of_bool(false)); return bad
+            }
+            var seq = List<int>.new()
+            seq.push(b0)
+            var k = 1
+            while k < need {
+                var pos = i + k * 3
+                if u.get(pos) != 0x25 {
+                    var bad = JsVal.of_object(); bad.set_str("ok", JsVal.of_bool(false)); return bad
+                }
+                var a1 = doc_hex_val(u.get(pos + 1))
+                var a2 = doc_hex_val(u.get(pos + 2))
+                if a1 < 0 || a2 < 0 {
+                    var bad = JsVal.of_object(); bad.set_str("ok", JsVal.of_bool(false)); return bad
+                }
+                var bk = a1 * 16 + a2
+                if (bk & 0xc0) != 0x80 {
+                    var bad = JsVal.of_object(); bad.set_str("ok", JsVal.of_bool(false)); return bad
+                }
+                seq.push(bk)
+                k = k + 1
+            }
+            // Reject overlong & surrogate UTF-8 sequences (matching JS decodeURIComponent)
+            if need == 3 {
+                var b1 = seq.get(1)
+                if (b0 == 0xe0 && b1 < 0xa0) || (b0 == 0xed && b1 >= 0xa0) {
+                    var bad = JsVal.of_object(); bad.set_str("ok", JsVal.of_bool(false)); return bad
+                }
+            }
+            if need == 4 {
+                var b1 = seq.get(1)
+                if (b0 == 0xf0 && b1 < 0x90) || (b0 == 0xf4 && b1 >= 0x90) {
+                    var bad = JsVal.of_object(); bad.set_str("ok", JsVal.of_bool(false)); return bad
+                }
+            }
+            var m = 0
+            while m < seq.len() { out_bytes.push(seq.get(m)); m = m + 1 }
+            i = i + need * 3
+            continue
+        }
+        if c >= 0xd800 && c <= 0xdbff && i + 1 < u.len() {
+            var lo = u.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                doc_push_utf8(out_bytes, 0x10000 + ((c - 0xd800) * 1024) + (lo - 0xdc00))
+                i = i + 2
+                continue
+            }
+        }
+        doc_push_utf8(out_bytes, c)
+        i = i + 1
+    }
+    var ok = JsVal.of_object()
+    ok.set_str("ok", JsVal.of_bool(true))
+    ok.set_str("val", JsVal.of_str(or_decode_utf8(out_bytes)))
+    return ok
+}
+
+fn doc_posix_dirname(p Str) Str {
+    var u = str_to_utf16(p)
+    var n = u.len()
+    while n > 1 && u.get(n - 1) == 0x2f { n = n - 1 }
+    var i = n - 1
+    while i >= 0 {
+        if u.get(i) == 0x2f {
+            if i == 0 { return "/" }
+            return doc_utf16_slice(u, 0, i)
+        }
+        i = i - 1
+    }
+    return "."
+}
+
+fn doc_posix_normalize(raw Str) Str {
+    if raw == "" { return "." }
+    var is_abs = doc_starts_with(raw.clone(), "/")
+    var segs = doc_split_char(raw, 0x2f)
+    var stack = List<Str>.new()
+    var i = 0
+    while i < segs.len() {
+        var seg = segs.get(i).clone()
+        if seg == "" || seg == "." {
+            i = i + 1
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0 && stack.get(stack.len() - 1) != ".." {
+                var rebuilt = List<Str>.new()
+                var k = 0
+                while k < stack.len() - 1 {
+                    var item = stack.get(k).clone()
+                    rebuilt.push(item.move)
+                    k = k + 1
+                }
+                stack = rebuilt
+            } else if !is_abs {
+                stack.push("..")
+            }
+            i = i + 1
+            continue
+        }
+        stack.push(seg.move)
+        i = i + 1
+    }
+    var out = ""
+    if is_abs { out = "/" }
+    var j = 0
+    while j < stack.len() {
+        if j > 0 { out = out + "/" }
+        out = out + stack.get(j).clone()
+        j = j + 1
+    }
+    if out == "" { return "." }
+    return out
+}
+
+fn doc_image_media_type(path Str) Str {
+    var segs = doc_split_char(path, 0x2f)
+    var base = segs.get(segs.len() - 1).clone()
+    var u = str_to_utf16(base)
+    var dot = -1
+    var i = u.len() - 1
+    while i > 0 {
+        if u.get(i) == 0x2e { dot = i; break }
+        i = i - 1
+    }
+    if dot <= 0 { return "" }
+    var low_ext = doc_ascii_lower(doc_utf16_slice(u, dot, u.len()))
+    if low_ext == ".png" { return "image/png" }
+    if low_ext == ".jpg" || low_ext == ".jpeg" { return "image/jpeg" }
+    if low_ext == ".gif" { return "image/gif" }
+    if low_ext == ".webp" { return "image/webp" }
+    if low_ext == ".avif" { return "image/avif" }
+    if low_ext == ".svg" { return "image/svg+xml" }
+    return ""
+}
+
+/// Resolve an image destination authored inside a detail Markdown document.
+pub fn detail_image(document Str, authored Str) JsVal {
+    var au = str_to_utf16(authored.clone())
+    var cut = au.len()
+    var i = 0
+    while i < au.len() {
+        var c = au.get(i)
+        if c == 0x3f || c == 0x23 { cut = i; break }
+        i = i + 1
+    }
+    var stripped = doc_utf16_slice(au, 0, cut)
+    var dec = doc_decode_uri_component(stripped)
+    var dec_ok = doc_gp(dec.share(), "ok").as_bool()
+    if !dec_ok { return JsVal.of_undefined() }
+    var decoded = doc_gp(dec, "val").as_str()
+    if doc_contains_char(decoded.clone(), 0x5c) || doc_contains_char(decoded.clone(), 0x00) {
+        return JsVal.of_undefined()
+    }
+    var raw_joined = ""
+    if doc_starts_with(decoded.clone(), "/") {
+        var du = str_to_utf16(decoded)
+        raw_joined = doc_utf16_slice(du, 1, du.len())
+    } else {
+        var dir = doc_posix_dirname(document)
+        if dir == "." { raw_joined = decoded }
+        else if dir == "/" { raw_joined = "/" + decoded }
+        else { raw_joined = dir + "/" + decoded }
+    }
+    var path = doc_posix_normalize(raw_joined)
+    if path == "." || path == ".." || doc_starts_with(path.clone(), "../") || doc_starts_with(path.clone(), "/") {
+        return JsVal.of_undefined()
+    }
+    var media_type = doc_image_media_type(path.clone())
+    if media_type == "" { return JsVal.of_undefined() }
+    var out = JsVal.of_object()
+    out.set_str("path", JsVal.of_str(path))
+    out.set_str("mediaType", JsVal.of_str(media_type))
+    return out
+}

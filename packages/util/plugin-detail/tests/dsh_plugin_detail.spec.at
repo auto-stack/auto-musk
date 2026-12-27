@@ -1,0 +1,371 @@
+// Auto behavioral spec for PLAN-154 (`@deepseek-ai/dsh-plugin-detail`, 5/5 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use schemastery.index.js_json_stringify
+use dsh_plugin_detail.index.detail_image
+use dsh_plugin_detail.index.detail_image_response
+use dsh_plugin_detail.index.encode_path
+use dsh_plugin_detail.index.fetch_body
+use dsh_plugin_detail.index.join_path
+use dsh_plugin_detail.index.language_chain
+use dsh_plugin_detail.index.local_files
+use dsh_plugin_detail.index.markdown_of
+use dsh_plugin_detail.index.new_detail_failure
+use dsh_plugin_detail.index.npm_file_source_order
+use dsh_plugin_detail.index.npm_file_sources
+use dsh_plugin_detail.index.npm_files
+use dsh_plugin_detail.index.pd_bytes_to_str
+use dsh_plugin_detail.index.pd_str_to_bytes
+use dsh_plugin_detail.index.read_package_document
+use dsh_plugin_detail.index.readme_by_name
+use dsh_plugin_detail.index.readme_name
+use dsh_plugin_detail.index.readme_names
+use dsh_plugin_detail.index.reset_pd_fetch_fn
+use dsh_plugin_detail.index.reset_pd_vfs
+use dsh_plugin_detail.index.set_pd_fetch_fn
+use dsh_plugin_detail.index.set_pd_vfs_file
+use dsh_plugin_detail.index.set_pd_vfs_symlink
+
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn hdr_get(resp JsVal, k Str) JsVal {
+    var h = gp(resp, "headers")
+    var g = gp(h.share(), "get")
+    var a = List<JsVal>.new(); a.push(JsVal.of_str(k))
+    return proxy_apply(g, h, a)
+}
+
+fn sp_starts_with(s Str, pfx Str) bool {
+    if pfx.len() > s.len() { return false }
+    return s.slice(0, pfx.len()).to(Str) == pfx
+}
+
+fn mk_mock_resp(status int, body_s Str, loc Str) JsVal {
+    var hdrs = JsVal.of_object()
+    if loc != "" { hdrs.set_str("location", JsVal.of_str(loc)) }
+    var r = JsVal.of_object()
+    r.set_str("status", JsVal.of_int(status))
+    r.set_str("ok", JsVal.of_bool(status >= 200 && status < 300))
+    r.set_str("headers", hdrs)
+    if body_s == "" { r.set_str("body", JsVal.of_null()) }
+    else { r.set_str("body", pd_str_to_bytes(body_s)) }
+    return r
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "mem_read" {
+        var path = sp_arg(args, 0).as_str()
+        var entries = gp(st, "entries")
+        if !entries.has_own(JsKey.str(path.clone())) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return promise_resolve(pd_str_to_bytes(gp(entries, path).as_str()))
+    }
+    if op == "mem_readme" {
+        var dir = sp_arg(args, 0).as_str()
+        var max_b = sp_arg(args, 1).as_int()
+        var sig = sp_arg(args, 2)
+        var read_fn = gp(st, "readFn")
+        return readme_by_name(read_fn, dir, max_b, sig, JsVal.of_undefined())
+    }
+    if op == "mock_fetch" {
+        var url = sp_arg(args, 0).as_str()
+        st.arr_push(JsVal.of_str(url.clone()))
+        if url == "https://cdn.example/redir" {
+            return promise_resolve(mk_mock_resp(302, "", "/final.txt"))
+        }
+        if url == "https://cdn.example/final.txt" {
+            return promise_resolve(mk_mock_resp(200, "hello", ""))
+        }
+        if url == "https://cdn.example/cross" {
+            return promise_resolve(mk_mock_resp(302, "", "https://other.example/x"))
+        }
+        if sp_starts_with(url.clone(), "https://cdn.jsdelivr.net/") {
+            return promise_resolve(mk_mock_resp(500, "err", ""))
+        }
+        if sp_starts_with(url.clone(), "https://unpkg.com/") {
+            return promise_resolve(mk_mock_resp(200, "from-unpkg", ""))
+        }
+        return promise_resolve(mk_mock_resp(404, "not found", ""))
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn make_mem_files(entries JsVal) JsVal {
+    var mst = JsVal.of_object()
+    mst.set_str("entries", entries)
+    var rfn = mk_cb("mem_read", mst.share())
+    mst.set_str("readFn", rfn.share())
+    var f = JsVal.of_object()
+    f.set_str("key", JsVal.of_str("mem:test"))
+    f.set_str("read", rfn)
+    f.set_str("readme", mk_cb("mem_readme", mst))
+    return f
+}
+
+fn or_null(v JsVal) JsVal {
+    if is_nullable(v.share()) { return JsVal.of_null() }
+    return v
+}
+
+fn verify_local_vfs_symlinks() void {
+    reset_pd_vfs()
+    set_pd_vfs_file("/tmp/outside.md", pd_str_to_bytes("secret"))
+    set_pd_vfs_file("/tmp/pkg/README.md", pd_str_to_bytes("# Local"))
+    set_pd_vfs_symlink("/tmp/pkg/link.md", "/tmp/outside.md")
+    var lf = local_files("/tmp/pkg", "1.0.0")
+    var read_fn = gp(lf.share(), "read")
+    var a1 = List<JsVal>.new(); a1.push(JsVal.of_str("link.md")); a1.push(JsVal.of_int(100)); a1.push(JsVal.of_undefined())
+    var b_esc = await_box(proxy_apply(read_fn.share(), lf.share(), a1))
+    if !is_nullable(gp(b_esc, "val")) {
+        throw_js_val(new_error_with_stack("symlink escape was not blocked", "AssertionError"))
+    }
+    var a2 = List<JsVal>.new(); a2.push(JsVal.of_str("README.md")); a2.push(JsVal.of_int(3)); a2.push(JsVal.of_undefined())
+    var b_big = await_box(proxy_apply(read_fn, lf.share(), a2))
+    var big_err = gp(b_big.share(), "err").as_bool()
+    if !big_err || gp(gp(b_big, "reason"), "reason").as_str() != "too-large" {
+        throw_js_val(new_error_with_stack("localFiles too-large check failed", "AssertionError"))
+    }
+    reset_pd_vfs()
+}
+
+fn case_1() void {
+    var cid = "case_1_language_markdown_and_images"
+    verify_local_vfs_symlinks()
+
+    var bad_lang = ""
+    try {
+        var _x = language_chain("not_a_lang!")
+    } catch m {
+        bad_lang = gp(take_thrown_val(m), "message").as_str()
+    }
+    var bom = JsVal.of_array()
+    bom.arr_push(JsVal.of_int(0xef)); bom.arr_push(JsVal.of_int(0xbb)); bom.arr_push(JsVal.of_int(0xbf))
+    var rest = pd_str_to_bytes("---\ntitle: Test\n---\n# Heading\nBody")
+    var bi = 0
+    while bi < rest.arr_len() { bom.arr_push(rest.arr_get(bi)); bi = bi + 1 }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("zhChain", language_chain("zh-Hant-HK"))
+    f1.set_str("enChain", language_chain("EN"))
+    f1.set_str("badLang", JsVal.of_str(bad_lang))
+    f1.set_str("mdStripped", JsVal.of_str(markdown_of(bom)))
+    f1.set_str("mdUnclosed", JsVal.of_str(markdown_of(pd_str_to_bytes("---\nno close\n# Still here"))))
+    emit_trace(cid, 1, "language_and_markdown", f1)
+
+    var img_bs = JsVal.of_array(); img_bs.arr_push(JsVal.of_int(1)); img_bs.arr_push(JsVal.of_int(2)); img_bs.arr_push(JsVal.of_int(3))
+    var img_in = JsVal.of_object(); img_in.set_str("bytes", img_bs); img_in.set_str("mediaType", JsVal.of_str("image/svg+xml"))
+    var r_ok = detail_image_response(img_in, "public, max-age=60")
+    var r_ok_sum = JsVal.of_object()
+    r_ok_sum.set_str("status", gp(r_ok.share(), "status"))
+    r_ok_sum.set_str("ct", hdr_get(r_ok.share(), "content-type"))
+    r_ok_sum.set_str("cc", hdr_get(r_ok.share(), "cache-control"))
+    r_ok_sum.set_str("nosniff", hdr_get(r_ok.share(), "x-content-type-options"))
+    r_ok_sum.set_str("csp", hdr_get(r_ok, "content-security-policy"))
+
+    var r_404 = detail_image_response(JsVal.of_undefined(), "public")
+    var r_404_sum = JsVal.of_object()
+    r_404_sum.set_str("status", gp(r_404.share(), "status"))
+    r_404_sum.set_str("cc", hdr_get(r_404, "cache-control"))
+
+    var r_413 = detail_image_response(JsVal.of_str("too-large"), "public")
+    var r_413_sum = JsVal.of_object()
+    r_413_sum.set_str("status", gp(r_413.share(), "status"))
+    r_413_sum.set_str("cc", hdr_get(r_413, "cache-control"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("relImg", detail_image("docs/guide.md", "../assets/shot%201.PNG?v=2#top"))
+    f2.set_str("rootImg", detail_image("docs/guide.md", "/logo.svg"))
+    f2.set_str("escapeImg", or_null(detail_image("docs/guide.md", "../../outside.png")))
+    f2.set_str("badPct", or_null(detail_image("docs/guide.md", "%E0%A4%A.png")))
+    f2.set_str("badType", or_null(detail_image("docs/guide.md", "script.js")))
+    f2.set_str("respOk", r_ok_sum)
+    f2.set_str("resp404", r_404_sum)
+    f2.set_str("resp413", r_413_sum)
+    emit_trace(cid, 2, "detail_images_and_responses", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_read_package_document"
+    var sig = JsVal.of_object(); sig.set_str("aborted", JsVal.of_bool(false))
+
+    var e1 = JsVal.of_object()
+    e1.set_str("pkg/locale/zh-CN.json", JsVal.of_str("{\"meta\":{\"detail\":\"docs/zh.md\"}}"))
+    e1.set_str("pkg/docs/zh.md", JsVal.of_str("---\ntitle: x\n---\n中文文档"))
+    e1.set_str("pkg/README.md", JsVal.of_str("Fallback readme"))
+    var d1 = gp(await_box(read_package_document(make_mem_files(e1), "pkg", language_chain("zh-CN"), 1024, sig.share())), "val")
+
+    var e2 = JsVal.of_object()
+    e2.set_str("locale/en.json", JsVal.of_str("{\"meta\":{}}"))
+    e2.set_str("readme.md", JsVal.of_str("# Root Readme"))
+    var d2 = gp(await_box(read_package_document(make_mem_files(e2), "", language_chain("fr"), 1024, sig.share())), "val")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("d1", d1)
+    f1.set_str("d2", d2)
+    emit_trace(cid, 1, "locale_and_readme_selection", f1)
+
+    var e_bad = JsVal.of_object()
+    e_bad.set_str("locale/en.json", JsVal.of_str("{\"meta\":{\"detail\":\"../escape.md\"}}"))
+    var en_arr = JsVal.of_array(); en_arr.arr_push(JsVal.of_str("en"))
+    var b_esc = await_box(read_package_document(make_mem_files(e_bad), "", en_arr.share(), 1024, sig.share()))
+    var esc_r = gp(b_esc, "reason")
+    var err_esc = JsVal.of_object()
+    err_esc.set_str("reason", gp(esc_r.share(), "reason"))
+    err_esc.set_str("msg", gp(esc_r, "message"))
+
+    var e_miss = JsVal.of_object()
+    e_miss.set_str("locale/en.json", JsVal.of_str("{\"meta\":{\"detail\":\"docs/missing.md\"}}"))
+    var b_miss = await_box(read_package_document(make_mem_files(e_miss), "", en_arr, 1024, sig))
+    var miss_r = gp(b_miss, "reason")
+    var err_miss = JsVal.of_object()
+    err_miss.set_str("reason", gp(miss_r.share(), "reason"))
+    err_miss.set_str("msg", gp(miss_r, "message"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("errEscape", err_esc)
+    f2.set_str("errMissing", err_miss)
+    emit_trace(cid, 2, "document_failures", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_readme_order_and_cdn_fetch"
+
+    var rn1 = JsVal.of_array(); rn1.arr_push(JsVal.of_str("README")); rn1.arr_push(JsVal.of_str("readme.md")); rn1.arr_push(JsVal.of_str("README.md"))
+    var rn2 = JsVal.of_array(); rn2.arr_push(JsVal.of_str("ReadMe.MD")); rn2.arr_push(JsVal.of_str("README.MD"))
+    var rn3 = JsVal.of_array(); rn3.arr_push(JsVal.of_str("index.md"))
+    var cfg = JsVal.of_array(); cfg.arr_push(JsVal.of_str("jsdelivr")); cfg.arr_push(JsVal.of_str("unpkg")); cfg.arr_push(JsVal.of_str("npmmirror"))
+    var pref = JsVal.of_array(); pref.arr_push(JsVal.of_str("npmmirror")); pref.arr_push(JsVal.of_str("bogus")); pref.arr_push(JsVal.of_str("jsdelivr"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("readmeNames", readme_names())
+    f1.set_str("npmSources", npm_file_sources())
+    f1.set_str("picked1", readme_name(rn1))
+    f1.set_str("picked2", readme_name(rn2))
+    f1.set_str("pickedNone", or_null(readme_name(rn3)))
+    f1.set_str("encoded", JsVal.of_str(encode_path("docs/a b/图.md")))
+    f1.set_str("joinedRoot", JsVal.of_str(join_path("", "README.md")))
+    f1.set_str("joinedSub", JsVal.of_str(join_path("pkg/sub", "README.md")))
+    f1.set_str("cdnOrder", npm_file_source_order(cfg, pref))
+    emit_trace(cid, 1, "readme_encode_and_cdn_order", f1)
+
+    var requested = JsVal.of_array()
+    set_pd_fetch_fn(mk_cb("mock_fetch", requested.share()))
+    var sig = JsVal.of_object(); sig.set_str("aborted", JsVal.of_bool(false))
+    var opts = JsVal.of_object(); opts.set_str("timeoutMs", JsVal.of_int(5000)); opts.set_str("lifetime", sig.share())
+
+    var b1 = gp(await_box(fetch_body("https://cdn.example/redir", 100, sig.share(), opts.share())), "val")
+    var b_cross = gp(await_box(fetch_body("https://cdn.example/cross", 100, sig.share(), opts.share())), "val")
+    var srcs = JsVal.of_array(); srcs.arr_push(JsVal.of_str("jsdelivr")); srcs.arr_push(JsVal.of_str("unpkg"))
+    var nf = npm_files("@scope/pkg", "1.2.3", srcs, opts)
+    var rfn = gp(nf.share(), "read")
+    var ra = List<JsVal>.new(); ra.push(JsVal.of_str("docs/a b.md")); ra.push(JsVal.of_int(100)); ra.push(sig)
+    var npm_bytes = gp(await_box(proxy_apply(rfn, nf.share(), ra)), "val")
+    reset_pd_fetch_fn()
+
+    var b1_ok = gp(b1.share(), "ok").as_bool()
+    var b1_text = ""
+    if b1_ok { b1_text = pd_bytes_to_str(gp(b1, "bytes")) }
+    var bc_ok = gp(b_cross.share(), "ok").as_bool()
+    var bc_status = 200
+    if !bc_ok { bc_status = gp(b_cross, "status").as_int() }
+    var npm_text = ""
+    if !is_nullable(npm_bytes.share()) { npm_text = pd_bytes_to_str(npm_bytes) }
+
+    var f2 = JsVal.of_object()
+    f2.set_str("b1Ok", JsVal.of_bool(b1_ok))
+    f2.set_str("b1Text", JsVal.of_str(b1_text))
+    f2.set_str("bCrossOk", JsVal.of_bool(bc_ok))
+    f2.set_str("bCrossStatus", JsVal.of_int(bc_status))
+    f2.set_str("npmKey", gp(nf, "key"))
+    f2.set_str("npmText", JsVal.of_str(npm_text))
+    f2.set_str("requested", requested)
+    emit_trace(cid, 2, "fetch_redirects_and_npm_failover", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}

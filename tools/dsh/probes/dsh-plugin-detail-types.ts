@@ -1,0 +1,60 @@
+// Type-level probe for PLAN-154 (`@deepseek-ai/dsh-plugin-detail`).
+import {
+  DetailFailure,
+  NPM_FILE_SOURCES,
+  README_NAMES,
+  detailImage,
+  detailImageResponse,
+  encodePath,
+  fetchBody,
+  joinPath,
+  languageChain,
+  localFiles,
+  markdownOf,
+  npmFileSourceOrder,
+  npmFiles,
+  readPackageDocument,
+  readmeByName,
+  readmeName,
+} from '@deepseek-ai/dsh-plugin-detail'
+import type {
+  DetailFailureReason,
+  DetailFiles,
+  DetailImage,
+  FetchedBody,
+  FoundFile,
+  NpmFileSource,
+  PackageDocument,
+  ReadFile,
+  RemoteFileOptions,
+} from '@deepseek-ai/dsh-plugin-detail'
+
+const _f: DetailFailure = new DetailFailure('invalid', 'bad')
+type _Check = [
+  typeof NPM_FILE_SOURCES,
+  typeof README_NAMES,
+  typeof detailImage,
+  typeof detailImageResponse,
+  typeof encodePath,
+  typeof fetchBody,
+  typeof joinPath,
+  typeof languageChain,
+  typeof localFiles,
+  typeof markdownOf,
+  typeof npmFileSourceOrder,
+  typeof npmFiles,
+  typeof readPackageDocument,
+  typeof readmeByName,
+  typeof readmeName,
+  DetailFailureReason,
+  DetailFiles,
+  DetailImage,
+  FetchedBody,
+  FoundFile,
+  NpmFileSource,
+  PackageDocument,
+  ReadFile,
+  RemoteFileOptions,
+]
+void _f
+export type { _Check }

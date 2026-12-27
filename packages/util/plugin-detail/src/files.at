@@ -1,0 +1,1244 @@
+// Pure Auto port of `@deepseek-ai/dsh-plugin-detail/files`
+// (`packages/util/plugin-detail/src/files.ts`, blob 0ace2e2d3f89753550c577d81d5d62ee9d8ec9c9)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Pure Auto has no Node `node:fs/promises` or global `fetch`; deterministic
+// in-memory VFS (`set_pd_vfs_*`) and fetch (`set_pd_fetch_fn`) seams mirror
+// `localFiles` (realpath containment, symlink escape, lstat size cap, readdir)
+// and `fetchBody` / `npmFiles` (same-origin redirects, streaming maxBytes cap,
+// abort preservation, CDN failover).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.sym_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_output_retention.index.or_decode_utf8
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNCTION int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+const MAX_REDIRECTS int = 3
+
+/// A read that must not fall back: the source exists but refused, failed, or exceeded a limit.
+pub type DetailFailure {
+    pub reason Str
+    pub message Str
+    pub raw JsVal
+}
+
+/// One file found by name lookup (`{ path, bytes }`).
+pub type FoundFile {
+    pub raw JsVal
+}
+
+/// Read-only files below one root (`{ key, read, readme }`).
+pub type DetailFiles {
+    pub raw JsVal
+}
+
+/// Reads one file callback carrier mirroring `ReadFile`.
+pub type ReadFile {
+    pub raw JsVal
+}
+
+/// Request settings of a remote file source (`{ timeoutMs, lifetime }`).
+pub type RemoteFileOptions {
+    pub raw JsVal
+}
+
+/// One HTTP answer carrier mirroring `FetchedBody`.
+pub type FetchedBody {
+    pub raw JsVal
+}
+
+/// Construct a `DetailFailure` JS error (`name = "DetailFailure"`, `reason`, `message`).
+pub fn new_detail_failure(reason Str, message Str) JsVal {
+    var err = new_error_with_stack(message.clone(), "DetailFailure: " + message)
+    err.set_str("name", JsVal.of_str("DetailFailure"))
+    err.set_str("reason", JsVal.of_str(reason))
+    return err
+}
+
+fn pd_is_detail_failure(err JsVal) bool {
+    if err.tag() != TAG_OBJECT { return false }
+    var nm = pd_gp(err, "name")
+    return nm.tag() == TAG_STR && nm.as_str() == "DetailFailure"
+}
+
+fn pd_too_large(label Str, max_bytes int) JsVal {
+    return new_detail_failure("too-large", label + " exceeds " + max_bytes.to(Str) + " bytes")
+}
+
+/// README names tried in order where a source cannot list a directory.
+pub fn readme_names() JsVal {
+    var a = JsVal.of_array()
+    a.arr_push(JsVal.of_str("README.md"))
+    a.arr_push(JsVal.of_str("readme.md"))
+    a.arr_push(JsVal.of_str("Readme.md"))
+    a.arr_push(JsVal.of_str("README.markdown"))
+    a.arr_push(JsVal.of_str("README"))
+    return a
+}
+
+/// Every npm file CDN, in the default order.
+pub fn npm_file_sources() JsVal {
+    var a = JsVal.of_array()
+    a.arr_push(JsVal.of_str("jsdelivr"))
+    a.arr_push(JsVal.of_str("unpkg"))
+    a.arr_push(JsVal.of_str("npmmirror"))
+    return a
+}
+
+// =========================================================================
+// Pure-Auto in-memory VFS & fetch seams
+// =========================================================================
+
+var _pd_vfs List<JsVal> = List<JsVal>.new()
+var _pd_fetch List<JsVal> = List<JsVal>.new()
+
+fn pd_vfs_store() JsVal {
+    if _pd_vfs.len() == 0 {
+        _pd_vfs.push(JsVal.of_object())
+    }
+    return _pd_vfs.get(0).share()
+}
+
+/// Reset the pure-Auto in-memory VFS for `local_files`.
+pub fn reset_pd_vfs() void {
+    _pd_vfs = List<JsVal>.new()
+}
+
+/// Register a regular file (UTF-8 string or byte array) in the in-memory VFS at POSIX `path`.
+pub fn set_pd_vfs_file(path Str, bytes JsVal) void {
+    var norm = pd_norm_posix(path)
+    var node = JsVal.of_object()
+    node.set_str("kind", JsVal.of_str("file"))
+    node.set_str("bytes", bytes)
+    var store = pd_vfs_store()
+    store.set_str(norm, node)
+}
+
+/// Register a symbolic link in the in-memory VFS at POSIX `path` pointing to `target`.
+pub fn set_pd_vfs_symlink(path Str, target Str) void {
+    var norm = pd_norm_posix(path)
+    var node = JsVal.of_object()
+    node.set_str("kind", JsVal.of_str("symlink"))
+    node.set_str("target", JsVal.of_str(pd_norm_posix(target)))
+    var store = pd_vfs_store()
+    store.set_str(norm, node)
+}
+
+/// Register an explicit directory entry in the in-memory VFS.
+pub fn set_pd_vfs_dir(path Str) void {
+    var norm = pd_norm_posix(path)
+    var node = JsVal.of_object()
+    node.set_str("kind", JsVal.of_str("dir"))
+    var store = pd_vfs_store()
+    store.set_str(norm, node)
+}
+
+/// Configure the pure-Auto `fetch` function seam for `fetch_body` / `npm_files`.
+pub fn set_pd_fetch_fn(fetch_fn JsVal) void {
+    if _pd_fetch.len() == 0 { _pd_fetch.push(fetch_fn) }
+    else { _pd_fetch.set(0, fetch_fn) }
+}
+
+/// Clear the `fetch` function seam.
+pub fn reset_pd_fetch_fn() void {
+    _pd_fetch = List<JsVal>.new()
+}
+
+/// Encode UTF-8 string into a `JsVal` byte array (`0..255` ints).
+pub fn pd_str_to_bytes(s Str) JsVal {
+    var u = str_to_utf16(s)
+    var out = JsVal.of_array()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        var cp = c
+        var step = 1
+        if c >= 0xd800 && c <= 0xdbff && i + 1 < u.len() {
+            var lo = u.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                cp = 0x10000 + ((c - 0xd800) * 1024) + (lo - 0xdc00)
+                step = 2
+            } else { cp = 0xfffd }
+        } else if c >= 0xd800 && c <= 0xdfff { cp = 0xfffd }
+        if cp <= 0x7f {
+            out.arr_push(JsVal.of_int(cp))
+        } else if cp <= 0x7ff {
+            out.arr_push(JsVal.of_int(0xc0 | (cp / 64)))
+            out.arr_push(JsVal.of_int(0x80 | (cp & 0x3f)))
+        } else if cp <= 0xffff {
+            out.arr_push(JsVal.of_int(0xe0 | (cp / 4096)))
+            out.arr_push(JsVal.of_int(0x80 | ((cp / 64) & 0x3f)))
+            out.arr_push(JsVal.of_int(0x80 | (cp & 0x3f)))
+        } else {
+            out.arr_push(JsVal.of_int(0xf0 | (cp / 262144)))
+            out.arr_push(JsVal.of_int(0x80 | ((cp / 4096) & 0x3f)))
+            out.arr_push(JsVal.of_int(0x80 | ((cp / 64) & 0x3f)))
+            out.arr_push(JsVal.of_int(0x80 | (cp & 0x3f)))
+        }
+        i = i + step
+    }
+    return out
+}
+
+/// Decode a `JsVal` byte array (`0..255` ints) into a UTF-8 string.
+pub fn pd_bytes_to_str(arr JsVal) Str {
+    if arr.tag() == TAG_STR { return arr.as_str() }
+    var bs = List<int>.new()
+    if arr.tag() == TAG_ARRAY {
+        var i = 0
+        while i < arr.arr_len() {
+            bs.push(arr.arr_get(i).as_int() & 0xff)
+            i = i + 1
+        }
+    }
+    return or_decode_utf8(bs)
+}
+
+// =========================================================================
+// Helpers
+// =========================================================================
+
+fn pd_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pd_gp_sym(obj JsVal, sym JsSymbol) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.sym(sym), obj)
+}
+
+fn pd_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn pd_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn pd_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn pd_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn pd_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move); a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn pd_push_utf8(bytes List<int>, cp int) void {
+    if cp <= 0x7f { bytes.push(cp); return }
+    if cp <= 0x7ff {
+        bytes.push(0xc0 | (cp / 64))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    if cp <= 0xffff {
+        bytes.push(0xe0 | (cp / 4096))
+        bytes.push(0x80 | ((cp / 64) & 0x3f))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    bytes.push(0xf0 | (cp / 262144))
+    bytes.push(0x80 | ((cp / 4096) & 0x3f))
+    bytes.push(0x80 | ((cp / 64) & 0x3f))
+    bytes.push(0x80 | (cp & 0x3f))
+}
+
+fn pd_utf16_slice(u List<int>, a int, b int) Str {
+    if a >= b { return "" }
+    var bs = List<int>.new()
+    var i = a
+    while i < b {
+        var c = u.get(i)
+        if c >= 0xd800 && c <= 0xdbff && i + 1 < b {
+            var lo = u.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                pd_push_utf8(bs, 0x10000 + ((c - 0xd800) * 1024) + (lo - 0xdc00))
+                i = i + 2
+                continue
+            }
+        }
+        if c >= 0xd800 && c <= 0xdfff { pd_push_utf8(bs, 0xfffd) }
+        else { pd_push_utf8(bs, c) }
+        i = i + 1
+    }
+    return or_decode_utf8(bs)
+}
+
+fn pd_ascii_lower(s Str) Str {
+    var u = str_to_utf16(s)
+    var bs = List<int>.new()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c >= 0x41 && c <= 0x5a { c = c + 32 }
+        if c >= 0xd800 && c <= 0xdbff && i + 1 < u.len() {
+            var lo = u.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                pd_push_utf8(bs, 0x10000 + ((c - 0xd800) * 1024) + (lo - 0xdc00))
+                i = i + 2
+                continue
+            }
+        }
+        if c >= 0xd800 && c <= 0xdfff { pd_push_utf8(bs, 0xfffd) }
+        else { pd_push_utf8(bs, c) }
+        i = i + 1
+    }
+    return or_decode_utf8(bs)
+}
+
+fn pd_split_char(s Str, ch int) List<Str> {
+    var u = str_to_utf16(s)
+    var out = List<Str>.new()
+    var start = 0
+    var i = 0
+    while i < u.len() {
+        if u.get(i) == ch {
+            var p = pd_utf16_slice(u, start, i)
+            out.push(p.move)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var tail = pd_utf16_slice(u, start, u.len())
+    out.push(tail.move)
+    return out
+}
+
+fn pd_starts_with(s Str, pfx Str) bool {
+    var su = str_to_utf16(s)
+    var pu = str_to_utf16(pfx)
+    if pu.len() > su.len() { return false }
+    var i = 0
+    while i < pu.len() {
+        if su.get(i) != pu.get(i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn pd_norm_posix(raw Str) Str {
+    var u = str_to_utf16(raw)
+    var norm_bs = List<int>.new()
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c == 0x5c { c = 0x2f }
+        pd_push_utf8(norm_bs, c)
+        i = i + 1
+    }
+    var s = or_decode_utf8(norm_bs)
+    var is_abs = pd_starts_with(s.clone(), "/")
+    var segs = pd_split_char(s, 0x2f)
+    var stack = List<Str>.new()
+    var k = 0
+    while k < segs.len() {
+        var seg = segs.get(k).clone()
+        if seg == "" || seg == "." {
+            k = k + 1
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0 && stack.get(stack.len() - 1) != ".." {
+                var rebuilt = List<Str>.new()
+                var j = 0
+                while j < stack.len() - 1 {
+                    var item = stack.get(j).clone()
+                    rebuilt.push(item.move)
+                    j = j + 1
+                }
+                stack = rebuilt
+            } else if !is_abs {
+                stack.push("..")
+            }
+            k = k + 1
+            continue
+        }
+        stack.push(seg.move)
+        k = k + 1
+    }
+    var out = ""
+    if is_abs { out = "/" }
+    var m = 0
+    while m < stack.len() {
+        if m > 0 { out = out + "/" }
+        out = out + stack.get(m).clone()
+        m = m + 1
+    }
+    if out == "" { return "." }
+    return out
+}
+
+fn pd_vfs_realpath(p Str) Str {
+    var store = pd_vfs_store()
+    var cur = pd_norm_posix(p)
+    var hops = 0
+    var resolved = false
+    while hops < 16 && !resolved {
+        if store.has_own(JsKey.str(cur.clone())) {
+            var node = pd_gp(store.share(), cur.clone())
+            var kind = pd_gp(node.share(), "kind").as_str()
+            if kind == "symlink" {
+                cur = pd_gp(node, "target").as_str()
+                hops = hops + 1
+            } else {
+                resolved = true
+            }
+        } else {
+            // Also check symlinked ancestor directories
+            var segs = pd_split_char(cur.clone(), 0x2f)
+            var rewritten = false
+            var acc = ""
+            var i = 1
+            while i < segs.len() - 1 {
+                acc = acc + "/" + segs.get(i).clone()
+                if store.has_own(JsKey.str(acc.clone())) {
+                    var an = pd_gp(store.share(), acc.clone())
+                    if pd_gp(an.share(), "kind").as_str() == "symlink" {
+                        var target = pd_gp(an, "target").as_str()
+                        var rest = ""
+                        var r = i + 1
+                        while r < segs.len() {
+                            rest = rest + "/" + segs.get(r).clone()
+                            r = r + 1
+                        }
+                        cur = pd_norm_posix(target + rest)
+                        rewritten = true
+                        break
+                    }
+                }
+                i = i + 1
+            }
+            if rewritten {
+                hops = hops + 1
+            } else {
+                resolved = true
+            }
+        }
+    }
+    if resolved { return cur }
+    return ""
+}
+
+fn pd_is_inside_base(base Str, file Str) bool {
+    var nb = pd_norm_posix(base)
+    var nf = pd_norm_posix(file)
+    if nb == nf { return false }
+    var pfx = nb.clone() + "/"
+    if nb == "/" { pfx = "/" }
+    return pd_starts_with(nf, pfx)
+}
+
+fn pd_hex_digit(n int) Str {
+    if n == 0 { return "0" }
+    if n == 1 { return "1" }
+    if n == 2 { return "2" }
+    if n == 3 { return "3" }
+    if n == 4 { return "4" }
+    if n == 5 { return "5" }
+    if n == 6 { return "6" }
+    if n == 7 { return "7" }
+    if n == 8 { return "8" }
+    if n == 9 { return "9" }
+    if n == 10 { return "A" }
+    if n == 11 { return "B" }
+    if n == 12 { return "C" }
+    if n == 13 { return "D" }
+    if n == 14 { return "E" }
+    return "F"
+}
+
+fn pd_is_uri_unreserved(b int) bool {
+    var is_az = (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a)
+    var is_dig = b >= 0x30 && b <= 0x39
+    return is_az || is_dig || b == 0x2d || b == 0x5f || b == 0x2e || b == 0x21 || b == 0x7e || b == 0x2a || b == 0x27 || b == 0x28 || b == 0x29
+}
+
+fn pd_encode_uri_component(seg Str) Str {
+    var b_arr = pd_str_to_bytes(seg)
+    var out = ""
+    var i = 0
+    while i < b_arr.arr_len() {
+        var b = b_arr.arr_get(i).as_int() & 0xff
+        if pd_is_uri_unreserved(b) {
+            var one = List<int>.new(); one.push(b)
+            out = out + or_decode_utf8(one)
+        } else {
+            out = out + "%" + pd_hex_digit(b / 16) + pd_hex_digit(b % 16)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn pd_url_origin(raw Str) Str {
+    var u = str_to_utf16(raw)
+    var colon = -1
+    var i = 0
+    while i < u.len() {
+        if u.get(i) == 0x3a { colon = i; break }
+        i = i + 1
+    }
+    if colon < 1 || colon + 2 >= u.len() || u.get(colon + 1) != 0x2f || u.get(colon + 2) != 0x2f {
+        return ""
+    }
+    var proto = pd_ascii_lower(pd_utf16_slice(u, 0, colon + 1))
+    var host_start = colon + 3
+    var host_end = u.len()
+    var k = host_start
+    while k < u.len() {
+        var c = u.get(k)
+        if c == 0x2f || c == 0x3f || c == 0x23 { host_end = k; break }
+        k = k + 1
+    }
+    var host = pd_ascii_lower(pd_utf16_slice(u, host_start, host_end))
+    if host == "" { return "" }
+    // Strip default ports
+    if proto == "http:" && str_to_utf16(host.clone()).len() > 3 {
+        var hu = str_to_utf16(host.clone())
+        var hn = hu.len()
+        if hu.get(hn - 3) == 0x3a && hu.get(hn - 2) == 0x38 && hu.get(hn - 1) == 0x30 {
+            host = pd_utf16_slice(hu, 0, hn - 3)
+        }
+    }
+    if proto == "https:" && str_to_utf16(host.clone()).len() > 4 {
+        var hu = str_to_utf16(host.clone())
+        var hn = hu.len()
+        if hu.get(hn - 4) == 0x3a && hu.get(hn - 3) == 0x34 && hu.get(hn - 2) == 0x34 && hu.get(hn - 1) == 0x33 {
+            host = pd_utf16_slice(hu, 0, hn - 4)
+        }
+    }
+    return proto + "//" + host
+}
+
+fn pd_resolve_redirect_url(location Str, base Str) Str {
+    if pd_url_origin(location.clone()) != "" { return location }
+    var orig = pd_url_origin(base.clone())
+    if orig == "" { return "" }
+    if pd_starts_with(location.clone(), "//") {
+        var bu = str_to_utf16(base)
+        var colon = 0
+        while colon < bu.len() && bu.get(colon) != 0x3a { colon = colon + 1 }
+        return pd_ascii_lower(pd_utf16_slice(bu, 0, colon + 1)) + location
+    }
+    if pd_starts_with(location.clone(), "/") {
+        return orig + location
+    }
+    // Relative to base path directory
+    var bu = str_to_utf16(base.clone())
+    var path_start = str_to_utf16(orig.clone()).len()
+    var path_end = bu.len()
+    var q = path_start
+    while q < bu.len() {
+        if bu.get(q) == 0x3f || bu.get(q) == 0x23 { path_end = q; break }
+        q = q + 1
+    }
+    var bpath = "/"
+    if path_start < path_end { bpath = pd_utf16_slice(bu, path_start, path_end) }
+    var bpu = str_to_utf16(bpath.clone())
+    var last_slash = -1
+    var s = bpu.len() - 1
+    while s >= 0 {
+        if bpu.get(s) == 0x2f { last_slash = s; break }
+        s = s - 1
+    }
+    var dir = "/"
+    if last_slash >= 0 { dir = pd_utf16_slice(bpu, 0, last_slash + 1) }
+    return orig + pd_norm_posix(dir + location)
+}
+
+fn pd_check_signal_aborted(sig JsVal) JsVal {
+    if is_nullable(sig.share()) { return JsVal.of_undefined() }
+    var ab = pd_gp(sig.share(), "aborted")
+    if ab.tag() == TAG_BOOL && ab.as_bool() {
+        var reason = pd_gp(sig, "reason")
+        if is_nullable(reason.share()) {
+            return new_error_with_stack("This operation was aborted", "AbortError: This operation was aborted")
+        }
+        return reason
+    }
+    return JsVal.of_undefined()
+}
+
+fn pd_cancel_body(resp JsVal) JsVal {
+    var body = pd_gp(resp, "body")
+    if is_nullable(body.share()) { return promise_resolve(JsVal.of_undefined()) }
+    var cancel_fn = pd_gp(body.share(), "cancel")
+    if cancel_fn.tag() == TAG_FUNCTION {
+        return promise_resolve(pd_call_0(cancel_fn, body))
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn pd_header_get(resp JsVal, name Str) JsVal {
+    var hdrs = pd_gp(resp, "headers")
+    if is_nullable(hdrs.share()) { return JsVal.of_null() }
+    var gfn = pd_gp(hdrs.share(), "get")
+    if gfn.tag() == TAG_FUNCTION {
+        return pd_call_1(gfn, hdrs, JsVal.of_str(name))
+    }
+    var low = pd_ascii_lower(name)
+    if hdrs.has_own(JsKey.str(low.clone())) { return pd_gp(hdrs, low) }
+    return JsVal.of_null()
+}
+
+fn pd_parse_uint(s Str) int {
+    var u = str_to_utf16(s)
+    if u.len() == 0 { return 0 }
+    var acc = 0
+    var i = 0
+    while i < u.len() {
+        var c = u.get(i)
+        if c < 0x30 || c > 0x39 { return 0 }
+        acc = acc * 10 + (c - 0x30)
+        i = i + 1
+    }
+    return acc
+}
+
+fn pd_err_msg(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_OBJECT {
+        var m = pd_gp(err, "message")
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    return "error"
+}
+
+fn pd_chunk_len(chunk JsVal) int {
+    if chunk.tag() == TAG_ARRAY { return chunk.arr_len() }
+    if chunk.tag() == TAG_STR { return pd_str_to_bytes(chunk.as_str()).arr_len() }
+    return 0
+}
+
+fn pd_append_chunk(dst JsVal, chunk JsVal) void {
+    var src = chunk
+    if src.tag() == TAG_STR { src = pd_str_to_bytes(src.as_str()) }
+    if src.tag() == TAG_ARRAY {
+        var i = 0
+        while i < src.arr_len() {
+            dst.arr_push(src.arr_get(i))
+            i = i + 1
+        }
+    }
+}
+
+fn pd_npm_url(source Str, name Str, version Str, path Str) Str {
+    var ep = encode_path(path)
+    if source == "jsdelivr" { return "https://cdn.jsdelivr.net/npm/" + name + "@" + version + "/" + ep }
+    if source == "unpkg" { return "https://unpkg.com/" + name + "@" + version + "/" + ep }
+    return "https://registry.npmmirror.com/" + name + "/" + version + "/files/" + ep
+}
+
+// =========================================================================
+// Public pure functions
+// =========================================================================
+
+/// Join a directory and a file name into a root-relative path.
+pub fn join_path(dir Str, name Str) Str {
+    if dir == "" { return name }
+    return dir + "/" + name
+}
+
+fn pd_is_readme_match(name Str) bool {
+    var low = pd_ascii_lower(name)
+    return low == "readme" || low == "readme.md" || low == "readme.markdown"
+}
+
+fn pd_readme_rank(name Str) int {
+    if name == "README.md" { return 0 }
+    if name == "readme.md" { return 1 }
+    if name == "Readme.md" { return 2 }
+    if name == "README.markdown" { return 3 }
+    if name == "README" { return 4 }
+    return 5
+}
+
+fn pd_cmp_utf16(a Str, b Str) int {
+    var au = str_to_utf16(a)
+    var bu = str_to_utf16(b)
+    var m = au.len()
+    if bu.len() < m { m = bu.len() }
+    var i = 0
+    while i < m {
+        if au.get(i) != bu.get(i) {
+            if au.get(i) < bu.get(i) { return -1 }
+            return 1
+        }
+        i = i + 1
+    }
+    if au.len() < bu.len() { return -1 }
+    if au.len() > bu.len() { return 1 }
+    return 0
+}
+
+/// Pick the README entry of a directory listing by the order of `README_NAMES`, then by name.
+pub fn readme_name(names JsVal) JsVal {
+    if names.tag() != TAG_ARRAY { return JsVal.of_undefined() }
+    var has_best = false
+    var best = ""
+    var best_rank = 99
+    var i = 0
+    while i < names.arr_len() {
+        var nv = names.arr_get(i)
+        if nv.tag() == TAG_STR {
+            var s = nv.as_str()
+            if pd_is_readme_match(s.clone()) {
+                var r = pd_readme_rank(s.clone())
+                if !has_best || r < best_rank || (r == best_rank && pd_cmp_utf16(s.clone(), best.clone()) < 0) {
+                    has_best = true
+                    best = s
+                    best_rank = r
+                }
+            }
+        }
+        i = i + 1
+    }
+    if !has_best { return JsVal.of_undefined() }
+    return JsVal.of_str(best)
+}
+
+/// Order the configured npm file CDNs by a caller's preference.
+pub fn npm_file_source_order(configured JsVal, preferred JsVal) JsVal {
+    var out = JsVal.of_array()
+    if configured.tag() != TAG_ARRAY { return out }
+    var first = List<Str>.new()
+    if preferred.tag() == TAG_ARRAY {
+        var pi = 0
+        while pi < preferred.arr_len() {
+            var pv = preferred.arr_get(pi)
+            if pv.tag() == TAG_STR {
+                var ps = pv.as_str()
+                var ci = 0
+                while ci < configured.arr_len() {
+                    var cv = configured.arr_get(ci)
+                    if cv.tag() == TAG_STR && cv.as_str() == ps {
+                        var dup = false
+                        var di = 0
+                        while di < first.len() {
+                            if first.get(di) == ps { dup = true; break }
+                            di = di + 1
+                        }
+                        if !dup {
+                            var copy_p = ps.clone()
+                            first.push(copy_p.move)
+                        }
+                    }
+                    ci = ci + 1
+                }
+            }
+            pi = pi + 1
+        }
+    }
+    var fi = 0
+    while fi < first.len() {
+        out.arr_push(JsVal.of_str(first.get(fi).clone()))
+        fi = fi + 1
+    }
+    var ci = 0
+    while ci < configured.arr_len() {
+        var cv = configured.arr_get(ci)
+        if cv.tag() == TAG_STR {
+            var cs = cv.as_str()
+            var in_first = false
+            var j = 0
+            while j < first.len() {
+                if first.get(j) == cs { in_first = true; break }
+                j = j + 1
+            }
+            if !in_first { out.arr_push(JsVal.of_str(cs)) }
+        }
+        ci = ci + 1
+    }
+    return out
+}
+
+/// Percent-encode each segment of a `/`-separated path for a URL.
+pub fn encode_path(path Str) Str {
+    var segs = pd_split_char(path, 0x2f)
+    var out = ""
+    var i = 0
+    while i < segs.len() {
+        if i > 0 { out = out + "/" }
+        out = out + pd_encode_uri_component(segs.get(i).clone())
+        i = i + 1
+    }
+    return out
+}
+
+// =========================================================================
+// Async state machines (`readme_by_name`, `local_files`, `fetch_body`, `npm_files`)
+// =========================================================================
+
+fn pd_fetch_hop(st JsVal) JsVal {
+    var target = pd_gp(st.share(), "target").as_str()
+    var signal = pd_gp(st.share(), "signal")
+    var options = pd_gp(st.share(), "options")
+    var lifetime = pd_gp(options.share(), "lifetime")
+    var ab1 = pd_check_signal_aborted(signal.share())
+    if !is_nullable(ab1.share()) { return promise_reject(ab1) }
+    var ab2 = pd_check_signal_aborted(lifetime.share())
+    if !is_nullable(ab2.share()) { return promise_reject(ab2) }
+
+    if _pd_fetch.len() == 0 {
+        return promise_reject(new_detail_failure("network", "Could not fetch " + target + ": no fetch implementation configured"))
+    }
+    var fetch_fn = _pd_fetch.get(0).share()
+    var init_obj = JsVal.of_object()
+    init_obj.set_str("signal", signal)
+    init_obj.set_str("redirect", JsVal.of_str("manual"))
+
+    var failed = false
+    var caught = JsVal.of_undefined()
+    var p = JsVal.of_undefined()
+    try {
+        p = promise_resolve(pd_call_2(fetch_fn, JsVal.of_undefined(), JsVal.of_str(target), init_obj))
+    } catch m {
+        failed = true
+        caught = take_thrown_val(m)
+    }
+    if failed {
+        return pd_handle_fetch_err(st, caught)
+    }
+    return promise_then(
+        p,
+        pd_mk_cb("fetch_resp", st.share()),
+        pd_mk_cb("fetch_err", st),
+    )
+}
+
+fn pd_handle_fetch_err(st JsVal, err JsVal) JsVal {
+    var signal = pd_gp(st.share(), "signal")
+    var lifetime = pd_gp(pd_gp(st.share(), "options"), "lifetime")
+    var ab1 = pd_check_signal_aborted(signal)
+    if !is_nullable(ab1.share()) { return promise_reject(ab1) }
+    var ab2 = pd_check_signal_aborted(lifetime)
+    if !is_nullable(ab2.share()) { return promise_reject(ab2) }
+    var target = pd_gp(st, "target").as_str()
+    return promise_reject(new_detail_failure("network", "Could not fetch " + target + ": " + pd_err_msg(err)))
+}
+
+fn pd_stream_next(st JsVal) JsVal {
+    var iter = pd_gp(st.share(), "iter")
+    var next_fn = pd_gp(iter.share(), "next")
+    var failed = false
+    var caught = JsVal.of_undefined()
+    var np = JsVal.of_undefined()
+    try {
+        np = promise_resolve(pd_call_0(next_fn, iter))
+    } catch m {
+        failed = true
+        caught = take_thrown_val(m)
+    }
+    if failed {
+        var url = pd_gp(st, "url").as_str()
+        if pd_is_detail_failure(caught.share()) { return promise_reject(caught) }
+        return promise_reject(new_detail_failure("network", "Could not read " + url + ": " + pd_err_msg(caught)))
+    }
+    return promise_then(
+        np,
+        pd_mk_cb("stream_step", st.share()),
+        pd_mk_cb("stream_err", st),
+    )
+}
+
+fn pd_readme_step(st JsVal) JsVal {
+    var idx = pd_gp(st.share(), "idx").as_int()
+    var names = pd_gp(st.share(), "names")
+    if idx >= names.arr_len() {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var name = names.arr_get(idx).as_str()
+    var dir = pd_gp(st.share(), "dir").as_str()
+    var path = join_path(dir, name)
+    st.set_str("curPath", JsVal.of_str(path.clone()))
+    st.set_str("idx", JsVal.of_int(idx + 1))
+    var read_fn = pd_gp(st.share(), "readFn")
+    var max_b = pd_gp(st.share(), "maxBytes")
+    var sig = pd_gp(st.share(), "signal")
+    var p = promise_resolve(pd_call_3(read_fn, JsVal.of_undefined(), JsVal.of_str(path), max_b, sig))
+    return promise_then(p, pd_mk_cb("readme_got", st), JsVal.of_undefined())
+}
+
+fn pd_npm_step(st JsVal) JsVal {
+    var idx = pd_gp(st.share(), "idx").as_int()
+    var sources = pd_gp(st.share(), "sources")
+    if idx >= sources.arr_len() {
+        var fails = pd_gp(st, "failures")
+        var joined = ""
+        var i = 0
+        while i < fails.arr_len() {
+            if i > 0 { joined = joined + "; " }
+            joined = joined + fails.arr_get(i).as_str()
+            i = i + 1
+        }
+        return promise_reject(new_detail_failure("network", joined))
+    }
+    var src_name = sources.arr_get(idx).as_str()
+    st.set_str("idx", JsVal.of_int(idx + 1))
+    var pkg_name = pd_gp(st.share(), "name").as_str()
+    var pkg_ver = pd_gp(st.share(), "version").as_str()
+    var path = pd_gp(st.share(), "path").as_str()
+    var url = pd_npm_url(src_name, pkg_name, pkg_ver, path)
+    st.set_str("curUrl", JsVal.of_str(url.clone()))
+    var max_b = pd_gp(st.share(), "maxBytes").as_int()
+    var sig = pd_gp(st.share(), "signal")
+    var opts = pd_gp(st.share(), "options")
+    return promise_then(
+        fetch_body(url, max_b, sig, opts),
+        pd_mk_cb("npm_got", st.share()),
+        pd_mk_cb("npm_err", st),
+    )
+}
+
+fn pd_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "readme_got" {
+        var bytes = pd_arg(args, 0)
+        if !is_nullable(bytes.share()) {
+            var found = JsVal.of_object()
+            found.set_str("path", pd_gp(st, "curPath"))
+            found.set_str("bytes", bytes)
+            return found
+        }
+        return pd_readme_step(st)
+    }
+    if op == "local_read" {
+        var root = pd_gp(st, "root").as_str()
+        var path_v = pd_arg(args, 0)
+        var max_v = pd_arg(args, 1)
+        if path_v.tag() != TAG_STR { return promise_resolve(JsVal.of_undefined()) }
+        var rel_path = path_v.as_str()
+        var max_b = max_v.as_int()
+        var base = pd_vfs_realpath(root)
+        var joined = pd_norm_posix(base.clone() + "/" + rel_path.clone())
+        var real_file = pd_vfs_realpath(joined)
+        if real_file == "" || !pd_is_inside_base(base, real_file.clone()) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var store = pd_vfs_store()
+        if !store.has_own(JsKey.str(real_file.clone())) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var node = pd_gp(store, real_file)
+        if pd_gp(node.share(), "kind").as_str() != "file" {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var bytes = pd_gp(node, "bytes")
+        var sz = pd_chunk_len(bytes.share())
+        if sz > max_b {
+            return promise_reject(pd_too_large(rel_path, max_b))
+        }
+        if bytes.tag() == TAG_STR {
+            return promise_resolve(pd_str_to_bytes(bytes.as_str()))
+        }
+        return promise_resolve(bytes)
+    }
+    if op == "local_readme" {
+        var root = pd_gp(st.share(), "root").as_str()
+        var files_obj = pd_gp(st, "files")
+        var dir = ""
+        var dir_v = pd_arg(args, 0)
+        if dir_v.tag() == TAG_STR { dir = dir_v.as_str() }
+        var max_v = pd_arg(args, 1)
+        var sig_v = pd_arg(args, 2)
+        var target_dir = pd_norm_posix(root)
+        if dir != "" { target_dir = pd_norm_posix(target_dir + "/" + dir.clone()) }
+        var store = pd_vfs_store()
+        var keys = store.own_enumerable_string_keys()
+        var pfx = target_dir.clone() + "/"
+        if target_dir == "/" { pfx = "/" }
+        var pfx_u = str_to_utf16(pfx.clone())
+        var cand = JsVal.of_array()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            if pd_starts_with(k.clone(), pfx.clone()) {
+                var ku = str_to_utf16(k.clone())
+                var rest = pd_utf16_slice(ku, pfx_u.len(), ku.len())
+                var parts = pd_split_char(rest.clone(), 0x2f)
+                if parts.len() == 1 && rest != "" {
+                    var node = pd_gp(store.share(), k)
+                    var kind = pd_gp(node, "kind").as_str()
+                    if kind == "file" || kind == "symlink" {
+                        cand.arr_push(JsVal.of_str(rest))
+                    }
+                }
+            }
+            i = i + 1
+        }
+        var picked = readme_name(cand)
+        if picked.tag() != TAG_STR { return promise_resolve(JsVal.of_undefined()) }
+        var full_rel = join_path(dir, picked.as_str())
+        var read_fn = pd_gp(files_obj.share(), "read")
+        var wst = JsVal.of_object(); wst.set_str("path", JsVal.of_str(full_rel.clone()))
+        return promise_then(
+            promise_resolve(pd_call_3(read_fn, files_obj, JsVal.of_str(full_rel), max_v, sig_v)),
+            pd_mk_cb("local_readme_wrap", wst),
+            JsVal.of_undefined(),
+        )
+    }
+    if op == "local_readme_wrap" {
+        var bytes = pd_arg(args, 0)
+        if is_nullable(bytes.share()) { return JsVal.of_undefined() }
+        var out = JsVal.of_object()
+        out.set_str("path", pd_gp(st, "path"))
+        out.set_str("bytes", bytes)
+        return out
+    }
+    if op == "fetch_err" {
+        return pd_handle_fetch_err(st, pd_arg(args, 0))
+    }
+    if op == "fetch_resp" {
+        var resp = pd_arg(args, 0)
+        var status = pd_gp(resp.share(), "status").as_int()
+        var hop = pd_gp(st.share(), "hop").as_int()
+        var orig_url = pd_gp(st.share(), "url").as_str()
+        var target = pd_gp(st.share(), "target").as_str()
+        if hop < MAX_REDIRECTS && status >= 300 && status < 400 {
+            var loc_v = pd_header_get(resp.share(), "location")
+            if loc_v.tag() == TAG_STR {
+                var next_url = pd_resolve_redirect_url(loc_v.as_str(), target)
+                if next_url != "" && pd_url_origin(next_url.clone()) == pd_url_origin(orig_url.clone()) {
+                    st.set_str("hop", JsVal.of_int(hop + 1))
+                    st.set_str("target", JsVal.of_str(next_url))
+                    return promise_then(pd_cancel_body(resp), pd_mk_cb("fetch_next_hop", st), JsVal.of_undefined())
+                }
+            }
+        }
+        var ok_v = pd_gp(resp.share(), "ok")
+        var is_ok = status >= 200 && status < 300
+        if ok_v.tag() == TAG_BOOL { is_ok = ok_v.as_bool() }
+        if !is_ok {
+            var rst = JsVal.of_object(); rst.set_str("status", JsVal.of_int(status))
+            return promise_then(pd_cancel_body(resp), pd_mk_cb("fetch_non_ok", rst), JsVal.of_undefined())
+        }
+        var max_b = pd_gp(st.share(), "maxBytes").as_int()
+        var cl_v = pd_header_get(resp.share(), "content-length")
+        if cl_v.tag() == TAG_STR && pd_parse_uint(cl_v.as_str()) > max_b {
+            var tst = JsVal.of_object(); tst.set_str("url", JsVal.of_str(orig_url)); tst.set_str("maxBytes", JsVal.of_int(max_b))
+            return promise_then(pd_cancel_body(resp), pd_mk_cb("fetch_too_large", tst), JsVal.of_undefined())
+        }
+        var body = pd_gp(resp, "body")
+        if is_nullable(body.share()) {
+            var ok_res = JsVal.of_object()
+            ok_res.set_str("ok", JsVal.of_bool(true))
+            ok_res.set_str("bytes", JsVal.of_array())
+            return ok_res
+        }
+        // Support array / string shortcut or async iterable body
+        if body.tag() == TAG_ARRAY || body.tag() == TAG_STR {
+            var bytes = JsVal.of_array()
+            pd_append_chunk(bytes.share(), body)
+            if bytes.arr_len() > max_b {
+                return promise_reject(pd_too_large(orig_url, max_b))
+            }
+            var ok_res = JsVal.of_object()
+            ok_res.set_str("ok", JsVal.of_bool(true))
+            ok_res.set_str("bytes", bytes)
+            return ok_res
+        }
+        var iter_fn = pd_gp_sym(body.share(), sym_async_iterator())
+        if iter_fn.tag() != TAG_FUNCTION {
+            iter_fn = pd_gp_sym(body.share(), sym_iterator())
+        }
+        if iter_fn.tag() != TAG_FUNCTION {
+            var ok_res = JsVal.of_object()
+            ok_res.set_str("ok", JsVal.of_bool(true))
+            ok_res.set_str("bytes", JsVal.of_array())
+            return ok_res
+        }
+        var iter = pd_call_0(iter_fn, body)
+        st.set_str("iter", iter)
+        st.set_str("chunks", JsVal.of_array())
+        st.set_str("size", JsVal.of_int(0))
+        return pd_stream_next(st)
+    }
+    if op == "fetch_next_hop" {
+        return pd_fetch_hop(st)
+    }
+    if op == "fetch_non_ok" {
+        var out = JsVal.of_object()
+        out.set_str("ok", JsVal.of_bool(false))
+        out.set_str("status", pd_gp(st, "status"))
+        return out
+    }
+    if op == "fetch_too_large" {
+        return promise_reject(pd_too_large(pd_gp(st.share(), "url").as_str(), pd_gp(st, "maxBytes").as_int()))
+    }
+    if op == "stream_step" {
+        var item = pd_arg(args, 0)
+        var done_v = pd_gp(item.share(), "done")
+        if done_v.tag() == TAG_BOOL && done_v.as_bool() {
+            var out = JsVal.of_object()
+            out.set_str("ok", JsVal.of_bool(true))
+            out.set_str("bytes", pd_gp(st, "chunks"))
+            return out
+        }
+        var chunk = pd_gp(item, "value")
+        var max_b = pd_gp(st.share(), "maxBytes").as_int()
+        var sz = pd_gp(st.share(), "size").as_int() + pd_chunk_len(chunk.share())
+        if sz > max_b {
+            return promise_reject(pd_too_large(pd_gp(st, "url").as_str(), max_b))
+        }
+        st.set_str("size", JsVal.of_int(sz))
+        pd_append_chunk(pd_gp(st.share(), "chunks"), chunk)
+        return pd_stream_next(st)
+    }
+    if op == "stream_err" {
+        var err = pd_arg(args, 0)
+        if pd_is_detail_failure(err.share()) { return promise_reject(err) }
+        var url = pd_gp(st, "url").as_str()
+        return promise_reject(new_detail_failure("network", "Could not read " + url + ": " + pd_err_msg(err)))
+    }
+    if op == "npm_read" {
+        var nst = JsVal.of_object()
+        nst.set_str("name", pd_gp(st.share(), "name"))
+        nst.set_str("version", pd_gp(st.share(), "version"))
+        nst.set_str("sources", pd_gp(st.share(), "sources"))
+        nst.set_str("options", pd_gp(st.share(), "options"))
+        nst.set_str("path", pd_arg(args, 0))
+        nst.set_str("maxBytes", pd_arg(args, 1))
+        nst.set_str("signal", pd_arg(args, 2))
+        nst.set_str("idx", JsVal.of_int(0))
+        nst.set_str("failures", JsVal.of_array())
+        return pd_npm_step(nst)
+    }
+    if op == "npm_readme" {
+        var files_obj = pd_gp(st, "files")
+        var dir = ""
+        var dir_v = pd_arg(args, 0)
+        if dir_v.tag() == TAG_STR { dir = dir_v.as_str() }
+        var max_b = pd_arg(args, 1).as_int()
+        var sig = pd_arg(args, 2)
+        var read_fn = pd_gp(files_obj, "read")
+        return readme_by_name(read_fn, dir, max_b, sig, JsVal.of_undefined())
+    }
+    if op == "npm_got" {
+        var body = pd_arg(args, 0)
+        var ok_flag = pd_gp(body.share(), "ok").as_bool()
+        if ok_flag { return pd_gp(body, "bytes") }
+        var status = pd_gp(body, "status").as_int()
+        if status == 404 { return JsVal.of_undefined() }
+        var url = pd_gp(st.share(), "curUrl").as_str()
+        var fails = pd_gp(st.share(), "failures")
+        fails.arr_push(JsVal.of_str(url + ": HTTP " + status.to(Str)))
+        return pd_npm_step(st)
+    }
+    if op == "npm_err" {
+        var err = pd_arg(args, 0)
+        if !pd_is_detail_failure(err.share()) {
+            return promise_reject(err)
+        }
+        var reason_v = pd_gp(err.share(), "reason")
+        if reason_v.tag() != TAG_STR || reason_v.as_str() != "network" {
+            return promise_reject(err)
+        }
+        var fails = pd_gp(st.share(), "failures")
+        fails.arr_push(JsVal.of_str(pd_err_msg(err)))
+        return pd_npm_step(st)
+    }
+    return JsVal.of_undefined()
+}
+
+type PdCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pd_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PdCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn pd_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PdCb { op: op, st: st })
+}
+
+/// Read the first README of `names` that exists, for sources that cannot list a directory.
+pub fn readme_by_name(read_fn JsVal, dir Str, max_bytes int, signal JsVal, names_opt JsVal) JsVal {
+    var names = names_opt
+    if names.tag() != TAG_ARRAY { names = readme_names() }
+    var st = JsVal.of_object()
+    st.set_str("readFn", read_fn)
+    st.set_str("dir", JsVal.of_str(dir))
+    st.set_str("maxBytes", JsVal.of_int(max_bytes))
+    st.set_str("signal", signal)
+    st.set_str("names", names)
+    st.set_str("idx", JsVal.of_int(0))
+    return pd_readme_step(st)
+}
+
+/// Files of a local package directory; paths leaving the directory read as absent.
+pub fn local_files(root Str, revision Str) JsVal {
+    var files = JsVal.of_object()
+    files.set_str("key", JsVal.of_str("local:" + root.clone() + "@" + revision))
+    var st = JsVal.of_object()
+    st.set_str("root", JsVal.of_str(root))
+    st.set_str("files", files.share())
+    files.set_str("read", pd_mk_cb("local_read", st.share()))
+    files.set_str("readme", pd_mk_cb("local_readme", st))
+    return files
+}
+
+/// GET a URL, following same-origin redirects up to `MAX_REDIRECTS`, bounded by `max_bytes`.
+pub fn fetch_body(url Str, max_bytes int, signal JsVal, options JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("url", JsVal.of_str(url.clone()))
+    st.set_str("target", JsVal.of_str(url))
+    st.set_str("maxBytes", JsVal.of_int(max_bytes))
+    st.set_str("signal", signal)
+    st.set_str("options", options)
+    st.set_str("hop", JsVal.of_int(0))
+    return pd_fetch_hop(st)
+}
+
+/// Files of one published npm package version, read from public file CDNs in order.
+pub fn npm_files(name Str, version Str, sources JsVal, options JsVal) JsVal {
+    var files = JsVal.of_object()
+    files.set_str("key", JsVal.of_str("npm:" + name.clone() + "@" + version.clone()))
+    var st = JsVal.of_object()
+    st.set_str("name", JsVal.of_str(name))
+    st.set_str("version", JsVal.of_str(version))
+    st.set_str("sources", sources)
+    st.set_str("options", options)
+    st.set_str("files", files.share())
+    files.set_str("read", pd_mk_cb("npm_read", st.share()))
+    files.set_str("readme", pd_mk_cb("npm_readme", st))
+    return files
+}
