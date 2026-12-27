@@ -1,0 +1,519 @@
+// Pure Auto port of `@deepseek-ai/dsh-session-turn-outline/projection`
+// (`packages/session/session-turn-outline/src/projection.ts`, blob bee33132658dbf16e5585de8ed2dcc8a98ffd322)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use dsh_output_retention.index.or_decode_utf8
+use dsh_session.index.session_seq
+
+const PROMPT_PREVIEW_LIMIT int = 50
+const RESPONSE_PREVIEW_LIMIT int = 120
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+fn to_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn to_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn to_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn to_push_utf8(bytes List<int>, cp int) void {
+    if cp <= 0x7f {
+        bytes.push(cp)
+        return
+    }
+    if cp <= 0x7ff {
+        bytes.push(0xc0 | (cp / 64))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    if cp <= 0xffff {
+        bytes.push(0xe0 | (cp / 4096))
+        bytes.push(0x80 | ((cp / 64) & 0x3f))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    bytes.push(0xf0 | (cp / 262144))
+    bytes.push(0x80 | ((cp / 4096) & 0x3f))
+    bytes.push(0x80 | ((cp / 64) & 0x3f))
+    bytes.push(0x80 | (cp & 0x3f))
+}
+
+fn to_utf16_slice(units List<int>, start_idx int, end_excl int) Str {
+    if start_idx >= end_excl { return "" }
+    var bytes = List<int>.new()
+    var i = start_idx
+    while i < end_excl {
+        var u = units.get(i)
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < end_excl {
+            var lo = units.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                var cp = 0x10000 + ((u - 0xd800) * 1024) + (lo - 0xdc00)
+                to_push_utf8(bytes, cp)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xd800 && u <= 0xdfff {
+            to_push_utf8(bytes, 0xfffd)
+        } else {
+            to_push_utf8(bytes, u)
+        }
+        i = i + 1
+    }
+    return or_decode_utf8(bytes)
+}
+
+fn to_ellipsis() Str {
+    var bytes = List<int>.new()
+    to_push_utf8(bytes, 0x2026)
+    return or_decode_utf8(bytes)
+}
+
+fn to_is_ws(u int) bool {
+    return u == 0x20 || u == 0x09 || u == 0x0a || u == 0x0d || u == 0x0b || u == 0x0c || u == 0xa0 || u == 0x1680 || (u >= 0x2000 && u <= 0x200a) || u == 0x2028 || u == 0x2029 || u == 0x202f || u == 0x205f || u == 0x3000 || u == 0xfeff
+}
+
+fn to_collapse_and_trim(s Str) Str {
+    var units = str_to_utf16(s)
+    var out_bytes = List<int>.new()
+    var in_ws = false
+    var started = false
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        if to_is_ws(u) {
+            if started { in_ws = true }
+            i = i + 1
+            continue
+        }
+        if in_ws {
+            out_bytes.push(0x20)
+            in_ws = false
+        }
+        started = true
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len() {
+            var lo = units.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                var cp = 0x10000 + ((u - 0xd800) * 1024) + (lo - 0xdc00)
+                to_push_utf8(out_bytes, cp)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xd800 && u <= 0xdfff {
+            to_push_utf8(out_bytes, 0xfffd)
+        } else {
+            to_push_utf8(out_bytes, u)
+        }
+        i = i + 1
+    }
+    return or_decode_utf8(out_bytes)
+}
+
+fn to_trim_end_units(units List<int>, max_len int) Str {
+    var end = max_len
+    if end > units.len() { end = units.len() }
+    while end > 0 && to_is_ws(units.get(end - 1)) {
+        end = end - 1
+    }
+    return to_utf16_slice(units, 0, end)
+}
+
+fn to_preview(content JsVal, limit int) Str {
+    var raw = ""
+    var raw_len = 0
+    var unread = false
+    var cap = limit * 2
+    var i = 0
+    while i < content.arr_len() {
+        var blk = content.arr_get(i)
+        var ty = to_gp(blk.share(), "type")
+        if ty.tag() != TAG_STR || ty.as_str() != "text" {
+            i = i + 1
+            continue
+        }
+        if raw_len >= cap {
+            unread = true
+            break
+        }
+        var btxt = to_str(to_gp(blk, "text"))
+        var bu = str_to_utf16(btxt.clone())
+        var clipped = bu.len() > cap
+        var chunk = btxt
+        var chunk_len = bu.len()
+        if clipped {
+            chunk = to_utf16_slice(bu, 0, cap)
+            chunk_len = cap
+        }
+        if raw_len == 0 {
+            raw = chunk
+            raw_len = chunk_len
+        } else {
+            raw = raw + " " + chunk
+            raw_len = raw_len + 1 + chunk_len
+        }
+        if clipped {
+            unread = true
+            break
+        }
+        i = i + 1
+    }
+    var normalized = to_collapse_and_trim(raw)
+    var norm_u = str_to_utf16(normalized.clone())
+    var ell = to_ellipsis()
+    if norm_u.len() > limit - 1 {
+        return to_trim_end_units(norm_u, limit - 1) + ell
+    }
+    if unread {
+        return normalized + ell
+    }
+    return normalized
+}
+
+fn to_is_nonneg_int(v JsVal) bool {
+    if v.tag() == TAG_INT { return v.as_int() >= 0 }
+    if v.tag() != TAG_FLOAT || !v.is_finite_number() { return false }
+    var f = v.as_f64()
+    if f < 0.0d || f > 9007199254740991.0d { return false }
+    var rem = f
+    if rem >= 4503599627370496.0d { return true }
+    var chunk = 2251799813685248.0d
+    while chunk >= 2147483648.0d {
+        if rem >= chunk { rem = rem - chunk }
+        chunk = chunk / 2.0d
+    }
+    if rem > 2147483647.0d { return false }
+    return rem.to(int).to(f64) == rem
+}
+
+fn to_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn to_has_only_keys(obj JsVal, allowed List<Str>) bool {
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var found = false
+        var j = 0
+        while j < allowed.len() {
+            if allowed.get(j) == k {
+                found = true
+                break
+            }
+            j = j + 1
+        }
+        if !found { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn to_validate_entries(val JsVal) JsVal {
+    if val.tag() != TAG_ARRAY {
+        var r = JsVal.of_object(); r.set_str("ok", JsVal.of_bool(false)); r.set_str("msg", JsVal.of_str("invalid turnOutline entries"))
+        return r
+    }
+    var out = JsVal.of_array()
+    var prev_turn = -1.0d
+    var i = 0
+    while i < val.arr_len() {
+        var e = val.arr_get(i)
+        if e.tag() != TAG_OBJECT {
+            var r = JsVal.of_object(); r.set_str("ok", JsVal.of_bool(false)); r.set_str("msg", JsVal.of_str("invalid turnOutline entry"))
+            return r
+        }
+        var allowed = List<Str>.new()
+        allowed.push("turn"); allowed.push("seq"); allowed.push("prompt"); allowed.push("response")
+        if !to_has_only_keys(e.share(), allowed) {
+            var r = JsVal.of_object(); r.set_str("ok", JsVal.of_bool(false)); r.set_str("msg", JsVal.of_str("unexpected turnOutline entry key"))
+            return r
+        }
+        var turn_v = to_gp(e.share(), "turn")
+        var seq_v = to_gp(e.share(), "seq")
+        var p_v = to_gp(e.share(), "prompt")
+        var r_v = to_gp(e, "response")
+        if !to_is_nonneg_int(turn_v.share()) || !to_is_nonneg_int(seq_v.share()) || p_v.tag() != TAG_STR || r_v.tag() != TAG_STR {
+            var r = JsVal.of_object(); r.set_str("ok", JsVal.of_bool(false)); r.set_str("msg", JsVal.of_str("invalid turnOutline entry field"))
+            return r
+        }
+        var p_s = p_v.as_str()
+        var r_s = r_v.as_str()
+        if str_to_utf16(p_s.clone()).len() > PROMPT_PREVIEW_LIMIT || str_to_utf16(r_s.clone()).len() > RESPONSE_PREVIEW_LIMIT {
+            var r = JsVal.of_object(); r.set_str("ok", JsVal.of_bool(false)); r.set_str("msg", JsVal.of_str("turnOutline preview exceeds limit"))
+            return r
+        }
+        var turn_f = to_f64(turn_v.share())
+        if turn_f <= prev_turn {
+            var r = JsVal.of_object(); r.set_str("ok", JsVal.of_bool(false)); r.set_str("msg", JsVal.of_str("turn outline entries must be strictly increasing by turn"))
+            return r
+        }
+        prev_turn = turn_f
+        var norm_e = JsVal.of_object()
+        norm_e.set_str("turn", turn_v)
+        norm_e.set_str("seq", session_seq(seq_v))
+        norm_e.set_str("prompt", JsVal.of_str(p_s))
+        norm_e.set_str("response", JsVal.of_str(r_s))
+        out.arr_push(norm_e)
+        i = i + 1
+    }
+    var ok = JsVal.of_object()
+    ok.set_str("ok", JsVal.of_bool(true))
+    ok.set_str("data", out)
+    return ok
+}
+
+fn to_validate_state(val JsVal) JsVal {
+    if val.tag() != TAG_OBJECT {
+        var r = JsVal.of_object(); r.set_str("ok", JsVal.of_bool(false)); r.set_str("msg", JsVal.of_str("invalid turnOutline state"))
+        return r
+    }
+    var allowed = List<Str>.new()
+    allowed.push("turns"); allowed.push("draft")
+    if !to_has_only_keys(val.share(), allowed) {
+        var r = JsVal.of_object(); r.set_str("ok", JsVal.of_bool(false)); r.set_str("msg", JsVal.of_str("unexpected turnOutline state key"))
+        return r
+    }
+    var draft_v = to_gp(val.share(), "draft")
+    if draft_v.tag() != TAG_STR || str_to_utf16(draft_v.as_str()).len() > RESPONSE_PREVIEW_LIMIT {
+        var r = JsVal.of_object(); r.set_str("ok", JsVal.of_bool(false)); r.set_str("msg", JsVal.of_str("invalid turnOutline draft"))
+        return r
+    }
+    var er = to_validate_entries(to_gp(val, "turns"))
+    var er_ok = to_gp(er.share(), "ok").as_bool()
+    if !er_ok {
+        return er
+    }
+    var data = JsVal.of_object()
+    data.set_str("turns", to_gp(er, "data"))
+    data.set_str("draft", draft_v)
+    var ok = JsVal.of_object()
+    ok.set_str("ok", JsVal.of_bool(true))
+    ok.set_str("data", data)
+    return ok
+}
+
+fn to_safe_wrap(res JsVal) JsVal {
+    var out = JsVal.of_object()
+    var ok = to_gp(res.share(), "ok").as_bool()
+    out.set_str("success", JsVal.of_bool(ok))
+    if ok {
+        out.set_str("data", to_gp(res, "data"))
+    } else {
+        var msg = to_str(to_gp(res, "msg"))
+        out.set_str("error", new_error_with_stack(msg.clone(), "Error: " + msg))
+    }
+    return out
+}
+
+fn to_init() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("turns", JsVal.of_array())
+    s.set_str("draft", JsVal.of_str(""))
+    return s
+}
+
+fn to_view(st JsVal) JsVal {
+    return to_gp(st, "turns")
+}
+
+fn to_replace_last(turns JsVal, updated JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = turns.arr_len()
+    var i = 0
+    while i < n - 1 {
+        out.arr_push(turns.arr_get(i))
+        i = i + 1
+    }
+    out.arr_push(updated)
+    return out
+}
+
+fn to_apply(st JsVal, ev JsVal) JsVal {
+    var etype = to_str(to_gp(ev.share(), "type"))
+    var data = to_gp(ev.share(), "data")
+    var turns = to_gp(st.share(), "turns")
+
+    if etype == "turn/start" {
+        var tlen = turns.arr_len()
+        var turn_v = to_gp(data, "turn")
+        if tlen > 0 {
+            var last = turns.arr_get(tlen - 1)
+            if to_f64(turn_v.share()) <= to_f64(to_gp(last, "turn")) {
+                return st
+            }
+        }
+        var next_turns = JsVal.of_array()
+        var i = 0
+        while i < tlen {
+            next_turns.arr_push(turns.arr_get(i))
+            i = i + 1
+        }
+        var entry = JsVal.of_object()
+        entry.set_str("turn", turn_v)
+        entry.set_str("seq", to_gp(ev, "seq"))
+        entry.set_str("prompt", JsVal.of_str(""))
+        entry.set_str("response", JsVal.of_str(""))
+        next_turns.arr_push(entry)
+        var ns = JsVal.of_object()
+        ns.set_str("turns", next_turns)
+        ns.set_str("draft", JsVal.of_str(""))
+        return ns
+    }
+    if etype == "user/message" {
+        var src_k = to_str(to_gp(to_gp(data.share(), "source"), "kind"))
+        if src_k != "user" { return st }
+        var tlen = turns.arr_len()
+        if tlen == 0 { return st }
+        var last = turns.arr_get(tlen - 1)
+        if to_str(to_gp(last.share(), "prompt")) != "" { return st }
+        var prompt = to_preview(to_gp(data, "content"), PROMPT_PREVIEW_LIMIT)
+        if prompt == "" { return st }
+        var upd = JsVal.of_object()
+        upd.set_str("turn", to_gp(last.share(), "turn"))
+        upd.set_str("seq", to_gp(last.share(), "seq"))
+        upd.set_str("prompt", JsVal.of_str(prompt))
+        upd.set_str("response", to_gp(last, "response"))
+        var ns = JsVal.of_object()
+        ns.set_str("turns", to_replace_last(turns, upd))
+        ns.set_str("draft", to_gp(st, "draft"))
+        return ns
+    }
+    if etype == "assistant/message" {
+        var draft = to_preview(to_gp(to_gp(data, "message"), "content"), RESPONSE_PREVIEW_LIMIT)
+        var cur_draft = to_str(to_gp(st.share(), "draft"))
+        if draft == "" || draft == cur_draft { return st }
+        var ns = JsVal.of_object()
+        ns.set_str("turns", turns)
+        ns.set_str("draft", JsVal.of_str(draft))
+        return ns
+    }
+    if etype == "turn/end" {
+        var draft = to_str(to_gp(st.share(), "draft"))
+        if draft == "" { return st }
+        var tlen = turns.arr_len()
+        if tlen == 0 {
+            var ns0 = JsVal.of_object()
+            ns0.set_str("turns", turns)
+            ns0.set_str("draft", JsVal.of_str(""))
+            return ns0
+        }
+        var last = turns.arr_get(tlen - 1)
+        if to_str(to_gp(last.share(), "response")) == draft {
+            var nsq = JsVal.of_object()
+            nsq.set_str("turns", turns)
+            nsq.set_str("draft", JsVal.of_str(""))
+            return nsq
+        }
+        var upd = JsVal.of_object()
+        upd.set_str("turn", to_gp(last.share(), "turn"))
+        upd.set_str("seq", to_gp(last.share(), "seq"))
+        upd.set_str("prompt", to_gp(last, "prompt"))
+        upd.set_str("response", JsVal.of_str(draft))
+        var ns = JsVal.of_object()
+        ns.set_str("turns", to_replace_last(turns, upd))
+        ns.set_str("draft", JsVal.of_str(""))
+        return ns
+    }
+    return st
+}
+
+fn to_dispatch(op Str, _st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "state_parse" {
+        var res = to_validate_state(to_arg(args, 0))
+        var res_ok = to_gp(res.share(), "ok").as_bool()
+        if !res_ok {
+            var msg = to_str(to_gp(res, "msg"))
+            throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+            return JsVal.of_undefined()
+        }
+        return to_gp(res, "data")
+    }
+    if op == "state_safe_parse" {
+        return to_safe_wrap(to_validate_state(to_arg(args, 0)))
+    }
+    if op == "view_parse" {
+        var res = to_validate_entries(to_arg(args, 0))
+        var res_ok = to_gp(res.share(), "ok").as_bool()
+        if !res_ok {
+            var msg = to_str(to_gp(res, "msg"))
+            throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+            return JsVal.of_undefined()
+        }
+        return to_gp(res, "data")
+    }
+    if op == "view_safe_parse" {
+        return to_safe_wrap(to_validate_entries(to_arg(args, 0)))
+    }
+    if op == "proj_init" { return to_init() }
+    if op == "proj_apply" { return to_apply(to_arg(args, 0), to_arg(args, 1)) }
+    if op == "proj_view" { return to_view(to_arg(args, 0)) }
+    return JsVal.of_undefined()
+}
+
+type ToCb as JsCallable {
+    pub op Str
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return to_dispatch(.op.clone(), JsVal.of_undefined(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ToCb { op: .op.clone() }
+        return c
+    }
+}
+
+fn to_mk_cb(op Str) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), ToCb { op: op })
+}
+
+/// The `turnOutline` unit registered on `ctx.sessionProjections`.
+pub fn turn_outline_projection_definition() JsVal {
+    var state_schema = JsVal.of_object()
+    state_schema.set_str("parse", to_mk_cb("state_parse"))
+    state_schema.set_str("safeParse", to_mk_cb("state_safe_parse"))
+
+    var view_schema = JsVal.of_object()
+    view_schema.set_str("parse", to_mk_cb("view_parse"))
+    view_schema.set_str("safeParse", to_mk_cb("view_safe_parse"))
+
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", view_schema)
+    wire.set_str("view", to_mk_cb("proj_view"))
+    wire.set_str("summary", JsVal.of_bool(false))
+
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("turnOutline"))
+    def.set_str("stateVersion", JsVal.of_int(2))
+    def.set_str("stateSchema", state_schema)
+    def.set_str("init", to_mk_cb("proj_init"))
+    def.set_str("apply", to_mk_cb("proj_apply"))
+    def.set_str("wire", wire)
+    return def
+}
