@@ -1,0 +1,399 @@
+// Pure Auto port of `@deepseek-ai/dsh-util-file-drag`
+// (`packages/util/file-drag/src/index.ts`, blob 02cc43cba86a4ded2f3b066c8c85177a953f7501)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.proxy_get
+use dsh_output_retention.index.or_decode_utf8
+
+const TAG_STR int = 4
+
+/// Browser transfer token type; original bytes stay with the application owner.
+pub const FILE_DRAG_TOKEN_TYPE Str = "application/x-dsh-file"
+
+/// Opaque preparation identity carrier mirroring `FileDragHandle`.
+pub type FileDragHandle {
+    pub raw Str
+}
+
+/// Caller-minted cancellation identity carrier mirroring `FileDragRequestId`.
+pub type FileDragRequestId {
+    pub raw Str
+}
+
+/// Caller-supplied export naming carrier mirroring `DragFileName`.
+pub type DragFileName {
+    pub raw JsVal
+}
+
+/// Native byte-or-resource preparation source carrier mirroring `DesktopFileSource`.
+pub type DesktopFileSource {
+    pub raw JsVal
+}
+
+/// Native file drag operations carrier mirroring `DesktopFileDrag`.
+pub type DesktopFileDrag {
+    pub raw JsVal
+}
+
+fn fd_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn fd_push_utf8(bytes List<int>, cp int) void {
+    if cp <= 0x7f {
+        bytes.push(cp)
+        return
+    }
+    if cp <= 0x7ff {
+        bytes.push(0xc0 | (cp / 64))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    if cp <= 0xffff {
+        bytes.push(0xe0 | (cp / 4096))
+        bytes.push(0x80 | ((cp / 64) & 0x3f))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    bytes.push(0xf0 | (cp / 262144))
+    bytes.push(0x80 | ((cp / 4096) & 0x3f))
+    bytes.push(0x80 | ((cp / 64) & 0x3f))
+    bytes.push(0x80 | (cp & 0x3f))
+}
+
+fn fd_utf16_slice(units List<int>, start_idx int, end_excl int) Str {
+    if start_idx >= end_excl { return "" }
+    var bytes = List<int>.new()
+    var i = start_idx
+    while i < end_excl {
+        var u = units.get(i)
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < end_excl {
+            var lo = units.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                var cp = 0x10000 + ((u - 0xd800) * 1024) + (lo - 0xdc00)
+                fd_push_utf8(bytes, cp)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xd800 && u <= 0xdfff {
+            fd_push_utf8(bytes, 0xfffd)
+        } else {
+            fd_push_utf8(bytes, u)
+        }
+        i = i + 1
+    }
+    return or_decode_utf8(bytes)
+}
+
+fn fd_is_ws(u int) bool {
+    return u == 0x20 || u == 0x09 || u == 0x0a || u == 0x0d || u == 0x0b || u == 0x0c || u == 0xa0 || u == 0x1680 || (u >= 0x2000 && u <= 0x200a) || u == 0x2028 || u == 0x2029 || u == 0x202f || u == 0x205f || u == 0x3000 || u == 0xfeff
+}
+
+fn fd_ascii_lower(s Str) Str {
+    var units = str_to_utf16(s)
+    var out = List<int>.new()
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        if u >= 0x41 && u <= 0x5a { u = u + 32 }
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len() {
+            var lo = units.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                var cp = 0x10000 + ((u - 0xd800) * 1024) + (lo - 0xdc00)
+                fd_push_utf8(out, cp)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xd800 && u <= 0xdfff {
+            fd_push_utf8(out, 0xfffd)
+        } else {
+            fd_push_utf8(out, u)
+        }
+        i = i + 1
+    }
+    return or_decode_utf8(out)
+}
+
+fn fd_is_illegal_char(u int) bool {
+    if u >= 0x00 && u <= 0x1f { return true }
+    return u == 0x3c || u == 0x3e || u == 0x3a || u == 0x22 || u == 0x2f || u == 0x5c || u == 0x7c || u == 0x3f || u == 0x2a
+}
+
+fn fd_sanitize_name(raw Str) Str {
+    var units = str_to_utf16(raw)
+    var cleaned = List<int>.new()
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        if fd_is_illegal_char(u) {
+            cleaned.push(0x5f)
+        } else {
+            cleaned.push(u)
+        }
+        i = i + 1
+    }
+    var start = 0
+    var end = cleaned.len()
+    while start < end && (cleaned.get(start) == 0x2e || cleaned.get(start) == 0x20) {
+        start = start + 1
+    }
+    while end > start && (cleaned.get(end - 1) == 0x2e || cleaned.get(end - 1) == 0x20) {
+        end = end - 1
+    }
+    if start >= end { return "file" }
+    return fd_utf16_slice(cleaned, start, end)
+}
+
+fn fd_last_dot(units List<int>) int {
+    var i = units.len() - 1
+    while i >= 0 {
+        if units.get(i) == 0x2e { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+fn fd_normalize_media_type(media_type Str) Str {
+    var units = str_to_utf16(media_type)
+    var semi = units.len()
+    var i = 0
+    while i < units.len() {
+        if units.get(i) == 0x3b {
+            semi = i
+            break
+        }
+        i = i + 1
+    }
+    var start = 0
+    var end = semi
+    while start < end && fd_is_ws(units.get(start)) { start = start + 1 }
+    while end > start && fd_is_ws(units.get(end - 1)) { end = end - 1 }
+    return fd_ascii_lower(fd_utf16_slice(units, start, end))
+}
+
+fn fd_sanitize_explicit_ext(raw Str) Str {
+    var units = str_to_utf16(raw)
+    var start = 0
+    if units.len() > 0 && units.get(0) == 0x2e { start = 1 }
+    var bytes = List<int>.new()
+    var i = start
+    while i < units.len() {
+        var u = units.get(i)
+        var is_az = (u >= 0x41 && u <= 0x5a) || (u >= 0x61 && u <= 0x7a)
+        var is_dig = u >= 0x30 && u <= 0x39
+        if is_az || is_dig || u == 0x5f || u == 0x2d {
+            bytes.push(u)
+        }
+        i = i + 1
+    }
+    return or_decode_utf8(bytes)
+}
+
+// Pure-Auto MIME v4 table matching `mime` ^4.1.1 (`getExtension` = first item, `getAllExtensions` = full list).
+fn fd_mime_extensions(declared Str) List<Str> {
+    var out = List<Str>.new()
+    if declared == "image/jpeg" { out.push("jpg"); out.push("jpeg"); out.push("jpe"); return out }
+    if declared == "image/png" { out.push("png"); return out }
+    if declared == "image/gif" { out.push("gif"); return out }
+    if declared == "image/webp" { out.push("webp"); return out }
+    if declared == "image/svg+xml" { out.push("svg"); out.push("svgz"); return out }
+    if declared == "image/avif" { out.push("avif"); return out }
+    if declared == "image/bmp" { out.push("bmp"); out.push("dib"); return out }
+    if declared == "image/tiff" { out.push("tif"); out.push("tiff"); return out }
+    if declared == "image/x-icon" || declared == "image/vnd.microsoft.icon" { out.push("ico"); return out }
+    if declared == "application/pdf" { out.push("pdf"); return out }
+    if declared == "text/plain" { out.push("txt"); out.push("text"); out.push("conf"); out.push("def"); out.push("list"); out.push("log"); out.push("in"); out.push("ini"); return out }
+    if declared == "text/markdown" { out.push("md"); out.push("markdown"); return out }
+    if declared == "text/html" { out.push("html"); out.push("htm"); out.push("shtml"); return out }
+    if declared == "text/css" { out.push("css"); return out }
+    if declared == "text/csv" { out.push("csv"); return out }
+    if declared == "text/javascript" { out.push("js"); out.push("mjs"); return out }
+    if declared == "text/xml" { out.push("xml"); return out }
+    if declared == "text/yaml" { out.push("yaml"); out.push("yml"); return out }
+    if declared == "application/json" { out.push("json"); out.push("map"); return out }
+    if declared == "application/xml" { out.push("xml"); out.push("xsl"); out.push("xsd"); out.push("rng"); return out }
+    if declared == "application/toml" { out.push("toml"); return out }
+    if declared == "application/zip" { out.push("zip"); return out }
+    if declared == "application/gzip" { out.push("gz"); return out }
+    if declared == "application/x-tar" { out.push("tar"); return out }
+    if declared == "application/x-7z-compressed" { out.push("7z"); return out }
+    if declared == "application/wasm" { out.push("wasm"); return out }
+    if declared == "application/rtf" { out.push("rtf"); return out }
+    if declared == "application/msword" { out.push("doc"); out.push("dot"); return out }
+    if declared == "application/vnd.ms-excel" { out.push("xls"); out.push("xlm"); out.push("xla"); out.push("xlc"); out.push("xlt"); out.push("xlw"); return out }
+    if declared == "application/vnd.ms-powerpoint" { out.push("ppt"); out.push("pps"); out.push("pot"); return out }
+    if declared == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" { out.push("docx"); return out }
+    if declared == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" { out.push("xlsx"); return out }
+    if declared == "application/vnd.openxmlformats-officedocument.presentationml.presentation" { out.push("pptx"); return out }
+    if declared == "application/octet-stream" {
+        out.push("bin"); out.push("dms"); out.push("lrf"); out.push("mar"); out.push("so"); out.push("dist"); out.push("distz")
+        out.push("pkg"); out.push("bpk"); out.push("dump"); out.push("elc"); out.push("deploy"); out.push("exe"); out.push("dll")
+        out.push("deb"); out.push("dmg"); out.push("iso"); out.push("img"); out.push("msi"); out.push("msp"); out.push("msm"); out.push("buffer")
+        return out
+    }
+    if declared == "audio/mpeg" { out.push("mpga"); out.push("mp2"); out.push("mp2a"); out.push("mp3"); out.push("m2a"); out.push("m3a"); return out }
+    if declared == "audio/wav" { out.push("wav"); return out }
+    if declared == "audio/ogg" { out.push("oga"); out.push("ogg"); out.push("spx"); out.push("opus"); return out }
+    if declared == "audio/mp4" { out.push("m4a"); out.push("mp4a"); out.push("m4b"); return out }
+    if declared == "video/mp4" { out.push("mp4"); out.push("mp4v"); out.push("mpg4"); return out }
+    if declared == "video/webm" { out.push("webm"); return out }
+    if declared == "video/quicktime" { out.push("qt"); out.push("mov"); return out }
+    if declared == "font/woff2" { out.push("woff2"); return out }
+    return out
+}
+
+fn fd_is_win_reserved(clean Str) bool {
+    var units = str_to_utf16(clean)
+    var stem_end = units.len()
+    var i = 0
+    while i < units.len() {
+        if units.get(i) == 0x2e {
+            stem_end = i
+            break
+        }
+        i = i + 1
+    }
+    if stem_end == 3 {
+        var s3 = fd_ascii_lower(fd_utf16_slice(units, 0, 3))
+        return s3 == "con" || s3 == "prn" || s3 == "aux" || s3 == "nul"
+    }
+    if stem_end == 4 {
+        var p3 = fd_ascii_lower(fd_utf16_slice(units, 0, 3))
+        if p3 != "com" && p3 != "lpt" { return false }
+        var d = units.get(3)
+        return (d >= 0x31 && d <= 0x39) || d == 0xb9 || d == 0xb2 || d == 0xb3
+    }
+    return false
+}
+
+fn fd_cp_utf8_len(cp int) int {
+    if cp <= 0x7f { return 1 }
+    if cp <= 0x7ff { return 2 }
+    if cp <= 0xffff { return 3 }
+    return 4
+}
+
+fn fd_truncate_utf8(s Str, max_bytes int) Str {
+    var units = str_to_utf16(s)
+    var bytes = List<int>.new()
+    var rem = max_bytes
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        var cp = u
+        var step = 1
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len() {
+            var lo = units.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                cp = 0x10000 + ((u - 0xd800) * 1024) + (lo - 0xdc00)
+                step = 2
+            } else {
+                cp = 0xfffd
+            }
+        } else if u >= 0xd800 && u <= 0xdfff {
+            cp = 0xfffd
+        }
+        var bl = fd_cp_utf8_len(cp)
+        if bl > rem { break }
+        fd_push_utf8(bytes, cp)
+        rem = rem - bl
+        i = i + step
+    }
+    return or_decode_utf8(bytes)
+}
+
+fn fd_utf8_byte_len(s Str) int {
+    var units = str_to_utf16(s)
+    var total = 0
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        var cp = u
+        var step = 1
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len() {
+            var lo = units.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                cp = 0x10000 + ((u - 0xd800) * 1024) + (lo - 0xdc00)
+                step = 2
+            } else {
+                cp = 0xfffd
+            }
+        } else if u >= 0xd800 && u <= 0xdfff {
+            cp = 0xfffd
+        }
+        total = total + fd_cp_utf8_len(cp)
+        i = i + step
+    }
+    return total
+}
+
+/// Resolve one platform-safe export filename matching `resolveDragFileName`.
+pub fn resolve_drag_file_name(request JsVal) Str {
+    var name_v = fd_gp(request.share(), "name")
+    var raw_name = "file"
+    if name_v.tag() == TAG_STR { raw_name = name_v.as_str() }
+    var mt_v = fd_gp(request.share(), "mediaType")
+    var media_type = ""
+    if mt_v.tag() == TAG_STR { media_type = mt_v.as_str() }
+    var out_ext_v = fd_gp(request, "outputExtension")
+    var has_out_ext = out_ext_v.tag() == TAG_STR
+    var raw_out_ext = ""
+    if has_out_ext { raw_out_ext = out_ext_v.as_str() }
+
+    var clean = fd_sanitize_name(raw_name)
+    var clean_units = str_to_utf16(clean.clone())
+    var dot = fd_last_dot(clean_units)
+    var suffix = ""
+    if dot >= 0 { suffix = fd_utf16_slice(clean_units, dot + 1, clean_units.len()) }
+    var declared = fd_normalize_media_type(media_type)
+    var exts = fd_mime_extensions(declared)
+    var preferred = ""
+    if exts.len() > 0 { preferred = exts.get(0).clone() }
+    var explicit = ""
+    if has_out_ext { explicit = fd_sanitize_explicit_ext(raw_out_ext) }
+    var suffix_low = fd_ascii_lower(suffix.clone())
+    var compatible = false
+    var j = 0
+    while j < exts.len() {
+        if exts.get(j) == suffix_low {
+            compatible = true
+            break
+        }
+        j = j + 1
+    }
+    var extension = explicit
+    if extension == "" {
+        if suffix == "" || (preferred != "" && !compatible) {
+            extension = preferred
+        } else {
+            extension = suffix
+        }
+    }
+    if extension != "" {
+        var stem_base = clean.clone()
+        if dot >= 0 { stem_base = fd_utf16_slice(clean_units, 0, dot) }
+        clean = stem_base + "." + extension
+    }
+    if fd_is_win_reserved(clean.clone()) {
+        clean = "_" + clean
+    }
+    var final_units = str_to_utf16(clean.clone())
+    var final_dot = fd_last_dot(final_units)
+    var tail = ""
+    var stem = clean
+    if final_dot >= 0 {
+        tail = fd_utf16_slice(final_units, final_dot, final_units.len())
+        stem = fd_utf16_slice(final_units, 0, final_dot)
+    }
+    var ext_tail = fd_truncate_utf8(tail, 32)
+    var ext_bytes = fd_utf8_byte_len(ext_tail.clone())
+    var head = fd_truncate_utf8(stem, 255 - ext_bytes)
+    return head + ext_tail
+}

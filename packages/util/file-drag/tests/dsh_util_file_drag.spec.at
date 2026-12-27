@@ -1,0 +1,152 @@
+// Auto behavioral spec for PLAN-151 (`@deepseek-ai/dsh-util-file-drag`, 1/1 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.proxy_get
+use schemastery.index.js_json_stringify
+use dsh_output_retention.index.or_decode_utf8
+use dsh_util_file_drag.index.FILE_DRAG_TOKEN_TYPE
+use dsh_util_file_drag.index.resolve_drag_file_name
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn str_repeat(s Str, n int) Str {
+    var out = ""
+    var i = 0
+    while i < n { out = out + s; i = i + 1 }
+    return out
+}
+
+fn utf8_len(s Str) int {
+    var units = str_to_utf16(s)
+    var total = 0
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        var cp = u
+        var step = 1
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < units.len() {
+            var lo = units.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                cp = 0x10000 + ((u - 0xd800) * 1024) + (lo - 0xdc00)
+                step = 2
+            } else { cp = 0xfffd }
+        } else if u >= 0xd800 && u <= 0xdfff { cp = 0xfffd }
+        if cp <= 0x7f { total = total + 1 }
+        else if cp <= 0x7ff { total = total + 2 }
+        else if cp <= 0xffff { total = total + 3 }
+        else { total = total + 4 }
+        i = i + step
+    }
+    return total
+}
+
+fn mk_req(has_name bool, name Str, media_type Str, has_ext bool, out_ext Str) JsVal {
+    var r = JsVal.of_object()
+    if has_name { r.set_str("name", JsVal.of_str(name)) }
+    r.set_str("mediaType", JsVal.of_str(media_type))
+    if has_ext { r.set_str("outputExtension", JsVal.of_str(out_ext)) }
+    return r
+}
+
+fn from_bytes(bs List<int>) Str {
+    return or_decode_utf8(bs)
+}
+
+fn case_1() void {
+    var cid = "case_1_mime_and_explicit_extensions"
+    var f1 = JsVal.of_object()
+    f1.set_str("tokenType", JsVal.of_str(FILE_DRAG_TOKEN_TYPE))
+    f1.set_str("jpegKeep", JsVal.of_str(resolve_drag_file_name(mk_req(true, "photo.jpeg", "image/jpeg", false, ""))))
+    f1.set_str("jpegUpperWithParams", JsVal.of_str(resolve_drag_file_name(mk_req(true, "photo.JPEG", "IMAGE/JPEG; charset=utf-8", false, ""))))
+    f1.set_str("cjkInfer", JsVal.of_str(resolve_drag_file_name(mk_req(true, "报告", "application/pdf", false, ""))))
+    f1.set_str("defaultName", JsVal.of_str(resolve_drag_file_name(mk_req(false, "", "application/pdf", false, ""))))
+    emit_trace(cid, 1, "compatible_and_inferred", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("conflictReplace", JsVal.of_str(resolve_drag_file_name(mk_req(true, "report.png", "application/pdf", false, ""))))
+    f2.set_str("explicitDot", JsVal.of_str(resolve_drag_file_name(mk_req(true, "report.pdf", "application/pdf", true, ".bin"))))
+    f2.set_str("explicitBare", JsVal.of_str(resolve_drag_file_name(mk_req(true, "report", "application/pdf", true, "b!i#n_2-x"))))
+    f2.set_str("unknownKeep", JsVal.of_str(resolve_drag_file_name(mk_req(true, "custom.asset", "application/x-custom", false, ""))))
+    f2.set_str("unknownBare", JsVal.of_str(resolve_drag_file_name(mk_req(true, "custom", "application/x-custom", false, ""))))
+    emit_trace(cid, 2, "conflict_explicit_and_unknown", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_sanitization_and_reserved_names"
+    var ctrl_bs = List<int>.new()
+    ctrl_bs.push(0x61); ctrl_bs.push(0x3c); ctrl_bs.push(0x62); ctrl_bs.push(0x3e); ctrl_bs.push(0x63)
+    ctrl_bs.push(0x3a); ctrl_bs.push(0x64); ctrl_bs.push(0x01); ctrl_bs.push(0x65); ctrl_bs.push(0x2e)
+    ctrl_bs.push(0x74); ctrl_bs.push(0x78); ctrl_bs.push(0x74)
+    var f1 = JsVal.of_object()
+    f1.set_str("dotsSpaces", JsVal.of_str(resolve_drag_file_name(mk_req(true, "  .. ", "", false, ""))))
+    f1.set_str("traversal", JsVal.of_str(resolve_drag_file_name(mk_req(true, "../../report.pdf", "application/pdf", false, ""))))
+    f1.set_str("illegalAndCtrl", JsVal.of_str(resolve_drag_file_name(mk_req(true, from_bytes(ctrl_bs), "text/plain", false, ""))))
+    emit_trace(cid, 1, "sanitize_and_trim", f1)
+
+    var com2_bs = List<int>.new()
+    com2_bs.push(0x43); com2_bs.push(0x4f); com2_bs.push(0x4d); com2_bs.push(0xc2); com2_bs.push(0xb2)
+    com2_bs.push(0x2e); com2_bs.push(0x74); com2_bs.push(0x78); com2_bs.push(0x74)
+    var f2 = JsVal.of_object()
+    f2.set_str("conPdf", JsVal.of_str(resolve_drag_file_name(mk_req(true, "CON.pdf", "application/pdf", false, ""))))
+    f2.set_str("nulBare", JsVal.of_str(resolve_drag_file_name(mk_req(true, "nul", "application/x-custom", false, ""))))
+    f2.set_str("comSuper", JsVal.of_str(resolve_drag_file_name(mk_req(true, from_bytes(com2_bs), "text/plain", false, ""))))
+    f2.set_str("lpt9", JsVal.of_str(resolve_drag_file_name(mk_req(true, "lpt9.log", "text/plain", false, ""))))
+    f2.set_str("safeCom0", JsVal.of_str(resolve_drag_file_name(mk_req(true, "com0.txt", "text/plain", false, ""))))
+    emit_trace(cid, 2, "windows_reserved_names", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_utf8_byte_truncation"
+    var ascii_out = resolve_drag_file_name(mk_req(true, str_repeat("a", 500) + ".pdf", "application/pdf", false, ""))
+    var cjk_out = resolve_drag_file_name(mk_req(true, str_repeat("图", 90) + ".pdf", "application/pdf", false, ""))
+    var emoji_bs = List<int>.new()
+    emoji_bs.push(0xf0); emoji_bs.push(0x9f); emoji_bs.push(0x98); emoji_bs.push(0x80)
+    var emoji_out = resolve_drag_file_name(mk_req(true, str_repeat(from_bytes(emoji_bs), 100) + ".pdf", "application/pdf", false, ""))
+    var long_ext_out = resolve_drag_file_name(mk_req(true, "file", "application/x-custom", true, str_repeat("e", 50)))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("asciiOut", JsVal.of_str(ascii_out.clone()))
+    f1.set_str("asciiBytes", JsVal.of_int(utf8_len(ascii_out)))
+    f1.set_str("longExtOut", JsVal.of_str(long_ext_out.clone()))
+    f1.set_str("longExtBytes", JsVal.of_int(utf8_len(long_ext_out)))
+    emit_trace(cid, 1, "ascii_and_long_ext", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("cjkOut", JsVal.of_str(cjk_out.clone()))
+    f2.set_str("cjkBytes", JsVal.of_int(utf8_len(cjk_out)))
+    f2.set_str("emojiOut", JsVal.of_str(emoji_out.clone()))
+    f2.set_str("emojiBytes", JsVal.of_int(utf8_len(emoji_out)))
+    emit_trace(cid, 2, "multibyte_boundaries", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
