@@ -1,0 +1,659 @@
+// Minimal DSH V4 `.v4.jsonl` SessionPersistence + SessionQuery backed by C2 host FS RPC.
+// Mirrors on-disk layout and header format from upstream
+// `packages/session/session-persistence-jsonl/src/format.ts`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_timeout.index.sym_dispose
+use dsh_session.index.SESSION_FORMAT_VERSION
+use dsh_session_format.index.session_format_log_filename
+use dsh_session_persistence.index.SessionPersistence
+use dsh_session_persistence.index.assert_contiguous
+use dsh_session_persistence.index.assert_stored_id
+use dsh_session_persistence.index.assert_version
+use dsh_session_persistence.index.create_session_already_exists_error
+use dsh_session_persistence.index.create_session_handle_closed_error
+use dsh_session_persistence.index.create_session_persistence_not_found_error
+use dsh_session_persistence.index.create_session_read_only_error
+use dsh_session_persistence.index.materialize_append_batch
+use dsh_session_persistence.index.materialize_create_header
+use dsh_session_persistence.index.validate_stored_events
+use host_ipc.host_fs_op
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn jp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn jp_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn jp_is_safe_seg_char(code int) bool {
+    if code >= 65 && code <= 90 { return true }
+    if code >= 97 && code <= 122 { return true }
+    if code >= 48 && code <= 57 { return true }
+    if code == 46 || code == 95 || code == 45 { return true }
+    return false
+}
+
+fn jp_hex_digit(n int) Str {
+    if n < 10 {
+        return char.from_codepoint(48 + n).to(Str)
+    }
+    return char.from_codepoint(55 + n).to(Str)
+}
+
+fn jp_hex4(code int) Str {
+    var d3 = (code / 4096) % 16
+    var d2 = (code / 256) % 16
+    var d1 = (code / 16) % 16
+    var d0 = code % 16
+    return jp_hex_digit(d3) + jp_hex_digit(d2) + jp_hex_digit(d1) + jp_hex_digit(d0)
+}
+
+/// Encode an arbitrary string as one safe path segment matching `encodeSegment`.
+pub fn encode_segment(raw Str) Str {
+    if raw == "." { return "~002E" }
+    if raw == ".." { return "~002E~002E" }
+    var u = str_to_utf16(raw)
+    var out = ""
+    var i = 0
+    while i < u.len() {
+        var code = u.get(i)
+        if jp_is_safe_seg_char(code) {
+            out = out + char.from_codepoint(code).to(Str)
+        } else {
+            out = out + "~" + jp_hex4(code)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Build the readable directory key for a project path matching `projectKey`.
+pub fn project_key(cwd Str) Str {
+    var u = str_to_utf16(cwd)
+    var readable = ""
+    var sep_run = false
+    var i = 0
+    while i < u.len() {
+        var code = u.get(i)
+        if code == 47 || code == 92 || code == 58 {
+            if !sep_run {
+                readable = readable + "-"
+            }
+            sep_run = true
+        } else if jp_is_safe_seg_char(code) {
+            readable = readable + char.from_codepoint(code).to(Str)
+            sep_run = false
+        } else {
+            readable = readable + "~" + jp_hex4(code)
+            sep_run = false
+        }
+        i = i + 1
+    }
+    var ru = str_to_utf16(readable)
+    var start = 0
+    while start < ru.len() && ru.get(start) == 45 {
+        start = start + 1
+    }
+    var slug = ""
+    var limit = start + 251
+    if limit > ru.len() {
+        limit = ru.len()
+    }
+    var j = start
+    while j < limit {
+        slug = slug + char.from_codepoint(ru.get(j)).to(Str)
+        j = j + 1
+    }
+    if slug == "" {
+        slug = "root"
+    }
+    return "--" + slug + "--"
+}
+
+fn jp_join_path(a Str, b Str) Str {
+    if a == "" { return b }
+    var au = str_to_utf16(a)
+    var last = au.get(au.len() - 1)
+    if last == 47 || last == 92 {
+        return a + b
+    }
+    return a + "/" + b
+}
+
+fn jp_log_path(root Str, cwd_v JsVal, id Str) Str {
+    var proj = "_no-cwd"
+    if cwd_v.tag() == TAG_STR && cwd_v.as_str() != "" {
+        proj = project_key(cwd_v.as_str())
+    }
+    var fname = session_format_log_filename(JsVal.of_int(SESSION_FORMAT_VERSION))
+    return jp_join_path(jp_join_path(jp_join_path(root, proj), encode_segment(id)), fname)
+}
+
+fn jp_build_v4_header_line(header JsVal) JsVal {
+    var line = JsVal.of_object()
+    line.set_str("type", JsVal.of_str("session"))
+    line.set_str("version", JsVal.of_int(SESSION_FORMAT_VERSION))
+    line.set_str("id", jp_gp(header.share(), "id"))
+    line.set_str("createdAt", jp_gp(header.share(), "createdAt"))
+    var is_seeded = jp_gp(header.share(), "isSeeded")
+    if is_seeded.tag() != TAG_BOOL {
+        is_seeded = JsVal.of_bool(false)
+    }
+    line.set_str("isSeeded", is_seeded)
+    var dd = jp_gp(header.share(), "delegationDepth")
+    if dd.tag() != TAG_INT {
+        dd = JsVal.of_int(0)
+    }
+    line.set_str("delegationDepth", dd)
+    var cwd_v = jp_gp(header.share(), "cwd")
+    if cwd_v.tag() == TAG_STR {
+        line.set_str("cwd", cwd_v)
+    }
+    var parent_v = jp_gp(header.share(), "parentSession")
+    if parent_v.tag() == TAG_STR {
+        line.set_str("parentSession", parent_v)
+    }
+    var origin_v = jp_gp(header.share(), "origin")
+    if origin_v.tag() == TAG_STR {
+        line.set_str("origin", origin_v)
+    }
+    var preset_v = jp_gp(header, "agentPreset")
+    if preset_v.tag() == TAG_STR {
+        line.set_str("agentPreset", preset_v)
+    }
+    return line
+}
+
+fn jp_split_lines(text Str) List<Str> {
+    var u = str_to_utf16(text)
+    var lines = List<Str>.new()
+    var cur = ""
+    var i = 0
+    while i < u.len() {
+        var ch = u.get(i)
+        if ch == 10 {
+            lines.push(cur.move)
+            cur = ""
+        } else if ch != 13 {
+            cur = cur + char.from_codepoint(ch).to(Str)
+        }
+        i = i + 1
+    }
+    if cur != "" {
+        lines.push(cur.move)
+    }
+    return lines
+}
+
+fn jp_fs_read_text(path Str) JsVal {
+    var req = JsVal.of_object()
+    req.set_str("op", JsVal.of_str("read_text"))
+    req.set_str("path", JsVal.of_str(path))
+    return host_fs_op(req)
+}
+
+fn jp_fs_write_atomic(path Str, text Str) JsVal {
+    var req = JsVal.of_object()
+    req.set_str("op", JsVal.of_str("write_atomic"))
+    req.set_str("path", JsVal.of_str(path))
+    req.set_str("text", JsVal.of_str(text))
+    return host_fs_op(req)
+}
+
+fn jp_fs_append_sync(path Str, text Str) JsVal {
+    var req = JsVal.of_object()
+    req.set_str("op", JsVal.of_str("append_sync"))
+    req.set_str("path", JsVal.of_str(path))
+    req.set_str("text", JsVal.of_str(text))
+    return host_fs_op(req)
+}
+
+fn jp_find_session_file(root Str, id Str) Str {
+    var req = JsVal.of_object()
+    req.set_str("op", JsVal.of_str("find_session_file"))
+    req.set_str("root", JsVal.of_str(root))
+    req.set_str("encodedId", JsVal.of_str(encode_segment(id)))
+    req.set_str("filename", JsVal.of_str(session_format_log_filename(JsVal.of_int(SESSION_FORMAT_VERSION))))
+    var res = host_fs_op(req)
+    var pv = jp_gp(res, "path")
+    if pv.tag() == TAG_STR {
+        return pv.as_str()
+    }
+    return ""
+}
+
+fn jp_load_session(root Str, id Str) JsVal {
+    var path = jp_find_session_file(root, id.clone())
+    if path == "" {
+        var nf = JsVal.of_object()
+        nf.set_str("found", JsVal.of_bool(false))
+        return nf
+    }
+    var r = jp_fs_read_text(path.clone())
+    var ex = jp_gp(r.share(), "exists")
+    if !(ex.tag() == TAG_BOOL && ex.as_bool()) {
+        var nf2 = JsVal.of_object()
+        nf2.set_str("found", JsVal.of_bool(false))
+        return nf2
+    }
+    var text = jp_gp(r, "text").as_str()
+    var lines = jp_split_lines(text)
+    if lines.len() == 0 {
+        var nf3 = JsVal.of_object()
+        nf3.set_str("found", JsVal.of_bool(false))
+        return nf3
+    }
+    var hdr_raw = js_json_parse(lines.get(0).clone())
+    var loc = JsVal.of_object()
+    loc.set_str("path", JsVal.of_str(path.clone()))
+    assert_version(hdr_raw.share(), loc.share())
+    assert_stored_id(id, hdr_raw.share())
+
+    var meta = JsVal.of_object()
+    meta.set_str("version", JsVal.of_int(SESSION_FORMAT_VERSION))
+    meta.set_str("id", jp_gp(hdr_raw.share(), "id"))
+    meta.set_str("createdAt", jp_gp(hdr_raw.share(), "createdAt"))
+    var is_s = jp_gp(hdr_raw.share(), "isSeeded")
+    if is_s.tag() != TAG_BOOL { is_s = JsVal.of_bool(false) }
+    meta.set_str("isSeeded", is_s)
+    var dd = jp_gp(hdr_raw.share(), "delegationDepth")
+    if dd.tag() != TAG_INT { dd = JsVal.of_int(0) }
+    meta.set_str("delegationDepth", dd)
+    var cwd_v = jp_gp(hdr_raw.share(), "cwd")
+    if cwd_v.tag() == TAG_STR { meta.set_str("cwd", cwd_v) }
+    var parent_v = jp_gp(hdr_raw.share(), "parentSession")
+    if parent_v.tag() == TAG_STR { meta.set_str("parentSession", parent_v) }
+    var origin_v = jp_gp(hdr_raw.share(), "origin")
+    if origin_v.tag() == TAG_STR { meta.set_str("origin", origin_v) }
+    var preset_v = jp_gp(hdr_raw, "agentPreset")
+    if preset_v.tag() == TAG_STR { meta.set_str("agentPreset", preset_v) }
+
+    var raw_events = JsVal.of_array()
+    var li = 1
+    while li < lines.len() {
+        var ln = lines.get(li).clone()
+        if ln != "" {
+            raw_events.arr_push(js_json_parse(ln))
+        }
+        li = li + 1
+    }
+    var validated = validate_stored_events(meta.share(), raw_events, loc)
+
+    var out = JsVal.of_object()
+    out.set_str("found", JsVal.of_bool(true))
+    out.set_str("path", JsVal.of_str(path))
+    out.set_str("header", meta)
+    out.set_str("events", validated)
+    out.set_str("inheritedEventCount", JsVal.of_int(0))
+    return out
+}
+
+fn jp_make_handle(id Str, access Str, path Str, header JsVal, events JsVal, inherited_count int) JsVal {
+    var hst = JsVal.of_object()
+    hst.set_str("id", JsVal.of_str(id.clone()))
+    hst.set_str("access", JsVal.of_str(access.clone()))
+    hst.set_str("path", JsVal.of_str(path))
+    hst.set_str("header", clone(header.share()))
+    hst.set_str("events", events)
+    hst.set_str("inheritedEventCount", JsVal.of_int(inherited_count))
+    hst.set_str("closed", JsVal.of_bool(false))
+
+    var h = JsVal.of_object()
+    h.set_str("id", JsVal.of_str(id.clone()))
+    h.set_str("access", JsVal.of_str(access))
+    h.set_str("path", JsVal.of_str(path))
+    h.set_str("header", clone(header))
+    h.set_str("inheritedEventCount", JsVal.of_int(inherited_count))
+    h.set_str("_state", hst.share())
+    h.set_str("read", jp_mk_cb("handle_read", hst.share()))
+    h.set_str("append", jp_mk_cb("handle_append", hst.share()))
+    h.set_str("flush", jp_mk_cb("handle_flush", hst.share()))
+    h.set_str("close", jp_mk_cb("handle_close", hst))
+    return h
+}
+
+fn jp_query_not_found_error(id Str) JsVal {
+    var e = JsVal.of_object()
+    e.set_str("name", JsVal.of_str("SessionQueryError"))
+    e.set_str("code", JsVal.of_str("SESSION_QUERY_SESSION_NOT_FOUND"))
+    e.set_str("message", JsVal.of_str("session \"" + id + "\" not found"))
+    return e
+}
+
+fn jp_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    var _t = this_arg
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "handle_read" {
+        var closed_v = jp_gp(st.share(), "closed")
+        if closed_v.tag() == TAG_BOOL && closed_v.as_bool() {
+            return promise_reject(create_session_handle_closed_error(jp_gp(st, "id").as_str(), "read"))
+        }
+        var evs = jp_gp(st, "events")
+        var n = evs.arr_len()
+        var from_i = 0
+        if args.len() > 0 && args.get(0).tag() == TAG_INT {
+            from_i = args.get(0).as_int()
+        }
+        var to_i = n
+        if args.len() > 1 && args.get(1).tag() == TAG_INT {
+            to_i = args.get(1).as_int()
+        }
+        if from_i < 0 { from_i = 0 }
+        if to_i > n { to_i = n }
+        var slice = JsVal.of_array()
+        var i = from_i
+        while i < to_i {
+            slice.arr_push(evs.arr_get(i))
+            i = i + 1
+        }
+        var res = JsVal.of_object()
+        res.set_str("events", slice)
+        res.set_str("eventState", JsVal.of_str("detached"))
+        return promise_resolve(res)
+    }
+    if op == "handle_append" {
+        var id = jp_gp(st.share(), "id").as_str()
+        var closed_v = jp_gp(st.share(), "closed")
+        if closed_v.tag() == TAG_BOOL && closed_v.as_bool() {
+            return promise_reject(create_session_handle_closed_error(id, "append"))
+        }
+        var access = jp_gp(st.share(), "access").as_str()
+        if access != "write" {
+            return promise_reject(create_session_read_only_error(id, "append"))
+        }
+        var raw_events = JsVal.of_array()
+        if args.len() > 0 {
+            raw_events = args.get(0).share()
+        }
+        var evs = jp_gp(st.share(), "events")
+        var cursor = evs.arr_len().to(i64)
+        var batch = JsVal.of_undefined()
+        var caught = ""
+        try {
+            batch = materialize_append_batch(raw_events)
+            assert_contiguous(id.clone(), batch.share(), cursor)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var bn = batch.arr_len()
+        if bn > 0 {
+            var buf = ""
+            var bi = 0
+            while bi < bn {
+                buf = buf + js_json_stringify(batch.arr_get(bi)) + "\n"
+                bi = bi + 1
+            }
+            var path = jp_gp(st, "path").as_str()
+            var wres = jp_fs_append_sync(path, buf)
+            var wok = jp_gp(wres.share(), "ok")
+            if !(wok.tag() == TAG_BOOL && wok.as_bool()) {
+                var eobj = JsVal.of_object()
+                eobj.set_str("name", JsVal.of_str("Error"))
+                eobj.set_str("message", jp_gp(wres, "error"))
+                return promise_reject(eobj)
+            }
+            var ai = 0
+            while ai < bn {
+                evs.arr_push(batch.arr_get(ai))
+                ai = ai + 1
+            }
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "handle_flush" {
+        var closed_v = jp_gp(st.share(), "closed")
+        if closed_v.tag() == TAG_BOOL && closed_v.as_bool() {
+            return promise_reject(create_session_handle_closed_error(jp_gp(st, "id").as_str(), "flush"))
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "handle_close" {
+        st.set_str("closed", JsVal.of_bool(true))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "pers_create" {
+        var root = jp_gp(st, "root").as_str()
+        var header_in = JsVal.of_undefined()
+        if args.len() > 0 {
+            header_in = args.get(0).share()
+        }
+        var snap = JsVal.of_undefined()
+        var caught = ""
+        try {
+            snap = materialize_create_header(header_in)
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var id = jp_gp(snap.share(), "id").as_str()
+        var existing = jp_find_session_file(root.clone(), id.clone())
+        if existing != "" {
+            return promise_reject(create_session_already_exists_error(id))
+        }
+        var path = jp_log_path(root, jp_gp(snap.share(), "cwd"), id.clone())
+        var hdr_line = jp_build_v4_header_line(snap.share())
+        var content = js_json_stringify(hdr_line) + "\n"
+        var wres = jp_fs_write_atomic(path.clone(), content)
+        var wok = jp_gp(wres.share(), "ok")
+        if !(wok.tag() == TAG_BOOL && wok.as_bool()) {
+            var eobj = JsVal.of_object()
+            eobj.set_str("name", JsVal.of_str("Error"))
+            eobj.set_str("message", jp_gp(wres, "error"))
+            return promise_reject(eobj)
+        }
+        var h = jp_make_handle(id.clone(), "write", path, snap, JsVal.of_array(), 0)
+        var handles = jp_gp(st, "handles")
+        handles.set_str(id, jp_gp(h.share(), "_state"))
+        return promise_resolve(h)
+    }
+    if op == "pers_open" {
+        var root = jp_gp(st, "root").as_str()
+        var id = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            id = args.get(0).as_str()
+        }
+        var access = "read"
+        if args.len() > 1 && args.get(1).tag() == TAG_STR {
+            access = args.get(1).as_str()
+        }
+        var loaded = JsVal.of_undefined()
+        var caught = ""
+        try {
+            loaded = jp_load_session(root, id.clone())
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var found = jp_gp(loaded.share(), "found")
+        if !(found.tag() == TAG_BOOL && found.as_bool()) {
+            return promise_reject(create_session_persistence_not_found_error(id))
+        }
+        var path = jp_gp(loaded.share(), "path").as_str()
+        var header = jp_gp(loaded.share(), "header")
+        var events = jp_gp(loaded, "events")
+        var h = jp_make_handle(id.clone(), access.clone(), path, header, events, 0)
+        if access == "write" {
+            var handles = jp_gp(st, "handles")
+            handles.set_str(id, jp_gp(h.share(), "_state"))
+        }
+        return promise_resolve(h)
+    }
+    if op == "on_session_event" {
+        if args.len() < 2 {
+            return JsVal.of_undefined()
+        }
+        var sess = args.get(0).share()
+        var ev = args.get(1).share()
+        var sid_v = jp_gp(sess, "id")
+        if sid_v.tag() != TAG_STR {
+            return JsVal.of_undefined()
+        }
+        var handles = jp_gp(st, "handles")
+        var hst = jp_gp(handles, sid_v.as_str())
+        if is_nullable(hst.share()) || hst.tag() != TAG_OBJECT {
+            return JsVal.of_undefined()
+        }
+        var closed_v = jp_gp(hst.share(), "closed")
+        if closed_v.tag() == TAG_BOOL && closed_v.as_bool() {
+            return JsVal.of_undefined()
+        }
+        var evs = jp_gp(hst.share(), "events")
+        var ev_seq = jp_gp(ev.share(), "seq")
+        if ev_seq.tag() == TAG_INT && ev_seq.as_int() < evs.arr_len() {
+            return JsVal.of_undefined()
+        }
+        var batch = JsVal.of_array()
+        batch.arr_push(ev)
+        var bargs = List<JsVal>.new()
+        bargs.push(batch)
+        var _ap = jp_dispatch("handle_append", hst, JsVal.of_undefined(), bargs)
+        return JsVal.of_undefined()
+    }
+    if op == "on_session_flush" {
+        if args.len() < 1 {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var sess = args.get(0).share()
+        var sid_v = jp_gp(sess.share(), "id")
+        if sid_v.tag() != TAG_STR {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var handles = jp_gp(st, "handles")
+        var hst = jp_gp(handles, sid_v.as_str())
+        if is_nullable(hst.share()) || hst.tag() != TAG_OBJECT {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var closed_v = jp_gp(hst.share(), "closed")
+        if closed_v.tag() == TAG_BOOL && closed_v.as_bool() {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var evs = jp_gp(hst.share(), "events")
+        var stored_len = evs.arr_len()
+        var live_len_v = jp_gp(sess.share(), "seq")
+        if live_len_v.tag() == TAG_INT && live_len_v.as_int() > stored_len {
+            var ea_fn = jp_gp(sess.share(), "eventAt")
+            if ea_fn.tag() == TAG_FUNC {
+                var suffix = JsVal.of_array()
+                var sq = stored_len
+                while sq < live_len_v.as_int() {
+                    var ea_args = List<JsVal>.new()
+                    ea_args.push(JsVal.of_int(sq))
+                    suffix.arr_push(proxy_apply(ea_fn.share(), sess.share(), ea_args))
+                    sq = sq + 1
+                }
+                if suffix.arr_len() > 0 {
+                    var bargs2 = List<JsVal>.new()
+                    bargs2.push(suffix)
+                    return jp_dispatch("handle_append", hst, JsVal.of_undefined(), bargs2)
+                }
+            }
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "query_observe" {
+        var root = jp_gp(st, "root").as_str()
+        var id = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            id = args.get(0).as_str()
+        }
+        var loaded = JsVal.of_undefined()
+        var caught = ""
+        try {
+            loaded = jp_load_session(root, id.clone())
+        } catch m {
+            caught = m
+        }
+        if caught != "" {
+            return promise_reject(take_thrown_val(caught))
+        }
+        var found = jp_gp(loaded.share(), "found")
+        if !(found.tag() == TAG_BOOL && found.as_bool()) {
+            return promise_reject(jp_query_not_found_error(id))
+        }
+        var obs = JsVal.of_object()
+        obs.set_str("header", jp_gp(loaded.share(), "header"))
+        obs.set_str("events", jp_gp(loaded, "events"))
+        obs.set_prop(JsKey.sym(sym_dispose()), jp_mk_cb("noop", JsVal.of_undefined()))
+        return promise_resolve(obs)
+    }
+    return JsVal.of_undefined()
+}
+
+type JsonlPersCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return jp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = JsonlPersCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn jp_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), JsonlPersCb { op: op, st: st })
+}
+
+/// Mount `ctx.sessionPersistence` and `ctx.sessionQuery` backed by V4 JSONL files on disk.
+pub fn mount_jsonl_persistence(ctx Context, sessions_dir Str) void {
+    var st = JsVal.of_object()
+    st.set_str("root", JsVal.of_str(sessions_dir))
+    st.set_str("handles", JsVal.of_object())
+
+    var pers = SessionPersistence.create(ctx)
+    pers.js_val.set_str("create", jp_mk_cb("pers_create", st.share()))
+    pers.js_val.set_str("open", jp_mk_cb("pers_open", st.share()))
+
+    var query = JsVal.of_object()
+    query.set_str("observeSession", jp_mk_cb("query_observe", st.share()))
+    var _p = jp_call_2(jp_gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("sessionQuery"), query)
+
+    var on_fn = jp_gp(ctx.js_val.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var _oe = jp_call_2(on_fn.share(), ctx.js_val.share(), JsVal.of_str("session/event"), jp_mk_cb("on_session_event", st.share()))
+        var _of = jp_call_2(on_fn, ctx.js_val, JsVal.of_str("session/flush"), jp_mk_cb("on_session_flush", st))
+    }
+}

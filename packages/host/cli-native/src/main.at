@@ -1,0 +1,328 @@
+// C2 native CLI host entrypoint — wires the real ported pure-Auto DSH stack:
+// Cordis + SessionStore + SessionProjectionRegistry + V4 JSONL persistence
+// + AgentRegistry + LlmRuntime + DeepSeekAdapter (dsh-llm-deepseek-api-key)
+// + AgentDefaultModelConfig + AgentLoop + dsh-headless,
+// over the thin Rust OS host IPC bridge (`apps/cli/host/`).
+
+use std.time.sleep_ms
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.create_volatile
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use dsh_launch_environment.index.create_launch_environment_snapshot
+use dsh_launch_environment.index.dsh_launch_environment_key
+use dsh_launch_environment.index.set_process_env_fallback
+use dsh_llm.index.LlmRuntime
+use dsh_llm_deepseek.index.set_adapter_fetch
+use dsh_llm_deepseek_api_key.index.apply as apply_deepseek_api_key
+use dsh_llm_deepseek_api_key.index.config_schema as deepseek_config_schema
+use dsh_llm_deepseek_api_key.index.set_api_key_listing_fetch
+use schemastery.index.Schema
+use dsh_session.index.SessionStore
+use dsh_session_projection.index.SessionProjectionRegistry
+use dsh_system_prompt.index.SystemPrompt
+use dsh_tools.index.ToolsService
+use dsh_agent.index.AgentRegistry
+use dsh_agent_default_model.index.AgentDefaultModelConfig
+use dsh_agent_loop.index.create_agent_loop
+use dsh_headless.index.apply as apply_headless
+use dsh_headless.index.configure_runner_internals
+use dsh_headless.index.set_runner_cwd
+use dsh_headless.index.startup_internals
+use host_ipc.host_init
+use host_ipc.host_is_cancelled
+use host_ipc.host_pump_once
+use host_ipc.host_read_launch_json
+use host_ipc.host_write_stderr
+use host_ipc.make_host_fetch_fn
+use host_ipc.make_read_stdin_fn
+use host_ipc.make_stderr_sink
+use host_ipc.make_stdin_is_tty_fn
+use host_ipc.make_stdout_sink
+use jsonl_persistence.mount_jsonl_persistence
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+var _app_exited bool = false
+var _app_exit_code int = 0
+
+fn mn_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn mn_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn mn_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn mn_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn mn_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    var _t = this_arg
+    var _s = st
+    if op == "app_exit" {
+        if !_app_exited {
+            _app_exited = true
+            if args.len() > 0 && args.get(0).tag() == TAG_INT {
+                _app_exit_code = args.get(0).as_int()
+            } else {
+                _app_exit_code = 0
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "exec_describe" {
+        var d = JsVal.of_object()
+        d.set_str("schemas", JsVal.of_array())
+        d.set_str("knownNames", JsVal.of_array())
+        return d
+    }
+    if op == "exec_noop" {
+        var r = JsVal.of_object()
+        r.set_str("results", JsVal.of_array())
+        r.set_str("additionalContexts", JsVal.of_array())
+        r.set_str("concluded", JsVal.of_bool(false))
+        return promise_resolve(r)
+    }
+    return JsVal.of_undefined()
+}
+
+type MainCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return mn_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MainCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mn_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), MainCb { op: op, st: st })
+}
+
+fn mn_new_default_model(ctx Context, cfg JsVal) JsVal {
+    var ctor = AgentDefaultModelConfig.ctor()
+    var sub_proto = mn_gp(ctor.share(), "prototype")
+    var inst = JsVal.of_object_with_proto(sub_proto)
+    var args = List<JsVal>.new()
+    args.push(ctx.js_val.share())
+    args.push(cfg.move)
+    return proxy_apply(ctor, inst, args)
+}
+
+fn mn_await_init(p JsVal) bool {
+    var sp = promise_resolve(p)
+    var spins = 0
+    while spins < 256 {
+        drain_microtasks()
+        var st = promise_state(sp.share())
+        if st == 1 {
+            return true
+        }
+        if st == 2 {
+            var reason = promise_reason(sp)
+            var msg = mn_gp(reason.share(), "message")
+            if msg.tag() == TAG_STR {
+                host_write_stderr("dsh: init failed: " + msg.as_str() + "\n")
+            } else {
+                host_write_stderr("dsh: init failed\n")
+            }
+            return false
+        }
+        spins = spins + 1
+    }
+    host_write_stderr("dsh: init timed out\n")
+    return false
+}
+
+fn main() int {
+    var rd = host_init()
+    if rd == "" {
+        print("dsh: DSH_HOST_RUN_DIR is not set")
+        return 2
+    }
+    _app_exited = false
+    _app_exit_code = 0
+
+    var launch = host_read_launch_json()
+
+    // Extract launch parameters (avoid reserved keyword `task`).
+    var task_v = mn_gp(launch.share(), "task")
+    var sid_v = mn_gp(launch.share(), "sessionId")
+    var json_v = mn_gp(launch.share(), "json")
+    var json_flag = json_v.tag() == TAG_BOOL && json_v.as_bool()
+
+    var provider_s = "deepseek-official"
+    var pv = mn_gp(launch.share(), "provider")
+    if pv.tag() == TAG_STR && pv.as_str() != "" {
+        provider_s = pv.as_str()
+    }
+    var model_s = "deepseek-flash"
+    var mv = mn_gp(launch.share(), "model")
+    if mv.tag() == TAG_STR && mv.as_str() != "" {
+        model_s = mv.as_str()
+    }
+    var reasoning_v = mn_gp(launch.share(), "reasoningEffort")
+    var base_url_v = mn_gp(launch.share(), "baseUrl")
+    var api_key_env_s = "DEEPSEEK_API_KEY"
+    var akv = mn_gp(launch.share(), "apiKeyEnv")
+    if akv.tag() == TAG_STR && akv.as_str() != "" {
+        api_key_env_s = akv.as_str()
+    }
+    var sessions_dir_s = ""
+    var sdv = mn_gp(launch.share(), "sessionsDir")
+    if sdv.tag() == TAG_STR {
+        sessions_dir_s = sdv.as_str()
+    }
+    var cwd_s = "."
+    var cw = mn_gp(launch.share(), "cwd")
+    if cw.tag() == TAG_STR && cw.as_str() != "" {
+        cwd_s = cw.as_str()
+    }
+    var stdin_text_s = ""
+    var stv = mn_gp(launch.share(), "stdinText")
+    if stv.tag() == TAG_STR {
+        stdin_text_s = stv.as_str()
+    }
+    var stdin_tty = false
+    var tty_v = mn_gp(launch.share(), "stdinIsTty")
+    if tty_v.tag() == TAG_BOOL {
+        stdin_tty = tty_v.as_bool()
+    }
+    var env_obj = mn_gp(launch, "env")
+    if env_obj.tag() != TAG_OBJECT {
+        env_obj = JsVal.of_object()
+    }
+
+    // Bind native host seams.
+    var stdout_sink = make_stdout_sink()
+    var stderr_sink = make_stderr_sink()
+    var read_stdin_fn = make_read_stdin_fn(stdin_text_s)
+    configure_runner_internals(stdout_sink.share(), stderr_sink, read_stdin_fn)
+    set_runner_cwd(cwd_s)
+    var si = startup_internals()
+    si.set_str("stdinIsTty", make_stdin_is_tty_fn(stdin_tty))
+    si.set_str("stdout", stdout_sink)
+
+    var fetch_fn = make_host_fetch_fn()
+    set_adapter_fetch(fetch_fn.share())
+    set_api_key_listing_fetch(fetch_fn)
+
+    set_process_env_fallback(env_obj.share())
+
+    var ctx = Context.new()
+    var layer = JsVal.of_object()
+    layer.set_str("source", JsVal.of_str("process"))
+    layer.set_str("values", env_obj)
+    var layers = JsVal.of_array()
+    layers.arr_push(layer)
+    var env_snap = create_launch_environment_snapshot(layers)
+    var _p_env = mn_call_2(mn_gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str(dsh_launch_environment_key()), env_snap)
+    var _p_exit = mn_call_2(mn_gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("appExit"), mn_mk_cb("app_exit", JsVal.of_undefined()))
+
+    // Mount core services in dependency order.
+    var _ss = SessionStore.create(ctx)
+    var _sp = SessionProjectionRegistry.create(ctx)
+    if sessions_dir_s != "" {
+        mount_jsonl_persistence(ctx, sessions_dir_s)
+    }
+    var ag_reg = AgentRegistry.create(ctx)
+    var llm = LlmRuntime.create(ctx)
+    var _pr = SystemPrompt.create(ctx, JsVal.of_object())
+    var tools = ToolsService.create(ctx)
+    var exec = JsVal.of_object()
+    exec.set_str("describe", mn_mk_cb("exec_describe", JsVal.of_undefined()))
+    exec.set_str("execute", mn_mk_cb("exec_noop", JsVal.of_undefined()))
+    var _se = mn_call_1(mn_gp(tools.js_val.share(), "setExecutor"), tools.js_val, exec)
+
+    // Register official DeepSeek API-key provider.
+    var raw_prov_cfg = JsVal.of_object()
+    raw_prov_cfg.set_str("apiKeyEnv", JsVal.of_str(api_key_env_s))
+    if base_url_v.tag() == TAG_STR && base_url_v.as_str() != "" {
+        raw_prov_cfg.set_str("baseURL", base_url_v)
+    }
+    var prov_cfg = Schema.from_options(deepseek_config_schema()).call(raw_prov_cfg)
+    apply_deepseek_api_key(ctx.js_val.share(), prov_cfg)
+
+    // Mount default model selection.
+    var adm_cfg = JsVal.of_object()
+    adm_cfg.set_str("provider", create_volatile(JsVal.of_str(provider_s)))
+    adm_cfg.set_str("model", create_volatile(JsVal.of_str(model_s)))
+    if reasoning_v.tag() == TAG_STR && reasoning_v.as_str() != "" {
+        adm_cfg.set_str("reasoningEffort", create_volatile(reasoning_v))
+    }
+    var _adm = mn_new_default_model(ctx, adm_cfg)
+
+    // Initialize AgentRegistry & AgentLoop.
+    var ar_init = proxy_get(ag_reg.js_val.share(), JsKey.sym(sym_init()), ag_reg.js_val.share())
+    if ar_init.tag() == TAG_FUNC {
+        var _ari = mn_call_0(ar_init, ag_reg.js_val)
+    }
+    var loop_cfg = JsVal.of_object()
+    loop_cfg.set_str("agents", JsVal.of_array())
+    var loop_svc = create_agent_loop(ctx, loop_cfg)
+    var loop_init = proxy_get(loop_svc.share(), JsKey.sym(sym_init()), loop_svc.share())
+    if !mn_await_init(mn_call_0(loop_init, loop_svc.share())) {
+        return 1
+    }
+
+    // Mount dsh-headless one-shot runner.
+    var hl_cfg = JsVal.of_object()
+    if task_v.tag() == TAG_STR {
+        hl_cfg.set_str("task", task_v)
+    }
+    if sid_v.tag() == TAG_STR && sid_v.as_str() != "" {
+        hl_cfg.set_str("sessionId", sid_v)
+    }
+    hl_cfg.set_str("json", JsVal.of_bool(json_flag))
+    apply_headless(ctx, hl_cfg)
+
+    // Event pump loop driven by real elapsed wall-clock time and host IPC.
+    while !_app_exited {
+        var progressed = host_pump_once()
+        if !progressed {
+            sleep_ms(1)
+        }
+    }
+
+    // Flush any trailing microtasks after appExit.
+    drain_microtasks()
+    if host_is_cancelled() && _app_exit_code == 0 {
+        return 130
+    }
+    return _app_exit_code
+}

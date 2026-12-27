@@ -1,0 +1,693 @@
+// Pure Auto host IPC client for C2 native CLI host (`apps/cli/host/`).
+// Communicates with the thin Rust OS host service via atomic published files
+// under `DSH_HOST_RUN_DIR`:
+//   - io/out.<n>.data + io/out.<n>.ready  (raw stdout chunks)
+//   - io/err.<n>.data + io/err.<n>.ready  (raw stderr chunks)
+//   - http/<id>.json + http/<id>.req      (HTTP/HTTPS streaming request)
+//   - http/<id>.head                      (status, lowercased headers, errBody/networkError)
+//   - http/<id>.<k>.chunk                 (hex-encoded raw response bytes)
+//   - http/<id>.end                       (eof | status | cancelled | closed | io)
+//   - http/<id>.close                     (early abort marker)
+//   - fs/<id>.json + fs/<id>.req          (synchronous durable FS RPC)
+//   - fs/<id>.res                         (FS RPC result JSON)
+//   - ctl/cancelled                       (Ctrl-C / cancel-file marker)
+
+use std.env.get as env_get
+use std.file.exists
+use std.file.read_text
+use std.file.write_text
+use std.path.join
+use std.time.now_ms
+use std.time.sleep_ms
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use dsh_timeout.index.timeout_advance_ms
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+var _hi_run_dir List<Str> = List<Str>.new()
+var _hi_out_seq int = 0
+var _hi_err_seq int = 0
+var _hi_http_seq int = 0
+var _hi_fs_seq int = 0
+var _hi_last_ms i64 = 0i64
+var _hi_pending_fetches List<JsVal> = List<JsVal>.new()
+var _hi_pending_reads List<JsVal> = List<JsVal>.new()
+var _hi_active_streams List<JsVal> = List<JsVal>.new()
+var _hi_cancelled_seen bool = false
+
+pub fn host_init() Str {
+    var rd = env_get("DSH_HOST_RUN_DIR")
+    _hi_run_dir = List<Str>.new()
+    var rdc = rd.clone()
+    _hi_run_dir.push(rdc.move)
+    _hi_last_ms = now_ms()
+    _hi_out_seq = 0
+    _hi_err_seq = 0
+    _hi_http_seq = 0
+    _hi_fs_seq = 0
+    _hi_pending_fetches = List<JsVal>.new()
+    _hi_pending_reads = List<JsVal>.new()
+    _hi_active_streams = List<JsVal>.new()
+    _hi_cancelled_seen = false
+    return rd
+}
+
+pub fn host_run_dir() Str {
+    if _hi_run_dir.len() > 0 {
+        return _hi_run_dir.get(0).clone()
+    }
+    return env_get("DSH_HOST_RUN_DIR")
+}
+
+pub fn host_is_cancelled() bool {
+    var rd = host_run_dir()
+    if rd.len() == 0 {
+        return false
+    }
+    return exists(join(rd, join("ctl", "cancelled")))
+}
+
+fn hi_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn hi_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn hi_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn hi_ascii_lower(s Str) Str {
+    var u = str_to_utf16(s)
+    var out = ""
+    var i = 0
+    while i < u.len() {
+        var ch = u.get(i)
+        if ch >= 65 && ch <= 90 {
+            ch = ch + 32
+        }
+        out = out + char.from_codepoint(ch).to(Str)
+        i = i + 1
+    }
+    return out
+}
+
+fn hi_abort_error(msg Str) JsVal {
+    var e = new_error_with_stack(msg, "")
+    e.set_str("name", JsVal.of_str("AbortError"))
+    return e
+}
+
+fn hi_is_aborted(sig JsVal) bool {
+    if is_nullable(sig) {
+        return false
+    }
+    var ab = hi_gp(sig, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn hi_abort_reason(sig JsVal) JsVal {
+    var r = hi_gp(sig, "reason")
+    if is_nullable(r) {
+        return hi_abort_error("This operation was aborted")
+    }
+    return r
+}
+
+fn hi_hex_val(cp int) int {
+    if cp >= 48 && cp <= 57 {
+        return cp - 48
+    }
+    if cp >= 97 && cp <= 102 {
+        return cp - 87
+    }
+    if cp >= 65 && cp <= 70 {
+        return cp - 55
+    }
+    return -1
+}
+
+fn hi_hex_to_byte_array(text Str) JsVal {
+    var arr = JsVal.of_array()
+    var u = str_to_utf16(text)
+    var n = u.len()
+    var i = 0
+    while i + 1 < n {
+        var hi = hi_hex_val(u.get(i))
+        var lo = hi_hex_val(u.get(i + 1))
+        if hi < 0 || lo < 0 {
+            break
+        }
+        arr.arr_push(JsVal.of_int(hi * 16 + lo))
+        i = i + 2
+    }
+    return arr
+}
+
+fn hi_decode_utf8_bytes(bytes JsVal) Str {
+    var out = ""
+    var n = bytes.arr_len()
+    var i = 0
+    while i < n {
+        var b0 = bytes.arr_get(i).as_int()
+        if b0 < 128 {
+            out = out + char.from_codepoint(b0).to(Str)
+            i = i + 1
+        } else if b0 >= 194 && b0 <= 223 && i + 1 < n {
+            var b1 = bytes.arr_get(i + 1).as_int()
+            var cp = ((b0 - 192) * 64) + (b1 - 128)
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 2
+        } else if b0 >= 224 && b0 <= 239 && i + 2 < n {
+            var b1 = bytes.arr_get(i + 1).as_int()
+            var b2 = bytes.arr_get(i + 2).as_int()
+            var cp = ((b0 - 224) * 4096) + ((b1 - 128) * 64) + (b2 - 128)
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 3
+        } else if b0 >= 240 && b0 <= 244 && i + 3 < n {
+            var b1 = bytes.arr_get(i + 1).as_int()
+            var b2 = bytes.arr_get(i + 2).as_int()
+            var b3 = bytes.arr_get(i + 3).as_int()
+            var cp = ((b0 - 240) * 262144) + ((b1 - 128) * 4096) + ((b2 - 128) * 64) + (b3 - 128)
+            out = out + char.from_codepoint(cp).to(Str)
+            i = i + 4
+        } else {
+            out = out + char.from_codepoint(65533).to(Str)
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn hi_write_io_chunk(prefix Str, seq int, chunk Str) void {
+    var io_dir = join(host_run_dir(), "io")
+    var base = prefix + "." + seq.to(Str)
+    var _w1 = write_text(join(io_dir, base.clone() + ".data"), chunk)
+    var _w2 = write_text(join(io_dir, base + ".ready"), "1")
+}
+
+pub fn host_write_stdout(chunk Str) void {
+    var seq = _hi_out_seq
+    _hi_out_seq = _hi_out_seq + 1
+    hi_write_io_chunk("out", seq, chunk)
+}
+
+pub fn host_write_stderr(chunk Str) void {
+    var seq = _hi_err_seq
+    _hi_err_seq = _hi_err_seq + 1
+    hi_write_io_chunk("err", seq, chunk)
+}
+
+pub fn host_read_launch_json() JsVal {
+    var p = join(host_run_dir(), "launch.json")
+    if !exists(p.clone()) {
+        return JsVal.of_object()
+    }
+    return js_json_parse(read_text(p))
+}
+
+/// Synchronous durable filesystem RPC executed by the Rust host.
+pub fn host_fs_op(req JsVal) JsVal {
+    var seq = _hi_fs_seq
+    _hi_fs_seq = _hi_fs_seq + 1
+    var id = "f" + seq.to(Str)
+    var fs_dir = join(host_run_dir(), "fs")
+    var _wj = write_text(join(fs_dir.clone(), id.clone() + ".json"), js_json_stringify(req))
+    var _wr = write_text(join(fs_dir.clone(), id.clone() + ".req"), "1")
+    var res_path = join(fs_dir, id + ".res")
+    while !exists(res_path.clone()) {
+        sleep_ms(1)
+    }
+    var txt = read_text(res_path)
+    return js_json_parse(txt)
+}
+
+fn hi_close_stream(st JsVal) void {
+    var closed = hi_gp(st.share(), "closed")
+    if closed.tag() == TAG_BOOL && closed.as_bool() {
+        return
+    }
+    st.set_str("closed", JsVal.of_bool(true))
+    var http_dir = hi_gp(st.share(), "httpDir").as_str()
+    var id = hi_gp(st, "id").as_str()
+    var _wc = write_text(join(http_dir, id + ".close"), "1")
+}
+
+fn hi_settle_pending_read_err(st JsVal, err JsVal) void {
+    var rej = hi_gp(st.share(), "pendingReadReject")
+    if rej.tag() == TAG_FUNC {
+        st.set_str("pendingReadResolve", JsVal.of_undefined())
+        st.set_str("pendingReadReject", JsVal.of_undefined())
+        var _r = hi_call_1(rej, JsVal.of_undefined(), err)
+    }
+}
+
+fn hi_poll_stream_read(st JsVal) bool {
+    var res_fn = hi_gp(st.share(), "pendingReadResolve")
+    if res_fn.tag() != TAG_FUNC {
+        return false
+    }
+    var rej_fn = hi_gp(st.share(), "pendingReadReject")
+    var http_dir = hi_gp(st.share(), "httpDir").as_str()
+    var id = hi_gp(st.share(), "id").as_str()
+    var closed = hi_gp(st.share(), "closed")
+    if closed.tag() == TAG_BOOL && closed.as_bool() {
+        st.set_str("pendingReadResolve", JsVal.of_undefined())
+        st.set_str("pendingReadReject", JsVal.of_undefined())
+        var ab_err = hi_gp(st, "abortError")
+        if !is_nullable(ab_err.share()) {
+            var _rj = hi_call_1(rej_fn, JsVal.of_undefined(), ab_err)
+        } else {
+            var done_obj = JsVal.of_object()
+            done_obj.set_str("done", JsVal.of_bool(true))
+            done_obj.set_str("value", JsVal.of_undefined())
+            var _rs = hi_call_1(res_fn, JsVal.of_undefined(), done_obj)
+        }
+        return true
+    }
+    var next_idx = hi_gp(st.share(), "nextChunk").as_int()
+    var chunk_path = join(http_dir.clone(), id.clone() + "." + next_idx.to(Str) + ".chunk")
+    if exists(chunk_path.clone()) {
+        var hex_text = read_text(chunk_path).trim()
+        var bytes = hi_hex_to_byte_array(hex_text)
+        st.set_str("nextChunk", JsVal.of_int(next_idx + 1))
+        st.set_str("pendingReadResolve", JsVal.of_undefined())
+        st.set_str("pendingReadReject", JsVal.of_undefined())
+        var out = JsVal.of_object()
+        out.set_str("done", JsVal.of_bool(false))
+        out.set_str("value", bytes)
+        var _rs2 = hi_call_1(res_fn, JsVal.of_undefined(), out)
+        return true
+    }
+    var end_path = join(http_dir, id + ".end")
+    if exists(end_path.clone()) {
+        var reason = read_text(end_path).trim()
+        st.set_str("eof", JsVal.of_bool(true))
+        st.set_str("pendingReadResolve", JsVal.of_undefined())
+        st.set_str("pendingReadReject", JsVal.of_undefined())
+        if reason == "cancelled" {
+            var _rj2 = hi_call_1(rej_fn, JsVal.of_undefined(), hi_abort_error("Request cancelled"))
+            return true
+        }
+        if reason == "io" {
+            var _rj3 = hi_call_1(rej_fn, JsVal.of_undefined(), new_error_with_stack("HTTP stream I/O error", ""))
+            return true
+        }
+        var done_obj2 = JsVal.of_object()
+        done_obj2.set_str("done", JsVal.of_bool(true))
+        done_obj2.set_str("value", JsVal.of_undefined())
+        var _rs3 = hi_call_1(res_fn, JsVal.of_undefined(), done_obj2)
+        return true
+    }
+    return false
+}
+
+fn hi_build_headers(raw_headers JsVal) JsVal {
+    var lower = JsVal.of_object()
+    if !is_nullable(raw_headers.share()) && raw_headers.tag() == TAG_OBJECT {
+        var ks = raw_headers.own_enumerable_string_keys()
+        var i = 0
+        while i < ks.len() {
+            var k = ks.get(i).clone()
+            lower.set_str(hi_ascii_lower(k.clone()), hi_gp(raw_headers.share(), k))
+            i = i + 1
+        }
+    }
+    var obj = JsVal.of_object()
+    obj.set_str("get", hi_mk_cb("hdr_get", lower.share()))
+    obj.set_str("has", hi_mk_cb("hdr_has", lower))
+    return obj
+}
+
+fn hi_build_response(st JsVal, head JsVal) JsVal {
+    var ok_v = hi_gp(head.share(), "ok")
+    var is_ok = ok_v.tag() == TAG_BOOL && ok_v.as_bool()
+    var status = hi_gp(head.share(), "status")
+    var headers = hi_build_headers(hi_gp(head.share(), "headers"))
+    var err_body = hi_gp(head, "errBody")
+    st.set_str("errBody", err_body)
+
+    var reader = JsVal.of_object()
+    reader.set_str("read", hi_mk_cb("reader_read", st.share()))
+    reader.set_str("next", hi_mk_cb("reader_read", st.share()))
+    reader.set_str("releaseLock", hi_mk_cb("reader_release", st.share()))
+    reader.set_str("cancel", hi_mk_cb("reader_cancel", st.share()))
+    reader.set_str("return", hi_mk_cb("reader_cancel", st.share()))
+
+    var body = JsVal.of_object()
+    body.set_str("getReader", hi_mk_cb("body_get_reader", reader.share()))
+    body.set_prop(JsKey.sym(sym_async_iterator()), hi_mk_cb("body_get_reader", reader))
+
+    var resp = JsVal.of_object()
+    resp.set_str("ok", JsVal.of_bool(is_ok))
+    resp.set_str("status", status)
+    resp.set_str("headers", headers)
+    resp.set_str("body", body)
+    resp.set_str("text", hi_mk_cb("resp_text", st))
+    return resp
+}
+
+fn hi_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    var _t = this_arg
+    if op == "sink_stdout" {
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            host_write_stdout(args.get(0).as_str())
+        }
+        return JsVal.of_bool(true)
+    }
+    if op == "sink_stderr" {
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            host_write_stderr(args.get(0).as_str())
+        }
+        return JsVal.of_bool(true)
+    }
+    if op == "read_stdin" {
+        return promise_resolve(st)
+    }
+    if op == "stdin_is_tty" {
+        return st
+    }
+    if op == "hdr_get" {
+        if args.len() == 0 || args.get(0).tag() != TAG_STR {
+            return JsVal.of_undefined()
+        }
+        var k = hi_ascii_lower(args.get(0).as_str())
+        var v = hi_gp(st, k)
+        if v.tag() == TAG_UNDEFINED {
+            return JsVal.of_null()
+        }
+        return v
+    }
+    if op == "hdr_has" {
+        if args.len() == 0 || args.get(0).tag() != TAG_STR {
+            return JsVal.of_bool(false)
+        }
+        var k = hi_ascii_lower(args.get(0).as_str())
+        return JsVal.of_bool(hi_gp(st, k).tag() != TAG_UNDEFINED)
+    }
+    if op == "body_get_reader" {
+        return st
+    }
+    if op == "reader_release" {
+        return JsVal.of_undefined()
+    }
+    if op == "reader_cancel" {
+        hi_close_stream(st.share())
+        var done_obj = JsVal.of_object()
+        done_obj.set_str("done", JsVal.of_bool(true))
+        done_obj.set_str("value", JsVal.of_undefined())
+        return promise_resolve(done_obj)
+    }
+    if op == "reader_read" {
+        var eof_v = hi_gp(st.share(), "eof")
+        if eof_v.tag() == TAG_BOOL && eof_v.as_bool() {
+            var done_obj = JsVal.of_object()
+            done_obj.set_str("done", JsVal.of_bool(true))
+            done_obj.set_str("value", JsVal.of_undefined())
+            return promise_resolve(done_obj)
+        }
+        var def = promise_with_resolvers()
+        st.set_str("pendingReadResolve", hi_gp(def.share(), "resolve"))
+        st.set_str("pendingReadReject", hi_gp(def.share(), "reject"))
+        var _p = hi_poll_stream_read(st.share())
+        if hi_gp(st.share(), "pendingReadResolve").tag() == TAG_FUNC {
+            _hi_pending_reads.push(st)
+        }
+        return hi_gp(def, "promise")
+    }
+    if op == "resp_text" {
+        var eb = hi_gp(st.share(), "errBody")
+        if eb.tag() == TAG_STR {
+            return promise_resolve(eb)
+        }
+        var http_dir = hi_gp(st.share(), "httpDir").as_str()
+        var id = hi_gp(st.share(), "id").as_str()
+        var all_bytes = JsVal.of_array()
+        var idx = 0
+        while true {
+            var cp = join(http_dir.clone(), id.clone() + "." + idx.to(Str) + ".chunk")
+            var ep = join(http_dir.clone(), id.clone() + ".end")
+            if exists(cp.clone()) {
+                var arr = hi_hex_to_byte_array(read_text(cp).trim())
+                var ai = 0
+                while ai < arr.arr_len() {
+                    all_bytes.arr_push(arr.arr_get(ai))
+                    ai = ai + 1
+                }
+                idx = idx + 1
+                continue
+            }
+            if exists(ep) {
+                break
+            }
+            sleep_ms(1)
+        }
+        return promise_resolve(JsVal.of_str(hi_decode_utf8_bytes(all_bytes)))
+    }
+    if op == "on_fetch_abort" {
+        var reason = hi_abort_reason(hi_gp(st.share(), "signal"))
+        st.set_str("abortError", reason.share())
+        hi_close_stream(st.share())
+        var frej = hi_gp(st.share(), "fetchReject")
+        if frej.tag() == TAG_FUNC {
+            st.set_str("fetchResolve", JsVal.of_undefined())
+            st.set_str("fetchReject", JsVal.of_undefined())
+            var _rf = hi_call_1(frej, JsVal.of_undefined(), reason.share())
+        }
+        hi_settle_pending_read_err(st, reason)
+        return JsVal.of_undefined()
+    }
+    if op == "host_fetch" {
+        var url = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            url = args.get(0).as_str()
+        }
+        var init = JsVal.of_object()
+        if args.len() > 1 && args.get(1).tag() == TAG_OBJECT {
+            init = args.get(1).share()
+        }
+        var sig = hi_gp(init.share(), "signal")
+        if hi_is_aborted(sig.share()) {
+            return promise_reject(hi_abort_reason(sig))
+        }
+        if host_is_cancelled() {
+            return promise_reject(hi_abort_error("Request cancelled"))
+        }
+
+        var seq = _hi_http_seq
+        _hi_http_seq = _hi_http_seq + 1
+        var id = "h" + seq.to(Str)
+        var http_dir = join(host_run_dir(), "http")
+
+        var method = hi_gp(init.share(), "method")
+        if method.tag() != TAG_STR {
+            method = JsVal.of_str("GET")
+        }
+        var hdrs = hi_gp(init.share(), "headers")
+        if hdrs.tag() != TAG_OBJECT {
+            hdrs = JsVal.of_object()
+        }
+        var body_v = hi_gp(init.share(), "body")
+        var body_s = ""
+        if body_v.tag() == TAG_STR {
+            body_s = body_v.as_str()
+        }
+        var redir = hi_gp(init, "redirect")
+        if redir.tag() != TAG_STR {
+            redir = JsVal.of_str("follow")
+        }
+
+        var req_obj = JsVal.of_object()
+        req_obj.set_str("method", method)
+        req_obj.set_str("url", JsVal.of_str(url))
+        req_obj.set_str("headers", hdrs)
+        req_obj.set_str("body", JsVal.of_str(body_s))
+        req_obj.set_str("redirect", redir)
+        var _wj = write_text(join(http_dir.clone(), id.clone() + ".json"), js_json_stringify(req_obj))
+        var _wr = write_text(join(http_dir.clone(), id.clone() + ".req"), "1")
+
+        var def = promise_with_resolvers()
+        var fst = JsVal.of_object()
+        fst.set_str("id", JsVal.of_str(id))
+        fst.set_str("httpDir", JsVal.of_str(http_dir))
+        fst.set_str("signal", sig.share())
+        fst.set_str("closed", JsVal.of_bool(false))
+        fst.set_str("eof", JsVal.of_bool(false))
+        fst.set_str("nextChunk", JsVal.of_int(0))
+        fst.set_str("abortError", JsVal.of_undefined())
+        fst.set_str("fetchResolve", hi_gp(def.share(), "resolve"))
+        fst.set_str("fetchReject", hi_gp(def.share(), "reject"))
+        fst.set_str("pendingReadResolve", JsVal.of_undefined())
+        fst.set_str("pendingReadReject", JsVal.of_undefined())
+
+        if !is_nullable(sig.share()) {
+            var ael = hi_gp(sig.share(), "addEventListener")
+            if ael.tag() == TAG_FUNC {
+                var _al = hi_call_2(ael, sig, JsVal.of_str("abort"), hi_mk_cb("on_fetch_abort", fst.share()))
+            }
+        }
+        _hi_pending_fetches.push(fst.share())
+        _hi_active_streams.push(fst)
+        return hi_gp(def, "promise")
+    }
+    return JsVal.of_undefined()
+}
+
+type HostIpcCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return hi_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = HostIpcCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn hi_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), HostIpcCb { op: op, st: st })
+}
+
+pub fn make_stdout_sink() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("write", hi_mk_cb("sink_stdout", JsVal.of_undefined()))
+    return s
+}
+
+pub fn make_stderr_sink() JsVal {
+    var s = JsVal.of_object()
+    s.set_str("write", hi_mk_cb("sink_stderr", JsVal.of_undefined()))
+    return s
+}
+
+pub fn make_read_stdin_fn(text Str) JsVal {
+    return hi_mk_cb("read_stdin", JsVal.of_str(text))
+}
+
+pub fn make_stdin_is_tty_fn(is_tty bool) JsVal {
+    return hi_mk_cb("stdin_is_tty", JsVal.of_bool(is_tty))
+}
+
+pub fn make_host_fetch_fn() JsVal {
+    return hi_mk_cb("host_fetch", JsVal.of_undefined())
+}
+
+/// Drive one tick of host I/O polling, cancel propagation, virtual timer clock,
+/// and microtask draining. Returns true if any work progressed on this tick.
+pub fn host_pump_once() bool {
+    var progressed = false
+
+    // 1. Advance virtual timeout clock by real wall-clock delta.
+    var cur_ms = now_ms()
+    var delta = cur_ms - _hi_last_ms
+    if delta > 0i64 {
+        _hi_last_ms = cur_ms
+        timeout_advance_ms(delta.to(f64))
+    }
+
+    // 2. Propagate Ctrl-C / cancel-file cancellation to all active HTTP streams.
+    if !_hi_cancelled_seen && host_is_cancelled() {
+        _hi_cancelled_seen = true
+        progressed = true
+        var i = 0
+        while i < _hi_active_streams.len() {
+            var ast = _hi_active_streams.get(i).share()
+            var ab_err = hi_abort_error("Request cancelled")
+            ast.set_str("abortError", ab_err.share())
+            hi_close_stream(ast.share())
+            var frej = hi_gp(ast.share(), "fetchReject")
+            if frej.tag() == TAG_FUNC {
+                ast.set_str("fetchResolve", JsVal.of_undefined())
+                ast.set_str("fetchReject", JsVal.of_undefined())
+                var _r = hi_call_1(frej, JsVal.of_undefined(), ab_err.share())
+            }
+            hi_settle_pending_read_err(ast, ab_err)
+            i = i + 1
+        }
+    }
+
+    // 3. Poll pending fetch head files.
+    var next_fetches = List<JsVal>.new()
+    var fi = 0
+    while fi < _hi_pending_fetches.len() {
+        var fst = _hi_pending_fetches.get(fi).share()
+        var res_fn = hi_gp(fst.share(), "fetchResolve")
+        if res_fn.tag() != TAG_FUNC {
+            fi = fi + 1
+            continue
+        }
+        var rej_fn = hi_gp(fst.share(), "fetchReject")
+        var http_dir = hi_gp(fst.share(), "httpDir").as_str()
+        var id = hi_gp(fst.share(), "id").as_str()
+        var head_path = join(http_dir, id + ".head")
+        if exists(head_path.clone()) {
+            var head = js_json_parse(read_text(head_path))
+            fst.set_str("fetchResolve", JsVal.of_undefined())
+            fst.set_str("fetchReject", JsVal.of_undefined())
+            var net_err = hi_gp(head.share(), "networkError")
+            if net_err.tag() == TAG_STR {
+                var _rj = hi_call_1(rej_fn, JsVal.of_undefined(), new_error_with_stack(net_err.as_str(), ""))
+            } else {
+                var resp = hi_build_response(fst, head)
+                var _rs = hi_call_1(res_fn, JsVal.of_undefined(), resp)
+            }
+            progressed = true
+        } else {
+            next_fetches.push(fst)
+        }
+        fi = fi + 1
+    }
+    _hi_pending_fetches = next_fetches
+
+    // 4. Poll pending stream chunk reads.
+    var next_reads = List<JsVal>.new()
+    var ri = 0
+    while ri < _hi_pending_reads.len() {
+        var rst = _hi_pending_reads.get(ri).share()
+        if hi_poll_stream_read(rst.share()) {
+            progressed = true
+        } else if hi_gp(rst.share(), "pendingReadResolve").tag() == TAG_FUNC {
+            next_reads.push(rst)
+        }
+        ri = ri + 1
+    }
+    _hi_pending_reads = next_reads
+
+    // 5. Drain JS microtask queue.
+    drain_microtasks()
+    return progressed
+}
