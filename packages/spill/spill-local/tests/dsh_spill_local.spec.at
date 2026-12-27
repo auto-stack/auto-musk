@@ -1,0 +1,430 @@
+// Auto behavioral spec for PLAN-147 (`@deepseek-ai/dsh-spill-local`, 3/3 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use schemastery.index.js_json_stringify
+use dsh_spill_local.index.DEFAULT_ROOT_PREFIX
+use dsh_spill_local.index.MS_PER_DAY
+use dsh_spill_local.index.create_local_spill_store
+use dsh_spill_local.index.discover_default_roots
+use dsh_spill_local.index.encode_segment
+use dsh_spill_local.index.gather_sweep_roots
+use dsh_spill_local.index.is_errno
+use dsh_spill_local.index.save_text_file
+use dsh_spill_local.index.session_dir
+use dsh_spill_local.index.sl_vfs_exists
+use dsh_spill_local.index.sl_vfs_join
+use dsh_spill_local.index.sl_vfs_mkdir
+use dsh_spill_local.index.sl_vfs_now_ms
+use dsh_spill_local.index.sl_vfs_read_file
+use dsh_spill_local.index.sl_vfs_reset
+use dsh_spill_local.index.sl_vfs_set_now_ms
+use dsh_spill_local.index.sl_vfs_symlink
+use dsh_spill_local.index.sl_vfs_write_file
+use dsh_spill_local.index.sweep_spill_roots
+
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn str_or_empty(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn basename_of(p Str) Str {
+    var last = -1
+    var i = 0
+    while i < p.len() {
+        if p.slice(i, i + 1).to(Str) == "/" { last = i }
+        i = i + 1
+    }
+    if last < 0 { return p }
+    return p.slice(last + 1, p.len()).to(Str)
+}
+
+fn dirname_of(p Str) Str {
+    var last = -1
+    var i = 0
+    while i < p.len() {
+        if p.slice(i, i + 1).to(Str) == "/" { last = i }
+        i = i + 1
+    }
+    if last < 0 { return "." }
+    if last == 0 { return "/" }
+    return p.slice(0, last).to(Str)
+}
+
+fn is_lower_hex(cp int) bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 97 && cp <= 102)
+}
+
+fn matches_session_shape(name Str) bool {
+    if name.len() != 20 { return false }
+    if name.slice(0, 8).to(Str) != "session-" { return false }
+    var i = 8
+    while i < 20 {
+        if !is_lower_hex(name.char_at(i).to_codepoint()) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn matches_leaf_r_txt(name Str) bool {
+    if name.len() != 18 { return false }
+    var i = 0
+    while i < 12 {
+        if !is_lower_hex(name.char_at(i).to_codepoint()) { return false }
+        i = i + 1
+    }
+    return name.slice(12, 18).to(Str) == "-r.txt"
+}
+
+fn str_contains(s Str, needle Str) bool {
+    var n = s.len()
+    var m = needle.len()
+    if m == 0 { return true }
+    if m > n { return false }
+    var i = 0
+    while i <= n - m {
+        if s.slice(i, i + m).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_ok" {
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "push_warn" {
+        st.arr_push(sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    var _t = promise_then(p, mk_cb("on_ok", box.share()), JsVal.of_undefined())
+    drain_microtasks()
+    return gp(box, "val")
+}
+
+fn case_1() void {
+    var cid = "case_1_encode_segment_and_session_dir"
+    var f1 = JsVal.of_object()
+    f1.set_str("prefix", JsVal.of_str(DEFAULT_ROOT_PREFIX))
+    f1.set_str("plain", JsVal.of_str(encode_segment("web_fetch.txt")))
+    f1.set_str("safe", JsVal.of_str(encode_segment("a-B_9.z")))
+    f1.set_str("traversal", JsVal.of_str(encode_segment("../etc/passwd")))
+    f1.set_str("slash", JsVal.of_str(encode_segment("a/b")))
+    f1.set_str("tilde", JsVal.of_str(encode_segment("~")))
+    f1.set_str("dot", JsVal.of_str(encode_segment(".")))
+    f1.set_str("dotdot", JsVal.of_str(encode_segment("..")))
+    f1.set_str("empty", JsVal.of_str(encode_segment("")))
+    emit_trace(cid, 1, "encode_segments", f1)
+
+    var d1 = session_dir("/spill", "sess-1")
+    var d1b = session_dir("/spill", "sess-1")
+    var d2 = session_dir("/spill", "sess-2")
+    var b1 = basename_of(d1.clone())
+    var f2 = JsVal.of_object()
+    f2.set_str("stable", JsVal.of_bool(d1 == d1b))
+    f2.set_str("distinct", JsVal.of_bool(d1 != d2))
+    f2.set_str("matchesShape", JsVal.of_bool(matches_session_shape(b1.clone())))
+    f2.set_str("base1", JsVal.of_str(b1))
+    f2.set_str("base2", JsVal.of_str(basename_of(d2)))
+    emit_trace(cid, 2, "session_dirs", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_save_text_and_is_errno"
+    sl_vfs_reset()
+    var err_ok = new_error_with_stack("nope", "Error: nope")
+    err_ok.set_str("code", JsVal.of_str("ENOENT"))
+    var err_diff = new_error_with_stack("nope", "Error: nope")
+    err_diff.set_str("code", JsVal.of_str("EEXIST"))
+    var non_err = JsVal.of_object(); non_err.set_str("code", JsVal.of_str("ENOENT"))
+    var f1 = JsVal.of_object()
+    f1.set_str("match", JsVal.of_bool(is_errno(err_ok, "ENOENT")))
+    f1.set_str("mismatch", JsVal.of_bool(is_errno(err_diff, "ENOENT")))
+    f1.set_str("nonError", JsVal.of_bool(is_errno(non_err, "ENOENT")))
+    emit_trace(cid, 1, "is_errno", f1)
+
+    var root = "/tmp/dsh147-c2"
+    sl_vfs_mkdir(root.clone(), true, 448, 1000)
+    var o1 = JsVal.of_object()
+    o1.set_str("root", JsVal.of_str(root.clone()))
+    o1.set_str("sessionId", JsVal.of_str("sess-1"))
+    o1.set_str("suggestedName", JsVal.of_str("r.txt"))
+    o1.set_str("content", JsVal.of_str("héllo"))
+    var saved = await_p(save_text_file(o1))
+    var sp = str_or_empty(gp(saved.share(), "path"))
+
+    var o2 = JsVal.of_object()
+    o2.set_str("root", JsVal.of_str(root.clone()))
+    o2.set_str("sessionId", JsVal.of_str("sess-1"))
+    o2.set_str("suggestedName", JsVal.of_str("../../evil"))
+    o2.set_str("content", JsVal.of_str("x"))
+    var saved_t = await_p(save_text_file(o2))
+    var tp = str_or_empty(gp(saved_t, "path"))
+
+    var exp_dir = session_dir(root, "sess-1")
+    var tb = basename_of(tp.clone())
+    var f2 = JsVal.of_object()
+    f2.set_str("content", JsVal.of_str(sl_vfs_read_file(sp.clone())))
+    f2.set_str("bytes", gp(saved, "bytes"))
+    f2.set_str("sameDir", JsVal.of_bool(dirname_of(sp.clone()) == exp_dir))
+    f2.set_str("leafShapeOk", JsVal.of_bool(matches_leaf_r_txt(basename_of(sp))))
+    f2.set_str("travSameDir", JsVal.of_bool(dirname_of(tp.clone()) == exp_dir))
+    f2.set_str("travNoSlashDotDot", JsVal.of_bool(!str_contains(tp, "/..")))
+    f2.set_str("travSuffix", JsVal.of_str(tb.slice(13, tb.len()).to(Str)))
+    emit_trace(cid, 2, "save_text", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_sweep_expiration_and_boundaries"
+    sl_vfs_reset()
+    var now = sl_vfs_now_ms()
+    var cutoff = now - 30.0d * MS_PER_DAY
+    var root = "/tmp/dsh147-c3"
+    var s_dir = session_dir(root.clone(), "alpha")
+    var e_dir = session_dir(root.clone(), "empty-old")
+    var b_dir = sl_vfs_join(root.clone(), "session-backup")
+    sl_vfs_mkdir(s_dir.clone(), true, 448, 1000)
+    sl_vfs_mkdir(e_dir.clone(), true, 448, 1000)
+    sl_vfs_mkdir(b_dir.clone(), true, 448, 1000)
+
+    var old_f = sl_vfs_join(s_dir.clone(), "old.txt")
+    var bnd_f = sl_vfs_join(s_dir.clone(), "boundary.txt")
+    var fr_f = sl_vfs_join(s_dir.clone(), "fresh.txt")
+    var eo_f = sl_vfs_join(e_dir.clone(), "gone.txt")
+    var bk_f = sl_vfs_join(b_dir.clone(), "keep.txt")
+
+    sl_vfs_write_file(old_f.clone(), "old", 384, now - 40.0d * MS_PER_DAY, 1000)
+    sl_vfs_write_file(bnd_f.clone(), "boundary", 384, cutoff, 1000)
+    sl_vfs_write_file(fr_f.clone(), "fresh", 384, now - MS_PER_DAY, 1000)
+    sl_vfs_write_file(eo_f.clone(), "gone", 384, now - 40.0d * MS_PER_DAY, 1000)
+    sl_vfs_write_file(bk_f.clone(), "keep", 384, now - 40.0d * MS_PER_DAY, 1000)
+
+    var warns = JsVal.of_array()
+    var r_entry = JsVal.of_object(); r_entry.set_str("path", JsVal.of_str(root.clone())); r_entry.set_str("pruneWhenEmpty", JsVal.of_bool(true))
+    var r_list = JsVal.of_array(); r_list.arr_push(r_entry)
+    var opts = JsVal.of_object()
+    opts.set_str("roots", r_list)
+    opts.set_str("cutoffMs", JsVal.of_float(cutoff))
+    opts.set_str("warn", mk_cb("push_warn", warns.share()))
+    var _sw = await_p(sweep_spill_roots(opts))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("oldExists", JsVal.of_bool(sl_vfs_exists(old_f)))
+    f1.set_str("boundaryExists", JsVal.of_bool(sl_vfs_exists(bnd_f)))
+    f1.set_str("freshExists", JsVal.of_bool(sl_vfs_exists(fr_f)))
+    f1.set_str("emptyOldFileExists", JsVal.of_bool(sl_vfs_exists(eo_f)))
+    f1.set_str("backupFileExists", JsVal.of_bool(sl_vfs_exists(bk_f)))
+    f1.set_str("warnCount", JsVal.of_int(warns.arr_len()))
+    emit_trace(cid, 1, "sweep_files", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("sDirExists", JsVal.of_bool(sl_vfs_exists(s_dir)))
+    f2.set_str("emptyDirExists", JsVal.of_bool(sl_vfs_exists(e_dir)))
+    f2.set_str("backupDirExists", JsVal.of_bool(sl_vfs_exists(b_dir)))
+    f2.set_str("rootExists", JsVal.of_bool(sl_vfs_exists(root)))
+    emit_trace(cid, 2, "sweep_dirs", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_discover_and_prune_empty_roots"
+    sl_vfs_reset()
+    var now = sl_vfs_now_ms()
+    var base = "/tmp/dsh147-c4"
+    var valid = sl_vfs_join(base.clone(), "dsh-spill-abc123")
+    var bad_shape = sl_vfs_join(base.clone(), "dsh-spill-test-extra")
+    var bad_char = sl_vfs_join(base.clone(), "dsh-spill-ab_123")
+    var sym = sl_vfs_join(base.clone(), "dsh-spill-sym123")
+    sl_vfs_mkdir(valid.clone(), true, 448, 1000)
+    sl_vfs_mkdir(bad_shape.clone(), true, 448, 1000)
+    sl_vfs_mkdir(bad_char.clone(), true, 448, 1000)
+    sl_vfs_symlink(valid.clone(), sym)
+
+    var s_dir = session_dir(valid.clone(), "stale")
+    sl_vfs_mkdir(s_dir.clone(), true, 448, 1000)
+    sl_vfs_write_file(sl_vfs_join(s_dir, "old.txt"), "old", 384, now - 40.0d * MS_PER_DAY, 1000)
+
+    var warns = JsVal.of_array()
+    var wcb = mk_cb("push_warn", warns.share())
+    var found = await_p(discover_default_roots(wcb.share(), base.clone()))
+    var gathered = await_p(gather_sweep_roots(valid.clone(), wcb.share(), base))
+    var fnames = JsVal.of_array()
+    var i = 0
+    while i < found.arr_len() {
+        fnames.arr_push(JsVal.of_str(basename_of(str_or_empty(found.arr_get(i)))))
+        i = i + 1
+    }
+    var g0_prune = false
+    if gathered.arr_len() > 0 {
+        var pv = gp(gathered.arr_get(0), "pruneWhenEmpty")
+        g0_prune = pv.tag() == TAG_BOOL && !pv.as_bool()
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("foundCount", JsVal.of_int(found.arr_len()))
+    f1.set_str("foundNames", fnames)
+    f1.set_str("gatheredCount", JsVal.of_int(gathered.arr_len()))
+    f1.set_str("activeOverridesPrune", JsVal.of_bool(g0_prune))
+    emit_trace(cid, 1, "discover_and_gather", f1)
+
+    var rlist = JsVal.of_array()
+    var ri = 0
+    while ri < found.arr_len() {
+        var re = JsVal.of_object(); re.set_str("path", found.arr_get(ri)); re.set_str("pruneWhenEmpty", JsVal.of_bool(true))
+        rlist.arr_push(re)
+        ri = ri + 1
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("roots", rlist)
+    opts.set_str("cutoffMs", JsVal.of_float(now - 30.0d * MS_PER_DAY))
+    opts.set_str("warn", wcb)
+    var _sw = await_p(sweep_spill_roots(opts))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("validExists", JsVal.of_bool(sl_vfs_exists(valid)))
+    f2.set_str("badShapeExists", JsVal.of_bool(sl_vfs_exists(bad_shape)))
+    f2.set_str("badCharExists", JsVal.of_bool(sl_vfs_exists(bad_char)))
+    f2.set_str("warnCount", JsVal.of_int(warns.arr_len()))
+    emit_trace(cid, 2, "pruned_prior_default", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_5() void {
+    var cid = "case_5_local_spill_store_lifecycle"
+    sl_vfs_reset()
+    var now = sl_vfs_now_ms()
+    var root = "/tmp/dsh147-c5"
+    var base = "/tmp/dsh147-c5b"
+    sl_vfs_mkdir(root.clone(), true, 448, 1000)
+    sl_vfs_mkdir(base.clone(), true, 448, 1000)
+
+    var old_dir = session_dir(root.clone(), "old-s")
+    var fr_dir = session_dir(root.clone(), "fresh-s")
+    sl_vfs_mkdir(old_dir.clone(), true, 448, 1000)
+    sl_vfs_mkdir(fr_dir.clone(), true, 448, 1000)
+    var old_f = sl_vfs_join(old_dir.clone(), "old.txt")
+    var fr_f = sl_vfs_join(fr_dir.clone(), "fresh.txt")
+    sl_vfs_write_file(old_f.clone(), "old", 384, now - 40.0d * MS_PER_DAY, 1000)
+    sl_vfs_write_file(fr_f.clone(), "fresh", 384, now - MS_PER_DAY, 1000)
+
+    var ctx = Context.new().js_val
+    var cfg = JsVal.of_object()
+    cfg.set_str("root", JsVal.of_str(root.clone()))
+    cfg.set_str("cleanupPeriodDays", JsVal.of_int(30))
+    var store = create_local_spill_store(ctx.share(), cfg, base)
+    drain_microtasks()
+
+    var owner = JsVal.of_object(); owner.set_str("sessionId", JsVal.of_str("sess-live"))
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("tool"))
+    src.set_str("toolName", JsVal.of_str("grep"))
+    src.set_str("callId", JsVal.of_str("c1"))
+    src.set_str("label", JsVal.of_str("result"))
+    var inp = JsVal.of_object()
+    inp.set_str("owner", owner)
+    inp.set_str("source", src)
+    inp.set_str("suggestedName", JsVal.of_str("grep.txt"))
+    inp.set_str("content", JsVal.of_str("hello world"))
+    var ref = await_p(call_1(gp(store.share(), "saveText"), store.share(), inp))
+    var loc = str_or_empty(gp(ref.share(), "locator"))
+    var f1 = JsVal.of_object()
+    f1.set_str("bytes", gp(ref.share(), "bytes"))
+    f1.set_str("retrievalHint", gp(ref, "retrievalHint"))
+    f1.set_str("locatorExists", JsVal.of_bool(sl_vfs_exists(loc.clone())))
+    f1.set_str("locatorContent", JsVal.of_str(sl_vfs_read_file(loc)))
+    f1.set_str("configDays", gp(gp(store, "config"), "cleanupPeriodDays"))
+    emit_trace(cid, 1, "store_save", f1)
+
+    var fiber = gp(ctx, "fiber")
+    var _dp = await_p(call_0(gp(fiber.share(), "dispose"), fiber))
+    var f2 = JsVal.of_object()
+    f2.set_str("oldExists", JsVal.of_bool(sl_vfs_exists(old_f)))
+    f2.set_str("oldDirExists", JsVal.of_bool(sl_vfs_exists(old_dir)))
+    f2.set_str("freshExists", JsVal.of_bool(sl_vfs_exists(fr_f)))
+    f2.set_str("rootExists", JsVal.of_bool(sl_vfs_exists(root)))
+    emit_trace(cid, 2, "store_dispose_cleanup", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    case_5()
+    print("ALL_SPEC_PASS|5")
+    return 0
+}

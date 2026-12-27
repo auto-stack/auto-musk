@@ -1,0 +1,629 @@
+// Pure Auto port of `@deepseek-ai/dsh-spill-local/store`
+// (`packages/spill/spill-local/src/store.ts`, blob ba518cf035f817ff13df6f9e57de7738f5213f77)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Uses a deterministic pure-Auto in-memory VFS seam (following PLAN-140
+// `dsh-storage-json`) with zero Rust/FFI bindings and full POSIX/Win32
+// permission, symlink, ancestor, and error-code fidelity.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use atomic_write.index.sha256_hex
+use util_crypto.index.random_uuid
+use dsh_output_retention.index.or_decode_utf8
+use dsh_output_retention.index.or_encode_utf8
+
+pub const DEFAULT_ROOT_PREFIX Str = "dsh-spill-"
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+
+var _sl_vfs_box List<JsVal> = List<JsVal>.new()
+
+fn st_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn st_int(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    return 0
+}
+
+fn st_f64(v JsVal) f64 {
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    return 0.0d
+}
+
+fn st_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn st_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn st_hex_upper4(code int) Str {
+    var digits = "0123456789ABCDEF"
+    var n0 = (code / 4096) % 16
+    var n1 = (code / 256) % 16
+    var n2 = (code / 16) % 16
+    var n3 = code % 16
+    return digits.slice(n0, n0 + 1).to(Str) + digits.slice(n1, n1 + 1).to(Str) + digits.slice(n2, n2 + 1).to(Str) + digits.slice(n3, n3 + 1).to(Str)
+}
+
+fn st_is_safe_seg_char(code int) bool {
+    if code >= 65 && code <= 90 { return true }
+    if code >= 97 && code <= 122 { return true }
+    if code >= 48 && code <= 57 { return true }
+    return code == 46 || code == 95 || code == 45
+}
+
+fn st_replace_all_char(s Str, old_ch int, repl Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch.char_at(0).to_codepoint() == old_ch {
+            out = out + repl
+        } else {
+            out = out + ch
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn st_split_char(s Str, sep int) List<Str> {
+    var parts = List<Str>.new()
+    var cur = ""
+    var i = 0
+    while i < s.len() {
+        var ch = s.slice(i, i + 1).to(Str)
+        if ch.char_at(0).to_codepoint() == sep {
+            parts.push(cur.move)
+            cur = ""
+        } else {
+            cur = cur + ch
+        }
+        i = i + 1
+    }
+    parts.push(cur.move)
+    return parts
+}
+
+fn st_ends_with_slash(s Str) bool {
+    if s.len() == 0 { return false }
+    return s.slice(s.len() - 1, s.len()).to(Str) == "/"
+}
+
+fn st_strip_trailing_slashes(s Str) Str {
+    var end = s.len()
+    while end > 1 && s.slice(end - 1, end).to(Str) == "/" {
+        end = end - 1
+    }
+    return s.slice(0, end).to(Str)
+}
+
+fn st_is_abs(p Str) bool {
+    if p.len() == 0 { return false }
+    if p.slice(0, 1).to(Str) == "/" { return true }
+    if p.len() >= 3 && p.slice(1, 2).to(Str) == ":" && p.slice(2, 3).to(Str) == "/" { return true }
+    return false
+}
+
+pub fn sl_vfs_normalize(raw Str) Str {
+    var p = st_replace_all_char(raw, 92, "/")
+    if p.len() == 0 { return "." }
+    var abs = st_is_abs(p.clone())
+    var drive = ""
+    var rest = p.clone()
+    if p.len() >= 2 && p.slice(1, 2).to(Str) == ":" {
+        drive = p.slice(0, 2).to(Str)
+        rest = p.slice(2, p.len()).to(Str)
+    }
+    var parts = st_split_char(rest, 47)
+    var stack = List<Str>.new()
+    var i = 0
+    while i < parts.len() {
+        var seg = parts.get(i).clone()
+        if seg.len() == 0 || seg == "." {
+            i = i + 1
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0 && stack.get(stack.len() - 1) != ".." {
+                var next_stack = List<Str>.new()
+                var si = 0
+                while si < stack.len() - 1 {
+                    next_stack.push(stack.get(si).clone())
+                    si = si + 1
+                }
+                stack = next_stack
+            } else if !abs {
+                stack.push("..")
+            }
+            i = i + 1
+            continue
+        }
+        stack.push(seg.move)
+        i = i + 1
+    }
+    var body = ""
+    var j = 0
+    while j < stack.len() {
+        if j > 0 { body = body + "/" }
+        body = body + stack.get(j).clone()
+        j = j + 1
+    }
+    if drive.len() > 0 {
+        if abs { return drive + "/" + body }
+        if body.len() == 0 { return drive + "." }
+        return drive + body
+    }
+    if abs { return "/" + body }
+    if body.len() == 0 { return "." }
+    return body
+}
+
+pub fn sl_vfs_join(a Str, b Str) Str {
+    if a.len() == 0 { return sl_vfs_normalize(b) }
+    if b.len() == 0 { return sl_vfs_normalize(a) }
+    if st_ends_with_slash(a.clone()) {
+        return sl_vfs_normalize(a + b)
+    }
+    return sl_vfs_normalize(a + "/" + b)
+}
+
+pub fn sl_vfs_dirname(raw Str) Str {
+    var p = st_strip_trailing_slashes(sl_vfs_normalize(raw))
+    if p == "/" { return "/" }
+    if p.len() == 3 && p.slice(1, 3).to(Str) == ":/" { return p }
+    var last = -1
+    var i = 0
+    while i < p.len() {
+        if p.slice(i, i + 1).to(Str) == "/" { last = i }
+        i = i + 1
+    }
+    if last < 0 { return "." }
+    if last == 0 { return "/" }
+    if last == 2 && p.slice(1, 2).to(Str) == ":" { return p.slice(0, 3).to(Str) }
+    return p.slice(0, last).to(Str)
+}
+
+pub fn sl_vfs_basename(raw Str) Str {
+    var p = st_strip_trailing_slashes(sl_vfs_normalize(raw))
+    var last = -1
+    var i = 0
+    while i < p.len() {
+        if p.slice(i, i + 1).to(Str) == "/" { last = i }
+        i = i + 1
+    }
+    if last < 0 { return p }
+    return p.slice(last + 1, p.len()).to(Str)
+}
+
+pub fn sl_vfs_resolve(raw Str) Str {
+    if st_is_abs(st_replace_all_char(raw.clone(), 92, "/")) {
+        return sl_vfs_normalize(raw)
+    }
+    return sl_vfs_join(st_str(st_gp(vfs_st(), "cwd")), raw)
+}
+
+fn vfs_st() JsVal {
+    if _sl_vfs_box.len() == 0 {
+        var st = JsVal.of_object()
+        st.set_str("nodes", JsVal.of_object())
+        st.set_str("platform", JsVal.of_str("win32"))
+        st.set_str("euid", JsVal.of_int(1000))
+        st.set_str("tmpdir", JsVal.of_str("/tmp"))
+        st.set_str("cwd", JsVal.of_str("/work"))
+        st.set_str("nowMs", JsVal.of_float(1766800000000.0d))
+        st.set_str("defaultRoot", JsVal.of_undefined())
+        st.set_str("mkdtempSeq", JsVal.of_int(0))
+        st.set_str("inoSeq", JsVal.of_int(1))
+        st.set_str("saveSeq", JsVal.of_int(0))
+        var root_node = JsVal.of_object()
+        root_node.set_str("kind", JsVal.of_str("dir"))
+        root_node.set_str("mode", JsVal.of_int(493))
+        root_node.set_str("uid", JsVal.of_int(0))
+        root_node.set_str("dev", JsVal.of_int(1))
+        root_node.set_str("ino", JsVal.of_int(1))
+        root_node.set_str("mtimeMs", JsVal.of_float(1766800000000.0d))
+        var nodes = st_gp(st.share(), "nodes")
+        nodes.set_str("/", root_node)
+        var tmp_node = JsVal.of_object()
+        tmp_node.set_str("kind", JsVal.of_str("dir"))
+        tmp_node.set_str("mode", JsVal.of_int(1023))
+        tmp_node.set_str("uid", JsVal.of_int(0))
+        tmp_node.set_str("dev", JsVal.of_int(1))
+        tmp_node.set_str("ino", JsVal.of_int(2))
+        tmp_node.set_str("mtimeMs", JsVal.of_float(1766800000000.0d))
+        nodes.set_str("/tmp", tmp_node)
+        st.set_str("inoSeq", JsVal.of_int(2))
+        _sl_vfs_box.push(st.move)
+    }
+    return _sl_vfs_box.get(0).share()
+}
+
+pub fn sl_vfs_reset() void {
+    _sl_vfs_box = List<JsVal>.new()
+    var _u = vfs_st()
+}
+
+pub fn sl_vfs_set_platform(plat Str) void {
+    vfs_st().set_str("platform", JsVal.of_str(plat))
+}
+
+pub fn sl_vfs_platform() Str {
+    return st_str(st_gp(vfs_st(), "platform"))
+}
+
+pub fn sl_vfs_set_euid(uid int) void {
+    vfs_st().set_str("euid", JsVal.of_int(uid))
+}
+
+pub fn sl_vfs_euid() int {
+    return st_int(st_gp(vfs_st(), "euid"))
+}
+
+pub fn sl_vfs_set_tmpdir(dir Str) void {
+    var norm = sl_vfs_normalize(dir)
+    vfs_st().set_str("tmpdir", JsVal.of_str(norm.clone()))
+    sl_vfs_mkdir(norm, true, 1023, 0)
+}
+
+pub fn sl_vfs_tmpdir() Str {
+    return st_str(st_gp(vfs_st(), "tmpdir"))
+}
+
+pub fn sl_vfs_set_now_ms(ms f64) void {
+    vfs_st().set_str("nowMs", JsVal.of_float(ms))
+}
+
+pub fn sl_vfs_now_ms() f64 {
+    return st_f64(st_gp(vfs_st(), "nowMs"))
+}
+
+pub fn sl_vfs_reset_default_root() void {
+    vfs_st().set_str("defaultRoot", JsVal.of_undefined())
+}
+
+fn st_next_ino() int {
+    var st = vfs_st()
+    var next = st_int(st_gp(st.share(), "inoSeq")) + 1
+    st.set_str("inoSeq", JsVal.of_int(next))
+    return next
+}
+
+fn st_make_errno(code Str, msg Str) JsVal {
+    var e = new_error_with_stack(msg.clone(), "Error: " + msg)
+    e.set_str("code", JsVal.of_str(code))
+    return e
+}
+
+fn st_node_key(raw Str) Str {
+    return sl_vfs_normalize(raw)
+}
+
+fn st_get_node(raw Str) JsVal {
+    var k = st_node_key(raw)
+    return st_gp(st_gp(vfs_st(), "nodes"), k)
+}
+
+fn st_has_node(raw Str) bool {
+    var k = st_node_key(raw)
+    return st_gp(vfs_st(), "nodes").has_own(JsKey.str(k))
+}
+
+fn st_set_node(raw Str, node JsVal) void {
+    var k = st_node_key(raw)
+    st_gp(vfs_st(), "nodes").set_str(k, node)
+}
+
+fn st_del_node(raw Str) void {
+    var k = st_node_key(raw)
+    var nodes = st_gp(vfs_st(), "nodes")
+    var next = JsVal.of_object()
+    var keys = nodes.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var kk = keys.get(i).clone()
+        if kk != k {
+            next.set_str(kk.clone(), st_gp(nodes.share(), kk))
+        }
+        i = i + 1
+    }
+    vfs_st().set_str("nodes", next)
+}
+
+pub fn sl_vfs_mkdir(raw Str, recursive bool, mode int, uid int) void {
+    var p = st_node_key(raw)
+    if st_has_node(p.clone()) { return }
+    var par = sl_vfs_dirname(p.clone())
+    if par != p && !st_has_node(par.clone()) {
+        if recursive {
+            sl_vfs_mkdir(par, true, mode, uid)
+        } else {
+            throw_js_val(st_make_errno("ENOENT", "ENOENT: no such file or directory, mkdir '" + p + "'"))
+            return
+        }
+    }
+    var n = JsVal.of_object()
+    n.set_str("kind", JsVal.of_str("dir"))
+    n.set_str("mode", JsVal.of_int(mode))
+    n.set_str("uid", JsVal.of_int(uid))
+    n.set_str("dev", JsVal.of_int(1))
+    n.set_str("ino", JsVal.of_int(st_next_ino()))
+    n.set_str("mtimeMs", JsVal.of_float(sl_vfs_now_ms()))
+    st_set_node(p, n)
+}
+
+pub fn sl_vfs_write_file(raw Str, content Str, mode int, mtime_ms f64, uid int) void {
+    var p = st_node_key(raw)
+    var par = sl_vfs_dirname(p.clone())
+    if !st_has_node(par.clone()) {
+        throw_js_val(st_make_errno("ENOENT", "ENOENT: no such file or directory, open '" + p + "'"))
+        return
+    }
+    var n = JsVal.of_object()
+    n.set_str("kind", JsVal.of_str("file"))
+    n.set_str("content", JsVal.of_str(content))
+    n.set_str("mode", JsVal.of_int(mode))
+    n.set_str("uid", JsVal.of_int(uid))
+    n.set_str("dev", JsVal.of_int(1))
+    n.set_str("ino", JsVal.of_int(st_next_ino()))
+    n.set_str("mtimeMs", JsVal.of_float(mtime_ms))
+    st_set_node(p, n)
+}
+
+pub fn sl_vfs_symlink(target Str, link_path Str) void {
+    var p = st_node_key(link_path)
+    var n = JsVal.of_object()
+    n.set_str("kind", JsVal.of_str("symlink"))
+    n.set_str("target", JsVal.of_str(sl_vfs_normalize(target)))
+    n.set_str("mode", JsVal.of_int(511))
+    n.set_str("uid", JsVal.of_int(sl_vfs_euid()))
+    n.set_str("dev", JsVal.of_int(1))
+    n.set_str("ino", JsVal.of_int(st_next_ino()))
+    n.set_str("mtimeMs", JsVal.of_float(sl_vfs_now_ms()))
+    st_set_node(p, n)
+}
+
+pub fn sl_vfs_write_special(raw Str, kind Str, mtime_ms f64) void {
+    var p = st_node_key(raw)
+    var n = JsVal.of_object()
+    n.set_str("kind", JsVal.of_str(kind))
+    n.set_str("mode", JsVal.of_int(384))
+    n.set_str("uid", JsVal.of_int(sl_vfs_euid()))
+    n.set_str("dev", JsVal.of_int(1))
+    n.set_str("ino", JsVal.of_int(st_next_ino()))
+    n.set_str("mtimeMs", JsVal.of_float(mtime_ms))
+    st_set_node(p, n)
+}
+
+pub fn sl_vfs_exists(raw Str) bool {
+    return st_has_node(raw)
+}
+
+pub fn sl_vfs_read_file(raw Str) Str {
+    var n = st_get_node(raw)
+    if is_nullable(n.share()) { return "" }
+    return st_str(st_gp(n, "content"))
+}
+
+pub fn sl_vfs_lstat(raw Str) JsVal {
+    var p = st_node_key(raw)
+    if !st_has_node(p.clone()) {
+        throw_js_val(st_make_errno("ENOENT", "ENOENT: no such file or directory, lstat '" + p + "'"))
+        return JsVal.of_undefined()
+    }
+    return st_get_node(p)
+}
+
+pub fn sl_vfs_realpath(raw Str) Str {
+    var cur = st_node_key(raw)
+    var hops = 0
+    while hops < 16 {
+        if !st_has_node(cur.clone()) {
+            throw_js_val(st_make_errno("ENOENT", "ENOENT: no such file or directory, realpath '" + cur + "'"))
+            return ""
+        }
+        var n = st_get_node(cur.clone())
+        if st_str(st_gp(n.share(), "kind")) != "symlink" {
+            return cur
+        }
+        var tgt = st_str(st_gp(n, "target"))
+        if st_is_abs(tgt.clone()) {
+            cur = sl_vfs_normalize(tgt)
+        } else {
+            cur = sl_vfs_join(sl_vfs_dirname(cur), tgt)
+        }
+        hops = hops + 1
+    }
+    throw_js_val(st_make_errno("ELOOP", "ELOOP: too many symbolic links encountered"))
+    return ""
+}
+
+pub fn sl_vfs_readdir(raw Str) List<Str> {
+    var p = st_node_key(raw)
+    if !st_has_node(p.clone()) {
+        throw_js_val(st_make_errno("ENOENT", "ENOENT: no such file or directory, scandir '" + p + "'"))
+        return List<Str>.new()
+    }
+    var n = st_get_node(p.clone())
+    if st_str(st_gp(n, "kind")) != "dir" {
+        throw_js_val(st_make_errno("ENOTDIR", "ENOTDIR: not a directory, scandir '" + p + "'"))
+        return List<Str>.new()
+    }
+    var out = List<Str>.new()
+    var prefix = p.clone()
+    if !st_ends_with_slash(prefix.clone()) { prefix = prefix + "/" }
+    var nodes = st_gp(vfs_st(), "nodes")
+    var keys = nodes.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if k.len() > prefix.len() && k.slice(0, prefix.len()).to(Str) == prefix {
+            var rem = k.slice(prefix.len(), k.len()).to(Str)
+            var has_slash = false
+            var j = 0
+            while j < rem.len() {
+                if rem.slice(j, j + 1).to(Str) == "/" { has_slash = true; break }
+                j = j + 1
+            }
+            if !has_slash && rem.len() > 0 {
+                out.push(rem.move)
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+pub fn sl_vfs_unlink(raw Str) void {
+    var p = st_node_key(raw)
+    if !st_has_node(p.clone()) {
+        throw_js_val(st_make_errno("ENOENT", "ENOENT: no such file or directory, unlink '" + p + "'"))
+        return
+    }
+    st_del_node(p)
+}
+
+pub fn sl_vfs_rmdir(raw Str) void {
+    var p = st_node_key(raw)
+    if !st_has_node(p.clone()) {
+        throw_js_val(st_make_errno("ENOENT", "ENOENT: no such file or directory, rmdir '" + p + "'"))
+        return
+    }
+    var kids = sl_vfs_readdir(p.clone())
+    if kids.len() > 0 {
+        throw_js_val(st_make_errno("ENOTEMPTY", "ENOTEMPTY: directory not empty, rmdir '" + p + "'"))
+        return
+    }
+    st_del_node(p)
+}
+
+fn st_mk_suffix6() Str {
+    var st = vfs_st()
+    var seq = st_int(st_gp(st.share(), "mkdtempSeq")) + 1
+    st.set_str("mkdtempSeq", JsVal.of_int(seq))
+    var raw = sha256_hex("mkdtemp-" + seq.to(Str))
+    return raw.slice(0, 6).to(Str)
+}
+
+fn st_rand_hex12() Str {
+    var u = random_uuid()
+    var out = ""
+    var i = 0
+    while i < u.len() && out.len() < 12 {
+        var ch = u.slice(i, i + 1).to(Str)
+        if ch != "-" { out = out + ch }
+        i = i + 1
+    }
+    return out
+}
+
+/// Test a caught value for a Node system error code.
+pub fn is_errno(error JsVal, code Str) bool {
+    if error.tag() != TAG_OBJECT { return false }
+    var msg = st_gp(error.share(), "message")
+    if msg.tag() != TAG_STR { return false }
+    var ec = st_gp(error, "code")
+    return ec.tag() == TAG_STR && ec.as_str() == code
+}
+
+/// Return the lazily-created private per-process spill root.
+pub fn private_root() Str {
+    var st = vfs_st()
+    var cur = st_gp(st.share(), "defaultRoot")
+    if cur.tag() == TAG_STR {
+        return cur.as_str()
+    }
+    var dir = sl_vfs_join(sl_vfs_tmpdir(), DEFAULT_ROOT_PREFIX + st_mk_suffix6())
+    sl_vfs_mkdir(dir.clone(), true, 448, sl_vfs_euid())
+    st.set_str("defaultRoot", JsVal.of_str(dir.clone()))
+    return dir
+}
+
+/// Encode an arbitrary string as one safe path segment, injectively over UTF-16 code units.
+pub fn encode_segment(raw Str) Str {
+    if raw.len() == 0 { return "~" }
+    if raw == "." { return "~002E" }
+    if raw == ".." { return "~002E~002E" }
+    var units = str_to_utf16(raw)
+    var out = ""
+    var i = 0
+    while i < units.len() {
+        var code = units.get(i)
+        if code != 126 && st_is_safe_seg_char(code) {
+            var ch = ""
+            if code == 46 {
+                ch = "."
+            } else if code == 95 {
+                ch = "_"
+            } else if code == 45 {
+                ch = "-"
+            } else {
+                var bs = List<int>.new()
+                bs.push(code)
+                ch = or_decode_utf8(bs)
+            }
+            out = out + ch
+        } else {
+            out = out + "~" + st_hex_upper4(code)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Derive the stable session-scoped directory under a spill root.
+pub fn session_dir(root Str, session_id Str) Str {
+    var hash = sha256_hex(session_id).slice(0, 12).to(Str)
+    return sl_vfs_join(root, "session-" + hash)
+}
+
+/// Write text to a fresh 0600 file below its private session directory.
+pub fn save_text_file(options JsVal) JsVal {
+    var root = st_str(st_gp(options.share(), "root"))
+    var sid = st_str(st_gp(options.share(), "sessionId"))
+    var suggested = st_str(st_gp(options.share(), "suggestedName"))
+    var content = st_str(st_gp(options, "content"))
+    var dir = session_dir(root, sid)
+    var file_path = sl_vfs_join(dir.clone(), st_rand_hex12() + "-" + encode_segment(suggested))
+
+    var failed = false
+    var caught = JsVal.of_undefined()
+    try {
+        sl_vfs_mkdir(dir.clone(), true, 448, sl_vfs_euid())
+        if st_has_node(file_path.clone()) {
+            throw_js_val(st_make_errno("EEXIST", "EEXIST: file already exists, open '" + file_path + "'"))
+        } else {
+            sl_vfs_write_file(file_path.clone(), content.clone(), 384, sl_vfs_now_ms(), sl_vfs_euid())
+        }
+    } catch m {
+        failed = true
+        caught = take_thrown_val(m)
+    }
+    if failed {
+        return promise_reject(caught)
+    }
+    var out = JsVal.of_object()
+    out.set_str("path", JsVal.of_str(file_path))
+    out.set_str("bytes", JsVal.of_int(or_encode_utf8(content).len()))
+    return promise_resolve(out)
+}

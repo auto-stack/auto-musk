@@ -1,0 +1,483 @@
+// Pure Auto port of `@deepseek-ai/dsh-spill-local/cleanup`
+// (`packages/spill/spill-local/src/cleanup.ts`, blob cbe9fbe307f801382ba3a6422b37f40809df01be)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.promise_resolve
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use dsh_output_retention.index.or_decode_utf8
+use store.DEFAULT_ROOT_PREFIX
+use store.is_errno
+use store.sl_vfs_dirname
+use store.sl_vfs_euid
+use store.sl_vfs_join
+use store.sl_vfs_lstat
+use store.sl_vfs_platform
+use store.sl_vfs_readdir
+use store.sl_vfs_realpath
+use store.sl_vfs_rmdir
+use store.sl_vfs_tmpdir
+use store.sl_vfs_unlink
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FLOAT int = 13
+
+fn cl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cl_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn cl_int(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    return 0
+}
+
+fn cl_f64(v JsVal) f64 {
+    if v.tag() == TAG_FLOAT { return v.as_f64() }
+    if v.tag() == TAG_INT { return v.as_int().to(f64) }
+    return 0.0d
+}
+
+fn cl_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn cl_err_str(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    var m = cl_gp(err.share(), "message")
+    var nm = cl_gp(err, "name")
+    if nm.tag() == TAG_STR && m.tag() == TAG_STR {
+        return nm.as_str() + ": " + m.as_str()
+    }
+    if m.tag() == TAG_STR { return m.as_str() }
+    return "error"
+}
+
+fn cl_warn_safely(warn JsVal, msg Str) void {
+    try {
+        var a = List<JsVal>.new()
+        a.push(JsVal.of_str(msg))
+        var _u = proxy_apply(warn, JsVal.of_undefined(), a)
+    } catch m {
+        var _ignored = take_thrown_val(m)
+    }
+}
+
+fn cl_is_alnum(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57)
+}
+
+fn cl_is_lower_hex(cp int) bool {
+    return (cp >= 48 && cp <= 57) || (cp >= 97 && cp <= 102)
+}
+
+fn cl_is_default_root_name(name Str) bool {
+    var pfx = DEFAULT_ROOT_PREFIX
+    if name.len() != pfx.len() + 6 { return false }
+    if name.slice(0, pfx.len()).to(Str) != pfx { return false }
+    var i = pfx.len()
+    while i < name.len() {
+        if !cl_is_alnum(name.char_at(i).to_codepoint()) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn cl_is_session_dir_name(name Str) bool {
+    if name.len() != 20 { return false }
+    if name.slice(0, 8).to(Str) != "session-" { return false }
+    var i = 8
+    while i < 20 {
+        if !cl_is_lower_hex(name.char_at(i).to_codepoint()) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn cl_to_lower_ascii(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            var bs = List<int>.new()
+            bs.push(cp + 32)
+            out = out + or_decode_utf8(bs)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn cl_is_trusted_dir(stats JsVal) bool {
+    if cl_str(cl_gp(stats.share(), "kind")) != "dir" { return false }
+    if sl_vfs_platform() == "win32" { return true }
+    var uid = cl_int(cl_gp(stats.share(), "uid"))
+    var mode = cl_int(cl_gp(stats, "mode"))
+    return uid == sl_vfs_euid() && (mode & 18) == 0
+}
+
+fn cl_root_identity(path Str, stats JsVal) Str {
+    if sl_vfs_platform() == "win32" {
+        return cl_to_lower_ascii(path)
+    }
+    var dev = cl_int(cl_gp(stats.share(), "dev"))
+    var ino = cl_int(cl_gp(stats, "ino"))
+    return dev.to(Str) + ":" + ino.to(Str)
+}
+
+fn cl_has_protected_ancestors(path Str) bool {
+    if sl_vfs_platform() == "win32" { return true }
+    var current_uid = sl_vfs_euid()
+    var child = path.clone()
+    var child_stats = sl_vfs_lstat(child.clone())
+    while true {
+        var parent = sl_vfs_dirname(child.clone())
+        if parent == child { break }
+        var stats = sl_vfs_lstat(parent.clone())
+        if cl_str(cl_gp(stats.share(), "kind")) != "dir" { return false }
+        var mode = cl_int(cl_gp(stats, "mode"))
+        var writable_by_others = (mode & 18) != 0
+        var sticky = (mode & 512) != 0
+        if writable_by_others && !sticky { return false }
+        if writable_by_others && cl_int(cl_gp(child_stats.share(), "uid")) != current_uid {
+            return false
+        }
+        child = parent
+        child_stats = stats
+    }
+    return true
+}
+
+fn cl_resolve_root(path Str, allow_symlink bool, warn JsVal) JsVal {
+    var initial = JsVal.of_undefined()
+    var failed = false
+    var caught = JsVal.of_undefined()
+    try {
+        initial = sl_vfs_lstat(path.clone())
+    } catch m {
+        failed = true
+        caught = take_thrown_val(m)
+    }
+    if failed {
+        if !is_errno(caught.share(), "ENOENT") {
+            cl_warn_safely(warn, "spill-local: failed to inspect root " + path + ": " + cl_err_str(caught))
+        }
+        return JsVal.of_undefined()
+    }
+    if cl_str(cl_gp(initial.share(), "kind")) == "symlink" {
+        if !allow_symlink { return JsVal.of_undefined() }
+    } else if !cl_is_trusted_dir(initial) {
+        cl_warn_safely(warn, "spill-local: skipped unsafe root " + path + ": expected a directory owned by the current user and not writable by group or others")
+        return JsVal.of_undefined()
+    }
+
+    var canonical = ""
+    var stats = JsVal.of_undefined()
+    failed = false
+    try {
+        canonical = sl_vfs_realpath(path.clone())
+        stats = sl_vfs_lstat(canonical.clone())
+    } catch m {
+        failed = true
+        caught = take_thrown_val(m)
+    }
+    if failed {
+        if !is_errno(caught.share(), "ENOENT") {
+            cl_warn_safely(warn, "spill-local: failed to resolve root " + path + ": " + cl_err_str(caught))
+        }
+        return JsVal.of_undefined()
+    }
+
+    var prot = false
+    failed = false
+    try {
+        prot = cl_has_protected_ancestors(canonical.clone())
+    } catch m {
+        failed = true
+        caught = take_thrown_val(m)
+    }
+    if failed {
+        if !is_errno(caught.share(), "ENOENT") {
+            cl_warn_safely(warn, "spill-local: failed to inspect ancestors of root " + canonical + ": " + cl_err_str(caught))
+        }
+        return JsVal.of_undefined()
+    }
+    if !cl_is_trusted_dir(stats.share()) || !prot {
+        cl_warn_safely(warn, "spill-local: skipped unsafe root " + canonical + ": expected a current-user-owned directory with protected write and ancestor permissions")
+        return JsVal.of_undefined()
+    }
+    var out = JsVal.of_object()
+    out.set_str("path", JsVal.of_str(canonical.clone()))
+    out.set_str("identity", JsVal.of_str(cl_root_identity(canonical, stats)))
+    return out
+}
+
+fn cl_unlink_idempotent(path Str, warn JsVal) void {
+    try {
+        sl_vfs_unlink(path.clone())
+    } catch m {
+        var e = take_thrown_val(m)
+        if !is_errno(e.share(), "ENOENT") {
+            cl_warn_safely(warn, "spill-local: failed to delete " + path + ": " + cl_err_str(e))
+        }
+    }
+}
+
+fn cl_sweep_session_dir(dir Str, cutoff_ms f64, warn JsVal) bool {
+    var names = List<Str>.new()
+    var failed = false
+    var caught = JsVal.of_undefined()
+    try {
+        names = sl_vfs_readdir(dir.clone())
+    } catch m {
+        failed = true
+        caught = take_thrown_val(m)
+    }
+    if failed {
+        cl_warn_safely(warn, "spill-local: failed to read " + dir + ": " + cl_err_str(caught))
+        return false
+    }
+    var remaining = names.len()
+    var i = 0
+    while i < names.len() {
+        var entry = names.get(i).clone()
+        var p = sl_vfs_join(dir.clone(), entry)
+        var stats = JsVal.of_undefined()
+        failed = false
+        try {
+            stats = sl_vfs_lstat(p.clone())
+        } catch m {
+            failed = true
+            caught = take_thrown_val(m)
+        }
+        if failed {
+            if is_errno(caught.share(), "ENOENT") {
+                remaining = remaining - 1
+            } else {
+                cl_warn_safely(warn, "spill-local: failed to stat " + p + ": " + cl_err_str(caught))
+            }
+            i = i + 1
+            continue
+        }
+        if cl_str(cl_gp(stats.share(), "kind")) != "file" {
+            i = i + 1
+            continue
+        }
+        if cl_f64(cl_gp(stats, "mtimeMs")) >= cutoff_ms {
+            i = i + 1
+            continue
+        }
+        cl_unlink_idempotent(p, warn.share())
+        remaining = remaining - 1
+        i = i + 1
+    }
+    return remaining == 0
+}
+
+/// Best-effort one-shot cleanup across a set of roots.
+pub fn sweep_spill_roots(options JsVal) JsVal {
+    var cutoff_ms = cl_f64(cl_gp(options.share(), "cutoffMs"))
+    var warn = cl_gp(options.share(), "warn")
+    var candidates = cl_gp(options, "roots")
+    var root_map = JsVal.of_object()
+    var order = List<Str>.new()
+
+    var ci = 0
+    while ci < candidates.arr_len() {
+        var cand = candidates.arr_get(ci)
+        var resolved = cl_resolve_root(cl_str(cl_gp(cand.share(), "path")), false, warn.share())
+        if !is_nullable(resolved.share()) {
+            var ident = cl_str(cl_gp(resolved.share(), "identity"))
+            var rpath = cl_str(cl_gp(resolved, "path"))
+            var prune_cand = cl_bool(cl_gp(cand, "pruneWhenEmpty"))
+            var prev_prune = true
+            if root_map.has_own(JsKey.str(ident.clone())) {
+                prev_prune = cl_bool(cl_gp(cl_gp(root_map.share(), ident.clone()), "pruneWhenEmpty"))
+            } else {
+                order.push(ident.clone())
+            }
+            var rec = JsVal.of_object()
+            rec.set_str("path", JsVal.of_str(rpath))
+            rec.set_str("pruneWhenEmpty", JsVal.of_bool(prev_prune && prune_cand))
+            root_map.set_str(ident, rec)
+        }
+        ci = ci + 1
+    }
+
+    var ri = 0
+    while ri < order.len() {
+        var rrec = cl_gp(root_map.share(), order.get(ri).clone())
+        var rpath = cl_str(cl_gp(rrec.share(), "path"))
+        var prune_root = cl_bool(cl_gp(rrec, "pruneWhenEmpty"))
+        var entries = List<Str>.new()
+        var failed = false
+        var caught = JsVal.of_undefined()
+        try {
+            entries = sl_vfs_readdir(rpath.clone())
+        } catch m {
+            failed = true
+            caught = take_thrown_val(m)
+        }
+        if failed {
+            if !is_errno(caught.share(), "ENOENT") {
+                cl_warn_safely(warn.share(), "spill-local: failed to read root " + rpath + ": " + cl_err_str(caught))
+            }
+            ri = ri + 1
+            continue
+        }
+        var root_emptiable = true
+        var ei = 0
+        while ei < entries.len() {
+            var ename = entries.get(ei).clone()
+            if !cl_is_session_dir_name(ename.clone()) {
+                root_emptiable = false
+                ei = ei + 1
+                continue
+            }
+            var sdir = sl_vfs_join(rpath.clone(), ename)
+            var stats = JsVal.of_undefined()
+            failed = false
+            try {
+                stats = sl_vfs_lstat(sdir.clone())
+            } catch m {
+                failed = true
+                caught = take_thrown_val(m)
+            }
+            if failed {
+                if !is_errno(caught.share(), "ENOENT") {
+                    cl_warn_safely(warn.share(), "spill-local: failed to stat " + sdir + ": " + cl_err_str(caught))
+                }
+                ei = ei + 1
+                continue
+            }
+            if !cl_is_trusted_dir(stats) {
+                cl_warn_safely(warn.share(), "spill-local: skipped unsafe session directory " + sdir)
+                root_emptiable = false
+                ei = ei + 1
+                continue
+            }
+            var empty = cl_sweep_session_dir(sdir.clone(), cutoff_ms, warn.share())
+            if !empty {
+                root_emptiable = false
+                ei = ei + 1
+                continue
+            }
+            try {
+                sl_vfs_rmdir(sdir.clone())
+            } catch m {
+                var e = take_thrown_val(m)
+                root_emptiable = false
+                if !is_errno(e.share(), "ENOENT") && !is_errno(e.share(), "ENOTEMPTY") {
+                    cl_warn_safely(warn.share(), "spill-local: failed to prune " + sdir + ": " + cl_err_str(e))
+                }
+            }
+            ei = ei + 1
+        }
+        if prune_root && root_emptiable {
+            try {
+                sl_vfs_rmdir(rpath.clone())
+            } catch m {
+                var e = take_thrown_val(m)
+                if !is_errno(e.share(), "ENOENT") && !is_errno(e.share(), "ENOTEMPTY") {
+                    cl_warn_safely(warn.share(), "spill-local: failed to prune root " + rpath + ": " + cl_err_str(e))
+                }
+            }
+        }
+        ri = ri + 1
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn cl_discover_records(warn JsVal, base Str) JsVal {
+    var out = JsVal.of_array()
+    var entries = List<Str>.new()
+    var failed = false
+    var caught = JsVal.of_undefined()
+    try {
+        entries = sl_vfs_readdir(base.clone())
+    } catch m {
+        failed = true
+        caught = take_thrown_val(m)
+    }
+    if failed {
+        cl_warn_safely(warn, "spill-local: failed to scan " + base + " for default roots: " + cl_err_str(caught))
+        return out
+    }
+    var i = 0
+    while i < entries.len() {
+        var name = entries.get(i).clone()
+        if cl_is_default_root_name(name.clone()) {
+            var p = sl_vfs_join(base.clone(), name)
+            var resolved = cl_resolve_root(p, false, warn.share())
+            if !is_nullable(resolved.share()) {
+                out.arr_push(resolved)
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Discover trusted prior default roots below `base` (defaults to tmpdir).
+pub fn discover_default_roots(warn JsVal, base Str) JsVal {
+    var target_base = base
+    if target_base.len() == 0 { target_base = sl_vfs_tmpdir() }
+    var recs = cl_discover_records(warn, target_base)
+    var paths = JsVal.of_array()
+    var i = 0
+    while i < recs.arr_len() {
+        paths.arr_push(cl_gp(recs.arr_get(i), "path"))
+        i = i + 1
+    }
+    return promise_resolve(paths)
+}
+
+/// Gather and de-duplicate trusted roots for one startup sweep.
+pub fn gather_sweep_roots(active_root Str, warn JsVal, default_roots_base Str) JsVal {
+    var base = default_roots_base
+    if base.len() == 0 { base = sl_vfs_tmpdir() }
+    var discovered = cl_discover_records(warn.share(), base)
+    var active = cl_resolve_root(active_root, true, warn)
+    var map = JsVal.of_object()
+    var order = List<Str>.new()
+    var i = 0
+    while i < discovered.arr_len() {
+        var r = discovered.arr_get(i)
+        var ident = cl_str(cl_gp(r.share(), "identity"))
+        if !map.has_own(JsKey.str(ident.clone())) { order.push(ident.clone()) }
+        var sr = JsVal.of_object()
+        sr.set_str("path", cl_gp(r, "path"))
+        sr.set_str("pruneWhenEmpty", JsVal.of_bool(true))
+        map.set_str(ident, sr)
+        i = i + 1
+    }
+    if !is_nullable(active.share()) {
+        var ident = cl_str(cl_gp(active.share(), "identity"))
+        if !map.has_own(JsKey.str(ident.clone())) { order.push(ident.clone()) }
+        var sr = JsVal.of_object()
+        sr.set_str("path", cl_gp(active, "path"))
+        sr.set_str("pruneWhenEmpty", JsVal.of_bool(false))
+        map.set_str(ident, sr)
+    }
+    var out = JsVal.of_array()
+    var oi = 0
+    while oi < order.len() {
+        out.arr_push(cl_gp(map.share(), order.get(oi).clone()))
+        oi = oi + 1
+    }
+    return promise_resolve(out)
+}

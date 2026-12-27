@@ -1,0 +1,208 @@
+// Pure Auto port of `@deepseek-ai/dsh-spill-local`
+// (`packages/spill/spill-local/src/index.ts`, blob feb9f32fb30c37aecd3f405acac78767c79f273a)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use cordis.index.JsCallable
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_spill.index.spill_locator
+
+pub use cleanup.discover_default_roots
+pub use cleanup.gather_sweep_roots
+pub use cleanup.sweep_spill_roots
+pub use store.DEFAULT_ROOT_PREFIX
+pub use store.encode_segment
+pub use store.is_errno
+pub use store.private_root
+pub use store.save_text_file
+pub use store.session_dir
+pub use store.sl_vfs_exists
+pub use store.sl_vfs_join
+pub use store.sl_vfs_mkdir
+pub use store.sl_vfs_now_ms
+pub use store.sl_vfs_read_file
+pub use store.sl_vfs_reset
+pub use store.sl_vfs_reset_default_root
+pub use store.sl_vfs_resolve
+pub use store.sl_vfs_set_euid
+pub use store.sl_vfs_set_now_ms
+pub use store.sl_vfs_set_platform
+pub use store.sl_vfs_set_tmpdir
+pub use store.sl_vfs_symlink
+pub use store.sl_vfs_tmpdir
+pub use store.sl_vfs_write_file
+pub use store.sl_vfs_write_special
+
+pub const MS_PER_DAY f64 = 86400000.0d
+
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn idx_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn idx_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn idx_int(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    return 0
+}
+
+fn idx_str(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn idx_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn idx_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+pub fn local_spill_store_config_schema() JsVal {
+    var days = schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(0)).default_val(JsVal.of_int(30))
+    var fields = JsVal.of_object()
+    fields.set_str("root", schema_string().raw)
+    fields.set_str("cleanupPeriodDays", days.raw)
+    return schema_object(fields).raw
+}
+
+fn sl_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "warn_sink" {
+        var ctx_js = idx_gp(st, "ctx")
+        var logger = idx_gp(ctx_js, "logger")
+        if !is_nullable(logger.share()) {
+            var wf = idx_gp(logger.share(), "warn")
+            if wf.tag() == TAG_FUNC {
+                var _u = idx_call_1(wf, logger, idx_arg(args, 0))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "effect_init" {
+        var inst = idx_gp(st.share(), "inst")
+        var days = idx_int(idx_gp(st.share(), "days"))
+        if days > 0 {
+            var warn_cb = sl_mk_cb("warn_sink", inst.share())
+            var root_str = idx_str(idx_gp(st.share(), "root"))
+            var base_str = idx_str(idx_gp(st, "base"))
+            var cutoff = sl_vfs_now_ms() - days.to(f64) * MS_PER_DAY
+            var g_p = gather_sweep_roots(root_str, warn_cb.share(), base_str)
+            var sw_st = JsVal.of_object()
+            sw_st.set_str("cutoffMs", JsVal.of_float(cutoff))
+            sw_st.set_str("warn", warn_cb)
+            var cleanup_p = promise_then(g_p, sl_mk_cb("after_gather", sw_st), JsVal.of_undefined())
+            inst.set_str("cleanup", cleanup_p)
+        }
+        return sl_mk_cb("dispose_cleanup", inst)
+    }
+    if op == "dispose_cleanup" {
+        var cp = idx_gp(st, "cleanup")
+        if is_nullable(cp.share()) {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return cp
+    }
+    if op == "after_gather" {
+        var roots = idx_arg(args, 0)
+        var opts = JsVal.of_object()
+        opts.set_str("roots", roots)
+        opts.set_str("cutoffMs", idx_gp(st.share(), "cutoffMs"))
+        opts.set_str("warn", idx_gp(st, "warn"))
+        return sweep_spill_roots(opts)
+    }
+    if op == "save_text" {
+        var inp = idx_arg(args, 0)
+        var req = JsVal.of_object()
+        req.set_str("root", idx_gp(st, "root"))
+        req.set_str("sessionId", idx_gp(idx_gp(inp.share(), "owner"), "sessionId"))
+        req.set_str("suggestedName", idx_gp(inp.share(), "suggestedName"))
+        req.set_str("content", idx_gp(inp, "content"))
+        return promise_then(save_text_file(req), sl_mk_cb("after_save", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "after_save" {
+        var saved = idx_arg(args, 0)
+        var out = JsVal.of_object()
+        out.set_str("locator", JsVal.of_str(spill_locator(idx_str(idx_gp(saved.share(), "path")))))
+        out.set_str("bytes", idx_gp(saved, "bytes"))
+        out.set_str("retrievalHint", JsVal.of_str("Use read with offset/limit, or grep this path to search within it."))
+        return out
+    }
+    return JsVal.of_undefined()
+}
+
+type SlCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sl_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SlCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sl_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SlCb { op: op, st: st })
+}
+
+/// Construct a local-filesystem spill store bound to a Cordis context.
+pub fn create_local_spill_store(ctx_js JsVal, config JsVal, default_roots_base Str) JsVal {
+    var days_v = idx_gp(config.share(), "cleanupPeriodDays")
+    var days = 30
+    if days_v.tag() == TAG_INT { days = idx_int(days_v) }
+    var resolved_cfg = JsVal.of_object()
+    resolved_cfg.set_str("cleanupPeriodDays", JsVal.of_int(days))
+    var root_v = idx_gp(config, "root")
+    var root_str = ""
+    if root_v.tag() == TAG_STR {
+        root_str = sl_vfs_resolve(root_v.as_str())
+        resolved_cfg.set_str("root", JsVal.of_str(root_v.as_str()))
+    } else {
+        root_str = private_root()
+    }
+
+    var inst = JsVal.of_object()
+    inst.set_str("ctx", ctx_js.share())
+    inst.set_str("root", JsVal.of_str(root_str.clone()))
+    inst.set_str("config", resolved_cfg)
+    inst.set_str("cleanup", JsVal.of_undefined())
+    inst.set_str("saveText", sl_mk_cb("save_text", inst.share()))
+
+    var eff_fn = idx_gp(ctx_js.share(), "effect")
+    if eff_fn.tag() == TAG_FUNC {
+        var eff_st = JsVal.of_object()
+        eff_st.set_str("inst", inst.share())
+        eff_st.set_str("days", JsVal.of_int(days))
+        eff_st.set_str("root", JsVal.of_str(root_str))
+        eff_st.set_str("base", JsVal.of_str(default_roots_base))
+        var _e = idx_call_2(eff_fn, ctx_js, sl_mk_cb("effect_init", eff_st), JsVal.of_str("spill-local cleanup sweep"))
+    }
+    return inst
+}
