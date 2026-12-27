@@ -1,6 +1,6 @@
 # PLAN-153 · `@deepseek-ai/dsh-plugin-market-index` 插件市场索引格式校验与安装参数（**2/2 完整包**）
 
-- **状态**：实施中（2026-12-28）
+- **状态**：已完成并归档（2026-12-28；[交付报告](../../reports/153-dsh-plugin-market-index.md) · [复审](../../reviews/153-dsh-plugin-market-index.md)）
 - **基线提交**：`1c2da07`（`main`）
 - **上游锚点**：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 - **前置计划**：`010`, `027`, `034`
