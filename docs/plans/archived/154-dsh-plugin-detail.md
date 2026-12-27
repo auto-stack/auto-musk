@@ -1,6 +1,6 @@
 # PLAN-154 · `@deepseek-ai/dsh-plugin-detail` 插件详情文档与图片文件源（**5/5 完整包**）
 
-- **状态**：实施中（2026-12-28）
+- **状态**：已完成并归档（2026-12-28；[交付报告](../../reports/154-dsh-plugin-detail.md) · [复审](../../reviews/154-dsh-plugin-detail.md)）
 - **基线提交**：`294af1a`（`main`）
 - **上游锚点**：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 - **前置计划**：`010`, `027`
