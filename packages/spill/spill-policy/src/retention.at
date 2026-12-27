@@ -1,0 +1,229 @@
+// Pure Auto port of `@deepseek-ai/dsh-spill-policy/retention`
+// (`packages/spill/spill-policy/src/retention.ts`, blob eb9768ed30628a454b5fcb79776ff3adac754c3c)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use dsh_output_retention.index.or_decode_utf8
+use dsh_output_retention.index.or_encode_utf8
+
+const TAG_STR int = 4
+
+fn rt_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rt_price_block(price_fn JsVal, block JsVal) int {
+    var a = List<JsVal>.new()
+    a.push(block.move)
+    var v = proxy_apply(price_fn, JsVal.of_undefined(), a)
+    if v.tag() == 3 { return v.as_int() }
+    if v.tag() == 13 { return v.as_f64().to(int) }
+    return 0
+}
+
+fn rt_push_utf8_cp(bytes List<int>, cp int) void {
+    if cp <= 0x7f {
+        bytes.push(cp)
+        return
+    }
+    if cp <= 0x7ff {
+        bytes.push(0xc0 | (cp / 64))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    if cp <= 0xffff {
+        bytes.push(0xe0 | (cp / 4096))
+        bytes.push(0x80 | ((cp / 64) & 0x3f))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    bytes.push(0xf0 | (cp / 262144))
+    bytes.push(0x80 | ((cp / 4096) & 0x3f))
+    bytes.push(0x80 | ((cp / 64) & 0x3f))
+    bytes.push(0x80 | (cp & 0x3f))
+}
+
+fn rt_utf16_range_to_str(units List<int>, start_idx int, end_excl int) Str {
+    if start_idx >= end_excl {
+        return ""
+    }
+    var bytes = List<int>.new()
+    var i = start_idx
+    while i < end_excl {
+        var u = units.get(i)
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < end_excl {
+            var lo = units.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                var cp = 0x10000 + ((u - 0xd800) * 1024) + (lo - 0xdc00)
+                rt_push_utf8_cp(bytes, cp)
+                i = i + 2
+                continue
+            }
+        }
+        if u >= 0xd800 && u <= 0xdfff {
+            rt_push_utf8_cp(bytes, 0xfffd)
+        } else {
+            rt_push_utf8_cp(bytes, u)
+        }
+        i = i + 1
+    }
+    return or_decode_utf8(bytes)
+}
+
+fn rt_text_slice(units List<int>, length int, tail bool) Str {
+    var total = units.len()
+    var cut = length
+    if tail { cut = total - length }
+    if cut > 0 && cut < total {
+        var prev = units.get(cut - 1)
+        var cur = units.get(cut)
+        if prev >= 0xd800 && prev <= 0xdbff && cur >= 0xdc00 && cur <= 0xdfff {
+            if tail { cut = cut + 1 } else { cut = cut - 1 }
+        }
+    }
+    if tail {
+        return rt_utf16_range_to_str(units, cut, total)
+    }
+    return rt_utf16_range_to_str(units, 0, cut)
+}
+
+fn rt_fit_text(units List<int>, budget int, tail bool, price_fn JsVal) Str {
+    var low = 0
+    var high = units.len()
+    while low < high {
+        var middle = (low + high + 1) / 2
+        var candidate = rt_text_slice(units, middle, tail)
+        var fits = candidate.len() == 0
+        if !fits {
+            var blk = JsVal.of_object()
+            blk.set_str("type", JsVal.of_str("text"))
+            blk.set_str("text", JsVal.of_str(candidate))
+            fits = rt_price_block(price_fn.share(), blk) <= budget
+        }
+        if fits {
+            low = middle
+        } else {
+            high = middle - 1
+        }
+    }
+    return rt_text_slice(units, low, tail)
+}
+
+fn rt_count_bytes(blocks JsVal) int {
+    var total = 0
+    var i = 0
+    while i < blocks.arr_len() {
+        var blk = blocks.arr_get(i)
+        var ty = rt_gp(blk.share(), "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "text" {
+            total = total + or_encode_utf8(rt_gp(blk, "text").as_str()).len()
+        }
+        i = i + 1
+    }
+    return total
+}
+
+fn rt_count_images(blocks JsVal) int {
+    var total = 0
+    var i = 0
+    while i < blocks.arr_len() {
+        var blk = blocks.arr_get(i)
+        var ty = rt_gp(blk, "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "image" {
+            total = total + 1
+        }
+        i = i + 1
+    }
+    return total
+}
+
+/// Retain contiguous head/tail ends without moving or partially retaining an image.
+pub fn retain_content(content JsVal, budget int, price_fn JsVal) JsVal {
+    var head = JsVal.of_array()
+    var tail = JsVal.of_array()
+    var first = 0
+    var last = content.arr_len() - 1
+    var head_units = 0
+    var remaining = (budget + 1) / 2
+
+    while first <= last {
+        var blk = content.arr_get(first)
+        var cost = rt_price_block(price_fn.share(), blk.share())
+        if cost <= remaining {
+            head.arr_push(blk)
+            remaining = remaining - cost
+            first = first + 1
+            continue
+        }
+        var bty = rt_gp(blk.share(), "type")
+        if bty.tag() == TAG_STR && bty.as_str() == "text" {
+            var units = str_to_utf16(rt_gp(blk, "text").as_str())
+            var txt = rt_fit_text(units, remaining, false, price_fn.share())
+            head_units = str_to_utf16(txt.clone()).len()
+            if txt.len() > 0 {
+                var tb = JsVal.of_object()
+                tb.set_str("type", JsVal.of_str("text"))
+                tb.set_str("text", JsVal.of_str(txt))
+                head.arr_push(tb)
+            }
+        }
+        break
+    }
+
+    remaining = budget / 2
+    while last >= first {
+        var original = content.arr_get(last)
+        var orig_ty = rt_gp(original.share(), "type")
+        var blk = original.share()
+        if last == first && orig_ty.tag() == TAG_STR && orig_ty.as_str() == "text" {
+            var u_orig = str_to_utf16(rt_gp(original, "text").as_str())
+            var rem_txt = rt_utf16_range_to_str(u_orig, head_units, u_orig.len())
+            var nb = JsVal.of_object()
+            nb.set_str("type", JsVal.of_str("text"))
+            nb.set_str("text", JsVal.of_str(rem_txt))
+            blk = nb
+        }
+        var cost = rt_price_block(price_fn.share(), blk.share())
+        if cost <= remaining {
+            tail.arr_push(blk)
+            remaining = remaining - cost
+            last = last - 1
+            continue
+        }
+        var bty = rt_gp(blk.share(), "type")
+        if bty.tag() == TAG_STR && bty.as_str() == "text" {
+            var units = str_to_utf16(rt_gp(blk, "text").as_str())
+            var txt = rt_fit_text(units, remaining, true, price_fn.share())
+            if txt.len() > 0 {
+                var tb = JsVal.of_object()
+                tb.set_str("type", JsVal.of_str("text"))
+                tb.set_str("text", JsVal.of_str(txt))
+                tail.arr_push(tb)
+            }
+        }
+        break
+    }
+
+    var rev_tail = JsVal.of_array()
+    var ti = tail.arr_len() - 1
+    while ti >= 0 {
+        rev_tail.arr_push(tail.arr_get(ti))
+        ti = ti - 1
+    }
+
+    var omitted_bytes = rt_count_bytes(content.share()) - rt_count_bytes(head.share()) - rt_count_bytes(rev_tail.share())
+    var omitted_images = rt_count_images(content) - rt_count_images(head.share()) - rt_count_images(rev_tail.share())
+
+    var out = JsVal.of_object()
+    out.set_str("head", head)
+    out.set_str("tail", rev_tail)
+    out.set_str("omittedBytes", JsVal.of_int(omitted_bytes))
+    out.set_str("omittedImages", JsVal.of_int(omitted_images))
+    return out
+}

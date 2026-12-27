@@ -1,0 +1,656 @@
+// Auto behavioral spec for PLAN-146 (`@deepseek-ai/dsh-spill-policy`, 4/4 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use schemastery.index.js_json_stringify
+use dsh_output_retention.index.or_encode_utf8
+use dsh_token_meter.index.estimate_content
+use dsh_spill_policy.index.apply
+use dsh_spill_policy.index.config_schema
+use dsh_spill_policy.index.format_spill_notice
+use dsh_spill_policy.index.has_spill_notice
+use dsh_spill_policy.index.inject_services
+use dsh_spill_policy.index.name
+use dsh_spill_policy.index.retain_content
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_UNDEFINED int = 0
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_4(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn arr_at(arr JsVal, idx int) JsVal {
+    if is_nullable(arr.share()) || idx < 0 || idx >= arr.arr_len() {
+        return JsVal.of_undefined()
+    }
+    return arr.arr_get(idx)
+}
+
+fn str_or_empty(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn str_repeat(s Str, count int) Str {
+    var out = ""
+    var i = 0
+    while i < count {
+        out = out + s
+        i = i + 1
+    }
+    return out
+}
+
+fn str_starts_with(s Str, pfx Str) bool {
+    var n = s.len()
+    var m = pfx.len()
+    if m > n { return false }
+    return s.slice(0, m).to(Str) == pfx
+}
+
+fn str_contains(s Str, needle Str) bool {
+    var n = s.len()
+    var m = needle.len()
+    if m == 0 { return true }
+    if m > n { return false }
+    var i = 0
+    while i <= n - m {
+        if s.slice(i, i + m).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn str_replace_once(s Str, old Str, repl Str) Str {
+    var n = s.len()
+    var m = old.len()
+    if m == 0 || m > n { return s }
+    var i = 0
+    while i <= n - m {
+        if s.slice(i, i + m).to(Str) == old {
+            return s.slice(0, i).to(Str) + repl + s.slice(i + m, n).to(Str)
+        }
+        i = i + 1
+    }
+    return s
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn text_blk(t Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(t))
+    return b
+}
+
+fn img_blk(ch Str, w int, h int) JsVal {
+    var att = JsVal.of_object()
+    att.set_str("attachmentId", JsVal.of_str("sha256:" + str_repeat(ch, 64)))
+    att.set_str("mediaType", JsVal.of_str("image/png"))
+    att.set_str("width", JsVal.of_int(w))
+    att.set_str("height", JsVal.of_int(h))
+    att.set_str("bytes", JsVal.of_int(123))
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("image"))
+    b.set_str("attachment", att)
+    return b
+}
+
+fn blk_labels(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        var b = arr.arr_get(i)
+        var ty = str_or_empty(gp(b.share(), "type"))
+        if ty == "text" {
+            out.arr_push(gp(b, "text"))
+        } else {
+            out.arr_push(JsVal.of_str("IMG"))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn join_texts(arr JsVal) Str {
+    var out = ""
+    var i = 0
+    while i < arr.arr_len() {
+        var b = arr.arr_get(i)
+        out = out + str_or_empty(gp(b, "text"))
+        i = i + 1
+    }
+    return out
+}
+
+fn has_image_block(arr JsVal) bool {
+    if is_nullable(arr.share()) { return false }
+    var i = 0
+    while i < arr.arr_len() {
+        var ty = gp(arr.arr_get(i), "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "image" { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn sp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" { return JsVal.of_undefined() }
+    if op == "on_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "on_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("err", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "push_warn" {
+        st.arr_push(sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "price_simple" {
+        var b = sp_arg(args, 0)
+        var ty = str_or_empty(gp(b.share(), "type"))
+        if ty == "text" { return JsVal.of_int(str_to_utf16(str_or_empty(gp(b, "text"))).len()) }
+        return JsVal.of_int(2)
+    }
+    if op == "price_big_img" {
+        var b = sp_arg(args, 0)
+        var ty = str_or_empty(gp(b.share(), "type"))
+        if ty == "text" { return JsVal.of_int(str_to_utf16(str_or_empty(gp(b, "text"))).len()) }
+        return JsVal.of_int(5)
+    }
+    if op == "store_save" {
+        var fail = gp(st.share(), "fail")
+        if fail.tag() == TAG_BOOL && fail.as_bool() {
+            throw_js_val(new_error_with_stack("disk full", "Error: disk full"))
+            return JsVal.of_undefined()
+        }
+        var inp = sp_arg(args, 0)
+        gp(st, "saves").arr_push(inp.share())
+        var ref = JsVal.of_object()
+        ref.set_str("locator", JsVal.of_str("/spill/" + str_or_empty(gp(inp.share(), "suggestedName"))))
+        ref.set_str("bytes", JsVal.of_int(or_encode_utf8(str_or_empty(gp(inp, "content"))).len()))
+        ref.set_str("retrievalHint", JsVal.of_str("Use the stub retrieval path."))
+        return promise_resolve(ref)
+    }
+    if op == "ret_next" {
+        return promise_resolve(st)
+    }
+    if op == "img_host_path" {
+        var r = sp_arg(args, 0)
+        var aid = str_or_empty(gp(r, "attachmentId"))
+        return JsVal.of_str("/host/" + aid.slice(7, 15).to(Str) + ".png")
+    }
+    if op == "proc_path" {
+        return JsVal.of_str("/proc" + str_or_empty(sp_arg(args, 0)))
+    }
+    if op == "price_images" {
+        var imgs = sp_arg(args, 0)
+        var out = JsVal.of_array()
+        var i = 0
+        while i < imgs.arr_len() {
+            var p = JsVal.of_object()
+            p.set_str("visualTokens", JsVal.of_int(200))
+            p.set_str("text", JsVal.of_str("imgdesc"))
+            out.arr_push(p)
+            i = i + 1
+        }
+        return out
+    }
+    if op == "img_req_pricing" {
+        var prov = str_or_empty(sp_arg(args, 0))
+        var model = str_or_empty(sp_arg(args, 1))
+        if prov == "p" && model == "m" {
+            var calc = JsVal.of_object()
+            calc.set_str("priceImages", mk_cb("price_images", JsVal.of_undefined()))
+            return calc
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "req_header" {
+        var cfg = JsVal.of_object()
+        cfg.set_str("provider", JsVal.of_str("p"))
+        cfg.set_str("model", JsVal.of_str("m"))
+        var hdr = JsVal.of_object()
+        hdr.set_str("config", cfg)
+        return hdr
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("on_ok", box.share()), mk_cb("on_err", box.share()))
+    drain_microtasks()
+    return gp(box, "val")
+}
+
+fn make_stub_store(fail bool) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("fail", JsVal.of_bool(fail))
+    st.set_str("saves", JsVal.of_array())
+    st.set_str("saveText", mk_cb("store_save", st.share()))
+    return st
+}
+
+fn make_logger(warns JsVal) JsVal {
+    var lg = JsVal.of_object()
+    lg.set_str("warn", mk_cb("push_warn", warns))
+    return lg
+}
+
+fn provide_svc(ctx JsVal, k Str, v JsVal) void {
+    var _u = call_2(gp(ctx.share(), "provide"), ctx, JsVal.of_str(k), v)
+}
+
+fn run_post_execute(ctx JsVal, exec JsVal, result JsVal, next_dec JsVal) JsVal {
+    var wf = gp(ctx.share(), "waterfall")
+    return await_p(call_4(wf, ctx, JsVal.of_str("tools/post-execute"), exec, result, mk_cb("ret_next", next_dec)))
+}
+
+fn run_ptc_log(ctx JsVal, disp JsVal, content JsVal) JsVal {
+    var wf = gp(ctx.share(), "waterfall")
+    return await_p(call_3(wf, ctx, JsVal.of_str("tools/ptc-dispatch-log"), disp, mk_cb("ret_next", content)))
+}
+
+fn make_exec(tname Str, call_id Str, has_owner bool, sid Str) JsVal {
+    var ex = JsVal.of_object()
+    ex.set_str("name", JsVal.of_str(tname))
+    ex.set_str("callId", JsVal.of_str(call_id))
+    if has_owner {
+        var hdr = JsVal.of_object(); hdr.set_str("id", JsVal.of_str(sid))
+        var sess = JsVal.of_object(); sess.set_str("header", hdr)
+        var ag = JsVal.of_object(); ag.set_str("session", sess)
+        ex.set_str("agent", ag)
+    }
+    return ex
+}
+
+fn make_om_exact(count int) JsVal {
+    var om = JsVal.of_object()
+    om.set_str("kind", JsVal.of_str("exact"))
+    om.set_str("count", JsVal.of_int(count))
+    return om
+}
+
+fn case_1() void {
+    var cid = "case_1_notice_format_and_parse"
+    var ref = JsVal.of_object()
+    ref.set_str("locator", JsVal.of_str("/spill/out.txt"))
+    ref.set_str("retrievalHint", JsVal.of_str("Read the file."))
+    var n0 = format_spill_notice(make_om_exact(42), ref.share(), 0)
+    var n2 = format_spill_notice(make_om_exact(12), ref, 2)
+    var oref = JsVal.of_object()
+    oref.set_str("locator", JsVal.of_str("/spill/报告 (1).txt"))
+    oref.set_str("retrievalHint", JsVal.of_str("Read it.\n\n(additional guidance)"))
+    var n_op = format_spill_notice(make_om_exact(42), oref, 0)
+    var f1 = JsVal.of_object()
+    f1.set_str("n0", JsVal.of_str(n0.clone()))
+    f1.set_str("n2", JsVal.of_str(n2.clone()))
+    f1.set_str("nOpaque", JsVal.of_str(n_op.clone()))
+    emit_trace(cid, 1, "format_notices", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("valid0", JsVal.of_bool(has_spill_notice(n0.clone())))
+    f2.set_str("validPreview", JsVal.of_bool(has_spill_notice("preview\n\n" + n0.clone())))
+    f2.set_str("valid2", JsVal.of_bool(has_spill_notice(n2.clone())))
+    f2.set_str("validOpaque", JsVal.of_bool(has_spill_notice("preview\n\n" + n_op)))
+    f2.set_str("badLeadingZeroImg", JsVal.of_bool(has_spill_notice(str_replace_once(n2.clone(), "2 images", "02 images"))))
+    f2.set_str("badUnsafeImg", JsVal.of_bool(has_spill_notice(str_replace_once(n2, "2 images", "9007199254740992 images"))))
+    f2.set_str("badLeadingZeroCount", JsVal.of_bool(has_spill_notice(str_replace_once(n0.clone(), "42", "0042"))))
+    f2.set_str("badPrefix", JsVal.of_bool(has_spill_notice("prefix" + n0.clone())))
+    f2.set_str("badTrailing", JsVal.of_bool(has_spill_notice(n0 + "\nextra")))
+    emit_trace(cid, 2, "parse_notices", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_retain_content_mixed_and_surrogates"
+    var p_simple = mk_cb("price_simple", JsVal.of_undefined())
+    var p_big = mk_cb("price_big_img", JsVal.of_undefined())
+
+    var a1 = JsVal.of_array()
+    a1.arr_push(text_blk("AA")); a1.arr_push(img_blk("a", 10, 20)); a1.arr_push(text_blk("B1B2B3B4B5")); a1.arr_push(img_blk("b", 10, 20)); a1.arr_push(text_blk("CC"))
+    var r_mixed = retain_content(a1, 12, p_simple.share())
+
+    var a2 = JsVal.of_array()
+    a2.arr_push(text_blk(str_repeat("A", 20))); a2.arr_push(img_blk("a", 10, 20)); a2.arr_push(text_blk(str_repeat("C", 20)))
+    var r_mid = retain_content(a2, 10, p_simple.share())
+
+    var a3 = JsVal.of_array()
+    a3.arr_push(text_blk("A")); a3.arr_push(img_blk("a", 10, 20)); a3.arr_push(text_blk("B"))
+    var r_bnd = retain_content(a3, 6, p_big)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("mixedHead", blk_labels(gp(r_mixed.share(), "head")))
+    f1.set_str("mixedTail", blk_labels(gp(r_mixed.share(), "tail")))
+    f1.set_str("mixedOmittedBytes", gp(r_mixed.share(), "omittedBytes"))
+    f1.set_str("mixedOmittedImages", gp(r_mixed, "omittedImages"))
+    f1.set_str("midHead", blk_labels(gp(r_mid.share(), "head")))
+    f1.set_str("midTail", blk_labels(gp(r_mid.share(), "tail")))
+    f1.set_str("midOmittedBytes", gp(r_mid.share(), "omittedBytes"))
+    f1.set_str("midOmittedImages", gp(r_mid, "omittedImages"))
+    f1.set_str("boundOmittedBytes", gp(r_bnd.share(), "omittedBytes"))
+    f1.set_str("boundOmittedImages", gp(r_bnd, "omittedImages"))
+    emit_trace(cid, 1, "retain_mixed", f1)
+
+    var a4 = JsVal.of_array()
+    a4.arr_push(text_blk("AB")); a4.arr_push(img_blk("a", 10, 20)); a4.arr_push(text_blk("CD"))
+    var r_ov = retain_content(a4, 100, p_simple.share())
+
+    var a5 = JsVal.of_array()
+    a5.arr_push(text_blk("雪")); a5.arr_push(img_blk("a", 10, 20))
+    var r_z = retain_content(a5, 0, p_simple.share())
+
+    var a6 = JsVal.of_array(); a6.arr_push(text_blk("A😀middleZ"))
+    var r_s1 = retain_content(a6, 4, p_simple.share())
+
+    var a7 = JsVal.of_array(); a7.arr_push(text_blk("A😀middle😀Z"))
+    var r_s2 = retain_content(a7, 5, p_simple)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("overlapCount", JsVal.of_int(gp(r_ov.share(), "head").arr_len() + gp(r_ov.share(), "tail").arr_len()))
+    f2.set_str("overlapOmittedBytes", gp(r_ov, "omittedBytes"))
+    f2.set_str("zeroOmittedBytes", gp(r_z.share(), "omittedBytes"))
+    f2.set_str("zeroOmittedImages", gp(r_z, "omittedImages"))
+    f2.set_str("sur1Head", blk_labels(gp(r_s1.share(), "head")))
+    f2.set_str("sur1Tail", blk_labels(gp(r_s1.share(), "tail")))
+    f2.set_str("sur1OmittedBytes", gp(r_s1, "omittedBytes"))
+    f2.set_str("sur2Head", blk_labels(gp(r_s2.share(), "head")))
+    f2.set_str("sur2Tail", blk_labels(gp(r_s2.share(), "tail")))
+    f2.set_str("sur2OmittedBytes", gp(r_s2, "omittedBytes"))
+    emit_trace(cid, 2, "retain_edges_and_surrogates", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_config_disabled_and_read_skip"
+    var neg_err = ""
+    var c_neg = JsVal.of_object(); c_neg.set_str("maxInlineTokens", JsVal.of_int(-1))
+    try { apply(Context.new().js_val, c_neg) } catch m { neg_err = str_or_empty(gp(take_thrown_val(m), "message")) }
+
+    var frac_err = ""
+    var c_frac = JsVal.of_object(); c_frac.set_str("maxInlineTokens", JsVal.of_float(1.5d))
+    try { apply(Context.new().js_val, c_frac) } catch m { frac_err = str_or_empty(gp(take_thrown_val(m), "message")) }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(name))
+    f1.set_str("inject", inject_services())
+    f1.set_str("hasConfig", JsVal.of_bool(config_schema().tag() != TAG_UNDEFINED))
+    f1.set_str("negHasMsg", JsVal.of_bool(str_contains(neg_err, "non-negative integer")))
+    f1.set_str("fracHasMsg", JsVal.of_bool(str_contains(frac_err, "non-negative integer")))
+    emit_trace(cid, 1, "meta_and_config_errors", f1)
+
+    var ctx_off = Context.new().js_val
+    var st_off = make_stub_store(false)
+    provide_svc(ctx_off.share(), "spillStore", st_off.share())
+    apply(ctx_off.share(), JsVal.of_object())
+    var big_txt = str_repeat("x", 500)
+    var rc1 = JsVal.of_array(); rc1.arr_push(text_blk(big_txt.clone()))
+    var r1 = JsVal.of_object(); r1.set_str("content", rc1); r1.set_str("isError", JsVal.of_bool(false))
+    var acc = JsVal.of_object(); acc.set_str("kind", JsVal.of_str("accept"))
+    var dec_off = run_post_execute(ctx_off, make_exec("big", "c-1", true, "s1"), r1, acc.share())
+
+    var ctx_on = Context.new().js_val
+    var st_on = make_stub_store(false)
+    provide_svc(ctx_on.share(), "spillStore", st_on.share())
+    var c_on = JsVal.of_object(); c_on.set_str("maxInlineTokens", JsVal.of_int(10))
+    apply(ctx_on.share(), c_on)
+    var rc2 = JsVal.of_array(); rc2.arr_push(text_blk(big_txt.clone()))
+    var r2 = JsVal.of_object(); r2.set_str("content", rc2); r2.set_str("isError", JsVal.of_bool(false))
+    var dec_read = run_post_execute(ctx_on.share(), make_exec("read", "c-2", true, "s1"), r2, acc.share())
+
+    var rc3 = JsVal.of_array(); rc3.arr_push(text_blk(big_txt))
+    var rsn = JsVal.of_object(); rsn.set_str("type", JsVal.of_str("reasoning")); rsn.set_str("text", JsVal.of_str("why"))
+    rc3.arr_push(rsn)
+    var r3 = JsVal.of_object(); r3.set_str("content", rc3); r3.set_str("isError", JsVal.of_bool(false))
+    var dec_mix = run_post_execute(ctx_on, make_exec("mixed", "c-3", true, "s1"), r3, acc)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("offSaves", JsVal.of_int(gp(st_off, "saves").arr_len()))
+    f2.set_str("offHasContent", JsVal.of_bool(dec_off.has_own(JsKey.str("content"))))
+    f2.set_str("onSaves", JsVal.of_int(gp(st_on, "saves").arr_len()))
+    f2.set_str("readHasContent", JsVal.of_bool(dec_read.has_own(JsKey.str("content"))))
+    f2.set_str("mixedHasContent", JsVal.of_bool(dec_mix.has_own(JsKey.str("content"))))
+    emit_trace(cid, 2, "disabled_read_and_nonretainable", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn run_fallback(cap int, has_store bool, has_owner bool, fail_store bool, txt Str) JsVal {
+    var fc = Context.new().js_val
+    var ws = JsVal.of_array()
+    var _sl = proxy_set(fc.share(), JsKey.str("logger"), make_logger(ws.share()), fc.share())
+    if has_store {
+        provide_svc(fc.share(), "spillStore", make_stub_store(fail_store))
+    }
+    var cfg = JsVal.of_object(); cfg.set_str("maxInlineTokens", JsVal.of_int(cap))
+    apply(fc.share(), cfg)
+    var rc = JsVal.of_array(); rc.arr_push(text_blk(txt))
+    var res = JsVal.of_object(); res.set_str("content", rc); res.set_str("isError", JsVal.of_bool(false))
+    var acc = JsVal.of_object(); acc.set_str("kind", JsVal.of_str("accept"))
+    var dec = run_post_execute(fc, make_exec("big", "call-f", has_owner, "s1"), res, acc)
+    var out = JsVal.of_object()
+    out.set_str("kept", JsVal.of_bool(!dec.has_own(JsKey.str("content"))))
+    out.set_str("warned", JsVal.of_bool(ws.arr_len() > 0))
+    return out
+}
+
+fn case_4() void {
+    var cid = "case_4_oversized_text_spill_and_fallbacks"
+    var ctx = Context.new().js_val
+    var store = make_stub_store(false)
+    var warns = JsVal.of_array()
+    provide_svc(ctx.share(), "spillStore", store.share())
+    var _sl = proxy_set(ctx.share(), JsKey.str("logger"), make_logger(warns), ctx.share())
+    var cfg = JsVal.of_object(); cfg.set_str("maxInlineTokens", JsVal.of_int(64))
+    apply(ctx.share(), cfg)
+
+    var body = str_repeat("HEAD", 200) + str_repeat("TAIL", 200)
+    var rc = JsVal.of_array(); rc.arr_push(text_blk(body.clone()))
+    var res = JsVal.of_object(); res.set_str("content", rc); res.set_str("isError", JsVal.of_bool(false))
+    var acc = JsVal.of_object(); acc.set_str("kind", JsVal.of_str("accept"))
+    var dec = run_post_execute(ctx, make_exec("big", "call-big", true, "s1"), res, acc)
+    var dc = gp(dec, "content")
+    var out_txt = join_texts(dc.share())
+    var saves = gp(store, "saves")
+    var s0 = arr_at(saves.share(), 0)
+    var f1 = JsVal.of_object()
+    f1.set_str("saveCount", JsVal.of_int(saves.arr_len()))
+    f1.set_str("savedLen", JsVal.of_int(str_or_empty(gp(s0.share(), "content")).len()))
+    f1.set_str("suggestedName", JsVal.of_str(str_or_empty(gp(s0.share(), "suggestedName"))))
+    f1.set_str("owner", JsVal.of_str(str_or_empty(gp(gp(s0.share(), "owner"), "sessionId"))))
+    f1.set_str("label", JsVal.of_str(str_or_empty(gp(gp(s0, "source"), "label"))))
+    f1.set_str("blockCount", JsVal.of_int(dc.arr_len()))
+    f1.set_str("startsWithHead", JsVal.of_bool(str_starts_with(out_txt.clone(), "HEAD")))
+    f1.set_str("hasLoc", JsVal.of_bool(str_contains(out_txt.clone(), "Full formatted result stored at: /spill/big.txt")))
+    f1.set_str("hasHint", JsVal.of_bool(str_contains(out_txt, "Use the stub retrieval path.")))
+    f1.set_str("withinCap", JsVal.of_bool(estimate_content(dc) <= 64))
+    emit_trace(cid, 1, "oversized_spill", f1)
+
+    var f_tiny = run_fallback(4, true, true, false, "xxxxx")
+    var f_ns = run_fallback(10, false, true, false, body.clone())
+    var f_no = run_fallback(10, true, false, false, body.clone())
+    var f_fail = run_fallback(10, true, true, true, body)
+    var f2 = JsVal.of_object()
+    f2.set_str("tinyKept", gp(f_tiny.share(), "kept"))
+    f2.set_str("tinyWarned", gp(f_tiny, "warned"))
+    f2.set_str("noStoreKept", gp(f_ns.share(), "kept"))
+    f2.set_str("noStoreWarned", gp(f_ns, "warned"))
+    f2.set_str("noOwnerKept", gp(f_no.share(), "kept"))
+    f2.set_str("noOwnerWarned", gp(f_no, "warned"))
+    f2.set_str("failKept", gp(f_fail.share(), "kept"))
+    f2.set_str("failWarned", gp(f_fail, "warned"))
+    emit_trace(cid, 2, "fallbacks", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_5() void {
+    var cid = "case_5_images_and_ptc_dispatch_log"
+    var ctx = Context.new().js_val
+    var store = make_stub_store(false)
+    var warns = JsVal.of_array()
+    provide_svc(ctx.share(), "spillStore", store.share())
+    var _sl = proxy_set(ctx.share(), JsKey.str("logger"), make_logger(warns), ctx.share())
+    var atts = JsVal.of_object(); atts.set_str("imageHostPath", mk_cb("img_host_path", JsVal.of_undefined()))
+    provide_svc(ctx.share(), "attachments", atts)
+    var fs_svc = JsVal.of_object(); fs_svc.set_str("processPathFromHostPath", mk_cb("proc_path", JsVal.of_undefined()))
+    provide_svc(ctx.share(), "fs", fs_svc)
+    var llm = JsVal.of_object(); llm.set_str("imageRequestPricing", mk_cb("img_req_pricing", JsVal.of_undefined()))
+    provide_svc(ctx.share(), "llm", llm)
+    var cfg = JsVal.of_object(); cfg.set_str("maxInlineTokens", JsVal.of_int(80))
+    apply(ctx.share(), cfg)
+
+    var opts = JsVal.of_object(); opts.set_str("provider", JsVal.of_str("p")); opts.set_str("model", JsVal.of_str("m"))
+    var hdr = JsVal.of_object(); hdr.set_str("id", JsVal.of_str("s-img"))
+    var sess = JsVal.of_object(); sess.set_str("header", hdr); sess.set_str("requestHeader", mk_cb("req_header", JsVal.of_undefined()))
+    var ag = JsVal.of_object(); ag.set_str("options", opts); ag.set_str("session", sess)
+    var par = JsVal.of_object(); par.set_str("name", JsVal.of_str("run_code"))
+    var ptc_exec = JsVal.of_object()
+    ptc_exec.set_str("name", JsVal.of_str("shot"))
+    ptc_exec.set_str("callId", JsVal.of_str("call-shot"))
+    ptc_exec.set_str("parent", par.share())
+    ptc_exec.set_str("agent", ag)
+
+    var rc = JsVal.of_array(); rc.arr_push(text_blk("before")); rc.arr_push(img_blk("a", 64, 32)); rc.arr_push(text_blk("after"))
+    var res = JsVal.of_object(); res.set_str("content", rc); res.set_str("isError", JsVal.of_bool(false))
+    var acc = JsVal.of_object(); acc.set_str("kind", JsVal.of_str("accept"))
+    var dec_img = run_post_execute(ctx.share(), ptc_exec, res, acc.share())
+    var saves = gp(store, "saves")
+    var s0 = arr_at(saves.share(), 0)
+    var saved_img = str_or_empty(gp(s0.share(), "content"))
+    var extra = gp(dec_img.share(), "additionalContexts")
+    var has_extra = !is_nullable(extra.share()) && extra.arr_len() == 1
+    var ex_kind = ""
+    if has_extra { ex_kind = str_or_empty(gp(gp(arr_at(extra, 0), "source"), "kind")) }
+    var f1 = JsVal.of_object()
+    f1.set_str("saveCount", JsVal.of_int(saves.arr_len()))
+    f1.set_str("savedHasImageMarker", JsVal.of_bool(str_contains(saved_img, "[Image: \"/proc/host/aaaaaaaa.png\"; image/png; 64x32. Use read_image to view it.]")))
+    f1.set_str("label", JsVal.of_str(str_or_empty(gp(gp(s0, "source"), "label"))))
+    f1.set_str("hasExtraCtx", JsVal.of_bool(has_extra))
+    f1.set_str("extraSourceKind", JsVal.of_str(ex_kind))
+    f1.set_str("keptImage", JsVal.of_bool(has_image_block(gp(dec_img, "content"))))
+    emit_trace(cid, 1, "ptc_image_spill", f1)
+
+    var big_txt = str_repeat("D", 800)
+    var ex_txt = make_exec("huge", "c-p", true, "s-img")
+    ex_txt.set_str("parent", par)
+    var rc2 = JsVal.of_array(); rc2.arr_push(text_blk(big_txt.clone()))
+    var r2 = JsVal.of_object(); r2.set_str("content", rc2); r2.set_str("isError", JsVal.of_bool(false))
+    var dec_tp = run_post_execute(ctx.share(), ex_txt, r2, acc)
+
+    var disp = JsVal.of_object()
+    disp.set_str("exec", make_exec("run_code", "parent-1", true, "s-img"))
+    disp.set_str("name", JsVal.of_str("huge"))
+    disp.set_str("subCallId", JsVal.of_str("parent-1:ptc:1"))
+    var lc = JsVal.of_array(); lc.arr_push(text_blk(big_txt))
+    var logged = run_ptc_log(ctx, disp, lc)
+    var s1 = arr_at(saves.share(), 1)
+    var f2 = JsVal.of_object()
+    f2.set_str("postExecSkipped", JsVal.of_bool(!dec_tp.has_own(JsKey.str("content"))))
+    f2.set_str("saveCount", JsVal.of_int(saves.arr_len()))
+    f2.set_str("logSaveCallId", JsVal.of_str(str_or_empty(gp(gp(s1.share(), "source"), "callId"))))
+    f2.set_str("logSaveLabel", JsVal.of_str(str_or_empty(gp(gp(s1, "source"), "label"))))
+    f2.set_str("loggedWithinCap", JsVal.of_bool(estimate_content(logged.share()) <= 80))
+    f2.set_str("loggedHasLoc", JsVal.of_bool(str_contains(join_texts(logged), "/spill/huge.txt")))
+    emit_trace(cid, 2, "ptc_dispatch_log_spill", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    case_5()
+    print("ALL_SPEC_PASS|5")
+    return 0
+}

@@ -1,0 +1,201 @@
+// Pure Auto port of `@deepseek-ai/dsh-spill-policy/notice`
+// (`packages/spill/spill-policy/src/notice.ts`, blob 1664a44018cb8b8b7d99099f5f0fe33d54fbf519)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use dsh_output_retention.index.describe_omitted
+
+const SP_OPEN Str = "("
+const SP_CLOSE Str = ")"
+const SP_LOCATION Str = " Full formatted result stored at: "
+const SP_GUIDANCE_SEP Str = ". "
+const SP_SEPARATOR Str = "\n\n"
+const SP_IMG_PREFIX Str = " Omitted "
+const SP_IMG_SUFFIX Str = " images."
+
+fn nt_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn nt_index_of_from(s Str, needle Str, start int) int {
+    var n = s.len()
+    var m = needle.len()
+    if m == 0 {
+        if start < 0 { return 0 }
+        if start > n { return n }
+        return start
+    }
+    var i = start
+    if i < 0 { i = 0 }
+    while i <= n - m {
+        if s.slice(i, i + m).to(Str) == needle {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn nt_starts_with(s Str, prefix Str) bool {
+    var n = s.len()
+    var m = prefix.len()
+    if m > n { return false }
+    return s.slice(0, m).to(Str) == prefix
+}
+
+fn nt_ends_with(s Str, suffix Str) bool {
+    var n = s.len()
+    var m = suffix.len()
+    if m > n { return false }
+    return s.slice(n - m, n).to(Str) == suffix
+}
+
+fn nt_is_ascii_digit(cp int) bool {
+    return cp >= 48 && cp <= 57
+}
+
+fn nt_parse_safe_int_digits(digits Str, require_pos bool) i64 {
+    var n = digits.len()
+    if n == 0 { return -1i64 }
+    if require_pos && digits.char_at(0).to_codepoint() == 48 {
+        return -1i64
+    }
+    var acc = 0i64
+    var i = 0
+    while i < n {
+        var cp = digits.char_at(i).to_codepoint()
+        if !nt_is_ascii_digit(cp) { return -1i64 }
+        var d = (cp - 48).to(i64)
+        if acc > (9007199254740991i64 - d) / 10i64 {
+            return -1i64
+        }
+        acc = acc * 10i64 + d
+        i = i + 1
+    }
+    if require_pos && acc <= 0i64 { return -1i64 }
+    return acc
+}
+
+fn nt_exact_count_offset() int {
+    var z = JsVal.of_object()
+    z.set_str("kind", JsVal.of_str("exact"))
+    z.set_str("count", JsVal.of_int(0))
+    var ex = describe_omitted(z, "bytes")
+    return nt_index_of_from(ex, "0", 0)
+}
+
+fn nt_exact_count_suffix() Str {
+    var z = JsVal.of_object()
+    z.set_str("kind", JsVal.of_str("exact"))
+    z.set_str("count", JsVal.of_int(0))
+    var ex = describe_omitted(z, "bytes")
+    var off = nt_index_of_from(ex.clone(), "0", 0)
+    return ex.slice(off + 1, ex.len()).to(Str)
+}
+
+fn nt_is_omission(raw_text Str) bool {
+    var text = raw_text
+    if nt_ends_with(text.clone(), SP_IMG_SUFFIX) {
+        var p_idx = -1
+        var scan = 0
+        while true {
+            var hit = nt_index_of_from(text.clone(), SP_IMG_PREFIX, scan)
+            if hit < 0 { break }
+            p_idx = hit
+            scan = hit + 1
+        }
+        if p_idx >= 0 {
+            var num_start = p_idx + SP_IMG_PREFIX.len()
+            var num_end = text.len() - SP_IMG_SUFFIX.len()
+            if num_end > num_start {
+                var num_s = text.slice(num_start, num_end).to(Str)
+                var all_digits = true
+                var di = 0
+                while di < num_s.len() {
+                    if !nt_is_ascii_digit(num_s.char_at(di).to_codepoint()) {
+                        all_digits = false
+                        break
+                    }
+                    di = di + 1
+                }
+                if all_digits {
+                    var parsed = nt_parse_safe_int_digits(num_s, true)
+                    if parsed < 0i64 { return false }
+                    text = text.slice(0, p_idx).to(Str)
+                }
+            }
+        }
+    }
+
+    var o_none = JsVal.of_object()
+    o_none.set_str("kind", JsVal.of_str("none"))
+    if text == describe_omitted(o_none, "bytes") { return true }
+
+    var o_unk = JsVal.of_object()
+    o_unk.set_str("kind", JsVal.of_str("unknown"))
+    if text == describe_omitted(o_unk, "bytes") { return true }
+
+    var c_off = nt_exact_count_offset()
+    var c_suf = nt_exact_count_suffix()
+    var tlen = text.len()
+    if tlen < c_off + c_suf.len() { return false }
+    var count_str = text.slice(c_off, tlen - c_suf.len()).to(Str)
+    if count_str.len() == 0 { return false }
+    var count_val = nt_parse_safe_int_digits(count_str.clone(), false)
+    if count_val < 0i64 { return false }
+    var o_ex = JsVal.of_object()
+    o_ex.set_str("kind", JsVal.of_str("exact"))
+    o_ex.set_str("count", JsVal.of_int(0))
+    var ex_tpl = describe_omitted(o_ex, "bytes")
+    var ex_pfx = ex_tpl.slice(0, c_off).to(Str)
+    var expected = ex_pfx + count_val.to(Str) + c_suf
+    return text == expected
+}
+
+/// Format the notice appended to a retained preview, preserving its persisted spelling.
+pub fn format_spill_notice(omitted JsVal, ref JsVal, images int) Str {
+    var img_notice = ""
+    if images > 0 {
+        img_notice = SP_IMG_PREFIX + images.to(Str) + SP_IMG_SUFFIX
+    }
+    var loc = nt_gp(ref.share(), "locator").as_str()
+    var hint = nt_gp(ref, "retrievalHint").as_str()
+    return SP_OPEN + describe_omitted(omitted, "bytes") + img_notice + SP_LOCATION + loc + SP_GUIDANCE_SEP + hint + SP_CLOSE
+}
+
+/// Recognize a final spill-policy notice in persisted text, including notice-only output.
+pub fn has_spill_notice(text Str) bool {
+    if !nt_ends_with(text.clone(), SP_CLOSE) {
+        return false
+    }
+    var start = 0
+    var sep_open = SP_SEPARATOR + SP_OPEN
+    while true {
+        var next = nt_index_of_from(text.clone(), sep_open.clone(), start)
+        var end_idx = text.len() - SP_CLOSE.len()
+        if next >= 0 { end_idx = next }
+        var candidate = ""
+        if end_idx > start {
+            candidate = text.slice(start, end_idx).to(Str)
+        }
+        var location = nt_index_of_from(candidate.clone(), SP_LOCATION, SP_OPEN.len())
+        if nt_starts_with(candidate.clone(), SP_OPEN) && location >= 0 {
+            var om_text = candidate.slice(SP_OPEN.len(), location).to(Str)
+            if nt_is_omission(om_text) {
+                var guide_from = start + location + SP_LOCATION.len()
+                if nt_index_of_from(text.clone(), SP_GUIDANCE_SEP, guide_from) >= 0 {
+                    return true
+                }
+            }
+        }
+        if next < 0 {
+            return false
+        }
+        start = next + SP_SEPARATOR.len()
+    }
+    return false
+}

@@ -1,0 +1,645 @@
+// Pure Auto port of `@deepseek-ai/dsh-spill-policy`
+// (`packages/spill/spill-policy/src/index.ts`, blob faa60400df555be494d1eae0ea1bbcf6fb22c71a)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_output_retention.index.or_encode_utf8
+use dsh_llm.index.create_user_message
+use dsh_llm.index.resolve_image_attachment_access
+use dsh_token_meter.index.estimate_content
+
+pub use notice.format_spill_notice
+pub use notice.has_spill_notice
+pub use retention.retain_content
+
+pub const name Str = "spill-policy"
+
+const GAP_TEXT Str = "\n\n[...]\n\n"
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+pub fn inject_services() JsVal {
+    var a = JsVal.of_array()
+    a.arr_push(JsVal.of_str("tools"))
+    return a
+}
+
+pub fn config_schema() JsVal {
+    var fields = JsVal.of_object()
+    fields.set_str("maxInlineTokens", schema_number().raw)
+    return schema_object(fields).raw
+}
+
+fn sp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn sp_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn sp_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn sp_call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn sp_int(v JsVal) int {
+    if v.tag() == TAG_INT { return v.as_int() }
+    if v.tag() == TAG_FLOAT { return v.as_f64().to(int) }
+    return 0
+}
+
+fn sp_is_non_neg_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int() >= 0 }
+    if t != TAG_FLOAT || !v.is_finite_number() { return false }
+    var f = v.as_f64()
+    if f < 0.0d || f > MAX_SAFE_INT_F64 { return false }
+    if f >= 4503599627370496.0d { return true }
+    var rem = f
+    var chunk = 2251799813685248.0d
+    while chunk >= 2147483648.0d {
+        if rem >= chunk { rem = rem - chunk }
+        chunk = chunk / 2.0d
+    }
+    if rem > 2147483647.0d { return false }
+    return rem.to(int).to(f64) == rem
+}
+
+fn sp_err_str(err JsVal) Str {
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_OBJECT {
+        var m = sp_gp(err.share(), "message")
+        var nm = sp_gp(err, "name")
+        if nm.tag() == TAG_STR && m.tag() == TAG_STR {
+            return nm.as_str() + ": " + m.as_str()
+        }
+        if m.tag() == TAG_STR { return m.as_str() }
+    }
+    return "error"
+}
+
+fn sp_throw_err(msg Str) void {
+    throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+}
+
+fn sp_ctx_get_service(ctx_js JsVal, svc_name Str) JsVal {
+    var gfn = sp_gp(ctx_js.share(), "get")
+    if gfn.tag() == TAG_FUNC {
+        return sp_call_1(gfn, ctx_js, JsVal.of_str(svc_name))
+    }
+    return sp_gp(ctx_js, svc_name)
+}
+
+fn sp_log_warn(ctx_js JsVal, msg Str) void {
+    var logger = sp_gp(ctx_js, "logger")
+    if !is_nullable(logger.share()) {
+        var wf = sp_gp(logger.share(), "warn")
+        if wf.tag() == TAG_FUNC {
+            var _u = sp_call_1(wf, logger, JsVal.of_str(msg))
+        }
+    }
+}
+
+fn sp_make_text_block(txt Str) JsVal {
+    var b = JsVal.of_object()
+    b.set_str("type", JsVal.of_str("text"))
+    b.set_str("text", JsVal.of_str(txt))
+    return b
+}
+
+fn sp_est_single(block JsVal) int {
+    var arr = JsVal.of_array()
+    arr.arr_push(block)
+    return estimate_content(arr)
+}
+
+fn sp_retainable(content JsVal) bool {
+    var i = 0
+    while i < content.arr_len() {
+        var ty = sp_gp(content.arr_get(i), "type")
+        if ty.tag() != TAG_STR { return false }
+        var ts = ty.as_str()
+        if ts != "text" && ts != "image" {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn sp_has_images(content JsVal) bool {
+    var i = 0
+    while i < content.arr_len() {
+        var ty = sp_gp(content.arr_get(i), "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "image" {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn sp_build_price_map(ctx_js JsVal, exec JsVal, images JsVal) JsVal {
+    var rows = JsVal.of_array()
+    if images.arr_len() == 0 {
+        return rows
+    }
+    var agent = sp_gp(exec, "agent")
+    var prov = JsVal.of_undefined()
+    var model = JsVal.of_undefined()
+    if !is_nullable(agent.share()) {
+        var sess = sp_gp(agent.share(), "session")
+        var hdr = JsVal.of_undefined()
+        if !is_nullable(sess.share()) {
+            var rh = sp_gp(sess.share(), "requestHeader")
+            if rh.tag() == TAG_FUNC {
+                hdr = sp_call_0(rh, sess)
+            }
+        }
+        var hcfg = sp_gp(hdr, "config")
+        if !is_nullable(hcfg.share()) {
+            prov = sp_gp(hcfg.share(), "provider")
+            model = sp_gp(hcfg, "model")
+        }
+        var opts = sp_gp(agent, "options")
+        if prov.tag() == TAG_UNDEFINED && !is_nullable(opts.share()) {
+            prov = sp_gp(opts.share(), "provider")
+        }
+        if model.tag() == TAG_UNDEFINED && !is_nullable(opts.share()) {
+            model = sp_gp(opts, "model")
+        }
+    }
+
+    var calc = JsVal.of_undefined()
+    if prov.tag() != TAG_UNDEFINED && model.tag() != TAG_UNDEFINED {
+        var llm = sp_ctx_get_service(ctx_js, "llm")
+        if !is_nullable(llm.share()) {
+            var irp = sp_gp(llm.share(), "imageRequestPricing")
+            if irp.tag() == TAG_FUNC {
+                var a = List<JsVal>.new()
+                a.push(prov)
+                a.push(model)
+                calc = proxy_apply(irp, llm, a)
+            }
+        }
+    }
+    if is_nullable(calc.share()) {
+        sp_throw_err("the current model has no image token calculator")
+        return rows
+    }
+    var prices = sp_call_1(sp_gp(calc.share(), "priceImages"), calc, images.share())
+    if prices.arr_len() != images.arr_len() {
+        sp_throw_err("image token calculator returned an inconsistent occurrence count")
+        return rows
+    }
+    var i = 0
+    while i < images.arr_len() {
+        var cost = prices.arr_get(i)
+        var vis = sp_int(sp_gp(cost.share(), "visualTokens"))
+        var txt_blk = sp_make_text_block(sp_gp(cost, "text").as_str())
+        var total = vis + sp_est_single(txt_blk)
+        var row = JsVal.of_object()
+        row.set_str("img", images.arr_get(i))
+        row.set_str("cost", JsVal.of_int(total))
+        rows.arr_push(row)
+        i = i + 1
+    }
+    return rows
+}
+
+fn sp_full_text(ctx_js JsVal, content JsVal) Str {
+    var out = ""
+    var i = 0
+    while i < content.arr_len() {
+        var blk = content.arr_get(i)
+        var ty = sp_gp(blk.share(), "type").as_str()
+        if ty == "text" {
+            out = out + sp_gp(blk, "text").as_str()
+        } else {
+            var atts = sp_ctx_get_service(ctx_js.share(), "attachments")
+            var fs_svc = sp_ctx_get_service(ctx_js.share(), "fs")
+            var att_ref = sp_gp(blk, "attachment")
+            var access = JsVal.of_undefined()
+            if !is_nullable(atts.share()) && !is_nullable(fs_svc.share()) {
+                var map_fn = sp_mk_cb("map_host_path", fs_svc)
+                access = resolve_image_attachment_access(atts, map_fn, att_ref.share())
+            }
+            if is_nullable(access.share()) {
+                var aid = sp_gp(att_ref, "attachmentId").as_str()
+                sp_throw_err("image " + aid + " has no readable attachment path")
+                return ""
+            }
+            var rpath = js_json_stringify(sp_gp(access, "readonlyPath"))
+            var mtype = sp_gp(att_ref.share(), "mediaType").as_str()
+            var w = sp_int(sp_gp(att_ref.share(), "width"))
+            var h = sp_int(sp_gp(att_ref, "height"))
+            out = out + "\n[Image: " + rpath + "; " + mtype + "; " + w.to(Str) + "x" + h.to(Str) + ". Use read_image to view it.]\n"
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sp_eval_price(price_rows JsVal, block JsVal) int {
+    var ty = sp_gp(block.share(), "type")
+    if ty.tag() == TAG_STR && ty.as_str() == "image" {
+        var i = 0
+        while i < price_rows.arr_len() {
+            var row = price_rows.arr_get(i)
+            if sp_gp(row.share(), "img").same_ref(block.share()) {
+                return sp_int(sp_gp(row, "cost"))
+            }
+            i = i + 1
+        }
+        return 0
+    }
+    return sp_est_single(block)
+}
+
+fn sp_merge_blocks(blocks JsVal) JsVal {
+    var merged = JsVal.of_array()
+    var i = 0
+    while i < blocks.arr_len() {
+        var blk = blocks.arr_get(i)
+        var ty = sp_gp(blk.share(), "type")
+        var is_txt = ty.tag() == TAG_STR && ty.as_str() == "text"
+        if is_txt && merged.arr_len() > 0 {
+            var prev = merged.arr_get(merged.arr_len() - 1)
+            var pty = sp_gp(prev.share(), "type")
+            if pty.tag() == TAG_STR && pty.as_str() == "text" {
+                var combined = sp_gp(prev.share(), "text").as_str() + sp_gp(blk, "text").as_str()
+                prev.set_str("text", JsVal.of_str(combined))
+                i = i + 1
+                continue
+            }
+        }
+        if is_txt {
+            var copy = JsVal.of_object()
+            var keys = blk.own_enumerable_string_keys()
+            var ki = 0
+            while ki < keys.len() {
+                var k = keys.get(ki).clone()
+                copy.set_str(k.clone(), sp_gp(blk.share(), k))
+                ki = ki + 1
+            }
+            merged.arr_push(copy)
+        } else {
+            merged.arr_push(blk)
+        }
+        i = i + 1
+    }
+    return merged
+}
+
+fn sp_bound(st JsVal, exec JsVal, content JsVal, tool_name Str, call_id JsVal, label Str) JsVal {
+    if !sp_retainable(content.share()) {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var ctx_js = sp_gp(st.share(), "ctx")
+    var max_tokens = sp_int(sp_gp(st, "maxTokens"))
+
+    var images = JsVal.of_array()
+    var ii = 0
+    while ii < content.arr_len() {
+        var blk = content.arr_get(ii)
+        var ty = sp_gp(blk.share(), "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "image" {
+            images.arr_push(blk)
+        }
+        ii = ii + 1
+    }
+
+    var failed = false
+    var caught = JsVal.of_undefined()
+    var price_rows = JsVal.of_array()
+    var over_budget = false
+    var save_p = JsVal.of_undefined()
+    var total_bytes = 0
+    try {
+        price_rows = sp_build_price_map(ctx_js.share(), exec.share(), images.share())
+        var total_tok = 0
+        var ci = 0
+        while ci < content.arr_len() {
+            total_tok = total_tok + sp_eval_price(price_rows.share(), content.arr_get(ci))
+            ci = ci + 1
+        }
+        if total_tok > max_tokens {
+            over_budget = true
+            var agent = sp_gp(exec, "agent")
+            var owner = JsVal.of_undefined()
+            if !is_nullable(agent.share()) {
+                var sess = sp_gp(agent, "session")
+                if !is_nullable(sess.share()) {
+                    var hdr = sp_gp(sess, "header")
+                    if !is_nullable(hdr.share()) {
+                        owner = sp_gp(hdr, "id")
+                    }
+                }
+            }
+            if is_nullable(owner.share()) {
+                sp_throw_err("no session owner for " + tool_name + " " + label)
+            } else {
+                var spill_store = sp_ctx_get_service(ctx_js.share(), "spillStore")
+                if is_nullable(spill_store.share()) {
+                    sp_throw_err("no ctx.spillStore backend loaded")
+                } else {
+                    var text_dump = sp_full_text(ctx_js.share(), content.share())
+                    var bi = 0
+                    while bi < content.arr_len() {
+                        var b = content.arr_get(bi)
+                        var bty = sp_gp(b.share(), "type")
+                        if bty.tag() == TAG_STR && bty.as_str() == "text" {
+                            total_bytes = total_bytes + or_encode_utf8(sp_gp(b, "text").as_str()).len()
+                        }
+                        bi = bi + 1
+                    }
+                    var own_obj = JsVal.of_object()
+                    own_obj.set_str("sessionId", owner)
+                    var src_obj = JsVal.of_object()
+                    src_obj.set_str("kind", JsVal.of_str("tool"))
+                    src_obj.set_str("toolName", JsVal.of_str(tool_name.clone()))
+                    src_obj.set_str("callId", call_id)
+                    src_obj.set_str("label", JsVal.of_str(label))
+                    var save_in = JsVal.of_object()
+                    save_in.set_str("owner", own_obj)
+                    save_in.set_str("source", src_obj)
+                    save_in.set_str("suggestedName", JsVal.of_str(tool_name.clone() + ".txt"))
+                    save_in.set_str("content", JsVal.of_str(text_dump))
+                    save_p = promise_resolve(sp_call_1(sp_gp(spill_store.share(), "saveText"), spill_store, save_in))
+                }
+            }
+        }
+    } catch m {
+        failed = true
+        caught = take_thrown_val(m)
+    }
+
+    if failed {
+        sp_log_warn(ctx_js, "spill-policy: " + sp_err_str(caught) + "; keeping the inline content")
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if !over_budget {
+        return promise_resolve(JsVal.of_undefined())
+    }
+
+    var b_st = JsVal.of_object()
+    b_st.set_str("ctx", ctx_js)
+    b_st.set_str("maxTokens", JsVal.of_int(max_tokens))
+    b_st.set_str("toolName", JsVal.of_str(tool_name))
+    b_st.set_str("content", content)
+    b_st.set_str("priceRows", price_rows)
+    b_st.set_str("totalBytes", JsVal.of_int(total_bytes))
+    b_st.set_str("imageCount", JsVal.of_int(images.arr_len()))
+    return promise_then(save_p, sp_mk_cb("bound_saved", b_st.share()), sp_mk_cb("bound_err", b_st))
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "map_host_path" {
+        return sp_call_1(sp_gp(st.share(), "processPathFromHostPath"), st, sp_arg(args, 0))
+    }
+    if op == "price_cb" {
+        return JsVal.of_int(sp_eval_price(st, sp_arg(args, 0)))
+    }
+    if op == "bound_err" {
+        sp_log_warn(sp_gp(st, "ctx"), "spill-policy: " + sp_err_str(sp_arg(args, 0)) + "; keeping the inline content")
+        return JsVal.of_undefined()
+    }
+    if op == "bound_saved" {
+        var ref = sp_arg(args, 0)
+        var ctx_js = sp_gp(st.share(), "ctx")
+        var max_tokens = sp_int(sp_gp(st.share(), "maxTokens"))
+        var tool_name = sp_gp(st.share(), "toolName").as_str()
+        var content = sp_gp(st.share(), "content")
+        var price_rows = sp_gp(st.share(), "priceRows")
+        var total_bytes = sp_int(sp_gp(st.share(), "totalBytes"))
+        var img_count = sp_int(sp_gp(st, "imageCount"))
+
+        var failed = false
+        var caught = JsVal.of_undefined()
+        var out_blocks = JsVal.of_undefined()
+        try {
+            var worst_om = JsVal.of_object()
+            worst_om.set_str("kind", JsVal.of_str("exact"))
+            worst_om.set_str("count", JsVal.of_int(total_bytes))
+            var worst_notice = sp_make_text_block(format_spill_notice(worst_om, ref.share(), img_count))
+            var gap_blk = sp_make_text_block(GAP_TEXT)
+            var worst_text = "\n\n" + sp_gp(worst_notice.share(), "text").as_str()
+            var reserved = sp_eval_price(price_rows.share(), gap_blk.share()) + sp_eval_price(price_rows.share(), sp_make_text_block(worst_text))
+            if sp_eval_price(price_rows.share(), worst_notice) > max_tokens {
+                sp_throw_err("spill notice for " + tool_name + " exceeds maxInlineTokens")
+            } else {
+                var budget = max_tokens - reserved
+                if budget < 0 { budget = 0 }
+                var retained = retain_content(content, budget, sp_mk_cb("price_cb", price_rows))
+                var fin_om = JsVal.of_object()
+                fin_om.set_str("kind", JsVal.of_str("exact"))
+                fin_om.set_str("count", sp_gp(retained.share(), "omittedBytes"))
+                var footer = sp_make_text_block(format_spill_notice(fin_om, ref, sp_int(sp_gp(retained.share(), "omittedImages"))))
+                var head = sp_gp(retained.share(), "head")
+                var tail = sp_gp(retained, "tail")
+                var raw_out = JsVal.of_array()
+                if head.arr_len() + tail.arr_len() == 0 {
+                    raw_out.arr_push(footer)
+                } else {
+                    var hi = 0
+                    while hi < head.arr_len() { raw_out.arr_push(head.arr_get(hi)); hi = hi + 1 }
+                    raw_out.arr_push(gap_blk)
+                    var ti = 0
+                    while ti < tail.arr_len() { raw_out.arr_push(tail.arr_get(ti)); ti = ti + 1 }
+                    raw_out.arr_push(sp_make_text_block("\n\n" + sp_gp(footer, "text").as_str()))
+                }
+                out_blocks = sp_merge_blocks(raw_out)
+            }
+        } catch m {
+            failed = true
+            caught = take_thrown_val(m)
+        }
+        if failed {
+            sp_log_warn(ctx_js, "spill-policy: " + sp_err_str(caught) + "; keeping the inline content")
+            return JsVal.of_undefined()
+        }
+        return out_blocks
+    }
+    if op == "on_post_execute" {
+        var exec = sp_arg(args, 0)
+        var result = sp_arg(args, 1)
+        var next_fn = sp_arg(args, 2)
+        var pe_st = JsVal.of_object()
+        pe_st.set_str("st", st)
+        pe_st.set_str("exec", exec)
+        pe_st.set_str("result", result)
+        return promise_then(promise_resolve(sp_call_0(next_fn, JsVal.of_undefined())), sp_mk_cb("pe_after_next", pe_st), JsVal.of_undefined())
+    }
+    if op == "pe_after_next" {
+        var dec = sp_arg(args, 0)
+        var exec = sp_gp(st.share(), "exec")
+        var result = sp_gp(st.share(), "result")
+        var eng_st = sp_gp(st, "st")
+        var kind_v = sp_gp(dec.share(), "kind")
+        var name_v = sp_gp(exec.share(), "name")
+        if kind_v.tag() != TAG_STR || kind_v.as_str() != "accept" || dec.has_own(JsKey.str("value")) || (name_v.tag() == TAG_STR && name_v.as_str() == "read") {
+            return promise_resolve(dec)
+        }
+        var content = sp_gp(dec.share(), "content")
+        if is_nullable(content.share()) {
+            content = sp_gp(result.share(), "content")
+        }
+        var has_img = sp_has_images(content.share())
+        var has_parent = !is_nullable(sp_gp(exec.share(), "parent"))
+        if has_parent && !has_img {
+            return promise_resolve(dec)
+        }
+        var label = "result"
+        if has_parent { label = "dispatch" }
+        var bp = sp_bound(eng_st, exec.share(), content, name_v.as_str(), sp_gp(exec, "callId"), label)
+        var fin_st = JsVal.of_object()
+        fin_st.set_str("dec", dec)
+        fin_st.set_str("result", result)
+        fin_st.set_str("hasParent", JsVal.of_bool(has_parent))
+        fin_st.set_str("hasImg", JsVal.of_bool(has_img))
+        return promise_then(bp, sp_mk_cb("pe_after_bound", fin_st), JsVal.of_undefined())
+    }
+    if op == "pe_after_bound" {
+        var retained = sp_arg(args, 0)
+        var dec = sp_gp(st.share(), "dec")
+        if is_nullable(retained.share()) {
+            return dec
+        }
+        var extra = JsVal.of_array()
+        var prev_extra = sp_gp(dec, "additionalContexts")
+        if !is_nullable(prev_extra.share()) {
+            var i = 0
+            while i < prev_extra.arr_len() {
+                extra.arr_push(prev_extra.arr_get(i))
+                i = i + 1
+            }
+        }
+        var has_parent = sp_gp(st.share(), "hasParent").as_bool()
+        var has_img = sp_gp(st.share(), "hasImg").as_bool()
+        var is_err_v = sp_gp(sp_gp(st, "result"), "isError")
+        var is_err = is_err_v.tag() == TAG_BOOL && is_err_v.as_bool()
+        if has_parent && !is_err && has_img && !sp_has_images(retained.share()) {
+            var src = JsVal.of_object()
+            src.set_str("kind", JsVal.of_str("ptc-mode"))
+            var u_in = JsVal.of_object()
+            u_in.set_str("content", retained.share())
+            u_in.set_str("source", src)
+            extra.arr_push(create_user_message(u_in))
+        }
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("accept"))
+        out.set_str("content", retained)
+        if extra.arr_len() > 0 {
+            out.set_str("additionalContexts", extra)
+        }
+        return out
+    }
+    if op == "on_ptc_log" {
+        var disp = sp_arg(args, 0)
+        var next_fn = sp_arg(args, 1)
+        var l_st = JsVal.of_object()
+        l_st.set_str("st", st)
+        l_st.set_str("disp", disp)
+        return promise_then(promise_resolve(sp_call_0(next_fn, JsVal.of_undefined())), sp_mk_cb("ptc_after_next", l_st), JsVal.of_undefined())
+    }
+    if op == "ptc_after_next" {
+        var content = sp_arg(args, 0)
+        var disp = sp_gp(st.share(), "disp")
+        var bp = sp_bound(
+            sp_gp(st, "st"),
+            sp_gp(disp.share(), "exec"),
+            content.share(),
+            sp_gp(disp.share(), "name").as_str(),
+            sp_gp(disp, "subCallId"),
+            "dispatch",
+        )
+        var f_st = JsVal.of_object()
+        f_st.set_str("content", content)
+        return promise_then(bp, sp_mk_cb("ptc_after_bound", f_st), JsVal.of_undefined())
+    }
+    if op == "ptc_after_bound" {
+        var retained = sp_arg(args, 0)
+        if is_nullable(retained.share()) {
+            return sp_gp(st, "content")
+        }
+        return retained
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn sp_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+/// Mount token retention for accepted tool results and PTC log copies.
+pub fn apply(ctx_js JsVal, config JsVal) void {
+    var cap = sp_gp(config, "maxInlineTokens")
+    if cap.tag() == TAG_UNDEFINED {
+        return
+    }
+    if !sp_is_non_neg_safe_int(cap.share()) {
+        sp_throw_err("spill-policy: maxInlineTokens must be a non-negative integer (got " + js_json_stringify(cap) + ")")
+        return
+    }
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("maxTokens", JsVal.of_int(sp_int(cap)))
+
+    var on_fn = sp_gp(ctx_js.share(), "on")
+    var opts = JsVal.of_object()
+    opts.set_str("prepend", JsVal.of_bool(true))
+    var _l1 = sp_call_3(on_fn.share(), ctx_js.share(), JsVal.of_str("tools/post-execute"), sp_mk_cb("on_post_execute", st.share()), opts.share())
+    var _l2 = sp_call_3(on_fn, ctx_js, JsVal.of_str("tools/ptc-dispatch-log"), sp_mk_cb("on_ptc_log", st), opts)
+}
