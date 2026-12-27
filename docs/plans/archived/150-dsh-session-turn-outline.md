@@ -1,6 +1,6 @@
 # PLAN-150 · `@deepseek-ai/dsh-session-turn-outline` 会话回合大纲投影单元（**4/4 完整包**）
 
-- **状态**：实施中（2026-12-27）
+- **状态**：已完成并归档（2026-12-27；[交付报告](../../reports/150-dsh-session-turn-outline.md) · [复审](../../reviews/150-dsh-session-turn-outline.md)）
 - **基线提交**：`26eddec`（`main`）
 - **上游锚点**：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 - **前置计划**：`010`, `027`, `052`, `053`
