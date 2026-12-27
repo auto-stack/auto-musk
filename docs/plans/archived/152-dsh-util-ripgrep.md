@@ -1,6 +1,6 @@
 # PLAN-152 · `@deepseek-ai/dsh-util-ripgrep` 打包 ripgrep 解析与流式行读取（**1/1 完整包**）
 
-- **状态**：实施中（2026-12-28）
+- **状态**：已完成并归档（2026-12-28；[交付报告](../../reports/152-dsh-util-ripgrep.md) · [复审](../../reviews/152-dsh-util-ripgrep.md)）
 - **基线提交**：`0e14e0c`（`main`）
 - **上游锚点**：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 - **前置计划**：`010`, `027`, `082`
