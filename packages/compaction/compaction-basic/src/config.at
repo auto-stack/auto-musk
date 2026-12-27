@@ -1,0 +1,547 @@
+// Pure Auto port of `@deepseek-ai/dsh-compaction-basic/config`
+// (`packages/compaction/compaction-basic/src/config.ts`, blob 3792d9694a5cc494407b03b3fb054a52d0a951d7)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use util_values.index.deep_freeze
+
+const DEFAULT_THRESHOLD_RATIO f64 = 0.8d
+const DEFAULT_RETAIN_RATIO f64 = 0.16d
+const DEFAULT_HEADROOM_TOKENS int = 65536
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+// ============================================================================
+// JS & numeric helpers
+// ============================================================================
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn is_unknown_record(v JsVal) bool {
+    var t = v.tag()
+    if t != TAG_OBJECT { return false }
+    return true
+}
+
+fn is_finite_num(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT || t == TAG_NEG_ZERO { return true }
+    if t != TAG_FLOAT { return false }
+    return v.is_finite_number()
+}
+
+fn num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn f64_is_int(f f64) bool {
+    if f < 0.0d {
+        return f64_is_int(0.0d - f)
+    }
+    if f >= 4503599627370496.0d {
+        return true
+    }
+    var rem = f
+    var chunk = 2251799813685248.0d
+    while chunk >= 2147483648.0d {
+        if rem >= chunk {
+            rem = rem - chunk
+        }
+        chunk = chunk / 2.0d
+    }
+    if rem > 2147483647.0d {
+        return false
+    }
+    var iv = rem.to(int)
+    return iv.to(f64) == rem
+}
+
+fn is_js_integer(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT || t == TAG_NEG_ZERO { return true }
+    if t != TAG_FLOAT { return false }
+    if !v.is_finite_number() { return false }
+    return f64_is_int(v.as_f64())
+}
+
+fn num_to_int(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int() }
+    if t == TAG_NEG_ZERO { return 0 }
+    if t == TAG_FLOAT { return v.as_f64().to(int) }
+    return 0
+}
+
+fn fmt_val(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_UNDEFINED { return "undefined" }
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_FLOAT {
+        if !v.is_finite_number() {
+            var f = v.as_f64()
+            if f != f { return "NaN" }
+            if f > 0.0d { return "Infinity" }
+            return "-Infinity"
+        }
+        return js_json_stringify(v)
+    }
+    return js_json_stringify(v)
+}
+
+fn make_err(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg)
+}
+
+fn throw_err(msg Str) void {
+    throw_js_val(make_err(msg))
+}
+
+pub fn create_target_pressure_config_error(target_key Str, message Str) JsVal {
+    var e = make_err(message)
+    e.set_str("targetKey", JsVal.of_str(target_key))
+    e.set_str("isTargetPressureConfigError", JsVal.of_bool(true))
+    return e
+}
+
+pub fn is_target_pressure_config_error(val JsVal) bool {
+    if is_nullable(val.share()) { return false }
+    var flag = gp(val, "isTargetPressureConfigError")
+    return flag.tag() == TAG_BOOL && flag.as_bool()
+}
+
+fn throw_target_err(target_key Str, msg Str) void {
+    throw_js_val(create_target_pressure_config_error(target_key, msg))
+}
+
+// ============================================================================
+// Key allow-lists & validators
+// ============================================================================
+
+fn is_policy_key(k Str) bool {
+    return k == "thresholdRatio" || k == "headroomTokens" || k == "retainRatio" || k == "retainTokens" || k == "summarizationProvider" || k == "summarizationModel" || k == "maxTokens" || k == "compactionRetries" || k == "maxOverflowRetries"
+}
+
+fn is_basic_config_key(k Str) bool {
+    return is_policy_key(k.clone()) || k == "modelPolicies" || k == "auto"
+}
+
+fn is_model_policy_key(k Str) bool {
+    return is_policy_key(k.clone()) || k == "provider" || k == "model"
+}
+
+fn validate_basic_keys(cfg JsVal, label Str) void {
+    if is_nullable(cfg.share()) { return }
+    var keys = cfg.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if !is_basic_config_key(k.clone()) {
+            throw_err(label + ": unknown key \"" + k + "\"")
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn validate_model_keys(cfg JsVal, label Str) void {
+    if is_nullable(cfg.share()) { return }
+    var keys = cfg.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if !is_model_policy_key(k.clone()) {
+            throw_err(label + ": unknown key \"" + k + "\"")
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn assert_non_empty_string(field Str, value JsVal) void {
+    if value.tag() != TAG_STR || value.as_str().len() == 0 {
+        throw_err(field + " must be a non-empty string")
+    }
+}
+
+fn assert_positive_integer(field Str, value JsVal) void {
+    if !is_js_integer(value.share()) || num_f64(value.share()) <= 0.0d {
+        throw_err(field + " (" + fmt_val(value) + ") must be a positive integer")
+    }
+}
+
+fn assert_non_negative_integer(field Str, value JsVal) void {
+    if !is_js_integer(value.share()) || num_f64(value.share()) < 0.0d {
+        throw_err(field + " (" + fmt_val(value) + ") must be a non-negative integer")
+    }
+}
+
+fn assert_ratio(field Str, value JsVal) void {
+    if !is_finite_num(value.share()) || num_f64(value.share()) <= 0.0d || num_f64(value.share()) > 1.0d {
+        throw_err(field + " (" + fmt_val(value) + ") must be a number in (0, 1]")
+    }
+}
+
+fn validate_summarization_pair(cfg JsVal, label Str) void {
+    var provider = gp(cfg.share(), "summarizationProvider")
+    var model = gp(cfg, "summarizationModel")
+    if provider.tag() != TAG_UNDEFINED && provider.tag() != TAG_STR {
+        throw_err(label + ".summarizationProvider must be a string")
+        return
+    }
+    if model.tag() != TAG_UNDEFINED && model.tag() != TAG_STR {
+        throw_err(label + ".summarizationModel must be a string")
+        return
+    }
+    if provider.tag() == TAG_UNDEFINED && model.tag() == TAG_UNDEFINED {
+        return
+    }
+    if provider.tag() == TAG_UNDEFINED || model.tag() == TAG_UNDEFINED {
+        throw_err(label + ": summarizationProvider and summarizationModel must be set together as an empty or non-empty pair")
+        return
+    }
+    var p_empty = provider.as_str().len() == 0
+    var m_empty = model.as_str().len() == 0
+    if p_empty != m_empty {
+        throw_err(label + ": summarizationProvider and summarizationModel must be set together as an empty or non-empty pair")
+    }
+}
+
+fn validate_policy(cfg JsVal, label Str) void {
+    var threshold_ratio = gp(cfg.share(), "thresholdRatio")
+    var headroom_tokens = gp(cfg.share(), "headroomTokens")
+    var retain_ratio = gp(cfg.share(), "retainRatio")
+    var retain_tokens = gp(cfg.share(), "retainTokens")
+    var max_tokens = gp(cfg.share(), "maxTokens")
+    var compaction_retries = gp(cfg.share(), "compactionRetries")
+    var max_overflow_retries = gp(cfg.share(), "maxOverflowRetries")
+
+    if threshold_ratio.tag() != TAG_UNDEFINED { assert_ratio(label.clone() + ".thresholdRatio", threshold_ratio) }
+    if headroom_tokens.tag() != TAG_UNDEFINED { assert_non_negative_integer(label.clone() + ".headroomTokens", headroom_tokens) }
+    if retain_ratio.tag() != TAG_UNDEFINED { assert_ratio(label.clone() + ".retainRatio", retain_ratio.share()) }
+    if retain_tokens.tag() != TAG_UNDEFINED { assert_non_negative_integer(label.clone() + ".retainTokens", retain_tokens.share()) }
+    if retain_ratio.tag() != TAG_UNDEFINED && retain_tokens.tag() != TAG_UNDEFINED {
+        throw_err(label.clone() + ": retainRatio and retainTokens are mutually exclusive")
+    }
+    if max_tokens.tag() != TAG_UNDEFINED { assert_positive_integer(label.clone() + ".maxTokens", max_tokens) }
+    if compaction_retries.tag() != TAG_UNDEFINED { assert_non_negative_integer(label.clone() + ".compactionRetries", compaction_retries) }
+    if max_overflow_retries.tag() != TAG_UNDEFINED { assert_non_negative_integer(label.clone() + ".maxOverflowRetries", max_overflow_retries) }
+    validate_summarization_pair(cfg, label)
+}
+
+fn resolve_retention(cfg JsVal, fallback JsVal) JsVal {
+    var rt = gp(cfg.share(), "retainTokens")
+    if rt.tag() != TAG_UNDEFINED {
+        var o = JsVal.of_object()
+        o.set_str("retainTokens", rt)
+        return o
+    }
+    var rr = gp(cfg, "retainRatio")
+    if rr.tag() != TAG_UNDEFINED {
+        var o2 = JsVal.of_object()
+        o2.set_str("retainRatio", rr)
+        return o2
+    }
+    return fallback
+}
+
+fn validate_ratio_retention(threshold_ratio JsVal, retention JsVal, label Str) void {
+    var rr = gp(retention, "retainRatio")
+    if rr.tag() != TAG_UNDEFINED && num_f64(rr.share()) >= num_f64(threshold_ratio.share()) {
+        throw_err(label + ": retainRatio (" + fmt_val(rr) + ") must be less than the resolved thresholdRatio (" + fmt_val(threshold_ratio) + ")")
+    }
+}
+
+fn clone_obj(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn resolve_model_policies(configured JsVal) JsVal {
+    var out = JsVal.of_array()
+    if configured.tag() == TAG_UNDEFINED { return out }
+    if !is_arr(configured.share()) {
+        throw_err("BasicCompactionConfig: modelPolicies must be an array")
+        return out
+    }
+    var seen = List<Str>.new()
+    var i = 0
+    var n = configured.arr_len()
+    while i < n {
+        var src = configured.arr_get(i)
+        var label = "BasicCompactionConfig: modelPolicies[" + i.to(Str) + "]"
+        if !is_unknown_record(src.share()) {
+            throw_err(label + " must be an object")
+            return out
+        }
+        validate_model_keys(src.share(), label.clone())
+        var prov = gp(src.share(), "provider")
+        var model = gp(src.share(), "model")
+        assert_non_empty_string(label.clone() + ".provider", prov.share())
+        assert_non_empty_string(label.clone() + ".model", model.share())
+        validate_policy(src.share(), label)
+        var key = prov.as_str() + "\u{0}" + model.as_str()
+        var j = 0
+        var dup = false
+        while j < seen.len() {
+            if seen.get(j).clone() == key { dup = true }
+            j = j + 1
+        }
+        if dup {
+            throw_err("BasicCompactionConfig: duplicate model policy for " + prov.as_str() + "/" + model.as_str())
+            return out
+        }
+        seen.push(key.move)
+        out.arr_push(clone_obj(src))
+        i = i + 1
+    }
+    return out
+}
+
+// ============================================================================
+// Public API
+// ============================================================================
+
+pub fn resolve_config(config JsVal) JsVal {
+    var cfg = config
+    if cfg.tag() == TAG_UNDEFINED {
+        cfg = JsVal.of_object()
+    }
+    validate_basic_keys(cfg.share(), "BasicCompactionConfig")
+    validate_policy(cfg.share(), "BasicCompactionConfig")
+    var auto_v = gp(cfg.share(), "auto")
+    if auto_v.tag() != TAG_UNDEFINED && auto_v.tag() != TAG_BOOL {
+        throw_err("BasicCompactionConfig: auto must be a boolean")
+    }
+    var headroom_v = gp(cfg.share(), "headroomTokens")
+    var headroom = JsVal.of_int(DEFAULT_HEADROOM_TOKENS)
+    if headroom_v.tag() != TAG_UNDEFINED { headroom = headroom_v }
+
+    var cfg_max_v = gp(cfg.share(), "maxTokens")
+    var max_tokens = headroom.share()
+    if cfg_max_v.tag() != TAG_UNDEFINED { max_tokens = cfg_max_v.share() }
+    assert_positive_integer("BasicCompactionConfig.maxTokens (explicit or from headroomTokens)", max_tokens.share())
+
+    var tr_v = gp(cfg.share(), "thresholdRatio")
+    var threshold_ratio = JsVal.of_float(DEFAULT_THRESHOLD_RATIO)
+    if tr_v.tag() != TAG_UNDEFINED { threshold_ratio = tr_v }
+
+    var fallback_ret = JsVal.of_object()
+    fallback_ret.set_str("retainRatio", JsVal.of_float(DEFAULT_RETAIN_RATIO))
+    var retention = resolve_retention(cfg.share(), fallback_ret)
+    validate_ratio_retention(threshold_ratio.share(), retention.share(), "BasicCompactionConfig")
+
+    var policies = resolve_model_policies(gp(cfg.share(), "modelPolicies"))
+    var i = 0
+    var pn = policies.arr_len()
+    while i < pn {
+        var pol = policies.arr_get(i)
+        var p_max = gp(pol.share(), "maxTokens")
+        var p_head = gp(pol.share(), "headroomTokens")
+        if p_max.tag() == TAG_UNDEFINED && cfg_max_v.tag() == TAG_UNDEFINED && p_head.tag() != TAG_UNDEFINED {
+            pol.set_str("maxTokens", p_head)
+            p_max = gp(pol.share(), "maxTokens")
+        }
+        var eff_max = max_tokens.share()
+        if p_max.tag() != TAG_UNDEFINED { eff_max = p_max }
+        var p_label = "BasicCompactionConfig: modelPolicies[" + i.to(Str) + "]"
+        assert_positive_integer(p_label.clone() + ".maxTokens (explicit or from headroomTokens)", eff_max)
+        var p_tr = gp(pol.share(), "thresholdRatio")
+        var eff_tr = threshold_ratio.share()
+        if p_tr.tag() != TAG_UNDEFINED { eff_tr = p_tr }
+        validate_ratio_retention(eff_tr, resolve_retention(pol, retention.share()), p_label)
+        i = i + 1
+    }
+
+    var sp_v = gp(cfg.share(), "summarizationProvider")
+    var sp = JsVal.of_str("")
+    if sp_v.tag() != TAG_UNDEFINED { sp = sp_v }
+    var sm_v = gp(cfg.share(), "summarizationModel")
+    var sm = JsVal.of_str("")
+    if sm_v.tag() != TAG_UNDEFINED { sm = sm_v }
+    var cr_v = gp(cfg.share(), "compactionRetries")
+    var cr = JsVal.of_int(1)
+    if cr_v.tag() != TAG_UNDEFINED { cr = cr_v }
+    var mor_v = gp(cfg.share(), "maxOverflowRetries")
+    var mor = JsVal.of_int(1)
+    if mor_v.tag() != TAG_UNDEFINED { mor = mor_v }
+    var eff_auto = JsVal.of_bool(true)
+    if auto_v.tag() != TAG_UNDEFINED { eff_auto = auto_v }
+
+    var out = JsVal.of_object()
+    out.set_str("thresholdRatio", threshold_ratio)
+    out.set_str("headroomTokens", headroom)
+    var rr = gp(retention.share(), "retainRatio")
+    if rr.tag() != TAG_UNDEFINED {
+        out.set_str("retainRatio", rr)
+    } else {
+        out.set_str("retainTokens", gp(retention, "retainTokens"))
+    }
+    out.set_str("summarizationProvider", sp)
+    out.set_str("summarizationModel", sm)
+    out.set_str("maxTokens", max_tokens)
+    out.set_str("compactionRetries", cr)
+    out.set_str("maxOverflowRetries", mor)
+    out.set_str("modelPolicies", policies)
+    out.set_str("auto", eff_auto)
+    return deep_freeze(out)
+}
+
+pub fn resolve_target_policy(config JsVal, target JsVal) JsVal {
+    var t_prov = gp(target.share(), "provider").as_str()
+    var t_model = gp(target, "model").as_str()
+    var policies = gp(config.share(), "modelPolicies")
+    var ov = JsVal.of_undefined()
+    var i = 0
+    while i < policies.arr_len() {
+        var pol = policies.arr_get(i)
+        if gp(pol.share(), "provider").as_str() == t_prov && gp(pol.share(), "model").as_str() == t_model {
+            ov = pol
+            i = policies.arr_len()
+        } else {
+            i = i + 1
+        }
+    }
+    var inh_ret = JsVal.of_object()
+    var c_rt = gp(config.share(), "retainTokens")
+    if c_rt.tag() == TAG_UNDEFINED {
+        inh_ret.set_str("retainRatio", gp(config.share(), "retainRatio"))
+    } else {
+        inh_ret.set_str("retainTokens", c_rt)
+    }
+    var ov_src = JsVal.of_object()
+    if !is_nullable(ov.share()) { ov_src = ov.share() }
+    var ret = resolve_retention(ov_src.share(), inh_ret)
+
+    var t_obj = JsVal.of_object()
+    t_obj.set_str("provider", JsVal.of_str(t_prov))
+    t_obj.set_str("model", JsVal.of_str(t_model))
+
+    var tr = gp(ov_src.share(), "thresholdRatio")
+    if tr.tag() == TAG_UNDEFINED { tr = gp(config.share(), "thresholdRatio") }
+    var ht = gp(ov_src.share(), "headroomTokens")
+    if ht.tag() == TAG_UNDEFINED { ht = gp(config.share(), "headroomTokens") }
+    var sp = gp(ov_src.share(), "summarizationProvider")
+    if sp.tag() == TAG_UNDEFINED { sp = gp(config.share(), "summarizationProvider") }
+    var sm = gp(ov_src.share(), "summarizationModel")
+    if sm.tag() == TAG_UNDEFINED { sm = gp(config.share(), "summarizationModel") }
+    var mt = gp(ov_src.share(), "maxTokens")
+    if mt.tag() == TAG_UNDEFINED { mt = gp(config.share(), "maxTokens") }
+    var cr = gp(ov_src.share(), "compactionRetries")
+    if cr.tag() == TAG_UNDEFINED { cr = gp(config.share(), "compactionRetries") }
+    var mor = gp(ov_src, "maxOverflowRetries")
+    if mor.tag() == TAG_UNDEFINED { mor = gp(config, "maxOverflowRetries") }
+
+    var out = JsVal.of_object()
+    out.set_str("target", t_obj)
+    out.set_str("thresholdRatio", tr)
+    out.set_str("headroomTokens", ht)
+    var rr = gp(ret.share(), "retainRatio")
+    if rr.tag() != TAG_UNDEFINED {
+        out.set_str("retainRatio", rr)
+    } else {
+        out.set_str("retainTokens", gp(ret, "retainTokens"))
+    }
+    out.set_str("summarizationProvider", sp)
+    out.set_str("summarizationModel", sm)
+    out.set_str("maxTokens", mt)
+    out.set_str("compactionRetries", cr)
+    out.set_str("maxOverflowRetries", mor)
+    return deep_freeze(out)
+}
+
+pub fn resolve_compact_spec(policy JsVal, context_window JsVal, reserved_completion_tokens JsVal) JsVal {
+    var target = gp(policy.share(), "target")
+    var t_prov = gp(target.share(), "provider").as_str()
+    var t_model = gp(target, "model").as_str()
+    var target_key = t_prov.clone() + "/" + t_model.clone()
+
+    if !is_js_integer(context_window.share()) || num_f64(context_window.share()) <= 0.0d {
+        throw_target_err(target_key.clone(), "BasicCompactionConfig: contextWindow (" + fmt_val(context_window.share()) + ") must be a positive integer")
+    }
+    if !is_js_integer(reserved_completion_tokens.share()) || num_f64(reserved_completion_tokens.share()) < 0.0d {
+        throw_target_err(target_key.clone(), "BasicCompactionConfig: reservedCompletionTokens (" + fmt_val(reserved_completion_tokens.share()) + ") must be a non-negative integer")
+    }
+
+    var cw = num_to_int(context_window)
+    var rct = num_to_int(reserved_completion_tokens)
+    var message_budget = cw - rct
+    if message_budget <= 0 {
+        throw_target_err(target_key.clone(), "compaction-basic: " + target_key + " reserves " + rct.to(Str) + " completion tokens of its " + cw.to(Str) + "-token context window, leaving no message budget; configure the adapter model's contextWindow above the effective request maxTokens")
+    }
+    var headroom = num_to_int(gp(policy.share(), "headroomTokens"))
+    var pressure_budget = message_budget - headroom
+    if pressure_budget <= 0 {
+        throw_target_err(target_key.clone(), "compaction-basic: " + target_key + " reserves " + rct.to(Str) + " completion tokens and " + headroom.to(Str) + " headroom tokens of its " + cw.to(Str) + "-token context window, leaving no pressure budget; reduce the effective request maxTokens or compaction headroomTokens, or configure a larger adapter model contextWindow")
+    }
+    var tr_f = num_f64(gp(policy.share(), "thresholdRatio"))
+    var scaled = cw.to(f64) * tr_f
+    var cap_f = pressure_budget.to(f64)
+    if cap_f < scaled { scaled = cap_f }
+    var threshold_tokens = scaled.to(int)
+
+    var rt_v = gp(policy.share(), "retainTokens")
+    var retain_tokens = 0
+    if rt_v.tag() == TAG_UNDEFINED {
+        var rr_f = num_f64(gp(policy.share(), "retainRatio"))
+        retain_tokens = (message_budget.to(f64) * rr_f).to(int)
+    } else {
+        retain_tokens = num_to_int(rt_v)
+    }
+    if retain_tokens >= threshold_tokens {
+        throw_target_err(target_key.clone(), "BasicCompactionConfig: " + target_key + " retainTokens (" + retain_tokens.to(Str) + ") must be less than threshold tokens " + threshold_tokens.to(Str))
+    }
+
+    var t_obj = JsVal.of_object()
+    t_obj.set_str("provider", JsVal.of_str(t_prov))
+    t_obj.set_str("model", JsVal.of_str(t_model))
+    var out = JsVal.of_object()
+    out.set_str("target", t_obj)
+    out.set_str("contextWindow", JsVal.of_int(cw))
+    out.set_str("thresholdRatio", gp(policy.share(), "thresholdRatio"))
+    out.set_str("thresholdTokens", JsVal.of_int(threshold_tokens))
+    out.set_str("retainTokens", JsVal.of_int(retain_tokens))
+    out.set_str("summarizationProvider", gp(policy.share(), "summarizationProvider"))
+    out.set_str("summarizationModel", gp(policy.share(), "summarizationModel"))
+    out.set_str("maxTokens", gp(policy.share(), "maxTokens"))
+    out.set_str("compactionRetries", gp(policy.share(), "compactionRetries"))
+    out.set_str("maxOverflowRetries", gp(policy, "maxOverflowRetries"))
+    return deep_freeze(out)
+}

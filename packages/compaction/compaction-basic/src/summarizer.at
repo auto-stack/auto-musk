@@ -1,0 +1,272 @@
+// Pure Auto port of `@deepseek-ai/dsh-compaction-basic/summarizer`
+// (`packages/compaction/compaction-basic/src/summarizer.ts`, blob 6220a53b255abda122be6aca711991c3a1654401)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use util_values.index.deep_freeze
+use dsh_llm.index.BlockAssembler
+use dsh_llm.index.block_assembler_create
+use dsh_llm.index.content_has_image
+use dsh_llm.index.llm_error_create
+use dsh_llm.index.llm_error_from_failure
+
+pub use types.COMPACTION_PURPOSE
+pub use config.create_target_pressure_config_error
+pub use config.is_target_pressure_config_error
+pub use config.resolve_config
+pub use config.resolve_target_policy
+pub use config.resolve_compact_spec
+
+const SUMMARY_OPEN_TAG Str = "<compacted-summary>"
+const SUMMARY_CLOSE_TAG Str = "</compacted-summary>"
+
+const CHECKPOINT_PREAMBLE Str = "This is an automatically generated checkpoint condensing an earlier span of the conversation to free up context. Treat the captured context as established background and build on it without restating it. Continue the task directly from the messages that follow, without acknowledging this checkpoint."
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn make_err(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg)
+}
+
+fn compaction_instruction() Str {
+    return "You are now acting as a compaction engine for this AI coding assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.\n\nOutput EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write \"(none)\" for an empty section \u{2014} never drop a section.\n\n## Primary Request and Intent\n- [the user's original and evolving goals; quote verbatim where the exact wording matters]\n\n## Key Technical Concepts\n- [technologies, frameworks, patterns, and conventions in play]\n\n## Files and Code\n- [exact path: why it matters, key changes or snippets]\n\n## Errors and Fixes\n- [error: how it was resolved, plus any related user feedback]\n\n## Pending Jobs\n- [explicitly requested work not yet completed]\n\n## Current Work\n- [precisely what was in progress at this checkpoint]\n\n## Next Step\n- [the single next action, directly in line with the most recent request, or \"(none)\"]\n\n## Critical Context\n- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]\n\nRules:\n- Write concise English engineering prose. Preserve exact file paths, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments.\n- Capture user feedback and explicit instructions faithfully, especially corrections.\n- Do NOT mention this summarization request or that the context was compacted.\n- Output only the checkpoint text: do not call any tool or take any other action.\n- If the conversation already contains a " + SUMMARY_OPEN_TAG + " block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure."
+}
+
+fn is_ws_cp(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 || cp == 160 || cp == 8232 || cp == 8233 || cp == 65279
+}
+
+fn has_non_ws(s Str) bool {
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if !is_ws_cp(s.char_at(i).to_codepoint()) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn finish_error(finish JsVal) JsVal {
+    var kind_v = gp(finish.share(), "kind")
+    if kind_v.tag() != TAG_STR { return JsVal.of_undefined() }
+    var kind = kind_v.as_str()
+    if kind == "error" || kind == "aborted" {
+        return llm_error_from_failure(gp(finish, "failure"), JsVal.of_undefined())
+    }
+    if kind == "max-tokens" {
+        var e = make_err("summarization truncated at the token cap (incomplete checkpoint)")
+        e.set_str("code", JsVal.of_str("MAX_TOKENS"))
+        return e
+    }
+    return JsVal.of_undefined()
+}
+
+pub fn frame_summary(summary JsVal) JsVal {
+    var out = JsVal.of_array()
+    var open_blk = JsVal.of_object()
+    open_blk.set_str("type", JsVal.of_str("text"))
+    open_blk.set_str("text", JsVal.of_str(CHECKPOINT_PREAMBLE + "\n\n" + SUMMARY_OPEN_TAG))
+    out.arr_push(open_blk)
+    var i = 0
+    var n = summary.arr_len()
+    while i < n {
+        out.arr_push(summary.arr_get(i))
+        i = i + 1
+    }
+    var close_blk = JsVal.of_object()
+    close_blk.set_str("type", JsVal.of_str("text"))
+    close_blk.set_str("text", JsVal.of_str(SUMMARY_CLOSE_TAG))
+    out.arr_push(close_blk)
+    return out
+}
+
+fn finalize_summary(st JsVal) JsVal {
+    var asm = BlockAssembler { state: gp(st.share(), "asmState") }
+    var fin = asm.finish()
+    var ferr = finish_error(fin)
+    if ferr.tag() != TAG_UNDEFINED {
+        return promise_reject(ferr)
+    }
+    var raw_out = asm.blocks()
+    if content_has_image(raw_out.share()) {
+        return promise_reject(llm_error_create(JsVal.of_str("compaction summary cannot contain image output"), JsVal.of_str("UNSUPPORTED_CONTENT"), JsVal.of_undefined()))
+    }
+    var summary = JsVal.of_array()
+    var has_text = false
+    var i = 0
+    var n = raw_out.arr_len()
+    while i < n {
+        var blk = raw_out.arr_get(i)
+        var bty = gp(blk.share(), "type")
+        if bty.tag() == TAG_STR && bty.as_str() == "text" {
+            var txt = gp(blk.share(), "text").as_str()
+            if has_non_ws(txt) { has_text = true }
+            summary.arr_push(blk)
+        }
+        i = i + 1
+    }
+    if !has_text {
+        return promise_reject(make_err("summarization produced no text summary content"))
+    }
+    var res = JsVal.of_object()
+    res.set_str("summary", summary)
+    res.set_str("rawOutput", raw_out)
+    res.set_str("llmStreamCall", JsVal.of_bool(true))
+    res.set_str("provider", gp(st.share(), "provider"))
+    res.set_str("model", gp(st.share(), "model"))
+    res.set_str("maxTokens", gp(st, "maxTokens"))
+    var usage = asm.usage()
+    if usage.tag() != TAG_UNDEFINED {
+        res.set_str("usage", usage)
+    }
+    return promise_resolve(res)
+}
+
+fn sum_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "step_ok" {
+        var step = args.get(0).share()
+        var done_v = gp(step.share(), "done")
+        if done_v.tag() == TAG_BOOL && done_v.as_bool() {
+            return finalize_summary(st)
+        }
+        var asm = BlockAssembler { state: gp(st.share(), "asmState") }
+        asm.push(gp(step, "value"))
+        var iter = gp(st.share(), "iter")
+        var np = promise_resolve(call_0(gp(iter.share(), "next"), iter))
+        return promise_then(np, mk_cb("step_ok", st), JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type SumCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sum_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SumCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SumCb { op: op, st: st })
+}
+
+pub fn summarize_with_llm(ctx JsVal, config JsVal, input JsVal, agent JsVal, signal JsVal) JsVal {
+    var session = gp(agent.share(), "session")
+    var req_hdr = call_0(gp(session.share(), "requestHeader"), session.share())
+    var latest = gp(req_hdr, "config")
+    var cfg_prov = gp(config.share(), "summarizationProvider").as_str()
+    var cfg_model = gp(config.share(), "summarizationModel").as_str()
+    var opts = gp(agent.share(), "options")
+    var a_prov = gp(opts.share(), "provider")
+    var a_model = gp(opts, "model")
+
+    var t_prov = ""
+    var t_model = ""
+    var has_target = false
+    if cfg_prov.len() > 0 {
+        t_prov = cfg_prov
+        t_model = cfg_model
+        has_target = true
+    } else if !is_nullable(latest.share()) {
+        t_prov = gp(latest.share(), "provider").as_str()
+        t_model = gp(latest, "model").as_str()
+        has_target = true
+    } else if a_prov.tag() == TAG_STR && a_prov.as_str().len() > 0 && a_model.tag() == TAG_STR && a_model.as_str().len() > 0 {
+        t_prov = a_prov.as_str()
+        t_model = a_model.as_str()
+        has_target = true
+    }
+    if !has_target {
+        return promise_reject(make_err("no provider/model available for summarization: set both BasicCompactionConfig summarization fields, route one request, or set both AgentOptions fields"))
+    }
+
+    var msgs = JsVal.of_array()
+    var in_msgs = gp(input.share(), "messages")
+    var i = 0
+    while i < in_msgs.arr_len() {
+        msgs.arr_push(in_msgs.arr_get(i))
+        i = i + 1
+    }
+    var inst_blk = JsVal.of_object()
+    inst_blk.set_str("type", JsVal.of_str("text"))
+    inst_blk.set_str("text", JsVal.of_str(compaction_instruction()))
+    var inst_c = JsVal.of_array()
+    inst_c.arr_push(inst_blk)
+    var inst_m = JsVal.of_object()
+    inst_m.set_str("role", JsVal.of_str("user"))
+    inst_m.set_str("content", inst_c)
+    msgs.arr_push(deep_freeze(inst_m))
+
+    var max_tok = gp(config, "maxTokens")
+    var gen_opts = JsVal.of_object()
+    gen_opts.set_str("provider", JsVal.of_str(t_prov.clone()))
+    gen_opts.set_str("model", JsVal.of_str(t_model.clone()))
+    gen_opts.set_str("messages", msgs)
+    gen_opts.set_str("toolHistory", call_0(gp(session.share(), "toolHistory"), session.share()))
+    var in_tools = gp(input, "tools")
+    if in_tools.tag() != TAG_UNDEFINED {
+        var tcopy = JsVal.of_array()
+        var ti = 0
+        while ti < in_tools.arr_len() {
+            tcopy.arr_push(in_tools.arr_get(ti))
+            ti = ti + 1
+        }
+        gen_opts.set_str("tools", tcopy)
+    }
+    gen_opts.set_str("maxTokens", max_tok.share())
+    gen_opts.set_str("sessionId", gp(session, "id"))
+    gen_opts.set_str("purpose", JsVal.of_str("compaction"))
+    if signal.tag() != TAG_UNDEFINED {
+        gen_opts.set_str("signal", signal)
+    }
+
+    var llm = gp(ctx, "llm")
+    var stream_obj = call_1(gp(llm.share(), "stream"), llm, gen_opts)
+    var iter_fn = proxy_get(stream_obj.share(), JsKey.sym(sym_async_iterator()), stream_obj.share())
+    var iter = call_0(iter_fn, stream_obj)
+
+    var asm = block_assembler_create()
+    var st = JsVal.of_object()
+    st.set_str("iter", iter.share())
+    st.set_str("asmState", asm.state)
+    st.set_str("provider", JsVal.of_str(t_prov))
+    st.set_str("model", JsVal.of_str(t_model))
+    st.set_str("maxTokens", max_tok)
+    var np = promise_resolve(call_0(gp(iter.share(), "next"), iter))
+    return promise_then(np, mk_cb("step_ok", st), JsVal.of_undefined())
+}

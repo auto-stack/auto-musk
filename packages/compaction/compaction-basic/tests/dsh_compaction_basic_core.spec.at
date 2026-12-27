@@ -1,0 +1,425 @@
+// Auto behavioral spec for PLAN-143 (`@deepseek-ai/dsh-compaction-basic` core, 3/5).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_compaction_basic.summarizer.frame_summary
+use dsh_compaction_basic.summarizer.is_target_pressure_config_error
+use dsh_compaction_basic.summarizer.resolve_compact_spec
+use dsh_compaction_basic.summarizer.resolve_config
+use dsh_compaction_basic.summarizer.resolve_target_policy
+use dsh_compaction_basic.summarizer.summarize_with_llm
+
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn str_or_empty(v JsVal) Str {
+    if v.tag() == TAG_STR { return v.as_str() }
+    return ""
+}
+
+fn str_contains(s Str, needle Str) bool {
+    var n = s.len()
+    var m = needle.len()
+    if m == 0 { return true }
+    if m > n { return false }
+    var i = 0
+    while i <= n - m {
+        if s.slice(i, i + m).to(Str) == needle { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "on_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        st.set_str("err", args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "hdr_get" {
+        var cfg = gp(st, "reqCfg")
+        if is_nullable(cfg.share()) { return JsVal.of_undefined() }
+        var o = JsVal.of_object()
+        o.set_str("config", cfg)
+        return o
+    }
+    if op == "tool_hist" { return JsVal.of_array() }
+    if op == "llm_stream" {
+        var opts = args.get(0).share()
+        var msgs = gp(opts.share(), "messages")
+        var last_m = msgs.arr_get(msgs.arr_len() - 1)
+        var last_txt = str_or_empty(gp(gp(last_m.share(), "content").arr_get(0), "text"))
+        var tools_v = gp(opts.share(), "tools")
+        var tc = -1
+        if !is_nullable(tools_v.share()) { tc = tools_v.arr_len() }
+        var rec = JsVal.of_object()
+        rec.set_str("provider", gp(opts.share(), "provider"))
+        rec.set_str("model", gp(opts.share(), "model"))
+        rec.set_str("purpose", gp(opts.share(), "purpose"))
+        rec.set_str("maxTokens", gp(opts.share(), "maxTokens"))
+        rec.set_str("sessionId", gp(opts, "sessionId"))
+        rec.set_str("msgCount", JsVal.of_int(msgs.arr_len()))
+        rec.set_str("toolCount", JsVal.of_int(tc))
+        rec.set_str("lastRole", gp(last_m, "role"))
+        rec.set_str("lastHasTag", JsVal.of_bool(str_contains(last_txt, "<compacted-summary>")))
+        gp(st.share(), "seenOpts").arr_push(rec)
+
+        var ist = JsVal.of_object()
+        ist.set_str("chunks", gp(st, "chunks"))
+        ist.set_str("idx", JsVal.of_int(0))
+        var iter = JsVal.of_object()
+        iter.set_str("next", mk_cb("iter_next", ist))
+        var stream = JsVal.of_object()
+        var _ss = proxy_set(stream.share(), JsKey.sym(sym_async_iterator()), mk_cb("ret_self", iter), stream.share())
+        return stream
+    }
+    if op == "ret_self" { return st }
+    if op == "iter_next" {
+        var idx = gp(st.share(), "idx").as_int()
+        var ch = gp(st.share(), "chunks")
+        var res = JsVal.of_object()
+        if idx >= ch.arr_len() {
+            res.set_str("done", JsVal.of_bool(true))
+            res.set_str("value", JsVal.of_undefined())
+        } else {
+            st.set_str("idx", JsVal.of_int(idx + 1))
+            res.set_str("done", JsVal.of_bool(false))
+            res.set_str("value", ch.arr_get(idx))
+        }
+        return promise_resolve(res)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn await_p(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("on_ok", box.share()), mk_cb("on_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn err_info_of(err JsVal, threw bool) JsVal {
+    var out = JsVal.of_object()
+    if !threw {
+        out.set_str("msg", JsVal.of_str(""))
+        out.set_str("code", JsVal.of_str(""))
+        out.set_str("targetKey", JsVal.of_str(""))
+        out.set_str("isTarget", JsVal.of_bool(false))
+        return out
+    }
+    var is_t = is_target_pressure_config_error(err.share())
+    out.set_str("msg", JsVal.of_str(str_or_empty(gp(err.share(), "message"))))
+    out.set_str("code", JsVal.of_str(str_or_empty(gp(err.share(), "code"))))
+    var tk = ""
+    if is_t { tk = str_or_empty(gp(err, "targetKey")) }
+    out.set_str("targetKey", JsVal.of_str(tk))
+    out.set_str("isTarget", JsVal.of_bool(is_t))
+    return out
+}
+
+fn try_resolve_cfg(cfg JsVal) Str {
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        var _r = resolve_config(cfg)
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if !threw { return "" }
+    return str_or_empty(gp(err, "message"))
+}
+
+fn try_resolve_spec(pol JsVal, cw JsVal, rct JsVal) JsVal {
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        var _r = resolve_compact_spec(pol, cw, rct)
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    return err_info_of(err, threw)
+}
+
+fn make_agent(req_cfg JsVal, opts JsVal) JsVal {
+    var hst = JsVal.of_object()
+    hst.set_str("reqCfg", req_cfg)
+    var sess = JsVal.of_object()
+    sess.set_str("id", JsVal.of_str("sess-cb"))
+    sess.set_str("requestHeader", mk_cb("hdr_get", hst))
+    sess.set_str("toolHistory", mk_cb("tool_hist", JsVal.of_undefined()))
+    var ag = JsVal.of_object()
+    ag.set_str("options", opts)
+    ag.set_str("session", sess)
+    return ag
+}
+
+fn is_obj_frozen(v JsVal) bool {
+    return v.is_frozen()
+}
+
+fn case_1() void {
+    var cid = "case_1_resolve_config_defaults_and_overrides"
+    var def = resolve_config(JsVal.of_undefined())
+    var mp0 = JsVal.of_object()
+    mp0.set_str("provider", JsVal.of_str("p1"))
+    mp0.set_str("model", JsVal.of_str("m1"))
+    mp0.set_str("headroomTokens", JsVal.of_int(2048))
+    mp0.set_str("retainTokens", JsVal.of_int(500))
+    var mps = JsVal.of_array(); mps.arr_push(mp0)
+    var ov_in = JsVal.of_object()
+    ov_in.set_str("thresholdRatio", JsVal.of_float(0.75d))
+    ov_in.set_str("headroomTokens", JsVal.of_int(4000))
+    ov_in.set_str("retainRatio", JsVal.of_float(0.1d))
+    ov_in.set_str("summarizationProvider", JsVal.of_str("sum-p"))
+    ov_in.set_str("summarizationModel", JsVal.of_str("sum-m"))
+    ov_in.set_str("auto", JsVal.of_bool(false))
+    ov_in.set_str("modelPolicies", mps)
+    var ov = resolve_config(ov_in)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("def", def.share())
+    f1.set_str("defFrozen", JsVal.of_bool(is_obj_frozen(def.share())))
+    f1.set_str("policiesFrozen", JsVal.of_bool(is_obj_frozen(gp(def, "modelPolicies"))))
+    emit_trace(cid, 1, "defaults", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("ov", ov.share())
+    f2.set_str("pol0MaxTokens", gp(gp(ov, "modelPolicies").arr_get(0), "maxTokens"))
+    emit_trace(cid, 2, "overrides", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_resolve_config_validation_errors"
+    var c_unk = JsVal.of_object(); c_unk.set_str("bogus", JsVal.of_int(1))
+    var c_exc = JsVal.of_object(); c_exc.set_str("retainRatio", JsVal.of_float(0.1d)); c_exc.set_str("retainTokens", JsVal.of_int(100))
+    var c_rg = JsVal.of_object(); c_rg.set_str("thresholdRatio", JsVal.of_float(0.5d)); c_rg.set_str("retainRatio", JsVal.of_float(0.5d))
+    var c_up = JsVal.of_object(); c_up.set_str("summarizationProvider", JsVal.of_str("p"))
+    var d1 = JsVal.of_object(); d1.set_str("provider", JsVal.of_str("p1")); d1.set_str("model", JsVal.of_str("m1"))
+    var d2 = JsVal.of_object(); d2.set_str("provider", JsVal.of_str("p1")); d2.set_str("model", JsVal.of_str("m1"))
+    var dmps = JsVal.of_array(); dmps.arr_push(d1); dmps.arr_push(d2)
+    var c_dup = JsVal.of_object(); c_dup.set_str("modelPolicies", dmps)
+    var c_zm = JsVal.of_object(); c_zm.set_str("headroomTokens", JsVal.of_int(0))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("unk", JsVal.of_str(try_resolve_cfg(c_unk)))
+    f1.set_str("excl", JsVal.of_str(try_resolve_cfg(c_exc)))
+    f1.set_str("retGe", JsVal.of_str(try_resolve_cfg(c_rg)))
+    emit_trace(cid, 1, "basic_errors", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("unpair", JsVal.of_str(try_resolve_cfg(c_up)))
+    f2.set_str("dup", JsVal.of_str(try_resolve_cfg(c_dup)))
+    f2.set_str("zeroMax", JsVal.of_str(try_resolve_cfg(c_zm)))
+    emit_trace(cid, 2, "policy_errors", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_target_policy_and_compact_spec"
+    var mp0 = JsVal.of_object()
+    mp0.set_str("provider", JsVal.of_str("p1")); mp0.set_str("model", JsVal.of_str("m1"))
+    mp0.set_str("retainTokens", JsVal.of_int(500)); mp0.set_str("headroomTokens", JsVal.of_int(2000))
+    var mps = JsVal.of_array(); mps.arr_push(mp0)
+    var cfg_in = JsVal.of_object()
+    cfg_in.set_str("thresholdRatio", JsVal.of_float(0.8d))
+    cfg_in.set_str("headroomTokens", JsVal.of_int(1000))
+    cfg_in.set_str("retainRatio", JsVal.of_float(0.1d))
+    cfg_in.set_str("modelPolicies", mps)
+    var cfg = resolve_config(cfg_in)
+    var t1 = JsVal.of_object(); t1.set_str("provider", JsVal.of_str("p1")); t1.set_str("model", JsVal.of_str("m1"))
+    var t2 = JsVal.of_object(); t2.set_str("provider", JsVal.of_str("p2")); t2.set_str("model", JsVal.of_str("m2"))
+    var pol_match = resolve_target_policy(cfg.share(), t1)
+    var pol_miss = resolve_target_policy(cfg, t2)
+    var sp_ratio = resolve_compact_spec(pol_miss.share(), JsVal.of_int(10000), JsVal.of_int(500))
+    var sp_cap = resolve_compact_spec(pol_match.share(), JsVal.of_int(10000), JsVal.of_int(500))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("polMatch", pol_match)
+    f1.set_str("polMiss", pol_miss.share())
+    f1.set_str("specRatio", sp_ratio)
+    f1.set_str("specCap", sp_cap)
+    emit_trace(cid, 1, "resolved_specs", f1)
+
+    var e_cw = try_resolve_spec(pol_miss.share(), JsVal.of_int(0), JsVal.of_int(0))
+    var e_rct = try_resolve_spec(pol_miss.share(), JsVal.of_int(10000), JsVal.of_int(-1))
+    var e_mb = try_resolve_spec(pol_miss.share(), JsVal.of_int(1000), JsVal.of_int(1000))
+    var e_pb = try_resolve_spec(pol_miss, JsVal.of_int(1000), JsVal.of_int(200))
+
+    var xmp = JsVal.of_object(); xmp.set_str("provider", JsVal.of_str("x")); xmp.set_str("model", JsVal.of_str("y")); xmp.set_str("retainTokens", JsVal.of_int(900))
+    var xmps = JsVal.of_array(); xmps.arr_push(xmp)
+    var xcfg_in = JsVal.of_object(); xcfg_in.set_str("headroomTokens", JsVal.of_int(100)); xcfg_in.set_str("modelPolicies", xmps)
+    var xt = JsVal.of_object(); xt.set_str("provider", JsVal.of_str("x")); xt.set_str("model", JsVal.of_str("y"))
+    var e_ret = try_resolve_spec(resolve_target_policy(resolve_config(xcfg_in), xt), JsVal.of_int(1000), JsVal.of_int(100))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("eCw", e_cw)
+    f2.set_str("eRct", e_rct)
+    f2.set_str("eMsgB", e_mb)
+    f2.set_str("ePresB", e_pb)
+    f2.set_str("eRet", e_ret)
+    emit_trace(cid, 2, "spec_errors", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_frame_and_summarize_with_llm"
+    var sblk = JsVal.of_object(); sblk.set_str("type", JsVal.of_str("text")); sblk.set_str("text", JsVal.of_str("summary body"))
+    var sarr = JsVal.of_array(); sarr.arr_push(sblk)
+    var framed = frame_summary(sarr)
+
+    var llm_st = JsVal.of_object()
+    llm_st.set_str("seenOpts", JsVal.of_array())
+    llm_st.set_str("chunks", JsVal.of_array())
+    var llm_svc = JsVal.of_object(); llm_svc.set_str("stream", mk_cb("llm_stream", llm_st.share()))
+    var ctx = JsVal.of_object(); ctx.set_str("llm", llm_svc)
+
+    var ch1 = JsVal.of_array()
+    var c1_a = JsVal.of_object(); c1_a.set_str("type", JsVal.of_str("block-start")); c1_a.set_str("index", JsVal.of_int(0)); c1_a.set_str("blockType", JsVal.of_str("text"))
+    var c1_b = JsVal.of_object(); c1_b.set_str("type", JsVal.of_str("text-delta")); c1_b.set_str("index", JsVal.of_int(0)); c1_b.set_str("text", JsVal.of_str("OK summary"))
+    var c1_bk = JsVal.of_object(); c1_bk.set_str("type", JsVal.of_str("text")); c1_bk.set_str("text", JsVal.of_str("OK summary"))
+    var c1_c = JsVal.of_object(); c1_c.set_str("type", JsVal.of_str("block-end")); c1_c.set_str("index", JsVal.of_int(0)); c1_c.set_str("block", c1_bk)
+    var u1 = JsVal.of_object(); u1.set_str("inputTokens", JsVal.of_int(10)); u1.set_str("outputTokens", JsVal.of_int(5))
+    var c1_d = JsVal.of_object(); c1_d.set_str("type", JsVal.of_str("usage")); c1_d.set_str("usage", u1)
+    var fr_stop = JsVal.of_object(); fr_stop.set_str("kind", JsVal.of_str("stop"))
+    var c1_e = JsVal.of_object(); c1_e.set_str("type", JsVal.of_str("finish")); c1_e.set_str("reason", fr_stop.share())
+    ch1.arr_push(c1_a); ch1.arr_push(c1_b); ch1.arr_push(c1_c); ch1.arr_push(c1_d); ch1.arr_push(c1_e)
+    llm_st.set_str("chunks", ch1)
+
+    var cfg1 = JsVal.of_object(); cfg1.set_str("summarizationProvider", JsVal.of_str("cfg-p")); cfg1.set_str("summarizationModel", JsVal.of_str("cfg-m")); cfg1.set_str("maxTokens", JsVal.of_int(256))
+    var hb = JsVal.of_object(); hb.set_str("type", JsVal.of_str("text")); hb.set_str("text", JsVal.of_str("hi"))
+    var hc = JsVal.of_array(); hc.arr_push(hb)
+    var hm = JsVal.of_object(); hm.set_str("role", JsVal.of_str("user")); hm.set_str("content", hc)
+    var hms = JsVal.of_array(); hms.arr_push(hm)
+    var td = JsVal.of_object(); td.set_str("name", JsVal.of_str("t1")); td.set_str("description", JsVal.of_str("d")); td.set_str("parameters", JsVal.of_object())
+    var tds = JsVal.of_array(); tds.arr_push(td)
+    var inp1 = JsVal.of_object(); inp1.set_str("messages", hms); inp1.set_str("tools", tds)
+    var rc1 = JsVal.of_object(); rc1.set_str("provider", JsVal.of_str("hdr-p")); rc1.set_str("model", JsVal.of_str("hdr-m"))
+    var ok_res = gp(await_p(summarize_with_llm(ctx.share(), cfg1, inp1, make_agent(rc1.share(), JsVal.of_object()), JsVal.of_undefined())), "val")
+
+    var ch2 = JsVal.of_array()
+    var c2_a = JsVal.of_object(); c2_a.set_str("type", JsVal.of_str("block-start")); c2_a.set_str("index", JsVal.of_int(0)); c2_a.set_str("blockType", JsVal.of_str("text"))
+    var c2_b = JsVal.of_object(); c2_b.set_str("type", JsVal.of_str("text-delta")); c2_b.set_str("index", JsVal.of_int(0)); c2_b.set_str("text", JsVal.of_str("hdr"))
+    var c2_bk = JsVal.of_object(); c2_bk.set_str("type", JsVal.of_str("text")); c2_bk.set_str("text", JsVal.of_str("hdr"))
+    var c2_c = JsVal.of_object(); c2_c.set_str("type", JsVal.of_str("block-end")); c2_c.set_str("index", JsVal.of_int(0)); c2_c.set_str("block", c2_bk)
+    var c2_e = JsVal.of_object(); c2_e.set_str("type", JsVal.of_str("finish")); c2_e.set_str("reason", fr_stop.share())
+    ch2.arr_push(c2_a); ch2.arr_push(c2_b); ch2.arr_push(c2_c); ch2.arr_push(c2_e)
+    llm_st.set_str("chunks", ch2)
+
+    var cfg_empty = JsVal.of_object(); cfg_empty.set_str("summarizationProvider", JsVal.of_str("")); cfg_empty.set_str("summarizationModel", JsVal.of_str("")); cfg_empty.set_str("maxTokens", JsVal.of_int(128))
+    var inp_empty = JsVal.of_object(); inp_empty.set_str("messages", JsVal.of_array())
+    var ao = JsVal.of_object(); ao.set_str("provider", JsVal.of_str("opt-p")); ao.set_str("model", JsVal.of_str("opt-m"))
+    var _r2 = await_p(summarize_with_llm(ctx.share(), cfg_empty.share(), inp_empty.share(), make_agent(rc1, ao.share()), JsVal.of_undefined()))
+    var _r3 = await_p(summarize_with_llm(ctx.share(), cfg_empty.share(), inp_empty.share(), make_agent(JsVal.of_undefined(), ao), JsVal.of_undefined()))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("framed", framed)
+    f1.set_str("okSummary", gp(ok_res.share(), "summary"))
+    f1.set_str("okFlag", gp(ok_res.share(), "llmStreamCall"))
+    f1.set_str("okUsage", gp(ok_res, "usage"))
+    f1.set_str("seenOpts", gp(llm_st.share(), "seenOpts"))
+    emit_trace(cid, 1, "frame_and_success", f1)
+
+    var e_miss = gp(await_p(summarize_with_llm(ctx.share(), cfg_empty, inp_empty.share(), make_agent(JsVal.of_undefined(), JsVal.of_object()), JsVal.of_undefined())), "err")
+    var cfg_pm = JsVal.of_object(); cfg_pm.set_str("summarizationProvider", JsVal.of_str("p")); cfg_pm.set_str("summarizationModel", JsVal.of_str("m")); cfg_pm.set_str("maxTokens", JsVal.of_int(64))
+
+    var fr_mt = JsVal.of_object(); fr_mt.set_str("kind", JsVal.of_str("max-tokens"))
+    var ch_mt = JsVal.of_array(); var cm1 = JsVal.of_object(); cm1.set_str("type", JsVal.of_str("finish")); cm1.set_str("reason", fr_mt); ch_mt.arr_push(cm1)
+    llm_st.set_str("chunks", ch_mt)
+    var e_max = gp(await_p(summarize_with_llm(ctx.share(), cfg_pm.share(), inp_empty.share(), make_agent(JsVal.of_undefined(), JsVal.of_object()), JsVal.of_undefined())), "err")
+
+    var fail_o = JsVal.of_object(); fail_o.set_str("message", JsVal.of_str("boom")); fail_o.set_str("code", JsVal.of_str("PROVIDER_ERR"))
+    var fr_err = JsVal.of_object(); fr_err.set_str("kind", JsVal.of_str("error")); fr_err.set_str("failure", fail_o)
+    var ch_er = JsVal.of_array(); var ce1 = JsVal.of_object(); ce1.set_str("type", JsVal.of_str("finish")); ce1.set_str("reason", fr_err); ch_er.arr_push(ce1)
+    llm_st.set_str("chunks", ch_er)
+    var e_fail = gp(await_p(summarize_with_llm(ctx.share(), cfg_pm.share(), inp_empty.share(), make_agent(JsVal.of_undefined(), JsVal.of_object()), JsVal.of_undefined())), "err")
+
+    var ch_bl = JsVal.of_array()
+    var cb_a = JsVal.of_object(); cb_a.set_str("type", JsVal.of_str("block-start")); cb_a.set_str("index", JsVal.of_int(0)); cb_a.set_str("blockType", JsVal.of_str("text"))
+    var cb_b = JsVal.of_object(); cb_b.set_str("type", JsVal.of_str("text-delta")); cb_b.set_str("index", JsVal.of_int(0)); cb_b.set_str("text", JsVal.of_str("   "))
+    var cb_bk = JsVal.of_object(); cb_bk.set_str("type", JsVal.of_str("text")); cb_bk.set_str("text", JsVal.of_str("   "))
+    var cb_c = JsVal.of_object(); cb_c.set_str("type", JsVal.of_str("block-end")); cb_c.set_str("index", JsVal.of_int(0)); cb_c.set_str("block", cb_bk)
+    var cb_e = JsVal.of_object(); cb_e.set_str("type", JsVal.of_str("finish")); cb_e.set_str("reason", fr_stop)
+    ch_bl.arr_push(cb_a); ch_bl.arr_push(cb_b); ch_bl.arr_push(cb_c); ch_bl.arr_push(cb_e)
+    llm_st.set_str("chunks", ch_bl)
+    var e_blank = gp(await_p(summarize_with_llm(ctx, cfg_pm, inp_empty, make_agent(JsVal.of_undefined(), JsVal.of_object()), JsVal.of_undefined())), "err")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("eMissing", JsVal.of_str(str_or_empty(gp(e_miss, "message"))))
+    f2.set_str("eMaxMsg", JsVal.of_str(str_or_empty(gp(e_max.share(), "message"))))
+    f2.set_str("eMaxCode", JsVal.of_str(str_or_empty(gp(e_max, "code"))))
+    f2.set_str("eFailMsg", JsVal.of_str(str_or_empty(gp(e_fail.share(), "message"))))
+    f2.set_str("eFailCode", JsVal.of_str(str_or_empty(gp(e_fail, "code"))))
+    f2.set_str("eBlank", JsVal.of_str(str_or_empty(gp(e_blank, "message"))))
+    emit_trace(cid, 2, "summarizer_errors", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}
