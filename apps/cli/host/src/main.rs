@@ -1,11 +1,26 @@
-// Thin Rust host shell binary for CLI Slice C2 (`dsh-cli-host`).
-// Embeds A2R-generated `a2x_runtime.rs` and `generated.rs` from `DSH_CLI_GEN_DIR`,
-// parses CLI flags, writes `<run>/launch.json`, starts `IoService`, and runs
-// `generated::fn_main()` on a 64 MiB stack thread.
+// Native OS host & CLI shell binary for Auto Musk DSH CLI (`dsh-cli-host`).
+// Completes R5 CLI route:
+//   - C1: pure-Auto `@deepseek-ai/dsh-headless` (embedded via A2R `generated.rs`)
+//   - C2: real HTTPS/TLS + HTTP/1.1 streaming SSE, durable V4 `.v4.jsonl`, Ctrl-C/cancel
+//   - C3: upstream `apps/cli` observable contract (`args.rs`, `config_dump.rs`,
+//         `diagnostics.rs`, `shutdown.rs`, `plugin` forwarder) + linear TUI
+//         adapted from `auto-ai-cli` & `auto-shell` (`tui/`).
 
+#[allow(warnings)]
+mod args;
+#[allow(warnings)]
+mod config_dump;
+#[allow(warnings)]
+mod diagnostics;
 #[allow(warnings)]
 #[path = "io_service.rs"]
 mod io_service;
+#[allow(warnings)]
+mod markdown;
+#[allow(warnings)]
+mod shutdown;
+#[allow(warnings)]
+mod tui;
 
 #[allow(warnings)]
 mod a2x_runtime {
@@ -18,10 +33,13 @@ mod generated {
 }
 
 use std::collections::BTreeMap;
-use std::io::{IsTerminal, Read};
-use std::path::PathBuf;
+use std::io::{IsTerminal, Read, Write};
+use std::process::Command;
 
 use serde_json::{json, Value};
+
+use args::{parse_dsh_args, parse_run_args, DshInvocation, RunOptions, DSH_VERSION, HEADLESS_HELP, TUI_HELP};
+use diagnostics::{report_startup_failure, resolve_dsh_home};
 
 const RUNTIME_WORK_BUDGET: &str = "1073741824";
 const AUTO_STACK: usize = 64 * 1024 * 1024;
@@ -45,90 +63,53 @@ fn run_auto_entry() -> i32 {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut json_mode = false;
-    let mut session_id: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut provider: Option<String> = None;
-    let mut base_url: Option<String> = None;
-    let mut api_key_env: Option<String> = None;
-    let mut sessions_dir: Option<String> = None;
-    let mut cwd_opt: Option<String> = None;
-    let mut reasoning_effort: Option<String> = None;
-    let mut cancel_file: Option<PathBuf> = None;
-    let mut task_arg: Option<String> = None;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json_mode = true,
-            "--session-id" => {
-                i += 1;
-                session_id = args.get(i).cloned();
-            }
-            "--model" => {
-                i += 1;
-                model = args.get(i).cloned();
-            }
-            "--provider" => {
-                i += 1;
-                provider = args.get(i).cloned();
-            }
-            "--base-url" => {
-                i += 1;
-                base_url = args.get(i).cloned();
-            }
-            "--api-key-env" => {
-                i += 1;
-                api_key_env = args.get(i).cloned();
-            }
-            "--sessions-dir" => {
-                i += 1;
-                sessions_dir = args.get(i).cloned();
-            }
-            "--cwd" => {
-                i += 1;
-                cwd_opt = args.get(i).cloned();
-            }
-            "--reasoning-effort" => {
-                i += 1;
-                reasoning_effort = args.get(i).cloned();
-            }
-            "--cancel-file" => {
-                i += 1;
-                cancel_file = args.get(i).map(PathBuf::from);
-            }
-            "--" => {
-                if i + 1 < args.len() {
-                    task_arg = Some(args[i + 1..].join(" "));
-                }
-                break;
-            }
-            other => {
-                if task_arg.is_none() {
-                    task_arg = Some(other.to_string());
-                } else {
-                    let prev = task_arg.take().unwrap_or_default();
-                    task_arg = Some(format!("{prev} {other}"));
-                }
-            }
-        }
-        i += 1;
+fn run_plugin_forwarder(profile: &str, pnpm_args: &[String]) -> i32 {
+    let home = resolve_dsh_home();
+    let profile_dir = home.join("profiles").join(profile);
+    if let Err(e) = std::fs::create_dir_all(&profile_dir) {
+        report_startup_failure(&format!("dsh: cannot initialize profile \"{profile}\": {e}"), &home, DSH_VERSION, profile);
+        return 1;
     }
+    let pnpm_bin = if cfg!(windows) { "pnpm.cmd" } else { "pnpm" };
+    let status = Command::new(pnpm_bin)
+        .args(pnpm_args)
+        .current_dir(&profile_dir)
+        .status();
+    match status {
+        Ok(s) => s.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("dsh: failed to execute {pnpm_bin}: {e}");
+            1
+        }
+    }
+}
 
+fn run_headless(opts: RunOptions) -> i32 {
     let stdin_is_tty = std::io::stdin().is_terminal();
-    let needs_stdin = task_arg.is_none() || task_arg.as_deref() == Some("-");
+    let needs_stdin = opts.task.is_none() || opts.task.as_deref() == Some("-");
     let mut stdin_text = String::new();
     if needs_stdin && !stdin_is_tty {
         let _ = std::io::stdin().read_to_string(&mut stdin_text);
     }
 
-    let cwd = cwd_opt.unwrap_or_else(|| {
+    let cwd = opts.cwd.unwrap_or_else(|| {
         std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".to_string())
     });
+
+    let model = opts
+        .model
+        .or_else(|| std::env::var("DSH_MODEL").ok().filter(|s| !s.is_empty()));
+    let provider = opts
+        .provider
+        .or_else(|| std::env::var("DSH_PROVIDER").ok().filter(|s| !s.is_empty()));
+    let base_url = opts
+        .base_url
+        .or_else(|| std::env::var("DEEPSEEK_BASE_URL").ok().filter(|s| !s.is_empty()));
+    let sessions_dir = opts
+        .sessions_dir
+        .or_else(|| std::env::var("DSH_SESSIONS_DIR").ok().filter(|s| !s.is_empty()));
 
     let mut env_map = BTreeMap::new();
     for (k, v) in std::env::vars() {
@@ -142,13 +123,13 @@ fn main() {
     let (dir, own_dir) = io_service::IoService::prepare_run_dir();
 
     let mut launch = serde_json::Map::new();
-    if let Some(t) = task_arg {
+    if let Some(t) = opts.task {
         launch.insert("task".to_string(), Value::String(t));
     }
-    if let Some(s) = session_id {
+    if let Some(s) = opts.session_id {
         launch.insert("sessionId".to_string(), Value::String(s));
     }
-    launch.insert("json".to_string(), Value::Bool(json_mode));
+    launch.insert("json".to_string(), Value::Bool(opts.json_mode));
     if let Some(m) = model {
         launch.insert("model".to_string(), Value::String(m));
     }
@@ -158,14 +139,23 @@ fn main() {
     if let Some(b) = base_url {
         launch.insert("baseUrl".to_string(), Value::String(b));
     }
-    if let Some(a) = api_key_env {
+    if let Some(a) = opts.api_key_env {
         launch.insert("apiKeyEnv".to_string(), Value::String(a));
     }
     if let Some(sd) = sessions_dir {
         launch.insert("sessionsDir".to_string(), Value::String(sd));
     }
-    if let Some(re) = reasoning_effort {
+    if let Some(re) = opts.reasoning_effort {
         launch.insert("reasoningEffort".to_string(), Value::String(re));
+    }
+    if let Some(pm) = opts.permission_mode {
+        launch.insert("permissionMode".to_string(), Value::String(pm));
+    }
+    if let Some(ap) = opts.approval_policy {
+        launch.insert("approvalPolicy".to_string(), Value::String(ap));
+    }
+    if !opts.add_dirs.is_empty() {
+        launch.insert("additionalWritableRoots".to_string(), json!(opts.add_dirs));
     }
     launch.insert("cwd".to_string(), Value::String(cwd));
     launch.insert("stdinText".to_string(), Value::String(stdin_text));
@@ -177,7 +167,7 @@ fn main() {
         Value::Object(launch).to_string().as_bytes(),
     );
 
-    let mut service = io_service::IoService::start(dir, own_dir, cancel_file);
+    let mut service = io_service::IoService::start(dir, own_dir, opts.cancel_file);
     let entry = std::thread::Builder::new()
         .stack_size(AUTO_STACK)
         .spawn(run_auto_entry);
@@ -195,5 +185,124 @@ fn main() {
         }
     };
     service.finish();
-    std::process::exit(code);
+    code
+}
+
+fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let manage_desktop = std::env::var("DSH_ALLOW_DESKTOP_PLUGIN")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    let home = resolve_dsh_home();
+
+    let exit_code = match parse_dsh_args(&raw_args, DSH_VERSION, manage_desktop) {
+        DshInvocation::Exit {
+            exit_code,
+            stdout,
+            stderr,
+        } => {
+            if !stdout.is_empty() {
+                let _ = std::io::stdout().write_all(stdout.as_bytes());
+                let _ = std::io::stdout().flush();
+            }
+            if !stderr.is_empty() {
+                let _ = std::io::stderr().write_all(stderr.as_bytes());
+                let _ = std::io::stderr().flush();
+            }
+            exit_code
+        }
+        DshInvocation::DumpConfig {
+            profile,
+            from_default_profile,
+            default_only,
+            patches,
+        } => match config_dump::render_config_dump(
+            &home,
+            &profile,
+            default_only,
+            &patches,
+            from_default_profile.as_deref(),
+        ) {
+            Ok(text) => {
+                let _ = std::io::stdout().write_all(text.as_bytes());
+                let _ = std::io::stdout().flush();
+                0
+            }
+            Err(err) => {
+                report_startup_failure(&err, &home, DSH_VERSION, &profile);
+                1
+            }
+        },
+        DshInvocation::DumpConfigSchema {
+            profile,
+            from_default_profile,
+            patches,
+        } => match config_dump::render_config_schema_dump(
+            &home,
+            &profile,
+            &patches,
+            from_default_profile.as_deref(),
+        ) {
+            Ok(text) => {
+                let _ = std::io::stdout().write_all(text.as_bytes());
+                let _ = std::io::stdout().flush();
+                0
+            }
+            Err(err) => {
+                report_startup_failure(&err, &home, DSH_VERSION, &profile);
+                1
+            }
+        },
+        DshInvocation::Plugin { profile, args } => run_plugin_forwarder(&profile, &args),
+        DshInvocation::Profile {
+            profile,
+            from_default_profile,
+            patches: _,
+            args,
+        } => {
+            let effective = from_default_profile.as_deref().unwrap_or(profile.as_str());
+            match effective {
+                "headless" | "run" => match parse_run_args(&args, false) {
+                    Ok(opts) if opts.help => {
+                        let _ = std::io::stdout().write_all(HEADLESS_HELP.as_bytes());
+                        let _ = std::io::stdout().flush();
+                        0
+                    }
+                    Ok(opts) => run_headless(opts),
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        1
+                    }
+                },
+                "tui" | "chat" => match parse_run_args(&args, true) {
+                    Ok(opts) if opts.help => {
+                        let _ = std::io::stdout().write_all(TUI_HELP.as_bytes());
+                        let _ = std::io::stdout().flush();
+                        0
+                    }
+                    Ok(opts) => tui::run_tui(&opts),
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        1
+                    }
+                },
+                "web" | "acp" | "sdk" | "sdk-minimal" => {
+                    let msg = format!(
+                        "dsh: profile \"{effective}\" is recognized by the CLI contract but awaits R6 gateway/adapter runtime integration"
+                    );
+                    report_startup_failure(&msg, &home, DSH_VERSION, &profile);
+                    1
+                }
+                other => {
+                    let msg = format!(
+                        "dsh: unknown profile \"{other}\"; expected headless, tui, web, acp, sdk, or sdk-minimal"
+                    );
+                    report_startup_failure(&msg, &home, DSH_VERSION, &profile);
+                    1
+                }
+            }
+        }
+    };
+
+    std::process::exit(exit_code);
 }
