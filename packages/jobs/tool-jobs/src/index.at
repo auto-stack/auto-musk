@@ -1,0 +1,1210 @@
+// Pure Auto port of `@deepseek-ai/dsh-tool-jobs`
+// (`packages/jobs/tool-jobs/src/index.ts`, blob 91481719246e6d590aab126a2f77cb26f8a1eff6)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.Schema
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_natural
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_union
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_timeout.index.abort_signal_any
+use dsh_timeout.index.create_abort_controller
+use dsh_llm.index.bound_context_summary
+use dsh_llm.index.create_user_message
+use dsh_output_retention.index.new_text_retainer_head
+use dsh_output_retention.index.new_text_retainer_tail
+use dsh_output_retention.index.or_encode_utf8
+use dsh_tools.index.create_tool_args_error
+use dsh_tools.index.define_tool
+use dsh_jobs.index.job_id
+
+pub use render.job_detail
+pub use render.public_job
+pub use render.status_line
+pub use render.render_model_delta
+
+pub const name Str = "tool-jobs"
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+// ============================================================================
+// JS & numeric helpers
+// ============================================================================
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_4(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn is_num_v(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_INT || t == TAG_FLOAT || t == TAG_NEG_ZERO
+}
+
+fn num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_FLOAT { return v.as_f64() }
+    return 0.0d
+}
+
+fn f64_is_int(f f64) bool {
+    if f < 0.0d {
+        return f64_is_int(0.0d - f)
+    }
+    if f >= 4503599627370496.0d {
+        return true
+    }
+    var rem = f
+    var chunk = 2251799813685248.0d
+    while chunk >= 2147483648.0d {
+        if rem >= chunk {
+            rem = rem - chunk
+        }
+        chunk = chunk / 2.0d
+    }
+    if rem > 2147483647.0d {
+        return false
+    }
+    var iv = rem.to(int)
+    return iv.to(f64) == rem
+}
+
+fn is_safe_integer_v(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT || t == TAG_NEG_ZERO { return true }
+    if t != TAG_FLOAT { return false }
+    if !v.is_finite_number() { return false }
+    var f = v.as_f64()
+    if f < -9007199254740991.0d || f > 9007199254740991.0d { return false }
+    return f64_is_int(f)
+}
+
+fn is_finite_num_v(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT || t == TAG_NEG_ZERO { return true }
+    if t != TAG_FLOAT { return false }
+    return v.is_finite_number()
+}
+
+fn num_to_int(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int() }
+    if t == TAG_NEG_ZERO { return 0 }
+    if t == TAG_FLOAT { return v.as_f64().to(int) }
+    return 0
+}
+
+fn num_str(v JsVal) Str {
+    return js_json_stringify(v)
+}
+
+fn make_err(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg)
+}
+
+fn utf8_len(s Str) int {
+    return or_encode_utf8(s).len()
+}
+
+fn ends_with_nl(s Str) bool {
+    var n = s.len()
+    if n == 0 { return false }
+    return s.char_at(n - 1).to_codepoint() == 10
+}
+
+fn ends_with_str(s Str, suffix Str) bool {
+    var sn = s.len()
+    var xn = suffix.len()
+    if xn > sn { return false }
+    return s.slice(sn - xn, sn).to(Str) == suffix
+}
+
+fn is_ws_cp(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13 || cp == 11 || cp == 12 || cp == 160 || cp == 8232 || cp == 8233 || cp == 65279
+}
+
+fn trim_start_str(s Str) Str {
+    var n = s.len()
+    var i = 0
+    while i < n && is_ws_cp(s.char_at(i).to_codepoint()) {
+        i = i + 1
+    }
+    return s.slice(i, n).to(Str)
+}
+
+fn index_of_nl(s Str) int {
+    var n = s.len()
+    var i = 0
+    while i < n {
+        if s.char_at(i).to_codepoint() == 10 { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn retain_tail(text Str, max_bytes int) Str {
+    var r = new_text_retainer_tail(JsVal.of_int(max_bytes))
+    var _p = r.push_bytes(or_encode_utf8(text))
+    return gp(r.finish(), "text").as_str()
+}
+
+fn retain_head(text Str, max_bytes int) Str {
+    var r = new_text_retainer_head(JsVal.of_int(max_bytes))
+    var _p = r.push_bytes(or_encode_utf8(text))
+    return gp(r.finish(), "text").as_str()
+}
+
+fn fit_with_suffix(content Str, suffix Str, max_bytes JsVal, omitted Str) Str {
+    var complete = content.clone() + suffix.clone()
+    if max_bytes.tag() == TAG_UNDEFINED { return complete }
+    var limit = num_to_int(max_bytes)
+    if utf8_len(complete.clone()) <= limit { return complete }
+    var trimmed_om = trim_start_str(omitted.clone())
+    var fixed = suffix
+    if !ends_with_str(content.clone(), trimmed_om) {
+        fixed = omitted + fixed
+    }
+    var fixed_bytes = utf8_len(fixed.clone())
+    if fixed_bytes >= limit {
+        return retain_tail(fixed, limit)
+    }
+    return retain_tail(content, limit - fixed_bytes) + fixed
+}
+
+fn completion_summary(job JsVal) Str {
+    var kind = gp(job.share(), "kind").as_str()
+    var label = gp(job.share(), "label").as_str()
+    var sl = status_line(public_job(job))
+    return bound_context_summary(kind + " " + label + " " + sl)
+}
+
+fn notice_detail(job JsVal) Str {
+    var text = trim_start_str(gp(job.share(), "label").as_str())
+    var nl = index_of_nl(text.clone())
+    var first_line = text.clone()
+    if nl >= 0 {
+        first_line = text.slice(0, nl).to(Str) + "\u{2026}"
+    }
+    var label = bound_context_summary(first_line)
+    var kind = gp(job.share(), "kind").as_str()
+    var sl = status_line(public_job(job))
+    return " (" + kind + ": " + label + ") finished " + sl
+}
+
+fn inline_completion_notice(job JsVal, output Str, max_bytes int) JsVal {
+    var jid = gp(job.share(), "id").as_str()
+    var head = "background job " + jid + notice_detail(job.share())
+    var text = head.clone() + ". No new output."
+    if output.len() > 0 {
+        var clean = output.clone()
+        if ends_with_nl(output) {
+            clean = clean.slice(0, clean.len() - 1).to(Str)
+        }
+        text = head + ". Output:\n" + clean
+    }
+    var bytes = utf8_len(text.clone())
+    var out_lim = gp(job, "outputLimitBytes")
+    var fits_prod = true
+    if out_lim.tag() != TAG_UNDEFINED {
+        fits_prod = bytes.to(f64) <= num_f64(out_lim)
+    }
+    if bytes <= max_bytes && fits_prod {
+        return JsVal.of_str(text)
+    }
+    return JsVal.of_undefined()
+}
+
+fn fit_completion_notice(job JsVal) Str {
+    var jid = gp(job.share(), "id").as_str()
+    var prefix = "background job " + jid
+    var detail = notice_detail(job.share())
+    var action = "\nDone; job_output."
+    var complete = prefix.clone() + detail.clone() + ". Read its output with job_output."
+    var max_bytes_v = gp(job, "outputLimitBytes")
+    if max_bytes_v.tag() == TAG_UNDEFINED { return complete }
+    var limit = num_to_int(max_bytes_v)
+    if utf8_len(complete.clone()) <= limit { return complete }
+    var omitted = "\n[notice truncated]"
+    var fixed = prefix.clone() + omitted.clone() + action.clone()
+    var fixed_bytes = utf8_len(fixed.clone())
+    if fixed_bytes <= limit {
+        if fixed_bytes == limit { return fixed }
+        return prefix + retain_head(detail, limit - fixed_bytes) + omitted + action
+    }
+    var compact = prefix + action
+    if utf8_len(compact.clone()) <= limit { return compact }
+    var recovery = "background job ended; use job_list for id."
+    if utf8_len(recovery.clone()) <= limit { return recovery }
+    return retain_head("job_list", limit)
+}
+
+fn raw_single_text(content JsVal) JsVal {
+    if is_nullable(content.share()) || content.arr_len() != 1 {
+        return JsVal.of_undefined()
+    }
+    var blk = content.arr_get(0)
+    var ty = gp(blk.share(), "type")
+    if ty.tag() == TAG_STR && ty.as_str() == "text" {
+        return gp(blk, "text")
+    }
+    return JsVal.of_undefined()
+}
+
+fn bound_single_text(content JsVal, max_bytes JsVal) JsVal {
+    var text_v = raw_single_text(content)
+    if text_v.tag() != TAG_STR { return JsVal.of_undefined() }
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(fit_with_suffix(text_v.as_str(), "", max_bytes, "\n[result truncated]")))
+    var arr = JsVal.of_array()
+    arr.arr_push(blk)
+    return arr
+}
+
+fn visible_output_limit(ctx JsVal, exec JsVal) JsVal {
+    var nm_v = gp(exec.share(), "name")
+    if nm_v.tag() != TAG_STR { return JsVal.of_undefined() }
+    var nm = nm_v.as_str()
+    if nm != "job_output" && nm != "job_kill" { return JsVal.of_undefined() }
+    var args_v = gp(exec.share(), "arguments")
+    var jid_v = gp(args_v, "job_id")
+    if jid_v.tag() != TAG_STR || jid_v.as_str() == "" { return JsVal.of_undefined() }
+    var target_id = jid_v.as_str()
+    var ag = gp(exec, "agent")
+    var ag_id = gp(ag, "id")
+    var jobs = gp(ctx, "jobs")
+    var list = call_1(gp(jobs.share(), "list"), jobs, ag_id)
+    var i = 0
+    while i < list.arr_len() {
+        var j = list.arr_get(i)
+        if gp(j.share(), "id").as_str() == target_id {
+            return gp(j, "outputLimitBytes")
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn validate_job_id(value Str) Str {
+    if value.len() == 0 {
+        var errs = JsVal.of_array()
+        errs.arr_push(JsVal.of_str("invalid job_id: expected a non-empty string, got " + js_json_stringify(JsVal.of_str(value))))
+        throw_js_val(create_tool_args_error(errs))
+    }
+    return job_id(value)
+}
+
+fn present_job_call(title Str, kind Str, raw_input JsVal) JsVal {
+    var card = JsVal.of_object()
+    card.set_str("card", JsVal.of_str("generic"))
+    card.set_str("title", JsVal.of_str(title))
+    card.set_str("kind", JsVal.of_str(kind))
+    if raw_input.tag() != TAG_UNDEFINED {
+        card.set_str("rawInput", raw_input)
+    }
+    return card
+}
+
+fn read_body(read JsVal) JsVal {
+    var job = gp(read.share(), "job")
+    var out_obj = gp(job.share(), "output")
+    var spill = gp(out_obj, "spillPaths")
+    var lossy_v = gp(read.share(), "lossy")
+    var lossy = lossy_v.tag() == TAG_BOOL && lossy_v.as_bool()
+    var delta = render_model_delta(gp(read.share(), "chunks"), lossy, spill)
+    var res_v = gp(read, "result")
+    var text = delta.clone()
+    if res_v.tag() != TAG_UNDEFINED {
+        var sep = ""
+        if delta.len() > 0 && !ends_with_nl(delta) {
+            sep = "\n"
+        }
+        text = text + sep + res_v.as_str()
+    }
+    var body = JsVal.of_object()
+    body.set_str("text", JsVal.of_str(text))
+    body.set_str("job", public_job(job))
+    return body
+}
+
+fn build_public_job_schema() JsVal {
+    var id_p = JsVal.of_object(); id_p.set_str("type", JsVal.of_str("string")); id_p.set_str("required", JsVal.of_bool(true))
+    var kind_p = JsVal.of_object(); kind_p.set_str("type", JsVal.of_str("string")); kind_p.set_str("required", JsVal.of_bool(true))
+    var lbl_p = JsVal.of_object(); lbl_p.set_str("type", JsVal.of_str("string")); lbl_p.set_str("required", JsVal.of_bool(true))
+    var st_enum = JsVal.of_array()
+    st_enum.arr_push(JsVal.of_str("running"))
+    st_enum.arr_push(JsVal.of_str("stopping"))
+    st_enum.arr_push(JsVal.of_str("completed"))
+    st_enum.arr_push(JsVal.of_str("killed"))
+    st_enum.arr_push(JsVal.of_str("failed"))
+    var st_p = JsVal.of_object(); st_p.set_str("type", JsVal.of_str("string")); st_p.set_str("required", JsVal.of_bool(true)); st_p.set_str("enum", st_enum)
+    var det_p = JsVal.of_object(); det_p.set_str("type", JsVal.of_str("string"))
+    var sa_p = JsVal.of_object(); sa_p.set_str("type", JsVal.of_str("integer")); sa_p.set_str("required", JsVal.of_bool(true))
+    var fa_p = JsVal.of_object(); fa_p.set_str("type", JsVal.of_str("integer"))
+
+    var props = JsVal.of_object()
+    props.set_str("id", id_p)
+    props.set_str("kind", kind_p)
+    props.set_str("label", lbl_p)
+    props.set_str("status", st_p)
+    props.set_str("detail", det_p)
+    props.set_str("startedAt", sa_p)
+    props.set_str("finishedAt", fa_p)
+
+    var s = JsVal.of_object()
+    s.set_str("type", JsVal.of_str("object"))
+    s.set_str("additionalProperties", JsVal.of_bool(false))
+    s.set_str("properties", props)
+    return s
+}
+
+// ============================================================================
+// Plugin metadata & Config schema
+// ============================================================================
+
+pub fn inject_services() JsVal {
+    var a = JsVal.of_array()
+    a.arr_push(JsVal.of_str("tools"))
+    a.arr_push(JsVal.of_str("jobs"))
+    a.arr_push(JsVal.of_str("systemPrompt"))
+    return a
+}
+
+pub fn tool_jobs_config_schema() Schema {
+    var dels = List<JsVal>.new()
+    dels.push(JsVal.of_str("quiet"))
+    dels.push(JsVal.of_str("wakeup"))
+
+    var dict = JsVal.of_object()
+    dict.set_str("waitTimeoutMs", schema_number().min(JsVal.of_int(1)).default_val(JsVal.of_int(30000)).raw)
+    dict.set_str("maxWaitTimeoutMs", schema_number().min(JsVal.of_int(1)).default_val(JsVal.of_int(600000)).raw)
+    dict.set_str("completionDelivery", schema_union(dels).default_val(JsVal.of_str("wakeup")).raw)
+    dict.set_str("maxConsecutiveWakes", schema_number().min(JsVal.of_int(1)).raw)
+    dict.set_str("inlineOutputBytes", schema_natural().default_val(JsVal.of_int(2048)).raw)
+    return schema_object(dict)
+}
+
+// ============================================================================
+// WeakMap/Set/Map emulation over JsVal state objects
+// ============================================================================
+
+fn wm_get(entries JsVal, key JsVal) JsVal {
+    var i = 0
+    while i < entries.arr_len() {
+        var e = entries.arr_get(i)
+        if gp(e.share(), "key").same_ref(key.share()) {
+            return gp(e, "val")
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn wm_set(entries JsVal, key JsVal, val JsVal) void {
+    var i = 0
+    while i < entries.arr_len() {
+        var e = entries.arr_get(i)
+        if gp(e.share(), "key").same_ref(key.share()) {
+            e.set_str("val", val)
+            return
+        }
+        i = i + 1
+    }
+    var rec = JsVal.of_object()
+    rec.set_str("key", key)
+    rec.set_str("val", val)
+    entries.arr_push(rec)
+}
+
+fn wm_delete(entries JsVal, key JsVal) void {
+    var i = 0
+    while i < entries.arr_len() {
+        var e = entries.arr_get(i)
+        if gp(e.share(), "key").same_ref(key.share()) {
+            entries.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn set_has_str(arr JsVal, target Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        if arr.arr_get(i).as_str() == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn set_add_str(arr JsVal, target Str) void {
+    if !set_has_str(arr.share(), target.clone()) {
+        arr.arr_push(JsVal.of_str(target))
+    }
+}
+
+fn set_del_str(arr JsVal, target Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        if arr.arr_get(i).as_str() == target {
+            arr.arr_splice_remove_one(i)
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn get_agents_svc(ctx JsVal) JsVal {
+    var get_fn = gp(ctx.share(), "get")
+    if !is_nullable(get_fn.share()) {
+        return call_1(get_fn, ctx, JsVal.of_str("agents"))
+    }
+    return gp(ctx, "agents")
+}
+
+fn deliver_settlement(pst JsVal, event JsVal) void {
+    var cause = gp(event.share(), "cause")
+    if cause.tag() == TAG_STR && cause.as_str() == "teardown" { return }
+    var job = gp(event, "job")
+    var owner_id = gp(job.share(), "owner")
+    if owner_id.tag() == TAG_UNDEFINED { return }
+    var ctx = gp(pst.share(), "ctx")
+    var agents_svc = get_agents_svc(ctx.share())
+    if is_nullable(agents_svc.share()) { return }
+    var owner = call_1(gp(agents_svc.share(), "get"), agents_svc, owner_id.share())
+    if is_nullable(owner.share()) { return }
+
+    var inline_bytes = gp(pst.share(), "inlineBytes").as_int()
+    var jid = gp(job.share(), "id").as_str()
+    var out_obj = gp(job.share(), "output")
+    var total_v = gp(out_obj, "total")
+    var held = JsVal.of_undefined()
+    if inline_bytes > 0 && is_num_v(total_v.share()) && num_f64(total_v) <= inline_bytes.to(f64) {
+        var jobs_svc = gp(ctx, "jobs")
+        var read = call_2(gp(jobs_svc.share(), "read"), jobs_svc, JsVal.of_str(jid.clone()), owner_id.share())
+        held = gp(read_body(read), "text")
+    }
+    var inline_txt = JsVal.of_undefined()
+    if held.tag() == TAG_STR {
+        inline_txt = inline_completion_notice(job.share(), held.as_str(), inline_bytes)
+    }
+    var msg_txt = ""
+    if inline_txt.tag() == TAG_STR {
+        msg_txt = inline_txt.as_str()
+    } else {
+        msg_txt = fit_completion_notice(job.share())
+    }
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(msg_txt))
+    var content = JsVal.of_array()
+    content.arr_push(blk)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("tool-jobs"))
+    src.set_str("form", JsVal.of_str("notice"))
+    src.set_str("summary", JsVal.of_str(completion_summary(job)))
+    var mopts = JsVal.of_object()
+    mopts.set_str("content", content)
+    mopts.set_str("source", src)
+    var message = create_user_message(mopts)
+
+    var p_rec = JsVal.of_object()
+    p_rec.set_str("owner", owner_id)
+    p_rec.set_str("messageId", gp(message.share(), "id"))
+    p_rec.set_str("inline", JsVal.of_bool(inline_txt.tag() == TAG_STR))
+    if held.tag() != TAG_UNDEFINED {
+        p_rec.set_str("held", held)
+    }
+    gp(pst.share(), "pending").set_str(jid, p_rec)
+
+    var delivery = gp(pst.share(), "delivery").as_str()
+    var status = gp(owner.share(), "status")
+    if delivery == "wakeup" && status.tag() == TAG_STR && status.as_str() == "idle" {
+        var has_wb = gp(pst.share(), "hasWakeBudget").as_bool()
+        if !has_wb {
+            var _fu = call_1(gp(owner.share(), "followup"), owner, message)
+            return
+        }
+        var wb = gp(pst.share(), "wakeBudget").as_int()
+        var spent_map = gp(pst, "spentWakes")
+        var prev_v = wm_get(spent_map.share(), owner.share())
+        var spent = 0
+        if prev_v.tag() == TAG_INT { spent = prev_v.as_int() }
+        if spent < wb {
+            wm_set(spent_map, owner.share(), JsVal.of_int(spent + 1))
+            var _fu2 = call_1(gp(owner.share(), "followup"), owner, message)
+            return
+        }
+    }
+    var _inj = call_1(gp(owner.share(), "inject"), owner, message)
+}
+
+fn begin_released_read(pst JsVal, id Str) JsVal {
+    var rr = gp(pst.share(), "releasedReads")
+    var claim = gp(rr.share(), id.clone())
+    if is_nullable(claim.share()) {
+        claim = JsVal.of_object()
+        claim.set_str("pending", JsVal.of_int(0))
+        rr.set_str(id.clone(), claim.share())
+    }
+    claim.set_str("pending", JsVal.of_int(gp(claim.share(), "pending").as_int() + 1))
+    var rst = JsVal.of_object()
+    rst.set_str("pst", pst)
+    rst.set_str("id", JsVal.of_str(id))
+    return mk_cb("end_released_read", rst)
+}
+
+fn finish_job_output_read(pst JsVal, id Str, agent JsVal, released_by JsVal, end_fn JsVal) JsVal {
+    var ctx = gp(pst.share(), "ctx")
+    var jobs = gp(ctx.share(), "jobs")
+    var ag_id = gp(agent, "id")
+    var threw = false
+    var err = JsVal.of_undefined()
+    var body = JsVal.of_undefined()
+    try {
+        var read = call_2(gp(jobs.share(), "read"), jobs, JsVal.of_str(id.clone()), ag_id)
+        body = read_body(read)
+        if released_by.tag() != TAG_UNDEFINED {
+            gp(pst.share(), "suppressed").delete_own(JsKey.str(id.clone()))
+        }
+        var pending = gp(pst, "pending")
+        var notice = gp(pending.share(), id.clone())
+        if !is_nullable(notice.share()) {
+            pending.delete_own(JsKey.str(id))
+            var agents_svc = get_agents_svc(ctx)
+            if !is_nullable(agents_svc.share()) {
+                var owner = call_1(gp(agents_svc.share(), "get"), agents_svc, gp(notice.share(), "owner"))
+                if !is_nullable(owner.share()) {
+                    var inbox = gp(owner, "inbox")
+                    var _rm = call_1(gp(inbox.share(), "remove"), inbox, gp(notice.share(), "messageId"))
+                }
+            }
+            var held = gp(notice, "held")
+            var prefix = ""
+            if held.tag() == TAG_STR { prefix = held.as_str() }
+            body.set_str("text", JsVal.of_str(prefix + gp(body.share(), "text").as_str()))
+        }
+        if released_by.tag() == TAG_STR {
+            var bjob = gp(body.share(), "job")
+            var bstat = gp(bjob.share(), "status").as_str()
+            if bstat == "running" || bstat == "stopping" {
+                var cur_det = gp(bjob.share(), "detail")
+                var next_det = released_by.as_str()
+                if cur_det.tag() == TAG_STR {
+                    next_det = cur_det.as_str() + "; " + next_det
+                }
+                bjob.set_str("detail", JsVal.of_str(next_det))
+            }
+        }
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if !is_nullable(end_fn.share()) {
+        var _ef = call_0(end_fn, JsVal.of_undefined())
+    }
+    if threw {
+        return promise_reject(err)
+    }
+    return promise_resolve(body)
+}
+
+fn tj_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "is_concurrency_safe" {
+        return JsVal.of_bool(true)
+    }
+    if op == "on_inbox_claimed" {
+        var ev = args.get(0).share()
+        var msg = gp(ev.share(), "message")
+        var kind = gp(gp(msg, "source"), "kind")
+        if kind.tag() == TAG_STR && kind.as_str() == "user" {
+            wm_delete(gp(st, "spentWakes"), gp(ev, "agent"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_session_event" {
+        var session = args.get(0).share()
+        var ev = args.get(1).share()
+        var ty = gp(ev.share(), "type")
+        if ty.tag() != TAG_STR || ty.as_str() != "user/message" { return JsVal.of_undefined() }
+        var data = gp(ev, "data")
+        var kind = gp(gp(data.share(), "source"), "kind")
+        if kind.tag() != TAG_STR || kind.as_str() != "tool-jobs" { return JsVal.of_undefined() }
+        var msg_id = gp(data, "id")
+        var sess_id = gp(session, "id")
+        var pending = gp(st, "pending")
+        var pkeys = pending.own_enumerable_string_keys()
+        var i = 0
+        while i < pkeys.len() {
+            var pk = pkeys.get(i).clone()
+            var notice = gp(pending.share(), pk.clone())
+            if !is_nullable(notice.share()) {
+                var n_mid = gp(notice.share(), "messageId")
+                var n_own = gp(notice.share(), "owner")
+                if n_mid.tag() == TAG_STR && msg_id.tag() == TAG_STR && n_mid.as_str() == msg_id.as_str() && n_own.tag() == TAG_STR && sess_id.tag() == TAG_STR && n_own.as_str() == sess_id.as_str() {
+                    var inl = gp(notice.share(), "inline")
+                    var held = gp(notice, "held")
+                    if (inl.tag() == TAG_BOOL && inl.as_bool()) || held.tag() == TAG_UNDEFINED {
+                        pending.delete_own(JsKey.str(pk))
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_pre_execute" {
+        var exec = args.get(0).share()
+        var next_fn = args.get(1).share()
+        var max_b = visible_output_limit(gp(st.share(), "ctx"), exec.share())
+        if max_b.tag() != TAG_UNDEFINED {
+            wm_set(gp(st, "outputLimits"), exec, max_b)
+        }
+        return call_0(next_fn, JsVal.of_undefined())
+    }
+    if op == "finalize_content" {
+        var exec = args.get(0).share()
+        var result = args.get(1).share()
+        var limits = gp(st.share(), "outputLimits")
+        var max_b = wm_get(limits.share(), exec.share())
+        if max_b.tag() == TAG_UNDEFINED {
+            max_b = visible_output_limit(gp(st, "ctx"), exec.share())
+        }
+        wm_delete(limits, exec.share())
+        if max_b.tag() == TAG_UNDEFINED { return JsVal.of_undefined() }
+        var nm_v = gp(exec, "name")
+        var is_err_v = gp(result.share(), "isError")
+        var is_err = is_err_v.tag() == TAG_BOOL && is_err_v.as_bool()
+        if nm_v.tag() == TAG_STR && nm_v.as_str() == "job_output" && !is_err {
+            var val = gp(result.share(), "value")
+            var body = gp(val.share(), "text").as_str()
+            if body.len() == 0 { body = "(no new output)" }
+            var content_s = body.clone()
+            if ends_with_nl(body) {
+                content_s = content_s.slice(0, content_s.len() - 1).to(Str)
+            }
+            var suffix = "\n" + status_line(gp(val, "job"))
+            var raw_t = raw_single_text(gp(result.share(), "content"))
+            if raw_t.tag() == TAG_STR && raw_t.as_str() == content_s.clone() + suffix.clone() {
+                var blk = JsVal.of_object()
+                blk.set_str("type", JsVal.of_str("text"))
+                blk.set_str("text", JsVal.of_str(fit_with_suffix(content_s, suffix, max_b, "\n[output truncated]")))
+                var arr = JsVal.of_array()
+                arr.arr_push(blk)
+                return arr
+            }
+        }
+        return bound_single_text(gp(result, "content"), max_b)
+    }
+    if op == "end_released_read" {
+        var pst = gp(st.share(), "pst")
+        var id = gp(st, "id").as_str()
+        var rr = gp(pst.share(), "releasedReads")
+        var claim = gp(rr.share(), id.clone())
+        if is_nullable(claim.share()) { return JsVal.of_undefined() }
+        var next_p = gp(claim.share(), "pending").as_int() - 1
+        claim.set_str("pending", JsVal.of_int(next_p))
+        if next_p != 0 { return JsVal.of_undefined() }
+        rr.delete_own(JsKey.str(id.clone()))
+        var sup = gp(pst.share(), "suppressed")
+        var pend_ev = gp(sup.share(), id.clone())
+        if !is_nullable(pend_ev.share()) {
+            sup.delete_own(JsKey.str(id))
+            deliver_settlement(pst, pend_ev)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_job_event" {
+        var ev = args.get(0).share()
+        var ty = gp(ev.share(), "type")
+        if ty.tag() != TAG_STR { return JsVal.of_undefined() }
+        var ts = ty.as_str()
+        var job = gp(ev.share(), "job")
+        var jid = gp(job, "id").as_str()
+        if ts == "removed" {
+            var _d = set_del_str(gp(st.share(), "killedByModel"), jid.clone())
+            gp(st, "pending").delete_own(JsKey.str(jid))
+            return JsVal.of_undefined()
+        }
+        if ts != "settled" { return JsVal.of_undefined() }
+        var was_killed = set_del_str(gp(st.share(), "killedByModel"), jid.clone())
+        var aw = gp(ev.share(), "awaited")
+        var awaited = aw.tag() == TAG_BOOL && aw.as_bool()
+        if was_killed || awaited { return JsVal.of_undefined() }
+        if gp(st.share(), "releasedReads").has_own(JsKey.str(jid.clone())) {
+            gp(st, "suppressed").set_str(jid, ev)
+            return JsVal.of_undefined()
+        }
+        deliver_settlement(st, ev)
+        return JsVal.of_undefined()
+    }
+    if op == "job_output_render" {
+        var val = args.get(1).share()
+        var body = gp(val.share(), "text").as_str()
+        if body.len() == 0 { body = "(no new output)" }
+        var sep = "\n"
+        if ends_with_nl(body.clone()) { sep = "" }
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(body + sep + status_line(gp(val, "job"))))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        return arr
+    }
+    if op == "job_output_present" {
+        var targs = args.get(0).share()
+        var jid_v = gp(targs, "job_id")
+        return present_job_call("Read output from background job " + jid_v.as_str(), "read", jid_v)
+    }
+    if op == "job_output_check_input" {
+        var agent = gp(st.share(), "agent")
+        if is_nullable(agent.share()) { return JsVal.of_undefined() }
+        var ns = gp(gp(agent, "inbox"), "nextStep")
+        var has_user = false
+        if !is_nullable(ns.share()) {
+            var i = 0
+            while i < ns.arr_len() {
+                var kind = gp(gp(ns.arr_get(i), "source"), "kind")
+                if kind.tag() == TAG_STR && kind.as_str() == "user" {
+                    has_user = true
+                }
+                i = i + 1
+            }
+        }
+        if !has_user { return JsVal.of_undefined() }
+        if is_nullable(gp(st.share(), "endFn")) {
+            var end_fn = begin_released_read(gp(st.share(), "pst"), gp(st.share(), "id").as_str())
+            st.set_str("endFn", end_fn)
+            st.set_str("releasedBy", JsVal.of_str("user steered"))
+        }
+        var inp = gp(st, "input")
+        var _ab = call_0(gp(inp.share(), "abort"), inp)
+        return JsVal.of_undefined()
+    }
+    if op == "job_output_on_inserted" {
+        var ev = args.get(0).share()
+        var subj = gp(ev, "agent")
+        if subj.same_ref(gp(st.share(), "agent")) {
+            var _ci = tj_dispatch("job_output_check_input", st, JsVal.of_undefined(), List<JsVal>.new())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "job_output_wait_ok" {
+        var unsub = gp(st.share(), "unsub")
+        if !is_nullable(unsub.share()) {
+            var _u = call_0(unsub, JsVal.of_undefined())
+        }
+        return finish_job_output_read(gp(st.share(), "pst"), gp(st.share(), "id").as_str(), gp(st.share(), "agent"), gp(st.share(), "releasedBy"), gp(st, "endFn"))
+    }
+    if op == "job_output_wait_err" {
+        var err = args.get(0).share()
+        var unsub = gp(st.share(), "unsub")
+        if !is_nullable(unsub.share()) {
+            var _u = call_0(unsub, JsVal.of_undefined())
+        }
+        var inp_sig = gp(gp(st.share(), "input"), "signal")
+        var inp_ab = gp(inp_sig, "aborted")
+        var is_inp_ab = inp_ab.tag() == TAG_BOOL && inp_ab.as_bool()
+        if !is_inp_ab {
+            var ef1 = gp(st, "endFn")
+            if !is_nullable(ef1.share()) {
+                var _e1 = call_0(ef1, JsVal.of_undefined())
+            }
+            return promise_reject(err)
+        }
+        var ex_sig = gp(st.share(), "execSignal")
+        var ex_ab = gp(ex_sig, "aborted")
+        if ex_ab.tag() == TAG_BOOL && ex_ab.as_bool() {
+            var ef2 = gp(st, "endFn")
+            if !is_nullable(ef2.share()) {
+                var _e2 = call_0(ef2, JsVal.of_undefined())
+            }
+            var ab_err = make_err("wait aborted")
+            ab_err.set_str("name", JsVal.of_str("AbortError"))
+            return promise_reject(ab_err)
+        }
+        return finish_job_output_read(gp(st.share(), "pst"), gp(st.share(), "id").as_str(), gp(st.share(), "agent"), gp(st.share(), "releasedBy"), gp(st, "endFn"))
+    }
+    if op == "job_output_execute" {
+        var targs = args.get(0).share()
+        var exec = args.get(1).share()
+        var threw = false
+        var verr = JsVal.of_undefined()
+        var id = ""
+        try {
+            id = validate_job_id(gp(targs.share(), "job_id").as_str())
+        } catch m {
+            threw = true
+            verr = take_thrown_val(m)
+        }
+        if threw { return promise_reject(verr) }
+        var to_v = gp(targs.share(), "timeout_ms")
+        if to_v.tag() != TAG_UNDEFINED {
+            if !is_finite_num_v(to_v.share()) || num_f64(to_v.share()) <= 0.0d {
+                var errs = JsVal.of_array()
+                errs.arr_push(JsVal.of_str("invalid timeout_ms: expected a positive number of milliseconds, got " + num_str(to_v)))
+                return promise_reject(create_tool_args_error(errs))
+            }
+        }
+        var agent = gp(exec.share(), "agent")
+        var wait_v = gp(targs, "wait")
+        var do_wait = wait_v.tag() == TAG_BOOL && wait_v.as_bool()
+        if !do_wait {
+            return finish_job_output_read(st, id, agent, JsVal.of_undefined(), JsVal.of_undefined())
+        }
+        var inp = create_abort_controller()
+        var wst = JsVal.of_object()
+        wst.set_str("pst", st.share())
+        wst.set_str("id", JsVal.of_str(id.clone()))
+        wst.set_str("agent", agent.share())
+        wst.set_str("input", inp.share())
+        wst.set_str("execSignal", gp(exec.share(), "signal"))
+        wst.set_str("endFn", JsVal.of_undefined())
+        wst.set_str("releasedBy", JsVal.of_undefined())
+        wst.set_str("unsub", JsVal.of_undefined())
+        var ctx = gp(st.share(), "ctx")
+        if !is_nullable(agent.share()) {
+            var unsub = call_2(gp(ctx.share(), "on"), ctx.share(), JsVal.of_str("agent/inbox/inserted"), mk_cb("job_output_on_inserted", wst.share()))
+            wst.set_str("unsub", unsub)
+        }
+        var _ci = tj_dispatch("job_output_check_input", wst.share(), JsVal.of_undefined(), List<JsVal>.new())
+        var wait_ms = gp(st.share(), "waitDefault").as_int().to(f64)
+        if to_v.tag() != TAG_UNDEFINED { wait_ms = num_f64(to_v) }
+        var wait_cap = gp(st, "waitCap").as_int().to(f64)
+        if wait_ms > wait_cap { wait_ms = wait_cap }
+        var sigs = List<JsVal>.new()
+        sigs.push(gp(exec.share(), "signal"))
+        sigs.push(gp(inp, "signal"))
+        var combined = abort_signal_any(sigs)
+        var jobs = gp(ctx, "jobs")
+        var ag_id = gp(agent, "id")
+        var wp = promise_resolve(call_4(gp(jobs.share(), "wait"), jobs, JsVal.of_str(id), JsVal.of_int(wait_ms.to(int)), ag_id, combined))
+        return promise_then(wp, mk_cb("job_output_wait_ok", wst.share()), mk_cb("job_output_wait_err", wst))
+    }
+    if op == "job_list_render" {
+        var jobs = args.get(1).share()
+        var txt = "(no background jobs)"
+        if jobs.arr_len() > 0 {
+            var out = ""
+            var i = 0
+            while i < jobs.arr_len() {
+                if i > 0 { out = out + "\n" }
+                var j = jobs.arr_get(i)
+                out = out + gp(j.share(), "id").as_str() + " [" + gp(j.share(), "kind").as_str() + "] " + gp(j.share(), "status").as_str() + " \u{2014} " + gp(j, "label").as_str()
+                i = i + 1
+            }
+            txt = out
+        }
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(txt))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        return arr
+    }
+    if op == "job_list_present" {
+        return present_job_call("List background jobs", "read", JsVal.of_undefined())
+    }
+    if op == "job_list_execute" {
+        var exec = args.get(1).share()
+        var ag_id = gp(gp(exec, "agent"), "id")
+        var jobs = gp(gp(st, "ctx"), "jobs")
+        var raw = call_1(gp(jobs.share(), "list"), jobs, ag_id)
+        var out = JsVal.of_array()
+        var i = 0
+        while i < raw.arr_len() {
+            out.arr_push(public_job(raw.arr_get(i)))
+            i = i + 1
+        }
+        return promise_resolve(out)
+    }
+    if op == "job_kill_render" {
+        var val = args.get(1).share()
+        var job = gp(val.share(), "job")
+        var outcome = gp(val, "outcome").as_str()
+        var txt = "requested cancellation of job " + gp(job.share(), "id").as_str()
+        if outcome == "already-finished" {
+            txt = "job " + gp(job.share(), "id").as_str() + " had already finished " + status_line(job)
+        }
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(txt))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        return arr
+    }
+    if op == "job_kill_present" {
+        var targs = args.get(0).share()
+        var jid_v = gp(targs, "job_id")
+        return present_job_call("Kill background job " + jid_v.as_str(), "execute", jid_v)
+    }
+    if op == "job_kill_execute" {
+        var targs = args.get(0).share()
+        var exec = args.get(1).share()
+        var threw = false
+        var verr = JsVal.of_undefined()
+        var id = ""
+        try {
+            id = validate_job_id(gp(targs.share(), "job_id").as_str())
+        } catch m {
+            threw = true
+            verr = take_thrown_val(m)
+        }
+        if threw { return promise_reject(verr) }
+        var ag_id = gp(gp(exec, "agent"), "id")
+        var reason = gp(targs, "reason")
+        var jobs = gp(gp(st.share(), "ctx"), "jobs")
+        var res = call_3(gp(jobs.share(), "kill"), jobs.share(), JsVal.of_str(id.clone()), ag_id.share(), reason)
+        if res.tag() == TAG_STR && res.as_str() == "requested" {
+            set_add_str(gp(st, "killedByModel"), id.clone())
+        }
+        var j = call_2(gp(jobs.share(), "get"), jobs, JsVal.of_str(id), ag_id)
+        var outcome = "cancellation-requested"
+        if res.tag() == TAG_STR && res.as_str() == "already-finished" {
+            outcome = "already-finished"
+        }
+        var out = JsVal.of_object()
+        out.set_str("outcome", JsVal.of_str(outcome))
+        out.set_str("job", public_job(j))
+        return promise_resolve(out)
+    }
+    return JsVal.of_undefined()
+}
+
+type TjCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return tj_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TjCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TjCb { op: op, st: st })
+}
+
+pub fn apply(ctx JsVal, config JsVal) void {
+    var wait_default = 30000
+    var wait_cap = 600000
+    var delivery = "wakeup"
+    var wake_budget_v = JsVal.of_undefined()
+    var inline_bytes = 2048
+
+    if !is_nullable(config.share()) {
+        var wd_v = gp(config.share(), "waitTimeoutMs")
+        if wd_v.tag() != TAG_UNDEFINED { wait_default = num_to_int(wd_v) }
+        var wc_v = gp(config.share(), "maxWaitTimeoutMs")
+        if wc_v.tag() != TAG_UNDEFINED { wait_cap = num_to_int(wc_v) }
+        var dl_v = gp(config.share(), "completionDelivery")
+        if dl_v.tag() != TAG_UNDEFINED { delivery = dl_v.as_str() }
+        wake_budget_v = gp(config.share(), "maxConsecutiveWakes")
+        var ib_v = gp(config, "inlineOutputBytes")
+        if ib_v.tag() != TAG_UNDEFINED { inline_bytes = num_to_int(ib_v) }
+    }
+
+    if wait_default > wait_cap {
+        throw_js_val(make_err("tool-jobs: waitTimeoutMs (" + wait_default.to(Str) + ") exceeds maxWaitTimeoutMs (" + wait_cap.to(Str) + ")"))
+    }
+    var has_wb = wake_budget_v.tag() != TAG_UNDEFINED
+    if has_wb && !is_safe_integer_v(wake_budget_v.share()) {
+        throw_js_val(make_err("tool-jobs: maxConsecutiveWakes (" + num_str(wake_budget_v) + ") must be a whole number of turns"))
+    }
+
+    var pst = JsVal.of_object()
+    pst.set_str("ctx", ctx.share())
+    pst.set_str("waitDefault", JsVal.of_int(wait_default))
+    pst.set_str("waitCap", JsVal.of_int(wait_cap))
+    pst.set_str("delivery", JsVal.of_str(delivery.clone()))
+    pst.set_str("hasWakeBudget", JsVal.of_bool(has_wb))
+    pst.set_str("wakeBudget", JsVal.of_int(num_to_int(wake_budget_v)))
+    pst.set_str("inlineBytes", JsVal.of_int(inline_bytes))
+    pst.set_str("spentWakes", JsVal.of_array())
+    pst.set_str("pending", JsVal.of_object())
+    pst.set_str("outputLimits", JsVal.of_array())
+    pst.set_str("killedByModel", JsVal.of_array())
+    pst.set_str("releasedReads", JsVal.of_object())
+    pst.set_str("suppressed", JsVal.of_object())
+
+    if delivery == "wakeup" && has_wb {
+        var _c1 = call_2(gp(ctx.share(), "on"), ctx.share(), JsVal.of_str("agent/inbox/claimed"), mk_cb("on_inbox_claimed", pst.share()))
+    }
+    var _c2 = call_2(gp(ctx.share(), "on"), ctx.share(), JsVal.of_str("session/event"), mk_cb("on_session_event", pst.share()))
+    var pre_opts = JsVal.of_object()
+    pre_opts.set_str("prepend", JsVal.of_bool(true))
+    var _c3 = call_3(gp(ctx.share(), "on"), ctx.share(), JsVal.of_str("tools/pre-execute"), mk_cb("on_pre_execute", pst.share()), pre_opts)
+
+    var finalize_fn = mk_cb("finalize_content", pst.share())
+
+    var jobs_svc = gp(ctx.share(), "jobs")
+    var _ac = call_1(gp(jobs_svc.share(), "attachController"), jobs_svc.share(), JsVal.of_str("tool-jobs"))
+
+    var sp_svc = gp(ctx.share(), "systemPrompt")
+    var sec_order = call_1(gp(sp_svc.share(), "getSectionOrder"), sp_svc.share(), JsVal.of_str("TOOL_JOBS"))
+    var sec = JsVal.of_object()
+    sec.set_str("name", JsVal.of_str("tool:jobs"))
+    sec.set_str("order", sec_order)
+    sec.set_str("text", JsVal.of_str("Track every background job id you start. You are notified in-session when a job finishes \u{2014} do not busy-poll or sleep on one; keep working on independent steps and do not duplicate a running job's work. Before giving a final answer, collect every still-relevant job with job_output (set wait: true only when you are genuinely blocked on it), and job_kill jobs that stopped mattering."))
+    var _sec = call_1(gp(sp_svc.share(), "section"), sp_svc, sec)
+
+    var ev_svc = gp(jobs_svc, "events")
+    var sub_opts = JsVal.of_object()
+    sub_opts.set_str("owners", JsVal.of_str("scope"))
+    var _sub = call_2(gp(ev_svc.share(), "subscribe"), ev_svc, sub_opts, mk_cb("on_job_event", pst.share()))
+
+    var tools_svc = gp(ctx, "tools")
+
+    // 1. job_output
+    var jo_params = JsVal.of_object()
+    var jo_id = JsVal.of_object(); jo_id.set_str("type", JsVal.of_str("string")); jo_id.set_str("required", JsVal.of_bool(true)); jo_id.set_str("description", JsVal.of_str("Job id returned by the tool that started the background work."))
+    var jo_wait = JsVal.of_object(); jo_wait.set_str("type", JsVal.of_str("boolean")); jo_wait.set_str("description", JsVal.of_str("Block until the job finishes or the timeout expires; a timed-out wait leaves the job running. Defaults to false."))
+    var jo_to = JsVal.of_object(); jo_to.set_str("type", JsVal.of_str("number")); jo_to.set_str("description", JsVal.of_str("Max wait in milliseconds with wait: true. Defaults to and is capped by configuration."))
+    jo_params.set_str("job_id", jo_id)
+    jo_params.set_str("wait", jo_wait)
+    jo_params.set_str("timeout_ms", jo_to)
+
+    var jo_out_props = JsVal.of_object()
+    var jo_text_s = JsVal.of_object(); jo_text_s.set_str("type", JsVal.of_str("string")); jo_text_s.set_str("required", JsVal.of_bool(true))
+    var jo_job_s = build_public_job_schema(); jo_job_s.set_str("required", JsVal.of_bool(true))
+    jo_out_props.set_str("text", jo_text_s)
+    jo_out_props.set_str("job", jo_job_s)
+    var jo_out_schema = JsVal.of_object()
+    jo_out_schema.set_str("type", JsVal.of_str("object"))
+    jo_out_schema.set_str("additionalProperties", JsVal.of_bool(false))
+    jo_out_schema.set_str("properties", jo_out_props)
+    var jo_output = JsVal.of_object()
+    jo_output.set_str("schema", jo_out_schema)
+    jo_output.set_str("render", mk_cb("job_output_render", JsVal.of_undefined()))
+
+    var jo_def = JsVal.of_object()
+    jo_def.set_str("name", JsVal.of_str("job_output"))
+    jo_def.set_str("description", JsVal.of_str("Read a background job: output since the previous read for stream jobs, or the result of a finished final-output job."))
+    jo_def.set_str("parameters", jo_params)
+    jo_def.set_str("finalizeContent", finalize_fn.share())
+    jo_def.set_str("output", jo_output)
+    jo_def.set_str("execute", mk_cb("job_output_execute", pst.share()))
+    jo_def.set_str("presentCall", mk_cb("job_output_present", JsVal.of_undefined()))
+    var _r1 = call_1(gp(tools_svc.share(), "register"), tools_svc.share(), define_tool(jo_def))
+
+    // 2. job_list
+    var jl_out_schema = JsVal.of_object()
+    jl_out_schema.set_str("type", JsVal.of_str("array"))
+    jl_out_schema.set_str("items", build_public_job_schema())
+    var jl_output = JsVal.of_object()
+    jl_output.set_str("schema", jl_out_schema)
+    jl_output.set_str("render", mk_cb("job_list_render", JsVal.of_undefined()))
+
+    var jl_def = JsVal.of_object()
+    jl_def.set_str("name", JsVal.of_str("job_list"))
+    jl_def.set_str("description", JsVal.of_str("List your background jobs (running and finished) with their ids, kinds, and statuses."))
+    jl_def.set_str("parameters", JsVal.of_object())
+    jl_def.set_str("isConcurrencySafe", mk_cb("is_concurrency_safe", JsVal.of_undefined()))
+    jl_def.set_str("output", jl_output)
+    jl_def.set_str("execute", mk_cb("job_list_execute", pst.share()))
+    jl_def.set_str("presentCall", mk_cb("job_list_present", JsVal.of_undefined()))
+    var _r2 = call_1(gp(tools_svc.share(), "register"), tools_svc.share(), define_tool(jl_def))
+
+    // 3. job_kill
+    var jk_params = JsVal.of_object()
+    var jk_id = JsVal.of_object(); jk_id.set_str("type", JsVal.of_str("string")); jk_id.set_str("required", JsVal.of_bool(true)); jk_id.set_str("description", JsVal.of_str("Job id returned by the tool that started the background work."))
+    var jk_rsn = JsVal.of_object(); jk_rsn.set_str("type", JsVal.of_str("string")); jk_rsn.set_str("description", JsVal.of_str("Optional short reason, recorded in the log and forwarded to the job."))
+    jk_params.set_str("job_id", jk_id)
+    jk_params.set_str("reason", jk_rsn)
+
+    var oc_enum = JsVal.of_array()
+    oc_enum.arr_push(JsVal.of_str("cancellation-requested"))
+    oc_enum.arr_push(JsVal.of_str("already-finished"))
+    var oc_s = JsVal.of_object(); oc_s.set_str("type", JsVal.of_str("string")); oc_s.set_str("required", JsVal.of_bool(true)); oc_s.set_str("enum", oc_enum)
+    var jk_job_s = build_public_job_schema(); jk_job_s.set_str("required", JsVal.of_bool(true))
+    var jk_out_props = JsVal.of_object()
+    jk_out_props.set_str("outcome", oc_s)
+    jk_out_props.set_str("job", jk_job_s)
+    var jk_out_schema = JsVal.of_object()
+    jk_out_schema.set_str("type", JsVal.of_str("object"))
+    jk_out_schema.set_str("additionalProperties", JsVal.of_bool(false))
+    jk_out_schema.set_str("properties", jk_out_props)
+    var jk_output = JsVal.of_object()
+    jk_output.set_str("schema", jk_out_schema)
+    jk_output.set_str("render", mk_cb("job_kill_render", JsVal.of_undefined()))
+
+    var jk_def = JsVal.of_object()
+    jk_def.set_str("name", JsVal.of_str("job_kill"))
+    jk_def.set_str("description", JsVal.of_str("Request cancellation of a running background job."))
+    jk_def.set_str("parameters", jk_params)
+    jk_def.set_str("finalizeContent", finalize_fn)
+    jk_def.set_str("output", jk_output)
+    jk_def.set_str("execute", mk_cb("job_kill_execute", pst))
+    jk_def.set_str("presentCall", mk_cb("job_kill_present", JsVal.of_undefined()))
+    var _r3 = call_1(gp(tools_svc.share(), "register"), tools_svc, define_tool(jk_def))
+}

@@ -1,0 +1,116 @@
+// Pure Auto port of `@deepseek-ai/dsh-tool-jobs/render`
+// (`packages/jobs/tool-jobs/src/render.ts`, blob b95eb4393b8765d849c98fd666f72b1f29e29d18)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ends_with_nl(s Str) bool {
+    var n = s.len()
+    if n == 0 { return false }
+    return s.char_at(n - 1).to_codepoint() == 10
+}
+
+pub fn job_detail(job JsVal) JsVal {
+    var prog = gp(job.share(), "progress")
+    if !is_nullable(prog.share()) {
+        return prog
+    }
+    return gp(job, "detail")
+}
+
+pub fn public_job(job JsVal) JsVal {
+    var det = job_detail(job.share())
+    var out = JsVal.of_object()
+    out.set_str("id", gp(job.share(), "id"))
+    out.set_str("kind", gp(job.share(), "kind"))
+    out.set_str("label", gp(job.share(), "label"))
+    out.set_str("status", gp(job.share(), "status"))
+    if det.tag() != TAG_UNDEFINED {
+        out.set_str("detail", det)
+    }
+    out.set_str("startedAt", gp(job.share(), "startedAt"))
+    var fin = gp(job, "finishedAt")
+    if fin.tag() != TAG_UNDEFINED {
+        out.set_str("finishedAt", fin)
+    }
+    return out
+}
+
+pub fn status_line(snapshot JsVal) Str {
+    var status = gp(snapshot.share(), "status").as_str()
+    var det = gp(snapshot, "detail")
+    if det.tag() != TAG_UNDEFINED {
+        return "[status: " + status + ", " + det.as_str() + "]"
+    }
+    return "[status: " + status + "]"
+}
+
+pub fn render_model_delta(chunks JsVal, lossy bool, spill_paths JsVal) Str {
+    var out = ""
+    var err = ""
+    var has_gap = false
+    var i = 0
+    var n = chunks.arr_len()
+    while i < n {
+        var ch = chunks.arr_get(i)
+        var chan_v = gp(ch.share(), "channel")
+        var chan = ""
+        if chan_v.tag() == TAG_STR {
+            chan = chan_v.as_str()
+        }
+        if chan != "log" {
+            var gb = gp(ch.share(), "gapBefore")
+            if gb.tag() == TAG_BOOL && gb.as_bool() {
+                has_gap = true
+            }
+            var txt = gp(ch, "text").as_str()
+            if chan == "stderr" {
+                err = err + txt
+            } else {
+                out = out + txt
+            }
+        }
+        i = i + 1
+    }
+    var sep = ""
+    if out.len() > 0 && !ends_with_nl(out.clone()) {
+        sep = "\n"
+    }
+    var body = out
+    if err.len() > 0 {
+        body = body + sep + "[stderr]\n" + err
+    }
+    if !lossy && !has_gap {
+        return body
+    }
+    var paths_txt = "(unavailable)"
+    if !is_nullable(spill_paths.share()) && spill_paths.arr_len() > 0 {
+        var joined = ""
+        var pi = 0
+        var pn = spill_paths.arr_len()
+        while pi < pn {
+            if pi > 0 { joined = joined + ", " }
+            joined = joined + spill_paths.arr_get(pi).as_str()
+            pi = pi + 1
+        }
+        paths_txt = joined
+    }
+    var notice = "[some output was dropped from memory; full output: " + paths_txt + "]"
+    var nsep = ""
+    if body.len() > 0 && !ends_with_nl(body.clone()) {
+        nsep = "\n"
+    }
+    return body + nsep + notice
+}
