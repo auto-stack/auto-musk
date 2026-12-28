@@ -1,0 +1,613 @@
+// Auto behavioral spec for PLAN-160 (`@deepseek-ai/dsh-message-feedback`, 2/2 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_stringify
+use dsh_typert_protocol.index.remote_methods
+use dsh_llm.index.create_assistant_message
+use dsh_llm.index.create_user_message
+use dsh_session.index.SESSION_FORMAT_VERSION
+use dsh_session.index.Session
+use dsh_session.index.SessionStore
+use dsh_session_persistence.index.create_session_persistence_not_found_error
+use dsh_session_persistence.index.session_persistence_revision_js
+use dsh_message_feedback.index.MessageFeedbackService
+use dsh_message_feedback.index.js_message_feedback_service_ctor
+
+const FN_REGULAR int = 0
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_NUMBER int = 3
+const TAG_FLOAT int = 13
+
+fn is_num(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_NUMBER || t == TAG_FLOAT
+}
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+const TAG_FROZEN_OBJECT int = 10
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() == TAG_UNDEF { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move); a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn init_svc(svc JsVal) void {
+    var init_fn = proxy_get(svc.share(), JsKey.sym(sym_init()), svc.share())
+    if init_fn.tag() == TAG_FUNC {
+        var _p = call_0(init_fn, svc)
+        drain_microtasks()
+    }
+}
+
+fn make_handle(stored JsVal, access Str, state JsVal) JsVal {
+    var hs = JsVal.of_object()
+    hs.set_str("stored", stored.share())
+    hs.set_str("closed", JsVal.of_bool(false))
+    hs.set_str("state", state)
+    var h = JsVal.of_object()
+    h.set_str("header", gp(stored, "meta"))
+    h.set_str("access", JsVal.of_str(access))
+    h.set_str("inheritedEventCount", JsVal.of_int(0))
+    h.set_str("read", mk_cb("h_read", hs.share()))
+    h.set_str("append", mk_cb("h_append", hs.share()))
+    h.set_str("flush", mk_cb("h_flush", hs.share()))
+    h.set_str("close", mk_cb("h_close", hs))
+    return h
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "p_stat" {
+        var sid = sp_arg(args, 0).as_str()
+        var durable = gp(st, "durable")
+        var has_sid = durable.has_own(JsKey.str(sid.clone()))
+        if !has_sid {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        var s = gp(durable, sid.clone())
+        var evs = gp(s.share(), "events")
+        var out = JsVal.of_object()
+        out.set_str("header", gp(s, "meta"))
+        out.set_str("revision", session_persistence_revision_js(JsVal.of_str("p:" + sid + ":" + evs.arr_len().to(Str))))
+        return promise_resolve(out)
+    }
+    if op == "p_open" {
+        var sid = sp_arg(args, 0).as_str()
+        var access = sp_arg(args, 1).as_str()
+        var durable = gp(st.share(), "durable")
+        var has_sid = durable.has_own(JsKey.str(sid.clone()))
+        if !has_sid {
+            throw_plain_error("SessionPersistenceNotFoundError", "missing " + sid)
+        }
+        var s = gp(durable, sid)
+        return promise_resolve(make_handle(s, access, st))
+    }
+    if op == "p_persist" {
+        var sess = sp_arg(args, 0)
+        var sid = gp(sess.share(), "id").as_str()
+        var snap_fn = gp(sess.share(), "snapshotEvents")
+        var evs = call_0(snap_fn, sess.share())
+        var copy_evs = JsVal.of_array()
+        var i = 0
+        while i < evs.arr_len() {
+            copy_evs.arr_push(evs.arr_get(i))
+            i = i + 1
+        }
+        var entry = JsVal.of_object()
+        entry.set_str("meta", gp(sess, "header"))
+        entry.set_str("events", copy_evs)
+        var durable = gp(st, "durable")
+        durable.set_str(sid, entry)
+        return JsVal.of_undefined()
+    }
+    if op == "h_read" {
+        if gp(st.share(), "closed").as_bool() {
+            throw_plain_error("Error", "closed")
+        }
+        var start = 0
+        var off_v = sp_arg(args, 0)
+        if is_num(off_v.share()) {
+            var oi = off_v.as_f64().to(i64).to(int)
+            if oi > 0 { start = oi }
+        }
+        var stored = gp(st, "stored")
+        var evs = gp(stored, "events")
+        var n = evs.arr_len()
+        var stop = n
+        var lim_v = sp_arg(args, 1)
+        if is_num(lim_v.share()) {
+            var cand = start + lim_v.as_f64().to(i64).to(int)
+            if cand < stop { stop = cand }
+        }
+        var slice = JsVal.of_array()
+        var i = start
+        while i < stop {
+            slice.arr_push(evs.arr_get(i))
+            i = i + 1
+        }
+        var res = JsVal.of_object()
+        res.set_str("events", slice)
+        res.set_str("nextOffset", JsVal.of_int(stop))
+        res.set_str("eof", JsVal.of_bool(stop >= n))
+        return promise_resolve(res)
+    }
+    if op == "h_append" {
+        if gp(st.share(), "closed").as_bool() { throw_plain_error("Error", "closed") }
+        var stored = gp(st, "stored")
+        var evs = gp(stored.share(), "events")
+        var add = sp_arg(args, 0)
+        var i = 0
+        while i < add.arr_len() {
+            evs.arr_push(add.arr_get(i))
+            i = i + 1
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "h_flush" {
+        if gp(st, "closed").as_bool() { throw_plain_error("Error", "closed") }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "h_close" {
+        var is_closed = gp(st.share(), "closed").as_bool()
+        if !is_closed {
+            st.set_str("closed", JsVal.of_bool(true))
+            var ps = gp(st, "state")
+            ps.set_str("closeCalls", JsVal.of_int(gp(ps.share(), "closeCalls").as_int() + 1))
+        }
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "on_flush" {
+        var sess = sp_arg(args, 0)
+        var pers = gp(st, "pers")
+        var _p = call_1(gp(pers.share(), "persist"), pers, sess)
+        return JsVal.of_undefined()
+    }
+    if op == "on_committed" {
+        var insp = sp_arg(args, 0)
+        var meta = gp(insp.share(), "meta")
+        var evs = gp(insp, "events")
+        var last = evs.arr_get(evs.arr_len() - 1)
+        var rec = JsVal.of_object()
+        rec.set_str("metaId", gp(meta, "id"))
+        rec.set_str("lastType", gp(last, "type"))
+        st.arr_push(rec)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn make_probe_persistence() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("durable", JsVal.of_object())
+    st.set_str("closeCalls", JsVal.of_int(0))
+    var pers = JsVal.of_object()
+    pers.set_str("durable", gp(st.share(), "durable"))
+    pers.set_str("stat", mk_cb("p_stat", st.share()))
+    pers.set_str("open", mk_cb("p_open", st.share()))
+    pers.set_str("persist", mk_cb("p_persist", st))
+    return pers
+}
+
+fn make_ctx_with_services() JsVal {
+    var ctx = Context.new()
+    var store = SessionStore.create(ctx).js_val
+    init_svc(store)
+    var pers = make_probe_persistence()
+    var _p = call_2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("sessionPersistence"), pers)
+    return ctx.js_val
+}
+
+fn append_fixture(session JsVal) JsVal {
+    var app = gp(session.share(), "append")
+    var t1 = JsVal.of_object(); t1.set_str("turn", JsVal.of_int(1))
+    var _a1 = call_2(app.share(), session.share(), JsVal.of_str("turn/start"), t1)
+    var s1 = JsVal.of_object(); s1.set_str("turn", JsVal.of_int(1)); s1.set_str("step", JsVal.of_int(1))
+    var _a2 = call_2(app.share(), session.share(), JsVal.of_str("step/start"), s1)
+
+    var uc = JsVal.of_array(); var ublk = JsVal.of_object(); ublk.set_str("type", JsVal.of_str("text")); ublk.set_str("text", JsVal.of_str("Question")); uc.arr_push(ublk)
+    var usrc = JsVal.of_object(); usrc.set_str("kind", JsVal.of_str("user"))
+    var uin = JsVal.of_object(); uin.set_str("content", uc); uin.set_str("source", usrc)
+    var user = create_user_message(uin)
+    var opt_app = JsVal.of_object(); opt_app.set_str("surfaceOp", JsVal.of_str("append"))
+    var _a3 = call_3(app.share(), session.share(), JsVal.of_str("user/message"), user.share(), opt_app.share())
+
+    var f1c = JsVal.of_array(); var f1blk = JsVal.of_object(); f1blk.set_str("type", JsVal.of_str("text")); f1blk.set_str("text", JsVal.of_str("First answer")); f1c.arr_push(f1blk)
+    var msrc = JsVal.of_object(); msrc.set_str("provider", JsVal.of_str("test")); msrc.set_str("model", JsVal.of_str("test"))
+    var f1in = JsVal.of_object(); f1in.set_str("content", f1c); f1in.set_str("source", msrc.share())
+    var first = create_assistant_message(f1in)
+    var f1ev = JsVal.of_object(); f1ev.set_str("stream", JsVal.of_array()); f1ev.set_str("turn", JsVal.of_int(1)); f1ev.set_str("step", JsVal.of_int(1)); f1ev.set_str("message", first.share())
+    var _a4 = call_3(app.share(), session.share(), JsVal.of_str("assistant/message"), f1ev, opt_app.share())
+
+    var ein = JsVal.of_object(); ein.set_str("content", JsVal.of_array()); ein.set_str("source", msrc)
+    var empty = create_assistant_message(ein)
+    var eev = JsVal.of_object(); eev.set_str("stream", JsVal.of_array()); eev.set_str("turn", JsVal.of_int(1)); eev.set_str("step", JsVal.of_int(1)); eev.set_str("message", empty.share())
+    var _a5 = call_3(app.share(), session.share(), JsVal.of_str("assistant/message"), eev, opt_app)
+
+    var se = JsVal.of_object(); se.set_str("turn", JsVal.of_int(1)); se.set_str("step", JsVal.of_int(1))
+    var _a6 = call_2(app.share(), session.share(), JsVal.of_str("step/end"), se)
+    var tr = JsVal.of_object(); tr.set_str("kind", JsVal.of_str("completed"))
+    var te = JsVal.of_object(); te.set_str("turn", JsVal.of_int(1)); te.set_str("reason", tr)
+    var _a7 = call_2(app, session, JsVal.of_str("turn/end"), te)
+
+    var ids = JsVal.of_object()
+    ids.set_str("userId", gp(user, "id"))
+    ids.set_str("firstId", gp(first, "id"))
+    ids.set_str("emptyId", gp(empty, "id"))
+    return ids
+}
+
+fn label_mid(raw JsVal, fix JsVal) JsVal {
+    if raw.tag() != TAG_STR { return raw }
+    var s = raw.as_str()
+    var u = gp(fix.share(), "userId")
+    if u.tag() == TAG_STR && s == u.as_str() { return JsVal.of_str("user") }
+    var f = gp(fix.share(), "firstId")
+    if f.tag() == TAG_STR && s == f.as_str() { return JsVal.of_str("first") }
+    var e = gp(fix, "emptyId")
+    if e.tag() == TAG_STR && s == e.as_str() { return JsVal.of_str("empty") }
+    return raw
+}
+
+fn norm_target(res JsVal, fix JsVal) JsVal {
+    var ok_v = gp(res.share(), "ok")
+    if ok_v.tag() == TAG_BOOL {
+        var ok_b = ok_v.as_bool()
+        if !ok_b {
+            var err = gp(res, "error")
+            var e2 = JsVal.of_object()
+            e2.set_str("code", gp(err.share(), "code"))
+            e2.set_str("sessionId", gp(err.share(), "sessionId"))
+            e2.set_str("messageId", label_mid(gp(err, "messageId"), fix))
+            var o2 = JsVal.of_object()
+            o2.set_str("ok", JsVal.of_bool(false))
+            o2.set_str("error", e2)
+            return o2
+        }
+    }
+    return res
+}
+
+fn norm_item(item JsVal, fix JsVal) JsVal {
+    var t = item.tag()
+    if t != TAG_OBJECT && t != TAG_FROZEN_OBJECT { return item }
+    var out = JsVal.of_object()
+    out.set_str("messageId", label_mid(gp(item.share(), "messageId"), fix))
+    out.set_str("rating", gp(item.share(), "rating"))
+    var note = gp(item.share(), "note")
+    if note.tag() != TAG_UNDEF { out.set_str("note", note) }
+    var cat = gp(item.share(), "category")
+    if cat.tag() != TAG_UNDEF { out.set_str("category", cat) }
+    var ver = gp(item.share(), "version")
+    out.set_str("hasVersion", JsVal.of_bool(ver.tag() == TAG_STR && ver.as_str().len() == 36))
+    var c = gp(item.share(), "createdAt")
+    var u = gp(item, "updatedAt")
+    var zero_f f64 = 0.0d
+    var ok_c = is_num(c.share()) && c.as_f64() > zero_f
+    var ok_u = is_num(u.share()) && is_num(c.share()) && u.as_f64() >= c.as_f64()
+    out.set_str("hasCreatedAt", JsVal.of_bool(ok_c))
+    out.set_str("hasUpdatedAt", JsVal.of_bool(ok_u))
+    return out
+}
+
+fn ctx_wrap(ctx_js JsVal) Context {
+    var rid = gp(gp(ctx_js.share(), "reflect"), "_root_id").as_int()
+    return Context { js_val: ctx_js, root_id: rid }
+}
+
+fn case_1() void {
+    var cid = "case_1_metadata_and_validation_errors"
+    var ctx = make_ctx_with_services()
+    var cfg = JsVal.of_object(); cfg.set_str("maxNoteBytes", JsVal.of_int(6))
+    var svc = MessageFeedbackService.create(ctx_wrap(ctx.share()), cfg).js_val
+    init_svc(svc.share())
+
+    var bad_threw = false
+    var bad_cfg = JsVal.of_object(); bad_cfg.set_str("maxNoteBytes", JsVal.of_int(0))
+    try {
+        var ctx2 = Context.new()
+        var _bad = MessageFeedbackService.create(ctx2, bad_cfg)
+    } catch m {
+        var err = take_thrown_val(m)
+        var en = gp(err.share(), "name")
+        var em = gp(err, "message")
+        if en.tag() == TAG_STR && en.as_str() == "TypeError" && em.tag() == TAG_STR && em.as_str().contains("positive safe integer") {
+            bad_threw = true
+        }
+    }
+
+    var r_miss = JsVal.of_object(); r_miss.set_str("sessionId", JsVal.of_str("missing-1"))
+    var miss_list = gp(await_box(call_1(gp(svc.share(), "list"), svc.share(), r_miss)), "val")
+
+    var r_blank = JsVal.of_object()
+    r_blank.set_str("sessionId", JsVal.of_str("missing-1"))
+    r_blank.set_str("messageId", JsVal.of_str("m1"))
+    r_blank.set_str("rating", JsVal.of_str("positive"))
+    r_blank.set_str("note", JsVal.of_str("  \t "))
+    r_blank.set_str("ifVersion", JsVal.of_null())
+    var blank = gp(await_box(call_1(gp(svc.share(), "put"), svc.share(), r_blank)), "val")
+
+    var r_big = JsVal.of_object()
+    r_big.set_str("sessionId", JsVal.of_str("missing-1"))
+    r_big.set_str("messageId", JsVal.of_str("m1"))
+    r_big.set_str("rating", JsVal.of_str("positive"))
+    r_big.set_str("note", JsVal.of_str("你好!"))
+    r_big.set_str("ifVersion", JsVal.of_null())
+    var too_large = gp(await_box(call_1(gp(svc.share(), "put"), svc.share(), r_big)), "val")
+
+    var binding = gp(svc.share(), "typertRemote")
+    var f1 = JsVal.of_object()
+    f1.set_str("namespace", gp(binding, "namespace"))
+    f1.set_str("methods", remote_methods(svc))
+    f1.set_str("inject", gp(js_message_feedback_service_ctor(), "inject"))
+    f1.set_str("badConfigThrew", JsVal.of_bool(bad_threw))
+    emit_trace(cid, 1, "metadata", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("missList", miss_list)
+    f2.set_str("blank", blank)
+    f2.set_str("tooLarge", too_large)
+    emit_trace(cid, 2, "validation_errors", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_live_crud_and_conflicts"
+    var ctx = make_ctx_with_services()
+    var cfg = JsVal.of_object(); cfg.set_str("maxNoteBytes", JsVal.of_int(64))
+    var svc = MessageFeedbackService.create(ctx_wrap(ctx.share()), cfg).js_val
+    init_svc(svc.share())
+
+    var sessions = gp(ctx.share(), "sessions")
+    var sess = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str("live-crud"))
+    var fix = append_fixture(sess.share())
+    var fl_st = JsVal.of_object(); fl_st.set_str("pers", gp(ctx.share(), "sessionPersistence"))
+    var _fl = call_2(gp(ctx.share(), "on"), ctx.share(), JsVal.of_str("session/flush"), mk_cb("on_flush", fl_st))
+
+    var sid = gp(sess.share(), "id")
+    var r_bad = JsVal.of_object(); r_bad.set_str("sessionId", sid.share()); r_bad.set_str("messageId", gp(fix.share(), "userId")); r_bad.set_str("rating", JsVal.of_str("positive")); r_bad.set_str("ifVersion", JsVal.of_null())
+    var bad_target = gp(await_box(call_1(gp(svc.share(), "put"), svc.share(), r_bad)), "val")
+
+    var r_emp = JsVal.of_object(); r_emp.set_str("sessionId", sid.share()); r_emp.set_str("messageId", gp(fix.share(), "emptyId")); r_emp.set_str("rating", JsVal.of_str("positive")); r_emp.set_str("ifVersion", JsVal.of_null())
+    var empty_target = gp(await_box(call_1(gp(svc.share(), "put"), svc.share(), r_emp)), "val")
+
+    var fid = gp(fix, "firstId")
+    var r_cr = JsVal.of_object(); r_cr.set_str("sessionId", sid.share()); r_cr.set_str("messageId", fid.share()); r_cr.set_str("rating", JsVal.of_str("positive")); r_cr.set_str("note", JsVal.of_str("helpful")); r_cr.set_str("category", JsVal.of_str("task-result")); r_cr.set_str("ifVersion", JsVal.of_null())
+    var created = gp(await_box(call_1(gp(svc.share(), "put"), svc.share(), r_cr)), "val")
+    var c_val = gp(created.share(), "value")
+    var c_ver = gp(c_val.share(), "version")
+
+    var r_noop = JsVal.of_object(); r_noop.set_str("sessionId", sid.share()); r_noop.set_str("messageId", fid.share()); r_noop.set_str("rating", JsVal.of_str("positive")); r_noop.set_str("note", JsVal.of_str("helpful")); r_noop.set_str("category", JsVal.of_str("task-result")); r_noop.set_str("ifVersion", c_ver.share())
+    var noop = gp(await_box(call_1(gp(svc.share(), "put"), svc.share(), r_noop)), "val")
+
+    var r_cf = JsVal.of_object(); r_cf.set_str("sessionId", sid.share()); r_cf.set_str("messageId", fid.share()); r_cf.set_str("rating", JsVal.of_str("negative")); r_cf.set_str("ifVersion", JsVal.of_null())
+    var conflict = gp(await_box(call_1(gp(svc.share(), "put"), svc.share(), r_cf)), "val")
+
+    var r_up = JsVal.of_object(); r_up.set_str("sessionId", sid.share()); r_up.set_str("messageId", fid.share()); r_up.set_str("rating", JsVal.of_str("negative")); r_up.set_str("category", JsVal.of_str("other")); r_up.set_str("ifVersion", c_ver.share())
+    var updated = gp(await_box(call_1(gp(svc.share(), "put"), svc.share(), r_up)), "val")
+    var u_val = gp(updated.share(), "value")
+    var u_ver = gp(u_val.share(), "version")
+
+    var r_list = JsVal.of_object(); r_list.set_str("sessionId", sid.share())
+    var listed = gp(await_box(call_1(gp(svc.share(), "list"), svc.share(), r_list.share())), "val")
+
+    var r_del = JsVal.of_object(); r_del.set_str("sessionId", sid.share()); r_del.set_str("messageId", fid); r_del.set_str("ifVersion", u_ver)
+    var deleted = gp(await_box(call_1(gp(svc.share(), "delete"), svc.share(), r_del.share())), "val")
+    var retry_del = gp(await_box(call_1(gp(svc.share(), "delete"), svc.share(), r_del)), "val")
+    var after_del = gp(await_box(call_1(gp(svc.share(), "list"), svc.share(), r_list)), "val")
+
+    var snaps = call_0(gp(sess.share(), "snapshotEvents"), sess)
+    var fb_types = JsVal.of_array()
+    var i = 0
+    while i < snaps.arr_len() {
+        var t = gp(snaps.arr_get(i), "type").as_str()
+        if t.len() >= 9 && t.slice(0, 9).to(Str) == "feedback/" {
+            fb_types.arr_push(JsVal.of_str(t))
+        }
+        i = i + 1
+    }
+
+    var cf_ok = gp(conflict.share(), "ok")
+    var cf_code = JsVal.of_null()
+    var cf_same = false
+    if cf_ok.tag() == TAG_BOOL {
+        var cf_ok_b = cf_ok.as_bool()
+        if !cf_ok_b {
+            var cf_err = gp(conflict, "error")
+            var c_code_v = gp(cf_err.share(), "code")
+            if c_code_v.tag() == TAG_STR {
+                cf_code = c_code_v.share()
+                if c_code_v.as_str() == "version-conflict" {
+                    var cf_cur = gp(cf_err, "current")
+                    var cf_cur_ver = gp(cf_cur, "version")
+                    if cf_cur_ver.tag() == TAG_STR && cf_cur_ver.as_str() == c_ver.as_str() {
+                        cf_same = true
+                    }
+                }
+            }
+        }
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("badTarget", norm_target(bad_target, fix.share()))
+    f1.set_str("emptyTarget", norm_target(empty_target, fix.share()))
+    f1.set_str("createdOk", gp(created, "ok"))
+    f1.set_str("createdItem", norm_item(c_val, fix.share()))
+    f1.set_str("noopSameVersion", JsVal.of_bool(gp(noop.share(), "ok").as_bool() && gp(gp(noop, "value"), "version").as_str() == c_ver.as_str()))
+    f1.set_str("conflictCode", cf_code)
+    f1.set_str("conflictSameCurrent", JsVal.of_bool(cf_same))
+    f1.set_str("updatedVersionChanged", JsVal.of_bool(u_ver.as_str() != c_ver.as_str()))
+    f1.set_str("updatedItem", norm_item(u_val, fix))
+    emit_trace(cid, 1, "targets_and_crud", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("listedCount", JsVal.of_int(gp(gp(listed, "value"), "items").arr_len()))
+    f2.set_str("deleted", deleted)
+    f2.set_str("retryDel", retry_del)
+    f2.set_str("afterDel", after_del)
+    f2.set_str("feedbackTypes", fb_types)
+    emit_trace(cid, 2, "list_and_delete", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_cold_commit_and_malformed"
+    var ctx = make_ctx_with_services()
+    var cfg = JsVal.of_object(); cfg.set_str("maxNoteBytes", JsVal.of_int(64))
+    var svc = MessageFeedbackService.create(ctx_wrap(ctx.share()), cfg).js_val
+    init_svc(svc.share())
+
+    var committed = JsVal.of_array()
+    var _on = call_2(gp(ctx.share(), "on"), ctx.share(), JsVal.of_str("feedback/committed"), mk_cb("on_committed", committed.share()))
+
+    var chdr = JsVal.of_object()
+    chdr.set_str("version", JsVal.of_int(SESSION_FORMAT_VERSION))
+    chdr.set_str("id", JsVal.of_str("cold-1"))
+    var c_ts f64 = 1700000000000.0d
+    chdr.set_str("createdAt", JsVal.of_float(c_ts))
+    chdr.set_str("isSeeded", JsVal.of_bool(false))
+    var cold = Session.create("cold-1", JsVal.of_array(), chdr, JsVal.of_undefined(), JsVal.of_undefined()).js_val
+    var fix = append_fixture(cold.share())
+    var pers = gp(ctx.share(), "sessionPersistence")
+    var _ps = call_1(gp(pers.share(), "persist"), pers.share(), cold)
+
+    var r_put = JsVal.of_object()
+    r_put.set_str("sessionId", JsVal.of_str("cold-1"))
+    r_put.set_str("messageId", gp(fix.share(), "firstId"))
+    r_put.set_str("rating", JsVal.of_str("positive"))
+    r_put.set_str("note", JsVal.of_str("cold ok"))
+    r_put.set_str("ifVersion", JsVal.of_null())
+    var put_res = gp(await_box(call_1(gp(svc.share(), "put"), svc.share(), r_put)), "val")
+
+    var durable = gp(pers, "durable")
+    var stored = gp(durable, "cold-1")
+    var evs = gp(stored, "events")
+    var bad_item = JsVal.of_object()
+    bad_item.set_str("messageId", JsVal.of_str("m"))
+    bad_item.set_str("rating", JsVal.of_str("neutral"))
+    bad_item.set_str("version", JsVal.of_str("bad"))
+    bad_item.set_str("createdAt", JsVal.of_int(1))
+    bad_item.set_str("updatedAt", JsVal.of_int(1))
+    var bad_data = JsVal.of_object()
+    bad_data.set_str("sessionId", JsVal.of_str("cold-1"))
+    bad_data.set_str("item", bad_item)
+    var bad_ev = JsVal.of_object()
+    bad_ev.set_str("type", JsVal.of_str("feedback/message-put"))
+    bad_ev.set_str("data", bad_data)
+    bad_ev.set_str("seq", JsVal.of_int(evs.arr_len()))
+    bad_ev.set_str("time", JsVal.of_int(1))
+    evs.arr_push(bad_ev)
+
+    var r_list = JsVal.of_object(); r_list.set_str("sessionId", JsVal.of_str("cold-1"))
+    var list_box = await_box(call_1(gp(svc.share(), "list"), svc, r_list))
+    var malformed_threw = gp(list_box, "err").as_bool()
+
+    var f1 = JsVal.of_object()
+    f1.set_str("putOk", gp(put_res.share(), "ok"))
+    f1.set_str("putItem", norm_item(gp(put_res, "value"), fix))
+    f1.set_str("committed", committed)
+    emit_trace(cid, 1, "cold_commit", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("malformedThrew", JsVal.of_bool(malformed_threw))
+    emit_trace(cid, 2, "malformed_payload", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
