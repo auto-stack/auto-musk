@@ -67,6 +67,7 @@ class PlanSpec:
     ts_typeprobe_node_types: bool = False
     ts_typeprobe_exact_optional: bool = False
     ts_typeprobe_cordis_dts: bool = False
+    ts_typeprobe_dts_refs: tuple[tuple[str, str, str], ...] = ()
     extra_ts_probe_files: tuple[tuple[str, str], ...] = ()
     auto_pac_deps: tuple[tuple[str, str], ...] = ()
     expected_case_steps: tuple[tuple[str, tuple[int, ...]], ...] = ()
@@ -8684,6 +8685,90 @@ PLAN_SPECS: dict[str, PlanSpec] = {
             ("case_3_routing_signal_and_dispose", (1, 2)),
         ),
     ),
+    "163": PlanSpec(
+        plan_id="163",
+        lock_key="163",
+        map_rel="upstream/maps/packages/session/session-log-deepseek/src/index.toml",
+        target_module="index",
+        target_rel="packages/session/session-log-deepseek/src/index.at",
+        test_rel="packages/session/session-log-deepseek/tests/dsh_session_log_deepseek.spec.at",
+        upstream_filter="@deepseek-ai/dsh-session-log-deepseek...",
+        upstream_spec_rel="packages/session/session-log-deepseek/tests/upload.spec.ts",
+        extra_upstream_specs=(
+            "packages/session/session-log-deepseek/tests/config.spec.ts",
+            "packages/session/session-log-deepseek/tests/feedback-composition.spec.ts",
+        ),
+        tsconfig_pkg_name="@deepseek-ai/dsh-session-log-deepseek",
+        tsconfig_expected_path="./packages/session/session-log-deepseek/src",
+        expected_vitest_count=56,
+        expected_vitest_pending=0,
+        expected_vitest_total_count=56,
+        expected_auto_cases=3,
+        auto_rt_budget=33_554_432,
+        auto_pac_deps=(
+            ("cosmokit", "vendor/cosmokit"),
+            ("schemastery", "vendor/schemastery"),
+            ("cordis", "vendor/cordis"),
+            ("dsh_brand", "packages/util/brand"),
+            ("dsh_error", "packages/util/error"),
+            ("dsh_timeout", "packages/util/timeout"),
+            ("util_values", "packages/util/values"),
+            ("util_crypto", "packages/util/crypto"),
+            ("home_paths", "packages/util/home-paths"),
+            ("dsh_typert_protocol", "packages/typert/protocol"),
+            ("dsh_output_retention", "packages/util/output-retention"),
+            ("dsh_llm", "packages/llm/llm"),
+            ("dsh_scope", "packages/core/scope"),
+            ("dsh_session", "packages/core/session"),
+            ("dsh_deepseek_llm_api_extensions", "packages/llm/deepseek-llm-api-extensions"),
+            ("dsh_session_log_deepseek", "packages/session/session-log-deepseek"),
+        ),
+        forbidden_tokens=("use.rs", "extern \"C\"", "prop_own_value"),
+        driver_kind="probe",
+        probe_rel="tools/dsh/probes/dsh-session-log-deepseek.ts",
+        type_probe_rel="tools/dsh/probes/dsh-session-log-deepseek-types.ts",
+        pnpm_filters=(
+            "@deepseek-ai/cordis...",
+            "@deepseek-ai/cordis-plugin-loader...",
+            "@deepseek-ai/cordis-plugin-include...",
+            "@deepseek-ai/dsh-session-format-catalog...",
+            "@deepseek-ai/dsh-llm-mock-server...",
+            "@deepseek-ai/dsh-llm-deepseek...",
+            "@deepseek-ai/dsh-llm-deepseek-api-key...",
+            "@deepseek-ai/dsh-command-feedback...",
+            "@deepseek-ai/dsh-message-feedback...",
+            "@deepseek-ai/dsh-session-persistence-jsonl...",
+            "@deepseek-ai/dsh-session-log-deepseek...",
+        ),
+        ts_use_rc_loader=True,
+        ts_typeprobe_relaxed_any=False,
+        ts_typeprobe_cordis_dts=True,
+        ts_typeprobe_dts_refs=(
+            (
+                "vendor/schemastery",
+                "@deepseek-ai/schemastery",
+                "vendor/schemastery/lib/types/index.d.ts",
+            ),
+            (
+                "packages/llm/deepseek-llm-api-extensions",
+                "@deepseek-ai/dsh-deepseek-llm-api-extensions",
+                "packages/llm/deepseek-llm-api-extensions/lib/types/index.d.ts",
+            ),
+            (
+                "packages/llm/deepseek-llm-api-extensions",
+                "@deepseek-ai/dsh-deepseek-llm-api-extensions/types",
+                "packages/llm/deepseek-llm-api-extensions/lib/types/types.d.ts",
+            ),
+        ),
+        ts_typeprobe_node_types=True,
+        ts_typeprobe_exact_optional=True,
+        ts_node_flags=("--experimental-transform-types",),
+        expected_case_steps=(
+            ("case_1_metadata_config_and_incremental_upload", (1, 2)),
+            ("case_2_exclusions_disabled_and_opaque", (1, 2)),
+            ("case_3_max_bytes_warning_and_malformed", (1, 2)),
+        ),
+    ),
 }
 
 
@@ -10866,6 +10951,17 @@ def compare(
                             f"cordis declaration build failed (exit {cordis_b.returncode}):\n{cordis_b.stdout}\n{cordis_b.stderr}"
                         )
                     mapped_paths["@deepseek-ai/cordis"] = ["./rc/vendor/cordis/lib/types/index.d.ts"]
+                if spec.ts_typeprobe_dts_refs:
+                    built_dts_dirs: set[str] = set()
+                    for tsconfig_dir_rel, path_alias, dts_rel in spec.ts_typeprobe_dts_refs:
+                        if tsconfig_dir_rel not in built_dts_dirs:
+                            ref_b = run_cmd(["node", str(tsc_js), "-b", str(rc_dir / tsconfig_dir_rel)], cwd=rc_dir)
+                            if ref_b.returncode != 0:
+                                raise VerifyError(
+                                    f"declaration build failed for {tsconfig_dir_rel} (exit {ref_b.returncode}):\n{ref_b.stdout}\n{ref_b.stderr}"
+                                )
+                            built_dts_dirs.add(tsconfig_dir_rel)
+                        mapped_paths[path_alias] = [f"./rc/{dts_rel}"]
                 if spec.ts_typeprobe_node_types:
                     types_root = (
                         rc_dir / "node_modules" / "@types"

@@ -1,0 +1,371 @@
+// Auto behavioral spec for PLAN-163 (`@deepseek-ai/dsh-session-log-deepseek`, 2/2 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_session.index.SessionStore
+use dsh_deepseek_llm_api_extensions.index.DeepSeekLlmApiExtensionRegistry
+use dsh_session_log_deepseek.index.SessionLogDeepSeekService
+use dsh_session_log_deepseek.index.accepted_through
+use dsh_session_log_deepseek.index.config_schema
+use dsh_session_log_deepseek.index.inject_services
+use dsh_session_log_deepseek.index.name
+use dsh_session_log_deepseek.index.session_log_deepseek_reset_caches
+
+const FN_REGULAR int = 0
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() == TAG_UNDEF { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn init_svc(svc JsVal) void {
+    var init_fn = proxy_get(svc.share(), JsKey.sym(sym_init()), svc.share())
+    if init_fn.tag() == TAG_FUNC {
+        var _p = call_0(init_fn, svc)
+        drain_microtasks()
+    }
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "vol_get" {
+        return gp(st, "val")
+    }
+    if op == "vol_set" {
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "excl_skip" {
+        var p = gp(sp_arg(args, 0), "purpose")
+        return JsVal.of_bool(p.tag() == TAG_STR && p.as_str() == "skip-me")
+    }
+    if op == "warn_push" {
+        st.arr_push(sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "fake_event_at" {
+        return st
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn make_volatile_bool(initial bool) JsVal {
+    var st = JsVal.of_object(); st.set_str("val", JsVal.of_bool(initial))
+    var v = JsVal.of_object()
+    v.set_str("get", mk_cb("vol_get", st.share()))
+    v.set_str("set", mk_cb("vol_set", st))
+    return v
+}
+
+fn make_ctx() Context {
+    var ctx = Context.new()
+    var store = SessionStore.create(ctx).js_val
+    init_svc(store)
+    var _ext_fib = ctx.plugin(DeepSeekLlmApiExtensionRegistry.ctor(), JsVal.of_undefined())
+    drain_microtasks()
+    return ctx
+}
+
+fn event_types(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(gp(arr.arr_get(i), "type"))
+        i = i + 1
+    }
+    return out
+}
+
+fn make_prep_req(sid Str, purpose JsVal) JsVal {
+    var body = JsVal.of_object(); body.set_str("messages", JsVal.of_array())
+    var req = JsVal.of_object()
+    req.set_str("body", body)
+    req.set_str("signal", JsVal.of_object())
+    req.set_str("sessionId", JsVal.of_str(sid))
+    if purpose.tag() != TAG_UNDEF {
+        req.set_str("purpose", purpose)
+    }
+    return req
+}
+
+fn install_warn_spy(ctx JsVal, warnings JsVal) void {
+    var lg = JsVal.of_object()
+    lg.set_str("warn", mk_cb("warn_push", warnings))
+    lg.set_str("info", mk_cb("noop", JsVal.of_undefined()))
+    lg.set_str("error", mk_cb("noop", JsVal.of_undefined()))
+    var _slg = proxy_set(ctx.share(), JsKey.str("logger"), lg, ctx)
+}
+
+fn case_1() void {
+    var cid = "case_1_metadata_config_and_incremental_upload"
+    session_log_deepseek_reset_caches()
+    var ctx = make_ctx()
+    var cfg = JsVal.of_object()
+    cfg.set_str("enabled", make_volatile_bool(true))
+    cfg.set_str("maxBytes", JsVal.of_int(8388608))
+    var svc = SessionLogDeepSeekService.create(ctx, cfg).js_val
+    init_svc(svc)
+
+    var sessions = gp(ctx.js_val.share(), "sessions")
+    var meta = JsVal.of_object(); meta.set_str("cwd", JsVal.of_str("/repo"))
+    var opts = JsVal.of_object(); opts.set_str("meta", meta)
+    var sess = call_2(gp(sessions.share(), "create"), sessions, JsVal.of_str("sld-1"), opts)
+    var app = gp(sess.share(), "append")
+    var t1 = JsVal.of_object(); t1.set_str("turn", JsVal.of_int(1))
+    var _a1 = call_2(app.share(), sess.share(), JsVal.of_str("turn/start"), t1)
+    var s1 = JsVal.of_object(); s1.set_str("turn", JsVal.of_int(1)); s1.set_str("step", JsVal.of_int(1))
+    var _a2 = call_2(app.share(), sess.share(), JsVal.of_str("step/start"), s1)
+
+    var ext_reg = gp(ctx.js_val, "deepseekLlmApiExtensions")
+    var p1 = gp(await_box(call_1(gp(ext_reg.share(), "prepare"), ext_reg.share(), make_prep_req("sld-1", JsVal.of_undefined()))), "val")
+    var f1_field = gp(gp(p1.share(), "fields"), "dsh_session_log")
+    var _acc = await_box(call_0(gp(p1.share(), "accept"), p1))
+    var after1 = accepted_through(sess.share())
+
+    var se = JsVal.of_object(); se.set_str("turn", JsVal.of_int(1)); se.set_str("step", JsVal.of_int(1))
+    var _a3 = call_2(app, sess, JsVal.of_str("step/end"), se)
+    var p2 = gp(await_box(call_1(gp(ext_reg.share(), "prepare"), ext_reg, make_prep_req("sld-1", JsVal.of_undefined()))), "val")
+    var f2_field = gp(gp(p2, "fields"), "dsh_session_log")
+
+    var sc = config_schema()
+    var sc_dict = gp(sc, "dict")
+    var def_max = gp(gp(gp(sc_dict.share(), "maxBytes"), "meta"), "default")
+    var def_en = gp(gp(gp(sc_dict, "enabled"), "meta"), "default")
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(name))
+    f1.set_str("inject", inject_services())
+    f1.set_str("defaultMaxBytes", def_max)
+    f1.set_str("defaultEnabled", def_en)
+    f1.set_str("afterSeq1", gp(f1_field.share(), "afterSeq"))
+    f1.set_str("throughSeq1", gp(f1_field.share(), "throughSeq"))
+    f1.set_str("eventTypes1", event_types(gp(f1_field.share(), "events")))
+    f1.set_str("cwd", gp(gp(f1_field, "session"), "cwd"))
+    emit_trace(cid, 1, "meta_and_first_upload", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("afterAccept1", JsVal.of_int(after1))
+    f2.set_str("afterSeq2", gp(f2_field.share(), "afterSeq"))
+    f2.set_str("throughSeq2", gp(f2_field.share(), "throughSeq"))
+    f2.set_str("eventTypes2", event_types(gp(f2_field, "events")))
+    emit_trace(cid, 2, "second_incremental_upload", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_exclusions_disabled_and_opaque"
+    session_log_deepseek_reset_caches()
+    var ctx = make_ctx()
+    var en_vol = make_volatile_bool(true)
+    var cfg = JsVal.of_object()
+    cfg.set_str("enabled", en_vol.share())
+    cfg.set_str("maxBytes", JsVal.of_int(8388608))
+    var svc = SessionLogDeepSeekService.create(ctx, cfg).js_val
+    init_svc(svc.share())
+
+    var opq_data = JsVal.of_object(); var nested = JsVal.of_array(); nested.arr_push(JsVal.of_null()); nested.arr_push(JsVal.of_bool(true)); opq_data.set_str("nested", nested)
+    var opq_sop = JsVal.of_object(); var keep = JsVal.of_array(); keep.arr_push(JsVal.of_str("keep")); opq_sop.set_str("opaque", keep)
+    var seed_ev = JsVal.of_object()
+    seed_ev.set_str("type", JsVal.of_str("extension/opaque"))
+    seed_ev.set_str("seq", JsVal.of_int(0))
+    seed_ev.set_str("time", JsVal.of_int(10))
+    seed_ev.set_str("data", opq_data)
+    seed_ev.set_str("ignorable", JsVal.of_bool(true))
+    seed_ev.set_str("surfaceOp", opq_sop)
+    var seed = JsVal.of_array(); seed.arr_push(seed_ev)
+    var opts = JsVal.of_object(); opts.set_str("seed", seed)
+    var sessions = gp(ctx.js_val.share(), "sessions")
+    var _sess = call_2(gp(sessions.share(), "create"), sessions, JsVal.of_str("sld-2"), opts)
+
+    var dispose_excl = call_1(gp(svc.share(), "registerExclusion"), svc, mk_cb("excl_skip", JsVal.of_undefined()))
+    var ext_reg = gp(ctx.js_val, "deepseekLlmApiExtensions")
+    var skipped = gp(await_box(call_1(gp(ext_reg.share(), "prepare"), ext_reg.share(), make_prep_req("sld-2", JsVal.of_str("skip-me")))), "val")
+    var _dd = await_box(call_0(dispose_excl, JsVal.of_undefined()))
+    var after_disp = gp(await_box(call_1(gp(ext_reg.share(), "prepare"), ext_reg.share(), make_prep_req("sld-2", JsVal.of_str("skip-me")))), "val")
+    var field = gp(gp(after_disp.share(), "fields"), "dsh_session_log")
+
+    var _set = call_1(gp(en_vol.share(), "set"), en_vol, JsVal.of_bool(false))
+    var disabled = gp(await_box(call_1(gp(ext_reg.share(), "prepare"), ext_reg, make_prep_req("sld-2", JsVal.of_undefined()))), "val")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("skippedPresent", JsVal.of_bool(gp(skipped, "fields").has_own(JsKey.str("dsh_session_log"))))
+    f1.set_str("afterDisposePresent", JsVal.of_bool(gp(after_disp, "fields").has_own(JsKey.str("dsh_session_log"))))
+    f1.set_str("disabledPresent", JsVal.of_bool(gp(disabled, "fields").has_own(JsKey.str("dsh_session_log"))))
+    emit_trace(cid, 1, "exclusion_and_disabled", f1)
+
+    var raw_evs = gp(field, "events")
+    var norm_evs = JsVal.of_array()
+    var i_ev = 0
+    while i_ev < raw_evs.arr_len() {
+        var ev_o = raw_evs.arr_get(i_ev)
+        var et_v = gp(ev_o.share(), "type")
+        if et_v.tag() == TAG_STR && et_v.as_str() == "session/end-seed" {
+            var copy_o = JsVal.of_object()
+            copy_o.set_str("seq", gp(ev_o.share(), "seq"))
+            copy_o.set_str("time", JsVal.of_str("wall-clock"))
+            copy_o.set_str("data", gp(ev_o.share(), "data"))
+            copy_o.set_str("type", et_v)
+            norm_evs.arr_push(copy_o)
+        } else {
+            norm_evs.arr_push(ev_o)
+        }
+        i_ev = i_ev + 1
+    }
+    var f2 = JsVal.of_object()
+    f2.set_str("seedLength", gp(gp(field.share(), "session"), "seedLength"))
+    f2.set_str("events", norm_evs)
+    emit_trace(cid, 2, "opaque_and_seed_length", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_max_bytes_warning_and_malformed"
+    session_log_deepseek_reset_caches()
+    var ctx = make_ctx()
+    var warnings = JsVal.of_array()
+    install_warn_spy(ctx.js_val.share(), warnings.share())
+    var cfg = JsVal.of_object()
+    cfg.set_str("enabled", make_volatile_bool(true))
+    cfg.set_str("maxBytes", JsVal.of_int(10))
+    var svc = SessionLogDeepSeekService.create(ctx, cfg).js_val
+    init_svc(svc)
+
+    var sessions = gp(ctx.js_val.share(), "sessions")
+    var sess = call_1(gp(sessions.share(), "create"), sessions, JsVal.of_str("sld-3"))
+    var t1 = JsVal.of_object(); t1.set_str("turn", JsVal.of_int(1))
+    var _a1 = call_2(gp(sess.share(), "append"), sess, JsVal.of_str("turn/start"), t1)
+
+    var ext_reg = gp(ctx.js_val, "deepseekLlmApiExtensions")
+    var w1 = gp(await_box(call_1(gp(ext_reg.share(), "prepare"), ext_reg.share(), make_prep_req("sld-3", JsVal.of_undefined()))), "val")
+    var w2 = gp(await_box(call_1(gp(ext_reg.share(), "prepare"), ext_reg, make_prep_req("sld-3", JsVal.of_undefined()))), "val")
+
+    var bad_fmt_threw = false
+    var fake_hdr = JsVal.of_object(); fake_hdr.set_str("version", JsVal.of_int(4)); fake_hdr.set_str("id", JsVal.of_str("bad-fmt")); fake_hdr.set_str("createdAt", JsVal.of_int(1)); fake_hdr.set_str("isSeeded", JsVal.of_bool(false))
+    var fake_data = JsVal.of_object(); fake_data.set_str("sessionId", JsVal.of_str("bad-fmt")); fake_data.set_str("throughSeq", JsVal.of_int(0)); fake_data.set_str("sessionFormatVersion", JsVal.of_int(-1))
+    var fake_ev = JsVal.of_object(); fake_ev.set_str("type", JsVal.of_str("session-log-deepseek/delivery-accepted")); fake_ev.set_str("seq", JsVal.of_int(0)); fake_ev.set_str("time", JsVal.of_int(1)); fake_ev.set_str("data", fake_data)
+    var fake_sess = JsVal.of_object(); fake_sess.set_str("id", JsVal.of_str("bad-fmt")); fake_sess.set_str("seq", JsVal.of_int(1)); fake_sess.set_str("header", fake_hdr); fake_sess.set_str("eventAt", mk_cb("fake_event_at", fake_ev))
+    try {
+        var _t = accepted_through(fake_sess)
+    } catch m {
+        var err = take_thrown_val(m)
+        var em = gp(err, "message")
+        if em.tag() == TAG_STR && em.as_str().contains("malformed acceptance format version") {
+            bad_fmt_threw = true
+        }
+    }
+
+    var mentions = false
+    if warnings.arr_len() > 0 {
+        var ws = warnings.arr_get(0)
+        if ws.tag() == TAG_STR && ws.as_str().contains("above maxBytes 10") {
+            mentions = true
+        }
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("w1Present", JsVal.of_bool(gp(w1, "fields").has_own(JsKey.str("dsh_session_log"))))
+    f1.set_str("w2Present", JsVal.of_bool(gp(w2, "fields").has_own(JsKey.str("dsh_session_log"))))
+    f1.set_str("warningCount", JsVal.of_int(warnings.arr_len()))
+    f1.set_str("mentionsMaxBytes", JsVal.of_bool(mentions))
+    emit_trace(cid, 1, "max_bytes_block", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("badFmtThrew", JsVal.of_bool(bad_fmt_threw))
+    emit_trace(cid, 2, "malformed_watermark", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
