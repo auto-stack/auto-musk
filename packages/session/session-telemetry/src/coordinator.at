@@ -1,0 +1,569 @@
+// Pure Auto `@deepseek-ai/dsh-session-telemetry/coordinator` mirrored from
+// `packages/session/session-telemetry/src/coordinator.ts`
+// (blob fa21a5ae417c147e3def7c0b046758fadcb6926d) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsDate
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.clone
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_NUMBER int = 3
+const TAG_FLOAT int = 13
+
+fn st_is_num(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_NUMBER || t == TAG_FLOAT
+}
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+
+const FN_REGULAR int = 0
+
+/// Capture mode carrier (`SessionTelemetryCapture`).
+pub type SessionTelemetryCapture {
+    pub raw Str
+}
+
+/// Capture options carrier (`SessionTelemetryCaptureOptions`).
+pub type SessionTelemetryCaptureOptions {
+    pub raw JsVal
+}
+
+// Module-scope handoff cursor keyed by JS object identity (`WeakMap<Session, SessionSeqCursor>`).
+var _st_cursor_keys List<JsVal> = List<JsVal>.new()
+var _st_cursor_vals List<int> = List<int>.new()
+
+/// Reset module-scope handoff cursor (test isolation helper).
+pub fn session_telemetry_reset_cursors() void {
+    _st_cursor_keys = List<JsVal>.new()
+    _st_cursor_vals = List<int>.new()
+}
+
+fn st_cursor_get(session JsVal) JsVal {
+    var i = 0
+    while i < _st_cursor_keys.len() {
+        if _st_cursor_keys.get(i).same_ref(session.share()) {
+            return JsVal.of_int(_st_cursor_vals.get(i))
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn st_cursor_set(session JsVal, seq int) void {
+    var i = 0
+    while i < _st_cursor_keys.len() {
+        if _st_cursor_keys.get(i).same_ref(session.share()) {
+            _st_cursor_vals.set(i, seq)
+            return
+        }
+        i = i + 1
+    }
+    _st_cursor_keys.push(session)
+    _st_cursor_vals.push(seq)
+}
+
+fn st_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn st_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn st_call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn st_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn st_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn st_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn st_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn st_is_obj(v JsVal) bool {
+    return v.tag() == TAG_OBJECT
+}
+
+fn st_adopted_has(adopted JsVal, session JsVal) bool {
+    var n = adopted.arr_len()
+    var i = 0
+    while i < n {
+        if adopted.arr_get(i).same_ref(session.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn st_adopted_add(adopted JsVal, session JsVal) bool {
+    if st_adopted_has(adopted.share(), session.share()) {
+        return false
+    }
+    adopted.arr_push(session)
+    return true
+}
+
+fn st_adopted_delete(adopted JsVal, session JsVal) bool {
+    var n = adopted.arr_len()
+    var i = 0
+    while i < n {
+        if adopted.arr_get(i).same_ref(session.share()) {
+            adopted.arr_splice_remove_one(i)
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn st_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), StCb { op: op, st: st })
+}
+
+fn st_warn(ctx JsVal, msg Str) void {
+    var logger = st_gp(ctx, "logger")
+    var warn_fn = st_gp(logger.share(), "warn")
+    if warn_fn.tag() == TAG_FUNC {
+        var _w = st_call_1(warn_fn, logger, JsVal.of_str(msg))
+    }
+}
+
+fn st_err_str(err JsVal) Str {
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    if st_is_obj(err.share()) {
+        var nm = st_gp(err.share(), "name")
+        var ms = st_gp(err, "message")
+        var ns = "Error"
+        if nm.tag() == TAG_STR { ns = nm.as_str() }
+        var mss = ""
+        if ms.tag() == TAG_STR { mss = ms.as_str() }
+        if mss.len() > 0 { return ns + ": " + mss }
+        return ns
+    }
+    return "Error"
+}
+
+fn st_error_detail(err JsVal) JsVal {
+    var out = JsVal.of_object()
+    if st_is_obj(err.share()) {
+        var nm = st_gp(err.share(), "name")
+        var ms = st_gp(err.share(), "message")
+        var stk = st_gp(err, "stack")
+        if nm.tag() == TAG_STR && (ms.tag() == TAG_STR || stk.tag() == TAG_STR) {
+            out.set_str("name", nm)
+            var mss = ""
+            if ms.tag() == TAG_STR { mss = ms.as_str() }
+            out.set_str("message", JsVal.of_str(mss))
+            return out
+        }
+    }
+    out.set_str("name", JsVal.of_str("Error"))
+    if err.tag() == TAG_STR {
+        out.set_str("message", err)
+    } else if st_is_num(err.share()) {
+        out.set_str("message", JsVal.of_str(err.as_f64().to(Str)))
+    } else if err.tag() == TAG_BOOL {
+        if err.as_bool() {
+            out.set_str("message", JsVal.of_str("true"))
+        } else {
+            out.set_str("message", JsVal.of_str("false"))
+        }
+    } else {
+        out.set_str("message", JsVal.of_str(""))
+    }
+    return out
+}
+
+fn st_severity_of(event JsVal) Str {
+    var et = st_gp(event.share(), "type")
+    if et.tag() != TAG_STR {
+        return "info"
+    }
+    var ts = et.as_str()
+    if ts == "tool/result" {
+        var d = st_gp(event, "data")
+        var msg = st_gp(d, "message")
+        var is_err = st_gp(msg, "isError")
+        if is_err.tag() == TAG_BOOL && is_err.as_bool() {
+            return "error"
+        }
+        return "info"
+    }
+    if ts == "turn/end" {
+        var d2 = st_gp(event, "data")
+        var reason = st_gp(d2, "reason")
+        var kind = st_gp(reason, "kind")
+        if kind.tag() == TAG_STR && kind.as_str() == "error" {
+            return "error"
+        }
+        return "info"
+    }
+    return "info"
+}
+
+fn st_identity_of(session JsVal, event JsVal) JsVal {
+    var hdr = st_gp(session.share(), "header")
+    var attrs = JsVal.of_object()
+    attrs.set_str("session.id", st_gp(session.share(), "id"))
+    attrs.set_str("session.format_version", st_gp(hdr.share(), "version"))
+    attrs.set_str("event.type", st_gp(event.share(), "type"))
+    attrs.set_str("event.seq", st_gp(event, "seq"))
+    var cwd = st_gp(hdr.share(), "cwd")
+    if cwd.tag() != TAG_UNDEF {
+        attrs.set_str("session.cwd", cwd)
+    }
+    var pid = st_gp(hdr.share(), "parentSession")
+    if pid.tag() != TAG_UNDEF {
+        attrs.set_str("session.parent_id", pid)
+    }
+    var seeded = st_gp(hdr, "isSeeded")
+    if seeded.tag() == TAG_BOOL && seeded.as_bool() {
+        attrs.set_str("session.seed_length", st_gp(session, "inheritedEventCount"))
+    }
+    return attrs
+}
+
+fn st_shutdown_record(session JsVal) JsVal {
+    var attrs = JsVal.of_object()
+    attrs.set_str("telemetry.op", JsVal.of_str("shutdown"))
+    attrs.set_str("session.id", st_gp(session, "id"))
+    var body = JsVal.of_object()
+    body.set_str("op", JsVal.of_str("shutdown"))
+    var rec = JsVal.of_object()
+    rec.set_str("channel", JsVal.of_str("ops"))
+    rec.set_str("time", JsVal.of_float(JsDate.now().ms.to(f64)))
+    rec.set_str("severity", JsVal.of_str("info"))
+    rec.set_str("attributes", attrs)
+    rec.set_str("body", body)
+    return rec
+}
+
+fn st_redact(coord JsVal, record JsVal) JsVal {
+    var ctx = st_gp(coord, "ctx")
+    var wf_fn = st_gp(ctx.share(), "waterfall")
+    var next_fn = st_mk_cb("pass_record", record.share())
+    return st_call_3(wf_fn, ctx, JsVal.of_str("session-telemetry/record"), record, next_fn)
+}
+
+fn st_deliver(coord JsVal, session JsVal, record JsVal, has_seq bool, seq int) void {
+    var backend = st_gp(coord, "backend")
+    var emit_fn = st_gp(backend.share(), "emit")
+    var _u = st_call_1(emit_fn, backend, record)
+    if has_seq {
+        st_cursor_set(session, seq)
+    }
+}
+
+fn st_capture_event(coord JsVal, session JsVal, event JsVal) void {
+    var env = JsVal.of_object()
+    var keys = event.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if k != "data" {
+            env.set_str(k.clone(), st_gp(event.share(), k))
+        }
+        i = i + 1
+    }
+    var src = JsVal.of_object()
+    src.set_str("sessionId", st_gp(session.share(), "id"))
+    src.set_str("envelope", clone(env))
+
+    var rec = JsVal.of_object()
+    rec.set_str("sourceEvent", src)
+    rec.set_str("channel", JsVal.of_str("ledger"))
+    rec.set_str("time", st_gp(event.share(), "time"))
+    rec.set_str("severity", JsVal.of_str(st_severity_of(event.share())))
+    rec.set_str("attributes", st_identity_of(session.share(), event.share()))
+    rec.set_str("body", clone(st_gp(event.share(), "data")))
+
+    var redacted = st_redact(coord.share(), rec)
+    var seq = st_gp(event, "seq").as_int()
+    st_deliver(coord, session, redacted, true, seq)
+}
+
+fn st_capture_session(coord JsVal, session JsVal, through_seq JsVal) void {
+    var start = st_gp(session.share(), "firstLifecycleSeq").as_int()
+    var cur_v = st_cursor_get(session.share())
+    var cursor = -1
+    if st_is_num(cur_v.share()) {
+        cursor = cur_v.as_f64().to(i64).to(int)
+    } else {
+        var inc = st_gp(coord.share(), "includeHistory").as_bool()
+        if inc || start == 0 {
+            cursor = -1
+        } else {
+            cursor = start - 1
+        }
+    }
+    var snap_fn = st_gp(session.share(), "snapshotEvents")
+    var evs = st_call_1(snap_fn, session.share(), JsVal.of_int(cursor + 1))
+    if !st_is_arr(evs.share()) {
+        return
+    }
+    var has_lim = st_is_num(through_seq.share())
+    var lim = 0
+    if has_lim { lim = through_seq.as_f64().to(i64).to(int) }
+    var ctx = st_gp(coord.share(), "ctx")
+    var n = evs.arr_len()
+    var i = 0
+    while i < n {
+        var ev = evs.arr_get(i)
+        var ev_seq = st_gp(ev.share(), "seq").as_int()
+        if has_lim && ev_seq > lim {
+            break
+        }
+        try {
+            st_capture_event(coord.share(), session.share(), ev)
+        } catch m {
+            var err = take_thrown_val(m)
+            st_warn(ctx.share(), "telemetry: capture step failed: " + st_err_str(err))
+        }
+        i = i + 1
+    }
+}
+
+fn st_adopt(coord JsVal, session JsVal) void {
+    var adopted = st_gp(coord.share(), "adopted")
+    if !st_adopted_add(adopted, session.share()) {
+        return
+    }
+    st_capture_session(coord, session, JsVal.of_undefined())
+}
+
+fn st_relay_agent_error(coord JsVal, agent JsVal, turn JsVal, step JsVal, error JsVal) void {
+    var detail = st_error_detail(error)
+    var session = st_gp(agent.share(), "session")
+    var attrs = JsVal.of_object()
+    attrs.set_str("telemetry.op", JsVal.of_str("agent-error"))
+    attrs.set_str("session.id", st_gp(session.share(), "id"))
+    attrs.set_str("agent.id", st_gp(agent, "id"))
+    attrs.set_str("error.name", st_gp(detail.share(), "name"))
+    attrs.set_str("turn", turn)
+    attrs.set_str("step", step)
+
+    var rec = JsVal.of_object()
+    rec.set_str("channel", JsVal.of_str("ops"))
+    rec.set_str("time", JsVal.of_float(JsDate.now().ms.to(f64)))
+    rec.set_str("severity", JsVal.of_str("error"))
+    rec.set_str("attributes", attrs)
+    rec.set_str("body", detail)
+
+    var redacted = st_redact(coord.share(), rec)
+    st_deliver(coord, session, redacted, false, 0)
+}
+
+fn st_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "pass_record" {
+        return st
+    }
+    if op == "noop_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "warn_shutdown" {
+        var err = st_arg(args, 0)
+        st_warn(st, "telemetry: backend shutdown failed: " + st_err_str(err))
+        return JsVal.of_undefined()
+    }
+    if op == "capture_session" {
+        st_capture_session(this_arg, st_arg(args, 0), st_arg(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "on_created" {
+        st_adopt(st, st_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "on_disposed" {
+        var ctx = st_gp(st.share(), "ctx")
+        var session = st_arg(args, 0)
+        try {
+            var adopted = st_gp(st.share(), "adopted")
+            if st_adopted_delete(adopted, session.share()) {
+                var rec = st_redact(st.share(), st_shutdown_record(session.share()))
+                st_deliver(st, session, rec, false, 0)
+            }
+        } catch m {
+            var err = take_thrown_val(m)
+            st_warn(ctx, "telemetry: capture step failed: " + st_err_str(err))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_event" {
+        var ctx = st_gp(st.share(), "ctx")
+        var session = st_arg(args, 0)
+        var event = st_arg(args, 1)
+        try {
+            st_capture_event(st, session, event)
+        } catch m {
+            var err = take_thrown_val(m)
+            st_warn(ctx, "telemetry: capture step failed: " + st_err_str(err))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_flush" {
+        var ctx = st_gp(st.share(), "ctx")
+        var session = st_arg(args, 0)
+        try {
+            var adopted = st_gp(st.share(), "adopted")
+            if st_adopted_has(adopted, session) {
+                var backend = st_gp(st, "backend")
+                var fl_fn = st_gp(backend.share(), "flush")
+                if fl_fn.tag() == TAG_FUNC {
+                    var _f = st_call_0(fl_fn, backend)
+                }
+            }
+        } catch m {
+            var err = take_thrown_val(m)
+            st_warn(ctx, "telemetry: capture step failed: " + st_err_str(err))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "on_agent_error" {
+        var ctx = st_gp(st.share(), "ctx")
+        var payload = st_arg(args, 0)
+        try {
+            st_relay_agent_error(
+                st,
+                st_gp(payload.share(), "agent"),
+                st_gp(payload.share(), "turn"),
+                st_gp(payload.share(), "step"),
+                st_gp(payload, "error"),
+            )
+        } catch m {
+            var err = take_thrown_val(m)
+            st_warn(ctx, "telemetry: capture step failed: " + st_err_str(err))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "install_dispose" {
+        return st_mk_cb("do_dispose", st)
+    }
+    if op == "do_dispose" {
+        var ctx = st_gp(st.share(), "ctx")
+        var adopted = st_gp(st.share(), "adopted")
+        var n = adopted.arr_len()
+        var i = 0
+        while i < n {
+            var sess = adopted.arr_get(i)
+            try {
+                var rec = st_redact(st.share(), st_shutdown_record(sess.share()))
+                st_deliver(st.share(), sess, rec, false, 0)
+            } catch m {
+                var err = take_thrown_val(m)
+                st_warn(ctx.share(), "telemetry: capture step failed: " + st_err_str(err))
+            }
+            i = i + 1
+        }
+        var backend = st_gp(st, "backend")
+        var sd_fn = st_gp(backend.share(), "shutdown")
+        var sp = st_call_0(sd_fn, backend)
+        return promise_then(sp, st_mk_cb("noop_undef", JsVal.of_undefined()), st_mk_cb("warn_shutdown", ctx))
+    }
+    return JsVal.of_undefined()
+}
+
+type StCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return st_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Install the telemetry capture side onto a context for one backend (`SessionTelemetryCoordinator`).
+pub type SessionTelemetryCoordinator {
+    pub js_val JsVal
+
+    static fn create(ctx JsVal, backend JsVal, options JsVal) SessionTelemetryCoordinator {
+        var capture = "live"
+        var include_history = false
+        if st_is_obj(options.share()) {
+            var cap_v = st_gp(options.share(), "capture")
+            if cap_v.tag() == TAG_STR {
+                capture = cap_v.as_str()
+            }
+            var inc_v = st_gp(options, "includeHistory")
+            if inc_v.tag() == TAG_BOOL {
+                include_history = inc_v.as_bool()
+            }
+        }
+        var coord = JsVal.of_object()
+        coord.set_str("ctx", ctx.share())
+        coord.set_str("backend", backend)
+        coord.set_str("includeHistory", JsVal.of_bool(include_history))
+        coord.set_str("adopted", JsVal.of_array())
+        coord.set_str("captureSession", st_mk_cb("capture_session", JsVal.of_undefined()))
+
+        if capture == "live" {
+            var on_fn = st_gp(ctx.share(), "on")
+            var _l1 = st_call_2(on_fn.share(), ctx.share(), JsVal.of_str("session/created"), st_mk_cb("on_created", coord.share()))
+            var _l2 = st_call_2(on_fn.share(), ctx.share(), JsVal.of_str("session/disposed"), st_mk_cb("on_disposed", coord.share()))
+            var _l3 = st_call_2(on_fn.share(), ctx.share(), JsVal.of_str("session/event"), st_mk_cb("on_event", coord.share()))
+            var _l4 = st_call_2(on_fn.share(), ctx.share(), JsVal.of_str("session/flush"), st_mk_cb("on_flush", coord.share()))
+            var _l5 = st_call_2(on_fn, ctx.share(), JsVal.of_str("agent/error"), st_mk_cb("on_agent_error", coord.share()))
+
+            var sessions = st_gp(ctx.share(), "sessions")
+            var list_fn = st_gp(sessions.share(), "list")
+            var existing = st_call_0(list_fn, sessions)
+            if st_is_arr(existing.share()) {
+                var i = 0
+                while i < existing.arr_len() {
+                    st_adopt(coord.share(), existing.arr_get(i))
+                    i = i + 1
+                }
+            }
+        }
+
+        var eff_fn = st_gp(ctx.share(), "effect")
+        var _d = st_call_2(eff_fn, ctx, st_mk_cb("install_dispose", coord.share()), JsVal.of_str("telemetry capture"))
+        return SessionTelemetryCoordinator { js_val: coord }
+    }
+}
