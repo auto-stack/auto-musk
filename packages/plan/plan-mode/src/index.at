@@ -1,0 +1,999 @@
+// Pure Auto `@deepseek-ai/dsh-plan-mode` mirrored from
+// `packages/plan/plan-mode/src/index.ts`
+// (blob 06af5c282831944ad8194f78fe85b65614e3b548) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_brand.index.brand_string
+use dsh_llm.index.create_user_message
+use dsh_system_prompt.index.section_order_of
+use dsh_tools.index.define_tool
+use dsh_user_questions.index.js_user_question_error_ctor
+
+pub use types.PlanProjection
+pub use types.PlanUnitState
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at`.
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+
+const FN_REGULAR int = 0
+
+/// Model-facing exit tool name (`EXIT_PLAN_MODE`).
+pub const EXIT_PLAN_MODE Str = "exit_plan_mode"
+
+const REVIEW_ID Str = "plan-review"
+const APPROVE_LABEL Str = "Approve"
+const KEEP_PLANNING_LABEL Str = "Keep planning"
+const EXIT_DESCRIPTION Str = "Use only in plan mode. Present your plan for the user's review and, on approval, leave plan mode. The user may approve (carry out the plan from your next step) or keep planning — their feedback comes back in the tool result; revise and present again."
+
+/// Deployment-owned plan guidance (`PlanModeConfig`).
+pub type PlanModeConfig {
+    pub section Str
+}
+
+var _pm_proto_box List<JsVal> = List<JsVal>.new()
+var _pm_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn pm_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pm_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pm_call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn pm_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn pm_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn pm_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn pm_is_js_ws(cp int) bool {
+    if cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20 {
+        return true
+    }
+    if cp == 0xA0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF {
+        return true
+    }
+    return cp >= 0x2000 && cp <= 0x200A
+}
+
+fn pm_trim_js(s Str) Str {
+    var units = str_to_utf16(s.clone())
+    var n = units.len()
+    var lo = 0
+    while lo < n && pm_is_js_ws(units.get(lo)) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && pm_is_js_ws(units.get(hi - 1)) {
+        hi = hi - 1
+    }
+    if lo == hi {
+        return ""
+    }
+    if lo == 0 && hi == n {
+        return s
+    }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn pm_is_hash_heading_line(line Str) bool {
+    var trimmed = pm_trim_js(line)
+    if trimmed.len() < 3 {
+        return false
+    }
+    if trimmed.slice(0, 1).to(Str) != "#" {
+        return false
+    }
+    var n = trimmed.len()
+    var ch = trimmed.slice(1, 2).to(Str)
+    if ch != " " && ch != "\t" {
+        return false
+    }
+    var i = 2
+    while i < n {
+        var ch2 = trimmed.slice(i, i + 1).to(Str)
+        if ch2 != " " && ch2 != "\t" {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn pm_first_heading(plan Str) JsVal {
+    var n = plan.len()
+    var start = 0
+    var i = 0
+    while i <= n {
+        if i == n || plan.slice(i, i + 1).to(Str) == "\n" {
+            var line = plan.slice(start, i).to(Str)
+            var ln = line.len()
+            var hc = 0
+            while hc < ln && hc < 6 && line.slice(hc, hc + 1).to(Str) == "#" {
+                hc = hc + 1
+            }
+            if hc >= 1 && hc <= 6 && hc < ln {
+                var sp = line.slice(hc, hc + 1).to(Str)
+                if sp == " " || sp == "\t" {
+                    var rest = pm_trim_js(line.slice(hc, ln).to(Str))
+                    if rest.len() > 0 {
+                        return JsVal.of_str(rest)
+                    }
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn pm_is_user_question_error(v JsVal) bool {
+    if v.tag() != TAG_OBJECT {
+        return false
+    }
+    var target = pm_gp(js_user_question_error_ctor(), "prototype")
+    var cur = v.get_proto()
+    while cur.tag() == TAG_OBJECT {
+        if cur.same_ref(target.share()) {
+            return true
+        }
+        cur = cur.get_proto()
+    }
+    return false
+}
+
+fn pm_pending_idx(keys JsVal, session JsVal) int {
+    var n = keys.arr_len()
+    var i = 0
+    while i < n {
+        if keys.arr_get(i).same_ref(session.share()) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn pm_pending_get(self_obj JsVal, session JsVal) JsVal {
+    var keys = pm_gp(self_obj.share(), "_pendKeys")
+    var vals = pm_gp(self_obj, "_pendVals")
+    var idx = pm_pending_idx(keys, session)
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    return vals.arr_get(idx)
+}
+
+fn pm_pending_set(self_obj JsVal, session JsVal, active bool, narrate bool) void {
+    var keys = pm_gp(self_obj.share(), "_pendKeys")
+    var vals = pm_gp(self_obj, "_pendVals")
+    var entry = JsVal.of_object()
+    entry.set_str("active", JsVal.of_bool(active))
+    entry.set_str("narrate", JsVal.of_bool(narrate))
+    var idx = pm_pending_idx(keys.share(), session.share())
+    if idx >= 0 {
+        vals.arr_set(idx, entry)
+        return
+    }
+    keys.arr_push(session)
+    vals.arr_push(entry)
+}
+
+fn pm_pending_delete(self_obj JsVal, session JsVal) void {
+    var keys = pm_gp(self_obj.share(), "_pendKeys")
+    var vals = pm_gp(self_obj, "_pendVals")
+    var idx = pm_pending_idx(keys.share(), session)
+    if idx >= 0 {
+        keys.arr_splice_remove_one(idx)
+        vals.arr_splice_remove_one(idx)
+    }
+}
+
+/// Validate deployment-owned plan guidance (`resolveConfig`).
+pub fn resolve_config(config JsVal) JsVal {
+    var sec_v = pm_gp(config.share(), "section")
+    if sec_v.tag() != TAG_STR {
+        throw_plain_error("Error", "PlanModeConfig needs a string `section`")
+    }
+    var sec_s = sec_v.as_str()
+    if pm_trim_js(sec_s.clone()).len() == 0 {
+        throw_plain_error("Error", "PlanModeConfig needs a non-empty `section`")
+    }
+    var keys = config.own_enumerable_string_keys()
+    var unknown = ""
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        if k != "section" {
+            if unknown.len() > 0 {
+                unknown = unknown + ", "
+            }
+            unknown = unknown + k
+        }
+        i = i + 1
+    }
+    if unknown.len() > 0 {
+        throw_plain_error("Error", "PlanModeConfig has unknown key(s) " + unknown + " — config is { section }")
+    }
+    var out = JsVal.of_object()
+    out.set_str("section", JsVal.of_str(sec_s))
+    return out
+}
+
+fn pm_validate_state(v JsVal) bool {
+    if v.tag() != TAG_OBJECT { return false }
+    var ks = v.own_enumerable_string_keys()
+    if ks.len() != 5 { return false }
+    var a = pm_gp(v.share(), "active")
+    var w = pm_gp(v.share(), "wanted")
+    var r = pm_gp(v.share(), "running")
+    var h = pm_gp(v.share(), "activeAtLastHeader")
+    var e = pm_gp(v, "entered")
+    if a.tag() != TAG_BOOL || e.tag() != TAG_BOOL { return false }
+    if w.tag() != TAG_NULL && w.tag() != TAG_BOOL { return false }
+    if h.tag() != TAG_NULL && h.tag() != TAG_BOOL { return false }
+    if r.tag() != TAG_NULL {
+        if r.tag() != TAG_OBJECT { return false }
+        var rks = r.own_enumerable_string_keys()
+        if rks.len() != 2 { return false }
+        var rc = pm_gp(r.share(), "commandId")
+        var rw = pm_gp(r, "wanted")
+        if rc.tag() != TAG_STR || rw.tag() != TAG_BOOL { return false }
+    }
+    return true
+}
+
+fn pm_validate_wire_view(v JsVal) bool {
+    if v.tag() != TAG_OBJECT { return false }
+    var a = pm_gp(v.share(), "active")
+    var p = pm_gp(v, "pending")
+    return a.tag() == TAG_BOOL && p.tag() == TAG_BOOL
+}
+
+fn pm_proj_init() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("active", JsVal.of_bool(false))
+    st.set_str("wanted", JsVal.of_null())
+    st.set_str("running", JsVal.of_null())
+    st.set_str("activeAtLastHeader", JsVal.of_null())
+    st.set_str("entered", JsVal.of_bool(false))
+    return st
+}
+
+fn pm_clone_state(s JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("active", pm_gp(s.share(), "active"))
+    out.set_str("wanted", pm_gp(s.share(), "wanted"))
+    out.set_str("running", pm_gp(s.share(), "running"))
+    out.set_str("activeAtLastHeader", pm_gp(s.share(), "activeAtLastHeader"))
+    out.set_str("entered", pm_gp(s, "entered"))
+    return out
+}
+
+fn pm_proj_apply(state JsVal, event JsVal) JsVal {
+    var et_v = pm_gp(event.share(), "type")
+    if et_v.tag() != TAG_STR {
+        return state
+    }
+    var et = et_v.as_str()
+    var data = pm_gp(event, "data")
+    if et == "command/run" {
+        var nm = pm_gp(data.share(), "name")
+        if nm.tag() == TAG_STR && nm.as_str() == "plan" {
+            var args_v = pm_gp(data.share(), "args")
+            if args_v.tag() == TAG_UNDEF {
+                return state
+            }
+            var wanted = pm_trim_js(args_v.as_str()) != "off"
+            var run = JsVal.of_object()
+            run.set_str("commandId", pm_gp(data, "commandId"))
+            run.set_str("wanted", JsVal.of_bool(wanted))
+            var next = pm_clone_state(state)
+            next.set_str("running", run)
+            return next
+        }
+        return state
+    }
+    if et == "command/done" {
+        var cur_run = pm_gp(state.share(), "running")
+        if cur_run.tag() == TAG_OBJECT {
+            var cid_d = pm_gp(data.share(), "commandId")
+            var cid_r = pm_gp(cur_run.share(), "commandId")
+            if cid_d.tag() == TAG_STR && cid_r.tag() == TAG_STR && cid_d.as_str() == cid_r.as_str() {
+                var kind = pm_gp(data, "kind")
+                var rw = pm_gp(cur_run, "wanted").as_bool()
+                var act = pm_gp(state.share(), "active").as_bool()
+                var next2 = pm_clone_state(state)
+                if kind.tag() == TAG_STR && kind.as_str() == "success" && rw != act {
+                    next2.set_str("wanted", JsVal.of_bool(rw))
+                } else {
+                    next2.set_str("wanted", JsVal.of_null())
+                }
+                next2.set_str("running", JsVal.of_null())
+                return next2
+            }
+        }
+        return state
+    }
+    if et == "plan/mode" {
+        var next_act = pm_gp(data, "active").as_bool()
+        var prev_ent = pm_gp(state.share(), "entered").as_bool()
+        var next3 = pm_clone_state(state)
+        next3.set_str("active", JsVal.of_bool(next_act))
+        next3.set_str("wanted", JsVal.of_null())
+        next3.set_str("entered", JsVal.of_bool(prev_ent || next_act))
+        return next3
+    }
+    if et == "request/header" {
+        var next4 = pm_clone_state(state)
+        next4.set_str("activeAtLastHeader", pm_gp(state, "active"))
+        return next4
+    }
+    return state
+}
+
+fn pm_proj_view(state JsVal) JsVal {
+    var act = pm_gp(state.share(), "active").as_bool()
+    var wanted = pm_gp(state.share(), "wanted")
+    var run = pm_gp(state, "running")
+    if run.tag() == TAG_OBJECT {
+        wanted = pm_gp(run, "wanted")
+    }
+    var pend = false
+    if wanted.tag() == TAG_BOOL {
+        pend = wanted.as_bool() != act
+    }
+    var out = JsVal.of_object()
+    out.set_str("active", JsVal.of_bool(act))
+    out.set_str("pending", JsVal.of_bool(pend))
+    return out
+}
+
+fn pm_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PmCb { op: op, st: st })
+}
+
+fn pm_plan_state(self_obj JsVal, session JsVal) JsVal {
+    var handle = pm_gp(self_obj, "_planHandle")
+    if handle.tag() == TAG_UNDEF {
+        throw_plain_error("Error", "plan mode is not ready; await plugin activation before running an agent")
+    }
+    return pm_call_1(pm_gp(handle.share(), "stateOf"), handle, session)
+}
+
+fn pm_logged_active(self_obj JsVal, session JsVal) bool {
+    return pm_gp(pm_plan_state(self_obj, session), "active").as_bool()
+}
+
+fn pm_selected_active(self_obj JsVal, session JsVal) bool {
+    var pend = pm_pending_get(self_obj.share(), session.share())
+    if pend.tag() == TAG_OBJECT {
+        return pm_gp(pend, "active").as_bool()
+    }
+    return pm_logged_active(self_obj, session)
+}
+
+fn pm_has_open_turn(self_obj JsVal, session JsVal) bool {
+    var ctx = pm_gp(self_obj, "ctx")
+    var agents = pm_gp(ctx, "agents")
+    var tb = pm_call_1(pm_gp(agents.share(), "turnBoundaryOf"), agents, session)
+    return pm_gp(tb, "openTurnStartSeq").tag() != TAG_NULL
+}
+
+fn pm_narration(self_obj JsVal, session JsVal, target bool) JsVal {
+    var st = pm_plan_state(self_obj, session)
+    var told = pm_gp(st, "activeAtLastHeader")
+    if told.tag() != TAG_BOOL {
+        return JsVal.of_undefined()
+    }
+    if told.as_bool() == target {
+        return JsVal.of_undefined()
+    }
+    var text = "The user switched this session back to the default mode."
+    if target {
+        text = "The user switched this session to plan mode."
+    }
+    var blk = JsVal.of_object(); blk.set_str("type", JsVal.of_str("text")); blk.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array(); content.arr_push(blk)
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("plan-mode"))
+    src.set_str("form", JsVal.of_str("notice"))
+    src.set_str("summary", JsVal.of_str(text))
+    var msg_in = JsVal.of_object()
+    msg_in.set_str("content", content)
+    msg_in.set_str("source", src)
+    return create_user_message(msg_in)
+}
+
+fn pm_on_boundary(self_obj JsVal, session JsVal) void {
+    var pend = pm_pending_get(self_obj.share(), session.share())
+    if pend.tag() == TAG_UNDEF {
+        return
+    }
+    var target = pm_gp(pend, "active").as_bool()
+    if target == pm_logged_active(self_obj.share(), session.share()) {
+        pm_pending_delete(self_obj, session)
+        return
+    }
+    var pl = JsVal.of_object(); pl.set_str("active", JsVal.of_bool(target))
+    var _a = pm_call_2(pm_gp(session.share(), "append"), session.share(), JsVal.of_str("plan/mode"), pl)
+    pm_pending_delete(self_obj, session)
+}
+
+fn pm_get(self_obj JsVal, agent JsVal) JsVal {
+    var sess = pm_gp(agent, "session")
+    var act = pm_logged_active(self_obj.share(), sess.share())
+    var pend = pm_pending_get(self_obj, sess)
+    var out = JsVal.of_object()
+    out.set_str("active", JsVal.of_bool(act))
+    if pend.tag() == TAG_OBJECT {
+        out.set_str("pending", pm_gp(pend, "active"))
+    }
+    return out
+}
+
+fn pm_set(self_obj JsVal, agent JsVal, active bool) Str {
+    var sess = pm_gp(agent.share(), "session")
+    var pend = pm_pending_get(self_obj.share(), sess.share())
+    var target = pm_logged_active(self_obj.share(), sess.share())
+    if pend.tag() == TAG_OBJECT {
+        target = pm_gp(pend, "active").as_bool()
+    }
+    if active == target {
+        return "noop"
+    }
+    if pm_has_open_turn(self_obj.share(), sess.share()) {
+        pm_pending_set(self_obj.share(), sess.share(), active, true)
+        if pm_logged_active(self_obj, sess) == active {
+            return "cancelled"
+        }
+        return "queued"
+    }
+    if active == pm_logged_active(self_obj.share(), sess.share()) {
+        pm_pending_delete(self_obj, sess)
+        return "cancelled"
+    }
+    var pl = JsVal.of_object(); pl.set_str("active", JsVal.of_bool(active))
+    var _a = pm_call_2(pm_gp(sess.share(), "append"), sess.share(), JsVal.of_str("plan/mode"), pl)
+    pm_pending_delete(self_obj.share(), sess.share())
+    var notice = pm_narration(self_obj, sess, active)
+    if notice.tag() != TAG_UNDEF {
+        var _i = pm_call_1(pm_gp(agent.share(), "inject"), agent, notice)
+    }
+    return "committed"
+}
+
+fn pm_warn(ctx JsVal, msg Str) void {
+    var logger = pm_gp(ctx, "logger")
+    var wf = pm_gp(logger.share(), "warn")
+    if wf.tag() == TAG_FUNC {
+        var _w = pm_call_1(wf, logger, JsVal.of_str(msg))
+    }
+}
+
+fn pm_install_after_reg(self_obj JsVal, handle JsVal) void {
+    self_obj.set_str("_planHandle", handle)
+    var ctx = pm_gp(self_obj.share(), "ctx")
+    var life = JsVal.of_object(); life.set_str("disposed", JsVal.of_bool(false))
+    self_obj.set_str("_life", life.share())
+
+    var pre_st = JsVal.of_object(); pre_st.set_str("self", self_obj.share())
+    var _on = pm_call_2(pm_gp(ctx.share(), "on"), ctx.share(), JsVal.of_str("agent/pre-step"), pm_mk_cb("pre_step", pre_st))
+    var _eff = pm_call_2(pm_gp(ctx.share(), "effect"), ctx.share(), pm_mk_cb("install_close", life.share()), JsVal.of_str("dsh-plan-mode: close service lifetime"))
+
+    var cmd_inj = JsVal.of_array(); cmd_inj.arr_push(JsVal.of_str("commands"))
+    var _inj = pm_call_2(pm_gp(ctx.share(), "inject"), ctx.share(), cmd_inj, pm_mk_cb("mount_command", self_obj.share()))
+
+    // Register exit_plan_mode tool
+    var p_plan = JsVal.of_object()
+    p_plan.set_str("type", JsVal.of_str("string"))
+    p_plan.set_str("required", JsVal.of_bool(true))
+    p_plan.set_str("description", JsVal.of_str("The complete plan, as markdown, starting with a # heading that names it."))
+    var params = JsVal.of_object(); params.set_str("plan", p_plan)
+
+    var out_app = JsVal.of_object(); out_app.set_str("type", JsVal.of_str("boolean")); out_app.set_str("required", JsVal.of_bool(true))
+    var out_props = JsVal.of_object(); out_props.set_str("approved", out_app)
+    var out_schema = JsVal.of_object(); out_schema.set_str("type", JsVal.of_str("object")); out_schema.set_str("additionalProperties", JsVal.of_bool(false)); out_schema.set_str("properties", out_props)
+    var output = JsVal.of_object(); output.set_str("schema", out_schema); output.set_str("render", pm_mk_cb("tool_render", JsVal.of_undefined()))
+
+    var tool_st = JsVal.of_object(); tool_st.set_str("self", self_obj.share()); tool_st.set_str("life", life)
+    var tool_def = JsVal.of_object()
+    tool_def.set_str("name", JsVal.of_str(EXIT_PLAN_MODE))
+    tool_def.set_str("description", JsVal.of_str(EXIT_DESCRIPTION))
+    tool_def.set_str("parameters", params)
+    tool_def.set_str("output", output)
+    tool_def.set_str("execute", pm_mk_cb("tool_execute", tool_st))
+    tool_def.set_str("presentCall", pm_mk_cb("tool_present_call", JsVal.of_undefined()))
+    tool_def.set_str("presentResult", pm_mk_cb("tool_present_result", JsVal.of_undefined()))
+
+    var tool_obj = define_tool(tool_def)
+    var reg_opts = JsVal.of_object(); reg_opts.set_str("when", pm_mk_cb("tool_when", self_obj))
+    var tools = pm_gp(ctx, "tools")
+    var _rt = pm_call_2(pm_gp(tools.share(), "register"), tools, tool_obj, reg_opts)
+}
+
+fn pm_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "svc_ctor" {
+        var owner_ctx = pm_arg(args, 0)
+        var config = pm_arg(args, 1)
+        var refl = pm_gp(owner_ctx.share(), "reflect")
+        var rid = pm_gp(refl, "_root_id").as_int()
+        var ctx_wrap = Context { js_val: owner_ctx, root_id: rid }
+        return PlanModeController.create(ctx_wrap, config).js_val
+    }
+    if op == "state_parse" {
+        var v = pm_arg(args, 0)
+        if !pm_validate_state(v.share()) { throw_plain_error("Error", "invalid PlanUnitState") }
+        return v
+    }
+    if op == "state_safe_parse" {
+        var v = pm_arg(args, 0)
+        var out = JsVal.of_object()
+        if pm_validate_state(v.share()) {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+        } else {
+            out.set_str("success", JsVal.of_bool(false))
+        }
+        return out
+    }
+    if op == "view_parse" {
+        var v = pm_arg(args, 0)
+        if !pm_validate_wire_view(v.share()) { throw_plain_error("Error", "invalid PlanProjection") }
+        return v
+    }
+    if op == "view_safe_parse" {
+        var v = pm_arg(args, 0)
+        var out = JsVal.of_object()
+        if pm_validate_wire_view(v.share()) {
+            out.set_str("success", JsVal.of_bool(true))
+            out.set_str("data", v)
+        } else {
+            out.set_str("success", JsVal.of_bool(false))
+        }
+        return out
+    }
+    if op == "proj_init" { return pm_proj_init() }
+    if op == "proj_apply" { return pm_proj_apply(pm_arg(args, 0), pm_arg(args, 1)) }
+    if op == "proj_view" { return pm_proj_view(pm_arg(args, 0)) }
+    if op == "svc_get" { return pm_get(this_arg, pm_arg(args, 0)) }
+    if op == "svc_set" { return JsVal.of_str(pm_set(this_arg, pm_arg(args, 0), pm_arg(args, 1).as_bool())) }
+    if op == "svc_init" {
+        var ctx = pm_gp(this_arg.share(), "ctx")
+        var sp = pm_gp(ctx.share(), "systemPrompt")
+        var sec = JsVal.of_object()
+        sec.set_str("name", JsVal.of_str("plan:policy"))
+        sec.set_str("order", JsVal.of_int(section_order_of("PLAN_POLICY")))
+        sec.set_str("text", pm_mk_cb("section_text", this_arg.share()))
+        var _s = pm_call_1(pm_gp(sp.share(), "section"), sp, sec)
+
+        var projs = pm_gp(ctx, "sessionProjections")
+        var reg_p = pm_call_1(pm_gp(projs.share(), "register"), projs, plan_projection_definition())
+        return promise_then(reg_p, pm_mk_cb("after_reg", this_arg), JsVal.of_undefined())
+    }
+    if op == "after_reg" {
+        pm_install_after_reg(st, pm_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "section_text" {
+        var c = pm_arg(args, 0)
+        var agent = pm_gp(c, "agent")
+        if agent.tag() == TAG_UNDEF { return JsVal.of_str("") }
+        if pm_selected_active(st.share(), pm_gp(agent, "session")) {
+            return pm_gp(st, "_section")
+        }
+        return JsVal.of_str("")
+    }
+    if op == "install_close" { return pm_mk_cb("do_close", st) }
+    if op == "do_close" {
+        st.set_str("disposed", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "pre_step" {
+        var payload = pm_arg(args, 0)
+        var next_fn = pm_arg(args, 1)
+        var np = pm_call_0(next_fn, JsVal.of_undefined())
+        var pst = JsVal.of_object(); pst.set_str("self", pm_gp(st, "self")); pst.set_str("payload", payload)
+        return promise_then(np, pm_mk_cb("pre_step_after", pst), JsVal.of_undefined())
+    }
+    if op == "pre_step_after" {
+        var dec = pm_arg(args, 0)
+        var self_obj = pm_gp(st.share(), "self")
+        var payload = pm_gp(st, "payload")
+        var agent = pm_gp(payload.share(), "agent")
+        var signal = pm_gp(payload, "signal")
+        var sess = pm_gp(agent, "session")
+        var pend = pm_pending_get(self_obj.share(), sess.share())
+        var dec_k = pm_gp(dec.share(), "kind")
+        var aborted = pm_gp(signal, "aborted")
+        var is_aborted = false
+        if aborted.tag() == TAG_BOOL { is_aborted = aborted.as_bool() }
+        if (dec_k.tag() == TAG_STR && dec_k.as_str() == "reject") || is_aborted || pend.tag() == TAG_UNDEF {
+            return dec
+        }
+        var notice = pm_narration(self_obj.share(), sess.share(), pm_gp(pend.share(), "active").as_bool())
+        var ok = true
+        try {
+            pm_on_boundary(self_obj.share(), sess)
+        } catch m {
+            ok = false
+            var _e = take_thrown_val(m)
+            pm_warn(pm_gp(self_obj, "ctx"), "dsh-plan-mode: failed to append selected plan mode at step start")
+        }
+        if !ok { return dec }
+        var narrate = pm_gp(pend, "narrate").as_bool()
+        if !narrate || notice.tag() == TAG_UNDEF {
+            return dec
+        }
+        var msgs = JsVal.of_array()
+        var old_msgs = pm_gp(dec.share(), "messages")
+        if pm_is_arr(old_msgs.share()) {
+            var mi = 0
+            while mi < old_msgs.arr_len() {
+                msgs.arr_push(old_msgs.arr_get(mi))
+                mi = mi + 1
+            }
+        }
+        msgs.arr_push(notice)
+        var dec2 = JsVal.of_object()
+        var dks = dec.own_enumerable_string_keys()
+        var di = 0
+        while di < dks.len() {
+            var dk = dks.get(di).clone()
+            dec2.set_str(dk.clone(), pm_gp(dec.share(), dk))
+            di = di + 1
+        }
+        dec2.set_str("messages", msgs)
+        return dec2
+    }
+    if op == "mount_command" {
+        var cmd_ctx = pm_arg(args, 0)
+        var inp = JsVal.of_object(); inp.set_str("hint", JsVal.of_str("[off|message]")); inp.set_str("attachments", JsVal.of_bool(true))
+        var cmd = JsVal.of_object()
+        cmd.set_str("definitionId", JsVal.of_str(brand_string("@deepseek-ai/dsh-plan-mode")))
+        cmd.set_str("name", JsVal.of_str("plan"))
+        cmd.set_str("description", JsVal.of_str("Enter or leave plan mode"))
+        cmd.set_str("input", inp)
+        cmd.set_str("handler", pm_mk_cb("cmd_handler", st))
+        var cmds = pm_gp(cmd_ctx, "commands")
+        var _rc = pm_call_1(pm_gp(cmds.share(), "register"), cmds, cmd)
+        return JsVal.of_undefined()
+    }
+    if op == "cmd_handler" {
+        var inv = pm_arg(args, 0)
+        var agent = pm_gp(inv.share(), "agent")
+        var raw_in = pm_gp(inv.share(), "rawInput")
+        var atts = pm_gp(inv, "attachments")
+        var msg = pm_trim_js(raw_in.as_str())
+        var att_len = 0
+        if pm_is_arr(atts.share()) { att_len = atts.arr_len() }
+        if msg == "off" && att_len > 0 {
+            var e_res = JsVal.of_object()
+            e_res.set_str("kind", JsVal.of_str("error"))
+            e_res.set_str("text", JsVal.of_str("Attachments cannot accompany /plan off."))
+            return e_res
+        }
+        if msg == "off" {
+            var out_off = pm_set(st.share(), agent.share(), false)
+            var txt = "Plan mode is already inactive."
+            if out_off == "committed" {
+                txt = "Plan mode off."
+            } else if out_off == "queued" {
+                txt = "Leaving plan mode (applies from the next step)."
+            } else if out_off == "cancelled" {
+                txt = "Plan mode entry cancelled."
+            } else if pm_logged_active(st, pm_gp(agent, "session")) {
+                txt = "Leaving plan mode (applies from the next step)."
+            }
+            var r_off = JsVal.of_object(); r_off.set_str("kind", JsVal.of_str("success")); r_off.set_str("text", JsVal.of_str(txt))
+            return r_off
+        }
+        var out_on = pm_set(st, agent.share(), true)
+        if msg.len() > 0 || att_len > 0 {
+            var content = JsVal.of_array()
+            var ai = 0
+            while ai < att_len {
+                content.arr_push(atts.arr_get(ai))
+                ai = ai + 1
+            }
+            if msg.len() > 0 {
+                var tblk = JsVal.of_object(); tblk.set_str("type", JsVal.of_str("text")); tblk.set_str("text", JsVal.of_str(msg))
+                content.arr_push(tblk)
+            }
+            var src = JsVal.of_object(); src.set_str("kind", JsVal.of_str("user"))
+            var mi_in = JsVal.of_object(); mi_in.set_str("content", content); mi_in.set_str("source", src)
+            var _st = pm_call_1(pm_gp(agent.share(), "steer"), agent, create_user_message(mi_in))
+        }
+        var on_txt = "Entering plan mode (applies from the next step). Use /plan off to leave."
+        if out_on == "committed" {
+            on_txt = "Plan mode on. Use /plan off to leave."
+        }
+        var r_on = JsVal.of_object(); r_on.set_str("kind", JsVal.of_str("success")); r_on.set_str("text", JsVal.of_str(on_txt))
+        return r_on
+    }
+    if op == "tool_when" {
+        var agent = pm_gp(pm_arg(args, 0), "agent")
+        var sess = pm_gp(agent, "session")
+        if pm_selected_active(st.share(), sess.share()) {
+            return JsVal.of_bool(true)
+        }
+        return JsVal.of_bool(pm_gp(pm_plan_state(st, sess), "entered").as_bool())
+    }
+    if op == "tool_render" {
+        var approved = pm_gp(pm_arg(args, 1), "approved").as_bool()
+        var text = "The user dismissed the plan review to reply in their own words; plan mode remains active."
+        if approved {
+            text = "Plan approved — plan mode exited; carry out the plan starting with your next step."
+        }
+        var blk = JsVal.of_object(); blk.set_str("type", JsVal.of_str("text")); blk.set_str("text", JsVal.of_str(text))
+        var arr = JsVal.of_array(); arr.arr_push(blk)
+        return arr
+    }
+    if op == "tool_present_call" {
+        var plan = pm_gp(pm_arg(args, 0), "plan").as_str()
+        var title = pm_first_heading(plan.clone())
+        if title.tag() == TAG_UNDEF { title = JsVal.of_str("Plan") }
+        var blk = JsVal.of_object(); blk.set_str("type", JsVal.of_str("text")); blk.set_str("text", JsVal.of_str(plan))
+        var content = JsVal.of_array(); content.arr_push(blk)
+        var out = JsVal.of_object()
+        out.set_str("card", JsVal.of_str("generic"))
+        out.set_str("title", title)
+        out.set_str("kind", JsVal.of_str("other"))
+        out.set_str("content", content)
+        return out
+    }
+    if op == "tool_present_result" {
+        var out = JsVal.of_object()
+        out.set_str("card", JsVal.of_str("generic"))
+        out.set_str("title", JsVal.of_str("Plan review"))
+        out.set_str("content", pm_gp(pm_arg(args, 1), "content"))
+        return out
+    }
+    if op == "tool_execute" {
+        var self_obj = pm_gp(st.share(), "self")
+        var life = pm_gp(st, "life")
+        var tool_args = pm_arg(args, 0)
+        var exec = pm_arg(args, 1)
+        var agent = pm_gp(exec.share(), "agent")
+        if agent.tag() == TAG_UNDEF {
+            throw_plain_error("Error", EXIT_PLAN_MODE + " is only available in plan mode")
+        }
+        var is_active = pm_logged_active(self_obj.share(), pm_gp(agent.share(), "session"))
+        if !is_active {
+            throw_plain_error("Error", EXIT_PLAN_MODE + " is only available in plan mode")
+        }
+        var plan = pm_gp(tool_args, "plan").as_str()
+        if !pm_is_hash_heading_line(plan.clone()) {
+            var first_nl = plan.len()
+            var pi = 0
+            while pi < plan.len() {
+                if plan.slice(pi, pi + 1).to(Str) == "\n" {
+                    first_nl = pi
+                    break
+                }
+                pi = pi + 1
+            }
+            if !pm_is_hash_heading_line(plan.slice(0, first_nl).to(Str)) {
+                throw_plain_error("Error", EXIT_PLAN_MODE + " requires a non-empty markdown plan starting with a # heading")
+            }
+        }
+        var ctx = pm_gp(self_obj.share(), "ctx")
+        var inter = pm_call_1(pm_gp(ctx.share(), "get"), ctx, JsVal.of_str("userQuestions"))
+        if inter.tag() == TAG_UNDEF {
+            throw_plain_error("Error", "no user-questions channel is available to review the plan; ask the user to switch the session mode instead")
+        }
+        var o1 = JsVal.of_object(); o1.set_str("label", JsVal.of_str(APPROVE_LABEL)); o1.set_str("description", JsVal.of_str("Leave plan mode; the plan is carried out from the next step."))
+        var o2 = JsVal.of_object(); o2.set_str("label", JsVal.of_str(KEEP_PLANNING_LABEL)); o2.set_str("description", JsVal.of_str("Stay in plan mode; feedback goes back to the model."))
+        var opts = JsVal.of_array(); opts.arr_push(o1); opts.arr_push(o2)
+        var intent = JsVal.of_object(); intent.set_str("kind", JsVal.of_str("plan-review")); intent.set_str("approve", JsVal.of_str(APPROVE_LABEL)); intent.set_str("callId", pm_gp(exec.share(), "callId"))
+        var q = JsVal.of_object()
+        q.set_str("id", JsVal.of_str(REVIEW_ID))
+        q.set_str("header", JsVal.of_str("Plan review"))
+        q.set_str("question", JsVal.of_str("Approve this plan and leave plan mode?"))
+        q.set_str("detail", JsVal.of_str(plan))
+        q.set_str("options", opts)
+        q.set_str("intent", intent)
+        var qs = JsVal.of_array(); qs.arr_push(q)
+        var ask_req = JsVal.of_object(); ask_req.set_str("questions", qs); ask_req.set_str("agent", agent.share()); ask_req.set_str("signal", pm_gp(exec.share(), "signal"))
+        var ap = pm_call_1(pm_gp(inter.share(), "ask"), inter, ask_req)
+        var ast = JsVal.of_object(); ast.set_str("self", self_obj); ast.set_str("life", life); ast.set_str("agent", agent); ast.set_str("exec", exec)
+        return promise_then(ap, pm_mk_cb("ask_ok", ast.share()), pm_mk_cb("ask_err", ast))
+    }
+    if op == "ask_err" {
+        var cause = pm_arg(args, 0)
+        if pm_is_user_question_error(cause.share()) {
+            var code = pm_gp(cause.share(), "code")
+            if code.tag() == TAG_STR && code.as_str() == "ASK_CANCELLED" {
+                var exec = pm_gp(st, "exec")
+                var _c = pm_call_0(pm_gp(exec.share(), "concludeTurn"), exec)
+                var res = JsVal.of_object(); res.set_str("approved", JsVal.of_bool(false))
+                return res
+            }
+        }
+        throw_js_val(cause)
+        return JsVal.of_undefined()
+    }
+    if op == "ask_ok" {
+        var answer = pm_arg(args, 0)
+        var life = pm_gp(st.share(), "life")
+        if pm_gp(life, "disposed").as_bool() {
+            throw_plain_error("Error", "the plan-mode service was reloaded while the plan was under review; present the plan again")
+        }
+        var answers = pm_gp(answer, "answers")
+        var match_count = 0
+        var matched = JsVal.of_undefined()
+        if pm_is_arr(answers.share()) {
+            var i = 0
+            while i < answers.arr_len() {
+                var entry = answers.arr_get(i)
+                var eid = pm_gp(entry.share(), "id")
+                if eid.tag() == TAG_STR && eid.as_str() == REVIEW_ID {
+                    match_count = match_count + 1
+                    matched = entry
+                }
+                i = i + 1
+            }
+        }
+        var ok_approve = false
+        var feedback = ""
+        if match_count == 1 && matched.tag() == TAG_OBJECT {
+            var sel = pm_gp(matched.share(), "selected")
+            var cust = pm_gp(matched, "custom")
+            if cust.tag() == TAG_STR { feedback = cust.as_str() }
+            if pm_is_arr(sel.share()) && sel.arr_len() == 1 && cust.tag() == TAG_UNDEF {
+                var s0 = sel.arr_get(0)
+                if s0.tag() == TAG_STR && s0.as_str() == APPROVE_LABEL {
+                    ok_approve = true
+                }
+            }
+        }
+        if !ok_approve {
+            if feedback.len() == 0 {
+                throw_plain_error("Error", "The user chose to keep planning; revise the plan and present it again.")
+            }
+            throw_plain_error("Error", "The user chose to keep planning; their feedback: " + feedback)
+        }
+        var self_obj = pm_gp(st.share(), "self")
+        var agent = pm_gp(st, "agent")
+        pm_pending_set(self_obj, pm_gp(agent, "session"), false, false)
+        var res = JsVal.of_object(); res.set_str("approved", JsVal.of_bool(true))
+        return res
+    }
+    return JsVal.of_undefined()
+}
+
+type PmCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pm_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PmCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Projection of logged plan selections and committed mode (`planProjectionDefinition`).
+pub fn plan_projection_definition() JsVal {
+    var ss = JsVal.of_object()
+    ss.set_str("parse", pm_mk_cb("state_parse", JsVal.of_undefined()))
+    ss.set_str("safeParse", pm_mk_cb("state_safe_parse", JsVal.of_undefined()))
+
+    var vs = JsVal.of_object()
+    vs.set_str("parse", pm_mk_cb("view_parse", JsVal.of_undefined()))
+    vs.set_str("safeParse", pm_mk_cb("view_safe_parse", JsVal.of_undefined()))
+
+    var wire = JsVal.of_object()
+    wire.set_str("viewSchema", vs)
+    wire.set_str("view", pm_mk_cb("proj_view", JsVal.of_undefined()))
+
+    var def = JsVal.of_object()
+    def.set_str("key", JsVal.of_str("plan"))
+    def.set_str("stateVersion", JsVal.of_int(4))
+    def.set_str("stateSchema", ss)
+    def.set_str("init", pm_mk_cb("proj_init", JsVal.of_undefined()))
+    def.set_str("apply", pm_mk_cb("proj_apply", JsVal.of_undefined()))
+    def.set_str("wire", wire)
+    return def
+}
+
+/// Prototype for `PlanModeController`.
+pub fn js_plan_mode_proto() JsVal {
+    if _pm_proto_box.len() == 0 {
+        var p = JsVal.of_object()
+        p.set_str("get", pm_mk_cb("svc_get", JsVal.of_undefined()))
+        p.set_str("set", pm_mk_cb("svc_set", JsVal.of_undefined()))
+        var _si = p.set_prop(JsKey.sym(sym_init()), pm_mk_cb("svc_init", JsVal.of_undefined()))
+        _pm_proto_box.push(p)
+    }
+    return _pm_proto_box.get(0).share()
+}
+
+/// Constructor for `PlanModeController`.
+pub fn js_plan_mode_ctor() JsVal {
+    if _pm_ctor_box.len() == 0 {
+        var inj = JsVal.of_array()
+        inj.arr_push(JsVal.of_str("tools"))
+        inj.arr_push(JsVal.of_str("systemPrompt"))
+        inj.arr_push(JsVal.of_str("sessionProjections"))
+        inj.arr_push(JsVal.of_str("agents"))
+        var ctor = register_js_function(
+            "PlanModeController",
+            2,
+            true,
+            js_plan_mode_proto(),
+            PmCb { op: "svc_ctor", st: JsVal.of_undefined() },
+        )
+        ctor.set_str("inject", inj)
+        _pm_ctor_box.push(ctor)
+    }
+    return _pm_ctor_box.get(0).share()
+}
+
+/// Logged per-agent plan mode controller (`PlanModeController` / `ctx.planMode`).
+pub type PlanModeController {
+    pub js_val JsVal
+
+    static fn create(ctx Context, config JsVal) PlanModeController {
+        var resolved = resolve_config(config)
+        var inst = Service.new(ctx, "planMode").js_val
+        inst.set_proto(js_plan_mode_proto())
+        inst.set_str("_section", pm_gp(resolved, "section"))
+        inst.set_str("_pendKeys", JsVal.of_array())
+        inst.set_str("_pendVals", JsVal.of_array())
+        return PlanModeController { js_val: inst }
+    }
+
+    static fn ctor_js() JsVal {
+        return js_plan_mode_ctor()
+    }
+}
