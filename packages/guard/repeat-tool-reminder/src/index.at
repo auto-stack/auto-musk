@@ -1,0 +1,595 @@
+// Pure Auto port of `@deepseek-ai/dsh-repeat-tool-reminder`
+// (`packages/guard/repeat-tool-reminder/src/index.ts`, blob 97a6766888f85541fb800d8b2476095398aaa6fa)
+// @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use schemastery.index.schema_array
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use dsh_output_retention.index.or_decode_utf8
+use dsh_llm.index.create_user_message
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Cordis plugin name used by loader diagnostics.
+pub const name Str = "repeat-tool-reminder"
+
+/// Plugin configuration carrier mirroring `Config`.
+pub type Config {
+    pub raw JsVal
+}
+
+/// Build the schemastery loader schema matching `export const Config: z<Config>`.
+pub fn config_schema() JsVal {
+    var def_th = JsVal.of_array()
+    def_th.arr_push(JsVal.of_int(3))
+    def_th.arr_push(JsVal.of_int(5))
+    def_th.arr_push(JsVal.of_int(8))
+
+    var dict = JsVal.of_object()
+    dict.set_str("thresholds", schema_array(schema_number().raw).default_val(def_th).raw)
+    dict.set_str("include", schema_array(schema_string().raw).default_val(JsVal.of_array()).raw)
+    dict.set_str("exclude", schema_array(schema_string().raw).default_val(JsVal.of_array()).raw)
+    dict.set_str("argumentsPreviewChars", schema_number().default_val(JsVal.of_int(500)).raw)
+    return schema_object(dict).raw
+}
+
+fn rr_gentle_reminder() Str {
+    return "You are repeating the exact same tool call with identical arguments. Carefully analyze the previous result before calling again: if the task is not complete, try a different approach or different arguments instead of repeating the call."
+}
+
+fn rr_detailed_reminder(tool_name Str, count int, canonical_args Str) Str {
+    return "Repeated tool call detected:\n- tool: " + tool_name + "\n- consecutive_calls: " + count.to(Str) + "\n- arguments: " + canonical_args + "\nThe repeated calls are not making progress. Do not call this tool with these exact arguments again. Inspect the latest result and choose a different action, different arguments, or finish the task if enough evidence has been gathered."
+}
+
+fn rr_em_dash() Str {
+    var bs = List<int>.new(); bs.push(0xe2); bs.push(0x80); bs.push(0x94)
+    return or_decode_utf8(bs)
+}
+
+fn rr_ellipsis() Str {
+    var bs = List<int>.new(); bs.push(0xe2); bs.push(0x80); bs.push(0xa6)
+    return or_decode_utf8(bs)
+}
+
+fn rr_times() Str {
+    var bs = List<int>.new(); bs.push(0xc3); bs.push(0x97)
+    return or_decode_utf8(bs)
+}
+
+fn rr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rr_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn rr_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn rr_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn rr_throw(msg Str) void {
+    throw_js_val(new_error_with_stack(msg.clone(), "Error: " + msg))
+}
+
+fn rr_is_int_value(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT { return true }
+    if t == 11 { return true }
+    if t == TAG_FLOAT && v.is_finite_number() {
+        var f = v.as_f64()
+        if f < -9007199254740991.0d || f > 9007199254740991.0d { return false }
+        var neg = f < 0.0d
+        var rem = f
+        if neg { rem = 0.0d - f }
+        if rem >= 4503599627370496.0d { return true }
+        var chunk = 2251799813685248.0d
+        while chunk >= 2147483648.0d {
+            if rem >= chunk { rem = rem - chunk }
+            chunk = chunk / 2.0d
+        }
+        if rem > 2147483647.0d { return false }
+        return rem.to(int).to(f64) == rem
+    }
+    return false
+}
+
+fn rr_to_int(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int() }
+    if t == 11 { return 0 }
+    if t == TAG_FLOAT { return v.as_f64().to(int) }
+    return 0
+}
+
+fn rr_num_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == 11 { return "0" }
+    if t == TAG_FLOAT { return v.as_f64().to(Str) }
+    if t == TAG_STR { return v.as_str() }
+    return "NaN"
+}
+
+fn rr_push_utf8(bytes List<int>, cp int) void {
+    if cp <= 0x7f { bytes.push(cp); return }
+    if cp <= 0x7ff {
+        bytes.push(0xc0 | (cp / 64))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    if cp <= 0xffff {
+        bytes.push(0xe0 | (cp / 4096))
+        bytes.push(0x80 | ((cp / 64) & 0x3f))
+        bytes.push(0x80 | (cp & 0x3f))
+        return
+    }
+    bytes.push(0xf0 | (cp / 262144))
+    bytes.push(0x80 | ((cp / 4096) & 0x3f))
+    bytes.push(0x80 | ((cp / 64) & 0x3f))
+    bytes.push(0x80 | (cp & 0x3f))
+}
+
+fn rr_utf16_slice(u List<int>, a int, b int) Str {
+    if a >= b { return "" }
+    var bs = List<int>.new()
+    var i = a
+    while i < b {
+        var c = u.get(i)
+        if c >= 0xd800 && c <= 0xdbff && i + 1 < b {
+            var lo = u.get(i + 1)
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                rr_push_utf8(bs, 0x10000 + ((c - 0xd800) * 1024) + (lo - 0xdc00))
+                i = i + 2
+                continue
+            }
+        }
+        if c >= 0xd800 && c <= 0xdfff { rr_push_utf8(bs, 0xfffd) }
+        else { rr_push_utf8(bs, c) }
+        i = i + 1
+    }
+    return or_decode_utf8(bs)
+}
+
+fn rr_cmp_utf16(a Str, b Str) int {
+    var au = str_to_utf16(a)
+    var bu = str_to_utf16(b)
+    var m = au.len()
+    if bu.len() < m { m = bu.len() }
+    var i = 0
+    while i < m {
+        if au.get(i) != bu.get(i) {
+            if au.get(i) < bu.get(i) { return -1 }
+            return 1
+        }
+        i = i + 1
+    }
+    if au.len() < bu.len() { return -1 }
+    if au.len() > bu.len() { return 1 }
+    return 0
+}
+
+fn rr_sort_strs(keys List<Str>) List<Str> {
+    var n = keys.len()
+    var i = 1
+    while i < n {
+        var cur = keys.get(i).clone()
+        var j = i - 1
+        while j >= 0 && rr_cmp_utf16(keys.get(j).clone(), cur.clone()) > 0 {
+            var prev = keys.get(j).clone()
+            keys.set(j + 1, prev.move)
+            j = j - 1
+        }
+        keys.set(j + 1, cur.move)
+        i = i + 1
+    }
+    return keys
+}
+
+fn rr_sort_json_value(v JsVal) JsVal {
+    var t = v.tag()
+    if t == TAG_ARRAY {
+        var out = JsVal.of_array()
+        var i = 0
+        while i < v.arr_len() {
+            out.arr_push(rr_sort_json_value(v.arr_get(i)))
+            i = i + 1
+        }
+        return out
+    }
+    if t == TAG_OBJECT {
+        var keys = rr_sort_strs(v.own_enumerable_string_keys())
+        var sorted = JsVal.of_object()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            sorted.set_str(k.clone(), rr_sort_json_value(rr_gp(v.share(), k)))
+            i = i + 1
+        }
+        return sorted
+    }
+    return v
+}
+
+fn rr_canonicalize(args_val JsVal) Str {
+    return js_json_stringify(rr_sort_json_value(args_val))
+}
+
+// Match anchored `*`-wildcard pattern where `*` matches any non-line-terminator run (matching JS `/^...$/`).
+fn rr_wildcard_match(pattern Str, text Str) bool {
+    var pu = str_to_utf16(pattern)
+    var tu = str_to_utf16(text)
+    var pi = 0
+    var ti = 0
+    var star_pi = -1
+    var star_ti = 0
+    while ti < tu.len() {
+        var tc = tu.get(ti)
+        if pi < pu.len() && pu.get(pi) == 0x2a {
+            star_pi = pi
+            star_ti = ti
+            pi = pi + 1
+        } else if pi < pu.len() && pu.get(pi) == tc {
+            pi = pi + 1
+            ti = ti + 1
+        } else if star_pi >= 0 {
+            var sc = tu.get(star_ti)
+            if sc == 0x0a || sc == 0x0d || sc == 0x2028 || sc == 0x2029 {
+                return false
+            }
+            star_ti = star_ti + 1
+            ti = star_ti
+            pi = star_pi + 1
+        } else {
+            return false
+        }
+    }
+    while pi < pu.len() && pu.get(pi) == 0x2a {
+        pi = pi + 1
+    }
+    return pi == pu.len()
+}
+
+fn rr_preview_arguments(canonical Str, cap int) Str {
+    var u = str_to_utf16(canonical.clone())
+    if u.len() <= cap { return canonical }
+    var omitted = u.len() - cap
+    return rr_utf16_slice(u, 0, cap) + rr_ellipsis() + " (+" + omitted.to(Str) + " more chars)"
+}
+
+fn rr_validate_thresholds(vals JsVal) List<int> {
+    var out = List<int>.new()
+    if vals.tag() != TAG_ARRAY || vals.arr_len() == 0 {
+        rr_throw("repeat-tool-reminder: `thresholds` must not be empty")
+        return out
+    }
+    var n = vals.arr_len()
+    var i = 0
+    while i < n {
+        var item = vals.arr_get(i)
+        var ok_int = rr_is_int_value(item.share())
+        var iv = rr_to_int(item.share())
+        if !ok_int || iv < 2 {
+            rr_throw("repeat-tool-reminder: invalid threshold " + rr_num_str(item) + " " + rr_em_dash() + " every threshold must be an integer >= 2")
+            return out
+        }
+        var d = 0
+        while d < out.len() {
+            if out.get(d) == iv {
+                rr_throw("repeat-tool-reminder: `thresholds` must not contain duplicates")
+                return out
+            }
+            d = d + 1
+        }
+        out.push(iv)
+        i = i + 1
+    }
+    var k = 1
+    while k < out.len() {
+        var cur = out.get(k)
+        var j = k - 1
+        while j >= 0 && out.get(j) > cur {
+            out.set(j + 1, out.get(j))
+            j = j - 1
+        }
+        out.set(j + 1, cur)
+        k = k + 1
+    }
+    return out
+}
+
+fn rr_list_has_int(arr JsVal, target int) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        if arr.arr_get(i).as_int() == target { return true }
+        i = i + 1
+    }
+    return false
+}
+
+fn rr_tracked(st JsVal, tool_name Str) bool {
+    var inc = rr_gp(st.share(), "include")
+    if inc.arr_len() > 0 {
+        var matched = false
+        var i = 0
+        while i < inc.arr_len() {
+            if rr_wildcard_match(inc.arr_get(i).as_str(), tool_name.clone()) {
+                matched = true
+                break
+            }
+            i = i + 1
+        }
+        if !matched { return false }
+    }
+    var exc = rr_gp(st, "exclude")
+    var j = 0
+    while j < exc.arr_len() {
+        if rr_wildcard_match(exc.arr_get(j).as_str(), tool_name.clone()) {
+            return false
+        }
+        j = j + 1
+    }
+    return true
+}
+
+fn rr_chain_find(chains JsVal, agent JsVal) int {
+    var i = 0
+    while i < chains.arr_len() {
+        var entry = chains.arr_get(i)
+        if rr_gp(entry, "agent").same_ref(agent.share()) { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn rr_chain_delete(chains JsVal, agent JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < chains.arr_len() {
+        var entry = chains.arr_get(i)
+        var same = rr_gp(entry.share(), "agent").same_ref(agent.share())
+        if !same {
+            out.arr_push(entry)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn rr_observe(st JsVal, exec JsVal) JsVal {
+    var agent = rr_gp(exec.share(), "agent")
+    if is_nullable(agent.share()) { return JsVal.of_undefined() }
+    var tool_name_v = rr_gp(exec.share(), "name")
+    var tool_name = ""
+    if tool_name_v.tag() == TAG_STR { tool_name = tool_name_v.as_str() }
+    if !rr_tracked(st.share(), tool_name.clone()) { return JsVal.of_undefined() }
+    var canonical = rr_canonicalize(rr_gp(exec, "arguments"))
+    var pair = JsVal.of_array()
+    pair.arr_push(JsVal.of_str(tool_name.clone()))
+    pair.arr_push(JsVal.of_str(canonical.clone()))
+    var key = js_json_stringify(pair)
+
+    var chains = rr_gp(st.share(), "chains")
+    var idx = rr_chain_find(chains.share(), agent.share())
+    var count = 1
+    if idx >= 0 {
+        var prev = chains.arr_get(idx)
+        if rr_gp(prev.share(), "key").as_str() == key {
+            count = rr_gp(prev, "count").as_int() + 1
+        }
+        var updated = JsVal.of_object()
+        updated.set_str("agent", agent)
+        updated.set_str("key", JsVal.of_str(key))
+        updated.set_str("count", JsVal.of_int(count))
+        var next_chains = JsVal.of_array()
+        var ci = 0
+        while ci < chains.arr_len() {
+            if ci == idx { next_chains.arr_push(updated.share()) }
+            else { next_chains.arr_push(chains.arr_get(ci)) }
+            ci = ci + 1
+        }
+        st.set_str("chains", next_chains)
+    } else {
+        var entry = JsVal.of_object()
+        entry.set_str("agent", agent)
+        entry.set_str("key", JsVal.of_str(key))
+        entry.set_str("count", JsVal.of_int(count))
+        chains.arr_push(entry)
+    }
+
+    var thresholds = rr_gp(st.share(), "thresholds")
+    if !rr_list_has_int(thresholds.share(), count) { return JsVal.of_undefined() }
+    var first_th = thresholds.arr_get(0).as_int()
+    var preview_cap = rr_gp(st, "argumentsPreviewChars").as_int()
+    var text = rr_gentle_reminder()
+    if count != first_th {
+        text = rr_detailed_reminder(tool_name.clone(), count, rr_preview_arguments(canonical, preview_cap))
+    }
+
+    var blk = JsVal.of_object()
+    blk.set_str("type", JsVal.of_str("text"))
+    blk.set_str("text", JsVal.of_str(text))
+    var content = JsVal.of_array()
+    content.arr_push(blk)
+
+    var src = JsVal.of_object()
+    src.set_str("kind", JsVal.of_str("repeat-tool-reminder"))
+    src.set_str("form", JsVal.of_str("notice"))
+    src.set_str("summary", JsVal.of_str(tool_name + " " + rr_times() + " " + count.to(Str)))
+
+    var msg_in = JsVal.of_object()
+    msg_in.set_str("content", content)
+    msg_in.set_str("source", src)
+    return create_user_message(msg_in)
+}
+
+fn rr_prepend_context(ours JsVal, theirs JsVal) JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(ours)
+    if theirs.tag() == TAG_ARRAY {
+        var i = 0
+        while i < theirs.arr_len() {
+            out.arr_push(theirs.arr_get(i))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn rr_copy_with_contexts(downstream JsVal, contexts JsVal) JsVal {
+    var out = JsVal.of_object()
+    if downstream.tag() == TAG_OBJECT {
+        var keys = downstream.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            out.set_str(k.clone(), rr_gp(downstream.share(), k))
+            i = i + 1
+        }
+    }
+    out.set_str("additionalContexts", contexts)
+    return out
+}
+
+fn rr_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "on_post_execute" {
+        var exec = rr_arg(args, 0)
+        var next_fn = rr_arg(args, 2)
+        var reminder = rr_observe(st, exec)
+        var downstream_p = promise_resolve(rr_call_0(next_fn, JsVal.of_undefined()))
+        var pst = JsVal.of_object()
+        pst.set_str("reminder", reminder)
+        return promise_then(downstream_p, rr_mk_cb("after_post", pst), JsVal.of_undefined())
+    }
+    if op == "after_post" {
+        var downstream = rr_arg(args, 0)
+        var reminder = rr_gp(st, "reminder")
+        if is_nullable(reminder.share()) { return downstream }
+        var existing = rr_gp(downstream.share(), "additionalContexts")
+        return rr_copy_with_contexts(downstream, rr_prepend_context(reminder, existing))
+    }
+    if op == "on_pre_step" {
+        var payload = rr_arg(args, 0)
+        var next_fn = rr_arg(args, 1)
+        var messages = rr_gp(payload.share(), "messages")
+        var has_user = false
+        if messages.tag() == TAG_ARRAY {
+            var i = 0
+            while i < messages.arr_len() {
+                var m = messages.arr_get(i)
+                var sk = rr_gp(rr_gp(m, "source"), "kind")
+                if sk.tag() == TAG_STR && sk.as_str() == "user" {
+                    has_user = true
+                    break
+                }
+                i = i + 1
+            }
+        }
+        if has_user {
+            var agent = rr_gp(payload, "agent")
+            if !is_nullable(agent.share()) {
+                var next_chains = rr_chain_delete(rr_gp(st.share(), "chains"), agent)
+                st.set_str("chains", next_chains)
+            }
+        }
+        return rr_call_0(next_fn, JsVal.of_undefined())
+    }
+    return JsVal.of_undefined()
+}
+
+type RrCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return rr_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RrCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn rr_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), RrCb { op: op, st: st })
+}
+
+fn rr_read_str_array(cfg JsVal, key Str) JsVal {
+    var out = JsVal.of_array()
+    var v = rr_gp(cfg, key)
+    if v.tag() == TAG_ARRAY {
+        var i = 0
+        while i < v.arr_len() {
+            out.arr_push(v.arr_get(i))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/// Install the repeat-tool-reminder listeners on `ctx` after validating `config` fail-loud.
+pub fn apply(ctx_js JsVal, config JsVal) void {
+    var raw_th = rr_gp(config.share(), "thresholds")
+    if raw_th.tag() == TAG_UNDEF {
+        raw_th = JsVal.of_array()
+        raw_th.arr_push(JsVal.of_int(3))
+        raw_th.arr_push(JsVal.of_int(5))
+        raw_th.arr_push(JsVal.of_int(8))
+    }
+    var sorted_th = rr_validate_thresholds(raw_th)
+    var th_arr = JsVal.of_array()
+    var ti = 0
+    while ti < sorted_th.len() {
+        th_arr.arr_push(JsVal.of_int(sorted_th.get(ti)))
+        ti = ti + 1
+    }
+
+    var raw_cap = rr_gp(config.share(), "argumentsPreviewChars")
+    var cap_val = JsVal.of_int(500)
+    if raw_cap.tag() != TAG_UNDEF { cap_val = raw_cap }
+    var cap_ok = rr_is_int_value(cap_val.share())
+    var cap_int = rr_to_int(cap_val.share())
+    if !cap_ok || cap_int < 1 {
+        rr_throw("repeat-tool-reminder: invalid argumentsPreviewChars " + rr_num_str(cap_val) + " " + rr_em_dash() + " must be an integer >= 1")
+        return
+    }
+
+    var st = JsVal.of_object()
+    st.set_str("thresholds", th_arr)
+    st.set_str("include", rr_read_str_array(config.share(), "include"))
+    st.set_str("exclude", rr_read_str_array(config, "exclude"))
+    st.set_str("argumentsPreviewChars", JsVal.of_int(cap_int))
+    st.set_str("chains", JsVal.of_array())
+
+    var on_fn = rr_gp(ctx_js.share(), "on")
+    var _l1 = rr_call_2(on_fn.share(), ctx_js.share(), JsVal.of_str("tools/post-execute"), rr_mk_cb("on_post_execute", st.share()))
+    var _l2 = rr_call_2(on_fn, ctx_js, JsVal.of_str("agent/pre-step"), rr_mk_cb("on_pre_step", st))
+}

@@ -1,0 +1,281 @@
+// Auto behavioral spec for PLAN-156 (`@deepseek-ai/dsh-repeat-tool-reminder`, 1/1 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_repeat_tool_reminder.index.apply
+use dsh_repeat_tool_reminder.index.name
+
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_4(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move); a.push(a2.move); a.push(a3.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move); a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn strip_msgs(arr JsVal) JsVal {
+    if arr.tag() != 5 && arr.tag() != 9 { return JsVal.of_undefined() }
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        var m = arr.arr_get(i)
+        var s = JsVal.of_object()
+        s.set_str("role", gp(m.share(), "role"))
+        s.set_str("content", gp(m.share(), "content"))
+        s.set_str("source", gp(m, "source"))
+        out.arr_push(s)
+        i = i + 1
+    }
+    return out
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "ret_decision" {
+        return promise_resolve(st)
+    }
+    if op == "ret_continue" {
+        var c = JsVal.of_object(); c.set_str("kind", JsVal.of_str("continue"))
+        return promise_resolve(c)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn run_post(ctx JsVal, agent JsVal, tool_name Str, args_val JsVal, base_dec JsVal) JsVal {
+    var exec = JsVal.of_object()
+    exec.set_str("callId", JsVal.of_str("c1"))
+    exec.set_str("name", JsVal.of_str(tool_name))
+    exec.set_str("arguments", args_val)
+    exec.set_str("agent", agent)
+    var res = JsVal.of_object(); res.set_str("content", JsVal.of_array()); res.set_str("isError", JsVal.of_bool(false))
+    var wf = gp(ctx.share(), "waterfall")
+    return gp(await_box(call_4(wf, ctx, JsVal.of_str("tools/post-execute"), exec, res, mk_cb("ret_decision", base_dec))), "val")
+}
+
+fn run_pre_step(ctx JsVal, agent JsVal, kind Str) void {
+    var src = JsVal.of_object(); src.set_str("kind", JsVal.of_str(kind))
+    var m = JsVal.of_object(); m.set_str("source", src)
+    var msgs = JsVal.of_array(); msgs.arr_push(m)
+    var payload = JsVal.of_object(); payload.set_str("agent", agent); payload.set_str("messages", msgs)
+    var wf = gp(ctx.share(), "waterfall")
+    var _r = await_box(call_3(wf, ctx, JsVal.of_str("agent/pre-step"), payload, mk_cb("ret_continue", JsVal.of_undefined())))
+}
+
+fn case_1() void {
+    var cid = "case_1_escalation_and_canonical_keys"
+    var ctx = Context.new().js_val
+    var th = JsVal.of_array(); th.arr_push(JsVal.of_int(4)); th.arr_push(JsVal.of_int(2))
+    var cfg = JsVal.of_object()
+    cfg.set_str("thresholds", th)
+    cfg.set_str("include", JsVal.of_array())
+    cfg.set_str("exclude", JsVal.of_array())
+    cfg.set_str("argumentsPreviewChars", JsVal.of_int(20))
+    apply(ctx.share(), cfg)
+
+    var agent = JsVal.of_object()
+    var a_ba = JsVal.of_object(); a_ba.set_str("b", JsVal.of_int(2)); a_ba.set_str("a", JsVal.of_int(1))
+    var acc1 = JsVal.of_object(); acc1.set_str("action", JsVal.of_str("accept"))
+    var d1 = run_post(ctx.share(), agent.share(), "read", a_ba.share(), acc1)
+
+    var a_ab = JsVal.of_object(); a_ab.set_str("a", JsVal.of_int(1)); a_ab.set_str("b", JsVal.of_int(2))
+    var d_blk_t = JsVal.of_object(); d_blk_t.set_str("type", JsVal.of_str("text")); d_blk_t.set_str("text", JsVal.of_str("downstream"))
+    var d_blk_c = JsVal.of_array(); d_blk_c.arr_push(d_blk_t)
+    var d_blk_s = JsVal.of_object(); d_blk_s.set_str("kind", JsVal.of_str("other"))
+    var d_blk_m = JsVal.of_object(); d_blk_m.set_str("role", JsVal.of_str("user")); d_blk_m.set_str("content", d_blk_c); d_blk_m.set_str("source", d_blk_s)
+    var d_ctxs = JsVal.of_array(); d_ctxs.arr_push(d_blk_m)
+    var blk2 = JsVal.of_object(); blk2.set_str("action", JsVal.of_str("block")); blk2.set_str("additionalContexts", d_ctxs)
+    var d2 = run_post(ctx.share(), agent.share(), "read", a_ab.share(), blk2)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(name))
+    f1.set_str("d1HasCtx", JsVal.of_bool(d1.has_own(JsKey.str("additionalContexts"))))
+    f1.set_str("d2Action", gp(d2.share(), "action"))
+    f1.set_str("d2Ctxs", strip_msgs(gp(d2, "additionalContexts")))
+    emit_trace(cid, 1, "gentle_reminder_canonical", f1)
+
+    var acc3 = JsVal.of_object(); acc3.set_str("action", JsVal.of_str("accept"))
+    var _d3 = run_post(ctx.share(), agent.share(), "read", a_ab, acc3)
+    var acc4 = JsVal.of_object(); acc4.set_str("action", JsVal.of_str("accept"))
+    var d4 = run_post(ctx, agent, "read", a_ba, acc4)
+    var f2 = JsVal.of_object()
+    f2.set_str("d4Ctx", strip_msgs(gp(d4, "additionalContexts")))
+    emit_trace(cid, 2, "detailed_reminder_truncated", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_filters_isolation_and_reset"
+    var ctx = Context.new().js_val
+    var th = JsVal.of_array(); th.arr_push(JsVal.of_int(2))
+    var inc = JsVal.of_array(); inc.arr_push(JsVal.of_str("fs_*")); inc.arr_push(JsVal.of_str("bash"))
+    var exc = JsVal.of_array(); exc.arr_push(JsVal.of_str("fs_stat"))
+    var cfg = JsVal.of_object()
+    cfg.set_str("thresholds", th)
+    cfg.set_str("include", inc)
+    cfg.set_str("exclude", exc)
+    cfg.set_str("argumentsPreviewChars", JsVal.of_int(500))
+    apply(ctx.share(), cfg)
+
+    var a1 = JsVal.of_object()
+    var a2 = JsVal.of_object()
+    var px = JsVal.of_object(); px.set_str("p", JsVal.of_str("x"))
+    var py = JsVal.of_object(); py.set_str("p", JsVal.of_str("y"))
+    var pz = JsVal.of_object(); pz.set_str("p", JsVal.of_str("z"))
+    var acc = JsVal.of_object(); acc.set_str("action", JsVal.of_str("accept"))
+
+    var _u = run_post(ctx.share(), JsVal.of_undefined(), "fs_read", px.share(), acc.share())
+    var _r1 = run_post(ctx.share(), a1.share(), "fs_read", px.share(), acc.share())
+    var _rs = run_post(ctx.share(), a1.share(), "fs_stat", py, acc.share())
+    var _ro = run_post(ctx.share(), a1.share(), "other", pz, acc.share())
+    var hit1 = run_post(ctx.share(), a1.share(), "fs_read", px.share(), acc.share())
+    var iso2 = run_post(ctx.share(), a2, "fs_read", px, acc.share())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("hit1Triggered", JsVal.of_bool(hit1.has_own(JsKey.str("additionalContexts"))))
+    f1.set_str("iso2Triggered", JsVal.of_bool(iso2.has_own(JsKey.str("additionalContexts"))))
+    emit_trace(cid, 1, "transparent_filters_and_agent_isolation", f1)
+
+    var ls = JsVal.of_object(); ls.set_str("cmd", JsVal.of_str("ls"))
+    run_pre_step(ctx.share(), a1.share(), "repeat-tool-reminder")
+    var _b1 = run_post(ctx.share(), a1.share(), "bash", ls.share(), acc.share())
+    run_pre_step(ctx.share(), a1.share(), "user")
+    var after_reset = run_post(ctx.share(), a1.share(), "bash", ls.share(), acc.share())
+    var hit_after = run_post(ctx, a1, "bash", ls, acc)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("afterResetTriggered", JsVal.of_bool(after_reset.has_own(JsKey.str("additionalContexts"))))
+    f2.set_str("hitAfterTriggered", JsVal.of_bool(hit_after.has_own(JsKey.str("additionalContexts"))))
+    emit_trace(cid, 2, "user_pre_step_resets_chain", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn try_load(cfg JsVal) Str {
+    var ctx = Context.new().js_val
+    var failed = false
+    var msg = "OK"
+    try {
+        apply(ctx, cfg)
+    } catch m {
+        failed = true
+        msg = gp(take_thrown_val(m), "message").as_str()
+    }
+    if failed { return msg }
+    return "OK"
+}
+
+fn mk_cfg(th JsVal, cap JsVal) JsVal {
+    var cfg = JsVal.of_object()
+    cfg.set_str("thresholds", th)
+    cfg.set_str("include", JsVal.of_array())
+    cfg.set_str("exclude", JsVal.of_array())
+    cfg.set_str("argumentsPreviewChars", cap)
+    return cfg
+}
+
+fn case_3() void {
+    var cid = "case_3_config_validation_fail_loud"
+    var th_low = JsVal.of_array(); th_low.arr_push(JsVal.of_int(1))
+    var th_dup = JsVal.of_array(); th_dup.arr_push(JsVal.of_int(3)); th_dup.arr_push(JsVal.of_int(3))
+    var th_ok = JsVal.of_array(); th_ok.arr_push(JsVal.of_int(3))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("empty", JsVal.of_str(try_load(mk_cfg(JsVal.of_array(), JsVal.of_int(500)))))
+    f1.set_str("tooLow", JsVal.of_str(try_load(mk_cfg(th_low, JsVal.of_int(500)))))
+    f1.set_str("dup", JsVal.of_str(try_load(mk_cfg(th_dup, JsVal.of_int(500)))))
+    emit_trace(cid, 1, "threshold_errors", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("badCap", JsVal.of_str(try_load(mk_cfg(th_ok.share(), JsVal.of_int(0)))))
+    f2.set_str("floatCap", JsVal.of_str(try_load(mk_cfg(th_ok, JsVal.of_float(2.5d)))))
+    emit_trace(cid, 2, "preview_cap_error", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
