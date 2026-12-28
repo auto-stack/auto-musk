@@ -1,6 +1,7 @@
 # PLAN-162 · `@deepseek-ai/dsh-lsp`
 
-> 状态：实施中（`plan-162-dev`） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 状态：已完成并归档（2026-12-28） · 实现提交 `dabe8e6` · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 交付报告：[docs/reports/162-dsh-lsp.md](../reports/162-dsh-lsp.md) · 独立复审：[docs/reviews/162-dsh-lsp.md](../reviews/162-dsh-lsp.md)（`VERDICT: PASS`，0 阻塞 / 4 非阻塞）
 > 上游包：`@deepseek-ai/dsh-lsp`（3/3 源文件：`src/brand.ts`、`src/types.ts`、`src/index.ts`）
 
 ## 范围
