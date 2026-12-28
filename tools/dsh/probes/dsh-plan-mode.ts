@@ -32,11 +32,16 @@ function captureErr(fn: () => unknown): string | null {
 async function case1(): Promise<void> {
   const cid = 'case_1_config_and_projection_fold'
   const okCfg = resolveConfig({ section: 'Plan carefully.' })
+  const cjkCfg = resolveConfig({ section: '  设计 — Plan  ' })
   const missingErr = captureErr(() => resolveConfig({} as never))
   const blankErr = captureErr(() => resolveConfig({ section: '   \t ' }))
   const unknownErr = captureErr(() => resolveConfig({ section: 'ok', extra: 1 } as never))
 
   const s0 = planProjectionDefinition.init()
+  const sNbsp = planProjectionDefinition.apply(s0, {
+    type: 'command/run',
+    data: { commandId: CommandId('c-nbsp'), name: 'plan', args: '\u00A0off\u3000' },
+  } as never)
   const s1 = planProjectionDefinition.apply(s0, {
     type: 'command/run',
     data: { commandId: CommandId('c1'), name: 'plan', args: '' },
@@ -60,6 +65,7 @@ async function case1(): Promise<void> {
   emit(cid, 1, 'config_validation', {
     exitTool: EXIT_PLAN_MODE,
     okCfg,
+    cjkCfg,
     missingThrew: missingErr !== null && missingErr.includes('string `section`'),
     blankThrew: blankErr !== null && blankErr.includes('non-empty `section`'),
     unknownThrew: unknownErr !== null && unknownErr.includes('unknown key(s) extra'),
@@ -67,6 +73,7 @@ async function case1(): Promise<void> {
   emit(cid, 2, 'projection_fold', {
     key: planProjectionDefinition.key,
     stateVersion: planProjectionDefinition.stateVersion,
+    nbspOffWanted: sNbsp.running?.wanted ?? null,
     v1,
     v2,
     s4,
