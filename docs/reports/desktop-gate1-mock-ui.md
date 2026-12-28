@@ -43,6 +43,20 @@ python -m unittest tests.test_desktop_gate1 -v
 
 ---
 
-## 3. Gate 2 交接边界
+## 3. Gate 1.6（像素级排版、间距、缩进与字体精细对齐）
+
+对照上游 `packages/client/ui-*` CSS（`base.css`、`SidebarRoot.module.css`、`WorkspaceBrowser.module.css`、`ConversationRoot/HeroShell/InputBar.module.css`、`ChatView/MessageItem/TurnProcessNodeView.module.css`、`SettingsRoot/GeneralSection.module.css`）及 5 张真机截图完成进一步精细对齐：
+
+- **字号层级对齐**：welcome hero `26px`、品牌/设置标题 `18px`、设置导航 `16px`、用户气泡 `15px`、输入框与设置行标签 `14px`、导航/工作区/会话/步骤/工具栏/Dock 标签 `13px`、说明/代码/Diff/按钮 `12px`、时间戳与遥测 `11px`、`HARNESS` 徽章 `10px`。
+- **缩进、对齐与间距**：会话行在 `<button>` 内层 `row` 使用 `pl-6 pr-3.5`，与工作区文件夹文字对齐并避开右侧滚动条；主阅读流与 Composer 通过外层 `items-center` 居中（避开 Iced 忽略 `mx-auto` 的行为）；欢迎页标题/徽章、`HARNESS`、`打开配置文件`、单行审批卡与底部遥测栏均采用显式宽度且避免额外 `flex-1` / `whitespace-nowrap` 触发 Iced 裁剪。
+- **验证与截图**：`python -m unittest tests.test_desktop_gate1 -v` **2/2 OK (16.973s)**，零警告；更新截图位于 `D:/autostack/plan-artifacts/desktop-g16/`（`desktop_conversation.png`、`desktop_welcome_new.png`、`desktop_right_dock.png`、`desktop_settings_modal.png`），均已逐张核验无裁剪、无异常换行、配色统一。
+- **记录的两项 `auto-ui` 上游引擎边界（未做 hack 绕过）**：
+  1. `style_obj: { fontFamily: "..." }` 在独立 widget 上支持 `StyleClass::FontFamily`，但在绑定 store 的 widget（`use dsh_store: DshStore`）中会触发 ACE `source.fstr-arg`；因此界面默认字体（`Microsoft YaHei UI` / `PingFang SC` 显式覆盖）待 `auto-ui` 上游修复后再启用，当前采用系统默认无衬线字体，代码/Diff/终端/命令块保留 `font-mono`（Windows 下为 `Consolas`）。
+  2. `font-mono` 在 `style_iced_adapter.rs:158` 会设置 `is_code_mono = true` 并激活深色代码语法高亮（覆盖文本颜色），因此非代码类 UI 徽章（`HARNESS`、`预览版`）与底部遥测栏改用无衬线样式以保持纯正 `#151517` / `#7aaaff` / `#7d828b` 色值，仅代码/Diff/终端/路径/命令横幅保留 `font-mono`。
+  3. 含 `text-[11px]` 的绑定文本统一使用头部标签语法 `text expr { style: "..." }`（避免旧体式 `text { style: "..." text expr }` 忽略字号与截断样式）。
+
+---
+
+## 4. Gate 2 交接边界
 
 后续 R4 完成后，只需在 `dsh_store.at` 中将 `mock_protocol.at` 的数据初始化、发送、审批与文件/Diff 读取替换为 `packages/api/gateway` HTTP/WS 宿主调用，UI 层无需重写。

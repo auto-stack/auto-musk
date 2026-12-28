@@ -67,7 +67,7 @@ def _resolve_ui_tool_bin() -> pathlib.Path | None:
 
 AUTO_BIN = _resolve_auto_bin()
 AUTO_UI_TOOL_BIN = _resolve_ui_tool_bin()
-SHOT_DIR = pathlib.Path(os.environ.get("DSH_DESKTOP_G15_ARTIFACTS", r"D:\autostack\plan-artifacts\desktop-g15"))
+SHOT_DIR = pathlib.Path(os.environ.get("DSH_DESKTOP_G16_ARTIFACTS", r"D:\autostack\plan-artifacts\desktop-g16"))
 
 
 def _free_port() -> int:
