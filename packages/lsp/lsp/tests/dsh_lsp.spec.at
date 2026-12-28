@@ -1,0 +1,288 @@
+// Auto behavioral spec for PLAN-162 (`@deepseek-ai/dsh-lsp`, 3/3 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_lsp.index.Lsp
+use dsh_lsp.index.create_lsp_error
+use dsh_lsp.index.final_extension
+use dsh_lsp.index.lsp_provider_id
+
+const FN_REGULAR int = 0
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() == TAG_UNDEF { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn init_svc(svc JsVal) void {
+    var init_fn = proxy_get(svc.share(), JsKey.sym(sym_init()), svc.share())
+    if init_fn.tag() == TAG_FUNC {
+        var _p = call_0(init_fn, svc)
+        drain_microtasks()
+    }
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "prov_query" {
+        var req = sp_arg(args, 0)
+        var sig = sp_arg(args, 1)
+        gp(st.share(), "seen").arr_push(req)
+        gp(st.share(), "seenHasSignal").arr_push(JsVal.of_bool(sig.tag() != TAG_UNDEF))
+        return promise_resolve(gp(st, "result"))
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn make_provider(id Str, map_obj JsVal, result JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("seen", JsVal.of_array())
+    st.set_str("seenHasSignal", JsVal.of_array())
+    st.set_str("result", result)
+    var p = JsVal.of_object()
+    p.set_str("id", JsVal.of_str(lsp_provider_id(id)))
+    p.set_str("extensionToLanguage", map_obj)
+    p.set_str("seen", gp(st.share(), "seen"))
+    p.set_str("seenHasSignal", gp(st.share(), "seenHasSignal"))
+    p.set_str("query", mk_cb("prov_query", st))
+    return p
+}
+
+fn capture_reg_code(lsp JsVal, prov JsVal) JsVal {
+    try {
+        var _d = call_1(gp(lsp.share(), "registerProvider"), lsp, prov)
+        return JsVal.of_null()
+    } catch m {
+        var err = take_thrown_val(m)
+        var code = gp(err, "code")
+        if code.tag() == TAG_STR {
+            return code
+        }
+        return JsVal.of_str("NON_LSP_ERROR")
+    }
+}
+
+fn capture_query_code(lsp JsVal, req JsVal) JsVal {
+    var box = await_box(call_1(gp(lsp.share(), "query"), lsp, req))
+    if gp(box.share(), "err").as_bool() {
+        var code = gp(gp(box, "reason"), "code")
+        if code.tag() == TAG_STR {
+            return code
+        }
+        return JsVal.of_str("NON_LSP_ERROR")
+    }
+    return JsVal.of_null()
+}
+
+fn make_req(op Str, file_path Str, line int, ch int) JsVal {
+    var pos = JsVal.of_object()
+    pos.set_str("line", JsVal.of_int(line))
+    pos.set_str("character", JsVal.of_int(ch))
+    var req = JsVal.of_object()
+    req.set_str("operation", JsVal.of_str(op))
+    req.set_str("filePath", JsVal.of_str(file_path))
+    req.set_str("position", pos)
+    req.set_str("workspaceRoot", JsVal.of_str("/ws"))
+    return req
+}
+
+fn empty_loc_res() JsVal {
+    var res = JsVal.of_object()
+    res.set_str("kind", JsVal.of_str("locations"))
+    res.set_str("locations", JsVal.of_array())
+    res.set_str("resolvedWorkspaceUri", JsVal.of_str("file:///ws"))
+    return res
+}
+
+fn case_1() void {
+    var cid = "case_1_final_extension_and_error"
+    var f1 = JsVal.of_object()
+    f1.set_str("upperTs", JsVal.of_str(final_extension("src/Foo.TS")))
+    f1.set_str("doubleDot", JsVal.of_str(final_extension("a/b/foo.d.ts")))
+    f1.set_str("winSlash", JsVal.of_str(final_extension("C:\\proj\\Main.CS")))
+    f1.set_str("noExt", JsVal.of_str(final_extension("Makefile")))
+    f1.set_str("dotfile", JsVal.of_str(final_extension(".bashrc")))
+    f1.set_str("dirDot", JsVal.of_str(final_extension("dir.d/file")))
+    emit_trace(cid, 1, "extensions", f1)
+
+    var err = create_lsp_error("boom", "LSP_UNAVAILABLE", JsVal.of_undefined())
+    var f2 = JsVal.of_object()
+    f2.set_str("name", gp(err.share(), "name"))
+    f2.set_str("code", gp(err.share(), "code"))
+    f2.set_str("message", gp(err, "message"))
+    f2.set_str("branded", JsVal.of_str(lsp_provider_id("ts-id")))
+    emit_trace(cid, 2, "error_and_brand", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_registration_validation_and_atomicity"
+    var ctx = Context.new()
+    var lsp = Lsp.create(ctx).js_val
+    init_svc(lsp.share())
+    var loc = empty_loc_res()
+
+    var m_ts = JsVal.of_object(); m_ts.set_str(".ts", JsVal.of_str("typescript"))
+    var m_bad = JsVal.of_object(); m_bad.set_str(".tar.gz", JsVal.of_str("archive"))
+    var m_el = JsVal.of_object(); m_el.set_str(".ts", JsVal.of_str("  "))
+    var m_dup = JsVal.of_object(); m_dup.set_str(".ts", JsVal.of_str("typescript")); m_dup.set_str("TS", JsVal.of_str("ts2"))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("emptyIdCode", capture_reg_code(lsp.share(), make_provider("   ", m_ts.share(), loc.share())))
+    f1.set_str("noExtCode", capture_reg_code(lsp.share(), make_provider("ts", JsVal.of_object(), loc.share())))
+    f1.set_str("badExtCode", capture_reg_code(lsp.share(), make_provider("ts", m_bad, loc.share())))
+    f1.set_str("emptyLangCode", capture_reg_code(lsp.share(), make_provider("ts", m_el, loc.share())))
+    f1.set_str("intraDupCode", capture_reg_code(lsp.share(), make_provider("ts", m_dup, loc.share())))
+    emit_trace(cid, 1, "validation_codes", f1)
+
+    var _d = call_1(gp(lsp.share(), "registerProvider"), lsp.share(), make_provider("ts", m_ts.share(), loc.share()))
+    var m_tsx = JsVal.of_object(); m_tsx.set_str(".tsx", JsVal.of_str("typescriptreact"))
+    var m_oth = JsVal.of_object(); m_oth.set_str(".ts", JsVal.of_str("other-lang"))
+    var m_rb = JsVal.of_object(); m_rb.set_str(".py", JsVal.of_str("python")); m_rb.set_str(".ts", JsVal.of_str("x"))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("dupIdCode", capture_reg_code(lsp.share(), make_provider("ts", m_tsx, loc.share())))
+    f2.set_str("dupExtCode", capture_reg_code(lsp.share(), make_provider("other", m_oth, loc.share())))
+    f2.set_str("atomicConflictCode", capture_reg_code(lsp.share(), make_provider("py-ts", m_rb, loc)))
+    f2.set_str("pyAfterRollbackCode", capture_query_code(lsp, make_req("goToDefinition", "a.py", 0, 0)))
+    emit_trace(cid, 2, "conflict_and_rollback", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_routing_signal_and_dispose"
+    var ctx = Context.new()
+    var lsp = Lsp.create(ctx).js_val
+    init_svc(lsp.share())
+
+    var hv = JsVal.of_object(); hv.set_str("contents", JsVal.of_str("docs"))
+    var hover_res = JsVal.of_object(); hover_res.set_str("kind", JsVal.of_str("hover")); hover_res.set_str("hover", hv)
+    var loc_res = empty_loc_res()
+
+    var m_multi = JsVal.of_object(); m_multi.set_str("TS", JsVal.of_str("typescript")); m_multi.set_str(".tsx", JsVal.of_str("typescriptreact"))
+    var m_py = JsVal.of_object(); m_py.set_str(".py", JsVal.of_str("python"))
+    var ts_prov = make_provider("multi", m_multi, hover_res)
+    var py_prov = make_provider("py", m_py, loc_res.share())
+    var dispose_multi = call_1(gp(lsp.share(), "registerProvider"), lsp.share(), ts_prov.share())
+    var _d2 = call_1(gp(lsp.share(), "registerProvider"), lsp.share(), py_prov.share())
+
+    var py_res = gp(await_box(call_1(gp(lsp.share(), "query"), lsp.share(), make_req("goToDefinition", "src/app.PY", 2, 4))), "val")
+    var sig = JsVal.of_object()
+    var ts_res = gp(await_box(call_2(gp(lsp.share(), "query"), lsp.share(), make_req("hover", "src/index.ts", 1, 3), sig)), "val")
+
+    var _dd = call_0(dispose_multi, JsVal.of_undefined())
+    drain_microtasks()
+
+    var ts_after = capture_query_code(lsp.share(), make_req("hover", "src/index.ts", 1, 3))
+    var tsx_after = capture_query_code(lsp.share(), make_req("hover", "src/app.tsx", 0, 0))
+    var m_ts2 = JsVal.of_object(); m_ts2.set_str(".ts", JsVal.of_str("typescript"))
+    var rereg_code = capture_reg_code(lsp, make_provider("multi", m_ts2, loc_res))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("pyRes", py_res)
+    f1.set_str("tsRes", ts_res)
+    f1.set_str("pySeen", gp(py_prov, "seen"))
+    f1.set_str("tsSeen", gp(ts_prov.share(), "seen"))
+    f1.set_str("tsHasSignal", gp(ts_prov, "seenHasSignal"))
+    emit_trace(cid, 1, "routing_results", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("tsAfterDispose", ts_after)
+    f2.set_str("tsxAfterDispose", tsx_after)
+    f2.set_str("reregisterCode", rereg_code)
+    emit_trace(cid, 2, "dispose_and_reregister", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
