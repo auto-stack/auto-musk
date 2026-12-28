@@ -277,6 +277,14 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | [PLAN-162](../plans/archived/162-dsh-lsp.md) · `@deepseek-ai/dsh-lsp` LSP 能力接缝与提供方注册表（**3/3 完整包**） | `packages/lsp/lsp/src/{brand,types,index}.ts`（`scc_deferred_sources = []`；前置 `010`, `027`, `034`, `046`, `048`） | `LspProviderId`、`LspError`（继承 `HarnessError`）、`finalExtension` 与 `Lsp`（原子校验/冲突检测、`ctx.effect` 同步释放、顺序无关扩展路由与 `signal` 透传），Vitest `19/19` 与 5/5 变异击杀全绿 | 已完成（[交付报告](../reports/162-dsh-lsp.md) · [复审](../reviews/162-dsh-lsp.md) · [index](../../upstream/maps/packages/lsp/lsp/src/index.toml)） |
 | [PLAN-163](../plans/archived/163-dsh-session-log-deepseek.md) · `@deepseek-ai/dsh-session-log-deepseek` 官方 DeepSeek 请求增量会话日志上传扩展（**2/2 完整包**） | `packages/session/session-log-deepseek/src/{types,index}.ts`（`scc_deferred_sources = []`；前置 `010`, `022`, `027`, `034`, `036`, `043`, `050`, `051`, `052`） | `Config`（volatile `enabled` + `maxBytes`）、`acceptedThrough` 增量水位折叠（`getSeq()` 优先回退 `.seq`）、UTF-8 代理对字节打包、一次性超限告警、`registerExclusion` 与 `delivery-accepted` 确认，Vitest `56/56`（含 `config.spec.ts` 与 `feedback-composition.spec.ts`）与 5/5 变异击杀全绿；同步新增通用 `ts_typeprobe_dts_refs` 声明引用构建 | 已完成（[交付报告](../reports/163-dsh-session-log-deepseek.md) · [复审](../reviews/163-dsh-session-log-deepseek.md) · [index](../../upstream/maps/packages/session/session-log-deepseek/src/index.toml)） |
 
+### Desktop 直连关键路径（`PLAN-201+`）
+
+与并行主线 `PLAN-163~199` 物理隔离，优先交付 Desktop 真机直连所需的 `packages/api/*` 与会话/时间依赖包。
+
+| 计划 | 范围与前置 | 核心能力与验收 | 状态 |
+|---|---|---|---|
+| [PLAN-201](../plans/archived/201-dsh-api-gateway-core.md) · `@deepseek-ai/dsh-api-gateway` 协议底座与流服务端（**第 1/3 片，5/12 文件**） | `packages/api/gateway/src/{remote-error-codes,types,access,stream-protocol,stream-server}.ts`（前置 `001`, `010`, `022`, `027`, `034`, `043`, `044`；余下 7 文件交接 `PLAN-202` / `PLAN-203`） | 21 项错误码、`Typert*` 类型、`callResources`/`eventResources`、帧/事件协议与投影、`rejectRemoteStreamUpgrade`/`UplinkInbox`/`create_mux_connection`（显式 `streamId` 错误归属、异步下行泵与全路径清理）；Vitest `54/54`、4/4 Auto/TS 轨迹与 5/5 变异击杀全绿（物理 Node `ws` 承载记入 `[gaps]`） | 已完成（[交付报告](../reports/201-dsh-api-gateway-core.md) · [复审](../reviews/201-dsh-api-gateway-core.md) · [stream-server](../../upstream/maps/packages/api/gateway/src/stream-server.toml)） |
+
 ## 依赖驱动的后续批次
 
 以下是后续阶段。以 023、027 及 R3-A 的依赖清单、实际消费者与未验用例确定下批范围，再分配编号。
