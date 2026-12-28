@@ -1,0 +1,3004 @@
+// Pure Auto `@deepseek-ai/dsh-api-gateway` Host dispatcher mirrored from
+// `packages/api/gateway/src/index.ts`
+// (blob 4fe265267150df673730388e92a8cf0f55489c19) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Physical Node `ws` WebSocketServer upgrade carrier inside
+// `ctx.inject(['connection', 'webServer'])` is outside pure Auto stdlib;
+// documented in `index.toml` `[gaps]` and verified via upstream host Vitest specs.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.Schema
+use schemastery.index.schema_const
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_union
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.context_extend_raw
+use cordis.index.new_error_with_stack
+use cordis.index.promise_all
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.sym_iterator
+use cordis.index.sym_original
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+use dsh_timeout.index.abort_signal_any
+use dsh_timeout.index.create_abort_controller
+use dsh_typert_protocol.index.is_remote_json_value
+use dsh_typert_protocol.index.remote_error_create
+use dsh_typert_protocol.index.remote_error_ctor
+use dsh_typert_protocol.index.remote_error_of
+use dsh_typert_protocol.index.remote_methods
+use util_crypto.index.random_uuid
+
+// Barrel re-exports for downstream consumers via `dsh_api_gateway.index.*`.
+
+// Barrel re-exports for downstream consumers via `dsh_api_gateway.index.*`.
+pub use remote_error_codes.TypertGatewayFaultDetails
+pub use remote_error_codes.gateway_error_codes
+pub use types.InvokeRemoteRequest
+pub use types.PendingRemoteEventInfo
+pub use types.TypertGateway
+pub use types.TypertGatewayErrorCode
+pub use types.TypertGatewayWireStream
+pub use types.TypertRemoteEventContext
+pub use types.TypertRemoteEventDispatch
+pub use types.TypertRemoteEventFrame
+pub use types.TypertRemoteEventInvocation
+pub use types.TypertRemoteEventOutcome
+pub use types.TypertRemoteEventSource
+pub use access.call_resources
+pub use access.event_resources
+pub use stream_protocol.REMOTE_EVENT_RESULT_ENDPOINT
+pub use stream_protocol.REMOTE_EVENT_STREAM_ENDPOINT
+pub use stream_protocol.REMOTE_STREAM_MUX_PATH
+pub use stream_protocol.is_remote_event_agent_id
+pub use stream_protocol.is_remote_event_client_id
+pub use stream_protocol.is_remote_event_id
+pub use stream_protocol.parse_remote_event_result
+pub use stream_protocol.parse_remote_stream_client_message
+pub use stream_protocol.parse_remote_stream_server_message
+pub use stream_protocol.project_remote_event_rejection
+pub use stream_protocol.project_remote_event_request
+pub use stream_protocol.remote_event_stream_payload
+pub use stream_protocol.remote_event_stream_ready
+pub use stream_protocol.restore_remote_event_rejection
+pub use stream_server.create_mux_connection
+pub use stream_server.create_uplink_inbox
+pub use stream_server.reject_remote_stream_upgrade
+pub use stream_server.utf8_byte_len
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_SYMBOL int = 8
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_HOLE int = 12
+const TAG_FLOAT int = 13
+const TAG_POS_INF int = 14
+const TAG_NEG_INF int = 15
+const FN_REGULAR int = 0
+const FN_CLASS int = 1
+
+/// Default WebSocket Ping heartbeat interval in milliseconds (`DEFAULT_WEBSOCKET_HEARTBEAT_INTERVAL_MS`).
+pub const DEFAULT_WEBSOCKET_HEARTBEAT_INTERVAL_MS int = 2000
+/// Default per-stream uplink inbox byte budget (`DEFAULT_STREAM_INBOX_BYTES`).
+pub const DEFAULT_STREAM_INBOX_BYTES int = 262144
+
+var _gw_err_proto_box List<JsVal> = List<JsVal>.new()
+var _gw_err_ctor_box List<JsVal> = List<JsVal>.new()
+var _gw_svc_proto_box List<JsVal> = List<JsVal>.new()
+var _gw_svc_ctor_box List<JsVal> = List<JsVal>.new()
+var _gw_never_sig_box List<JsVal> = List<JsVal>.new()
+var _gw_empty_uplink_box List<JsVal> = List<JsVal>.new()
+var _gw_src_codec_box List<JsVal> = List<JsVal>.new()
+
+/// Gateway transport configuration (`Config`).
+pub type Config {
+    pub websocket_heartbeat_interval_ms int
+    pub stream_inbox_bytes int
+    pub websocket_compression Str
+}
+
+/// Stable Host facts included in each Client generation's opening frame (`RemoteEventHostInfo`).
+pub type RemoteEventHostInfo {
+    pub home Str
+}
+
+// ---------------------------------------------------------------------------
+// Low-level JS helpers
+// ---------------------------------------------------------------------------
+
+fn gw_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn gw_has(obj JsVal, key Str) bool {
+    if is_nullable(obj.share()) {
+        return false
+    }
+    var t = obj.tag()
+    if t != TAG_OBJECT && t != TAG_ARRAY && t != TAG_FUNC {
+        return false
+    }
+    return obj.has_own(JsKey.str(key))
+}
+
+fn gw_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn gw_call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn gw_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn gw_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn gw_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn gw_call_4(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn gw_is_object(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_OBJECT || t == TAG_ARRAY || t == TAG_FUNC
+}
+
+fn gw_is_plain_object(v JsVal) bool {
+    if v.tag() != TAG_OBJECT {
+        return false
+    }
+    var proto = v.get_proto()
+    if proto.tag() == TAG_NULL {
+        return true
+    }
+    var custom_p bool = v.has_custom_proto()
+    return !custom_p
+}
+
+fn gw_is_iterable(v JsVal) bool {
+    if !gw_is_object(v.share()) {
+        return false
+    }
+    var it_fn = proxy_get(v.share(), JsKey.sym(sym_iterator()), v.share())
+    if it_fn.tag() == TAG_FUNC {
+        return true
+    }
+    var ait_fn = proxy_get(v.share(), JsKey.sym(sym_async_iterator()), v)
+    return ait_fn.tag() == TAG_FUNC
+}
+
+fn gw_endpoint_of(ns Str, method Str) Str {
+    return ns + "/" + method
+}
+
+fn gw_str_in(items List<Str>, target Str) bool {
+    var i = 0
+    while i < items.len() {
+        if items.get(i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn gw_str_gt(a Str, b Str) bool {
+    var ua = str_to_utf16(a)
+    var ub = str_to_utf16(b)
+    var i = 0
+    while i < ua.len() && i < ub.len() {
+        var ca = ua.get(i)
+        var cb = ub.get(i)
+        if ca != cb {
+            return ca > cb
+        }
+        i = i + 1
+    }
+    return ua.len() > ub.len()
+}
+
+fn gw_sort_strs(items List<Str>) List<Str> {
+    var out = List<Str>.new()
+    var i = 0
+    while i < items.len() {
+        out.push(items.get(i).clone())
+        i = i + 1
+    }
+    var a = 1
+    while a < out.len() {
+        var cur = out.get(a).clone()
+        var b = a - 1
+        while b >= 0 && gw_str_gt(out.get(b).clone(), cur.clone()) {
+            var tmp = out.get(b).clone()
+            out.set(b + 1, tmp.move)
+            b = b - 1
+        }
+        out.set(b + 1, cur.move)
+        a = a + 1
+    }
+    return out
+}
+
+fn gw_join_strs(items List<Str>, sep Str) Str {
+    var out = ""
+    var i = 0
+    while i < items.len() {
+        if i > 0 {
+            out = out + sep
+        }
+        out = out + items.get(i).clone()
+        i = i + 1
+    }
+    return out
+}
+
+fn gw_quote_str(s Str) Str {
+    var units = str_to_utf16(s)
+    var out = "\""
+    var i = 0
+    while i < units.len() {
+        var u = units.get(i)
+        if u == 0x22 {
+            out = out + "\\\""
+        } else if u == 0x5C {
+            out = out + "\\\\"
+        } else if u == 0x0A {
+            out = out + "\\n"
+        } else if u == 0x0D {
+            out = out + "\\r"
+        } else if u == 0x09 {
+            out = out + "\\t"
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
+
+fn gw_quote_list(items List<Str>) Str {
+    var q = List<Str>.new()
+    var i = 0
+    while i < items.len() {
+        q.push(gw_quote_str(items.get(i).clone()))
+        i = i + 1
+    }
+    return gw_join_strs(q, ", ")
+}
+
+fn gw_val_to_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == TAG_NEG_ZERO { return "0" }
+    if t == TAG_NAN { return "NaN" }
+    if t == TAG_POS_INF { return "Infinity" }
+    if t == TAG_NEG_INF { return "-Infinity" }
+    if t == TAG_FLOAT { return v.as_f64().to(Str) }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_UNDEFINED { return "undefined" }
+    return "[object Object]"
+}
+
+fn gw_err_message(err JsVal) Str {
+    if gw_is_object(err.share()) {
+        var msg_v = gw_gp(err.share(), "message")
+        if msg_v.tag() == TAG_STR {
+            return msg_v.as_str()
+        }
+    }
+    return gw_val_to_str(err)
+}
+
+fn gw_never_aborted_signal() JsVal {
+    if _gw_never_sig_box.len() == 0 {
+        var ac = create_abort_controller()
+        _gw_never_sig_box.push(gw_gp(ac, "signal"))
+    }
+    return _gw_never_sig_box.get(0).share()
+}
+
+fn gw_src_json_codec() JsVal {
+    if _gw_src_codec_box.len() == 0 {
+        var c = JsVal.of_object()
+        c.set_str("mode", JsVal.of_str("src-json"))
+        _gw_src_codec_box.push(c.move)
+    }
+    return _gw_src_codec_box.get(0).share()
+}
+
+fn gw_uplink_done() JsVal {
+    var o = JsVal.of_object()
+    o.set_str("value", JsVal.of_undefined())
+    o.set_str("done", JsVal.of_bool(true))
+    return o
+}
+
+fn gw_empty_uplink() JsVal {
+    if _gw_empty_uplink_box.len() == 0 {
+        var empty_it = JsVal.of_object()
+        empty_it.set_str("next", gw_mk_cb("empty_next", JsVal.of_undefined()))
+        var obj = JsVal.of_object()
+        obj.set_prop(JsKey.sym(sym_async_iterator()), gw_mk_cb("empty_iter", empty_it))
+        _gw_empty_uplink_box.push(obj.move)
+    }
+    return _gw_empty_uplink_box.get(0).share()
+}
+
+fn gw_ref_in_list(list List<JsVal>, target JsVal) bool {
+    var i = 0
+    while i < list.len() {
+        if list.get(i).same_ref(target.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn gw_assert_json_value(v JsVal, ancestors List<JsVal>) void {
+    var t = v.tag()
+    if t == TAG_NULL || t == TAG_STR || t == TAG_BOOL {
+        return
+    }
+    if t == TAG_INT || t == TAG_FLOAT || t == TAG_NEG_ZERO {
+        if v.is_finite_number() {
+            return
+        }
+        throw_plain_error("TypeError", "non-finite number is not JSON-safe")
+    }
+    if t == TAG_NAN || t == TAG_POS_INF || t == TAG_NEG_INF {
+        throw_plain_error("TypeError", "non-finite number is not JSON-safe")
+    }
+    if !gw_is_object(v.share()) {
+        throw_plain_error("TypeError", "value is not JSON-safe")
+    }
+    if gw_ref_in_list(ancestors, v.share()) {
+        throw_plain_error("TypeError", "cyclic value is not JSON-safe")
+    }
+    ancestors.push(v.share())
+    if t == TAG_ARRAY {
+        var n = v.arr_len()
+        var i = 0
+        while i < n {
+            var el = v.arr_get(i)
+            if el.tag() == TAG_HOLE {
+                var _p = ancestors.pop()
+                throw_plain_error("TypeError", "sparse array is not JSON-safe")
+            }
+            var ok_el = true
+            var el_err = JsVal.of_undefined()
+            try {
+                gw_assert_json_value(el, ancestors)
+            } catch m {
+                el_err = take_thrown_val(m)
+                ok_el = false
+            }
+            if !ok_el {
+                var _p2 = ancestors.pop()
+                throw_js_val(el_err)
+            }
+            i = i + 1
+        }
+        var _p3 = ancestors.pop()
+        return
+    }
+    if !gw_is_plain_object(v.share()) {
+        var _p4 = ancestors.pop()
+        throw_plain_error("TypeError", "non-plain object is not JSON-safe")
+    }
+    var keys = v.own_keys()
+    var enum_keys = v.own_enumerable_string_keys()
+    if keys.len() != enum_keys.len() {
+        var _p5 = ancestors.pop()
+        throw_plain_error("TypeError", "non-data property is not JSON-safe")
+    }
+    var ki = 0
+    while ki < keys.len() {
+        if keys.get(ki).kind != 0 {
+            var _p6 = ancestors.pop()
+            throw_plain_error("TypeError", "symbol property is not JSON-safe")
+        }
+        var kname = keys.get(ki).str_key.clone()
+        if !gw_str_in(enum_keys, kname.clone()) {
+            var _p7 = ancestors.pop()
+            throw_plain_error("TypeError", "non-data property is not JSON-safe")
+        }
+        var pv = gw_gp(v.share(), kname)
+        var ok_pv = true
+        var pv_err = JsVal.of_undefined()
+        try {
+            gw_assert_json_value(pv, ancestors)
+        } catch m {
+            pv_err = take_thrown_val(m)
+            ok_pv = false
+        }
+        if !ok_pv {
+            var _p8 = ancestors.pop()
+            throw_js_val(pv_err)
+        }
+        ki = ki + 1
+    }
+    var _p9 = ancestors.pop()
+}
+
+fn gw_make_err(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg + "\n    at gateway (<native>:1:1)")
+}
+
+// ---------------------------------------------------------------------------
+// TypertGatewayError
+// ---------------------------------------------------------------------------
+
+/// Prototype for `TypertGatewayError` inheriting from `RemoteError`.
+pub fn js_typert_gateway_error_proto() JsVal {
+    if _gw_err_proto_box.len() == 0 {
+        var _c = remote_error_ctor()
+        var p = JsVal.of_object()
+        var re_sample = remote_error_create("gateway/internal", "", JsVal.of_object(), JsVal.of_undefined())
+        p.set_proto(re_sample.get_proto())
+        p.set_str("name", JsVal.of_str("TypertGatewayError"))
+        _gw_err_proto_box.push(p.move)
+    }
+    return _gw_err_proto_box.get(0).share()
+}
+
+/// Construct a `TypertGatewayError` instance (`TypertGatewayError`).
+pub fn create_typert_gateway_error(code Str, endpoint Str, message Str, options JsVal) JsVal {
+    var details = JsVal.of_object()
+    details.set_str("endpoint", JsVal.of_str(endpoint.clone()))
+    var field_v = JsVal.of_undefined()
+    var cause_opts = JsVal.of_undefined()
+    if gw_is_object(options.share()) {
+        field_v = gw_gp(options.share(), "field")
+        if field_v.tag() != TAG_UNDEFINED {
+            details.set_str("field", field_v.share())
+        }
+        if gw_has(options.share(), "cause") {
+            var cv = gw_gp(options, "cause")
+            if cv.tag() != TAG_UNDEFINED {
+                cause_opts = JsVal.of_object()
+                cause_opts.set_str("cause", cv)
+            }
+        }
+    }
+    var err = remote_error_create(code, "typert gateway: " + endpoint + ": " + message, details, cause_opts)
+    err.set_proto(js_typert_gateway_error_proto())
+    err.set_str("name", JsVal.of_str("TypertGatewayError"))
+    err.set_str("endpoint", JsVal.of_str(endpoint))
+    err.set_str("field", field_v)
+    return err
+}
+
+/// JS constructor for `TypertGatewayError`.
+pub fn typert_gateway_error_ctor() JsVal {
+    if _gw_err_ctor_box.len() == 0 {
+        var proto = js_typert_gateway_error_proto()
+        var ctor = register_js_function("TypertGatewayError", FN_CLASS, true, proto.share(), GwCb { op: "err_ctor", st: JsVal.of_undefined() })
+        proto.set_str("constructor", ctor.share())
+        _gw_err_ctor_box.push(ctor.move)
+    }
+    return _gw_err_ctor_box.get(0).share()
+}
+
+/// Throw a `TypertGatewayError`.
+fn gw_throw_error(code Str, endpoint Str, message Str, options JsVal) void {
+    throw_js_val(create_typert_gateway_error(code, endpoint, message, options))
+}
+
+fn gw_throw_field_error(code Str, endpoint Str, message Str, field Str) void {
+    var o = JsVal.of_object()
+    o.set_str("field", JsVal.of_str(field))
+    gw_throw_error(code, endpoint, message, o)
+}
+
+fn gw_throw_cause_field_error(code Str, endpoint Str, message Str, cause JsVal, field Str) void {
+    var o = JsVal.of_object()
+    o.set_str("cause", cause)
+    o.set_str("field", JsVal.of_str(field))
+    gw_throw_error(code, endpoint, message, o)
+}
+
+// ---------------------------------------------------------------------------
+// Config schema & inject metadata
+// ---------------------------------------------------------------------------
+
+/// Cordis service dependencies required by `TypertGatewayService` (`static inject`).
+pub fn typert_gateway_inject() List<Str> {
+    var out = List<Str>.new()
+    out.push("typert")
+    out.push("remoteAccess")
+    return out
+}
+
+/// Schemastery configuration schema (`TypertGatewayService.Config`).
+pub fn typert_gateway_config_schema() Schema {
+    var fields = JsVal.of_object()
+    var hb = schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).max(JsVal.of_int(MAX_TIMER_DELAY_MS)).default_val(JsVal.of_int(DEFAULT_WEBSOCKET_HEARTBEAT_INTERVAL_MS))
+    var ib = schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).default_val(JsVal.of_int(DEFAULT_STREAM_INBOX_BYTES))
+    var modes = List<JsVal>.new()
+    modes.push(schema_const(JsVal.of_str("none")).raw)
+    modes.push(schema_const(JsVal.of_str("deflate")).raw)
+    var comp = schema_union(modes).default_val(JsVal.of_str("deflate"))
+    fields.set_str("websocketHeartbeatIntervalMs", hb.raw)
+    fields.set_str("streamInboxBytes", ib.raw)
+    fields.set_str("websocketCompression", comp.raw)
+    return schema_object(fields)
+}
+
+// ---------------------------------------------------------------------------
+// Pure protocol / validation / encoding helpers
+// ---------------------------------------------------------------------------
+
+fn gw_assert_peer_live(peer JsVal, endpoint Str) void {
+    var sig = gw_gp(peer, "signal")
+    var aborted bool = gw_gp(sig, "aborted").as_bool()
+    if aborted {
+        gw_throw_error("gateway/peer-disposed", endpoint, "the calling Peer has been disposed", JsVal.of_undefined())
+    }
+}
+
+fn gw_require_interactions(peer JsVal, endpoint Str) void {
+    var inter = gw_gp(peer, "interactions")
+    if inter.tag() != TAG_STR || inter.as_str() != "answer" {
+        gw_throw_error("gateway/interactions-forbidden", endpoint, "forwarded Remote events require interactions=answer", JsVal.of_undefined())
+    }
+}
+
+fn gw_assert_remote_event_name(frame JsVal) void {
+    var ev = gw_gp(frame, "event")
+    if ev.tag() != TAG_STR || ev.as_str().len() == 0 {
+        throw_plain_error("TypeError", "typert gateway: Remote event name must be a nonempty string")
+    }
+}
+
+fn gw_assert_remote_event_frame(frame JsVal) void {
+    gw_assert_remote_event_name(frame.share())
+    var args_v = gw_gp(frame.share(), "args")
+    if args_v.tag() != TAG_ARRAY || !is_remote_json_value(args_v) {
+        var ev_name = gw_gp(frame, "event").as_str()
+        throw_plain_error("TypeError", "typert gateway: Remote event " + gw_quote_str(ev_name) + " arguments are not lossless JSON data")
+    }
+}
+
+fn gw_parse_remote_event_result_payload(payload JsVal) JsVal {
+    if !gw_is_plain_object(payload.share()) || payload.own_keys().len() != 1 || !gw_has(payload.share(), "args") {
+        throw_plain_error("Error", "typert gateway: Remote event result requires exactly one plain-object args field")
+    }
+    return parse_remote_event_result(gw_gp(payload, "args"))
+}
+
+fn gw_find_char(s Str, ch Str, start int) int {
+    var i = start
+    var n = s.len()
+    while i < n {
+        if s.slice(i, i + 1).to(Str) == ch {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn gw_split_char(s Str, ch Str) List<Str> {
+    var out = List<Str>.new()
+    var n = s.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        if s.slice(i, i + 1).to(Str) == ch {
+            out.push(s.slice(start, i).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s.slice(start, n).to(Str))
+    return out
+}
+
+fn gw_remote_request(endpoint Str, payload JsVal, signal JsVal, peer JsVal) JsVal {
+    gw_assert_peer_live(peer.share(), endpoint.clone())
+    var parts = gw_split_char(endpoint.clone(), "/")
+    if parts.len() != 2 || parts.get(0).len() == 0 || parts.get(1).len() == 0 {
+        throw_plain_error("Error", "invalid Remote endpoint " + gw_quote_str(endpoint))
+    }
+    if !gw_is_plain_object(payload.share()) || payload.own_keys().len() != 1 || !gw_has(payload.share(), "args") {
+        throw_plain_error("Error", "Remote payload must contain exactly one plain-object args field")
+    }
+    var args_v = gw_gp(payload, "args")
+    if !gw_is_plain_object(args_v.share()) {
+        throw_plain_error("Error", "Remote payload must contain exactly one plain-object args field")
+    }
+    var req = JsVal.of_object()
+    req.set_str("namespace", JsVal.of_str(parts.get(0).clone()))
+    req.set_str("method", JsVal.of_str(parts.get(1).clone()))
+    req.set_str("args", args_v)
+    req.set_str("signal", signal)
+    req.set_str("peer", peer)
+    return req
+}
+
+fn gw_remote_cancelled(endpoint Str, cause JsVal) JsVal {
+    var opts = JsVal.of_object()
+    opts.set_str("cause", cause)
+    return remote_error_create("gateway/cancelled", "Remote invocation " + gw_quote_str(endpoint) + " was aborted", JsVal.of_object(), opts)
+}
+
+fn gw_stream_abort_failure(endpoint Str, reason JsVal) JsVal {
+    var re = remote_error_of(reason.share())
+    if re.tag() != TAG_UNDEFINED {
+        return reason
+    }
+    return gw_remote_cancelled(endpoint, reason)
+}
+
+fn gw_method_signal(request JsVal, control JsVal, is_stream bool) JsVal {
+    var carrier = gw_gp(request.share(), "signal")
+    var uplink = gw_gp(request.share(), "uplink")
+    var ctrl_sig = gw_gp(control, "signal")
+    if uplink.tag() == TAG_UNDEFINED && !is_stream {
+        if carrier.tag() == TAG_UNDEFINED {
+            return gw_never_aborted_signal()
+        }
+        return carrier
+    }
+    var joined = List<JsVal>.new()
+    if carrier.tag() != TAG_UNDEFINED && !carrier.same_ref(ctrl_sig.share()) {
+        joined.push(carrier.move)
+    }
+    joined.push(ctrl_sig.move)
+    if is_stream {
+        joined.push(gw_gp(gw_gp(request, "peer"), "signal"))
+    }
+    return abort_signal_any(joined)
+}
+
+fn gw_original_of(receiver JsVal) JsVal {
+    var orig = proxy_get(receiver.share(), JsKey.sym(sym_original()), receiver.share())
+    if gw_is_object(orig.share()) {
+        return orig
+    }
+    return receiver
+}
+
+fn gw_read_binding(value JsVal, original JsVal, service_key Str, endpoint Str, expected_ns Str) JsVal {
+    var ok = gw_is_object(value.share())
+    if ok {
+        var b_svc = gw_gp(value.share(), "service")
+        var b_key = gw_gp(value.share(), "serviceKey")
+        var b_ns = gw_gp(value.share(), "namespace")
+        if !b_svc.same_ref(original) || b_key.tag() != TAG_STR || b_key.as_str() != service_key || b_ns.tag() != TAG_STR {
+            ok = false
+        } else if expected_ns.len() > 0 && b_ns.as_str() != expected_ns {
+            ok = false
+        }
+    }
+    if !ok {
+        gw_throw_error("gateway/binding-invalid", endpoint, "Service " + gw_quote_str(service_key) + " has an inconsistent typertRemote binding", JsVal.of_undefined())
+    }
+    return value
+}
+
+fn gw_validate_binding(receiver JsVal, service_key Str, ns Str, endpoint Str) JsVal {
+    var orig = gw_original_of(receiver)
+    var val = gw_gp(orig.share(), "typertRemote")
+    if val.tag() == TAG_UNDEFINED {
+        gw_throw_error("gateway/binding-invalid", endpoint, "Service " + gw_quote_str(service_key) + " has no visible typertRemote binding", JsVal.of_undefined())
+    }
+    var binding = gw_read_binding(val, orig.share(), service_key, endpoint, ns)
+    var res = JsVal.of_object()
+    res.set_str("binding", binding)
+    res.set_str("original", orig)
+    return res
+}
+
+fn gw_is_ident_char(cp int, first bool) bool {
+    if cp == 0x24 || cp == 0x5F { return true }
+    if cp >= 0x41 && cp <= 0x5A { return true }
+    if cp >= 0x61 && cp <= 0x7A { return true }
+    if !first && cp >= 0x30 && cp <= 0x39 { return true }
+    return false
+}
+
+fn gw_is_js_ws(cp int) bool {
+    return cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20
+}
+
+fn gw_trim_ascii(s Str) Str {
+    var units = str_to_utf16(s)
+    var lo = 0
+    var hi = units.len()
+    while lo < hi && gw_is_js_ws(units.get(lo)) {
+        lo = lo + 1
+    }
+    while hi > lo && gw_is_js_ws(units.get(hi - 1)) {
+        hi = hi - 1
+    }
+    if lo == 0 && hi == units.len() {
+        return s
+    }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn gw_is_valid_ident(s Str) bool {
+    var units = str_to_utf16(s)
+    if units.len() == 0 { return false }
+    if !gw_is_ident_char(units.get(0), true) { return false }
+    var i = 1
+    while i < units.len() {
+        if !gw_is_ident_char(units.get(i), false) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+fn gw_invalid_signature(endpoint Str, method Str) void {
+    gw_throw_error("gateway/signature-invalid", endpoint, "SRC method " + gw_quote_str(method) + " must use unique identifier parameters without destructuring, defaults, or rest", JsVal.of_undefined())
+}
+
+fn gw_method_param_names(service JsVal, method Str, endpoint Str) List<Str> {
+    var impl_fn = JsVal.of_undefined()
+    var proto = service.get_proto()
+    while proto.tag() == TAG_OBJECT {
+        if proto.has_own(JsKey.str(method.clone())) {
+            var cand = gw_gp(proto, method.clone())
+            if cand.tag() == TAG_FUNC {
+                impl_fn = cand
+            }
+            break
+        }
+        proto = proto.get_proto()
+    }
+    if impl_fn.tag() != TAG_FUNC {
+        // Fallback: allow direct own method on service instance when prototype is flat.
+        var direct = gw_gp(service, method.clone())
+        if direct.tag() == TAG_FUNC {
+            impl_fn = direct
+        }
+    }
+    if impl_fn.tag() != TAG_FUNC {
+        gw_throw_error("gateway/method-unavailable", endpoint, "Remote marker has no prototype method " + gw_quote_str(method), JsVal.of_undefined())
+    }
+    // Check explicit `__paramNames` metadata first (pure Auto methods have no JS source string).
+    var meta = gw_gp(impl_fn.share(), "__paramNames")
+    var out = List<Str>.new()
+    if meta.tag() == TAG_ARRAY {
+        var mi = 0
+        while mi < meta.arr_len() {
+            var mv = meta.arr_get(mi)
+            if mv.tag() != TAG_STR {
+                gw_invalid_signature(endpoint, method)
+            }
+            var ms = mv.as_str()
+            if !gw_is_valid_ident(ms.clone()) || gw_str_in(out, ms.clone()) {
+                gw_invalid_signature(endpoint, method)
+            }
+            out.push(ms.move)
+            mi = mi + 1
+        }
+        return out
+    }
+    var to_str_fn = gw_gp(impl_fn.share(), "toString")
+    var src = ""
+    if to_str_fn.tag() == TAG_FUNC {
+        var sv = gw_call_0(to_str_fn, impl_fn)
+        if sv.tag() == TAG_STR {
+            src = sv.as_str()
+        }
+    }
+    var open = gw_find_char(src.clone(), "(", 0)
+    if open < 0 {
+        return out
+    }
+    var close = gw_find_char(src.clone(), ")", open + 1)
+    if close < 0 {
+        gw_invalid_signature(endpoint, method)
+        return out
+    }
+    var body = gw_trim_ascii(src.slice(open + 1, close).to(Str))
+    if body.len() == 0 {
+        return out
+    }
+    var parts = gw_split_char(body, ",")
+    var pi = 0
+    while pi < parts.len() {
+        var part = gw_trim_ascii(parts.get(pi).clone())
+        if !gw_is_valid_ident(part.clone()) || gw_str_in(out, part.clone()) {
+            gw_invalid_signature(endpoint, method)
+        }
+        out.push(part.move)
+        pi = pi + 1
+    }
+    return out
+}
+
+fn gw_assert_exact_arguments(args JsVal, descriptor JsVal, endpoint Str) void {
+    if !gw_is_plain_object(args.share()) {
+        gw_throw_error("gateway/arguments-invalid", endpoint, "args must be a plain object", JsVal.of_undefined())
+    }
+    var expected = List<Str>.new()
+    var accepts_missing = List<Str>.new()
+    var params = gw_gp(descriptor.share(), "parameters")
+    var pi = 0
+    while pi < params.arr_len() {
+        var p = params.arr_get(pi)
+        var wire = gw_gp(p.share(), "wire").as_str()
+        if !gw_str_in(expected, wire.clone()) {
+            expected.push(wire.clone())
+        }
+        var src_kind = gw_gp(p.share(), "source")
+        if src_kind.tag() == TAG_STR && src_kind.as_str() == "json" {
+            var acc_v = gw_gp(p.share(), "acceptsUndefined")
+            var acc_u bool = acc_v.tag() == TAG_BOOL && acc_v.as_bool()
+            var codec_m = gw_gp(gw_gp(p, "codec"), "mode")
+            var is_src bool = codec_m.tag() == TAG_STR && codec_m.as_str() == "src-json"
+            if acc_u || is_src {
+                if !gw_str_in(accepts_missing, wire.clone()) {
+                    accepts_missing.push(wire.move)
+                }
+            }
+        }
+        pi = pi + 1
+    }
+    var inv = gw_gp(descriptor, "invocation")
+    if gw_gp(inv.share(), "kind").as_str() == "context" {
+        var cw = gw_gp(inv, "wire").as_str()
+        if !gw_str_in(expected, cw.clone()) {
+            expected.push(cw.move)
+        }
+    }
+    var actual = args.own_keys()
+    var extra = List<Str>.new()
+    var ai = 0
+    while ai < actual.len() {
+        if actual.get(ai).kind != 0 {
+            extra.push("Symbol()")
+        } else {
+            var ak = actual.get(ai).str_key.clone()
+            if !gw_str_in(expected, ak.clone()) {
+                extra.push(ak.move)
+            }
+        }
+        ai = ai + 1
+    }
+    var missing = List<Str>.new()
+    var ei = 0
+    while ei < expected.len() {
+        var ek = expected.get(ei).clone()
+        if !args.has_own(JsKey.str(ek.clone())) && !gw_str_in(accepts_missing, ek.clone()) {
+            missing.push(ek.move)
+        }
+        ei = ei + 1
+    }
+    if extra.len() == 0 && missing.len() == 0 {
+        return
+    }
+    var clauses = List<Str>.new()
+    if missing.len() > 0 {
+        clauses.push("missing " + gw_quote_list(missing))
+    }
+    if extra.len() > 0 {
+        clauses.push("unexpected " + gw_quote_list(extra))
+    }
+    gw_throw_error("gateway/arguments-invalid", endpoint, "args fields do not match the descriptor: " + gw_join_strs(clauses, "; "), JsVal.of_undefined())
+}
+
+fn gw_decode(codec JsVal, value JsVal, endpoint Str, field Str) JsVal {
+    var cur = value
+    var thrown = JsVal.of_undefined()
+    var ok = true
+    try {
+        var mode = gw_gp(codec.share(), "mode")
+        if mode.tag() == TAG_STR && mode.as_str() == "strict" {
+            var create_fn = gw_gp(codec.share(), "create")
+            var parser = gw_call_0(create_fn, codec)
+            var parse_fn = gw_gp(parser.share(), "parse")
+            cur = gw_call_1(parse_fn, parser, cur)
+            if cur.tag() == TAG_UNDEFINED {
+                return cur
+            }
+        }
+        var anc = List<JsVal>.new()
+        gw_assert_json_value(cur.share(), anc)
+    } catch m {
+        thrown = take_thrown_val(m)
+        ok = false
+    }
+    if !ok {
+        gw_throw_cause_field_error("gateway/input-invalid", endpoint, "wire field " + gw_quote_str(field) + " failed boundary validation", thrown, field)
+    }
+    return cur
+}
+
+fn gw_validate_arguments(descriptor JsVal, args JsVal, endpoint Str) JsVal {
+    var out = JsVal.of_object()
+    var inv = gw_gp(descriptor.share(), "invocation")
+    if gw_gp(inv.share(), "kind").as_str() == "context" {
+        var cw = gw_gp(inv, "wire").as_str()
+        out.set_str(cw.clone(), gw_gp(args.share(), cw))
+    }
+    var params = gw_gp(descriptor, "parameters")
+    var i = 0
+    while i < params.arr_len() {
+        var p = params.arr_get(i)
+        var wire = gw_gp(p.share(), "wire").as_str()
+        if args.has_own(JsKey.str(wire.clone())) {
+            var val = gw_gp(args.share(), wire.clone())
+            var src_kind = gw_gp(p.share(), "source")
+            if src_kind.tag() == TAG_STR && src_kind.as_str() == "json" {
+                val = gw_decode(gw_gp(p, "codec"), val, endpoint.clone(), wire.clone())
+            }
+            out.set_str(wire, val)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+/// Convert any failure to a Connection RPC error envelope (`rpcFailure`).
+pub fn gw_rpc_failure(err JsVal) JsVal {
+    var remote = remote_error_of(err.share())
+    var eobj = JsVal.of_object()
+    if remote.tag() != TAG_UNDEFINED {
+        eobj.set_str("code", gw_gp(remote.share(), "code"))
+        eobj.set_str("message", gw_gp(remote.share(), "message"))
+        eobj.set_str("details", gw_gp(remote, "details"))
+    } else {
+        eobj.set_str("code", JsVal.of_str("gateway/internal"))
+        eobj.set_str("message", JsVal.of_str(gw_err_message(err)))
+        eobj.set_str("details", JsVal.of_object())
+    }
+    var res = JsVal.of_object()
+    res.set_str("ok", JsVal.of_bool(false))
+    res.set_str("error", eobj)
+    return res
+}
+
+/// Convert any failure to a wire error object (`rpcError`).
+pub fn gw_rpc_error(err JsVal) JsVal {
+    return gw_gp(gw_rpc_failure(err), "error")
+}
+
+fn gw_encode_runtime_extract(input JsVal, key Str, path JsVal, ancestors List<JsVal>, write_bytes JsVal) JsVal {
+    var value = input.share()
+    if !is_nullable(input.share()) && input.tag() == TAG_OBJECT && !input.is_array_buffer_view() {
+        var to_json = gw_gp(input.share(), "toJSON")
+        if to_json.tag() == TAG_FUNC {
+            value = gw_call_1(to_json, input, JsVal.of_str(key))
+        }
+    }
+    if value.tag() == TAG_OBJECT && value.is_array_buffer_view() {
+        return gw_call_2(write_bytes, JsVal.of_undefined(), value, path)
+    }
+    var vt = value.tag()
+    if vt != TAG_OBJECT && vt != TAG_ARRAY {
+        return value
+    }
+    if gw_ref_in_list(ancestors, value.share()) {
+        throw_plain_error("TypeError", "gateway: circular RPC result")
+    }
+    ancestors.push(value.share())
+    var copy = JsVal.of_undefined()
+    if vt == TAG_ARRAY {
+        var items = JsVal.of_array()
+        var n = value.arr_len()
+        var i = 0
+        while i < n {
+            var el = value.arr_get(i)
+            var elt = el.tag()
+            if elt == TAG_OBJECT || elt == TAG_ARRAY {
+                path.arr_push(JsVal.of_int(i))
+                var ok_e = true
+                var err_e = JsVal.of_undefined()
+                var ext_e = JsVal.of_undefined()
+                try {
+                    ext_e = gw_encode_runtime_extract(el, i.to(Str), path.share(), ancestors, write_bytes.share())
+                } catch m {
+                    err_e = take_thrown_val(m)
+                    ok_e = false
+                }
+                path.arr_splice_remove_one(path.arr_len() - 1)
+                if !ok_e {
+                    var _ap = ancestors.pop()
+                    throw_js_val(err_e)
+                }
+                items.arr_push(ext_e)
+            } else {
+                items.arr_push(el)
+            }
+            i = i + 1
+        }
+        copy = items
+    } else {
+        var fields = JsVal.of_object()
+        var keys = value.own_enumerable_string_keys()
+        var ki = 0
+        while ki < keys.len() {
+            var k = keys.get(ki).clone()
+            var item = gw_gp(value.share(), k.clone())
+            if k == "toJSON" && item.tag() == TAG_FUNC {
+                ki = ki + 1
+                continue
+            }
+            var it_t = item.tag()
+            var extracted = item.share()
+            if it_t == TAG_OBJECT || it_t == TAG_ARRAY {
+                path.arr_push(JsVal.of_str(k.clone()))
+                var ok_f = true
+                var err_f = JsVal.of_undefined()
+                try {
+                    extracted = gw_encode_runtime_extract(item, k.clone(), path.share(), ancestors, write_bytes.share())
+                } catch m {
+                    err_f = take_thrown_val(m)
+                    ok_f = false
+                }
+                path.arr_splice_remove_one(path.arr_len() - 1)
+                if !ok_f {
+                    var _ap2 = ancestors.pop()
+                    throw_js_val(err_f)
+                }
+            }
+            fields.set_str(k, extracted)
+            ki = ki + 1
+        }
+        copy = fields
+    }
+    var _ap3 = ancestors.pop()
+    return copy
+}
+
+/// Encode a business result into `{ ok: true, value?, attachments? }` (`encodeRpcResult`).
+pub fn gw_encode_rpc_result(value JsVal, codec JsVal) JsVal {
+    var attachments = JsVal.of_array()
+    var wb_st = JsVal.of_object()
+    wb_st.set_str("attachments", attachments.share())
+    var write_bytes = gw_mk_cb("write_bytes", wb_st)
+    var encoded = value.share()
+    var cm = gw_gp(codec.share(), "mode")
+    if cm.tag() == TAG_STR && cm.as_str() == "strict" {
+        var enc_fn = gw_gp(codec.share(), "encode")
+        if enc_fn.tag() == TAG_FUNC {
+            var tmp = gw_call_2(enc_fn, codec, value.share(), write_bytes)
+            if tmp.tag() != TAG_UNDEFINED {
+                encoded = tmp
+            }
+        }
+    } else {
+        var path = JsVal.of_array()
+        var anc = List<JsVal>.new()
+        encoded = gw_encode_runtime_extract(value, "value", path, anc, write_bytes)
+    }
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(true))
+    out.set_str("value", encoded)
+    if attachments.arr_len() > 0 {
+        out.set_str("attachments", attachments)
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// RemoteEventQueue
+// ---------------------------------------------------------------------------
+
+fn gw_evq_create() JsVal {
+    var q = JsVal.of_object()
+    q.set_str("frames", JsVal.of_array())
+    q.set_str("head", JsVal.of_int(0))
+    q.set_str("waiter", JsVal.of_undefined())
+    q.set_str("closed", JsVal.of_bool(false))
+    return q
+}
+
+fn gw_evq_wake(q JsVal) void {
+    var w = gw_gp(q.share(), "waiter")
+    if w.tag() == TAG_FUNC {
+        q.set_str("waiter", JsVal.of_undefined())
+        var _r = gw_call_0(w, JsVal.of_undefined())
+    }
+}
+
+fn gw_evq_push(q JsVal, frame JsVal) void {
+    var closed bool = gw_gp(q.share(), "closed").as_bool()
+    if closed {
+        return
+    }
+    var frames = gw_gp(q.share(), "frames")
+    frames.arr_push(frame)
+    gw_evq_wake(q)
+}
+
+fn gw_evq_end(q JsVal) void {
+    var closed bool = gw_gp(q.share(), "closed").as_bool()
+    if closed {
+        return
+    }
+    q.set_str("closed", JsVal.of_bool(true))
+    gw_evq_wake(q)
+}
+
+fn gw_evq_next(ist JsVal) JsVal {
+    var q = gw_gp(ist.share(), "queue")
+    var sig = gw_gp(ist.share(), "signal")
+    var frames = gw_gp(q.share(), "frames")
+    var head = gw_gp(q.share(), "head").as_int()
+    var aborted bool = gw_gp(sig.share(), "aborted").as_bool()
+    if head < frames.arr_len() && !aborted {
+        var f = frames.arr_get(head)
+        q.set_str("head", JsVal.of_int(head + 1))
+        var step = JsVal.of_object()
+        step.set_str("value", f)
+        step.set_str("done", JsVal.of_bool(false))
+        return promise_resolve(step)
+    }
+    var closed bool = gw_gp(q.share(), "closed").as_bool()
+    if closed || aborted {
+        return promise_resolve(gw_uplink_done())
+    }
+    var pwr = promise_with_resolvers()
+    q.set_str("waiter", gw_gp(pwr.share(), "resolve"))
+    return promise_then(gw_gp(pwr, "promise"), gw_mk_cb("evq_retry_next", ist), JsVal.of_undefined())
+}
+
+fn gw_evq_iterate(q JsVal, sig JsVal) JsVal {
+    var ist = JsVal.of_object()
+    ist.set_str("queue", q.share())
+    ist.set_str("signal", sig.share())
+    var on_abort = gw_mk_cb("evq_on_abort", q)
+    var add_fn = gw_gp(sig.share(), "addEventListener")
+    if add_fn.tag() == TAG_FUNC {
+        var opts = JsVal.of_object()
+        opts.set_str("once", JsVal.of_bool(true))
+        var _a = gw_call_3(add_fn, sig, JsVal.of_str("abort"), on_abort, opts)
+    }
+    var it = JsVal.of_object()
+    it.set_str("next", gw_mk_cb("evq_next", ist.share()))
+    it.set_str("return", gw_mk_cb("evq_return", ist))
+    it.set_prop(JsKey.sym(sym_async_iterator()), gw_mk_cb("self_iter", it.share()))
+    return it
+}
+
+// ---------------------------------------------------------------------------
+// GatewayInvocation & UplinkDecoder
+// ---------------------------------------------------------------------------
+
+fn gw_release_uplink(source JsVal) void {
+    var sym_fn = proxy_get(source.share(), JsKey.sym(sym_async_iterator()), source.share())
+    if sym_fn.tag() != TAG_FUNC {
+        return
+    }
+    var _p = promise_then(promise_resolve(JsVal.of_undefined()), gw_mk_cb("release_uplink_step", source), gw_mk_cb("noop_err", JsVal.of_undefined()))
+}
+
+fn gw_create_uplink_decoder(source JsVal, codec JsVal, endpoint Str, sig JsVal, abort_fn JsVal) JsVal {
+    var iter = source.share()
+    var sym_fn = proxy_get(source.share(), JsKey.sym(sym_async_iterator()), source.share())
+    if sym_fn.tag() == TAG_FUNC {
+        iter = gw_call_0(sym_fn, source)
+    }
+    var dst = JsVal.of_object()
+    dst.set_str("source", iter)
+    dst.set_str("codec", codec)
+    dst.set_str("endpoint", JsVal.of_str(endpoint))
+    dst.set_str("signal", sig.share())
+    dst.set_str("abort", abort_fn)
+    dst.set_str("closed", JsVal.of_bool(false))
+    var obj = JsVal.of_object()
+    obj.set_str("next", gw_mk_cb("udec_next", dst.share()))
+    obj.set_str("return", gw_mk_cb("udec_return", dst))
+    obj.set_prop(JsKey.sym(sym_async_iterator()), gw_mk_cb("self_iter", obj.share()))
+    return obj
+}
+
+fn gw_create_invocation(req_meta JsVal, service_key Str, peer JsVal, sig JsVal, uplink_src JsVal) JsVal {
+    var ist = JsVal.of_object()
+    ist.set_str("uplinkSrc", uplink_src.share())
+    ist.set_str("signal", sig.share())
+    ist.set_str("taken", JsVal.of_bool(false))
+    ist.set_str("decoder", JsVal.of_undefined())
+
+    var inv = JsVal.of_object()
+    inv.set_str("request", req_meta)
+    inv.set_str("service", JsVal.of_str(service_key))
+    inv.set_str("peer", peer)
+    inv.set_str("signal", sig)
+    inv.set_str("uplinkWindow", gw_gp(uplink_src, "window"))
+    inv.set_str("uplink", gw_mk_cb("inv_uplink", ist.share()))
+    inv.set_str("close", gw_mk_cb("inv_close", ist))
+    return inv
+}
+
+fn gw_create_cancellable_stream(source JsVal, endpoint Str, invocation JsVal) JsVal {
+    var af = proxy_get(source.share(), JsKey.sym(sym_async_iterator()), source.share())
+    var iter = JsVal.of_undefined()
+    if af.tag() == TAG_FUNC {
+        iter = gw_call_0(af, source)
+    } else {
+        var sf = proxy_get(source.share(), JsKey.sym(sym_iterator()), source.share())
+        iter = gw_call_0(sf, source)
+    }
+    var cst = JsVal.of_object()
+    cst.set_str("iter", iter)
+    cst.set_str("endpoint", JsVal.of_str(endpoint))
+    cst.set_str("invocation", invocation)
+    cst.set_str("done", JsVal.of_bool(false))
+    var obj = JsVal.of_object()
+    obj.set_str("next", gw_mk_cb("cstream_next", cst.share()))
+    obj.set_str("return", gw_mk_cb("cstream_return", cst))
+    obj.set_prop(JsKey.sym(sym_async_iterator()), gw_mk_cb("self_iter", obj.share()))
+    return obj
+}
+
+// ---------------------------------------------------------------------------
+// TypertGatewayService internals
+// ---------------------------------------------------------------------------
+
+fn gw_claims_endpoint(svc JsVal, endpoint Str) bool {
+    if endpoint == REMOTE_EVENT_RESULT_ENDPOINT {
+        return true
+    }
+    var parts = gw_split_char(endpoint.clone(), "/")
+    if parts.len() != 2 || parts.get(0).len() == 0 || parts.get(1).len() == 0 {
+        return false
+    }
+    var ctx = gw_gp(svc.share(), "ctx")
+    var local = gw_gp(gw_gp(ctx.share(), "typert"), "local")
+    if gw_gp(gw_call_1(gw_gp(local.share(), "get"), local.share(), JsVal.of_str(endpoint.clone())), "id").tag() != TAG_UNDEFINED {
+        return true
+    }
+    var has_seen_fn = gw_gp(local.share(), "hasSeen")
+    if has_seen_fn.tag() == TAG_FUNC {
+        var seen bool = gw_call_1(has_seen_fn, local, JsVal.of_str(endpoint.clone())).as_bool()
+        if seen {
+            return true
+        }
+    }
+    var claims = gw_gp(svc.share(), "_srcClaims")
+    if claims.tag() == TAG_UNDEFINED {
+        claims = gw_collect_src_claims(ctx)
+        svc.set_str("_srcClaims", claims.share())
+    }
+    return claims.has_own(JsKey.str(endpoint))
+}
+
+fn gw_collect_src_claims(ctx JsVal) JsVal {
+    var claims = JsVal.of_object()
+    var reflect = gw_gp(ctx.share(), "reflect")
+    var props = gw_gp(reflect, "props")
+    if !gw_is_object(props.share()) {
+        return claims
+    }
+    var keys = props.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var sk = keys.get(i).clone()
+        var def = gw_gp(props.share(), sk.clone())
+        var dt = gw_gp(def, "type")
+        if dt.tag() == TAG_STR && dt.as_str() == "service" {
+            var receiver = gw_call_1(gw_gp(ctx.share(), "get"), ctx.share(), JsVal.of_str(sk))
+            if gw_is_object(receiver.share()) {
+                var orig = gw_original_of(receiver)
+                var binding = gw_gp(orig.share(), "typertRemote")
+                var ns_v = gw_gp(binding, "namespace")
+                if ns_v.tag() == TAG_STR {
+                    var ns = ns_v.as_str()
+                    var markers = remote_methods(orig)
+                    var mi = 0
+                    while mi < markers.arr_len() {
+                        var m = markers.arr_get(mi)
+                        var exp_v = gw_gp(m.share(), "exportName")
+                        var mname = gw_gp(m, "method").as_str()
+                        if exp_v.tag() == TAG_STR {
+                            mname = exp_v.as_str()
+                        }
+                        claims.set_str(gw_endpoint_of(ns.clone(), mname), JsVal.of_bool(true))
+                        mi = mi + 1
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return claims
+}
+
+fn gw_resource_readers(ctx JsVal, descriptor JsVal) JsVal {
+    var svc_key = gw_gp(descriptor.share(), "service").as_str()
+    var receiver = gw_call_1(gw_gp(ctx.share(), "get"), ctx, JsVal.of_str(svc_key))
+    if !gw_is_object(receiver.share()) {
+        return JsVal.of_undefined()
+    }
+    var member_v = gw_gp(descriptor.share(), "implementation")
+    var member = gw_gp(descriptor, "method").as_str()
+    if member_v.tag() == TAG_STR {
+        member = member_v.as_str()
+    }
+    var markers = remote_methods(gw_original_of(receiver))
+    var i = 0
+    while i < markers.arr_len() {
+        var m = markers.arr_get(i)
+        if gw_gp(m.share(), "method").as_str() == member {
+            return gw_gp(m, "resources")
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn gw_src_descriptor(ctx JsVal, binding JsVal, marker JsVal, method Str, endpoint Str) JsVal {
+    var svc_obj = gw_gp(binding.share(), "service")
+    var svc_key = gw_gp(binding.share(), "serviceKey").as_str()
+    var ns = gw_gp(binding, "namespace").as_str()
+    var m_method = gw_gp(marker.share(), "method").as_str()
+    var names = gw_method_param_names(svc_obj, m_method.clone(), endpoint.clone())
+    var sig_idx = -1
+    var ni = 0
+    while ni < names.len() {
+        if names.get(ni) == "signal" {
+            sig_idx = ni
+        }
+        ni = ni + 1
+    }
+    if sig_idx >= 0 && sig_idx != names.len() - 1 {
+        gw_throw_field_error("gateway/signature-invalid", endpoint, "SRC cancellation parameter signal must be the final parameter", "signal")
+    }
+    var has_cancel = sig_idx >= 0
+    var biz_len = names.len()
+    if has_cancel {
+        biz_len = biz_len - 1
+    }
+    var lookups_svc = gw_gp(gw_gp(ctx.share(), "typert"), "lookups")
+    var defs_fn = gw_gp(lookups_svc.share(), "definitions")
+    var lookup_defs = JsVal.of_array()
+    if defs_fn.tag() == TAG_FUNC {
+        lookup_defs = gw_call_0(defs_fn, lookups_svc)
+    }
+    var params = JsVal.of_array()
+    var wires = List<Str>.new()
+    var bi = 0
+    while bi < biz_len {
+        var pname = names.get(bi).clone()
+        var matches = JsVal.of_array()
+        var di = 0
+        while di < lookup_defs.arr_len() {
+            var d = lookup_defs.arr_get(di)
+            if gw_gp(d.share(), "parameter").as_str() == pname {
+                matches.arr_push(d)
+            }
+            di = di + 1
+        }
+        if matches.arr_len() > 1 {
+            gw_throw_field_error("gateway/signature-invalid", endpoint, "parameter " + gw_quote_str(pname) + " matches multiple lookup providers", pname)
+        }
+        var pdesc = JsVal.of_object()
+        pdesc.set_str("name", JsVal.of_str(pname.clone()))
+        if matches.arr_len() == 0 {
+            pdesc.set_str("wire", JsVal.of_str(pname.clone()))
+            pdesc.set_str("source", JsVal.of_str("json"))
+            pdesc.set_str("codec", gw_src_json_codec())
+        } else {
+            var mat = matches.arr_get(0)
+            pdesc.set_str("wire", gw_gp(mat.share(), "wire"))
+            pdesc.set_str("source", JsVal.of_str("lookup"))
+            pdesc.set_str("lookup", gw_gp(mat, "key"))
+            pdesc.set_str("codec", gw_src_json_codec())
+        }
+        var pw = gw_gp(pdesc.share(), "wire").as_str()
+        if gw_str_in(wires, pw.clone()) {
+            gw_throw_field_error("gateway/signature-invalid", endpoint, "multiple parameters use wire field " + gw_quote_str(pw), pw)
+        }
+        wires.push(pw.move)
+        params.arr_push(pdesc)
+        bi = bi + 1
+    }
+    var receiver = JsVal.of_object()
+    receiver.set_str("kind", JsVal.of_str("direct"))
+    var m_inv = gw_gp(marker.share(), "invocation")
+    if gw_gp(m_inv.share(), "kind").as_str() == "context" {
+        var cname = gw_gp(m_inv, "context").as_str()
+        var ctxs_svc = gw_gp(gw_gp(ctx, "typert"), "contexts")
+        var prov = gw_call_1(gw_gp(ctxs_svc.share(), "getHost"), ctxs_svc, JsVal.of_str(cname.clone()))
+        if prov.tag() == TAG_UNDEFINED {
+            gw_throw_error("gateway/context-unavailable", endpoint, "Context provider " + gw_quote_str(cname) + " is unavailable", JsVal.of_undefined())
+        }
+        var cwire = gw_gp(prov, "wire").as_str()
+        if gw_str_in(wires, cwire.clone()) {
+            gw_throw_field_error("gateway/signature-invalid", endpoint, "Context identity conflicts with wire field " + gw_quote_str(cwire), cwire)
+        }
+        receiver = JsVal.of_object()
+        receiver.set_str("kind", JsVal.of_str("context"))
+        receiver.set_str("context", JsVal.of_str(cname))
+        receiver.set_str("wire", JsVal.of_str(cwire))
+        receiver.set_str("codec", gw_src_json_codec())
+    }
+    var desc = JsVal.of_object()
+    desc.set_str("id", JsVal.of_str("src:" + svc_key + "#" + endpoint))
+    desc.set_str("service", JsVal.of_str(svc_key))
+    desc.set_str("namespace", JsVal.of_str(ns))
+    desc.set_str("method", JsVal.of_str(method.clone()))
+    if m_method != method {
+        desc.set_str("implementation", JsVal.of_str(m_method))
+    }
+    var m_mode = gw_gp(marker, "mode")
+    if m_mode.tag() != TAG_UNDEFINED {
+        desc.set_str("mode", m_mode)
+    }
+    desc.set_str("invocation", receiver)
+    desc.set_str("parameters", params)
+    if has_cancel {
+        var cancel = JsVal.of_object()
+        cancel.set_str("parameter", JsVal.of_str("signal"))
+        desc.set_str("cancellation", cancel)
+    }
+    desc.set_str("result", gw_src_json_codec())
+    return desc
+}
+
+fn gw_resolve_src_descriptor(ctx JsVal, ns Str, method Str, endpoint Str) JsVal {
+    var candidates = JsVal.of_array()
+    var cand_svcs = List<Str>.new()
+    var props = gw_gp(gw_gp(ctx.share(), "reflect"), "props")
+    if gw_is_object(props.share()) {
+        var keys = props.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var sk = keys.get(i).clone()
+            var def = gw_gp(props.share(), sk.clone())
+            var dt = gw_gp(def, "type")
+            if dt.tag() == TAG_STR && dt.as_str() == "service" {
+                var receiver = gw_call_1(gw_gp(ctx.share(), "get"), ctx.share(), JsVal.of_str(sk.clone()))
+                if gw_is_object(receiver.share()) {
+                    var orig = gw_original_of(receiver)
+                    var bval = gw_gp(orig.share(), "typertRemote")
+                    if bval.tag() != TAG_UNDEFINED {
+                        var binding = gw_read_binding(bval, orig.share(), sk.clone(), endpoint.clone(), "")
+                        if gw_gp(binding.share(), "namespace").as_str() == ns {
+                            var markers = remote_methods(orig)
+                            var mi = 0
+                            while mi < markers.arr_len() {
+                                var m = markers.arr_get(mi)
+                                var exp_v = gw_gp(m.share(), "exportName")
+                                var mname = gw_gp(m.share(), "method").as_str()
+                                if exp_v.tag() == TAG_STR {
+                                    mname = exp_v.as_str()
+                                }
+                                if mname == method {
+                                    var d = gw_src_descriptor(ctx.share(), binding.share(), m, method.clone(), endpoint.clone())
+                                    cand_svcs.push(gw_gp(d.share(), "service").as_str())
+                                    candidates.arr_push(d)
+                                    break
+                                }
+                                mi = mi + 1
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+    if candidates.arr_len() == 0 {
+        gw_throw_error("gateway/invocation-unavailable", endpoint, "no active Remote method exports this endpoint", JsVal.of_undefined())
+    }
+    if candidates.arr_len() > 1 {
+        var sorted = gw_sort_strs(cand_svcs)
+        gw_throw_error("gateway/ambiguous-endpoint", endpoint, "multiple active Services export this endpoint: " + gw_join_strs(sorted, ", "), JsVal.of_undefined())
+    }
+    return candidates.arr_get(0)
+}
+
+fn gw_resolve_descriptor(ctx JsVal, ns Str, method Str, endpoint Str) JsVal {
+    var local = gw_gp(gw_gp(ctx.share(), "typert"), "local")
+    var strict = gw_call_1(gw_gp(local.share(), "get"), local.share(), JsVal.of_str(endpoint.clone()))
+    if strict.tag() != TAG_UNDEFINED {
+        return strict
+    }
+    var has_seen_fn = gw_gp(local.share(), "hasSeen")
+    if has_seen_fn.tag() == TAG_FUNC {
+        var seen bool = gw_call_1(has_seen_fn, local, JsVal.of_str(endpoint.clone())).as_bool()
+        if seen {
+            gw_throw_error("gateway/definition-unavailable", endpoint, "its strict definition was withdrawn and SRC fallback is forbidden", JsVal.of_undefined())
+        }
+    }
+    return gw_resolve_src_descriptor(ctx, ns, method, endpoint)
+}
+
+fn gw_resolve_receiver_ctx(ctx JsVal, descriptor JsVal, validated JsVal, endpoint Str) JsVal {
+    var inv = gw_gp(descriptor, "invocation")
+    if gw_gp(inv.share(), "kind").as_str() == "direct" {
+        return promise_resolve(ctx)
+    }
+    var cname = gw_gp(inv.share(), "context").as_str()
+    var cwire = gw_gp(inv.share(), "wire").as_str()
+    var codec = gw_gp(inv, "codec")
+    var ctxs = gw_gp(gw_gp(ctx, "typert"), "contexts")
+    var prov = gw_call_1(gw_gp(ctxs.share(), "getHost"), ctxs, JsVal.of_str(cname.clone()))
+    if prov.tag() == TAG_UNDEFINED {
+        return promise_reject(create_typert_gateway_error("gateway/context-unavailable", endpoint, "Context provider " + gw_quote_str(cname) + " is unavailable", JsVal.of_undefined()))
+    }
+    var pwire = gw_gp(prov.share(), "wire").as_str()
+    var cmode = gw_gp(codec.share(), "mode")
+    var mismatch = pwire != cwire
+    if !mismatch && cmode.tag() == TAG_STR && cmode.as_str() == "strict" {
+        var sym_ok bool = gw_gp(prov.share(), "wireTypeSymbol").same_ref(gw_gp(codec.share(), "typeSymbol"))
+        if !sym_ok {
+            mismatch = true
+        }
+    }
+    if mismatch {
+        var mo = JsVal.of_object()
+        mo.set_str("field", JsVal.of_str(cwire))
+        return promise_reject(create_typert_gateway_error("gateway/provider-mismatch", endpoint, "Context provider " + gw_quote_str(cname) + " does not match its strict definition", mo))
+    }
+    var identity = JsVal.of_undefined()
+    var dec_err = JsVal.of_undefined()
+    var dec_ok = true
+    try {
+        identity = gw_decode(codec, gw_gp(validated, cwire.clone()), endpoint.clone(), cwire.clone())
+    } catch m {
+        dec_err = take_thrown_val(m)
+        dec_ok = false
+    }
+    if !dec_ok {
+        return promise_reject(dec_err)
+    }
+    var rctx_st = JsVal.of_object()
+    rctx_st.set_str("endpoint", JsVal.of_str(endpoint))
+    rctx_st.set_str("cname", JsVal.of_str(cname))
+    rctx_st.set_str("cwire", JsVal.of_str(cwire))
+    var res_p = JsVal.of_undefined()
+    var call_ok = true
+    var call_err = JsVal.of_undefined()
+    try {
+        res_p = gw_call_1(gw_gp(prov.share(), "resolve"), prov, identity)
+    } catch m {
+        call_err = take_thrown_val(m)
+        call_ok = false
+    }
+    if !call_ok {
+        return gw_wrap_provider_err(rctx_st, call_err, "context")
+    }
+    return promise_then(res_p, gw_mk_cb("check_ctx_resolved", rctx_st.share()), gw_mk_cb("wrap_ctx_err", rctx_st))
+}
+
+fn gw_wrap_provider_err(st JsVal, err JsVal, kind Str) JsVal {
+    if remote_error_of(err.share()).tag() != TAG_UNDEFINED {
+        return promise_reject(err)
+    }
+    var ep = gw_gp(st.share(), "endpoint").as_str()
+    var name = gw_gp(st.share(), "cname").as_str()
+    var field = gw_gp(st, "cwire").as_str()
+    if kind == "lookup" {
+        var o = JsVal.of_object()
+        o.set_str("cause", err)
+        o.set_str("field", JsVal.of_str(field))
+        return promise_reject(create_typert_gateway_error("gateway/lookup-failed", ep, "lookup provider " + gw_quote_str(name) + " failed", o))
+    }
+    var o2 = JsVal.of_object()
+    o2.set_str("cause", err)
+    o2.set_str("field", JsVal.of_str(field))
+    return promise_reject(create_typert_gateway_error("gateway/context-failed", ep, "Context provider " + gw_quote_str(name) + " failed", o2))
+}
+
+fn gw_resolve_param(ctx JsVal, param JsVal, validated JsVal, endpoint Str) JsVal {
+    var wire = gw_gp(param.share(), "wire").as_str()
+    if !validated.has_own(JsKey.str(wire.clone())) {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    var src_kind = gw_gp(param.share(), "source")
+    if src_kind.tag() == TAG_STR && src_kind.as_str() == "json" {
+        return promise_resolve(gw_gp(validated, wire))
+    }
+    var codec = gw_gp(param.share(), "codec")
+    var decoded = JsVal.of_undefined()
+    var dec_err = JsVal.of_undefined()
+    var dec_ok = true
+    try {
+        decoded = gw_decode(codec.share(), gw_gp(validated, wire.clone()), endpoint.clone(), wire.clone())
+    } catch m {
+        dec_err = take_thrown_val(m)
+        dec_ok = false
+    }
+    if !dec_ok {
+        return promise_reject(dec_err)
+    }
+    var lkey_v = gw_gp(param.share(), "lookup")
+    if lkey_v.tag() != TAG_STR {
+        var lo = JsVal.of_object()
+        lo.set_str("field", JsVal.of_str(wire))
+        return promise_reject(create_typert_gateway_error("gateway/lookup-unavailable", endpoint, "lookup parameter " + gw_quote_str(gw_gp(param, "name").as_str()) + " has no provider key", lo))
+    }
+    var lkey = lkey_v.as_str()
+    var lookups = gw_gp(gw_gp(ctx, "typert"), "lookups")
+    var prov = gw_call_1(gw_gp(lookups.share(), "get"), lookups, JsVal.of_str(lkey.clone()))
+    if prov.tag() == TAG_UNDEFINED {
+        var lo2 = JsVal.of_object()
+        lo2.set_str("field", JsVal.of_str(wire))
+        return promise_reject(create_typert_gateway_error("gateway/lookup-unavailable", endpoint, "lookup provider " + gw_quote_str(lkey) + " is unavailable", lo2))
+    }
+    var pwire = gw_gp(prov.share(), "wire").as_str()
+    var cmode = gw_gp(codec.share(), "mode")
+    var mismatch = pwire != wire
+    if !mismatch && cmode.tag() == TAG_STR && cmode.as_str() == "strict" {
+        var sym_ok2 bool = gw_gp(prov.share(), "wireTypeSymbol").same_ref(gw_gp(codec, "typeSymbol"))
+        if !sym_ok2 {
+            mismatch = true
+        }
+    }
+    if mismatch {
+        var lo3 = JsVal.of_object()
+        lo3.set_str("field", JsVal.of_str(wire))
+        return promise_reject(create_typert_gateway_error("gateway/provider-mismatch", endpoint, "lookup provider " + gw_quote_str(lkey) + " does not match its strict definition", lo3))
+    }
+    var lst = JsVal.of_object()
+    lst.set_str("endpoint", JsVal.of_str(endpoint))
+    lst.set_str("cname", JsVal.of_str(lkey))
+    lst.set_str("cwire", JsVal.of_str(wire))
+    var res_p = JsVal.of_undefined()
+    var call_ok = true
+    var call_err = JsVal.of_undefined()
+    try {
+        res_p = gw_call_1(gw_gp(prov.share(), "resolve"), prov, decoded)
+    } catch m {
+        call_err = take_thrown_val(m)
+        call_ok = false
+    }
+    if !call_ok {
+        return gw_wrap_provider_err(lst, call_err, "lookup")
+    }
+    return promise_then(res_p, gw_mk_cb("check_lookup_resolved", lst.share()), gw_mk_cb("wrap_lookup_err", lst))
+}
+
+fn gw_prepare_invocation(svc JsVal, request JsVal, control JsVal) JsVal {
+    var ctx = gw_gp(svc, "ctx")
+    var ns = gw_gp(request.share(), "namespace").as_str()
+    var method = gw_gp(request.share(), "method").as_str()
+    var endpoint = gw_endpoint_of(ns.clone(), method.clone())
+    var descriptor = JsVal.of_undefined()
+    var validated = JsVal.of_undefined()
+    var ok = true
+    var err = JsVal.of_undefined()
+    try {
+        var peer = gw_gp(request.share(), "peer")
+        gw_assert_peer_live(peer.share(), endpoint.clone())
+        descriptor = gw_resolve_descriptor(ctx.share(), ns.clone(), method.clone(), endpoint.clone())
+        var raw_args = gw_gp(request.share(), "args")
+        gw_assert_exact_arguments(raw_args.share(), descriptor.share(), endpoint.clone())
+        validated = gw_validate_arguments(descriptor.share(), raw_args, endpoint.clone())
+        var principal = gw_gp(peer, "principal")
+        var pkind = gw_gp(principal.share(), "kind")
+        if pkind.tag() != TAG_STR || pkind.as_str() != "owner" {
+            var readers = gw_resource_readers(ctx.share(), descriptor.share())
+            var sig_v = gw_gp(request.share(), "signal")
+            if sig_v.tag() == TAG_UNDEFINED {
+                sig_v = gw_never_aborted_signal()
+            }
+            var resources = call_resources(gw_gp(ctx.share(), "typert"), readers, descriptor.share(), validated.share(), sig_v)
+            var decision = JsVal.of_object()
+            if resources.tag() == TAG_UNDEFINED {
+                decision.set_str("kind", JsVal.of_str("deny"))
+                decision.set_str("reason", JsVal.of_str("resource-invalid"))
+            } else {
+                var ra = gw_gp(ctx.share(), "remoteAccess")
+                var dreq = JsVal.of_object()
+                dreq.set_str("principal", principal)
+                dreq.set_str("action", JsVal.of_str(gw_gp(descriptor.share(), "namespace").as_str() + "/" + gw_gp(descriptor.share(), "method").as_str()))
+                dreq.set_str("resources", resources)
+                dreq.set_str("args", validated.share())
+                decision = gw_call_1(gw_gp(ra.share(), "decide"), ra, dreq)
+            }
+            if gw_gp(decision.share(), "kind").as_str() == "deny" {
+                var reason = gw_gp(decision, "reason").as_str()
+                var det = JsVal.of_object()
+                det.set_str("action", JsVal.of_str(endpoint.clone()))
+                det.set_str("reason", JsVal.of_str(reason.clone()))
+                throw_js_val(remote_error_create("remote-access/denied", "remote access: " + endpoint + ": access denied (" + reason + ")", det, JsVal.of_undefined()))
+            }
+        }
+    } catch m {
+        err = take_thrown_val(m)
+        ok = false
+    }
+    if !ok {
+        return promise_reject(err)
+    }
+    var rctx_p = gw_resolve_receiver_ctx(ctx.share(), descriptor.share(), validated.share(), endpoint.clone())
+    var pst = JsVal.of_object()
+    pst.set_str("ctx", ctx)
+    pst.set_str("request", request)
+    pst.set_str("control", control)
+    pst.set_str("descriptor", descriptor)
+    pst.set_str("validated", validated)
+    pst.set_str("endpoint", JsVal.of_str(endpoint))
+    return promise_then(rctx_p, gw_mk_cb("prep_after_ctx", pst), JsVal.of_undefined())
+}
+
+fn gw_invoke_prepared(prepared JsVal) JsVal {
+    var desc = gw_gp(prepared.share(), "descriptor")
+    var ep = gw_gp(prepared.share(), "endpoint").as_str()
+    if gw_gp(desc, "mode").tag() != TAG_UNDEFINED {
+        return promise_reject(create_typert_gateway_error("gateway/signature-invalid", ep, "stream Remote methods must be opened through the stream carrier", JsVal.of_undefined()))
+    }
+    var method = gw_gp(prepared.share(), "method")
+    var receiver = gw_gp(prepared.share(), "receiver")
+    var args_arr = gw_gp(prepared.share(), "args")
+    var args_list = List<JsVal>.new()
+    var i = 0
+    while i < args_arr.arr_len() {
+        args_list.push(args_arr.arr_get(i))
+        i = i + 1
+    }
+    var res = JsVal.of_undefined()
+    var call_ok = true
+    var call_err = JsVal.of_undefined()
+    try {
+        res = proxy_apply(method, receiver, args_list)
+    } catch m {
+        call_err = take_thrown_val(m)
+        call_ok = false
+    }
+    var inv = gw_gp(prepared, "invocation")
+    if !call_ok {
+        var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv.share())
+        var sig = gw_gp(inv, "signal")
+        var aborted bool = gw_gp(sig, "aborted").as_bool()
+        if aborted {
+            return promise_reject(gw_remote_cancelled(ep, call_err))
+        }
+        return promise_reject(call_err)
+    }
+    var ist = JsVal.of_object()
+    ist.set_str("invocation", inv)
+    ist.set_str("endpoint", JsVal.of_str(ep))
+    return promise_then(res, gw_mk_cb("invoke_close_ok", ist.share()), gw_mk_cb("invoke_close_err", ist))
+}
+
+fn gw_open_stream(svc JsVal, request JsVal, control JsVal) JsVal {
+    var prep_p = gw_prepare_invocation(svc, request, control)
+    return promise_then(prep_p, gw_mk_cb("open_stream_after_prep", JsVal.of_undefined()), JsVal.of_undefined())
+}
+
+// ---------------------------------------------------------------------------
+// Remote events relay internals
+// ---------------------------------------------------------------------------
+
+fn gw_has_live_client(svc JsVal) bool {
+    var clients = gw_gp(svc, "_remoteEventClients")
+    var keys = clients.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var c = gw_gp(clients.share(), keys.get(i).clone())
+        var ans bool = gw_gp(c.share(), "answers").as_bool()
+        var ab bool = gw_gp(gw_gp(c, "signal"), "aborted").as_bool()
+        if ans && !ab {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn gw_get_pending_events(svc JsVal) JsVal {
+    var out = JsVal.of_array()
+    var pending = gw_gp(svc, "_pendingRemoteEvents")
+    var keys = pending.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var p = gw_gp(pending.share(), keys.get(i).clone())
+        var f = gw_gp(p, "frame")
+        var info = JsVal.of_object()
+        info.set_str("event", gw_gp(f.share(), "event"))
+        info.set_str("agentId", gw_gp(f, "agentId"))
+        out.arr_push(info)
+        i = i + 1
+    }
+    return out
+}
+
+fn gw_remove_event_delivery(pending JsVal, client JsVal) void {
+    var id = gw_gp(pending.share(), "id").as_str()
+    var cid = gw_gp(client.share(), "id").as_str()
+    var _d1 = gw_gp(pending, "deliveries").delete_own(JsKey.str(cid))
+    var _d2 = gw_gp(client, "deliveries").delete_own(JsKey.str(id))
+}
+
+fn gw_deliver_event(pending JsVal, client JsVal) void {
+    var id = gw_gp(pending.share(), "id").as_str()
+    var cid = gw_gp(client.share(), "id").as_str()
+    gw_gp(pending.share(), "deliveries").set_str(cid, client.share())
+    gw_gp(client.share(), "deliveries").set_str(id, pending.share())
+    gw_evq_push(gw_gp(client, "queue"), gw_gp(pending, "frame"))
+}
+
+fn gw_finish_event(svc JsVal, pending JsVal) void {
+    var id = gw_gp(pending.share(), "id").as_str()
+    var _dp = gw_gp(svc, "_pendingRemoteEvents").delete_own(JsKey.str(id.clone()))
+    var rs = gw_gp(pending.share(), "releaseSignal")
+    if rs.tag() == TAG_FUNC { var _r1 = gw_call_0(rs, JsVal.of_undefined()) }
+    var rc = gw_gp(pending.share(), "releaseContext")
+    if rc.tag() == TAG_FUNC { var _r2 = gw_call_0(rc, JsVal.of_undefined()) }
+    var dels = gw_gp(pending.share(), "deliveries")
+    var dkeys = dels.own_enumerable_string_keys()
+    var clients = List<JsVal>.new()
+    var i = 0
+    while i < dkeys.len() {
+        var c = gw_gp(dels.share(), dkeys.get(i).clone())
+        gw_remove_event_delivery(pending.share(), c.share())
+        clients.push(c.move)
+        i = i + 1
+    }
+    var cancel_frame = JsVal.of_object()
+    cancel_frame.set_str("type", JsVal.of_str("cancel"))
+    cancel_frame.set_str("eventId", JsVal.of_str(id))
+    var ci = 0
+    while ci < clients.len() {
+        gw_evq_push(gw_gp(clients.get(ci).share(), "queue"), cancel_frame.share())
+        ci = ci + 1
+    }
+}
+
+fn gw_settle_event(svc JsVal, pending JsVal, outcome JsVal) void {
+    gw_finish_event(svc, pending.share())
+    var src = gw_gp(pending, "source")
+    var _r = gw_call_1(gw_gp(src.share(), "resolve"), src, outcome)
+}
+
+fn gw_cancel_event(svc JsVal, pending JsVal, reason JsVal) void {
+    var id = gw_gp(pending.share(), "id").as_str()
+    var pmap = gw_gp(svc.share(), "_pendingRemoteEvents")
+    if !pmap.has_own(JsKey.str(id.clone())) {
+        return
+    }
+    var cur_p_ok bool = gw_gp(pmap, id).same_ref(pending.share())
+    if !cur_p_ok {
+        return
+    }
+    gw_finish_event(svc, pending.share())
+    var src = gw_gp(pending, "source")
+    var _r = gw_call_1(gw_gp(src.share(), "reject"), src, reason)
+}
+
+fn gw_close_remote_events(svc JsVal, reason JsVal) void {
+    var pmap = gw_gp(svc.share(), "_pendingRemoteEvents")
+    var pkeys = pmap.own_enumerable_string_keys()
+    var i = 0
+    while i < pkeys.len() {
+        gw_cancel_event(svc.share(), gw_gp(pmap.share(), pkeys.get(i).clone()), reason.share())
+        i = i + 1
+    }
+    var cmap = gw_gp(svc, "_remoteEventClients")
+    var ckeys = cmap.own_enumerable_string_keys()
+    var ci = 0
+    while ci < ckeys.len() {
+        var c = gw_gp(cmap.share(), ckeys.get(ci).clone())
+        gw_evq_end(gw_gp(c, "queue"))
+        ci = ci + 1
+    }
+}
+
+fn gw_remove_event_client(svc JsVal, client JsVal) void {
+    var cid = gw_gp(client.share(), "id").as_str()
+    var _d = gw_gp(svc, "_remoteEventClients").delete_own(JsKey.str(cid))
+    var dels = gw_gp(client.share(), "deliveries")
+    var dkeys = dels.own_enumerable_string_keys()
+    var i = 0
+    while i < dkeys.len() {
+        var p = gw_gp(dels.share(), dkeys.get(i).clone())
+        gw_remove_event_delivery(p, client.share())
+        i = i + 1
+    }
+    gw_evq_end(gw_gp(client, "queue"))
+}
+
+fn gw_broadcast_event(svc JsVal, frame JsVal) void {
+    gw_assert_remote_event_frame(frame.share())
+    var ev_name = gw_gp(frame.share(), "event").as_str()
+    var args_v = gw_gp(frame.share(), "args")
+    var wire = JsVal.of_object()
+    wire.set_str("type", JsVal.of_str("emit"))
+    wire.set_str("event", JsVal.of_str(ev_name.clone()))
+    wire.set_str("args", args_v.share())
+    var resolved = false
+    var resources = JsVal.of_undefined()
+    var ctx = gw_gp(svc.share(), "ctx")
+    var cmap = gw_gp(svc, "_remoteEventClients")
+    var ckeys = cmap.own_enumerable_string_keys()
+    var i = 0
+    while i < ckeys.len() {
+        var client = gw_gp(cmap.share(), ckeys.get(i).clone())
+        var ans bool = gw_gp(client.share(), "answers").as_bool()
+        if !ans {
+            if !resolved {
+                resources = event_resources(gw_gp(frame.share(), "resources"), args_v.share())
+                resolved = true
+            }
+            if resources.tag() == TAG_UNDEFINED {
+                i = i + 1
+                continue
+            }
+            var ra = gw_gp(ctx.share(), "remoteAccess")
+            var dreq = JsVal.of_object()
+            dreq.set_str("principal", gw_gp(client.share(), "principal"))
+            dreq.set_str("action", JsVal.of_str("event:" + ev_name))
+            dreq.set_str("resources", resources.share())
+            var dec = gw_call_1(gw_gp(ra.share(), "decide"), ra, dreq)
+            if gw_gp(dec, "kind").as_str() == "deny" {
+                i = i + 1
+                continue
+            }
+        }
+        gw_evq_push(gw_gp(client, "queue"), wire.share())
+        i = i + 1
+    }
+}
+
+fn gw_start_remote_event(svc JsVal, source JsVal) void {
+    var ok = true
+    var err = JsVal.of_undefined()
+    try {
+        gw_assert_remote_event_name(source.share())
+        var sctx = gw_gp(source.share(), "context")
+        var aid_v = gw_gp(sctx.share(), "agentId")
+        if !is_remote_event_agent_id(aid_v.share()) {
+            throw_plain_error("TypeError", "typert gateway: scoped Remote events require a non-empty Agent identity")
+        }
+        var projected = project_remote_event_request(gw_gp(source.share(), "request"), gw_gp(sctx.share(), "subject"))
+        var pmap = gw_gp(svc.share(), "_pendingRemoteEvents")
+        var id = random_uuid()
+        while pmap.has_own(JsKey.str(id.clone())) {
+            id = random_uuid()
+        }
+        var ev_name = gw_gp(source.share(), "event").as_str()
+        var pending = JsVal.of_object()
+        var eff_st = JsVal.of_object()
+        eff_st.set_str("svc", svc.share())
+        eff_st.set_str("pending", pending.share())
+        var ctx_val = gw_gp(sctx, "value")
+        var eff_fn = gw_gp(ctx_val.share(), "effect")
+        var release_ctx = JsVal.of_undefined()
+        if eff_fn.tag() == TAG_FUNC {
+            var eff_ok = true
+            var disp = JsVal.of_undefined()
+            try {
+                disp = gw_call_2(eff_fn, ctx_val, gw_mk_cb("ev_ctx_effect", eff_st), JsVal.of_str("api-gateway: Remote event " + gw_quote_str(ev_name)))
+            } catch m {
+                var _e = take_thrown_val(m)
+                eff_ok = false
+            }
+            if !eff_ok {
+                var next_o = JsVal.of_object()
+                next_o.set_str("kind", JsVal.of_str("next"))
+                var _rv = gw_call_1(gw_gp(source.share(), "resolve"), source.share(), next_o)
+                return
+            }
+            release_ctx = disp
+        }
+        var frame = JsVal.of_object()
+        frame.set_str("type", JsVal.of_str("waterfall"))
+        frame.set_str("event", JsVal.of_str(ev_name))
+        frame.set_str("eventId", JsVal.of_str(id.clone()))
+        frame.set_str("agentId", aid_v)
+        frame.set_str("request", gw_gp(projected.share(), "request"))
+
+        var sig = gw_gp(projected, "signal")
+        var sig_st = JsVal.of_object()
+        sig_st.set_str("svc", svc.share())
+        sig_st.set_str("pending", pending.share())
+        sig_st.set_str("signal", sig.share())
+        var on_abort = gw_mk_cb("ev_sig_abort", sig_st.share())
+        sig_st.set_str("onAbort", on_abort.share())
+
+        pending.set_str("id", JsVal.of_str(id.clone()))
+        pending.set_str("source", source.share())
+        pending.set_str("frame", frame)
+        pending.set_str("deliveries", JsVal.of_object())
+        pending.set_str("releaseContext", release_ctx)
+        pending.set_str("releaseSignal", gw_mk_cb("ev_release_sig", sig_st.share()))
+        pmap.set_str(id, pending.share())
+
+        if sig.tag() != TAG_UNDEFINED {
+            var add_fn = gw_gp(sig.share(), "addEventListener")
+            if add_fn.tag() == TAG_FUNC {
+                var opts = JsVal.of_object()
+                opts.set_str("once", JsVal.of_bool(true))
+                var _a = gw_call_3(add_fn, sig.share(), JsVal.of_str("abort"), on_abort, opts)
+            }
+            var ab bool = gw_gp(sig.share(), "aborted").as_bool()
+            if ab {
+                var reason = gw_gp(sig, "reason")
+                var rej_err = reason.share()
+                if !gw_is_object(reason.share()) {
+                    var o = JsVal.of_object()
+                    o.set_str("cause", reason)
+                    rej_err = new_error_with_stack("typert gateway: Remote event was cancelled", "Error: typert gateway: Remote event was cancelled\n    at gateway (<native>:1:1)")
+                }
+                gw_cancel_event(svc, pending, rej_err)
+                return
+            }
+        }
+        var cmap = gw_gp(svc, "_remoteEventClients")
+        var ckeys = cmap.own_enumerable_string_keys()
+        var ci = 0
+        while ci < ckeys.len() {
+            var c = gw_gp(cmap.share(), ckeys.get(ci).clone())
+            var ans bool = gw_gp(c.share(), "answers").as_bool()
+            if ans {
+                gw_deliver_event(pending.share(), c)
+            }
+            ci = ci + 1
+        }
+    } catch m {
+        err = take_thrown_val(m)
+        ok = false
+    }
+    if !ok {
+        var _rj = gw_call_1(gw_gp(source.share(), "reject"), source, err)
+    }
+}
+
+fn gw_receive_event_result(svc JsVal, client JsVal, result JsVal) void {
+    var eid = gw_gp(result.share(), "eventId").as_str()
+    var pmap = gw_gp(svc.share(), "_pendingRemoteEvents")
+    if !pmap.has_own(JsKey.str(eid.clone())) {
+        return
+    }
+    var pending = gw_gp(pmap, eid)
+    var cid = gw_gp(client.share(), "id").as_str()
+    var has_del bool = gw_gp(pending.share(), "deliveries").has_own(JsKey.str(cid))
+    if !has_del {
+        return
+    }
+    gw_remove_event_delivery(pending.share(), client)
+    var outcome = gw_gp(result, "outcome")
+    var okind = gw_gp(outcome.share(), "kind").as_str()
+    if okind == "result" {
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("result"))
+        out.set_str("value", gw_gp(outcome, "value"))
+        gw_settle_event(svc, pending, out)
+        return
+    }
+    if okind == "rejected" {
+        gw_cancel_event(svc, pending, restore_remote_event_rejection(gw_gp(outcome, "error")))
+        return
+    }
+    if gw_gp(pending.share(), "deliveries").own_enumerable_string_keys().len() == 0 {
+        var next_o = JsVal.of_object()
+        next_o.set_str("kind", JsVal.of_str("next"))
+        gw_settle_event(svc, pending, next_o)
+    }
+}
+
+fn gw_open_remote_events(svc JsVal, payload JsVal, signal JsVal, peer JsVal) JsVal {
+    if !gw_is_plain_object(payload.share()) || payload.own_keys().len() != 1 || !gw_has(payload.share(), "args") {
+        return promise_reject(create_typert_gateway_error("gateway/arguments-invalid", REMOTE_EVENT_STREAM_ENDPOINT, "forwarded Remote event stream requires an empty args object", JsVal.of_undefined()))
+    }
+    var args_v = gw_gp(payload, "args")
+    if !gw_is_plain_object(args_v.share()) || args_v.own_keys().len() != 0 {
+        return promise_reject(create_typert_gateway_error("gateway/arguments-invalid", REMOTE_EVENT_STREAM_ENDPOINT, "forwarded Remote event stream requires an empty args object", JsVal.of_undefined()))
+    }
+    var reg = gw_gp(svc.share(), "_remoteEvents")
+    if reg.tag() == TAG_UNDEFINED {
+        return promise_reject(create_typert_gateway_error("gateway/service-unavailable", REMOTE_EVENT_STREAM_ENDPOINT, "forwarded Remote event source is unavailable", JsVal.of_undefined()))
+    }
+    var sigs = List<JsVal>.new()
+    sigs.push(signal.move)
+    sigs.push(gw_gp(gw_gp(reg.share(), "lifetime"), "signal"))
+    sigs.push(gw_gp(peer.share(), "signal"))
+    var lifetime = abort_signal_any(sigs)
+    var cmap = gw_gp(svc.share(), "_remoteEventClients")
+    var cid = random_uuid()
+    while cmap.has_own(JsKey.str(cid.clone())) {
+        cid = random_uuid()
+    }
+    var principal = gw_gp(peer.share(), "principal")
+    var pk = gw_gp(principal.share(), "kind")
+    var answers = pk.tag() == TAG_STR && pk.as_str() == "owner"
+    var queue = gw_evq_create()
+    var client = JsVal.of_object()
+    client.set_str("peer", peer)
+    client.set_str("id", JsVal.of_str(cid.clone()))
+    client.set_str("queue", queue.share())
+    client.set_str("signal", lifetime.share())
+    client.set_str("deliveries", JsVal.of_object())
+    client.set_str("principal", principal)
+    client.set_str("answers", JsVal.of_bool(answers))
+    cmap.set_str(cid.clone(), client.share())
+    if answers {
+        var pmap = gw_gp(svc.share(), "_pendingRemoteEvents")
+        var pkeys = pmap.own_enumerable_string_keys()
+        var i = 0
+        while i < pkeys.len() {
+            gw_deliver_event(gw_gp(pmap.share(), pkeys.get(i).clone()), client.share())
+            i = i + 1
+        }
+    }
+    var ready = remote_event_stream_ready()
+    ready.set_str("clientId", JsVal.of_str(cid))
+    ready.set_str("host", gw_gp(reg, "host"))
+    var qit = gw_evq_iterate(queue, lifetime)
+    var sst = JsVal.of_object()
+    sst.set_str("svc", svc)
+    sst.set_str("client", client)
+    sst.set_str("ready", ready)
+    sst.set_str("sentReady", JsVal.of_bool(false))
+    sst.set_str("qit", qit)
+    var stream = JsVal.of_object()
+    stream.set_str("next", gw_mk_cb("rev_stream_next", sst.share()))
+    stream.set_str("return", gw_mk_cb("rev_stream_return", sst))
+    stream.set_prop(JsKey.sym(sym_async_iterator()), gw_mk_cb("self_iter", stream.share()))
+    return promise_resolve(stream)
+}
+
+fn gw_consume_pump(st JsVal) void {
+    var iter = gw_gp(st.share(), "iter")
+    var np = gw_call_0(gw_gp(iter.share(), "next"), iter)
+    var _p = promise_then(np, gw_mk_cb("consume_ok", st.share()), gw_mk_cb("consume_err", st))
+}
+
+fn gw_register_remote_events(svc JsVal, source JsVal, host JsVal) JsVal {
+    if gw_gp(svc.share(), "_remoteEvents").tag() != TAG_UNDEFINED {
+        throw_plain_error("Error", "typert gateway: forwarded Remote event source is already registered")
+    }
+    var lifetime = create_abort_controller()
+    var lsig = gw_gp(lifetime.share(), "signal")
+    var stream = gw_call_1(source, JsVal.of_undefined(), lsig.share())
+    var iter = stream.share()
+    var af = proxy_get(stream.share(), JsKey.sym(sym_async_iterator()), stream.share())
+    if af.tag() == TAG_FUNC {
+        iter = gw_call_0(af, stream)
+    }
+    var done_pwr = promise_with_resolvers()
+    var hcopy = JsVal.of_object()
+    hcopy.set_str("home", gw_gp(host, "home"))
+    var reg = JsVal.of_object()
+    reg.set_str("lifetime", lifetime.share())
+    reg.set_str("done", gw_gp(done_pwr.share(), "promise"))
+    reg.set_str("host", hcopy)
+    svc.set_str("_remoteEvents", reg.share())
+    var cst = JsVal.of_object()
+    cst.set_str("svc", svc.share())
+    cst.set_str("reg", reg.share())
+    cst.set_str("lifetime", lifetime)
+    cst.set_str("signal", lsig)
+    cst.set_str("iter", iter)
+    cst.set_str("resolveDone", gw_gp(done_pwr, "resolve"))
+    gw_consume_pump(cst)
+    var dst = JsVal.of_object()
+    dst.set_str("svc", svc)
+    dst.set_str("reg", reg)
+    return gw_mk_cb("unreg_remote_events", dst)
+}
+
+fn gw_dispatch_rpc(svc JsVal, endpoint Str, payload JsVal, signal JsVal, peer JsVal) JsVal {
+    if endpoint == REMOTE_EVENT_RESULT_ENDPOINT {
+        var ok = true
+        var err = JsVal.of_undefined()
+        try {
+            gw_assert_peer_live(peer.share(), endpoint.clone())
+            gw_require_interactions(peer.share(), endpoint.clone())
+            var pkind = gw_gp(gw_gp(peer.share(), "principal"), "kind")
+            if pkind.tag() != TAG_STR || pkind.as_str() != "owner" {
+                gw_throw_error("gateway/invocation-unavailable", endpoint.clone(), "only owner Peers answer forwarded Remote events", JsVal.of_undefined())
+            }
+            var result = gw_parse_remote_event_result_payload(payload)
+            var cid = gw_gp(result.share(), "clientId").as_str()
+            var cmap = gw_gp(svc.share(), "_remoteEventClients")
+            if !cmap.has_own(JsKey.str(cid.clone())) {
+                throw_plain_error("Error", "typert gateway: Remote event result identifies no active event stream")
+            }
+            var client = gw_gp(cmap, cid)
+            var peer_ok bool = gw_gp(client.share(), "peer").same_ref(peer)
+            if !peer_ok {
+                gw_throw_error("gateway/interactions-forbidden", endpoint.clone(), "Remote event result belongs to another Peer", JsVal.of_undefined())
+            }
+            gw_receive_event_result(svc, client, result)
+        } catch m {
+            err = take_thrown_val(m)
+            ok = false
+        }
+        if !ok {
+            return promise_resolve(gw_rpc_failure(err))
+        }
+        var ok_r = JsVal.of_object()
+        ok_r.set_str("ok", JsVal.of_bool(true))
+        ok_r.set_str("value", JsVal.of_undefined())
+        return promise_resolve(ok_r)
+    }
+    var req = JsVal.of_undefined()
+    var rok = true
+    var rerr = JsVal.of_undefined()
+    try {
+        req = gw_remote_request(endpoint, payload, signal, peer)
+    } catch m {
+        rerr = take_thrown_val(m)
+        rok = false
+    }
+    if !rok {
+        return promise_resolve(gw_rpc_failure(rerr))
+    }
+    var prep_p = gw_prepare_invocation(svc, req, create_abort_controller())
+    return promise_then(prep_p, gw_mk_cb("rpc_after_prep", JsVal.of_undefined()), gw_mk_cb("rpc_catch", JsVal.of_undefined()))
+}
+
+fn gw_open_wire_stream(svc JsVal, endpoint Str, payload JsVal, uplink JsVal, peer JsVal, signal JsVal, control JsVal, window JsVal) JsVal {
+    if endpoint == REMOTE_EVENT_STREAM_ENDPOINT {
+        gw_release_uplink(uplink)
+        var ok = true
+        var err = JsVal.of_undefined()
+        try {
+            gw_assert_peer_live(peer.share(), endpoint.clone())
+            gw_require_interactions(peer.share(), endpoint.clone())
+        } catch m {
+            err = take_thrown_val(m)
+            ok = false
+        }
+        if !ok {
+            return promise_reject(err)
+        }
+        return gw_open_remote_events(svc, payload, signal, peer)
+    }
+    var req = JsVal.of_undefined()
+    var rok = true
+    var rerr = JsVal.of_undefined()
+    try {
+        req = gw_remote_request(endpoint, payload, signal, peer)
+    } catch m {
+        rerr = take_thrown_val(m)
+        rok = false
+    }
+    if !rok {
+        return promise_reject(rerr)
+    }
+    req.set_str("uplink", uplink)
+    if window.tag() != TAG_UNDEFINED {
+        req.set_str("uplinkWindow", window)
+    }
+    return gw_open_stream(svc, req, control)
+}
+
+// ---------------------------------------------------------------------------
+// Callback dispatcher
+// ---------------------------------------------------------------------------
+
+fn gw_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "err_ctor" {
+        return create_typert_gateway_error(gw_arg(args, 0).as_str(), gw_arg(args, 1).as_str(), gw_arg(args, 2).as_str(), gw_arg(args, 3))
+    }
+    if op == "svc_ctor" {
+        var c_v = gw_arg(args, 0)
+        var cfg = gw_arg(args, 1)
+        var inst = gw_create_service_js(c_v, cfg)
+        return inst
+    }
+    if op == "empty_next" {
+        return promise_resolve(gw_uplink_done())
+    }
+    if op == "empty_iter" || op == "self_iter" {
+        return st
+    }
+    if op == "noop_err" {
+        return JsVal.of_undefined()
+    }
+    if op == "write_bytes" {
+        var atts = gw_gp(st, "attachments")
+        var path_src = gw_arg(args, 1)
+        var path_copy = JsVal.of_array()
+        var i = 0
+        while i < path_src.arr_len() {
+            path_copy.arr_push(path_src.arr_get(i))
+            i = i + 1
+        }
+        var att = JsVal.of_object()
+        att.set_str("path", path_copy)
+        att.set_str("bytes", gw_arg(args, 0))
+        atts.arr_push(att)
+        return JsVal.of_null()
+    }
+    if op == "clear_src_claims" {
+        st.set_str("_srcClaims", JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "inject_conn" {
+        var cctx = gw_arg(args, 0)
+        var rpc = gw_gp(gw_gp(cctx, "connection"), "rpc")
+        var _i = gw_call_3(gw_gp(rpc.share(), "intercept"), rpc, JsVal.of_str("/api"), gw_mk_cb("rpc_claims", st.share()), gw_mk_cb("rpc_dispatch", st))
+        return JsVal.of_undefined()
+    }
+    if op == "rpc_claims" {
+        return JsVal.of_bool(gw_claims_endpoint(st, gw_arg(args, 0).as_str()))
+    }
+    if op == "rpc_dispatch" {
+        return gw_dispatch_rpc(st, gw_arg(args, 0).as_str(), gw_arg(args, 1), gw_arg(args, 2), gw_arg(args, 3))
+    }
+    if op == "wire_open" {
+        return gw_open_wire_stream(st, gw_arg(args, 0).as_str(), gw_arg(args, 1), gw_arg(args, 2), gw_arg(args, 3), gw_arg(args, 4), create_abort_controller(), JsVal.of_undefined())
+    }
+    if op == "wire_failure" {
+        return gw_rpc_error(gw_arg(args, 0))
+    }
+    if op == "check_ctx_resolved" {
+        var r = gw_arg(args, 0)
+        if r.tag() == TAG_UNDEFINED {
+            var o = JsVal.of_object()
+            o.set_str("field", gw_gp(st.share(), "cwire"))
+            return promise_reject(create_typert_gateway_error("gateway/context-not-found", gw_gp(st.share(), "endpoint").as_str(), "Context provider " + gw_quote_str(gw_gp(st, "cname").as_str()) + " did not resolve the requested identity", o))
+        }
+        return promise_resolve(r)
+    }
+    if op == "wrap_ctx_err" {
+        return gw_wrap_provider_err(st, gw_arg(args, 0), "context")
+    }
+    if op == "check_lookup_resolved" {
+        var r = gw_arg(args, 0)
+        if r.tag() == TAG_UNDEFINED {
+            var o = JsVal.of_object()
+            o.set_str("field", gw_gp(st.share(), "cwire"))
+            return promise_reject(create_typert_gateway_error("gateway/lookup-not-found", gw_gp(st.share(), "endpoint").as_str(), "lookup provider " + gw_quote_str(gw_gp(st, "cname").as_str()) + " did not resolve the requested identity", o))
+        }
+        return promise_resolve(r)
+    }
+    if op == "wrap_lookup_err" {
+        return gw_wrap_provider_err(st, gw_arg(args, 0), "lookup")
+    }
+    if op == "prep_after_ctx" {
+        var rctx = gw_arg(args, 0)
+        st.set_str("receiverContext", rctx)
+        var ctx = gw_gp(st.share(), "ctx")
+        var desc = gw_gp(st.share(), "descriptor")
+        var val = gw_gp(st.share(), "validated")
+        var ep = gw_gp(st.share(), "endpoint").as_str()
+        var params = gw_gp(desc, "parameters")
+        var proms = JsVal.of_array()
+        var i = 0
+        while i < params.arr_len() {
+            proms.arr_push(gw_resolve_param(ctx.share(), params.arr_get(i), val.share(), ep.clone()))
+            i = i + 1
+        }
+        return promise_then(promise_all(proms), gw_mk_cb("prep_after_params", st), JsVal.of_undefined())
+    }
+    if op == "prep_after_params" {
+        var resolved_args = gw_arg(args, 0)
+        var desc = gw_gp(st.share(), "descriptor")
+        var req = gw_gp(st.share(), "request")
+        var ctrl = gw_gp(st.share(), "control")
+        var rctx = gw_gp(st.share(), "receiverContext")
+        var ep = gw_gp(st, "endpoint").as_str()
+        var svc_key = gw_gp(desc.share(), "service").as_str()
+        var ns = gw_gp(desc.share(), "namespace").as_str()
+        var receiver = gw_call_1(gw_gp(rctx.share(), "get"), rctx.share(), JsVal.of_str(svc_key.clone()))
+        if !gw_is_object(receiver.share()) {
+            return promise_reject(create_typert_gateway_error("gateway/service-unavailable", ep, "active Service " + gw_quote_str(svc_key) + " is unavailable", JsVal.of_undefined()))
+        }
+        var bok = true
+        var berr = JsVal.of_undefined()
+        try {
+            var _b = gw_validate_binding(receiver, svc_key.clone(), ns, ep.clone())
+        } catch m {
+            berr = take_thrown_val(m)
+            bok = false
+        }
+        if !bok {
+            return promise_reject(berr)
+        }
+        var is_stream bool = false
+        var mode_v = gw_gp(desc.share(), "mode")
+        if mode_v.tag() == TAG_STR && mode_v.as_str() == "stream" {
+            is_stream = true
+        }
+        var sig = gw_method_signal(req.share(), ctrl.share(), is_stream)
+        var req_meta = JsVal.of_object()
+        req_meta.set_str("namespace", gw_gp(req.share(), "namespace"))
+        req_meta.set_str("method", gw_gp(req.share(), "method"))
+        req_meta.set_str("args", gw_gp(req.share(), "args"))
+        var up_src = gw_gp(req.share(), "uplink")
+        if up_src.tag() == TAG_UNDEFINED {
+            up_src = gw_empty_uplink()
+        }
+        var codec = gw_gp(gw_gp(desc.share(), "uplink"), "codec")
+        if codec.tag() == TAG_UNDEFINED {
+            codec = gw_src_json_codec()
+        }
+        var u_meta = JsVal.of_object()
+        u_meta.set_str("source", up_src)
+        u_meta.set_str("window", gw_gp(req.share(), "uplinkWindow"))
+        u_meta.set_str("codec", codec)
+        u_meta.set_str("endpoint", JsVal.of_str(ep.clone()))
+        u_meta.set_str("abort", gw_mk_cb("ctrl_abort", ctrl))
+        var inv = gw_create_invocation(req_meta, svc_key.clone(), gw_gp(req, "peer"), sig.share(), u_meta)
+        var call_args = JsVal.of_array()
+        var ai = 0
+        while ai < resolved_args.arr_len() {
+            call_args.arr_push(resolved_args.arr_get(ai))
+            ai = ai + 1
+        }
+        if gw_gp(desc.share(), "cancellation").tag() != TAG_UNDEFINED {
+            call_args.arr_push(sig)
+        }
+        var ext_meta = JsVal.of_object()
+        ext_meta.set_str("invocation", inv.share())
+        var ext_ctx = rctx.share()
+        var ext_fn = gw_gp(rctx.share(), "extend")
+        if ext_fn.tag() == TAG_FUNC {
+            ext_ctx = gw_call_1(ext_fn, rctx, ext_meta)
+        } else {
+            ext_ctx = context_extend_raw(rctx, ext_meta)
+        }
+        var call_recv = gw_call_1(gw_gp(ext_ctx.share(), "get"), ext_ctx, JsVal.of_str(svc_key.clone()))
+        var impl_v = gw_gp(desc.share(), "implementation")
+        var impl_name = gw_gp(desc.share(), "method").as_str()
+        if impl_v.tag() == TAG_STR {
+            impl_name = impl_v.as_str()
+        }
+        var method_fn = gw_gp(call_recv.share(), impl_name.clone())
+        if method_fn.tag() != TAG_FUNC {
+            return promise_reject(create_typert_gateway_error("gateway/method-unavailable", ep, "active Service " + gw_quote_str(svc_key) + " has no callable method " + gw_quote_str(impl_name), JsVal.of_undefined()))
+        }
+        var prep = JsVal.of_object()
+        prep.set_str("endpoint", JsVal.of_str(ep))
+        prep.set_str("descriptor", desc)
+        prep.set_str("receiver", call_recv)
+        prep.set_str("args", call_args)
+        prep.set_str("method", method_fn)
+        prep.set_str("invocation", inv)
+        return promise_resolve(prep)
+    }
+    if op == "ctrl_abort" {
+        var af = gw_gp(st.share(), "abort")
+        if af.tag() == TAG_FUNC {
+            var _a = gw_call_1(af, st, gw_arg(args, 0))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "invoke_close_ok" {
+        var val = gw_arg(args, 0)
+        var inv = gw_gp(st, "invocation")
+        var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv)
+        return promise_resolve(val)
+    }
+    if op == "invoke_close_err" {
+        var err = gw_arg(args, 0)
+        var inv = gw_gp(st.share(), "invocation")
+        var ep = gw_gp(st, "endpoint").as_str()
+        var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv.share())
+        var aborted bool = gw_gp(gw_gp(inv, "signal"), "aborted").as_bool()
+        if aborted {
+            return promise_reject(gw_remote_cancelled(ep, err))
+        }
+        return promise_reject(err)
+    }
+    if op == "open_stream_after_prep" {
+        var prep = gw_arg(args, 0)
+        var desc = gw_gp(prep.share(), "descriptor")
+        var ep = gw_gp(prep.share(), "endpoint").as_str()
+        var inv = gw_gp(prep.share(), "invocation")
+        if gw_gp(desc, "mode").tag() == TAG_UNDEFINED {
+            var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv)
+            return promise_reject(create_typert_gateway_error("gateway/signature-invalid", ep, "unary Remote methods cannot be opened through the stream carrier", JsVal.of_undefined()))
+        }
+        var args_arr = gw_gp(prep.share(), "args")
+        var args_list = List<JsVal>.new()
+        var i = 0
+        while i < args_arr.arr_len() {
+            args_list.push(args_arr.arr_get(i))
+            i = i + 1
+        }
+        var src = JsVal.of_undefined()
+        var ok = true
+        var err = JsVal.of_undefined()
+        try {
+            src = proxy_apply(gw_gp(prep.share(), "method"), gw_gp(prep, "receiver"), args_list)
+        } catch m {
+            err = take_thrown_val(m)
+            ok = false
+        }
+        if !ok {
+            var _cl2 = gw_call_0(gw_gp(inv.share(), "close"), inv.share())
+            var aborted bool = gw_gp(gw_gp(inv, "signal"), "aborted").as_bool()
+            if aborted {
+                return promise_reject(gw_remote_cancelled(ep, err))
+            }
+            return promise_reject(err)
+        }
+        if !gw_is_iterable(src.share()) {
+            var _cl3 = gw_call_0(gw_gp(inv.share(), "close"), inv)
+            var ro = JsVal.of_object()
+            ro.set_str("field", JsVal.of_str("result"))
+            return promise_reject(create_typert_gateway_error("gateway/result-invalid", ep, "stream Remote method did not return Iterable or AsyncIterable", ro))
+        }
+        return promise_resolve(gw_create_cancellable_stream(src, ep, inv))
+    }
+    if op == "rpc_after_prep" {
+        var prep = gw_arg(args, 0)
+        var rst = JsVal.of_object()
+        rst.set_str("codec", gw_gp(gw_gp(prep.share(), "descriptor"), "result"))
+        return promise_then(gw_invoke_prepared(prep), gw_mk_cb("rpc_encode_ok", rst), gw_mk_cb("rpc_catch", JsVal.of_undefined()))
+    }
+    if op == "rpc_encode_ok" {
+        var val = gw_arg(args, 0)
+        var codec = gw_gp(st, "codec")
+        var ok = true
+        var err = JsVal.of_undefined()
+        var enc = JsVal.of_undefined()
+        try {
+            enc = gw_encode_rpc_result(val, codec)
+        } catch m {
+            err = take_thrown_val(m)
+            ok = false
+        }
+        if !ok {
+            return promise_resolve(gw_rpc_failure(err))
+        }
+        return promise_resolve(enc)
+    }
+    if op == "rpc_catch" {
+        return promise_resolve(gw_rpc_failure(gw_arg(args, 0)))
+    }
+    if op == "svc_invoke" {
+        return promise_then(gw_prepare_invocation(this_arg, gw_arg(args, 0), create_abort_controller()), gw_mk_cb("invoke_after_prep", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "invoke_after_prep" {
+        return gw_invoke_prepared(gw_arg(args, 0))
+    }
+    if op == "svc_stream" {
+        return gw_open_stream(this_arg, gw_arg(args, 0), create_abort_controller())
+    }
+    if op == "svc_has_live_client" {
+        return JsVal.of_bool(gw_has_live_client(this_arg))
+    }
+    if op == "svc_get_pending_events" {
+        return gw_get_pending_events(this_arg)
+    }
+    if op == "svc_register_remote_events" {
+        return gw_register_remote_events(this_arg, gw_arg(args, 0), gw_arg(args, 1))
+    }
+    if op == "release_uplink_step" {
+        var af = proxy_get(st.share(), JsKey.sym(sym_async_iterator()), st.share())
+        if af.tag() == TAG_FUNC {
+            var it = gw_call_0(af, st)
+            var rf = gw_gp(it.share(), "return")
+            if rf.tag() == TAG_FUNC {
+                return gw_call_0(rf, it)
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "inv_uplink" {
+        var taken bool = gw_gp(st.share(), "taken").as_bool()
+        var us = gw_gp(st.share(), "uplinkSrc")
+        if taken {
+            throw_plain_error("Error", "typert gateway: " + gw_gp(us, "endpoint").as_str() + ": invocation.uplink() is available once per call")
+        }
+        st.set_str("taken", JsVal.of_bool(true))
+        var dec = gw_create_uplink_decoder(gw_gp(us.share(), "source"), gw_gp(us.share(), "codec"), gw_gp(us.share(), "endpoint").as_str(), gw_gp(st.share(), "signal"), gw_gp(us, "abort"))
+        st.set_str("decoder", dec.share())
+        return dec
+    }
+    if op == "inv_close" {
+        var dec = gw_gp(st.share(), "decoder")
+        if dec.tag() != TAG_UNDEFINED {
+            var rf = gw_gp(dec.share(), "return")
+            if rf.tag() == TAG_FUNC {
+                return gw_call_0(rf, dec)
+            }
+            return promise_resolve(JsVal.of_undefined())
+        }
+        st.set_str("taken", JsVal.of_bool(true))
+        gw_release_uplink(gw_gp(gw_gp(st, "uplinkSrc"), "source"))
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "udec_next" {
+        var closed bool = gw_gp(st.share(), "closed").as_bool()
+        var aborted bool = gw_gp(gw_gp(st.share(), "signal"), "aborted").as_bool()
+        if closed || aborted {
+            return promise_resolve(gw_uplink_done())
+        }
+        var src = gw_gp(st.share(), "source")
+        return promise_then(gw_call_0(gw_gp(src.share(), "next"), src), gw_mk_cb("udec_after_next", st), JsVal.of_undefined())
+    }
+    if op == "udec_after_next" {
+        var step = gw_arg(args, 0)
+        var done bool = gw_gp(step.share(), "done").as_bool()
+        if done {
+            st.set_str("closed", JsVal.of_bool(true))
+            return promise_resolve(gw_uplink_done())
+        }
+        var codec = gw_gp(st.share(), "codec")
+        var val = gw_gp(step, "value")
+        var cm = gw_gp(codec.share(), "mode")
+        if val.tag() == TAG_UNDEFINED && cm.tag() == TAG_STR && cm.as_str() == "src-json" {
+            var res = JsVal.of_object()
+            res.set_str("value", JsVal.of_undefined())
+            res.set_str("done", JsVal.of_bool(false))
+            return promise_resolve(res)
+        }
+        var dec_ok = true
+        var dec_err = JsVal.of_undefined()
+        var decoded = JsVal.of_undefined()
+        try {
+            decoded = gw_decode(codec, val, gw_gp(st.share(), "endpoint").as_str(), "uplink")
+        } catch m {
+            dec_err = take_thrown_val(m)
+            dec_ok = false
+        }
+        if !dec_ok {
+            var af = gw_gp(st, "abort")
+            if af.tag() == TAG_FUNC { var _a = gw_call_1(af, JsVal.of_undefined(), dec_err.share()) }
+            return promise_reject(dec_err)
+        }
+        var res2 = JsVal.of_object()
+        res2.set_str("value", decoded)
+        res2.set_str("done", JsVal.of_bool(false))
+        return promise_resolve(res2)
+    }
+    if op == "udec_return" {
+        var closed bool = gw_gp(st.share(), "closed").as_bool()
+        if !closed {
+            st.set_str("closed", JsVal.of_bool(true))
+            var src = gw_gp(st, "source")
+            var rf = gw_gp(src.share(), "return")
+            if rf.tag() == TAG_FUNC { var _r = gw_call_0(rf, src) }
+        }
+        return promise_resolve(gw_uplink_done())
+    }
+    if op == "cstream_next" {
+        var done bool = gw_gp(st.share(), "done").as_bool()
+        if done {
+            return promise_resolve(gw_uplink_done())
+        }
+        var inv = gw_gp(st.share(), "invocation")
+        var sig = gw_gp(inv.share(), "signal")
+        var ep = gw_gp(st.share(), "endpoint").as_str()
+        var aborted bool = gw_gp(sig.share(), "aborted").as_bool()
+        if aborted {
+            st.set_str("done", JsVal.of_bool(true))
+            var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv)
+            return promise_reject(gw_stream_abort_failure(ep, gw_gp(sig, "reason")))
+        }
+        var it = gw_gp(st.share(), "iter")
+        var np = JsVal.of_undefined()
+        var nok = true
+        var nerr = JsVal.of_undefined()
+        try {
+            np = gw_call_0(gw_gp(it.share(), "next"), it)
+        } catch m {
+            nerr = take_thrown_val(m)
+            nok = false
+        }
+        if !nok {
+            st.set_str("done", JsVal.of_bool(true))
+            var _cl2 = gw_call_0(gw_gp(inv.share(), "close"), inv)
+            return promise_reject(nerr)
+        }
+        return promise_then(promise_resolve(np), gw_mk_cb("cstream_after_next", st.share()), gw_mk_cb("cstream_err", st))
+    }
+    if op == "cstream_after_next" {
+        var step = gw_arg(args, 0)
+        var is_done bool = gw_gp(step.share(), "done").as_bool()
+        if is_done {
+            st.set_str("done", JsVal.of_bool(true))
+            var inv = gw_gp(st.share(), "invocation")
+            var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv)
+            var it = gw_gp(st, "iter")
+            var rf = gw_gp(it.share(), "return")
+            if rf.tag() == TAG_FUNC { var _r = gw_call_0(rf, it) }
+            return promise_resolve(gw_uplink_done())
+        }
+        return promise_resolve(step)
+    }
+    if op == "cstream_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        var inv = gw_gp(st, "invocation")
+        var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv)
+        return promise_reject(gw_arg(args, 0))
+    }
+    if op == "cstream_return" {
+        st.set_str("done", JsVal.of_bool(true))
+        var inv = gw_gp(st.share(), "invocation")
+        var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv)
+        var it = gw_gp(st, "iter")
+        var rf = gw_gp(it.share(), "return")
+        if rf.tag() == TAG_FUNC { return gw_call_0(rf, it) }
+        return promise_resolve(gw_uplink_done())
+    }
+    if op == "evq_on_abort" {
+        gw_evq_end(st)
+        return JsVal.of_undefined()
+    }
+    if op == "evq_next" || op == "evq_retry_next" {
+        return gw_evq_next(st)
+    }
+    if op == "evq_return" {
+        gw_evq_end(gw_gp(st, "queue"))
+        return promise_resolve(gw_uplink_done())
+    }
+    if op == "rev_stream_next" {
+        var sent bool = gw_gp(st.share(), "sentReady").as_bool()
+        if !sent {
+            st.set_str("sentReady", JsVal.of_bool(true))
+            var res = JsVal.of_object()
+            res.set_str("value", gw_gp(st, "ready"))
+            res.set_str("done", JsVal.of_bool(false))
+            return promise_resolve(res)
+        }
+        var qit = gw_gp(st.share(), "qit")
+        return promise_then(gw_call_0(gw_gp(qit.share(), "next"), qit), gw_mk_cb("rev_stream_after", st), JsVal.of_undefined())
+    }
+    if op == "rev_stream_after" {
+        var step = gw_arg(args, 0)
+        var done bool = gw_gp(step.share(), "done").as_bool()
+        if done {
+            gw_remove_event_client(gw_gp(st.share(), "svc"), gw_gp(st, "client"))
+        }
+        return promise_resolve(step)
+    }
+    if op == "rev_stream_return" {
+        gw_remove_event_client(gw_gp(st.share(), "svc"), gw_gp(st.share(), "client"))
+        var qit = gw_gp(st, "qit")
+        var rf = gw_gp(qit.share(), "return")
+        if rf.tag() == TAG_FUNC { return gw_call_0(rf, qit) }
+        return promise_resolve(gw_uplink_done())
+    }
+    if op == "ev_ctx_effect" {
+        return gw_mk_cb("ev_ctx_release", st)
+    }
+    if op == "ev_ctx_release" {
+        gw_cancel_event(gw_gp(st.share(), "svc"), gw_gp(st, "pending"), gw_make_err("typert gateway: Remote event Agent Context was released"))
+        return JsVal.of_undefined()
+    }
+    if op == "ev_sig_abort" {
+        var sig = gw_gp(st.share(), "signal")
+        var reason = gw_gp(sig, "reason")
+        var err = reason.share()
+        if !gw_is_object(reason.share()) {
+            err = gw_make_err("typert gateway: Remote event was cancelled")
+        }
+        gw_cancel_event(gw_gp(st.share(), "svc"), gw_gp(st, "pending"), err)
+        return JsVal.of_undefined()
+    }
+    if op == "ev_release_sig" {
+        var sig = gw_gp(st.share(), "signal")
+        if sig.tag() != TAG_UNDEFINED {
+            var rm_fn = gw_gp(sig.share(), "removeEventListener")
+            if rm_fn.tag() == TAG_FUNC {
+                var _r = gw_call_2(rm_fn, sig, JsVal.of_str("abort"), gw_gp(st, "onAbort"))
+            }
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "consume_ok" {
+        var step = gw_arg(args, 0)
+        var sig = gw_gp(st.share(), "signal")
+        var aborted bool = gw_gp(sig.share(), "aborted").as_bool()
+        var done bool = gw_gp(step.share(), "done").as_bool()
+        if done {
+            if !aborted {
+                var e = gw_make_err("typert gateway: forwarded Remote event source ended unexpectedly")
+                var svc = gw_gp(st.share(), "svc")
+                var reg = gw_gp(st.share(), "reg")
+                if gw_gp(svc.share(), "_remoteEvents").same_ref(reg) {
+                    gw_close_remote_events(svc.share(), e.share())
+                    svc.set_str("_remoteEvents", JsVal.of_undefined())
+                    var _a = gw_call_1(gw_gp(gw_gp(st.share(), "lifetime"), "abort"), gw_gp(st.share(), "lifetime"), e)
+                }
+            }
+            var _res = gw_call_1(gw_gp(st.share(), "resolveDone"), JsVal.of_undefined(), JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        var dispatch = gw_gp(step, "value")
+        if aborted {
+            if gw_has(dispatch.share(), "context") {
+                var _rj = gw_call_1(gw_gp(dispatch.share(), "reject"), dispatch, gw_gp(sig, "reason"))
+            }
+            var _res2 = gw_call_1(gw_gp(st.share(), "resolveDone"), JsVal.of_undefined(), JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        if gw_has(dispatch.share(), "context") {
+            gw_start_remote_event(gw_gp(st.share(), "svc"), dispatch)
+        } else {
+            gw_broadcast_event(gw_gp(st.share(), "svc"), dispatch)
+        }
+        gw_consume_pump(st)
+        return JsVal.of_undefined()
+    }
+    if op == "consume_err" {
+        var err = gw_arg(args, 0)
+        var svc = gw_gp(st.share(), "svc")
+        var reg = gw_gp(st.share(), "reg")
+        var sig = gw_gp(st.share(), "signal")
+        var aborted bool = gw_gp(sig, "aborted").as_bool()
+        if gw_gp(svc.share(), "_remoteEvents").same_ref(reg) && !aborted {
+            gw_close_remote_events(svc.share(), err.share())
+            svc.set_str("_remoteEvents", JsVal.of_undefined())
+            var _a = gw_call_1(gw_gp(gw_gp(st.share(), "lifetime"), "abort"), gw_gp(st.share(), "lifetime"), err)
+        }
+        var _res = gw_call_1(gw_gp(st, "resolveDone"), JsVal.of_undefined(), JsVal.of_undefined())
+        return JsVal.of_undefined()
+    }
+    if op == "unreg_remote_events" {
+        var svc = gw_gp(st.share(), "svc")
+        var reg = gw_gp(st, "reg")
+        if gw_gp(svc.share(), "_remoteEvents").same_ref(reg.share()) {
+            svc.set_str("_remoteEvents", JsVal.of_undefined())
+            var err = gw_make_err("typert gateway: forwarded Remote event source was removed")
+            var lt = gw_gp(reg.share(), "lifetime")
+            var _a = gw_call_1(gw_gp(lt.share(), "abort"), lt, err.share())
+            gw_close_remote_events(svc, err)
+        }
+        return gw_gp(reg, "done")
+    }
+    return JsVal.of_undefined()
+}
+
+type GwCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return gw_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = GwCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn gw_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), GwCb { op: op, st: st })
+}
+
+// ---------------------------------------------------------------------------
+// TypertGatewayService construction & public API
+// ---------------------------------------------------------------------------
+
+/// Prototype for `TypertGatewayService`.
+pub fn js_typert_gateway_proto() JsVal {
+    if _gw_svc_proto_box.len() == 0 {
+        var p = JsVal.of_object()
+        p.set_str("invoke", gw_mk_cb("svc_invoke", JsVal.of_undefined()))
+        p.set_str("stream", gw_mk_cb("svc_stream", JsVal.of_undefined()))
+        p.set_str("hasLiveClient", gw_mk_cb("svc_has_live_client", JsVal.of_undefined()))
+        p.set_str("getPendingRemoteEvents", gw_mk_cb("svc_get_pending_events", JsVal.of_undefined()))
+        p.set_str("registerRemoteEvents", gw_mk_cb("svc_register_remote_events", JsVal.of_undefined()))
+        _gw_svc_proto_box.push(p.move)
+    }
+    return _gw_svc_proto_box.get(0).share()
+}
+
+fn gw_create_service_js(ctx_js JsVal, config JsVal) JsVal {
+    var inst = JsVal.of_object()
+    inst.set_proto(js_typert_gateway_proto())
+    inst.set_str("name", JsVal.of_str("typertGateway"))
+    inst.set_str("ctx", ctx_js.share())
+    inst.set_str("config", config)
+    inst.set_str("_srcClaims", JsVal.of_undefined())
+    inst.set_str("_remoteEvents", JsVal.of_undefined())
+    inst.set_str("_remoteEventClients", JsVal.of_object())
+    inst.set_str("_pendingRemoteEvents", JsVal.of_object())
+
+    var ws = JsVal.of_object()
+    ws.set_str("open", gw_mk_cb("wire_open", inst.share()))
+    ws.set_str("failure", gw_mk_cb("wire_failure", inst.share()))
+    inst.set_str("wireStream", ws)
+
+    var on_fn = gw_gp(ctx_js.share(), "on")
+    if on_fn.tag() == TAG_FUNC {
+        var _o = gw_call_2(on_fn, ctx_js.share(), JsVal.of_str("internal/service"), gw_mk_cb("clear_src_claims", inst.share()))
+    }
+    var inj_fn = gw_gp(ctx_js.share(), "inject")
+    if inj_fn.tag() == TAG_FUNC {
+        var deps = JsVal.of_array()
+        deps.arr_push(JsVal.of_str("connection"))
+        var _i = gw_call_2(inj_fn, ctx_js, deps, gw_mk_cb("inject_conn", inst.share()))
+    }
+    return inst
+}
+
+/// JS constructor for `TypertGatewayService`.
+pub fn typert_gateway_service_ctor() JsVal {
+    if _gw_svc_ctor_box.len() == 0 {
+        var proto = js_typert_gateway_proto()
+        var ctor = register_js_function("TypertGatewayService", FN_CLASS, true, proto.share(), GwCb { op: "svc_ctor", st: JsVal.of_undefined() })
+        var inj_arr = JsVal.of_array()
+        inj_arr.arr_push(JsVal.of_str("typert"))
+        inj_arr.arr_push(JsVal.of_str("remoteAccess"))
+        ctor.set_str("inject", inj_arr)
+        ctor.set_str("Config", typert_gateway_config_schema().raw)
+        proto.set_str("constructor", ctor.share())
+        _gw_svc_ctor_box.push(ctor.move)
+    }
+    return _gw_svc_ctor_box.get(0).share()
+}
+
+/// Host Gateway service (`TypertGatewayService` / `ctx.typertGateway`).
+pub type TypertGatewayService {
+    pub js_val JsVal
+
+    static fn create(ctx Context, config JsVal) TypertGatewayService {
+        var svc = Service.new(ctx, "typertGateway").js_val
+        svc.set_proto(js_typert_gateway_proto())
+        svc.set_str("config", config)
+        svc.set_str("_srcClaims", JsVal.of_undefined())
+        svc.set_str("_remoteEvents", JsVal.of_undefined())
+        svc.set_str("_remoteEventClients", JsVal.of_object())
+        svc.set_str("_pendingRemoteEvents", JsVal.of_object())
+        var ws = JsVal.of_object()
+        ws.set_str("open", gw_mk_cb("wire_open", svc.share()))
+        ws.set_str("failure", gw_mk_cb("wire_failure", svc.share()))
+        svc.set_str("wireStream", ws)
+        var ctx_js = gw_gp(svc.share(), "ctx")
+        var on_fn = gw_gp(ctx_js.share(), "on")
+        if on_fn.tag() == TAG_FUNC {
+            var _o = gw_call_2(on_fn, ctx_js.share(), JsVal.of_str("internal/service"), gw_mk_cb("clear_src_claims", svc.share()))
+        }
+        var inj_fn = gw_gp(ctx_js.share(), "inject")
+        if inj_fn.tag() == TAG_FUNC {
+            var deps = JsVal.of_array()
+            deps.arr_push(JsVal.of_str("connection"))
+            var _i = gw_call_2(inj_fn, ctx_js, deps, gw_mk_cb("inject_conn", svc.share()))
+        }
+        return TypertGatewayService { js_val: svc }
+    }
+
+    static fn create_from_js(ctx_js JsVal, config JsVal) TypertGatewayService {
+        return TypertGatewayService { js_val: gw_create_service_js(ctx_js, config) }
+    }
+
+    static fn ctor_js() JsVal {
+        return typert_gateway_service_ctor()
+    }
+}
