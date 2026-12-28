@@ -1,6 +1,6 @@
 # PLAN-157 · `@deepseek-ai/dsh-session-title-llm` 会话标题 LLM 共享执行策略（**1/1 完整包**）
 
-- **状态**：实施中（2026-12-28）
+- **状态**：已完成并归档（2026-12-28；复审 `PASS`、`blocking_findings: 0`；交付报告见 [157-dsh-session-title-llm.md](../../reports/157-dsh-session-title-llm.md)）
 - **基线提交**：`c6429ce`（`main`）
 - **上游锚点**：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 - **前置计划**：`010`, `022`, `027`, `036`, `043`, `048`, `052`, `077`
