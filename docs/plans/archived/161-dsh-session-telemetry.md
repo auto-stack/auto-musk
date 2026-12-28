@@ -1,6 +1,7 @@
 # PLAN-161 · `@deepseek-ai/dsh-session-telemetry`
 
-> 状态：实施中（`plan-161-dev`） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 状态：已完成并归档（2026-12-28） · 实现提交 `1e72b70` · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 交付报告：[docs/reports/161-dsh-session-telemetry.md](../reports/161-dsh-session-telemetry.md) · 独立复审：[docs/reviews/161-dsh-session-telemetry.md](../reviews/161-dsh-session-telemetry.md)（`VERDICT: PASS`，0 阻塞 / 4 非阻塞）
 > 上游包：`@deepseek-ai/dsh-session-telemetry`（2/2 源文件：`src/coordinator.ts`、`src/index.ts`）
 
 ## 范围
