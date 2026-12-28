@@ -1,6 +1,6 @@
 # PLAN-156 · `@deepseek-ai/dsh-repeat-tool-reminder` 重复工具调用检测与提醒守卫（**1/1 完整包，闭合 `packages/guard/` 2/2**）
 
-- **状态**：实施中（2026-12-28）
+- **状态**：已完成并归档（2026-12-28；复审 `PASS`、`blocking_findings: 0`；交付报告见 [156-dsh-repeat-tool-reminder.md](../../reports/156-dsh-repeat-tool-reminder.md)）
 - **基线提交**：`6b79e0f`（`main`）
 - **上游锚点**：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 - **前置计划**：`010`, `022`, `027`, `048`, `052`, `056`, `058`
