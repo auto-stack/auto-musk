@@ -1,6 +1,6 @@
 # PLAN-158 · `@deepseek-ai/dsh-session-title-first-prompt-llm` 首条用户消息 LLM 标题提供方（**1/1 完整包，闭合 `session-title*` 3/3**）
 
-- **状态**：实施中（2026-12-28）
+- **状态**：已完成并归档（2026-12-28；复审 `PASS`、`blocking_findings: 0`；交付报告见 [158-dsh-session-title-first-prompt-llm.md](../../reports/158-dsh-session-title-first-prompt-llm.md)）
 - **基线提交**：`c08bacd`（`main`）
 - **上游锚点**：`D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 - **前置计划**：`010`, `022`, `027`, `036`, `048`, `077`, `157`
