@@ -1198,6 +1198,7 @@ fn gw_evq_iterate(q JsVal, sig JsVal) JsVal {
     ist.set_str("queue", q.share())
     ist.set_str("signal", sig.share())
     var on_abort = gw_mk_cb("evq_on_abort", q)
+    ist.set_str("onAbort", on_abort.share())
     var add_fn = gw_gp(sig.share(), "addEventListener")
     if add_fn.tag() == TAG_FUNC {
         var opts = JsVal.of_object()
@@ -1296,7 +1297,7 @@ fn gw_claims_endpoint(svc JsVal, endpoint Str) bool {
     }
     var ctx = gw_gp(svc.share(), "ctx")
     var local = gw_gp(gw_gp(ctx.share(), "typert"), "local")
-    if gw_gp(gw_call_1(gw_gp(local.share(), "get"), local.share(), JsVal.of_str(endpoint.clone())), "id").tag() != TAG_UNDEFINED {
+    if gw_call_1(gw_gp(local.share(), "get"), local.share(), JsVal.of_str(endpoint.clone())).tag() != TAG_UNDEFINED {
         return true
     }
     var has_seen_fn = gw_gp(local.share(), "hasSeen")
@@ -2061,9 +2062,8 @@ fn gw_start_remote_event(svc JsVal, source JsVal) void {
                 var reason = gw_gp(sig, "reason")
                 var rej_err = reason.share()
                 if !gw_is_object(reason.share()) {
-                    var o = JsVal.of_object()
-                    o.set_str("cause", reason)
                     rej_err = new_error_with_stack("typert gateway: Remote event was cancelled", "Error: typert gateway: Remote event was cancelled\n    at gateway (<native>:1:1)")
+                    rej_err.set_str("cause", reason)
                 }
                 gw_cancel_event(svc, pending, rej_err)
                 return
@@ -2313,6 +2313,31 @@ fn gw_open_wire_stream(svc JsVal, endpoint Str, payload JsVal, uplink JsVal, pee
 // ---------------------------------------------------------------------------
 // Callback dispatcher
 // ---------------------------------------------------------------------------
+
+fn gw_cstream_cleanup(st JsVal) void {
+    st.set_str("done", JsVal.of_bool(true))
+    var inv = gw_gp(st.share(), "invocation")
+    var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv)
+    var it = gw_gp(st, "iter")
+    var rf = gw_gp(it.share(), "return")
+    if rf.tag() == TAG_FUNC {
+        var _r = gw_call_0(rf, it)
+    }
+}
+
+fn gw_fail_remote_event_source(st JsVal, err JsVal) void {
+    var svc = gw_gp(st.share(), "svc")
+    var reg = gw_gp(st.share(), "reg")
+    var sig = gw_gp(st.share(), "signal")
+    var aborted bool = gw_gp(sig, "aborted").as_bool()
+    if gw_gp(svc.share(), "_remoteEvents").same_ref(reg) && !aborted {
+        gw_close_remote_events(svc.share(), err.share())
+        svc.set_str("_remoteEvents", JsVal.of_undefined())
+        var lt = gw_gp(st.share(), "lifetime")
+        var _a = gw_call_1(gw_gp(lt.share(), "abort"), lt, err)
+    }
+    var _res = gw_call_1(gw_gp(st, "resolveDone"), JsVal.of_undefined(), JsVal.of_undefined())
+}
 
 fn gw_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     if op == "err_ctor" {
@@ -2641,13 +2666,77 @@ fn gw_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         return promise_resolve(JsVal.of_undefined())
     }
     if op == "udec_next" {
+        var sig = gw_gp(st.share(), "signal")
+        var ep = gw_gp(st.share(), "endpoint").as_str()
+        var aborted bool = gw_gp(sig.share(), "aborted").as_bool()
+        if aborted {
+            return promise_reject(gw_stream_abort_failure(ep, gw_gp(sig, "reason")))
+        }
         var closed bool = gw_gp(st.share(), "closed").as_bool()
-        var aborted bool = gw_gp(gw_gp(st.share(), "signal"), "aborted").as_bool()
-        if closed || aborted {
+        if closed {
             return promise_resolve(gw_uplink_done())
         }
         var src = gw_gp(st.share(), "source")
-        return promise_then(gw_call_0(gw_gp(src.share(), "next"), src), gw_mk_cb("udec_after_next", st), JsVal.of_undefined())
+        var np = JsVal.of_undefined()
+        var nok = true
+        var nerr = JsVal.of_undefined()
+        try {
+            np = gw_call_0(gw_gp(src.share(), "next"), src)
+        } catch m {
+            nerr = take_thrown_val(m)
+            nok = false
+        }
+        if !nok {
+            return promise_reject(nerr)
+        }
+        var pwr = promise_with_resolvers()
+        var rst = JsVal.of_object()
+        rst.set_str("settled", JsVal.of_bool(false))
+        rst.set_str("resolve", gw_gp(pwr.share(), "resolve"))
+        rst.set_str("reject", gw_gp(pwr.share(), "reject"))
+        rst.set_str("signal", sig.share())
+        rst.set_str("endpoint", JsVal.of_str(ep))
+        rst.set_str("st", st)
+        var on_abort = gw_mk_cb("udec_race_abort", rst.share())
+        rst.set_str("onAbort", on_abort.share())
+        var add_fn = gw_gp(sig.share(), "addEventListener")
+        if add_fn.tag() == TAG_FUNC {
+            var opts = JsVal.of_object()
+            opts.set_str("once", JsVal.of_bool(true))
+            var _a = gw_call_3(add_fn, sig, JsVal.of_str("abort"), on_abort, opts)
+        }
+        var _p = promise_then(promise_resolve(np), gw_mk_cb("udec_race_ok", rst.share()), gw_mk_cb("udec_race_err", rst))
+        return gw_gp(pwr, "promise")
+    }
+    if op == "udec_race_abort" {
+        var settled bool = gw_gp(st.share(), "settled").as_bool()
+        if settled { return JsVal.of_undefined() }
+        st.set_str("settled", JsVal.of_bool(true))
+        var sig = gw_gp(st.share(), "signal")
+        var ep = gw_gp(st.share(), "endpoint").as_str()
+        var _rj = gw_call_1(gw_gp(st, "reject"), JsVal.of_undefined(), gw_stream_abort_failure(ep, gw_gp(sig, "reason")))
+        return JsVal.of_undefined()
+    }
+    if op == "udec_race_ok" {
+        var settled bool = gw_gp(st.share(), "settled").as_bool()
+        if settled { return JsVal.of_undefined() }
+        st.set_str("settled", JsVal.of_bool(true))
+        var sig = gw_gp(st.share(), "signal")
+        var rm_fn = gw_gp(sig.share(), "removeEventListener")
+        if rm_fn.tag() == TAG_FUNC { var _rm = gw_call_2(rm_fn, sig, JsVal.of_str("abort"), gw_gp(st.share(), "onAbort")) }
+        var inner_st = gw_gp(st.share(), "st")
+        var _tp = promise_then(gw_dispatch("udec_after_next", inner_st, JsVal.of_undefined(), args), gw_gp(st.share(), "resolve"), gw_gp(st, "reject"))
+        return JsVal.of_undefined()
+    }
+    if op == "udec_race_err" {
+        var settled bool = gw_gp(st.share(), "settled").as_bool()
+        if settled { return JsVal.of_undefined() }
+        st.set_str("settled", JsVal.of_bool(true))
+        var sig = gw_gp(st.share(), "signal")
+        var rm_fn = gw_gp(sig.share(), "removeEventListener")
+        if rm_fn.tag() == TAG_FUNC { var _rm = gw_call_2(rm_fn, sig, JsVal.of_str("abort"), gw_gp(st.share(), "onAbort")) }
+        var _rj = gw_call_1(gw_gp(st, "reject"), JsVal.of_undefined(), gw_arg(args, 0))
+        return JsVal.of_undefined()
     }
     if op == "udec_after_next" {
         var step = gw_arg(args, 0)
@@ -2704,8 +2793,7 @@ fn gw_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         var ep = gw_gp(st.share(), "endpoint").as_str()
         var aborted bool = gw_gp(sig.share(), "aborted").as_bool()
         if aborted {
-            st.set_str("done", JsVal.of_bool(true))
-            var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv)
+            gw_cstream_cleanup(st)
             return promise_reject(gw_stream_abort_failure(ep, gw_gp(sig, "reason")))
         }
         var it = gw_gp(st.share(), "iter")
@@ -2719,30 +2807,78 @@ fn gw_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
             nok = false
         }
         if !nok {
-            st.set_str("done", JsVal.of_bool(true))
-            var _cl2 = gw_call_0(gw_gp(inv.share(), "close"), inv)
+            gw_cstream_cleanup(st)
             return promise_reject(nerr)
         }
-        return promise_then(promise_resolve(np), gw_mk_cb("cstream_after_next", st.share()), gw_mk_cb("cstream_err", st))
+        var pwr = promise_with_resolvers()
+        var rst = JsVal.of_object()
+        rst.set_str("settled", JsVal.of_bool(false))
+        rst.set_str("resolve", gw_gp(pwr.share(), "resolve"))
+        rst.set_str("reject", gw_gp(pwr.share(), "reject"))
+        rst.set_str("signal", sig.share())
+        rst.set_str("endpoint", JsVal.of_str(ep))
+        rst.set_str("st", st)
+        var on_abort = gw_mk_cb("cstream_race_abort", rst.share())
+        rst.set_str("onAbort", on_abort.share())
+        var add_fn = gw_gp(sig.share(), "addEventListener")
+        if add_fn.tag() == TAG_FUNC {
+            var opts = JsVal.of_object()
+            opts.set_str("once", JsVal.of_bool(true))
+            var _a = gw_call_3(add_fn, sig, JsVal.of_str("abort"), on_abort, opts)
+        }
+        var _p = promise_then(promise_resolve(np), gw_mk_cb("cstream_race_ok", rst.share()), gw_mk_cb("cstream_race_err", rst))
+        return gw_gp(pwr, "promise")
+    }
+    if op == "cstream_race_abort" {
+        var settled bool = gw_gp(st.share(), "settled").as_bool()
+        if settled { return JsVal.of_undefined() }
+        st.set_str("settled", JsVal.of_bool(true))
+        gw_cstream_cleanup(gw_gp(st.share(), "st"))
+        var sig = gw_gp(st.share(), "signal")
+        var ep = gw_gp(st.share(), "endpoint").as_str()
+        var _rj = gw_call_1(gw_gp(st, "reject"), JsVal.of_undefined(), gw_stream_abort_failure(ep, gw_gp(sig, "reason")))
+        return JsVal.of_undefined()
+    }
+    if op == "cstream_race_ok" {
+        var settled bool = gw_gp(st.share(), "settled").as_bool()
+        if settled { return JsVal.of_undefined() }
+        st.set_str("settled", JsVal.of_bool(true))
+        var sig = gw_gp(st.share(), "signal")
+        var rm_fn = gw_gp(sig.share(), "removeEventListener")
+        if rm_fn.tag() == TAG_FUNC { var _rm = gw_call_2(rm_fn, sig, JsVal.of_str("abort"), gw_gp(st.share(), "onAbort")) }
+        var step = gw_arg(args, 0)
+        var inner_st = gw_gp(st.share(), "st")
+        var is_done bool = gw_gp(step.share(), "done").as_bool()
+        if is_done {
+            gw_cstream_cleanup(inner_st)
+            var _rs = gw_call_1(gw_gp(st, "resolve"), JsVal.of_undefined(), gw_uplink_done())
+            return JsVal.of_undefined()
+        }
+        var _rs2 = gw_call_1(gw_gp(st, "resolve"), JsVal.of_undefined(), step)
+        return JsVal.of_undefined()
+    }
+    if op == "cstream_race_err" {
+        var settled bool = gw_gp(st.share(), "settled").as_bool()
+        if settled { return JsVal.of_undefined() }
+        st.set_str("settled", JsVal.of_bool(true))
+        var sig = gw_gp(st.share(), "signal")
+        var rm_fn = gw_gp(sig.share(), "removeEventListener")
+        if rm_fn.tag() == TAG_FUNC { var _rm = gw_call_2(rm_fn, sig, JsVal.of_str("abort"), gw_gp(st.share(), "onAbort")) }
+        gw_cstream_cleanup(gw_gp(st.share(), "st"))
+        var _rj = gw_call_1(gw_gp(st, "reject"), JsVal.of_undefined(), gw_arg(args, 0))
+        return JsVal.of_undefined()
     }
     if op == "cstream_after_next" {
         var step = gw_arg(args, 0)
         var is_done bool = gw_gp(step.share(), "done").as_bool()
         if is_done {
-            st.set_str("done", JsVal.of_bool(true))
-            var inv = gw_gp(st.share(), "invocation")
-            var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv)
-            var it = gw_gp(st, "iter")
-            var rf = gw_gp(it.share(), "return")
-            if rf.tag() == TAG_FUNC { var _r = gw_call_0(rf, it) }
+            gw_cstream_cleanup(st)
             return promise_resolve(gw_uplink_done())
         }
         return promise_resolve(step)
     }
     if op == "cstream_err" {
-        st.set_str("done", JsVal.of_bool(true))
-        var inv = gw_gp(st, "invocation")
-        var _cl = gw_call_0(gw_gp(inv.share(), "close"), inv)
+        gw_cstream_cleanup(st)
         return promise_reject(gw_arg(args, 0))
     }
     if op == "cstream_return" {
@@ -2762,6 +2898,12 @@ fn gw_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         return gw_evq_next(st)
     }
     if op == "evq_return" {
+        var sig = gw_gp(st.share(), "signal")
+        var on_a = gw_gp(st.share(), "onAbort")
+        var rm_fn = gw_gp(sig.share(), "removeEventListener")
+        if rm_fn.tag() == TAG_FUNC && on_a.tag() == TAG_FUNC {
+            var _rm = gw_call_2(rm_fn, sig, JsVal.of_str("abort"), on_a)
+        }
         gw_evq_end(gw_gp(st, "queue"))
         return promise_resolve(gw_uplink_done())
     }
@@ -2805,6 +2947,7 @@ fn gw_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         var err = reason.share()
         if !gw_is_object(reason.share()) {
             err = gw_make_err("typert gateway: Remote event was cancelled")
+            err.set_str("cause", reason)
         }
         gw_cancel_event(gw_gp(st.share(), "svc"), gw_gp(st, "pending"), err)
         return JsVal.of_undefined()
@@ -2846,26 +2989,26 @@ fn gw_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
             var _res2 = gw_call_1(gw_gp(st.share(), "resolveDone"), JsVal.of_undefined(), JsVal.of_undefined())
             return JsVal.of_undefined()
         }
-        if gw_has(dispatch.share(), "context") {
-            gw_start_remote_event(gw_gp(st.share(), "svc"), dispatch)
-        } else {
-            gw_broadcast_event(gw_gp(st.share(), "svc"), dispatch)
+        var cok = true
+        var cerr = JsVal.of_undefined()
+        try {
+            if gw_has(dispatch.share(), "context") {
+                gw_start_remote_event(gw_gp(st.share(), "svc"), dispatch)
+            } else {
+                gw_broadcast_event(gw_gp(st.share(), "svc"), dispatch)
+            }
+            gw_consume_pump(st.share())
+        } catch m {
+            cerr = take_thrown_val(m)
+            cok = false
         }
-        gw_consume_pump(st)
+        if !cok {
+            gw_fail_remote_event_source(st, cerr)
+        }
         return JsVal.of_undefined()
     }
     if op == "consume_err" {
-        var err = gw_arg(args, 0)
-        var svc = gw_gp(st.share(), "svc")
-        var reg = gw_gp(st.share(), "reg")
-        var sig = gw_gp(st.share(), "signal")
-        var aborted bool = gw_gp(sig, "aborted").as_bool()
-        if gw_gp(svc.share(), "_remoteEvents").same_ref(reg) && !aborted {
-            gw_close_remote_events(svc.share(), err.share())
-            svc.set_str("_remoteEvents", JsVal.of_undefined())
-            var _a = gw_call_1(gw_gp(gw_gp(st.share(), "lifetime"), "abort"), gw_gp(st.share(), "lifetime"), err)
-        }
-        var _res = gw_call_1(gw_gp(st, "resolveDone"), JsVal.of_undefined(), JsVal.of_undefined())
+        gw_fail_remote_event_source(st, gw_arg(args, 0))
         return JsVal.of_undefined()
     }
     if op == "unreg_remote_events" {
