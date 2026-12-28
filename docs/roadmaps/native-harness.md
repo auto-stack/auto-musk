@@ -285,6 +285,7 @@ R1 的四个文件已完成 Win64 原生对照。已交付范围见[设计 §2.1
 | 计划 | 范围与前置 | 核心能力与验收 | 状态 |
 |---|---|---|---|
 | [PLAN-201](../plans/archived/201-dsh-api-gateway-core.md) · `@deepseek-ai/dsh-api-gateway` 协议底座与流服务端（**第 1/3 片，5/12 文件**） | `packages/api/gateway/src/{remote-error-codes,types,access,stream-protocol,stream-server}.ts`（前置 `001`, `010`, `022`, `027`, `034`, `043`, `044`；余下 7 文件交接 `PLAN-202` / `PLAN-203`） | 21 项错误码、`Typert*` 类型、`callResources`/`eventResources`、帧/事件协议与投影、`rejectRemoteStreamUpgrade`/`UplinkInbox`/`create_mux_connection`（显式 `streamId` 错误归属、异步下行泵与全路径清理）；Vitest `54/54`、4/4 Auto/TS 轨迹与 5/5 变异击杀全绿（物理 Node `ws` 承载记入 `[gaps]`） | 已完成（[交付报告](../reports/201-dsh-api-gateway-core.md) · [复审](../reviews/201-dsh-api-gateway-core.md) · [stream-server](../../upstream/maps/packages/api/gateway/src/stream-server.toml)） |
+| [PLAN-202](../plans/archived/202-dsh-api-gateway-host.md) · `@deepseek-ai/dsh-api-gateway` 宿主分发网关与远程事件中继（**第 2/3 片，6/12 文件**） | `packages/api/gateway/src/index.ts`（前置 `001`, `010`, `022`, `027`, `034`, `043`, `044`, `201`；余下 6 份 `src/client/*.ts` 交接 `PLAN-203`） | `TypertGatewayError`/`Config`/`TypertGatewayService`、strict/withdrawn/SRC 解析与参数校验、非 owner 先于 lookup/Context 鉴权、`encodeRpcResult`（始终保留 `value` 键）、`UplinkDecoder`/`cancellableStream` 取消竞态与清理、`$events`/`$events/result` 远程事件中继；5 份宿主 Vitest `171/171`、4/4 Auto/TS 轨迹与 5/5 变异击杀全绿 | 已完成（[交付报告](../reports/202-dsh-api-gateway-host.md) · [复审](../reviews/202-dsh-api-gateway-host.md) · [index](../../upstream/maps/packages/api/gateway/src/index.toml)） |
 
 ## 依赖驱动的后续批次
 
