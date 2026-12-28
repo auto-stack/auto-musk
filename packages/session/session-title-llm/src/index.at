@@ -1,0 +1,570 @@
+// Pure Auto `@deepseek-ai/dsh-session-title-llm` mirrored from
+// `packages/session/session-title-llm/src/index.ts`
+// (blob 0e09938fe31927ebebe164da1fbb4b7b3b0cf3ec) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.Schema
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use util_values.index.assert_never
+use util_values.index.deep_freeze
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+use dsh_timeout.index.deadline
+use dsh_timeout.index.sym_dispose
+use dsh_llm.index.block_assembler_create
+use dsh_llm.index.create_user_message
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at`.
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+const TAG_FLOAT int = 13
+
+const FN_REGULAR int = 0
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+/// Capability-owned timeout reason code for auxiliary title requests.
+pub const SESSION_TITLE_TIMEOUT_CODE Str = "SESSION_TITLE_TIMEOUT"
+
+fn stl_gp(obj JsVal, key Str) JsVal {
+    var t = obj.tag()
+    if t == TAG_UNDEF || t == TAG_NULL {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn stl_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn stl_call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn stl_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn stl_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn stl_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn stl_is_config_key(key Str) bool {
+    return key == "maxInputBytes" || key == "maxOutputTokens" || key == "timeoutMs" || key == "provider" || key == "model"
+}
+
+fn stl_is_positive_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() > 0
+    }
+    if t == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || f <= 0.0d || f > MAX_SAFE_INT_F64 {
+            return false
+        }
+        return f.to(i64).to(f64) == f
+    }
+    return false
+}
+
+fn stl_to_f64(v JsVal) f64 {
+    if v.tag() == TAG_INT {
+        return v.as_int().to(f64)
+    }
+    return v.as_f64()
+}
+
+fn stl_assert_positive_integer(field Str, value JsVal) void {
+    var ok = stl_is_positive_int(value)
+    if !ok {
+        throw_plain_error("Error", "session-title-llm: " + field + " must be a positive integer")
+    }
+}
+
+/// Shared UTF-8 byte length matching Node `Buffer.byteLength(s, 'utf8')`.
+fn stl_utf8_byte_len(s Str) int {
+    var units = str_to_utf16(s)
+    var n = units.len()
+    var total = 0
+    var i = 0
+    while i < n {
+        var cu = units.get(i)
+        if cu >= 0xD800 && cu <= 0xDBFF && i + 1 < n {
+            var next_cu = units.get(i + 1)
+            if next_cu >= 0xDC00 && next_cu <= 0xDFFF {
+                total = total + 4
+                i = i + 2
+                continue
+            }
+        }
+        if cu <= 0x7F {
+            total = total + 1
+        } else if cu <= 0x7FF {
+            total = total + 2
+        } else {
+            total = total + 3
+        }
+        i = i + 1
+    }
+    return total
+}
+
+fn stl_throw_if_aborted(sig JsVal) void {
+    if is_nullable(sig.share()) || sig.tag() == TAG_UNDEF {
+        return
+    }
+    var fn_v = stl_gp(sig.share(), "throwIfAborted")
+    if fn_v.tag() == TAG_FUNC {
+        var _u = stl_call_0(fn_v, sig)
+        return
+    }
+    var ab_f bool = stl_gp(sig.share(), "aborted").is_falsy()
+    if !ab_f {
+        throw_js_val(stl_gp(sig, "reason"))
+    }
+}
+
+fn stl_dispose_deadline(dl JsVal) void {
+    if is_nullable(dl.share()) || dl.tag() == TAG_UNDEF {
+        return
+    }
+    var disp = proxy_get(dl.share(), JsKey.sym(sym_dispose()), dl.share())
+    if disp.tag() == TAG_FUNC {
+        var _u = stl_call_0(disp, dl)
+        return
+    }
+    var disp_named = stl_gp(dl.share(), "dispose")
+    if disp_named.tag() == TAG_FUNC {
+        var _u2 = stl_call_0(disp_named, dl)
+    }
+}
+
+fn stl_shallow_copy_obj(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    if src.tag() == TAG_OBJECT {
+        var keys = src.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            out.set_str(k.clone(), stl_gp(src.share(), k))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn stl_copy_array(src JsVal) JsVal {
+    var out = JsVal.of_array()
+    if src.tag() == TAG_ARRAY || src.tag() == TAG_FROZEN_ARRAY {
+        var i = 0
+        while i < src.arr_len() {
+            out.arr_push(src.arr_get(i))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+/// Shared Loader field schemas with no library defaults (`SessionTitleLlmConfigFields`).
+pub fn session_title_llm_config_fields() JsVal {
+    var fields = JsVal.of_object()
+    var max_in = schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).required(true)
+    var max_out = schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).required(true)
+    var timeout_s = schema_number().step(JsVal.of_int(1)).min(JsVal.of_int(1)).max(JsVal.of_int(MAX_TIMER_DELAY_MS)).required(true)
+    var prov = schema_string()
+    var mdl = schema_string()
+    fields.set_str("maxInputBytes", max_in.raw)
+    fields.set_str("maxOutputTokens", max_out.raw)
+    fields.set_str("timeoutMs", timeout_s.raw)
+    fields.set_str("provider", prov.raw)
+    fields.set_str("model", mdl.raw)
+    return fields
+}
+
+/// Shared Loader schema with no library defaults (`SessionTitleLlmConfigSchema`).
+pub fn session_title_llm_config_schema() Schema {
+    return schema_object(session_title_llm_config_fields())
+}
+
+/// Validate and detach required execution controls (`resolveSessionTitleLlmConfig`).
+pub fn resolve_session_title_llm_config(config JsVal) JsVal {
+    var t = config.tag()
+    if t != TAG_OBJECT && t != TAG_ARRAY && t != TAG_FROZEN_ARRAY {
+        throw_plain_error("Error", "session-title-llm: configuration is required")
+    }
+    var keys = config.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        var known = stl_is_config_key(k.clone())
+        if !known {
+            throw_plain_error("Error", "session-title-llm: unknown config key \"" + k + "\"")
+        }
+        i = i + 1
+    }
+    var max_in = stl_gp(config.share(), "maxInputBytes")
+    var max_out = stl_gp(config.share(), "maxOutputTokens")
+    var timeout_ms = stl_gp(config.share(), "timeoutMs")
+    stl_assert_positive_integer("maxInputBytes", max_in)
+    stl_assert_positive_integer("maxOutputTokens", max_out)
+    stl_assert_positive_integer("timeoutMs", timeout_ms.share())
+    if stl_to_f64(timeout_ms) > MAX_TIMER_DELAY_MS.to(f64) {
+        throw_plain_error("Error", "session-title-llm: timeoutMs must not exceed " + MAX_TIMER_DELAY_MS.to(Str))
+    }
+    var prov = stl_gp(config.share(), "provider")
+    var mdl = stl_gp(config.share(), "model")
+    var has_prov = prov.tag() != TAG_UNDEF
+    var has_mdl = mdl.tag() != TAG_UNDEF
+    if has_prov != has_mdl {
+        throw_plain_error("Error", "session-title-llm: provider and model must be supplied together")
+    }
+    if has_prov {
+        var prov_bad = prov.tag() != TAG_STR || prov.as_str().len() == 0
+        var mdl_bad = mdl.tag() != TAG_STR || mdl.as_str().len() == 0
+        if prov_bad || mdl_bad {
+            throw_plain_error("Error", "session-title-llm: provider and model overrides must be non-empty strings")
+        }
+    }
+    return deep_freeze(stl_shallow_copy_obj(config))
+}
+
+fn stl_resolve_route(config JsVal, request JsVal) JsVal {
+    var prov = stl_gp(config.share(), "provider")
+    var mdl = stl_gp(config.share(), "model")
+    if prov.tag() != TAG_UNDEF && mdl.tag() != TAG_UNDEF {
+        var out = JsVal.of_object()
+        out.set_str("provider", prov)
+        out.set_str("model", mdl)
+        return out
+    }
+    var route = stl_gp(request, "route")
+    if route.tag() == TAG_UNDEF {
+        throw_plain_error("Error", "session-title-llm: no logged request route is available; configure provider and model together")
+    }
+    return route
+}
+
+fn stl_terminal_finish(finish JsVal) JsVal {
+    var kind_v = stl_gp(finish.share(), "kind")
+    var kind = ""
+    if kind_v.tag() == TAG_STR {
+        kind = kind_v.as_str()
+    }
+    if kind == "stop" || kind == "tool-calls" || kind == "max-tokens" {
+        return finish
+    }
+    if kind == "error" || kind == "aborted" {
+        var failure = stl_gp(finish, "failure")
+        var msg_v = stl_gp(failure.share(), "message")
+        var msg = ""
+        if msg_v.tag() == TAG_STR {
+            msg = msg_v.as_str()
+        }
+        var err = new_error_with_stack(msg, "")
+        err.set_str("code", stl_gp(failure, "code"))
+        throw_js_val(err)
+        return JsVal.of_undefined()
+    }
+    assert_never(finish, JsVal.of_str("FinishReason"))
+    return JsVal.of_undefined()
+}
+
+fn stl_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), StlCb { op: op, st: st })
+}
+
+fn stl_pump_next(st JsVal) JsVal {
+    var next_res = JsVal.of_undefined()
+    var failed = false
+    var err_val = JsVal.of_undefined()
+    try {
+        var iter = stl_gp(st.share(), "iter")
+        var next_fn = stl_gp(iter.share(), "next")
+        next_res = stl_call_0(next_fn, iter)
+    } catch m {
+        failed = true
+        err_val = take_thrown_val(m)
+    }
+    if failed {
+        stl_dispose_deadline(stl_gp(st, "callDeadline"))
+        return promise_reject(err_val)
+    }
+    return promise_then(
+        promise_resolve(next_res),
+        stl_mk_cb("pump_step", st.share()),
+        stl_mk_cb("dispose_and_rethrow", st),
+    )
+}
+
+fn stl_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "configure_call" {
+        var controls = stl_arg(args, 0)
+        var model = stl_arg(args, 1)
+        var selector = stl_gp(st.share(), "selector")
+        var effort = stl_call_1(selector, st, model)
+        var out = stl_shallow_copy_obj(controls)
+        if effort.tag() != TAG_UNDEF {
+            out.set_str("reasoningEffort", effort)
+        }
+        return out
+    }
+    if op == "dispose_and_rethrow" {
+        stl_dispose_deadline(stl_gp(st, "callDeadline"))
+        return promise_reject(stl_arg(args, 0))
+    }
+    if op == "after_prepare" {
+        var call = stl_arg(args, 0)
+        var dl = stl_gp(st.share(), "callDeadline")
+        var dl_sig = stl_gp(dl.share(), "signal")
+        var failed = false
+        var err_val = JsVal.of_undefined()
+        var started = false
+        try {
+            var call_cfg = stl_gp(call.share(), "config")
+            var messages = stl_gp(st.share(), "messages")
+            var system_p = stl_gp(st.share(), "system")
+            var request = stl_gp(st.share(), "request")
+            var session = stl_gp(request.share(), "session")
+            var route = stl_gp(st.share(), "route")
+            var max_tokens = stl_gp(st.share(), "maxTokens")
+            var title_provider = stl_gp(st.share(), "titleProvider")
+            var msg_seqs = stl_gp(st.share(), "messageSeqs")
+
+            var opts = stl_shallow_copy_obj(call_cfg.share())
+            opts.set_str("messages", messages.share())
+            opts.set_str("system", system_p.share())
+            opts.set_str("sessionId", stl_gp(session.share(), "id"))
+            opts.set_str("purpose", JsVal.of_str("session-title"))
+            opts.set_str("signal", dl_sig.share())
+            var frozen_opts = deep_freeze(opts)
+
+            var ev = JsVal.of_object()
+            ev.set_str("titleProvider", title_provider)
+            ev.set_str("messageSeqs", stl_copy_array(msg_seqs))
+            ev.set_str("route", route)
+            ev.set_str("system", system_p)
+            ev.set_str("messages", messages)
+            ev.set_str("maxTokens", max_tokens)
+            var re = stl_gp(call_cfg, "reasoningEffort")
+            if re.tag() != TAG_UNDEF {
+                ev.set_str("reasoningEffort", re)
+            }
+            var append_fn = stl_gp(session.share(), "append")
+            var _app = stl_call_2(append_fn, session, JsVal.of_str("session/title-llm-request"), ev)
+
+            stl_throw_if_aborted(dl_sig)
+            var stream_fn = stl_gp(call.share(), "stream")
+            var iterable = stl_call_1(stream_fn, call, frozen_opts)
+            var iter_fn = proxy_get(iterable.share(), JsKey.sym(sym_async_iterator()), iterable.share())
+            var iter = stl_call_0(iter_fn, iterable)
+            st.set_str("iter", iter)
+            started = true
+        } catch m {
+            failed = true
+            err_val = take_thrown_val(m)
+        }
+        if failed || !started {
+            stl_dispose_deadline(dl)
+            return promise_reject(err_val)
+        }
+        return stl_pump_next(st)
+    }
+    if op == "pump_step" {
+        var step = stl_arg(args, 0)
+        var dl = stl_gp(st.share(), "callDeadline")
+        var dl_sig = stl_gp(dl.share(), "signal")
+        var done_f bool = stl_gp(step.share(), "done").is_falsy()
+        if !done_f {
+            var failed_end = false
+            var err_end = JsVal.of_undefined()
+            var res_obj = JsVal.of_undefined()
+            try {
+                stl_throw_if_aborted(dl_sig)
+                var asm_st = stl_gp(st.share(), "assemblerState")
+                var asm = block_assembler_create()
+                asm.state = asm_st
+                var finish = stl_terminal_finish(asm.finish())
+                res_obj = JsVal.of_object()
+                res_obj.set_str("blocks", asm.blocks())
+                res_obj.set_str("finish", finish)
+                res_obj.set_str("model", stl_gp(st, "route"))
+            } catch m {
+                failed_end = true
+                err_end = take_thrown_val(m)
+            }
+            stl_dispose_deadline(dl)
+            if failed_end {
+                return promise_reject(err_end)
+            }
+            return promise_resolve(res_obj)
+        }
+        var failed_chunk = false
+        var err_chunk = JsVal.of_undefined()
+        try {
+            stl_throw_if_aborted(dl_sig)
+            var chunk = stl_gp(step, "value")
+            var asm_st2 = stl_gp(st.share(), "assemblerState")
+            var asm2 = block_assembler_create()
+            asm2.state = asm_st2
+            asm2.push(chunk)
+            st.set_str("assemblerState", asm2.state)
+        } catch m {
+            failed_chunk = true
+            err_chunk = take_thrown_val(m)
+        }
+        if failed_chunk {
+            stl_dispose_deadline(dl)
+            return promise_reject(err_chunk)
+        }
+        return stl_pump_next(st)
+    }
+    return JsVal.of_undefined()
+}
+
+type StlCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return stl_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StlCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Execute one prepared auxiliary title request (`executeSessionTitleLlm`).
+pub fn execute_session_title_llm(
+    ctx JsVal,
+    config JsVal,
+    request JsVal,
+    title_provider JsVal,
+    prepared JsVal,
+) JsVal {
+    var dl = JsVal.of_undefined()
+    var has_dl = false
+    var prep_p = JsVal.of_undefined()
+    var st = JsVal.of_object()
+    var failed = false
+    var err_val = JsVal.of_undefined()
+    try {
+        stl_throw_if_aborted(stl_gp(request.share(), "signal"))
+        var msg_seqs = stl_gp(prepared.share(), "messageSeqs")
+        var seq_len = 0
+        if msg_seqs.tag() == TAG_ARRAY || msg_seqs.tag() == TAG_FROZEN_ARRAY {
+            seq_len = msg_seqs.arr_len()
+        }
+        if seq_len == 0 {
+            throw_plain_error("Error", "session-title-llm: at least one source message is required")
+        }
+        var input_v = stl_gp(prepared.share(), "input")
+        var input_s = ""
+        if input_v.tag() == TAG_STR {
+            input_s = input_v.as_str()
+        }
+        var input_bytes = stl_utf8_byte_len(input_s.clone())
+        var max_in_bytes = stl_to_f64(stl_gp(config.share(), "maxInputBytes"))
+        if input_bytes.to(f64) > max_in_bytes {
+            throw_plain_error(
+                "Error",
+                "session-title-llm: input is " + input_bytes.to(Str) + " bytes, exceeding maxInputBytes " + max_in_bytes.to(i64).to(Str),
+            )
+        }
+        var route = stl_resolve_route(config.share(), request.share())
+        var txt_blk = JsVal.of_object()
+        txt_blk.set_str("type", JsVal.of_str("text"))
+        txt_blk.set_str("text", JsVal.of_str(input_s))
+        var content = JsVal.of_array()
+        content.arr_push(txt_blk)
+        var src = JsVal.of_object()
+        src.set_str("kind", JsVal.of_str("dsh-session-title-llm"))
+        var msg_in = JsVal.of_object()
+        msg_in.set_str("content", content)
+        msg_in.set_str("source", src)
+        var messages = JsVal.of_array()
+        messages.arr_push(create_user_message(msg_in))
+
+        var timeout_ms = stl_gp(config.share(), "timeoutMs")
+        dl = deadline(stl_gp(request.share(), "signal"), timeout_ms, SESSION_TITLE_TIMEOUT_CODE)
+        has_dl = true
+
+        var max_tokens = stl_gp(config, "maxOutputTokens")
+        var prep_cfg = stl_shallow_copy_obj(route.share())
+        prep_cfg.set_str("maxTokens", max_tokens.share())
+
+        var sel_st = JsVal.of_object()
+        sel_st.set_str("selector", stl_gp(prepared.share(), "selectReasoningEffort"))
+        var configure_cb = stl_mk_cb("configure_call", sel_st)
+
+        var asm = block_assembler_create()
+        st.set_str("callDeadline", dl.share())
+        st.set_str("request", request)
+        st.set_str("titleProvider", title_provider)
+        st.set_str("messageSeqs", msg_seqs)
+        st.set_str("system", stl_gp(prepared, "system"))
+        st.set_str("messages", messages)
+        st.set_str("route", route)
+        st.set_str("maxTokens", max_tokens)
+        st.set_str("assemblerState", asm.state)
+
+        var llm = stl_gp(ctx, "llm")
+        var prep_fn = stl_gp(llm.share(), "prepareCall")
+        var dl_sig = stl_gp(dl.share(), "signal")
+        prep_p = stl_call_3(prep_fn, llm, prep_cfg, dl_sig, configure_cb)
+    } catch m {
+        failed = true
+        err_val = take_thrown_val(m)
+    }
+    if failed {
+        if has_dl {
+            stl_dispose_deadline(dl)
+        }
+        return promise_reject(err_val)
+    }
+    return promise_then(
+        promise_resolve(prep_p),
+        stl_mk_cb("after_prepare", st.share()),
+        stl_mk_cb("dispose_and_rethrow", st),
+    )
+}
