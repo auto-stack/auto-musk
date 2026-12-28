@@ -1,0 +1,438 @@
+// Pure Auto `@deepseek-ai/dsh-api-gateway` resource resolution mirrored from
+// `packages/api/gateway/src/access.ts`
+// (blob f68079c47ec3c446fd0fa85a431532fc34b1c388) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+var _global_resources_box List<JsVal> = List<JsVal>.new()
+
+fn ac_global_resources() JsVal {
+    if _global_resources_box.len() > 0 {
+        return _global_resources_box.get(0).share()
+    }
+    var g = JsVal.of_object()
+    g.set_str("kind", JsVal.of_str("global"))
+    var frozen_g = g.freeze()
+    var arr = JsVal.of_array()
+    arr.arr_push(frozen_g)
+    var frozen_arr = arr.freeze()
+    _global_resources_box.push(frozen_arr.share())
+    return frozen_arr
+}
+
+fn ac_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ac_invalid_sentinel() JsVal {
+    return JsVal.of_str("invalid")
+}
+
+fn ac_is_invalid(val JsVal) bool {
+    return val.tag() == TAG_STR && val.as_str() == "invalid"
+}
+
+fn ac_default_field_id(descriptor JsVal, args JsVal, field Str) JsVal {
+    var params = ac_gp(descriptor, "parameters")
+    if params.tag() != TAG_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var plen = params.arr_len()
+    var i = 0
+    while i < plen {
+        var param = params.arr_get(i)
+        var wire = ac_gp(param, "wire")
+        if wire.tag() == TAG_STR && wire.as_str() == field {
+            return ac_gp(args, field)
+        }
+        i = i + 1
+    }
+    var j = 0
+    while j < plen {
+        var p2 = params.arr_get(j)
+        var wire2 = ac_gp(p2, "wire")
+        if wire2.tag() == TAG_STR {
+            var val = ac_gp(args, wire2.as_str())
+            var vt = val.tag()
+            if vt == TAG_OBJECT {
+                var fk = JsKey.str(field.clone())
+                var has_f bool = val.has_own(fk)
+                if !has_f {
+                    return JsVal.of_undefined()
+                }
+                return proxy_get(val.share(), JsKey.str(field), val)
+            }
+        }
+        j = j + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn ac_read_ids(fn_val JsVal, call_args List<JsVal>, absent JsVal) JsVal {
+    var r = JsVal.of_undefined()
+    var failed = false
+    try {
+        r = proxy_apply(fn_val, JsVal.of_undefined(), call_args)
+    } catch m {
+        var _e = take_thrown_val(m)
+        failed = true
+    }
+    if failed {
+        return ac_invalid_sentinel()
+    }
+    var vt = r.tag()
+    if vt == TAG_UNDEFINED {
+        return absent
+    }
+    if vt != TAG_ARRAY {
+        var single = JsVal.of_array()
+        single.arr_push(r)
+        return single
+    }
+    if r.arr_len() == 0 {
+        return ac_invalid_sentinel()
+    }
+    return r
+}
+
+fn ac_collect(resources JsVal, kind Str, ids JsVal) bool {
+    if ac_is_invalid(ids) {
+        return false
+    }
+    if ids.tag() != TAG_ARRAY {
+        return false
+    }
+    var n = ids.arr_len()
+    var i = 0
+    while i < n {
+        var id = ids.arr_get(i)
+        if id.tag() != TAG_STR || id.as_str().len() == 0 {
+            return false
+        }
+        var entry = JsVal.of_object()
+        entry.set_str("kind", JsVal.of_str(kind.clone()))
+        entry.set_str("id", id)
+        resources.arr_push(entry)
+        i = i + 1
+    }
+    return true
+}
+
+fn ac_map_find(keys List<Str>, vals List<JsVal>, k Str) int {
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i) == k {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn ac_map_set(keys List<Str>, vals List<JsVal>, k Str, v JsVal) void {
+    var idx = ac_map_find(keys, vals, k.clone())
+    if idx >= 0 {
+        vals.set(idx, v)
+    } else {
+        keys.push(k.clone())
+        vals.push(v.move)
+    }
+}
+
+fn ac_lookup_resources(typert JsVal, descriptor JsVal, args JsVal, out_keys List<Str>, out_vals List<JsVal>) void {
+    var receiver = ac_gp(descriptor.share(), "invocation")
+    if !is_nullable(receiver) {
+        var rk = ac_gp(receiver.share(), "kind")
+        if rk.tag() == TAG_STR && rk.as_str() == "context" {
+            var ctx_name = ac_gp(receiver.share(), "context")
+            var ctx_wire = ac_gp(receiver, "wire")
+            var contexts_svc = ac_gp(typert.share(), "contexts")
+            var get_host = ac_gp(contexts_svc.share(), "getHost")
+            if get_host.tag() == TAG_FUNC {
+                var a = List<JsVal>.new()
+                a.push(ctx_name.move)
+                var adapter = proxy_apply(get_host, contexts_svc, a)
+                var res_kind = ac_gp(adapter, "resource")
+                if res_kind.tag() == TAG_STR && ctx_wire.tag() == TAG_STR {
+                    var cid = ac_gp(args.share(), ctx_wire.as_str())
+                    var arr = JsVal.of_array()
+                    arr.arr_push(cid)
+                    ac_map_set(out_keys, out_vals, res_kind.as_str(), arr)
+                }
+            }
+        }
+    }
+    var params = ac_gp(descriptor, "parameters")
+    if params.tag() != TAG_ARRAY {
+        return
+    }
+    var lookups_svc = ac_gp(typert, "lookups")
+    var get_lookup = ac_gp(lookups_svc.share(), "get")
+    var plen = params.arr_len()
+    var i = 0
+    while i < plen {
+        var param = params.arr_get(i)
+        var lname = ac_gp(param.share(), "lookup")
+        if lname.tag() != TAG_UNDEFINED {
+            var lwire = ac_gp(param, "wire")
+            if get_lookup.tag() == TAG_FUNC && lwire.tag() == TAG_STR {
+                var la = List<JsVal>.new()
+                la.push(lname.move)
+                var provider = proxy_apply(get_lookup.share(), lookups_svc.share(), la)
+                var rk2 = ac_gp(provider, "resource")
+                var id_v = ac_gp(args.share(), lwire.as_str())
+                if rk2.tag() == TAG_STR && id_v.tag() != TAG_UNDEFINED {
+                    var kstr = rk2.as_str()
+                    var existing = ac_map_find(out_keys, out_vals, kstr.clone())
+                    if existing >= 0 {
+                        out_vals.get(existing).share().arr_push(id_v)
+                    } else {
+                        var list_v = JsVal.of_array()
+                        list_v.arr_push(id_v)
+                        ac_map_set(out_keys, out_vals, kstr, list_v)
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn ac_call_source_thunk(st JsVal) JsVal {
+    var mode = ac_gp(st.share(), "mode").as_str()
+    if mode == "decl_resolve" {
+        var resolve_fn = ac_gp(st.share(), "resolve")
+        var ctx_obj = JsVal.of_object()
+        ctx_obj.set_str("args", ac_gp(st.share(), "args"))
+        ctx_obj.set_str("parameters", ac_gp(st.share(), "parameters"))
+        var cargs = List<JsVal>.new()
+        cargs.push(ctx_obj.move)
+        var r = JsVal.of_undefined()
+        var failed = false
+        try {
+            r = proxy_apply(resolve_fn, JsVal.of_undefined(), cargs)
+        } catch m {
+            var _e = take_thrown_val(m)
+            failed = true
+        }
+        if failed {
+            return ac_invalid_sentinel()
+        }
+        if r.tag() == TAG_ARRAY {
+            return ac_invalid_sentinel()
+        }
+        if r.tag() == TAG_UNDEFINED {
+            return JsVal.of_array()
+        }
+        var out = JsVal.of_array()
+        out.arr_push(r)
+        return out
+    }
+    if mode == "decl_field" {
+        var id = ac_default_field_id(ac_gp(st.share(), "descriptor"), ac_gp(st.share(), "args"), ac_gp(st, "field").as_str())
+        if id.tag() == TAG_ARRAY {
+            return ac_invalid_sentinel()
+        }
+        if id.tag() == TAG_UNDEFINED {
+            return JsVal.of_array()
+        }
+        var out2 = JsVal.of_array()
+        out2.arr_push(id)
+        return out2
+    }
+    if mode == "lookup" {
+        return ac_gp(st, "ids")
+    }
+    if mode == "reader" {
+        var reader_fn = ac_gp(st.share(), "reader")
+        var pos_arr = ac_gp(st, "pos")
+        var rargs = List<JsVal>.new()
+        var ri = 0
+        var rn = pos_arr.arr_len()
+        while ri < rn {
+            rargs.push(pos_arr.arr_get(ri))
+            ri = ri + 1
+        }
+        return ac_read_ids(reader_fn, rargs, JsVal.of_array())
+    }
+    return ac_invalid_sentinel()
+}
+
+type AccessThunkCb as JsCallable {
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        var _t = this_arg
+        var _a = args
+        return ac_call_source_thunk(.st.share())
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AccessThunkCb { st: .st.share() }
+        return c
+    }
+}
+
+fn ac_mk_thunk(st JsVal) JsVal {
+    return register_js_function("ac_thunk", FN_REGULAR, false, JsVal.of_undefined(), AccessThunkCb { st: st })
+}
+
+/// Resolve the resources one Remote call touches (`callResources`).
+pub fn call_resources(typert JsVal, readers JsVal, descriptor JsVal, args JsVal, signal JsVal) JsVal {
+    var src_keys = List<Str>.new()
+    var src_vals = List<JsVal>.new()
+
+    var pos_arr = JsVal.of_array()
+    var params = ac_gp(descriptor.share(), "parameters")
+    if params.tag() == TAG_ARRAY {
+        var pi = 0
+        var pn = params.arr_len()
+        while pi < pn {
+            var p = params.arr_get(pi)
+            var pw = ac_gp(p, "wire")
+            if pw.tag() == TAG_STR {
+                pos_arr.arr_push(ac_gp(args.share(), pw.as_str()))
+            } else {
+                pos_arr.arr_push(JsVal.of_undefined())
+            }
+            pi = pi + 1
+        }
+    }
+    var cancel = ac_gp(descriptor.share(), "cancellation")
+    if cancel.tag() != TAG_UNDEFINED {
+        pos_arr.arr_push(signal)
+    }
+
+    // 1. Default resource declarations from typert.resources.entries()
+    var res_svc = ac_gp(typert.share(), "resources")
+    var entries_fn = ac_gp(res_svc.share(), "entries")
+    if entries_fn.tag() == TAG_FUNC {
+        var entries = proxy_apply(entries_fn, res_svc, List<JsVal>.new())
+        if entries.tag() == TAG_ARRAY {
+            var ei = 0
+            var en = entries.arr_len()
+            while ei < en {
+                var decl = entries.arr_get(ei)
+                var kind_v = ac_gp(decl.share(), "kind")
+                if kind_v.tag() == TAG_STR {
+                    var res_fn = ac_gp(decl.share(), "resolve")
+                    var st = JsVal.of_object()
+                    if res_fn.tag() != TAG_UNDEFINED {
+                        st.set_str("mode", JsVal.of_str("decl_resolve"))
+                        st.set_str("resolve", res_fn)
+                        st.set_str("args", args.share())
+                        st.set_str("parameters", params.share())
+                    } else {
+                        st.set_str("mode", JsVal.of_str("decl_field"))
+                        st.set_str("descriptor", descriptor.share())
+                        st.set_str("args", args.share())
+                        st.set_str("field", ac_gp(decl, "field"))
+                    }
+                    ac_map_set(src_keys, src_vals, kind_v.as_str(), ac_mk_thunk(st))
+                }
+                ei = ei + 1
+            }
+        }
+    }
+
+    // 2. Lookup parameters and Context receiver identity
+    var lk_keys = List<Str>.new()
+    var lk_vals = List<JsVal>.new()
+    ac_lookup_resources(typert, descriptor, args, lk_keys, lk_vals)
+    var li = 0
+    while li < lk_keys.len() {
+        var lst = JsVal.of_object()
+        lst.set_str("mode", JsVal.of_str("lookup"))
+        lst.set_str("ids", lk_vals.get(li).share())
+        ac_map_set(src_keys, src_vals, lk_keys.get(li).clone(), ac_mk_thunk(lst))
+        li = li + 1
+    }
+
+    // 3. Method-declared readers override earlier sources for their kind while keeping position.
+    if !is_nullable(readers) && readers.tag() == TAG_OBJECT {
+        var rkeys = readers.own_enumerable_string_keys()
+        var ri = 0
+        while ri < rkeys.len() {
+            var rkind = rkeys.get(ri).clone()
+            var rfn = ac_gp(readers.share(), rkind.clone())
+            var rst = JsVal.of_object()
+            rst.set_str("mode", JsVal.of_str("reader"))
+            rst.set_str("reader", rfn)
+            rst.set_str("pos", pos_arr.share())
+            ac_map_set(src_keys, src_vals, rkind, ac_mk_thunk(rst))
+            ri = ri + 1
+        }
+    }
+
+    var resources = JsVal.of_array()
+    var ci = 0
+    while ci < src_keys.len() {
+        var thunk = src_vals.get(ci).share()
+        var ids = proxy_apply(thunk, JsVal.of_undefined(), List<JsVal>.new())
+        var ok bool = ac_collect(resources.share(), src_keys.get(ci).clone(), ids)
+        if !ok {
+            return JsVal.of_undefined()
+        }
+        ci = ci + 1
+    }
+    if resources.arr_len() == 0 {
+        return ac_global_resources()
+    }
+    return resources
+}
+
+/// Resolve the resources one forwarded event notification touches (`eventResources`).
+pub fn event_resources(readers JsVal, args JsVal) JsVal {
+    if is_nullable(readers) || readers.tag() != TAG_OBJECT {
+        return ac_global_resources()
+    }
+    var rkeys = readers.own_enumerable_string_keys()
+    if rkeys.len() == 0 {
+        return ac_global_resources()
+    }
+    var call_args = List<JsVal>.new()
+    if args.tag() == TAG_ARRAY {
+        var ai = 0
+        var an = args.arr_len()
+        while ai < an {
+            call_args.push(args.arr_get(ai))
+            ai = ai + 1
+        }
+    }
+    var resources = JsVal.of_array()
+    var i = 0
+    while i < rkeys.len() {
+        var kind = rkeys.get(i).clone()
+        var reader = ac_gp(readers.share(), kind.clone())
+        var rargs = List<JsVal>.new()
+        var j = 0
+        while j < call_args.len() {
+            rargs.push(call_args.get(j).share())
+            j = j + 1
+        }
+        var ids = ac_read_ids(reader, rargs, ac_invalid_sentinel())
+        var ok bool = ac_collect(resources.share(), kind, ids)
+        if !ok {
+            return JsVal.of_undefined()
+        }
+        i = i + 1
+    }
+    return resources
+}

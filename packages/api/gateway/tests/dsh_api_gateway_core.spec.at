@@ -1,0 +1,616 @@
+// Auto behavioral trace spec for PLAN-201 (`@deepseek-ai/dsh-api-gateway` slice 1/3).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsSymbol
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_timeout.index.create_abort_controller
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use dsh_api_gateway.stream_protocol.REMOTE_EVENT_RESULT_ENDPOINT
+use dsh_api_gateway.stream_protocol.REMOTE_EVENT_STREAM_ENDPOINT
+use dsh_api_gateway.stream_protocol.REMOTE_STREAM_MUX_PATH
+use dsh_api_gateway.stream_protocol.is_remote_event_agent_id
+use dsh_api_gateway.stream_protocol.is_remote_event_client_id
+use dsh_api_gateway.stream_protocol.is_remote_event_id
+use dsh_api_gateway.stream_protocol.parse_remote_event_result
+use dsh_api_gateway.stream_protocol.parse_remote_stream_client_message
+use dsh_api_gateway.stream_protocol.parse_remote_stream_server_message
+use dsh_api_gateway.stream_protocol.project_remote_event_rejection
+use dsh_api_gateway.stream_protocol.project_remote_event_request
+use dsh_api_gateway.stream_protocol.remote_event_stream_payload
+use dsh_api_gateway.stream_protocol.remote_event_stream_ready
+use dsh_api_gateway.stream_protocol.restore_remote_event_rejection
+use dsh_api_gateway.access.call_resources
+use dsh_api_gateway.access.event_resources
+use dsh_api_gateway.stream_server.create_mux_connection
+use dsh_api_gateway.stream_server.create_uplink_inbox
+use dsh_api_gateway.stream_server.reject_remote_stream_upgrade
+
+const TAG_UNDEFINED int = 0
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn emit(cid Str, step int, op Str, fields JsVal) void {
+    var row = JsVal.of_object()
+    row.set_str("case", JsVal.of_str(cid))
+    row.set_str("step", JsVal.of_int(step))
+    row.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        row.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(row))
+}
+
+fn dispatch_cb(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    var _t = this_arg
+    if op == "parse_client" {
+        return parse_remote_stream_client_message(args.get(0).as_str())
+    }
+    if op == "parse_server" {
+        return parse_remote_stream_server_message(args.get(0).as_str())
+    }
+    if op == "parse_result" {
+        return parse_remote_event_result(args.get(0).share())
+    }
+    if op == "project_req" {
+        return project_remote_event_request(args.get(0).share(), args.get(1).share())
+    }
+    if op == "res_entries" {
+        var d1 = JsVal.of_object()
+        d1.set_str("kind", JsVal.of_str("session"))
+        d1.set_str("field", JsVal.of_str("sessionId"))
+        var d2 = JsVal.of_object()
+        d2.set_str("kind", JsVal.of_str("workspace"))
+        d2.set_str("resolve", mk_cb("decl_ws_resolve", JsVal.of_undefined()))
+        var arr = JsVal.of_array()
+        arr.arr_push(d1)
+        arr.arr_push(d2)
+        return arr
+    }
+    if op == "decl_ws_resolve" {
+        return gp(gp(args.get(0).share(), "args"), "ws")
+    }
+    if op == "ctx_get_host" {
+        if args.get(0).tag() == TAG_STR && args.get(0).as_str() == "agent" {
+            var o = JsVal.of_object()
+            o.set_str("resource", JsVal.of_str("agent"))
+            return o
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "lookup_get" {
+        if args.get(0).tag() == TAG_STR && args.get(0).as_str() == "sessionById" {
+            var o2 = JsVal.of_object()
+            o2.set_str("resource", JsVal.of_str("session"))
+            return o2
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "reader_ws_override" {
+        var expected = gp(st, "signal")
+        if args.len() > 2 && args.get(2).share().same_ref(expected) {
+            return JsVal.of_str("ws-override")
+        }
+        return JsVal.of_str("bad")
+    }
+    if op == "reader_empty" {
+        return JsVal.of_array()
+    }
+    if op == "reader_echo" {
+        return args.get(0).share()
+    }
+    if op == "reader_undef" {
+        return JsVal.of_undefined()
+    }
+    if op == "sock_end" {
+        var prev = gp(st.share(), "buf").as_str()
+        var chunk = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            chunk = args.get(0).as_str()
+        }
+        st.set_str("buf", JsVal.of_str(prev + chunk))
+        return JsVal.of_undefined()
+    }
+    if op == "mux_sock_send" {
+        var frames = gp(st, "frames")
+        if args.len() > 0 { frames.arr_push(args.get(0).share()) }
+        return JsVal.of_undefined()
+    }
+    if op == "mux_sock_close" {
+        st.set_str("closed", JsVal.of_bool(true))
+        if args.len() > 0 { st.set_str("closeCode", args.get(0).share()) }
+        return JsVal.of_undefined()
+    }
+    if op == "mux_fail_map" {
+        var err_m = JsVal.of_object()
+        err_m.set_str("code", JsVal.of_str("gateway/internal"))
+        var msg_s = "boom"
+        if args.len() > 0 {
+            var mv = gp(args.get(0).share(), "message")
+            if mv.tag() == TAG_STR { msg_s = mv.as_str() }
+        }
+        err_m.set_str("message", JsVal.of_str(msg_s))
+        err_m.set_str("details", JsVal.of_object())
+        return err_m
+    }
+    if op == "mux_open" {
+        var ep = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR { ep = args.get(0).as_str() }
+        if ep == "fail/ep" {
+            var err_o = JsVal.of_object()
+            err_o.set_str("name", JsVal.of_str("Error"))
+            err_o.set_str("message", JsVal.of_str("stream-a-failed"))
+            return promise_reject(err_o)
+        }
+        var ist = JsVal.of_object()
+        ist.set_str("idx", JsVal.of_int(0))
+        var it = JsVal.of_object()
+        it.set_str("next", mk_cb("mux_it_next", ist))
+        return promise_resolve(it)
+    }
+    if op == "mux_it_next" {
+        var idx = gp(st.share(), "idx").as_int()
+        if idx == 0 {
+            st.set_str("idx", JsVal.of_int(1))
+            var r0 = JsVal.of_object()
+            r0.set_str("done", JsVal.of_bool(false))
+            r0.set_str("value", JsVal.of_str("hello"))
+            return promise_resolve(r0)
+        }
+        var r1 = JsVal.of_object()
+        r1.set_str("done", JsVal.of_bool(true))
+        return promise_resolve(r1)
+    }
+    if op == "inbox_on_viol" {
+        st.set_str("violCount", JsVal.of_int(gp(st.share(), "violCount").as_int() + 1))
+        if args.len() > 0 {
+            st.set_str("lastCode", gp(args.get(0).share(), "code"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "inbox_cap_val" {
+        if args.len() > 0 {
+            st.set_str("val", gp(args.get(0).share(), "value"))
+            st.set_str("done", gp(args.get(0).share(), "done"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "inbox_cap_done" {
+        if args.len() > 0 {
+            st.set_str("done2", gp(args.get(0).share(), "done"))
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return dispatch_cb(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), SpecCb { op: op, st: st })
+}
+
+fn err_msg_1(fn_val JsVal, a0 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    var thrown = JsVal.of_undefined()
+    var failed = false
+    try {
+        var _r = proxy_apply(fn_val, JsVal.of_undefined(), args)
+    } catch m {
+        thrown = take_thrown_val(m)
+        failed = true
+    }
+    if !failed {
+        return JsVal.of_null()
+    }
+    var msg = gp(thrown, "message")
+    if msg.tag() == TAG_STR { return msg }
+    return JsVal.of_str("error")
+}
+
+fn err_msg_2(fn_val JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var args = List<JsVal>.new()
+    args.push(a0.move)
+    args.push(a1.move)
+    var thrown = JsVal.of_undefined()
+    var failed = false
+    try {
+        var _r = proxy_apply(fn_val, JsVal.of_undefined(), args)
+    } catch m {
+        thrown = take_thrown_val(m)
+        failed = true
+    }
+    if !failed {
+        return JsVal.of_null()
+    }
+    var msg = gp(thrown, "message")
+    if msg.tag() == TAG_STR { return msg }
+    return JsVal.of_str("error")
+}
+
+fn case_1() void {
+    var cid = "case_1_stream_protocol_frames_and_guards"
+    var f1 = JsVal.of_object()
+    f1.set_str("muxPath", JsVal.of_str(REMOTE_STREAM_MUX_PATH))
+    f1.set_str("evStream", JsVal.of_str(REMOTE_EVENT_STREAM_ENDPOINT))
+    f1.set_str("evResult", JsVal.of_str(REMOTE_EVENT_RESULT_ENDPOINT))
+    f1.set_str("payload", remote_event_stream_payload())
+    f1.set_str("ready", remote_event_stream_ready())
+    f1.set_str("idOk", JsVal.of_bool(is_remote_event_id(JsVal.of_str("e1"))))
+    f1.set_str("idBad", JsVal.of_bool(is_remote_event_id(JsVal.of_str(""))))
+    f1.set_str("clientOk", JsVal.of_bool(is_remote_event_client_id(JsVal.of_str("c1"))))
+    f1.set_str("agentBad", JsVal.of_bool(is_remote_event_agent_id(JsVal.of_int(123))))
+    emit(cid, 1, "constants", f1)
+
+    var open_msg = parse_remote_stream_client_message("{\"type\":\"open\",\"streamId\":\"s1\",\"endpoint\":\"ns/fn\",\"payload\":{\"a\":1}}")
+    var item_noval = parse_remote_stream_client_message("{\"type\":\"item\",\"streamId\":\"s1\"}")
+    var srv_err = parse_remote_stream_server_message("{\"type\":\"error\",\"streamId\":\"s1\",\"error\":{\"code\":\"gateway/protocol\",\"message\":\"bad\",\"details\":{}}}")
+    var pc = mk_cb("parse_client", JsVal.of_undefined())
+    var ps = mk_cb("parse_server", JsVal.of_undefined())
+
+    var f2 = JsVal.of_object()
+    f2.set_str("openType", gp(open_msg.share(), "type"))
+    f2.set_str("openEp", gp(open_msg, "endpoint"))
+    f2.set_str("itemNoValType", gp(item_noval, "type"))
+    f2.set_str("srvErrCode", gp(gp(srv_err, "error"), "code"))
+    f2.set_str("badJson", err_msg_1(pc.share(), JsVal.of_str("{oops")))
+    f2.set_str("nonObj", err_msg_1(pc.share(), JsVal.of_str("[]")))
+    f2.set_str("emptyEp", err_msg_1(pc, JsVal.of_str("{\"type\":\"open\",\"streamId\":\"s1\",\"endpoint\":\"\",\"payload\":{}}")))
+    f2.set_str("badSrvErr", err_msg_1(ps, JsVal.of_str("{\"type\":\"error\",\"streamId\":\"s1\",\"error\":{\"code\":1,\"message\":\"bad\",\"details\":{}}}")))
+    emit(cid, 2, "frames", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_remote_event_protocol_and_projection"
+    var o_next = JsVal.of_object()
+    o_next.set_str("kind", JsVal.of_str("next"))
+    var in1 = JsVal.of_object()
+    in1.set_str("clientId", JsVal.of_str("c1"))
+    in1.set_str("eventId", JsVal.of_str("e1"))
+    in1.set_str("outcome", o_next)
+    var r_next = parse_remote_event_result(in1)
+
+    var v_ok = JsVal.of_object()
+    v_ok.set_str("ok", JsVal.of_bool(true))
+    var o_val = JsVal.of_object()
+    o_val.set_str("kind", JsVal.of_str("result"))
+    o_val.set_str("value", v_ok)
+    var in2 = JsVal.of_object()
+    in2.set_str("clientId", JsVal.of_str("c1"))
+    in2.set_str("eventId", JsVal.of_str("e1"))
+    in2.set_str("outcome", o_val)
+    var r_val = parse_remote_event_result(in2)
+
+    var det = JsVal.of_object()
+    det.set_str("n", JsVal.of_int(2))
+    var e_in = JsVal.of_object()
+    e_in.set_str("name", JsVal.of_str("CustomErr"))
+    e_in.set_str("message", JsVal.of_str("denied"))
+    e_in.set_str("code", JsVal.of_str("E_DENY"))
+    e_in.set_str("details", det)
+    var o_rej = JsVal.of_object()
+    o_rej.set_str("kind", JsVal.of_str("rejected"))
+    o_rej.set_str("error", e_in)
+    var in3 = JsVal.of_object()
+    in3.set_str("clientId", JsVal.of_str("c1"))
+    in3.set_str("eventId", JsVal.of_str("e1"))
+    in3.set_str("outcome", o_rej)
+    var r_rej = parse_remote_event_result(in3)
+
+    var pr = mk_cb("parse_result", JsVal.of_undefined())
+    var bad1_o = JsVal.of_object()
+    bad1_o.set_str("kind", JsVal.of_str("next"))
+    var bad1 = JsVal.of_object()
+    bad1.set_str("clientId", JsVal.of_str(""))
+    bad1.set_str("eventId", JsVal.of_str("e1"))
+    bad1.set_str("outcome", bad1_o)
+
+    var bad2_e = JsVal.of_object()
+    bad2_e.set_str("name", JsVal.of_str("E"))
+    bad2_e.set_str("message", JsVal.of_str("m"))
+    bad2_e.set_str("extra", JsVal.of_int(1))
+    var bad2_o = JsVal.of_object()
+    bad2_o.set_str("kind", JsVal.of_str("rejected"))
+    bad2_o.set_str("error", bad2_e)
+    var bad2 = JsVal.of_object()
+    bad2.set_str("clientId", JsVal.of_str("c1"))
+    bad2.set_str("eventId", JsVal.of_str("e1"))
+    bad2.set_str("outcome", bad2_o)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("nextKind", gp(gp(r_next, "outcome"), "kind"))
+    f1.set_str("valKind", gp(gp(r_val, "outcome"), "kind"))
+    f1.set_str("rejCode", gp(gp(gp(r_rej, "outcome"), "error"), "code"))
+    f1.set_str("badRes", err_msg_1(pr.share(), bad1))
+    f1.set_str("badRejExtra", err_msg_1(pr, bad2))
+    emit(cid, 1, "results", f1)
+
+    var agent = JsVal.of_object()
+    agent.set_str("id", JsVal.of_str("a1"))
+    var ac = create_abort_controller()
+    var sig = gp(ac, "signal")
+    var req = JsVal.of_object()
+    req.set_str("agent", agent.share())
+    req.set_str("signal", sig.share())
+    req.set_str("text", JsVal.of_str("hi"))
+    var proj = project_remote_event_request(req, agent.share())
+
+    var raw_det = JsVal.of_object()
+    raw_det.set_str("x", JsVal.of_int(7))
+    var raw_err = JsVal.of_object()
+    raw_err.set_str("name", JsVal.of_str("BoomError"))
+    raw_err.set_str("message", JsVal.of_str("boom"))
+    raw_err.set_str("code", JsVal.of_str("E_BOOM"))
+    raw_err.set_str("details", raw_det)
+    var rej_obj = project_remote_event_rejection(raw_err)
+    var restored = restore_remote_event_rejection(rej_obj)
+
+    var pq = mk_cb("project_req", JsVal.of_undefined())
+    var wrong_agent = JsVal.of_object()
+    wrong_agent.set_str("id", JsVal.of_str("a2"))
+    var wrong_req = JsVal.of_object()
+    wrong_req.set_str("agent", wrong_agent)
+
+    var sym_req = JsVal.of_object()
+    sym_req.set_str("agent", agent.share())
+    sym_req.set_str("ok", JsVal.of_bool(true))
+    sym_req.set_prop(JsKey.sym(JsSymbol.for_key("s")), JsVal.of_int(1))
+
+    var prq = gp(proj.share(), "request")
+    var f2 = JsVal.of_object()
+    f2.set_str("nullProto", JsVal.of_bool(prq.has_null_proto()))
+    f2.set_str("hasAgent", JsVal.of_bool(prq.has_own(JsKey.str("agent"))))
+    f2.set_str("hasSignal", JsVal.of_bool(gp(proj, "signal").same_ref(sig)))
+    f2.set_str("text", gp(prq, "text"))
+    f2.set_str("wrongAgent", err_msg_2(pq.share(), wrong_req, agent.share()))
+    f2.set_str("symRejected", err_msg_2(pq, sym_req, agent))
+    f2.set_str("restoredName", gp(restored.share(), "name"))
+    f2.set_str("restoredCode", gp(restored.share(), "code"))
+    f2.set_str("restoredMsg", gp(restored, "message"))
+    emit(cid, 2, "projection", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_access_call_and_event_resources"
+    var res_svc = JsVal.of_object()
+    res_svc.set_str("entries", mk_cb("res_entries", JsVal.of_undefined()))
+    var ctx_svc = JsVal.of_object()
+    ctx_svc.set_str("getHost", mk_cb("ctx_get_host", JsVal.of_undefined()))
+    var lk_svc = JsVal.of_object()
+    lk_svc.set_str("get", mk_cb("lookup_get", JsVal.of_undefined()))
+    var typert = JsVal.of_object()
+    typert.set_str("resources", res_svc)
+    typert.set_str("contexts", ctx_svc)
+    typert.set_str("lookups", lk_svc)
+
+    var ac = create_abort_controller()
+    var sig = gp(ac, "signal")
+    var ws_st = JsVal.of_object()
+    ws_st.set_str("signal", sig.share())
+    var readers = JsVal.of_object()
+    readers.set_str("workspace", mk_cb("reader_ws_override", ws_st))
+
+    var inv = JsVal.of_object()
+    inv.set_str("kind", JsVal.of_str("context"))
+    inv.set_str("context", JsVal.of_str("agent"))
+    inv.set_str("wire", JsVal.of_str("agentId"))
+    var p0 = JsVal.of_object()
+    p0.set_str("wire", JsVal.of_str("req"))
+    var p1 = JsVal.of_object()
+    p1.set_str("wire", JsVal.of_str("ws"))
+    var params = JsVal.of_array()
+    params.arr_push(p0)
+    params.arr_push(p1)
+    var desc = JsVal.of_object()
+    desc.set_str("invocation", inv)
+    desc.set_str("parameters", params)
+    desc.set_str("cancellation", JsVal.of_str("signal"))
+    var req_obj = JsVal.of_object()
+    req_obj.set_str("sessionId", JsVal.of_str("s-1"))
+    var args = JsVal.of_object()
+    args.set_str("agentId", JsVal.of_str("ag-1"))
+    args.set_str("req", req_obj)
+    args.set_str("ws", JsVal.of_str("ws-default"))
+    var res1 = call_resources(typert.share(), readers, desc, args, sig.share())
+
+    var empty_res = JsVal.of_object()
+    var empty_typert = JsVal.of_object()
+    empty_typert.set_str("resources", empty_res)
+    empty_typert.set_str("contexts", JsVal.of_object())
+    empty_typert.set_str("lookups", JsVal.of_object())
+    var inv2 = JsVal.of_object()
+    inv2.set_str("kind", JsVal.of_str("service"))
+    var desc2 = JsVal.of_object()
+    desc2.set_str("invocation", inv2)
+    desc2.set_str("parameters", JsVal.of_array())
+    var res_global = call_resources(empty_typert, JsVal.of_undefined(), desc2, JsVal.of_object(), sig.share())
+
+    var bad_readers = JsVal.of_object()
+    bad_readers.set_str("session", mk_cb("reader_empty", JsVal.of_undefined()))
+    var p_ws = JsVal.of_object()
+    p_ws.set_str("wire", JsVal.of_str("ws"))
+    var params3 = JsVal.of_array()
+    params3.arr_push(p_ws)
+    var inv3 = JsVal.of_object()
+    inv3.set_str("kind", JsVal.of_str("service"))
+    var desc3 = JsVal.of_object()
+    desc3.set_str("invocation", inv3)
+    desc3.set_str("parameters", params3)
+    var args3 = JsVal.of_object()
+    args3.set_str("ws", JsVal.of_str("w1"))
+    var res_bad = call_resources(typert, bad_readers, desc3, args3, sig)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("res1", res1)
+    f1.set_str("resGlobal", res_global)
+    f1.set_str("resBadIsUndef", JsVal.of_bool(res_bad.tag() == TAG_UNDEFINED))
+    emit(cid, 1, "call_resources", f1)
+
+    var ev_args = JsVal.of_array()
+    ev_args.arr_push(JsVal.of_str("s-9"))
+    var ev_global = event_resources(JsVal.of_undefined(), ev_args.share())
+    var r_ok = JsVal.of_object()
+    r_ok.set_str("session", mk_cb("reader_echo", JsVal.of_undefined()))
+    var ev_ok = event_resources(r_ok, ev_args.share())
+    var r_un = JsVal.of_object()
+    r_un.set_str("session", mk_cb("reader_undef", JsVal.of_undefined()))
+    var ev_un = event_resources(r_un, ev_args)
+    var f2 = JsVal.of_object()
+    f2.set_str("evGlobal", ev_global)
+    f2.set_str("evOk", ev_ok)
+    f2.set_str("evUndefIsUndef", JsVal.of_bool(ev_un.tag() == TAG_UNDEFINED))
+    emit(cid, 2, "event_resources", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn capture_reject(status int) Str {
+    var st = JsVal.of_object()
+    st.set_str("buf", JsVal.of_str(""))
+    var sock = JsVal.of_object()
+    sock.set_str("end", mk_cb("sock_end", st.share()))
+    reject_remote_stream_upgrade(sock, status)
+    return gp(st, "buf").as_str()
+}
+
+fn verify_stream_server_lifecycle() void {
+    // 1. Verify UplinkInbox push / next / end / overflow violation.
+    var vst = JsVal.of_object()
+    vst.set_str("violCount", JsVal.of_int(0))
+    var ib = create_uplink_inbox(10, "ns/up", mk_cb("inbox_on_viol", vst.share()))
+    var push_fn = gp(ib.share(), "push")
+    var pa = List<JsVal>.new()
+    pa.push(JsVal.of_str("ping"))
+    pa.push(JsVal.of_int(6))
+    var _p1 = proxy_apply(push_fn.share(), ib.share(), pa)
+    var pa2 = List<JsVal>.new()
+    pa2.push(JsVal.of_str("overflow"))
+    pa2.push(JsVal.of_int(6))
+    var _p2 = proxy_apply(push_fn, ib.share(), pa2)
+    if gp(vst.share(), "violCount").as_int() != 1 || gp(vst.share(), "lastCode").as_str() != "gateway/uplink-overflow" {
+        fail("PLAN-201 self-check failed: UplinkInbox overflow violation mismatch")
+    }
+    var ib2 = create_uplink_inbox(16, "ns/up2", mk_cb("inbox_on_viol", vst))
+    var pa3 = List<JsVal>.new()
+    pa3.push(JsVal.of_str("ok-msg"))
+    pa3.push(JsVal.of_int(8))
+    var _p3 = proxy_apply(gp(ib2.share(), "push"), ib2.share(), pa3)
+    var _e3 = proxy_apply(gp(ib2.share(), "end"), ib2.share(), List<JsVal>.new())
+    var cap = JsVal.of_object()
+    var _n1 = promise_then(proxy_apply(gp(ib2.share(), "next"), ib2.share(), List<JsVal>.new()), mk_cb("inbox_cap_val", cap.share()), JsVal.of_undefined())
+    drain_microtasks()
+    var _n2 = promise_then(proxy_apply(gp(ib2, "next"), ib2, List<JsVal>.new()), mk_cb("inbox_cap_done", cap.share()), JsVal.of_undefined())
+    drain_microtasks()
+    var d2_ok bool = gp(cap, "done2").as_bool()
+    if gp(cap.share(), "val").as_str() != "ok-msg" || !d2_ok {
+        fail("PLAN-201 self-check failed: UplinkInbox next/end sequence mismatch")
+    }
+
+    // 2. Verify create_mux_connection concurrent streamId error attribution, downlink pump, and cleanup.
+    var sst = JsVal.of_object()
+    sst.set_str("frames", JsVal.of_array())
+    sst.set_str("closed", JsVal.of_bool(false))
+    var sock = JsVal.of_object()
+    sock.set_str("readyState", JsVal.of_int(1))
+    sock.set_str("send", mk_cb("mux_sock_send", sst.share()))
+    sock.set_str("close", mk_cb("mux_sock_close", sst.share()))
+    var conn = create_mux_connection(sock, mk_cb("mux_open", JsVal.of_undefined()), mk_cb("mux_fail_map", JsVal.of_undefined()), 64)
+    var recv = gp(conn, "receiveText")
+
+    var oa = List<JsVal>.new()
+    oa.push(JsVal.of_str("{\"type\":\"open\",\"streamId\":\"sA\",\"endpoint\":\"fail/ep\",\"payload\":{}}"))
+    var _oa = proxy_apply(recv.share(), JsVal.of_undefined(), oa)
+    var ob = List<JsVal>.new()
+    ob.push(JsVal.of_str("{\"type\":\"open\",\"streamId\":\"sB\",\"endpoint\":\"ok/ep\",\"payload\":{}}"))
+    var _ob = proxy_apply(recv.share(), JsVal.of_undefined(), ob)
+    drain_microtasks()
+
+    var frames = gp(sst.share(), "frames")
+    if frames.arr_len() != 3 {
+        fail("PLAN-201 self-check failed: expected 3 mux frames, got " + frames.arr_len().to(Str))
+    }
+    var saw_err_a = false
+    var saw_item_b = false
+    var saw_end_b = false
+    var fi = 0
+    while fi < frames.arr_len() {
+        var fobj = js_json_parse(frames.arr_get(fi).as_str())
+        var ft = gp(fobj.share(), "type").as_str()
+        var fs = gp(fobj.share(), "streamId").as_str()
+        if ft == "error" && fs == "sA" && gp(gp(fobj.share(), "error"), "message").as_str() == "stream-a-failed" {
+            saw_err_a = true
+        }
+        if ft == "item" && fs == "sB" && gp(fobj, "value").as_str() == "hello" {
+            saw_item_b = true
+        }
+        if ft == "end" && fs == "sB" {
+            saw_end_b = true
+        }
+        fi = fi + 1
+    }
+    if !saw_err_a || !saw_item_b || !saw_end_b {
+        fail("PLAN-201 self-check failed: mux frame attribution or pump mismatch")
+    }
+
+    // Reopening sB after end must succeed (not close with 1008), proving stream cleanup.
+    var ob2 = List<JsVal>.new()
+    ob2.push(JsVal.of_str("{\"type\":\"open\",\"streamId\":\"sB\",\"endpoint\":\"ok/ep\",\"payload\":{}}"))
+    var _ob2 = proxy_apply(recv, JsVal.of_undefined(), ob2)
+    drain_microtasks()
+    if gp(sst, "closed").as_bool() {
+        fail("PLAN-201 self-check failed: completed stream was not cleaned up from mux map")
+    }
+}
+
+fn case_4() void {
+    var cid = "case_4_stream_server_upgrade_rejections"
+    var f1 = JsVal.of_object()
+    f1.set_str("r401", JsVal.of_str(capture_reject(401)))
+    f1.set_str("r403", JsVal.of_str(capture_reject(403)))
+    f1.set_str("r409", JsVal.of_str(capture_reject(409)))
+    emit(cid, 1, "reject_http", f1)
+    verify_stream_server_lifecycle()
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+    return 0
+}

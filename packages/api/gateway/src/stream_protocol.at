@@ -1,0 +1,487 @@
+// Pure Auto `@deepseek-ai/dsh-api-gateway` wire protocol helpers mirrored from
+// `packages/api/gateway/src/stream-protocol.ts`
+// (blob 610fc077801d6970171ac38cf502c752d884f269) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_parse
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use dsh_typert_protocol.index.is_remote_json_value
+
+const TAG_UNDEFINED int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+/// Exact WebSocket route carrying every Typert Remote stream (`REMOTE_STREAM_MUX_PATH`).
+pub const REMOTE_STREAM_MUX_PATH Str = "/api/remote.mux"
+/// Gateway-internal logical stream carrying application-selected Cordis events (`REMOTE_EVENT_STREAM_ENDPOINT`).
+pub const REMOTE_EVENT_STREAM_ENDPOINT Str = "$events"
+/// Gateway-internal unary endpoint returning one Client Remote Event outcome (`REMOTE_EVENT_RESULT_ENDPOINT`).
+pub const REMOTE_EVENT_RESULT_ENDPOINT Str = "$events/result"
+
+var _stream_payload_box List<JsVal> = List<JsVal>.new()
+var _stream_ready_box List<JsVal> = List<JsVal>.new()
+
+/// Empty standard Remote payload used to open the forwarded-event stream (`REMOTE_EVENT_STREAM_PAYLOAD`).
+pub fn remote_event_stream_payload() JsVal {
+    if _stream_payload_box.len() > 0 {
+        return _stream_payload_box.get(0).share()
+    }
+    var o = JsVal.of_object()
+    o.set_str("args", JsVal.of_object())
+    _stream_payload_box.push(o.share())
+    return o
+}
+
+/// Discriminator for the first item proving the Host event source is ready (`REMOTE_EVENT_STREAM_READY`).
+pub fn remote_event_stream_ready() JsVal {
+    if _stream_ready_box.len() > 0 {
+        return _stream_ready_box.get(0).share()
+    }
+    var o = JsVal.of_object()
+    o.set_str("type", JsVal.of_str("ready"))
+    _stream_ready_box.push(o.share())
+    return o
+}
+
+fn sp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_is_record(val JsVal) bool {
+    return val.tag() == TAG_OBJECT
+}
+
+fn sp_is_plain_record(val JsVal) bool {
+    if val.tag() != TAG_OBJECT {
+        return false
+    }
+    var custom_p bool = val.has_custom_proto()
+    return !custom_p
+}
+
+fn sp_valid_id(val JsVal) bool {
+    return val.tag() == TAG_STR && val.as_str().len() > 0
+}
+
+fn sp_exact_keys(val JsVal, expected List<Str>) bool {
+    var keys = val.own_keys()
+    if keys.len() != expected.len() {
+        return false
+    }
+    var i = 0
+    while i < expected.len() {
+        if !val.has_own(JsKey.str(expected.get(i).clone())) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn sp_str_in(list List<Str>, target Str) bool {
+    var i = 0
+    while i < list.len() {
+        if list.get(i) == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn sp_has_only_keys(val JsVal, required List<Str>, optional List<Str>) bool {
+    var ri = 0
+    while ri < required.len() {
+        if !val.has_own(JsKey.str(required.get(ri).clone())) {
+            return false
+        }
+        ri = ri + 1
+    }
+    var keys = val.own_keys()
+    var i = 0
+    while i < keys.len() {
+        if keys.get(i).kind != 0 {
+            return false
+        }
+        var s = keys.get(i).str_key.clone()
+        var in_req bool = sp_str_in(required, s.clone())
+        var in_opt bool = sp_str_in(optional, s)
+        if !in_req && !in_opt {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn sp_is_abort_signal(val JsVal) bool {
+    if val.tag() != TAG_OBJECT {
+        return false
+    }
+    var aborted = sp_gp(val.share(), "aborted")
+    var add_fn = sp_gp(val, "addEventListener")
+    return aborted.tag() == TAG_BOOL && add_fn.tag() == TAG_FUNC
+}
+
+fn sp_string_prop(obj JsVal, key Str) JsVal {
+    if obj.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var v = sp_gp(obj, key)
+    if v.tag() == TAG_STR {
+        return v
+    }
+    return JsVal.of_undefined()
+}
+
+fn sp_val_to_str(val JsVal) Str {
+    var t = val.tag()
+    if t == TAG_STR { return val.as_str() }
+    if t == TAG_UNDEFINED { return "undefined" }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_BOOL {
+        if val.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_INT { return val.as_int().to(Str) }
+    return "[object Object]"
+}
+
+fn sp_keys_2(a Str, b Str) List<Str> {
+    var l = List<Str>.new()
+    l.push(a.clone())
+    l.push(b.clone())
+    return l
+}
+
+fn sp_keys_3(a Str, b Str, c Str) List<Str> {
+    var l = List<Str>.new()
+    l.push(a.clone())
+    l.push(b.clone())
+    l.push(c.clone())
+    return l
+}
+
+fn sp_keys_4(a Str, b Str, c Str, d Str) List<Str> {
+    var l = List<Str>.new()
+    l.push(a.clone())
+    l.push(b.clone())
+    l.push(c.clone())
+    l.push(d.clone())
+    return l
+}
+
+fn sp_throw_error_with_cause(msg Str, cause JsVal) void {
+    var err = new_error_with_stack(msg, "Error: " + msg + "\n    at sp_throw_error_with_cause (<native>:1:1)")
+    if cause.tag() != TAG_UNDEFINED {
+        err.set_str("cause", cause)
+    }
+    throw_js_val(err)
+}
+
+/// Recognize a non-empty Remote Event correlation id (`isRemoteEventId`).
+pub fn is_remote_event_id(value JsVal) bool {
+    return sp_valid_id(value)
+}
+
+/// Recognize a non-empty Remote Event Client id (`isRemoteEventClientId`).
+pub fn is_remote_event_client_id(value JsVal) bool {
+    return sp_valid_id(value)
+}
+
+/// Recognize a non-empty Agent identity (`isRemoteEventAgentId`).
+pub fn is_remote_event_agent_id(value JsVal) bool {
+    return sp_valid_id(value)
+}
+
+fn sp_parse_remote_event_rejection(value JsVal) JsVal {
+    var req = sp_keys_2("name", "message")
+    var opt = sp_keys_2("code", "details")
+    if !sp_is_record(value.share()) || !sp_has_only_keys(value.share(), req, opt) {
+        throw_plain_error("Error", "api gateway: invalid Remote event rejection")
+    }
+    var name_v = sp_gp(value.share(), "name")
+    var msg_v = sp_gp(value.share(), "message")
+    if name_v.tag() != TAG_STR || name_v.as_str().len() == 0 || msg_v.tag() != TAG_STR {
+        throw_plain_error("Error", "api gateway: invalid Remote event rejection")
+    }
+    var has_code bool = value.has_own(JsKey.str("code"))
+    var code_v = sp_gp(value.share(), "code")
+    if has_code && code_v.tag() != TAG_STR {
+        throw_plain_error("Error", "api gateway: invalid Remote event rejection")
+    }
+    var has_det bool = value.has_own(JsKey.str("details"))
+    var det_v = sp_gp(value, "details")
+    if has_det {
+        var det_ok bool = is_remote_json_value(det_v.share())
+        if !det_ok {
+            throw_plain_error("Error", "api gateway: invalid Remote event rejection")
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("name", name_v)
+    out.set_str("message", msg_v)
+    if has_code && code_v.tag() == TAG_STR {
+        out.set_str("code", code_v)
+    }
+    if has_det {
+        out.set_str("details", det_v)
+    }
+    return out
+}
+
+/// Parse one result sent through the Client's `$events/result` HTTP RPC (`parseRemoteEventResult`).
+pub fn parse_remote_event_result(value JsVal) JsVal {
+    if !sp_is_record(value.share()) || !sp_exact_keys(value.share(), sp_keys_3("clientId", "eventId", "outcome")) {
+        throw_plain_error("Error", "api gateway: invalid Remote event result")
+    }
+    var client_id = sp_gp(value.share(), "clientId")
+    var event_id = sp_gp(value.share(), "eventId")
+    var outcome = sp_gp(value, "outcome")
+    if !is_remote_event_client_id(client_id.share()) || !is_remote_event_id(event_id.share()) || !sp_is_record(outcome.share()) {
+        throw_plain_error("Error", "api gateway: invalid Remote event result")
+    }
+    var kind_v = sp_gp(outcome.share(), "kind")
+    if kind_v.tag() != TAG_STR {
+        throw_plain_error("Error", "api gateway: invalid Remote event result")
+    }
+    var kind = kind_v.as_str()
+    var k1 = List<Str>.new()
+    k1.push("kind")
+    if kind == "next" && sp_exact_keys(outcome.share(), k1) {
+        var o_next = JsVal.of_object()
+        o_next.set_str("kind", JsVal.of_str("next"))
+        var r1 = JsVal.of_object()
+        r1.set_str("clientId", client_id)
+        r1.set_str("eventId", event_id)
+        r1.set_str("outcome", o_next)
+        return r1
+    }
+    if kind == "result" {
+        var is_k1 bool = sp_exact_keys(outcome.share(), k1)
+        var is_k2 bool = sp_exact_keys(outcome.share(), sp_keys_2("kind", "value"))
+        if is_k1 || is_k2 {
+            var has_val bool = outcome.has_own(JsKey.str("value"))
+            var val_v = sp_gp(outcome, "value")
+            if !has_val || is_remote_json_value(val_v.share()) {
+                var o_res = JsVal.of_object()
+                o_res.set_str("kind", JsVal.of_str("result"))
+                if has_val {
+                    o_res.set_str("value", val_v)
+                }
+                var r2 = JsVal.of_object()
+                r2.set_str("clientId", client_id)
+                r2.set_str("eventId", event_id)
+                r2.set_str("outcome", o_res)
+                return r2
+            }
+        }
+    }
+    if kind == "rejected" && sp_exact_keys(outcome.share(), sp_keys_2("kind", "error")) {
+        var err_parsed = sp_parse_remote_event_rejection(sp_gp(outcome, "error"))
+        var o_rej = JsVal.of_object()
+        o_rej.set_str("kind", JsVal.of_str("rejected"))
+        o_rej.set_str("error", err_parsed)
+        var r3 = JsVal.of_object()
+        r3.set_str("clientId", client_id)
+        r3.set_str("eventId", event_id)
+        r3.set_str("outcome", o_rej)
+        return r3
+    }
+    throw_plain_error("Error", "api gateway: invalid Remote event result")
+    return JsVal.of_undefined()
+}
+
+/// Remove direct Agent and cancellation fields from one waterfall request (`projectRemoteEventRequest`).
+pub fn project_remote_event_request(value JsVal, subject JsVal) JsVal {
+    if !sp_is_plain_record(value.share()) || !value.has_own(JsKey.str("agent")) {
+        throw_plain_error("TypeError", "api gateway: Remote event request must carry its scoped Agent directly")
+    }
+    var agent_v = sp_gp(value.share(), "agent")
+    if !agent_v.same_ref(subject) {
+        throw_plain_error("TypeError", "api gateway: Remote event request must carry its scoped Agent directly")
+    }
+    var sig_v = sp_gp(value.share(), "signal")
+    if sig_v.tag() != TAG_UNDEFINED && !sp_is_abort_signal(sig_v.share()) {
+        throw_plain_error("TypeError", "api gateway: Remote event request signal must be an AbortSignal")
+    }
+
+    var all_keys = value.own_keys()
+    var enum_str_keys = value.own_enumerable_string_keys()
+    var ki = 0
+    while ki < all_keys.len() {
+        var kk = all_keys.get(ki).kind
+        var ks = all_keys.get(ki).str_key.clone()
+        if kk == 0 && (ks == "agent" || ks == "signal") {
+            ki = ki + 1
+            continue
+        }
+        if kk != 0 || !sp_str_in(enum_str_keys, ks) {
+            throw_plain_error("TypeError", "api gateway: Remote event request has a non-JSON property")
+        }
+        ki = ki + 1
+    }
+
+    var request = JsVal.of_object()
+    request.set_proto(JsVal.of_null())
+    var i = 0
+    while i < enum_str_keys.len() {
+        var k = enum_str_keys.get(i).clone()
+        if k != "agent" && k != "signal" {
+            request.set_str(k.clone(), sp_gp(value.share(), k))
+        }
+        i = i + 1
+    }
+    if !is_remote_json_value(request.share()) {
+        throw_plain_error("TypeError", "api gateway: Remote event request is not lossless JSON data")
+    }
+    var out = JsVal.of_object()
+    out.set_str("request", request)
+    if sig_v.tag() != TAG_UNDEFINED {
+        out.set_str("signal", sig_v)
+    }
+    return out
+}
+
+/// Project an arbitrary rejection to stable, JSON-safe error fields (`projectRemoteEventRejection`).
+pub fn project_remote_event_rejection(reason JsVal) JsVal {
+    var has_rec bool = reason.tag() == TAG_OBJECT
+    var name_v = sp_string_prop(reason.share(), "name")
+    var msg_v = sp_string_prop(reason.share(), "message")
+    var code_v = sp_string_prop(reason.share(), "code")
+    var details_v = JsVal.of_undefined()
+    if has_rec {
+        details_v = sp_gp(reason.share(), "details")
+    }
+    var out = JsVal.of_object()
+    if name_v.tag() == TAG_STR {
+        out.set_str("name", name_v)
+    } else {
+        out.set_str("name", JsVal.of_str("Error"))
+    }
+    if msg_v.tag() == TAG_STR {
+        out.set_str("message", msg_v)
+    } else {
+        out.set_str("message", JsVal.of_str(sp_val_to_str(reason)))
+    }
+    if code_v.tag() == TAG_STR {
+        out.set_str("code", code_v)
+    }
+    if details_v.tag() != TAG_UNDEFINED && is_remote_json_value(details_v.share()) {
+        out.set_str("details", details_v)
+    }
+    return out
+}
+
+/// Recreate a Client rejection for the Host continuation (`restoreRemoteEventRejection`).
+pub fn restore_remote_event_rejection(rejection JsVal) JsVal {
+    var msg = sp_gp(rejection.share(), "message").as_str()
+    var err = new_error_with_stack(msg, "Error: " + msg + "\n    at restore_remote_event_rejection (<native>:1:1)")
+    err.set_str("name", sp_gp(rejection.share(), "name"))
+    var code_v = sp_gp(rejection.share(), "code")
+    if code_v.tag() != TAG_UNDEFINED {
+        err.set_str("code", code_v)
+    }
+    var det_v = sp_gp(rejection, "details")
+    if det_v.tag() != TAG_UNDEFINED {
+        err.set_str("details", det_v)
+    }
+    return err
+}
+
+fn sp_parse_json_object(text Str) JsVal {
+    var decoded = JsVal.of_undefined()
+    var thrown = JsVal.of_undefined()
+    var failed = false
+    try {
+        decoded = js_json_parse(text)
+    } catch m {
+        thrown = take_thrown_val(m)
+        failed = true
+    }
+    if failed {
+        sp_throw_error_with_cause("api gateway: Remote stream message is not JSON", thrown)
+    }
+    if !sp_is_record(decoded.share()) {
+        throw_plain_error("Error", "api gateway: Remote stream message must be an object")
+    }
+    return decoded
+}
+
+/// Parse and validate one browser-to-Host text message (`parseRemoteStreamClientMessage`).
+pub fn parse_remote_stream_client_message(text Str) JsVal {
+    var value = sp_parse_json_object(text)
+    var ty_v = sp_gp(value.share(), "type")
+    var sid_v = sp_gp(value.share(), "streamId")
+    if ty_v.tag() == TAG_STR {
+        var ty = ty_v.as_str()
+        if (ty == "cancel" || ty == "end") && sp_exact_keys(value.share(), sp_keys_2("type", "streamId")) && sp_valid_id(sid_v.share()) {
+            return value
+        }
+        if ty == "item" && sp_valid_id(sid_v.share()) {
+            var is_k2 bool = sp_exact_keys(value.share(), sp_keys_2("type", "streamId"))
+            var is_k3 bool = sp_exact_keys(value.share(), sp_keys_3("type", "streamId", "value"))
+            if is_k2 || is_k3 {
+                var has_val bool = value.has_own(JsKey.str("value"))
+                if !has_val || is_remote_json_value(sp_gp(value.share(), "value")) {
+                    return value
+                }
+            }
+        }
+        if ty == "open" && sp_exact_keys(value.share(), sp_keys_4("type", "streamId", "endpoint", "payload")) && sp_valid_id(sid_v) {
+            var ep_v = sp_gp(value.share(), "endpoint")
+            if ep_v.tag() == TAG_STR && ep_v.as_str().len() > 0 {
+                return value
+            }
+        }
+    }
+    throw_plain_error("Error", "api gateway: invalid Remote stream client message")
+    return JsVal.of_undefined()
+}
+
+/// Parse and validate one Host-to-browser text message (`parseRemoteStreamServerMessage`).
+pub fn parse_remote_stream_server_message(text Str) JsVal {
+    var value = sp_parse_json_object(text)
+    var ty_v = sp_gp(value.share(), "type")
+    var sid_v = sp_gp(value.share(), "streamId")
+    if ty_v.tag() == TAG_STR {
+        var ty = ty_v.as_str()
+        if ty == "item" && sp_valid_id(sid_v.share()) {
+            var is_k2 bool = sp_exact_keys(value.share(), sp_keys_2("type", "streamId"))
+            var is_k3 bool = sp_exact_keys(value.share(), sp_keys_3("type", "streamId", "value"))
+            if is_k2 || is_k3 {
+                return value
+            }
+        }
+        if ty == "end" && sp_exact_keys(value.share(), sp_keys_2("type", "streamId")) && sp_valid_id(sid_v.share()) {
+            return value
+        }
+        if ty == "error" && sp_exact_keys(value.share(), sp_keys_3("type", "streamId", "error")) && sp_valid_id(sid_v) {
+            var err_v = sp_gp(value.share(), "error")
+            if sp_is_record(err_v.share()) && sp_exact_keys(err_v.share(), sp_keys_3("code", "message", "details")) {
+                var code_v = sp_gp(err_v.share(), "code")
+                var msg_v = sp_gp(err_v.share(), "message")
+                var det_v = sp_gp(err_v, "details")
+                if code_v.tag() == TAG_STR && msg_v.tag() == TAG_STR && sp_is_record(det_v) {
+                    return value
+                }
+            }
+        }
+    }
+    throw_plain_error("Error", "api gateway: invalid Remote stream server message")
+    return JsVal.of_undefined()
+}
