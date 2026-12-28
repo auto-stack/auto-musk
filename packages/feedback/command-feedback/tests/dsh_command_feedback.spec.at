@@ -1,0 +1,255 @@
+// Auto behavioral spec for PLAN-159 (`@deepseek-ai/dsh-command-feedback`, 2/2 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use schemastery.index.js_json_stringify
+use dsh_typert_protocol.index.remote_methods
+use dsh_anonymous_user_id.index.anonymous_user_id_reset_all
+use dsh_anonymous_user_id.index.anonymous_user_id_set_default_env
+use dsh_anonymous_user_id.index.anonymous_user_id_vfs_write
+use dsh_command_feedback.index.SessionFeedbackService
+use dsh_command_feedback.index.apply
+use dsh_command_feedback.index.feedback_categories
+use dsh_command_feedback.index.inject_services
+use dsh_command_feedback.index.name
+use dsh_command_feedback.index.record_feedback
+
+const FN_REGULAR int = 0
+const TAG_UNDEF int = 0
+const FIXED_ANON_ID Str = "01234567-89ab-4cde-8f01-23456789abcd"
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() == TAG_UNDEF { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn init_svc(svc JsVal) void {
+    var init_fn = proxy_get(svc.share(), JsKey.sym(sym_init()), svc.share())
+    if init_fn.tag() == 7 {
+        var _p = call_0(init_fn, svc)
+        drain_microtasks()
+    }
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "sess_append" {
+        var evs = gp(st, "events")
+        var ev = JsVal.of_object()
+        ev.set_str("type", sp_arg(args, 0))
+        ev.set_str("data", sp_arg(args, 1))
+        evs.arr_push(ev)
+        return JsVal.of_undefined()
+    }
+    if op == "sess_get" {
+        var sid = sp_arg(args, 0)
+        if sid.tag() == 4 && st.has_own(JsKey.str(sid.as_str())) {
+            return gp(st, sid.as_str())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "cmd_register" {
+        st.set_str("registered", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn make_fake_session(id Str) JsVal {
+    var s = JsVal.of_object()
+    s.set_str("id", JsVal.of_str(id))
+    s.set_str("events", JsVal.of_array())
+    s.set_str("append", mk_cb("sess_append", s.share()))
+    return s
+}
+
+fn case_1() void {
+    var cid = "case_1_categories_and_record_feedback"
+    var sess = make_fake_session("s1")
+    var e1 = JsVal.of_object(); e1.set_str("text", JsVal.of_str("  hello world  "))
+    var e2 = JsVal.of_object(); e2.set_str("text", JsVal.of_str(" \n\t ")); e2.set_str("category", JsVal.of_str("service-stability"))
+    record_feedback(sess.share(), e1)
+    record_feedback(sess.share(), e2)
+    record_feedback(sess.share(), JsVal.of_object())
+
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(name))
+    f1.set_str("inject", inject_services())
+    f1.set_str("categories", feedback_categories())
+    emit_trace(cid, 1, "categories_and_plugin_meta", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("events", gp(sess, "events"))
+    emit_trace(cid, 2, "recorded_events", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_remote_service_record"
+    var ctx = Context.new()
+    var s_live = make_fake_session("live-1")
+    var smap = JsVal.of_object()
+    smap.set_str("live-1", s_live.share())
+    var sess_svc = JsVal.of_object()
+    sess_svc.set_str("get", mk_cb("sess_get", smap))
+    var _p = call_2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("sessions"), sess_svc)
+
+    var svc = SessionFeedbackService.create(ctx).js_val
+    init_svc(svc.share())
+
+    var req_ok = JsVal.of_object()
+    req_ok.set_str("sessionId", JsVal.of_str("live-1"))
+    req_ok.set_str("text", JsVal.of_str(" great "))
+    req_ok.set_str("category", JsVal.of_str("task-result"))
+    var ok_res = gp(await_box(call_1(gp(svc.share(), "record"), svc.share(), req_ok)), "val")
+
+    var req_miss = JsVal.of_object()
+    req_miss.set_str("sessionId", JsVal.of_str("missing-1"))
+    req_miss.set_str("text", JsVal.of_str("nope"))
+    var miss_res = gp(await_box(call_1(gp(svc.share(), "record"), svc.share(), req_miss)), "val")
+
+    var binding = gp(svc.share(), "typertRemote")
+    var f1 = JsVal.of_object()
+    f1.set_str("serviceKey", gp(binding.share(), "serviceKey"))
+    f1.set_str("namespace", gp(binding, "namespace"))
+    f1.set_str("methods", remote_methods(svc))
+    emit_trace(cid, 1, "remote_metadata", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("okRes", ok_res)
+    f2.set_str("missRes", miss_res)
+    f2.set_str("events", gp(s_live, "events"))
+    emit_trace(cid, 2, "remote_results", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_apply_and_feedback_command"
+    anonymous_user_id_reset_all()
+    var env = JsVal.of_object()
+    env.set_str("DSH_HOME", JsVal.of_str("C:/dsh-cf"))
+    anonymous_user_id_set_default_env(env)
+    anonymous_user_id_vfs_write("C:/dsh-cf/.anonymous-user-id", FIXED_ANON_ID)
+
+    var ctx = Context.new()
+    var sess_svc = JsVal.of_object()
+    sess_svc.set_str("get", mk_cb("sess_get", JsVal.of_object()))
+    var _p1 = call_2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("sessions"), sess_svc)
+    var cmd_box = JsVal.of_object()
+    var cmd_svc = JsVal.of_object()
+    cmd_svc.set_str("register", mk_cb("cmd_register", cmd_box.share()))
+    var _p2 = call_2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("commands"), cmd_svc)
+
+    apply(ctx.js_val)
+    drain_microtasks()
+    var reg = gp(cmd_box, "registered")
+    var sess = make_fake_session("cmd-s1")
+    var agent = JsVal.of_object(); agent.set_str("session", sess.share())
+    var inv_blank = JsVal.of_object(); inv_blank.set_str("agent", agent.share()); inv_blank.set_str("rawInput", JsVal.of_str("   \n\t "))
+    var inv_ok = JsVal.of_object(); inv_ok.set_str("agent", agent); inv_ok.set_str("rawInput", JsVal.of_str(" /plan felt slow "))
+    var handler = gp(reg.share(), "handler")
+    var blank_res = call_1(handler.share(), reg.share(), inv_blank)
+    var ok_res = call_1(handler, reg.share(), inv_ok)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("definitionId", gp(reg.share(), "definitionId"))
+    f1.set_str("name", gp(reg.share(), "name"))
+    f1.set_str("description", gp(reg.share(), "description"))
+    f1.set_str("input", gp(reg.share(), "input"))
+    f1.set_str("recordInput", gp(reg, "recordInput"))
+    emit_trace(cid, 1, "command_registration", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("blankRes", blank_res)
+    f2.set_str("okRes", ok_res)
+    f2.set_str("events", gp(sess, "events"))
+    emit_trace(cid, 2, "command_results", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
