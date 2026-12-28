@@ -11,6 +11,8 @@ mod args;
 #[allow(warnings)]
 mod config_dump;
 #[allow(warnings)]
+mod desktop_bridge;
+#[allow(warnings)]
 mod diagnostics;
 #[allow(warnings)]
 #[path = "io_service.rs"]
@@ -286,6 +288,7 @@ fn main() {
                         1
                     }
                 },
+                "desktop-bridge" => desktop_bridge::run_desktop_bridge(&args),
                 "web" | "acp" | "sdk" | "sdk-minimal" => {
                     let msg = format!(
                         "dsh: profile \"{effective}\" is recognized by the CLI contract but awaits R6 gateway/adapter runtime integration"
