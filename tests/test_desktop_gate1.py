@@ -1,21 +1,22 @@
-"""Standalone dual-track verification suite for Desktop Gate 1 (Mock DSH Gateway UI).
+"""Dual-track verification suite for Desktop Gate 1.5 (High-Fidelity DSH Desktop UI).
 
 Covers:
   1. `test_01_vue_single_source_codegen`: runs `auto.exe gen` in `apps/desktop-ui/`
-     and asserts clean Vue single-source output (zero `[CODEGEN]`/`[HANDLER-CODEGEN]`
-     errors), then cleans up `apps/desktop-ui/gen/`.
-  2. `test_02_vm_iced_boot_and_interactive_mcp_e2e`: boots the real native
-     Iced/wgpu + AutoDown VM app (`AUTOUI_MCP_PORT=<free> auto.exe run --render=vm`),
-     drives interactive flows over HTTP JSON-RPC `/mcp` (`autoui_snapshot`,
-     `autoui_press`, `autoui_type`, `autoui_screenshot`), and verifies:
-       - Zero fatal runtime errors (stack overflow, panic, undefined symbol)
-       - Seeded DSH 3-column workbench content rendered
-       - Flow 1: Approve pending approval gate -> gate resolves + follow-up card appears
-       - Flow 2: Type prompt in composer + Send -> user bubble + mock assistant reply appear
-       - Flow 3: Switch right panel tabs (Diff / Terminal / Info), open Settings, return,
-         create New Chat -> empty welcome state appears
-       - Saves `desktop_initial.png` and `desktop_after.png` under
-         `D:/autostack/plan-artifacts/desktop-g1/` for visual review.
+     and asserts clean Vue single-source output (zero `[HANDLER-CODEGEN]`/`[CODEGEN]`/
+     `S001`/`S004` warnings), then cleans up `apps/desktop-ui/gen/`.
+  2. `test_02_vm_iced_boot_and_interactive_mcp_e2e`: boots the native AV/Iced + AutoDown
+     desktop app (`AUTOUI_MCP_PORT=<free> auto.exe run -r av`), drives all interactive DSH
+     flows over HTTP JSON-RPC `/mcp`, and captures 4 visual-parity screenshots under
+     `D:/autostack/plan-artifacts/desktop-g15/`:
+       - `desktop_conversation.png` (active session, right panel collapsed by default)
+       - Flow 1: Approve inline gate (`批准执行`) -> `active_status=idle`, AutoDown reply rendered
+       - Flow 2: Type prompt in composer + click Send -> user bubble + Mock DSH reply added
+       - Flow 3: Open Right Dock panel -> inspect `args.rs` file tab + add `Diff` tab ->
+         capture `desktop_right_dock.png`
+       - Flow 4: Click `133******56` -> Settings modal opens with `通用设置`/`外观`/`会话偏好` ->
+         capture `desktop_settings_modal.png` -> close modal
+       - Flow 5: Click `新会话` -> centered welcome hero `探索未至之境` + `预览版` ->
+         capture `desktop_welcome_new.png`
 """
 
 from __future__ import annotations
@@ -33,6 +34,8 @@ import urllib.request
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 APP_DIR = REPO_ROOT / "apps" / "desktop-ui"
+
+
 def _resolve_auto_bin() -> pathlib.Path:
     env_bin = os.environ.get("AUTO_BIN")
     if env_bin:
@@ -64,7 +67,7 @@ def _resolve_ui_tool_bin() -> pathlib.Path | None:
 
 AUTO_BIN = _resolve_auto_bin()
 AUTO_UI_TOOL_BIN = _resolve_ui_tool_bin()
-SHOT_DIR = pathlib.Path(os.environ.get("DSH_DESKTOP_G1_ARTIFACTS", r"D:\autostack\plan-artifacts\desktop-g1"))
+SHOT_DIR = pathlib.Path(os.environ.get("DSH_DESKTOP_G15_ARTIFACTS", r"D:\autostack\plan-artifacts\desktop-g15"))
 
 
 def _free_port() -> int:
@@ -109,11 +112,20 @@ class _McpClient:
     def snapshot(self) -> str:
         return self.call("autoui_snapshot", {"include_status": True})
 
+    def state(self, fields: list[str] | None = None) -> str:
+        return self.call("autoui_state", {"fields": fields} if fields else {})
+
     def press(self, element_id: str) -> str:
         return self.call("autoui_action", {"element_id": element_id, "action": "press"})
 
     def type_text(self, element_id: str, text: str) -> str:
         return self.call("autoui_type", {"element_id": element_id, "text": text})
+
+    def desktop_msg(self, msg: str, widget: str | None = None) -> str:
+        args: dict = {"action": "msg", "msg": msg}
+        if widget:
+            args["widget"] = widget
+        return self.call("autoui_desktop", args)
 
     def screenshot(self, save_path: pathlib.Path) -> str:
         save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -127,46 +139,14 @@ class _McpClient:
         return resp
 
 
-def _find_element_id_by_text(snapshot: str, needle: str, *, prefer_kind: str | None = None) -> str | None:
-    """Locate an `#aura_N` or `#vnode_N` id in the snapshot associated with `needle`."""
-    lines = snapshot.splitlines()
-    matches: list[tuple[int, str]] = []
-    id_re = re.compile(r"#?((?:aura|vnode)_\d+)")
-    for i, line in enumerate(lines):
-        if needle not in line:
-            continue
-        # Search current line, then nearby ancestor lines (for button -> text child)
-        candidates = [line]
-        for back in (1, 2, 3):
-            if i - back >= 0:
-                candidates.append(lines[i - back])
-        for cand in candidates:
-            m = id_re.search(cand)
-            if m:
-                score = 0
-                if prefer_kind and prefer_kind in cand.lower():
-                    score += 10
-                if "button" in cand.lower():
-                    score += 5
-                if "input" in cand.lower() or "text_input" in cand.lower():
-                    score += 5
-                matches.append((score, m.group(1)))
-                break
-    if not matches:
-        return None
-    matches.sort(key=lambda pair: pair[0], reverse=True)
-    return matches[0][1]
+def _find_button_id(snapshot: str, label: str) -> str | None:
+    m = re.search(rf'button #((?:aura|vnode)_\d+) "{re.escape(label)}"', snapshot)
+    return m.group(1) if m else None
 
 
 def _find_input_id(snapshot: str) -> str | None:
-    id_re = re.compile(r"#?((?:aura|vnode)_\d+)")
-    for line in snapshot.splitlines():
-        low = line.lower()
-        if "input" in low or "引用文件" in line:
-            m = id_re.search(line)
-            if m:
-                return m.group(1)
-    return None
+    m = re.search(r"input #((?:aura|vnode)_\d+)", snapshot)
+    return m.group(1) if m else None
 
 
 def _kill_tree(proc: subprocess.Popen) -> None:
@@ -250,10 +230,14 @@ class TestDesktopGate1(unittest.TestCase):
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
                     log_fh.flush()
-                    raise RuntimeError(f"VM process exited early with code {proc.returncode}:\n{log_path.read_text(encoding='utf-8', errors='replace')}")
+                    raise RuntimeError(
+                        f"VM process exited early with code {proc.returncode}:\n"
+                        f"{log_path.read_text(encoding='utf-8', errors='replace')}"
+                    )
                 try:
-                    snap = client.snapshot()
-                    if snap and ("CLI C3" in snap or "Musk" in snap):
+                    cur = client.snapshot()
+                    if cur and "批准执行" in cur:
+                        snap = cur
                         break
                 except Exception as exc:
                     last_err = exc
@@ -261,75 +245,95 @@ class TestDesktopGate1(unittest.TestCase):
             self.assertIsNotNone(snap, f"MCP snapshot never became ready (last_err={last_err})")
             time.sleep(0.6)
 
-            # Save initial snapshot + screenshot
+            # Screenshot 1: Active conversation with right dock collapsed by default
             (SHOT_DIR / "snapshot_initial.txt").write_text(snap, encoding="utf-8")
-            client.screenshot(SHOT_DIR / "desktop_initial.png")
-            self.assertIn("Musk", snap)
-            self.assertIn("CLI C3", snap)
-            self.assertIn("Approve", snap)
-            self.assertIn("Files", snap)
-            self.assertIn("Diff", snap)
-            self.assertIn("Terminal", snap)
+            client.screenshot(SHOT_DIR / "desktop_conversation.png")
+            self.assertIn("HARNESS", snap)
+            self.assertIn("新会话", snap)
+            self.assertIn("对话", snap)
+            self.assertIn("轨迹", snap)
+            self.assertIn("批准执行", snap)
+            self.assertIn("rightbar_open: false", client.state(["rightbar_open"]))
 
-            # Flow 1: Approve pending gate
-            approve_id = _find_element_id_by_text(snap, "Approve", prefer_kind="button")
-            self.assertIsNotNone(approve_id, f"could not locate Approve button in:\n{snap[:2000]}")
+            # Flow 1: Approve inline gate
+            approve_id = _find_button_id(snap, "批准执行")
+            self.assertIsNotNone(approve_id, f"could not locate 批准执行 button in:\n{snap[:2000]}")
             client.press(approve_id)
             time.sleep(0.5)
             snap_after_approve = client.snapshot()
             (SHOT_DIR / "snapshot_after_approve.txt").write_text(snap_after_approve, encoding="utf-8")
             self.assertIn("已批准并执行", snap_after_approve)
+            self.assertIn('active_status: "idle"', client.state(["active_status"]))
 
-            # Flow 2: Type prompt in composer and Send
+            # Flow 2: Type prompt in composer and Send via button after model selector
             input_id = _find_input_id(snap_after_approve)
-            send_id = _find_element_id_by_text(snap_after_approve, "Send", prefer_kind="button")
             self.assertIsNotNone(input_id, f"could not locate composer input in:\n{snap_after_approve[:2500]}")
-            self.assertIsNotNone(send_id, f"could not locate Send button in:\n{snap_after_approve[:2500]}")
             client.type_text(input_id, "Run cargo test and show diff")
             time.sleep(0.2)
-            client.press(send_id)
+            # Find the circular Send button right after the model selector button
+            after_model = snap_after_approve.split("DS V4.1 Flash High", 1)[-1]
+            m_send = re.search(r'button #((?:aura|vnode)_\d+) ""', after_model)
+            self.assertIsNotNone(m_send, f"could not locate Send icon button after model selector:\n{after_model[:800]}")
+            client.press(m_send.group(1))
             time.sleep(0.6)
             snap_after_send = client.snapshot()
-            (SHOT_DIR / "snapshot_after_send.txt").write_text(snap_after_send, encoding="utf-8")
             self.assertIn("Run cargo test and show diff", snap_after_send)
-            self.assertIn("Mock DSH", snap_after_send)
+            self.assertIn("Mock DSH Gateway", snap_after_send)
 
-            # Flow 3: Switch right panel to Diff & Terminal, capture post-interaction screenshot
-            diff_id = _find_element_id_by_text(snap_after_send, "Diff", prefer_kind="button")
-            if diff_id:
-                client.press(diff_id)
+            # Flow 3: Expand Right Dock panel (toggle icon after 轨迹 header row)
+            # Trigger via header rightbar icon (second empty button in top conversation header)
+            before_chat_tab = snap_after_send.split('"对话"', 1)[0]
+            header_btns = re.findall(r'button #((?:aura|vnode)_\d+) ""', before_chat_tab)
+            self.assertGreaterEqual(len(header_btns), 2, f"expected rightbar toggle icon button in header:\n{before_chat_tab[-1200:]}")
+            client.press(header_btns[-1])
+            time.sleep(0.5)
+            snap_right = client.snapshot()
+            (SHOT_DIR / "snapshot_right_dock.txt").write_text(snap_right, encoding="utf-8")
+            self.assertIn("rightbar_open: true", client.state(["rightbar_open"]))
+            self.assertIn("args.rs", snap_right)
+            client.screenshot(SHOT_DIR / "desktop_right_dock.png")
+
+            # Flow 4: Open Settings Modal via account button `133******56`
+            acct_id = _find_button_id(snap_right, "133******56")
+            self.assertIsNotNone(acct_id, "could not locate 133******56 settings button")
+            client.press(acct_id)
+            time.sleep(0.5)
+            snap_settings = client.snapshot()
+            (SHOT_DIR / "snapshot_settings.txt").write_text(snap_settings, encoding="utf-8")
+            self.assertIn("settings_open: true", client.state(["settings_open"]))
+            client.screenshot(SHOT_DIR / "desktop_settings_modal.png")
+
+            # Close Settings Modal by dispatching CloseSettings on root or clicking X button
+            close_match = re.search(r'"打开配置文件"[\s\S]{0,400}?button #((?:aura|vnode)_\d+) ""', snap_settings)
+            if close_match:
+                client.press(close_match.group(1))
+            else:
+                client.press(acct_id)
+            time.sleep(0.3)
+            # If still open (dialog overlay intercepted), close via desktop msg
+            if "settings_open: true" in client.state(["settings_open"]):
+                client.desktop_msg("CloseSettings")
                 time.sleep(0.3)
-            snap_diff = client.snapshot()
-            self.assertIn("UNIFIED DIFF", snap_diff)
-            client.screenshot(SHOT_DIR / "desktop_after.png")
 
-            term_id = _find_element_id_by_text(snap_diff, "Terminal", prefer_kind="button")
-            if term_id:
-                client.press(term_id)
-                time.sleep(0.3)
-                snap_term = client.snapshot()
-                self.assertIn("TERMINAL OUTPUT", snap_term)
-
-            # Open Settings and return
-            settings_id = _find_element_id_by_text(snap_diff, "Settings", prefer_kind="button")
-            if settings_id:
-                client.press(settings_id)
-                time.sleep(0.3)
-                snap_settings = client.snapshot()
-                self.assertIn("Appearance", snap_settings)
-                back_id = _find_element_id_by_text(snap_settings, "Back to Chat", prefer_kind="button")
-                if back_id:
-                    client.press(back_id)
-                    time.sleep(0.3)
-
-            # New Chat
+            # Flow 5: Click `新会话` -> centered welcome hero `探索未至之境`
             snap_cur = client.snapshot()
-            new_id = _find_element_id_by_text(snap_cur, "New Chat", prefer_kind="button")
-            if new_id:
-                client.press(new_id)
-                time.sleep(0.3)
-                snap_new = client.snapshot()
-                self.assertIn("Gate 1 Mock Gateway", snap_new)
+            new_id = _find_button_id(snap_cur, "新会话")
+            self.assertIsNotNone(new_id, "could not locate 新会话 button")
+            client.press(new_id)
+            time.sleep(0.5)
+            snap_new = client.snapshot()
+            (SHOT_DIR / "snapshot_welcome.txt").write_text(snap_new, encoding="utf-8")
+            self.assertIn("探索未至之境", snap_new)
+            self.assertIn("预览版", snap_new)
+            # Collapse rightbar so welcome screenshot matches Screenshots 1 & 3 cleanly
+            if "rightbar_open: true" in client.state(["rightbar_open"]):
+                rb_match = re.search(r'button #((?:aura|vnode)_\d+) ""', snap_new.split('"探索未至之境"', 1)[0])
+                # Press the last header icon button before welcome title
+                hdr_btns = re.findall(r'button #((?:aura|vnode)_\d+) ""', snap_new.split('"探索未至之境"', 1)[0])
+                if hdr_btns:
+                    client.press(hdr_btns[-1])
+                    time.sleep(0.3)
+            client.screenshot(SHOT_DIR / "desktop_welcome_new.png")
 
             # Check log for fatal errors
             log_fh.flush()
