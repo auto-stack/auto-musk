@@ -1,0 +1,334 @@
+// Auto behavioral spec for PLAN-155 (`@deepseek-ai/dsh-tool-call-timeout-policy`, 1/1 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use schemastery.index.js_json_stringify
+use dsh_timeout.index.create_abort_controller
+use dsh_timeout.index.deadline
+use dsh_timeout.index.sym_dispose
+use dsh_timeout.index.timeout_advance_ms
+use dsh_timeout.index.timeout_reset
+use dsh_tool_call_timeout_policy.index.TOOL_TIMEOUT
+use dsh_tool_call_timeout_policy.index.apply
+use dsh_tool_call_timeout_policy.index.inject_services
+use dsh_tool_call_timeout_policy.index.name
+
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move); a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn mk_text_result(txt Str) JsVal {
+    var b = JsVal.of_object(); b.set_str("type", JsVal.of_str("text")); b.set_str("text", JsVal.of_str(txt))
+    var c = JsVal.of_array(); c.arr_push(b)
+    var r = JsVal.of_object(); r.set_str("content", c); r.set_str("isError", JsVal.of_bool(false))
+    return r
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "tools_get" {
+        var nm = sp_arg(args, 0).as_str()
+        if !st.has_own(JsKey.str(nm.clone())) { return JsVal.of_undefined() }
+        return gp(st, nm)
+    }
+    if op == "plugin_apply" {
+        apply(sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "next_capture_ok" {
+        var exec = gp(st.share(), "exec")
+        st.set_str("seenSignal", gp(exec, "signal"))
+        return promise_resolve(mk_text_result(gp(st, "text").as_str()))
+    }
+    if op == "next_wait_abort" {
+        var exec = gp(st.share(), "exec")
+        var sig = gp(exec, "signal")
+        var done_res = mk_text_result(gp(st, "text").as_str())
+        var ab = gp(sig.share(), "aborted").as_bool()
+        if ab { return promise_resolve(done_res) }
+        var pbox = JsVal.of_object()
+        var resolve_fn = JsVal.of_undefined()
+        var w_fn = gp(sig.share(), "addEventListener")
+        var _w = call_2(w_fn, sig, JsVal.of_str("abort"), mk_cb("resolve_abort", pbox.share()))
+        pbox.set_str("res", done_res)
+        return promise_then(
+            promise_resolve(JsVal.of_undefined()),
+            mk_cb("noop_wait", pbox.share()),
+            resolve_fn,
+        )
+    }
+    if op == "next_boom" {
+        return promise_reject(new_error_with_stack("tool boom", "Error: tool boom"))
+    }
+    if op == "resolve_abort" {
+        var rf = gp(st.share(), "resolve")
+        if !is_nullable(rf.share()) {
+            var _r = call_1(rf, JsVal.of_undefined(), gp(st, "res"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "plugin_mount" {
+        return call_1(mk_cb("plugin_apply", JsVal.of_undefined()), JsVal.of_undefined(), sp_arg(args, 0))
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn setup_ctx(tool_map JsVal) JsVal {
+    var ctx = Context.new().js_val
+    var tools_svc = JsVal.of_object()
+    tools_svc.set_str("get", mk_cb("tools_get", tool_map))
+    var _p = call_2(gp(ctx.share(), "provide"), ctx.share(), JsVal.of_str("tools"), tools_svc)
+    var pmod = JsVal.of_object()
+    pmod.set_str("name", JsVal.of_str(name))
+    pmod.set_str("inject", inject_services())
+    pmod.set_str("apply", mk_cb("plugin_apply", JsVal.of_undefined()))
+    var fiber = call_1(gp(ctx.share(), "plugin"), ctx.share(), pmod)
+    drain_microtasks()
+    var out = JsVal.of_object()
+    out.set_str("ctx", ctx)
+    out.set_str("fiber", fiber)
+    return out
+}
+
+fn run_waterfall(ctx JsVal, exec JsVal, next_cb JsVal) JsVal {
+    var wf = gp(ctx.share(), "waterfall")
+    return call_3(wf, ctx, JsVal.of_str("tools/execute"), exec, next_cb)
+}
+
+fn case_1() void {
+    timeout_reset()
+    var cid = "case_1_metadata_and_passthrough"
+    var tm = JsVal.of_object()
+    var fast_d = JsVal.of_object(); fast_d.set_str("timeoutMs", JsVal.of_int(5000))
+    tm.set_str("fast", fast_d)
+    var env = setup_ctx(tm)
+    var ctx = gp(env.share(), "ctx")
+    var fiber = gp(env, "fiber")
+
+    var up1 = gp(create_abort_controller(), "signal")
+    var exec1 = JsVal.of_object()
+    exec1.set_str("callId", JsVal.of_str("c1")); exec1.set_str("name", JsVal.of_str("unbudgeted")); exec1.set_str("arguments", JsVal.of_object()); exec1.set_str("signal", up1.share())
+    var nst1 = JsVal.of_object(); nst1.set_str("exec", exec1.share()); nst1.set_str("text", JsVal.of_str("ok"))
+    var r1 = gp(await_box(run_waterfall(ctx.share(), exec1, mk_cb("next_capture_ok", nst1.share()))), "val")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(name))
+    f1.set_str("inject", inject_services())
+    f1.set_str("code", JsVal.of_str(TOOL_TIMEOUT))
+    f1.set_str("sameSignal", JsVal.of_bool(gp(nst1, "seenSignal").same_ref(up1)))
+    f1.set_str("result", r1)
+    emit_trace(cid, 1, "meta_and_no_budget", f1)
+
+    var up2 = gp(create_abort_controller(), "signal")
+    var exec2 = JsVal.of_object()
+    exec2.set_str("callId", JsVal.of_str("c2")); exec2.set_str("name", JsVal.of_str("fast")); exec2.set_str("arguments", JsVal.of_object()); exec2.set_str("signal", up2.share())
+    var nst2 = JsVal.of_object(); nst2.set_str("exec", exec2.share()); nst2.set_str("text", JsVal.of_str("fast-ok"))
+    var r2 = gp(await_box(run_waterfall(ctx, exec2.share(), mk_cb("next_capture_ok", nst2.share()))), "val")
+
+    var f2 = JsVal.of_object()
+    var same2 = gp(nst2, "seenSignal").same_ref(up2.share())
+    f2.set_str("wrappedInside", JsVal.of_bool(!same2))
+    f2.set_str("restoredAfter", JsVal.of_bool(gp(exec2, "signal").same_ref(up2)))
+    f2.set_str("result", r2)
+    emit_trace(cid, 2, "fast_budgeted_restores_signal", f2)
+    var _d = call_0(gp(fiber.share(), "dispose"), fiber)
+    drain_microtasks()
+    print("CASE_PASS|" + cid)
+}
+
+fn adv_dispatch(op Str, st JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+    if op == "advance_and_return" {
+        timeout_advance_ms(gp(st.share(), "ms").as_int().to(f64))
+        return promise_resolve(mk_text_result(gp(st, "text").as_str()))
+    }
+    return JsVal.of_undefined()
+}
+
+type AdvCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return adv_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = AdvCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_adv(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), AdvCb { op: op, st: st })
+}
+
+fn case_2() void {
+    timeout_reset()
+    var cid = "case_2_timeout_wins_and_rejection_restore"
+    var tm = JsVal.of_object()
+    var slow_d = JsVal.of_object(); slow_d.set_str("timeoutMs", JsVal.of_int(10))
+    var boom_d = JsVal.of_object(); boom_d.set_str("timeoutMs", JsVal.of_int(5000))
+    tm.set_str("slow", slow_d)
+    tm.set_str("boom", boom_d)
+    var env = setup_ctx(tm)
+    var ctx = gp(env.share(), "ctx")
+    var fiber = gp(env, "fiber")
+
+    var up = gp(create_abort_controller(), "signal")
+    var exec = JsVal.of_object()
+    exec.set_str("callId", JsVal.of_str("c1")); exec.set_str("name", JsVal.of_str("slow")); exec.set_str("arguments", JsVal.of_object()); exec.set_str("signal", up.share())
+    var ast = JsVal.of_object(); ast.set_str("ms", JsVal.of_int(10)); ast.set_str("text", JsVal.of_str("stopped"))
+    var r1 = gp(await_box(run_waterfall(ctx.share(), exec.share(), mk_adv("advance_and_return", ast))), "val")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("restoredAfter", JsVal.of_bool(gp(exec, "signal").same_ref(up)))
+    f1.set_str("result", r1)
+    emit_trace(cid, 1, "deadline_timeout_replaced", f1)
+
+    var up2 = gp(create_abort_controller(), "signal")
+    var exec2 = JsVal.of_object()
+    exec2.set_str("callId", JsVal.of_str("c2")); exec2.set_str("name", JsVal.of_str("boom")); exec2.set_str("arguments", JsVal.of_object()); exec2.set_str("signal", up2.share())
+    var b2 = await_box(run_waterfall(ctx, exec2.share(), mk_cb("next_boom", JsVal.of_undefined())))
+    var f2 = JsVal.of_object()
+    f2.set_str("errMsg", gp(gp(b2, "reason"), "message"))
+    f2.set_str("restoredAfter", JsVal.of_bool(gp(exec2, "signal").same_ref(up2)))
+    emit_trace(cid, 2, "reject_restores_signal", f2)
+    var _d = call_0(gp(fiber.share(), "dispose"), fiber)
+    drain_microtasks()
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    timeout_reset()
+    var cid = "case_3_outer_deadline_and_disposal"
+    var tm = JsVal.of_object()
+    var pr_d = JsVal.of_object(); pr_d.set_str("timeoutMs", JsVal.of_int(5000))
+    tm.set_str("probe", pr_d)
+    var env = setup_ctx(tm)
+    var ctx = gp(env.share(), "ctx")
+    var fiber = gp(env, "fiber")
+
+    var outer = deadline(gp(create_abort_controller(), "signal"), JsVal.of_int(10), "OUTER_TIMEOUT")
+    var exec1 = JsVal.of_object()
+    exec1.set_str("callId", JsVal.of_str("c1")); exec1.set_str("name", JsVal.of_str("probe")); exec1.set_str("arguments", JsVal.of_object()); exec1.set_str("signal", gp(outer.share(), "signal"))
+    var ast = JsVal.of_object(); ast.set_str("ms", JsVal.of_int(10)); ast.set_str("text", JsVal.of_str("outer-cancelled"))
+    var r1 = gp(await_box(run_waterfall(ctx.share(), exec1, mk_adv("advance_and_return", ast))), "val")
+    var _od = call_0(proxy_get(outer.share(), JsKey.sym(sym_dispose()), outer.share()), outer)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("result", r1)
+    emit_trace(cid, 1, "outer_deadline_not_rewritten", f1)
+
+    var _d = call_0(gp(fiber.share(), "dispose"), fiber)
+    drain_microtasks()
+    var up2 = gp(create_abort_controller(), "signal")
+    var exec2 = JsVal.of_object()
+    exec2.set_str("callId", JsVal.of_str("c2")); exec2.set_str("name", JsVal.of_str("probe")); exec2.set_str("arguments", JsVal.of_object()); exec2.set_str("signal", up2.share())
+    var nst2 = JsVal.of_object(); nst2.set_str("exec", exec2); nst2.set_str("text", JsVal.of_str("after-dispose"))
+    var _r2 = await_box(run_waterfall(ctx, tp_gp_noop(nst2.share()), mk_cb("next_capture_ok", nst2.share())))
+    var f2 = JsVal.of_object()
+    f2.set_str("sameSignalAfterDispose", JsVal.of_bool(gp(nst2, "seenSignal").same_ref(up2)))
+    emit_trace(cid, 2, "dispose_removes_listener", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn tp_gp_noop(nst JsVal) JsVal {
+    return gp(nst, "exec")
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
