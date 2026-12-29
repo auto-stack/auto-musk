@@ -2,9 +2,8 @@
 // `packages/shell/tool-pwsh-persistent/src/index.ts`
 // (blob 69c2ef9990d35fd78c336404e03600d0c70a3753) @ 9c2670d3bce5275e0d1610272958121af87787bb.
 //
-// Note: `truncate_no_split` implements scalar UTF-16-unit truncation directly in pure Auto
-// to match JS `truncateWithoutSplittingSurrogatePair` without calling `str_to_utf16`
-// (which has a known multi-byte UTF-8 bug in `vendor/cosmokit/src/string.at:295`).
+// Note: `tpp_truncate_no_split` implements scalar UTF-16-unit truncation directly in pure Auto
+// to match JS `truncateWithoutSplittingSurrogatePair` without importing `dsh_output_retention`.
 
 use cosmokit.index.JsKey
 use cosmokit.index.JsVal
@@ -185,6 +184,20 @@ fn tpp_trim(s Str) Str {
         return ""
     }
     return s.slice(lo, hi).to(Str)
+}
+
+fn tpp_to_pos_int(v JsVal) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    if v.tag() == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv > 2147483647.0d {
+            return 2147483647
+        }
+        return fv.to(int)
+    }
+    return 0
 }
 
 fn tpp_is_pos_safe_int(v JsVal) bool {
@@ -779,10 +792,18 @@ fn tpp_exec_step(ex_st JsVal) JsVal {
     var start_m = tpp_gp(ex_st.share(), "start").as_str()
     var end_m = tpp_gp(ex_st.share(), "end").as_str()
     var wrapper = tpp_gp(ex_st.share(), "wrapper").as_str()
-    var max_out = tpp_gp(ex_st.share(), "maxOutputChars").as_int()
+    var max_out = tpp_to_pos_int(tpp_gp(ex_st.share(), "maxOutputChars"))
 
-    var status = tpp_find_session_status(ctx.share(), owner.share(), id.share())
-    if tpp_gp(status.share(), "kind").tag() == TAG_STR && tpp_gp(status.share(), "kind").as_str() == "exited" {
+    var status = JsVal.of_undefined()
+    try {
+        status = tpp_find_session_status(ctx.share(), owner.share(), id.share())
+    } catch m {
+        tpp_disarm(dl)
+        throw_js_val(take_thrown_val(m))
+        return JsVal.of_undefined()
+    }
+    var st_kind = tpp_gp(status.share(), "kind")
+    if st_kind.tag() == TAG_STR && st_kind.as_str() == "exited" {
         var fb = tpp_gp(ex_st.share(), "fallback").as_str()
         var fbt = tpp_gp(ex_st.share(), "fallbackTruncated").as_bool()
         tpp_disarm(dl)
@@ -923,7 +944,8 @@ fn tpp_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         return promise_then(rst_p, tpp_mk_cb("rethrow_after_reset", es.share()), tpp_mk_cb("rethrow_after_reset", es))
     }
     if op == "init_remove_creating" {
-        var creating = tpp_gp(st.share(), "creating")
+        var sh_st = tpp_gp(st.share(), "shSt")
+        var creating = tpp_gp(sh_st.share(), "creating")
         var target_id = tpp_gp(st, "tracked").container_id()
         var next_c = JsVal.of_array()
         var i = 0
@@ -934,7 +956,7 @@ fn tpp_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
             }
             i = i + 1
         }
-        st.set_str("creating", next_c)
+        sh_st.set_str("creating", next_c)
         return JsVal.of_undefined()
     }
     if op == "rethrow_after_reset" {
@@ -989,8 +1011,16 @@ fn tpp_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     }
     if op == "after_send_ok" {
         var result = tpp_arg(args, 0)
+        var dl = tpp_gp(st.share(), "dl")
         var op_obj = tpp_gp(st.share(), "curOp")
-        var inc_rd = tpp_call0(tpp_gp(op_obj.share(), "readOutput"), op_obj)
+        var inc_rd = JsVal.of_undefined()
+        try {
+            inc_rd = tpp_call0(tpp_gp(op_obj.share(), "readOutput"), op_obj)
+        } catch m {
+            tpp_disarm(dl)
+            throw_js_val(take_thrown_val(m))
+            return JsVal.of_undefined()
+        }
         var delta_v = tpp_gp(inc_rd.share(), "delta")
         var delta = ""
         if delta_v.tag() == TAG_STR {
@@ -1016,17 +1046,30 @@ fn tpp_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         var ctx = tpp_gp(st.share(), "ctx")
         var owner = tpp_gp(st.share(), "owner")
         var id = tpp_gp(st.share(), "id")
-        var dl = tpp_gp(st.share(), "dl")
         var sh_st = tpp_gp(st.share(), "shSt")
         var start_m = tpp_gp(st.share(), "start").as_str()
         var end_m = tpp_gp(st.share(), "end").as_str()
         var wrapper = tpp_gp(st.share(), "wrapper").as_str()
-        var max_out = tpp_gp(st.share(), "maxOutputChars").as_int()
+        var max_out = tpp_to_pos_int(tpp_gp(st.share(), "maxOutputChars"))
 
-        var latest = tpp_read_page(ctx.share(), owner.share(), id.share(), 0)
+        var latest = JsVal.of_undefined()
+        try {
+            latest = tpp_read_page(ctx.share(), owner.share(), id.share(), 0)
+        } catch m {
+            tpp_disarm(dl)
+            throw_js_val(take_thrown_val(m))
+            return JsVal.of_undefined()
+        }
         var timed_out = timeout_of(tpp_gp(dl.share(), "signal"), JsVal.of_str(TIMEOUT_CODE))
         if timed_out.tag() != TAG_UNDEF {
-            var snap_t = tpp_retained_scrollback(ctx, owner.share(), id, latest)
+            var snap_t = JsVal.of_undefined()
+            try {
+                snap_t = tpp_retained_scrollback(ctx, owner.share(), id, latest)
+            } catch m {
+                tpp_disarm(dl)
+                throw_js_val(take_thrown_val(m))
+                return JsVal.of_undefined()
+            }
             var snap_tt = ""
             var st_v = tpp_gp(snap_t, "text")
             if st_v.tag() == TAG_STR { snap_tt = st_v.as_str() }
@@ -1052,7 +1095,14 @@ fn tpp_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         var latest_txt = ""
         if latest_txt_v.tag() == TAG_STR { latest_txt = latest_txt_v.as_str() }
         if tpp_index_of(latest_txt, end_m.clone()) >= 0 {
-            var snap_c = tpp_retained_scrollback(ctx.share(), owner.share(), id.share(), latest)
+            var snap_c = JsVal.of_undefined()
+            try {
+                snap_c = tpp_retained_scrollback(ctx.share(), owner.share(), id.share(), latest.share())
+            } catch m {
+                tpp_disarm(dl)
+                throw_js_val(take_thrown_val(m))
+                return JsVal.of_undefined()
+            }
             var snap_ct = ""
             var sc_v = tpp_gp(snap_c, "text")
             if sc_v.tag() == TAG_STR { snap_ct = sc_v.as_str() }
@@ -1070,7 +1120,14 @@ fn tpp_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         }
         var wr_v = tpp_gp(result, "waitReason")
         if wr_v.tag() == TAG_STR && wr_v.as_str() == "stdin_read" {
-            var snap_s = tpp_retained_scrollback(ctx, owner, id, latest)
+            var snap_s = JsVal.of_undefined()
+            try {
+                snap_s = tpp_retained_scrollback(ctx, owner, id, latest)
+            } catch m {
+                tpp_disarm(dl)
+                throw_js_val(take_thrown_val(m))
+                return JsVal.of_undefined()
+            }
             var snap_st = ""
             var ss_v = tpp_gp(snap_s, "text")
             if ss_v.tag() == TAG_STR { snap_st = ss_v.as_str() }
@@ -1202,7 +1259,7 @@ fn tpp_shells_get(sh_st JsVal, owner JsVal, signal JsVal) JsVal {
     var creation = promise_then(p2, JsVal.of_undefined(), tpp_mk_cb("init_failed", init_st))
 
     var rm_st = JsVal.of_object()
-    rm_st.set_str("creating", tpp_gp(sh_st.share(), "creating"))
+    rm_st.set_str("shSt", sh_st.share())
     var tracked = promise_finally(creation, tpp_mk_cb("init_remove_creating", rm_st.share()))
     rm_st.set_str("tracked", tracked.share())
     tpp_gp(sh_st, "creating").arr_push(tracked.share())
@@ -1232,11 +1289,11 @@ pub fn apply(ctx JsVal, config JsVal) void {
         backend = backend_v.as_str()
     }
     var timeout_v = tpp_gp(config.share(), "timeoutMs")
-    if timeout_v.tag() == TAG_UNDEF {
+    if is_nullable(timeout_v.share()) || timeout_v.tag() == TAG_UNDEF {
         timeout_v = JsVal.of_int(DEFAULT_TIMEOUT_MS)
     }
     var max_out_v = tpp_gp(config.share(), "maxOutputChars")
-    if max_out_v.tag() == TAG_UNDEF {
+    if is_nullable(max_out_v.share()) || max_out_v.tag() == TAG_UNDEF {
         max_out_v = JsVal.of_int(DEFAULT_MAX_OUTPUT_CHARS)
     }
     var desc_v = tpp_gp(config, "description")
@@ -1251,8 +1308,14 @@ pub fn apply(ctx JsVal, config JsVal) void {
     if !tpp_is_pos_safe_int(timeout_v.share()) {
         throw_plain_error("Error", "tool-pwsh-persistent: timeoutMs must be a positive safe integer")
     }
+    if timeout_v.tag() == TAG_FLOAT && timeout_v.as_f64() <= 2147483647.0d {
+        timeout_v = JsVal.of_int(timeout_v.as_f64().to(int))
+    }
     if !tpp_is_pos_safe_int(max_out_v.share()) {
         throw_plain_error("Error", "tool-pwsh-persistent: maxOutputChars must be a positive safe integer")
+    }
+    if max_out_v.tag() == TAG_FLOAT && max_out_v.as_f64() <= 2147483647.0d {
+        max_out_v = JsVal.of_int(max_out_v.as_f64().to(int))
     }
     if tpp_trim(desc.clone()).len() == 0 {
         throw_plain_error("Error", "tool-pwsh-persistent: description must be non-empty")
