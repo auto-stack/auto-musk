@@ -1,6 +1,6 @@
 # PLAN-207 · `@deepseek-ai/dsh-credentials-local` 本地凭证文件存储与分层解析（**整包闭合 1/1，闭合 `packages/credentials/` 4/4**）
 
-> 状态：实施中（2026-12-29） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 状态：已完成并归档（2026-12-29） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 > 上游包：`@deepseek-ai/dsh-credentials-local`（全量 1 份源文件；`scc_deferred_sources = []`，**闭合 `packages/credentials/` 4/4**）
 > 号段约定：Desktop 直连关键路径 `PLAN-201+`（与并行 `PLAN-170~199` 物理隔离）
 
