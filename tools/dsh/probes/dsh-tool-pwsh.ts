@@ -2,7 +2,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
-import { processOutcome, ringDelta } from './rc/packages/shell/tool-pwsh/src/background.ts'
+import { processJob, processOutcome, ringDelta } from './rc/packages/shell/tool-pwsh/src/background.ts'
 import { renderPwshJobRead, renderPwshPromoted, renderPwshResult } from './rc/packages/shell/tool-pwsh/src/render.ts'
 import * as ToolPwsh from '@deepseek-ai/dsh-tool-pwsh'
 
@@ -170,8 +170,20 @@ async function main(): Promise<void> {
     ['workspace-write'],
   )
   const rJobRf = renderPwshJobRead('x', false, [], { mode: 'read-only', denied: false, runnerFailed: true }, [])
+  const rJobUndenied = renderPwshJobRead('ok', false, [], { denied: false } as never, [])
   const outKilled = processOutcome({ status: 'killed', signal: 'SIGKILL', sandbox: { mode: 'read-only', denied: true } }, ['workspace-write'])
   const outDone = processOutcome({ status: 'completed', exitCode: 2 }, [])
+  const thrownJob = processJob(
+    async () => ({
+      done: Promise.resolve(),
+      kill: () => {},
+      observed: { stdout: { readFrom: (n: number) => ({ text: '', nextOffset: n, lossy: false }) }, stderr: { readFrom: (n: number) => ({ text: '', nextOffset: n, lossy: false }) } },
+      status: 'completed',
+    }) as never,
+    () => { throw new Error('outcome-boom') },
+  )
+  const outThrowRes = await thrownJob.done
+  const outThrowHasFailure = thrownJob.failure() !== undefined
   emit('case_1_validation_render_and_present', 1, 'render_and_bg', {
     name: ToolPwsh.name,
     inject: ToolPwsh.inject,
@@ -181,8 +193,11 @@ async function main(): Promise<void> {
     rProm,
     rJobRead,
     rJobRf,
+    rJobUndenied,
     outKilled,
     outDone,
+    outThrowRes,
+    outThrowHasFailure,
   })
 
   const { ctx: c1 } = await mountBase({})
@@ -199,6 +214,8 @@ async function main(): Promise<void> {
   const prBg = t1.presentResult!({ description: 'd', command: 'dir', run_in_background: true }, { content: [{ type: 'text', text: 'started background job j1\n' }], isError: false })
   const prProm = t1.presentResult!({ description: 'd', command: 'dir' }, { content: [{ type: 'text', text: 'part\n' }], value: { kind: 'promoted' }, isError: false } as never)
   const prNone = t1.presentResult!({}, { content: [], isError: false })
+  const prNonText = t1.presentResult!({}, { content: [{ type: 'image' }], isError: false } as never)
+  const prBadBlock = t1.presentResult!({}, { content: [undefined], isError: false } as never)
   emit('case_1_validation_render_and_present', 2, 'validate_and_present', {
     eCmd,
     eDesc,
@@ -211,6 +228,8 @@ async function main(): Promise<void> {
     prBg,
     prProm,
     prNone,
+    prNonText,
+    prBadBlock,
   })
   console.log('CASE_PASS|case_1_validation_render_and_present')
 

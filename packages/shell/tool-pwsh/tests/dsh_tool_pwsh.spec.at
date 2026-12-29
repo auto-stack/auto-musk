@@ -28,6 +28,7 @@ use dsh_tool_pwsh.index.apply
 use dsh_tool_pwsh.render.render_pwsh_result
 use dsh_tool_pwsh.render.render_pwsh_promoted
 use dsh_tool_pwsh.render.render_pwsh_job_read
+use dsh_tool_pwsh.background.process_job
 use dsh_tool_pwsh.background.process_outcome
 use dsh_tool_pwsh.background.ring_delta
 
@@ -330,6 +331,25 @@ fn spec_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
         wc.set_str("detail", JsVal.of_str("exit code: 0"))
         return wc
     }
+    if op == "pj_start_ok" {
+        var obs = JsVal.of_object()
+        var r1 = JsVal.of_object()
+        r1.set_str("readFrom", mk_cb("read_empty", JsVal.of_undefined()))
+        var r2 = JsVal.of_object()
+        r2.set_str("readFrom", mk_cb("read_empty", JsVal.of_undefined()))
+        obs.set_str("stdout", r1)
+        obs.set_str("stderr", r2)
+        var p = JsVal.of_object()
+        p.set_str("done", promise_resolve(JsVal.of_undefined()))
+        p.set_str("kill", mk_cb("noop", JsVal.of_undefined()))
+        p.set_str("observed", obs)
+        p.set_str("status", JsVal.of_str("completed"))
+        return promise_resolve(p)
+    }
+    if op == "pj_outcome_throw" {
+        throw_plain_error("Error", "outcome-boom")
+        return JsVal.of_undefined()
+    }
     if op == "jobs_wait_prom_done" {
         return promise_then(promise_resolve(JsVal.of_undefined()), mk_cb("jobs_wait_prom_ret", JsVal.of_undefined()), JsVal.of_undefined())
     }
@@ -549,6 +569,10 @@ fn test_case_1_validation_render_and_present() void {
     sbrf.set_str("runnerFailed", JsVal.of_bool(true))
     var r_job_rf = render_pwsh_job_read("x", false, empty_esc.share(), sbrf, empty_esc.share())
 
+    var sb_un = JsVal.of_object()
+    sb_un.set_str("denied", JsVal.of_bool(false))
+    var r_job_undenied = render_pwsh_job_read("ok", false, empty_esc.share(), sb_un, empty_esc.share())
+
     var pk = JsVal.of_object()
     pk.set_str("status", JsVal.of_str("killed"))
     pk.set_str("signal", JsVal.of_str("SIGKILL"))
@@ -560,6 +584,10 @@ fn test_case_1_validation_render_and_present() void {
     pd.set_str("exitCode", JsVal.of_int(2))
     var out_done = process_outcome(pd, empty_esc)
 
+    var thrown_job = process_job(mk_cb("pj_start_ok", JsVal.of_undefined()), mk_cb("pj_outcome_throw", JsVal.of_undefined()))
+    var out_throw_res = gp(settle(gp(thrown_job.share(), "done")), "val")
+    var out_throw_has_failure = call_0(gp(thrown_job, "failure"), JsVal.of_undefined()).tag() != TAG_UNDEF
+
     var f1 = JsVal.of_object()
     f1.set_str("name", JsVal.of_str(name))
     f1.set_str("inject", inject_services())
@@ -569,8 +597,11 @@ fn test_case_1_validation_render_and_present() void {
     f1.set_str("rProm", JsVal.of_str(r_prom))
     f1.set_str("rJobRead", JsVal.of_str(r_job_read))
     f1.set_str("rJobRf", JsVal.of_str(r_job_rf))
+    f1.set_str("rJobUndenied", JsVal.of_str(r_job_undenied))
     f1.set_str("outKilled", out_killed)
     f1.set_str("outDone", out_done)
+    f1.set_str("outThrowRes", out_throw_res)
+    f1.set_str("outThrowHasFailure", JsVal.of_bool(out_throw_has_failure))
     emit("case_1_validation_render_and_present", 1, "render_and_bg", f1)
 
     var b1 = mount_base(JsVal.of_undefined(), false)
@@ -667,7 +698,23 @@ fn test_case_1_validation_render_and_present() void {
     var rr_none = JsVal.of_object()
     rr_none.set_str("content", JsVal.of_array())
     rr_none.set_str("isError", JsVal.of_bool(false))
-    var pr_none = call_2(pr_fn, t1, JsVal.of_object(), rr_none)
+    var pr_none = call_2(pr_fn.share(), t1.share(), JsVal.of_object(), rr_none)
+
+    var b_img = JsVal.of_object()
+    b_img.set_str("type", JsVal.of_str("image"))
+    var cs_img = JsVal.of_array()
+    cs_img.arr_push(b_img)
+    var rr_img = JsVal.of_object()
+    rr_img.set_str("content", cs_img)
+    rr_img.set_str("isError", JsVal.of_bool(false))
+    var pr_nontext = call_2(pr_fn.share(), t1.share(), JsVal.of_object(), rr_img)
+
+    var cs_bad = JsVal.of_array()
+    cs_bad.arr_push(JsVal.of_undefined())
+    var rr_bad = JsVal.of_object()
+    rr_bad.set_str("content", cs_bad)
+    rr_bad.set_str("isError", JsVal.of_bool(false))
+    var pr_badblock = call_2(pr_fn, t1, JsVal.of_object(), rr_bad)
 
     var f2 = JsVal.of_object()
     f2.set_str("eCmd", e_cmd)
@@ -681,6 +728,8 @@ fn test_case_1_validation_render_and_present() void {
     f2.set_str("prBg", pr_bg)
     f2.set_str("prProm", pr_prom)
     f2.set_str("prNone", pr_none)
+    f2.set_str("prNonText", pr_nontext)
+    f2.set_str("prBadBlock", pr_badblock)
     emit("case_1_validation_render_and_present", 2, "validate_and_present", f2)
     print("CASE_PASS|case_1_validation_render_and_present")
 }

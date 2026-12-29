@@ -72,14 +72,19 @@ fn bg_sandbox_notes(sandbox JsVal, escalation_modes JsVal) List<Str> {
     }
     var rf = bg_gp(sandbox.share(), "runnerFailed")
     var denied = bg_gp(sandbox.share(), "denied")
-    var mode = bg_gp(sandbox, "mode").as_str()
     if rf.tag() == TAG_BOOL && rf.as_bool() {
-        var rfn = "[sandbox: the sandbox runner itself failed under " + mode + " mode — the command did not run; this is a sandbox problem, not a command failure]"
+        var mode_rf = bg_gp(sandbox, "mode")
+        var mode_rf_s = ""
+        if mode_rf.tag() == TAG_STR { mode_rf_s = mode_rf.as_str() }
+        var rfn = "[sandbox: the sandbox runner itself failed under " + mode_rf_s + " mode — the command did not run; this is a sandbox problem, not a command failure]"
         notes.push(rfn.move)
         return notes
     }
     if denied.tag() == TAG_BOOL && denied.as_bool() {
-        var dm = sandbox_denial_marker(mode)
+        var mode_d = bg_gp(sandbox, "mode")
+        var mode_d_s = ""
+        if mode_d.tag() == TAG_STR { mode_d_s = mode_d.as_str() }
+        var dm = sandbox_denial_marker(mode_d_s)
         notes.push(dm.move)
         if escalation_modes.arr_len() > 0 {
             var hm = escalation_hint_marker("command")
@@ -146,16 +151,48 @@ fn bg_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
         st.set_str("proc", proc.share())
         var sig = bg_gp(st.share(), "signal")
         var ab = bg_gp(sig, "aborted")
+        var kill_failed = false
+        var kill_err = JsVal.of_undefined()
         if ab.tag() == TAG_BOOL && ab.as_bool() {
-            var _k = bg_call_0(bg_gp(proc.share(), "kill"), proc.share())
+            try {
+                var _k = bg_call_0(bg_gp(proc.share(), "kill"), proc.share())
+            } catch m {
+                kill_failed = true
+                kill_err = take_thrown_val(m)
+            }
         }
         var done_p = bg_gp(proc, "done")
+        if kill_failed {
+            var kst = JsVal.of_object()
+            kst.set_str("st", st)
+            kst.set_str("err", kill_err)
+            return promise_then(done_p, bg_mk_cb("job_kill_err", kst.share()), bg_mk_cb("job_kill_err", kst))
+        }
         return promise_then(done_p, bg_mk_cb("job_after_done", st.share()), bg_mk_cb("job_on_err", st))
+    }
+    if op == "job_kill_err" {
+        var eargs = List<JsVal>.new()
+        eargs.push(bg_gp(st.share(), "err"))
+        return bg_dispatch("job_on_err", bg_gp(st, "st"), JsVal.of_undefined(), eargs)
     }
     if op == "job_after_done" {
         var outcome_fn = bg_gp(st.share(), "outcome")
-        var proc = bg_gp(st, "proc")
-        return bg_call_1(outcome_fn, JsVal.of_undefined(), proc)
+        var proc = bg_gp(st.share(), "proc")
+        var out_threw = false
+        var out_err = JsVal.of_undefined()
+        var out_val = JsVal.of_undefined()
+        try {
+            out_val = bg_call_1(outcome_fn, JsVal.of_undefined(), proc)
+        } catch m {
+            out_threw = true
+            out_err = take_thrown_val(m)
+        }
+        if out_threw {
+            var eargs = List<JsVal>.new()
+            eargs.push(out_err.move)
+            return bg_dispatch("job_on_err", st, JsVal.of_undefined(), eargs)
+        }
+        return out_val
     }
     if op == "job_on_err" {
         var err = bg_arg(args, 0)
