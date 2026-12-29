@@ -68,6 +68,9 @@ async function case1(): Promise<void> {
     '',
   ].join('\n')
   const validDoc = parseCredentialsDocument(validText, '<DOC>')
+  const markerDoc = parseCredentialsDocument('%YAML 1.2\n---\nversion: 1\nrefs:\n  M_KEY: "m-val"\n...\n', '<DOC>')
+  const emojiSecret = 'sk-😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀'
+  const emojiDoc = parseCredentialsDocument(`version: 1\nrefs:\n  EMOJI_KEY: "${emojiSecret}"\n`, '<DOC>')
   emit(cid, 1, 'spec_and_valid_parse', {
     filename: CREDENTIALS_FILENAME,
     docVersion: DOCUMENT_VERSION,
@@ -84,6 +87,8 @@ async function case1(): Promise<void> {
     validRefs: mapToObj(validDoc.refs),
     validRecs: mapToObj(validDoc.records),
     validIgnored: validDoc.ignoredKeys,
+    markerRefs: mapToObj(markerDoc.refs),
+    emojiRefs: mapToObj(emojiDoc.refs),
   })
 
   const secret = 'sk-ultra-secret-xyz'
@@ -190,12 +195,40 @@ async function case2(): Promise<void> {
     const afterUnsetText = await readFile(file, 'utf8')
     const eventsBeforeAbsent = events.length
     await prov.unset(credentialRef('NEVER_SET'))
+    await prov.unset(credentialRef('toString'))
     const eventsAfterAbsent = events.length
+    const rToStringUndef = (await prov.resolve(credentialRef('toString'))) === undefined
+    const dToString = await prov.describe(credentialRef('toString'))
     const hasFirstAnnot = afterUnsetText.includes('# first annotation')
     const hasTopComment = afterUnsetText.includes('# top comment')
     const hasShort = (await prov.resolve(credentialRef('SHORT_KEY')))?.value === 'tiny'
     const fileRevealsProc = await prov.resolve(credentialRef('FILE_KEY'))
     await stop.dispose()
+
+    // Non-first multi-line entry followed by blank line + emoji secret round-trip + inline non-empty flow map
+    const mlFile = join(dir, 'ml.credentials.yaml')
+    await writeFile(mlFile, 'version: 1\nrefs:\n  FIRST: a\n  SECOND: |-\n    line1\n    line2\n\n  THIRD: c\n', 'utf8')
+    const ctxMl = new Context()
+    const stopMl = await ctxMl.plugin(LocalCredentialProvider, { path: mlFile, watch: false })
+    await ctxMl.credentials.unset(credentialRef('SECOND'))
+    const mlAfterSecond = await ctxMl.credentials.resolve(credentialRef('SECOND'))
+    const mlThird = await ctxMl.credentials.resolve(credentialRef('THIRD'))
+    const emojiKey = 'sk-😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀'
+    await ctxMl.credentials.set(credentialRef('EMOJI_KEY'), emojiKey)
+    const dEmoji = await ctxMl.credentials.describe(credentialRef('EMOJI_KEY'))
+    await stopMl.dispose()
+
+    const flowFile = join(dir, 'flow.credentials.yaml')
+    await writeFile(flowFile, 'version: 1\nrefs: { FOO: bar }\n', 'utf8')
+    const ctxFlow = new Context()
+    const stopFlow = await ctxFlow.plugin(LocalCredentialProvider, { path: flowFile, watch: false })
+    await ctxFlow.credentials.set(credentialRef('BAR'), 'baz')
+    await ctxFlow.credentials.unset(credentialRef('FOO'))
+    const flowFoo = await ctxFlow.credentials.resolve(credentialRef('FOO'))
+    const flowBar = await ctxFlow.credentials.resolve(credentialRef('BAR'))
+    await stopFlow.dispose()
+    const flowDisk = parseCredentialsDocument(await readFile(flowFile, 'utf8'), '<DOC>')
+
     emit(cid, 2, 'writes_comments_and_unset', {
       emptySetErr,
       afterAdd,
@@ -205,6 +238,14 @@ async function case2(): Promise<void> {
       fileRevealsProc,
       events,
       absentSilent: eventsBeforeAbsent === eventsAfterAbsent,
+      rToStringUndef,
+      dToString,
+      mlSecondUndef: mlAfterSecond === undefined,
+      mlThird,
+      dEmoji,
+      flowFooUndef: flowFoo === undefined,
+      flowBar,
+      flowDiskRefs: mapToObj(flowDisk.refs),
     })
   } finally {
     await rm(dir, { recursive: true, force: true })

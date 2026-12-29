@@ -108,8 +108,8 @@ class Plan207CredentialsLocalTest(unittest.TestCase):
             (
                 "env_beats_file_precedence",
                 "packages/credentials/credentials-local/src/index.at",
-                'var stored = cl_gp(cl_gp(this_arg.share(), "_values"), ref_s.clone())\n        if stored.tag() == TAG_STR {\n            var r = JsVal.of_object()\n            r.set_str("value", stored)\n            r.set_str("source", JsVal.of_str("file"))\n            return promise_resolve(r)\n        }',
-                "var stored = JsVal.of_undefined()\n        if stored.tag() == TAG_STR {\n            var r = JsVal.of_object()\n            r.set_str(\"value\", stored)\n            r.set_str(\"source\", JsVal.of_str(\"file\"))\n            return promise_resolve(r)\n        }",
+                '        if cl_has_own(r_vals.share(), ref_s.clone()) {\n            var stored = cl_gp(r_vals, ref_s.clone())\n            if stored.tag() == TAG_STR {\n                var r = JsVal.of_object()\n                r.set_str("value", stored)\n                r.set_str("source", JsVal.of_str("file"))\n                return promise_resolve(r)\n            }\n        }',
+                "        if false {\n        }",
             ),
             (
                 "wrong_migration_indent",
@@ -128,6 +128,18 @@ class Plan207CredentialsLocalTest(unittest.TestCase):
                 "packages/credentials/credentials-local/src/index.at",
                 "if value.is_finite_number() {",
                 "if true {",
+            ),
+            (
+                "skip_absent_unset_guard",
+                "packages/credentials/credentials-local/src/index.at",
+                "if val_v.tag() == TAG_UNDEF && !has_existing {",
+                "if false {",
+            ),
+            (
+                "skip_inline_flow_map_set",
+                "packages/credentials/credentials-local/src/index.at",
+                "fobj.set_str(key, value)",
+                "var _noop_f = 0",
             ),
         ]
 
