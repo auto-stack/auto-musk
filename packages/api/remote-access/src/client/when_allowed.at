@@ -1,0 +1,202 @@
+// Pure Auto `@deepseek-ai/dsh-api-remote-access` effect controller mirrored from
+// `packages/api/remote-access/src/client/when-allowed.ts`
+// (blob e1c2ba890ca35c7b8b7363defb53955f3aed1149) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.enqueue_microtask
+use cordis.index.new_error_with_stack
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+
+/// Synchronous effect callback return contract (`AccessEffect`).
+pub type AccessEffect {
+    pub value JsVal
+}
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn wa_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wa_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn wa_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn wa_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn wa_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn wa_is_error_obj(v JsVal) bool {
+    if v.tag() != 6 {
+        return false
+    }
+    return wa_gp(v.share(), "name").tag() == TAG_STR && wa_gp(v, "message").tag() == TAG_STR
+}
+
+fn wa_to_error(err JsVal) JsVal {
+    if wa_is_error_obj(err.share()) {
+        return err
+    }
+    var msg = "error"
+    if err.tag() == TAG_STR { msg = err.as_str() }
+    else if err.tag() == TAG_INT { msg = err.as_int().to(Str) }
+    else if err.tag() == TAG_BOOL {
+        if err.as_bool() { msg = "true" }
+        else { msg = "false" }
+    }
+    return new_error_with_stack(msg.clone(), "Error: " + msg + "\n    at when-allowed (<native>:1:1)")
+}
+
+fn wa_uninstall(st JsVal) void {
+    var disp = wa_gp(st.share(), "installed")
+    st.set_str("installed", JsVal.of_undefined())
+    if disp.tag() == TAG_FUNC {
+        var _d = wa_call_0(disp, JsVal.of_undefined())
+    }
+}
+
+fn wa_stop(st JsVal) void {
+    if wa_bool(wa_gp(st.share(), "stopped")) {
+        return
+    }
+    st.set_str("stopped", JsVal.of_bool(true))
+    var unsub = wa_gp(st.share(), "unsubscribe")
+    if unsub.tag() == TAG_FUNC {
+        var _u = wa_call_0(unsub, JsVal.of_undefined())
+    }
+    wa_uninstall(st)
+}
+
+fn wa_reconcile(st JsVal) void {
+    if wa_bool(wa_gp(st.share(), "stopped")) {
+        return
+    }
+    var answer = wa_gp(st.share(), "answer")
+    var allowed = wa_bool(wa_call_0(wa_gp(answer.share(), "getSnapshot"), answer))
+    var has_inst = wa_gp(st.share(), "installed").tag() != 0
+    if allowed == has_inst {
+        return
+    }
+    if !allowed {
+        wa_uninstall(st)
+        return
+    }
+    var ctx = wa_gp(st.share(), "ctx")
+    var eff_fn = wa_gp(ctx.share(), "effect")
+    var cb = wa_gp(st.share(), "callback")
+    var label = wa_gp(st.share(), "label").as_str() + ": allowed"
+    var disp_eff = wa_call_2(eff_fn, ctx, cb, JsVal.of_str(label))
+    st.set_str("installed", wa_mk_cb("call_void", disp_eff))
+}
+
+fn wa_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), WaCb { op: op, st: st })
+}
+
+type WaCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        var op = .op.clone()
+        if op == "call_void" {
+            var _r = wa_call_0(.st, JsVal.of_undefined())
+            return JsVal.of_undefined()
+        }
+        if op == "stop" {
+            wa_stop(.st)
+            return JsVal.of_undefined()
+        }
+        if op == "rethrow" {
+            throw_js_val(.st)
+            return JsVal.of_undefined()
+        }
+        if op == "changed" {
+            var ok = true
+            var err = JsVal.of_undefined()
+            try {
+                wa_reconcile(.st.share())
+            } catch m {
+                err = take_thrown_val(m)
+                ok = false
+            }
+            if !ok {
+                wa_stop(.st)
+                var code = wa_gp(err.share(), "code")
+                if code.tag() == TAG_STR && code.as_str() == "INACTIVE_EFFECT" {
+                    return JsVal.of_undefined()
+                }
+                var failure = wa_to_error(err)
+                enqueue_microtask(wa_mk_cb("rethrow", failure))
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "setup" {
+            var answer = wa_gp(.st.share(), "answer")
+            var unsub = wa_call_1(wa_gp(answer.share(), "subscribe"), answer, wa_mk_cb("changed", .st.share()))
+            .st.set_str("unsubscribe", unsub)
+            var ok = true
+            var err = JsVal.of_undefined()
+            try {
+                wa_reconcile(.st.share())
+            } catch m {
+                err = take_thrown_val(m)
+                ok = false
+            }
+            if !ok {
+                wa_stop(.st)
+                throw_js_val(err)
+            }
+            return wa_mk_cb("stop", .st)
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WaCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Install `callback`'s effects while `answer` is true (`whenAllowed`).
+pub fn when_allowed(ctx JsVal, answer JsVal, callback JsVal, label Str) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    st.set_str("answer", answer)
+    st.set_str("callback", callback)
+    st.set_str("label", JsVal.of_str(label.clone()))
+    st.set_str("installed", JsVal.of_undefined())
+    st.set_str("stopped", JsVal.of_bool(false))
+    st.set_str("unsubscribe", JsVal.of_undefined())
+
+    var eff_fn = wa_gp(ctx.share(), "effect")
+    var disp = wa_call_2(eff_fn, ctx, wa_mk_cb("setup", st), JsVal.of_str(label))
+    return wa_mk_cb("call_void", disp)
+}

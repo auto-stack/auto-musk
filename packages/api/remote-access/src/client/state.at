@@ -1,0 +1,452 @@
+// Pure Auto `@deepseek-ai/dsh-api-remote-access` Client access state mirrored from
+// `packages/api/remote-access/src/client/state.ts`
+// (blob b0ee02b40058b9579da0b26d69ea5214be89e09a) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_accessor
+use cosmokit.index.is_nullable
+use cosmokit.index.register_getter_const
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+
+/// Opening frame of a snapshot generation (`Baseline`).
+pub type Baseline {
+    pub owner bool
+    pub grants JsVal
+}
+
+const TAG_UNDEFINED int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+const GLOBAL_KEY Str = "__dsh_global__"
+
+fn st_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn st_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn st_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn st_bool(v JsVal) bool {
+    return v.tag() == TAG_BOOL && v.as_bool()
+}
+
+fn st_is_record(v JsVal) bool {
+    return v.tag() == TAG_OBJECT
+}
+
+fn st_is_resource(v JsVal) bool {
+    if !st_is_record(v.share()) {
+        return false
+    }
+    var k = st_gp(v.share(), "kind")
+    if k.tag() != TAG_STR {
+        return false
+    }
+    if k.as_str() == "global" {
+        return true
+    }
+    return st_gp(v, "id").tag() == TAG_STR
+}
+
+fn st_is_grant(v JsVal) bool {
+    if !st_is_record(v.share()) {
+        return false
+    }
+    if !st_is_resource(st_gp(v.share(), "resource")) {
+        return false
+    }
+    var acts = st_gp(v, "actions")
+    if acts.tag() != TAG_ARRAY {
+        return false
+    }
+    var i = 0
+    while i < acts.arr_len() {
+        if acts.arr_get(i).tag() != TAG_STR {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Validate the opening baseline injected into the page (`parseInjectedBaseline`).
+pub fn parse_injected_baseline(value JsVal) JsVal {
+    if value.tag() == TAG_UNDEFINED {
+        return JsVal.of_undefined()
+    }
+    var ok = st_is_record(value.share())
+    if ok {
+        var tv = st_gp(value.share(), "type")
+        if tv.tag() != TAG_STR || tv.as_str() != "baseline" {
+            ok = false
+        }
+    }
+    if !ok {
+        throw_plain_error("TypeError", "remote access: the injected access snapshot is not a baseline frame")
+    }
+    var owner_v = st_gp(value.share(), "owner")
+    if owner_v.tag() == TAG_BOOL && owner_v.as_bool() {
+        var o = JsVal.of_object()
+        o.set_str("type", JsVal.of_str("baseline"))
+        o.set_str("owner", JsVal.of_bool(true))
+        return o
+    }
+    var grants = st_gp(value, "grants")
+    var gok = owner_v.tag() == TAG_BOOL && !owner_v.as_bool() && grants.tag() == TAG_ARRAY
+    if gok {
+        var i = 0
+        while i < grants.arr_len() {
+            if !st_is_grant(grants.arr_get(i)) {
+                gok = false
+                break
+            }
+            i = i + 1
+        }
+    }
+    if !gok {
+        throw_plain_error("TypeError", "remote access: the injected access snapshot carries malformed grants")
+    }
+    var o2 = JsVal.of_object()
+    o2.set_str("type", JsVal.of_str("baseline"))
+    o2.set_str("owner", JsVal.of_bool(false))
+    o2.set_str("grants", grants)
+    return o2
+}
+
+fn st_make_closed() JsVal {
+    var o = JsVal.of_object()
+    o.set_str("kind", JsVal.of_str("closed"))
+    return o
+}
+
+fn st_make_owner() JsVal {
+    var o = JsVal.of_object()
+    o.set_str("kind", JsVal.of_str("owner"))
+    return o
+}
+
+fn st_actions_set(arr JsVal) JsVal {
+    var s = JsVal.of_object_null_proto()
+    var i = 0
+    while i < arr.arr_len() {
+        var item = arr.arr_get(i)
+        if item.tag() == TAG_STR {
+            s.set_str(item.as_str(), JsVal.of_bool(true))
+        }
+        i = i + 1
+    }
+    return s
+}
+
+fn st_clone_null_map(src JsVal) JsVal {
+    var out = JsVal.of_object_null_proto()
+    if src.tag() == TAG_UNDEFINED {
+        return out
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), st_gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn st_answer(snapshot JsVal, kind Str, id Str, action Str) bool {
+    var sk = st_gp(snapshot.share(), "kind").as_str()
+    if sk == "closed" {
+        return false
+    }
+    if sk == "owner" {
+        return true
+    }
+    if kind == GLOBAL_KEY {
+        var g = st_gp(snapshot, "global")
+        var has_g bool = g.has_own(JsKey.str(action))
+        return has_g
+    }
+    var resources = st_gp(snapshot, "resources")
+    var has_k bool = resources.has_own(JsKey.str(kind.clone()))
+    if !has_k {
+        return false
+    }
+    var kmap = st_gp(resources, kind)
+    var has_id bool = kmap.has_own(JsKey.str(id.clone()))
+    if !has_id {
+        return false
+    }
+    var allowed = st_gp(kmap, id)
+    var has_a bool = allowed.has_own(JsKey.str(action))
+    return has_a
+}
+
+fn st_publish(owner_st JsVal, next JsVal) void {
+    owner_st.set_str("snapshot", next)
+    var listeners = st_gp(owner_st, "listeners")
+    var copy = JsVal.of_array()
+    var i = 0
+    while i < listeners.arr_len() {
+        copy.arr_push(listeners.arr_get(i))
+        i = i + 1
+    }
+    var j = 0
+    while j < copy.arr_len() {
+        var l = copy.arr_get(j)
+        if l.tag() == TAG_FUNC {
+            var _r = st_call_0(l, JsVal.of_undefined())
+        }
+        j = j + 1
+    }
+}
+
+fn st_replace(owner_st JsVal, frame JsVal) void {
+    if st_bool(st_gp(frame.share(), "owner")) {
+        st_publish(owner_st, st_make_owner())
+        return
+    }
+    var global_set = JsVal.of_object_null_proto()
+    var resources = JsVal.of_object_null_proto()
+    var grants = st_gp(frame, "grants")
+    var i = 0
+    while i < grants.arr_len() {
+        var g = grants.arr_get(i)
+        var res = st_gp(g.share(), "resource")
+        var acts = st_actions_set(st_gp(g, "actions"))
+        var rkind = st_gp(res.share(), "kind").as_str()
+        if rkind == "global" {
+            global_set = acts
+        } else {
+            var has_k bool = resources.has_own(JsKey.str(rkind.clone()))
+            var kmap = JsVal.of_undefined()
+            if !has_k {
+                kmap = JsVal.of_object_null_proto()
+                resources.set_str(rkind.clone(), kmap.share())
+            } else {
+                kmap = st_gp(resources.share(), rkind)
+            }
+            kmap.set_str(st_gp(res, "id").as_str(), acts)
+        }
+        i = i + 1
+    }
+    var next = JsVal.of_object()
+    next.set_str("kind", JsVal.of_str("granted"))
+    next.set_str("global", global_set)
+    next.set_str("resources", resources)
+    st_publish(owner_st, next)
+}
+
+fn st_with_grant(current JsVal, grant JsVal, remove bool) JsVal {
+    var res = st_gp(grant.share(), "resource")
+    var rkind = st_gp(res.share(), "kind").as_str()
+    if rkind == "global" {
+        var o = JsVal.of_object()
+        o.set_str("kind", JsVal.of_str("granted"))
+        o.set_str("global", st_actions_set(st_gp(grant, "actions")))
+        o.set_str("resources", st_gp(current, "resources"))
+        return o
+    }
+    var resources = st_clone_null_map(st_gp(current.share(), "resources"))
+    var kmap = st_clone_null_map(st_gp(resources.share(), rkind.clone()))
+    var rid = st_gp(res, "id").as_str()
+    if remove {
+        var _del = kmap.delete_own(JsKey.str(rid))
+    } else {
+        kmap.set_str(rid, st_actions_set(st_gp(grant, "actions")))
+    }
+    resources.set_str(rkind, kmap)
+    var o2 = JsVal.of_object()
+    o2.set_str("kind", JsVal.of_str("granted"))
+    o2.set_str("global", st_gp(current, "global"))
+    o2.set_str("resources", resources)
+    return o2
+}
+
+fn st_update(owner_st JsVal, frame JsVal) void {
+    var cur = st_gp(owner_st.share(), "snapshot")
+    var sk = st_gp(cur.share(), "kind").as_str()
+    if sk != "granted" {
+        return
+    }
+    var ftype = st_gp(frame.share(), "type").as_str()
+    if ftype == "upsert" {
+        st_publish(owner_st, st_with_grant(cur, st_gp(frame, "grant"), false))
+        return
+    }
+    if ftype == "remove" {
+        var empty_g = JsVal.of_object()
+        empty_g.set_str("resource", st_gp(frame, "resource"))
+        empty_g.set_str("actions", JsVal.of_array())
+        st_publish(owner_st, st_with_grant(cur, empty_g, true))
+        return
+    }
+    throw_plain_error("Error", "unreachable access frame: " + js_json_stringify(frame))
+}
+
+fn st_cached(owner_st JsVal, kind Str, id Str, action Str) JsVal {
+    var key = kind + "\u0000" + id + "\u0000" + action
+    var sources = st_gp(owner_st.share(), "sources")
+    var has_s bool = sources.has_own(JsKey.str(key.clone()))
+    if has_s {
+        return st_gp(sources, key)
+    }
+    var sinfo = JsVal.of_object()
+    sinfo.set_str("ownerSt", owner_st)
+    sinfo.set_str("kind", JsVal.of_str(kind))
+    sinfo.set_str("id", JsVal.of_str(id))
+    sinfo.set_str("action", JsVal.of_str(action))
+    var src = JsVal.of_object()
+    src.set_str("getSnapshot", st_mk_cb("src_snap", sinfo.share()))
+    src.set_str("subscribe", st_mk_cb("src_sub", sinfo))
+    sources.set_str(key, src.share())
+    return src
+}
+
+fn st_remove_listener(listeners JsVal, target JsVal) void {
+    var i = 0
+    while i < listeners.arr_len() {
+        if listeners.arr_get(i).same_ref(target.share()) {
+            listeners.arr_splice_remove_one(i)
+            return
+        }
+        i = i + 1
+    }
+}
+
+fn st_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), StCb { op: op, st: st })
+}
+
+type StCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(_this_arg JsVal, args List<JsVal>) JsVal {
+        var op = .op.clone()
+        if op == "global" {
+            return st_cached(.st, GLOBAL_KEY, "", st_arg(args, 0).as_str())
+        }
+        if op == "resource" {
+            return st_cached(.st, st_arg(args, 0).as_str(), st_arg(args, 1).as_str(), st_arg(args, 2).as_str())
+        }
+        if op == "replace" {
+            st_replace(.st, st_arg(args, 0))
+            return JsVal.of_undefined()
+        }
+        if op == "update" {
+            st_update(.st, st_arg(args, 0))
+            return JsVal.of_undefined()
+        }
+        if op == "unavailable" {
+            var cur = st_gp(.st.share(), "snapshot")
+            var sk = st_gp(cur, "kind").as_str()
+            if sk != "owner" {
+                st_publish(.st, st_make_closed())
+            }
+            return JsVal.of_undefined()
+        }
+        if op == "src_snap" {
+            var owner_st = st_gp(.st.share(), "ownerSt")
+            var snap = st_gp(owner_st, "snapshot")
+            return JsVal.of_bool(st_answer(snap, st_gp(.st.share(), "kind").as_str(), st_gp(.st.share(), "id").as_str(), st_gp(.st, "action").as_str()))
+        }
+        if op == "src_sub" {
+            var listener = st_arg(args, 0)
+            var owner_st = st_gp(.st, "ownerSt")
+            var listeners = st_gp(owner_st, "listeners")
+            listeners.arr_push(listener.share())
+            var ust = JsVal.of_object()
+            ust.set_str("listeners", listeners)
+            ust.set_str("listener", listener)
+            return st_mk_cb("src_unsub", ust)
+        }
+        if op == "src_unsub" {
+            st_remove_listener(st_gp(.st.share(), "listeners"), st_gp(.st, "listener"))
+            return JsVal.of_undefined()
+        }
+        return JsVal.of_undefined()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = StCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+type AccessStateProxyHandler as JsProxyHandler {
+    pub st JsVal
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if prop.is_str() && prop.str_key == "owner" {
+            var snap = st_gp(.st, "snapshot")
+            var sk = st_gp(snap, "kind")
+            return JsVal.of_bool(sk.tag() == TAG_STR && sk.as_str() == "owner")
+        }
+        return proxy_get(target, prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        return proxy_set(target, prop, value, receiver)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return proxy_apply(target, this_arg, args)
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = AccessStateProxyHandler { st: .st.share() }
+        return h
+    }
+}
+
+/// Construct a `ClientAccessState` owner (`ClientAccessState`).
+pub fn create_client_access_state(initial JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("snapshot", st_make_closed())
+    st.set_str("listeners", JsVal.of_array())
+    st.set_str("sources", JsVal.of_object_null_proto())
+    if initial.tag() != TAG_UNDEFINED {
+        st_replace(st.share(), initial)
+    }
+
+    var target = JsVal.of_object()
+    var og = register_getter_const(JsVal.of_undefined())
+    var _do = define_accessor(target.share(), JsKey.str("owner"), og, -1, true, true)
+    target.set_str("global", st_mk_cb("global", st.share()))
+    target.set_str("resource", st_mk_cb("resource", st.share()))
+    target.set_str("replace", st_mk_cb("replace", st.share()))
+    target.set_str("update", st_mk_cb("update", st.share()))
+    target.set_str("unavailable", st_mk_cb("unavailable", st.share()))
+
+    var h JsProxyHandler = AccessStateProxyHandler { st: st }
+    return create_proxy(target, h)
+}
