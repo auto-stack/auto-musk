@@ -1,0 +1,337 @@
+// Behavioral trace spec for PLAN-171 (`@deepseek-ai/dsh-tool-fs-search` core slice).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_timeout.index.create_abort_controller
+use dsh_tool_fs_search.direct_call.accepted_direct_call_value
+use dsh_tool_fs_search.search_core.RAW_OUTPUT_MAX_BYTES
+use dsh_tool_fs_search.search_core.SEARCH_GRACE_MS
+use dsh_tool_fs_search.search_core.SEARCH_META_MAX_BYTES
+use dsh_tool_fs_search.search_core.SEARCH_STDERR_MAX_BYTES
+use dsh_tool_fs_search.search_core.SEARCH_TIMEOUT_MS
+use dsh_tool_fs_search.search_core.preview_line
+use dsh_tool_fs_search.search_core.retain_glob_paths
+use dsh_tool_fs_search.search_core.retain_grep_matches
+use dsh_tool_fs_search.search_core.run_ripgrep
+use dsh_tool_fs_search.search_core.search_error_create
+use dsh_tool_fs_search.search_core.to_workdir_relative
+use dsh_tool_fs_search.search_core.try_save_formatted_result
+use dsh_tool_fs_search.presentation.glob_search_meta
+use dsh_tool_fs_search.presentation.grep_search_meta
+use dsh_tool_fs_search.presentation.group_matches_by_file
+use dsh_tool_fs_search.presentation.search_view_from_meta
+
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpecCb { op: op, st: st })
+}
+
+fn emit(cid Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(cid))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn capture_promise(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("val", JsVal.of_undefined())
+    box.set_str("err", JsVal.of_undefined())
+    var _t = promise_then(p, mk_cb("cap_ok", box.share()), mk_cb("cap_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn spec_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "noop" { return JsVal.of_undefined() }
+    if op == "cap_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        if args.len() > 0 { st.set_str("val", args.get(0).share()) }
+        return JsVal.of_undefined()
+    }
+    if op == "cap_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        if args.len() > 0 { st.set_str("err", args.get(0).share()) }
+        return JsVal.of_undefined()
+    }
+    if op == "tools_get" { return gp(st, "live") }
+    if op == "wd_ensure" { return promise_resolve(JsVal.of_str("C:\\ws")) }
+    if op == "rd_out" {
+        var o = JsVal.of_object()
+        var txt = gp(st.share(), "nextOut")
+        o.set_str("text", txt.share())
+        o.set_str("lossy", gp(st, "nextLossy"))
+        o.set_str("nextOffset", JsVal.of_int(txt.as_str().len()))
+        return o
+    }
+    if op == "rd_err" {
+        var o = JsVal.of_object()
+        var txt = gp(st, "nextErr")
+        o.set_str("text", txt.share())
+        o.set_str("lossy", JsVal.of_bool(false))
+        o.set_str("nextOffset", JsVal.of_int(txt.as_str().len()))
+        return o
+    }
+    if op == "sub_spawn" {
+        var col = JsVal.of_object()
+        var ro = JsVal.of_object(); ro.set_str("readFrom", mk_cb("rd_out", st.share()))
+        var re = JsVal.of_object(); re.set_str("readFrom", mk_cb("rd_err", st.share()))
+        col.set_str("stdout", ro); col.set_str("stderr", re)
+        var outcome = JsVal.of_object()
+        outcome.set_str("exitCode", gp(st, "nextExit"))
+        outcome.set_str("signal", JsVal.of_null())
+        var h = JsVal.of_object()
+        h.set_str("collected", col)
+        h.set_str("done", promise_resolve(outcome))
+        h.set_str("terminate", mk_cb("noop", JsVal.of_undefined()))
+        return h
+    }
+    if op == "log_warn" {
+        gp(st, "warns").arr_push(args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "ctx_get" {
+        var k = args.get(0).as_str()
+        if k == "spillStore" { return gp(st, "spillStore") }
+        return JsVal.of_undefined()
+    }
+    if op == "save_text" {
+        if gp(st.share(), "shouldFail").as_bool() {
+            return promise_reject(new_error_with_stack("disk full", "Error: disk full"))
+        }
+        var save = args.get(0).share()
+        var o = JsVal.of_object()
+        o.set_str("id", JsVal.of_str("sp-1"))
+        o.set_str("suggestedName", gp(save, "suggestedName"))
+        return promise_resolve(o)
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn case_1() void {
+    var cid = "case_1_direct_call_and_constants"
+    var tool = JsVal.of_object(); tool.set_str("name", JsVal.of_str("grep"))
+    var other = JsVal.of_object(); other.set_str("name", JsVal.of_str("grep"))
+    var tst = JsVal.of_object(); tst.set_str("live", tool.share())
+    var tools = JsVal.of_object(); tools.set_str("get", mk_cb("tools_get", tst.share()))
+    var ctx = JsVal.of_object(); ctx.set_str("tools", tools)
+
+    var base_exec = JsVal.of_object(); base_exec.set_str("name", JsVal.of_str("grep"))
+    var val_obj = JsVal.of_object(); val_obj.set_str("ok", JsVal.of_int(1))
+    var base_res = JsVal.of_object(); base_res.set_str("isError", JsVal.of_bool(false)); base_res.set_str("value", val_obj)
+
+    var d_ok = JsVal.of_object(); d_ok.set_str("kind", JsVal.of_str("accept"))
+    var d_rej = JsVal.of_object(); d_rej.set_str("kind", JsVal.of_str("reject"))
+    var d_val = JsVal.of_object(); d_val.set_str("kind", JsVal.of_str("accept")); d_val.set_str("value", JsVal.of_undefined())
+    var d_cnt = JsVal.of_object(); d_cnt.set_str("kind", JsVal.of_str("accept")); d_cnt.set_str("content", JsVal.of_array())
+    var e_par = JsVal.of_object(); e_par.set_str("name", JsVal.of_str("grep")); e_par.set_str("parent", JsVal.of_object())
+    var r_err = JsVal.of_object(); r_err.set_str("isError", JsVal.of_bool(true)); r_err.set_str("value", JsVal.of_undefined())
+
+    var ok = accepted_direct_call_value(ctx.share(), tool.share(), base_exec.share(), base_res.share(), d_ok.share())
+    var rej = accepted_direct_call_value(ctx.share(), tool.share(), base_exec.share(), base_res.share(), d_rej)
+    var hv = accepted_direct_call_value(ctx.share(), tool.share(), base_exec.share(), base_res.share(), d_val)
+    var hc = accepted_direct_call_value(ctx.share(), tool.share(), base_exec.share(), base_res.share(), d_cnt)
+    var hp = accepted_direct_call_value(ctx.share(), tool.share(), e_par, base_res.share(), d_ok.share())
+    var ie = accepted_direct_call_value(ctx.share(), tool.share(), base_exec.share(), r_err, d_ok.share())
+    tst.set_str("live", other)
+    var wo = accepted_direct_call_value(ctx, tool, base_exec, base_res, d_ok)
+
+    var opts = JsVal.of_object(); opts.set_str("cause", new_error_with_stack("inner", "Error: inner"))
+    var err = search_error_create("bad", "SEARCH_INVALID_PATTERN", opts)
+
+    var f1 = JsVal.of_object()
+    f1.set_str("rawMax", JsVal.of_int(RAW_OUTPUT_MAX_BYTES))
+    f1.set_str("timeoutMs", JsVal.of_int(SEARCH_TIMEOUT_MS))
+    f1.set_str("stderrMax", JsVal.of_int(SEARCH_STDERR_MAX_BYTES))
+    f1.set_str("graceMs", JsVal.of_int(SEARCH_GRACE_MS))
+    f1.set_str("metaMax", JsVal.of_int(SEARCH_META_MAX_BYTES))
+    f1.set_str("errName", gp(err.share(), "name"))
+    f1.set_str("errCode", gp(err.share(), "code"))
+    f1.set_str("hasCause", JsVal.of_bool(gp(err, "cause").tag() != TAG_UNDEF))
+    emit(cid.clone(), 1, "constants_and_error", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("ok", JsVal.of_bool(ok.tag() != TAG_UNDEF))
+    f2.set_str("rejKind", JsVal.of_bool(rej.tag() == TAG_UNDEF))
+    f2.set_str("hasVal", JsVal.of_bool(hv.tag() == TAG_UNDEF))
+    f2.set_str("hasContent", JsVal.of_bool(hc.tag() == TAG_UNDEF))
+    f2.set_str("hasParent", JsVal.of_bool(hp.tag() == TAG_UNDEF))
+    f2.set_str("isErr", JsVal.of_bool(ie.tag() == TAG_UNDEF))
+    f2.set_str("wrongOwner", JsVal.of_bool(wo.tag() == TAG_UNDEF))
+    emit(cid.clone(), 2, "direct_call_gates", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_search_core_paths_retention_and_ripgrep"
+    var f1 = JsVal.of_object()
+    f1.set_str("relInside", JsVal.of_str(to_workdir_relative("C:\\ws\\src\\a.ts", "C:\\ws")))
+    f1.set_str("relSelf", JsVal.of_str(to_workdir_relative("C:\\ws", "C:\\ws")))
+    f1.set_str("relOutside", JsVal.of_str(to_workdir_relative("C:\\other\\x.ts", "C:\\ws")))
+    f1.set_str("relPass", JsVal.of_str(to_workdir_relative("src\\a.ts", "C:\\ws")))
+    f1.set_str("pvExact", JsVal.of_str(preview_line("abc", 3)))
+    f1.set_str("pvUtf8", JsVal.of_str(preview_line("错误-é!", 7)))
+
+    var m1 = JsVal.of_object(); m1.set_str("path", JsVal.of_str("a.ts")); m1.set_str("lineNumber", JsVal.of_int(1)); m1.set_str("line", JsVal.of_str("hello😀world"))
+    var m2 = JsVal.of_object(); m2.set_str("path", JsVal.of_str("b.ts")); m2.set_str("lineNumber", JsVal.of_int(2)); m2.set_str("line", JsVal.of_str("second"))
+    var ms = JsVal.of_array(); ms.arr_push(m1); ms.arr_push(m2)
+    f1.set_str("rg", retain_grep_matches(ms, 1, 7))
+
+    var ps = JsVal.of_array(); ps.arr_push(JsVal.of_str("a.ts")); ps.arr_push(JsVal.of_str("b.ts")); ps.arr_push(JsVal.of_str("c.ts"))
+    f1.set_str("rgl", retain_glob_paths(ps, 2))
+    emit(cid.clone(), 1, "paths_and_retention", f1)
+
+    var sst = JsVal.of_object()
+    sst.set_str("nextExit", JsVal.of_int(0))
+    sst.set_str("nextOut", JsVal.of_str("a.ts\n"))
+    sst.set_str("nextErr", JsVal.of_str(""))
+    sst.set_str("nextLossy", JsVal.of_bool(false))
+    var sub = JsVal.of_object(); sub.set_str("spawn", mk_cb("sub_spawn", sst.share()))
+    var wd = JsVal.of_object(); wd.set_str("ensure", mk_cb("wd_ensure", JsVal.of_undefined()))
+    var ctx = JsVal.of_object(); ctx.set_str("subprocess", sub); ctx.set_str("workingDirectory", wd)
+
+    var hdr = JsVal.of_object(); hdr.set_str("id", JsVal.of_str("sess-1"))
+    var ses = JsVal.of_object(); ses.set_str("header", hdr)
+    var agent = JsVal.of_object(); agent.set_str("session", ses)
+    var ac = create_abort_controller()
+    var ex = JsVal.of_object(); ex.set_str("signal", gp(ac, "signal")); ex.set_str("agent", agent.share()); ex.set_str("name", JsVal.of_str("glob")); ex.set_str("callId", JsVal.of_str("c1"))
+    var a1 = JsVal.of_array(); a1.arr_push(JsVal.of_str("--files"))
+    var ok_run = gp(capture_promise(run_ripgrep(ctx.share(), ex.share(), "glob", a1.share(), 100, 1000, 100)), "val")
+
+    sst.set_str("nextExit", JsVal.of_int(1)); sst.set_str("nextOut", JsVal.of_str(""))
+    var empty_run = gp(capture_promise(run_ripgrep(ctx.share(), ex.share(), "glob", a1.share(), 100, 1000, 100)), "val")
+
+    sst.set_str("nextExit", JsVal.of_int(2)); sst.set_str("nextErr", JsVal.of_str("Regex Parse Error: unclosed"))
+    var inv_cap = capture_promise(run_ripgrep(ctx.share(), ex.share(), "grep", a1.share(), 100, 1000, 100))
+
+    sst.set_str("nextExit", JsVal.of_int(0)); sst.set_str("nextOut", JsVal.of_str("x")); sst.set_str("nextLossy", JsVal.of_bool(true))
+    var ovf_cap = capture_promise(run_ripgrep(ctx.share(), ex, "grep", a1.share(), 10, 1000, 100))
+
+    var ac2 = create_abort_controller()
+    var _ab = proxy_apply(gp(ac2.share(), "abort"), ac2.share(), List<JsVal>.new())
+    var ex2 = JsVal.of_object(); ex2.set_str("signal", gp(ac2, "signal")); ex2.set_str("agent", agent); ex2.set_str("name", JsVal.of_str("grep")); ex2.set_str("callId", JsVal.of_str("c5"))
+    var ab_cap = capture_promise(run_ripgrep(ctx, ex2, "grep", a1, 10, 1000, 100))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("okRun", ok_run)
+    f2.set_str("emptyRun", empty_run)
+    f2.set_str("invCode", gp(gp(inv_cap, "err"), "code"))
+    f2.set_str("ovfCode", gp(gp(ovf_cap, "err"), "code"))
+    f2.set_str("abCode", gp(gp(ab_cap, "err"), "code"))
+    emit(cid.clone(), 2, "run_ripgrep_outcomes", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_presentation_and_spill"
+    var g1 = JsVal.of_object(); g1.set_str("path", JsVal.of_str("a.ts")); g1.set_str("lineNumber", JsVal.of_int(1)); g1.set_str("line", JsVal.of_str("one"))
+    var g2 = JsVal.of_object(); g2.set_str("path", JsVal.of_str("b.ts")); g2.set_str("lineNumber", JsVal.of_int(5)); g2.set_str("line", JsVal.of_str("two"))
+    var g3 = JsVal.of_object(); g3.set_str("path", JsVal.of_str("a.ts")); g3.set_str("lineNumber", JsVal.of_int(9)); g3.set_str("line", JsVal.of_str("three"))
+    var gm_in = JsVal.of_array(); gm_in.arr_push(g1); gm_in.arr_push(g2); gm_in.arr_push(g3)
+
+    var mi1 = JsVal.of_object(); mi1.set_str("path", JsVal.of_str("a.ts")); mi1.set_str("lineNumber", JsVal.of_int(1)); mi1.set_str("line", JsVal.of_str("alpha"))
+    var mi2 = JsVal.of_object(); mi2.set_str("path", JsVal.of_str("b.ts")); mi2.set_str("lineNumber", JsVal.of_int(2)); mi2.set_str("line", JsVal.of_str("beta"))
+    var ret_full = JsVal.of_object()
+    var arr_full = JsVal.of_array(); arr_full.arr_push(mi1.share()); arr_full.arr_push(mi2)
+    ret_full.set_str("items", arr_full); ret_full.set_str("truncated", JsVal.of_bool(false)); ret_full.set_str("seen", JsVal.of_int(2))
+    var m_full = grep_search_meta(ret_full, 1024)
+
+    var mi2b = JsVal.of_object(); mi2b.set_str("path", JsVal.of_str("b.ts")); mi2b.set_str("lineNumber", JsVal.of_int(2)); mi2b.set_str("line", JsVal.of_str("beta-very-long-line"))
+    var arr_cap = JsVal.of_array(); arr_cap.arr_push(mi1); arr_cap.arr_push(mi2b)
+    var ret_cap = JsVal.of_object(); ret_cap.set_str("items", arr_cap); ret_cap.set_str("truncated", JsVal.of_bool(false)); ret_cap.set_str("seen", JsVal.of_int(2))
+    var m_cap = grep_search_meta(ret_cap, 95)
+
+    var p_arr = JsVal.of_array(); p_arr.arr_push(JsVal.of_str("one.ts")); p_arr.arr_push(JsVal.of_str("two-longer-path.ts")); p_arr.arr_push(JsVal.of_str("three-even-longer.ts"))
+    var ret_p = JsVal.of_object(); ret_p.set_str("items", p_arr); ret_p.set_str("truncated", JsVal.of_bool(false)); ret_p.set_str("seen", JsVal.of_int(3))
+    var p_cap = glob_search_meta(ret_p, 60)
+
+    var v_empty_in = JsVal.of_object(); v_empty_in.set_str("shape", JsVal.of_str("paths")); v_empty_in.set_str("paths", JsVal.of_array()); v_empty_in.set_str("truncated", JsVal.of_bool(false)); v_empty_in.set_str("total", JsVal.of_int(0))
+    var bad_ps = JsVal.of_array(); bad_ps.arr_push(JsVal.of_int(1))
+    var v_bad_in = JsVal.of_object(); v_bad_in.set_str("shape", JsVal.of_str("paths")); v_bad_in.set_str("paths", bad_ps); v_bad_in.set_str("truncated", JsVal.of_bool(false)); v_bad_in.set_str("total", JsVal.of_int(1))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("grouped", group_matches_by_file(gm_in))
+    f1.set_str("mFull", m_full.share())
+    f1.set_str("mCapped", m_cap)
+    f1.set_str("pCapped", p_cap)
+    f1.set_str("vMatch", search_view_from_meta(m_full))
+    f1.set_str("vEmpty", search_view_from_meta(v_empty_in))
+    f1.set_str("vBadIsUndef", JsVal.of_bool(search_view_from_meta(v_bad_in).tag() == TAG_UNDEF))
+    emit(cid.clone(), 1, "presentation_meta_and_narrow", f1)
+
+    var wst = JsVal.of_object(); wst.set_str("warns", JsVal.of_array()); wst.set_str("spillStore", JsVal.of_undefined())
+    var lgr = JsVal.of_object(); lgr.set_str("warn", mk_cb("log_warn", wst.share()))
+    var ctx_ns = JsVal.of_object(); ctx_ns.set_str("logger", lgr.share()); ctx_ns.set_str("get", mk_cb("ctx_get", wst.share()))
+
+    var ex_no = JsVal.of_object(); ex_no.set_str("name", JsVal.of_str("grep")); ex_no.set_str("callId", JsVal.of_str("c1"))
+    var hdr = JsVal.of_object(); hdr.set_str("id", JsVal.of_str("s1"))
+    var ses = JsVal.of_object(); ses.set_str("header", hdr)
+    var ag = JsVal.of_object(); ag.set_str("session", ses)
+    var ex_ok = JsVal.of_object(); ex_ok.set_str("name", JsVal.of_str("grep")); ex_ok.set_str("callId", JsVal.of_str("c2")); ex_ok.set_str("agent", ag)
+
+    var r_no = try_save_formatted_result(ctx_ns.share(), ex_no, "grep.txt", "data")
+    var r_ns = try_save_formatted_result(ctx_ns, ex_ok.share(), "grep.txt", "data")
+
+    var sst = JsVal.of_object(); sst.set_str("shouldFail", JsVal.of_bool(false)); sst.set_str("warns", JsVal.of_array())
+    var store = JsVal.of_object(); store.set_str("saveText", mk_cb("save_text", sst.share()))
+    sst.set_str("spillStore", store)
+    var lgr2 = JsVal.of_object(); lgr2.set_str("warn", mk_cb("log_warn", sst.share()))
+    var ctx_sp = JsVal.of_object(); ctx_sp.set_str("logger", lgr2); ctx_sp.set_str("get", mk_cb("ctx_get", sst.share()))
+
+    var saved = gp(capture_promise(try_save_formatted_result(ctx_sp.share(), ex_ok.share(), "grep.txt", "data")), "val")
+    sst.set_str("shouldFail", JsVal.of_bool(true))
+    var failed = gp(capture_promise(try_save_formatted_result(ctx_sp, ex_ok, "grep.txt", "data")), "val")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("noOwnerUndef", JsVal.of_bool(r_no.tag() == TAG_UNDEF))
+    f2.set_str("noStoreUndef", JsVal.of_bool(r_ns.tag() == TAG_UNDEF))
+    f2.set_str("warnCount", JsVal.of_int(gp(wst, "warns").arr_len()))
+    f2.set_str("savedId", gp(saved, "id"))
+    f2.set_str("failedUndef", JsVal.of_bool(failed.tag() == TAG_UNDEF))
+    emit(cid.clone(), 2, "try_save_formatted_result", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}

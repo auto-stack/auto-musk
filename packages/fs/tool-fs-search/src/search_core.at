@@ -1,0 +1,775 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs-search/search-core` mirrored from
+// `packages/fs/tool-fs-search/src/search-core.ts`
+// (blob 970846b99a6d00d1a2f1fa259d0250f6e7fab64f) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// All UTF-8 byte measurements and head truncations are computed in pure Auto
+// via scalar loops (`sc_utf8_byte_len`, `sc_truncate_utf8_head`) with zero
+// reliance on `or_encode_utf8`/`str_to_utf16`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_llm.index.js_harness_error_proto
+use dsh_util_ripgrep.index.spawn_ripgrep
+
+pub use dsh_util_ripgrep.index.resolve_rg_path
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+
+const FN_CLASS int = 5
+const FN_REGULAR int = 0
+
+/// Default cap on complete raw `rg` stdout parsed (`RAW_OUTPUT_MAX_BYTES`).
+pub const RAW_OUTPUT_MAX_BYTES int = 20000000
+
+/// Default cooperative tool-call timeout budget in ms (`SEARCH_TIMEOUT_MS`).
+pub const SEARCH_TIMEOUT_MS int = 30000
+
+/// Default cap in bytes on retained stderr tail (`SEARCH_STDERR_MAX_BYTES`).
+pub const SEARCH_STDERR_MAX_BYTES int = 65536
+
+/// Default terminate grace period for a search process in ms (`SEARCH_GRACE_MS`).
+pub const SEARCH_GRACE_MS int = 3000
+
+/// Default cap in bytes on serialized `presentationMeta` (`SEARCH_META_MAX_BYTES`).
+pub const SEARCH_META_MAX_BYTES int = 65536
+
+var _sc_err_proto_box List<JsVal> = List<JsVal>.new()
+var _sc_err_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn sc_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sc_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sc_call0(f JsVal, this_v JsVal) JsVal {
+    return proxy_apply(f, this_v, List<JsVal>.new())
+}
+
+fn sc_call1(f JsVal, this_v JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_v, a)
+}
+
+fn sc_call2(f JsVal, this_v JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_v, a)
+}
+
+fn sc_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), ScCb { op: op, st: st })
+}
+
+fn sc_err_to_str(err JsVal) Str {
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    var nm = sc_gp(err.share(), "name")
+    var msg = sc_gp(err.share(), "message")
+    if msg.tag() == TAG_STR {
+        if nm.tag() == TAG_STR && nm.as_str().len() > 0 {
+            return nm.as_str() + ": " + msg.as_str()
+        }
+        return msg.as_str()
+    }
+    var ts = sc_gp(err.share(), "toString")
+    if ts.tag() == TAG_FUNC {
+        var r = sc_call0(ts, err)
+        if r.tag() == TAG_STR {
+            return r.as_str()
+        }
+    }
+    return "unknown error"
+}
+
+/// Shared prototype for `SearchError` (extends `HarnessError`).
+pub fn js_search_error_proto() JsVal {
+    if _sc_err_proto_box.len() == 0 {
+        var p = JsVal.of_object_with_proto(js_harness_error_proto())
+        p.set_str("name", JsVal.of_str("SearchError"))
+        _sc_err_proto_box.push(p.move)
+    }
+    return _sc_err_proto_box.get(0).share()
+}
+
+/// Construct a `SearchError` JS instance extending `HarnessError`.
+pub fn search_error_create(message Str, code Str, options JsVal) JsVal {
+    var _c = js_search_error_ctor()
+    var inst = JsVal.of_object_with_proto(js_search_error_proto())
+    var _d1 = define_data_descriptor(inst.share(), JsKey.str("name"), JsVal.of_str("SearchError"), true, false, true)
+    var _d2 = define_data_descriptor(inst.share(), JsKey.str("message"), JsVal.of_str(message), true, false, true)
+    var _d3 = define_data_descriptor(inst.share(), JsKey.str("code"), JsVal.of_str(code), true, true, true)
+    if options.tag() == TAG_OBJECT && options.has_own(JsKey.str("cause")) {
+        var cause_v = sc_gp(options, "cause")
+        var _dc = define_data_descriptor(inst.share(), JsKey.str("cause"), cause_v, true, false, true)
+    }
+    return inst
+}
+
+/// JS constructor for `SearchError`.
+pub fn js_search_error_ctor() JsVal {
+    if _sc_err_ctor_box.len() == 0 {
+        var proto = js_search_error_proto()
+        var ctor = register_js_function("SearchError", FN_CLASS, true, proto.share(), ScCb { op: "search_err_ctor", st: JsVal.of_undefined() })
+        var _dc = define_data_descriptor(proto.share(), JsKey.str("constructor"), ctor.share(), true, false, true)
+        _sc_err_ctor_box.push(ctor.move)
+    }
+    return _sc_err_ctor_box.get(0).share()
+}
+
+fn sc_cp_utf8_len(cp int) int {
+    if cp <= 0x7F { return 1 }
+    if cp <= 0x7FF { return 2 }
+    if cp <= 0xFFFF { return 3 }
+    return 4
+}
+
+/// Pure-Auto UTF-8 byte length of a `Str` (scalar-indexed).
+pub fn utf8_byte_len(s Str) int {
+    var n = s.len()
+    var total = 0
+    var i = 0
+    while i < n {
+        total = total + sc_cp_utf8_len(s.char_at(i).to_codepoint())
+        i = i + 1
+    }
+    return total
+}
+
+fn sc_truncate_utf8_head(s Str, max_bytes int) JsVal {
+    var total_bytes = utf8_byte_len(s.clone())
+    if total_bytes <= max_bytes {
+        var ok = JsVal.of_object()
+        ok.set_str("text", JsVal.of_str(s))
+        ok.set_str("truncated", JsVal.of_bool(false))
+        return ok
+    }
+    if max_bytes <= 0 {
+        var empty = JsVal.of_object()
+        empty.set_str("text", JsVal.of_str(""))
+        empty.set_str("truncated", JsVal.of_bool(true))
+        return empty
+    }
+    var n = s.len()
+    var used = 0
+    var i = 0
+    while i < n {
+        var step = sc_cp_utf8_len(s.char_at(i).to_codepoint())
+        if used + step > max_bytes {
+            var cut = JsVal.of_object()
+            cut.set_str("text", JsVal.of_str(s.slice(0, i).to(Str)))
+            cut.set_str("truncated", JsVal.of_bool(true))
+            return cut
+        }
+        used = used + step
+        i = i + 1
+    }
+    var full = JsVal.of_object()
+    full.set_str("text", JsVal.of_str(s))
+    full.set_str("truncated", JsVal.of_bool(false))
+    return full
+}
+
+fn sc_is_ws_cp(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 160 || cp == 65279
+}
+
+fn sc_trim(s Str) Str {
+    var n = s.len()
+    var lo = 0
+    while lo < n && sc_is_ws_cp(s.char_at(lo).to_codepoint()) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && sc_is_ws_cp(s.char_at(hi - 1).to_codepoint()) {
+        hi = hi - 1
+    }
+    if lo == hi { return "" }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn sc_to_lower_ascii(s Str) Str {
+    var out = ""
+    var n = s.len()
+    var i = 0
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sc_contains(hay Str, needle Str) bool {
+    var hlen = hay.len()
+    var nlen = needle.len()
+    if nlen == 0 { return true }
+    if nlen > hlen { return false }
+    var i = 0
+    var limit = hlen - nlen
+    while i <= limit {
+        if hay.slice(i, i + nlen).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn sc_stderr_excerpt(stderr_text Str, truncated bool) Str {
+    var text = sc_trim(stderr_text)
+    if text.len() == 0 {
+        return ""
+    }
+    if truncated {
+        return text + " [stderr truncated]"
+    }
+    return text
+}
+
+fn sc_classify_run_failure(tool_name Str, exit_code int, stderr_text Str, stderr_truncated bool) JsVal {
+    var stderr = sc_stderr_excerpt(stderr_text, stderr_truncated)
+    var lowered = sc_to_lower_ascii(stderr.clone())
+    if sc_contains(lowered.clone(), "regex parse error") || sc_contains(lowered, "error parsing glob") {
+        return search_error_create(tool_name + " pattern rejected by ripgrep: " + stderr, "SEARCH_INVALID_PATTERN", JsVal.of_undefined())
+    }
+    var detail = ""
+    if stderr.len() > 0 {
+        detail = ": " + stderr
+    }
+    return search_error_create(tool_name + " search failed (exit " + exit_code.to(Str) + ")" + detail, "SEARCH_FAILED", JsVal.of_undefined())
+}
+
+fn sc_complete_stdout(tool_name Str, stdout_obj JsVal, raw_output_max_bytes int) JsVal {
+    var narrow = "narrow pattern, path, or include and retry"
+    var lossy_v = sc_gp(stdout_obj.share(), "lossy")
+    var is_lossy = lossy_v.tag() == TAG_BOOL && lossy_v.as_bool()
+    if !is_lossy {
+        var text_v = sc_gp(stdout_obj, "text")
+        var text = ""
+        if text_v.tag() == TAG_STR { text = text_v.as_str() }
+        var inline_bytes = utf8_byte_len(text.clone())
+        if inline_bytes > raw_output_max_bytes {
+            var msg = tool_name + " produced " + inline_bytes.to(Str) + " bytes of raw output, over the " + raw_output_max_bytes.to(Str) + "-byte cap; " + narrow
+            throw_js_val(search_error_create(msg, "SEARCH_RAW_OUTPUT_OVERFLOW", JsVal.of_undefined()))
+        }
+        return JsVal.of_str(text)
+    }
+    var msg2 = tool_name + " produced more raw output than the subprocess seam retained within the " + raw_output_max_bytes.to(Str) + "-byte cap; " + narrow
+    throw_js_val(search_error_create(msg2, "SEARCH_RAW_OUTPUT_OVERFLOW", JsVal.of_undefined()))
+    return JsVal.of_undefined()
+}
+
+fn sc_is_aborted(sig JsVal) bool {
+    var ab = sc_gp(sig, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn sc_abort_err(tool_name Str) JsVal {
+    return search_error_create(tool_name + " was aborted before completion (tool timeout or caller cancellation)", "SEARCH_ABORTED", JsVal.of_undefined())
+}
+
+fn sc_cause_opts(err JsVal) JsVal {
+    var o = JsVal.of_object()
+    o.set_str("cause", err)
+    return o
+}
+
+fn sc_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "search_err_ctor" {
+        var msg_v = sc_arg(args, 0)
+        var code_v = sc_arg(args, 1)
+        var opts_v = sc_arg(args, 2)
+        var msg = ""
+        if msg_v.tag() == TAG_STR { msg = msg_v.as_str() }
+        var code = ""
+        if code_v.tag() == TAG_STR { code = code_v.as_str() }
+        var target = this_arg
+        if target.tag() != TAG_OBJECT {
+            target = JsVal.of_object_with_proto(js_search_error_proto())
+        }
+        var _d1 = define_data_descriptor(target.share(), JsKey.str("name"), JsVal.of_str("SearchError"), true, false, true)
+        var _d2 = define_data_descriptor(target.share(), JsKey.str("message"), JsVal.of_str(msg), true, false, true)
+        var _d3 = define_data_descriptor(target.share(), JsKey.str("code"), JsVal.of_str(code), true, true, true)
+        if opts_v.tag() == TAG_OBJECT && opts_v.has_own(JsKey.str("cause")) {
+            var _dc = define_data_descriptor(target.share(), JsKey.str("cause"), sc_gp(opts_v, "cause"), true, false, true)
+        }
+        return target
+    }
+    if op == "rg_after_workdir" {
+        var wd_v = sc_arg(args, 0)
+        var workdir = "."
+        if wd_v.tag() == TAG_STR { workdir = wd_v.as_str() }
+        st.set_str("workdir", JsVal.of_str(workdir.clone()))
+
+        var exec = sc_gp(st.share(), "exec")
+        var sig = sc_gp(exec, "signal")
+        var tool_name = sc_gp(st.share(), "toolName").as_str()
+        var ctx = sc_gp(st.share(), "ctx")
+        var sub = sc_gp(ctx, "subprocess")
+
+        var out_spec = JsVal.of_object()
+        out_spec.set_str("maxBytes", sc_gp(st.share(), "rawOutputMaxBytes"))
+        var err_spec = JsVal.of_object()
+        err_spec.set_str("maxBytes", sc_gp(st.share(), "stderrMaxBytes"))
+        var stdio = JsVal.of_object()
+        stdio.set_str("stdin", JsVal.of_str("ignore"))
+        stdio.set_str("stdout", out_spec)
+        stdio.set_str("stderr", err_spec)
+
+        var sp = JsVal.of_object()
+        sp.set_str("argv", sc_gp(st.share(), "argv"))
+        sp.set_str("cwd", JsVal.of_str(workdir))
+        sp.set_str("stdio", stdio)
+        sp.set_str("graceMs", sc_gp(st.share(), "graceMs"))
+        sp.set_str("signal", sig.share())
+
+        var sp_p = JsVal.of_undefined()
+        var sync_err = JsVal.of_undefined()
+        var threw = false
+        try {
+            sp_p = spawn_ripgrep(sub, sp)
+        } catch m {
+            sync_err = take_thrown_val(m)
+            threw = true
+        }
+        if threw {
+            if sc_is_aborted(sig) {
+                return promise_reject(sc_abort_err(tool_name))
+            }
+            return promise_reject(search_error_create(tool_name + " could not start its search command (ripgrep launch failed)", "SEARCH_FAILED", sc_cause_opts(sync_err)))
+        }
+        return promise_then(sp_p, sc_mk_cb("rg_after_spawn", st.share()), sc_mk_cb("rg_spawn_err", st))
+    }
+    if op == "rg_spawn_err" {
+        var err = sc_arg(args, 0)
+        var tool_name = sc_gp(st.share(), "toolName").as_str()
+        var sig = sc_gp(sc_gp(st, "exec"), "signal")
+        if sc_is_aborted(sig) {
+            throw_js_val(sc_abort_err(tool_name))
+        }
+        throw_js_val(search_error_create(tool_name + " could not start its search command (ripgrep launch failed)", "SEARCH_FAILED", sc_cause_opts(err)))
+        return JsVal.of_undefined()
+    }
+    if op == "rg_after_spawn" {
+        var handle = sc_arg(args, 0)
+        st.set_str("handle", handle.share())
+        var done_p = sc_gp(handle, "done")
+        return promise_then(done_p, sc_mk_cb("rg_after_done", st.share()), sc_mk_cb("rg_done_err", st))
+    }
+    if op == "rg_done_err" {
+        var err = sc_arg(args, 0)
+        var tool_name = sc_gp(st, "toolName").as_str()
+        throw_js_val(search_error_create(tool_name + " subprocess failed before reporting an outcome (ripgrep provider failure)", "SEARCH_FAILED", sc_cause_opts(err)))
+        return JsVal.of_undefined()
+    }
+    if op == "rg_after_done" {
+        var outcome = sc_arg(args, 0)
+        var tool_name = sc_gp(st.share(), "toolName").as_str()
+        var handle = sc_gp(st.share(), "handle")
+        var collected = sc_gp(handle, "collected")
+        var stdout_r = sc_gp(collected.share(), "stdout")
+        var stderr_r = sc_gp(collected, "stderr")
+        var stdout_v = JsVal.of_undefined()
+        var stderr_v = JsVal.of_undefined()
+        if !is_nullable(stdout_r.share()) && stdout_r.tag() != TAG_UNDEF {
+            stdout_v = sc_call1(sc_gp(stdout_r.share(), "readFrom"), stdout_r, JsVal.of_int(0))
+        }
+        if !is_nullable(stderr_r.share()) && stderr_r.tag() != TAG_UNDEF {
+            stderr_v = sc_call1(sc_gp(stderr_r.share(), "readFrom"), stderr_r, JsVal.of_int(0))
+        }
+        if stdout_v.tag() == TAG_UNDEF || stderr_v.tag() == TAG_UNDEF {
+            throw_js_val(search_error_create(tool_name + " search command produced no collected output streams", "SEARCH_FAILED", JsVal.of_undefined()))
+        }
+        var sig = sc_gp(sc_gp(st.share(), "exec"), "signal")
+        if sc_is_aborted(sig) {
+            throw_js_val(sc_abort_err(tool_name))
+        }
+        var o_sig = sc_gp(outcome.share(), "signal")
+        var o_ec = sc_gp(outcome, "exitCode")
+        if o_sig.tag() != TAG_NULL || o_ec.tag() == TAG_NULL || o_ec.tag() == TAG_UNDEF {
+            var sig_str = "(unknown)"
+            if o_sig.tag() == TAG_STR { sig_str = o_sig.as_str() }
+            throw_js_val(search_error_create(tool_name + " search command was killed by signal " + sig_str, "SEARCH_FAILED", JsVal.of_undefined()))
+        }
+        var ec = o_ec.as_int()
+        if ec != 0 && ec != 1 {
+            var se_txt_v = sc_gp(stderr_v.share(), "text")
+            var se_txt = ""
+            if se_txt_v.tag() == TAG_STR { se_txt = se_txt_v.as_str() }
+            var se_lossy_v = sc_gp(stderr_v, "lossy")
+            var se_lossy = se_lossy_v.tag() == TAG_BOOL && se_lossy_v.as_bool()
+            throw_js_val(sc_classify_run_failure(tool_name, ec, se_txt, se_lossy))
+        }
+        var raw_max = sc_gp(st.share(), "rawOutputMaxBytes").as_int()
+        var text = sc_complete_stdout(tool_name, stdout_v, raw_max)
+        var out = JsVal.of_object()
+        out.set_str("stdout", text)
+        out.set_str("noMatches", JsVal.of_bool(ec == 1))
+        out.set_str("workdir", sc_gp(st, "workdir"))
+        return out
+    }
+    if op == "spill_save_err" {
+        var err = sc_arg(args, 0)
+        var ctx = sc_gp(st.share(), "ctx")
+        var ename = sc_gp(st, "execName").as_str()
+        var logger = sc_gp(ctx, "logger")
+        var warn_fn = sc_gp(logger.share(), "warn")
+        if warn_fn.tag() == TAG_FUNC {
+            var _w = sc_call1(warn_fn, logger, JsVal.of_str("tool-fs-search: saveText failed for " + ename + ": " + sc_err_to_str(err) + "; complete result not saved"))
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type ScCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sc_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ScCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Run packaged ripgrep via `ctx.subprocess` and return `{ stdout, noMatches, workdir }` (`runRipgrep`).
+pub fn run_ripgrep(
+    ctx JsVal,
+    exec JsVal,
+    tool_name Str,
+    argv JsVal,
+    raw_output_max_bytes int,
+    grace_ms int,
+    stderr_max_bytes int,
+) JsVal {
+    var sig = sc_gp(exec.share(), "signal")
+    if sc_is_aborted(sig.share()) {
+        return promise_reject(sc_abort_err(tool_name))
+    }
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx.share())
+    st.set_str("exec", exec.share())
+    st.set_str("toolName", JsVal.of_str(tool_name))
+    st.set_str("argv", argv)
+    st.set_str("rawOutputMaxBytes", JsVal.of_int(raw_output_max_bytes))
+    st.set_str("graceMs", JsVal.of_int(grace_ms))
+    st.set_str("stderrMaxBytes", JsVal.of_int(stderr_max_bytes))
+
+    var agent = sc_gp(exec, "agent")
+    if agent.tag() == TAG_UNDEF || agent.tag() == TAG_NULL {
+        var a0 = List<JsVal>.new()
+        a0.push(JsVal.of_str("."))
+        return sc_dispatch("rg_after_workdir", st, JsVal.of_undefined(), a0)
+    }
+    var wd = sc_gp(ctx, "workingDirectory")
+    var wd_p = sc_call2(sc_gp(wd.share(), "ensure"), wd, agent, sig)
+    return promise_then(wd_p, sc_mk_cb("rg_after_workdir", st), JsVal.of_undefined())
+}
+
+fn sc_is_ascii_alpha(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn sc_is_win_abs(p Str) bool {
+    var n = p.len()
+    if n >= 3 && sc_is_ascii_alpha(p.char_at(0).to_codepoint()) && p.char_at(1).to_codepoint() == 58 {
+        var c2 = p.char_at(2).to_codepoint()
+        return c2 == 47 || c2 == 92
+    }
+    if n >= 2 {
+        var c0 = p.char_at(0).to_codepoint()
+        var c1 = p.char_at(1).to_codepoint()
+        if (c0 == 47 || c0 == 92) && (c1 == 47 || c1 == 92) {
+            return true
+        }
+    }
+    return false
+}
+
+fn sc_is_abs(p Str) bool {
+    if p.len() == 0 { return false }
+    if p.char_at(0).to_codepoint() == 47 { return true }
+    return sc_is_win_abs(p)
+}
+
+fn sc_split_segments(p Str, is_win bool) List<Str> {
+    var segs = List<Str>.new()
+    var n = p.len()
+    var i = 0
+    if is_win && n >= 2 && sc_is_ascii_alpha(p.char_at(0).to_codepoint()) && p.char_at(1).to_codepoint() == 58 {
+        i = 2
+    }
+    while i < n {
+        while i < n {
+            var cp = p.char_at(i).to_codepoint()
+            if cp == 47 || (is_win && cp == 92) {
+                i = i + 1
+            } else {
+                break
+            }
+        }
+        var start = i
+        while i < n {
+            var cp2 = p.char_at(i).to_codepoint()
+            if cp2 == 47 || (is_win && cp2 == 92) {
+                break
+            }
+            i = i + 1
+        }
+        if i > start {
+            var seg = p.slice(start, i).to(Str)
+            if seg == "." {
+                // skip
+            } else if seg == ".." {
+                if segs.len() > 0 {
+                    var next = List<Str>.new()
+                    var k = 0
+                    while k < segs.len() - 1 {
+                        var sk = segs.get(k).clone()
+                        next.push(sk.move)
+                        k = k + 1
+                    }
+                    segs = next
+                }
+            } else {
+                segs.push(seg.move)
+            }
+        }
+    }
+    return segs
+}
+
+/// Map an `rg` output path to its workdir-relative display form (`toWorkdirRelative`).
+pub fn to_workdir_relative(path Str, workdir Str) Str {
+    if !sc_is_abs(path.clone()) {
+        return path
+    }
+    var is_win = sc_is_win_abs(path.clone()) || sc_is_win_abs(workdir.clone())
+    if is_win {
+        // Different Windows drive letters remain absolute.
+        var pd = sc_to_lower_ascii(path.slice(0, 1).to(Str))
+        var wd = sc_to_lower_ascii(workdir.slice(0, 1).to(Str))
+        if sc_is_ascii_alpha(path.char_at(0).to_codepoint()) && sc_is_ascii_alpha(workdir.char_at(0).to_codepoint()) && pd != wd {
+            return path
+        }
+    }
+    var p_segs = sc_split_segments(path.clone(), is_win)
+    var w_segs = sc_split_segments(workdir, is_win)
+    var common = 0
+    while common < p_segs.len() && common < w_segs.len() {
+        var ps = p_segs.get(common).clone()
+        var ws = w_segs.get(common).clone()
+        var eq = ps == ws
+        if is_win {
+            eq = sc_to_lower_ascii(ps) == sc_to_lower_ascii(ws)
+        }
+        if !eq {
+            break
+        }
+        common = common + 1
+    }
+    if common < w_segs.len() {
+        // Outside workdir -> pass through unchanged.
+        return path
+    }
+    if common == p_segs.len() {
+        return "."
+    }
+    var sep_s = "/"
+    if is_win {
+        sep_s = "\\"
+    }
+    var out = ""
+    var i = common
+    while i < p_segs.len() {
+        if i > common {
+            out = out + sep_s
+        }
+        out = out + p_segs.get(i).clone()
+        i = i + 1
+    }
+    return out
+}
+
+/// Bound one matched-line preview to `max_bytes` UTF-8 bytes preserving boundaries (`previewLine`).
+pub fn preview_line(line Str, max_bytes int) Str {
+    var kept = sc_truncate_utf8_head(line, max_bytes)
+    var txt = sc_gp(kept.share(), "text").as_str()
+    if sc_gp(kept, "truncated").as_bool() {
+        return txt + " (line truncated)"
+    }
+    return txt
+}
+
+fn sc_omitted_obj(omitted int) JsVal {
+    var o = JsVal.of_object()
+    if omitted <= 0 {
+        o.set_str("kind", JsVal.of_str("none"))
+    } else {
+        o.set_str("kind", JsVal.of_str("exact"))
+        o.set_str("count", JsVal.of_int(omitted))
+    }
+    return o
+}
+
+/// Retain the first `max_matches` previewed grep matches (`retainGrepMatches`).
+pub fn retain_grep_matches(matches JsVal, max_matches int, max_line_bytes int) JsVal {
+    var cap = max_matches
+    if cap < 0 { cap = 0 }
+    var items = JsVal.of_array()
+    var seen = 0
+    var kept = 0
+    if matches.tag() == TAG_ARRAY || matches.tag() == TAG_FROZEN_ARRAY {
+        seen = matches.arr_len()
+        var i = 0
+        while i < seen && kept < cap {
+            var m = matches.arr_get(i)
+            var line_v = sc_gp(m.share(), "line")
+            var line_s = ""
+            if line_v.tag() == TAG_STR { line_s = line_v.as_str() }
+            var nm = JsVal.of_object()
+            nm.set_str("path", sc_gp(m.share(), "path"))
+            nm.set_str("lineNumber", sc_gp(m, "lineNumber"))
+            nm.set_str("line", JsVal.of_str(preview_line(line_s, max_line_bytes)))
+            items.arr_push(nm)
+            kept = kept + 1
+            i = i + 1
+        }
+    }
+    var omitted = seen - kept
+    var out = JsVal.of_object()
+    out.set_str("items", items)
+    out.set_str("seen", JsVal.of_int(seen))
+    out.set_str("kept", JsVal.of_int(kept))
+    out.set_str("omitted", sc_omitted_obj(omitted))
+    out.set_str("truncated", JsVal.of_bool(omitted > 0))
+    return out
+}
+
+/// Retain the first `max_results` glob paths (`retainGlobPaths`).
+pub fn retain_glob_paths(paths JsVal, max_results int) JsVal {
+    var cap = max_results
+    if cap < 0 { cap = 0 }
+    var items = JsVal.of_array()
+    var seen = 0
+    var kept = 0
+    if paths.tag() == TAG_ARRAY || paths.tag() == TAG_FROZEN_ARRAY {
+        seen = paths.arr_len()
+        var i = 0
+        while i < seen && kept < cap {
+            items.arr_push(paths.arr_get(i))
+            kept = kept + 1
+            i = i + 1
+        }
+    }
+    var omitted = seen - kept
+    var out = JsVal.of_object()
+    out.set_str("items", items)
+    out.set_str("seen", JsVal.of_int(seen))
+    out.set_str("kept", JsVal.of_int(kept))
+    out.set_str("omitted", sc_omitted_obj(omitted))
+    out.set_str("truncated", JsVal.of_bool(omitted > 0))
+    return out
+}
+
+fn sc_warn(ctx JsVal, msg Str) void {
+    var logger = sc_gp(ctx, "logger")
+    var warn_fn = sc_gp(logger.share(), "warn")
+    if warn_fn.tag() == TAG_FUNC {
+        var _w = sc_call1(warn_fn, logger, JsVal.of_str(msg))
+    }
+}
+
+/// Best-effort save of one complete formatted search result through `ctx.spillStore.saveText()` (`trySaveFormattedResult`).
+pub fn try_save_formatted_result(ctx JsVal, exec JsVal, suggested_name Str, content Str) JsVal {
+    var agent = sc_gp(exec.share(), "agent")
+    var sess = sc_gp(agent, "session")
+    var header = sc_gp(sess, "header")
+    var session_id = sc_gp(header, "id")
+    var exec_name_v = sc_gp(exec.share(), "name")
+    var exec_name = ""
+    if exec_name_v.tag() == TAG_STR { exec_name = exec_name_v.as_str() }
+    if session_id.tag() == TAG_UNDEF || session_id.tag() == TAG_NULL {
+        sc_warn(ctx, "tool-fs-search: no session owner for " + exec_name + " result; complete result not saved")
+        return JsVal.of_undefined()
+    }
+    var get_fn = sc_gp(ctx.share(), "get")
+    var spill_store = JsVal.of_undefined()
+    if get_fn.tag() == TAG_FUNC {
+        spill_store = sc_call1(get_fn, ctx.share(), JsVal.of_str("spillStore"))
+    }
+    if is_nullable(spill_store.share()) || spill_store.tag() == TAG_UNDEF || spill_store.tag() == TAG_BOOL {
+        if spill_store.tag() != TAG_BOOL || !(spill_store.as_bool()) {
+            sc_warn(ctx, "tool-fs-search: no ctx.spillStore backend loaded; complete " + exec_name + " result not saved")
+            return JsVal.of_undefined()
+        }
+    }
+    var owner = JsVal.of_object()
+    owner.set_str("sessionId", session_id)
+    var source = JsVal.of_object()
+    source.set_str("kind", JsVal.of_str("tool"))
+    source.set_str("toolName", JsVal.of_str(exec_name.clone()))
+    source.set_str("callId", sc_gp(exec, "callId"))
+    source.set_str("label", JsVal.of_str("result"))
+    var save = JsVal.of_object()
+    save.set_str("owner", owner)
+    save.set_str("source", source)
+    save.set_str("suggestedName", JsVal.of_str(suggested_name))
+    save.set_str("content", JsVal.of_str(content))
+
+    var save_p = JsVal.of_undefined()
+    var sync_err = JsVal.of_undefined()
+    var threw = false
+    try {
+        save_p = sc_call1(sc_gp(spill_store.share(), "saveText"), spill_store, save)
+    } catch m {
+        sync_err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        sc_warn(ctx, "tool-fs-search: saveText failed for " + exec_name + ": " + sc_err_to_str(sync_err) + "; complete result not saved")
+        return JsVal.of_undefined()
+    }
+    var est = JsVal.of_object()
+    est.set_str("ctx", ctx)
+    est.set_str("execName", JsVal.of_str(exec_name))
+    return promise_then(save_p, JsVal.of_undefined(), sc_mk_cb("spill_save_err", est))
+}

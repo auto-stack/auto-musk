@@ -1,0 +1,250 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs-search/presentation` mirrored from
+// `packages/fs/tool-fs-search/src/presentation.ts`
+// (blob 5597c743788e3bac7a5d60f71f50fe479d1bc4db) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+use search_core.utf8_byte_len
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_FLOAT int = 13
+
+fn pr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pr_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn pr_is_num(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_INT || t == TAG_FLOAT
+}
+
+fn pr_meta_bytes(meta JsVal) int {
+    return utf8_byte_len(js_json_stringify(meta))
+}
+
+fn pr_clone_arr_prefix(arr JsVal, count int) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < count {
+        out.arr_push(arr.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+/// Group flat matches by file in first-seen order (`groupMatchesByFile`).
+pub fn group_matches_by_file(matches JsVal) JsVal {
+    var keys = List<Str>.new()
+    var groups = JsVal.of_array()
+    if pr_is_arr(matches.share()) {
+        var i = 0
+        while i < matches.arr_len() {
+            var m = matches.arr_get(i)
+            var pv = pr_gp(m.share(), "path")
+            var path = ""
+            if pv.tag() == TAG_STR { path = pv.as_str() }
+            var entry = JsVal.of_object()
+            entry.set_str("lineNumber", pr_gp(m.share(), "lineNumber"))
+            entry.set_str("line", pr_gp(m, "line"))
+
+            var idx = -1
+            var k = 0
+            while k < keys.len() {
+                if keys.get(k).clone() == path {
+                    idx = k
+                    break
+                }
+                k = k + 1
+            }
+            if idx >= 0 {
+                groups.arr_get(idx).arr_push(entry)
+            } else {
+                keys.push(path.move)
+                var g = JsVal.of_array()
+                g.arr_push(entry)
+                groups.arr_push(g)
+            }
+            i = i + 1
+        }
+    }
+    var out = JsVal.of_array()
+    var gi = 0
+    while gi < keys.len() {
+        var rec = JsVal.of_object()
+        rec.set_str("path", JsVal.of_str(keys.get(gi).clone()))
+        rec.set_str("matches", groups.arr_get(gi))
+        out.arr_push(rec)
+        gi = gi + 1
+    }
+    return out
+}
+
+fn pr_make_matches_meta(files JsVal, truncated bool, total JsVal) JsVal {
+    var m = JsVal.of_object()
+    m.set_str("shape", JsVal.of_str("matches"))
+    m.set_str("files", files)
+    m.set_str("truncated", JsVal.of_bool(truncated))
+    m.set_str("total", total)
+    return m
+}
+
+fn pr_make_paths_meta(paths JsVal, truncated bool, total JsVal) JsVal {
+    var m = JsVal.of_object()
+    m.set_str("shape", JsVal.of_str("paths"))
+    m.set_str("paths", paths)
+    m.set_str("truncated", JsVal.of_bool(truncated))
+    m.set_str("total", total)
+    return m
+}
+
+fn pr_cap_meta_bytes(meta JsVal, max_meta_bytes int) JsVal {
+    if pr_meta_bytes(meta.share()) <= max_meta_bytes {
+        return meta
+    }
+    var shape = pr_gp(meta.share(), "shape").as_str()
+    var total = pr_gp(meta.share(), "total")
+    if shape == "matches" {
+        var files = pr_gp(meta, "files")
+        var n = files.arr_len()
+        while n > 1 {
+            var cand = pr_make_matches_meta(pr_clone_arr_prefix(files.share(), n), true, total.share())
+            if pr_meta_bytes(cand) <= max_meta_bytes {
+                break
+            }
+            n = n - 1
+        }
+        return pr_make_matches_meta(pr_clone_arr_prefix(files, n), true, total)
+    }
+    var paths = pr_gp(meta, "paths")
+    var pn = paths.arr_len()
+    while pn > 1 {
+        var pcand = pr_make_paths_meta(pr_clone_arr_prefix(paths.share(), pn), true, total.share())
+        if pr_meta_bytes(pcand) <= max_meta_bytes {
+            break
+        }
+        pn = pn - 1
+    }
+    return pr_make_paths_meta(pr_clone_arr_prefix(paths, pn), true, total)
+}
+
+/// Project retained `grep` matches into byte-bounded `SearchMeta` (`grepSearchMeta`).
+pub fn grep_search_meta(retained JsVal, max_meta_bytes int) JsVal {
+    var items = pr_gp(retained.share(), "items")
+    var trunc_v = pr_gp(retained.share(), "truncated")
+    var trunc = trunc_v.tag() == TAG_BOOL && trunc_v.as_bool()
+    var total = pr_gp(retained, "seen")
+    var meta = pr_make_matches_meta(group_matches_by_file(items), trunc, total)
+    return pr_cap_meta_bytes(meta, max_meta_bytes)
+}
+
+/// Project retained `glob` paths into byte-bounded `SearchMeta` (`globSearchMeta`).
+pub fn glob_search_meta(retained JsVal, max_meta_bytes int) JsVal {
+    var items = pr_gp(retained.share(), "items")
+    var trunc_v = pr_gp(retained.share(), "truncated")
+    var trunc = trunc_v.tag() == TAG_BOOL && trunc_v.as_bool()
+    var total = pr_gp(retained, "seen")
+    var meta = pr_make_paths_meta(items, trunc, total)
+    return pr_cap_meta_bytes(meta, max_meta_bytes)
+}
+
+fn pr_is_line_match(v JsVal) bool {
+    if v.tag() != TAG_OBJECT {
+        return false
+    }
+    var ln = pr_gp(v.share(), "lineNumber")
+    var line = pr_gp(v, "line")
+    return pr_is_num(ln) && line.tag() == TAG_STR
+}
+
+fn pr_is_file_matches(v JsVal) bool {
+    if v.tag() != TAG_OBJECT {
+        return false
+    }
+    var path = pr_gp(v.share(), "path")
+    var matches = pr_gp(v, "matches")
+    if path.tag() != TAG_STR || !pr_is_arr(matches.share()) {
+        return false
+    }
+    var i = 0
+    while i < matches.arr_len() {
+        if !pr_is_line_match(matches.arr_get(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+/// Narrow opaque result metadata to a `SearchResultView` or `undefined` (`searchViewFromMeta`).
+pub fn search_view_from_meta(meta JsVal) JsVal {
+    if meta.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    var trunc = pr_gp(meta.share(), "truncated")
+    var total = pr_gp(meta.share(), "total")
+    if trunc.tag() != TAG_BOOL || !pr_is_num(total.share()) {
+        return JsVal.of_undefined()
+    }
+    var shape_v = pr_gp(meta.share(), "shape")
+    if shape_v.tag() != TAG_STR {
+        return JsVal.of_undefined()
+    }
+    var shape = shape_v.as_str()
+    if shape == "matches" {
+        var files = pr_gp(meta, "files")
+        if !pr_is_arr(files.share()) {
+            return JsVal.of_undefined()
+        }
+        var fi = 0
+        while fi < files.arr_len() {
+            if !pr_is_file_matches(files.arr_get(fi)) {
+                return JsVal.of_undefined()
+            }
+            fi = fi + 1
+        }
+        var out_m = JsVal.of_object()
+        out_m.set_str("card", JsVal.of_str("search"))
+        out_m.set_str("shape", JsVal.of_str("matches"))
+        out_m.set_str("files", files)
+        out_m.set_str("truncated", trunc)
+        out_m.set_str("total", total)
+        return out_m
+    }
+    if shape == "paths" {
+        var paths = pr_gp(meta, "paths")
+        if !pr_is_arr(paths.share()) {
+            return JsVal.of_undefined()
+        }
+        var pi = 0
+        while pi < paths.arr_len() {
+            if paths.arr_get(pi).tag() != TAG_STR {
+                return JsVal.of_undefined()
+            }
+            pi = pi + 1
+        }
+        var out_p = JsVal.of_object()
+        out_p.set_str("card", JsVal.of_str("search"))
+        out_p.set_str("shape", JsVal.of_str("paths"))
+        out_p.set_str("paths", paths)
+        out_p.set_str("truncated", trunc)
+        out_p.set_str("total", total)
+        return out_p
+    }
+    return JsVal.of_undefined()
+}
