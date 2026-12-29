@@ -1,9 +1,10 @@
 # PLAN-175: `@deepseek-ai/dsh-goal` Core (Slice 1/2)
 
-- **Status**: In progress
+- **Status**: Completed
 - **Upstream Anchor**: `D:/github/deepseek-harness` @ `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
 - **Package**: `@deepseek-ai/dsh-goal` (`packages/goal/goal`, Slice 1/2: 5/6 files, 654L)
-- **Worktree**: `D:/autostack/.wt/musk-175/auto-musk` (`plan-175-dev`)
+- **Review**: [175-dsh-goal-core.md](../../reviews/175-dsh-goal-core.md) (`VERDICT: PASS`, 0 blocking)
+- **Report**: [175-dsh-goal-core.md](../../reports/175-dsh-goal-core.md)
 
 ## Scope
 Port the 5 core files 1:1 to pure Auto (deferring `index.ts` to `PLAN-176`):
@@ -13,9 +14,8 @@ Port the 5 core files 1:1 to pure Auto (deferring `index.ts` to `PLAN-176`):
 4. `packages/goal/goal/src/runtime.ts` (`2f5c40735aad3c6504ab7b6ace38a5ad8575535b`, 30L) -> `src/runtime.at`
 5. `packages/goal/goal/src/fold.ts` (`6396c7f75b50348f97c9aefd1ce1cad3696b6f8f`, 349L) -> `src/fold.at`
 
-## Verification Plan
-- `python -B tools/dsh/verify.py check-source 175 --repo D:/github/deepseek-harness`
-- `python -B tools/dsh/verify.py compare 175 --repo D:/github/deepseek-harness` (upstream `projection.spec.ts`, 3 Auto/TS parity cases, 6 traces)
-- `python -B -m unittest tests.test_dsh_175_goal_core -v` (5/5 mutations killed by `"TS vs Auto divergence"`)
-- Independent read-only review (`VERDICT: PASS`, 0 blocking)
-- Rebase onto `main` + `range-diff` + `wt-guard.ps1` + `--ff-only` merge + post-merge verify (`3/3 OK`)
+## Verification Results
+- `check-source 175`: `PASS` (`manifests=397 vendor=9 symbols=21`)
+- `compare 175`: `PASS` (`vitest=8/8`, `auto_cases=3`, `traces=6`, `bin_sha256=bbdba4395a57e404`)
+- `tests.test_dsh_175_goal_core`: `test_02` OK, `test_04` OK, `test_01`+`test_03` `2/2 OK` (`825.048s`, 5/5 mutations killed by `"TS vs Auto divergence"`)
+- Independent read-only review: `VERDICT: PASS` (0 blocking)
