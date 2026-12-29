@@ -1,0 +1,206 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs-search` mirrored from
+// `packages/fs/tool-fs-search/src/index.ts`
+// (blob 9b81eb458493f7e3ba21f066599a896592f27f03) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Namespace plugin (named exports only, no default export).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.proxy_get
+use schemastery.index.schema_boolean
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use dsh_timeout.index.MAX_TIMER_DELAY_F64
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+pub use glob.GLOB_MAX_RESULTS
+pub use glob.glob_vcs_excludes
+pub use glob.apply_glob_tool
+pub use glob.build_glob_command
+pub use glob.format_glob_output
+pub use glob.parse_glob_args
+pub use glob.present_glob_call
+pub use glob.present_glob_result
+pub use glob.sample_across_top_level
+pub use glob.set_path_sep
+pub use grep.GREP_MAX_LINE_BYTES
+pub use grep.GREP_MAX_MATCHES
+pub use grep.apply_grep_tool
+pub use grep.build_grep_command
+pub use grep.format_grep_matches
+pub use grep.format_grep_output
+pub use grep.parse_grep_args
+pub use grep.parse_grep_matches
+pub use grep.present_grep_call
+pub use grep.present_grep_result
+pub use search_core.RAW_OUTPUT_MAX_BYTES
+pub use search_core.SEARCH_GRACE_MS
+pub use search_core.SEARCH_META_MAX_BYTES
+pub use search_core.SEARCH_STDERR_MAX_BYTES
+pub use search_core.SEARCH_TIMEOUT_MS
+pub use search_core.search_error_create
+pub use search_core.js_search_error_proto
+pub use search_core.js_search_error_ctor
+pub use search_core.preview_line
+pub use search_core.resolve_rg_path
+pub use search_core.run_ripgrep
+pub use search_core.to_workdir_relative
+pub use search_core.try_save_formatted_result
+
+const TAG_INT int = 3
+const TAG_FLOAT int = 13
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+/// Cordis plugin name (`name = 'tool-fs-search'`).
+pub const name Str = "tool-fs-search"
+
+/// Services required by the search tool suite (`inject`).
+pub fn inject_services() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("tools"))
+    out.arr_push(JsVal.of_str("systemPrompt"))
+    out.arr_push(JsVal.of_str("subprocess"))
+    out.arr_push(JsVal.of_str("workingDirectory"))
+    return out
+}
+
+/// Plugin config type marker (`Config`).
+pub type Config {
+    pub raw JsVal
+}
+
+/// Runtime configuration schema (`Config`).
+pub fn config_schema() JsVal {
+    var dict = JsVal.of_object()
+    dict.set_str("sampleOverCapGlobResults", schema_boolean().required(true).raw)
+    dict.set_str("globMaxResults", schema_number().default_val(JsVal.of_int(GLOB_MAX_RESULTS)).raw)
+    dict.set_str("grepMaxMatches", schema_number().default_val(JsVal.of_int(GREP_MAX_MATCHES)).raw)
+    dict.set_str("grepMaxLineBytes", schema_number().default_val(JsVal.of_int(GREP_MAX_LINE_BYTES)).raw)
+    dict.set_str("searchMetaMaxBytes", schema_number().default_val(JsVal.of_int(SEARCH_META_MAX_BYTES)).raw)
+    dict.set_str("rawOutputMaxBytes", schema_number().default_val(JsVal.of_int(RAW_OUTPUT_MAX_BYTES)).raw)
+    dict.set_str("graceMs", schema_number().default_val(JsVal.of_int(SEARCH_GRACE_MS)).raw)
+    dict.set_str("stderrMaxBytes", schema_number().default_val(JsVal.of_int(SEARCH_STDERR_MAX_BYTES)).raw)
+    dict.set_str("timeoutMs", schema_number().default_val(JsVal.of_int(SEARCH_TIMEOUT_MS)).raw)
+    return schema_object(dict).raw
+}
+
+fn idx_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn idx_is_safe_pos_int_float(fv f64) bool {
+    if fv < 1.0d || fv > MAX_SAFE_INT_F64 {
+        return false
+    }
+    var iv = fv.to(i64)
+    return iv.to(f64) == fv
+}
+
+fn idx_pos_int(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        var iv = v.as_int()
+        if iv >= 1 {
+            return iv
+        }
+        return -1
+    }
+    if t == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv >= 1.0d && fv <= MAX_TIMER_DELAY_F64 {
+            var iv2 = fv.to(int)
+            if iv2.to(f64) == fv {
+                return iv2
+            }
+        }
+        return -1
+    }
+    return -1
+}
+
+fn idx_reject_msg(msg Str) JsVal {
+    var err = JsVal.of_object()
+    err.set_str("name", JsVal.of_str("Error"))
+    err.set_str("message", JsVal.of_str(msg))
+    return promise_reject(err)
+}
+
+/// Register the `glob`/`grep` filesystem discovery tool suite (`apply`).
+/// Returns a Promise matching upstream `async function apply(...)`.
+pub fn apply(ctx JsVal, config JsVal) JsVal {
+    var sample_v = idx_gp(config.share(), "sampleOverCapGlobResults")
+    var sample_on = false
+    if sample_v.tag() == 2 {
+        sample_on = sample_v.as_bool()
+    }
+
+    var glob_max = idx_pos_int(idx_gp(config.share(), "globMaxResults"))
+    if glob_max < 1 {
+        return idx_reject_msg("tool-fs-search: globMaxResults must be a positive integer")
+    }
+    var grep_max = idx_pos_int(idx_gp(config.share(), "grepMaxMatches"))
+    if grep_max < 1 {
+        return idx_reject_msg("tool-fs-search: grepMaxMatches must be a positive integer")
+    }
+    var line_max = idx_pos_int(idx_gp(config.share(), "grepMaxLineBytes"))
+    if line_max < 1 {
+        return idx_reject_msg("tool-fs-search: grepMaxLineBytes must be a positive integer")
+    }
+    var meta_max = idx_pos_int(idx_gp(config.share(), "searchMetaMaxBytes"))
+    if meta_max < 1 {
+        return idx_reject_msg("tool-fs-search: searchMetaMaxBytes must be a positive integer")
+    }
+    var raw_max = idx_pos_int(idx_gp(config.share(), "rawOutputMaxBytes"))
+    if raw_max < 1 {
+        return idx_reject_msg("tool-fs-search: rawOutputMaxBytes must be a positive integer")
+    }
+    var grace_v = idx_gp(config.share(), "graceMs")
+    if grace_v.tag() == TAG_FLOAT {
+        var gfv = grace_v.as_f64()
+        if idx_is_safe_pos_int_float(gfv) && gfv > MAX_TIMER_DELAY_F64 {
+            return idx_reject_msg("tool-fs-search: graceMs must be no greater than " + MAX_TIMER_DELAY_MS.to(Str))
+        }
+    }
+    var grace_ms = idx_pos_int(grace_v)
+    if grace_ms < 1 {
+        return idx_reject_msg("tool-fs-search: graceMs must be a positive integer")
+    }
+    if grace_ms > MAX_TIMER_DELAY_MS {
+        return idx_reject_msg("tool-fs-search: graceMs must be no greater than " + MAX_TIMER_DELAY_MS.to(Str))
+    }
+    var stderr_max = idx_pos_int(idx_gp(config.share(), "stderrMaxBytes"))
+    if stderr_max < 1 {
+        return idx_reject_msg("tool-fs-search: stderrMaxBytes must be a positive integer")
+    }
+    var timeout_ms = idx_pos_int(idx_gp(config, "timeoutMs"))
+    if timeout_ms < 1 {
+        return idx_reject_msg("tool-fs-search: timeoutMs must be a positive integer")
+    }
+
+    var g_caps = JsVal.of_object()
+    g_caps.set_str("sampleOverCapGlobResults", JsVal.of_bool(sample_on))
+    g_caps.set_str("maxResults", JsVal.of_int(glob_max))
+    g_caps.set_str("maxMetaBytes", JsVal.of_int(meta_max))
+    g_caps.set_str("rawOutputMaxBytes", JsVal.of_int(raw_max))
+    g_caps.set_str("graceMs", JsVal.of_int(grace_ms))
+    g_caps.set_str("stderrMaxBytes", JsVal.of_int(stderr_max))
+    g_caps.set_str("timeoutMs", JsVal.of_int(timeout_ms))
+    apply_glob_tool(ctx.share(), g_caps)
+
+    var r_caps = JsVal.of_object()
+    r_caps.set_str("maxMatches", JsVal.of_int(grep_max))
+    r_caps.set_str("maxLineBytes", JsVal.of_int(line_max))
+    r_caps.set_str("maxMetaBytes", JsVal.of_int(meta_max))
+    r_caps.set_str("rawOutputMaxBytes", JsVal.of_int(raw_max))
+    r_caps.set_str("graceMs", JsVal.of_int(grace_ms))
+    r_caps.set_str("stderrMaxBytes", JsVal.of_int(stderr_max))
+    r_caps.set_str("timeoutMs", JsVal.of_int(timeout_ms))
+    apply_grep_tool(ctx, r_caps)
+
+    return promise_resolve(JsVal.of_undefined())
+}

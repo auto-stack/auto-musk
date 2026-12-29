@@ -1,0 +1,816 @@
+// Pure Auto `@deepseek-ai/dsh-tool-fs-search/grep` mirrored from
+// `packages/fs/tool-fs-search/src/grep.ts`
+// (blob ef4f33df26370db8322526cd18cf03b7cc80e1a7) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use schemastery.index.js_json_parse
+use dsh_tools.index.create_tool_args_error
+use dsh_tools.index.define_tool
+use direct_call.accepted_direct_call_value
+use presentation.grep_search_meta
+use presentation.search_view_from_meta
+use search_core.preview_line
+use search_core.retain_grep_matches
+use search_core.run_ripgrep
+use search_core.search_error_create
+use search_core.to_workdir_relative
+use search_core.try_save_formatted_result
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Default cap on flat matches retained inline by one `grep` call (`GREP_MAX_MATCHES`).
+pub const GREP_MAX_MATCHES int = 250
+
+/// Default cap in bytes on one matched-line preview (`GREP_MAX_LINE_BYTES`).
+pub const GREP_MAX_LINE_BYTES int = 2000
+
+fn gr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn gr_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn gr_call0(func JsVal, this_v JsVal) JsVal {
+    return proxy_apply(func, this_v, List<JsVal>.new())
+}
+
+fn gr_call1(func JsVal, this_v JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_v, a)
+}
+
+fn gr_call2(func JsVal, this_v JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_v, a)
+}
+
+fn gr_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), GrepCb { op: op, st: st })
+}
+
+fn gr_is_js_ws(cp int) bool {
+    if cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20 {
+        return true
+    }
+    if cp == 0xA0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF {
+        return true
+    }
+    return cp >= 0x2000 && cp <= 0x200A
+}
+
+fn gr_trim_non_empty(s Str) bool {
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if !gr_is_js_ws(s.char_at(i).to_codepoint()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn gr_is_num(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_INT || t == TAG_FLOAT || t == TAG_NEG_ZERO
+}
+
+fn gr_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn gr_throw_args(msg Str) void {
+    var vs = JsVal.of_array()
+    vs.arr_push(JsVal.of_str(msg))
+    throw_js_val(create_tool_args_error(vs))
+}
+
+fn gr_malformed(detail Str, cause JsVal) void {
+    var opts = JsVal.of_undefined()
+    if cause.tag() != TAG_UNDEF {
+        opts = JsVal.of_object()
+        opts.set_str("cause", cause)
+    }
+    throw_js_val(search_error_create("grep received malformed ripgrep --json output (" + detail + ")", "SEARCH_FAILED", opts))
+}
+
+fn gr_split_lf(s Str) List<Str> {
+    var out = List<Str>.new()
+    var n = s.len()
+    var start = 0
+    var i = 0
+    while i < n {
+        if s.char_at(i).to_codepoint() == 10 {
+            out.push(s.slice(start, i).to(Str))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    out.push(s.slice(start, n).to(Str))
+    return out
+}
+
+fn gr_strip_trailing_eol(s Str) Str {
+    var n = s.len()
+    if n > 0 && s.char_at(n - 1).to_codepoint() == 10 {
+        if n > 1 && s.char_at(n - 2).to_codepoint() == 13 {
+            return s.slice(0, n - 2).to(Str)
+        }
+        return s.slice(0, n - 1).to(Str)
+    }
+    return s
+}
+
+fn gr_match_noun(count int) Str {
+    if count == 1 {
+        return "match"
+    }
+    return "matches"
+}
+
+fn gr_validate_include(include Str) void {
+    if !gr_trim_non_empty(include.clone()) {
+        gr_throw_args("include must be a non-empty glob when given")
+    }
+    if include.len() > 0 && include.slice(0, 1).to(Str) == "!" {
+        gr_throw_args("include must be a positive glob filter; negated patterns (\"!…\") are not supported")
+    }
+    var brace_depth = 0
+    var i = 0
+    var n = include.len()
+    while i < n {
+        var cp = include.char_at(i).to_codepoint()
+        if cp == 123 {
+            brace_depth = brace_depth + 1
+        } else if cp == 125 {
+            if brace_depth > 0 {
+                brace_depth = brace_depth - 1
+            }
+        } else if cp == 44 && brace_depth == 0 {
+            gr_throw_args("include must be one glob, not a comma-separated list (use {a,b} alternation instead)")
+        }
+        i = i + 1
+    }
+}
+
+/// Validate `grep` arguments (`parseGrepArgs`).
+pub fn parse_grep_args(args JsVal) JsVal {
+    var pat_v = gr_gp(args.share(), "pattern")
+    var pat = ""
+    if pat_v.tag() == TAG_STR {
+        pat = pat_v.as_str()
+    }
+    if pat.len() == 0 {
+        gr_throw_args("pattern must be a non-empty string")
+    }
+    var path_v = gr_gp(args.share(), "path")
+    var out = JsVal.of_object()
+    out.set_str("pattern", JsVal.of_str(pat))
+    if path_v.tag() != TAG_UNDEF {
+        var ps = ""
+        if path_v.tag() == TAG_STR {
+            ps = path_v.as_str()
+        }
+        if !gr_trim_non_empty(ps.clone()) {
+            gr_throw_args("path must be a non-empty string when given")
+        }
+        out.set_str("path", JsVal.of_str(ps))
+    }
+    var inc_v = gr_gp(args, "include")
+    if inc_v.tag() != TAG_UNDEF {
+        var inc = ""
+        if inc_v.tag() == TAG_STR {
+            inc = inc_v.as_str()
+        }
+        if inc != "" {
+            gr_validate_include(inc.clone())
+            out.set_str("include", JsVal.of_str(inc))
+        }
+    }
+    return out
+}
+
+/// Build the fixed `rg --json` argv vector (`buildGrepCommand`).
+pub fn build_grep_command(input JsVal) JsVal {
+    var pat = ""
+    var pat_v = gr_gp(input.share(), "pattern")
+    if pat_v.tag() == TAG_STR {
+        pat = pat_v.as_str()
+    }
+    var parts = JsVal.of_array()
+    parts.arr_push(JsVal.of_str("--json"))
+    parts.arr_push(JsVal.of_str("--regexp=" + pat))
+    var inc_v = gr_gp(input.share(), "include")
+    if inc_v.tag() != TAG_UNDEF {
+        parts.arr_push(JsVal.of_str("--glob=" + inc_v.as_str()))
+    }
+    var path_v = gr_gp(input, "path")
+    if path_v.tag() != TAG_UNDEF {
+        parts.arr_push(JsVal.of_str("--"))
+        parts.arr_push(path_v)
+    }
+    return parts
+}
+
+fn gr_is_json_ws(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 13
+}
+
+fn gr_has_trailing_json_tokens(line Str) bool {
+    // Reject obvious trailing garbage after a JSON object/value using a lightweight bracket/string scan.
+    var i = 0
+    var n = line.len()
+    while i < n && gr_is_json_ws(line.char_at(i).to_codepoint()) {
+        i = i + 1
+    }
+    if i >= n { return true }
+    var c0 = line.char_at(i).to_codepoint()
+    if c0 == 123 || c0 == 91 {
+        var depth = 0
+        var in_str = false
+        var esc = false
+        while i < n {
+            var cp = line.char_at(i).to_codepoint()
+            if in_str {
+                if esc {
+                    esc = false
+                } else if cp == 92 {
+                    esc = true
+                } else if cp == 34 {
+                    in_str = false
+                }
+            } else {
+                if cp == 34 {
+                    in_str = true
+                } else if cp == 123 || cp == 91 {
+                    depth = depth + 1
+                } else if cp == 125 || cp == 93 {
+                    depth = depth - 1
+                    if depth == 0 {
+                        var j = i + 1
+                        while j < n {
+                            if !gr_is_json_ws(line.char_at(j).to_codepoint()) {
+                                return true
+                            }
+                            j = j + 1
+                        }
+                        return false
+                    }
+                }
+            }
+            i = i + 1
+        }
+        return true
+    }
+    return false
+}
+
+fn gr_parse_record(line Str) JsVal {
+    var parsed = JsVal.of_undefined()
+    var failed = false
+    var err_val = JsVal.of_undefined()
+    try {
+        parsed = js_json_parse(line.clone())
+        if gr_has_trailing_json_tokens(line) {
+            failed = true
+            err_val = JsVal.of_str("trailing JSON tokens")
+        }
+    } catch m {
+        failed = true
+        err_val = take_thrown_val(m)
+    }
+    if failed {
+        gr_malformed("a line is not JSON", err_val)
+    }
+    if parsed.tag() != TAG_OBJECT {
+        gr_malformed("a record is not an object", JsVal.of_undefined())
+    }
+    var rtype = gr_gp(parsed.share(), "type")
+    if rtype.tag() != TAG_STR || rtype.as_str() != "match" {
+        return JsVal.of_undefined()
+    }
+    var data = gr_gp(parsed, "data")
+    if data.tag() != TAG_OBJECT {
+        gr_malformed("a match record has no data", JsVal.of_undefined())
+    }
+    var path_obj = gr_gp(data.share(), "path")
+    if path_obj.tag() != TAG_OBJECT {
+        gr_malformed("a match record has no path text", JsVal.of_undefined())
+    }
+    var path_text = gr_gp(path_obj, "text")
+    if path_text.tag() != TAG_STR {
+        gr_malformed("a match record has no path text", JsVal.of_undefined())
+    }
+    var line_num = gr_gp(data.share(), "line_number")
+    if !gr_is_num(line_num.share()) {
+        gr_malformed("a match record has no line number", JsVal.of_undefined())
+    }
+    var lines_obj = gr_gp(data, "lines")
+    if lines_obj.tag() != TAG_OBJECT {
+        gr_malformed("a match record has no line content", JsVal.of_undefined())
+    }
+    var text_v = gr_gp(lines_obj.share(), "text")
+    if text_v.tag() == TAG_STR {
+        var m = JsVal.of_object()
+        m.set_str("path", path_text)
+        m.set_str("lineNumber", line_num)
+        m.set_str("line", JsVal.of_str(gr_strip_trailing_eol(text_v.as_str())))
+        return m
+    }
+    var bytes_v = gr_gp(lines_obj, "bytes")
+    if bytes_v.tag() == TAG_STR {
+        var mb = JsVal.of_object()
+        mb.set_str("path", path_text)
+        mb.set_str("lineNumber", line_num)
+        mb.set_str("line", JsVal.of_str("(line is not valid UTF-8)"))
+        return mb
+    }
+    gr_malformed("a match record has neither line text nor bytes", JsVal.of_undefined())
+    return JsVal.of_undefined()
+}
+
+/// Parse complete `rg --json` stdout into flat matches (`parseGrepMatches`).
+pub fn parse_grep_matches(stdout Str) JsVal {
+    var matches = JsVal.of_array()
+    var lines = gr_split_lf(stdout)
+    var i = 0
+    while i < lines.len() {
+        var line = lines.get(i).clone()
+        if line.len() > 0 {
+            var m = gr_parse_record(line)
+            if m.tag() != TAG_UNDEF {
+                matches.arr_push(m)
+            }
+        }
+        i = i + 1
+    }
+    return matches
+}
+
+fn gr_num_str(v JsVal) Str {
+    if v.tag() == TAG_INT {
+        return v.as_int().to(Str)
+    }
+    if v.tag() == TAG_NEG_ZERO {
+        return "0"
+    }
+    if v.tag() == TAG_FLOAT {
+        var f = v.as_f64()
+        var iv = f.to(int)
+        if iv.to(f64) == f {
+            return iv.to(Str)
+        }
+        return f.to(Str)
+    }
+    return "0"
+}
+
+/// Group flat matches by file (first-seen order) into display text (`formatGrepMatches`).
+pub fn format_grep_matches(matches JsVal) Str {
+    var keys = List<Str>.new()
+    var groups = JsVal.of_array()
+    if gr_is_arr(matches.share()) {
+        var i = 0
+        while i < matches.arr_len() {
+            var m = matches.arr_get(i)
+            var pv = gr_gp(m.share(), "path")
+            var path = ""
+            if pv.tag() == TAG_STR { path = pv.as_str() }
+            var idx = -1
+            var k = 0
+            while k < keys.len() {
+                if keys.get(k).clone() == path {
+                    idx = k
+                    break
+                }
+                k = k + 1
+            }
+            if idx >= 0 {
+                groups.arr_get(idx).arr_push(m)
+            } else {
+                keys.push(path.move)
+                var g = JsVal.of_array()
+                g.arr_push(m)
+                groups.arr_push(g)
+            }
+            i = i + 1
+        }
+    }
+    var out = ""
+    var gi = 0
+    while gi < keys.len() {
+        if gi > 0 {
+            out = out + "\n\n"
+        }
+        out = out + keys.get(gi).clone()
+        var grp = groups.arr_get(gi)
+        var mi = 0
+        while mi < grp.arr_len() {
+            var mm = grp.arr_get(mi)
+            var ln = gr_num_str(gr_gp(mm.share(), "lineNumber"))
+            var lv = gr_gp(mm, "line")
+            var lt = ""
+            if lv.tag() == TAG_STR { lt = lv.as_str() }
+            out = out + "\nLine " + ln + ": " + lt
+            mi = mi + 1
+        }
+        gi = gi + 1
+    }
+    return out
+}
+
+/// Format retained `grep` output with optional spill recovery footer (`formatGrepOutput`).
+pub fn format_grep_output(retained JsVal, spill_ref JsVal) Str {
+    var trunc_v = gr_gp(retained.share(), "truncated")
+    var trunc = trunc_v.tag() == TAG_BOOL && trunc_v.as_bool()
+    var seen = gr_gp(retained.share(), "seen").as_int()
+    var kept = gr_gp(retained.share(), "kept").as_int()
+    var items = gr_gp(retained, "items")
+    var header = "Found " + seen.to(Str) + " " + gr_match_noun(seen)
+    if trunc {
+        header = "Found " + kept.to(Str) + " of " + seen.to(Str) + " matches"
+    }
+    var body = format_grep_matches(items)
+    if !trunc {
+        return header + "\n\n" + body
+    }
+    var recovery = "The complete result could not be saved; narrow pattern, path, or include to see more."
+    if spill_ref.tag() != TAG_UNDEF && spill_ref.tag() != TAG_NULL {
+        var loc = gr_gp(spill_ref.share(), "locator").as_str()
+        var hint = gr_gp(spill_ref, "retrievalHint").as_str()
+        recovery = "Full grep result stored at: " + loc + ". " + hint
+    }
+    return header + "\n\n" + body + "\n\n(" + recovery + ")"
+}
+
+fn gr_format_retained(retained JsVal, spill_ref JsVal) Str {
+    var seen = gr_gp(retained.share(), "seen").as_int()
+    if seen == 0 {
+        return "No matches found"
+    }
+    return format_grep_output(retained, spill_ref)
+}
+
+/// Pending-call presentation for `grep` (`presentGrepCall`).
+pub fn present_grep_call(args JsVal) JsVal {
+    var pat = ""
+    var pat_v = gr_gp(args.share(), "pattern")
+    if pat_v.tag() == TAG_STR { pat = pat_v.as_str() }
+    var path_v = gr_gp(args.share(), "path")
+    var where_s = ""
+    if path_v.tag() != TAG_UNDEF {
+        var ps = ""
+        if path_v.tag() == TAG_STR { ps = path_v.as_str() }
+        where_s = " in " + ps
+    }
+    var inc_v = gr_gp(args, "include")
+    var filter_s = ""
+    if inc_v.tag() == TAG_STR {
+        var inc = inc_v.as_str()
+        if inc != "" {
+            filter_s = " (" + inc + ")"
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("card", JsVal.of_str("generic"))
+    out.set_str("title", JsVal.of_str("Grep " + pat.clone() + where_s + filter_s))
+    out.set_str("kind", JsVal.of_str("search"))
+    out.set_str("rawInput", JsVal.of_str(pat))
+    return out
+}
+
+/// Completed-call presentation for `grep` (`presentGrepResult`).
+pub fn present_grep_result(_args JsVal, result JsVal) JsVal {
+    var is_err = gr_gp(result.share(), "isError")
+    if is_err.tag() == TAG_BOOL && is_err.as_bool() {
+        return JsVal.of_undefined()
+    }
+    var view_v = search_view_from_meta(gr_gp(result, "meta"))
+    if view_v.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    var shape_v = gr_gp(view_v.share(), "shape")
+    if shape_v.tag() != TAG_STR || shape_v.as_str() != "matches" {
+        return JsVal.of_undefined()
+    }
+    return view_v
+}
+
+fn gr_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "prompt_text" {
+        var p_args = gr_arg(args, 0)
+        var scope = gr_gp(p_args, "scope")
+        var ctx = gr_gp(st, "ctx")
+        var tools = gr_gp(ctx, "tools")
+        var has_grep = gr_call2(gl_gp_t(tools.share(), "get"), tools.share(), JsVal.of_str("grep"), scope.share())
+        if has_grep.tag() == TAG_UNDEF {
+            return JsVal.of_str("")
+        }
+        var has_read = gr_call2(gl_gp_t(tools.share(), "get"), tools, JsVal.of_str("read"), scope)
+        var msg = "Use the grep tool — not shell grep or rg — to search file contents."
+        if has_read.tag() != TAG_UNDEF {
+            msg = msg + " Use read on a matched file when you need surrounding context."
+        }
+        return JsVal.of_str(msg)
+    }
+    if op == "is_concurrency_safe" {
+        return JsVal.of_bool(true)
+    }
+    if op == "render" {
+        var val = gr_arg(args, 1)
+        var caps = gr_gp(st, "caps")
+        var retained = retain_grep_matches(
+            gr_gp(val, "matches"),
+            gr_gp(caps.share(), "maxMatches").as_int(),
+            gr_gp(caps, "maxLineBytes").as_int(),
+        )
+        var block = JsVal.of_object()
+        block.set_str("type", JsVal.of_str("text"))
+        block.set_str("text", JsVal.of_str(gr_format_retained(retained, JsVal.of_undefined())))
+        var arr = JsVal.of_array()
+        arr.arr_push(block)
+        return arr
+    }
+    if op == "presentation_meta" {
+        var val = gr_arg(args, 1)
+        var caps = gr_gp(st, "caps")
+        var retained = retain_grep_matches(
+            gr_gp(val, "matches"),
+            gr_gp(caps.share(), "maxMatches").as_int(),
+            gr_gp(caps.share(), "maxLineBytes").as_int(),
+        )
+        return grep_search_meta(retained, gr_gp(caps, "maxMetaBytes").as_int())
+    }
+    if op == "execute" {
+        var raw_args = gr_arg(args, 0)
+        var exec = gr_arg(args, 1)
+        var input = parse_grep_args(raw_args)
+        var ctx = gr_gp(st.share(), "ctx")
+        var caps = gr_gp(st, "caps")
+        var cmd = build_grep_command(input)
+        var rp = run_ripgrep(
+            ctx,
+            exec,
+            "grep",
+            cmd,
+            gr_gp(caps.share(), "rawOutputMaxBytes").as_int(),
+            gr_gp(caps.share(), "graceMs").as_int(),
+            gr_gp(caps, "stderrMaxBytes").as_int(),
+        )
+        return promise_then(rp, gr_mk_cb("after_rg", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "after_rg" {
+        var run = gl_arg_t(args, 0)
+        var out = JsVal.of_object()
+        var no_m = gr_gp(run.share(), "noMatches")
+        if no_m.tag() == TAG_BOOL && no_m.as_bool() {
+            out.set_str("matches", JsVal.of_array())
+            return out
+        }
+        var workdir = gr_gp(run.share(), "workdir").as_str()
+        var stdout = gr_gp(run, "stdout").as_str()
+        var raw_matches = parse_grep_matches(stdout)
+        var all = JsVal.of_array()
+        var i = 0
+        while i < raw_matches.arr_len() {
+            var rm = raw_matches.arr_get(i)
+            var m = JsVal.of_object()
+            m.set_str("path", JsVal.of_str(to_workdir_relative(gr_gp(rm.share(), "path").as_str(), workdir.clone())))
+            m.set_str("lineNumber", gr_gp(rm.share(), "lineNumber"))
+            m.set_str("line", gr_gp(rm, "line"))
+            all.arr_push(m)
+            i = i + 1
+        }
+        out.set_str("matches", all)
+        return out
+    }
+    if op == "present_call" {
+        return present_grep_call(gr_arg(args, 0))
+    }
+    if op == "present_result" {
+        return present_grep_result(gr_arg(args, 0), gr_arg(args, 1))
+    }
+    if op == "post_execute" {
+        var exec = gr_arg(args, 0)
+        var result = gr_arg(args, 1)
+        var next_fn = gr_arg(args, 2)
+        var dec_p = gr_call0(next_fn, JsVal.of_undefined())
+        var p_st = JsVal.of_object()
+        p_st.set_str("ctx", gr_gp(st.share(), "ctx"))
+        p_st.set_str("caps", gr_gp(st.share(), "caps"))
+        p_st.set_str("tool", gr_gp(st, "tool"))
+        p_st.set_str("exec", exec)
+        p_st.set_str("result", result)
+        return promise_then(dec_p, gr_mk_cb("after_next", p_st), JsVal.of_undefined())
+    }
+    if op == "after_next" {
+        var decision = gr_arg(args, 0)
+        var ctx = gr_gp(st.share(), "ctx")
+        var caps = gr_gp(st.share(), "caps")
+        var tool = gr_gp(st.share(), "tool")
+        var exec = gr_gp(st.share(), "exec")
+        var result = gr_gp(st, "result")
+        var value = accepted_direct_call_value(ctx.share(), tool, exec.share(), result, decision.share())
+        if value.tag() == TAG_UNDEF {
+            return decision
+        }
+        var matches = gr_gp(value, "matches")
+        var max_matches = gr_gp(caps.share(), "maxMatches").as_int()
+        var max_line_bytes = gr_gp(caps.share(), "maxLineBytes").as_int()
+        if matches.arr_len() <= max_matches {
+            return decision
+        }
+        var previewed = JsVal.of_array()
+        var i = 0
+        var mlen = matches.arr_len()
+        while i < mlen {
+            var rm = matches.arr_get(i)
+            var pm = JsVal.of_object()
+            pm.set_str("path", gr_gp(rm.share(), "path"))
+            pm.set_str("lineNumber", gr_gp(rm.share(), "lineNumber"))
+            var lv = gr_gp(rm, "line")
+            var lt = ""
+            if lv.tag() == TAG_STR { lt = lv.as_str() }
+            pm.set_str("line", JsVal.of_str(preview_line(lt, max_line_bytes)))
+            previewed.arr_push(pm)
+            i = i + 1
+        }
+        var spill_text = "Found " + mlen.to(Str) + " " + gr_match_noun(mlen) + "\n\n" + format_grep_matches(previewed)
+        var sp = try_save_formatted_result(ctx, exec, "grep-results.txt", spill_text)
+        var s_st = JsVal.of_object()
+        s_st.set_str("matches", matches)
+        s_st.set_str("caps", caps)
+        s_st.set_str("decision", decision)
+        return promise_then(sp, gr_mk_cb("after_spill", s_st), JsVal.of_undefined())
+    }
+    if op == "after_spill" {
+        var spill_ref = gr_arg(args, 0)
+        var matches = gr_gp(st.share(), "matches")
+        var caps = gr_gp(st.share(), "caps")
+        var decision = gr_gp(st, "decision")
+        var retained = retain_grep_matches(
+            matches,
+            gr_gp(caps.share(), "maxMatches").as_int(),
+            gr_gp(caps, "maxLineBytes").as_int(),
+        )
+        var block = JsVal.of_object()
+        block.set_str("type", JsVal.of_str("text"))
+        block.set_str("text", JsVal.of_str(gr_format_retained(retained, spill_ref)))
+        var content = JsVal.of_array()
+        content.arr_push(block)
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("accept"))
+        out.set_str("content", content)
+        var add_ctx = gr_gp(decision, "additionalContexts")
+        if add_ctx.tag() != TAG_UNDEF {
+            out.set_str("additionalContexts", add_ctx)
+        }
+        return out
+    }
+    return JsVal.of_undefined()
+}
+
+fn gl_gp_t(obj JsVal, key Str) JsVal {
+    return gr_gp(obj, key)
+}
+
+fn gl_arg_t(args List<JsVal>, idx int) JsVal {
+    return gr_arg(args, idx)
+}
+
+type GrepCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return gr_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = GrepCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Register the `grep` tool and its scope-aware system-prompt guidance (`applyGrepTool`).
+pub fn apply_grep_tool(ctx JsVal, caps JsVal) void {
+    var sp_svc = gr_gp(ctx.share(), "systemPrompt")
+    var order = gr_call1(gr_gp(sp_svc.share(), "getSectionOrder"), sp_svc.share(), JsVal.of_str("TOOL_GREP"))
+    var p_st = JsVal.of_object()
+    p_st.set_str("ctx", ctx.share())
+    var sec = JsVal.of_object()
+    sec.set_str("name", JsVal.of_str("tool:grep"))
+    sec.set_str("order", order)
+    sec.set_str("text", gr_mk_cb("prompt_text", p_st))
+    var _rs = gr_call1(gr_gp(sp_svc.share(), "section"), sp_svc, sec)
+
+    var max_matches = gr_gp(caps.share(), "maxMatches").as_int()
+
+    var pat_param = JsVal.of_object()
+    pat_param.set_str("type", JsVal.of_str("string"))
+    pat_param.set_str("required", JsVal.of_bool(true))
+    pat_param.set_str("description", JsVal.of_str("Regular expression to search for (ripgrep syntax)."))
+    var path_param = JsVal.of_object()
+    path_param.set_str("type", JsVal.of_str("string"))
+    path_param.set_str("description", JsVal.of_str("File or directory to search. Defaults to the session workspace; a relative path resolves against it."))
+    var inc_param = JsVal.of_object()
+    inc_param.set_str("type", JsVal.of_str("string"))
+    inc_param.set_str("description", JsVal.of_str("One glob filter for which files to search (e.g. \"*.ts\", \"*.{js,jsx}\"). Not a list; negation is not supported."))
+    var params = JsVal.of_object()
+    params.set_str("pattern", pat_param)
+    params.set_str("path", path_param)
+    params.set_str("include", inc_param)
+
+    var p_prop = JsVal.of_object()
+    p_prop.set_str("type", JsVal.of_str("string"))
+    p_prop.set_str("required", JsVal.of_bool(true))
+    var ln_prop = JsVal.of_object()
+    ln_prop.set_str("type", JsVal.of_str("integer"))
+    ln_prop.set_str("required", JsVal.of_bool(true))
+    var lt_prop = JsVal.of_object()
+    lt_prop.set_str("type", JsVal.of_str("string"))
+    lt_prop.set_str("required", JsVal.of_bool(true))
+    var m_props = JsVal.of_object()
+    m_props.set_str("path", p_prop)
+    m_props.set_str("lineNumber", ln_prop)
+    m_props.set_str("line", lt_prop)
+    var m_item = JsVal.of_object()
+    m_item.set_str("type", JsVal.of_str("object"))
+    m_item.set_str("additionalProperties", JsVal.of_bool(false))
+    m_item.set_str("properties", m_props)
+    var matches_prop = JsVal.of_object()
+    matches_prop.set_str("type", JsVal.of_str("array"))
+    matches_prop.set_str("required", JsVal.of_bool(true))
+    matches_prop.set_str("items", m_item)
+    var out_props = JsVal.of_object()
+    out_props.set_str("matches", matches_prop)
+    var out_schema = JsVal.of_object()
+    out_schema.set_str("type", JsVal.of_str("object"))
+    out_schema.set_str("additionalProperties", JsVal.of_bool(false))
+    out_schema.set_str("properties", out_props)
+
+    var t_st = JsVal.of_object()
+    t_st.set_str("ctx", ctx.share())
+    t_st.set_str("caps", caps.share())
+
+    var output_def = JsVal.of_object()
+    output_def.set_str("schema", out_schema)
+    output_def.set_str("render", gr_mk_cb("render", t_st.share()))
+    output_def.set_str("presentationMeta", gr_mk_cb("presentation_meta", t_st.share()))
+
+    var tool_def = JsVal.of_object()
+    tool_def.set_str("name", JsVal.of_str("grep"))
+    tool_def.set_str("description", JsVal.of_str("Search file contents with a ripgrep regular expression. Returns matching lines with line numbers, grouped by file. Returns up to " + max_matches.to(Str) + " matches; a larger result reports where the complete match list was saved."))
+    tool_def.set_str("parameters", params)
+    tool_def.set_str("timeoutMs", gr_gp(caps.share(), "timeoutMs"))
+    tool_def.set_str("isConcurrencySafe", gr_mk_cb("is_concurrency_safe", JsVal.of_undefined()))
+    tool_def.set_str("output", output_def)
+    tool_def.set_str("execute", gr_mk_cb("execute", t_st))
+    tool_def.set_str("presentCall", gr_mk_cb("present_call", JsVal.of_undefined()))
+    tool_def.set_str("presentResult", gr_mk_cb("present_result", JsVal.of_undefined()))
+
+    var tool = define_tool(tool_def)
+    var tools = gr_gp(ctx.share(), "tools")
+    var _rt = gr_call1(gr_gp(tools.share(), "register"), tools, tool.share())
+
+    var hook_st = JsVal.of_object()
+    hook_st.set_str("ctx", ctx.share())
+    hook_st.set_str("caps", caps)
+    hook_st.set_str("tool", tool)
+    var _on = gl_call2_t(ctx.share(), "on", JsVal.of_str("tools/post-execute"), gr_mk_cb("post_execute", hook_st))
+}
+
+fn gl_call2_t(obj JsVal, name Str, a0 JsVal, a1 JsVal) JsVal {
+    return gr_call2(gr_gp(obj.share(), name), obj, a0, a1)
+}
