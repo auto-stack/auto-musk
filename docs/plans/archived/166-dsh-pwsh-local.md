@@ -1,6 +1,6 @@
 # PLAN-166 · `@deepseek-ai/dsh-pwsh-local`
 
-> 状态：实施中（`plan-166-dev`） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 状态：已完成（`VERDICT: PASS`，已复审通过） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 > 上游包：`@deepseek-ai/dsh-pwsh-local`（2/2 源文件：`src/resolve.ts`、`src/index.ts`）
 > 解锁意义：解锁 `packages/shell/pwsh-sandbox` 与 `packages/terminal/terminal-bash`。
 
