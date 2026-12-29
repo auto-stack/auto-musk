@@ -1,0 +1,515 @@
+// Behavioral trace spec for PLAN-168 (`@deepseek-ai/dsh-pwsh-sandbox`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_timeout.index.create_abort_controller
+use dsh_pwsh_sandbox.index.SandboxPwshExecutor
+use dsh_pwsh_sandbox.index.classify_denial
+use dsh_pwsh_sandbox.index.classify_runner_failure
+use dsh_pwsh_sandbox.index.inject_services
+use dsh_pwsh_sandbox.index.is_runner_spawn_failure
+use dsh_pwsh_sandbox.index.matches_signature
+use dsh_pwsh_sandbox.index.sandbox_fs_add_dir
+use dsh_pwsh_sandbox.index.sandbox_fs_add_file
+use dsh_pwsh_sandbox.index.sandbox_fs_reset
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call0(f JsVal, this_v JsVal) JsVal {
+    return proxy_apply(f, this_v, List<JsVal>.new())
+}
+
+fn call1(f JsVal, this_v JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_v, a)
+}
+
+fn call2(f JsVal, this_v JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_v, a)
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), SpecCb { op: op, st: st })
+}
+
+fn emit(cid Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(cid))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn make_vol(v JsVal) JsVal {
+    var st = JsVal.of_object(); st.set_str("val", v)
+    var o = JsVal.of_object()
+    o.set_str("get", mk_cb("vol_get", st.share()))
+    o.set_str("set", mk_cb("vol_set", st))
+    return o
+}
+
+fn make_exec_cfg() JsVal {
+    var cfg = JsVal.of_object()
+    cfg.set_str("cwd", make_vol(JsVal.of_undefined()))
+    cfg.set_str("timeoutMs", make_vol(JsVal.of_int(120000)))
+    cfg.set_str("maxTimeoutMs", make_vol(JsVal.of_int(600000)))
+    cfg.set_str("maxOutputBytes", make_vol(JsVal.of_int(64000)))
+    cfg.set_str("maxSpillBytes", make_vol(JsVal.of_int(67108864)))
+    cfg.set_str("graceMs", make_vol(JsVal.of_int(3000)))
+    cfg.set_str("pwshPath", make_vol(JsVal.of_undefined()))
+    return cfg
+}
+
+fn make_reader(text Str) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("text", JsVal.of_str(text))
+    var r = JsVal.of_object()
+    r.set_str("readFrom", mk_cb("read_from", st))
+    return r
+}
+
+fn make_handle(exit_code JsVal, sig JsVal, stdout Str, stderr Str) JsVal {
+    var dfr = promise_with_resolvers()
+    var col = JsVal.of_object()
+    col.set_str("stdout", make_reader(stdout))
+    col.set_str("stderr", make_reader(stderr))
+    var h = JsVal.of_object()
+    h.set_str("collected", col)
+    h.set_str("done", gp(dfr.share(), "promise"))
+    h.set_str("terminate", mk_cb("noop", JsVal.of_undefined()))
+    var box = JsVal.of_object()
+    box.set_str("handle", h)
+    box.set_str("resolve", gp(dfr.share(), "resolve"))
+    box.set_str("reject", gp(dfr, "reject"))
+    box.set_str("exitCode", exit_code)
+    box.set_str("signal", sig)
+    return box
+}
+
+fn make_spawn_err(msg Str, code Str, has_path bool, path Str, syscall Str) JsVal {
+    var e = new_error_with_stack(msg, "Error: " + msg)
+    e.set_str("code", JsVal.of_str(code))
+    if has_path {
+        e.set_str("path", JsVal.of_str(path))
+    }
+    e.set_str("syscall", JsVal.of_str(syscall))
+    return e
+}
+
+fn capture_promise(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("val", JsVal.of_undefined())
+    box.set_str("err", JsVal.of_undefined())
+    var _t = promise_then(p, mk_cb("cap_ok", box.share()), mk_cb("cap_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn spec_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "vol_get" {
+        return gp(st, "val")
+    }
+    if op == "vol_set" {
+        if args.len() > 0 { st.set_str("val", args.get(0).share()) }
+        return JsVal.of_undefined()
+    }
+    if op == "read_from" {
+        var txt = gp(st, "text")
+        var o = JsVal.of_object()
+        o.set_str("text", txt.share())
+        o.set_str("lossy", JsVal.of_bool(false))
+        o.set_str("nextOffset", JsVal.of_int(txt.as_str().len()))
+        return o
+    }
+    if op == "cap_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        if args.len() > 0 { st.set_str("val", args.get(0).share()) }
+        return JsVal.of_undefined()
+    }
+    if op == "cap_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        if args.len() > 0 { st.set_str("err", args.get(0).share()) }
+        return JsVal.of_undefined()
+    }
+    if op == "sp_resolve" {
+        var o = JsVal.of_object()
+        o.set_str("mode", gp(st.share(), "mode"))
+        o.set_str("workspaceRoot", gp(st, "root"))
+        return o
+    }
+    if op == "sb_confine" {
+        st.set_str("confineCalls", JsVal.of_int(gp(st.share(), "confineCalls").as_int() + 1))
+        var argv = args.get(0).share()
+        var out_argv = JsVal.of_array()
+        out_argv.arr_push(JsVal.of_str("/opt/runner"))
+        var i = 0
+        while i < argv.arr_len() {
+            out_argv.arr_push(argv.arr_get(i))
+            i = i + 1
+        }
+        var res = JsVal.of_object()
+        res.set_str("argv", out_argv)
+        res.set_str("enforcement", JsVal.of_str("acl"))
+        res.set_str("denialSignatures", gp(st.share(), "denialSignatures"))
+        res.set_str("runnerFailureRules", gp(st, "runnerFailureRules"))
+        return promise_resolve(res)
+    }
+    if op == "sub_spawn" {
+        var sp = args.get(0).share()
+        var s_argv = gp(sp, "argv")
+        var copied = JsVal.of_array()
+        var i = 0
+        while i < s_argv.arr_len() {
+            copied.arr_push(s_argv.arr_get(i))
+            i = i + 1
+        }
+        gp(st.share(), "spawnedArgvs").arr_push(copied)
+        var mode = gp(st, "nextMode").as_str()
+        if mode == "runner_spawn_err" {
+            var e = make_spawn_err("runner enoent", "ENOENT", true, "/opt/runner", "spawn")
+            var box = make_handle(JsVal.of_null(), JsVal.of_null(), "", "")
+            var _rj = call1(gp(box.share(), "reject"), JsVal.of_undefined(), e)
+            return gp(box, "handle")
+        }
+        if mode == "ok" {
+            var box = make_handle(JsVal.of_int(0), JsVal.of_null(), "hello", "")
+            var out = JsVal.of_object()
+            out.set_str("exitCode", JsVal.of_int(0))
+            out.set_str("signal", JsVal.of_null())
+            var _rs = call1(gp(box.share(), "resolve"), JsVal.of_undefined(), out)
+            return gp(box, "handle")
+        }
+        if mode == "deny" {
+            var box = make_handle(JsVal.of_int(1), JsVal.of_null(), "", "Access Denied")
+            var out = JsVal.of_object()
+            out.set_str("exitCode", JsVal.of_int(1))
+            out.set_str("signal", JsVal.of_null())
+            var _rs = call1(gp(box.share(), "resolve"), JsVal.of_undefined(), out)
+            return gp(box, "handle")
+        }
+        if mode == "runner_fail" {
+            var box = make_handle(JsVal.of_int(1), JsVal.of_null(), "", "info\nRunner Crashed!")
+            var out = JsVal.of_object()
+            out.set_str("exitCode", JsVal.of_int(1))
+            out.set_str("signal", JsVal.of_null())
+            var _rs = call1(gp(box.share(), "resolve"), JsVal.of_undefined(), out)
+            return gp(box, "handle")
+        }
+        if mode == "bg_deny" {
+            var box = make_handle(JsVal.of_int(1), JsVal.of_null(), "", "operation denied")
+            var out = JsVal.of_object()
+            out.set_str("exitCode", JsVal.of_int(1))
+            out.set_str("signal", JsVal.of_null())
+            var _rs = call1(gp(box.share(), "resolve"), JsVal.of_undefined(), out)
+            return gp(box, "handle")
+        }
+        var box = make_handle(JsVal.of_int(1), JsVal.of_null(), "", "denied and fatal runner")
+        var out = JsVal.of_object()
+        out.set_str("exitCode", JsVal.of_int(1))
+        out.set_str("signal", JsVal.of_null())
+        var _rs = call1(gp(box.share(), "resolve"), JsVal.of_undefined(), out)
+        return gp(box, "handle")
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn case_1() void {
+    var cid = "case_1_helpers_classification"
+    sandbox_fs_reset(false, "/tmp")
+    sandbox_fs_add_dir("/tmp/dsh-168")
+    sandbox_fs_add_file("/tmp/dsh-168/not-a-dir")
+
+    var enoent_exact = make_spawn_err("missing", "ENOENT", false, "", "spawn /opt/runner")
+    var eacces_path = make_spawn_err("denied", "EACCES", true, "/opt/runner", "spawn")
+    var wrong_path = make_spawn_err("wrong", "ENOENT", true, "/opt/other", "spawn /opt/runner")
+    var wrong_code = make_spawn_err("perm", "EPERM", true, "/opt/runner", "spawn /opt/runner")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("enoentExact", JsVal.of_bool(is_runner_spawn_failure(enoent_exact.share(), JsVal.of_str("/opt/runner"), "/tmp/dsh-168")))
+    f1.set_str("eaccesPath", JsVal.of_bool(is_runner_spawn_failure(eacces_path, JsVal.of_str("/opt/runner"), "/tmp/dsh-168")))
+    f1.set_str("wrongPath", JsVal.of_bool(is_runner_spawn_failure(wrong_path, JsVal.of_str("/opt/runner"), "/tmp/dsh-168")))
+    f1.set_str("wrongCode", JsVal.of_bool(is_runner_spawn_failure(wrong_code, JsVal.of_str("/opt/runner"), "/tmp/dsh-168")))
+    f1.set_str("undefRunner", JsVal.of_bool(is_runner_spawn_failure(enoent_exact.share(), JsVal.of_undefined(), "/tmp/dsh-168")))
+    f1.set_str("missingWorkdir", JsVal.of_bool(is_runner_spawn_failure(enoent_exact.share(), JsVal.of_str("/opt/runner"), "/tmp/dsh-168/missing-dir")))
+    f1.set_str("fileWorkdir", JsVal.of_bool(is_runner_spawn_failure(enoent_exact, JsVal.of_str("/opt/runner"), "/tmp/dsh-168/not-a-dir")))
+    emit(cid.clone(), 1, "spawn_failure_checks", f1)
+
+    var allowed = JsVal.of_array(); allowed.arr_push(JsVal.of_int(1)); allowed.arr_push(JsVal.of_int(127))
+    var info = JsVal.of_array(); info.arr_push(JsVal.of_str("INFO: starting runner"))
+    var fatal = JsVal.of_array(); fatal.arr_push(JsVal.of_str("  ")); fatal.arr_push(JsVal.of_str("runner init failed"))
+    var rule = JsVal.of_object()
+    rule.set_str("allowedExitCodes", allowed)
+    rule.set_str("informationalLines", info)
+    rule.set_str("fatalSignatures", fatal)
+    var rules = JsVal.of_array(); rules.arr_push(rule)
+
+    var rf_hit = classify_runner_failure(JsVal.of_int(1), "INFO: starting runner\nFatal: Runner Init Failed now\n", rules.share())
+    var rf_info = classify_runner_failure(JsVal.of_int(1), "info: starting runner\n", rules.share())
+    var rf_wrong = classify_runner_failure(JsVal.of_int(2), "runner init failed", rules.share())
+    var rf_zero = classify_runner_failure(JsVal.of_int(0), "runner init failed", rules.share())
+    var rf_null = classify_runner_failure(JsVal.of_null(), "runner init failed", rules)
+
+    var sigs = JsVal.of_array(); sigs.arr_push(JsVal.of_str("access is denied"))
+    var dsigs = JsVal.of_array(); dsigs.arr_push(JsVal.of_str("blocked write"))
+    var dres_err = JsVal.of_object(); dres_err.set_str("text", JsVal.of_str("Sandbox BLOCKED write"))
+    var dres = JsVal.of_object(); dres.set_str("exitCode", JsVal.of_int(1)); dres.set_str("stderr", dres_err)
+
+    var f2 = JsVal.of_object()
+    var hit_detail = JsVal.of_null()
+    if rf_hit.tag() != TAG_UNDEF { hit_detail = gp(rf_hit, "detail") }
+    f2.set_str("rfHitDetail", hit_detail)
+    f2.set_str("rfInfoOnly", JsVal.of_bool(rf_info.tag() == TAG_UNDEF))
+    f2.set_str("rfWrongCode", JsVal.of_bool(rf_wrong.tag() == TAG_UNDEF))
+    f2.set_str("rfZero", JsVal.of_bool(rf_zero.tag() == TAG_UNDEF))
+    f2.set_str("rfNull", JsVal.of_bool(rf_null.tag() == TAG_UNDEF))
+    f2.set_str("matchHit", JsVal.of_bool(matches_signature(JsVal.of_int(1), "Access Is Denied", sigs.share())))
+    f2.set_str("matchZero", JsVal.of_bool(matches_signature(JsVal.of_int(0), "Access Is Denied", sigs.share())))
+    f2.set_str("matchNull", JsVal.of_bool(matches_signature(JsVal.of_null(), "Access Is Denied", sigs)))
+    f2.set_str("denialHit", JsVal.of_bool(classify_denial(dres, dsigs)))
+    emit(cid.clone(), 2, "signature_and_runner_rules", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_resolve_and_foreground_modes"
+    sandbox_fs_reset(false, "/tmp")
+    sandbox_fs_add_dir("/tmp/dsh-168-fg")
+
+    var ctx = Context.new()
+    var sp_st = JsVal.of_object()
+    sp_st.set_str("mode", JsVal.of_str("workspace-write"))
+    sp_st.set_str("root", JsVal.of_str("/tmp/dsh-168-fg"))
+    var sp_svc = JsVal.of_object()
+    sp_svc.set_str("defaultMode", JsVal.of_str("workspace-write"))
+    sp_svc.set_str("resolve", mk_cb("sp_resolve", sp_st))
+    var _p1 = call2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("sandboxPolicy"), sp_svc)
+
+    var dsigs = JsVal.of_array(); dsigs.arr_push(JsVal.of_str("access denied"))
+    var fsigs = JsVal.of_array(); fsigs.arr_push(JsVal.of_str("runner crashed"))
+    var frule = JsVal.of_object(); frule.set_str("fatalSignatures", fsigs)
+    var frules = JsVal.of_array(); frules.arr_push(frule)
+
+    var sb_st = JsVal.of_object()
+    sb_st.set_str("confineCalls", JsVal.of_int(0))
+    sb_st.set_str("denialSignatures", dsigs)
+    sb_st.set_str("runnerFailureRules", frules)
+    var sb_svc = JsVal.of_object()
+    sb_svc.set_str("confine", mk_cb("sb_confine", sb_st.share()))
+    var _p2 = call2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("sandbox"), sb_svc)
+
+    var sub_st = JsVal.of_object()
+    sub_st.set_str("spawnedArgvs", JsVal.of_array())
+    sub_st.set_str("nextMode", JsVal.of_str("ok"))
+    var sub_svc = JsVal.of_object()
+    sub_svc.set_str("spawn", mk_cb("sub_spawn", sub_st.share()))
+    var _p3 = call2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("subprocess"), sub_svc)
+
+    var cfg = make_exec_cfg()
+    var exec_val = SandboxPwshExecutor.create(ctx, cfg).js_val
+    var resolve_fn = gp(exec_val.share(), "resolve")
+    var execute_fn = gp(exec_val.share(), "execute")
+
+    var fb_req = JsVal.of_object()
+    fb_req.set_str("command", JsVal.of_str("echo hi"))
+    fb_req.set_str("workdir", JsVal.of_str("/tmp/dsh-168-fg"))
+    var fb_spec = call1(resolve_fn.share(), exec_val.share(), fb_req)
+
+    var fa_pol = JsVal.of_object(); fa_pol.set_str("mode", JsVal.of_str("danger-full-access"))
+    var fa_req = JsVal.of_object()
+    fa_req.set_str("command", JsVal.of_str("echo fa"))
+    fa_req.set_str("workdir", JsVal.of_str("/tmp/dsh-168-fg"))
+    fa_req.set_str("sandboxPolicy", fa_pol)
+    var fa_spec = call1(resolve_fn.share(), exec_val.share(), fa_req)
+    var fa_ex = gp(capture_promise(call1(execute_fn.share(), exec_val.share(), fa_spec)), "val")
+    var fa_res_fn = gp(fa_ex.share(), "result")
+    var fa_p1 = call0(fa_res_fn.share(), fa_ex.share())
+    var fa_p2 = call0(fa_res_fn, fa_ex)
+    var fa_res = gp(capture_promise(fa_p1.share()), "val")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("sandboxMode", gp(exec_val.share(), "sandboxMode"))
+    f1.set_str("inject", inject_services())
+    f1.set_str("fallbackMode", gp(gp(fb_spec, "sandboxPolicy"), "mode"))
+    f1.set_str("faSandbox", gp(fa_res, "sandbox"))
+    f1.set_str("faMemoized", JsVal.of_bool(fa_p1.container_id() == fa_p2.container_id()))
+    f1.set_str("faConfineCalls", gp(sb_st.share(), "confineCalls"))
+    emit(cid.clone(), 1, "resolve_and_full_access", f1)
+
+    // Confined ok
+    sub_st.set_str("nextMode", JsVal.of_str("ok"))
+    var req1 = JsVal.of_object(); req1.set_str("command", JsVal.of_str("echo c")); req1.set_str("workdir", JsVal.of_str("/tmp/dsh-168-fg"))
+    var ok_ex = gp(capture_promise(call1(execute_fn.share(), exec_val.share(), call1(resolve_fn.share(), exec_val.share(), req1))), "val")
+    var ok_res = gp(capture_promise(call0(gp(ok_ex.share(), "result"), ok_ex)), "val")
+
+    // Confined deny
+    sub_st.set_str("nextMode", JsVal.of_str("deny"))
+    var req2 = JsVal.of_object(); req2.set_str("command", JsVal.of_str("echo d")); req2.set_str("workdir", JsVal.of_str("/tmp/dsh-168-fg"))
+    var deny_ex = gp(capture_promise(call1(execute_fn.share(), exec_val.share(), call1(resolve_fn.share(), exec_val.share(), req2))), "val")
+    var deny_res = gp(capture_promise(call0(gp(deny_ex.share(), "result"), deny_ex)), "val")
+
+    // Confined runner failure
+    sub_st.set_str("nextMode", JsVal.of_str("runner_fail"))
+    var req3 = JsVal.of_object(); req3.set_str("command", JsVal.of_str("echo rf")); req3.set_str("workdir", JsVal.of_str("/tmp/dsh-168-fg"))
+    var rf_ex = gp(capture_promise(call1(execute_fn.share(), exec_val.share(), call1(resolve_fn.share(), exec_val.share(), req3))), "val")
+    var rf_cap = capture_promise(call0(gp(rf_ex.share(), "result"), rf_ex))
+    var rf_err = gp(rf_cap, "err")
+    var rf_msg_v = gp(rf_err.share(), "message")
+    var rf_has_detail = rf_msg_v.tag() == TAG_STR && rf_msg_v.as_str().contains("Runner Crashed!")
+
+    // Confined runner spawn error
+    sub_st.set_str("nextMode", JsVal.of_str("runner_spawn_err"))
+    var req4 = JsVal.of_object(); req4.set_str("command", JsVal.of_str("echo rs")); req4.set_str("workdir", JsVal.of_str("/tmp/dsh-168-fg"))
+    var rs_ex = gp(capture_promise(call1(execute_fn, exec_val.share(), call1(resolve_fn, exec_val, req4))), "val")
+    var rs_cap = capture_promise(call0(gp(rs_ex.share(), "result"), rs_ex))
+    var rs_err = gp(rs_cap, "err")
+
+    var sa = gp(sub_st, "spawnedArgvs")
+    var first_is_runner = sa.arr_len() > 1 && sa.arr_get(1).arr_get(0).tag() == TAG_STR && sa.arr_get(1).arr_get(0).as_str() == "/opt/runner"
+
+    var f2 = JsVal.of_object()
+    f2.set_str("confineCalls", gp(sb_st, "confineCalls"))
+    f2.set_str("okSandbox", gp(ok_res, "sandbox"))
+    f2.set_str("denySandbox", gp(deny_res, "sandbox"))
+    f2.set_str("rfErrCode", gp(rf_err, "code"))
+    f2.set_str("rfErrHasDetail", JsVal.of_bool(rf_has_detail))
+    f2.set_str("rsErrCode", gp(rs_err, "code"))
+    f2.set_str("firstArgvIsRunner", JsVal.of_bool(first_is_runner))
+    emit(cid.clone(), 2, "confined_foreground_outcomes", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_background_facts_and_abort"
+    sandbox_fs_reset(false, "/tmp")
+    sandbox_fs_add_dir("/tmp/dsh-168-bg")
+
+    var ctx = Context.new()
+    var sp_st = JsVal.of_object()
+    sp_st.set_str("mode", JsVal.of_str("read-only"))
+    sp_st.set_str("root", JsVal.of_str("/tmp/dsh-168-bg"))
+    var sp_svc = JsVal.of_object()
+    sp_svc.set_str("defaultMode", JsVal.of_str("read-only"))
+    sp_svc.set_str("resolve", mk_cb("sp_resolve", sp_st))
+    var _p1 = call2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("sandboxPolicy"), sp_svc)
+
+    var dsigs = JsVal.of_array(); dsigs.arr_push(JsVal.of_str("denied"))
+    var fsigs = JsVal.of_array(); fsigs.arr_push(JsVal.of_str("fatal runner"))
+    var frule = JsVal.of_object(); frule.set_str("fatalSignatures", fsigs)
+    var frules = JsVal.of_array(); frules.arr_push(frule)
+
+    var sb_st = JsVal.of_object()
+    sb_st.set_str("confineCalls", JsVal.of_int(0))
+    sb_st.set_str("denialSignatures", dsigs)
+    sb_st.set_str("runnerFailureRules", frules)
+    var sb_svc = JsVal.of_object()
+    sb_svc.set_str("confine", mk_cb("sb_confine", sb_st))
+    var _p2 = call2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("sandbox"), sb_svc)
+
+    var sub_st = JsVal.of_object()
+    sub_st.set_str("spawnedArgvs", JsVal.of_array())
+    sub_st.set_str("nextMode", JsVal.of_str("bg_deny"))
+    var sub_svc = JsVal.of_object()
+    sub_svc.set_str("spawn", mk_cb("sub_spawn", sub_st.share()))
+    var _p3 = call2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("subprocess"), sub_svc)
+
+    var cfg = make_exec_cfg()
+    var exec_val = SandboxPwshExecutor.create(ctx, cfg).js_val
+    var resolve_fn = gp(exec_val.share(), "resolve")
+    var execute_fn = gp(exec_val.share(), "execute")
+
+    sub_st.set_str("nextMode", JsVal.of_str("bg_deny"))
+    var r1 = JsVal.of_object(); r1.set_str("command", JsVal.of_str("bg1")); r1.set_str("workdir", JsVal.of_str("/tmp/dsh-168-bg")); r1.set_str("onExpiry", JsVal.of_str("none"))
+    var p_deny = gp(capture_promise(call1(execute_fn.share(), exec_val.share(), call1(resolve_fn.share(), exec_val.share(), r1))), "val")
+    var _d1 = capture_promise(gp(p_deny.share(), "done"))
+
+    sub_st.set_str("nextMode", JsVal.of_str("bg_rf"))
+    var r2 = JsVal.of_object(); r2.set_str("command", JsVal.of_str("bg2")); r2.set_str("workdir", JsVal.of_str("/tmp/dsh-168-bg")); r2.set_str("onExpiry", JsVal.of_str("none"))
+    var p_rf = gp(capture_promise(call1(execute_fn.share(), exec_val.share(), call1(resolve_fn.share(), exec_val.share(), r2))), "val")
+    var _d2 = capture_promise(gp(p_rf.share(), "done"))
+
+    var df = gp(p_deny, "sandbox")
+    var f1 = JsVal.of_object()
+    f1.set_str("denyFacts", df.share())
+    f1.set_str("denyHasRunnerFailedKey", JsVal.of_bool(df.has_own(JsKey.str("runnerFailed"))))
+    f1.set_str("rfFacts", gp(p_rf, "sandbox"))
+    emit(cid.clone(), 1, "background_process_facts", f1)
+
+    sub_st.set_str("nextMode", JsVal.of_str("runner_spawn_err"))
+    var r3 = JsVal.of_object(); r3.set_str("command", JsVal.of_str("bg3")); r3.set_str("workdir", JsVal.of_str("/tmp/dsh-168-bg")); r3.set_str("onExpiry", JsVal.of_str("none"))
+    var p_se = gp(capture_promise(call1(execute_fn.share(), exec_val.share(), call1(resolve_fn.share(), exec_val.share(), r3))), "val")
+    var _d3 = capture_promise(gp(p_se.share(), "done"))
+
+    var ac = create_abort_controller()
+    var ab_sig = gp(ac.share(), "signal")
+    sub_st.set_str("nextMode", JsVal.of_str("runner_spawn_err"))
+    var r4 = JsVal.of_object(); r4.set_str("command", JsVal.of_str("bg4")); r4.set_str("workdir", JsVal.of_str("/tmp/dsh-168-bg")); r4.set_str("signal", ab_sig)
+    var p_ab = gp(capture_promise(call1(execute_fn, exec_val.share(), call1(resolve_fn, exec_val, r4))), "val")
+    var _ab = call1(gp(ac.share(), "abort"), ac, new_error_with_stack("caller cancelled", "Error: caller cancelled"))
+    var ab_cap = capture_promise(call0(gp(p_ab.share(), "result"), p_ab))
+    var ab_err = gp(ab_cap, "err")
+    var ab_msg = gp(ab_err, "message")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("seFacts", gp(p_se, "sandbox"))
+    f2.set_str("abortMsg", ab_msg)
+    emit(cid.clone(), 2, "provider_reject_and_abort_precedence", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}

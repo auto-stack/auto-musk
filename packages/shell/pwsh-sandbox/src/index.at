@@ -1,0 +1,644 @@
+// Pure Auto `@deepseek-ai/dsh-pwsh-sandbox` mirrored from
+// `packages/shell/pwsh-sandbox/src/index.ts`
+// (blob c1cbb7626f5c43cec250693d1fc8224eead323d3) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_accessor
+use cosmokit.index.is_nullable
+use cosmokit.index.register_getter_backing
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.throw_js_val
+use dsh_shell.index.ShellExecutor
+use dsh_pwsh_local.index.config_schema as pwl_config_schema
+use dsh_pwsh_local.index.js_pwsh_local_proto
+use dsh_pwsh_local.index.resolve_pwsh_path
+use dsh_sandbox.index.sandbox_unavailable_error_create
+
+pub use helpers.classify_denial
+pub use helpers.classify_runner_failure
+pub use helpers.is_runner_spawn_failure
+pub use helpers.matches_signature
+pub use helpers.sandbox_fs_add_dir
+pub use helpers.sandbox_fs_add_file
+pub use helpers.sandbox_fs_is_usable_workdir
+pub use helpers.sandbox_fs_remove
+pub use helpers.sandbox_fs_reset
+pub use helpers.sandbox_fs_set_dir_no_exec
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+
+const FN_REGULAR int = 0
+
+/// Validated plugin config marker (inherited verbatim from `PwshLocalExecutor`).
+pub type Config {
+    pub raw JsVal
+}
+
+/// Required Cordis services (`SandboxPwshExecutor.inject`).
+pub fn inject_services() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("subprocess"))
+    out.arr_push(JsVal.of_str("sandbox"))
+    out.arr_push(JsVal.of_str("sandboxPolicy"))
+    return out
+}
+
+/// Inherited runtime configuration schema (`PwshLocalExecutor.Config`).
+pub fn config_schema() JsVal {
+    return pwl_config_schema()
+}
+
+var _sbp_proto_box List<JsVal> = List<JsVal>.new()
+var _sbp_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn sbp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sbp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn sbp_call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn sbp_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sbp_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sbp_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sbp_call_4(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn sbp_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SbpCb { op: op, st: st })
+}
+
+fn sbp_vol_get(cfg JsVal, key Str) JsVal {
+    var v = sbp_gp(cfg, key)
+    var gf = sbp_gp(v.share(), "get")
+    if gf.tag() == TAG_FUNC {
+        return sbp_call_0(gf, v)
+    }
+    return v
+}
+
+fn sbp_copy_own(dst JsVal, src JsVal) void {
+    if is_nullable(src.share()) || src.tag() == TAG_UNDEF {
+        return
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), sbp_gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+fn sbp_get_pwsh_path(self_obj JsVal) Str {
+    var cfg = sbp_gp(self_obj.share(), "config")
+    var declared = sbp_vol_get(cfg, "pwshPath")
+    var prev_decl = sbp_gp(self_obj.share(), "_declaredPwshPath")
+    var same = false
+    if declared.tag() == TAG_UNDEF && prev_decl.tag() == TAG_UNDEF {
+        same = true
+    } else if declared.tag() == TAG_STR && prev_decl.tag() == TAG_STR && declared.as_str() == prev_decl.as_str() {
+        same = true
+    }
+    if !same {
+        var resolved = resolve_pwsh_path(declared.share(), JsVal.of_object(), "win32", JsVal.of_undefined())
+        self_obj.set_str("_declaredPwshPath", declared)
+        self_obj.set_str("_resolvedPwshPath", JsVal.of_str(resolved))
+    }
+    var cur = sbp_gp(self_obj, "_resolvedPwshPath")
+    if cur.tag() == TAG_STR {
+        return cur.as_str()
+    }
+    return ""
+}
+
+fn sbp_err_str(err JsVal) Str {
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    var nm = sbp_gp(err.share(), "name")
+    var msg = sbp_gp(err.share(), "message")
+    if msg.tag() == TAG_STR {
+        if nm.tag() == TAG_STR && nm.as_str().len() > 0 {
+            return nm.as_str() + ": " + msg.as_str()
+        }
+        return msg.as_str()
+    }
+    var ts = sbp_gp(err.share(), "toString")
+    if ts.tag() == TAG_FUNC {
+        var res = sbp_call_0(ts, err)
+        if res.tag() == TAG_STR {
+            return res.as_str()
+        }
+    }
+    return "unknown error"
+}
+
+fn sbp_throw_if_aborted(signal JsVal) void {
+    if is_nullable(signal.share()) || signal.tag() == TAG_UNDEF {
+        return
+    }
+    var thr = sbp_gp(signal.share(), "throwIfAborted")
+    if thr.tag() == TAG_FUNC {
+        var _t = sbp_call_0(thr, signal)
+        return
+    }
+    var ab = sbp_gp(signal.share(), "aborted")
+    if ab.tag() == TAG_BOOL && ab.as_bool() {
+        throw_js_val(sbp_gp(signal, "reason"))
+    }
+}
+
+fn sbp_facts_find(self_obj JsVal, proc JsVal) int {
+    var fb = sbp_gp(self_obj, "_factsBox")
+    var keys = sbp_gp(fb, "keys")
+    if keys.tag() != TAG_ARRAY && keys.tag() != TAG_FROZEN_ARRAY {
+        return -1
+    }
+    var target_id = proc.container_id()
+    var i = 0
+    while i < keys.arr_len() {
+        var k = keys.arr_get(i)
+        if k.container_id() == target_id {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn sbp_facts_set(self_obj JsVal, proc JsVal, facts JsVal) void {
+    var fb = sbp_gp(self_obj, "_factsBox")
+    var keys = sbp_gp(fb.share(), "keys")
+    var vals = sbp_gp(fb, "vals")
+    var target_id = proc.container_id()
+    var i = 0
+    while i < keys.arr_len() {
+        if keys.arr_get(i).container_id() == target_id {
+            vals.arr_set(i, facts)
+            return
+        }
+        i = i + 1
+    }
+    keys.arr_push(proc)
+    vals.arr_push(facts)
+}
+
+fn sbp_facts_take(self_obj JsVal, proc JsVal) JsVal {
+    var fb = sbp_gp(self_obj, "_factsBox")
+    var keys = sbp_gp(fb.share(), "keys")
+    var vals = sbp_gp(fb.share(), "vals")
+    var idx = -1
+    if keys.tag() == TAG_ARRAY || keys.tag() == TAG_FROZEN_ARRAY {
+        var target_id = proc.container_id()
+        var fi = 0
+        while fi < keys.arr_len() {
+            if keys.arr_get(fi).container_id() == target_id {
+                idx = fi
+                break
+            }
+            fi = fi + 1
+        }
+    }
+    if idx < 0 {
+        return JsVal.of_undefined()
+    }
+    var found = vals.arr_get(idx)
+    var new_keys = JsVal.of_array()
+    var new_vals = JsVal.of_array()
+    var i = 0
+    while i < keys.arr_len() {
+        if i != idx {
+            new_keys.arr_push(keys.arr_get(i))
+            new_vals.arr_push(vals.arr_get(i))
+        }
+        i = i + 1
+    }
+    fb.set_str("keys", new_keys)
+    fb.set_str("vals", new_vals)
+    return found
+}
+
+fn sbp_decorate_result(ex JsVal, map_cb JsVal, map_err_cb JsVal) JsVal {
+    var orig_result = sbp_gp(ex.share(), "result")
+    var dst = JsVal.of_object()
+    dst.set_str("ex", ex.share())
+    dst.set_str("baseResult", orig_result)
+    dst.set_str("mapCb", map_cb)
+    dst.set_str("mapErrCb", map_err_cb)
+    dst.set_str("hasDecorated", JsVal.of_bool(false))
+    dst.set_str("decorated", JsVal.of_undefined())
+    ex.set_str("result", sbp_mk_cb("decorated_result", dst))
+    return ex
+}
+
+fn sbp_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "svc_ctor" {
+        var ctx_js = sbp_arg(args, 0)
+        var config = sbp_arg(args, 1)
+        var refl = sbp_gp(ctx_js.share(), "reflect")
+        var rid = sbp_gp(refl, "_root_id").as_int()
+        var ctx_wrap = Context { js_val: ctx_js, root_id: rid }
+        return SandboxPwshExecutor.create(ctx_wrap, config).js_val
+    }
+    if op == "resolve" {
+        var request = sbp_arg(args, 0)
+        var base_resolve = sbp_gp(js_pwsh_local_proto(), "resolve")
+        var base_spec = sbp_call_1(base_resolve, this_arg.share(), request.share())
+        var out = JsVal.of_object()
+        sbp_copy_own(out.share(), base_spec)
+        var pol = sbp_gp(request, "sandboxPolicy")
+        if pol.tag() == TAG_UNDEF {
+            var ctx = sbp_gp(this_arg.share(), "ctx")
+            var sp_svc = sbp_gp(ctx, "sandboxPolicy")
+            pol = sbp_call_0(sbp_gp(sp_svc.share(), "resolve"), sp_svc)
+        }
+        out.set_str("sandboxPolicy", pol)
+        return out
+    }
+    if op == "execute" {
+        var sh_spec = sbp_arg(args, 0)
+        var policy = sbp_gp(sh_spec.share(), "sandboxPolicy")
+        var mode_v = sbp_gp(policy.share(), "mode")
+        var mode = ""
+        if mode_v.tag() == TAG_STR {
+            mode = mode_v.as_str()
+        }
+        if mode == "danger-full-access" {
+            var base_exec = sbp_gp(js_pwsh_local_proto(), "execute")
+            var ex_p = sbp_call_1(base_exec, this_arg, sh_spec)
+            var dst_fa = JsVal.of_object()
+            dst_fa.set_str("mode", JsVal.of_str(mode))
+            return promise_then(ex_p, sbp_mk_cb("wrap_full_access", dst_fa), JsVal.of_undefined())
+        }
+        var box = JsVal.of_object()
+        box.set_str("self", this_arg.share())
+        box.set_str("spec", sh_spec.share())
+        box.set_str("policy", policy)
+        box.set_str("mode", JsVal.of_str(mode))
+        box.set_str("hasConfined", JsVal.of_bool(false))
+        box.set_str("confined", JsVal.of_undefined())
+
+        var prep_cb = sbp_mk_cb("confine_prepare", box.share())
+        var started_cb = sbp_mk_cb("confine_started", box.share())
+        var exec_argv = sbp_gp(this_arg.share(), "executeArgv")
+        var ex_cp = sbp_call_3(exec_argv, this_arg, sh_spec, prep_cb, started_cb)
+        return promise_then(ex_cp, sbp_mk_cb("wrap_confined", box), JsVal.of_undefined())
+    }
+    if op == "wrap_full_access" {
+        var ex = sbp_arg(args, 0)
+        return sbp_decorate_result(ex, sbp_mk_cb("map_full_access", st), JsVal.of_undefined())
+    }
+    if op == "map_full_access" {
+        var result = sbp_arg(args, 0)
+        var out = JsVal.of_object()
+        sbp_copy_own(out.share(), result)
+        var sb = JsVal.of_object()
+        sb.set_str("mode", sbp_gp(st, "mode"))
+        sb.set_str("denied", JsVal.of_bool(false))
+        out.set_str("sandbox", sb)
+        return out
+    }
+    if op == "confine_prepare" {
+        var signal = sbp_arg(args, 0)
+        var self_obj = sbp_gp(st.share(), "self")
+        var sh_spec = sbp_gp(st.share(), "spec")
+        var base_pol = sbp_gp(st.share(), "policy")
+        var mode = sbp_gp(st.share(), "mode")
+        var req_pol = JsVal.of_object()
+        sbp_copy_own(req_pol.share(), base_pol)
+        req_pol.set_str("mode", mode)
+
+        var argv_fn = sbp_gp(self_obj.share(), "argv")
+        var argv = sbp_call_1(argv_fn, self_obj.share(), sh_spec)
+        var ctx = sbp_gp(self_obj, "ctx")
+        var sb_svc = sbp_gp(ctx, "sandbox")
+        var confine_fn = sbp_gp(sb_svc.share(), "confine")
+        var p = sbp_call_3(confine_fn, sb_svc, argv, req_pol, signal.share())
+        var hst = JsVal.of_object()
+        hst.set_str("box", st)
+        hst.set_str("signal", signal)
+        return promise_then(p, sbp_mk_cb("confine_prepared_ok", hst), JsVal.of_undefined())
+    }
+    if op == "confine_prepared_ok" {
+        var prepared = sbp_arg(args, 0)
+        var sig = sbp_gp(st.share(), "signal")
+        sbp_throw_if_aborted(sig)
+        var box = sbp_gp(st, "box")
+        box.set_str("confined", prepared.share())
+        box.set_str("hasConfined", JsVal.of_bool(true))
+        return sbp_gp(prepared, "argv")
+    }
+    if op == "confine_started" {
+        var proc = sbp_arg(args, 0)
+        var self_obj = sbp_gp(st.share(), "self")
+        var sh_spec = sbp_gp(st.share(), "spec")
+        var confined = sbp_gp(st.share(), "confined")
+        var c_argv = sbp_gp(confined.share(), "argv")
+        var runner_prog = JsVal.of_undefined()
+        if (c_argv.tag() == TAG_ARRAY || c_argv.tag() == TAG_FROZEN_ARRAY) && c_argv.arr_len() > 0 {
+            runner_prog = c_argv.arr_get(0)
+        }
+        var facts = JsVal.of_object()
+        facts.set_str("mode", sbp_gp(st, "mode"))
+        facts.set_str("enforcement", sbp_gp(confined.share(), "enforcement"))
+        facts.set_str("denialSignatures", sbp_gp(confined.share(), "denialSignatures"))
+        facts.set_str("runnerFailureRules", sbp_gp(confined, "runnerFailureRules"))
+        facts.set_str("runnerProgram", runner_prog)
+        facts.set_str("workdir", sbp_gp(sh_spec, "workdir"))
+        sbp_facts_set(self_obj, proc, facts)
+        return JsVal.of_undefined()
+    }
+    if op == "wrap_confined" {
+        var ex = sbp_arg(args, 0)
+        return sbp_decorate_result(ex, sbp_mk_cb("map_confined_res", st.share()), sbp_mk_cb("map_confined_err", st))
+    }
+    if op == "map_confined_res" {
+        var result = sbp_arg(args, 0)
+        var mode_v = sbp_gp(st.share(), "mode")
+        var mode = ""
+        if mode_v.tag() == TAG_STR {
+            mode = mode_v.as_str()
+        }
+        if !(sbp_gp(st.share(), "hasConfined").as_bool()) {
+            var out0 = JsVal.of_object()
+            sbp_copy_own(out0.share(), result)
+            var sb0 = JsVal.of_object()
+            sb0.set_str("mode", JsVal.of_str(mode))
+            sb0.set_str("denied", JsVal.of_bool(false))
+            out0.set_str("sandbox", sb0)
+            return out0
+        }
+        var confined = sbp_gp(st, "confined")
+        var enforcement = sbp_gp(confined.share(), "enforcement")
+        var denial_sigs = sbp_gp(confined.share(), "denialSignatures")
+        var rules = sbp_gp(confined, "runnerFailureRules")
+
+        var exit_code = sbp_gp(result.share(), "exitCode")
+        var stderr_obj = sbp_gp(result.share(), "stderr")
+        var stderr_text_v = sbp_gp(stderr_obj, "text")
+        var stderr_text = ""
+        if stderr_text_v.tag() == TAG_STR {
+            stderr_text = stderr_text_v.as_str()
+        }
+        var rf = classify_runner_failure(exit_code, stderr_text, rules)
+        if rf.tag() != TAG_UNDEF {
+            throw_js_val(sandbox_unavailable_error_create(mode, sbp_gp(rf, "detail")))
+        }
+        var out1 = JsVal.of_object()
+        sbp_copy_own(out1.share(), result.share())
+        var sb1 = JsVal.of_object()
+        sb1.set_str("mode", JsVal.of_str(mode))
+        sb1.set_str("denied", JsVal.of_bool(classify_denial(result, denial_sigs)))
+        sb1.set_str("enforcement", enforcement)
+        out1.set_str("sandbox", sb1)
+        return out1
+    }
+    if op == "map_confined_err" {
+        var err = sbp_arg(args, 0)
+        var sh_spec = sbp_gp(st.share(), "spec")
+        var sig = sbp_gp(sh_spec.share(), "signal")
+        if !is_nullable(sig.share()) && sig.tag() != TAG_UNDEF {
+            var ab = sbp_gp(sig.share(), "aborted")
+            if ab.tag() == TAG_BOOL && ab.as_bool() {
+                sbp_throw_if_aborted(sig)
+            }
+        }
+        if sbp_gp(st.share(), "hasConfined").as_bool() {
+            var confined = sbp_gp(st.share(), "confined")
+            var c_argv = sbp_gp(confined, "argv")
+            var runner_prog = JsVal.of_undefined()
+            if (c_argv.tag() == TAG_ARRAY || c_argv.tag() == TAG_FROZEN_ARRAY) && c_argv.arr_len() > 0 {
+                runner_prog = c_argv.arr_get(0)
+            }
+            var wd_v = sbp_gp(sh_spec, "workdir")
+            var wd = ""
+            if wd_v.tag() == TAG_STR {
+                wd = wd_v.as_str()
+            }
+            if is_runner_spawn_failure(err.share(), runner_prog, wd) {
+                var mode_v = sbp_gp(st, "mode")
+                var mode = ""
+                if mode_v.tag() == TAG_STR {
+                    mode = mode_v.as_str()
+                }
+                throw_js_val(sandbox_unavailable_error_create(mode, JsVal.of_str(sbp_err_str(err))))
+            }
+        }
+        throw_js_val(err)
+        return JsVal.of_undefined()
+    }
+    if op == "decorated_result" {
+        if !(sbp_gp(st.share(), "hasDecorated").as_bool()) {
+            var ex = sbp_gp(st.share(), "ex")
+            var base_res = sbp_gp(st.share(), "baseResult")
+            var p = sbp_call_0(base_res, ex)
+            var dec = promise_then(p, sbp_gp(st.share(), "mapCb"), sbp_gp(st.share(), "mapErrCb"))
+            st.set_str("decorated", dec)
+            st.set_str("hasDecorated", JsVal.of_bool(true))
+        }
+        return sbp_gp(st, "decorated")
+    }
+    if op == "on_process_done" {
+        var proc = sbp_arg(args, 0)
+        var stderr_v = sbp_arg(args, 1)
+        var prov_rej_v = sbp_arg(args, 2)
+        var prov_err = sbp_arg(args, 3)
+
+        var stderr_s = ""
+        if stderr_v.tag() == TAG_STR {
+            stderr_s = stderr_v.as_str()
+        }
+        var prov_rej = false
+        if prov_rej_v.tag() == TAG_BOOL {
+            prov_rej = prov_rej_v.as_bool()
+        }
+        var facts = sbp_facts_take(this_arg.share(), proc.share())
+        if facts.tag() != TAG_UNDEF {
+            var runner_failed = false
+            var wd_v = sbp_gp(facts.share(), "workdir")
+            var wd = ""
+            if wd_v.tag() == TAG_STR {
+                wd = wd_v.as_str()
+            }
+            if prov_rej {
+                runner_failed = is_runner_spawn_failure(prov_err.share(), sbp_gp(facts.share(), "runnerProgram"), wd)
+            } else {
+                var rf = classify_runner_failure(sbp_gp(proc.share(), "exitCode"), stderr_s.clone(), sbp_gp(facts.share(), "runnerFailureRules"))
+                runner_failed = rf.tag() != TAG_UNDEF
+            }
+            var denied = false
+            if !runner_failed {
+                denied = matches_signature(sbp_gp(proc.share(), "exitCode"), stderr_s, sbp_gp(facts.share(), "denialSignatures"))
+            }
+            var sb = JsVal.of_object()
+            sb.set_str("mode", sbp_gp(facts.share(), "mode"))
+            sb.set_str("denied", JsVal.of_bool(denied))
+            sb.set_str("enforcement", sbp_gp(facts, "enforcement"))
+            if runner_failed {
+                sb.set_str("runnerFailed", JsVal.of_bool(true))
+            }
+            proc.set_str("sandbox", sb)
+        }
+        var base_opd = sbp_gp(js_pwsh_local_proto(), "onProcessDone")
+        if base_opd.tag() == TAG_FUNC {
+            return sbp_call_4(base_opd, this_arg, proc, stderr_v, prov_rej_v, prov_err)
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SbpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sbp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SbpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+type SbpProxyHandler as JsProxyHandler {
+    pub pad int
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if prop.is_str() && prop.str_key == "pwshPath" {
+            return JsVal.of_str(sbp_get_pwsh_path(target))
+        }
+        if prop.is_str() && prop.str_key == "sandboxMode" {
+            return proxy_get(target.share(), JsKey.str("_sandboxMode"), target)
+        }
+        return proxy_get(target, prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        return proxy_set(target, prop, value, receiver)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return proxy_apply(target, this_arg, args)
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = SbpProxyHandler { pad: .pad }
+        return h
+    }
+}
+
+/// Shared prototype for `SandboxPwshExecutor` (inherits `PwshLocalExecutor`).
+pub fn js_sandbox_pwsh_proto() JsVal {
+    if _sbp_proto_box.len() == 0 {
+        var p = JsVal.of_object_with_proto(js_pwsh_local_proto())
+        var g_mode = register_getter_backing(JsKey.str("_sandboxMode"), 0)
+        p = define_accessor(p, JsKey.str("sandboxMode"), g_mode, -1, false, true)
+        p.set_str("resolve", sbp_mk_cb("resolve", JsVal.of_undefined()))
+        p.set_str("execute", sbp_mk_cb("execute", JsVal.of_undefined()))
+        p.set_str("onProcessDone", sbp_mk_cb("on_process_done", JsVal.of_undefined()))
+        _sbp_proto_box.push(p.move)
+    }
+    return _sbp_proto_box.get(0).share()
+}
+
+/// JS constructor for `SandboxPwshExecutor`.
+pub fn js_sandbox_pwsh_ctor() JsVal {
+    if _sbp_ctor_box.len() == 0 {
+        var ctor = register_js_function(
+            "SandboxPwshExecutor",
+            2,
+            true,
+            js_sandbox_pwsh_proto(),
+            SbpCb { op: "svc_ctor", st: JsVal.of_undefined() },
+        )
+        ctor.set_str("inject", inject_services())
+        ctor.set_str("Config", config_schema())
+        _sbp_ctor_box.push(ctor.move)
+    }
+    return _sbp_ctor_box.get(0).share()
+}
+
+/// Sandbox-consuming PowerShell executor over `ctx.subprocess` + `ctx.sandbox` + `ctx.sandboxPolicy`.
+pub type SandboxPwshExecutor {
+    pub js_val JsVal
+
+    static fn create(ctx Context, config JsVal) SandboxPwshExecutor {
+        var ctx_copy = Context { js_val: ctx.js_val.share(), root_id: ctx.root_id }
+        var base = ShellExecutor.construct_base(ctx_copy).js_val
+        base.set_proto(js_sandbox_pwsh_proto())
+        var decl = sbp_vol_get(config.share(), "pwshPath")
+        var resolved = resolve_pwsh_path(decl.share(), JsVal.of_object(), "win32", JsVal.of_undefined())
+        base.set_str("config", config)
+        base.set_str("_declaredPwshPath", decl)
+        base.set_str("_resolvedPwshPath", JsVal.of_str(resolved))
+        var svc_ctx = sbp_gp(base.share(), "ctx")
+        var sp_svc = sbp_gp(svc_ctx, "sandboxPolicy")
+        base.set_str("_sandboxMode", sbp_gp(sp_svc, "defaultMode"))
+        var facts_box = JsVal.of_object()
+        facts_box.set_str("keys", JsVal.of_array())
+        facts_box.set_str("vals", JsVal.of_array())
+        base.set_str("_factsBox", facts_box)
+        return SandboxPwshExecutor { js_val: create_proxy(base, SbpProxyHandler { pad: 0 }) }
+    }
+
+    static fn ctor_js() JsVal {
+        return js_sandbox_pwsh_ctor()
+    }
+}
