@@ -1,0 +1,222 @@
+// Behavioral trace spec for PLAN-175 (`@deepseek-ai/dsh-goal` core slice).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.proxy_get
+use cordis.index.take_thrown_val
+use dsh_goal.runtime.GOAL_CHANGE_VERSION
+use dsh_goal.runtime.create_goal_error
+use dsh_goal.runtime.goal_id
+use dsh_goal.fold.apply_goal_change
+use dsh_goal.fold.apply_goal_event
+use dsh_goal.fold.decode_goal_change
+use dsh_goal.fold.empty_goal_fold_state
+use dsh_goal.fold.fold_goal
+use dsh_goal.fold.goal_change_ref
+
+const TAG_UNDEF int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn err_obj(e JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(false))
+    var nm = gp(e.share(), "name")
+    if nm.tag() != TAG_UNDEF { out.set_str("name", nm) }
+    var cd = gp(e.share(), "code")
+    if cd.tag() != TAG_UNDEF { out.set_str("code", cd) }
+    var mg = gp(e, "message")
+    if mg.tag() != TAG_UNDEF { out.set_str("message", mg) }
+    return out
+}
+
+fn cap_decode(v JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(true))
+    try {
+        var _r = decode_goal_change(v)
+    } catch m {
+        return err_obj(take_thrown_val(m))
+    }
+    return out
+}
+
+fn cap_apply(st JsVal, ch JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(true))
+    try {
+        apply_goal_change(st, ch)
+    } catch m {
+        return err_obj(take_thrown_val(m))
+    }
+    return out
+}
+
+fn cap_event(st JsVal, ev JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(true))
+    try {
+        apply_goal_event(st, ev)
+    } catch m {
+        return err_obj(take_thrown_val(m))
+    }
+    return out
+}
+
+fn cap_fold(evs JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(true))
+    try {
+        var _r = fold_goal(evs)
+    } catch m {
+        return err_obj(take_thrown_val(m))
+    }
+    return out
+}
+
+fn mk_snap(op Str, id Str, rev int, phase Str, obj Str, max_r int, rnd int, cre int, upd int, reason JsVal) JsVal {
+    var g = JsVal.of_object()
+    g.set_str("id", JsVal.of_str(id))
+    g.set_str("revision", JsVal.of_int(rev))
+    g.set_str("objective", JsVal.of_str(obj))
+    g.set_str("phase", JsVal.of_str(phase))
+    g.set_str("maxGoalRounds", JsVal.of_int(max_r))
+    if reason.tag() != TAG_UNDEF { g.set_str("blockedReason", reason) }
+    var ch = JsVal.of_object()
+    ch.set_str("kind", JsVal.of_str("goal/change"))
+    ch.set_str("version", JsVal.of_int(1))
+    ch.set_str("operation", JsVal.of_str(op))
+    ch.set_str("goal", g)
+    ch.set_str("roundsStarted", JsVal.of_int(rnd))
+    ch.set_str("createdAt", JsVal.of_int(cre))
+    ch.set_str("updatedAt", JsVal.of_int(upd))
+    return ch
+}
+
+fn mk_reason(code Str, msg Str) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("code", JsVal.of_str(code))
+    r.set_str("message", JsVal.of_str(msg))
+    return r
+}
+
+fn main() int {
+    // Case 1
+    var cid1 = "case_1_runtime_and_decode"
+    var err = create_goal_error("not live", "GOAL_AGENT_NOT_LIVE")
+    var f1 = JsVal.of_object()
+    f1.set_str("version", JsVal.of_int(GOAL_CHANGE_VERSION))
+    f1.set_str("id", JsVal.of_str(goal_id("g-1")))
+    f1.set_str("errName", gp(err.share(), "name"))
+    f1.set_str("errCode", gp(err.share(), "code"))
+    f1.set_str("errMsg", gp(err, "message"))
+    emit(cid1, 1, "runtime_vocab", f1)
+
+    var create_ch = mk_snap("create", "g-1", 1, "active", "ship", 3, 0, 100, 100, JsVal.of_undefined())
+    var block_ch = mk_snap("block", "g-1", 2, "blocked", "ship", 3, 0, 100, 110, mk_reason("needs-auth", "sign in"))
+    var foreign = JsVal.of_object(); foreign.set_str("kind", JsVal.of_str("other"))
+    var dec_foreign = decode_goal_change(foreign)
+    var dec_create = decode_goal_change(create_ch.share())
+    var dec_block = decode_goal_change(block_ch)
+    var bad_ver_in = JsVal.of_object(); bad_ver_in.set_str("kind", JsVal.of_str("goal/change")); bad_ver_in.set_str("version", JsVal.of_int(2))
+    var bad_kebab_in = mk_snap("block", "g-1", 2, "blocked", "ship", 3, 0, 100, 110, mk_reason("BadCode", "x"))
+    var bad_time_in = mk_snap("create", "g-1", 1, "active", "ship", 3, 0, 100, 99, JsVal.of_undefined())
+    var bad_keys_in = create_ch; bad_keys_in.set_str("extra", JsVal.of_int(1))
+
+    var f2 = JsVal.of_object()
+    f2.set_str("foreignUndef", JsVal.of_bool(dec_foreign.tag() == TAG_UNDEF))
+    f2.set_str("createRef", goal_change_ref(dec_create))
+    f2.set_str("blockRef", goal_change_ref(dec_block))
+    f2.set_str("badVer", cap_decode(bad_ver_in))
+    f2.set_str("badKebab", cap_decode(bad_kebab_in))
+    f2.set_str("badTime", cap_decode(bad_time_in))
+    f2.set_str("badKeys", cap_decode(bad_keys_in))
+    emit(cid1, 2, "decode_goal_change", f2)
+    print("CASE_PASS|" + cid1)
+
+    // Case 2
+    var cid2 = "case_2_transitions_and_rounds"
+    var st = empty_goal_fold_state()
+    apply_goal_change(st.share(), decode_goal_change(mk_snap("create", "g-1", 1, "active", "ship", 2, 0, 100, 100, JsVal.of_undefined())))
+    apply_goal_change(st.share(), decode_goal_change(mk_snap("edit", "g-1", 2, "active", "ship v2", 2, 0, 100, 105, JsVal.of_undefined())))
+    apply_goal_change(st.share(), decode_goal_change(mk_snap("pause", "g-1", 3, "paused", "ship v2", 2, 0, 100, 110, JsVal.of_undefined())))
+    apply_goal_change(st.share(), decode_goal_change(mk_snap("resume", "g-1", 4, "active", "ship v2", 2, 0, 100, 115, JsVal.of_undefined())))
+    var bad_edit = cap_apply(st.share(), decode_goal_change(mk_snap("edit", "g-1", 5, "paused", "ship v2", 2, 0, 100, 120, JsVal.of_undefined())))
+    var bad_pause_def = cap_apply(st.share(), decode_goal_change(mk_snap("pause", "g-1", 5, "paused", "changed", 2, 0, 100, 120, JsVal.of_undefined())))
+    var sg = gp(st.share(), "goal")
+    var g2a = JsVal.of_object()
+    g2a.set_str("rev", gp(sg.share(), "revision"))
+    g2a.set_str("phase", gp(sg.share(), "phase"))
+    g2a.set_str("objective", gp(sg, "objective"))
+    g2a.set_str("badEdit", bad_edit)
+    g2a.set_str("badPauseDef", bad_pause_def)
+    emit(cid2, 1, "snapshot_transitions", g2a)
+
+    var s_ok = JsVal.of_object()
+    s_ok.set_str("kind", JsVal.of_str("goal")); s_ok.set_str("goalId", JsVal.of_str("g-1"))
+    s_ok.set_str("revision", JsVal.of_int(4)); s_ok.set_str("round", JsVal.of_int(1))
+    var d_ok = JsVal.of_object(); d_ok.set_str("source", s_ok)
+    var ev_ok = JsVal.of_object(); ev_ok.set_str("type", JsVal.of_str("user/message")); ev_ok.set_str("seq", JsVal.of_int(10)); ev_ok.set_str("time", JsVal.of_int(120)); ev_ok.set_str("data", d_ok)
+    apply_goal_event(st.share(), ev_ok)
+
+    var s_bad = JsVal.of_object()
+    s_bad.set_str("kind", JsVal.of_str("goal")); s_bad.set_str("goalId", JsVal.of_str("g-1"))
+    s_bad.set_str("revision", JsVal.of_int(4)); s_bad.set_str("round", JsVal.of_int(3))
+    var d_bad = JsVal.of_object(); d_bad.set_str("source", s_bad)
+    var ev_bad = JsVal.of_object(); ev_bad.set_str("type", JsVal.of_str("user/message")); ev_bad.set_str("seq", JsVal.of_int(11)); ev_bad.set_str("time", JsVal.of_int(121)); ev_bad.set_str("data", d_bad)
+    var bad_rnd = cap_event(st.share(), ev_bad)
+
+    var g2b = JsVal.of_object()
+    g2b.set_str("roundsStarted", gp(st, "roundsStarted"))
+    g2b.set_str("badRound", bad_rnd)
+    emit(cid2, 2, "admitted_rounds", g2b)
+    print("CASE_PASS|" + cid2)
+
+    // Case 3
+    var cid3 = "case_3_clear_reuse_and_fold"
+    var ev1 = JsVal.of_object(); ev1.set_str("type", JsVal.of_str("goal/change")); ev1.set_str("seq", JsVal.of_int(1)); ev1.set_str("time", JsVal.of_int(100))
+    ev1.set_str("data", mk_snap("create", "g-1", 1, "active", "first", 2, 0, 100, 100, JsVal.of_undefined()))
+    var u_src = JsVal.of_object(); u_src.set_str("kind", JsVal.of_str("user"))
+    var u_dat = JsVal.of_object(); u_dat.set_str("source", u_src)
+    var ev2 = JsVal.of_object(); ev2.set_str("type", JsVal.of_str("user/message")); ev2.set_str("seq", JsVal.of_int(2)); ev2.set_str("time", JsVal.of_int(101)); ev2.set_str("data", u_dat)
+    var ev3 = JsVal.of_object(); ev3.set_str("type", JsVal.of_str("goal/change")); ev3.set_str("seq", JsVal.of_int(3)); ev3.set_str("time", JsVal.of_int(110))
+    ev3.set_str("data", mk_snap("complete", "g-1", 2, "complete", "first", 2, 0, 100, 110, JsVal.of_undefined()))
+    var evs1 = JsVal.of_array(); evs1.arr_push(ev1.share()); evs1.arr_push(ev2.share()); evs1.arr_push(ev3.share())
+    var folded1 = fold_goal(evs1)
+    var g3a = JsVal.of_object()
+    g3a.set_str("folded1", folded1)
+    emit(cid3, 1, "fold_complete", g3a)
+
+    var clr_ref = JsVal.of_object(); clr_ref.set_str("id", JsVal.of_str("g-1")); clr_ref.set_str("revision", JsVal.of_int(3))
+    var clr_dat = JsVal.of_object(); clr_dat.set_str("kind", JsVal.of_str("goal/change")); clr_dat.set_str("version", JsVal.of_int(1)); clr_dat.set_str("operation", JsVal.of_str("clear")); clr_dat.set_str("cleared", clr_ref); clr_dat.set_str("clearedAt", JsVal.of_int(120))
+    var ev4 = JsVal.of_object(); ev4.set_str("type", JsVal.of_str("goal/change")); ev4.set_str("seq", JsVal.of_int(4)); ev4.set_str("time", JsVal.of_int(120)); ev4.set_str("data", clr_dat)
+    var evs2 = JsVal.of_array(); evs2.arr_push(ev1.share()); evs2.arr_push(ev2.share()); evs2.arr_push(ev3.share()); evs2.arr_push(ev4.share())
+    var folded2 = fold_goal(evs2)
+
+    var ev5 = JsVal.of_object(); ev5.set_str("type", JsVal.of_str("goal/change")); ev5.set_str("seq", JsVal.of_int(5)); ev5.set_str("time", JsVal.of_int(130))
+    ev5.set_str("data", mk_snap("create", "g-1", 1, "active", "dup", 2, 0, 130, 130, JsVal.of_undefined()))
+    var evs3 = JsVal.of_array(); evs3.arr_push(ev1); evs3.arr_push(ev2); evs3.arr_push(ev3); evs3.arr_push(ev4); evs3.arr_push(ev5)
+    var reuse_err = cap_fold(evs3)
+
+    var g3b = JsVal.of_object()
+    g3b.set_str("hasGoal", JsVal.of_bool(gp(folded2.share(), "goal").tag() != TAG_UNDEF))
+    g3b.set_str("roundsStarted", gp(folded2.share(), "roundsStarted"))
+    g3b.set_str("lastRef", gp(folded2, "lastRef"))
+    g3b.set_str("reuseErr", reuse_err)
+    emit(cid3, 2, "clear_and_id_reuse_rejected", g3b)
+    print("CASE_PASS|" + cid3)
+    print("ALL_SPEC_PASS|3")
+    return 0
+}

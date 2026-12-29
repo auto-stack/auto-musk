@@ -1,0 +1,609 @@
+// Pure Auto `@deepseek-ai/dsh-goal/fold` mirrored from
+// `packages/goal/goal/src/fold.ts`
+// (blob 6396c7f75b50348f97c9aefd1ce1cad3696b6f8f) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+use runtime.GOAL_CHANGE_VERSION
+use runtime.goal_id
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+fn fd_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn fd_is_record(v JsVal) bool {
+    return v.tag() == TAG_OBJECT
+}
+
+fn fd_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn fd_is_js_ws(cp int) bool {
+    if cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20 {
+        return true
+    }
+    if cp == 0xA0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF {
+        return true
+    }
+    return cp >= 0x2000 && cp <= 0x200A
+}
+
+fn fd_trim_str(s Str) Str {
+    var n = s.len()
+    var lo = 0
+    while lo < n && fd_is_js_ws(s.char_at(lo).to_codepoint()) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && fd_is_js_ws(s.char_at(hi - 1).to_codepoint()) {
+        hi = hi - 1
+    }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn fd_is_lower_str(a Str, b Str) bool {
+    var na = a.len()
+    var nb = b.len()
+    var m = na
+    if nb < m { m = nb }
+    var i = 0
+    while i < m {
+        var ca = a.char_at(i).to_codepoint()
+        var cb = b.char_at(i).to_codepoint()
+        if ca < cb { return true }
+        if ca > cb { return false }
+        i = i + 1
+    }
+    return na < nb
+}
+
+fn fd_sorted_keys_csv(obj JsVal) Str {
+    var keys = obj.own_enumerable_string_keys()
+    var n = keys.len()
+    var sorted = List<Str>.new()
+    var i = 0
+    while i < n {
+        sorted.push(keys.get(i).clone())
+        i = i + 1
+    }
+    // Insertion sort (small objects, <= 8 keys)
+    var j = 1
+    while j < n {
+        var cur = sorted.get(j).clone()
+        var k = j - 1
+        var next = List<Str>.new()
+        var inserted = false
+        var idx = 0
+        while idx < j {
+            var item = sorted.get(idx).clone()
+            if !inserted && fd_is_lower_str(cur.clone(), item.clone()) {
+                next.push(cur.clone())
+                inserted = true
+            }
+            next.push(item.move)
+            idx = idx + 1
+        }
+        if !inserted {
+            next.push(cur.move)
+        }
+        var rest = j + 1
+        while rest < n {
+            next.push(sorted.get(rest).clone())
+            rest = rest + 1
+        }
+        sorted = next
+        var _uk = k
+        j = j + 1
+    }
+    var out = ""
+    var oi = 0
+    while oi < sorted.len() {
+        if oi > 0 { out = out + "," }
+        out = out + sorted.get(oi).clone()
+        oi = oi + 1
+    }
+    return out
+}
+
+fn fd_safe_int_val(v JsVal) JsVal {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v
+    }
+    if t == TAG_NEG_ZERO {
+        return JsVal.of_int(0)
+    }
+    if t == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv >= -MAX_SAFE_INT_F64 && fv <= MAX_SAFE_INT_F64 {
+            var iv64 = fv.to(i64)
+            if iv64.to(f64) == fv {
+                return v
+            }
+        }
+    }
+    return JsVal.of_undefined()
+}
+
+fn fd_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_NEG_ZERO { return 0.0d }
+    return v.as_f64()
+}
+
+fn fd_positive_integer(v JsVal, field Str) JsVal {
+    var ok = fd_safe_int_val(v)
+    if ok.tag() == TAG_UNDEF || fd_num_f64(ok.share()) < 1.0d {
+        throw_plain_error("Error", "goal change " + field + " must be a positive safe integer")
+    }
+    return ok
+}
+
+fn fd_non_negative_integer(v JsVal, field Str) JsVal {
+    var ok = fd_safe_int_val(v)
+    if ok.tag() == TAG_UNDEF || fd_num_f64(ok.share()) < 0.0d {
+        throw_plain_error("Error", "goal change " + field + " must be a non-negative safe integer")
+    }
+    return ok
+}
+
+fn fd_is_lower_kebab_case(s Str) bool {
+    var n = s.len()
+    if n == 0 { return false }
+    var c0 = s.char_at(0).to_codepoint()
+    if c0 < 97 || c0 > 122 { return false }
+    var i = 1
+    var prev_dash = false
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 45 {
+            if prev_dash { return false }
+            prev_dash = true
+        } else if (cp >= 97 && cp <= 122) || (cp >= 48 && cp <= 57) {
+            prev_dash = false
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    return !prev_dash
+}
+
+fn fd_is_phase(p Str) bool {
+    return p == "active" || p == "paused" || p == "blocked" || p == "complete"
+}
+
+fn fd_is_snapshot_op(op Str) bool {
+    return op == "create" || op == "edit" || op == "pause" || op == "resume" || op == "complete" || op == "block"
+}
+
+fn fd_set_has(arr JsVal, id Str) bool {
+    var i = 0
+    while i < arr.arr_len() {
+        var it = arr.arr_get(i)
+        if it.tag() == TAG_STR && it.as_str() == id {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn fd_set_add(arr JsVal, id Str) void {
+    if !fd_set_has(arr.share(), id.clone()) {
+        arr.arr_push(JsVal.of_str(id))
+    }
+}
+
+fn fd_num_str(v JsVal) Str {
+    if v.tag() == TAG_INT { return v.as_int().to(Str) }
+    if v.tag() == TAG_NEG_ZERO { return "0" }
+    if v.tag() == TAG_FLOAT {
+        var fv = v.as_f64()
+        var iv = fv.to(i64)
+        if iv.to(f64) == fv { return iv.to(Str) }
+        return fv.to(Str)
+    }
+    return "undefined"
+}
+
+fn fd_decode_block_reason(v JsVal) JsVal {
+    if !fd_is_record(v.share()) || fd_sorted_keys_csv(v.share()) != "code,message" {
+        throw_plain_error("Error", "goal change goal.blockedReason must have exactly code and message fields")
+    }
+    var code_v = fd_gp(v.share(), "code")
+    if code_v.tag() != TAG_STR || !fd_is_lower_kebab_case(code_v.as_str()) {
+        throw_plain_error("Error", "goal change goal.blockedReason.code must be lower-kebab-case")
+    }
+    var msg_v = fd_gp(v, "message")
+    if msg_v.tag() != TAG_STR {
+        throw_plain_error("Error", "goal change goal.blockedReason.message must be non-empty and normalized")
+    }
+    var msg = msg_v.as_str()
+    var trimmed = fd_trim_str(msg.clone())
+    if trimmed.len() == 0 || msg != trimmed {
+        throw_plain_error("Error", "goal change goal.blockedReason.message must be non-empty and normalized")
+    }
+    var out = JsVal.of_object()
+    out.set_str("code", code_v)
+    out.set_str("message", JsVal.of_str(msg))
+    return out
+}
+
+fn fd_decode_snapshot(v JsVal) JsVal {
+    if !fd_is_record(v.share()) {
+        throw_plain_error("Error", "goal change goal must be a record")
+    }
+    var id_v = fd_gp(v.share(), "id")
+    if id_v.tag() != TAG_STR || id_v.as_str().len() == 0 {
+        throw_plain_error("Error", "goal change goal.id must be a non-empty string")
+    }
+    var obj_v = fd_gp(v.share(), "objective")
+    if obj_v.tag() != TAG_STR {
+        throw_plain_error("Error", "goal change goal.objective must be non-empty and normalized")
+    }
+    var obj_s = obj_v.as_str()
+    var obj_t = fd_trim_str(obj_s.clone())
+    if obj_t.len() == 0 || obj_s != obj_t {
+        throw_plain_error("Error", "goal change goal.objective must be non-empty and normalized")
+    }
+    var phase_v = fd_gp(v.share(), "phase")
+    if phase_v.tag() != TAG_STR || !fd_is_phase(phase_v.as_str()) {
+        throw_plain_error("Error", "goal change goal.phase is invalid")
+    }
+    var phase = phase_v.as_str()
+    var expected = "id,maxGoalRounds,objective,phase,revision"
+    if phase == "blocked" {
+        expected = "blockedReason,id,maxGoalRounds,objective,phase,revision"
+    }
+    if fd_sorted_keys_csv(v.share()) != expected {
+        throw_plain_error("Error", "goal change goal for phase " + phase + " must have exactly " + expected + " fields")
+    }
+    var out = JsVal.of_object()
+    out.set_str("id", JsVal.of_str(goal_id(id_v.as_str())))
+    out.set_str("revision", fd_positive_integer(fd_gp(v.share(), "revision"), "goal.revision"))
+    out.set_str("objective", JsVal.of_str(obj_s))
+    out.set_str("phase", JsVal.of_str(phase.clone()))
+    out.set_str("maxGoalRounds", fd_positive_integer(fd_gp(v.share(), "maxGoalRounds"), "goal.maxGoalRounds"))
+    if phase == "blocked" {
+        out.set_str("blockedReason", fd_decode_block_reason(fd_gp(v, "blockedReason")))
+    }
+    return out
+}
+
+fn fd_decode_ref(v JsVal) JsVal {
+    if !fd_is_record(v.share()) || fd_sorted_keys_csv(v.share()) != "id,revision" {
+        throw_plain_error("Error", "goal clear tombstone must have exactly id and revision fields")
+    }
+    var id_v = fd_gp(v.share(), "id")
+    if id_v.tag() != TAG_STR || id_v.as_str().len() == 0 {
+        throw_plain_error("Error", "goal clear tombstone id must be a non-empty string")
+    }
+    var out = JsVal.of_object()
+    out.set_str("id", JsVal.of_str(goal_id(id_v.as_str())))
+    out.set_str("revision", fd_positive_integer(fd_gp(v, "revision"), "cleared.revision"))
+    return out
+}
+
+/// Build an empty mutable replay accumulator (`emptyGoalFoldState`).
+pub fn empty_goal_fold_state() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("goal", JsVal.of_undefined())
+    st.set_str("roundsStarted", JsVal.of_int(0))
+    st.set_str("createdAt", JsVal.of_undefined())
+    st.set_str("updatedAt", JsVal.of_undefined())
+    st.set_str("lastRef", JsVal.of_undefined())
+    st.set_str("seenGoalIds", JsVal.of_array())
+    return st
+}
+
+/// Decode a value that declares itself as a goal change (`decodeGoalChange`).
+pub fn decode_goal_change(v JsVal) JsVal {
+    if !fd_is_record(v.share()) {
+        return JsVal.of_undefined()
+    }
+    var kind_v = fd_gp(v.share(), "kind")
+    if kind_v.tag() != TAG_STR || kind_v.as_str() != "goal/change" {
+        return JsVal.of_undefined()
+    }
+    var ver_v = fd_gp(v.share(), "version")
+    var ver_ok = ver_v.tag() == TAG_INT && ver_v.as_int() == GOAL_CHANGE_VERSION
+    if !ver_ok && ver_v.tag() == TAG_FLOAT && ver_v.as_f64() == GOAL_CHANGE_VERSION.to(f64) {
+        ver_ok = true
+    }
+    if !ver_ok {
+        throw_plain_error("Error", "unsupported goal change version " + fd_num_str(ver_v))
+    }
+    var op_v = fd_gp(v.share(), "operation")
+    if op_v.tag() == TAG_STR && op_v.as_str() == "clear" {
+        var allowed_c = "cleared,clearedAt,kind,operation,version"
+        if fd_sorted_keys_csv(v.share()) != allowed_c {
+            throw_plain_error("Error", "goal clear change must have exactly " + allowed_c + " fields")
+        }
+        var out_c = JsVal.of_object()
+        out_c.set_str("kind", JsVal.of_str("goal/change"))
+        out_c.set_str("version", JsVal.of_int(GOAL_CHANGE_VERSION))
+        out_c.set_str("operation", JsVal.of_str("clear"))
+        out_c.set_str("cleared", fd_decode_ref(fd_gp(v.share(), "cleared")))
+        out_c.set_str("clearedAt", fd_non_negative_integer(fd_gp(v, "clearedAt"), "clearedAt"))
+        return out_c
+    }
+    if op_v.tag() != TAG_STR || !fd_is_snapshot_op(op_v.as_str()) {
+        throw_plain_error("Error", "goal change operation is invalid")
+    }
+    var allowed_s = "createdAt,goal,kind,operation,roundsStarted,updatedAt,version"
+    if fd_sorted_keys_csv(v.share()) != allowed_s {
+        throw_plain_error("Error", "goal snapshot change must have exactly " + allowed_s + " fields")
+    }
+    var created_at = fd_non_negative_integer(fd_gp(v.share(), "createdAt"), "createdAt")
+    var updated_at = fd_non_negative_integer(fd_gp(v.share(), "updatedAt"), "updatedAt")
+    if fd_num_f64(updated_at.share()) < fd_num_f64(created_at.share()) {
+        throw_plain_error("Error", "goal change updatedAt cannot precede createdAt")
+    }
+    var out_s = JsVal.of_object()
+    out_s.set_str("kind", JsVal.of_str("goal/change"))
+    out_s.set_str("version", JsVal.of_int(GOAL_CHANGE_VERSION))
+    out_s.set_str("operation", op_v)
+    out_s.set_str("goal", fd_decode_snapshot(fd_gp(v.share(), "goal")))
+    out_s.set_str("roundsStarted", fd_non_negative_integer(fd_gp(v, "roundsStarted"), "roundsStarted"))
+    out_s.set_str("createdAt", created_at)
+    out_s.set_str("updatedAt", updated_at)
+    return out_s
+}
+
+/// Return the revision identity carried by a snapshot or tombstone (`goalChangeRef`).
+pub fn goal_change_ref(change JsVal) JsVal {
+    var op = fd_gp(change.share(), "operation").as_str()
+    if op == "clear" {
+        return fd_gp(change, "cleared")
+    }
+    var g = fd_gp(change, "goal")
+    var r = JsVal.of_object()
+    r.set_str("id", fd_gp(g.share(), "id"))
+    r.set_str("revision", fd_gp(g, "revision"))
+    return r
+}
+
+fn fd_goal_source(source JsVal) JsVal {
+    if !fd_is_record(source.share()) {
+        return JsVal.of_undefined()
+    }
+    var kv = fd_gp(source.share(), "kind")
+    if kv.tag() != TAG_STR || kv.as_str() != "goal" {
+        return JsVal.of_undefined()
+    }
+    var gid = fd_gp(source.share(), "goalId")
+    var rev = fd_safe_int_val(fd_gp(source.share(), "revision"))
+    var rnd = fd_safe_int_val(fd_gp(source.share(), "round"))
+    if gid.tag() != TAG_STR || gid.as_str().len() == 0 || rev.tag() == TAG_UNDEF || fd_num_f64(rev) < 1.0d || rnd.tag() == TAG_UNDEF || fd_num_f64(rnd) < 1.0d {
+        throw_plain_error("Error", "goal message source is invalid")
+    }
+    return source
+}
+
+fn fd_require_same_def(current JsVal, next JsVal, op Str) void {
+    var co = fd_gp(current.share(), "objective").as_str()
+    var no = fd_gp(next.share(), "objective").as_str()
+    var cm = fd_num_f64(fd_gp(current, "maxGoalRounds"))
+    var nm = fd_num_f64(fd_gp(next, "maxGoalRounds"))
+    if no != co || nm != cm {
+        throw_plain_error("Error", "goal " + op + " cannot change objective or maxGoalRounds")
+    }
+}
+
+fn fd_require_next_rev(current JsVal, next JsVal, op Str) void {
+    var cid = fd_gp(current.share(), "id").as_str()
+    var nid = fd_gp(next.share(), "id").as_str()
+    var crev = fd_num_f64(fd_gp(current, "revision"))
+    var nrev = fd_num_f64(fd_gp(next, "revision"))
+    if nid != cid || nrev != crev + 1.0d {
+        throw_plain_error("Error", "goal " + op + " must advance the current goal by one revision")
+    }
+}
+
+fn fd_same_blocked_reason(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == TAG_UNDEF && tb == TAG_UNDEF { return true }
+    if ta != TAG_OBJECT || tb != TAG_OBJECT { return false }
+    return fd_gp(a.share(), "code").as_str() == fd_gp(b.share(), "code").as_str() && fd_gp(a, "message").as_str() == fd_gp(b, "message").as_str()
+}
+
+fn fd_validate_snapshot_transition(state JsVal, change JsVal, current JsVal) void {
+    var op = fd_gp(change.share(), "operation").as_str()
+    var next = fd_gp(change.share(), "goal")
+    fd_require_next_rev(current.share(), next.share(), op.clone())
+    var st_upd = fd_gp(state.share(), "updatedAt")
+    if st_upd.tag() == TAG_UNDEF {
+        throw_plain_error("Error", "current goal fold lacks updatedAt")
+    }
+    var st_cre = fd_gp(state.share(), "createdAt")
+    var st_rnd = fd_num_f64(fd_gp(state, "roundsStarted"))
+    var ch_cre = fd_num_f64(fd_gp(change.share(), "createdAt"))
+    var ch_upd = fd_num_f64(fd_gp(change.share(), "updatedAt"))
+    var ch_rnd = fd_num_f64(fd_gp(change, "roundsStarted"))
+    if ch_cre != fd_num_f64(st_cre) || ch_upd < fd_num_f64(st_upd) || ch_rnd != st_rnd {
+        throw_plain_error("Error", "goal " + op + " does not preserve the current counters and timestamps")
+    }
+    var cur_ph = fd_gp(current.share(), "phase").as_str()
+    var nxt_ph = fd_gp(next.share(), "phase").as_str()
+    if op == "edit" {
+        if nxt_ph != cur_ph || !fd_same_blocked_reason(fd_gp(next, "blockedReason"), fd_gp(current, "blockedReason")) {
+            throw_plain_error("Error", "goal edit cannot change phase or blocked reason")
+        }
+        return
+    }
+    if op == "pause" {
+        fd_require_same_def(current, next, op)
+        if cur_ph != "active" || nxt_ph != "paused" {
+            throw_plain_error("Error", "goal pause has an invalid phase transition")
+        }
+        return
+    }
+    if op == "resume" {
+        fd_require_same_def(current, next.share(), op)
+        var resumable = cur_ph == "active" || cur_ph == "paused" || cur_ph == "blocked"
+        var max_r = fd_num_f64(fd_gp(next, "maxGoalRounds"))
+        if !resumable || nxt_ph != "active" || st_rnd >= max_r {
+            throw_plain_error("Error", "goal resume has an invalid phase transition or exhausted round budget")
+        }
+        return
+    }
+    if op == "complete" {
+        fd_require_same_def(current, next, op)
+        if cur_ph == "complete" || nxt_ph != "complete" {
+            throw_plain_error("Error", "goal complete has an invalid phase transition")
+        }
+        return
+    }
+    if op == "block" {
+        fd_require_same_def(current, next, op)
+        if cur_ph != "active" || nxt_ph != "blocked" {
+            throw_plain_error("Error", "goal block has an invalid phase transition")
+        }
+        return
+    }
+    if op == "create" {
+        throw_plain_error("Error", "goal create cannot be validated as a current-goal transition")
+    }
+    throw_plain_error("Error", "unknown goal snapshot operation")
+}
+
+/// Validate and apply one decoded change to a mutable accumulator (`applyGoalChange`).
+pub fn apply_goal_change(state JsVal, change JsVal) void {
+    var ref_v = goal_change_ref(change.share())
+    var op = fd_gp(change.share(), "operation").as_str()
+    if op == "clear" {
+        var current = fd_gp(state.share(), "goal")
+        if current.tag() == TAG_UNDEF {
+            throw_plain_error("Error", "goal clear requires a current goal")
+        }
+        fd_require_next_rev(current, fd_gp(change.share(), "cleared"), op)
+        var st_upd = fd_gp(state.share(), "updatedAt")
+        if st_upd.tag() == TAG_UNDEF {
+            throw_plain_error("Error", "current goal fold lacks updatedAt")
+        }
+        if fd_num_f64(fd_gp(change, "clearedAt")) < fd_num_f64(st_upd) {
+            throw_plain_error("Error", "goal clear timestamp cannot precede the current goal update")
+        }
+        state.set_str("goal", JsVal.of_undefined())
+        state.set_str("roundsStarted", JsVal.of_int(0))
+        state.set_str("createdAt", JsVal.of_undefined())
+        state.set_str("updatedAt", JsVal.of_undefined())
+        state.set_str("lastRef", ref_v)
+        return
+    }
+    var g = fd_gp(change.share(), "goal")
+    if op == "create" {
+        var cur = fd_gp(state.share(), "goal")
+        var bad_cur = cur.tag() != TAG_UNDEF && fd_gp(cur, "phase").as_str() != "complete"
+        var gid = fd_gp(g.share(), "id").as_str()
+        var seen = fd_gp(state.share(), "seenGoalIds")
+        if fd_num_f64(fd_gp(g.share(), "revision")) != 1.0d || fd_gp(g.share(), "phase").as_str() != "active" || fd_num_f64(fd_gp(change.share(), "roundsStarted")) != 0.0d || bad_cur || fd_set_has(seen.share(), gid.clone()) {
+            throw_plain_error("Error", "goal create requires a fresh active revision-one goal with zero rounds")
+        }
+        fd_set_add(seen, gid)
+    } else {
+        var cur2 = fd_gp(state.share(), "goal")
+        if cur2.tag() == TAG_UNDEF {
+            throw_plain_error("Error", "goal " + op + " requires a current goal")
+        }
+        fd_validate_snapshot_transition(state.share(), change.share(), cur2)
+    }
+    state.set_str("goal", g)
+    state.set_str("roundsStarted", fd_gp(change.share(), "roundsStarted"))
+    state.set_str("createdAt", fd_gp(change.share(), "createdAt"))
+    state.set_str("updatedAt", fd_gp(change, "updatedAt"))
+    state.set_str("lastRef", ref_v)
+}
+
+/// Apply one session event to the strict durable goal fold (`applyGoalEvent`).
+pub fn apply_goal_event(state JsVal, event JsVal) void {
+    var ev_type = fd_gp(event.share(), "type").as_str()
+    if ev_type == "goal/change" {
+        var change = decode_goal_change(fd_gp(event.share(), "data"))
+        if change.tag() == TAG_UNDEF {
+            throw_plain_error("Error", "goal change at session event " + fd_num_str(fd_gp(event, "seq")) + " has an invalid kind")
+        }
+        apply_goal_change(state, change)
+        return
+    }
+    if ev_type == "user/message" {
+        var src = fd_goal_source(fd_gp(fd_gp(event.share(), "data"), "source"))
+        if src.tag() == TAG_UNDEF {
+            return
+        }
+        var current = fd_gp(state.share(), "goal")
+        if current.tag() == TAG_UNDEF {
+            throw_plain_error("Error", "goal round at session event " + fd_num_str(fd_gp(event, "seq")) + " is not the next admitted round of the active goal")
+        }
+        var ph = fd_gp(current.share(), "phase").as_str()
+        var gid = fd_gp(current.share(), "id").as_str()
+        var rev = fd_num_f64(fd_gp(current.share(), "revision"))
+        var max_r = fd_num_f64(fd_gp(current, "maxGoalRounds"))
+        var rnd = fd_num_f64(fd_gp(src.share(), "round"))
+        var cur_rnd = fd_num_f64(fd_gp(state.share(), "roundsStarted"))
+        if ph != "active" || fd_gp(src.share(), "goalId").as_str() != gid || fd_num_f64(fd_gp(src, "revision")) != rev || rnd != cur_rnd + 1.0d || rnd > max_r {
+            throw_plain_error("Error", "goal round at session event " + fd_num_str(fd_gp(event, "seq")) + " is not the next admitted round of the active goal")
+        }
+        state.set_str("roundsStarted", fd_gp(src, "round"))
+    }
+}
+
+fn fd_shallow_copy(obj JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = obj.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), fd_gp(obj.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+/// Fold current goal state from a contiguous session event log (`foldGoal`).
+pub fn fold_goal(events JsVal) JsVal {
+    var state = empty_goal_fold_state()
+    if fd_is_arr(events.share()) {
+        var i = 0
+        while i < events.arr_len() {
+            apply_goal_event(state.share(), events.arr_get(i))
+            i = i + 1
+        }
+    }
+    var out = JsVal.of_object()
+    var g = fd_gp(state.share(), "goal")
+    if g.tag() != TAG_UNDEF {
+        out.set_str("goal", fd_shallow_copy(g))
+    }
+    out.set_str("roundsStarted", fd_gp(state.share(), "roundsStarted"))
+    var ca = fd_gp(state.share(), "createdAt")
+    if ca.tag() != TAG_UNDEF { out.set_str("createdAt", ca) }
+    var ua = fd_gp(state.share(), "updatedAt")
+    if ua.tag() != TAG_UNDEF { out.set_str("updatedAt", ua) }
+    var lr = fd_gp(state, "lastRef")
+    if lr.tag() != TAG_UNDEF { out.set_str("lastRef", fd_shallow_copy(lr)) }
+    return out
+}
