@@ -1,6 +1,6 @@
 # PLAN-208 · `@deepseek-ai/dsh-client-store` 客户端快照存储引擎（**整包闭合 2/2**）
 
-> 状态：实施中（2026-12-29） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 状态：已完成并归档（2026-12-29） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 > 上游包：`@deepseek-ai/dsh-client-store`（全量 2 份源文件；`scc_deferred_sources = []`，解锁 `api/job-controller`、`api/workspace-controller`、`api/terminal-controller`、`api/session-controller`）
 > 号段约定：Desktop 直连关键路径 `PLAN-201+`（与并行 `PLAN-172~199` 物理隔离）
 
