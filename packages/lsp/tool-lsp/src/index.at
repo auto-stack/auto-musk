@@ -1,0 +1,453 @@
+// Pure Auto `@deepseek-ai/dsh-tool-lsp` mirrored from
+// `packages/lsp/tool-lsp/src/index.ts`
+// (blob 3a3314a44e97ff08bcecce405d6020c4f11c2048) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Namespace plugin (named exports only, no default export).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.throw_plain_error
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use dsh_timeout.index.MAX_TIMER_DELAY_F64
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+use dsh_lsp.index.create_lsp_error
+use dsh_tools.index.define_tool
+use util_values.index.assert_never
+
+pub use render.DEFAULT_MAX_LOCATIONS
+pub use render.DEFAULT_MAX_RESULT_CHARS
+pub use render.format_hover
+pub use render.format_locations
+pub use render.lsp_operations
+pub use render.parse_lsp_args
+pub use render.present_lsp_call
+pub use render.render_uri
+
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+/// Cordis plugin name (`name = 'tool-lsp'`).
+pub const name Str = "tool-lsp"
+
+/// Services required by this plugin (`inject`).
+pub fn inject_services() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("tools"))
+    out.arr_push(JsVal.of_str("lsp"))
+    out.arr_push(JsVal.of_str("systemPrompt"))
+    out.arr_push(JsVal.of_str("workingDirectory"))
+    return out
+}
+
+/// Default tool-call timeout budget (ms) (`DEFAULT_LSP_TOOL_TIMEOUT_MS`).
+pub const DEFAULT_LSP_TOOL_TIMEOUT_MS int = 60000
+
+/// Stable system-prompt guidance (`LSP_PROMPT_TEXT`).
+pub const LSP_PROMPT_TEXT Str = "Use search/read for ordinary navigation. Use lsp when textual matches are ambiguous or before a change requires precise definitions, implementations, or references. Positions are one-based line and character (UTF-16) at the cursor; an off-symbol position may return no results. findReferences always includes the declaration."
+
+/// Plugin config type marker (`Config`).
+pub type Config {
+    pub raw JsVal
+}
+
+/// Runtime configuration schema (`Config`).
+pub fn config_schema() JsVal {
+    var dict = JsVal.of_object()
+    dict.set_str("maxLocations", schema_number().default_val(JsVal.of_int(DEFAULT_MAX_LOCATIONS)).raw)
+    dict.set_str("maxResultChars", schema_number().default_val(JsVal.of_int(DEFAULT_MAX_RESULT_CHARS)).raw)
+    dict.set_str("timeoutMs", schema_number().max(JsVal.of_int(MAX_TIMER_DELAY_MS)).default_val(JsVal.of_int(DEFAULT_LSP_TOOL_TIMEOUT_MS)).raw)
+    return schema_object(dict).raw
+}
+
+fn tl_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tl_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn tl_call1(func JsVal, this_v JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_v, a)
+}
+
+fn tl_call2(func JsVal, this_v JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_v, a)
+}
+
+fn tl_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), ToolLspCb { op: op, st: st })
+}
+
+fn tl_pos_int(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        var iv = v.as_int()
+        if iv >= 1 {
+            return iv
+        }
+        return -1
+    }
+    if t == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv >= 1.0d && fv <= MAX_TIMER_DELAY_F64 {
+            var iv2 = fv.to(int)
+            if iv2.to(f64) == fv {
+                return iv2
+            }
+        }
+        return -1
+    }
+    return -1
+}
+
+fn tl_assert_timer(field_name Str, v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        var iv = v.as_int()
+        if iv >= 1 && iv <= MAX_TIMER_DELAY_MS {
+            return iv
+        }
+    } else if t == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv >= 1.0d && fv <= MAX_SAFE_INT_F64 {
+            var iv64 = fv.to(i64)
+            if iv64.to(f64) == fv && fv <= MAX_TIMER_DELAY_F64 {
+                return iv64.to(int)
+            }
+        }
+    }
+    throw_plain_error("Error", "tool-lsp: " + field_name + " must be a positive integer no greater than " + MAX_TIMER_DELAY_MS.to(Str))
+    return 0
+}
+
+fn tl_pos_obj(p JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("line", tl_gp(p.share(), "line"))
+    out.set_str("character", tl_gp(p, "character"))
+    return out
+}
+
+fn tl_range_obj(r JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("start", tl_pos_obj(tl_gp(r.share(), "start")))
+    out.set_str("end", tl_pos_obj(tl_gp(r, "end")))
+    return out
+}
+
+fn tl_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "render" {
+        var value = tl_arg(args, 1)
+        var max_locs = tl_gp(st.share(), "maxLocations").as_int()
+        var max_chars = tl_gp(st, "maxResultChars").as_int()
+        var kv = tl_gp(value.share(), "kind")
+        var k = ""
+        if kv.tag() == TAG_STR {
+            k = kv.as_str()
+        }
+        var block = JsVal.of_object()
+        block.set_str("type", JsVal.of_str("text"))
+        if k == "locations" {
+            var txt_l = format_locations(tl_gp(value.share(), "locations"), tl_gp(value, "resolvedWorkspaceUri").as_str(), max_locs, max_chars)
+            block.set_str("text", JsVal.of_str(txt_l))
+        } else if k == "hover" {
+            var txt_h = format_hover(tl_gp(value, "hover"), max_chars)
+            block.set_str("text", JsVal.of_str(txt_h))
+        } else {
+            assert_never(value, JsVal.of_str("tool-lsp output"))
+        }
+        var arr = JsVal.of_array()
+        arr.arr_push(block)
+        return arr
+    }
+    if op == "execute" {
+        var raw_args = tl_arg(args, 0)
+        var exec = tl_arg(args, 1)
+        var input = parse_lsp_args(raw_args)
+        var ctx = tl_gp(st, "ctx")
+        var agent = tl_gp(exec.share(), "agent")
+        var sig = tl_gp(exec, "signal")
+        if agent.tag() == TAG_UNDEF {
+            return promise_reject(create_lsp_error("the lsp tool requires a session workspace cwd", "LSP_WORKSPACE_REQUIRED", JsVal.of_undefined()))
+        }
+        var wd = tl_gp(ctx.share(), "workingDirectory")
+        var wd_p = tl_call2(tl_gp(wd.share(), "ensure"), wd, agent, sig.share())
+        var a_st = JsVal.of_object()
+        a_st.set_str("ctx", ctx)
+        a_st.set_str("input", input)
+        a_st.set_str("signal", sig)
+        return promise_then(wd_p, tl_mk_cb("after_ws", a_st), JsVal.of_undefined())
+    }
+    if op == "after_ws" {
+        var ws_root = tl_arg(args, 0)
+        if ws_root.tag() == TAG_UNDEF {
+            return promise_reject(create_lsp_error("the lsp tool requires a session workspace cwd", "LSP_WORKSPACE_REQUIRED", JsVal.of_undefined()))
+        }
+        var ctx = tl_gp(st.share(), "ctx")
+        var input = tl_gp(st.share(), "input")
+        var sig = tl_gp(st, "signal")
+        var q_req = JsVal.of_object()
+        q_req.set_str("operation", tl_gp(input.share(), "operation"))
+        q_req.set_str("filePath", tl_gp(input.share(), "filePath"))
+        q_req.set_str("position", tl_gp(input, "position"))
+        q_req.set_str("workspaceRoot", ws_root)
+        var lsp_svc = tl_gp(ctx, "lsp")
+        var q_p = tl_call2(tl_gp(lsp_svc.share(), "query"), lsp_svc, q_req, sig)
+        return promise_then(q_p, tl_mk_cb("after_query", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "after_query" {
+        var res = tl_arg(args, 0)
+        var kv = tl_gp(res.share(), "kind")
+        var k = ""
+        if kv.tag() == TAG_STR {
+            k = kv.as_str()
+        }
+        if k == "locations" {
+            var locs_in = tl_gp(res.share(), "locations")
+            var locs_out = JsVal.of_array()
+            var i = 0
+            while i < locs_in.arr_len() {
+                var item = locs_in.arr_get(i)
+                var lo = JsVal.of_object()
+                lo.set_str("uri", tl_gp(item.share(), "uri"))
+                lo.set_str("range", tl_range_obj(tl_gp(item, "range")))
+                locs_out.arr_push(lo)
+                i = i + 1
+            }
+            var out_l = JsVal.of_object()
+            out_l.set_str("kind", JsVal.of_str("locations"))
+            out_l.set_str("locations", locs_out)
+            out_l.set_str("resolvedWorkspaceUri", tl_gp(res, "resolvedWorkspaceUri"))
+            return out_l
+        }
+        if k == "hover" {
+            var h = tl_gp(res, "hover")
+            var out_h = JsVal.of_object()
+            out_h.set_str("kind", JsVal.of_str("hover"))
+            if h.tag() == 1 || h.tag() == 0 {
+                out_h.set_str("hover", JsVal.of_null())
+            } else {
+                var ho = JsVal.of_object()
+                ho.set_str("contents", tl_gp(h.share(), "contents"))
+                var rng = tl_gp(h, "range")
+                if rng.tag() != TAG_UNDEF {
+                    ho.set_str("range", tl_range_obj(rng))
+                }
+                out_h.set_str("hover", ho)
+            }
+            return out_h
+        }
+        assert_never(res, JsVal.of_str("tool-lsp result"))
+        return JsVal.of_undefined()
+    }
+    if op == "present_call" {
+        return present_lsp_call(tl_arg(args, 0))
+    }
+    return JsVal.of_undefined()
+}
+
+type ToolLspCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return tl_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = ToolLspCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn tl_pos_schema() JsVal {
+    var line_p = JsVal.of_object()
+    line_p.set_str("type", JsVal.of_str("integer"))
+    line_p.set_str("required", JsVal.of_bool(true))
+    var ch_p = JsVal.of_object()
+    ch_p.set_str("type", JsVal.of_str("integer"))
+    ch_p.set_str("required", JsVal.of_bool(true))
+    var props = JsVal.of_object()
+    props.set_str("line", line_p)
+    props.set_str("character", ch_p)
+    var s = JsVal.of_object()
+    s.set_str("type", JsVal.of_str("object"))
+    s.set_str("additionalProperties", JsVal.of_bool(false))
+    s.set_str("properties", props)
+    return s
+}
+
+fn tl_range_schema(req bool) JsVal {
+    var st_p = tl_pos_schema()
+    st_p.set_str("required", JsVal.of_bool(true))
+    var en_p = tl_pos_schema()
+    en_p.set_str("required", JsVal.of_bool(true))
+    var props = JsVal.of_object()
+    props.set_str("start", st_p)
+    props.set_str("end", en_p)
+    var s = JsVal.of_object()
+    s.set_str("type", JsVal.of_str("object"))
+    s.set_str("additionalProperties", JsVal.of_bool(false))
+    s.set_str("properties", props)
+    if req {
+        s.set_str("required", JsVal.of_bool(true))
+    }
+    return s
+}
+
+/// Register the `lsp` tool and its system-prompt guidance (synchronous `apply`).
+pub fn apply(ctx JsVal, config JsVal) void {
+    var max_locs = tl_pos_int(tl_gp(config.share(), "maxLocations"))
+    if max_locs < 1 {
+        throw_plain_error("Error", "tool-lsp: maxLocations must be a positive integer")
+    }
+    var max_chars = tl_pos_int(tl_gp(config.share(), "maxResultChars"))
+    if max_chars < 1 {
+        throw_plain_error("Error", "tool-lsp: maxResultChars must be a positive integer")
+    }
+    var timeout_ms = tl_assert_timer("timeoutMs", tl_gp(config, "timeoutMs"))
+
+    var sp_svc = tl_gp(ctx.share(), "systemPrompt")
+    var order = tl_call1(tl_gp(sp_svc.share(), "getSectionOrder"), sp_svc.share(), JsVal.of_str("TOOL_LSP"))
+    var sec = JsVal.of_object()
+    sec.set_str("name", JsVal.of_str("tool:lsp"))
+    sec.set_str("order", order)
+    sec.set_str("text", JsVal.of_str(LSP_PROMPT_TEXT))
+    var _rs = tl_call1(tl_gp(sp_svc.share(), "section"), sp_svc, sec)
+
+    var op_p = JsVal.of_object()
+    op_p.set_str("type", JsVal.of_str("string"))
+    op_p.set_str("required", JsVal.of_bool(true))
+    op_p.set_str("enum", lsp_operations())
+    op_p.set_str("description", JsVal.of_str("goToDefinition, findReferences, goToImplementation, or hover."))
+    var fp_p = JsVal.of_object()
+    fp_p.set_str("type", JsVal.of_str("string"))
+    fp_p.set_str("required", JsVal.of_bool(true))
+    fp_p.set_str("description", JsVal.of_str("The source file to query, relative to the workspace or absolute."))
+    var ln_p = JsVal.of_object()
+    ln_p.set_str("type", JsVal.of_str("number"))
+    ln_p.set_str("required", JsVal.of_bool(true))
+    ln_p.set_str("description", JsVal.of_str("One-based line of the cursor."))
+    var ch_p = JsVal.of_object()
+    ch_p.set_str("type", JsVal.of_str("number"))
+    ch_p.set_str("required", JsVal.of_bool(true))
+    ch_p.set_str("description", JsVal.of_str("One-based UTF-16 column of the cursor."))
+    var params = JsVal.of_object()
+    params.set_str("operation", op_p)
+    params.set_str("file_path", fp_p)
+    params.set_str("line", ln_p)
+    params.set_str("character", ch_p)
+
+    // Output schema
+    var lk_p = JsVal.of_object()
+    lk_p.set_str("type", JsVal.of_str("string"))
+    lk_p.set_str("required", JsVal.of_bool(true))
+    lk_p.set_str("const", JsVal.of_str("locations"))
+    var uri_p = JsVal.of_object()
+    uri_p.set_str("type", JsVal.of_str("string"))
+    uri_p.set_str("required", JsVal.of_bool(true))
+    var loc_props = JsVal.of_object()
+    loc_props.set_str("uri", uri_p)
+    loc_props.set_str("range", tl_range_schema(true))
+    var loc_item = JsVal.of_object()
+    loc_item.set_str("type", JsVal.of_str("object"))
+    loc_item.set_str("additionalProperties", JsVal.of_bool(false))
+    loc_item.set_str("properties", loc_props)
+    var locs_arr = JsVal.of_object()
+    locs_arr.set_str("type", JsVal.of_str("array"))
+    locs_arr.set_str("required", JsVal.of_bool(true))
+    locs_arr.set_str("items", loc_item)
+    var ws_uri_p = JsVal.of_object()
+    ws_uri_p.set_str("type", JsVal.of_str("string"))
+    ws_uri_p.set_str("required", JsVal.of_bool(true))
+    var l_props = JsVal.of_object()
+    l_props.set_str("kind", lk_p)
+    l_props.set_str("locations", locs_arr)
+    l_props.set_str("resolvedWorkspaceUri", ws_uri_p)
+    var loc_branch = JsVal.of_object()
+    loc_branch.set_str("type", JsVal.of_str("object"))
+    loc_branch.set_str("additionalProperties", JsVal.of_bool(false))
+    loc_branch.set_str("properties", l_props)
+
+    var hk_p = JsVal.of_object()
+    hk_p.set_str("type", JsVal.of_str("string"))
+    hk_p.set_str("required", JsVal.of_bool(true))
+    hk_p.set_str("const", JsVal.of_str("hover"))
+    var null_b = JsVal.of_object()
+    null_b.set_str("type", JsVal.of_str("null"))
+    var cnt_p = JsVal.of_object()
+    cnt_p.set_str("type", JsVal.of_str("string"))
+    cnt_p.set_str("required", JsVal.of_bool(true))
+    var ho_props = JsVal.of_object()
+    ho_props.set_str("contents", cnt_p)
+    ho_props.set_str("range", tl_range_schema(false))
+    var ho_b = JsVal.of_object()
+    ho_b.set_str("type", JsVal.of_str("object"))
+    ho_b.set_str("additionalProperties", JsVal.of_bool(false))
+    ho_b.set_str("properties", ho_props)
+    var h_oneof = JsVal.of_array()
+    h_oneof.arr_push(null_b)
+    h_oneof.arr_push(ho_b)
+    var h_field = JsVal.of_object()
+    h_field.set_str("required", JsVal.of_bool(true))
+    h_field.set_str("oneOf", h_oneof)
+    var h_props = JsVal.of_object()
+    h_props.set_str("kind", hk_p)
+    h_props.set_str("hover", h_field)
+    var hover_branch = JsVal.of_object()
+    hover_branch.set_str("type", JsVal.of_str("object"))
+    hover_branch.set_str("additionalProperties", JsVal.of_bool(false))
+    hover_branch.set_str("properties", h_props)
+
+    var out_oneof = JsVal.of_array()
+    out_oneof.arr_push(loc_branch)
+    out_oneof.arr_push(hover_branch)
+    var out_schema = JsVal.of_object()
+    out_schema.set_str("oneOf", out_oneof)
+
+    var cb_st = JsVal.of_object()
+    cb_st.set_str("ctx", ctx.share())
+    cb_st.set_str("maxLocations", JsVal.of_int(max_locs))
+    cb_st.set_str("maxResultChars", JsVal.of_int(max_chars))
+
+    var out_def = JsVal.of_object()
+    out_def.set_str("schema", out_schema)
+    out_def.set_str("render", tl_mk_cb("render", cb_st.share()))
+
+    var tool_def = JsVal.of_object()
+    tool_def.set_str("name", JsVal.of_str("lsp"))
+    tool_def.set_str("description", JsVal.of_str("Query a language server for precise code navigation. operation is one of goToDefinition, findReferences, goToImplementation, hover. line and character are one-based UTF-16 cursor coordinates. findReferences includes the declaration."))
+    tool_def.set_str("parameters", params)
+    tool_def.set_str("output", out_def)
+    tool_def.set_str("timeoutMs", JsVal.of_int(timeout_ms))
+    tool_def.set_str("execute", tl_mk_cb("execute", cb_st))
+    tool_def.set_str("presentCall", tl_mk_cb("present_call", JsVal.of_undefined()))
+
+    var tool = define_tool(tool_def)
+    var tools = tl_gp(ctx, "tools")
+    var _rt = tl_call1(tl_gp(tools.share(), "register"), tools, tool)
+}

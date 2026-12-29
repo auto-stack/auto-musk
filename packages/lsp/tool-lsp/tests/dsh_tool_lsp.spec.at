@@ -1,0 +1,371 @@
+// Behavioral trace spec for PLAN-173 (`@deepseek-ai/dsh-tool-lsp`).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use dsh_timeout.index.MAX_TIMER_DELAY_F64
+use dsh_timeout.index.create_abort_controller
+use dsh_tool_lsp.index.name as pkg_name
+use dsh_tool_lsp.index.inject_services
+use dsh_tool_lsp.index.DEFAULT_LSP_TOOL_TIMEOUT_MS
+use dsh_tool_lsp.index.DEFAULT_MAX_LOCATIONS
+use dsh_tool_lsp.index.DEFAULT_MAX_RESULT_CHARS
+use dsh_tool_lsp.index.LSP_PROMPT_TEXT
+use dsh_tool_lsp.index.lsp_operations
+use dsh_tool_lsp.index.parse_lsp_args
+use dsh_tool_lsp.index.render_uri
+use dsh_tool_lsp.index.format_locations
+use dsh_tool_lsp.index.format_hover
+use dsh_tool_lsp.index.present_lsp_call
+use dsh_tool_lsp.index.apply
+
+const TAG_UNDEF int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call2(f JsVal, this_v JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_v, a)
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), 0, false, JsVal.of_undefined(), LspSpecCb { op: op, st: st })
+}
+
+fn emit(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn capture_promise(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("done", JsVal.of_bool(false))
+    box.set_str("ok", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("p_ok", box.share()), mk_cb("p_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn err_obj(e JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(false))
+    var nm = gp(e.share(), "name")
+    if nm.tag() != TAG_UNDEF { out.set_str("name", nm) }
+    var cd = gp(e.share(), "code")
+    if cd.tag() != TAG_UNDEF { out.set_str("code", cd) }
+    var mg = gp(e, "message")
+    if mg.tag() != TAG_UNDEF { out.set_str("message", mg) }
+    return out
+}
+
+fn mk_pos(line int, ch int) JsVal {
+    var p = JsVal.of_object()
+    p.set_str("line", JsVal.of_int(line))
+    p.set_str("character", JsVal.of_int(ch))
+    return p
+}
+
+fn mk_loc(uri Str, line int, ch int) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("start", mk_pos(line, ch))
+    r.set_str("end", mk_pos(line, ch + 1))
+    var l = JsVal.of_object()
+    l.set_str("uri", JsVal.of_str(uri))
+    l.set_str("range", r)
+    return l
+}
+
+fn mk_args(op Str, fp Str, line JsVal, ch JsVal) JsVal {
+    var a = JsVal.of_object()
+    a.set_str("operation", JsVal.of_str(op))
+    a.set_str("file_path", JsVal.of_str(fp))
+    a.set_str("line", line)
+    a.set_str("character", ch)
+    return a
+}
+
+fn cap_parse(a JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(true))
+    try {
+        var _r = parse_lsp_args(a)
+    } catch m {
+        return err_obj(take_thrown_val(m))
+    }
+    return out
+}
+
+fn cap_apply(ctx JsVal, cfg JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("ok", JsVal.of_bool(true))
+    try {
+        apply(ctx, cfg)
+    } catch m {
+        return err_obj(take_thrown_val(m))
+    }
+    return out
+}
+
+fn spec_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "p_ok" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(true))
+        if args.len() > 0 { st.set_str("value", args.get(0).share()) }
+        return JsVal.of_undefined()
+    }
+    if op == "p_err" {
+        st.set_str("done", JsVal.of_bool(true))
+        st.set_str("ok", JsVal.of_bool(false))
+        if args.len() > 0 { st.set_str("error", args.get(0).share()) }
+        return JsVal.of_undefined()
+    }
+    if op == "tools_register" {
+        var t = args.get(0).share()
+        gp(st, "tools").set_str(gp(t.share(), "name").as_str(), t)
+        return JsVal.of_undefined()
+    }
+    if op == "tools_get" {
+        return gp(gp(st, "tools"), args.get(0).as_str())
+    }
+    if op == "sp_order" {
+        return JsVal.of_int(2200)
+    }
+    if op == "sp_section" {
+        gp(st, "sections").arr_push(args.get(0).share())
+        return JsVal.of_undefined()
+    }
+    if op == "wd_ensure" {
+        return promise_resolve(JsVal.of_str("/virtual/ws"))
+    }
+    if op == "lsp_query" {
+        var req = args.get(0).share()
+        gp(st, "seen").arr_push(req.share())
+        var req_op = gp(req, "operation").as_str()
+        if req_op == "hover" {
+            var ho = JsVal.of_object()
+            ho.set_str("contents", JsVal.of_str("const x: number"))
+            var res_h = JsVal.of_object()
+            res_h.set_str("kind", JsVal.of_str("hover"))
+            res_h.set_str("hover", ho)
+            return promise_resolve(res_h)
+        }
+        var locs = JsVal.of_array()
+        locs.arr_push(mk_loc("file:///virtual/ws/a.ts", 0, 0))
+        var res_l = JsVal.of_object()
+        res_l.set_str("kind", JsVal.of_str("locations"))
+        res_l.set_str("locations", locs)
+        res_l.set_str("resolvedWorkspaceUri", JsVal.of_str("file:///virtual/ws"))
+        return promise_resolve(res_l)
+    }
+    return JsVal.of_undefined()
+}
+
+type LspSpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LspSpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn repeat_x(n int) Str {
+    var out = ""
+    var i = 0
+    while i < n {
+        out = out + "x"
+        i = i + 1
+    }
+    return out
+}
+
+fn repeat_a(n int) Str {
+    var out = ""
+    var i = 0
+    while i < n {
+        out = out + "a"
+        i = i + 1
+    }
+    return out
+}
+
+fn make_cfg(max_locs int, max_chars int, timeout JsVal) JsVal {
+    var c = JsVal.of_object()
+    c.set_str("maxLocations", JsVal.of_int(max_locs))
+    c.set_str("maxResultChars", JsVal.of_int(max_chars))
+    c.set_str("timeoutMs", timeout)
+    return c
+}
+
+fn main() int {
+    // Case 1: args and render_uri
+    var cid1 = "case_1_args_and_render_uri"
+    var f1 = JsVal.of_object()
+    f1.set_str("ops", lsp_operations())
+    f1.set_str("maxLocations", JsVal.of_int(DEFAULT_MAX_LOCATIONS))
+    f1.set_str("maxResultChars", JsVal.of_int(DEFAULT_MAX_RESULT_CHARS))
+    f1.set_str("okDef", parse_lsp_args(mk_args("goToDefinition", "src/a.ts", JsVal.of_int(3), JsVal.of_int(5))))
+    f1.set_str("errOp", cap_parse(mk_args("rename", "a.ts", JsVal.of_int(1), JsVal.of_int(1))))
+    f1.set_str("errBlank", cap_parse(mk_args("hover", "   ", JsVal.of_int(1), JsVal.of_int(1))))
+    f1.set_str("errLine", cap_parse(mk_args("hover", "a.ts", JsVal.of_int(0), JsVal.of_int(1))))
+    f1.set_str("errFrac", cap_parse(mk_args("hover", "a.ts", JsVal.of_int(1), JsVal.of_float(1.5d))))
+    emit(cid1, 1, "parse_lsp_args", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("posixIn", JsVal.of_str(render_uri("file:///home/u/proj/src/a.ts", "file:///home/u/proj")))
+    f2.set_str("posixOut", JsVal.of_str(render_uri("file:///home/u/other/b.ts", "file:///home/u/proj")))
+    f2.set_str("rootSelf", JsVal.of_str(render_uri("file:///home/u/proj", "file:///home/u/proj")))
+    f2.set_str("dotGen", JsVal.of_str(render_uri("file:///home/u/proj/..generated/a.ts", "file:///home/u/proj")))
+    f2.set_str("winIn", JsVal.of_str(render_uri("file:///C:/WORKSPACE/src/a.ts", "file:///c:/workspace")))
+    f2.set_str("winOtherDrive", JsVal.of_str(render_uri("file:///D:/lib/b.ts", "file:///C:/workspace")))
+    f2.set_str("uncIn", JsVal.of_str(render_uri("file://SERVER/share/workspace/src/A.ts", "file://server/Share/Workspace")))
+    f2.set_str("uncOther", JsVal.of_str(render_uri("file://other/share/b.ts", "file://server/share/workspace")))
+    f2.set_str("crossWorld1", JsVal.of_str(render_uri("file:///a.ts", "file://server/")))
+    f2.set_str("crossWorld2", JsVal.of_str(render_uri("file:///", "file:///C:/workspace")))
+    f2.set_str("posixBs", JsVal.of_str(render_uri("file:///home/u/proj/dir%5Cname/a.ts", "file:///home/u/proj")))
+    f2.set_str("winBadBs", JsVal.of_str(render_uri("file:///C:/workspace/bad%5Cpath", "file:///C:/workspace")))
+    f2.set_str("badHost", JsVal.of_str(render_uri("file://[", "file:///home/u/proj")))
+    f2.set_str("badPct", JsVal.of_str(render_uri("file:///a.ts", "file:///bad%ZZ")))
+    f2.set_str("badSlash", JsVal.of_str(render_uri("file:///bad%2Fpath", "file:///home/u/proj")))
+    f2.set_str("badNul", JsVal.of_str(render_uri("file:///bad%00path", "file:///home/u/proj")))
+    f2.set_str("nonFile", JsVal.of_str(render_uri("untitled:Untitled-1", "file:///home/u/proj")))
+    emit(cid1, 2, "render_uri", f2)
+    print("CASE_PASS|" + cid1)
+
+    // Case 2: format and present
+    var cid2 = "case_2_format_and_present"
+    var ws = "file:///home/u/proj"
+    var g_list = JsVal.of_array()
+    g_list.arr_push(mk_loc(ws + "/a.ts", 0, 0))
+    g_list.arr_push(mk_loc(ws + "/b.ts", 2, 1))
+    g_list.arr_push(mk_loc(ws + "/a.ts", 4, 2))
+    var o1_list = JsVal.of_array()
+    o1_list.arr_push(mk_loc(ws + "/a.ts", 0, 0))
+    o1_list.arr_push(mk_loc(ws + "/a.ts", 1, 0))
+    var o4_list = JsVal.of_array()
+    o4_list.arr_push(mk_loc(ws + "/a.ts", 0, 0))
+    o4_list.arr_push(mk_loc(ws + "/a.ts", 1, 0))
+    o4_list.arr_push(mk_loc(ws + "/a.ts", 2, 0))
+    o4_list.arr_push(mk_loc(ws + "/a.ts", 3, 0))
+    var t_list = JsVal.of_array()
+    t_list.arr_push(mk_loc("custom:" + repeat_x(120), 0, 0))
+
+    var s2a = JsVal.of_object()
+    s2a.set_str("empty", JsVal.of_str(format_locations(JsVal.of_array(), ws, DEFAULT_MAX_LOCATIONS, DEFAULT_MAX_RESULT_CHARS)))
+    s2a.set_str("grouped", JsVal.of_str(format_locations(g_list, ws, DEFAULT_MAX_LOCATIONS, DEFAULT_MAX_RESULT_CHARS)))
+    s2a.set_str("omitOne", JsVal.of_str(format_locations(o1_list, ws, 1, DEFAULT_MAX_RESULT_CHARS)))
+    s2a.set_str("omitMany", JsVal.of_str(format_locations(o4_list, ws, 2, DEFAULT_MAX_RESULT_CHARS)))
+    s2a.set_str("truncLoc", JsVal.of_str(format_locations(t_list, ws, 1, 60)))
+    emit(cid2, 1, "format_locations", s2a)
+
+    var h_short = JsVal.of_object()
+    h_short.set_str("contents", JsVal.of_str("x: number"))
+    var h_long = JsVal.of_object()
+    h_long.set_str("contents", JsVal.of_str(repeat_a(100)))
+
+    var s2b = JsVal.of_object()
+    s2b.set_str("hoverNull", JsVal.of_str(format_hover(JsVal.of_null(), DEFAULT_MAX_RESULT_CHARS)))
+    s2b.set_str("hoverShort", JsVal.of_str(format_hover(h_short, DEFAULT_MAX_RESULT_CHARS)))
+    s2b.set_str("hoverTrunc", JsVal.of_str(format_hover(h_long.share(), 60)))
+    s2b.set_str("hoverTiny", JsVal.of_str(format_hover(h_long, 10)))
+    s2b.set_str("presentCall", present_lsp_call(mk_args("findReferences", "a.ts", JsVal.of_int(3), JsVal.of_int(7))))
+    emit(cid2, 2, "format_hover_and_present", s2b)
+    print("CASE_PASS|" + cid2)
+
+    // Case 3: plugin apply and execute
+    var cid3 = "case_3_plugin_apply_and_execute"
+    var s3a = JsVal.of_object()
+    s3a.set_str("hasDefault", JsVal.of_bool(false))
+    s3a.set_str("name", JsVal.of_str(pkg_name))
+    s3a.set_str("inject", inject_services())
+    s3a.set_str("defaultTimeout", JsVal.of_int(DEFAULT_LSP_TOOL_TIMEOUT_MS))
+    s3a.set_str("promptLen", JsVal.of_int(LSP_PROMPT_TEXT.len()))
+    s3a.set_str("badMax", cap_apply(JsVal.of_object(), make_cfg(0, 16000, JsVal.of_int(60000))))
+    s3a.set_str("badTimer", cap_apply(JsVal.of_object(), make_cfg(100, 16000, JsVal.of_float(MAX_TIMER_DELAY_F64 + 1.0d))))
+    emit(cid3, 1, "plugin_meta_and_validation", s3a)
+
+    var tools_map = JsVal.of_object()
+    var sections = JsVal.of_array()
+    var seen = JsVal.of_array()
+    var state = JsVal.of_object()
+    state.set_str("tools", tools_map.share())
+    state.set_str("sections", sections.share())
+    state.set_str("seen", seen.share())
+
+    var tools_svc = JsVal.of_object()
+    tools_svc.set_str("register", mk_cb("tools_register", state.share()))
+    tools_svc.set_str("get", mk_cb("tools_get", state.share()))
+    var sp_svc = JsVal.of_object()
+    sp_svc.set_str("getSectionOrder", mk_cb("sp_order", state.share()))
+    sp_svc.set_str("section", mk_cb("sp_section", state.share()))
+    var wd_svc = JsVal.of_object()
+    wd_svc.set_str("ensure", mk_cb("wd_ensure", state.share()))
+    var lsp_svc = JsVal.of_object()
+    lsp_svc.set_str("query", mk_cb("lsp_query", state.share()))
+
+    var run_ctx = JsVal.of_object()
+    run_ctx.set_str("tools", tools_svc)
+    run_ctx.set_str("systemPrompt", sp_svc)
+    run_ctx.set_str("workingDirectory", wd_svc)
+    run_ctx.set_str("lsp", lsp_svc)
+
+    apply(run_ctx, make_cfg(100, 16000, JsVal.of_int(5000)))
+    var tool = gp(tools_map, "lsp")
+    var out_def = gp(tool.share(), "output")
+    var ac = create_abort_controller()
+    var ex_no_agent = JsVal.of_object()
+    ex_no_agent.set_str("signal", gp(ac.share(), "signal"))
+    var na_p = capture_promise(call2(gp(tool.share(), "execute"), tool.share(), mk_args("hover", "a.ts", JsVal.of_int(1), JsVal.of_int(1)), ex_no_agent))
+    var no_agent_err = err_obj(gp(na_p, "error"))
+
+    var hdr = JsVal.of_object()
+    hdr.set_str("cwd", JsVal.of_str("/virtual/ws"))
+    var sess = JsVal.of_object()
+    sess.set_str("header", hdr)
+    var agent_obj = JsVal.of_object()
+    agent_obj.set_str("session", sess)
+    var ex_ok = JsVal.of_object()
+    ex_ok.set_str("agent", agent_obj)
+    ex_ok.set_str("signal", gp(ac, "signal"))
+
+    var loc_res = gp(capture_promise(call2(gp(tool.share(), "execute"), tool.share(), mk_args("goToDefinition", "a.ts", JsVal.of_int(2), JsVal.of_int(4)), ex_ok.share())), "value")
+    var loc_ren = call2(gp(out_def.share(), "render"), out_def.share(), JsVal.of_object(), loc_res.share())
+    var hov_res = gp(capture_promise(call2(gp(tool.share(), "execute"), tool.share(), mk_args("hover", "a.ts", JsVal.of_int(1), JsVal.of_int(1)), ex_ok)), "value")
+    var hov_ren = call2(gp(out_def.share(), "render"), out_def, JsVal.of_object(), hov_res.share())
+
+    var s3b = JsVal.of_object()
+    s3b.set_str("timeoutMs", gp(tool, "timeoutMs"))
+    s3b.set_str("sectionName", gp(sections.arr_get(0), "name"))
+    s3b.set_str("sectionOrder", gp(sections.arr_get(0), "order"))
+    s3b.set_str("noAgent", no_agent_err)
+    s3b.set_str("seenQueries", seen)
+    s3b.set_str("locRes", loc_res)
+    s3b.set_str("locRendered", loc_ren)
+    s3b.set_str("hovRes", hov_res)
+    s3b.set_str("hovRendered", hov_ren)
+    emit(cid3, 2, "plugin_execute_and_render", s3b)
+    print("CASE_PASS|" + cid3)
+    print("ALL_SPEC_PASS|3")
+    return 0
+}

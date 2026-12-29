@@ -1,0 +1,687 @@
+// Pure Auto `@deepseek-ai/dsh-tool-lsp/render` mirrored from
+// `packages/lsp/tool-lsp/src/render.ts`
+// (blob 59fd8b273b62df610015c3a0aadd1a79402bb396) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use cordis.index.throw_js_val
+use dsh_tools.index.create_tool_args_error
+
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FROZEN_ARRAY int = 9
+const TAG_FLOAT int = 13
+
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+/// Default cap on rendered locations (`DEFAULT_MAX_LOCATIONS`).
+pub const DEFAULT_MAX_LOCATIONS int = 100
+
+/// Default cap on complete rendered tool result characters (`DEFAULT_MAX_RESULT_CHARS`).
+pub const DEFAULT_MAX_RESULT_CHARS int = 16000
+
+/// The four operations the tool exposes (`LSP_OPERATIONS`).
+pub fn lsp_operations() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("goToDefinition"))
+    out.arr_push(JsVal.of_str("findReferences"))
+    out.arr_push(JsVal.of_str("goToImplementation"))
+    out.arr_push(JsVal.of_str("hover"))
+    return out
+}
+
+fn ru_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ru_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn ru_is_js_ws(cp int) bool {
+    if cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20 {
+        return true
+    }
+    if cp == 0xA0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF {
+        return true
+    }
+    return cp >= 0x2000 && cp <= 0x200A
+}
+
+fn ru_trim_non_empty(s Str) bool {
+    var i = 0
+    var n = s.len()
+    while i < n {
+        if !ru_is_js_ws(s.char_at(i).to_codepoint()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn ru_throw_args(msg Str) void {
+    var vs = JsVal.of_array()
+    vs.arr_push(JsVal.of_str(msg))
+    throw_js_val(create_tool_args_error(vs))
+}
+
+fn ru_is_operation(op Str) bool {
+    return op == "goToDefinition" || op == "findReferences" || op == "goToImplementation" || op == "hover"
+}
+
+fn ru_one_based(v JsVal, field_name Str) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        var iv = v.as_int()
+        if iv >= 1 {
+            return iv
+        }
+    } else if t == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv >= 1.0d && fv <= MAX_SAFE_INT_F64 {
+            var iv2 = fv.to(i64)
+            if iv2.to(f64) == fv {
+                return iv2.to(int)
+            }
+        }
+    }
+    ru_throw_args(field_name + " must be a positive integer (one-based)")
+    return 0
+}
+
+/// Validate and convert one-based model cursor arguments (`parseLspArgs`).
+pub fn parse_lsp_args(args JsVal) JsVal {
+    var op_v = ru_gp(args.share(), "operation")
+    var op = ""
+    if op_v.tag() == TAG_STR {
+        op = op_v.as_str()
+    }
+    if !ru_is_operation(op.clone()) {
+        ru_throw_args("operation must be one of goToDefinition, findReferences, goToImplementation, hover")
+    }
+    var fp_v = ru_gp(args.share(), "file_path")
+    var fp = ""
+    if fp_v.tag() == TAG_STR {
+        fp = fp_v.as_str()
+    }
+    if !ru_trim_non_empty(fp.clone()) {
+        ru_throw_args("file_path must be a non-empty string")
+    }
+    var line = ru_one_based(ru_gp(args.share(), "line"), "line")
+    var ch = ru_one_based(ru_gp(args, "character"), "character")
+
+    var pos = JsVal.of_object()
+    pos.set_str("line", JsVal.of_int(line - 1))
+    pos.set_str("character", JsVal.of_int(ch - 1))
+    var out = JsVal.of_object()
+    out.set_str("operation", JsVal.of_str(op))
+    out.set_str("filePath", JsVal.of_str(fp))
+    out.set_str("position", pos)
+    return out
+}
+
+fn ru_bound_result(text Str, max_chars int, label Str) Str {
+    if text.len() <= max_chars {
+        return text
+    }
+    var notice = "\n… " + label + " truncated (limit " + max_chars.to(Str) + " characters)."
+    if notice.len() >= max_chars {
+        if max_chars <= 0 {
+            return ""
+        }
+        return notice.slice(0, max_chars).to(Str)
+    }
+    var keep = max_chars - notice.len()
+    return text.slice(0, keep).to(Str) + notice
+}
+
+fn ru_num_to_int(v JsVal) int {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int()
+    }
+    if t == TAG_FLOAT {
+        return v.as_f64().to(int)
+    }
+    return 0
+}
+
+fn ru_ascii_lower_char(ch Str) Str {
+    if ch == "A" { return "a" }
+    if ch == "B" { return "b" }
+    if ch == "C" { return "c" }
+    if ch == "D" { return "d" }
+    if ch == "E" { return "e" }
+    if ch == "F" { return "f" }
+    if ch == "G" { return "g" }
+    if ch == "H" { return "h" }
+    if ch == "I" { return "i" }
+    if ch == "J" { return "j" }
+    if ch == "K" { return "k" }
+    if ch == "L" { return "l" }
+    if ch == "M" { return "m" }
+    if ch == "N" { return "n" }
+    if ch == "O" { return "o" }
+    if ch == "P" { return "p" }
+    if ch == "Q" { return "q" }
+    if ch == "R" { return "r" }
+    if ch == "S" { return "s" }
+    if ch == "T" { return "t" }
+    if ch == "U" { return "u" }
+    if ch == "V" { return "v" }
+    if ch == "W" { return "w" }
+    if ch == "X" { return "x" }
+    if ch == "Y" { return "y" }
+    if ch == "Z" { return "z" }
+    return ch
+}
+
+fn ru_ascii_lower_str(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        out = out + ru_ascii_lower_char(s.slice(i, i + 1).to(Str))
+        i = i + 1
+    }
+    return out
+}
+
+fn ru_is_ascii_alpha(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn ru_hex_val(cp int) int {
+    if cp >= 48 && cp <= 57 { return cp - 48 }
+    if cp >= 65 && cp <= 70 { return cp - 55 }
+    if cp >= 97 && cp <= 102 { return cp - 87 }
+    return -1
+}
+
+fn ru_starts_with(s Str, pref Str) bool {
+    var plen = pref.len()
+    if s.len() < plen { return false }
+    return s.slice(0, plen).to(Str) == pref
+}
+
+fn ru_replace_bs_with_fwd(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 92 {
+            out = out + "/"
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ru_replace_fwd_with_bs(s Str) Str {
+    var out = ""
+    var i = 0
+    var n = s.len()
+    while i < n {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 47 {
+            out = out + "\\"
+        } else {
+            out = out + s.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ru_is_drive_path(pathname Str) bool {
+    var n = pathname.len()
+    if n < 3 { return false }
+    if pathname.char_at(0).to_codepoint() != 47 { return false }
+    if !ru_is_ascii_alpha(pathname.char_at(1).to_codepoint()) { return false }
+    if pathname.char_at(2).to_codepoint() == 58 { return true }
+    if n >= 5 && pathname.char_at(2).to_codepoint() == 37 && pathname.char_at(3).to_codepoint() == 51 {
+        var c4 = pathname.char_at(4).to_codepoint()
+        return c4 == 65 || c4 == 97
+    }
+    return false
+}
+
+fn ru_parse_file_url(raw Str) JsVal {
+    if raw.len() < 5 { return JsVal.of_undefined() }
+    var scheme = ru_ascii_lower_str(raw.slice(0, 5).to(Str))
+    if scheme != "file:" { return JsVal.of_undefined() }
+    // Strip ?query and #hash
+    var end = raw.len()
+    var qi = 5
+    while qi < end {
+        var qcp = raw.char_at(qi).to_codepoint()
+        if qcp == 63 || qcp == 35 {
+            end = qi
+            break
+        }
+        qi = qi + 1
+    }
+    var rest = raw.slice(5, end).to(Str)
+    // Normalize backslashes to forward slashes in raw URL like WHATWG URL does for special schemes.
+    rest = ru_replace_bs_with_fwd(rest)
+    var slash_count = 0
+    while slash_count < rest.len() && rest.char_at(slash_count).to_codepoint() == 47 {
+        slash_count = slash_count + 1
+    }
+    var hostname = ""
+    var pathname = "/"
+    if slash_count >= 2 {
+        var after = rest.slice(2, rest.len()).to(Str)
+        // Skip extra leading slashes for file:///...
+        var extra = 0
+        while extra < after.len() && after.char_at(extra).to_codepoint() == 47 {
+            extra = extra + 1
+        }
+        if slash_count == 2 {
+            // Authority ends at first '/'
+            var sep_idx = -1
+            var k = 0
+            while k < after.len() {
+                if after.char_at(k).to_codepoint() == 47 {
+                    sep_idx = k
+                    break
+                }
+                k = k + 1
+            }
+            var auth = after
+            if sep_idx >= 0 {
+                auth = after.slice(0, sep_idx).to(Str)
+                pathname = after.slice(sep_idx, after.len()).to(Str)
+            } else {
+                pathname = "/"
+            }
+            // Reject invalid host characters (e.g. "[", "]", spaces, "%")
+            var hi = 0
+            while hi < auth.len() {
+                var hcp = auth.char_at(hi).to_codepoint()
+                if hcp == 91 || hcp == 93 || hcp <= 32 || hcp == 64 {
+                    return JsVal.of_undefined()
+                }
+                hi = hi + 1
+            }
+            var lower_auth = ru_ascii_lower_str(auth)
+            if lower_auth != "localhost" {
+                hostname = lower_auth
+            }
+        } else {
+            // file:///... has empty host and pathname starting with '/'
+            pathname = "/" + after.slice(extra, after.len()).to(Str)
+        }
+    } else if slash_count == 1 {
+        pathname = rest
+    } else {
+        pathname = "/" + rest
+    }
+    if pathname.len() == 0 {
+        pathname = "/"
+    }
+    var out = JsVal.of_object()
+    out.set_str("hostname", JsVal.of_str(hostname))
+    out.set_str("pathname", JsVal.of_str(pathname))
+    return out
+}
+
+fn ru_decode_pathname(pathname Str, windows bool) JsVal {
+    var out = ""
+    var i = 0
+    var n = pathname.len()
+    while i < n {
+        var cp = pathname.char_at(i).to_codepoint()
+        if cp == 37 {
+            if i + 2 >= n {
+                return JsVal.of_undefined()
+            }
+            var h1 = ru_hex_val(pathname.char_at(i + 1).to_codepoint())
+            var h2 = ru_hex_val(pathname.char_at(i + 2).to_codepoint())
+            if h1 < 0 || h2 < 0 {
+                return JsVal.of_undefined()
+            }
+            var b = h1 * 16 + h2
+            if b == 0 || b == 47 {
+                return JsVal.of_undefined()
+            }
+            if windows && b == 92 {
+                return JsVal.of_undefined()
+            }
+            if b < 128 {
+                var ascii_tbl = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+                if b >= 32 && b <= 126 {
+                    out = out + ascii_tbl.slice(b - 32, b - 31).to(Str)
+                } else if b == 9 {
+                    out = out + "\t"
+                } else if b == 10 {
+                    out = out + "\n"
+                } else if b == 13 {
+                    out = out + "\r"
+                } else {
+                    return JsVal.of_undefined()
+                }
+            } else {
+                // Keep percent escape verbatim if multi-byte decoder isn't needed; reject bare invalid UTF-8
+                out = out + pathname.slice(i, i + 3).to(Str)
+            }
+            i = i + 3
+        } else {
+            if cp == 0 {
+                return JsVal.of_undefined()
+            }
+            out = out + pathname.slice(i, i + 1).to(Str)
+            i = i + 1
+        }
+    }
+    return JsVal.of_str(out)
+}
+
+fn ru_file_path(url JsVal, windows bool) JsVal {
+    var hostname = ru_gp(url.share(), "hostname").as_str()
+    var pathname = ru_gp(url, "pathname").as_str()
+    var dec_v = ru_decode_pathname(pathname, windows)
+    if dec_v.tag() != TAG_STR {
+        return JsVal.of_undefined()
+    }
+    var dec = dec_v.as_str()
+    if windows {
+        if hostname.len() > 0 {
+            return JsVal.of_str("\\\\" + hostname + ru_replace_fwd_with_bs(dec))
+        }
+        // Local drive: /C:/... -> C:\...
+        if dec.len() >= 3 && dec.char_at(0).to_codepoint() == 47 && ru_is_ascii_alpha(dec.char_at(1).to_codepoint()) && dec.char_at(2).to_codepoint() == 58 {
+            return JsVal.of_str(ru_replace_fwd_with_bs(dec.slice(1, dec.len()).to(Str)))
+        }
+        return JsVal.of_undefined()
+    }
+    if hostname.len() > 0 {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_str(dec)
+}
+
+fn ru_split_norm_segs(s Str, sep_cp int) List<Str> {
+    var out = List<Str>.new()
+    var n = s.len()
+    var start = 0
+    var i = 0
+    while i <= n {
+        if i == n || s.char_at(i).to_codepoint() == sep_cp {
+            if i > start {
+                var seg = s.slice(start, i).to(Str)
+                if seg == "." {
+                    // skip
+                } else if seg == ".." {
+                    if out.len() > 0 {
+                        var trimmed = List<Str>.new()
+                        var pi = 0
+                        var keep_n = out.len() - 1
+                        while pi < keep_n {
+                            trimmed.push(out.get(pi).clone())
+                            pi = pi + 1
+                        }
+                        out = trimmed
+                    }
+                } else {
+                    out.push(seg.move)
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ru_win_root_and_rest(p Str) JsVal {
+    var norm = ru_replace_bs_with_fwd(p)
+    var out = JsVal.of_object()
+    if norm.len() >= 2 && norm.char_at(0).to_codepoint() == 47 && norm.char_at(1).to_codepoint() == 47 {
+        // UNC: //server/share/rest
+        var rest = norm.slice(2, norm.len()).to(Str)
+        var s1 = -1
+        var s2 = -1
+        var i = 0
+        while i < rest.len() {
+            if rest.char_at(i).to_codepoint() == 47 {
+                if s1 < 0 {
+                    s1 = i
+                } else {
+                    s2 = i
+                    break
+                }
+            }
+            i = i + 1
+        }
+        if s1 >= 0 && s2 >= 0 {
+            out.set_str("root", JsVal.of_str("//" + ru_ascii_lower_str(rest.slice(0, s2).to(Str))))
+            out.set_str("rest", JsVal.of_str(rest.slice(s2 + 1, rest.len()).to(Str)))
+            return out
+        }
+        out.set_str("root", JsVal.of_str("//" + ru_ascii_lower_str(rest)))
+        out.set_str("rest", JsVal.of_str(""))
+        return out
+    }
+    if norm.len() >= 2 && ru_is_ascii_alpha(norm.char_at(0).to_codepoint()) && norm.char_at(1).to_codepoint() == 58 {
+        var r = ru_ascii_lower_str(norm.slice(0, 2).to(Str))
+        var tail = ""
+        if norm.len() > 2 {
+            tail = norm.slice(2, norm.len()).to(Str)
+        }
+        out.set_str("root", JsVal.of_str(r))
+        out.set_str("rest", JsVal.of_str(tail))
+        return out
+    }
+    out.set_str("root", JsVal.of_str(""))
+    out.set_str("rest", JsVal.of_str(norm))
+    return out
+}
+
+fn ru_relative_paths(ws_path Str, target_path Str, windows bool) Str {
+    if windows {
+        var wr = ru_win_root_and_rest(ws_path)
+        var tr = ru_win_root_and_rest(target_path.clone())
+        if ru_gp(wr.share(), "root").as_str() != ru_gp(tr.share(), "root").as_str() {
+            return ru_replace_bs_with_fwd(target_path)
+        }
+        var ws_segs = ru_split_norm_segs(ru_gp(wr, "rest").as_str(), 47)
+        var tg_segs = ru_split_norm_segs(ru_gp(tr, "rest").as_str(), 47)
+        var common = 0
+        while common < ws_segs.len() && common < tg_segs.len() {
+            if ru_ascii_lower_str(ws_segs.get(common).clone()) != ru_ascii_lower_str(tg_segs.get(common).clone()) {
+                break
+            }
+            common = common + 1
+        }
+        if common < ws_segs.len() {
+            return ru_replace_bs_with_fwd(target_path)
+        }
+        if common == tg_segs.len() {
+            return "."
+        }
+        var rel = ""
+        var i = common
+        while i < tg_segs.len() {
+            if i > common { rel = rel + "/" }
+            rel = rel + tg_segs.get(i).clone()
+            i = i + 1
+        }
+        return rel
+    }
+    // POSIX
+    var pws = ru_split_norm_segs(ws_path, 47)
+    var ptg = ru_split_norm_segs(target_path.clone(), 47)
+    var pcom = 0
+    while pcom < pws.len() && pcom < ptg.len() {
+        if pws.get(pcom).clone() != ptg.get(pcom).clone() {
+            break
+        }
+        pcom = pcom + 1
+    }
+    if pcom < pws.len() {
+        return target_path
+    }
+    if pcom == ptg.len() {
+        return "."
+    }
+    var prel = ""
+    var j = pcom
+    while j < ptg.len() {
+        if j > pcom { prel = prel + "/" }
+        prel = prel + ptg.get(j).clone()
+        j = j + 1
+    }
+    return prel
+}
+
+/// Resolve a location URI without applying host path rules (`renderUri`).
+pub fn render_uri(uri Str, workspace_uri Str) Str {
+    if !ru_starts_with(uri.clone(), "file:") {
+        return uri
+    }
+    var target = ru_parse_file_url(uri.clone())
+    var workspace = ru_parse_file_url(workspace_uri)
+    if target.tag() == 0 || workspace.tag() == 0 {
+        return uri
+    }
+    var ws_host = ru_gp(workspace.share(), "hostname").as_str()
+    var ws_path_raw = ru_gp(workspace.share(), "pathname").as_str()
+    var tg_host = ru_gp(target.share(), "hostname").as_str()
+    var tg_path_raw = ru_gp(target.share(), "pathname").as_str()
+
+    var win_world = ws_host.len() > 0 || ru_is_drive_path(ws_path_raw)
+    var tg_win_world = win_world && (tg_host.len() > 0 || ru_is_drive_path(tg_path_raw))
+
+    var ws_fp = ru_file_path(workspace, win_world)
+    var tg_fp = ru_file_path(target, tg_win_world)
+    if ws_fp.tag() != TAG_STR || tg_fp.tag() != TAG_STR {
+        return uri
+    }
+    var ws_p = ws_fp.as_str()
+    var tg_p = tg_fp.as_str()
+    if win_world != tg_win_world {
+        return tg_p
+    }
+    return ru_relative_paths(ws_p, tg_p, win_world)
+}
+
+/// Render a locations result grouped by file (`formatLocations`).
+pub fn format_locations(locations JsVal, workspace_uri Str, max_locations int, max_result_chars int) Str {
+    if !ru_is_arr(locations.share()) || locations.arr_len() == 0 {
+        return ru_bound_result("No results.", max_result_chars, "locations")
+    }
+    var total = locations.arr_len()
+    var limit = total
+    if max_locations < limit {
+        limit = max_locations
+    }
+    if limit < 0 {
+        limit = 0
+    }
+    var omitted = total - limit
+    var keys = List<Str>.new()
+    var groups = JsVal.of_array()
+    var i = 0
+    while i < limit {
+        var loc = locations.arr_get(i)
+        var uri = ru_gp(loc.share(), "uri").as_str()
+        var range = ru_gp(loc, "range")
+        var start = ru_gp(range, "start")
+        var line = ru_num_to_int(ru_gp(start.share(), "line")) + 1
+        var ch = ru_num_to_int(ru_gp(start, "character")) + 1
+        var p = render_uri(uri, workspace_uri.clone())
+        var entry = p.clone() + ":" + line.to(Str) + ":" + ch.to(Str)
+
+        var idx = -1
+        var k = 0
+        while k < keys.len() {
+            if keys.get(k).clone() == p {
+                idx = k
+                break
+            }
+            k = k + 1
+        }
+        if idx >= 0 {
+            groups.arr_get(idx).arr_push(JsVal.of_str(entry))
+        } else {
+            keys.push(p.move)
+            var g = JsVal.of_array()
+            g.arr_push(JsVal.of_str(entry))
+            groups.arr_push(g)
+        }
+        i = i + 1
+    }
+    var out = ""
+    var first = true
+    var gi = 0
+    while gi < keys.len() {
+        var grp = groups.arr_get(gi)
+        var ei = 0
+        while ei < grp.arr_len() {
+            if !first {
+                out = out + "\n"
+            }
+            first = false
+            out = out + grp.arr_get(ei).as_str()
+            ei = ei + 1
+        }
+        gi = gi + 1
+    }
+    if omitted > 0 {
+        var suffix = "s"
+        if omitted == 1 {
+            suffix = ""
+        }
+        if !first {
+            out = out + "\n"
+        }
+        out = out + "… " + omitted.to(Str) + " more location" + suffix + " omitted (limit " + max_locations.to(Str) + ")."
+    }
+    return ru_bound_result(out, max_result_chars, "locations")
+}
+
+/// Render a hover result bounded by `max_result_chars` (`formatHover`).
+pub fn format_hover(hover JsVal, max_result_chars int) Str {
+    var text = "No hover information."
+    if hover.tag() != TAG_NULL && hover.tag() != 0 {
+        var c = ru_gp(hover, "contents")
+        if c.tag() == TAG_STR {
+            text = c.as_str()
+        }
+    }
+    return ru_bound_result(text, max_result_chars, "hover")
+}
+
+/// Pending-call presentation for `lsp` (`presentLspCall`).
+pub fn present_lsp_call(args JsVal) JsVal {
+    var op = ru_gp(args.share(), "operation").as_str()
+    var fp = ru_gp(args.share(), "file_path").as_str()
+    var line_v = ru_gp(args.share(), "line")
+    var ch_v = ru_gp(args, "character")
+    var line_i = ru_num_to_int(line_v)
+    var ch_i = ru_num_to_int(ch_v)
+    var loc_o = JsVal.of_object()
+    loc_o.set_str("path", JsVal.of_str(fp.clone()))
+    loc_o.set_str("line", JsVal.of_int(line_i))
+    var locs = JsVal.of_array()
+    locs.arr_push(loc_o)
+    var out = JsVal.of_object()
+    out.set_str("card", JsVal.of_str("generic"))
+    out.set_str("kind", JsVal.of_str("search"))
+    out.set_str("title", JsVal.of_str("LSP " + op + " " + fp + ":" + line_i.to(Str) + ":" + ch_i.to(Str)))
+    out.set_str("locations", locs)
+    return out
+}
