@@ -1,0 +1,457 @@
+// Pure Auto `@deepseek-ai/dsh-api-job-controller/observe` mirrored from
+// `packages/api/job-controller/src/observe.ts`
+// (blob 31b4682bed4da51073983d791a90d20b1f4dc931) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.str_to_utf16
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use wake.OutputWaiter
+use wake.sleep
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Cadence and framing bounds for one observation generation (`ObserveJobOptions`).
+pub type ObserveJobOptions {
+    pub flush_ms int
+    pub max_frame_bytes int
+}
+
+fn jo_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn jo_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn jo_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn jo_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn jo_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn jo_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn jo_is_aborted(signal JsVal) bool {
+    var ab = jo_gp(signal, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn jo_abort_err(signal JsVal) JsVal {
+    var reason = jo_gp(signal, "reason")
+    if reason.tag() != TAG_UNDEF {
+        return reason
+    }
+    var e = new_error_with_stack("This operation was aborted", "")
+    e.set_str("name", JsVal.of_str("AbortError"))
+    return e
+}
+
+fn jo_is_terminal(status Str) bool {
+    return status != "running" && status != "stopping"
+}
+
+fn jo_is_valid_from(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() >= 0
+    }
+    if t == TAG_FLOAT && v.is_finite_number() {
+        var f = v.as_f64()
+        var max_safe = (2097152.to(f64) * 2097152.to(f64)) * 2048.to(f64) - 1.to(f64)
+        if f < 0.to(f64) || f > max_safe {
+            return false
+        }
+        return (f % 1.to(f64)) == 0.to(f64)
+    }
+    return false
+}
+
+fn jo_utf8_byte_len(s Str) int {
+    var u = str_to_utf16(s)
+    var total = 0
+    var i = 0
+    var n = u.len()
+    while i < n {
+        var c = u.get(i)
+        if c >= 55296 && c <= 56319 && i + 1 < n {
+            var lo = u.get(i + 1)
+            if lo >= 56320 && lo <= 57343 {
+                total = total + 4
+                i = i + 2
+            } else {
+                total = total + 3
+                i = i + 1
+            }
+        } else if c < 128 {
+            total = total + 1
+            i = i + 1
+        } else if c < 2048 {
+            total = total + 2
+            i = i + 1
+        } else {
+            total = total + 3
+            i = i + 1
+        }
+    }
+    return total
+}
+
+fn jo_output_frames(chunks JsVal, next JsVal, lossy bool, max_frame_bytes int) JsVal {
+    var frames = JsVal.of_array()
+    var batch = JsVal.of_array()
+    var batch_bytes = 0
+    var flagged_lossy = lossy
+    var i = 0
+    var n = chunks.arr_len()
+    while i < n {
+        var chunk = chunks.arr_get(i)
+        batch.arr_push(chunk.share())
+        var txt = jo_gp(chunk, "text")
+        if txt.tag() == TAG_STR {
+            batch_bytes = batch_bytes + jo_utf8_byte_len(txt.as_str())
+        }
+        if batch_bytes >= max_frame_bytes {
+            var last = batch.arr_get(batch.arr_len() - 1)
+            var end_v = next.share()
+            if last.tag() != TAG_UNDEF {
+                var at_v = jo_gp(last.share(), "at")
+                var ltxt = jo_gp(last, "text")
+                var at_n = 0
+                if at_v.tag() == TAG_INT { at_n = at_v.as_int() }
+                var t_bytes = 0
+                if ltxt.tag() == TAG_STR { t_bytes = jo_utf8_byte_len(ltxt.as_str()) }
+                end_v = JsVal.of_int(at_n + t_bytes)
+            }
+            var fr = JsVal.of_object()
+            fr.set_str("type", JsVal.of_str("output"))
+            fr.set_str("chunks", batch)
+            fr.set_str("next", end_v)
+            if flagged_lossy {
+                fr.set_str("lossy", JsVal.of_bool(true))
+            }
+            frames.arr_push(fr)
+            flagged_lossy = false
+            batch = JsVal.of_array()
+            batch_bytes = 0
+        }
+        i = i + 1
+    }
+    if batch.arr_len() > 0 || flagged_lossy {
+        var fr = JsVal.of_object()
+        fr.set_str("type", JsVal.of_str("output"))
+        fr.set_str("chunks", batch)
+        fr.set_str("next", next)
+        if flagged_lossy {
+            fr.set_str("lossy", JsVal.of_bool(true))
+        }
+        frames.arr_push(fr)
+    }
+    return frames
+}
+
+fn jo_unsubscribe(st JsVal) void {
+    if jo_gp(st.share(), "unsubDone").as_bool() {
+        return
+    }
+    st.set_str("unsubDone", JsVal.of_bool(true))
+    var unsub = jo_gp(st, "unsub")
+    if unsub.tag() == TAG_FUNC {
+        var _u = jo_call_0(unsub, JsVal.of_undefined())
+    }
+}
+
+fn jo_make_item(val JsVal, done bool) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("value", val)
+    r.set_str("done", JsVal.of_bool(done))
+    return r
+}
+
+fn jo_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), JoCb { op: op, st: st })
+}
+
+fn jo_pop_pending(st JsVal) JsVal {
+    var pend = jo_gp(st.share(), "pending")
+    var idx = jo_gp(st.share(), "pendingIdx").as_int()
+    if idx < pend.arr_len() {
+        var fr = pend.arr_get(idx)
+        st.set_str("pendingIdx", JsVal.of_int(idx + 1))
+        if idx + 1 >= pend.arr_len() {
+            st.set_str("pending", JsVal.of_array())
+            st.set_str("pendingIdx", JsVal.of_int(0))
+        }
+        return fr
+    }
+    return JsVal.of_undefined()
+}
+
+fn jo_step_loop(st JsVal) JsVal {
+    var has_pending = jo_gp(st.share(), "pendingIdx").as_int() < jo_gp(st.share(), "pending").arr_len()
+    if has_pending {
+        return promise_resolve(jo_make_item(jo_pop_pending(st), false))
+    }
+    if jo_gp(st.share(), "closed").as_bool() || jo_is_aborted(jo_gp(st.share(), "signal")) {
+        st.set_str("closed", JsVal.of_bool(true))
+        jo_unsubscribe(st)
+        return promise_resolve(jo_make_item(JsVal.of_undefined(), true))
+    }
+    var removed = jo_gp(st.share(), "removed")
+    if removed.tag() != TAG_UNDEF {
+        st.set_str("closed", JsVal.of_bool(true))
+        jo_unsubscribe(st)
+        var sf = JsVal.of_object()
+        sf.set_str("type", JsVal.of_str("status"))
+        sf.set_str("job", removed)
+        return promise_resolve(jo_make_item(sf, false))
+    }
+    var threw = false
+    var err = JsVal.of_undefined()
+    var reg = jo_gp(st.share(), "registry")
+    var id_v = jo_gp(st.share(), "id")
+    var sid = jo_gp(st.share(), "sessionId")
+    var cur = jo_gp(st.share(), "cursor")
+    var read = JsVal.of_undefined()
+    var job = JsVal.of_undefined()
+    try {
+        read = jo_call_3(jo_gp(reg.share(), "readAt"), reg.share(), id_v.share(), cur, sid.share())
+        var chunks = jo_gp(read.share(), "chunks")
+        var lossy_v = jo_gp(read.share(), "lossy")
+        var lossy = lossy_v.tag() == TAG_BOOL && lossy_v.as_bool()
+        var next_v = jo_gp(read.share(), "next")
+        if chunks.arr_len() > 0 || lossy {
+            var max_b = jo_gp(st.share(), "maxFrameBytes").as_int()
+            var frames = jo_output_frames(chunks, next_v.share(), lossy, max_b)
+            if frames.arr_len() > 0 {
+                st.set_str("pending", frames)
+                st.set_str("pendingIdx", JsVal.of_int(0))
+            }
+        }
+        st.set_str("cursor", next_v.share())
+        job = jo_call_2(jo_gp(reg.share(), "get"), reg, id_v, sid)
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if threw {
+        st.set_str("closed", JsVal.of_bool(true))
+        jo_unsubscribe(st)
+        return promise_reject(err)
+    }
+    var j_status = jo_gp(job.share(), "status")
+    var j_total = jo_gp(jo_gp(job.share(), "output"), "total")
+    var next_cur = jo_gp(st.share(), "cursor")
+    var drained = false
+    if j_status.tag() == TAG_STR && jo_is_terminal(j_status.as_str()) {
+        if next_cur.tag() == TAG_INT && j_total.tag() == TAG_INT && next_cur.as_int() >= j_total.as_int() {
+            drained = true
+        }
+    }
+    if drained {
+        var sf = JsVal.of_object()
+        sf.set_str("type", JsVal.of_str("status"))
+        sf.set_str("job", job)
+        var pend = jo_gp(st.share(), "pending")
+        pend.arr_push(sf)
+        st.set_str("closed", JsVal.of_bool(true))
+        jo_unsubscribe(st.share())
+        return promise_resolve(jo_make_item(jo_pop_pending(st), false))
+    }
+    if jo_gp(st.share(), "pendingIdx").as_int() < jo_gp(st.share(), "pending").arr_len() {
+        return promise_resolve(jo_make_item(jo_pop_pending(st), false))
+    }
+    var waiter = jo_gp(st.share(), "waiter")
+    var wait_p = jo_call_1(jo_gp(waiter.share(), "wait"), waiter, jo_gp(st.share(), "signal"))
+    return promise_then(wait_p, jo_mk_cb("obs_after_wait", st), JsVal.of_undefined())
+}
+
+fn jo_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "self_iter" {
+        return this_arg
+    }
+    if op == "on_event" {
+        var ev = jo_arg(args, 0)
+        var ty = jo_gp(ev.share(), "type")
+        var changed = JsVal.of_undefined()
+        if ty.tag() == TAG_STR && ty.as_str() == "output" {
+            changed = jo_gp(ev.share(), "id")
+        } else {
+            changed = jo_gp(jo_gp(ev.share(), "job"), "id")
+        }
+        var target_id = jo_gp(st.share(), "id").as_str()
+        if changed.tag() != TAG_STR || changed.as_str() != target_id {
+            return JsVal.of_undefined()
+        }
+        if ty.tag() == TAG_STR && ty.as_str() == "removed" {
+            st.set_str("removed", jo_gp(ev, "job"))
+        }
+        var waiter = jo_gp(st, "waiter")
+        var _w = jo_call_0(jo_gp(waiter.share(), "wake"), waiter)
+        return JsVal.of_undefined()
+    }
+    if op == "obs_next" {
+        if jo_gp(st.share(), "pendingIdx").as_int() < jo_gp(st.share(), "pending").arr_len() {
+            return promise_resolve(jo_make_item(jo_pop_pending(st), false))
+        }
+        if jo_gp(st.share(), "closed").as_bool() {
+            return promise_resolve(jo_make_item(JsVal.of_undefined(), true))
+        }
+        if !(jo_gp(st.share(), "started").as_bool()) {
+            st.set_str("started", JsVal.of_bool(true))
+            var from_v = jo_gp(st.share(), "from")
+            if from_v.tag() != TAG_UNDEF && !jo_is_valid_from(from_v.share()) {
+                st.set_str("closed", JsVal.of_bool(true))
+                return promise_reject(new_error_with_stack("invalid observe offset: expected a non-negative safe integer, got " + js_json_stringify(from_v), ""))
+            }
+            var signal = jo_gp(st.share(), "signal")
+            if jo_is_aborted(signal.share()) {
+                st.set_str("closed", JsVal.of_bool(true))
+                return promise_reject(jo_abort_err(signal))
+            }
+            var threw = false
+            var err = JsVal.of_undefined()
+            var opened = JsVal.of_undefined()
+            try {
+                var reg = jo_gp(st.share(), "registry")
+                var events = jo_gp(reg.share(), "events")
+                var filter = JsVal.of_object()
+                filter.set_str("owners", JsVal.of_str("all"))
+                var unsub = jo_call_2(jo_gp(events.share(), "subscribe"), events, filter, jo_mk_cb("on_event", st.share()))
+                st.set_str("unsub", unsub)
+                var id_v = jo_gp(st.share(), "id")
+                var sid = jo_gp(st.share(), "sessionId")
+                var job = jo_call_2(jo_gp(reg.share(), "get"), reg, id_v, sid)
+                var cursor = from_v
+                if cursor.tag() == TAG_UNDEF {
+                    cursor = jo_gp(jo_gp(job.share(), "output"), "earliest")
+                }
+                st.set_str("cursor", cursor.share())
+                opened = JsVal.of_object()
+                opened.set_str("type", JsVal.of_str("opened"))
+                opened.set_str("job", job)
+                opened.set_str("from", cursor)
+            } catch m {
+                threw = true
+                err = take_thrown_val(m)
+            }
+            if threw {
+                st.set_str("closed", JsVal.of_bool(true))
+                jo_unsubscribe(st)
+                return promise_reject(err)
+            }
+            return promise_resolve(jo_make_item(opened, false))
+        }
+        return jo_step_loop(st)
+    }
+    if op == "obs_after_wait" {
+        if jo_gp(st.share(), "closed").as_bool() || jo_is_aborted(jo_gp(st.share(), "signal")) {
+            st.set_str("closed", JsVal.of_bool(true))
+            jo_unsubscribe(st)
+            return promise_resolve(jo_make_item(JsVal.of_undefined(), true))
+        }
+        var flush_ms = jo_gp(st.share(), "flushMs").as_int()
+        var sl_p = sleep(flush_ms, jo_gp(st.share(), "signal"))
+        return promise_then(sl_p, jo_mk_cb("obs_after_sleep", st), JsVal.of_undefined())
+    }
+    if op == "obs_after_sleep" {
+        return jo_step_loop(st)
+    }
+    if op == "obs_return" {
+        st.set_str("closed", JsVal.of_bool(true))
+        jo_unsubscribe(st)
+        return promise_resolve(jo_make_item(JsVal.of_undefined(), true))
+    }
+    return JsVal.of_undefined()
+}
+
+type JoCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return jo_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = JoCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Stream one job's retained output from an absolute byte offset (`observeJobOutput`).
+pub fn observe_job_output(registry JsVal, request JsVal, options ObserveJobOptions, signal JsVal) JsVal {
+    var raw_id = jo_gp(request.share(), "jobId")
+    var id_str = ""
+    if raw_id.tag() == TAG_STR {
+        id_str = raw_id.as_str()
+    } else if raw_id.tag() == TAG_INT {
+        id_str = raw_id.as_int().to(Str)
+    } else {
+        id_str = js_json_stringify(raw_id)
+    }
+    var st = JsVal.of_object()
+    st.set_str("registry", registry)
+    st.set_str("id", JsVal.of_str(id_str))
+    st.set_str("sessionId", jo_gp(request.share(), "sessionId"))
+    st.set_str("from", jo_gp(request, "from"))
+    st.set_str("flushMs", JsVal.of_int(options.flush_ms))
+    st.set_str("maxFrameBytes", JsVal.of_int(options.max_frame_bytes))
+    st.set_str("signal", signal)
+    st.set_str("waiter", OutputWaiter.create().raw)
+    st.set_str("started", JsVal.of_bool(false))
+    st.set_str("closed", JsVal.of_bool(false))
+    st.set_str("unsubDone", JsVal.of_bool(false))
+    st.set_str("unsub", JsVal.of_undefined())
+    st.set_str("removed", JsVal.of_undefined())
+    st.set_str("cursor", JsVal.of_int(0))
+    st.set_str("pending", JsVal.of_array())
+    st.set_str("pendingIdx", JsVal.of_int(0))
+
+    var it = JsVal.of_object()
+    it.set_str("next", jo_mk_cb("obs_next", st.share()))
+    it.set_str("return", jo_mk_cb("obs_return", st.share()))
+    var _si = it.set_prop(JsKey.sym(sym_async_iterator()), jo_mk_cb("self_iter", JsVal.of_undefined()))
+    return it
+}

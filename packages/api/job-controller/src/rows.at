@@ -1,0 +1,250 @@
+// Pure Auto `@deepseek-ai/dsh-api-job-controller/rows` mirrored from
+// `packages/api/job-controller/src/rows.ts`
+// (blob 9ef65649797f9e715f462915127de5ee4dd760cf) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use wake.OutputWaiter
+use wake.sleep
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// Cadence bound for one roster generation (`RowsOptions`).
+pub type RowsOptions {
+    pub flush_ms int
+}
+
+fn jr_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn jr_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn jr_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn jr_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn jr_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn jr_is_aborted(signal JsVal) bool {
+    var ab = jr_gp(signal, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn jr_abort_err(signal JsVal) JsVal {
+    var reason = jr_gp(signal, "reason")
+    if reason.tag() != TAG_UNDEF {
+        return reason
+    }
+    var e = new_error_with_stack("This operation was aborted", "")
+    e.set_str("name", JsVal.of_str("AbortError"))
+    return e
+}
+
+fn jr_unsubscribe(st JsVal) void {
+    if jr_gp(st.share(), "unsubDone").as_bool() {
+        return
+    }
+    st.set_str("unsubDone", JsVal.of_bool(true))
+    var unsub = jr_gp(st, "unsub")
+    if unsub.tag() == TAG_FUNC {
+        var _u = jr_call_0(unsub, JsVal.of_undefined())
+    }
+}
+
+fn jr_make_item(val JsVal, done bool) JsVal {
+    var r = JsVal.of_object()
+    r.set_str("value", val)
+    r.set_str("done", JsVal.of_bool(done))
+    return r
+}
+
+fn jr_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), JrCb { op: op, st: st })
+}
+
+fn jr_read_rows_frame(st JsVal) JsVal {
+    var reg = jr_gp(st.share(), "registry")
+    var sid = jr_gp(st, "sessionId")
+    var jobs = jr_call_1(jr_gp(reg.share(), "list"), reg, sid)
+    var frame = JsVal.of_object()
+    frame.set_str("type", JsVal.of_str("rows"))
+    frame.set_str("jobs", jobs)
+    return frame
+}
+
+fn jr_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "self_iter" {
+        return this_arg
+    }
+    if op == "on_event" {
+        var ev = jr_arg(args, 0)
+        var ty = jr_gp(ev.share(), "type")
+        if ty.tag() == TAG_STR && ty.as_str() == "output" {
+            return JsVal.of_undefined()
+        }
+        var owner = jr_gp(jr_gp(ev, "job"), "owner")
+        var sid = jr_gp(st.share(), "sessionId")
+        if owner.tag() == TAG_UNDEF || owner.same_ref(sid.share()) || (owner.tag() == TAG_STR && sid.tag() == TAG_STR && owner.as_str() == sid.as_str()) {
+            var waiter = jr_gp(st, "waiter")
+            var _w = jr_call_0(jr_gp(waiter.share(), "wake"), waiter)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "rows_next" {
+        if jr_gp(st.share(), "closed").as_bool() {
+            return promise_resolve(jr_make_item(JsVal.of_undefined(), true))
+        }
+        if !(jr_gp(st.share(), "started").as_bool()) {
+            st.set_str("started", JsVal.of_bool(true))
+            var signal = jr_gp(st.share(), "signal")
+            if jr_is_aborted(signal.share()) {
+                st.set_str("closed", JsVal.of_bool(true))
+                return promise_reject(jr_abort_err(signal))
+            }
+            var threw = false
+            var err = JsVal.of_undefined()
+            var unsub = JsVal.of_undefined()
+            try {
+                var reg = jr_gp(st.share(), "registry")
+                var events = jr_gp(reg, "events")
+                var filter = JsVal.of_object()
+                filter.set_str("owners", JsVal.of_str("all"))
+                unsub = jr_call_2(jr_gp(events.share(), "subscribe"), events, filter, jr_mk_cb("on_event", st.share()))
+                st.set_str("unsub", unsub)
+            } catch m {
+                threw = true
+                err = take_thrown_val(m)
+            }
+            if threw {
+                st.set_str("closed", JsVal.of_bool(true))
+                return promise_reject(err)
+            }
+            var read_threw = false
+            var read_err = JsVal.of_undefined()
+            var frame = JsVal.of_undefined()
+            try {
+                frame = jr_read_rows_frame(st.share())
+            } catch m {
+                read_threw = true
+                read_err = take_thrown_val(m)
+            }
+            if read_threw {
+                st.set_str("closed", JsVal.of_bool(true))
+                jr_unsubscribe(st)
+                return promise_reject(read_err)
+            }
+            return promise_resolve(jr_make_item(frame, false))
+        }
+        var signal = jr_gp(st.share(), "signal")
+        var waiter = jr_gp(st.share(), "waiter")
+        var wait_p = jr_call_1(jr_gp(waiter.share(), "wait"), waiter, signal)
+        return promise_then(wait_p, jr_mk_cb("rows_after_wait", st), JsVal.of_undefined())
+    }
+    if op == "rows_after_wait" {
+        if jr_gp(st.share(), "closed").as_bool() || jr_is_aborted(jr_gp(st.share(), "signal")) {
+            st.set_str("closed", JsVal.of_bool(true))
+            jr_unsubscribe(st)
+            return promise_resolve(jr_make_item(JsVal.of_undefined(), true))
+        }
+        var flush_ms = jr_gp(st.share(), "flushMs").as_int()
+        var sl_p = sleep(flush_ms, jr_gp(st.share(), "signal"))
+        return promise_then(sl_p, jr_mk_cb("rows_after_sleep", st), JsVal.of_undefined())
+    }
+    if op == "rows_after_sleep" {
+        if jr_gp(st.share(), "closed").as_bool() || jr_is_aborted(jr_gp(st.share(), "signal")) {
+            st.set_str("closed", JsVal.of_bool(true))
+            jr_unsubscribe(st)
+            return promise_resolve(jr_make_item(JsVal.of_undefined(), true))
+        }
+        var threw = false
+        var err = JsVal.of_undefined()
+        var frame = JsVal.of_undefined()
+        try {
+            frame = jr_read_rows_frame(st.share())
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            st.set_str("closed", JsVal.of_bool(true))
+            jr_unsubscribe(st)
+            return promise_reject(err)
+        }
+        return promise_resolve(jr_make_item(frame, false))
+    }
+    if op == "rows_return" {
+        st.set_str("closed", JsVal.of_bool(true))
+        jr_unsubscribe(st)
+        return promise_resolve(jr_make_item(JsVal.of_undefined(), true))
+    }
+    return JsVal.of_undefined()
+}
+
+type JrCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return jr_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = JrCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Stream the jobs one session can see as whole-set `rows` frames (`streamJobRows`).
+pub fn stream_job_rows(registry JsVal, request JsVal, options RowsOptions, signal JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("registry", registry)
+    st.set_str("sessionId", jr_gp(request, "sessionId"))
+    st.set_str("flushMs", JsVal.of_int(options.flush_ms))
+    st.set_str("signal", signal)
+    st.set_str("waiter", OutputWaiter.create().raw)
+    st.set_str("started", JsVal.of_bool(false))
+    st.set_str("closed", JsVal.of_bool(false))
+    st.set_str("unsubDone", JsVal.of_bool(false))
+    st.set_str("unsub", JsVal.of_undefined())
+
+    var it = JsVal.of_object()
+    it.set_str("next", jr_mk_cb("rows_next", st.share()))
+    it.set_str("return", jr_mk_cb("rows_return", st.share()))
+    var _si = it.set_prop(JsKey.sym(sym_async_iterator()), jr_mk_cb("self_iter", JsVal.of_undefined()))
+    return it
+}

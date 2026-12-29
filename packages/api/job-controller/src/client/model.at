@@ -1,0 +1,442 @@
+// Pure Auto `@deepseek-ai/dsh-api-job-controller/client/model` mirrored from
+// `packages/api/job-controller/src/client/model.ts`
+// (blob 6f87a5d39e9378209062a2645e87cf34603712e5) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use dsh_client_store.index.notify_subscribers
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+const RENDER_TAIL_LIMIT int = 131072
+
+/// One observed job's live view state (`ObservedJob`).
+pub type ObservedJob {
+    pub raw JsVal
+}
+
+/// Immutable client job state (`JobsSnapshot`).
+pub type JobsSnapshot {
+    pub raw JsVal
+}
+
+/// Bare observable source for the client job snapshot (`JobsSource`).
+pub type JobsSource {
+    pub raw JsVal
+}
+
+fn cm_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cm_has_own(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT {
+        return false
+    }
+    return obj.find_own_entry_slot(JsKey.str(key)) >= 0
+}
+
+fn cm_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn cm_to_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_STR {
+        return v.as_str()
+    }
+    if t == TAG_INT {
+        return v.as_int().to(Str)
+    }
+    if t == TAG_OBJECT {
+        var nm = cm_gp(v.share(), "name")
+        var msg = cm_gp(v.share(), "message")
+        if nm.tag() == TAG_STR && msg.tag() == TAG_STR {
+            if msg.as_str().len() == 0 {
+                return nm.as_str()
+            }
+            return nm.as_str() + ": " + msg.as_str()
+        }
+    }
+    return js_json_stringify(v)
+}
+
+fn cm_utf16_len(s Str) int {
+    var n = s.len()
+    if n <= 64 {
+        var total = 0
+        var i = 0
+        while i < n {
+            if s.char_at(i).to_codepoint() >= 65536 {
+                total = total + 2
+            } else {
+                total = total + 1
+            }
+            i = i + 1
+        }
+        return total
+    }
+    var mid = n / 2
+    return cm_utf16_len(s.sub(0, mid)) + cm_utf16_len(s.sub(mid, n))
+}
+
+fn cm_drop_utf16_prefix_scalars(s Str, drop_u16 int) int {
+    var n = s.len()
+    if drop_u16 <= 0 || n == 0 {
+        return 0
+    }
+    var limit = n
+    if drop_u16 < limit {
+        limit = drop_u16
+    }
+    var prefix = s.sub(0, limit)
+    var p_len = prefix.len()
+    if p_len <= 64 {
+        var acc = 0
+        var i = 0
+        while i < p_len {
+            var w = 1
+            if prefix.char_at(i).to_codepoint() >= 65536 {
+                w = 2
+            }
+            if acc + w > drop_u16 {
+                var skip_low_surrogate = true
+                if skip_low_surrogate {
+                    return i + 1
+                }
+                return i
+            }
+            acc = acc + w
+            if acc == drop_u16 {
+                return i + 1
+            }
+            i = i + 1
+        }
+        return p_len
+    }
+    var mid = p_len / 2
+    var left_s = prefix.sub(0, mid)
+    var left_u = cm_utf16_len(left_s.clone())
+    if left_u == drop_u16 {
+        return mid
+    }
+    if left_u > drop_u16 {
+        return cm_drop_utf16_prefix_scalars(left_s, drop_u16)
+    }
+    return mid + cm_drop_utf16_prefix_scalars(prefix.sub(mid, p_len), drop_u16 - left_u)
+}
+
+fn cm_changed(st JsVal) void {
+    st.set_str("dirty", JsVal.of_bool(true))
+    notify_subscribers(cm_gp(st, "listeners"), "jobs", List<JsVal>.new())
+}
+
+fn cm_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), CmCb { op: op, st: st })
+}
+
+fn cm_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "getSnapshot" {
+        if cm_gp(st.share(), "dirty").as_bool() {
+            var rows_map = cm_gp(st.share(), "rows")
+            var obs_map = cm_gp(st.share(), "observed")
+            var rows_out = JsVal.of_object()
+            var rkeys = rows_map.own_enumerable_string_keys()
+            var i = 0
+            while i < rkeys.len() {
+                var k = rkeys.get(i).clone()
+                rows_out.set_str(k.clone(), cm_gp(rows_map.share(), k))
+                i = i + 1
+            }
+            var obs_out = JsVal.of_object()
+            var okeys = obs_map.own_enumerable_string_keys()
+            i = 0
+            while i < okeys.len() {
+                var k = okeys.get(i).clone()
+                obs_out.set_str(k.clone(), cm_gp(cm_gp(obs_map.share(), k), "view"))
+                i = i + 1
+            }
+            var snap = JsVal.of_object()
+            snap.set_str("rows", rows_out)
+            snap.set_str("observed", obs_out)
+            st.set_str("cache", snap)
+            st.set_str("dirty", JsVal.of_bool(false))
+        }
+        return cm_gp(st, "cache")
+    }
+    if op == "subscribe" {
+        var listener = cm_arg(args, 0)
+        var listeners = cm_gp(st, "listeners")
+        var exists = false
+        var i = 0
+        while i < listeners.arr_len() {
+            if listeners.arr_get(i).same_ref(listener.share()) {
+                exists = true
+            }
+            i = i + 1
+        }
+        if !exists {
+            listeners.arr_push(listener.share())
+        }
+        var ust = JsVal.of_object()
+        ust.set_str("listeners", listeners)
+        ust.set_str("listener", listener)
+        return cm_mk_cb("unsub", ust)
+    }
+    if op == "unsub" {
+        var listeners = cm_gp(st.share(), "listeners")
+        var target = cm_gp(st, "listener")
+        var i = 0
+        while i < listeners.arr_len() {
+            if listeners.arr_get(i).same_ref(target.share()) {
+                listeners.arr_splice_remove_one(i)
+                return JsVal.of_undefined()
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "rowsReplaced" {
+        var sid = cm_to_str(cm_arg(args, 0))
+        var jobs = cm_arg(args, 1)
+        var rows = cm_gp(st.share(), "rows")
+        if jobs.arr_len() == 0 {
+            if !cm_has_own(rows.share(), sid.clone()) {
+                return JsVal.of_undefined()
+            }
+            var _d = rows.delete_own(JsKey.str(sid))
+        } else {
+            rows.set_str(sid, jobs)
+        }
+        cm_changed(st)
+        return JsVal.of_undefined()
+    }
+    if op == "rowsDropped" {
+        var sid = cm_to_str(cm_arg(args, 0))
+        var rows = cm_gp(st.share(), "rows")
+        if !cm_has_own(rows.share(), sid.clone()) {
+            return JsVal.of_undefined()
+        }
+        var _d = rows.delete_own(JsKey.str(sid))
+        cm_changed(st)
+        return JsVal.of_undefined()
+    }
+    if op == "cursorOf" {
+        var id_s = cm_to_str(cm_arg(args, 0))
+        var obs = cm_gp(st, "observed")
+        if !cm_has_own(obs.share(), id_s.clone()) {
+            return JsVal.of_undefined()
+        }
+        return cm_gp(cm_gp(obs, id_s), "cursor")
+    }
+    if op == "observeOpened" {
+        var id_v = cm_arg(args, 0)
+        var id_s = cm_to_str(id_v.share())
+        var frame = cm_arg(args, 1)
+        var obs = cm_gp(st.share(), "observed")
+        var has_ex = cm_has_own(obs.share(), id_s.clone())
+        var prev_text = ""
+        var prev_gap = false
+        if has_ex {
+            var ev = cm_gp(cm_gp(obs.share(), id_s.clone()), "view")
+            var pt = cm_gp(ev.share(), "text")
+            if pt.tag() == TAG_STR { prev_text = pt.as_str() }
+            var pg = cm_gp(ev, "gapBefore")
+            prev_gap = pg.tag() == TAG_BOOL && pg.as_bool()
+        }
+        var from_v = cm_gp(frame.share(), "from")
+        var from_n = 0
+        if from_v.tag() == TAG_INT { from_n = from_v.as_int() }
+        var earliest_v = cm_gp(cm_gp(cm_gp(frame, "job"), "output"), "earliest")
+        var earliest_n = 0
+        if earliest_v.tag() == TAG_INT { earliest_n = earliest_v.as_int() }
+        var fresh_past_head = (!has_ex || prev_text.len() == 0) && from_n > 0
+        var gap = prev_gap || from_n < earliest_n || fresh_past_head
+
+        var v_obj = JsVal.of_object()
+        v_obj.set_str("jobId", id_v)
+        v_obj.set_str("text", JsVal.of_str(prev_text))
+        v_obj.set_str("gapBefore", JsVal.of_bool(gap))
+        v_obj.set_str("streaming", JsVal.of_bool(true))
+        var entry = JsVal.of_object()
+        entry.set_str("view", v_obj)
+        entry.set_str("cursor", from_v)
+        obs.set_str(id_s, entry)
+        cm_changed(st)
+        return JsVal.of_undefined()
+    }
+    if op == "observeOutput" {
+        var id_s = cm_to_str(cm_arg(args, 0))
+        var frame = cm_arg(args, 1)
+        var obs = cm_gp(st.share(), "observed")
+        if !cm_has_own(obs.share(), id_s.clone()) {
+            return JsVal.of_undefined()
+        }
+        var entry = cm_gp(obs, id_s)
+        var old_view = cm_gp(entry.share(), "view")
+        var text = cm_gp(old_view.share(), "text").as_str()
+        var gap = cm_gp(old_view.share(), "gapBefore").as_bool()
+        var lossy_v = cm_gp(frame.share(), "lossy")
+        if lossy_v.tag() == TAG_BOOL && lossy_v.as_bool() {
+            gap = true
+        }
+        var chunks = cm_gp(frame.share(), "chunks")
+        var i = 0
+        var n = chunks.arr_len()
+        while i < n {
+            var ch = chunks.arr_get(i)
+            var ct = cm_gp(ch.share(), "text")
+            if ct.tag() == TAG_STR {
+                text = text + ct.as_str()
+            }
+            var cg = cm_gp(ch, "gapBefore")
+            if cg.tag() == TAG_BOOL && cg.as_bool() {
+                gap = true
+            }
+            i = i + 1
+        }
+        if text.len() * 2 > RENDER_TAIL_LIMIT {
+            var total_u16 = cm_utf16_len(text.clone())
+            if total_u16 > RENDER_TAIL_LIMIT {
+                var cut_scalars = cm_drop_utf16_prefix_scalars(text.clone(), total_u16 - RENDER_TAIL_LIMIT)
+                text = text.sub(cut_scalars, text.len())
+                gap = true
+            }
+        }
+        var next_view = JsVal.of_object()
+        next_view.set_str("jobId", cm_gp(old_view.share(), "jobId"))
+        next_view.set_str("text", JsVal.of_str(text))
+        next_view.set_str("gapBefore", JsVal.of_bool(gap))
+        next_view.set_str("streaming", cm_gp(old_view.share(), "streaming"))
+        var old_err = cm_gp(old_view, "error")
+        if old_err.tag() != TAG_UNDEF {
+            next_view.set_str("error", old_err)
+        }
+        entry.set_str("view", next_view)
+        entry.set_str("cursor", cm_gp(frame, "next"))
+        cm_changed(st)
+        return JsVal.of_undefined()
+    }
+    if op == "observeSettled" {
+        var id_s = cm_to_str(cm_arg(args, 0))
+        var obs = cm_gp(st.share(), "observed")
+        if !cm_has_own(obs.share(), id_s.clone()) {
+            return JsVal.of_undefined()
+        }
+        var entry = cm_gp(obs, id_s)
+        var old_view = cm_gp(entry.share(), "view")
+        var next_view = JsVal.of_object()
+        next_view.set_str("jobId", cm_gp(old_view.share(), "jobId"))
+        next_view.set_str("text", cm_gp(old_view.share(), "text"))
+        next_view.set_str("gapBefore", cm_gp(old_view.share(), "gapBefore"))
+        next_view.set_str("streaming", JsVal.of_bool(false))
+        var old_err = cm_gp(old_view, "error")
+        if old_err.tag() != TAG_UNDEF {
+            next_view.set_str("error", old_err)
+        }
+        entry.set_str("view", next_view)
+        cm_changed(st)
+        return JsVal.of_undefined()
+    }
+    if op == "observeFailed" {
+        var id_v = cm_arg(args, 0)
+        var id_s = cm_to_str(id_v.share())
+        var err_s = cm_to_str(cm_arg(args, 1))
+        var obs = cm_gp(st.share(), "observed")
+        if !cm_has_own(obs.share(), id_s.clone()) {
+            var v_obj = JsVal.of_object()
+            v_obj.set_str("jobId", id_v)
+            v_obj.set_str("text", JsVal.of_str(""))
+            v_obj.set_str("gapBefore", JsVal.of_bool(false))
+            v_obj.set_str("streaming", JsVal.of_bool(false))
+            v_obj.set_str("error", JsVal.of_str(err_s))
+            var entry = JsVal.of_object()
+            entry.set_str("view", v_obj)
+            entry.set_str("cursor", JsVal.of_undefined())
+            obs.set_str(id_s, entry)
+            cm_changed(st)
+            return JsVal.of_undefined()
+        }
+        var entry = cm_gp(obs, id_s)
+        var old_view = cm_gp(entry.share(), "view")
+        var next_view = JsVal.of_object()
+        next_view.set_str("jobId", cm_gp(old_view.share(), "jobId"))
+        next_view.set_str("text", cm_gp(old_view.share(), "text"))
+        next_view.set_str("gapBefore", cm_gp(old_view, "gapBefore"))
+        next_view.set_str("streaming", JsVal.of_bool(false))
+        next_view.set_str("error", JsVal.of_str(err_s))
+        entry.set_str("view", next_view)
+        cm_changed(st)
+        return JsVal.of_undefined()
+    }
+    if op == "observeStopped" {
+        var id_s = cm_to_str(cm_arg(args, 0))
+        var obs = cm_gp(st.share(), "observed")
+        if !cm_has_own(obs.share(), id_s.clone()) {
+            return JsVal.of_undefined()
+        }
+        var _d = obs.delete_own(JsKey.str(id_s))
+        cm_changed(st)
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type CmCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return cm_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CmCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Owns the per-session rosters and per-job observation state (`ClientJobsModel`).
+pub type ClientJobsModel {
+    pub raw JsVal
+
+    static fn create() ClientJobsModel {
+        var cache = JsVal.of_object()
+        cache.set_str("rows", JsVal.of_object())
+        cache.set_str("observed", JsVal.of_object())
+        var st = JsVal.of_object()
+        st.set_str("rows", JsVal.of_object())
+        st.set_str("observed", JsVal.of_object())
+        st.set_str("listeners", JsVal.of_array())
+        st.set_str("cache", cache)
+        st.set_str("dirty", JsVal.of_bool(false))
+
+        var obj = JsVal.of_object()
+        obj.set_str("getSnapshot", cm_mk_cb("getSnapshot", st.share()))
+        obj.set_str("subscribe", cm_mk_cb("subscribe", st.share()))
+        obj.set_str("rowsReplaced", cm_mk_cb("rowsReplaced", st.share()))
+        obj.set_str("rowsDropped", cm_mk_cb("rowsDropped", st.share()))
+        obj.set_str("cursorOf", cm_mk_cb("cursorOf", st.share()))
+        obj.set_str("observeOpened", cm_mk_cb("observeOpened", st.share()))
+        obj.set_str("observeOutput", cm_mk_cb("observeOutput", st.share()))
+        obj.set_str("observeSettled", cm_mk_cb("observeSettled", st.share()))
+        obj.set_str("observeFailed", cm_mk_cb("observeFailed", st.share()))
+        obj.set_str("observeStopped", cm_mk_cb("observeStopped", st))
+        return ClientJobsModel { raw: obj }
+    }
+}

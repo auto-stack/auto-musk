@@ -1,0 +1,732 @@
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use dsh_typert_protocol.index.is_remote_error_instance
+use dsh_api_gateway.client.remote_stream.create_remote_stream
+use dsh_api_job_controller.wake.OutputWaiter
+use dsh_api_job_controller.index.JobController
+use dsh_api_job_controller.index.js_job_controller_ctor
+use dsh_api_job_controller.client.model.ClientJobsModel
+use dsh_api_job_controller.client.index.apply
+use dsh_api_job_controller.client.index.client_inject
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const FN_REGULAR int = 0
+
+fn t_emit(cid Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(cid))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn t_gp(obj JsVal, key Str) JsVal {
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn t_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn t_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn t_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn t_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TCb { op: op, st: st })
+}
+
+fn t_capture(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    var _t = promise_then(p, t_mk_cb("cap_ok", box.share()), t_mk_cb("cap_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn t_flush() void {
+    var i = 0
+    while i < 16 {
+        drain_microtasks()
+        i = i + 1
+    }
+}
+
+fn t_err_msg(err JsVal) Str {
+    var m = t_gp(err, "message")
+    if m.tag() == TAG_STR { return m.as_str() }
+    return ""
+}
+
+fn t_make_job(id Str, owner JsVal, status Str, earliest int, total int) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("earliest", JsVal.of_int(earliest))
+    out.set_str("total", JsVal.of_int(total))
+    out.set_str("dropped", JsVal.of_bool(earliest > 0))
+    var j = JsVal.of_object()
+    j.set_str("id", JsVal.of_str(id.clone()))
+    if owner.tag() != TAG_UNDEF {
+        j.set_str("owner", owner)
+    }
+    j.set_str("kind", JsVal.of_str("bash"))
+    j.set_str("label", JsVal.of_str(id))
+    j.set_str("status", JsVal.of_str(status))
+    j.set_str("output", out)
+    return j
+}
+
+fn t_make_abort_controller() JsVal {
+    var sig = JsVal.of_object()
+    sig.set_str("aborted", JsVal.of_bool(false))
+    sig.set_str("_listeners", JsVal.of_array())
+    sig.set_str("addEventListener", t_mk_cb("sig_add", sig.share()))
+    sig.set_str("removeEventListener", t_mk_cb("sig_rm", sig.share()))
+    var ac = JsVal.of_object()
+    ac.set_str("signal", sig.share())
+    ac.set_str("abort", t_mk_cb("sig_abort", sig))
+    return ac
+}
+
+fn t_make_fake_registry() JsVal {
+    var st = JsVal.of_object()
+    st.set_str("listeners", JsVal.of_array())
+    st.set_str("unsubCount", JsVal.of_int(0))
+    st.set_str("killReason", JsVal.of_undefined())
+    var jobs = JsVal.of_array()
+    jobs.arr_push(t_make_job("j1", JsVal.of_str("s1"), "running", 0, 0))
+    jobs.arr_push(t_make_job("ju", JsVal.of_undefined(), "running", 0, 0))
+    st.set_str("jobs", jobs)
+    st.set_str("failGet", JsVal.of_bool(false))
+    st.set_str("failKill", JsVal.of_bool(false))
+    st.set_str("chunks", JsVal.of_array())
+    st.set_str("readNext", JsVal.of_int(0))
+    st.set_str("readLossy", JsVal.of_bool(false))
+
+    var ev = JsVal.of_object()
+    ev.set_str("subscribe", t_mk_cb("reg_sub", st.share()))
+    var reg = JsVal.of_object()
+    reg.set_str("events", ev)
+    reg.set_str("list", t_mk_cb("reg_list", st.share()))
+    reg.set_str("get", t_mk_cb("reg_get", st.share()))
+    reg.set_str("readAt", t_mk_cb("reg_read", st.share()))
+    reg.set_str("kill", t_mk_cb("reg_kill", st.share()))
+
+    var wrap = JsVal.of_object()
+    wrap.set_str("reg", reg)
+    wrap.set_str("st", st)
+    return wrap
+}
+
+fn t_emit_ev(fake_st JsVal, ev JsVal) void {
+    var ls = t_gp(fake_st, "listeners")
+    var i = 0
+    while i < ls.arr_len() {
+        var _r = t_call_1(ls.arr_get(i), JsVal.of_undefined(), ev.share())
+        i = i + 1
+    }
+}
+
+fn t_make_empty_iter() JsVal {
+    var it = JsVal.of_object()
+    it.set_str("next", t_mk_cb("empty_next", JsVal.of_undefined()))
+    it.set_str("return", t_mk_cb("empty_next", JsVal.of_undefined()))
+    var _si = it.set_prop(JsKey.sym(sym_async_iterator()), t_mk_cb("self_iter", JsVal.of_undefined()))
+    return it
+}
+
+fn t_repeat_a(n int) Str {
+    var out = ""
+    var cur = "a"
+    var rem = n
+    while rem > 0 {
+        if rem % 2 == 1 {
+            out = out + cur.clone()
+        }
+        rem = rem / 2
+        if rem > 0 {
+            cur = cur.clone() + cur
+        }
+    }
+    return out
+}
+
+fn t_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "cap_ok" {
+        st.set_str("val", t_arg(args, 0))
+        st.set_str("settled", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "cap_err" {
+        st.set_str("err", t_arg(args, 0))
+        st.set_str("settled", JsVal.of_bool(true))
+        return JsVal.of_undefined()
+    }
+    if op == "self_iter" {
+        return this_arg
+    }
+    if op == "empty_next" {
+        var r = JsVal.of_object()
+        r.set_str("done", JsVal.of_bool(true))
+        r.set_str("value", JsVal.of_undefined())
+        return promise_resolve(r)
+    }
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "noop_sub" {
+        return t_mk_cb("noop", JsVal.of_undefined())
+    }
+    if op == "inc_cnt" {
+        st.set_str("n", JsVal.of_int(t_gp(st.share(), "n").as_int() + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "sig_add" {
+        t_gp(st, "_listeners").arr_push(t_arg(args, 1))
+        return JsVal.of_undefined()
+    }
+    if op == "sig_rm" {
+        var ls = t_gp(st, "_listeners")
+        var tgt = t_arg(args, 1)
+        var i = 0
+        while i < ls.arr_len() {
+            if ls.arr_get(i).same_ref(tgt.share()) {
+                ls.arr_splice_remove_one(i)
+                return JsVal.of_undefined()
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sig_abort" {
+        st.set_str("aborted", JsVal.of_bool(true))
+        var ls = t_gp(st, "_listeners")
+        var snap = List<JsVal>.new()
+        var i = 0
+        while i < ls.arr_len() {
+            snap.push(ls.arr_get(i))
+            i = i + 1
+        }
+        i = 0
+        while i < snap.len() {
+            var _r = t_call_0(snap.get(i).share(), JsVal.of_undefined())
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "reg_sub" {
+        t_gp(st.share(), "listeners").arr_push(t_arg(args, 1))
+        return t_mk_cb("reg_unsub", st)
+    }
+    if op == "reg_unsub" {
+        st.set_str("unsubCount", JsVal.of_int(t_gp(st.share(), "unsubCount").as_int() + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "reg_list" {
+        var sid = t_arg(args, 0).as_str()
+        var jobs = t_gp(st, "jobs")
+        var out = JsVal.of_array()
+        var i = 0
+        while i < jobs.arr_len() {
+            var j = jobs.arr_get(i)
+            var ow = t_gp(j.share(), "owner")
+            if ow.tag() == TAG_UNDEF || (ow.tag() == TAG_STR && ow.as_str() == sid) {
+                out.arr_push(j)
+            }
+            i = i + 1
+        }
+        return out
+    }
+    if op == "reg_get" {
+        if t_gp(st.share(), "failGet").as_bool() {
+            throw_js_val(new_error_with_stack("unknown job", ""))
+            return JsVal.of_undefined()
+        }
+        var id_s = t_arg(args, 0).as_str()
+        var sid = t_arg(args, 1)
+        var jobs = t_gp(st, "jobs")
+        var i = 0
+        while i < jobs.arr_len() {
+            var j = jobs.arr_get(i)
+            if t_gp(j.share(), "id").as_str() == id_s {
+                var ow = t_gp(j.share(), "owner")
+                if ow.tag() != TAG_UNDEF && (sid.tag() != TAG_STR || ow.as_str() != sid.as_str()) {
+                    throw_js_val(new_error_with_stack("belongs to another session", ""))
+                    return JsVal.of_undefined()
+                }
+                return j
+            }
+            i = i + 1
+        }
+        throw_js_val(new_error_with_stack("unknown job: " + id_s, ""))
+        return JsVal.of_undefined()
+    }
+    if op == "reg_read" {
+        var r = JsVal.of_object()
+        r.set_str("chunks", t_gp(st.share(), "chunks"))
+        r.set_str("next", t_gp(st.share(), "readNext"))
+        r.set_str("lossy", t_gp(st, "readLossy"))
+        return r
+    }
+    if op == "reg_kill" {
+        if t_gp(st.share(), "failKill").as_bool() {
+            throw_js_val(new_error_with_stack("cancel-boom", ""))
+            return JsVal.of_undefined()
+        }
+        st.set_str("killReason", t_arg(args, 2))
+        return JsVal.of_str("requested")
+    }
+    if op == "conn_gen_snap" {
+        var host = JsVal.of_object()
+        host.set_str("home", JsVal.of_str("/home/fixture"))
+        var g = JsVal.of_object()
+        g.set_str("id", JsVal.of_int(1))
+        g.set_str("host", host)
+        return g
+    }
+    if op == "conn_state_snap" {
+        return JsVal.of_str("connected")
+    }
+    if op == "conn_start" {
+        var s = JsVal.of_object()
+        s.set_str("stop", t_mk_cb("noop", JsVal.of_undefined()))
+        return s
+    }
+    if op == "conn_rpc_reject" {
+        return promise_reject(new_error_with_stack("unexpected rpc", ""))
+    }
+    if op == "fake_list" {
+        st.arr_push(t_arg(args, 0))
+        return t_make_empty_iter()
+    }
+    if op == "fake_follow" {
+        st.arr_push(t_arg(args, 0))
+        return t_make_empty_iter()
+    }
+    if op == "fake_kill" {
+        st.arr_push(t_arg(args, 0))
+        var v = JsVal.of_object()
+        v.set_str("outcome", JsVal.of_str("requested"))
+        var r = JsVal.of_object()
+        r.set_str("ok", JsVal.of_bool(true))
+        r.set_str("value", v)
+        return promise_resolve(r)
+    }
+    if op == "make_stream" {
+        return create_remote_stream(st, t_arg(args, 0))
+    }
+    return JsVal.of_undefined()
+}
+
+type TCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return t_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn t_job_ids(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        out.arr_push(t_gp(arr.arr_get(i), "id"))
+        i = i + 1
+    }
+    return out
+}
+
+fn case_1() void {
+    var cid = "case_1_wake_rows_and_kill"
+    var waiter = OutputWaiter.create().raw
+    var _wk = t_call_0(t_gp(waiter.share(), "wake"), waiter.share())
+    var ac = t_make_abort_controller()
+    var sig = t_gp(ac.share(), "signal")
+    var _wt = t_capture(t_call_1(t_gp(waiter.share(), "wait"), waiter, sig.share()))
+
+    var fake = t_make_fake_registry()
+    var fake_st = t_gp(fake.share(), "st")
+    var ctx = Context.new()
+    var _p1 = t_call_2(t_gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("jobs"), t_gp(fake, "reg"))
+    var _p2 = t_call_2(t_gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("typert"), JsVal.of_object())
+    var cfg = JsVal.of_object()
+    cfg.set_str("observeFlushMs", JsVal.of_int(1))
+    cfg.set_str("observeMaxFrameBytes", JsVal.of_int(6))
+    var ctrl = JobController.create(ctx, cfg).js_val
+
+    var req = JsVal.of_object()
+    req.set_str("sessionId", JsVal.of_str("s1"))
+    var rows_it = t_call_2(t_gp(ctrl.share(), "list"), ctrl.share(), req, sig)
+    var r0 = t_gp(t_capture(t_call_0(t_gp(rows_it.share(), "next"), rows_it.share())), "val")
+
+    var pending_box = JsVal.of_object()
+    pending_box.set_str("settled", JsVal.of_bool(false))
+    var pending = t_call_0(t_gp(rows_it.share(), "next"), rows_it.share())
+    var _pt = promise_then(pending, t_mk_cb("cap_ok", pending_box.share()), t_mk_cb("cap_err", pending_box.share()))
+
+    var ev_out = JsVal.of_object()
+    ev_out.set_str("type", JsVal.of_str("output"))
+    ev_out.set_str("id", JsVal.of_str("j1"))
+    t_emit_ev(fake_st.share(), ev_out)
+    t_flush()
+    var woke_on_output = t_gp(pending_box.share(), "settled").as_bool()
+
+    var next_jobs = JsVal.of_array()
+    next_jobs.arr_push(t_make_job("j1", JsVal.of_str("s1"), "running", 0, 0))
+    next_jobs.arr_push(t_make_job("j2", JsVal.of_str("s2"), "running", 0, 0))
+    next_jobs.arr_push(t_make_job("ju", JsVal.of_undefined(), "running", 0, 0))
+    fake_st.set_str("jobs", next_jobs)
+
+    var ev_other = JsVal.of_object()
+    ev_other.set_str("type", JsVal.of_str("registered"))
+    ev_other.set_str("job", t_make_job("j2", JsVal.of_str("s2"), "running", 0, 0))
+    t_emit_ev(fake_st.share(), ev_other)
+    t_flush()
+    var woke_on_foreign = t_gp(pending_box.share(), "settled").as_bool()
+
+    var ev_own = JsVal.of_object()
+    ev_own.set_str("type", JsVal.of_str("registered"))
+    ev_own.set_str("job", t_make_job("j1", JsVal.of_str("s1"), "running", 0, 0))
+    t_emit_ev(fake_st.share(), ev_own)
+    t_flush()
+
+    var r1 = t_gp(pending_box, "val")
+    var _ab = t_call_0(t_gp(ac.share(), "abort"), ac)
+    var r_done = t_gp(t_capture(t_call_0(t_gp(rows_it.share(), "next"), rows_it)), "val")
+
+    var d1 = JsVal.of_object()
+    d1.set_str("inject", t_gp(js_job_controller_ctor(), "inject"))
+    d1.set_str("wokeOnOutput", JsVal.of_bool(woke_on_output))
+    d1.set_str("wokeOnForeign", JsVal.of_bool(woke_on_foreign))
+    d1.set_str("r0Ids", t_job_ids(t_gp(t_gp(r0, "value"), "jobs")))
+    d1.set_str("r1Ids", t_job_ids(t_gp(t_gp(r1, "value"), "jobs")))
+    d1.set_str("doneAfterAbort", t_gp(r_done, "done"))
+    d1.set_str("unsubCount", t_gp(fake_st.share(), "unsubCount"))
+    t_emit(cid, 1, "wake_and_rows", d1)
+
+    var kreq = JsVal.of_object()
+    kreq.set_str("sessionId", JsVal.of_str("s1"))
+    kreq.set_str("jobId", JsVal.of_str("j1"))
+    var kill_ok = t_call_1(t_gp(ctrl.share(), "kill"), ctrl.share(), kreq.share())
+
+    fake_st.set_str("failGet", JsVal.of_bool(true))
+    var nf_code = ""
+    var nf_msg = ""
+    try {
+        var _k1 = t_call_1(t_gp(ctrl.share(), "kill"), ctrl.share(), kreq.share())
+    } catch m {
+        var e1 = take_thrown_val(m)
+        if is_remote_error_instance(e1.share()) {
+            nf_code = t_gp(e1.share(), "code").as_str()
+            nf_msg = t_err_msg(e1)
+        }
+    }
+    fake_st.set_str("failGet", JsVal.of_bool(false))
+    fake_st.set_str("failKill", JsVal.of_bool(true))
+    var cancel_remote = false
+    var cancel_msg = ""
+    try {
+        var _k2 = t_call_1(t_gp(ctrl.share(), "kill"), ctrl, kreq)
+    } catch m {
+        var e2 = take_thrown_val(m)
+        cancel_remote = is_remote_error_instance(e2.share())
+        cancel_msg = t_err_msg(e2)
+    }
+    var d2 = JsVal.of_object()
+    d2.set_str("killOutcome", t_gp(kill_ok, "outcome"))
+    d2.set_str("killReason", t_gp(fake_st, "killReason"))
+    d2.set_str("notFoundCode", JsVal.of_str(nf_code))
+    d2.set_str("notFoundMsg", JsVal.of_str(nf_msg))
+    d2.set_str("cancelErrIsRemote", JsVal.of_bool(cancel_remote))
+    d2.set_str("cancelErrMsg", JsVal.of_str(cancel_msg))
+    t_emit(cid, 2, "kill_paths", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_observe_framing_lossy_and_removed"
+    var fake = t_make_fake_registry()
+    var fake_st = t_gp(fake.share(), "st")
+    var ctx = Context.new()
+    var _p1 = t_call_2(t_gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("jobs"), t_gp(fake, "reg"))
+    var _p2 = t_call_2(t_gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("typert"), JsVal.of_object())
+    var cfg = JsVal.of_object()
+    cfg.set_str("observeFlushMs", JsVal.of_int(1))
+    cfg.set_str("observeMaxFrameBytes", JsVal.of_int(6))
+    var ctrl = JobController.create(ctx, cfg).js_val
+    var ac = t_make_abort_controller()
+    var sig = t_gp(ac, "signal")
+
+    var bad_req = JsVal.of_object()
+    bad_req.set_str("jobId", JsVal.of_str("j1"))
+    bad_req.set_str("sessionId", JsVal.of_str("s1"))
+    bad_req.set_str("from", JsVal.of_int(-1))
+    var bad_it = t_call_2(t_gp(ctrl.share(), "follow"), ctrl.share(), bad_req, sig.share())
+    var bad_cap = t_capture(t_call_0(t_gp(bad_it.share(), "next"), bad_it))
+    var bad_msg = t_err_msg(t_gp(bad_cap, "err"))
+
+    var done_jobs = JsVal.of_array()
+    done_jobs.arr_push(t_make_job("j1", JsVal.of_str("s1"), "completed", 2, 12))
+    fake_st.set_str("jobs", done_jobs)
+    var c0 = JsVal.of_object()
+    c0.set_str("at", JsVal.of_int(2))
+    c0.set_str("text", JsVal.of_str("😀a"))
+    var c1 = JsVal.of_object()
+    c1.set_str("at", JsVal.of_int(7))
+    c1.set_str("text", JsVal.of_str("bc"))
+    var c2 = JsVal.of_object()
+    c2.set_str("at", JsVal.of_int(9))
+    c2.set_str("text", JsVal.of_str("xyz"))
+    var chunks = JsVal.of_array()
+    chunks.arr_push(c0)
+    chunks.arr_push(c1)
+    chunks.arr_push(c2)
+    fake_st.set_str("chunks", chunks)
+    fake_st.set_str("readNext", JsVal.of_int(12))
+    fake_st.set_str("readLossy", JsVal.of_bool(true))
+
+    var req = JsVal.of_object()
+    req.set_str("jobId", JsVal.of_str("j1"))
+    req.set_str("sessionId", JsVal.of_str("s1"))
+    var it = t_call_2(t_gp(ctrl.share(), "follow"), ctrl, req, sig)
+    var f0 = t_gp(t_gp(t_capture(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+    var f1 = t_gp(t_gp(t_capture(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+    var f2 = t_gp(t_gp(t_capture(t_call_0(t_gp(it.share(), "next"), it.share())), "val"), "value")
+    var f3 = t_gp(t_gp(t_capture(t_call_0(t_gp(it.share(), "next"), it)), "val"), "value")
+    var d1 = JsVal.of_object()
+    d1.set_str("badFromMsg", JsVal.of_str(bad_msg))
+    d1.set_str("f0", f0)
+    d1.set_str("f1", f1)
+    d1.set_str("f2", f2)
+    d1.set_str("f3", f3)
+    t_emit(cid, 1, "observe_frames_and_utf8", d1)
+
+    var fake2 = t_make_fake_registry()
+    var fake2_st = t_gp(fake2.share(), "st")
+    var ctx2 = Context.new()
+    var _q1 = t_call_2(t_gp(ctx2.js_val.share(), "provide"), ctx2.js_val.share(), JsVal.of_str("jobs"), t_gp(fake2, "reg"))
+    var _q2 = t_call_2(t_gp(ctx2.js_val.share(), "provide"), ctx2.js_val.share(), JsVal.of_str("typert"), JsVal.of_object())
+    var cfg2 = JsVal.of_object()
+    cfg2.set_str("observeFlushMs", JsVal.of_int(1))
+    cfg2.set_str("observeMaxFrameBytes", JsVal.of_int(64))
+    var ctrl2 = JobController.create(ctx2, cfg2).js_val
+    var ac2 = t_make_abort_controller()
+    var req2 = JsVal.of_object()
+    req2.set_str("jobId", JsVal.of_str("j1"))
+    req2.set_str("sessionId", JsVal.of_str("s1"))
+    var it2 = t_call_2(t_gp(ctrl2.share(), "follow"), ctrl2, req2, t_gp(ac2, "signal"))
+    var op2 = t_gp(t_capture(t_call_0(t_gp(it2.share(), "next"), it2.share())), "val")
+    var ev_rm = JsVal.of_object()
+    ev_rm.set_str("type", JsVal.of_str("removed"))
+    ev_rm.set_str("job", t_make_job("j1", JsVal.of_str("s1"), "completed", 0, 0))
+    t_emit_ev(fake2_st.share(), ev_rm)
+    var st2 = t_gp(t_capture(t_call_0(t_gp(it2.share(), "next"), it2.share())), "val")
+    var end2 = t_gp(t_capture(t_call_0(t_gp(it2.share(), "next"), it2)), "val")
+    var d2 = JsVal.of_object()
+    d2.set_str("opType", t_gp(t_gp(op2, "value"), "type"))
+    d2.set_str("stType", t_gp(t_gp(st2.share(), "value"), "type"))
+    d2.set_str("stStatus", t_gp(t_gp(t_gp(st2, "value"), "job"), "status"))
+    d2.set_str("endDone", t_gp(end2, "done"))
+    d2.set_str("unsubCount", t_gp(fake2_st, "unsubCount"))
+    t_emit(cid, 2, "observe_removed_mid_stream", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_client_model_state_and_tail"
+    var model = ClientJobsModel.create().raw
+    var cnt = JsVal.of_object()
+    cnt.set_str("n", JsVal.of_int(0))
+    var off = t_call_1(t_gp(model.share(), "subscribe"), model.share(), t_mk_cb("inc_cnt", cnt.share()))
+    var rows1 = JsVal.of_array()
+    rows1.arr_push(t_make_job("j1", JsVal.of_str("s1"), "running", 0, 0))
+    var _r1 = t_call_2(t_gp(model.share(), "rowsReplaced"), model.share(), JsVal.of_str("s1"), rows1)
+    var snap1 = t_call_0(t_gp(model.share(), "getSnapshot"), model.share())
+    var snap1_again = t_call_0(t_gp(model.share(), "getSnapshot"), model.share())
+    var _re = t_call_2(t_gp(model.share(), "rowsReplaced"), model.share(), JsVal.of_str("s_empty"), JsVal.of_array())
+    var after_empty_noop = t_gp(cnt.share(), "n")
+    var _rc = t_call_2(t_gp(model.share(), "rowsReplaced"), model.share(), JsVal.of_str("s1"), JsVal.of_array())
+    var after_clear = t_call_0(t_gp(model.share(), "getSnapshot"), model.share())
+
+    var op_fr = JsVal.of_object()
+    op_fr.set_str("type", JsVal.of_str("opened"))
+    op_fr.set_str("job", t_make_job("j1", JsVal.of_str("s1"), "running", 5, 5))
+    op_fr.set_str("from", JsVal.of_int(5))
+    var _oo = t_call_2(t_gp(model.share(), "observeOpened"), model.share(), JsVal.of_str("j1"), op_fr)
+    var ch = JsVal.of_object()
+    ch.set_str("at", JsVal.of_int(5))
+    ch.set_str("text", JsVal.of_str("hi"))
+    var chs = JsVal.of_array()
+    chs.arr_push(ch)
+    var out_fr = JsVal.of_object()
+    out_fr.set_str("type", JsVal.of_str("output"))
+    out_fr.set_str("chunks", chs)
+    out_fr.set_str("next", JsVal.of_int(7))
+    var _op = t_call_2(t_gp(model.share(), "observeOutput"), model.share(), JsVal.of_str("j1"), out_fr)
+    var cur_after = t_call_1(t_gp(model.share(), "cursorOf"), model.share(), JsVal.of_str("j1"))
+    var _os = t_call_1(t_gp(model.share(), "observeSettled"), model.share(), JsVal.of_str("j1"))
+    var settled_view = t_gp(t_gp(t_call_0(t_gp(model.share(), "getSnapshot"), model.share()), "observed"), "j1")
+    var _off = t_call_0(off, JsVal.of_undefined())
+
+    var d1 = JsVal.of_object()
+    d1.set_str("sameCacheRef", JsVal.of_bool(snap1.same_ref(snap1_again)))
+    d1.set_str("s1Count", JsVal.of_int(t_gp(t_gp(snap1, "rows"), "s1").arr_len()))
+    d1.set_str("afterEmptyNoop", after_empty_noop)
+    d1.set_str("hasS1AfterClear", JsVal.of_bool(t_gp(after_clear, "rows").find_own_entry_slot(JsKey.str("s1")) >= 0))
+    d1.set_str("curAfter", cur_after)
+    d1.set_str("settledView", settled_view)
+    d1.set_str("notifies", t_gp(cnt, "n"))
+    t_emit(cid, 1, "model_rows_and_lifecycle", d1)
+
+    var _of = t_call_2(t_gp(model.share(), "observeFailed"), model.share(), JsVal.of_str("j2"), JsVal.of_str("boom"))
+    var failed_pre = t_gp(t_gp(t_call_0(t_gp(model.share(), "getSnapshot"), model.share()), "observed"), "j2")
+    var op_fr2 = JsVal.of_object()
+    op_fr2.set_str("type", JsVal.of_str("opened"))
+    op_fr2.set_str("job", t_make_job("j2", JsVal.of_str("s1"), "running", 0, 0))
+    op_fr2.set_str("from", JsVal.of_int(0))
+    var _oo2 = t_call_2(t_gp(model.share(), "observeOpened"), model.share(), JsVal.of_str("j2"), op_fr2)
+    var ch_big = JsVal.of_object()
+    ch_big.set_str("at", JsVal.of_int(0))
+    ch_big.set_str("text", JsVal.of_str("😀" + t_repeat_a(131071)))
+    var chs2 = JsVal.of_array()
+    chs2.arr_push(ch_big)
+    var out_fr2 = JsVal.of_object()
+    out_fr2.set_str("type", JsVal.of_str("output"))
+    out_fr2.set_str("chunks", chs2)
+    out_fr2.set_str("next", JsVal.of_int(131073))
+    var _op2 = t_call_2(t_gp(model.share(), "observeOutput"), model.share(), JsVal.of_str("j2"), out_fr2)
+    var trunc_view = t_gp(t_gp(t_call_0(t_gp(model.share(), "getSnapshot"), model.share()), "observed"), "j2")
+    var trunc_txt = t_gp(trunc_view.share(), "text").as_str()
+    var first_unit = trunc_txt.char_at(0).to_codepoint()
+    var _ost = t_call_1(t_gp(model.share(), "observeStopped"), model.share(), JsVal.of_str("j2"))
+    var has_j2 = t_gp(t_call_0(t_gp(model.share(), "getSnapshot"), model), "observed").find_own_entry_slot(JsKey.str("j2")) >= 0
+
+    var d2 = JsVal.of_object()
+    d2.set_str("failedPre", failed_pre)
+    d2.set_str("truncLen", JsVal.of_int(trunc_txt.len()))
+    d2.set_str("truncGap", t_gp(trunc_view, "gapBefore"))
+    d2.set_str("truncStartsLowSurrogate", JsVal.of_bool(first_unit >= 56320 && first_unit <= 57343))
+    d2.set_str("hasJ2AfterStop", JsVal.of_bool(has_j2))
+    t_emit(cid, 2, "model_failure_and_surrogate_tail", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_4() void {
+    var cid = "case_4_client_service_and_apply"
+    var ctx = Context.new()
+    var rows_calls = JsVal.of_array()
+    var follow_calls = JsVal.of_array()
+    var kill_calls = JsVal.of_array()
+
+    var gen = JsVal.of_object()
+    gen.set_str("getSnapshot", t_mk_cb("conn_gen_snap", JsVal.of_undefined()))
+    gen.set_str("subscribe", t_mk_cb("noop_sub", JsVal.of_undefined()))
+    var state = JsVal.of_object()
+    state.set_str("getSnapshot", t_mk_cb("conn_state_snap", JsVal.of_undefined()))
+    state.set_str("subscribe", t_mk_cb("noop_sub", JsVal.of_undefined()))
+    var rpc = JsVal.of_object()
+    rpc.set_str("call", t_mk_cb("conn_rpc_reject", JsVal.of_undefined()))
+    var conn = JsVal.of_object()
+    conn.set_str("interactions", JsVal.of_str("answer"))
+    conn.set_str("isLoopback", JsVal.of_bool(true))
+    conn.set_str("generation", gen)
+    conn.set_str("state", state)
+    conn.set_str("rpc", rpc)
+    conn.set_str("reconnect", t_mk_cb("noop", JsVal.of_undefined()))
+    conn.set_str("registerGenerationSource", t_mk_cb("noop_sub", JsVal.of_undefined()))
+    conn.set_str("start", t_mk_cb("conn_start", JsVal.of_undefined()))
+
+    var job = JsVal.of_object()
+    job.set_str("list", t_mk_cb("fake_list", rows_calls.share()))
+    job.set_str("follow", t_mk_cb("fake_follow", follow_calls.share()))
+    job.set_str("kill", t_mk_cb("fake_kill", kill_calls.share()))
+    var remote = JsVal.of_object()
+    remote.set_str("$stream", t_mk_cb("make_stream", conn))
+    remote.set_str("job", job.share())
+
+    var ctx_js = ctx.js_val.share()
+    var _pr1 = t_call_2(t_gp(ctx_js.share(), "provide"), ctx_js.share(), JsVal.of_str("remote"), remote)
+    var _pr2 = t_call_2(t_gp(ctx_js.share(), "provide"), ctx_js.share(), JsVal.of_str("remote.job"), job)
+    apply(ctx)
+    t_flush()
+
+    var jobs_svc = t_gp(ctx_js, "jobs")
+    var stop_r1 = t_call_1(t_gp(jobs_svc.share(), "watchRows"), jobs_svc.share(), JsVal.of_str("session-1"))
+    var stop_r2 = t_call_1(t_gp(jobs_svc.share(), "watchRows"), jobs_svc.share(), JsVal.of_str("session-1"))
+    var stop_o1 = t_call_2(t_gp(jobs_svc.share(), "observe"), jobs_svc.share(), JsVal.of_str("session-1"), JsVal.of_str("bash-1"))
+    t_flush()
+    var kill_res = t_gp(t_capture(t_call_2(t_gp(jobs_svc.share(), "kill"), jobs_svc.share(), JsVal.of_str("session-1"), JsVal.of_str("bash-1"))), "val")
+
+    var d1 = JsVal.of_object()
+    d1.set_str("inject", client_inject())
+    d1.set_str("rowsCallCount", JsVal.of_int(rows_calls.arr_len()))
+    d1.set_str("followCallCount", JsVal.of_int(follow_calls.arr_len()))
+    d1.set_str("killCallCount", JsVal.of_int(kill_calls.arr_len()))
+    d1.set_str("killRes", kill_res)
+    t_emit(cid, 1, "client_apply_and_refcount", d1)
+
+    var _sr1 = t_call_0(stop_r1, JsVal.of_undefined())
+    var _sr2 = t_call_0(stop_r2, JsVal.of_undefined())
+    var _so1 = t_call_0(stop_o1, JsVal.of_undefined())
+    t_flush()
+    var jstate = t_gp(jobs_svc, "state")
+    var snap = t_call_0(t_gp(jstate.share(), "getSnapshot"), jstate)
+    var rkeys = t_gp(snap.share(), "rows").own_enumerable_string_keys()
+    var okeys = t_gp(snap, "observed").own_enumerable_string_keys()
+    var rk_arr = JsVal.of_array()
+    var i = 0
+    while i < rkeys.len() { rk_arr.arr_push(JsVal.of_str(rkeys.get(i).clone())); i = i + 1 }
+    var ok_arr = JsVal.of_array()
+    i = 0
+    while i < okeys.len() { ok_arr.arr_push(JsVal.of_str(okeys.get(i).clone())); i = i + 1 }
+    var d2 = JsVal.of_object()
+    d2.set_str("rowKeys", rk_arr)
+    d2.set_str("obsKeys", ok_arr)
+    t_emit(cid, 2, "client_release_and_dispose", d2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() void {
+    case_1()
+    case_2()
+    case_3()
+    case_4()
+    print("ALL_SPEC_PASS|4")
+}
