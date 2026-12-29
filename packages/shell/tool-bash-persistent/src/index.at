@@ -1,0 +1,1371 @@
+// Pure Auto `@deepseek-ai/dsh-tool-bash-persistent` mirrored from
+// `packages/shell/tool-bash-persistent/src/index.ts`
+// (blob ac8d11ef771775cbb4217304312ebb6c961bc7d7) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Note: `tbp_truncate_no_split` implements scalar UTF-16-unit truncation directly in pure Auto
+// to match JS `truncateWithoutSplittingSurrogatePair` without importing `dsh_output_retention`.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.promise_all
+use cordis.index.promise_finally
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use util_crypto.index.random_uuid
+use dsh_terminal.index.make_terminal_error
+use dsh_timeout.index.abort_signal_any
+use dsh_timeout.index.create_abort_controller
+use dsh_timeout.index.deadline
+use dsh_timeout.index.sym_dispose
+use dsh_timeout.index.timeout_of
+use dsh_tools.index.create_tool_args_error
+use dsh_tools.index.create_tool_context_unavailable_error
+use dsh_tools.index.define_tool
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+const FN_REGULAR int = 0
+
+const TRUNCATED_MESSAGE Str = "<response clipped><NOTE>To save on context only part of this file has been shown to you. You should retry this tool after you have searched inside the file with `grep -n` in order to find the line numbers of what you are looking for.</NOTE>"
+const LOST_PREFIX_MESSAGE Str = "<response clipped><NOTE>The beginning of this command output was dropped by the terminal scrollback limit. The following text is the earliest retained output.</NOTE>\n"
+const SHELL_RESET_MESSAGE Str = "The persistent bash shell was reset; the next bash call starts from the workspace with a fresh current directory and environment."
+const TIMEOUT_STATUS_MARKER Str = "[Command timed out or OOM]"
+const TIMEOUT_CODE Str = "PERSISTENT_BASH_TIMEOUT"
+const SCROLLBACK_PAGE_LINES int = 1000
+const DEFAULT_BACKEND_TYPE Str = "shell"
+const DEFAULT_TIMEOUT_MS int = 300000
+const DEFAULT_MAX_OUTPUT_CHARS int = 16000
+const DEFAULT_DESCRIPTION Str = "Run commands in a persistent bash shell. State, including the current directory and exported environment variables, persists across calls for this agent."
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+
+/// Plugin name (`name = 'tool-bash-persistent'`).
+pub const name Str = "tool-bash-persistent"
+
+/// Required Cordis services (`inject`).
+pub fn inject_services() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("tools"))
+    out.arr_push(JsVal.of_str("terminals"))
+    out.arr_push(JsVal.of_str("workingDirectory"))
+    return out
+}
+
+/// Plugin config type marker (`Config`).
+pub type Config {
+    pub raw JsVal
+}
+
+/// Runtime configuration schema (`Config`).
+pub fn config_schema() JsVal {
+    var dict = JsVal.of_object()
+    dict.set_str("backendType", schema_string().default_val(JsVal.of_str(DEFAULT_BACKEND_TYPE)).raw)
+    dict.set_str("timeoutMs", schema_number().default_val(JsVal.of_int(DEFAULT_TIMEOUT_MS)).raw)
+    dict.set_str("maxOutputChars", schema_number().default_val(JsVal.of_int(DEFAULT_MAX_OUTPUT_CHARS)).raw)
+    dict.set_str("description", schema_string().default_val(JsVal.of_str(DEFAULT_DESCRIPTION)).raw)
+    return schema_object(dict).raw
+}
+
+var _tbp_pause_hook List<JsVal> = List<JsVal>.new()
+
+/// Optional deterministic pause hook for unit tests (replaces `setTimeout(25)`).
+pub fn set_pause_hook(fn_val JsVal) void {
+    _tbp_pause_hook = List<JsVal>.new()
+    if fn_val.tag() == TAG_FUNC {
+        _tbp_pause_hook.push(fn_val)
+    }
+}
+
+/// Reset optional pause hook back to default resolved promise yield.
+pub fn reset_pause_hook() void {
+    _tbp_pause_hook = List<JsVal>.new()
+}
+
+fn tbp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tbp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn tbp_call0(f JsVal, this_v JsVal) JsVal {
+    return proxy_apply(f, this_v, List<JsVal>.new())
+}
+
+fn tbp_call1(f JsVal, this_v JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_v, a)
+}
+
+fn tbp_call2(f JsVal, this_v JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_v, a)
+}
+
+fn tbp_call3(f JsVal, this_v JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_v, a)
+}
+
+fn tbp_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TbpCb { op: op, st: st })
+}
+
+fn tbp_strict_eq(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta != tb {
+        return false
+    }
+    if ta == TAG_UNDEF || ta == TAG_NULL {
+        return true
+    }
+    if ta == TAG_BOOL {
+        return a.as_bool() == b.as_bool()
+    }
+    if ta == TAG_INT {
+        return a.as_int() == b.as_int()
+    }
+    if ta == TAG_FLOAT {
+        return a.as_f64() == b.as_f64()
+    }
+    if ta == TAG_STR {
+        return a.as_str() == b.as_str()
+    }
+    return a.container_id() == b.container_id()
+}
+
+fn tbp_is_ws_cp(cp int) bool {
+    return cp == 32 || cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 160 || cp == 65279
+}
+
+fn tbp_trim(s Str) Str {
+    var n = s.len()
+    var lo = 0
+    while lo < n && tbp_is_ws_cp(s.char_at(lo).to_codepoint()) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && tbp_is_ws_cp(s.char_at(hi - 1).to_codepoint()) {
+        hi = hi - 1
+    }
+    if lo == hi {
+        return ""
+    }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn tbp_to_pos_int(v JsVal) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    if v.tag() == TAG_FLOAT {
+        var fv = v.as_f64()
+        if fv > 2147483647.0d {
+            return 2147483647
+        }
+        return fv.to(int)
+    }
+    return 0
+}
+
+fn tbp_is_pos_safe_int(v JsVal) bool {
+    var t = v.tag()
+    if t == TAG_INT {
+        return v.as_int() > 0
+    }
+    if t == TAG_NEG_ZERO || t != TAG_FLOAT {
+        return false
+    }
+    var fv = v.as_f64()
+    var z f64 = 0.0d
+    if fv != fv || (fv - fv) != z {
+        return false
+    }
+    if fv <= z || fv > MAX_SAFE_INT_F64 {
+        return false
+    }
+    var iv = fv.to(int)
+    return iv.to(f64) == fv
+}
+
+fn tbp_round_secs(ms_v JsVal) int {
+    var ms f64 = 0.0d
+    if ms_v.tag() == TAG_INT {
+        ms = ms_v.as_int().to(f64)
+    } else if ms_v.tag() == TAG_FLOAT {
+        ms = ms_v.as_f64()
+    }
+    var q = ms / 1000.0d
+    var base = q.to(int)
+    var frac = q - base.to(f64)
+    if frac >= 0.5d {
+        return base + 1
+    }
+    return base
+}
+
+fn tbp_utf16_len(s Str) int {
+    var n = s.len()
+    var total = 0
+    var i = 0
+    while i < n {
+        if s.char_at(i).to_codepoint() > 0xFFFF {
+            total = total + 2
+        } else {
+            total = total + 1
+        }
+        i = i + 1
+    }
+    return total
+}
+
+fn tbp_truncate_no_split(text Str, max_chars int) Str {
+    if max_chars <= 0 {
+        return ""
+    }
+    var n = text.len()
+    var used = 0
+    var i = 0
+    while i < n {
+        var step = 1
+        if text.char_at(i).to_codepoint() > 0xFFFF {
+            step = 2
+        }
+        if used + step > max_chars {
+            return text.slice(0, i).to(Str)
+        }
+        used = used + step
+        i = i + 1
+    }
+    return text
+}
+
+fn tbp_maybe_truncate(content Str, max_output_chars int, incomplete bool) Str {
+    var ulen = tbp_utf16_len(content.clone())
+    if ulen <= max_output_chars && !incomplete {
+        return content
+    }
+    if ulen <= max_output_chars {
+        return content + TRUNCATED_MESSAGE
+    }
+    return tbp_truncate_no_split(content, max_output_chars) + TRUNCATED_MESSAGE
+}
+
+fn tbp_last_index_of(hay Str, needle Str, max_end int) int {
+    var nlen = needle.len()
+    var hlen = hay.len()
+    var limit = max_end
+    if limit > hlen {
+        limit = hlen
+    }
+    if nlen == 0 {
+        if limit < 0 {
+            return 0
+        }
+        return limit
+    }
+    if nlen > limit {
+        return -1
+    }
+    var i = limit - nlen
+    while i >= 0 {
+        if hay.slice(i, i + nlen).to(Str) == needle {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn tbp_index_of(hay Str, needle Str) int {
+    var hlen = hay.len()
+    var nlen = needle.len()
+    if nlen == 0 {
+        return 0
+    }
+    if nlen > hlen {
+        return -1
+    }
+    var i = 0
+    var limit = hlen - nlen
+    while i <= limit {
+        if hay.slice(i, i + nlen).to(Str) == needle {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tbp_strip_leading_nl(s Str) Str {
+    var n = s.len()
+    if n >= 2 && s.char_at(0).to_codepoint() == 13 && s.char_at(1).to_codepoint() == 10 {
+        return s.slice(2, n).to(Str)
+    }
+    if n >= 1 && s.char_at(0).to_codepoint() == 10 {
+        return s.slice(1, n).to(Str)
+    }
+    return s
+}
+
+/// Strip ALL trailing `\r?\n` sequences (`/(?:\r?\n)+$/`).
+fn tbp_trim_trailing_nls(s Str) Str {
+    var hi = s.len()
+    while hi > 0 {
+        if s.char_at(hi - 1).to_codepoint() == 10 {
+            hi = hi - 1
+            if hi > 0 && s.char_at(hi - 1).to_codepoint() == 13 {
+                hi = hi - 1
+            }
+        } else {
+            break
+        }
+    }
+    if hi == s.len() {
+        return s
+    }
+    return s.slice(0, hi).to(Str)
+}
+
+/// Parse `^(\d+)\r?\n` immediately after `marker.end` (no trailing space allowance).
+fn tbp_parse_bash_status(after_end Str) JsVal {
+    var n = after_end.len()
+    var i = 0
+    while i < n {
+        var cp = after_end.char_at(i).to_codepoint()
+        if cp >= 48 && cp <= 57 {
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if i == 0 {
+        return JsVal.of_undefined()
+    }
+    var digits = after_end.slice(0, i).to(Str)
+    var j = i
+    if j < n && after_end.char_at(j).to_codepoint() == 13 {
+        j = j + 1
+    }
+    if j >= n || after_end.char_at(j).to_codepoint() != 10 {
+        return JsVal.of_undefined()
+    }
+    var val = 0
+    var k = 0
+    while k < digits.len() {
+        val = val * 10 + (digits.char_at(k).to_codepoint() - 48)
+        k = k + 1
+    }
+    return JsVal.of_int(val)
+}
+
+/// ANSI-C quote a value for bash (`quoteForBash`).
+pub fn quote_for_bash(value Str) Str {
+    var out = "$'"
+    var n = value.len()
+    var i = 0
+    while i < n {
+        var cp = value.char_at(i).to_codepoint()
+        if cp == 92 {
+            out = out + "\\\\"
+        } else if cp == 39 {
+            out = out + "\\'"
+        } else if cp == 13 {
+            out = out + "\\r"
+        } else if cp == 10 {
+            out = out + "\\n"
+        } else {
+            out = out + value.slice(i, i + 1).to(Str)
+        }
+        i = i + 1
+    }
+    return out + "'"
+}
+
+fn tbp_markers() JsVal {
+    var nonce = random_uuid()
+    var m = JsVal.of_object()
+    m.set_str("start", JsVal.of_str("__DSH_PERSISTENT_BASH_START_" + nonce + "__"))
+    m.set_str("end", JsVal.of_str("__DSH_PERSISTENT_BASH_END_" + nonce + ":"))
+    return m
+}
+
+fn tbp_wrap_command(command Str, start_m Str, end_m Str) Str {
+    var out = "printf '%s\\n' " + quote_for_bash(start_m) + "; eval -- " + quote_for_bash(command)
+    out = out + "; __dsh_persistent_bash_status=$?; printf '%s%s\\n' " + quote_for_bash(end_m) + " \"$__dsh_persistent_bash_status\""
+    return out
+}
+
+fn tbp_command_output(snapshot_text Str, start_m Str, end_m Str) JsVal {
+    var end_idx = tbp_last_index_of(snapshot_text.clone(), end_m.clone(), snapshot_text.len())
+    if end_idx < 0 {
+        return JsVal.of_undefined()
+    }
+    var after = snapshot_text.slice(end_idx + end_m.len(), snapshot_text.len()).to(Str)
+    var status = tbp_parse_bash_status(after)
+    if status.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    var start_marker = tbp_last_index_of(snapshot_text.clone(), start_m.clone(), end_idx)
+    var start_pos = 0
+    if start_marker >= 0 {
+        start_pos = start_marker + start_m.len()
+    }
+    var captured = snapshot_text.slice(start_pos, end_idx).to(Str)
+    captured = tbp_trim_trailing_nls(tbp_strip_leading_nl(captured))
+    var out = JsVal.of_object()
+    out.set_str("text", JsVal.of_str(captured))
+    out.set_str("incomplete", JsVal.of_bool(start_marker < 0))
+    out.set_str("exitCode", status)
+    return out
+}
+
+fn tbp_partial_output(snapshot_text Str, start_m Str, end_m Str, fallback Str, fallback_truncated bool) JsVal {
+    var start_marker = tbp_last_index_of(snapshot_text.clone(), start_m.clone(), snapshot_text.len())
+    if start_marker >= 0 {
+        var after_s = snapshot_text.slice(start_marker + start_m.len(), snapshot_text.len()).to(Str)
+        var out0 = JsVal.of_object()
+        out0.set_str("text", JsVal.of_str(tbp_trim_trailing_nls(tbp_strip_leading_nl(after_s))))
+        out0.set_str("incomplete", JsVal.of_bool(false))
+        return out0
+    }
+    var fb_start = tbp_last_index_of(fallback.clone(), start_m.clone(), fallback.len())
+    var after_start = fallback
+    if fb_start >= 0 {
+        var raw_after = after_start.slice(fb_start + start_m.len(), after_start.len()).to(Str)
+        after_start = tbp_strip_leading_nl(raw_after)
+    }
+    var fb_end = tbp_last_index_of(after_start.clone(), end_m, after_start.len())
+    var before_end = after_start
+    if fb_end >= 0 {
+        before_end = before_end.slice(0, fb_end).to(Str)
+    }
+    var out1 = JsVal.of_object()
+    out1.set_str("text", JsVal.of_str(tbp_trim_trailing_nls(before_end)))
+    out1.set_str("incomplete", JsVal.of_bool(fallback_truncated || fb_start < 0))
+    return out1
+}
+
+fn tbp_append_status_marker(content Str, marker_v JsVal) Str {
+    if marker_v.tag() != TAG_STR {
+        return content
+    }
+    var marker = marker_v.as_str()
+    if content.len() == 0 {
+        return marker
+    }
+    return content + "\n" + marker
+}
+
+fn tbp_render_captured(output JsVal, max_output_chars int) Str {
+    var text_v = tbp_gp(output.share(), "text")
+    var text = ""
+    if text_v.tag() == TAG_STR {
+        text = text_v.as_str()
+    }
+    var inc = false
+    var inc_v = tbp_gp(output.share(), "incomplete")
+    if inc_v.tag() == TAG_BOOL {
+        inc = inc_v.as_bool()
+    }
+    var rendered = tbp_maybe_truncate(text.clone(), max_output_chars, inc)
+    var with_prefix = rendered
+    if inc && text.len() > 0 {
+        with_prefix = LOST_PREFIX_MESSAGE + rendered
+    }
+    var marker_v = JsVal.of_undefined()
+    var ec = tbp_gp(output, "exitCode")
+    if ec.tag() == TAG_INT {
+        marker_v = JsVal.of_str("[Command finished with exit code " + ec.as_int().to(Str) + "]")
+    }
+    return tbp_append_status_marker(with_prefix, marker_v)
+}
+
+fn tbp_render_shell_exit_status(content Str, exit_code JsVal, signal JsVal) Str {
+    var marker = "[shell exited]"
+    if signal.tag() == TAG_STR {
+        marker = "[shell killed by signal: " + signal.as_str() + "]"
+    } else if exit_code.tag() == TAG_INT {
+        marker = "[shell exited: code " + exit_code.as_int().to(Str) + "]"
+    }
+    return tbp_append_status_marker(content, JsVal.of_str(marker))
+}
+
+fn tbp_join_pages_nl(pages List<Str>) Str {
+    var out = ""
+    var i = 0
+    while i < pages.len() {
+        if i > 0 {
+            out = out + "\n"
+        }
+        out = out + pages.get(i).clone()
+        i = i + 1
+    }
+    return out
+}
+
+fn tbp_read_page(ctx JsVal, owner JsVal, id JsVal, offset int) JsVal {
+    var terms = tbp_gp(ctx, "terminals")
+    var req = JsVal.of_object()
+    req.set_str("offset", JsVal.of_int(offset))
+    req.set_str("count", JsVal.of_int(SCROLLBACK_PAGE_LINES))
+    return tbp_call3(tbp_gp(terms.share(), "read"), terms, owner, id, req)
+}
+
+fn tbp_retained_scrollback(ctx JsVal, owner JsVal, id JsVal, latest_in JsVal) JsVal {
+    var latest = latest_in
+    if latest.tag() == TAG_UNDEF {
+        latest = tbp_read_page(ctx.share(), owner.share(), id.share(), 0)
+    }
+    var pages = List<Str>.new()
+    var ltxt_v = tbp_gp(latest.share(), "text")
+    if ltxt_v.tag() == TAG_STR && ltxt_v.as_str().len() > 0 {
+        var lt = ltxt_v.as_str()
+        pages.push(lt.move)
+    }
+    var offset = 0
+    var le_v = tbp_gp(latest.share(), "lineEnd")
+    if le_v.tag() == TAG_INT {
+        offset = le_v.as_int()
+    }
+    var total_lines = 0
+    var tl_v = tbp_gp(latest.share(), "totalLines")
+    if tl_v.tag() == TAG_INT {
+        total_lines = tl_v.as_int()
+    }
+    var truncated = false
+    var tr_v = tbp_gp(latest, "truncated")
+    if tr_v.tag() == TAG_BOOL {
+        truncated = tr_v.as_bool()
+    }
+    while offset < total_lines {
+        var page = tbp_read_page(ctx.share(), owner.share(), id.share(), offset)
+        var ptr = tbp_gp(page.share(), "truncated")
+        if ptr.tag() == TAG_BOOL && ptr.as_bool() {
+            truncated = true
+        }
+        var ptxt_v = tbp_gp(page.share(), "text")
+        var ptxt = ""
+        if ptxt_v.tag() == TAG_STR {
+            ptxt = ptxt_v.as_str()
+        }
+        if ptxt.len() > 0 {
+            var prep = List<Str>.new()
+            prep.push(ptxt.clone())
+            var pi = 0
+            while pi < pages.len() {
+                var pv = pages.get(pi).clone()
+                prep.push(pv.move)
+                pi = pi + 1
+            }
+            pages = prep
+        }
+        var p_end = 0
+        var pe_v = tbp_gp(page.share(), "lineEnd")
+        if pe_v.tag() == TAG_INT {
+            p_end = pe_v.as_int()
+        }
+        if ptxt.len() == 0 || p_end <= offset {
+            break
+        }
+        var p_total = 0
+        var pt_v = tbp_gp(page, "totalLines")
+        if pt_v.tag() == TAG_INT {
+            p_total = pt_v.as_int()
+        }
+        if p_end >= p_total {
+            break
+        }
+        offset = p_end
+    }
+    var out = JsVal.of_object()
+    out.set_str("text", JsVal.of_str(tbp_join_pages_nl(pages)))
+    out.set_str("truncated", JsVal.of_bool(truncated))
+    return out
+}
+
+fn tbp_disarm(dl JsVal) void {
+    if dl.tag() == TAG_UNDEF {
+        return
+    }
+    var df = proxy_get(dl.share(), JsKey.sym(sym_dispose()), dl.share())
+    if df.tag() == TAG_FUNC {
+        var _d = tbp_call0(df, dl)
+    }
+}
+
+fn tbp_map_get(box JsVal, key_id int) JsVal {
+    var keys = tbp_gp(box.share(), "keys")
+    var vals = tbp_gp(box, "vals")
+    var i = 0
+    while i < keys.arr_len() {
+        var k = keys.arr_get(i)
+        if k.tag() == TAG_INT && k.as_int() == key_id {
+            return vals.arr_get(i)
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn tbp_map_set(box JsVal, key_id int, val JsVal) void {
+    var keys = tbp_gp(box.share(), "keys")
+    var vals = tbp_gp(box, "vals")
+    var i = 0
+    while i < keys.arr_len() {
+        var k = keys.arr_get(i)
+        if k.tag() == TAG_INT && k.as_int() == key_id {
+            vals.arr_set(i, val)
+            return
+        }
+        i = i + 1
+    }
+    keys.arr_push(JsVal.of_int(key_id))
+    vals.arr_push(val)
+}
+
+fn tbp_map_del(box JsVal, key_id int) void {
+    var keys = tbp_gp(box.share(), "keys")
+    var vals = tbp_gp(box, "vals")
+    var nk = JsVal.of_array()
+    var nv = JsVal.of_array()
+    var i = 0
+    while i < keys.arr_len() {
+        var k = keys.arr_get(i)
+        if !(k.tag() == TAG_INT && k.as_int() == key_id) {
+            nk.arr_push(k)
+            nv.arr_push(vals.arr_get(i))
+        }
+        i = i + 1
+    }
+    box.set_str("keys", nk)
+    box.set_str("vals", nv)
+}
+
+fn tbp_make_map() JsVal {
+    var b = JsVal.of_object()
+    b.set_str("keys", JsVal.of_array())
+    b.set_str("vals", JsVal.of_array())
+    return b
+}
+
+fn tbp_all_settled(arr JsVal) JsVal {
+    var wrapped = JsVal.of_array()
+    var i = 0
+    while i < arr.arr_len() {
+        var p = arr.arr_get(i)
+        var noop = tbp_mk_cb("noop", JsVal.of_undefined())
+        wrapped.arr_push(promise_then(p, noop.share(), noop))
+        i = i + 1
+    }
+    return promise_all(wrapped)
+}
+
+fn tbp_find_session_status(ctx JsVal, owner JsVal, id JsVal) JsVal {
+    var terms = tbp_gp(ctx, "terminals")
+    var list = tbp_call1(tbp_gp(terms.share(), "list"), terms, owner)
+    if list.tag() != TAG_ARRAY && list.tag() != TAG_FROZEN_ARRAY {
+        return JsVal.of_undefined()
+    }
+    var i = 0
+    while i < list.arr_len() {
+        var item = list.arr_get(i)
+        var sid = tbp_gp(item.share(), "sessionId")
+        if tbp_strict_eq(sid, id.share()) {
+            return tbp_gp(item, "status")
+        }
+        i = i + 1
+    }
+    return JsVal.of_undefined()
+}
+
+fn tbp_close_shell(ctx JsVal, owner JsVal, id JsVal, reason Str) JsVal {
+    var terms = tbp_gp(ctx, "terminals")
+    var list = tbp_call1(tbp_gp(terms.share(), "list"), terms.share(), owner.share())
+    var found = false
+    if list.tag() == TAG_ARRAY || list.tag() == TAG_FROZEN_ARRAY {
+        var i = 0
+        while i < list.arr_len() {
+            var sid = tbp_gp(list.arr_get(i), "sessionId")
+            if tbp_strict_eq(sid, id.share()) {
+                found = true
+                break
+            }
+            i = i + 1
+        }
+    }
+    if !found {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    return tbp_call3(tbp_gp(terms.share(), "kill"), terms, owner, id, JsVal.of_str(reason))
+}
+
+fn tbp_reset_shell(sh_st JsVal, owner JsVal, reason Str) JsVal {
+    var oid = owner.container_id()
+    var pending = tbp_gp(sh_st.share(), "pending")
+    var live = tbp_gp(sh_st.share(), "live")
+    tbp_map_del(pending, oid)
+    var id = tbp_map_get(live.share(), oid)
+    tbp_map_del(live, oid)
+    if id.tag() != TAG_UNDEF {
+        return tbp_close_shell(tbp_gp(sh_st, "ctx"), owner, id, reason)
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn tbp_respond_exit(ctx JsVal, sh_st JsVal, owner JsVal, id JsVal, status JsVal, start_m Str, end_m Str, fallback Str, fallback_truncated bool, max_output_chars int) JsVal {
+    var snapshot = tbp_retained_scrollback(ctx, owner.share(), id, JsVal.of_undefined())
+    var snap_text_v = tbp_gp(snapshot, "text")
+    var snap_text = ""
+    if snap_text_v.tag() == TAG_STR {
+        snap_text = snap_text_v.as_str()
+    }
+    var part = tbp_partial_output(snap_text, start_m, end_m, fallback, fallback_truncated)
+    var rendered = tbp_render_captured(part, max_output_chars)
+    var with_exit = tbp_render_shell_exit_status(rendered, tbp_gp(status.share(), "exitCode"), tbp_gp(status, "signal"))
+    var rst_p = tbp_reset_shell(sh_st, owner, "persistent bash shell exited")
+    var rst_st = JsVal.of_object()
+    rst_st.set_str("withExit", JsVal.of_str(with_exit))
+    return promise_then(rst_p, tbp_mk_cb("finish_exit_msg", rst_st), JsVal.of_undefined())
+}
+
+fn tbp_exec_step(ex_st JsVal) JsVal {
+    var dl = tbp_gp(ex_st.share(), "dl")
+    var ctx = tbp_gp(ex_st.share(), "ctx")
+    var sh_st = tbp_gp(ex_st.share(), "shSt")
+    var owner = tbp_gp(ex_st.share(), "owner")
+    var id = tbp_gp(ex_st.share(), "id")
+    var start_m = tbp_gp(ex_st.share(), "start").as_str()
+    var end_m = tbp_gp(ex_st.share(), "end").as_str()
+    var wrapper = tbp_gp(ex_st.share(), "wrapper").as_str()
+    var max_out = tbp_to_pos_int(tbp_gp(ex_st.share(), "maxOutputChars"))
+
+    var status = JsVal.of_undefined()
+    try {
+        status = tbp_find_session_status(ctx.share(), owner.share(), id.share())
+    } catch m {
+        tbp_disarm(dl)
+        throw_js_val(take_thrown_val(m))
+        return JsVal.of_undefined()
+    }
+    var st_kind = tbp_gp(status.share(), "kind")
+    if st_kind.tag() == TAG_STR && st_kind.as_str() == "exited" {
+        var fb = tbp_gp(ex_st.share(), "fallback").as_str()
+        var fbt = tbp_gp(ex_st.share(), "fallbackTruncated").as_bool()
+        tbp_disarm(dl)
+        return tbp_respond_exit(ctx, sh_st, owner, id, status, start_m, end_m, fb, fbt, max_out)
+    }
+
+    var is_first = tbp_gp(ex_st.share(), "first").as_bool()
+    ex_st.set_str("first", JsVal.of_bool(false))
+    var req = JsVal.of_object()
+    if is_first {
+        req.set_str("text", JsVal.of_str(wrapper))
+        req.set_str("submit", JsVal.of_bool(true))
+    } else {
+        req.set_str("text", JsVal.of_str(""))
+        req.set_str("submit", JsVal.of_bool(false))
+    }
+    req.set_str("signal", tbp_gp(dl, "signal"))
+
+    var terms = tbp_gp(ctx, "terminals")
+    var op_obj = JsVal.of_undefined()
+    var done_p = JsVal.of_undefined()
+    var send_err = JsVal.of_undefined()
+    var threw = false
+    try {
+        op_obj = tbp_call3(tbp_gp(terms.share(), "startSend"), terms, owner, id, req)
+        done_p = tbp_gp(op_obj.share(), "done")
+    } catch m {
+        send_err = take_thrown_val(m)
+        threw = true
+    }
+    if threw {
+        var rst_p = tbp_reset_shell(sh_st, tbp_gp(ex_st.share(), "owner"), "persistent bash send failed")
+        var es = JsVal.of_object()
+        es.set_str("err", send_err)
+        es.set_str("dl", tbp_gp(ex_st, "dl"))
+        return promise_then(rst_p, tbp_mk_cb("rethrow_after_reset", es.share()), tbp_mk_cb("rethrow_after_reset", es))
+    }
+    ex_st.set_str("curOp", op_obj)
+    return promise_then(done_p, tbp_mk_cb("after_send_ok", ex_st.share()), tbp_mk_cb("after_send_err", ex_st))
+}
+
+fn tbp_pause() JsVal {
+    if _tbp_pause_hook.len() > 0 {
+        return tbp_call0(_tbp_pause_hook.get(0).share(), JsVal.of_undefined())
+    }
+    return promise_resolve(JsVal.of_undefined())
+}
+
+fn tbp_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "noop" {
+        return JsVal.of_undefined()
+    }
+    if op == "apply_dispose" {
+        var sh_st = st
+        var lc = tbp_gp(sh_st.share(), "lifecycle")
+        var err = JsVal.of_object()
+        err.set_str("name", JsVal.of_str("Error"))
+        err.set_str("message", JsVal.of_str("tool-bash-persistent disposed during shell creation"))
+        var _ab = tbp_call1(tbp_gp(lc.share(), "abort"), lc, err)
+        var creating = tbp_gp(sh_st.share(), "creating")
+        var wait_p = tbp_all_settled(creating)
+        return promise_then(wait_p, tbp_mk_cb("dispose_close_live", sh_st), JsVal.of_undefined())
+    }
+    if op == "dispose_close_live" {
+        var live = tbp_gp(st.share(), "live")
+        var owners = tbp_gp(st.share(), "liveOwners")
+        var ctx = tbp_gp(st.share(), "ctx")
+        var keys = tbp_gp(live.share(), "keys")
+        var vals = tbp_gp(live.share(), "vals")
+        var tasks = JsVal.of_array()
+        var i = 0
+        while i < keys.arr_len() {
+            var oid = keys.arr_get(i).as_int()
+            var owner = tbp_map_get(owners.share(), oid)
+            var id = vals.arr_get(i)
+            if owner.tag() != TAG_UNDEF {
+                tasks.arr_push(tbp_close_shell(ctx.share(), owner, id, "tool-bash-persistent disposed"))
+            }
+            i = i + 1
+        }
+        live.set_str("keys", JsVal.of_array())
+        live.set_str("vals", JsVal.of_array())
+        return promise_all(tasks)
+    }
+    if op == "effect_setup" {
+        return tbp_mk_cb("apply_dispose", st)
+    }
+    if op == "owner_cleanup" {
+        var sh_st = tbp_gp(st.share(), "shSt")
+        var oid = tbp_gp(st, "oid").as_int()
+        tbp_map_del(tbp_gp(sh_st.share(), "pending"), oid)
+        tbp_map_del(tbp_gp(sh_st, "live"), oid)
+        return JsVal.of_undefined()
+    }
+    if op == "owner_effect_setup" {
+        return tbp_mk_cb("owner_cleanup", st)
+    }
+    if op == "init_after_cwd" {
+        var cwd = tbp_arg(args, 0)
+        var sh_st = tbp_gp(st.share(), "shSt")
+        var ctx = tbp_gp(sh_st.share(), "ctx")
+        var terms = tbp_gp(ctx, "terminals")
+        var sp_req = JsVal.of_object()
+        sp_req.set_str("type", tbp_gp(sh_st, "backendType"))
+        sp_req.set_str("cwd", cwd)
+        return tbp_call3(tbp_gp(terms.share(), "spawn"), terms, tbp_gp(st.share(), "owner"), sp_req, tbp_gp(st, "combined"))
+    }
+    if op == "init_after_spawn" {
+        var spawned = tbp_arg(args, 0)
+        var sh_st = tbp_gp(st.share(), "shSt")
+        var owner = tbp_gp(st.share(), "owner")
+        var oid = owner.container_id()
+        var sid = tbp_gp(spawned, "sessionId")
+        tbp_map_set(tbp_gp(sh_st.share(), "live"), oid, sid.share())
+        tbp_map_set(tbp_gp(sh_st.share(), "liveOwners"), oid, owner.share())
+        var installed = tbp_gp(sh_st.share(), "ownerInstalled")
+        if tbp_map_get(installed.share(), oid).tag() == TAG_UNDEF {
+            tbp_map_set(installed, oid, JsVal.of_bool(true))
+            var o_ctx = tbp_gp(owner.share(), "ctx")
+            var eff_fn = tbp_gp(o_ctx.share(), "effect")
+            if eff_fn.tag() == TAG_FUNC {
+                var oc_st = JsVal.of_object()
+                oc_st.set_str("shSt", sh_st.share())
+                oc_st.set_str("oid", JsVal.of_int(oid))
+                var _e = tbp_call2(eff_fn, o_ctx, tbp_mk_cb("owner_effect_setup", oc_st), JsVal.of_str("tool-bash-persistent owner cache cleanup"))
+            }
+        }
+        // Bash-specific init handshake: suppress input echo and history expansion.
+        var ctx = tbp_gp(sh_st, "ctx")
+        var terms = tbp_gp(ctx, "terminals")
+        var setup_req = JsVal.of_object()
+        setup_req.set_str("text", JsVal.of_str("stty -echo; set +H"))
+        setup_req.set_str("submit", JsVal.of_bool(true))
+        setup_req.set_str("signal", tbp_gp(st.share(), "combined"))
+        var setup = tbp_call3(tbp_gp(terms.share(), "startSend"), terms, owner, sid.share(), setup_req)
+        var s_st = JsVal.of_object()
+        s_st.set_str("sid", sid)
+        return promise_then(tbp_gp(setup, "done"), tbp_mk_cb("init_after_setup", s_st), JsVal.of_undefined())
+    }
+    if op == "init_after_setup" {
+        var result = tbp_arg(args, 0)
+        var sess_st = tbp_gp(result.share(), "sessionStatus")
+        var sk = tbp_gp(sess_st, "kind")
+        var wr = tbp_gp(result, "waitReason")
+        var is_exited = sk.tag() == TAG_STR && sk.as_str() == "exited"
+        var is_to = wr.tag() == TAG_STR && wr.as_str() == "timeout"
+        if is_exited || is_to {
+            throw_js_val(make_terminal_error("persistent bash shell did not accept initialization", "INIT_REJECTED", JsVal.of_undefined()))
+        }
+        return tbp_gp(st, "sid")
+    }
+    if op == "init_failed" {
+        var err = tbp_arg(args, 0)
+        var sh_st = tbp_gp(st.share(), "shSt")
+        var owner = tbp_gp(st, "owner")
+        var rst_p = tbp_reset_shell(sh_st, owner, "persistent bash initialization failed")
+        var es = JsVal.of_object()
+        es.set_str("err", err)
+        es.set_str("dl", JsVal.of_undefined())
+        return promise_then(rst_p, tbp_mk_cb("rethrow_after_reset", es.share()), tbp_mk_cb("rethrow_after_reset", es))
+    }
+    if op == "init_remove_creating" {
+        var sh_st = tbp_gp(st.share(), "shSt")
+        var creating = tbp_gp(sh_st.share(), "creating")
+        var target_id = tbp_gp(st, "tracked").container_id()
+        var next_c = JsVal.of_array()
+        var i = 0
+        while i < creating.arr_len() {
+            var item = creating.arr_get(i)
+            if item.container_id() != target_id {
+                next_c.arr_push(item)
+            }
+            i = i + 1
+        }
+        sh_st.set_str("creating", next_c)
+        return JsVal.of_undefined()
+    }
+    if op == "rethrow_after_reset" {
+        tbp_disarm(tbp_gp(st.share(), "dl"))
+        throw_js_val(tbp_gp(st, "err"))
+        return JsVal.of_undefined()
+    }
+    if op == "finish_exit_msg" {
+        var with_exit = tbp_gp(st, "withExit").as_str()
+        if with_exit.len() == 0 {
+            return JsVal.of_str(SHELL_RESET_MESSAGE)
+        }
+        return JsVal.of_str(with_exit + "\n" + SHELL_RESET_MESSAGE)
+    }
+    if op == "after_get_err" {
+        var err = tbp_arg(args, 0)
+        var upstream = tbp_gp(st.share(), "upstream")
+        var dl = tbp_gp(st, "dl")
+        var ab = tbp_gp(upstream.share(), "aborted")
+        var is_ab = ab.tag() == TAG_BOOL && ab.as_bool()
+        if is_ab && tbp_strict_eq(err.share(), tbp_gp(upstream, "reason")) {
+            tbp_disarm(dl)
+            return JsVal.of_str("")
+        }
+        tbp_disarm(dl)
+        throw_js_val(err)
+        return JsVal.of_undefined()
+    }
+    if op == "after_get_ok" {
+        var id = tbp_arg(args, 0)
+        var m = tbp_markers()
+        var start_m = tbp_gp(m.share(), "start").as_str()
+        var end_m = tbp_gp(m, "end").as_str()
+        var cmd = tbp_gp(st.share(), "command").as_str()
+        var wrapped = tbp_wrap_command(cmd, start_m.clone(), end_m.clone())
+        st.set_str("id", id)
+        st.set_str("start", JsVal.of_str(start_m))
+        st.set_str("end", JsVal.of_str(end_m))
+        st.set_str("wrapper", JsVal.of_str(wrapped))
+        st.set_str("first", JsVal.of_bool(true))
+        st.set_str("fallback", JsVal.of_str(""))
+        st.set_str("fallbackTruncated", JsVal.of_bool(false))
+        return tbp_exec_step(st)
+    }
+    if op == "after_send_err" {
+        var err = tbp_arg(args, 0)
+        var rst_p = tbp_reset_shell(tbp_gp(st.share(), "shSt"), tbp_gp(st.share(), "owner"), "persistent bash send failed")
+        var es = JsVal.of_object()
+        es.set_str("err", err)
+        es.set_str("dl", tbp_gp(st, "dl"))
+        return promise_then(rst_p, tbp_mk_cb("rethrow_after_reset", es.share()), tbp_mk_cb("rethrow_after_reset", es))
+    }
+    if op == "after_send_ok" {
+        var result = tbp_arg(args, 0)
+        var dl = tbp_gp(st.share(), "dl")
+        var op_obj = tbp_gp(st.share(), "curOp")
+        var inc_rd = JsVal.of_undefined()
+        try {
+            inc_rd = tbp_call0(tbp_gp(op_obj.share(), "readOutput"), op_obj)
+        } catch m {
+            tbp_disarm(dl)
+            throw_js_val(take_thrown_val(m))
+            return JsVal.of_undefined()
+        }
+        var delta_v = tbp_gp(inc_rd.share(), "delta")
+        var delta = ""
+        if delta_v.tag() == TAG_STR {
+            delta = delta_v.as_str()
+        }
+        var fb = tbp_gp(st.share(), "fallback").as_str()
+        if delta.len() > 0 {
+            fb = fb + delta
+        } else {
+            var vp_v = tbp_gp(result.share(), "viewport")
+            if vp_v.tag() == TAG_STR {
+                fb = vp_v.as_str()
+            }
+        }
+        st.set_str("fallback", JsVal.of_str(fb.clone()))
+        var fbt = tbp_gp(st.share(), "fallbackTruncated").as_bool()
+        var it = tbp_gp(inc_rd, "truncated")
+        if it.tag() == TAG_BOOL && it.as_bool() { fbt = true }
+        var rt = tbp_gp(result.share(), "truncated")
+        if rt.tag() == TAG_BOOL && rt.as_bool() { fbt = true }
+        st.set_str("fallbackTruncated", JsVal.of_bool(fbt))
+
+        var ctx = tbp_gp(st.share(), "ctx")
+        var owner = tbp_gp(st.share(), "owner")
+        var id = tbp_gp(st.share(), "id")
+        var sh_st = tbp_gp(st.share(), "shSt")
+        var start_m = tbp_gp(st.share(), "start").as_str()
+        var end_m = tbp_gp(st.share(), "end").as_str()
+        var max_out = tbp_to_pos_int(tbp_gp(st.share(), "maxOutputChars"))
+
+        var latest = JsVal.of_undefined()
+        try {
+            latest = tbp_read_page(ctx.share(), owner.share(), id.share(), 0)
+        } catch m {
+            tbp_disarm(dl)
+            throw_js_val(take_thrown_val(m))
+            return JsVal.of_undefined()
+        }
+        var timed_out = timeout_of(tbp_gp(dl.share(), "signal"), JsVal.of_str(TIMEOUT_CODE))
+        if timed_out.tag() != TAG_UNDEF {
+            var snap_t = JsVal.of_undefined()
+            try {
+                snap_t = tbp_retained_scrollback(ctx, owner.share(), id, latest)
+            } catch m {
+                tbp_disarm(dl)
+                throw_js_val(take_thrown_val(m))
+                return JsVal.of_undefined()
+            }
+            var snap_tt = ""
+            var st_v = tbp_gp(snap_t, "text")
+            if st_v.tag() == TAG_STR { snap_tt = st_v.as_str() }
+            var partial = tbp_render_captured(tbp_partial_output(snap_tt, start_m, end_m, fb, fbt), max_out)
+            var marked_partial = tbp_append_status_marker(partial, JsVal.of_str(TIMEOUT_STATUS_MARKER))
+            var secs = tbp_round_secs(tbp_gp(timed_out, "timeoutMs"))
+            var header = "Your command timed out after " + secs.to(Str) + " seconds or experienced an OOM error. Below is partial output:"
+            tbp_disarm(dl)
+            var rst_p = tbp_reset_shell(sh_st, owner, "persistent bash command timed out")
+            var msg_st = JsVal.of_object()
+            msg_st.set_str("msg", JsVal.of_str(header + "\n" + marked_partial + "\n" + SHELL_RESET_MESSAGE))
+            return promise_then(rst_p, tbp_mk_cb("return_msg", msg_st), JsVal.of_undefined())
+        }
+        var dl_sig = tbp_gp(dl.share(), "signal")
+        var ab = tbp_gp(dl_sig, "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            tbp_disarm(dl)
+            var rst_a = tbp_reset_shell(sh_st, owner, "persistent bash command aborted")
+            var msg_a = JsVal.of_object()
+            msg_a.set_str("msg", JsVal.of_str(""))
+            return promise_then(rst_a, tbp_mk_cb("return_msg", msg_a), JsVal.of_undefined())
+        }
+        var latest_txt_v = tbp_gp(latest.share(), "text")
+        var latest_txt = ""
+        if latest_txt_v.tag() == TAG_STR { latest_txt = latest_txt_v.as_str() }
+        if tbp_index_of(latest_txt, end_m.clone()) >= 0 {
+            var snap_c = JsVal.of_undefined()
+            try {
+                snap_c = tbp_retained_scrollback(ctx.share(), owner.share(), id.share(), latest.share())
+            } catch m {
+                tbp_disarm(dl)
+                throw_js_val(take_thrown_val(m))
+                return JsVal.of_undefined()
+            }
+            var snap_ct = ""
+            var sc_v = tbp_gp(snap_c, "text")
+            if sc_v.tag() == TAG_STR { snap_ct = sc_v.as_str() }
+            var complete = tbp_command_output(snap_ct, start_m.clone(), end_m.clone())
+            if complete.tag() != TAG_UNDEF {
+                tbp_disarm(dl)
+                return JsVal.of_str(tbp_render_captured(complete, max_out))
+            }
+        }
+        var sess_st = tbp_gp(result.share(), "sessionStatus")
+        var sk_v = tbp_gp(sess_st.share(), "kind")
+        if sk_v.tag() == TAG_STR && sk_v.as_str() == "exited" {
+            tbp_disarm(dl)
+            return tbp_respond_exit(ctx, sh_st, owner, id, sess_st, start_m, end_m, fb, fbt, max_out)
+        }
+        var wr_v = tbp_gp(result, "waitReason")
+        if wr_v.tag() == TAG_STR && wr_v.as_str() == "stdin_read" {
+            var snap_s = JsVal.of_undefined()
+            try {
+                snap_s = tbp_retained_scrollback(ctx, owner, id, latest)
+            } catch m {
+                tbp_disarm(dl)
+                throw_js_val(take_thrown_val(m))
+                return JsVal.of_undefined()
+            }
+            var snap_st = ""
+            var ss_v = tbp_gp(snap_s, "text")
+            if ss_v.tag() == TAG_STR { snap_st = ss_v.as_str() }
+            tbp_disarm(dl)
+            return JsVal.of_str(tbp_render_captured(tbp_partial_output(snap_st, start_m, end_m, fb, fbt), max_out))
+        }
+        return promise_then(tbp_pause(), tbp_mk_cb("next_step", st), JsVal.of_undefined())
+    }
+    if op == "next_step" {
+        return tbp_exec_step(st)
+    }
+    if op == "return_msg" {
+        return tbp_gp(st, "msg")
+    }
+    if op == "tool_render" {
+        var val = tbp_arg(args, 1)
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", val)
+        var out = JsVal.of_array()
+        out.arr_push(blk)
+        return out
+    }
+    if op == "tool_present_call" {
+        var cmd_args = tbp_arg(args, 0)
+        var out = JsVal.of_object()
+        out.set_str("card", JsVal.of_str("terminal"))
+        out.set_str("title", tbp_gp(cmd_args, "command"))
+        return out
+    }
+    if op == "queue_run" {
+        var exec_ctx = tbp_gp(st.share(), "execCtx")
+        var sig = tbp_gp(exec_ctx, "signal")
+        var ab = tbp_gp(sig.share(), "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            return promise_resolve(JsVal.of_str(""))
+        }
+        var sh_st = tbp_gp(st.share(), "shSt")
+        var ctx = tbp_gp(sh_st.share(), "ctx")
+        var owner = tbp_gp(st.share(), "owner")
+        var timeout_ms = tbp_gp(sh_st.share(), "timeoutMs")
+        var dl = deadline(sig.share(), timeout_ms, TIMEOUT_CODE)
+
+        var ex_st = JsVal.of_object()
+        ex_st.set_str("ctx", ctx.share())
+        ex_st.set_str("shSt", sh_st.share())
+        ex_st.set_str("owner", owner.share())
+        ex_st.set_str("command", tbp_gp(st, "command"))
+        ex_st.set_str("maxOutputChars", tbp_gp(sh_st.share(), "maxOutputChars"))
+        ex_st.set_str("upstream", sig)
+        ex_st.set_str("dl", dl.share())
+
+        var get_p = tbp_shells_get(sh_st, owner, tbp_gp(dl, "signal"))
+        return promise_then(get_p, tbp_mk_cb("after_get_ok", ex_st.share()), tbp_mk_cb("after_get_err", ex_st))
+    }
+    if op == "queue_clear" {
+        var queues = tbp_gp(st.share(), "queues")
+        var oid = tbp_gp(st.share(), "oid").as_int()
+        var tail = tbp_gp(st, "tail")
+        if tbp_strict_eq(tbp_map_get(queues.share(), oid), tail) {
+            tbp_map_del(queues, oid)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "tool_execute" {
+        var cmd_args = tbp_arg(args, 0)
+        var exec_ctx = tbp_arg(args, 1)
+        var cmd_v = tbp_gp(cmd_args, "command")
+        var cmd_s = ""
+        if cmd_v.tag() == TAG_STR {
+            cmd_s = cmd_v.as_str()
+        }
+        if tbp_trim(cmd_s.clone()).len() == 0 {
+            var vs = JsVal.of_array()
+            vs.arr_push(JsVal.of_str("command must be a non-empty string"))
+            return promise_reject(create_tool_args_error(vs))
+        }
+        var owner = tbp_gp(exec_ctx.share(), "agent")
+        if owner.tag() == TAG_UNDEF {
+            return promise_reject(create_tool_context_unavailable_error("bash requires an owning agent session", JsVal.of_undefined()))
+        }
+        var oid = owner.container_id()
+        var queues = tbp_gp(st.share(), "queues")
+        var prior = tbp_map_get(queues.share(), oid)
+        if prior.tag() == TAG_UNDEF {
+            prior = promise_resolve(JsVal.of_undefined())
+        }
+        var qst = JsVal.of_object()
+        qst.set_str("shSt", tbp_gp(st, "shSt"))
+        qst.set_str("owner", owner)
+        qst.set_str("command", JsVal.of_str(cmd_s))
+        qst.set_str("execCtx", exec_ctx)
+        var run_cb = tbp_mk_cb("queue_run", qst)
+        var run_p = promise_then(prior, run_cb.share(), run_cb)
+        var noop = tbp_mk_cb("noop", JsVal.of_undefined())
+        var tail = promise_then(run_p.share(), noop.share(), noop)
+        tbp_map_set(queues.share(), oid, tail.share())
+        var cl_st = JsVal.of_object()
+        cl_st.set_str("queues", queues)
+        cl_st.set_str("oid", JsVal.of_int(oid))
+        cl_st.set_str("tail", tail)
+        return promise_finally(run_p, tbp_mk_cb("queue_clear", cl_st))
+    }
+    return JsVal.of_undefined()
+}
+
+fn tbp_shells_get(sh_st JsVal, owner JsVal, signal JsVal) JsVal {
+    var oid = owner.container_id()
+    var pending = tbp_gp(sh_st.share(), "pending")
+    var existing = tbp_map_get(pending.share(), oid)
+    if existing.tag() != TAG_UNDEF {
+        return existing
+    }
+    var sigs = List<JsVal>.new()
+    sigs.push(signal)
+    var lc = tbp_gp(sh_st.share(), "lifecycle")
+    sigs.push(tbp_gp(lc, "signal"))
+    var combined = abort_signal_any(sigs)
+
+    var ctx = tbp_gp(sh_st.share(), "ctx")
+    var wd = tbp_gp(ctx, "workingDirectory")
+    var cwd_p = tbp_call2(tbp_gp(wd.share(), "ensure"), wd, owner.share(), combined.share())
+    var init_st = JsVal.of_object()
+    init_st.set_str("shSt", sh_st.share())
+    init_st.set_str("owner", owner)
+    init_st.set_str("combined", combined)
+    var p1 = promise_then(cwd_p, tbp_mk_cb("init_after_cwd", init_st.share()), JsVal.of_undefined())
+    var p2 = promise_then(p1, tbp_mk_cb("init_after_spawn", init_st.share()), JsVal.of_undefined())
+    var creation = promise_then(p2, JsVal.of_undefined(), tbp_mk_cb("init_failed", init_st))
+
+    var rm_st = JsVal.of_object()
+    rm_st.set_str("shSt", sh_st.share())
+    var tracked = promise_finally(creation, tbp_mk_cb("init_remove_creating", rm_st.share()))
+    rm_st.set_str("tracked", tracked.share())
+    tbp_gp(sh_st, "creating").arr_push(tracked.share())
+    tbp_map_set(pending, oid, tracked.share())
+    return tracked
+}
+
+type TbpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return tbp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TbpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Register one owner-scoped persistent `bash` tool (`apply`).
+pub fn apply(ctx JsVal, config JsVal) void {
+    var backend_v = tbp_gp(config.share(), "backendType")
+    var backend = DEFAULT_BACKEND_TYPE
+    if backend_v.tag() == TAG_STR {
+        backend = backend_v.as_str()
+    }
+    var timeout_v = tbp_gp(config.share(), "timeoutMs")
+    if is_nullable(timeout_v.share()) || timeout_v.tag() == TAG_UNDEF {
+        timeout_v = JsVal.of_int(DEFAULT_TIMEOUT_MS)
+    }
+    var max_out_v = tbp_gp(config.share(), "maxOutputChars")
+    if is_nullable(max_out_v.share()) || max_out_v.tag() == TAG_UNDEF {
+        max_out_v = JsVal.of_int(DEFAULT_MAX_OUTPUT_CHARS)
+    }
+    var desc_v = tbp_gp(config, "description")
+    var desc = DEFAULT_DESCRIPTION
+    if desc_v.tag() == TAG_STR {
+        desc = desc_v.as_str()
+    }
+
+    if tbp_trim(backend.clone()).len() == 0 {
+        throw_plain_error("Error", "tool-bash-persistent: backendType must be non-empty")
+    }
+    if !tbp_is_pos_safe_int(timeout_v.share()) {
+        throw_plain_error("Error", "tool-bash-persistent: timeoutMs must be a positive safe integer")
+    }
+    if timeout_v.tag() == TAG_FLOAT && timeout_v.as_f64() <= 2147483647.0d {
+        timeout_v = JsVal.of_int(timeout_v.as_f64().to(int))
+    }
+    if !tbp_is_pos_safe_int(max_out_v.share()) {
+        throw_plain_error("Error", "tool-bash-persistent: maxOutputChars must be a positive safe integer")
+    }
+    if max_out_v.tag() == TAG_FLOAT && max_out_v.as_f64() <= 2147483647.0d {
+        max_out_v = JsVal.of_int(max_out_v.as_f64().to(int))
+    }
+    if tbp_trim(desc.clone()).len() == 0 {
+        throw_plain_error("Error", "tool-bash-persistent: description must be non-empty")
+    }
+
+    var sh_st = JsVal.of_object()
+    sh_st.set_str("ctx", ctx.share())
+    sh_st.set_str("backendType", JsVal.of_str(backend))
+    sh_st.set_str("timeoutMs", timeout_v)
+    sh_st.set_str("maxOutputChars", max_out_v)
+    sh_st.set_str("pending", tbp_make_map())
+    sh_st.set_str("live", tbp_make_map())
+    sh_st.set_str("liveOwners", tbp_make_map())
+    sh_st.set_str("ownerInstalled", tbp_make_map())
+    sh_st.set_str("creating", JsVal.of_array())
+    sh_st.set_str("lifecycle", create_abort_controller())
+
+    var eff_fn = tbp_gp(ctx.share(), "effect")
+    if eff_fn.tag() == TAG_FUNC {
+        var _ef = tbp_call2(eff_fn, ctx.share(), tbp_mk_cb("effect_setup", sh_st.share()), JsVal.of_str("tool-bash-persistent shell cleanup"))
+    }
+
+    var reg_st = JsVal.of_object()
+    reg_st.set_str("shSt", sh_st)
+    reg_st.set_str("queues", tbp_make_map())
+
+    var cmd_param = JsVal.of_object()
+    cmd_param.set_str("type", JsVal.of_str("string"))
+    cmd_param.set_str("required", JsVal.of_bool(true))
+    cmd_param.set_str("description", JsVal.of_str("The bash command to run. Relative path is preferred in the command."))
+    var params = JsVal.of_object()
+    params.set_str("command", cmd_param)
+
+    var out_schema = JsVal.of_object()
+    out_schema.set_str("type", JsVal.of_str("string"))
+    var output = JsVal.of_object()
+    output.set_str("schema", out_schema)
+    output.set_str("render", tbp_mk_cb("tool_render", JsVal.of_undefined()))
+
+    var tool_def = JsVal.of_object()
+    tool_def.set_str("name", JsVal.of_str("bash"))
+    tool_def.set_str("description", JsVal.of_str(desc))
+    tool_def.set_str("parameters", params)
+    tool_def.set_str("output", output)
+    tool_def.set_str("execute", tbp_mk_cb("tool_execute", reg_st))
+    tool_def.set_str("presentCall", tbp_mk_cb("tool_present_call", JsVal.of_undefined()))
+
+    var tool = define_tool(tool_def)
+    var tools = tbp_gp(ctx, "tools")
+    var _r = tbp_call1(tbp_gp(tools.share(), "register"), tools, tool)
+}
