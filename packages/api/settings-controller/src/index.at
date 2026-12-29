@@ -6,11 +6,9 @@ use cosmokit.index.JsKey
 use cosmokit.index.JsVal
 use cosmokit.index.define_data_descriptor
 use cosmokit.index.is_nullable
-use cosmokit.index.js_get_prototype_of
 use schemastery.index.js_json_stringify
 use cordis.index.Context
 use cordis.index.JsCallable
-use cordis.index.new_error_with_stack
 use cordis.index.promise_reject
 use cordis.index.promise_resolve
 use cordis.index.promise_then
@@ -23,6 +21,7 @@ use cordis.index.throw_js_val
 use native_command.index.open_native_text_file
 use dsh_typert_protocol.index.REMOTE_METHOD_DESCRIPTOR
 use dsh_typert_protocol.index.TypertRemoteService
+use dsh_typert_protocol.index.is_remote_error_instance
 use dsh_typert_protocol.index.remote_error_create
 
 pub use credentials.CredentialsController
@@ -96,22 +95,16 @@ fn sc_is_aborted(signal JsVal) bool {
 }
 
 fn sc_is_error_instance(val JsVal) bool {
-    var vt = val.tag()
-    if vt != TAG_OBJECT && vt != TAG_ARRAY {
+    if val.tag() != TAG_OBJECT {
         return false
     }
-    var base = new_error_with_stack("", "")
-    var err_proto = js_get_prototype_of(base)
-    var cur = js_get_prototype_of(val)
-    var hops = 0
-    while hops < 24 && !is_nullable(cur.share()) {
-        if cur.share().same_ref(err_proto.share()) {
-            return true
-        }
-        cur = js_get_prototype_of(cur)
-        hops = hops + 1
+    if is_remote_error_instance(val.share()) {
+        return true
     }
-    return false
+    var nm = sc_gp(val.share(), "name")
+    var ms = sc_gp(val.share(), "message")
+    var st = sc_gp(val, "stack")
+    return nm.tag() == TAG_STR && ms.tag() == TAG_STR && st.tag() == TAG_STR
 }
 
 fn sc_stringify(val JsVal) Str {
@@ -145,7 +138,11 @@ fn sc_stringify(val JsVal) Str {
             if i > 0 {
                 out = out + ","
             }
-            out = out + sc_stringify(val.arr_get(i))
+            var item = val.arr_get(i)
+            var it = item.tag()
+            if it != TAG_NULL && it != TAG_UNDEF {
+                out = out + sc_stringify(item)
+            }
             i = i + 1
         }
         return out
@@ -402,10 +399,10 @@ fn sc_handle_write(this_arg JsVal, mode Str, args List<JsVal>) JsVal {
     st.set_str("settings", settings)
     st.set_str("ns", JsVal.of_str(ns_s))
     st.set_str("mode", JsVal.of_str(mode))
-    return promise_then(p, cc_wrap_noop_ok(st.share()), sc_mk_cb("write_err", st))
+    return promise_then(p, sc_wrap_noop_ok(st.share()), sc_mk_cb("write_err", st))
 }
 
-fn cc_wrap_noop_ok(st JsVal) JsVal {
+fn sc_wrap_noop_ok(st JsVal) JsVal {
     return sc_mk_cb("write_ok", st)
 }
 
@@ -463,7 +460,7 @@ fn sc_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
         var internals = sc_arg(args, 1)
         var refl = sc_gp(owner_ctx.share(), "reflect")
         var rid = 0
-        var rid_v = cc_rid_of(refl)
+        var rid_v = sc_rid_of(refl)
         if rid_v >= 0 {
             rid = rid_v
         }
@@ -631,7 +628,7 @@ fn sc_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     return JsVal.of_undefined()
 }
 
-fn cc_rid_of(refl JsVal) int {
+fn sc_rid_of(refl JsVal) int {
     var v = sc_gp(refl, "_root_id")
     if v.tag() == TAG_INT {
         return v.as_int()

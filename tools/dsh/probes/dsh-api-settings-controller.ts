@@ -103,7 +103,7 @@ async function case2(): Promise<void> {
   const ctx = new Context()
   const cc = new CredentialsController(ctx)
   const store: Record<string, string> = { DEEPSEEK_API_KEY: 'sk-seeded' }
-  let rejectMode: 'none' | 'error' | 'string' = 'none'
+  let rejectMode: 'none' | 'error' | 'string' | 'plain_msg' | 'plain_no_msg' | 'array' = 'none'
   ctx.provide('credentials', {
     describe: async (ref: string) => {
       if (ref === 'LEAKY_KEY') {
@@ -124,10 +124,15 @@ async function case2(): Promise<void> {
     set: async (ref: string, val: string) => {
       if (rejectMode === 'error') throw new Error('the stored document no longer parses')
       if (rejectMode === 'string') throw 'the store refused'
+      if (rejectMode === 'plain_msg') throw { message: 'secret detail' }
+      if (rejectMode === 'plain_no_msg') throw { code: 'ERR' }
+      if (rejectMode === 'array') throw ['a', 'b']
       store[ref] = val
+      return 'sk-should-not-return'
     },
     unset: async (ref: string) => {
       delete store[ref]
+      return 'sk-should-not-return'
     },
   } as never)
 
@@ -140,19 +145,30 @@ async function case2(): Promise<void> {
     missingKeys,
   })
 
-  await cc.set('OPENAI_API_KEY', 'sk-new')
+  const setRet = await cc.set('OPENAI_API_KEY', 'sk-new')
   const afterSet = await cc.describe(['OPENAI_API_KEY'])
-  await cc.unset('OPENAI_API_KEY')
+  const unsetRet = await cc.unset('OPENAI_API_KEY')
   const afterUnset = await cc.describe(['OPENAI_API_KEY'])
   rejectMode = 'error'
   const errRefusal = await catchAsync(() => cc.set('OPENAI_API_KEY', 'sk-secret'))
   rejectMode = 'string'
   const strRefusal = await catchAsync(() => cc.set('OPENAI_API_KEY', 'sk-secret'))
+  rejectMode = 'plain_msg'
+  const plainMsgRefusal = await catchAsync(() => cc.set('OPENAI_API_KEY', 'sk-secret'))
+  rejectMode = 'plain_no_msg'
+  const plainNoMsgRefusal = await catchAsync(() => cc.set('OPENAI_API_KEY', 'sk-secret'))
+  rejectMode = 'array'
+  const arrRefusal = await catchAsync(() => cc.set('OPENAI_API_KEY', 'sk-secret'))
   emit(cid, 2, 'write_and_refusal', {
+    setRetIsUndef: setRet === undefined,
+    unsetRetIsUndef: unsetRet === undefined,
     afterSet,
     afterUnset,
     errRefusal: errSnap(errRefusal),
     strRefusal: errSnap(strRefusal),
+    plainMsgRefusal: errSnap(plainMsgRefusal),
+    plainNoMsgRefusal: errSnap(plainNoMsgRefusal),
+    arrRefusal: errSnap(arrRefusal),
   })
   console.log(`CASE_PASS|${cid}`)
 }
@@ -291,7 +307,7 @@ async function case4(): Promise<void> {
   const cid = 'case_4_settings_open_document'
   const ctx = new Context()
   const openedPaths: string[] = []
-  let openMode: 'ok' | 'err' = 'ok'
+  let openMode: 'ok' | 'err' | 'err_abort' = 'ok'
   let prepMode: 'ok' | 'err' | 'err_abort' | 'deferred' = 'ok'
   let prepDeferred: { resolve: (v: string) => void } | undefined
   let activeAc = new AbortController()
@@ -318,6 +334,10 @@ async function case4(): Promise<void> {
     openTextFile: async (path: string, _signal: AbortSignal) => {
       openedPaths.push(path)
       if (openMode === 'err') throw new Error('no editor')
+      if (openMode === 'err_abort') {
+        activeAc.abort()
+        throw new Error('opening cancelled')
+      }
     },
   })
 
@@ -348,10 +368,15 @@ async function case4(): Promise<void> {
   ac3.abort()
   prepDeferred!.resolve('/tmp/late.yml')
   const abortDuringPrep = await pendingP
+  openMode = 'err_abort'
+  prepMode = 'ok'
+  activeAc = new AbortController()
+  const abortDuringOpen = await catchAsync(() => sc.openSettingsDocument(activeAc.signal))
   emit(cid, 2, 'open_prepare_edges', {
     prepErr: errSnap(prepErr),
     prepErrAbort: errSnap(prepErrAbort),
     abortDuringPrep: errSnap(abortDuringPrep),
+    abortDuringOpen: errSnap(abortDuringOpen),
     openedDelta: openedPaths.length - openedBefore,
   })
   console.log(`CASE_PASS|${cid}`)

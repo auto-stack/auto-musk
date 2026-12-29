@@ -129,6 +129,18 @@ class Plan206ApiSettingsControllerTest(unittest.TestCase):
                 'if sc_is_aborted(signal.share()) {\n            return promise_reject(remote_error_create(\n                "gateway/cancelled",\n                "settings document open was aborted",',
                 'if false {\n            return promise_reject(remote_error_create(\n                "gateway/cancelled",\n                "settings document open was aborted",',
             ),
+            (
+                "credentials_set_leaks_provider_value",
+                "packages/api/settings-controller/src/credentials.at",
+                '    return promise_then(p, cc_mk_cb("write_ok", JsVal.of_undefined()), cc_mk_cb("write_err", st))\n}\n\nfn cc_handle_unset',
+                '    return promise_then(p, JsVal.of_undefined(), cc_mk_cb("write_err", st))\n}\n\nfn cc_handle_unset',
+            ),
+            (
+                "plain_object_treated_as_error",
+                "packages/api/settings-controller/src/credentials.at",
+                "    return nm.tag() == TAG_STR && ms.tag() == TAG_STR && st.tag() == TAG_STR",
+                "    return true",
+            ),
         ]
 
         def run_one(mut: tuple[str, str, str, str]) -> tuple[str, int, str]:
