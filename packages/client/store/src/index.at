@@ -1,0 +1,1173 @@
+// Pure Auto `@deepseek-ai/dsh-client-store` mirrored from
+// `packages/client/store/src/index.ts`
+// (blob 09414e95e68895021df4aded5b3f42ea7f2c9c66) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// `zustand/vanilla`, `zustand/middleware`, `zustand/shallow`, and `immer`
+// (`produce`/`freeze`) are replaced by a self-contained pure-Auto snapshot store,
+// shallow-equality comparator, copy-on-write draft proxy producer, and dev deep
+// freezer (documented in `upstream/maps/packages/client/store/src/index.toml` `[gaps]`).
+// Browser globals (`localStorage`, `requestAnimationFrame`, `process.env.NODE_ENV`,
+// `console.error`) are abstracted via injectable pure-Auto host hooks.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_get_prototype_of
+use cosmokit.misc.js_same_value_zero
+use schemastery.index.js_json_parse
+use schemastery.index.js_json_stringify
+use cordis.index.JsCallable
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+
+// Contract types re-exported from `./contract.at`.
+pub use contract.ObservableSnapshot
+pub use contract.SnapshotSelectorHook
+pub use contract.MaybeSnapshotSelectorHook
+pub use contract.ActionsDecl
+pub use contract.BakedActions
+pub use contract.StoreSpec
+pub use contract.StoreInstance
+pub use contract.StoreHandle
+pub use contract.StoreFactory
+pub use contract.StoreDecl
+pub use contract.HandleOf
+pub use contract.BoundActions
+pub use contract.PropsStore
+pub use contract.DefineStore
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+/// Writable snapshot store (`SnapshotStore`).
+pub type SnapshotStore {
+    pub raw JsVal
+}
+
+/// Live engine store instance (`EngineStoreInstance`).
+pub type EngineStoreInstance {
+    pub raw JsVal
+}
+
+/// Engine-backed store handle (`EngineStoreHandle`).
+pub type EngineStoreHandle {
+    pub raw JsVal
+}
+
+// ============================================================================
+// Pure-Auto Injectable Browser / Environment Host Hooks
+// ============================================================================
+
+var _cs_storage_box List<JsVal> = List<JsVal>.new()
+var _cs_raf_box List<JsVal> = List<JsVal>.new()
+var _cs_reporter_box List<JsVal> = List<JsVal>.new()
+var _cs_node_env_box List<JsVal> = List<JsVal>.new()
+
+/// Inject a `localStorage`-like object `{ getItem, setItem, removeItem }` (or `undefined`).
+pub fn set_client_store_local_storage(storage JsVal) void {
+    if _cs_storage_box.len() == 0 {
+        _cs_storage_box.push(storage.move)
+    } else {
+        _cs_storage_box.set(0, storage.move)
+    }
+}
+
+/// Inject a `requestAnimationFrame(cb)` hook (or `undefined` for microtask fallback).
+pub fn set_client_store_raf(raf_fn JsVal) void {
+    if _cs_raf_box.len() == 0 {
+        _cs_raf_box.push(raf_fn.move)
+    } else {
+        _cs_raf_box.set(0, raf_fn.move)
+    }
+}
+
+/// Override `process.env.NODE_ENV` (default `"test"`).
+pub fn set_client_store_node_env(env Str) void {
+    var v = JsVal.of_str(env)
+    if _cs_node_env_box.len() == 0 {
+        _cs_node_env_box.push(v.move)
+    } else {
+        _cs_node_env_box.set(0, v.move)
+    }
+}
+
+/// Inject a `console.error(msg, err)` reporter hook (or `undefined`).
+pub fn set_client_store_error_reporter(fn_val JsVal) void {
+    if _cs_reporter_box.len() == 0 {
+        _cs_reporter_box.push(fn_val.move)
+    } else {
+        _cs_reporter_box.set(0, fn_val.move)
+    }
+}
+
+/// Reset all pure-Auto `dsh-client-store` host hooks to defaults.
+pub fn reset_client_store_hooks() void {
+    _cs_storage_box = List<JsVal>.new()
+    _cs_raf_box = List<JsVal>.new()
+    _cs_reporter_box = List<JsVal>.new()
+    _cs_node_env_box = List<JsVal>.new()
+}
+
+fn cs_get_storage() JsVal {
+    if _cs_storage_box.len() == 0 {
+        return JsVal.of_undefined()
+    }
+    return _cs_storage_box.get(0).share()
+}
+
+fn cs_get_raf() JsVal {
+    if _cs_raf_box.len() == 0 {
+        return JsVal.of_undefined()
+    }
+    return _cs_raf_box.get(0).share()
+}
+
+fn cs_is_production() bool {
+    if _cs_node_env_box.len() == 0 {
+        return false
+    }
+    var v = _cs_node_env_box.get(0).share()
+    return v.tag() == TAG_STR && v.as_str() == "production"
+}
+
+fn cs_report_error(msg Str, err JsVal) void {
+    if _cs_reporter_box.len() == 0 {
+        return
+    }
+    var rep = _cs_reporter_box.get(0).share()
+    if rep.tag() != TAG_FUNC {
+        return
+    }
+    var args = List<JsVal>.new()
+    args.push(JsVal.of_str(msg))
+    args.push(err.move)
+    var _r = proxy_apply(rep, JsVal.of_undefined(), args)
+}
+
+// ============================================================================
+// Generic JS Helpers
+// ============================================================================
+
+fn cs_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn cs_has_own(obj JsVal, key Str) bool {
+    if obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC {
+        return false
+    }
+    return obj.find_own_entry_slot(JsKey.str(key)) >= 0
+}
+
+fn cs_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn cs_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn cs_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn cs_is_array(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn cs_is_plain_object(v JsVal) bool {
+    if v.tag() != TAG_OBJECT {
+        return false
+    }
+    var proto = js_get_prototype_of(v)
+    if proto.tag() == TAG_NULL || proto.tag() == TAG_UNDEF {
+        return true
+    }
+    var obj_proto = js_get_prototype_of(JsVal.of_object())
+    return proto.same_ref(obj_proto)
+}
+
+fn cs_is_draftable(v JsVal) bool {
+    return cs_is_array(v.share()) || cs_is_plain_object(v)
+}
+
+fn cs_object_is(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta == TAG_NEG_ZERO || tb == TAG_NEG_ZERO {
+        return ta == TAG_NEG_ZERO && tb == TAG_NEG_ZERO
+    }
+    return js_same_value_zero(a, b)
+}
+
+fn cs_parse_array_index(key Str) int {
+    var n = key.len()
+    if n == 0 {
+        return -1
+    }
+    if n > 1 && key.sub(0, 1) == "0" {
+        return -1
+    }
+    var val = 0
+    var i = 0
+    while i < n {
+        var ch = key.char_at(i).to_codepoint()
+        if ch < 48 || ch > 57 {
+            return -1
+        }
+        val = val * 10 + (ch - 48)
+        i = i + 1
+    }
+    return val
+}
+
+fn cs_arr_copy_mutable(src JsVal) JsVal {
+    var out = JsVal.of_array()
+    var n = src.arr_len()
+    var i = 0
+    while i < n {
+        out.arr_push(src.arr_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+fn cs_obj_copy_mutable(src JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), cs_gp(src.share(), k))
+        i = i + 1
+    }
+    return out
+}
+
+fn cs_seen_has(seen JsVal, target JsVal) bool {
+    var i = 0
+    var n = seen.arr_len()
+    while i < n {
+        if seen.arr_get(i).same_ref(target.share()) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// ============================================================================
+// Pure-Auto `freeze` (immer dev-freeze semantics)
+// ============================================================================
+
+fn cs_deep_freeze(value JsVal, seen JsVal) JsVal {
+    if !cs_is_draftable(value.share()) {
+        return value
+    }
+    if cs_seen_has(seen.share(), value.share()) {
+        return value
+    }
+    seen.arr_push(value.share())
+    if cs_is_array(value.share()) {
+        var i = 0
+        var n = value.arr_len()
+        while i < n {
+            var _c = cs_deep_freeze(value.arr_get(i), seen.share())
+            i = i + 1
+        }
+    } else {
+        var keys = value.own_enumerable_string_keys()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            var _c = cs_deep_freeze(cs_gp(value.share(), k), seen.share())
+            i = i + 1
+        }
+    }
+    var _f = value.share().freeze()
+    return value
+}
+
+fn cs_dev_freeze(value JsVal) JsVal {
+    if cs_is_production() {
+        return value
+    }
+    return cs_deep_freeze(value, JsVal.of_array())
+}
+
+// ============================================================================
+// Public Helpers: notifySubscribers & shallowEqual
+// ============================================================================
+
+fn cs_snapshot_listeners(listeners JsVal) List<JsVal> {
+    var out = List<JsVal>.new()
+    if cs_is_array(listeners.share()) {
+        var i = 0
+        var n = listeners.arr_len()
+        while i < n {
+            out.push(listeners.arr_get(i))
+            i = i + 1
+        }
+        return out
+    }
+    var for_each = cs_gp(listeners.share(), "forEach")
+    if for_each.tag() == TAG_FUNC {
+        var collected = JsVal.of_array()
+        var _fe = cs_call_1(for_each, listeners, cs_mk_cb("collect_listener", collected.share()))
+        var i = 0
+        var n = collected.arr_len()
+        while i < n {
+            out.push(collected.arr_get(i))
+            i = i + 1
+        }
+        return out
+    }
+    return out
+}
+
+/// Notify an observer set without allowing one callback to starve the rest (`notifySubscribers`).
+pub fn notify_subscribers(listeners JsVal, label Str, args List<JsVal>) void {
+    var snap = cs_snapshot_listeners(listeners)
+    var i = 0
+    while i < snap.len() {
+        var listener = snap.get(i).share()
+        var call_args = List<JsVal>.new()
+        var j = 0
+        while j < args.len() {
+            call_args.push(args.get(j).share())
+            j = j + 1
+        }
+        var threw = false
+        var err = JsVal.of_undefined()
+        try {
+            var _r = proxy_apply(listener, JsVal.of_undefined(), call_args)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            cs_report_error(label.clone() + " subscriber failed:", err)
+        }
+        i = i + 1
+    }
+}
+
+/// Shallow equality for selector slices matching `zustand/shallow` (`shallowEqual`).
+pub fn shallow_equal(a JsVal, b JsVal) bool {
+    if cs_object_is(a.share(), b.share()) {
+        return true
+    }
+    var ta = a.tag()
+    var tb = b.tag()
+    var obj_a = ta == TAG_OBJECT || ta == TAG_ARRAY || ta == TAG_FROZEN_ARRAY
+    var obj_b = tb == TAG_OBJECT || tb == TAG_ARRAY || tb == TAG_FROZEN_ARRAY
+    if !obj_a || !obj_b {
+        return false
+    }
+    var ka = a.own_enumerable_string_keys()
+    var kb = b.own_enumerable_string_keys()
+    if ka.len() != kb.len() {
+        return false
+    }
+    var i = 0
+    while i < ka.len() {
+        var k = ka.get(i).clone()
+        if !cs_has_own(b.share(), k.clone()) && !(cs_is_array(b.share()) && cs_parse_array_index(k.clone()) >= 0 && cs_parse_array_index(k.clone()) < b.arr_len() && b.arr_has_slot(cs_parse_array_index(k.clone()))) {
+            return false
+        }
+        var va = JsVal.of_undefined()
+        if cs_is_array(a.share()) {
+            va = a.arr_get(cs_parse_array_index(k.clone()))
+        } else {
+            va = cs_gp(a.share(), k.clone())
+        }
+        var vb = JsVal.of_undefined()
+        if cs_is_array(b.share()) {
+            vb = b.arr_get(cs_parse_array_index(k))
+        } else {
+            vb = cs_gp(b.share(), k)
+        }
+        if !cs_object_is(va, vb) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// ============================================================================
+// Pure-Auto Copy-on-Write Draft Producer (`produce`)
+// ============================================================================
+
+var _cs_drafts List<JsVal> = List<JsVal>.new()
+
+fn cs_new_draft_state(base JsVal, parent_id int, parent_key Str) int {
+    var did = _cs_drafts.len()
+    var st = JsVal.of_object()
+    st.set_str("base", base.share())
+    st.set_str("copy", JsVal.of_undefined())
+    st.set_str("modified", JsVal.of_bool(false))
+    st.set_str("parentId", JsVal.of_int(parent_id))
+    st.set_str("parentKey", JsVal.of_str(parent_key))
+    st.set_str("childKeys", JsVal.of_array())
+    st.set_str("childIds", JsVal.of_array())
+    st.set_str("proxy", JsVal.of_undefined())
+    st.set_str("isArr", JsVal.of_bool(cs_is_array(base)))
+    _cs_drafts.push(st.move)
+    return did
+}
+
+fn cs_draft_get(did int) JsVal {
+    return _cs_drafts.get(did).share()
+}
+
+fn cs_draft_ensure_copy(did int) JsVal {
+    var st = cs_draft_get(did)
+    var copy = cs_gp(st.share(), "copy")
+    if copy.tag() != TAG_UNDEF {
+        return copy
+    }
+    var base = cs_gp(st.share(), "base")
+    var next = JsVal.of_undefined()
+    if cs_gp(st.share(), "isArr").as_bool() {
+        next = cs_arr_copy_mutable(base)
+    } else {
+        next = cs_obj_copy_mutable(base)
+    }
+    st.set_str("copy", next.share())
+    return next
+}
+
+fn cs_draft_mark_modified(did int) void {
+    var cur = did
+    var guard = 0
+    while cur >= 0 && guard < 128 {
+        var st = cs_draft_get(cur)
+        var _c = cs_draft_ensure_copy(cur)
+        if cs_gp(st.share(), "modified").as_bool() {
+            return
+        }
+        st.set_str("modified", JsVal.of_bool(true))
+        cur = cs_gp(st, "parentId").as_int()
+        guard = guard + 1
+    }
+}
+
+fn cs_draft_find_child(st JsVal, key Str) int {
+    var keys = cs_gp(st.share(), "childKeys")
+    var ids = cs_gp(st, "childIds")
+    var i = 0
+    var n = keys.arr_len()
+    while i < n {
+        if keys.arr_get(i).as_str() == key {
+            return ids.arr_get(i).as_int()
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn cs_draft_make_proxy(did int) JsVal {
+    var st = cs_draft_get(did)
+    var existing = cs_gp(st.share(), "proxy")
+    if existing.tag() != TAG_UNDEF {
+        return existing
+    }
+    var base = cs_gp(st.share(), "base")
+    var h JsProxyHandler = CsDraftHandler { draft_id: did }
+    var p = create_proxy(base, h)
+    st.set_str("proxy", p.share())
+    return p
+}
+
+fn cs_draft_current(did int) JsVal {
+    var st = cs_draft_get(did)
+    var copy = cs_gp(st.share(), "copy")
+    if copy.tag() != TAG_UNDEF {
+        return copy
+    }
+    return cs_gp(st, "base")
+}
+
+fn cs_draft_get_prop(did int, prop JsKey) JsVal {
+    var st = cs_draft_get(did)
+    var cur = cs_draft_current(did)
+    if !prop.is_str() {
+        return JsVal.of_undefined()
+    }
+    var key = prop.str_key.clone()
+    var is_arr = cs_gp(st.share(), "isArr").as_bool()
+    if is_arr {
+        if key == "length" {
+            return JsVal.of_int(cur.arr_len())
+        }
+        if key == "push" || key == "pop" || key == "shift" || key == "unshift" || key == "splice" || key == "reverse" || key == "sort" {
+            var mst = JsVal.of_object()
+            mst.set_str("draftId", JsVal.of_int(did))
+            mst.set_str("method", JsVal.of_str(key))
+            return cs_mk_cb("draft_arr_method", mst)
+        }
+        var idx = cs_parse_array_index(key.clone())
+        if idx < 0 {
+            return JsVal.of_undefined()
+        }
+        var existing_cid = cs_draft_find_child(st.share(), key.clone())
+        if existing_cid >= 0 {
+            return cs_draft_make_proxy(existing_cid)
+        }
+        var elem = cur.arr_get(idx)
+        if cs_is_draftable(elem.share()) {
+            var cid = cs_new_draft_state(elem, did, key.clone())
+            cs_gp(st.share(), "childKeys").arr_push(JsVal.of_str(key))
+            cs_gp(st, "childIds").arr_push(JsVal.of_int(cid))
+            return cs_draft_make_proxy(cid)
+        }
+        return elem
+    }
+    var existing_cid = cs_draft_find_child(st.share(), key.clone())
+    if existing_cid >= 0 {
+        return cs_draft_make_proxy(existing_cid)
+    }
+    var val = cs_gp(cur, key.clone())
+    if cs_is_draftable(val.share()) {
+        var cid = cs_new_draft_state(val, did, key.clone())
+        cs_gp(st.share(), "childKeys").arr_push(JsVal.of_str(key))
+        cs_gp(st, "childIds").arr_push(JsVal.of_int(cid))
+        return cs_draft_make_proxy(cid)
+    }
+    return val
+}
+
+fn cs_draft_set_prop(did int, prop JsKey, value JsVal) bool {
+    if !prop.is_str() {
+        return false
+    }
+    var key = prop.str_key.clone()
+    var st = cs_draft_get(did)
+    var is_arr = cs_gp(st.share(), "isArr").as_bool()
+    if is_arr {
+        var idx = cs_parse_array_index(key.clone())
+        if idx < 0 {
+            return false
+        }
+        var copy = cs_draft_ensure_copy(did)
+        cs_draft_mark_modified(did)
+        while copy.arr_len() <= idx {
+            copy.arr_push(JsVal.of_undefined())
+        }
+        copy.arr_set(idx, value)
+        // Drop any stale child draft at this index.
+        var ckeys = cs_gp(st.share(), "childKeys")
+        var cids = cs_gp(st, "childIds")
+        var i = 0
+        while i < ckeys.arr_len() {
+            if ckeys.arr_get(i).as_str() == key {
+                cids.arr_set(i, JsVal.of_int(-1))
+            }
+            i = i + 1
+        }
+        return true
+    }
+    var prev = cs_gp(cs_draft_current(did), key.clone())
+    if cs_object_is(prev, value.share()) && cs_has_own(cs_draft_current(did), key.clone()) {
+        return true
+    }
+    var copy = cs_draft_ensure_copy(did)
+    cs_draft_mark_modified(did)
+    copy.set_str(key.clone(), value)
+    var ckeys = cs_gp(st.share(), "childKeys")
+    var cids = cs_gp(st, "childIds")
+    var i = 0
+    while i < ckeys.arr_len() {
+        if ckeys.arr_get(i).as_str() == key {
+            cids.arr_set(i, JsVal.of_int(-1))
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn cs_draft_arr_method(did int, method Str, args List<JsVal>) JsVal {
+    var copy = cs_draft_ensure_copy(did)
+    cs_draft_mark_modified(did)
+    if method == "push" {
+        var i = 0
+        while i < args.len() {
+            copy.arr_push(args.get(i).share())
+            i = i + 1
+        }
+        return JsVal.of_int(copy.arr_len())
+    }
+    if method == "pop" {
+        var n = copy.arr_len()
+        if n == 0 {
+            return JsVal.of_undefined()
+        }
+        var last = copy.arr_get(n - 1)
+        copy.arr_splice_remove_one(n - 1)
+        return last
+    }
+    if method == "shift" {
+        var n = copy.arr_len()
+        if n == 0 {
+            return JsVal.of_undefined()
+        }
+        var first = copy.arr_get(0)
+        copy.arr_splice_remove_one(0)
+        return first
+    }
+    if method == "unshift" {
+        var merged = JsVal.of_array()
+        var i = 0
+        while i < args.len() {
+            merged.arr_push(args.get(i).share())
+            i = i + 1
+        }
+        var old_n = copy.arr_len()
+        i = 0
+        while i < old_n {
+            merged.arr_push(copy.arr_get(i))
+            i = i + 1
+        }
+        while copy.arr_len() > 0 {
+            copy.arr_splice_remove_one(copy.arr_len() - 1)
+        }
+        i = 0
+        while i < merged.arr_len() {
+            copy.arr_push(merged.arr_get(i))
+            i = i + 1
+        }
+        return JsVal.of_int(copy.arr_len())
+    }
+    if method == "reverse" {
+        var n = copy.arr_len()
+        var lo = 0
+        var hi = n - 1
+        while lo < hi {
+            var tmp = copy.arr_get(lo)
+            copy.arr_set(lo, copy.arr_get(hi))
+            copy.arr_set(hi, tmp)
+            lo = lo + 1
+            hi = hi - 1
+        }
+        return cs_draft_make_proxy(did)
+    }
+    if method == "splice" {
+        var n = copy.arr_len()
+        var start = 0
+        if args.len() > 0 && args.get(0).tag() == TAG_INT {
+            start = args.get(0).as_int()
+        }
+        if start < 0 { start = n + start }
+        if start < 0 { start = 0 }
+        if start > n { start = n }
+        var del_count = n - start
+        if args.len() > 1 && args.get(1).tag() == TAG_INT {
+            del_count = args.get(1).as_int()
+            if del_count < 0 { del_count = 0 }
+            if start + del_count > n { del_count = n - start }
+        }
+        var removed = JsVal.of_array()
+        var di = 0
+        while di < del_count {
+            removed.arr_push(copy.arr_get(start))
+            copy.arr_splice_remove_one(start)
+            di = di + 1
+        }
+        if args.len() > 2 {
+            var tail = JsVal.of_array()
+            var ti = start
+            while ti < copy.arr_len() {
+                tail.arr_push(copy.arr_get(ti))
+                ti = ti + 1
+            }
+            while copy.arr_len() > start {
+                copy.arr_splice_remove_one(copy.arr_len() - 1)
+            }
+            var ai = 2
+            while ai < args.len() {
+                copy.arr_push(args.get(ai).share())
+                ai = ai + 1
+            }
+            var ri = 0
+            while ri < tail.arr_len() {
+                copy.arr_push(tail.arr_get(ri))
+                ri = ri + 1
+            }
+        }
+        return removed
+    }
+    return JsVal.of_undefined()
+}
+
+fn cs_draft_finalize(did int) JsVal {
+    var st = cs_draft_get(did)
+    if !(cs_gp(st.share(), "modified").as_bool()) {
+        return cs_gp(st, "base")
+    }
+    var copy = cs_gp(st.share(), "copy")
+    var ckeys = cs_gp(st.share(), "childKeys")
+    var cids = cs_gp(st.share(), "childIds")
+    var is_arr = cs_gp(st, "isArr").as_bool()
+    var i = 0
+    var n = ckeys.arr_len()
+    while i < n {
+        var cid = cids.arr_get(i).as_int()
+        if cid >= 0 {
+            var child_st = cs_draft_get(cid)
+            if cs_gp(child_st, "modified").as_bool() {
+                var key = ckeys.arr_get(i).as_str()
+                var val = cs_draft_finalize(cid)
+                if is_arr {
+                    var idx = cs_parse_array_index(key)
+                    if idx >= 0 && idx < copy.arr_len() {
+                        copy.arr_set(idx, val)
+                    }
+                } else {
+                    copy.set_str(key, val)
+                }
+            }
+        }
+        i = i + 1
+    }
+    return copy
+}
+
+type CsDraftHandler as JsProxyHandler {
+    pub draft_id int
+
+    fn trap_get(_target JsVal, prop JsKey, _receiver JsVal) JsVal {
+        return cs_draft_get_prop(.draft_id, prop)
+    }
+
+    fn trap_set(_target JsVal, prop JsKey, value JsVal, _receiver JsVal) bool {
+        return cs_draft_set_prop(.draft_id, prop, value)
+    }
+
+    fn trap_has(_target JsVal, prop JsKey) bool {
+        if !prop.is_str() {
+            return false
+        }
+        var cur = cs_draft_current(.draft_id)
+        if cs_is_array(cur.share()) {
+            var idx = cs_parse_array_index(prop.str_key.clone())
+            return idx >= 0 && idx < cur.arr_len()
+        }
+        return cs_has_own(cur, prop.str_key)
+    }
+
+    fn trap_apply(_target JsVal, _this_arg JsVal, _args List<JsVal>) JsVal {
+        return JsVal.of_undefined()
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = CsDraftHandler { draft_id: .draft_id }
+        return h
+    }
+}
+
+fn cs_produce(base JsVal, mutator JsVal) JsVal {
+    if !cs_is_draftable(base.share()) {
+        var ret = cs_call_1(mutator, JsVal.of_undefined(), base.share())
+        if ret.tag() == TAG_UNDEF {
+            return base
+        }
+        return cs_dev_freeze(ret)
+    }
+    var mark = _cs_drafts.len()
+    var root_id = cs_new_draft_state(base.share(), -1, "")
+    var root_proxy = cs_draft_make_proxy(root_id)
+    var threw = false
+    var err = JsVal.of_undefined()
+    var ret = JsVal.of_undefined()
+    try {
+        ret = cs_call_1(mutator, JsVal.of_undefined(), root_proxy)
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    var result = JsVal.of_undefined()
+    if !threw {
+        if ret.tag() != TAG_UNDEF {
+            result = cs_dev_freeze(ret)
+        } else {
+            var finalized = cs_draft_finalize(root_id)
+            if !finalized.same_ref(base) {
+                result = cs_dev_freeze(finalized)
+            } else {
+                result = finalized
+            }
+        }
+    }
+    while _cs_drafts.len() > mark {
+        var _drop = _cs_drafts.remove(_cs_drafts.len() - 1)
+    }
+    if threw {
+        throw_js_val(err)
+        return JsVal.of_undefined()
+    }
+    return result
+}
+
+// ============================================================================
+// Internal Store Dispatch
+// ============================================================================
+
+fn cs_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), CsCb { op: op, st: st })
+}
+
+fn cs_set_state(core JsVal, next JsVal) void {
+    var prev = cs_gp(core.share(), "state")
+    if cs_object_is(prev, next.share()) {
+        return
+    }
+    core.set_str("state", next.share())
+    var raw_listeners = cs_gp(core, "rawListeners")
+    var i = 0
+    var n = raw_listeners.arr_len()
+    var snap = List<JsVal>.new()
+    while i < n {
+        snap.push(raw_listeners.arr_get(i))
+        i = i + 1
+    }
+    i = 0
+    while i < snap.len() {
+        var fn_v = snap.get(i).share()
+        var _r = cs_call_1(fn_v, JsVal.of_undefined(), next.share())
+        i = i + 1
+    }
+}
+
+fn cs_attach_persistence(core JsVal, name Str) void {
+    var storage = cs_get_storage()
+    if storage.tag() == TAG_UNDEF || storage.tag() == TAG_NULL {
+        return
+    }
+    var re_threw = false
+    var re_err = JsVal.of_undefined()
+    try {
+        var get_item = cs_gp(storage.share(), "getItem")
+        if get_item.tag() == TAG_FUNC {
+            var raw = cs_call_1(get_item, storage.share(), JsVal.of_str(name.clone()))
+            if raw.tag() == TAG_STR {
+                var parsed = js_json_parse(raw.as_str())
+                cs_set_state(core.share(), cs_dev_freeze(parsed))
+            }
+        }
+    } catch m {
+        re_threw = true
+        re_err = take_thrown_val(m)
+    }
+    if re_threw {
+        cs_report_error("snapshot store '" + name.clone() + "' rehydration failed:", re_err)
+    }
+    var pst = JsVal.of_object()
+    pst.set_str("name", JsVal.of_str(name))
+    cs_gp(core, "rawListeners").arr_push(cs_mk_cb("persist_write", pst))
+}
+
+fn cs_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "draft_arr_method" {
+        var did = cs_gp(st.share(), "draftId").as_int()
+        var method = cs_gp(st, "method").as_str()
+        return cs_draft_arr_method(did, method, args)
+    }
+    if op == "collect_listener" {
+        st.arr_push(cs_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "persist_write" {
+        var storage = cs_get_storage()
+        if storage.tag() == TAG_UNDEF || storage.tag() == TAG_NULL {
+            return JsVal.of_undefined()
+        }
+        var name = cs_gp(st, "name").as_str()
+        var state = cs_arg(args, 0)
+        var threw = false
+        var err = JsVal.of_undefined()
+        try {
+            var set_item = cs_gp(storage.share(), "setItem")
+            if set_item.tag() == TAG_FUNC {
+                var json_txt = js_json_stringify(state)
+                var call_args = List<JsVal>.new()
+                call_args.push(JsVal.of_str(name.clone()))
+                call_args.push(JsVal.of_str(json_txt))
+                var _si = proxy_apply(set_item, storage, call_args)
+            }
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            cs_report_error("snapshot store '" + name + "' persistence failed:", err)
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "sync_listener_wrap" {
+        var wrap_arr = JsVal.of_array()
+        wrap_arr.arr_push(st)
+        notify_subscribers(wrap_arr, "[client-store]", List<JsVal>.new())
+        return JsVal.of_undefined()
+    }
+    if op == "raf_flush_run" {
+        st.set_str("scheduled", JsVal.of_bool(false))
+        var listeners = cs_gp(st, "listeners")
+        notify_subscribers(listeners, "[client-store]", List<JsVal>.new())
+        return JsVal.of_undefined()
+    }
+    if op == "raf_schedule" {
+        if cs_gp(st.share(), "scheduled").as_bool() {
+            return JsVal.of_undefined()
+        }
+        st.set_str("scheduled", JsVal.of_bool(true))
+        var run_cb = cs_mk_cb("raf_flush_run", st)
+        var raf = cs_get_raf()
+        if raf.tag() == TAG_FUNC {
+            var _rf = cs_call_1(raf, JsVal.of_undefined(), run_cb)
+        } else {
+            var _mt = promise_then(promise_resolve(JsVal.of_undefined()), run_cb, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "unsub_raw" {
+        var core = cs_gp(st.share(), "core")
+        var target = cs_gp(st, "target")
+        var arr = cs_gp(core, "rawListeners")
+        var i = 0
+        while i < arr.arr_len() {
+            if arr.arr_get(i).same_ref(target.share()) {
+                arr.arr_splice_remove_one(i)
+                return JsVal.of_undefined()
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "unsub_raf" {
+        var target = cs_gp(st.share(), "target")
+        var arr = cs_gp(st, "listeners")
+        var i = 0
+        while i < arr.arr_len() {
+            if arr.arr_get(i).same_ref(target.share()) {
+                arr.arr_splice_remove_one(i)
+                return JsVal.of_undefined()
+            }
+            i = i + 1
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "store_get_snapshot" {
+        return cs_gp(st, "state")
+    }
+    if op == "store_subscribe" {
+        var listener = cs_arg(args, 0)
+        var is_raf = cs_gp(st.share(), "isRaf").as_bool()
+        if is_raf {
+            var raf_state = cs_gp(st, "rafState")
+            var listeners = cs_gp(raf_state, "listeners")
+            listeners.arr_push(listener.share())
+            var ust = JsVal.of_object()
+            ust.set_str("listeners", listeners)
+            ust.set_str("target", listener)
+            return cs_mk_cb("unsub_raf", ust)
+        }
+        var wrap = cs_mk_cb("sync_listener_wrap", listener)
+        cs_gp(st.share(), "rawListeners").arr_push(wrap.share())
+        var ust = JsVal.of_object()
+        ust.set_str("core", st)
+        ust.set_str("target", wrap)
+        return cs_mk_cb("unsub_raw", ust)
+    }
+    if op == "store_update" {
+        var mutator = cs_arg(args, 0)
+        var cur = cs_gp(st.share(), "state")
+        var next = cs_produce(cur, mutator)
+        cs_set_state(st, next)
+        return JsVal.of_undefined()
+    }
+    if op == "store_set" {
+        var next = cs_dev_freeze(cs_arg(args, 0))
+        cs_set_state(st, next)
+        return JsVal.of_undefined()
+    }
+    if op == "baked_action" {
+        var store = cs_gp(st.share(), "store")
+        var mutate = cs_gp(st, "mutate")
+        var invoke_st = JsVal.of_object()
+        invoke_st.set_str("mutate", mutate)
+        var p_arr = JsVal.of_array()
+        var i = 0
+        while i < args.len() {
+            p_arr.arr_push(args.get(i).share())
+            i = i + 1
+        }
+        invoke_st.set_str("params", p_arr)
+        var upd = cs_gp(store.share(), "update")
+        var _u = cs_call_1(upd, store, cs_mk_cb("baked_action_mut", invoke_st))
+        return JsVal.of_undefined()
+    }
+    if op == "baked_action_mut" {
+        var draft = cs_arg(args, 0)
+        var mutate = cs_gp(st.share(), "mutate")
+        var params = cs_gp(st, "params")
+        var call_args = List<JsVal>.new()
+        call_args.push(draft.move)
+        var i = 0
+        var n = params.arr_len()
+        while i < n {
+            call_args.push(params.arr_get(i))
+            i = i + 1
+        }
+        var _r = proxy_apply(mutate, JsVal.of_undefined(), call_args)
+        return JsVal.of_undefined()
+    }
+    if op == "clear_persisted" {
+        var pk_v = cs_gp(st, "persistKey")
+        if pk_v.tag() != TAG_STR {
+            return JsVal.of_undefined()
+        }
+        var storage = cs_get_storage()
+        if storage.tag() == TAG_UNDEF || storage.tag() == TAG_NULL {
+            return JsVal.of_undefined()
+        }
+        var threw = false
+        try {
+            var rm_item = cs_gp(storage.share(), "removeItem")
+            if rm_item.tag() == TAG_FUNC {
+                var _rm = cs_call_1(rm_item, storage, pk_v)
+            }
+        } catch _m {
+            threw = true
+        }
+        var _ignored = threw
+        return JsVal.of_undefined()
+    }
+    if op == "handle_create" {
+        var scope_v = cs_arg(args, 0)
+        var decl_p = cs_gp(st.share(), "persist")
+        var persist_key = JsVal.of_undefined()
+        if decl_p.tag() == TAG_STR {
+            if scope_v.tag() == TAG_STR {
+                persist_key = JsVal.of_str(decl_p.as_str() + "." + scope_v.as_str())
+            } else {
+                persist_key = decl_p
+            }
+        }
+        var init_fn = cs_gp(st.share(), "init")
+        var init_val = cs_call_0(init_fn, JsVal.of_undefined())
+        var opts = JsVal.of_undefined()
+        if persist_key.tag() == TAG_STR {
+            var po = JsVal.of_object()
+            po.set_str("name", persist_key.share())
+            opts = JsVal.of_object()
+            opts.set_str("persist", po)
+        }
+        var store = create_snapshot_store(init_val, opts)
+        var decl_actions = cs_gp(st, "actions")
+        var baked = JsVal.of_object()
+        var akeys = decl_actions.own_enumerable_string_keys()
+        var i = 0
+        while i < akeys.len() {
+            var ak = akeys.get(i).clone()
+            var ast = JsVal.of_object()
+            ast.set_str("store", store.share())
+            ast.set_str("mutate", cs_gp(decl_actions.share(), ak.clone()))
+            baked.set_str(ak, cs_mk_cb("baked_action", ast))
+            i = i + 1
+        }
+        var cp_st = JsVal.of_object()
+        cp_st.set_str("persistKey", persist_key)
+        var inst = JsVal.of_object()
+        inst.set_str("actions", baked)
+        inst.set_str("getSnapshot", cs_gp(store.share(), "getSnapshot"))
+        inst.set_str("subscribe", cs_gp(store.share(), "subscribe"))
+        inst.set_str("store", store)
+        inst.set_str("clearPersisted", cs_mk_cb("clear_persisted", cp_st))
+        return inst
+    }
+    return JsVal.of_undefined()
+}
+
+type CsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return cs_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+// ============================================================================
+// Public Store Constructors
+// ============================================================================
+
+/// Create a snapshot store (`createSnapshotStore`).
+pub fn create_snapshot_store(init JsVal, opts JsVal) JsVal {
+    var core = JsVal.of_object()
+    core.set_str("state", init)
+    core.set_str("rawListeners", JsVal.of_array())
+    var persist_obj = cs_gp(opts.share(), "persist")
+    if persist_obj.tag() == TAG_OBJECT {
+        var pname = cs_gp(persist_obj, "name")
+        if pname.tag() == TAG_STR {
+            cs_attach_persistence(core.share(), pname.as_str())
+        }
+    }
+    var flush_v = cs_gp(opts, "flush")
+    var is_raf = flush_v.tag() == TAG_STR && flush_v.as_str() == "raf"
+    core.set_str("isRaf", JsVal.of_bool(is_raf))
+    if is_raf {
+        var raf_state = JsVal.of_object()
+        raf_state.set_str("scheduled", JsVal.of_bool(false))
+        raf_state.set_str("listeners", JsVal.of_array())
+        core.set_str("rafState", raf_state.share())
+        core.get_prop(JsKey.str("rawListeners")).arr_push(cs_mk_cb("raf_schedule", raf_state))
+    }
+    var api = JsVal.of_object()
+    api.set_str("getSnapshot", cs_mk_cb("store_get_snapshot", core.share()))
+    api.set_str("subscribe", cs_mk_cb("store_subscribe", core.share()))
+    api.set_str("update", cs_mk_cb("store_update", core.share()))
+    api.set_str("set", cs_mk_cb("store_set", core))
+    return api
+}
+
+/// Declare a store handle (`defineStore`).
+pub fn define_store(decl JsVal) JsVal {
+    var handle = JsVal.of_object()
+    handle.set_str("spec", decl.share())
+    handle.set_str("create", cs_mk_cb("handle_create", decl))
+    return handle
+}
