@@ -106,7 +106,7 @@ async function case2(): Promise<void> {
       }
     },
   } as never)
-  const exec = new PwshLocalExecutor(ctx, {
+  const cfgObj = {
     cwd: makeVol('/work'),
     timeoutMs: makeVol(5000),
     maxTimeoutMs: makeVol(10000),
@@ -114,7 +114,11 @@ async function case2(): Promise<void> {
     maxSpillBytes: makeVol(65536),
     graceMs: makeVol(1500),
     pwshPath: makeVol('C:\\pwsh.exe'),
-  })
+  }
+  const exec = new PwshLocalExecutor(ctx, cfgObj)
+  const pwshBefore = exec.pwshPath
+  cfgObj.pwshPath.set('D:\\pwsh2.exe')
+  const pwshAfter = exec.pwshPath
 
   const shSpec = exec.resolve({
     command: 'Write-Output hi',
@@ -134,6 +138,8 @@ async function case2(): Promise<void> {
     stdoutMaxBytes: shSpec.stdoutMaxBytes,
     argv: seenSpawns[0]?.argv,
     envKeys: Object.keys((seenSpawns[0]?.env ?? {}) as Record<string, unknown>).sort(),
+    pwshBefore,
+    pwshAfter,
   })
   emit(cid, 2, 'output_and_result', {
     delta: read1.delta,
@@ -153,10 +159,10 @@ async function case3(): Promise<void> {
   const ctx = new Context()
   ctx.provide('subprocess', {
     spawn() {
-      throw new Error('boom-spawn')
+      throw new Error('boom-错误-é')
     },
   } as never)
-  const exec = new PwshLocalExecutor(ctx, {
+  const cfgObj = {
     cwd: makeVol('/work'),
     timeoutMs: makeVol(5000),
     maxTimeoutMs: makeVol(10000),
@@ -164,7 +170,11 @@ async function case3(): Promise<void> {
     maxSpillBytes: makeVol(65536),
     graceMs: makeVol(1500),
     pwshPath: makeVol('C:\\pwsh.exe'),
-  })
+  }
+  const exec = new PwshLocalExecutor(ctx, cfgObj)
+  const pwshBefore = exec.pwshPath
+  cfgObj.pwshPath.set('D:\\pwsh2.exe')
+  const pwshAfter = exec.pwshPath
 
   const shSpec = exec.resolve({ command: 'fail', sandboxPolicy: undefined })
   const proc = await exec.execute(shSpec)
@@ -172,6 +182,7 @@ async function case3(): Promise<void> {
   const read1 = proc.readOutput()
   const read2 = proc.readOutput()
   const obsErr = proc.observed.stderr.readFrom(0)
+  const obsSlice = proc.observed.stderr.readFrom(59)
   const killAgain = proc.kill()
   let rejectedMsg: string | null = null
   try {
@@ -180,15 +191,44 @@ async function case3(): Promise<void> {
     rejectedMsg = err instanceof Error ? err.message : String(err)
   }
 
+  let syncPrepMsg: string | null = null
+  try {
+    await (exec as unknown as { executeArgv: (s: unknown, p: unknown) => Promise<unknown> }).executeArgv(
+      shSpec,
+      () => { throw new Error('sync-prep-err') },
+    )
+  } catch (err) {
+    syncPrepMsg = err instanceof Error ? err.message : String(err)
+  }
+
+  const ac = new AbortController()
+  const raceSpec = exec.resolve({ command: 'race', onExpiry: 'none', signal: ac.signal, sandboxPolicy: undefined })
+  const racePromise = (exec as unknown as { executeArgv: (s: unknown, p: unknown) => Promise<unknown> }).executeArgv(
+    raceSpec,
+    () => new Promise(() => {}),
+  )
+  ac.abort(new Error('prep-aborted'))
+  let racePrepMsg: string | null = null
+  try {
+    await racePromise
+  } catch (err) {
+    racePrepMsg = err instanceof Error ? err.message : String(err)
+  }
+
   emit(cid, 1, 'sync_spawn_failure', {
     status: proc.status,
     delta1: read1.delta,
     delta2: read2.delta,
     obsText: obsErr.text,
+    obsNext: obsErr.nextOffset,
+    obsSliceText: obsSlice.text,
+    obsSliceNext: obsSlice.nextOffset,
   })
   emit(cid, 2, 'kill_and_result_rejection', {
     killAgain,
     rejectedMsg,
+    syncPrepMsg,
+    racePrepMsg,
   })
   console.log(`CASE_PASS|${cid}`)
 }

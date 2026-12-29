@@ -19,6 +19,6 @@
 2. `packages/shell/pwsh-local/` 零 `.rs`、零 CRLF、零 `use.rs`/`extern "C"`/`prop_own_value`。
 3. 负向篡改（`source_blob`）被 `check-source` 拒绝。
 4. 5 项唯一锚点变异全部被 `TS vs Auto divergence` 击杀。
-5. `python -B tools/dsh/verify.py compare 166` PASS（含 `executor.spec.ts` + `settings.spec.ts` 全量上游 Vitest `47/47` 与 3 条 Auto/TS 轨迹逐字节等价）。
+5. `python -B tools/dsh/verify.py compare 166` PASS（含 `executor.spec.ts` + `settings.spec.ts` 全量上游 Vitest：win32 为 `46` pass / `2` pending、非 win32 为 `47` pass / `1` pending，共 `48` 项，以及 3 条 Auto/TS 轨迹逐字节等价）。
 6. 独立只读复审 `VERDICT: PASS`（0 blocking）。
 7. `wt-guard.ps1` clean → `git rebase main` → `wt-guard.ps1` clean → `--ff-only` 合入 `main` 并清理 worktree/分支/空组目录，主干回放 `test_01`/`test_02`/`test_04` `3/3 OK`。

@@ -4,15 +4,21 @@
 
 use cosmokit.index.JsKey
 use cosmokit.index.JsVal
+use cosmokit.index.define_accessor
 use cosmokit.index.is_nullable
+use cosmokit.index.register_getter_backing
 use cordis.index.Context
 use cordis.index.JsCallable
-use cosmokit.index.define_accessor
+use cordis.index.JsProxyHandler
+use cordis.index.create_proxy
 use cordis.index.promise_reject
 use cordis.index.promise_resolve
 use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
 use cordis.index.proxy_apply
 use cordis.index.proxy_get
+use cordis.index.proxy_has
+use cordis.index.proxy_set
 use cordis.index.register_js_function
 use cordis.index.take_thrown_val
 use cordis.index.throw_js_val
@@ -20,8 +26,6 @@ use cordis.index.throw_plain_error
 use schemastery.index.schema_number
 use schemastery.index.schema_object
 use schemastery.index.schema_string
-use dsh_output_retention.index.or_decode_utf8
-use dsh_output_retention.index.or_encode_utf8
 use dsh_shell.index.ShellExecutor
 use dsh_shell.index.js_shell_executor_proto
 use dsh_timeout.index.MAX_TIMER_DELAY_MS
@@ -188,23 +192,9 @@ fn pwl_vol_get(cfg JsVal, key Str) JsVal {
 }
 
 fn pwl_ends_with_nl_safe(s Str) bool {
-    var total = s.len()
-    if total == 0 { return false }
-    var byte_pos = 0
-    var last_cp = 0
-    var i = 0
-    while byte_pos < total {
-        var cp = s.char_at(i).to_codepoint()
-        last_cp = cp
-        var step = 1
-        if cp <= 0x7F { step = 1 }
-        else if cp <= 0x7FF { step = 2 }
-        else if cp <= 0xFFFF { step = 3 }
-        else { step = 4 }
-        byte_pos = byte_pos + step
-        i = i + 1
-    }
-    return last_cp == 0x0A
+    var n = s.len()
+    if n == 0 { return false }
+    return s.char_at(n - 1).to_codepoint() == 0x0A
 }
 
 fn pwl_copy_own(dst JsVal, src JsVal) void {
@@ -232,19 +222,51 @@ fn pwl_final_output(reader JsVal) JsVal {
     return out
 }
 
-fn pwl_slice_utf8_bytes(note Str, from_byte int) Str {
-    var bytes = or_encode_utf8(note)
-    var total = bytes.len()
-    var start = from_byte
-    if start < 0 { start = 0 }
-    if start > total { start = total }
-    var sub = List<int>.new()
-    var i = start
-    while i < total {
-        sub.push(bytes.get(i))
+fn pwl_cp_utf8_len(cp int) int {
+    if cp <= 0x7F { return 1 }
+    if cp <= 0x7FF { return 2 }
+    if cp <= 0xFFFF { return 3 }
+    return 4
+}
+
+fn pwl_utf8_byte_len(s Str) int {
+    var nchars = s.len()
+    var total = 0
+    var i = 0
+    while i < nchars {
+        total = total + pwl_cp_utf8_len(s.char_at(i).to_codepoint())
         i = i + 1
     }
-    return or_decode_utf8(sub)
+    return total
+}
+
+fn pwl_slice_utf8_bytes(note Str, from_byte int) Str {
+    if from_byte <= 0 {
+        return note
+    }
+    var nchars = note.len()
+    var byte_pos = 0
+    var i = 0
+    while i < nchars {
+        var cp = note.char_at(i).to_codepoint()
+        var step = pwl_cp_utf8_len(cp)
+        if byte_pos == from_byte {
+            return note.slice(i, nchars).to(Str)
+        }
+        if byte_pos < from_byte && from_byte < byte_pos + step {
+            var rem = byte_pos + step - from_byte
+            var prefix = ""
+            var r = 0
+            while r < rem {
+                prefix = prefix + char.from_codepoint(0xFFFD).to(Str)
+                r = r + 1
+            }
+            return prefix + note.slice(i + 1, nchars).to(Str)
+        }
+        byte_pos = byte_pos + step
+        i = i + 1
+    }
+    return ""
 }
 
 fn pwl_err_detail(err JsVal) Str {
@@ -530,6 +552,38 @@ fn pwl_disarm(dl JsVal) void {
     }
 }
 
+fn pwl_cleanup_prep(st JsVal) void {
+    var sig = pwl_gp(st.share(), "sig")
+    var cb = pwl_gp(st, "abortCb")
+    if sig.tag() == TAG_UNDEF || cb.tag() != TAG_FUNC {
+        return
+    }
+    var rem = pwl_gp(sig.share(), "removeEventListener")
+    if rem.tag() == TAG_FUNC {
+        var _r = pwl_call_2(rem, sig, JsVal.of_str("abort"), cb)
+    }
+}
+
+fn pwl_settle_prep_err(st JsVal, err JsVal) JsVal {
+    if pwl_gp(st.share(), "settled").as_bool() {
+        return JsVal.of_undefined()
+    }
+    st.set_str("settled", JsVal.of_bool(true))
+    pwl_cleanup_prep(st.share())
+    var s_sig = pwl_gp(st.share(), "spawnSignal")
+    var on_exp = pwl_gp(st.share(), "onExpiry").as_str()
+    var sh_spec = pwl_gp(st.share(), "spec")
+    var cls = pwl_classify(on_exp.clone(), s_sig.share(), pwl_gp(sh_spec.share(), "signal"))
+    if pwl_gp(cls, "timedOut").as_bool() {
+        var res_p = pwl_finish_exec(pwl_gp(st.share(), "self"), sh_spec, JsVal.of_array(), true, pwl_gp(st.share(), "onStarted"), on_exp, s_sig, pwl_gp(st.share(), "dl"))
+        var _ok = pwl_call_1(pwl_gp(st, "resolve"), JsVal.of_undefined(), res_p)
+        return JsVal.of_undefined()
+    }
+    pwl_disarm(pwl_gp(st.share(), "dl"))
+    var _rj = pwl_call_1(pwl_gp(st, "reject"), JsVal.of_undefined(), err)
+    return JsVal.of_undefined()
+}
+
 fn pwl_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
     if op == "svc_ctor" {
         var ctx_js = pwl_arg(args, 0)
@@ -573,24 +627,7 @@ fn pwl_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
                 var ac = create_abort_controller()
                 sig = pwl_gp(ac, "signal")
             }
-            var ab = pwl_gp(sig.share(), "aborted")
-            if ab.tag() == TAG_BOOL && ab.as_bool() {
-                var cls = pwl_classify(on_expiry.clone(), spawn_sig.share(), pwl_gp(sh_spec.share(), "signal"))
-                if pwl_gp(cls, "timedOut").as_bool() {
-                    return pwl_finish_exec(this_arg, sh_spec, JsVal.of_array(), true, on_started, on_expiry, spawn_sig, dl)
-                }
-                pwl_disarm(dl)
-                return promise_reject(pwl_gp(sig, "reason"))
-            }
-            var prep_p = JsVal.of_undefined()
-            var prep_err = JsVal.of_undefined()
-            var prep_threw = false
-            try {
-                prep_p = pwl_call_1(argv_or_prep, JsVal.of_undefined(), sig.share())
-            } catch m {
-                prep_err = take_thrown_val(m)
-                prep_threw = true
-            }
+            var dfr = promise_with_resolvers()
             var pst = JsVal.of_object()
             pst.set_str("self", this_arg)
             pst.set_str("spec", sh_spec)
@@ -598,40 +635,78 @@ fn pwl_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
             pst.set_str("onExpiry", JsVal.of_str(on_expiry))
             pst.set_str("spawnSignal", spawn_sig)
             pst.set_str("dl", dl)
-            if prep_threw {
-                return pwl_dispatch("prep_err", pst, JsVal.of_undefined(), List<JsVal>.new())
+            pst.set_str("sig", sig.share())
+            pst.set_str("settled", JsVal.of_bool(false))
+            pst.set_str("resolve", pwl_gp(dfr.share(), "resolve"))
+            pst.set_str("reject", pwl_gp(dfr.share(), "reject"))
+            pst.set_str("abortCb", JsVal.of_undefined())
+
+            var ab = pwl_gp(sig.share(), "aborted")
+            if ab.tag() == TAG_BOOL && ab.as_bool() {
+                var _se0 = pwl_settle_prep_err(pst, pwl_gp(sig, "reason"))
+                return pwl_gp(dfr, "promise")
             }
-            return promise_then(prep_p, pwl_mk_cb("prep_ok", pst.share()), pwl_mk_cb("prep_err", pst))
+
+            var abort_cb = pwl_mk_cb("prep_abort", pst.share())
+            pst.set_str("abortCb", abort_cb.share())
+            var add_ev = pwl_gp(sig.share(), "addEventListener")
+            if add_ev.tag() == TAG_FUNC {
+                var opts = JsVal.of_object()
+                opts.set_str("once", JsVal.of_bool(true))
+                var _ae = pwl_call_3(add_ev, sig.share(), JsVal.of_str("abort"), abort_cb, opts)
+            }
+
+            var prep_p = JsVal.of_undefined()
+            var prep_err = JsVal.of_undefined()
+            var prep_threw = false
+            try {
+                prep_p = pwl_call_1(argv_or_prep, JsVal.of_undefined(), sig)
+            } catch m {
+                prep_err = take_thrown_val(m)
+                prep_threw = true
+            }
+            if prep_threw {
+                var _se1 = pwl_settle_prep_err(pst, prep_err)
+                return pwl_gp(dfr, "promise")
+            }
+            var _pt = promise_then(prep_p, pwl_mk_cb("prep_ok", pst.share()), pwl_mk_cb("prep_err", pst))
+            return pwl_gp(dfr, "promise")
         }
         return pwl_finish_exec(this_arg, sh_spec, argv_or_prep, false, on_started, on_expiry, spawn_sig, dl)
     }
+    if op == "prep_abort" {
+        var sig = pwl_gp(st.share(), "sig")
+        return pwl_settle_prep_err(st, pwl_gp(sig, "reason"))
+    }
     if op == "prep_ok" {
+        if pwl_gp(st.share(), "settled").as_bool() {
+            return JsVal.of_undefined()
+        }
+        st.set_str("settled", JsVal.of_bool(true))
+        pwl_cleanup_prep(st.share())
         var argv = pwl_arg(args, 0)
         var s_sig = pwl_gp(st.share(), "spawnSignal")
+        var sig = pwl_gp(st.share(), "sig")
         var on_exp = pwl_gp(st.share(), "onExpiry").as_str()
         var sh_spec = pwl_gp(st.share(), "spec")
-        var ab = pwl_gp(s_sig.share(), "aborted")
+        var ab = pwl_gp(sig.share(), "aborted")
         if ab.tag() == TAG_BOOL && ab.as_bool() {
             var cls = pwl_classify(on_exp.clone(), s_sig.share(), pwl_gp(sh_spec.share(), "signal"))
             if pwl_gp(cls, "timedOut").as_bool() {
-                return pwl_finish_exec(pwl_gp(st.share(), "self"), sh_spec, JsVal.of_array(), true, pwl_gp(st.share(), "onStarted"), on_exp, s_sig, pwl_gp(st, "dl"))
+                var res_t = pwl_finish_exec(pwl_gp(st.share(), "self"), sh_spec, JsVal.of_array(), true, pwl_gp(st.share(), "onStarted"), on_exp, s_sig, pwl_gp(st.share(), "dl"))
+                var _okt = pwl_call_1(pwl_gp(st, "resolve"), JsVal.of_undefined(), res_t)
+                return JsVal.of_undefined()
             }
-            pwl_disarm(pwl_gp(st, "dl"))
-            return promise_reject(pwl_gp(s_sig, "reason"))
+            pwl_disarm(pwl_gp(st.share(), "dl"))
+            var _rja = pwl_call_1(pwl_gp(st, "reject"), JsVal.of_undefined(), pwl_gp(sig, "reason"))
+            return JsVal.of_undefined()
         }
-        return pwl_finish_exec(pwl_gp(st.share(), "self"), sh_spec, argv, false, pwl_gp(st.share(), "onStarted"), on_exp, s_sig, pwl_gp(st, "dl"))
+        var res_ok = pwl_finish_exec(pwl_gp(st.share(), "self"), sh_spec, argv, false, pwl_gp(st.share(), "onStarted"), on_exp, s_sig, pwl_gp(st.share(), "dl"))
+        var _okv = pwl_call_1(pwl_gp(st, "resolve"), JsVal.of_undefined(), res_ok)
+        return JsVal.of_undefined()
     }
     if op == "prep_err" {
-        var err = pwl_arg(args, 0)
-        var s_sig = pwl_gp(st.share(), "spawnSignal")
-        var on_exp = pwl_gp(st.share(), "onExpiry").as_str()
-        var sh_spec = pwl_gp(st.share(), "spec")
-        var cls = pwl_classify(on_exp.clone(), s_sig.share(), pwl_gp(sh_spec.share(), "signal"))
-        if pwl_gp(cls, "timedOut").as_bool() {
-            return pwl_finish_exec(pwl_gp(st.share(), "self"), sh_spec, JsVal.of_array(), true, pwl_gp(st.share(), "onStarted"), on_exp, s_sig, pwl_gp(st, "dl"))
-        }
-        pwl_disarm(pwl_gp(st, "dl"))
-        return promise_reject(err)
+        return pwl_settle_prep_err(st, pwl_arg(args, 0))
     }
     if op == "empty_read" {
         var o = JsVal.of_object()
@@ -649,7 +724,7 @@ fn pwl_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
             return pwl_call_1(pwl_gp(er.share(), "readFrom"), er, JsVal.of_int(from_b))
         }
         var note = pwl_gp(st, "pfNote").as_str()
-        var blen = or_encode_utf8(note.clone()).len()
+        var blen = pwl_utf8_byte_len(note.clone())
         var o = JsVal.of_object()
         o.set_str("text", JsVal.of_str(pwl_slice_utf8_bytes(note, from_b)))
         o.set_str("nextOffset", JsVal.of_int(blen))
@@ -796,13 +871,40 @@ type PwlCb as JsCallable {
     }
 }
 
+type PwlProxyHandler as JsProxyHandler {
+    pub pad int
+
+    fn trap_get(target JsVal, prop JsKey, receiver JsVal) JsVal {
+        if prop.is_str() && prop.str_key == "pwshPath" {
+            return JsVal.of_str(pwl_get_pwsh_path(target))
+        }
+        return proxy_get(target, prop, receiver)
+    }
+
+    fn trap_set(target JsVal, prop JsKey, value JsVal, receiver JsVal) bool {
+        return proxy_set(target, prop, value, receiver)
+    }
+
+    fn trap_has(target JsVal, prop JsKey) bool {
+        return proxy_has(target, prop)
+    }
+
+    fn trap_apply(target JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+        return proxy_apply(target, this_arg, args)
+    }
+
+    fn clone_handler() JsProxyHandler {
+        var h JsProxyHandler = PwlProxyHandler { pad: .pad }
+        return h
+    }
+}
+
 /// Shared prototype for `PwshLocalExecutor`.
 pub fn js_pwsh_local_proto() JsVal {
     if _pwl_proto_box.len() == 0 {
         var p = JsVal.of_object_with_proto(js_shell_executor_proto())
-        var gcb = pwl_mk_cb("get_pwsh_path", JsVal.of_undefined())
-        p = define_accessor(p, JsKey.str("pwshPath"), -1, -1, false, true)
-        var _set_g = p.set_prop(JsKey.str("getPwshPath"), gcb)
+        var g_pwsh = register_getter_backing(JsKey.str("_resolvedPwshPath"), 0)
+        p = define_accessor(p, JsKey.str("pwshPath"), g_pwsh, -1, false, true)
         p.set_str("resolve", pwl_mk_cb("resolve", JsVal.of_undefined()))
         p.set_str("argv", pwl_mk_cb("argv", JsVal.of_undefined()))
         p.set_str("execute", pwl_mk_cb("execute", JsVal.of_undefined()))
@@ -842,7 +944,7 @@ pub type PwshLocalExecutor {
         base.set_str("config", config)
         base.set_str("_declaredPwshPath", decl)
         base.set_str("_resolvedPwshPath", JsVal.of_str(resolved))
-        return PwshLocalExecutor { js_val: base }
+        return PwshLocalExecutor { js_val: create_proxy(base, PwlProxyHandler { pad: 0 }) }
     }
 
     static fn ctor_js() JsVal {

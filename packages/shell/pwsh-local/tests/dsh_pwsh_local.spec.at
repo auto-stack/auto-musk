@@ -8,12 +8,14 @@ use cordis.index.JsCallable
 use cordis.index.drain_microtasks
 use cordis.index.promise_resolve
 use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
 use cordis.index.proxy_apply
 use cordis.index.proxy_get
 use cordis.index.register_js_function
 use cordis.index.take_thrown_val
 use cordis.index.throw_plain_error
 use schemastery.index.js_json_stringify
+use dsh_timeout.index.create_abort_controller
 use dsh_pwsh_local.index.ENCODING_PREAMBLE
 use dsh_pwsh_local.index.PwshLocalExecutor
 use dsh_pwsh_local.index.assert_serviceable_pwsh_config
@@ -133,8 +135,16 @@ fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
         return h
     }
     if op == "spawn_throw" {
-        throw_plain_error("Error", "boom-spawn")
+        throw_plain_error("Error", "boom-错误-é")
         return JsVal.of_undefined()
+    }
+    if op == "prep_sync_throw" {
+        throw_plain_error("Error", "sync-prep-err")
+        return JsVal.of_undefined()
+    }
+    if op == "prep_never" {
+        var d = promise_with_resolvers()
+        return gp(d, "promise")
     }
     return JsVal.of_undefined()
 }
@@ -197,22 +207,18 @@ fn sp_cp_utf8_len(cp int) int {
 }
 
 fn str_gt(a Str, b Str) bool {
-    var ab = a.len()
-    var bb = b.len()
-    var bp_a = 0
-    var bp_b = 0
+    var an = a.len()
+    var bn = b.len()
     var i = 0
-    while bp_a < ab && bp_b < bb {
+    while i < an && i < bn {
         var ca = a.char_at(i).to_codepoint()
         var cb = b.char_at(i).to_codepoint()
         if ca != cb {
             return ca > cb
         }
-        bp_a = bp_a + sp_cp_utf8_len(ca)
-        bp_b = bp_b + sp_cp_utf8_len(cb)
         i = i + 1
     }
-    return bp_a < ab
+    return i < an
 }
 
 fn sort_strs(arr List<Str>) JsVal {
@@ -289,7 +295,12 @@ fn case_2() void {
     var st = JsVal.of_object(); st.set_str("spawns", spawns.share())
     var sub = JsVal.of_object(); sub.set_str("spawn", mk_cb("spawn_ok", st))
     var _ps = call_2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("subprocess"), sub)
-    var exec = PwshLocalExecutor.create(ctx, make_exec_cfg()).js_val
+    var cfg_obj = make_exec_cfg()
+    var exec = PwshLocalExecutor.create(ctx, cfg_obj.share()).js_val
+    var pwsh_before = gp(exec.share(), "pwshPath")
+    var pp_vol = gp(cfg_obj, "pwshPath")
+    var _ps2 = call_1(gp(pp_vol.share(), "set"), pp_vol, JsVal.of_str("D:\\pwsh2.exe"))
+    var pwsh_after = gp(exec.share(), "pwshPath")
 
     var req_env = JsVal.of_object(); req_env.set_str("FOO", JsVal.of_str("1"))
     var req_denv = JsVal.of_object(); req_denv.set_str("BAR", JsVal.of_str("2"))
@@ -314,6 +325,8 @@ fn case_2() void {
     f1.set_str("stdoutMaxBytes", gp(sh_spec, "stdoutMaxBytes"))
     f1.set_str("argv", gp(sp0, "argv"))
     f1.set_str("envKeys", env_keys)
+    f1.set_str("pwshBefore", pwsh_before)
+    f1.set_str("pwshAfter", pwsh_after)
     emit_trace(cid, 1, "resolved_spec_and_spawn", f1)
 
     var sp_err = gp(rd1.share(), "stderrSpillPath")
@@ -337,7 +350,12 @@ fn case_3() void {
     var ctx = Context.new()
     var sub = JsVal.of_object(); sub.set_str("spawn", mk_cb("spawn_throw", JsVal.of_undefined()))
     var _ps = call_2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("subprocess"), sub)
-    var exec = PwshLocalExecutor.create(ctx, make_exec_cfg()).js_val
+    var cfg_obj = make_exec_cfg()
+    var exec = PwshLocalExecutor.create(ctx, cfg_obj.share()).js_val
+    var pwsh_before = gp(exec.share(), "pwshPath")
+    var pp_vol = gp(cfg_obj, "pwshPath")
+    var _ps2 = call_1(gp(pp_vol.share(), "set"), pp_vol, JsVal.of_str("D:\\pwsh2.exe"))
+    var pwsh_after = gp(exec.share(), "pwshPath")
 
     var req = JsVal.of_object()
     req.set_str("command", JsVal.of_str("fail"))
@@ -348,21 +366,46 @@ fn case_3() void {
     var rd1 = call_0(gp(proc.share(), "readOutput"), proc.share())
     var rd2 = call_0(gp(proc.share(), "readOutput"), proc.share())
     var obs_sr = gp(gp(proc.share(), "observed"), "stderr")
-    var obs_e = call_1(gp(obs_sr.share(), "readFrom"), obs_sr, JsVal.of_int(0))
+    var obs_e = call_1(gp(obs_sr.share(), "readFrom"), obs_sr.share(), JsVal.of_int(0))
+    var obs_sl = call_1(gp(obs_sr.share(), "readFrom"), obs_sr, JsVal.of_int(59))
     var kill_again = call_0(gp(proc.share(), "kill"), proc.share())
     var res_box = await_box(call_0(gp(proc.share(), "result"), proc.share()))
     var rej_msg = gp(gp(res_box, "reason"), "message")
+
+    var sync_p = call_2(gp(exec.share(), "executeArgv"), exec.share(), sh_spec.share(), mk_cb("prep_sync_throw", JsVal.of_undefined()))
+    var sync_box = await_box(sync_p)
+    var sync_prep_msg = gp(gp(sync_box, "reason"), "message")
+
+    var ac = create_abort_controller()
+    var r_req = JsVal.of_object()
+    r_req.set_str("command", JsVal.of_str("race"))
+    r_req.set_str("onExpiry", JsVal.of_str("none"))
+    r_req.set_str("signal", gp(ac.share(), "signal"))
+    r_req.set_str("sandboxPolicy", JsVal.of_undefined())
+    var r_spec = call_1(gp(exec.share(), "resolve"), exec.share(), r_req)
+    var race_p = call_2(gp(exec.share(), "executeArgv"), exec, r_spec, mk_cb("prep_never", JsVal.of_undefined()))
+    var ab_err = JsVal.of_object()
+    ab_err.set_str("name", JsVal.of_str("Error"))
+    ab_err.set_str("message", JsVal.of_str("prep-aborted"))
+    var _ab = call_1(gp(ac.share(), "abort"), ac, ab_err)
+    var race_box = await_box(race_p)
+    var race_prep_msg = gp(gp(race_box, "reason"), "message")
 
     var f1 = JsVal.of_object()
     f1.set_str("status", gp(proc, "status"))
     f1.set_str("delta1", gp(rd1, "delta"))
     f1.set_str("delta2", gp(rd2, "delta"))
-    f1.set_str("obsText", gp(obs_e, "text"))
+    f1.set_str("obsText", gp(obs_e.share(), "text"))
+    f1.set_str("obsNext", gp(obs_e, "nextOffset"))
+    f1.set_str("obsSliceText", gp(obs_sl.share(), "text"))
+    f1.set_str("obsSliceNext", gp(obs_sl, "nextOffset"))
     emit_trace(cid, 1, "sync_spawn_failure", f1)
 
     var f2 = JsVal.of_object()
     f2.set_str("killAgain", kill_again)
     f2.set_str("rejectedMsg", rej_msg)
+    f2.set_str("syncPrepMsg", sync_prep_msg)
+    f2.set_str("racePrepMsg", race_prep_msg)
     emit_trace(cid, 2, "kill_and_result_rejection", f2)
     print("CASE_PASS|" + cid)
 }
