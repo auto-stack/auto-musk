@@ -1,0 +1,478 @@
+// Auto behavioral spec for PLAN-165 (`@deepseek-ai/dsh-tool-str-replace-editor`, 1/1 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use schemastery.index.js_json_stringify
+use dsh_fs.index.fs_error_create
+use dsh_system_prompt.index.SystemPrompt
+use dsh_tools.index.ToolRuntime
+use dsh_tool_str_replace_editor.index.apply
+use dsh_tool_str_replace_editor.index.config_schema
+use dsh_tool_str_replace_editor.index.inject_services
+use dsh_tool_str_replace_editor.index.name
+
+const FN_REGULAR int = 0
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+const TAG_OBJECT int = 6
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() == TAG_UNDEF { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn init_svc(svc JsVal) void {
+    var init_fn = proxy_get(svc.share(), JsKey.sym(sym_init()), svc.share())
+    if init_fn.tag() == TAG_FUNC {
+        var _p = call_0(init_fn, svc)
+        drain_microtasks()
+    }
+}
+
+fn sp_cp_utf8_len(cp int) int {
+    if cp <= 0x7F { return 1 }
+    if cp <= 0x7FF { return 2 }
+    if cp <= 0xFFFF { return 3 }
+    return 4
+}
+
+fn sp_char_count(s Str) int {
+    var total = s.len()
+    var byte_pos = 0
+    var i = 0
+    while byte_pos < total {
+        byte_pos = byte_pos + sp_cp_utf8_len(s.char_at(i).to_codepoint())
+        i = i + 1
+    }
+    return i
+}
+
+fn sp_starts_with(s Str, prefix Str) bool {
+    var sn = sp_char_count(s.clone())
+    var pn = sp_char_count(prefix.clone())
+    if sn < pn { return false }
+    return s.slice(0, pn).to(Str) == prefix
+}
+
+fn sp_ends_with(s Str, suffix Str) bool {
+    var sn = sp_char_count(s.clone())
+    var xn = sp_char_count(suffix.clone())
+    if sn < xn { return false }
+    return s.slice(sn - xn, sn).to(Str) == suffix
+}
+
+fn sp_index_of(s Str, needle Str) int {
+    var sn = sp_char_count(s.clone())
+    var nn = sp_char_count(needle.clone())
+    var i = 0
+    while i + nn <= sn {
+        if s.slice(i, i + nn).to(Str) == needle { return i }
+        i = i + 1
+    }
+    return -1
+}
+
+fn make_target(p Str) JsVal {
+    var t = JsVal.of_object()
+    t.set_str("displayPath", JsVal.of_str(p.clone()))
+    t.set_str("canonicalPath", JsVal.of_str(p))
+    return t
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "fs_resolve" {
+        return promise_resolve(make_target(sp_arg(args, 0).as_str()))
+    }
+    if op == "fs_stat" {
+        var files = gp(st, "files")
+        var p = gp(sp_arg(args, 0), "displayPath").as_str()
+        var f = gp(files, p)
+        if f.tag() == TAG_UNDEF { return promise_resolve(JsVal.of_undefined()) }
+        var info = JsVal.of_object()
+        info.set_str("type", gp(f.share(), "type"))
+        info.set_str("version", gp(f.share(), "version"))
+        info.set_str("size", JsVal.of_int(gp(f, "content").as_str().len()))
+        return promise_resolve(info)
+    }
+    if op == "fs_read" {
+        var files = gp(st, "files")
+        var p = gp(sp_arg(args, 0), "displayPath").as_str()
+        var f = gp(files, p.clone())
+        if f.tag() == TAG_UNDEF {
+            return promise_reject(fs_error_create("missing " + p, "FS_NOT_FOUND", JsVal.of_undefined()))
+        }
+        return promise_resolve(gp(f, "content"))
+    }
+    if op == "fs_write" {
+        var mode = gp(st.share(), "sandboxMode")
+        var dp = gp(sp_arg(args, 0), "displayPath").as_str()
+        if mode.tag() == TAG_STR && mode.as_str() == "read-only" && sp_starts_with(dp.clone(), "/denied/") {
+            return promise_reject(fs_error_create("blocked", "FS_SANDBOX_DENIED", JsVal.of_undefined()))
+        }
+        var ver = gp(st.share(), "nextVer").as_int()
+        st.set_str("nextVer", JsVal.of_int(ver + 1))
+        var entry = JsVal.of_object()
+        entry.set_str("type", JsVal.of_str("file"))
+        entry.set_str("content", sp_arg(args, 1))
+        entry.set_str("version", JsVal.of_int(ver))
+        gp(st, "files").set_str(dp, entry)
+        var out = JsVal.of_object()
+        out.set_str("version", JsVal.of_int(ver))
+        return promise_resolve(out)
+    }
+    if op == "fs_list" {
+        var files = gp(st, "files")
+        var dp = gp(sp_arg(args, 0), "displayPath").as_str()
+        var prefix = dp.clone()
+        if !sp_ends_with(dp, "/") { prefix = prefix + "/" }
+        var plen = sp_char_count(prefix.clone())
+        var keys = files.own_enumerable_string_keys()
+        var seen = JsVal.of_object()
+        var out = JsVal.of_array()
+        var i = 0
+        while i < keys.len() {
+            var k = keys.get(i).clone()
+            if sp_starts_with(k.clone(), prefix.clone()) {
+                var rest = k.slice(plen, sp_char_count(k.clone())).to(Str)
+                var slash = sp_index_of(rest.clone(), "/")
+                var nm = rest.clone()
+                var ty = gp(gp(files.share(), k), "type")
+                if slash >= 0 {
+                    nm = rest.slice(0, slash).to(Str)
+                    ty = JsVal.of_str("directory")
+                }
+                if nm.len() > 0 && gp(seen.share(), nm.clone()).tag() == TAG_UNDEF {
+                    seen.set_str(nm.clone(), JsVal.of_bool(true))
+                    var row = JsVal.of_object()
+                    row.set_str("name", JsVal.of_str(nm.clone()))
+                    row.set_str("type", ty)
+                    row.set_str("target", make_target(prefix.clone() + nm))
+                    out.arr_push(row)
+                }
+            }
+            i = i + 1
+        }
+        return promise_resolve(out)
+    }
+    if op == "on_observed" {
+        var target = sp_arg(args, 0)
+        var obs = sp_arg(args, 1)
+        var kind = gp(obs, "kind").as_str()
+        var dp = gp(target, "displayPath").as_str()
+        st.arr_push(JsVal.of_str(kind + ":" + dp))
+        return JsVal.of_undefined()
+    }
+    if op == "policy_resolve" {
+        var p = JsVal.of_object()
+        p.set_str("mode", st)
+        return p
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn make_file(ty Str, content Str, ver int) JsVal {
+    var f = JsVal.of_object()
+    f.set_str("type", JsVal.of_str(ty))
+    f.set_str("content", JsVal.of_str(content))
+    f.set_str("version", JsVal.of_int(ver))
+    return f
+}
+
+fn mount_editor(files JsVal, cfg JsVal, sandbox_mode JsVal, with_policy bool) JsVal {
+    var ctx = Context.new()
+    var sp_cfg = JsVal.of_object(); sp_cfg.set_str("personaPrefix", JsVal.of_str(""))
+    init_svc(SystemPrompt.create(ctx, sp_cfg).js_val)
+    init_svc(ToolRuntime.create(ctx).js_val)
+    var st = JsVal.of_object()
+    st.set_str("files", files.share())
+    st.set_str("nextVer", JsVal.of_int(10))
+    st.set_str("sandboxMode", sandbox_mode.share())
+    var fs = JsVal.of_object()
+    if sandbox_mode.tag() != TAG_UNDEF {
+        fs.set_str("sandboxMode", sandbox_mode.share())
+    }
+    fs.set_str("resolve", mk_cb("fs_resolve", st.share()))
+    fs.set_str("stat", mk_cb("fs_stat", st.share()))
+    fs.set_str("readText", mk_cb("fs_read", st.share()))
+    fs.set_str("writeText", mk_cb("fs_write", st.share()))
+    fs.set_str("listDir", mk_cb("fs_list", st))
+    var _pf = call_2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("fs"), fs)
+    if with_policy && sandbox_mode.tag() != TAG_UNDEF {
+        var pol = JsVal.of_object()
+        pol.set_str("resolve", mk_cb("policy_resolve", sandbox_mode))
+        var _pp = call_2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("sandboxPolicy"), pol)
+    }
+    var observed = JsVal.of_array()
+    var _on = call_2(gp(ctx.js_val.share(), "on"), ctx.js_val.share(), JsVal.of_str("fs/observed"), mk_cb("on_observed", observed.share()))
+    apply(ctx.js_val.share(), cfg)
+    var tools = gp(ctx.js_val, "tools")
+    var tool = call_1(gp(tools.share(), "get"), tools, JsVal.of_str("str_replace_editor"))
+    var exec = JsVal.of_object()
+    exec.set_str("callId", JsVal.of_str("c1"))
+    exec.set_str("signal", JsVal.of_object())
+    var out = JsVal.of_object()
+    out.set_str("files", files)
+    out.set_str("observed", observed)
+    out.set_str("tool", tool)
+    out.set_str("exec", exec)
+    return out
+}
+
+fn case_1() void {
+    var cid = "case_1_config_and_view_operations"
+    var bad_max_msg = JsVal.of_null()
+    var cfg_bm = JsVal.of_object(); cfg_bm.set_str("maxOutputChars", JsVal.of_int(0))
+    try { apply(JsVal.of_object(), cfg_bm) } catch m { bad_max_msg = gp(take_thrown_val(m), "message") }
+
+    var bad_desc_msg = JsVal.of_null()
+    var cfg_bd = JsVal.of_object(); cfg_bd.set_str("description", JsVal.of_str("  \t "))
+    try { apply(JsVal.of_object(), cfg_bd) } catch m { bad_desc_msg = gp(take_thrown_val(m), "message") }
+
+    var files = JsVal.of_object()
+    files.set_str("/repo", make_file("directory", "", 1))
+    files.set_str("/repo/a.txt", make_file("file", "line1\nline2\nline3", 2))
+    files.set_str("/repo/.hidden", make_file("file", "secret", 3))
+    files.set_str("/repo/node_modules/pkg.js", make_file("file", "skip", 4))
+    files.set_str("/repo/sub/b.txt", make_file("file", "sub", 5))
+    files.set_str("/repo/sub/deep/c.txt", make_file("file", "deep", 6))
+    files.set_str("/repo/long.txt", make_file("file", "0123456789abcdef", 7))
+
+    var cfg = JsVal.of_object(); cfg.set_str("maxOutputChars", JsVal.of_int(120))
+    var b = mount_editor(files, cfg, JsVal.of_undefined(), false)
+    var tool = gp(b.share(), "tool")
+    var exec = gp(b.share(), "exec")
+    var ex_fn = gp(tool, "execute")
+
+    var vr = JsVal.of_array(); vr.arr_push(JsVal.of_int(2)); vr.arr_push(JsVal.of_int(-1))
+    var a1 = JsVal.of_object(); a1.set_str("command", JsVal.of_str("view")); a1.set_str("path", JsVal.of_str("/repo/a.txt")); a1.set_str("view_range", vr); a1.set_str("file_text", JsVal.of_null())
+    var view_range = gp(await_box(call_2(ex_fn.share(), tool.share(), a1, exec.share())), "val")
+
+    var vr_bad = JsVal.of_array(); vr_bad.arr_push(JsVal.of_int(3)); vr_bad.arr_push(JsVal.of_int(2))
+    var a2 = JsVal.of_object(); a2.set_str("command", JsVal.of_str("view")); a2.set_str("path", JsVal.of_str("/repo/a.txt")); a2.set_str("view_range", vr_bad)
+    var bad_r = await_box(call_2(ex_fn.share(), tool.share(), a2, exec.share()))
+    var bad_r_msg = gp(gp(bad_r, "reason"), "message")
+    var bad_r_ok = bad_r_msg.tag() == TAG_STR && bad_r_msg.as_str().contains("larger or equal")
+
+    var a3 = JsVal.of_object(); a3.set_str("command", JsVal.of_str("view")); a3.set_str("path", JsVal.of_str("/repo"))
+    var dir_list = gp(await_box(call_2(ex_fn.share(), tool.share(), a3, exec.share())), "val")
+
+    var a4 = JsVal.of_object(); a4.set_str("command", JsVal.of_str("view")); a4.set_str("path", JsVal.of_str("repo/a.txt"))
+    var rel_err = gp(gp(await_box(call_2(ex_fn.share(), tool.share(), a4, exec.share())), "reason"), "name")
+
+    var a5 = JsVal.of_object(); a5.set_str("command", JsVal.of_str("view")); a5.set_str("path", JsVal.of_str("/repo/long.txt"))
+    var clipped = gp(await_box(call_2(ex_fn.share(), tool.share(), a5, exec.share())), "val")
+    var clipped_ok = clipped.tag() == TAG_STR && clipped.as_str().contains("<response clipped>")
+
+    var a6 = JsVal.of_object(); a6.set_str("command", JsVal.of_str("view")); a6.set_str("path", JsVal.of_str("/repo/missing.txt"))
+    var missing_code = gp(gp(await_box(call_2(ex_fn, tool, a6, exec)), "reason"), "code")
+
+    var sc = config_schema()
+    var def_max = gp(gp(gp(gp(sc, "dict"), "maxOutputChars"), "meta"), "default")
+    var f1 = JsVal.of_object()
+    f1.set_str("name", JsVal.of_str(name))
+    f1.set_str("inject", inject_services())
+    f1.set_str("defaultMax", def_max)
+    f1.set_str("badMaxMsg", bad_max_msg)
+    f1.set_str("badDescMsg", bad_desc_msg)
+    f1.set_str("relErrCode", rel_err)
+    f1.set_str("badRangeOk", JsVal.of_bool(bad_r_ok))
+    f1.set_str("missingCode", missing_code)
+    emit_trace(cid, 1, "config_and_metadata", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("viewRange", view_range)
+    f2.set_str("dirList", dir_list)
+    f2.set_str("clippedHasMarker", JsVal.of_bool(clipped_ok))
+    f2.set_str("observedPaths", gp(b, "observed"))
+    emit_trace(cid, 2, "view_file_dir_and_clip", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_create_replace_insert_and_errors"
+    var files = JsVal.of_object()
+    files.set_str("/repo/edit.txt", make_file("file", "alpha\nbeta\nalpha\ngamma", 1))
+    files.set_str("/repo/uniq.txt", make_file("file", "one\ntwo\nthree", 2))
+    var b = mount_editor(files, JsVal.of_object(), JsVal.of_undefined(), false)
+    var tool = gp(b.share(), "tool")
+    var exec = gp(b.share(), "exec")
+    var ex_fn = gp(tool, "execute")
+
+    var a1 = JsVal.of_object(); a1.set_str("command", JsVal.of_str("create")); a1.set_str("path", JsVal.of_str("/repo/new.txt")); a1.set_str("file_text", JsVal.of_str("hello"))
+    var created = gp(await_box(call_2(ex_fn.share(), tool.share(), a1, exec.share())), "val")
+
+    var a2 = JsVal.of_object(); a2.set_str("command", JsVal.of_str("create")); a2.set_str("path", JsVal.of_str("/repo/new.txt")); a2.set_str("file_text", JsVal.of_str("dup"))
+    var dup_code = gp(gp(await_box(call_2(ex_fn.share(), tool.share(), a2, exec.share())), "reason"), "code")
+
+    var a3 = JsVal.of_object(); a3.set_str("command", JsVal.of_str("str_replace")); a3.set_str("path", JsVal.of_str("/repo/uniq.txt")); a3.set_str("old_str", JsVal.of_str("two")); a3.set_str("new_str", JsVal.of_null())
+    var null_new_name = gp(gp(await_box(call_2(ex_fn.share(), tool.share(), a3, exec.share())), "reason"), "name")
+
+    var a4 = JsVal.of_object(); a4.set_str("command", JsVal.of_str("str_replace")); a4.set_str("path", JsVal.of_str("/repo/edit.txt")); a4.set_str("old_str", JsVal.of_str("alpha")); a4.set_str("new_str", JsVal.of_str("ALPHA"))
+    var ambig_e = gp(await_box(call_2(ex_fn.share(), tool.share(), a4, exec.share())), "reason")
+    var ambig_code = gp(ambig_e.share(), "code")
+    var ambig_msg = gp(ambig_e, "message")
+    var ambig_ok = ambig_msg.tag() == TAG_STR && ambig_msg.as_str().contains("[1, 3]")
+
+    var a5 = JsVal.of_object(); a5.set_str("command", JsVal.of_str("str_replace")); a5.set_str("path", JsVal.of_str("/repo/uniq.txt")); a5.set_str("old_str", JsVal.of_str("zzz"))
+    var nf_code = gp(gp(await_box(call_2(ex_fn.share(), tool.share(), a5, exec.share())), "reason"), "code")
+
+    var a6 = JsVal.of_object(); a6.set_str("command", JsVal.of_str("str_replace")); a6.set_str("path", JsVal.of_str("/repo/uniq.txt")); a6.set_str("old_str", JsVal.of_str("two"))
+    var replaced = gp(await_box(call_2(ex_fn.share(), tool.share(), a6, exec.share())), "val")
+    var after_rep = gp(gp(gp(b.share(), "files"), "/repo/uniq.txt"), "content")
+
+    var a7 = JsVal.of_object(); a7.set_str("command", JsVal.of_str("insert")); a7.set_str("path", JsVal.of_str("/repo/uniq.txt")); a7.set_str("insert_line", JsVal.of_int(1)); a7.set_str("new_str", JsVal.of_str("INS"))
+    var inserted = gp(await_box(call_2(ex_fn.share(), tool.share(), a7, exec.share())), "val")
+    var after_ins = gp(gp(gp(b, "files"), "/repo/uniq.txt"), "content")
+
+    var a8 = JsVal.of_object(); a8.set_str("command", JsVal.of_str("insert")); a8.set_str("path", JsVal.of_str("/repo/uniq.txt")); a8.set_str("insert_line", JsVal.of_int(99)); a8.set_str("new_str", JsVal.of_str("X"))
+    var bad_ins_name = gp(gp(await_box(call_2(ex_fn, tool, a8, exec)), "reason"), "name")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("created", created)
+    f1.set_str("createDupCode", dup_code)
+    f1.set_str("nullNewName", null_new_name)
+    f1.set_str("ambigCode", ambig_code)
+    f1.set_str("ambigHasLines", JsVal.of_bool(ambig_ok))
+    f1.set_str("notFoundCode", nf_code)
+    emit_trace(cid, 1, "create_and_replace_errors", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("replaced", replaced)
+    f2.set_str("afterReplace", after_rep)
+    f2.set_str("inserted", inserted)
+    f2.set_str("afterInsert", after_ins)
+    f2.set_str("badInsertName", bad_ins_name)
+    emit_trace(cid, 2, "replace_delete_and_insert", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_sandbox_denial_and_present_call"
+    var b = mount_editor(JsVal.of_object(), JsVal.of_object(), JsVal.of_str("read-only"), true)
+    var tool = gp(b.share(), "tool")
+    var exec = gp(b, "exec")
+    var ex_fn = gp(tool.share(), "execute")
+    var pc_fn = gp(tool.share(), "presentCall")
+
+    var a1 = JsVal.of_object(); a1.set_str("command", JsVal.of_str("create")); a1.set_str("path", JsVal.of_str("/denied/f.txt")); a1.set_str("file_text", JsVal.of_str("x"))
+    var denied = gp(await_box(call_2(ex_fn, tool.share(), a1, exec)), "reason")
+
+    var pv_a = JsVal.of_object(); pv_a.set_str("command", JsVal.of_str("view")); pv_a.set_str("path", JsVal.of_str("/repo/a.txt"))
+    var pc_a = JsVal.of_object(); pc_a.set_str("command", JsVal.of_str("create")); pc_a.set_str("path", JsVal.of_str("/repo/a.txt")); pc_a.set_str("file_text", JsVal.of_str("hi"))
+    var pr_a = JsVal.of_object(); pr_a.set_str("command", JsVal.of_str("str_replace")); pr_a.set_str("path", JsVal.of_str("/repo/a.txt")); pr_a.set_str("old_str", JsVal.of_str("a")); pr_a.set_str("new_str", JsVal.of_str("b"))
+    var pi_a = JsVal.of_object(); pi_a.set_str("command", JsVal.of_str("insert")); pi_a.set_str("path", JsVal.of_str("/repo/a.txt")); pi_a.set_str("insert_line", JsVal.of_int(0)); pi_a.set_str("new_str", JsVal.of_str("top"))
+
+    var missing_ok = false
+    try {
+        var _b2 = mount_editor(JsVal.of_object(), JsVal.of_object(), JsVal.of_str("workspace-write"), false)
+    } catch m {
+        var em = gp(take_thrown_val(m), "message")
+        missing_ok = em.tag() == TAG_STR && em.as_str().contains("ctx.sandboxPolicy is missing")
+    }
+
+    var f1 = JsVal.of_object()
+    f1.set_str("deniedCode", gp(denied.share(), "code"))
+    f1.set_str("deniedMessage", gp(denied, "message"))
+    f1.set_str("missingPolicyHasMsg", JsVal.of_bool(missing_ok))
+    emit_trace(cid, 1, "sandbox_errors", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("presentView", call_1(pc_fn.share(), tool.share(), pv_a))
+    f2.set_str("presentCreate", call_1(pc_fn.share(), tool.share(), pc_a))
+    f2.set_str("presentReplace", call_1(pc_fn.share(), tool.share(), pr_a))
+    f2.set_str("presentInsert", call_1(pc_fn, tool, pi_a))
+    emit_trace(cid, 2, "present_call_views", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
