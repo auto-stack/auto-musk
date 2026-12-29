@@ -1,0 +1,515 @@
+// Pure Auto `@deepseek-ai/dsh-api-gateway` reconnecting RemoteStream mirrored from
+// `packages/api/gateway/src/client/remote-stream.ts`
+// (blob 00b398afd71d33941c63dead6a799887b7e63b99) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.JsCallable
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_async_iterator
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use dsh_timeout.index.abort_signal_any
+use dsh_timeout.index.create_abort_controller
+use dsh_typert_protocol.index.remote_error_create
+use dsh_typert_protocol.index.remote_error_of
+use client.stream_client.is_remote_stream_carrier_error
+
+const TAG_UNDEFINED int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+/// One item annotated with the physical Remote-stream generation (`RemoteStreamItem`).
+pub type RemoteStreamItem {
+    pub generation int
+    pub value JsVal
+    pub signal JsVal
+    pub accept JsVal
+}
+
+/// Domain-owned operations used by `RemoteStream` (`RemoteStreamOptions`).
+pub type RemoteStreamOptions {
+    pub name Str
+    pub open JsVal
+    pub ended JsVal
+    pub carrier_failed JsVal
+}
+
+fn rs_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn rs_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn rs_bool(v JsVal) bool {
+    return v.tag() == 2 && v.as_bool()
+}
+
+fn rs_call_0(f JsVal, t JsVal) JsVal {
+    return proxy_apply(f, t, List<JsVal>.new())
+}
+
+fn rs_call_1(f JsVal, t JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, t, a)
+}
+
+fn rs_call_2(f JsVal, t JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, t, a)
+}
+
+fn rs_call_3(f JsVal, t JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, t, a)
+}
+
+fn rs_make_err(msg Str) JsVal {
+    return new_error_with_stack(msg.clone(), "Error: " + msg + "\n    at remote-stream (<native>:1:1)")
+}
+
+fn rs_done_step() JsVal {
+    var o = JsVal.of_object()
+    o.set_str("value", JsVal.of_undefined())
+    o.set_str("done", JsVal.of_bool(true))
+    return o
+}
+
+fn rs_terminal_failure(err JsVal) JsVal {
+    var re = remote_error_of(err.share())
+    if re.tag() != TAG_UNDEFINED {
+        return re
+    }
+    var msg = ""
+    if err.tag() == TAG_OBJECT {
+        var mv = rs_gp(err.share(), "message")
+        if mv.tag() == TAG_STR { msg = mv.as_str() }
+    }
+    if msg.len() == 0 {
+        if err.tag() == TAG_STR { msg = err.as_str() }
+        else if err.tag() == TAG_INT { msg = err.as_int().to(Str) }
+        else { msg = "[object Object]" }
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("cause", err)
+    return remote_error_create("gateway/internal", msg, JsVal.of_object(), opts)
+}
+
+fn rs_wait_for_retry(conn JsVal, err JsVal, attempt int, sig JsVal) JsVal {
+    if rs_bool(rs_gp(sig.share(), "aborted")) {
+        return promise_reject(rs_gp(sig, "reason"))
+    }
+    var gen = rs_gp(conn, "generation")
+    var snap = rs_call_0(rs_gp(gen.share(), "getSnapshot"), gen.share())
+    if snap.tag() != TAG_UNDEFINED {
+        if attempt == 1 {
+            return promise_resolve(JsVal.of_undefined())
+        }
+        return promise_reject(err)
+    }
+    var pwr = promise_with_resolvers()
+    var wst = JsVal.of_object()
+    wst.set_str("finished", JsVal.of_bool(false))
+    wst.set_str("gen", gen.share())
+    wst.set_str("sig", sig.share())
+    wst.set_str("resolve", rs_gp(pwr.share(), "resolve"))
+    wst.set_str("reject", rs_gp(pwr.share(), "reject"))
+    wst.set_str("dispose", JsVal.of_undefined())
+    var on_abort = rs_mk_cb("retry_abort", wst.share())
+    var inspect = rs_mk_cb("retry_inspect", wst.share())
+    wst.set_str("onAbort", on_abort.share())
+    var disp = rs_call_1(rs_gp(gen.share(), "subscribe"), gen, inspect.share())
+    wst.set_str("dispose", disp.share())
+    if rs_bool(rs_gp(wst, "finished")) {
+        if disp.tag() == TAG_FUNC { var _d = rs_call_0(disp, JsVal.of_undefined()) }
+        return rs_gp(pwr, "promise")
+    }
+    var add_fn = rs_gp(sig.share(), "addEventListener")
+    if add_fn.tag() == TAG_FUNC {
+        var o = JsVal.of_object()
+        o.set_str("once", JsVal.of_bool(true))
+        var _a = rs_call_3(add_fn, sig.share(), JsVal.of_str("abort"), on_abort.share(), o)
+    }
+    if rs_bool(rs_gp(sig, "aborted")) {
+        var _ab = rs_call_0(on_abort, JsVal.of_undefined())
+    } else {
+        var _in = rs_call_0(inspect, JsVal.of_undefined())
+    }
+    return rs_gp(pwr, "promise")
+}
+
+fn rs_retry_finish(wst JsVal, has_err bool, err JsVal) void {
+    if rs_bool(rs_gp(wst.share(), "finished")) {
+        return
+    }
+    wst.set_str("finished", JsVal.of_bool(true))
+    var disp = rs_gp(wst.share(), "dispose")
+    if disp.tag() == TAG_FUNC { var _d = rs_call_0(disp, JsVal.of_undefined()) }
+    var sig = rs_gp(wst.share(), "sig")
+    var rm = rs_gp(sig.share(), "removeEventListener")
+    if rm.tag() == TAG_FUNC {
+        var _r = rs_call_2(rm, sig, JsVal.of_str("abort"), rs_gp(wst.share(), "onAbort"))
+    }
+    if has_err {
+        var _rj = rs_call_1(rs_gp(wst, "reject"), JsVal.of_undefined(), err)
+    } else {
+        var _rs = rs_call_1(rs_gp(wst, "resolve"), JsVal.of_undefined(), JsVal.of_undefined())
+    }
+}
+
+fn rs_end_generation(st JsVal) void {
+    var gac = rs_gp(st.share(), "genAbort")
+    st.set_str("genAbort", JsVal.of_undefined())
+    if gac.tag() != TAG_UNDEFINED {
+        var gsig = rs_gp(gac.share(), "signal")
+        if !rs_bool(rs_gp(gsig, "aborted")) {
+            var name = rs_gp(rs_gp(st, "options"), "name").as_str()
+            var _a = rs_call_1(rs_gp(gac.share(), "abort"), gac, rs_make_err(name + " generation ended"))
+        }
+    }
+    st.set_str("activeIter", JsVal.of_undefined())
+}
+
+fn rs_finish_lifetime(st JsVal) void {
+    var lt = rs_gp(st.share(), "lifetime")
+    var lsig = rs_gp(lt.share(), "signal")
+    if !rs_bool(rs_gp(lsig.share(), "aborted")) {
+        var name = rs_gp(rs_gp(st.share(), "options"), "name").as_str()
+        var _a = rs_call_1(rs_gp(lt.share(), "abort"), lt, rs_make_err(name + " consumer closed"))
+    }
+    var gac = rs_gp(st.share(), "genAbort")
+    if gac.tag() != TAG_UNDEFINED {
+        var _a2 = rs_call_1(rs_gp(gac.share(), "abort"), gac, rs_gp(lsig, "reason"))
+        st.set_str("genAbort", JsVal.of_undefined())
+    }
+    st.set_str("activeIter", JsVal.of_undefined())
+}
+
+fn rs_open_next_gen(st JsVal) JsVal {
+    var lt_sig = rs_gp(rs_gp(st.share(), "lifetime"), "signal")
+    if rs_bool(rs_gp(lt_sig.share(), "aborted")) {
+        rs_finish_lifetime(st)
+        return promise_resolve(rs_done_step())
+    }
+    var cur_rev = rs_gp(st.share(), "revision").as_int()
+    var obs_rev = rs_gp(st.share(), "observedRevision").as_int()
+    if obs_rev != cur_rev {
+        st.set_str("observedRevision", JsVal.of_int(cur_rev))
+        st.set_str("attempt", JsVal.of_int(0))
+    }
+    var gac = create_abort_controller()
+    st.set_str("genAbort", gac.share())
+    var sigs = List<JsVal>.new()
+    sigs.push(lt_sig)
+    sigs.push(rs_gp(gac.share(), "signal"))
+    var sig = abort_signal_any(sigs)
+    var gid = rs_gp(st.share(), "generation").as_int() + 1
+    st.set_str("generation", JsVal.of_int(gid))
+    st.set_str("genAccepted", JsVal.of_bool(false))
+    st.set_str("genRev", JsVal.of_int(cur_rev))
+    st.set_str("genSignal", sig.share())
+
+    var opts = rs_gp(st.share(), "options")
+    var src = JsVal.of_undefined()
+    var ok = true
+    var err = JsVal.of_undefined()
+    try {
+        src = rs_call_1(rs_gp(opts.share(), "open"), opts, sig)
+    } catch m {
+        err = take_thrown_val(m)
+        ok = false
+    }
+    if !ok {
+        return rs_handle_gen_error(st, err)
+    }
+    var af = proxy_get(src.share(), JsKey.sym(sym_async_iterator()), src.share())
+    var it = src.share()
+    if af.tag() == TAG_FUNC {
+        it = rs_call_0(af, src)
+    }
+    st.set_str("activeIter", it)
+    return rs_read_step(st)
+}
+
+fn rs_read_step(st JsVal) JsVal {
+    var lt_sig = rs_gp(rs_gp(st.share(), "lifetime"), "signal")
+    if rs_bool(rs_gp(lt_sig, "aborted")) {
+        rs_end_generation(st.share())
+        rs_finish_lifetime(st)
+        return promise_resolve(rs_done_step())
+    }
+    var it = rs_gp(st.share(), "activeIter")
+    if it.tag() == TAG_UNDEFINED {
+        return rs_open_next_gen(st)
+    }
+    var np = JsVal.of_undefined()
+    var ok = true
+    var err = JsVal.of_undefined()
+    try {
+        np = rs_call_0(rs_gp(it.share(), "next"), it)
+    } catch m {
+        err = take_thrown_val(m)
+        ok = false
+    }
+    if !ok {
+        return rs_handle_gen_error(st, err)
+    }
+    return promise_then(promise_resolve(np), rs_mk_cb("read_after_step", st.share()), rs_mk_cb("read_err", st))
+}
+
+fn rs_handle_gen_error(st JsVal, err JsVal) JsVal {
+    var lt_sig = rs_gp(rs_gp(st.share(), "lifetime"), "signal")
+    if rs_bool(rs_gp(lt_sig, "aborted")) {
+        rs_end_generation(st.share())
+        rs_finish_lifetime(st)
+        return promise_resolve(rs_done_step())
+    }
+    var gen_rev = rs_gp(st.share(), "genRev").as_int()
+    if gen_rev != rs_gp(st.share(), "revision").as_int() {
+        rs_end_generation(st.share())
+        return rs_open_next_gen(st)
+    }
+    if !is_remote_stream_carrier_error(err.share()) {
+        rs_end_generation(st.share())
+        rs_finish_lifetime(st)
+        return promise_reject(rs_terminal_failure(err))
+    }
+    var opts = rs_gp(st.share(), "options")
+    var cf = rs_gp(opts.share(), "carrierFailed")
+    if cf.tag() == TAG_FUNC {
+        var _cf = rs_call_1(cf, opts, err.share())
+    }
+    if gen_rev != rs_gp(st.share(), "revision").as_int() {
+        rs_end_generation(st.share())
+        return rs_open_next_gen(st)
+    }
+    var attempt = rs_gp(st.share(), "attempt").as_int() + 1
+    st.set_str("attempt", JsVal.of_int(attempt))
+    var wp = rs_wait_for_retry(rs_gp(st.share(), "connection"), err, attempt, rs_gp(st.share(), "genSignal"))
+    var rst = JsVal.of_object()
+    rst.set_str("st", st)
+    rst.set_str("genRev", JsVal.of_int(gen_rev))
+    return promise_then(wp, rs_mk_cb("after_retry_wait", rst.share()), rs_mk_cb("retry_wait_err", rst))
+}
+
+fn rs_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    var _t = this_arg
+    if op == "self_ret" { return st }
+    if op == "retry_abort" {
+        var sig = rs_gp(st.share(), "sig")
+        var err = rs_make_err("Remote stream retry aborted")
+        err.set_str("cause", rs_gp(sig, "reason"))
+        rs_retry_finish(st, true, err)
+        return JsVal.of_undefined()
+    }
+    if op == "retry_inspect" {
+        var gen = rs_gp(st.share(), "gen")
+        var snap = rs_call_0(rs_gp(gen.share(), "getSnapshot"), gen)
+        if snap.tag() != TAG_UNDEFINED {
+            rs_retry_finish(st, false, JsVal.of_undefined())
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "restart" {
+        var lt_sig = rs_gp(rs_gp(st.share(), "lifetime"), "signal")
+        if rs_bool(rs_gp(lt_sig, "aborted")) { return JsVal.of_undefined() }
+        st.set_str("revision", JsVal.of_int(rs_gp(st.share(), "revision").as_int() + 1))
+        var gac = rs_gp(st.share(), "genAbort")
+        if gac.tag() != TAG_UNDEFINED {
+            var name = rs_gp(rs_gp(st, "options"), "name").as_str()
+            var _a = rs_call_1(rs_gp(gac.share(), "abort"), gac, rs_make_err(name + " generation restarted"))
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "dispose" {
+        var closing = rs_gp(st.share(), "closing")
+        if closing.tag() != TAG_UNDEFINED { return closing }
+        var lt = rs_gp(st.share(), "lifetime")
+        var lt_sig = rs_gp(lt.share(), "signal")
+        if !rs_bool(rs_gp(lt_sig, "aborted")) {
+            var name = rs_gp(rs_gp(st.share(), "options"), "name").as_str()
+            var reason = rs_make_err(name + " disposed")
+            var _a1 = rs_call_1(rs_gp(lt.share(), "abort"), lt, reason.share())
+            var gac = rs_gp(st.share(), "genAbort")
+            if gac.tag() != TAG_UNDEFINED {
+                var _a2 = rs_call_1(rs_gp(gac.share(), "abort"), gac, reason)
+            }
+        }
+        var it = rs_gp(st.share(), "iterator")
+        if it.tag() == TAG_UNDEFINED { return promise_resolve(JsVal.of_undefined()) }
+        var rf = rs_gp(it.share(), "return")
+        var cp = promise_resolve(JsVal.of_undefined())
+        if rf.tag() == TAG_FUNC {
+            var ok = true
+            var rp = JsVal.of_undefined()
+            try { rp = rs_call_0(rf, it) } catch m { var _e = take_thrown_val(m); ok = false }
+            if ok {
+                cp = promise_then(promise_resolve(rp), rs_mk_cb("noop_undef", JsVal.of_undefined()), rs_mk_cb("noop_undef", JsVal.of_undefined()))
+            }
+        }
+        st.set_str("closing", cp.share())
+        return cp
+    }
+    if op == "noop_undef" { return JsVal.of_undefined() }
+    if op == "iter_open" {
+        if rs_bool(rs_gp(st.share(), "taken")) {
+            var name = rs_gp(rs_gp(st, "options"), "name").as_str()
+            throw_plain_error("Error", name + " already has a consumer")
+        }
+        st.set_str("taken", JsVal.of_bool(true))
+        var it = JsVal.of_object()
+        it.set_str("next", rs_mk_cb("read_next", st.share()))
+        it.set_str("return", rs_mk_cb("read_return", st.share()))
+        it.set_prop(JsKey.sym(sym_async_iterator()), rs_mk_cb("self_ret", it.share()))
+        st.set_str("iterator", it.share())
+        return it
+    }
+    if op == "read_next" {
+        return rs_read_step(st)
+    }
+    if op == "read_return" {
+        rs_end_generation(st.share())
+        rs_finish_lifetime(st)
+        return promise_resolve(rs_done_step())
+    }
+    if op == "read_after_step" {
+        var step = rs_arg(args, 0)
+        var lt_sig = rs_gp(rs_gp(st.share(), "lifetime"), "signal")
+        if rs_bool(rs_gp(lt_sig, "aborted")) {
+            rs_end_generation(st.share())
+            rs_finish_lifetime(st)
+            return promise_resolve(rs_done_step())
+        }
+        var gen_rev = rs_gp(st.share(), "genRev").as_int()
+        if gen_rev != rs_gp(st.share(), "revision").as_int() {
+            rs_end_generation(st.share())
+            return rs_open_next_gen(st)
+        }
+        if rs_bool(rs_gp(step.share(), "done")) {
+            var accepted = rs_bool(rs_gp(st.share(), "genAccepted"))
+            var opts = rs_gp(st.share(), "options")
+            var end_err = rs_call_1(rs_gp(opts.share(), "ended"), opts, JsVal.of_bool(accepted))
+            return rs_handle_gen_error(st, end_err)
+        }
+        var ast = JsVal.of_object()
+        ast.set_str("st", st.share())
+        ast.set_str("gac", rs_gp(st.share(), "genAbort"))
+        ast.set_str("rev", JsVal.of_int(gen_rev))
+        var item = JsVal.of_object()
+        item.set_str("generation", rs_gp(st.share(), "generation"))
+        item.set_str("value", rs_gp(step, "value"))
+        item.set_str("signal", rs_gp(st, "genSignal"))
+        item.set_str("accept", rs_mk_cb("item_accept", ast))
+        var out = JsVal.of_object()
+        out.set_str("value", item)
+        out.set_str("done", JsVal.of_bool(false))
+        return promise_resolve(out)
+    }
+    if op == "read_err" {
+        return rs_handle_gen_error(st, rs_arg(args, 0))
+    }
+    if op == "item_accept" {
+        var inner = rs_gp(st.share(), "st")
+        var same_gac bool = rs_gp(inner.share(), "genAbort").same_ref(rs_gp(st.share(), "gac"))
+        var same_rev bool = rs_gp(inner.share(), "revision").as_int() == rs_gp(st, "rev").as_int()
+        if !same_gac || !same_rev {
+            return JsVal.of_undefined()
+        }
+        inner.set_str("genAccepted", JsVal.of_bool(true))
+        inner.set_str("attempt", JsVal.of_int(0))
+        return JsVal.of_undefined()
+    }
+    if op == "after_retry_wait" {
+        var inner = rs_gp(st, "st")
+        rs_end_generation(inner.share())
+        return rs_open_next_gen(inner)
+    }
+    if op == "retry_wait_err" {
+        var inner = rs_gp(st.share(), "st")
+        var lt_sig = rs_gp(rs_gp(inner.share(), "lifetime"), "signal")
+        if rs_bool(rs_gp(lt_sig, "aborted")) {
+            rs_end_generation(inner.share())
+            rs_finish_lifetime(inner)
+            return promise_resolve(rs_done_step())
+        }
+        if rs_gp(st, "genRev").as_int() != rs_gp(inner.share(), "revision").as_int() {
+            rs_end_generation(inner.share())
+            return rs_open_next_gen(inner)
+        }
+        rs_end_generation(inner.share())
+        rs_finish_lifetime(inner)
+        return promise_reject(rs_terminal_failure(rs_arg(args, 0)))
+    }
+    return JsVal.of_undefined()
+}
+
+type RsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return rs_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = RsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn rs_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op, FN_REGULAR, false, JsVal.of_undefined(), RsCb { op: op, st: st })
+}
+
+/// Construct a reconnecting single-consumer stream (`RemoteStream`).
+pub fn create_remote_stream(connection JsVal, options JsVal) JsVal {
+    var lt = create_abort_controller()
+    var st = JsVal.of_object()
+    st.set_str("connection", connection)
+    st.set_str("options", options)
+    st.set_str("lifetime", lt.share())
+    st.set_str("genAbort", JsVal.of_undefined())
+    st.set_str("genSignal", JsVal.of_undefined())
+    st.set_str("genAccepted", JsVal.of_bool(false))
+    st.set_str("genRev", JsVal.of_int(0))
+    st.set_str("iterator", JsVal.of_undefined())
+    st.set_str("activeIter", JsVal.of_undefined())
+    st.set_str("closing", JsVal.of_undefined())
+    st.set_str("revision", JsVal.of_int(0))
+    st.set_str("observedRevision", JsVal.of_int(0))
+    st.set_str("attempt", JsVal.of_int(0))
+    st.set_str("generation", JsVal.of_int(0))
+    st.set_str("taken", JsVal.of_bool(false))
+
+    var obj = JsVal.of_object()
+    obj.set_str("signal", rs_gp(lt, "signal"))
+    obj.set_str("restart", rs_mk_cb("restart", st.share()))
+    obj.set_str("dispose", rs_mk_cb("dispose", st.share()))
+    obj.set_prop(JsKey.sym(sym_async_iterator()), rs_mk_cb("iter_open", st))
+    return obj
+}
