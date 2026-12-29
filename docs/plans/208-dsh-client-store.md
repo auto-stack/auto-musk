@@ -19,7 +19,7 @@
 1. `python -B tools/dsh/verify.py check-source 208` PASS（manifest、blob、symbol map）。
 2. `packages/client/store/` 零 `.rs`、零 CRLF、零 `use.rs` / `extern "C"` / `prop_own_value`。
 3. 负向篡改（`source_blob`）被 `check-source` 拒绝。
-4. 6 项唯一锚点变异全部被 `TS vs Auto divergence` 击杀。
-5. `python -B tools/dsh/verify.py compare 208` PASS（上游 spec `20/20` Vitest，4 条 Auto/TS 轨迹逐字节等价，严格 TS 类型探针 PASS）。
+4. 8 项唯一锚点变异全部被 `TS vs Auto divergence` 击杀。
+5. `python -B tools/dsh/verify.py compare 208` PASS（上游 spec `20/20` Vitest，4 个用例 / 8 条 Auto/TS 轨迹逐字节等价，严格 TS 类型探针 PASS）。
 6. 独立只读复审 `VERDICT: PASS`（`blocking_findings: 0`）。
 7. `wt-guard.ps1` clean → `git rebase main` → `wt-guard.ps1` clean → `--ff-only` 合入 `main` 并清理 worktree/分支/空组目录，主干回放 `test_01`/`test_02`/`test_04` `3/3 OK`。

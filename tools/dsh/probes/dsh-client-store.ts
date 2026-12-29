@@ -260,6 +260,32 @@ async function case4(): Promise<void> {
     else (globalThis as unknown as { localStorage: unknown }).localStorage = origStorage
   }
 
+  // Regression coverage for frozen arrays, read->replace->double-write, and structural array ops + sort
+  const regStore = createSnapshotStore({
+    a: { n: 1, m: 1 },
+    items: [{ n: 1 }],
+    nums: [3, 1, 2],
+  })
+  regStore.update((d) => {
+    void d.a
+    d.a = { n: 10, m: 1 }
+    d.a.n = 20
+    d.a.m = 99
+    d.items[0]!.n = 2
+    d.items.unshift({ n: 0 })
+    d.nums.sort((x, y) => x - y)
+  })
+  const regSnap = regStore.getSnapshot()
+  const otherStore = createSnapshotStore([3, 4])
+  const emptyArrStore = createSnapshotStore<number[]>([])
+  const fArr12Store = createSnapshotStore([1, 2])
+  fArr12Store.set([1, 2])
+  otherStore.set([3, 4])
+  emptyArrStore.set([])
+  const frozen12 = fArr12Store.getSnapshot()
+  const frozen34 = otherStore.getSnapshot()
+  const frozenEmpty = emptyArrStore.getSnapshot()
+
   const leaf = { deep: 1 }
   emit(cid, 2, 'shallow_equal_cases', {
     sameObj: shallowEqual({ x: 1, y: leaf }, { x: 1, y: leaf }),
@@ -271,6 +297,13 @@ async function case4(): Promise<void> {
     zeroNegZero: shallowEqual(0, -0),
     nullEq: shallowEqual(null, null),
     nullVsObj: shallowEqual(null, {}),
+    frozenArrDiff: shallowEqual(frozen12, frozen34),
+    frozenArrVsEmpty: shallowEqual(frozen12, frozenEmpty),
+    frozenArrVsObj: shallowEqual(frozen12, {}),
+    frozenArrVsMut: shallowEqual(frozen12, [1, 2]),
+    replacedA: regSnap.a,
+    unshiftedItems: regSnap.items,
+    sortedNums: regSnap.nums,
   })
   console.log(`CASE_PASS|${cid}`)
 }

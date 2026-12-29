@@ -379,6 +379,22 @@ pub fn notify_subscribers(listeners JsVal, label Str, args List<JsVal>) void {
     }
 }
 
+fn cs_own_keys(v JsVal) List<Str> {
+    if cs_is_array(v.share()) {
+        var out = List<Str>.new()
+        var n = v.arr_len()
+        var i = 0
+        while i < n {
+            if v.arr_has_slot(i) {
+                out.push(i.to(Str))
+            }
+            i = i + 1
+        }
+        return out
+    }
+    return v.own_enumerable_string_keys()
+}
+
 /// Shallow equality for selector slices matching `zustand/shallow` (`shallowEqual`).
 pub fn shallow_equal(a JsVal, b JsVal) bool {
     if cs_object_is(a.share(), b.share()) {
@@ -391,8 +407,8 @@ pub fn shallow_equal(a JsVal, b JsVal) bool {
     if !obj_a || !obj_b {
         return false
     }
-    var ka = a.own_enumerable_string_keys()
-    var kb = b.own_enumerable_string_keys()
+    var ka = cs_own_keys(a.share())
+    var kb = cs_own_keys(b.share())
     if ka.len() != kb.len() {
         return false
     }
@@ -486,8 +502,9 @@ fn cs_draft_find_child(st JsVal, key Str) int {
     var i = 0
     var n = keys.arr_len()
     while i < n {
-        if keys.arr_get(i).as_str() == key {
-            return ids.arr_get(i).as_int()
+        var cid = ids.arr_get(i).as_int()
+        if keys.arr_get(i).as_str() == key && cid >= 0 {
+            return cid
         }
         i = i + 1
     }
@@ -614,6 +631,78 @@ fn cs_draft_set_prop(did int, prop JsKey, value JsVal) bool {
     return true
 }
 
+fn cs_draft_flush_arr_children(did int, copy JsVal) void {
+    var st = cs_draft_get(did)
+    var ckeys = cs_gp(st.share(), "childKeys")
+    var cids = cs_gp(st.share(), "childIds")
+    var i = 0
+    var n = ckeys.arr_len()
+    while i < n {
+        var cid = cids.arr_get(i).as_int()
+        if cid >= 0 {
+            var child_st = cs_draft_get(cid)
+            if cs_gp(child_st, "modified").as_bool() {
+                var idx = cs_parse_array_index(ckeys.arr_get(i).as_str())
+                if idx >= 0 && idx < copy.arr_len() {
+                    copy.arr_set(idx, cs_draft_finalize(cid))
+                }
+            }
+        }
+        i = i + 1
+    }
+    st.set_str("childKeys", JsVal.of_array())
+    st.set_str("childIds", JsVal.of_array())
+}
+
+fn cs_sort_key_str(v JsVal) Str {
+    var t = v.tag()
+    if t == TAG_STR { return v.as_str() }
+    if t == TAG_NULL { return "null" }
+    if t == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if t == TAG_INT { return v.as_int().to(Str) }
+    if t == TAG_FLOAT || t == TAG_NEG_ZERO { return js_json_stringify(v) }
+    return js_json_stringify(v)
+}
+
+fn cs_str_cmp(a Str, b Str) int {
+    var la = a.len()
+    var lb = b.len()
+    var lim = la
+    if lb < lim { lim = lb }
+    var i = 0
+    while i < lim {
+        var ca = a.char_at(i).to_codepoint()
+        var cb = b.char_at(i).to_codepoint()
+        if ca < cb { return -1 }
+        if ca > cb { return 1 }
+        i = i + 1
+    }
+    if la < lb { return -1 }
+    if la > lb { return 1 }
+    return 0
+}
+
+fn cs_sort_cmp(a JsVal, b JsVal, cmp_fn JsVal) f64 {
+    var a_undef = a.tag() == TAG_UNDEF
+    var b_undef = b.tag() == TAG_UNDEF
+    if a_undef && b_undef { return 0.to(f64) }
+    if a_undef { return 1.to(f64) }
+    if b_undef { return -1.to(f64) }
+    if cmp_fn.tag() == TAG_FUNC {
+        var cargs = List<JsVal>.new()
+        cargs.push(a.move)
+        cargs.push(b.move)
+        var r = proxy_apply(cmp_fn, JsVal.of_undefined(), cargs)
+        if r.tag() == TAG_INT { return r.as_int().to(f64) }
+        if r.tag() == TAG_FLOAT { return r.as_f64() }
+        return 0.to(f64)
+    }
+    return cs_str_cmp(cs_sort_key_str(a), cs_sort_key_str(b)).to(f64)
+}
+
 fn cs_draft_arr_method(did int, method Str, args List<JsVal>) JsVal {
     var copy = cs_draft_ensure_copy(did)
     cs_draft_mark_modified(did)
@@ -625,6 +714,9 @@ fn cs_draft_arr_method(did int, method Str, args List<JsVal>) JsVal {
         }
         return JsVal.of_int(copy.arr_len())
     }
+    // Structural mutations reposition or drop elements: flush active child
+    // drafts into `copy` first so finalize cannot overwrite moved slots.
+    cs_draft_flush_arr_children(did, copy.share())
     if method == "pop" {
         var n = copy.arr_len()
         if n == 0 {
@@ -676,6 +768,22 @@ fn cs_draft_arr_method(did int, method Str, args List<JsVal>) JsVal {
             copy.arr_set(hi, tmp)
             lo = lo + 1
             hi = hi - 1
+        }
+        return cs_draft_make_proxy(did)
+    }
+    if method == "sort" {
+        var cmp_fn = cs_arg(args, 0)
+        var n = copy.arr_len()
+        var i = 1
+        while i < n {
+            var key_val = copy.arr_get(i)
+            var j = i - 1
+            while j >= 0 && cs_sort_cmp(copy.arr_get(j), key_val.share(), cmp_fn.share()) > 0.to(f64) {
+                copy.arr_set(j + 1, copy.arr_get(j))
+                j = j - 1
+            }
+            copy.arr_set(j + 1, key_val)
+            i = i + 1
         }
         return cs_draft_make_proxy(did)
     }
@@ -993,7 +1101,17 @@ fn cs_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
         if is_raf {
             var raf_state = cs_gp(st, "rafState")
             var listeners = cs_gp(raf_state, "listeners")
-            listeners.arr_push(listener.share())
+            var exists = false
+            var li = 0
+            while li < listeners.arr_len() {
+                if listeners.arr_get(li).same_ref(listener.share()) {
+                    exists = true
+                }
+                li = li + 1
+            }
+            if !exists {
+                listeners.arr_push(listener.share())
+            }
             var ust = JsVal.of_object()
             ust.set_str("listeners", listeners)
             ust.set_str("target", listener)

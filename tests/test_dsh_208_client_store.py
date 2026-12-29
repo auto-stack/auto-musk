@@ -129,6 +129,18 @@ class Plan208ClientStoreTest(unittest.TestCase):
                 "if !cs_object_is(va, vb) {\n            return false\n        }",
                 "if false {\n            return false\n        }",
             ),
+            (
+                "skip_arr_flush_children",
+                "packages/client/store/src/index.at",
+                "cs_draft_flush_arr_children(did, copy.share())",
+                "var _skip_flush = 0",
+            ),
+            (
+                "draft_find_child_hits_tombstone",
+                "packages/client/store/src/index.at",
+                "if keys.arr_get(i).as_str() == key && cid >= 0 {",
+                "if keys.arr_get(i).as_str() == key {",
+            ),
         ]
 
         def run_one(mut: tuple[str, str, str, str]) -> tuple[str, int, str]:
