@@ -129,6 +129,18 @@ class Plan209ApiJobControllerTest(unittest.TestCase):
                 "return v.as_int() >= 0",
                 "return true",
             ),
+            (
+                "index_wrong_remote_method_key",
+                "packages/api/job-controller/src/index.at",
+                'marker.set_str("method", JsVal.of_str(name))',
+                'marker.set_str("name", JsVal.of_str(name))',
+            ),
+            (
+                "index_bare_proto_chain",
+                "packages/api/job-controller/src/index.at",
+                'var p = JsVal.of_object_with_proto(ji_gp(typert_remote_service_ctor(), "prototype"))',
+                "var p = JsVal.of_object()",
+            ),
         ]
 
         def run_one(mut: tuple[str, str, str, str]) -> tuple[str, int, str]:

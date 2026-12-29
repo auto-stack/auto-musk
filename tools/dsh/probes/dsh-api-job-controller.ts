@@ -1,5 +1,5 @@
-import { Context } from './rc/vendor/cordis/src/index.ts'
-import { RemoteError } from './rc/packages/typert/protocol/src/index.ts'
+import { Context, Service } from './rc/vendor/cordis/src/index.ts'
+import { RemoteError, TypertRemoteService, remoteMethods } from './rc/packages/typert/protocol/src/index.ts'
 import { RemoteStream, type RemoteStreamOptions } from './rc/packages/api/gateway/src/client/index.ts'
 import JobController from './rc/packages/api/job-controller/src/index.ts'
 import { ClientJobsModel } from './rc/packages/api/job-controller/src/client/model.ts'
@@ -110,6 +110,9 @@ async function case1(): Promise<void> {
   const rDone = await rowsIt.next()
   emit(cid, 1, 'wake_and_rows', {
     inject: JobController.inject,
+    isTrs: ctrl instanceof TypertRemoteService,
+    isService: ctrl instanceof Service,
+    remoteMethods: remoteMethods(ctrl),
     wokeOnOutput,
     wokeOnForeign,
     r0Ids: r0.done ? [] : r0.value.jobs.map(j => j.id),
@@ -166,6 +169,12 @@ async function case2(): Promise<void> {
   } catch (e) {
     badFromMsg = e instanceof Error ? e.message : String(e)
   }
+  let unsafeFromMsg = ''
+  try {
+    await ctrl.follow({ jobId: 'j1' as never, sessionId: 's1' as never, from: 9007199254740992 }, ac.signal)[Symbol.asyncIterator]().next()
+  } catch (e) {
+    unsafeFromMsg = e instanceof Error ? e.message : String(e)
+  }
   // Multi-frame UTF-8 split with emoji (4 bytes) + lossy only on first frame + settled terminal status
   fake.setJobs([makeJob('j1', 's1', 'completed', 2, 12)])
   fake.setRead([
@@ -180,6 +189,7 @@ async function case2(): Promise<void> {
   const f3 = await it.next()
   emit(cid, 1, 'observe_frames_and_utf8', {
     badFromMsg,
+    unsafeFromMsg,
     f0: f0.done ? null : f0.value,
     f1: f1.done ? null : f1.value,
     f2: f2.done ? null : f2.value,
@@ -241,7 +251,7 @@ async function case3(): Promise<void> {
   const failedPre = model.getSnapshot().observed['j2']
   model.observeOpened('j2' as never, { type: 'opened', job: makeJob('j2', 's1', 'running', 0, 0) as never, from: 0 })
   const bigPrefix = 'a'.repeat(131071)
-  model.observeOutput('j2' as never, { type: 'output', chunks: [{ at: 0, text: `😀${bigPrefix}` }], next: 131073 })
+  model.observeOutput('j2' as never, { type: 'output', chunks: [{ at: 0, text: `${'a'.repeat(100)}😀${bigPrefix}` }], next: 131173 })
   const truncView = model.getSnapshot().observed['j2']!
   const firstUnit = truncView.text.charCodeAt(0)
   model.observeStopped('j2' as never)
