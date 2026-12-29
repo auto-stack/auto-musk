@@ -266,16 +266,22 @@ async function case4(): Promise<void> {
 
   let pushFrame: ((v: unknown) => void) | undefined
   let failStream: ((e: unknown) => void) | undefined
+  let followCalls = 0
+  let endedTrueMsg = ''
+  let endedFalseMsg = ''
   mountCtx.provide('remote', {
     $mount: async () => async () => {},
-    $stream: (opts: { open: (sig: AbortSignal) => AsyncIterable<unknown> }) => {
+    $stream: (opts: { open: (sig: AbortSignal) => AsyncIterable<unknown>; ended: (accepted: boolean) => Error }) => {
+      const ac = new AbortController()
+      opts.open(ac.signal)
+      endedTrueMsg = opts.ended(true).message
+      endedFalseMsg = opts.ended(false).message
       const q: unknown[] = []
       let wake: (() => void) | undefined
       let failed: unknown
       let hasFailed = false
       pushFrame = (v) => { q.push(v); wake?.(); wake = undefined }
       failStream = (e) => { hasFailed = true; failed = e; wake?.(); wake = undefined }
-      const ac = new AbortController()
       return {
         [Symbol.asyncIterator]: () => ({
           next: async () => {
@@ -290,7 +296,7 @@ async function case4(): Promise<void> {
         dispose: async () => {},
       }
     },
-    'remoteAccess': { follow: async function *() {} },
+    'remoteAccess': { follow: () => { followCalls += 1; return (async function *() {})() } },
   } as never)
   mountCtx.provide('remote.remoteAccess', {} as never)
 
@@ -314,6 +320,9 @@ async function case4(): Promise<void> {
     initialHook,
     afterBase,
     afterFail,
+    followCalls,
+    endedTrueMsg,
+    endedFalseMsg,
   })
   console.log(`CASE_PASS|${cid}`)
 }

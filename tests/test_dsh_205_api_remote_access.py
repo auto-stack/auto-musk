@@ -123,6 +123,12 @@ class Plan205ApiRemoteAccessTest(unittest.TestCase):
                 'if sk != "owner" {',
                 "if true {",
             ),
+            (
+                "wrong_remote_access_prop_key",
+                "packages/api/remote-access/src/client/mount.at",
+                'var ra = mt_gp(st, "remoteAccess")',
+                'var ra = mt_gp(st, "remote.remoteAccess")',
+            ),
         ]
 
         def run_one(mut: tuple[str, str, str, str]) -> tuple[str, int, str]:
