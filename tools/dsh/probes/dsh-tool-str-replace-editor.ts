@@ -173,6 +173,7 @@ async function case2(): Promise<void> {
   const inserted = await tool.execute({ command: 'insert', path: '/repo/uniq.txt', insert_line: 1, new_str: 'INS' }, exec as never)
   const afterInsert = fs.files.get('/repo/uniq.txt')?.content
   const badInsertLine = await captureAsyncErr(() => tool.execute({ command: 'insert', path: '/repo/uniq.txt', insert_line: 99, new_str: 'X' }, exec as never))
+  const badFloatLine = await captureAsyncErr(() => tool.execute({ command: 'insert', path: '/repo/uniq.txt', insert_line: 1.5, new_str: 'X' }, exec as never))
 
   emit(cid, 1, 'create_and_replace_errors', {
     created,
@@ -188,6 +189,7 @@ async function case2(): Promise<void> {
     inserted,
     afterInsert,
     badInsertName: badInsertLine?.name ?? null,
+    badFloatOk: badFloatLine !== null && badFloatLine.message.includes('parameter: 1.5.'),
   })
   console.log(`CASE_PASS|${cid}`)
 }
