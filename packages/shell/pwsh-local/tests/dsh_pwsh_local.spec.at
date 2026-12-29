@@ -1,0 +1,376 @@
+// Auto behavioral spec for PLAN-166 (`@deepseek-ai/dsh-pwsh-local`, 2/2 complete).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_stringify
+use dsh_pwsh_local.index.ENCODING_PREAMBLE
+use dsh_pwsh_local.index.PwshLocalExecutor
+use dsh_pwsh_local.index.assert_serviceable_pwsh_config
+use dsh_pwsh_local.index.candidate_pwsh_paths
+use dsh_pwsh_local.index.config_schema
+use dsh_pwsh_local.index.env_overrides
+use dsh_pwsh_local.index.resolve_pwsh_path
+
+const FN_REGULAR int = 0
+const TAG_UNDEF int = 0
+const TAG_STR int = 4
+const TAG_INT int = 3
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() == TAG_UNDEF { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() { return args.get(i).share() }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new(); a.push(a0.move); a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "vol_get" {
+        return gp(st, "val")
+    }
+    if op == "vol_set" {
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "reader_read" {
+        var off = 0
+        var ov = sp_arg(args, 0)
+        if ov.tag() == TAG_INT { off = ov.as_int() }
+        var n = st.arr_len()
+        if off < n {
+            var c = st.arr_get(off)
+            var next_o = off + 1
+            var res = JsVal.of_object()
+            res.set_str("text", gp(c.share(), "text"))
+            res.set_str("lossy", gp(c.share(), "lossy"))
+            res.set_str("nextOffset", JsVal.of_int(next_o))
+            var sp = gp(c, "spillPath")
+            if sp.tag() != TAG_UNDEF { res.set_str("spillPath", sp) }
+            return res
+        }
+        var res2 = JsVal.of_object()
+        res2.set_str("text", JsVal.of_str(""))
+        res2.set_str("lossy", JsVal.of_bool(false))
+        res2.set_str("nextOffset", JsVal.of_int(n))
+        return res2
+    }
+    if op == "spawn_ok" {
+        var sp_spec = sp_arg(args, 0)
+        gp(st.share(), "spawns").arr_push(sp_spec)
+        var out_c = JsVal.of_object(); out_c.set_str("text", JsVal.of_str("hello")); out_c.set_str("lossy", JsVal.of_bool(false))
+        var out_arr = JsVal.of_array(); out_arr.arr_push(out_c)
+        var err_c = JsVal.of_object(); err_c.set_str("text", JsVal.of_str("warn\n")); err_c.set_str("lossy", JsVal.of_bool(false)); err_c.set_str("spillPath", JsVal.of_str("/tmp/err.log"))
+        var err_arr = JsVal.of_array(); err_arr.arr_push(err_c)
+        var out_r = JsVal.of_object(); out_r.set_str("readFrom", mk_cb("reader_read", out_arr))
+        var err_r = JsVal.of_object(); err_r.set_str("readFrom", mk_cb("reader_read", err_arr))
+        var col = JsVal.of_object(); col.set_str("stdout", out_r); col.set_str("stderr", err_r)
+        var outcome = JsVal.of_object(); outcome.set_str("exitCode", JsVal.of_int(0)); outcome.set_str("signal", JsVal.of_null())
+        var h = JsVal.of_object()
+        h.set_str("collected", col)
+        h.set_str("done", promise_resolve(outcome))
+        h.set_str("terminate", mk_cb("noop", JsVal.of_undefined()))
+        return h
+    }
+    if op == "spawn_throw" {
+        throw_plain_error("Error", "boom-spawn")
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn make_vol(v JsVal) JsVal {
+    var st = JsVal.of_object(); st.set_str("val", v)
+    var o = JsVal.of_object()
+    o.set_str("get", mk_cb("vol_get", st.share()))
+    o.set_str("set", mk_cb("vol_set", st))
+    return o
+}
+
+fn make_cfg(timeout_ms int, grace_ms JsVal) JsVal {
+    var cfg = JsVal.of_object()
+    cfg.set_str("cwd", make_vol(JsVal.of_undefined()))
+    cfg.set_str("timeoutMs", make_vol(JsVal.of_int(timeout_ms)))
+    cfg.set_str("maxTimeoutMs", make_vol(JsVal.of_int(2000)))
+    cfg.set_str("maxOutputBytes", make_vol(JsVal.of_int(1000)))
+    cfg.set_str("maxSpillBytes", make_vol(JsVal.of_int(1000)))
+    cfg.set_str("graceMs", make_vol(grace_ms))
+    cfg.set_str("pwshPath", make_vol(JsVal.of_undefined()))
+    return cfg
+}
+
+fn make_exec_cfg() JsVal {
+    var cfg = JsVal.of_object()
+    cfg.set_str("cwd", make_vol(JsVal.of_str("/work")))
+    cfg.set_str("timeoutMs", make_vol(JsVal.of_int(5000)))
+    cfg.set_str("maxTimeoutMs", make_vol(JsVal.of_int(10000)))
+    cfg.set_str("maxOutputBytes", make_vol(JsVal.of_int(4096)))
+    cfg.set_str("maxSpillBytes", make_vol(JsVal.of_int(65536)))
+    cfg.set_str("graceMs", make_vol(JsVal.of_int(1500)))
+    cfg.set_str("pwshPath", make_vol(JsVal.of_str("C:\\pwsh.exe")))
+    return cfg
+}
+
+fn sp_cp_utf8_len(cp int) int {
+    if cp <= 0x7F { return 1 }
+    if cp <= 0x7FF { return 2 }
+    if cp <= 0xFFFF { return 3 }
+    return 4
+}
+
+fn str_gt(a Str, b Str) bool {
+    var ab = a.len()
+    var bb = b.len()
+    var bp_a = 0
+    var bp_b = 0
+    var i = 0
+    while bp_a < ab && bp_b < bb {
+        var ca = a.char_at(i).to_codepoint()
+        var cb = b.char_at(i).to_codepoint()
+        if ca != cb {
+            return ca > cb
+        }
+        bp_a = bp_a + sp_cp_utf8_len(ca)
+        bp_b = bp_b + sp_cp_utf8_len(cb)
+        i = i + 1
+    }
+    return bp_a < ab
+}
+
+fn sort_strs(arr List<Str>) JsVal {
+    var n = arr.len()
+    var i = 1
+    while i < n {
+        var cur = arr.get(i).clone()
+        var j = i - 1
+        while j >= 0 && str_gt(arr.get(j).clone(), cur.clone()) {
+            var prev = arr.get(j).clone()
+            arr.set(j + 1, prev.move)
+            j = j - 1
+        }
+        arr.set(j + 1, cur.move)
+        i = i + 1
+    }
+    var out = JsVal.of_array()
+    var k = 0
+    while k < n {
+        out.arr_push(JsVal.of_str(arr.get(k).clone()))
+        k = k + 1
+    }
+    return out
+}
+
+fn case_1() void {
+    var cid = "case_1_resolution_and_config_validation"
+    var env = JsVal.of_object()
+    env.set_str("ProgramFiles", JsVal.of_str("C:\\PF"))
+    env.set_str("SystemRoot", JsVal.of_str("C:\\Win"))
+    env.set_str("PATH", JsVal.of_str(" \"C:\\Apps\\Pwsh\" ; ; C:\\Tools "))
+    var cands = candidate_pwsh_paths(env)
+    var explicit = resolve_pwsh_path(JsVal.of_str("D:\\custom\\pwsh.exe"), JsVal.of_object(), "win32", JsVal.of_undefined())
+    var non_win = resolve_pwsh_path(JsVal.of_undefined(), JsVal.of_object(), "linux", JsVal.of_undefined())
+
+    var bad_grace = false
+    try {
+        assert_serviceable_pwsh_config(make_cfg(1000, JsVal.of_float(2147483648.0d)))
+    } catch m {
+        var em = gp(take_thrown_val(m), "message")
+        bad_grace = em.tag() == TAG_STR && em.as_str().contains("no greater than 2147483647")
+    }
+    var bad_to = false
+    try {
+        assert_serviceable_pwsh_config(make_cfg(0, JsVal.of_int(1000)))
+    } catch m {
+        var em = gp(take_thrown_val(m), "message")
+        bad_to = em.tag() == TAG_STR && em.as_str().contains("positive finite number")
+    }
+
+    var sc_dict = gp(config_schema(), "dict")
+    var f1 = JsVal.of_object()
+    f1.set_str("envOverrides", env_overrides())
+    f1.set_str("preambleLen", JsVal.of_int(ENCODING_PREAMBLE.len()))
+    f1.set_str("cands", cands)
+    f1.set_str("explicit", JsVal.of_str(explicit))
+    f1.set_str("nonWin", JsVal.of_str(non_win))
+    emit_trace(cid, 1, "resolve_candidates_and_env", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("defaultTimeout", gp(gp(gp(sc_dict.share(), "timeoutMs"), "meta"), "default"))
+    f2.set_str("defaultMaxTimeout", gp(gp(gp(sc_dict.share(), "maxTimeoutMs"), "meta"), "default"))
+    f2.set_str("defaultGrace", gp(gp(gp(sc_dict, "graceMs"), "meta"), "default"))
+    f2.set_str("badGraceOk", JsVal.of_bool(bad_grace))
+    f2.set_str("badTimeoutOk", JsVal.of_bool(bad_to))
+    emit_trace(cid, 2, "config_validation", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_spec_resolve_and_execute_ok"
+    var spawns = JsVal.of_array()
+    var ctx = Context.new()
+    var st = JsVal.of_object(); st.set_str("spawns", spawns.share())
+    var sub = JsVal.of_object(); sub.set_str("spawn", mk_cb("spawn_ok", st))
+    var _ps = call_2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("subprocess"), sub)
+    var exec = PwshLocalExecutor.create(ctx, make_exec_cfg()).js_val
+
+    var req_env = JsVal.of_object(); req_env.set_str("FOO", JsVal.of_str("1"))
+    var req_denv = JsVal.of_object(); req_denv.set_str("BAR", JsVal.of_str("2"))
+    var req = JsVal.of_object()
+    req.set_str("command", JsVal.of_str("Write-Output hi"))
+    req.set_str("timeoutMs", JsVal.of_int(99999))
+    req.set_str("env", req_env)
+    req.set_str("dshEnv", req_denv)
+    req.set_str("sandboxPolicy", JsVal.of_undefined())
+
+    var sh_spec = call_1(gp(exec.share(), "resolve"), exec.share(), req)
+    var proc = gp(await_box(call_1(gp(exec.share(), "execute"), exec, sh_spec.share())), "val")
+    var rd1 = call_0(gp(proc.share(), "readOutput"), proc.share())
+    var res = gp(await_box(call_0(gp(proc.share(), "result"), proc.share())), "val")
+
+    var sp0 = spawns.arr_get(0)
+    var env_keys = sort_strs(gp(sp0.share(), "env").own_enumerable_string_keys())
+    var f1 = JsVal.of_object()
+    f1.set_str("workdir", gp(sh_spec.share(), "workdir"))
+    f1.set_str("timeoutMs", gp(sh_spec.share(), "timeoutMs"))
+    f1.set_str("onExpiry", gp(sh_spec.share(), "onExpiry"))
+    f1.set_str("stdoutMaxBytes", gp(sh_spec, "stdoutMaxBytes"))
+    f1.set_str("argv", gp(sp0, "argv"))
+    f1.set_str("envKeys", env_keys)
+    emit_trace(cid, 1, "resolved_spec_and_spawn", f1)
+
+    var sp_err = gp(rd1.share(), "stderrSpillPath")
+    var sp_err_out = JsVal.of_null()
+    if sp_err.tag() != TAG_UNDEF { sp_err_out = sp_err }
+    var f2 = JsVal.of_object()
+    f2.set_str("delta", gp(rd1, "delta"))
+    f2.set_str("stderrSpillPath", sp_err_out)
+    f2.set_str("status", gp(proc, "status"))
+    f2.set_str("exitCode", gp(res.share(), "exitCode"))
+    f2.set_str("timedOut", gp(res.share(), "timedOut"))
+    f2.set_str("aborted", gp(res.share(), "aborted"))
+    f2.set_str("stdoutText", gp(gp(res.share(), "stdout"), "text"))
+    f2.set_str("stderrText", gp(gp(res, "stderr"), "text"))
+    emit_trace(cid, 2, "output_and_result", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_spawn_failure_and_kill"
+    var ctx = Context.new()
+    var sub = JsVal.of_object(); sub.set_str("spawn", mk_cb("spawn_throw", JsVal.of_undefined()))
+    var _ps = call_2(gp(ctx.js_val.share(), "provide"), ctx.js_val.share(), JsVal.of_str("subprocess"), sub)
+    var exec = PwshLocalExecutor.create(ctx, make_exec_cfg()).js_val
+
+    var req = JsVal.of_object()
+    req.set_str("command", JsVal.of_str("fail"))
+    req.set_str("sandboxPolicy", JsVal.of_undefined())
+    var sh_spec = call_1(gp(exec.share(), "resolve"), exec.share(), req)
+    var proc = gp(await_box(call_1(gp(exec.share(), "execute"), exec, sh_spec)), "val")
+    var _d = await_box(gp(proc.share(), "done"))
+    var rd1 = call_0(gp(proc.share(), "readOutput"), proc.share())
+    var rd2 = call_0(gp(proc.share(), "readOutput"), proc.share())
+    var obs_sr = gp(gp(proc.share(), "observed"), "stderr")
+    var obs_e = call_1(gp(obs_sr.share(), "readFrom"), obs_sr, JsVal.of_int(0))
+    var kill_again = call_0(gp(proc.share(), "kill"), proc.share())
+    var res_box = await_box(call_0(gp(proc.share(), "result"), proc.share()))
+    var rej_msg = gp(gp(res_box, "reason"), "message")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("status", gp(proc, "status"))
+    f1.set_str("delta1", gp(rd1, "delta"))
+    f1.set_str("delta2", gp(rd2, "delta"))
+    f1.set_str("obsText", gp(obs_e, "text"))
+    emit_trace(cid, 1, "sync_spawn_failure", f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("killAgain", kill_again)
+    f2.set_str("rejectedMsg", rej_msg)
+    emit_trace(cid, 2, "kill_and_result_rejection", f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() int {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+    return 0
+}

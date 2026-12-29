@@ -1,0 +1,190 @@
+// Pure Auto `@deepseek-ai/dsh-pwsh-local` path resolution mirrored from
+// `packages/shell/pwsh-local/src/resolve.ts`
+// (blob 191abba96302911de54414a859f23c5073120ec2) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+
+const TAG_UNDEF int = 0
+const TAG_BOOL int = 2
+const TAG_STR int = 4
+const TAG_FUNC int = 7
+
+var _pwl_exists_hook_box List<JsVal> = List<JsVal>.new()
+
+/// Optional host hook used by `resolve_pwsh_path` to probe executable existence.
+pub fn set_pwsh_exists_hook(hook JsVal) void {
+    _pwl_exists_hook_box = List<JsVal>.new()
+    if hook.tag() == TAG_FUNC {
+        _pwl_exists_hook_box.push(hook.move)
+    }
+}
+
+fn pwl_r_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pwl_cp_utf8_len(cp int) int {
+    if cp <= 0x7F { return 1 }
+    if cp <= 0x7FF { return 2 }
+    if cp <= 0xFFFF { return 3 }
+    return 4
+}
+
+fn pwl_char_count(s Str) int {
+    var total = s.len()
+    var byte_pos = 0
+    var i = 0
+    while byte_pos < total {
+        byte_pos = byte_pos + pwl_cp_utf8_len(s.char_at(i).to_codepoint())
+        i = i + 1
+    }
+    return i
+}
+
+fn pwl_is_js_ws(cp int) bool {
+    if cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20 {
+        return true
+    }
+    if cp == 0xA0 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF {
+        return true
+    }
+    return cp >= 0x2000 && cp <= 0x200A
+}
+
+fn pwl_trim_js(s Str) Str {
+    var total = s.len()
+    var byte_pos = 0
+    var char_lo = -1
+    var char_hi = 0
+    var i = 0
+    while byte_pos < total {
+        var cp = s.char_at(i).to_codepoint()
+        var step = pwl_cp_utf8_len(cp)
+        if !pwl_is_js_ws(cp) {
+            if char_lo < 0 { char_lo = i }
+            char_hi = i + 1
+        }
+        byte_pos = byte_pos + step
+        i = i + 1
+    }
+    if char_lo < 0 { return "" }
+    if char_lo == 0 && char_hi == i { return s }
+    return s.slice(char_lo, char_hi).to(Str)
+}
+
+fn pwl_strip_outer_quotes(s Str) Str {
+    var n = pwl_char_count(s.clone())
+    if n == 0 { return "" }
+    var lo = 0
+    var hi = n
+    if s.char_at(0).to_codepoint() == 34 { lo = 1 }
+    if hi > lo && s.char_at(hi - 1).to_codepoint() == 34 { hi = hi - 1 }
+    if lo == 0 && hi == n { return s }
+    if lo >= hi { return "" }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn pwl_join_win(base Str, leaf Str) Str {
+    var bn = pwl_char_count(base.clone())
+    if bn == 0 { return leaf }
+    var last = base.char_at(bn - 1).to_codepoint()
+    if last == 92 || last == 47 {
+        return base + leaf
+    }
+    return base + "\\" + leaf
+}
+
+fn pwl_split_semicolon(s Str) List<Str> {
+    var out = List<Str>.new()
+    var n = pwl_char_count(s.clone())
+    var start = 0
+    var i = 0
+    while i < n {
+        if s.char_at(i).to_codepoint() == 59 {
+            var part = s.slice(start, i).to(Str)
+            out.push(part.move)
+            start = i + 1
+        }
+        i = i + 1
+    }
+    var tail = s.slice(start, n).to(Str)
+    out.push(tail.move)
+    return out
+}
+
+fn pwl_probe_exists(candidate Str, exists_fn JsVal) bool {
+    var fn_v = exists_fn
+    if fn_v.tag() != TAG_FUNC {
+        if _pwl_exists_hook_box.len() == 0 {
+            return false
+        }
+        fn_v = _pwl_exists_hook_box.get(0).share()
+    }
+    var ok = false
+    try {
+        var args = List<JsVal>.new()
+        args.push(JsVal.of_str(candidate))
+        var res = proxy_apply(fn_v, JsVal.of_undefined(), args)
+        if res.tag() == TAG_BOOL && res.as_bool() {
+            ok = true
+        }
+    } catch _err {
+        ok = false
+    }
+    return ok
+}
+
+/// Candidate PowerShell executable paths in resolution order (`candidatePwshPaths`).
+pub fn candidate_pwsh_paths(env JsVal) JsVal {
+    var pf_v = pwl_r_gp(env.share(), "ProgramFiles")
+    var pf = "C:\\Program Files"
+    if pf_v.tag() == TAG_STR { pf = pf_v.as_str() }
+    var sr_v = pwl_r_gp(env.share(), "SystemRoot")
+    var sr = "C:\\Windows"
+    if sr_v.tag() == TAG_STR { sr = sr_v.as_str() }
+
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str(pwl_join_win(pf, "PowerShell\\7\\pwsh.exe")))
+
+    var path_v = pwl_r_gp(env, "PATH")
+    if path_v.tag() == TAG_STR {
+        var entries = pwl_split_semicolon(path_v.as_str())
+        var i = 0
+        while i < entries.len() {
+            var trimmed = pwl_strip_outer_quotes(pwl_trim_js(entries.get(i).clone()))
+            if trimmed.len() > 0 {
+                out.arr_push(JsVal.of_str(pwl_join_win(trimmed, "pwsh.exe")))
+            }
+            i = i + 1
+        }
+    }
+
+    out.arr_push(JsVal.of_str(pwl_join_win(sr, "System32\\WindowsPowerShell\\v1.0\\powershell.exe")))
+    return out
+}
+
+/// Resolve the `pwsh` executable (`resolvePwshPath`).
+pub fn resolve_pwsh_path(configured JsVal, env JsVal, platform Str, exists_fn JsVal) Str {
+    if configured.tag() == TAG_STR && configured.as_str().len() > 0 {
+        return configured.as_str()
+    }
+    if platform == "win32" {
+        var cands = candidate_pwsh_paths(env)
+        var i = 0
+        while i < cands.arr_len() {
+            var cand = cands.arr_get(i).as_str()
+            if pwl_probe_exists(cand.clone(), exists_fn.share()) {
+                return cand
+            }
+            i = i + 1
+        }
+    }
+    return "pwsh"
+}
