@@ -167,6 +167,7 @@ async function case3(): Promise<void> {
 
   toolLsp.apply(runCtx, { maxLocations: 100, maxResultChars: 16000, timeoutMs: 5000 })
   const tool = tools.get('lsp')
+  const badArgs = await captureReject(tool.execute({ operation: 'rename', file_path: 'a.ts', line: 1, character: 1 }, { signal: new AbortController().signal }))
   const noAgent = await captureReject(tool.execute({ operation: 'hover', file_path: 'a.ts', line: 1, character: 1 }, { signal: new AbortController().signal }))
   const locRes = await tool.execute(
     { operation: 'goToDefinition', file_path: 'a.ts', line: 2, character: 4 },
@@ -183,6 +184,7 @@ async function case3(): Promise<void> {
     timeoutMs: tool.timeoutMs,
     sectionName: sections[0]!.name,
     sectionOrder: sections[0]!.order,
+    badArgs,
     noAgent,
     seenQueries,
     locRes,
