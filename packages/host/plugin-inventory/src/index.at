@@ -1,0 +1,483 @@
+// Pure Auto `@deepseek-ai/dsh-host-plugin-inventory` mirrored from
+// `packages/host/plugin-inventory/src/index.ts`
+// (blob a47c673ba9e4ab15039c67fabf2cfe5dd9a09ea7) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use dsh_typert_protocol.index.REMOTE_METHOD_DESCRIPTOR
+use dsh_typert_protocol.index.TypertRemoteService
+
+pub use types.PluginEntryId
+pub use types.PluginFiberPhase
+pub use types.PluginInventoryEntry
+pub use types.PresetPluginEnablement
+pub use types.AgentPresetPluginRow
+pub use types.AgentPresetPluginGroup
+pub use types.PluginInventorySnapshot
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_FROZEN_ARRAY int = 9
+const TAG_FLOAT int = 13
+const FN_REGULAR int = 0
+
+var _pi_proto_box List<JsVal> = List<JsVal>.new()
+var _pi_ctor_box List<JsVal> = List<JsVal>.new()
+
+/// Brand an existing Loader-tree entry id (`pluginEntryId`).
+pub fn plugin_entry_id(value Str) Str {
+    return value
+}
+
+fn pi_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn pi_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn pi_call0(f JsVal, this_v JsVal) JsVal {
+    return proxy_apply(f, this_v, List<JsVal>.new())
+}
+
+fn pi_call1(f JsVal, this_v JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_v, a)
+}
+
+fn pi_call2(f JsVal, this_v JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_v, a)
+}
+
+fn pi_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), PiCb { op: op, st: st })
+}
+
+fn pi_fiber_phase(state_v JsVal) JsVal {
+    var t = state_v.tag()
+    var s = -1
+    if t == TAG_INT {
+        s = state_v.as_int()
+    } else if t == TAG_FLOAT {
+        var fv = state_v.as_f64()
+        var iv = fv.to(int)
+        if iv.to(f64) == fv {
+            s = iv
+        }
+    }
+    if s == 0 { return JsVal.of_str("pending") }
+    if s == 1 { return JsVal.of_str("loading") }
+    if s == 2 { return JsVal.of_str("active") }
+    if s == 3 { return JsVal.of_str("failed") }
+    if s == 4 { return JsVal.of_null() }
+    if s == 5 { return JsVal.of_str("unloading") }
+    return JsVal.of_undefined()
+}
+
+fn pi_err_diagnostic(err JsVal) Str {
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    if err.tag() == TAG_INT {
+        return err.as_int().to(Str)
+    }
+    if err.tag() == TAG_OBJECT {
+        var is_err = false
+        var name_v = pi_gp(err.share(), "name")
+        var msg_v = pi_gp(err.share(), "message")
+        if msg_v.tag() == TAG_STR && name_v.tag() == TAG_STR {
+            is_err = true
+        }
+        if is_err {
+            return msg_v.as_str()
+        }
+        var ts_fn = pi_gp(err.share(), "toString")
+        if ts_fn.tag() == TAG_FUNC {
+            var res = pi_call0(ts_fn, err.share())
+            if res.tag() == TAG_STR {
+                return res.as_str()
+            }
+        }
+        if msg_v.tag() == TAG_STR {
+            return msg_v.as_str()
+        }
+    }
+    return ""
+}
+
+fn pi_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn pi_collect_entries(loader_svc JsVal) JsVal {
+    var out = JsVal.of_array()
+    var entries_fn = pi_gp(loader_svc.share(), "entries")
+    var raw = pi_call0(entries_fn, loader_svc)
+    if pi_is_arr(raw.share()) {
+        var i = 0
+        while i < raw.arr_len() {
+            out.arr_push(raw.arr_get(i))
+            i = i + 1
+        }
+        return out
+    }
+    if raw.tag() == TAG_OBJECT {
+        var next_fn = pi_gp(raw.share(), "next")
+        if next_fn.tag() == TAG_FUNC {
+            var done = false
+            while !done {
+                var step = pi_call0(next_fn.share(), raw.share())
+                var d = pi_gp(step.share(), "done")
+                if d.tag() == TAG_BOOL && d.as_bool() {
+                    done = true
+                } else {
+                    out.arr_push(pi_gp(step, "value"))
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn pi_meta_of(packages JsVal, mod_name Str, base_v JsVal) JsVal {
+    if is_nullable(packages.share()) || base_v.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    var meta_fn = pi_gp(packages.share(), "metaOf")
+    if meta_fn.tag() != TAG_FUNC {
+        return JsVal.of_undefined()
+    }
+    return pi_call2(meta_fn, packages, JsVal.of_str(mod_name), base_v)
+}
+
+fn pi_build_entry(entry JsVal, packages JsVal, diagnostic JsVal) JsVal {
+    var opts = pi_gp(entry.share(), "options")
+    var mod_name = pi_gp(opts, "name").as_str()
+    var parent = pi_gp(entry.share(), "parent")
+    var tree = pi_gp(parent, "tree")
+    var t_ctx = pi_gp(tree, "ctx")
+    var base = pi_gp(t_ctx, "baseUrl")
+    var meta = pi_meta_of(packages, mod_name.clone(), base)
+    var fiber = pi_gp(entry.share(), "fiber")
+    var phase = JsVal.of_null()
+    if fiber.tag() != TAG_UNDEF && fiber.tag() != TAG_NULL {
+        phase = pi_fiber_phase(pi_gp(fiber, "state"))
+    }
+    var disabled_v = pi_gp(entry.share(), "disabled")
+    var enabled = true
+    if disabled_v.tag() == TAG_BOOL && disabled_v.as_bool() {
+        enabled = false
+    }
+    var rec = JsVal.of_object()
+    rec.set_str("entryId", JsVal.of_str(plugin_entry_id(pi_gp(entry, "id").as_str())))
+    rec.set_str("moduleName", JsVal.of_str(mod_name))
+    rec.set_str("enabled", JsVal.of_bool(enabled))
+    rec.set_str("fiberPhase", phase)
+    if diagnostic.tag() != TAG_UNDEF {
+        rec.set_str("diagnostic", diagnostic)
+    }
+    if meta.tag() != TAG_UNDEF {
+        rec.set_str("meta", meta)
+    }
+    return rec
+}
+
+fn pi_loop_entries(st JsVal) JsVal {
+    var list = pi_gp(st.share(), "list")
+    var idx = pi_gp(st.share(), "idx").as_int()
+    var out = pi_gp(st.share(), "out")
+    var packages = pi_gp(st.share(), "packages")
+    var n = list.arr_len()
+    while idx < n {
+        var entry = list.arr_get(idx)
+        idx = idx + 1
+        var opts = pi_gp(entry.share(), "options")
+        var grp = pi_gp(opts, "group")
+        if grp.tag() == TAG_BOOL && grp.as_bool() {
+            continue
+        }
+        var fiber = pi_gp(entry.share(), "fiber")
+        var phase = JsVal.of_null()
+        if fiber.tag() != TAG_UNDEF && fiber.tag() != TAG_NULL {
+            phase = pi_fiber_phase(pi_gp(fiber.share(), "state"))
+        }
+        if fiber.tag() != TAG_UNDEF && fiber.tag() != TAG_NULL && phase.tag() == TAG_STR && phase.as_str() == "failed" {
+            st.set_str("idx", JsVal.of_int(idx))
+            st.set_str("curEntry", entry)
+            var aw_p = JsVal.of_undefined()
+            var threw = false
+            var sync_err = JsVal.of_undefined()
+            try {
+                aw_p = pi_call0(pi_gp(fiber.share(), "await"), fiber)
+            } catch m {
+                threw = true
+                sync_err = take_thrown_val(m)
+            }
+            if threw {
+                out.arr_push(pi_build_entry(pi_gp(st.share(), "curEntry"), packages.share(), JsVal.of_str(pi_err_diagnostic(sync_err))))
+                continue
+            }
+            return promise_then(aw_p, pi_mk_cb("after_fiber_ok", st.share()), pi_mk_cb("after_fiber_err", st))
+        }
+        out.arr_push(pi_build_entry(entry, packages.share(), JsVal.of_undefined()))
+    }
+    return pi_finish_presets(st)
+}
+
+fn pi_finish_presets(st JsVal) JsVal {
+    var ctx = pi_gp(st.share(), "ctx")
+    var entries = pi_gp(st.share(), "out")
+    var packages = pi_gp(st.share(), "packages")
+    var get_fn = pi_gp(ctx.share(), "get")
+    var presets = pi_call1(get_fn.share(), ctx.share(), JsVal.of_str("agentPresets"))
+    var pm = pi_call1(get_fn, ctx.share(), JsVal.of_str("pluginManager"))
+    var has_mgmt = pm.tag() != TAG_UNDEF
+    if presets.tag() == TAG_UNDEF {
+        var snap = JsVal.of_object()
+        snap.set_str("entries", entries)
+        if has_mgmt {
+            snap.set_str("managementAvailable", JsVal.of_bool(true))
+        }
+        return promise_resolve(snap)
+    }
+    var p_st = JsVal.of_object()
+    p_st.set_str("ctx", ctx)
+    p_st.set_str("entries", entries)
+    p_st.set_str("packages", packages)
+    p_st.set_str("hasMgmt", JsVal.of_bool(has_mgmt))
+    var inv_p = JsVal.of_undefined()
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    try {
+        inv_p = pi_call0(pi_gp(presets.share(), "compositionInventory"), presets)
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(err_v)
+    }
+    return promise_then(inv_p, pi_mk_cb("after_presets", p_st), JsVal.of_undefined())
+}
+
+fn pi_project_presets(comps JsVal, packages JsVal, base_url JsVal) JsVal {
+    var out = JsVal.of_array()
+    var ci = 0
+    while ci < comps.arr_len() {
+        var comp = comps.arr_get(ci)
+        var group = JsVal.of_object()
+        var g_keys = comp.own_enumerable_string_keys()
+        var gk = 0
+        while gk < g_keys.len() {
+            var key = g_keys.get(gk).clone()
+            if key != "rows" {
+                group.set_str(key.clone(), pi_gp(comp.share(), key))
+            }
+            gk = gk + 1
+        }
+        var raw_rows = pi_gp(comp, "rows")
+        var rows = JsVal.of_array()
+        if pi_is_arr(raw_rows.share()) {
+            var ri = 0
+            while ri < raw_rows.arr_len() {
+                var r = raw_rows.arr_get(ri)
+                var row = JsVal.of_object()
+                var r_keys = r.own_enumerable_string_keys()
+                var rk = 0
+                while rk < r_keys.len() {
+                    var rkey = r_keys.get(rk).clone()
+                    if rkey != "fiberState" {
+                        row.set_str(rkey.clone(), pi_gp(r.share(), rkey))
+                    }
+                    rk = rk + 1
+                }
+                var fs_v = pi_gp(r.share(), "fiberState")
+                var f_phase = JsVal.of_null()
+                if fs_v.tag() != TAG_UNDEF {
+                    f_phase = pi_fiber_phase(fs_v)
+                }
+                row.set_str("fiberPhase", f_phase)
+                var m_name = pi_gp(r, "moduleName").as_str()
+                var meta = pi_meta_of(packages.share(), m_name, base_url.share())
+                if meta.tag() != TAG_UNDEF {
+                    row.set_str("meta", meta)
+                }
+                rows.arr_push(row)
+                ri = ri + 1
+            }
+        }
+        group.set_str("rows", rows)
+        out.arr_push(group)
+        ci = ci + 1
+    }
+    return out
+}
+
+/// Read current Loader entries and optional preset compositions (`readPluginInventory`).
+pub fn read_plugin_inventory(ctx JsVal) JsVal {
+    var threw = false
+    var err_v = JsVal.of_undefined()
+    var st = JsVal.of_object()
+    try {
+        var get_fn = pi_gp(ctx.share(), "get")
+        var packages = pi_call1(get_fn, ctx.share(), JsVal.of_str("pluginPackages"))
+        var loader = pi_gp(ctx.share(), "loader")
+        var list = pi_collect_entries(loader)
+        st.set_str("ctx", ctx)
+        st.set_str("packages", packages)
+        st.set_str("list", list)
+        st.set_str("idx", JsVal.of_int(0))
+        st.set_str("out", JsVal.of_array())
+    } catch m {
+        threw = true
+        err_v = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(err_v)
+    }
+    return pi_loop_entries(st)
+}
+
+fn pi_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "after_fiber_ok" {
+        var out = pi_gp(st.share(), "out")
+        var packages = pi_gp(st.share(), "packages")
+        var entry = pi_gp(st.share(), "curEntry")
+        out.arr_push(pi_build_entry(entry, packages, JsVal.of_undefined()))
+        return pi_loop_entries(st)
+    }
+    if op == "after_fiber_err" {
+        var err = pi_arg(args, 0)
+        var out = pi_gp(st.share(), "out")
+        var packages = pi_gp(st.share(), "packages")
+        var entry = pi_gp(st.share(), "curEntry")
+        out.arr_push(pi_build_entry(entry, packages, JsVal.of_str(pi_err_diagnostic(err))))
+        return pi_loop_entries(st)
+    }
+    if op == "after_presets" {
+        var comps = pi_arg(args, 0)
+        var ctx = pi_gp(st.share(), "ctx")
+        var entries = pi_gp(st.share(), "entries")
+        var packages = pi_gp(st.share(), "packages")
+        var has_mgmt = pi_gp(st, "hasMgmt").as_bool()
+        var base_url = pi_gp(ctx, "baseUrl")
+        var snap = JsVal.of_object()
+        snap.set_str("entries", entries)
+        snap.set_str("agentPresets", pi_project_presets(comps, packages, base_url))
+        if has_mgmt {
+            snap.set_str("managementAvailable", JsVal.of_bool(true))
+        }
+        return snap
+    }
+    if op == "svc_list" {
+        var ctx = pi_gp(this_arg, "ctx")
+        return read_plugin_inventory(ctx)
+    }
+    if op == "svc_init" {
+        return JsVal.of_undefined()
+    }
+    if op == "svc_ctor" {
+        var owner_ctx = pi_arg(args, 0)
+        var refl = pi_gp(owner_ctx.share(), "reflect")
+        var rid = pi_gp(refl, "_root_id").as_int()
+        var ctx_wrap = Context { js_val: owner_ctx, root_id: rid }
+        return PluginInventoryGateway.create(ctx_wrap).js_val
+    }
+    return JsVal.of_undefined()
+}
+
+type PiCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return pi_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = PiCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Prototype for `PluginInventoryGateway`.
+pub fn js_plugin_inventory_gateway_proto() JsVal {
+    if _pi_proto_box.len() == 0 {
+        var p = JsVal.of_object()
+        p.set_str("list", pi_mk_cb("svc_list", JsVal.of_undefined()))
+        var _si = p.set_prop(JsKey.sym(sym_init()), pi_mk_cb("svc_init", JsVal.of_undefined()))
+
+        var entry = JsVal.of_object()
+        entry.set_str("method", JsVal.of_str("list"))
+        var inv = JsVal.of_object()
+        inv.set_str("kind", JsVal.of_str("direct"))
+        entry.set_str("invocation", inv.freeze())
+        var methods = JsVal.of_array()
+        methods.arr_push(entry.freeze())
+        var desc = JsVal.of_object()
+        desc.set_str("version", JsVal.of_int(1))
+        desc.set_str("methods", methods.freeze())
+        var _dm = define_data_descriptor(p.share(), JsKey.str(REMOTE_METHOD_DESCRIPTOR), desc.freeze(), false, false, true)
+        _pi_proto_box.push(p)
+    }
+    return _pi_proto_box.get(0).share()
+}
+
+/// Constructor for `PluginInventoryGateway`.
+pub fn js_plugin_inventory_gateway_ctor() JsVal {
+    if _pi_ctor_box.len() == 0 {
+        var proto = js_plugin_inventory_gateway_proto()
+        var inj = JsVal.of_array()
+        inj.arr_push(JsVal.of_str("loader"))
+        var ctor = register_js_function("PluginInventoryGateway", 1, true, proto, PiCb { op: "svc_ctor", st: JsVal.of_undefined() })
+        ctor.set_str("inject", inj)
+        _pi_ctor_box.push(ctor)
+    }
+    return _pi_ctor_box.get(0).share()
+}
+
+/// Remote-only service exposing the Loader's current non-group entry state (`PluginInventoryGateway`).
+pub type PluginInventoryGateway {
+    pub js_val JsVal
+
+    static fn create(ctx Context) PluginInventoryGateway {
+        var trs = TypertRemoteService.create(ctx, "pluginInventory", JsVal.of_undefined())
+        var inst = trs.js_val
+        inst.set_proto(js_plugin_inventory_gateway_proto())
+        return PluginInventoryGateway { js_val: inst }
+    }
+
+    static fn ctor_js() JsVal {
+        return js_plugin_inventory_gateway_ctor()
+    }
+}
