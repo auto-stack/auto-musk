@@ -1,0 +1,1382 @@
+// Pure Auto `@deepseek-ai/dsh-tool-pwsh` mirrored from
+// `packages/shell/tool-pwsh/src/index.ts`
+// (blob 1a5eac1e7dbc867cc5cc7a30f62fdd5d3eec7986) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_number_to_string
+use cordis.index.FiberState
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.throw_plain_error
+use schemastery.index.schema_boolean
+use schemastery.index.schema_object
+use dsh_jobs.index.make_job_error
+use dsh_llm.index.js_new_harness_error
+use dsh_sandbox.index.approve_escalation
+use dsh_sandbox.index.escalation_targets
+use dsh_sandbox.index.sandbox_escalation_error_create
+use dsh_sandbox.index.sandbox_permissions_description
+use dsh_sandbox.index.validate_escalation_args
+use dsh_shell.index.parse_exit_status
+use dsh_subprocess.index.subprocess_spawn_failure
+use dsh_tools.index.TOOL_ABORTED
+use dsh_tools.index.create_tool_args_error
+use dsh_tools.index.create_tool_context_unavailable_error
+use dsh_tools.index.define_tool
+use background.process_job
+use background.process_outcome
+use background.process_sources
+use background.ring_delta
+use render.render_pwsh_job_read
+use render.render_pwsh_promoted
+use render.render_pwsh_result
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at`.
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_NAN int = 10
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+const FN_REGULAR int = 0
+
+/// Cordis plugin name (`name`).
+pub const name Str = "tool-pwsh"
+
+/// Configuration type marker (`Config`).
+pub type Config {
+    pub raw JsVal
+}
+
+/// Required Cordis services (`inject`).
+pub fn inject_services() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("tools"))
+    out.arr_push(JsVal.of_str("shell"))
+    out.arr_push(JsVal.of_str("systemPrompt"))
+    out.arr_push(JsVal.of_str("shellEnv"))
+    out.arr_push(JsVal.of_str("workingDirectory"))
+    return out
+}
+
+/// Runtime configuration schema (`Config`).
+pub fn config_schema() JsVal {
+    var dict = JsVal.of_object()
+    dict.set_str("enableRunInBackground", schema_boolean().default_val(JsVal.of_bool(true)).raw)
+    dict.set_str("promoteOnTimeout", schema_boolean().default_val(JsVal.of_bool(true)).raw)
+    return schema_object(dict).raw
+}
+
+fn tp_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn tp_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn tp_call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn tp_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn tp_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn tp_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn tp_call_4(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn tp_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), TpCb { op: op, st: st })
+}
+
+fn tp_cp_utf8_len(cp int) int {
+    if cp <= 0x7F { return 1 }
+    if cp <= 0x7FF { return 2 }
+    if cp <= 0xFFFF { return 3 }
+    return 4
+}
+
+fn tp_is_js_ws(cp int) bool {
+    if cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20 { return true }
+    if cp == 0xA0 || cp == 0x1680 || cp == 0xFEFF { return true }
+    if cp >= 0x2000 && cp <= 0x200A { return true }
+    if cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 { return true }
+    return false
+}
+
+fn tp_trim_js(s Str) Str {
+    var nchars = s.len()
+    var i = 0
+    var start = -1
+    var end = 0
+    while i < nchars {
+        var cp = s.char_at(i).to_codepoint()
+        if !tp_is_js_ws(cp) {
+            if start < 0 { start = i }
+            end = i + 1
+        }
+        i = i + 1
+    }
+    if start < 0 {
+        return ""
+    }
+    return s.slice(start, end).to(Str)
+}
+
+fn tp_strip_trailing_nl(s Str) Str {
+    var nchars = s.len()
+    var i = 0
+    var end = 0
+    while i < nchars {
+        var cp = s.char_at(i).to_codepoint()
+        if cp != 0x0A {
+            end = i + 1
+        }
+        i = i + 1
+    }
+    if end == 0 {
+        return ""
+    }
+    return s.slice(0, end).to(Str)
+}
+
+fn tp_is_ascii_alpha(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn tp_is_sep(cp int) bool {
+    return cp == 47 || cp == 92
+}
+
+fn tp_is_abs_path(p Str) bool {
+    var total = p.len()
+    if total == 0 { return false }
+    var c0 = p.char_at(0).to_codepoint()
+    if c0 == 47 { return true }
+    if total >= 2 {
+        var c1 = p.char_at(1).to_codepoint()
+        if c0 == 92 && c1 == 92 { return true }
+        if total >= 3 && tp_is_ascii_alpha(c0) && c1 == 58 {
+            var c2 = p.char_at(2).to_codepoint()
+            if tp_is_sep(c2) { return true }
+        }
+    }
+    return false
+}
+
+fn tp_has_win_drive(p Str) bool {
+    if p.len() < 2 { return false }
+    var c0 = p.char_at(0).to_codepoint()
+    var c1 = p.char_at(1).to_codepoint()
+    return tp_is_ascii_alpha(c0) && c1 == 58
+}
+
+fn tp_split_seps(s Str) List<Str> {
+    var parts = List<Str>.new()
+    var nchars = s.len()
+    var i = 0
+    var seg_start = 0
+    while i < nchars {
+        var cp = s.char_at(i).to_codepoint()
+        if tp_is_sep(cp) {
+            if i > seg_start {
+                var seg = s.slice(seg_start, i).to(Str)
+                parts.push(seg.move)
+            }
+            seg_start = i + 1
+        }
+        i = i + 1
+    }
+    if i > seg_start {
+        var tail = s.slice(seg_start, i).to(Str)
+        parts.push(tail.move)
+    }
+    return parts
+}
+
+fn tp_resolve_path(base Str, rel Str) Str {
+    if tp_is_abs_path(rel.clone()) {
+        return rel
+    }
+    var win = tp_has_win_drive(base.clone())
+    var sep = "/"
+    var prefix = ""
+    var b_rest = base.clone()
+    if win {
+        sep = "\\"
+        prefix = base.slice(0, 2).to(Str)
+        if base.len() >= 3 {
+            var c2 = base.char_at(2).to_codepoint()
+            if tp_is_sep(c2) {
+                b_rest = base.slice(3, tp_char_count(base.clone())).to(Str)
+            } else {
+                b_rest = base.slice(2, tp_char_count(base.clone())).to(Str)
+            }
+        } else {
+            b_rest = ""
+        }
+    } else if base.len() > 0 && base.char_at(0).to_codepoint() == 47 {
+        prefix = "/"
+    }
+    var stack = List<Str>.new()
+    var slen = 0
+    var bp = tp_split_seps(b_rest)
+    var i = 0
+    while i < bp.len() {
+        var seg = bp.get(i).clone()
+        if seg == ".." {
+            if slen > 0 {
+                slen = slen - 1
+            }
+        } else if seg != "." && seg.len() > 0 {
+            if slen < stack.len() {
+                stack.set(slen, seg.move)
+            } else {
+                stack.push(seg.move)
+            }
+            slen = slen + 1
+        }
+        i = i + 1
+    }
+    var rp = tp_split_seps(rel)
+    var j = 0
+    while j < rp.len() {
+        var rseg = rp.get(j).clone()
+        if rseg == ".." {
+            if slen > 0 {
+                slen = slen - 1
+            }
+        } else if rseg != "." && rseg.len() > 0 {
+            if slen < stack.len() {
+                stack.set(slen, rseg.move)
+            } else {
+                stack.push(rseg.move)
+            }
+            slen = slen + 1
+        }
+        j = j + 1
+    }
+    var joined = ""
+    var k = 0
+    while k < slen {
+        if k > 0 { joined = joined + sep }
+        joined = joined + stack.get(k).clone()
+        k = k + 1
+    }
+    if win {
+        return prefix + "\\" + joined
+    }
+    if prefix == "/" {
+        return "/" + joined
+    }
+    return joined
+}
+
+fn tp_char_count(s Str) int {
+    return s.len()
+}
+
+fn tp_is_pos_finite(v JsVal) bool {
+    var tag = v.tag()
+    if tag == TAG_INT {
+        return v.as_int() > 0
+    }
+    if tag == TAG_NEG_ZERO || tag == TAG_NAN {
+        return false
+    }
+    if tag == TAG_FLOAT {
+        var f = v.as_f64()
+        return f == f && (f - f) == 0.0d && f > 0.0d
+    }
+    return false
+}
+
+fn tp_json_num_or_val(v JsVal) Str {
+    var tag = v.tag()
+    if tag == TAG_INT { return v.as_int().to(Str) }
+    if tag == TAG_NEG_ZERO { return "0" }
+    if tag == TAG_NAN { return "null" }
+    if tag == TAG_FLOAT {
+        var f = v.as_f64()
+        if f != f || (f - f) != 0.0d { return "null" }
+        return js_number_to_string(f)
+    }
+    if tag == TAG_NULL { return "null" }
+    if tag == TAG_BOOL {
+        if v.as_bool() { return "true" }
+        return "false"
+    }
+    if tag == TAG_STR { return "\"" + v.as_str() + "\"" }
+    return "undefined"
+}
+
+fn tp_throw_args_err(msg Str) void {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_str(msg))
+    throw_js_val(create_tool_args_error(arr))
+}
+
+fn tp_validate_args(args JsVal) void {
+    var cmd = tp_gp(args.share(), "command")
+    if cmd.tag() != TAG_STR || tp_trim_js(cmd.as_str()).len() == 0 {
+        tp_throw_args_err("invalid command: expected a non-empty string")
+    }
+    var desc = tp_gp(args.share(), "description")
+    if desc.tag() != TAG_STR || tp_trim_js(desc.as_str()).len() == 0 {
+        tp_throw_args_err("invalid description: expected a non-empty string")
+    }
+    var tms = tp_gp(args.share(), "timeoutMs")
+    if tms.tag() != TAG_UNDEF {
+        if !tp_is_pos_finite(tms.share()) {
+            tp_throw_args_err("invalid timeoutMs: expected a positive number, got " + tp_json_num_or_val(tms))
+        }
+    }
+    var sp = tp_gp(args.share(), "sandbox_permissions")
+    var just = tp_gp(args, "justification")
+    validate_escalation_args(sp, just)
+}
+
+fn tp_description(windows_sandbox bool) Str {
+    var base = "Execute a PowerShell command (`pwsh -Command`) and return its stdout/stderr. "
+    base = base + "Each call runs in a fresh pwsh process; pass `workdir` instead of using `cd`. Paths use native Windows form (`C:\\...`); read environment "
+    base = base + "variables with `$env:NAME`. "
+    base = base + "Managed `$env:DSH_*` variables expose current harness environment facts. "
+    base = base + "Long output is truncated to its tail; the full output is saved to a file whose path is reported when available. "
+    base = base + "On Windows a force-killed command settles as `[exit code: 1]` without a signal marker — treat it as an interruption, not a command failure. "
+    base = base + "Provide `description` before `command` in the arguments. "
+    base = base + "Before any delete or move, verify that the resolved absolute target path is the intended one; never run it against a computed path you have not checked. "
+    base = base + "Do not assign to automatic variables such as `$HOME`; variable names are case-insensitive, so `$home` is the same read-only variable. "
+    base = base + "Commands may run under a file sandbox; a blocked file operation is reported as `[sandbox: file access denied under <mode> mode]`, a policy denial: do not retry another way."
+    if !windows_sandbox {
+        return base
+    }
+    base = base + " Under the Windows sandbox, read-only pwsh runs in PowerShell ConstrainedLanguage mode, while "
+    base = base + "workspace-write stays in FullLanguage unless host policy says otherwise. In read-only, prefer cmdlets and core types (`[string]`, `[datetime]`, `[regex]`, `[guid]`); "
+    base = base + ".NET static calls (`[System.IO.*]::`, `[math]::`), `Add-Type`, COM objects, and reflection fail "
+    base = base + "with \"only core types\" errors. `-f` formatting, property access, and core cmdlets work. "
+    base = base + "In both confined modes, programs cannot open named pipes, so a command that captures another "
+    base = base + "program's output through piped stdio (Node.js `child_process.spawn`/`exec` with the default "
+    base = base + "`stdio: 'pipe'`) fails with EPERM, while `stdio: 'inherit'` and `stdio: 'ignore'` spawns "
+    base = base + "work and PowerShell's own pipelines are unaffected. That EPERM is the documented boundary: "
+    base = base + "do not retry the command another way — escalate the exact command once or restructure it to "
+    base = base + "avoid capturing output."
+    return base
+}
+
+fn tp_resolve_workdir(model_workdir JsVal, session_cwd JsVal) JsVal {
+    if model_workdir.tag() == TAG_UNDEF {
+        return session_cwd
+    }
+    var mw = model_workdir.as_str()
+    if session_cwd.tag() == TAG_STR && !tp_is_abs_path(mw.clone()) {
+        return JsVal.of_str(tp_resolve_path(session_cwd.as_str(), mw))
+    }
+    return model_workdir
+}
+
+fn tp_project_stream(stream JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("text", tp_gp(stream.share(), "text"))
+    out.set_str("truncated", tp_gp(stream.share(), "truncated"))
+    var sp = tp_gp(stream, "spillPath")
+    if sp.tag() != TAG_UNDEF {
+        out.set_str("spillPath", sp)
+    }
+    return out
+}
+
+fn tp_canonical_result(result JsVal, cwd JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("cwd", cwd)
+    out.set_str("kind", JsVal.of_str("foreground"))
+    out.set_str("exitCode", tp_gp(result.share(), "exitCode"))
+    out.set_str("signal", tp_gp(result.share(), "signal"))
+    out.set_str("timedOut", tp_gp(result.share(), "timedOut"))
+    out.set_str("aborted", tp_gp(result.share(), "aborted"))
+    out.set_str("timeoutMs", tp_gp(result.share(), "timeoutMs"))
+    out.set_str("stdout", tp_project_stream(tp_gp(result.share(), "stdout")))
+    out.set_str("stderr", tp_project_stream(tp_gp(result.share(), "stderr")))
+    var sandbox = tp_gp(result, "sandbox")
+    if sandbox.tag() != TAG_UNDEF && sandbox.tag() != TAG_NULL {
+        var sb = JsVal.of_object()
+        sb.set_str("mode", tp_gp(sandbox.share(), "mode"))
+        sb.set_str("denied", tp_gp(sandbox.share(), "denied"))
+        var enf = tp_gp(sandbox.share(), "enforcement")
+        if enf.tag() != TAG_UNDEF {
+            sb.set_str("enforcement", enf)
+        }
+        var rf = tp_gp(sandbox, "runnerFailed")
+        if rf.tag() != TAG_UNDEF {
+            sb.set_str("runnerFailed", rf)
+        }
+        out.set_str("sandbox", sb)
+    }
+    return out
+}
+
+fn tp_tool_aborted() JsVal {
+    var err = js_new_harness_error("tool call aborted", TOOL_ABORTED, JsVal.of_undefined())
+    err.set_str("name", JsVal.of_str("AbortError"))
+    return err
+}
+
+fn tp_strict_eq(a JsVal, b JsVal) bool {
+    var ta = a.tag()
+    var tb = b.tag()
+    if ta != tb {
+        var a_num = ta == TAG_INT || ta == TAG_FLOAT || ta == TAG_NEG_ZERO || ta == TAG_NAN
+        var b_num = tb == TAG_INT || tb == TAG_FLOAT || tb == TAG_NEG_ZERO || tb == TAG_NAN
+        if a_num && b_num {
+            if ta == TAG_NAN || tb == TAG_NAN { return false }
+            return a.as_f64() == b.as_f64()
+        }
+        return false
+    }
+    if ta == TAG_UNDEF || ta == TAG_NULL { return true }
+    if ta == TAG_NAN { return false }
+    if ta == TAG_NEG_ZERO { return true }
+    if ta == TAG_BOOL { return a.as_bool() == b.as_bool() }
+    if ta == TAG_INT { return a.as_int() == b.as_int() }
+    if ta == TAG_FLOAT { return a.as_f64() == b.as_f64() }
+    if ta == TAG_STR { return a.as_str() == b.as_str() }
+    return a.container_id() == b.container_id()
+}
+
+fn tp_launch_failure(err JsVal, signal JsVal) JsVal {
+    var ab = tp_gp(signal.share(), "aborted")
+    if ab.tag() == TAG_BOOL && ab.as_bool() {
+        var reason = tp_gp(signal, "reason")
+        if tp_strict_eq(err.share(), reason) {
+            return err
+        }
+    }
+    return subprocess_spawn_failure(err, "pwsh")
+}
+
+fn tp_bg_output_props() JsVal {
+    var kind_p = JsVal.of_object()
+    kind_p.set_str("type", JsVal.of_str("string"))
+    kind_p.set_str("required", JsVal.of_bool(true))
+    kind_p.set_str("const", JsVal.of_str("background"))
+
+    var jid_p = JsVal.of_object()
+    jid_p.set_str("type", JsVal.of_str("string"))
+    jid_p.set_str("required", JsVal.of_bool(true))
+
+    var cwd_p = JsVal.of_object()
+    cwd_p.set_str("type", JsVal.of_str("string"))
+    cwd_p.set_str("required", JsVal.of_bool(true))
+
+    var props = JsVal.of_object()
+    props.set_str("kind", kind_p)
+    props.set_str("jobId", jid_p)
+    props.set_str("cwd", cwd_p)
+    return props
+}
+
+fn tp_stream_schema() JsVal {
+    var text_p = JsVal.of_object()
+    text_p.set_str("type", JsVal.of_str("string"))
+    text_p.set_str("required", JsVal.of_bool(true))
+
+    var trunc_p = JsVal.of_object()
+    trunc_p.set_str("type", JsVal.of_str("boolean"))
+    trunc_p.set_str("required", JsVal.of_bool(true))
+
+    var spill_p = JsVal.of_object()
+    spill_p.set_str("type", JsVal.of_str("string"))
+
+    var props = JsVal.of_object()
+    props.set_str("text", text_p)
+    props.set_str("truncated", trunc_p)
+    props.set_str("spillPath", spill_p)
+
+    var s = JsVal.of_object()
+    s.set_str("type", JsVal.of_str("object"))
+    s.set_str("additionalProperties", JsVal.of_bool(false))
+    s.set_str("required", JsVal.of_bool(true))
+    s.set_str("properties", props)
+    return s
+}
+
+fn tp_nullable_schema(prim Str) JsVal {
+    var t1 = JsVal.of_object()
+    t1.set_str("type", JsVal.of_str(prim))
+    var t2 = JsVal.of_object()
+    t2.set_str("type", JsVal.of_str("null"))
+    var one = JsVal.of_array()
+    one.arr_push(t1)
+    one.arr_push(t2)
+    var s = JsVal.of_object()
+    s.set_str("required", JsVal.of_bool(true))
+    s.set_str("oneOf", one)
+    return s
+}
+
+fn tp_output_schema() JsVal {
+    var bg = JsVal.of_object()
+    bg.set_str("type", JsVal.of_str("object"))
+    bg.set_str("additionalProperties", JsVal.of_bool(false))
+    bg.set_str("properties", tp_bg_output_props())
+
+    var p_kind = JsVal.of_object()
+    p_kind.set_str("type", JsVal.of_str("string"))
+    p_kind.set_str("required", JsVal.of_bool(true))
+    p_kind.set_str("const", JsVal.of_str("promoted"))
+    var p_cwd = JsVal.of_object()
+    p_cwd.set_str("type", JsVal.of_str("string"))
+    p_cwd.set_str("required", JsVal.of_bool(true))
+    var p_jid = JsVal.of_object()
+    p_jid.set_str("type", JsVal.of_str("string"))
+    p_jid.set_str("required", JsVal.of_bool(true))
+    var p_tms = JsVal.of_object()
+    p_tms.set_str("type", JsVal.of_str("number"))
+    p_tms.set_str("required", JsVal.of_bool(true))
+    var p_out = JsVal.of_object()
+    p_out.set_str("type", JsVal.of_str("string"))
+    p_out.set_str("required", JsVal.of_bool(true))
+    var p_props = JsVal.of_object()
+    p_props.set_str("kind", p_kind)
+    p_props.set_str("cwd", p_cwd)
+    p_props.set_str("jobId", p_jid)
+    p_props.set_str("timeoutMs", p_tms)
+    p_props.set_str("output", p_out)
+    var prom = JsVal.of_object()
+    prom.set_str("type", JsVal.of_str("object"))
+    prom.set_str("additionalProperties", JsVal.of_bool(false))
+    prom.set_str("properties", p_props)
+
+    var f_kind = JsVal.of_object()
+    f_kind.set_str("type", JsVal.of_str("string"))
+    f_kind.set_str("required", JsVal.of_bool(true))
+    f_kind.set_str("const", JsVal.of_str("foreground"))
+    var f_cwd = JsVal.of_object()
+    f_cwd.set_str("type", JsVal.of_str("string"))
+    f_cwd.set_str("required", JsVal.of_bool(true))
+    var f_to = JsVal.of_object()
+    f_to.set_str("type", JsVal.of_str("boolean"))
+    f_to.set_str("required", JsVal.of_bool(true))
+    var f_ab = JsVal.of_object()
+    f_ab.set_str("type", JsVal.of_str("boolean"))
+    f_ab.set_str("required", JsVal.of_bool(true))
+    var f_stop = JsVal.of_object()
+    f_stop.set_str("type", JsVal.of_str("string"))
+    var f_tms = JsVal.of_object()
+    f_tms.set_str("type", JsVal.of_str("number"))
+    f_tms.set_str("required", JsVal.of_bool(true))
+
+    var sb_mode = JsVal.of_object()
+    sb_mode.set_str("type", JsVal.of_str("string"))
+    sb_mode.set_str("required", JsVal.of_bool(true))
+    var sb_denied = JsVal.of_object()
+    sb_denied.set_str("type", JsVal.of_str("boolean"))
+    sb_denied.set_str("required", JsVal.of_bool(true))
+    var sb_enf = JsVal.of_object()
+    sb_enf.set_str("type", JsVal.of_str("string"))
+    var sb_rf = JsVal.of_object()
+    sb_rf.set_str("type", JsVal.of_str("boolean"))
+    var sb_props = JsVal.of_object()
+    sb_props.set_str("mode", sb_mode)
+    sb_props.set_str("denied", sb_denied)
+    sb_props.set_str("enforcement", sb_enf)
+    sb_props.set_str("runnerFailed", sb_rf)
+    var f_sb = JsVal.of_object()
+    f_sb.set_str("type", JsVal.of_str("object"))
+    f_sb.set_str("additionalProperties", JsVal.of_bool(false))
+    f_sb.set_str("properties", sb_props)
+
+    var f_props = JsVal.of_object()
+    f_props.set_str("kind", f_kind)
+    f_props.set_str("cwd", f_cwd)
+    f_props.set_str("exitCode", tp_nullable_schema("integer"))
+    f_props.set_str("signal", tp_nullable_schema("string"))
+    f_props.set_str("timedOut", f_to)
+    f_props.set_str("aborted", f_ab)
+    f_props.set_str("stopped", f_stop)
+    f_props.set_str("timeoutMs", f_tms)
+    f_props.set_str("stdout", tp_stream_schema())
+    f_props.set_str("stderr", tp_stream_schema())
+    f_props.set_str("sandbox", f_sb)
+
+    var fg = JsVal.of_object()
+    fg.set_str("type", JsVal.of_str("object"))
+    fg.set_str("additionalProperties", JsVal.of_bool(false))
+    fg.set_str("properties", f_props)
+
+    var one = JsVal.of_array()
+    one.arr_push(bg)
+    one.arr_push(prom)
+    one.arr_push(fg)
+    var root = JsVal.of_object()
+    root.set_str("oneOf", one)
+    return root
+}
+
+fn tp_copy_obj_with(src JsVal, key Str, val JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), tp_gp(src.share(), k))
+        i = i + 1
+    }
+    out.set_str(key, val)
+    return out
+}
+
+fn tp_stop_job(registry JsVal, jid JsVal, owner JsVal, timeout_ms JsVal, reason Str) JsVal {
+    var _k = tp_call_3(tp_gp(registry.share(), "kill"), registry.share(), jid.share(), owner.share(), JsVal.of_str(reason))
+    var wp = tp_call_3(tp_gp(registry.share(), "wait"), registry.share(), jid.share(), timeout_ms, owner.share())
+    var sst = JsVal.of_object()
+    sst.set_str("registry", registry)
+    sst.set_str("jid", jid)
+    sst.set_str("owner", owner)
+    return promise_then(wp, tp_mk_cb("stop_after_wait", sst), JsVal.of_undefined())
+}
+
+fn tp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "render" {
+        var val = tp_arg(args, 1)
+        var kind = tp_gp(val.share(), "kind").as_str()
+        var text = ""
+        if kind == "background" {
+            text = "started background job " + tp_gp(val, "jobId").as_str()
+        } else if kind == "promoted" {
+            text = render_pwsh_promoted(val)
+        } else {
+            text = render_pwsh_result(val, tp_gp(st, "escalationModes"))
+        }
+        var blk = JsVal.of_object()
+        blk.set_str("type", JsVal.of_str("text"))
+        blk.set_str("text", JsVal.of_str(text))
+        var arr = JsVal.of_array()
+        arr.arr_push(blk)
+        return arr
+    }
+    if op == "presentation_meta" {
+        var val = tp_arg(args, 1)
+        var out = JsVal.of_object()
+        out.set_str("cwd", tp_gp(val, "cwd"))
+        return out
+    }
+    if op == "present_call" {
+        var call_args = tp_arg(args, 0)
+        var rb = tp_gp(call_args.share(), "run_in_background")
+        if rb.tag() == TAG_BOOL && rb.as_bool() {
+            var blk = JsVal.of_object()
+            blk.set_str("type", JsVal.of_str("text"))
+            blk.set_str("text", tp_gp(call_args.share(), "description"))
+            var arr = JsVal.of_array()
+            arr.arr_push(blk)
+            var cmd = tp_gp(call_args, "command")
+            var g = JsVal.of_object()
+            g.set_str("card", JsVal.of_str("generic"))
+            g.set_str("title", cmd.share())
+            g.set_str("kind", JsVal.of_str("execute"))
+            g.set_str("rawInput", cmd)
+            g.set_str("content", arr)
+            return g
+        }
+        var t = JsVal.of_object()
+        t.set_str("card", JsVal.of_str("terminal"))
+        t.set_str("title", tp_gp(call_args.share(), "command"))
+        t.set_str("description", tp_gp(call_args.share(), "description"))
+        var wd = tp_gp(call_args, "workdir")
+        if wd.tag() != TAG_UNDEF {
+            t.set_str("cwd", wd)
+        }
+        return t
+    }
+    if op == "present_result" {
+        var call_args = tp_arg(args, 0)
+        var res = tp_arg(args, 1)
+        var content = tp_gp(res.share(), "content")
+        if content.arr_len() != 1 {
+            return JsVal.of_undefined()
+        }
+        var blk = content.arr_get(0)
+        if tp_gp(blk.share(), "type").as_str() != "text" {
+            return JsVal.of_undefined()
+        }
+        var raw = tp_gp(blk, "text").as_str()
+        var is_bg = false
+        if call_args.tag() == TAG_OBJECT {
+            var rb = tp_gp(call_args, "run_in_background")
+            is_bg = rb.tag() == TAG_BOOL && rb.as_bool()
+        }
+        var val = tp_gp(res.share(), "value")
+        var is_prom = false
+        if val.tag() == TAG_OBJECT {
+            var vk = tp_gp(val, "kind")
+            is_prom = vk.tag() == TAG_STR && vk.as_str() == "promoted"
+        }
+        var is_err = tp_gp(res, "isError")
+        var err_b = is_err.tag() == TAG_BOOL && is_err.as_bool()
+        if is_bg || is_prom || err_b {
+            var gblk = JsVal.of_object()
+            gblk.set_str("type", JsVal.of_str("text"))
+            gblk.set_str("text", JsVal.of_str("```console\n" + tp_strip_trailing_nl(raw) + "\n```"))
+            var arr = JsVal.of_array()
+            arr.arr_push(gblk)
+            var g = JsVal.of_object()
+            g.set_str("card", JsVal.of_str("generic"))
+            g.set_str("content", arr)
+            return g
+        }
+        var parsed = parse_exit_status(raw)
+        var out = JsVal.of_object()
+        out.set_str("card", JsVal.of_str("terminal"))
+        out.set_str("output", tp_gp(parsed.share(), "body"))
+        var ec = tp_gp(parsed.share(), "exitCode")
+        if ec.tag() != TAG_UNDEF {
+            out.set_str("exitCode", ec)
+        }
+        var sig = tp_gp(parsed, "signal")
+        if sig.tag() != TAG_UNDEF {
+            out.set_str("signal", sig)
+        }
+        return out
+    }
+    if op == "execute" {
+        var call_args = tp_arg(args, 0)
+        var exec = tp_arg(args, 1)
+        var threw = false
+        var err_v = JsVal.of_undefined()
+        try {
+            tp_validate_args(call_args.share())
+        } catch m {
+            threw = true
+            err_v = take_thrown_val(m)
+        }
+        if threw {
+            return promise_reject(err_v)
+        }
+        var sb_policy_svc = tp_gp(st.share(), "sandboxPolicy")
+        var standing = JsVal.of_undefined()
+        if sb_policy_svc.tag() != TAG_UNDEF {
+            var agent = tp_gp(exec.share(), "agent")
+            var arg_p = JsVal.of_object()
+            if agent.tag() != TAG_UNDEF {
+                arg_p.set_str("session", tp_gp(agent, "session"))
+            }
+            standing = tp_call_1(tp_gp(sb_policy_svc.share(), "resolve"), sb_policy_svc, arg_p)
+        }
+        var sp = tp_gp(call_args.share(), "sandbox_permissions")
+        var just = tp_gp(call_args.share(), "justification")
+        var est = JsVal.of_object()
+        est.set_str("toolSt", st)
+        est.set_str("args", call_args)
+        est.set_str("exec", exec.share())
+        est.set_str("standing", standing.share())
+        var approve_p = JsVal.of_undefined()
+        if sp.tag() != TAG_UNDEF && just.tag() != TAG_UNDEF {
+            var esc_modes = tp_gp(st.share(), "escalationModes")
+            if esc_modes.arr_len() == 0 {
+                return promise_reject(sandbox_escalation_error_create(
+                    "sandbox_permissions is not available in this composition (no sandboxing executor to escalate)",
+                    "SANDBOX_ESCALATION_UNAVAILABLE"
+                ))
+            }
+            var req = JsVal.of_object()
+            req.set_str("requestedMode", sp)
+            req.set_str("justification", just)
+            req.set_str("effectiveMode", tp_gp(standing, "mode"))
+            req.set_str("subject", JsVal.of_str("command"))
+            var ctx_v = tp_gp(st.share(), "ctx")
+            var app_opt = JsVal.of_object()
+            app_opt.set_str("approver", tp_call_1(tp_gp(ctx_v.share(), "get"), ctx_v, JsVal.of_str("approval")))
+            app_opt.set_str("agent", tp_gp(exec.share(), "agent"))
+            app_opt.set_str("callId", tp_gp(exec.share(), "callId"))
+            app_opt.set_str("toolName", JsVal.of_str("pwsh"))
+            app_opt.set_str("signal", tp_gp(exec, "signal"))
+            approve_p = approve_escalation(req, app_opt)
+        } else {
+            approve_p = promise_resolve(JsVal.of_undefined())
+        }
+        return promise_then(approve_p, tp_mk_cb("exec_after_approval", est), JsVal.of_undefined())
+    }
+    if op == "exec_after_approval" {
+        var approved = tp_arg(args, 0)
+        var standing = tp_gp(st.share(), "standing")
+        var policy = standing.share()
+        if approved.tag() != TAG_UNDEF {
+            policy = tp_copy_obj_with(standing, "mode", approved)
+        }
+        st.set_str("policy", policy)
+        var exec = tp_gp(st.share(), "exec")
+        var agent = tp_gp(exec.share(), "agent")
+        var cwd_p = JsVal.of_undefined()
+        if agent.tag() == TAG_UNDEF {
+            cwd_p = promise_resolve(JsVal.of_undefined())
+        } else {
+            var ctx_v = tp_gp(tp_gp(st.share(), "toolSt"), "ctx")
+            var wd_svc = tp_gp(ctx_v, "workingDirectory")
+            cwd_p = tp_call_2(tp_gp(wd_svc.share(), "ensure"), wd_svc, agent, tp_gp(exec, "signal"))
+        }
+        return promise_then(cwd_p, tp_mk_cb("exec_after_cwd", st), JsVal.of_undefined())
+    }
+    if op == "exec_after_cwd" {
+        var cwd = tp_arg(args, 0)
+        var tool_st = tp_gp(st.share(), "toolSt")
+        var ctx_v = tp_gp(tool_st.share(), "ctx")
+        var call_args = tp_gp(st.share(), "args")
+        var exec = tp_gp(st.share(), "exec")
+        var policy = tp_gp(st.share(), "policy")
+        var workdir = tp_resolve_workdir(tp_gp(call_args.share(), "workdir"), cwd)
+        var request = JsVal.of_object()
+        request.set_str("command", tp_gp(call_args.share(), "command"))
+        if workdir.tag() != TAG_UNDEF {
+            request.set_str("workdir", workdir)
+        }
+        var tms = tp_gp(call_args.share(), "timeoutMs")
+        if tms.tag() != TAG_UNDEF {
+            request.set_str("timeoutMs", tms)
+        }
+        var se = tp_gp(ctx_v.share(), "shellEnv")
+        request.set_str("dshEnv", tp_call_1(tp_gp(se.share(), "collect"), se, exec.share()))
+        if policy.tag() != TAG_UNDEF {
+            request.set_str("sandboxPolicy", policy)
+        }
+        var jobs = tp_gp(tool_st.share(), "jobs")
+        var bg_enabled = tp_gp(tool_st.share(), "backgroundEnabled").as_bool()
+        var promote = tp_gp(tool_st.share(), "promote").as_bool()
+        var shell_svc = tp_gp(ctx_v.share(), "shell")
+        var rb = tp_gp(call_args.share(), "run_in_background")
+        if rb.tag() == TAG_BOOL && rb.as_bool() {
+            if !bg_enabled {
+                return promise_reject(make_job_error(
+                    "run_in_background is disabled for this deployment (enableRunInBackground: false)",
+                    "JOB_BACKGROUND_DISABLED",
+                    JsVal.of_undefined()
+                ))
+            }
+            if jobs.tag() == TAG_UNDEF {
+                return promise_reject(create_tool_context_unavailable_error(
+                    "background jobs unavailable: load @deepseek-ai/dsh-jobs and @deepseek-ai/dsh-tool-jobs",
+                    JsVal.of_undefined()
+                ))
+            }
+            var sig = tp_gp(exec.share(), "signal")
+            var ab = tp_gp(sig, "aborted")
+            if ab.tag() == TAG_BOOL && ab.as_bool() {
+                return promise_reject(tp_tool_aborted())
+            }
+            var bspec = tp_call_1(tp_gp(shell_svc.share(), "resolve"), shell_svc, tp_copy_obj_with(request, "onExpiry", JsVal.of_str("none")))
+            var attached = tp_start_job(tool_st, jobs, call_args, exec, bspec.share())
+            var out = JsVal.of_object()
+            out.set_str("kind", JsVal.of_str("background"))
+            out.set_str("jobId", tp_gp(attached, "id"))
+            out.set_str("cwd", tp_gp(bspec, "workdir"))
+            return promise_resolve(out)
+        }
+        if jobs.tag() != TAG_UNDEF && promote {
+            var pspec = tp_call_1(tp_gp(shell_svc.share(), "resolve"), shell_svc.share(), tp_copy_obj_with(request.share(), "onExpiry", JsVal.of_str("none")))
+            var attached_fg = JsVal.of_undefined()
+            var start_failed = false
+            var start_err = JsVal.of_undefined()
+            try {
+                attached_fg = tp_start_job(tool_st.share(), jobs.share(), call_args, exec.share(), pspec.share())
+            } catch m {
+                start_failed = true
+                start_err = take_thrown_val(m)
+            }
+            if start_failed {
+                var logger = tp_gp(ctx_v.share(), "logger")
+                if logger.tag() != TAG_UNDEF {
+                    var warn_fn = tp_gp(logger.share(), "warn")
+                    if warn_fn.tag() != TAG_UNDEF {
+                        var emsg = ""
+                        if start_err.tag() == TAG_STR {
+                            emsg = start_err.as_str()
+                        } else {
+                            var em = tp_gp(start_err, "message")
+                            if em.tag() == TAG_STR { emsg = em.as_str() }
+                        }
+                        var _w = tp_call_1(warn_fn, logger, JsVal.of_str("pwsh: job registration refused, running in the foreground with the timeout kill instead: " + emsg))
+                    }
+                }
+            } else {
+                return tp_wait_on_job(tool_st, jobs, attached_fg, exec, pspec)
+            }
+        }
+        var sig_fg = tp_gp(exec.share(), "signal")
+        var fspec = tp_call_1(tp_gp(shell_svc.share(), "resolve"), shell_svc.share(), tp_copy_obj_with(request, "signal", sig_fg.share()))
+        var ex_p = JsVal.of_undefined()
+        var ex_threw = false
+        var ex_err = JsVal.of_undefined()
+        try {
+            ex_p = tp_call_1(tp_gp(shell_svc.share(), "execute"), shell_svc, fspec.share())
+        } catch m {
+            ex_threw = true
+            ex_err = take_thrown_val(m)
+        }
+        if ex_threw {
+            return promise_reject(tp_launch_failure(ex_err, sig_fg))
+        }
+        var fst = JsVal.of_object()
+        fst.set_str("signal", sig_fg)
+        fst.set_str("workdir", tp_gp(fspec, "workdir"))
+        return promise_then(ex_p, tp_mk_cb("fg_after_exec", fst.share()), tp_mk_cb("fg_on_err", fst))
+    }
+    if op == "fg_after_exec" {
+        var handle = tp_arg(args, 0)
+        var res_p = tp_call_0(tp_gp(handle.share(), "result"), handle)
+        return promise_then(res_p, tp_mk_cb("fg_after_res", st.share()), tp_mk_cb("fg_on_err", st))
+    }
+    if op == "fg_after_res" {
+        var res = tp_arg(args, 0)
+        var ab = tp_gp(res.share(), "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            return promise_reject(tp_tool_aborted())
+        }
+        return tp_canonical_result(res, tp_gp(st, "workdir"))
+    }
+    if op == "fg_on_err" {
+        var err = tp_arg(args, 0)
+        return promise_reject(tp_launch_failure(err, tp_gp(st, "signal")))
+    }
+    if op == "job_get_proc" {
+        return tp_gp(st, "proc")
+    }
+    if op == "job_run" {
+        var job = process_job(tp_mk_cb("job_starter", st.share()), tp_mk_cb("job_outcome", st.share()))
+        st.set_str("hooks", job.share())
+        var out = JsVal.of_object()
+        out.set_str("done", tp_gp(job, "done"))
+        out.set_str("cancel", tp_mk_cb("job_cancel", st))
+        return out
+    }
+    if op == "job_starter" {
+        var sig = tp_arg(args, 0)
+        var shell_svc = tp_gp(tp_gp(tp_gp(st.share(), "toolSt"), "ctx"), "shell")
+        var sh_spec = tp_copy_obj_with(tp_gp(st.share(), "spec"), "signal", sig)
+        var ex_p = tp_call_1(tp_gp(shell_svc.share(), "execute"), shell_svc, sh_spec)
+        return promise_then(ex_p, tp_mk_cb("job_save_proc", st), JsVal.of_undefined())
+    }
+    if op == "job_save_proc" {
+        var proc = tp_arg(args, 0)
+        st.set_str("proc", proc.share())
+        return proc
+    }
+    if op == "job_outcome" {
+        var started = tp_arg(args, 0)
+        return process_outcome(started, tp_gp(tp_gp(st, "toolSt"), "escalationModes"))
+    }
+    if op == "job_cancel" {
+        var reason = tp_arg(args, 0)
+        st.set_str("stopped", reason.share())
+        var hooks = tp_gp(st, "hooks")
+        var _c = tp_call_1(tp_gp(hooks.share(), "cancel"), hooks, reason)
+        return JsVal.of_undefined()
+    }
+    if op == "job_stopped" {
+        return tp_gp(st, "stopped")
+    }
+    if op == "job_failure" {
+        var hooks = tp_gp(st, "hooks")
+        if hooks.tag() == TAG_UNDEF {
+            return JsVal.of_undefined()
+        }
+        return tp_call_0(tp_gp(hooks.share(), "failure"), hooks)
+    }
+    if op == "stop_after_wait" {
+        var settled = tp_arg(args, 0)
+        var sst = tp_gp(settled.share(), "status").as_str()
+        if sst != "running" && sst != "stopping" {
+            var reg = tp_gp(st.share(), "registry")
+            var _rm = tp_call_2(tp_gp(reg.share(), "remove"), reg, tp_gp(st.share(), "jid"), tp_gp(st, "owner"))
+        }
+        return settled
+    }
+    if op == "wait_on_err" {
+        var stop_p = tp_stop_job(tp_gp(st.share(), "registry"), tp_gp(st.share(), "jid"), tp_gp(st.share(), "owner"), tp_gp(st, "timeoutMs"), "tool call aborted")
+        return promise_then(stop_p, tp_mk_cb("throw_aborted", JsVal.of_undefined()), JsVal.of_undefined())
+    }
+    if op == "throw_aborted" {
+        return promise_reject(tp_tool_aborted())
+    }
+    if op == "wait_after_wait" {
+        var jview = tp_arg(args, 0)
+        var vst = tp_gp(jview.share(), "status").as_str()
+        var attached = tp_gp(st.share(), "attached")
+        var proc = tp_call_0(tp_gp(attached.share(), "process"), attached.share())
+        var reg = tp_gp(st.share(), "registry")
+        var jid = tp_gp(st.share(), "jid")
+        var owner = tp_gp(st.share(), "owner")
+        var sh_spec = tp_gp(st.share(), "spec")
+        var timeout_ms = tp_gp(st.share(), "timeoutMs")
+        var tool_st = tp_gp(st.share(), "toolSt")
+        var exec = tp_gp(st.share(), "exec")
+        if (vst == "running" || vst == "stopping") && proc.tag() == TAG_UNDEF {
+            var stop_p = tp_stop_job(reg, jid, owner, timeout_ms.share(), "timed out during preparation")
+            return promise_then(stop_p, tp_mk_cb("prep_timeout_res", st), JsVal.of_undefined())
+        }
+        if vst == "running" || vst == "stopping" {
+            var read = tp_call_2(tp_gp(reg.share(), "read"), reg, jid.share(), owner)
+            var chunks = tp_gp(read.share(), "chunks")
+            var lossy = tp_gp(read.share(), "lossy").as_bool()
+            var job_out = tp_gp(tp_gp(read, "job"), "output")
+            var spill_paths = tp_gp(job_out, "spillPaths")
+            if spill_paths.tag() == TAG_UNDEF {
+                spill_paths = JsVal.of_array()
+            }
+            var sandbox = tp_gp(proc, "sandbox")
+            var esc_modes = tp_gp(tool_st, "escalationModes")
+            var rendered = render_pwsh_job_read(ring_delta(chunks), lossy, spill_paths, sandbox, esc_modes)
+            var out = JsVal.of_object()
+            out.set_str("kind", JsVal.of_str("promoted"))
+            out.set_str("cwd", tp_gp(sh_spec, "workdir"))
+            out.set_str("jobId", jid)
+            out.set_str("timeoutMs", timeout_ms)
+            out.set_str("output", JsVal.of_str(rendered))
+            return out
+        }
+        var _rm = tp_call_2(tp_gp(reg.share(), "remove"), reg, jid, owner)
+        if proc.tag() == TAG_UNDEF {
+            var failure = tp_call_0(tp_gp(attached.share(), "failure"), attached)
+            if failure.tag() == TAG_UNDEF {
+                var plain_err = JsVal.of_object()
+                plain_err.set_str("name", JsVal.of_str("Error"))
+                plain_err.set_str("message", JsVal.of_str(tp_gp(jview, "detail").as_str()))
+                return promise_reject(plain_err)
+            }
+            return promise_reject(tp_launch_failure(tp_gp(failure, "error"), tp_gp(exec, "signal")))
+        }
+        var res_p = tp_call_0(tp_gp(proc.share(), "result"), proc)
+        var rst = JsVal.of_object()
+        rst.set_str("signal", tp_gp(exec, "signal"))
+        rst.set_str("workdir", tp_gp(sh_spec, "workdir"))
+        rst.set_str("attached", attached)
+        return promise_then(res_p, tp_mk_cb("wait_after_res", rst.share()), tp_mk_cb("fg_on_err", rst))
+    }
+    if op == "prep_timeout_res" {
+        var sh_spec = tp_gp(st.share(), "spec")
+        var tms = tp_gp(st, "timeoutMs")
+        var s_out = JsVal.of_object()
+        s_out.set_str("text", JsVal.of_str(""))
+        s_out.set_str("truncated", JsVal.of_bool(false))
+        var s_err = JsVal.of_object()
+        s_err.set_str("text", JsVal.of_str(""))
+        s_err.set_str("truncated", JsVal.of_bool(false))
+        var out = JsVal.of_object()
+        out.set_str("kind", JsVal.of_str("foreground"))
+        out.set_str("cwd", tp_gp(sh_spec.share(), "workdir"))
+        out.set_str("exitCode", JsVal.of_null())
+        out.set_str("signal", JsVal.of_null())
+        out.set_str("timedOut", JsVal.of_bool(true))
+        out.set_str("aborted", JsVal.of_bool(false))
+        out.set_str("timeoutMs", tms)
+        out.set_str("stdout", s_out)
+        out.set_str("stderr", s_err)
+        var sbp = tp_gp(sh_spec, "sandboxPolicy")
+        if sbp.tag() != TAG_UNDEF {
+            var sb = JsVal.of_object()
+            sb.set_str("mode", tp_gp(sbp, "mode"))
+            sb.set_str("denied", JsVal.of_bool(false))
+            out.set_str("sandbox", sb)
+        }
+        return out
+    }
+    if op == "wait_after_res" {
+        var res = tp_arg(args, 0)
+        var canon = tp_canonical_result(res, tp_gp(st.share(), "workdir"))
+        var attached = tp_gp(st, "attached")
+        var stopped = tp_call_0(tp_gp(attached.share(), "stopped"), attached)
+        if stopped.tag() != TAG_UNDEF {
+            canon.set_str("stopped", stopped)
+        }
+        return canon
+    }
+    if op == "inject_jobs" {
+        var job_ctx = tp_arg(args, 0)
+        var fg = tp_gp(st.share(), "foregroundOnly")
+        if fg.tag() != TAG_UNDEF {
+            var _u0 = tp_call_0(fg, JsVal.of_undefined())
+            st.set_str("foregroundOnly", JsVal.of_undefined())
+        }
+        var ctx_v = tp_gp(st.share(), "ctx")
+        var tools_svc = tp_gp(ctx_v.share(), "tools")
+        var tool_def = tp_build_tool(st.share(), tp_gp(job_ctx.share(), "jobs"))
+        var unreg = tp_call_1(tp_gp(tools_svc.share(), "register"), tools_svc, tool_def)
+        var est = JsVal.of_object()
+        est.set_str("plugin", st)
+        est.set_str("unreg", unreg)
+        var _ef = tp_call_1(tp_gp(job_ctx.share(), "effect"), job_ctx, tp_mk_cb("jobs_effect", est))
+        return JsVal.of_undefined()
+    }
+    if op == "jobs_effect" {
+        return tp_mk_cb("jobs_dispose", st)
+    }
+    if op == "jobs_dispose" {
+        var _u = tp_call_0(tp_gp(st.share(), "unreg"), JsVal.of_undefined())
+        var plugin = tp_gp(st, "plugin")
+        var ctx_v = tp_gp(plugin.share(), "ctx")
+        var fiber = tp_gp(ctx_v.share(), "fiber")
+        var fstate = tp_gp(fiber, "state")
+        if fstate.tag() == TAG_INT && fstate.as_int() == FiberState.ACTIVE() {
+            var tools_svc = tp_gp(ctx_v, "tools")
+            var tool_def = tp_build_tool(plugin.share(), JsVal.of_undefined())
+            var fg = tp_call_1(tp_gp(tools_svc.share(), "register"), tools_svc, tool_def)
+            plugin.set_str("foregroundOnly", fg)
+        }
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type TpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return tp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = TpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn tp_start_job(tool_st JsVal, registry JsVal, call_args JsVal, exec JsVal, sh_spec JsVal) JsVal {
+    var jst = JsVal.of_object()
+    jst.set_str("toolSt", tool_st)
+    jst.set_str("spec", sh_spec)
+    jst.set_str("proc", JsVal.of_undefined())
+    jst.set_str("stopped", JsVal.of_undefined())
+    jst.set_str("hooks", JsVal.of_undefined())
+
+    var tc = JsVal.of_object()
+    tc.set_str("callId", tp_gp(exec.share(), "callId"))
+    tc.set_str("rootCallId", tp_gp(exec.share(), "rootCallId"))
+
+    var start_opts = JsVal.of_object()
+    start_opts.set_str("kind", JsVal.of_str("pwsh"))
+    start_opts.set_str("label", tp_gp(call_args, "command"))
+    start_opts.set_str("toolCall", tc)
+    var agent = tp_gp(exec, "agent")
+    if agent.tag() != TAG_UNDEF {
+        start_opts.set_str("owner", tp_gp(agent, "id"))
+    }
+    start_opts.set_str("output", process_sources(tp_mk_cb("job_get_proc", jst.share())))
+    start_opts.set_str("run", tp_mk_cb("job_run", jst.share()))
+
+    var jid = tp_call_1(tp_gp(registry.share(), "start"), registry, start_opts)
+    var out = JsVal.of_object()
+    out.set_str("id", jid)
+    out.set_str("process", tp_mk_cb("job_get_proc", jst.share()))
+    out.set_str("stopped", tp_mk_cb("job_stopped", jst.share()))
+    out.set_str("failure", tp_mk_cb("job_failure", jst))
+    return out
+}
+
+fn tp_wait_on_job(tool_st JsVal, registry JsVal, attached JsVal, exec JsVal, sh_spec JsVal) JsVal {
+    var owner = JsVal.of_undefined()
+    var agent = tp_gp(exec.share(), "agent")
+    if agent.tag() != TAG_UNDEF {
+        owner = tp_gp(agent, "id")
+    }
+    var timeout_ms = tp_gp(sh_spec.share(), "timeoutMs")
+    var jid = tp_gp(attached.share(), "id")
+    var wp = tp_call_4(tp_gp(registry.share(), "wait"), registry.share(), jid.share(), timeout_ms.share(), owner.share(), tp_gp(exec.share(), "signal"))
+    var wst = JsVal.of_object()
+    wst.set_str("toolSt", tool_st)
+    wst.set_str("registry", registry)
+    wst.set_str("attached", attached)
+    wst.set_str("exec", exec)
+    wst.set_str("spec", sh_spec)
+    wst.set_str("jid", jid)
+    wst.set_str("owner", owner)
+    wst.set_str("timeoutMs", timeout_ms)
+    return promise_then(wp, tp_mk_cb("wait_after_wait", wst.share()), tp_mk_cb("wait_on_err", wst))
+}
+
+fn tp_build_tool(plugin_st JsVal, jobs JsVal) JsVal {
+    var bg_enabled = tp_gp(plugin_st.share(), "backgroundEnabled").as_bool()
+    var promote_on_timeout = tp_gp(plugin_st.share(), "promoteOnTimeout").as_bool()
+    var esc_modes = tp_gp(plugin_st.share(), "escalationModes")
+    var background = jobs.tag() != TAG_UNDEF
+    var promote = background && promote_on_timeout
+
+    var tool_st = JsVal.of_object()
+    tool_st.set_str("ctx", tp_gp(plugin_st.share(), "ctx"))
+    tool_st.set_str("jobs", jobs)
+    tool_st.set_str("backgroundEnabled", JsVal.of_bool(bg_enabled))
+    tool_st.set_str("promote", JsVal.of_bool(promote))
+    tool_st.set_str("escalationModes", esc_modes.share())
+    tool_st.set_str("sandboxPolicy", tp_gp(plugin_st, "sandboxPolicy"))
+
+    var p_desc = JsVal.of_object()
+    p_desc.set_str("type", JsVal.of_str("string"))
+    p_desc.set_str("required", JsVal.of_bool(true))
+    p_desc.set_str("description", JsVal.of_str("Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI). Examples: \"ls\" → \"List files in current directory\"; \"git status\" → \"Show working tree status\"; \"Get-Process\" → \"List running processes\"."))
+
+    var p_cmd = JsVal.of_object()
+    p_cmd.set_str("type", JsVal.of_str("string"))
+    p_cmd.set_str("required", JsVal.of_bool(true))
+    p_cmd.set_str("description", JsVal.of_str("The PowerShell command to execute."))
+
+    var p_tms = JsVal.of_object()
+    p_tms.set_str("type", JsVal.of_str("number"))
+    if promote {
+        p_tms.set_str("description", JsVal.of_str("Timeout in milliseconds. The executor applies its configured default and cap; on expiry the command moves to the background as a job instead of being killed."))
+    } else {
+        p_tms.set_str("description", JsVal.of_str("Timeout in milliseconds. The executor applies its configured default and cap, and kills the command on expiry."))
+    }
+
+    var p_wd = JsVal.of_object()
+    p_wd.set_str("type", JsVal.of_str("string"))
+    p_wd.set_str("description", JsVal.of_str("Working directory for this command. Defaults to the session workspace; a relative path is resolved against it."))
+
+    var params = JsVal.of_object()
+    params.set_str("description", p_desc)
+    params.set_str("command", p_cmd)
+    params.set_str("timeoutMs", p_tms)
+    params.set_str("workdir", p_wd)
+
+    if background {
+        var p_bg = JsVal.of_object()
+        p_bg.set_str("type", JsVal.of_str("boolean"))
+        p_bg.set_str("description", JsVal.of_str("Run in the background and return a job id immediately (collect with job_output, stop with job_kill). No timeout applies."))
+        params.set_str("run_in_background", p_bg)
+    }
+
+    if esc_modes.arr_len() > 0 {
+        var enum_arr = JsVal.of_array()
+        var ei = 0
+        while ei < esc_modes.arr_len() {
+            enum_arr.arr_push(esc_modes.arr_get(ei))
+            ei = ei + 1
+        }
+        var p_sp = JsVal.of_object()
+        p_sp.set_str("type", JsVal.of_str("string"))
+        p_sp.set_str("enum", enum_arr)
+        p_sp.set_str("description", JsVal.of_str(sandbox_permissions_description("command")))
+        params.set_str("sandbox_permissions", p_sp)
+
+        var p_just = JsVal.of_object()
+        p_just.set_str("type", JsVal.of_str("string"))
+        p_just.set_str("description", JsVal.of_str("Required with sandbox_permissions: one sentence for the user explaining why this exact command needs the wider access. Use the language of the user’s current request."))
+        params.set_str("justification", p_just)
+    }
+
+    var out_cfg = JsVal.of_object()
+    out_cfg.set_str("schema", tp_output_schema())
+    out_cfg.set_str("render", tp_mk_cb("render", tool_st.share()))
+    out_cfg.set_str("presentationMeta", tp_mk_cb("presentation_meta", JsVal.of_undefined()))
+
+    var opts = JsVal.of_object()
+    opts.set_str("name", JsVal.of_str("pwsh"))
+    opts.set_str("description", JsVal.of_str(tp_description(esc_modes.arr_len() > 0)))
+    opts.set_str("parameters", params)
+    opts.set_str("output", out_cfg)
+    opts.set_str("execute", tp_mk_cb("execute", tool_st))
+    opts.set_str("presentCall", tp_mk_cb("present_call", JsVal.of_undefined()))
+    opts.set_str("presentResult", tp_mk_cb("present_result", JsVal.of_undefined()))
+    return define_tool(opts)
+}
+
+/// Register the `pwsh` tool plugin on `ctx` (`apply`).
+pub fn apply(ctx JsVal, config JsVal) void {
+    var cfg = config
+    if cfg.tag() == TAG_UNDEF || cfg.tag() == TAG_NULL {
+        cfg = JsVal.of_object()
+    }
+    var bg_raw = tp_gp(cfg.share(), "enableRunInBackground")
+    var background_enabled = true
+    if bg_raw.tag() == TAG_BOOL {
+        background_enabled = bg_raw.as_bool()
+    }
+    var prom_raw = tp_gp(cfg, "promoteOnTimeout")
+    var promote_on_timeout = true
+    if prom_raw.tag() == TAG_BOOL {
+        promote_on_timeout = prom_raw.as_bool()
+    }
+    promote_on_timeout = promote_on_timeout && background_enabled
+
+    var shell_svc = tp_gp(ctx.share(), "shell")
+    var default_mode = tp_gp(shell_svc, "sandboxMode")
+    var escalation_modes = JsVal.of_array()
+    var sandbox_policy = JsVal.of_undefined()
+    if default_mode.tag() != TAG_UNDEF {
+        escalation_modes = escalation_targets()
+        sandbox_policy = tp_call_1(tp_gp(ctx.share(), "get"), ctx.share(), JsVal.of_str("sandboxPolicy"))
+        if sandbox_policy.tag() == TAG_UNDEF {
+            throw_plain_error("Error", "tool-pwsh: the mounted bash executor confines but ctx.sandboxPolicy is missing")
+        }
+    }
+
+    var sp_svc = tp_gp(ctx.share(), "systemPrompt")
+    var order = tp_call_1(tp_gp(sp_svc.share(), "getSectionOrder"), sp_svc.share(), JsVal.of_str("TOOL_PWSH"))
+    var sec = JsVal.of_object()
+    sec.set_str("name", JsVal.of_str("tool:pwsh"))
+    sec.set_str("order", order)
+    sec.set_str("text", JsVal.of_str("Non-zero exits are reported as `[exit code: N]` markers; investigate failures before moving on. On Windows a killed process settles as `[exit code: 1]` without a signal marker; treat a bare exit 1 after an interruption as a termination, not a command failure."))
+    var _s = tp_call_1(tp_gp(sp_svc.share(), "section"), sp_svc, sec)
+
+    var plugin_st = JsVal.of_object()
+    plugin_st.set_str("ctx", ctx.share())
+    plugin_st.set_str("backgroundEnabled", JsVal.of_bool(background_enabled))
+    plugin_st.set_str("promoteOnTimeout", JsVal.of_bool(promote_on_timeout))
+    plugin_st.set_str("escalationModes", escalation_modes)
+    plugin_st.set_str("sandboxPolicy", sandbox_policy)
+    plugin_st.set_str("foregroundOnly", JsVal.of_undefined())
+
+    var tools_svc = tp_gp(ctx.share(), "tools")
+    if !background_enabled {
+        var _r0 = tp_call_1(tp_gp(tools_svc.share(), "register"), tools_svc, tp_build_tool(plugin_st, JsVal.of_undefined()))
+        return
+    }
+    var cur_jobs = tp_call_1(tp_gp(ctx.share(), "get"), ctx.share(), JsVal.of_str("jobs"))
+    if cur_jobs.tag() == TAG_UNDEF {
+        var fg = tp_call_1(tp_gp(tools_svc.share(), "register"), tools_svc, tp_build_tool(plugin_st.share(), JsVal.of_undefined()))
+        plugin_st.set_str("foregroundOnly", fg)
+    }
+    var inj_arr = JsVal.of_array()
+    inj_arr.arr_push(JsVal.of_str("jobs"))
+    var _inj = tp_call_2(tp_gp(ctx.share(), "inject"), ctx, inj_arr, tp_mk_cb("inject_jobs", plugin_st))
+}

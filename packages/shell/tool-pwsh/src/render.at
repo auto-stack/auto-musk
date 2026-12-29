@@ -1,0 +1,185 @@
+// Pure Auto `@deepseek-ai/dsh-tool-pwsh` result rendering mirrored from
+// `packages/shell/tool-pwsh/src/render.ts`
+// (blob e923eefe03c8795c4c3122c1e7b4831dba29be71) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.proxy_get
+use dsh_sandbox.index.escalation_hint_marker
+use dsh_sandbox.index.sandbox_denial_marker
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+
+/// Type marker for `RenderablePwshResult`.
+pub type RenderablePwshResult {
+    pub raw JsVal
+}
+
+fn r_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn r_ends_with_nl(s Str) bool {
+    var n = s.len()
+    if n == 0 { return false }
+    return s.char_at(n - 1).to_codepoint() == 0x0A
+}
+
+fn r_stream_text(output JsVal) Str {
+    var text = r_gp(output.share(), "text").as_str()
+    var trunc = r_gp(output.share(), "truncated")
+    if !(trunc.tag() == TAG_BOOL && trunc.as_bool()) {
+        return text
+    }
+    var sp = r_gp(output, "spillPath")
+    var sp_s = "(unavailable)"
+    if sp.tag() == TAG_STR {
+        sp_s = sp.as_str()
+    }
+    return text + "\n[output truncated; full output: " + sp_s + "]"
+}
+
+/// Format a completed foreground run into model-facing text (`renderPwshResult`).
+pub fn render_pwsh_result(result JsVal, escalation_modes JsVal) Str {
+    var out = r_stream_text(r_gp(result.share(), "stdout"))
+    var err = r_stream_text(r_gp(result.share(), "stderr"))
+
+    var body = out
+    if err.len() > 0 {
+        if body.len() > 0 && !r_ends_with_nl(body.clone()) {
+            body = body + "\n"
+        }
+        body = body + "[stderr]\n" + err
+    }
+    if body.len() == 0 {
+        body = "(no output)"
+    }
+
+    var markers = List<Str>.new()
+    var sandbox = r_gp(result.share(), "sandbox")
+    if sandbox.tag() == TAG_OBJECT {
+        var denied = r_gp(sandbox.share(), "denied")
+        if denied.tag() == TAG_BOOL && denied.as_bool() {
+            var mode = r_gp(sandbox, "mode").as_str()
+            var dm = sandbox_denial_marker(mode)
+            markers.push(dm.move)
+            if escalation_modes.arr_len() > 0 {
+                var hm = escalation_hint_marker("command")
+                markers.push(hm.move)
+            }
+        }
+    }
+    var timed_out = r_gp(result.share(), "timedOut")
+    if timed_out.tag() == TAG_BOOL && timed_out.as_bool() {
+        var tms = r_gp(result.share(), "timeoutMs").as_int().to(Str)
+        var tm = "[timed out after " + tms + "ms]"
+        markers.push(tm.move)
+    }
+    var stopped = r_gp(result.share(), "stopped")
+    if stopped.tag() == TAG_STR {
+        var stm = "[stopped: " + stopped.as_str() + "]"
+        markers.push(stm.move)
+    }
+    var sig = r_gp(result.share(), "signal")
+    if sig.tag() != TAG_NULL && sig.tag() != TAG_UNDEF {
+        var sm = "[killed by signal: " + sig.as_str() + "]"
+        markers.push(sm.move)
+    } else {
+        var ec = r_gp(result, "exitCode")
+        var is_zero = ec.tag() == TAG_INT && ec.as_int() == 0
+        if !is_zero {
+            var ec_s = "null"
+            if ec.tag() == TAG_INT { ec_s = ec.as_int().to(Str) }
+            var em = "[exit code: " + ec_s + "]"
+            markers.push(em.move)
+        }
+    }
+
+    if markers.len() == 0 {
+        return body
+    }
+    if !r_ends_with_nl(body.clone()) {
+        body = body + "\n"
+    }
+    var i = 0
+    while i < markers.len() {
+        if i > 0 { body = body + "\n" }
+        body = body + markers.get(i).clone()
+        i = i + 1
+    }
+    return body
+}
+
+/// Format a foreground call promoted to background job (`renderPwshPromoted`).
+pub fn render_pwsh_promoted(promoted JsVal) Str {
+    var out = r_gp(promoted.share(), "output").as_str()
+    var body = ""
+    if out.len() > 0 {
+        if r_ends_with_nl(out.clone()) {
+            body = out
+        } else {
+            body = out + "\n"
+        }
+    }
+    var tms = r_gp(promoted.share(), "timeoutMs").as_int().to(Str)
+    var jid = r_gp(promoted, "jobId").as_str()
+    return body + "[still running after " + tms + "ms; moved to background job " + jid + "]"
+}
+
+/// Format a consuming registry read embedded in a promoted call (`renderPwshJobRead`).
+pub fn render_pwsh_job_read(delta Str, lossy bool, spill_paths JsVal, sandbox JsVal, escalation_modes JsVal) Str {
+    var notices = List<Str>.new()
+    if lossy {
+        var joined = "(unavailable)"
+        if spill_paths.arr_len() > 0 {
+            joined = ""
+            var si = 0
+            while si < spill_paths.arr_len() {
+                if si > 0 { joined = joined + ", " }
+                joined = joined + spill_paths.arr_get(si).as_str()
+                si = si + 1
+            }
+        }
+        var ln = "[some output was dropped from memory; full output: " + joined + "]"
+        notices.push(ln.move)
+    }
+    if sandbox.tag() == TAG_OBJECT {
+        var rf = r_gp(sandbox.share(), "runnerFailed")
+        var denied = r_gp(sandbox.share(), "denied")
+        var mode = r_gp(sandbox, "mode").as_str()
+        if rf.tag() == TAG_BOOL && rf.as_bool() {
+            var rfn = "[sandbox: the sandbox runner itself failed under " + mode + " mode — the command did not run; this is a sandbox problem, not a command failure]"
+            notices.push(rfn.move)
+        } else if denied.tag() == TAG_BOOL && denied.as_bool() {
+            var dm = sandbox_denial_marker(mode)
+            notices.push(dm.move)
+            if escalation_modes.arr_len() > 0 {
+                var hm = escalation_hint_marker("command")
+                notices.push(hm.move)
+            }
+        }
+    }
+    if notices.len() == 0 {
+        return delta
+    }
+    var out = delta.clone()
+    if delta.len() > 0 && !r_ends_with_nl(delta) {
+        out = out + "\n"
+    }
+    var i = 0
+    while i < notices.len() {
+        if i > 0 { out = out + "\n" }
+        out = out + notices.get(i).clone()
+        i = i + 1
+    }
+    return out
+}
