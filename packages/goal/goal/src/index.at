@@ -1,0 +1,1276 @@
+// Pure Auto `@deepseek-ai/dsh-goal` service and projection entry mirrored from
+// `packages/goal/goal/src/index.ts`
+// (blob 3d54ed75d6d15ff61468d0a2d6aa4109bd543311) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsDate
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.new_error_with_stack
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cordis.index.sym_init
+use util_crypto.index.random_uuid
+use dsh_agent.index.agent_events
+use dsh_session.index.session_seq
+use dsh_typert_protocol.index.REMOTE_METHOD_DESCRIPTOR
+use dsh_typert_protocol.index.TypertRemoteService
+use dsh_typert_protocol.index.typert_remote_service_ctor
+use fold.apply_goal_event
+
+pub use types.GoalIdType
+pub use types.GoalRef
+pub use types.CreateGoalRequest
+pub use types.CreateGoalResult
+pub use types.EditGoalRequest
+pub use types.GoalPhase
+pub use types.GoalBlockReason
+pub use types.GoalSnapshot
+pub use types.GoalActivation
+pub use types.GoalActivationChanged
+pub use types.GoalView
+pub use types.GoalProjection
+pub use types.GoalProjectionState
+
+pub use domain.GoalOperation
+pub use domain.GoalSnapshotChangeMeta
+pub use domain.GoalClearChangeMeta
+pub use domain.GoalChangeMeta
+pub use domain.GoalMessageSource
+pub use domain.FoldedGoal
+pub use domain.GoalChanged
+pub use domain.GoalErrorCode
+
+pub use runtime.GOAL_CHANGE_VERSION
+pub use runtime.create_goal_error
+pub use runtime.goal_id
+pub use runtime.js_goal_error_ctor
+pub use runtime.js_goal_error_proto
+
+pub use fold.decode_goal_change
+pub use fold.fold_goal
+pub use fold.goal_change_ref
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FROZEN_ARRAY int = 9
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+const MAX_SAFE_INT_F64 f64 = 9007199254740991.0d
+const DEFAULT_MAX_GOAL_ROUNDS int = 256
+
+var _gs_config_box List<JsVal> = List<JsVal>.new()
+var _gs_proto_box List<JsVal> = List<JsVal>.new()
+var _gs_ctor_box List<JsVal> = List<JsVal>.new()
+var _gs_proj_def_box List<JsVal> = List<JsVal>.new()
+
+/// Deployment defaults for goal creation (`Config`).
+pub type Config {
+    pub raw JsVal
+}
+
+/// Resolved defaults (`ResolvedConfig`).
+pub type ResolvedConfig {
+    pub raw JsVal
+}
+
+fn gs_ctx_root_id_of(ctx_js JsVal) int {
+    var refl_js = gs_gp(ctx_js, "reflect")
+    if is_nullable(refl_js.share()) {
+        return 0
+    }
+    var rid_v = gs_gp(refl_js, "_root_id")
+    if rid_v.tag() == TAG_INT {
+        return rid_v.as_int()
+    }
+    return 0
+}
+
+fn gs_ctx_of_js(ctx_js JsVal) Context {
+    return Context {
+        js_val: ctx_js.share(),
+        root_id: gs_ctx_root_id_of(ctx_js),
+    }
+}
+
+fn gs_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn gs_call_args(fn_v JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    return proxy_apply(fn_v, this_arg, args)
+}
+
+fn gs_call_0(fn_v JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn gs_call_1(fn_v JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn gs_call_2(fn_v JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn gs_mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = GsCb { op: op.clone(), st: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn gs_is_record(v JsVal) bool {
+    return v.tag() == TAG_OBJECT
+}
+
+fn gs_is_arr(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_ARRAY || t == TAG_FROZEN_ARRAY
+}
+
+fn gs_is_ws(cp int) bool {
+    if cp == 9 || cp == 10 || cp == 11 || cp == 12 || cp == 13 || cp == 32 || cp == 160 || cp == 0x1680 || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000 || cp == 0xFEFF {
+        return true
+    }
+    return cp >= 0x2000 && cp <= 0x200A
+}
+
+fn gs_trim(s Str) Str {
+    var n = s.len()
+    var lo = 0
+    while lo < n && gs_is_ws(s.char_at(lo).to_codepoint()) {
+        lo = lo + 1
+    }
+    var hi = n
+    while hi > lo && gs_is_ws(s.char_at(hi - 1).to_codepoint()) {
+        hi = hi - 1
+    }
+    return s.slice(lo, hi).to(Str)
+}
+
+fn gs_is_lower_kebab_case(s Str) bool {
+    var n = s.len()
+    if n == 0 { return false }
+    var c0 = s.char_at(0).to_codepoint()
+    if c0 < 97 || c0 > 122 { return false }
+    var prev_dash = false
+    var i = 1
+    while i < n {
+        var c = s.char_at(i).to_codepoint()
+        if c == 45 {
+            if prev_dash { return false }
+            prev_dash = true
+        } else if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) {
+            prev_dash = false
+        } else {
+            return false
+        }
+        i = i + 1
+    }
+    return !prev_dash
+}
+
+fn gs_is_num_tag(t int) bool {
+    return t == TAG_INT || t == TAG_FLOAT || t == TAG_NEG_ZERO
+}
+
+fn gs_num_f64(v JsVal) f64 {
+    var t = v.tag()
+    if t == TAG_INT { return v.as_int().to(f64) }
+    if t == TAG_NEG_ZERO { return 0.0d }
+    return v.as_f64()
+}
+
+fn gs_is_finite_num(v JsVal) bool {
+    if !gs_is_num_tag(v.tag()) { return false }
+    if v.tag() == TAG_INT || v.tag() == TAG_NEG_ZERO { return true }
+    var f = v.as_f64()
+    return (f - f) == 0.0d
+}
+
+fn gs_is_safe_int(v JsVal) bool {
+    if !gs_is_num_tag(v.tag()) { return false }
+    if v.tag() == TAG_INT || v.tag() == TAG_NEG_ZERO { return true }
+    var f = v.as_f64()
+    if f != f { return false }
+    if f < -MAX_SAFE_INT_F64 || f > MAX_SAFE_INT_F64 { return false }
+    var iv = f.to(i64)
+    return iv.to(f64) == f
+}
+
+fn gs_is_valid_phase(p Str) bool {
+    return p == "active" || p == "paused" || p == "blocked" || p == "complete"
+}
+
+fn gs_now_js() JsVal {
+    return JsVal.of_float(JsDate.now().ms.to(f64))
+}
+
+fn gs_throw_err(message Str) void {
+    throw_js_val(new_error_with_stack(message.clone(), "Error: " + message))
+}
+
+fn gs_throw_goal_err(message Str, code Str) void {
+    throw_js_val(create_goal_error(message, code))
+}
+
+fn gs_err_message(err JsVal) Str {
+    if gs_is_record(err.share()) {
+        var msg = gs_gp(err.share(), "message")
+        if msg.tag() == TAG_STR {
+            return msg.as_str()
+        }
+    }
+    if err.tag() == TAG_STR { return err.as_str() }
+    if err.tag() == TAG_INT { return err.as_int().to(Str) }
+    if err.tag() == TAG_FLOAT { return err.as_f64().to(Str) }
+    if err.tag() == TAG_NULL { return "null" }
+    if err.tag() == TAG_UNDEF { return "undefined" }
+    return "error"
+}
+
+fn gs_num_str(v JsVal) Str {
+    if v.tag() == TAG_INT { return v.as_int().to(Str) }
+    if v.tag() == TAG_NEG_ZERO { return "0" }
+    if v.tag() == TAG_FLOAT {
+        var f = v.as_f64()
+        var iv = f.to(i64)
+        if iv.to(f64) == f { return iv.to(Str) }
+        return f.to(Str)
+    }
+    return "undefined"
+}
+
+fn gs_arr_has_str(arr JsVal, target Str) bool {
+    if !gs_is_arr(arr.share()) { return false }
+    var i = 0
+    var n = arr.arr_len()
+    while i < n {
+        var item = arr.arr_get(i)
+        if item.tag() == TAG_STR && item.as_str() == target {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn gs_copy_str_arr(arr JsVal) JsVal {
+    var out = JsVal.of_array()
+    if gs_is_arr(arr.share()) {
+        var i = 0
+        var n = arr.arr_len()
+        while i < n {
+            out.arr_push(arr.arr_get(i))
+            i = i + 1
+        }
+    }
+    return out
+}
+
+fn gs_str_lt(a Str, b Str) bool {
+    var na = a.len()
+    var nb = b.len()
+    var n = na
+    if nb < n { n = nb }
+    var i = 0
+    while i < n {
+        var ca = a.char_at(i).to_codepoint()
+        var cb = b.char_at(i).to_codepoint()
+        if ca < cb { return true }
+        if ca > cb { return false }
+        i = i + 1
+    }
+    return na < nb
+}
+
+fn gs_sorted_keys(obj JsVal) List<Str> {
+    var ks = obj.own_enumerable_string_keys()
+    var n = ks.len()
+    var out = List<Str>.new()
+    var i = 0
+    while i < n {
+        out.push(ks.get(i).clone())
+        i = i + 1
+    }
+    var a = 0
+    while a < n {
+        var b = a + 1
+        while b < n {
+            if gs_str_lt(out.get(b).clone(), out.get(a).clone()) {
+                var tmp = out.get(a).clone()
+                out.set(a, out.get(b).clone())
+                out.set(b, tmp.move)
+            }
+            b = b + 1
+        }
+        a = a + 1
+    }
+    return out
+}
+
+fn gs_set_new() JsVal {
+    return JsVal.of_array()
+}
+
+fn gs_set_add(set_v JsVal, key Str) void {
+    if !gs_arr_has_str(set_v.share(), key.clone()) {
+        set_v.arr_push(JsVal.of_str(key))
+    }
+}
+
+fn gs_set_values(set_v JsVal) JsVal {
+    return gs_copy_str_arr(set_v)
+}
+
+fn gs_parse_goal_projection(v JsVal) JsVal {
+    if v.tag() == TAG_NULL {
+        return v
+    }
+    if !gs_is_record(v.share()) {
+        gs_throw_err("invalid goal projection")
+    }
+    var goal = gs_gp(v.share(), "goal")
+    if !gs_is_record(goal.share()) {
+        gs_throw_err("invalid goal projection goal")
+    }
+    var id = gs_gp(goal.share(), "id")
+    var rev = gs_gp(goal.share(), "revision")
+    var obj = gs_gp(goal.share(), "objective")
+    var phase = gs_gp(goal.share(), "phase")
+    var max_r = gs_gp(goal.share(), "maxGoalRounds")
+    var br = gs_gp(goal, "blockedReason")
+    if id.tag() != TAG_STR || id.as_str().len() == 0 {
+        gs_throw_err("invalid goal projection id")
+    }
+    if !gs_is_safe_int(rev.share()) || gs_num_f64(rev.share()) < 1.0d {
+        gs_throw_err("invalid goal projection revision")
+    }
+    if obj.tag() != TAG_STR || obj.as_str().len() == 0 {
+        gs_throw_err("invalid goal projection objective")
+    }
+    if phase.tag() != TAG_STR || !gs_is_valid_phase(phase.as_str()) {
+        gs_throw_err("invalid goal projection phase")
+    }
+    if !gs_is_safe_int(max_r.share()) || gs_num_f64(max_r.share()) < 1.0d {
+        gs_throw_err("invalid goal projection maxGoalRounds")
+    }
+    if br.tag() != TAG_UNDEF {
+        if !gs_is_record(br.share()) {
+            gs_throw_err("invalid goal projection blockedReason")
+        }
+        var bcode = gs_gp(br.share(), "code")
+        var bmsg = gs_gp(br.share(), "message")
+        if bcode.tag() != TAG_STR || bmsg.tag() != TAG_STR {
+            gs_throw_err("invalid goal projection blockedReason fields")
+        }
+    }
+    var rnd = gs_gp(v.share(), "roundsStarted")
+    var cre = gs_gp(v.share(), "createdAt")
+    var upd = gs_gp(v.share(), "updatedAt")
+    if !gs_is_safe_int(rnd.share()) || gs_num_f64(rnd.share()) < 0.0d {
+        gs_throw_err("invalid goal projection roundsStarted")
+    }
+    if !gs_is_finite_num(cre.share()) || !gs_is_finite_num(upd.share()) {
+        gs_throw_err("invalid goal projection timestamps")
+    }
+    var g_out = JsVal.of_object()
+    g_out.set_str("id", id)
+    g_out.set_str("revision", rev)
+    g_out.set_str("objective", obj)
+    g_out.set_str("phase", phase)
+    if br.tag() != TAG_UNDEF {
+        var br_out = JsVal.of_object()
+        br_out.set_str("code", gs_gp(br.share(), "code"))
+        br_out.set_str("message", gs_gp(br, "message"))
+        g_out.set_str("blockedReason", br_out)
+    }
+    g_out.set_str("maxGoalRounds", max_r)
+    var out = JsVal.of_object()
+    out.set_str("goal", g_out)
+    out.set_str("roundsStarted", rnd)
+    out.set_str("createdAt", cre)
+    out.set_str("updatedAt", upd)
+    return out
+}
+
+fn gs_parse_goal_projection_state(v JsVal) JsVal {
+    if !gs_is_record(v.share()) {
+        gs_throw_err("invalid goal projection state")
+    }
+    var sk = gs_sorted_keys(v.share())
+    if sk.len() != 3 || sk.get(0).clone() != "current" || sk.get(1).clone() != "failure" || sk.get(2).clone() != "seenGoalIds" {
+        gs_throw_err("goal projection state has unexpected keys")
+    }
+    var cur = gs_parse_goal_projection(gs_gp(v.share(), "current"))
+    var seen_raw = gs_gp(v.share(), "seenGoalIds")
+    if !gs_is_arr(seen_raw.share()) {
+        gs_throw_err("seenGoalIds must be an array")
+    }
+    var seen_out = JsVal.of_array()
+    var seen_map = JsVal.of_object()
+    var i = 0
+    var n = seen_raw.arr_len()
+    while i < n {
+        var item = seen_raw.arr_get(i)
+        if item.tag() != TAG_STR || item.as_str().len() == 0 {
+            gs_throw_err("seen goal id must be a non-empty string")
+        }
+        var sid = item.as_str()
+        if gs_gp(seen_map.share(), sid.clone()).tag() != TAG_UNDEF {
+            gs_throw_err("seen goal ids must be unique")
+        }
+        seen_map.set_str(sid, JsVal.of_bool(true))
+        seen_out.arr_push(item)
+        i = i + 1
+    }
+    var fail_v = gs_gp(v, "failure")
+    if fail_v.tag() != TAG_NULL {
+        if fail_v.tag() != TAG_STR || fail_v.as_str().len() == 0 {
+            gs_throw_err("goal projection failure must be null or a non-empty string")
+        }
+    }
+    if cur.tag() != TAG_NULL {
+        var cg = gs_gp(cur.share(), "goal")
+        var cid = gs_gp(cg.share(), "id").as_str()
+        if gs_gp(seen_map, cid).tag() == TAG_UNDEF {
+            gs_throw_err("current goal id must be retained among seen goal ids")
+        }
+        var c_cre = gs_num_f64(gs_gp(cur.share(), "createdAt"))
+        var c_upd = gs_num_f64(gs_gp(cur.share(), "updatedAt"))
+        if c_upd < c_cre {
+            gs_throw_err("current goal update cannot precede its creation")
+        }
+        var c_rnd = gs_num_f64(gs_gp(cur, "roundsStarted"))
+        var c_max = gs_num_f64(gs_gp(cg, "maxGoalRounds"))
+        if c_rnd > c_max {
+            gs_throw_err("current goal rounds cannot exceed its configured limit")
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("current", cur)
+    out.set_str("seenGoalIds", seen_out)
+    out.set_str("failure", fail_v)
+    return out
+}
+
+fn gs_fold_state_of(state JsVal) JsVal {
+    var st = JsVal.of_object()
+    var cur = gs_gp(state.share(), "current")
+    if cur.tag() != TAG_NULL && cur.tag() != TAG_UNDEF {
+        st.set_str("goal", gs_gp(cur.share(), "goal"))
+        st.set_str("roundsStarted", gs_gp(cur.share(), "roundsStarted"))
+        st.set_str("createdAt", gs_gp(cur.share(), "createdAt"))
+        st.set_str("updatedAt", gs_gp(cur, "updatedAt"))
+    } else {
+        st.set_str("goal", JsVal.of_undefined())
+        st.set_str("roundsStarted", JsVal.of_int(0))
+        st.set_str("createdAt", JsVal.of_undefined())
+        st.set_str("updatedAt", JsVal.of_undefined())
+    }
+    st.set_str("lastRef", JsVal.of_undefined())
+    var seen_set = gs_set_new()
+    var seen_arr = gs_gp(state, "seenGoalIds")
+    if gs_is_arr(seen_arr.share()) {
+        var i = 0
+        var n = seen_arr.arr_len()
+        while i < n {
+            var it = seen_arr.arr_get(i)
+            if it.tag() == TAG_STR {
+                gs_set_add(seen_set.share(), it.as_str())
+            }
+            i = i + 1
+        }
+    }
+    st.set_str("seenGoalIds", seen_set)
+    return st
+}
+
+fn gs_projection_state_of(folded JsVal) JsVal {
+    var cur = JsVal.of_null()
+    var g = gs_gp(folded.share(), "goal")
+    if g.tag() != TAG_UNDEF {
+        var cre = gs_gp(folded.share(), "createdAt")
+        var upd = gs_gp(folded.share(), "updatedAt")
+        if cre.tag() == TAG_UNDEF || upd.tag() == TAG_UNDEF {
+            gs_throw_err("current goal fold lacks timestamps")
+        }
+        var p = JsVal.of_object()
+        p.set_str("goal", g)
+        p.set_str("roundsStarted", gs_gp(folded.share(), "roundsStarted"))
+        p.set_str("createdAt", cre)
+        p.set_str("updatedAt", upd)
+        cur = p
+    }
+    var out = JsVal.of_object()
+    out.set_str("current", cur)
+    out.set_str("seenGoalIds", gs_set_values(gs_gp(folded, "seenGoalIds")))
+    out.set_str("failure", JsVal.of_null())
+    return out
+}
+
+/// Fold durable goal events through strict replay without throwing (`applyGoalProjection`).
+pub fn apply_goal_projection(state JsVal, event JsVal) JsVal {
+    var failure = gs_gp(state.share(), "failure")
+    if failure.tag() != TAG_NULL {
+        return state
+    }
+    var ev_type = gs_gp(event.share(), "type")
+    var type_s = ""
+    if ev_type.tag() == TAG_STR {
+        type_s = ev_type.as_str()
+    }
+    if type_s != "goal/change" {
+        var is_goal_msg = false
+        if type_s == "user/message" {
+            var src = gs_gp(gs_gp(event.share(), "data"), "source")
+            var sk = gs_gp(src, "kind")
+            if sk.tag() == TAG_STR && sk.as_str() == "goal" {
+                is_goal_msg = true
+            }
+        }
+        if !is_goal_msg {
+            return state
+        }
+    }
+    var folded = gs_fold_state_of(state.share())
+    try {
+        apply_goal_event(folded.share(), event.share())
+        return gs_projection_state_of(folded)
+    } catch m {
+        var err = take_thrown_val(m)
+        var msg = gs_err_message(err)
+        var seq_s = gs_num_str(gs_gp(event, "seq"))
+        var out = JsVal.of_object()
+        out.set_str("current", gs_gp(state.share(), "current"))
+        out.set_str("seenGoalIds", gs_copy_str_arr(gs_gp(state, "seenGoalIds")))
+        out.set_str("failure", JsVal.of_str("goal replay failed at session event " + seq_s + ": " + msg))
+        return out
+    }
+}
+
+/// Strict host goal state with cropped client wire view (`goalProjectionDefinition`).
+pub fn goal_projection_definition() JsVal {
+    if _gs_proj_def_box.len() == 0 {
+        var empty = JsVal.of_object()
+        var state_schema = JsVal.of_object()
+        state_schema.set_str("parse", gs_mk_cb("parse_state", empty.share()))
+        var view_schema = JsVal.of_object()
+        view_schema.set_str("parse", gs_mk_cb("parse_view", empty.share()))
+        var wire = JsVal.of_object()
+        wire.set_str("viewSchema", view_schema)
+        wire.set_str("view", gs_mk_cb("proj_view", empty.share()))
+        var def = JsVal.of_object()
+        def.set_str("key", JsVal.of_str("goal"))
+        def.set_str("stateSchema", state_schema)
+        def.set_str("init", gs_mk_cb("proj_init", empty.share()))
+        def.set_str("apply", gs_mk_cb("proj_apply", empty))
+        def.set_str("wire", wire)
+        def.set_str("stateVersion", JsVal.of_int(6))
+        _gs_proj_def_box.push(def.move)
+    }
+    return _gs_proj_def_box.get(0).share()
+}
+
+/// Schemastery config schema (`GoalService.Config`).
+pub fn goal_service_config_schema() JsVal {
+    if _gs_config_box.len() == 0 {
+        var dict = JsVal.of_object()
+        var num = schema_number().default_val(JsVal.of_int(DEFAULT_MAX_GOAL_ROUNDS))
+        dict.set_str("defaultMaxGoalRounds", num.raw)
+        _gs_config_box.push(schema_object(dict).raw)
+    }
+    return _gs_config_box.get(0).share()
+}
+
+fn gs_resolve_max_goal_rounds(v JsVal) JsVal {
+    if !gs_is_safe_int(v.share()) || gs_num_f64(v.share()) < 1.0d {
+        gs_throw_goal_err("maxGoalRounds must be a positive safe integer", "GOAL_INVALID_MAX_ROUNDS")
+    }
+    return v
+}
+
+fn gs_resolve_objective(v JsVal) Str {
+    if v.tag() != TAG_STR {
+        gs_throw_goal_err("goal objective must be a non-empty string", "GOAL_INVALID_OBJECTIVE")
+    }
+    var trimmed = gs_trim(v.as_str())
+    if trimmed.len() == 0 {
+        gs_throw_goal_err("goal objective must be a non-empty string", "GOAL_INVALID_OBJECTIVE")
+    }
+    return trimmed
+}
+
+fn gs_resolve_create_goal(req JsVal, default_max JsVal) JsVal {
+    var objective = gs_resolve_objective(gs_gp(req.share(), "objective"))
+    var raw_max = gs_gp(req, "maxGoalRounds")
+    var eff_max = default_max
+    if raw_max.tag() != TAG_UNDEF && raw_max.tag() != TAG_NULL {
+        eff_max = raw_max
+    }
+    var max_r = gs_resolve_max_goal_rounds(eff_max)
+    var out = JsVal.of_object()
+    out.set_str("objective", JsVal.of_str(objective))
+    out.set_str("maxGoalRounds", max_r)
+    return out
+}
+
+fn gs_resolve_block_reason(reason JsVal) JsVal {
+    if !gs_is_record(reason.share()) {
+        gs_throw_goal_err("goal block reason requires a lower-kebab-case code and a non-empty message", "GOAL_INVALID_BLOCK_REASON")
+    }
+    var code = gs_gp(reason.share(), "code")
+    var msg = gs_gp(reason, "message")
+    if code.tag() != TAG_STR || !gs_is_lower_kebab_case(code.as_str()) || msg.tag() != TAG_STR {
+        gs_throw_goal_err("goal block reason requires a lower-kebab-case code and a non-empty message", "GOAL_INVALID_BLOCK_REASON")
+    }
+    var trimmed = gs_trim(msg.as_str())
+    if trimmed.len() == 0 {
+        gs_throw_goal_err("goal block reason requires a lower-kebab-case code and a non-empty message", "GOAL_INVALID_BLOCK_REASON")
+    }
+    var out = JsVal.of_object()
+    out.set_str("code", code)
+    out.set_str("message", JsVal.of_str(trimmed))
+    return out
+}
+
+fn gs_state_of_this(this_arg JsVal) JsVal {
+    return gs_gp(this_arg, "__goal_state")
+}
+
+fn gs_assert_live(st JsVal, agent JsVal) void {
+    var ctx = gs_gp(st, "ctx")
+    var agents = gs_gp(ctx, "agents")
+    var get_fn = gs_gp(agents.share(), "get")
+    var live = gs_call_1(get_fn, agents, gs_gp(agent.share(), "id"))
+    if !live.same_ref(agent) {
+        var aid = ""
+        var aid_v = gs_gp(agent, "id")
+        if aid_v.tag() == TAG_STR { aid = aid_v.as_str() }
+        gs_throw_goal_err("agent \"" + aid + "\" is not live in this registry", "GOAL_AGENT_NOT_LIVE")
+    }
+}
+
+fn gs_read_state(st JsVal, session JsVal) JsVal {
+    var handle = gs_gp(st, "goalProjectionHandle")
+    var state_of_fn = gs_gp(handle.share(), "stateOf")
+    var s = gs_call_1(state_of_fn, handle, session)
+    var fail_v = gs_gp(s.share(), "failure")
+    if fail_v.tag() != TAG_NULL {
+        gs_throw_err(gs_err_message(fail_v))
+    }
+    return gs_gp(s, "current")
+}
+
+fn gs_runtime_state(st JsVal, session JsVal) JsVal {
+    var entries = gs_gp(st, "runtimeEntries")
+    var i = 0
+    var n = entries.arr_len()
+    while i < n {
+        var entry = entries.arr_get(i)
+        var s = gs_gp(entry.share(), "session")
+        if s.same_ref(session.share()) {
+            return gs_gp(entry, "runtime")
+        }
+        i = i + 1
+    }
+    var rt = JsVal.of_object()
+    rt.set_str("activation", JsVal.of_str("disarmed"))
+    rt.set_str("pendingActivation", JsVal.of_undefined())
+    var row = JsVal.of_object()
+    row.set_str("session", session)
+    row.set_str("runtime", rt.share())
+    entries.arr_push(row)
+    return rt
+}
+
+fn gs_build_view(state JsVal, runtime JsVal) JsVal {
+    if state.tag() == TAG_NULL || state.tag() == TAG_UNDEF {
+        return JsVal.of_undefined()
+    }
+    var g = gs_gp(state.share(), "goal")
+    var out = JsVal.of_object()
+    out.set_str("id", gs_gp(g.share(), "id"))
+    out.set_str("revision", gs_gp(g.share(), "revision"))
+    out.set_str("objective", gs_gp(g.share(), "objective"))
+    out.set_str("phase", gs_gp(g.share(), "phase"))
+    var br = gs_gp(g.share(), "blockedReason")
+    if br.tag() != TAG_UNDEF {
+        out.set_str("blockedReason", br)
+    }
+    out.set_str("maxGoalRounds", gs_gp(g, "maxGoalRounds"))
+    out.set_str("roundsStarted", gs_gp(state.share(), "roundsStarted"))
+    out.set_str("createdAt", gs_gp(state.share(), "createdAt"))
+    out.set_str("updatedAt", gs_gp(state, "updatedAt"))
+    out.set_str("activation", gs_gp(runtime, "activation"))
+    return out
+}
+
+fn gs_set_activation(st JsVal, session JsVal, activation Str) void {
+    var runtime = gs_runtime_state(st.share(), session.share())
+    var cur_act = gs_gp(runtime.share(), "activation").as_str()
+    if cur_act == activation {
+        return
+    }
+    runtime.set_str("activation", JsVal.of_str(activation))
+    var handle = gs_gp(st.share(), "goalProjectionHandle")
+    var state_of_fn = gs_gp(handle.share(), "stateOf")
+    var proj = gs_call_1(state_of_fn, handle, session.share())
+    var fail_v = gs_gp(proj.share(), "failure")
+    if fail_v.tag() != TAG_NULL {
+        return
+    }
+    var goal = gs_build_view(gs_gp(proj, "current"), runtime)
+    var payload = JsVal.of_object()
+    payload.set_str("sessionId", gs_gp(session, "id"))
+    if goal.tag() != TAG_UNDEF {
+        var g_info = JsVal.of_object()
+        g_info.set_str("id", gs_gp(goal.share(), "id"))
+        g_info.set_str("revision", gs_gp(goal.share(), "revision"))
+        g_info.set_str("activation", gs_gp(goal, "activation"))
+        payload.set_str("goal", g_info)
+    }
+    var ctx = gs_gp(st, "ctx")
+    var emit_fn = gs_gp(ctx.share(), "emit")
+    var _r = gs_call_2(emit_fn, ctx, JsVal.of_str("goal/activation-changed"), payload)
+}
+
+fn gs_prepare_mutation(st JsVal, agent JsVal) JsVal {
+    gs_assert_live(st.share(), agent.share())
+    var session = gs_gp(agent, "session")
+    var pair = JsVal.of_object()
+    pair.set_str("state", gs_read_state(st.share(), session.share()))
+    pair.set_str("runtime", gs_runtime_state(st, session))
+    return pair
+}
+
+fn gs_expect_current(state JsVal, ref_v JsVal) JsVal {
+    if state.tag() == TAG_NULL || state.tag() == TAG_UNDEF {
+        gs_throw_goal_err("no current goal", "GOAL_NOT_FOUND")
+    }
+    var current = gs_gp(state.share(), "goal")
+    var cur_id = gs_gp(current.share(), "id").as_str()
+    var cur_rev = gs_num_f64(gs_gp(current, "revision"))
+    var ref_id = ""
+    var ref_id_v = gs_gp(ref_v.share(), "id")
+    if ref_id_v.tag() == TAG_STR { ref_id = ref_id_v.as_str() }
+    var ref_rev_v = gs_gp(ref_v, "revision")
+    var ref_rev = -1.0d
+    if gs_is_num_tag(ref_rev_v.tag()) {
+        ref_rev = gs_num_f64(ref_rev_v.share())
+    }
+    if ref_id != cur_id || ref_rev != cur_rev {
+        gs_throw_goal_err("stale goal ref \"" + ref_id + "\" revision " + gs_num_str(ref_rev_v) + "; current is \"" + cur_id + "\" revision " + cur_rev.to(i64).to(Str), "GOAL_STALE_REVISION")
+    }
+    return state
+}
+
+fn gs_with_phase(current JsVal, phase Str) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("id", gs_gp(current.share(), "id"))
+    var next_rev = gs_num_f64(gs_gp(current.share(), "revision")) + 1.0d
+    out.set_str("revision", JsVal.of_float(next_rev))
+    out.set_str("objective", gs_gp(current.share(), "objective"))
+    out.set_str("phase", JsVal.of_str(phase))
+    out.set_str("maxGoalRounds", gs_gp(current, "maxGoalRounds"))
+    return out
+}
+
+fn gs_join_phases(allowed Str) Str {
+    return allowed
+}
+
+fn gs_has_phase(allowed Str, ph Str) bool {
+    if allowed == "active" { return ph == "active" }
+    return ph == "active" || ph == "paused" || ph == "blocked"
+}
+
+fn gs_transition_err(current JsVal, op Str, allowed Str) void {
+    var cid = gs_gp(current.share(), "id").as_str()
+    var cph = gs_gp(current, "phase").as_str()
+    gs_throw_goal_err("cannot " + op + " goal \"" + cid + "\" from phase \"" + cph + "\"; expected " + gs_join_phases(allowed), "GOAL_INVALID_TRANSITION")
+}
+
+fn gs_next_mutation_time(state JsVal) JsVal {
+    var now_f = JsDate.now().ms.to(f64)
+    var upd_f = gs_num_f64(gs_gp(state, "updatedAt"))
+    if upd_f > now_f {
+        return JsVal.of_float(upd_f)
+    }
+    return JsVal.of_float(now_f)
+}
+
+fn gs_copy_ref(r JsVal) JsVal {
+    var out = JsVal.of_object()
+    out.set_str("id", gs_gp(r.share(), "id"))
+    out.set_str("revision", gs_gp(r, "revision"))
+    return out
+}
+
+fn gs_commit(st JsVal, agent JsVal, runtime JsVal, change JsVal, activation Str) void {
+    var ref_v = goal_change_ref(change.share())
+    var session = gs_gp(agent.share(), "session")
+    var pending = JsVal.of_object()
+    pending.set_str("offset", gs_gp(session.share(), "seq"))
+    pending.set_str("activation", JsVal.of_str(activation))
+    runtime.set_str("pendingActivation", pending)
+    var threw = false
+    var err_val = JsVal.of_undefined()
+    try {
+        var append_fn = gs_gp(session.share(), "append")
+        var ev = gs_call_2(append_fn, session.share(), JsVal.of_str("goal/change"), change.share())
+        var p_off = gs_gp(gs_gp(runtime.share(), "pendingActivation"), "offset")
+        var p_seq = session_seq(p_off)
+        var ev_seq = gs_gp(ev, "seq")
+        if gs_is_num_tag(p_seq.tag()) && gs_is_num_tag(ev_seq.tag()) && gs_num_f64(p_seq) == gs_num_f64(ev_seq) {
+            runtime.set_str("activation", JsVal.of_str(activation))
+        }
+    } catch m {
+        threw = true
+        err_val = take_thrown_val(m)
+    }
+    runtime.set_str("pendingActivation", JsVal.of_undefined())
+    if threw {
+        throw_js_val(err_val)
+    }
+    var goal = gs_build_view(gs_read_state(st.share(), session), runtime)
+    var notification = JsVal.of_object()
+    notification.set_str("operation", gs_gp(change, "operation"))
+    notification.set_str("ref", gs_copy_ref(ref_v))
+    if goal.tag() != TAG_UNDEF {
+        notification.set_str("goal", goal)
+    }
+    var ctx_js = gs_gp(st, "ctx")
+    var disp = agent_events(gs_ctx_of_js(ctx_js), agent, JsVal.of_undefined())
+    var emit_fn = gs_gp(disp.share(), "emit")
+    var payload = JsVal.of_object()
+    payload.set_str("change", notification)
+    var _er = gs_call_2(emit_fn, disp, JsVal.of_str("goal/changed"), payload)
+}
+
+fn gs_commit_snapshot(st JsVal, agent JsVal, runtime JsVal, op Str, goal JsVal, rounds_started JsVal, created_at JsVal, updated_at JsVal, activation Str) JsVal {
+    var change = JsVal.of_object()
+    change.set_str("kind", JsVal.of_str("goal/change"))
+    change.set_str("version", JsVal.of_int(GOAL_CHANGE_VERSION))
+    change.set_str("operation", JsVal.of_str(op))
+    change.set_str("goal", goal.share())
+    change.set_str("roundsStarted", rounds_started.share())
+    change.set_str("createdAt", created_at.share())
+    change.set_str("updatedAt", updated_at.share())
+    gs_commit(st, agent, runtime.share(), change, activation)
+    var out_view = JsVal.of_object()
+    out_view.set_str("id", gs_gp(goal.share(), "id"))
+    out_view.set_str("revision", gs_gp(goal.share(), "revision"))
+    out_view.set_str("objective", gs_gp(goal.share(), "objective"))
+    out_view.set_str("phase", gs_gp(goal.share(), "phase"))
+    var br = gs_gp(goal.share(), "blockedReason")
+    if br.tag() != TAG_UNDEF {
+        out_view.set_str("blockedReason", br)
+    }
+    out_view.set_str("maxGoalRounds", gs_gp(goal, "maxGoalRounds"))
+    out_view.set_str("roundsStarted", rounds_started)
+    out_view.set_str("createdAt", created_at)
+    out_view.set_str("updatedAt", updated_at)
+    out_view.set_str("activation", gs_gp(runtime, "activation"))
+    return out_view
+}
+
+fn gs_commit_current(st JsVal, agent JsVal, current_state JsVal, runtime JsVal, op Str, goal JsVal, activation Str) JsVal {
+    return gs_commit_snapshot(
+        st,
+        agent,
+        runtime,
+        op,
+        goal,
+        gs_gp(current_state.share(), "roundsStarted"),
+        gs_gp(current_state.share(), "createdAt"),
+        gs_next_mutation_time(current_state),
+        activation,
+    )
+}
+
+fn gs_transition(st JsVal, agent JsVal, ref_v JsVal, op Str, allowed Str, phase Str, activation Str) JsVal {
+    var pair = gs_prepare_mutation(st.share(), agent.share())
+    var current_state = gs_expect_current(gs_gp(pair.share(), "state"), ref_v)
+    var runtime = gs_gp(pair, "runtime")
+    var current = gs_gp(current_state.share(), "goal")
+    var cur_ph = gs_gp(current.share(), "phase").as_str()
+    if !gs_has_phase(allowed, cur_ph) {
+        gs_transition_err(current, op, allowed)
+    }
+    return gs_commit_current(st, agent, current_state, runtime, op, gs_with_phase(current, phase), activation)
+}
+
+fn gs_arg(args List<JsVal>, idx int) JsVal {
+    if args.len() > idx {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn gs_init_service(st JsVal) JsVal {
+    try {
+        var ctx = gs_gp(st.share(), "ctx")
+        var sp = gs_gp(ctx.share(), "sessionProjections")
+        var reg_fn = gs_gp(sp.share(), "register")
+        var reg_p = promise_resolve(gs_call_1(reg_fn, sp, goal_projection_definition()))
+        return promise_then(reg_p, gs_mk_cb("init_after_reg", st), JsVal.of_undefined())
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+fn gs_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "parse_state" {
+        return gs_parse_goal_projection_state(gs_arg(args, 0))
+    }
+    if op == "parse_view" {
+        return gs_parse_goal_projection(gs_arg(args, 0))
+    }
+    if op == "proj_init" {
+        var out = JsVal.of_object()
+        out.set_str("current", JsVal.of_null())
+        out.set_str("seenGoalIds", JsVal.of_array())
+        out.set_str("failure", JsVal.of_null())
+        return out
+    }
+    if op == "proj_apply" {
+        return apply_goal_projection(gs_arg(args, 0), gs_arg(args, 1))
+    }
+    if op == "proj_view" {
+        return gs_gp(gs_arg(args, 0), "current")
+    }
+    if op == "ctor" {
+        var ctx_js = gs_arg(args, 0)
+        var cfg = gs_arg(args, 1)
+        var raw_def = JsVal.of_int(DEFAULT_MAX_GOAL_ROUNDS)
+        if !is_nullable(cfg.share()) {
+            var cd = gs_gp(cfg, "defaultMaxGoalRounds")
+            if cd.tag() != TAG_UNDEF && cd.tag() != TAG_NULL {
+                raw_def = cd
+            }
+        }
+        var def_max = gs_resolve_max_goal_rounds(raw_def)
+        var sv_st = JsVal.of_object()
+        sv_st.set_str("ctx", ctx_js.share())
+        sv_st.set_str("defaultMaxGoalRounds", def_max)
+        sv_st.set_str("runtimeEntries", JsVal.of_array())
+        sv_st.set_str("goalProjectionHandle", JsVal.of_undefined())
+        var trs = TypertRemoteService.create(gs_ctx_of_js(ctx_js), "goals", JsVal.of_undefined())
+        var inst = trs.js_val
+        inst.set_proto(js_goal_service_proto())
+        inst.set_str("__goal_state", sv_st)
+        return inst
+    }
+    if op == "svc_init" {
+        return gs_init_service(gs_state_of_this(this_arg))
+    }
+    if op == "init_after_reg" {
+        var handle = gs_arg(args, 0)
+        st.set_str("goalProjectionHandle", handle)
+        var ctx = gs_gp(st.share(), "ctx")
+        var on_fn = gs_gp(ctx.share(), "on")
+        var _d1 = gs_call_2(on_fn.share(), ctx.share(), JsVal.of_str("agent/created"), gs_mk_cb("on_agent_created", st.share()))
+        var _d2 = gs_call_2(on_fn, ctx, JsVal.of_str("session/event"), gs_mk_cb("on_session_event", st))
+        return JsVal.of_undefined()
+    }
+    if op == "on_agent_created" {
+        var payload = gs_arg(args, 0)
+        var agent = gs_gp(payload, "agent")
+        gs_set_activation(st, gs_gp(agent, "session"), "disarmed")
+        return JsVal.of_undefined()
+    }
+    if op == "on_session_event" {
+        var session = gs_arg(args, 0)
+        var ev = gs_arg(args, 1)
+        var ev_type = gs_gp(ev.share(), "type")
+        if ev_type.tag() != TAG_STR || ev_type.as_str() != "goal/change" {
+            return JsVal.of_undefined()
+        }
+        var runtime = gs_runtime_state(st.share(), session.share())
+        var activation = "disarmed"
+        var pending = gs_gp(runtime, "pendingActivation")
+        if pending.tag() != TAG_UNDEF {
+            var p_seq = session_seq(gs_gp(pending.share(), "offset"))
+            var e_seq = gs_gp(ev, "seq")
+            if gs_is_num_tag(p_seq.tag()) && gs_is_num_tag(e_seq.tag()) && gs_num_f64(p_seq) == gs_num_f64(e_seq) {
+                activation = gs_gp(pending, "activation").as_str()
+            }
+        }
+        gs_set_activation(st, session, activation)
+        return JsVal.of_undefined()
+    }
+    if op == "get" {
+        var sv = gs_state_of_this(this_arg)
+        var agent = gs_arg(args, 0)
+        gs_assert_live(sv.share(), agent.share())
+        var session = gs_gp(agent, "session")
+        return gs_build_view(gs_read_state(sv.share(), session.share()), gs_runtime_state(sv, session))
+    }
+    if op == "disarm" {
+        var sv = gs_state_of_this(this_arg)
+        var agent = gs_arg(args, 0)
+        gs_assert_live(sv.share(), agent.share())
+        var session = gs_gp(agent, "session")
+        gs_set_activation(sv.share(), session.share(), "disarmed")
+        var runtime = gs_runtime_state(sv.share(), session.share())
+        return gs_build_view(gs_read_state(sv, session), runtime)
+    }
+    if op == "create" {
+        var sv = gs_state_of_this(this_arg)
+        var agent = gs_arg(args, 0)
+        var req = gs_arg(args, 1)
+        var create_spec = gs_resolve_create_goal(req, gs_gp(sv.share(), "defaultMaxGoalRounds"))
+        var pair = gs_prepare_mutation(sv.share(), agent.share())
+        var state = gs_gp(pair.share(), "state")
+        var runtime = gs_gp(pair, "runtime")
+        if state.tag() != TAG_NULL && state.tag() != TAG_UNDEF {
+            var current = gs_gp(state, "goal")
+            var cph = gs_gp(current.share(), "phase").as_str()
+            if cph != "complete" {
+                var cid = gs_gp(current, "id").as_str()
+                gs_throw_goal_err("goal \"" + cid + "\" already exists with phase \"" + cph + "\"", "GOAL_ALREADY_EXISTS")
+            }
+        }
+        var now = gs_now_js()
+        var goal = JsVal.of_object()
+        goal.set_str("id", JsVal.of_str(goal_id("goal-" + random_uuid())))
+        goal.set_str("revision", JsVal.of_int(1))
+        goal.set_str("objective", gs_gp(create_spec.share(), "objective"))
+        goal.set_str("phase", JsVal.of_str("active"))
+        goal.set_str("maxGoalRounds", gs_gp(create_spec, "maxGoalRounds"))
+        return gs_commit_snapshot(sv, agent, runtime, "create", goal, JsVal.of_int(0), now.share(), now, "armed")
+    }
+    if op == "edit" {
+        var sv = gs_state_of_this(this_arg)
+        var agent = gs_arg(args, 0)
+        var ref_v = gs_arg(args, 1)
+        var req = gs_arg(args, 2)
+        var pair = gs_prepare_mutation(sv.share(), agent.share())
+        var current_state = gs_expect_current(gs_gp(pair.share(), "state"), ref_v)
+        var runtime = gs_gp(pair, "runtime")
+        var current = gs_gp(current_state.share(), "goal")
+        var req_obj = gs_gp(req.share(), "objective")
+        var req_max = gs_gp(req, "maxGoalRounds")
+        if req_obj.tag() == TAG_UNDEF && req_max.tag() == TAG_UNDEF {
+            gs_throw_goal_err("goal edit requires objective and/or maxGoalRounds", "GOAL_INVALID_EDIT")
+        }
+        var goal = JsVal.of_object()
+        goal.set_str("id", gs_gp(current.share(), "id"))
+        var next_rev = gs_num_f64(gs_gp(current.share(), "revision")) + 1.0d
+        goal.set_str("revision", JsVal.of_float(next_rev))
+        if req_obj.tag() != TAG_UNDEF {
+            goal.set_str("objective", JsVal.of_str(gs_resolve_objective(req_obj)))
+        } else {
+            goal.set_str("objective", gs_gp(current.share(), "objective"))
+        }
+        goal.set_str("phase", gs_gp(current.share(), "phase"))
+        var br = gs_gp(current.share(), "blockedReason")
+        if br.tag() != TAG_UNDEF {
+            goal.set_str("blockedReason", br)
+        }
+        if req_max.tag() != TAG_UNDEF {
+            goal.set_str("maxGoalRounds", gs_resolve_max_goal_rounds(req_max))
+        } else {
+            goal.set_str("maxGoalRounds", gs_gp(current, "maxGoalRounds"))
+        }
+        var act = gs_gp(runtime.share(), "activation").as_str()
+        return gs_commit_current(sv, agent, current_state, runtime, "edit", goal, act)
+    }
+    if op == "pause" {
+        return gs_transition(gs_state_of_this(this_arg), gs_arg(args, 0), gs_arg(args, 1), "pause", "active", "paused", "disarmed")
+    }
+    if op == "resume" {
+        var sv = gs_state_of_this(this_arg)
+        var agent = gs_arg(args, 0)
+        var ref_v = gs_arg(args, 1)
+        var pair = gs_prepare_mutation(sv.share(), agent.share())
+        var current_state = gs_expect_current(gs_gp(pair.share(), "state"), ref_v)
+        var runtime = gs_gp(pair, "runtime")
+        var current = gs_gp(current_state.share(), "goal")
+        var cph = gs_gp(current.share(), "phase").as_str()
+        if !gs_has_phase("active or paused or blocked", cph) {
+            gs_transition_err(current, "resume", "active or paused or blocked")
+        }
+        if cph == "active" && gs_gp(runtime.share(), "activation").as_str() == "armed" {
+            var cid = gs_gp(current, "id").as_str()
+            gs_throw_goal_err("goal \"" + cid + "\" is already active and armed", "GOAL_INVALID_TRANSITION")
+        }
+        var rnd_f = gs_num_f64(gs_gp(current_state.share(), "roundsStarted"))
+        var max_f = gs_num_f64(gs_gp(current.share(), "maxGoalRounds"))
+        if rnd_f >= max_f {
+            var cid = gs_gp(current.share(), "id").as_str()
+            gs_throw_goal_err("goal \"" + cid + "\" exhausted " + gs_num_str(gs_gp(current, "maxGoalRounds")) + " goal rounds; increase maxGoalRounds before resuming", "GOAL_INVALID_TRANSITION")
+        }
+        return gs_commit_current(sv, agent, current_state, runtime, "resume", gs_with_phase(current, "active"), "armed")
+    }
+    if op == "complete" {
+        return gs_transition(gs_state_of_this(this_arg), gs_arg(args, 0), gs_arg(args, 1), "complete", "active or paused or blocked", "complete", "disarmed")
+    }
+    if op == "block" {
+        var sv = gs_state_of_this(this_arg)
+        var agent = gs_arg(args, 0)
+        var ref_v = gs_arg(args, 1)
+        var reason = gs_arg(args, 2)
+        var pair = gs_prepare_mutation(sv.share(), agent.share())
+        var current_state = gs_expect_current(gs_gp(pair.share(), "state"), ref_v)
+        var runtime = gs_gp(pair, "runtime")
+        var current = gs_gp(current_state.share(), "goal")
+        var cph = gs_gp(current.share(), "phase").as_str()
+        if cph != "active" {
+            gs_transition_err(current, "block", "active")
+        }
+        var next = gs_with_phase(current, "blocked")
+        next.set_str("blockedReason", gs_resolve_block_reason(reason))
+        return gs_commit_current(sv, agent, current_state, runtime, "block", next, "disarmed")
+    }
+    if op == "clear" {
+        var sv = gs_state_of_this(this_arg)
+        var agent = gs_arg(args, 0)
+        var ref_v = gs_arg(args, 1)
+        var pair = gs_prepare_mutation(sv.share(), agent.share())
+        var current_state = gs_expect_current(gs_gp(pair.share(), "state"), ref_v)
+        var runtime = gs_gp(pair, "runtime")
+        var current = gs_gp(current_state.share(), "goal")
+        var tombstone = JsVal.of_object()
+        tombstone.set_str("id", gs_gp(current.share(), "id"))
+        var next_rev = gs_num_f64(gs_gp(current, "revision")) + 1.0d
+        tombstone.set_str("revision", JsVal.of_float(next_rev))
+        var change = JsVal.of_object()
+        change.set_str("kind", JsVal.of_str("goal/change"))
+        change.set_str("version", JsVal.of_int(GOAL_CHANGE_VERSION))
+        change.set_str("operation", JsVal.of_str("clear"))
+        change.set_str("cleared", tombstone.share())
+        change.set_str("clearedAt", gs_next_mutation_time(current_state))
+        gs_commit(sv, agent, runtime, change, "disarmed")
+        return gs_copy_ref(tombstone)
+    }
+    if op == "remoteExportCreate" {
+        var out_view = gs_dispatch("create", st, this_arg, args)
+        var r = JsVal.of_object()
+        r.set_str("id", gs_gp(out_view.share(), "id"))
+        r.set_str("revision", gs_gp(out_view, "revision"))
+        var out = JsVal.of_object()
+        out.set_str("ref", r)
+        return out
+    }
+    return JsVal.of_undefined()
+}
+
+type GsCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return gs_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = GsCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn gs_mk_remote_entry(method Str, export_name Str) JsVal {
+    var entry = JsVal.of_object()
+    entry.set_str("method", JsVal.of_str(method.clone()))
+    if export_name.len() > 0 && export_name != method {
+        entry.set_str("exportName", JsVal.of_str(export_name))
+    }
+    var inv = JsVal.of_object()
+    inv.set_str("kind", JsVal.of_str("direct"))
+    entry.set_str("invocation", inv.freeze())
+    return entry.freeze()
+}
+
+/// Prototype for `GoalService`.
+pub fn js_goal_service_proto() JsVal {
+    if _gs_proto_box.len() == 0 {
+        var p = JsVal.of_object()
+        var _si = p.set_prop(JsKey.sym(sym_init()), gs_mk_cb("svc_init", JsVal.of_undefined()))
+        p.set_str("get", gs_mk_cb("get", JsVal.of_undefined()))
+        p.set_str("disarm", gs_mk_cb("disarm", JsVal.of_undefined()))
+        p.set_str("create", gs_mk_cb("create", JsVal.of_undefined()))
+        p.set_str("edit", gs_mk_cb("edit", JsVal.of_undefined()))
+        p.set_str("pause", gs_mk_cb("pause", JsVal.of_undefined()))
+        p.set_str("resume", gs_mk_cb("resume", JsVal.of_undefined()))
+        p.set_str("complete", gs_mk_cb("complete", JsVal.of_undefined()))
+        p.set_str("block", gs_mk_cb("block", JsVal.of_undefined()))
+        p.set_str("clear", gs_mk_cb("clear", JsVal.of_undefined()))
+        p.set_str("remoteExportCreate", gs_mk_cb("remoteExportCreate", JsVal.of_undefined()))
+        var methods = JsVal.of_array()
+        methods.arr_push(gs_mk_remote_entry("get", ""))
+        methods.arr_push(gs_mk_remote_entry("edit", ""))
+        methods.arr_push(gs_mk_remote_entry("pause", ""))
+        methods.arr_push(gs_mk_remote_entry("resume", ""))
+        methods.arr_push(gs_mk_remote_entry("complete", ""))
+        methods.arr_push(gs_mk_remote_entry("clear", ""))
+        methods.arr_push(gs_mk_remote_entry("remoteExportCreate", "create"))
+        var desc = JsVal.of_object()
+        desc.set_str("version", JsVal.of_int(1))
+        desc.set_str("methods", methods.freeze())
+        var _dm = define_data_descriptor(p.share(), JsKey.str(REMOTE_METHOD_DESCRIPTOR), desc.freeze(), false, false, true)
+        _gs_proto_box.push(p.move)
+    }
+    return _gs_proto_box.get(0).share()
+}
+
+/// Constructor for `GoalService`.
+pub fn js_goal_service_ctor() JsVal {
+    if _gs_ctor_box.len() == 0 {
+        var ctor = Service.define_subclass("GoalService", typert_remote_service_ctor(), GsCb { op: "ctor", st: JsVal.of_undefined() })
+        var sub_proto = js_goal_service_proto()
+        var _dp = define_data_descriptor(ctor.share(), JsKey.str("prototype"), sub_proto.share(), false, false, false)
+        var _dc = define_data_descriptor(sub_proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        var inject = JsVal.of_array()
+        inject.arr_push(JsVal.of_str("agents"))
+        inject.arr_push(JsVal.of_str("sessionProjections"))
+        ctor.set_str("inject", inject)
+        ctor.set_str("Config", goal_service_config_schema())
+        _gs_ctor_box.push(ctor.move)
+    }
+    return _gs_ctor_box.get(0).share()
+}
+
+/// Goal service (`ctx.goals`) backed exclusively by the owning session log (`GoalService`).
+pub type GoalService {
+    pub js_val JsVal
+
+    static fn create(ctx Context, config JsVal) GoalService {
+        var args = List<JsVal>.new()
+        var ctx_js = ctx.js_val
+        args.push(ctx_js.move)
+        args.push(config.move)
+        var inst = gs_dispatch("ctor", JsVal.of_undefined(), JsVal.of_undefined(), args)
+        return GoalService { js_val: inst }
+    }
+
+    static fn ctor_js() JsVal {
+        return js_goal_service_ctor()
+    }
+}

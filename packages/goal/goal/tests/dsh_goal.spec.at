@@ -1,0 +1,498 @@
+// Behavioral trace spec for PLAN-176 (`@deepseek-ai/dsh-goal` service & projection entry).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.js_json_stringify
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.sym_init
+use cordis.index.take_thrown_val
+use dsh_typert_protocol.index.remote_methods
+use dsh_goal.index.GOAL_CHANGE_VERSION
+use dsh_goal.index.GoalService
+use dsh_goal.index.apply_goal_projection
+use dsh_goal.index.create_goal_error
+use dsh_goal.index.goal_projection_definition
+
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_STR int = 4
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) { return JsVal.of_undefined() }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(fn_v JsVal, this_arg JsVal) JsVal {
+    var a = List<JsVal>.new()
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn call_1(fn_v JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn call_2(fn_v JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn call_3(fn_v JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(fn_v, this_arg, a)
+}
+
+fn ctx_provide(ctx_js JsVal, name Str, val JsVal) void {
+    var prov = gp(ctx_js.share(), "provide")
+    var _r = call_2(prov, ctx_js, JsVal.of_str(name), val)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    fields.set_str("case", JsVal.of_str(case_id))
+    fields.set_str("step", JsVal.of_int(step))
+    fields.set_str("op", JsVal.of_str(op))
+    print("TRACE|" + js_json_stringify(fields))
+}
+
+fn starts_with(s Str, prefix Str) bool {
+    var plen = prefix.len()
+    if s.len() < plen { return false }
+    return s.slice(0, plen).to(Str) == prefix
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    var cb JsCallable = SpecCb { op: op.clone(), st: st }
+    return register_js_function(op, 0, false, JsVal.of_undefined(), cb)
+}
+
+fn spec_arg(args List<JsVal>, idx int) JsVal {
+    if args.len() > idx { return args.get(idx).share() }
+    return JsVal.of_undefined()
+}
+
+fn spec_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "agents_get" {
+        var id_v = spec_arg(args, 0)
+        if id_v.tag() == TAG_STR && id_v.as_str() == "agent-1" {
+            return gp(st, "agent")
+        }
+        return JsVal.of_undefined()
+    }
+    if op == "proj_register" {
+        var def = spec_arg(args, 0)
+        var init_fn = gp(def.share(), "init")
+        var cur = call_0(init_fn, def.share())
+        st.set_str("projDef", def)
+        st.set_str("projState", cur)
+        var handle = JsVal.of_object()
+        handle.set_str("stateOf", mk_cb("handle_state_of", st))
+        return promise_resolve(handle)
+    }
+    if op == "handle_state_of" {
+        return gp(st, "projState")
+    }
+    if op == "on_activation" {
+        var emits = gp(st, "ctxEmits")
+        emits.arr_push(JsVal.of_str("goal/activation-changed"))
+        return JsVal.of_undefined()
+    }
+    if op == "session_seq" {
+        var evs = gp(st, "events")
+        return JsVal.of_int(evs.arr_len())
+    }
+    if op == "session_append" {
+        var ev_type = spec_arg(args, 0)
+        var ev_data = spec_arg(args, 1)
+        var evs = gp(st.share(), "events")
+        var seq_n = evs.arr_len()
+        var ev = JsVal.of_object()
+        ev.set_str("type", ev_type)
+        ev.set_str("seq", JsVal.of_int(seq_n))
+        ev.set_str("time", JsVal.of_int(1000 + seq_n))
+        ev.set_str("data", ev_data)
+        evs.arr_push(ev.share())
+        var sess_obj = gp(st.share(), "session")
+        sess_obj.set_str("seq", JsVal.of_int(evs.arr_len()))
+        var def = gp(st.share(), "projDef")
+        var apply_fn = gp(def.share(), "apply")
+        var next_ps = call_2(apply_fn, def, gp(st.share(), "projState"), ev.share())
+        st.set_str("projState", next_ps)
+        var ctx_js = gp(st.share(), "ctx")
+        var emit_fn = gp(ctx_js.share(), "emit")
+        var _r = call_3(emit_fn, ctx_js, JsVal.of_str("session/event"), gp(st, "session"), ev.share())
+        return ev
+    }
+    if op == "cap_parse_dup" {
+        var def = gp(st.share(), "projDef")
+        var ss = gp(def, "stateSchema")
+        var parse_fn = gp(ss.share(), "parse")
+        var bad = JsVal.of_object()
+        bad.set_str("current", JsVal.of_null())
+        var dup = JsVal.of_array(); dup.arr_push(JsVal.of_str("a")); dup.arr_push(JsVal.of_str("a"))
+        bad.set_str("seenGoalIds", dup)
+        bad.set_str("failure", JsVal.of_null())
+        return call_1(parse_fn, ss, bad)
+    }
+    if op == "cap_parse_extra" {
+        var def = gp(st.share(), "projDef")
+        var ss = gp(def, "stateSchema")
+        var parse_fn = gp(ss.share(), "parse")
+        var bad = JsVal.of_object()
+        bad.set_str("current", JsVal.of_null())
+        bad.set_str("seenGoalIds", JsVal.of_array())
+        bad.set_str("failure", JsVal.of_null())
+        bad.set_str("extra", JsVal.of_int(1))
+        return call_1(parse_fn, ss, bad)
+    }
+    if op == "after_all" {
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpecCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return spec_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpecCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn cap_call_ok(def_or_fn JsVal, args List<JsVal>, this_arg JsVal) bool {
+    try {
+        var _r = proxy_apply(def_or_fn, this_arg, args)
+        return true
+    } catch m {
+        var _e = take_thrown_val(m)
+        return false
+    }
+}
+
+fn cap_code_0(fn_v JsVal, this_arg JsVal) Str {
+    try {
+        var _r = call_0(fn_v, this_arg)
+        return "OK"
+    } catch m {
+        var e = take_thrown_val(m)
+        var c = gp(e, "code")
+        if c.tag() == TAG_STR { return c.as_str() }
+        return "ERR"
+    }
+}
+
+fn cap_code_1(fn_v JsVal, this_arg JsVal, a0 JsVal) Str {
+    try {
+        var _r = call_1(fn_v, this_arg, a0)
+        return "OK"
+    } catch m {
+        var e = take_thrown_val(m)
+        var c = gp(e, "code")
+        if c.tag() == TAG_STR { return c.as_str() }
+        return "ERR"
+    }
+}
+
+fn cap_code_2(fn_v JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) Str {
+    try {
+        var _r = call_2(fn_v, this_arg, a0, a1)
+        return "OK"
+    } catch m {
+        var e = take_thrown_val(m)
+        var c = gp(e, "code")
+        if c.tag() == TAG_STR { return c.as_str() }
+        return "ERR"
+    }
+}
+
+fn cap_code_3(fn_v JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) Str {
+    try {
+        var _r = call_3(fn_v, this_arg, a0, a1, a2)
+        return "OK"
+    } catch m {
+        var e = take_thrown_val(m)
+        var c = gp(e, "code")
+        if c.tag() == TAG_STR { return c.as_str() }
+        return "ERR"
+    }
+}
+
+fn mk_harness(cfg JsVal) JsVal {
+    var ctx = Context.new()
+    var ctx_js = ctx.js_val
+    var st = JsVal.of_object()
+    st.set_str("ctx", ctx_js.share())
+    st.set_str("ctxEmits", JsVal.of_array())
+    st.set_str("events", JsVal.of_array())
+
+    var agents_svc = JsVal.of_object()
+    agents_svc.set_str("get", mk_cb("agents_get", st.share()))
+    ctx_provide(ctx_js.share(), "agents", agents_svc)
+
+    var proj_svc = JsVal.of_object()
+    proj_svc.set_str("register", mk_cb("proj_register", st.share()))
+    ctx_provide(ctx_js.share(), "sessionProjections", proj_svc)
+
+    var on_fn = gp(ctx_js.share(), "on")
+    var _d = call_2(on_fn, ctx_js.share(), JsVal.of_str("goal/activation-changed"), mk_cb("on_activation", st.share()))
+
+    var session = JsVal.of_object()
+    session.set_str("id", JsVal.of_str("sess-1"))
+    session.set_str("seq", JsVal.of_int(0))
+    session.set_str("append", mk_cb("session_append", st.share()))
+    st.set_str("session", session.share())
+
+    var agent = JsVal.of_object()
+    agent.set_str("id", JsVal.of_str("agent-1"))
+    agent.set_str("session", session.share())
+    agent.set_str("ctx", ctx_js.share())
+    st.set_str("agent", agent.share())
+
+    var gs = GoalService.create(ctx, cfg)
+    var init_fn = proxy_get(gs.js_val.share(), JsKey.sym(sym_init()), gs.js_val.share())
+    var _p = call_0(init_fn, gs.js_val.share())
+    drain_microtasks()
+
+    var h = JsVal.of_object()
+    h.set_str("ctx", ctx_js)
+    h.set_str("goals", gs.js_val)
+    h.set_str("agent", agent)
+    h.set_str("session", session)
+    h.set_str("st", st)
+    return h
+}
+
+fn spec_ctx_of_js(ctx_js JsVal) Context {
+    var rid = 0
+    var refl = gp(ctx_js.share(), "reflect")
+    if !is_nullable(refl.share()) {
+        var rv = gp(refl, "_root_id")
+        if rv.tag() == 3 { rid = rv.as_int() }
+    }
+    return Context { js_val: ctx_js, root_id: rid }
+}
+
+fn cap_new_bad_cfg() Str {
+    try {
+        var cfg = JsVal.of_object()
+        cfg.set_str("defaultMaxGoalRounds", JsVal.of_int(0))
+        var _g = GoalService.create(Context.new(), cfg)
+        return "OK"
+    } catch m {
+        var e = take_thrown_val(m)
+        var c = gp(e, "code")
+        if c.tag() == TAG_STR { return c.as_str() }
+        return "ERR"
+    }
+}
+
+fn main() int {
+    // Case 1
+    var c1 = "case_1_projection_and_create"
+    var def = goal_projection_definition()
+    var init_st = call_0(gp(def.share(), "init"), def.share())
+    var bad_data = JsVal.of_object(); bad_data.set_str("kind", JsVal.of_str("goal/change")); bad_data.set_str("version", JsVal.of_int(2))
+    var bad_ev = JsVal.of_object(); bad_ev.set_str("type", JsVal.of_str("goal/change")); bad_ev.set_str("seq", JsVal.of_int(7)); bad_ev.set_str("time", JsVal.of_int(10)); bad_ev.set_str("data", bad_data)
+    var failed_st = apply_goal_projection(init_st.share(), bad_ev.share())
+    var latched_st = apply_goal_projection(failed_st.share(), bad_ev)
+    var wire = gp(def.share(), "wire")
+    var wire_v = call_1(gp(wire.share(), "view"), wire, init_st)
+    var pst = JsVal.of_object(); pst.set_str("projDef", def.share())
+    var parse_dup_ok = cap_call_ok(mk_cb("cap_parse_dup", pst.share()), List<JsVal>.new(), JsVal.of_undefined())
+    var parse_extra_ok = cap_call_ok(mk_cb("cap_parse_extra", pst), List<JsVal>.new(), JsVal.of_undefined())
+    var f1a = JsVal.of_object()
+    f1a.set_str("key", gp(def.share(), "key"))
+    f1a.set_str("stateVersion", gp(def, "stateVersion"))
+    f1a.set_str("version", JsVal.of_int(GOAL_CHANGE_VERSION))
+    f1a.set_str("wireNull", JsVal.of_bool(wire_v.tag() == TAG_NULL))
+    f1a.set_str("hasFailure", JsVal.of_bool(gp(failed_st.share(), "failure").tag() != TAG_NULL))
+    f1a.set_str("latchedSame", JsVal.of_bool(latched_st.same_ref(failed_st)))
+    f1a.set_str("parseFailOk", JsVal.of_bool(parse_dup_ok))
+    f1a.set_str("parseExtraOk", JsVal.of_bool(parse_extra_ok))
+    emit_trace(c1, 1, "projection_definition", f1a)
+
+    var cfg1 = JsVal.of_object(); cfg1.set_str("defaultMaxGoalRounds", JsVal.of_int(5))
+    var h1 = mk_harness(cfg1)
+    var gsvc1 = gp(h1.share(), "goals")
+    var ag1 = gp(h1.share(), "agent")
+    var req1 = JsVal.of_object(); req1.set_str("objective", JsVal.of_str("  ship goal  "))
+    var created = call_2(gp(gsvc1.share(), "create"), gsvc1.share(), ag1.share(), req1)
+    var read_back = call_1(gp(gsvc1.share(), "get"), gsvc1.share(), ag1.share())
+    var disarmed = call_1(gp(gsvc1.share(), "disarm"), gsvc1.share(), ag1.share())
+    var ghost = JsVal.of_object(); ghost.set_str("id", JsVal.of_str("agent-1")); ghost.set_str("session", gp(h1.share(), "session"))
+    var ghost_code = cap_code_1(gp(gsvc1.share(), "get"), gsvc1.share(), ghost)
+    var bad_req = JsVal.of_object(); bad_req.set_str("objective", JsVal.of_str("   "))
+    var bad_obj_code = cap_code_2(gp(gsvc1.share(), "create"), gsvc1, ag1, bad_req)
+    var bad_cfg_code = cap_new_bad_cfg()
+    var sample_err = create_goal_error("x", "GOAL_NOT_FOUND")
+    var cre_t = gp(created.share(), "createdAt").as_f64()
+    var upd_t = gp(created.share(), "updatedAt").as_f64()
+    var f1b = JsVal.of_object()
+    f1b.set_str("idPrefix", JsVal.of_bool(starts_with(gp(created.share(), "id").as_str(), "goal-")))
+    f1b.set_str("rev", gp(created.share(), "revision"))
+    f1b.set_str("objective", gp(created.share(), "objective"))
+    f1b.set_str("phase", gp(created.share(), "phase"))
+    f1b.set_str("maxGoalRounds", gp(created.share(), "maxGoalRounds"))
+    f1b.set_str("createdAct", gp(created, "activation"))
+    f1b.set_str("readAct", gp(read_back, "activation"))
+    f1b.set_str("disarmedAct", gp(disarmed.share(), "activation"))
+    f1b.set_str("disarmedRev", gp(disarmed, "revision"))
+    f1b.set_str("updatedGeCreated", JsVal.of_bool(upd_t >= cre_t))
+    f1b.set_str("ghostCode", JsVal.of_str(ghost_code))
+    f1b.set_str("badObjCode", JsVal.of_str(bad_obj_code))
+    f1b.set_str("badCfgCode", JsVal.of_str(bad_cfg_code))
+    f1b.set_str("isGoalErr", JsVal.of_bool(gp(sample_err, "name").as_str() == "GoalError"))
+    f1b.set_str("ctxEmits", gp(gp(h1, "st"), "ctxEmits"))
+    emit_trace(c1, 2, "create_get_disarm", f1b)
+    print("CASE_PASS|" + c1)
+
+    // Case 2
+    var c2 = "case_2_cas_mutations_and_guards"
+    var h2 = mk_harness(JsVal.of_undefined())
+    var gsvc2 = gp(h2.share(), "goals")
+    var ag2 = gp(h2.share(), "agent")
+    var req2 = JsVal.of_object(); req2.set_str("objective", JsVal.of_str("initial"))
+    var g0 = call_2(gp(gsvc2.share(), "create"), gsvc2.share(), ag2.share(), req2)
+    var empty_edit_code = cap_code_3(gp(gsvc2.share(), "edit"), gsvc2.share(), ag2.share(), g0.share(), JsVal.of_object())
+    var stale_ref = JsVal.of_object(); stale_ref.set_str("id", gp(g0.share(), "id")); stale_ref.set_str("revision", JsVal.of_int(99))
+    var stale_req = JsVal.of_object(); stale_req.set_str("objective", JsVal.of_str("x"))
+    var stale_code = cap_code_3(gp(gsvc2.share(), "edit"), gsvc2.share(), ag2.share(), stale_ref, stale_req)
+    var edit_req = JsVal.of_object(); edit_req.set_str("objective", JsVal.of_str("edited")); edit_req.set_str("maxGoalRounds", JsVal.of_int(4))
+    var g1 = call_3(gp(gsvc2.share(), "edit"), gsvc2.share(), ag2.share(), g0.share(), edit_req)
+    var res_act_code = cap_code_2(gp(gsvc2.share(), "resume"), gsvc2.share(), ag2.share(), g1.share())
+    var g2 = call_2(gp(gsvc2.share(), "pause"), gsvc2.share(), ag2.share(), g1.share())
+    var g3 = call_2(gp(gsvc2.share(), "resume"), gsvc2.share(), ag2.share(), g2.share())
+    var f2a = JsVal.of_object()
+    f2a.set_str("defaultMax", gp(g0, "maxGoalRounds"))
+    f2a.set_str("emptyEditCode", JsVal.of_str(empty_edit_code))
+    f2a.set_str("staleCode", JsVal.of_str(stale_code))
+    f2a.set_str("g1Rev", gp(g1.share(), "revision"))
+    f2a.set_str("g1Obj", gp(g1.share(), "objective"))
+    f2a.set_str("g1Max", gp(g1.share(), "maxGoalRounds"))
+    f2a.set_str("g1Act", gp(g1, "activation"))
+    f2a.set_str("resumeActiveCode", JsVal.of_str(res_act_code))
+    f2a.set_str("g2Phase", gp(g2.share(), "phase"))
+    f2a.set_str("g2Act", gp(g2, "activation"))
+    f2a.set_str("g3Phase", gp(g3.share(), "phase"))
+    f2a.set_str("g3Act", gp(g3.share(), "activation"))
+    f2a.set_str("g3Rev", gp(g3.share(), "revision"))
+    emit_trace(c2, 1, "edit_pause_resume", f2a)
+
+    var bad_br = JsVal.of_object(); bad_br.set_str("code", JsVal.of_str("BadCode")); bad_br.set_str("message", JsVal.of_str("no"))
+    var bad_blk_code = cap_code_3(gp(gsvc2.share(), "block"), gsvc2.share(), ag2.share(), g3.share(), bad_br)
+    var ok_br = JsVal.of_object(); ok_br.set_str("code", JsVal.of_str("needs-auth")); ok_br.set_str("message", JsVal.of_str("  sign in  "))
+    var g4 = call_3(gp(gsvc2.share(), "block"), gsvc2.share(), ag2.share(), g3, ok_br)
+    var dup_req = JsVal.of_object(); dup_req.set_str("objective", JsVal.of_str("dup"))
+    var rep_before_code = cap_code_2(gp(gsvc2.share(), "create"), gsvc2.share(), ag2.share(), dup_req)
+    var g5 = call_2(gp(gsvc2.share(), "complete"), gsvc2.share(), ag2.share(), g4.share())
+    var after_req = JsVal.of_object(); after_req.set_str("objective", JsVal.of_str("after complete")); after_req.set_str("maxGoalRounds", JsVal.of_int(3))
+    var g6 = call_2(gp(gsvc2.share(), "create"), gsvc2.share(), ag2.share(), after_req)
+    var act_dup = JsVal.of_object(); act_dup.set_str("objective", JsVal.of_str("blocked dup"))
+    var rep_act_code = cap_code_2(gp(gsvc2.share(), "create"), gsvc2, ag2, act_dup)
+    var f2b = JsVal.of_object()
+    f2b.set_str("badBlockCode", JsVal.of_str(bad_blk_code))
+    f2b.set_str("g4Phase", gp(g4.share(), "phase"))
+    f2b.set_str("g4Act", gp(g4.share(), "activation"))
+    f2b.set_str("g4Reason", gp(g4, "blockedReason"))
+    f2b.set_str("g5Phase", gp(g5.share(), "phase"))
+    f2b.set_str("g5Act", gp(g5.share(), "activation"))
+    f2b.set_str("g5Rev", gp(g5, "revision"))
+    f2b.set_str("replaceBeforeCode", JsVal.of_str(rep_before_code))
+    f2b.set_str("g6Phase", gp(g6.share(), "phase"))
+    f2b.set_str("g6Rev", gp(g6, "revision"))
+    f2b.set_str("replaceActiveCode", JsVal.of_str(rep_act_code))
+    emit_trace(c2, 2, "block_complete_replace", f2b)
+    print("CASE_PASS|" + c2)
+
+    // Case 3
+    var c3 = "case_3_clear_remote_and_events"
+    var h3 = mk_harness(JsVal.of_undefined())
+    var gsvc3 = gp(h3.share(), "goals")
+    var ag3 = gp(h3.share(), "agent")
+    var rreq = JsVal.of_object(); rreq.set_str("objective", JsVal.of_str("remote goal")); rreq.set_str("maxGoalRounds", JsVal.of_int(3))
+    var r0 = call_2(gp(gsvc3.share(), "remoteExportCreate"), gsvc3.share(), ag3.share(), rreq)
+    var rref = gp(r0, "ref")
+    var tomb = call_2(gp(gsvc3.share(), "clear"), gsvc3.share(), ag3.share(), rref.share())
+    var after_clear = call_1(gp(gsvc3.share(), "get"), gsvc3.share(), ag3.share())
+    var clear_again_code = cap_code_2(gp(gsvc3.share(), "clear"), gsvc3.share(), ag3.share(), rref.share())
+    var raw_methods = remote_methods(gsvc3.share())
+    var methods_out = JsVal.of_array()
+    var mi = 0
+    while mi < raw_methods.arr_len() {
+        var m = raw_methods.arr_get(mi)
+        var row = JsVal.of_object()
+        row.set_str("method", gp(m.share(), "method"))
+        var en = gp(m.share(), "exportName")
+        if en.tag() != TAG_UNDEF { row.set_str("exportName", en) }
+        row.set_str("kind", gp(gp(m, "invocation"), "kind"))
+        methods_out.arr_push(row)
+        mi = mi + 1
+    }
+    var rref_id = gp(rref.share(), "id").as_str()
+    var f3a = JsVal.of_object()
+    f3a.set_str("refRev", gp(rref, "revision"))
+    f3a.set_str("refMatchesId", JsVal.of_bool(starts_with(rref_id.clone(), "goal-")))
+    f3a.set_str("tombSameId", JsVal.of_bool(gp(tomb.share(), "id").as_str() == rref_id))
+    f3a.set_str("tombRev", gp(tomb, "revision"))
+    f3a.set_str("afterClearUndef", JsVal.of_bool(after_clear.tag() == TAG_UNDEF))
+    f3a.set_str("clearAgainCode", JsVal.of_str(clear_again_code))
+    f3a.set_str("methods", methods_out)
+    emit_trace(c3, 1, "clear_and_remote", f3a)
+
+    var wreq = JsVal.of_object(); wreq.set_str("objective", JsVal.of_str("watch events")); wreq.set_str("maxGoalRounds", JsVal.of_int(2))
+    var g_new = call_2(gp(gsvc3.share(), "create"), gsvc3.share(), ag3.share(), wreq)
+    var ctx3 = gp(h3.share(), "ctx")
+    var ac_payload = JsVal.of_object(); ac_payload.set_str("agent", ag3.share())
+    var _ef = call_2(gp(ctx3.share(), "emit"), ctx3, JsVal.of_str("agent/created"), ac_payload)
+    var after_ac = call_1(gp(gsvc3.share(), "get"), gsvc3.share(), ag3.share())
+    var g_rearmed = call_2(gp(gsvc3.share(), "resume"), gsvc3.share(), ag3.share(), g_new.share())
+    var ext_g = JsVal.of_object()
+    ext_g.set_str("id", gp(g_rearmed.share(), "id"))
+    ext_g.set_str("revision", JsVal.of_float(gp(g_rearmed.share(), "revision").as_f64() + 1.0d))
+    ext_g.set_str("objective", JsVal.of_str("external"))
+    ext_g.set_str("phase", JsVal.of_str("active"))
+    ext_g.set_str("maxGoalRounds", JsVal.of_int(2))
+    var ext_ch = JsVal.of_object()
+    ext_ch.set_str("kind", JsVal.of_str("goal/change"))
+    ext_ch.set_str("version", JsVal.of_int(1))
+    ext_ch.set_str("operation", JsVal.of_str("edit"))
+    ext_ch.set_str("goal", ext_g)
+    ext_ch.set_str("roundsStarted", JsVal.of_int(0))
+    ext_ch.set_str("createdAt", gp(g_rearmed.share(), "createdAt"))
+    ext_ch.set_str("updatedAt", gp(g_rearmed.share(), "updatedAt"))
+    var sess3 = gp(h3, "session")
+    var _ap = call_2(gp(sess3.share(), "append"), sess3, JsVal.of_str("goal/change"), ext_ch)
+    var after_ext = call_1(gp(gsvc3.share(), "get"), gsvc3, ag3)
+    var ctor = GoalService.ctor_js()
+    var f3b = JsVal.of_object()
+    f3b.set_str("inject", gp(ctor, "inject"))
+    f3b.set_str("createdAct", gp(g_new, "activation"))
+    f3b.set_str("afterAgentCreated", gp(after_ac, "activation"))
+    f3b.set_str("rearmedAct", gp(g_rearmed, "activation"))
+    f3b.set_str("afterExternalObj", gp(after_ext.share(), "objective"))
+    f3b.set_str("afterExternalAct", gp(after_ext.share(), "activation"))
+    f3b.set_str("afterExternalRev", gp(after_ext, "revision"))
+    emit_trace(c3, 2, "activation_events", f3b)
+    print("CASE_PASS|" + c3)
+    print("ALL_SPEC_PASS|3")
+    return 0
+}
