@@ -1,5 +1,5 @@
 import { Context, Service } from '@deepseek-ai/cordis'
-import { remoteMethods } from '@deepseek-ai/dsh-typert-protocol'
+import { TypertRemoteService, remoteMethods } from '@deepseek-ai/dsh-typert-protocol'
 import GoalService, {
   GOAL_CHANGE_VERSION,
   GoalError,
@@ -185,6 +185,7 @@ async function main() {
     kind: m.invocation?.kind,
   }))
   emit(c3, 1, 'clear_and_remote', {
+    inheritsRemoteService: h3.goals instanceof TypertRemoteService,
     refRev: r0.ref.revision,
     refMatchesId: r0.ref.id.startsWith('goal-'),
     tombSameId: tomb.id === r0.ref.id,
