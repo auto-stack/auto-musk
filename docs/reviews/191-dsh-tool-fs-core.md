@@ -2,8 +2,8 @@
 
 - **Reviewer**: Independent read-only subagent (`be66080d-25af-461f-b568-0ea7a7aea5fd`)
 - **Upstream Commit**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
-- **Round-1 Commit**: `b5991338aff30041a5a071d649a9962fb90fc60f` -> `VERDICT: BLOCK` (2 findings in `sandbox.at`)
-- **Round-2 Commit**: `a300e3e5f483d0c80380b80c753664d446cd4535` -> **`VERDICT: PASS`** (0 blocking findings)
+- **Round-1 Commit**: `b5991338aff30041a5a071d649a9962fb90fc60f` (rebased -> `a0e04ea`) -> `VERDICT: BLOCK` (2 findings in `sandbox.at`)
+- **Round-2 Commit**: `a300e3e5f483d0c80380b80c753664d446cd4535` (rebased -> `35abfd5`, `git range-diff` equivalent) -> **`VERDICT: PASS`** (0 blocking findings)
 
 ## Round-1 Blocking Findings Resolved in `a300e3e`
 

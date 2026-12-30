@@ -2,7 +2,7 @@
 
 - **Package**: `@deepseek-ai/dsh-tool-fs` (Slice 1/4: `error.ts`, `image-error.ts`, `mutation-result.ts`, `session-cwd.ts`, `read-target.ts`, `diff.ts`, `sandbox.ts`; 14 remaining files deferred to `PLAN-192`～`194`)
 - **Upstream Commit**: `9c2670d3bce5275e0d1610272958121af87787bb` (`dsh-v0.2.2-rc.5`)
-- **Branch Commits**: `b5991338aff30041a5a071d649a9962fb90fc60f` + `a300e3e5f483d0c80380b80c753664d446cd4535`
+- **Branch Commits**: `b599133 -> a0e04ea`, `a300e3e -> 35abfd5` (verified `git range-diff` equivalent after rebase onto `6aa23d3`)
 - **Review Verdict**: `VERDICT: PASS` ([review](../reviews/191-dsh-tool-fs-core.md))
 
 ## Verification Results
