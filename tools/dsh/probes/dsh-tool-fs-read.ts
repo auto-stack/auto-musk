@@ -65,6 +65,7 @@ async function case1ReadRender(): Promise<void> {
   const fmtEof = formatReadOutput('empty.txt', { offset: 1, lines: [], totalLines: 0 })
   const goodMeta = { path: 'a.ts', offset: 2, lines: [{ number: 2, text: 'two' }], totalLines: 3, lang: 'ts' }
   const badMeta = readMetaFromMeta({ path: 'a.ts', offset: 2, lines: [{ number: 1, text: 'one' }], totalLines: 3 })
+  const nullLangMeta = readMetaFromMeta({ path: 'a.ts', offset: 1, lines: [], totalLines: 0, lang: null })
   emit(cid, 2, {
     fmtCont,
     fmtCap,
@@ -73,6 +74,7 @@ async function case1ReadRender(): Promise<void> {
     langBad: langFromPath('foo.constructor') ?? null,
     metaOk: readMetaFromMeta(goodMeta) ?? null,
     metaBad: badMeta ?? null,
+    metaNullLang: nullLangMeta ?? null,
   })
   console.log(`CASE_PASS|${cid}`)
 }
@@ -128,6 +130,8 @@ async function case3ReadAndImageTools(): Promise<void> {
   const parsed = parseReadArgs({ file_path: 'a.txt' }, READ_LIMIT)
   const badLimit = captureErr(() => parseReadArgs({ file_path: 'a.txt', limit: 3000 }, 2000))
   const badOff = captureErr(() => parseReadArgs({ file_path: 'a.txt', offset: 0 }, 2000))
+  const nullOff = captureErr(() => parseReadArgs({ file_path: 'a.txt', offset: null as never }, 2000))
+  const nullLim = captureErr(() => parseReadArgs({ file_path: 'a.txt', limit: null as never }, 2000))
 
   const tools = new Map<string, Record<string, (...args: unknown[]) => unknown>>()
   const sections: Array<{ name: string; text: string }> = []
@@ -162,11 +166,14 @@ async function case3ReadAndImageTools(): Promise<void> {
       if (name === 'attachments') {
         return {
           imageLimits: { mediaTypes: ['image/png'], maxImageBytes: 1000, maxMessageImageBytes: 1000, maxImageDimension: 2048, maxImagePixels: 4096 },
-          saveImage: async (req: { name: string }) => {
+          saveImage: (req: { name: string }) => {
             if (req.name === 'corrupt.png') {
-              throw new AttachmentError('bad bytes', 'INVALID_IMAGE')
+              return Promise.reject(new AttachmentError('bad bytes', 'INVALID_IMAGE'))
             }
-            return { attachmentId: 'aid-9', mediaType: 'image/png', bytes: 8, width: 1, height: 1, name: req.name }
+            if (req.name === 'sync_throw.png') {
+              throw new AttachmentError('sync bad', 'INVALID_IMAGE')
+            }
+            return Promise.resolve({ attachmentId: 'aid-9', mediaType: 'image/png', bytes: 8, width: 1, height: 1, name: req.name })
           },
         }
       }
@@ -189,6 +196,8 @@ async function case3ReadAndImageTools(): Promise<void> {
     parsed,
     badLimitName: badLimit.name,
     badOffName: badOff.name,
+    nullOffName: nullOff.name,
+    nullLimName: nullLim.name,
     readOut,
     presCall,
     presRes,
@@ -198,12 +207,15 @@ async function case3ReadAndImageTools(): Promise<void> {
   const imgOut = await imgTool.execute({ file_path: 'icon.png' }, execCtx)
   const badExtErr = await captureAsyncErr(() => imgTool.execute({ file_path: 'doc.bmp' }, execCtx) as Promise<unknown>)
   const corruptErr = await captureAsyncErr(() => imgTool.execute({ file_path: 'corrupt.png' }, execCtx) as Promise<unknown>)
+  const syncThrowErr = await captureAsyncErr(() => imgTool.execute({ file_path: 'sync_throw.png' }, execCtx) as Promise<unknown>)
   emit(cid, 2, {
     imgOut,
     imgCall: imgTool.presentCall({ file_path: 'icon.png' }),
     badExtCode: badExtErr.code,
     corruptCode: corruptErr.code,
     corruptHasFile: corruptErr.message.includes('corrupt.png'),
+    syncThrowCode: syncThrowErr.code,
+    syncThrowHasFile: syncThrowErr.message.includes('sync_throw.png'),
   })
   console.log(`CASE_PASS|${cid}`)
 }
