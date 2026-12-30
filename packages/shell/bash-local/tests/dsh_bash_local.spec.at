@@ -1,0 +1,420 @@
+// Auto behavioral spec for PLAN-183 (`@deepseek-ai/dsh-bash-local`, 1/1 complete package closure).
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_instanceof
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use schemastery.index.js_json_stringify
+use dsh_shell.index.js_shell_executor_ctor
+use dsh_timeout.index.create_abort_controller
+use dsh_bash_local.index.LocalBashExecutor
+use dsh_bash_local.index.assert_serviceable_bash_config
+use dsh_bash_local.index.env_overrides
+use dsh_bash_local.index.js_local_bash_ctor
+
+const FN_REGULAR int = 0
+const TAG_UNDEF int = 0
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn sp_arg(args List<JsVal>, i int) JsVal {
+    if i < args.len() {
+        return args.get(i).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn emit_trace(case_id Str, step int, op Str, fields JsVal) void {
+    var rec = JsVal.of_object()
+    rec.set_str("case", JsVal.of_str(case_id))
+    rec.set_str("step", JsVal.of_int(step))
+    rec.set_str("op", JsVal.of_str(op))
+    var keys = fields.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        rec.set_str(k.clone(), gp(fields.share(), k))
+        i = i + 1
+    }
+    print("TRACE|" + js_json_stringify(rec))
+}
+
+fn await_box(p JsVal) JsVal {
+    var box = JsVal.of_object()
+    box.set_str("ok", JsVal.of_bool(false))
+    box.set_str("err", JsVal.of_bool(false))
+    var _t = promise_then(p, mk_cb("box_ok", box.share()), mk_cb("box_err", box.share()))
+    drain_microtasks()
+    return box
+}
+
+fn sp_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "box_ok" {
+        st.set_str("ok", JsVal.of_bool(true))
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "box_err" {
+        st.set_str("err", JsVal.of_bool(true))
+        st.set_str("reason", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "vol_get" {
+        return gp(st, "val")
+    }
+    if op == "vol_set" {
+        st.set_str("val", sp_arg(args, 0))
+        return JsVal.of_undefined()
+    }
+    if op == "reader_read" {
+        var off = 0
+        var ov = sp_arg(args, 0)
+        if ov.tag() == TAG_INT {
+            off = ov.as_int()
+        }
+        var chunks = gp(st, "chunks")
+        var n = chunks.arr_len()
+        var c = JsVal.of_object()
+        c.set_str("text", JsVal.of_str(""))
+        c.set_str("lossy", JsVal.of_bool(false))
+        if off < n {
+            c = chunks.arr_get(off)
+        }
+        var next_off = n
+        if off + 1 < n {
+            next_off = off + 1
+        }
+        var out = JsVal.of_object()
+        out.set_str("text", gp(c.share(), "text"))
+        out.set_str("lossy", gp(c.share(), "lossy"))
+        out.set_str("nextOffset", JsVal.of_int(next_off))
+        var sp = gp(c, "spillPath")
+        if sp.tag() != TAG_UNDEF {
+            out.set_str("spillPath", sp)
+        }
+        return out
+    }
+    if op == "sub_spawn_ok" {
+        st.set_str("lastSpec", sp_arg(args, 0))
+        var handle = JsVal.of_object()
+        var col = JsVal.of_object()
+        col.set_str("stdout", gp(st.share(), "outReader"))
+        col.set_str("stderr", gp(st.share(), "errReader"))
+        handle.set_str("collected", col)
+        handle.set_str("done", gp(st.share(), "donePromise"))
+        handle.set_str("terminate", mk_cb("sub_term", st))
+        return handle
+    }
+    if op == "sub_term" {
+        var cur = gp(st.share(), "terminated").as_int()
+        st.set_str("terminated", JsVal.of_int(cur + 1))
+        return JsVal.of_undefined()
+    }
+    if op == "sub_spawn_throw" {
+        throw_plain_error("Error", "boom-spawn")
+        return JsVal.of_undefined()
+    }
+    return JsVal.of_undefined()
+}
+
+type SpCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return sp_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = SpCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), SpCb { op: op, st: st })
+}
+
+fn make_vol(val JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("val", val)
+    var v = JsVal.of_object()
+    v.set_str("get", mk_cb("vol_get", st.share()))
+    v.set_str("set", mk_cb("vol_set", st))
+    return v
+}
+
+fn make_cfg(cwd JsVal, t JsVal, mt JsVal, mo JsVal, ms JsVal, gr JsVal) JsVal {
+    var c = JsVal.of_object()
+    c.set_str("cwd", make_vol(cwd))
+    c.set_str("timeoutMs", make_vol(t))
+    c.set_str("maxTimeoutMs", make_vol(mt))
+    c.set_str("maxOutputBytes", make_vol(mo))
+    c.set_str("maxSpillBytes", make_vol(ms))
+    c.set_str("graceMs", make_vol(gr))
+    return c
+}
+
+fn make_reader(chunks JsVal) JsVal {
+    var st = JsVal.of_object()
+    st.set_str("chunks", chunks)
+    var r = JsVal.of_object()
+    r.set_str("readFrom", mk_cb("reader_read", st))
+    return r
+}
+
+fn cap_cfg_err(cfg JsVal) JsVal {
+    try {
+        assert_serviceable_bash_config(cfg)
+        return JsVal.of_null()
+    } catch m {
+        var e = take_thrown_val(m)
+        return gp(e, "message")
+    }
+}
+
+fn cap_resolve_err(bash JsVal, req JsVal) JsVal {
+    try {
+        var _r = call_1(gp(bash.share(), "resolve"), bash, req)
+        return JsVal.of_null()
+    } catch m {
+        var e = take_thrown_val(m)
+        return gp(e, "message")
+    }
+}
+
+fn case_1() void {
+    var cid = "case_1_config_validation_and_resolve"
+    var bad_grace = cap_cfg_err(make_cfg(JsVal.of_undefined(), JsVal.of_int(1000), JsVal.of_int(2000), JsVal.of_int(1000), JsVal.of_int(1000), JsVal.of_float(2147483648.0d)))
+    var bad_zero = cap_cfg_err(make_cfg(JsVal.of_undefined(), JsVal.of_int(0), JsVal.of_int(2000), JsVal.of_int(1000), JsVal.of_int(1000), JsVal.of_int(200)))
+    var nan_v = JsVal.of_nan()
+    var bad_nan = cap_cfg_err(make_cfg(JsVal.of_undefined(), nan_v, JsVal.of_int(2000), JsVal.of_int(1000), JsVal.of_int(1000), JsVal.of_int(200)))
+
+    var f1 = JsVal.of_object()
+    f1.set_str("envOverrides", env_overrides())
+    f1.set_str("badGrace", bad_grace)
+    f1.set_str("badZero", bad_zero)
+    f1.set_str("badNan", bad_nan)
+    emit_trace(cid, 1, cid, f1)
+
+    var ctx = Context.new()
+    var cfg = make_cfg(JsVal.of_str("/ws"), JsVal.of_int(1000), JsVal.of_int(2000), JsVal.of_int(4096), JsVal.of_int(65536), JsVal.of_int(200))
+    var bash = LocalBashExecutor.create(ctx, cfg).js_val
+
+    var req = JsVal.of_object()
+    req.set_str("command", JsVal.of_str("echo hi"))
+    req.set_str("timeoutMs", JsVal.of_int(99999))
+    req.set_str("stdin", JsVal.of_str("in"))
+    var r_env = JsVal.of_object()
+    r_env.set_str("NO_COLOR", JsVal.of_str("0"))
+    r_env.set_str("FOO", JsVal.of_str("1"))
+    req.set_str("env", r_env)
+    var d_env = JsVal.of_object()
+    d_env.set_str("FOO", JsVal.of_str("2"))
+    req.set_str("dshEnv", d_env)
+    var sh_spec = call_1(gp(bash.share(), "resolve"), bash.share(), req)
+
+    var bad_req = JsVal.of_object()
+    bad_req.set_str("command", JsVal.of_str("true"))
+    bad_req.set_str("stdoutMaxBytes", JsVal.of_int(-1))
+    var bad_stdout = cap_resolve_err(bash.share(), bad_req)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("inheritsShell", JsVal.of_bool(js_instanceof(bash.share(), js_shell_executor_ctor())))
+    f2.set_str("inheritsSelf", JsVal.of_bool(js_instanceof(bash, js_local_bash_ctor())))
+    f2.set_str("workdir", gp(sh_spec.share(), "workdir"))
+    f2.set_str("timeoutMs", gp(sh_spec.share(), "timeoutMs"))
+    f2.set_str("onExpiry", gp(sh_spec.share(), "onExpiry"))
+    f2.set_str("stdoutMaxBytes", gp(sh_spec, "stdoutMaxBytes"))
+    f2.set_str("badStdout", bad_stdout)
+    emit_trace(cid, 2, cid, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_2() void {
+    var cid = "case_2_execute_spawn_merge_and_kill"
+    var out_c = JsVal.of_object()
+    out_c.set_str("text", JsVal.of_str("out1"))
+    out_c.set_str("lossy", JsVal.of_bool(false))
+    out_c.set_str("spillPath", JsVal.of_str("/tmp/o"))
+    var out_arr = JsVal.of_array()
+    out_arr.arr_push(out_c)
+    var err_c = JsVal.of_object()
+    err_c.set_str("text", JsVal.of_str("err1"))
+    err_c.set_str("lossy", JsVal.of_bool(true))
+    var err_arr = JsVal.of_array()
+    err_arr.arr_push(err_c)
+
+    var dfr = promise_with_resolvers()
+    var sub_st = JsVal.of_object()
+    sub_st.set_str("outReader", make_reader(out_arr))
+    sub_st.set_str("errReader", make_reader(err_arr))
+    sub_st.set_str("donePromise", gp(dfr.share(), "promise"))
+    sub_st.set_str("terminated", JsVal.of_int(0))
+    var sub = JsVal.of_object()
+    sub.set_str("spawn", mk_cb("sub_spawn_ok", sub_st.share()))
+
+    var ctx = Context.new()
+    var refl = gp(ctx.js_val.share(), "reflect")
+    var _pr = call_3(gp(refl.share(), "provide"), refl, JsVal.of_str("subprocess"), sub, JsVal.of_undefined())
+    var bash = LocalBashExecutor.create(ctx, make_cfg(JsVal.of_str("/ws"), JsVal.of_int(5000), JsVal.of_int(10000), JsVal.of_int(4096), JsVal.of_int(65536), JsVal.of_int(200))).js_val
+
+    var req = JsVal.of_object()
+    req.set_str("command", JsVal.of_str("echo ok"))
+    var r_env = JsVal.of_object()
+    r_env.set_str("NO_COLOR", JsVal.of_str("0"))
+    r_env.set_str("A", JsVal.of_str("1"))
+    req.set_str("env", r_env)
+    var d_env = JsVal.of_object()
+    d_env.set_str("A", JsVal.of_str("2"))
+    req.set_str("dshEnv", d_env)
+    req.set_str("onExpiry", JsVal.of_str("none"))
+    var sh_spec = call_1(gp(bash.share(), "resolve"), bash.share(), req)
+    var proc = gp(await_box(call_1(gp(bash.share(), "execute"), bash, sh_spec)), "val")
+    var first_read = call_0(gp(proc.share(), "readOutput"), proc.share())
+    var k1 = call_0(gp(proc.share(), "kill"), proc.share())
+    var k2 = call_0(gp(proc.share(), "kill"), proc.share())
+
+    var outcome = JsVal.of_object()
+    outcome.set_str("exitCode", JsVal.of_null())
+    outcome.set_str("signal", JsVal.of_str("SIGTERM"))
+    var _rd = call_1(gp(dfr, "resolve"), JsVal.of_undefined(), outcome)
+    var _ad = await_box(gp(proc.share(), "done"))
+    var res = gp(await_box(call_0(gp(proc.share(), "result"), proc.share())), "val")
+
+    var last_sp = gp(sub_st.share(), "lastSpec")
+    var sp_val = gp(first_read.share(), "stdoutSpillPath")
+    if sp_val.tag() == TAG_UNDEF {
+        sp_val = JsVal.of_null()
+    }
+    var f1 = JsVal.of_object()
+    f1.set_str("argv", gp(last_sp.share(), "argv"))
+    f1.set_str("env", gp(last_sp.share(), "env"))
+    f1.set_str("graceMs", gp(last_sp, "graceMs"))
+    f1.set_str("delta", gp(first_read.share(), "delta"))
+    f1.set_str("lossy", gp(first_read, "lossy"))
+    f1.set_str("stdoutSpillPath", sp_val)
+    f1.set_str("killedFirst", k1)
+    f1.set_str("killedSecond", k2)
+    f1.set_str("terminated", gp(sub_st, "terminated"))
+    emit_trace(cid, 1, cid, f1)
+
+    var f2 = JsVal.of_object()
+    f2.set_str("status", gp(proc, "status"))
+    f2.set_str("exitCode", gp(res.share(), "exitCode"))
+    f2.set_str("signal", gp(res.share(), "signal"))
+    f2.set_str("timedOut", gp(res.share(), "timedOut"))
+    f2.set_str("aborted", gp(res.share(), "aborted"))
+    f2.set_str("stdoutText", gp(gp(res.share(), "stdout"), "text"))
+    f2.set_str("stderrTruncated", gp(gp(res, "stderr"), "truncated"))
+    emit_trace(cid, 2, cid, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn case_3() void {
+    var cid = "case_3_provider_failure_and_abort"
+    var sub = JsVal.of_object()
+    sub.set_str("spawn", mk_cb("sub_spawn_throw", JsVal.of_undefined()))
+    var ctx = Context.new()
+    var refl = gp(ctx.js_val.share(), "reflect")
+    var _pr = call_3(gp(refl.share(), "provide"), refl, JsVal.of_str("subprocess"), sub, JsVal.of_undefined())
+    var bash = LocalBashExecutor.create(ctx, make_cfg(JsVal.of_str("/ws"), JsVal.of_int(5000), JsVal.of_int(10000), JsVal.of_int(4096), JsVal.of_int(65536), JsVal.of_int(200))).js_val
+
+    var req = JsVal.of_object()
+    req.set_str("command", JsVal.of_str("bad"))
+    req.set_str("onExpiry", JsVal.of_str("none"))
+    var proc = gp(await_box(call_1(gp(bash.share(), "execute"), bash, call_1(gp(bash.share(), "resolve"), bash.share(), req))), "val")
+    var _ad = await_box(gp(proc.share(), "done"))
+    var obs_err = gp(gp(proc.share(), "observed"), "stderr")
+    var obs = call_1(gp(obs_err.share(), "readFrom"), obs_err, JsVal.of_int(0))
+    var r1 = call_0(gp(proc.share(), "readOutput"), proc.share())
+    var r2 = call_0(gp(proc.share(), "readOutput"), proc.share())
+    var rbox = await_box(call_0(gp(proc.share(), "result"), proc.share()))
+    var rej_msg = gp(gp(rbox, "reason"), "message")
+
+    var f1 = JsVal.of_object()
+    f1.set_str("status", gp(proc, "status"))
+    f1.set_str("obsText", gp(obs.share(), "text"))
+    f1.set_str("obsNextOffset", gp(obs, "nextOffset"))
+    f1.set_str("r1Delta", gp(r1, "delta"))
+    f1.set_str("r2Delta", gp(r2, "delta"))
+    f1.set_str("rejMsg", rej_msg)
+    emit_trace(cid, 1, cid, f1)
+
+    var dfr2 = promise_with_resolvers()
+    var sub_st2 = JsVal.of_object()
+    sub_st2.set_str("outReader", make_reader(JsVal.of_array()))
+    sub_st2.set_str("errReader", make_reader(JsVal.of_array()))
+    sub_st2.set_str("donePromise", gp(dfr2.share(), "promise"))
+    sub_st2.set_str("terminated", JsVal.of_int(0))
+    var sub2 = JsVal.of_object()
+    sub2.set_str("spawn", mk_cb("sub_spawn_ok", sub_st2))
+    var ctx2 = Context.new()
+    var refl2 = gp(ctx2.js_val.share(), "reflect")
+    var _pr2 = call_3(gp(refl2.share(), "provide"), refl2, JsVal.of_str("subprocess"), sub2, JsVal.of_undefined())
+    var bash2 = LocalBashExecutor.create(ctx2, make_cfg(JsVal.of_str("/ws"), JsVal.of_int(5000), JsVal.of_int(10000), JsVal.of_int(4096), JsVal.of_int(65536), JsVal.of_int(200))).js_val
+    var ac = create_abort_controller()
+    var req2 = JsVal.of_object()
+    req2.set_str("command", JsVal.of_str("sleep 30"))
+    req2.set_str("onExpiry", JsVal.of_str("none"))
+    req2.set_str("signal", gp(ac.share(), "signal"))
+    var ex = gp(await_box(call_1(gp(bash2.share(), "execute"), bash2, call_1(gp(bash2.share(), "resolve"), bash2.share(), req2))), "val")
+    var _ab = call_0(gp(ac.share(), "abort"), ac)
+    var out2 = JsVal.of_object()
+    out2.set_str("exitCode", JsVal.of_null())
+    out2.set_str("signal", JsVal.of_str("SIGTERM"))
+    var _r2 = call_1(gp(dfr2, "resolve"), JsVal.of_undefined(), out2)
+    var _ad2 = await_box(gp(ex.share(), "done"))
+    var res2 = gp(await_box(call_0(gp(ex.share(), "result"), ex.share())), "val")
+
+    var f2 = JsVal.of_object()
+    f2.set_str("status", gp(ex, "status"))
+    f2.set_str("timedOut", gp(res2.share(), "timedOut"))
+    f2.set_str("aborted", gp(res2, "aborted"))
+    emit_trace(cid, 2, cid, f2)
+    print("CASE_PASS|" + cid)
+}
+
+fn main() {
+    case_1()
+    case_2()
+    case_3()
+    print("ALL_SPEC_PASS|3")
+}

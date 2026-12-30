@@ -1,0 +1,895 @@
+// Pure Auto `@deepseek-ai/dsh-bash-local` mirrored from
+// `packages/shell/bash-local/src/index.ts`
+// (blob 373c73976035daa5327fd60093607a7db11117ff) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.Service
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.promise_with_resolvers
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_plain_error
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+use dsh_shell.index.ShellExecutor
+use dsh_shell.index.js_shell_executor_ctor
+use dsh_timeout.index.MAX_TIMER_DELAY_MS
+use dsh_timeout.index.clamp_timeout
+use dsh_timeout.index.create_abort_controller
+use dsh_timeout.index.deadline
+use dsh_timeout.index.sym_dispose
+use dsh_timeout.index.timeout_of
+
+// Exact tag constants from `vendor/cosmokit/src/misc.at`.
+const TAG_UNDEF int = 0
+const TAG_NULL int = 1
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const TAG_NEG_ZERO int = 11
+const TAG_FLOAT int = 13
+
+const FN_REGULAR int = 0
+const DEFAULT_TIMEOUT_MS int = 120000
+const DEFAULT_MAX_TIMEOUT_MS int = 600000
+const DEFAULT_MAX_OUTPUT_BYTES int = 64000
+const DEFAULT_GRACE_MS int = 3000
+const DEFAULT_MAX_SPILL_BYTES int = 67108864
+
+/// Validated plugin configuration type marker (`Config`).
+pub type Config {
+    pub raw JsVal
+}
+
+/// Model-friendly environment overrides (`ENV_OVERRIDES`).
+pub fn env_overrides() JsVal {
+    var out = JsVal.of_object()
+    out.set_str("NO_COLOR", JsVal.of_str("1"))
+    out.set_str("TERM", JsVal.of_str("dumb"))
+    out.set_str("PAGER", JsVal.of_str("cat"))
+    out.set_str("GIT_PAGER", JsVal.of_str("cat"))
+    return out
+}
+
+/// Required Cordis services (`LocalBashExecutor.inject`).
+pub fn inject_services() JsVal {
+    var out = JsVal.of_array()
+    out.arr_push(JsVal.of_str("subprocess"))
+    return out
+}
+
+/// Runtime configuration schema (`LocalBashExecutor.Config`).
+pub fn config_schema() JsVal {
+    var dict = JsVal.of_object()
+    dict.set_str("cwd", schema_string().volatile().raw)
+    dict.set_str("timeoutMs", schema_number().default_val(JsVal.of_int(DEFAULT_TIMEOUT_MS)).volatile().raw)
+    dict.set_str("maxTimeoutMs", schema_number().default_val(JsVal.of_int(DEFAULT_MAX_TIMEOUT_MS)).volatile().raw)
+    dict.set_str("maxOutputBytes", schema_number().default_val(JsVal.of_int(DEFAULT_MAX_OUTPUT_BYTES)).volatile().raw)
+    dict.set_str("maxSpillBytes", schema_number().default_val(JsVal.of_int(DEFAULT_MAX_SPILL_BYTES)).volatile().raw)
+    dict.set_str("graceMs", schema_number().default_val(JsVal.of_int(DEFAULT_GRACE_MS)).volatile().raw)
+    return schema_object(dict).raw
+}
+
+var _lbe_ctor_box List<JsVal> = List<JsVal>.new()
+
+fn lbe_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn lbe_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn lbe_call_0(func JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(func, this_arg, List<JsVal>.new())
+}
+
+fn lbe_call_1(func JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn lbe_call_2(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn lbe_call_3(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn lbe_call_4(func JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(func, this_arg, a)
+}
+
+fn lbe_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), LbeCb { op: op, st: st })
+}
+
+fn lbe_is_num(v JsVal) bool {
+    var t = v.tag()
+    return t == TAG_INT || t == TAG_FLOAT
+}
+
+fn lbe_is_pos_finite(v JsVal) bool {
+    if v.tag() == TAG_NEG_ZERO {
+        return false
+    }
+    if !lbe_is_num(v.share()) {
+        return false
+    }
+    var n = v.as_f64()
+    if n != n {
+        return false
+    }
+    var zero_f f64 = 0.0d
+    if n <= zero_f {
+        return false
+    }
+    if (n - n) != zero_f {
+        return false
+    }
+    return true
+}
+
+fn lbe_assert_pos_finite(field Str, value JsVal) void {
+    if !lbe_is_pos_finite(value) {
+        throw_plain_error("Error", "bash-local: " + field + " must be a positive finite number")
+    }
+}
+
+fn lbe_vol_get(cfg JsVal, key Str) JsVal {
+    var v = lbe_gp(cfg, key)
+    var gf = lbe_gp(v.share(), "get")
+    if gf.tag() == TAG_FUNC {
+        return lbe_call_0(gf, v)
+    }
+    return v
+}
+
+fn lbe_ends_with_nl_safe(s Str) bool {
+    var n = s.len()
+    if n == 0 {
+        return false
+    }
+    return s.char_at(n - 1).to_codepoint() == 0x0A
+}
+
+fn lbe_copy_own(dst JsVal, src JsVal) void {
+    if is_nullable(src.share()) || src.tag() == TAG_UNDEF {
+        return
+    }
+    var keys = src.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        dst.set_str(k.clone(), lbe_gp(src.share(), k))
+        i = i + 1
+    }
+}
+
+fn lbe_final_output(reader JsVal) JsVal {
+    var rd = lbe_call_1(lbe_gp(reader.share(), "readFrom"), reader, JsVal.of_int(0))
+    var out = JsVal.of_object()
+    out.set_str("text", lbe_gp(rd.share(), "text"))
+    out.set_str("truncated", lbe_gp(rd.share(), "lossy"))
+    var sp = lbe_gp(rd, "spillPath")
+    if sp.tag() != TAG_UNDEF {
+        out.set_str("spillPath", sp)
+    }
+    return out
+}
+
+fn lbe_cp_utf8_len(cp int) int {
+    if cp <= 0x7F {
+        return 1
+    }
+    if cp <= 0x7FF {
+        return 2
+    }
+    if cp <= 0xFFFF {
+        return 3
+    }
+    return 4
+}
+
+fn lbe_utf8_byte_len(s Str) int {
+    var nchars = s.len()
+    var total = 0
+    var i = 0
+    while i < nchars {
+        total = total + lbe_cp_utf8_len(s.char_at(i).to_codepoint())
+        i = i + 1
+    }
+    return total
+}
+
+fn lbe_slice_utf8_bytes(note Str, from_byte int) Str {
+    if from_byte <= 0 {
+        return note
+    }
+    var nchars = note.len()
+    var byte_pos = 0
+    var i = 0
+    while i < nchars {
+        var cp = note.char_at(i).to_codepoint()
+        var step = lbe_cp_utf8_len(cp)
+        if byte_pos == from_byte {
+            return note.slice(i, nchars).to(Str)
+        }
+        if byte_pos < from_byte && from_byte < byte_pos + step {
+            var rem = byte_pos + step - from_byte
+            var prefix = ""
+            var r = 0
+            while r < rem {
+                prefix = prefix + char.from_codepoint(0xFFFD).to(Str)
+                r = r + 1
+            }
+            return prefix + note.slice(i + 1, nchars).to(Str)
+        }
+        byte_pos = byte_pos + step
+        i = i + 1
+    }
+    return ""
+}
+
+fn lbe_err_detail(err JsVal) Str {
+    var detail = "unprintable provider failure"
+    try {
+        if err.tag() == TAG_STR {
+            detail = err.as_str()
+        } else {
+            var msg = lbe_gp(err.share(), "message")
+            if msg.tag() == TAG_STR {
+                var nm = lbe_gp(err, "name")
+                if nm.tag() == TAG_STR && nm.as_str().len() > 0 {
+                    detail = nm.as_str() + ": " + msg.as_str()
+                } else {
+                    detail = msg.as_str()
+                }
+            } else {
+                var ts = lbe_gp(err.share(), "toString")
+                if ts.tag() == TAG_FUNC {
+                    var res = lbe_call_0(ts, err)
+                    if res.tag() == TAG_STR {
+                        detail = res.as_str()
+                    }
+                }
+            }
+        }
+    } catch _e {
+        detail = "unprintable provider failure"
+    }
+    return detail
+}
+
+/// Reject a resolved config section this executor could not run with (`assertServiceableBashConfig`).
+pub fn assert_serviceable_bash_config(config JsVal) void {
+    lbe_assert_pos_finite("timeoutMs", lbe_vol_get(config.share(), "timeoutMs"))
+    lbe_assert_pos_finite("maxTimeoutMs", lbe_vol_get(config.share(), "maxTimeoutMs"))
+    lbe_assert_pos_finite("maxOutputBytes", lbe_vol_get(config.share(), "maxOutputBytes"))
+    lbe_assert_pos_finite("maxSpillBytes", lbe_vol_get(config.share(), "maxSpillBytes"))
+    var grace = lbe_vol_get(config, "graceMs")
+    lbe_assert_pos_finite("graceMs", grace.share())
+    if grace.as_f64() > MAX_TIMER_DELAY_MS.to(f64) {
+        throw_plain_error("Error", "bash-local: graceMs must be no greater than " + MAX_TIMER_DELAY_MS.to(Str))
+    }
+}
+
+fn lbe_resolve_spec(self_obj JsVal, request JsVal) JsVal {
+    var cfg = lbe_gp(self_obj, "config")
+    assert_serviceable_bash_config(cfg.share())
+    var timeout_ms = clamp_timeout(
+        lbe_gp(request.share(), "timeoutMs"),
+        lbe_vol_get(cfg.share(), "timeoutMs"),
+        lbe_vol_get(cfg.share(), "maxTimeoutMs"),
+        JsVal.of_str("bash-local: request.timeoutMs"),
+    )
+    var stdout_max = lbe_gp(request.share(), "stdoutMaxBytes")
+    if stdout_max.tag() == TAG_UNDEF {
+        stdout_max = lbe_vol_get(cfg.share(), "maxOutputBytes")
+    }
+    lbe_assert_pos_finite("request.stdoutMaxBytes", stdout_max.share())
+
+    var workdir = lbe_gp(request.share(), "workdir")
+    if workdir.tag() == TAG_UNDEF {
+        workdir = lbe_vol_get(cfg, "cwd")
+    }
+    if workdir.tag() == TAG_UNDEF {
+        workdir = JsVal.of_str(".")
+    }
+    var on_exp = lbe_gp(request.share(), "onExpiry")
+    if on_exp.tag() == TAG_UNDEF {
+        on_exp = JsVal.of_str("kill")
+    }
+
+    var out = JsVal.of_object()
+    out.set_str("command", lbe_gp(request.share(), "command"))
+    out.set_str("workdir", workdir)
+    out.set_str("timeoutMs", timeout_ms)
+    out.set_str("onExpiry", on_exp)
+    out.set_str("stdoutMaxBytes", stdout_max)
+    var sig = lbe_gp(request.share(), "signal")
+    if sig.tag() != TAG_UNDEF && sig.tag() != TAG_NULL {
+        out.set_str("signal", sig)
+    }
+    var stdin_v = lbe_gp(request.share(), "stdin")
+    if stdin_v.tag() != TAG_UNDEF {
+        out.set_str("stdin", stdin_v)
+    }
+    var env_v = lbe_gp(request.share(), "env")
+    if env_v.tag() != TAG_UNDEF {
+        out.set_str("env", env_v)
+    }
+    var dsh_env_v = lbe_gp(request.share(), "dshEnv")
+    if dsh_env_v.tag() != TAG_UNDEF {
+        out.set_str("dshEnv", dsh_env_v)
+    }
+    out.set_str("sandboxPolicy", lbe_gp(request, "sandboxPolicy"))
+    return out
+}
+
+fn lbe_make_spawn_spec(self_obj JsVal, sh_spec JsVal, stdout_max JsVal, signal JsVal, argv JsVal) JsVal {
+    var cfg = lbe_gp(self_obj, "config")
+    var spill_max = lbe_vol_get(cfg.share(), "maxSpillBytes")
+    var err_max = lbe_vol_get(cfg.share(), "maxOutputBytes")
+    var grace = lbe_vol_get(cfg, "graceMs")
+
+    var out_spill = JsVal.of_object()
+    out_spill.set_str("maxBytes", spill_max.share())
+    var out_col = JsVal.of_object()
+    out_col.set_str("maxBytes", stdout_max)
+    out_col.set_str("spill", out_spill)
+    var err_spill = JsVal.of_object()
+    err_spill.set_str("maxBytes", spill_max)
+    var err_col = JsVal.of_object()
+    err_col.set_str("maxBytes", err_max)
+    err_col.set_str("spill", err_spill)
+
+    var stdin_v = lbe_gp(sh_spec.share(), "stdin")
+    var stdin_d = JsVal.of_str("ignore")
+    if stdin_v.tag() != TAG_UNDEF {
+        stdin_d = JsVal.of_object()
+        stdin_d.set_str("data", stdin_v)
+    }
+    var stdio = JsVal.of_object()
+    stdio.set_str("stdin", stdin_d)
+    stdio.set_str("stdout", out_col)
+    stdio.set_str("stderr", err_col)
+
+    var env = env_overrides()
+    lbe_copy_own(env.share(), lbe_gp(sh_spec.share(), "env"))
+    lbe_copy_own(env.share(), lbe_gp(sh_spec.share(), "dshEnv"))
+
+    var argv_copy = JsVal.of_array()
+    var ai = 0
+    while ai < argv.arr_len() {
+        argv_copy.arr_push(argv.arr_get(ai))
+        ai = ai + 1
+    }
+
+    var sp = JsVal.of_object()
+    sp.set_str("argv", argv_copy)
+    sp.set_str("cwd", lbe_gp(sh_spec, "workdir"))
+    sp.set_str("stdio", stdio)
+    sp.set_str("graceMs", grace)
+    sp.set_str("signal", signal)
+    sp.set_str("env", env)
+    return sp
+}
+
+fn lbe_classify(on_expiry Str, spawn_signal JsVal, orig_signal JsVal) JsVal {
+    var timed_out = false
+    var aborted = false
+    if on_expiry == "kill" {
+        var r = timeout_of(spawn_signal.share(), JsVal.of_str("BASH_TIMEOUT"))
+        if r.tag() != TAG_UNDEF {
+            timed_out = true
+        }
+        var ab = lbe_gp(spawn_signal, "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() && !timed_out {
+            aborted = true
+        }
+    } else {
+        var ab2 = lbe_gp(orig_signal, "aborted")
+        if ab2.tag() == TAG_BOOL && ab2.as_bool() {
+            aborted = true
+        }
+    }
+    var out = JsVal.of_object()
+    out.set_str("timedOut", JsVal.of_bool(timed_out))
+    out.set_str("aborted", JsVal.of_bool(aborted))
+    return out
+}
+
+fn lbe_finish_exec(self_obj JsVal, sh_spec JsVal, argv JsVal, prep_timed_out bool, on_started JsVal, on_expiry Str, spawn_signal JsVal, dl JsVal) JsVal {
+    var running = JsVal.of_undefined()
+    var has_running = false
+    var sync_err = JsVal.of_undefined()
+    if !prep_timed_out {
+        var ctx = lbe_gp(self_obj.share(), "ctx")
+        var sub = lbe_gp(ctx, "subprocess")
+        var spawn_spec = lbe_make_spawn_spec(self_obj.share(), sh_spec.share(), lbe_gp(sh_spec.share(), "stdoutMaxBytes"), spawn_signal.share(), argv)
+        try {
+            running = lbe_call_1(lbe_gp(sub.share(), "spawn"), sub, spawn_spec)
+            has_running = true
+        } catch m {
+            sync_err = take_thrown_val(m)
+        }
+    }
+
+    var empty_r = JsVal.of_object()
+    empty_r.set_str("readFrom", lbe_mk_cb("empty_read", JsVal.of_undefined()))
+    var out_r = empty_r.share()
+    var err_r = empty_r
+    if has_running {
+        var col = lbe_gp(running.share(), "collected")
+        var co = lbe_gp(col.share(), "stdout")
+        var ce = lbe_gp(col, "stderr")
+        if co.tag() == TAG_UNDEF || ce.tag() == TAG_UNDEF {
+            throw_plain_error("Error", "bash-local: subprocess implementation dropped a requested collect stream")
+        }
+        out_r = co
+        err_r = ce
+    }
+
+    var spawned = JsVal.of_undefined()
+    if prep_timed_out {
+        var o = JsVal.of_object()
+        o.set_str("exitCode", JsVal.of_null())
+        o.set_str("signal", JsVal.of_null())
+        spawned = promise_resolve(o)
+    } else if has_running {
+        spawned = lbe_gp(running.share(), "done")
+    } else {
+        spawned = promise_reject(sync_err)
+    }
+
+    var state = JsVal.of_object()
+    state.set_str("self", self_obj.share())
+    state.set_str("running", running)
+    state.set_str("hasRunning", JsVal.of_bool(has_running))
+    state.set_str("outR", out_r.share())
+    state.set_str("errR", err_r.share())
+    state.set_str("stdoutOff", JsVal.of_int(0))
+    state.set_str("stderrOff", JsVal.of_int(0))
+    state.set_str("hasPF", JsVal.of_bool(false))
+    state.set_str("pfReported", JsVal.of_bool(false))
+    state.set_str("onExpiry", JsVal.of_str(on_expiry))
+    state.set_str("spawnSignal", spawn_signal)
+    state.set_str("origSignal", lbe_gp(sh_spec.share(), "signal"))
+    state.set_str("timeoutMs", lbe_gp(sh_spec, "timeoutMs"))
+    state.set_str("dl", dl)
+
+    var obs_stderr = JsVal.of_object()
+    obs_stderr.set_str("readFrom", lbe_mk_cb("obs_stderr_read", state.share()))
+    var observed = JsVal.of_object()
+    observed.set_str("stdout", out_r)
+    observed.set_str("stderr", obs_stderr)
+
+    var proc = JsVal.of_object()
+    proc.set_str("status", JsVal.of_str("running"))
+    proc.set_str("exitCode", JsVal.of_null())
+    proc.set_str("signal", JsVal.of_null())
+    proc.set_str("observed", observed)
+    state.set_str("proc", proc.share())
+
+    var done_p = promise_then(spawned, lbe_mk_cb("on_spawn_ok", state.share()), lbe_mk_cb("on_spawn_err", state.share()))
+    proc.set_str("done", done_p)
+    proc.set_str("readOutput", lbe_mk_cb("proc_read_output", state.share()))
+    proc.set_str("kill", lbe_mk_cb("proc_kill", state.share()))
+    proc.set_str("result", lbe_mk_cb("proc_result", state))
+
+    if !prep_timed_out && on_started.tag() == TAG_FUNC {
+        var _os = lbe_call_1(on_started, JsVal.of_undefined(), proc.share())
+    }
+    return promise_resolve(proc)
+}
+
+fn lbe_disarm(dl JsVal) void {
+    if dl.tag() == TAG_UNDEF {
+        return
+    }
+    var df = proxy_get(dl.share(), JsKey.sym(sym_dispose()), dl.share())
+    if df.tag() == TAG_FUNC {
+        var _d = lbe_call_0(df, dl)
+    }
+}
+
+fn lbe_cleanup_prep(st JsVal) void {
+    var sig = lbe_gp(st.share(), "sig")
+    var cb = lbe_gp(st, "abortCb")
+    if sig.tag() == TAG_UNDEF || cb.tag() != TAG_FUNC {
+        return
+    }
+    var rem = lbe_gp(sig.share(), "removeEventListener")
+    if rem.tag() == TAG_FUNC {
+        var _r = lbe_call_2(rem, sig, JsVal.of_str("abort"), cb)
+    }
+}
+
+fn lbe_settle_prep_err(st JsVal, err JsVal) JsVal {
+    if lbe_gp(st.share(), "settled").as_bool() {
+        return JsVal.of_undefined()
+    }
+    st.set_str("settled", JsVal.of_bool(true))
+    lbe_cleanup_prep(st.share())
+    var s_sig = lbe_gp(st.share(), "spawnSignal")
+    var on_exp = lbe_gp(st.share(), "onExpiry").as_str()
+    var sh_spec = lbe_gp(st.share(), "spec")
+    var cls = lbe_classify(on_exp.clone(), s_sig.share(), lbe_gp(sh_spec.share(), "signal"))
+    if lbe_gp(cls, "timedOut").as_bool() {
+        var res_p = lbe_finish_exec(lbe_gp(st.share(), "self"), sh_spec, JsVal.of_array(), true, lbe_gp(st.share(), "onStarted"), on_exp, s_sig, lbe_gp(st.share(), "dl"))
+        var _ok = lbe_call_1(lbe_gp(st, "resolve"), JsVal.of_undefined(), res_p)
+        return JsVal.of_undefined()
+    }
+    lbe_disarm(lbe_gp(st.share(), "dl"))
+    var _rj = lbe_call_1(lbe_gp(st, "reject"), JsVal.of_undefined(), err)
+    return JsVal.of_undefined()
+}
+
+fn lbe_dispatch(op Str, st JsVal, this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "svc_ctor" {
+        var ctx_js = lbe_arg(args, 0)
+        var config = lbe_arg(args, 1)
+        var refl = lbe_gp(ctx_js.share(), "reflect")
+        var rid = lbe_gp(refl, "_root_id").as_int()
+        var ctx_wrap = Context { js_val: ctx_js, root_id: rid }
+        return LocalBashExecutor.create(ctx_wrap, config).js_val
+    }
+    if op == "resolve" {
+        return lbe_resolve_spec(this_arg, lbe_arg(args, 0))
+    }
+    if op == "on_process_done" {
+        return JsVal.of_undefined()
+    }
+    if op == "execute" {
+        var sh_spec = lbe_arg(args, 0)
+        var argv = JsVal.of_array()
+        argv.arr_push(JsVal.of_str("bash"))
+        argv.arr_push(JsVal.of_str("-c"))
+        argv.arr_push(lbe_gp(sh_spec.share(), "command"))
+        return lbe_call_2(lbe_gp(this_arg.share(), "executeArgv"), this_arg, sh_spec, argv)
+    }
+    if op == "execute_argv" {
+        var sh_spec = lbe_arg(args, 0)
+        var argv_or_prep = lbe_arg(args, 1)
+        var on_started = lbe_arg(args, 2)
+        var on_expiry = lbe_gp(sh_spec.share(), "onExpiry").as_str()
+        var spawn_sig = lbe_gp(sh_spec.share(), "signal")
+        var dl = JsVal.of_undefined()
+        if on_expiry == "kill" {
+            dl = deadline(spawn_sig, lbe_gp(sh_spec.share(), "timeoutMs"), "BASH_TIMEOUT")
+            spawn_sig = lbe_gp(dl.share(), "signal")
+        }
+        if argv_or_prep.tag() == TAG_FUNC {
+            var sig = spawn_sig.share()
+            if sig.tag() == TAG_UNDEF {
+                var ac = create_abort_controller()
+                sig = lbe_gp(ac, "signal")
+            }
+            var dfr = promise_with_resolvers()
+            var pst = JsVal.of_object()
+            pst.set_str("self", this_arg)
+            pst.set_str("spec", sh_spec)
+            pst.set_str("onStarted", on_started)
+            pst.set_str("onExpiry", JsVal.of_str(on_expiry))
+            pst.set_str("spawnSignal", spawn_sig)
+            pst.set_str("dl", dl)
+            pst.set_str("sig", sig.share())
+            pst.set_str("settled", JsVal.of_bool(false))
+            pst.set_str("resolve", lbe_gp(dfr.share(), "resolve"))
+            pst.set_str("reject", lbe_gp(dfr.share(), "reject"))
+            pst.set_str("abortCb", JsVal.of_undefined())
+
+            var ab = lbe_gp(sig.share(), "aborted")
+            if ab.tag() == TAG_BOOL && ab.as_bool() {
+                var _se0 = lbe_settle_prep_err(pst, lbe_gp(sig, "reason"))
+                return lbe_gp(dfr, "promise")
+            }
+
+            var abort_cb = lbe_mk_cb("prep_abort", pst.share())
+            pst.set_str("abortCb", abort_cb.share())
+            var add_ev = lbe_gp(sig.share(), "addEventListener")
+            if add_ev.tag() == TAG_FUNC {
+                var opts = JsVal.of_object()
+                opts.set_str("once", JsVal.of_bool(true))
+                var _ae = lbe_call_3(add_ev, sig.share(), JsVal.of_str("abort"), abort_cb, opts)
+            }
+
+            var prep_p = JsVal.of_undefined()
+            var prep_err = JsVal.of_undefined()
+            var prep_threw = false
+            try {
+                prep_p = lbe_call_1(argv_or_prep, JsVal.of_undefined(), sig)
+            } catch m {
+                prep_err = take_thrown_val(m)
+                prep_threw = true
+            }
+            if prep_threw {
+                var _se1 = lbe_settle_prep_err(pst, prep_err)
+                return lbe_gp(dfr, "promise")
+            }
+            var _pt = promise_then(prep_p, lbe_mk_cb("prep_ok", pst.share()), lbe_mk_cb("prep_err", pst))
+            return lbe_gp(dfr, "promise")
+        }
+        return lbe_finish_exec(this_arg, sh_spec, argv_or_prep, false, on_started, on_expiry, spawn_sig, dl)
+    }
+    if op == "prep_abort" {
+        var sig = lbe_gp(st.share(), "sig")
+        return lbe_settle_prep_err(st, lbe_gp(sig, "reason"))
+    }
+    if op == "prep_ok" {
+        if lbe_gp(st.share(), "settled").as_bool() {
+            return JsVal.of_undefined()
+        }
+        st.set_str("settled", JsVal.of_bool(true))
+        lbe_cleanup_prep(st.share())
+        var argv = lbe_arg(args, 0)
+        var s_sig = lbe_gp(st.share(), "spawnSignal")
+        var sig = lbe_gp(st.share(), "sig")
+        var on_exp = lbe_gp(st.share(), "onExpiry").as_str()
+        var sh_spec = lbe_gp(st.share(), "spec")
+        var ab = lbe_gp(sig.share(), "aborted")
+        if ab.tag() == TAG_BOOL && ab.as_bool() {
+            var cls = lbe_classify(on_exp.clone(), s_sig.share(), lbe_gp(sh_spec.share(), "signal"))
+            if lbe_gp(cls, "timedOut").as_bool() {
+                var res_t = lbe_finish_exec(lbe_gp(st.share(), "self"), sh_spec, JsVal.of_array(), true, lbe_gp(st.share(), "onStarted"), on_exp, s_sig, lbe_gp(st.share(), "dl"))
+                var _okt = lbe_call_1(lbe_gp(st, "resolve"), JsVal.of_undefined(), res_t)
+                return JsVal.of_undefined()
+            }
+            lbe_disarm(lbe_gp(st.share(), "dl"))
+            var _rja = lbe_call_1(lbe_gp(st, "reject"), JsVal.of_undefined(), lbe_gp(sig, "reason"))
+            return JsVal.of_undefined()
+        }
+        var res_ok = lbe_finish_exec(lbe_gp(st.share(), "self"), sh_spec, argv, false, lbe_gp(st.share(), "onStarted"), on_exp, s_sig, lbe_gp(st.share(), "dl"))
+        var _okv = lbe_call_1(lbe_gp(st, "resolve"), JsVal.of_undefined(), res_ok)
+        return JsVal.of_undefined()
+    }
+    if op == "prep_err" {
+        return lbe_settle_prep_err(st, lbe_arg(args, 0))
+    }
+    if op == "empty_read" {
+        var o = JsVal.of_object()
+        o.set_str("text", JsVal.of_str(""))
+        o.set_str("lossy", JsVal.of_bool(false))
+        o.set_str("nextOffset", JsVal.of_int(0))
+        return o
+    }
+    if op == "obs_stderr_read" {
+        var from_b = 0
+        var fb_v = lbe_arg(args, 0)
+        if fb_v.tag() == TAG_INT {
+            from_b = fb_v.as_int()
+        }
+        if !(lbe_gp(st.share(), "hasPF").as_bool()) {
+            var er = lbe_gp(st, "errR")
+            return lbe_call_1(lbe_gp(er.share(), "readFrom"), er, JsVal.of_int(from_b))
+        }
+        var note = lbe_gp(st, "pfNote").as_str()
+        var blen = lbe_utf8_byte_len(note.clone())
+        var o = JsVal.of_object()
+        o.set_str("text", JsVal.of_str(lbe_slice_utf8_bytes(note, from_b)))
+        o.set_str("nextOffset", JsVal.of_int(blen))
+        o.set_str("lossy", JsVal.of_bool(false))
+        return o
+    }
+    if op == "on_spawn_ok" {
+        var outcome = lbe_arg(args, 0)
+        var proc = lbe_gp(st.share(), "proc")
+        var s_sig = lbe_gp(st.share(), "spawnSignal")
+        var o_sig = lbe_gp(outcome.share(), "signal")
+        if lbe_gp(proc.share(), "status").as_str() == "running" {
+            var ab = lbe_gp(s_sig, "aborted")
+            var is_ab = ab.tag() == TAG_BOOL && ab.as_bool()
+            if is_ab || o_sig.tag() != TAG_NULL {
+                proc.set_str("status", JsVal.of_str("killed"))
+            } else {
+                proc.set_str("status", JsVal.of_str("completed"))
+            }
+        }
+        proc.set_str("exitCode", lbe_gp(outcome, "exitCode"))
+        proc.set_str("signal", o_sig)
+        var er = lbe_gp(st.share(), "errR")
+        var et = lbe_gp(lbe_call_1(lbe_gp(er.share(), "readFrom"), er, JsVal.of_int(0)), "text")
+        var self_obj = lbe_gp(st.share(), "self")
+        var _opd = lbe_call_3(lbe_gp(self_obj.share(), "onProcessDone"), self_obj, proc, et, JsVal.of_bool(false))
+        lbe_disarm(lbe_gp(st, "dl"))
+        return JsVal.of_undefined()
+    }
+    if op == "on_spawn_err" {
+        var err = lbe_arg(args, 0)
+        var proc = lbe_gp(st.share(), "proc")
+        var has_r = lbe_gp(st.share(), "hasRunning").as_bool()
+        var s_sig = lbe_gp(st.share(), "spawnSignal")
+        var ab = lbe_gp(s_sig, "aborted")
+        var is_ab = ab.tag() == TAG_BOOL && ab.as_bool()
+        var self_obj = lbe_gp(st.share(), "self")
+        if has_r && (lbe_gp(proc.share(), "status").as_str() == "killed" || is_ab) {
+            proc.set_str("status", JsVal.of_str("killed"))
+            var er = lbe_gp(st.share(), "errR")
+            var et = lbe_gp(lbe_call_1(lbe_gp(er.share(), "readFrom"), er, JsVal.of_int(0)), "text")
+            var _opd = lbe_call_3(lbe_gp(self_obj.share(), "onProcessDone"), self_obj, proc, et, JsVal.of_bool(false))
+            lbe_disarm(lbe_gp(st, "dl"))
+            return JsVal.of_undefined()
+        }
+        proc.set_str("status", JsVal.of_str("killed"))
+        var note = "subprocess failed before reporting an outcome: " + lbe_err_detail(err.share())
+        st.set_str("hasPF", JsVal.of_bool(true))
+        st.set_str("pfErr", err.share())
+        st.set_str("pfNote", JsVal.of_str(note.clone()))
+        var _opd2 = lbe_call_4(lbe_gp(self_obj.share(), "onProcessDone"), self_obj, proc, JsVal.of_str(note), JsVal.of_bool(true), err)
+        lbe_disarm(lbe_gp(st, "dl"))
+        return JsVal.of_undefined()
+    }
+    if op == "proc_read_output" {
+        var out_r = lbe_gp(st.share(), "outR")
+        var err_r = lbe_gp(st.share(), "errR")
+        var out_rd = lbe_call_1(lbe_gp(out_r.share(), "readFrom"), out_r, lbe_gp(st.share(), "stdoutOff"))
+        var err_rd = lbe_call_1(lbe_gp(err_r.share(), "readFrom"), err_r, lbe_gp(st.share(), "stderrOff"))
+        st.set_str("stdoutOff", lbe_gp(out_rd.share(), "nextOffset"))
+        st.set_str("stderrOff", lbe_gp(err_rd.share(), "nextOffset"))
+
+        var pf_note = ""
+        if lbe_gp(st.share(), "hasPF").as_bool() && !(lbe_gp(st.share(), "pfReported").as_bool()) {
+            st.set_str("pfReported", JsVal.of_bool(true))
+            pf_note = lbe_gp(st, "pfNote").as_str()
+        }
+        var err_t = lbe_gp(err_rd.share(), "text").as_str()
+        var fail_sep = ""
+        if err_t.len() > 0 && !lbe_ends_with_nl_safe(err_t.clone()) {
+            fail_sep = "\n"
+        }
+        var combined_err = err_t
+        if pf_note.len() > 0 {
+            combined_err = combined_err + fail_sep + pf_note
+        }
+
+        var out_t = lbe_gp(out_rd.share(), "text").as_str()
+        var sep = ""
+        if out_t.len() > 0 && !lbe_ends_with_nl_safe(out_t.clone()) {
+            sep = "\n"
+        }
+        var delta = out_t
+        if combined_err.len() > 0 {
+            delta = delta + sep + "[stderr]\n" + combined_err
+        }
+
+        var out_l = lbe_gp(out_rd.share(), "lossy").as_bool()
+        var err_l = lbe_gp(err_rd.share(), "lossy").as_bool()
+        var res = JsVal.of_object()
+        res.set_str("delta", JsVal.of_str(delta))
+        res.set_str("lossy", JsVal.of_bool(out_l || err_l))
+        var osp = lbe_gp(out_rd, "spillPath")
+        if osp.tag() != TAG_UNDEF {
+            res.set_str("stdoutSpillPath", osp)
+        }
+        var esp = lbe_gp(err_rd, "spillPath")
+        if esp.tag() != TAG_UNDEF {
+            res.set_str("stderrSpillPath", esp)
+        }
+        return res
+    }
+    if op == "proc_kill" {
+        var proc = lbe_gp(st.share(), "proc")
+        if lbe_gp(proc.share(), "status").as_str() != "running" {
+            return JsVal.of_bool(false)
+        }
+        proc.set_str("status", JsVal.of_str("killed"))
+        if lbe_gp(st.share(), "hasRunning").as_bool() {
+            var r = lbe_gp(st, "running")
+            var _t = lbe_call_0(lbe_gp(r.share(), "terminate"), r)
+        }
+        return JsVal.of_bool(true)
+    }
+    if op == "proc_result" {
+        var cached = lbe_gp(st.share(), "resultPromise")
+        if cached.tag() != TAG_UNDEF {
+            return cached
+        }
+        var proc = lbe_gp(st.share(), "proc")
+        var done_p = lbe_gp(proc, "done")
+        var rp = promise_then(done_p, lbe_mk_cb("finish_result", st.share()), JsVal.of_undefined())
+        st.set_str("resultPromise", rp.share())
+        return rp
+    }
+    if op == "finish_result" {
+        if lbe_gp(st.share(), "hasPF").as_bool() {
+            return promise_reject(lbe_gp(st, "pfErr"))
+        }
+        var proc = lbe_gp(st.share(), "proc")
+        var cls = lbe_classify(lbe_gp(st.share(), "onExpiry").as_str(), lbe_gp(st.share(), "spawnSignal"), lbe_gp(st.share(), "origSignal"))
+        var res = JsVal.of_object()
+        res.set_str("exitCode", lbe_gp(proc.share(), "exitCode"))
+        res.set_str("signal", lbe_gp(proc, "signal"))
+        res.set_str("timedOut", lbe_gp(cls.share(), "timedOut"))
+        res.set_str("aborted", lbe_gp(cls, "aborted"))
+        res.set_str("timeoutMs", lbe_gp(st.share(), "timeoutMs"))
+        res.set_str("stdout", lbe_final_output(lbe_gp(st.share(), "outR")))
+        res.set_str("stderr", lbe_final_output(lbe_gp(st, "errR")))
+        return res
+    }
+    return JsVal.of_undefined()
+}
+
+type LbeCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return lbe_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = LbeCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+/// Shared prototype for `LocalBashExecutor` (inherits `ShellExecutor.prototype`).
+pub fn js_local_bash_proto() JsVal {
+    return lbe_gp(js_local_bash_ctor(), "prototype")
+}
+
+/// JS constructor for `LocalBashExecutor`.
+pub fn js_local_bash_ctor() JsVal {
+    if _lbe_ctor_box.len() == 0 {
+        var parent_ctor = js_shell_executor_ctor()
+        var cb JsCallable = LbeCb { op: "svc_ctor", st: JsVal.of_undefined() }
+        var ctor = Service.define_subclass("LocalBashExecutor", parent_ctor, cb)
+        var p = lbe_gp(ctor.share(), "prototype")
+        p.set_str("resolve", lbe_mk_cb("resolve", JsVal.of_undefined()))
+        p.set_str("execute", lbe_mk_cb("execute", JsVal.of_undefined()))
+        p.set_str("executeArgv", lbe_mk_cb("execute_argv", JsVal.of_undefined()))
+        p.set_str("onProcessDone", lbe_mk_cb("on_process_done", JsVal.of_undefined()))
+        ctor.set_str("inject", inject_services())
+        ctor.set_str("Config", config_schema())
+        _lbe_ctor_box.push(ctor.move)
+    }
+    return _lbe_ctor_box.get(0).share()
+}
+
+/// Local bash executor over `ctx.subprocess` (`LocalBashExecutor`).
+pub type LocalBashExecutor {
+    pub js_val JsVal
+
+    static fn create(ctx Context, config JsVal) LocalBashExecutor {
+        var base = ShellExecutor.construct_base(ctx).js_val
+        base.set_proto(js_local_bash_proto())
+        base.set_str("config", config)
+        return LocalBashExecutor { js_val: base }
+    }
+
+    static fn ctor_js() JsVal {
+        return js_local_bash_ctor()
+    }
+}
