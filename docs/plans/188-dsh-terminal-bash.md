@@ -21,4 +21,4 @@ Complete package closure: 4/4 source files (`config.ts`, `sanitize.ts`, `session
 - `python -B tools/dsh/verify.py compare 188 --repo D:/github/deepseek-harness` -> `PASS` (`win32`: Vitest skipped per upstream `windowsUnsupportedPackages` in `vitest.config.ts` @ `9c2670d3`; off-`win32`: `105` across `index.spec.ts` + `local.spec.ts` + `session-buffer.spec.ts` + `session.spec.ts`; `auto_cases=3`, `traces=6`)
 - `python -B -m unittest tests.test_dsh_188_terminal_bash -v` -> `4/4 OK` (5/5 mutations killed by `"TS vs Auto divergence"`)
 - Zero `.rs` files in `packages/terminal/terminal-bash/`, LF-only, zero forbidden tokens.
-- Independent read-only review against `9c2670d3bce5275e0d1610272958121af87787bb` -> `VERDICT: PASS`.
+- Independent read-only review against `9c2670d3bce5275e0d1610272958121af87787bb` -> pending Round-2 after fixing Round-1 findings.

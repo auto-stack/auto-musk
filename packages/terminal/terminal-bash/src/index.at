@@ -58,6 +58,20 @@ fn tb_gp(obj JsVal, key Str) JsVal {
     return proxy_get(obj.share(), JsKey.str(key), obj)
 }
 
+fn tb_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
+fn tb_num_or(v JsVal, fallback int) int {
+    if v.tag() == TAG_INT {
+        return v.as_int()
+    }
+    return fallback
+}
+
 fn tb_is_true(v JsVal) bool {
     return v.tag() == TAG_BOOL && v.as_bool()
 }
@@ -76,6 +90,13 @@ fn tb_call_0(f JsVal, this_arg JsVal) JsVal {
 fn tb_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
     var a = List<JsVal>.new()
     a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn tb_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
     return proxy_apply(f, this_arg, a)
 }
 
@@ -125,7 +146,7 @@ pub fn reset_sandbox_mode_fences() void {
 }
 
 fn tb_fence_dispatch(state JsVal, owner JsVal, args List<JsVal>) JsVal {
-    var event_name = tb_arg(args, 1).as_str()
+    var event_name = tb_str_or(tb_arg(args, 1), "")
     if event_name != "session/event" {
         return JsVal.of_undefined()
     }
@@ -139,18 +160,18 @@ fn tb_fence_dispatch(state JsVal, owner JsVal, args List<JsVal>) JsVal {
     if !is_owner_sess {
         return JsVal.of_undefined()
     }
-    if tb_gp(ev.share(), "type").as_str() != "sandbox/mode" {
+    if tb_str_or(tb_gp(ev.share(), "type"), "") != "sandbox/mode" {
         return JsVal.of_undefined()
     }
     var sp = tb_gp(state.share(), "sandboxPolicy")
     var folded = tb_call_1(tb_gp(sp.share(), "overrideOf"), sp.share(), session)
     var current_mode = ""
     if is_nullable(folded.share()) {
-        current_mode = tb_gp(sp, "defaultMode").as_str()
+        current_mode = tb_str_or(tb_gp(sp, "defaultMode"), "")
     } else {
-        current_mode = folded.as_str()
+        current_mode = tb_str_or(folded, "")
     }
-    var next_mode = tb_gp(tb_gp(ev, "data"), "mode").as_str()
+    var next_mode = tb_str_or(tb_gp(tb_gp(ev, "data"), "mode"), "")
     if next_mode == current_mode {
         return JsVal.of_undefined()
     }
@@ -249,7 +270,7 @@ pub fn spawn_argv(ctx JsVal, config JsVal, policy JsVal, signal JsVal) JsVal {
             i = i + 1
         }
     }
-    var mode = tb_gp(policy.share(), "mode").as_str()
+    var mode = tb_str_or(tb_gp(policy.share(), "mode"), "")
     if mode == "danger-full-access" {
         return promise_resolve(argv)
     }
@@ -336,14 +357,14 @@ fn tb_spawn_after_argv(state JsVal, argv JsVal) JsVal {
     }
     var ctx = tb_gp(state.share(), "ctx")
     var wd = tb_gp(ctx, "workingDirectory")
-    var wd_p = tb_call_1(tb_gp(wd.share(), "ensure"), wd, tb_gp(sp_in, "owner"))
+    var wd_p = tb_call_2(tb_gp(wd.share(), "ensure"), wd, tb_gp(sp_in.share(), "owner"), tb_gp(sp_in, "signal"))
     return promise_then(wd_p, tb_mk_cb("spawn_with_cwd", state, JsVal.of_undefined()), JsVal.of_undefined())
 }
 
 fn tb_spawn_with_cwd(state JsVal, cwd JsVal) JsVal {
     var sp_in = tb_gp(state.share(), "spec")
     var cfg = tb_gp(state.share(), "config")
-    var dialect = tb_gp(cfg.share(), "shellDialect").as_str()
+    var dialect = tb_str_or(tb_gp(cfg.share(), "shellDialect"), "bash")
     var spawn_spec = JsVal.of_object()
     spawn_spec.set_str("argv", tb_gp(state.share(), "argv"))
     spawn_spec.set_str("cwd", cwd)
@@ -372,8 +393,8 @@ fn tb_spawn_after_term(state JsVal, terminal JsVal) JsVal {
         session = create_local_pty_session(terminal.share(), cfg.share())
     }
     var sp_in = tb_gp(state.share(), "spec")
-    var dialect = tb_gp(cfg.share(), "shellDialect").as_str()
-    var timeout_ms = tb_gp(cfg, "timeoutMs").as_int()
+    var dialect = tb_str_or(tb_gp(cfg.share(), "shellDialect"), "bash")
+    var timeout_ms = tb_num_or(tb_gp(cfg, "timeoutMs"), 30000)
     var sp = startup_session(session.share(), dialect, timeout_ms, tb_gp(sp_in, "signal"))
     var pair = JsVal.of_object()
     pair.set_str("session", session)
@@ -394,7 +415,7 @@ fn tb_cb_dispatch(op Str, a JsVal, b JsVal, args List<JsVal>) JsVal {
     }
     if op == "pwsh_step_res" {
         var res = tb_arg(args, 0)
-        var wr = tb_gp(res.share(), "waitReason").as_str()
+        var wr = tb_str_or(tb_gp(res.share(), "waitReason"), "")
         if wr == "session_exit" {
             return promise_reject(make_terminal_error("PTY shell exited during startup", "STARTUP_EXITED", JsVal.of_undefined()))
         }

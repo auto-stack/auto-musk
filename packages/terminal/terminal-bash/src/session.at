@@ -38,6 +38,13 @@ fn ss_gp(obj JsVal, key Str) JsVal {
     return proxy_get(obj.share(), JsKey.str(key), obj)
 }
 
+fn ss_str_or(v JsVal, fallback Str) Str {
+    if v.tag() == TAG_STR {
+        return v.as_str()
+    }
+    return fallback
+}
+
 fn ss_is_true(v JsVal) bool {
     return v.tag() == TAG_BOOL && v.as_bool()
 }
@@ -367,7 +374,7 @@ fn ss_buf_consume(obj JsVal, st JsVal) JsVal {
 
 fn ss_buf_dispatch(op Str, st JsVal, obj JsVal, args List<JsVal>) JsVal {
     if op == "append" {
-        ss_buf_append(obj, st, ss_arg(args, 0).as_str())
+        ss_buf_append(obj, st, ss_str_or(ss_arg(args, 0), ""))
         return JsVal.of_undefined()
     }
     if op == "snapshot" {
@@ -470,9 +477,14 @@ fn ss_op_dispatch(op Str, st JsVal, obj JsVal, args List<JsVal>) JsVal {
     }
     if op == "acceptsStdinWait" {
         var pgid2 = ss_arg(args, 0)
-        var waiting = ss_arg(args, 1).as_bool()
+        var waiting = ss_is_true(ss_arg(args, 1))
         var init_pgid = ss_gp(st.share(), "initialForegroundPgid")
-        if pgid2.tag() != init_pgid.tag() || (pgid2.is_number() && ss_num_or(pgid2, -1) != ss_num_or(init_pgid, -2)) {
+        var both_num = pgid2.is_number() && init_pgid.is_number()
+        if both_num {
+            if ss_num_or(pgid2, -1) != ss_num_or(init_pgid, -2) {
+                return JsVal.of_bool(waiting)
+            }
+        } else if pgid2.tag() != init_pgid.tag() {
             return JsVal.of_bool(waiting)
         }
         if !waiting {
@@ -747,6 +759,27 @@ fn ss_sess_starts_with(s Str, pfx Str) bool {
     return s.slice(0, pfx.len()).to(Str) == pfx
 }
 
+fn ss_sess_schedule_poll(st JsVal, obj JsVal, op JsVal, delay int) void {
+    var is_act = ss_gp(st.share(), "active").same_ref(op.share())
+    var is_intr = ss_gp(st.share(), "interrupting").same_ref(op.share())
+    if !is_act || is_intr {
+        return
+    }
+    ss_clear_timeout(ss_gp(st.share(), "activeTimer"))
+    st.set_str("pollingReady", op.share())
+    var t = ss_set_timeout(ss_mk_sess_cb("on_poll_tick", st.share(), obj, op), delay)
+    st.set_str("activeTimer", t)
+}
+
+fn ss_sess_signal_interrupt(st JsVal, obj JsVal, extra JsVal) void {
+    var term = ss_gp(st.share(), "terminal")
+    var sfn = ss_gp(term.share(), "signalForeground")
+    if sfn.tag() == TAG_FUNC {
+        var p = ss_call_1(sfn, term, JsVal.of_str("SIGINT"))
+        var _p2 = promise_then(p, ss_mk_sess_cb("on_interrupt_done", st.share(), obj.share(), extra.share()), ss_mk_sess_cb("on_interrupt_err", st, obj, extra))
+    }
+}
+
 fn ss_sess_try_poll_settle(st JsVal, op JsVal, fg JsVal) bool {
     var act = ss_gp(st.share(), "active")
     var same_act = act.same_ref(op.share())
@@ -758,7 +791,9 @@ fn ss_sess_try_poll_settle(st JsVal, op JsVal, fg JsVal) bool {
         ss_sess_settle_active(st, "session_exit", false)
         return true
     }
-    if ss_gp(st.share(), "closing").as_bool() {
+    var is_cls = ss_is_true(ss_gp(st.share(), "closing"))
+    var is_intr = ss_gp(st.share(), "interrupting").same_ref(op.share())
+    if is_cls || is_intr {
         return true
     }
     var cfg = ss_gp(st.share(), "config")
@@ -819,7 +854,7 @@ fn ss_sess_cb_dispatch(op Str, st JsVal, obj JsVal, extra JsVal, args List<JsVal
         } else {
             var ts_fn = ss_gp(chunk.share(), "toString")
             if ts_fn.tag() == TAG_FUNC {
-                text = ss_call_1(ts_fn, chunk, JsVal.of_str("utf8")).as_str()
+                text = ss_str_or(ss_call_1(ts_fn, chunk, JsVal.of_str("utf8")), "")
             }
         }
         var emu = ss_gp(st.share(), "emulator")
@@ -877,7 +912,7 @@ fn ss_sess_cb_dispatch(op Str, st JsVal, obj JsVal, extra JsVal, args List<JsVal
         var d = ss_arg(args, 0)
         var term = ss_gp(st.share(), "terminal")
         var wfn = ss_gp(term.share(), "write")
-        var eclosed = ss_gp(st.share(), "emulatorClosed").as_bool()
+        var eclosed = ss_is_true(ss_gp(st.share(), "emulatorClosed"))
         if wfn.tag() == TAG_FUNC && !eclosed {
             var _p = ss_call_1(wfn, term, d)
         }
@@ -892,11 +927,22 @@ fn ss_sess_cb_dispatch(op Str, st JsVal, obj JsVal, extra JsVal, args List<JsVal
         st.set_str("interrupting", extra.share())
         ss_clear_timeout(ss_gp(st.share(), "activeTimer"))
         st.set_str("activeTimer", JsVal.of_undefined())
-        var term = ss_gp(st.share(), "terminal")
-        var sfn = ss_gp(term.share(), "signalForeground")
-        if sfn.tag() == TAG_FUNC {
-            var p = ss_call_1(sfn, term, JsVal.of_str("SIGINT"))
-            var _p2 = promise_then(p, ss_mk_sess_cb("on_interrupt_done", st.share(), obj.share(), extra.share()), ss_mk_sess_cb("on_interrupt_err", st, obj, extra))
+        st.set_str("pollingReady", JsVal.of_undefined())
+        var aw = ss_gp(st.share(), "activeWrite")
+        if !is_nullable(aw.share()) {
+            var _a = promise_then(aw, ss_mk_sess_cb("on_cancel_after_write", st.share(), obj.share(), extra.share()), ss_mk_sess_cb("on_cancel_write_failed", st, obj, extra))
+            return JsVal.of_undefined()
+        }
+        ss_sess_signal_interrupt(st, obj, extra)
+        return JsVal.of_undefined()
+    }
+    if op == "on_cancel_after_write" {
+        ss_sess_signal_interrupt(st, obj, extra)
+        return JsVal.of_undefined()
+    }
+    if op == "on_cancel_write_failed" {
+        if ss_gp(st.share(), "interrupting").same_ref(extra.share()) {
+            st.set_str("interrupting", JsVal.of_undefined())
         }
         return JsVal.of_undefined()
     }
@@ -904,8 +950,13 @@ fn ss_sess_cb_dispatch(op Str, st JsVal, obj JsVal, extra JsVal, args List<JsVal
         if ss_gp(st.share(), "interrupting").same_ref(extra.share()) {
             st.set_str("interrupting", JsVal.of_undefined())
         }
-        if ss_gp(st.share(), "active").same_ref(extra.share()) && ss_gp(extra.share(), "settled").as_bool() {
+        var is_act_id = ss_gp(st.share(), "active").same_ref(extra.share())
+        var is_set_id = ss_is_true(ss_gp(extra.share(), "settled"))
+        var is_cls_id = ss_is_true(ss_gp(st.share(), "closing"))
+        if is_act_id && is_set_id {
             ss_sess_clear_active(st)
+        } else if is_act_id && !is_cls_id {
+            ss_sess_schedule_poll(st, obj, extra, 0)
         }
         return JsVal.of_undefined()
     }
@@ -914,7 +965,7 @@ fn ss_sess_cb_dispatch(op Str, st JsVal, obj JsVal, extra JsVal, args List<JsVal
             st.set_str("interrupting", JsVal.of_undefined())
         }
         var is_act_ie = ss_gp(st.share(), "active").same_ref(extra.share())
-        var is_cls_ie = ss_gp(st.share(), "closing").as_bool()
+        var is_cls_ie = ss_is_true(ss_gp(st.share(), "closing"))
         if is_act_ie && !is_cls_ie {
             ss_sess_on_transport_failure(st, ss_arg(args, 0))
         }
@@ -930,19 +981,20 @@ fn ss_sess_cb_dispatch(op Str, st JsVal, obj JsVal, extra JsVal, args List<JsVal
     if op == "on_fg_ready" {
         var fg = ss_arg(args, 0)
         var is_act_fg = ss_gp(st.share(), "active").same_ref(extra.share())
-        var is_cls_fg = ss_gp(st.share(), "closing").as_bool()
-        if !is_act_fg || is_cls_fg {
+        var is_cls_fg = ss_is_true(ss_gp(st.share(), "closing"))
+        var is_intr_fg = ss_gp(st.share(), "interrupting").same_ref(extra.share())
+        if !is_act_fg || is_cls_fg || is_intr_fg {
             return JsVal.of_undefined()
         }
         var _si = ss_call_1(ss_gp(extra.share(), "setInitialForeground"), extra.share(), fg)
         var req = ss_gp(st.share(), "pendingRequest")
-        var text = ss_gp(req.share(), "text").as_str()
-        var submit = ss_gp(req.share(), "submit").as_bool()
+        var text = ss_str_or(ss_gp(req.share(), "text"), "")
+        var submit = ss_is_true(ss_gp(req.share(), "submit"))
         var input = text
         if submit {
             input = input + "\r"
         }
-        var cancel_req = ss_gp(extra.share(), "cancelRequested").as_bool()
+        var cancel_req = ss_is_true(ss_gp(extra.share(), "cancelRequested"))
         if input.len() > 0 && !cancel_req {
             ss_sess_reset_evidence(st.share())
             var term = ss_gp(st.share(), "terminal")
@@ -958,19 +1010,20 @@ fn ss_sess_cb_dispatch(op Str, st JsVal, obj JsVal, extra JsVal, args List<JsVal
     }
     if op == "on_write_done" {
         st.set_str("activeWrite", JsVal.of_undefined())
-        if ss_gp(extra.share(), "cancelRequested").as_bool() {
-            return JsVal.of_undefined()
-        }
-        if ss_gp(st.share(), "active").same_ref(extra.share()) && ss_gp(extra.share(), "settled").as_bool() {
-            ss_sess_clear_active(st)
+        if ss_is_true(ss_gp(extra.share(), "cancelRequested")) {
             return JsVal.of_undefined()
         }
         var is_act_wd = ss_gp(st.share(), "active").same_ref(extra.share())
-        var is_cls_wd = ss_gp(st.share(), "closing").as_bool()
+        var is_set_wd = ss_is_true(ss_gp(extra.share(), "settled"))
+        if is_act_wd && is_set_wd {
+            ss_sess_clear_active(st)
+            return JsVal.of_undefined()
+        }
+        var is_cls_wd = ss_is_true(ss_gp(st.share(), "closing"))
         if is_act_wd && !is_cls_wd {
-            var term = ss_gp(st.share(), "terminal")
-            var p = ss_call_0(ss_gp(term.share(), "inspectForeground"), term)
-            var _p2 = promise_then(p, ss_mk_sess_cb("on_poll_fg", st.share(), obj.share(), extra.share()), ss_mk_sess_cb("on_fg_err", st, obj, extra))
+            var cfg_wd = ss_gp(st.share(), "config")
+            var delay_wd = ss_num_or(ss_gp(cfg_wd, "pollIntervalMs"), 50)
+            ss_sess_schedule_poll(st, obj, extra, delay_wd)
         }
         return JsVal.of_undefined()
     }
@@ -979,16 +1032,16 @@ fn ss_sess_cb_dispatch(op Str, st JsVal, obj JsVal, extra JsVal, args List<JsVal
         if !settled {
             var cfg = ss_gp(st.share(), "config")
             var delay = ss_num_or(ss_gp(cfg, "pollIntervalMs"), 50)
-            var t = ss_set_timeout(ss_mk_sess_cb("on_poll_tick", st.share(), obj, extra), delay)
-            st.set_str("activeTimer", t)
+            ss_sess_schedule_poll(st, obj, extra, delay)
         }
         return JsVal.of_undefined()
     }
     if op == "on_poll_tick" {
         st.set_str("activeTimer", JsVal.of_undefined())
         var is_act_pt = ss_gp(st.share(), "active").same_ref(extra.share())
-        var is_cls_pt = ss_gp(st.share(), "closing").as_bool()
-        if is_act_pt && !is_cls_pt {
+        var is_cls_pt = ss_is_true(ss_gp(st.share(), "closing"))
+        var is_intr_pt = ss_gp(st.share(), "interrupting").same_ref(extra.share())
+        if is_act_pt && !is_cls_pt && !is_intr_pt {
             var term = ss_gp(st.share(), "terminal")
             var p = ss_call_0(ss_gp(term.share(), "inspectForeground"), term)
             var _p2 = promise_then(p, ss_mk_sess_cb("on_poll_fg", st.share(), obj.share(), extra.share()), ss_mk_sess_cb("on_fg_err", st, obj, extra))
@@ -1011,7 +1064,7 @@ fn ss_sess_cb_dispatch(op Str, st JsVal, obj JsVal, extra JsVal, args List<JsVal
     if op == "on_init_res" {
         var res = ss_arg(args, 0)
         st.set_str("initializing", JsVal.of_bool(false))
-        var wr = ss_gp(res.share(), "waitReason").as_str()
+        var wr = ss_str_or(ss_gp(res.share(), "waitReason"), "")
         if wr == "session_exit" {
             return promise_reject(make_terminal_error("PTY shell exited during startup", "STARTUP_EXITED", JsVal.of_undefined()))
         }
@@ -1167,7 +1220,7 @@ fn ss_sess_method(op Str, st JsVal, obj JsVal, args List<JsVal>) JsVal {
         return promise_then(p, ss_mk_sess_cb("on_signal_ok", st, obj, JsVal.of_undefined()), JsVal.of_undefined())
     }
     if op == "close" {
-        var reason = ss_arg(args, 0).as_str()
+        var reason = ss_str_or(ss_arg(args, 0), "")
         st.set_str("closing", JsVal.of_bool(true))
         var existing = ss_gp(st.share(), "closePromise")
         if !is_nullable(existing.share()) {
