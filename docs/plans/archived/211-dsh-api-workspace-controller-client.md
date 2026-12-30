@@ -1,6 +1,6 @@
 # PLAN-211 · `@deepseek-ai/dsh-api-workspace-controller` 客户端模型、服务与重连流（**第 2/2 片，整包闭合 10/10**）
 
-> 状态：实施中（2026-12-30） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 状态：已完成并归档（2026-12-30） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 > 上游包：`@deepseek-ai/dsh-api-workspace-controller`（Client 3 份源文件；闭合 `PLAN-210` 遗留 `scc_deferred_sources`，**整包闭合 10/10**）
 > 号段约定：Desktop 直连关键路径 `PLAN-201+`（与并行 `PLAN-179~199` 物理隔离）
 
