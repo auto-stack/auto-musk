@@ -1,6 +1,7 @@
 import { Context } from './rc/vendor/cordis/src/index.ts'
 import { TypertRemoteService, remoteErrorOf, remoteMethods } from './rc/packages/typert/protocol/src/index.ts'
 import { WorkspaceFiles, type Config, type WorkspaceFileScope } from './rc/packages/api/workspace-files/src/index.ts'
+import { searchWorkspace } from './rc/packages/api/workspace-files/src/search.ts'
 
 function emit(cid: string, step: number, op: string, fields: Record<string, unknown>): void {
   console.log(`TRACE|${JSON.stringify({ case: cid, step, op, ...fields })}`)
@@ -259,11 +260,17 @@ async function case4(): Promise<void> {
   const scope = makeScope()
   const eBlank = await errInfo(svc.search(scope, { query: '   ', excludedPaths: [], includeHidden: false, respectGitignore: true }, makeSig()))
   const eNoSub = await errInfo(svc.search(scope, { query: 'foo', excludedPaths: [], includeHidden: false, respectGitignore: true }, makeSig()))
+  const eTimeout = await errInfo(searchWorkspace(
+    { spawn: async (o: { signal?: AbortSignal }) => await new Promise((_res, rej) => { o.signal?.addEventListener('abort', () => rej(o.signal?.reason), { once: true }) }) } as never,
+    { cwd: '/ws', query: 'foo', excludedPaths: [], includeHidden: false, respectGitignore: true, maxResults: 10, maxEntries: 10, graceMs: 50, timeoutMs: 5, stderrMaxBytes: 1024 },
+    makeSig(),
+  ))
   const methods = remoteMethods(svc)
   emit(cid, 1, 'search_guards_and_descriptors', {
     isRemoteSvc: svc instanceof TypertRemoteService,
     blankCode: eBlank.code,
     noSubCode: eNoSub.code,
+    timeoutCode: eTimeout.code,
     methodCount: methods.length,
     changesMode: methods.find(m => m.method === 'changes')?.mode,
   })
