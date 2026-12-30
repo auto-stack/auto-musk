@@ -120,12 +120,14 @@ async function case1SyntaxAndPresentation(): Promise<void> {
     '*** End Patch',
   ].join('\n')
   const callView = presentPatchCall(patchTxt)
+  const delOnlyView = presentPatchCall('*** Begin Patch\n*** Update File: trim.txt\n@@\n-drop\n*** End Patch')
   const badView = presentPatchCall('not a patch')
   const resView = presentPatchResult({ isError: false, content: [], meta: { diffs: [{ path: '/root/a.txt', oldText: 'two', newText: 'TWO' }], stopped: true } } as never)
   emit(cid, 2, {
     callTitle: callView?.title ?? null,
     callLocCount: callView?.locations.length ?? -1,
     callDiffCount: callView?.diffs.length ?? -1,
+    delOnlyNewText: delOnlyView?.diffs[0]?.newText ?? null,
     badView: badView ?? null,
     resTitle: resView?.title ?? null,
   })
