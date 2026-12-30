@@ -1,0 +1,120 @@
+// Pure Auto `@deepseek-ai/dsh-web-fetch-http` plugin entry mirrored from
+// `packages/web/web-fetch-http/src/index.ts`
+// (blob eda6f90d3ef4060c5eb11e05db00f64249b25593) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+pub use provider.HttpFetchLimits
+pub use provider.LOCAL_FETCH_PROVIDER_ID
+pub use provider.create_http_fetch_provider
+pub use provider.js_http_fetch_provider_ctor
+pub use provider.js_http_fetch_provider_proto
+pub use provider.reset_web_fetch_transport
+pub use provider.set_web_fetch_transport
+
+use cordis.index.Context
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.throw_plain_error
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use schemastery.index.Schema
+use schemastery.index.schema_number
+use schemastery.index.schema_object
+use schemastery.index.schema_string
+
+const MAX_NODE_TIMER_DELAY_MS f64 = 2147483647.0d
+const TAG_INT int = 3
+const TAG_OBJECT int = 6
+
+/// Default `User-Agent`: an explicit product agent, never a browser disguise.
+pub const DEFAULT_USER_AGENT Str = "deepseek-harness/0.0.1 (+https://github.com/deepseek-ai)"
+
+/// Cordis plugin name used by loader diagnostics.
+pub const name Str = "web-fetch-http"
+
+/// The web seam this provider registers into (`['web']`).
+pub fn inject() List<Str> {
+    var deps = List<Str>.new()
+    deps.push("web")
+    return deps
+}
+
+/// Plugin config schema (`Config`).
+pub fn config_schema() Schema {
+    var dict = JsVal.of_object()
+    dict.set_str("maxResponseBytes", schema_number().default_val(JsVal.of_int(5000000)).raw)
+    dict.set_str("maxBodyChars", schema_number().default_val(JsVal.of_int(100000)).raw)
+    dict.set_str("timeoutMs", schema_number().default_val(JsVal.of_int(30000)).raw)
+    dict.set_str("maxRedirects", schema_number().default_val(JsVal.of_int(5)).raw)
+    dict.set_str("userAgent", schema_string().default_val(JsVal.of_str(DEFAULT_USER_AGENT)).raw)
+    return schema_object(dict)
+}
+
+fn wfi_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wfi_is_finite_number(v JsVal) bool {
+    if !v.is_finite_number() {
+        return false
+    }
+    var f = v.as_f64()
+    return (f - f) == 0.0d
+}
+
+fn wfi_assert_positive_finite(field Str, value JsVal) void {
+    if !wfi_is_finite_number(value.share()) || value.as_f64() <= 0.0d {
+        throw_plain_error("Error", "web-fetch-http: " + field + " must be a positive finite number")
+    }
+}
+
+fn wfi_assert_timeout_ms(value JsVal) void {
+    wfi_assert_positive_finite("timeoutMs", value.share())
+    if value.as_f64() > MAX_NODE_TIMER_DELAY_MS {
+        throw_plain_error("Error", "web-fetch-http: timeoutMs must be no greater than 2147483647")
+    }
+}
+
+fn wfi_assert_non_negative_integer(field Str, value JsVal) void {
+    if !wfi_is_finite_number(value.share()) {
+        throw_plain_error("Error", "web-fetch-http: " + field + " must be a non-negative integer")
+        return
+    }
+    var f = value.as_f64()
+    var truncated = f.to(i64).to(f64)
+    if f < 0.0d || truncated != f {
+        throw_plain_error("Error", "web-fetch-http: " + field + " must be a non-negative integer")
+    }
+}
+
+/// Register the local HTTP(S) fetch provider with `ctx.web`.
+pub fn apply(ctx Context, config JsVal) void {
+    var max_response_bytes = wfi_gp(config.share(), "maxResponseBytes")
+    var max_body_chars = wfi_gp(config.share(), "maxBodyChars")
+    var timeout_ms = wfi_gp(config.share(), "timeoutMs")
+    var max_redirects = wfi_gp(config.share(), "maxRedirects")
+    var user_agent = wfi_gp(config, "userAgent")
+
+    wfi_assert_positive_finite("maxResponseBytes", max_response_bytes.share())
+    wfi_assert_positive_finite("maxBodyChars", max_body_chars.share())
+    wfi_assert_timeout_ms(timeout_ms.share())
+    wfi_assert_non_negative_integer("maxRedirects", max_redirects.share())
+
+    var limits = JsVal.of_object()
+    limits.set_str("maxResponseBytes", max_response_bytes)
+    limits.set_str("maxBodyChars", max_body_chars)
+    limits.set_str("timeoutMs", timeout_ms)
+    limits.set_str("maxRedirects", max_redirects)
+    limits.set_str("userAgent", user_agent)
+
+    var provider = create_http_fetch_provider(limits)
+    var ctx_js = ctx.js_val
+    var web = proxy_get(ctx_js.share(), JsKey.str("web"), ctx_js)
+    var reg_fn = proxy_get(web.share(), JsKey.str("registerFetchProvider"), web.share())
+    var args = List<JsVal>.new()
+    args.push(provider.move)
+    var _r = proxy_apply(reg_fn, web, args)
+}

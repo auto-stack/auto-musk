@@ -1,0 +1,672 @@
+// Differential spec for `@deepseek-ai/dsh-web-fetch-http` (PLAN-179).
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_resolve
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.proxy_set
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_timeout.index.create_abort_controller
+use dsh_web.index.create_web_runtime
+use dsh_web_fetch_http.index.DEFAULT_USER_AGENT
+use dsh_web_fetch_http.index.LOCAL_FETCH_PROVIDER_ID
+use dsh_web_fetch_http.index.apply
+use dsh_web_fetch_http.index.config_schema
+use dsh_web_fetch_http.index.create_http_fetch_provider
+use dsh_web_fetch_http.index.inject
+use dsh_web_fetch_http.index.name
+use dsh_web_fetch_http.index.reset_web_fetch_transport
+use dsh_web_fetch_http.index.set_web_fetch_transport
+use dsh_web_fetch_http.policy.WEB_FETCH_MAX_URL_LENGTH
+use dsh_web_fetch_http.policy.classify_content_type
+use dsh_web_fetch_http.policy.decoder_for_charset
+use dsh_web_fetch_http.policy.is_same_origin
+use dsh_web_fetch_http.policy.parse_charset
+use dsh_web_fetch_http.policy.parse_fetch_url
+use dsh_web_fetch_http.policy.validate_fetch_url
+use schemastery.index.SchemaOptions
+use schemastery.index.schema_resolve
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const FN_REGULAR int = 0
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn json_escape(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 34 {
+            out = out + "\\\""
+        } else if cp == 92 {
+            out = out + "\\\\"
+        } else if cp == 10 {
+            out = out + "\\n"
+        } else if cp == 13 {
+            out = out + "\\r"
+        } else if cp == 9 {
+            out = out + "\\t"
+        } else {
+            out = out + char.from_codepoint(cp).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn json_str(s Str) Str {
+    return "\"" + json_escape(s) + "\""
+}
+
+fn json_bool(b bool) Str {
+    if b { return "true" }
+    return "false"
+}
+
+fn json_nullable_str(v JsVal) Str {
+    if v.tag() == TAG_STR {
+        return json_str(v.as_str())
+    }
+    return "null"
+}
+
+fn repeat_a(n int) Str {
+    var out = ""
+    var i = 0
+    while i < n {
+        out = out + "a"
+        i = i + 1
+    }
+    return out
+}
+
+fn str_contains(hay Str, needle Str) bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > hay.len() { return false }
+    var i = 0
+    while i + needle.len() <= hay.len() {
+        if hay.slice(i, i + needle.len()).to(Str) == needle {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn err_code_of(err JsVal) Str {
+    var c = gp(err.share(), "code")
+    if c.tag() == TAG_STR { return c.as_str() }
+    var n = gp(err, "name")
+    if n.tag() == TAG_STR { return n.as_str() }
+    return "UNKNOWN"
+}
+
+fn err_msg_of(err JsVal) Str {
+    var m = gp(err, "message")
+    if m.tag() == TAG_STR { return m.as_str() }
+    return ""
+}
+
+fn await_settled(p JsVal) JsVal {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    var out = JsVal.of_object()
+    out.set_str("state", JsVal.of_int(st))
+    if st == 1 {
+        out.set_str("value", promise_value(p))
+    } else if st == 2 {
+        out.set_str("reason", promise_reason(p))
+    }
+    return out
+}
+
+fn try_validate_code(url Str) Str {
+    try {
+        var _u = validate_fetch_url(url)
+        return "NO_ERROR"
+    } catch m {
+        return err_code_of(take_thrown_val(m))
+    }
+}
+
+fn try_decoder_code(cs Str) Str {
+    try {
+        var _d = decoder_for_charset(JsVal.of_str(cs))
+        return "NO_ERROR"
+    } catch m {
+        return err_code_of(take_thrown_val(m))
+    }
+}
+
+fn try_decoder_msg(cs Str) Str {
+    try {
+        var _d = decoder_for_charset(JsVal.of_str(cs))
+        return ""
+    } catch m {
+        return err_msg_of(take_thrown_val(m))
+    }
+}
+
+fn bytes_from_ascii(s Str) JsVal {
+    var arr = JsVal.of_array()
+    var i = 0
+    while i < s.len() {
+        arr.arr_push(JsVal.of_int(s.char_at(i).to_codepoint()))
+        i = i + 1
+    }
+    return arr
+}
+
+fn mk_bytes_4(a int, b int, c int, d int) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_int(a))
+    arr.arr_push(JsVal.of_int(b))
+    arr.arr_push(JsVal.of_int(c))
+    arr.arr_push(JsVal.of_int(d))
+    return arr
+}
+
+fn mk_bytes_2(a int, b int) JsVal {
+    var arr = JsVal.of_array()
+    arr.arr_push(JsVal.of_int(a))
+    arr.arr_push(JsVal.of_int(b))
+    return arr
+}
+
+fn mk_bytes_utf8_hello_html() JsVal {
+    // '<meta charset="UTF-8"><p>你好</p>'
+    var pre = bytes_from_ascii("<meta charset=\"UTF-8\"><p>")
+    // 你: E4 BD A0, 好: E5 A5 BD
+    pre.arr_push(JsVal.of_int(0xE4))
+    pre.arr_push(JsVal.of_int(0xBD))
+    pre.arr_push(JsVal.of_int(0xA0))
+    pre.arr_push(JsVal.of_int(0xE5))
+    pre.arr_push(JsVal.of_int(0xA5))
+    pre.arr_push(JsVal.of_int(0xBD))
+    var suf = "</p>"
+    var i = 0
+    while i < suf.len() {
+        pre.arr_push(JsVal.of_int(suf.char_at(i).to_codepoint()))
+        i = i + 1
+    }
+    return pre
+}
+
+fn mk_bytes_zhongwen() JsVal {
+    // '中文': E4 B8 AD E6 96 87
+    var a = JsVal.of_array()
+    a.arr_push(JsVal.of_int(0xE4))
+    a.arr_push(JsVal.of_int(0xB8))
+    a.arr_push(JsVal.of_int(0xAD))
+    a.arr_push(JsVal.of_int(0xE6))
+    a.arr_push(JsVal.of_int(0x96))
+    a.arr_push(JsVal.of_int(0x87))
+    return a
+}
+
+type MockCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return mock_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = MockCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn mk_mock_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), MockCb { op: op, st: st })
+}
+
+fn mk_resp(status int, ct JsVal, cl JsVal, loc JsVal, body_bytes JsVal) JsVal {
+    var hdrs = JsVal.of_object()
+    if ct.tag() == TAG_STR { hdrs.set_str("content-type", ct) }
+    if cl.tag() == TAG_STR { hdrs.set_str("content-length", cl) }
+    if loc.tag() == TAG_STR { hdrs.set_str("location", loc) }
+    var headers = JsVal.of_object()
+    headers.set_str("get", mk_mock_cb("hdr_get", hdrs))
+
+    var rst = JsVal.of_object()
+    rst.set_str("bytes", body_bytes)
+    rst.set_str("done", JsVal.of_bool(false))
+    var body = JsVal.of_object()
+    body.set_str("getReader", mk_mock_cb("get_reader", rst))
+    body.set_str("cancel", mk_mock_cb("noop_promise", JsVal.of_undefined()))
+
+    var resp = JsVal.of_object()
+    resp.set_str("status", JsVal.of_int(status))
+    resp.set_str("headers", headers)
+    resp.set_str("body", body)
+    return resp
+}
+
+fn mock_dispatch(op Str, st JsVal, _this JsVal, args List<JsVal>) JsVal {
+    if op == "hdr_get" {
+        var name = ""
+        if args.len() > 0 && args.get(0).tag() == TAG_STR {
+            name = args.get(0).as_str()
+        }
+        var v = gp(st, name)
+        if v.tag() == 0 { return JsVal.of_null() }
+        return v
+    }
+    if op == "noop_promise" {
+        return promise_resolve(JsVal.of_undefined())
+    }
+    if op == "get_reader" {
+        var r = JsVal.of_object()
+        r.set_str("read", mk_mock_cb("reader_read", st))
+        r.set_str("cancel", mk_mock_cb("noop_promise", JsVal.of_undefined()))
+        return r
+    }
+    if op == "reader_read" {
+        var is_done = gp(st.share(), "done").as_bool()
+        var out = JsVal.of_object()
+        if is_done {
+            out.set_str("done", JsVal.of_bool(true))
+            out.set_str("value", JsVal.of_undefined())
+            return promise_resolve(out)
+        }
+        st.set_str("done", JsVal.of_bool(true))
+        out.set_str("done", JsVal.of_bool(false))
+        out.set_str("value", gp(st, "bytes"))
+        return promise_resolve(out)
+    }
+    if op == "transport" {
+        var url_obj = args.get(0).share()
+        var init = args.get(1).share()
+        var path = gp(url_obj, "pathname").as_str()
+        if path == "/text" {
+            var hdrs = gp(init, "headers")
+            st.set_str("seenAgent", gp(hdrs, "user-agent"))
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain"), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("hello world")))
+        }
+        if path == "/html" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/html; charset=utf-8"), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("<h1>hi</h1>")))
+        }
+        if path == "/notfound" {
+            return promise_resolve(mk_resp(404, JsVal.of_str("text/plain"), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("nope")))
+        }
+        if path == "/cl-big" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain"), JsVal.of_str("999999"), JsVal.of_undefined(), bytes_from_ascii("tiny")))
+        }
+        if path == "/stream" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain"), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("abcdefghij")))
+        }
+        if path == "/exact" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain"), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("abcd")))
+        }
+        if path == "/latin1" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain; charset=iso-8859-1"), JsVal.of_undefined(), JsVal.of_undefined(), mk_bytes_4(0x63, 0x61, 0x66, 0xE9)))
+        }
+        if path == "/gbk" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain; charset=gbk"), JsVal.of_undefined(), JsVal.of_undefined(), mk_bytes_4(0xD6, 0xD0, 0xCE, 0xC4)))
+        }
+        if path == "/malformed-ok" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/html; charset=gbk,utf-8"), JsVal.of_undefined(), JsVal.of_undefined(), mk_bytes_utf8_hello_html()))
+        }
+        if path == "/malformed-bad" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain; charset=gbk,utf-8"), JsVal.of_undefined(), JsVal.of_undefined(), mk_bytes_2(0xE4, 0xB8)))
+        }
+        if path == "/malformed-cut" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain; charset=gbk,utf-8"), JsVal.of_undefined(), JsVal.of_undefined(), mk_bytes_zhongwen()))
+        }
+        if path == "/utf8-repl" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain; charset=utf-8"), JsVal.of_undefined(), JsVal.of_undefined(), mk_bytes_2(0xE4, 0xB8)))
+        }
+        if path == "/png" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("image/png"), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("binary")))
+        }
+        if path == "/no-ct" {
+            return promise_resolve(mk_resp(200, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("none")))
+        }
+        if path == "/bad-charset" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain; charset=not-a-charset"), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("x")))
+        }
+        if path == "/r1" {
+            return promise_resolve(mk_resp(302, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_str("http://127.0.0.1:4567/r2"), bytes_from_ascii("")))
+        }
+        if path == "/r2" {
+            return promise_resolve(mk_resp(302, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_str("final"), bytes_from_ascii("")))
+        }
+        if path == "/final" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain"), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("arrived")))
+        }
+        if path == "/cross" {
+            return promise_resolve(mk_resp(302, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_str("http://other.example/next"), bytes_from_ascii("")))
+        }
+        if path == "/noloc" {
+            return promise_resolve(mk_resp(302, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("")))
+        }
+        if path == "/cred-redir" {
+            return promise_resolve(mk_resp(302, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_str("http://u:p@127.0.0.1:4567/final"), bytes_from_ascii("")))
+        }
+        if path == "/hop-loop" {
+            var hc = gp(st.share(), "hitCount").as_int() + 1
+            st.set_str("hitCount", JsVal.of_int(hc))
+            var target = "/hop-loop"
+            if hc == 2 { target = "http://other.example/z" }
+            return promise_resolve(mk_resp(302, JsVal.of_undefined(), JsVal.of_undefined(), JsVal.of_str(target), bytes_from_ascii("")))
+        }
+        if path == "/ok" {
+            return promise_resolve(mk_resp(200, JsVal.of_str("text/plain"), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("via-plugin")))
+        }
+        return promise_resolve(mk_resp(404, JsVal.of_str("text/plain"), JsVal.of_undefined(), JsVal.of_undefined(), bytes_from_ascii("missing")))
+    }
+    return JsVal.of_undefined()
+}
+
+fn mk_limits(max_bytes int, max_chars int, timeout_ms int, max_redirects int, ua Str) JsVal {
+    var l = JsVal.of_object()
+    l.set_str("maxResponseBytes", JsVal.of_int(max_bytes))
+    l.set_str("maxBodyChars", JsVal.of_int(max_chars))
+    l.set_str("timeoutMs", JsVal.of_int(timeout_ms))
+    l.set_str("maxRedirects", JsVal.of_int(max_redirects))
+    l.set_str("userAgent", JsVal.of_str(ua))
+    return l
+}
+
+fn do_fetch(prov JsVal, url Str, sig JsVal) JsVal {
+    var req = JsVal.of_object()
+    req.set_str("url", JsVal.of_str(url))
+    return await_settled(call_2(gp(prov.share(), "fetch"), prov, req, sig))
+}
+
+fn case_1_policy_rules() void {
+    var parsed = parse_fetch_url("HTTPS://Example.COM:443/a/../b?x=1#frag")
+    var prefix = "https://example.com/"
+    var exact = prefix + repeat_a(WEB_FETCH_MAX_URL_LENGTH - prefix.len())
+    var exact_ok = gp(validate_fetch_url(exact.clone()), "href").as_str() == exact
+
+    var line1 = "TRACE|{\"case\":\"case_1_policy_rules\",\"op\":\"case_1_policy_rules\",\"step\":1"
+    line1 = line1 + ",\"maxUrlLength\":" + WEB_FETCH_MAX_URL_LENGTH.to(Str)
+    line1 = line1 + ",\"parsedOrigin\":" + json_str(gp(parsed.share(), "origin").as_str())
+    line1 = line1 + ",\"parsedPathname\":" + json_str(gp(parsed.share(), "pathname").as_str())
+    line1 = line1 + ",\"parsedSearch\":" + json_str(gp(parsed.share(), "search").as_str())
+    line1 = line1 + ",\"parsedHash\":" + json_str(gp(parsed.share(), "hash").as_str())
+    line1 = line1 + ",\"parsedPort\":" + json_str(gp(parsed, "port").as_str())
+    line1 = line1 + ",\"exactOk\":" + json_bool(exact_ok)
+    line1 = line1 + ",\"overLenCode\":" + json_str(try_validate_code(exact + "a"))
+    line1 = line1 + ",\"ftpCode\":" + json_str(try_validate_code("ftp://example.com/x"))
+    line1 = line1 + ",\"badUrlCode\":" + json_str(try_validate_code("not a url"))
+    line1 = line1 + ",\"credCode\":" + json_str(try_validate_code("https://user:pass@example.com/"))
+    line1 = line1 + ",\"sameOriginTrue\":" + json_bool(is_same_origin(parse_fetch_url("https://a.com:443/x"), parse_fetch_url("https://a.com/y")))
+    line1 = line1 + ",\"sameOriginHostFalse\":" + json_bool(is_same_origin(parse_fetch_url("https://a.com/x"), parse_fetch_url("https://b.com/x")))
+    line1 = line1 + ",\"sameOriginSchemeFalse\":" + json_bool(is_same_origin(parse_fetch_url("http://a.com/x"), parse_fetch_url("https://a.com/x")))
+    line1 = line1 + ",\"sameOriginPortFalse\":" + json_bool(is_same_origin(parse_fetch_url("http://a.com:8080/x"), parse_fetch_url("http://a.com:8081/x")))
+    line1 = line1 + "}"
+    say(line1)
+
+    var d_def = decoder_for_charset(JsVal.of_undefined())
+    var d_lat = decoder_for_charset(JsVal.of_str("iso-8859-1"))
+    var d_gbk = decoder_for_charset(JsVal.of_str("gb2312"))
+    var d_mal = decoder_for_charset(JsVal.of_str("gbk, utf-8"))
+
+    var line2 = "TRACE|{\"case\":\"case_1_policy_rules\",\"op\":\"case_1_policy_rules\",\"step\":2"
+    line2 = line2 + ",\"ctHtml\":" + json_nullable_str(classify_content_type(JsVal.of_str("text/html; charset=utf-8")))
+    line2 = line2 + ",\"ctXhtml\":" + json_nullable_str(classify_content_type(JsVal.of_str("application/xhtml+xml")))
+    line2 = line2 + ",\"ctText\":" + json_nullable_str(classify_content_type(JsVal.of_str("text/plain")))
+    line2 = line2 + ",\"ctJson\":" + json_nullable_str(classify_content_type(JsVal.of_str("application/json")))
+    line2 = line2 + ",\"ctLdJson\":" + json_nullable_str(classify_content_type(JsVal.of_str("application/ld+json")))
+    line2 = line2 + ",\"ctPng\":" + json_nullable_str(classify_content_type(JsVal.of_str("image/png")))
+    line2 = line2 + ",\"ctNull\":" + json_nullable_str(classify_content_type(JsVal.of_null()))
+    line2 = line2 + ",\"chUpper\":" + json_nullable_str(parse_charset(JsVal.of_str("text/html; charset=UTF-8")))
+    line2 = line2 + ",\"chQuoted\":" + json_nullable_str(parse_charset(JsVal.of_str("text/plain; charset=\"iso-8859-1\"")))
+    line2 = line2 + ",\"chNone\":" + json_nullable_str(parse_charset(JsVal.of_str("text/plain")))
+    line2 = line2 + ",\"chNull\":" + json_nullable_str(parse_charset(JsVal.of_null()))
+    line2 = line2 + ",\"decDefaultEnc\":" + json_str(gp(d_def.share(), "encoding").as_str())
+    line2 = line2 + ",\"decDefaultFatal\":" + json_bool(gp(d_def, "fatal").as_bool())
+    line2 = line2 + ",\"decLatinEnc\":" + json_str(gp(d_lat, "encoding").as_str())
+    line2 = line2 + ",\"decGbkEnc\":" + json_str(gp(d_gbk, "encoding").as_str())
+    line2 = line2 + ",\"decMalformedEnc\":" + json_str(gp(d_mal.share(), "encoding").as_str())
+    line2 = line2 + ",\"decMalformedFatal\":" + json_bool(gp(d_mal, "fatal").as_bool())
+    line2 = line2 + ",\"decBadCode\":" + json_str(try_decoder_code("not-a-charset"))
+    line2 = line2 + ",\"decBadMsg\":" + json_str(try_decoder_msg("not-a-charset"))
+    line2 = line2 + ",\"decLegacyCompoundCode\":" + json_str(try_decoder_code("gb2312,gbk"))
+    line2 = line2 + ",\"decCommaOnlyCode\":" + json_str(try_decoder_code(","))
+    line2 = line2 + "}"
+    say(line2)
+    say("CASE_PASS|case_1_policy_rules")
+}
+
+fn case_2_provider_fetch_and_redirects() void {
+    var mock_st = JsVal.of_object()
+    mock_st.set_str("seenAgent", JsVal.of_str(""))
+    mock_st.set_str("hitCount", JsVal.of_int(0))
+    set_web_fetch_transport(mk_mock_cb("transport", mock_st.share()))
+
+    var base = "http://127.0.0.1:4567"
+    var prov = create_http_fetch_provider(mk_limits(5000000, 100000, 5000, 5, "probe-agent/1.0"))
+    var r_text = gp(do_fetch(prov.share(), base + "/text", JsVal.of_undefined()), "value")
+    var r_html = gp(do_fetch(prov.share(), base + "/html", JsVal.of_undefined()), "value")
+    var r_404 = gp(do_fetch(prov.share(), base + "/notfound", JsVal.of_undefined()), "value")
+    var cl_big = gp(do_fetch(create_http_fetch_provider(mk_limits(10, 100000, 5000, 5, "probe-agent/1.0")), base + "/cl-big", JsVal.of_undefined()), "reason")
+    var r_stream = gp(do_fetch(create_http_fetch_provider(mk_limits(4, 100000, 5000, 5, "probe-agent/1.0")), base + "/stream", JsVal.of_undefined()), "value")
+    var r_exact = gp(do_fetch(create_http_fetch_provider(mk_limits(4, 100000, 5000, 5, "probe-agent/1.0")), base + "/exact", JsVal.of_undefined()), "value")
+    var r_chars = gp(do_fetch(create_http_fetch_provider(mk_limits(5000000, 3, 5000, 5, "probe-agent/1.0")), base + "/stream", JsVal.of_undefined()), "value")
+    var r_latin = gp(do_fetch(prov.share(), base + "/latin1", JsVal.of_undefined()), "value")
+    var r_gbk = gp(do_fetch(prov.share(), base + "/gbk", JsVal.of_undefined()), "value")
+    var r_mok = gp(do_fetch(prov.share(), base + "/malformed-ok", JsVal.of_undefined()), "value")
+    var m_bad_eof = gp(do_fetch(create_http_fetch_provider(mk_limits(2, 100000, 5000, 5, "probe-agent/1.0")), base + "/malformed-bad", JsVal.of_undefined()), "reason")
+    var r_mcut = gp(do_fetch(create_http_fetch_provider(mk_limits(5, 100000, 5000, 5, "probe-agent/1.0")), base + "/malformed-cut", JsVal.of_undefined()), "value")
+    var r_repl = gp(do_fetch(prov.share(), base + "/utf8-repl", JsVal.of_undefined()), "value")
+    var png_r = gp(do_fetch(prov.share(), base + "/png", JsVal.of_undefined()), "reason")
+    var no_ct_r = gp(do_fetch(prov.share(), base + "/no-ct", JsVal.of_undefined()), "reason")
+    var bad_ch_r = gp(do_fetch(prov.share(), base + "/bad-charset", JsVal.of_undefined()), "reason")
+    var ac = create_abort_controller()
+    var _ab = call_0(gp(ac.share(), "abort"), ac.share())
+    var pre_abort_r = gp(do_fetch(prov.share(), base + "/text", gp(ac, "signal")), "reason")
+
+    var repl_s = gp(gp(r_repl, "body"), "content").as_str()
+    var repl_cp = 0
+    if repl_s.len() > 0 { repl_cp = repl_s.char_at(0).to_codepoint() }
+
+    var desc = gp(prov.share(), "description")
+    var line1 = "TRACE|{\"case\":\"case_2_provider_fetch_and_redirects\",\"op\":\"case_2_provider_fetch_and_redirects\",\"step\":1"
+    line1 = line1 + ",\"id\":" + json_str(gp(prov.share(), "id").as_str())
+    line1 = line1 + ",\"localId\":" + json_str(LOCAL_FETCH_PROVIDER_ID)
+    line1 = line1 + ",\"available\":" + json_bool(call_0(gp(prov.share(), "available"), prov.share()).as_bool())
+    line1 = line1 + ",\"descLangCount\":" + desc.own_enumerable_string_keys().len().to(Str)
+    line1 = line1 + ",\"seenAgent\":" + json_str(gp(mock_st.share(), "seenAgent").as_str())
+    line1 = line1 + ",\"textKind\":" + json_str(gp(gp(r_text.share(), "body"), "kind").as_str())
+    line1 = line1 + ",\"textContent\":" + json_str(gp(gp(r_text.share(), "body"), "content").as_str())
+    line1 = line1 + ",\"textStatus\":" + gp(r_text.share(), "statusCode").as_int().to(Str)
+    line1 = line1 + ",\"textTruncated\":" + json_bool(gp(r_text, "truncated").as_bool())
+    line1 = line1 + ",\"htmlKind\":" + json_str(gp(gp(r_html.share(), "body"), "kind").as_str())
+    line1 = line1 + ",\"htmlContent\":" + json_str(gp(gp(r_html, "body"), "content").as_str())
+    line1 = line1 + ",\"status404\":" + gp(r_404.share(), "statusCode").as_int().to(Str)
+    line1 = line1 + ",\"content404\":" + json_str(gp(gp(r_404, "body"), "content").as_str())
+    line1 = line1 + ",\"clBigCode\":" + json_str(err_code_of(cl_big))
+    line1 = line1 + ",\"streamContent\":" + json_str(gp(gp(r_stream.share(), "body"), "content").as_str())
+    line1 = line1 + ",\"streamTruncated\":" + json_bool(gp(r_stream, "truncated").as_bool())
+    line1 = line1 + ",\"exactContent\":" + json_str(gp(gp(r_exact.share(), "body"), "content").as_str())
+    line1 = line1 + ",\"exactTruncated\":" + json_bool(gp(r_exact, "truncated").as_bool())
+    line1 = line1 + ",\"charsContent\":" + json_str(gp(gp(r_chars.share(), "body"), "content").as_str())
+    line1 = line1 + ",\"charsTruncated\":" + json_bool(gp(r_chars, "truncated").as_bool())
+    line1 = line1 + ",\"latinContent\":" + json_str(gp(gp(r_latin, "body"), "content").as_str())
+    line1 = line1 + ",\"gbkContent\":" + json_str(gp(gp(r_gbk, "body"), "content").as_str())
+    line1 = line1 + ",\"malformedOkContent\":" + json_str(gp(gp(r_mok, "body"), "content").as_str())
+    line1 = line1 + ",\"malformedBadEofCode\":" + json_str(err_code_of(m_bad_eof.share()))
+    line1 = line1 + ",\"malformedBadEofMsg\":" + json_str(err_msg_of(m_bad_eof))
+    line1 = line1 + ",\"malformedCutContent\":" + json_str(gp(gp(r_mcut.share(), "body"), "content").as_str())
+    line1 = line1 + ",\"malformedCutTruncated\":" + json_bool(gp(r_mcut, "truncated").as_bool())
+    line1 = line1 + ",\"utf8ReplCodepoint\":" + repl_cp.to(Str)
+    line1 = line1 + ",\"pngCode\":" + json_str(err_code_of(png_r))
+    line1 = line1 + ",\"noCtCode\":" + json_str(err_code_of(no_ct_r))
+    line1 = line1 + ",\"badChCode\":" + json_str(err_code_of(bad_ch_r))
+    line1 = line1 + ",\"preAbortCode\":" + json_str(err_code_of(pre_abort_r))
+    line1 = line1 + "}"
+    say(line1)
+
+    var r_redir = gp(do_fetch(prov.share(), base + "/r1", JsVal.of_undefined()), "value")
+    var cross_r = gp(do_fetch(prov.share(), base + "/cross", JsVal.of_undefined()), "reason")
+    var no_loc_r = gp(do_fetch(prov.share(), base + "/noloc", JsVal.of_undefined()), "reason")
+    var cred_r = gp(do_fetch(prov.share(), base + "/cred-redir", JsVal.of_undefined()), "reason")
+    var over_hop_r = gp(do_fetch(create_http_fetch_provider(mk_limits(5000000, 100000, 5000, 1, "probe-agent/1.0")), base + "/hop-loop", JsVal.of_undefined()), "reason")
+    var zero_direct = gp(do_fetch(create_http_fetch_provider(mk_limits(5000000, 100000, 5000, 0, "probe-agent/1.0")), base + "/text", JsVal.of_undefined()), "value")
+    var zero_redir_r = gp(do_fetch(create_http_fetch_provider(mk_limits(5000000, 100000, 5000, 0, "probe-agent/1.0")), base + "/r1", JsVal.of_undefined()), "reason")
+    var redir_path = gp(parse_fetch_url(gp(r_redir.share(), "url").as_str()), "pathname").as_str()
+
+    var line2 = "TRACE|{\"case\":\"case_2_provider_fetch_and_redirects\",\"op\":\"case_2_provider_fetch_and_redirects\",\"step\":2"
+    line2 = line2 + ",\"redirPath\":" + json_str(redir_path)
+    line2 = line2 + ",\"redirContent\":" + json_str(gp(gp(r_redir, "body"), "content").as_str())
+    line2 = line2 + ",\"crossCode\":" + json_str(err_code_of(cross_r))
+    line2 = line2 + ",\"noLocCode\":" + json_str(err_code_of(no_loc_r.share()))
+    line2 = line2 + ",\"noLocHas302\":" + json_bool(str_contains(err_msg_of(no_loc_r), "HTTP 302"))
+    line2 = line2 + ",\"credRedirCode\":" + json_str(err_code_of(cred_r))
+    line2 = line2 + ",\"overHopCode\":" + json_str(err_code_of(over_hop_r.share()))
+    line2 = line2 + ",\"overHopExceeded\":" + json_bool(str_contains(err_msg_of(over_hop_r), "exceeded the maximum of 1 redirects"))
+    line2 = line2 + ",\"hitCount\":" + gp(mock_st, "hitCount").as_int().to(Str)
+    line2 = line2 + ",\"zeroDirectContent\":" + json_str(gp(gp(zero_direct, "body"), "content").as_str())
+    line2 = line2 + ",\"zeroRedirCode\":" + json_str(err_code_of(zero_redir_r))
+    line2 = line2 + "}"
+    say(line2)
+    reset_web_fetch_transport()
+    say("CASE_PASS|case_2_provider_fetch_and_redirects")
+}
+
+fn try_apply_err(ctx Context, cfg JsVal) Str {
+    try {
+        apply(ctx, cfg)
+        return ""
+    } catch m {
+        return err_msg_of(take_thrown_val(m))
+    }
+}
+
+fn clone_cfg_with(defaults JsVal, key Str, val JsVal) JsVal {
+    var out = JsVal.of_object()
+    var keys = defaults.own_enumerable_string_keys()
+    var i = 0
+    while i < keys.len() {
+        var k = keys.get(i).clone()
+        out.set_str(k.clone(), gp(defaults.share(), k))
+        i = i + 1
+    }
+    out.set_str(key, val)
+    return out
+}
+
+fn case_3_plugin_config_and_apply() void {
+    var schema = config_schema()
+    var defaults = schema_resolve(JsVal.of_object(), schema, SchemaOptions.empty()).value
+    var inj = inject()
+    var inj_json = "["
+    var i = 0
+    while i < inj.len() {
+        if i > 0 { inj_json = inj_json + "," }
+        inj_json = inj_json + json_str(inj.get(i).clone())
+        i = i + 1
+    }
+    inj_json = inj_json + "]"
+
+    var ctx0 = Context.new()
+    var web0 = create_web_runtime(ctx0.js_val.share(), JsVal.of_object())
+    var ctx0_js = ctx0.js_val
+    var _sw0 = proxy_set(ctx0_js.share(), JsKey.str("web"), web0, ctx0_js.share())
+    var c0 = Context { js_val: ctx0_js, root_id: ctx0.root_id }
+
+    var zero_resp_msg = try_apply_err(c0, clone_cfg_with(defaults.share(), "maxResponseBytes", JsVal.of_int(0)))
+    var zero_to_msg = try_apply_err(c0, clone_cfg_with(defaults.share(), "timeoutMs", JsVal.of_int(0)))
+    var big_to_msg = try_apply_err(c0, clone_cfg_with(defaults.share(), "timeoutMs", JsVal.of_float(2147483648.0d)))
+    var frac_r_msg = try_apply_err(c0, clone_cfg_with(defaults.share(), "maxRedirects", JsVal.of_float(1.5d)))
+    var neg_r_msg = try_apply_err(c0, clone_cfg_with(defaults.share(), "maxRedirects", JsVal.of_int(-1)))
+
+    var line1 = "TRACE|{\"case\":\"case_3_plugin_config_and_apply\",\"op\":\"case_3_plugin_config_and_apply\",\"step\":1"
+    line1 = line1 + ",\"pluginName\":" + json_str(name)
+    line1 = line1 + ",\"inject\":" + inj_json
+    line1 = line1 + ",\"defaultUserAgent\":" + json_str(DEFAULT_USER_AGENT)
+    line1 = line1 + ",\"hasDefaultExport\":false"
+    line1 = line1 + ",\"defMaxBytes\":" + gp(defaults.share(), "maxResponseBytes").as_int().to(Str)
+    line1 = line1 + ",\"defMaxChars\":" + gp(defaults.share(), "maxBodyChars").as_int().to(Str)
+    line1 = line1 + ",\"defTimeoutMs\":" + gp(defaults.share(), "timeoutMs").as_int().to(Str)
+    line1 = line1 + ",\"defMaxRedirects\":" + gp(defaults.share(), "maxRedirects").as_int().to(Str)
+    line1 = line1 + ",\"defUserAgent\":" + json_str(gp(defaults, "userAgent").as_str())
+    line1 = line1 + ",\"zeroRespRejected\":" + json_bool(zero_resp_msg.len() > 0)
+    line1 = line1 + ",\"zeroTimeoutRejected\":" + json_bool(zero_to_msg.len() > 0)
+    line1 = line1 + ",\"bigTimeoutHasLimit\":" + json_bool(str_contains(big_to_msg, "2147483647"))
+    line1 = line1 + ",\"fracRedirHasInt\":" + json_bool(str_contains(frac_r_msg, "non-negative integer"))
+    line1 = line1 + ",\"negRedirHasInt\":" + json_bool(str_contains(neg_r_msg, "non-negative integer"))
+    line1 = line1 + "}"
+    say(line1)
+
+    var mock_st = JsVal.of_object()
+    set_web_fetch_transport(mk_mock_cb("transport", mock_st))
+
+    var ctx = Context.new()
+    var web = create_web_runtime(ctx.js_val.share(), JsVal.of_object())
+    var ctx_js = ctx.js_val
+    var _sw = proxy_set(ctx_js.share(), JsKey.str("web"), web.share(), ctx_js.share())
+    var c = Context { js_val: ctx_js, root_id: ctx.root_id }
+    var ok_cfg = clone_cfg_with(defaults.share(), "maxRedirects", JsVal.of_int(0))
+    apply(c, ok_cfg)
+
+    var listed_obj = call_0(gp(web.share(), "listProviders"), web.share())
+    var fetch_arr = gp(listed_obj, "fetch")
+    var ids_json = "["
+    var j = 0
+    while j < fetch_arr.arr_len() {
+        if j > 0 { ids_json = ids_json + "," }
+        ids_json = ids_json + json_str(gp(fetch_arr.arr_get(j), "id").as_str())
+        j = j + 1
+    }
+    ids_json = ids_json + "]"
+
+    var req = JsVal.of_object()
+    req.set_str("url", JsVal.of_str("http://127.0.0.1:4567/ok"))
+    var fetched = gp(await_settled(call_2(gp(web.share(), "fetch"), web, req, JsVal.of_undefined())), "value")
+
+    var line2 = "TRACE|{\"case\":\"case_3_plugin_config_and_apply\",\"op\":\"case_3_plugin_config_and_apply\",\"step\":2"
+    line2 = line2 + ",\"listedFetchIds\":" + ids_json
+    line2 = line2 + ",\"fetchedKind\":" + json_str(gp(gp(fetched.share(), "body"), "kind").as_str())
+    line2 = line2 + ",\"fetchedContent\":" + json_str(gp(gp(fetched.share(), "body"), "content").as_str())
+    line2 = line2 + ",\"fetchedStatus\":" + gp(fetched, "statusCode").as_int().to(Str)
+    line2 = line2 + "}"
+    say(line2)
+    reset_web_fetch_transport()
+    say("CASE_PASS|case_3_plugin_config_and_apply")
+}
+
+fn main() {
+    case_1_policy_rules()
+    case_2_provider_fetch_and_redirects()
+    case_3_plugin_config_and_apply()
+    say("ALL_SPEC_PASS|3")
+}

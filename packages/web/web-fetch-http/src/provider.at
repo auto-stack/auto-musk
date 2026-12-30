@@ -1,0 +1,704 @@
+// Pure Auto `@deepseek-ai/dsh-web-fetch-http/provider` mirrored from
+// `packages/web/web-fetch-http/src/provider.ts`
+// (blob a8b0217593b7d9e9f494f63ee4d47ca64cd72c1b) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+//
+// Node `undici.fetch` is abstracted via pure-Auto transport seam
+// `set_web_fetch_transport` / `reset_web_fetch_transport` (disclosed in `provider.toml` `[gaps]`).
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cordis.index.take_thrown_val
+use cordis.index.throw_js_val
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.define_data_descriptor
+use cosmokit.index.is_nullable
+use dsh_timeout.index.deadline
+use dsh_timeout.index.sym_dispose
+use dsh_timeout.index.timeout_of
+use dsh_web.index.web_error_create
+use policy.classify_content_type
+use policy.decoder_for_charset
+use policy.is_same_origin
+use policy.parse_charset
+use policy.resolve_url
+use policy.validate_fetch_url
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_ARRAY int = 5
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+const FN_CLASS int = 2
+
+/// Stable id this provider registers under.
+pub const LOCAL_FETCH_PROVIDER_ID Str = "http"
+
+/// Resolved provider limits (`HttpFetchLimits`).
+pub type HttpFetchLimits {
+    pub max_response_bytes f64
+    pub max_body_chars f64
+    pub timeout_ms f64
+    pub max_redirects int
+    pub user_agent Str
+}
+
+var _wfh_transport_box List<JsVal> = List<JsVal>.new()
+var _wfh_proto_box List<JsVal> = List<JsVal>.new()
+var _wfh_ctor_box List<JsVal> = List<JsVal>.new()
+
+/// Install a pure-Auto transport function `(url, init) -> Promise<Response>`.
+pub fn set_web_fetch_transport(transport_fn JsVal) void {
+    _wfh_transport_box = List<JsVal>.new()
+    _wfh_transport_box.push(transport_fn)
+}
+
+/// Remove the installed transport seam so requests reject with `WEB_PROVIDER_ERROR`.
+pub fn reset_web_fetch_transport() void {
+    _wfh_transport_box = List<JsVal>.new()
+}
+
+fn wfh_get_transport() JsVal {
+    if _wfh_transport_box.len() > 0 {
+        return _wfh_transport_box.get(0).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn wfh_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || obj.tag() != TAG_OBJECT {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn wfh_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn wfh_call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn wfh_call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wfh_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn wfh_is_aborted(sig JsVal) bool {
+    if is_nullable(sig.share()) || sig.tag() != TAG_OBJECT {
+        return false
+    }
+    var ab = wfh_gp(sig, "aborted")
+    return ab.tag() == TAG_BOOL && ab.as_bool()
+}
+
+fn wfh_is_redirect_status(status int) bool {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fn wfh_err_to_str(err JsVal) Str {
+    if err.tag() == TAG_STR {
+        return err.as_str()
+    }
+    if err.tag() == TAG_OBJECT {
+        var name = wfh_gp(err.share(), "name")
+        var msg = wfh_gp(err.share(), "message")
+        if name.tag() == TAG_STR && msg.tag() == TAG_STR && msg.as_str().len() > 0 {
+            return name.as_str() + ": " + msg.as_str()
+        }
+        if msg.tag() == TAG_STR {
+            return msg.as_str()
+        }
+        if name.tag() == TAG_STR {
+            return name.as_str()
+        }
+    }
+    if err.tag() == TAG_INT {
+        return err.as_int().to(Str)
+    }
+    return "Error"
+}
+
+fn wfh_translate_abort_or_network(err JsVal, signal JsVal) JsVal {
+    var timeout = timeout_of(signal.share(), JsVal.of_str("WEB_FETCH_TIMEOUT"))
+    if timeout.tag() != 0 {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", timeout)
+        return web_error_create("web fetch timed out", "WEB_FETCH_TIMEOUT", opts)
+    }
+    if wfh_is_aborted(signal) {
+        var opts = JsVal.of_object()
+        opts.set_str("cause", err)
+        return web_error_create("web fetch aborted", "WEB_ABORTED", opts)
+    }
+    var opts = JsVal.of_object()
+    opts.set_str("cause", err.share())
+    return web_error_create("web fetch failed: " + wfh_err_to_str(err), "WEB_PROVIDER_ERROR", opts)
+}
+
+fn wfh_dispose_deadline(d JsVal) void {
+    var disp = proxy_get(d.share(), JsKey.sym(sym_dispose()), d.share())
+    if disp.tag() == TAG_FUNC {
+        var _r = wfh_call_0(disp, d)
+        return
+    }
+    var disp_m = wfh_gp(d.share(), "dispose")
+    if disp_m.tag() == TAG_FUNC {
+        var _r = wfh_call_0(disp_m, d)
+    }
+}
+
+fn wfh_cancel_body(response JsVal, on_done JsVal) JsVal {
+    var body = wfh_gp(response, "body")
+    if is_nullable(body.share()) || body.tag() != TAG_OBJECT {
+        return wfh_call_0(on_done, JsVal.of_undefined())
+    }
+    var cancel_fn = wfh_gp(body.share(), "cancel")
+    if cancel_fn.tag() != TAG_FUNC {
+        return wfh_call_0(on_done, JsVal.of_undefined())
+    }
+    var p = promise_resolve(JsVal.of_undefined())
+    try {
+        p = promise_resolve(wfh_call_0(cancel_fn, body))
+    } catch _m {
+        return wfh_call_0(on_done, JsVal.of_undefined())
+    }
+    return promise_then(p, on_done.share(), on_done)
+}
+
+fn wfh_header_get(response JsVal, name Str) JsVal {
+    var headers = wfh_gp(response, "headers")
+    if is_nullable(headers.share()) || headers.tag() != TAG_OBJECT {
+        return JsVal.of_null()
+    }
+    var get_fn = wfh_gp(headers.share(), "get")
+    if get_fn.tag() == TAG_FUNC {
+        var v = wfh_call_1(get_fn, headers, JsVal.of_str(name))
+        if v.tag() == 0 {
+            return JsVal.of_null()
+        }
+        return v
+    }
+    var prop = wfh_gp(headers, name)
+    if prop.tag() == 0 {
+        return JsVal.of_null()
+    }
+    return prop
+}
+
+fn wfh_parse_header_number(s Str) f64 {
+    var start = 0
+    var end = s.len()
+    while start < end && s.char_at(start).to_codepoint() <= 32 { start = start + 1 }
+    while end > start && s.char_at(end - 1).to_codepoint() <= 32 { end = end - 1 }
+    if start >= end {
+        return 0.0d
+    }
+    var trimmed = s.slice(start, end).to(Str)
+    var val = 0.0d
+    var saw_digit = false
+    var i = 0
+    while i < trimmed.len() {
+        var cp = trimmed.char_at(i).to_codepoint()
+        if cp < 48 || cp > 57 {
+            // Non-numeric Content-Length behaves like NaN (not finite -> ignored).
+            return 0.0d / 0.0d
+        }
+        saw_digit = true
+        val = val * 10.0d + (cp - 48).to(f64)
+        i = i + 1
+    }
+    if !saw_digit {
+        return 0.0d / 0.0d
+    }
+    return val
+}
+
+fn wfh_is_finite(v f64) bool {
+    return (v - v) == 0.0d
+}
+
+fn wfh_num_to_msg(v f64) Str {
+    if !wfh_is_finite(v) {
+        return "0"
+    }
+    var iv = v.to(int)
+    if iv.to(f64) == v {
+        return iv.to(Str)
+    }
+    return v.to(Str)
+}
+
+fn wfh_chunk_bytes(val JsVal) JsVal {
+    if val.tag() == TAG_ARRAY {
+        return val
+    }
+    if val.tag() == TAG_OBJECT {
+        var b = wfh_gp(val, "bytes")
+        if b.tag() == TAG_ARRAY {
+            return b
+        }
+    }
+    return JsVal.of_array()
+}
+
+fn wfh_decode_finish(st JsVal, bytes JsVal, truncated_by_bytes bool) JsVal {
+    var decoder = wfh_gp(st.share(), "decoder")
+    var limits = wfh_gp(st.share(), "limits")
+    var kind = wfh_gp(st.share(), "kind").as_str()
+    var final_url = wfh_gp(st.share(), "finalUrl")
+    var status_code = wfh_gp(st, "statusCode").as_int()
+    var max_body_chars = wfh_gp(limits, "maxBodyChars").as_f64()
+
+    var fatal_v = wfh_gp(decoder.share(), "fatal")
+    var fatal = fatal_v.tag() == TAG_BOOL && fatal_v.as_bool()
+    var opts = JsVal.of_object()
+    opts.set_str("stream", JsVal.of_bool(fatal && truncated_by_bytes))
+    var decode_fn = wfh_gp(decoder.share(), "decode")
+    var decoded = ""
+    var decode_failed = false
+    var decode_err = JsVal.of_undefined()
+    try {
+        var dv = wfh_call_2(decode_fn, decoder, bytes, opts)
+        decoded = dv.as_str()
+    } catch m {
+        decode_failed = true
+        decode_err = take_thrown_val(m)
+    }
+    if decode_failed {
+        var eopts = JsVal.of_object()
+        eopts.set_str("cause", decode_err)
+        return promise_reject(web_error_create("response body is not valid UTF-8 for the malformed charset declaration", "WEB_UNSUPPORTED_CONTENT_TYPE", eopts))
+    }
+
+    var truncated_by_chars = decoded.len().to(f64) > max_body_chars
+    // Count UTF-16 code units accurately for JS `.length` / `.slice(0, maxBodyChars)`.
+    var u16_len = 0
+    var c_idx = 0
+    var cut_idx = decoded.len()
+    var found_cut = false
+    while c_idx < decoded.len() {
+        var cp = decoded.char_at(c_idx).to_codepoint()
+        var step = 1
+        if cp > 0xFFFF {
+            step = 2
+        }
+        if !found_cut && (u16_len + step).to(f64) > max_body_chars {
+            cut_idx = c_idx
+            found_cut = true
+        }
+        u16_len = u16_len + step
+        c_idx = c_idx + 1
+    }
+    truncated_by_chars = u16_len.to(f64) > max_body_chars
+    var content = decoded
+    if truncated_by_chars {
+        content = decoded.slice(0, cut_idx).to(Str)
+    }
+
+    var body_obj = JsVal.of_object()
+    body_obj.set_str("kind", JsVal.of_str(kind))
+    body_obj.set_str("content", JsVal.of_str(content))
+
+    var result = JsVal.of_object()
+    var to_str_fn = wfh_gp(final_url.share(), "toString")
+    var url_str = wfh_call_0(to_str_fn, final_url)
+    result.set_str("url", url_str)
+    result.set_str("statusCode", JsVal.of_int(status_code))
+    result.set_str("body", body_obj)
+    result.set_str("truncated", JsVal.of_bool(truncated_by_bytes || truncated_by_chars))
+    return promise_resolve(result)
+}
+
+fn wfh_reader_cancel_then(reader JsVal, settle_fn JsVal) JsVal {
+    var cancel_fn = wfh_gp(reader.share(), "cancel")
+    if cancel_fn.tag() != TAG_FUNC {
+        return wfh_call_0(settle_fn, JsVal.of_undefined())
+    }
+    var p = promise_resolve(JsVal.of_undefined())
+    try {
+        p = promise_resolve(wfh_call_0(cancel_fn, reader))
+    } catch _m {
+        return wfh_call_0(settle_fn, JsVal.of_undefined())
+    }
+    return promise_then(p, settle_fn.share(), settle_fn)
+}
+
+fn wfh_read_loop(st JsVal) JsVal {
+    var reader = wfh_gp(st.share(), "reader")
+    var read_fn = wfh_gp(reader.share(), "read")
+    var p = promise_resolve(JsVal.of_undefined())
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        p = promise_resolve(wfh_call_0(read_fn, reader))
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if threw {
+        var sig = wfh_gp(st.share(), "signal")
+        var trans = wfh_translate_abort_or_network(err, sig)
+        var est = JsVal.of_object()
+        est.set_str("err", trans)
+        return wfh_reader_cancel_then(reader, wfh_mk_cb("reject_saved", est))
+    }
+    return promise_then(p, wfh_mk_cb("read_step_ok", st.share()), wfh_mk_cb("read_step_err", st))
+}
+
+fn wfh_start_read_capped(st JsVal) JsVal {
+    var response = wfh_gp(st.share(), "response")
+    var limits = wfh_gp(st.share(), "limits")
+    var max_bytes = wfh_gp(limits, "maxResponseBytes").as_f64()
+
+    var declared = wfh_header_get(response.share(), "content-length")
+    if declared.tag() == TAG_STR {
+        var len_v = wfh_parse_header_number(declared.as_str())
+        if wfh_is_finite(len_v) && len_v > max_bytes {
+            var est = JsVal.of_object()
+            est.set_str("err", web_error_create("response exceeds the maximum of " + wfh_num_to_msg(max_bytes) + " bytes", "WEB_FETCH_TOO_LARGE", JsVal.of_undefined()))
+            return wfh_cancel_body(response, wfh_mk_cb("reject_saved", est))
+        }
+    }
+
+    var body = wfh_gp(response.share(), "body")
+    if is_nullable(body.share()) || body.tag() != TAG_OBJECT {
+        return wfh_decode_finish(st, JsVal.of_array(), false)
+    }
+    var get_reader = wfh_gp(body.share(), "getReader")
+    if get_reader.tag() != TAG_FUNC {
+        return wfh_decode_finish(st, JsVal.of_array(), false)
+    }
+    var reader = wfh_call_0(get_reader, body)
+    st.set_str("reader", reader)
+    st.set_str("bytes", JsVal.of_array())
+    st.set_str("maxBytes", JsVal.of_float(max_bytes))
+    st.set_str("truncatedByBytes", JsVal.of_bool(false))
+    return wfh_read_loop(st)
+}
+
+fn wfh_handle_response(st JsVal, response JsVal) JsVal {
+    var limits = wfh_gp(st.share(), "limits")
+    var current_url = wfh_gp(st.share(), "currentUrl")
+    var redirects_followed = wfh_gp(st.share(), "redirectsFollowed").as_int()
+    var max_redirects = wfh_gp(limits.share(), "maxRedirects").as_int()
+    var status = wfh_gp(response.share(), "status").as_int()
+
+    if wfh_is_redirect_status(status) {
+        if redirects_followed >= max_redirects {
+            var est = JsVal.of_object()
+            est.set_str("err", web_error_create("exceeded the maximum of " + max_redirects.to(Str) + " redirects", "WEB_REDIRECT_BLOCKED", JsVal.of_undefined()))
+            return wfh_cancel_body(response, wfh_mk_cb("reject_saved", est))
+        }
+        var location = wfh_header_get(response.share(), "location")
+        if is_nullable(location.share()) || location.tag() != TAG_STR {
+            var est = JsVal.of_object()
+            est.set_str("err", web_error_create("redirect response (HTTP " + status.to(Str) + ") without a Location header", "WEB_PROVIDER_ERROR", JsVal.of_undefined()))
+            return wfh_cancel_body(response, wfh_mk_cb("reject_saved", est))
+        }
+        var threw = false
+        var err = JsVal.of_undefined()
+        var validated = JsVal.of_undefined()
+        try {
+            var target = resolve_url(location.as_str(), current_url.share())
+            var t_str = wfh_call_0(wfh_gp(target.share(), "toString"), target).as_str()
+            validated = validate_fetch_url(t_str)
+            if !is_same_origin(validated.share(), current_url) {
+                var origin_s = wfh_gp(validated.share(), "origin").as_str()
+                throw_js_val(web_error_create("cross-origin redirect to " + origin_s + " is not followed automatically; retry against that URL directly", "WEB_REDIRECT_BLOCKED", JsVal.of_undefined()))
+            }
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            var est = JsVal.of_object()
+            est.set_str("err", err)
+            return wfh_cancel_body(response, wfh_mk_cb("reject_saved", est))
+        }
+        st.set_str("currentUrl", validated)
+        st.set_str("redirectsFollowed", JsVal.of_int(redirects_followed + 1))
+        return wfh_cancel_body(response, wfh_mk_cb("next_hop", st))
+    }
+
+    var content_type = wfh_header_get(response.share(), "content-type")
+    var kind = classify_content_type(content_type.share())
+    if kind.tag() == 0 {
+        var ct_label = "unknown"
+        if content_type.tag() == TAG_STR {
+            ct_label = content_type.as_str()
+        }
+        var est = JsVal.of_object()
+        est.set_str("err", web_error_create("unsupported content type \"" + ct_label + "\"", "WEB_UNSUPPORTED_CONTENT_TYPE", JsVal.of_undefined()))
+        return wfh_cancel_body(response, wfh_mk_cb("reject_saved", est))
+    }
+
+    var threw = false
+    var err = JsVal.of_undefined()
+    var decoder = JsVal.of_undefined()
+    try {
+        decoder = decoder_for_charset(parse_charset(content_type))
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if threw {
+        var est = JsVal.of_object()
+        est.set_str("err", err)
+        return wfh_cancel_body(response, wfh_mk_cb("reject_saved", est))
+    }
+
+    st.set_str("response", response)
+    st.set_str("finalUrl", current_url)
+    st.set_str("statusCode", JsVal.of_int(status))
+    st.set_str("kind", kind)
+    st.set_str("decoder", decoder)
+    return wfh_start_read_capped(st)
+}
+
+fn wfh_request_once(st JsVal) JsVal {
+    var limits = wfh_gp(st.share(), "limits")
+    var current_url = wfh_gp(st.share(), "currentUrl")
+    var signal = wfh_gp(st.share(), "signal")
+    var user_agent = wfh_gp(limits, "userAgent")
+
+    var headers = JsVal.of_object()
+    headers.set_str("user-agent", user_agent)
+    headers.set_str("accept", JsVal.of_str("text/html,application/xhtml+xml,text/*;q=0.9,application/json;q=0.8"))
+
+    var init = JsVal.of_object()
+    init.set_str("method", JsVal.of_str("GET"))
+    init.set_str("redirect", JsVal.of_str("manual"))
+    init.set_str("headers", headers)
+    init.set_str("signal", signal.share())
+
+    var transport = wfh_get_transport()
+    if transport.tag() != TAG_FUNC {
+        return promise_reject(wfh_translate_abort_or_network(JsVal.of_str("Error: no web fetch transport installed"), signal))
+    }
+
+    var p = promise_resolve(JsVal.of_undefined())
+    var threw = false
+    var err = JsVal.of_undefined()
+    try {
+        p = promise_resolve(wfh_call_2(transport, JsVal.of_undefined(), current_url, init))
+    } catch m {
+        threw = true
+        err = take_thrown_val(m)
+    }
+    if threw {
+        return promise_reject(wfh_translate_abort_or_network(err, signal))
+    }
+    return promise_then(p, wfh_mk_cb("req_ok", st.share()), wfh_mk_cb("req_err", st))
+}
+
+fn wfh_fetch_impl(limits JsVal, request JsVal, signal JsVal) JsVal {
+    try {
+        if wfh_is_aborted(signal.share()) {
+            return promise_reject(web_error_create("web fetch aborted", "WEB_ABORTED", JsVal.of_undefined()))
+        }
+        var timeout_ms = wfh_gp(limits.share(), "timeoutMs")
+        var d = deadline(signal, timeout_ms, "WEB_FETCH_TIMEOUT")
+        var d_sig = wfh_gp(d.share(), "signal")
+
+        var url_val = wfh_gp(request, "url")
+        var url_str = ""
+        if url_val.tag() == TAG_STR {
+            url_str = url_val.as_str()
+        }
+        var threw = false
+        var err = JsVal.of_undefined()
+        var current_url = JsVal.of_undefined()
+        try {
+            current_url = validate_fetch_url(url_str)
+        } catch m {
+            threw = true
+            err = take_thrown_val(m)
+        }
+        if threw {
+            wfh_dispose_deadline(d)
+            return promise_reject(err)
+        }
+
+        var st = JsVal.of_object()
+        st.set_str("limits", limits)
+        st.set_str("currentUrl", current_url)
+        st.set_str("signal", d_sig)
+        st.set_str("redirectsFollowed", JsVal.of_int(0))
+
+        var p = wfh_request_once(st)
+        var dst = JsVal.of_object()
+        dst.set_str("deadline", d)
+        return promise_then(p, wfh_mk_cb("dispose_ok", dst.share()), wfh_mk_cb("dispose_err", dst))
+    } catch m {
+        return promise_reject(take_thrown_val(m))
+    }
+}
+
+fn wfh_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "ctor" {
+        return create_http_fetch_provider(wfh_arg(args, 0))
+    }
+    if op == "available" {
+        return JsVal.of_bool(true)
+    }
+    if op == "fetch" {
+        return wfh_fetch_impl(st, wfh_arg(args, 0), wfh_arg(args, 1))
+    }
+    if op == "dispose_ok" {
+        wfh_dispose_deadline(wfh_gp(st, "deadline"))
+        return wfh_arg(args, 0)
+    }
+    if op == "dispose_err" {
+        wfh_dispose_deadline(wfh_gp(st, "deadline"))
+        return promise_reject(wfh_arg(args, 0))
+    }
+    if op == "reject_saved" {
+        return promise_reject(wfh_gp(st, "err"))
+    }
+    if op == "next_hop" {
+        return wfh_request_once(st)
+    }
+    if op == "req_ok" {
+        return wfh_handle_response(st, wfh_arg(args, 0))
+    }
+    if op == "req_err" {
+        var sig = wfh_gp(st, "signal")
+        return promise_reject(wfh_translate_abort_or_network(wfh_arg(args, 0), sig))
+    }
+    if op == "read_step_err" {
+        var reader = wfh_gp(st.share(), "reader")
+        var sig = wfh_gp(st, "signal")
+        var trans = wfh_translate_abort_or_network(wfh_arg(args, 0), sig)
+        var est = JsVal.of_object()
+        est.set_str("err", trans)
+        return wfh_reader_cancel_then(reader, wfh_mk_cb("reject_saved", est))
+    }
+    if op == "read_step_ok" {
+        var chunk = wfh_arg(args, 0)
+        var done_v = wfh_gp(chunk.share(), "done")
+        var is_done = done_v.tag() == TAG_BOOL && done_v.as_bool()
+        var reader = wfh_gp(st.share(), "reader")
+        if is_done {
+            var finish_st = JsVal.of_object()
+            finish_st.set_str("st", st.share())
+            finish_st.set_str("bytes", wfh_gp(st.share(), "bytes"))
+            finish_st.set_str("truncated", JsVal.of_bool(false))
+            return wfh_reader_cancel_then(reader, wfh_mk_cb("decode_after_cancel", finish_st))
+        }
+        var bytes = wfh_gp(st.share(), "bytes")
+        var max_bytes = wfh_gp(st.share(), "maxBytes").as_f64()
+        var val = wfh_chunk_bytes(wfh_gp(chunk, "value"))
+        var total = bytes.arr_len()
+        var remaining_f = max_bytes - total.to(f64)
+        var val_len = val.arr_len()
+        if val_len.to(f64) > remaining_f {
+            var rem = remaining_f.to(int)
+            var i = 0
+            while i < rem && i < val_len {
+                bytes.arr_push(val.arr_get(i))
+                i = i + 1
+            }
+            var finish_st = JsVal.of_object()
+            finish_st.set_str("st", st.share())
+            finish_st.set_str("bytes", bytes)
+            finish_st.set_str("truncated", JsVal.of_bool(true))
+            return wfh_reader_cancel_then(reader, wfh_mk_cb("decode_after_cancel", finish_st))
+        }
+        var j = 0
+        while j < val_len {
+            bytes.arr_push(val.arr_get(j))
+            j = j + 1
+        }
+        return wfh_read_loop(st)
+    }
+    if op == "decode_after_cancel" {
+        var dst = wfh_gp(st.share(), "st")
+        var bytes = wfh_gp(st.share(), "bytes")
+        var trunc = wfh_gp(st, "truncated").as_bool()
+        return wfh_decode_finish(dst, bytes, trunc)
+    }
+    return JsVal.of_undefined()
+}
+
+type WfhCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return wfh_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = WfhCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn wfh_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), WfhCb { op: op, st: st })
+}
+
+fn wfh_build_description() JsVal {
+    var d = JsVal.of_object()
+    d.set_str("en", JsVal.of_str("Free, and can reach intranet and local addresses. Does not support pages that need JavaScript or sign-in, or PDFs."))
+    d.set_str("zh", JsVal.of_str("免费，可访问内网和本机。不支持需要 JavaScript 或登录的页面，也不支持 PDF。"))
+    d.set_str("ja", JsVal.of_str("無料で、イントラネットやローカルのアドレスにもアクセスできます。JavaScript やログインが必要なページ、PDF には対応しません。"))
+    d.set_str("es", JsVal.of_str("Gratis y puede acceder a direcciones de la intranet y locales. No admite páginas que requieran JavaScript o inicio de sesión, ni PDF."))
+    d.set_str("fr", JsVal.of_str("Gratuit, et accède aux adresses intranet et locales. Ne prend pas en charge les pages nécessitant JavaScript ou une connexion, ni les PDF."))
+    d.set_str("de", JsVal.of_str("Kostenlos und erreicht auch Intranet- und lokale Adressen. Keine Seiten, die JavaScript oder eine Anmeldung erfordern, und keine PDFs."))
+    d.set_str("ru", JsVal.of_str("Бесплатно, доступны адреса интрасети и локальные адреса. Не поддерживает страницы, требующие JavaScript или входа, а также PDF."))
+    d.set_str("pt", JsVal.of_str("Gratuito e acessa endereços da intranet e locais. Não oferece suporte a páginas que exigem JavaScript ou login, nem a PDFs."))
+    return d
+}
+
+/// Shared prototype for `HttpFetchProvider`.
+pub fn js_http_fetch_provider_proto() JsVal {
+    if _wfh_proto_box.len() == 0 {
+        var p = JsVal.of_object()
+        _wfh_proto_box.push(p.move)
+    }
+    return _wfh_proto_box.get(0).share()
+}
+
+/// JS constructor for `HttpFetchProvider`.
+pub fn js_http_fetch_provider_ctor() JsVal {
+    if _wfh_ctor_box.len() == 0 {
+        var proto = js_http_fetch_provider_proto()
+        var cb JsCallable = WfhCb { op: "ctor", st: JsVal.of_undefined() }
+        var ctor = register_js_function("HttpFetchProvider", FN_CLASS, true, proto.share(), cb)
+        var _dc = define_data_descriptor(proto, JsKey.str("constructor"), ctor.share(), true, false, true)
+        _wfh_ctor_box.push(ctor.move)
+    }
+    return _wfh_ctor_box.get(0).share()
+}
+
+/// Construct an `HttpFetchProvider` JS object bound to `limits`.
+pub fn create_http_fetch_provider(limits JsVal) JsVal {
+    var _c = js_http_fetch_provider_ctor()
+    var inst = JsVal.of_object_with_proto(js_http_fetch_provider_proto())
+    inst.set_str("id", JsVal.of_str(LOCAL_FETCH_PROVIDER_ID))
+    inst.set_str("description", wfh_build_description())
+    inst.set_str("available", wfh_mk_cb("available", JsVal.of_undefined()))
+    inst.set_str("fetch", wfh_mk_cb("fetch", limits))
+    return inst
+}
