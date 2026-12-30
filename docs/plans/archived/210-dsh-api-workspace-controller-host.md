@@ -1,6 +1,6 @@
 # PLAN-210 · `@deepseek-ai/dsh-api-workspace-controller` 宿主控制器与目录选择器（**第 1/2 片，7/10 文件**）
 
-> 状态：实施中（2026-12-30） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
+> 状态：已完成并归档（2026-12-30） · 锚点 `9c2670d3bce5275e0d1610272958121af87787bb`（`dsh-v0.2.2-rc.5`）
 > 上游包：`@deepseek-ai/dsh-api-workspace-controller`（Host 7 份源文件；余下 3 份 `src/client/{model,service,index}.ts` 交接 `PLAN-211`）
 > 号段约定：Desktop 直连关键路径 `PLAN-201+`（与并行 `PLAN-176~199` 物理隔离）
 
