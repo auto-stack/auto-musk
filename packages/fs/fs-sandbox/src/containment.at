@@ -1,0 +1,259 @@
+// Pure Auto `@deepseek-ai/dsh-fs-sandbox` path containment mechanics mirrored from
+// `packages/fs/fs-sandbox/src/containment.ts`
+// (blob d3706c3b9d56ad277f79ae0b2c869ae32d8b6aad) @ 9c2670d3bce5275e0d1610272958121af87787bb.
+
+use cordis.index.JsCallable
+use cordis.index.promise_reject
+use cordis.index.promise_resolve
+use cordis.index.promise_then
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use dsh_fs.index.fs_error_from_errno
+use dsh_fs_local.index.get_fs_host
+
+const TAG_BOOL int = 2
+const TAG_INT int = 3
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+const FN_REGULAR int = 0
+
+fn ct_gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn ct_arg(args List<JsVal>, idx int) JsVal {
+    if idx < args.len() {
+        return args.get(idx).share()
+    }
+    return JsVal.of_undefined()
+}
+
+fn ct_call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn ct_is_missing(error JsVal) bool {
+    var code_v = ct_gp(error, "code")
+    if code_v.tag() != TAG_STR {
+        return false
+    }
+    var code = code_v.as_str()
+    return code == "ENOENT" || code == "ENOTDIR"
+}
+
+fn ct_lower(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp >= 65 && cp <= 90 {
+            out = out + char.from_codepoint(cp + 32).to(Str)
+        } else {
+            out = out + char.from_codepoint(cp).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn ct_comparable_path(path Str, case_sensitive bool) Str {
+    if case_sensitive {
+        return path
+    }
+    return ct_lower(path)
+}
+
+fn ct_host_platform() Str {
+    var host = get_fs_host()
+    var pv = ct_gp(host, "platform")
+    if pv.tag() == TAG_STR {
+        return pv.as_str()
+    }
+    return "linux"
+}
+
+fn ct_host_sep() Str {
+    if ct_host_platform() == "win32" {
+        return "\\"
+    }
+    return "/"
+}
+
+fn ct_ends_with(s Str, suffix Str) bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    return s.slice(s.len() - suffix.len(), s.len()).to(Str) == suffix
+}
+
+fn ct_starts_with(s Str, prefix Str) bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    return s.slice(0, prefix.len()).to(Str) == prefix
+}
+
+fn ct_is_alpha_cp(cp int) bool {
+    return (cp >= 65 && cp <= 90) || (cp >= 97 && cp <= 122)
+}
+
+fn ct_dirname(p Str) Str {
+    if ct_host_platform() == "win32" {
+        if p.len() >= 3 && ct_is_alpha_cp(p.char_at(0).to_codepoint()) && p.char_at(1).to_codepoint() == 58 {
+            var end = p.len()
+            while end > 3 && (p.char_at(end - 1).to_codepoint() == 92 || p.char_at(end - 1).to_codepoint() == 47) {
+                end = end - 1
+            }
+            var i = end - 1
+            while i >= 2 && p.char_at(i).to_codepoint() != 92 && p.char_at(i).to_codepoint() != 47 {
+                i = i - 1
+            }
+            if i <= 2 {
+                return p.slice(0, 3).to(Str)
+            }
+            return p.slice(0, i).to(Str)
+        }
+    }
+    var end = p.len()
+    while end > 1 && p.char_at(end - 1).to_codepoint() == 47 {
+        end = end - 1
+    }
+    var i = end - 1
+    while i >= 0 && p.char_at(i).to_codepoint() != 47 {
+        i = i - 1
+    }
+    if i < 0 {
+        return "."
+    }
+    if i == 0 {
+        return "/"
+    }
+    return p.slice(0, i).to(Str)
+}
+
+fn ct_is_lexically_under(path Str, root Str, case_sensitive bool) bool {
+    var comp_target = ct_comparable_path(path, case_sensitive)
+    var comp_root = ct_comparable_path(root, case_sensitive)
+    if comp_target == comp_root {
+        return true
+    }
+    var sep_s = ct_host_sep()
+    var prefix = comp_root.clone()
+    if !ct_ends_with(comp_root, sep_s.clone()) {
+        prefix = prefix + sep_s
+    }
+    return ct_starts_with(comp_target, prefix)
+}
+
+fn ct_id_eq(a JsVal, b JsVal) bool {
+    if a.tag() == TAG_INT && b.tag() == TAG_INT {
+        return a.as_int() == b.as_int()
+    }
+    if a.tag() == TAG_STR && b.tag() == TAG_STR {
+        return a.as_str() == b.as_str()
+    }
+    return a.as_f64() == b.as_f64()
+}
+
+fn ct_same_identity(left JsVal, right JsVal) bool {
+    return ct_id_eq(ct_gp(left.share(), "dev"), ct_gp(right.share(), "dev")) && ct_id_eq(ct_gp(left, "ino"), ct_gp(right, "ino"))
+}
+
+fn ct_stat_if_present(path Str) JsVal {
+    var host = get_fs_host()
+    var stat_fn = ct_gp(host.share(), "stat")
+    var opts = JsVal.of_object()
+    opts.set_str("bigint", JsVal.of_bool(true))
+    var st = JsVal.of_object()
+    st.set_str("path", JsVal.of_str(path.clone()))
+    var p = ct_call_2(stat_fn, host, JsVal.of_str(path), opts)
+    return promise_then(p, ct_mk_cb("stat_ok", st.share()), ct_mk_cb("stat_err", st))
+}
+
+fn ct_walk_ancestor(st JsVal) JsVal {
+    var ancestor = ct_gp(st.share(), "ancestor").as_str()
+    return promise_then(
+        ct_stat_if_present(ancestor),
+        ct_mk_cb("ancestor_done", st),
+        JsVal.of_undefined()
+    )
+}
+
+fn ct_dispatch(op Str, st JsVal, _this_arg JsVal, args List<JsVal>) JsVal {
+    if op == "stat_ok" {
+        return ct_arg(args, 0)
+    }
+    if op == "stat_err" {
+        var err = ct_arg(args, 0)
+        if ct_is_missing(err.share()) {
+            return JsVal.of_undefined()
+        }
+        return promise_reject(fs_error_from_errno("stat", ct_gp(st, "path").as_str(), err))
+    }
+    if op == "root_done" {
+        var root_info = ct_arg(args, 0)
+        if is_nullable(root_info.share()) {
+            return JsVal.of_bool(false)
+        }
+        st.set_str("rootInfo", root_info)
+        return ct_walk_ancestor(st)
+    }
+    if op == "ancestor_done" {
+        var ancestor_info = ct_arg(args, 0)
+        var root_info = ct_gp(st.share(), "rootInfo")
+        if !is_nullable(ancestor_info.share()) && ct_same_identity(ancestor_info, root_info) {
+            return JsVal.of_bool(true)
+        }
+        var ancestor = ct_gp(st.share(), "ancestor").as_str()
+        var parent = ct_dirname(ancestor.clone())
+        if parent == ancestor {
+            return JsVal.of_bool(false)
+        }
+        st.set_str("ancestor", JsVal.of_str(parent))
+        return ct_walk_ancestor(st)
+    }
+    return JsVal.of_undefined()
+}
+
+type CtCb as JsCallable {
+    pub op Str
+    pub st JsVal
+
+    fn invoke(this_arg JsVal, args List<JsVal>) JsVal {
+        return ct_dispatch(.op.clone(), .st.share(), this_arg, args)
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = CtCb { op: .op.clone(), st: .st.share() }
+        return c
+    }
+}
+
+fn ct_mk_cb(op Str, st JsVal) JsVal {
+    return register_js_function(op.clone(), FN_REGULAR, false, JsVal.of_undefined(), CtCb { op: op, st: st })
+}
+
+/// Determine whether a canonical target is a writable root or lies beneath it (`isPathUnder`).
+pub fn is_path_under(path Str, root Str, case_sensitive_val JsVal) JsVal {
+    var case_sensitive = ct_host_platform() != "win32"
+    if case_sensitive_val.tag() == TAG_BOOL {
+        case_sensitive = case_sensitive_val.as_bool()
+    }
+    if ct_is_lexically_under(path.clone(), root.clone(), case_sensitive) {
+        return promise_resolve(JsVal.of_bool(true))
+    }
+    var st = JsVal.of_object()
+    st.set_str("ancestor", JsVal.of_str(path))
+    return promise_then(ct_stat_if_present(root), ct_mk_cb("root_done", st), JsVal.of_undefined())
+}

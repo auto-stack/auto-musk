@@ -1,0 +1,424 @@
+// Differential spec for `@deepseek-ai/dsh-fs-sandbox` (2/2 complete package closure, PLAN-182).
+
+use cordis.index.Context
+use cordis.index.JsCallable
+use cordis.index.drain_microtasks
+use cordis.index.promise_reason
+use cordis.index.promise_state
+use cordis.index.promise_value
+use cordis.index.proxy_apply
+use cordis.index.proxy_get
+use cordis.index.register_js_function
+use cosmokit.index.JsKey
+use cosmokit.index.JsVal
+use cosmokit.index.is_nullable
+use cosmokit.index.js_instanceof
+use dsh_fs.index.is_fs_error
+use dsh_fs.index.js_file_system_ctor
+use dsh_fs_local.index.create_memory_fs_host
+use dsh_fs_local.index.js_local_file_system_ctor
+use dsh_fs_local.index.reset_fs_host
+use dsh_fs_local.index.set_fs_host
+use dsh_fs_patch.index.parse_patch
+use dsh_fs_sandbox.containment.is_path_under
+use dsh_fs_sandbox.index.create_sandboxed_file_system
+use dsh_fs_sandbox.index.js_sandboxed_file_system_ctor
+use dsh_sandbox.roots.sandbox_fs_add_dir
+use dsh_sandbox.roots.sandbox_fs_reset
+
+const TAG_STR int = 4
+const TAG_OBJECT int = 6
+const TAG_FUNC int = 7
+
+fn gp(obj JsVal, key Str) JsVal {
+    if is_nullable(obj.share()) || (obj.tag() != TAG_OBJECT && obj.tag() != TAG_FUNC) {
+        return JsVal.of_undefined()
+    }
+    return proxy_get(obj.share(), JsKey.str(key), obj)
+}
+
+fn call_0(f JsVal, this_arg JsVal) JsVal {
+    return proxy_apply(f, this_arg, List<JsVal>.new())
+}
+
+fn call_1(f JsVal, this_arg JsVal, a0 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_2(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_3(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_4(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn call_5(f JsVal, this_arg JsVal, a0 JsVal, a1 JsVal, a2 JsVal, a3 JsVal, a4 JsVal) JsVal {
+    var a = List<JsVal>.new()
+    a.push(a0.move)
+    a.push(a1.move)
+    a.push(a2.move)
+    a.push(a3.move)
+    a.push(a4.move)
+    return proxy_apply(f, this_arg, a)
+}
+
+fn json_escape(s Str) Str {
+    var out = ""
+    var i = 0
+    while i < s.len() {
+        var cp = s.char_at(i).to_codepoint()
+        if cp == 34 {
+            out = out + "\\\""
+        } else if cp == 92 {
+            out = out + "\\\\"
+        } else if cp == 10 {
+            out = out + "\\n"
+        } else if cp == 13 {
+            out = out + "\\r"
+        } else if cp == 9 {
+            out = out + "\\t"
+        } else {
+            out = out + char.from_codepoint(cp).to(Str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn json_str(s Str) Str {
+    return "\"" + json_escape(s) + "\""
+}
+
+fn json_bool(b bool) Str {
+    if b {
+        return "true"
+    }
+    return "false"
+}
+
+fn await_settled(p JsVal) JsVal {
+    drain_microtasks()
+    var st = promise_state(p.share())
+    var out = JsVal.of_object()
+    out.set_str("state", JsVal.of_int(st))
+    if st == 1 {
+        out.set_str("value", promise_value(p))
+    } else if st == 2 {
+        out.set_str("reason", promise_reason(p))
+    }
+    return out
+}
+
+fn err_code_of(err JsVal) Str {
+    var c = gp(err, "code")
+    if c.tag() == TAG_STR {
+        return c.as_str()
+    }
+    return "UNKNOWN"
+}
+
+fn seed_dir(host JsVal, path Str, ino int) void {
+    var nodes = gp(host, "nodes")
+    var e = JsVal.of_object()
+    e.set_str("kind", JsVal.of_str("directory"))
+    e.set_str("dev", JsVal.of_int(1))
+    e.set_str("ino", JsVal.of_int(ino))
+    e.set_str("mode", JsVal.of_int(493))
+    e.set_str("mtimeNs", JsVal.of_float(3000.0d))
+    e.set_str("ctimeNs", JsVal.of_float(3000.0d))
+    nodes.set_str(path, e)
+}
+
+fn seed_file(host JsVal, path Str, text Str, ino int) void {
+    var nodes = gp(host, "nodes")
+    var bytes = JsVal.of_array()
+    var i = 0
+    while i < text.len() {
+        bytes.arr_push(JsVal.of_int(text.char_at(i).to_codepoint()))
+        i = i + 1
+    }
+    var e = JsVal.of_object()
+    e.set_str("kind", JsVal.of_str("file"))
+    e.set_str("dev", JsVal.of_int(1))
+    e.set_str("ino", JsVal.of_int(ino))
+    e.set_str("mode", JsVal.of_int(420))
+    e.set_str("mtimeNs", JsVal.of_float(3000.0d))
+    e.set_str("ctimeNs", JsVal.of_float(3000.0d))
+    e.set_str("bytes", bytes)
+    nodes.set_str(path, e)
+}
+
+fn seed_symlink(host JsVal, path Str, target Str, ino int) void {
+    var nodes = gp(host, "nodes")
+    var e = JsVal.of_object()
+    e.set_str("kind", JsVal.of_str("symlink"))
+    e.set_str("dev", JsVal.of_int(1))
+    e.set_str("ino", JsVal.of_int(ino))
+    e.set_str("mode", JsVal.of_int(493))
+    e.set_str("target", JsVal.of_str(target))
+    e.set_str("mtimeNs", JsVal.of_float(3000.0d))
+    e.set_str("ctimeNs", JsVal.of_float(3000.0d))
+    nodes.set_str(path, e)
+}
+
+fn setup_hosts(ws Str, out Str, tmp Str) JsVal {
+    var opts = JsVal.of_object()
+    opts.set_str("cwd", JsVal.of_str(ws.clone()))
+    opts.set_str("platform", JsVal.of_str("linux"))
+    var host = create_memory_fs_host(opts)
+    seed_dir(host.share(), "/", 1)
+    seed_dir(host.share(), "/base", 2)
+    seed_dir(host.share(), ws.clone(), 3)
+    seed_dir(host.share(), out.clone(), 4)
+    seed_dir(host.share(), tmp.clone(), 5)
+    set_fs_host(host.share())
+
+    sandbox_fs_reset(false, tmp.clone())
+    sandbox_fs_add_dir("/base")
+    sandbox_fs_add_dir(ws)
+    sandbox_fs_add_dir(out)
+    sandbox_fs_add_dir(tmp)
+    return host
+}
+
+type FixedPolicyCb as JsCallable {
+    pub policy JsVal
+
+    fn invoke(_this_arg JsVal, _args List<JsVal>) JsVal {
+        return .policy.share()
+    }
+
+    fn clone_cb() JsCallable {
+        var c JsCallable = FixedPolicyCb { policy: .policy.share() }
+        return c
+    }
+}
+
+fn boot(mode Str, ws Str) JsVal {
+    var ctx = Context.new().js_val
+    var policy = JsVal.of_object()
+    policy.set_str("mode", JsVal.of_str(mode.clone()))
+    policy.set_str("workspaceRoot", JsVal.of_str(ws.clone()))
+    var sp = JsVal.of_object()
+    sp.set_str("defaultMode", JsVal.of_str(mode))
+    sp.set_str("resolve", register_js_function("resolve", 0, false, JsVal.of_undefined(), FixedPolicyCb { policy: policy }))
+    var refl = gp(ctx.share(), "reflect")
+    var _pr = call_3(gp(refl.share(), "provide"), refl, JsVal.of_str("sandboxPolicy"), sp, JsVal.of_undefined())
+    var cfg = JsVal.of_object()
+    cfg.set_str("cwd", JsVal.of_str(ws))
+    cfg.set_str("diffBasisMaxBytes", JsVal.of_int(10485760))
+    return create_sandboxed_file_system(ctx, cfg)
+}
+
+fn resolve_t(fs JsVal, path Str) JsVal {
+    return gp(await_settled(call_1(gp(fs.share(), "resolve"), fs, JsVal.of_str(path))), "value")
+}
+
+fn file_exists(host JsVal, path Str) bool {
+    var nodes = gp(host, "nodes")
+    return gp(nodes, path).tag() == TAG_OBJECT
+}
+
+fn case_1_containment_rules() void {
+    var cid = "case_1_containment_rules"
+    var base = "/base"
+    var allowed = "/base/allowed"
+    var outside = "/base/outside"
+    var blocker = "/base/blocker"
+    var host = setup_hosts("/base/ws", "/base/out", "/tmp")
+    seed_dir(host.share(), allowed.clone(), 10)
+    seed_dir(host.share(), outside.clone(), 11)
+    seed_file(host.share(), blocker.clone(), "not a directory", 12)
+
+    var equal_ok = gp(await_settled(is_path_under(base.clone(), base.clone(), JsVal.of_undefined())), "value").as_bool()
+    var child_ok = gp(await_settled(is_path_under("/base/child", base.clone(), JsVal.of_undefined())), "value").as_bool()
+    var root_ok = gp(await_settled(is_path_under(base.clone(), "/", JsVal.of_undefined())), "value").as_bool()
+    var ci_ok = gp(await_settled(is_path_under("/BASE/child", "/base", JsVal.of_bool(false))), "value").as_bool()
+    var cs_ok = gp(await_settled(is_path_under("/base/case-sensitive-child", base.clone(), JsVal.of_bool(true))), "value").as_bool()
+
+    var line1 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":1"
+    line1 = line1 + ",\"equalOk\":" + json_bool(equal_ok)
+    line1 = line1 + ",\"childOk\":" + json_bool(child_ok)
+    line1 = line1 + ",\"rootOk\":" + json_bool(root_ok)
+    line1 = line1 + ",\"ciOk\":" + json_bool(ci_ok)
+    line1 = line1 + ",\"csOk\":" + json_bool(cs_ok)
+    line1 = line1 + "}"
+    say(line1)
+
+    var outside_ok = gp(await_settled(is_path_under("/base/outside/file.txt", allowed.clone(), JsVal.of_undefined())), "value").as_bool()
+    var missing_root_ok = gp(await_settled(is_path_under("/base/outside/file.txt", "/base/missing-root", JsVal.of_undefined())), "value").as_bool()
+    var blocker_res = await_settled(is_path_under("/base/blocker/child.txt", allowed.clone(), JsVal.of_undefined()))
+    var file_blocker_outcome = "false"
+    if gp(blocker_res.share(), "state").as_int() == 1 {
+        file_blocker_outcome = json_bool(gp(blocker_res, "value").as_bool())
+    } else if gp(blocker_res.share(), "state").as_int() == 2 {
+        file_blocker_outcome = "ERR:" + err_code_of(gp(blocker_res, "reason"))
+    }
+    var cs_mismatch_ok = gp(await_settled(is_path_under("/base/MISSING-CASE/child", "/base/missing-case", JsVal.of_bool(true))), "value").as_bool()
+    var sibling_prefix_ok = gp(await_settled(is_path_under("/base/allowed-sibling/x.txt", allowed, JsVal.of_undefined())), "value").as_bool()
+
+    // Extra pure-Auto checks for alias identity fallback and ELOOP -> FS_IO_ERROR.
+    seed_dir(host.share(), "/base/real", 20)
+    seed_symlink(host.share(), "/base/alias", "/base/real", 21)
+    var alias_ok = gp(await_settled(is_path_under("/base/real/missing/file.txt", "/base/alias", JsVal.of_undefined())), "value").as_bool()
+    if !alias_ok {
+        fail("expected alias identity containment to return true")
+    }
+    seed_symlink(host.share(), "/base/loop", "/base/loop", 22)
+    var loop_res = await_settled(is_path_under("/base/loop", "/base/real", JsVal.of_undefined()))
+    if gp(loop_res.share(), "state").as_int() != 2 || err_code_of(gp(loop_res, "reason")) != "FS_IO_ERROR" {
+        fail("expected cyclic symlink containment check to reject with FS_IO_ERROR")
+    }
+
+    var line2 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":2"
+    line2 = line2 + ",\"outsideOk\":" + json_bool(outside_ok)
+    line2 = line2 + ",\"missingRootOk\":" + json_bool(missing_root_ok)
+    line2 = line2 + ",\"fileBlockerOutcome\":" + json_str(file_blocker_outcome)
+    line2 = line2 + ",\"csMismatchOk\":" + json_bool(cs_mismatch_ok)
+    line2 = line2 + ",\"siblingPrefixOk\":" + json_bool(sibling_prefix_ok)
+    line2 = line2 + "}"
+    say(line2)
+    reset_fs_host()
+    say("CASE_PASS|" + cid)
+}
+
+fn case_2_sandbox_modes_and_reads() void {
+    var cid = "case_2_sandbox_modes_and_reads"
+    var ws = "/base/ws"
+    var out = "/base/out"
+    var host = setup_hosts(ws.clone(), out.clone(), "/tmp")
+    var read_path = ws.clone() + "/readable.txt"
+    seed_file(host.share(), read_path.clone(), "hello", 30)
+
+    var fs = boot("read-only", ws.clone())
+    var read_val = gp(await_settled(call_1(gp(fs.share(), "readText"), fs.share(), resolve_t(fs.share(), read_path.clone()))), "value").as_str()
+
+    var line1 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":1"
+    line1 = line1 + ",\"inheritsSandboxed\":" + json_bool(js_instanceof(fs.share(), js_sandboxed_file_system_ctor()))
+    line1 = line1 + ",\"inheritsLocal\":" + json_bool(js_instanceof(fs.share(), js_local_file_system_ctor()))
+    line1 = line1 + ",\"inheritsFs\":" + json_bool(js_instanceof(fs.share(), js_file_system_ctor()))
+    line1 = line1 + ",\"sandboxMode\":" + json_str(gp(fs.share(), "sandboxMode").as_str())
+    line1 = line1 + ",\"readVal\":" + json_str(read_val)
+    line1 = line1 + "}"
+    say(line1)
+
+    var deny_path = ws + "/denied.txt"
+    var t_deny = resolve_t(fs.share(), deny_path.clone())
+    var t_read = resolve_t(fs.share(), read_path.clone())
+    var t_move = resolve_t(fs.share(), out + "/m.txt")
+
+    var w_err = gp(await_settled(call_2(gp(fs.share(), "writeText"), fs.share(), t_deny, JsVal.of_str("x"))), "reason")
+    var edit_req = JsVal.of_object()
+    edit_req.set_str("oldString", JsVal.of_str("hello"))
+    edit_req.set_str("newString", JsVal.of_str("bye"))
+    edit_req.set_str("replaceAll", JsVal.of_bool(false))
+    var e_err = gp(await_settled(call_2(gp(fs.share(), "editText"), fs.share(), t_read.share(), edit_req)), "reason")
+    var ops = parse_patch("*** Begin Patch\n*** Update File: readable.txt\n@@\n-hello\n+patched\n*** End Patch")
+    var hunks = gp(ops.arr_get(0), "hunks")
+    var p_err = gp(await_settled(call_2(gp(fs.share(), "patchText"), fs.share(), t_read.share(), hunks)), "reason")
+    var d_err = gp(await_settled(call_1(gp(fs.share(), "deleteFile"), fs.share(), t_read.share())), "reason")
+    var m_err = gp(await_settled(call_3(gp(fs.share(), "moveFile"), fs.share(), t_read.share(), t_move, JsVal.of_object())), "reason")
+    var still_val = gp(await_settled(call_1(gp(fs.share(), "readText"), fs.share(), t_read)), "value").as_str()
+
+    var line2 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":2"
+    line2 = line2 + ",\"writeCode\":" + json_str(err_code_of(w_err.share()))
+    line2 = line2 + ",\"writeIsFsError\":" + json_bool(is_fs_error(w_err))
+    line2 = line2 + ",\"writeExists\":" + json_bool(file_exists(host, deny_path))
+    line2 = line2 + ",\"editCode\":" + json_str(err_code_of(e_err))
+    line2 = line2 + ",\"editUnchanged\":" + json_bool(still_val == "hello")
+    line2 = line2 + ",\"patchCode\":" + json_str(err_code_of(p_err))
+    line2 = line2 + ",\"deleteCode\":" + json_str(err_code_of(d_err))
+    line2 = line2 + ",\"moveCode\":" + json_str(err_code_of(m_err))
+    line2 = line2 + "}"
+    say(line2)
+    reset_fs_host()
+    say("CASE_PASS|" + cid)
+}
+
+fn case_3_workspace_write_and_escalation() void {
+    var cid = "case_3_workspace_write_and_escalation"
+    var ws = "/base/ws"
+    var out = "/base/out"
+    var tmp = "/tmp"
+    var host = setup_hosts(ws.clone(), out.clone(), tmp.clone())
+    var fs = boot("workspace-write", ws.clone())
+
+    var ok_path = ws.clone() + "/nested/ok.txt"
+    var w_ok = gp(await_settled(call_2(gp(fs.share(), "writeText"), fs.share(), resolve_t(fs.share(), ok_path.clone()), JsVal.of_str("inside"))), "value")
+    var tmp_path = tmp + "/temp.txt"
+    var _wt = await_settled(call_2(gp(fs.share(), "writeText"), fs.share(), resolve_t(fs.share(), tmp_path.clone()), JsVal.of_str("temp")))
+    var tmp_val = gp(await_settled(call_1(gp(fs.share(), "readText"), fs.share(), resolve_t(fs.share(), tmp_path))), "value").as_str()
+    var out_path = out.clone() + "/escape.txt"
+    var out_err = gp(await_settled(call_2(gp(fs.share(), "writeText"), fs.share(), resolve_t(fs.share(), out_path.clone()), JsVal.of_str("x"))), "reason")
+    var trav_err = gp(await_settled(call_2(gp(fs.share(), "writeText"), fs.share(), resolve_t(fs.share(), ws.clone() + "/../sibling-escape.txt"), JsVal.of_str("x"))), "reason")
+
+    var invalid_roots = JsVal.of_array()
+    invalid_roots.arr_push(JsVal.of_str("/base/missing"))
+    var invalid_pol = JsVal.of_object()
+    invalid_pol.set_str("mode", JsVal.of_str("workspace-write"))
+    invalid_pol.set_str("workspaceRoot", JsVal.of_str(ws.clone()))
+    invalid_pol.set_str("additionalWritableRoots", invalid_roots)
+    var inv_err = gp(await_settled(call_5(gp(fs.share(), "writeText"), fs.share(), resolve_t(fs.share(), ws.clone() + "/blocked.txt"), JsVal.of_str("x"), JsVal.of_undefined(), JsVal.of_undefined(), invalid_pol)), "reason")
+    var move_out_err = gp(await_settled(call_3(gp(fs.share(), "moveFile"), fs.share(), resolve_t(fs.share(), ok_path), resolve_t(fs.share(), out_path.clone()), JsVal.of_object())), "reason")
+
+    var line1 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":1"
+    line1 = line1 + ",\"insideOp\":" + json_str(gp(w_ok, "operation").as_str())
+    line1 = line1 + ",\"tmpContent\":" + json_str(tmp_val)
+    line1 = line1 + ",\"outsideCode\":" + json_str(err_code_of(out_err))
+    line1 = line1 + ",\"outsideExists\":" + json_bool(file_exists(host, out_path))
+    line1 = line1 + ",\"traversalCode\":" + json_str(err_code_of(trav_err))
+    line1 = line1 + ",\"invalidRootCode\":" + json_str(err_code_of(inv_err))
+    line1 = line1 + ",\"moveOutCode\":" + json_str(err_code_of(move_out_err))
+    line1 = line1 + "}"
+    say(line1)
+
+    var r = boot("read-only", ws.clone())
+    var esc_ws = ws.clone() + "/escalated.txt"
+    var ws_pol = JsVal.of_object()
+    ws_pol.set_str("mode", JsVal.of_str("workspace-write"))
+    ws_pol.set_str("workspaceRoot", JsVal.of_str(ws.clone()))
+    var _e1 = await_settled(call_5(gp(r.share(), "writeText"), r.share(), resolve_t(r.share(), esc_ws.clone()), JsVal.of_str("granted"), JsVal.of_undefined(), JsVal.of_undefined(), ws_pol))
+    var esc_ws_val = gp(await_settled(call_1(gp(r.share(), "readText"), r.share(), resolve_t(r.share(), esc_ws))), "value").as_str()
+    var plain_err = gp(await_settled(call_2(gp(r.share(), "writeText"), r.share(), resolve_t(r.share(), ws.clone() + "/plain.txt"), JsVal.of_str("x"))), "reason")
+    var esc_full = out + "/granted-full.txt"
+    var full_pol = JsVal.of_object()
+    full_pol.set_str("mode", JsVal.of_str("danger-full-access"))
+    full_pol.set_str("workspaceRoot", JsVal.of_str(ws))
+    var _e2 = await_settled(call_5(gp(r.share(), "writeText"), r.share(), resolve_t(r.share(), esc_full.clone()), JsVal.of_str("full"), JsVal.of_undefined(), JsVal.of_undefined(), full_pol))
+    var esc_full_val = gp(await_settled(call_1(gp(r.share(), "readText"), r.share(), resolve_t(r.share(), esc_full))), "value").as_str()
+
+    var line2 = "TRACE|{\"case\":" + json_str(cid) + ",\"op\":" + json_str(cid) + ",\"step\":2"
+    line2 = line2 + ",\"escalatedWsContent\":" + json_str(esc_ws_val)
+    line2 = line2 + ",\"neighborStillDeniedCode\":" + json_str(err_code_of(plain_err))
+    line2 = line2 + ",\"escalatedFullContent\":" + json_str(esc_full_val)
+    line2 = line2 + "}"
+    say(line2)
+    reset_fs_host()
+    say("CASE_PASS|" + cid)
+}
+
+fn main() {
+    case_1_containment_rules()
+    case_2_sandbox_modes_and_reads()
+    case_3_workspace_write_and_escalation()
+    say("ALL_SPEC_PASS|3")
+}
